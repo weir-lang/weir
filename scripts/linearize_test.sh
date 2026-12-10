@@ -14,6 +14,8 @@ lin() { "$here/scripts/linearize.sh" "$@"; }
 
 cd "$work"
 git init -q -b master . && git config user.email t@t && git config user.name t
+# Dated in the past, so a commit the script copied instead of keeping gets another id.
+export GIT_COMMITTER_DATE=2001-01-01T00:00:00Z GIT_AUTHOR_DATE=2001-01-01T00:00:00Z
 commit() { echo "$1" >"$2" && git add -A && git commit -q -m "$1"; }
 commit base f && base=$(git rev-parse HEAD)
 git update-ref refs/remotes/origin/master "$base"
@@ -23,16 +25,18 @@ git checkout -q master
 git checkout -q -b a
 echo a >a && git add -A && git -c user.name=Ann -c user.email=ann@x commit -q -m "feat: a" -m "Why a."
 git checkout -q master
+commit "chore: early" e && early=$(git rev-parse HEAD)
 git merge -q --no-ff -m "Merge branch 'a'" a
 git merge -q --no-ff -m "Merge branch 'b'" b
 commit "docs: d" d
 old=$(git rev-parse HEAD)
+unset GIT_COMMITTER_DATE GIT_AUTHOR_DATE
 git update-ref refs/weir/mutated "$old"
 firsts=$(git rev-list --reverse --first-parent "$base..$old")
 
 lin --dry-run >"$work/out"
 [ "$(git rev-parse HEAD)" = "$old" ] || fail "--dry-run moved master"
-[ "$(wc -l <"$work/out")" = 3 ] || fail "--dry-run: $(cat "$work/out")"
+[ "$(wc -l <"$work/out")" = 4 ] || fail "--dry-run: $(cat "$work/out")"
 
 echo dirty >>f
 ! lin >/dev/null 2>&1 || fail "ran with uncommitted changes"
@@ -46,7 +50,7 @@ new=$(git rev-parse HEAD)
 [ "$new" != "$old" ] || fail "master did not move"
 [ -z "$(git rev-list --merges "$base..$new")" ] || fail "a merge is left"
 news=$(git rev-list --reverse "$base..$new")
-[ "$(wc -w <<<"$news")" = 3 ] || fail "$(wc -w <<<"$news") commits, not 3"
+[ "$(wc -w <<<"$news")" = 4 ] || fail "$(wc -w <<<"$news") commits, not 4"
 set -- $news
 for f in $firsts; do
     [ "$(git rev-parse "$1^{tree}")" = "$(git rev-parse "$f^{tree}")" ] \
@@ -54,6 +58,8 @@ for f in $firsts; do
     shift
 done
 set -- $news
+[ "$1" = "$early" ] || fail "a direct commit before the first landing was rewritten"
+shift
 [ "$(git log -1 --format=%B "$1")" = "feat: a
 
 Why a." ] || fail "a one-commit landing's message: $(git log -1 --format=%B "$1")"
@@ -62,7 +68,7 @@ Why a." ] || fail "a one-commit landing's message: $(git log -1 --format=%B "$1"
 
 fix: b2" ] || fail "a two-commit landing's message: $(git log -1 --format=%B "$2")"
 [ "$(git log -1 --format=%s "$3")" = "docs: d" ] || fail "the direct commit's message"
-[ "$(git rev-parse "$2^")" = "$1" ] && [ "$(git rev-parse "$1^")" = "$base" ] || fail "not a chain"
+[ "$(git rev-parse "$2^")" = "$1" ] && [ "$(git rev-parse "$1^")" = "$early" ] || fail "not a chain"
 [ "$(git rev-parse refs/weir/mutated)" = "$new" ] || fail "refs/weir/mutated did not move"
 lin | grep -qF 'already linear' || fail "a second run did not find master linear"
 

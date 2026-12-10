@@ -4,7 +4,8 @@
 # a push carries no merge commit. Each new commit has exactly the files of the commit it replaces,
 # a landing's merge that `just land` gated, so nothing is gated again. A landing whose branch is
 # one commit keeps that commit's message and author; one of several takes their messages, oldest
-# first. A commit master made directly is copied as it is. `--dry-run` prints the plan and moves
+# first. A commit master made directly stays itself while nothing before it changed, and is copied
+# after a landing. `--dry-run` prints the plan and moves
 # nothing. Refuses off master, with uncommitted changes, when `upstream` is not an ancestor, and
 # on a merge of more than two parents. Moves `refs/weir/mutated` along when it named the old tip.
 set -euo pipefail
@@ -30,6 +31,12 @@ trim() { sed -e :a -e '/^\n*$/{$d;N;ba' -e '}'; }
 new=$base
 for c in $(git rev-list --reverse --first-parent "$base..$old"); do
     parents=$(git rev-list --no-walk --parents "$c" | wc -w)
+    # A plain commit whose parent is still the chain's tip, as before the first merge, stays itself.
+    if [ "$parents" = 2 ] && [ "$(git rev-parse "$c^")" = "$new" ]; then
+        new=$c
+        echo "${c:0:9} kept $(git log -1 --format=%s "$c")"
+        continue
+    fi
     case $parents in
         2) from=$c
            git log -1 --format=%B "$c" | trim >"$msg" ;;
