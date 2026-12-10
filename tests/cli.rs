@@ -10782,6 +10782,65 @@ fn std_root_shadows_and_conflicts() {
     );
 }
 
+/// S-Builtin holds each `#[builtin]` declaration of a std module (here a copy of std, its
+/// package) to the compiler's built-ins: a function by its name and parameter count (optional
+/// ones included), a type, effect or handler by the built-in and prelude ones, and a method by
+/// the methods the surface finds on its `impl`'s type, which it takes by `self`.
+#[test]
+fn builtin_declarations_are_held_to_the_builtins() {
+    let dir = Scratch::new("builtin-decls");
+    let std_dir = dir.join("std");
+    std::fs::create_dir(&std_dir).expect("mkdir std");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("std");
+    for entry in std::fs::read_dir(&root).expect("read std") {
+        let path = entry.expect("std entry").path();
+        if path.is_file() {
+            std::fs::copy(&path, std_dir.join(path.file_name().expect("a name"))).expect("copy");
+        }
+    }
+    let src = "#[builtin]\npub fn nosuch(x: Int) -> Int;\n\n\
+               #[builtin]\npub fn rc<T>(v: T, w: T) -> Rc<T>;\n\n\
+               #[builtin]\npub fn alloc_raw<T>(n: usize, align: usize) -> Ptr<T> with Alloc;\n\n\
+               #[builtin]\npub type Rc<T>;\n\n\
+               #[builtin]\npub type Nope;\n\n\
+               #[builtin]\npub effect Nope2 {\n    fn f();\n}\n\n\
+               #[builtin]\npub handler Nope3 for Nope2;\n\n\
+               pub struct S {}\n\n\
+               impl S {\n    #[builtin]\n    pub fn count_ones(self) -> Int;\n}\n\n\
+               impl char {\n    #[builtin]\n    pub fn wrap<D>(self) -> D;\n}\n\n\
+               impl Int {\n    #[builtin]\n    pub fn count_ones(self) -> Int;\n}\n\n\
+               impl u8 {\n    #[builtin]\n    pub fn coin(self) -> Bool;\n}\n\n\
+               impl<T> Option<T> {\n    #[builtin]\n    pub fn unwrap(o: Option<T>) -> T;\n}\n\n\
+               impl [u8; 4] {\n    #[builtin]\n    pub fn nosuch(self) -> Int;\n}\n\n\
+               impl (Int, Int) {\n    #[builtin]\n    pub fn first(self) -> Int;\n}\n";
+    std::fs::write(std_dir.join("bi.weir"), src).expect("write bi.weir");
+    let (code, _, err) = weir_in(dir.path(), &["check", "--format", "short", "std/bi.weir"]);
+    assert_eq!(code, 1, "{err}");
+    let got: Vec<&str> = err.lines().filter(|l| l.contains("[S-Builtin]")).collect();
+    let at = |pos: &str, msg: &str| format!("std/bi.weir:{pos}: error[S-Builtin]: {msg}");
+    let want = [
+        at("2:8", "`nosuch` is no built-in function"),
+        at(
+            "5:8",
+            "`rc` takes 1 arguments, so its declaration has as many parameters, not 2",
+        ),
+        at("14:10", "`Nope` is no built-in or prelude type"),
+        at("17:12", "`Nope2` is no built-in or prelude effect"),
+        at("22:13", "`Nope3` is no built-in or prelude handler"),
+        at("28:12", "`count_ones` is no built-in method of `S`"),
+        at("33:12", "`wrap` is no built-in method of `char`"),
+        at("38:12", "`count_ones` is no built-in method of `Int`"),
+        at("43:12", "`coin` is no built-in method of `u8`"),
+        at(
+            "48:12",
+            "`unwrap` takes no receiver: a built-in method's declaration takes `self`, and a path form (`Box::new`) is documented on its type",
+        ),
+        at("53:12", "`nosuch` is no built-in method of `[u8]`"),
+        at("58:12", "a built-in method is declared on a built-in type"),
+    ];
+    assert_eq!(got, want, "{err}");
+}
+
 /// The diamond of decision 621: package `a`'s files are named and resolve their
 /// `use` paths from `a`'s root whichever entry loads them, so `a/x.iface` blessed from `a`'s
 /// own entry or from the app's is one file both accept, and `a`'s `c::y` is `a/c/y.weir`, not

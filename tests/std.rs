@@ -331,10 +331,10 @@ fn std_const_fns_run_only_their_own_module() {
 fn builtin_methods_are_declared() {
     use weir::surface::{ast, parse};
     use weir::syntax::FileId;
-    const HEADS: [&str; 24] = [
+    const HEADS: [&str; 23] = [
         "Int", "u8", "u16", "u32", "u64", "usize", "i8", "i16", "i32", "i64", "isize", "f32",
-        "f64", "char", "Simd", "Mask", "Option", "Arena", "Tracked", "Pool", "Str", "Bytes",
-        "Atomic", "Mutex",
+        "f64", "Simd", "Mask", "Option", "Arena", "Tracked", "Pool", "Str", "Bytes", "Atomic",
+        "Mutex",
     ];
     let mut declared = std::collections::BTreeSet::new();
     for m in modules() {

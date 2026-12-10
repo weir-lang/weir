@@ -4539,6 +4539,7 @@ fn completion_types_receivers_by_their_declarations() {
         ),
         ("a prelude enum's variants", conn("    let o = Option::$0"), &["Some", "None"], false, &["Ok"]),
         ("a built-in function", conn("    let n = size_o$0"), &["size_of"], false, none),
+        ("no built-in only syntax spells", conn("    let n = fad$0"), none, false, &["fadd"]),
         ("no private item of std", conn("    let n = sift_$0"), none, false, &["sift_up", "sift_down"]),
         ("a trait's methods by its path", conn("    Ok(0)\n}\n\ntrait Named {\n    fn name(&self) -> Int;\n    fn make() -> Int;\n}\n\nfn g() {\n    let n = Named::$0"), &["name", "make"], true, none),
         ("an `Int` literal", conn("    let n = 5;\n    n.$0"), encodes, false, none),

@@ -368,7 +368,6 @@ pub fn builtin_methods(head: &str) -> Vec<&'static str> {
     match head {
         "Int" => ints(false).chain(convert()).collect(),
         "f32" | "f64" => floats().chain(convert()).collect(),
-        "char" => convert().collect(),
         "Simd" => (vector(false)
             .chain(ints(true))
             .chain(floats())
