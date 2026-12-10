@@ -1,0 +1,76 @@
+// surface-only A-question-return-canonical-closure ✅ a closure literal at a closure-trait bound is its own item, and the `return` of a `?` in a closure written in it whose result type is `Result` is still an error exit: the linear `W` it owns there is consumed by its type's `abandon`, `Log` resolved in the closure, which names it (surface.md §9.3, §5 closures, design decision 74)
+//~ OUTCOME value 1
+//~ TRACE try, make, use, finish, try, make, use, abandon, failed
+use std::fun::{};
+
+effect Log {
+    fn log(m: Str);
+}
+
+handler Trace for Log {
+    tail fn log(m: Str) {
+        event(m)
+    }
+}
+
+#[on_abort = abandon]
+struct W: linear {
+    n: Int,
+}
+
+fn make(n: Int) -> Result<W, Str> {
+    event("make");
+    Ok(W { n: n })
+}
+
+fn use_w(w: &W) -> Result<Int, Str> {
+    event("use");
+    if w.n > 1 { Err("too big") } else { Ok(w.n) }
+}
+
+fn finish(w: W) -> Int {
+    event("finish");
+    let W { n } = w;
+    n
+}
+
+fn abandon(w: W) with Log {
+    log("abandon");
+    discard w
+}
+
+fn apply<F: Fn(Int) -> Result<Int, Str>>(f: F, x: Int) -> Result<Int, Str> with F::E {
+    f(x)
+}
+
+fn run(x: Int) -> Result<Int, Str> with Log {
+    apply(
+        |n: Int| -> Result<Int, Str> {
+            let inner = |m: Int| -> Result<Int, Str> {
+                log("try");
+                let w = make(m)?;
+                use_w(&w)?;
+                Ok(finish(w))
+            };
+            inner(n)
+        },
+        x,
+    )
+}
+
+fn main() -> Int {
+    with Trace {
+        let a = match run(1) {
+            Ok(_) => 0,
+            Err(_) => 1,
+        };
+        let b = match run(2) {
+            Ok(_) => 0,
+            Err(_) => {
+                event("failed");
+                1
+            },
+        };
+        a +% b
+    }
+}

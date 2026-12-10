@@ -1,0 +1,53 @@
+// Literals of homed types whose fields fix no home (`tests/native.rs`
+// `homed_literal_drop_differential`): `Token { tok: Eof, .. }` is a `Token[_]` to the checker,
+// its home the ambient region, so its glue frees through the row's `Alloc`. Native lowering
+// took the field declaration's `home` as the literal's region and found no `Free` serving it,
+// on the unwind path past `check` and at the scope's end alike (selfhost's `Parser::take`).
+use std::buf::{Buf};
+
+enum Tok {
+    Eof,
+    Lit(Buf<u8>),
+}
+
+struct Token {
+    tok: Tok,
+    lo: usize,
+}
+
+enum Outer {
+    One(Tok),
+    Two(Token),
+}
+
+struct Opt {
+    b: Option<Buf<u8>>,
+    n: usize,
+}
+
+fn check(n: usize) -> usize with Panic {
+    if n < 100 { n } else { Panic.panic("too big") }
+}
+
+fn eof(n: usize) -> usize with Alloc, Panic {
+    let blank = Token { tok: Tok::Eof, lo: n };
+    let m = check(n);
+    m +% blank.lo
+}
+
+fn nested(n: usize) -> usize with Alloc {
+    let o = Outer::One(Tok::Eof);
+    let t = Outer::Two(Token { tok: Tok::Eof, lo: n });
+    let p = Opt { b: None, n };
+    p.n
+}
+
+fn main() -> usize with Alloc, Panic {
+    let s: Buf<u8> = Buf::new();
+    s.push(b'a');
+    let full = Token { tok: Tok::Lit(s), lo: 1 };
+    eof(3) +% nested(4) +% full.lo
+}
+
+//> outcome: value 11
+//> trace:

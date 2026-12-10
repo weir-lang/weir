@@ -1,0 +1,112 @@
+// A log of records with a check byte that recovery never compares (systems.md §21.14;
+// `tests/std.rs` `storage_bugs_found_by_search`), after a newcomer's key-value store whose
+// checksum-less variant passed every history while a crash could only tear a write to a prefix.
+// A record is three bytes: the tag 1, a value, and the value's check byte. Recovery replays the
+// whole records from the start and stops at the first that is not one; the next put overwrites
+// it. A boot checks that the log replays every put it acknowledged, and no value never put, then
+// appends the puts still to do, each made durable by a `sync`. Under `Search(2)` a crash before a
+// record's `sync` may leave it torn with the file as long as if it were written and its second
+// half unwritten, zeros: `1 0 0`, a record whose tag is whole. Replayed without its check it puts
+// a value never put (value -2); comparing the check (`tests/std.rs` makes that change) passes
+// every history.
+use std::fs::{Fs, Dir, Writer};
+use std::memfs::{MemTree, root};
+use std::sim::{disk_world, Disk, Draws};
+
+const PUTS: usize = 2;
+
+// The value of put `i`.
+fn value(i: usize) -> u8 {
+    (i +% 1).wrap::<u8>() *% 10
+}
+
+// The check byte of a record holding `v`.
+fn check(v: u8) -> u8 {
+    v ^ 90
+}
+
+fn byte(b: &[u8; 6], i: usize) -> u8 {
+    b.get(i).unwrap_or(0)
+}
+
+// How many records the first `n` bytes of `b` replay: the bug, a record is taken whole on its
+// tag alone. -1 when one holds a value no put made.
+fn replay(b: &[u8; 6], n: usize) -> Int {
+    let k = 0usize;
+    let wrong = false;
+    let going = true;
+    while going && k < PUTS && (k +% 1) *% 3 <= n {
+        let tag = byte(b, k *% 3);
+        let v = byte(b, k *% 3 +% 1);
+        let c = byte(b, k *% 3 +% 2);
+        if tag == 1 {
+            if v != value(k) { wrong = true };
+            k +%= 1
+        } else {
+            going = false
+        }
+    };
+    if wrong { -1 } else { k.wrap::<Int>() }
+}
+
+// The puts still to make after the `k` the log replays, each acknowledged once its `sync`
+// answers: how many the log then holds, -1 when the disk failed one.
+fn append(f: &Writer, k: usize, acked: &Atomic<Int>) -> Int with Fs {
+    let rec = [0u8; 3];
+    let i = k;
+    let failed = false;
+    while !failed && i < PUTS {
+        rec[0] = 1;
+        rec[1] = value(i);
+        rec[2] = check(value(i));
+        match f.write_at(&rec, i *% 3) {
+            Ok(3) => match f.sync() {
+                Ok(_) => {
+                    i +%= 1;
+                    acked.store(i.wrap::<Int>(), SeqCst)
+                },
+                Err(_) => failed = true,
+            },
+            _ => failed = true,
+        }
+    };
+    if failed { -1 } else { i.wrap::<Int>() }
+}
+
+// One boot: -2 when the log lost a put it acknowledged or replays a value never put, else
+// `append`'s answer.
+fn work(d: &Dir, acked: &Atomic<Int>) -> Int with Fs {
+    let Ok(f) = d.open_or_create(b"log") else { return -1 };
+    let b = [0u8; 6];
+    let r = match d.sync() {
+        Ok(_) => match f.read_at(&mut b, 0) {
+            Ok(n) => {
+                let k = replay(&b, n);
+                if k < 0 || k < acked.load(SeqCst) {
+                    -2
+                } else {
+                    append(&f, k.wrap::<usize>(), acked)
+                }
+            },
+            Err(_) => -1,
+        },
+        Err(_) => -1,
+    };
+    let _c = f.close();
+    r
+}
+
+fn boot(acked: &Atomic<Int>) -> Int with MemTree {
+    match root() {
+        Ok(d) => work(&d, acked),
+        Err(_) => -1,
+    }
+}
+
+fn main() -> Int with Alloc, Loopback, Panic {
+    let acked = atomic(0);
+    disk_world(Draws::Search(2), Disk { fail: 0, short: 0, full: 0, crash: 1 }, || boot(&acked))
+}
+
+//> outcome: value 2
+//> trace:

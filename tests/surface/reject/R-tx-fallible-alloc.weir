@@ -1,0 +1,25 @@
+// surface R-tx-fallible-alloc
+//~ ERROR R-Edge @20
+// R-Call: `f`'s declared kind for `alloc` is `fallible`.
+effect Db { fn log(m: Str); }
+handler DbLog for Db { fn log(m: Str) { event(m) } }
+// `Tx` designates no canonical abort consumer: one would guard `tx` implicitly (surface.md §9.6)
+struct Tx: linear {}
+fn begin() -> Tx with Db { Db.log("begin"); Tx {} }
+fn commit(tx: Tx) with Db { Db.log("commit"); discard tx }
+fn rollback(tx: Tx) with Db { Db.log("rollback"); discard tx }
+fn parse(x: Int) -> Int with t: Throw { if x < 0 { t.throw("bad input") } else { x } }
+struct V: forget { x: Int }
+handler Fallible for Alloc in up with up: Alloc {
+    fallible fn alloc(l: Layout) { if l.size > 0 { abort(()) } else { up.alloc(l) } } fn free(p: Mem) { up.free(p) } fn resize(p: &mut Mem, l: Layout) { up.resize(p, l) }
+}
+fn main() with Alloc {
+    with db = DbLog {
+        with f = Fallible {
+            let tx = begin();
+            let v = new V { x: 1 };
+            destroy v;
+            commit(tx)
+        }
+    }
+}

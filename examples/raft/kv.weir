@@ -1,0 +1,375 @@
+// The replicated state machine: a map of byte strings, plus the client sessions that make each
+// write apply once. Applying, reading and snapshotting are plain functions of it.
+use std::buf::{Buf};
+use std::map::{HashMap};
+use std::test::{assert, assert_eq};
+use std::wire::{Cursor, put_u8, put_u64_le};
+use types::{Entry, Query, Reply, Command, Fault, Session, copy_bytes};
+
+// A write's reply as a session keeps it: `Reply` owns buffers and is no `copy`.
+enum Short: copy {
+    Done,
+    Integer(Int),
+    NotInteger,
+    Overflow,
+}
+
+impl Short {
+    fn reply(self) -> Reply {
+        match self {
+            Short::Done => Reply::Done,
+            Short::Integer(n) => Reply::Integer(n),
+            Short::NotInteger => Reply::Failed(Fault::NotInteger),
+            Short::Overflow => Reply::Failed(Fault::Overflow),
+        }
+    }
+
+    fn tag(self) -> (u8, Int) {
+        match self {
+            Short::Done => (0, 0),
+            Short::Integer(n) => (1, n),
+            Short::NotInteger => (2, 0),
+            Short::Overflow => (3, 0),
+        }
+    }
+
+    fn untag(t: u8, n: Int) -> Option<Short> {
+        match t {
+            0 => Some(Short::Done),
+            1 => Some(Short::Integer(n)),
+            2 => Some(Short::NotInteger),
+            3 => Some(Short::Overflow),
+            _ => None,
+        }
+    }
+}
+
+// A client's last applied write.
+struct Last: copy {
+    seq: u64,
+    reply: Short,
+}
+
+pub struct Kv {
+    map: HashMap<Buf<u8>, Buf<u8>>,
+    sessions: HashMap<u64, Last>,
+}
+
+impl Kv {
+    pub fn new() -> Kv with Alloc {
+        Kv { map: HashMap::new(), sessions: HashMap::new() }
+    }
+
+    /// Applies `e`, answering its reply. With `dedup`, a write whose session's `seq` is not past
+    /// the client's last applied one answers that write's reply again and changes nothing.
+    pub fn apply(&mut self, e: &Entry, dedup: Bool) -> Reply with Alloc {
+        let s = e.session;
+        if s.client != 0 && dedup {
+            if let Some(last) = self.sessions.get(&s.client) {
+                if s.seq <= last.seq { return last.reply.reply() }
+            }
+        }
+        let r = match &e.cmd {
+            Noop => return Reply::Done,
+            Set(k, v) => {
+                let _old = self.map.insert(copy_bytes(k.as_bytes()), copy_bytes(v.as_bytes()));
+                Short::Done
+            },
+            Del(ks) => {
+                let n = 0;
+                for k in ks {
+                    if self.map.remove(k).is_some() {
+                        n +%= 1;
+                    }
+                }
+                Short::Integer(n)
+            },
+            Incr(k) => self.incr(k),
+        };
+        if s.client != 0 {
+            let _old = self.sessions.insert(s.client, Last { seq: s.seq, reply: r });
+        }
+        r.reply()
+    }
+
+    // INCR as Redis: a missing key counts from 0; the value must be a decimal `i64`.
+    fn incr(&mut self, k: &Buf<u8>) -> Short with Alloc {
+        let cur = match self.map.get(k) {
+            Some(v) => match parse_i64(v.as_bytes()) {
+                Some(n) => n,
+                None => return Short::NotInteger,
+            },
+            None => 0,
+        };
+        let Some(n) = cur.checked_add(1) else {
+            return Short::Overflow;
+        };
+        let text: Buf<u8> = Buf::new();
+        put_i64(&mut text, n);
+        let _old = self.map.insert(copy_bytes(k.as_bytes()), text);
+        Short::Integer(n)
+    }
+
+    /// Answers `q` from the current state.
+    pub fn read(&self, q: &Query) -> Reply with Alloc {
+        match q {
+            Get(k) => Reply::Bulk(self.value(k)),
+            MGet(ks) => {
+                let vs: Buf<Option<Buf<u8>>> = Buf::with_capacity(ks.len);
+                for k in ks {
+                    vs.push(self.value(k));
+                }
+                Reply::Bulks(vs)
+            },
+            Exists(ks) => {
+                let n = 0;
+                for k in ks {
+                    if self.map.contains_key(k) {
+                        n +%= 1;
+                    }
+                }
+                Reply::Integer(n)
+            },
+        }
+    }
+
+    fn value(&self, k: &Buf<u8>) -> Option<Buf<u8>> with Alloc {
+        self.map.get(k).map(|v| copy_bytes(v.as_bytes()))
+    }
+
+    /// Appends the whole state, sessions included, to `out`: the key count, each key and value
+    /// length-prefixed, the session count, each session's client, seq and reply. Little-endian.
+    pub fn encode(&self, out: &mut Buf<u8>) with Alloc {
+        put_u64_le(out, self.map.len().wrap::<u64>());
+        self.map.for_each(|k, v| {
+            put_u64_le(out, k.len.wrap::<u64>());
+            out.extend_from_bytes(k.as_bytes());
+            put_u64_le(out, v.len.wrap::<u64>());
+            out.extend_from_bytes(v.as_bytes());
+        });
+        put_u64_le(out, self.sessions.len().wrap::<u64>());
+        self.sessions.for_each(|c, l| {
+            let (t, n) = l.reply.tag();
+            put_u64_le(out, *c);
+            put_u64_le(out, l.seq);
+            put_u8(out, t);
+            put_u64_le(out, n.wrap::<u64>());
+        });
+    }
+
+    /// The state `encode` wrote; `None` when `b` is malformed.
+    pub fn decode(b: &[u8]) -> Option<Kv> with Alloc {
+        let kv = Kv::new();
+        let c = Cursor::new(b);
+        let keys = c.get_u64_le()?;
+        for _i in 0..keys {
+            let k = take_bytes(&mut c)?;
+            let v = take_bytes(&mut c)?;
+            let _old = kv.map.insert(k, v);
+        }
+        let sessions = c.get_u64_le()?;
+        for _i in 0..sessions {
+            let client = c.get_u64_le()?;
+            let seq = c.get_u64_le()?;
+            let t = c.get_u8()?;
+            let n = c.get_u64_le()?;
+            let reply = Short::untag(t, n.wrap::<Int>())?;
+            let _old = kv.sessions.insert(client, Last { seq: seq, reply: reply });
+        }
+        if c.is_empty() { Some(kv) } else { None }
+    }
+
+    /// How many keys it holds.
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+}
+
+// `n` in decimal, as Redis stores an integer.
+fn put_i64(out: &mut Buf<u8>, n: Int) with Alloc {
+    if n < 0 {
+        out.push(b'-');
+    }
+    // The magnitude as `u64`, which holds `-i64::MIN`.
+    let m = if n < 0 { 0 -% n.wrap::<u64>() } else { n.wrap::<u64>() };
+    let digits = [0u8; 20];
+    let i = 20usize;
+    while i > 0 {
+        i -= 1;
+        digits[i] = b'0' +% (m % 10).wrap::<u8>();
+        m /= 10;
+        if m == 0 {
+            break;
+        }
+    }
+    out.extend_from_bytes(&digits[i..]);
+}
+
+// A decimal `i64` as Redis's `string2ll` accepts it: an optional `-`, no `+`, no leading zero, no
+// space, no overflow.
+fn parse_i64(b: &[u8]) -> Option<Int> {
+    let neg = b.len() > 0 && b[0] == b'-';
+    let start = if neg { 1 } else { 0 };
+    if start >= b.len() {
+        return None;
+    }
+    let digits = &b[start..];
+    if digits.len() > 1 && digits[0] == b'0' {
+        return None;
+    }
+    if neg && digits.len() == 1 && digits[0] == b'0' {
+        return None;
+    }
+    // Accumulated negative, so `i64::MIN` fits.
+    let v = 0;
+    for i in 0..digits.len() {
+        let c = digits[i];
+        if c < b'0' || c > b'9' {
+            return None;
+        }
+        v = v.checked_mul(10)?.checked_sub(Int::from(c -% b'0'))?;
+    }
+    if neg { Some(v) } else { v.checked_neg() }
+}
+
+// A u64-length-prefixed byte string, copied out.
+fn take_bytes(c: &mut Cursor) -> Option<Buf<u8>> with Alloc {
+    let n = usize::try_from(c.get_u64_le()?)?;
+    Some(copy_bytes(c.take(n)?))
+}
+
+#[test]
+fn set_get_del_exists() with Panic, Alloc {
+    let kv = Kv::new();
+    assert(matches_done(kv.apply(&set(b"a", b"1", 0, 0), true)), "set");
+    assert(matches_done(kv.apply(&set(b"b", b"2", 0, 0), true)), "set");
+    assert_eq(bulk(kv.read(&Query::Get(bytes(b"a")))), Some(1));
+    assert_eq(int(kv.read(&Query::Exists(keys(b"a", b"a", b"zz")))), 2);
+    let ks = keys(b"a", b"a", b"zz");
+    let del = Entry { term: types::Term::zero(), session: no_session(), cmd: Command::Del(ks) };
+    assert_eq(int(kv.apply(&del, true)), 1);
+    assert_eq(bulk(kv.read(&Query::Get(bytes(b"a")))), None);
+    assert_eq(kv.len(), 1);
+    let Bulks(vs) = kv.read(&Query::MGet(keys(b"a", b"b", b"a"))) else {
+        Panic.panic("mget answers bulks")
+    };
+    assert_eq(vs.len, 3);
+    assert(vs[1].is_some() && vs[0].is_none(), "mget");
+}
+
+#[test]
+fn incr_as_redis() with Panic, Alloc {
+    let kv = Kv::new();
+    assert_eq(int(kv.apply(&incr(b"n", 0, 0), true)), 1);
+    assert_eq(int(kv.apply(&incr(b"n", 0, 0), true)), 2);
+    kv.apply(&set(b"n", b"-9223372036854775808", 0, 0), true);
+    assert_eq(int(kv.apply(&incr(b"n", 0, 0), true)), -9223372036854775807);
+    kv.apply(&set(b"n", b"9223372036854775807", 0, 0), true);
+    assert_eq(fault(kv.apply(&incr(b"n", 0, 0), true)), 2);
+    kv.apply(&set(b"n", b"9223372036854775808", 0, 0), true);
+    assert_eq(fault(kv.apply(&incr(b"n", 0, 0), true)), 1);
+    let bad = [b"x1", b"01", b"-0", b"", b"+1", b" 1", b"-"];
+    for b in &bad {
+        kv.apply(&set(b"n", *b, 0, 0), true);
+        assert_eq(fault(kv.apply(&incr(b"n", 0, 0), true)), 1);
+    }
+    kv.apply(&set(b"n", b"-5", 0, 0), true);
+    assert_eq(int(kv.apply(&incr(b"n", 0, 0), true)), -4);
+    assert_eq(bulk(kv.read(&Query::Get(bytes(b"n")))), Some(2));
+}
+
+#[test]
+fn sessions_dedup() with Panic, Alloc {
+    let kv = Kv::new();
+    assert_eq(int(kv.apply(&incr(b"n", 7, 1), true)), 1);
+    // A retry of seq 1 answers the first reply and applies nothing.
+    assert_eq(int(kv.apply(&incr(b"n", 7, 1), true)), 1);
+    assert_eq(int(kv.apply(&incr(b"n", 7, 2), true)), 2);
+    // Another client's seq 1 is its own.
+    assert_eq(int(kv.apply(&incr(b"n", 8, 1), true)), 3);
+    // Without dedup (the `NoDedup` bug) the retry applies again.
+    assert_eq(int(kv.apply(&incr(b"n", 7, 2), false)), 4);
+}
+
+#[test]
+fn snapshot_round_trip() with Panic, Alloc {
+    let kv = Kv::new();
+    kv.apply(&set(b"a", b"apple", 1, 1), true);
+    kv.apply(&set(b"", b"empty key", 0, 0), true);
+    kv.apply(&incr(b"n", 2, 5), true);
+    kv.apply(&set(b"n", b"z", 3, 1), true);
+    kv.apply(&incr(b"n", 3, 2), true);
+    let out: Buf<u8> = Buf::new();
+    kv.encode(&mut out);
+    let back = Kv::decode(out.as_bytes()).expect("decodes");
+    assert_eq(back.len(), 3);
+    assert_eq(bulk(back.read(&Query::Get(bytes(b"a")))), Some(5));
+    assert_eq(bulk(back.read(&Query::Get(bytes(b"")))), Some(9));
+    // The sessions came back: retries answer the recorded replies.
+    assert_eq(int(back.apply(&incr(b"n", 2, 5), true)), 1);
+    assert_eq(fault(back.apply(&incr(b"n", 3, 2), true)), 1);
+    let again: Buf<u8> = Buf::new();
+    back.encode(&mut again);
+    assert_eq(again.len, out.len);
+    // Every proper prefix is refused.
+    for n in 0..out.len {
+        assert(Kv::decode(&out.as_bytes()[..n]).is_none(), "a prefix is malformed");
+    }
+}
+
+fn bytes(b: &[u8]) -> Buf<u8> with Alloc {
+    copy_bytes(b)
+}
+
+fn keys(a: &[u8], b: &[u8], c: &[u8]) -> Buf<Buf<u8>> with Alloc {
+    let ks: Buf<Buf<u8>> = Buf::new();
+    ks.push(bytes(a));
+    ks.push(bytes(b));
+    ks.push(bytes(c));
+    ks
+}
+
+fn no_session() -> Session {
+    Session { client: 0, seq: 0 }
+}
+
+fn set(k: &[u8], v: &[u8], client: u64, seq: u64) -> Entry with Alloc {
+    let s = Session { client: client, seq: seq };
+    Entry { term: types::Term::zero(), session: s, cmd: Command::Set(bytes(k), bytes(v)) }
+}
+
+fn incr(k: &[u8], client: u64, seq: u64) -> Entry with Alloc {
+    let s = Session { client: client, seq: seq };
+    Entry { term: types::Term::zero(), session: s, cmd: Command::Incr(bytes(k)) }
+}
+
+fn matches_done(r: Reply) -> Bool with Alloc {
+    match r {
+        Reply::Done => true,
+        _ => false,
+    }
+}
+
+fn int(r: Reply) -> Int with Alloc {
+    match r {
+        Reply::Integer(n) => n,
+        _ => -999,
+    }
+}
+
+// A bulk reply's length, `None` for a nil.
+fn bulk(r: Reply) -> Option<Int> with Alloc {
+    match r {
+        Reply::Bulk(Some(v)) => Some(Int::from(v.len.wrap::<u32>())),
+        _ => None,
+    }
+}
+
+// 1 for `NotInteger`, 2 for `Overflow`, 0 otherwise.
+fn fault(r: Reply) -> Int with Alloc {
+    match r {
+        Reply::Failed(Fault::NotInteger) => 1,
+        Reply::Failed(Fault::Overflow) => 2,
+        _ => 0,
+    }
+}

@@ -1,0 +1,41 @@
+// `std::debug::debug_str` and `put_debug_str` (decision 10707): bytes shown as Rust shows a
+// `str` with `{:?}`, each byte outside a well-formed sequence `\xHH` as Rust shows an `OsStr`
+// or a `Path` on Unix. Each expected text was printed by Rust 1.99.1's `{:?}` of
+// `OsStr::from_bytes(b)` and of `Path::new` of it, identical (the round's probe
+// /var/tmp/r10620/Text/rp/q.rs). Then `std::test::assert_not_contains` (decision 10710).
+use std::debug::{debug_str, debug_string};
+use std::string::{String};
+use std::test::{assert_contains, assert_eq, assert_ne, assert_not_contains, expect_panic};
+
+fn shows(b: &[u8], want: Str) with Panic, Alloc {
+    let s: String = debug_string(&debug_str(b));
+    assert_eq(s.as_bytes(), want.as_bytes());
+}
+
+fn main() -> Int with Panic, Alloc {
+    shows(b"a\"b\\c'", "\"a\\\"b\\\\c'\"");
+    shows(b"\x01\x7f\t\n\r\0", "\"\\u{1}\\u{7f}\\t\\n\\r\\0\"");
+    shows(b"a\xcc\x81", "\"a\\u{301}\"");
+    shows(b"\xcc\x81x", "\"\\u{301}x\"");
+    shows(b"\xff", "\"\\xFF\"");
+    shows(b"a\xffb\xe2\x82", "\"a\\xFFb\\xE2\\x82\"");
+    shows(b"\xe2\x82\xac\xed\xa0\x80", "\"\u{20AC}\\xED\\xA0\\x80\"");
+    shows(b"\xc2\xad\xe2\x80\x8b\xc2\xa0", "\"\\u{ad}\\u{200b}\\u{a0}\"");
+    shows(b"\xf0\x9f\x98\x80 ok", "\"\u{1F600} ok\"");
+    shows(b"", "\"\"");
+    shows(b"\xc0\xaf/etc", "\"\\xC0\\xAF/etc\"");
+    // Compared by bytes, so an assertion over UTF-8 output shows text.
+    assert_eq(debug_str(b"ab"), debug_str(b"ab"));
+    assert_ne(debug_str(b"ab"), debug_str(b"ac"));
+    assert_contains(b"haystack", b"st");
+    assert_not_contains(b"haystack", b"needle");
+    let m = expect_panic(|| -> Unit with Panic { assert_not_contains(b"haystack", b"st") });
+    assert_eq(m, "assert_not_contains failed");
+    let m = expect_panic(|| -> Unit with Panic { assert_not_contains(b"any", b"") });
+    assert_eq(m, "assert_not_contains failed");
+    assert_not_contains(b"a\tb", b"\t");
+    0
+}
+
+//> outcome: halt "assert_not_contains failed: haystack b\"a\\tb\", needle b\"\\t\"" at 36:5
+//> trace: fatal:assert_not_contains failed: haystack b"a\tb", needle b"\t"

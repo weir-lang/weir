@@ -1,0 +1,64 @@
+// The wall clock (`std::time::WallClock`): `SystemClock` reads the device's, which the simulated
+// world starts at 2001-09-09T01:46:40Z and moves exactly as completed timeouts move its clock, so
+// a 5 ms sleep under `std::task::Pool` moves `Timestamp::now()` by exactly 5 ms, what the pool's
+// `Clock` measures. (`std::time`'s `sleep` and `Instant` take `Clock: any`, which a pool's
+// migrating `Tasks` is not, so its ops are called here.) `std::sim::SimWallClock` follows the
+// `Clock` in scope: under `SimClock` and under a world each sleep moves it. An HTTP date's
+// two-digit year is placed against the moment `Timestamp::now()` reads, which for a clock set in
+// 1950 is the century before.
+use std::calendar::{Timestamp};
+use std::sim::{Draws, SimClock, SimWallClock, world};
+use std::string::{println};
+use std::task::{Pool};
+use std::test::{assert_eq, assert_ok};
+use std::time::{Clock, Duration, SystemClock, WallClock, sleep};
+
+// The moment `WallClock` reads now, as RFC 3339 text.
+fn stamp() with WallClock, Stdout {
+    println(&f"{Timestamp::now()}")
+}
+
+fn main() with Alloc, Reactor, Sys, Threads, Stdout, Panic {
+    with SystemClock {
+        stamp();
+        let span = atomic(0);
+        with Pool(slots(), 1, atomic(false)) {
+            let t0 = Timestamp::now();
+            let i0 = Clock.now();
+            Clock.sleep(5000000);
+            let moved = Timestamp::now().duration_since(t0);
+            assert_eq(moved.as_nanos(), Clock.now() -% i0);
+            span.store(moved.as_nanos(), SeqCst)
+        };
+        assert_eq(span.load(SeqCst), 5000000);
+        stamp()
+    };
+    let t = assert_ok(Timestamp::parse_rfc3339(b"1950-06-01T00:00:00Z"));
+    with SimClock(0) {
+        with SimWallClock(t) {
+            stamp();
+            sleep(Duration::from_secs(90));
+            stamp();
+            let now = Timestamp::now();
+            let old = Timestamp::parse_http_date(b"Tuesday, 01-Jan-01 00:00:00 GMT", now);
+            println(&f"{assert_ok(old)}")
+        }
+    };
+    let late = world(0, Draws::Seed(1), || {
+        with SimWallClock(t) {
+            spawn(|| sleep(Duration::from_secs(3600)));
+            sleep(Duration::from_secs(60));
+            Timestamp::now()
+        }
+    });
+    println(&f"{late}")
+}
+
+//> 2001-09-09T01:46:40Z
+//> 2001-09-09T01:46:40.005Z
+//> 1950-06-01T00:00:00Z
+//> 1950-06-01T00:01:30Z
+//> 1901-01-01T00:00:00Z
+//> 1950-06-01T00:01:00Z
+//> outcome: value ()
+//> trace:

@@ -1,0 +1,1007 @@
+//! The calendar: dates, times of day and moments in UTC, and their text in RFC 3339 and HTTP's
+//! date forms. It needs no clock, as chrono and jiff need none: `std::time` is the clock and its
+//! spans (`Duration`, `Instant`, `Clock`), and a moment here moves by a `Duration`.
+//!
+//! [`Timestamp`] is seconds and nanoseconds since the Unix epoch, UTC with no leap seconds
+//! (POSIX time, Rust's `SystemTime`), over the whole range of `i64` seconds but the partial days
+//! at its two ends; [`Date`], [`Time`] and [`DateTime`] are its proleptic Gregorian civil form,
+//! by Howard Hinnant's day algorithms. [`Timestamp::parse_rfc3339`] and
+//! [`Timestamp::parse_http_date`] read RFC 3339 and RFC 9110's three date forms strictly,
+//! answering `std::time::ParseError` as `Duration::parse` does, and `Display` writes RFC 3339
+//! (`2026-11-26T19:20:41.483Z`) and, through [`HttpDate`], RFC 9110's IMF-fixdate. Every type
+//! here with a `Display` impl has `append_to`, its text appended to a `Buf<u8>` in any region; a
+//! `String` takes it with `push_fmt`. [`Timestamp::now`] reads the wall clock, a
+//! `std::time::WallClock` capability in the caller's row. Nothing here panics.
+// Decisions 10550–10559. Days from civil and back are Howard Hinnant's `days_from_civil` and
+// `civil_from_days` [from "chrono-Compatible Low-Level Date Algorithms", public domain], every
+// intermediate in range for the days `Date` allows, so they wrap nowhere.
+use buf::{Buf};
+use bytes::{decimal_tail, is_ascii_digit};
+use cmp::{Eq, Ord, Hash, DeriveEq, DeriveOrd, DeriveHash};
+use debug::{Debug, DeriveDebug};
+use option::{};
+use result::{};
+use string::{Display, Fmt, Utf8View};
+use time::{Duration, Malformed, OutOfRange, ParseError, WallClock};
+
+const NANOS: Int = 1000000000;
+
+// `MIN_DAY` and `MAX_DAY` are the first and last whole days of `i64` seconds, from the Unix
+// epoch; `MIN_SECS` and `MAX_SECS` their first and last seconds.
+const MIN_DAY: Int = -106751991167300;
+const MAX_DAY: Int = 106751991167299;
+const MIN_SECS: Int = -9223372036854720000;
+const MAX_SECS: Int = 9223372036854719999;
+
+const MONTH_DAYS: [u8; 12] = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+
+const MONTH_NAMES: [Str; 12] = [
+    "Jan",
+    "Feb",
+    "Mar",
+    "Apr",
+    "May",
+    "Jun",
+    "Jul",
+    "Aug",
+    "Sep",
+    "Oct",
+    "Nov",
+    "Dec",
+];
+
+const DAY_NAMES: [Str; 7] = [
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+    "Sunday",
+];
+
+// `a` divided by `b`, rounded down (dedupe with `div_euclid` at merge: for `b > 0` they agree).
+fn div_floor(a: Int, b: Int) -> Int requires 0 < b {
+    let q = a / b;
+    if a % b < 0 { q -% 1 } else { q }
+}
+
+// `a` modulo `b`, in `0..b` (`rem_euclid` for `b > 0`).
+fn rem_floor(a: Int, b: Int) -> Int requires 0 < b {
+    let r = a % b;
+    if r < 0 { r +% b } else { r }
+}
+
+/// A day of the week, Monday first as ISO 8601 counts. No `Ord`: weeks start on different days.
+pub enum Weekday: copy forget {
+    /// Monday.
+    Monday,
+    /// Tuesday.
+    Tuesday,
+    /// Wednesday.
+    Wednesday,
+    /// Thursday: 1970-01-01 was one.
+    Thursday,
+    /// Friday.
+    Friday,
+    /// Saturday.
+    Saturday,
+    /// Sunday.
+    Sunday,
+}
+
+impl Eq for Weekday = DeriveEq;
+
+impl Hash for Weekday = DeriveHash;
+
+impl Debug for Weekday = DeriveDebug;
+
+// The weekday `i` days after Monday, `i` in `0..7`.
+fn weekday_of(i: Int) -> Weekday {
+    match i {
+        0 => Monday,
+        1 => Tuesday,
+        2 => Wednesday,
+        3 => Thursday,
+        4 => Friday,
+        5 => Saturday,
+        _ => Sunday,
+    }
+}
+
+impl Weekday {
+    /// 1 for Monday to 7 for Sunday (ISO 8601).
+    pub fn number_from_monday(self) -> u8 {
+        match self {
+            Monday => 1,
+            Tuesday => 2,
+            Wednesday => 3,
+            Thursday => 4,
+            Friday => 5,
+            Saturday => 6,
+            Sunday => 7,
+        }
+    }
+
+    /// 1 for Sunday to 7 for Saturday.
+    pub fn number_from_sunday(self) -> u8 {
+        let n = self.number_from_monday();
+        if n == 7 { 1 } else { n +% 1 }
+    }
+
+    /// Its English name, `Monday`.
+    pub fn name(self) -> Str {
+        DAY_NAMES[usize::from(clamp_day(self.number_from_monday()))]
+    }
+
+    /// Its first three letters, `Mon`, as HTTP dates write it.
+    pub fn short_name(self) -> &[u8] {
+        let s = self.name().as_bytes();
+        if 3 <= s.len() { &s[..3] } else { s }
+    }
+}
+
+// A weekday's index into `DAY_NAMES` from its number from Monday.
+fn clamp_day(n: u8) -> u8 ensures result < 7 {
+    if 1 <= n && n <= 7 { n - 1 } else { 0 }
+}
+
+/// Whether `year` of the proleptic Gregorian calendar has a 29 February: divisible by 4 and not
+/// by 100, or by 400 (2000 is, 1900 and 2100 are not; year 0, 1 BC, is).
+pub fn is_leap_year(year: Int) -> Bool {
+    year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+}
+
+/// How many days `month` (1 to 12) of `year` has, or `None` for another month.
+pub fn days_in_month(year: Int, month: u8) -> Option<u8> {
+    if month < 1 || 12 < month { return None };
+    let i = usize::from(month -% 1);
+    if i < 12 {
+        if i == 1 && is_leap_year(year) { Some(29) } else { Some(MONTH_DAYS[i]) }
+    } else {
+        None
+    }
+}
+
+// Days from 1970-01-01 to the valid date `y-m-d`, with `y` in `Date`'s range (Hinnant).
+fn days_from_civil(y: Int, m: u8, d: u8) -> Int {
+    let y = if m <= 2 { y -% 1 } else { y };
+    let era = div_floor(y, 400);
+    let yoe = y -% era *% 400;
+    let mp = if 2 < m { Int::from(m) -% 3 } else { Int::from(m) +% 9 };
+    let doy = (153 *% mp +% 2) / 5 +% Int::from(d) -% 1;
+    let doe = yoe *% 365 +% yoe / 4 -% yoe / 100 +% doy;
+    era *% 146097 +% doe -% 719468
+}
+
+// The date `z` days from 1970-01-01, `z` in `MIN_DAY..=MAX_DAY` (Hinnant).
+fn civil_from_days(z: Int) -> Date {
+    let z = z +% 719468;
+    let era = div_floor(z, 146097);
+    let doe = z -% era *% 146097;
+    let yoe = (doe -% doe / 1460 +% doe / 36524 -% doe / 146096) / 365;
+    let doy = doe -% (365 *% yoe +% yoe / 4 -% yoe / 100);
+    let mp = (5 *% doy +% 2) / 153;
+    let d = doy -% (153 *% mp +% 2) / 5 +% 1;
+    let m = if mp < 10 { mp +% 3 } else { mp -% 9 };
+    let y = yoe +% era *% 400 +% if m <= 2 { 1 } else { 0 };
+    Date { year: y, month: m.wrap::<u8>(), day: d.wrap::<u8>() }
+}
+
+/// A day of the proleptic Gregorian calendar, from `Date::MIN` to `Date::MAX`: the days
+/// [`Timestamp`] covers. Valid by construction ([`Date::new`] answers `None` for 2023-02-29);
+/// ordered by time. `Display` writes `2026-11-26`, a year outside 0 to 9999 with a sign and at
+/// least six digits (`+012345-01-01`, `-000001-12-31`), ISO 8601's expanded form.
+pub struct Date: copy forget {
+    year: Int,
+    month: u8,
+    day: u8,
+}
+
+impl Eq for Date = DeriveEq;
+
+impl Ord for Date = DeriveOrd;
+
+impl Hash for Date = DeriveHash;
+
+impl Date {
+    /// The first day [`Timestamp`] covers whole, -292277022657-01-28.
+    pub const MIN: Date = Date { year: -292277022657, month: 1, day: 28 };
+    /// The last day [`Timestamp`] covers whole, 292277026596-12-03.
+    pub const MAX: Date = Date { year: 292277026596, month: 12, day: 3 };
+    /// 1970-01-01, day 0 of [`Date::unix_days`].
+    pub const UNIX_EPOCH: Date = Date { year: 1970, month: 1, day: 1 };
+
+    /// The date `year-month-day`, or `None` when the month has no such day or the date is
+    /// outside `Date::MIN..=Date::MAX`. O(1).
+    pub fn new(year: Int, month: u8, day: u8) -> Option<Date> {
+        let dim = days_in_month(year, month)?;
+        if day < 1 || dim < day { return None };
+        let d = Date { year, month, day };
+        if d < Date::MIN || Date::MAX < d { None } else { Some(d) }
+    }
+
+    /// The date `days` after 1970-01-01 (before it when negative), or `None` outside the range.
+    /// O(1).
+    pub fn from_unix_days(days: Int) -> Option<Date> {
+        if days < MIN_DAY || MAX_DAY < days { None } else { Some(civil_from_days(days)) }
+    }
+
+    /// Days from 1970-01-01 to it, negative before. O(1).
+    pub fn unix_days(self) -> Int {
+        days_from_civil(self.year, self.month, self.day)
+    }
+
+    /// Its year: 0 is 1 BC, -1 is 2 BC.
+    pub fn year(self) -> Int {
+        self.year
+    }
+
+    /// Its month, 1 to 12.
+    pub fn month(self) -> u8 {
+        self.month
+    }
+
+    /// Its day of the month, from 1.
+    pub fn day(self) -> u8 {
+        self.day
+    }
+
+    /// The day of the week it falls on.
+    pub fn weekday(self) -> Weekday {
+        weekday_of(rem_floor(self.unix_days() +% 3, 7))
+    }
+
+    /// Its day of the year, 1 to 366.
+    pub fn day_of_year(self) -> u16 {
+        let jan1 = days_from_civil(self.year, 1, 1);
+        (self.unix_days() -% jan1 +% 1).wrap::<u16>()
+    }
+
+    /// The date `n` days later (earlier when negative), or `None` outside the range. O(1).
+    pub fn checked_add_days(self, n: Int) -> Option<Date> {
+        Date::from_unix_days(self.unix_days().checked_add(n)?)
+    }
+
+    /// Its `Display` text appended to `out`, in `out`'s region: at most one allocation.
+    pub fn append_to<r>(self, out: &mut Buf<u8> in r) with Alloc in r {
+        let t = Text::new();
+        t.date(self);
+        t.append(out)
+    }
+}
+
+impl Display for Date {
+    fn fmt(&self) with Fmt {
+        let t = Text::new();
+        t.date(*self);
+        t.put()
+    }
+}
+
+impl Debug for Date {
+    fn debug(&self) with Fmt {
+        self.fmt()
+    }
+}
+
+/// A time of day in UTC, to the nanosecond, with no leap second: 00:00:00 to
+/// 23:59:59.999999999. Ordered; `Display` writes `19:20:41`, with `.483`, `.483100` or
+/// `.483100200` when it has a fraction (the fewest groups of three digits that hold it).
+pub struct Time: copy forget {
+    hour: u8,
+    minute: u8,
+    second: u8,
+    nanosecond: u32,
+}
+
+impl Eq for Time = DeriveEq;
+
+impl Ord for Time = DeriveOrd;
+
+impl Hash for Time = DeriveHash;
+
+impl Time {
+    /// 00:00:00.
+    pub const MIDNIGHT: Time = Time { hour: 0, minute: 0, second: 0, nanosecond: 0 };
+
+    /// The time `hour:minute:second` and `nanosecond` past it, or `None` unless `hour < 24`,
+    /// `minute < 60`, `second < 60` and `nanosecond < 1000000000`.
+    pub fn new(hour: u8, minute: u8, second: u8, nanosecond: u32) -> Option<Time> {
+        if hour < 24 && minute < 60 && second < 60 && nanosecond < 1000000000 {
+            Some(Time { hour, minute, second, nanosecond })
+        } else {
+            None
+        }
+    }
+
+    /// Its hour, 0 to 23.
+    pub fn hour(self) -> u8 {
+        self.hour
+    }
+
+    /// Its minute, 0 to 59.
+    pub fn minute(self) -> u8 {
+        self.minute
+    }
+
+    /// Its second, 0 to 59.
+    pub fn second(self) -> u8 {
+        self.second
+    }
+
+    /// The nanoseconds past its second, 0 to 999999999.
+    pub fn nanosecond(self) -> u32 {
+        self.nanosecond
+    }
+
+    /// Its `Display` text appended to `out`, in `out`'s region: at most one allocation.
+    pub fn append_to<r>(self, out: &mut Buf<u8> in r) with Alloc in r {
+        let t = Text::new();
+        t.time(self);
+        t.append(out)
+    }
+}
+
+impl Display for Time {
+    fn fmt(&self) with Fmt {
+        let t = Text::new();
+        t.time(*self);
+        t.put()
+    }
+}
+
+impl Debug for Time {
+    fn debug(&self) with Fmt {
+        self.fmt()
+    }
+}
+
+/// A [`Date`] and a [`Time`] in UTC: the civil form of a [`Timestamp`], each the other's by
+/// [`DateTime::to_timestamp`] and [`Timestamp::to_date_time`]. Ordered; `Display` writes RFC
+/// 3339, `2026-11-26T19:20:41.483Z`.
+pub struct DateTime: copy forget {
+    date: Date,
+    time: Time,
+}
+
+impl Eq for DateTime = DeriveEq;
+
+impl Ord for DateTime = DeriveOrd;
+
+impl Hash for DateTime = DeriveHash;
+
+impl DateTime {
+    /// `time` on `date`, in UTC.
+    pub fn new(date: Date, time: Time) -> DateTime {
+        DateTime { date, time }
+    }
+
+    /// Its day.
+    pub fn date(self) -> Date {
+        self.date
+    }
+
+    /// Its time of day.
+    pub fn time(self) -> Time {
+        self.time
+    }
+
+    /// The same moment as a [`Timestamp`]: total, since [`Date`]'s range is the timestamp's.
+    pub fn to_timestamp(self) -> Timestamp {
+        let t = self.time;
+        let sod = Int::from(t.hour) *% 3600 +% Int::from(t.minute) *% 60 +% Int::from(t.second);
+        Timestamp { secs: self.date.unix_days() *% 86400 +% sod, nanos: t.nanosecond }
+    }
+
+    /// Its `Display` text appended to `out`, in `out`'s region: at most one allocation.
+    pub fn append_to<r>(self, out: &mut Buf<u8> in r) with Alloc in r {
+        let t = Text::new();
+        t.date_time(self);
+        t.append(out)
+    }
+}
+
+impl Display for DateTime {
+    fn fmt(&self) with Fmt {
+        let t = Text::new();
+        t.date_time(*self);
+        t.put()
+    }
+}
+
+impl Debug for DateTime {
+    fn debug(&self) with Fmt {
+        self.fmt()
+    }
+}
+
+/// A moment in UTC as POSIX counts it: seconds since 1970-01-01T00:00:00Z, which skip leap
+/// seconds, and nanoseconds past them, from `Timestamp::MIN` to `Timestamp::MAX` (the whole
+/// days of `i64` seconds, about ±292 billion years). Ordered; `Display` writes RFC 3339 in UTC
+/// (`2026-11-26T19:20:41.483Z`; see [`Date`] for years outside 0 to 9999). Its civil form is
+/// [`Timestamp::to_date_time`].
+pub struct Timestamp: copy forget {
+    secs: Int,
+    nanos: u32,
+}
+
+impl Eq for Timestamp = DeriveEq;
+
+impl Ord for Timestamp = DeriveOrd;
+
+impl Hash for Timestamp = DeriveHash;
+
+impl Timestamp {
+    /// 1970-01-01T00:00:00Z.
+    pub const UNIX_EPOCH: Timestamp = Timestamp { secs: 0, nanos: 0 };
+    /// The first moment, `Date::MIN` at midnight.
+    pub const MIN: Timestamp = Timestamp { secs: MIN_SECS, nanos: 0 };
+    /// The last moment, the last nanosecond of `Date::MAX`.
+    pub const MAX: Timestamp = Timestamp { secs: MAX_SECS, nanos: 999999999 };
+
+    /// Now, as the [`WallClock`] in scope reads it (Rust's `SystemTime::now`, with the clock a
+    /// capability rather than ambient): the host's under `std::time::SystemClock`, a test's
+    /// under `std::sim::SimWallClock`. Two readings may go backwards when the host's clock is
+    /// set; a span is measured with `std::time::Instant`.
+    pub fn now() -> Timestamp with WallClock {
+        Timestamp::from_nanos(WallClock.now())
+    }
+
+    /// `secs` seconds and `nanos` nanoseconds after the epoch, or `None` unless `nanos` is below
+    /// 1000000000 and the moment is in range.
+    pub fn new(secs: Int, nanos: u32) -> Option<Timestamp> {
+        if nanos < 1000000000 && MIN_SECS <= secs && secs <= MAX_SECS {
+            Some(Timestamp { secs, nanos })
+        } else {
+            None
+        }
+    }
+
+    /// `secs` seconds after the epoch, or `None` out of range.
+    pub fn from_secs(secs: Int) -> Option<Timestamp> {
+        Timestamp::new(secs, 0)
+    }
+
+    /// `ms` milliseconds after the epoch: every `Int` is in range.
+    pub fn from_millis(ms: Int) -> Timestamp {
+        let s = div_floor(ms, 1000);
+        Timestamp { secs: s, nanos: (rem_floor(ms, 1000) *% 1000000).wrap::<u32>() }
+    }
+
+    /// `ns` nanoseconds after the epoch: every `Int` is in range.
+    pub fn from_nanos(ns: Int) -> Timestamp {
+        Timestamp { secs: div_floor(ns, NANOS), nanos: rem_floor(ns, NANOS).wrap::<u32>() }
+    }
+
+    /// Whole seconds since the epoch, rounded down: -0.5 s is -1 with 500000000 nanoseconds.
+    pub fn as_secs(self) -> Int {
+        self.secs
+    }
+
+    /// The nanoseconds past [`Timestamp::as_secs`], 0 to 999999999.
+    pub fn subsec_nanos(self) -> u32 {
+        self.nanos
+    }
+
+    /// The moment `d` later (earlier when `d` is negative), or `None` out of range.
+    pub fn checked_add(self, d: Duration) -> Option<Timestamp> {
+        let ns = d.as_nanos();
+        let s = self.secs.checked_add(ns / NANOS)?;
+        let n = Int::from(self.nanos) +% ns % NANOS;
+        let (s, n) = if n < 0 {
+            (s.checked_sub(1)?, n +% NANOS)
+        } else if NANOS <= n {
+            (s.checked_add(1)?, n -% NANOS)
+        } else {
+            (s, n)
+        };
+        Timestamp::new(s, n.wrap::<u32>())
+    }
+
+    /// The moment `d` later, saturating at `Timestamp::MIN` and `Timestamp::MAX`.
+    pub fn saturating_add(self, d: Duration) -> Timestamp {
+        match self.checked_add(d) {
+            Some(t) => t,
+            None => if d.is_negative() { Timestamp::MIN } else { Timestamp::MAX },
+        }
+    }
+
+    /// The moment `d` earlier, or `None` out of range.
+    pub fn checked_sub(self, d: Duration) -> Option<Timestamp> {
+        self.checked_add(d.neg())
+    }
+
+    /// The moment `d` earlier, saturating at `Timestamp::MIN` and `Timestamp::MAX`.
+    pub fn saturating_sub(self, d: Duration) -> Timestamp {
+        self.saturating_add(d.neg())
+    }
+
+    /// The span from `earlier` to `self`, or `None` when it is outside [`Duration`]'s range
+    /// (moments more than 292 years apart).
+    pub fn checked_duration_since(self, earlier: Timestamp) -> Option<Duration> {
+        let s = self.secs.checked_sub(earlier.secs)?;
+        let n = Int::from(self.nanos) -% Int::from(earlier.nanos);
+        Duration::checked_from_nanos(s.checked_mul(NANOS)?.checked_add(n)?)
+    }
+
+    /// The span from `earlier` to `self`, negative when `earlier` is later, saturating at
+    /// `Duration::MIN` and `Duration::MAX`.
+    pub fn duration_since(self, earlier: Timestamp) -> Duration {
+        match self.checked_duration_since(earlier) {
+            Some(d) => d,
+            None => if self < earlier { Duration::MIN } else { Duration::MAX },
+        }
+    }
+
+    /// Its date and time of day in UTC: total over the range. O(1).
+    pub fn to_date_time(self) -> DateTime {
+        let sod = rem_floor(self.secs, 86400);
+        let date = civil_from_days(div_floor(self.secs, 86400));
+        let time = Time {
+            hour: (sod / 3600).wrap::<u8>(),
+            minute: (sod / 60 % 60).wrap::<u8>(),
+            second: (sod % 60).wrap::<u8>(),
+            nanosecond: self.nanos,
+        };
+        DateTime { date, time }
+    }
+
+    /// Its IMF-fixdate (RFC 9110 §5.6.7), `Sun, 06 Nov 1994 08:49:37 GMT`, the form an HTTP
+    /// field carries, its fraction dropped; `None` for a year outside 0 to 9999, which the
+    /// form's four digits cannot write.
+    pub fn http_date(self) -> Option<HttpDate> {
+        let y = self.to_date_time().date.year;
+        if 0 <= y && y <= 9999 { Some(HttpDate { t: self }) } else { None }
+    }
+
+    /// Reads an RFC 3339 date-time (§5.6), `2026-11-26T19:20:41.483Z`: a four-digit year, `T` or
+    /// `t`, a fraction of 1 to 9 digits (more only when the rest are zeros: a nanosecond holds
+    /// no more), and `Z`, `z` or an offset `+hh:mm`/`-hh:mm` (`-00:00` too), which the answer is
+    /// normalized from to UTC. A leap second, `:60`, is accepted only at 23:59 UTC on a month's
+    /// last day, and is the last nanosecond of that minute, as POSIX time has no room for it;
+    /// a space for `T`, and every other liberty RFC 3339 leaves to agreement, is
+    /// `Err(Malformed(i))`. O(n), no allocation.
+    pub fn parse_rfc3339(b: &[u8]) -> Result<Timestamp, ParseError> {
+        let year = digits(b, 0, 4)?;
+        literal(b, 4, b'-')?;
+        let month = digits(b, 5, 2)?;
+        literal(b, 7, b'-')?;
+        let day = digits(b, 8, 2)?;
+        if b.len() <= 10 { return Err(Malformed(b.len())) };
+        if b[10] != b'T' && b[10] != b't' { return Err(Malformed(10)) };
+        let hour = digits(b, 11, 2)?;
+        literal(b, 13, b':')?;
+        let minute = digits(b, 14, 2)?;
+        literal(b, 16, b':')?;
+        let second = digits(b, 17, 2)?;
+        let n = b.len();
+        let i: usize = 19;
+        let nanos: Int = 0;
+        if i < n && b[i] == b'.' {
+            i = 20;
+            let k: usize = 0;
+            while i < n && is_ascii_digit(b[i]) {
+                let v = Int::from(b[i] -% b'0');
+                if k < 9 { nanos = nanos *% 10 +% v } else if v != 0 { return Err(OutOfRange(i)) };
+                k +%= 1;
+                i += 1
+            };
+            if k == 0 { return Err(Malformed(i)) };
+            for _ in k..9 { nanos = nanos *% 10 }
+        };
+        if n <= i { return Err(Malformed(n)) };
+        let offset: Int = 0;
+        let c = b[i];
+        if c == b'Z' || c == b'z' {
+            i += 1
+        } else if c == b'+' || c == b'-' {
+            let oh = digits(b, i +% 1, 2)?;
+            literal(b, i +% 3, b':')?;
+            let om = digits(b, i +% 4, 2)?;
+            if 23 < oh { return Err(OutOfRange(i +% 1)) };
+            if 59 < om { return Err(OutOfRange(i +% 4)) };
+            offset = oh *% 3600 +% om *% 60;
+            if c == b'-' { offset = 0 -% offset };
+            i +%= 6
+        } else {
+            return Err(Malformed(i))
+        };
+        if i != n { return Err(Malformed(i)) };
+        let f = Fields {
+            year,
+            month,
+            day,
+            hour,
+            minute,
+            second,
+            at_month: 5,
+            at_day: 8,
+            at_hour: 11,
+            at_minute: 14,
+            at_second: 17,
+        };
+        f.moment(offset, nanos)
+    }
+
+    /// Reads an HTTP date (RFC 9110 §5.6.7) in any of the three forms a recipient must accept:
+    /// IMF-fixdate `Sun, 06 Nov 1994 08:49:37 GMT`, the obsolete RFC 850 form `Sunday,
+    /// 06-Nov-94 08:49:37 GMT` and C's asctime form `Sun Nov  6 08:49:37 1994`. Names are
+    /// case-sensitive and the weekday must be the date's (`Err(OutOfRange(0))` otherwise, as
+    /// RFC 5322 §3.3 requires). An RFC 850 two-digit year is the latest year with those digits
+    /// at most fifty years past `now`'s, the RFC's rule, which needs the current time: pass
+    /// [`Timestamp::now`], read once, or any moment of the era the text comes from. A leap
+    /// second, `:60`, is read as [`Timestamp::parse_rfc3339`] reads it. O(n), no allocation.
+    pub fn parse_http_date(b: &[u8], now: Timestamp) -> Result<Timestamp, ParseError> {
+        if 4 <= b.len() && b[3] == b',' { return imf_fixdate(b) };
+        if 4 <= b.len() && b[3] == b' ' { return asctime(b) };
+        rfc850(b, now.to_date_time().date.year)
+    }
+
+    /// Its `Display` text appended to `out`, in `out`'s region: at most one allocation.
+    pub fn append_to<r>(self, out: &mut Buf<u8> in r) with Alloc in r {
+        self.to_date_time().append_to(out)
+    }
+}
+
+impl Display for Timestamp {
+    fn fmt(&self) with Fmt {
+        self.to_date_time().fmt()
+    }
+}
+
+impl Debug for Timestamp {
+    fn debug(&self) with Fmt {
+        self.fmt()
+    }
+}
+
+/// A [`Timestamp`] whose `Display` is RFC 9110's IMF-fixdate, `Sun, 06 Nov 1994 08:49:37 GMT`:
+/// made by [`Timestamp::http_date`], which vouches for its four-digit year.
+pub struct HttpDate: copy forget {
+    t: Timestamp,
+}
+
+impl HttpDate {
+    /// Its `Display` text appended to `out`, in `out`'s region: at most one allocation.
+    pub fn append_to<r>(self, out: &mut Buf<u8> in r) with Alloc in r {
+        let t = Text::new();
+        t.http(self.t.to_date_time());
+        t.append(out)
+    }
+}
+
+impl Display for HttpDate {
+    fn fmt(&self) with Fmt {
+        let t = Text::new();
+        t.http(self.t.to_date_time());
+        t.put()
+    }
+}
+
+impl Debug for HttpDate {
+    fn debug(&self) with Fmt {
+        self.fmt()
+    }
+}
+
+// The fields of a parsed date-time and the index each starts at, for its range error.
+struct Fields: copy forget {
+    year: Int,
+    month: Int,
+    day: Int,
+    hour: Int,
+    minute: Int,
+    second: Int,
+    at_month: usize,
+    at_day: usize,
+    at_hour: usize,
+    at_minute: usize,
+    at_second: usize,
+}
+
+impl Fields {
+    // The fields, in a zone `offset` seconds east of UTC, as a UTC moment `nanos` past its
+    // second: each field in range, `:60` only at 23:59 UTC of a month's last day.
+    fn moment(self, offset: Int, nanos: Int) -> Result<Timestamp, ParseError> {
+        if self.month < 1 || 12 < self.month { return Err(OutOfRange(self.at_month)) };
+        let month = self.month.wrap::<u8>();
+        let Some(dim) = days_in_month(self.year, month) else {
+            return Err(OutOfRange(self.at_month))
+        };
+        if self.day < 1 || Int::from(dim) < self.day { return Err(OutOfRange(self.at_day)) };
+        if 23 < self.hour { return Err(OutOfRange(self.at_hour)) };
+        if 59 < self.minute { return Err(OutOfRange(self.at_minute)) };
+        if 60 < self.second { return Err(OutOfRange(self.at_second)) };
+        let leap = self.second == 60;
+        let s = if leap { 59 } else { self.second };
+        let days = days_from_civil(self.year, month, self.day.wrap::<u8>());
+        let secs = days *% 86400 +% self.hour *% 3600 +% self.minute *% 60 +% s -% offset;
+        if leap {
+            let last = civil_from_days(div_floor(secs, 86400) +% 1).day == 1;
+            if rem_floor(secs, 86400) != 86399 || !last { return Err(OutOfRange(self.at_second)) };
+            return Ok(Timestamp { secs, nanos: 999999999 })
+        };
+        Ok(Timestamp { secs, nanos: nanos.wrap::<u32>() })
+    }
+}
+
+// The value of the `n` ASCII digits at `b[i..]`, or where they stop.
+fn digits(b: &[u8], i: usize, n: usize) -> Result<Int, ParseError> {
+    let v: Int = 0;
+    for k in 0..n {
+        let j = i +% k;
+        if b.len() <= j { return Err(Malformed(b.len())) };
+        let c = b[j];
+        if !is_ascii_digit(c) { return Err(Malformed(j)) };
+        v = v *% 10 +% Int::from(c -% b'0')
+    };
+    Ok(v)
+}
+
+// `Ok` when `b[i]` is `c`.
+fn literal(b: &[u8], i: usize, c: u8) -> Result<Unit, ParseError> {
+    if b.len() <= i { return Err(Malformed(b.len())) };
+    if b[i] != c { Err(Malformed(i)) } else { Ok(()) }
+}
+
+// `Ok` when `b[i..]` starts with `s`; else the first byte that differs.
+fn literals(b: &[u8], i: usize, s: &[u8]) -> Result<Unit, ParseError> {
+    for k in 0..s.len() { literal(b, i +% k, s[k])? };
+    Ok(())
+}
+
+// The month whose three-letter name is at `b[i..]`, 1 to 12.
+fn month_at(b: &[u8], i: usize) -> Result<Int, ParseError> {
+    for m in 0..12 {
+        let name = MONTH_NAMES[m].as_bytes();
+        if literals(b, i, name).is_ok() { return Ok(Int::from(m.wrap::<u8>()) +% 1) }
+    };
+    if b.len() <= i { Err(Malformed(b.len())) } else { Err(Malformed(i)) }
+}
+
+// The weekday whose three-letter name is at `b[i..]`.
+fn short_day_at(b: &[u8], i: usize) -> Result<Weekday, ParseError> {
+    for d in 0..7 {
+        let w = weekday_of(Int::from(d.wrap::<u8>()));
+        if literals(b, i, w.short_name()).is_ok() { return Ok(w) }
+    };
+    if b.len() <= i { Err(Malformed(b.len())) } else { Err(Malformed(i)) }
+}
+
+// `hh:mm:ss` at `b[i..]`.
+fn clock_at(b: &[u8], i: usize) -> Result<(Int, Int, Int), ParseError> {
+    let h = digits(b, i, 2)?;
+    literal(b, i +% 2, b':')?;
+    let m = digits(b, i +% 3, 2)?;
+    literal(b, i +% 5, b':')?;
+    let s = digits(b, i +% 6, 2)?;
+    Ok((h, m, s))
+}
+
+// `Ok` when `b` is `end` bytes long.
+fn ends(b: &[u8], end: usize) -> Result<Unit, ParseError> {
+    if b.len() == end {
+        Ok(())
+    } else if b.len() < end {
+        Err(Malformed(b.len()))
+    } else {
+        Err(Malformed(end))
+    }
+}
+
+// The moment of an HTTP date's fields, in GMT, when its weekday is `w`'s.
+fn http_moment(f: Fields, w: Weekday) -> Result<Timestamp, ParseError> {
+    let t = f.moment(0, 0)?;
+    if t.to_date_time().date.weekday() != w { return Err(OutOfRange(0)) };
+    Ok(t)
+}
+
+// `Sun, 06 Nov 1994 08:49:37 GMT`.
+fn imf_fixdate(b: &[u8]) -> Result<Timestamp, ParseError> {
+    let w = short_day_at(b, 0)?;
+    literals(b, 3, b", ")?;
+    let day = digits(b, 5, 2)?;
+    literal(b, 7, b' ')?;
+    let month = month_at(b, 8)?;
+    literal(b, 11, b' ')?;
+    let year = digits(b, 12, 4)?;
+    literal(b, 16, b' ')?;
+    let (hour, minute, second) = clock_at(b, 17)?;
+    literals(b, 25, b" GMT")?;
+    ends(b, 29)?;
+    let f = Fields {
+        year,
+        month,
+        day,
+        hour,
+        minute,
+        second,
+        at_month: 8,
+        at_day: 5,
+        at_hour: 17,
+        at_minute: 20,
+        at_second: 23,
+    };
+    http_moment(f, w)
+}
+
+// `Sun Nov  6 08:49:37 1994`: the day is two digits or a space and one.
+fn asctime(b: &[u8]) -> Result<Timestamp, ParseError> {
+    let w = short_day_at(b, 0)?;
+    literal(b, 3, b' ')?;
+    let month = month_at(b, 4)?;
+    literal(b, 7, b' ')?;
+    let day = if 8 < b.len() && b[8] == b' ' { digits(b, 9, 1)? } else { digits(b, 8, 2)? };
+    literal(b, 10, b' ')?;
+    let (hour, minute, second) = clock_at(b, 11)?;
+    literal(b, 19, b' ')?;
+    let year = digits(b, 20, 4)?;
+    ends(b, 24)?;
+    let f = Fields {
+        year,
+        month,
+        day,
+        hour,
+        minute,
+        second,
+        at_month: 4,
+        at_day: 8,
+        at_hour: 11,
+        at_minute: 14,
+        at_second: 17,
+    };
+    http_moment(f, w)
+}
+
+// `Sunday, 06-Nov-94 08:49:37 GMT`, its year in the fifty years either side of `now`.
+fn rfc850(b: &[u8], now: Int) -> Result<Timestamp, ParseError> {
+    // The full day name; `"Sunday "` is refused at its space, a name of none at byte 0.
+    let found: Option<(Weekday, usize)> = None;
+    for d in 0..7 {
+        let w = weekday_of(Int::from(d.wrap::<u8>()));
+        let name = w.name().as_bytes();
+        if literals(b, 0, name).is_ok() { found = Some((w, name.len())) }
+    };
+    let Some((w, i)) = found else { return Err(Malformed(0)) };
+    literals(b, i, b", ")?;
+    let p = i +% 2;
+    let day = digits(b, p, 2)?;
+    literal(b, p +% 2, b'-')?;
+    let month = month_at(b, p +% 3)?;
+    literal(b, p +% 6, b'-')?;
+    let yy = digits(b, p +% 7, 2)?;
+    literal(b, p +% 9, b' ')?;
+    let (hour, minute, second) = clock_at(b, p +% 10)?;
+    literals(b, p +% 18, b" GMT")?;
+    ends(b, p +% 22)?;
+    // The latest year with these two digits not after `now`'s, a century later when that is
+    // at most fifty years ahead (RFC 9110: one more than fifty ahead is the century before).
+    let year = now -% rem_floor(now -% yy, 100);
+    if year +% 100 <= now +% 50 { year +%= 100 };
+    let f = Fields {
+        year,
+        month,
+        day,
+        hour,
+        minute,
+        second,
+        at_month: p +% 3,
+        at_day: p,
+        at_hour: p +% 10,
+        at_minute: p +% 13,
+        at_second: p +% 16,
+    };
+    http_moment(f, w)
+}
+
+// The text of one value, built in place: every type's longest text fits, and a byte past the
+// end is dropped rather than tested for at each call.
+struct Text: copy forget {
+    b: [u8; 48],
+    n: usize,
+}
+
+impl Text {
+    fn new() -> Text {
+        Text { b: [0u8; 48], n: 0 }
+    }
+
+    fn byte(&mut self, c: u8) {
+        let n = self.n;
+        if n < 48 {
+            self.b[n] = c;
+            self.n = n + 1
+        }
+    }
+
+    fn bytes(&mut self, s: &[u8]) {
+        for i in 0..s.len() { self.byte(s[i]) }
+    }
+
+    // `v` in decimal, zero-padded to `width` digits.
+    fn uint(&mut self, v: u64, width: usize) {
+        let d = [0u8; 21];
+        let k = decimal_tail(&mut d, false, v);
+        let len = 21 - k;
+        while len < width {
+            self.byte(b'0');
+            width -= 1
+        };
+        self.bytes(&d[k..])
+    }
+
+    // `2026-11-26`; a year outside 0 to 9999 signed, at least six digits.
+    fn date(&mut self, d: Date) {
+        let y = d.year;
+        if 0 <= y && y <= 9999 {
+            self.uint(y.wrap::<u64>(), 4)
+        } else {
+            self.byte(if y < 0 { b'-' } else { b'+' });
+            self.uint(if y < 0 { (0 -% y).wrap::<u64>() } else { y.wrap::<u64>() }, 6)
+        };
+        self.byte(b'-');
+        self.uint(u64::from(d.month), 2);
+        self.byte(b'-');
+        self.uint(u64::from(d.day), 2)
+    }
+
+    // `19:20:41`, then `.483`, `.483100` or `.483100200` when there is a fraction.
+    fn time(&mut self, t: Time) {
+        self.hms(t);
+        let ns = t.nanosecond;
+        if ns == 0 { return };
+        self.byte(b'.');
+        if ns % 1000000 == 0 {
+            self.uint(u64::from(ns / 1000000), 3)
+        } else if ns % 1000 == 0 {
+            self.uint(u64::from(ns / 1000), 6)
+        } else {
+            self.uint(u64::from(ns), 9)
+        }
+    }
+
+    fn hms(&mut self, t: Time) {
+        self.uint(u64::from(t.hour), 2);
+        self.byte(b':');
+        self.uint(u64::from(t.minute), 2);
+        self.byte(b':');
+        self.uint(u64::from(t.second), 2)
+    }
+
+    fn date_time(&mut self, dt: DateTime) {
+        self.date(dt.date);
+        self.byte(b'T');
+        self.time(dt.time);
+        self.byte(b'Z')
+    }
+
+    // `Sun, 06 Nov 1994 08:49:37 GMT`, the year in 0 to 9999.
+    fn http(&mut self, dt: DateTime) {
+        let d = dt.date;
+        self.bytes(d.weekday().short_name());
+        self.bytes(b", ");
+        self.uint(u64::from(d.day), 2);
+        self.byte(b' ');
+        let m = usize::from(d.month -% 1);
+        if m < 12 { self.bytes(MONTH_NAMES[m].as_bytes()) };
+        self.byte(b' ');
+        self.uint(d.year.wrap::<u64>(), 4);
+        self.byte(b' ');
+        self.hms(dt.time);
+        self.bytes(b" GMT")
+    }
+
+    fn view(&self) -> &[u8] {
+        let n = self.n;
+        if n <= 48 { &self.b[..n] } else { &self.b[..] }
+    }
+
+    fn put(&self) with Fmt {
+        Fmt.put(Utf8View::prefix(self.view()))
+    }
+
+    fn append<r>(&self, out: &mut Buf<u8> in r) with Alloc in r {
+        out.extend_from_bytes(self.view())
+    }
+}

@@ -1,0 +1,336 @@
+// `std::num`'s methods on `u8` values against their mathematical definitions computed naively
+// in `Int`, which holds every `u8` result exactly: a `checked_` form is `None` exactly where the
+// definition leaves `u8`'s range (or Rust's, `MIN % -1`), its trapping form panics exactly
+// there (`catch_panic`), a wrapping form is the definition modulo 2^8, a saturating one the
+// definition clamped, and every other result is the definition's. `main` checks every value
+// for the unary methods, and every eleventh value and the edges against the divisors below and
+// the exponents 0-3, 7, 8 and `u32::MAX` for the binary ones, within a test's step budget;
+// `exhaustive`, which tests/native.rs runs natively as `main`, checks every pair, every exponent
+// to 20 and 255, and a 16 × 16 grid of `clamp` bounds, and answers how many results differ.
+use std::panic::{catch_panic};
+use std::string::{println};
+
+const MIN: Int = 0;
+const MAX: Int = 255;
+
+// The right operands `main` pairs every value with: the edges, divisors of both signs, powers of
+// two.
+const DS: [Int; 10] = [0, 1, 2, 3, 7, 16, 127, 128, 254, 255];
+
+// Whether `v` is a `u8`.
+fn fits(v: Int) -> Bool {
+    MIN <= v && v <= MAX
+}
+
+// `v` modulo 2^8, into `u8`'s range.
+fn wrapped(v: Int) -> Int with Panic {
+    let r = (v - MIN) % 256;
+    (if r < 0 { r + 256 } else { r }) + MIN
+}
+
+// `v`'s 8 bits, as an `Int` in `0..256`.
+fn bits(v: Int) -> Int with Panic {
+    let r = v % 256;
+    if r < 0 { r + 256 } else { r }
+}
+
+// Whether `o` is `Some(v)` when `ok`, `None` otherwise.
+fn opt(o: Option<u8>, ok: Bool, v: Int) -> Bool {
+    match o {
+        Some(x) => ok && Int::from(x) == v,
+        None => !ok,
+    }
+}
+
+fn opt32(o: Option<u32>, ok: Bool, v: Int) -> Bool {
+    match o {
+        Some(x) => ok && Int::from(x) == v,
+        None => !ok,
+    }
+}
+
+// Whether a trapping form's outcome under `catch_panic` is a panic.
+fn panics<T>(r: Result<T, Str>) -> Bool {
+    match r {
+        Ok(_) => false,
+        Err(_) => true,
+    }
+}
+
+// Agreements and disagreements of one method.
+struct Count {
+    n: Int,
+    bad: Int,
+}
+
+fn see(c: &mut Count, ok: Bool) with Panic {
+    c.n += 1;
+    if !ok { c.bad += 1 };
+}
+
+// Prints the method's tally, or only a difference when `full`; answers the differences.
+fn show(name: Str, c: &Count, full: Bool) -> Int with Stdout {
+    let (n, bad) = (c.n, c.bad);
+    if bad == 0 {
+        if !full { println(&f"u8::{name}: {n} agree") };
+    } else {
+        println(&f"u8::{name}: {bad} of {n} differ");
+    };
+    bad
+}
+
+fn zero() -> Count {
+    Count { n: 0, bad: 0 }
+}
+
+// Whether `main` checks `i` as a left operand: every eleventh value and the edges (`exhaustive`
+// checks every value).
+fn sampled(i: Int) -> Bool with Panic {
+    (i - MIN) % 11 == 0 || (i >= -2 && i <= 2) || i <= MIN + 1 || i >= MAX - 1
+}
+
+// `a^e` exactly, and whether it is a `u8`; past 2^20 in magnitude it is not, nor any later power
+// but those of 0, 1 and -1, so the product stops there.
+fn naive_pow(a: Int, e: Int) -> (Int, Bool) with Panic {
+    let p = 1;
+    for _ in 0..e {
+        p = p * a;
+        if p > 1048576 || p < -1048576 { return (0, false) };
+    }
+    (p, fits(p))
+}
+
+fn powers(full: Bool) -> Int with Stdout, Panic {
+    let (p, cp, sp, wp) = (zero(), zero(), zero(), zero());
+    for i in MIN..=MAX {
+        if !full && !sampled(i) { continue };
+        let a = i.wrap::<u8>();
+        for k in 0..23 {
+            if !full && !(k <= 3 || k == 7 || k == 8 || k == 22) { continue };
+            let e = if k == 21 { 255 } else if k == 22 { 4294967295 } else { k };
+            let ue = e.wrap::<u32>();
+            // 4294967295 is odd: past 2^20, the power of `a` is that of `a`'s sign and size.
+            let (v, ok) = if k == 22 {
+                naive_pow(i, if i == 0 || i == 1 || i == -1 { 3 } else { 255 })
+            } else {
+                naive_pow(i, e)
+            };
+            see(&mut cp, opt(a.checked_pow(ue), ok, v));
+            let sat = if ok { v } else if i < 0 && e % 2 == 1 { MIN } else { MAX };
+            see(&mut sp, Int::from(a.saturating_pow(ue)) == sat);
+            if ok {
+                see(&mut p, Int::from(a.pow(ue)) == v)
+            } else {
+                see(&mut p, panics(catch_panic(|| -> u8 with Panic { a.pow(ue) })))
+            };
+            if k < 22 {
+                let w = 1;
+                for _ in 0..e { w = wrapped(w * i) };
+                see(&mut wp, Int::from(a.wrapping_pow(ue)) == w);
+            }
+        }
+    }
+    show("pow", &p, full) + show("checked_pow", &cp, full) + show(
+        "saturating_pow",
+        &sp,
+        full,
+    ) + show("wrapping_pow", &wp, full)
+}
+
+// The tallies of the binary methods.
+struct Pairs {
+    d: Count,
+    r: Count,
+    cd: Count,
+    cr: Count,
+    ad: Count,
+    mn: Count,
+    mx: Count,
+    mid: Count,
+}
+
+fn pair(c: &mut Pairs, i: Int, j: Int) with Panic {
+    let (a, b) = (i.wrap::<u8>(), j.wrap::<u8>());
+    // The Euclidean quotient and remainder, `i = q j + m` with `0 <= m < |j|`; Rust's forms
+    // fail where `q` is out of range, `rem_euclid` too.
+    let ok = j != 0 && fits(if j == 0 { 0 } else { i / j });
+    let aj = if j < 0 { -j } else { j };
+    let m = if j == 0 { 0 } else { ((i % aj) + aj) % aj };
+    let q = if j == 0 { 0 } else { (i - m) / j };
+    see(&mut c.cd, opt(a.checked_div_euclid(b), ok, q));
+    see(&mut c.cr, opt(a.checked_rem_euclid(b), ok, m));
+    if ok {
+        see(&mut c.d, Int::from(a.div_euclid(b)) == q);
+        see(&mut c.r, Int::from(a.rem_euclid(b)) == m);
+    } else {
+        see(&mut c.d, panics(catch_panic(|| -> u8 with Panic { a.div_euclid(b) })));
+        see(&mut c.r, panics(catch_panic(|| -> u8 with Panic { a.rem_euclid(b) })));
+    }
+    let diff = if i < j { j - i } else { i - j };
+    see(&mut c.ad, Int::from(a.abs_diff(b)) == diff);
+    see(&mut c.mn, Int::from(a.min(b)) == if i <= j { i } else { j });
+    see(&mut c.mx, Int::from(a.max(b)) == if i >= j { i } else { j });
+    // `/` on `Int` rounds toward zero, as `midpoint` does.
+    see(&mut c.mid, Int::from(a.midpoint(b)) == (i + j) / 2);
+}
+
+fn division(full: Bool) -> Int with Stdout, Panic {
+    let c = Pairs {
+        d: zero(),
+        r: zero(),
+        cd: zero(),
+        cr: zero(),
+        ad: zero(),
+        mn: zero(),
+        mx: zero(),
+        mid: zero(),
+    };
+    for i in MIN..=MAX {
+        if !full && !sampled(i) { continue };
+        if full {
+            for j in MIN..=MAX { pair(&mut c, i, j) };
+        } else {
+            for j in DS.iter().copied() { pair(&mut c, i, j) };
+        }
+    }
+    show("div_euclid", &c.d, full) + show("rem_euclid", &c.r, full) + show(
+        "checked_div_euclid",
+        &c.cd,
+        full,
+    ) + show("checked_rem_euclid", &c.cr, full) + show("abs_diff", &c.ad, full) + show(
+        "min",
+        &c.mn,
+        full,
+    ) + show("max", &c.mx, full) + show("midpoint", &c.mid, full)
+}
+
+// `clamp` over a grid of bounds, 16 × 16 when `full`, else 4 × 4.
+fn clamps(full: Bool) -> Int with Stdout, Panic {
+    let c = zero();
+    let (steps, stride) = if full { (16, 17) } else { (4, 85) };
+    for lo_k in 0..steps {
+        for hi_k in 0..steps {
+            let (lo, hi) = (MIN + lo_k * stride, MIN + hi_k * stride);
+            let (l, h) = (lo.wrap::<u8>(), hi.wrap::<u8>());
+            if lo > hi {
+                see(&mut c, panics(catch_panic(|| -> u8 with Panic { l.clamp(l, h) })));
+            } else {
+                for i in MIN..=MAX {
+                    let want = if i < lo { lo } else if i > hi { hi } else { i };
+                    see(&mut c, Int::from(i.wrap::<u8>().clamp(l, h)) == want);
+                }
+            }
+        }
+    }
+    show("clamp", &c, full)
+}
+
+// The largest `k` with `base^k <= v`, for a positive `v`.
+fn naive_log(v: Int, base: Int) -> Int with Panic {
+    let k = 0;
+    let p = base;
+    while p <= v {
+        k += 1;
+        p = p * base;
+    }
+    k
+}
+
+fn unary(full: Bool) -> Int with Stdout, Panic {
+    let (sq, l2, cl2, l10, cl10) = (zero(), zero(), zero(), zero(), zero());
+    let (lo, tro, rev, cn) = (zero(), zero(), zero(), zero());
+    let (pw, np, cnp) = (zero(), zero(), zero());
+    for i in MIN..=MAX {
+        let a = i.wrap::<u8>();
+        // The largest `r` with `r * r <= i`.
+        let r = 0;
+        while (r + 1) * (r + 1) <= i { r += 1 };
+        see(&mut sq, Int::from(a.isqrt()) == r);
+        if i > 0 {
+            see(&mut l2, Int::from(a.ilog2()) == naive_log(i, 2));
+            see(&mut l10, Int::from(a.ilog10()) == naive_log(i, 10));
+        } else {
+            see(&mut l2, panics(catch_panic(|| -> u32 with Panic { a.ilog2() })));
+            see(&mut l10, panics(catch_panic(|| -> u32 with Panic { a.ilog10() })));
+        }
+        see(&mut cl2, opt32(a.checked_ilog2(), i > 0, if i > 0 { naive_log(i, 2) } else { 0 }));
+        see(&mut cl10, opt32(a.checked_ilog10(), i > 0, if i > 0 { naive_log(i, 10) } else { 0 }));
+        // Bit counts and order, bit by bit from the top.
+        let u = bits(i);
+        let (lead, k) = (0, 7);
+        while k >= 0 && (u >> k) & 1 == 1 {
+            lead += 1;
+            k -= 1;
+        }
+        let (trail, k) = (0, 0);
+        while k < 8 && (u >> k) & 1 == 1 {
+            trail += 1;
+            k += 1;
+        }
+        let rv = 0;
+        for k in 0..8 { rv = rv | (((u >> k) & 1) << (7 - k)) };
+        see(&mut lo, Int::from(a.leading_ones()) == lead);
+        see(&mut tro, Int::from(a.trailing_ones()) == trail);
+        see(&mut rev, bits(Int::from(a.reverse_bits())) == rv);
+        see(&mut cn, opt(a.checked_neg(), fits(-i), -i));
+        // The least power of two at least `i` (1 for 0), by doubling.
+        let p = 1;
+        while p < i { p = p * 2 };
+        see(&mut pw, a.is_power_of_two() == (p == i));
+        see(&mut cnp, opt(a.checked_next_power_of_two(), fits(p), p));
+        if fits(p) {
+            see(&mut np, Int::from(a.next_power_of_two()) == p);
+        } else {
+            see(&mut np, panics(catch_panic(|| -> u8 with Panic { a.next_power_of_two() })));
+        }
+    }
+    show("isqrt", &sq, full) + show("ilog2", &l2, full) + show("checked_ilog2", &cl2, full) + show(
+        "ilog10",
+        &l10,
+        full,
+    ) + show("checked_ilog10", &cl10, full) + show("leading_ones", &lo, full) + show(
+        "trailing_ones",
+        &tro,
+        full,
+    ) + show("reverse_bits", &rev, full) + show("checked_neg", &cn, full) + show(
+        "is_power_of_two",
+        &pw,
+        full,
+    ) + show("next_power_of_two", &np, full) + show("checked_next_power_of_two", &cnp, full)
+}
+
+fn main() -> Int with Stdout, Panic {
+    powers(false) + division(false) + clamps(false) + unary(false)
+}
+
+// Every value and pair: past a test's step budget, so tests/native.rs runs it natively.
+fn exhaustive() -> Int with Stdout, Panic {
+    powers(true) + division(true) + clamps(true) + unary(true)
+}
+//> u8::pow: 196 agree
+//> u8::checked_pow: 196 agree
+//> u8::saturating_pow: 196 agree
+//> u8::wrapping_pow: 168 agree
+//> u8::div_euclid: 280 agree
+//> u8::rem_euclid: 280 agree
+//> u8::checked_div_euclid: 280 agree
+//> u8::checked_rem_euclid: 280 agree
+//> u8::abs_diff: 280 agree
+//> u8::min: 280 agree
+//> u8::max: 280 agree
+//> u8::midpoint: 280 agree
+//> u8::clamp: 2566 agree
+//> u8::isqrt: 256 agree
+//> u8::ilog2: 256 agree
+//> u8::checked_ilog2: 256 agree
+//> u8::ilog10: 256 agree
+//> u8::checked_ilog10: 256 agree
+//> u8::leading_ones: 256 agree
+//> u8::trailing_ones: 256 agree
+//> u8::reverse_bits: 256 agree
+//> u8::checked_neg: 256 agree
+//> u8::is_power_of_two: 256 agree
+//> u8::next_power_of_two: 256 agree
+//> u8::checked_next_power_of_two: 256 agree
+//> outcome: value 0
+//> trace:

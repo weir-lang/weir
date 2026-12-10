@@ -1,0 +1,56 @@
+// `std::sync::Notify` under `std::task::Pool` on two workers: a ping-pong. Two tasks take turns,
+// each waiting on its own `Notify` and notifying the other's, so the trace alternates whichever
+// worker runs which turn. The first `notify_one` comes before the other task waits: the `Notify`
+// keeps it, so it is not lost. Then a notification sent with no task waiting is kept for the
+// next wait (at most one), and `notify_all` keeps none.
+use std::task::{Tasks, Pool};
+use std::sync::{Notify};
+
+// `n` turns: wait for `mine`, log `name`, notify `theirs`.
+fn player(name: Str, n: Int, mine: &Notify, theirs: &Notify) with Tasks, Lock, Alloc {
+    for _i in 0..n {
+        mine.notified();
+        event(name);
+        theirs.notify_one()
+    }
+}
+
+fn main() -> Int with Alloc, Lock, Reactor, Sys, Threads {
+    let ping = Notify::new();
+    let pong = Notify::new();
+    with Pool(slots(), 2, atomic(false)) {
+        // Before either task runs: kept for `ping`'s first wait.
+        ping.notify_one();
+        spawn(|| player("ping", 3, &ping, &pong));
+        spawn(|| player("pong", 3, &pong, &ping))
+    };
+    // Kept: two notifications with no waiter leave one, which the next wait takes at once.
+    let kept = Notify::new();
+    let woke = atomic(0);
+    with Pool(slots(), 2, atomic(false)) {
+        kept.notify_one();
+        kept.notify_one();
+        spawn(|| {
+            kept.notified();
+            let _ = woke.fetch_add(1, SeqCst);
+        })
+    };
+    // `notify_all` with no waiter keeps nothing, so the task waits for the `notify_one`.
+    let all = Notify::new();
+    with Pool(slots(), 2, atomic(false)) {
+        all.notify_all();
+        spawn(|| {
+            all.notified();
+            event("woken");
+            let _ = woke.fetch_add(1, SeqCst);
+        });
+        spawn(|| {
+            event("notifying");
+            all.notify_one()
+        })
+    };
+    woke.load(SeqCst)
+}
+
+//> outcome: value 2
+//> trace: ping, pong, ping, pong, ping, pong, notifying, woken

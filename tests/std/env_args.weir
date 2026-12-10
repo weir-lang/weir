@@ -1,0 +1,64 @@
+// `std::env` over the root's `Env` and over a handler a test installs. In the simulated world
+// there are no arguments and no variables. `Args` answers two arguments, `-c` and 300 `x`s, which
+// is longer than `arg`'s first buffer, so it reads it again into a larger one; and one variable,
+// `K=v`. `Env` answers an argument's whole length however much of it fit.
+use std::env::{arg, args_len, var};
+
+handler Args for Env {
+    tail fn arg(i: usize, b: &mut [u8]) {
+        if i == 0 {
+            let _s = b.set(0, b'-') && b.set(1, b'c');
+            Ok(2)
+        } else if i == 1 {
+            for j in 0..b.len() {
+                if j < 300 {
+                    let _s = b.set(j, b'x');
+                }
+            };
+            Ok(300)
+        } else {
+            Err(2)
+        }
+    }
+    tail fn var(name: &[u8], b: &mut [u8]) {
+        if name == b"K" {
+            let _s = b.set(0, b'v');
+            Ok(1)
+        } else {
+            Err(2)
+        }
+    }
+    tail fn var_at(_i: usize, _b: &mut [u8]) {
+        Err(2)
+    }
+    tail fn program(_b: &mut [u8]) {
+        Err(2)
+    }
+}
+
+// What `std::env` reads under whichever `Env` is in scope, as events.
+fn report() with Env, Alloc, Panic {
+    let n = args_len();
+    if n == 0 { event("no arguments") } else if n == 2 { event("two arguments") };
+    match arg(0) {
+        Some(a) => if a.len == 2 && a[0] == b'-' && a[1] == b'c' { event("arg 0 is -c") },
+        None => event("no arg 0"),
+    };
+    match arg(1) {
+        Some(a) => if a.len == 300 && a[299] == b'x' { event("arg 1 is 300 bytes") },
+        None => event("no arg 1"),
+    };
+    match var(b"K") {
+        Some(v) => if v.len == 1 && v[0] == b'v' { event("K is v") },
+        None => event("K is unset"),
+    }
+}
+
+fn main() -> Int with Alloc, Env, Panic {
+    report();
+    with Args { report() };
+    0
+}
+
+//> outcome: value 0
+//> trace: no arguments, no arg 0, no arg 1, K is unset, two arguments, arg 0 is -c, arg 1 is 300 bytes, K is v

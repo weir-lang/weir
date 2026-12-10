@@ -1,0 +1,40 @@
+// surface-only R-sim-net-task-captures-body-local ❌ A-sim-net-task-reads-outer's neighbour: the counter is a local of the body, which ends when the body returns while its task may still run until `Net`'s `finally`; R-Escape at the spawn, its message naming both ways out (decision 4313)
+//~ ERROR R-Escape @30
+use std::net::{Addr, Net, Socket, listen, accept, close};
+use std::sim::{net_world, Network, Draws};
+
+fn serve(l: Fd, hits: &Atomic<Int>) with Net {
+    let serving = true;
+    {
+        while serving {
+            match accept(&l) {
+                Ok(c) => {
+                    let s = Socket { fd: c };
+                    let _ = hits.fetch_add(1, SeqCst);
+                },
+                Err(Cancelled) => serving = false,
+                Err(_) => (),
+            }
+        }
+    } on_abort {
+        close(l);
+    };
+    close(l);
+}
+
+fn main() -> Int with Alloc, Loopback, Panic {
+    net_world(0, Draws::Seed(1), Network { fail: 0, short: 0, latency: 0, cut: 0 }, || {
+        let hits = atomic(0);
+        match listen(Addr::loopback(18499), 8) {
+            Ok(l) => {
+                spawn(move(l on_abort {
+                    close(l);
+                }) || -> Unit { serve(l, &hits) });
+                stop();
+            },
+            Err(_) => (),
+        };
+        hits.load(SeqCst)
+    })
+}
+//~ WARNING S-UnusedVar @12

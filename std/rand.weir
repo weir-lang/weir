@@ -1,0 +1,453 @@
+//! Randomness as an effect: code draws random numbers only through a `Random` capability, and
+//! fault points only through `Draw`, so its caller decides where the answers come from. The root
+//! supplies no `Random`: [`OsRandom`] draws the operating system's entropy through the root's
+//! `Sys`, [`Xoshiro`] is a fast seeded generator for code outside simulation,
+//! [`std::sim::SimRandom`] is the simulation's seeded generator, and [`Calm`] answers every
+//! `Draw` the common way.
+//!
+//! Over any `Random` in the row: [`next_u64`] (64 bits), [`below`] (`0..n` with no modulo bias),
+//! [`range`] (`lo..hi` of any integer type, through [`Uniform`]), [`next_f64`] (`[0, 1)`),
+//! [`chance`] and [`coin`], [`fill`] (bytes), [`shuffle`] and [`shuffle_slice`] (Fisher-Yates)
+//! and [`choose`] (an element's borrow). Rust's std ships no generator at all, and the `rand`
+//! crate's API has broken on most of its major versions; this surface is small, and each
+//! function's draws (how many `next()`s it spends, and how) are part of its contract, so a
+//! seed's sequence stays the same from release to release.
+// Decisions 10517–10519.
+use buf::{Buf};
+use debug::{Debug};
+use string::{Fmt, put_str};
+
+/// A stream of random numbers; [`OsRandom`] draws them from the OS, [`Xoshiro`] and
+/// [`std::sim::SimRandom`] deterministically from a seed.
+pub effect Random {
+    /// The next number of the sequence, at least 0: 63 uniform bits from [`OsRandom`] and
+    /// [`XoshiroRandom`], 31 from [`std::sim::SimRandom`]. The functions below draw through
+    /// [`next_u64`], which serves any generator whose answers are uniform in their low 31 bits.
+    fn next() -> Int;
+}
+
+/// 64 uniform bits from three draws `a`, `b`, `c`: MurmurHash3's `fmix64` of `(a << 33) ^ (b <<
+/// 11) ^ c` [from Appleby's MurmurHash3, public domain]. Every bit of the word is some draw's
+/// bit 0 to 30, so it is uniform where each draw is uniform in its low 31 bits (a 63-bit
+/// generator and the 31-bit [`std::sim::SimRandom`] alike), and the bijective finalizer spreads
+/// the high bits of each draw over all 64, so an LCG's weak low bits do not show in the low
+/// bits of the result. Three draws, always, whatever they answer.
+pub fn next_u64() -> u64 with Random {
+    let a = Random.next().wrap::<u64>();
+    let b = Random.next().wrap::<u64>();
+    let c = Random.next().wrap::<u64>();
+    fmix64((a << 33) ^ (b << 11) ^ c)
+}
+
+// MurmurHash3's 64-bit finalizer, a bijection of `u64`.
+fn fmix64(x: u64) -> u64 {
+    let z = (x ^ (x >> 33)) *% 0xff51afd7ed558ccd;
+    let z = (z ^ (z >> 33)) *% 0xc4ceb9fe1a85ec53;
+    z ^ (z >> 33)
+}
+
+/// A number in `0..n`, uniform with no modulo bias, by rejection: [`next_u64`] masked to the
+/// smallest power of two at least `n` is kept when below `n`, so each try succeeds more than
+/// half the time and the expected count is under two tries. `n` must be at least 1
+/// (`R-EntryFact` otherwise); the result is promised below `n`, so it indexes without a test.
+pub fn below(n: u64) -> u64 with Random requires 0 < n ensures result < n {
+    let z = (n - 1).leading_zeros();
+    let m = if z < 64 { u64::MAX >> z } else { 0 };
+    loop {
+        let v = next_u64() & m;
+        if v < n { return v };
+    }
+}
+
+/// An integer type [`range`] draws from: each value's key, a `u64` in the same order (the
+/// value's bits, offset so the least value is key 0), and back.
+pub trait Uniform {
+    /// The key of `self`: `a < b` exactly when `a.key() < b.key()`.
+    fn key(self) -> u64;
+    /// The value whose key is `k`; only keys of values are passed.
+    fn from_key(k: u64) -> Self;
+}
+
+/// A value in `lo..hi`, uniform with no bias ([`below`] of the span), or `None` when the range
+/// is empty. For every integer type: `range(1u8, 7)` is a die, `range(-5, 5)` an `Int`.
+pub fn range<T: Uniform>(lo: T, hi: T) -> Option<T> with Random {
+    let a = lo.key();
+    let b = hi.key();
+    if b <= a { return None };
+    let d = b - a;
+    Some(T::from_key(a +% below(d)))
+}
+
+/// A value in `lo..=hi`, uniform, or `None` when `hi < lo`. The whole type,
+/// `range_inclusive(u64::MIN, u64::MAX)`, is [`next_u64`].
+pub fn range_inclusive<T: Uniform>(lo: T, hi: T) -> Option<T> with Random {
+    let a = lo.key();
+    let b = hi.key();
+    if b < a { return None };
+    let d = b - a;
+    if d < u64::MAX { Some(T::from_key(a +% below(d + 1))) } else { Some(T::from_key(next_u64())) }
+}
+
+impl Uniform for u8 {
+    fn key(self) -> u64 {
+        u64::from(self)
+    }
+    fn from_key(k: u64) -> u8 {
+        k.wrap::<u8>()
+    }
+}
+
+impl Uniform for u16 {
+    fn key(self) -> u64 {
+        u64::from(self)
+    }
+    fn from_key(k: u64) -> u16 {
+        k.wrap::<u16>()
+    }
+}
+
+impl Uniform for u32 {
+    fn key(self) -> u64 {
+        u64::from(self)
+    }
+    fn from_key(k: u64) -> u32 {
+        k.wrap::<u32>()
+    }
+}
+
+impl Uniform for u64 {
+    fn key(self) -> u64 {
+        self
+    }
+    fn from_key(k: u64) -> u64 {
+        k
+    }
+}
+
+impl Uniform for usize {
+    fn key(self) -> u64 {
+        self.wrap::<u64>()
+    }
+    fn from_key(k: u64) -> usize {
+        k.wrap::<usize>()
+    }
+}
+
+// A signed value's key: its two's-complement bits sign-extended to 64, the sign bit flipped.
+const SIGN: u64 = 9223372036854775808;
+
+impl Uniform for i8 {
+    fn key(self) -> u64 {
+        self.wrap::<u64>() ^ SIGN
+    }
+    fn from_key(k: u64) -> i8 {
+        (k ^ SIGN).wrap::<i8>()
+    }
+}
+
+impl Uniform for i16 {
+    fn key(self) -> u64 {
+        self.wrap::<u64>() ^ SIGN
+    }
+    fn from_key(k: u64) -> i16 {
+        (k ^ SIGN).wrap::<i16>()
+    }
+}
+
+impl Uniform for i32 {
+    fn key(self) -> u64 {
+        self.wrap::<u64>() ^ SIGN
+    }
+    fn from_key(k: u64) -> i32 {
+        (k ^ SIGN).wrap::<i32>()
+    }
+}
+
+impl Uniform for i64 {
+    fn key(self) -> u64 {
+        self.wrap::<u64>() ^ SIGN
+    }
+    fn from_key(k: u64) -> i64 {
+        (k ^ SIGN).wrap::<i64>()
+    }
+}
+
+impl Uniform for isize {
+    fn key(self) -> u64 {
+        self.wrap::<u64>() ^ SIGN
+    }
+    fn from_key(k: u64) -> isize {
+        (k ^ SIGN).wrap::<isize>()
+    }
+}
+
+impl Uniform for Int {
+    fn key(self) -> u64 {
+        self.wrap::<u64>() ^ SIGN
+    }
+    fn from_key(k: u64) -> Int {
+        (k ^ SIGN).wrap::<Int>()
+    }
+}
+
+// 2^-53: `k * EPS53` is exact, and below 1, for every `k < 2^53`.
+const EPS53: f64 = 1.0 / 9007199254740992.0;
+
+/// A float in `[0, 1)`, uniform over the 2^53 multiples of 2^-53 there: the high 53 bits of
+/// [`next_u64`], scaled exactly. Never 1.0.
+pub fn next_f64() -> f64 with Random {
+    (next_u64() >> 11).nearest::<f64>() * EPS53
+}
+
+/// Whether an event of probability `p` happens: [`next_f64`] below `p`, so `p <= 0` (and NaN)
+/// never and `p >= 1` always.
+pub fn chance(p: f64) -> Bool with Random {
+    next_f64() < p
+}
+
+/// A fair coin: the top bit of [`next_u64`].
+pub fn coin() -> Bool with Random {
+    next_u64() >> 63 == 1
+}
+
+/// Fills `b` with random bytes, eight from each [`next_u64`] (little-endian), the last short
+/// word's low bytes for the tail. O(n).
+pub fn fill(b: &mut [u8]) with Random {
+    let n = b.len();
+    let i: usize = 0;
+    while 8 <= n && i <= n - 8 {
+        let w = next_u64();
+        store_le(b, i, w);
+        i += 8;
+    }
+    if i < n {
+        let w = next_u64();
+        for j in i..n {
+            b[j] = w.wrap::<u8>();
+            w >>= 8;
+        }
+    };
+}
+
+/// Puts the elements of `b` in a uniformly random order, in place (Fisher-Yates, Durstenfeld's
+/// form): for each slot from the last down, a swap with a slot [`below`] it or itself. Moves
+/// owned elements too. O(n), `n - 1` calls of [`below`].
+pub fn shuffle<T, r>(b: &mut Buf<T> in r) with Random {
+    let n = b.len();
+    for k in 1..n {
+        let i = n - k;
+        let j = upto(i);
+        if i < b.len() && j < b.len() { b.swap(i, j) };
+    }
+}
+
+/// [`shuffle`] over a slice of `copy` elements (an array's `&mut a[..]`, a `Buf`'s `&mut
+/// b[..]`), with the same draws. O(n).
+pub fn shuffle_slice<T: copy, r>(s: &mut Slice<T> in r) with Random {
+    let n = s.len();
+    for k in 1..n {
+        let i = n - k;
+        let j = upto(i);
+        if i < s.len() && j < s.len() {
+            let x = s[i];
+            s[i] = s[j];
+            s[j] = x;
+        };
+    }
+}
+
+// A uniform index of `0..=i`: [`below`] of `i + 1`.
+fn upto(i: usize) -> usize with Random {
+    let m = i.wrap::<u64>() +% 1;
+    if 0 < m { below(m).wrap::<usize>() } else { i }
+}
+
+/// A borrow of a uniformly chosen element of `s`, or `None` when it is empty. One call of
+/// [`below`]; `index` is the index form.
+pub fn choose<T, r>(s: &Slice<T> in r) -> Option<&T> with Random {
+    let i = index(s.len())?;
+    if i < s.len() { Some(&s[i]) } else { None }
+}
+
+/// A uniformly chosen index of `0..n`, or `None` when `n` is 0: [`below`] of `n`.
+pub fn index(n: usize) -> Option<usize> with Random {
+    let m = n.wrap::<u64>();
+    if 0 < m { Some(below(m).wrap::<usize>()) } else { None }
+}
+
+/// One step of SplitMix64 [from Steele, Lea and Flood, "Fast splittable pseudorandom number
+/// generators", OOPSLA 2014; Vigna's `splitmix64.c`]: advances `state` by the golden-ratio
+/// increment and answers the mixed state. Every output is distinct over its period of 2^64, so
+/// it is the seeding function [`Xoshiro::seed`] uses, and a fine 64-bit hash of a counter.
+pub fn splitmix64(state: &mut u64) -> u64 {
+    *state +%= 0x9e3779b97f4a7c15;
+    let z = *state;
+    z = (z ^ (z >> 30)) *% 0xbf58476d1ce4e5b9;
+    z = (z ^ (z >> 27)) *% 0x94d049bb133111eb;
+    z ^ (z >> 31)
+}
+
+/// The state of xoshiro256++ [from Blackman and Vigna, "Scrambled linear pseudorandom number
+/// generators", ACM TOMS 2021; `xoshiro256plusplus.c`], a 256-bit all-purpose generator: period
+/// 2^256 - 1, passes BigCrush and PractRand, a few cycles a number. Not cryptographic: its
+/// outputs reveal its state, so an attacker who sees four can predict the rest; draw secrets
+/// (a token, a key, a hash seed against flooding) from [`OsRandom`]. Install it as
+/// `with XoshiroRandom(Xoshiro::seed(42)) { … }`; one seed, one sequence, on every target.
+pub struct Xoshiro: copy forget {
+    s: [u64; 4],
+}
+
+impl Xoshiro {
+    /// The generator seeded from `seed` by four steps of [`splitmix64`], as the reference
+    /// suggests: no seed gives the all-zero state, and close seeds give unrelated states.
+    pub fn seed(seed: u64) -> Xoshiro {
+        let x = seed;
+        let a = splitmix64(&mut x);
+        let b = splitmix64(&mut x);
+        let c = splitmix64(&mut x);
+        let d = splitmix64(&mut x);
+        Xoshiro { s: [a, b, c, d] }
+    }
+
+    /// The generator with the state `s` as it is, or `None` when it is all zero (the one state
+    /// that never leaves itself).
+    pub fn from_state(s: [u64; 4]) -> Option<Xoshiro> {
+        if s[0] | s[1] | s[2] | s[3] == 0 { None } else { Some(Xoshiro { s }) }
+    }
+
+    /// The state, which [`Xoshiro::from_state`] takes back: a generator saved and resumed, or
+    /// shown (its `Debug` text, `Xoshiro { s: [1, 2, 3, 4] }`). O(1).
+    pub fn state(&self) -> [u64; 4] {
+        self.s
+    }
+
+    /// The next 64 bits, the reference's `next()`.
+    pub fn next_u64(&mut self) -> u64 {
+        let s = self.s;
+        let r = (s[0] +% s[3]).rotate_left(23) +% s[0];
+        let t = s[1] << 17;
+        s[2] ^= s[0];
+        s[3] ^= s[1];
+        s[1] ^= s[2];
+        s[0] ^= s[3];
+        s[2] ^= t;
+        s[3] = s[3].rotate_left(45);
+        self.s = s;
+        r
+    }
+
+    /// Advances the state by 2^128 steps, the reference's `jump()`: from one seed, 2^128
+    /// sequences that do not overlap, one per thread or task (copy, jump, hand the copy on).
+    pub fn jump(&mut self) {
+        let j: [u64; 4] = [
+            0x180ec6d33cfd0aba,
+            0xd5a61266f0c9392c,
+            0xa9582618e03fc9aa,
+            0x39abdc4529b1661c,
+        ];
+        let a: [u64; 4] = [0, 0, 0, 0];
+        for w in 0..4 {
+            for bit in 0..64u64 {
+                if j[w] >> bit & 1 == 1 {
+                    let s = self.s;
+                    for k in 0..4 { a[k] ^= s[k] };
+                };
+                self.next_u64();
+            }
+        }
+        self.s = a;
+    }
+}
+
+/// Its state, as Rust's derive shows rand_xoshiro's: `Xoshiro { s: [1, 2, 3, 4] }`.
+impl Debug for Xoshiro {
+    fn debug(&self) with Fmt {
+        put_str("Xoshiro { s: ");
+        for i in 0..4 {
+            put_str(if i == 0 { "[" } else { ", " });
+            self.s[i].debug()
+        };
+        put_str("] }")
+    }
+}
+
+/// [`Xoshiro`] as `Random`: each `next()` is the high 63 bits of the generator's next output
+/// (the reference's outputs, shifted right one). Code that wants the outputs themselves calls
+/// [`Xoshiro::next_u64`] on a state it holds. Install it as `with XoshiroRandom(Xoshiro::seed(s))
+/// { … }` for reproducible randomness in tests, benchmarks and programs outside simulation.
+pub handler XoshiroRandom(mut g: Xoshiro) for Random {
+    fn next() {
+        let g = self.g;
+        let x = g.next_u64();
+        self.g = g;
+        (x >> 1).wrap::<Int>()
+    }
+}
+
+/// The operating system's entropy as `Random`, for unpredictable numbers (a hash seed, a token,
+/// retry jitter).
+///
+/// Install it over the root's `Sys` as `with OsRandom([0u8; 256], 0) { … }`: each `next()` is
+/// eight bytes the device drew, the top bit cleared, so it is at least 0. It draws 256 bytes at a
+/// time, one system call per 32 numbers; `left` counts the bytes of `buf` not yet handed out,
+/// taken from its end, so install it empty (`0`); any `left` above 256 refills as 0 does.
+/// Natively the bytes are getrandom(2)'s, and under `weir run` the host's; under
+/// `WEIR_DEVICE=sim`, `weir explore`, `weir test` and the playground they are the simulated
+/// device's fixed stream, so a run is reproducible there and nowhere else.
+pub handler OsRandom(mut buf: [u8; 256], mut left: usize) for Random with Sys {
+    fn next() {
+        let left = self.left;
+        let x = if 8 <= left && left <= 256 {
+            let at = left - 8;
+            self.left = at;
+            let b = &self.buf;
+            load_le::<u64>(b, at)
+        } else {
+            sys_run(op_getrandom(&mut self.buf));
+            self.left = 248;
+            let b = &self.buf;
+            load_le::<u64>(b, 248)
+        };
+        x.wrap::<Int>() & 9223372036854775807
+    }
+}
+
+/// A draw whose answer the caller decides, of the shapes a simulation spends its randomness on:
+/// which of `n` things happens next, how long something takes, whether a rare thing (a fault)
+/// happens, how much of `n` a short count moves, and whether a task is preempted.
+/// [`std::sim::Sampled`] answers from a seeded generator, [`std::sim::Searched`] makes each draw a
+/// `weir explore` choice point and bounds the rare answers a path takes, and [`Calm`] answers the
+/// common case, as a production run does.
+pub effect Draw {
+    /// One of `0..n`; 0 when `n` is 1 or less.
+    fn pick(n: Int) -> Int;
+    /// A delay in `0..=max`; 0 when `max` is 0 or less.
+    fn delay(max: Int) -> Int;
+    /// Whether the rare thing happens: sampled, `p` times in a hundred; never when `p` is 0 or less.
+    fn fault(p: Int) -> Bool;
+    /// A strictly short part of `n > 1` things, in `1..n`; 1 when `n` is 2 or less.
+    fn part(n: Int) -> Int;
+    /// Whether the running task is preempted at a preemption point, sampled as `fault` is: the
+    /// schedule's rare thing, which a search may leave alone while it looks at faults.
+    fn pause(p: Int) -> Bool;
+}
+
+/// Every draw its common answer: the first of `n`, no delay, no fault, the least part. Install it
+/// (`with Calm { … }`) to run production code that has fault points.
+pub handler Calm: shared for Draw {
+    fn pick(_n: Int) {
+        0
+    }
+    fn delay(_max: Int) {
+        0
+    }
+    fn fault(_p: Int) {
+        false
+    }
+    fn part(_n: Int) {
+        1
+    }
+    fn pause(_p: Int) {
+        false
+    }
+}

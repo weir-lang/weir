@@ -1,0 +1,179 @@
+// `std::io::Write`, Rust's `io::Write` as an effect (decisions 10745-10749): the same writing code
+// under each handler of std, `BufWrite` in the heap and in an arena, `StdoutWrite`,
+// `StderrWrite` (its bytes are `stderr:` events) and `FailingWrite`, and under two layers, a
+// handler of the test's own that passes its bytes on to the `Write` around it. `write_all` is
+// Rust's: tested over a sink that takes two bytes a write and is interrupted twice first (Rust's
+// `write_all` gave "hello", spikes/r10620-io/README.md) and one that takes none (`WriteZero`,
+// and `Ok` for no bytes, as Rust's); a sink that claims more than it was given is refused by
+// `Write::write`'s `ensures`. `write_fmt` of a text past its window writes all 1200 bytes, as
+// Rust's `write!` into a `Vec<u8>` does. The effect's and handlers' names sit beside
+// `std::fs::Writer` and `std::log`'s handlers.
+use std::buf::{Buf};
+use std::bytes::{count};
+use std::fs::{Writer};
+use std::error::{Error, ErrorKind};
+use std::io::{BufWrite, FailingWrite, StderrWrite, StdoutWrite, Write, write_all, write_fmt};
+use std::log::{Capture, Info, Log, ToStderr, info};
+use std::string::{Display, Fmt, println, put_str};
+use std::test::{assert_eq};
+
+// `std::fs::Writer`, a file handle, in the same scope as the effect `Write`.
+fn cursor(w: &Writer) -> usize {
+    w.position()
+}
+
+// The code under test: a line of bytes, a formatted line, a flush.
+fn report(n: usize) -> Result<Unit, ErrorKind> with Write {
+    write_all(b"items: ")?;
+    write_fmt(&f"{n} of {n *% 2}\n")?;
+    Write.flush()
+}
+
+// A sink that takes at most `max` bytes a write, into `out`, after answering `Interrupted`
+// `interrupts` times.
+handler Trickle(out: &mut Buf<u8>, max: usize, mut interrupts: usize) for Write with Alloc {
+    fn write(b) {
+        if self.interrupts > 0 {
+            self.interrupts -%= 1;
+            return Err(ErrorKind::Interrupted)
+        };
+        let max = self.max;
+        let n = if b.len() < max { b.len() } else { max };
+        self.out.extend_from_bytes(&b[..n]);
+        Ok(n)
+    }
+    fn flush() {
+        Ok(())
+    }
+}
+
+// A sink that takes nothing: every write answers 0.
+handler Full for Write {
+    fn write(_b) {
+        Ok(0)
+    }
+    fn flush() {
+        Ok(())
+    }
+}
+
+// A layer: ASCII letters made capitals, passed on to the `Write` around it, its count with them.
+handler Upper(mut seen: &mut usize) for Write with Write {
+    fn write(b) {
+        let c = [0u8; 64];
+        let n = if b.len() < c.len() { b.len() } else { c.len() };
+        for i in 0..n {
+            let x = b[i];
+            c[i] = if b'a' <= x && x <= b'z' { x -% 32 } else { x };
+        }
+        let w = write_all(&c[..n]);
+        if w.is_ok() { *self.seen +%= n };
+        w?;
+        Ok(n)
+    }
+    fn flush() {
+        Write.flush()
+    }
+}
+
+// A text of 1200 `x`s, past `write_fmt`'s window.
+struct Long: copy {}
+
+impl Display for Long {
+    fn fmt(&self) with Fmt {
+        for _i in 0..120 { put_str("xxxxxxxxxx") }
+    }
+}
+
+// Writing that logs as it goes, and answers `std::error::Error` through `?`.
+fn logged(n: usize) -> Result<Unit, Error<Str>> with Write, Log {
+    info(&f"writing {n}");
+    report(n)?;
+    if n == 0 { return Err(Error::new(ErrorKind::InvalidData, "nothing to write")) };
+    Ok(())
+}
+
+fn main() -> usize with Alloc, Panic, Stdout, Stderr {
+    let out: Buf<u8> = Buf::new();
+    assert_eq(with BufWrite(&mut out) { report(3) }, Ok(()));
+    println(&out);
+    assert_eq(with StdoutWrite { report(4) }, Ok(()));
+    assert_eq(with StderrWrite { report(5) }, Ok(()));
+    assert_eq(with FailingWrite(ErrorKind::BrokenPipe) { report(6) }, Err(ErrorKind::BrokenPipe));
+    assert_eq(
+        with FailingWrite(ErrorKind::StorageFull) { Write.flush() },
+        Err(ErrorKind::StorageFull),
+    );
+
+    // In an arena: the bytes are written in the region of the buffer handed over.
+    let ar = arena();
+    let kept = with ar {
+        let b: Buf<u8> = Buf::new();
+        let r = with BufWrite(&mut b) { report(7) };
+        assert_eq(r, Ok(()));
+        println(&b);
+        b.len()
+    };
+
+    // `write_all` as Rust's: short writes and `Interrupted` retried, `WriteZero`.
+    let t: Buf<u8> = Buf::new();
+    assert_eq(with Trickle(&mut t, 2, 2) { write_all(b"hello") }, Ok(()));
+    println(&t);
+    assert_eq(with Full { write_all(b"x") }, Err(ErrorKind::WriteZero));
+    assert_eq(with Full { write_all(b"") }, Ok(()));
+
+    // `write_fmt` past its window, through a sink that takes a few bytes a write.
+    let long: Buf<u8> = Buf::new();
+    assert_eq(with Trickle(&mut long, 64, 1) { write_fmt(&Long {}) }, Ok(()));
+    assert_eq(long.len(), 1200);
+    assert_eq(count(long.as_bytes(), b"x"), 1200);
+    let failed = with FailingWrite(ErrorKind::StorageFull) { write_fmt(&Long {}) };
+    assert_eq(failed, Err(ErrorKind::StorageFull));
+    let shouted: Buf<u8> = Buf::new();
+    let runs = 0usize;
+    assert_eq(
+        with BufWrite(&mut shouted) { with Upper(&mut runs) { write_fmt(&Long {}) } },
+        Ok(()),
+    );
+    assert_eq(count(shouted.as_bytes(), b"X"), 1200);
+
+    // Two layers: `Upper` inside `BufWrite`, and inside a failing sink.
+    let up: Buf<u8> = Buf::new();
+    let seen = 0usize;
+    let r = with BufWrite(&mut up) { with Upper(&mut seen) { report(8) } };
+    assert_eq(r, Ok(()));
+    println(&up);
+    assert_eq(seen, up.len());
+    let lost = 0usize;
+    let f = with FailingWrite(ErrorKind::ConnectionReset) { with Upper(&mut lost) { report(9) } };
+    assert_eq(f, Err(ErrorKind::ConnectionReset));
+    assert_eq(lost, 0);
+
+    // Beside `std::log`: records into one buffer, bytes into another; `?` makes an `Error`.
+    let logs: Buf<u8> = Buf::new();
+    let bytes: Buf<u8> = Buf::new();
+    let e = with Capture(&mut logs, Info) { with BufWrite(&mut bytes) { logged(0) } };
+    println(&f"{e.unwrap_err()}");
+    let broken = with ToStderr(Info) { with FailingWrite(ErrorKind::BrokenPipe) { logged(1) } };
+    println(&f"{broken.unwrap_err():?}");
+    println(&logs);
+    println(&bytes);
+    out.len() +% kept
+}
+
+//> items: 3 of 6
+//>
+//> items: 4 of 8
+//> items: 7 of 14
+//>
+//> hello
+//> ITEMS: 8 OF 16
+//>
+//> nothing to write
+//> Os { code: 32, kind: BrokenPipe, message: "Broken pipe" }
+//> INFO writing 0
+//>
+//> items: 0 of 0
+//>
+//> outcome: value 29
+//> trace: stderr:items: , stderr:5 of 10, stderr:INFO writing 1

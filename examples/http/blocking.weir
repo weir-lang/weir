@@ -1,0 +1,48 @@
+// An HTTP/1.1 server on the blocking runtime, std's `Blocking`: each `Net` operation is one
+// blocking system call on the calling thread, so a keep-alive connection holds one OS thread.
+// `spawn` only queues a task; a fixed pool of 256 threads runs queued tasks to completion.
+//
+//   weir build -O examples/http/blocking.weir -o server && ./server       serves on port 8080
+//   ./server 9000                                                         or on the port named
+//   curl -s localhost:8080/        curl -s localhost:8080/len/16
+//
+// The interpreter's network is simulated, so under `weir run` nobody can reach this server and
+// the run ends as the footer shows; `blocking_selftest.weir` is the server with clients to answer.
+use std::error::{ErrorKind};
+use std::net::Blocking;
+use http::acceptor;
+use port::port_arg;
+use std::string::{eprintln, println};
+
+fn main() -> ExitCode with Alloc, Env, Stderr, Stdout, Reactor, Sys, Threads {
+    // 0: the port is the first argument, 8080 without one. A build for one fixed port names it here.
+    let serve_port = 0;
+    let port = if serve_port == 0 {
+        let Some(p) = port_arg(8080) else {
+            Stderr.write("usage: server [port]\n");
+            return ExitCode { code: 2 }
+        };
+        p
+    } else {
+        serve_port
+    };
+    match sys_run(op_listen(0x7f000001, port, 128)) {
+        Ok(l) => {
+            println(&f"listening on 127.0.0.1:{port}");
+            // The admissions left: more than any run of the server makes.
+            let left = atomic(1000000000000);
+            with Blocking(slots(), atomic(false)) { spawn(|| acceptor(&l, &left)) };
+            sys_run(op_close(l));
+            ExitCode::SUCCESS
+        },
+        Err(e) => {
+            eprintln(&f"server: cannot listen on port {port}: {ErrorKind::from_errno(e)}");
+            ExitCode::FAILURE
+        },
+    }
+}
+
+// `weir run examples/http/blocking.weir` prints:
+//> listening on 127.0.0.1:8080
+//> outcome: inconclusive (deadlock)
+//> trace:

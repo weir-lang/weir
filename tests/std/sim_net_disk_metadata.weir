@@ -1,0 +1,47 @@
+// `std::sim::disk_faults` injects its fault in each of `std::fs`'s metadata and link ops: in a
+// `net_world` node's disk whose every op fails (`fail: 100`), `metadata`, `symlink_metadata`,
+// an open directory's own metadata, `read_link`, `try_exists` and `symlink` each answer
+// `InputOutputError`, the `EIO` a failing disk gives, and `symlink` leaves no link behind: with
+// the faults gone, the name is still free. The files are made before the faults start.
+use std::buf::{Buf};
+use std::error::{ErrorKind};
+use std::fs::{Dir, Fs};
+use std::sim::{Disk, Draws, Network, disk_faults, disk_root, net_world};
+use std::test::{assert_eq, assert_ok};
+
+// What each new op answers on `d` under `disk_faults` failing every op: the count of
+// `InputOutputError`s, 6 when each failed so.
+fn failing(d: &Dir) -> Int with Fs, Alloc portable {
+    let n = 0;
+    if is_eio(d.metadata(b"f")) { n +%= 1 };
+    if is_eio(d.symlink_metadata(b"l")) { n +%= 1 };
+    if is_eio(d.dir_metadata()) { n +%= 1 };
+    let target: Result<Buf<u8>, ErrorKind> = d.read_link(b"l");
+    if is_eio(target) { n +%= 1 };
+    if is_eio(d.try_exists(b"f")) { n +%= 1 };
+    if is_eio(d.symlink(b"f", b"m")) { n +%= 1 };
+    n
+}
+
+// Whether `r` failed with the disk's `EIO`.
+fn is_eio<T: drops {Alloc}>(r: Result<T, ErrorKind>) -> Bool with Alloc {
+    match r {
+        Err(InputOutputError) => true,
+        _ => false,
+    }
+}
+
+fn main() -> Int with Alloc, Loopback, Panic {
+    net_world(0, Draws::Seed(1), Network { fail: 0, short: 0, latency: 0, cut: 0 }, || {
+        let d = disk_root().expect("the disk's root");
+        assert_ok(d.write_all(b"f", b"x"));
+        assert_ok(d.symlink(b"f", b"l"));
+        let n = disk_faults(Disk { fail: 100, short: 0, full: 0, crash: 0 }, || failing(&d));
+        assert_eq(d.try_exists(b"m"), Ok(false));
+        assert_eq(assert_ok(d.symlink_metadata(b"l")).len(), 1);
+        n
+    })
+}
+
+//> outcome: value 6
+//> trace:

@@ -1,0 +1,427 @@
+//! [`LockFreeMap`], a fixed-size hash map many threads read and write at once without a lock.
+//! Every access goes through [`LockFreeMap::pin`] and the [`MapGuard`] it lends; removed entries
+//! are freed later, by [`LockFreeMap::collect`], once no pinned thread can still see them.
+
+// `LockFreeMap<K, V>`, a hash map threads read and write at once without a lock, whose removed
+// entries an epoch reclaims (design §1.7, systems.md §6.2, decision 2280). A thread reaches the
+// entries only inside `pin`, through the `MapGuard` it lends: what `get` lends lives no longer
+// than the pin. `remove` unlinks an entry; `collect` frees, on the calling thread, each removed
+// entry no pinned thread can still reach. Its core (`LockFreeMap`, `MapGuard`, the `lfm_*`
+// functions) is `unsafe` code, so this module is listed in std's manifest (`unsafe lockfree`,
+// decision 2320); the review is systems.md §3.8's. Keys are hashed with `std::cmp`.
+use cmp::{Eq, Hash, Hasher};
+use cell::{CachePadded};
+use option::{};
+use result::{};
+
+// `mask + 1` buckets (a power of two), each a list of nodes linked through `next`; the low bit
+// of a node's `next` marks it removed (Harris–Michael), and a marked node is unlinked by one
+// `compare_exchange`, whose winner stamps it with the epoch it reads then and puts it on
+// `limbo`. A thread reads the map only while pinned: `lfm_pin` claims a free record of `pins`
+// (`state` 0) by storing in it the epoch it read, `2e + 1`, and lends its callback a
+// `MapGuard`, which every reading function takes, so no borrow of a node outlives the pin.
+// `lfm_collect` moves the epoch on when every pinned record is pinned at it, then destroys and
+// frees each limbo node stamped two epochs back: a thread still able to reach such a node pinned
+// before it was unlinked, at an epoch that keeps the epoch from passing it. Nodes are written
+// whole only before the `Release` that publishes them and destroyed only after that grace
+// period; between, every write to them is atomic. The fields hold these invariants, so only
+// `unsafe` code borrows or writes them (R-UnsafeScope clause 6). `insert` stores `k` and `v`
+// in nodes behind `&`, where no caller learns what they borrow (R-UnsafeScope clause 4), so a
+// key and a value hold no borrow (`owned`). A `stores: Mutex<Ptr<…>>` field, as
+// `std::cell::OnceCell`'s, would tell the caller instead, but does not check here: it makes the
+// guard a writer of what a key reaches, which `lfm_remove`'s second walk, handed the key beside
+// the guard, is not allowed (R-Loan), and a walk handed the map's raw parts writes behind
+// `K`'s values (R-Spawn). The bound is stricter than Rust's `K, V: 'static` (as
+// `crossbeam-skiplist` asks): it refuses a borrowed literal and asks `owned` of a generic
+// caller (decision 13032).
+//
+// Layout (systems.md §19.2): `buckets` and `mask`, read on every operation and written only by
+// `lfm_new`, are alone in the header's first 128 bytes; the collector's words, `epoch`, `pins`
+// and `limbo`, written by collects, first pins and removes, share the next 128 (`CachePadded`,
+// so the header is 256 bytes, 128-aligned). Each pin record has its 128 bytes to itself, since
+// its thread writes `state` on every pin while the others' walks read it (bench/align).
+/// A thread's pin record in a [`LockFreeMap`].
+struct LfmPin: forget align(128) {
+    state: Atomic<u64>,
+    next: Ptr<LfmPin>,
+}
+
+/// One entry of a [`LockFreeMap`].
+struct LfmNode<K, V>: destruct {
+    key: K,
+    val: V,
+    next: Atomic<Ptr<LfmNode<K, V>>>,
+    stamp: Atomic<u64>,
+    limbo: Atomic<Ptr<LfmNode<K, V>>>,
+}
+
+/// The epoch collector's words of a [`LockFreeMap`], kept together on their own cache lines.
+/// Its fields are private; public only so a type argument can name it (the corpus case
+/// R-lfm-epoch-store reaches `collector` through it).
+pub struct LfmEpoch<K, V>: forget {
+    epoch: Atomic<u64>,
+    pins: Atomic<Ptr<LfmPin>>,
+    limbo: Atomic<Ptr<LfmNode<K, V>>>,
+}
+
+/// A hash map threads share and update concurrently without a lock; it never grows.
+///
+/// Reads and writes happen inside [`LockFreeMap::pin`], through the [`MapGuard`] it lends, so
+/// a borrowed value cannot outlive the pin. [`MapGuard::remove`] only unlinks an entry; it is
+/// destroyed by a later [`LockFreeMap::collect`] on whichever thread calls it, once every thread
+/// pinned at the time has unpinned (epoch-based reclamation). Keys are hashed with `std::cmp`'s
+/// `Hash`.
+pub struct LockFreeMap<K, V>: destruct unsafe portable(K, V) {
+    buckets: Ptr<Atomic<Ptr<LfmNode<K, V>>>>,
+    mask: usize,
+    collector: CachePadded<LfmEpoch<K, V>>,
+} drop with Free in home {
+    // `&own self`: no thread is pinned, so every node, linked, marked or in limbo, goes.
+    unsafe {
+        let n = self.mask +% 1;
+        for i in 0..n {
+            let b = ptr_ref(ptr_offset(self.buckets, i));
+            let cur = atomic_load(b, Relaxed);
+            loop {
+                if ptr_is_null(cur) { break };
+                let node = ptr_ref(cur);
+                let next = ptr_tag(atomic_load(&node.next, Relaxed), 0usize);
+                destroy_raw(cur);
+                free_raw(cur, 1usize);
+                cur = next;
+            }
+        };
+        free_raw(self.buckets, n);
+        let c = self.collector.get();
+        let cur = atomic_load(&c.limbo, Relaxed);
+        loop {
+            if ptr_is_null(cur) { break };
+            let node = ptr_ref(cur);
+            let next = atomic_load(&node.limbo, Relaxed);
+            destroy_raw(cur);
+            free_raw(cur, 1usize);
+            cur = next;
+        };
+        let rec = atomic_load(&c.pins, Relaxed);
+        loop {
+            if ptr_is_null(rec) { break };
+            let pr = ptr_ref(rec);
+            let next = pr.next;
+            free_raw(rec, 1usize);
+            rec = next;
+        }
+    }
+}
+
+/// What a pinned thread reads and writes a [`LockFreeMap`] through, lent by
+/// [`LockFreeMap::pin`]: what it lends lives no longer than the pin.
+pub struct MapGuard<K, V>: forget {
+    map: &LockFreeMap<K, V>,
+    rec: Ptr<LfmPin>,
+}
+
+/// An empty map of at least `n` buckets (rounded up to a power of two, one at least); prefer
+/// [`LockFreeMap::new`].
+pub fn lfm_new<K, V, r>(n: usize) -> LockFreeMap<K, V> in r with Alloc in r {
+    let size = 1usize;
+    loop { if size < n && size <= usize::MAX / 2 { size = size *% 2usize } else { break } };
+    let b: Ptr<Atomic<Ptr<LfmNode<K, V> in r> in r>> in r = alloc_raw::<Atomic<Ptr<LfmNode<K, V> in r> in r>>(
+        size,
+    );
+    unsafe {
+        for i in 0..size { ptr_write(ptr_offset(b, i), atomic(ptr_null::<LfmNode<K, V> in r>())) };
+        LockFreeMap {
+            buckets: b,
+            mask: size -% 1,
+            collector: CachePadded::new(LfmEpoch {
+                epoch: atomic(0u64),
+                pins: atomic(ptr_null::<LfmPin in r>()),
+                limbo: atomic(ptr_null::<LfmNode<K, V> in r>()),
+            }),
+        }
+    }
+}
+
+/// Runs `f` pinned to `m`, lending it the guard; the pin is released when `f` returns or
+/// unwinds. Prefer [`LockFreeMap::pin`]. `with Alloc` because a thread's first pin may add a
+/// record.
+pub fn lfm_pin<K, V, r>(
+    m: &LockFreeMap<K, V> in r,
+    f: fn(&MapGuard<K, V> in r) within edges {A},
+) with Alloc in r {
+    let c = unsafe { m.collector.get() };
+    let pinned = atomic_load(&c.epoch, SeqCst) *% 2u64 +% 1u64;
+    let cur = atomic_load(&c.pins, Acquire);
+    let found = loop {
+        if ptr_is_null(cur) { break cur };
+        let rec = unsafe { ptr_ref(cur) };
+        match compare_exchange(unsafe { &rec.state }, 0u64, pinned, SeqCst, Relaxed) {
+            Ok(_) => break cur,
+            Err(_) => { cur = rec.next },
+        }
+    };
+    let rec = if ptr_is_null(found) {
+        let fresh: Ptr<LfmPin in r> in r = alloc_raw::<LfmPin in r>(1usize);
+        loop {
+            let head = atomic_load(&c.pins, Relaxed);
+            unsafe { ptr_write(fresh, LfmPin { state: atomic(pinned), next: head }) };
+            if compare_exchange_weak(&c.pins, head, fresh, SeqCst, Relaxed).is_ok() { break fresh }
+        }
+    } else {
+        found
+    };
+    let g = unsafe { MapGuard { map: m, rec } };
+    let held = unsafe { ptr_ref(rec) };
+    f(&g) on_abort { unsafe { atomic_store(&held.state, 0u64, Release) } };
+    unsafe { atomic_store(&held.state, 0u64, Release) }
+}
+
+// The epoch after moving it on, which it does when every pinned record is pinned at it.
+fn lfm_advance<K, V, r>(m: &LockFreeMap<K, V> in r) -> u64 {
+    let c = unsafe { m.collector.get() };
+    let g = atomic_load(&c.epoch, SeqCst);
+    let here = g *% 2u64 +% 1u64;
+    let cur = atomic_load(&c.pins, SeqCst);
+    let quiet = loop {
+        if ptr_is_null(cur) { break true };
+        let rec = unsafe { ptr_ref(cur) };
+        let s = atomic_load(unsafe { &rec.state }, SeqCst);
+        if s == 0u64 {} else { if s == here {} else { break false } };
+        cur = rec.next;
+    };
+    if quiet {
+        match compare_exchange(&c.epoch, g, g +% 1u64, SeqCst, SeqCst) {
+            Ok(_) => g +% 1u64,
+            Err(now) => now,
+        }
+    } else {
+        g
+    }
+}
+
+// The first unmarked node of `h`'s bucket whose key equals `k` (none when `purge`), or null.
+// Each marked node it passes it unlinks; the thread whose `compare_exchange` unlinks one
+// stamps it and puts it on `limbo`, and a lost one starts the walk again.
+fn lfm_find<K: Eq, V, r>(
+    g: &MapGuard<K, V> in r,
+    h: u64,
+    k: &K,
+    purge: Bool,
+) -> Ptr<LfmNode<K, V> in r> in r {
+    let m = g.map;
+    let c = unsafe { m.collector.get() };
+    let b = unsafe { ptr_ref(ptr_offset(m.buckets, bit_and(h.wrap::<usize>(), m.mask))) };
+    'walk: loop {
+        let prev = b;
+        let cur = atomic_load(prev, Acquire);
+        loop {
+            if ptr_is_null(cur) { break 'walk cur };
+            let n = unsafe { ptr_ref(cur) };
+            let next = atomic_load(&n.next, Acquire);
+            if ptr_tag_of(next) == 1 {
+                let succ = unsafe { ptr_tag(next, 0usize) };
+                match compare_exchange(prev, cur, succ, AcqRel, Acquire) {
+                    Ok(_) => {
+                        atomic_store(&n.stamp, atomic_load(&c.epoch, SeqCst), Relaxed);
+                        loop {
+                            let head = atomic_load(&c.limbo, Relaxed);
+                            atomic_store(&n.limbo, head, Relaxed);
+                            if compare_exchange_weak(
+                                &c.limbo,
+                                head,
+                                cur,
+                                Release,
+                                Relaxed,
+                            ).is_ok() {
+                                break
+                            }
+                        };
+                        cur = succ
+                    },
+                    Err(_) => continue 'walk,
+                }
+            } else {
+                if purge {} else { if &n.key == k { break 'walk cur } };
+                prev = &n.next;
+                cur = next;
+            }
+        }
+    }
+}
+
+/// The value under key `k` with hash `h`, lent for the pin; `None` when absent. Prefer
+/// [`MapGuard::get`], which hashes for you; `h` must be `k`'s hash.
+pub fn lfm_get<K: Eq, V, r>(g: &MapGuard<K, V> in r, h: u64, k: &K) -> Option<&{g} V> {
+    let cur = lfm_find(g, h, k, false);
+    if ptr_is_null(cur) {
+        None
+    } else {
+        let n = unsafe { ptr_ref(cur) };
+        Some(&n.val)
+    }
+}
+
+// A node goes first in its bucket, published by a `Release` `compare_exchange` of the bucket
+// head the walk started from, so a node added meanwhile makes it look again.
+/// Adds `k` and `v` under hash `h` unless `k` is present, answering whether it added them; a
+/// pair it does not add it destroys. Prefer [`MapGuard::insert`]; `h` must be `k`'s hash.
+pub fn lfm_insert<K: Eq + owned + drops {Alloc}, V: owned + drops {Alloc}, r>(
+    g: &MapGuard<K, V> in r,
+    h: u64,
+    k: K,
+    v: V,
+) -> Bool with Alloc in r {
+    let m = g.map;
+    let b = unsafe { ptr_ref(ptr_offset(m.buckets, bit_and(h.wrap::<usize>(), m.mask))) };
+    let fresh: Ptr<LfmNode<K, V> in r> in r = alloc_raw::<LfmNode<K, V> in r>(1usize) on_abort {
+        destroy k;
+        destroy v
+    };
+    unsafe {
+        ptr_write(fresh, LfmNode {
+            key: k,
+            val: v,
+            next: atomic(ptr_null::<LfmNode<K, V> in r>()),
+            stamp: atomic(0u64),
+            limbo: atomic(ptr_null::<LfmNode<K, V> in r>()),
+        })
+    };
+    let n = unsafe { ptr_ref(fresh) };
+    loop {
+        let first = atomic_load(b, Acquire);
+        if ptr_is_null(lfm_find(g, h, &n.key, false)) {
+            atomic_store(&n.next, first, Relaxed);
+            if compare_exchange(b, first, fresh, Release, Relaxed).is_ok() { break true }
+        } else {
+            unsafe {
+                destroy_raw(fresh);
+                free_raw(fresh, 1usize);
+            };
+            break false
+        }
+    }
+}
+
+// The thread that marks the node removes it, and unlinks it by walking the bucket again.
+/// Removes key `k` with hash `h`, answering whether it was present; the entry is destroyed by a
+/// later [`lfm_collect`]. Prefer [`MapGuard::remove`]; `h` must be `k`'s hash.
+pub fn lfm_remove<K: Eq, V, r>(g: &MapGuard<K, V> in r, h: u64, k: &K) -> Bool {
+    loop {
+        let cur = lfm_find(g, h, k, false);
+        if ptr_is_null(cur) { break false };
+        let n = unsafe { ptr_ref(cur) };
+        let next = atomic_load(&n.next, Acquire);
+        if ptr_tag_of(next) == 0 {
+            if compare_exchange(
+                &n.next,
+                next,
+                unsafe { ptr_tag(next, 1usize) },
+                AcqRel,
+                Acquire,
+            ).is_ok() {
+                let _none = lfm_find(g, h, k, true);
+                break true
+            }
+        }
+    }
+}
+
+// Moves the epoch on if it can, then destroys each limbo node stamped two epochs back; the rest
+// go back on limbo.
+/// Frees, on this thread, the removed entries of `m` no pinned thread can still reach, and
+/// answers how many. Prefer [`LockFreeMap::collect`].
+pub fn lfm_collect<K: drops {Free}, V: drops {Free}, r>(m: &LockFreeMap<K, V> in r) -> usize with
+    Free in r,
+{
+    let c = unsafe { m.collector.get() };
+    let cur = atomic_swap(&c.limbo, ptr_null::<LfmNode<K, V> in r>(), Acquire);
+    let g = lfm_advance(m);
+    let keep: Ptr<LfmNode<K, V> in r> in r = ptr_null::<LfmNode<K, V> in r>();
+    let last: Ptr<LfmNode<K, V> in r> in r = ptr_null::<LfmNode<K, V> in r>();
+    let count = 0usize;
+    loop {
+        if ptr_is_null(cur) { break };
+        let n = unsafe { ptr_ref(cur) };
+        let next = atomic_load(&n.limbo, Relaxed);
+        if atomic_load(&n.stamp, Relaxed) +% 2u64 <= g {
+            unsafe {
+                destroy_raw(cur);
+                free_raw(cur, 1usize);
+            };
+            count +%= 1;
+        } else {
+            atomic_store(&n.limbo, keep, Relaxed);
+            if ptr_is_null(keep) { last = cur };
+            keep = cur;
+        };
+        cur = next;
+    };
+    if ptr_is_null(keep) {} else {
+        let t = unsafe { ptr_ref(last) };
+        loop {
+            let head = atomic_load(&c.limbo, Relaxed);
+            atomic_store(&t.limbo, head, Relaxed);
+            if compare_exchange_weak(&c.limbo, head, keep, Release, Relaxed).is_ok() { break }
+        }
+    };
+    count
+}
+
+fn hash_of<K: Hash>(k: &K) -> u64 {
+    let h = Hasher::new();
+    k.hash(&mut h);
+    h.finish()
+}
+
+impl<K, V> LockFreeMap<K, V> {
+    /// An empty map of at least `n` buckets (rounded up to a power of two); it never grows, so
+    /// size it for the expected number of entries.
+    pub fn new(n: usize) -> LockFreeMap<K, V> with Alloc {
+        lfm_new(n)
+    }
+
+    /// Runs `f` pinned, lending it the [`MapGuard`] every read and write goes through.
+    ///
+    /// `with Alloc` because a thread's first pin may allocate its record. `f` may not suspend
+    /// (`within edges {A}`): a pin held across a suspension would hold back every `collect` meanwhile.
+    pub fn pin(&self, f: fn(&MapGuard<K, V>) within edges {A}) with Alloc {
+        lfm_pin(self, f)
+    }
+}
+
+impl<K: drops {Free}, V: drops {Free}> LockFreeMap<K, V> {
+    /// Destroys, on this thread, the removed entries no pinned thread can still reach, and
+    /// answers how many. Call it periodically; an entry removed while some thread stays pinned
+    /// waits for a later call.
+    pub fn collect(&self) -> usize with Free {
+        lfm_collect(self)
+    }
+}
+
+impl<K: Hash + Eq, V> MapGuard<K, V> {
+    /// The value under `k`, lent for the pin; `None` when absent.
+    pub fn get(&self, k: &K) -> Option<&{self} V> {
+        lfm_get(self, hash_of(k), k)
+    }
+
+    /// Whether `k` is present.
+    pub fn contains_key(&self, k: &K) -> Bool {
+        self.get(k).is_some()
+    }
+
+    /// Removes `k`, answering whether it was present; the entry is destroyed by a later
+    /// [`LockFreeMap::collect`].
+    pub fn remove(&self, k: &K) -> Bool {
+        lfm_remove(self, hash_of(k), k)
+    }
+}
+
+impl<K: Hash + Eq + owned + drops {Alloc}, V: owned + drops {Alloc}> MapGuard<K, V> {
+    /// Adds `k` and `v` unless `k` is present, answering whether it added them; a pair it does
+    /// not add it destroys. `with Alloc` for the new entry. Neither holds a borrow (`owned`):
+    /// the map stores them behind `&self`, where no caller would learn what they borrow.
+    pub fn insert(&self, k: K, v: V) -> Bool with Alloc {
+        let h = hash_of(&k);
+        lfm_insert(self, h, k, v)
+    }
+}

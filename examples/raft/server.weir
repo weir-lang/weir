@@ -1,0 +1,594 @@
+// The imperative shell around the core: one task steps the node; its listeners, connection
+// readers and ticker feed it inputs, and it carries out each step's outbox, storage first
+// (`wal`), then messages to peers and replies to clients. Generic over `Net`, so the same code
+// runs on `std::net::Blocking` threads, `std::net::Evented` (io_uring) and `std::sim`'s
+// simulated network, where its crash points (`std::sim::crash_point`) can fire.
+//
+// Inputs reach the stepping task through a `Mutex<Deque<Event>>` and a `Notify`: a queue with no
+// bound, where a `Channel` has one and a full inbox would stall the listeners. Each client
+// connection has a mailbox the stepping task routes its answers to by tag; each peer a queue of
+// frames and a sender task that owns the one connection to it.
+use std::buf::{Buf};
+use std::bytes::{range};
+use std::deque::{Deque};
+use std::map::{HashMap};
+use std::sync::{Notify};
+use std::fs::{Dir};
+use std::error::{ErrorKind};
+use std::net::{Addr, Net, Socket, listen, accept, connect, recv, close};
+use std::sim::{Crash, crash_point};
+use std::rand::{Draw};
+use std::time::{Duration};
+use types::{Input, Outbox, Answer, Reply, ClientOp, Session, copy_bytes};
+use raft::{Config, Node, Observer};
+use wal::{Wal, WalConfig, Opened, open};
+use wire::{put_msg, frame_len, get_msg};
+use resp::{Parsed, Request, parse_command, to_request, put_reply};
+use bugs::{Bug};
+
+// A crash point fires this many times in a hundred under a seeded search.
+const CRASH: Int = 1;
+// WAL segments are rolled at 4 MiB.
+const SEGMENT_BYTES: usize = 4194304;
+// The most inputs stepped before their storage is synced together (group commit).
+const BATCH: usize = 64;
+// The bytes one `recv` reads.
+const CHUNK: usize = 16384;
+// The low 32 bits of a tag number the connection's requests; the high, the connection.
+const LOW: u64 = 4294967295;
+
+/// Where a cluster listens: node `i` answers clients on `client + i` and peers on `peer + i`.
+pub struct Ports: copy {
+    pub client: u16,
+    pub peer: u16,
+}
+
+// A client connection's answers, routed to it by the stepping task, and its doorbell.
+struct Mailbox {
+    answers: Mutex<Deque<Answer>>,
+    bell: Notify,
+}
+
+// What reaches the stepping task: an input for the core, or a client connection opening (its
+// mailbox) or closing.
+enum Event {
+    Step(Input),
+    Open(u64, Arc<Mailbox>),
+    Shut(u64),
+}
+
+// The stepping task's queue and doorbell.
+struct Inbox {
+    q: Mutex<Deque<Event>>,
+    bell: Notify,
+}
+
+// The frames waiting to go to one peer, and its sender task's doorbell.
+struct Outq {
+    bytes: Mutex<Buf<u8>>,
+    bell: Notify,
+}
+
+// What the stepping task owns besides the node.
+struct Stepper {
+    node: Node,
+    wal: Wal,
+    out: Outbox,
+    mail: HashMap<u64, Arc<Mailbox>>,
+    peers: Buf<Arc<Outq>>,
+    // Frames per peer and answers, held until the storage they depend on is durable.
+    frames: Buf<Buf<u8>>,
+    answers: Buf<Answer>,
+    wrote: Bool,
+}
+
+/// Runs node `cfg.id` on its data directory `dir`, which it owns, until the runtime stops it;
+/// a tick is `tick` units of the clock. A storage failure is fatal (an fsync that failed may
+/// have dropped writes, so the node must recover from its disk): it performs `Crash.crash()`.
+pub fn serve(cfg: Config, ports: Ports, dir: Dir, tick: Int) with
+    Net portable migrates cross inside(Alloc, Lock),
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Draw portable,
+    Crash portable migrates,
+    Observer portable,
+{
+    let Ok(o) = open(dir, WalConfig { segment_bytes: SEGMENT_BYTES }) else { return Crash.crash() };
+    run(cfg, ports, o, tick)
+}
+
+// The node booted from what `wal::open` recovered: its tasks started, then the stepping loop.
+fn run(cfg: Config, ports: Ports, o: Opened, tick: Int) with
+    Net,
+    Lock portable,
+    Alloc portable,
+    Draw portable,
+    Crash migrates,
+    Observer,
+{
+    let Opened { wal, boot } = o;
+    let inbox = arc(Inbox { q: mutex(Deque::new()), bell: Notify::new() });
+    let me = u16::from(cfg.id.v);
+    if !start_listener(ports.peer +% me, &inbox, 0, 0, tick)
+        || !start_listener(ports.client +% me, &inbox, nonce(cfg), ports.client, tick)
+    {
+        return Crash.crash()
+    };
+    let ib = arc_clone(&inbox);
+    spawn(move(ib) || -> Unit { ticker(&ib, tick) });
+    let peers: Buf<Arc<Outq>> = Buf::new();
+    let frames: Buf<Buf<u8>> = Buf::new();
+    for p in 0..cfg.size {
+        let q = arc(Outq { bytes: mutex(Buf::new()), bell: Notify::new() });
+        if p != cfg.id.v {
+            let mine = arc_clone(&q);
+            let port = ports.peer +% u16::from(p);
+            spawn(move(mine) || -> Unit { sender(&mine, port) })
+        };
+        peers.push(q);
+        frames.push(Buf::new())
+    };
+    let st = Stepper {
+        node: Node::boot(cfg, boot),
+        wal: wal,
+        out: Outbox::new(),
+        mail: HashMap::new(),
+        peers: peers,
+        frames: frames,
+        answers: Buf::new(),
+        wrote: false,
+    };
+    let running = true;
+    while running {
+        let n = 0usize;
+        let more = true;
+        while more && n < BATCH {
+            match take(&inbox) {
+                Some(ev) => {
+                    n +%= 1;
+                    if !handle(&mut st, ev) {
+                        more = false;
+                        running = false
+                    }
+                },
+                None => more = false,
+            }
+        };
+        if !running || !finish(&mut st) {
+            running = false;
+            Crash.crash()
+        } else if n == 0 {
+            inbox.bell.notified()
+        }
+    }
+}
+
+// A number this boot's client sessions start from, unlike any earlier boot's of any node: the
+// clock in milliseconds above the node's id and a connection counter.
+fn nonce(cfg: Config) -> u64 with Net {
+    let ms = u64::try_from(Duration::from_nanos(now()).as_millis()).unwrap_or(0);
+    ((ms & 137438953471) << 27) | (u64::from(cfg.id.v) << 24)
+}
+
+// Listens on `port`: peers when `base` is 0, else clients (whose `MOVED` replies name `base`).
+// False when the port cannot be had.
+fn start_listener(port: u16, inbox: &Arc<Inbox>, nonce: u64, base: u16, tick: Int) -> Bool with
+    Net,
+    Lock portable,
+    Alloc portable,
+{
+    let Ok(l) = listen(Addr::loopback(port), 128) else { return false };
+    let ib = arc_clone(inbox);
+    spawn(move(l on_abort {
+        close(l);
+    }, ib) || -> Unit {
+        acceptor(&l, &ib, nonce, base, tick) on_abort {
+            close(l);
+        };
+        close(l);
+    });
+    true
+}
+
+// Takes connections on `l` until the runtime stops, each into a task of its own.
+fn acceptor(l: &Fd, inbox: &Arc<Inbox>, nonce: u64, base: u16, tick: Int) with
+    Net,
+    Lock portable,
+    Alloc portable,
+{
+    let count = 0u64;
+    let serving = true;
+    while serving {
+        match accept(l) {
+            Ok(c) => {
+                let ib = arc_clone(inbox);
+                count +%= 1;
+                let conn = count & LOW;
+                let client = nonce | (count & 16777215);
+                if base == 0 {
+                    spawn(move(c on_abort {
+                        close(c);
+                    }, ib) || -> Unit { peer_reader(Socket { fd: c }, &ib) })
+                } else {
+                    spawn(move(c on_abort {
+                        close(c);
+                    }, ib) || -> Unit { client_conn(Socket { fd: c }, conn, client, &ib, base) })
+                }
+            },
+            Err(Cancelled) => serving = false,
+            // Out of descriptors, or the queued connection failed: retry a tick later, in clock units.
+            Err(_) => {
+                sleep(tick);
+                yield_now()
+            },
+        }
+    }
+}
+
+// Posts `Tick` every `tick`, forever. The `yield_now` is where a stopped runtime cancels it: a
+// `sleep` after `stop()` returns at once.
+fn ticker(inbox: &Arc<Inbox>, tick: Int) with Net, Lock portable, Alloc portable {
+    loop {
+        sleep(tick);
+        yield_now();
+        post(inbox, Event::Step(Input::Tick))
+    }
+}
+
+// Queues `ev` for the stepping task and rings it.
+fn post(inbox: &Arc<Inbox>, ev: Event) with Net, Lock portable, Alloc portable {
+    let slot = Some(ev);
+    inbox.q.with_lock(|q| if let Some(e) = replace(&mut slot, None) { q.push_back(e) });
+    inbox.bell.notify_one()
+}
+
+// The oldest queued event.
+fn take(inbox: &Arc<Inbox>) -> Option<Event> with Lock {
+    inbox.q.with_lock(|q| q.pop_front())
+}
+
+// Drops the first `n` bytes of `buf`.
+fn consume(buf: &mut Buf<u8>, n: usize) with Alloc {
+    if n > 0 {
+        let rest = match range(buf.as_bytes(), n, buf.len) {
+            Some(r) => copy_bytes(r),
+            None => Buf::new(),
+        };
+        let _old = replace(buf, rest);
+    }
+}
+
+// Reads frames from a peer and posts each message, until the connection ends or a frame is
+// malformed.
+fn peer_reader(s: Socket, inbox: &Arc<Inbox>) with Net, Lock portable, Alloc portable {
+    let buf: Buf<u8> = Buf::new();
+    let chunk = [0u8; CHUNK];
+    let open = true;
+    while open {
+        match recv(&s.fd, &mut chunk) {
+            Ok(n) => if n == 0 {
+                open = false
+            } else {
+                buf.extend_from_bytes(&chunk[..n]);
+                open = post_frames(&mut buf, inbox)
+            },
+            Err(_) => open = false,
+        }
+    }
+}
+
+// Posts the message of each whole frame at the front of `buf` and drops those bytes: false when
+// a frame is malformed.
+fn post_frames(buf: &mut Buf<u8>, inbox: &Arc<Inbox>) -> Bool with
+    Net,
+    Lock portable,
+    Alloc portable,
+{
+    let at = 0usize;
+    let ok = true;
+    let more = true;
+    while ok && more {
+        let Some(rest) = range(buf.as_bytes(), at, buf.len) else { break };
+        let Some(n) = frame_len(rest) else { break };
+        if n == 0 {
+            ok = false
+        } else if n <= rest.len() {
+            match get_msg(&rest[..n]) {
+                Some(m) => post(inbox, Event::Step(Input::Recv(m))),
+                None => ok = false,
+            };
+            at +%= n
+        } else {
+            more = false
+        }
+    };
+    consume(buf, at);
+    ok
+}
+
+// Sends what the stepping task queues for the peer on `port`, over one connection opened when
+// there is something to send. On a failure the connection and the bytes are dropped: Raft
+// sends again.
+fn sender(q: &Arc<Outq>, port: u16) with Net, Lock portable, Alloc portable {
+    let conn: Option<Socket> = None;
+    loop {
+        q.bell.notified();
+        let b = q.bytes.with_lock(|x| replace(x, Buf::new()));
+        if b.len > 0 {
+            if conn.is_none() {
+                if let Ok(fd) = connect(Addr::loopback(port)) {
+                    let _old = replace(&mut conn, Some(Socket { fd: fd }));
+                }
+            };
+            let ok = match &conn {
+                Some(s) => s.send_all(b.as_bytes()).is_ok(),
+                None => true,
+            };
+            if !ok {
+                let _old = replace(&mut conn, None);
+            }
+        }
+    }
+}
+
+// A request of a batch, in the order its reply goes out.
+enum Slot {
+    // Answered by the connection: these bytes.
+    Said(Buf<u8>),
+    // Answered by the core.
+    Asked,
+}
+
+// Serves one client: each read's whole commands are a batch, posted together (pipelining), and
+// their replies sent in order once all are answered.
+fn client_conn(s: Socket, conn: u64, client: u64, inbox: &Arc<Inbox>, base: u16) with
+    Net,
+    Lock portable,
+    Alloc portable,
+{
+    let mb = arc(Mailbox { answers: mutex(Deque::new()), bell: Notify::new() });
+    post(inbox, Event::Open(conn, arc_clone(&mb)));
+    let buf: Buf<u8> = Buf::new();
+    let chunk = [0u8; CHUNK];
+    let seq = 0u64;
+    let open = true;
+    while open {
+        match recv(&s.fd, &mut chunk) {
+            Ok(n) => if n == 0 {
+                open = false
+            } else {
+                buf.extend_from_bytes(&chunk[..n]);
+                open = batch(&s, &mut buf, &mut seq, conn, client, &mb, inbox, base)
+            },
+            Err(_) => open = false,
+        }
+    };
+    post(inbox, Event::Shut(conn))
+}
+
+// `op` with the session `(client, seq)` when it is a write that came without one.
+fn stamp(op: ClientOp, client: u64, seq: u64) -> ClientOp {
+    match op {
+        ClientOp::Write(s, c) => if s.client == 0 {
+            ClientOp::Write(Session { client: client, seq: seq }, c)
+        } else {
+            ClientOp::Write(s, c)
+        },
+        ClientOp::Read(q) => ClientOp::Read(q),
+    }
+}
+
+// Runs the whole commands at the front of `buf` and sends their replies: false when the
+// connection is done (a protocol error, or a failed send).
+fn batch(
+    s: &Socket,
+    buf: &mut Buf<u8>,
+    seq: &mut u64,
+    conn: u64,
+    client: u64,
+    mb: &Arc<Mailbox>,
+    inbox: &Arc<Inbox>,
+    base: u16,
+) -> Bool with Net, Lock portable, Alloc portable {
+    let slots: Buf<Slot> = Buf::new();
+    let first = *seq +% 1;
+    let runs = 0usize;
+    let at = 0usize;
+    let ok = true;
+    let more = true;
+    while more {
+        let Some(rest) = range(buf.as_bytes(), at, buf.len) else { break };
+        match parse_command(rest) {
+            Partial => more = false,
+            Bad => {
+                let e: Buf<u8> = Buf::new();
+                e.extend_from_str("-ERR Protocol error\r\n");
+                slots.push(Slot::Said(e));
+                ok = false;
+                more = false
+            },
+            Command(n, args) => {
+                at +%= n;
+                match to_request(args) {
+                    Local(b) => slots.push(Slot::Said(b)),
+                    Run(op) => {
+                        *seq +%= 1;
+                        let tag = (conn << 32) | (*seq & LOW);
+                        post(inbox, Event::Step(Input::Client(tag, stamp(op, client, *seq))));
+                        slots.push(Slot::Asked);
+                        runs +%= 1
+                    },
+                }
+            },
+        }
+    };
+    consume(buf, at);
+    let replies: Buf<Option<Reply>> = Buf::with_capacity(runs);
+    for _i in 0..runs { replies.push(None) };
+    let got = 0usize;
+    while got < runs {
+        match mb.answers.with_lock(|q| q.pop_front()) {
+            Some(a) => {
+                let Answer { tag, reply } = a;
+                let i = ((tag -% first) & LOW).wrap::<usize>();
+                if i < replies.len {
+                    let old = replies.replace_at(i, Some(reply));
+                    if old.is_none() { got = got +% 1 }
+                }
+            },
+            None => mb.bell.notified(),
+        }
+    };
+    let out: Buf<u8> = Buf::new();
+    let k = 0usize;
+    for i in 0..slots.len {
+        match slots.get_ref(i) {
+            Said(b) => out.extend_from_bytes(b.as_bytes()),
+            Asked => {
+                if k < replies.len {
+                    if let Some(r) = replies.get_ref(k) { put_reply(r, base, &mut out) }
+                };
+                k +%= 1
+            },
+        }
+    };
+    s.send_all(out.as_bytes()).is_ok() && ok
+}
+
+// Takes one event: false on a storage failure.
+fn handle(st: &mut Stepper, ev: Event) -> Bool with Net, Alloc portable, Observer {
+    match ev {
+        Open(c, mb) => {
+            st.mail.insert(c, mb);
+            true
+        },
+        Shut(c) => {
+            let _gone = st.mail.remove(&c);
+            true
+        },
+        Step(input) => {
+            st.out.clear();
+            st.node.step(input, &mut st.out);
+            Observer.observe(&st.node, &st.out);
+            let Ok(w) = persist(&st.node, &mut st.wal, &st.out) else { return false };
+            if w { st.wrote = true };
+            let msgs = replace(&mut st.out.msgs, Buf::new());
+            let frames = &mut st.frames;
+            for i in 0..msgs.len {
+                let m = msgs.get_ref(i);
+                let to = m.to.slot();
+                if to < frames.len { put_msg(m, frames.get_mut(to)) }
+            };
+            while true {
+                let Some(a) = st.out.replies.pop() else { break };
+                st.answers.push(a)
+            };
+            true
+        },
+    }
+}
+
+// Records what step `out` made durable: the vote state, the log from `log_from` (entries the
+// node holds past its snapshot, or the truncation), the snapshot. Whether anything was written.
+fn persist(node: &Node, wal: &mut Wal, out: &Outbox) -> Result<Bool, ErrorKind> with
+    Net,
+    Alloc portable,
+{
+    let wrote = false;
+    if let Some(h) = out.hard {
+        wal.save_hard(h)?;
+        wrote = true
+    };
+    if let Some(from) = out.log_from {
+        let floor = node.snapshot_index().next();
+        let i = if from > floor { from } else { floor };
+        let last = node.last_index();
+        if i > last {
+            wal.truncate(i)?
+        } else {
+            while i <= last {
+                if let Some(e) = node.entry(i) { wal.append(i, e)? };
+                i = i.next()
+            }
+        };
+        wrote = true
+    };
+    if let Some(s) = &out.snapshot {
+        wal.save_snapshot(s)?;
+        wrote = true
+    };
+    Ok(wrote)
+}
+
+// Carries out a batch's effects after its storage writes: one sync, then the frames to peers,
+// then the answers to clients, with crash points between. False when the sync failed.
+fn finish(st: &mut Stepper) -> Bool with
+    Net,
+    Lock portable,
+    Alloc portable,
+    Draw portable,
+    Crash migrates,
+{
+    let early = match st.node.config().bug {
+        AckBeforeSync => true,
+        _ => false,
+    };
+    let ok = true;
+    // Crash points are where a write was made: before its sync, after it, after the sends.
+    let crashable = st.wrote;
+    if st.wrote {
+        st.wrote = false;
+        crash_point(CRASH);
+        if early { send_frames(&mut st.frames, &st.peers) };
+        ok = st.wal.sync().is_ok();
+        if ok { crash_point(CRASH) }
+    };
+    if ok {
+        send_frames(&mut st.frames, &st.peers);
+        if crashable { crash_point(CRASH) };
+        while true {
+            let Some(a) = st.answers.pop() else { break };
+            // No mailbox: the connection closed.
+            if let Some(mb) = st.mail.get(&(a.tag >> 32)) {
+                let slot = Some(a);
+                mb.answers.with_lock(
+                    |q| if let Some(x) = replace(&mut slot, None) { q.push_back(x) },
+                );
+                mb.bell.notify_one()
+            }
+        }
+    };
+    ok
+}
+
+// Hands each peer's frames to its sender task.
+fn send_frames(frames: &mut Buf<Buf<u8>>, peers: &Buf<Arc<Outq>>) with
+    Net,
+    Lock portable,
+    Alloc portable,
+{
+    for p in 0..frames.len {
+        if p < peers.len {
+            let f = frames.get_mut(p);
+            if f.len > 0 {
+                let b = replace(f, Buf::new());
+                let q = peers.get_ref(p);
+                q.bytes.with_lock(|x| x.extend_from_bytes(b.as_bytes()));
+                q.bell.notify_one()
+            }
+        }
+    }
+}
+
+/// A production node never takes a crash point (`std::rand::Calm` draws none); a storage
+/// failure's `crash` ends `serve`, and the `with` answers true.
+pub handler NoCrash: shared for Crash -> Bool {
+    fallible fn crash() {
+        abort(true)
+    }
+}
+
+/// A production node checks nothing.
+pub handler Unobserved: shared for Observer {
+    fn observe(_node, _out) {}
+}

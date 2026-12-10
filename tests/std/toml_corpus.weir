@@ -1,0 +1,234 @@
+// `std::toml::parse` against the `toml` crate's corpus (decision 10640): each text and what
+// `toml` 1.2.1 answered for it as a `toml::Table`, `OK` or its error's `Display`, recorded from the
+// crate (`str::parse::<toml::Table>`; rechecked at this round with the crate, 178 of 178 alike).
+// The texts cover every error message of the event parser, the decoder and the table rules,
+// and numbers too large for their type. With the argument `full` (tests/native.rs
+// `toml_corpus_native`) every case runs (about 1.7 million interpreter steps); without, every
+// fourth, within the suite's million.
+use std::env::{arg};
+use std::string::{String, println};
+use std::toml::{Table, TomlError, parse};
+
+const CASES: [(Str, Str); 178] = [
+    ("a = 9223372036854775808", "TOML parse error at line 1, column 5\n  |\n1 | a = 9223372036854775808\n  |     ^^^^^^^^^^^^^^^^^^^\nu64 value was too large\n"),
+    ("a = -9223372036854775808", "OK"),
+    ("a = 0x7fffffffffffffff", "OK"),
+    ("a = 0xffffffffffffffff", "TOML parse error at line 1, column 5\n  |\n1 | a = 0xffffffffffffffff\n  |     ^^^^^^^^^^^^^^^^^^\nu64 value was too large\n"),
+    ("a = 1e400", "TOML parse error at line 1, column 5\n  |\n1 | a = 1e400\n  |     ^^^^^\nfloating-point number overflowed\n"),
+    ("a = 01", "TOML parse error at line 1, column 5\n  |\n1 | a = 01\n  |     ^\nunexpected leading zero, expected nothing\n"),
+    ("a = 1__2", "TOML parse error at line 1, column 6\n  |\n1 | a = 1__2\n  |      ^\n`_` may only go between digits, expected nothing\n"),
+    ("a = _1", "TOML parse error at line 1, column 5\n  |\n1 | a = _1\n  |     ^\n`_` may only go between digits, expected nothing\n"),
+    ("a = 1_", "TOML parse error at line 1, column 6\n  |\n1 | a = 1_\n  |      ^\n`_` may only go between digits, expected nothing\n"),
+    ("a = +0x1", "TOML parse error at line 1, column 5\n  |\n1 | a = +0x1\n  |     ^\nintegers with a radix cannot be signed, expected nothing\n"),
+    ("a = 0X1", "TOML parse error at line 1, column 5\n  |\n1 | a = 0X1\n  |     ^^\nradix must be lowercase, expected `0x`\n"),
+    ("a = 0d1", "TOML parse error at line 1, column 5\n  |\n1 | a = 0d1\n  |     ^^\nredundant integer number prefix, expected nothing\n"),
+    ("a = 0xg", "TOML parse error at line 1, column 7\n  |\n1 | a = 0xg\n  |       ^\ninvalid hexadecimal number\n"),
+    ("a = 0o8", "TOML parse error at line 1, column 7\n  |\n1 | a = 0o8\n  |       ^\ninvalid octal number\n"),
+    ("a = 0b2", "TOML parse error at line 1, column 7\n  |\n1 | a = 0b2\n  |       ^\ninvalid binary number\n"),
+    ("a = ++1", "TOML parse error at line 1, column 6\n  |\n1 | a = ++1\n  |      ^\nredundant numeric sign, expected nothing\n"),
+    ("a = 1.", "TOML parse error at line 1, column 7\n  |\n1 | a = 1.\n  |       ^\ninvalid fraction, expected digits\n"),
+    ("a = .1", "TOML parse error at line 1, column 5\n  |\n1 | a = .1\n  |     ^\ninvalid mantissa, expected digits\n"),
+    ("a = 1.e1", "TOML parse error at line 1, column 7\n  |\n1 | a = 1.e1\n  |       ^\ninvalid fraction, expected digits\n"),
+    ("a = 1e", "TOML parse error at line 1, column 7\n  |\n1 | a = 1e\n  |       ^\ninvalid exponent, expected digits\n"),
+    ("a = tru", "TOML parse error at line 1, column 5\n  |\n1 | a = tru\n  |     ^^^\ninvalid boolean, expected `true`\n"),
+    ("a = True", "TOML parse error at line 1, column 5\n  |\n1 | a = True\n  |     ^^^^\ninvalid boolean, expected `true`\n"),
+    ("a = nan", "OK"),
+    ("a = -nan", "OK"),
+    ("a = +inf", "OK"),
+    ("a = -infx", "TOML parse error at line 1, column 6\n  |\n1 | a = -infx\n  |      ^^^^\ninvalid float, expected `inf`\n"),
+    ("a = foo", "TOML parse error at line 1, column 5\n  |\n1 | a = foo\n  |     ^^^\ninvalid boolean, expected `false`\n"),
+    ("a = \"abc", "TOML parse error at line 1, column 9\n  |\n1 | a = \"abc\n  |         ^\ninvalid basic string, expected `\"`\n"),
+    ("a = 'abc", "TOML parse error at line 1, column 9\n  |\n1 | a = 'abc\n  |         ^\ninvalid literal string, expected `'`\n"),
+    ("a = \"a\\qb\"", "TOML parse error at line 1, column 8\n  |\n1 | a = \"a\\qb\"\n  |        ^\nmissing escaped value, expected `b`, `e`, `f`, `n`, `r`, `\\`, `\"`, `x`, `u`, `U`\n"),
+    ("a = \"\\u12\"", "TOML parse error at line 1, column 10\n  |\n1 | a = \"\\u12\"\n  |          ^\ntoo few unicode value digits, expected unicode hexadecimal value\n"),
+    ("a = \"\\uD800\"", "TOML parse error at line 1, column 8\n  |\n1 | a = \"\\uD800\"\n  |        ^\ninvalid value, expected unicode hexadecimal value\n"),
+    ("a = \"\\U00110000\"", "TOML parse error at line 1, column 8\n  |\n1 | a = \"\\U00110000\"\n  |        ^\ninvalid value, expected unicode hexadecimal value\n"),
+    ("a = \"\\x41\"", "OK"),
+    ("a = \"\\e\"", "OK"),
+    ("a = \"\"\"a\\  \n  b\"\"\"", "OK"),
+    ("a = 1979-05-27T07:32:00Z", "OK"),
+    ("a = 1979-05-27", "OK"),
+    ("a = 07:32:00", "OK"),
+    ("a = 07:32", "OK"),
+    ("a = 1979-05-27 07:32:00", "OK"),
+    ("a = 1979-13-27", "TOML parse error at line 1, column 5\n  |\n1 | a = 1979-13-27\n  |     ^^^^^^^^^^\ninvalid date, expected month between 01 and 12\n"),
+    ("a = 1979-02-30", "TOML parse error at line 1, column 5\n  |\n1 | a = 1979-02-30\n  |     ^^^^^^^^^^\ninvalid date, expected day between 01 and 28\n"),
+    ("a = 1979-05-27T25:00:00", "TOML parse error at line 1, column 5\n  |\n1 | a = 1979-05-27T25:00:00\n  |     ^^^^^^^^^^^^^^^^^^^\ninvalid time, expected hour between 00 and 23\n"),
+    ("a = 1979-05-27T07:32:00+25:00", "TOML parse error at line 1, column 5\n  |\n1 | a = 1979-05-27T07:32:00+25:00\n  |     ^^^^^^^^^^^^^^^^^^^^^^^^^\ninvalid offset, expected hours between 00 and 23\n"),
+    ("a = 1979-05-27T07:32:00.123456789123", "OK"),
+    ("a = ", "TOML parse error at line 1, column 5\n  |\n1 | a = \n  |     ^\nstring values must be quoted, expected literal string\n"),
+    ("a\n= 1", "TOML parse error at line 1, column 2\n  |\n1 | a\n  |  ^\nkey with no value, expected `=`\n"),
+    ("a = 1 2", "TOML parse error at line 1, column 5\n  |\n1 | a = 1 2\n  |     ^^^\nstring values must be quoted, expected literal string\n"),
+    ("a = 1 # c", "OK"),
+    ("a = [1,,2]", "TOML parse error at line 1, column 8\n  |\n1 | a = [1,,2]\n  |        ^\nextra comma in array, expected value\n"),
+    ("a = [1 2]", "TOML parse error at line 1, column 6\n  |\n1 | a = [1 2]\n  |      ^^^\nstring values must be quoted, expected literal string\n"),
+    ("a = [1", "TOML parse error at line 1, column 7\n  |\n1 | a = [1\n  |       ^\nunclosed array, expected `]`\n"),
+    ("a = {a=1,}", "OK"),
+    ("a = {a=1\nb = 2}", "TOML parse error at line 2, column 1\n  |\n2 | b = 2}\n  | ^\nmissing comma between key-value pairs, expected `,`\n"),
+    ("a = {a=1 b=2}", "TOML parse error at line 1, column 11\n  |\n1 | a = {a=1 b=2}\n  |           ^\nextra assignment between key-value pairs, expected `,`\n"),
+    ("a = {a}", "TOML parse error at line 1, column 7\n  |\n1 | a = {a}\n  |       ^\ninvalid literal string, expected `'`\n"),
+    ("a = { a = }", "TOML parse error at line 1, column 11\n  |\n1 | a = { a = }\n  |           ^\ninvalid literal string, expected `'`\n"),
+    ("a = {,}", "TOML parse error at line 1, column 6\n  |\n1 | a = {,}\n  |      ^\nextra comma in inline table, expected key\n"),
+    ("[a", "TOML parse error at line 1, column 3\n  |\n1 | [a\n  |   ^\nunclosed table, expected `]`\n"),
+    ("[[a]", "TOML parse error at line 1, column 5\n  |\n1 | [[a]\n  |     ^\nunclosed array table, expected `]`\n"),
+    ("[[a]]]", "TOML parse error at line 1, column 6\n  |\n1 | [[a]]]\n  |      ^\nunexpected key or value, expected newline, `#`\n"),
+    ("[a]]", "TOML parse error at line 1, column 4\n  |\n1 | [a]]\n  |    ^\nunexpected key or value, expected newline, `#`\n"),
+    ("]", "TOML parse error at line 1, column 1\n  |\n1 | ]\n  | ^\nmissing table open, expected `[`\n"),
+    ("a.b = 1", "OK"),
+    ("a..b = 1", "TOML parse error at line 1, column 3\n  |\n1 | a..b = 1\n  |   ^\nunquoted keys cannot be empty, expected letters, numbers, `-`, `_`\n"),
+    (".a = 1", "TOML parse error at line 1, column 1\n  |\n1 | .a = 1\n  | ^\nunquoted keys cannot be empty, expected letters, numbers, `-`, `_`\n"),
+    ("a. = 1", "TOML parse error at line 1, column 4\n  |\n1 | a. = 1\n  |    ^\nunquoted keys cannot be empty, expected letters, numbers, `-`, `_`\n"),
+    ("[a.]", "TOML parse error at line 1, column 4\n  |\n1 | [a.]\n  |    ^\nunquoted keys cannot be empty, expected letters, numbers, `-`, `_`\n"),
+    ("[]", "TOML parse error at line 1, column 2\n  |\n1 | []\n  |  ^\nunquoted keys cannot be empty, expected letters, numbers, `-`, `_`\n"),
+    ("\"a\" \"b\" = 1", "TOML parse error at line 1, column 5\n  |\n1 | \"a\" \"b\" = 1\n  |     ^\nkey with no value, expected `=`\n"),
+    ("'''a''' = 1", "TOML parse error at line 1, column 1\n  |\n1 | '''a''' = 1\n  | ^^^^^^^\nkeys cannot be multi-line literal strings, expected basic string, literal string\n"),
+    ("\"\"\"a\"\"\" = 1", "TOML parse error at line 1, column 1\n  |\n1 | \"\"\"a\"\"\" = 1\n  | ^^^^^^^\nkeys cannot be multi-line basic strings, expected basic string, literal string\n"),
+    ("a = 1\na = 2", "TOML parse error at line 2, column 1\n  |\n2 | a = 2\n  | ^\nduplicate key\n"),
+    ("[a]\n[a]", "TOML parse error at line 2, column 2\n  |\n2 | [a]\n  |  ^\nduplicate key\n"),
+    ("a = 1\n[a]", "TOML parse error at line 2, column 2\n  |\n2 | [a]\n  |  ^\nduplicate key\n"),
+    ("[a]\nb = 1\n[a.b]\na = 1", "TOML parse error at line 3, column 4\n  |\n3 | [a.b]\n  |    ^\nduplicate key\n"),
+    ("a.b = 2\na.b = 1", "TOML parse error at line 2, column 3\n  |\n2 | a.b = 1\n  |   ^\nduplicate key\n"),
+    ("a = 2\n[a]", "TOML parse error at line 2, column 2\n  |\n2 | [a]\n  |  ^\nduplicate key\n"),
+    ("[a]\nb.c = 1\n[a.b]\nx = 1", "TOML parse error at line 3, column 4\n  |\n3 | [a.b]\n  |    ^\nduplicate key\n"),
+    ("a = [1]\n[[a]]", "TOML parse error at line 2, column 3\n  |\n2 | [[a]]\n  |   ^\nduplicate key\n"),
+    ("[[a]]\n[a]", "TOML parse error at line 2, column 2\n  |\n2 | [a]\n  |  ^\nduplicate key\n"),
+    ("a = {b = 1}\na.c = 1", "TOML parse error at line 2, column 1\n  |\n2 | a.c = 1\n  | ^\ncannot extend value of type inline table with a dotted key\n"),
+    ("a = {b = 1, b = 2}", "TOML parse error at line 1, column 13\n  |\n1 | a = {b = 1, b = 2}\n  |             ^\nduplicate key\n"),
+    ("a = {b.c = 1, b = 2}", "TOML parse error at line 1, column 15\n  |\n1 | a = {b.c = 1, b = 2}\n  |               ^\nduplicate key\n"),
+    ("a = {b = {c = 1}, b.d = 2}", "TOML parse error at line 1, column 19\n  |\n1 | a = {b = {c = 1}, b.d = 2}\n  |                   ^\nduplicate key\n"),
+    ("a = 1 # \u{E9} ok", "OK"),
+    ("a = 1 # bad \x01 ok", "TOML parse error at line 1, column 13\n  |\n1 | a = 1 # bad \x01 ok\n  |             ^\ninvalid comment character, expected printable characters\n"),
+    ("a = \"tab\tok\"", "OK"),
+    ("a = \"ctl\x01\"", "TOML parse error at line 1, column 9\n  |\n1 | a = \"ctl\x01\"\n  |         ^\ninvalid basic string, expected non-double-quote visible characters, `\\`\n"),
+    ("a = 'ctl\x01'", "TOML parse error at line 1, column 9\n  |\n1 | a = 'ctl\x01'\n  |         ^\ninvalid literal string, expected non-single-quote visible characters\n"),
+    ("a = 1\r", "TOML parse error at line 1, column 7\n  |\n1 | a = 1\r\n  |       ^\ncarriage return must be followed by newline, expected newline\n"),
+    ("a = 1\r\nb = 2\r\n", "OK"),
+    ("= 1", "TOML parse error at line 1, column 1\n  |\n1 | = 1\n  | ^\nunquoted keys cannot be empty, expected letters, numbers, `-`, `_`\n"),
+    ("a = =1", "TOML parse error at line 1, column 5\n  |\n1 | a = =1\n  |     ^\nextra `=`, expected nothing\n"),
+    ("a = 1,", "TOML parse error at line 1, column 6\n  |\n1 | a = 1,\n  |      ^\nunexpected key or value, expected newline, `#`\n"),
+    ("a = }", "TOML parse error at line 1, column 5\n  |\n1 | a = }\n  |     ^\nmissing inline table opening, expected `{`\n"),
+    ("a = ]", "TOML parse error at line 1, column 5\n  |\n1 | a = ]\n  |     ^\nmissing array opening, expected `[`\n"),
+    ("a = {b = 1}}", "TOML parse error at line 1, column 12\n  |\n1 | a = {b = 1}}\n  |            ^\nunexpected key or value, expected newline, `#`\n"),
+    ("a = [1]]", "TOML parse error at line 1, column 8\n  |\n1 | a = [1]]\n  |        ^\nunexpected key or value, expected newline, `#`\n"),
+    ("\u{FEFF}a = 1", "OK"),
+    ("a = \"\"\"\n  x\"\"\"", "OK"),
+    ("a = '''\nx'''", "OK"),
+    ("a = \"\"\"x\"\"\"\"\"", "OK"),
+    ("a = '''x'''''", "OK"),
+    ("a = \"\"\"x\"\"\"\"\"\"", "TOML parse error at line 1, column 14\n  |\n1 | a = \"\"\"x\"\"\"\"\"\"\n  |              ^\nunexpected key or value, expected newline, `#`\n"),
+    ("x = 1\n\n# comment\n  [ t ]  # hi\n  y = 2", "OK"),
+    ("a = 1979-05-27T07:32:00.5-07:00", "OK"),
+    ("a = 1979-05-27t07:32:00z", "OK"),
+    ("a = 00:00:60", "OK"),
+    ("a = 1987-07-05T17:45Z", "OK"),
+    ("a = 0.1e-2_0", "OK"),
+    ("a = 1e1_0", "OK"),
+    ("a = 3.14_15", "OK"),
+    ("a = -0", "OK"),
+    ("a = +0.0", "OK"),
+    ("a = -0.0", "OK"),
+    ("a = 0e0", "OK"),
+    ("a = 9_223_372_036_854_775_807", "OK"),
+    ("a = 0o777", "OK"),
+    ("a = 0b1010", "OK"),
+    ("a = 0xDEAD_beef", "OK"),
+    ("a = \"\\b\\t\\n\\f\\r\\\"\\\\ \\u00E9 \\U0001F600\"", "OK"),
+    ("a = { }", "OK"),
+    ("a = []", "OK"),
+    ("a = [ [ 1, 2 ], [\"a\", 'b'], ]", "OK"),
+    ("a = [\n 1, # c\n 2,\n]", "OK"),
+    ("a = { x = 1,\n y = 2 }", "OK"),
+    ("a = { x = 1, y.z = 2 }", "OK"),
+    ("[a.b.c]\nd = 1\n[a]\ne = 2", "OK"),
+    ("[a.b]\n[a]\n[a.b.c]", "OK"),
+    ("[[a.b]]\nx = 1\n[[a.b]]\nx = 2\n[a]\ny = 1", "OK"),
+    ("[[a]]\nx = 1\n[a.b]\ny = 2\n[[a]]\nx = 3", "OK"),
+    ("a.b.c = 1\na.d = 2", "OK"),
+    ("\"a.b\" = 1\n'c d' = 2\n\"\" = 3", "OK"),
+    ("a = 1979-05-27T07:32:00.999999999999", "OK"),
+    ("a = 1979-05-27 ", "OK"),
+    ("a = 1979-05-27 07:32", "OK"),
+    ("a = 1979-05-27T07:32:00Zx", "TOML parse error at line 1, column 5\n  |\n1 | a = 1979-05-27T07:32:00Zx\n  |     ^^^^^^^^^^^^^^^^^^^^^\ninvalid datetime\n"),
+    ("a = \"\\", "TOML parse error at line 1, column 7\n  |\n1 | a = \"\\\n  |       ^\ninvalid basic string, expected `\"`\n"),
+    ("a = \"\"\"abc", "TOML parse error at line 1, column 11\n  |\n1 | a = \"\"\"abc\n  |           ^\ninvalid multi-line basic string, expected `\"`\n"),
+    ("a = '''abc", "TOML parse error at line 1, column 11\n  |\n1 | a = '''abc\n  |           ^\ninvalid multi-line literal string, expected `'`\n"),
+    ("a = [ = ]", "TOML parse error at line 1, column 7\n  |\n1 | a = [ = ]\n  |       ^\nunexpected `=` in array, expected value, `]`\n"),
+    ("[a b]", "TOML parse error at line 1, column 3\n  |\n1 | [a b]\n  |   ^\nunclosed table, expected `]`\n"),
+    ("a = 1979", "OK"),
+    ("a = 07:32:00Z", "TOML parse error at line 1, column 5\n  |\n1 | a = 07:32:00Z\n  |     ^^^^^^^^^\ninvalid datetime\n"),
+    ("a = 0x", "TOML parse error at line 1, column 5\n  |\n1 | a = 0x\n  |     ^^\ninteger number overflowed\n"),
+    ("a = -", "TOML parse error at line 1, column 5\n  |\n1 | a = -\n  |     ^\nstring values must be quoted, expected literal string\n"),
+    ("a = +", "TOML parse error at line 1, column 5\n  |\n1 | a = +\n  |     ^\nstring values must be quoted, expected literal string\n"),
+    ("a = 1e+", "TOML parse error at line 1, column 8\n  |\n1 | a = 1e+\n  |        ^\ninvalid exponent, expected digits\n"),
+    ("a = 1.5e-3", "OK"),
+    ("a+b = 1", "TOML parse error at line 1, column 2\n  |\n1 | a+b = 1\n  |  ^\ninvalid unquoted key, expected letters, numbers, `-`, `_`\n"),
+    ("[a\n", "TOML parse error at line 1, column 3\n  |\n1 | [a\n  |   ^\nunclosed table, expected `]`\n"),
+    ("a = [1,\n", "TOML parse error at line 1, column 8\n  |\n1 | a = [1,\n  |        ^\nunclosed array, expected `]`\n"),
+    ("x = {a = 1, }", "OK"),
+    ("x = {\na = 1\n}", "OK"),
+    ("a.b.c = 1\n[a.b]", "TOML parse error at line 2, column 4\n  |\n2 | [a.b]\n  |    ^\nduplicate key\n"),
+    ("[a.b]\nc = 1\n[a]\nb = 2", "TOML parse error at line 4, column 1\n  |\n4 | b = 2\n  | ^\nduplicate key\n"),
+    ("x = { = 1}", "TOML parse error at line 1, column 7\n  |\n1 | x = { = 1}\n  |       ^\nunquoted keys cannot be empty, expected letters, numbers, `-`, `_`\n"),
+    ("x = {a.b = 1, a.c = 2}", "OK"),
+    ("a = 1979-05-27T07:32:00+05:30", "OK"),
+    ("a = 12:3", "TOML parse error at line 1, column 5\n  |\n1 | a = 12:3\n  |     ^^^^\ninvalid time, expected a two-digit minute (MM)\n"),
+    ("a = 1979-5-27", "TOML parse error at line 1, column 5\n  |\n1 | a = 1979-5-27\n  |     ^^^^^^^^^\ninvalid date, expected a two-digit month (MM)\n"),
+    ("a = \"\"\"\n\\\n   \n  x\"\"\"", "OK"),
+    ("\u{E9} = 1", "TOML parse error at line 1, column 1\n  |\n1 | \u{E9} = 1\n  | ^^\ninvalid unquoted key, expected letters, numbers, `-`, `_`\n"),
+    ("\"\u{E9}\" = 1\nb = 1 # \u{E9}\n]", "TOML parse error at line 3, column 1\n  |\n3 | ]\n  | ^\nmissing table open, expected `[`\n"),
+    ("k = 'a'\nk2 = \"\\u00\"", "TOML parse error at line 2, column 11\n  |\n2 | k2 = \"\\u00\"\n  |           ^\ntoo few unicode value digits, expected unicode hexadecimal value\n"),
+    ("x = [{a=1},{a=2}]\n[[x]]", "TOML parse error at line 2, column 3\n  |\n2 | [[x]]\n  |   ^\nduplicate key\n"),
+    ("[[a]]\n[a.b]\n[[a.b]]", "TOML parse error at line 3, column 5\n  |\n3 | [[a.b]]\n  |     ^\nduplicate key\n"),
+    ("a = [1]\na.b = 1", "TOML parse error at line 2, column 1\n  |\n2 | a.b = 1\n  | ^\ncannot extend value of type array with a dotted key\n"),
+    ("a = 1\na.b = 2", "TOML parse error at line 2, column 1\n  |\n2 | a.b = 2\n  | ^\ncannot extend value of type integer with a dotted key\n"),
+    ("[a]\n[a.b]\n[a]", "TOML parse error at line 3, column 2\n  |\n3 | [a]\n  |  ^\nduplicate key\n"),
+    ("a = 0b", "TOML parse error at line 1, column 5\n  |\n1 | a = 0b\n  |     ^^\ninteger number overflowed\n"),
+    ("a = 1_000_", "TOML parse error at line 1, column 10\n  |\n1 | a = 1_000_\n  |          ^\n`_` may only go between digits, expected nothing\n"),
+    ("a = 0_1", "TOML parse error at line 1, column 5\n  |\n1 | a = 0_1\n  |     ^\nunexpected leading zero, expected nothing\n"),
+    ("a = 1.0_", "TOML parse error at line 1, column 8\n  |\n1 | a = 1.0_\n  |        ^\n`_` may only go between digits, expected nothing\n"),
+    ("a = -0x1", "TOML parse error at line 1, column 5\n  |\n1 | a = -0x1\n  |     ^\nintegers with a radix cannot be signed, expected nothing\n"),
+    ("a = 1e1.5", "TOML parse error at line 1, column 8\n  |\n1 | a = 1e1.5\n  |        ^^\ninvalid float, expected nothing\n"),
+];
+
+// What `src` parses to: `OK`, or the error as `Display` writes it.
+fn answer(src: &[u8]) -> String with Alloc {
+    let got: Result<Table, TomlError> = parse(src);
+    match got {
+        Ok(_) => String::from_str("OK"),
+        Err(e) => {
+            let s = String::new();
+            s.push_fmt(&e);
+            s
+        },
+    }
+}
+
+// Whether the first argument is `full`.
+fn full() -> Bool with Env, Alloc {
+    match arg(0) {
+        Some(b) => b.as_bytes() == b"full",
+        None => false,
+    }
+}
+
+fn main() with Alloc, Stdout, Env, Panic {
+    let step: usize = if full() { 1 } else { 4 };
+    let run: usize = 0;
+    let differ: usize = 0;
+    let k: usize = 0;
+    while k < CASES.len() {
+        let (input, want) = CASES[k];
+        let got = answer(input.as_bytes());
+        if got.as_bytes() != want.as_bytes() {
+            println(&f"case {k} differs: {input}\n=> {got}");
+            differ += 1;
+        }
+        run += 1;
+        k += step;
+    }
+    println(&f"{run} cases, {differ} differ");
+}
+
+//> 45 cases, 0 differ
+//> outcome: value ()
+//> trace:

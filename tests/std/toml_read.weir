@@ -1,0 +1,247 @@
+// `std::toml::parse` (decisions 10640–10645): values decoded as the TOML 1.1 spec says, tables
+// with their spans, the nesting limit, which error wins when a number overflows, `toml_edit`'s
+// reading of overflow, date-times, and a table built in a region the caller names. Expected
+// texts are the `toml` 1.2.1 and `toml_edit` 0.25.19 crates' answers for the same inputs
+// (recorded with the crates; the corpus of 178 texts is tests/std/toml_corpus.weir).
+use std::buf::{Buf};
+use std::string::{String, println};
+use std::test::{assert_eq};
+use std::toml::{Datetime, Document, Table, TomlError, Value, parse};
+
+// What `src` parses to: `OK`, or the error as `Display` writes it.
+fn answer(src: &[u8]) -> String with Alloc {
+    let got: Result<Table, TomlError> = parse(src);
+    match got {
+        Ok(_) => String::from_str("OK"),
+        Err(e) => {
+            let s = String::new();
+            s.push_fmt(&e);
+            s
+        },
+    }
+}
+
+// The table `src` parses to.
+fn parsed(src: &[u8]) -> Table with Alloc, Panic {
+    let got: Result<Table, TomlError> = parse(src);
+    match got {
+        Ok(t) => t,
+        Err(_) => Panic.panic("the text should parse"),
+    }
+}
+
+fn val(t: &Table, key: &[u8]) -> &Value with Panic {
+    t.get(key).expect("the key is there")
+}
+
+fn sub(t: &Table, key: &[u8]) -> &Table with Panic {
+    val(t, key).as_table().expect("a table")
+}
+
+fn int(t: &Table, key: &[u8]) -> i64 with Panic {
+    val(t, key).as_integer().expect("an integer")
+}
+
+fn text(t: &Table, key: &[u8]) -> &[u8] with Panic {
+    val(t, key).as_str().expect("a string").as_bytes()
+}
+
+fn main() -> usize with Alloc, Panic, Stdout {
+    let t = parsed(b"a = 1\nb = \"x\"\n[t]\nc = [1, 2]\n");
+    let e = answer(b"a = 1\nb = = 2\n");
+    println(&e);
+    t.len()
+}
+
+#[test]
+fn values_decode_as_the_spec_says() with Alloc, Panic {
+    let t = parsed(
+        b"hex = 0xDEAD_beef\noct = 0o777\nbin = 0b1010\nneg = -17\nmin = -9223372036854775808\nbasic = \"\\b\\t\\n\\f\\r\\\"\\\\ \\u00E9 \\U0001F600 \\x41\\e\"\nlit = 'C:\\x'\nml = \"\"\"\nab\\\n   cd\"\"\"\nmll = '''\nx''y'''\nyes = true\nno = false\n",
+    );
+    assert_eq(int(&t, b"hex"), 3735928559);
+    assert_eq(int(&t, b"oct"), 511);
+    assert_eq(int(&t, b"bin"), 10);
+    assert_eq(int(&t, b"neg"), -17);
+    assert_eq(int(&t, b"min"), -9223372036854775807 - 1);
+    assert_eq(text(&t, b"basic"), "\u{8}\t\n\u{c}\r\"\\ \u{E9} \u{1F600} A\u{1B}".as_bytes());
+    assert_eq(text(&t, b"lit"), b"C:\\x");
+    assert_eq(text(&t, b"ml"), b"abcd");
+    assert_eq(text(&t, b"mll"), b"x''y");
+    assert_eq(val(&t, b"yes").as_bool(), Some(true));
+    assert_eq(val(&t, b"no").as_bool(), Some(false));
+    let f = parsed(b"a = 1.5\nb = -0.0\nc = 1e1_0\nd = inf\ne = -nan\n");
+    assert_eq(val(&f, b"a").as_float().expect("a float").to_bits(), 1.5f64.to_bits());
+    assert_eq(val(&f, b"c").as_float().expect("a float").to_bits(), 10000000000.0f64.to_bits());
+    assert_eq(val(&f, b"d").as_float().expect("a float").to_bits(), 0x7FF0000000000000);
+    let e = val(&f, b"e").as_float().expect("a float");
+    // Rust's `f64::from_str` answers the positive NaN for `-nan`.
+    assert_eq(e.to_bits(), 0x7FF8000000000000);
+    assert_eq(val(&f, b"b").as_float().expect("a float").to_bits(), 0x8000000000000000);
+}
+
+#[test]
+fn tables_nest_and_keep_their_spans() with Alloc, Panic {
+    let src = b"top = 1\n[[products]]\nname = \"a\"\n[[products]]\nname = \"b\"\n[fruit]\nvariety_level = [{ name = \"low\" }]\n[fruit.x]\ny.z = 2\n";
+    let t = parsed(src);
+    let ps = val(&t, b"products").as_array().expect("an array");
+    assert_eq(ps.len(), 2);
+    let second = ps.items.get_ref_checked(1);
+    assert_eq(second.span.start, 32);
+    assert_eq(second.span.end, 44);
+    let p = second.value.as_table().expect("a table");
+    assert_eq(text(p, b"name"), b"b");
+    let name = p.get_entry(b"name").expect("name");
+    assert_eq(name.key_span.start, 45);
+    assert_eq(name.span.start, 52);
+    assert_eq(name.span.end, 55);
+    let fruit = sub(&t, b"fruit");
+    assert_eq(int(sub(sub(fruit, b"x"), b"y"), b"z"), 2);
+    let levels = val(fruit, b"variety_level").as_array().expect("an array");
+    let low = levels.get(0).expect("one").as_table().expect("a table");
+    assert_eq(text(low, b"name"), b"low");
+    // The root, a header path's tables and a dotted key's keep the text's order.
+    let keys: Buf<u8> = Buf::new();
+    for e in t.entries() { keys.extend_from_bytes(e.key.as_bytes()) }
+    assert_eq(keys.as_bytes(), b"topproductsfruit");
+}
+
+#[test]
+fn nesting_past_eighty_is_refused() with Alloc, Panic {
+    let ok: String = String::from_str("a = ");
+    for _ in 0..80 { ok.push('[') }
+    for _ in 0..80 { ok.push(']') }
+    assert_eq(answer(ok.as_bytes()).as_bytes(), b"OK");
+    let deep: String = String::from_str("a = ");
+    for _ in 0..81 { deep.push('[') }
+    for _ in 0..81 { deep.push(']') }
+    let want: String = String::from_str("TOML parse error at line 1, column 85\n  |\n1 | ");
+    want.push_string(&deep);
+    want.push_str("\n  |");
+    for _ in 0..85 { want.push(' ') }
+    want.push_str("^\ncannot recurse further; max recursion depth met\n");
+    assert_eq(answer(deep.as_bytes()).as_bytes(), want.as_bytes());
+}
+
+#[test]
+fn a_syntax_error_wins_over_an_overflow_and_overflows_go_in_key_order() with Alloc, Panic {
+    assert_eq(
+        answer(b"a = 99999999999999999999\nb = 1\nb = 2").as_bytes(),
+        b"TOML parse error at line 3, column 1\n  |\n3 | b = 2\n  | ^\nduplicate key\n",
+    );
+    assert_eq(
+        answer(b"b = 1e400\na = 99999999999999999999").as_bytes(),
+        b"TOML parse error at line 2, column 5\n  |\n2 | a = 99999999999999999999\n  |     ^^^^^^^^^^^^^^^^^^^^\ninvalid type: integer `99999999999999999999` as i128, expected any valid TOML value\n",
+    );
+    assert_eq(
+        answer(b"[t]\nz = 1e400\n[s]\nq = 0xffffffffffffffff").as_bytes(),
+        b"TOML parse error at line 4, column 5\n  |\n4 | q = 0xffffffffffffffff\n  |     ^^^^^^^^^^^^^^^^^^\nu64 value was too large\n",
+    );
+}
+
+// The `toml_edit` reading of `src`: `OK` or its error.
+fn edit_answer(src: &[u8]) -> String with Alloc {
+    let got: Result<Document, TomlError> = Document::parse(src);
+    match got {
+        Ok(_) => String::from_str("OK"),
+        Err(e) => {
+            let s = String::new();
+            s.push_fmt(&e);
+            s
+        },
+    }
+}
+
+#[test]
+fn the_editor_reports_overflow_where_it_reads_it() with Alloc, Panic {
+    assert_eq(
+        edit_answer(b"a = 99999999999999999999\nb = 1\nb = 2").as_bytes(),
+        b"TOML parse error at line 1, column 5\n  |\n1 | a = 99999999999999999999\n  |     ^^^^^^^^^^^^^^^^^^^^\ninteger number overflowed\n",
+    );
+    assert_eq(
+        edit_answer(b"a = 9223372036854775808").as_bytes(),
+        b"TOML parse error at line 1, column 5\n  |\n1 | a = 9223372036854775808\n  |     ^^^^^^^^^^^^^^^^^^^\ninteger number overflowed\n",
+    );
+    assert_eq(
+        edit_answer(b"this is = not toml = =").as_bytes(),
+        b"TOML parse error at line 1, column 6\n  |\n1 | this is = not toml = =\n  |      ^\nkey with no value, expected `=`\n",
+    );
+}
+
+// `d` as `Display` writes it.
+fn shown(d: Datetime) -> String with Alloc {
+    let s = String::new();
+    s.push_fmt(&d);
+    s
+}
+
+#[test]
+fn datetimes_read_and_write_as_toml_datetime() with Alloc, Panic {
+    let d = parsed(
+        b"a = 1979-05-27T07:32:00.500-07:00\nb = 07:32\nc = 1979-05-27\nd = 1979-05-27 07:32:00.1234567891z\n",
+    );
+    assert_eq(
+        shown(val(&d, b"a").as_datetime().expect("a")).as_bytes(),
+        b"1979-05-27T07:32:00.5-07:00",
+    );
+    assert_eq(shown(val(&d, b"b").as_datetime().expect("b")).as_bytes(), b"07:32");
+    assert_eq(shown(val(&d, b"c").as_datetime().expect("c")).as_bytes(), b"1979-05-27");
+    assert_eq(
+        shown(val(&d, b"d").as_datetime().expect("d")).as_bytes(),
+        b"1979-05-27T07:32:00.123456789Z",
+    );
+    let Err(e) = Datetime::parse(b"1979-02-29") else { Panic.panic("not a leap year") };
+    assert_eq(e.message(), "invalid date, expected day between 01 and 28");
+    let Err(e2) = Datetime::parse(b"07:60") else { Panic.panic("minute 60") };
+    assert_eq(e2.message(), "invalid time, expected minute between 00 and 59");
+    let leap = Datetime::parse(b"2000-02-29T23:59:60+14:00").expect("a leap second on a leap day");
+    assert_eq(shown(leap).as_bytes(), b"2000-02-29T23:59:60+14:00");
+    // `Debug` is the derived text, as `toml_datetime`'s.
+    let v = parsed(b"d = 1979-05-27T07:32:00Z\n");
+    let s = String::new();
+    s.push_fmt(&f"{v:?}");
+    assert_eq(
+        s.as_bytes(),
+        b"{\"d\": Datetime(Datetime { date: Some(Date { year: 1979, month: 5, day: 27 }), time: Some(Time { hour: 7, minute: 32, second: Some(0), nanosecond: None }), offset: Some(Z) })}",
+    );
+}
+
+// A table read into the region `r`, whatever it is.
+fn read_into<r>(src: &[u8]) -> Option<Table in r> with Alloc in r {
+    let got: Result<Table in r, TomlError in r> = parse(src);
+    match got {
+        Ok(t) => Some(t),
+        Err(_) => None,
+    }
+}
+
+fn count_in_heap(src: &[u8]) -> usize with Alloc in heap {
+    let got: Option<Table in heap> = read_into(src);
+    let Some(t) = got else { return 0 };
+    t.len()
+}
+
+#[test]
+fn a_table_is_read_into_the_region_it_is_asked_for() with al: Alloc, hp: Alloc in heap, Panic {
+    assert_eq(count_in_heap(b"a = 1\nb = [1, 2]\n[c]\nd = 'e'\n"), 3);
+    let ar = arena();
+    let n = with ar {
+        let t: Table = read_into(b"x = { y = [1979-05-27, 1.5] }\n").expect("parses");
+        let y = sub(&t, b"x").get(b"y").expect("y").as_array().expect("an array").len();
+        let e: Result<Table, TomlError> = parse(b"x = ");
+        let m = match e {
+            Ok(_) => 0,
+            Err(e) => e.message().byte_len(),
+        };
+        y + m
+    };
+    assert_eq(n, 2 + "string values must be quoted, expected literal string".len());
+}
+
+//> TOML parse error at line 2, column 5
+//>   |
+//> 2 | b = = 2
+//>   |     ^
+//> extra `=`, expected nothing
+//>
+//> outcome: value 3
+//> trace:

@@ -1,0 +1,239 @@
+// `std::time::Duration` (decisions 10550–10552): the constructors, accessors and every checked,
+// saturating and trapping form at `MIN` and `MAX`; `Display` and `parse` on a table of texts,
+// valid and not; and `parse` reading back `Display` over generated spans.
+use std::buf::{Buf};
+use std::cmp::{clamp, max, min};
+use std::string::{String};
+use std::test::{assert, assert_eq, assert_err, assert_near, assert_none, assert_ok, assert_some, expect_panic};
+use std::time::{Duration, Malformed, OutOfRange, ParseError};
+
+fn ns(n: Int) -> Duration {
+    Duration::from_nanos(n)
+}
+
+// `d`'s `Display` text.
+fn text(d: Duration) -> String with Alloc {
+    f"{d}"
+}
+
+fn shows(n: Int, t: Str) with Panic, Alloc {
+    let s = text(ns(n));
+    assert_eq(s.as_bytes(), t.as_bytes());
+    assert_eq(Duration::parse(t.as_bytes()), Ok(ns(n)));
+}
+
+fn reads(t: Str, n: Int) with Panic, Alloc {
+    assert_eq(Duration::parse(t.as_bytes()), Ok(ns(n)));
+}
+
+fn refuses(t: Str, e: ParseError) with Panic, Alloc {
+    assert_eq(Duration::parse(t.as_bytes()), Err(e));
+}
+
+fn constructors() with Panic, Alloc {
+    let max = Duration::MAX;
+    let min = Duration::MIN;
+    assert_eq(max.as_nanos(), 9223372036854775807);
+    assert_eq(min.as_nanos(), -9223372036854775807);
+    assert_eq(min, max.neg());
+    assert_eq(Duration::from_nanos(Int::MIN), min);
+    assert_none(Duration::checked_from_nanos(Int::MIN));
+    assert_eq(assert_some(Duration::checked_from_nanos(Int::MAX)), max);
+    assert_eq(Duration::from_secs(9223372036).as_nanos(), 9223372036000000000);
+    assert_eq(Duration::from_secs(9223372037), max);
+    assert_eq(Duration::from_secs(-9223372037), min);
+    assert_none(Duration::checked_from_secs(9223372037));
+    assert_none(Duration::checked_from_secs(-9223372037));
+    assert_eq(Duration::from_millis(Int::MAX), max);
+    assert_eq(Duration::from_millis(Int::MIN), min);
+    assert_none(Duration::checked_from_millis(9223372036855));
+    assert_eq(assert_some(Duration::checked_from_millis(-9223372036854)).as_secs(), -9223372036);
+    assert_eq(Duration::from_micros(9223372036854776), max);
+    assert_none(Duration::checked_from_micros(-9223372036854776));
+    assert_eq(Duration::from_mins(153722868), max);
+    assert_none(Duration::checked_from_mins(153722868));
+    assert_eq(Duration::from_mins(-2), ns(-120000000000));
+    assert_eq(Duration::from_hours(2562048), max);
+    assert_eq(Duration::from_hours(-2562048), min);
+    assert_eq(assert_some(Duration::checked_from_hours(2562047)), Duration::HOUR.mul(2562047));
+    assert_eq(Duration::SECOND, Duration::MILLISECOND.mul(1000));
+    assert_eq(Duration::MILLISECOND, Duration::MICROSECOND.mul(1000));
+    assert_eq(Duration::MICROSECOND, Duration::NANOSECOND.mul(1000));
+    assert_eq(Duration::MINUTE, Duration::SECOND.mul(60));
+    assert_eq(Duration::HOUR, Duration::MINUTE.mul(60));
+    // Floats: to the nearest nanosecond; NaN is zero; out of range saturates.
+    assert_eq(Duration::from_secs_f64(1.5), Duration::from_millis(1500));
+    assert_eq(Duration::from_secs_f64(-0.25), Duration::from_millis(-250));
+    assert_eq(Duration::from_secs_f64(0.0000000014), ns(1));
+    assert_eq(Duration::from_secs_f64(0.0000000016), ns(2));
+    assert_eq(Duration::from_secs_f64(1000000000.000000001), Duration::from_secs(1000000000));
+    assert_eq(Duration::from_secs_f64(0.0 / 0.0), Duration::ZERO);
+    assert_none(Duration::checked_from_secs_f64(0.0 / 0.0));
+    assert_eq(Duration::from_secs_f64(1.0 / 0.0), max);
+    assert_eq(Duration::from_secs_f64(-1.0 / 0.0), min);
+    assert_eq(Duration::from_secs_f64(1e300), max);
+    assert_none(Duration::checked_from_secs_f64(9223372037.0));
+    assert_none(Duration::checked_from_secs_f64(-9223372037.0));
+    assert_eq(Duration::from_secs_f64(9223372036.0).as_secs(), 9223372036);
+}
+
+fn accessors() with Panic, Alloc {
+    let d = ns(-1500000000);
+    assert_eq(d.as_secs(), -1);
+    assert_eq(d.subsec_nanos(), -500000000);
+    assert_eq(d.as_millis(), -1500);
+    assert_eq(d.as_micros(), -1500000);
+    assert_eq(d.as_nanos(), -1500000000);
+    assert_near(d.as_secs_f64(), -1.5, 0.0);
+    assert(d.is_negative(), "-1.5s is negative");
+    assert(!d.abs().is_negative(), "abs is not");
+    assert(Duration::ZERO.is_zero(), "ZERO is zero");
+    let m = Duration::MAX;
+    assert_eq(m.as_secs() *% 1000000000 +% m.subsec_nanos(), m.as_nanos());
+    assert_near(m.as_secs_f64(), 9223372036.854775807, 0.0);
+    // `Ord`, so `std::cmp` takes spans.
+    assert(Duration::MIN < ns(-1) && ns(-1) < Duration::ZERO, "ordered from the most negative");
+    assert_eq(min(Duration::SECOND, Duration::MINUTE), Duration::SECOND);
+    assert_eq(max(Duration::SECOND, Duration::MINUTE), Duration::MINUTE);
+    assert_eq(clamp(Duration::HOUR, Duration::ZERO, Duration::MINUTE), Duration::MINUTE);
+}
+
+fn arithmetic() with Panic, Alloc {
+    let max = Duration::MAX;
+    let min = Duration::MIN;
+    let one = Duration::NANOSECOND;
+    assert_none(max.checked_add(one));
+    assert_eq(max.saturating_add(one), max);
+    assert_none(min.checked_add(one.neg()));
+    assert_eq(min.saturating_add(one.neg()), min);
+    assert_eq(assert_some(max.checked_add(min)), Duration::ZERO);
+    assert_eq(max.saturating_add(min), Duration::ZERO);
+    assert_eq(max.add(min), Duration::ZERO);
+    assert_none(min.checked_sub(one));
+    assert_eq(min.saturating_sub(one), min);
+    assert_none(max.checked_sub(min));
+    assert_eq(max.saturating_sub(min), max);
+    assert_none(min.checked_sub(max));
+    assert_eq(min.saturating_sub(max), min);
+    assert_eq(assert_some(max.checked_sub(max)), Duration::ZERO);
+    assert_eq(min.sub(min), Duration::ZERO);
+    assert_none(max.checked_mul(2));
+    assert_eq(max.saturating_mul(2), max);
+    assert_none(max.checked_mul(-2));
+    assert_eq(max.saturating_mul(-2), min);
+    assert_none(min.checked_mul(2));
+    assert_eq(min.saturating_mul(2), min);
+    assert_eq(min.saturating_mul(-2), max);
+    assert_eq(assert_some(min.checked_mul(-1)), max);
+    assert_eq(max.mul(-1), min);
+    assert_eq(min.div(-1), max);
+    assert_eq(max.div(-1), min);
+    assert_eq(max.div(Int::MAX), one);
+    assert_eq(ns(-7).div(2), ns(-3));
+    assert_none(max.checked_div(0));
+    assert_eq(assert_some(min.checked_div(-1)), max);
+    assert_eq(min.neg(), max);
+    assert_eq(min.abs(), max);
+    assert_eq(max.abs(), max);
+    assert_near(Duration::SECOND.div_duration(Duration::MILLISECOND.mul(250)), 4.0, 0.0);
+    assert_near(min.div_duration(max), -1.0, 0.0);
+    let m = expect_panic(|| Duration::MAX.add(Duration::NANOSECOND));
+    assert_eq(m, "Duration overflow");
+    let m = expect_panic(|| Duration::MIN.sub(Duration::NANOSECOND));
+    assert_eq(m, "Duration overflow");
+    let m = expect_panic(|| Duration::MIN.mul(2));
+    assert_eq(m, "Duration overflow");
+}
+
+fn texts() with Panic, Alloc {
+    shows(0, "0s");
+    shows(17, "17ns");
+    shows(-17, "-17ns");
+    shows(999, "999ns");
+    shows(1000, "1µs");
+    shows(3000, "3µs");
+    shows(1500, "1.5µs");
+    shows(1001, "1.001µs");
+    shows(250000000, "250ms");
+    shows(1500000, "1.5ms");
+    shows(999999999, "999.999999ms");
+    shows(1000000000, "1s");
+    shows(1500000000, "1.5s");
+    shows(1000000001, "1.000000001s");
+    shows(60000000000, "1m");
+    shows(90000000000, "1m30s");
+    shows(3600000000000, "1h");
+    shows(3600000000001, "1h0.000000001s");
+    shows(7384500000000, "2h3m4.5s");
+    shows(-7384500000000, "-2h3m4.5s");
+    shows(Int::MAX, "2562047h47m16.854775807s");
+    shows(0 -% Int::MAX, "-2562047h47m16.854775807s");
+    // Go's other spellings, which `Display` does not write.
+    reads("0", 0);
+    reads("-0", 0);
+    reads("+1s", 1000000000);
+    reads("1h30m", 5400000000000);
+    reads("1.5h", 5400000000000);
+    reads("0.1h", 360000000000);
+    reads("1.25m", 75000000000);
+    reads("90s", 90000000000);
+    reads("1s1s", 2000000000);
+    reads("1us", 1000);
+    reads("1\u{3bc}s", 1000);
+    reads("1.000s", 1000000000);
+    reads("0.000000001s", 1);
+    reads("2562047h47m16.854775807s", Int::MAX);
+    refuses("", Malformed(0));
+    refuses("-", Malformed(1));
+    refuses("1", Malformed(1));
+    refuses("00", Malformed(2));
+    refuses("1x", Malformed(1));
+    refuses(".5s", Malformed(0));
+    refuses("1.s", Malformed(2));
+    refuses("1s ", Malformed(2));
+    refuses("- 1s", Malformed(1));
+    refuses("1S", Malformed(1));
+    refuses("1.5ns", OutOfRange(0));
+    refuses("1s0.0000000001s", OutOfRange(2));
+    refuses("2562047h47m16.854775808s", OutOfRange(11));
+    refuses("9223372036854775808ns", OutOfRange(0));
+    refuses("-2562047h47m16.854775808s", OutOfRange(12));
+    let e = assert_err(Duration::parse(b"3d"));
+    assert_eq(f"{e}".as_bytes(), b"malformed time text at byte 1");
+}
+
+// `parse` reads back `Display`'s text of spans of every magnitude, by a fixed-seed LCG.
+fn round_trip() -> Int with Panic, Alloc {
+    let x: u64 = 0x2545F4914F6CDD1D;
+    let n = 0;
+    for i in 0..200 {
+        x = x *% 6364136223846793005 +% 1442695040888963407;
+        let shift = (i % 64).wrap::<u64>();
+        let v = (x >> shift).wrap::<Int>();
+        let d = if i % 2 == 0 { ns(v) } else { ns(v).neg() };
+        let back = assert_ok(Duration::parse(text(d).as_bytes()));
+        assert_eq(back, d);
+        n +%= 1
+    };
+    n
+}
+
+fn main() -> Int with Panic, Alloc {
+    constructors();
+    accessors();
+    arithmetic();
+    texts();
+    let out: Buf<u8> = Buf::new();
+    Duration::from_millis(1500).append_to(&mut out);
+    let ar = arena();
+    let k = with ar {
+        let t: Buf<u8> = Buf::new();
+        Duration::MIN.append_to(&mut t);
+        t.len()
+    };
+    assert_eq(out.as_bytes(), b"1.5s");
+    round_trip() +% Int::from(k.wrap::<u8>())
+}
+
+//> outcome: value 225
+//> trace:

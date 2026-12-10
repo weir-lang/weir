@@ -1,0 +1,363 @@
+// The search harness: three nodes in `std::sim`'s simulated network and disk, each crashable at
+// the shell's crash points, and two clients sending single-key commands over RESP, retrying a
+// write with its session on another node when a reply is lost. Every step of every node is
+// checked against the Raft invariants (`check.weir`), and the clients' history must be
+// linearizable (`linear.weir`); a violation panics naming the property.
+//
+//   weir explore --stop-on-failure examples/raft/search.weir
+//
+// runs the clean program (`bugs::BUG`); each `find_<bug>.weir` runs `session` with one bug.
+use std::buf::{Buf};
+use std::fs::{Fs, Dir};
+use std::error::{ErrorKind};
+use std::net::{Addr, Net, Socket, connect, recv, send};
+use std::rand::{Draw};
+use std::sim::{net_world, node, disk_root, Crash, Network, Draws};
+use bugs::{Bug, BUG};
+use types::{NodeId};
+use raft::{Config, Observer};
+use server::{serve, Ports};
+use check::{ledger, steps, Checked};
+use linear::{Op, Kind, Outcome, linearizable};
+use resp::{put_command, parse_reply, ParsedReply, Value};
+
+const SIZE: u8 = 3;
+const CLIENT_PORT: u16 = 7600;
+const PEER_PORT: u16 = 7700;
+// How many times a client sends one command before it gives up on it: enough to outlast the
+// election after a leader's crash (two ticks apart), so a write's retry meets the next leader.
+const TRIES: Int = 40;
+
+/// What one session of the cluster is: the bug, the snapshot interval, the network, the
+/// election timers and the workload.
+pub struct Scenario: copy {
+    pub bug: Bug,
+    pub snapshot_every: u64,
+    /// How the simulated network misbehaves (`std::sim::Network`).
+    pub net: Network,
+    /// Node `i`'s election-timer seed is `seed + i`, which fixes who times out first.
+    pub seed: u64,
+    /// How many commands each client sends (`plan` below), at most 4.
+    pub ops: Int,
+    /// The node both clients send their first command to.
+    pub start: u8,
+}
+
+/// The default scenario: no network fault, snapshots every 4 entries, node 0 times out first,
+/// three commands a client sent first to node 0.
+pub fn scenario(bug: Bug) -> Scenario {
+    Scenario {
+        bug: bug,
+        snapshot_every: 4,
+        net: Network { fail: 0, short: 0, latency: 0, cut: 0 },
+        seed: 1,
+        ops: 3,
+        start: 0,
+    }
+}
+
+/// `bug`, or `Bug::Clean` when the program's first argument is `clean`: a `find_<bug>.weir` run
+/// with `-- clean` searches its own scenario without the bug.
+pub fn unless_clean(bug: Bug) -> Bug with Env, Alloc {
+    match std::env::arg(0) {
+        Some(a) => if a.as_bytes() == b"clean" { Bug::Clean } else { bug },
+        None => bug,
+    }
+}
+
+// The `k`th command of client `c`: on key 0, a SET, INCR, GET, DEL mix, with client 1 shifted
+// so the two race on the same key.
+fn plan(c: u64, k: Int) -> Kind {
+    let j = k +% c.wrap::<Int>();
+    let r = j % 4;
+    if r == 0 {
+        Kind::Set(10 +% c.wrap::<Int>())
+    } else if r == 1 {
+        Kind::Incr
+    } else if r == 2 {
+        Kind::Get
+    } else {
+        Kind::Del
+    }
+}
+
+// Pushes a byte string argument.
+fn arg(args: &mut Buf<Buf<u8>>, b: &[u8]) with Alloc {
+    let a: Buf<u8> = Buf::new();
+    a.extend_from_bytes(b);
+    args.push(a);
+}
+
+// Pushes an integer argument in decimal.
+fn arg_int(args: &mut Buf<Buf<u8>>, x: Int) with Alloc {
+    let d = [0u8; 24];
+    if let Some(n) = d.fmt_int(x) { arg(args, &d[..n]) }
+}
+
+// The RESP command for `kind` on key `k`, writes carrying the session `(c, seq)`.
+fn command(c: u64, seq: u64, key: u8, kind: Kind) -> Buf<u8> with Alloc {
+    let args: Buf<Buf<u8>> = Buf::new();
+    let name = [b'k', b'0' +% key];
+    match kind {
+        Kind::Get => {
+            arg(&mut args, b"GET");
+            arg(&mut args, &name);
+        },
+        _ => {
+            arg(&mut args, b"SEQ");
+            arg_int(&mut args, c.wrap::<Int>());
+            arg_int(&mut args, seq.wrap::<Int>());
+            match kind {
+                Kind::Set(v) => {
+                    arg(&mut args, b"SET");
+                    arg(&mut args, &name);
+                    arg_int(&mut args, v);
+                },
+                Kind::Incr => {
+                    arg(&mut args, b"INCR");
+                    arg(&mut args, &name);
+                },
+                _ => {
+                    arg(&mut args, b"DEL");
+                    arg(&mut args, &name);
+                },
+            }
+        },
+    };
+    let out: Buf<u8> = Buf::new();
+    put_command(&args, &mut out);
+    out
+}
+
+// What a call came to: an answer, a redirection to a node, or nothing (try another node).
+enum Heard {
+    Said(Outcome),
+    Redirect(u8),
+    Silence,
+}
+
+// The decimal integer `b` spells, if it does.
+fn int_of(b: &[u8]) -> Option<Int> {
+    b.parse_int().ok()
+}
+
+// What a reply means for `kind`.
+fn meaning(v: Value, _kind: Kind) -> Heard with Free {
+    match v {
+        Simple(_) => Said(Outcome::Done),
+        Integer(n) => Said(Outcome::Count(n)),
+        Bulk(Some(b)) => Said(Outcome::Value(int_of(b.as_bytes()))),
+        Bulk(None) => Said(Outcome::Value(None)),
+        Error(e) => {
+            let m = e.as_bytes();
+            // `MOVED 0 127.0.0.1:<port>`: the port's last digit past the base names the node.
+            if m.starts_with(b"MOVED") && m.len() > 0 {
+                let last = m[m.len() - 1];
+                if last >= b'0' && last < b'0' +% SIZE { Redirect(last -% b'0') } else { Silence }
+            } else {
+                Silence
+            }
+        },
+        _ => Silence,
+    }
+}
+
+// Sends `req` to node `n` and reads one reply.
+fn call(n: u8, req: &[u8], kind: Kind) -> Heard with Net, Alloc {
+    let Ok(fd) = connect(Addr::loopback(CLIENT_PORT +% u16::from(n))) else { return Silence };
+    let s = Socket { fd: fd };
+    let sent = 0usize;
+    let ok = true;
+    while ok && sent < req.len() {
+        match send(&s.fd, &req[sent..]) {
+            Ok(k) => if k == 0 { ok = false } else { sent = sent +% k },
+            Err(_) => ok = false,
+        }
+    };
+    let got: Buf<u8> = Buf::new();
+    let answer = Silence;
+    let reading = ok;
+    while reading {
+        let chunk = [0u8; 256];
+        match recv(&s.fd, &mut chunk) {
+            Ok(k) => {
+                if k == 0 {
+                    reading = false
+                } else {
+                    got.extend_from_bytes(&chunk[..k]);
+                    match parse_reply(got.as_bytes()) {
+                        ParsedReply::Got(_, v) => {
+                            answer = meaning(v, kind);
+                            reading = false
+                        },
+                        More => (),
+                        Broken => reading = false,
+                    }
+                }
+            },
+            Err(_) => reading = false,
+        }
+    };
+    answer
+}
+
+// Runs client `c`'s commands one after another, recording each with its call and return times.
+fn client(c: u64, ops: Int, start: u8, hist: &Mutex<Buf<Op>>, clock: &Atomic<Int>) with
+    Net,
+    Lock,
+    Alloc,
+{
+    let k = 0;
+    let target = start;
+    while k < ops {
+        let kind = plan(c, k);
+        let seq = (k +% 1).wrap::<u64>();
+        let req = command(c, seq, 0, kind);
+        let call_at = clock.fetch_add(1, SeqCst);
+        let outcome = Outcome::Unknown;
+        let tries = 0;
+        while tries < TRIES {
+            match call(target, req.as_bytes(), kind) {
+                Said(o) => {
+                    outcome = o;
+                    tries = TRIES
+                },
+                Redirect(n) => {
+                    target = n;
+                    tries +%= 1
+                },
+                Silence => {
+                    sleep(2);
+                    target = if target +% 1 < SIZE { target +% 1 } else { 0 };
+                    tries +%= 1
+                },
+            }
+        };
+        let ret_at = match outcome {
+            Outcome::Unknown => 1000000000,
+            _ => clock.fetch_add(1, SeqCst),
+        };
+        let op = Op {
+            client: c,
+            key: 0,
+            kind: kind,
+            out: outcome,
+            call: call_at.wrap::<u64>(),
+            ret: ret_at.wrap::<u64>(),
+        };
+        hist.with_lock(|h| h.push(op));
+        k +%= 1
+    }
+}
+
+// `c` then `k` in decimal: a directory's name.
+fn dir_name(c: u8, k: Int) -> Buf<u8> with Alloc {
+    let b: Buf<u8> = Buf::new();
+    b.push(c);
+    let d = [0u8; 24];
+    if let Some(n) = d.fmt_int(k) { b.extend_from_bytes(&d[..n]) };
+    b
+}
+
+// Makes the first directory `r<k>` the disk's root lacks, durably, and answers `k`: each session
+// of a run gets a disk of its own, as the simulated disk outlives a world (gap 91).
+fn fresh_run() -> Int with Net, Alloc, Loopback {
+    let k = 0;
+    if let Ok(root) = disk_root() {
+        let looking = true;
+        while looking {
+            let name = dir_name(b'r', k);
+            match root.mkdir(name.as_bytes()) {
+                Err(AlreadyExists) => k = k +% 1,
+                _ => looking = false,
+            }
+        };
+        let _s = root.sync();
+    };
+    k
+}
+
+// One boot of node `i`: its directory `r<run>/n<i>` on the simulated disk, then the server.
+fn boot(i: u8, run: Int, sc: Scenario) with Net, Lock, Alloc, Draw, Crash, Observer, Loopback {
+    let cfg = Config {
+        id: NodeId { v: i },
+        size: SIZE,
+        election: 10,
+        heartbeat: 3,
+        snapshot_every: sc.snapshot_every,
+        seed: u64::from(i) +% sc.seed,
+        bug: sc.bug,
+    };
+    let name = [b'n', b'0' +% i];
+    let top = dir_name(b'r', run);
+    // The root closes (drops) before the node boots.
+    let opened = match disk_root() {
+        Ok(root) => root.open_dir(top.as_bytes()),
+        Err(e) => Err(e),
+    };
+    if let Ok(parent) = opened { boot_in(cfg, parent, &name) }
+}
+
+// Directory `name` of `parent`, made if need be, and whether it was made durably; `parent`
+// closes (drops) once it is opened.
+fn node_dir(parent: Dir, name: &[u8]) -> (Bool, Result<Dir, ErrorKind>) with Fs {
+    // The directory's name is durable only once its parent is synced: a crash would otherwise
+    // take the node's whole directory back.
+    let made = match parent.mkdir(name) {
+        Ok(_) | Err(AlreadyExists) => parent.sync().is_ok(),
+        Err(_) => false,
+    };
+    (made, parent.open_dir(name))
+}
+
+// Serves `cfg`'s node from directory `name` of `parent`, made if need be.
+fn boot_in(cfg: Config, parent: Dir, name: &[u8]) with Net, Lock, Alloc, Draw, Crash, Observer {
+    if let (true, Ok(dir)) = node_dir(parent, name) {
+        serve(cfg, Ports { client: CLIENT_PORT, peer: PEER_PORT }, dir, 1)
+    }
+}
+
+/// Runs the cluster and both clients under `draws`, checks every step and then the history:
+/// how many steps the nodes took.
+pub fn session(sc: Scenario, draws: Draws) -> Int with
+    Alloc {alloc: tail} portable,
+    Loopback portable,
+    Panic portable,
+    Lock portable,
+{
+    let led = mutex(ledger());
+    let hist: Mutex<Buf<Op>> = mutex(Buf::new());
+    let clock = atomic(0);
+    let done = atomic(0);
+    with Checked(&led) {
+        net_world(0, draws, sc.net, || {
+            let run = fresh_run();
+            let i = 0u8;
+            while i < SIZE {
+                let me = i;
+                spawn(|| -> Unit {
+                    let _ = node(|| boot(me, run, sc));
+                });
+                i +%= 1
+            };
+            spawn(|| -> Unit {
+                client(2, sc.ops, sc.start, &hist, &clock);
+                let _ = done.fetch_add(1, SeqCst);
+            });
+            client(1, sc.ops, sc.start, &hist, &clock);
+            while done.load(SeqCst) == 0 { sleep(1) };
+            stop()
+        })
+    };
+    let ok = hist.with_lock(|h| linearizable(h));
+    if !ok { Panic.panic("Linearizability: the clients' history has no legal order") };
+    led.with_lock(|l| steps(l)).wrap::<Int>()
+}
+
+fn main() -> Int with Alloc, Loopback, Panic, Lock {
+    let n = session(scenario(BUG), Draws::Search(1));
+    if n > 0 { 1 } else { 0 }
+}
+
+//> outcome: value 1
+//> trace:

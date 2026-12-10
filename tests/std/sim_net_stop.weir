@@ -1,0 +1,127 @@
+// Stopping a `std::sim::net_world` on request (std gap G20, decision 1762): a server waits in
+// `recv` on a connection whose client task waits in `recv` too, a sleeper loops, and the body,
+// once both wait, sets `stop` and spawns one more task. The world cancels the sleeper from its
+// sleep and the task spawned after `stop` before it starts (its `move` entry's `on_abort` runs),
+// and asks both `recv`s to cancel. Which completes first is the seed's pick, as for any
+// completion: it is cancelled, its `on_abort` block reports and its `Socket`'s glue closes the
+// connection. That close, once complete, enables the other `recv`, and a completion beats a
+// cancel request (R-Device clause 7), so the other reads end of stream unless the seed picks it
+// before the close. Seed 1 cancels both, seed 2 cancels the client and the server reads end of
+// stream; each is one path (`weir explore`). The server's listener closes through its guard.
+use std::net::{Addr, Net, Socket, listen, accept, connect, recv, close};
+use std::sim::{net_world, Network, Draws};
+use std::test::{assert_eq};
+
+const PORT: u16 = 18471;
+
+// Waits for a byte on `s` that its peer never sends; `who` 1 is the server, 2 the client.
+fn wait(s: Socket, who: Int) with Net portable {
+    let b = [0u8; 1];
+    {
+        match recv(&s.fd, &mut b) {
+            Ok(0) => {
+                if who == 1 {
+                    event("server read end of stream")
+                } else {
+                    event("client read end of stream")
+                }
+            },
+            Ok(_) => event("read a byte"),
+            Err(_) => event("recv failed"),
+        }
+    } on_abort { if who == 1 { event("server cancelled") } else { event("client cancelled") } }
+}
+
+// Accepts one connection on `l`, which it owns, and waits on it.
+fn server(l: Fd) with Net portable {
+    {
+        match accept(&l) {
+            Ok(c) => wait(Socket { fd: c }, 1),
+            Err(_) => event("accept failed"),
+        }
+    } on_abort {
+        close(l);
+    };
+    close(l);
+}
+
+// Sleeps until it is cancelled.
+fn idle() with Net portable {
+    { loop { sleep(5) } } on_abort { event("sleeper cancelled") }
+}
+
+// One world under `seed`: the clock when the body set `stop`, or a negative code.
+fn stopped(seed: Int) -> Int with Alloc, Loopback, Panic {
+    net_world(0, Draws::Seed(seed), Network { fail: 0, short: 0, latency: 0, cut: 0 }, || {
+        match listen(Addr::loopback(PORT), 8) {
+            Ok(l) => {
+                spawn(move(l on_abort {
+                    close(l);
+                }) || -> Unit { server(l) });
+                spawn(|| -> Unit { idle() });
+                match connect(Addr::loopback(PORT)) {
+                    Ok(c) => {
+                        spawn(move(c on_abort {
+                            close(c);
+                        }) || -> Unit { wait(Socket { fd: c }, 2) });
+                        sleep(12);
+                        stop();
+                        let n = 1;
+                        spawn(move(n on_abort { event("not started") }) || -> Unit {
+                            event("started after stop")
+                        });
+                        now()
+                    },
+                    Err(_) => -1,
+                }
+            },
+            Err(_) => -2,
+        }
+    })
+}
+
+// Sleeps until it is cancelled; its cleanup spawns a task.
+fn idle_spawning() with Net portable {
+    { loop { sleep(5) } } on_abort {
+        let n = 1;
+        spawn(move(n on_abort { event("late not started") }) || -> Unit { event("late started") })
+    }
+}
+
+// A world whose one task's cleanup spawns (decision 1765): the body sleeps, then sets `stop`, so
+// the world cancels the sleeper, whose cleanup spawns with nothing due, enabled or in flight; the
+// world parks that task and cancels it before it starts, rather than end with it ready. The
+// clock when the body set `stop`.
+fn stopped_cleanup_spawns() -> Int with Alloc, Loopback, Panic {
+    net_world(0, Draws::Seed(1), Network { fail: 0, short: 0, latency: 0, cut: 0 }, || {
+        spawn(|| -> Unit { idle_spawning() });
+        sleep(1);
+        stop();
+        now()
+    })
+}
+
+// Seeds 1 and 2 stop the world at tick 12 (`weir test`).
+#[test]
+fn stop_cancels_the_waiting_tasks() with Alloc, Loopback, Panic {
+    assert_eq(stopped(1), 12);
+    assert_eq(stopped(2), 12);
+}
+
+// What a cancelled task's cleanup spawns is cancelled too, and the world ends at tick 1.
+#[test]
+fn stop_cancels_what_cleanup_spawns() with Alloc, Loopback, Panic {
+    assert_eq(stopped_cleanup_spawns(), 1)
+}
+
+fn main() -> Int with Alloc, Loopback, Panic {
+    let a = stopped(1);
+    event("|");
+    let b = stopped(2);
+    event("|");
+    let c = stopped_cleanup_spawns();
+    (a *% 100 +% b) *% 10 +% c
+}
+
+//> outcome: value 12121
+//> trace: sleeper cancelled, not started, server cancelled, client cancelled, |, sleeper cancelled, not started, client cancelled, server read end of stream, |, late not started

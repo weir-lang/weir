@@ -1,0 +1,275 @@
+// A cluster node on `std::net::Blocking`, a thread per task:
+//   weir build -O examples/raft/threads.weir -o raftd && ./raftd <id> <size> <dir>
+// serves RESP on 6379 + id and peers on 7379 + id, its state in `<dir>` under the working
+// directory (made on the first run). A storage failure ends the process with status 70.
+//
+// With no arguments, a self-test: three nodes in this process on other ports, a client that
+// `SET`s and `GET`s a key over loopback (following `MOVED` to the leader), then `stop()`; the
+// value is the one read back. Their state is kept in `raft-selftest/` under the working
+// directory.
+//   weir run examples/raft/threads.weir
+use std::buf::{Buf};
+use std::args::{parse_arg_or};
+use std::bytes::{parse_int, range};
+use std::env::{arg, args_len, var};
+use std::fs::{Fs, Dir, cwd};
+use std::error::{ErrorKind};
+use std::net::{Addr, Net, Blocking, Socket, connect, recv};
+use std::rand::{Calm};
+use types::{NodeId};
+use raft::{Config};
+use bugs::{BUG};
+use resp::{Value, ParsedReply, put_command, parse_reply};
+use server::{serve, Ports, NoCrash, Unobserved};
+
+/// The ports of a cluster in production: clients on 6379 + id, peers on 7379 + id, unless the
+/// environment's `RAFT_CLIENT_PORT` and `RAFT_PEER_PORT` move the bases (a host whose own
+/// redis-server holds 6379).
+pub const PORTS: Ports = Ports { client: 6379, peer: 7379 };
+/// The self-test's ports, away from a production cluster's.
+pub const TEST_PORTS: Ports = Ports { client: 16379, peer: 17379 };
+/// A tick, in the native clock's nanoseconds: 10 ms.
+pub const TICK: Int = 10000000;
+/// The process status after a storage failure (`EX_SOFTWARE`).
+pub const FAILED: u8 = 70;
+
+/// Node `id` of `size`: an election timeout of 15 to 30 ticks, a heartbeat every 3, a snapshot
+/// every 10000 applied entries.
+pub fn config(id: u8, size: u8, seed: u64) -> Config {
+    Config {
+        id: NodeId { v: id },
+        size: size,
+        election: 15,
+        heartbeat: 3,
+        snapshot_every: 10000,
+        seed: seed,
+        bug: BUG,
+    }
+}
+
+/// The directory `name` under `d`, made when it is missing.
+pub fn data_dir(d: &Dir, name: &[u8]) -> Result<Dir, ErrorKind> with Fs {
+    // `AlreadyExists` is the directory an earlier run made.
+    match d.mkdir(name) {
+        Ok(_) | Err(AlreadyExists) => (),
+        Err(e) => return Err(e),
+    };
+    d.open_dir(name)
+}
+
+/// Runs node `id` of `size` on `dir` until the runtime stops; a storage failure sets `failed`
+/// and stops the runtime.
+pub fn run_node(id: u8, size: u8, ports: Ports, dir: Dir, failed: &Atomic<Bool>) with
+    Net portable migrates cross inside(Alloc, Lock),
+    Lock portable,
+    Alloc {alloc: tail} portable,
+{
+    let seed = u64::try_from(now()).unwrap_or(0) ^ u64::from(id);
+    let died = with Calm {
+        with NoCrash {
+            with Unobserved { serve(config(id, size, seed), ports, dir, TICK) };
+            false
+        }
+    };
+    if died {
+        failed.store(true, SeqCst);
+        stop()
+    }
+}
+
+// One request to the node on `port` on a new connection: its reply, `None` when the connection
+// failed or the reply was malformed.
+fn request(port: u16, cmd: &Buf<u8>) -> Option<Value> with Net, Alloc portable {
+    let Ok(fd) = connect(Addr::loopback(port)) else { return None };
+    let s = Socket { fd: fd };
+    if s.send_all(cmd.as_bytes()).is_err() { return None };
+    let buf: Buf<u8> = Buf::new();
+    let chunk = [0u8; 4096];
+    loop {
+        match parse_reply(buf.as_bytes()) {
+            Got(_, v) => break Some(v),
+            Broken => break None,
+            More => match recv(&s.fd, &mut chunk) {
+                Ok(n) => if n == 0 { break None } else { buf.extend_from_bytes(&chunk[..n]) },
+                Err(_) => break None,
+            },
+        }
+    }
+}
+
+// The port a `MOVED <slot> <host>:<port>` error names.
+fn moved_port(e: &[u8]) -> Option<u16> {
+    if !e.starts_with(b"MOVED") { return None };
+    let i = e.find_byte(b':')?;
+    let p = range(e, i +% 1, e.len())?;
+    u16::try_from(p.parse_int().ok()?)
+}
+
+// Sends `args` to the cluster on `ports` until a node other than an error answers, following
+// `MOVED` and trying the next node on any other error, every 50 ms, at most 200 times.
+fn ask(ports: Ports, size: u8, args: &Buf<Buf<u8>>) -> Option<Value> with Net, Alloc portable {
+    let cmd: Buf<u8> = Buf::new();
+    put_command(args, &mut cmd);
+    let port = ports.client;
+    let tries = 0;
+    loop {
+        if tries == 200 { break None };
+        tries +%= 1;
+        match request(port, &cmd) {
+            Some(Error(e)) => {
+                port = match moved_port(e.as_bytes()) {
+                    Some(p) => p,
+                    None => next_port(ports, size, port),
+                };
+                sleep(50000000)
+            },
+            Some(v) => break Some(v),
+            None => {
+                port = next_port(ports, size, port);
+                sleep(50000000)
+            },
+        }
+    }
+}
+
+// The client port of the node after the one on `port`.
+fn next_port(ports: Ports, size: u8, port: u16) -> u16 {
+    let i = port -% ports.client +% 1;
+    if i >= u16::from(size) { ports.client } else { ports.client +% i }
+}
+
+// Appends the word `w` to the command `out`.
+fn word(out: &mut Buf<Buf<u8>>, w: Str) with Alloc {
+    let x: Buf<u8> = Buf::new();
+    x.extend_from_str(w);
+    out.push(x)
+}
+
+// The self-test's client: `SET selftest 42`, then `GET selftest` from the cluster on `ports`;
+// the integer read back, or -1.
+fn selftest_client(ports: Ports, size: u8) -> Int with Net, Alloc portable {
+    let set: Buf<Buf<u8>> = Buf::new();
+    word(&mut set, "SET");
+    word(&mut set, "selftest");
+    word(&mut set, "42");
+    let get: Buf<Buf<u8>> = Buf::new();
+    word(&mut get, "GET");
+    word(&mut get, "selftest");
+    let Some(Simple(_)) = ask(ports, size, &set) else { return -1 };
+    event("set ok");
+    let Some(Bulk(Some(b))) = ask(ports, size, &get) else { return -1 };
+    let Ok(v) = b.as_bytes().parse_int() else { return -1 };
+    event("get ok");
+    v
+}
+
+// The self-test's nodes, `raft-selftest/<i>` under `d`, each started on its own task; false
+// when a directory cannot be had.
+fn start_selftest(d: &Dir, failed: &Atomic<Bool>) -> Bool with
+    Net portable migrates cross inside(Alloc, Lock, failed),
+    Lock portable,
+    Alloc {alloc: tail} portable,
+{
+    let Ok(top) = data_dir(d, b"raft-selftest") else { return false };
+    let all = true;
+    for i in 0u8..3u8 {
+        let name = [b'0' +% i];
+        match data_dir(&top, &name) {
+            Ok(dir) => spawn(move(dir) || -> Unit { run_node(i, 3, TEST_PORTS, dir, failed) }),
+            Err(_) => all = false,
+        }
+    };
+    all
+}
+
+// The port in the environment's variable `name`, `dflt` when it is unset or no port.
+fn port_var(name: Str, dflt: u16) -> u16 with Env, Alloc {
+    let n: Buf<u8> = Buf::new();
+    n.extend_from_str(name);
+    let Some(b) = var(n.as_bytes()) else { return dflt };
+    let Ok(v) = b.as_bytes().parse_int() else { return dflt };
+    u16::try_from(v).unwrap_or(dflt)
+}
+
+/// What the command line asks for.
+pub enum Plan {
+    /// No arguments: the self-test.
+    SelfTest,
+    /// `<id> <size> <dir>`.
+    Serve(u8, u8, Buf<u8>, Ports),
+    /// Anything else.
+    Usage,
+}
+
+/// The command line, read.
+pub fn plan() -> Plan with Env, Alloc {
+    let n = args_len();
+    let id = parse_arg_or(0, parse_int, -1);
+    let size = parse_arg_or(1, parse_int, -1);
+    match arg(2) {
+        Some(name) => if n == 3 && id >= 0 && id < size && size <= 5 && name.len > 0 {
+            let ports = Ports {
+                client: port_var("RAFT_CLIENT_PORT", PORTS.client),
+                peer: port_var("RAFT_PEER_PORT", PORTS.peer),
+            };
+            Plan::Serve(id.wrap::<u8>(), size.wrap::<u8>(), name, ports)
+        } else {
+            Plan::Usage
+        },
+        None => if n == 0 { Plan::SelfTest } else { Plan::Usage },
+    }
+}
+
+/// Starts what `p` asks for under the working directory `d`: one node serving forever, or the
+/// self-test's three nodes and its client, which stores its result in `result` and stops the
+/// runtime. A failure to start, or a node's storage failure, sets `failed`.
+pub fn launch(d: &Dir, p: &Plan, failed: &Atomic<Bool>, result: &Atomic<Int>) with
+    Net portable migrates cross inside(Alloc, Lock, failed, result),
+    Lock portable,
+    Alloc {alloc: tail} portable,
+{
+    match p {
+        SelfTest => if start_selftest(d, failed) {
+            spawn(|| -> Unit {
+                result.store(selftest_client(TEST_PORTS, 3), SeqCst);
+                stop()
+            })
+        } else {
+            failed.store(true, SeqCst)
+        },
+        Serve(id, size, name, ports) => match data_dir(d, name.as_bytes()) {
+            Ok(dir) => {
+                let i = *id;
+                let n = *size;
+                let at = *ports;
+                spawn(move(dir) || -> Unit { run_node(i, n, at, dir, failed) })
+            },
+            Err(_) => failed.store(true, SeqCst),
+        },
+        Usage => failed.store(true, SeqCst),
+    }
+}
+
+/// The usage line.
+pub const USAGE: Str = "usage: raftd <id> <size> <dir>  (0 <= id < size <= 5), or no arguments for the self-test\n";
+
+fn main() -> Int with Alloc, Reactor, Sys, Threads, Lock, Env, Exit, Stderr {
+    let p = plan();
+    if let Usage = &p {
+        Stderr.write(USAGE);
+        exit(2)
+    };
+    let failed = atomic(false);
+    let result = atomic(-1);
+    with Blocking(slots(), atomic(false)) {
+        match cwd() {
+            Ok(d) => launch(&d, &p, &failed, &result),
+            Err(_) => failed.store(true, SeqCst),
+        }
+    };
+    if failed.load(SeqCst) { exit(FAILED) };
+    result.load(SeqCst)
+}
+
+//> outcome: value 42
+//> trace: set ok, get ok

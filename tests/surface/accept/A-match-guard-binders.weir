@@ -1,0 +1,106 @@
+// surface-only A-match-guard-binders ✅ a guard over a binder of a whole position whose parts a later arm takes: by value, the payload nothing has tested is borrowed in its own local, not rebuilt, so `Some(x) if big(x) => …, Some(A(d)) => …` moves `d` once; in a borrowing `match` likewise; a `copy` value an earlier arm took apart is the guard's own copy, so a later arm still reads its parts; two values an earlier arm took apart are each rebuilt once; `x @ P { n, .. }` copies `n` out of a struct read in place
+//~ OUTCOME value 621181505
+//~ TRACE drop, drop, drop, drop, drop, drop, drop, drop, drop, drop
+struct D {
+    v: Int,
+} drop {
+    event("drop");
+}
+
+enum T {
+    A(D),
+    B(Int),
+}
+
+enum E: copy {
+    K(Int),
+    Z,
+}
+
+enum Two {
+    W(T, T),
+}
+
+struct P {
+    d: D,
+    n: Int,
+}
+
+fn big(t: &T) -> Bool {
+    match t {
+        A(d) => d.v > 5,
+        B(n) => *n > 5,
+    }
+}
+
+fn rest(t: T) -> Int {
+    match t {
+        A(d) => d.v,
+        B(n) => n,
+    }
+}
+
+fn val(o: Option<T>) -> Int {
+    match o {
+        Some(x) if big(x) => 50,
+        Some(A(d)) => d.v,
+        Some(B(n)) => n,
+        None => 0,
+    }
+}
+
+fn bor(o: &Option<T>) -> Int {
+    match o {
+        Some(x) if big(x) => 50,
+        Some(A(d)) => d.v,
+        Some(B(n)) => *n,
+        None => 0,
+    }
+}
+
+fn pos(o: Option<E>) -> Bool {
+    match o {
+        Some(K(n)) => n > 0,
+        _ => false,
+    }
+}
+
+fn cp(o: Option<E>) -> Int {
+    match o {
+        Some(K(0)) => 0,
+        x if pos(x) => 100,
+        Some(K(n)) => n,
+        Some(Z) => 7,
+        None => 9,
+    }
+}
+
+fn two(w: Two) -> Int {
+    match w {
+        W(A(_), A(_)) => 0,
+        W(x, y) if big(x) && big(y) => 50,
+        W(x, y) => rest(x) +% rest(y),
+    }
+}
+
+fn sn(p: P) -> Int {
+    match p {
+        x @ P { n, .. } if n > 0 => n +% x.n,
+        _ => 0,
+    }
+}
+
+fn main() -> Int {
+    let a = val(Some(A(D { v: 9 }))) +% val(Some(A(D { v: 2 }))) +% val(Some(B(7))) +% val(
+        Some(B(3)),
+    ) +% val(None);
+    let o = Some(A(D { v: 1 }));
+    let q = Some(B(8));
+    let b = bor(&o) +% bor(&q);
+    let c = cp(Some(K(0))) +% cp(Some(K(5))) +% cp(Some(K(-3))) +% cp(Some(Z)) +% cp(None);
+    let t = two(W(A(D { v: 9 }), B(8))) +% two(W(A(D { v: 1 }), B(8))) +% two(
+        W(B(1), A(D { v: 2 })),
+    ) +% two(W(A(D { v: 3 }), A(D { v: 4 })));
+    let s = sn(P { d: D { v: 1 }, n: 2 }) +% sn(P { d: D { v: 1 }, n: 0 });
+    a +% b *% 1000 +% c *% 10000 +% t *% 10000000 +% s *% 100
+}

@@ -1,0 +1,778 @@
+//! Time: the effects [`Clock`] and [`WallClock`], and typed spans and points over the first, as
+//! Rust's `std::time` is `Duration`, `Instant` and `SystemTime::now`. Dates, times of day,
+//! RFC 3339 and HTTP dates are [`std::calendar`]'s, which reads and writes moments without a
+//! clock; `std::calendar::Timestamp::now` reads the wall clock as one.
+//!
+//! Code reads the clock and waits on it only through a `Clock` capability in its row, so its
+//! caller decides which clock it reads. Every clock counts nanoseconds: the executors
+//! ([`std::task::Pool`], [`std::net::Evented`], [`std::net::Blocking`]) answer the device's
+//! monotonic clock, and a test's clock ([`std::sim::SimClock`], the virtual time of
+//! [`std::sim::world`]) counts the nanoseconds its sleepers asked for.
+//!
+//! The wall clock is a capability too, [`WallClock`], never ambient as Rust's `SystemTime::now()`
+//! is: code reads the date only through it, so a test hands it a simulated one
+//! ([`std::sim::SimWallClock`]) and `main` the host's ([`SystemClock`]).
+//!
+//! [`Duration`] is a signed span of nanoseconds, about ±292 years, and [`Instant`] a point of a
+//! `Clock`; [`sleep`] and [`sleep_until`] wait on them. One difference from Rust, on purpose:
+//! Rust's `Duration` is unsigned, so `a - b` of two `Instant`s or `Duration`s panics or needs a
+//! `checked_`/`saturating_` form at every use, and Rust 1.60 made `Instant` subtraction saturate
+//! at zero because programs crashed on clock anomalies. A signed span makes every difference a
+//! value, as Go's `time.Duration` and chrono's `TimeDelta` do: `later.duration_since(earlier)` is
+//! negative when the clock went the other way, and nothing panics. Its range is symmetric
+//! (`MIN` is `-MAX`, as chrono's), so `neg` and `abs` are total. Weir has no operator
+//! overloading: arithmetic is methods (`a.saturating_add(b)`, `a.checked_mul(3)`), with `add`,
+//! `sub` and `mul` the trapping forms Rust's operators are; `==` and `<` work through `Eq` and
+//! `Ord`, so `std::cmp::{min, max, clamp}` take spans and points. [`Duration::parse`] reads the
+//! text `Display` writes, and [`ParseError`] is also why a calendar text is no moment. Nothing
+//! here panics but `add`, `sub` and `mul`.
+// Decisions 10550–10553.
+use buf::{Buf};
+use bytes::{decimal_tail, is_ascii_digit, starts_with};
+use cmp::{Eq, Ord, Hash, DeriveEq, DeriveOrd, DeriveHash};
+use debug::{Debug, DeriveDebug};
+use option::{};
+use result::{};
+use string::{Display, Fmt, Utf8View, put_str};
+
+/// Reading the time and waiting: handled by every executor, or by `std::sim::SimClock` alone.
+/// Its unit is the nanosecond, for every handler: a simulated clock counts the nanoseconds its
+/// sleepers ask for, so `SimClock(0)` starts at zero and `sleep(20)` moves it 20 ns. The typed
+/// layer over it is [`Instant`], [`sleep`] and [`sleep_until`].
+///
+/// An executor's clock may move a task to another thread at a `sleep`, so a bare `with Clock`
+/// means `Clock migrates`: a `pub fn` written `with Clock` runs under every executor and under
+/// `SimClock`, as long as it holds only portable state across its waits. One that holds an `Rc`
+/// across a `sleep` writes `with Clock any`, which only a clock that never moves a task meets.
+pub effect Clock default migrates {
+    /// Nanoseconds since an origin the handler chooses, never less than an earlier answer of
+    /// the same handler (monotonic, not the wall clock).
+    fn now() -> Int;
+    /// Waits until `d` nanoseconds have passed (none when `d` is not positive). A `once` op: an
+    /// executor parks the task and runs others meanwhile; a clock that runs no tasks answers at once.
+    /// On `weir run`'s and `weir test`'s default path the simulated device completes timers
+    /// earliest deadline first, as a real backend does, its clock moving to each one's deadline;
+    /// `weir explore` also runs the other orders.
+    once fn sleep(d: Int);
+}
+
+/// The wall clock: the time of day as nanoseconds since 1970-01-01T00:00:00Z, UTC as POSIX counts
+/// it (no leap seconds), which `std::calendar::Timestamp::now` reads as a moment. Handled by
+/// [`SystemClock`] (the host's) or `std::sim::SimWallClock` (a test's). It is not monotonic:
+/// when the host's clock is set it jumps, backwards too, so a span is measured with [`Clock`]
+/// and [`Instant`], never with two readings of this. An effect of its own, not an op of
+/// `Clock`, so a `Clock` handler (an executor, `SimClock`) need not know the date.
+pub effect WallClock {
+    /// Nanoseconds since 1970-01-01T00:00:00Z: every moment from 1677-09-21 to 2262-04-11, a
+    /// host clock outside that span saturating.
+    fn now() -> Int;
+}
+
+/// The host's wall clock: `clock_gettime(CLOCK_REALTIME)` in a native binary and under
+/// `weir run`; in the simulated world (`weir test`, `weir explore`, the playground) 1000000000
+/// seconds past the epoch (2001-09-09T01:46:40Z) plus the device clock, so it moves exactly as
+/// completed sleeps move it and a run is reproducible. Install it as `with SystemClock { … }`
+/// where the root's `Sys` is in scope (`main`). A read is never in flight, so it needs no
+/// executor: one installed around a `std::task::Pool` serves every task of it.
+pub handler SystemClock: shared for WallClock with Sys {
+    fn now() {
+        sys_run(op_realtime())
+    }
+}
+
+const NANOS: Int = 1000000000;
+
+const POW10: [Int; 14] = [
+    1,
+    10,
+    100,
+    1000,
+    10000,
+    100000,
+    1000000,
+    10000000,
+    100000000,
+    1000000000,
+    10000000000,
+    100000000000,
+    1000000000000,
+    10000000000000,
+];
+
+/// A signed span of time in nanoseconds, from `Duration::MIN` to `Duration::MAX` (about
+/// ±292 years). `copy`; ordered from the most negative; `Display` writes the shortest exact text
+/// with units (`1.5s`, `250ms`, `3µs`, `-17ns`, `2h3m4.5s`), which [`Duration::parse`] reads back.
+pub struct Duration: copy forget {
+    ns: Int,
+}
+
+impl Eq for Duration = DeriveEq;
+
+impl Ord for Duration = DeriveOrd;
+
+impl Hash for Duration = DeriveHash;
+
+// `n` nanoseconds, `Int::MIN` raised to `MIN`: what every saturating form ends with.
+fn span(n: Int) -> Duration {
+    Duration { ns: if n == Int::MIN { 0 -% Int::MAX } else { n } }
+}
+
+// `n` nanoseconds, or `None` at `Int::MIN`, which is out of range.
+fn checked_span(n: Option<Int>) -> Option<Duration> {
+    match n {
+        Some(v) if v != Int::MIN => Some(Duration { ns: v }),
+        _ => None,
+    }
+}
+
+// The end of the range on `neg`'s side.
+fn bound(neg: Bool) -> Duration {
+    if neg { Duration::MIN } else { Duration::MAX }
+}
+
+impl Duration {
+    /// No time.
+    pub const ZERO: Duration = Duration { ns: 0 };
+    /// The longest span, `i64::MAX` nanoseconds (about 292 years).
+    pub const MAX: Duration = Duration { ns: Int::MAX };
+    /// The most negative span, `-MAX`: every span has a negation.
+    pub const MIN: Duration = Duration { ns: 0 -% Int::MAX };
+    /// One nanosecond.
+    pub const NANOSECOND: Duration = Duration { ns: 1 };
+    /// One microsecond.
+    pub const MICROSECOND: Duration = Duration { ns: 1000 };
+    /// One millisecond.
+    pub const MILLISECOND: Duration = Duration { ns: 1000000 };
+    /// One second.
+    pub const SECOND: Duration = Duration { ns: 1000000000 };
+    /// One minute.
+    pub const MINUTE: Duration = Duration { ns: 60000000000 };
+    /// One hour.
+    pub const HOUR: Duration = Duration { ns: 3600000000000 };
+
+    /// `n` nanoseconds; `i64::MIN` saturates to `Duration::MIN`. O(1).
+    pub fn from_nanos(n: Int) -> Duration {
+        span(n)
+    }
+
+    /// `n` nanoseconds, or `None` for `i64::MIN`, below `Duration::MIN`. O(1).
+    pub fn checked_from_nanos(n: Int) -> Option<Duration> {
+        checked_span(Some(n))
+    }
+
+    /// `n` microseconds, saturating at `Duration::MIN` and `Duration::MAX`. O(1).
+    pub fn from_micros(n: Int) -> Duration {
+        span(n *| 1000)
+    }
+
+    /// `n` microseconds, or `None` outside the range. O(1).
+    pub fn checked_from_micros(n: Int) -> Option<Duration> {
+        checked_span(n.checked_mul(1000))
+    }
+
+    /// `n` milliseconds, saturating at `Duration::MIN` and `Duration::MAX`. O(1).
+    pub fn from_millis(n: Int) -> Duration {
+        span(n *| 1000000)
+    }
+
+    /// `n` milliseconds, or `None` outside the range. O(1).
+    pub fn checked_from_millis(n: Int) -> Option<Duration> {
+        checked_span(n.checked_mul(1000000))
+    }
+
+    /// `n` seconds, saturating at `Duration::MIN` and `Duration::MAX`. O(1).
+    pub fn from_secs(n: Int) -> Duration {
+        span(n *| NANOS)
+    }
+
+    /// `n` seconds, or `None` outside the range. O(1).
+    pub fn checked_from_secs(n: Int) -> Option<Duration> {
+        checked_span(n.checked_mul(NANOS))
+    }
+
+    /// `n` minutes, saturating at `Duration::MIN` and `Duration::MAX`. O(1).
+    pub fn from_mins(n: Int) -> Duration {
+        span(n *| 60000000000)
+    }
+
+    /// `n` minutes, or `None` outside the range. O(1).
+    pub fn checked_from_mins(n: Int) -> Option<Duration> {
+        checked_span(n.checked_mul(60000000000))
+    }
+
+    /// `n` hours, saturating at `Duration::MIN` and `Duration::MAX`. O(1).
+    pub fn from_hours(n: Int) -> Duration {
+        span(n *| 3600000000000)
+    }
+
+    /// `n` hours, or `None` outside the range. O(1).
+    pub fn checked_from_hours(n: Int) -> Option<Duration> {
+        checked_span(n.checked_mul(3600000000000))
+    }
+
+    /// `s` seconds to the nearest nanosecond (the fraction is scaled apart from the whole
+    /// seconds, so a large `s` loses no nanosecond it holds), or `None` when `s` is NaN or
+    /// outside the range. O(1).
+    pub fn checked_from_secs_f64(s: f64) -> Option<Duration> {
+        if s.is_nan() { return None };
+        let w = s.trunc();
+        if 9223372036.0 < w || w < -9223372036.0 { return None };
+        let frac = ((s - w) * 1000000000.0).round().sat::<Int>();
+        checked_span(w.sat::<Int>().checked_mul(NANOS)?.checked_add(frac))
+    }
+
+    /// `s` seconds to the nearest nanosecond, saturating at `Duration::MIN` and
+    /// `Duration::MAX` (infinities too); NaN is `Duration::ZERO`, as `f64::sat` makes it 0.
+    /// Rust's `from_secs_f64` panics on all three. O(1).
+    pub fn from_secs_f64(s: f64) -> Duration {
+        if s.is_nan() { return Duration::ZERO };
+        match Duration::checked_from_secs_f64(s) {
+            Some(d) => d,
+            None => bound(s < 0.0),
+        }
+    }
+
+    /// Its length in nanoseconds.
+    pub fn as_nanos(self) -> Int {
+        self.ns
+    }
+
+    /// Whole microseconds, truncated toward zero.
+    pub fn as_micros(self) -> Int {
+        self.ns / 1000
+    }
+
+    /// Whole milliseconds, truncated toward zero.
+    pub fn as_millis(self) -> Int {
+        self.ns / 1000000
+    }
+
+    /// Whole seconds, truncated toward zero: `-1.5s` is `-1`.
+    pub fn as_secs(self) -> Int {
+        self.ns / NANOS
+    }
+
+    /// The nanoseconds past [`Duration::as_secs`], with the span's sign: `as_secs() *
+    /// 1000000000 + subsec_nanos()` is `as_nanos()`.
+    pub fn subsec_nanos(self) -> Int {
+        self.ns % NANOS
+    }
+
+    /// Its length in seconds as the nearest `f64` to the sum of its whole seconds and fraction.
+    pub fn as_secs_f64(self) -> f64 {
+        (self.ns / NANOS).nearest::<f64>() + (self.ns % NANOS).nearest::<f64>() / 1000000000.0
+    }
+
+    /// `self + o`, or `None` outside the range.
+    pub fn checked_add(self, o: Duration) -> Option<Duration> {
+        checked_span(self.ns.checked_add(o.ns))
+    }
+
+    /// `self + o`, saturating at `Duration::MIN` and `Duration::MAX`.
+    pub fn saturating_add(self, o: Duration) -> Duration {
+        span(self.ns +| o.ns)
+    }
+
+    /// `self + o`, panicking outside the range, as Rust's `+` on `Duration`.
+    pub fn add(self, o: Duration) -> Duration with Panic {panic: raise} {
+        let Some(d) = self.checked_add(o) else { Panic.panic("Duration overflow") };
+        d
+    }
+
+    /// `self - o`, or `None` outside the range.
+    pub fn checked_sub(self, o: Duration) -> Option<Duration> {
+        checked_span(self.ns.checked_sub(o.ns))
+    }
+
+    /// `self - o`, saturating at `Duration::MIN` and `Duration::MAX`.
+    pub fn saturating_sub(self, o: Duration) -> Duration {
+        span(self.ns -| o.ns)
+    }
+
+    /// `self - o`, panicking outside the range, as Rust's `-` on `Duration`.
+    pub fn sub(self, o: Duration) -> Duration with Panic {panic: raise} {
+        let Some(d) = self.checked_sub(o) else { Panic.panic("Duration overflow") };
+        d
+    }
+
+    /// `self` times `k`, or `None` outside the range.
+    pub fn checked_mul(self, k: Int) -> Option<Duration> {
+        checked_span(self.ns.checked_mul(k))
+    }
+
+    /// `self` times `k`, saturating at `Duration::MIN` and `Duration::MAX`.
+    pub fn saturating_mul(self, k: Int) -> Duration {
+        span(self.ns *| k)
+    }
+
+    /// `self` times `k`, panicking outside the range, as Rust's `*` on `Duration`.
+    pub fn mul(self, k: Int) -> Duration with Panic {panic: raise} {
+        let Some(d) = self.checked_mul(k) else { Panic.panic("Duration overflow") };
+        d
+    }
+
+    /// `self` divided by `k`, truncated toward zero: never out of range, since the range is
+    /// symmetric. `k` must be proved nonzero; [`Duration::checked_div`] tests it.
+    pub fn div(self, k: Int) -> Duration requires k != 0 {
+        if k == -1 { Duration { ns: 0 -% self.ns } } else { Duration { ns: self.ns / k } }
+    }
+
+    /// `self` divided by `k`, truncated toward zero, or `None` when `k` is 0.
+    pub fn checked_div(self, k: Int) -> Option<Duration> {
+        if k == 0 { None } else { Some(self.div(k)) }
+    }
+
+    /// How many times `o` fits in `self`, as a float (Rust's `div_duration_f64`): IEEE 754
+    /// division of the two lengths, so `ZERO` gives an infinity or NaN.
+    pub fn div_duration(self, o: Duration) -> f64 {
+        self.ns.nearest::<f64>() / o.ns.nearest::<f64>()
+    }
+
+    /// `-self`: total, since `MIN` is `-MAX`.
+    pub fn neg(self) -> Duration {
+        Duration { ns: 0 -% self.ns }
+    }
+
+    /// Its length without its sign: total, since `MIN` is `-MAX`.
+    pub fn abs(self) -> Duration {
+        if self.ns < 0 { self.neg() } else { self }
+    }
+
+    /// Whether it is below zero.
+    pub fn is_negative(self) -> Bool {
+        self.ns < 0
+    }
+
+    /// Whether it is `Duration::ZERO`.
+    pub fn is_zero(self) -> Bool {
+        self.ns == 0
+    }
+
+    /// Reads the text `Display` writes, and Go's `time.ParseDuration` text: an optional sign,
+    /// then one or more decimal numbers each with a unit, `ns`, `us` (or `µs`, `μs`), `ms`, `s`,
+    /// `m` or `h` (`1h30m`, `-1.5s`, `90s`); `0` alone is zero. A number has digits before any
+    /// `.` and at least one after it. `Err(Malformed(i))` names the first byte the grammar does
+    /// not allow (the length when the text ends early); `Err(OutOfRange(i))` the number starting
+    /// at `i` when the sum leaves the range or the number is no whole count of nanoseconds
+    /// (`1.5ns`). O(n), no allocation.
+    pub fn parse(b: &[u8]) -> Result<Duration, ParseError> {
+        let n = b.len();
+        let i: usize = 0;
+        let neg = false;
+        if 0 < n && (b[0] == b'-' || b[0] == b'+') {
+            neg = b[0] == b'-';
+            i = 1
+        };
+        if i < n && b[i] == b'0' && i + 1 == n { return Ok(Duration::ZERO) };
+        if n <= i { return Err(Malformed(n)) };
+        let total: Int = 0;
+        while i < n {
+            let start = i;
+            let whole: Int = 0;
+            while i < n && is_ascii_digit(b[i]) {
+                let c = Int::from(b[i] -% b'0');
+                let w = whole.checked_mul(10).and_then(|w| w.checked_add(c));
+                let Some(w) = w else { return Err(OutOfRange(start)) };
+                whole = w;
+                i += 1
+            };
+            if i == start { return Err(Malformed(i)) };
+            // The fraction's digits, `fs..fe` once its trailing zeros are dropped.
+            let fs = i;
+            let fe = i;
+            if i < n && b[i] == b'.' {
+                i += 1;
+                fs = i;
+                while i < n && is_ascii_digit(b[i]) { i += 1 };
+                if i == fs { return Err(Malformed(i)) };
+                fe = i;
+                while fs < fe && b[fe - 1] == b'0' { fe -= 1 }
+            };
+            let Some((a, e, w)) = unit(b, i) else { return Err(Malformed(i)) };
+            i +%= w;
+            let k = fe -% fs;
+            // The fraction is `f / 10^k` units of `a * 10^e` ns: whole when `10^(k - e)`
+            // divides `f * a`, which needs `k <= e + 2` (`a` is 1, 6 or 36, and `f` ends in
+            // no 0), so `f < 10^13` and nothing below overflows.
+            if e +% 2 < k { return Err(OutOfRange(start)) };
+            let f: Int = 0;
+            for j in fs..fe { if j < n { f = f *% 10 +% Int::from(b[j] -% b'0') } };
+            let part = if k <= e {
+                f *% a *% POW10[clamp_pow(e -% k)]
+            } else {
+                let p = POW10[clamp_pow(k -% e)];
+                let v = f *% a;
+                if p < 1 || v % p != 0 { return Err(OutOfRange(start)) };
+                v / p
+            };
+            let Some(scaled) = whole.checked_mul(a *% POW10[clamp_pow(e)]) else {
+                return Err(OutOfRange(start))
+            };
+            let Some(t) = total.checked_add(scaled) else { return Err(OutOfRange(start)) };
+            let Some(t) = t.checked_add(part) else { return Err(OutOfRange(start)) };
+            total = t
+        };
+        Ok(Duration { ns: if neg { 0 -% total } else { total } })
+    }
+
+    /// Its `Display` text appended to `out`, in `out`'s region: at most one allocation.
+    pub fn append_to<r>(self, out: &mut Buf<u8> in r) with Alloc in r {
+        let t = Text::new();
+        t.duration(self.ns);
+        t.append(out)
+    }
+
+    /// It shown as Rust's `{:.digits?}` writes a `Duration`: its `Debug` unit with exactly
+    /// `digits` decimals, rounded half to even (`1.0005s` at 3 is `1.000s`, `1.0015s` is
+    /// `1.002s`), zeros past the ninth. `Debug` and `Display` both write it:
+    /// `println(&d.debug_rounded(3))`. An `f"…"` hole takes no precision with `?`.
+    pub fn debug_rounded(self, digits: usize) -> DebugRounded {
+        DebugRounded { ns: self.ns, digits }
+    }
+}
+
+/// A [`Duration`] with the number of decimals its text shows, made by
+/// [`Duration::debug_rounded`].
+pub struct DebugRounded: copy forget {
+    ns: Int,
+    digits: usize,
+}
+
+impl Debug for DebugRounded {
+    fn debug(&self) with Fmt {
+        put_debug_span(self.ns, Some(self.digits))
+    }
+}
+
+impl Display for DebugRounded {
+    fn fmt(&self) with Fmt {
+        put_debug_span(self.ns, Some(self.digits))
+    }
+}
+
+// `ns` nanoseconds as Rust's `Debug` of a `Duration` writes them (core::time `fmt_decimal`):
+// whole seconds with a fraction from one second up, else milliseconds, microseconds (`µs`) or
+// nanoseconds; every nonzero decimal with no `precision`, else exactly `precision` decimals
+// rounded half to even and zeros past the ninth. A negative span is `-` and its magnitude.
+fn put_debug_span(ns: Int, precision: Option<usize>) with Fmt {
+    let t = Text::new();
+    if ns < 0 { t.byte(b'-') };
+    let u = if ns < 0 { (0 -% ns).wrap::<u64>() } else { ns.wrap::<u64>() };
+    let (whole, frac, div, unit) = if u >= 1000000000 {
+        (u / 1000000000, u % 1000000000, 100000000u64, "s")
+    } else if u >= 1000000 {
+        (u / 1000000, u % 1000000, 100000u64, "ms")
+    } else if u >= 1000 {
+        (u / 1000, u % 1000, 100u64, "\u{B5}s")
+    } else {
+        (u, 0u64, 1u64, "ns")
+    };
+    let want = match precision {
+        Some(p) => p,
+        None => 9,
+    };
+    let d = [b'0'; 9];
+    let pos = 0usize;
+    while frac > 0 && pos < want && pos < 9 && div > 0 {
+        d[pos] = b'0' +% (frac / div).wrap::<u8>();
+        frac %= div;
+        div /= 10;
+        pos += 1
+    };
+    // What is left is `frac / div` of the last decimal: from a half up it rounds the decimals
+    // up, but a tie only when the last decimal written (the units when none is) is odd.
+    if frac > 0 && frac >= div *% 5 {
+        let last = if 0 < pos && pos <= 9 { u64::from(d[pos - 1] -% b'0') } else { whole };
+        if frac != div *% 5 || last % 2 == 1 {
+            let k = pos;
+            let carry = true;
+            while carry && 0 < k && k <= 9 {
+                k -= 1;
+                if d[k] < b'9' {
+                    d[k] +%= 1;
+                    carry = false
+                } else {
+                    d[k] = b'0'
+                }
+            };
+            // `whole` is at most about 9.2e9 (seconds of `Int::MAX` ns), so this cannot wrap.
+            if carry { whole +%= 1 }
+        }
+    };
+    t.uint(whole, 1);
+    let end = match precision {
+        Some(p) => if p < 9 { p } else { 9 },
+        None => pos,
+    };
+    if 0 < end && end <= 9 {
+        t.byte(b'.');
+        t.bytes(&d[..end])
+    };
+    t.put();
+    let width = match precision {
+        Some(p) => p,
+        None => pos,
+    };
+    for _ in end..width { put_str("0") };
+    put_str(unit)
+}
+
+// An index into `POW10`, clamped to it.
+fn clamp_pow(i: usize) -> usize ensures result < 14 {
+    if i < 14 { i } else { 13 }
+}
+
+// The unit at `b[i..]`: its multiplier `a` and power of ten `e` (`a * 10^e` nanoseconds) and its
+// length in bytes.
+fn unit(b: &[u8], i: usize) -> Option<(Int, usize, usize)> {
+    if b.len() <= i { return None };
+    let u = &b[i..];
+    if starts_with(u, b"ns") { return Some((1, 0, 2)) };
+    if starts_with(u, b"us") { return Some((1, 3, 2)) };
+    if starts_with(u, b"\xC2\xB5s") || starts_with(u, b"\xCE\xBCs") { return Some((1, 3, 3)) };
+    if starts_with(u, b"ms") { return Some((1, 6, 2)) };
+    if starts_with(u, b"s") { return Some((1, 9, 1)) };
+    if starts_with(u, b"m") { return Some((6, 10, 1)) };
+    if starts_with(u, b"h") { return Some((36, 11, 1)) };
+    None
+}
+
+impl Display for Duration {
+    fn fmt(&self) with Fmt {
+        let t = Text::new();
+        t.duration(self.ns);
+        t.put()
+    }
+}
+
+// Rust's `{:?}` of a `Duration`: `1.5s`, `120s`, `1.000000001s`, `250ms`, `1.5µs`, `17ns`.
+// Rust's span has no sign: a negative one is `-` and its magnitude's text.
+impl Debug for Duration {
+    fn debug(&self) with Fmt {
+        put_debug_span(self.ns, None)
+    }
+}
+
+/// A point of a [`Clock`]: nanoseconds since the clock's origin, which each handler chooses, so
+/// an instant means something only against the clock that made it. The type cannot say which
+/// clock that is (a capability is no type); one executor's clock serves every task under it.
+/// Opaque, `copy`, ordered; made by [`Instant::now`].
+pub struct Instant: copy forget {
+    ns: Int,
+}
+
+impl Eq for Instant = DeriveEq;
+
+impl Ord for Instant = DeriveOrd;
+
+impl Hash for Instant = DeriveHash;
+
+impl Instant {
+    /// The clock's current point.
+    pub fn now() -> Instant with Clock {
+        Instant { ns: Clock.now() }
+    }
+
+    /// The span from `self` to the clock's current point.
+    pub fn elapsed(self) -> Duration with Clock {
+        Instant::now().duration_since(self)
+    }
+
+    /// The span from `earlier` to `self`: negative when `earlier` is later, saturating at
+    /// `Duration::MIN` and `Duration::MAX` (only for points more than 292 years apart).
+    pub fn duration_since(self, earlier: Instant) -> Duration {
+        span(self.ns -| earlier.ns)
+    }
+
+    /// The span from `earlier` to `self`, or `None` when it is outside [`Duration`]'s range.
+    pub fn checked_duration_since(self, earlier: Instant) -> Option<Duration> {
+        checked_span(self.ns.checked_sub(earlier.ns))
+    }
+
+    /// The point `d` after `self`, or `None` past the clock's range.
+    pub fn checked_add(self, d: Duration) -> Option<Instant> {
+        let n = self.ns.checked_add(d.ns)?;
+        Some(Instant { ns: n })
+    }
+
+    /// The point `d` after `self`, saturating at the clock's range.
+    pub fn saturating_add(self, d: Duration) -> Instant {
+        Instant { ns: self.ns +| d.ns }
+    }
+
+    /// The point `d` before `self`, or `None` past the clock's range.
+    pub fn checked_sub(self, d: Duration) -> Option<Instant> {
+        let n = self.ns.checked_sub(d.ns)?;
+        Some(Instant { ns: n })
+    }
+
+    /// The point `d` before `self`, saturating at the clock's range.
+    pub fn saturating_sub(self, d: Duration) -> Instant {
+        Instant { ns: self.ns -| d.ns }
+    }
+}
+
+// `Instant(1.5s)`: the span since the clock's origin.
+impl Debug for Instant {
+    fn debug(&self) with Fmt {
+        put_str("Instant(");
+        span(self.ns).fmt();
+        put_str(")")
+    }
+}
+
+/// Waits `d` (not at all when `d` is not positive): `Clock.sleep` in nanoseconds. Under an
+/// executor, a task's `sleep` parks that task alone and its other tasks run meanwhile:
+///
+/// ```weir
+/// use std::task::{Pool};
+/// use std::time::{Duration, sleep};
+///
+/// fn main() with Alloc, Reactor, Sys, Threads {
+///     with Pool(slots(), 1, atomic(false)) {
+///         spawn(|| {
+///             sleep(Duration::from_millis(5));
+///             event("slept")
+///         })
+///     }
+/// }
+///
+/// //> outcome: value ()
+/// //> trace: slept
+/// ```
+pub fn sleep(d: Duration) with Clock {
+    Clock.sleep(d.ns)
+}
+
+/// Waits until the clock reaches `t` (not at all when it has).
+pub fn sleep_until(t: Instant) with Clock {
+    Clock.sleep(t.ns -| Clock.now())
+}
+
+/// Why a text is no time: each payload is an index of the input.
+pub enum ParseError: copy forget {
+    /// The byte at this index is not what the format allows there; the input's length when the
+    /// text ends early.
+    Malformed(usize),
+    /// The field at this index is well formed but out of range: a month 13, a 30 February, an
+    /// hour 24, a weekday the date does not fall on, a value past the type's range.
+    OutOfRange(usize),
+}
+
+impl Eq for ParseError = DeriveEq;
+
+impl Debug for ParseError = DeriveDebug;
+
+impl Display for ParseError {
+    fn fmt(&self) with Fmt {
+        let at = match *self {
+            Malformed(i) => {
+                put_str("malformed time text at byte ");
+                i
+            },
+            OutOfRange(i) => {
+                put_str("time field out of range at byte ");
+                i
+            },
+        };
+        at.fmt()
+    }
+}
+
+// The text of one value, built in place: every type's longest text fits, and a byte past the
+// end is dropped rather than tested for at each call.
+struct Text: copy forget {
+    b: [u8; 48],
+    n: usize,
+}
+
+impl Text {
+    fn new() -> Text {
+        Text { b: [0u8; 48], n: 0 }
+    }
+
+    fn byte(&mut self, c: u8) {
+        let n = self.n;
+        if n < 48 {
+            self.b[n] = c;
+            self.n = n + 1
+        }
+    }
+
+    fn bytes(&mut self, s: &[u8]) {
+        for i in 0..s.len() { self.byte(s[i]) }
+    }
+
+    // `v` in decimal, zero-padded to `width` digits.
+    fn uint(&mut self, v: u64, width: usize) {
+        let d = [0u8; 21];
+        let k = decimal_tail(&mut d, false, v);
+        let len = 21 - k;
+        while len < width {
+            self.byte(b'0');
+            width -= 1
+        };
+        self.bytes(&d[k..])
+    }
+
+    // `v / unit` with its fraction, trailing zeros dropped (`unit` is `10^places`).
+    fn fraction(&mut self, v: u64, unit: u64, places: usize) requires unit != 0 {
+        self.uint(v / unit, 1);
+        let f = v % unit;
+        if f == 0 { return };
+        let p = places;
+        while f % 10 == 0 && 0 < p {
+            f /= 10;
+            p -= 1
+        };
+        self.byte(b'.');
+        self.uint(f, p)
+    }
+
+    // Nanoseconds `ns` as `Duration`'s `Display` writes them.
+    fn duration(&mut self, ns: Int) {
+        if ns == 0 { return self.bytes(b"0s") };
+        if ns < 0 { self.byte(b'-') };
+        let u = if ns < 0 { (0 -% ns).wrap::<u64>() } else { ns.wrap::<u64>() };
+        if u < 1000 {
+            self.uint(u, 1);
+            self.bytes(b"ns")
+        } else if u < 1000000 {
+            self.fraction(u, 1000, 3);
+            self.bytes(b"\xC2\xB5s")
+        } else if u < 1000000000 {
+            self.fraction(u, 1000000, 6);
+            self.bytes(b"ms")
+        } else {
+            let s = u / 1000000000;
+            let h = s / 3600;
+            let m = s / 60 % 60;
+            if 0 < h {
+                self.uint(h, 1);
+                self.byte(b'h')
+            };
+            if 0 < m {
+                self.uint(m, 1);
+                self.byte(b'm')
+            };
+            let rest = u % 60000000000;
+            if rest != 0 {
+                self.fraction(rest, 1000000000, 9);
+                self.byte(b's')
+            }
+        }
+    }
+
+    fn view(&self) -> &[u8] {
+        let n = self.n;
+        if n <= 48 { &self.b[..n] } else { &self.b[..] }
+    }
+
+    fn put(&self) with Fmt {
+        Fmt.put(Utf8View::prefix(self.view()))
+    }
+
+    fn append<r>(&self, out: &mut Buf<u8> in r) with Alloc in r {
+        out.extend_from_bytes(self.view())
+    }
+}

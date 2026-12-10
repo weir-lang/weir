@@ -1,0 +1,76 @@
+// surface-only A-surface-home-variant-elaborated ✅ a variant literal keeps the home its position expects through what elaboration adds (decision 10780, core.md R-Home clause 10): a `match` under a `let` annotation, whose arms reach Core W inside `on_abort`; a tail bound to a temporary before its block's drops; an argument bound before a later one that may abort; an argument after a receiver that fixed the region; an assignment; and in `impl<r> Val in r`
+//~ OUTCOME value 150
+use std::buf::Buf;
+enum Val {
+    Null,
+    Num(Int),
+    Text(Buf<u8>),
+}
+enum Kind: copy {
+    N,
+    I(Int),
+    T,
+}
+struct Table {
+    vals: Buf<Val>,
+}
+impl<r> Table in r {
+    fn put(&mut self, v: Val in r) with Alloc in r {
+        self.vals.push(v)
+    }
+}
+impl<r> Val in r {
+    fn cleared(&self) -> Val in r {
+        Self::Null
+    }
+    fn twice(&self) -> Self {
+        let v: Self = match self {
+            Val::Num(n) => Val::Num(*n *% 2),
+            _ => Val::Null,
+        };
+        v
+    }
+    fn reset(&mut self) with Free in r {
+        let old = replace(self, Val::Null);
+    }
+    fn score(&self) -> Int {
+        match self {
+            Val::Null => 1,
+            Val::Num(n) => *n,
+            Val::Text(_) => 100,
+        }
+    }
+}
+fn conv<r>(k: Kind, t: Buf<u8> in r) -> Val in r with Alloc in r {
+    let v: Val in r = match k {
+        Kind::N => Val::Null,
+        Kind::I(i) => match i {
+            0 => Val::Null,
+            _ => Val::Num(i),
+        },
+        Kind::T => Val::Text(t),
+    };
+    v
+}
+fn three<r>(a: Val in r, b: Val in r, c: Val in r) -> Int with Free in r {
+    a.score() +% b.score() +% c.score()
+}
+fn hoisted<r>(x: Val in r) -> Int with Alloc in r {
+    three(x, Val::Num(10), Val::Text(Buf::new()))
+}
+fn main() -> Int with Alloc {
+    let t = Table { vals: Buf::new() };
+    t.put(Val::Num(3));
+    t.put(Val::Null);
+    let a = conv(Kind::N, Buf::new());
+    let b = conv(Kind::I(5), Buf::new());
+    let c = conv(Kind::T, Buf::new());
+    let d = b.twice();
+    let e = c.cleared();
+    let x: Val = Val::Num(1);
+    x = Val::Num(20);
+    c.reset();
+    let h = hoisted(x);
+    a.score() +% b.score() +% c.score() +% d.score() +% e.score() +% h +% t.vals.len().wrap::<Int>()
+}
+//~ WARNING S-UnusedVar @34

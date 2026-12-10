@@ -1,0 +1,92 @@
+// `store.weir` on a simulated disk whose every draw is a choice point: `weir run` takes the first
+// answer of each (no crash, the store holds all three puts), and `weir explore --stop-on-failure`
+// searches the crash points and what each crash leaves until a boot finds the store broken, then
+// prints the choices that replay it with `weir run --coins`.
+use std::fs::{Dir, Fs, Writer};
+use std::memfs::{MemTree, root};
+use std::sim::{disk_world, Disk, Draws};
+use store::{Store, CORRUPT, open_log, recover, put, get, len};
+
+// The workload: three puts, key 1, then 2, then 1 again, of the values 10, 20, 30.
+const PUTS: usize = 3;
+
+fn key(i: usize) -> u8 {
+    (i % 2).wrap::<u8>() +% 1
+}
+
+fn value(i: usize) -> u8 {
+    (i +% 1).wrap::<u8>() *% 10
+}
+
+// Whether `s` holds what the workload's first `len(s)` puts leave, and no more.
+fn holds_prefix(s: &Store) -> Bool {
+    let want = [0u8; 16];
+    for i in 0..len(s) {
+        want.set(key(i).wrap::<usize>(), value(i));
+    };
+    let same = len(s) <= PUTS;
+    for k in 0..want.len() { if want[k] != get(s, k.wrap::<u8>()) { same = false } };
+    same
+}
+
+// One boot with the store recovered: checks it against what was acknowledged, then makes the
+// puts still to do, acknowledging each once `put` returns. -2 when the store lost an
+// acknowledged put or holds one never made, -1 when the disk failed a put (no bug: the program
+// stops there), else how many puts it holds.
+fn work(s: &mut Store, log: &Writer, dir: &Dir, acked: &Atomic<Int>) -> Int with Fs {
+    if len(s).wrap::<Int>() < acked.load(SeqCst) || !holds_prefix(s) {
+        -2
+    } else {
+        let failed = false;
+        let i = len(s);
+        while !failed && i < PUTS {
+            match put(s, log, dir, key(i), value(i)) {
+                Ok(_) => {
+                    i +%= 1;
+                    acked.store(i.wrap::<Int>(), SeqCst)
+                },
+                Err(_) => failed = true,
+            }
+        };
+        if failed { -1 } else { len(s).wrap::<Int>() }
+    }
+}
+
+// One boot of the machine, the program from its start, on the directory `dir`: opens the log,
+// recovers the store and works. -3 when recovery finds the store corrupt, -1 when the disk failed
+// it.
+pub fn boot(dir: &Dir, acked: &Atomic<Int>) -> Int with Fs, Alloc portable {
+    event("boot");
+    let Ok(log) = open_log(dir) else { return -1 };
+    let r = match recover(dir) {
+        Ok(s) => work(&mut s, &log, dir, acked),
+        Err(e) if e.errno() == Some(CORRUPT) => -3,
+        Err(_) => -1,
+    };
+    // The close's answer is not looked at: each put that answered `Ok` synced the log.
+    let _ = log.close();
+    r
+}
+
+// A boot on the simulated disk, in its root.
+pub fn session(acked: &Atomic<Int>) -> Int with MemTree, Alloc portable {
+    match root() {
+        Ok(d) => boot(&d, acked),
+        Err(_) => -1,
+    }
+}
+
+// Every history of the disk with at most two rare arms: a crash after any op that changed the
+// disk, what it left of each unsynced file, a failed, full or short read or write, a failed sync.
+fn main() -> Int with Alloc, Loopback, Panic {
+    let acked = atomic(0);
+    let n = disk_world(Draws::Search(2), Disk { fail: 1, short: 1, full: 1, crash: 1 }, || {
+        session(&acked)
+    });
+    if n == -2 { Panic.panic("the store lost a put it acknowledged, or holds one never made") };
+    if n == -3 { Panic.panic("the store is corrupt: its index commits a record its log lost") };
+    n
+}
+
+//> outcome: value 3
+//> trace: boot

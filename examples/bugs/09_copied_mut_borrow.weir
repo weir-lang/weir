@@ -1,0 +1,28 @@
+// Bug 9: a generic helper copies its argument into two threads; at `&mut Int` both copies write
+// one counter. (counterexamples.org, "Polymorphic references".)
+// Rejected by R-TypeBound: `T: copy` does not admit a type that reaches an `&mut`.
+// Unchecked (`weir run --unchecked`), the run-time monitor reports:
+// violation[data-race]: read of `hits` on thread 4 races with a write on thread 1
+use std::task::{Pool, Scope, Tasks};
+
+fn twice<T: copy + portable>(x: T, f: fn(T) portable) with Tasks {
+    with Scope(open()) {
+        fork(|| f(x));
+        f(x)
+    }
+}
+
+fn main() -> Int with Panic, Alloc, Reactor, Sys, Threads {
+    let hits = 0;
+    let m = &mut hits;
+    with Pool(slots(), 2, atomic(false)) { spawn(|| twice(m, |h| { *h += 1 })) };
+    hits
+}
+
+// `weir check examples/bugs/09_copied_mut_borrow.weir` prints:
+//> error[R-TypeBound]: `&mut Int` reaches an `&mut`, which `T: copy` of `twice` does not admit
+//>   --> examples/bugs/09_copied_mut_borrow.weir:18:53
+//>    |
+//> 18 |     with Pool(slots(), 2, atomic(false)) { spawn(|| twice(m, |h| { *h += 1 })) };
+//>    |                                                     ^^^^^^^^^^^^^^^^^^^^^^^^^
+//>    = its copies would be writers of the same storage

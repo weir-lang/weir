@@ -1,0 +1,82 @@
+// surface-only A-group-user-executor ✅ a program's own executor and fork-join scope over its own effects: an op parameter written `held(g) fn()`, the group built-ins typed in the surface (`slot_group` answers `Group`, `slot_group_join` and `slot_group_cancel`'s operand a `&Group`, `slot_group_close`'s a `Group`), beside an op taking a plain `fn` parameter and a variant named `Group`, which reserves nothing in a type position (value 112)
+//~ OUTCOME value 112
+//~ EVERY value 112
+effect Ex {
+    fn open() -> Group;
+    fn spawn_in(g: &Group, f: held(g) fn());
+    linear fn join(g: &Group);
+    fn close(g: Group);
+    fn apply(f: fn(Int) -> Int) -> Int;
+}
+
+effect Fk {
+    fn fork(f: held fn());
+}
+
+enum Shape {
+    Group(Int),
+    Leaf,
+}
+
+handler Exec(s: Slots<Unit, once>): shared cross for Ex {
+    fn open() {
+        slot_group(self.s)
+    }
+    fn spawn_in(g: &Group, f: fn()) {
+        slot_push_ready(self.s, task_in(g, f))
+    }
+    linear fn join(g: &Group) cont k {
+        slot_group_join(self.s, g, k)
+    }
+    fn close(g: Group) {
+        slot_group_close(self.s, g)
+    }
+    fn apply(f: fn(Int) -> Int) {
+        f(1)
+    }
+    finally {
+        loop {
+            if slot_next(self.s) {
+                let k = slot_take(self.s);
+                resume k(());
+                slot_done(self.s)
+            } else {
+                break
+            }
+        };
+        slot_drop(self.s)
+    }
+}
+
+handler Sc(g: Group): shared cross for Fk with t: Ex portable migrates cross {
+    fn fork(f: fn()) {
+        t.spawn_in(&self.g, f)
+    }
+    finally {
+        t.join(&self.g);
+        t.close(self.g)
+    }
+}
+
+fn size(s: Shape) -> Int {
+    match s {
+        Shape::Group(n) => n,
+        Shape::Leaf => 0,
+    }
+}
+
+fn main() -> Int with Alloc {
+    let a = 0;
+    let b = 0;
+    let n = 0;
+    with Exec(slots()) {
+        let ra = &mut a;
+        let rb = &mut b;
+        with Sc(open()) {
+            fork(|| { *ra = 10 });
+            fork(|| { *rb = 100 })
+        };
+        n = apply(|x: Int| x +% 1)
+    };
+    a +% b +% n -% size(Shape::Group(0))
+}

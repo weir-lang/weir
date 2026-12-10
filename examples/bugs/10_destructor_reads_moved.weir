@@ -1,0 +1,31 @@
+// Bug 10: a destructor closes a field, then reads it through an earlier borrow.
+// (counterexamples.org, "Objects under construction", run backwards.)
+// Rejected by R-Escape: `c` borrows `self.conn`, which the destructor has destroyed.
+// Unchecked (`weir run --unchecked`), the run-time monitor reports:
+// violation[object-liveness]: a moved-out place is read
+struct Conn: destruct {
+    fd: Int,
+} drop {
+    event("close")
+}
+
+struct Client: destruct {
+    conn: Conn,
+    id: Int,
+} drop {
+    let c = &self.conn;
+    let closing = self.conn;
+    destroy closing;
+    let _fd = c.fd;
+}
+
+fn main() {
+    let _c = Client { conn: Conn { fd: 3 }, id: 1 };
+}
+
+// `weir check examples/bugs/10_destructor_reads_moved.weir` prints:
+//> error[R-Escape]: `c` depends on `self.conn`, which has been moved or destroyed
+//>   --> examples/bugs/10_destructor_reads_moved.weir:19:15
+//>    |
+//> 19 |     let _fd = c.fd;
+//>    |               ^

@@ -1,0 +1,55 @@
+//! Allocators over storage the program owns: [`FixedBuffer`] serves `Alloc` from a byte buffer
+//! (no heap, usable in `realtime` code), and [`bump_alloc`] is the step to build your own bump
+//! allocator handler.
+
+// Allocators over storage a program owns (design §4.2, decisions 653 and 668). `FixedBuffer`
+// makes blocks of its buffer's bytes, which is `unsafe` code, so this module is listed in std's
+// manifest (`unsafe alloc`, decision 2320); the obligation is systems.md §3.8's **block**.
+
+// One step of a bump allocator over the storage at `base` (an allocator clause's `alloc` over
+// storage of its own, `bytes_storage`): the first `l.align`-aligned block of `l.size` bytes at or
+// after offset `*used`, which moves past it. The caller keeps it inside the storage and makes it a
+// block with `mem_from_ptr(p, l.size)`; a block past the end is out of range, which the `raw`
+// monitor reports there.
+/// One step of a bump allocator over the storage at `base`: the first block of `l.size` bytes
+/// aligned to `l.align` at or after offset `*used`, which it advances past the block.
+///
+/// It does not check the end of the storage: the caller keeps the block inside it (a block past
+/// the end is reported out of range by the `raw` monitor) and turns it into a `Mem` with
+/// `mem_from_ptr(p, l.size)`.
+pub fn bump_alloc<r>(base: Ptr<u8> in r, used: &mut usize, l: &Layout) -> Ptr<u8> in r {
+    let at = *used +| ptr_align_offset(ptr_offset(base, *used), l.align);
+    *used = at +| l.size;
+    ptr_offset(base, at)
+}
+
+// A fixed-buffer allocator (Zig's `FixedBufferAllocator`): it bumps through `buf`, aborts the
+// process when the buffer is exhausted (the root heap's out-of-memory default), and frees and
+// resizes nothing. Its region is its own; its clause row is `{Process}`, inside `realtime`.
+/// An `Alloc` handler that bumps through `buf`: `with FixedBuffer(&mut bytes, 0) { … }` serves
+/// every allocation in the block from `bytes`.
+///
+/// Allocation aborts the process (`with Process`) when the buffer is exhausted; `free` and
+/// `resize` do nothing, so memory is reclaimed only when the buffer is. No heap is touched, so
+/// it fits `realtime` code.
+pub handler FixedBuffer(mut buf: &mut [u8], mut used: usize) for Alloc with Process {
+    tail fn alloc(l: Layout) {
+        let base = unsafe { bytes_storage(&mut *self.buf) };
+        let at = self.used +| ptr_align_offset(ptr_offset(base, self.used), l.align);
+        let len = (*self.buf).len();
+        if at <= len {
+            if l.size <= len -% at {
+                self.used = at +% l.size;
+                unsafe { mem_from_ptr(ptr_offset(base, at), l.size) }
+            } else {
+                Process.abort()
+            }
+        } else {
+            Process.abort()
+        }
+    }
+    tail fn free(m: Mem) {
+        discard m
+    }
+    tail fn resize(_m: &mut Mem, _l: Layout) {}
+}

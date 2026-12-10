@@ -1,0 +1,151 @@
+// A replication bug only a crash finds (systems.md §21.12) [from FoundationDB's simulated reboots].
+// The primary applies each increment to its counter, remembers its id, forwards it to the backup
+// until the backup acknowledges it, and only then acknowledges the client. A repeat of the last id
+// was applied already, so the primary acknowledges it at once: right only if the forward happened
+// too. No network fault breaks that, since the forward is retried until it lands; a crash between
+// the apply and the forward does, and on restart the client's retry is acknowledged unforwarded.
+// The counters are `portable` state of the test, lent to the server tasks (decision 4313) as a
+// disk outlives a process, and the test reads them once the world has ended.
+use std::net::{Addr, Net, Socket, listen, accept, connect, send_all, recv_exact, close};
+use std::test::{assert_eq};
+use std::rand::{Draw};
+use std::sim::{net_world, node, crash_point, Crash, Network, Draws};
+
+const PRIMARY: u16 = 7300;
+const BACKUP: u16 = 7301;
+
+// Sends `req` to `port` on a new connection: whether it was acknowledged.
+fn call(port: u16, req: &[u8]) -> Bool with Net {
+    let Ok(fd) = connect(Addr::loopback(port)) else { return false };
+    let s = Socket { fd: fd };
+    let r = [0u8; 1];
+    s.send_all(req).is_ok() && s.recv_exact(&mut r).is_ok() && r[0] == b'k'
+}
+
+// Acknowledges a request on `fd`.
+fn ack(fd: &Fd) with Net {
+    let _ = send_all(fd, b"k");
+}
+
+// The backup: applies each increment to `count` once, by its id, and acknowledges it.
+fn backup(count: &Atomic<Int>) with Net {
+    let Ok(l) = listen(Addr::loopback(BACKUP), 8) else { return };
+    let last = 0u8;
+    let serving = true;
+    {
+        while serving {
+            match accept(&l) {
+                Ok(c) => {
+                    let s = Socket { fd: c };
+                    let req = [0u8; 2];
+                    if recv_exact(&s.fd, &mut req).is_ok() {
+                        if req[0] != last {
+                            let _ = count.fetch_add(req[1].wrap::<Int>(), SeqCst);
+                            last = req[0]
+                        };
+                        ack(&s.fd)
+                    }
+                },
+                Err(Cancelled) => serving = false,
+                Err(_) => (),
+            }
+        }
+    } on_abort {
+        close(l);
+    };
+    close(l);
+}
+
+// The primary: `count` and `last` are its durable state, and `boots` counts its starts. A crash
+// point sits between applying an increment and forwarding it, where `crash` in a hundred crash it.
+fn primary(count: &Atomic<Int>, last: &Atomic<Int>, boots: &Atomic<Int>, crash: Int) with
+    Net,
+    Draw,
+    Crash,
+{
+    let _ = boots.fetch_add(1, SeqCst);
+    let Ok(l) = listen(Addr::loopback(PRIMARY), 8) else { return };
+    let serving = true;
+    {
+        while serving {
+            match accept(&l) {
+                Ok(c) => {
+                    let s = Socket { fd: c };
+                    let req = [0u8; 2];
+                    if recv_exact(&s.fd, &mut req).is_ok() {
+                        let id = req[0].wrap::<Int>();
+                        if last.load(SeqCst) != id {
+                            let _ = count.fetch_add(req[1].wrap::<Int>(), SeqCst);
+                            last.store(id, SeqCst);
+                            crash_point(crash);
+                            while !call(BACKUP, &req) { event("forward retry") }
+                        };
+                        ack(&s.fd)
+                    }
+                },
+                Err(Cancelled) => serving = false,
+                Err(_) => (),
+            }
+        }
+    } on_abort {
+        close(l);
+    };
+    close(l);
+}
+
+// Sends increment `amount` under id `id` to the primary until it is acknowledged, at most four
+// times, a tick apart.
+fn increment(id: u8, amount: u8) with Net {
+    let req = [id, amount];
+    let tries = 0;
+    let done = false;
+    while !done && tries < 4 {
+        sleep(1);
+        done = call(PRIMARY, &req);
+        tries +%= 1
+    };
+}
+
+// One session: the client sends increments 2 and 3, and the primary's and the backup's counters
+// must agree afterwards. Returns the primary's count.
+fn session(draws: Draws, crash: Int) -> Int with
+    Alloc {alloc: tail} portable,
+    Loopback portable,
+    Panic,
+{
+    let p = atomic(0);
+    let last = atomic(0);
+    let b = atomic(0);
+    let boots = atomic(0);
+    net_world(0, draws, Network { fail: 1, short: 0, latency: 0, cut: 0 }, || {
+        spawn(|| -> Unit { backup(&b) });
+        spawn(|| -> Unit {
+            let _ = node(|| primary(&p, &last, &boots, crash));
+        });
+        increment(1, 2);
+        increment(2, 3);
+        stop();
+    });
+    if boots.load(SeqCst) > 1 { event("primary restarted") };
+    assert_eq(b.load(SeqCst), p.load(SeqCst));
+    p.load(SeqCst)
+}
+
+// Without crashes every history with at most two network faults keeps the counters equal.
+#[test]
+fn network_faults_alone() with Alloc, Loopback, Panic {
+    let _ = session(Draws::Search(2), 0);
+}
+
+// With a crash point the search finds the lost forward with one rare arm.
+#[test]
+fn with_crashes() with Alloc, Loopback, Panic {
+    let _ = session(Draws::Search(1), 1);
+}
+
+fn main() -> Int with Alloc, Loopback, Panic {
+    session(Draws::Search(1), 1)
+}
+
+//> outcome: value 5
+//> trace:

@@ -1,0 +1,402 @@
+//! Comparison operators (surface.md §5, decision 4294): Core W's on numbers and `char`, through
+//! references; `==` and `!=` inline on `Bool`; on any other type `std::cmp`'s `Eq::eq` for `==`
+//! and `!=`, and a test of its `Ord::cmp` against `Order`'s variants for `<`, `<=`, `>`, `>=`.
+
+use super::BodyLowerer;
+use super::apply::LoweredRecv;
+use crate::surface::lower::ity::ITy;
+use crate::surface::{SRule, ast};
+use crate::syntax::{
+    BinOp, Expr, ExprKind, MatchArm, MatchMode, Mutability, Span, Stmt, VariantPat,
+};
+
+/// The Core W names of `std::cmp`'s traits and of its `Order`.
+const EQ: &str = "Eq__std__cmp";
+const ORD: &str = "Ord__std__cmp";
+const ORDER: &str = "Order__std__cmp";
+
+/// What two operands of one type compare as, `depth` the borrows above the compared type.
+enum Compared {
+    /// Core W's comparison of the operands read through `depth` borrows: numbers, and `char`s
+    /// by scalar value (R-Char).
+    Number(usize),
+    /// `Bool`, read through `depth` borrows.
+    Bool(usize),
+    /// `std::cmp`'s impl for `Self`, each operand passed as a `&Self`.
+    Trait { self_ty: ITy, depth: usize },
+    /// A type inference has not settled (or an error): Core W's comparison judges it.
+    Open,
+}
+
+/// How the surface writes comparison operator `op`.
+fn op_text(op: ast::BinOp) -> &'static str {
+    match op {
+        ast::BinOp::Lt => "<",
+        ast::BinOp::Gt => ">",
+        ast::BinOp::Le => "<=",
+        ast::BinOp::Ge => ">=",
+        ast::BinOp::Eq => "==",
+        _ => "!=",
+    }
+}
+
+impl BodyLowerer<'_> {
+    /// `l op r` (`core` the Core W operator, `negated` for `!=`) on operands of one type
+    /// `op_ty`, which `lower_arith_operands` lowered.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn lower_comparison(
+        &mut self,
+        op: ast::BinOp,
+        core: BinOp,
+        negated: bool,
+        [l, r]: [Expr; 2],
+        op_ty: &ITy,
+        span: Span,
+    ) -> (Expr, ITy) {
+        let r_ty = self.infer.resolve(self.ity(r.id));
+        let compared = self.compared(op_ty);
+        // Operands of two types: Core W reports a number against anything else, the surface a
+        // value it compares through `std::cmp`.
+        if let Compared::Trait { .. } = compared
+            && !self.infer.unify(op_ty, &r_ty)
+        {
+            let msg = format!(
+                "`{}` compares two values of one type: the left is `{}`, the right `{}`",
+                op_text(op),
+                self.infer.zonk_lossy(op_ty),
+                self.infer.zonk_lossy(&r_ty),
+            );
+            self.err(SRule::Type, span, msg);
+            return self.error_node(span);
+        }
+        // The temporaries the operands are bound to, in order.
+        let mut stmts = Vec::new();
+        let test = match compared {
+            Compared::Open => self.mk(
+                ExprKind::Binary(core, Box::new(l), Box::new(r)),
+                span,
+                ITy::Bool,
+            ),
+            Compared::Number(depth) => {
+                let [l, r] = self.read_operands([l, r], depth, &mut stmts);
+                self.mk(
+                    ExprKind::Binary(core, Box::new(l), Box::new(r)),
+                    span,
+                    ITy::Bool,
+                )
+            }
+            Compared::Bool(depth) if op == ast::BinOp::Eq || op == ast::BinOp::Ne => {
+                // `a == b` -> `{ let __bN = a; let __bM = b; if __bN { __bM } else { !__bM } }`
+                let [l, r] = self.read_operands([l, r], depth, &mut stmts);
+                let l = self.bind_temp(l, ITy::Bool, &mut stmts);
+                let r = self.bind_temp(r, ITy::Bool, &mut stmts);
+                let r2 = self.mk(r.kind.clone(), span, ITy::Bool);
+                let not_r = self.negate(r2, span);
+                let then_b = self.mk_block(Vec::new(), Some(Box::new(r)), span, span);
+                let else_b = self.mk_block(Vec::new(), Some(Box::new(not_r)), span, span);
+                self.mk(ExprKind::If(Box::new(l), then_b, else_b), span, ITy::Bool)
+            }
+            Compared::Bool(depth) => {
+                let ordered = self.std_compare(op, [l, r], ITy::Bool, depth, &mut stmts, span);
+                let Some(e) = ordered else {
+                    return self.error_node(span);
+                };
+                e
+            }
+            Compared::Trait { self_ty, depth } => {
+                let ordered = self.std_compare(op, [l, r], self_ty, depth, &mut stmts, span);
+                let Some(e) = ordered else {
+                    return self.error_node(span);
+                };
+                e
+            }
+        };
+        let test = if stmts.is_empty() {
+            test
+        } else {
+            let block = self.mk_block(stmts, Some(Box::new(test)), span, span);
+            self.mk(ExprKind::Block(block), span, ITy::Bool)
+        };
+        // `a != b` -> `if a == b { false } else { true }`
+        let out = if negated {
+            self.negate(test, span)
+        } else {
+            test
+        };
+        (out, ITy::Bool)
+    }
+
+    /// What operands of type `ty` compare as: through every borrow, but that a shared borrow of
+    /// an unsized view (`&[u8]`, `&Slice<T>`) is itself the type `std::cmp`'s impls are for
+    /// (decision 4033), and a `&mut` one compares as that shared borrow.
+    fn compared(&self, ty: &ITy) -> Compared {
+        let mut cur = self.infer.shallow_resolve(ty).clone();
+        let mut depth = 0;
+        loop {
+            if self.infer.is_literal(&cur) || self.is_float(&cur) {
+                return Compared::Number(depth);
+            }
+            match cur {
+                ITy::Borrow(_, inner, _) => {
+                    let inner = self.infer.shallow_resolve(&inner).clone();
+                    if matches!(inner, ITy::Bytes(None) | ITy::Slice(..)) {
+                        let self_ty = ITy::Borrow(Mutability::Shared, Box::new(inner), None);
+                        return Compared::Trait { self_ty, depth };
+                    }
+                    cur = inner;
+                    depth += 1;
+                }
+                ITy::Int | ITy::Fixed(_) | ITy::Char => return Compared::Number(depth),
+                ITy::Bool => return Compared::Bool(depth),
+                ITy::Var(_) | ITy::Error | ITy::Never => return Compared::Open,
+                self_ty => return Compared::Trait { self_ty, depth },
+            }
+        }
+    }
+
+    /// `*…*e`: `e` read through `n` borrows; `*&x` is `x`, and a borrow that is no place is
+    /// bound to a temporary of `stmts` first.
+    fn deref_n(&mut self, mut e: Expr, n: usize, stmts: &mut Vec<Stmt>) -> Expr {
+        for _ in 0..n {
+            if let ExprKind::Borrow(_, inner) = e.kind {
+                e = *inner;
+                continue;
+            }
+            let ty = self.infer.resolve(self.ity(e.id));
+            if !self.is_local_place(&e) {
+                e = self.bind_temp(e, ty.clone(), stmts);
+            }
+            let inner = self.deref_ty(&ty);
+            let at = e.span;
+            e = self.mk(ExprKind::Deref(Box::new(e), Vec::new()), at, inner);
+        }
+        e
+    }
+
+    /// Both operands read through `depth` borrows (`deref_n`), each that is neither a place nor
+    /// a borrow (whose `*&x` is `x`) bound to a temporary of `stmts` first, and the left one
+    /// too when the right one is, so they are evaluated in order.
+    fn read_operands(
+        &mut self,
+        [l, r]: [Expr; 2],
+        depth: usize,
+        stmts: &mut Vec<Stmt>,
+    ) -> [Expr; 2] {
+        if depth == 0 {
+            return [l, r];
+        }
+        let needs =
+            |s: &Self, e: &Expr| !s.is_local_place(e) && !matches!(e.kind, ExprKind::Borrow(..));
+        let r_bind = needs(self, &r);
+        let l_bind = needs(self, &l) || (r_bind && !self.is_local_place(&l));
+        let [l, r] = [(l, l_bind), (r, r_bind)].map(|(e, bind)| {
+            let e = if bind {
+                let ty = self.infer.resolve(self.ity(e.id));
+                self.bind_temp(e, ty, stmts)
+            } else {
+                e
+            };
+            self.deref_n(e, depth, stmts)
+        });
+        [l, r]
+    }
+
+    /// `__bN`, a temporary of `stmts` bound to `e` of type `ty`.
+    fn bind_temp(&mut self, e: Expr, ty: ITy, stmts: &mut Vec<Stmt>) -> Expr {
+        let span = e.span;
+        self.next_b += 1;
+        let name = format!("__b{}", self.next_b);
+        stmts.push(Stmt::Let {
+            name: name.clone(),
+            ty: None,
+            ty_span: Span::default(),
+            span,
+            init: e,
+        });
+        self.mk(ExprKind::Var(name), span, ty)
+    }
+
+    /// `l op r` through `std::cmp` at `Self = self_ty`, the operands `depth` borrows above it:
+    /// `Eq::eq(&l, &r)`, a place borrowed where it is and any other operand bound to a
+    /// temporary of `stmts` first, in order; `<` and the rest test `Ord::cmp` against `Order`'s
+    /// variants. `None` once `S-Type` is reported: `Self` has no impl.
+    #[allow(clippy::too_many_arguments)]
+    fn std_compare(
+        &mut self,
+        op: ast::BinOp,
+        [l, r]: [Expr; 2],
+        self_ty: ITy,
+        depth: usize,
+        stmts: &mut Vec<Stmt>,
+        span: Span,
+    ) -> Option<Expr> {
+        let eq = matches!(op, ast::BinOp::Eq | ast::BinOp::Ne);
+        let tr = if eq { EQ } else { ORD };
+        if !self.trait_resolves(tr, &self_ty, span) {
+            let msg = self.missing_impl(op, &self_ty, tr);
+            self.err(SRule::Type, span, msg);
+            return None;
+        }
+        // A later operand bound before the comparison binds an earlier one too, in order.
+        let r_bind = self.needs_temp(&r, depth);
+        let l_bind = self.needs_temp(&l, depth) || (r_bind && !self.is_local_place(&l));
+        let l = self.cmp_operand(l, &self_ty, depth, l_bind, stmts);
+        let r = self.cmp_operand(r, &self_ty, depth, r_bind, stmts);
+        let ref_ty = ITy::Borrow(Mutability::Shared, Box::new(self_ty.clone()), None);
+        let recv = LoweredRecv {
+            expr: l,
+            ty: ref_ty,
+            ref_depth: 1,
+            before: self.before(),
+            derefs_above: 0,
+        };
+        let recv_ast = ast::Expr {
+            kind: ast::ExprKind::Unit,
+            span,
+        };
+        let method = ast::Ident {
+            name: (if eq { "eq" } else { "cmp" }).to_string(),
+            span,
+        };
+        let arg = self.lowered_ast(r);
+        let ret = if eq {
+            ITy::Bool
+        } else {
+            ITy::Named(ORDER.to_string(), None, Vec::new())
+        };
+        let (call, _) = self.lower_trait_call(
+            &[tr.to_string()],
+            &self_ty,
+            Some((&recv_ast, recv)),
+            &method,
+            None,
+            &[arg],
+            span,
+            Some(&ret),
+        )?;
+        if eq {
+            return Some(call);
+        }
+        // `a < b` -> `match cmp(&a, &b) { Less => true, Equal | Greater => false }`
+        let holds: &[&str] = match op {
+            ast::BinOp::Lt => &["Less"],
+            ast::BinOp::Le => &["Less", "Equal"],
+            ast::BinOp::Gt => &["Greater"],
+            _ => &["Equal", "Greater"],
+        };
+        let (yes, no): (Vec<&str>, Vec<&str>) = ["Less", "Equal", "Greater"]
+            .into_iter()
+            .partition(|v| holds.contains(v));
+        let arms = [(yes, true), (no, false)].map(|(vs, b)| {
+            let pats = (vs.into_iter())
+                .map(|v| VariantPat {
+                    variant: (self.env.decls.variant_core(ORDER, v))
+                        .unwrap_or(v)
+                        .to_string(),
+                    variant_span: span,
+                    binders: Vec::new(),
+                    has_parens: false,
+                })
+                .collect();
+            let body = self.mk(ExprKind::Bool(b), span, ITy::Bool);
+            MatchArm { pats, body, span }
+        });
+        let kind = ExprKind::Match {
+            mode: MatchMode::Value,
+            scrutinee: Box::new(call),
+            arms: Vec::from(arms),
+        };
+        Some(self.mk(kind, span, ITy::Bool))
+    }
+
+    /// Whether operand `e`, `depth` borrows above the compared type, is bound to a temporary
+    /// before the comparison: a value that is no place and that the comparison borrows (`depth`
+    /// 0), dereferences (more than one borrow) or reborrows (a `&mut`). A `&T` value is passed
+    /// as it is, as a method's receiver is.
+    fn needs_temp(&self, e: &Expr, depth: usize) -> bool {
+        if self.is_local_place(e) {
+            return false;
+        }
+        let ty = self.infer.resolve(self.ity(e.id));
+        depth != 1 || matches!(ty, ITy::Borrow(Mutability::Mut, ..))
+    }
+
+    /// Operand `e`, `depth` borrows above `self_ty`, as the `&Self` an impl's method takes,
+    /// bound to a temporary of `stmts` first when `bind`: a place borrowed, a borrow read
+    /// through all but one of its layers, a `&mut` one reborrowed shared (a `&mut [u8]`
+    /// compared as the `&[u8]` it reborrows).
+    fn cmp_operand(
+        &mut self,
+        e: Expr,
+        self_ty: &ITy,
+        depth: usize,
+        bind: bool,
+        stmts: &mut Vec<Stmt>,
+    ) -> Expr {
+        let span = e.span;
+        let mut e = e;
+        if bind {
+            let ty = self.infer.resolve(self.ity(e.id));
+            e = self.bind_temp(e, ty, stmts);
+        }
+        e = self.deref_n(e, depth.saturating_sub(1), stmts);
+        let ty = self.infer.resolve(self.ity(e.id));
+        if let ITy::Borrow(Mutability::Mut, inner, _) = &ty
+            && (depth > 0 || matches!(self_ty, ITy::Borrow(..)))
+        {
+            let deref = self.mk(
+                ExprKind::Deref(Box::new(e), Vec::new()),
+                span,
+                (**inner).clone(),
+            );
+            let shared = ITy::Borrow(Mutability::Shared, inner.clone(), None);
+            e = self.mk(
+                ExprKind::Borrow(Mutability::Shared, Box::new(deref)),
+                span,
+                shared,
+            );
+            if depth == 0 {
+                e = self.bind_temp(e, self_ty.clone(), stmts);
+            }
+        }
+        if depth > 0 {
+            return e;
+        }
+        let ref_ty = ITy::Borrow(Mutability::Shared, Box::new(self_ty.clone()), None);
+        self.mk(
+            ExprKind::Borrow(Mutability::Shared, Box::new(e)),
+            span,
+            ref_ty,
+        )
+    }
+
+    /// The `S-Type` message of `op` on `self_ty` when trait `tr` (`Eq` or `Ord`) has no impl
+    /// for it: what to write. Every surface program loads `std::cmp` (decision 4365).
+    fn missing_impl(&mut self, op: ast::BinOp, self_ty: &ITy, tr: &str) -> String {
+        let (tr_name, derive) = if tr == EQ {
+            ("Eq", "DeriveEq")
+        } else {
+            ("Ord", "DeriveOrd")
+        };
+        let shown = self.infer.zonk_lossy(self_ty);
+        let head = format!("`{}` on `{shown}` needs an `{tr_name}` impl", op_text(op));
+        let user_item = match self.infer.shallow_resolve(self_ty) {
+            ITy::Named(core, ..) => self.env.scope.declared_outside_std(core),
+            _ => false,
+        };
+        match self.infer.shallow_resolve(self_ty) {
+            ITy::Param(p) => format!("{head}: bound `{p}: {tr_name}`"),
+            ITy::Bytes(Some(_)) => format!(
+                "`{}` on `{shown}` compares byte views: write `&a[..] {0} &b[..]`",
+                op_text(op)
+            ),
+            ITy::Named(core, ..) if user_item => {
+                let name = self.env.scope.declared_name(core);
+                format!(
+                    "{head}: `impl {tr_name} for {name} = {derive};` in its module, with `use std::cmp::{{{tr_name}, {derive}}};`, or an impl of its own"
+                )
+            }
+            _ => format!("{head}, and `std::cmp` has none for it"),
+        }
+    }
+}

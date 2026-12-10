@@ -1,0 +1,62 @@
+// `DeriveDecode` of a struct owning a `String`, a `Buf<u8>` and a `Box<Int>`, and `Decode` for
+// `(String, Int)` and `Buf<String>` (decision 5210): each round-trips, and every truncation of
+// an encoding decodes as `Err`, what was decoded before the cut dropped with the decode's
+// `Alloc` (R-Canon clause 11).
+use std::buf::{Buf};
+use std::string::{String};
+use std::codec::{Encode, Decode, DeriveEncode, DeriveDecode, to_bytes, from_bytes};
+
+struct Rec {
+    name: String,
+    bytes: Buf<u8>,
+    boxed: Box<Int>,
+    n: Int,
+}
+
+impl Encode for Rec = DeriveEncode;
+
+impl Decode for Rec = DeriveDecode;
+
+// Every proper prefix of `b` decodes as no `T`; traces each that does.
+fn prefixes_fail<T: Decode + drops {Alloc}>(b: &[u8]) -> Bool with Alloc {
+    let ok = true;
+    for n in 0..b.len() {
+        if from_bytes::<T>(&b[..n]).is_ok() {
+            event(f"prefix {n} decoded");
+            ok = false
+        }
+    };
+    ok
+}
+
+fn main() -> Int with Alloc {
+    let bs: Buf<u8> = Buf::new();
+    bs.push(7);
+    let r = Rec { name: String::from_str("hi"), bytes: bs, boxed: Box::new(5), n: 3 };
+    let b = to_bytes(&r);
+    let rec = match from_bytes::<Rec>(b.as_bytes()) {
+        Ok(x) => x.n +% *x.boxed +% x.bytes.len().wrap::<Int>() +% x.name.byte_len().wrap::<Int>(),
+        Err(_) => 0,
+    };
+    let pair = (String::from_str("abc"), 4);
+    let pb = to_bytes(&pair);
+    let two = match from_bytes::<(String, Int)>(pb.as_bytes()) {
+        Ok(p) => p.1 +% p.0.byte_len().wrap::<Int>(),
+        Err(_) => 0,
+    };
+    let v: Buf<String> = Buf::new();
+    v.push(String::from_str("xyz"));
+    v.push(String::from_str("uv"));
+    let vb = to_bytes(&v);
+    let strings = match from_bytes::<Buf<String>>(vb.as_bytes()) {
+        Ok(w) => if 1 < w.len { 20 +% w[1].byte_len().wrap::<Int>() } else { 0 },
+        Err(_) => 0,
+    };
+    let recs = prefixes_fail::<Rec>(b.as_bytes());
+    let pairs = prefixes_fail::<(String, Int)>(pb.as_bytes());
+    if recs && pairs && prefixes_fail::<Buf<String>>(vb.as_bytes()) { event("every prefix fails") };
+    rec *% 10000 +% two *% 100 +% strings
+}
+
+//> outcome: value 110722
+//> trace: every prefix fails

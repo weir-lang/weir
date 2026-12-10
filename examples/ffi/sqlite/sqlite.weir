@@ -1,0 +1,161 @@
+// sqlite: a program over libsqlite3, which `sqlite3.weir` makes a foreign effect, `Sqlite`.
+//
+//   weir run examples/ffi/sqlite/sqlite.weir        against the model
+//   weir explore examples/ffi/sqlite/sqlite.weir    every answer the model may give
+//   weir build -O examples/ffi/sqlite/sqlite.weir --link-lib sqlite3 -o sqlite && ./sqlite
+//
+// `main` names `Sqlite` in its row and the root supplies it: natively the handler that calls
+// C, under the interpreter its model. `Conn` and `Stmt` are linear, so leaving out a
+// `finalize`, the `close` or a transaction's `commit` is a compile error.
+//
+// A transaction is a linear `Tx`: `commit` ends it normally, and an abort leaving its scope
+// runs its canonical consumer, `rollback`. The second transaction violates the primary key,
+// so it is rolled back and the final query shows only the first one's rows. The model may
+// also answer an INSERT with SQLITE_BUSY (`coin()`), which a real in-memory database never
+// does, so `weir explore` walks the rollbacks too.
+use std::bytes::{range};
+use sqlite3::{Sqlite, Conn, OK, DONE, ROW, BUSY, CONSTRAINT};
+
+// A statement that returns no rows: prepare, step once, finalize; SQLITE_OK when it ran.
+fn exec(c: &mut Conn, sql: Str) -> i32 with Sqlite {
+    match prepare(c, sql) {
+        Ok(s) => {
+            let rc = step(c, &mut s);
+            finalize(c, s);
+            if rc == DONE { OK } else { rc }
+        },
+        Err(e) => e,
+    }
+}
+
+// An open transaction on the connection it borrows. Leaving it by an abort rolls it back.
+#[on_abort = rollback]
+struct Tx: linear {
+    c: &mut Conn,
+}
+
+fn begin(tx: &mut Tx) -> i32 with Sqlite {
+    exec(tx.c, "BEGIN")
+}
+
+fn commit(tx: Tx) -> i32 with Sqlite {
+    let Tx { c } = tx;
+    exec(c, "COMMIT")
+}
+
+fn rollback(tx: Tx) with Sqlite {
+    let Tx { c } = tx;
+    exec(c, "ROLLBACK");
+}
+
+fn insert(tx: &mut Tx, id: i64, name: Str) with Sqlite, t: Throw<Str> {
+    let c = &mut *tx.c;
+    let rc = match prepare(c, "INSERT INTO t(id, name) VALUES(?1, ?2)") {
+        Ok(s) => {
+            bind_int(c, &mut s, 1, id);
+            bind_text(c, &mut s, 2, name);
+            let rc = step(c, &mut s);
+            finalize(c, s);
+            rc
+        },
+        Err(e) => e,
+    };
+    if rc == BUSY {
+        t.throw("database is locked")
+    } else if rc == CONSTRAINT {
+        t.throw("UNIQUE constraint failed: t.id")
+    } else if rc != DONE {
+        t.throw("insert failed")
+    }
+}
+
+handler Caught for Throw<Str> -> Result<i32, Str> {
+    raise fn throw(m) {
+        Err(m)
+    }
+}
+
+fn print_int(x: Int) with Stdout {
+    let d = [0u8; 24];
+    let k = d.fmt_int(x).unwrap_or(0);
+    if let Some(v) = range(&d, 0, k) { Stdout.write_bytes(v) }
+}
+
+fn report(what: Str, r: Result<i32, Str>) with Stdout {
+    Stdout.write(what);
+    match r {
+        Ok(rc) => if rc == OK {
+            Stdout.write(": committed\n")
+        } else {
+            Stdout.write(": commit failed\n")
+        },
+        Err(m) => {
+            Stdout.write(": rolled back (");
+            Stdout.write(m);
+            Stdout.write(")\n")
+        },
+    }
+}
+
+// Prints every row, in id order, and answers how many there were.
+fn list(c: &mut Conn) -> Int with Sqlite, Stdout {
+    let Ok(s) = prepare(c, "SELECT id, name FROM t ORDER BY id") else {
+        Stdout.write("query failed\n");
+        return 0
+    };
+    let n = 0;
+    let name = [0u8; 32];
+    while step(c, &mut s) == ROW {
+        let id = column_int(c, &mut s, 0);
+        let len = column_text(c, &mut s, 1, &mut name);
+        print_int(Int::from(id));
+        Stdout.write(" ");
+        if let Some(v) = range(&name, 0, len) { Stdout.write_bytes(v) }
+        Stdout.write("\n");
+        n +%= 1;
+    }
+    finalize(c, s);
+    n
+}
+
+fn main() -> Int with Sqlite, Stdout {
+    let Ok(c) = open(":memory:") else {
+        Stdout.write("cannot open\n");
+        return 0
+    };
+    exec(&mut c, "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT NOT NULL)");
+    let first = with t = Caught {
+        let tx = Tx { c: &mut c };
+        begin(&mut tx);
+        insert(&mut tx, 1, "ada");
+        insert(&mut tx, 2, "brian");
+        insert(&mut tx, 3, "grace");
+        Ok(commit(tx))
+    };
+    report("first", first);
+    // Id 2 is taken: the second insert fails, and the first one goes with it.
+    let second = with t = Caught {
+        let tx = Tx { c: &mut c };
+        begin(&mut tx);
+        insert(&mut tx, 4, "dennis");
+        insert(&mut tx, 2, "ken");
+        Ok(commit(tx))
+    };
+    report("second", second);
+    let n = list(&mut c);
+    close(c);
+    n
+}
+
+// `weir run examples/ffi/sqlite/sqlite.weir` prints what follows, as the native binary does: the
+// run takes every INSERT's step as running, as the real library does on an in-memory database.
+// `weir explore` walks 12 paths, each INSERT's step running or answering SQLITE_BUSY: 3 end
+// `value 3` (the first transaction commits), 3 `value 2` (it is rolled back and the second
+// commits ids 2 and 4) and 6 `value 0` (both are rolled back).
+//> first: committed
+//> second: rolled back (UNIQUE constraint failed: t.id)
+//> 1 ada
+//> 2 brian
+//> 3 grace
+//> outcome: value 3
+//> trace:

@@ -1,0 +1,35 @@
+// surface-only R-held-par-for-nested-between ❌ R-Held: a helper whose own `Scope` forks a task handing the callback to a second own-`Scope` helper; the callback pauses on `P`, installed between the executor and the call, which is not the executor of the task it runs in (R-Held clause 8; decision 13071; review ReviewPortableCb2 P1, `n01`)
+//~ ERROR R-Held @29
+//~ UNCHECKED violation ambient
+use std::task::{Pool, Scope, Tasks};
+
+effect P { once fn pause(); }
+handler PH for P { once fn pause() cont k { resume k(()) } }
+
+fn par_for(n: Int, g: fn(Int) portable) with Tasks {
+    with Scope(open()) {
+        for i in 0..n {
+            let j = i;
+            fork(|| g(j))
+        }
+    }
+}
+
+fn outer(g: fn(Int) portable) with Tasks {
+    with Scope(open()) {
+        fork(|| par_for(1, g))
+    }
+}
+
+fn main() -> Int with Alloc, Reactor, Sys, Threads {
+    let total = atomic(0);
+    with Pool(slots(), 2, atomic(false)) {
+        with PH {
+        outer(|_k: Int| {
+            pause();
+            let _ = total.fetch_add(1, SeqCst);
+        })
+        }
+    };
+    total.load(SeqCst)
+}

@@ -1,0 +1,470 @@
+//! Checksums and message digests over byte views: the CRCs [`crc32`] (IEEE 802.3, zlib's and
+//! gzip's) and [`crc32c`] (Castagnoli, iSCSI's and ext4's), each folded over a stream in pieces;
+//! the digests [`Sha256`] (FIPS 180-4) and [`Sha1`], each a streaming state (`new`, `update`,
+//! `finish`) with a one-shot form ([`sha256`], [`sha1`]); [`hmac_sha256`] (RFC 2104); and
+//! [`eq_ct`], the constant-time comparison a MAC check must use. Nothing here allocates or
+//! panics, and the rows are empty: every index is proved.
+//!
+//! SHA-1 is broken for security (a collision cost about 2^63.1 SHA-1 computations in SHAttered,
+//! 2^61.2 in Shambles, a chosen-prefix one 2^63.4): it is here for the protocols naming it, Git's
+//! object ids and the WebSocket handshake (RFC 6455 §4.2.2), never for a new signature or MAC.
+//! `std::cmp::Hasher` is the hash-table hasher, fast and not cryptographic; these are for data
+//! that leaves the program.
+// Decisions 10510–10514. The CRCs are slicing-by-8 [from Kounavis and Berry, "A Systematic
+// Approach to Building High Performance Software-Based CRC Generators", ISCC 2005]: eight bytes a
+// step through eight tables, the rest a byte a step through the first. Each table is computed
+// from its polynomial when the module is compiled (the polynomial is the one source of truth);
+// tests/std/hash_crc32.weir and hash_crc32c.weir reach every entry of every table through the
+// public functions and compare it with the bit-at-a-time definition. No hardware path: the
+// `crc32` instruction is no built-in, and `carryless_mul` has no feature capability that
+// compiles it to `pclmulqdq`.
+
+/// The reflected IEEE polynomial of [`crc32`], `0x04C11DB7` bit-reversed.
+pub const CRC32_POLY: u32 = 0xEDB88320;
+
+/// The reflected Castagnoli polynomial of [`crc32c`], `0x1EDC6F41` bit-reversed.
+pub const CRC32C_POLY: u32 = 0x82F63B78;
+
+// Entry `[k][n]` is the register after the byte `n` and then `k` zero bytes, from a zero
+// register: table 0 is the byte-at-a-time table, table `k` advances table `k - 1` by a byte.
+const CRC32_TABLES: [[u32; 256]; 8] = slicing(CRC32_POLY);
+const CRC32C_TABLES: [[u32; 256]; 8] = slicing(CRC32C_POLY);
+
+fn slicing(poly: u32) -> [[u32; 256]; 8] {
+    let t = [[0u32; 256]; 8];
+    for n in 0..256usize {
+        let c = n.wrap::<u32>();
+        for _k in 0..8 {
+            c = if c & 1 == 1 { poly ^ (c >> 1) } else { c >> 1 };
+        }
+        t[0][n] = c;
+    }
+    for k in 1..8usize {
+        for n in 0..256usize {
+            let prev = t[k - 1][n];
+            let low = prev.wrap::<u8>();
+            t[k][n] = (prev >> 8) ^ t[0][usize::from(low)];
+        }
+    }
+    t
+}
+
+/// The CRC-32 of `b` (IEEE 802.3; zlib's `crc32`, gzip's and PNG's), continuing from `crc`: 0
+/// starts a stream, and `crc32(crc32(0, a), b)` is the CRC of `a` then `b`. `crc32(0,
+/// b"123456789")` is `0xCBF43926`. Eight bytes a step; O(n), no allocation.
+pub fn crc32(crc: u32, b: &[u8]) -> u32 {
+    fold(&CRC32_TABLES, crc, b)
+}
+
+/// The CRC-32C of `b` (Castagnoli; iSCSI's, ext4's, SCTP's), continuing from `crc` as
+/// [`crc32`] does. `crc32c(0, b"123456789")` is `0xE3069283`. Eight bytes a step; O(n).
+pub fn crc32c(crc: u32, b: &[u8]) -> u32 {
+    fold(&CRC32C_TABLES, crc, b)
+}
+
+// The reflected CRC of `b` from the register `!crc`, by the slicing tables `t`.
+fn fold(t: &[[u32; 256]; 8], crc: u32, b: &[u8]) -> u32 {
+    let c = !crc;
+    let n = b.len();
+    let i: usize = 0;
+    while 8 <= n && i <= n - 8 {
+        let lo = c ^ load_le::<u32>(b, i);
+        let hi = load_le::<u32>(b, i + 4);
+        let b0 = lo.wrap::<u8>();
+        let b1 = (lo >> 8).wrap::<u8>();
+        let b2 = (lo >> 16).wrap::<u8>();
+        let b3 = (lo >> 24).wrap::<u8>();
+        let b4 = hi.wrap::<u8>();
+        let b5 = (hi >> 8).wrap::<u8>();
+        let b6 = (hi >> 16).wrap::<u8>();
+        let b7 = (hi >> 24).wrap::<u8>();
+        let x = t[7][usize::from(b0)] ^ t[6][usize::from(b1)] ^ t[5][usize::from(b2)];
+        let y = t[4][usize::from(b3)] ^ t[3][usize::from(b4)] ^ t[2][usize::from(b5)];
+        c = x ^ y ^ t[1][usize::from(b6)] ^ t[0][usize::from(b7)];
+        i += 8;
+    }
+    for j in i..n {
+        let x = c.wrap::<u8>() ^ b[j];
+        c = t[0][usize::from(x)] ^ (c >> 8);
+    }
+    !c
+}
+
+/// Whether `a` and `b` hold the same bytes, in time that depends on their lengths alone: every
+/// byte pair is compared, with no early exit, so a MAC check (`eq_ct(&tag, &expected)`) leaks no
+/// prefix of the expected tag through its timing. Views of different lengths are unequal at
+/// once; the length is not secret. O(n).
+pub fn eq_ct(a: &[u8], b: &[u8]) -> Bool {
+    let n = a.len();
+    if n != b.len() { return false };
+    let acc: u8 = 0;
+    for i in 0..n {
+        if i < b.len() { acc |= a[i] ^ b[i] };
+    }
+    acc == 0
+}
+
+// The state both digests share: the chaining words (SHA-1 uses five), the bytes of a block not
+// yet compressed, how many there are (below 64), and the message's length in bytes.
+struct Md: copy forget {
+    h: [u32; 8],
+    buf: [u8; 64],
+    used: usize,
+    len: u64,
+}
+
+impl Md {
+    fn new(h: [u32; 8]) -> Md {
+        Md { h, buf: [0u8; 64], used: 0, len: 0 }
+    }
+
+    // Absorbs `b`: completes the pending block, compresses every whole block of `b` straight
+    // from `b`, keeps the rest.
+    fn update(&mut self, b: &[u8], sha1: Bool) {
+        self.len +%= b.len().wrap::<u64>();
+        let n = b.len();
+        let i: usize = 0;
+        let used = self.used;
+        if 0 < used && used < 64 {
+            let k = take(&mut self.buf, used, b);
+            let full = used + k;
+            if full < 64 {
+                self.used = full;
+                return
+            };
+            compress(&mut self.h, &self.buf, 0, sha1);
+            i = k;
+        };
+        while 64 <= n && i <= n - 64 {
+            compress(&mut self.h, b, i, sha1);
+            i += 64;
+        }
+        self.used = if i <= n { take(&mut self.buf, 0, &b[i..]) } else { 0 };
+    }
+
+    // The chaining words after the padding (FIPS 180-4 §5.1.1): a 1 bit, zeros, and the length
+    // in bits as a big-endian `u64` ending a block.
+    fn finish(&self, sha1: Bool) -> [u32; 8] {
+        let h = self.h;
+        let buf = self.buf;
+        let used = self.used;
+        if 64 <= used { return h };
+        buf[used] = 0x80;
+        for j in used + 1..64 { buf[j] = 0 };
+        if 56 <= used {
+            compress(&mut h, &buf, 0, sha1);
+            buf = [0u8; 64];
+        };
+        store_be(&mut buf, 56, self.len *% 8);
+        compress(&mut h, &buf, 0, sha1);
+        h
+    }
+}
+
+// Copies as much of `b` as fits into `dst` from `at`, answering how much.
+fn take(dst: &mut [u8; 64], at: usize, b: &[u8]) -> usize ensures result <= 64 {
+    if 64 < at { return 0 };
+    let room = 64 - at;
+    let k = if b.len() < room { b.len() } else { room };
+    let end = at + k;
+    if end <= 64 {
+        let d = &mut dst[at..end];
+        let s = &b[..k];
+        if d.len() == s.len() { d.copy_from_slice(s) };
+    };
+    if k <= 64 { k } else { 0 }
+}
+
+fn compress(h: &mut [u32; 8], b: &[u8], at: usize, sha1: Bool) requires at + 64 <= b.len() {
+    let w = [0u32; 80];
+    w[0] = load_be::<u32>(b, at);
+    w[1] = load_be::<u32>(b, at + 4);
+    w[2] = load_be::<u32>(b, at + 8);
+    w[3] = load_be::<u32>(b, at + 12);
+    w[4] = load_be::<u32>(b, at + 16);
+    w[5] = load_be::<u32>(b, at + 20);
+    w[6] = load_be::<u32>(b, at + 24);
+    w[7] = load_be::<u32>(b, at + 28);
+    w[8] = load_be::<u32>(b, at + 32);
+    w[9] = load_be::<u32>(b, at + 36);
+    w[10] = load_be::<u32>(b, at + 40);
+    w[11] = load_be::<u32>(b, at + 44);
+    w[12] = load_be::<u32>(b, at + 48);
+    w[13] = load_be::<u32>(b, at + 52);
+    w[14] = load_be::<u32>(b, at + 56);
+    w[15] = load_be::<u32>(b, at + 60);
+    if sha1 { sha1_rounds(h, &mut w) } else { sha256_rounds(h, &mut w) }
+}
+
+// FIPS 180-4 §4.2.2: the 64 round constants, the first 32 bits of the fractional parts of the
+// cube roots of the first 64 primes.
+const K256: [u32; 64] = [
+    0x428a2f98,
+    0x71374491,
+    0xb5c0fbcf,
+    0xe9b5dba5,
+    0x3956c25b,
+    0x59f111f1,
+    0x923f82a4,
+    0xab1c5ed5,
+    0xd807aa98,
+    0x12835b01,
+    0x243185be,
+    0x550c7dc3,
+    0x72be5d74,
+    0x80deb1fe,
+    0x9bdc06a7,
+    0xc19bf174,
+    0xe49b69c1,
+    0xefbe4786,
+    0x0fc19dc6,
+    0x240ca1cc,
+    0x2de92c6f,
+    0x4a7484aa,
+    0x5cb0a9dc,
+    0x76f988da,
+    0x983e5152,
+    0xa831c66d,
+    0xb00327c8,
+    0xbf597fc7,
+    0xc6e00bf3,
+    0xd5a79147,
+    0x06ca6351,
+    0x14292967,
+    0x27b70a85,
+    0x2e1b2138,
+    0x4d2c6dfc,
+    0x53380d13,
+    0x650a7354,
+    0x766a0abb,
+    0x81c2c92e,
+    0x92722c85,
+    0xa2bfe8a1,
+    0xa81a664b,
+    0xc24b8b70,
+    0xc76c51a3,
+    0xd192e819,
+    0xd6990624,
+    0xf40e3585,
+    0x106aa070,
+    0x19a4c116,
+    0x1e376c08,
+    0x2748774c,
+    0x34b0bcb5,
+    0x391c0cb3,
+    0x4ed8aa4a,
+    0x5b9cca4f,
+    0x682e6ff3,
+    0x748f82ee,
+    0x78a5636f,
+    0x84c87814,
+    0x8cc70208,
+    0x90befffa,
+    0xa4506ceb,
+    0xbef9a3f7,
+    0xc67178f2,
+];
+
+// FIPS 180-4 §5.3.3: the fractional parts of the square roots of the first eight primes.
+const H256: [u32; 8] = [
+    0x6a09e667,
+    0xbb67ae85,
+    0x3c6ef372,
+    0xa54ff53a,
+    0x510e527f,
+    0x9b05688c,
+    0x1f83d9ab,
+    0x5be0cd19,
+];
+
+// FIPS 180-4 §5.3.1; the last three words are unused.
+const H1: [u32; 8] = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0, 0, 0, 0];
+
+// FIPS 180-4 §6.2.2, steps 1 to 4, over the block whose first 16 words are `w`'s.
+fn sha256_rounds(h: &mut [u32; 8], w: &mut [u32; 80]) {
+    for t in 16..64 {
+        let x = w[t - 15];
+        let y = w[t - 2];
+        let s0 = x.rotate_right(7) ^ x.rotate_right(18) ^ (x >> 3);
+        let s1 = y.rotate_right(17) ^ y.rotate_right(19) ^ (y >> 10);
+        w[t] = w[t - 16] +% s0 +% w[t - 7] +% s1;
+    }
+    let a = h[0];
+    let b = h[1];
+    let c = h[2];
+    let d = h[3];
+    let e = h[4];
+    let f = h[5];
+    let g = h[6];
+    let k = h[7];
+    for t in 0..64 {
+        let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+        let ch = (e & f) ^ (!e & g);
+        let t1 = k +% s1 +% ch +% K256[t] +% w[t];
+        let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+        let maj = (a & b) ^ (a & c) ^ (b & c);
+        let t2 = s0 +% maj;
+        k = g;
+        g = f;
+        f = e;
+        e = d +% t1;
+        d = c;
+        c = b;
+        b = a;
+        a = t1 +% t2;
+    }
+    h[0] +%= a;
+    h[1] +%= b;
+    h[2] +%= c;
+    h[3] +%= d;
+    h[4] +%= e;
+    h[5] +%= f;
+    h[6] +%= g;
+    h[7] +%= k;
+}
+
+// FIPS 180-4 §6.1.2, steps 1 to 4, over the block whose first 16 words are `w`'s.
+fn sha1_rounds(h: &mut [u32; 8], w: &mut [u32; 80]) {
+    for t in 16..80 {
+        w[t] = (w[t - 3] ^ w[t - 8] ^ w[t - 14] ^ w[t - 16]).rotate_left(1);
+    }
+    let a = h[0];
+    let b = h[1];
+    let c = h[2];
+    let d = h[3];
+    let e = h[4];
+    for t in 0..80 {
+        let f = if t < 20 {
+            (b & c) | (!b & d)
+        } else if t < 40 || 60 <= t {
+            b ^ c ^ d
+        } else {
+            (b & c) | (b & d) | (c & d)
+        };
+        let k: u32 = if t < 20 {
+            0x5a827999
+        } else if t < 40 {
+            0x6ed9eba1
+        } else if t < 60 {
+            0x8f1bbcdc
+        } else {
+            0xca62c1d6
+        };
+        let x = a.rotate_left(5) +% f +% e +% k +% w[t];
+        e = d;
+        d = c;
+        c = b.rotate_left(30);
+        b = a;
+        a = x;
+    }
+    h[0] +%= a;
+    h[1] +%= b;
+    h[2] +%= c;
+    h[3] +%= d;
+    h[4] +%= e;
+}
+
+/// A SHA-256 computation in progress (FIPS 180-4): `update` it with the message in any number
+/// of pieces, then `finish` for the 32-byte digest. A `copy` value of 112 bytes on the stack:
+/// copying it forks the computation, so a common prefix is hashed once.
+pub struct Sha256: copy forget {
+    md: Md,
+}
+
+impl Sha256 {
+    /// The state of an empty message.
+    pub fn new() -> Sha256 {
+        Sha256 { md: Md::new(H256) }
+    }
+
+    /// Appends `b` to the message: whole 64-byte blocks are compressed straight from `b`, the
+    /// rest kept for the next call. O(n).
+    pub fn update(&mut self, b: &[u8]) {
+        self.md.update(b, false)
+    }
+
+    /// The digest of the message so far, big-endian; the state stays usable, its message
+    /// unchanged. One or two blocks' compression.
+    pub fn finish(&self) -> [u8; 32] {
+        let h = self.md.finish(false);
+        let out = [0u8; 32];
+        store_be(&mut out, 0, h[0]);
+        store_be(&mut out, 4, h[1]);
+        store_be(&mut out, 8, h[2]);
+        store_be(&mut out, 12, h[3]);
+        store_be(&mut out, 16, h[4]);
+        store_be(&mut out, 20, h[5]);
+        store_be(&mut out, 24, h[6]);
+        store_be(&mut out, 28, h[7]);
+        out
+    }
+}
+
+/// The SHA-256 digest of `b`: `Sha256::new()`, one `update`, `finish`.
+pub fn sha256(b: &[u8]) -> [u8; 32] {
+    let s = Sha256::new();
+    s.update(b);
+    s.finish()
+}
+
+/// A SHA-1 computation in progress (FIPS 180-4 §6.1), shaped as [`Sha256`]: `new`, `update`,
+/// `finish` for the 20-byte digest. Broken for security: use it only where a protocol names it
+/// (a Git object id, the WebSocket handshake's `Sec-WebSocket-Accept`).
+pub struct Sha1: copy forget {
+    md: Md,
+}
+
+impl Sha1 {
+    /// The state of an empty message.
+    pub fn new() -> Sha1 {
+        Sha1 { md: Md::new(H1) }
+    }
+
+    /// Appends `b` to the message, as [`Sha256::update`] does. O(n).
+    pub fn update(&mut self, b: &[u8]) {
+        self.md.update(b, true)
+    }
+
+    /// The digest of the message so far, big-endian; the state stays usable.
+    pub fn finish(&self) -> [u8; 20] {
+        let h = self.md.finish(true);
+        let out = [0u8; 20];
+        store_be(&mut out, 0, h[0]);
+        store_be(&mut out, 4, h[1]);
+        store_be(&mut out, 8, h[2]);
+        store_be(&mut out, 12, h[3]);
+        store_be(&mut out, 16, h[4]);
+        out
+    }
+}
+
+/// The SHA-1 digest of `b`; see [`Sha1`] for where it may be used.
+pub fn sha1(b: &[u8]) -> [u8; 20] {
+    let s = Sha1::new();
+    s.update(b);
+    s.finish()
+}
+
+/// HMAC-SHA-256 of `msg` under `key` (RFC 2104, FIPS 198-1): a key longer than a block (64
+/// bytes) is hashed first, a shorter one zero-padded. Check a received tag with [`eq_ct`],
+/// never `==`. Four or more blocks' compression plus the message's; no allocation.
+pub fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
+    let k = [0u8; 64];
+    if 64 < key.len() {
+        let d = sha256(key);
+        take(&mut k, 0, &d);
+    } else {
+        take(&mut k, 0, key);
+    };
+    let pad = [0u8; 64];
+    for i in 0..64 { pad[i] = k[i] ^ 0x36 };
+    let inner = Sha256::new();
+    inner.update(&pad);
+    inner.update(msg);
+    let ih = inner.finish();
+    for i in 0..64 { pad[i] = k[i] ^ 0x5c };
+    let outer = Sha256::new();
+    outer.update(&pad);
+    outer.update(&ih);
+    outer.finish()
+}

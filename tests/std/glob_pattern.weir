@@ -1,0 +1,322 @@
+// std::glob's patterns against the glob crate 0.3.4's own unit tests (src/lib.rs `mod test`),
+// each assertion ported with its expected value: compile errors and their positions, `*`,
+// `**`, ranges, escapes, case folding, `require_literal_separator` and
+// `require_literal_leading_dot`. The crate's tests that read the real file system
+// (`test_iteration_errors`, `test_absolute_pattern`, `test_lots_of_files`) are
+// tests/std/glob_walk.weir's walk over `std::memfs`. Then what the crate cannot be asked, its
+// texts being `&str`: bytes that are not UTF-8, each one character of its own.
+use std::glob::{MatchOptions, Pattern, PatternError};
+use std::path::{Path};
+use std::string::{String};
+use std::test::{assert, assert_eq};
+
+fn pat(p: Str) -> Pattern with Alloc, Panic {
+    let r: Result<Pattern, PatternError> = Pattern::new(p.as_bytes());
+    r.expect("the pattern compiles")
+}
+
+fn err_pos(p: Str) -> usize with Alloc, Panic {
+    let r: Result<Pattern, PatternError> = Pattern::new(p.as_bytes());
+    let Err(e) = r else { Panic.panic("the pattern compiled") };
+    e.pos
+}
+
+fn opts(case_sensitive: Bool, sep: Bool, dot: Bool) -> MatchOptions {
+    MatchOptions {
+        case_sensitive,
+        require_literal_separator: sep,
+        require_literal_leading_dot: dot,
+    }
+}
+
+// For `weir run`: the crate's doc examples, `c?t` against `cat`, `k[!e]tteh` against `kitteh`,
+// `d*g` against `doog`.
+fn main() -> usize with Alloc, Panic {
+    let n = 0usize;
+    if pat("c?t").matches(b"cat") { n +%= 1 };
+    if pat("k[!e]tteh").matches(b"kitteh") { n +%= 1 };
+    if pat("d*g").matches(b"doog") { n +%= 1 };
+    n
+}
+
+#[test]
+fn test_pattern_from_str() with Alloc, Panic, Free {
+    assert(pat("a*b").matches(b"a_b"), "a*b");
+    assert_eq(err_pos("a/**b"), 4);
+}
+
+#[test]
+fn test_wildcard_errors() with Alloc, Panic, Free {
+    assert_eq(err_pos("a/**b"), 4);
+    assert_eq(err_pos("a/bc**"), 3);
+    assert_eq(err_pos("a/*****"), 4);
+    assert_eq(err_pos("a/b**c**d"), 2);
+    assert_eq(err_pos("a**b"), 0);
+}
+
+#[test]
+fn test_unclosed_bracket_errors() with Alloc, Panic, Free {
+    assert_eq(err_pos("abc[def"), 3);
+    assert_eq(err_pos("abc[!def"), 3);
+    assert_eq(err_pos("abc["), 3);
+    assert_eq(err_pos("abc[!"), 3);
+    assert_eq(err_pos("abc[d"), 3);
+    assert_eq(err_pos("abc[!d"), 3);
+    assert_eq(err_pos("abc[]"), 3);
+    assert_eq(err_pos("abc[!]"), 3);
+}
+
+#[test]
+fn error_texts_are_the_crates() with Alloc, Panic, Free {
+    let r: Result<Pattern, PatternError> = Pattern::new(b"a/**b");
+    let Err(e) = r else { Panic.panic("a/**b compiled") };
+    let s: String = f"{e}";
+    assert_eq(
+        s.as_bytes(),
+        b"Pattern syntax error near position 4: recursive wildcards must form a single path component",
+    );
+    let r: Result<Pattern, PatternError> = Pattern::new(b"a***");
+    let Err(e) = r else { Panic.panic("a*** compiled") };
+    assert_eq(e.msg, "wildcards are either regular `*` or recursive `**`");
+    let r: Result<Pattern, PatternError> = Pattern::new(b"[");
+    let Err(e) = r else { Panic.panic("[ compiled") };
+    assert_eq(e.msg, "invalid range pattern");
+}
+
+#[test]
+fn test_wildcards() with Alloc, Panic, Free {
+    assert(pat("a*b").matches(b"a_b"), "a*b");
+    assert(pat("a*b*c").matches(b"abc"), "a*b*c abc");
+    assert(!pat("a*b*c").matches(b"abcd"), "a*b*c abcd");
+    assert(pat("a*b*c").matches(b"a_b_c"), "a*b*c a_b_c");
+    assert(pat("a*b*c").matches(b"a___b___c"), "a*b*c a___b___c");
+    assert(pat("abc*abc*abc").matches(b"abcabcabcabcabcabcabc"), "abc*abc*abc");
+    assert(!pat("abc*abc*abc").matches(b"abcabcabcabcabcabcabca"), "abc*abc*abc …a");
+    assert(pat("a*a*a*a*a*a*a*a*a").matches(b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), "a*a*…");
+    assert(pat("a*b[xyz]c*d").matches(b"abxcdbxcddd"), "a*b[xyz]c*d");
+}
+
+#[test]
+fn test_recursive_wildcards() with Alloc, Panic, Free {
+    let p = pat("some/**/needle.txt");
+    assert(p.matches(b"some/needle.txt"), "1");
+    assert(p.matches(b"some/one/needle.txt"), "2");
+    assert(p.matches(b"some/one/two/needle.txt"), "3");
+    assert(p.matches(b"some/other/needle.txt"), "4");
+    assert(!p.matches(b"some/other/notthis.txt"), "5");
+    // A lone `**` accepts anything.
+    let p = pat("**");
+    assert(p.is_recursive(), "recursive");
+    assert(p.matches(b"abcde"), "abcde");
+    assert(p.matches(b""), "empty");
+    assert(p.matches(b".asdf"), ".asdf");
+    assert(p.matches(b"/x/.asdf"), "/x/.asdf");
+    // Consecutive ones collapse.
+    let p = pat("some/**/**/needle.txt");
+    assert(p.matches(b"some/needle.txt"), "c1");
+    assert(p.matches(b"some/one/needle.txt"), "c2");
+    assert(p.matches(b"some/one/two/needle.txt"), "c3");
+    assert(p.matches(b"some/other/needle.txt"), "c4");
+    assert(!p.matches(b"some/other/notthis.txt"), "c5");
+    // `**` may begin the pattern.
+    let p = pat("**/test");
+    assert(p.matches(b"one/two/test"), "b1");
+    assert(p.matches(b"one/test"), "b2");
+    assert(p.matches(b"test"), "b3");
+    // So may `/**`.
+    let p = pat("/**/test");
+    assert(p.matches(b"/one/two/test"), "r1");
+    assert(p.matches(b"/one/test"), "r2");
+    assert(p.matches(b"/test"), "r3");
+    assert(!p.matches(b"/one/notthis"), "r4");
+    assert(!p.matches(b"/notthis"), "r5");
+    // A sub-pattern starts only at a component.
+    let p = pat("**/.*");
+    assert(p.matches(b".abc"), "d1");
+    assert(p.matches(b"abc/.abc"), "d2");
+    assert(!p.matches(b"ab.c"), "d3");
+    assert(!p.matches(b"abc/ab.c"), "d4");
+}
+
+#[test]
+fn test_range_pattern() with Alloc, Panic, Free {
+    let p = pat("a[0-9]b");
+    let digits = b"0123456789";
+    for i in 0..digits.len() {
+        let s: [u8; 3] = [b'a', digits[i], b'b'];
+        assert(p.matches(&s), "a[0-9]b digit");
+    }
+    assert(!p.matches(b"a_b"), "a[0-9]b a_b");
+    let p = pat("a[!0-9]b");
+    for i in 0..digits.len() {
+        let s: [u8; 3] = [b'a', digits[i], b'b'];
+        assert(!p.matches(&s), "a[!0-9]b digit");
+    }
+    assert(p.matches(b"a_b"), "a[!0-9]b a_b");
+    let pats: [Str; 3] = ["[a-z123]", "[1a-z23]", "[123a-z]"];
+    let lower = b"abcdefghijklmnopqrstuvwxyz";
+    let upper = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    for q in &pats {
+        let p = pat(*q);
+        for i in 0..lower.len() {
+            let s: [u8; 1] = [lower[i]];
+            assert(p.matches(&s), "lower");
+        }
+        for i in 0..upper.len() {
+            let s: [u8; 1] = [upper[i]];
+            assert(p.matches_with(&s, opts(false, false, false)), "upper, case-insensitive");
+        }
+        assert(p.matches(b"1"), "1");
+        assert(p.matches(b"2"), "2");
+        assert(p.matches(b"3"), "3");
+    }
+    let pats: [Str; 3] = ["[abc-]", "[-abc]", "[a-c-]"];
+    for q in &pats {
+        let p = pat(*q);
+        assert(p.matches(b"a"), "a");
+        assert(p.matches(b"b"), "b");
+        assert(p.matches(b"c"), "c");
+        assert(p.matches(b"-"), "-");
+        assert(!p.matches(b"d"), "d");
+    }
+    let p = pat("[2-1]");
+    assert(!p.matches(b"1"), "[2-1] 1");
+    assert(!p.matches(b"2"), "[2-1] 2");
+    assert(pat("[-]").matches(b"-"), "[-]");
+    assert(!pat("[!-]").matches(b"-"), "[!-]");
+}
+
+#[test]
+fn test_pattern_matches() with Alloc, Panic, Free {
+    let p = pat("*hello.txt");
+    assert(p.matches(b"hello.txt"), "1");
+    assert(p.matches(b"gareth_says_hello.txt"), "2");
+    assert(p.matches(b"some/path/to/hello.txt"), "3");
+    assert(p.matches(b"some\\path\\to\\hello.txt"), "4");
+    assert(p.matches(b"/an/absolute/path/to/hello.txt"), "5");
+    assert(!p.matches(b"hello.txt-and-then-some"), "6");
+    assert(!p.matches(b"goodbye.txt"), "7");
+    let p = pat("*some/path/to/hello.txt");
+    assert(p.matches(b"some/path/to/hello.txt"), "8");
+    assert(p.matches(b"a/bigger/some/path/to/hello.txt"), "9");
+    assert(!p.matches(b"some/path/to/hello.txt-and-then-some"), "10");
+    assert(!p.matches(b"some/other/path/to/hello.txt"), "11");
+}
+
+#[test]
+fn test_pattern_escape() with Alloc, Panic, Free {
+    let s = b"_[_]_?_*_!_";
+    let e = Pattern::escape(s);
+    assert_eq(e.as_bytes(), b"_[[]_[]]_[?]_[*]_!_");
+    let r: Result<Pattern, PatternError> = Pattern::new(e.as_bytes());
+    assert(r.expect("compiles").matches(s), "escaped matches");
+}
+
+#[test]
+fn test_pattern_matches_case_insensitive() with Alloc, Panic, Free {
+    let p = pat("aBcDeFg");
+    let o = opts(false, false, false);
+    assert(p.matches_with(b"aBcDeFg", o), "1");
+    assert(p.matches_with(b"abcdefg", o), "2");
+    assert(p.matches_with(b"ABCDEFG", o), "3");
+    assert(p.matches_with(b"AbCdEfG", o), "4");
+}
+
+#[test]
+fn test_pattern_matches_case_insensitive_range() with Alloc, Panic, Free {
+    let within = pat("[a]");
+    let except = pat("[!a]");
+    let ci = opts(false, false, false);
+    let cs = opts(true, false, false);
+    assert(within.matches_with(b"a", ci), "1");
+    assert(within.matches_with(b"A", ci), "2");
+    assert(!within.matches_with(b"A", cs), "3");
+    assert(!except.matches_with(b"a", ci), "4");
+    assert(!except.matches_with(b"A", ci), "5");
+    assert(except.matches_with(b"A", cs), "6");
+}
+
+#[test]
+fn test_pattern_matches_require_literal_separator() with Alloc, Panic, Free {
+    let lit = opts(true, true, false);
+    let not = opts(true, false, false);
+    assert(pat("abc/def").matches_with(b"abc/def", lit), "1");
+    assert(!pat("abc?def").matches_with(b"abc/def", lit), "2");
+    assert(!pat("abc*def").matches_with(b"abc/def", lit), "3");
+    assert(!pat("abc[/]def").matches_with(b"abc/def", lit), "4");
+    assert(pat("abc/def").matches_with(b"abc/def", not), "5");
+    assert(pat("abc?def").matches_with(b"abc/def", not), "6");
+    assert(pat("abc*def").matches_with(b"abc/def", not), "7");
+    assert(pat("abc[/]def").matches_with(b"abc/def", not), "8");
+}
+
+#[test]
+fn test_pattern_matches_require_literal_leading_dot() with Alloc, Panic, Free {
+    let dot = opts(true, false, true);
+    let not = opts(true, false, false);
+    let p = pat("*.txt");
+    assert(p.matches_with(b".hello.txt", not), "1");
+    assert(!p.matches_with(b".hello.txt", dot), "2");
+    let p = pat(".*.*");
+    assert(p.matches_with(b".hello.txt", not), "3");
+    assert(p.matches_with(b".hello.txt", dot), "4");
+    let p = pat("aaa/bbb/*");
+    assert(p.matches_with(b"aaa/bbb/.ccc", not), "5");
+    assert(!p.matches_with(b"aaa/bbb/.ccc", dot), "6");
+    assert(p.matches_with(b"aaa/bbb/c.c.c.", not), "7");
+    assert(p.matches_with(b"aaa/bbb/c.c.c.", dot), "8");
+    let p = pat("aaa/bbb/.*");
+    assert(p.matches_with(b"aaa/bbb/.ccc", not), "9");
+    assert(p.matches_with(b"aaa/bbb/.ccc", dot), "10");
+    let p = pat("aaa/?bbb");
+    assert(p.matches_with(b"aaa/.bbb", not), "11");
+    assert(!p.matches_with(b"aaa/.bbb", dot), "12");
+    let p = pat("aaa/[.]bbb");
+    assert(p.matches_with(b"aaa/.bbb", not), "13");
+    assert(!p.matches_with(b"aaa/.bbb", dot), "14");
+    let p = pat("**/*");
+    assert(p.matches_with(b".bbb", not), "15");
+    assert(!p.matches_with(b".bbb", dot), "16");
+}
+
+#[test]
+fn test_matches_path() with Alloc, Panic, Free {
+    assert(pat("a/b").matches_path(Path::new(b"a/b")), "a/b");
+}
+
+#[test]
+fn test_path_join() with Alloc, Panic, Free {
+    let p = Path::new(b"one").join(b"**/*.rs");
+    let r: Result<Pattern, PatternError> = Pattern::new(p.as_bytes());
+    assert(r.is_ok(), "one/**/*.rs compiles");
+}
+
+// Not the crate's: a text that is not UTF-8 is matched to its end, each such byte one
+// character, never read as the end of the text.
+#[test]
+fn bytes_that_are_not_utf8() with Alloc, Panic, Free {
+    assert(!pat("a").matches(b"a\xff"), "a against a 0xFF");
+    assert(pat("a?").matches(b"a\xff"), "? takes the byte");
+    assert(!pat("a?").matches(b"a\xff\xfe"), "? takes one byte");
+    assert(pat("a*").matches(b"a\xff\xfe"), "* takes them");
+    assert(pat("[!x]").matches(b"\xff"), "[!x] takes it");
+    assert(!pat("[x]").matches(b"\xff"), "[x] does not");
+    // A truncated sequence is two characters, as two bytes.
+    assert(pat("??").matches(b"\xe2\x82"), "two bytes, two characters");
+    assert(pat("?").matches(b"\xe2\x82\xac"), "the euro sign is one");
+    // A pattern's own byte matches that byte alone, and escape keeps it.
+    let p: Result<Pattern, PatternError> = Pattern::new(b"x\xff*");
+    let p = p.expect("compiles");
+    assert(p.matches(b"x\xffyz"), "x 0xFF yz");
+    assert(!p.matches(b"x\xfeyz"), "x 0xFE yz");
+    let e = Pattern::escape(b"[\xff]");
+    let q: Result<Pattern, PatternError> = Pattern::new(e.as_bytes());
+    assert(q.expect("compiles").matches(b"[\xff]"), "escaped bytes");
+    // The bytes after a pattern's error count as characters too.
+    let r: Result<Pattern, PatternError> = Pattern::new(b"\xff\xfe***");
+    let Err(e) = r else { Panic.panic("compiled") };
+    assert_eq(e.pos, 4);
+}
+
+//> outcome: value 3
+//> trace:

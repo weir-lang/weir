@@ -1,0 +1,90 @@
+// rust: tests/ui/borrowck/fsu-moves-and-copies.rs @ ec65cd52bba13d491ff65c9d218b39753755c84a
+// rust-verdict: accept
+// adapted: Weir has no functional struct update, so each `S { f: e, ..base }` is written out as the field-by-field literal it means (`g: base.g` for every field not given); the Drop impls are empty `drop` blocks; `assert_eq!` is a check that panics.
+// The fields a struct update takes from its base are copied when `copy` and moved otherwise; copying out of a destructible value is fine, and the moved fields leave the rest usable.
+struct NcInt {
+    v: Int,
+}
+
+fn ncint(v: Int) -> NcInt {
+    NcInt { v }
+}
+
+struct NoFoo {
+    copied: Int,
+    nocopy: NcInt,
+}
+
+fn no_foo(x: Int, y: Int) -> NoFoo {
+    NoFoo { copied: x, nocopy: ncint(y) }
+}
+
+struct MoveFoo {
+    copied: Int,
+    moved: Box<Int>,
+}
+
+fn move_foo(x: Int, y: Int) -> MoveFoo with Alloc {
+    MoveFoo { copied: x, moved: Box::new(y) }
+}
+
+struct DropNoFoo {
+    inner: NoFoo,
+} drop {}
+
+struct DropMoveFoo {
+    inner: MoveFoo,
+} drop {}
+
+fn check(c: Bool) with Panic {
+    if !c { Panic.panic("assert_eq failed") }
+}
+
+fn test0() with Alloc, Free, Panic {
+    let f = DropNoFoo { inner: no_foo(1, 2) };
+    let b = DropNoFoo { inner: NoFoo { nocopy: ncint(3), copied: f.inner.copied } };
+    let c = DropNoFoo { inner: NoFoo { nocopy: ncint(4), copied: f.inner.copied } };
+    check(f.inner.copied == 1);
+    check(f.inner.nocopy.v == 2);
+    check(b.inner.copied == 1);
+    check(b.inner.nocopy.v == 3);
+    check(c.inner.copied == 1);
+    check(c.inner.nocopy.v == 4);
+
+    let f = DropMoveFoo { inner: move_foo(5, 6) };
+    let b = DropMoveFoo { inner: MoveFoo { moved: Box::new(7), copied: f.inner.copied } };
+    let c = DropMoveFoo { inner: MoveFoo { moved: Box::new(8), copied: f.inner.copied } };
+    check(f.inner.copied == 5);
+    check(*f.inner.moved == 6);
+    check(b.inner.copied == 5);
+    check(*b.inner.moved == 7);
+    check(c.inner.copied == 5);
+    check(*c.inner.moved == 8);
+}
+
+fn test1() with Alloc, Free, Panic {
+    let f = move_foo(11, 12);
+    let b = MoveFoo { moved: Box::new(13), copied: f.copied };
+    let c = MoveFoo { copied: 14, moved: f.moved };
+    check(b.copied == 11);
+    check(*b.moved == 13);
+    check(c.copied == 14);
+    check(*c.moved == 12);
+}
+
+fn test2() with Panic {
+    let f = no_foo(21, 22);
+    let b = NoFoo { nocopy: ncint(23), copied: f.copied };
+    let c = NoFoo { copied: 24, nocopy: f.nocopy };
+    check(b.copied == 21);
+    check(b.nocopy.v == 23);
+    check(c.copied == 24);
+    check(c.nocopy.v == 22);
+}
+
+fn main() -> Int with Alloc, Free, Panic {
+    test0();
+    test1();
+    test2();
+    0
+}

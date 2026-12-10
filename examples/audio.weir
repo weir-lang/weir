@@ -1,0 +1,96 @@
+// audio: a real-time audio callback that bans allocation and
+// moves destruction out of the callback.
+//
+// The setup thread fills an inbox of patches and makes a reclaimer (four slots,
+// allocated at once) before the stream starts; both may allocate. The callback
+// runs under `realtime`, whose ground excludes the heap and blocking, so the
+// root heap's `Alloc` and `Free` cannot serve it: it pops a patch, swaps it into
+// the synth with `replace`, retires the displaced patch into the reclaimer (a
+// move into a slot it preallocated: no allocation, no lock, no destructor; the
+// destructor runs when the setup thread destroys the reclaimer) and renders one
+// period of eight `i16` samples into a `&mut [i16]` view of an inline array,
+// `[i16; 8]`, which lives in the frame: no allocation for the output either.
+// `RtFailsafe` makes a panic set a flag and halt, with no formatting and no
+// allocation.
+// `core/audio.w` is the same program in Core W.
+
+use std::buf::Buf;
+use std::retire::{Reclaimer};
+
+// A patch owns drop glue, so retiring it is a real decision, not a no-op.
+struct Patch: destruct {
+    gain: i16,
+} drop {
+    event("patch destroyed")
+}
+
+// The synth owns its active patch by value; its glue destroys the patch.
+struct Synth: destruct {
+    patch: Patch,
+    phase: i16,
+}
+
+// One frame: the next phase, scaled by the patch's gain. Wrapping arithmetic
+// performs nothing, so the callback's row stays inside `realtime`.
+fn frame(s: &mut Synth, out: &mut [i16], i: usize) requires i < out.len() {
+    s.phase +%= 1;
+    out[i] = s.phase *% s.patch.gain;
+}
+
+// A period: one frame per slot of the output. A counted `for` reads `out.len()`
+// once and performs no `diverge`, so `render` fits `realtime` for any period.
+fn render(s: &mut Synth, out: &mut [i16]) {
+    for i in 0..out.len() { frame(s, &mut *out, i) }
+}
+
+// The callback: no allocation, no `Free`, no blocking. The displaced patch is
+// retired by `retire_or_abort`, which halts through `Process` rather than
+// allocating when no slot is free. It may panic: an empty period is a broken
+// stream.
+fn audio_callback(
+    s: &mut Synth,
+    inbox: &mut Buf<Patch>,
+    rc: &mut Reclaimer<Patch>,
+    out: &mut [i16],
+) within realtime with Panic, Process {
+    if out.len() == 0 { Panic.panic("empty period") };
+    if let Some(p) = inbox.pop() {
+        let old = replace(&mut s.patch, p);
+        rc.retire_or_abort(old)
+    };
+    render(s, out)
+}
+
+// The entry wrapper: a panic sets the flag and halts. It runs within
+// `realtime` too, so the `Signal` and `Process` it hands `RtFailsafe` are known
+// to stay inside the limit the callback runs within.
+fn audio_entry(
+    s: &mut Synth,
+    inbox: &mut Buf<Patch>,
+    rc: &mut Reclaimer<Patch>,
+    out: &mut [i16],
+) within realtime with Signal, Process {
+    with RtFailsafe { audio_callback(s, inbox, rc, out) }
+}
+
+fn main() -> Int with Alloc, Signal, Process {
+    // setup thread: allocates freely
+    let s = Synth { patch: Patch { gain: 2 }, phase: 0 };
+    let inbox = Buf::with_capacity(1);
+    inbox.push(Patch { gain: 3 });
+    let rc: Reclaimer<Patch> = Reclaimer::new(4);
+    let out: [i16; 8] = [0; 8];
+
+    // one audio period: the callback swaps the patch in and renders eight frames
+    audio_entry(&mut s, &mut inbox, &mut rc, &mut out);
+
+    let total = 0;
+    for x in &out { total +%= Int::from(*x) }
+    // outside the callback: destroying the reclaimer runs the retired patch's destructor
+    destroy rc;
+    total
+}
+
+// `weir run examples/audio.weir` prints:
+//> outcome: value 108
+//> trace: patch destroyed, patch destroyed

@@ -1,0 +1,89 @@
+// std::regex at sizes the suite's step budget does not hold. A DFA that needs 2^12 states on
+// 3000 bytes clears its cache over and over and gives way to the Pike VM; the regex crate
+// 1.13.2 finds one match, 0..2998, there. Then a search per line over generated text, as grep
+// runs one: `count_lines` has no `Alloc` in its row, so the search allocates nothing, which the
+// checker proves; tests/native.rs `regex_long_native` runs this with `full` (2000 bytes of
+// text a line, 2000 lines) and std's answers were checked against the crate's on the same
+// text. With no argument, as the suite runs it, the sizes are small.
+use std::buf::{Buf};
+use std::bytes::{lines};
+use std::env::{arg};
+use std::regex::{Matches, Regex};
+use std::string::{println};
+
+fn compile(p: &[u8]) -> Regex with Alloc, Panic {
+    match Regex::new(p) {
+        Ok(re) => re,
+        Err(_e) => Panic.panic("does not compile"),
+    }
+}
+
+fn full() -> Bool with Env, Alloc {
+    match arg(0) {
+        Some(b) => b.as_bytes() == b"full",
+        None => false,
+    }
+}
+
+// The lines of `text` the regex matches, searching each line on its own.
+fn count_lines(re: &mut Regex, text: &[u8]) -> usize {
+    let n: usize = 0;
+    for line in lines(text) { if re.is_match(line) { n +%= 1 } }
+    n
+}
+
+// A pseudo-random line of words, with an address in about one line of seven.
+fn text(lines: usize, width: usize) -> Buf<u8> with Alloc {
+    let t: Buf<u8> = Buf::new();
+    let x: u64 = 88172645463325252;
+    for l in 0..lines {
+        let w: usize = 0;
+        while w < width {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let k = (x % 26).wrap::<u8>();
+            t.push(b'a' +% k);
+            w +%= 1;
+            if x % 7 == 0 {
+                t.push(b' ');
+                w +%= 1;
+            }
+        }
+        if l % 7 == 3 { t.extend_from_bytes(b" bob@example.com") };
+        t.push(b'\n');
+    }
+    t
+}
+
+fn main() with Alloc, Panic, Stdout, Env {
+    let big = full();
+    let re = if big {
+        compile(b"(a|b)*a(a|b)(a|b)(a|b)(a|b)(a|b)(a|b)(a|b)(a|b)(a|b)(a|b)(a|b)")
+    } else {
+        compile(b"(a|b)*a(a|b)(a|b)(a|b)")
+    };
+    let h: Buf<u8> = Buf::new();
+    let n: u32 = if big { 3000 } else { 24 };
+    for i in 0..n { h.push(if (i *% 7919) % 13 < 6 { b'a' } else { b'b' }) }
+    let it = Matches::new();
+    let count: usize = 0;
+    let last: usize = 0;
+    while let Some(m) = it.next(&mut re, h.as_bytes()) {
+        count +%= 1;
+        last = m.end();
+    }
+    println(&f"{count} match, ending at {last}");
+    let t = text(if big { 2000 } else { 4 }, if big { 2000 } else { 12 });
+    // `\w` is Unicode's, whose classes the interpreter is slow to compile: ASCII words then.
+    let mail = compile(if big { b"\\w+@\\w+\\.com" } else { b"[a-z]+@[a-z]+\\.com" });
+    let caps = compile(b"(?i)BOB@");
+    println(
+        &f"{count_lines(&mut mail, t.as_bytes())} lines with an address, {count_lines(&mut caps, t.as_bytes())} with bob",
+    );
+}
+
+//> 1 match, ending at 24
+//> 1 lines with an address, 1 with bob
+//> outcome: value ()
+//> trace:

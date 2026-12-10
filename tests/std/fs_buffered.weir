@@ -1,0 +1,329 @@
+// `std::fs::BufferedWriter` under `std::memfs::MemFs`, through `Faults`, an `Fs` that forwards
+// every op, counts the file writes and fails the one numbered `fail` (from 1): the script's 131
+// writes, small, one past two buffers, small again, cost the file 4; a full buffer waits for
+// the next write; a failed `write_all` leaves the writer as it was, so the same call again puts
+// the bytes where they belong and the file is exactly what the script wrote, whichever of its
+// writes failed; a failed write in `close` is its answer; an abort past a live writer closes the
+// file with what it held unwritten; and `write_fmt` formats a text past a buffer into it a window
+// at a time, a failed write of what it held or of a window leaving it undone.
+use std::buf::{Buf};
+use std::fs::{Fs, Dir, BufferedWriter, WRITE_BUFFER};
+use std::error::{ErrorKind, InputOutputError, NotFound};
+use std::memfs::{MemFs, root};
+use std::test::{assert, assert_eq};
+
+// Forwards each op to the `Fs` outside, but answers `EIO` to the write numbered `fail`.
+handler Faults(writes: &Atomic<Int>, fail: Int): shared strict cross for Fs with
+    Fs portable,
+    Alloc portable,
+{
+    once fn open_errno(dir: &Fd, path: &[u8], flags: Int) cont k {
+        let r = open_errno(dir, path, flags) on_abort {
+            cancel k;
+        };
+        resume k(r)
+    }
+    once fn read_at_errno(f: &Fd, b: &mut [u8], off: usize) cont k {
+        let r = read_at_errno(f, b, off) on_abort {
+            cancel k;
+        };
+        resume k(r)
+    }
+    once fn write_at_errno(f: &Fd, b: &[u8], off: usize) cont k {
+        let n = self.writes.fetch_add(1, SeqCst) +% 1;
+        if n == self.fail {
+            resume k(Err(5))
+        } else {
+            let r = write_at_errno(f, b, off) on_abort {
+                cancel k;
+            };
+            resume k(r)
+        }
+    }
+    once fn sync_errno(f: &Fd) cont k {
+        let r = sync_errno(f) on_abort {
+            cancel k;
+        };
+        resume k(r)
+    }
+    once fn size_errno(f: &Fd) cont k {
+        let r = size_errno(f) on_abort {
+            cancel k;
+        };
+        resume k(r)
+    }
+    once fn mkdir_errno(dir: &Fd, path: &[u8]) cont k {
+        let r = mkdir_errno(dir, path) on_abort {
+            cancel k;
+        };
+        resume k(r)
+    }
+    once fn remove_errno(dir: &Fd, path: &[u8]) cont k {
+        let r = remove_errno(dir, path) on_abort {
+            cancel k;
+        };
+        resume k(r)
+    }
+    once fn rename_errno(dir: &Fd, from: &[u8], to: &[u8]) cont k {
+        let r = rename_errno(dir, from, to) on_abort {
+            cancel k;
+        };
+        resume k(r)
+    }
+    once fn list_errno(dir: &Fd, b: &mut [u8], at: usize) cont k {
+        let r = list_errno(dir, b, at) on_abort {
+            cancel k;
+        };
+        resume k(r)
+    }
+    once fn metadata_errno(dir: &Fd, path: &[u8], b: &mut [u8]) cont k {
+        let r = metadata_errno(dir, path, b) on_abort {
+            cancel k;
+        };
+        resume k(r)
+    }
+    once fn symlink_metadata_errno(dir: &Fd, path: &[u8], b: &mut [u8]) cont k {
+        let r = symlink_metadata_errno(dir, path, b) on_abort {
+            cancel k;
+        };
+        resume k(r)
+    }
+    once fn fd_metadata_errno(f: &Fd, b: &mut [u8]) cont k {
+        let r = fd_metadata_errno(f, b) on_abort {
+            cancel k;
+        };
+        resume k(r)
+    }
+    once fn read_link_errno(dir: &Fd, path: &[u8], b: &mut [u8]) cont k {
+        let r = read_link_errno(dir, path, b) on_abort {
+            cancel k;
+        };
+        resume k(r)
+    }
+    once fn symlink_errno(dir: &Fd, original: &[u8], link: &[u8]) cont k {
+        let r = symlink_errno(dir, original, link) on_abort {
+            cancel k;
+        };
+        resume k(r)
+    }
+    linear fn close_errno(fd: Fd) cont k {
+        resume k(close_errno(fd))
+    }
+}
+
+// The bytes the script's writes are cut from, each byte its offset's low bits, so a piece out of
+// place shows.
+fn pattern() -> Buf<u8> with Alloc {
+    let b: Buf<u8> = Buf::new();
+    for i in 0..20000 { b.push((i *% 7).wrap::<u8>()) };
+    b
+}
+
+// Writes `data` to `w` and appends it to `want`; a failed write is made once more. The count of
+// failures.
+fn write(w: &mut BufferedWriter, data: &[u8], want: &mut Buf<u8>) -> Int with Fs, Alloc, Panic {
+    want.extend_from_bytes(data);
+    if w.write_all(data).is_ok() { return 0 };
+    w.write_all(data).expect("the second write");
+    1
+}
+
+// The script: 100 pieces of 100 bytes, one of 20,000 (past two buffers, whatever is held), 30
+// pieces of 100, each from its own offset in `pat`, written to `w` and appended to `want`. The
+// count of writes that failed once.
+fn script(w: &mut BufferedWriter, pat: &[u8], want: &mut Buf<u8>) -> Int with Fs, Alloc, Panic {
+    let failed = 0;
+    for i in 0..100 { failed += write(w, &pat[i..i + 100], want) };
+    failed += write(w, &pat[..20000], want);
+    for i in 0..30 { failed += write(w, &pat[i * 3..i * 3 + 100], want) };
+    failed
+}
+
+// Runs the script into `path` beneath `dir` and closes the file: the failures, and the close's
+// answer.
+fn run(dir: &Dir, path: &[u8], want: &mut Buf<u8>) -> (Int, Result<Unit, ErrorKind>) with
+    Fs,
+    Alloc,
+    Panic,
+{
+    let pat = pattern();
+    let Ok(f) = dir.create(path) else { Panic.panic("create") };
+    let w = f.buffered();
+    let failed = script(&mut w, pat.as_bytes(), want);
+    (failed, w.close())
+}
+
+// The script under `Faults` failing write `fail`: the writes the file saw, the failures, the
+// close's answer, and whether the file holds exactly what was written.
+fn faulted(fail: Int) -> (Int, Int, Result<Unit, ErrorKind>, Bool) with Alloc, Loopback, Panic {
+    let writes = atomic(0);
+    let out = (0, 0, Ok(()), false);
+    with MemFs(slots()) {
+        let dir = root().expect("root");
+        with Faults(&writes, fail) {
+            let want: Buf<u8> = Buf::new();
+            let (failed, closed) = run(&dir, b"out", &mut want);
+            let got = dir.read_all(b"out").expect("read back");
+            out = (0, failed, closed, got.as_bytes() == want.as_bytes())
+        }
+    };
+    let (_, failed, closed, same) = out;
+    (writes.load(SeqCst), failed, closed, same)
+}
+
+fn main() -> Int with Alloc, Loopback, Panic {
+    let (writes, failed, closed, same) = faulted(0);
+    if failed == 0 && closed.is_ok() && same { event("131 writes, the file exact") };
+    writes
+}
+
+#[test]
+fn a_full_buffer_waits_for_the_next_write() with Alloc, Loopback, Panic {
+    let writes = atomic(0);
+    with MemFs(slots()) {
+        let dir = root().expect("root");
+        with Faults(&writes, 0) {
+            let Ok(f) = dir.create(b"out") else { Panic.panic("create") };
+            let w = f.buffered();
+            let piece = [b'x'; 64];
+            for _i in 0..WRITE_BUFFER / 64 { w.write_all(&piece).expect("write") };
+            assert_eq(writes.load(SeqCst), 0);
+            w.close().expect("close");
+            let got = dir.read_all(b"out").expect("read back");
+            assert_eq(got.len(), WRITE_BUFFER)
+        }
+    };
+    assert_eq(writes.load(SeqCst), 1)
+}
+
+// The script with write `fail` failing once and made again, which the file saw as `seen`
+// writes: it holds exactly what was written.
+fn retried(fail: Int, seen: Int) with Alloc, Loopback, Panic {
+    let (writes, failed, closed, same) = faulted(fail);
+    assert_eq(writes, seen);
+    assert_eq(failed, 1);
+    assert(closed.is_ok(), "the close failed");
+    assert_eq(same, true)
+}
+
+#[test]
+fn a_failed_write_of_a_buffer_a_small_write_filled_is_retried() with Alloc, Loopback, Panic {
+    retried(1, 5)
+}
+
+#[test]
+fn a_failed_write_of_a_buffer_a_large_write_filled_is_retried() with Alloc, Loopback, Panic {
+    retried(2, 5)
+}
+
+// The buffer the large write filled went to the file before its rest failed: the second call
+// writes it again at the same offset.
+#[test]
+fn a_failed_write_of_a_large_writes_rest_is_retried() with Alloc, Loopback, Panic {
+    retried(3, 6)
+}
+
+#[test]
+fn a_failed_write_at_close_is_its_answer() with Alloc, Loopback, Panic {
+    let (writes, failed, closed, same) = faulted(4);
+    assert_eq(writes, 4);
+    assert_eq(failed, 0);
+    assert_eq(closed.err(), Some(InputOutputError));
+    assert_eq(same, false)
+}
+
+// Holds a few bytes, then a `?` leaves with the writer live.
+fn held_then_abort(dir: &Dir) -> Result<Unit, ErrorKind> with Fs {
+    let w = dir.create(b"out")?.buffered();
+    w.write_all(b"held")?;
+    let _missing = dir.open(b"missing")?;
+    w.close()
+}
+
+#[test]
+fn an_abort_closes_without_writing_what_was_held() with Alloc, Loopback, Panic {
+    with MemFs(slots()) {
+        let dir = root().expect("root");
+        assert_eq(held_then_abort(&dir).err(), Some(NotFound));
+        let got = dir.read_all(b"out").expect("read back");
+        assert_eq(got.len(), 0)
+    }
+}
+
+// `n` letters from `from` on, a to z and around again: text, so `Display for &[u8]` writes it
+// as one run.
+fn letters(n: usize, from: usize) -> Buf<u8> with Alloc {
+    let b: Buf<u8> = Buf::new();
+    for i in 0..n { b.push(((i +% from) % 26).wrap::<u8>() +% b'a') };
+    b
+}
+
+// `head:` held, then `&f"{a}|{b}"`, past a buffer, by `write_fmt`, made once more when it fails,
+// then a short text and the close: the failures, and the close's answer.
+fn fmt_script(dir: &Dir, a: &[u8], b: &[u8]) -> (Int, Result<Unit, ErrorKind>) with Fs, Panic {
+    let Ok(f) = dir.create(b"out") else { Panic.panic("create") };
+    let w = f.buffered();
+    w.write_all(b"head:").expect("head");
+    let failed = 0;
+    if w.write_fmt(&f"{a}|{b}").is_err() {
+        failed += 1;
+        w.write_fmt(&f"{a}|{b}").expect("the second write")
+    };
+    w.write_fmt(&f" {failed} tail").expect("tail");
+    (failed, w.close())
+}
+
+// `fmt_script` under `Faults` failing write `fail`: the writes the file saw, the failures, and
+// whether the closed file holds exactly the text.
+fn fmt_faulted(fail: Int) -> (Int, Int, Bool) with Alloc, Loopback, Panic {
+    let writes = atomic(0);
+    let out = (0, false);
+    with MemFs(slots()) {
+        let dir = root().expect("root");
+        let a = letters(5000, 0);
+        let b = letters(5000, 7);
+        with Faults(&writes, fail) {
+            let (failed, closed) = fmt_script(&dir, a.as_bytes(), b.as_bytes());
+            closed.expect("close");
+            let want: Buf<u8> = Buf::new();
+            want.extend_from_bytes(b"head:");
+            want.extend_from_bytes(a.as_bytes());
+            want.push(b'|');
+            want.extend_from_bytes(b.as_bytes());
+            want.extend_from_bytes(if failed == 0 { b" 0 tail" } else { b" 1 tail" });
+            let got = dir.read_all(b"out").expect("read back");
+            out = (failed, got.as_bytes() == want.as_bytes())
+        }
+    };
+    let (failed, same) = out;
+    (writes.load(SeqCst), failed, same)
+}
+
+// What was held, one window of the text, the rest with the close: three writes.
+#[test]
+fn write_fmt_formats_past_a_buffer_into_it_a_window_at_a_time() with Alloc, Loopback, Panic {
+    let (writes, failed, same) = fmt_faulted(0);
+    assert_eq(writes, 3);
+    assert_eq(failed, 0);
+    assert_eq(same, true)
+}
+
+#[test]
+fn a_failed_write_of_what_was_held_leaves_write_fmt_undone() with Alloc, Loopback, Panic {
+    let (writes, failed, same) = fmt_faulted(1);
+    assert_eq(writes, 4);
+    assert_eq(failed, 1);
+    assert_eq(same, true)
+}
+
+// What was held is in the file before the window fails: the second call writes no hold again.
+#[test]
+fn a_failed_window_leaves_write_fmt_undone() with Alloc, Loopback, Panic {
+    let (writes, failed, same) = fmt_faulted(2);
+    assert_eq(writes, 4);
+    assert_eq(failed, 1);
+    assert_eq(same, true)
+}
+
+//> outcome: value 4
+//> trace: 131 writes, the file exact

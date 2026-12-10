@@ -1,0 +1,42 @@
+// `std::net::Blocking`'s file ops observe `stop()` like its network calls (decision 4261): before
+// the stop, opening a missing file beneath the working directory answers `Err(NotFound)`; after
+// it, that open and a listing of the directory (`names`) answer `Err(Cancelled)` without a system call, and the
+// directory's drop still runs and closes it.
+use std::net::{Blocking};
+use std::fs::{cwd};
+use std::error::{ErrorKind};
+
+fn main() -> Int with Alloc, Reactor, Sys, Threads, Panic {
+    let name = [0u8; 9];
+    name.put_str(0, "gone.file");
+    match cwd() {
+        Ok(d) => {
+            let closed = 0;
+            with Blocking(slots(), atomic(false)) {
+                match d.open(&name) {
+                    Ok(_f) => event("opened"),
+                    Err(NotFound) => event("missing"),
+                    Err(_) => event("failed"),
+                };
+                stop();
+                match d.open(&name) {
+                    Ok(_f) => event("opened"),
+                    Err(Cancelled) => event("cancelled"),
+                    Err(_) => event("failed"),
+                };
+                match d.names() {
+                    Ok(_) => event("listed"),
+                    Err(Cancelled) => event("cancelled"),
+                    Err(_) => event("failed"),
+                };
+                destroy d;
+                closed = 1
+            };
+            closed
+        },
+        Err(e) => e.errno().unwrap_or(0),
+    }
+}
+
+//> outcome: value 1
+//> trace: missing, cancelled, cancelled

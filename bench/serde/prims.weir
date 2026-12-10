@@ -1,0 +1,181 @@
+// json-benchmark's helper types (src/color.rs, src/prim_str.rs, src/empty.rs, src/enums.rs), each
+// encoded as its Rust `Serialize` impl writes it: a `Color` as six uppercase hex digits, a
+// `PrimStr` as its number in decimal inside a string, an `Array` as an empty tuple (`[]` in JSON,
+// nothing in bincode), and an `enum_str!` enum as its string.
+use std::bytes::{decimal_tail};
+use std::cmp::{Eq, Hash, DeriveEq, DeriveHash};
+use std::codec::{Encode, Decode, Encoder, Decoder};
+use std::map::{HashMap};
+
+/// The longest string [`read_short`] reads.
+pub const SHORT: usize = 24;
+
+/// The string the decoder holds next, read into `b`: its length, which must be at most `SHORT`.
+pub fn read_short(b: &mut [u8; SHORT], what: Str) -> usize with Decoder {
+    let n = read_str();
+    if n > SHORT { invalid(what) };
+    read_into(&mut b[..n]);
+    n
+}
+
+/// An RGB colour, `0xRRGGBB`.
+pub struct Color: copy {
+    pub v: u32,
+}
+
+// The uppercase hex digit of `d < 16`.
+fn hex(d: u32) -> u8 {
+    if d < 10 { b'0' +% d.wrap::<u8>() } else { b'A' -% 10 +% d.wrap::<u8>() }
+}
+
+impl Encode for Color {
+    fn encode(&self) with Encoder {
+        let v = self.v;
+        let b = [
+            hex(v >> 20 & 15),
+            hex(v >> 16 & 15),
+            hex(v >> 12 & 15),
+            hex(v >> 8 & 15),
+            hex(v >> 4 & 15),
+            hex(v & 15),
+        ];
+        write_str(&b)
+    }
+}
+
+// As Rust's `u32::from_str_radix(s, 16)`: an optional `+`, then one or more hex digits, the value
+// fitting a `u32`.
+impl Decode for Color {
+    fn decode() -> Color with Decoder, Alloc {
+        let b = [0u8; SHORT];
+        let n = read_short(&mut b, "color string");
+        let i = if n > 0 && b[0] == b'+' { 1 } else { 0 };
+        if i == n { invalid("color string") };
+        let v = 0;
+        while i < n && i < SHORT {
+            let c = b[i];
+            let d = if c >= b'0' && c <= b'9' {
+                c -% b'0'
+            } else if c >= b'A' && c <= b'F' {
+                c -% b'A' +% 10
+            } else if c >= b'a' && c <= b'f' {
+                c -% b'a' +% 10
+            } else {
+                invalid("color string")
+            };
+            if v > 268435455 { invalid("color string") };
+            v = v << 4 | u32::from(d);
+            i +%= 1
+        };
+        Color { v: v }
+    }
+}
+
+/// A number written as a string; json-benchmark's `PrimStr<T>` at the two widths it is used at.
+pub struct PrimStr<T>: copy {
+    pub v: T,
+}
+
+// Map keys (citm's `IdStr`), as Rust's derived `Eq` and the `Ord` its `BTreeMap` sorts by.
+impl<T: Eq> Eq for PrimStr<T> = DeriveEq;
+
+impl<T: Hash> Hash for PrimStr<T> = DeriveHash;
+
+fn write_decimal(u: u64) with Encoder {
+    let d = [0u8; 21];
+    let k = decimal_tail(&mut d, false, u);
+    write_str(&d[k..])
+}
+
+// As Rust's `u64::from_str`: an optional `+`, then one or more decimal digits, at most `max`.
+fn read_decimal(max: u64) -> u64 with Decoder {
+    let b = [0u8; SHORT];
+    let n = read_short(&mut b, "number represented as string");
+    let i = if n > 0 && b[0] == b'+' { 1 } else { 0 };
+    if i == n { invalid("number represented as string") };
+    let v = 0;
+    while i < n && i < SHORT {
+        let c = b[i];
+        if c < b'0' || c > b'9' { invalid("number represented as string") };
+        let d = u64::from(c -% b'0');
+        let room = max -% d;
+        if v > room / 10 { invalid("number represented as string") };
+        v = v *% 10 +% d;
+        i +%= 1
+    };
+    v
+}
+
+impl Encode for PrimStr<u64> {
+    fn encode(&self) with Encoder {
+        write_decimal(self.v)
+    }
+}
+
+impl Decode for PrimStr<u64> {
+    fn decode() -> PrimStr<u64> with Decoder, Alloc {
+        PrimStr { v: read_decimal(u64::MAX) }
+    }
+}
+
+impl Encode for PrimStr<u32> {
+    fn encode(&self) with Encoder {
+        write_decimal(u64::from(self.v))
+    }
+}
+
+impl Decode for PrimStr<u32> {
+    fn decode() -> PrimStr<u32> with Decoder, Alloc {
+        PrimStr { v: read_decimal(u64::from(u32::MAX)).wrap::<u32>() }
+    }
+}
+
+/// json-benchmark's `empty::Array`: an array that is always empty.
+pub struct Array: copy {}
+
+impl Encode for Array {
+    fn encode(&self) with Encoder {
+        begin_tuple(0);
+        end_tuple()
+    }
+}
+
+impl Decode for Array {
+    fn decode() -> Array with Decoder, Alloc {
+        read_tuple(0);
+        read_tuple_end();
+        Array {}
+    }
+}
+
+/// The value the decoder holds next.
+pub fn next<T: Decode>() -> T with Decoder, Alloc {
+    T::decode()
+}
+
+/// A map keyed by `String`, as `HashMap<K, V>`'s `Decode` reads one: that impl takes `copy` keys
+/// only (R-Canon: its `insert` writes the storage behind an owning key). A key read twice keeps
+/// its last value, as serde's `BTreeMap` does.
+pub fn map<K: Decode + Hash + Eq + drops {Alloc}, V: Decode + drops {Alloc}>() -> HashMap<K, V> with
+    Decoder,
+    Alloc,
+{
+    let m: HashMap<K, V> = HashMap::new();
+    match read_map() {
+        Some(n) => for _ in 0..n {
+            read_key();
+            let k = K::decode();
+            read_value();
+            let v = V::decode();
+            let _old = m.insert(k, v);
+        },
+        None => while next_key() {
+            let k = K::decode();
+            read_value();
+            let v = V::decode();
+            let _old = m.insert(k, v);
+        },
+    };
+    read_map_end();
+    m
+}

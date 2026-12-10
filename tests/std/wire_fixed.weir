@@ -1,0 +1,130 @@
+// `std::wire`'s fixed-width appenders and reads: each width and sign in both byte orders is the
+// bytes `store_le`/`store_be` write and reads back to its value; floats keep their bits (a NaN's
+// payload too); a read with fewer bytes left than it takes is `None` and leaves the cursor where
+// it was, so reading again after more bytes have come works; length-prefixed byte strings are
+// views of the input, two of which live together, and a length past what remains is `Short`;
+// and the appenders serve a `Buf` in an arena as one on the heap.
+use std::buf::{Buf};
+use std::test::{assert, assert_eq};
+use std::wire::{Cursor, Short};
+use std::wire::{put_u8, put_i8, put_u16_le, put_u16_be, put_i16_le, put_i16_be};
+use std::wire::{put_u32_le, put_u32_be, put_i32_le, put_i32_be};
+use std::wire::{put_u64_le, put_u64_be, put_i64_le, put_i64_be};
+use std::wire::{put_f32_le, put_f32_be, put_f64_le, put_f64_be, put_bytes, put_varint};
+
+// A record of every width, written once.
+fn record(out: &mut Buf<u8>) with Alloc {
+    put_u8(out, 0xab);
+    put_i8(out, -2);
+    put_u16_le(out, 0x0102);
+    put_u16_be(out, 0x0102);
+    put_i16_le(out, -300);
+    put_i16_be(out, -300);
+    put_u32_le(out, 0x01020304);
+    put_u32_be(out, 0x01020304);
+    put_i32_le(out, -70000);
+    put_i32_be(out, -70000);
+    put_u64_le(out, 0x0102030405060708);
+    put_u64_be(out, 0x0102030405060708);
+    put_i64_le(out, i64::MIN);
+    put_i64_be(out, -1);
+    put_f32_le(out, 1.5);
+    put_f32_be(out, -0.0);
+    put_f64_le(out, f64::from_bits(0x7ff8000000000123));
+    put_f64_be(out, 2.25);
+}
+
+// Reads the record back, every value checked: the bytes it took.
+fn read(b: &[u8]) -> Option<usize> with Alloc, Panic {
+    let c = Cursor::new(b);
+    assert_eq(c.get_u8()?, 0xab);
+    assert_eq(c.get_i8()?, -2);
+    assert_eq(c.get_u16_le()?, 0x0102);
+    assert_eq(c.get_u16_be()?, 0x0102);
+    assert_eq(c.get_i16_le()?, -300);
+    assert_eq(c.get_i16_be()?, -300);
+    assert_eq(c.get_u32_le()?, 0x01020304);
+    assert_eq(c.get_u32_be()?, 0x01020304);
+    assert_eq(c.get_i32_le()?, -70000);
+    assert_eq(c.get_i32_be()?, -70000);
+    assert_eq(c.get_u64_le()?, 0x0102030405060708);
+    assert_eq(c.get_u64_be()?, 0x0102030405060708);
+    assert_eq(c.get_i64_le()?, i64::MIN);
+    assert_eq(c.get_i64_be()?, -1);
+    assert_eq(c.get_f32_le()?.to_bits(), 1.5f32.to_bits());
+    assert_eq(c.get_f32_be()?.to_bits(), 0x80000000);
+    assert_eq(c.get_f64_le()?.to_bits(), 0x7ff8000000000123);
+    assert_eq(c.get_f64_be()?.to_bits(), 2.25f64.to_bits());
+    assert(c.is_empty(), "bytes left after the record");
+    Some(c.position())
+}
+
+fn main() -> usize with Alloc, Panic {
+    let out: Buf<u8> = Buf::new();
+    record(&mut out);
+    let b = out.as_bytes();
+    // The byte orders are the built-in windows'.
+    let w = [0u8; 8];
+    store_le(&mut w, 0, 0x0102030405060708u64);
+    assert_eq(&b[26..34], &w[..]);
+    store_be(&mut w, 0, 0x0102030405060708u64);
+    assert_eq(&b[34..42], &w[..]);
+    assert_eq(&b[2..6], b"\x02\x01\x01\x02");
+    let n = read(b).expect("the record reads back");
+    assert_eq(n, b.len());
+    // Every proper prefix stops at the value it cuts, and the cursor stays before it.
+    for k in 0..b.len() {
+        assert(read(&b[..k]).is_none(), "a cut record reads");
+    }
+    let c = Cursor::new(&b[..3]);
+    assert_eq(c.get_u16_le(), Some(0xfeab));
+    assert_eq(c.get_u16_le(), None);
+    assert_eq(c.position(), 2);
+    assert_eq(c.get_u8(), Some(0x02));
+    assert_eq(c.get_u8(), None);
+    assert_eq(c.remaining(), 0);
+    // Byte strings: views of the input, the second taken while the first is live.
+    let s: Buf<u8> = Buf::new();
+    put_bytes(&mut s, b"key");
+    put_bytes(&mut s, b"");
+    put_bytes(&mut s, b"value");
+    assert_eq(s.len(), 11);
+    let c = Cursor::new(s.as_bytes());
+    let k = c.get_bytes().expect("key");
+    let e = c.get_bytes().expect("empty");
+    let v = c.get_bytes().expect("value");
+    assert_eq(k, b"key");
+    assert_eq(e.len(), 0);
+    assert_eq(v, b"value");
+    assert(c.is_empty(), "bytes after the strings");
+    // A length past what remains is `Short`, however large; the cursor stays at the length.
+    let cut = Cursor::new(&s.as_bytes()[..9]);
+    let _ = cut.get_bytes();
+    let _ = cut.get_bytes();
+    assert_eq(cut.position(), 5);
+    assert(cut.get_bytes() == Err(Short), "a cut string reads");
+    assert_eq(cut.position(), 5);
+    let huge: Buf<u8> = Buf::new();
+    put_varint(&mut huge, u64::MAX);
+    let h = Cursor::new(huge.as_bytes());
+    // On a 64-bit target the length fits `usize` and the bytes are missing.
+    assert(h.get_bytes() == Err(Short), "a huge length");
+    assert_eq(h.position(), 0);
+    let t = Cursor::new(b"\x05ab");
+    assert_eq(t.take(2), Some(&b"\x05a"[..]));
+    assert_eq(t.take(2), None);
+    assert_eq(t.take(1), Some(&b"b"[..]));
+    // A `Buf` in an arena takes the same appenders.
+    let ar = arena();
+    let m = with ar {
+        let a: Buf<u8> = Buf::new();
+        record(&mut a);
+        put_bytes(&mut a, b"arena");
+        a.len()
+    };
+    assert_eq(m, b.len() + 6);
+    b.len() + s.len()
+}
+
+//> outcome: value 93
+//> trace:

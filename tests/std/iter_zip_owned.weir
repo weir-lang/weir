@@ -1,0 +1,72 @@
+// `zip` of two owned sources of different lengths (decision 7041: `Zip` takes any items):
+// `Word`s and `String`s from `Buf::into_iter()`, whose pull is `with Free`, and `Int`s. The item
+// of the first source pulled when the second has ended is destroyed there, once; the items left
+// in either source are destroyed with the `Zip`.
+// A leak ends the run in `violation[explicit-drop]`, an item destroyed twice in a
+// `region-liveness` or `raw` violation, and either is a different outcome and trace.
+use std::buf::{Buf};
+use std::iter::{Iterator};
+use std::string::{String, println};
+
+// A `String` that traces `dN` when destroyed, N its length.
+struct Word {
+    s: String,
+} drop {
+    let n = self.s.byte_len();
+    if n == 1 {
+        event("d1")
+    } else if n == 2 {
+        event("d2")
+    } else if n == 3 {
+        event("d3")
+    } else {
+        event("d4")
+    }
+}
+
+fn words() -> Buf<Word> with Alloc {
+    let xs: Buf<Word> = Buf::new();
+    xs.push(Word { s: String::from_str("a") });
+    xs.push(Word { s: String::from_str("bb") });
+    xs.push(Word { s: String::from_str("ccc") });
+    xs.push(Word { s: String::from_str("dddd") });
+    xs
+}
+
+fn strings() -> Buf<String> with Alloc {
+    let xs: Buf<String> = Buf::new();
+    xs.push(String::from_str("a"));
+    xs.push(String::from_str("bb"));
+    xs.push(String::from_str("ccc"));
+    xs.push(String::from_str("dddd"));
+    xs
+}
+
+fn main() -> Int with Alloc, Stdout {
+    event("longer first");
+    for p in words().into_iter().zip(words().into_iter().skip(2)) {
+        println(&p.0.s);
+        println(&p.1.s);
+    };
+    event("shorter first");
+    for p in words().into_iter().skip(3).zip(words().into_iter()) {
+        println(&p.0.s);
+        println(&p.1.s);
+    };
+    event("strings");
+    let n = 0usize;
+    for p in strings().into_iter().zip(strings().into_iter().skip(1)) {
+        n = n *% 10 +% p.0.byte_len() *% p.1.byte_len()
+    };
+    for p in (1..4).iter().zip((5..9).iter()) { n = n *% 10 +% (p.1 -% p.0).wrap::<usize>() };
+    n.wrap::<Int>()
+}
+
+//> a
+//> ccc
+//> bb
+//> dddd
+//> dddd
+//> a
+//> outcome: value 272444
+//> trace: longer first, d1, d2, d1, d3, d2, d4, d3, d4, shorter first, d1, d2, d3, d4, d1, d4, d3, d2, strings

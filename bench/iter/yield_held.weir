@@ -1,0 +1,66 @@
+// yield_linear.weir with a sink that holds the producer's continuation: `Sum` puts it in a
+// queue and resumes the one it takes back out, so every element suspends the producer and the
+// two stages above the sink, whose clauses resume in tail position and run in place
+// (docs/core.md §1.3). The cost of a true suspension, measured.
+const ROUNDS: Int = 200;
+const N: Int = 1000000;
+
+effect Push {
+    linear fn yield(x: Int);
+    fn total() -> Int;
+}
+
+handler Sum(mut t: Int, mut q: Queue<Unit, linear>) for Push {
+    fn yield(x) cont k {
+        self.t +%= x;
+        push(self.q, k);
+        let j = pop(self.q);
+        resume j(())
+    }
+    fn total() {
+        self.t
+    }
+    finally {
+        drop_empty(self.q)
+    }
+}
+
+handler Square: shared for Push with down: Push {
+    fn yield(x) cont k {
+        down.yield(x *% x);
+        resume k(())
+    }
+    fn total() {
+        down.total()
+    }
+}
+
+handler Thirds: shared for Push with down: Push {
+    fn yield(x) cont k {
+        if x % 3 == 0 { down.yield(x) }
+        resume k(())
+    }
+    fn total() {
+        down.total()
+    }
+}
+
+fn produce(n: Int) with Push {
+    for x in 0..n { yield(x) }
+}
+
+fn main() -> Int {
+    let s = 0;
+    for r in 0..ROUNDS {
+        let t = with Sum(0, queue()) {
+            with Thirds {
+                with Square {
+                    produce(N +% r);
+                    total()
+                }
+            }
+        };
+        s +%= t
+    }
+    s
+}

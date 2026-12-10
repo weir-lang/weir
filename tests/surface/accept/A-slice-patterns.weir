@@ -1,0 +1,127 @@
+// surface-only A-slice-patterns ✅ slice patterns with a rest (round r12553): `[p, q]`, `[p, .., q]` and `[head, tail @ ..]` over `&[T]`, `&mut [T]` and a byte view, tested by length then read with the proved element and range forms, so no `Panic`; element binders borrow (`&T`, `&mut T`, two disjoint `&mut`s at once, each borrowed in its arm so a guard may read the view), a rest binds a view; a byte-string literal among slice patterns is the slice of its bytes; `..` over an array stands for the elements its length leaves; `let … else`, `if let`, `while let`, nesting in tuples, variants and other slices; the scrutinee is evaluated once; the arm knows the length its pattern tested (`w[w.len() - 1]` with no `Panic`)
+//~ OUTCOME value 3010146
+enum Tok {
+    Num(u32),
+    Plus,
+}
+
+struct Counter {
+    n: u32,
+}
+
+fn kind(w: &[u8]) -> u32 {
+    match w {
+        [b'*', rest @ ..] => rest.len().wrap::<u32>(),
+        [b'/', ..] => 100,
+        b"oct" => 7,
+        [b'x', .., b'y'] => 300,
+        [] => 400,
+        _ => 0,
+    }
+}
+
+fn sum(w: &[u32]) -> u32 {
+    match w {
+        [head, tail @ ..] => *head +% sum(tail),
+        [] => 0,
+    }
+}
+
+fn shape(w: &[u32]) -> u32 {
+    match w {
+        [] => 0,
+        [x] => *x,
+        [a, b] => *a +% *b,
+        [first, .., last] => *first *% *last,
+    }
+}
+
+fn ends(w: &[u32]) -> u32 {
+    match w {
+        [_, _, ..] => w[0] +% w[w.len() - 1],
+        _ => 0,
+    }
+}
+
+fn bump(w: &mut [u32]) -> u32 {
+    match w {
+        [a, .., b] => {
+            *a +%= 100;
+            *b +%= 200;
+            *a +% *b
+        },
+        _ => 0,
+    }
+}
+
+fn guarded(w: &mut [u32]) -> u32 {
+    match w {
+        [x, ..] if w.len() > 3 => {
+            *x +%= 1;
+            *x
+        },
+        [.., 1..=2] => 2,
+        [_, r @ ..] => r.len().wrap::<u32>(),
+        [] => 0,
+    }
+}
+
+fn strip(w: &[u8]) -> Option<&[u8]> {
+    let [b'[', inner @ .., b']'] = w else { return None };
+    Some(inner)
+}
+
+fn count_x(w: &[u8]) -> u32 {
+    let n = 0u32;
+    let rest = w;
+    while let [b'x', tail @ ..] = rest {
+        n +%= 1;
+        rest = tail;
+    }
+    n
+}
+
+fn eval(ts: &[Tok]) -> u32 {
+    match ts {
+        [Num(a), Plus, Num(b)] => *a +% *b,
+        [Num(a), ..] => *a,
+        [Plus, rest @ ..] => 10 +% eval(rest),
+        [] => 0,
+    }
+}
+
+fn pair(p: (&[u32], Option<&[u8]>)) -> u32 {
+    match p {
+        ([a, ..], Some([.., b'z'])) => *a,
+        ([], None) => 1,
+        _ => 2,
+    }
+}
+
+fn next(c: &mut Counter) -> &[u8] {
+    c.n +%= 1;
+    b"xyz"
+}
+
+fn main() -> u32 {
+    let a: [u32; 3] = [2, 3, 5];
+    let ts = [Num(2), Plus, Num(3)];
+    let one = [Plus, Num(7)];
+    let e: [u32; 0] = [];
+    let c = Counter { n: 0 };
+    let once = match next(&mut c) {
+        [b'x', .., b'q'] => 0,
+        [b'x', rest @ ..] => rest.len().wrap::<u32>(),
+        _ => 9,
+    };
+    let [p, .., q] = a;
+    let inner = if let Some(i) = strip(b"[ab]") { i.len().wrap::<u32>() } else { 9 };
+    let bytes = kind(b"*12") +% kind(b"/4") +% kind(b"oct") +% kind(b"xay");
+    let bytes = bytes +% kind(b"") +% kind(b"q");
+    let views = sum(&a) +% shape(&a) +% ends(&a) +% eval(&ts) +% eval(&one);
+    let views = views +% pair((&a, Some(b"az"))) +% pair((&e, None));
+    let m = bump(&mut a);
+    let g = guarded(&mut a);
+    let rest = m +% a[0] +% a[2] +% once *% 100000 +% c.n +% p +% q +% inner;
+    bytes *% 1000 +% views *% 10 +% rest +% count_x(b"xxy") +% g *% 1000000
+}

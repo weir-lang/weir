@@ -1,0 +1,111 @@
+// Seeded faults under `std::sim::net_world` (systems.md §16.4's `A-sim-net-fault`): with
+// `Network { fail: 30, … }` the world fails three in ten completions of an op that waits on a
+// descriptor with `ConnectionReset`, each draw from the seed, so a seed is one network history
+// and `weir explore` finds one path. Under seed 9 the server's `send` is reset: its error path
+// runs, reports, and its `Socket`'s glue closes the connection, so the client reads end of
+// stream with nothing echoed. Under seed 1 nothing fails and the echo comes back whole. Under
+// seed 4 the client's `connect` fails, so no connection ever reaches the server's `accept`: the
+// body, done, sets `stop`, and the world cancels the waiting server (std gap G20, decision 1762),
+// whose guard reports and closes the listener, where it used to end in a deadlock panic.
+use std::net::{Addr, Net, Socket, listen, accept, connect, recv, send, close};
+use std::sim::{net_world, Network, Draws};
+use std::test::{assert_eq};
+
+const PORT: u16 = 18431;
+
+// Accepts one connection on `l`, which it owns, reads four bytes and sends them back; a failed
+// op reports which, and a reset says so.
+fn server(l: Fd) with Net portable {
+    {
+        match accept(&l) {
+            Ok(c) => {
+                let s = Socket { fd: c };
+                let b = [0u8; 4];
+                match recv(&s.fd, &mut b) {
+                    Ok(_) => {
+                        match send(&s.fd, &b) {
+                            Ok(_) => event("server echoed"),
+                            Err(ConnectionReset) => event("server: send reset"),
+                            Err(_) => event("server: send failed"),
+                        }
+                    },
+                    Err(_) => event("server: recv failed"),
+                }
+            },
+            Err(_) => event("server: accept failed"),
+        }
+    } on_abort {
+        event("server stopped");
+        close(l);
+    };
+    close(l);
+}
+
+// Connects, sends `ping` and reads to end of stream: the bytes echoed, or a negative code for a
+// failed connect (-1), send (-2) or recv (-3).
+fn client(port: u16) -> Int with Net portable {
+    match connect(Addr::loopback(port)) {
+        Ok(fd) => {
+            let s = Socket { fd: fd };
+            match send(&s.fd, b"ping") {
+                Ok(_) => {
+                    let got = 0;
+                    let open = true;
+                    let r = 0;
+                    while open {
+                        let b = [0u8; 4];
+                        match recv(&s.fd, &mut b) {
+                            Ok(k) => { if k == 0 { open = false } else { got = got +% k } },
+                            Err(_) => {
+                                open = false;
+                                r = -3
+                            },
+                        }
+                    };
+                    if r < 0 { r } else { got.wrap::<Int>() }
+                },
+                Err(_) => -2,
+            }
+        },
+        Err(_) => -1,
+    }
+}
+
+// One exchange under `seed`; once the client is done, the body sets `stop`, so a server still
+// waiting is cancelled.
+fn exchange(seed: Int) -> Int with Alloc, Loopback, Panic {
+    net_world(0, Draws::Seed(seed), Network { fail: 30, short: 0, latency: 0, cut: 0 }, || {
+        match listen(Addr::loopback(PORT), 8) {
+            Ok(l) => {
+                spawn(move(l on_abort {
+                    close(l);
+                }) || -> Unit { server(l) });
+                let r = client(PORT);
+                stop();
+                r
+            },
+            Err(_) => -4,
+        }
+    })
+}
+
+// Seed 9 resets the server's send and the client reads end of stream; seed 1 echoes all four
+// bytes; seed 4 fails the client's connect and the server is stopped (`weir test`).
+#[test]
+fn seeded_reset() with Alloc, Loopback, Panic {
+    assert_eq(exchange(9), 0);
+    assert_eq(exchange(1), 4);
+    assert_eq(exchange(4), -1);
+}
+
+fn main() -> Int with Alloc, Loopback, Panic {
+    let a = exchange(9);
+    event("|");
+    let b = exchange(1);
+    event("|");
+    let c = exchange(4);
+    a *% 100 +% b *% 10 -% c
+}
+
+//> outcome: value 41
+//> trace: server: send reset, |, server echoed, |, server stopped

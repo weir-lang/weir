@@ -1,0 +1,148 @@
+// The binary codec of a log entry, the payload of a WAL record and of `AppendEntries`: integers
+// little-endian, byte strings length-prefixed. An entry is its term (u64), its session's client
+// and seq (u64 each), a command tag (u8: 0 `Noop`, 1 `Set`, 2 `Del`, 3 `Incr`) and the command's
+// byte strings, each a u32 length then its bytes, `Del`'s keys after a u32 count.
+use std::buf::{Buf};
+use std::test::{assert, assert_eq};
+use std::wire::{Cursor, put_u8, put_u32_le, put_u64_le};
+use types::{Entry, Term, Session, Noop, Set, Del, Incr, copy_bytes, digest};
+
+// A length as its u32 prefix: an entry's strings are far below 4 GiB, as the WAL's records are.
+fn put_bytes(out: &mut Buf<u8>, b: &[u8]) with Alloc {
+    put_u32_le(out, b.len().wrap::<u32>());
+    out.extend_from_bytes(b);
+}
+
+/// Appends `e`'s encoding to `out`.
+pub fn put_entry(e: &Entry, out: &mut Buf<u8>) with Alloc {
+    put_u64_le(out, e.term.v);
+    put_u64_le(out, e.session.client);
+    put_u64_le(out, e.session.seq);
+    match &e.cmd {
+        Noop => put_u8(out, 0),
+        Set(k, v) => {
+            put_u8(out, 1);
+            put_bytes(out, k.as_bytes());
+            put_bytes(out, v.as_bytes());
+        },
+        Del(ks) => {
+            put_u8(out, 2);
+            put_u32_le(out, ks.len.wrap::<u32>());
+            for k in ks {
+                put_bytes(out, k.as_bytes());
+            }
+        },
+        Incr(k) => {
+            put_u8(out, 3);
+            put_bytes(out, k.as_bytes());
+        },
+    }
+}
+
+// A length-prefixed byte string, copied out.
+fn get_bytes(c: &mut Cursor) -> Option<Buf<u8>> with Alloc {
+    let n = usize::from(c.get_u32_le()?);
+    Some(copy_bytes(c.take(n)?))
+}
+
+/// The entry encoded at `c`, moving `c` past it; `None` when it is malformed or cut.
+pub fn get_entry(c: &mut Cursor) -> Option<Entry> with Alloc {
+    let term = c.get_u64_le()?;
+    let client = c.get_u64_le()?;
+    let seq = c.get_u64_le()?;
+    let tag = c.get_u8()?;
+    let cmd = if tag == 0 {
+        Noop
+    } else if tag == 1 {
+        let k = get_bytes(c)?;
+        Set(k, get_bytes(c)?)
+    } else if tag == 2 {
+        let n = usize::from(c.get_u32_le()?);
+        // Each key takes at least its 4-byte length: a count past that is malformed, and is not
+        // allowed to reserve memory.
+        if n > c.remaining() / 4 { return None };
+        let ks: Buf<Buf<u8>> = Buf::with_capacity(n);
+        for _i in 0..n {
+            ks.push(get_bytes(c)?);
+        }
+        Del(ks)
+    } else if tag == 3 {
+        Incr(get_bytes(c)?)
+    } else {
+        return None
+    };
+    Some(Entry { term: Term { v: term }, session: Session { client: client, seq: seq }, cmd: cmd })
+}
+
+fn bytes(s: Str) -> Buf<u8> with Alloc {
+    let b: Buf<u8> = Buf::new();
+    b.extend_from_bytes(s.as_bytes());
+    b
+}
+
+fn samples() -> Buf<Entry> with Alloc {
+    let es: Buf<Entry> = Buf::new();
+    es.push(Entry { term: Term { v: 1 }, session: Session { client: 0, seq: 0 }, cmd: Noop });
+    es.push(Entry {
+        term: Term { v: 2 },
+        session: Session { client: 7, seq: 3 },
+        cmd: Set(bytes("key"), bytes("value")),
+    });
+    let ks: Buf<Buf<u8>> = Buf::new();
+    ks.push(bytes("a"));
+    ks.push(Buf::new());
+    ks.push(bytes("ccc"));
+    es.push(Entry { term: Term { v: 2 }, session: Session { client: 7, seq: 4 }, cmd: Del(ks) });
+    es.push(Entry {
+        term: Term { v: 18446744073709551615 },
+        session: Session { client: 1, seq: 18446744073709551615 },
+        cmd: Incr(bytes("n")),
+    });
+    es
+}
+
+#[test]
+fn round_trip() with Panic, Alloc {
+    let es = samples();
+    let out: Buf<u8> = Buf::new();
+    for e in &es {
+        put_entry(e, &mut out);
+    }
+    let c = Cursor::new(out.as_bytes());
+    for e in &es {
+        let Some(d) = get_entry(&mut c) else { Panic.panic("an encoded entry does not decode") };
+        assert_eq(digest(&d), digest(e));
+        assert_eq(d.term.v, e.term.v);
+        assert_eq(d.session.seq, e.session.seq);
+    }
+    assert(c.is_empty(), "bytes after the entries");
+}
+
+#[test]
+fn cut_or_malformed() with Panic, Alloc {
+    let es = samples();
+    for e in &es {
+        let out: Buf<u8> = Buf::new();
+        put_entry(e, &mut out);
+        let b = out.as_bytes();
+        // Every proper prefix is cut.
+        for n in 0..b.len() {
+            assert(get_entry(&mut Cursor::new(&b[..n])).is_none(), "a cut entry decodes");
+        }
+    }
+    // An unknown tag.
+    let bad: Buf<u8> = Buf::new();
+    put_u64_le(&mut bad, 1);
+    put_u64_le(&mut bad, 0);
+    put_u64_le(&mut bad, 0);
+    put_u8(&mut bad, 4);
+    assert(get_entry(&mut Cursor::new(bad.as_bytes())).is_none(), "an unknown tag decodes");
+    // A `Del` whose count claims more keys than its bytes could hold.
+    let huge: Buf<u8> = Buf::new();
+    put_u64_le(&mut huge, 1);
+    put_u64_le(&mut huge, 0);
+    put_u64_le(&mut huge, 0);
+    put_u8(&mut huge, 2);
+    put_u32_le(&mut huge, 4294967295);
+    assert(get_entry(&mut Cursor::new(huge.as_bytes())).is_none(), "an oversized count decodes");
+}

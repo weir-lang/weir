@@ -1,0 +1,111 @@
+// `std::codec`'s `Fields`: a struct renames, skips and defaults fields for
+// `DeriveEncodeFields` and `DeriveDecodeFields`. `Json` writes `user_id` as `userId` and
+// leaves `cache` out; reading JSON, the keys come in any order, a `cache` key in the input is
+// skipped as unknown, a missing `active` (defaulted) is `false` and a missing `mode` (an
+// `Option`) `None`, while a missing `userId` fails. The binary format writes no names, so a
+// rename does not change it, and a skipped field is left out there too, decoding as its zero
+// value. `Plain` answers every field as declared and encodes as `DeriveEncode` does.
+use std::codec::{Encode, Decode, DeriveEncode, DeriveEncodeFields, DeriveDecodeFields, Field, Fields, ZeroReader, to_json, to_bytes, from_bytes, from_json};
+use std::string::{String, println};
+
+struct User {
+    user_id: u32,
+    active: Bool,
+    cache: u64,
+    mode: Option<Int>,
+}
+
+impl Fields for User {
+    fn field(name: Str) -> Field {
+        if name == "user_id" {
+            Field::named("userId")
+        } else if name == "cache" {
+            Field::skipped(name)
+        } else if name == "active" {
+            Field::defaulted(name)
+        } else {
+            Field::named(name)
+        }
+    }
+}
+
+impl Encode for User = DeriveEncodeFields;
+
+impl Decode for User = DeriveDecodeFields;
+
+struct Plain {
+    a: i16,
+    b: Bool,
+}
+
+impl Fields for Plain {
+    fn field(name: Str) -> Field {
+        Field::named(name)
+    }
+}
+
+impl Encode for Plain = DeriveEncodeFields;
+
+struct Same {
+    a: i16,
+    b: Bool,
+}
+
+impl Encode for Same = DeriveEncode;
+
+fn user_code(u: &User) -> Int {
+    let m = u.mode.unwrap_or(0);
+    Int::from(u.user_id) *% 10000 +% u.cache.wrap::<Int>() *% 100 +% m *% 10 +% if u.active {
+        1
+    } else {
+        0
+    }
+}
+
+// The decoded user's code, or the error printed and -1.
+fn json_user(b: &[u8]) -> Int with Alloc, Stdout {
+    match from_json::<User>(b) {
+        Ok(v) => user_code(&v),
+        Err(e) => {
+            let s = String::new();
+            s.push_fmt(&e);
+            s.println();
+            -1
+        },
+    }
+}
+
+fn main() -> Int with Alloc, Stdout {
+    let u = User { user_id: 7, active: true, cache: 9, mode: Some(3) };
+    let j = to_json(&u);
+    println(&j);
+    let b = to_bytes(&u);
+    // The id 4, the `Bool` 1, the `Some` tag 1 and the `Int` 8: no `cache`.
+    event(f"user {b.len()} bytes");
+    let back = match from_bytes::<User>(b.as_bytes()) {
+        Ok(v) => user_code(&v),
+        Err(_) => -1,
+    };
+    event(f"binary {back}");
+    event(f"json {json_user(j.as_bytes())}");
+    event(f"reordered {json_user(b"{\"cache\":5,\"mode\":4,\"active\":true,\"userId\":8}")}");
+    event(f"defaults {json_user(b"{\"userId\":9}")}");
+    event(f"required {json_user(b"{\"active\":true}")}");
+    let p = Plain { a: -2, b: true };
+    let s = Same { a: -2, b: true };
+    println(&to_json(&p));
+    let (jp, js, bp, bs) = (to_json(&p), to_json(&s), to_bytes(&p), to_bytes(&s));
+    if jp.as_bytes() == js.as_bytes() && bp.as_bytes() == bs.as_bytes() {
+        event("as declared is DeriveEncode")
+    };
+    match with ZeroReader::<User> { Some(User::decode()) } {
+        Some(v) => user_code(&v),
+        None => -1,
+    }
+}
+
+//> {"userId":7,"active":true,"mode":3}
+//> missing field `userId` at line 1 column 2
+//> {"a":-2,"b":true}
+//> outcome: value 0
+//> trace: user 14 bytes, binary 70031, json 70031, reordered 80041, defaults 90000, required -1, as declared is DeriveEncode

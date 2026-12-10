@@ -1,0 +1,34 @@
+// surface-only R-copy-pool-borrow-allocates ❌ R-TypeBound: `mid<U: copy>` handed `&Pool` on to `sp<T: copy>`, whose two tasks allocated through copies of it, writing the pool's allocator at once; a shared borrow of an owner is a writer its copies share, refused where `mid` instantiates `U` (R-TypeBound clause 8, decision 12582)
+//~ ERROR R-TypeBound @32
+//~ UNCHECKED violation data-race
+use std::task::{Pool, Scope, Tasks};
+
+fn al(s: &Pool) -> u32 {
+    let _g = s.gen_new(3u32);
+    1
+}
+
+fn sp<T: copy + portable>(x: T, g: fn(T) -> u32 portable) -> u32 with Tasks {
+    let t = atomic(0u32);
+    with Scope(open()) {
+        fork(|| {
+            let _ = t.fetch_add(g(x), SeqCst);
+        });
+        fork(|| {
+            let _ = t.fetch_add(g(x), SeqCst);
+        });
+    };
+    t.load(SeqCst)
+}
+
+fn mid<U: copy + portable>(x: U, g: fn(U) -> u32 portable) -> u32 with Tasks {
+    sp(x, g)
+}
+
+fn main() -> u32 with Alloc, Reactor, Sys, Threads {
+    let p = pool();
+    let out = atomic(0u32);
+    let r = &p;
+    with Pool(slots(), 2, atomic(false)) { spawn(|| { let _ = out.swap(mid(r, al), SeqCst); }) };
+    out.load(SeqCst)
+}

@@ -1,0 +1,50 @@
+// corpus.md §5.R.1 R-exec-body-suspends-rc ❌ R-Migrate
+//~ ERROR R-Migrate @48
+
+// --- shared setup ---
+effect Exec {
+    tail op waker() -> Waker;
+    once op park(w: Waker) -> Unit;
+    tail op wake(w: Waker) -> Unit;
+    once op readable(src: Int) -> Unit;
+    tail op spawn(f: held fn() -> Unit) -> Unit;
+}
+handler Pool[rx: Reactor, th: Threads](s: Slots[Unit, once]) for Exec shared strict cross {
+    tail waker() { slot_new(self.s) }
+    once park(w: Waker) cont k { slot_park(self.s, w, k) }
+    tail wake(w: Waker) { let b = slot_wake(self.s, w); () }
+    once readable(src: Int) cont k { let w = slot_new(self.s); slot_submit[rx](self.s, w, k, op_timeout(src)) }
+    tail spawn(f: fn() -> Unit) { slot_push_ready(self.s, task(f)) }
+    finally {
+        par[th] i in 0..2 {
+            loop {
+                if slot_next(self.s) {
+                    let k = slot_take(self.s);
+                    resume k(());
+                    slot_done(self.s)
+                } else if slot_inflight(self.s) > 0 {
+                    let n = slot_reap[rx](self.s);
+                    ()
+                } else {
+                    break
+                }
+            }
+        };
+        loop {
+            if slot_parked(self.s) {
+                let k = slot_take_parked(self.s);
+                cancel k
+            } else {
+                break
+            }
+        };
+        slot_drop(self.s)
+    }
+}
+// --- case ---
+// The body holds `r: Rc[heap] Int` across its own `ex.readable(1)`: the S edge is still a migration point for the body's continuation. Unchecked, a worker resumes the body and reads `r` on another thread (migration monitor). Neighbour of A-exec-body-suspends: the body holds `r: Rc[heap] Int` across its own suspension on `ex`, and the body's continuation resumes on a worker (R-Migrate at the S edge).
+//~ UNCHECKED violation migration
+fn main[rx: Reactor, th: Threads, al: Alloc, fr: Free]() -> Int {
+    with ex = Pool[rx, th](slots[al]()) { let r = rc[al](1); ex.readable(1) on_abort { destroy r }; let y = *r; destroy r; () };
+    0
+}

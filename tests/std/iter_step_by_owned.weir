@@ -1,0 +1,66 @@
+// `step_by` over owned items (decision 7041: `StepBy` takes any item): `Word`s and `String`s
+// from `Buf::into_iter()`, whose pull is `with Free`, and `Int`s. The items stepped over are
+// destroyed as they are pulled, each once, and those left with the iterator.
+// A leak ends the run in `violation[explicit-drop]`, an item destroyed twice in a
+// `region-liveness` or `raw` violation, and either is a different outcome and trace.
+use std::buf::{Buf};
+use std::iter::{Iterator};
+use std::string::{String, println};
+
+// A `String` that traces `dN` when destroyed, N its length.
+struct Word {
+    s: String,
+} drop {
+    let n = self.s.byte_len();
+    if n == 1 {
+        event("d1")
+    } else if n == 2 {
+        event("d2")
+    } else if n == 3 {
+        event("d3")
+    } else {
+        event("d4")
+    }
+}
+
+fn words() -> Buf<Word> with Alloc {
+    let xs: Buf<Word> = Buf::new();
+    xs.push(Word { s: String::from_str("a") });
+    xs.push(Word { s: String::from_str("bb") });
+    xs.push(Word { s: String::from_str("ccc") });
+    xs.push(Word { s: String::from_str("dddd") });
+    xs
+}
+
+fn strings() -> Buf<String> with Alloc {
+    let xs: Buf<String> = Buf::new();
+    xs.push(String::from_str("a"));
+    xs.push(String::from_str("bb"));
+    xs.push(String::from_str("ccc"));
+    xs.push(String::from_str("dddd"));
+    xs
+}
+
+fn main() -> Int with Alloc, Stdout {
+    event("step 2");
+    let it = words().into_iter();
+    for w in it.step_by(2) { println(&w.s) };
+    event("step 3, dropped early");
+    let it = words().into_iter();
+    let it = it.step_by(3);
+    if let Some(w) = it.next() { println(&w.s) };
+    destroy it;
+    event("strings");
+    let n = 0usize;
+    let it = strings().into_iter();
+    for s in it.step_by(3) { n = n *% 10 +% s.byte_len() };
+    let r = (1..8).iter();
+    for x in r.step_by(3) { n = n *% 10 +% x.wrap::<usize>() };
+    n.wrap::<Int>()
+}
+
+//> a
+//> ccc
+//> a
+//> outcome: value 14147
+//> trace: step 2, d1, d2, d3, d4, step 3, dropped early, d1, d4, d3, d2, strings

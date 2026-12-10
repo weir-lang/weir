@@ -1,0 +1,43 @@
+// `std::sync::Channel` carries values that own memory (`Buf<u8>` messages) between tasks on
+// `std::task::Pool`'s two workers, explored. A producer sends three messages through a channel of
+// two slots and closes it; a consumer takes one with `recv` and stops. Whichever worker runs
+// which task, and wherever a send and the receive cross, each message is destroyed exactly once:
+// the one received by the consumer, the two still queued by the channel's destructor where its
+// block ends, closed or not. `Msg` counts its destructions through an `Arc<Atomic<Int>>`.
+use std::buf::{Buf};
+use std::task::{Pool};
+use std::sync::{Channel};
+
+struct Msg {
+    body: Buf<u8>,
+    drops: Arc<Atomic<Int>>,
+} drop {
+    let _ = self.drops.fetch_add(1, SeqCst);
+}
+
+fn msg(n: usize, drops: &Arc<Atomic<Int>>) -> Msg with Alloc {
+    let body: Buf<u8> = Buf::new();
+    for _i in 0..n { body.push(b'x') };
+    Msg { body, drops: arc_clone(drops) }
+}
+
+fn main() -> Int with Alloc, Lock, Reactor, Sys, Threads {
+    let drops = arc(atomic(0));
+    let got = atomic(0);
+    {
+        let c: Channel<Msg> = Channel::new(2);
+        with Pool(slots(), 2, atomic(false)) {
+            spawn(|| {
+                for n in 1..4 { if c.send(msg(n, &drops)).is_err() { event("closed early") } };
+                c.close()
+            });
+            spawn(|| {
+                if let Some(m) = c.recv() { got.store(m.body.len().wrap::<Int>(), SeqCst) }
+            })
+        };
+    };
+    got.load(SeqCst) *% 10 +% drops.load(SeqCst)
+}
+
+//> outcome: value 13
+//> trace:

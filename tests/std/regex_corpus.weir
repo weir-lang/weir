@@ -1,0 +1,798 @@
+// std::regex against the regex crate 1.13.2: each case is a pattern, a haystack and what
+// `regex::bytes::Regex` answered for them, recorded by a throwaway Rust program against the
+// crate from ~/.cargo/registry (`Regex::new`; then `find`, the first 20 of
+// `find_iter`, `captures`, the first 20 piece lengths of `split`, `replace_all` with
+// `<$1>`), or the error's message. The cases are taurcen's 120 recorded ones, its 52 error
+// patterns, and the captures, empty-match, byte and Unicode cases written for std. The
+// description is rebuilt here (`shortest_match` is not in it: the crate's answer depends on
+// which of its engines runs, tests/std/regex_api.weir pins std's) from std::regex's answers and compared byte for byte. With the
+// argument `full` (tests/native.rs `regex_corpus_native`) every case runs; with none, as the
+// suite runs it, the first ones, within the step budget.
+use std::buf::{Buf};
+use std::bytes::{put_uint};
+use std::env::{arg};
+use std::regex::{CaptureLocations, Match, Matches, Regex, Split};
+use std::string::{String, println};
+
+struct Tally {
+    run: usize,
+    failed: usize,
+    limit: usize,
+}
+
+fn put_span(out: &mut Buf<u8>, m: Option<Match>) with Alloc {
+    match m {
+        Some(m) => {
+            put_uint(out, m.start().wrap::<u64>());
+            out.push(b'-');
+            put_uint(out, m.end().wrap::<u64>());
+        },
+        None => out.push(b'_'),
+    }
+}
+
+fn describe(re: &mut Regex, hay: &[u8], out: &mut Buf<u8>) with Alloc {
+    out.extend_from_bytes(b"f:");
+    put_span(out, re.find(hay));
+    out.extend_from_bytes(b" i:");
+    let it = Matches::new();
+    let n: usize = 0;
+    while let Some(m) = it.next(re, hay) {
+        if n == 20 { break };
+        if n > 0 { out.push(b',') };
+        put_span(out, Some(m));
+        n +%= 1;
+    }
+    out.extend_from_bytes(b" c:");
+    let locs: CaptureLocations = re.capture_locations();
+    match re.captures_read(&mut locs, hay) {
+        Some(_) => {
+            for i in 0..locs.len() {
+                if i > 0 { out.push(b',') };
+                put_span(out, locs.get_match(i));
+            }
+        },
+        None => out.push(b'_'),
+    };
+    out.extend_from_bytes(b" p:");
+    let sp = Split::new();
+    let n: usize = 0;
+    while let Some(piece) = sp.next(re, hay) {
+        if n == 20 { break };
+        if n > 0 { out.push(b',') };
+        put_uint(out, piece.len().wrap::<u64>());
+        n +%= 1;
+    }
+    out.extend_from_bytes(b" r:");
+    re.replace_all(hay, b"<$1>", out);
+}
+
+fn c(t: &mut Tally, p: &[u8], h: &[u8], want: &[u8]) with Alloc, Stdout {
+    if t.run >= t.limit { return };
+    t.run +%= 1;
+    let got: Buf<u8> = Buf::new();
+    match Regex::new(p) {
+        Ok(re) => describe(&mut re, h, &mut got),
+        Err(e) => {
+            got.extend_from_bytes(b"err:");
+            got.extend_from_bytes(e.message());
+        },
+    };
+    if got.as_bytes() != want {
+        t.failed +%= 1;
+        let s: String = String::new();
+        s.push_str("mismatch: ");
+        s.push_utf8_lossy(p);
+        s.push_str("\n  on ");
+        s.push_utf8_lossy(h);
+        s.push_str("\n  got  ");
+        s.push_utf8_lossy(got.as_bytes());
+        s.push_str("\n  want ");
+        s.push_utf8_lossy(want);
+        println(&s);
+    }
+}
+
+fn full() -> Bool with Env, Alloc {
+    match arg(0) {
+        Some(b) => b.as_bytes() == b"full",
+        None => false,
+    }
+}
+
+fn main() with Alloc, Stdout, Env {
+    let t = Tally { run: 0, failed: 0, limit: if full() { 100000 } else { 4 } };
+    cases(&mut t);
+    println(&f"{t.run} cases, {t.failed} failed");
+}
+
+fn cases(t: &mut Tally) with Alloc, Stdout {
+    c(t, b"abc", b"xxabcxx", b"f:2-5 i:2-5 c:2-5 p:2,2 r:xx<>xx");
+    c(t, b"abc", b"ab", b"f:_ i: c:_ p:2 r:ab");
+    c(t, b"a.c", b"a\nc", b"f:_ i: c:_ p:3 r:a\nc");
+    c(t, b"(?s)a.c", b"a\nc", b"f:0-3 i:0-3 c:0-3 p:0,0 r:<>");
+    c(t, b"a.c", b"a\xc3\xa9c", b"f:0-4 i:0-4 c:0-4 p:0,0 r:<>");
+    c(t, b"^abc$", b"abc", b"f:0-3 i:0-3 c:0-3 p:0,0 r:<>");
+    c(t, b"^abc$", b"xabc", b"f:_ i: c:_ p:4 r:xabc");
+    c(t, b"(?m)^b$", b"a\nb\nc", b"f:2-3 i:2-3 c:2-3 p:2,2 r:a\n<>\nc");
+    c(t, b"^b$", b"a\nb\nc", b"f:_ i: c:_ p:5 r:a\nb\nc");
+    c(t, b"(?mR)^b$", b"a\x0d\nb\x0d\nc", b"f:3-4 i:3-4 c:3-4 p:3,3 r:a\x0d\n<>\x0d\nc");
+    c(t, b"(?m)^b$", b"a\x0d\nb\x0d\nc", b"f:_ i: c:_ p:7 r:a\x0d\nb\x0d\nc");
+    c(t, b"\\Aab", b"ab", b"f:0-2 i:0-2 c:0-2 p:0,0 r:<>");
+    c(t, b"ab\\z", b"xab", b"f:1-3 i:1-3 c:1-3 p:1,0 r:x<>");
+    c(t, b"ab\\z", b"abx", b"f:_ i: c:_ p:3 r:abx");
+    c(t, b"a*", b"", b"f:0-0 i:0-0 c:0-0 p:0,0 r:<>");
+    c(t, b"a+", b"baaa", b"f:1-4 i:1-4 c:1-4 p:1,0 r:b<>");
+    c(t, b"a+?", b"baaa", b"f:1-2 i:1-2,2-3,3-4 c:1-2 p:1,0,0,0 r:b<><><>");
+    c(t, b"a*?b", b"aaab", b"f:0-4 i:0-4 c:0-4 p:0,0 r:<>");
+    c(t, b"a{2}", b"aaa", b"f:0-2 i:0-2 c:0-2 p:0,1 r:<>a");
+    c(t, b"a{2,}", b"aaaaa", b"f:0-5 i:0-5 c:0-5 p:0,0 r:<>");
+    c(t, b"a{2,3}", b"aaaaa", b"f:0-3 i:0-3,3-5 c:0-3 p:0,0,0 r:<><>");
+    c(t, b"a{2,3}?", b"aaaaa", b"f:0-2 i:0-2,2-4 c:0-2 p:0,0,1 r:<><>a");
+    c(t, b"a{0}b", b"ab", b"f:1-2 i:1-2 c:1-2 p:1,0 r:a<>");
+    c(t, b"x{3}", b"xx", b"f:_ i: c:_ p:2 r:xx");
+    c(t, b"a|b|c", b"zzc", b"f:2-3 i:2-3 c:2-3 p:2,0 r:zz<>");
+    c(t, b"ab|a", b"ab", b"f:0-2 i:0-2 c:0-2 p:0,0 r:<>");
+    c(t, b"a|ab", b"ab", b"f:0-1 i:0-1 c:0-1 p:0,1 r:<>b");
+    c(t, b"(a|ab)(c|bcd)", b"abcd", b"f:0-4 i:0-4 c:0-4,0-1,1-4 p:0,0 r:<a>");
+    c(t, b"(?:ab)+", b"ababab", b"f:0-6 i:0-6 c:0-6 p:0,0 r:<>");
+    c(t, b"[a-c]+", b"xxbcaxx", b"f:2-5 i:2-5 c:2-5 p:2,2 r:xx<>xx");
+    c(t, b"[^a-c]+", b"abxyzc", b"f:2-5 i:2-5 c:2-5 p:2,1 r:ab<>c");
+    c(t, b"[]a]+", b"a]a]", b"f:0-4 i:0-4 c:0-4 p:0,0 r:<>");
+    c(t, b"[a-]+", b"-a-", b"f:0-3 i:0-3 c:0-3 p:0,0 r:<>");
+    c(t, b"[\\d]+", b"ab123", b"f:2-5 i:2-5 c:2-5 p:2,0 r:ab<>");
+    c(t, b"[[:alpha:]]+", b"12abc", b"f:2-5 i:2-5 c:2-5 p:2,0 r:12<>");
+    c(t, b"[[:^digit:]]+", b"12ab3", b"f:2-4 i:2-4 c:2-4 p:2,1 r:12<>3");
+    c(t, b"[a-z&&[^aeiou]]+", b"aebcd", b"f:2-5 i:2-5 c:2-5 p:2,0 r:ae<>");
+    c(t, b"[a-z--[b-y]]+", b"bazy", b"f:1-3 i:1-3 c:1-3 p:1,1 r:b<>y");
+    c(t, b"[a-c~~b-d]+", b"xadx", b"f:1-3 i:1-3 c:1-3 p:1,1 r:x<>x");
+    c(t, b"\\d+", b"ab\xd9\xa3\xd9\xa45c", b"f:2-7 i:2-7 c:2-7 p:2,1 r:ab<>c");
+    c(t, b"\\w+", b"  h\xc3\xa9llo_1 ", b"f:2-10 i:2-10 c:2-10 p:2,1 r:  <> ");
+    c(t, b"\\s+", b"a \xc2\xa0\tb", b"f:1-5 i:1-5 c:1-5 p:1,1 r:a<>b");
+    c(t, b"\\D+", b"12ab34", b"f:2-4 i:2-4 c:2-4 p:2,2 r:12<>34");
+    c(t, b"\\W+", b"ab, cd", b"f:2-4 i:2-4 c:2-4 p:2,2 r:ab<>cd");
+    c(t, b"\\S+", b"  ab  ", b"f:2-4 i:2-4 c:2-4 p:2,2 r:  <>  ");
+    c(t, b"\\bfoo\\b", b"a foo b", b"f:2-5 i:2-5 c:2-5 p:2,2 r:a <> b");
+    c(t, b"\\bfoo\\b", b"afoob", b"f:_ i: c:_ p:5 r:afoob");
+    c(t, b"\\Bfoo\\B", b"afoob", b"f:1-4 i:1-4 c:1-4 p:1,1 r:a<>b");
+    c(t, b"\\b\xc3\xa9", b" \xc3\xa9", b"f:1-3 i:1-3 c:1-3 p:1,0 r: <>");
+    c(t, b"(?-u:\\b)\xc3\xa9", b" \xc3\xa9a", b"f:_ i: c:_ p:4 r: \xc3\xa9a");
+    c(t, b"\\<foo\\>", b"a foo b", b"f:2-5 i:2-5 c:2-5 p:2,2 r:a <> b");
+    c(t, b"\\b{start}foo\\b{end}", b"x foo", b"f:2-5 i:2-5 c:2-5 p:2,0 r:x <>");
+    c(t, b"\\b{start-half}foo", b"-foo", b"f:1-4 i:1-4 c:1-4 p:1,0 r:-<>");
+    c(t, b"foo\\b{end-half}", b"foo-", b"f:0-3 i:0-3 c:0-3 p:0,1 r:<>-");
+    c(t, b"(?i)hello", b"HeLLo world", b"f:0-5 i:0-5 c:0-5 p:0,6 r:<> world");
+    c(t, b"(?i)stra\xc3\x9fe", b"STRASSE", b"f:_ i: c:_ p:7 r:STRASSE");
+    c(t, b"(?i)\xc3\x9f", b"\xe1\xba\x9e", b"f:0-3 i:0-3 c:0-3 p:0,0 r:<>");
+    c(t, b"(?i)k", b"\xe2\x84\xaa", b"f:0-3 i:0-3 c:0-3 p:0,0 r:<>");
+    c(t, b"(?i)[a-z]+", b"ABC", b"f:0-3 i:0-3 c:0-3 p:0,0 r:<>");
+    c(t, b"(?i)\xcf\x83", b"\xcf\x82", b"f:0-2 i:0-2 c:0-2 p:0,0 r:<>");
+    c(t, b"(?i)error", b"Some ERROR here", b"f:5-10 i:5-10 c:5-10 p:5,5 r:Some <> here");
+    c(t, b"(?i:a)b", b"Ab", b"f:0-2 i:0-2 c:0-2 p:0,0 r:<>");
+    c(t, b"(?i:a)b", b"AB", b"f:_ i: c:_ p:2 r:AB");
+    c(t, b"a(?i)b", b"aB", b"f:0-2 i:0-2 c:0-2 p:0,0 r:<>");
+    c(t, b"(?i)a(?-i)b", b"AB", b"f:_ i: c:_ p:2 r:AB");
+    c(t, b"(?x) a b c # comment\n d", b"abcd", b"f:0-4 i:0-4 c:0-4 p:0,0 r:<>");
+    c(t, b"(?x)[ a ]", b" ", b"f:_ i: c:_ p:1 r: ");
+    c(t, b"(?x)a\\ b", b"a b", b"f:0-3 i:0-3 c:0-3 p:0,0 r:<>");
+    c(t, b"(?U)a+", b"aaa", b"f:0-1 i:0-1,1-2,2-3 c:0-1 p:0,0,0,0 r:<><><>");
+    c(t, b"(?U)a+?", b"aaa", b"f:0-3 i:0-3 c:0-3 p:0,0 r:<>");
+    c(t, b"\\x41", b"A", b"f:0-1 i:0-1 c:0-1 p:0,0 r:<>");
+    c(t, b"\\u{1F600}", b"x\xf0\x9f\x98\x80", b"f:1-5 i:1-5 c:1-5 p:1,0 r:x<>");
+    c(t, b"\\u00e9", b"\xc3\xa9", b"f:0-2 i:0-2 c:0-2 p:0,0 r:<>");
+    c(t, b"\\x{e9}", b"\xc3\xa9", b"f:0-2 i:0-2 c:0-2 p:0,0 r:<>");
+    c(t, b"\\n", b"a\nb", b"f:1-2 i:1-2 c:1-2 p:1,1 r:a<>b");
+    c(t, b"\\t", b"\t", b"f:0-1 i:0-1 c:0-1 p:0,0 r:<>");
+    c(t, b"\\.", b"a.b", b"f:1-2 i:1-2 c:1-2 p:1,1 r:a<>b");
+    c(t, b"\\%", b"%", b"f:0-1 i:0-1 c:0-1 p:0,0 r:<>");
+    c(t, b"\\p{Greek}+", b"abc\xce\xb1\xce\xb2\xce\xb3", b"f:3-9 i:3-9 c:3-9 p:3,0 r:abc<>");
+    c(t, b"\\pL+", b"123abc", b"f:3-6 i:3-6 c:3-6 p:3,0 r:123<>");
+    c(t, b"\\p{Lu}", b"abcD", b"f:3-4 i:3-4 c:3-4 p:3,0 r:abc<>");
+    c(t, b"\\P{L}+", b"ab12", b"f:2-4 i:2-4 c:2-4 p:2,0 r:ab<>");
+    c(t, b"\\p{Han}", b"x\xe6\x97\xa5", b"f:1-4 i:1-4 c:1-4 p:1,0 r:x<>");
+    c(t, b"\\p{sc=Greek}", b"\xce\xb2", b"f:0-2 i:0-2 c:0-2 p:0,0 r:<>");
+    c(t, b"\\p{scx=Hira}", b"\xe3\x83\xbc", b"f:0-3 i:0-3 c:0-3 p:0,0 r:<>");
+    c(t, b"\\p{Emoji}", b"\xf0\x9f\x98\x80", b"f:0-4 i:0-4 c:0-4 p:0,0 r:<>");
+    c(t, b"\\p{age=3.0}", b"\xe3\x90\x80", b"f:0-3 i:0-3 c:0-3 p:0,0 r:<>");
+    c(t, b"\\p{gc!=L}", b"a1", b"f:1-2 i:1-2 c:1-2 p:1,0 r:a<>");
+    c(t, b"\\p{Any}", b"x", b"f:0-1 i:0-1 c:0-1 p:0,0 r:<>");
+    c(t, b"\\p{ascii}+", b"\xc3\xa9 a", b"f:2-4 i:2-4 c:2-4 p:2,0 r:\xc3\xa9<>");
+    c(t, b"\\p{Assigned}", b"a", b"f:0-1 i:0-1 c:0-1 p:0,0 r:<>");
+    c(t, b"\\p{wb=ALetter}", b"a", b"f:0-1 i:0-1 c:0-1 p:0,0 r:<>");
+    c(t, b"\\p{Alphabetic}", b"1a", b"f:1-2 i:1-2 c:1-2 p:1,0 r:1<>");
+    c(t, b"\\p{White_Space}", b"a b", b"f:1-2 i:1-2 c:1-2 p:1,1 r:a<>b");
+    c(t, b"\\p{Decimal_Number}", b"a5", b"f:1-2 i:1-2 c:1-2 p:1,0 r:a<>");
+    c(t, b"(?i)\\p{Lu}", b"a", b"f:0-1 i:0-1 c:0-1 p:0,0 r:<>");
+    c(t, b"(?i)\\p{Lt}", b"\xc7\x86", b"f:0-2 i:0-2 c:0-2 p:0,0 r:<>");
+    c(t, b"(?i)\\p{Greek}", b"\xce\xa9", b"f:0-2 i:0-2 c:0-2 p:0,0 r:<>");
+    c(t, b"\xc3\xa9+", b"\xc3\xa9\xc3\xa9\xc3\xa9", b"f:0-6 i:0-6 c:0-6 p:0,0 r:<>");
+    c(
+        t,
+        b"\xe6\x97\xa5\xe6\x9c\xac",
+        b"\xe3\x81\x93\xe3\x82\x93\xe3\x81\xab\xe3\x81\xa1\xe3\x81\xaf\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e",
+        b"f:15-21 i:15-21 c:15-21 p:15,3 r:\xe3\x81\x93\xe3\x82\x93\xe3\x81\xab\xe3\x81\xa1\xe3\x81\xaf<>\xe8\xaa\x9e",
+    );
+    c(t, b"(a)(?P<n>b)(?<m>c)", b"abc", b"f:0-3 i:0-3 c:0-3,0-1,1-2,2-3 p:0,0 r:<a>");
+    c(t, b"", b"abc", b"f:0-0 i:0-0,1-1,2-2,3-3 c:0-0 p:0,1,1,1,0 r:<>a<>b<>c<>");
+    c(t, b"$", b"abc", b"f:3-3 i:3-3 c:3-3 p:3,0 r:abc<>");
+    c(t, b"^", b"", b"f:0-0 i:0-0 c:0-0 p:0,0 r:<>");
+    c(t, b"a$|b", b"ab", b"f:1-2 i:1-2 c:1-2 p:1,0 r:a<>");
+    c(t, b"(a*)*", b"b", b"f:0-0 i:0-0,1-1 c:0-0,0-0 p:0,1,0 r:<>b<>");
+    c(t, b"(a*)+$", b"aaab", b"f:4-4 i:4-4 c:4-4,4-4 p:4,0 r:aaab<>");
+    c(t, b"(?:a|)+b", b"aab", b"f:0-3 i:0-3 c:0-3 p:0,0 r:<>");
+    c(t, b"[\\x00-\\x{10FFFF}]", b"z", b"f:0-1 i:0-1 c:0-1 p:0,0 r:<>");
+    c(t, b"[^\\x00-\\x{10FFFF}]", b"z", b"f:_ i: c:_ p:1 r:z");
+    c(t, b"(?i)\xce\x94", b"\xce\xb4", b"f:0-2 i:0-2 c:0-2 p:0,0 r:<>");
+    c(
+        t,
+        b"\\w+@\\w+\\.com",
+        b"mail bob@example.com now",
+        b"f:5-20 i:5-20 c:5-20 p:5,4 r:mail <> now",
+    );
+    c(t, b"function\\s+\\w+", b"pub function foo()", b"f:4-16 i:4-16 c:4-16 p:4,2 r:pub <>()");
+    c(t, b"log.*Error", b"a log: Error!", b"f:2-12 i:2-12 c:2-12 p:2,1 r:a <>!");
+    c(t, b"x*y*z*", b"aaa", b"f:0-0 i:0-0,1-1,2-2,3-3 c:0-0 p:0,1,1,1,0 r:<>a<>a<>a<>");
+    c(t, b"[0-9]{3}-[0-9]{4}", b"call 555-1234 now", b"f:5-13 i:5-13 c:5-13 p:5,4 r:call <> now");
+    c(t, b"(?m)$", b"a\nb", b"f:1-1 i:1-1,3-3 c:1-1 p:1,2,0 r:a<>\nb<>");
+    c(t, b"(?m)^", b"a\nb", b"f:0-0 i:0-0,2-2 c:0-0 p:0,2,1 r:<>a\n<>b");
+    c(t, b"\\b", b"  ", b"f:_ i: c:_ p:2 r:  ");
+    c(t, b"\\B", b"ab", b"f:1-1 i:1-1 c:1-1 p:1,1 r:a<>b");
+    c(t, b"(a)(b)?(c)", b"ac abc", b"f:0-2 i:0-2,3-6 c:0-2,0-1,_,1-2 p:0,1,0 r:<a> <a>");
+    c(
+        t,
+        b"(?<y>\\d{4})-(?<m>\\d{2})",
+        b"on 2024-11-27 at",
+        b"f:3-10 i:3-10 c:3-10,3-7,8-10 p:3,6 r:on <2024>-27 at",
+    );
+    c(t, b"(a|ab)(c|bcd)(d*)", b"abcd", b"f:0-4 i:0-4 c:0-4,0-1,1-4,4-4 p:0,0 r:<a>");
+    c(t, b"(a*)+", b"aaa", b"f:0-3 i:0-3 c:0-3,0-3 p:0,0 r:<aaa>");
+    c(t, b"(a*)*", b"b", b"f:0-0 i:0-0,1-1 c:0-0,0-0 p:0,1,0 r:<>b<>");
+    c(t, b"((a)|b)+", b"abab", b"f:0-4 i:0-4 c:0-4,3-4,2-3 p:0,0 r:<b>");
+    c(
+        t,
+        b"(\\w+)\\s+(\\w+)",
+        b"hello big world",
+        b"f:0-9 i:0-9 c:0-9,0-5,6-9 p:0,6 r:<hello> world",
+    );
+    c(t, b"(a+?)(b*)", b"aabbb", b"f:0-1 i:0-1,1-5 c:0-1,0-1,1-1 p:0,0,0 r:<a><a>");
+    c(t, b"(?:a|ab)*c", b"ababc", b"f:0-5 i:0-5 c:0-5 p:0,0 r:<>");
+    c(t, b"(a|b)*?c", b"abc", b"f:0-3 i:0-3 c:0-3,1-2 p:0,0 r:<b>");
+    c(t, b"(a)|(b)", b"b", b"f:0-1 i:0-1 c:0-1,_,0-1 p:0,0 r:<>");
+    c(t, b"(?P<first>\\w)(?P<second>\\w)?", b"x", b"f:0-1 i:0-1 c:0-1,0-1,_ p:0,0 r:<x>");
+    c(t, b"((((a))))", b"a", b"f:0-1 i:0-1 c:0-1,0-1,0-1,0-1,0-1 p:0,0 r:<a>");
+    c(t, b"(a){2,3}", b"aaaa", b"f:0-3 i:0-3 c:0-3,2-3 p:0,1 r:<a>a");
+    c(t, b"(a?)*?b", b"aab", b"f:0-3 i:0-3 c:0-3,1-2 p:0,0 r:<a>");
+    c(t, b"(|a)+", b"aa", b"f:0-0 i:0-0,1-1,2-2 c:0-0,0-0 p:0,1,1,0 r:<>a<>a<>");
+    c(t, b"(a|)+b", b"aab", b"f:0-3 i:0-3 c:0-3,1-2 p:0,0 r:<a>");
+    c(t, b"([a-c]*)(c)", b"abcabc", b"f:0-6 i:0-6 c:0-6,0-5,5-6 p:0,0 r:<abcab>");
+    c(
+        t,
+        b"(.)(.)(.)",
+        b"\xce\xb1\xce\xb2\xce\xb3",
+        b"f:0-6 i:0-6 c:0-6,0-2,2-4,4-6 p:0,0 r:<\xce\xb1>",
+    );
+    c(t, b"", b"", b"f:0-0 i:0-0 c:0-0 p:0,0 r:<>");
+    c(t, b"", b"abc", b"f:0-0 i:0-0,1-1,2-2,3-3 c:0-0 p:0,1,1,1,0 r:<>a<>b<>c<>");
+    c(t, b"", b"\xc3\xa9", b"f:0-0 i:0-0,1-1,2-2 c:0-0 p:0,1,1,0 r:<>\xc3<>\xa9<>");
+    c(t, b"a*", b"ab", b"f:0-1 i:0-1,2-2 c:0-1 p:0,1,0 r:<>b<>");
+    c(t, b"a*", b"baaab", b"f:0-0 i:0-0,1-4,5-5 c:0-0 p:0,1,1,0 r:<>b<>b<>");
+    c(t, b"x*", b"\xc3\xa9x", b"f:0-0 i:0-0,1-1,2-3 c:0-0 p:0,1,1,0 r:<>\xc3<>\xa9<>");
+    c(t, b"\\b", b"ab cd", b"f:0-0 i:0-0,2-2,3-3,5-5 c:0-0 p:0,2,1,2,0 r:<>ab<> <>cd<>");
+    c(t, b"\\B", b"ab cd", b"f:1-1 i:1-1,4-4 c:1-1 p:1,3,1 r:a<>b c<>d");
+    c(t, b"(?m)^", b"a\nb\n", b"f:0-0 i:0-0,2-2,4-4 c:0-0 p:0,2,2,0 r:<>a\n<>b\n<>");
+    c(t, b"(?m)$", b"a\nb\n", b"f:1-1 i:1-1,3-3,4-4 c:1-1 p:1,2,1,0 r:a<>\nb<>\n<>");
+    c(t, b"$", b"ab\n", b"f:3-3 i:3-3 c:3-3 p:3,0 r:ab\n<>");
+    c(t, b"a*?", b"aa", b"f:0-0 i:0-0,1-1,2-2 c:0-0 p:0,1,1,0 r:<>a<>a<>");
+    c(t, b"a??", b"aa", b"f:0-0 i:0-0,1-1,2-2 c:0-0 p:0,1,1,0 r:<>a<>a<>");
+    c(t, b"\\b\\w+\\b", b"one two  three", b"f:0-3 i:0-3,4-7,9-14 c:0-3 p:0,1,2,0 r:<> <>  <>");
+    c(t, b"[^,]*", b"a,,b,", b"f:0-1 i:0-1,2-2,3-4,5-5 c:0-1 p:0,1,1,1,0 r:<>,<>,<>,<>");
+    c(t, b",", b"a,,b,", b"f:1-2 i:1-2,2-3,4-5 c:1-2 p:1,0,1,0 r:a<><>b<>");
+    c(t, b"\\s+", b" a  b ", b"f:0-1 i:0-1,2-4,5-6 c:0-1 p:0,1,1,0 r:<>a<>b<>");
+    c(t, b"a|", b"aba", b"f:0-1 i:0-1,2-3 c:0-1 p:0,1,0 r:<>b<>");
+    c(t, b"|a", b"aba", b"f:0-0 i:0-0,1-1,2-2,3-3 c:0-0 p:0,1,1,1,0 r:<>a<>b<>a<>");
+    c(t, b"(?-u:\\xFF)", b"a\xffb", b"f:1-2 i:1-2 c:1-2 p:1,1 r:a<>b");
+    c(t, b"(?-u)[^a]", b"a\xff", b"f:1-2 i:1-2 c:1-2 p:1,0 r:a<>");
+    c(t, b"(?-u).", b"\n\xc3\xa9", b"f:1-2 i:1-2,2-3 c:1-2 p:1,0,0 r:\n<><>");
+    c(t, b"(?-u:\\xC3)", b"\xc3\xa9", b"f:0-1 i:0-1 c:0-1 p:0,1 r:<>\xa9");
+    c(t, b"(?-u)\\W", b"a\xc3\xa9", b"f:1-2 i:1-2,2-3 c:1-2 p:1,0,0 r:a<><>");
+    c(t, b"(?-u)(?i)k", b"K\xe2\x84\xaa", b"f:0-1 i:0-1 c:0-1 p:0,3 r:<>\xe2\x84\xaa");
+    c(t, b"(?i)k", b"\xe2\x84\xaa", b"f:0-3 i:0-3 c:0-3 p:0,0 r:<>");
+    c(t, b"(?-u)\\w+", b"ab\xc3\xa9cd", b"f:0-2 i:0-2,4-6 c:0-2 p:0,2,0 r:<>\xc3\xa9<>");
+    c(t, b"\\w+", b"ab\xffcd", b"f:0-2 i:0-2,3-5 c:0-2 p:0,1,0 r:<>\xff<>");
+    c(t, b"\\b\\w+\\b", b"\xffabc\xff", b"f:1-4 i:1-4 c:1-4 p:1,1 r:\xff<>\xff");
+    c(t, b"\\B", b"\xc3\xa9", b"f:_ i: c:_ p:2 r:\xc3\xa9");
+    c(t, b"\\B", b"a\xff", b"f:_ i: c:_ p:2 r:a\xff");
+    c(t, b".", b"\xff\xc3\xa9", b"f:1-3 i:1-3 c:1-3 p:1,0 r:\xff<>");
+    c(t, b"[^x]+", b"\xffab\xfe", b"f:1-3 i:1-3 c:1-3 p:1,1 r:\xff<>\xfe");
+    c(t, b"(?s:.)+", b"a\xffb", b"f:0-1 i:0-1,2-3 c:0-1 p:0,1,0 r:<>\xff<>");
+    c(t, b"(?-u:[\\x00-\\xff])+", b"a\xffb", b"f:0-3 i:0-3 c:0-3 p:0,0 r:<>");
+    c(t, b"(?-u)\\xe9", b"\xe9 \xc3\xa9", b"f:0-1 i:0-1 c:0-1 p:0,3 r:<> \xc3\xa9");
+    c(t, b"\\xe9", b"\xe9 \xc3\xa9", b"f:2-4 i:2-4 c:2-4 p:2,0 r:\xe9 <>");
+    c(t, b"\\x{e9}", b"\xc3\xa9", b"f:0-2 i:0-2 c:0-2 p:0,0 r:<>");
+    c(
+        t,
+        b"(?-u)[\\xe0-\\xef]+",
+        b"\xc3\xa9\xe2\x82\xac",
+        b"f:2-3 i:2-3 c:2-3 p:2,2 r:\xc3\xa9<>\x82\xac",
+    );
+    c(t, b"(?-u)(?s).", b"\n", b"f:0-1 i:0-1 c:0-1 p:0,0 r:<>");
+    c(t, b"(?-u)(?R).", b"\x0d\na", b"f:2-3 i:2-3 c:2-3 p:2,0 r:\x0d\n<>");
+    c(t, b"(?R).", b"\x0d\na", b"f:2-3 i:2-3 c:2-3 p:2,0 r:\x0d\n<>");
+    c(t, b"(?Rm)^$", b"\x0d\n\x0d\n", b"f:0-0 i:0-0,2-2,4-4 c:0-0 p:0,2,2,0 r:<>\x0d\n<>\x0d\n<>");
+    c(t, b"(?m)^$", b"\x0d\n\x0d\n", b"f:4-4 i:4-4 c:4-4 p:4,0 r:\x0d\n\x0d\n<>");
+    c(t, b"(?Rm)$", b"a\x0d\nb", b"f:1-1 i:1-1,4-4 c:1-1 p:1,3,0 r:a<>\x0d\nb<>");
+    c(t, b"(?u)\\x{FFFD}", b"\xff\xef\xbf\xbd", b"f:1-4 i:1-4 c:1-4 p:1,0 r:\xff<>");
+    c(t, b"\\pL+", b"abc\xce\xb1\xce\xb2 1", b"f:0-7 i:0-7 c:0-7 p:0,2 r:<> 1");
+    c(t, b"\\p{Greek}+", b"x\xce\xb1\xce\xb2\xce\xb3y", b"f:1-7 i:1-7 c:1-7 p:1,1 r:x<>y");
+    c(t, b"(?i)\\x{3a3}+", b"\xcf\x83\xcf\x82\xce\xa3", b"f:0-6 i:0-6 c:0-6 p:0,0 r:<>");
+    c(t, b"(?i)ss", b"\xc3\x9f", b"f:_ i: c:_ p:2 r:\xc3\x9f");
+    c(t, b"(?i)\\x{DF}", b"SS \xe1\xba\x9e", b"f:3-6 i:3-6 c:3-6 p:3,0 r:SS <>");
+    c(t, b"[\\p{Lu}&&\\p{Greek}]+", b"a\xce\x91\xce\x92b", b"f:1-5 i:1-5 c:1-5 p:1,1 r:a<>b");
+    c(t, b"[\\w--\\d]+", b"12ab34", b"f:2-4 i:2-4 c:2-4 p:2,2 r:12<>34");
+    c(t, b"[[:alpha:][:digit:]]+", b"-a1-", b"f:1-3 i:1-3 c:1-3 p:1,1 r:-<>-");
+    c(t, b"[^\\p{L}\\d]+", b"ab, 12;cd", b"f:2-4 i:2-4,6-7 c:2-4 p:2,2,2 r:ab<>12<>cd");
+    c(t, b"\\d+", b"\xd9\xa3\xd9\xa4", b"f:0-4 i:0-4 c:0-4 p:0,0 r:<>");
+    c(t, b"(?-u)\\d+", b"\xd9\xa3\xd9\xa41", b"f:4-5 i:4-5 c:4-5 p:4,0 r:\xd9\xa3\xd9\xa4<>");
+    c(t, b"\\p{Emoji}+", b"a\xf0\x9f\x98\x80\xf0\x9f\x98\x81b", b"f:1-9 i:1-9 c:1-9 p:1,1 r:a<>b");
+    c(t, b"\\p{sc=Latin}+", b"\xce\xb1abc", b"f:2-5 i:2-5 c:2-5 p:2,0 r:\xce\xb1<>");
+    c(t, b"\\P{ascii}+", b"ab\xc3\xa9\xe2\x82\xacc", b"f:2-7 i:2-7 c:2-7 p:2,1 r:ab<>c");
+    c(t, b"\\w\\b", b"\xc3\xa9 ", b"f:0-2 i:0-2 c:0-2 p:0,1 r:<> ");
+    c(t, b"\\b{start}\\w+", b" \xc3\xa9t\xc3\xa9", b"f:1-6 i:1-6 c:1-6 p:1,0 r: <>");
+    c(t, b"\\w+\\b{end}", b"\xc3\xa9t\xc3\xa9 ", b"f:0-5 i:0-5 c:0-5 p:0,1 r:<> ");
+    c(t, b"\\b{start-half}x", b"\xc3\xa9x x", b"f:4-5 i:4-5 c:4-5 p:4,0 r:\xc3\xa9x <>");
+    c(t, b"x\\b{end-half}", b"x\xc3\xa9 x", b"f:4-5 i:4-5 c:4-5 p:4,0 r:x\xc3\xa9 <>");
+    c(t, b"(?-u:\\b)x", b"\xc3\xa9x", b"f:2-3 i:2-3 c:2-3 p:2,0 r:\xc3\xa9<>");
+    c(t, b"(?-u:\\B)x", b"\xc3\xa9x", b"f:_ i: c:_ p:3 r:\xc3\xa9x");
+    c(t, b"\\<\\w", b"..ab", b"f:2-3 i:2-3 c:2-3 p:2,1 r:..<>b");
+    c(t, b"a{3,5}?", b"aaaaaa", b"f:0-3 i:0-3,3-6 c:0-3 p:0,0,0 r:<><>");
+    c(t, b"(ab){2}", b"abababab", b"f:0-4 i:0-4,4-8 c:0-4,2-4 p:0,0,0 r:<ab><ab>");
+    c(t, b"(?:a{2}){2,}", b"aaaaaaa", b"f:0-6 i:0-6 c:0-6 p:0,1 r:<>a");
+    c(t, b"[a-z]{2,4}\\d{1,2}", b"xyz1234 ab9", b"f:0-5 i:0-5,8-11 c:0-5 p:0,3,0 r:<>34 <>");
+    c(t, b"(?U)a{2,4}", b"aaaa", b"f:0-2 i:0-2,2-4 c:0-2 p:0,0,0 r:<><>");
+    c(t, b"(?U)(a+)(a*?)", b"aaaa", b"f:0-4 i:0-4 c:0-4,0-1,1-4 p:0,0 r:<a>");
+    c(t, b"(?x) ( a | b ) + # comment", b"abba", b"f:0-4 i:0-4 c:0-4,3-4 p:0,0 r:<a>");
+    c(t, b"(?i)[k-m]+", b"\xe2\x84\xaaKLm", b"f:0-6 i:0-6 c:0-6 p:0,0 r:<>");
+    c(t, b"(?i)[^k]", b"\xe2\x84\xaaa", b"f:3-4 i:3-4 c:3-4 p:3,0 r:\xe2\x84\xaa<>");
+    c(t, b"[a-c~~b-d]", b"abcd", b"f:0-1 i:0-1,3-4 c:0-1 p:0,2,0 r:<>bc<>");
+    c(t, b"\\A(?:a|b)\\z", b"b", b"f:0-1 i:0-1 c:0-1 p:0,0 r:<>");
+    c(t, b"(?m)^\\w+$", b"one\ntwo\n", b"f:0-3 i:0-3,4-7 c:0-3 p:0,1,1 r:<>\n<>\n");
+    c(t, b"^$", b"", b"f:0-0 i:0-0 c:0-0 p:0,0 r:<>");
+    c(t, b"\\Aa*\\z", b"aaab", b"f:_ i: c:_ p:4 r:aaab");
+    c(t, b"foo|foobar|bar", b"foobar", b"f:0-3 i:0-3,3-6 c:0-3 p:0,0,0 r:<><>");
+    c(t, b"(?:foo|foobar)$", b"foobar", b"f:0-6 i:0-6 c:0-6 p:0,0 r:<>");
+    c(t, b"a.*b", b"axxbyyb", b"f:0-7 i:0-7 c:0-7 p:0,0 r:<>");
+    c(t, b"a.*?b", b"axxbyyb", b"f:0-4 i:0-4 c:0-4 p:0,3 r:<>yyb");
+    c(t, b"[^\\n]*", b"ab\ncd", b"f:0-2 i:0-2,3-5 c:0-2 p:0,1,0 r:<>\n<>");
+    c(t, b"\\n", b"\x0d\n", b"f:1-2 i:1-2 c:1-2 p:1,0 r:\x0d<>");
+    c(t, b"(?s)a.+?z", b"a\nb\nz", b"f:0-5 i:0-5 c:0-5 p:0,0 r:<>");
+    c(t, b"([", b"", b"err:regex parse error:\n    ([\n     ^\nerror: unclosed character class");
+    c(t, b"(", b"", b"err:regex parse error:\n    (\n    ^\nerror: unclosed group");
+    c(t, b")", b"", b"err:regex parse error:\n    )\n    ^\nerror: unopened group");
+    c(t, b"a)", b"", b"err:regex parse error:\n    a)\n     ^\nerror: unopened group");
+    c(t, b"[a", b"", b"err:regex parse error:\n    [a\n    ^\nerror: unclosed character class");
+    c(t, b"[]", b"", b"err:regex parse error:\n    []\n    ^^\nerror: unclosed character class");
+    c(t, b"[^", b"", b"err:regex parse error:\n    [^\n    ^^\nerror: unclosed character class");
+    c(t, b"a{", b"", b"err:regex parse error:\n    a{\n     ^\nerror: unclosed counted repetition");
+    c(
+        t,
+        b"a{1",
+        b"",
+        b"err:regex parse error:\n    a{1\n     ^^\nerror: unclosed counted repetition",
+    );
+    c(
+        t,
+        b"a{1,",
+        b"",
+        b"err:regex parse error:\n    a{1,\n     ^^^\nerror: unclosed counted repetition",
+    );
+    c(
+        t,
+        b"a{2,1}",
+        b"",
+        b"err:regex parse error:\n    a{2,1}\n     ^^^^^\nerror: invalid repetition count range, the start must be <= the end",
+    );
+    c(
+        t,
+        b"a{,1}",
+        b"",
+        b"err:regex parse error:\n    a{,1}\n      ^\nerror: repetition quantifier expects a valid decimal",
+    );
+    c(
+        t,
+        b"*",
+        b"",
+        b"err:regex parse error:\n    *\n    ^\nerror: repetition operator missing expression",
+    );
+    c(
+        t,
+        b"+a",
+        b"",
+        b"err:regex parse error:\n    +a\n    ^\nerror: repetition operator missing expression",
+    );
+    c(
+        t,
+        b"(?i",
+        b"",
+        b"err:regex parse error:\n    (?i\n       ^\nerror: expected flag but got end of regex",
+    );
+    c(t, b"(?z)", b"", b"err:regex parse error:\n    (?z)\n      ^\nerror: unrecognized flag");
+    c(
+        t,
+        b"(?i-)",
+        b"",
+        b"err:regex parse error:\n    (?i-)\n       ^\nerror: dangling flag negation operator",
+    );
+    c(t, b"(?ii)", b"", b"err:regex parse error:\n    (?ii)\n      ^^\nerror: duplicate flag");
+    c(
+        t,
+        b"(?--i)",
+        b"",
+        b"err:regex parse error:\n    (?--i)\n      ^^\nerror: flag negation operator repeated",
+    );
+    c(
+        t,
+        b"(?)",
+        b"",
+        b"err:regex parse error:\n    (?)\n     ^\nerror: repetition operator missing expression",
+    );
+    c(
+        t,
+        b"\\e",
+        b"",
+        b"err:regex parse error:\n    \\e\n    ^^\nerror: unrecognized escape sequence",
+    );
+    c(
+        t,
+        b"\\1",
+        b"",
+        b"err:regex parse error:\n    \\1\n    ^^\nerror: backreferences are not supported",
+    );
+    c(
+        t,
+        b"\\x",
+        b"",
+        b"err:regex parse error:\n    \\x\n      ^\nerror: incomplete escape sequence, reached end of pattern prematurely",
+    );
+    c(
+        t,
+        b"\\xZZ",
+        b"",
+        b"err:regex parse error:\n    \\xZZ\n      ^\nerror: invalid hexadecimal digit",
+    );
+    c(
+        t,
+        b"\\u{}",
+        b"",
+        b"err:regex parse error:\n    \\u{}\n      ^^\nerror: hexadecimal literal empty",
+    );
+    c(
+        t,
+        b"\\u{110000}",
+        b"",
+        b"err:regex parse error:\n    \\u{110000}\n       ^^^^^^\nerror: hexadecimal literal is not a Unicode scalar value",
+    );
+    c(
+        t,
+        b"\\u{D800}",
+        b"",
+        b"err:regex parse error:\n    \\u{D800}\n       ^^^^\nerror: hexadecimal literal is not a Unicode scalar value",
+    );
+    c(
+        t,
+        b"\\pQ",
+        b"",
+        b"err:regex parse error:\n    \\pQ\n    ^^^\nerror: Unicode property not found",
+    );
+    c(
+        t,
+        b"\\p{Foo}",
+        b"",
+        b"err:regex parse error:\n    \\p{Foo}\n    ^^^^^^^\nerror: Unicode property not found",
+    );
+    c(
+        t,
+        b"\\p{gc=Foo}",
+        b"",
+        b"err:regex parse error:\n    \\p{gc=Foo}\n    ^^^^^^^^^^\nerror: Unicode property value not found",
+    );
+    c(
+        t,
+        b"\\p{Foo=Bar}",
+        b"",
+        b"err:regex parse error:\n    \\p{Foo=Bar}\n    ^^^^^^^^^^^\nerror: Unicode property not found",
+    );
+    c(
+        t,
+        b"[z-a]",
+        b"",
+        b"err:regex parse error:\n    [z-a]\n     ^^^\nerror: invalid character class range, the start must be <= the end",
+    );
+    c(
+        t,
+        b"[\\d-z]",
+        b"",
+        b"err:regex parse error:\n    [\\d-z]\n     ^^\nerror: invalid range boundary, must be a literal",
+    );
+    c(
+        t,
+        b"(?<>a)",
+        b"",
+        b"err:regex parse error:\n    (?<>a)\n       ^\nerror: empty capture group name",
+    );
+    c(
+        t,
+        b"(?P<1a>x)",
+        b"",
+        b"err:regex parse error:\n    (?P<1a>x)\n        ^\nerror: invalid capture group character",
+    );
+    c(
+        t,
+        b"(?P<n>a)(?P<n>b)",
+        b"",
+        b"err:regex parse error:\n    (?P<n>a)(?P<n>b)\n        ^       ^\nerror: duplicate capture group name",
+    );
+    c(
+        t,
+        b"(?=a)",
+        b"",
+        b"err:regex parse error:\n    (?=a)\n    ^^^\nerror: look-around, including look-ahead and look-behind, is not supported",
+    );
+    c(
+        t,
+        b"(?<!a)",
+        b"",
+        b"err:regex parse error:\n    (?<!a)\n    ^^^^\nerror: look-around, including look-ahead and look-behind, is not supported",
+    );
+    c(
+        t,
+        b"\\b{foo}",
+        b"",
+        b"err:regex parse error:\n    \\b{foo}\n       ^^^\nerror: unrecognized special word boundary assertion, valid choices are: start, end, start-half or end-half",
+    );
+    c(
+        t,
+        b"\\b{start",
+        b"",
+        b"err:regex parse error:\n    \\b{start\n      ^^^^^^\nerror: special word boundary assertion is either unclosed or contains an invalid character",
+    );
+    c(t, b"(?-u).", b"", b"f:_ i: c:_ p:0 r:");
+    c(t, b"(?-u)\\xFF", b"", b"f:_ i: c:_ p:0 r:");
+    c(t, b"(?-u)[^a]", b"", b"f:_ i: c:_ p:0 r:");
+    c(t, b"(?-u)\\W", b"", b"f:_ i: c:_ p:0 r:");
+    c(
+        t,
+        b"(?-u)\\pL",
+        b"",
+        b"err:regex parse error:\n    (?-u)\\pL\n         ^^^\nerror: Unicode not allowed here",
+    );
+    c(
+        t,
+        b"(?-u)[\xc3\xa9]",
+        b"",
+        b"err:regex parse error:\n    (?-u)[\xc3\xa9]\n          ^\nerror: Unicode not allowed here",
+    );
+    c(
+        t,
+        b"(?x)(\n[",
+        b"",
+        b"err:regex parse error:\n~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\n1: (?x)(\n2: [\n   ^\n~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\nerror: unclosed character class",
+    );
+    c(
+        t,
+        b"a\nb)",
+        b"",
+        b"err:regex parse error:\n~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\n1: a\n2: b)\n    ^\n~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\nerror: unopened group",
+    );
+    c(t, b"a{100000}{100000}", b"", b"err:Compiled regex exceeds size limit of 10485760 bytes.");
+    c(t, b"\\w{1000}{1000}", b"", b"err:Compiled regex exceeds size limit of 10485760 bytes.");
+    c(
+        t,
+        b"((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((a))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))",
+        b"",
+        b"err:regex parse error:\n    ((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((a))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))\n                                                                                                                                                                                                                                                              ^^^^^^^^^^^^^\nerror: exceed the maximum number of nested parentheses/brackets (250)",
+    );
+    c(
+        t,
+        b"(?i)([",
+        b"",
+        b"err:regex parse error:\n    (?i)([\n         ^\nerror: unclosed character class",
+    );
+    c(
+        t,
+        b"(?-u)\\pL",
+        b"",
+        b"err:regex parse error:\n    (?-u)\\pL\n         ^^^\nerror: Unicode not allowed here",
+    );
+    c(
+        t,
+        b"(?-u)[\xc3\xa9]",
+        b"",
+        b"err:regex parse error:\n    (?-u)[\xc3\xa9]\n          ^\nerror: Unicode not allowed here",
+    );
+    c(
+        t,
+        b"\\p{Greek=Latin}",
+        b"",
+        b"err:regex parse error:\n    \\p{Greek=Latin}\n    ^^^^^^^^^^^^^^^\nerror: Unicode property not found",
+    );
+    c(
+        t,
+        b"\\p{age=99}",
+        b"",
+        b"err:regex parse error:\n    \\p{age=99}\n    ^^^^^^^^^^\nerror: Unicode property value not found",
+    );
+    c(
+        t,
+        b"(?i)(?-i:\\pL",
+        b"",
+        b"err:regex parse error:\n    (?i)(?-i:\\pL\n        ^\nerror: unclosed group",
+    );
+    c(t, b"[a", b"", b"err:regex parse error:\n    [a\n    ^\nerror: unclosed character class");
+    c(
+        t,
+        b"x{3,2}",
+        b"",
+        b"err:regex parse error:\n    x{3,2}\n     ^^^^^\nerror: invalid repetition count range, the start must be <= the end",
+    );
+    c(t, b"(?x)a{ 2 ,}", b"", b"f:_ i: c:_ p:0 r:");
+    c(
+        t,
+        b"\\p",
+        b"",
+        b"err:regex parse error:\n    \\p\n      ^\nerror: incomplete escape sequence, reached end of pattern prematurely",
+    );
+    c(
+        t,
+        b"\\p{",
+        b"",
+        b"err:regex parse error:\n    \\p{\n       ^\nerror: incomplete escape sequence, reached end of pattern prematurely",
+    );
+    c(t, b"(?P<a.b>x)", b"", b"f:_ i: c:_ p:0 r:");
+    c(
+        t,
+        b"(?P<n>x)(?<n>y)",
+        b"",
+        b"err:regex parse error:\n    (?P<n>x)(?<n>y)\n        ^      ^\nerror: duplicate capture group name",
+    );
+    c(
+        t,
+        b"((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((a)))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))",
+        b"",
+        b"err:regex parse error:\n    ((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((a)))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))\n                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         ^\nerror: unopened group",
+    );
+    c(t, b"\\w{300}", b"", b"err:Compiled regex exceeds size limit of 10485760 bytes.");
+    c(t, b"\\w{200}", b"", b"f:_ i: c:_ p:0 r:");
+    c(t, b"a{400000}", b"", b"err:Compiled regex exceeds size limit of 10485760 bytes.");
+    c(t, b"a{200000}", b"", b"f:_ i: c:_ p:0 r:");
+    c(t, b"\\d{3000}", b"", b"err:Compiled regex exceeds size limit of 10485760 bytes.");
+    c(t, b"\\d{1000}", b"", b"f:_ i: c:_ p:0 r:");
+    // The literal searches (decisions 10692-10694): a pattern that is its literals, prefix
+    // literals before the DFA, an inner literal and the reverse of what comes before it; each
+    // with a candidate that is no match, and candidates on both sides of a 64-byte block's edge.
+    c(
+        t,
+        b"bob@example\\.com",
+        b"bob@exampleXcom bobXexample.com bob@example.com!",
+        b"f:32-47 i:32-47 c:32-47 p:32,1 r:bob@exampleXcom bobXexample.com <>!",
+    );
+    c(
+        t,
+        b"abc@xyz",
+        b"abc@xyQ abc@xyzabc@xyz",
+        b"f:8-15 i:8-15,15-22 c:8-15 p:8,0,0 r:abc@xyQ <><>",
+    );
+    c(
+        t,
+        b"samwise|sam",
+        b"sam samwise samwis",
+        b"f:0-3 i:0-3,4-11,12-15 c:0-3 p:0,1,1,3 r:<> <> <>wis",
+    );
+    c(t, b"sam|samwise", b"samwise sam", b"f:0-3 i:0-3,8-11 c:0-3 p:0,5,0 r:<>wise <>");
+    c(
+        t,
+        b"foo|foobar|bar",
+        b"foobarbar xbar",
+        b"f:0-3 i:0-3,3-6,6-9,11-14 c:0-3 p:0,0,0,2,0 r:<><><> x<>",
+    );
+    c(t, b"a|b", b"xxbxa", b"f:2-3 i:2-3,4-5 c:2-3 p:2,1,0 r:xx<>x<>");
+    c(t, b"x|y|z", b"abzcyx", b"f:2-3 i:2-3,4-5,5-6 c:2-3 p:2,1,0,0 r:ab<>c<><>");
+    c(
+        t,
+        b"alice@|bob@|carol@",
+        b"carol bob alice@ bob@ carol@x",
+        b"f:10-16 i:10-16,17-21,22-28 c:10-16 p:10,1,1,1 r:carol bob <> <> <>x",
+    );
+    c(t, b"(?i)bob@", b"BoB@ bOb bOB@ bob", b"f:0-4 i:0-4,9-13 c:0-4 p:0,5,4 r:<> bOb <> bob");
+    c(t, b"(?i)k", b"a\xe2\x84\xaab kK", b"f:1-4 i:1-4,6-7,7-8 c:1-4 p:1,2,0,0 r:a<>b <><>");
+    c(
+        t,
+        b"\xc3\xa9@",
+        b"e@ \xc3\xa9@ \xc3\xa9\xc3\xa9@",
+        b"f:3-6 i:3-6,9-12 c:3-6 p:3,3,0 r:e@ <> \xc3\xa9<>",
+    );
+    c(t, b"[a-j][a-j][a-j]x", b"abq abcx jjjx", b"f:4-8 i:4-8,9-13 c:4-8 p:4,1,0 r:abq <> <>");
+    c(
+        t,
+        b"(?:ab|cd|ef|gh|ij|kl|mn|op|qr)z",
+        b"abz qrz mnx mnz",
+        b"f:0-3 i:0-3,4-7,12-15 c:0-3 p:0,1,5,0 r:<> <> mnx <>",
+    );
+    c(
+        t,
+        b"bob@[a-z]+\\.com",
+        b"bob@x bob@ bob@ex.com bob@ex.comx",
+        b"f:11-21 i:11-21,22-32 c:11-21 p:11,1,1 r:bob@x bob@ <> <>x",
+    );
+    c(t, b"\\bfoo\\w*", b"xfoo foobar food", b"f:5-11 i:5-11,12-16 c:5-11 p:5,1,0 r:xfoo <> <>");
+    c(
+        t,
+        b"(?:foo|bar)[0-9]+",
+        b"foo bar1 foox foo22",
+        b"f:4-8 i:4-8,14-19 c:4-8 p:4,6,0 r:foo <> foox <>",
+    );
+    c(
+        t,
+        b"\\b\xc3\xa9\\w+",
+        b"a\xc3\xa9bc \xc3\xa9xy",
+        b"f:6-10 i:6-10 c:6-10 p:6,0 r:a\xc3\xa9bc <>",
+    );
+    c(t, b"abc[0-9]", b"abcabc1abc", b"f:3-7 i:3-7 c:3-7 p:3,3 r:abc<>abc");
+    c(
+        t,
+        b"\\w+@\\w+\\.com",
+        b"x@y bob@ex.com, al@b.com",
+        b"f:4-14 i:4-14,16-24 c:4-14 p:4,2,0 r:x@y <>, <>",
+    );
+    c(t, b"[a-z]+@[a-z]+\\.com", b"a@a@a@a@b.com", b"f:6-13 i:6-13 c:6-13 p:6,0 r:a@a@a@<>");
+    c(
+        t,
+        b"[a-z]+@[a-z]+\\.com",
+        b"aa@bb @cc.com dd@ee.com",
+        b"f:14-23 i:14-23 c:14-23 p:14,0 r:aa@bb @cc.com <>",
+    );
+    c(t, b"[0-9]+-[0-9]+", b"1-a 12-34-5 -6", b"f:4-9 i:4-9 c:4-9 p:4,5 r:1-a <>-5 -6");
+    c(t, b"\\w+\\s+foo", b"a foo bfoo  c   foo", b"f:0-5 i:0-5,12-19 c:0-5 p:0,7,0 r:<> bfoo  <>");
+    c(
+        t,
+        b"[a-z]+ing\\b",
+        b"ringing sing singer bring",
+        b"f:0-7 i:0-7,8-12,20-25 c:0-7 p:0,1,8,0 r:<> <> singer <>",
+    );
+    c(t, b"(\\w+)@(\\w+)", b"x @y ab@cd", b"f:5-10 i:5-10 c:5-10,5-7,8-10 p:5,0 r:x @y <ab>");
+    c(
+        t,
+        b"\\d+\\.\\d+",
+        b"1. 2.3 4..5 66.77.8",
+        b"f:3-6 i:3-6,12-17 c:3-6 p:3,6,2 r:1. <> 4..5 <>.8",
+    );
+    c(
+        t,
+        b"bob@[a-z]+\\.com",
+        b"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxbob@yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyybob@ex.com",
+        b"f:129-139 i:129-139 c:129-139 p:129,0 r:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxbob@yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy<>",
+    );
+    c(
+        t,
+        b"samwise|sam",
+        b"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxsamwisexxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxsam",
+        b"f:61-68 i:61-68,128-131 c:61-68 p:61,60,0 r:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx<>xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx<>",
+    );
+    c(
+        t,
+        b"(?i)bob@",
+        b"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzBOB@zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzbo",
+        b"f:62-66 i:62-66 c:62-66 p:62,72 r:zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz<>zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzbo",
+    );
+    c(
+        t,
+        b"\\w+@\\w+\\.com",
+        b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa @ bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb@c.com",
+        b"f:73-109 i:73-109 c:73-109 p:73,0 r:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa @ <>",
+    );
+    c(t, b"bob@", b"\xffbob@\xffbo", b"f:1-5 i:1-5 c:1-5 p:1,3 r:\xff<>\xffbo");
+    c(t, b"(?-u:\\xff)ab", b"ab \xffa \xffab", b"f:6-9 i:6-9 c:6-9 p:6,0 r:ab \xffa <>");
+}
+
+//> 4 cases, 0 failed
+//> outcome: value ()
+//> trace:

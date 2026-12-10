@@ -1,0 +1,1248 @@
+# Commands
+
+The first half is for people using `weir`: one section per command. The second half, "For maintainers", is for people working on this repository.
+
+## Using weir
+
+Install: README.md "Install" (rustup, then `cargo install --path .`; clang 23 or newer for `weir build`, Linux for native binaries).
+
+```sh
+weir check file.weir              # check: `ok` or diagnostics
+weir run file.weir -- a b         # check, then interpret
+weir test file.weir               # run each `#[test]` function and doc test
+weir explore file.weir            # every coin and scheduler path
+weir build -O file.weir -o prog   # a native binary
+weir fmt --write file.weir        # canonical layout; `weir fmt --check .` for a whole tree
+weir interface --bless file.weir  # write the package's `.iface` files
+weir explain R-Loan               # a rule a diagnostic names: its statement, a program it rejects
+weir fetch                        # clone the git dependencies, write weir.lock
+weir bind --sym strlen string.h   # a C function as a linked extern; `--check f.weir h.h` checks them
+weir lsp                          # language server for your editor
+weir --help                       # every command; `weir <command> --help` for one
+```
+
+Every command that takes a file takes a surface file (`.weir`) or a Core W file (`.w`), and reports positions in the file as written.
+
+### Help and version
+
+| Invocation | Prints |
+|---|---|
+| `weir --help`, `weir -h`, `weir help` | one line saying what weir is, each command with a one-line description, and a pointer to `weir <command> --help`; stdout, exit 0 |
+| `weir <command> --help`, `weir <command> -h`, `weir help <command>` | the command's description, its usage and a line per option; stdout, exit 0 |
+| `weir --version`, `weir -V` | `weir <version>`, or `weir <version> (<commit>)` with the first 12 characters of the commit when the build was given one in the environment variable `WEIR_COMMIT` (`WEIR_COMMIT=$(git rev-parse HEAD) cargo build --release`) |
+
+An unknown command prints ``weir: unknown command `x` `` and a pointer to `weir --help` on stderr, exit 2. A usage error prints one line saying what is wrong, then the usage of the command it was given to, on stderr, exit 2. What follows `--` is the program's, so `weir run f.weir -- --help` passes `--help` to the program.
+
+### Exit codes
+
+Every command uses the same codes:
+
+| Code | Meaning |
+|---|---|
+| 0 | ok |
+| 1 | diagnostics (errors; a warning alone never sets it) |
+| 2 | a usage error, an unreadable file or manifest, or a program outside what the command takes |
+| 3 | a run ended in a violation |
+| 4 | inconclusive: fuel, depth, memory, a deadlock, a foreign effect with no model, or an exploration's budget |
+| 5 | ill-formed (`--unchecked` only) |
+| 6 | an `.iface`, a file's layout or a lockfile differs (`interface --check`, `fmt --check`, `fetch --locked`) |
+| 7 | clang, git or the toolchain failed |
+| 8 | unconformed (`explore --conform`) |
+| 9 | a run, a test or a path ended in a halt or an unwind (a panic, an uncaught `Throw`) |
+| 101 | weir's own bug: a panic, reported as `weir: internal error at …` |
+| 130, 143 | `weir explore` stopped by SIGINT or SIGTERM: 128 plus the signal, as a shell reports one |
+
+A run that ends `exit <n>` (`main` returning `ExitCode`, or `Exit.exit(n)`) exits with `n`, which may coincide with these: the outcome line tells them apart.
+
+### Output
+
+Diagnostics go to stderr in the layout `--format` names, which every command that prints diagnostics takes, `weir doc`, `weir bind --check` and `weir fetch` included (`json` only `weir check` and `weir elaborate`, below; the commands that print none, `explain`, `lsp`, `--version`, refuse it). A warning (design decision 91; today `S-Match`'s unreachable arm) is laid out as an error is, `warning[S-Match]` for `error[R-Edge]`, ordered by position among the errors. Neither layout has colour.
+
+`human`, the default, prints per diagnostic, in order: a header `error[R-Edge]: <headline>`; `--> path:line:col`; the source lines of its span beside their line numbers with `^` under the span (a span over more than three lines shows its first and last line and `...` for the rest); the rest of the message; each note as `note: …` (scope ends, instantiation sites) with its own `-->` and excerpt, in a std module or a dependency too.
+Then each fix as `help: <title>`, followed by its line as the fix leaves it, `+` under inserted text and `~` under replaced text, when the fix is one edit within one line. Every diagnostic ends with a blank line, so two are separated whichever command prints them.
+The headline is the whole message when the header fits in 100 columns, else its first sentence (`diagnostics::split_headline`), which ends at the first `. `, `; ` or `: ` outside backticks and brackets whose head holds, outside backticks, a word that is not one of the nouns that only name a thing (`handler`, `field`, `function`, … : `` `add_proved` `` or `` `model` handler `X` `` is no sentence); what follows it prints under the excerpt after `= `.
+Prose wraps at 100 columns, never at the terminal's width, so a pipe, a test and a terminal print alike; a code span is never broken. Carets count display columns: a tab is four, a wide character two (std::width's table). A control char or a bidirectional control (U+200E, U+200F, U+202A to U+202E, U+2066 to U+2069), which would make a terminal reorder the line under its carets, shows as U+FFFD, one column. A source line wider than the page is cut to the part around the span, `...` marking each cut.
+
+`short` prints each diagnostic on one line, `path:line:col: error[R-Edge]: message`, then a `path:line:col: note: …` line per note and a `path:line:col: help: <title>` line per fix, at the place its first edit goes: the layout scripts read.
+
+Diagnostics are buffered and reach stderr when the buffer fills or the command ends (src/main.rs), so in a terminal they show after what the command printed on stdout; `weir test` flushes them before its test lines.
+
+A warning never changes a verdict, the elaborated program or an exit code: every command prints the program's warnings on stderr and proceeds as it would without them (`check` then prints `ok`; `run`, `explore`, `test`, `build`, `elaborate`, `kernel`, `query` and `interface` run as usual).
+The warnings are `S-Match`'s arm no value reaches and the four that judge the program's own files, never std's or a dependency's (surface.md §12, design decision 91): `S-UnusedVar` (a binder nothing reads; `_x` is never reported), `S-UnusedImport`, `S-UnusedMut` (a handler field declared `mut` nothing writes) and `S-UnusedItem` (a private item no root reaches, reported only of an accepted program).
+No flag turns warnings into errors as Rust's `-D warnings` does: the Rust Design Patterns book lists `#![deny(warnings)]` as an anti-pattern, since a new lint breaks a build that compiled. A CI that refuses warnings reads `weir check --format json` and fails on a `"severity": "warning"`.
+
+A run's report (`weir run`, and a native binary under `WEIR_RT=--report`) is, in order:
+
+1. What the program wrote to the root `Stdout`; a last line without its newline is ended with one.
+2. One result:
+   - `outcome: value 42`, `outcome: unwind "m"`, `outcome: halt "m"` or `outcome: exit 1` (the program's status), then `trace: e1, e2`. Each root `Stderr` write is an event `stderr:<text>`, its final `\n` left out: `weir run` keeps `Stderr` in the trace and writes nothing to its own stderr, so a run's report is one ordered text.
+   - `violation[<monitor>]: … at line:col`.
+   - ``outcome: inconclusive (fuel limit exhausted: per-run limit n; raise it with `--max-fuel <n>`, or run it compiled, with no fuel: `weir build -O`)`` (`weir test`'s names `weir test --native`; under `--unchecked` the line ends after `--max-fuel <n>`), `outcome: inconclusive (<depth|memory|threads> limit exhausted)`, `outcome: inconclusive (deadlock)` or, when `main` names a foreign effect that has no `model` handler (core.md W-Root clause 6), ``outcome: inconclusive (no model: `main` names a foreign effect with no `model` handler, and the interpreter runs no C)``.
+     A native binary's `--report` prints the deadlock, memory and threads forms.
+   - `ill-formed: … at line:col` (unchecked only).
+
+A panic's halt, through the root `Panic`, names where the user's code panicked: `outcome: halt "integer overflow" at 7:27` (`line:col` in the entry file, `<module file>:line:col` in another; a panic inside std is placed at the user's call into it).
+A failed bounds check gives its values: `halt "index out of bounds: the len is 9 but the index is 9" at 7:27`.
+A failed `assert_eq` gives both values the same way: `halt "assert_eq failed: left 1, right 2" at 5:5`.
+
+### weir check
+
+```text
+usage: weir check [--lib] [--explain <line>] [--format human|short] <file.w|file.weir>
+       weir check [--lib] --format json <file.w|file.weir>
+```
+
+Checks the program and prints `ok`, or its diagnostics on stderr in the layout `--format` names ("Output" above; the guards an R-Edge offers are listed only by `--format json` and the language server).
+A dependency's modules are loaded whole, as `weir run` loads them, so the check reports what a run would refuse; only the embedded std is read from its committed `.iface` files.
+
+| Option | Effect |
+|---|---|
+| `--lib` | check a library: the file needs no `main`. Without it, a file that has `pub` items and no `main` is told so: ``no `main` function (a library module: weir check --lib)`` A file with `#[test]` functions and no `main` is pointed at `weir test` instead, by `run` and `explore` too. |
+| `--explain <line>` | print what the checker believed at `<line>`; does not combine with `--format json` |
+| `--format human\|short\|json` | `human` (the default) and `short` are the text layouts of "Output"; `json` prints one document, `{"diagnostics": […]}`, with chains and fixes; each diagnostic's `"severity"` is `"error"` or `"warning"`, and the exit is 1 only when one is an error |
+
+Exit: 0 `ok` (warnings, if any, printed on stderr before it), 1 diagnostics that include an error, 2 a usage error or an unreadable file.
+
+A file in a package is also judged against its `weir.pkg` (syntax.md "Packages"): each `dep` line's ceiling, and the package's own `package <name> app with { … } lib with { … }`, the first bounding the effects of each `main`'s and `#[test]`'s capabilities and of its externs' rows, the second its `pub fn` rows (R-Ceiling clauses 4–5; a `dep` line without a ceiling takes its package's `lib` one).
+
+```sh
+weir check --explain 143 examples/tour.weir
+```
+
+### weir run
+
+```text
+usage: weir run [--unchecked] [--coins <i>,..] [--explain-path] [--trace-steps]
+                [--max-fuel <n>] [--io-faults <n>] [--dir <path>[:<name>]]..
+                [--format human|short] <file.w|file.weir> [-- args..]
+```
+
+Checks the program, then interprets it on its default path and prints the run's report ("Output" above).
+
+| Option | Effect |
+|---|---|
+| `--unchecked` | skip the checker: shows which monitor a rejection protects; the package pass still runs, so a stale `.iface` entry refuses the run with R-Interface, exit 1 |
+| `--coins <i>,..` | replay a choice path (below) |
+| `--explain-path` | print what each rare answer of the path did, before the result (below) |
+| `--trace-steps` | print each machine step on stderr; the last before the result is `unfreed: n heap allocations` when a run that did not halt leaves boxes or raw allocations in the heap |
+| `--max-fuel <n>` | the run's fuel (default 100 000 000) |
+| `--io-faults <n>` | how many I/O failures the path's choices may inject (default 0) |
+| `--dir <path>[:<name>]` | hand the program a host directory; repeatable |
+| `-- args..` | the program's arguments |
+
+Exit: 0 a value, 1 diagnostics, 2 a usage error, 3 a violation, 4 inconclusive, 5 ill-formed, 9 a halt or an unwind, `n` for `exit n`.
+
+```sh
+weir run examples/wc.weir -- README.md
+```
+
+**The program's world.** Arguments after `--` reach the program as bytes, through the root's `Env`.
+The environment is the process's, a snapshot.
+Files resolve beneath the working directory (`op_cwd`), and `weir run` reads and writes them.
+The root's `Stdin` (`std::io`'s `read_line`, `read_to_end`) reads weir's stdin (`weir run file.weir < input`, `cmd | weir run f.weir`).
+`sys_run(op_getrandom(b))` (`std::rand::OsRandom`) reads the host's entropy (`/dev/urandom`), so such a run is not reproducible.
+Sockets run on the interpreter's loopback network of one host (docs/systems.md "Loopback network") whatever `WEIR_DEVICE` says, so a comparison with the host's network needs `weir build`.
+
+**`--dir`.** `--dir path[:name]` hands the program the host directory `path` under `name` (default: `path` as written; the name is what follows the last `:`). `op_preopen(name)` opens it, and `std::fs::preopen(name)` over it; any other name is `ENOENT`, which `preopen` answers as `Err(NotFound)` (R-Path clause 3). Exit 2 when `path` is no directory or a name repeats.
+
+**Fuel.** A step of the interpreter pays one unit: a loop iteration, a continuation frame captured or restored, a strand of a fork's clock; each 8 KiB an operation allocates, zeroes or copies pays one more.
+The interpreter runs two to five million steps a second, so `weir run`'s default of a hundred million is tens of seconds (25 to 36 s for a counting loop, a `Buf` loop and a recursive function, measured at `b598c14a9`); `weir explore` and `weir test` give each path a million.
+`weir run --trace-steps` prints machine steps, which are not fuel units: to learn what a program spends, bisect `--max-fuel`. Each `enter fn` line carries `@depth`, so summing the lines under each callee of a function profiles its steps.
+A run that spends it ends ``outcome: inconclusive (fuel limit exhausted: per-run limit n; raise it with `--max-fuel <n>`, or run it compiled, with no fuel: `weir build -O`)``, exit 4. A test's line under `weir test` names `weir test --native` instead; `weir run --unchecked`, whose program a build may refuse, names no compiled route, and `weir explore` and `weir test --explore` keep their per-path summary (below).
+A native binary has no fuel and none of the interpreter's monitors, and works on the host's files where the interpreter writes an overlay: a long computation is built (`weir build -O`) or, for tests, run with `weir test --native`, which builds at `-O0`.
+
+**`--io-faults`.** A device operation that can fail may be failed, with an errno, by a `device-fault` choice (docs/core.md §4); one path takes at most `n` of them. With the default 0 no path injects a failure. `weir explore --io-faults 1` runs, beside the paths without one, each path on which one operation fails; `weir run` takes a failure only when `--coins` replays a path that has it.
+
+**`--coins`.** A choice path is written as `weir explore` prints it after `coin:`: the 0-based indices of its `true` answers, increasing (spaces around them allowed); every other answer, and every one past the last index, is `false`; `(none)` or the empty string is the path with none.
+After a `p` come the pause points of a searched world's tasks, an index space of their own, increasing too: `7,13,p2` pauses the task at the third pause point (docs/systems.md §21.17).
+Index `N` is the steps' `choice #N` and `--explain-path`'s `#N`; pause index `N` is their `choice #pN atomic-preempt` and `#pN`.
+Anything else exits 2 naming the item.
+`weir test --coins <test>=<path>`, the playground's Trace menu and a native binary's `--coins`/`--coins-file` read the same form.
+
+**`--explain-path`** prints `rare arms: n` and a line per rare arm before the result (docs/systems.md §21.4):
+
+- its answer's index;
+- the draw: `fault`, `delay`, `pick` or `part` of `std::rand::Draw`, else `coin`, `choice` or the scheduler's choice;
+- what it did to its operation: `send failed (ECONNRESET)`, `recv short: 3 of 4 bytes`, `recv completed ahead of 1 older op(s)`, `ran ahead of 1 task(s) due at the same time`, `the fault point fired`;
+- for a simulated disk, at the file op it decided (docs/systems.md §21.14): `the machine crashed before sync`, `write_at failed (ENOSPC)`, `the crash tears the next unsynced item`;
+- for a pause, by its `p` index: `#p0 preempt: the other ready tasks ran after this load`, `… this critical section`, `… this call`;
+- where, in the program's frames, std's left out: `replica.weir:17:15 in send_all ← answer (replica.weir:60:5) ← task (replica.weir:175:69)`.
+
+Under a crash or a failed sync a line follows for each unsynced change it settled, in the simulated tree's names: `    lost: 2 bytes written at 0 to disk0/log`, `    lost: the rename of disk0/tmp to disk0/data`, `    kept: …`, `    torn: 4 bytes written at 0 to disk0/f: the first 2 on the disk`, and `    not durable: …` after a failed sync.
+
+### weir test
+
+```text
+usage: weir test [--explore | --native] [--max-paths <n>] [--max-fuel <n>]
+                 [--total-fuel <n>] [--jobs <n>] [--coins <test>=<i>,..]..
+                 [--filter <text>].. [--dir <path>[:<name>]].. [--format human|short]
+                 [<file.w|file.weir|dir>] [-- args..]
+```
+
+Checks the program once as a library (no `main` needed), then runs each `#[test]` of the program's own package as the entry of its own run; a dependency's tests never run.
+A directory (default `.`) loads every module of the package at or above it, as `weir doc` does.
+Prints `test <name>: ok`, `FAILED` with the result, or `not run` with the error that keeps it from running (below), then `<n> tests: <p> passed, <f> failed`, where `<n>` counts the tests `--filter` selects; the line goes on `, <k> not run` when a test was not run, and `, <k> filtered out` under `--filter`.
+
+**Doc tests.** After the `#[test]`s, each ` ```weir ` (or untagged) block of a doc comment in those files is run as a program of its own (surface.md §15): a whole program with its own `use` lines and `fn main`, loaded from an entry at the package's root (else beside its file), run once on the interpreter within `--max-fuel`, reading the working directory's files and writing an overlay as a test does, so a block that reads a file passes or fails by the directory `weir test` runs in, not by its file's.
+Its line is `doc <item> (<file>:<line>): ok`, the line its fence opens at, or `FAILED` with the `//> ` lines it expected and what `weir run` printed (human, in the block's own positions, whatever `--format` says: a footer is `weir run`'s output), or its diagnostics or its run at the file's lines, in `--format`'s layout; the summary reads `<n> tests (<d> doc): …`.
+`--filter` matches the name as a substring, so `--filter area.weir:1` selects a block at line 19 too; the closing parenthesis makes it exact, `--filter 'area.weir:1)'`.
+` ```weir no_run ` is checked and not run; ` ```weir error R-Loan ` must be refused, in the block itself, by exactly the rules named. A first word starting with `weir` in any case or holding a comma or a brace, or other words after `weir`, fail the block. A program with errors runs none (`not run: the program has errors`); a parse error, which keeps every test from running, prints only its diagnostics.
+Under `--native`, `--explore` and `--coins` none runs, their output being `weir run`'s: the summary goes on `, <d> doc tests not run under --native`, and the exit is the `#[test]`s' alone, 0 for a file with doc tests only.
+
+**Around errors.** A program with errors prints every diagnostic `weir check` prints, then still runs each test no error touches: a test runs only when no error is the program's and none lies in the body of an item the test reaches.
+Its reach is every item the checks of its declaration and body read, transitively: the functions it calls, the handlers its `with`s install (their clauses and `finally`), every `impl` of a trait it uses canonically, the types it names with their drop bodies, the `const`s it reads; a variable names an item only where no local or parameter binds its name. This is the reach by which a `const`'s initialiser is run at compile time, and the check reads nothing outside it, so a test that runs is judged as in an accepted program.
+The program a test runs is the program written: when elaboration removes any declaration (surface.md §1 "Errors of every phase"), what is left may resolve a name to another item (a trait's associated `const` or method, a built-in function), so no test runs.
+Every test the program declares is listed, one the elaboration removed too.
+A blocked test prints `test <name>: not run: ` and the first error that blocks it: `it has an error: <rule> at <file>:<line>:<col>`, ``it reaches `<item>`, which has an error: …``, `the program has an error no test runs around: …`, ``it reaches `<item>`, which the errors above left without its body`` (a function reading a `const` whose initialiser reaches a body with an `S-` error), `the errors above removed declarations, so a name may resolve to another item`, or `the errors above removed it`. Each error names a printed diagnostic. Each error class:
+
+| Error | Blocks |
+|---|---|
+| `S-Parse`, `S-Module`, an `S-` error at no item, a prelude name redeclared; a `.w` file's parse error | every test: no Core W exists, and only the diagnostics print |
+| another `S-` error in the body of a function, method or provided trait method, when elaboration removes no declaration for it | the tests reaching that function, elaborated without its body |
+| an `S-` error that removes a declaration: one in a signature, a declaration or a trait `impl`, an `S-Cap` anywhere, or one in a body some `const` initialiser reaches (the `const` is removed, an associated one with its whole `impl`, and whatever reads what is removed) | every test, each printing `not run`, a removed test among them |
+| a `W-` or `R-` error in a body: a function's, a handler clause's or `finally`'s, a drop's, a `const`'s initialiser, an extern's model | the tests reaching that item |
+| a `W-` or `R-` error in a declaration: a signature (R-UnusedCap, a test's W-Root), a type, an effect, a trait, an `impl`'s header (R-Canon coherence), a name declared twice (W-Name, under which no body is checked) | every test, each printing `not run` |
+| a check error at no item; a package's (R-Interface, R-UnsafePackage) | every test, each printing `not run` |
+
+`--explore` and `--native` run the same tests. `weir run` and `weir build` run nothing of a program with an error.
+
+| Option | Effect |
+|---|---|
+| `--explore` | explore every path of each test; excludes `--native` and `--coins`; it explores `#[test]` functions only, a `main` program is explored with `weir explore` |
+| `--native` | build each test as a native binary's root function at `-O0` and run that once, on `WEIR_DEVICE`'s backend, with no fuel |
+| `--max-paths <n>`, `--total-fuel <n>` | each test's exploration budget, with `weir explore`'s defaults |
+| `--max-fuel <n>` | each test run's or explored path's fuel (default 1 000 000), not their total |
+| `--jobs <n>` | as `weir explore`'s |
+| `--coins <test>=<i>,..` | replay a choice path in the named test, as `weir run --coins` does for `main`; repeatable, one per test; a name no test has, or one `--filter` leaves out, exits 2 before any test runs |
+| `--filter <text>` | run only the tests whose name, as the report prints it (`demo::util::parses` in a package), contains `<text>`; repeatable, and a test runs when it contains any; exits 2 before any test runs when no test matches |
+| `--dir <path>[:<name>]`, `-- args..` | as `weir run`'s; the directory is reached through the overlay |
+
+Interpreted, every test and path starts from the working directory's files as the run first read them and writes only an overlay, as `weir explore`; `--native` binaries on a real backend write the host's files.
+
+Exit, the first that applies: 1 diagnostics (also when tests ran around them, a plain or `no_run` doc test that does not check, and a doc test with an error in a file it imports), 2 no package above a directory, a `--filter` no test matches or a `--coins` naming no test that runs, 3 a violation, 9 an unwind or a halt (or a doc test whose output differs, an `error` block refused otherwise or not at all, an invalid info string), 4 an inconclusive run, else 0 (all passed). `--native` also exits 2 for a test outside the native slice and 7 when clang or I/O fails.
+
+```sh
+weir test examples/wc.weir
+weir test --explore --filter retry --filter backoff .
+```
+
+### weir explore
+
+```text
+usage: weir explore [--unchecked] [--conform] [--stop-on-failure] [--max-paths <n>]
+                    [--max-fuel <n>] [--total-fuel <n>] [--jobs <n>] [--io-faults <n>]
+                    [--preemptions <n>] [--checkpoint-memory <MiB>] [--progress <s>]
+                    [--reduction none|sleep-sets] [--sample|--grow <seed> [--deviations <n>]]
+                    [--dir <path>[:<name>]].. [--format human|short]
+                    <file.w|file.weir> [-- args..]
+```
+
+Runs every `coin()`, `choice(n)` and scheduler path of the program, then prints each outcome with its path count.
+
+| Option | Effect |
+|---|---|
+| `--unchecked` | skip the checker |
+| `--conform` | print each run step outside the check's run-order graph: `unconformed: …` with its `--coins` |
+| `--stop-on-failure` | stop at the first path that ends in a halt or an unwind, and print it (below) |
+| `--max-paths <n>` | the paths run (default 100 000) |
+| `--max-fuel <n>` | each path's own fuel, as `weir run --max-fuel` (default 1 000 000) |
+| `--total-fuel <n>` | what the paths spend together (default 1 000 000 000) |
+| `--jobs <n>` | run `n` paths at once on as many threads (default: the machine's cores; 1 under sleep sets or `--conform`), with the same paths, order and output as one at a time |
+| `--io-faults <n>` | how many I/O failures one path's choices may inject (default 0); see `weir run` |
+| `--preemptions <n>` | how many times one path may switch from a runnable simulated thread to another that did not block or end (default 2; context bounding, docs/core.md §4) |
+| `--checkpoint-memory <MiB>` | the copies of run state paths resume from, held at once, each counted as what it alone keeps alive (default 1024; 0: every path runs from the start). A path resumes from a copy of its parent's state taken before it deviates, on any thread; the paths, their order and the output are the same at any value. The process can hold more: values copies share with runs that drop them are not counted (Raft at `--jobs 4`: 1.14 times a 1024 MiB room, 3.7 times a 64 MiB one; docs/research/explore-checkpoints.md §10) |
+| `--progress <s>` | a line on stderr every `s` seconds: ``explore: <n> paths in <t> s, at most <d> deviations on a path, <k> inconclusive, <c> checkpoints held (<m> MiB)`` (default 10 when stderr is a terminal, else 0: none) |
+| `--reduction none\|sleep-sets` | `sleep-sets` cuts paths that only reorder commuting transitions, counted as `pruned` (default `none`) |
+| `--sample <seed>` | run the default path, then paths drawn from `<seed>` (below) instead of every path; excludes `--reduction sleep-sets` and `--conform` |
+| `--grow <seed>` | as `--sample`, by generations: most paths grown from an earlier path's run by one more deviation (below); excludes what `--sample` excludes, and `--sample` |
+| `--deviations <n>` | with `--sample` or `--grow`: the most deviations a drawn path takes (default 3) |
+| `--dir <path>[:<name>]`, `-- args..` | as `weir run`'s; the directory is reached through the overlay |
+
+Exit: as `weir run`; 4 when a budget ran out; 8 when every path ended but a step was unconformed; 9 when `--stop-on-failure` found a path; 130 or 143 when SIGINT or SIGTERM stopped it.
+
+```sh
+weir explore --stop-on-failure examples/bank/search.weir
+```
+
+**Budgets.** A path that spends its own fuel is counted inconclusive, and the summary says so: ``outcome: inconclusive (<k> of <n> paths exhausted fuel, depth or memory, or deadlocked; <j> out of fuel: per-path limit n; raise it with `--max-fuel <n>`)`` (the part after `;` when some ran out of their own fuel).
+The default total is a thousand paths at the default per-path fuel, sized for `Draws::Search(2)` over a `net_world` program the size of tutorial lesson 25's, whose 8288 paths it runs whole.
+The total is checked between paths, so the last path may overrun it by its own fuel; raising `--max-fuel` alone does not raise the total.
+A budget that runs out ends the exploration inconclusive (exit 4) with ``budget: the path budget (<n> paths) ran out first; raise it with `--max-paths <n>` `` or ``budget: the total fuel budget (<n> fuel over all paths) ran out first; raise it with `--total-fuel <n>` ``, the inconclusive paths if any, then `partial: <k> of <n> paths end in an outcome` and the outcomes of the paths it ran.
+
+**Files.** Every path starts from the working directory's files as the run first read them and writes only an in-memory overlay that ends with the path, so the host's files are never written (docs/systems.md §11.13). `sys_run(op_getrandom(b))` reads the simulated device's fixed stream (docs/core.md §4 "Device entropy"), and `Stdin` is an input at its end (`std::sim::SimStdin` scripts one). The same holds for `weir test`.
+
+**Interrupted.** SIGINT (Ctrl-C) or SIGTERM (what `timeout` sends) stops the exploration once the path running ends (with `--jobs`, once each worker's path ends; the results of paths run ahead of their turn are dropped), and it prints what it reached, exit 128 plus the signal; a second signal ends it at once, printing nothing. The report is the budget's, with the signal for the budget line:
+
+```text
+paths: 1234 (interrupted by SIGTERM), inconclusive: 0
+depth: at most 3 deviations on a path, every path with fewer than 3 run
+checkpoints: 12 held, 480 MiB
+partial: 1234 of 1234 paths end in an outcome
+  value 0: 1234 paths
+```
+
+`depth` is the most deviations (below) of a path run; under `--stop-on-failure`, which runs paths fewest deviations first, every path with fewer than that ran, so a search interrupted at depth `d` is exhaustive below `d`.
+
+**`--stop-on-failure`** runs the paths with the fewest deviations first.
+A deviation is a `true` answer that does not move a `choice(n)` chain on, so under `std::sim`'s `Searched` exactly a rare arm; a `std::sim` world under `Draws::Search(f)` makes its draws such choices (docs/systems.md §21).
+At the first path ending in a halt or an unwind it stops and prints the path's `coin:`, its rare arms as `weir run --explain-path` prints them, and its run as `weir run --coins` prints it (exit 9).
+
+**`--sample <seed>`** draws its paths instead of enumerating them (decision 8600; docs/research/explore-steer.md).
+Each path after the default one deviates at 1 to `--deviations` of the default path's answers, the count drawn uniformly, each answer drawn by first drawing a class uniformly, the `Draw` op the choice answers with the program's own function that performed it (a crash point, a failed `recv`, a delivery order), then one of that class's answers.
+A class met 48 times is drawn as often as one met 900 times, so a rare kind of fault is not drowned by the scheduler's choices; a path drawn before is not run again.
+The draws depend on the seed and the default path alone: the same seed runs the same paths in the same order with the same output at any `--jobs`, and a failure prints coins `weir run --coins` replays.
+It ends at a failure under `--stop-on-failure`, at a budget, or once 10 000 draws in a row gave paths it ran (exit 4, `budget: the sample drew only paths it had run`); a pass proves nothing beyond the paths it ran.
+
+**`--grow <seed>`** draws by generations of 64 paths, each drawn once the paths before it ran (decision 8604; docs/research/explore-steer.md §6).
+The first holds single deviations drawn as `--sample` draws them; each later one 16 such, then 48 grown: a parent drawn uniformly among the paths run so far with fewer than `--deviations` deviations and a choice that may deviate among their next 32 after their last deviation, then one more deviation there, a class of those choices then one of its answers.
+A second fault that matters lies in the window the first one opened, at choices the parent's run made, which the default path may not.
+A generation reads only the paths before it, in path order: the same seed runs the same paths in the same order with the same output at any `--jobs` and `--checkpoint-memory`.
+
+```sh
+weir explore --stop-on-failure --max-fuel 50000000 --grow 1 --deviations 2 examples/raft/find_vote.weir
+```
+
+### weir build
+
+```text
+usage: weir build [-O] [-g] [--remarks[=all]] [--target-cpu <cpu>]
+                  [--target-feature +<f>|-<f>,..].. [--tsan] [--confine]
+                  [--assume-claims | --check-claims] [--link-lib <name>].. [--emit-llvm]
+                  [--instances] [--manifest <path>] [-o <out>]
+                  [--format human|short] <file.w|file.weir>
+```
+
+Checks the program and compiles it, inside the native slice, to a native binary through clang.
+
+| Option | Effect |
+|---|---|
+| `-O` | clang's `-O2`, the program's loops aligned to 64 bytes |
+| `-g` | DWARF 4 line tables in Weir lines (the runtime's C at DWARF 5), code `-O` inlines keeping its own lines: C `main` is an artificial function at the first line of the entry it calls (`tests/native/debug.rs`). `addr2line`, `llvm-symbolizer` and `perf report --sort srcline` read them; where perf's default line lookup names no line, `--addr2line-style addr2line` does |
+| `--remarks[=all]` | with `-O` only: each loop of the program's own files the vectorizer met, at its Weir line; `=all` adds std's loops |
+| `--target-cpu <cpu>`, `--target-feature +<f>\|-<f>,..` | clang's `-march`/`-mcpu` and target features, for program and runtime; `--target-cpu` once, `--target-feature` repeatable. (below) |
+| `--tsan` | build with ThreadSanitizer |
+| `--confine` | the binary has the kernel refuse what the program's root authority lacks (below); Linux on x86_64 and aarch64, not with `--tsan` (exit 2) |
+| `--assume-claims`, `--check-claims` | what the binary does with the facts the checker proved of a function's values (core.md §1.3, design decision 94). Without either, ranges are stated, as `range` attributes and `!range`; `--assume-claims` adds each relation between two values as an `llvm.assume`; `--check-claims` tests every claim instead, relations and each result at its returns too, halting `a native claim failed` naming the function and claim (`tests/native/claims.rs` `claims_hold_where_checked`). They exclude each other (exit 2) |
+| `--link-lib <name>` | link the library `lib<name>` (clang's `-l<name>`, found on the linker's search path, which `LIBRARY_PATH` extends), for the symbols linked externs call (syntax.md, W-Link); repeatable. libc is always linked, and libm whenever the program calls one of its functions (`--as-needed`), so `strlen`, `memcmp` or `fabs` need none. A symbol no linked library defines fails the link, exit 7 |
+| `--emit-llvm` | write the LLVM IR text (`.ll`) instead of a binary, on stdout without `-o` (`-o -` writes a file named `-`); does not combine with `--remarks`, `--target-cpu` or `--target-feature`, and holds no target's instruction: `simd_lookup16` is the generic form any target compiles (core.md §1.3), and every instance given a CPU feature capability carries its `"target-features"` (below). The IR is written before optimisation (every local an `alloca`): read a hot loop in `objdump -d` of the `-O` binary |
+| `--instances` | print every item's native instance count; without it a note on stderr names an item with more than 64 |
+| `--manifest <path>` | also write the build's manifest to `<path>`: its root authority, the trusted code `main` reaches and the options it was built with (below); not with `--emit-llvm` (exit 2). Spelled as `-o` and `--link-lib` are, a long option taking a path, since it is a second output beside the binary |
+| `-o <out>` | the output (default `a.out`) |
+
+**`--target-cpu` and `--target-feature`.** Before emitting, `weir build` asks the same clang which instructions the target has, from its predefined macros under these flags (`clang <flags> -E -dM -x c /dev/null`: `__SSE2__`, `__SSSE3__`, `__SSE4_1__`, `__SSE4_2__`, `__AVX2__`, `__BMI__`, `__BMI2__`, `__AVX512F__` and its kin, `__aarch64__` with `__ARM_NEON`), once per process, and emits `simd_lookup16`, `simd_madd`, `simd_saturating_madd` and `mask_all` as those instructions (core.md §1.3, decisions 7490, 7515, 7516): the result is the same on every target, only the instructions differ.
+Without the flags the target is clang's default, on x86-64 the baseline, which has no `pshufb`, `pmaddubsw` or `ptest`.
+
+**`--manifest`** (systems.md §26.7). The binary's assumption ledger: what its safety rests on beyond the checker, as this build computed it. Text, one fact a line (a section header at column 0, then `  <key> <value>` lines, a key repeated per entry, `none` when it has none), in a fixed order, so two builds' manifests diff line by line.
+`program`: the entry file, its package, the compiler (`weir --version`), the SHA-256 of each source file that is not std's or the prelude's, and the build's options (`profile`, `debug-info`, `sanitizer`, `claims`, `cpu`, `target-features`, `cpu-features-assumed`: the prelude's CPU features the target has, which the binary requires; `link-libs`).
+`root authority`: the effects `main` takes from the root, the device classes its lowered ops add up to (systems.md §26.2, computed with or without `--confine`), and whether this binary has the kernel enforce them (`--confine`) or only lists them.
+`trusted code reached from main`, from the units the lowering instantiates: `unsafe-program`, `unsafe-dependency` and `unsafe-std`, each file with its count of `unsafe` blocks; `linked-extern`, each with its symbol, declared row and line; `foreign-effect`, each effect `main` takes whose `link` handler the root installs; `extern-row`, each unlinked extern with a declared row.
+`checked` is a fixed account of what is checked and by what (docs/guarantees.md); `not computed here` names what the build does not know: whether the program is inside the Lean model's certified fragment (`just certify <file>`) and the paths a held `files` class reaches.
+No JSON form: `weir build` has no `--format`. An unwritable path exits 7 after the binary is built. `weir build --confine --manifest m.txt tests/native/confine_files.weir` writes (digest shortened):
+
+```text
+weir build manifest
+program
+  entry tests/native/confine_files.weir
+  package none
+  compiler weir 0.1.0
+  source tests/native/confine_files.weir sha256 e84aed21…
+  profile -O0
+  debug-info none
+  sanitizer none
+  claims stated
+  cpu clang's default
+  target-features none
+  cpu-features-assumed none
+  link-libs none
+root authority
+  main-takes Sys, Panic
+  device-classes files
+  enforced yes (--confine: seccomp, Landlock)
+trusted code reached from main
+  unsafe-program none
+  unsafe-dependency none
+  unsafe-std none
+  linked-extern c_open link "open" with {} at tests/native/confine_files.weir:7
+  foreign-effect none
+  extern-row none
+checked
+  verdict `weir check` accepted the program: its elaborated Core W satisfies every rule of docs/core.md §3
+  backend the native code's only evidence is the differential of the interpreter against native binaries (tests/native.rs); no proof covers lowering, LLVM or clang
+  guarantees what each guarantee rests on, proved, model-diffed, monitored or rules only: docs/guarantees.md
+not computed here
+  certified whether the program is inside the Lean model's certified fragment: `just certify <file>`
+  paths the directories a held `files` class reaches are the working directory and the `--dir` preopens the binary starts with, known only then
+```
+
+**CPU features** (systems.md §18.4). The binary detects its CPU's features at start-up (`cpuid`, and `xgetbv` for the vector registers the OS saves; none off x86) and masks them with `WEIR_CPU`, which removes features and never adds one; a name that is no feature exits 2 before the program starts, with the interpreter's message. `Cpu.avx2()` and its kind read that set, and `with t = HasAvx2[cpu]()` halts `the CPU lacks `Avx2`` (exit 9, `outcome: halt …` under `WEIR_RT=--report`) where it lacks the feature.
+Every function instance given a feature capability, directly or held by a handler instance it is given, is compiled with that feature (LLVM `"target-features"`, after the build's `--target-feature`s); while a program has one, every vector argument and result crosses a call in memory, since LLVM passes vectors in the registers each function's own features choose. A build whose target has a feature (`--target-cpu x86-64-v3` has `Sse42`, `Avx2` and `Bmi2`) answers its query `true` and tests nothing at its installation: such a binary requires the feature, whatever `WEIR_CPU` says.
+
+Exit: 0, 1 diagnostics, 2 outside the native slice, 7 clang or I/O (an unusable scratch or cache directory).
+Exit 2 prints one line on stderr, `outside the native slice: <what> at <file>:<line>:<col>`, then `, in <unit> at <file>:<line>:<col>` for each function instance, handler clause or drop glue being lowered, innermost first down to `main`: a drop glue's place is the destruction that runs it, a function's its declaration (the first eight and the outermost; a longer chain names how many it skips). A refusal met after lowering (a frame's or callback's) names no place, but for one: `main` as a function that would suspend, which nothing resumes.
+That one says what it would suspend at, a `with` that passes on a suspension of its body because a closure in scope may suspend (as one calling a recursion still being compiled may), and what to write instead: define the closure after the `with`. Then `, in <unit> at <file>:<line>:<col>` for each function, clause or `with` body from that place down to `main`, each place the one on the way: the `with` or the call of the next function.
+A program needing infinitely many native instances is outside the slice: a recursion that calls itself under a suspending handler it installs (an instance per installation; a handler whose clauses all run in place, core.md §1.3, is not one), or a forwarding one (`with down: E`, whose instance names the one below it), makes a new instance per level, and `weir build` stops at the 129th instance of one function or clause nested in its own, naming it and the latest instance, exit 2 (the checker refuses growing type arguments, W-Type clause 13).
+7 also, with one line on stderr and nothing compiled, when the compiler is not LLVM's clang 23 or newer (Apple's clang is refused by name) or the host is not Linux.
+
+Every function is emitted with stack probes, and the runtime turns a fault in a thread's stack guard into `halt "stack overflow"` on stderr and exit 9.
+Unlike other halts it prints no outcome line under `WEIR_RT=--report` and loses what stdout still buffers; a `--tsan` build installs no such handler.
+The main thread's guard is found at its first fault, from `/proc/self/maps`, else (no free descriptor, no `/proc`) from its stack's end and `ulimit -s`: with an unlimited stack and no `/proc` that fault is a plain SIGSEGV.
+A recursion's frames are on the machine stack unless it may suspend: one whose only performs are of ops whose clauses resume in tail position (core.md §1.3) is a plain recursion, so its `-O0` binary halts `stack overflow` some 100,000 calls deep, as a recursion with no perform does (the interpreter ends one that deep `inconclusive (depth limit exhausted)`); `-O` often makes it a loop, and a larger `ulimit -s` gives it room.
+A native binary writes what it printed before it waits (for a connection, a timer, a lock another thread holds, a line of standard input) and when it ends, so `./server | tee log` shows `listening` at once and a prompt is seen before its answer is read; between two waits stdout is buffered as C's is, so a loop that only computes and prints is written a buffer at a time.
+
+```sh
+weir build -O examples/wc.weir -o wc && ./wc README.md
+```
+
+Runtime objects are cached in `$XDG_CACHE_HOME/weir` (else `~/.cache/weir`, else `$TMPDIR/weir-<uid>`); scratch files go in `$TMPDIR`. `par` runs on OS threads (`WEIR_RT=--sequential-par` for the deterministic schedule).
+
+**The binary** is a plain program.
+It reads stdin through the root's `Stdin`, writes to stdout only what the program writes to `Stdout`, and writes the root `Stderr` to fd 2.
+It exits 0 for a value, `n` for `exit <n>`, 9 for a halt or an unwind (naming it on stderr: `halt "message"`, a panic's with ` at line:col` after it, in every build, `-g` or not) and 4 when the machine ended the run (a deadlock, a memory or threads limit).
+A halt (the root `Process.abort`, a dynamic check's halt, out of memory) waits for no other thread: it writes what stdout buffers only when no other thread is printing, then its line in one write to fd 2, then `_exit`s, running no `atexit` handler; so it ends even while another thread is blocked writing, whose buffered output is lost as C's `abort` loses it (the root `Process`'s row is `{halt}`, which `realtime` admits; decision 5720).
+On a real backend `op_getrandom` calls getrandom(2).
+
+Every argument is the program's, `--` and `--report` included: `./prog ARGS` sees what `weir run f.weir -- ARGS` sees. The runtime's own flags come only from the environment variable `WEIR_RT`, e.g. `WEIR_RT='--report --dir /tmp:data' ./prog args`:
+
+| `WEIR_RT` flag | Effect |
+|---|---|
+| `--report` | print the outcome and trace after the output, as `weir run` does, the root `Stderr` in the trace |
+| `--coins x`, `--coins-file x` | replay a path `weir explore` printed. A `p` item is refused, exit 2: ``weir: `--coins` item `p0` pauses a world's task after an atomic operation, which only the interpreter replays (`weir run --coins`): natively a task runs on between its suspensions`` |
+| `--dir path[:name]` | as `weir run --dir`, on a real backend, exiting 2 likewise; under `WEIR_DEVICE=sim` it is set aside |
+| `--sequential-par` | run `par` on the deterministic schedule |
+| `--alloc-count-file x` | write `<allocations> <live root-heap blocks>` to `x` at exit; with it or `--report` a halt ends as the other outcomes do, under the runtime's lock and through `exit` |
+| `--stress-drain-us n` | test-only, real backend: each pump of a device worker pauses `n` microseconds (0 to 1000000, else exit 2) between issuing the cancels other threads queued and applying the completions it reaped, widening the window where a cancel is queued for an op that has already completed (decision 11700) |
+
+Without `--report` a native binary prints only what the program writes, no outcome line, so a script that reads a native run's outcome sets `WEIR_RT=--report`.
+
+A flag's operand runs to the next word starting with `--`, so `--coins true, false` is one operand; an unknown flag in `WEIR_RT` exits 2.
+
+**`--confine`** (systems.md §26, research/confine.md). The build computes the program's root authority from the device ops its lowering reaches and prints it, `note: --confine: the program holds files; refused: network, process creation, io_uring, metadata writes`. Before `main`'s body the binary sets `PR_SET_NO_NEW_PRIVS`, a Landlock domain and a seccomp filter, on every thread; refused calls fail as errors (`EPERM` from seccomp, `EACCES` from Landlock), to Weir code, `unsafe` code and linked C alike.
+Network held: sockets as unconfined; not held: `socket`, `bind`, `listen`, `connect`, `accept` refused, and TCP bind and connect by Landlock where its ABI has them (4).
+Files held: only beneath the working directory and the `--dir` preopens (a binary started at `/` reaches everything), which needs Landlock ABI 2 (Linux 5.19); not held: every call that opens or creates by path refused.
+Always refused: `execve`, `fork` and other process creation (threads stay allowed), `ptrace`, io_uring, and changes of modes, owners, times, extended attributes, mounts or the working directory. A confined binary runs on epoll, since a ring's operations bypass seccomp; under `WEIR_DEVICE=uring` it halts at start.
+Not confined: threads, clocks, entropy, the standard streams and every inherited descriptor, `stat`-like reads of any path, memory calls. A kernel lacking a mechanism the program needs (seccomp filters; Landlock ABI 2 for a program holding files) halts the binary at start, `halt "--confine: …"`, exit 9. Without `--confine` nothing is linked or called.
+Not reviewed: `--confine` has had no adversarial review (the round's review stream was refused by its model provider's safeguards and was not rerouted), so it is defence in depth, not yet a reviewed security boundary;
+untested doors named for a reviewer: the x32 system call ABI and 32-bit entry on x86_64, descriptors inherited at start, `open_by_handle_at`, threads made by raw `clone`, and code that runs before the runtime confines (C constructors of a linked library).
+
+### weir bind
+
+```text
+usage: weir bind [-I <dir>].. [-D <name>[=<value>]].. ([--row <atom>,..] [--sym <name>,..] [--const <name>,..] | --check <file.w|file.weir>) [--format human|short] <header>..
+```
+
+Reads C function declarations and integer constants from the headers through clang's JSON AST (`clang -x c -fsyntax-only -Xclang -ast-dump=json`, the clang `weir build` runs, with each header as `#include <h>` and the `-I` and `-D` options given) and either writes them as Core W (the raw layer) or checks a program's linked externs against them (research/ffi.md §4.4).
+
+| Option | Effect |
+|---|---|
+| `-I <dir>` | a directory clang searches for headers; repeatable |
+| `-D <name>[=<value>]` | a macro clang defines; repeatable |
+| `--row <atom>,..` | each `--sym` declaration is an authority extern with this row and no block (W-Link clause 2); once, and only with `--sym` |
+| `--sym <name>,..` | the raw layer: each symbol's declaration, in order; repeatable |
+| `--const <name>,..` | each integer macro or enumerator as a `const`, in order; each name a C identifier; repeatable |
+| `--check <file.w\|file.weir>` | each linked extern of the file's own modules against the headers, by ABI class; excludes the three above |
+
+**`--sym`** and **`--const`** print a comment line naming the command (`// weir bind --sym strnlen string.h: raw layer, …`, so a committed file says how to regenerate it), then each constant's `const`, then per symbol one Core W declaration in ABI-plain types.
+Without `--row` a declaration is pure, `with {}`, with the stub model `loop {}`, which checks and ends an interpreted path inconclusive (research/ffi.md §7): replace it with the model and refine each type by its ABI class.
+With `--row`, it declares that row and has no block, since a foreign effect's `model` handler is its model and only a `link` handler calls it (research/foreign-effects.md).
+
+```text
+const SQLITE_OK: i32 = 0;
+extern "C" fn strnlen(string: Ptr[foreign] u8, maxlen: usize) -> usize with {} link "strnlen" { loop {} }
+extern "C" fn sqlite3_open(filename: Ptr[foreign] u8, ppDb: Ptr[foreign] u8) -> i32 with { block } link "sqlite3_open";
+```
+
+An integer is `i8`…`u64` by its width and signedness (LP64), `usize` when its typedefs pass through `size_t` and `isize` through `ssize_t` or `ptrdiff_t`; `_Bool` is `Bool`, `float` and `double` are `f32` and `f64`, a `void` result `Unit`.
+A data pointer is `Ptr[foreign] T`, `T` its pointee's integer or float type, else `u8` (`void *`, `char *`, a struct, a pointer: an out-pointer `sqlite3 **` too, which a refinement writes `&mut Ptr[foreign] u8`).
+A function pointer is `Ptr[foreign] u8`, its ABI class: the values a program has for it are an address C documents, made by `ptr_from_addr` (SQLite's `SQLITE_STATIC` is 0, `SQLITE_TRANSIENT` the address `-1`), or one C returned; a callback is research/ffi.md §8 step 5's.
+Header nullability annotations are not read: a refinement writes `Option` where C accepts or returns null.
+A parameter is named as the header names it without leading underscores, `a<i>` when unnamed; a Core W keyword or a repeated name gets a `_` suffix.
+A symbol that does not map prints nothing on stdout and ``weir: bind: `<sym>`: <why>`` on stderr: absent from the headers, a variable, `static`, variadic, a block pointer, a struct or union by value, a plain `char` (its signedness is the target's, so a refinement picks `i8` or `u8`), a `long double`.
+
+A constant is evaluated by clang: each name is the initialiser of a probe enumerator (`enum { … = (NAME) };`), so it maps when C reads it as an integer constant expression, a macro or an enumerator, and the `const`'s type is the expression's C type mapped as above (`int` is `i32`, an `unsigned long` macro `u64`, a `size_t` one `usize`).
+A negative value is written `0 -% m`.
+A name that is not an integer constant (a string or pointer macro such as `SQLITE_VERSION` or `SQLITE_STATIC`, a function-like macro, an undeclared name, a Core W keyword) prints nothing on stdout and ``weir: bind: `<name>`: is not an integer constant: <clang's error>`` (or why its type does not map) on stderr.
+
+**`--check`** reads the file as `weir elaborate` does, without checking it, and prints a line per linked extern, pure or with authority, in order: ``<path>:<line>:<col>: `<name>` links `<sym>`: <sig>: ok``, or ``…: declared <sig>, the header <sig>``, ``…: the headers declare no `<sym>` ``, or why one side does not map.
+A signature is written by ABI class, `(i32, ptr, u64) -> void`: `Int`, `isize` and `i64` are `i64`, `usize` `u64`, `Bool` `u8`; `Str`, `&T`, `&mut T`, `Ptr[r] T` and `Option` of a borrow or pointer are `ptr`, as a header's function pointer is; `&Bytes`, `&mut Bytes` and `&Slice[r] T` are two, `ptr` then its length `u64`.
+A pointer's pointee is not compared.
+
+Exit: 0; 1 when a symbol or constant does not map or an extern does not match (what maps is still printed); 2 for a usage error or a file that cannot be read, parsed or elaborated; 7 when clang fails (a header not found), its first lines of stderr printed.
+
+```sh
+weir bind --sym strnlen,memchr string.h > raw.w
+weir bind --row block --sym sqlite3_open,sqlite3_close --const SQLITE_OK,SQLITE_ROW sqlite3.h
+weir bind --check app.weir unistd.h string.h
+```
+
+### weir fmt
+
+```text
+usage: weir fmt [--check | --write] [--format human|short] <file.weir|dir>..
+```
+
+Prints one surface file in the canonical layout on stdout (docs/surface.md §14).
+A directory, or more than one path, needs `--check` or `--write` (a usage error otherwise).
+A directory stands for every `.weir` file beneath it, in path order: a hidden directory and `target` are left out, a `.w` file is passed over, and no symlink is followed, so nothing outside the directory is read or rewritten.
+Every file is formatted whatever an earlier one did.
+
+| Option | Effect |
+|---|---|
+| `--check` | exit 6 when a file is not canonical, printing each such file against its canonical layout as a unified diff on stdout (`--- file`, `+++ file (formatted)`, `@@ -l,n +l,n @@` hunks, 3 context lines) and `<file>: not formatted` on stderr |
+| `--write` | replace each file that is not canonical, whole or not at all: a file beside it is renamed over it, through a symlink named on the command line, permissions kept; prints `wrote <file>` for each file it replaced; exit 2 when it cannot |
+
+Exit, the first that applies to any file: 2 a path that cannot be read or written, or a `.w` file named on the command line; 1 `S-Parse`; 6 `--check` and not canonical; else 0.
+
+```sh
+weir fmt --check examples/tour.weir
+weir fmt --check .
+weir fmt --write examples std/buf.weir
+```
+
+### weir elaborate
+
+```text
+usage: weir elaborate [--format human|short|json] <file.w|file.weir>
+```
+
+Prints the Core W a surface program elaborates to (a `.w` program is printed back), its warnings and errors on stderr in the `human` or `short` layout. `--format json` prints the elaboration's diagnostics as `weir check --format json` does, and no Core W.
+
+A file with no `main` (a library, a std module) elaborates too and is printed whole, so two binaries' output over std compares byte for byte.
+
+Exit: 0, 1 with `S-` diagnostics.
+
+```sh
+weir elaborate examples/tour.weir
+```
+
+### weir query
+
+```text
+usage: weir query type|row|envelope|summary|interface|residual|callers
+                  <item|line:col> [--format human|short] <file.w|file.weir>
+```
+
+Prints one fact of the check about an item or a position; its one option is the layout of the diagnostics of a program it refuses. It loads the whole of std, every module and every item (surface.md §11 "What a program elaborates of std"), as `weir doc` and `weir lsp` do: an answer about a std item, its callers in std included, does not depend on what the program reaches, and a std module read as a header has only the functions its bodies call.
+
+Exit: 0, 1 diagnostics, 2 an unknown target.
+
+```sh
+weir query summary main examples/tour.weir
+```
+
+### weir interface
+
+```text
+usage: weir interface [--check <file.iface> | --diff <base> | --since <rev>
+                      | --blame <item> | --bless] [--format human|short] <file.w|file.weir>
+```
+
+Prints every user item's interface: bounds, summary facts, envelopes, a handler's answer and resume, and `with` facts. Any file reads as a library (no `main` needed, no `--lib`).
+
+| Option | Effect |
+|---|---|
+| `--check <file.iface>` | print `ok` when every `pub` item's interface is the committed one or below it (narrowable entries listed after `ok`); else malformed lines and a per-item diff in Core W names, as the file records them, exit 6 |
+| `--diff <base>` | class each item against `<base>`, another version of the file, and say whether the change is breaking, additive or internal (below); exit 6 when it is breaking. A `pub fn` that starts using a capability it declared `reserve` is `Same`: its entry already carried the facts (R-UnusedCap clause 6) |
+| `--since <rev>` | `--diff` against the file as revision `<rev>` of its git repository has it (a branch, a tag, `HEAD~3`, a commit id) |
+| `--blame <item>` | the newest commit that moved the interface of `<item>` (a path as `weir query` takes it), and how it moved (below) |
+| `--bless` | rewrite the `.iface` of each program file in the file's own package (the nearest `weir.pkg`), printing `wrote <path>` or `<path> is current` per file |
+
+Exit: 0, 1 diagnostics (of the file, or of the version it is compared with), 2 an unreadable `.iface` or base, a file in no git repository, a revision or item that names nothing, no package above the file (`--bless`) or a dependency's interface that is not current (`--bless`), 6 the interface differs (`--check`) or the change is breaking (`--diff`, `--since`), 7 git or the cache fails.
+
+```sh
+weir interface --bless std/buf.weir
+```
+
+A blessed `.iface` holds a `#` header saying what the file is, how to regenerate it and to review its diff on upgrade, then the `pub` entries, or a line saying the module commits nothing; a module without `pub` items gets no file unless it has one. Another package's `.iface` (a path or git dependency's) is never written: one that is not current refuses the blessing, writing nothing, and names the `weir interface --bless <its file>` to run.
+
+std's `.iface` files and std's own source are embedded in the `weir` binary, so after a std edit a `weir` built before it blesses from the old source and checks against the old interface: rebuild, bless, rebuild, then test.
+`--bless` of one std module writes the `.iface` of that module and of every std module its load reaches (those it `use`s, directly or through others), each printed `wrote <path>` or `<path> is current`, and refuses, writing nothing, only on a diagnostic other than R-Interface: after a change spanning std modules that do not load one another, bless each changed module in turn until each reports `is current`; the first R-EnsureFact in any module loaded blocks it.
+A program loads std modules by the names it writes, so `weir check --lib` of a std module sees methods that a program naming other modules does not.
+`weir check --lib std/<m>.weir` reports the errors of every std module the load reads from disk, not `<m>`'s alone.
+`weir interface --check <file.iface> <module>` of a std module lists every `pub` item of each other std module its load reads, the prelude's among them, as added (exit 6): those are files of the program when std is read from disk, and the file holds one module's. To see whether a std interface moved, run `--bless` until it prints `<path> is current` and read `git status`.
+A function's entry and result facts are those it declares (`requires`, `ensures`), private or `pub`: `weir interface` prints them in the signature, and `--check` compares `pub` items only.
+
+**`--since <rev>` and `--diff <base>`** say what a change lets code do without anyone reading a body. Both programs are loaded whole and must check. Each item that differs is one line, `class header`, worst for a caller first, then a count, then, for a surface program, the change's compatibility:
+
+```sh
+weir interface --since main tests/cli/interface.w
+```
+
+```text
+widened   pub fn twice[l: Lg](f: fn() -> Unit) -> Unit
+  - callback f: envelope edges {A, S}
+  + callback f: envelope edges {A, S}; pinned: l not portable
+body      pub fn fill<r: region>(a: &mut Arena[r]) -> Int
+2 items differ from main
+```
+
+| Class | The item | Compatibility, for an item callers were checked against |
+|---|---|---|
+| `removed` | is in the base only, or only the base writes it `pub` | breaking: a caller names an item that is gone or hidden |
+| `signature` | has another header (parameters, capabilities, types, a `const`'s value, or a `pub const fn` that lost its `const`); `was` is the base's | breaking: a call was typed against the base's header |
+| `changed` | has other interface lines that are in no order with the base's: a bound, a handler's or a drop glue's facts | breaking: nothing shows that a caller still checks |
+| `widened` | is above the base in R-Interface's order: a caller checked against the base may no longer check | breaking |
+| `ceiling` | is a `pub fn` new to callers whose capabilities or ambient lines name an effect or atom no `pub fn` of the base names (R-Ceiling clause 2) | breaking: a dependent whose `dep` line has a ceiling is R-Ceiling at it, called or not, until its manifest admits the effect |
+| `blanket` | is a new `canon` (an `impl`) at none of the program's own types, of a trait dependents could implement | breaking: a dependent's own `impl` of the trait may now overlap it (S-Coherence) |
+| `grant` | is the manifest, `weir.pkg`, granting `unsafe` to a module where the base's granted none | breaking: every dependent's `dep` line must end in `unsafe` (R-UnsafeDep) |
+| `narrowed` | is below the base: every caller still checks, a function newly `pub const fn` among them | additive: only a function narrows, and code implements an effect's operations, never a function |
+| `added` | is in the current program only, or only the current one writes it `pub` | additive |
+| `decl` | is a `struct`, `enum`, `effect`, `bound`, `extern` or `canon` whose canonical text differs, or a struct whose fields written `pub` differ | breaking |
+| `manifest` | is the manifest with other lines, none a first `unsafe` grant | internal: `unsafe` acceptance and ceilings are per `dep` line, of the dependencies it names |
+| `body` | has the same interface over another body, compared as canonical Core W, so layout and comments are no difference | internal to every call, which is checked against the interface alone; a dependent's `const` that evaluates the function sees the new body (below) |
+
+`- ` lines are interface lines only the base has, `+ ` lines those only the current program has; names read as `weir interface` prints them.
+When the file is in a package and so is the base, the comparison is of the package: every module under its root (as `weir doc <dir>` loads them) and its `weir.pkg`, in both versions.
+The last line is the package's compatibility, `compatibility of package `<name>`: …`, or for a file in no package the file's, `compatibility of file `<path>`: …`: the worst of its items', the number of items that make it so and the first three of them, and the release it means under semantic versioning.
+A breaking change is a minor release before 1.0 and a major one from 1.0, an additive one a patch release before 1.0 and a minor one from 1.0, an internal one a patch release.
+After the release come what a dependent's ceiling must newly admit (`ceiling` items), and `a dependent's `const` evaluating `f` runs its new body`.
+That clause names each `pub const fn` of both versions, and each `canon` declaration (an impl), handler and struct's drop glue (`drop S`) code outside the package uses, with the same interface, whose run reaches an item whose text differs.
+The run's reach is the check's (callees, `const`s, the impls of each trait named, drop glue): only a `const fn`, an impl, a handler and drop glue run in another package's `const` (core.md R-Comptime clauses 8, 10).
+A `const` initialiser runs at compile time any function whose capability parameters are all of `Alloc`, `Free` or `Panic` (R-Comptime clause 1), so such a dependent's value, or its check, may change though no interface did.
+Callers outside a module are checked against its `pub` items only, so the move of an item that is not `pub` is internal whatever its class.
+A type, effect, limit, `extern`, handler or drop glue counts when the surface program writes it `pub` (a named `impl` counts as its trait does), or a `pub` item's interface names it, directly or through the text of another item so counted; each version is read on its own.
+A `canon` counts when one of the program's own types it is at counts, or, at none of them, when its effect does.
+A Core W (`.w`) file writes `pub` on functions and constants only and no program imports it: it gets no compatibility line, and exit 6 still says a `pub` item may break a caller.
+A breaking change is exit 6; an additive or internal one exit 0.
+Std's own items are not compared.
+
+`--since` reads the revision from the repository the file is in: it clones that commit into the cache `weir fetch` uses (`git/<commit>`, read-only, kept), so a second comparison with it clones nothing, and nothing is fetched from anywhere else.
+A `path` dependency outside the repository is not in that tree.
+`--diff <base>` takes the other version as a file instead, for a tree you already have: `weir interface --diff ../base/examples/echo.weir examples/echo.weir`.
+
+**`--blame <item>`** answers "which commit let this function do that". It walks the commits that changed a file the program loads today, newest first, checking each revision as `--since` reads it, and stops at the first whose version of the item has another interface: the commit after it moved the item, and is printed under how.
+
+```sh
+weir interface --blame twice tests/cli/interface.w
+```
+
+```text
+widened   pub fn twice[l: Lg](f: fn() -> Unit) -> Unit
+  - callback f: envelope edges {A, S}
+  + callback f: envelope edges {A, S}; pinned: l not portable
+in 5f0f097 2026-11-01 Ada: twice logs after the callback
+```
+
+A commit that edits only bodies, or other files, is passed over. An item no commit moved is `added` by the oldest one read; an interface that differs from the newest commit's ends `in the working tree, not committed`. A revision this `weir` rejects ends the walk with exit 1 and the newest state known to have the interface. Each revision read is one cached tree and one check of the program.
+
+### weir doc
+
+```text
+usage: weir doc [--out <dir>] [--format human|short] [--std | <file.weir> | <dir>]
+```
+
+Writes the API reference (docs/surface.md §15) of a file's module, of every module of the package at or above `<dir>` (default `.`), or of the embedded std. It elaborates and never checks.
+
+| Option | Effect |
+|---|---|
+| `--out <dir>` | write `index.md` and `<module>.md` plus static HTML (`.html`, `style.css`, `logo.svg`, `highlight.js`, and the search: `search.js` with its index `search-index.js`) there instead of Markdown on stdout; for a file or a package, std's reference, which its links reach, goes to `<dir>/std/` (`wrote <n> files to dir, and std's reference to dir/std`), and the package's search index holds std's items too |
+| `--std` | document the embedded std; takes no file or package |
+
+Exit: 0, 1 diagnostics, 2 no package or an unreadable file, 7 `<dir>` unwritable.
+
+```sh
+weir doc --std --out target/doc-std
+```
+
+Each `pub` item has its declaration as `weir fmt` writes it, its `///` doc comment, its members (ops with their control kinds, methods, `pub` fields, variants, clauses; a struct with other fields shows `/* private fields */`) and a `pub fn`'s committed `.iface` lines.
+``[`Name`]`` links resolve as the module's code names them, its imports and std's items included.
+A doc comment's ` ```weir no_run ` and ` ```weir error R-X ` blocks render as Weir, like ` ```weir `; `weir test` runs them (doc tests, "weir test").
+The HTML pages' search box (`/` or `s` focuses it) takes a name or path (`HashMap::get`), a kind filter (`fn:`, `type:`), a signature (`Str -> String`, `HashMap, K -> Option<V>`), `with <Effect>` (what may perform it) or `for <Effect>` (its handlers); surface.md §15.
+
+### weir fetch
+
+```text
+usage: weir fetch [--locked] [--format human|short] [<dir>]
+```
+
+For the package at or above `<dir>` (default `.`): walks its dependency graph, clones each `dep … git <url> rev <commit>` with the `git` binary into the cache, hashes each tree and writes `weir.lock`. Prints `fetched|cached <package> <url> rev <commit>` per git package, and `wrote <lockfile>` when it changed. It is the only command that runs git; every other one reads the cache and the lockfile (R-Lock, exit 1).
+
+| Option | Effect |
+|---|---|
+| `--locked` | refuse a revision the lockfile does not pin before fetching it, and a lockfile the graph would change; write nothing |
+
+Exit: 0; 1 the graph breaks a rule (R-DepCycle, R-DepName, R-DepSource, R-UnsafeDep); 2 no package or an invalid manifest; 6 `--locked` and the lockfile differs; 7 git missing or failing, an untrusted cache, or a tree whose hash is not the one pinned.
+
+```sh
+weir fetch --locked
+```
+
+The cache is `$WEIR_HOME`, else `$XDG_CACHE_HOME/weir/deps`, else `~/.cache/weir/deps`. A clone is at `git/<commit>`, read-only; the cache is refused unless it is owned by you and not group- or world-writable.
+
+### weir explain
+
+```text
+usage: weir explain <rule> | --list
+```
+
+Prints the statement of the rule a diagnostic names in `error[…]`, cut from the specification the binary embeds: an `R-` or `W-` rule's sentence, numbered clauses and `Sources:` decisions as docs/core.md states them (Markdown), an `S-` rule's row of docs/surface.md §12. A rule that is a named clause of another (`R-Envelope-Decl`) prints that clause and names the rule it belongs to. It reads no file.
+
+After the statement comes the rule's example, when it has one: a whole surface program that `weir check` rejects with that rule alone, in a ```` ```weir ```` block, then the lines `weir check` prints for it, in a ```` ```text ```` block.
+Save the program as `example.weir` and `weir check example.weir` prints exactly those lines.
+The examples are docs/rule-examples.md, embedded too: the smallest case of each rule in tests/surface/reject, without the test harness's lines.
+A rule no surface program is rejected with alone (a package rule such as `R-DepCycle`, a rule only Core W reports) prints its statement only.
+
+| Option | Effect |
+|---|---|
+| `--list` | every rule's name and first sentence, in the order the specification states them |
+
+Exit: 0; 2 when no rule has the name.
+
+```sh
+weir explain R-AllocNoSuspend
+```
+
+````text
+R-AllocNoSuspend. If `E ∈ {Alloc, Free}`, then `S ∉ edges(clauserow(H))`.
+1. A clause of `H` also reaches no scheduling point and does not migrate the task.
+2. So no `Alloc`/`Free` capability migrates or has a scheduling point (R-Bound's default bound).
+
+Sources: decisions 8, 139.
+
+Stated in docs/core.md §3.
+
+Example, saved as `example.weir`:
+
+```weir
+// Allocator handler cannot suspend.
+handler AsyncPool for Alloc in up with io: Io, up: Alloc { fallible fn alloc(l: Layout) { io.readable(); up.alloc(l) } fn free(p: Mem) { up.free(p) } fn resize(p: &mut Mem, l: Layout) { up.resize(p, l) } }
+fn main() with Alloc { with io = LocalExecutor { with p = AsyncPool { () } } }
+```
+
+`weir check example.weir` prints:
+
+```text
+error[R-AllocNoSuspend]: `Alloc` clause `alloc` may suspend
+ --> example.weir:2:91
+  |
+2 | ...oc(l: Layout) { io.readable(); up.alloc(l) } fn free(p: Mem) { up.free(p) } fn resize(p: &...
+  |                    ^^^^^^^^^^^^^
+  = every allocation site would become a suspension point
+```
+````
+
+`weir check --explain <line>` is the other half: what the checker believed at a line of your program.
+
+### weir kernel
+
+```text
+usage: weir kernel [--coverage] [--format human|short] <file.w|file.weir>
+```
+
+Prints the program as Kernel W JSON for the Lean model (`model/`): every item of the program's own files, and of the std modules it loads only those its own items reach, as `weir check` checks them (decision 2440). The first construct outside the kernel fragment among them ends the export.
+
+| Option | Effect |
+|---|---|
+| `--coverage` | per function of the file and the modules it loads (not std's), `fn <name> (<file>:<line>): inside`, or `outside` and one line per construct keeping it out: in its own declaration `<what> (<file>:<line>)`, in an item it names, transitively, ``via <kind> `<name>` (<where>): <what> (<where>)``, in no item `program: <what>`; then `inside: <n> of <m> functions`. Prints no JSON. |
+
+Exit: 0; 2 names the construct outside the kernel fragment (without `--coverage`).
+The construct is named at its `<file>:<line>`, as `--coverage` names it (`in the prelude` for the prelude's), so one in a reached std module names that module's file.
+`new[c] (e)` is outside the fragment while `new[c] S { … }` and a variant literal are inside (`NewInit::Value`), so a Kernel W witness of a box builds a struct or a variant.
+
+```sh
+weir kernel tests/corpus/accept/A-abort-guarded.w
+weir kernel --coverage examples/tour.weir
+```
+
+### weir lsp
+
+```text
+usage: weir lsp
+```
+
+Serves the language server over stdio for `.w` and `.weir` files. It has no options.
+
+It answers diagnostics, hover (a local or an expression as `name: Type` or its type, spelled as the file writes types;
+a function, method or op by its signature and doc comment;
+other items by their interface, effects by their declaration;
+items named as written), completion in `.weir` files (after `e.` the fields and methods of `e`'s type as the check typed it, else as the declarations `e`'s initializer calls give it, nothing when neither does;
+after `p::` the modules under `p` and module `p`'s `pub` items, or a type's variants and associated functions; in a `use` before its first `::` the package's root modules, its dependencies' names and `std`;
+elsewhere the names in scope, the built-in functions and the keywords, and once a name is begun the `pub` items of modules the file does not import, each with its `use` as an additional edit), definition, references, document highlight, rename, document symbols, formatting, code actions and work-done progress.
+In a package, completion reads every module under its root and under each `dep`'s root, whether or not a file imports it, an open file as the editor has it; a module file created or removed outside the editor is seen once the manifest, or a module file not yet seen, is next opened, saved or closed in the editor, and one changed outside it once it is.
+A begun name offers at most 100 items that need a `use`, the list then marked incomplete so the editor asks again as the name grows.
+Locations in std name a read-only copy in `$XDG_CACHE_HOME/weir`.
+References also list the uses that each open document importing the declaring file resolves to the same declaration, whichever file the position is in.
+A `.weir` file of a package (a `weir.pkg` at or above its directory) with a `pub` item or a `#[test]` function is diagnosed as `weir check --lib` does, needing no `main`; any other file, a package's binary entry or a file in no package, needs one.
+A warning is published with severity 2; one about code that does nothing (the `S-Unused…` rules, surface.md §12) carries the tag `Unnecessary` (1), which an editor fades, and its fix (rename `_x`, delete the import or `mut`) is the preferred quick fix of `textDocument/codeAction`.
+A diagnostic's notes and chain are its `relatedInformation`, sent to a client that sets `textDocument.publishDiagnostics.relatedInformation`.
+An `S-Cap` reported once for several uses of a capability (surface.md §12) also puts a hint (severity 4) at each of its other uses, naming the capability and the first use's position; on each of those lines `textDocument/codeAction` offers the error's fix, as on its own.
+
+Inlay hints (`textDocument/inlayHint`, `.weir` files) show what elaboration knows that the text does not say: `: T` after a `let` binder written without a type, the type the check gives its initializer (none when the check gives it none),
+and `with A, B` where a closure passed for an `Fn` bound would write its row: such a row is never written, and elaboration infers it from what the body performs (surface.md §10, "A closure literal's row"); an empty row shows nothing, and a function's row, always written, gets no hint.
+While the buffer does not elaborate, the hints are those of its last text that did, each where the edit since leaves its whole `let` or closure unchanged.
+A request for one range supersedes only an earlier one for the same range, so a client's requests for each range it shows are all answered; a client that sets `workspace.inlayHint.refreshSupport` is sent `workspace/inlayHint/refresh` when a module's edit re-checks a document that loads it.
+Signature help (`textDocument/signatureHelp`, triggered by `(` and `,`, `.weir` files) shows, inside a call's argument list, the callee's declaration on one line with its `with` row and `requires`, its doc comment, and the parameter the position is at:
+the commas of the call's own list before it, never those inside a nested call, a string, a closure's parameters or type arguments; a receiver written before `.` is counted as the first; an argument past the last parameter is at the last. Outside a call the answer is `null`.
+The callee is what the name resolves to, a method its receiver's type's; while the buffer does not elaborate, it is resolved in its last text that did, at its place there, or for a call typed since by its name there, a method among those of the type its receiver, a local, has there.
+
+Rename (`textDocument/prepareRename`, `textDocument/rename`) rewrites every occurrence `references` lists of the name at the position: a local, parameter or pattern binding, a function, method, field, struct, enum, variant, type or region parameter, an effect, op, handler or `const`, in `.weir` and `.w` files, and a loop label (its name after the `'`) in `.weir` files.
+It reaches every module of the document's package, whichever of them the document is (outside a package: the document and the modules it loads), and answers one `WorkspaceEdit` whose `documentChanges` edit an open document at its version and any other file as it is on disk (version `null`); the client must support `documentChanges`.
+A shorthand field `P { a }` becomes `P { a: new }` when the local is renamed and `P { new: a }` when the field is; at the shorthand itself the field is the one renamed.
+`prepareRename` answers the identifier's range and the name to edit.
+
+A rename is refused with an error response (-32803) whose message says why: the position names no declaration (a keyword, a literal, a loop label in a `.w` file, a built-in such as `panic`);
+the name is declared in std or in a dependency, which are read-only;
+a form names it without writing it (a `for` loop is a use of its iterator's `next`);
+the program does not elaborate, so not every name in it is resolved;
+the new name is no identifier (ASCII letters, digits and `_`, not starting with a digit), is `_`, or holds the reserved `__` in a `.weir` file;
+or the renamed program would no longer elaborate or would resolve some occurrence to another declaration.
+That last refusal is decided by resolving the renamed program, never by guessing at scopes: a new name is accepted when the declaration keeps exactly its occurrences, so one that shadows a name no occurrence reaches is fine, and one an inner `let` would capture, or that would capture another declaration's uses, is refused with the line.
+`prepareRename` gives every refusal that needs no new name.
+A package's committed `.iface` is not rewritten: `weir interface --bless` after renaming a `pub fn`.
+
+Exit: 0 after `shutdown`, 1 without, 101 if its request loop panics.
+
+```sh
+weir lsp   # started by the editor: see editors/nvim/, editors/vscode/, editors/helix/
+```
+
+### Environment variables
+
+| Variable | Read by | Effect |
+|---|---|---|
+| `WEIR_DEVICE=sim` | `weir run`, `weir explore`, `weir test`, a native binary | the simulated world instead of the host (below) |
+| `WEIR_CPU` | `weir run`, `weir explore`, `weir test`, a native binary | the features the root's `Cpu` answers present (systems.md §18.4): `all` (the default when unset), `none`, or any of `sse42`, `avx2`, `bmi2`, `avx512` separated by commas, each bringing those it includes (`avx2` brings `sse42`, `avx512` both); read once, so every path of a run takes one branch of a feature test, and a feature handler installed outside the set halts `the CPU lacks `Avx2``; any other name exits 2 before the run; a native binary masks its CPU's with it (`weir build`) |
+| `WEIR_RT` | a native binary | the runtime's flags (`weir build`) |
+| `WEIR_KEEP_ELIDED=1` | `weir build` | the reference build of the native differential: a `[p]` site whose check the checker's facts entail, which native code computes unchecked (core.md §1.3), keeps its check, and a failure halts `an entailed check failed` at the site instead of panicking; read once. A run of the native suites under it with no such halt shows no record was wrong |
+| `WEIR_HOME` | `weir fetch` and every command that reads dependencies | the dependency cache |
+| `XDG_CACHE_HOME` | `weir build`, `weir fetch`, `weir lsp`, `weir run`, `weir explore`, `weir test` | the caches' parent (default `~/.cache`) |
+| `WEIR_CHECK_CACHE=0` | `weir run`, `weir explore`, `weir test` | keeps no check (below) |
+| `TMPDIR` | `weir build` | scratch files, and the runtime cache when no home is known |
+| `WEIR_COMMIT` | the build of weir itself | the commit `weir --version` names |
+
+A checked run (not `--unchecked`, not `weir test --native`) of a program whose check reports nothing keeps what the run reads of that check in `$XDG_CACHE_HOME/weir` (`check-<key>`, the 1,024 most recently used), and a later run of the same program by the same binary reads it back instead of checking again, printing and refusing exactly as the check would.
+The key is the binary's GNU build id (the linker's hash of the executable), every text and package the load read by name, the load's options and `WEIR_HOME`, `XDG_CACHE_HOME`, `HOME` and `WEIR_SCHEMA_MUTANT`; a torn or stale entry is a miss.
+Nothing is kept under `WEIR_CHECK_CACHE=0` or `WEIR_SCHEMA_REACH`, by a binary with no build id or none naming an interpreter (a static `weir`), or by one started through the dynamic loader (`ld.so ./weir`); a build with debug assertions runs the check on a hit too and stops if the two differ.
+
+Under `WEIR_DEVICE=sim` a run has an empty in-memory file tree, no environment variables, no preopened directory (`--dir` is set aside), an input at its end, and `op_getrandom`'s fixed stream instead of the host's entropy.
+The program's arguments reach it as on the host (`weir run file -- a b`, `./bin a b`): input the run was given, as deterministic as its source.
+It is the world of a native binary under `WEIR_DEVICE=sim`, of the playground, and of the corpus, surface, std and examples test harnesses (the library's default world).
+
+## For maintainers
+
+Everything below is for work on this repository; CONTRIBUTING.md "Test tiers" says when each tier runs, and fuzz/README.md how to run AFL campaigns. The CI and release workflows: `.github/workflows/`. In this half `weir` = `cargo run -q --`.
+
+### Where the commands are written
+
+The commands are written once, in `weir::cli` (`src/cli.rs`: `Command`, `run`), and their exit codes in `weir::exit` (`src/exit.rs`: `Exit`); `src/main.rs` only parses the arguments, and the playground and tests/examples.rs print what `cli::run` prints.
+A new option is a field of its `Command` variant, one arm of `parse_args`, and its command's row of `COMMANDS` in `src/main.rs`: the usage and the option's line.
+That table is the one source of `weir --help`, each command's help and the usage a usage error quotes; tests/cli.rs `docs_repeat_each_usage` fails until the synopsis above repeats it.
+A command that loads no one program (`fetch`, `doc`, `explain`, `fmt` over paths, `bind`, whose C side is `src/bind.rs`) is a `cli` function of its own, which `main.rs` calls from its own `Invocation`.
+
+Decisions behind the behaviour above, by number in docs/decisions.md and its older parts docs/decisions/: the native binary's streams and exit codes 4210–4212, its halt 5720, its panic position 4441, bounds-check values 4442, `WEIR_RT` 4503, `--alloc-count-file` 4581;
+root `Stdout` 4030, `Stdin` 4502;
+`WEIR_DEVICE=sim` 4186;
+choice paths 4520, pauses 4592, `unfreed` 4752;
+`--explain-path` 4311, its disk lines 4525;
+explore's overlay 4179, `weir test`'s 4181, budgets 4215 and 4312, `--stop-on-failure` 4002, 4006 and 4310, sleep sets off by default 403 and 890;
+`weir test` runs only its own package 4490;
+`--bless` 4213 and 4494;
+`-O` loop alignment 4400;
+exit 9 4211.
+
+### Gates and recipes
+
+| Recipe | What it does |
+|---|---|
+| `just quick [pat…]` | edit loop ([below](#just-quick)) |
+| `just handoff [base] [jobs]` | a stream's hand-off gate from one command ([below](#just-handoff)) |
+| `just check` | merge-batch gate ([below](#just-check)) |
+| `just land <branch> [jobs]` | the integrator's merge of one branch (docs/agent/rules.md 10, decision 7600; [below](#just-land)) |
+| `just deep <base> [seed]` | round gate, once at its end ([below](#just-deep)) |
+| `just mutants-owed [base] [jobs] [flags]` | the mutants src/ has that it did not have, or excluded, at `refs/weir/mutated` (the last pass's HEAD, shared by worktrees) or `base` if newer, through `just weir-mutants --since` (by key, so moved code owes nothing; [below](#just-weir-mutants)); moves the ref to HEAD unless the driver failed to run (exit 1, 4); survivors, timeouts and deferred mutants to mutants.land/<from>-<to>.txt, marked `(rerun after a timeout)`, `(missed on a sample)` or `(deferred behind a survivor of its function)`, and exit 1; first refuses a `TMPDIR` on tmpfs |
+| `just mutants-diff [base] [jobs] [--iterate]` | the mutants the working tree's src/ has that base did not, through `just weir-mutants --since` (timeouts rerun once at a quarter of the jobs, [below](#just-weir-mutants)); `--iterate` reruns only what the last run did not catch, by key, so an edit above a mutant does not rerun it; `--re <regex>` (repeatable) narrows to mutants whose names match; first refuses a `TMPDIR` on tmpfs. It reads no `model/` file: the model's pass is `just model-mutants` |
+| `just mutants [jobs]` | every mutant (~20000 by `cargo mutants --list`; put TMPDIR on disk, or it is refused first; `just weir-mutants --iterate` resumes) |
+| `just weir-mutants [flags]` | the mutation driver (mutants/, decision 6101; [below](#just-weir-mutants)) |
+| `just matrices [--gate] [name…]` | the route matrices (`tests/matrices/list.txt`; `scripts/matrices.py oracle`; [below](#just-matrices)) |
+| `just matrices-diff <base> <new> [name…]` | both binaries check every matrix program, the new one's monitors run wherever either accepts ([below](#just-matrices-diff)) |
+| `just rule19-test` | the tests of the agent-tool extensions in the maintainers' records (decision 7903; [below](#just-rule19-test)) |
+| `just harness lint\|rules\|owed <base>` | the doc harness (docs/agent/loop.md "Checks"); `lint` also holds docs/commands.md and docs/debugging.md to 600 characters a line, and `scripts/harness_test.sh` (in `quick` and `check`) shows it refusing one a character over; `lint` runs `scripts/guarantees.py --check` (next row) on docs/guarantees.md |
+| `just harness host [--gate]` | the worktree count and, on btrfs, metadata used of total (rule 25); `--gate` exits 1 above 95 percent naming rule 25, `git worktree list` and `git worktree remove <path>`; off btrfs or without the `btrfs` tool it says it skipped and passes |
+| `just harness cores <n> [--skip <cpu-list>]` | `taskset -c` lists of n whole physical cores each, from `lscpu -e=CPU,CORE`, leaving out every core a skipped cpu belongs to (rule 45) |
+| `just harness cores --check <cpu-list>` | exits 1 naming each physical core the list holds only part of (rule 45) |
+| `just harness cores --take <name> <n> --ledger <file>` | prints `taskset -c` for n whole physical cores no holder of the ledger has and records them for `<name>`; exits 1 when `<name>` already holds some or too few are free (rule 45) |
+| `just harness cores --free <name> --ledger <file>`, `cores --held --ledger <file>` | gives `<name>`'s cores back; lists the holders, `name<TAB>cpu-list` a line. A round keeps one ledger beside its sheet |
+| `python3 scripts/guarantees.py --write\|--check` | docs/guarantees.md's numbers block, and the counts README.md, CHANGELOG.md, docs/roadmap.md and the landing page mark `<!-- n:<key> -->` (scripts/pages.py); `--write` rewrites both, owed after a corpus case, std module or core.md rule is added; `--check` (in `just harness lint`) fails naming the line on a stale number, a cited `theorem` not under model/KW, a §8 monitor with no row, or a public page's link to a missing file, heading or private record; `scripts/guarantees_test.sh` shows each refusal |
+| `just records next\|check\|fold\|placeholders` | the integrator's fold of a round's side files into the decision log and docs/backlog.md, and its checks ([below](#just-records)); `scripts/records_test.sh` in `quick` and `check` |
+| `just coverage` | tarpaulin line coverage → target/coverage; unreached lines are guaranteed survivors |
+| `just playground` | build the site into playground/web/ (static; [below](#just-playground)) |
+| `just tree-sitter` | the tree-sitter grammar (editors/tree-sitter-weir, `scripts/tree_sitter.py`): `tree-sitter generate`, `tree-sitter test` (its `test/corpus/`), then parse every tracked `.weir` file but spikes/ and the `//~ ERROR S-Parse` cases, and every ` ```weir ` program of docs/tutorial.md and docs/reference.md; each `ERROR` or `MISSING` node is listed as `file:line:col: ERROR` and fails it; last line `tree-sitter: corpus ok; <n> files and <m> doc programs parse …`. Needs the `tree-sitter` CLI (0.25 or later) and a C compiler; not part of `just check` |
+
+#### just quick
+
+It runs:
+
+- corpus (or cases matching pat), spec, examples, cli, laws, std_demand (demand-driven lowering over every tests/std program, example and surface accept case), 600-program sweep, 1000-mutant fuzzer smoke;
+- then the harness lint and `scripts/harness_test.sh` (its line budget, above, and the planted refusals of `host`, `cores` and the rule markers), and `scripts/guarantees_test.sh` (docs/guarantees.md's check, above);
+- `scripts/land_test.sh` (below);
+- `scripts/metrics_test.sh` (`scripts/metrics.py`'s command-line forms);
+- `scripts/weir_mutants_test.sh` (below);
+- `scripts/handoff_test.sh` (below);
+- `scripts/rule30_test.sh` (build.rs: an optimized build under `CARGO_INCREMENTAL=1` fails naming rule 30 and decision 3859; one under `0`, unset, or a debug build passes);
+- `scripts/records_test.sh` ([`just records`](#just-records));
+- and `cargo fmt --check`.
+
+All of it in the `gate` profile `check` uses (optimized, assertions and overflow checks on, never incremental: the recipe exports `CARGO_INCREMENTAL=0`; decision 6901);
+with patterns, the debug build, whose rebuild is cheaper when a few cases run.
+At ae8ecb27c on 4 cpus of a loaded host a one-line edit costs ~860 CPU-s of rebuild and ~1,270 of suites, about 10 min (the debug build: ~185 and ~7,280, about 32 min);
+every suite runs even after one fails, each failure named `quick: <suite> FAILED`, then a line of per-suite seconds;
+last line `quick: ok` or `quick: FAILED (exit N)`.
+
+#### just check
+
+It runs:
+
+- markers;
+- harness lint, `scripts/harness_test.sh` and `scripts/guarantees_test.sh`;
+- `scripts/land_test.sh`;
+- `scripts/metrics_test.sh`;
+- `scripts/weir_mutants_test.sh`;
+- `scripts/rule30_test.sh`;
+- `scripts/handoff_test.sh`;
+- `scripts/records_test.sh`;
+- `just rule19-test`;
+- `just playground-test`;
+- fmt;
+- clippy -D warnings (clippy.toml's `disallowed-methods`: the library calls what std panics on in the playground's wasm engine (the clock, threads, sleep, the temp directory, the pid) only under an `#[expect]` saying why the engine never gets there; decision 6776);
+- every suite in the `gate` profile (optimized, assertions and overflow checks on; decision 4571);
+- stable build;
+- release sweep;
+- the route matrices' samples (`just matrices --gate` on the release build: 49,279 programs, 395 CPU-s cold on 8 cpus at `38c1220ec` with the product's pair rows; decisions 7665, 8269;
+  the product's 10,000 of 120,622 programs since, 75.1 CPU-s cold on 4 cpus at `e8f15bc23`, decision 8462) and `scripts/matrices.py selftest` (decision 8220);
+- fixed 130000-mutant fuzzer set (`just mutate-set`);
+- Lean;
+- model-diff.
+
+Its optimized builds run under `CARGO_INCREMENTAL=0` whatever the caller exports (decision 3859);
+last line `check: ok`.
+
+#### just handoff
+
+The gate a stream owes before it hands its branch off (docs/agent/rules.md 38, 46), from one command, so it can be started in the background before the stream's last writing and read from one line.
+In order, each step run whatever an earlier one found: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, every test binary (`cargo test --profile gate --no-fail-fast`), `just quick`;
+with `base`, when model/ changed since it, `just model` then `MODEL_DIFF_PIN=1 just model-diff` (model-diff builds only `kw`, so a proof broken by a changed function shows only here; decision 10030), else `handoff: model/ unchanged since <base>, no model build`;
+with `base`, when src/check/, scripts/matrices.py or tests/matrices/ changed since it, `just matrices` over the justfile's `check_matrices`, the list `just land` runs for a src/check/ change (step `matrices`, failing as `handoff: FAILED (matrices)`; decision 10056), else `handoff: src/check/ and the matrices unchanged since <base>, no matrices`;
+with `base`, when src/, std/, `Cargo.toml`, `Cargo.lock` or playground/ changed since it, `cargo check --release --manifest-path playground/Cargo.toml --target wasm32-unknown-unknown` (the wasm crate builds the CLI's types; step `playground`, failing as `handoff: FAILED (playground)`; decision 10057), else one `no playground check` line;
+with `base`, when a src/ line changed since it, `just mutants-diff <base> [jobs]` (so `TMPDIR` is on disk, as that recipe asks), whose survivors are the stream's to triage.
+Without `base` one line says neither the mutation pass, the model build nor the matrices ran: a branch that changes src/ or model/ owes `just handoff <base>`.
+First line `handoff: gating <sha>` (`with uncommitted changes` when the tree is dirty: the result then describes no commit); one `handoff: <step> exit=<n> (log target/handoff/<step>.log)` per step;
+last line `handoff: ok`, or `handoff: FAILED (<steps>)` with exit 1.
+`scripts/handoff_test.sh` (in `quick` and `check`) runs the recipe in a scratch repository with a stubbed `cargo`: last line `handoff_test: ok`.
+
+#### just records
+
+The integrator's records of a round, mechanical so that no agent folds by hand (docs/agent/loop.md "Close"; docs/agent/rules.md 7, 15).
+A side file, `proposed-decisions-<Name>.md` at a stream's tree root, is: the line `# Proposed decisions: <Name> (round r<N>)`, the line `range: NNNN-NNNN` (the stream's numbers), `## Decisions` with the entries, then `## For the integrator`.
+An entry is one paragraph, `NNNN. *Title (files; cases).* Body.`, which may go on in lines indented by exactly two spaces (docs/process.md §7).
+`## For the integrator` holds free notes, then `### Backlog` (`- *Title* (decision NNNN): its smallest next step`), `### Known issues`, `### Facts dug for` and `### Rules that bit`, each `none.` when empty.
+
+- `next [n] [--tree <path>…] [--branch <name>…]` prints the next free decision number, or a free range of `n`, above docs/decisions.md, docs/decisions/ and every side file (its entries and its declared range) in this tree, the trees and the branches named.
+- `check <side-file>…` prints one line per defect and exits 1: the form above; numbers in the range, ascending, not in the log, proposed by one file; a hole title `scripts/metrics.py` counts (`is_hole`) and that names its finder; `**Closes:**` and `**Holes examined:**` lists that parse, right after the title; no instruction to the integrator inside an entry (rule 15).
+- `fold --round L<N> [--dry-run] <side-file>…` writes each entry not yet in the log into docs/decisions.md in number order, before `**Known gaps.**`, one sentence per line.
+  Past the live file's 400 KB it moves the oldest entries verbatim to a part `docs/decisions/<first>-<last>.md` until 360 KB remain.
+  Each backlog item becomes docs/backlog.md's next `## L<N>` item, `N. *Title* (stream <Name>, decision NNNN): "step"`, the section made when absent.
+  The known issues, facts, rules that bit, retrospective lines and free notes go to `records-inbox-L<N>.md` at the tree's root, for the integrator to place by hand.
+  It writes nothing else, refuses a number at or below the last part's largest, skips what is already there (a second fold changes nothing), and ends with the lint's log checks and `scripts/metrics.py`'s counts.
+  `--dry-run` prints the diff instead.
+- `placeholders` fails on a tracked document holding `PLACEHOLDER` followed by `(`, or an upper-case word and then `PLACEHOLDER`, the markers the r8600 and r8900 closes left; `just harness lint` runs it too.
+
+Run `check` first: `fold` reads r8900's older forms too (`## Backlog` and `## Known issues` as top-level sections, `**Title.**` items, lines after an entry carried verbatim), which `check` names as defects.
+The side files a past fold read are kept in `spikes/r<N>-records/` (r8900's, r9200's): replay a fold from there, not from the stream branches, whose copies may differ.
+`scripts/records_test.sh` runs every command over a scratch repository: last line `records_test: ok`.
+
+#### just land
+
+First refuses a `TMPDIR` on tmpfs ([`just weir-mutants`](#just-weir-mutants)), before it takes the lock or touches the landing tree, since the mutation pass runs in it.
+Refuses a checkout with uncommitted changes (rule 19) and a second landing while one holds `.git/weir-land.lock`.
+The merge is made and gated in the landing tree, a detached worktree beside the repository (`<repository>-landing`, made on first use with the checkout's `model/.lake` copied in, then reset at every landing;
+only the recipe writes it;
+its `target/` serves every landing, and each step's log is `target/land/<n>.log` there);
+a branch that does not merge cleanly is refused.
+Its steps, each in its own process group, numbered (logs, failures) in this order whatever order they end in:
+
+- `cargo fmt --check` and `python3 scripts/harness.py lint`, one after the other (a failure of either stops here, before the build and the mutation pass);
+- release build (a failure stops here, and stops the mutation pass);
+- re-bless every std interface, corpus.md and rule-examples.md (`WEIR_BLESS=1 cargo test --test spec`);
+- when it touches `src/`, `std/`, `Cargo.toml`, `Cargo.lock` or `playground/`, `cargo check --release --manifest-path playground/Cargo.toml --target wasm32-unknown-unknown` (the wasm crate builds the CLI's types and no other step compiles it; decision 10057);
+- when the merge touches `model/`, `just model` (every proof, `--wfail`, no `sorry`: rule 29, since two proof branches each built alone merge unbuilt and `model-diff` builds only `kw`;
+  Lake's content-addressed cache reuses every module a branch's own build made);
+- `MODEL_DIFF_PIN=1 just model-diff` (re-pins `model/inside.txt`, fails on a disagreement);
+- fail when the blessing or the pin moved or added a file (the branch merges master and blesses in its own worktree, where the moved interface is reviewed: the landing never commits a blessing);
+- when the merge touches `model/`, `src/check/` or `scripts/matrices.py`, `just model-matrices-diff` (`kw` against weir over every route matrix's programs inside Kernel W, decision 8160: a row of `model/matrix-disagreements.txt` no longer reported, a new disagreement or an `unclassified` row fails the landing;
+  498 s wall on 10 hyperthreads with weir and `kw` built, 232,401 programs, 16,543 inside, at `1f87909d5` with decisions 8168 and 8169, so whole on a checker merge too, decision 8173),
+  and when it touches only matrix directories, `just model-matrices-diff <names>` over the matrices whose directory it adds or changes;
+- when the merge touches tests/corpus/accept, `corpus_accept_differential` (every accept case run natively);
+- `just matrices <names>` on the landing tree's release build (`WEIR` unset) over every matrix whose directory the merge adds or changes and, when it touches `src/check/`, the 13 loan and entry matrices (depth, handle-copy, state-handle, op-result, op-result-field, loan-lent, loan-hunt, loan-handle-field, holder-write, entry-identity, entry-hunt, entry-child, entry-exit;
+  609 CPU-s at the base) and the product matrix (262 CPU-s at `38c1220ec` with its pair rows and guard writers, decisions 8260, 8269;
+  830.7 CPU-s cold on 4 cpus at `68f713bf0` with its widened values, 120,622 programs, decision 8462);
+- when it touches `src/`, `std/` or `tests/`, every test binary (the suites no stream's own gate named, `--test metamorphic` among them; decision 10611): `cargo test --profile gate --no-fail-fast` builds them and runs the doc tests, its runner recording how cargo runs each binary (directory, environment, arguments) and running none;
+  then each binary runs as recorded, on cpus of its own (below), every one whatever another did, and the step fails when its build or any binary failed, ``(exit 101; log <n>.log; failed: <n>/<binary>.log …)``;
+  `bash scripts/land_dispatch.sh <tree> <logs dir>` runs the binaries of a built tree the same way, alone;
+  `<n>.log` ends with a line a binary: its exit status, seconds, CPU-seconds, cpus and log;
+- when it changes what the fixed mutation set reads (`src/`, `std/`, `Cargo.toml`, `Cargo.lock`, the seeds in `tests/corpus`, `tests/std`, `docs/core-examples.md`, `examples/core` and `tests/examples-extra`, and the fuzzer: `tests/mutate.rs`, `tests/mutator`, `tests/generator/judge.rs`, `tests/common`), `just mutate-set` on the merge (rule 47: each added case moves the set's sample, so a branch's own clean run says nothing of the merge),
+  whose finding adds ``land: FAILED: the fixed mutation set on the merge (rule 47): FINDING … mutant <i> …; replay one in <landing tree> with `WEIR_MUT_SEED=1 WEIR_MUT_REPLAY=<mutant> just mutate` ``.
+
+The order they start in (decision 10610): the two checks; the release build, the mutation pass beside it; once the build passed, the blessing beside `just model` and model-diff;
+once the blessing ended, what it moved is read (the pin, in model/, once model-diff ended: no other step writes there) and every other step starts, `model-matrices-diff` once model-diff ended, each test binary once built.
+The cpus are the caller's affinity mask, a core's two threads together (decision 10613): a mutation pass with mutants to run holds half its cores until it ends;
+each test binary, the matrices, `model-matrices-diff` and the native differential holds whole cores of its own, as `scripts/land_sched.py plan` decides (decision 12350): its width is its share of the mask in proportion to the CPU-seconds it spent at the last landing among all the work left, the binaries still building and what the running jobs have left counted;
+the costs are in `.git/weir-land-costs` (read from `times`, so a new landing tree plans with the old one's; a job never recorded is taken as the costliest), and no job is planned to end the work in under a minute;
+the costliest queued job starts once half its width is free, and behind one that cannot, a job starts only on its whole width;
+a test binary runs as many workers as its width (`WEIR_TEST_JOBS`, `RUST_TEST_THREADS`) and takes the cpus freed later up to that many, its processes re-pinned, before any queued job starts: one started beside the pass widens once the pass ends;
+the builds and the model's steps run on the cpus no step holds; `mutate-set` starts last (its test binary built once the blessing ended, in `<n>.build.log`), once no other job is queued or can be, with one worker a cpu of the mask (as many as free memory holds at 1.5 GiB each, `WEIR_MUT_JOBS`) on at least a third that many cpus, and takes every cpu freed after that no test binary takes (its processes re-pinned), up to one a worker:
+its verdict is the same at any worker count and speed while each worker gets a third of a cpu, but a filler at nice 19 under the other steps starved workers past `tests/mutate.rs`'s tenfold grace into timeout findings (decision 10613).
+A landing runs the checkout's recipe and scripts, not the merged tree's: a change to `land`, `scripts/land_sched.py` or `scripts/land_dispatch.sh` takes effect at the landing after its own.
+
+Any failure exits 1 with the checkout untouched (its commit, clean), one `land: FAILED: <step> (exit N; log <path>)` line per failed step, last, in the steps' order;
+every gating step runs to its end, while the mutation pass is stopped at the first failure and nothing of it is recorded (`refs/weir/mutated`, mutants.land/ and the checkout's mutants.out stay as they were).
+Only then is the checkout fast-forwarded to the gated merge (refused if it moved meanwhile), `land: <branch> merged as <sha>`, and the mutation pass, once it ends, is recorded in the checkout (decision 10612).
+The pass is `mutants-owed`'s two halves apart: `just _mutants-pass` (the driver, `just weir-mutants --since <refs/weir/mutated>`, `jobs` passed on, default the driver's) runs in the landing tree on the merge from the start, its mutants.out seeded from the checkout's (the killers it reads first);
+`just _mutants-record` then runs in the checkout: the pass's mutants.out replaces the checkout's (the one before it to mutants.out.old), the ref moves to the merge, survivors and timeouts go to mutants.land/<from>-<to>.txt, and the pass's log, the last, is printed:
+its survivors fail it with the merge in, a test gap rather than a red master;
+a branch that moved while it was gated is merged as it was when gating began, and the landing fails with ``land: FAILED: <branch> is merged as it was when gating began (<sha>), but it moved to <sha> meanwhile; land it again for the commits after``;
+last line `land: ok`.
+A SIGTERM or SIGINT stops every running step's process group, waits up to ten seconds for its processes to end (`weir explore` ends the path it is on, holding the lock meanwhile), kills what remains, and exits 143 with `land: interrupted; the checkout stays at <sha>` (or, once the merge is in, that the branch is merged and the next `just land` or `just mutants-owed` runs the pass: `refs/weir/mutated` moves only after a pass);
+the next `just land` reports the interrupted landing from `.git/weir-land.state` and resets the landing tree.
+
+`scripts/land_test.sh` (in `quick` and `check`) runs this recipe over a scratch repository with a stubbed `cargo` (two test binaries), `model`, `model-diff`, `model-matrices-diff`, `matrices`, `mutate-set` and `weir-mutants`:
+
+- a failing case, a format error, a stale blessing, a failing matrix the branch adds, a mutation-set finding (named, with its replay), a failing proof, a failing `model-matrices-diff`, a dirty checkout, a conflict and a SIGTERM mid-gate each leave the checkout at its commit;
+- a checker change runs the 14 matrices with `WEIR` unset;
+- a branch changing `src/` runs `mutate-set` and one changing only `docs/` or `tests/matrices` does not;
+- a branch changing `model/` runs `just model` and one changing only `docs/` does not;
+- a branch changing `model/` or `src/check/` runs `model-matrices-diff` whole and one adding a matrix runs it over that matrix, while one changing only `docs/`, or `src/` outside the checker, does not;
+- a branch that gains a commit mid-gate lands as it was, and the last line names the move;
+- each test binary runs from the landing tree with cargo's environment, and one failing while the other runs leaves the other to run to its end, the last line naming the failed one's log;
+- a SIGTERM while the playground check, `mutate-set` and the mutation pass run stops all three, the landing exiting only once `mutate-set`, which ends a second after its SIGTERM, has; nothing is recorded;
+- a mutation pass that ended before the gate failed, and one the failure stopped, leave the ref, mutants.land/ and the checkout's mutants.out as they were;
+- a SIGTERM in the pass once the merge is in leaves the ref, and the next landing reports it and covers its lines; that landing's survivor is listed in the checkout's mutants.land/ and mutants.out and the ref moves to the merge;
+- a good branch lands, its pass run in the landing tree;
+- `mutate-set` starts once nothing else is queued, its workers no more than the cpus, and takes the pass's cpus once the pass ends;
+- last line `land_test: ok`.
+
+#### just deep
+
+First refuses a `TMPDIR` on tmpfs ([`just weir-mutants`](#just-weir-mutants)), before anything else, since `mutants-owed` runs hours in.
+Refuses the main checkout (rule 34; `WEIR_GATE_HERE=1` overrides), then check (stops there if it fails), then every step whatever an earlier one found, failures listed at the end:
+
+- every route matrix whole (`just matrices` on check's release build, whose cache holds the samples check ran: a HOLE row not in `tests/matrices/known-holes.txt` fails it;
+  at 21e13b48c 172,686 programs, 2,934 CPU-s past the samples' 268, 1,592 s on 2 hyperthreads; decision 7902);
+- `mutants-owed` (what no landing covered, from base on), with `--no-defer`: every mutant judged;
+- 100000-program sweep;
+- 10-minute fuzzer on seed (fresh from /dev/urandom unless given, printed);
+- AFL smoke;
+- playground smoke (wasm engine = CLI);
+- native and model differentials.
+
+#### just weir-mutants
+
+cargo-mutants lists the tree's mutants (`.cargo/mutants.toml`'s scope, recursive, so a file moved into a directory of its module stays in it); `--re <regex>`, repeatable, keeps those whose names match.
+`--re` searches each name unanchored, so `lower_interp|self_region` also keeps `lower_interp_borrow` and `self_regions`: anchor a function with its owner and `$` (`in BodyLowerer<'_>::lower_interp$`).
+cargo-mutants replaces an operator in the text, not in the tree: in `a || b || c` the `&&` mutant of the first `||` reads `(a && b) || c` and that of the second `a || (b && c)`, which a probe reasoning from the parse `(a || b) || c` mispredicts.
+The driver gives each a key, which says what the mutant is and never where: its description (cargo-mutants' name less `file:line:col: `, so `replace && with || in Checker<'p>::hold`), the line the mutated text starts on with each run of white space one space, which mutant of that description and line it is in its function (from 1, in source order), and a hash of the mutated text's tokens (a body, for a mutant that replaces one; a comment rewritten inside it changes no key).
+A function moved to another file, re-indented, or under a renamed directory keeps every key; an edited line makes new ones.
+`mutants/exclude.toml` lists the mutants no pass tests, each entry with the probe that showed it equivalent, unreachable or output only in the comment above it:
+`what` is a regex searched in the description, `at` (optional) the line, exactly, and `nth` (optional, with `at`) which one of the line.
+An entry that matches no mutant of the tree fails the pass before it builds (exit 1), naming the entry and, when its `what` still matches, each line the mutation is on now:
+the code it was written for changed, so its reason is read again against the code as it is and the entry corrected or removed. `just weir-mutants --exclusions` checks only that, in about half a minute.
+`--since <rev>` keeps the mutants whose key the tree at `<rev>` did not have among those it tested (its own `mutants/exclude.toml` applied; listed from a `git archive` of its manifest, `.cargo/` and `src/` under `TMPDIR`), one for one when a key repeats:
+a moved function owes no mutant, an edited line owes its own, an exclusion removed owes what it excluded.
+The comparison leaves out the type a function is a method of and reads its first parameter as `self`, so one handed to another owner (`Checker<'p>::reach(ctx: &Ctx)` to `Ctx::reach(&self)`) owes the lines rewritten for more than that and no other: the tests that reached it still do. A line whose call was respelled (`Self::reach(ctx, n)` to `ctx.reach(n)`) is rewritten, and so is a body holding one, for the mutants that replace that body. An exclusion names the owner, so its entry is reported dead and re-pointed by whoever moved the function.
+A revision older than `mutants/exclude.toml` is listed by cargo-mutants under its `exclude_re`, which numbers the mutants of a line after dropping the excluded ones, so a few it tested read as owed again (six at f1898794c).
+In target/weir-mutants/tree, a copy of the checkout kept from pass to pass (each file written only where its text differs, what the checkout lost removed), each mutated function becomes a `match` on `WEIR_SCHEMA_MUTANT` (the original body is the default arm), and one `gate` build into target/weir-mutants holds every mutant; an arm rustc rejects is `unviable`.
+Cargo rebuilds only what a changed file reaches, and a pass over the same mutants and text (the plan's key in `pass.json`) starts from what the last build set aside (demoted functions, dropped probes, rejected arms): a pass after a corpus case is added builds nothing, one after a test file's edit only that target.
+The unmutated build records, per test, the mutated functions it enters and the mutated expressions it starts to evaluate (`WEIR_SCHEMA_REACH`). A mutant runs only the tests that evaluated its expression; a whole-body replacement and an expression in a constant context, a macro or a pattern fall back to their function (none: `MISSED`, "no test reaches it"; `--all-tests` runs all, the reference to check the selection against).
+That run is the baseline (a failing test exits 4). Recordings are kept in target/weir-mutants/record and reused while the whole tree, its target's compile inputs and the build's sources are unchanged; with `WEIR_MUTANTS_TRACE=on` (and strace) every file a test read is traced (`strace -f`) and keys it instead, so a recording outlives a change it did not read; a test that wrote in the tree is never kept.
+The build's sources are `src/`, `std/`, `.cargo/`, `build.rs`, `Cargo.toml`, `Cargo.lock` and each target's dep-info, by content (mutants/src/sources.rs): one definition, by which `--only-test` judges the kept build too. The record line says how it keyed: `<n> to record (untraced: keyed by the whole tree; WEIR_MUTANTS_TRACE=on traces)` or `(their reads traced)`.
+Tracing is off by default: it cost 37 percent more record CPU at a0cfeff10 (6,167 CPU-s against 4,506), most of it the surface harness reading every corpus case in each process, which an `--exact` run no longer does (52 traced calls a surface case, from 18,091); a sample of 30 tests a target then measured +2 to +36 percent a target, about 10 percent in all.
+A canary re-records 2 percent of the reused recordings (at least 20, none over a minute of CPU) and fails the pass when one is stale; `--rerecord` records everything again. Each pass's tests get an `XDG_CACHE_HOME` of its own.
+The tests known (a kept recording, or the last pass's `record.tsv`) to cost over a minute start first, longest first, with the library's never-measured tests, each on a worker of their own but one; the other workers take the tests the last pass saw fail, then those never measured, then the cheapest. The first unmutated failure stops every recording and the pass (exit 4), keeping what was recorded.
+The phase prints its processes and CPU by target; `mutants.out/record.tsv` lists per test its target, name, CPU, RSS, the functions and sites it reached and whether it was recorded, reused or checked by the canary. An `impl Trait` function's operator and guard mutants run in the schema build, as arms of their expression.
+A mutant's selected tests run in stages, each a process per target stopping at its first failure (`-Zunstable-options --fail-fast`), the mutant stopping at its first failing stage:
+the tests that killed other mutants of its line (`src/surface/lower/unused.rs:540`: a site's mutants mostly subsume each other), then of its function (`mutants.out/killers.json`, kept across passes); then the tests that killed any mutant of this pass so far and, under `--since <rev>`, those the diff adds or edits (a case file `git diff <rev>` or `git ls-files --others` names; a libtest test whose module's file it names, `src/surface/lower/env/layered.rs` naming `surface::lower::env::layered::…`);
+then the rest by target cheapest first in chunks of doubling unmutated CPU (4 s, 8 s, …; libtest runs a process's tests in name order, so order is across processes, and a process starts in about 0.4 s), the chunks of every target interleaved by what each has spent, every test of 30 CPU-s or more (a monolith walking all of std or every program) last.
+A target with a sample in `TARGETS` (`Cases::Sample { of, run }`: `std_base`, `std_demand`) records and selects only its `of` tests spread evenly over the sorted list (as `WEIR_STD_BASE_N` picks), and of those reaching a mutant runs, past the tests tried first, the `run` cheapest by unmutated CPU; every test still runs in `just check` and `just land`.
+A missed mutant whose selection held a sampled target reads `MISSED … on a sample: std_base 37 of 37 (candidates 800 of 3113)`, is listed in `sampled.txt`, and the summary says `(<k> on a sample)`.
+The sizes are measured (decision 12368): of 150 mutants of src/surface/lower, samples of 50, 100, 200 and 400 loads of `std_base` killed 30, 30, 33 and 36, and 800 three more of the 400's 83 survivors (39), and the 20 cheapest reaching ones of the 400 killed 31 of the 36; of 75 mutants of `items/demand.rs`, `std_demand`'s 50 to 400 killed 24, 26, 27 and 29, its 20 cheapest 16. So `std_base` samples 800 and `std_demand` 400, each running every candidate that reaches the mutant: a survivor runs at most 800 and 400 loads where it ran 3,113 and 2,476.
+timeout 60 s + 5 × the tests' unmutated CPU time over their threads plus the longest.
+A stage that times out does not end the mutant: the later ones still run, and it is a timeout only if none of them fails (a remembered killer that hangs under the mutant no longer hides one that fails, backlog L33 item 16).
+Once a mutant whose tests ran survives, its function's later mutants are `DEFERRED` (not run, `deferred.txt`, `"survivor"` in `outcomes.json`): the test owed likely kills them too, and 21 of round r11904's 31 survivors sat in six functions. They fail the pass as its survivor does and `--iterate` runs them; `--no-defer` judges every mutant (`just deep` passes it). A kill defers nothing.
+A function returning `impl Trait`, a `const fn` or one inside another mutated function has its mutants built one at a time in the `debug` profile, incremental: up to `-j` at once, each worker in a tree and target directory of its own under `TMPDIR`, as many as the disk holds at 8 GiB each, then joining the others on the schema arms.
+`debug` over `gate`: five caught standalone mutants of src/surface/lower at c4792a4df cost 284 CPU-s each judged (a rebuild of 74 to 155, the slot's first 303; tests 5.2 times slower) against 1,067 in `gate` (a rebuild of 961 to 1,090); a survivor whose tests cost more than about 200 gate CPU-s would be cheaper in `gate`.
+
+Every test process, the baseline's and each mutant's, runs under a memory cap the kernel enforces, `WEIR_MUTANT_MEM` (a size, `16G`, `512M`; `0` or `off` none; default `10G`):
+in a systemd user scope of its own, `systemd-run --user --scope -p MemoryMax=<cap> -p MemorySwapMax=0`, which execs the test in place, so its process group, environment and cpu mask are as without, and the timeout and an interrupt still kill its group (4 ms a process at a pass's start, 10 ms with three probes at once; the start of the pass says it).
+A mutant that makes a test diverge otherwise grows it about a gigabyte a second until its timeout: in round r10817 the canon resolution limit's mutants took a landing's 80 GiB gate scope down with a `--test fmt` process at 62 GiB.
+A process killed at the cap fails, so its mutant is caught, and the report reads `caught <mutant> (…) by <test> (killed at the memory cap)` (`"killed"` in `outcomes.json`).
+The kill prints no failing test: the driver names the one libtest shows started and unfinished (it prints `test <name> ... ` first when a process runs one test at a time), else reruns the tests the process did not show passing in halves, each under a cap fitted to them (a gigabyte and twice what the tests that may run at once took unmutated), so a diverging one is killed in seconds; a misfit misnames the killer at worst, never the verdict.
+It tells the cap from another kill by the scope's systemd result (`oom-kill`, also when the kernel's victim is a `weir` the test started): a signal the driver did not send reads `(killed by signal <n>, not at the memory cap)`.
+The default is over twice the largest test process of an unmutated run of the targets the pass runs: `memory.peak` of each whole test binary in a scope of its own, 8 threads, sweeps skipped (`cargo test --profile gate --test <t> -- --skip sweep::` at 9ae38022d), was 4.57 GiB for `native` (all 262 tests, the slow ones too), 3.87 GiB `examples`, 1.30 `lsp`, 1.18 `cli`, 1.00 `corpus`, under 1 GiB the rest; eight jobs of 10G are a landing's 80 GiB.
+`por` (8.26 GiB) and `steer` (6.34 GiB) are no target of the pass: a pass that runs them needs a larger cap. The recording prints its largest process (`largest unmutated test process <n> GiB resident (<test>)`).
+A baseline test killed at the cap stops the pass (exit 4), naming the test and `WEIR_MUTANT_MEM`.
+Each scope sits beside the caller's under the user manager's `app.slice`, not inside it, so a `MemoryMax` around the pass bounds the driver but not its tests: jobs × the cap does.
+Where no user systemd enforces a cap (a container; probed once, by reading `memory.max` inside a scope) the driver says so on stderr and runs uncapped; it never fails for that.
+An rlimit (`RLIMIT_AS`, `RLIMIT_DATA`) would not do: ThreadSanitizer builds, which tests/native.rs runs, map terabytes of shadow.
+
+- `-j <n>` mutants at once (default cores/4), each test process on cores/n threads (`WEIR_TEST_JOBS`, `RUST_TEST_THREADS`);
+- `--iterate` skips what the last pass caught or found unviable (by key, `caught.keys` and `unviable.keys`) and carries those into this pass's lists, so a slow pass can be stopped, its kills merged and the rest rerun on more cpus, losing only the mutants in flight; its missed, timed-out and deferred mutants run again;
+- `--no-defer` judges every mutant (above);
+- `--rerecord` reuses no kept recording;
+- `--list` prints each mutant's route;
+- `--keep` keeps the scratch trees;
+- `--only-test <target::name>` (repeatable, with `--re`) proves a kill without the fixed cost: it runs only those tests under only those mutants, each mutant's tests a process per target, and prints `caught <mutant> by <target::name>` or `MISSED <mutant>` per mutant, then `weir-mutants: --only-test: …`; exit 0, 2 or 3 as a pass. It writes nothing to mutants.out.
+
+A pass keeps its schema build in target/weir-mutants, the tree it was built from in target/weir-mutants/tree and `pass.json` beside them: each test executable, the build's sources (above) by content, what the plan set aside, and each mutant's route and reach.
+`--only-test` runs on that build while every source hashes the same in the checkout, saying so first, after syncing the checkout's other files into the kept tree (a new case file runs without a rebuild); otherwise it says what changed (`rebuilding: src/surface/lower/unused.rs changed since the last pass's build`), lists the `--re` mutants and builds the schema again, without recording, and keeps that build in turn. A standalone mutant is built alone as in a pass.
+A named test whose kept recording still stands and does not reach a mutant's expression is not run under it; a mutant no named test reaches is `MISSED <mutant>: no test named reaches it (the kept recording), none ran`.
+`--only-test` does not first run the named tests unmutated: a test that fails without any mutant is reported as the killer of each, so run it once on the checkout before reading the proof.
+
+Every mutant that timed out is then rerun once at a quarter of the jobs (at least one), each test process on cores/that threads (decision 9910: the pass's own load slows tests past a timeout that does not scale with it; at 32 jobs a landing listed 7 timeouts that 8 jobs caught, decision 9205);
+its rerun's judgment replaces the timeout, and the summary line ends `(<n> timeouts rerun <j> at once, <k> of them caught)`.
+Writes `mutants.out/` (the previous one to `mutants.out.old`): `caught.txt`, `missed.txt`, `timeout.txt`, `unviable.txt`, `deferred.txt` appended as each mutant is judged and rewritten from the final judgments at the end, `rerun.txt` (the mutants rerun), `sampled.txt` (the missed ones on a sample), then `outcomes.json` (`"rerun": true` on those, `"cpu_secs"` of each mutant's build and test processes, `"sample"` of a missed one) and `killers.json`;
+the summary line adds `, <d> deferred` when some are; exit 0 all caught or unviable, 2 some missed (a deferred one always has its survivor), 3 timeouts (after the rerun), 4 a test fails unmutated, 1 other errors.
+`scripts/weir_mutants_test.sh` runs the driver's tests `rerun_catches_a_timeout` and `rerun_times_out_twice`, then `mutants-owed` and `mutants-diff` over a stubbed driver reporting both passes: their summary, exit status, the ref's move and the marked listing.
+It runs the driver's `run::tests` (the stage order and a sample), `defer_*` (a survivor, on a sample or not, defers its siblings, which fail the pass and are no key `--iterate` skips; `--no-defer` judges them),
+`branch::tests`, `prove::tests` (`--only-test` on the kept build until a compiled source changes, a named test run only where its kept recording reaches), `sources::tests` (a build's sources), `compile::tests` (a target's sample), `suite::tests::long_tests…` (the record order) and `a_synced_tree…` (the kept tree rewrites only what changed), and `mutants-owed` over a stub pass whose listing marks a survivor on a sample and a deferred sibling.
+It also runs the driver's `cap_*` tests over a stub test binary under a 64M cap: a mutant under which one test reads /dev/zero into memory is listed `caught m (…) by t::grows (killed at the memory cap)` within seconds and the pass exits 0, the same test growing unmutated fails the baseline naming the test and `WEIR_MUTANT_MEM`, the timeout kills a test's children inside its scope, and with no `systemd-run` on `PATH` the cap is off, said on stderr (a host with no user systemd skips the capped half, saying so).
+The driver is outside the root crate's clippy gate: `cargo clippy --all-targets` run inside mutants/ picks up the root clippy.toml's disallowed methods (`std::process::id`, `std::env::temp_dir`) and fails on the driver's own code (22 errors in its bin target in round r9800).
+
+Every recipe that reaches the driver (`weir-mutants`, `land`, `deep`, `mutants-owed`, `mutants-diff`, `mutants`) depends on the private recipe `_tmpdir-on-disk`, so it refuses a `TMPDIR` on tmpfs, and an unset one when `/tmp` is tmpfs, before it does anything else:
+exit 1, with a line naming docs/agent/rules.md 21 and the fix, `TMPDIR=/var/tmp/<round>/<name>` (parallel agents' scratch trees filled `/tmp`'s inodes and failed gates mid-run).
+`scripts/weir_mutants_test.sh` (in `quick` and `check`) runs those recipes in a scratch directory with a stubbed `cargo` and driver:
+with a `TMPDIR` on a tmpfs mount each of them exits 1 with that line and nothing else (no build, no landing tree), one on disk lets `weir-mutants` reach the driver with its arguments as given, and an unset one is refused exactly when `/tmp` is tmpfs;
+last line `weir_mutants_test: ok`.
+
+`land`, `deep` and `model` also depend on the private recipe `_host-room` (`python3 scripts/harness.py host --gate`): above 95 percent of btrfs metadata, where a full build fails with ENOSPC whatever `df` shows (round r9200 at 36.1 of 37.5 GiB), they exit 1 naming docs/agent/rules.md 25 and the commands to free it.
+`btrfs filesystem df <path>` runs unprivileged on this host and prints the line it reads, `Metadata, DUP: total=37.51GiB, used=31.27GiB` (83 percent at 6492046d0).
+`scripts/harness_test.sh` plants the refusal, a pass at 95 percent, and the skip off btrfs.
+
+#### just matrices
+
+Each generator's `--emit` programs `weir check`ed by `WEIR` (default: the tree's release build, built first), and `weir run --unchecked` and `weir explore --unchecked --jobs 1` (fuel 300 000, 120 s each) run on every accepted one.
+A HOLE (accepted, a monitor fires) or a check that neither accepts nor rejects fails it unless `tests/matrices/known-holes.txt` (or the file `WEIR_KNOWN_HOLES` names: a scratch copy, to show an unlisted row fails) lists the row with its decision;
+a listed row that no longer fails fails it too (delete the line).
+A program that does not parse (`W-Parse`, or any `S-` rule of a surface program: it never reaches the checker's rules) fails it whatever the list says (decision 8220), as it fails `scripts/matrices.py emit` and `diff`;
+`scripts/matrices.py selftest` (in `just check`) shows each of the three refusing one.
+The audit (decision 8281): each generator's docstring declares the rules its rows are about on one line `Subject rules: R-… …`,
+and the run fails on a rejected program none of whose rules (an `R-Bound` also counting the rule its message names after `required:`) is in that list, on a matrix run whole that accepts no program, and on a generator with no such line;
+no list excuses one (fix the generator, stop emitting a row the language cannot spell, or add the rule to the line with the reason in the docstring).
+`--gate` checks the rows of its sample, and the accepted count only of a matrix it runs whole;
+the selftest shows the oracle refusing each of the three.
+`--gate` takes `list.txt`'s per-matrix sample (every known row included).
+Results cached per (binary, program) hash in `target/matrices/cache/`;
+a failing program copied to `target/matrices/failed/`;
+`WEIR_TEST_JOBS` workers (default: the affinity's cpus);
+one line per matrix (programs, accepted, unparsed, failing, known, audit, CPU-s), last line `matrices: ok` or `matrices: FAILED (<n> rows)`.
+`python3 scripts/matrices.py emit <dir> [name…]` writes the programs alone, every matrix's or those named; every matrix at once runs for many minutes (the product matrix alone is 120,622 programs), so a differential over a few matrices names them (`emit <dir> noalias handout`).
+
+#### just matrices-diff
+
+The programs by class (HOLE, closed, PRECISION, gained, output-only, ERROR, UNPARSED) on stdout, 20 a class, and whole in `target/matrices/diff.txt`;
+fails on a HOLE the known list does not hold, on every HOLE the base refused (decision 7376), on a check error and on a program the new binary does not parse;
+last line `matrices-diff: ok` or `matrices-diff: FAILED (…)`.
+`scripts/verdict-diff.sh <base> <new> <out>` (`CORES`, `JOBS`) compares `weir check`'s exit and output over the whole repository and the matrices' programs.
+Its list is 303,257 programs at decision 12676, 291,849 of them the matrices': about 70 minutes on four cpus with one `gate` binary; without the matrices, 11,408 programs in about 5 minutes on three cores with three binaries.
+Its file list is sorted, so the route matrices' programs, absolute paths under `<out>.gen`, run first, and a killed run has compared no repository program.
+It emits every route matrix; `scripts/matrices.py emit <dir> <name>…` emits only the named ones, for a run restricted to them.
+At ba11adc52 it covered 302,780 programs, 291,851 of them the matrices', in 45 minutes on four cpus.
+It keeps its per-program results in a `mktemp -d` under `TMPDIR` until it writes `<out>`: clearing `TMPDIR` while it runs loses them.
+
+#### just rule19-test
+
+`bun test tests/harness/`: the tests of the agent-tool extensions kept in the maintainers' records, which a maintainer's checkout links in from outside the repository; without them it runs nothing.
+
+#### just playground
+
+The landing page at its root (`just landing` alone rebuilds it: `index.html` from playground/landing/'s template and sample programs, each sample shown over the footer `tests/examples.rs` holds exact and linked into the playground),
+the browser playground under `play/`,
+and std's reference (`weir doc --std`, its `style.css` given the site's fonts) under `std/` (the built parts are ignored by git).
+
+- `just playground-serve` on :8000 (no share Worker: Share falls back to links carrying the program);
+- `just playground-site` the site as it ships, `playground` plus the engine's brotli-11 copy (`weir_playground.wasm.br`, which `playground` removes, so an old copy never outlives its engine; about 30 s) that the Worker serves in the engine's place;
+- `just playground-dev` on :8000 under `wrangler dev` with the Worker and a local D1 database;
+- `just playground-smoke` engine = CLI (it runs the CLI under `WEIR_DEVICE=sim`; an engine trap is a `TRAP <command> <file>: <panic message>` line, and the file's next request gets a fresh instance);
+- `just playground-test` the page's state, share names and the landing page's build under node (no wasm);
+- `just playground-deploy` applies the share database's migrations, uploads `playground-site` to Cloudflare at <https://weir-lang.org> and `www.` (playground/wrangler.jsonc), then prints the engine's encoding and size as a browser gets it (`br`, about 1.9 MB, when the copy went out);
+  it ships the working tree, so deploy from a clean worktree of a commit.
+
+### Test suites and their environment variables
+
+`just quick`, `just check`, `just handoff` and `just land`'s test binaries run with `XDG_CACHE_HOME` set to the tree's `target/test-cache`, so a gate neither reads nor fills the user's cache (kept checks, runtime objects); a test that starts `weir` for the kept check gives it a cache directory of its own.
+
+| Command | What it does |
+|---|---|
+| `cargo test` | every suite, in the debug (`dev`/`test`) build, whose one-line rebuild (~185 CPU-s at ae8ecb27c) is the cheapest when a few cases run (`cargo test --test corpus -- <pat>`); its suites take about 5.7× the `gate` build's CPU, so whole suites run as `quick` and `check` run them, `--profile gate` (decision 6901). Corpus and the corpus-wide suites run case-parallel on every core affinity allows, or `WEIR_TEST_JOBS=<n>` workers (`tests/common::par_map`; `RUST_TEST_THREADS` caps only libtest's tests, not the cases inside one) |
+| `cargo test --test corpus -- <pat>` | corpus cases whose name contains pat; prints `ok`/`FAIL` per case |
+| `cargo test --test std -- <pat>` (also `--test examples`, `--test std_demand`) | case-per-worker harnesses as corpus's: one case per module or program and check (`std/buf.weir (interface)`, `std/option.weir:<line> (doc)` for a doc test, `tests/std/buf_sort.weir (footer)`, `examples/hello.weir (conform)`, `docs/tutorial.md:<line> (outputs)`; std_demand's per load, `tests/std/buf_sort.weir (headers)` or `(bodies)`) and each check over the whole by its name; `--exact <name>` runs one, `--list` lists them |
+| `WEIR_CORPUS_DIR=<dir> cargo test --test corpus` | judges the case files of another directory with this tree's binary: a batch of rewrites checked with no per-tree build |
+| `WEIR_BLESS=1 cargo test --test spec` | regenerate docs/corpus.md from the case-file headers, and docs/rule-examples.md (`weir explain`'s examples) from tests/surface/reject |
+| `WEIR_BLESS=1 cargo test --test unicode` | regenerate std/unicode.weir's tables and Unicode version line and tests/std/unicode.weir from the pinned toolchain's `char` methods (systems.md §23.7), and std/ucd.weir's and std/width.weir's with tests/std/ucd_tables.weir and tests/std/width_tables.weir from the UCD files in tests/unicode/ucd/ (its README: replacing them when the toolchain's Unicode moves); then `weir interface --bless` each module whose `pub` signatures changed |
+| `WEIR_BLESS=1 cargo test --test floats` | regenerate std/bytes.weir's float-parsing tables (powers of five, the decimal shift table) and tests/std/float_parse.weir's cases from Rust's `str::parse` and ryu's layout (docs/research/float-parse.md); `cargo test --release --test floats -- --ignored` builds the same checker natively and runs `WEIR_FLOAT_CASES` random lines (default 1,000,000) from `WEIR_FLOAT_SEED` (default 2) |
+| `WEIR_ALLOW_NO_URING=1 WEIR_ALLOW_NO_TSAN=1 cargo test --test native` | only on a host whose kernel refuses io_uring / whose clang cannot link -fsanitize=thread: those runs skip instead of failing (also `--test rt_dev`) |
+| `WEIR_ALLOW_NO_LANDLOCK=1 cargo test --test native` | only on a host whose kernel lacks Landlock ABI 2: the `confine_*` tests of a program holding files skip instead of failing |
+| `WEIR_ALLOW_NO_DWARF_TOOLS=1 cargo test --test native` | only on a host with no `llvm-dwarfdump` or no `addr2line` (binutils' or `llvm-addr2line`), each looked up beside the suite's clang (its directory, `<tool>-<N>` for a `clang-<N>`) and on `PATH`: `debug::inlined_into_main_keeps_its_lines` skips reading the built binary's line table instead of failing |
+| `WEIR_ALLOW_NO_PERF=1 cargo test --test cli` | only on a host whose kernel refuses a hardware instruction counter (`perf_event_open`: no PMU in a VM, as on GitHub's runners, whose `just quick` sets it; `kernel.perf_event_paranoid` above 2): the cost tests (`tests/cli/cost.rs`) skip instead of failing; to see the refusal on a host with a counter, run the test binary under `systemd-run --user --pipe --wait --same-dir -p SystemCallFilter=~perf_event_open -p SystemCallErrorNumber=EPERM` |
+| `cargo test --release --test generate` | 6000 seeds, each a full and an I/O-mode program; `WEIR_GEN_N=<n>` `WEIR_GEN_START=<s>`, `WEIR_GEN_SEED=<s>` for one seed, `WEIR_GEN_IO=0\|only` |
+| `cargo test --test rust_oracle` | Rust's borrow-checker and Miri tests translated (tests/rust-oracle/, docs/research/rust-oracle.md): `scripts/rust_oracle.py check` classes each file (AGREE-REJECT, ADMITS-MORE, PRECISION, HOLE, MONITOR-GAP, …) from `weir check` and the monitors against Rust's verdict, exit 1 on a class or rule set moved from `expected.tsv` (`MOVED`) or a file unparsed or headerless (`BROKEN`); `run` prints the table, `bless` rewrites it, `triage <rust> <out>` is the mechanical skip pass; `--weir`, `--jobs` (the test passes `WEIR_TEST_JOBS`) |
+
+The full mode's per-hole line counts each `HOLES` production's programs as drawn/accepted/refused-by-own-rule/refused-elsewhere/unsound (own: refused by the production's subject rules alone, one reported inside what it wrote);
+any sweep fails on a production drawn into 150 programs or more with none accepted or refused by its own rules alone (`generate: holes that exercised nothing`), which `just deep`'s 100 000-program sweep judges for every production and `just check`'s 6000 for those weighted about 370 or more.
+Generator failures are minimised (Hegel choice-sequence shrinking, then the mutation fuzzer's AST reductions, `mutator::minimise`; `WEIR_GEN_SHRINK` candidates, default 100000; `WEIR_GEN_SHRINK_SECS`, default 30, 0 disables) into `target/generate-failures/<seed>.w` (`<seed>.orig.w` as generated).
+`WEIR_GEN_HEGEL=1` lets Hegel generate `HEGEL_TEST_CASES` programs (`target/generate-failures/hegel-db` replays the last failure); `WEIR_GEN_BYTES=<file>` replays and shrinks a fuzzer input.
+`hegeltest` is pinned exactly because the sweep→Hegel hand-off writes Hegel's database format.
+
+### Fuzzing
+
+| Recipe | What it does |
+|---|---|
+| `just fuzz <target> [secs] [jobs]` | AFL campaign of one target (full, io, kernel, full-accepted, io-accepted, kernel-accepted, weir, w) on jobs cores (default all) for secs (default 0: until interrupted); findings in target/afl/<target>/out/*/crashes |
+| `just fuzz-smoke [secs]` | every AFL target for secs (default 60) side by side; fails on a crash, a target that ran nothing, or a hang that still exceeds 10 s replayed alone on the uninstrumented build (`fuzz/afl.sh replay <target> <file>…`); every hang is listed; `WEIR_ALLOW_NO_AFL=1` skips it without cargo-afl |
+| `just mutate [secs]` | mutation fuzzer ([below](#just-mutate)) |
+| `just mutate-set [n] [seed]` | `just check`'s fixed mutant set: mutants 0..n (default 130000) of seed (default 1) in release, about 7 min on 20 cores; exported `WEIR_MUT_SEED`/`WEIR_MUT_SECS` do not reach it (decision 3280). Workers are processes (`WEIR_MUT_JOBS`; by default one per core, as many as free memory holds at 1.5 GiB each); each is replaced once it holds more than 1 GiB after a mutant, so 20 workers peak at 19 GiB (decision 6640). Its last line is the run's "Fuzzer exposure" row, as `mutate`'s |
+
+#### just mutate
+
+Secs of release (default 30), 0 = debug smoke;
+`WEIR_MUT_SEED`, `WEIR_MUT_OPS=<op,…>`, `WEIR_MUT_ONLY=<seed substring,…>`, `WEIR_MUT_REPLAY=<i>`, `WEIR_MUT_KEEP=1`.
+Its last line is the run's row of docs/metrics.md's "Fuzzer exposure" table (`python3 scripts/metrics.py --fuzz-row -`, which passes the run's output through: commit, seed, mutants, accepted, findings, and the findings per accepted mutant, or with none their 95% upper bound 3/accepted);
+`--fuzz-row '<mutate: … line>' [--commit c] [--seed s]` formats a past run's line, `--fuzz-header` the table's header;
+a run with no summary line (a replay) gets no row.
+
+### The Lean model
+
+`weir kernel file.w` prints what the model reads.
+`kw --excl-inv` prints `excl:`, each reading of the machine invariant `ExclInv` and then frozen-referent's and `noalias`'s first noted hits, each `ok` or `<step>@<line>`, and `excl-gate:`, the gating readings alone (model/KW/ExclRun.lean, decision 8489).
+`just model` builds every library, proofs included, and fails on any Lean warning (`lake build --wfail`; Lake replays a cached module's warnings, so they count without a rebuild).
+`just model-diff` compares model and weir over the corpus and the surface suite (`tests/surface/{accept,reject}/*.weir`, named `surface/<dir>/<file>` in its report, decision 9885), and fails when a case of the pinned fragment `model/inside.txt` leaves it (`MODEL_DIFF_PIN=1 just model-diff` re-pins).
+It has no list of known disagreements: any one fails it, so an accept case the model rejects does not enter the corpus (decision 12886). One case is judged without building the model in this tree by `model/judge.sh`'s `judge_one` with `$weir`, `$kw` (another tree's `model/.lake/build/bin/kw`) and `$jobs` set.
+Cost at cc0f4302b on 2 threads (`MODEL_DIFF_JOBS=2`, `kw` and weir already built): corpus alone 6,808 programs, 1,462 inside, 180 s wall, 1,591 s CPU; with the surface suite 8,626 programs, 1,788 inside, 589 s wall, 6,602 s CPU (CPU above twice the wall: `weir` and `kw` children are not all held to the `taskset` cpus [INFERENCE]).
+One program needs about 15.5 GiB: `weir kernel` of tests/surface/accept/A-match-shared-default.weir peaks at 16,267,428 KiB resident, so `just model-diff` does not run under a 12 GB memory cap.
+It and `just model-matrices-diff` also fail on a program `KW.check` accepts on whose default path a gating reading of the machine invariant `ExclInv` fails (`kw --excl-inv`, model/KW/ExclRun.lean: `use-shared` and `use-excl`, the list `Reading.gates` holds), printing the program, the reading and its `<step>@<line>` (decision 8489).
+A line `excl at use: <n> accepted programs, <k> failing a gating reading (…)` and one per reading (gates or reports; the accepted and rejected programs it fails on; against the default path's first frozen-referent or `noalias` hit) summarise every reading; the eager ones and `use-rel` report only (decision 8490).
+`model/excl-gate-test.sh`, run by `just model-diff` after the comparison, plants a failing reading through `kw`'s test switch `KW_EXCL_PLANT=<reading>` (that reading fails at step 0) on one accepted case and checks the gate names it.
+`just certify <file>` (model/certify.sh) asks whether the proved checker certifies a program never stuck: it builds the release `weir` and `kw`, runs `weir kernel <file>` into `kw --certify`, and prints one line, `certified: <W₂|W₃|W₄> (<theorem>)` or `not certified: <first reason>` (`outside Kernel W: …` when `weir kernel` refuses it, `outside …: <the first conjunct of W4.inW4 it fails>`, or `in <fragment>, check₂ rejects <the first unit check₂ fails>`).
+A certified program is never stuck by `certify_sound` (model/KW/Soundness/Certify.lean) alone: `check₂` validates the certificate `KW.check`'s bounds propose, so neither `weir check` nor `KW.check` is trusted (nor is the program's verdict from them read); what is trusted is docs/research/certify.md's.
+Exit 0 certified, 1 not certified, 2 on a setup failure (no Lean, a build, a file `weir kernel` cannot read). `model/certify-test.sh`, run by `just model-diff`, pins three corpus cases' lines; with no Lean toolchain it fails unless `WEIR_ALLOW_NO_LEAN=1`.
+`just model-gen-diff [n] [start]` compares over generated programs (`WEIR_GEN_DUMP=<dir>` dumps them), `just model-frag-diff [n] [start]` over the fragment generator's (`WEIR_GEN_FRAGMENT=1`).
+
+`just model-matrices-diff [name…]` (`model/matrices-diff.sh`) judges the route matrices' programs (`scripts/matrices.py emit`, every matrix or those named, which fails on a program `weir check` cannot parse) as `model-diff` judges a corpus case: each program `weir kernel` exports is compared on verdict, (rule, line) set, run (`kw`'s run against weir's unchecked one: the first monitor `weir explore --unchecked --max-paths 1024` fires, else `weir run --unchecked`'s outcome;
+whole where both checks accept, by category elsewhere;
+not compared where weir's fires `noalias`, which the model does not have, as in `model-diff`), a stuck run of a program `kw` or check₂ accepts, and the walk.
+A program `weir kernel` alone cannot parse is counted, not compared.
+`model/matrix-disagreements.txt` pins the known disagreements, `matrix program aspect class decision` a row, its header listing the classes: one it does not list fails the run, and so does a listed one that no longer occurs or a row of class `unclassified`; `MODEL_MATRICES_PIN=1` rewrites the list from the run, keeping each surviving row's class and writing new ones `unclassified`.
+Every judged program's record goes to `target/model-matrices/records.txt` (with each program's `excl` and `excl-gate` readings); last line `model-matrices-diff: ok` or `model-matrices-diff: FAILED (… new, … stale, … unclassified, … failing a gating reading of ExclInv)`.
+`MODEL_MATRICES_JOBS` (default the cpus it may run on).
+`just deep` runs it whole: 177,312 programs, 5,833 inside, 3,476 CPU-s at d5e0d3018 (decision 8160); 4,496 CPU-s at e671e2cb0 on 8 cpus, 199 of them the readings of `ExclInv`;
+`just check` does not, since a sample under a CPU-minute holds about 100 programs inside.
+
+`just model-mutants [file] [jobs]` (`model/mutants.py`) is the mutation pass over the model's own checks: each mutant makes one `viol` of `KW/Semantics.lean` (`file=check`: one `err`/`errMsg` of `KW/Check.lean`; `both`) a no-op in a reflinked copy of `model/` under `TMPDIR`, rebuilds `kw` there (the checkers and the semantics only, not the proofs), and reruns it, checked and `--unchecked`, over every case of `model/inside.txt`.
+Those calls are its only mutation sites, so a check written without one (a filter) has no mutant; and a case a branch adds kills nothing until `MODEL_DIFF_PIN=1 just model-diff` pins it in `model/inside.txt`.
+A mutant is `killed` when some case's output moves, `unviable` when it does not build, and `survived` otherwise: a stuck state or diagnostic no fragment case observes, so the soundness theorems' meaning there rests on nothing `model-diff` compares, or one a later check reports with the same output (the pass cannot tell these apart; the case that reaches it says which).
+Each survivor gets a fragment case that reaches it, or its reason in decisions.md.
+Lake's artifact cache keeps every mutant's modules, so a rerun (`--only <line,…>`) costs seconds a mutant where the first run costs about 30.
+One line per mutant, then per-file totals; exit 1 when one survives, 2 on a setup failure (no release `weir`, a model that does not build, a case `weir kernel` refuses).
+
+### Tooling
+
+`weir check --explain`, `weir run --trace-steps/--coins/--unchecked`, `src/print.rs`; Hegel (`hegeltest`, the only dependency, dev-only, pinned exactly) drives law tests and shrinking; `fuzz/` holds the AFL targets (the generator's three modes, program text); `tests/mutate.rs` is the program-mutation fuzzer; mutants run per work package (`just deep`).
+How to use them on a finding: docs/debugging.md.
+Build with `RUSTC_WRAPPER=` when comparing builds (the `kache` wrapper has served stale artifacts); `release` is the edit-loop build, never incremental (decision 3859); measure weir's own speed with `cargo build --profile measure` (`target/measure/weir`: ThinLTO, one codegen unit, no incremental; the build a release ships), which `just metrics --compile` uses. A number taken before decision 10447 was taken with rustc's default codegen units and reads 1.6% to 6.7% higher.

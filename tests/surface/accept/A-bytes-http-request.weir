@@ -1,0 +1,42 @@
+// surface-only A-bytes-http-request ✅ an HTTP/1.1 request parsed over real bytes (decision 389 B3): the header block ends at the first CRLF CRLF, the request line gives the method and the path, and the response carries a decimal Content-Length
+//~ OUTCOME value 1
+
+// Whether `\r\n\r\n` starts at `i`; `i + 3` must be in bounds, which `header_end` guarantees.
+fn is_crlf2(b: &[u8], i: usize) -> Bool with Panic {
+    b[i] == 13u8 && b[i + 1usize] == 10u8 && b[i + 2usize] == 13u8 && b[i + 3usize] == 10u8
+}
+
+fn header_end(b: &[u8], i: usize, n: usize) -> usize with Panic {
+    if i + 4usize > n { n } else { if is_crlf2(b, i) { i } else { header_end(b, i + 1usize, n) } }
+}
+
+fn find_byte(b: &[u8], i: usize, n: usize, c: u8) -> usize with Panic {
+    if i >= n { n } else { if b[i] == c { i } else { find_byte(b, i + 1usize, n, c) } }
+}
+
+// Writes `n` in decimal at `at`, most significant digit first, and returns the position after it.
+fn put_dec(b: &mut [u8], at: usize, n: usize) -> usize with Panic {
+    let end = if n < 10usize { at } else { put_dec(b, at, n / 10usize) };
+    b.set(end, 48u8 + (n % 10usize).wrap::<u8>());
+    end + 1usize
+}
+
+fn main() -> Int with Panic {
+    let buf = [0u8; 128];
+    let n = buf.put_str(0usize, "GET /index.html HTTP/1.1\r\nHost: x\r\n\r\n");
+    let he = header_end(&buf, 0usize, n);
+    let sp1 = find_byte(&buf, 0usize, he, 32u8);
+    let sp2 = find_byte(&buf, sp1 + 1usize, he, 32u8);
+    let path = &buf[sp1 + 1usize..sp2];
+    let path_len = sp2 - sp1 - 1usize;
+    let out = [0u8; 128];
+    let at = out.put_str(0usize, "HTTP/1.1 200 OK\r\nContent-Length: ");
+    let at = put_dec(&mut out, at, path_len);
+    let at = out.put_str(at, "\r\n\r\n");
+    let end = out.put_bytes(at, path);
+    if sp1 == 3usize && path_len == 11usize && he == 33usize && buf[0] == 71u8 && out[33] == 49u8 && out[34] == 49u8 && end == 50usize {
+        1
+    } else {
+        0
+    }
+}

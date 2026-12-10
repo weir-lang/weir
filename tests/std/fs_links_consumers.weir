@@ -1,0 +1,99 @@
+// What links and listing kinds give `std::fs`'s and `std::glob`'s consumers (systems.md §27.10
+// step 4), over `std::memfs`'s `MemFs`. `Dir::write_atomic` refuses a directory, or a link to
+// one, before it writes anything (no temporary is left), keeps a link a link (the file it names
+// is replaced, through a chain of links too, and a link to a missing name makes it), and a loop
+// of links is `FilesystemLoop`. `glob_in` walks with the listing's kinds: `**` does not descend
+// through a link to a directory, so a link to an ancestor ends no walk in a loop, a pattern
+// ending in `/` matches directories only (a link to one included, followed), a wildcard lists a
+// dangling link, and a literal component still goes through a link.
+use std::buf::{Buf};
+use std::error::{ErrorKind};
+use std::fs::{Dir, Fs};
+use std::glob::{Paths, PatternError, glob_in};
+use std::memfs::{MemFs, MemTree, root};
+use std::string::{String};
+use std::test::{assert, assert_eq, assert_err, assert_ok};
+
+// The paths `pattern` yields beneath `dir`, joined by spaces; `!` before a `GlobError`'s path.
+fn walk(dir: &Dir, pattern: Str) -> String with Fs, Alloc portable, Panic {
+    let r: Result<Paths, PatternError> = glob_in(dir, pattern.as_bytes());
+    let paths = r.expect("the pattern compiles");
+    let out = String::new();
+    while let Some(p) = paths.next() {
+        if 0 < out.byte_len() { out.push_str(" ") };
+        match p {
+            Ok(p) => out.push_fmt(&p),
+            Err(e) => out.push_fmt(&f"!{e.path()}"),
+        }
+    }
+    out
+}
+
+// The whole of `path` as text.
+fn text(dir: &Dir, path: &[u8]) -> String with Fs, Alloc portable, Panic {
+    let b: Buf<u8> = dir.read_all(path).expect("reads");
+    String::from_utf8(b).expect("UTF-8")
+}
+
+fn atomic(dir: &Dir) with Fs, Alloc portable, Panic {
+    assert_ok(dir.mkdir(b"d"));
+    assert_ok(dir.symlink(b"d", b"ld"));
+    assert_eq(assert_err(dir.write_atomic(b"d", b"x")), IsADirectory);
+    assert_eq(assert_err(dir.write_atomic(b"ld", b"x")), IsADirectory);
+    let names: Buf<Buf<u8>> = assert_ok(dir.names());
+    assert_eq(names.len(), 2);
+    // Through a link, and through a chain of two: the links stay, their file is replaced.
+    assert_ok(dir.write_all(b"f", b"old"));
+    assert_ok(dir.symlink(b"f", b"l"));
+    assert_ok(dir.symlink(b"l", b"l2"));
+    assert_ok(dir.write_atomic(b"l", b"new"));
+    assert(assert_ok(dir.symlink_metadata(b"l")).is_symlink(), "l is still a link");
+    assert_eq(text(dir, b"f").as_bytes(), b"new");
+    assert_ok(dir.write_atomic(b"l2", b"newer"));
+    assert(assert_ok(dir.symlink_metadata(b"l2")).is_symlink(), "l2 is still a link");
+    assert_eq(text(dir, b"f").as_bytes(), b"newer");
+    // From a subdirectory, a target read from the link's own directory.
+    assert_ok(dir.mkdir(b"sub"));
+    assert_ok(dir.symlink(b"../f", b"sub/up"));
+    assert_ok(dir.write_atomic(b"sub/up", b"from sub"));
+    assert_eq(text(dir, b"f").as_bytes(), b"from sub");
+    // A link to a missing name makes it; a loop of links is refused.
+    assert_ok(dir.symlink(b"made", b"lm"));
+    assert_ok(dir.write_atomic(b"lm", b"made"));
+    assert_eq(text(dir, b"made").as_bytes(), b"made");
+    assert(assert_ok(dir.symlink_metadata(b"lm")).is_symlink(), "lm is still a link");
+    assert_ok(dir.symlink(b"b", b"a"));
+    assert_ok(dir.symlink(b"a", b"b"));
+    assert_eq(assert_err(dir.write_atomic(b"a", b"x")), FilesystemLoop);
+}
+
+fn globs(dir: &Dir) with Fs, Alloc portable, Panic {
+    assert_ok(dir.mkdir(b"top"));
+    assert_ok(dir.mkdir(b"top/a"));
+    assert_ok(dir.write_all(b"top/a/x.txt", b""));
+    assert_ok(dir.symlink(b"..", b"top/a/up"));
+    assert_ok(dir.write_all(b"top/b", b""));
+    assert_ok(dir.symlink(b"nothing", b"top/dl"));
+    assert_ok(dir.symlink(b"a", b"top/la"));
+    assert_eq(walk(dir, "top/**/*.txt").as_bytes(), b"top/a/x.txt");
+    // Every directory beneath `top`: the two links to directories match, followed, and are
+    // not descended (`top/a/up` is `top` again).
+    assert_eq(walk(dir, "top/**").as_bytes(), b"top/a top/a/up top/la");
+    assert_eq(walk(dir, "top/*/").as_bytes(), b"top/a top/la");
+    assert_eq(walk(dir, "top/*").as_bytes(), b"top/a top/b top/dl top/la");
+    assert_eq(walk(dir, "top/la/*.txt").as_bytes(), b"top/la/x.txt");
+}
+
+fn on_memfs() with MemTree, Alloc portable, Panic {
+    let dir = root().expect("the tree's root");
+    atomic(&dir);
+    globs(&dir);
+}
+
+fn main() -> Int with Alloc, Loopback, Panic {
+    with MemFs(slots()) { on_memfs() };
+    0
+}
+
+//> outcome: value 0
+//> trace:

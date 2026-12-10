@@ -1,0 +1,27 @@
+// Bug 3: a data race on a reference count. `Rc` is not thread-safe, and this task may run on
+// another thread.
+// Rejected by R-Spawn: a task captures only portable values.
+// Unchecked, `weir run --unchecked` takes the schedule where the task runs on the thread that
+// made the `Rc`; `weir explore --unchecked` finds the other:
+// violation[migration]: non-portable `<rc>` created on thread 0 is accessed on thread 1
+use std::task::{Pool};
+
+fn main() with Alloc, Reactor, Sys, Threads {
+    let shared = rc(1);
+    with Pool(slots(), 2, atomic(false)) {
+        spawn(move(shared) || {
+            let _x = *shared;
+        })
+    };
+}
+
+// `weir check examples/bugs/03_rc_across_threads.weir` prints:
+//> error[R-Spawn]: the child may start on another thread, and it captures non-portable
+//>                 `shared: Rc<Int> in heap`
+//>   --> examples/bugs/03_rc_across_threads.weir:12:9
+//>    |
+//> 12 |         spawn(move(shared) || {
+//>    |         ^^^^^^^^^^^^^^^^^^^^^^^
+//> 13 |             let _x = *shared;
+//> 14 |         })
+//>    |         ^^

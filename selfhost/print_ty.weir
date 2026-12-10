@@ -1,0 +1,795 @@
+// Types, capability parameters, bounds, facts and literals as Core W writes them: a port of the
+// `fmt::Display` impls of src/syntax/ast.rs and src/bound.rs (`Ty`, `FnTy`, `BoundExpr`,
+// `FactTerm`, `OriginPath`, `Ground`, …), of the parameter and bound printers of src/print.rs
+// (`cap_param_into`, `bound`, `type_param`, `param`, …), and of `encode_str`, `encode_bytes` and
+// `encode_char` of src/syntax/lex.rs. Each appends to `out`.
+use std::buf::{Buf};
+use std::bytes::{put_hex, put_uint};
+use std::string::{String};
+use ast::{Kind, Destr, RegionClass, Count, Mutability, Len, Lane, Ty, FnTy};
+use ast::{TypeParam, Param, CapParam, BoundDecl, BoundRowAtom, Inside, BoundAttr, BoundOptIn};
+use ast::{CapArg, BoundExpr, BoundTerm, BoundNames, GroundSpec, Edges, FactOp, Require};
+use ast::{FactTerm, OriginPath, SortRegion};
+
+// Appends `s`.
+pub fn put(out: &mut Buf<u8>, s: &String) with Alloc {
+    out.extend_from_bytes(s.as_bytes())
+}
+
+// `, ` before every item of a list but the first.
+pub fn comma(out: &mut Buf<u8>, i: usize) with Alloc {
+    if 0 < i { out.extend_from_str(", ") }
+}
+
+// `a, b, c`.
+pub fn names(out: &mut Buf<u8>, ns: &Buf<String>) with Alloc {
+    for i in 0..ns.len() {
+        comma(out, i);
+        put(out, ns.get_ref(i));
+    }
+}
+
+// `a.b.c`.
+fn dotted(out: &mut Buf<u8>, ns: &Buf<String>) with Alloc {
+    for i in 0..ns.len() {
+        if 0 < i { out.push(b'.') };
+        put(out, ns.get_ref(i));
+    }
+}
+
+pub fn kind_name(k: Kind) -> Str {
+    match k {
+        KTail => "tail",
+        KFallible => "fallible",
+        KRaise => "raise",
+        KTerminal => "terminal",
+        KLinear => "linear",
+        KOnce => "once",
+    }
+}
+
+pub fn destr_name(d: Destr) -> Str {
+    match d {
+        DForget => "forget",
+        DDestruct => "destruct",
+        DLinear => "linear",
+    }
+}
+
+fn region_class_name(c: RegionClass) -> Str {
+    match c {
+        OwnArena => "Arena",
+        OwnTracked => "Tracked",
+        OwnPool => "Pool",
+    }
+}
+
+// The borrow's written operator: `&` or `&mut ` (`Mutability::prefix`).
+pub fn mut_prefix(m: Mutability) -> Str {
+    match m {
+        MShared => "&",
+        MMut => "&mut ",
+    }
+}
+
+fn lane_name(l: Lane) -> Str {
+    match l {
+        LaneInt(it) => it.name(),
+        LaneFloat(ft) => ft.name(),
+    }
+}
+
+fn bound_attr_keyword(a: BoundAttr) -> Str {
+    match a {
+        BaAny => "any",
+        BaUnpinned => "unpinned",
+        BaShared => "shared",
+        BaPortable => "portable",
+        BaLocal => "local",
+        BaQuiet => "quiet",
+        BaTerminates => "terminates",
+        BaMovable => "movable",
+        BaForget => "forget",
+    }
+}
+
+fn opt_in_keyword(o: BoundOptIn) -> Str {
+    match o {
+        OptMigrates => "migrates",
+        OptCross => "cross",
+    }
+}
+
+fn fact_op_symbol(op: FactOp) -> Str {
+    match op {
+        FoLt => "<",
+        FoLe => "<=",
+        FoGt => ">",
+        FoGe => ">=",
+        FoEq => "==",
+        FoNe => "!=",
+    }
+}
+
+// The spelling of each ground atom, in `GroundAtom` order (bit `k` of `GroundSpec::atoms`).
+const GROUND_NAMES: [Str; 7] = ["heap", "block", "io", "halt", "thread", "diverge", "foreign"];
+
+// `{heap, block}`: the atoms of the set `atoms` (`impl Display for Ground`).
+fn ground(out: &mut Buf<u8>, atoms: u8) with Alloc {
+    out.push(b'{');
+    let n = 0usize;
+    for k in 0usize..7 {
+        if usize::from(atoms) >> k & 1 == 1 {
+            comma(out, n);
+            out.extend_from_str(GROUND_NAMES[k]);
+            n +%= 1;
+        }
+    }
+    out.push(b'}')
+}
+
+// ` ground [except ]{…}`, its leading separator `sep` first.
+fn ground_spec(out: &mut Buf<u8>, sep: Str, g: GroundSpec) with Alloc {
+    out.extend_from_str(sep);
+    out.extend_from_str("ground ");
+    if g.except { out.extend_from_str("except ") };
+    ground(out, g.atoms)
+}
+
+fn edges(out: &mut Buf<u8>, e: Edges) with Alloc {
+    out.extend_from_str(
+        if e.a { if e.s { "{A, S}" } else { "{A}" } } else if e.s { "{S}" } else { "{}" },
+    )
+}
+
+fn len(out: &mut Buf<u8>, n: &Len) with Alloc {
+    match n {
+        LenLit(k) => put_uint(out, *k),
+        LenConst(c) => put(out, c),
+    }
+}
+
+// `T, U`.
+pub fn tys(out: &mut Buf<u8>, ts: &Buf<Ty>) with Alloc {
+    for i in 0..ts.len() {
+        comma(out, i);
+        ty(out, ts.get_ref(i));
+    }
+}
+
+// `<T, U>`, or nothing when `ts` is empty (`type_args`).
+pub fn type_args(out: &mut Buf<u8>, ts: &Buf<Ty>) with Alloc {
+    if 0 < ts.len() {
+        out.push(b'<');
+        tys(out, ts);
+        out.push(b'>');
+    }
+}
+
+// `head[r] t`: a region-parameterised type constructor and its operand.
+fn region_ty(out: &mut Buf<u8>, head: Str, r: &String, t: &Ty) with Alloc {
+    out.extend_from_str(head);
+    out.push(b'[');
+    put(out, r);
+    out.extend_from_str("] ");
+    ty(out, t)
+}
+
+// `head[t, k]`.
+fn kinded_ty(out: &mut Buf<u8>, head: Str, t: &Ty, k: Kind) with Alloc {
+    out.extend_from_str(head);
+    out.push(b'[');
+    ty(out, t);
+    out.extend_from_str(", ");
+    out.extend_from_str(kind_name(k));
+    out.push(b']')
+}
+
+// `head[t]`.
+fn wrapped_ty(out: &mut Buf<u8>, head: Str, t: &Ty) with Alloc {
+    out.extend_from_str(head);
+    out.push(b'[');
+    ty(out, t);
+    out.push(b']')
+}
+
+// `head[n] lane`.
+fn lanes_ty(out: &mut Buf<u8>, head: Str, n: &Len, l: Lane) with Alloc {
+    out.extend_from_str(head);
+    out.push(b'[');
+    len(out, n);
+    out.extend_from_str("] ");
+    out.extend_from_str(lane_name(l))
+}
+
+// A type (`impl Display for Ty`).
+pub fn ty(out: &mut Buf<u8>, t: &Ty) with Alloc {
+    match t {
+        TyUnit => out.extend_from_str("Unit"),
+        TyInt => out.extend_from_str("Int"),
+        TyFixed(it) => out.extend_from_str(it.name()),
+        TyFloat(ft) => out.extend_from_str(ft.name()),
+        TyBool => out.extend_from_str("Bool"),
+        TyChar => out.extend_from_str("char"),
+        TyStr => out.extend_from_str("Str"),
+        TyNever => out.extend_from_str("!"),
+        TyParam(n) => put(out, n),
+        TyNamed(n, h, args) => {
+            put(out, n);
+            type_args(out, args);
+            if let Some(h) = h {
+                out.push(b'[');
+                put(out, h);
+                out.push(b']');
+            }
+        },
+        TyBoxed(r, t) => region_ty(out, "Box", r, t),
+        TyBorrow(m, t, origs) => {
+            out.extend_from_str(mut_prefix(*m));
+            if let Some(os) = origs {
+                out.push(b'{');
+                for i in 0..os.len() {
+                    comma(out, i);
+                    origin_path(out, os.get_ref(i));
+                }
+                out.extend_from_str("} ");
+            };
+            ty(out, t)
+        },
+        TyRRef(r, t) => region_ty(out, "Ref", r, t),
+        TyPtr(r, t) => region_ty(out, "Ptr", r, t),
+        TyMem(r) => {
+            out.extend_from_str("Mem[");
+            put(out, r);
+            out.push(b']');
+        },
+        TySlice(r, t) => region_ty(out, "Slice", r, t),
+        TyGen(r, t) => region_ty(out, "Gen", r, t),
+        TyRc(c, r, t) => region_ty(
+            out,
+            match c {
+                CountPlain => "Rc",
+                CountAtomic => "Arc",
+            },
+            r,
+            t,
+        ),
+        TyCont(t, k) => kinded_ty(out, "Cont", t, *k),
+        TyQueue(t, k) => kinded_ty(out, "Queue", t, *k),
+        TyNewQueue => out.extend_from_str("Queue[?, ?]"),
+        TyWaker => out.extend_from_str("Waker"),
+        TyFd => out.extend_from_str("Fd"),
+        TyAtomic(t) => wrapped_ty(out, "Atomic", t),
+        TyBytes(n) => {
+            out.extend_from_str("Bytes");
+            if let Some(n) = n {
+                out.push(b'[');
+                len(out, n);
+                out.push(b']');
+            }
+        },
+        TySimd(n, l) => lanes_ty(out, "Simd", n, *l),
+        TyMask(n, l) => lanes_ty(out, "Mask", n, *l),
+        TyArray(n, t) => {
+            out.extend_from_str("Array[");
+            len(out, n);
+            out.extend_from_str("] ");
+            ty(out, t)
+        },
+        TyMutex(t) => wrapped_ty(out, "Mutex", t),
+        TySlots(t, k) => kinded_ty(out, "Slots", t, *k),
+        TyNewSlots => out.extend_from_str("Slots[?, ?]"),
+        TyOwner(c, r, ts) => owner(out, *c, r, ts),
+        TyFn(ft) => fn_ty(out, ft),
+        TyDyn(r, m, holds, ft) => {
+            out.extend_from_str("Box[");
+            put(out, r);
+            out.extend_from_str(match m {
+                MShared => "] dyn ",
+                MMut => "] dyn mut ",
+            });
+            if *holds { out.extend_from_str("& ") };
+            fn_ty(out, ft)
+        },
+    }
+}
+
+// `Arena[r]`, `Pool`, `Tracked[r; T]`, …: an owner type.
+fn owner(out: &mut Buf<u8>, c: RegionClass, r: &Option<String>, ts: &Buf<Ty>) with Alloc {
+    out.extend_from_str(region_class_name(c));
+    let Some(r) = r else {
+        if 0 < ts.len() {
+            out.push(b'[');
+            tys(out, ts);
+            out.push(b']');
+        };
+        return
+    };
+    out.push(b'[');
+    put(out, r);
+    if let OwnArena = c {
+        out.push(b']');
+        return
+    };
+    out.push(b';');
+    if 0 < ts.len() {
+        out.push(b' ');
+        tys(out, ts);
+    };
+    out.push(b']')
+}
+
+// Whether the `fn` type `t`'s text ends in (`ends_in_fn`) would take what a `fn` type writes after
+// its result: a `within` (`limit`) while it writes neither a limit nor `portable`, else
+// `portable` (`port`) while it writes no `portable` (`Ty::trailing_fn`, `impl Display for FnTy`).
+fn takes_after(t: &Ty, limit: Bool, port: Bool) -> Bool {
+    match t {
+        TyBoxed(_, u) => takes_after(u, limit, port),
+        TyBorrow(_, u, _) => takes_after(u, limit, port),
+        TyRRef(_, u) => takes_after(u, limit, port),
+        TyPtr(_, u) => takes_after(u, limit, port),
+        TySlice(_, u) => takes_after(u, limit, port),
+        TyGen(_, u) => takes_after(u, limit, port),
+        TyRc(_, _, u) => takes_after(u, limit, port),
+        TyArray(_, u) => takes_after(u, limit, port),
+        TyDyn(_, _, _, f) => takes_after(&f.ret, limit, port),
+        TyFn(g) => if limit { g.limit.is_none() && !g.portable } else { port && !g.portable },
+        _ => false,
+    }
+}
+
+// A function type (`impl Display for FnTy`); its result in parentheses where the `fn` type it
+// ends in would take this one's limit or `portable` (`takes_after`).
+pub fn fn_ty(out: &mut Buf<u8>, f: &FnTy) with Alloc {
+    if 0 < f.rparams.len() {
+        out.extend_from_str("for<");
+        for i in 0..f.rparams.len() {
+            comma(out, i);
+            put(out, f.rparams.get_ref(i));
+            out.extend_from_str(": region");
+        }
+        out.extend_from_str("> ");
+    };
+    out.extend_from_str("fn");
+    cap_params(out, &f.caps);
+    out.push(b'(');
+    tys(out, &f.params);
+    out.extend_from_str(") -> ");
+    let parens = takes_after(&f.ret, f.limit.is_some(), f.portable);
+    if parens { out.push(b'(') };
+    ty(out, &f.ret);
+    if parens { out.push(b')') };
+    if let Some(e) = &f.limit {
+        out.extend_from_str(" within ");
+        bound_expr(out, e);
+    };
+    if f.portable { out.extend_from_str(" portable") }
+}
+
+// `realtime + names except {Log} edges {A}` (`impl Display for BoundExpr`).
+pub fn bound_expr(out: &mut Buf<u8>, b: &BoundExpr) with Alloc {
+    for i in 0..b.terms.len() {
+        if 0 < i { out.extend_from_str(" + ") };
+        bound_term(out, b.terms.get_ref(i));
+    }
+}
+
+fn bound_term(out: &mut Buf<u8>, t: &BoundTerm) with Alloc {
+    let BtParts(ns, g, e) = t else {
+        if let BtNamed(n) = t { put(out, n) };
+        return
+    };
+    let sep = "";
+    if let Some(ns) = ns {
+        match ns {
+            NamesAny => out.extend_from_str("names any"),
+            NamesOnly(es) => {
+                out.extend_from_str("names only {");
+                names(out, es);
+                out.push(b'}');
+            },
+            NamesExcept(es) => {
+                out.extend_from_str("names except {");
+                names(out, es);
+                out.push(b'}');
+            },
+        };
+        sep = " ";
+    };
+    if let Some(g) = g {
+        ground_spec(out, sep, *g);
+        sep = " ";
+    };
+    if let Some(e) = e {
+        out.extend_from_str(sep);
+        out.extend_from_str("edges ");
+        edges(out, *e);
+    }
+}
+
+// An atom of a bound's `row { … }` (`impl Display for BoundRowAtom`).
+fn row_atom(out: &mut Buf<u8>, a: &BoundRowAtom) with Alloc {
+    match a {
+        RowName(n) => put(out, n),
+        RowRest(except, g) => {
+            match except {
+                None => out.extend_from_str("names any"),
+                Some(es) => {
+                    out.extend_from_str("names except {");
+                    names(out, es);
+                    out.push(b'}');
+                },
+            };
+            if let Some(g) = g { ground_spec(out, " ", *g) }
+        },
+    }
+}
+
+pub fn cap_arg(out: &mut Buf<u8>, c: &CapArg) with Alloc {
+    match c {
+        CapName(n) => put(out, n),
+        CapRegion(r, rc) => {
+            put(out, r);
+            out.extend_from_str(match rc {
+                RcAlloc => ".alloc",
+                RcFree => ".free",
+            });
+        },
+    }
+}
+
+// `[c, …]`; nothing when empty unless `always` (where `[]` and no list differ).
+pub fn cap_args(out: &mut Buf<u8>, cs: &Buf<CapArg>, always: Bool) with Alloc {
+    if always || 0 < cs.len() {
+        out.push(b'[');
+        for i in 0..cs.len() {
+            comma(out, i);
+            cap_arg(out, cs.get_ref(i));
+        }
+        out.push(b']');
+    }
+}
+
+// `c: E<…>[r] {op: k} attrs row {…}`, a capability parameter as written (`cap_param_into`).
+pub fn cap_param(out: &mut Buf<u8>, c: &CapParam) with Alloc {
+    if c.reserve { out.extend_from_str("reserve ") };
+    put(out, &c.name);
+    out.extend_from_str(": ");
+    put(out, &c.effect);
+    type_args(out, &c.effect_args);
+    if let Some(r) = &c.region {
+        out.push(b'[');
+        put(out, r);
+        out.push(b']');
+    };
+    bound(out, &c.bound)
+}
+
+// `[c: E, …]`, or nothing when `cs` is empty.
+pub fn cap_params(out: &mut Buf<u8>, cs: &Buf<CapParam>) with Alloc {
+    if 0 < cs.len() {
+        out.push(b'[');
+        for i in 0..cs.len() {
+            comma(out, i);
+            cap_param(out, cs.get_ref(i));
+        }
+        out.push(b']');
+    }
+}
+
+// Whether nothing of `b` is written (`BoundDecl::is_empty`).
+fn bound_is_empty(b: &BoundDecl) -> Bool {
+    let unlisted = b.kinds.len() == 0 && b.attrs.len() == 0 && b.opt_in.len() == 0;
+    unlisted && b.row.is_none() && b.inside.len() == 0
+}
+
+// ` {op: k} attrs row {…} inside(…)`, a declared bound with its leading space; nothing when
+// nothing is written.
+pub fn bound(out: &mut Buf<u8>, b: &BoundDecl) with Alloc {
+    if bound_is_empty(b) { return };
+    out.push(b' ');
+    let sep = "";
+    if 0 < b.kinds.len() {
+        out.push(b'{');
+        for i in 0..b.kinds.len() {
+            comma(out, i);
+            let k = b.kinds.get_ref(i);
+            put(out, &k.op);
+            out.extend_from_str(": ");
+            out.extend_from_str(kind_name(k.kind));
+        }
+        out.push(b'}');
+        sep = " ";
+    };
+    for i in 0..b.attrs.len() {
+        out.extend_from_str(sep);
+        out.extend_from_str(bound_attr_keyword(b.attrs.get(i)));
+        sep = " ";
+    };
+    for i in 0..b.opt_in.len() {
+        out.extend_from_str(sep);
+        out.extend_from_str(opt_in_keyword(b.opt_in.get(i)));
+        sep = " ";
+    };
+    if let Some(row) = &b.row {
+        out.extend_from_str(sep);
+        out.extend_from_str("row {");
+        for i in 0..row.len() {
+            comma(out, i);
+            row_atom(out, row.get_ref(i));
+        }
+        out.push(b'}');
+        sep = " ";
+    };
+    if 0 < b.inside.len() {
+        out.extend_from_str(sep);
+        out.extend_from_str("inside(");
+        for i in 0..b.inside.len() {
+            comma(out, i);
+            match b.inside.get_ref(i) {
+                InsideName(n) => put(out, n),
+                InsideCaptures => out.extend_from_str("captures"),
+            }
+        }
+        out.push(b')');
+    }
+}
+
+// `<T: bounds, …>`, or nothing when `tps` is empty.
+pub fn type_params(out: &mut Buf<u8>, tps: &Buf<TypeParam>) with Alloc {
+    if 0 < tps.len() {
+        out.push(b'<');
+        for i in 0..tps.len() {
+            comma(out, i);
+            type_param(out, tps.get_ref(i));
+        }
+        out.push(b'>');
+    }
+}
+
+// ` ` before every bound word but the first.
+fn space(out: &mut Buf<u8>, first: &mut Bool) with Alloc {
+    if !*first { out.push(b' ') };
+    *first = false;
+}
+
+fn type_param(out: &mut Buf<u8>, tp: &TypeParam) with Alloc {
+    put(out, &tp.name);
+    let b = &tp.bound;
+    if let SortRegion = b.sort {
+        out.extend_from_str(": region");
+        return
+    };
+    let flags = b.copy || b.portable || b.fix || b.owned || b.destr.is_some();
+    let lists = b.drops.is_some() || b.reflect.is_some() || 0 < b.canon.len();
+    if flags || lists {
+        out.extend_from_str(": ");
+        let first = true;
+        if let Some(d) = b.destr {
+            space(out, &mut first);
+            out.extend_from_str(destr_name(d));
+        };
+        if b.copy {
+            space(out, &mut first);
+            out.extend_from_str("copy");
+        };
+        if b.portable {
+            space(out, &mut first);
+            out.extend_from_str("portable");
+        };
+        if b.fix {
+            space(out, &mut first);
+            out.extend_from_str("fix");
+        };
+        if b.owned {
+            space(out, &mut first);
+            out.extend_from_str("owned");
+        };
+        if let Some(ds) = &b.drops {
+            space(out, &mut first);
+            out.extend_from_str("drops {");
+            names(out, ds);
+            out.push(b'}');
+        };
+        if let Some(r) = &b.reflect {
+            space(out, &mut first);
+            out.extend_from_str("reflect");
+            if r.structs_only { out.extend_from_str(" struct") };
+            if 0 < r.traits.len() {
+                out.push(b'(');
+                names(out, &r.traits);
+                out.push(b')');
+            };
+        };
+        if 0 < b.canon.len() {
+            space(out, &mut first);
+            out.extend_from_str("canon(");
+            for i in 0..b.canon.len() {
+                comma(out, i);
+                let c = b.canon.get_ref(i);
+                put(out, &c.effect);
+                type_args(out, &c.args);
+            }
+            out.push(b')');
+        };
+    };
+    if let Some(d) = &tp.default {
+        out.extend_from_str(" = ");
+        ty(out, d);
+    }
+}
+
+// A parameter's type as written: `&out T` included (`param_ty`).
+fn param_ty(out: &mut Buf<u8>, p: &Param) with Alloc {
+    if let TyBorrow(MMut, t, None) = &p.ty {
+        if p.out {
+            out.extend_from_str("&out ");
+            return ty(out, t)
+        };
+    };
+    ty(out, &p.ty)
+}
+
+// `mut x: held keep T`.
+pub fn param(out: &mut Buf<u8>, p: &Param) with Alloc {
+    if p.mutable { out.extend_from_str("mut ") };
+    put(out, &p.name);
+    out.extend_from_str(": ");
+    if p.held { out.extend_from_str("held ") };
+    if p.keep { out.extend_from_str("keep ") };
+    param_ty(out, p)
+}
+
+// `x: T, …` without delimiters.
+pub fn param_list(out: &mut Buf<u8>, ps: &Buf<Param>) with Alloc {
+    for i in 0..ps.len() {
+        comma(out, i);
+        param(out, ps.get_ref(i));
+    }
+}
+
+// `(x: T, …)`.
+pub fn params(out: &mut Buf<u8>, ps: &Buf<Param>) with Alloc {
+    out.push(b'(');
+    param_list(out, ps);
+    out.push(b')')
+}
+
+// `path + offset`, a `const` with its offset, or an integer alone (`impl Display for FactTerm`).
+// The offset is a sign and a magnitude; a zero is unsigned.
+fn fact_term(out: &mut Buf<u8>, t: &FactTerm) with Alloc {
+    match &t.konst {
+        Some(name) => put(out, name),
+        None => {
+            if t.path.len() == 0 {
+                if t.negative && t.offset != 0 { out.push(b'-') };
+                return put_uint(out, t.offset)
+            };
+            dotted(out, &t.path)
+        },
+    };
+    if t.offset == 0 { return };
+    out.extend_from_str(if t.negative { " - " } else { " + " });
+    put_uint(out, t.offset)
+}
+
+// Whether `hi`'s offset is `lo`'s plus one, over sign and magnitude.
+fn next_offset(lo: &FactTerm, hi: &FactTerm) -> Bool {
+    let lo_neg = lo.negative && lo.offset != 0;
+    let hi_neg = hi.negative && hi.offset != 0;
+    if !lo_neg {
+        // lo ≥ 0, so hi = lo + 1 > 0.
+        return !hi_neg && lo.offset.checked_add(1) == Some(hi.offset)
+    };
+    // lo = -m with m > 0, so hi = -(m - 1).
+    if lo.offset == 1 {
+        hi.offset == 0
+    } else {
+        hi_neg && hi.offset.checked_add(1) == Some(lo.offset)
+    }
+}
+
+// Whether two field paths are equal.
+fn same_path(a: &Buf<String>, b: &Buf<String>) -> Bool {
+    if a.len() != b.len() { return false };
+    for i in 0..a.len() {
+        if i < b.len() && a.get_ref(i).as_bytes() != b.get_ref(i).as_bytes() { return false }
+    };
+    true
+}
+
+// `v.f`, `v[i]` or `v[lo..hi]` (`impl Display for OriginPath`).
+fn origin_path(out: &mut Buf<u8>, o: &OriginPath) with Alloc {
+    dotted(out, &o.path);
+    let Some(r) = &o.range else { return };
+    out.push(b'[');
+    fact_term(out, &r.lo);
+    if !(same_path(&r.hi.path, &r.lo.path) && next_offset(&r.lo, &r.hi)) {
+        out.extend_from_str("..");
+        fact_term(out, &r.hi);
+    };
+    out.push(b']')
+}
+
+// `lhs op rhs`, an entry fact or an invariant (`require`).
+pub fn require(out: &mut Buf<u8>, r: &Require) with Alloc {
+    fact_term(out, &r.lhs);
+    out.push(b' ');
+    out.extend_from_str(fact_op_symbol(r.op));
+    out.push(b' ');
+    fact_term(out, &r.rhs)
+}
+
+// `\xHH`.
+fn hex_escape(out: &mut Buf<u8>, c: u8) with Alloc {
+    out.extend_from_str("\\x");
+    put_hex(out, u64::from(c), 2)
+}
+
+// The escape of `\n \r \t \0 \\` for `c`, if it has one.
+fn common_escape(c: u8) -> Option<Str> {
+    match c {
+        b'\n' => Some("\\n"),
+        b'\r' => Some("\\r"),
+        b'\t' => Some("\\t"),
+        0 => Some("\\0"),
+        b'\\' => Some("\\\\"),
+        _ => None,
+    }
+}
+
+// The literal body of the UTF-8 text `s` (between its quotes) that the lexer reads back as `s`
+// (`encode_str`): a control character is escaped, any other character is itself.
+pub fn encode_str(out: &mut Buf<u8>, s: &[u8]) with Alloc {
+    for i in 0..s.len() {
+        let c = s[i];
+        if let Some(e) = common_escape(c) {
+            out.extend_from_str(e)
+        } else if c == b'"' {
+            out.extend_from_str("\\\"")
+        } else if c < 0x20 || c == 0x7f {
+            hex_escape(out, c)
+        } else {
+            out.push(c)
+        }
+    }
+}
+
+// The literal body of `b` (between the quotes of `b"…"`) that the lexer reads back as `b`
+// (`encode_bytes`): printable ASCII is itself, any other byte an escape.
+pub fn encode_bytes(out: &mut Buf<u8>, b: &[u8]) with Alloc {
+    for i in 0..b.len() {
+        let c = b[i];
+        if let Some(e) = common_escape(c) {
+            out.extend_from_str(e)
+        } else if c == b'"' {
+            out.extend_from_str("\\\"")
+        } else if b' ' <= c && c <= b'~' {
+            out.push(c)
+        } else {
+            hex_escape(out, c)
+        }
+    }
+}
+
+// The body of a character literal (between its quotes) that the lexer reads back as `c`
+// (`encode_char`).
+pub fn encode_char(out: &mut Buf<u8>, c: char) with Alloc {
+    let v = u32::from(c);
+    if v < 0x80 {
+        let b = v.wrap::<u8>();
+        if let Some(e) = common_escape(b) {
+            out.extend_from_str(e)
+        } else if b == b'\'' {
+            out.extend_from_str("\\'")
+        } else if b < 0x20 || b == 0x7f {
+            hex_escape(out, b)
+        } else {
+            out.push(b)
+        };
+        return
+    };
+    let enc = [0u8; 4];
+    let n = c.encode_utf8(&mut enc[..]);
+    out.extend_from_bytes(&enc[..n])
+}

@@ -1,0 +1,16 @@
+// surface-only A-lock-payload-holds-handle ✅ trace leaf: a local mutex whose payload holds a tracked `Ref[t] Mutex<Node>` handle is handed, under `with_lock`, a borrow of a peer in `t`, through `&m` and through `mx = &m` (decision 12634)
+// The payload lies where the `&Mutex` points, in the local `m`, not past the handle it holds: only a lock taken through a handle stores into the region (R-RegionRef clause 3). `m` is destroyed before `t`.
+//~ TRACE leaf
+struct Leaf: destruct { d: u8 } drop { event("leaf") }
+struct Node: destruct { peer: Option<&Leaf> } drop { if let Some(l) = self.peer { if l.d == 1u8 { event("one") } else { event("other") } } }
+fn main() with Alloc, Lock {
+    let t = tracked_arena();
+    let o = alloc_ref(t, mutex(Node { peer: None }));
+    let b = alloc_ref(t, Leaf { d: 1u8 });
+    let m = mutex((o, None));
+    m.with_lock(|p| { p.1 = Some(&*b); });
+    let mx = &m;
+    mx.with_lock(|p| { p.1 = Some(&*b); });
+    destroy m;
+    destroy t
+}

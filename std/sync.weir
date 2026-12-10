@@ -1,0 +1,804 @@
+// `Channel`'s core is `unsafe` code, so this module is listed in std's manifest (`unsafe sync`);
+// the review is systems.md §3.8's.
+//! Waiting between tasks, over the executor's keys (`std::task::Tasks`'s `waker`, `park` and
+//! `wake`): a task that waits is parked in its executor's table, never polling, and the task that
+//! wakes it readies it there. Both work under every executor (`std::task::Pool`, `std::net`'s
+//! `Evented` and `Blocking`, `std::sim`'s worlds). Under `weir explore` of a searched world every
+//! park is a scheduling point, and so is the start of every wait (`Tasks.preempt()`), where a
+//! wake-up from another thread can land between a check and the wait that depends on it. A wait
+//! with a deadline, [`Notify::notified_timeout`] and [`Channel::recv_timeout`], parks with
+//! `Tasks::park_timeout`, so the deadline cuts the wait short, and a notification or a value
+//! that races it is taken or left for the next waiter, never lost.
+use task::{Tasks};
+use time::{Clock, Duration};
+use deque::{Deque};
+use result::{};
+use cmp::{Eq, DeriveEq};
+use debug::{Debug, DeriveDebug};
+
+// The tasks parked on a `Notify`, oldest first, each under the ticket its cleanup finds it by,
+// and whether a notification is kept for the next task to wait.
+struct Waiters {
+    permit: Bool,
+    next: usize,
+    queue: Deque<(usize, Waker)>,
+}
+
+/// A wake-up one task sends another, as tokio's `Notify`: `notified()` waits for a notification,
+/// `notify_one()` wakes the oldest waiting task or, with none waiting, keeps one notification for
+/// the next `notified()`, which then returns at once, so a notification that comes before the
+/// wait is not lost (at most one is kept); `notify_all()` wakes every task waiting now and keeps
+/// none. A task cancelled while it waits takes no notification with it: its cleanup leaves the
+/// queue, or, woken already, passes a notification on as `notify_one()` does, so a task that a
+/// `notify_all()` woke and that is then cancelled may wake the next waiter, or leave one kept.
+pub struct Notify {
+    state: Mutex<Waiters>,
+}
+
+impl Notify {
+    /// A `Notify` with no task waiting and none kept; it allocates its empty wait queue.
+    pub fn new() -> Notify with Alloc {
+        Notify { state: mutex(Waiters { permit: false, next: 0, queue: Deque::new() }) }
+    }
+
+    /// Waits for a notification: the kept one if there is one, else the next `notify_one()` or
+    /// `notify_all()`. Parks the task (`Tasks`); `Lock` guards the queue, `Alloc` grows it. It
+    /// begins with `Tasks.preempt()`, the point where another thread's `notify_all()` could land
+    /// between the caller's check and its wait, so a searched world tries that (systems.md
+    /// §21.17). A stopped executor cancels the task at its wait, and the notification stays with
+    /// the `Notify`: the task's cleanup leaves the queue or passes on what woke it.
+    pub fn notified(&self) with Tasks, Lock portable, Alloc portable {
+        preempt();
+        if self.take_permit() { return };
+        // The key is made outside the lock, which no operation of the executor may meet.
+        let w = waker();
+        let ticket = self.state.with_lock(|s| {
+            if s.permit {
+                s.permit = false;
+                None
+            } else {
+                let t = s.next;
+                s.next +%= 1;
+                s.queue.push_back((t, w));
+                Some(t)
+            }
+        });
+        match ticket {
+            // A notification kept since the first look, taken: the key is woken and parked at
+            // once, which gives it back to the executor; cancelled there, the task passes it on.
+            None => {
+                wake(w);
+                park(w) on_abort { self.notify_one() }
+            },
+            Some(t) => park(w) on_abort { self.abandon(t) },
+        }
+    }
+
+    /// Waits for a notification as [`Notify::notified`] does, for at most `d`: `true` when one
+    /// came (the kept one, or a `notify_one()` or `notify_all()` while it waited), `false` when
+    /// `d` passed first, and then the task has left the queue, so no later notification is
+    /// spent on it [new; tokio writes `timeout(d, notify.notified())`]. Whether one that races
+    /// the deadline counts is the queue's to say, under its lock: a notifier that took this
+    /// task's place answers `true` here, else the notification goes to the next waiter or is
+    /// kept, never lost. A stopped executor cancels the task at its wait, the notification
+    /// staying with the `Notify`, as for `notified`. Under `std::sim`'s worlds, whose timed park
+    /// lets no time pass, a task still queued leaves the queue and sleeps out the rest of `d`, so
+    /// the world's time passes and its other tasks run, then takes a notification kept meanwhile.
+    pub fn notified_timeout(&self, d: Duration) -> Bool with Tasks, Lock portable, Alloc portable {
+        preempt();
+        if self.take_permit() { return true };
+        let end = Clock.now() +| d.as_nanos();
+        // The key is made outside the lock, which no operation of the executor may meet.
+        let w = waker();
+        let ticket = self.state.with_lock(|s| {
+            if s.permit {
+                s.permit = false;
+                None
+            } else {
+                let t = s.next;
+                s.next +%= 1;
+                s.queue.push_back((t, w));
+                Some(t)
+            }
+        });
+        let Some(t) = ticket else {
+            wake(w);
+            park(w) on_abort { self.notify_one() };
+            return true
+        };
+        let _woken = park_timeout(w, d) on_abort { self.abandon(t) };
+        // Gone from the queue, a notifier took its place, and its wake is this task's, whatever
+        // the park answered. Still queued, no notification came: the task leaves.
+        if !self.leave(t) { return true };
+        let left = end -| Clock.now();
+        if left <= 0 { return false };
+        // The park answered before `d` passed, as a world's does.
+        Clock.sleep(left);
+        self.take_permit()
+    }
+
+    // The cleanup of a task cancelled while it waits under ticket `t`: still queued, it leaves
+    // the queue; else a notification woke it, which it passes on.
+    fn abandon(&self, t: usize) with Tasks, Lock portable {
+        if !self.leave(t) { self.notify_one() }
+    }
+
+    // Leaves the queue under ticket `t`: whether it was still there.
+    fn leave(&self, t: usize) -> Bool with Lock portable {
+        self.state.with_lock(|s| {
+            let found = false;
+            for i in 0..s.queue.len() {
+                if let Some(e) = s.queue.get(i) {
+                    if e.0 == t {
+                        let _ = s.queue.remove(i);
+                        found = true;
+                        break
+                    }
+                }
+            };
+            found
+        })
+    }
+
+    // Takes the kept notification, if there is one.
+    fn take_permit(&self) -> Bool with Lock {
+        self.state.with_lock(|s| {
+            let p = s.permit;
+            s.permit = false;
+            p
+        })
+    }
+
+    // Queues `w` for the next `notify_one()` or `notify_all()` to wake, after any task waiting
+    // now: `Watch::changed` queues its key before it looks at the version.
+    fn enqueue(&self, w: Waker) with Lock portable, Alloc portable {
+        self.state.with_lock(|s| {
+            let t = s.next;
+            s.next +%= 1;
+            s.queue.push_back((t, w))
+        })
+    }
+
+    /// Wakes the oldest waiting task, or keeps the notification for the next `notified()`.
+    /// Never waits.
+    pub fn notify_one(&self) with Tasks, Lock portable {
+        let next = self.state.with_lock(|s| {
+            match s.queue.pop_front() {
+                Some((_, w)) => Some(w),
+                None => {
+                    s.permit = true;
+                    None
+                },
+            }
+        });
+        if let Some(w) = next { wake(w) }
+    }
+
+    /// Wakes every task waiting now; keeps no notification. Never waits.
+    pub fn notify_all(&self) with Tasks, Lock portable {
+        let n = self.state.with_lock(|s| s.queue.len());
+        for _i in 0..n {
+            let Some((_, w)) = self.state.with_lock(|s| s.queue.pop_front()) else { break };
+            wake(w)
+        }
+    }
+}
+
+// A `Watch`'s value and its version, under one lock: a reader takes the two as one view.
+struct Current<T> {
+    value: T,
+    version: usize,
+}
+
+/// A value tasks watch for changes, as tokio's `watch` channel: [`Watch::send`] stores a new
+/// value and wakes every task waiting in [`Watch::changed`], and [`Watch::get`] answers the value
+/// now. Each value sent has a version, one past the one before (the first value's is 0). A
+/// watcher keeps the version it last saw in a `usize` of its own, `seen`, and `changed(&mut
+/// seen)` waits until the version differs from it, so a `send` that lands between the watcher's
+/// look and its wait is not lost: the wait queues the task's key before it looks at the version.
+/// A check followed by `Notify::notified()` misses a `notify_all()` in between, which keeps no
+/// notification. A watcher sees the latest value, not every one: two sends before it looks are
+/// one change to it. `send` wakes only the tasks waiting when it is called, so a watcher that
+/// was woken and waits again waits for the next `send`.
+pub struct Watch<T> {
+    current: Mutex<Current<T>>,
+    waiters: Notify,
+}
+
+impl<T: copy + owned + portable> Watch<T> {
+    /// A watch holding `v` at version 0; it allocates its empty wait queue.
+    pub fn new(v: T) -> Watch<T> with Alloc {
+        Watch { current: mutex(Current { value: v, version: 0usize }), waiters: Notify::new() }
+    }
+
+    /// The value now.
+    pub fn get(&self) -> T with Lock {
+        self.current.with_lock(|c| c.value)
+    }
+
+    /// The value now, with its version stored in `seen`: what a watcher reads before it waits in
+    /// [`Watch::changed`].
+    pub fn read(&self, seen: &mut usize) -> T with Lock {
+        self.current.with_lock(|c| {
+            *seen = c.version;
+            c.value
+        })
+    }
+
+    // The version now.
+    fn version(&self) -> usize with Lock {
+        self.current.with_lock(|c| c.version)
+    }
+
+    /// Stores `v` as the next version and wakes every task waiting in [`Watch::changed`]. Never
+    /// waits.
+    pub fn send(&self, v: T) with Tasks, Lock portable {
+        self.current.with_lock(|c| {
+            c.value = v;
+            c.version +%= 1
+        });
+        self.waiters.notify_all()
+    }
+
+    /// Changes the value in place with `f` under the watch's lock: when `f` answers `true` the
+    /// result is the next version and every task waiting in [`Watch::changed`] is woken, as
+    /// `send` does, and when it answers `false` nothing changes and none is woken (tokio's
+    /// `send_if_modified`). One call is one step, so `|x| if *x < n { *x = n; true } else {
+    /// false }` keeps a maximum however many tasks call it at once. Answers what `f` answered.
+    pub fn send_if_modified(&self, f: fn(&mut T) -> Bool within edges {A}) -> Bool with
+        Tasks,
+        Lock portable,
+    {
+        let changed = self.current.with_lock(|c| {
+            let x = c.value;
+            let moved = f(&mut x);
+            if moved {
+                c.value = x;
+                c.version +%= 1
+            };
+            moved
+        });
+        if changed { self.waiters.notify_all() };
+        changed
+    }
+
+    /// Waits until the version differs from `seen`, then stores the version now in `seen`;
+    /// returns at once when it already differs. Parks the task (`Tasks`); `Lock` guards the
+    /// value and the wait queue, `Alloc` grows the queue.
+    pub fn changed(&self, seen: &mut usize) with Tasks, Lock portable, Alloc portable {
+        loop {
+            let now = self.version();
+            if now != *seen {
+                *seen = now;
+                return
+            };
+            // The key is made outside the lock, which no operation of the executor may meet.
+            let w = waker();
+            self.waiters.enqueue(w);
+            // Queued before the second look: a `send` this look misses stores its version after
+            // it, so its `notify_all()` finds the key queued and wakes it. One the look sees woke
+            // the key already or leaves it queued, a stale key the next `send` wakes in vain;
+            // woken here, `park` gives it back to the executor at once.
+            if self.version() != *seen { wake(w) };
+            park(w)
+        }
+    }
+}
+
+// What a sender's claim on the next position finds.
+enum Claim {
+    // Position `p` is the claimant's to write.
+    Claimed(usize),
+    Full,
+    Closed,
+}
+
+// What one attempt to receive finds.
+enum Pop<T> {
+    Got(T),
+    Empty,
+    // Closed, and every value sent has been received.
+    Ended,
+}
+
+// The sequence word of position `p`'s slot while it is free for `p`'s sender, `2p`; `2p + 1`
+// once that sender has written it.
+fn free_word(p: usize) -> usize {
+    p +% p
+}
+
+// `p % n`, 0 for an `n` of 0 (which no ring has).
+fn slot(p: usize, n: usize) -> usize {
+    if n > 0 { p % n } else { 0usize }
+}
+
+// A channel's values: a ring of `cap` slots after D. Vyukov's bounded MPMC queue, a lock-free core
+// [from Vyukov's bounded MPMC queue, as in crossbeam's `ArrayQueue`]. Position `p` uses slot
+// `p % cap`, whose sequence word is `p` while the slot is free for the sender of `p`, `p + 1` once
+// that sender has written it, and `p + cap` once the receiver of `p` has moved it out, which frees
+// it for the sender of `p + cap`. `head` is the next position to receive; `tail` is twice the next
+// position to send, plus 1 once the channel is closed, so one `compare_exchange` both claims a
+// position and checks for the close. A sender claims `p` by moving `tail` from `2p` to `2p + 2`
+// when slot `p % cap`'s word is `p`, writes the slot and publishes it with a `Release` store of
+// `p + 1`; a receiver claims `p` by moving `head` from `p` to `p + 1` when the word, loaded
+// `Acquire`, is `p + 1`, moves the value out and frees the slot with a `Release` store of
+// `p + cap`. The fields hold that invariant, so only `unsafe` code writes them (R-UnsafeScope
+// clause 6). `fill` stores `v` through `&`, and the caller must learn that the ring then holds
+// what `v` borrows (R-UnsafeScope clause 4): `stores`, as `std::cell::OnceCell`'s, holds the
+// ring's address in a `Mutex` payload, the storage behind `&` a callee may store into (R-Store
+// clause 4). Nothing locks it.
+struct Ring<T>: destruct unsafe portable(T) {
+    data: Ptr<T>,
+    seq: Ptr<Atomic<usize>>,
+    cap: usize,
+    head: Atomic<usize>,
+    tail: Atomic<usize>,
+    stores: Mutex<Ptr<T>>,
+} drop with Free in home {
+    // `&own self`: no task sends or receives, so every position claimed is written (a sender
+    // writes its slot with no suspension after its claim), and the values left are those of
+    // positions `head` up to `tail / 2`.
+    unsafe {
+        let h = atomic_load(&self.head, Relaxed);
+        let t = atomic_load(&self.tail, Relaxed);
+        let end = t >> 1;
+        let p = h;
+        while p < end {
+            destroy_raw(ptr_offset(self.data, slot(p, self.cap)));
+            p +%= 1
+        };
+        free_raw(self.data, self.cap);
+        free_raw(self.seq, self.cap)
+    }
+}
+
+impl<T> Ring<T> {
+    // An empty ring of `n` slots.
+    fn new(n: usize) -> Ring<T> with Alloc requires 0usize < n {
+        let data: Ptr<T> = alloc_raw::<T>(n);
+        let seq: Ptr<Atomic<usize>> = alloc_raw::<Atomic<usize>>(n);
+        unsafe {
+            for i in 0..n { ptr_write(ptr_offset(seq, i), atomic(i +% i)) };
+            Ring {
+                data,
+                seq,
+                cap: n,
+                head: atomic(0usize),
+                tail: atomic(0usize),
+                stores: mutex(data),
+            }
+        }
+    }
+
+    // The sequence word of the slot of position `p`.
+    fn word(&self, p: usize) -> &Atomic<usize> {
+        unsafe { ptr_ref(ptr_offset(self.seq, slot(p, self.cap))) }
+    }
+
+    // Claims the next position to send, which never waits.
+    fn claim(&self) -> Claim {
+        loop {
+            let t = atomic_load(unsafe { &self.tail }, Relaxed);
+            if t & 1usize == 1 { return Claim::Closed };
+            let p = t >> 1;
+            let s = atomic_load(self.word(p), Acquire);
+            let want = free_word(p);
+            if s == want {
+                if compare_exchange(unsafe { &self.tail }, t, t +% 2, Relaxed, Relaxed).is_ok() {
+                    return Claim::Claimed(p)
+                }
+            } else if s < want {
+                return Claim::Full
+            }
+        }
+    }
+
+    // Writes `v` at position `p`, which `claim` answered, and publishes it.
+    fn fill(&self, p: usize, v: T) {
+        unsafe {
+            ptr_write(ptr_offset(self.data, slot(p, self.cap)), v);
+        };
+        atomic_store(self.word(p), free_word(p) +% 1, Release)
+    }
+
+    // Takes the value at the next position to receive, which never waits.
+    fn take(&self) -> Pop<T> {
+        loop {
+            let p = atomic_load(unsafe { &self.head }, Relaxed);
+            let s = atomic_load(self.word(p), Acquire);
+            let want = free_word(p) +% 1;
+            if s == want {
+                if compare_exchange(unsafe { &self.head }, p, p +% 1, Relaxed, Relaxed).is_ok() {
+                    let v = unsafe { ptr_read(ptr_offset(self.data, slot(p, self.cap))) };
+                    let lap = free_word(p +% unsafe { self.cap });
+                    atomic_store(self.word(p), lap, Release);
+                    return Pop::Got(v)
+                }
+            } else if s < want {
+                // Nothing written at `p`: empty, unless a sender has claimed `p` and is writing
+                // it (it notifies once it has); ended once closed with no position claimed past
+                // `head`.
+                let t = atomic_load(unsafe { &self.tail }, Acquire);
+                let closed = t & 1usize == 1;
+                return if closed && t >> 1 == p { Pop::Ended } else { Pop::Empty }
+            }
+        }
+    }
+
+    // Whether the slot at `head` holds a value a receiver would take now.
+    fn has_value(&self) -> Bool {
+        let p = atomic_load(unsafe { &self.head }, Relaxed);
+        atomic_load(self.word(p), Acquire) == free_word(p) +% 1
+    }
+
+    // Whether the slot at `tail` is free for a sender to fill now.
+    fn has_room(&self) -> Bool {
+        let t = atomic_load(unsafe { &self.tail }, Relaxed);
+        let p = t >> 1;
+        atomic_load(self.word(p), Acquire) == free_word(p)
+    }
+
+    // Marks the ring closed: no position is claimed from then on.
+    fn close(&self) {
+        let _ = fetch_or(unsafe { &self.tail }, 1usize, SeqCst);
+    }
+
+    // Whether the ring is closed.
+    fn is_closed(&self) -> Bool {
+        atomic_load(unsafe { &self.tail }, Acquire) & 1usize == 1
+    }
+
+    // The number of slots.
+    fn capacity(&self) -> usize {
+        unsafe { self.cap }
+    }
+
+    // The positions claimed and not yet received, a value or a sender writing one each: `tail`
+    // read twice around `head`, so the two are one view (crossbeam's `ArrayQueue::len`).
+    fn len(&self) -> usize {
+        loop {
+            let t = atomic_load(unsafe { &self.tail }, Acquire);
+            let h = atomic_load(unsafe { &self.head }, Acquire);
+            if atomic_load(unsafe { &self.tail }, Acquire) == t {
+                let end = t >> 1;
+                let n = if h < end { end - h } else { 0usize };
+                let cap = unsafe { self.cap };
+                return if n < cap { n } else { cap }
+            }
+        }
+    }
+}
+
+/// Why [`Channel::try_send`] handed its value back, the value inside.
+pub enum TrySendError<T> {
+    /// The channel holds `capacity()` values: a `send` would wait.
+    Full(T),
+    /// The channel is closed: a `send` would hand the value back too.
+    Closed(T),
+}
+
+impl<T: Eq> Eq for TrySendError<T> = DeriveEq;
+
+impl<T: Debug> Debug for TrySendError<T> = DeriveDebug;
+
+/// Why [`Channel::try_recv`] answered no value.
+pub enum TryRecvError {
+    /// Nothing is buffered now: a `recv` would wait.
+    Empty,
+    /// The channel is closed and every value sent has been received: a `recv` would answer
+    /// `None`.
+    Closed,
+}
+
+impl Eq for TryRecvError = DeriveEq;
+
+impl Debug for TryRecvError = DeriveDebug;
+
+/// Why [`Channel::recv_timeout`] answered no value [from Rust's `mpsc::RecvTimeoutError`].
+pub enum RecvTimeoutError: copy forget {
+    /// The time passed with nothing to receive.
+    Timeout,
+    /// The channel is closed and every value sent has been received (Rust's `Disconnected`:
+    /// a channel here is closed, it has no senders to drop), as [`TryRecvError::Closed`].
+    Closed,
+}
+
+impl Eq for RecvTimeoutError = DeriveEq;
+
+impl Debug for RecvTimeoutError = DeriveDebug;
+
+// The waits are two `Notify`s, `readable` and `writable`. Each send notifies `readable` and each
+// receive `writable`. A `Notify` keeps one notification at most, so a task that finds a value (or
+// room) passes a notification on when more is left, and one that finds the channel closed passes
+// one on too: no task stays parked while what it waits for is there.
+/// A bounded multi-producer, multi-consumer channel, as Go's buffered channels or Rust's
+/// `std::sync::mpsc::sync_channel` with any number of receivers: one value, lent to the tasks
+/// that send and receive, which may run on any of an executor's threads (`T` is portable).
+/// `send` waits while the channel holds `cap` values and `recv` while it holds none, each parked
+/// until the other side makes room or sends; `try_send` and `try_recv` never wait. `close()`
+/// ends it: a `send` from then on hands its value back in `Err`, and `recv` answers what is
+/// still buffered, then `None`. Values arrive in the order their senders claimed their places,
+/// each received exactly once.
+///
+/// A value may own memory (a `Buf<u8>` message, a `String`): its destructor performs at most
+/// `Alloc` (`drops {Alloc}`, as a `Buf`'s elements), which `send` and `recv` already have, for
+/// the value a sender holds when its wait is cancelled. A value is destroyed exactly once: by
+/// its receiver, or, still buffered when the channel is destroyed (closed or not), by the
+/// channel's destructor, oldest first. `T` is not `linear`: a cancelled sender and a channel
+/// destroyed with values buffered both destroy what they hold.
+pub struct Channel<T> {
+    ring: Ring<T>,
+    readable: Notify,
+    writable: Notify,
+}
+
+impl<T: portable + drops {Alloc}> Channel<T> {
+    /// A channel that holds up to `cap` values; requires `cap > 0`: there is no rendezvous
+    /// channel, so `Channel::new(0)` is rejected where it is written (R-EntryFact). Allocates
+    /// the ring.
+    pub fn new(cap: usize) -> Channel<T> with Alloc {alloc: tail} requires 0usize < cap {
+        Channel { ring: Ring::new(cap), readable: Notify::new(), writable: Notify::new() }
+    }
+
+    /// Sends `v`, parking while the channel is full; `Err(v)` once it is closed, including for a
+    /// sender parked when `close` comes.
+    pub fn send(&self, v: T) -> Result<Unit, T> with Tasks, Lock portable, Alloc portable {
+        let p = loop {
+            match self.ring.claim() {
+                Claim::Claimed(p) => break p,
+                Claim::Full => self.writable.notified(),
+                Claim::Closed => {
+                    self.writable.notify_one();
+                    return Err(v)
+                },
+            }
+        };
+        self.ring.fill(p, v);
+        self.readable.notify_one();
+        if self.ring.has_room() { self.writable.notify_one() };
+        Ok(())
+    }
+
+    /// The oldest value sent, parking while the channel is empty; `None` once it is closed and
+    /// every value sent has been received (a parked receiver is woken by `close`).
+    pub fn recv(&self) -> Option<T> with Tasks, Lock portable, Alloc portable {
+        loop {
+            match self.ring.take() {
+                Pop::Got(x) => {
+                    self.writable.notify_one();
+                    if self.ring.has_value() { self.readable.notify_one() };
+                    return Some(x)
+                },
+                Pop::Empty => self.readable.notified(),
+                Pop::Ended => {
+                    self.readable.notify_one();
+                    return None
+                },
+            }
+        }
+    }
+
+    /// The oldest value sent, waiting at most `d` while the channel is empty [from Rust's
+    /// `mpsc::Receiver::recv_timeout`]: `Err(Timeout)` when `d` passed with nothing to receive,
+    /// `Err(Closed)` once the channel is closed and every value sent has been received. A value
+    /// sent as the deadline passes is not lost: the last look after the wait takes it, or it
+    /// stays for the next receiver. The wait is [`Notify::notified_timeout`]'s, so a stopped
+    /// executor cancels the task at it and the value stays in the channel. On `weir run`'s and
+    /// `weir test`'s default path the simulated device completes timers earliest deadline first,
+    /// as a real backend does (a 1 µs sleep's sender sends before a 1 s `recv_timeout` times
+    /// out); `weir explore` also runs the other orders.
+    pub fn recv_timeout(&self, d: Duration) -> Result<T, RecvTimeoutError> with
+        Tasks,
+        Lock portable,
+        Alloc portable,
+    {
+        let end = Clock.now() +| d.as_nanos();
+        let late = false;
+        loop {
+            match self.ring.take() {
+                Pop::Got(x) => {
+                    self.writable.notify_one();
+                    if self.ring.has_value() { self.readable.notify_one() };
+                    return Ok(x)
+                },
+                Pop::Empty => {
+                    if late { return Err(RecvTimeoutError::Timeout) };
+                    let left = end -| Clock.now();
+                    late = left <= 0 || !self.readable.notified_timeout(Duration::from_nanos(left))
+                },
+                Pop::Ended => {
+                    self.readable.notify_one();
+                    return Err(RecvTimeoutError::Closed)
+                },
+            }
+        }
+    }
+
+    /// Closes the channel and wakes every task waiting on it; values already sent stay to be
+    /// received. Closing twice is closing once. Never waits.
+    pub fn close(&self) with Tasks, Lock portable {
+        self.ring.close();
+        self.readable.notify_all();
+        self.writable.notify_all();
+        self.readable.notify_one();
+        self.writable.notify_one()
+    }
+
+    /// Sends `v` if the channel has room now, never waiting: `Err(Full(v))` when it holds
+    /// `capacity()` values, `Err(Closed(v))` once it is closed, the value handed back either way.
+    pub fn try_send(&self, v: T) -> Result<Unit, TrySendError<T>> with Tasks, Lock portable {
+        match self.ring.claim() {
+            Claim::Claimed(p) => {
+                self.ring.fill(p, v);
+                self.readable.notify_one();
+                Ok(())
+            },
+            Claim::Full => Err(TrySendError::Full(v)),
+            Claim::Closed => Err(TrySendError::Closed(v)),
+        }
+    }
+
+    /// The oldest value sent if one is buffered now, never waiting: `Err(Empty)` when none is
+    /// (a sender still writing its value counts as none), `Err(Closed)` once the channel is
+    /// closed and every value sent has been received.
+    pub fn try_recv(&self) -> Result<T, TryRecvError> with Tasks, Lock portable {
+        match self.ring.take() {
+            Pop::Got(x) => {
+                self.writable.notify_one();
+                Ok(x)
+            },
+            Pop::Empty => Err(TryRecvError::Empty),
+            Pop::Ended => Err(TryRecvError::Closed),
+        }
+    }
+
+    /// How many values are buffered, a sender still writing one included: a snapshot, which
+    /// other tasks may change at once. At most `capacity()`. Never waits.
+    pub fn len(&self) -> usize {
+        self.ring.len()
+    }
+
+    /// Whether no value is buffered: `len() == 0`, a snapshot as `len` is.
+    pub fn is_empty(&self) -> Bool {
+        self.ring.len() == 0
+    }
+
+    /// How many values the channel holds at most, the `cap` it was made with.
+    pub fn capacity(&self) -> usize {
+        self.ring.capacity()
+    }
+
+    /// Whether `close` has been called. A closed channel may still hold values to receive.
+    pub fn is_closed(&self) -> Bool {
+        self.ring.is_closed()
+    }
+}
+
+// A semaphore's free permits and its waiting tasks, oldest first, each under the ticket its
+// cleanup finds it by. A free permit and a waiting task never coexist: `release` hands its
+// permit to the oldest waiting task when there is one, and a task waits only when none is free.
+struct Permits {
+    free: usize,
+    next: usize,
+    queue: Deque<(usize, Waker)>,
+}
+
+/// A count of permits bounding how many tasks do something at once, as tokio's `Semaphore`:
+/// [`Semaphore::acquire`] takes a permit, waiting while none is free, [`Semaphore::release`]
+/// gives it back, and [`Semaphore::with_permit`] runs a function holding one. Waiting tasks are
+/// served oldest first: a release hands its permit straight to the oldest, so a task that comes
+/// later cannot take it first. A task cancelled while it waits takes no permit with it: its
+/// cleanup leaves the queue, or passes on the permit a release handed it. Built over the
+/// executor's keys, as `Notify` is; it lives in a region `r`, where its wait queue grows.
+pub struct Semaphore {
+    state: Mutex<Permits>,
+}
+
+impl<r> Semaphore in r {
+    /// A semaphore with `permits` free permits; it allocates its empty wait queue in `r`, where
+    /// the queue grows as tasks wait.
+    pub fn new(permits: usize) -> Semaphore in r with Alloc in r {
+        Semaphore { state: mutex(Permits { free: permits, next: 0, queue: Deque::new() }) }
+    }
+
+    /// Takes a permit, waiting while none is free: at once if one is, else the task parks
+    /// (`Tasks`) until a [`Semaphore::release`] hands it one, after every task waiting before it.
+    /// `Alloc in r` grows the wait queue. It begins with `Tasks.preempt()`, as `std::sync`'s
+    /// waits do. A stopped executor cancels the task at its wait, and the permit stays with the
+    /// others.
+    pub fn acquire(&self) with Tasks, Lock portable, Alloc in r portable {
+        preempt();
+        if self.try_acquire() { return };
+        // The key is made outside the lock, which no operation of the executor may meet.
+        let w = waker();
+        let ticket = self.state.with_lock(|s| {
+            if s.free > 0 {
+                s.free -= 1;
+                None
+            } else {
+                let t = s.next;
+                s.next +%= 1;
+                s.queue.push_back((t, w));
+                Some(t)
+            }
+        });
+        match ticket {
+            // A permit freed since the first look, taken: the key is woken and parked at once,
+            // which gives it back to the executor; cancelled there, the task gives the permit
+            // back.
+            None => {
+                wake(w);
+                park(w) on_abort { self.release() }
+            },
+            Some(t) => park(w) on_abort { self.abandon(t) },
+        }
+    }
+
+    /// Takes a permit if one is free now: whether it did. Never waits.
+    pub fn try_acquire(&self) -> Bool with Lock {
+        self.state.with_lock(|s| {
+            if s.free > 0 {
+                s.free -= 1;
+                true
+            } else {
+                false
+            }
+        })
+    }
+
+    /// Gives a permit back: to the oldest waiting task, which it wakes, or else to the free
+    /// count. A release with no acquire before it adds a permit, as tokio's `add_permits(1)`.
+    /// Never waits.
+    pub fn release(&self) with Tasks, Lock portable {
+        let next = self.state.with_lock(|s| {
+            match s.queue.pop_front() {
+                Some((_, w)) => Some(w),
+                None => {
+                    s.free +|= 1;
+                    None
+                },
+            }
+        });
+        if let Some(w) = next { wake(w) }
+    }
+
+    /// How many permits are free now: a snapshot, which other tasks may change at once.
+    pub fn available_permits(&self) -> usize with Lock {
+        self.state.with_lock(|s| s.free)
+    }
+
+    /// Runs `f` holding a permit, and answers what it answered: takes one as
+    /// [`Semaphore::acquire`] does, runs `f`, and releases it, on an abort out of `f` too (a
+    /// panic, a cancelled wait), so no permit is lost. `f` and what it performs (`F::E`) are
+    /// held across the wait, so they may move between threads (`portable`).
+    pub fn with_permit<R: portable, F: Fn() -> R + portable>(&self, f: F) -> R with
+        Tasks,
+        Lock portable,
+        Alloc in r portable,
+        F::E portable,
+    {
+        self.acquire();
+        let v = f() on_abort { self.release() };
+        self.release();
+        v
+    }
+
+    // The cleanup of a task cancelled while it waits under ticket `t`: still queued, it leaves
+    // the queue; else a release has handed it a permit, which it passes on.
+    fn abandon(&self, t: usize) with Tasks, Lock portable {
+        let queued = self.state.with_lock(|s| {
+            let found = false;
+            for i in 0..s.queue.len() {
+                if let Some(e) = s.queue.get(i) {
+                    if e.0 == t {
+                        let _ = s.queue.remove(i);
+                        found = true;
+                        break
+                    }
+                }
+            };
+            found
+        });
+        if !queued { self.release() }
+    }
+}

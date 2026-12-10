@@ -1,0 +1,71 @@
+// A JSON `char` read at the very end of the text (decision 7523): the reader fills only the
+// string's own bytes, so a string within 4 bytes of the end decodes as its character, not as
+// `'\0'`. Each of a 1-, 2-, 3- and 4-byte character as the whole document, last in an array and
+// last in an object, each at the end of input and followed by spaces: its code point, or -1.
+use std::buf::{Buf};
+use std::codec::{Decode, DeriveDecode, DecodeError, from_json};
+use std::string::{String};
+
+struct One {
+    c: char,
+}
+
+impl Decode for One = DeriveDecode;
+
+fn cp(r: Result<char, DecodeError>) -> i64 {
+    match r {
+        Ok(c) => i64::from(u32::from(c)),
+        Err(_) => -1,
+    }
+}
+
+// `pre`, the character `ch`'s UTF-8 between quotes, `post`, then `pad` spaces.
+fn doc(pre: &[u8], ch: &[u8], post: &[u8], pad: Bool) -> Buf<u8> with Alloc {
+    let d: Buf<u8> = Buf::new();
+    d.extend_from_bytes(pre);
+    d.push(b'"');
+    d.extend_from_bytes(ch);
+    d.push(b'"');
+    d.extend_from_bytes(post);
+    if pad { d.extend_from_bytes(b"   ") };
+    d
+}
+
+fn row(ch: &[u8]) with Alloc, Stdout {
+    let line = String::new();
+    for p in 0..2 {
+        let pad = p == 1;
+        let whole = doc(b"", ch, b"", pad);
+        let last = doc(b"[\"x\", ", ch, b"]", pad);
+        let field = doc(b"{\"c\":", ch, b"}", pad);
+        line.push_fmt(&cp(from_json::<char>(whole.as_bytes())));
+        line.push_str(" ");
+        let a = match from_json::<Buf<char>>(last.as_bytes()) {
+            Ok(v) => if v.len() == 2 { i64::from(u32::from(v.get(1))) } else { -2 },
+            Err(_) => -1,
+        };
+        line.push_fmt(&a);
+        line.push_str(" ");
+        let o = match from_json::<One>(field.as_bytes()) {
+            Ok(one) => i64::from(u32::from(one.c)),
+            Err(_) => -1,
+        };
+        line.push_fmt(&o);
+        line.push_str(if pad { "" } else { " | " });
+    };
+    line.println()
+}
+
+fn main() -> Int with Alloc, Stdout {
+    row(b"a");
+    row(b"\xc3\xa9");
+    row(b"\xe2\x82\xac");
+    row(b"\xf0\x9f\x98\x80");
+    0
+}
+//> 97 97 97 | 97 97 97
+//> 233 233 233 | 233 233 233
+//> 8364 8364 8364 | 8364 8364 8364
+//> 128512 128512 128512 | 128512 128512 128512
+//> outcome: value 0
+//> trace:

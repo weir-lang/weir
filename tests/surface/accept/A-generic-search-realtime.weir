@@ -1,0 +1,84 @@
+// surface A-generic-search-realtime
+use std::buf::{Buf};
+effect Lt<T> { fn lt(a: &T, b: &T) -> Bool; }
+
+handler WordLt: shared for Lt<Buf<u8> in heap> {
+    fn lt(a: &Buf<u8> in heap, b: &Buf<u8> in heap) {
+        let r = 2;
+        for k in 0usize..a.len() {
+            if r == 2 {
+                if b.len() <= k { r = 0 } else if a[k] < b[k] { r = 1 } else if b[k] < a[k] { r = 0 }
+            }
+        };
+        if r == 2 { a.len() < b.len() } else { r == 1 }
+    }
+}
+
+fn is_sorted<T>(v: &Buf<T>) -> Bool within realtime with Lt<T> shared {
+    let ok = true;
+    for i in 1usize..v.len() {
+        if i < v.len() && lt(&v[i], &v[i - 1usize]) { ok = false }
+    };
+    ok
+}
+
+fn binary_search<T>(v: &Buf<T>, x: &T) -> Option<usize> within realtime with Lt<T> shared {
+    let lo = 0usize;
+    let hi = v.len();
+    let found = None;
+    for step in 0usize..64usize {
+        if lo < hi && hi <= v.len() {
+            let d = hi - lo;
+            let h = d / 2usize;
+            let mid = wrapping { lo + h };
+            if mid < v.len() && lt(&v[mid], x) {
+                lo = wrapping { mid + 1usize }
+            } else if mid < v.len() && lt(x, &v[mid]) {
+                hi = mid
+            } else {
+                found = Some(mid);
+                hi = lo;
+            }
+        }
+    };
+    found
+}
+
+fn max_by<T>(v: &Buf<T>, less: fn(&T, &T) -> Bool) -> Option<usize> within realtime {
+    if v.len() == 0usize { return None };
+    let best = 0usize;
+    for i in 1usize..v.len() {
+        if best < v.len() && i < v.len() && less(&v[best], &v[i]) { best = i }
+    };
+    Some(best)
+}
+
+fn word(a: u8, b: u8) -> Buf<u8> with Alloc {
+    let w = Buf::new();
+    w.push(a);
+    w.push(b);
+    w
+}
+
+fn index(r: Option<usize>) -> usize {
+    match r { Some(i) => i, None => 9usize }
+}
+
+fn main() -> usize with Alloc, Panic {
+    let words: Buf<Buf<u8>> = Buf::new();
+    words.push(word(1u8, 1u8));
+    words.push(word(1u8, 2u8));
+    words.push(word(2u8, 9u8));
+    words.push(word(3u8, 1u8));
+    let key = word(2u8, 9u8);
+    let r = with WordLt {
+        let sorted = if is_sorted(&words) { 1000usize } else { 0usize };
+        let at = index(binary_search(&words, &key));
+        let top = index(max_by(&words, |a: &Buf<u8> in heap, b: &Buf<u8> in heap| -> Bool { lt(a, b) }));
+        sorted + at * 10usize + top
+    };
+    destroy key;
+    destroy words;
+    r
+}
+//~ WARNING S-UnusedVar @29

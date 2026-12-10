@@ -1,0 +1,29 @@
+// `http.weir`'s server and six clients in one process, on the evented runtime: the server is
+// admitted one connection per client (`admissions()`), answers each and stops. Each client
+// prints its label once its reply holds the text it wants, so the trace is the test.
+//
+//   weir run examples/http/evented_selftest.weir
+//   weir explore --max-paths 200 examples/http/evented_selftest.weir   200 other schedules
+use std::net::Evented;
+use http::acceptor;
+use clients::{admissions, spawn_clients};
+
+const PORT: u16 = 18080;
+
+fn main() -> Int with Alloc, Reactor, Sys, Threads {
+    match sys_run(op_listen(0x7f000001, PORT, 128)) {
+        Ok(l) => {
+            let left = atomic(admissions());
+            with Evented(slots(), 2, atomic(false)) {
+                spawn(|| acceptor(&l, &left));
+                spawn_clients(PORT)
+            };
+            sys_run(op_close(l));
+            0
+        },
+        Err(e) => e,
+    }
+}
+
+//> outcome: value 0
+//> trace: GET / ok, GET /len/16 ok, GET /nope ok, malformed: 400, HTTP/1.0: closed, Connection list: closed

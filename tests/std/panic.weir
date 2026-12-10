@@ -1,0 +1,40 @@
+// `std::panic::catch_panic` around work that may panic, while the caller holds values that need
+// drop: the panic unwinds to the handler `catch_panic` installs, running the work's destructors
+// on the way, and the caller's values need no guard (decisions 1020, 1022).
+use std::panic::{catch_panic};
+use std::buf::{Buf};
+
+struct Guard: destruct {
+    name: Str,
+} drop {
+    event(self.name)
+}
+
+fn ratio(a: Int, b: Int) -> Int with Panic {
+    let g = Guard { name: "ratio" };
+    let q = a / b;
+    destroy g;
+    q
+}
+
+fn main() -> Int with Alloc, Panic {
+    let kept = Guard { name: "kept" };
+    let log: Buf<Int> = Buf::with_capacity(2);
+    let ok = catch_panic(|| -> Int with Panic { ratio(12, 4) }).unwrap_or(0);
+    log.push(ok);
+    let failed = match catch_panic(|| -> Int with Panic { ratio(1, 0) }) {
+        Ok(q) => q,
+        Err(m) => {
+            event(m);
+            0 - 1
+        },
+    };
+    log.push(failed);
+    let n = if log.len() == 2 { 1 } else { 0 };
+    destroy log;
+    destroy kept;
+    ok * 10 + failed + n
+}
+
+//> outcome: value 30
+//> trace: ratio, ratio, division by zero, kept

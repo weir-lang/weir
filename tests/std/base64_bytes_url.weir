@@ -1,0 +1,60 @@
+// Every byte outside the alphabet at three places of a 40-letter URL-safe text
+// (base64_bytes.weir: a standard one): two inside its one vector step, in each 16-lane half (3
+// and 19), and the last (39), after it. A `=` is misplaced padding; any other byte is invalid
+// where it stands. (The letters at every place are the round trips' of base64_lengths*.weir.)
+// The value counts the texts checked.
+use std::base64::{Alphabet, DecodeError, InvalidByte, InvalidPadding, Standard, UrlSafe};
+use std::buf::{Buf};
+use std::test::{assert_eq};
+
+fn is_letter(a: Alphabet, c: u8) -> Bool {
+    let two = if a == Standard { c == b'+' || c == b'/' } else { c == b'-' || c == b'_' };
+    (b'A' <= c && c <= b'Z') || (b'a' <= c && c <= b'z') || (b'0' <= c && c <= b'9') || two
+}
+
+// The decoded length, or the error, that `c`, no letter, at `at` should give.
+fn want(a: Alphabet, c: u8, at: usize) -> Result<usize, DecodeError> {
+    if c == b'=' && a == Standard && at == 39 {
+        Ok(29)
+    } else if c == b'=' {
+        Err(InvalidPadding(at))
+    } else {
+        Err(InvalidByte(at))
+    }
+}
+
+fn sweep(a: Alphabet) -> usize with Alloc, Panic {
+    let places: [usize; 3] = [3, 19, 39];
+    let checked = 0;
+    for k in 0..3 {
+        let at = places[k];
+        for v in 0..256 {
+            let c = v.wrap::<u8>();
+            if is_letter(a, c) { continue };
+            let t = [b'g'; 40];
+            t[at] = c;
+            let out: Buf<u8> = Buf::new();
+            let r = a.decode(&t, &mut out);
+            match want(a, c, at) {
+                Ok(n) => {
+                    assert_eq(r.is_ok(), true);
+                    assert_eq(out.len(), n);
+                },
+                Err(e) => {
+                    let Err(g) = r else { Panic.panic("an invalid text decoded") };
+                    assert_eq(g, e);
+                    assert_eq(out.len(), 0);
+                },
+            };
+            checked += 1;
+        }
+    }
+    checked
+}
+
+fn main() -> usize with Alloc, Panic {
+    sweep(UrlSafe)
+}
+
+//> outcome: value 576
+//> trace:

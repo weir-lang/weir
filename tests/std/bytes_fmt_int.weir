@@ -1,0 +1,126 @@
+// `std::bytes::fmt_int`, `fmt_uint` and `fmt_hex` (decision 4846): an integer written into the
+// caller's bytes, no `Alloc` in the row of `put`, `put_u` or `put_x`. Each answers the count
+// written, in a buffer exactly as long as the text too, and `None` in one a byte shorter, which
+// it leaves as it was: zero, a negative, `Int::MIN` (whose magnitude no `Int` holds) and
+// `Int::MAX`, `u64::MAX` in both bases. `parse_int` reads back what `fmt_int` wrote, and
+// `decimal_tail`, the step they share with `String`'s `Display`, right-aligns a column.
+use std::bytes::{decimal_tail, fmt_hex, fmt_int, fmt_uint, parse_int};
+use std::string::{println};
+use std::test::{assert, assert_eq};
+
+// Whether every byte of `b` is `#`.
+fn untouched(b: &[u8]) -> Bool {
+    let n = b.len();
+    for i in 0..n { if b[i] != b'#' { return false } };
+    true
+}
+
+// `x` written into exactly `want` bytes, then refused by `want - 1`; answers the count.
+fn put(out: &mut [u8; 24], x: Int, want: usize) -> usize with Panic {
+    let n = fmt_int(&mut out[..want], x).unwrap();
+    assert(n == want, "the count written");
+    let short: [u8; 24] = [b'#'; 24];
+    assert(fmt_int(&mut short[..want - 1], x).is_none(), "a byte short");
+    assert(untouched(&short), "a refused buffer is untouched");
+    n
+}
+
+// As `put`, unsigned.
+fn put_u(out: &mut [u8; 24], x: u64, want: usize) -> usize with Panic {
+    let n = fmt_uint(&mut out[..want], x).unwrap();
+    assert(n == want, "the count written");
+    let short: [u8; 24] = [b'#'; 24];
+    assert(fmt_uint(&mut short[..want - 1], x).is_none(), "a byte short");
+    assert(untouched(&short), "a refused buffer is untouched");
+    n
+}
+
+// As `put`, in hexadecimal.
+fn put_x(out: &mut [u8; 24], x: u64, want: usize) -> usize with Panic {
+    let n = fmt_hex(&mut out[..want], x).unwrap();
+    assert(n == want, "the count written");
+    let short: [u8; 24] = [b'#'; 24];
+    assert(fmt_hex(&mut short[..want - 1], x).is_none(), "a byte short");
+    assert(untouched(&short), "a refused buffer is untouched");
+    n
+}
+
+// Prints `b` on a line of its own.
+fn show(b: &[u8]) with Stdout {
+    println(&b)
+}
+
+fn main() -> Int with Alloc, Panic, Stdout {
+    let out: [u8; 24] = [b'#'; 24];
+    let n = put(&mut out, 0, 1);
+    show(&out[..n]);
+    n = put(&mut out, 7, 1);
+    show(&out[..n]);
+    n = put(&mut out, -7, 2);
+    show(&out[..n]);
+    n = put(&mut out, 100, 3);
+    show(&out[..n]);
+    n = put(&mut out, -1234567, 8);
+    show(&out[..n]);
+    n = put(&mut out, Int::MAX, 19);
+    show(&out[..n]);
+    n = put(&mut out, Int::MIN, 20);
+    show(&out[..n]);
+    let back = parse_int(&out[..n]).expect("`parse_int` reads `Int::MIN` back");
+    assert_eq(back, Int::MIN);
+    assert(untouched(&out[20..]), "nothing is written past the text");
+
+    n = put_u(&mut out, 0, 1);
+    show(&out[..n]);
+    n = put_u(&mut out, 99, 2);
+    show(&out[..n]);
+    n = put_u(&mut out, 4096, 4);
+    show(&out[..n]);
+    n = put_u(&mut out, u64::MAX, 20);
+    show(&out[..n]);
+
+    n = put_x(&mut out, 0, 1);
+    show(&out[..n]);
+    n = put_x(&mut out, 255, 2);
+    show(&out[..n]);
+    n = put_x(&mut out, 43981, 4);
+    show(&out[..n]);
+    n = put_x(&mut out, u64::MAX, 16);
+    show(&out[..n]);
+
+    // A longer buffer takes the text at its start, and the next number goes after it.
+    let line: [u8; 12] = [b'.'; 12];
+    let at = fmt_int(&mut line, -42).unwrap();
+    line[at] = b'/';
+    at = at + 1 + fmt_uint(&mut line[at + 1..], 7).unwrap();
+    show(&line[..]);
+    assert_eq(at, 5);
+    assert(fmt_int(&mut line[..0], 0).is_none(), "no room in an empty buffer");
+
+    // Right-aligned in a column of six.
+    let d: [u8; 21] = [b' '; 21];
+    let k = decimal_tail(&mut d, true, 345);
+    assert_eq(k, 17);
+    show(&d[15..]);
+    0
+}
+
+//> 0
+//> 7
+//> -7
+//> 100
+//> -1234567
+//> 9223372036854775807
+//> -9223372036854775808
+//> 0
+//> 99
+//> 4096
+//> 18446744073709551615
+//> 0
+//> ff
+//> abcd
+//> ffffffffffffffff
+//> -42/7.......
+//>   -345
+//> outcome: value 0
+//> trace:

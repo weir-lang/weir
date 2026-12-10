@@ -1,0 +1,31 @@
+// surface-only R-store-hidden-param-mut-referent ❌ R-Store: a generic `g<T: View>` reborrows its `&mut T` parameter shared into `h: &T` and hands an effect clause `&mut h` with `&x` of a local `x`; the clause, which knows `T` is a `Mutex<Option<&Int>>`, stores `&x` in it through the `&`, so the caller's `m` outlives `x`, and `main`'s `with` and read see `m` hold the clause's borrow (decision 12629: the holder's type fails the store walk's gate, `plain_through_shared`, so the store lands wherever the holders reach, as at the base; a narrower walk that passed it on through borrows alone missed it, found by review)
+//~ ERROR R-Loan @20
+//~ ERROR R-Store @23
+//~ ERROR R-Escape @28
+//~ ERROR R-Escape @30
+//~ ERROR R-Loan @30
+//~ UNCHECKED violation borrow-liveness
+trait View {
+    fn id(&self) -> Int;
+}
+impl View for Mutex<Option<&Int>> {
+    fn id(&self) -> Int { 0 }
+}
+effect Put<T> {
+    fn put(x: &mut &T, v: keep &Int);
+}
+handler IntoMutex for Put<Mutex<Option<&Int>>> with Lock {
+    fn put(x, v) { (**x).with_lock(|o| { *o = Some(v); }); }
+}
+fn g<T: View>(w: &mut T) -> Int with Put<T> {
+    let x = 5;
+    let h: &T = &*w;
+    put(&mut h, &x);
+    h.id()
+}
+fn main() -> Int with Lock {
+    let m: Mutex<Option<&Int>> = mutex(None);
+    let k = with IntoMutex { g(&mut m) };
+    let _y = 9;
+    k +% m.with_lock(|o| match *o { Some(r) => *r, None => 0 })
+}

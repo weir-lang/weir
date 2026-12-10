@@ -1,0 +1,202 @@
+// Where a searched world's task may pause (systems.md §21.17, decisions 4590–4596), for
+// tests/cli.rs `pause_points_are_where_the_task_alone_runs`: each entry is one function, which
+// the test makes `main`'s; two tasks of a `world` under `Search(1)` touch one counter, and the
+// path count says which pause points the search met and took.
+use std::sim::{world, Draws, SimRandom};
+use std::sync::{Watch};
+
+effect Ping {
+    tail fn ping();
+}
+
+handler Quiet for Ping {
+    tail fn ping() {
+        ()
+    }
+}
+
+effect Bump {
+    tail fn bump_it(c: &Atomic<Int>);
+}
+
+handler Outer: shared for Bump {
+    tail fn bump_it(c: &Atomic<Int>) {
+        let v = c.load(SeqCst);
+        c.store(v +% 1, SeqCst)
+    }
+}
+
+// Adds one by a load, then a store.
+fn bump(c: &Atomic<Int>) {
+    let v = c.load(SeqCst);
+    c.store(v +% 1, SeqCst)
+}
+
+// Each task bumps inside a `with` of its own: its frames are still its own code, so a pause
+// after the load loses an update (`value 1`).
+fn inner() -> Int with Alloc, Panic {
+    let c = atomic(0);
+    world(0, Draws::Search(1), || {
+        spawn(|| { with Quiet { bump(&c) } });
+        spawn(|| { with Quiet { bump(&c) } });
+        0
+    });
+    c.load(SeqCst)
+}
+
+// Each task bumps in a clause of a handler installed outside the world: no pause there.
+fn outer() -> Int with Alloc, Panic {
+    let c = atomic(0);
+    with Outer {
+        world(0, Draws::Search(1), || {
+            spawn(|| bump_it(&c));
+            spawn(|| bump_it(&c));
+            0
+        })
+    };
+    c.load(SeqCst)
+}
+
+// Each task reads a watch and sends one more: std's `get` synchronised, so the pause point is
+// at its return, where a pause loses an update.
+fn watched() -> Int with Alloc, Lock, Panic {
+    let w = Watch::new(0);
+    world(0, Draws::Search(1), || {
+        spawn(|| {
+            let v = w.get();
+            w.send(v +% 1)
+        });
+        spawn(|| {
+            let v = w.get();
+            w.send(v +% 1)
+        });
+        0
+    });
+    w.get()
+}
+
+// Each task stores, then makes a built-in call: the point after the first task's store takes
+// a child.
+fn then_builtin() -> Int with Alloc, Panic {
+    let c = atomic(0);
+    world(0, Draws::Search(1), || {
+        spawn(|| {
+            c.store(1, SeqCst);
+            let _ = atomic(0);
+        });
+        spawn(|| {
+            c.store(2, SeqCst);
+            let _ = atomic(0);
+        });
+        0
+    });
+    c.load(SeqCst)
+}
+
+// Each task stores, then performs an op of a handler of its own: the point takes a child.
+fn then_ping() -> Int with Alloc, Panic {
+    let c = atomic(0);
+    world(0, Draws::Search(1), || {
+        spawn(|| {
+            with Quiet {
+                c.store(1, SeqCst);
+                ping()
+            }
+        });
+        spawn(|| {
+            with Quiet {
+                c.store(2, SeqCst);
+                ping()
+            }
+        });
+        0
+    });
+    c.load(SeqCst)
+}
+
+// Each task stores and ends: the point after the first task's store takes no child.
+fn then_nothing() -> Int with Alloc, Panic {
+    let c = atomic(0);
+    world(0, Draws::Search(1), || {
+        spawn(|| c.store(1, SeqCst));
+        spawn(|| c.store(2, SeqCst));
+        0
+    });
+    c.load(SeqCst)
+}
+
+// The body's last operation is a store, with a task ready: the body is no task, so its point
+// takes a child.
+fn body_last() -> Int with Alloc, Panic {
+    let c = atomic(0);
+    world(0, Draws::Search(1), || {
+        spawn(|| bump(&c));
+        c.store(5, SeqCst);
+        0
+    });
+    c.load(SeqCst)
+}
+
+// No rare arm in the budget: no pause point.
+fn unsearched() -> Int with Alloc, Panic {
+    let c = atomic(0);
+    world(0, Draws::Search(0), || {
+        spawn(|| bump(&c));
+        spawn(|| bump(&c));
+        0
+    });
+    c.load(SeqCst)
+}
+
+// A seed world draws no pause.
+fn seeded() -> Int with Alloc, Panic {
+    let c = atomic(0);
+    world(0, Draws::Seed(1), || {
+        spawn(|| bump(&c));
+        spawn(|| bump(&c));
+        0
+    });
+    c.load(SeqCst)
+}
+
+// Each task draws from a `SimRandom` of its own, whose clause (std's code) loads and stores
+// its seed: no pause there, only after the task's own store (2).
+fn in_std_clause() -> Int with Alloc, Panic {
+    let c = atomic(0);
+    world(0, Draws::Search(1), || {
+        spawn(|| { with r = SimRandom(atomic(7)) { c.store(r.next() % 10, SeqCst) } });
+        spawn(|| { with r = SimRandom(atomic(7)) { c.store(r.next() % 10, SeqCst) } });
+        0
+    });
+    c.load(SeqCst)
+}
+
+effect Run {
+    fn run() -> Int;
+}
+
+// The world runs in one branch of a `par`: after each store the other thread may run, a
+// scheduler's choice, so the point before it takes a child even when the task then ends.
+handler InPar: shared cross for Run with th: Threads, Alloc, Panic {
+    fn run() {
+        let c = atomic(0);
+        par[th] i in 0..2 {
+            if i == 0 {
+                let _ = world(0, Draws::Search(1), || {
+                    spawn(|| c.store(1, SeqCst));
+                    spawn(|| c.store(2, SeqCst));
+                    0
+                });
+            }
+        }
+        c.load(SeqCst)
+    }
+}
+
+fn in_par() -> Int with Alloc, Panic, Threads {
+    with InPar { run() }
+}
+
+fn main() -> Int with Alloc, Panic {
+    inner()
+}

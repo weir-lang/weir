@@ -1,0 +1,87 @@
+// `std::calendar`'s HTTP dates (decision 10558): RFC 9110 §5.6.7's example in its three forms,
+// IMF-fixdate written back, an RFC 850 two-digit year placed by the fifty-year rule against a
+// reference moment, the weekday checked against the date, and texts the grammar refuses, each
+// error at its byte.
+use std::buf::{Buf};
+use std::test::{assert_eq, assert_none, assert_ok, assert_some};
+use std::calendar::{Timestamp};
+use std::time::{Duration, Malformed, OutOfRange, ParseError};
+
+fn now() -> Timestamp with Panic {
+    Timestamp::parse_rfc3339(b"2026-11-26T19:20:41Z").expect("a moment")
+}
+
+// `t` parsed against `now()` and written as RFC 3339.
+fn reads(t: Str, want: Str) with Panic, Alloc {
+    let ts = Timestamp::parse_http_date(t.as_bytes(), now()).expect("a valid HTTP date");
+    assert_eq(f"{ts}".as_bytes(), want.as_bytes());
+}
+
+fn refuses(t: Str, e: ParseError) with Panic, Alloc {
+    assert_eq(Timestamp::parse_http_date(t.as_bytes(), now()), Err(e));
+}
+
+fn main() -> usize with Panic, Alloc {
+    // RFC 9110 §5.6.7: one moment, three forms.
+    reads("Sun, 06 Nov 1994 08:49:37 GMT", "1994-11-06T08:49:37Z");
+    reads("Sunday, 06-Nov-94 08:49:37 GMT", "1994-11-06T08:49:37Z");
+    reads("Sun Nov  6 08:49:37 1994", "1994-11-06T08:49:37Z");
+    reads("Sun Nov 06 08:49:37 1994", "1994-11-06T08:49:37Z");
+    reads("Thu, 01 Jan 1970 00:00:00 GMT", "1970-01-01T00:00:00Z");
+    reads("Sat, 01 Jan 0000 00:00:00 GMT", "0000-01-01T00:00:00Z");
+    reads("Fri, 31 Dec 9999 23:59:59 GMT", "9999-12-31T23:59:59Z");
+    reads("Sat, 31 Dec 2016 23:59:60 GMT", "2016-12-31T23:59:59.999999999Z");
+    reads("Thu Feb 29 12:00:00 2024", "2024-02-29T12:00:00Z");
+    // RFC 850's two digits: the year in the fifty either side of 2026.
+    reads("Friday, 31-Dec-99 23:59:59 GMT", "1999-12-31T23:59:59Z");
+    reads("Wednesday, 01-Jan-76 00:00:00 GMT", "2076-01-01T00:00:00Z");
+    reads("Saturday, 01-Jan-77 00:00:00 GMT", "1977-01-01T00:00:00Z");
+    reads("Thursday, 26-Nov-26 00:00:00 GMT", "2026-11-26T00:00:00Z");
+    reads("Saturday, 01-Jan-00 00:00:00 GMT", "2000-01-01T00:00:00Z");
+    let then = Timestamp::parse_rfc3339(b"1950-06-01T00:00:00Z").expect("a moment");
+    let old = Timestamp::parse_http_date(b"Thursday, 01-Jan-70 00:00:00 GMT", then);
+    assert_eq(f"{assert_ok(old)}".as_bytes(), b"1970-01-01T00:00:00Z");
+    let old = Timestamp::parse_http_date(b"Tuesday, 01-Jan-01 00:00:00 GMT", then);
+    assert_eq(f"{assert_ok(old)}".as_bytes(), b"1901-01-01T00:00:00Z");
+    // What it refuses.
+    refuses("", Malformed(0));
+    refuses("Mon, 06 Nov 1994 08:49:37 GMT", OutOfRange(0));
+    refuses("Monday, 06-Nov-94 08:49:37 GMT", OutOfRange(0));
+    refuses("Mon Nov  6 08:49:37 1994", OutOfRange(0));
+    refuses("sun, 06 Nov 1994 08:49:37 GMT", Malformed(0));
+    refuses("Sun, 06 nov 1994 08:49:37 GMT", Malformed(8));
+    refuses("Sun, 06 Nov 1994 08:49:37 gmt", Malformed(26));
+    refuses("Sun, 06 Nov 1994 08:49:37 UTC", Malformed(26));
+    refuses("Sun, 06 Nov 1994 08:49:37", Malformed(25));
+    refuses("Sun, 06 Nov 1994 08:49:37 GMT ", Malformed(29));
+    refuses("Sun,  6 Nov 1994 08:49:37 GMT", Malformed(5));
+    refuses("Sun, 06 Nov 94 08:49:37 GMT", Malformed(14));
+    refuses("Sun, 06 Nov 1994 8:49:37 GMT", Malformed(18));
+    refuses("Sun, 31 Nov 1994 08:49:37 GMT", OutOfRange(5));
+    refuses("Sun, 06 Nov 1994 24:49:37 GMT", OutOfRange(17));
+    refuses("Sun, 06 Nov 1994 08:60:37 GMT", OutOfRange(20));
+    refuses("Sun, 06 Nov 1994 08:49:61 GMT", OutOfRange(23));
+    refuses("Sun, 06 Nov 1994 08:49:60 GMT", OutOfRange(23));
+    refuses("Sunday, 06-Nov-1994 08:49:37 GMT", Malformed(17));
+    refuses("Sun, 06-Nov-94 08:49:37 GMT", Malformed(7));
+    refuses("Sunday 06-Nov-94 08:49:37 GMT", Malformed(6));
+    refuses("Sun Nov  6 08:49:37 1994 GMT", Malformed(24));
+    refuses("Sun Nov 6 08:49:37 1994", Malformed(9));
+    // IMF-fixdate written: the fraction dropped; four-digit years only.
+    let t = Timestamp::parse_rfc3339(b"1994-11-06T08:49:37.999Z").expect("a moment");
+    let h = assert_some(t.http_date());
+    assert_eq(f"{h}".as_bytes(), b"Sun, 06 Nov 1994 08:49:37 GMT");
+    let back = Timestamp::parse_http_date(f"{h}".as_bytes(), now());
+    assert_eq(assert_ok(back).as_secs(), t.as_secs());
+    let late = Timestamp::parse_rfc3339(b"9999-12-31T23:59:59Z").expect("a moment");
+    let after = late.checked_add(Duration::SECOND).expect("in range");
+    assert_none(after.http_date());
+    assert_none(Timestamp::MIN.http_date());
+    let out: Buf<u8> = Buf::new();
+    assert_some(Timestamp::UNIX_EPOCH.http_date()).append_to(&mut out);
+    assert_eq(out.as_bytes(), b"Thu, 01 Jan 1970 00:00:00 GMT");
+    out.len()
+}
+
+//> outcome: value 29
+//> trace:

@@ -1,0 +1,48 @@
+// forkjoin: a four-quarter fork-join over disjoint slices, as tasks of a `std::task::Scope`.
+//
+// A buffer of 0..15 is cut into four quarters, one `&mut` view each. Four
+// tasks of the caller's executor square their own quarter; the scope's `with`
+// ends once every one of them has, and only then does the parent read the
+// whole buffer back. Each task captures a view the parent never names again,
+// and the quarters are disjoint element ranges, so no two tasks write the same
+// slot. `quarters` forks, so its row names `Tasks`; `main` chooses the
+// executor. `core/forkjoin.w` is its Core W counterpart, and
+// `forkjoin_scope.weir` forks one quarter through a helper.
+use std::buf::{Buf};
+use std::task::{Pool, Scope, Tasks};
+
+// One task: square each element of its view.
+fn square(s: &mut Slice<Int>) {
+    for x in s {
+        let y = *x;
+        *x = y *% y
+    }
+}
+
+// The four quarters, one task each. The bounds are constants, so the
+// disjointness of the element ranges is a fact of the call sites.
+fn quarters(v: &mut Buf<Int>) with Tasks requires v.len() >= 16 {
+    let q0 = &mut v[0..4];
+    let q1 = &mut v[4..8];
+    let q2 = &mut v[8..12];
+    let q3 = &mut v[12..16];
+    with Scope(open()) {
+        fork(|| square(q0));
+        fork(|| square(q1));
+        fork(|| square(q2));
+        fork(|| square(q3))
+    }
+}
+
+fn main() -> Int with Alloc, Panic, Reactor, Sys, Threads {
+    let v = Buf::with_capacity(16);
+    for i in 0..16 { v.push(i) }
+    with Pool(slots(), 2, atomic(false)) {
+        if 16 <= v.len() { quarters(&mut v) } else { panic("buffer holds fewer than 16 elements") }
+    };
+    v.iter().copied().sum()
+}
+
+// `weir run examples/forkjoin.weir` prints:
+//> outcome: value 1240
+//> trace:

@@ -1,0 +1,55 @@
+// `OnceCell<T>` (decision 1980): a cell one setter fills and any thread then reads. Two `par`
+// branches race to set one cell while a third reads it: exactly one set wins, and the reader
+// sees either nothing yet or the winner's whole value, which the setter's `Release` store
+// publishes and the reader's `Acquire` load receives. A cell of boxes is destroyed with its
+// value, and a cell never set destroys nothing; `is_set` is `std::cell`'s.
+use std::cell::{OnceCell};
+
+struct Config {
+    port: Int,
+    name: Str,
+} drop {
+    event("config gone")
+}
+
+effect Race {
+    fn race() -> Int;
+}
+
+handler Racers: shared cross for Race with th: Threads, Alloc, Panic {
+    fn race() {
+        let c = OnceCell::new();
+        let wins = atomic(0);
+        let seen = atomic(0);
+        par[th] i in 0..3 {
+            if i < 2 {
+                match c.try_set(new Config { port: 8080 + i, name: "racer" }) {
+                    Ok(_) => {
+                        let _w = wins.fetch_add(1, SeqCst);
+                    },
+                    Err(lost) => destroy lost,
+                }
+            } else {
+                match c.get() {
+                    Some(cfg) => seen.store(if cfg.port >= 8080 { 1 } else { 100 }, SeqCst),
+                    None => seen.store(1, SeqCst),
+                }
+            }
+        }
+        let port = match c.get() {
+            Some(cfg) => if cfg.port == 8080 || cfg.port == 8081 { 1 } else { 0 },
+            None => 0,
+        };
+        wins.load(SeqCst) * 100 + seen.load(SeqCst) * 10 + port
+    }
+}
+
+fn main() -> Int with Threads, Alloc, Panic {
+    let empty: OnceCell<Box<Config>> = OnceCell::new();
+    let unset = if empty.is_set() { 1000 } else { 0 };
+    let r = with Racers { race() };
+    r + unset
+}
+
+//> outcome: value 111
+//> trace: config gone, config gone

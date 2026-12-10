@@ -1,0 +1,32 @@
+// `std::sim::world` under `Draws::Search` (systems.md §21.3): which of the tasks due at once runs
+// next is a `weir explore` choice, the first due free and any other a rare arm the budget pays
+// for. Two tasks bump a counter by a read, a yield and a write. The first-due order `weir run`
+// takes runs both reads before either write, a lost update (1); one out-of-order pick under
+// `Search(1)` lets one task finish first, so `weir explore` meets both counts.
+use std::time::{Clock};
+use std::sim::{world, Draws};
+
+// Adds one to `c` by a read, a yield to the tasks due now, and a write.
+fn bump(c: &Atomic<Int>) with Clock {
+    let v = c.load(SeqCst);
+    Clock.sleep(0);
+    c.store(v +% 1, SeqCst)
+}
+
+// Two bumps in a world under `draws`: the count after both.
+fn count(draws: Draws) -> Int with Alloc, Panic {
+    let c = atomic(0);
+    world(0, draws, || {
+        spawn(|| bump(&c));
+        spawn(|| bump(&c));
+        0
+    });
+    c.load(SeqCst)
+}
+
+fn main() -> Int with Alloc, Panic {
+    count(Draws::Search(1))
+}
+
+//> outcome: value 1
+//> trace:

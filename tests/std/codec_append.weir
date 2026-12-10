@@ -1,0 +1,96 @@
+// `std::codec`'s one-pass writers: `to_json_in` and `to_bytes_in` append to a buffer, in one
+// pass when its spare capacity holds the encoding and otherwise after taking back what the
+// first pass wrote; `to_json` and `to_bytes` write into a buffer the sizing pass allocated
+// (exactly for `to_bytes`). Strings of 0 to 17 bytes with one escaped byte at each offset reach
+// every lane of `plain_end`'s first word, of its second and of the last word it reads again
+// (strings of 64 bytes or more are codec_json_escapes.weir's); integers at each digit
+// count reach the two-digit writer. Any difference panics; the value counts the checks.
+use std::buf::{Buf};
+use std::codec::{to_json, to_json_in, to_bytes, to_bytes_in};
+use std::string::{String};
+use std::test::{assert};
+
+// `n` bytes of `a`, with `"` at `p` when `p < n`, as a JSON string's text and as `to_json`
+// writes it.
+fn escaped_at(n: usize, p: usize) -> Int with Alloc, Panic {
+    let s: Buf<u8> = Buf::new();
+    let want: Buf<u8> = Buf::new();
+    want.push(b'"');
+    for i in 0..n {
+        if i == p {
+            s.push(b'"');
+            want.extend_from_bytes(b"\\\"");
+        } else {
+            s.push(b'a');
+            want.push(b'a');
+        }
+    }
+    want.push(b'"');
+    let Ok(text) = String::from_utf8_bytes(s.as_bytes()) else { return 0 };
+    let out = to_json(&text);
+    assert(out.as_bytes() == want.as_bytes(), "to_json");
+    assert(out.len() <= out.capacity(), "bound");
+    1
+}
+
+fn strings() -> Int with Alloc, Panic {
+    let checks = 0;
+    for n in 0..18usize {
+        checks += escaped_at(n, n);
+        for p in 0..n { checks += escaped_at(n, p) }
+    }
+    checks
+}
+
+// Integers at each digit count, as JSON, and appended after a prefix in one pass (room enough)
+// and in two (no room).
+fn numbers() -> Int with Alloc, Panic {
+    let u: Buf<u64> = Buf::new();
+    let x = 1u64;
+    for k in 0..19 {
+        u.push(x - 1);
+        u.push(x);
+        x *= 10;
+        if k == 18 { u.push(18446744073709551615) };
+    }
+    let want = b"[0,1,9,10,99,100,999,1000,9999,10000,99999,100000,999999,1000000,9999999,10000000,99999999,100000000,999999999,1000000000,9999999999,10000000000,99999999999,100000000000,999999999999,1000000000000,9999999999999,10000000000000,99999999999999,100000000000000,999999999999999,1000000000000000,9999999999999999,10000000000000000,99999999999999999,100000000000000000,999999999999999999,1000000000000000000,18446744073709551615]";
+    assert(to_json(&u).as_bytes() == want, "u64");
+    let i: Buf<i64> = Buf::new();
+    i.push(-1);
+    i.push(-10);
+    i.push(-9223372036854775807 - 1);
+    assert(to_json(&i).as_bytes() == b"[-1,-10,-9223372036854775808]", "i64");
+    let roomy: Buf<u8> = Buf::with_capacity(4096);
+    roomy.push(b'>');
+    to_json_in(&mut roomy, &u);
+    let tight: Buf<u8> = Buf::new();
+    tight.push(b'>');
+    to_json_in(&mut tight, &u);
+    let r = roomy.as_bytes();
+    assert(&r[1..] == want && r == tight.as_bytes(), "to_json_in");
+    3
+}
+
+// `to_bytes` sizes exactly; `to_bytes_in` appends what it writes, with room and without.
+fn binary() -> Int with Alloc, Panic {
+    let v: Buf<u32> = Buf::new();
+    for k in 0..100u32 { v.push(k * 7919) };
+    let b = to_bytes(&v);
+    assert(b.len() == 408 && b.capacity() == 408, "to_bytes");
+    let roomy: Buf<u8> = Buf::with_capacity(1024);
+    roomy.push(9);
+    to_bytes_in(&mut roomy, &v);
+    let tight: Buf<u8> = Buf::with_capacity(16);
+    tight.push(9);
+    to_bytes_in(&mut tight, &v);
+    let r = roomy.as_bytes();
+    assert(&r[1..] == b.as_bytes() && r == tight.as_bytes(), "to_bytes_in");
+    2
+}
+
+fn main() -> Int with Alloc, Panic {
+    strings() + numbers() + binary()
+}
+
+//> outcome: value 176
+//> trace:

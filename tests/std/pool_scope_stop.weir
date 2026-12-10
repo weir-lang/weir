@@ -1,0 +1,32 @@
+// `stop()` during a `std::task::Scope` on `std::task::Pool`'s two workers: the body stops the
+// pool inside the scope, so each task is cancelled at its next suspension (one parks, one
+// yields) and neither adds; the scope's wait is never cancelled, and answers once they have
+// ended. The body then runs on to its own next suspension, where it is cancelled. Every
+// interleaving ends in the one value (`scope_programs_explore_one_outcome`).
+use std::task::{Pool, Scope};
+
+fn main() -> Int with Alloc, Reactor, Sys, Threads {
+    let out = atomic(0);
+    with Pool(slots(), 2, atomic(false)) {
+        with Scope(open()) {
+            let w = waker();
+            fork(|| {
+                park(w);
+                let _ = out.fetch_add(100, SeqCst);
+            });
+            fork(|| {
+                yield_now();
+                let _ = out.fetch_add(10, SeqCst);
+            });
+            stop()
+        };
+        let _ = out.fetch_add(1, SeqCst);
+        event("joined");
+        yield_now();
+        event("not reached")
+    };
+    out.load(SeqCst)
+}
+
+//> outcome: value 1
+//> trace: joined

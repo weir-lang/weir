@@ -1,0 +1,39 @@
+// Two `std::task::Scope`s waiting at once on one `std::task::Pool` worker (the review's finding 2,
+// pinned as `Pool`'s doc states it). `B2`, a spawned task, waits in its scope for `T2`, parked on
+// `w2`, which `B1`, the body, wakes after its own scope's `with`; `B1`'s scope waits for `T1`,
+// parked on `w1`, which no task wakes. Once every task waits the pool cancels the parked task of a
+// group whose wait is parked whose key was made first: `T2`, as `w2` was made before `w1`. Then
+// `T1`; `B1` wakes `w2`, a key already spent, and neither task adds. The executor cannot know
+// which key a waiting scope's code wakes after its wait. Every interleaving ends in the one value
+// (`scope_programs_explore_one_outcome`).
+use std::task::{Pool, Scope};
+
+fn main() -> Int with Alloc, Reactor, Sys, Threads {
+    let out = atomic(0);
+    with Pool(slots(), 1, atomic(false)) {
+        let w2 = waker();
+        let w1 = waker();
+        spawn(|| {
+            with Scope(open()) {
+                fork(|| {
+                    park(w2);
+                    let _ = out.fetch_add(100, SeqCst);
+                    event("T2 ran")
+                })
+            };
+            event("B2 joined")
+        });
+        with Scope(open()) {
+            fork(|| {
+                park(w1);
+                let _ = out.fetch_add(1000, SeqCst);
+            })
+        };
+        event("B1 joined");
+        wake(w2)
+    };
+    out.load(SeqCst)
+}
+
+//> outcome: value 0
+//> trace: B2 joined, B1 joined

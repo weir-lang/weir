@@ -1,0 +1,380 @@
+//! A hash set, [`HashSet`], of any `K: Hash + Eq` (see `std::cmp`), in any region: the keys of
+//! a [`std::map::HashMap`] with no values. As there, methods that may grow the table ask for
+//! `Alloc` in the set's region (`new`, `with_capacity`, `insert`, `extend`, `reserve`), those that
+//! destroy keys ask for `Free` there (`remove`, `retain`, `clear`), and lookups, iteration and
+//! the set operations need no capability. `union`, `intersection`, `difference` and
+//! `symmetric_difference` are lazy iterators over borrowed keys, as Rust's are: collect them
+//! into a set with `extend` and a clone of each key where one is wanted.
+// A `HashMap<K, Unit>`: the map's table and probe code, one instance per key type shared with
+// the maps of that key (decision 4850).
+use clone::{Clone};
+use cmp::{Eq, Hash};
+use debug::{Debug};
+use default::{Default};
+use option::{};
+use string::{Fmt, put_str};
+use map::{HashMap, MapKeys, MapDrain, MapIntoIter};
+use iter::{Iterator};
+use rand::{Random};
+use tuple::{};
+
+/// A hash set of `K`, over [`std::map::HashMap`]'s table: lookup, insert and remove are expected
+/// O(1) (insert amortised), and iteration visits the keys in insertion order until a
+/// [`HashSet::remove`], which moves the last key into the hole. Keys are hashed as the map's
+/// are: fixed secrets for [`HashSet::new`], a secret seed for [`HashSet::new_randomized`] and
+/// [`HashSet::with_seed`] (for keys an attacker chooses). At most 3 · 2^30 keys.
+pub struct HashSet<K> {
+    map: HashMap<K, Unit>,
+}
+
+impl<K> HashSet<K> {
+    /// The number of keys.
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    /// `true` when the set has no keys.
+    pub fn is_empty(&self) -> Bool {
+        self.map.is_empty()
+    }
+
+    /// How many keys the set holds before an insert grows its table.
+    pub fn capacity(&self) -> usize {
+        self.map.capacity()
+    }
+
+    /// Calls `f` on every key, in iteration order (see [`HashSet`]).
+    pub fn for_each(&self, f: fn(&K)) {
+        self.map.for_each(|k: &K, _v: &Unit| f(k))
+    }
+
+    /// An iterator over the keys as `&K`, in insertion order until a `remove`, for any `K`
+    /// (`.copied()` for copies of `copy` keys). It and its items borrow the set.
+    pub fn iter(&self) -> SetIter<K> {
+        SetIter { keys: self.map.keys() }
+    }
+}
+
+/// The iterator `HashSet::iter` returns: `&K` borrows of the keys.
+pub struct SetIter<K>: forget {
+    keys: MapKeys<K, Unit>,
+}
+
+impl<K> Iterator for SetIter<K> {
+    type Item = &K;
+
+    fn next(&mut self) -> Option<&K> {
+        self.keys.next()
+    }
+}
+
+impl<K: Hash + Eq> HashSet<K> {
+    /// `true` when the set holds a key equal to `k`. Expected O(1).
+    pub fn contains(&self, k: &K) -> Bool {
+        self.map.contains_key(k)
+    }
+
+    /// The stored key equal to `k`, or `None`. Expected O(1).
+    pub fn get(&self, k: &K) -> Option<&{self} K> {
+        match self.map.get_key_value(k) {
+            Some(p) => Some(p.0),
+            None => None,
+        }
+    }
+
+    /// `true` when every key of `self` is in `o`. O(len) expected.
+    pub fn is_subset(&self, o: &HashSet<K>) -> Bool {
+        if self.len() > o.len() { return false };
+        for k in self.iter() { if !o.contains(k) { return false } };
+        true
+    }
+
+    /// `true` when every key of `o` is in `self`. O(o.len()) expected.
+    pub fn is_superset(&self, o: &HashSet<K>) -> Bool {
+        o.is_subset(self)
+    }
+
+    /// `true` when no key is in both sets. O(min(len)) expected: the smaller set is walked.
+    pub fn is_disjoint(&self, o: &HashSet<K>) -> Bool {
+        let (small, big) = if self.len() <= o.len() { (self, o) } else { (o, self) };
+        for k in small.iter() { if big.contains(k) { return false } };
+        true
+    }
+
+    /// The keys of `self`, then those of `o` that `self` lacks, as `&K` borrows of either set:
+    /// each key of the union once. Lazy, O(1) expected a pull.
+    pub fn union(&self, o: &HashSet<K>) -> Union<K> {
+        Union { a: self.map.keys(), b: o.map.keys(), first: self, in_a: true }
+    }
+
+    /// The keys of `self` that `o` holds too, in `self`'s order. Lazy: one lookup in `o` a pull.
+    pub fn intersection(&self, o: &HashSet<K>) -> Intersection<K> {
+        Intersection { a: self.map.keys(), b: o }
+    }
+
+    /// The keys of `self` that `o` lacks, in `self`'s order. Lazy: one lookup in `o` a pull.
+    pub fn difference(&self, o: &HashSet<K>) -> Difference<K> {
+        Difference { a: self.map.keys(), b: o }
+    }
+
+    /// The keys in exactly one of the sets: those of `self` that `o` lacks, then those of `o`
+    /// that `self` lacks. Lazy: one lookup a pull.
+    pub fn symmetric_difference(&self, o: &HashSet<K>) -> SymmetricDifference<K> {
+        SymmetricDifference { a: self.map.keys(), b: o.map.keys(), sa: self, sb: o, in_a: true }
+    }
+}
+
+/// The iterator `HashSet::union` returns.
+pub struct Union<K>: forget {
+    a: MapKeys<K, Unit>,
+    b: MapKeys<K, Unit>,
+    first: &HashSet<K>,
+    in_a: Bool,
+}
+
+impl<K: Hash + Eq> Iterator for Union<K> {
+    type Item = &K;
+
+    fn next(&mut self) -> Option<&K> {
+        if self.in_a {
+            if let Some(k) = self.a.next() { return Some(k) };
+            self.in_a = false;
+        };
+        loop {
+            let Some(k) = self.b.next() else { return None };
+            if !self.first.contains(k) { return Some(k) }
+        }
+    }
+}
+
+/// The iterator `HashSet::intersection` returns.
+pub struct Intersection<K>: forget {
+    a: MapKeys<K, Unit>,
+    b: &HashSet<K>,
+}
+
+impl<K: Hash + Eq> Iterator for Intersection<K> {
+    type Item = &K;
+
+    fn next(&mut self) -> Option<&K> {
+        loop {
+            let Some(k) = self.a.next() else { return None };
+            if self.b.contains(k) { return Some(k) }
+        }
+    }
+}
+
+/// The iterator `HashSet::difference` returns.
+pub struct Difference<K>: forget {
+    a: MapKeys<K, Unit>,
+    b: &HashSet<K>,
+}
+
+impl<K: Hash + Eq> Iterator for Difference<K> {
+    type Item = &K;
+
+    fn next(&mut self) -> Option<&K> {
+        loop {
+            let Some(k) = self.a.next() else { return None };
+            if !self.b.contains(k) { return Some(k) }
+        }
+    }
+}
+
+/// The iterator `HashSet::symmetric_difference` returns.
+pub struct SymmetricDifference<K>: forget {
+    a: MapKeys<K, Unit>,
+    b: MapKeys<K, Unit>,
+    sa: &HashSet<K>,
+    sb: &HashSet<K>,
+    in_a: Bool,
+}
+
+impl<K: Hash + Eq> Iterator for SymmetricDifference<K> {
+    type Item = &K;
+
+    fn next(&mut self) -> Option<&K> {
+        if self.in_a {
+            loop {
+                let Some(k) = self.a.next() else { break };
+                if !self.sb.contains(k) { return Some(k) }
+            };
+            self.in_a = false;
+        };
+        loop {
+            let Some(k) = self.b.next() else { return None };
+            if !self.sa.contains(k) { return Some(k) }
+        }
+    }
+}
+
+impl<K: Hash + Eq + drops {Free}, r> HashSet<K> in r {
+    /// Removes the key equal to `k` and answers whether there was one. The stored key is
+    /// destroyed, hence `with Free`. The last key moves into the removed one's place.
+    pub fn remove(&mut self, k: &K) -> Bool with Free in r {
+        self.map.remove(k).is_some()
+    }
+
+    /// Removes the key equal to `k` and answers the stored key, or `None`; it destroys nothing.
+    pub fn take(&mut self, k: &K) -> Option<K> {
+        let (key, _u) = self.map.remove_entry(k)?;
+        Some(key)
+    }
+
+    /// Keeps the keys `keep` accepts, in their order, and destroys the others (`with Free`).
+    /// O(len), then one re-index of the table when a key went.
+    pub fn retain(&mut self, keep: fn(&K) -> Bool) with Free in r {
+        self.map.retain(|k: &K, _v: &mut Unit| keep(k))
+    }
+
+    /// Destroys every key (`with Free`) and keeps the table's memory for reuse.
+    pub fn clear(&mut self) with Free in r {
+        self.map.clear()
+    }
+}
+
+impl<K: drops {Free}, r> HashSet<K> in r {
+    /// Takes every key out into an iterator of keys by value, in the order of
+    /// [`HashSet::iter`], leaving the set empty with its memory. Keys an early `break` leaves
+    /// are destroyed when the iterator is dropped.
+    pub fn drain(&mut self) -> SetDrain<K> in r {
+        SetDrain { d: self.map.drain() }
+    }
+
+    /// Consumes the set into an iterator of its keys by value, in the order of
+    /// [`HashSet::iter`]. Dropping it destroys the keys left and frees the set's memory.
+    pub fn into_iter(self) -> SetIntoIter<K> in r {
+        let HashSet { map } = self;
+        SetIntoIter { it: map.into_iter() }
+    }
+}
+
+/// The iterator `HashSet::drain` returns: the keys by value, holding the emptied set's loan.
+pub struct SetDrain<K> {
+    d: MapDrain<K, Unit>,
+}
+
+impl<K> Iterator for SetDrain<K> {
+    type Item = K;
+
+    fn next(&mut self) -> Option<K> {
+        let (k, _u) = self.d.next()?;
+        Some(k)
+    }
+}
+
+/// The iterator `HashSet::into_iter` returns: the keys by value, owning those left. A pull is
+/// `with Free`, so an adapter may drop owned keys.
+pub struct SetIntoIter<K> {
+    it: MapIntoIter<K, Unit>,
+}
+
+impl<K> Iterator for SetIntoIter<K> {
+    type Item = K;
+
+    fn next(&mut self) -> Option<K> with Free {
+        let (k, _u) = self.it.next()?;
+        Some(k)
+    }
+}
+
+impl<K: Hash + Eq + drops {Alloc}, r> HashSet<K> in r {
+    /// An empty set whose hasher has fixed secrets, as [`std::map::HashMap::new`]'s: the same
+    /// layout on every run. It allocates nothing until the first [`HashSet::insert`].
+    pub fn new() -> HashSet<K> in r with Alloc in r {
+        HashSet { map: HashMap::new() }
+    }
+
+    /// An empty set whose hasher is keyed by `seed` (`Hasher::with_seed`).
+    pub fn with_seed(seed: u64) -> HashSet<K> in r with Alloc in r {
+        HashSet { map: HashMap::with_seed(seed) }
+    }
+
+    /// An empty set keyed by a seed drawn from the caller's `Random`, as
+    /// [`std::map::HashMap::new_randomized`]: for keys an attacker chooses.
+    pub fn new_randomized() -> HashSet<K> in r with Alloc in r, Random {
+        HashSet { map: HashMap::new_randomized() }
+    }
+
+    /// A set that holds `n` keys without growing.
+    pub fn with_capacity(n: usize) -> HashSet<K> in r with Alloc in r {
+        HashSet { map: HashMap::with_capacity(n) }
+    }
+
+    /// Grows the table so that `additional` more keys go in without growing it again.
+    pub fn reserve(&mut self, additional: usize) with Alloc in r {
+        self.map.reserve(additional)
+    }
+
+    /// Shrinks the table and the key buffer to the smallest that hold the keys. O(len).
+    pub fn shrink_to_fit(&mut self) with Alloc in r {
+        self.map.shrink_to_fit()
+    }
+
+    /// Adds `k` and answers whether it was new: `false` when the set held an equal key, which
+    /// stays, as Rust's does, while `k` is destroyed. `with Alloc`: it may grow the table and
+    /// the key buffer. Expected O(1), amortised.
+    pub fn insert(&mut self, k: K) -> Bool with Alloc in r {
+        self.map.insert(k, ()).is_none()
+    }
+}
+
+impl<K: Hash + Eq + owned + drops {Alloc}, r> HashSet<K> in r {
+    /// Inserts each key the iterator yields, as [`HashSet::insert`] does. Amortised O(1) a key.
+    pub fn extend<I: Iterator<Item = K> + drops {Alloc}>(&mut self, it: I) with I::E, Alloc in r {
+        for k in it {
+            let _ = self.insert(k);
+        }
+    }
+
+    // Rust's `FromIterator` impl, as an inherent function of the same spelling, as
+    // `HashMap::from_iter` is (decision 10593).
+    /// The keys in a new set in region `r`, each once (Rust's `HashSet: FromIterator<K>`):
+    /// `HashSet::from_iter(keys.into_iter())`. Amortised O(1) a key.
+    pub fn from_iter<I: Iterator<Item = K> + drops {Alloc}>(it: I) -> HashSet<K> in r with
+        I::E,
+        Alloc in r,
+    {
+        let s: HashSet<K> in r = HashSet::new();
+        for k in it {
+            let _ = s.insert(k);
+        }
+        s
+    }
+}
+
+/// The empty set, in the caller's region: `HashSet::new()`, nothing reserved.
+impl<K: Hash + Eq + drops {Alloc}> Default for HashSet<K> {
+    fn default() -> HashSet<K> with Alloc {
+        HashSet::new()
+    }
+}
+
+/// The keys cloned into a fresh set with the original's hasher and order. O(len + capacity).
+impl<K: Clone> Clone for HashSet<K> {
+    fn clone(&self) -> HashSet<K> with Alloc {
+        HashSet { map: self.map.clone() }
+    }
+}
+
+/// Two sets are equal when they hold the same keys, in any order and under any hashers.
+impl<K: Hash + Eq> Eq for HashSet<K> {
+    fn eq(&self, o: &HashSet<K>) -> Bool {
+        self.len() == o.len() && self.is_subset(o)
+    }
+}
+
+/// Shown as Rust's `{:?}` shows a set, `{a, b}` with each key's `Debug` text, in iteration
+/// order; `{}` when empty. O(len), no allocation.
+impl<K: Debug> Debug for HashSet<K> {
+    fn debug(&self) with Fmt {
+        put_str("{");
+        let first = true;
+        for k in self.iter() {
+            if !first { put_str(", ") };
+            first = false;
+            k.debug()
+        };
+        put_str("}")
+    }
+}

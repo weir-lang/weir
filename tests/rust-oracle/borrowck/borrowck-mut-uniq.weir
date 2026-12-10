@@ -1,0 +1,40 @@
+// rust: tests/ui/borrowck/borrowck-mut-uniq.rs @ ec65cd52bba13d491ff65c9d218b39753755c84a
+// rust-verdict: accept
+// adapted: Weir has no `mem::swap`; each `swap(&mut values, &mut x.values)` is `values = replace(&mut x.values, values)`, the same exclusive borrow of `x.values` through `x`. The `FnMut` callback is a `fn(&Int) -> Bool` parameter and `all` an index loop; `println!` is `event`. `*x.sum += v` is written through `&mut *x.sum` because Weir refuses `*box = …` assignment (W-Type, unrelated to borrowing).
+// Writing through a box field and exclusively borrowing a field of an `&mut` struct, then lending its elements to a callback, are accepted.
+use std::buf::{Buf};
+
+struct Ints {
+    sum: Box<Int>,
+    values: Buf<Int>,
+}
+
+fn add_int(x: &mut Ints, v: Int) with Alloc, Panic {
+    let sum = &mut *x.sum;
+    *sum += v;
+    let values: Buf<Int> = Buf::new();
+    values = replace(&mut x.values, values);
+    values.push(v);
+    values = replace(&mut x.values, values);
+}
+
+fn iter_ints(x: &Ints, f: fn(&Int) -> Bool) -> Bool {
+    let l = x.values.len();
+    for i in 0..l {
+        if !f(&x.values[i]) {
+            return false;
+        }
+    }
+    true
+}
+
+fn main() -> Int with Alloc, Panic {
+    let ints: Box<Ints> = Box::new(Ints { sum: Box::new(0), values: Buf::new() });
+    add_int(&mut *ints, 22);
+    add_int(&mut *ints, 44);
+    iter_ints(&*ints, |i| {
+        event("isize");
+        true
+    });
+    *ints.sum
+}

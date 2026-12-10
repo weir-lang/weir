@@ -1,0 +1,549 @@
+// tree_fast: bench/tree's B+tree `u64 -> u64` written for speed, with `unsafe`. The same algorithm,
+// capacities and driver as ../tree_safe.weir and the Rust twin (../rust/src/bin/tree.rs); the
+// nodes are raw pages instead of structs in `Buf`s. A leaf is 128 words of one `alloc_raw` block
+// of leaves: keys in words 0..63, word 63 a `u64::MAX` sentinel, values in 64..127, the next
+// leaf's id in word 127. An inner node is 64 words of another block: keys in 0..31, word 31 the
+// sentinel, children in 32..64. Unused key slots hold `u64::MAX`, so a node's length is the count
+// of its keys below `u64::MAX` and the in-node search is a count with no branch: the ops of
+// `Search`, whose handler `main` chooses once per run, `Wide` (`Simd<u64, 8>` compares, holding
+// the `Avx2` token) where the CPU has AVX2, else `Narrow` (a scalar loop, the baseline's fastest
+// form; ../README.md, "The dispatch"). Both blocks grow by `realloc_raw`, doubling, so no insert
+// allocates a node by itself; each is allocated on a 64-byte boundary (`alloc_raw`'s alignment
+// operand, which `realloc_raw` restates), as the safe version's `align(64)` nodes are (a key
+// column off the boundary spans 9 cache lines instead of 8). `remove` leaves underfull nodes.
+// This module is the one its package lets use `unsafe` (weir.pkg).
+use std::buf::{Buf};
+use std::args::{parse_arg};
+use std::bytes::{parse_u64};
+
+const LCAP: usize = 63;
+const ICAP: usize = 31;
+const HALF: usize = 31;
+const IHALF: usize = 15;
+const LW: usize = 128;
+const IW: usize = 64;
+const DEPTH: usize = 16;
+const NONE: u64 = 18446744073709551615;
+const LINE: usize = 64;
+
+// `lp` and `ip` are the blocks of leaves and inner nodes, `lcap` and `icap` their capacities in
+// nodes, `ln` and `inn` the nodes in use.
+struct Tree: forget {
+    lp: Ptr<u64>,
+    lcap: usize,
+    ln: usize,
+    ip: Ptr<u64>,
+    icap: usize,
+    inn: usize,
+    root: usize,
+    height: usize,
+    count: u64,
+}
+
+// How many of the `w` words at `p` (a multiple of 8) are below `k`, eight lanes at a time: an
+// unsigned 64-bit compare is one AVX2 `vpcmpgtq` of sign-flipped lanes, and SSE2 has none, so this
+// form is only for code holding the `Avx2` token (at the baseline it costs 1.8× the scalar loop).
+fn simd_below(p: Ptr<u64>, w: usize, k: u64) -> usize with Avx2 {
+    let s = unsafe { ptr_slice(p, w) };
+    let kv = Simd::<u64, 8>::splat(k);
+    let one = Simd::<u64, 8>::splat(1);
+    let zero = Simd::<u64, 8>::splat(0);
+    let acc = zero;
+    for c in s.chunks_exact(8) {
+        acc +%= Simd::<u64, 8>::load(c, 0).simd_lt(kv).select(one, zero);
+    }
+    acc.reduce_wrapping_add().wrap::<usize>()
+}
+
+// How many of the `w` words at `p` are at most `k`.
+fn simd_upto(p: Ptr<u64>, w: usize, k: u64) -> usize with Avx2 {
+    let s = unsafe { ptr_slice(p, w) };
+    let kv = Simd::<u64, 8>::splat(k);
+    let one = Simd::<u64, 8>::splat(1);
+    let zero = Simd::<u64, 8>::splat(0);
+    let acc = zero;
+    for c in s.chunks_exact(8) {
+        acc +%= Simd::<u64, 8>::load(c, 0).simd_le(kv).select(one, zero);
+    }
+    acc.reduce_wrapping_add().wrap::<usize>()
+}
+
+// The baseline's counts: one compare and add per word (`cmp`/`sbb`).
+fn scalar_below(p: Ptr<u64>, w: usize, k: u64) -> usize {
+    let c: usize = 0;
+    for i in 0..w {
+        if rd(p, i) < k { c +%= 1 };
+    }
+    c
+}
+
+fn scalar_upto(p: Ptr<u64>, w: usize, k: u64) -> usize {
+    let c: usize = 0;
+    for i in 0..w {
+        if rd(p, i) <= k { c +%= 1 };
+    }
+    c
+}
+
+// The in-node counts, the hot path's instructions.
+effect Search {
+    fn below(p: Ptr<u64>, w: usize, k: u64) -> usize;
+    fn upto(p: Ptr<u64>, w: usize, k: u64) -> usize;
+}
+
+handler Wide for Search with Avx2 {
+    fn below(p, w, k) {
+        simd_below(p, w, k)
+    }
+
+    fn upto(p, w, k) {
+        simd_upto(p, w, k)
+    }
+}
+
+handler Narrow for Search {
+    fn below(p, w, k) {
+        scalar_below(p, w, k)
+    }
+
+    fn upto(p, w, k) {
+        scalar_upto(p, w, k)
+    }
+}
+
+fn rd(p: Ptr<u64>, i: usize) -> u64 {
+    unsafe { ptr_read(ptr_offset(p, i)) }
+}
+
+fn wr(p: Ptr<u64>, i: usize, v: u64) {
+    unsafe { ptr_write(ptr_offset(p, i), v) }
+}
+
+fn id(x: u64) -> usize {
+    x.wrap::<usize>()
+}
+
+fn tag(x: usize) -> u64 {
+    x.wrap::<u64>()
+}
+
+// Words `lo..hi` of `p` set to `v`.
+fn fill(p: Ptr<u64>, lo: usize, hi: usize, v: u64) {
+    for i in lo..hi { wr(p, i, v) };
+}
+
+impl Tree {
+    fn leaf(&self, x: usize) -> Ptr<u64> {
+        ptr_offset(self.lp, x *% LW)
+    }
+
+    fn inner(&self, x: usize) -> Ptr<u64> {
+        ptr_offset(self.ip, x *% IW)
+    }
+
+    // A fresh empty leaf's id; the block doubles when full.
+    fn new_leaf(&mut self) -> usize with Alloc {
+        if self.ln == self.lcap {
+            let cap = self.lcap *% 2 +% 16;
+            unsafe {
+                self.lp = realloc_raw(self.lp, self.lcap *% LW, cap *% LW, LINE);
+                self.lcap = cap;
+            };
+        };
+        let x = self.ln;
+        unsafe { self.ln = x +% 1 };
+        let p = self.leaf(x);
+        fill(p, 0, 64, NONE);
+        fill(p, 64, LW, 0);
+        wr(p, LW -% 1, NONE);
+        x
+    }
+
+    fn new_inner(&mut self) -> usize with Alloc {
+        if self.inn == self.icap {
+            let cap = self.icap *% 2 +% 16;
+            unsafe {
+                self.ip = realloc_raw(self.ip, self.icap *% IW, cap *% IW, LINE);
+                self.icap = cap;
+            };
+        };
+        let x = self.inn;
+        unsafe { self.inn = x +% 1 };
+        let p = self.inner(x);
+        fill(p, 0, 32, NONE);
+        fill(p, 32, IW, 0);
+        x
+    }
+
+    fn load(keys: &Buf<u64>) -> Tree with Alloc {
+        let n = keys.len();
+        let t = unsafe {
+            Tree {
+                lp: alloc_raw::<u64>(0, LINE),
+                lcap: 0,
+                ln: 0,
+                ip: alloc_raw::<u64>(0, LINE),
+                icap: 0,
+                inn: 0,
+                root: 0,
+                height: 0,
+                count: tag(n),
+            }
+        };
+        let firsts: Buf<u64> = Buf::with_capacity(n / LCAP +% 1);
+        let i: usize = 0;
+        while i < n {
+            let x = t.new_leaf();
+            let p = t.leaf(x);
+            let j: usize = 0;
+            while j < LCAP && i < n {
+                let k = keys[i];
+                wr(p, j, k);
+                wr(p, 64 +% j, k ^ 0x5555);
+                j +%= 1;
+                i +%= 1;
+            }
+            wr(p, LW -% 1, tag(x +% 1));
+            firsts.push(rd(p, 0));
+        }
+        if t.ln > 0 { wr(t.leaf(t.ln -% 1), LW -% 1, NONE) };
+        let level: Buf<u64> = Buf::with_capacity(t.ln);
+        for x in 0..t.ln { level.push(tag(x)) };
+        while level.len() > 1 {
+            let up: Buf<u64> = Buf::with_capacity(level.len() / 32 +% 1);
+            let upf: Buf<u64> = Buf::with_capacity(level.len() / 32 +% 1);
+            let c: usize = 0;
+            while c < level.len() {
+                let x = t.new_inner();
+                let p = t.inner(x);
+                if c < firsts.len() { upf.push(firsts[c]) };
+                let j: usize = 0;
+                while j < 32 && c < level.len() {
+                    wr(p, 32 +% j, level[c]);
+                    if j > 0 && c < firsts.len() { wr(p, j -% 1, firsts[c]) };
+                    j +%= 1;
+                    c +%= 1;
+                }
+                up.push(tag(x));
+            }
+            level = up;
+            firsts = upf;
+            unsafe { t.height +%= 1 };
+        }
+        if level.len() > 0 { unsafe { t.root = id(level[0]) } };
+        t
+    }
+
+    fn leaf_of(&self, k: u64) -> usize with Search {
+        let x = self.root;
+        for _ in 0..self.height {
+            let p = self.inner(x);
+            x = id(rd(p, 32 +% Search.upto(p, 32, k)));
+        }
+        x
+    }
+
+    fn get(&self, k: u64) -> Option<u64> with Search {
+        let p = self.leaf(self.leaf_of(k));
+        let pos = Search.below(p, 64, k);
+        if pos < LCAP && rd(p, pos) == k { Some(rd(p, 64 +% pos)) } else { None }
+    }
+
+    // A separator `key` and its right child `kid` put at slot `at` of inner node `x`, which has
+    // room (`len` keys).
+    fn inner_put(&self, x: usize, len: usize, at: usize, key: u64, kid: u64) {
+        let p = self.inner(x);
+        unsafe {
+            ptr_move(ptr_offset(p, at), ptr_offset(p, at +% 1), len -% at);
+            ptr_move(ptr_offset(p, 33 +% at), ptr_offset(p, 34 +% at), len -% at);
+        }
+        wr(p, at, key);
+        wr(p, 33 +% at, kid);
+    }
+
+    fn insert(&mut self, k: u64, v: u64) with Alloc, Search {
+        let path_ids = [0usize; DEPTH];
+        let path_at = [0usize; DEPTH];
+        let x = self.root;
+        for d in 0..DEPTH {
+            if d == self.height { break };
+            let p = self.inner(x);
+            let at = Search.upto(p, 32, k);
+            path_ids[d] = x;
+            path_at[d] = at;
+            x = id(rd(p, 32 +% at));
+        }
+        let p = self.leaf(x);
+        let pos = Search.below(p, 64, k);
+        if pos < LCAP && rd(p, pos) == k {
+            wr(p, 64 +% pos, v);
+            return;
+        };
+        unsafe { self.count +%= 1 };
+        let len = Search.below(p, 64, NONE);
+        if len < LCAP {
+            unsafe {
+                ptr_move(ptr_offset(p, pos), ptr_offset(p, pos +% 1), len -% pos);
+                ptr_move(ptr_offset(p, 64 +% pos), ptr_offset(p, 65 +% pos), len -% pos);
+            }
+            wr(p, pos, k);
+            wr(p, 64 +% pos, v);
+        } else {
+            self.split(&path_ids, &path_at, x, pos, k, v);
+        }
+    }
+
+    // Splits full leaf `x` and puts `k` at `pos` of the half it belongs to.
+    fn split(
+        &mut self,
+        path_ids: &[usize; DEPTH],
+        path_at: &[usize; DEPTH],
+        x: usize,
+        pos: usize,
+        k: u64,
+        v: u64,
+    ) with Alloc, Search {
+        let right = self.new_leaf();
+        let l = self.leaf(x);
+        let r = self.leaf(right);
+        unsafe {
+            ptr_copy(ptr_offset(l, HALF), r, LCAP -% HALF);
+            ptr_copy(ptr_offset(l, 64 +% HALF), ptr_offset(r, 64), LCAP -% HALF);
+        }
+        fill(l, HALF, LCAP, NONE);
+        wr(r, LW -% 1, rd(l, LW -% 1));
+        wr(l, LW -% 1, tag(right));
+        let (t, at, len) = if pos <= HALF {
+            (l, pos, HALF)
+        } else {
+            (r, pos -% HALF, LCAP -% HALF)
+        };
+        unsafe {
+            ptr_move(ptr_offset(t, at), ptr_offset(t, at +% 1), len -% at);
+            ptr_move(ptr_offset(t, 64 +% at), ptr_offset(t, 65 +% at), len -% at);
+        }
+        wr(t, at, k);
+        wr(t, 64 +% at, v);
+        self.grow(path_ids, path_at, rd(r, 0), tag(right));
+    }
+
+    // Puts separator `sep` with right child `kid` into the parents along the path, splitting
+    // full inner nodes, and a new root above the old one when the root split.
+    fn grow(&mut self, path_ids: &[usize; DEPTH], path_at: &[usize; DEPTH], sep: u64, kid: u64) with
+        Alloc,
+        Search,
+    {
+        let level = if self.height < DEPTH { self.height } else { DEPTH };
+        while level > 0 {
+            level -= 1;
+            if level >= DEPTH { break };
+            let x = path_ids[level];
+            let at = path_at[level];
+            let len = Search.below(self.inner(x), 32, NONE);
+            if len < ICAP {
+                self.inner_put(x, len, at, sep, kid);
+                return;
+            };
+            let right = self.new_inner();
+            let m = self.inner(x);
+            let r = self.inner(right);
+            let up = rd(m, IHALF);
+            unsafe {
+                ptr_copy(ptr_offset(m, IHALF +% 1), r, ICAP -% IHALF -% 1);
+                ptr_copy(ptr_offset(m, 33 +% IHALF), ptr_offset(r, 32), 32 -% IHALF -% 1);
+            }
+            fill(m, IHALF, ICAP, NONE);
+            if at <= IHALF {
+                self.inner_put(x, IHALF, at, sep, kid);
+            } else {
+                self.inner_put(right, ICAP -% IHALF -% 1, at -% IHALF -% 1, sep, kid);
+            }
+            sep = up;
+            kid = tag(right);
+        }
+        let root = self.new_inner();
+        let p = self.inner(root);
+        wr(p, 0, sep);
+        wr(p, 32, tag(self.root));
+        wr(p, 33, kid);
+        unsafe {
+            self.root = root;
+            self.height +%= 1;
+        };
+    }
+
+    fn remove(&mut self, k: u64) -> Option<u64> with Search {
+        let p = self.leaf(self.leaf_of(k));
+        let pos = Search.below(p, 64, k);
+        if pos >= LCAP || rd(p, pos) != k { return None };
+        let v = rd(p, 64 +% pos);
+        let len = Search.below(p, 64, NONE);
+        unsafe {
+            ptr_move(ptr_offset(p, pos +% 1), ptr_offset(p, pos), len -% pos -% 1);
+            ptr_move(ptr_offset(p, 65 +% pos), ptr_offset(p, 64 +% pos), len -% pos -% 1);
+        }
+        wr(p, len -% 1, NONE);
+        unsafe { self.count -%= 1 };
+        Some(v)
+    }
+
+    // The sum of the values of the first `n` keys at or after `from`.
+    fn scan(&self, from: u64, n: usize) -> u64 with Search {
+        let x = self.leaf_of(from);
+        let p = self.leaf(x);
+        let i = Search.below(p, 64, from);
+        let s: u64 = 0;
+        let left = n;
+        loop {
+            let len = Search.below(p, 64, NONE);
+            while i < len && left > 0 {
+                s +%= rd(p, 64 +% i);
+                i +%= 1;
+                left -%= 1;
+            }
+            let nx = rd(p, LW -% 1);
+            if left == 0 || nx == NONE { return s };
+            p = self.leaf(id(nx));
+            i = 0;
+        }
+    }
+}
+
+// splitmix64.
+fn next(st: &mut u64) -> u64 {
+    *st +%= 0x9E3779B97F4A7C15;
+    let z = *st;
+    z = (z ^ (z >> 30)) *% 0xBF58476D1CE4E5B9;
+    z = (z ^ (z >> 27)) *% 0x94D049BB133111EB;
+    z ^ (z >> 31)
+}
+
+// A key index drawn from an approximate Zipf(1) over ranks (../rust/src/workload.rs `zipf`).
+fn zipf(st: &mut u64, lg: u64, mask: u64) -> usize with Panic {
+    let e = next(st) % lg;
+    let base: u64 = 1u64 << e;
+    let rank = base + (next(st) & (base - 1)) - 1;
+    id((rank *% 0x9E3779B97F4A7C15) & mask)
+}
+
+// The `i`th argument as a decimal number.
+fn num(i: usize) -> u64 with Env, Panic {
+    parse_arg(i, parse_u64).expect("usage: <log2 n> <dist 0|1> <mode 0..6> <ops>")
+}
+
+// The randomized test (mode 6): `ops` random inserts, removes, gets and scans over keys below
+// `4 << lg`, each checked against a model, a sorted `Buf` of pairs.
+fn check(lg: u64, ops: u64) -> u64 with Alloc, Panic, Search {
+    let st: u64 = lg;
+    let span = 4u64 << lg;
+    let first: Buf<u64> = Buf::new();
+    for i in 0..(1u64 << lg) { first.push(i * 4) };
+    let t = Tree::load(&first);
+    let mk: Buf<u64> = Buf::new();
+    let mv: Buf<u64> = Buf::new();
+    for i in 0..first.len() {
+        mk.push(first[i]);
+        mv.push(first[i] ^ 0x5555);
+    }
+    let sum: u64 = 0;
+    for _ in 0..ops {
+        let k = next(&mut st) % span;
+        let op = next(&mut st) % 8;
+        // The model's slot for `k`: the first key at or above it.
+        let p: usize = 0;
+        while p < mk.len() && mk[p] < k { p += 1 };
+        let present = p < mk.len() && mk[p] == k;
+        if op < 3 {
+            t.insert(k, k +% op);
+            if present {
+                mv[p] = k +% op
+            } else {
+                mk.insert(p, k);
+                mv.insert(p, k +% op);
+            }
+        } else if op < 5 {
+            let got = t.remove(k);
+            if present {
+                if got != Some(mv[p]) { Panic.panic("remove answered another value") };
+                let _ = mk.remove(p);
+                let _ = mv.remove(p);
+            } else if got.is_some() {
+                Panic.panic("remove found an absent key")
+            };
+        } else if op < 7 {
+            let want = if present { Some(mv[p]) } else { None };
+            if t.get(k) != want { Panic.panic("get disagrees with the model") };
+        } else {
+            let w: u64 = 0;
+            let q = p;
+            while q < mk.len() && q < p + 10 {
+                w +%= mv[q];
+                q += 1;
+            }
+            if t.scan(k, 10) != w { Panic.panic("scan disagrees with the model") };
+            sum +%= w;
+        }
+        if t.count != tag(mk.len()) { Panic.panic("count disagrees with the model") };
+    }
+    sum +% t.count
+}
+
+// The dispatch, once per run and above every loop: a function compiled with a feature is never
+// inlined into code without it, so the token is held around the whole run, not tested per count.
+fn main() -> i64 with Alloc, Panic, Env, Cpu {
+    let lg = num(0);
+    let dist = num(1);
+    let mode = num(2);
+    let ops = num(3);
+    if Cpu.avx2() {
+        with HasAvx2 { with Wide { run(lg, dist, mode, ops) } }
+    } else {
+        with Narrow { run(lg, dist, mode, ops) }
+    }
+}
+
+fn run(lg: u64, dist: u64, mode: u64, ops: u64) -> i64 with Alloc, Panic, Search {
+    if mode == 6 { return check(lg, ops).wrap::<i64>() };
+    let n: usize = 1usize << lg;
+    let mask = tag(n) - 1;
+    let st: u64 = lg * 7 + dist;
+    let keys: Buf<u64> = Buf::with_capacity(n);
+    let k: u64 = 0;
+    for i in 0..n {
+        if dist == 0 { k = 2 * tag(i) } else { k += 2 + 2 * (next(&mut st) & 1023) };
+        keys.push(k);
+    }
+    let sum = keys[n - 1] ^ keys[n / 2];
+    if mode == 0 { return sum.wrap::<i64>() };
+    let t = Tree::load(&keys);
+    sum +%= t.count;
+    if mode == 2 {
+        for _ in 0..ops {
+            let k = keys[id(next(&mut st) & mask)];
+            sum +%= t.get(k).unwrap_or(7);
+        }
+    } else if mode == 3 {
+        for _ in 0..ops {
+            let k = keys[id(next(&mut st) & mask)] + 1;
+            t.insert(k, k ^ 0x5555);
+        }
+        sum +%= t.count;
+    } else if mode == 4 {
+        for _ in 0..ops {
+            let k = keys[id(next(&mut st) & mask)];
+            sum +%= t.scan(k, 100);
+        }
+    } else if mode == 5 {
+        for _ in 0..ops {
+            let j = zipf(&mut st, lg, mask);
+            if next(&mut st) % 100 < 5 {
+                let k = keys[j] + 1;
+                t.insert(k, k ^ 0x5555);
+            } else {
+                sum +%= t.get(keys[j]).unwrap_or(7);
+            }
+        }
+        sum +%= t.count;
+    };
+    sum.wrap::<i64>()
+}

@@ -1,0 +1,124 @@
+// A node's crash drops the writes it had not synced (systems.md §21.12, §21.14; `tests/std.rs`
+// `storage_bugs_found_by_search`): a log server in `net_world`, run by `std::sim::node`, appends
+// each byte a client sends to its log on the simulated disk and acknowledges it, and may crash
+// right after. `Reboot.crash` settles the disk where the crash happens (`lose_unsynced`), before
+// the unwind abandons (closes) the log, so a write no `sync` made durable is lost (the common arm),
+// torn or kept, and the restarted server appends after what survived. The test reads the log
+// once the world has ended: fewer bytes than were acknowledged is the bug (value -2), found by
+// `Search(1)` with the crash alone. Syncing each byte before acknowledging it (`tests/std.rs`
+// makes that change) passes every history.
+use std::fs::{Writer};
+use std::memfs::{MemFs, root};
+use std::net::{Addr, Net, Socket, listen, accept, connect, recv, send, close};
+use std::rand::{Draw};
+use std::sim::{net_world, node, crash_point, disk_root, Crash, Network, Draws};
+
+const PORT: u16 = 7302;
+
+// Appends byte `b` to `log`, at its end `at`: whether it was written. The bug: no `sync` before
+// the acknowledgement that follows.
+fn append(log: &Writer, b: &[u8], at: usize) -> Bool with Net {
+    log.write_at(b, at) == Ok(1)
+}
+
+// Serves the connections on `l`, appending each byte received to `log` and acknowledging it,
+// then may crash, `crash` in a hundred.
+fn serve(l: &Fd, log: &Writer, crash: Int) with Net, Draw, Crash {
+    let serving = true;
+    while serving {
+        match accept(l) {
+            Ok(c) => {
+                let s = Socket { fd: c };
+                let b = [0u8; 1];
+                let Ok(1) = recv(&s.fd, &mut b) else { continue };
+                let Ok(at) = log.size() else { continue };
+                if append(log, &b, at) { if let Ok(1) = send(&s.fd, b"k") { crash_point(crash) } }
+            },
+            Err(Cancelled) => serving = false,
+            Err(_) => (),
+        }
+    }
+}
+
+// One boot of the server: its log opened in the root, its name made durable, then served until
+// the world stops.
+fn server(crash: Int) with Net, Draw, Crash, Alloc {alloc: tail} portable, Loopback portable {
+    let Ok(d) = disk_root() else { return };
+    let Ok(log) = d.open_or_create(b"wal") else { return };
+    if let Ok(_) = d.sync() {
+        if let Ok(l) = listen(Addr::loopback(PORT), 8) {
+            serve(&l, &log, crash) on_abort {
+                close(l);
+            };
+            close(l);
+        }
+    };
+    let _c = log.close();
+}
+
+// Sends byte `b` until it is acknowledged, at most four times, a tick apart: whether it was.
+fn put(b: u8) -> Bool with Net {
+    let tries = 0;
+    let done = false;
+    while !done && tries < 4 {
+        sleep(1);
+        if let Ok(fd) = connect(Addr::loopback(PORT)) {
+            let s = Socket { fd: fd };
+            let m = [b; 1];
+            if let Ok(1) = send(&s.fd, &m) {
+                if let Ok(1) = recv(&s.fd, &mut m) { done = m[0] == b'k' }
+            }
+        };
+        tries +%= 1
+    };
+    done
+}
+
+// The log's length on the disk the world left: -1 when it cannot be read.
+fn logged() -> Int with Alloc {alloc: tail} portable, Loopback portable {
+    let n = -1;
+    with MemFs(slots()) {
+        if let Ok(d) = root() {
+            if let Ok(b) = d.read_all(b"wal") { n = b.len.wrap::<Int>() };
+            let _r = d.remove(b"wal");
+        }
+    };
+    n
+}
+
+// One session: three bytes put, then the log checked against what was acknowledged: how many
+// bytes it holds, -2 when it lost an acknowledged one.
+fn session(draws: Draws, crash: Int) -> Int with
+    Alloc {alloc: tail} portable,
+    Loopback portable,
+    Panic,
+{
+    let acked = atomic(0);
+    let boots = atomic(0);
+    net_world(0, draws, Network { fail: 0, short: 0, latency: 0, cut: 0 }, || {
+        spawn(|| -> Unit {
+            let _ = node(|| {
+                let _ = boots.fetch_add(1, SeqCst);
+                server(crash)
+            });
+        });
+        let i = 0;
+        while i < 3 {
+            if put(b'a' +% i.wrap::<u8>()) {
+                let _ = acked.fetch_add(1, SeqCst);
+            };
+            i += 1
+        };
+        stop();
+    });
+    if boots.load(SeqCst) > 1 { event("restarted") };
+    let n = logged();
+    if n < acked.load(SeqCst) { -2 } else { n }
+}
+
+fn main() -> Int with Alloc, Loopback, Panic {
+    session(Draws::Search(1), 1)
+}
+
+//> outcome: value 3
+//> trace:

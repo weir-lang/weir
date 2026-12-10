@@ -1,0 +1,45 @@
+// `std::sync`'s timed waits under `std::task::Pool` on two workers, small enough for `weir
+// explore` to run every interleaving (`tests/std.rs`, under sleep sets): a sender sends one value
+// after a 5 ns sleep while a receiver waits for it with a 5 ns `recv_timeout`, so the value and
+// the deadline race, and a notifier calls `notify_one` while a waiter's 5 ns `notified_timeout`
+// runs out. Whichever comes first, nothing is lost: the value is received by the timed wait or
+// left in the channel for the `try_recv` after the pool, and the notification is taken by the
+// timed wait or kept for the `notified_timeout` after it, never both and never neither. The
+// outcome is 11 on every path: one value, one notification.
+use std::sync::{Channel, Notify};
+use std::task::{Pool};
+use std::time::{Clock, Duration};
+
+fn main() -> Int with Alloc, Lock, Reactor, Sys, Threads {
+    let c: Channel<Int> = Channel::new(1);
+    let n = Notify::new();
+    let got = atomic(0);
+    with Pool(slots(), 2, atomic(false)) {
+        spawn(|| {
+            Clock.sleep(5);
+            let _ = c.send(1);
+            n.notify_one()
+        });
+        spawn(|| {
+            if let Ok(v) = c.recv_timeout(Duration::from_nanos(5)) {
+                let _ = got.fetch_add(v, SeqCst);
+            };
+            if n.notified_timeout(Duration::from_nanos(5)) {
+                let _ = got.fetch_add(10, SeqCst);
+            }
+        })
+    };
+    // What the timed waits left: the value still in the channel, the notification still kept.
+    with Pool(slots(), 1, atomic(false)) {
+        if let Ok(v) = c.try_recv() {
+            let _ = got.fetch_add(v, SeqCst);
+        };
+        if n.notified_timeout(Duration::ZERO) {
+            let _ = got.fetch_add(10, SeqCst);
+        }
+    };
+    got.load(SeqCst)
+}
+
+//> outcome: value 11
+//> trace:

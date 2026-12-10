@@ -1,0 +1,142 @@
+// `std::durable` over a journal whose reads fail. The first boot charges 5 and journals the
+// answer; the second boot runs the same workflow with every `read_at` failing with `EIO`. A failed
+// read is no end of the journal: `JournalFile` halts there, so the charge the journal holds is not
+// made again (one `charged` in the trace).
+use std::fs::{Fs, Dir};
+use std::memfs::{MemFs, root};
+use std::durable::{Durable, JournalFile, Position, open_journal};
+
+effect Shop {
+    once fn charge(cents: Int) -> Int;
+}
+
+// A payment service outside the machine: its total charged.
+handler Stripe(total: &Atomic<Int>): shared for Shop {
+    once fn charge(cents) cont k {
+        event("charged");
+        resume k(self.total.fetch_add(cents, SeqCst) +% cents)
+    }
+}
+
+// Every op of `Fs` forwarded to the next handler out, but a `read_at` fails with `EIO` once
+// `fail` is set.
+handler Reads(fail: &Atomic<Bool>): shared strict cross for Fs with Fs portable, Alloc portable {
+    once fn open_errno(dir: &Fd, path: &[u8], flags: Int) cont k {
+        let r = open_errno(dir, path, flags) on_abort {
+            cancel k;
+        };
+        resume k(r)
+    }
+    once fn read_at_errno(f: &Fd, b: &mut [u8], off: usize) cont k {
+        if self.fail.load(SeqCst) {
+            resume k(Err(5))
+        } else {
+            let r = read_at_errno(f, b, off) on_abort {
+                cancel k;
+            };
+            resume k(r)
+        }
+    }
+    once fn write_at_errno(f: &Fd, b: &[u8], off: usize) cont k {
+        let r = write_at_errno(f, b, off) on_abort {
+            cancel k;
+        };
+        resume k(r)
+    }
+    once fn sync_errno(f: &Fd) cont k {
+        let r = sync_errno(f) on_abort {
+            cancel k;
+        };
+        resume k(r)
+    }
+    once fn size_errno(f: &Fd) cont k {
+        let r = size_errno(f) on_abort {
+            cancel k;
+        };
+        resume k(r)
+    }
+    once fn mkdir_errno(dir: &Fd, path: &[u8]) cont k {
+        let r = mkdir_errno(dir, path) on_abort {
+            cancel k;
+        };
+        resume k(r)
+    }
+    once fn remove_errno(dir: &Fd, path: &[u8]) cont k {
+        let r = remove_errno(dir, path) on_abort {
+            cancel k;
+        };
+        resume k(r)
+    }
+    once fn rename_errno(dir: &Fd, from: &[u8], to: &[u8]) cont k {
+        let r = rename_errno(dir, from, to) on_abort {
+            cancel k;
+        };
+        resume k(r)
+    }
+    once fn list_errno(dir: &Fd, b: &mut [u8], at: usize) cont k {
+        let r = list_errno(dir, b, at) on_abort {
+            cancel k;
+        };
+        resume k(r)
+    }
+    once fn metadata_errno(dir: &Fd, path: &[u8], b: &mut [u8]) cont k {
+        let r = metadata_errno(dir, path, b) on_abort {
+            cancel k;
+        };
+        resume k(r)
+    }
+    once fn symlink_metadata_errno(dir: &Fd, path: &[u8], b: &mut [u8]) cont k {
+        let r = symlink_metadata_errno(dir, path, b) on_abort {
+            cancel k;
+        };
+        resume k(r)
+    }
+    once fn fd_metadata_errno(f: &Fd, b: &mut [u8]) cont k {
+        let r = fd_metadata_errno(f, b) on_abort {
+            cancel k;
+        };
+        resume k(r)
+    }
+    once fn read_link_errno(dir: &Fd, path: &[u8], b: &mut [u8]) cont k {
+        let r = read_link_errno(dir, path, b) on_abort {
+            cancel k;
+        };
+        resume k(r)
+    }
+    once fn symlink_errno(dir: &Fd, original: &[u8], link: &[u8]) cont k {
+        let r = symlink_errno(dir, original, link) on_abort {
+            cancel k;
+        };
+        resume k(r)
+    }
+    linear fn close_errno(fd: Fd) cont k {
+        resume k(close_errno(fd))
+    }
+}
+
+// One boot: the workflow, one charge of 5, resumed from the journal beneath `d`.
+fn boot(d: &Dir, total: &Atomic<Int>) -> Int with Fs, Alloc {alloc: tail} portable, Panic portable {
+    let Ok(f) = open_journal(d, b"journal") else { return -1 };
+    let pos = Position::new();
+    let r = with JournalFile(&f, &pos) {
+        with Stripe(total) { with Durable::<Shop> { charge(5) } }
+    };
+    let _ = f.close();
+    r
+}
+
+fn main() -> Int with Alloc, Loopback, Panic {
+    let total = atomic(0);
+    let fail = atomic(false);
+    with MemFs(slots()) {
+        if let Ok(d) = root() {
+            let _first = with Reads(&fail) { boot(&d, &total) };
+            fail.store(true, SeqCst);
+            let _again = with Reads(&fail) { boot(&d, &total) };
+        }
+    };
+    total.load(SeqCst)
+}
+
+//> outcome: halt "durable: the journal could not be read" at 121:13
+//> trace: charged, fatal:durable: the journal could not be read

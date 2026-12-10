@@ -1,0 +1,43 @@
+// Builds three nodes. Where the memory comes from is not its business.
+fn build() -> Int with Alloc {
+    let a = new Node { v: 1 };
+    let b = new Node { v: 2 };
+    let c = new Node { v: 3 };
+    a.v +% b.v +% c.v
+}
+
+// A policy, written as a handler: `left` allocations, then none.
+handler Quota(mut left: Int) for Alloc in up -> Option<Int> with up: Alloc {
+    fallible fn alloc(l: Layout) {
+        if self.left > 0 {
+            self.left -%= 1;
+            up.alloc(l)
+        } else {
+            event("out of memory");
+            abort(None)
+        }
+    }
+    fn free(p: Mem) {
+        up.free(p)
+    }
+    fn resize(p: &mut Mem, l: Layout) {
+        up.resize(p, l)
+    }
+}
+
+fn main() -> Int with Alloc {
+    let plain = build();
+    let scratch = arena();
+    let bump = with scratch { build() };
+    let capped = with Quota(2) { Some(build()) };
+    plain +% bump +% capped.unwrap_or(0)
+}
+
+// ---
+struct Node {
+    v: Int,
+}
+
+//$ run
+//> outcome: value 12
+//> trace: out of memory

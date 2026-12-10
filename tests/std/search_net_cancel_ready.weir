@@ -1,0 +1,132 @@
+// What a cancel readies never takes another task's place in `net_world` (decision 4595). The world
+// runs the task a round chose by `slot_take`, which hands out the head of the ready queue, so a
+// round that cancels tasks (each one's cleanup runs, and may spawn or wake one) must collect what
+// that readied before it chooses. `spawned`: stopping, the world cancels a sleeper whose cleanup
+// spawns a task while the server's `accept` is in flight; the round that reaps the `accept` once
+// ran the spawned task in its place ("late started") and cancelled its completion next round, a
+// halt. `ended`: a node's body returns, ending its process, whose two sleepers' cleanups each wake
+// a task of another process; the second cancel once took that live task in its place ("live
+// cancelled"). `paused`: the same stop with a pause (systems.md §21.17): a watcher registers its
+// key, finds the flag already changed, wakes the key and parks, readied at once (as `wait_change`
+// in a watched counter); under `Search(1)` it may pause after its load while the body stops the
+// world, and cancelling a paused task runs it on to its next suspension, so its `park` is readied
+// while the `accept` is in flight. Every path of each ends with every task of the world, or of the
+// node, cancelled once, before it starts if it had not, and the live task woken.
+use std::net::{Addr, Net, listen, accept, close};
+use std::sim::{net_world, node, Network, Draws};
+use std::test::{assert_eq};
+
+const PORT: u16 = 18473;
+
+// Accepts on `l`, which it owns, until it is cancelled.
+fn server(l: Fd) with Net portable {
+    {
+        match accept(&l) {
+            Ok(c) => {
+                let _ = close(c);
+            },
+            Err(_) => event("accept failed"),
+        }
+    } on_abort {
+        close(l);
+    };
+    close(l);
+}
+
+// Sleeps until it is cancelled; its cleanup spawns a task.
+fn idle_spawning() with Net portable {
+    { loop { sleep(5) } } on_abort {
+        let n = 1;
+        spawn(move(n on_abort { event("late not started") }) || -> Unit { event("late started") })
+    }
+}
+
+// The body sleeps once, so the server and the sleeper run first, then stops the world.
+fn spawned() -> Int with Alloc, Loopback, Panic {
+    net_world(0, Draws::Search(1), Network { fail: 0, short: 0, latency: 0, cut: 0 }, || {
+        match listen(Addr::loopback(PORT), 8) {
+            Ok(l) => {
+                spawn(move(l on_abort {
+                    close(l);
+                }) || -> Unit { server(l) });
+                spawn(|| -> Unit { idle_spawning() });
+                sleep(1);
+                stop();
+                1
+            },
+            Err(_) => -1,
+        }
+    })
+}
+
+// Sleeps until it is cancelled; its cleanup reports which sleeper it is and wakes `w`. (An ended
+// process's tasks are cancelled in the order they parked, natively as interpreted.)
+fn idle_waking(w: Waker, first: Bool) with Net portable {
+    { loop { sleep(5) } } on_abort {
+        if first { event("first sleeper cancelled") } else { event("second sleeper cancelled") };
+        wake(w)
+    }
+}
+
+// A live task parks on `w`; a node starts two sleepers that wake `w` when cancelled, sleeps once
+// so they start, and returns, which ends its process. Panics unless the live task woke.
+fn ended() -> Int with Alloc, Loopback, Panic {
+    let woke = atomic(0);
+    net_world(0, Draws::Search(1), Network { fail: 0, short: 0, latency: 0, cut: 0 }, || {
+        let w = waker();
+        spawn(|| -> Unit {
+            {
+                park(w);
+                woke.store(1, SeqCst);
+                event("live woke")
+            } on_abort { event("live cancelled") }
+        });
+        spawn(|| -> Unit {
+            let _ = node(|| {
+                spawn(|| -> Unit { idle_waking(w, true) });
+                spawn(|| -> Unit { idle_waking(w, false) });
+                sleep(1)
+            });
+        });
+        sleep(20);
+        stop()
+    });
+    assert_eq(woke.load(SeqCst), 1);
+    2
+}
+
+// Registers a key, looks at `flag`, and parks until a change wakes it; a flag already changed
+// wakes the key first, so the `park` is readied at once.
+fn watch(flag: &Atomic<Int>) with Net portable {
+    let w = waker();
+    if flag.load(SeqCst) != 0 { wake(w) };
+    park(w)
+}
+
+// The body yields twice, so the server, then the watcher, run before it stops the world: the
+// watcher with the body ready at its time, so it may pause.
+fn paused() -> Int with Alloc, Loopback, Panic {
+    let flag = atomic(1);
+    net_world(0, Draws::Search(1), Network { fail: 0, short: 0, latency: 0, cut: 0 }, || {
+        match listen(Addr::loopback(PORT), 8) {
+            Ok(l) => {
+                spawn(move(l on_abort {
+                    close(l);
+                }) || -> Unit { server(l) });
+                spawn(|| -> Unit { watch(&flag) });
+                yield_now();
+                yield_now();
+                stop();
+                3
+            },
+            Err(_) => -3,
+        }
+    })
+}
+
+fn main() -> Int with Alloc, Loopback, Panic {
+    (spawned() *% 10 +% ended()) *% 10 +% paused()
+}
+
+//> outcome: value 123
+//> trace: late not started, first sleeper cancelled, second sleeper cancelled, live woke

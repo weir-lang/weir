@@ -1,0 +1,87 @@
+// `std::net`'s port 0, addresses and half-close under both executors: a server listens on port
+// 0 and reads the port the system picked back with `local_addr`, so the client needs no fixed
+// port; the client sends a request and shuts its writing down (`Shutdown::Write`), the commonest
+// use of `shutdown`: the server reads to the end of the stream, which the half-close marks, and
+// answers how many bytes it read, which the client, still able to read, reads to its own end.
+// Each side's `peer_addr` is the other's `local_addr`.
+use std::net::{Addr, Blocking, Evented, Net, Shutdown, Socket, accept, close, connect, listen, local_addr, recv};
+
+// Reads `s` to the end of its stream into `b`: the count, or -1 on an error or a full `b`.
+fn read_to_end(s: &Socket, b: &mut [u8]) -> Int with Net {
+    let n = 0usize;
+    loop {
+        if b.len() <= n { return -1 };
+        match recv(&s.fd, &mut b[n..]) {
+            Ok(0) => return n.wrap::<Int>(),
+            Ok(k) => n +%= k,
+            Err(_) => return -1,
+        }
+    }
+}
+
+// Accepts one connection on `l`, which it owns, reads the request to its end and answers its
+// length as one digit, then closes both.
+fn server(l: Fd) with Net {
+    {
+        match accept(&l) {
+            Ok(c) => {
+                let s = Socket { fd: c };
+                let b = [0u8; 16];
+                let n = read_to_end(&s, &mut b);
+                let digit: [u8; 1] = [b'0' +% n.wrap::<u8>()];
+                if n < 0 || s.send_all(&digit).is_err() { event("server failed") };
+                let mine = s.local_addr();
+                if mine.is_ok() && mine.ok() == local_addr(&l).ok() { event("same address") }
+            },
+            Err(_) => event("accept failed"),
+        }
+    } on_abort {
+        close(l);
+    };
+    close(l);
+}
+
+// Connects to `port`, sends `ping`, half-closes and reads the answer to the end of the stream.
+fn client(port: u16) with Net {
+    let Ok(fd) = connect(Addr::loopback(port)) else { return event("connect failed") };
+    let s = Socket { fd: fd };
+    let peer = s.peer_addr();
+    if peer.ok() == Some(Addr::loopback(port)) { event("peer is the listener's address") };
+    if s.send_all(b"ping").is_err() || s.shutdown(Shutdown::Write).is_err() {
+        return event("send failed")
+    };
+    let b = [0u8; 4];
+    if read_to_end(&s, &mut b) == 1 && b[0] == b'4' {
+        event("answered 4")
+    } else {
+        event("bad answer")
+    }
+}
+
+// Listens on port 0, reads the port back and starts the server and the client.
+fn start() with Net {
+    let Ok(l) = listen(Addr::loopback(0), 8) else { return event("listen failed") };
+    let got = local_addr(&l) on_abort {
+        close(l);
+    };
+    let Ok(a) = got else {
+        close(l);
+        return event("no local address")
+    };
+    if a.port == 0 || a.ip != Addr::loopback(0).ip { event("no port picked") };
+    spawn(|| -> Unit { client(a.port) });
+    spawn(move(l on_abort {
+        close(l);
+    }) || -> Unit { server(l) })
+}
+
+fn main() -> Int with Alloc, Reactor, Sys, Threads {
+    with Evented(slots(), 2, atomic(false)) { spawn(|| -> Unit { start() }) };
+    event("evented done");
+    with Blocking(slots(), atomic(false)) { spawn(|| -> Unit { start() }) };
+    event("blocking done");
+    0
+}
+
+//> outcome: value 0
+//> trace: peer is the listener's address, same address, answered 4, evented done, peer is the listener's address, same address, answered 4, blocking done

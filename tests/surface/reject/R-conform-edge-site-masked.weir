@@ -1,0 +1,29 @@
+// surface R-conform-edge-site-masked
+//~ ERROR R-AllocNoSuspend @12
+//~ ERROR R-Conform @19
+//~ ERROR R-Bound @27
+// An edge reported by its own rule does not mask the R-Conform report of remaining excess edges
+effect Park { linear fn park(); }
+handler Wake for Park { linear fn park() cont k { resume k(()) } }
+effect Stop { terminal fn stop() -> !; }
+struct P: forget { x: Int }
+handler Slow: shared for Alloc in up with up: Alloc, p: Park {
+    fallible fn alloc(l: Layout) {
+        p.park();
+        up.alloc(l)
+    } fn free(q: Mem) { up.free(q) } fn resize(q: &mut Mem, l: Layout) { up.resize(q, l) }
+}
+handler Halt: shared for Stop with t: Throw, p: Park, pr: Process {
+    terminal fn stop() {
+        if coin() { t.throw("x") } else { () };
+        p.park();
+        pr.abort()
+    }
+}
+fn main() -> Int with t: Throw, pr: Process, Alloc {
+    let o = arena();
+    with w = Wake {
+        with o { with a = Slow { let b = new P { x: 1 }; forget b; 1 } };
+        with h = Halt { h.stop() }
+    }
+}

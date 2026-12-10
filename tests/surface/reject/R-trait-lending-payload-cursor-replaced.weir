@@ -1,0 +1,61 @@
+// surface-only R-trait-lending-payload-cursor-replaced ❌ R-Loan: as A-trait-lending-payload-cursor, but the payload item is read after a helper handed `&mut s.v` writes slot 0 `Empty` (`v[0usize] = Empty` calls `Buf::replace_at`, whose footprint `{[..]}` names the element storage it writes, R-Footprint clauses 6, 8): the item holds the loan of `s` the cursor took, which that call ends (decision 5345; unchecked: violation[shape])
+//~ ERROR R-Loan @60
+use std::buf::Buf;
+
+trait LendMut<T> {
+    fn next(&mut self) -> Option<&{self} mut T>;
+}
+
+enum Slot {
+    Full(Int),
+    Empty,
+}
+
+struct Cells {
+    v: Buf<Slot>,
+}
+
+impl Cells {
+    fn get_mut(&mut self, i: usize) -> Option<&mut Int> {
+        if i < self.v.len() {
+            match &mut self.v[i] {
+                Full(x) => Some(x),
+                Empty => None,
+            }
+        } else {
+            None
+        }
+    }
+}
+
+struct CellsMut {
+    s: &mut Cells,
+    i: usize,
+}
+
+impl LendMut<Int> for CellsMut {
+    fn next(&mut self) -> Option<&{self} mut Int> {
+        let i = self.i;
+        let s = &mut *self.s;
+        if i < s.v.len() {
+            self.i = i +% 1usize;
+            s.get_mut(i)
+        } else {
+            None
+        }
+    }
+}
+fn empty_first(v: &mut Buf<Slot>) {
+    if v.len() > 0usize {
+        v[0usize] = Empty;
+    }
+}
+
+fn main() -> Int with Alloc {
+    let s = Cells { v: Buf::new() };
+    s.v.push(Full(1));
+    let c = CellsMut { s: &mut s, i: 0usize };
+    let r = match c.next() { Some(x) => x, None => return 0 };
+    empty_first(&mut s.v);
+    *r
+}

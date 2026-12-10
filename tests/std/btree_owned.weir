@@ -1,0 +1,164 @@
+// `BTreeMap<String, Buf<u8>>`, keys and values that own memory, against a reference over
+// operations drawn by a fixed-seed LCG: two buffers kept sorted by key hold clones of the same
+// entries, and every answer is compared with the reference's (old values handed back by
+// `insert`, values and keys by `remove`, `remove_entry`, `pop_first` and `pop_last`), so every
+// move into, inside and out of the map, and every drop of a replaced key or a removed entry,
+// runs on values that free. After every operation `check` proves the tree's structure; every 40
+// operations the contents are compared in order, a value is changed through `get_mut` and every
+// value through `iter_mut`; a `retain` drops the entries whose value is long, and a clone must
+// equal the map. Keys are drawn among 48, and turns of growth and shrinkage take the tree to two
+// levels and back. With the argument `full` (tests/native.rs `btree_long_native`): 4000
+// operations by turns of 120, a `retain` every 500. With none, as the suite runs it: 100 by
+// turns of 30, a `retain` every 50, whose footer is below.
+use std::btree::{BTreeMap};
+use std::buf::{Buf};
+use std::cmp::{Eq};
+use std::env::{arg};
+use std::string::{String, println};
+use std::test::{assert, assert_eq, assert_ok, assert_some};
+
+fn draw(s: &mut u64, n: u64) -> u64 with Panic {
+    *s = *s *% 6364136223846793005 +% 1442695040888963407;
+    (*s >> 33) % n
+}
+
+// A value of `1 + n % 6` bytes, each the low byte of `n`.
+fn val(n: u64) -> Buf<u8> with Alloc {
+    let b: Buf<u8> = Buf::new();
+    for _i in 0..n % 6 + 1 { b.push(n.wrap::<u8>()) };
+    b
+}
+
+struct Model {
+    keys: Buf<String>,
+    vals: Buf<Buf<u8>>,
+}
+
+fn same(m: &BTreeMap<String, Buf<u8>>, r: &Model) with Panic, Free {
+    assert_eq(m.len(), r.keys.len());
+    let i = 0usize;
+    for (k, v) in m.iter() {
+        assert(i < r.keys.len() && k.eq(&r.keys[i]) && v.eq(&r.vals[i]), "an entry differs");
+        i += 1;
+    };
+    assert_eq(i, r.keys.len());
+}
+
+fn step(m: &mut BTreeMap<String, Buf<u8>>, r: &mut Model, s: &mut u64, n: u64, grow: Bool) with
+    Alloc,
+    Panic,
+{
+    let k = f"key{draw(s, 48)}";
+    let d = draw(s, 20);
+    if d < 16 && grow == (d < 13) {
+        let v = val(n);
+        let want = match r.keys.binary_search(&k) {
+            Ok(i) => Some(r.vals.replace_at_checked(i, v.clone())),
+            Err(i) => {
+                r.keys.insert_checked(i, k.clone());
+                r.vals.insert_checked(i, v.clone());
+                None
+            },
+        };
+        assert_eq(m.insert(k, v), want);
+    } else if d < 16 {
+        let at = r.keys.binary_search(&k);
+        if d % 2 == 0 {
+            let want = match at {
+                Ok(i) => {
+                    let _gone = r.keys.remove_checked(i);
+                    Some(r.vals.remove_checked(i))
+                },
+                Err(_i) => None,
+            };
+            assert_eq(m.remove(&k), want);
+        } else {
+            let want = match at {
+                Ok(i) => Some((r.keys.remove_checked(i), r.vals.remove_checked(i))),
+                Err(_i) => None,
+            };
+            assert_eq(m.remove_entry(&k), want);
+        }
+    } else if d < 18 {
+        match r.keys.binary_search(&k) {
+            Ok(i) => assert(assert_some(m.get(&k)).eq(&r.vals[i]), "get differs"),
+            Err(_i) => assert(m.get(&k).is_none(), "get found a removed key"),
+        }
+    } else {
+        let len = r.keys.len();
+        let want = if len == 0 {
+            None
+        } else {
+            let i = if d == 19 { len - 1 } else { 0 };
+            Some((r.keys.remove_checked(i), r.vals.remove_checked(i)))
+        };
+        assert_eq(if d == 19 { m.pop_last() } else { m.pop_first() }, want);
+    }
+}
+
+// `ops` operations, growing and shrinking by turns of `turn`, a `retain` every `every`.
+fn run(ops: u64, turn: u64, every: u64) with Alloc, Panic, Stdout {
+    let m: BTreeMap<String, Buf<u8>> = BTreeMap::new();
+    let r = Model { keys: Buf::new(), vals: Buf::new() };
+    let s: u64 = 99;
+    let retained = 0usize;
+    for n in 0..ops {
+        step(&mut m, &mut r, &mut s, n, n / turn % 2 == 0);
+        assert_ok(m.check());
+        assert_eq(m.len(), r.keys.len());
+        if n % 40 == 0 && r.keys.len() != 0 {
+            let i = draw(&mut s, r.keys.len().wrap::<u64>()).wrap::<usize>();
+            let k = r.keys[i].clone();
+            assert_some(m.get_mut(&k)).push(b'+');
+            r.vals[i].push(b'+');
+            for (k, v) in m.iter_mut() { v.push(k.byte_len().wrap::<u8>()) };
+            for j in 0..r.keys.len() {
+                let b = r.keys[j].byte_len().wrap::<u8>();
+                r.vals[j].push(b);
+            };
+            same(&m, &r);
+        };
+        if n % every == every - 1 {
+            m.retain(|_k: &String, v: &mut Buf<u8>| v.len() < 6);
+            r.vals.reverse();
+            r.keys.reverse();
+            let keys: Buf<String> = Buf::new();
+            let vals: Buf<Buf<u8>> = Buf::new();
+            while let Some(k) = r.keys.pop() {
+                let v = assert_some(r.vals.pop());
+                if v.len() < 6 {
+                    keys.push(k);
+                    vals.push(v);
+                    retained += 1;
+                }
+            };
+            replace(&mut r.keys, keys);
+            replace(&mut r.vals, vals);
+            assert_ok(m.check());
+            same(&m, &r);
+        }
+    };
+    let c = m.clone();
+    assert(c == m, "a clone differs");
+    assert_ok(c.check());
+    same(&c, &r);
+    println(&f"{m.len()} entries left, {retained} kept by retain");
+}
+
+// Whether the first argument is `full`: the brief's sizes, which tests/native.rs runs natively
+// (`btree_long_native`) and `weir run <file> -- full` interprets; with none, a size within the
+// suite's million steps.
+fn full() -> Bool with Env, Alloc {
+    match arg(0) {
+        Some(b) => b.as_bytes() == b"full",
+        None => false,
+    }
+}
+
+fn main() with Alloc, Panic, Stdout, Env {
+    if full() { run(4000, 120, 500) } else { run(100, 30, 50) }
+}
+
+//> 7 entries left, 11 kept by retain
+//> outcome: value ()
+//> trace:

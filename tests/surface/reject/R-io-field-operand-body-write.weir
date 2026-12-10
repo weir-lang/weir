@@ -1,0 +1,68 @@
+// surface R-io-field-operand-body-write
+//~ ERROR R-Loan @46
+//~ ERROR R-Spawn @49
+// The task's `op_write_at(fd, self.b, 0)` is in flight, reading `buf`, while the resumed body writes it.
+effect Dev {
+    once fn wr(fd: &Fd) -> Result<usize, Int>;
+    fn spawn(f: held fn());
+}
+
+handler Ex(s: Slots<Unit, once>, b: &[u8]): shared strict cross for Dev with Reactor, th: Threads {
+    once fn wr(fd: &Fd) cont k {
+        let w = slot_new(self.s);
+        slot_submit(self.s, w, k, op_write_at(fd, self.b, 0));
+        ()
+    }
+    fn spawn(f: fn()) {
+        slot_push_ready(self.s, task(f))
+    }
+    finally {
+        par[th] i in 0..1 {
+            loop {
+                if slot_next(self.s) {
+                    let k = slot_take(self.s);
+                    resume k(());
+                    slot_done(self.s)
+                } else if slot_inflight(self.s) > 0 {
+                    let n = slot_reap(self.s);
+                    ()
+                } else {
+                    break
+                }
+            }
+        }
+        slot_drop(self.s)
+    }
+}
+
+fn main() -> Int with Reactor, Threads, Alloc, Sys, Panic {
+    let buf = bytes_new(1);
+    match sys_run(op_cwd()) {
+        Ok(d) => {
+            let name = bytes_new(1);
+            let named = byte_put(&mut name, 0, b'f');
+            let r = match sys_run(op_openat(&d, &name, 15)) {
+                Ok(fd) => {
+                    with ex = Ex(slots(), &buf) {
+                        ex.spawn(|| { let _r = ex.wr(&fd); });
+                        let _r2 = ex.wr(&fd);
+                        let ok = byte_put(&mut buf, 0, 9);
+                    }
+                    let dst = bytes_new(1);
+                    let rr = sys_run(op_read_at(&fd, &mut dst, 0));
+                    sys_run(op_close(fd));
+                    Int::from(dst[0])
+                },
+                Err(e) => e,
+            };
+            sys_run(op_close(d));
+            r
+        },
+        Err(e) => e,
+    }
+}
+//~ WARNING S-UnusedVar @20
+//~ WARNING S-UnusedVar @27
+//~ WARNING S-UnusedVar @43
+//~ WARNING S-UnusedVar @49
+//~ WARNING S-UnusedVar @52

@@ -1,0 +1,79 @@
+//! Written by weir-mutants into its scratch copy of the tree; never committed. Which mutant this
+//! process runs (`WEIR_SCHEMA_MUTANT`, 0 or unset: none) and, with `WEIR_SCHEMA_REACH=<file>`,
+//! what it reaches: the index of each mutated function it enters (`enter`) and, past them, of
+//! each site it starts to evaluate (`hit`, `site`), appended to that file the first time.
+
+use std::io::Write;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex};
+
+/// Mutated functions; sites are numbered after them.
+const FNS: usize = {FNS};
+const BITS: usize = {BITS};
+
+static REACHED: [AtomicU64; BITS.div_ceil(64)] = [const { AtomicU64::new(0) }; BITS.div_ceil(64)];
+
+struct State {
+    active: u32,
+    reach: Option<Mutex<std::fs::File>>,
+}
+
+static STATE: LazyLock<State> = LazyLock::new(|| State {
+    active: std::env::var("WEIR_SCHEMA_MUTANT")
+        .map_or(0, |v| v.parse().expect("WEIR_SCHEMA_MUTANT is a mutant id")),
+    reach: std::env::var_os("WEIR_SCHEMA_REACH").map(|p| {
+        let f = std::fs::OpenOptions::new().create(true).append(true).open(p);
+        Mutex::new(f.expect("WEIR_SCHEMA_REACH opens"))
+    }),
+});
+
+fn state() -> &'static State {
+    &STATE
+}
+
+#[inline]
+fn mark(s: &State, bit: usize) {
+    if let Some(file) = &s.reach {
+        let (w, b) = (bit / 64, 1u64 << (bit % 64));
+        if REACHED[w].load(Ordering::Relaxed) & b == 0 && REACHED[w].fetch_or(b, Ordering::Relaxed) & b == 0 {
+            reached(bit, file);
+        }
+    }
+}
+
+/// The mutant to run in function `fid`.
+#[inline]
+pub fn enter(fid: u32) -> u32 {
+    let s = state();
+    mark(s, fid as usize);
+    s.active
+}
+
+/// Site `sid` starts to be evaluated.
+#[inline]
+pub fn hit(sid: u32) {
+    mark(state(), FNS + sid as usize);
+}
+
+/// Site `sid` starts to be evaluated; the mutant to run there.
+#[inline]
+pub fn site(sid: u32) -> u32 {
+    let s = state();
+    mark(s, FNS + sid as usize);
+    s.active
+}
+
+/// `v`, once `hit` has run: an argument list keeps the expression's temporaries where they were.
+#[inline(always)]
+pub fn at<T>((): (), v: T) -> T {
+    v
+}
+
+#[cold]
+fn reached(bit: usize, file: &Mutex<std::fs::File>) {
+    // One `write` per line: appends from the test and the `weir` processes it spawns interleave
+    // whole.
+    let line = format!("{bit}\n");
+    let mut f = file.lock().unwrap_or_else(|p| p.into_inner());
+    f.write_all(line.as_bytes()).expect("WEIR_SCHEMA_REACH is writable");
+}

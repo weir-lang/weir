@@ -1,0 +1,757 @@
+//! Unix shell-style patterns as the `glob` crate 0.3.4 has them: [`Pattern`] compiles a pattern
+//! and matches it against a name or a path ([`Pattern::matches`], [`Pattern::matches_with`] and
+//! its [`MatchOptions`]), [`Pattern::escape`] makes a pattern that matches a text exactly, and
+//! [`glob_in`] walks a [`std::fs::Dir`] for the paths a pattern matches, in the crate's order.
+//!
+//! - `?` matches any one character, `*` any run of characters, the empty one included.
+//! - `**` matches the current directory and any number of directories below it, so `**/*.rs`
+//!   is every `.rs` file at any depth. It must be a whole path component: `**a` and `a**` are
+//!   errors, as is a run of three or more `*`.
+//! - `[...]` matches any one character in the brackets, `[!...]` any one not in them; `a-z` in
+//!   them is a range by code point. A `]` first in the brackets is a member (`[]]`, `[!]]`), and
+//!   `-` first or last is itself (`[-a]`, `[a-]`). An unclosed bracket is an error.
+//! - The metacharacters match themselves in brackets: `[?]`, `[*]`, `[[]`, `[]]`.
+//!
+//! A pattern that does not compile is a [`PatternError`], whose position and message are the
+//! crate's, word for word.
+//!
+//! Patterns and the texts they match are bytes. A run that is UTF-8 is matched a character at a
+//! time, as the crate matches its `&str`; each byte of a sequence that is not UTF-8 is one
+//! character of its own, the code point U+DC80 to U+DCFF that Python's `surrogateescape` gives it
+//! (PEP 383), so `?` and `*` match it, a range spanning those code points does, and a literal
+//! byte in the pattern matches that byte alone. No text ends early: the crate's matcher sees only
+//! valid UTF-8, and a matcher that stopped at the first byte that is not would match `a` against
+//! `a` followed by `0xFF`.
+//!
+//! [`glob_in`] differs from the crate's `glob` in what `std::fs` allows. A pattern is resolved
+//! beneath the [`Dir`] it is handed, and an absolute one yields a single [`GlobError`] for `/`,
+//! `LeavesDirectory`, as does any `..` that would leave the `Dir`. A listed name's kind comes with
+//! the listing ([`Dir::read_dir`]), so no name is opened to learn whether it is a directory; a
+//! symbolic link is followed where it is matched, so a link to a directory counts as one (as the
+//! crate's `stat` does), but `**` does not descend through it, so a link to an ancestor ends no
+//! walk in a loop (the crate descends, and loops). A dangling link a wildcard lists is reported,
+//! as the crate's `read_dir` reports it; one a literal component names is not, as the crate's
+//! `exists` finds nothing. A name that is not UTF-8 is matched as any other, where the crate
+//! skips it.
+//! The walk's order and its `.`/`..` rules are the crate's: names sorted bytewise, each
+//! directory's names before the next sibling's, `.` and `..` only for a component that starts
+//! with a literal `.`.
+use buf::{Buf};
+use bytes::{ends_with};
+use clone::{Clone, CopyClone, DeriveClone};
+use cmp::{Eq, DeriveEq};
+use debug::{Debug, DeriveDebug};
+use fs::{Fs, Dir, DirEntry};
+use error::{ErrorKind};
+use path::{Path, PathBuf};
+use scan::{find};
+use string::{Display, Fmt, put_str, put_utf8_lossy};
+use utf8::{char_at};
+
+const ERROR_WILDCARDS: Str = "wildcards are either regular `*` or recursive `**`";
+const ERROR_RECURSIVE_WILDCARDS: Str = "recursive wildcards must form a single path component";
+const ERROR_INVALID_RANGE: Str = "invalid range pattern";
+
+// The code point a byte that is not UTF-8 stands for: `0xDC00 + b`, PEP 383's escape.
+const ESCAPE: u32 = 0xDC00;
+
+// What `matches_from` answers: the crate's `MatchResult`.
+const MATCH: u8 = 0;
+const SUB_PATTERN_DOESNT_MATCH: u8 = 1;
+const ENTIRE_PATTERN_DOESNT_MATCH: u8 = 2;
+
+const SLASH: u32 = 0x2F;
+const DOT: u32 = 0x2E;
+
+/// How [`Pattern::matches_with`] compares (the crate's `MatchOptions`).
+pub struct MatchOptions: copy {
+    /// Whether letters compare by case; when not, only ASCII letters fold.
+    pub case_sensitive: Bool,
+    /// Whether a `/` must be matched by a literal `/`, never by `*`, `?` or `[...]`.
+    pub require_literal_separator: Bool,
+    /// Whether a `.` leading the text or a path component must be matched by a literal `.`,
+    /// never by `*`, `?`, `**` or `[...]`: the hidden files of Unix.
+    pub require_literal_leading_dot: Bool,
+}
+
+impl MatchOptions {
+    /// Case-sensitive, nothing literal required: what [`Pattern::matches`] uses.
+    pub fn new() -> MatchOptions {
+        MatchOptions {
+            case_sensitive: true,
+            require_literal_separator: false,
+            require_literal_leading_dot: false,
+        }
+    }
+}
+
+impl Eq for MatchOptions = DeriveEq;
+
+impl Debug for MatchOptions = DeriveDebug;
+
+/// A pattern that does not compile: about where (a character index) and why.
+pub struct PatternError: copy {
+    /// The index, in characters, near which the pattern goes wrong.
+    pub pos: usize,
+    /// What is wrong, the crate's message.
+    pub msg: Str,
+}
+
+impl Eq for PatternError = DeriveEq;
+
+impl Debug for PatternError = DeriveDebug;
+
+impl Display for PatternError {
+    /// `Pattern syntax error near position 4: …`, the crate's text.
+    fn fmt(&self) with Fmt {
+        put_str("Pattern syntax error near position ");
+        self.pos.fmt();
+        put_str(": ");
+        put_str(self.msg)
+    }
+}
+
+// A member of a bracket set: the code points `lo` to `hi`, one when `!range`.
+struct Spec: copy {
+    lo: u32,
+    hi: u32,
+    range: Bool,
+}
+
+impl Eq for Spec = DeriveEq;
+
+impl Clone for Spec = CopyClone;
+
+// One step of a compiled pattern; a set is `specs[from..to]` of its pattern.
+enum Token: copy {
+    Char(u32),
+    AnyChar,
+    AnySequence,
+    AnyRecursiveSequence,
+    AnyWithin(u32, u32),
+    AnyExcept(u32, u32),
+}
+
+impl Eq for Token = DeriveEq;
+
+impl Clone for Token = CopyClone;
+
+/// A compiled pattern, in the region the caller names (the crate's `Pattern`): made by
+/// [`Pattern::new`]; [`Pattern::matches`] answers whether a text matches it.
+pub struct Pattern {
+    original: Buf<u8>,
+    tokens: Buf<Token>,
+    specs: Buf<Spec>,
+    is_recursive: Bool,
+    has_metachars: Bool,
+}
+
+impl Clone for Pattern = DeriveClone;
+
+impl Eq for Pattern = DeriveEq;
+
+impl Display for Pattern {
+    /// The pattern as written, a byte that is not UTF-8 as U+FFFD.
+    fn fmt(&self) with Fmt {
+        put_utf8_lossy(self.original.as_bytes())
+    }
+}
+
+// The character at byte `i` of `b` and its width: a UTF-8 character, else the byte, escaped.
+fn unit_at(b: &[u8], i: usize) -> (u32, usize) {
+    match char_at(b, i) {
+        Some((c, w)) => (u32::from(c), w),
+        None => if i < b.len() { (ESCAPE +% u32::from(b[i]), 1) } else { (0, 1) },
+    }
+}
+
+// The byte where the `n`th character of `b` from byte `at` starts, or `b.len()`.
+fn skip(b: &[u8], at: usize, n: usize) -> usize {
+    let i = at;
+    for _k in 0..n {
+        if b.len() <= i { return b.len() };
+        let (_c, w) = unit_at(b, i);
+        i +%= w
+    };
+    if b.len() < i { b.len() } else { i }
+}
+
+// The characters in `b[from..to]`.
+fn count(b: &[u8], from: usize, to: usize) -> usize {
+    let i = from;
+    let n = 0usize;
+    while i < to && i < b.len() {
+        let (_c, w) = unit_at(b, i);
+        i +%= w;
+        n +%= 1
+    };
+    n
+}
+
+fn is_ascii(c: u32) -> Bool {
+    c < 0x80
+}
+
+fn lower(c: u32) -> u32 {
+    if 0x41 <= c && c <= 0x5A { c +% 0x20 } else { c }
+}
+
+fn is_letter(c: u32) -> Bool {
+    0x61 <= lower(c) && lower(c) <= 0x7A
+}
+
+// The crate's `chars_eq`: ASCII letters fold when not case-sensitive.
+fn chars_eq(a: u32, b: u32, case_sensitive: Bool) -> Bool {
+    if !case_sensitive && is_ascii(a) && is_ascii(b) { lower(a) == lower(b) } else { a == b }
+}
+
+impl<r> Pattern in r {
+    /// Compiles `pattern`, or answers where and why it does not (see the module's syntax).
+    pub fn new(pattern: &[u8]) -> Result<Pattern in r, PatternError> with Alloc in r {
+        let tokens: Buf<Token> in r = Buf::new();
+        let specs: Buf<Spec> in r = Buf::new();
+        let is_recursive = false;
+        let has_metachars = false;
+        let b = pattern;
+        // `i` is the byte, `ci` the character it starts, `prev` the character before it.
+        let i = 0usize;
+        let ci = 0usize;
+        let prev = 0u32;
+        while i < b.len() {
+            let (c, w) = unit_at(b, i);
+            if c == 0x3F {
+                has_metachars = true;
+                tokens.push(AnyChar);
+                i +%= 1;
+                ci +%= 1
+            } else if c == 0x2A {
+                has_metachars = true;
+                let old = ci;
+                let start = i;
+                while i < b.len() && b[i] == b'*' {
+                    i +%= 1;
+                    ci +%= 1
+                };
+                let n = i -% start;
+                if 2 < n {
+                    return Err(PatternError { pos: old +% 2, msg: ERROR_WILDCARDS })
+                } else if n == 2 {
+                    // `**` is a whole component: at the start or after a `/`, then a `/` or the
+                    // end, which it takes.
+                    if old != 0 && prev != SLASH {
+                        return Err(PatternError { pos: old -% 1, msg: ERROR_RECURSIVE_WILDCARDS })
+                    };
+                    if i < b.len() && b[i] == b'/' {
+                        i +%= 1;
+                        ci +%= 1
+                    } else if i < b.len() {
+                        return Err(PatternError { pos: ci, msg: ERROR_RECURSIVE_WILDCARDS })
+                    };
+                    // The crate collapses `**` after `**` only past its first token.
+                    let after = 1 < tokens.len()
+                        && match tokens.last() {
+                            Some(t) => *t == AnyRecursiveSequence,
+                            None => false,
+                        };
+                    if !after {
+                        is_recursive = true;
+                        tokens.push(AnyRecursiveSequence)
+                    }
+                } else {
+                    tokens.push(AnySequence)
+                };
+                // What was taken last: a `*`, or the `/` after `**`.
+                let last = i -% 1;
+                prev = if last < b.len() && b[last] == b'/' { SLASH } else { 0x2A };
+                continue
+            } else if c == 0x5B {
+                has_metachars = true;
+                // `[!` then at least two more characters, or `[` then at least two: the set runs
+                // to the first `]` past its first character, which starts at `from`.
+                let k = i +% 1;
+                let neg = k < b.len() && b[k] == b'!';
+                let first = if neg { i +% 2 } else { i +% 1 };
+                let from = skip(b, first, 1);
+                let at = find(b, from, b']');
+                let close = if from < b.len() && at < b.len() { Some(at) } else { None };
+                let Some(j) = close else {
+                    return Err(PatternError { pos: ci, msg: ERROR_INVALID_RANGE })
+                };
+                let s0 = specs.len().wrap::<u32>();
+                parse_specs(b, first, j, &mut specs);
+                let s1 = specs.len().wrap::<u32>();
+                tokens.push(if neg { AnyExcept(s0, s1) } else { AnyWithin(s0, s1) });
+                ci +%= count(b, i, j +% 1);
+                i = j +% 1;
+                prev = 0x5D;
+                continue
+            } else {
+                tokens.push(Char(c));
+                i +%= w;
+                ci +%= 1
+            };
+            prev = c
+        };
+        let original: Buf<u8> in r = Buf::with_capacity(b.len());
+        original.extend_from_bytes(b);
+        Ok(Pattern { original, tokens, specs, is_recursive, has_metachars })
+    }
+
+    /// `s` with each `?`, `*`, `[` and `]` put in brackets (`[?]`), so that compiled it matches
+    /// `s` and nothing else; `!` needs none, being special only in brackets.
+    pub fn escape(s: &[u8]) -> Buf<u8> in r with Alloc in r {
+        let out: Buf<u8> in r = Buf::with_capacity(s.len());
+        let run = 0usize;
+        for i in 0..s.len() {
+            let x = s[i];
+            if x != b'?' && x != b'*' && x != b'[' && x != b']' { continue };
+            if run < i { out.extend_from_bytes(&s[run..i]) };
+            out.push(b'[');
+            out.push(x);
+            out.push(b']');
+            run = i +% 1
+        };
+        if run < s.len() { out.extend_from_bytes(&s[run..]) };
+        out
+    }
+
+    /// The pattern as written (the crate's `as_str`).
+    pub fn as_bytes(&self) -> &[u8] {
+        self.original.as_bytes()
+    }
+
+    /// Whether the pattern holds a `**`.
+    pub fn is_recursive(&self) -> Bool {
+        self.is_recursive
+    }
+
+    /// Whether `s` matches, with [`MatchOptions::new`]'s options.
+    pub fn matches(&self, s: &[u8]) -> Bool {
+        self.matches_with(s, MatchOptions::new())
+    }
+
+    /// Whether `s` matches, compared as `o` says.
+    pub fn matches_with(&self, s: &[u8], o: MatchOptions) -> Bool {
+        self.matches_from(true, s, 0, 0, o) == MATCH
+    }
+
+    /// Whether the path `p` matches, with [`MatchOptions::new`]'s options: its bytes, matched as
+    /// [`Pattern::matches`] does.
+    pub fn matches_path(&self, p: Path) -> Bool {
+        self.matches(p.as_bytes())
+    }
+
+    /// Whether the path `p` matches, compared as `o` says.
+    pub fn matches_path_with(&self, p: Path, o: MatchOptions) -> Bool {
+        self.matches_with(p.as_bytes(), o)
+    }
+
+    // The crate's `matches_from`: the tokens from `ti` on against `file` from byte `at` on.
+    // Each `*` tries the shortest match first and recurses on the rest, so the recursion is as
+    // deep as the pattern has stars.
+    fn matches_from(
+        &self,
+        follows: Bool,
+        file: &[u8],
+        at: usize,
+        ti: usize,
+        o: MatchOptions,
+    ) -> u8 {
+        let follows_separator = follows;
+        let pos = at;
+        let k = ti;
+        while k < self.tokens.len() {
+            let token = self.tokens.get(k);
+            let next = k +% 1;
+            match token {
+                AnySequence | AnyRecursiveSequence => {
+                    let recursive = token == AnyRecursiveSequence;
+                    let m = self.matches_from(follows_separator, file, pos, next, o);
+                    if m != SUB_PATTERN_DOESNT_MATCH { return m };
+                    while pos < file.len() {
+                        let (c, w) = unit_at(file, pos);
+                        pos +%= w;
+                        if follows_separator && o.require_literal_leading_dot && c == DOT {
+                            return SUB_PATTERN_DOESNT_MATCH
+                        };
+                        follows_separator = c == SLASH;
+                        if recursive && !follows_separator { continue };
+                        if !recursive && o.require_literal_separator && follows_separator {
+                            return SUB_PATTERN_DOESNT_MATCH
+                        };
+                        let m = self.matches_from(follows_separator, file, pos, next, o);
+                        if m != SUB_PATTERN_DOESNT_MATCH { return m }
+                    }
+                },
+                _ => {
+                    if file.len() <= pos { return ENTIRE_PATTERN_DOESNT_MATCH };
+                    let (c, w) = unit_at(file, pos);
+                    pos +%= w;
+                    let is_sep = c == SLASH;
+                    let wild = match token {
+                        Char(_) => false,
+                        _ => true,
+                    };
+                    let ok = if wild
+                        && ((o.require_literal_separator && is_sep)
+                            || (follows_separator && o.require_literal_leading_dot && c == DOT))
+                    {
+                        false
+                    } else {
+                        match token {
+                            Char(x) => chars_eq(c, x, o.case_sensitive),
+                            AnyChar => true,
+                            AnyWithin(from, to) => self.in_specs(from, to, c, o),
+                            AnyExcept(from, to) => !self.in_specs(from, to, c, o),
+                            _ => false,
+                        }
+                    };
+                    if !ok { return SUB_PATTERN_DOESNT_MATCH };
+                    follows_separator = is_sep
+                },
+            };
+            k = next
+        };
+        if pos < file.len() { SUB_PATTERN_DOESNT_MATCH } else { MATCH }
+    }
+
+    // The crate's `in_char_specifiers` over `specs[from..to]`: a range folds case only when
+    // both its ends are ASCII letters.
+    fn in_specs(&self, from: u32, to: u32, c: u32, o: MatchOptions) -> Bool {
+        let i = usize::from(from);
+        let end = usize::from(to);
+        while i < end && i < self.specs.len() {
+            let s = self.specs.get(i);
+            i +%= 1;
+            if !s.range {
+                if chars_eq(c, s.lo, o.case_sensitive) { return true };
+                continue
+            };
+            if !o.case_sensitive && is_ascii(c) && is_ascii(s.lo) && is_ascii(s.hi) {
+                if is_letter(s.lo) && is_letter(s.hi) {
+                    let l = lower(c);
+                    if lower(s.lo) <= l && l <= lower(s.hi) { return true }
+                }
+            };
+            if s.lo <= c && c <= s.hi { return true }
+        };
+        false
+    }
+}
+
+// The crate's `parse_char_specifiers` over the characters of `b[from..to]`: `a-z` is a range
+// when a character follows the `-`, else each character is itself.
+fn parse_specs<r>(b: &[u8], from: usize, to: usize, out: &mut Buf<Spec> in r) with Alloc in r {
+    let i = from;
+    while i < to && i < b.len() {
+        let (c, w) = unit_at(b, i);
+        let j = i +% w;
+        if j < to && j < b.len() && b[j] == b'-' && j +% 1 < to {
+            let (d, v) = unit_at(b, j +% 1);
+            out.push(Spec { lo: c, hi: d, range: true });
+            i = j +% 1 +% v
+        } else {
+            out.push(Spec { lo: c, hi: c, range: false });
+            i = j
+        }
+    }
+}
+
+/// A directory a pattern reached whose names could not be read, and why (the crate's
+/// `GlobError`): the walk goes on past it.
+pub struct GlobError {
+    path: PathBuf,
+    error: ErrorKind,
+}
+
+impl<r> GlobError in r {
+    /// The directory, as the walk names it.
+    pub fn path(&self) -> Path {
+        self.path.as_path()
+    }
+
+    /// Why it could not be read.
+    pub fn error(&self) -> ErrorKind {
+        self.error
+    }
+
+    /// The directory's path, owned.
+    pub fn into_path(self) -> PathBuf in r {
+        let GlobError { path, error: _error } = self;
+        path
+    }
+}
+
+impl Display for GlobError {
+    /// ``attempting to read `dir` resulted in an error: `` and the error, the crate's text.
+    fn fmt(&self) with Fmt {
+        put_str("attempting to read `");
+        self.path.fmt();
+        put_str("` resulted in an error: ");
+        self.error.fmt()
+    }
+}
+
+impl Debug for GlobError {
+    fn debug(&self) with Fmt {
+        put_str("GlobError { path: ");
+        self.path.debug();
+        put_str(", error: ");
+        self.error.debug();
+        put_str(" }")
+    }
+}
+
+// Whether a path is a directory: not known yet, no, yes, or a symbolic link (whose target, which
+// a match follows, may be one).
+const UNKNOWN: u8 = 0;
+const NO: u8 = 1;
+const YES: u8 = 2;
+const LINK: u8 = 3;
+
+// What an entry of the walk waits for: its name matched against `patterns[idx]`; its children
+// listed for `patterns[idx]` (the crate's `fill_todo`, deferred: on a stack, expanding it when
+// it is taken gives the order expanding it at once gives); nothing, matched in full (the
+// crate's index `usize::MAX`).
+const TAKE: u8 = 0;
+const FILL: u8 = 1;
+const FOUND: u8 = 2;
+
+// A path still to look at.
+struct Entry {
+    path: PathBuf,
+    idx: usize,
+    dir: u8,
+    step: u8,
+}
+
+enum Todo {
+    Item(Entry),
+    Failed(GlobError),
+}
+
+/// The paths a pattern matches beneath a directory, from [`glob_in`]: each pull,
+/// [`Paths::next`], lists what it needs, so a walk stopped early reads no more. Each is a
+/// `Result<PathBuf, GlobError>`: a directory that matched but could not be read is an `Err`,
+/// and the walk goes on.
+pub struct Paths {
+    dir: &Dir,
+    patterns: Buf<Pattern>,
+    require_dir: Bool,
+    options: MatchOptions,
+    todo: Buf<Todo>,
+}
+
+/// The paths beneath `dir` that `pattern` matches, with [`MatchOptions::new`]'s options: see
+/// [`glob_in_with`].
+pub fn glob_in<r>(dir: &Dir, pattern: &[u8]) -> Result<Paths in r, PatternError> with Alloc in r {
+    glob_in_with(dir, pattern, MatchOptions::new())
+}
+
+/// The paths beneath `dir` that `pattern` matches, compared as `o` says, relative to `dir` as
+/// written (`src/*.rs` yields `src/a.rs`, `./*` yields `a.rs`): the crate's `glob_with` over a
+/// [`Dir`]. A pattern that does not compile is its [`PatternError`]; nothing is read until the
+/// first pull. A pattern ending in `/` matches only directories. Each component is matched
+/// against one name, so `require_literal_separator` changes nothing here.
+pub fn glob_in_with<r>(
+    dir: &Dir,
+    pattern: &[u8],
+    o: MatchOptions,
+) -> Result<Paths in r, PatternError> with Alloc in r {
+    let whole: Result<Pattern in r, PatternError> = Pattern::new(pattern);
+    let p = whole?;
+    let patterns: Buf<Pattern in r> in r = Buf::new();
+    let todo: Buf<Todo in r> in r = Buf::new();
+    let n = pattern.len();
+    if 0 < n && pattern[0] == b'/' {
+        let root: PathBuf in r = PathBuf::from_bytes(b"/");
+        todo.push(Failed(GlobError { path: root, error: LeavesDirectory }));
+        patterns.push(p);
+        return Ok(Paths { dir, patterns, require_dir: false, options: o, todo })
+    };
+    // The crate's `split_terminator('/')`: a trailing empty component is dropped; the empty
+    // pattern is one empty component.
+    let start = 0usize;
+    for i in 0..=n {
+        if i < n && pattern[i] != b'/' { continue };
+        if i == n && start == n && 0 < n { break };
+        if start <= i && i <= n {
+            let c: Result<Pattern in r, PatternError> = Pattern::new(&pattern[start..i]);
+            patterns.push(c?)
+        };
+        start = i +% 1
+    };
+    let require_dir = ends_with(pattern, b"/");
+    let scope: PathBuf in r = PathBuf::from_bytes(b".");
+    todo.push(Item(Entry { path: scope, idx: 0, dir: YES, step: FILL }));
+    Ok(Paths { dir, patterns, require_dir, options: o, todo })
+}
+
+impl<r> Paths in r {
+    // Whether `p`, `known` so far, is a directory, a link followed: `.` is, else what its
+    // metadata says.
+    fn is_dir(&self, p: &PathBuf in r, known: u8) -> Bool with Fs {
+        if known == YES || known == NO { return known == YES };
+        let b = p.as_bytes();
+        if b == b"." { return true };
+        match self.dir.metadata(b) {
+            Ok(m) => m.is_dir(),
+            Err(_) => false,
+        }
+    }
+
+    // The crate's `add`: a path the last component matched is done; otherwise its children
+    // are listed for the next component.
+    fn add(&mut self, idx: usize, next: PathBuf in r, dir: u8) with Alloc in r {
+        let step = if idx +% 1 == self.patterns.len() { FOUND } else { FILL };
+        self.todo.push(Item(Entry { path: next, idx: idx +% 1, dir, step }))
+    }
+
+    // `path` joined with `name`, or `name` alone beneath `.`: the crate's paths are relative
+    // to the working directory as written.
+    fn child(path: &PathBuf in r, name: &[u8]) -> PathBuf in r with Alloc in r {
+        if path.as_bytes() == b"." { PathBuf::from_bytes(name) } else { path.as_path().join(name) }
+    }
+
+    // Whether `p` exists, a link followed, and then whether it is a directory.
+    fn exists(&self, p: &PathBuf in r) -> Option<u8> with Fs {
+        let b = p.as_bytes();
+        if b.len() == 0 { return None };
+        match self.dir.metadata(b) {
+            Ok(m) => Some(if m.is_dir() { YES } else { NO }),
+            Err(NotADirectory) | Err(NotFound) | Err(LeavesDirectory) => None,
+            Err(_) => Some(UNKNOWN),
+        }
+    }
+
+    // The crate's `fill_todo`: pushes what `patterns[idx]` is to be matched against beneath
+    // `path`: the one name when the component is literal, else every name listed, last first,
+    // so that each pull takes the next in order.
+    fn fill(&mut self, idx: usize, path: PathBuf in r, dir: u8) with Fs, Alloc in r portable {
+        if self.patterns.len() <= idx { return };
+        let o = self.options;
+        let p = self.patterns.get_ref(idx);
+        if !p.has_metachars {
+            let s = p.as_bytes();
+            let special = s == b"." || s == b"..";
+            let next = Paths::child(&path, s);
+            if special {
+                if self.is_dir(&path, dir) { self.add(idx, next, UNKNOWN) }
+            } else if let Some(d) = self.exists(&next) {
+                self.add(idx, next, d)
+            };
+            return
+        };
+        if dir == NO { return };
+        let listed: Result<Buf<DirEntry in r> in r, ErrorKind> = if path.as_bytes() == b"." {
+            self.dir.read_dir()
+        } else {
+            match self.dir.open_dir(path.as_bytes()) {
+                Ok(d) => d.read_dir(),
+                Err(e) => Err(e),
+            }
+        };
+        let entries: Buf<DirEntry in r> in r = match listed {
+            Ok(es) => es,
+            Err(NotADirectory) | Err(NotFound) => return,
+            Err(e) => {
+                self.todo.push(Failed(GlobError { path, error: e }));
+                return
+            },
+        };
+        while let Some(e) = entries.pop() {
+            let kind = e.file_type();
+            let d = if kind.is_dir() { YES } else if kind.is_symlink() { LINK } else { NO };
+            let n = e.into_file_name();
+            let b = n.as_bytes();
+            if o.require_literal_leading_dot && 0 < b.len() && b[0] == b'.' { continue };
+            let next = if path.as_bytes() == b"." {
+                PathBuf::from_buf(n)
+            } else {
+                path.as_path().join(b)
+            };
+            self.todo.push(Item(Entry { path: next, idx, dir: d, step: TAKE }))
+        };
+        // `.` and `..` are no listed names: a component starting with a literal `.` may match
+        // them, whatever the options say.
+        if idx < self.patterns.len() {
+            let p = self.patterns.get_ref(idx);
+            let lead = match p.tokens.first() {
+                Some(t) => *t == Char(DOT),
+                None => false,
+            };
+            if !lead { return };
+            let dot = p.matches_with(b".", o);
+            let dotdot = p.matches_with(b"..", o);
+            if dot { self.add(idx, path.as_path().join(b"."), UNKNOWN) };
+            if dotdot { self.add(idx, path.as_path().join(b".."), UNKNOWN) }
+        }
+    }
+
+    // Whether component `i` is `**`.
+    fn recursive_at(&self, i: usize) -> Bool {
+        i < self.patterns.len() && self.patterns.get_ref(i).is_recursive
+    }
+
+    // Whether component `i` matches `name`.
+    fn matches_at(&self, i: usize, name: &[u8]) -> Bool {
+        i < self.patterns.len() && self.patterns.get_ref(i).matches_with(name, self.options)
+    }
+
+    /// The next path the pattern matches, in order, or a directory that could not be read;
+    /// `None` at the end. Not an `Iterator`: one whose pull performs this `Fs` is refused
+    /// (R-Bound, R-Loan), so the loop is `while let Some(r) = paths.next() { … }`.
+    pub fn next(&mut self) -> Option<Result<PathBuf in r, GlobError in r>> with
+        Fs,
+        Alloc in r portable,
+    {
+        loop {
+            let last = self.patterns.len() -% 1;
+            let Some(t) = self.todo.pop() else { return None };
+            let Entry { path, idx, dir, step } = match t {
+                Item(e) => e,
+                Failed(e) => return Some(Err(e)),
+            };
+            if step == FILL {
+                self.fill(idx, path, dir);
+                continue
+            };
+            if step == FOUND {
+                if self.require_dir && !self.is_dir(&path, dir) { continue };
+                return Some(Ok(path))
+            };
+            let idx = idx;
+            let dir = dir;
+            if self.recursive_at(idx) {
+                // Consecutive `**` components are one.
+                let next = idx;
+                while self.recursive_at(next +% 1) { next +%= 1 };
+                let is_dir = self.is_dir(&path, dir);
+                // A linked directory matches `**` but is not descended: a link to an ancestor
+                // would make the walk a loop.
+                if is_dir && dir != LINK {
+                    // A directory matches `**`: its names go on against it.
+                    self.todo.push(
+                        Item(Entry { path: path.clone(), idx: next, dir: YES, step: FILL }),
+                    )
+                };
+                dir = if is_dir { YES } else { NO };
+                if is_dir {
+                    if next == last { return Some(Ok(path)) };
+                    idx = next +% 1
+                } else if next == last {
+                    continue
+                } else {
+                    idx = next +% 1
+                }
+            };
+            let Some(name) = path.as_path().file_name() else { continue };
+            if !self.matches_at(idx, name) { continue };
+            if idx == last {
+                if !self.require_dir || self.is_dir(&path, dir) { return Some(Ok(path)) }
+            } else {
+                self.todo.push(Item(Entry { path, idx: idx +% 1, dir, step: FILL }))
+            }
+        }
+    }
+}

@@ -1,0 +1,157 @@
+#!/usr/bin/env bash
+# `just land`'s dispatcher (decisions 10611, 10613, 12350): the cpus, the jobs that hold some,
+# and the test binaries, sourced by the recipe. Run alone on a built tree,
+# `bash scripts/land_dispatch.sh <tree> <logs dir> [<costs file>]` runs every test binary of
+# `cargo test --profile gate` there as the landing does, printing each one's line, and exits 1
+# when one failed.
+#
+# The cpus are the caller's affinity mask, a core's threads side by side, handed out by whole
+# cores. Which queued job starts on which cpus, and which running test binary takes freed ones,
+# is scripts/land_sched.py's `plan`; this file runs what it decides.
+sched=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/land_sched.py
+
+cpus=()
+for r in $(sed -n 's/^Cpus_allowed_list:[[:space:]]*//p' /proc/self/status | tr , ' '); do cpus+=($(seq "${r%-*}" "${r#*-}")); done
+declare -A rank=() core=()
+mapfile -t cpus < <(for c in "${cpus[@]}"; do t=/sys/devices/system/cpu/cpu$c/topology; echo "$(cat "$t/physical_package_id" 2>/dev/null || echo 0) $(cat "$t/core_id" 2>/dev/null || echo "$c") $c"; done | sort -k1,1n -k2,2n -k3,3n)
+for i in "${!cpus[@]}"; do read -r p k c <<<"${cpus[$i]}"; cpus[$i]=$c rank[$c]=$i core[$c]=$p:$k; done
+percore=$(( ${#cpus[@]} / $(printf '%s\n' "${core[@]}" | sort -u | wc -l) ))
+all=$(IFS=,; echo "${cpus[*]}") free=("${cpus[@]}")
+pool=$all
+# `take <k>`: the first k free cpus, a `taskset -c` list in `got`; `give <list>` frees them.
+take() { got=$(IFS=,; echo "${free[*]:0:$1}"); free=("${free[@]:$1}"); }
+give() { local c; for c in ${1//,/ }; do free+=("$c"); done; free=($(for c in "${free[@]}"; do echo "${rank[$c]} $c"; done | sort -n | cut -d' ' -f2)); }
+# `claim <list>`: those free cpus, now held.
+claim() { local c; declare -A t=(); for c in ${1//,/ }; do t[$c]=1; done; free=($(for c in "${free[@]}"; do [ -n "${t[$c]:-}" ] || echo "$c"; done)); }
+# The cpus of a step that holds none: those no step holds, else every one the pass does not.
+loose() { if [ ${#free[@]} -gt 0 ]; then (IFS=,; echo "${free[*]}"); else echo "$pool"; fi; }
+
+# What each job that holds cpus spent at the last landing, in CPU-seconds (`costs_read <file>`).
+declare -A cost=()
+costs_read() { [ ! -s "$1" ] || while read -r k v; do cost[$k]=$v; done <"$1"; }
+# What each job that held cpus spent here replaces it (`costs_write <file>`).
+costs_write() { { for k in "${!spent[@]}"; do cost[$k]=${spent[$k]}; done; for k in "${!cost[@]}"; do echo "$k ${cost[$k]}"; done; } >"$1.new" && mv "$1.new" "$1"; }
+
+# `launch <id> <cpus> <dir> <log> <command…>`: the job in <dir> on those cpus, in its own process
+# group (each job is one, so a signal reaches all of it), its output in <log>; a job holding cpus
+# (but the mutation pass) leaves what its process tree spent, its children's line of `times`.
+declare -A running=() pid_of=() id_of=() held=() rc=() began=() spent=() workers=() used=() since=() capdir=() planned=()
+launch() {
+    local id=$1 cpus=$2 dir=$3 log=$4
+    shift 4
+    [ -z "${held[$id]:-}" ] || [ "$id" = pass ] || set -- bash -c '"${@:2}"; c=$?; times >"$1"; exit $c' times "$logs/cpu/$id" "$@"
+    (cd "$dir" && exec taskset -c "$cpus" setsid "$@") >"$log" 2>&1 &
+    pid_of[$id]=$! id_of[$!]=$id running[$!]=1 began[$id]=$SECONDS
+}
+# `start_bin <id> <cpus>`: test binary `t:<name>` as cargo would have run it (its directory,
+# environment and arguments, recorded by the runner below), with `workers[<id>]` workers.
+start_bin() {
+    local d=${capdir[$1]} envs argv
+    mapfile -d '' -t envs <"$d/env"; mapfile -d '' -t argv <"$d/argv"
+    launch "$1" "$2" "$(<"$d/cwd")" "$cap/${1#t:}.log" env -i "${envs[@]}" WEIR_TEST_JOBS="${workers[$1]}" RUST_TEST_THREADS="${workers[$1]}" "${argv[@]}"
+}
+# `runner <file>`: the test step's cargo runner (decision 10611). It records how cargo runs a test
+# binary (its directory, environment and arguments) under $WEIR_LAND_CAPTURE, and runs nothing.
+runner() {
+    cat >"$1" <<'EOF'
+#!/usr/bin/env bash
+d=$WEIR_LAND_CAPTURE/$(printf %03d "$(ls "$WEIR_LAND_CAPTURE" | wc -l)")
+mkdir "$d" && pwd >"$d/cwd" && env -0 -u WEIR_LAND_CAPTURE >"$d/env" && printf '%s\0' "$@" >"$d/argv"
+EOF
+    chmod +x "$1"
+}
+# `queue_bins <tree>`: every binary the capture under $cap/run holds, queued as `t:<name>`.
+queue_bins() {
+    local x l d
+    declare -A label=()
+    while read -r x l; do [ -z "$x" ] || label[$x]=$l; done <<<"$(cd "$1" && env RUSTC_WRAPPER= CARGO_INCREMENTAL=0 cargo test -q --profile gate --no-run --message-format=json 2>/dev/null | python3 -c 'import json, sys; [print(a["executable"], {"lib": "lib", "test": a["target"]["name"]}.get(a["target"]["kind"][0], "bin-" + a["target"]["name"])) for a in map(json.loads, filter(lambda l: l.startswith("{"), sys.stdin)) if a.get("executable")]')"
+    tleft=0
+    for d in "$cap"/run/*; do
+        [ -e "$d/argv" ] || continue
+        x=$(head -zn1 "$d/argv" | tr -d '\0') && l=${label[$x]:-${x##*/}}
+        capdir[t:$l]=$d
+        queue+=("t:$l")
+        tleft=$((tleft + 1))
+    done
+}
+# `bin_ended`: test binary $ended's line in $tlog, its log in `tfail` when it failed.
+bin_ended() {
+    tleft=$((tleft - 1))
+    printf '%s: exit %s, %s s, %s CPU-s on cpus %s (log %s)\n' "${ended#t:}" "${rc[$ended]}" "$((SECONDS - began[$ended]))" "${spent[$ended]:-?}" "${held[$ended]}" "$cap/${ended#t:}.log" >>"$tlog"
+    [ "${rc[$ended]}" = 0 ] || tfail+=("$cap/${ended#t:}.log")
+}
+
+# `reap`: waits for a job to end; `ended` names it, `rc[<id>]` is its status, its cpus are free.
+reap() {
+    local p c u s
+    ended=""
+    until [ -n "$ended" ]; do
+        p=""; wait -n -p p; c=$?
+        [ -n "${p:-}" ] || return 0
+        ended=${id_of[$p]:-}
+    done
+    rc[$ended]=$c; unset "running[$p]" "planned[$ended]"
+    [ -n "${held[$ended]:-}" ] || return 0
+    give "${held[$ended]}"
+    if [ "$ended" = pass ]; then pool=$all; return 0; fi
+    holding=$((holding - 1))
+    { read -r _; read -r u s; } 2>/dev/null <"$logs/cpu/$ended" &&
+        spent[$ended]=$(awk -v u="$u" -v s="$s" 'function t(x) { split(x, a, "m"); return a[1] * 60 + a[2] } BEGIN { printf "%d", t(u) + t(s) + 1 }')
+}
+# `hand_out`: what `plan` decides for the queued jobs and the running ones it started, `pending`
+# CPU-seconds still to be queued; a test binary takes freed cpus up to its workers, its processes
+# re-pinned. A job starts through the caller's `start <id> <cpus>`. A plan that fails stops this
+# shell with SIGTERM (the landing's interruption), not a landing waiting on nothing.
+hand_out() {
+    local id k c w p n out
+    [ ${#queue[@]} -gt 0 ] || [ ${#planned[@]} -gt 0 ] || return 0
+    out=$({
+        echo "mask ${#cpus[@]} $percore"
+        printf 'free'; for c in "${free[@]}"; do [ "${core[$c]}" = "${k:-}" ] && printf ',%s' "$c" || printf ' %s' "$c"; k=${core[$c]}; done; echo
+        echo "pending ${pending:-0}"
+        for id in "${queue[@]}"; do echo "queue $id ${cost[$id]:--} $([ "${id#t:}" != "$id" ] && echo grow || echo fixed)"; done
+        for id in "${!planned[@]}"; do
+            n=$(( $(tr -cd , <<<"${held[$id]}" | wc -c) + 1 ))
+            echo "run $id ${cost[$id]:--} $([ "${id#t:}" != "$id" ] && echo grow || echo fixed) $n ${workers[$id]} $(( used[$id] + (SECONDS - since[$id]) * n ))"
+        done
+    } | python3 "$sched" plan) || { echo "land: $sched plan failed" >&2; kill -TERM $$; return 1; }
+    [ -n "$out" ] || return 0
+    while read -r k id c w; do
+        claim "$c"
+        if [ "$k" = start ]; then
+            queue=($(for p in "${queue[@]}"; do [ "$p" = "$id" ] || echo "$p"; done))
+            held[$id]=$c workers[$id]=$w used[$id]=0 since[$id]=$SECONDS planned[$id]=1 holding=$((holding + 1))
+            start "$id" "$c"
+        else
+            used[$id]=$(( used[$id] + (SECONDS - since[$id]) * ($(tr -cd , <<<"${held[$id]}" | wc -c) + 1) )) since[$id]=$SECONDS
+            held[$id]+=",$c"
+            for p in $(pgrep -g "${pid_of[$id]}"); do taskset -apc "${held[$id]}" "$p" >/dev/null 2>&1; done
+        fi
+    done <<<"$out"
+}
+
+# Alone: every test binary of the tree in $1, its logs and lines under $2.
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+    set -uo pipefail
+    tree=$(cd "$1" && pwd) logs=$(mkdir -p "$2" && cd "$2" && pwd) costs=${3:-$2/costs}
+    cap=$logs/tests tlog=$logs/tests.log
+    queue=() holding=0 tfail=() pending=0
+    mkdir -p "$logs/cpu" "$cap/run"
+    runner "$logs/runner"
+    costs_read "$costs"
+    host=$(cd "$tree" && rustc -vV | sed -n 's/^host: //p')
+    (cd "$tree" && env RUSTC_WRAPPER= CARGO_INCREMENTAL=0 WEIR_LAND_CAPTURE="$cap/run" cargo test -q --profile gate --no-fail-fast --config "target.$host.runner = ['$logs/runner']") >"$tlog" 2>&1 || { echo "land_dispatch: the capture failed; see $tlog" >&2; exit 1; }
+    start() { start_bin "$@"; }
+    queue_bins "$tree"
+    t0=$SECONDS
+    hand_out
+    while [ "$tleft" != 0 ]; do
+        reap
+        [ -n "$ended" ] || { echo "land_dispatch: no binary runs, $tleft queued" >&2; exit 1; }
+        bin_ended; hand_out
+    done
+    costs_write "$costs"
+    grep -E '^[^ ]+: exit [0-9]+, ' "$tlog"
+    echo "land_dispatch: ${#cpus[@]} cpus, $((SECONDS - t0)) s${tfail[*]:+; failed: ${tfail[*]}}"
+    [ ${#tfail[@]} = 0 ]
+fi

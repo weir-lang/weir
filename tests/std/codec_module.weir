@@ -1,0 +1,44 @@
+// `std::codec`'s derives over types of another module (decision 8970): JSON writes each variant
+// as the program wrote it (`Open`, `Ajar`), not as Core W names it (`Door__…__0Open`), and
+// reads those names back; the binary format, which writes indices, round-trips them too.
+use std::codec::{to_json, from_json, to_bytes, from_bytes};
+use codec_module::shapes::{Door, Gate, Porch};
+
+fn door_code(d: &Door) -> Int {
+    match d {
+        Door::Shut => 1,
+        Door::Open(b) => if *b { 3 } else { 2 },
+    }
+}
+
+fn gate_code(g: &Gate) -> Int {
+    match g {
+        Gate::Open => 4,
+        Gate::Ajar(n) => Int::from(*n),
+    }
+}
+
+fn main() -> Int with Alloc {
+    let porch = Porch { door: Door::Open(true), gate: Gate::Ajar(7) };
+    let j = to_json(&porch);
+    event(f"{j.as_bytes()}");
+    let json = match from_json::<Porch>(j.as_bytes()) {
+        Ok(p) => door_code(&p.door) *% 10 +% gate_code(&p.gate),
+        Err(_) => 0,
+    };
+    let g = to_json(&Gate::Open);
+    event(f"{g.as_bytes()}");
+    let written = match from_json::<Gate>(b"\"Open\"") {
+        Ok(g) => gate_code(&g),
+        Err(_) => 0,
+    };
+    let b = to_bytes(&Porch { door: Door::Shut, gate: Gate::Open });
+    let binary = match from_bytes::<Porch>(b.as_bytes()) {
+        Ok(p) => door_code(&p.door) *% 10 +% gate_code(&p.gate),
+        Err(_) => 0,
+    };
+    json *% 10000 +% written *% 100 +% binary
+}
+
+//> outcome: value 370414
+//> trace: {"door":{"Open":true},"gate":{"Ajar":7}}, "Open"

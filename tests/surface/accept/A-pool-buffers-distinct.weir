@@ -1,0 +1,59 @@
+// surface-only A-pool-buffers-distinct ✅ Buffers from one FixedBuffer, and from nested ones, are pushed and lent `&mut` together, with a `terminal` Panic from RtFailsafe in a realtime entry: a region's owner is no dependency of storage whose type names that region (decision in local/launch/FixCheck.md).
+use std::alloc::{FixedBuffer};
+use std::buf::{Buf};
+
+struct Voice: copy forget {
+    start: usize,
+    len: usize,
+    pos: usize,
+    gain: i32,
+}
+
+fn mix<o, v, b>(out: &mut Slice<i16> in o, voices: &mut Slice<Voice> in v, bank: &Slice<i16> in b) within realtime with Panic {
+    for i in 0..out.len() {
+        let acc: i16 = 0;
+        for k in 0..voices.len() {
+            let v = voices[k];
+            let s = bank[v.start + v.pos];
+            acc = acc.saturating_add(((i32::from(s) * v.gain) >> 8).sat::<i16>());
+            let next = v.pos + 1;
+            voices[k].pos = if next == v.len { 0 } else { next };
+        }
+        *(&mut out[i]) = acc;
+    }
+}
+
+fn mix_entry<o, v, b>(out: &mut Slice<i16> in o, voices: &mut Slice<Voice> in v, bank: &Slice<i16> in b) within realtime with Signal, Process {
+    with RtFailsafe { mix(out, voices, bank) }
+}
+
+fn main() -> Int with Process, Panic, Signal {
+    let vmem = [0u8; 256];
+    let bmem = [0u8; 4096];
+    let omem = [0u8; 256];
+    with vpool = FixedBuffer(&mut vmem, 0) {
+        with bpool = FixedBuffer(&mut bmem, 0) {
+            with opool = FixedBuffer(&mut omem, 0) {
+                let voices: Buf<Voice> in vpool = Buf::with_capacity(4);
+                let bank: Buf<i16> in bpool = Buf::with_capacity(1024);
+                let out: Buf<i16> in opool = Buf::with_capacity(64);
+                for k in 0..4usize {
+                    voices.push(Voice { start: k * 100, len: 100, pos: 0, gain: 128 });
+                }
+                for i in 0..1024usize { bank.push(((i % 64).wrap::<Int>() * 1000 - 32000).sat::<i16>()) }
+                for i in 0..64usize { out.push(0i16) }
+                let sum = 0;
+                for c in 0..10 {
+                    mix_entry(&mut out[0..64], &mut voices[0..4], &bank[0..1024]);
+                    for x in &out { sum = sum *% 31 +% Int::from(*x) }
+                }
+                destroy voices;
+                destroy bank;
+                destroy out;
+                sum
+            }
+        }
+    }
+}
+//~ WARNING S-UnusedVar @44
+//~ WARNING S-UnusedVar @46

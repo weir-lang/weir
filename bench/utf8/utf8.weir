@@ -1,0 +1,101 @@
+// UTF-8 validation per byte (decisions 7450–7459): `utf8.weir <what> <class> <len> <rounds>`
+// builds `len` bytes of text of one class (0 ASCII, 1 two-byte code points from U+00C0, 2
+// three-byte CJK from U+4E00, 3 four-byte emoji from U+1F600: whole code points while they fit,
+// then ASCII), twice over, and validates `len` bytes `rounds` times through
+// `std::utf8::valid_up_to_in` (`what` 0; `std::string::utf8_prefix`'s check) or by taking its
+// length (1: the round loop alone), alternating between the two copies so no round is the one
+// before. `main` dispatches once over the CPU's features: the rounds run under `Avx2Lookup`
+// where the CPU has AVX2, `Sse42Lookup` where it has SSE4.2, else `PlainLookup` (systems.md
+// §18.4). The Rust twin (rust/) runs the same rounds over `std::str::from_utf8` and `simdutf8`.
+// Prints the sum of the prefixes.
+use std::args::{parse_arg};
+use std::buf::{Buf};
+use std::bytes::{parse_int};
+use std::utf8::{Avx2Lookup, Lookup, PlainLookup, Sse42Lookup, valid_up_to_in};
+
+fn num(i: usize) -> Int with Env, Panic {
+    parse_arg(i, parse_int).expect("four numeric arguments")
+}
+
+// Appends the UTF-8 of code point `c`.
+fn put(t: &mut Buf<u8>, c: u32) with Alloc {
+    if c < 128 {
+        t.push(c.wrap::<u8>());
+    } else if c < 2048 {
+        t.push((192 | c >> 6).wrap::<u8>());
+        t.push((128 | c & 63).wrap::<u8>());
+    } else if c < 65536 {
+        t.push((224 | c >> 12).wrap::<u8>());
+        t.push((128 | c >> 6 & 63).wrap::<u8>());
+        t.push((128 | c & 63).wrap::<u8>());
+    } else {
+        t.push((240 | c >> 18).wrap::<u8>());
+        t.push((128 | c >> 12 & 63).wrap::<u8>());
+        t.push((128 | c >> 6 & 63).wrap::<u8>());
+        t.push((128 | c & 63).wrap::<u8>());
+    }
+}
+
+fn text(class: Int, len: usize) -> Buf<u8> with Alloc {
+    let t: Buf<u8> = Buf::with_capacity(len);
+    let w: usize = if class == 0 {
+        1
+    } else if class == 1 {
+        2
+    } else if class == 2 {
+        3
+    } else {
+        4
+    };
+    let k: u32 = 0;
+    while t.len +% w <= len {
+        let c = if class == 0 {
+            97 +% k % 26
+        } else if class == 1 {
+            192 +% k % 64
+        } else if class == 2 {
+            19968 +% k % 20000
+        } else {
+            128512 +% k % 80
+        };
+        put(&mut t, c);
+        k +%= 1;
+    }
+    while t.len < len { t.push(b'a') };
+    t
+}
+
+fn main() -> Int with Env, Alloc, Panic, Cpu {
+    let what = num(0);
+    let class = num(1);
+    let len = num(2).wrap::<usize>();
+    let rounds = num(3);
+    let one = text(class, len);
+    let two: Buf<u8> = Buf::with_capacity(2 * len);
+    two.extend_from_bytes(one.as_bytes());
+    two.extend_from_bytes(one.as_bytes());
+    let b = two.as_bytes();
+    if b.len() < len { return 0 };
+    let (x, y) = (&b[..len], &b[len..]);
+    let sum = if Cpu.avx2() {
+        with HasAvx2 { with Avx2Lookup { rounds_of(x, y, what, rounds) } }
+    } else if Cpu.sse42() {
+        with HasSse42 { with Sse42Lookup { rounds_of(x, y, what, rounds) } }
+    } else {
+        with PlainLookup { rounds_of(x, y, what, rounds) }
+    };
+    sum.wrap::<Int>()
+}
+
+// The rounds, alternating between `x` and `y`, the two copies of the text.
+fn rounds_of(x: &[u8], y: &[u8], what: Int, rounds: Int) -> usize with Lookup {
+    let sum: usize = 0;
+    let (s, t) = (x, y);
+    for _ in 0..rounds {
+        sum +%= if what == 0 { valid_up_to_in(s) } else { s.len() };
+        let u = s;
+        s = t;
+        t = u;
+    }
+    sum
+}

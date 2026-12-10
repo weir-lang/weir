@@ -1,0 +1,52 @@
+// Bug 6: two threads update one pool node. `Gen` handles are copies, and every copy reaches the
+// same slot, so this races without a lock.
+// Rejected by R-Spawn: a task may not write what the code beside it reaches.
+// Unchecked (`weir run --unchecked`), the run-time monitor reports: violation[data-race]: write
+// of `pool slot 0 of region r1` on thread 4 races with a write on thread 1
+use std::task::{Pool, Scope};
+
+struct Entry: forget copy {
+    hits: Int,
+}
+
+fn main() with Alloc, Panic, Reactor, Sys, Threads {
+    with Pool(slots(), 2, atomic(false)) {
+        spawn(|| {
+            let p = pool();
+            let g = p.gen_new(Entry { hits: 0 });
+            with Scope(open()) {
+                fork(|| {
+                    *g = Entry { hits: 1 };
+                });
+                *g = Entry { hits: 2 };
+            }
+        })
+    };
+}
+
+// `weir check examples/bugs/06_shared_pool_write.weir` prints:
+//> error[R-Spawn]: the child may start on another thread, and it writes captured `g`, `p`, which the
+//>                 parent and its siblings share
+//>   --> examples/bugs/06_shared_pool_write.weir:18:17
+//>    |
+//> 18 |                 fork(|| {
+//>    |                 ^^^^^^^^^
+//> 19 |                     *g = Entry { hits: 1 };
+//> 20 |                 });
+//>    |                 ^^
+//>    = a data race
+//>
+//> error[R-Spawn]: this writes storage of region `p`, which a cross-thread child reaches through a
+//>                 handle it captures
+//>   --> examples/bugs/06_shared_pool_write.weir:21:17
+//>    |
+//> 21 |                 *g = Entry { hits: 2 };
+//>    |                 ^^^^^^^^^^^^^^^^^^^^^^
+//> note: held from here until the `with` that runs it ends
+//>   --> examples/bugs/06_shared_pool_write.weir:18:22
+//>    |
+//> 18 |                 fork(|| {
+//>    |                      ^^^^
+//> 19 |                     *g = Entry { hits: 1 };
+//> 20 |                 });
+//>    |                 ^

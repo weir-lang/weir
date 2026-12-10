@@ -1,0 +1,90 @@
+// `std::utf8` against the byte-at-a-time walk on seeded random mutations of valid text
+// (decisions 7450–7459): text of one-, two-, three- and four-byte code points of random length
+// up to 160, then up to three bytes replaced by random ones, or one byte dropped. `valid_up_to`
+// is the walk's answer, and `block_ok` holds of every block of the view (`std::scan::blocks`,
+// with a fill byte that is a continuation byte, so the lanes past the end are not looked at)
+// exactly when the walk reaches the end. The value counts the views, and the well-formed ones.
+use std::buf::{Buf};
+use std::rand::{Random};
+use std::scan::{blocks};
+use std::sim::{SimRandom};
+use std::test::{assert_eq};
+use std::utf8::{block_ok, valid_up_to, walk};
+
+// A random number below `n`.
+fn below(n: Int) -> Int with Random, Panic {
+    (Random.next() / 7) % n
+}
+
+// Appends the UTF-8 of code point `c`.
+fn put(t: &mut Buf<u8>, c: u32) with Alloc {
+    if c < 128 {
+        t.push(c.wrap::<u8>());
+    } else if c < 2048 {
+        t.push((192 | c >> 6).wrap::<u8>());
+        t.push((128 | c & 63).wrap::<u8>());
+    } else if c < 65536 {
+        t.push((224 | c >> 12).wrap::<u8>());
+        t.push((128 | c >> 6 & 63).wrap::<u8>());
+        t.push((128 | c & 63).wrap::<u8>());
+    } else {
+        t.push((240 | c >> 18).wrap::<u8>());
+        t.push((128 | c >> 12 & 63).wrap::<u8>());
+        t.push((128 | c >> 6 & 63).wrap::<u8>());
+        t.push((128 | c & 63).wrap::<u8>());
+    }
+}
+
+// Random text, then its mutation.
+fn sample() -> Buf<u8> with Alloc, Random, Panic {
+    let t: Buf<u8> = Buf::new();
+    let len = below(161).wrap::<usize>();
+    let kind = below(5);
+    while t.len < len {
+        let k = if kind == 4 { below(4) } else { kind };
+        let c = if k == 0 {
+            below(128)
+        } else if k == 1 {
+            128 + below(1920)
+        } else if k == 2 {
+            2048 + below(53248)
+        } else {
+            65536 + below(1048576)
+        };
+        put(&mut t, c.wrap::<u32>());
+    }
+    let muts = below(4);
+    if muts == 3 && t.len > 0 {
+        t.remove(below(t.len.wrap::<Int>()).wrap::<usize>());
+    } else {
+        for _m in 0..muts {
+            if t.len > 0 {
+                let at = below(t.len.wrap::<Int>()).wrap::<usize>();
+                t[at] = below(256).wrap::<u8>();
+            }
+        }
+    };
+    t
+}
+
+fn main() -> Int with Alloc, Panic {
+    let views = 0;
+    let good = 0;
+    with SimRandom(atomic(11)) {
+        for _round in 0..70 {
+            let t = sample();
+            let b = t.as_bytes();
+            let want = walk(b, 0);
+            assert_eq(valid_up_to(b), want);
+            let ok = true;
+            for blk in blocks(b, 0, 0x80) { if !block_ok(b, &blk) { ok = false } };
+            assert_eq(ok, want == b.len());
+            if ok { good += 1 };
+            views += 1;
+        }
+    };
+    views * 1000 + good
+}
+
+//> outcome: value 70031
+//> trace:

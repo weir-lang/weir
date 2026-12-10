@@ -1,0 +1,28 @@
+// `Dir::rename`'s `EXDEV` under `std::sim::disk_world`'s faults (decision 12460's review): a rename
+// to a name above the directory is `LeavesDirectory` on every history. The rename decides by its
+// names' text and performs one op, on which `DiskFaults` draws no fault, so the search has one
+// history; a second op that asked each name after the `EXDEV` drew one, and on its fault the
+// escape read `CrossesDevices` (2) on one history of three. 1: `LeavesDirectory`, 2:
+// `CrossesDevices`, 3: `InputOutputError`, 4: any other error, 0: renamed, negative: setup failed.
+use std::memfs::{MemTree, root};
+use std::sim::{disk_world, Disk, Draws};
+
+fn boot() -> Int with MemTree {
+    let Ok(d) = root() else { return -1 };
+    let Ok(w) = d.create(b"f") else { return -2 };
+    let Ok(()) = w.close() else { return -3 };
+    match d.rename(b"f", b"../g") {
+        Ok(()) => 0,
+        Err(LeavesDirectory) => 1,
+        Err(CrossesDevices) => 2,
+        Err(InputOutputError) => 3,
+        Err(_) => 4,
+    }
+}
+
+fn main() -> Int with Alloc, Loopback, Panic {
+    disk_world(Draws::Search(1), Disk { fail: 1, short: 0, full: 0, crash: 0 }, || boot())
+}
+
+//> outcome: value 1
+//> trace:

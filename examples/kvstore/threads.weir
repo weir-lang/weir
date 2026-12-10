@@ -1,0 +1,37 @@
+// `store.weir` on the real file system, one system call per op (`std::fs::Blocking`): the same
+// `boot` the simulation searches, in `kvstore-data/` beneath the directory the program runs in
+// (made on the first run). A first run makes the three puts (value 3); a run after it finds them
+// committed and has none to make (value 3 again); a run after a crash recovers what was
+// committed.
+//
+//   weir run examples/kvstore/threads.weir
+//   weir build examples/kvstore/threads.weir -o kv && WEIR_RT=--report ./kv
+use std::fs::{Dir, Fs, Blocking, cwd};
+use search::{boot};
+
+// One boot in the directory `kvstore-data` beneath `d`, made when it is missing.
+pub fn boot_in_data_dir(d: &Dir, acked: &Atomic<Int>) -> Int with Fs, Alloc portable {
+    let name = b"kvstore-data";
+    // `AlreadyExists` is the directory an earlier run made.
+    match d.mkdir(name) {
+        Ok(_) | Err(AlreadyExists) => (),
+        Err(_) => return -1,
+    };
+    match d.open_dir(name) {
+        Ok(data) => boot(&data, acked),
+        Err(_) => -1,
+    }
+}
+
+fn main() -> Int with Alloc, Sys {
+    let acked = atomic(0);
+    with Blocking {
+        match cwd() {
+            Ok(d) => boot_in_data_dir(&d, &acked),
+            Err(_) => -1,
+        }
+    }
+}
+
+//> outcome: value 3
+//> trace: boot

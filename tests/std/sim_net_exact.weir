@@ -1,0 +1,136 @@
+// `std::net::send_all` and `recv_exact` under `std::sim::net_world` (systems.md §16.4): with
+// `Network { short: 60, … }` most sends and reads move fewer bytes than asked, and the loops
+// still move a 24-byte message whole, in order, under seeds 6 and 5 (a `Socket`'s methods on
+// one side, the functions on the other). A peer that closes mid-message makes `recv_exact` answer
+// `UnexpectedEof` with the bytes that came in place. Under `fail: 30` seed 3 resets the server's
+// `send_all`, its error is the send's `ConnectionReset`, and the client's `recv_exact` meets end
+// of stream first. Each world is one network history, so `weir explore` finds one path.
+use std::error::{ErrorKind};
+use std::net::{Addr, Net, Socket, listen, accept, connect, send_all, close};
+use std::sim::{net_world, Network, Draws};
+use std::test::{assert, assert_eq};
+
+const PORT: u16 = 18471;
+
+fn message() -> &[u8] {
+    b"abcdefghijklmnopqrstuvwx"
+}
+
+// What the server does with its one connection: send all of the message, or only its first
+// `n` bytes in one `send` and close.
+enum Script: copy {
+    Whole,
+    Cut(usize),
+}
+
+// Accepts one connection on `l`, which it owns, plays `script` on it and closes both; the
+// outcome of its send is an event.
+fn server(l: Fd, script: Script) with Net portable {
+    {
+        match accept(&l) {
+            Ok(c) => {
+                let s = Socket { fd: c };
+                match script {
+                    Whole => match s.send_all(message()) {
+                        Ok(_) => event("sent"),
+                        Err(ConnectionReset) => event("send reset"),
+                        Err(_) => event("send failed"),
+                    },
+                    Cut(n) => {
+                        let m = message();
+                        if n <= m.len() {
+                            if send_all(&s.fd, &m[..n]).is_err() { event("cut failed") }
+                        }
+                    },
+                }
+            },
+            Err(_) => event("accept failed"),
+        }
+    } on_abort {
+        close(l);
+    };
+    close(l);
+}
+
+// Connects and reads the 24-byte message with `recv_exact`: the bytes that match the message's
+// prefix (24 when it came whole), and the error when it did not.
+fn client(port: u16) -> (usize, Option<ErrorKind>) with Net portable {
+    let Ok(fd) = connect(Addr::loopback(port)) else {
+        return (0, Some(ErrorKind::ConnectionRefused))
+    };
+    let s = Socket { fd: fd };
+    let b = [0u8; 24];
+    let r = s.recv_exact(&mut b).err();
+    let same = 0usize;
+    let m = message();
+    while same < b.len() && same < m.len() && b[same] == m[same] { same +%= 1 };
+    (same, r)
+}
+
+fn exchange(seed: Int, net: Network, script: Script) -> (usize, Option<ErrorKind>) with
+    Alloc,
+    Loopback,
+    Panic,
+{
+    net_world(0, Draws::Seed(seed), net, || {
+        match listen(Addr::loopback(PORT), 8) {
+            Ok(l) => {
+                spawn(move(l on_abort {
+                    close(l);
+                }) || -> Unit { server(l, script) });
+                let r = client(PORT);
+                stop();
+                r
+            },
+            Err(e) => (0, Some(e)),
+        }
+    })
+}
+
+const SHORT: Network = Network { fail: 0, short: 60, latency: 0, cut: 0 };
+const FAULTY: Network = Network { fail: 30, short: 0, latency: 0, cut: 0 };
+
+#[test]
+fn short_counts_move_the_whole_message() with Alloc, Loopback, Panic {
+    let (a, ea) = exchange(6, SHORT, Whole);
+    let (b, eb) = exchange(5, SHORT, Whole);
+    assert_eq(a, 24);
+    assert_eq(b, 24);
+    assert(ea.is_none() && eb.is_none(), "a whole message failed");
+}
+
+#[test]
+fn a_peer_closing_mid_message_is_unexpected_eof() with Alloc, Loopback, Panic {
+    let (n, e) = exchange(6, SHORT, Cut(10));
+    assert_eq(n, 10);
+    assert(e == Some(ErrorKind::UnexpectedEof), "a cut message is not UnexpectedEof");
+    let (z, ez) = exchange(1, SHORT, Cut(0));
+    assert_eq(z, 0);
+    assert(ez == Some(ErrorKind::UnexpectedEof), "an empty stream is not UnexpectedEof");
+}
+
+#[test]
+fn a_reset_send_fails_both_loops() with Alloc, Loopback, Panic {
+    let (n, e) = exchange(3, FAULTY, Whole);
+    assert_eq(n, 0);
+    assert(e == Some(ErrorKind::UnexpectedEof), "the reset client did not meet end of stream");
+}
+
+fn main() -> Int with Alloc, Loopback, Panic {
+    let (a, ea) = exchange(6, SHORT, Whole);
+    event("|");
+    let (b, eb) = exchange(5, SHORT, Whole);
+    event("|");
+    let (c, ec) = exchange(6, SHORT, Cut(10));
+    event("|");
+    let (d, ed) = exchange(3, FAULTY, Whole);
+    let eof = ec == Some(ErrorKind::UnexpectedEof) && ed == Some(ErrorKind::UnexpectedEof);
+    if ea.is_none() && eb.is_none() && eof {
+        (a *% 1000000 +% b *% 10000 +% c *% 100 +% d).wrap::<Int>()
+    } else {
+        -1
+    }
+}
+
+//> outcome: value 24241000
+//> trace: sent, |, sent, |, |, send reset

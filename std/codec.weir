@@ -1,0 +1,3954 @@
+//! Values to a format and back: [`Encode`] describes a value to an [`Encoder`], [`Decode`]
+//! builds one from a [`Decoder`], over one data model (scalars, strings and bytes, options,
+//! sequences, tuples, structs with field names, enum variants with names and indices), and the
+//! format is the handler. [`Binary`] and [`BinaryReader`] are a compact little-endian format,
+//! the same interpreted, native and on every target, which is what `std::durable` journals op
+//! arguments and answers in; [`Json`] writes JSON from the same impls and [`JsonReader`] reads it
+//! (strict RFC 8259; an object's keys in any order). [`to_bytes`], [`from_bytes`], [`to_json`]
+//! and [`from_json`] do a whole value; a failed decode is a [`DecodeError`] saying where. A
+//! round trip is `let q: Point = from_bytes(to_bytes(&p).as_bytes())?;`: `to_bytes` answers a
+//! `Buf<u8>` and `from_bytes` takes a `&[u8]` byte view.
+//!
+//! The binary format, fixed width: `Int`, `i64`, `u64`, `isize` and `usize` take 8 bytes (an
+//! `isize` or `usize` the target cannot hold fails the decode), `i32`/`u32` 4, `i16`/`u16` 2,
+//! `i8`/`u8` 1. `Bool` is one byte, 0 or 1; `Unit` is nothing; a `char` is its scalar value in
+//! 4 bytes; `f32` and `f64` are their bits. A string (`String`, `Str`) and a byte view (`&[u8]`)
+//! are a `u64` length then the bytes, and a `Buf<T>` a `u64` length then the elements.
+//! `Option<T>` is a tag byte, 0 for `None` and 1 for `Some`, then the payload; `Result<T, E>`
+//! is an enum of two variants, `Ok` 0 and `Err` 1. A tuple, and a struct, is its fields in
+//! order; an enum is its variant's index as a `u32`, then the variant's fields. Names are not
+//! written: the binary format is read by the type that wrote it.
+//!
+//! Your own types implement both traits with `impl Encode for Point = DeriveEncode;` and
+//! `impl Decode for Point = DeriveDecode;`. A type with exactly one variant named as the type
+//! (every struct) is a struct to the data model, any other an enum. A struct that renames,
+//! skips or defaults fields (serde's `rename`, `skip`, `default`) implements [`Fields`] and
+//! takes [`DeriveEncodeFields`] and [`DeriveDecodeFields`] instead.
+//!
+//! A decode that fails part-way drops what it decoded so far, with the `Alloc` the decode was
+//! given, so a decoded type may own memory (`String`, `Buf`, `Box` fields, tuples and buffers
+//! of them); its drop may need no capability beyond that (R-Canon clause 11).
+use buf::{Buf};
+use bytes::{digit_pair_byte, f32_from_decimal, f64_from_decimal, parse_f32, parse_f64};
+use cmp::{Eq, DeriveEq};
+use scan::{Block, Quotes, find2};
+use debug::{Debug, DeriveDebug};
+use string::{String, Display, Fmt, Utf8View, put_f32, put_f64, put_str, utf8_prefix};
+use tuple::{Tuple2, Tuple3, Tuple4, Tuple5, Tuple6};
+
+/// The sink of the data model: [`Encode`] impls describe a value by performing these, and the
+/// handler writes them in its format. Each op is `fallible`, so a sink that can fail (a socket)
+/// may abort; a handler that cannot implements them `tail`, as [`Binary`] and [`Json`] do, and
+/// then the code it serves meets no abort point.
+pub effect Encoder {
+    /// A `Unit`.
+    fallible fn write_unit();
+    /// A `Bool`.
+    fallible fn write_bool(v: Bool);
+    /// A `u8`.
+    fallible fn write_u8(v: u8);
+    /// A `u16`.
+    fallible fn write_u16(v: u16);
+    /// A `u32`.
+    fallible fn write_u32(v: u32);
+    /// A `u64`; also `usize`.
+    fallible fn write_u64(v: u64);
+    /// An `i8`.
+    fallible fn write_i8(v: i8);
+    /// An `i16`.
+    fallible fn write_i16(v: i16);
+    /// An `i32`.
+    fallible fn write_i32(v: i32);
+    /// An `i64`; also `Int` and `isize`.
+    fallible fn write_i64(v: i64);
+    /// An `f32`.
+    fallible fn write_f32(v: f32);
+    /// An `f64`.
+    fallible fn write_f64(v: f64);
+    /// A `char`.
+    fallible fn write_char(v: char);
+    /// A string: `v` is UTF-8.
+    fallible fn write_str(v: &[u8]);
+    /// A byte string.
+    fallible fn write_bytes(v: &[u8]);
+    /// An absent option.
+    fallible fn write_none();
+    /// A present option; its value follows.
+    fallible fn write_some();
+    /// A sequence of `len` elements, each after an [`Encoder::element`], then [`Encoder::end_seq`].
+    fallible fn begin_seq(len: usize);
+    /// The next element of a sequence, a tuple or an enum variant follows.
+    fallible fn element();
+    /// The end of a sequence.
+    fallible fn end_seq();
+    /// A tuple of `len` components, each after an [`Encoder::element`], then
+    /// [`Encoder::end_tuple`].
+    fallible fn begin_tuple(len: usize);
+    /// The end of a tuple.
+    fallible fn end_tuple();
+    /// A struct named `name` of `len` fields, each after an [`Encoder::field`], then
+    /// [`Encoder::end_struct`].
+    fallible fn begin_struct(name: Str, len: usize);
+    /// The struct's field named `name` follows.
+    fallible fn field(name: Str);
+    /// The end of a struct.
+    fallible fn end_struct();
+    /// Variant `name`, the `index`th, of enum `ty`, with `len` payload fields, each after an
+    /// [`Encoder::element`], then [`Encoder::end_variant`] with the same `len`.
+    fallible fn begin_variant(ty: Str, name: Str, index: usize, len: usize);
+    /// The end of a variant of `len` payload fields.
+    fallible fn end_variant(len: usize);
+    /// A map of `len` entries, each a [`Encoder::key`], the key, a [`Encoder::value`], the
+    /// value, then [`Encoder::end_map`].
+    fallible fn begin_map(len: usize);
+    /// The next entry's key follows.
+    fallible fn key();
+    /// The entry's value follows its key.
+    fallible fn value();
+    /// The end of a map.
+    fallible fn end_map();
+}
+
+/// The source of the data model, read by pulling: [`Decode`] impls ask for what they expect
+/// next, and the handler reads it in its format, aborting on input that is short or malformed
+/// (or performing [`Decoder::invalid`]). Pulling suits a self-describing format too: a sequence
+/// or map whose length is not written up front answers `None` from [`Decoder::read_seq`] or
+/// [`Decoder::read_map`] and is walked with [`Decoder::next_element`] or [`Decoder::next_key`],
+/// and [`Decoder::read_field`] and [`Decoder::is_variant`] name what a format with keys checks.
+pub effect Decoder {
+    /// A `Unit`.
+    fallible fn read_unit();
+    /// A `Bool`.
+    fallible fn read_bool() -> Bool;
+    /// A `u8`.
+    fallible fn read_u8() -> u8;
+    /// A `u16`.
+    fallible fn read_u16() -> u16;
+    /// A `u32`.
+    fallible fn read_u32() -> u32;
+    /// A `u64`.
+    fallible fn read_u64() -> u64;
+    /// An `i8`.
+    fallible fn read_i8() -> i8;
+    /// An `i16`.
+    fallible fn read_i16() -> i16;
+    /// An `i32`.
+    fallible fn read_i32() -> i32;
+    /// An `i64`.
+    fallible fn read_i64() -> i64;
+    /// An `f32`.
+    fallible fn read_f32() -> f32;
+    /// An `f64`.
+    fallible fn read_f64() -> f64;
+    /// A `char`.
+    fallible fn read_char() -> char;
+    /// The length in bytes of the string next, which the input holds; its UTF-8 is then read
+    /// by [`Decoder::copy_text`], else [`Decoder::copy_str`] or [`Decoder::read_into`].
+    fallible fn read_str() -> usize;
+    /// The length of the byte string next, which the input holds; its bytes are then read by
+    /// [`Decoder::copy_str`] or [`Decoder::read_into`].
+    fallible fn read_bytes() -> usize;
+    /// Appends to `dst` the text of the string [`Decoder::read_str`] began, `len` its answer,
+    /// when the reader holds it as UTF-8 it can vouch for without a check of the caller's and
+    /// `dst`'s spare capacity holds it: the reader is then past it and answers `true`. JSON's
+    /// reader does for a string of the text [`JsonIndex::build`] validated, appended from that
+    /// view ([`String::try_push_view`]), an escaped one unescaped into `dst` (its plain runs
+    /// from the view, each escape a `char`); the binary format's checks the bytes and appends
+    /// them. Else it answers `false`, `dst` unchanged: the caller then reads the bytes by
+    /// [`Decoder::copy_str`] or [`Decoder::read_into`] and checks them. Never for a byte
+    /// string. Like [`Decoder::copy_str`], it lends nothing.
+    fn copy_text(len: usize, dst: &mut String) -> Bool;
+    /// Appends to `dst` the `len` bytes of the string [`Decoder::read_str`] or
+    /// [`Decoder::read_bytes`] began, `len` its answer, when the input holds them as they are
+    /// (the binary format always; JSON a string with no escape, never a byte string) and
+    /// `dst`'s spare capacity holds them: the reader is then past them and answers `true`.
+    /// Else it answers `false`, `dst` unchanged, and [`Decoder::read_into`] reads them. One
+    /// copy out of the input and no allocation. It hands out no view of the input: an op that
+    /// did would leave every generic decode's value borrowing the reader (decision 7435).
+    fn copy_str(len: usize, dst: &mut Buf<u8>) -> Bool;
+    /// Fills `dst` with the next `dst.len()` bytes of the string [`Decoder::read_str`] or
+    /// [`Decoder::read_bytes`] began, when [`Decoder::copy_str`] answered `false`.
+    fallible fn read_into(dst: &mut [u8]);
+    /// Whether an option is present; its value follows when it is.
+    fallible fn read_option() -> Bool;
+    /// A sequence begins: `Some(len)` when its length is written up front, each element then
+    /// read after a [`Decoder::read_element`]; `None` when it is not, each element then read
+    /// after a [`Decoder::next_element`] that answers `true`.
+    fallible fn read_seq() -> Option<usize>;
+    /// Whether a sequence of unwritten length has another element.
+    fallible fn next_element() -> Bool;
+    /// The next element of a sequence of known length, a tuple or a variant follows.
+    fallible fn read_element();
+    /// A tuple of `len` components begins.
+    fallible fn read_tuple(len: usize);
+    /// A tuple ends. The end ops are `tail`, so a value just built is not held across an
+    /// abort point; a format that finds the end malformed remembers it and fails at its next op.
+    fn read_tuple_end();
+    /// A struct named `name` begins. The answer is the reader's own: hand it back to
+    /// [`Decoder::read_struct_end`] (a keyed format keeps the enclosing object there).
+    fallible fn read_struct(name: Str) -> usize;
+    /// The struct's field `name` follows; a keyed format seeks it, and answers `false` when the
+    /// input does not hold it (an `Option` read then answers `None`; any other read fails).
+    fallible fn read_field(name: Str) -> Bool;
+    /// A struct ends; `outer` is what its [`Decoder::read_struct`] answered.
+    fn read_struct_end(outer: usize);
+    /// A variant of enum `ty` begins.
+    fallible fn read_variant(ty: Str);
+    /// Whether the variant begun is `name`, the `index`th, with `len` payload fields; asked
+    /// of each variant in turn.
+    fallible fn is_variant(name: Str, index: usize, len: usize) -> Bool;
+    /// A variant of `len` payload fields ends.
+    fn read_variant_end(len: usize);
+    /// A map begins: `Some(len)` when its length is written up front, each entry then read as
+    /// a [`Decoder::read_key`], the key, a [`Decoder::read_value`] and the value; `None` when
+    /// it is not, each entry then read after a [`Decoder::next_key`] that answers `true`.
+    fallible fn read_map() -> Option<usize>;
+    /// Whether a map of unwritten length has another entry; its key follows when it has.
+    fallible fn next_key() -> Bool;
+    /// The next key of a map of known length follows.
+    fallible fn read_key();
+    /// The entry's value follows its key.
+    fallible fn read_value();
+    /// A map ends.
+    fn read_map_end();
+    /// Where the reader stands, to come back to with [`Decoder::reset`]: a look ahead (read a
+    /// tag, reset, decode the value it names) without buffering.
+    fn mark() -> Mark;
+    /// Puts the reader back where [`Decoder::mark`] found it.
+    fn reset(m: Mark);
+    /// Passes over the next value, whatever it is, checked as strictly as a read: a format
+    /// that does not describe itself fails.
+    fallible fn skip();
+    /// What the next value is, read from the input without consuming it, so a type that takes
+    /// any value (`std::json`'s `Json`) asks for it with the op its [`Kind`] names: serde's
+    /// `deserialize_any`. Only a self-describing format answers: the binary format fails.
+    fallible fn peek_kind() -> Kind;
+    /// The input read is no value of the type expected (`what` names it): decoding fails.
+    raise fn invalid(what: Str) -> !;
+}
+
+/// A reader's position and nesting, which [`Decoder::mark`] answers and [`Decoder::reset`]
+/// restores. Only the reader that made it reads it.
+pub struct Mark: copy {
+    at: usize,
+    tok: usize,
+    depth: usize,
+    first: Bool,
+    state: u8,
+    start: usize,
+}
+
+impl Mark {
+    /// A mark at position `at`, for a reader outside this module that needs one number to come
+    /// back to (its other parts zero).
+    pub fn at(at: usize) -> Mark {
+        Mark { at, tok: 0, depth: 0, first: false, state: 0, start: 0 }
+    }
+
+    /// The position [`Mark::at`] made it with.
+    pub fn position(&self) -> usize {
+        self.at
+    }
+}
+
+/// What a self-describing input holds next, as [`Decoder::peek_kind`] answers: the read op that
+/// takes it. A number is `U64` when it is an integer that fits a `u64`, `I64` when it is a
+/// negative integer that fits an `i64`, and `F64` otherwise (a fraction, an exponent, `-0`, or
+/// an integer past both), as serde_json sorts the numbers it parses.
+pub enum Kind: copy {
+    /// `null`: read it with [`Decoder::read_unit`].
+    Null,
+    /// `true` or `false`: [`Decoder::read_bool`].
+    Bool,
+    /// [`Decoder::read_u64`].
+    U64,
+    /// [`Decoder::read_i64`].
+    I64,
+    /// [`Decoder::read_f64`].
+    F64,
+    /// A string: [`Decoder::read_str`].
+    Str,
+    /// A sequence: [`Decoder::read_seq`].
+    Seq,
+    /// A map: [`Decoder::read_map`].
+    Map,
+}
+
+/// As written: `U64`.
+impl Debug for Kind = DeriveDebug;
+
+/// The same kind.
+impl Eq for Kind = DeriveEq;
+
+/// Why a decode failed: at byte `at` of the input, the reader expected `what` (or `what` is
+/// `"missing field"`), reading the struct field `field` (`""` outside any). A text format
+/// also says where `at` is: `line` and `column`, both from 1 (0 for the binary format).
+pub struct DecodeError: copy {
+    pub at: usize,
+    pub what: Str,
+    pub field: Str,
+    pub line: usize,
+    pub column: usize,
+}
+
+// `std::debug`'s trait in the types' module (decision 10591): `std::codec` loads more than
+// `std::debug` does, which would load it into every program that asserts.
+/// Every field, as the derive writes a struct: `DecodeError { at: 3, what: "a digit", … }`.
+impl Debug for DecodeError = DeriveDebug;
+
+// `expected X at byte N`, then the field and line when known, as serde_json words it.
+impl Display for DecodeError {
+    fn fmt(&self) with Fmt {
+        if self.what == "missing field" {
+            put_str("missing field `");
+            put_str(self.field);
+            put_str("`")
+        } else {
+            put_str("expected ");
+            put_str(self.what);
+            if !(self.field == "") {
+                put_str(" in field `");
+                put_str(self.field);
+                put_str("`")
+            }
+        };
+        if self.line == 0 {
+            put_str(" at byte ");
+            self.at.fmt()
+        } else {
+            put_str(" at line ");
+            self.line.fmt();
+            put_str(" column ");
+            self.column.fmt()
+        }
+    }
+}
+
+/// A value that describes itself to an [`Encoder`].
+pub trait Encode {
+    /// Performs the [`Encoder`] ops that describe `self`.
+    fn encode(&self) with Encoder;
+}
+
+/// A value that builds itself from a [`Decoder`].
+pub trait Decode {
+    /// The value the [`Decoder`] holds next; allocating what it owns asks for `Alloc`.
+    fn decode() -> Self with Decoder, Alloc;
+}
+
+// Appends `n` zero bytes to `out`.
+fn push_zeros(out: &mut Buf<u8>, n: usize) with Alloc {
+    let z = [0u8; 256];
+    let left = n;
+    while 256 <= left {
+        out.extend_from_bytes(&z);
+        left -= 256
+    };
+    out.extend_from_bytes(part(&z, 0, left))
+}
+
+// The `n` bytes of the string or byte string begun, in a buffer of capacity `n`: copied once out
+// of the input when the reader can, else read into zeros.
+fn string_bytes(n: usize) -> Buf<u8> with Decoder, Alloc {
+    let b: Buf<u8> = Buf::with_capacity(n);
+    if !copy_str(n, &mut b) {
+        push_zeros(&mut b, n);
+        read_into(b.as_bytes_mut())
+    };
+    b
+}
+
+// The exact length of `x`'s binary encoding: a pass that adds up each op's width and the
+// strings' lengths, writing nothing (bincode's `serialized_size`).
+fn binary_len<T: Encode>(x: &T) -> usize {
+    let n = 0usize;
+    with BinaryLen(&mut n) { x.encode() };
+    n
+}
+
+// Appends `x`'s binary encoding to `out` as far as its spare capacity holds each op's bytes,
+// answering how many bytes did not fit: 0 when all of it was written.
+fn binary_append<T: Encode>(out: &mut Buf<u8>, x: &T) -> usize {
+    let lost = 0usize;
+    with Binary(out, &mut lost) { x.encode() };
+    lost
+}
+
+/// The binary encoding of `x`, in a fresh buffer of exactly its length: a pass adding up the
+/// fixed widths and the strings' lengths sizes it, as bincode's `serialize` does, and one pass
+/// writes it. (Its write pass appends to a local buffer the compiler keeps in registers; one
+/// growing as it goes is slower, docs/research/serde.md §5 gap 7.)
+pub fn to_bytes<T: Encode>(x: &T) -> Buf<u8> with Alloc {
+    let out: Buf<u8> = Buf::with_capacity(binary_len(x));
+    binary_append(&mut out, x);
+    out
+}
+
+/// Appends the binary encoding of `x` to `out`: one pass when `out`'s spare capacity holds it,
+/// as it does for a program that encodes value after value into one buffer it clears between
+/// them. Otherwise what that pass wrote is taken back, `out` grows by the length that pass
+/// measured, and a second pass writes it.
+pub fn to_bytes_in<T: Encode>(out: &mut Buf<u8>, x: &T) with Alloc {
+    let start = out.len();
+    let lost = binary_append(out, x);
+    if lost == 0 { return };
+    let n = out.len() -% start +% lost;
+    out.truncate(start);
+    out.reserve(n);
+    binary_append(out, x);
+}
+
+/// The value `b` encodes in the binary format: `Err` says where and why unless `b` is
+/// exactly one encoding of a `T`, nothing left over.
+pub fn from_bytes<T: Decode + drops {Alloc}>(b: &[u8]) -> Result<T, DecodeError> with Alloc {
+    let at = 0usize;
+    let r = with BinaryReader::<T>(b, &mut at, 0) { Ok(T::decode()) };
+    let x = r?;
+    if at == b.len() {
+        Ok(x)
+    } else {
+        Err(DecodeError { at: at, what: "the end of input", field: "", line: 0, column: 0 })
+    }
+}
+
+/// The value the JSON text `b` holds, read strictly (RFC 8259): an object's keys in any order,
+/// a key the type does not name skipped, a duplicate key read the first time it occurs, a
+/// missing `Option` field `None`; `Err` says where and why, with its line and column. Nesting past
+/// 128 levels fails; [`from_json_limit`] sets another depth. It indexes `b` into a fresh
+/// [`JsonIndex`]: a program reading many documents keeps one and calls [`from_json_in`].
+pub fn from_json<T: Decode + drops {Alloc}>(b: &[u8]) -> Result<T, DecodeError> with Alloc {
+    from_json_limit(b, 128)
+}
+
+/// As [`from_json`], with arrays, objects and variants nested at most `limit` deep.
+pub fn from_json_limit<T: Decode + drops {Alloc}>(
+    b: &[u8],
+    limit: usize,
+) -> Result<T, DecodeError> with Alloc {
+    let ix = JsonIndex::new();
+    json_with(&mut ix, b, limit)
+}
+
+/// As [`from_json`], indexing `b` into `ix`, whose buffer is reused: a server or a benchmark
+/// decoding document after document allocates for the index only when one is larger than any
+/// before it.
+pub fn from_json_in<T: Decode + drops {Alloc}>(
+    ix: &mut JsonIndex,
+    b: &[u8],
+) -> Result<T, DecodeError> with Alloc {
+    json_with(ix, b, 128)
+}
+
+// Indexes `b` into `ix`, then reads a `T` from it nested at most `limit` deep. It does what
+// `JsonIndex::build` does in two steps, so the view comes from a call that takes `b` alone: a
+// view `build` answered, borrowed from a call on `&mut *ix`, is taken to reach `*ix`, and
+// handing it to `json_read` with `&*ix` is refused (R-Loan), though a `copy` view holds no
+// `&mut` (proposed-decisions-JsonText.md).
+fn json_with<T: Decode + drops {Alloc}>(
+    ix: &mut JsonIndex,
+    b: &[u8],
+    limit: usize,
+) -> Result<T, DecodeError> with Alloc {
+    if 4294967295 < b.len() { return Err(located(b, 0, "a text under 4 GiB", "")) };
+    ix.tokens(b);
+    let text = Utf8View::prefix(part(b, ix.wide, b.len()));
+    ix.utf8 = ix.wide +% text.len();
+    json_read(ix, b, text, limit)
+}
+
+// Reads a `T` from `b`, which `ix` indexes, `text` the view of it `ix` was built with.
+fn json_read<T: Decode + drops {Alloc}>(
+    ix: &JsonIndex,
+    b: &[u8],
+    text: Utf8View,
+    limit: usize,
+) -> Result<T, DecodeError> with Alloc {
+    let c = JsonCursor::new(ix, b, text, limit);
+    let r = with JsonReader::<T>(&mut c) { Ok(T::decode()) };
+    let x = r?;
+    if c.pending {
+        Err(located(b, c.errat, c.err, c.field))
+    } else if c.at == b.len() {
+        Ok(x)
+    } else {
+        Err(located(b, c.at, "the end of input", ""))
+    }
+}
+
+/// `x` as JSON text (UTF-8), in a fresh buffer: structs are objects, sequences and tuples
+/// arrays, `None` and `Unit` `null`, a variant without payload its name as a string, and one
+/// with a payload `{"Name": value}` (or `{"Name": [a, b]}`); a non-finite float is `null`. One
+/// pass writes the text, the buffer growing geometrically from 128 bytes (serde_json's
+/// `to_vec`). The `Alloc` must not abort: [`Json`] grows the buffer in `tail` clauses.
+pub fn to_json<T: Encode>(x: &T) -> Buf<u8> with Alloc {alloc: tail} {
+    let out: Buf<u8> = Buf::with_capacity(128);
+    to_json_in(&mut out, x);
+    out
+}
+
+/// Appends `x` as JSON text to `out`, as [`to_json`] writes it: a program encoding value after
+/// value into one buffer it clears between them allocates only while values grow. One pass,
+/// unless a run of values outgrew the room [`Json`] keeps: then that pass is taken back, `out`
+/// grows to the length it measured, and a second pass writes it.
+pub fn to_json_in<T: Encode>(out: &mut Buf<u8>, x: &T) with Alloc {alloc: tail} {
+    let start = out.len();
+    let grow = true;
+    // One `with`, run at most twice, as in `to_bytes_in`.
+    loop {
+        let lost = 0usize;
+        with Json(out, &mut lost, grow, true, false) { x.encode() };
+        if lost == 0 { return };
+        // A number is copied out of a scratch array of 24 bytes at most: room for the last one.
+        let n = out.len() -% start +% lost +% 24;
+        out.truncate(start);
+        out.reserve(n);
+        grow = false
+    }
+}
+
+// The appends: each writes its bytes to `o` when its spare capacity holds all of them, one test
+// per call, and answers how many it did not write (0 when it wrote them).
+fn add1(o: &mut Buf<u8>, v: u8) -> usize {
+    if o.len < o.cap {
+        o.push_within_capacity(v);
+        0
+    } else {
+        1
+    }
+}
+
+fn add_raw(o: &mut Buf<u8>, v: &[u8]) -> usize {
+    if o.try_extend_from_bytes(v) { 0 } else { v.len() }
+}
+
+fn add2(o: &mut Buf<u8>, v: u16) -> usize {
+    let w = [0u8; 2];
+    store_le(&mut w, 0, v);
+    add_raw(o, &w)
+}
+
+fn add4(o: &mut Buf<u8>, v: u32) -> usize {
+    let w = [0u8; 4];
+    store_le(&mut w, 0, v);
+    add_raw(o, &w)
+}
+
+fn add8(o: &mut Buf<u8>, v: u64) -> usize {
+    let w = [0u8; 8];
+    store_le(&mut w, 0, v);
+    add_raw(o, &w)
+}
+
+// The length, then the bytes.
+fn add_counted(o: &mut Buf<u8>, v: &[u8]) -> usize {
+    let k = add8(o, u64::from(v.len()));
+    k +% add_raw(o, v)
+}
+
+// The slow path of a writer's clause that grows: its buffer, taken out of the handler's state,
+// grown to hold `n` more bytes (at least doubling), to be put back. A clause cannot grow what its
+// state borrows with the row's `Alloc` (R-Loan: the capability is taken to reach the state,
+// docs/research/serde.md §2.3); a buffer taken out is a local, which it can. Where the spare
+// capacity already holds `n` bytes, which no clause meets, it calls itself to do nothing: LLVM
+// inlines no recursive function whose recursion its arguments do not fold away, so the slow path
+// stays one call out of the clause's way (serde.md §5 gap 7).
+fn grown(b: Buf<u8>, n: usize) -> Buf<u8> with Alloc {
+    if n != 0 && n <= b.cap -% b.len { return grown(b, 0) };
+    b.reserve(n);
+    b
+}
+
+/// The binary format's writer: each op appends its encoding to `out` when the spare capacity
+/// holds it and adds to `*lost` the bytes it could not write, so a pass with `*lost` still 0
+/// wrote the whole encoding ([`to_bytes`] sizes the buffer first). Its clauses are `tail`.
+pub handler Binary(out: &mut Buf<u8>, mut lost: &mut usize) for Encoder {
+    tail fn write_unit() {}
+    tail fn write_bool(v) {
+        let k = add1(self.out, if v { 1 } else { 0 });
+        if k != 0 { *self.lost +%= k }
+    }
+    tail fn write_u8(v) {
+        let k = add1(self.out, v);
+        if k != 0 { *self.lost +%= k }
+    }
+    tail fn write_u16(v) {
+        let k = add2(self.out, v);
+        if k != 0 { *self.lost +%= k }
+    }
+    tail fn write_u32(v) {
+        let k = add4(self.out, v);
+        if k != 0 { *self.lost +%= k }
+    }
+    tail fn write_u64(v) {
+        let k = add8(self.out, v);
+        if k != 0 { *self.lost +%= k }
+    }
+    tail fn write_i8(v) {
+        let k = add1(self.out, v.wrap::<u8>());
+        if k != 0 { *self.lost +%= k }
+    }
+    tail fn write_i16(v) {
+        let k = add2(self.out, v.wrap::<u16>());
+        if k != 0 { *self.lost +%= k }
+    }
+    tail fn write_i32(v) {
+        let k = add4(self.out, v.wrap::<u32>());
+        if k != 0 { *self.lost +%= k }
+    }
+    tail fn write_i64(v) {
+        let k = add8(self.out, v.wrap::<u64>());
+        if k != 0 { *self.lost +%= k }
+    }
+    tail fn write_f32(v) {
+        let k = add4(self.out, v.to_bits());
+        if k != 0 { *self.lost +%= k }
+    }
+    tail fn write_f64(v) {
+        let k = add8(self.out, v.to_bits());
+        if k != 0 { *self.lost +%= k }
+    }
+    tail fn write_char(v) {
+        let k = add4(self.out, u32::from(v));
+        if k != 0 { *self.lost +%= k }
+    }
+    tail fn write_str(v) {
+        let k = add_counted(self.out, v);
+        if k != 0 { *self.lost +%= k }
+    }
+    tail fn write_bytes(v) {
+        let k = add_counted(self.out, v);
+        if k != 0 { *self.lost +%= k }
+    }
+    tail fn write_none() {
+        let k = add1(self.out, 0);
+        if k != 0 { *self.lost +%= k }
+    }
+    tail fn write_some() {
+        let k = add1(self.out, 1);
+        if k != 0 { *self.lost +%= k }
+    }
+    tail fn begin_seq(len) {
+        let k = add8(self.out, u64::from(len));
+        if k != 0 { *self.lost +%= k }
+    }
+    tail fn element() {}
+    tail fn end_seq() {}
+    tail fn begin_tuple(_len) {}
+    tail fn end_tuple() {}
+    tail fn begin_struct(_name, _len) {}
+    tail fn field(_name) {}
+    tail fn end_struct() {}
+    tail fn begin_variant(_ty, _name, index, _len) {
+        let k = add4(self.out, index.wrap::<u32>());
+        if k != 0 { *self.lost +%= k }
+    }
+    tail fn end_variant(_len) {}
+    tail fn begin_map(len) {
+        let k = add8(self.out, u64::from(len));
+        if k != 0 { *self.lost +%= k }
+    }
+    tail fn key() {}
+    tail fn value() {}
+    tail fn end_map() {}
+}
+
+// The binary format's sizing pass: each op adds its encoding's length to `*n`.
+handler BinaryLen(mut n: &mut usize) for Encoder {
+    tail fn write_unit() {}
+    tail fn write_bool(_v) {
+        *self.n +%= 1
+    }
+    tail fn write_u8(_v) {
+        *self.n +%= 1
+    }
+    tail fn write_u16(_v) {
+        *self.n +%= 2
+    }
+    tail fn write_u32(_v) {
+        *self.n +%= 4
+    }
+    tail fn write_u64(_v) {
+        *self.n +%= 8
+    }
+    tail fn write_i8(_v) {
+        *self.n +%= 1
+    }
+    tail fn write_i16(_v) {
+        *self.n +%= 2
+    }
+    tail fn write_i32(_v) {
+        *self.n +%= 4
+    }
+    tail fn write_i64(_v) {
+        *self.n +%= 8
+    }
+    tail fn write_f32(_v) {
+        *self.n +%= 4
+    }
+    tail fn write_f64(_v) {
+        *self.n +%= 8
+    }
+    tail fn write_char(_v) {
+        *self.n +%= 4
+    }
+    tail fn write_str(v) {
+        *self.n +%= 8 +% v.len()
+    }
+    tail fn write_bytes(v) {
+        *self.n +%= 8 +% v.len()
+    }
+    tail fn write_none() {
+        *self.n +%= 1
+    }
+    tail fn write_some() {
+        *self.n +%= 1
+    }
+    tail fn begin_seq(_len) {
+        *self.n +%= 8
+    }
+    tail fn element() {}
+    tail fn end_seq() {}
+    tail fn begin_tuple(_len) {}
+    tail fn end_tuple() {}
+    tail fn begin_struct(_name, _len) {}
+    tail fn field(_name) {}
+    tail fn end_struct() {}
+    tail fn begin_variant(_ty, _name, _index, _len) {
+        *self.n +%= 4
+    }
+    tail fn end_variant(_len) {}
+    tail fn begin_map(_len) {
+        *self.n +%= 8
+    }
+    tail fn key() {}
+    tail fn value() {}
+    tail fn end_map() {}
+}
+
+// The readers: each answers the value at `i` of `b`, or `None` when `b` is too short.
+fn get1(b: &[u8], i: usize) -> Option<u8> {
+    if i < b.len() { Some(b[i]) } else { None }
+}
+
+fn get2(b: &[u8], i: usize) -> Option<u16> {
+    let n = b.len();
+    if 2 <= n && i <= n - 2 { Some(load_le::<u16>(b, i)) } else { None }
+}
+
+fn get4(b: &[u8], i: usize) -> Option<u32> {
+    let n = b.len();
+    if 4 <= n && i <= n - 4 { Some(load_le::<u32>(b, i)) } else { None }
+}
+
+fn get8(b: &[u8], i: usize) -> Option<u64> {
+    let n = b.len();
+    if 8 <= n && i <= n - 8 { Some(load_le::<u64>(b, i)) } else { None }
+}
+
+// A binary decode error: no line or column.
+fn berr(at: usize, what: Str) -> DecodeError {
+    DecodeError { at: at, what: what, field: "", line: 0, column: 0 }
+}
+
+// The length at `i` of a string or byte string when `b` holds that many bytes after it.
+fn counted(b: &[u8], i: usize) -> Option<usize> {
+    let n = usize::try_from(get8(b, i)?)?;
+    if n <= b.len().saturating_sub(i +% 8) { Some(n) } else { None }
+}
+
+/// The binary format's reader, over `b` from `*at`, which each op advances past what it read.
+/// Input that is short or malformed ends the `with` with `Err`; install it as
+/// `with BinaryReader::<T>(b, &mut at, 0usize) { Ok(T::decode()) }`, [`from_bytes`]'s body.
+/// `tag` holds the variant index [`Decoder::read_variant`] read.
+pub handler BinaryReader<T>(
+    b: &[u8],
+    mut at: &mut usize,
+    mut tag: usize,
+) for Decoder -> Result<T, DecodeError> {
+    tail fn read_unit() {}
+    fallible fn read_bool() {
+        let i = *self.at;
+        match get1(self.b, i) {
+            Some(0) => {
+                *self.at = i +% 1;
+                false
+            },
+            Some(1) => {
+                *self.at = i +% 1;
+                true
+            },
+            _ => abort(Err(berr(i, "a Bool"))),
+        }
+    }
+    fallible fn read_u8() {
+        let i = *self.at;
+        let Some(v) = get1(self.b, i) else { abort(Err(berr(i, "1 byte"))) };
+        *self.at = i +% 1;
+        v
+    }
+    fallible fn read_u16() {
+        let i = *self.at;
+        let Some(v) = get2(self.b, i) else { abort(Err(berr(i, "2 bytes"))) };
+        *self.at = i +% 2;
+        v
+    }
+    fallible fn read_u32() {
+        let i = *self.at;
+        let Some(v) = get4(self.b, i) else { abort(Err(berr(i, "4 bytes"))) };
+        *self.at = i +% 4;
+        v
+    }
+    fallible fn read_u64() {
+        let i = *self.at;
+        let Some(v) = get8(self.b, i) else { abort(Err(berr(i, "8 bytes"))) };
+        *self.at = i +% 8;
+        v
+    }
+    fallible fn read_i8() {
+        let i = *self.at;
+        let Some(v) = get1(self.b, i) else { abort(Err(berr(i, "1 byte"))) };
+        *self.at = i +% 1;
+        v.wrap::<i8>()
+    }
+    fallible fn read_i16() {
+        let i = *self.at;
+        let Some(v) = get2(self.b, i) else { abort(Err(berr(i, "2 bytes"))) };
+        *self.at = i +% 2;
+        v.wrap::<i16>()
+    }
+    fallible fn read_i32() {
+        let i = *self.at;
+        let Some(v) = get4(self.b, i) else { abort(Err(berr(i, "4 bytes"))) };
+        *self.at = i +% 4;
+        v.wrap::<i32>()
+    }
+    fallible fn read_i64() {
+        let i = *self.at;
+        let Some(v) = get8(self.b, i) else { abort(Err(berr(i, "8 bytes"))) };
+        *self.at = i +% 8;
+        v.wrap::<i64>()
+    }
+    fallible fn read_f32() {
+        let i = *self.at;
+        let Some(v) = get4(self.b, i) else { abort(Err(berr(i, "4 bytes"))) };
+        *self.at = i +% 4;
+        f32::from_bits(v)
+    }
+    fallible fn read_f64() {
+        let i = *self.at;
+        let Some(v) = get8(self.b, i) else { abort(Err(berr(i, "8 bytes"))) };
+        *self.at = i +% 8;
+        f64::from_bits(v)
+    }
+    fallible fn read_char() {
+        let i = *self.at;
+        let Some(v) = get4(self.b, i) else { abort(Err(berr(i, "4 bytes"))) };
+        let Some(c) = char::from_u32(v) else { abort(Err(berr(i, "a char"))) };
+        *self.at = i +% 4;
+        c
+    }
+    fallible fn read_str() {
+        let i = *self.at;
+        let Some(n) = counted(self.b, i) else { abort(Err(berr(i, "a length the input holds"))) };
+        *self.at = i +% 8;
+        n
+    }
+    fallible fn read_bytes() {
+        let i = *self.at;
+        let Some(n) = counted(self.b, i) else { abort(Err(berr(i, "a length the input holds"))) };
+        *self.at = i +% 8;
+        n
+    }
+    // The bytes checked here, then appended: the one check and one copy `copy_str` and
+    // `String::from_utf8` make. Bytes that are not UTF-8, or short input, append nothing.
+    tail fn copy_text(len, dst) {
+        let i = *self.at;
+        let Ok(v) = Utf8View::new(part(self.b, i, i +% len)) else { return false };
+        let ok = v.len() == len && dst.try_push_view(v, 0, len);
+        if ok { *self.at = i +% len };
+        ok
+    }
+    // Short input copies nothing, and `read_into` then fails where it stands.
+    tail fn copy_str(len, dst) {
+        let i = *self.at;
+        let v = part(self.b, i, i +% len);
+        let ok = v.len() == len && dst.try_extend_from_bytes(v);
+        if ok { *self.at = i +% len };
+        ok
+    }
+    fallible fn read_into(dst) {
+        let b = self.b;
+        let i = *self.at;
+        let hi = i +% dst.len();
+        if i <= hi && hi <= b.len() {
+            let src = &b[i..hi];
+            if src.len() == dst.len() { dst.copy_from_slice(src) };
+            *self.at = hi
+        } else {
+            abort(Err(berr(i, "more bytes")))
+        }
+    }
+    fallible fn read_option() {
+        let i = *self.at;
+        match get1(self.b, i) {
+            Some(0) => {
+                *self.at = i +% 1;
+                false
+            },
+            Some(1) => {
+                *self.at = i +% 1;
+                true
+            },
+            _ => abort(Err(berr(i, "an option tag"))),
+        }
+    }
+    fallible fn read_seq() {
+        let i = *self.at;
+        let Some(v) = get8(self.b, i) else { abort(Err(berr(i, "8 bytes"))) };
+        let Some(n) = usize::try_from(v) else { abort(Err(berr(i, "a length"))) };
+        *self.at = i +% 8;
+        Some(n)
+    }
+    tail fn next_element() {
+        false
+    }
+    tail fn read_element() {}
+    tail fn read_tuple(_len) {}
+    tail fn read_tuple_end() {}
+    tail fn read_struct(_name) {
+        0
+    }
+    tail fn read_field(_name) {
+        true
+    }
+    tail fn read_struct_end(_outer) {}
+    fallible fn read_variant(_ty) {
+        let i = *self.at;
+        let Some(v) = get4(self.b, i) else { abort(Err(berr(i, "4 bytes"))) };
+        *self.at = i +% 4;
+        self.tag = usize::from(v)
+    }
+    tail fn is_variant(_name, index, _len) {
+        index == self.tag
+    }
+    tail fn read_variant_end(_len) {}
+    fallible fn read_map() {
+        let i = *self.at;
+        let Some(v) = get8(self.b, i) else { abort(Err(berr(i, "8 bytes"))) };
+        let Some(n) = usize::try_from(v) else { abort(Err(berr(i, "a length"))) };
+        *self.at = i +% 8;
+        Some(n)
+    }
+    tail fn next_key() {
+        false
+    }
+    tail fn read_key() {}
+    tail fn read_value() {}
+    tail fn read_map_end() {}
+    tail fn mark() {
+        Mark { at: *self.at, tok: 0, depth: 0, first: false, state: 0, start: 0 }
+    }
+    tail fn reset(m) {
+        *self.at = m.at
+    }
+    fallible fn skip() {
+        abort(Err(berr(*self.at, "a type: the binary format does not describe its values")))
+    }
+    fallible fn peek_kind() {
+        abort(Err(berr(*self.at, "a type: the binary format does not describe its values")))
+    }
+    fn invalid(what) {
+        Err(berr(*self.at, what))
+    }
+}
+
+// The lowercase hex digit of `d < 16`.
+fn hex_digit(d: u8) -> u8 {
+    if d < 10 { 48 +% d } else { 87 +% d }
+}
+
+// JSON text as serde_json writes it: `"`, `\` and the control characters escaped (`\b`, `\f`,
+// `\n`, `\r`, `\t` short), the rest of the UTF-8 as it is, copied a run at a time: the bytes
+// not written.
+fn add_json_str(o: &mut Buf<u8>, s: &[u8]) -> usize {
+    let lost = add1(o, 34);
+    let n = s.len();
+    let run = 0usize;
+    loop {
+        let k = plain_end(s, run);
+        if k >= n { break };
+        lost +%= add_raw(o, part(s, run, k));
+        lost +%= add_escape(o, at(s, k));
+        run = k +% 1
+    };
+    lost +%= add_raw(o, part(s, run, n));
+    lost +% add1(o, 34)
+}
+
+// The room a string of `n` bytes is grown for: its quotes, each byte escaped as `\"` at most
+// (a control character's six bytes overflow it, and the rest of the pass is measured), and the
+// 64 bytes of room for the ops that do not grow.
+fn str_room(n: usize) -> usize {
+    n.saturating_mul(2).saturating_add(66)
+}
+
+// The first index from `k` of a byte JSON text cannot hold as it is (`"`, `\`, a control
+// character), or `s.len()`. A view of 64 bytes or more is read a 64-byte block a step, its rest
+// as the view's last block with the lanes already read shifted out; a shorter one of 8 bytes or
+// more a word a step (`plain_mask`), its rest as its last word the same way; one under 8 bytes
+// a byte a step.
+fn plain_end(s: &[u8], k: usize) -> usize {
+    let n = s.len();
+    let j = k;
+    if 64 <= n {
+        while j <= n - 64 {
+            let blk = Block::load(s, j);
+            let m = blk.eq(34) | blk.eq(92) | blk.lt(32);
+            if m != 0 { return j +% m.trailing_zeros().wrap::<usize>() };
+            j += 64;
+        };
+        if n <= j { return n };
+        let blk = Block::load(s, n - 64);
+        let t = blk.eq(34) | blk.eq(92) | blk.lt(32);
+        // The lanes before `j`, already read, are the low `j - (n - 64)`, between 1 and 63.
+        let read = (j -% (n - 64)).wrap::<u64>();
+        let m = if read < 64 { t >> read } else { 0 };
+        return if m != 0 { j +% m.trailing_zeros().wrap::<usize>() } else { n };
+    };
+    if 8 <= n {
+        while j <= n - 8 {
+            let m = plain_mask(load_le::<u64>(s, j));
+            if m != 0 { return j +% (m.trailing_zeros() >> 3).wrap::<usize>() };
+            j += 8
+        };
+        if n <= j { return n };
+        let t = plain_mask(load_le::<u64>(s, n - 8));
+        // The bytes before `j` are the low `j - (n - 8)`, between 1 and 7: 8 bits each.
+        let read = (j -% (n - 8)).wrap::<u64>() << 3;
+        let m = if read < 64 { t >> read } else { 0 };
+        return if m != 0 { j +% (m.trailing_zeros() >> 3).wrap::<usize>() } else { n };
+    };
+    loop {
+        if n <= j { return n };
+        let c = s[j];
+        if c == 34 || c == 92 || c < 32 { return j };
+        j +%= 1
+    }
+}
+
+// The high bit of each byte of the word `x` that is `"`, `\` or a control character, and no
+// other bit: each test finds a byte that is zero, `(y & 0x7f…) + 0x7f…` carrying into no
+// neighbour, so a byte's bit says that byte alone [Hacker's Delight 6-1].
+fn plain_mask(x: u64) -> u64 {
+    zero_bytes(x ^ 2459565876494606882) | zero_bytes(x ^ 6655295901103053916) | zero_bytes(
+        x & 16204198715729174752,
+    )
+}
+
+// The high bit of each zero byte of `y`.
+fn zero_bytes(y: u64) -> u64 {
+    let low7 = 9187201950435737471u64;
+    let t = (y & low7) +% low7;
+    (t | y | low7) ^ 18446744073709551615
+}
+
+fn add_escape(o: &mut Buf<u8>, c: u8) -> usize {
+    if c == 34 {
+        add_raw(o, b"\\\"")
+    } else if c == 92 {
+        add_raw(o, b"\\\\")
+    } else if c == 10 {
+        add_raw(o, b"\\n")
+    } else if c == 13 {
+        add_raw(o, b"\\r")
+    } else if c == 9 {
+        add_raw(o, b"\\t")
+    } else if c == 8 {
+        add_raw(o, b"\\b")
+    } else if c == 12 {
+        add_raw(o, b"\\f")
+    } else {
+        let k = add_raw(o, b"\\u00");
+        let k = k +% add1(o, hex_digit(c >> 4));
+        k +% add1(o, hex_digit(c & 15))
+    }
+}
+
+// The first `n` bytes of the scratch buffer `t`, appended by copying all of `t` (a copy of a
+// known length) when the spare capacity holds it; otherwise nothing is written and `n` is
+// answered, the bytes lost. A copy of `n` bytes would be one `memcpy` call of unknown length.
+fn add_window(o: &mut Buf<u8>, t: &[u8], n: usize) -> usize {
+    if o.try_extend_prefix(t, n) { 0 } else { n }
+}
+
+// Writes the decimal digits of `u` to end just before `end` of `t`, two a step.
+fn put_digits_before(t: &mut [u8; 24], end: usize, u: u64) {
+    let k = end;
+    let v = u;
+    while v >= 100 {
+        let p = (v % 100).wrap::<usize>() *% 2;
+        v /= 100;
+        if 2 <= k && k <= 24 && p < 199 {
+            k -= 2;
+            t[k] = digit_pair_byte(p);
+            t[k + 1] = digit_pair_byte(p + 1);
+        }
+    };
+    if v < 10 {
+        if 1 <= k && k <= 24 {
+            k -= 1;
+            t[k] = v.wrap::<u8>() +% 48;
+        }
+    } else {
+        let p = v.wrap::<usize>() *% 2;
+        if 2 <= k && k <= 24 && p < 199 {
+            k -= 2;
+            t[k] = digit_pair_byte(p);
+            t[k + 1] = digit_pair_byte(p + 1);
+        }
+    }
+}
+
+// A signed or unsigned integer in decimal, in quotes when it is a map's key (JSON's keys are
+// strings, as serde_json's `MapKeySerializer` writes them), formatted forward into one scratch
+// buffer and appended with one copy.
+fn add_dec(o: &mut Buf<u8>, key: Bool, neg: Bool, u: u64) -> usize {
+    let t = [0u8; 24];
+    let i = 0usize;
+    if key {
+        t[0] = 34;
+        i = 1
+    };
+    if neg && i < 24 {
+        t[i] = 45;
+        i +%= 1
+    };
+    let end = i +% dec_digits(u);
+    put_digits_before(&mut t, end, u);
+    let n = if key && end < 24 {
+        t[end] = 34;
+        end +% 1
+    } else {
+        end
+    };
+    add_window(o, &t, n)
+}
+
+fn add_signed(o: &mut Buf<u8>, key: Bool, x: i64) -> usize {
+    let neg = x < 0;
+    add_dec(o, key, neg, if neg { (0 -% x).wrap::<u64>() } else { x.wrap::<u64>() })
+}
+
+// The decimal digits of `u`, two a step.
+fn dec_digits(u: u64) -> usize {
+    let n = 1usize;
+    let v = u;
+    while v >= 100 {
+        v /= 100;
+        n +%= 2
+    };
+    if v >= 10 { n +% 1 } else { n }
+}
+
+// The UTF-8 of `c`, as a JSON string.
+fn add_char(o: &mut Buf<u8>, c: char) -> usize {
+    let u = u32::from(c);
+    let w = [0u8; 4];
+    let n = if u < 128 {
+        w[0] = u.wrap::<u8>();
+        1
+    } else if u < 2048 {
+        w[0] = (192 | u >> 6).wrap::<u8>();
+        w[1] = (128 | u & 63).wrap::<u8>();
+        2
+    } else if u < 65536 {
+        w[0] = (224 | u >> 12).wrap::<u8>();
+        w[1] = (128 | u >> 6 & 63).wrap::<u8>();
+        w[2] = (128 | u & 63).wrap::<u8>();
+        3
+    } else {
+        w[0] = (240 | u >> 18).wrap::<u8>();
+        w[1] = (128 | u >> 12 & 63).wrap::<u8>();
+        w[2] = (128 | u >> 6 & 63).wrap::<u8>();
+        w[3] = (128 | u & 63).wrap::<u8>();
+        4
+    };
+    if n <= 4 { add_json_str(o, &w[..n]) } else { 0 }
+}
+
+// A float in serde_json's layout (`put_json_f32`, `put_json_f64`), formatted into `t` first; a
+// non-finite one as `null`.
+fn add_f32(o: &mut Buf<u8>, v: f32) -> usize {
+    if v.is_nan() || !(v - v == 0.0f32) { return add_raw(o, b"null") };
+    let t = [0u8; 16];
+    let k = put_json_f32(&mut t, 0, v);
+    add_window(o, &t, k)
+}
+
+fn add_f64(o: &mut Buf<u8>, v: f64) -> usize {
+    if v.is_nan() || !(v - v == 0.0) { return add_raw(o, b"null") };
+    let t = [0u8; 24];
+    let k = put_json_f64(&mut t, 0, v);
+    add_window(o, &t, k)
+}
+
+// `t[..k]` put at `i` of `b`, a `+` after its `e` when the exponent has no `-`: as much as fits,
+// answering the index after it.
+fn put_signed(b: &mut [u8], i: usize, t: &[u8], k: usize) -> usize {
+    let n = if k <= t.len() { k } else { t.len() };
+    let p = 0usize;
+    while p < n && t[p] != 101 { p += 1 };
+    let q = p +% 1;
+    if q < n && t[q] != 45 {
+        let j = put_raw(b, i, &t[..q]);
+        let j = put_raw(b, j, b"+");
+        put_raw(b, j, &t[q..n])
+    } else {
+        put_raw(b, i, &t[..n])
+    }
+}
+
+/// Writes the finite `v` at `b[i..]` as serde_json 1.0.154 writes an `f64` (the `zmij` crate):
+/// [`put_f64`]'s shortest digits and layout with the exponent signed, `1e+16` and
+/// `1.2345678901234567e+20` where `put_f64` writes `1e16` (`1.5e-7`, `0.1`, `-0.0` alike). It
+/// writes only the bytes that fit and answers the index after the value, so a call on an empty
+/// slice measures it (24 bytes at most). A non-finite `v` is written as `put_f64` writes it; JSON
+/// writes `null` instead.
+pub fn put_json_f64(b: &mut [u8], i: usize, v: f64) -> usize {
+    let t = [0u8; 24];
+    let k = put_f64(&mut t, 0, v);
+    put_signed(b, i, &t, k)
+}
+
+/// Writes the finite `v` at `b[i..]` as serde_json 1.0.154 writes an `f32`: [`put_f32`]'s
+/// digits with the exponent signed, as [`put_json_f64`] does an `f64` (16 bytes at most).
+pub fn put_json_f32(b: &mut [u8], i: usize, v: f32) -> usize {
+    let t = [0u8; 16];
+    let k = put_f32(&mut t, 0, v);
+    put_signed(b, i, &t, k)
+}
+
+// A byte string as a JSON array of numbers.
+fn add_byte_array(o: &mut Buf<u8>, v: &[u8]) -> usize {
+    let k = add1(o, 91);
+    for i in 0..v.len() {
+        if i > 0 { k +%= add1(o, 44) };
+        k +%= add_dec(o, false, false, u64::from(v[i]))
+    };
+    k +% add1(o, 93)
+}
+
+// A field's or a variant's name and what follows it: `,"name":` (the comma unless `first`), or
+// `{"name":` (and `[` when `open` is 2).
+fn add_name(o: &mut Buf<u8>, lead: u8, name: Str, open: usize) -> usize {
+    let k = if lead == 0 { 0 } else { add1(o, lead) };
+    let k = k +% add_json_str(o, name.as_bytes());
+    let k = k +% add1(o, 58);
+    if open == 2 { k +% add1(o, 91) } else { k }
+}
+
+/// A JSON writer. Punctuation, `null`, `true`, `false` and integers are appended to `out` when
+/// the spare capacity holds them, else their length is added to `*lost`: one capacity test each
+/// and no other code, so they inline where they are performed. A string, a field's or a
+/// variant's name, a float, a `char` and a byte string, while `grow` holds and nothing is lost,
+/// first grow `out` until its spare capacity holds them at their longest and 64 bytes more, and
+/// a sequence's or a map's opening 16 bytes an element, a room the ops that do not grow write
+/// into; growing, a clause takes the buffer out of the state, grows it and puts it back
+/// (`grown`). A pass with `*lost` still 0 wrote the whole text; else the text is `*lost` bytes
+/// longer than what it wrote, which [`to_json_in`] reserves before writing it
+/// again. `first` is whether the element or field next is the first of its array or object, and
+/// `key` whether a map's key is next (an integer key is quoted): install it `true, false`. Its
+/// clauses are `tail`, so the `Alloc` it grows with may not abort: a float is written in
+/// serde_json 1.0.154's layout ([`put_json_f64`]: shortest round-trip digits, `1e+16`), and a
+/// non-finite one as `null`.
+pub handler Json(
+    out: &mut Buf<u8>,
+    mut lost: &mut usize,
+    grow: Bool,
+    mut first: Bool,
+    mut key: Bool,
+) for Encoder with Alloc {alloc: tail} {
+    tail fn write_unit() {
+        let k = add_raw(self.out, b"null");
+        if k != 0 { *self.lost +%= k }
+    }
+    tail fn write_bool(v) {
+        let k = add_raw(self.out, if v { b"true" } else { b"false" });
+        if k != 0 { *self.lost +%= k }
+    }
+    tail fn write_u8(v) {
+        let k = add_dec(self.out, self.key, false, u64::from(v));
+        if k != 0 { *self.lost +%= k }
+    }
+    tail fn write_u16(v) {
+        let k = add_dec(self.out, self.key, false, u64::from(v));
+        if k != 0 { *self.lost +%= k }
+    }
+    tail fn write_u32(v) {
+        let k = add_dec(self.out, self.key, false, u64::from(v));
+        if k != 0 { *self.lost +%= k }
+    }
+    tail fn write_u64(v) {
+        let k = add_dec(self.out, self.key, false, v);
+        if k != 0 { *self.lost +%= k }
+    }
+    tail fn write_i8(v) {
+        let k = add_signed(self.out, self.key, i64::from(v));
+        if k != 0 { *self.lost +%= k }
+    }
+    tail fn write_i16(v) {
+        let k = add_signed(self.out, self.key, i64::from(v));
+        if k != 0 { *self.lost +%= k }
+    }
+    tail fn write_i32(v) {
+        let k = add_signed(self.out, self.key, i64::from(v));
+        if k != 0 { *self.lost +%= k }
+    }
+    tail fn write_i64(v) {
+        let k = add_signed(self.out, self.key, v);
+        if k != 0 { *self.lost +%= k }
+    }
+    tail fn write_f32(v) {
+        if self.grow && *self.lost == 0 && self.out.cap -% self.out.len < 80 {
+            let b = grown(replace(self.out, Buf::new()), 80);
+            let e = replace(self.out, b);
+            destroy e
+        };
+        let k = add_f32(self.out, v);
+        if k != 0 { *self.lost +%= k }
+    }
+    tail fn write_f64(v) {
+        if self.grow && *self.lost == 0 && self.out.cap -% self.out.len < 88 {
+            let b = grown(replace(self.out, Buf::new()), 88);
+            let e = replace(self.out, b);
+            destroy e
+        };
+        let k = add_f64(self.out, v);
+        if k != 0 { *self.lost +%= k }
+    }
+    tail fn write_char(v) {
+        if self.grow && *self.lost == 0 && self.out.cap -% self.out.len < 72 {
+            let b = grown(replace(self.out, Buf::new()), 72);
+            let e = replace(self.out, b);
+            destroy e
+        };
+        let k = add_char(self.out, v);
+        if k != 0 { *self.lost +%= k }
+    }
+    tail fn write_str(v) {
+        let need = str_room(v.len());
+        if self.grow && *self.lost == 0 && self.out.cap -% self.out.len < need {
+            let b = grown(replace(self.out, Buf::new()), need);
+            let e = replace(self.out, b);
+            destroy e
+        };
+        let k = add_json_str(self.out, v);
+        if k != 0 { *self.lost +%= k }
+    }
+    tail fn write_bytes(v) {
+        // Each byte at most `255,`, the last number's scratch array 24 bytes.
+        let need = v.len().saturating_mul(4).saturating_add(90);
+        if self.grow && *self.lost == 0 && self.out.cap -% self.out.len < need {
+            let b = grown(replace(self.out, Buf::new()), need);
+            let e = replace(self.out, b);
+            destroy e
+        };
+        let k = add_byte_array(self.out, v);
+        if k != 0 { *self.lost +%= k }
+    }
+    tail fn write_none() {
+        let k = add_raw(self.out, b"null");
+        if k != 0 { *self.lost +%= k }
+    }
+    tail fn write_some() {}
+    tail fn begin_seq(len) {
+        let need = len.saturating_mul(16).saturating_add(72);
+        if self.grow && *self.lost == 0 && self.out.cap -% self.out.len < need {
+            let b = grown(replace(self.out, Buf::new()), need);
+            let e = replace(self.out, b);
+            destroy e
+        };
+        let k = add1(self.out, 91);
+        if k != 0 { *self.lost +%= k };
+        self.first = true
+    }
+    tail fn element() {
+        if !self.first {
+            let k = add1(self.out, 44);
+            if k != 0 { *self.lost +%= k }
+        };
+        self.first = false
+    }
+    tail fn end_seq() {
+        let k = add1(self.out, 93);
+        if k != 0 { *self.lost +%= k };
+        self.first = false
+    }
+    tail fn begin_tuple(_len) {
+        let k = add1(self.out, 91);
+        if k != 0 { *self.lost +%= k };
+        self.first = true
+    }
+    tail fn end_tuple() {
+        let k = add1(self.out, 93);
+        if k != 0 { *self.lost +%= k };
+        self.first = false
+    }
+    tail fn begin_struct(_name, _len) {
+        let k = add1(self.out, 123);
+        if k != 0 { *self.lost +%= k };
+        self.first = true
+    }
+    tail fn field(name) {
+        let lead = if self.first { 0 } else { 44 };
+        let need = str_room(name.len()) +% 2;
+        if self.grow && *self.lost == 0 && self.out.cap -% self.out.len < need {
+            let b = grown(replace(self.out, Buf::new()), need);
+            let e = replace(self.out, b);
+            destroy e
+        };
+        let k = add_name(self.out, lead, name, 1);
+        if k != 0 { *self.lost +%= k };
+        self.first = false
+    }
+    tail fn end_struct() {
+        let k = add1(self.out, 125);
+        if k != 0 { *self.lost +%= k };
+        self.first = false
+    }
+    tail fn begin_variant(_ty, name, _index, len) {
+        let need = str_room(name.len()) +% 3;
+        if self.grow && *self.lost == 0 && self.out.cap -% self.out.len < need {
+            let b = grown(replace(self.out, Buf::new()), need);
+            let e = replace(self.out, b);
+            destroy e
+        };
+        let k = if len == 0 {
+            add_json_str(self.out, name.as_bytes())
+        } else {
+            add_name(self.out, 123, name, if len == 1 { 1 } else { 2 })
+        };
+        if k != 0 { *self.lost +%= k };
+        self.first = true
+    }
+    tail fn end_variant(len) {
+        let k = if len == 0 {
+            0
+        } else if len == 1 {
+            add1(self.out, 125)
+        } else {
+            add_raw(self.out, b"]}")
+        };
+        if k != 0 { *self.lost +%= k };
+        self.first = false
+    }
+    tail fn begin_map(len) {
+        let need = len.saturating_mul(16).saturating_add(72);
+        if self.grow && *self.lost == 0 && self.out.cap -% self.out.len < need {
+            let b = grown(replace(self.out, Buf::new()), need);
+            let e = replace(self.out, b);
+            destroy e
+        };
+        let k = add1(self.out, 123);
+        if k != 0 { *self.lost +%= k };
+        self.first = true
+    }
+    tail fn key() {
+        if !self.first {
+            let k = add1(self.out, 44);
+            if k != 0 { *self.lost +%= k }
+        };
+        self.first = false;
+        self.key = true
+    }
+    tail fn value() {
+        let k = add1(self.out, 58);
+        if k != 0 { *self.lost +%= k };
+        self.key = false
+    }
+    tail fn end_map() {
+        let k = add1(self.out, 125);
+        if k != 0 { *self.lost +%= k };
+        self.first = false
+    }
+}
+
+/// The first stage of the JSON reader: where the tokens of one JSON text are, found 64 bytes at
+/// a time ([`std::scan`]) before any is read, so the reader ([`JsonReader`]) never looks at
+/// whitespace and skips a value by walking offsets. A token is a structural character (`{`,
+/// `}`, `[`, `]`, `:`, `,`) outside strings, or the first byte of a scalar: a string's opening
+/// quote, or a byte that is neither whitespace nor structural and follows either outside a
+/// string. The index also notes what only a pass over the whole text finds cheaply: the first
+/// control character inside a string and the first byte that is not UTF-8, which the reader
+/// reports when it reaches the string that holds them, as it reports any other fault there.
+/// Its offsets are a buffer kept from one [`JsonIndex::build`] to the next: reuse one index
+/// across documents ([`from_json_in`]) to allocate only while documents grow.
+pub struct JsonIndex {
+    // The tokens' offsets, in order; the text's length; the first control character inside a
+    // string, the first byte past ASCII and the length of the text's UTF-8 prefix (each the
+    // text's length when none).
+    toks: Buf<u32>,
+    n: usize,
+    ctl: usize,
+    wide: usize,
+    utf8: usize,
+}
+
+// One block's state carried to the next by `JsonIndex::build`: the quote scanner, whether the
+// previous block ended in a scalar byte other than a quote, the first control character inside
+// a string and the first byte past ASCII (`usize::MAX` while none is found).
+struct Stage1: copy forget {
+    quotes: Quotes,
+    prev: u64,
+    ctl: usize,
+    wide: usize,
+}
+
+// Appends the tokens of `blk` to `out` [from simdjson's `json_structural_indexer`]: a scalar byte
+// (neither structural nor whitespace) starts a token unless it follows a scalar byte other than
+// a quote, and nothing inside a string but its opening quote is one. A block wholly inside one
+// string (no unescaped quote) holds none and costs only the tests the string needs; `prev` is
+// left as it was, since the next block starts inside the string or on its closing quote. The
+// classes are compares, which the x86-64 baseline runs as fast as a lookup, where `lookup16`
+// has no `pshufb` (decision 7500): `b | 32` is `{` for `[` and `{`, `}` for `]` and `}`. The
+// masks are the vectors' whole: the tail block's fill byte is a space, which no test but the
+// whitespace one finds and which starts no token. The structural and whitespace masks are added,
+// not OR-ed (they share no lane): LLVM would fold the OR into the vectors' and lower the shared
+// structural compares to a mask a byte at a time.
+fn index_block(s: &mut Stage1, out: &mut Buf<u32>, blk: Block) with Alloc {
+    let v = blk.v;
+    let slash = lanes_eq(v, 92);
+    let quote = lanes_eq(v, 34);
+    let low = v.simd_lt(Simd::splat(32u8)).to_bits();
+    let q = s.quotes.next(slash, quote);
+    let ctl = low & q.inside;
+    if ctl != 0 && s.ctl == usize::MAX { s.ctl = blk.at +% ctl.trailing_zeros().wrap::<usize>() };
+    if s.wide == usize::MAX && v.simd_ge(Simd::splat(128u8)).any() {
+        s.wide = blk.at +% v.simd_ge(Simd::splat(128u8)).to_bits().trailing_zeros().wrap::<usize>()
+    };
+    if q.inside & !q.quote == u64::MAX { return };
+    let f = v | Simd::splat(32u8);
+    let op = lanes_eq(f, 123) | lanes_eq(f, 125) | lanes_eq(v, 58) | lanes_eq(v, 44);
+    let space = lanes_eq(v, 32) | lanes_eq(v, 10) | lanes_eq(v, 13) | lanes_eq(v, 9);
+    let scalar = !(op +% space);
+    let plain = scalar & !q.quote;
+    let starts = scalar & !(plain << 1 | s.prev);
+    s.prev = plain >> 63;
+    out.extend_bits(blk.at.wrap::<u32>(), (op | starts) & !(q.inside ^ q.quote))
+}
+
+// The lanes of `v` equal to `c`.
+fn lanes_eq(v: Simd<u8, 64>, c: u8) -> u64 {
+    v.simd_eq(Simd::splat(c)).to_bits()
+}
+
+impl JsonIndex {
+    /// An empty index, which [`JsonIndex::build`] fills.
+    pub fn new() -> JsonIndex with Alloc {
+        JsonIndex { toks: Buf::new(), n: 0, ctl: 0, wide: 0, utf8: 0 }
+    }
+
+    /// Indexes the text `b`, replacing what the index held: one pass over 64-byte blocks, then
+    /// one UTF-8 check from the first byte past ASCII, whose view it answers: the text from
+    /// that byte to the end of its UTF-8 prefix (empty when the text is ASCII), which
+    /// [`JsonCursor::new`] takes, so the reader appends a string of it to a [`String`] with no
+    /// second check. The offsets are `u32`: a text of 4 GiB or more is indexed as empty, which
+    /// [`from_json_in`] refuses.
+    pub fn build(&mut self, b: &[u8]) -> Utf8View with Alloc {
+        self.tokens(b);
+        let text = Utf8View::prefix(part(b, self.wide, b.len()));
+        self.utf8 = self.wide +% text.len();
+        text
+    }
+
+    // `build`'s pass over the blocks: the tokens, the first control character inside a string
+    // and the first byte past ASCII; the UTF-8 check from there is the caller's.
+    fn tokens(&mut self, b: &[u8]) with Alloc {
+        let n = b.len();
+        self.toks.clear();
+        self.n = n;
+        self.ctl = n;
+        self.wide = n;
+        self.utf8 = n;
+        if 4294967295 < n { return };
+        let s = Stage1 { quotes: Quotes::new(), prev: 0, ctl: usize::MAX, wide: usize::MAX };
+        let i: usize = 0;
+        if 64 <= n {
+            while i <= n - 64 {
+                index_block(&mut s, &mut self.toks, Block::load(b, i));
+                i += 64;
+            }
+        };
+        if i < n { index_block(&mut s, &mut self.toks, Block::load_tail(b, i, 32)) };
+        if s.ctl < n { self.ctl = s.ctl };
+        if s.wide < n { self.wide = s.wide };
+    }
+
+    /// How many tokens the text indexed last holds.
+    pub fn len(&self) -> usize {
+        self.toks.len()
+    }
+
+    /// The offset of token `k`, or the text's length when `k` is past the last.
+    pub fn offset(&self, k: usize) -> usize {
+        if k < self.toks.len() { self.toks.get(k).wrap::<usize>() } else { self.n }
+    }
+
+    /// The offset of the first control character (below 32) inside a string, or the text's
+    /// length when there is none.
+    pub fn first_control(&self) -> usize {
+        self.ctl
+    }
+
+    /// The length of the longest prefix of the text that is UTF-8: the text's length exactly
+    /// when all of it is.
+    pub fn utf8_up_to(&self) -> usize {
+        self.utf8
+    }
+}
+
+// The JSON reader. Its helpers answer `Err(Fail)` on malformed input, which a clause turns into
+// the reader's abort; `at(b, i)` is 0 past the end, which no JSON token starts with.
+struct Fail: copy {
+    at: usize,
+    what: Str,
+}
+
+fn fail(at: usize, what: Str) -> Fail {
+    Fail { at: at, what: what }
+}
+
+fn at(b: &[u8], i: usize) -> u8 {
+    if i < b.len() { b[i] } else { 0 }
+}
+
+// `b[lo..hi]`, or nothing when that is not inside `b`.
+fn part(b: &[u8], lo: usize, hi: usize) -> &[u8] {
+    if lo <= hi && hi <= b.len() { &b[lo..hi] } else { &b[0..0] }
+}
+
+// Whether `c` is JSON's whitespace (space, tab, LF, CR).
+fn is_ws(c: u8) -> Bool {
+    c == 32 || c == 10 || c == 13 || c == 9
+}
+
+// `word` at `i`: where it ends.
+fn word_at(b: &[u8], i: usize, word: &[u8], what: Str) -> Result<usize, Fail> {
+    let hi = i +% word.len();
+    if i <= hi && hi <= b.len() && same_at(b, i, word) { Ok(hi) } else { Err(fail(i, what)) }
+}
+
+fn is_digit(c: u8) -> Bool {
+    c -% 48 < 10
+}
+
+// `10^k` for `k < 8`.
+fn pow10_8(k: u64) -> u64 {
+    match k {
+        1 => 10,
+        2 => 100,
+        3 => 1000,
+        4 => 10000,
+        5 => 100000,
+        6 => 1000000,
+        7 => 10000000,
+        _ => 1,
+    }
+}
+
+// The value of eight digits, one a byte, the first in the low byte (Rust's `parse_8digits`).
+fn eight_digits(x: u64) -> u64 {
+    let y = x *% 10 +% (x >> 8);
+    let lo = (y & 0xFF000000FFu64) *% 0xF424000000064u64;
+    let hi = (y >> 16 & 0xFF000000FFu64) *% 0x271000000001u64;
+    let sum = lo +% hi;
+    sum >> 32 & 0xFFFFFFFFu64
+}
+
+// The digits of `b` from `j` read into `w` (`w · 10 + d` each, wrapping): where they end and the
+// new `w`. Eight bytes a load while eight are there [from simdjson's SWAR digit step]: a load's
+// first non-digit byte is the lowest one flagged (no borrow or carry reaches it from the digits
+// below), and the digits below it are its value with the rest shifted out.
+fn digit_run(b: &[u8], j: usize, w: u64) -> (usize, u64) {
+    let n = b.len();
+    while 8 <= n && j <= n - 8 {
+        let v = load_le::<u64>(b, j);
+        let x = v -% 0x3030303030303030u64;
+        let bad = ((v +% 0x4646464646464646u64) | x) & 0x8080808080808080u64;
+        if bad != 0 {
+            let k = bad.trailing_zeros() >> 3;
+            if k == 0 { return (j, w) };
+            let sh = 64 -% k *% 8;
+            let y = if sh < 64 { x << sh } else { 0u64 };
+            return (j +% k.wrap::<usize>(), w *% pow10_8(k) +% eight_digits(y))
+        };
+        w = w *% 100000000 +% eight_digits(x);
+        j +%= 8
+    };
+    while j < n {
+        let d = b[j] -% 48;
+        if 9 < d { break };
+        w = w *% 10 +% u64::from(d);
+        j += 1
+    };
+    (j, w)
+}
+
+// Past the digits from `i`.
+fn digits(b: &[u8], i: usize) -> usize {
+    let j = i;
+    while is_digit(at(b, j)) { j = j +% 1 };
+    j
+}
+
+// The end of RFC 8259's `number` at `i`, or `i` when none starts there: [`num_at`]'s grammar
+// alone, for a value skipped (a walker of its own, so that `num_at` has one caller per width and
+// is compiled into it).
+fn num_end(b: &[u8], i: usize) -> usize {
+    let j = if at(b, i) == 45 { i +% 1 } else { i };
+    let c = at(b, j);
+    let j = if c == 48 { j +% 1 } else if is_digit(c) { digits(b, j) } else { return i };
+    let j = if at(b, j) == 46 {
+        let d = digits(b, j +% 1);
+        if d == j +% 1 { return i };
+        d
+    } else {
+        j
+    };
+    let c = at(b, j);
+    if c == 101 || c == 69 {
+        let s = at(b, j +% 1);
+        let k = if s == 43 || s == 45 { j +% 2 } else { j +% 1 };
+        let d = digits(b, k);
+        if d == k { i } else { d }
+    } else {
+        j
+    }
+}
+
+// A JSON number read in one pass over its text: `w · 10^q`, `w` its digits before the exponent,
+// `nd` of them (past 19, `w` has wrapped), its sign and its end.
+struct NumTok: copy {
+    w: u64,
+    q: i64,
+    nd: usize,
+    neg: Bool,
+    end: usize,
+}
+
+// RFC 8259's `number` at `i`, its grammar checked as its digits are read [from fast_float's
+// `parse_number_string` and simdjson's `parse_number`]; `end == i` when none starts there.
+fn num_at(b: &[u8], i: usize) -> NumTok {
+    let n = b.len();
+    let none = NumTok { w: 0, q: 0, nd: 0, neg: false, end: i };
+    let neg = at(b, i) == 45;
+    let j = if neg { i +% 1 } else { i };
+    let s = j;
+    let w = 0u64;
+    let c = at(b, j);
+    if c == 48 {
+        j +%= 1
+    } else if is_digit(c) {
+        while j < n {
+            let d = b[j] -% 48;
+            if 9 < d { break };
+            w = w *% 10 +% u64::from(d);
+            j += 1
+        }
+    } else {
+        return none
+    };
+    let nd = j -% s;
+    let q = 0i64;
+    if at(b, j) == 46 {
+        let f = j +% 1;
+        let (e, x) = digit_run(b, f, w);
+        j = e;
+        w = x;
+        if j == f { return none };
+        nd +%= (j -% f);
+        q = 0 -% (j -% f).wrap::<i64>()
+    };
+    if at(b, j) | 32 == 101 {
+        j +%= 1;
+        let sign = at(b, j);
+        if sign == 45 || sign == 43 { j = j +% 1 };
+        if !is_digit(at(b, j)) { return none };
+        let e = 0i64;
+        while j < n {
+            let d = b[j] -% 48;
+            if 9 < d { break };
+            // Saturates well before overflow: any exponent this large is 0 or infinite.
+            if e < 65536 { e = e *% 10 +% i64::from(d) };
+            j += 1
+        };
+        q = if sign == 45 { q -% e } else { q +% e }
+    };
+    NumTok { w: w, q: q, nd: nd, neg: neg, end: j }
+}
+
+// An integer token: its sign, magnitude and end.
+struct IntTok: copy {
+    neg: Bool,
+    mag: u64,
+    end: usize,
+}
+
+// The digits `b[f..j]` as a `u64`, `None` past `u64::MAX`.
+fn wide(b: &[u8], f: usize, j: usize) -> Option<u64> {
+    let v = 0u64;
+    for p in f..j { v = v.checked_mul(10)?.checked_add(u64::from(at(b, p) -% 48))? };
+    Some(v)
+}
+
+// The integer at `i` (after spaces; in quotes when `key`), at most `max`, or `maxneg` in
+// magnitude when negative. Its digits are read eight a load while eight are there, then one by
+// one, and the range is checked once at their end: 19 digits are too few to wrap a `u64` (JSON
+// has no leading zeros), more are read again by `wide`.
+fn int_at(b: &[u8], i: usize, key: Bool, max: u64, maxneg: u64) -> Result<IntTok, Fail> {
+    let s = i;
+    let j = i;
+    if key {
+        if at(b, j) == 34 { j = j +% 1 } else { return Err(fail(s, "an integer in quotes")) }
+    };
+    let neg = at(b, j) == 45;
+    if neg { j = j +% 1 };
+    let lim = if neg { maxneg } else { max };
+    let c = at(b, j);
+    let v = 0u64;
+    if c == 48 {
+        j +%= 1;
+        if is_digit(at(b, j)) { return Err(fail(s, "an integer")) }
+    } else if is_digit(c) {
+        let f = j;
+        let n = b.len();
+        while 8 <= n && j <= n - 8 {
+            let t = load_le::<u64>(b, j);
+            let x = t -% 0x3030303030303030u64;
+            if ((t +% 0x4646464646464646u64) | x) & 0x8080808080808080u64 != 0 { break };
+            v = v *% 100000000 +% eight_digits(x);
+            j +%= 8
+        };
+        while j < n {
+            let d = b[j] -% 48;
+            if 9 < d { break };
+            v = v *% 10 +% u64::from(d);
+            j += 1
+        };
+        if 19 < j -% f {
+            let Some(y) = wide(b, f, j) else { return Err(fail(s, "an integer in range")) };
+            v = y
+        };
+        if lim < v { return Err(fail(s, "an integer in range")) }
+    } else {
+        return Err(fail(s, "an integer"))
+    };
+    // Past the digits nothing is a digit: only a fraction or an exponent remains to refuse.
+    let c = at(b, j);
+    if c == 46 || c | 32 == 101 { return Err(fail(s, "an integer")) };
+    if key { if at(b, j) == 34 { j = j +% 1 } else { return Err(fail(j, "`\"`")) } };
+    Ok(IntTok { neg: neg, mag: v, end: j })
+}
+
+// A `\` escape at `j` of a string: its scalar value and end.
+struct Esc: copy {
+    cp: u32,
+    end: usize,
+}
+
+// A hex digit's value, or 16: `c | 32` folds `A`–`F` onto `a`–`f`.
+fn hex_val(c: u8) -> u32 {
+    let d = c -% 48;
+    let l = (c | 32) -% 97;
+    if d < 10 { u32::from(d) } else if l < 6 { u32::from(l) +% 10 } else { 16 }
+}
+
+// Four hex digits at `i`, or 65536 when they are not.
+fn hex4(b: &[u8], i: usize) -> u32 {
+    let a = hex_val(at(b, i));
+    let c = hex_val(at(b, i +% 1));
+    let d = hex_val(at(b, i +% 2));
+    let e = hex_val(at(b, i +% 3));
+    if a < 16 && c < 16 && d < 16 && e < 16 { a << 12 | c << 8 | d << 4 | e } else { 65536 }
+}
+
+// A `\u` escape is tested first: it is the one text written outside ASCII is made of.
+fn escape_at(b: &[u8], j: usize) -> Result<Esc, Fail> {
+    let e = at(b, j +% 1);
+    if e != 117 {
+        let simple = if e == 34 || e == 92 || e == 47 {
+            u32::from(e)
+        } else if e == 98 {
+            8
+        } else if e == 102 {
+            12
+        } else if e == 110 {
+            10
+        } else if e == 114 {
+            13
+        } else if e == 116 {
+            9
+        } else {
+            0
+        };
+        if simple == 0 { return Err(fail(j, "an escape")) };
+        return Ok(Esc { cp: simple, end: j +% 2 })
+    };
+    let u = hex4(b, j +% 2);
+    if u == 65536 { return Err(fail(j, "four hex digits")) };
+    if u -% 55296 < 1024 {
+        let lo = if at(b, j +% 6) == 92 && at(b, j +% 7) == 117 { hex4(b, j +% 8) } else { 65536 };
+        if lo -% 56320 < 1024 {
+            Ok(Esc { cp: 65536 +% ((u -% 55296) *% 1024) +% (lo -% 56320), end: j +% 12 })
+        } else {
+            Err(fail(j, "a low surrogate after a high one"))
+        }
+    } else if u -% 56320 < 1024 {
+        Err(fail(j, "no lone low surrogate"))
+    } else {
+        Ok(Esc { cp: u, end: j +% 6 })
+    }
+}
+
+// The UTF-8 width of scalar `cp`.
+fn utf8_width(cp: u32) -> usize {
+    if cp < 128 { 1 } else if cp < 2048 { 2 } else if cp < 65536 { 3 } else { 4 }
+}
+
+// Puts `v` at `i` of `b` when it fits; answers the index after it.
+fn put1(b: &mut [u8], i: usize, v: u8) -> usize {
+    if i < b.len() { b[i] = v };
+    i +% 1
+}
+
+// Puts `v` at `i` of `b` when all of it fits; answers the index after it.
+fn put_raw(b: &mut [u8], i: usize, v: &[u8]) -> usize {
+    let hi = i +% v.len();
+    if i <= hi && hi <= b.len() {
+        let dst = &mut b[i..hi];
+        if dst.len() == v.len() { dst.copy_from_slice(v) }
+    };
+    hi
+}
+
+// Writes the UTF-8 of `cp` at `k` of `d`, as much as fits; answers where it ends.
+fn put_utf8(d: &mut [u8], k: usize, cp: u32) -> usize {
+    let w = utf8_width(cp);
+    if w == 1 {
+        put1(d, k, cp.wrap::<u8>())
+    } else if w == 2 {
+        let k = put1(d, k, (192 | cp >> 6).wrap::<u8>());
+        put1(d, k, (128 | cp & 63).wrap::<u8>())
+    } else if w == 3 {
+        let k = put1(d, k, (224 | cp >> 12).wrap::<u8>());
+        let k = put1(d, k, (128 | cp >> 6 & 63).wrap::<u8>());
+        put1(d, k, (128 | cp & 63).wrap::<u8>())
+    } else {
+        let k = put1(d, k, (240 | cp >> 18).wrap::<u8>());
+        let k = put1(d, k, (128 | cp >> 12 & 63).wrap::<u8>());
+        let k = put1(d, k, (128 | cp >> 6 & 63).wrap::<u8>());
+        put1(d, k, (128 | cp & 63).wrap::<u8>())
+    }
+}
+
+// The string whose `"` is at `i`: its decoded length and the index past its closing `"`.
+struct StrTok: copy {
+    len: usize,
+    end: usize,
+    esc: Bool,
+}
+
+fn str_at(b: &[u8], i: usize) -> Result<StrTok, Fail> {
+    if at(b, i) != 34 { return Err(fail(i, "a string")) };
+    let n = b.len();
+    // The common string: no escape, scanned with no other work.
+    let j = plain_end(b, i +% 1);
+    if j < n && at(b, j) == 34 { return Ok(StrTok { len: j -% i -% 1, end: j +% 1, esc: false }) };
+    let len = j -% i -% 1;
+    // Past the first escape: an escape, else a run of plain bytes to the next `"`, `\` or control
+    // character, one 64-byte block a step.
+    loop {
+        let c = at(b, j);
+        if c == 92 {
+            let e = escape_at(b, j)?;
+            len +%= utf8_width(e.cp);
+            j = e.end
+        } else if j >= n {
+            return Err(fail(n, "`\"`"))
+        } else if c == 34 {
+            break
+        } else if c < 32 {
+            return Err(fail(j, "no control character"))
+        } else {
+            let k = plain_end(b, j);
+            len +%= (k -% j);
+            j = k
+        }
+    };
+    Ok(StrTok { len: len, end: j +% 1, esc: true })
+}
+
+// Writes the decoded text of the escaped string between `lo` and its closing `"` to `d`, its
+// plain runs a copy each.
+fn unescape(b: &[u8], lo: usize, d: &mut [u8]) {
+    let j = lo;
+    let k = 0usize;
+    loop {
+        let c = at(b, j);
+        if c == 92 {
+            let Ok(e) = escape_at(b, j) else { break };
+            k = put_utf8(d, k, e.cp);
+            j = e.end
+        } else if c == 34 || j >= b.len() {
+            break
+        } else {
+            let r = find2(b, j, 34, 92);
+            k = put_raw(d, k, part(b, j, r));
+            j = r
+        }
+    }
+}
+
+// The `u64`, `u32`, `u16` at `i` of `b`, or 0 past its end.
+fn w64(b: &[u8], i: usize) -> u64 {
+    let n = b.len();
+    if 8 <= n && i <= n - 8 { load_le::<u64>(b, i) } else { 0 }
+}
+
+fn w32(b: &[u8], i: usize) -> u32 {
+    let n = b.len();
+    if 4 <= n && i <= n - 4 { load_le::<u32>(b, i) } else { 0 }
+}
+
+fn w16(b: &[u8], i: usize) -> u16 {
+    let n = b.len();
+    if 2 <= n && i <= n - 2 { load_le::<u16>(b, i) } else { 0 }
+}
+
+// Whether `w` is at `s` of `b`: words of 8, 4 or 2 bytes, the last one overlapping the one before,
+// where `Eq for &[u8]` goes a byte at a time past its last whole word. A key or a literal is a
+// dozen bytes or fewer: two loads a side.
+fn same_at(b: &[u8], s: usize, w: &[u8]) -> Bool {
+    let v = part(b, s, s +% w.len());
+    let n = w.len();
+    if v.len() != n {
+        false
+    } else if 8 <= n {
+        let i = 0usize;
+        while i < n - 8 {
+            if w64(v, i) != w64(w, i) { return false };
+            i +%= 8
+        };
+        w64(v, n - 8) == w64(w, n - 8)
+    } else if 4 <= n {
+        w32(v, 0) == w32(w, 0) && w32(v, n - 4) == w32(w, n - 4)
+    } else if 2 <= n {
+        w16(v, 0) == w16(w, 0) && w16(v, n - 2) == w16(w, n - 2)
+    } else {
+        at(v, 0) == at(w, 0)
+    }
+}
+
+// Whether the key between `lo` and its closing `"` decodes to `name`.
+fn key_is(b: &[u8], lo: usize, t: StrTok, name: &[u8]) -> Bool {
+    if t.len != name.len() {
+        false
+    } else if !t.esc {
+        same_at(b, lo, name)
+    } else {
+        let j = lo;
+        let p = 0usize;
+        loop {
+            let c = at(b, j);
+            if c == 34 || j >= b.len() { break };
+            if c == 92 {
+                let Ok(e) = escape_at(b, j) else { return false };
+                let w = [0u8; 4];
+                let k = put_utf8(&mut w, 0, e.cp);
+                for q in 0..k {
+                    if at(&w, q) != at(name, p) { return false };
+                    p +%= 1
+                };
+                j = e.end
+            } else {
+                if c != at(name, p) { return false };
+                p +%= 1;
+                j +%= 1
+            }
+        };
+        p == name.len()
+    }
+}
+
+// A reader's place in a text and its index: the byte `at` it reads next, never whitespace, and
+// the token `k`. `at` is token `k`'s offset, or, after a scalar that runs on into a byte no token
+// starts at (`1x`, `true"`), that byte, `k` then the first token past it: no op accepts such a
+// byte, so the error is reported there, as a scan of the text would.
+struct Pos: copy {
+    k: usize,
+    at: usize,
+}
+
+// The place after a scalar that ends at `e`, `k` the first token past its start: the next token
+// when only whitespace lies between, else `e`.
+fn after_pos(b: &[u8], ix: &JsonIndex, k: usize, e: usize) -> Pos {
+    let p = ix.offset(k);
+    Pos { k: k, at: if e == p || is_ws(at(b, e)) { p } else { e } }
+}
+
+// The first token past the value whose first byte is `i`, at or before token `k`.
+fn next_tok(ix: &JsonIndex, k: usize, i: usize) -> usize {
+    if i == ix.offset(k) { k +% 1 } else { k }
+}
+
+// The string whose `"` is at `o`, before `lim` (the offset of the token after it). Its closing
+// quote is the first `"` or `\` from `o + 1` when that is a `"` before `lim` and no control
+// character inside a string comes before it in the text; else (an escape, a control character, no
+// closing quote) `str_at` scans it. The search runs in the whole text, not in `b[..lim]`: a short
+// string then costs one 64-byte block, not the tail path. With `utf8`, a string past the text's
+// UTF-8 prefix is checked to be UTF-8.
+fn str_tok(b: &[u8], ix: &JsonIndex, o: usize, lim: usize, utf8: Bool) -> Result<StrTok, Fail> {
+    if at(b, o) != 34 { return Err(fail(o, "a string")) };
+    let q = find2(b, o +% 1, 34, 92);
+    let t = if q < lim && at(b, q) == 34 && q < ix.ctl {
+        StrTok { len: q -% o -% 1, end: q +% 1, esc: false }
+    } else {
+        str_at(b, o)?
+    };
+    if utf8 && ix.utf8 < t.end {
+        let raw = part(b, o +% 1, t.end -% 1);
+        let p = utf8_prefix(raw);
+        if p < raw.len() { return Err(fail(o +% 1 +% p, "UTF-8")) }
+    };
+    Ok(t)
+}
+
+// Past the value at `p`, checked as strictly as a decode reads it; containers nest at most
+// `budget` deep. A number's grammar and a literal's spelling are checked token by token, a
+// string's escapes only when it holds a backslash, its control characters and UTF-8 by the index.
+fn skip_value(b: &[u8], ix: &JsonIndex, p: Pos, budget: usize) -> Result<Pos, Fail> {
+    let i = p.at;
+    let c = at(b, i);
+    let k = next_tok(ix, p.k, i);
+    if c == 34 {
+        str_tok(b, ix, i, ix.offset(k), true)?;
+        Ok(Pos { k: k, at: ix.offset(k) })
+    } else if c == 123 || c == 91 {
+        if budget == 0 { return Err(fail(i, "less nesting")) };
+        let obj = c == 123;
+        let close = if obj { 125u8 } else { 93u8 };
+        let p = Pos { k: k, at: ix.offset(k) };
+        if at(b, p.at) == close { return Ok(Pos { k: k +% 1, at: ix.offset(k +% 1) }) };
+        loop {
+            if obj {
+                let colon = ix.offset(p.k +% 1);
+                if str_tok(b, ix, p.at, colon, true).is_err() { return Err(fail(p.at, "a key")) };
+                if at(b, colon) != 58 { return Err(fail(colon, "`:`")) };
+                p = Pos { k: p.k +% 2, at: ix.offset(p.k +% 2) }
+            };
+            p = skip_value(b, ix, p, budget -% 1)?;
+            let d = at(b, p.at);
+            if d == 44 {
+                p = Pos { k: p.k +% 1, at: ix.offset(p.k +% 1) }
+            } else if d == close {
+                return Ok(Pos { k: p.k +% 1, at: ix.offset(p.k +% 1) })
+            } else {
+                return Err(fail(p.at, if obj { "`,` or `}`" } else { "`,` or `]`" }))
+            }
+        }
+    } else if c == 116 {
+        Ok(after_pos(b, ix, k, word_at(b, i, b"true", "a value")?))
+    } else if c == 102 {
+        Ok(after_pos(b, ix, k, word_at(b, i, b"false", "a value")?))
+    } else if c == 110 {
+        Ok(after_pos(b, ix, k, word_at(b, i, b"null", "a value")?))
+    } else {
+        let e = num_end(b, i);
+        if e == i { Err(fail(i, "a value")) } else { Ok(after_pos(b, ix, k, e)) }
+    }
+}
+
+// The first token past the value at token `k` of a text a walk has checked already: brackets
+// matched, nothing else read. A text no walk checked gets no further than its end.
+fn jump(b: &[u8], ix: &JsonIndex, k: usize) -> usize {
+    let c = at(b, ix.offset(k));
+    if c != 123 && c != 91 { return k +% 1 };
+    let depth: usize = 0;
+    let j = k +% 1;
+    let n = ix.len();
+    while j < n {
+        let d = at(b, ix.offset(j));
+        if d == 123 || d == 91 {
+            depth +%= 1
+        } else if d == 125 || d == 93 {
+            if depth == 0 { return j +% 1 };
+            depth -%= 1
+        };
+        j +%= 1
+    };
+    n
+}
+
+// A position as a person counts it: 1-based line, and byte column within it.
+fn located(b: &[u8], pos: usize, what: Str, field: Str) -> DecodeError {
+    let line = 1usize;
+    let col = 1usize;
+    let n = if pos < b.len() { pos } else { b.len() };
+    for k in 0..n {
+        if at(b, k) == 10 {
+            line +%= 1;
+            col = 1
+        } else {
+            col +%= 1
+        }
+    };
+    DecodeError { at: pos, what: what, field: field, line: line, column: col }
+}
+
+/// The state of a [`JsonReader`]: a place in a text and its [`JsonIndex`], and what the reader
+/// has begun. Make one with [`JsonCursor::new`]; [`from_json`] does.
+pub struct JsonCursor {
+    // The input, its index, and the view of it `JsonIndex::build` answered.
+    b: &[u8],
+    ix: &JsonIndex,
+    text: Utf8View,
+    // The next byte to read, never whitespace, and the token there (`Pos`); the nesting depth
+    // and its limit.
+    at: usize,
+    k: usize,
+    limit: usize,
+    depth: usize,
+    // Whether the element or member next is the first of its array or object.
+    first: Bool,
+    // The struct being read: bit 1, its member next is its first; bit 2, not every key from
+    // `start` to `at` was asked, in order, by a field read (a seek found one out of order, or a
+    // reset). One byte, so the in-order field read tests both at once (`j_field`).
+    state: u8,
+    // The token past the `{` of the object being read, which a field read out of order seeks
+    // from; whether a seek's walk has checked all of that object's members.
+    start: usize,
+    checked: Bool,
+    // The field being read; whether it is missing (`at` then parked at the end, `resume` and
+    // `rk` the place to come back to when an `Option` answers `None`).
+    field: Str,
+    missing: Bool,
+    resume: usize,
+    rk: usize,
+    // Whether a map's key is next: an integer is then in quotes.
+    key: Bool,
+    // A failure found by an end op, which cannot abort, reported at the next op.
+    pending: Bool,
+    err: Str,
+    errat: usize,
+    // The string or byte string `read_str`/`read_bytes` began, which `read_into` reads, the
+    // string's closing quote, and the token of a byte string's `[`.
+    sbeg: usize,
+    send: usize,
+    sk: usize,
+    esc: Bool,
+    bytes: Bool,
+    // The variant name `read_variant` read, and whether it was the key of an object.
+    vbeg: usize,
+    vtok: StrTok,
+    vobj: Bool,
+    // The tokens of the keys of the object starting at token `tobj`, its first `tn` of them (all
+    // when `tn <= 32`), with each key's raw length: built at a field's miss in that object.
+    tobj: usize,
+    tn: usize,
+    keys: [usize; 32],
+    klen: [usize; 32],
+}
+
+impl JsonCursor {
+    /// A cursor at the start of the text `b`, which `ix` indexes, `text` the view
+    /// [`JsonIndex::build`] answered for it (the text's one UTF-8 check: the reader appends a
+    /// string of that view to a [`String`] with no second), with arrays, objects and variants
+    /// nested at most `limit` deep.
+    pub fn new(ix: &JsonIndex, b: &[u8], text: Utf8View, limit: usize) -> JsonCursor {
+        JsonCursor {
+            b: b,
+            ix: ix,
+            text: text,
+            at: ix.offset(0),
+            k: 0,
+            limit: limit,
+            depth: 0,
+            first: true,
+            state: 3,
+            start: 0,
+            checked: false,
+            field: "",
+            missing: false,
+            resume: 0,
+            rk: 0,
+            key: false,
+            pending: false,
+            err: "",
+            errat: 0,
+            sbeg: 0,
+            send: 0,
+            sk: 0,
+            esc: false,
+            bytes: false,
+            vbeg: 0,
+            vtok: StrTok { len: 0, end: 0, esc: false },
+            vobj: false,
+            tobj: usize::MAX,
+            tn: 0,
+            keys: [0; 32],
+            klen: [0; 32],
+        }
+    }
+}
+
+// Stands at token `k`.
+fn go(c: &mut JsonCursor, k: usize) {
+    c.k = k;
+    c.at = c.ix.offset(k)
+}
+
+// Stands at `p`.
+fn go_to(c: &mut JsonCursor, p: Pos) {
+    c.k = p.k;
+    c.at = p.at
+}
+
+// Past the scalar read from `c.at`, which ends at `e`.
+fn after(c: &mut JsonCursor, e: usize) {
+    let b = c.b;
+    let ix = c.ix;
+    go_to(c, after_pos(b, ix, next_tok(ix, c.k, c.at), e))
+}
+
+// The error a failure becomes: a missing field or an end op's failure, found first, wins. A field
+// `misses` found missing was found so without a check of the members after it: the checking walk
+// goes over them first, and a fault there is the error, as the field's read would have reported.
+fn jfail(c: &mut JsonCursor, f: Fail) -> DecodeError {
+    let b = c.b;
+    if c.missing {
+        if !c.checked {
+            let name = c.field;
+            c.at = c.resume;
+            c.k = c.rk;
+            if let Err(g) = index_object(c, name.as_bytes()) {
+                return if c.pending {
+                    located(b, c.errat, c.err, c.field)
+                } else {
+                    located(b, g.at, g.what, c.field)
+                }
+            }
+        };
+        located(b, c.resume, "missing field", c.field)
+    } else if c.pending {
+        located(b, c.errat, c.err, c.field)
+    } else {
+        located(b, f.at, f.what, c.field)
+    }
+}
+
+// An end op's failure: remembered, and the reader parked at the end so the next op fails.
+fn park(c: &mut JsonCursor, f: Fail) {
+    if !c.pending {
+        c.pending = true;
+        c.err = f.what;
+        c.errat = f.at
+    };
+    let n = c.ix.len();
+    go(c, n)
+}
+
+fn j_uint(c: &mut JsonCursor, max: u64) -> Result<u64, Fail> {
+    let b = c.b;
+    let t = int_at(b, c.at, c.key, max, 0)?;
+    after(c, t.end);
+    Ok(t.mag)
+}
+
+fn j_int(c: &mut JsonCursor, max: u64) -> Result<i64, Fail> {
+    let b = c.b;
+    let t = int_at(b, c.at, c.key, max, max +% 1)?;
+    after(c, t.end);
+    let v = t.mag.wrap::<i64>();
+    Ok(if t.neg { 0 -% v } else { v })
+}
+
+// The RFC 8259 number at `c.at`, correctly rounded to an `f32` (rounded once, from the digits):
+// from its significand and exponent as read, or past 19 digits from its text.
+fn j_f32(c: &mut JsonCursor) -> Result<f32, Fail> {
+    let b = c.b;
+    let i = c.at;
+    let t = num_at(b, i);
+    if t.end == i { return Err(fail(i, "a number")) };
+    let v = if t.nd <= 19 {
+        let v = f32_from_decimal(t.w, t.q);
+        if t.neg { -v } else { v }
+    } else {
+        let Ok(v) = parse_f32(part(b, i, t.end)) else { return Err(fail(i, "a number")) };
+        v
+    };
+    after(c, t.end);
+    Ok(v)
+}
+
+fn j_f64(c: &mut JsonCursor) -> Result<f64, Fail> {
+    let b = c.b;
+    let i = c.at;
+    let t = num_at(b, i);
+    if t.end == i { return Err(fail(i, "a number")) };
+    let v = if t.nd <= 19 {
+        let v = f64_from_decimal(t.w, t.q);
+        if t.neg { -v } else { v }
+    } else {
+        let Ok(v) = parse_f64(part(b, i, t.end)) else { return Err(fail(i, "a number")) };
+        v
+    };
+    after(c, t.end);
+    Ok(v)
+}
+
+fn j_str(c: &mut JsonCursor) -> Result<usize, Fail> {
+    let b = c.b;
+    let ix = c.ix;
+    let i = c.at;
+    let k = next_tok(ix, c.k, i);
+    let t = str_tok(b, ix, i, ix.offset(k), false)?;
+    c.sbeg = i +% 1;
+    c.send = t.end -% 1;
+    c.esc = t.esc;
+    c.bytes = false;
+    go(c, k);
+    Ok(t.len)
+}
+
+// A byte string: an array of integers below 256, counted here and read by `read_into`.
+fn j_bytes(c: &mut JsonCursor) -> Result<usize, Fail> {
+    let b = c.b;
+    let ix = c.ix;
+    let i = c.at;
+    if at(b, i) != 91 { return Err(fail(i, "`[`")) };
+    let p = Pos { k: c.k +% 1, at: ix.offset(c.k +% 1) };
+    let n = 0usize;
+    if at(b, p.at) != 93 {
+        loop {
+            p = after_pos(b, ix, p.k +% 1, int_at(b, p.at, false, 255, 0)?.end);
+            n +%= 1;
+            let d = at(b, p.at);
+            if d == 44 {
+                p = Pos { k: p.k +% 1, at: ix.offset(p.k +% 1) }
+            } else if d == 93 {
+                break
+            } else {
+                return Err(fail(p.at, "`,` or `]`"))
+            }
+        }
+    };
+    c.sbeg = i +% 1;
+    c.sk = c.k;
+    c.bytes = true;
+    go(c, p.k +% 1);
+    Ok(n)
+}
+
+// The string or byte string `read_str`/`read_bytes` began: its first byte (past the `"` or
+// `[`), the token of a byte string's `[`, and whether it holds an escape or is a byte string.
+struct Began: copy {
+    sbeg: usize,
+    sk: usize,
+    esc: Bool,
+    bytes: Bool,
+}
+
+fn began(c: &mut JsonCursor) -> Began {
+    Began { sbeg: c.sbeg, sk: c.sk, esc: c.esc, bytes: c.bytes }
+}
+
+// Fills `d` from the string or byte string `s` (a byte string's elements are every other token
+// from the one past its `[`).
+fn fill(b: &[u8], ix: &JsonIndex, s: Began, d: &mut [u8]) {
+    if s.bytes {
+        for k in 0..d.len() {
+            let o = ix.offset(s.sk +% 1 +% k *% 2);
+            if let Ok(t) = int_at(b, o, false, 255, 0) { d[k] = t.mag.wrap::<u8>() }
+        }
+    } else if s.esc {
+        unescape(b, s.sbeg, d)
+    } else {
+        let src = part(b, s.sbeg, s.sbeg +% d.len());
+        if src.len() == d.len() { d.copy_from_slice(src) }
+    }
+}
+
+// Appends the text of the string `read_str` began, `len` its decoded length, to `dst` with no
+// second UTF-8 check, when `dst`'s spare capacity holds it: a string from the text's first byte
+// past ASCII on is a run of the view `JsonIndex::build` validated; one before it, ASCII by the
+// index's account but for bytes it may share with that view, is checked here, as
+// `String::from_utf8` would have checked it. `false`, `dst` unchanged, for a byte string, a
+// string past the text's UTF-8 prefix, or one that does not fit; every test is made before the
+// first byte is appended. The common string, escape-free and past the text's first byte past
+// ASCII, is appended straight from the view.
+fn j_text(c: &JsonCursor, len: usize, dst: &mut String) -> Bool {
+    let lo = c.sbeg;
+    let hi = c.send;
+    let w = c.ix.wide;
+    if c.bytes || hi -% lo != len && !c.esc { return false };
+    if !c.esc && w <= lo { return dst.try_push_view(c.text, lo -% w, hi -% w) };
+    if hi < lo || dst.capacity() -% dst.byte_len() < len { return false };
+    let b = c.b;
+    let o = if w <= lo { w } else { lo };
+    let v = if w <= lo {
+        c.text
+    } else {
+        let Ok(v) = Utf8View::new(part(b, lo, hi)) else { return false };
+        v
+    };
+    if v.len() < hi -% o { return false };
+    if !c.esc { return dst.try_push_view(v, lo -% o, hi -% o) };
+    unescape_text(b, v, o, lo, dst)
+}
+
+// Unescapes the string from `lo` of `b` into `dst`: each plain run a run of `v`, the view of
+// `b` from `o` that holds the whole string (a run starts after a `"` or an escape and ends at a
+// `"` or `\`, so both ends are character boundaries), each escape the `char` it names
+// (`escape_at` refuses a lone surrogate, so `char::from_u32` takes every one `read_str` passed).
+fn unescape_text(b: &[u8], v: Utf8View, o: usize, lo: usize, dst: &mut String) -> Bool {
+    let j = lo;
+    loop {
+        let c = at(b, j);
+        if c == 92 {
+            let Ok(e) = escape_at(b, j) else { return false };
+            let Some(ch) = char::from_u32(e.cp) else { return false };
+            if !dst.try_push(ch) { return false };
+            j = e.end
+        } else if c == 34 || j >= b.len() {
+            return true
+        } else {
+            let r = find2(b, j, 34, 92);
+            if !dst.try_push_view(v, j -% o, r -% o) { return false };
+            j = r
+        }
+    }
+}
+
+// The one character a string holds.
+fn j_char(c: &mut JsonCursor) -> Result<char, Fail> {
+    let i = c.at;
+    let n = j_str(c)?;
+    if n <= 4 {
+        // Only the string's own `n` bytes: a 4-byte fill copies nothing within 4 bytes of the
+        // text's end, and the zeros then read as `'\0'`.
+        let w = [0u8; 4];
+        fill(c.b, c.ix, began(c), &mut w[..n]);
+        match one_char(&w[..n]) {
+            Some(ch) => Ok(ch),
+            None => Err(fail(i, "one character")),
+        }
+    } else {
+        Err(fail(i, "one character"))
+    }
+}
+
+// The scalar `w` is the UTF-8 of, when it is exactly one.
+fn one_char(w: &[u8]) -> Option<char> {
+    let n = w.len();
+    let c0 = u32::from(at(w, 0));
+    let cont = |k: usize| u32::from(at(w, k)) & 63;
+    let ok = |k: usize| at(w, k) & 192 == 128;
+    let cp = if n == 1 && c0 < 128 {
+        c0
+    } else if n == 2 && c0 & 224 == 192 && ok(1) {
+        (c0 & 31) << 6 | cont(1)
+    } else if n == 3 && c0 & 240 == 224 && ok(1) && ok(2) {
+        (c0 & 15) << 12 | cont(1) << 6 | cont(2)
+    } else if n == 4 && c0 & 248 == 240 && ok(1) && ok(2) && ok(3) {
+        (c0 & 7) << 18 | cont(1) << 12 | cont(2) << 6 | cont(3)
+    } else {
+        return None
+    };
+    if utf8_width(cp) == n { char::from_u32(cp) } else { None }
+}
+
+// An array, tuple, map or variant payload begins: its first element is next.
+fn j_open(c: &mut JsonCursor, open: u8, what: Str) -> Result<usize, Fail> {
+    let k = j_enter(c, open, what)?;
+    c.first = true;
+    Ok(k)
+}
+
+// Past the `open` next, one level deeper; the token after it.
+fn j_enter(c: &mut JsonCursor, open: u8, what: Str) -> Result<usize, Fail> {
+    let b = c.b;
+    let i = c.at;
+    if at(b, i) != open { return Err(fail(i, what)) };
+    if c.depth >= c.limit { return Err(fail(i, "less nesting")) };
+    c.depth +%= 1;
+    go(c, c.k +% 1);
+    Ok(c.k)
+}
+
+// An end op: `close` expected; a failure is parked.
+fn j_close(c: &mut JsonCursor, close: u8, what: Str) {
+    let b = c.b;
+    let i = c.at;
+    if at(b, i) == close { go(c, c.k +% 1) } else { park(c, fail(i, what)) };
+    c.depth -%= 1;
+    c.first = false
+}
+
+// Before an element of an array (or a tuple's, or a variant's payload): the `,` after the
+// first.
+fn j_element(c: &mut JsonCursor, what: Str) -> Result<Unit, Fail> {
+    let b = c.b;
+    if c.first {
+        c.first = false;
+        Ok(())
+    } else {
+        let i = c.at;
+        if at(b, i) == 44 {
+            go(c, c.k +% 1);
+            Ok(())
+        } else {
+            Err(fail(i, what))
+        }
+    }
+}
+
+// Whether an array of unwritten length has another element: `]` ends it.
+fn j_next(c: &mut JsonCursor, close: u8, what: Str) -> Result<Bool, Fail> {
+    let b = c.b;
+    let i = c.at;
+    if at(b, i) == close {
+        go(c, c.k +% 1);
+        c.depth -%= 1;
+        c.first = false;
+        Ok(false)
+    } else if c.first {
+        c.first = false;
+        Ok(true)
+    } else if at(b, i) == 44 {
+        go(c, c.k +% 1);
+        Ok(true)
+    } else {
+        Err(fail(i, what))
+    }
+}
+
+// Answers the enclosing object's start token times 4, plus its `state`'s bit 2 (a key found out
+// of order) and 1 when a walk checked its members.
+fn j_struct(c: &mut JsonCursor) -> Result<usize, Fail> {
+    let outer = c.start *% 4 +% usize::from(c.state & 2) +% if c.checked { 1 } else { 0 };
+    c.start = j_enter(c, 123, "`{`")?;
+    c.state = 1;
+    c.checked = false;
+    Ok(outer)
+}
+
+// The field `name`: in O(1) when it is the next key and every key before it was asked in order,
+// else sought from the object's start: once a seek found a field out of order, a key before `at`
+// may be `name`'s first occurrence, which is the one read. `state` 0 (no first member, in order)
+// and 1 (the first member) take the in-order path, one test as a `Bool` would; 2 and 3 seek.
+// The in-order path reaches `seek` from more than one call, so LLVM keeps the walk out of line (a
+// function called once is always inlined): the clause is then the compare alone, with no frame to
+// spill to.
+fn j_field(c: &mut JsonCursor, name: Str) -> Result<Bool, Fail> {
+    let b = c.b;
+    let ix = c.ix;
+    c.field = name;
+    let nb = name.as_bytes();
+    let k = c.k;
+    let i = c.at;
+    let st = c.state;
+    if st == 0 {
+        if at(b, i) != 44 { return seek(c, nb) };
+        k +%= 1;
+        i = ix.offset(k)
+    } else if st != 1 {
+        return seek(c, nb)
+    };
+    let s = i +% 1;
+    let e = s +% nb.len();
+    if at(b, i) == 34 && at(b, e) == 34 && same_at(b, s, nb) && at(b, ix.offset(k +% 1)) == 58 {
+        go(c, k +% 2);
+        c.state = 0;
+        Ok(true)
+    } else {
+        seek(c, nb)
+    }
+}
+
+// Stands at the value of the object's first key `name`, or marks the field missing. A miss walks
+// the object's tokens, from `at` when the keys before were all asked in order (else from its
+// start), and records its first 32 keys; a later miss in the same object compares those keys
+// only. The first walk in an object checks every member it passes; later ones match brackets.
+// From `at` in an object no walk checked yet, `misses` tries the walk that matches brackets first:
+// a field the input lacks then costs no check of the members after it, which are read or skipped,
+// checked, after it anyway.
+fn seek(c: &mut JsonCursor, name: &[u8]) -> Result<Bool, Fail> {
+    let b = c.b;
+    let ix = c.ix;
+    let found = usize::MAX;
+    if c.tobj == c.start && c.tn <= 32 {
+        let want = name.len() *% 2;
+        for k in 0..c.tn {
+            let o = ix.offset(if k < 32 { c.keys[k] } else { 0 });
+            let l = if k < 32 { c.klen[k] } else { 0 };
+            // The raw length, doubled, plus 1 for a key with an escape, which decodes to compare.
+            let hit = if l == want {
+                same_at(b, o +% 1, name)
+            } else if l & 1 == 1 {
+                match str_at(b, o) {
+                    Ok(t) => key_is(b, o +% 1, t, name),
+                    Err(_) => false,
+                }
+            } else {
+                false
+            };
+            if hit && found == usize::MAX { found = c.keys[k] +% 2 }
+        }
+    } else if c.state & 2 == 0 && !c.checked && misses(c, name) {
+        found = usize::MAX
+    } else {
+        found = index_object(c, name)?
+    };
+    let has = found != usize::MAX;
+    if has {
+        go(c, found);
+        c.state = 2
+    } else {
+        c.missing = true;
+        c.resume = c.at;
+        c.rk = c.k;
+        go(c, ix.len())
+    };
+    Ok(has)
+}
+
+// Whether the members from `c.at`, the keys before it all asked in order, lack the key `name`, by
+// a walk that reads keys, `:`, `,` and `}` and matches brackets over values. No member from `at`
+// on needs checking for a miss: each is read, or skipped by `read_struct_end`, checked, after it
+// (`jfail` walks them checking when the missing field fails the decode, so a fault there is
+// reported as the read reported it). The key found, an escaped key or anything out of shape
+// answers `false`, for the checking walk to read again.
+fn misses(c: &JsonCursor, name: &[u8]) -> Bool {
+    let b = c.b;
+    let ix = c.ix;
+    let k = c.k;
+    if c.at != ix.offset(k) { return false };
+    if c.state & 1 != 0 {
+        if at(b, c.at) == 125 { return true }
+    } else {
+        let d = at(b, c.at);
+        if d == 125 { return true };
+        if d != 44 { return false };
+        k +%= 1
+    };
+    let n = ix.len();
+    while k < n {
+        let o = ix.offset(k);
+        let colon = ix.offset(k +% 1);
+        let Ok(t) = str_tok(b, ix, o, colon, false) else { return false };
+        if t.esc || at(b, colon) != 58 || t.len == name.len() && same_at(b, o +% 1, name) {
+            return false
+        };
+        let j = jump(b, ix, k +% 2);
+        let d = at(b, ix.offset(j));
+        if d == 125 { return true };
+        if d != 44 { return false };
+        k = j +% 1
+    };
+    false
+}
+
+// The walk `seek` makes of the object at `c.start`, from `c.at` when its keys were asked in order:
+// the token of the value of its first key `name` (`usize::MAX` when none), recording its keys in
+// `c.keys`. Its first walk checks each member as strictly as a skip; the object is then `checked`.
+fn index_object(c: &mut JsonCursor, name: &[u8]) -> Result<usize, Fail> {
+    let b = c.b;
+    let ix = c.ix;
+    let check = !c.checked;
+    let budget = c.limit -% c.depth;
+    let p = if c.state & 2 == 0 {
+        Pos { k: c.k, at: c.at }
+    } else {
+        Pos { k: c.start, at: ix.offset(c.start) }
+    };
+    if c.state == 0 {
+        let d = at(b, p.at);
+        if d == 44 {
+            p = Pos { k: p.k +% 1, at: ix.offset(p.k +% 1) }
+        } else if d != 125 {
+            return Err(fail(p.at, "`,` or `}`"))
+        }
+    };
+    let found = usize::MAX;
+    let n = 0usize;
+    if at(b, p.at) != 125 {
+        loop {
+            let colon = ix.offset(p.k +% 1);
+            let Ok(t) = str_tok(b, ix, p.at, colon, check) else { return Err(fail(p.at, "a key")) };
+            if n < 32 {
+                c.keys[n] = p.k;
+                c.klen[n] = (t.end -% p.at -% 2) *% 2 +% if t.esc { 1 } else { 0 }
+            };
+            n +%= 1;
+            let hit = found == usize::MAX && key_is(b, p.at +% 1, t, name);
+            if at(b, colon) != 58 { return Err(fail(colon, "`:`")) };
+            let v = p.k +% 2;
+            if hit { found = v };
+            p = if check {
+                skip_value(b, ix, Pos { k: v, at: ix.offset(v) }, budget)?
+            } else {
+                let j = jump(b, ix, v);
+                Pos { k: j, at: ix.offset(j) }
+            };
+            let d = at(b, p.at);
+            if d == 44 {
+                p = Pos { k: p.k +% 1, at: ix.offset(p.k +% 1) }
+            } else if d == 125 {
+                break
+            } else {
+                return Err(fail(p.at, "`,` or `}`"))
+            }
+        }
+    };
+    c.tobj = c.start;
+    c.tn = n;
+    c.checked = true;
+    Ok(found)
+}
+
+// A struct's end when its `}` is not next: the members not read (unknown keys, later duplicates)
+// are skipped, checked, unless a seek's walk checked them already: then the `}` is found by
+// matching brackets. The `}` next, the common end, is read by `read_struct_end`'s clause, which
+// is inlined at each call, and this function is called only past it.
+fn j_struct_end(c: &mut JsonCursor, outer: usize) {
+    let b = c.b;
+    let ix = c.ix;
+    let budget = c.limit -% c.depth;
+    if c.checked && c.at == ix.offset(c.k) {
+        let k = c.k;
+        while k < ix.len() && at(b, ix.offset(k)) != 125 { k = jump(b, ix, k) }
+        if k < ix.len() { go(c, k +% 1) } else { park(c, fail(b.len(), "`}`")) }
+    } else {
+        let p = Pos { k: c.k, at: c.at };
+        loop {
+            if at(b, p.at) == 125 {
+                go(c, p.k +% 1);
+                break
+            };
+            if c.state & 1 == 0 {
+                if at(b, p.at) != 44 {
+                    park(c, fail(p.at, "`,` or `}`"));
+                    break
+                };
+                p = Pos { k: p.k +% 1, at: ix.offset(p.k +% 1) }
+            };
+            c.state &= 2;
+            let colon = ix.offset(p.k +% 1);
+            if str_tok(b, ix, p.at, colon, true).is_err() {
+                park(c, fail(p.at, "a key"));
+                break
+            };
+            if at(b, colon) != 58 {
+                park(c, fail(colon, "`:`"));
+                break
+            };
+            p = match skip_value(b, ix, Pos { k: p.k +% 2, at: ix.offset(p.k +% 2) }, budget) {
+                Ok(q) => q,
+                Err(f) => {
+                    park(c, f);
+                    break
+                },
+            }
+        }
+    };
+    j_struct_done(c, outer)
+}
+
+// Back in the object enclosing the struct just ended, `outer` what its `read_struct` answered.
+fn j_struct_done(c: &mut JsonCursor, outer: usize) {
+    c.start = outer >> 2;
+    c.state = (outer & 2).wrap::<u8>();
+    // `first` is the enclosing container's, which a struct leaves as it found it: false, the
+    // struct being its element.
+    c.checked = outer & 1 != 0;
+    c.depth -%= 1
+}
+
+// A variant: its name a string (no payload) or the one key of an object (a payload).
+fn j_variant(c: &mut JsonCursor, ty: Str) -> Result<Unit, Fail> {
+    let b = c.b;
+    let ix = c.ix;
+    let i = c.at;
+    let obj = at(b, i) == 123;
+    if obj && c.depth >= c.limit { return Err(fail(i, "less nesting")) };
+    let k = if obj { c.k +% 1 } else { c.k };
+    let o = if obj { ix.offset(k) } else { i };
+    let after = next_tok(ix, k, o);
+    let Ok(t) = str_tok(b, ix, o, ix.offset(after), false) else { return Err(fail(i, ty)) };
+    c.vbeg = o +% 1;
+    c.vtok = t;
+    c.vobj = obj;
+    if obj {
+        let j = ix.offset(after);
+        if at(b, j) != 58 { return Err(fail(j, "`:`")) };
+        c.depth +%= 1;
+        go(c, after +% 1)
+    } else {
+        go(c, after)
+    };
+    Ok(())
+}
+
+fn j_is_variant(c: &mut JsonCursor, name: Str, len: usize) -> Result<Bool, Fail> {
+    let b = c.b;
+    if !key_is(b, c.vbeg, c.vtok, name.as_bytes()) { return Ok(false) };
+    if c.vobj != (len > 0) {
+        return Err(
+            fail(
+                c.vbeg -% 1,
+                if c.vobj { "a variant without payload" } else { "a variant's payload" },
+            ),
+        )
+    };
+    c.first = true;
+    if len > 1 {
+        j_open(c, 91, "`[`")?;
+        Ok(true)
+    } else {
+        Ok(true)
+    }
+}
+
+fn j_variant_end(c: &mut JsonCursor, len: usize) {
+    if len > 1 { j_close(c, 93, "`,` or `]`") };
+    if len > 0 { j_close(c, 125, "`}`") };
+    c.first = false
+}
+
+fn j_option(c: &mut JsonCursor) -> Bool {
+    let b = c.b;
+    if c.missing {
+        c.missing = false;
+        c.at = c.resume;
+        c.k = c.rk;
+        false
+    } else {
+        match word_at(b, c.at, b"null", "") {
+            Ok(e) => {
+                after(c, e);
+                false
+            },
+            Err(_) => true,
+        }
+    }
+}
+
+fn j_skip(c: &mut JsonCursor) -> Result<Unit, Fail> {
+    let b = c.b;
+    let ix = c.ix;
+    let p = skip_value(b, ix, Pos { k: c.k, at: c.at }, c.limit -% c.depth)?;
+    go_to(c, p);
+    Ok(())
+}
+
+fn j_value(c: &mut JsonCursor) -> Result<Unit, Fail> {
+    let b = c.b;
+    let i = c.at;
+    if at(b, i) != 58 { return Err(fail(i, "`:`")) };
+    go(c, c.k +% 1);
+    c.key = false;
+    Ok(())
+}
+
+// What the value at `c.at` is (`peek_kind`), nothing consumed. A number is classed by its
+// token: an integer (its text the sign and digits alone) that fits a `u64`, or one that is
+// negative and fits an `i64` but `-0`, which serde_json reads as `-0.0`; else `F64`.
+fn j_kind(c: &JsonCursor) -> Result<Kind, Fail> {
+    let b = c.b;
+    let i = c.at;
+    if c.missing { return Err(fail(i, "a value")) };
+    match at(b, i) {
+        110 => Ok(Kind::Null),
+        116 | 102 => Ok(Kind::Bool),
+        34 => Ok(Kind::Str),
+        91 => Ok(Kind::Seq),
+        123 => Ok(Kind::Map),
+        _ => {
+            let t = num_at(b, i);
+            if t.end == i { return Err(fail(i, "a value")) };
+            let sign = if t.neg { 1usize } else { 0 };
+            if t.end -% i != t.nd +% sign { return Ok(Kind::F64) };
+            let first = i +% sign;
+            // 19 digits never wrap `w`; more are read again.
+            let mag = if t.nd <= 19 { Some(t.w) } else { wide(b, first, t.end) };
+            match mag {
+                Some(_) if !t.neg => Ok(Kind::U64),
+                Some(m) if m != 0 && m <= 9223372036854775808 => Ok(Kind::I64),
+                _ => Ok(Kind::F64),
+            }
+        },
+    }
+}
+
+/// The JSON reader, over `b` with its state in `c`: strict RFC 8259 text, a struct's fields
+/// sought by name in any order (the next key is tried first, so text in declaration order is
+/// read in one pass), unknown keys skipped, a missing `Option` field `None`. Malformed input
+/// ends the `with` with `Err`; install it as
+/// `with JsonReader::<T>(&mut c) { Ok(T::decode()) }`, then check that only whitespace
+/// follows, as [`from_json_limit`] does.
+pub handler JsonReader<T>(mut c: &mut JsonCursor) for Decoder -> Result<T, DecodeError> {
+    fallible fn read_unit() {
+        let b = self.c.b;
+        match word_at(b, self.c.at, b"null", "`null`") {
+            Ok(e) => after(self.c, e),
+            Err(f) => abort(Err(jfail(self.c, f))),
+        }
+    }
+    fallible fn read_bool() {
+        let b = self.c.b;
+        let i = self.c.at;
+        let t = at(b, i) == 116;
+        // Each word its own call, so its length is a constant there.
+        let w = if t {
+            word_at(b, i, b"true", "`true` or `false`")
+        } else {
+            word_at(b, i, b"false", "`true` or `false`")
+        };
+        match w {
+            Ok(e) => {
+                after(self.c, e);
+                t
+            },
+            Err(f) => abort(Err(jfail(self.c, f))),
+        }
+    }
+    fallible fn read_u8() {
+        match j_uint(self.c, 255) {
+            Ok(v) => v.wrap::<u8>(),
+            Err(f) => abort(Err(jfail(self.c, f))),
+        }
+    }
+    fallible fn read_u16() {
+        match j_uint(self.c, 65535) {
+            Ok(v) => v.wrap::<u16>(),
+            Err(f) => abort(Err(jfail(self.c, f))),
+        }
+    }
+    fallible fn read_u32() {
+        match j_uint(self.c, 4294967295) {
+            Ok(v) => v.wrap::<u32>(),
+            Err(f) => abort(Err(jfail(self.c, f))),
+        }
+    }
+    fallible fn read_u64() {
+        match j_uint(self.c, 18446744073709551615u64) {
+            Ok(v) => v,
+            Err(f) => abort(Err(jfail(self.c, f))),
+        }
+    }
+    fallible fn read_i8() {
+        match j_int(self.c, 127) {
+            Ok(v) => v.wrap::<i8>(),
+            Err(f) => abort(Err(jfail(self.c, f))),
+        }
+    }
+    fallible fn read_i16() {
+        match j_int(self.c, 32767) {
+            Ok(v) => v.wrap::<i16>(),
+            Err(f) => abort(Err(jfail(self.c, f))),
+        }
+    }
+    fallible fn read_i32() {
+        match j_int(self.c, 2147483647) {
+            Ok(v) => v.wrap::<i32>(),
+            Err(f) => abort(Err(jfail(self.c, f))),
+        }
+    }
+    fallible fn read_i64() {
+        match j_int(self.c, 9223372036854775807) {
+            Ok(v) => v,
+            Err(f) => abort(Err(jfail(self.c, f))),
+        }
+    }
+    fallible fn read_f32() {
+        match j_f32(self.c) {
+            Ok(v) => v,
+            Err(f) => abort(Err(jfail(self.c, f))),
+        }
+    }
+    fallible fn read_f64() {
+        match j_f64(self.c) {
+            Ok(v) => v,
+            Err(f) => abort(Err(jfail(self.c, f))),
+        }
+    }
+    fallible fn read_char() {
+        match j_char(self.c) {
+            Ok(v) => v,
+            Err(f) => abort(Err(jfail(self.c, f))),
+        }
+    }
+    fallible fn read_str() {
+        match j_str(self.c) {
+            Ok(n) => n,
+            Err(f) => abort(Err(jfail(self.c, f))),
+        }
+    }
+    fallible fn read_bytes() {
+        match j_bytes(self.c) {
+            Ok(n) => n,
+            Err(f) => abort(Err(jfail(self.c, f))),
+        }
+    }
+    // The string's text from the view the cursor holds (`j_text`); `read_str` already passed
+    // its closing `"`.
+    tail fn copy_text(len, dst) {
+        j_text(self.c, len, dst)
+    }
+    // The string's own bytes when it has no escape; `read_str` already passed its closing `"`.
+    tail fn copy_str(len, dst) {
+        let lo = self.c.sbeg;
+        let v = part(self.c.b, lo, lo +% len);
+        !self.c.esc && !self.c.bytes && v.len() == len && dst.try_extend_from_bytes(v)
+    }
+    tail fn read_into(dst) {
+        let s = began(self.c);
+        fill(self.c.b, self.c.ix, s, dst)
+    }
+    tail fn read_option() {
+        j_option(self.c)
+    }
+    fallible fn read_seq() {
+        match j_open(self.c, 91, "`[`") {
+            Ok(_) => None,
+            Err(f) => abort(Err(jfail(self.c, f))),
+        }
+    }
+    fallible fn next_element() {
+        match j_next(self.c, 93, "`,` or `]`") {
+            Ok(v) => v,
+            Err(f) => abort(Err(jfail(self.c, f))),
+        }
+    }
+    fallible fn read_element() {
+        if let Err(f) = j_element(self.c, "`,`") { abort(Err(jfail(self.c, f))) }
+    }
+    fallible fn read_tuple(_len) {
+        if let Err(f) = j_open(self.c, 91, "`[`") { abort(Err(jfail(self.c, f))) }
+    }
+    tail fn read_tuple_end() {
+        j_close(self.c, 93, "`]`")
+    }
+    fallible fn read_struct(_name) {
+        match j_struct(self.c) {
+            Ok(o) => o,
+            Err(f) => abort(Err(jfail(self.c, f))),
+        }
+    }
+    fallible fn read_field(name) {
+        match j_field(self.c, name) {
+            Ok(v) => v,
+            Err(f) => abort(Err(jfail(self.c, f))),
+        }
+    }
+    // The `}` next, read here (a `tail` clause is inlined at each call); the rest out of line.
+    tail fn read_struct_end(outer) {
+        if at(self.c.b, self.c.at) == 125 {
+            go(self.c, self.c.k +% 1);
+            j_struct_done(self.c, outer)
+        } else {
+            j_struct_end(self.c, outer)
+        }
+    }
+    fallible fn read_variant(ty) {
+        if let Err(f) = j_variant(self.c, ty) { abort(Err(jfail(self.c, f))) }
+    }
+    fallible fn is_variant(name, _index, len) {
+        match j_is_variant(self.c, name, len) {
+            Ok(v) => v,
+            Err(f) => abort(Err(jfail(self.c, f))),
+        }
+    }
+    tail fn read_variant_end(len) {
+        j_variant_end(self.c, len)
+    }
+    fallible fn read_map() {
+        match j_open(self.c, 123, "`{`") {
+            Ok(_) => None,
+            Err(f) => abort(Err(jfail(self.c, f))),
+        }
+    }
+    fallible fn next_key() {
+        match j_next(self.c, 125, "`,` or `}`") {
+            Ok(v) => {
+                self.c.key = v;
+                v
+            },
+            Err(f) => abort(Err(jfail(self.c, f))),
+        }
+    }
+    tail fn read_key() {
+        self.c.key = true
+    }
+    fallible fn read_value() {
+        if let Err(f) = j_value(self.c) { abort(Err(jfail(self.c, f))) }
+    }
+    tail fn read_map_end() {}
+    tail fn mark() {
+        Mark {
+            at: self.c.at,
+            tok: self.c.k,
+            depth: self.c.depth,
+            first: self.c.first,
+            state: self.c.state,
+            start: self.c.start,
+        }
+    }
+    tail fn reset(m) {
+        self.c.at = m.at;
+        self.c.k = m.tok;
+        self.c.depth = m.depth;
+        self.c.first = m.first;
+        self.c.state = m.state | 2;
+        self.c.start = m.start;
+        // A reset reader may ask the keys before it again: no prefix is known asked, and no
+        // walk is known to have checked the object it is back in.
+        self.c.checked = false;
+        self.c.tobj = usize::MAX;
+        self.c.missing = false;
+        self.c.key = false
+    }
+    fallible fn skip() {
+        if let Err(f) = j_skip(self.c) { abort(Err(jfail(self.c, f))) }
+    }
+    fallible fn peek_kind() {
+        match j_kind(self.c) {
+            Ok(k) => k,
+            Err(f) => abort(Err(jfail(self.c, f))),
+        }
+    }
+    fn invalid(what) {
+        Err(jfail(self.c, fail(self.c.at, what)))
+    }
+}
+
+impl Encode for Unit {
+    fn encode(&self) with Encoder {
+        write_unit()
+    }
+}
+
+impl Decode for Unit {
+    fn decode() -> Unit with Decoder, Alloc {
+        read_unit()
+    }
+}
+
+impl Encode for Bool {
+    fn encode(&self) with Encoder {
+        write_bool(*self)
+    }
+}
+
+impl Decode for Bool {
+    fn decode() -> Bool with Decoder, Alloc {
+        read_bool()
+    }
+}
+
+impl Encode for u8 {
+    fn encode(&self) with Encoder {
+        write_u8(*self)
+    }
+}
+
+impl Decode for u8 {
+    fn decode() -> u8 with Decoder, Alloc {
+        read_u8()
+    }
+}
+
+impl Encode for u16 {
+    fn encode(&self) with Encoder {
+        write_u16(*self)
+    }
+}
+
+impl Decode for u16 {
+    fn decode() -> u16 with Decoder, Alloc {
+        read_u16()
+    }
+}
+
+impl Encode for u32 {
+    fn encode(&self) with Encoder {
+        write_u32(*self)
+    }
+}
+
+impl Decode for u32 {
+    fn decode() -> u32 with Decoder, Alloc {
+        read_u32()
+    }
+}
+
+impl Encode for u64 {
+    fn encode(&self) with Encoder {
+        write_u64(*self)
+    }
+}
+
+impl Decode for u64 {
+    fn decode() -> u64 with Decoder, Alloc {
+        read_u64()
+    }
+}
+
+impl Encode for usize {
+    fn encode(&self) with Encoder {
+        write_u64(u64::from(*self))
+    }
+}
+
+impl Decode for usize {
+    fn decode() -> usize with Decoder, Alloc {
+        let Some(n) = usize::try_from(read_u64()) else { invalid("usize") };
+        n
+    }
+}
+
+impl Encode for i8 {
+    fn encode(&self) with Encoder {
+        write_i8(*self)
+    }
+}
+
+impl Decode for i8 {
+    fn decode() -> i8 with Decoder, Alloc {
+        read_i8()
+    }
+}
+
+impl Encode for i16 {
+    fn encode(&self) with Encoder {
+        write_i16(*self)
+    }
+}
+
+impl Decode for i16 {
+    fn decode() -> i16 with Decoder, Alloc {
+        read_i16()
+    }
+}
+
+impl Encode for i32 {
+    fn encode(&self) with Encoder {
+        write_i32(*self)
+    }
+}
+
+impl Decode for i32 {
+    fn decode() -> i32 with Decoder, Alloc {
+        read_i32()
+    }
+}
+
+impl Encode for i64 {
+    fn encode(&self) with Encoder {
+        write_i64(*self)
+    }
+}
+
+impl Decode for i64 {
+    fn decode() -> i64 with Decoder, Alloc {
+        read_i64()
+    }
+}
+
+impl Encode for Int {
+    fn encode(&self) with Encoder {
+        write_i64(i64::from(*self))
+    }
+}
+
+impl Decode for Int {
+    fn decode() -> Int with Decoder, Alloc {
+        Int::from(read_i64())
+    }
+}
+
+impl Encode for isize {
+    fn encode(&self) with Encoder {
+        write_i64(i64::from(*self))
+    }
+}
+
+impl Decode for isize {
+    fn decode() -> isize with Decoder, Alloc {
+        let Some(n) = isize::try_from(read_i64()) else { invalid("isize") };
+        n
+    }
+}
+
+impl Encode for f32 {
+    fn encode(&self) with Encoder {
+        write_f32(*self)
+    }
+}
+
+impl Decode for f32 {
+    fn decode() -> f32 with Decoder, Alloc {
+        read_f32()
+    }
+}
+
+impl Encode for f64 {
+    fn encode(&self) with Encoder {
+        write_f64(*self)
+    }
+}
+
+impl Decode for f64 {
+    fn decode() -> f64 with Decoder, Alloc {
+        read_f64()
+    }
+}
+
+impl Encode for char {
+    fn encode(&self) with Encoder {
+        write_char(*self)
+    }
+}
+
+impl Decode for char {
+    fn decode() -> char with Decoder, Alloc {
+        read_char()
+    }
+}
+
+// As a `String`: a `Str` is static, so it does not decode.
+impl Encode for Str {
+    fn encode(&self) with Encoder {
+        write_str((*self).as_bytes())
+    }
+}
+
+// A byte view; it borrows, so it does not decode: decode a `Buf<u8>`, the same bytes.
+impl Encode for &[u8] {
+    fn encode(&self) with Encoder {
+        write_bytes(*self)
+    }
+}
+
+impl Encode for String {
+    fn encode(&self) with Encoder {
+        write_str(self.as_bytes())
+    }
+}
+
+// The text read into a fresh string of its length: appended by the reader when it vouches for
+// it (`copy_text`: JSON's from the view its index checked, the binary format's checked there),
+// else copied and checked here.
+impl Decode for String {
+    fn decode() -> String with Decoder, Alloc {
+        let n = read_str();
+        let s = String::with_capacity(n);
+        if copy_text(n, &mut s) { return s };
+        let Ok(t) = String::from_utf8(string_bytes(n)) else { invalid("UTF-8") };
+        t
+    }
+}
+
+/// Bytes that encode as a byte string ([`Encoder::write_bytes`]), not as a sequence of `u8`
+/// as a `Buf<u8>` does: in the binary format the same bytes, read in one copy; in JSON an
+/// array of numbers, as serde_json writes them.
+pub struct ByteBuf {
+    pub bytes: Buf<u8>,
+}
+
+/// As the derive writes it: `ByteBuf { bytes: b"\x00ab" }`.
+impl Debug for ByteBuf = DeriveDebug;
+
+impl Encode for ByteBuf {
+    fn encode(&self) with Encoder {
+        write_bytes(self.bytes.as_bytes())
+    }
+}
+
+impl Decode for ByteBuf {
+    fn decode() -> ByteBuf with Decoder, Alloc {
+        ByteBuf { bytes: string_bytes(read_bytes()) }
+    }
+}
+
+/// Any one value, passed over: a field a decode reads only to discard, or a check that text is
+/// JSON (`from_json::<Ignored>(b)`) [from serde's `IgnoredAny`]. It encodes as `Unit`.
+pub struct Ignored: copy {}
+
+/// `Ignored`, as the derive writes a struct with no field.
+impl Debug for Ignored = DeriveDebug;
+
+impl Encode for Ignored {
+    fn encode(&self) with Encoder {
+        write_unit()
+    }
+}
+
+impl Decode for Ignored {
+    fn decode() -> Ignored with Decoder, Alloc {
+        skip();
+        Ignored {}
+    }
+}
+
+impl<T: Encode> Encode for Buf<T> {
+    fn encode(&self) with Encoder {
+        begin_seq(self.len());
+        for i in 0..self.len() {
+            element();
+            (&self[i]).encode()
+        };
+        end_seq()
+    }
+}
+
+impl<T: Decode + owned> Decode for Buf<T> {
+    fn decode() -> Buf<T> with Decoder, Alloc {
+        let v: Buf<T> = Buf::new();
+        match read_seq() {
+            Some(n) => for _k in 0..n {
+                read_element();
+                v.push(T::decode())
+            },
+            None => while next_element() { v.push(T::decode()) },
+        };
+        v
+    }
+}
+
+impl<T: Encode> Encode for Option<T> {
+    fn encode(&self) with Encoder {
+        match self {
+            Some(x) => {
+                write_some();
+                x.encode()
+            },
+            None => write_none(),
+        }
+    }
+}
+
+// A box is its contents to the data model, as serde's `Box<T>` is.
+impl<T: Encode> Encode for Box<T> {
+    fn encode(&self) with Encoder {
+        (**self).encode()
+    }
+}
+
+impl<T: Decode> Decode for Box<T> {
+    fn decode() -> Box<T> with Decoder, Alloc {
+        Box::new(T::decode())
+    }
+}
+
+impl<T: Decode> Decode for Option<T> {
+    fn decode() -> Option<T> with Decoder, Alloc {
+        if read_option() { Some(T::decode()) } else { None }
+    }
+}
+
+// An enum of two variants, as a derived one: `Ok` the 0th, `Err` the 1st.
+impl<T: Encode, E: Encode> Encode for Result<T, E> {
+    fn encode(&self) with Encoder {
+        match self {
+            Ok(x) => {
+                begin_variant("Result", "Ok", 0, 1);
+                element();
+                x.encode();
+                end_variant(1)
+            },
+            Err(e) => {
+                begin_variant("Result", "Err", 1, 1);
+                element();
+                e.encode();
+                end_variant(1)
+            },
+        }
+    }
+}
+
+impl<T: Decode, E: Decode> Decode for Result<T, E> {
+    fn decode() -> Result<T, E> with Decoder, Alloc {
+        read_variant("Result");
+        if is_variant("Ok", 0, 1) {
+            read_element();
+            let x = T::decode();
+            read_variant_end(1);
+            Ok(x)
+        } else if is_variant("Err", 1, 1) {
+            read_element();
+            let e = E::decode();
+            read_variant_end(1);
+            Err(e)
+        } else {
+            invalid("Result")
+        }
+    }
+}
+
+// Named derives. Each serves enums and structs: a struct is its one variant.
+
+// A type with exactly one variant, named as the type, is a struct to the data model.
+fn is_struct<T: reflect>() -> Bool {
+    let k = 0usize;
+    let named = false;
+    comptime for w in variants::<T>() {
+        k +%= 1;
+        named = w.name == type_name::<T>()
+    };
+    k == 1 && named
+}
+
+/// Derived encoding: a struct as `begin_struct`, each field after its `field(name)`, and
+/// `end_struct`; an enum as `begin_variant` with the variant's name and index, each payload
+/// field after an `element`, and `end_variant`. Every field type must be [`Encode`]. Install it
+/// in the type's module with `impl Encode for Point = DeriveEncode;`.
+impl DeriveEncode<T: reflect(Encode)> Encode for T {
+    fn encode(&self) with Encoder {
+        let st = is_struct::<T>();
+        comptime for v in variants::<T>() {
+            if let [v](a) = self {
+                let n = 0usize;
+                comptime for f in v.fields() { n = n +% 1 };
+                if st {
+                    begin_struct(type_name::<T>(), n)
+                } else {
+                    begin_variant(type_name::<T>(), v.name, v.index, n)
+                };
+                comptime for f in v.fields() {
+                    if st { field(f.name) } else { element() };
+                    a.[f].encode()
+                };
+                if st { end_struct() } else { end_variant(n) }
+            }
+        }
+    }
+}
+
+/// Derived decoding, the inverse of [`DeriveEncode`]: the variant the decoder names (an unknown
+/// one is [`Decoder::invalid`]), then each field's [`Decode`] in declaration order (a keyed
+/// format seeks each by name, so its input may hold them in any order); the fields decoded
+/// before one that fails are dropped. Install it with `impl Decode for Point = DeriveDecode;`.
+impl DeriveDecode<T: reflect(Decode)> Decode for T {
+    fn decode() -> T with Decoder, Alloc {
+        let st = is_struct::<T>();
+        let outer = if st {
+            read_struct(type_name::<T>())
+        } else {
+            read_variant(type_name::<T>());
+            0
+        };
+        comptime for v in variants::<T>() {
+            let n = 0usize;
+            comptime for f in v.fields() { n = n +% 1 };
+            if st || is_variant(v.name, v.index, n) {
+                let x = [v] { [f]: {
+                    if st {
+                        let _ = read_field(f.name);
+                    } else {
+                        read_element()
+                    };
+                    f::decode()
+                } };
+                if st { read_struct_end(outer) } else { read_variant_end(n) };
+                return x;
+            }
+        };
+        invalid(type_name::<T>())
+    }
+}
+
+/// How a struct field appears to a format that writes names, as [`Fields::field`] answers for
+/// it: serde's `rename`, `skip` and `default`. The binary format writes no names and never
+/// lacks a field, so only `skip` changes what it reads and writes.
+pub struct Field: copy {
+    /// The name written and read in the field's place.
+    pub name: Str,
+    /// The field is not encoded, and decodes as its zero value ([`ZeroReader`]).
+    pub skip: Bool,
+    /// The field decodes as its zero value when the input lacks it.
+    pub default: Bool,
+}
+
+/// Every field, as the derive writes a struct: `Field { name: "id", skip: false, … }`.
+impl Debug for Field = DeriveDebug;
+
+impl Field {
+    /// Written and read as `name`, always present.
+    pub fn named(name: Str) -> Field {
+        Field { name: name, skip: false, default: false }
+    }
+
+    /// Not encoded; decoded as its zero value.
+    pub fn skipped(name: Str) -> Field {
+        Field { name: name, skip: true, default: false }
+    }
+
+    /// Written and read as `name`; its zero value when the input lacks it.
+    pub fn defaulted(name: Str) -> Field {
+        Field { name: name, skip: false, default: true }
+    }
+}
+
+/// A struct's per-field choices, read by [`DeriveEncodeFields`] and [`DeriveDecodeFields`]:
+/// `field` answers for each field by its declared name. An answer made of constant tests folds
+/// away in a native build, leaving no name compared at run time.
+pub trait Fields {
+    /// The [`Field`] for the field declared `name`.
+    fn field(name: Str) -> Field;
+}
+
+/// The reader of a zero value: `0`, `false`, `None`, the empty string and sequence, and an
+/// enum's first variant; a struct is its fields' zero values. A skipped field decodes from it.
+/// Install it as `with ZeroReader::<T> { Some(T::decode()) }`; a type whose decode refuses the
+/// zero input ([`Decoder::invalid`]) gives `None`.
+pub handler ZeroReader<T> for Decoder -> Option<T> {
+    tail fn read_unit() {}
+    tail fn read_bool() {
+        false
+    }
+    tail fn read_u8() {
+        0
+    }
+    tail fn read_u16() {
+        0
+    }
+    tail fn read_u32() {
+        0
+    }
+    tail fn read_u64() {
+        0
+    }
+    tail fn read_i8() {
+        0
+    }
+    tail fn read_i16() {
+        0
+    }
+    tail fn read_i32() {
+        0
+    }
+    tail fn read_i64() {
+        0
+    }
+    tail fn read_f32() {
+        0.0f32
+    }
+    tail fn read_f64() {
+        0.0
+    }
+    tail fn read_char() {
+        '\x00'
+    }
+    tail fn read_str() {
+        0
+    }
+    tail fn read_bytes() {
+        0
+    }
+    tail fn copy_text(_len, _dst) {
+        false
+    }
+    tail fn copy_str(_len, _dst) {
+        false
+    }
+    tail fn read_into(_dst) {}
+    tail fn read_option() {
+        false
+    }
+    tail fn read_seq() {
+        Some(0)
+    }
+    tail fn next_element() {
+        false
+    }
+    tail fn read_element() {}
+    tail fn read_tuple(_len) {}
+    tail fn read_tuple_end() {}
+    tail fn read_struct(_name) {
+        0
+    }
+    tail fn read_field(_name) {
+        true
+    }
+    tail fn read_struct_end(_outer) {}
+    tail fn read_variant(_ty) {}
+    tail fn is_variant(_name, index, _len) {
+        index == 0
+    }
+    tail fn read_variant_end(_len) {}
+    tail fn read_map() {
+        Some(0)
+    }
+    tail fn next_key() {
+        false
+    }
+    tail fn read_key() {}
+    tail fn read_value() {}
+    tail fn read_map_end() {}
+    tail fn mark() {
+        Mark { at: 0, tok: 0, depth: 0, first: false, state: 0, start: 0 }
+    }
+    tail fn reset(_m) {}
+    tail fn skip() {}
+    tail fn peek_kind() {
+        Kind::Null
+    }
+    fn invalid(_what) {
+        None
+    }
+}
+
+/// [`DeriveEncode`] of a struct with its [`Fields`] consulted: each field is written under its
+/// [`Field::name`], and a skipped one is left out. Install it with
+/// `impl Encode for User = DeriveEncodeFields;` beside an `impl Fields for User`.
+impl DeriveEncodeFields<T: reflect struct(Encode) + Fields> Encode for T {
+    fn encode(&self) with Encoder {
+        let n = 0usize;
+        comptime for f in fields::<T>() { if !T::field(f.name).skip { n = n +% 1 } };
+        Encoder.begin_struct(type_name::<T>(), n);
+        comptime for f in fields::<T>() {
+            let d = T::field(f.name);
+            if !d.skip {
+                Encoder.field(d.name);
+                self.[f].encode()
+            }
+        };
+        Encoder.end_struct()
+    }
+}
+
+/// [`DeriveDecode`] of a struct with its [`Fields`] consulted, the inverse of
+/// [`DeriveEncodeFields`]: each field read under its [`Field::name`]; a skipped one, and a
+/// defaulted one the input lacks, decoded from [`ZeroReader`]. Install it with
+/// `impl Decode for User = DeriveDecodeFields;`.
+impl DeriveDecodeFields<T: reflect struct(Decode) + Fields> Decode for T {
+    fn decode() -> T with Decoder, Alloc {
+        let outer = Decoder.read_struct(type_name::<T>());
+        let t = T { [f]: {
+            let d = T::field(f.name);
+            // A field the input lacks parks the reader as missing; `reset` undoes that.
+            let m = Decoder.mark();
+            if !d.skip && (Decoder.read_field(d.name) || !d.default) {
+                f::decode()
+            } else {
+                if !d.skip { Decoder.reset(m) };
+                match with ZeroReader::<f> { Some(f::decode()) } {
+                    Some(x) => x,
+                    None => Decoder.invalid(type_name::<f>()),
+                }
+            }
+        } };
+        Decoder.read_struct_end(outer);
+        t
+    }
+}
+
+impl<A: Encode, B: Encode> Encode for Tuple2<A, B> {
+    fn encode(&self) with Encoder {
+        begin_tuple(2);
+        element();
+        self._0.encode();
+        element();
+        self._1.encode();
+        end_tuple()
+    }
+}
+
+impl<A: Encode, B: Encode, C: Encode> Encode for Tuple3<A, B, C> {
+    fn encode(&self) with Encoder {
+        begin_tuple(3);
+        element();
+        self._0.encode();
+        element();
+        self._1.encode();
+        element();
+        self._2.encode();
+        end_tuple()
+    }
+}
+
+impl<A: Encode, B: Encode, C: Encode, D: Encode> Encode for Tuple4<A, B, C, D> {
+    fn encode(&self) with Encoder {
+        begin_tuple(4);
+        element();
+        self._0.encode();
+        element();
+        self._1.encode();
+        element();
+        self._2.encode();
+        element();
+        self._3.encode();
+        end_tuple()
+    }
+}
+
+impl<A: Encode, B: Encode, C: Encode, D: Encode, E: Encode> Encode for Tuple5<A, B, C, D, E> {
+    fn encode(&self) with Encoder {
+        begin_tuple(5);
+        element();
+        self._0.encode();
+        element();
+        self._1.encode();
+        element();
+        self._2.encode();
+        element();
+        self._3.encode();
+        element();
+        self._4.encode();
+        end_tuple()
+    }
+}
+
+impl<A: Encode, B: Encode, C: Encode, D: Encode, E: Encode, F: Encode> Encode for Tuple6<A, B, C, D, E, F> {
+    fn encode(&self) with Encoder {
+        begin_tuple(6);
+        element();
+        self._0.encode();
+        element();
+        self._1.encode();
+        element();
+        self._2.encode();
+        element();
+        self._3.encode();
+        element();
+        self._4.encode();
+        element();
+        self._5.encode();
+        end_tuple()
+    }
+}
+
+// A reflected literal, as `DeriveDecode` builds: written out with `let`s, an abort at the second
+// component ran a guard the check's run-order graph does not hold (decision 4927).
+/// The tuples' decoding: `read_tuple`, each component after a `read_element`, `read_tuple_end`;
+/// the components decoded before one that fails are dropped.
+impl TupleDecode<T: reflect struct(Decode)> Decode for T {
+    fn decode() -> T with Decoder, Alloc {
+        let n = 0usize;
+        comptime for f in fields::<T>() { n = n +% 1 };
+        read_tuple(n);
+        let t = T { [f]: {
+            read_element();
+            f::decode()
+        } };
+        read_tuple_end();
+        t
+    }
+}
+
+impl<A: Decode, B: Decode> Decode for Tuple2<A, B> = TupleDecode;
+impl<A: Decode, B: Decode, C: Decode> Decode for Tuple3<A, B, C> = TupleDecode;
+impl<A: Decode, B: Decode, C: Decode, D: Decode> Decode for Tuple4<A, B, C, D> = TupleDecode;
+impl<A: Decode, B: Decode, C: Decode, D: Decode, E: Decode> Decode for Tuple5<A, B, C, D, E> = TupleDecode;
+impl<A: Decode, B: Decode, C: Decode, D: Decode, E: Decode, F: Decode> Decode for Tuple6<A, B, C, D, E, F> = TupleDecode;

@@ -1,0 +1,31 @@
+// A CPU-bound fan-out under `std::task::Pool` (decision 1440): `TASKS` tasks, each running an
+// LCG over `WORK` steps (a chain LLVM cannot close into a formula) and adding its last state to
+// one atomic total. `run.sh` sets `WORKERS` and compares with `evented.weir`, the same tasks
+// under `std::net::Evented`.
+use std::task::Pool;
+
+const TASKS: Int = 4096;
+const WORK: Int = 40000;
+const WORKERS: usize = 4;
+
+fn chain(lo: Int, hi: Int) -> Int {
+    let t = lo;
+    let i = lo;
+    while i < hi {
+        t = t *% 6364136223846793005 +% i;
+        i +%= 1
+    };
+    t
+}
+
+fn main() -> Int with Alloc, Reactor, Sys, Threads {
+    let total = atomic(0);
+    with Pool(slots(), WORKERS, atomic(false)) {
+        for j in 0..TASKS {
+            spawn(|| {
+                total.fetch_add(chain(j *% WORK, j *% WORK +% WORK), SeqCst);
+            })
+        }
+    };
+    total.load(SeqCst)
+}

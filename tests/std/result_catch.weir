@@ -1,0 +1,43 @@
+// `catch` turns a `Throw<E>` body back into a `Result`: `Ok` when it returns, `Err` with what
+// it threw, from any depth; and around `Fs` code, whose row declares its `Throw`
+// `portable`, under `MemFs`.
+use std::fs::{Fs};
+use std::error::{ErrorKind};
+use std::memfs::{MemFs, MemTree, root};
+use std::result::{catch};
+
+fn half(n: Int) -> Int with Throw<Str> {
+    if n % 2 != 0 { throw("odd") };
+    n / 2
+}
+
+fn quarter(n: Int) -> Int with Throw<Str> {
+    half(half(n))
+}
+
+// Writes one byte to `f` beneath the tree's root and syncs it: how many bytes it wrote.
+fn write_one() -> usize with MemTree, Fs, Throw<ErrorKind> portable {
+    let d = root()?;
+    let f = d.open_or_create(b"f")?;
+    let b = [7u8; 1];
+    let n = f.write_at(&b, 0)?;
+    f.sync()?;
+    f.close()?;
+    n
+}
+
+fn main() -> Int with Alloc, Loopback {
+    let a = catch(|| quarter(8)).unwrap_or(0 - 1);
+    let b = catch(|| quarter(6)).unwrap_or(0 - 1);
+    let c = 0;
+    with MemFs(slots()) {
+        match catch(|| write_one()) {
+            Ok(n) => c = if n == 1 { 1 } else { 2 },
+            Err(e) => c = e.errno().unwrap_or(0),
+        }
+    };
+    a *% 100 +% b *% 10 +% c
+}
+
+//> outcome: value 191
+//> trace:

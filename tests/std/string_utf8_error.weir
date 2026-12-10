@@ -1,0 +1,68 @@
+// `Utf8Error` as Rust's `std::str::Utf8Error` (decision 10700): `valid_up_to`, `error_len`
+// (`None` when the bytes end inside a sequence), `Display` in Rust's words and `Debug`. Each
+// expected value was printed by Rust 1.101.0-nightly-2026-11-02's `std::str::from_utf8` on the
+// same bytes (the round's probe /var/tmp/r10620/Text/rp/p.rs): truncated two-, three- and
+// four-byte sequences, bad second bytes (overlong `E0 80`, surrogate `ED A0`, past U+10FFFF
+// `F4 90`), bytes no sequence starts with, and an error after a valid prefix. The three ways to
+// one (`from_utf8_bytes`, `from_utf8`, `Utf8View::new`) agree.
+use std::buf::{Buf};
+use std::debug::{debug_string};
+use std::string::{String, Utf8View};
+use std::test::{assert_eq, assert_err, assert_ok};
+
+// `b` is refused by each of the three, with `up`, `len` and the `Display` text `shown`.
+fn fails(b: &[u8], up: usize, len: Option<usize>, shown: Str) with Panic, Alloc {
+    let e = assert_err(String::from_utf8_bytes(b));
+    assert_eq(e.valid_up_to(), up);
+    assert_eq(e.error_len(), len);
+    let t = f"{e}";
+    assert_eq(t.as_bytes(), shown.as_bytes());
+    let v: Buf<u8> = Buf::new();
+    v.extend_from_bytes(b);
+    let e2 = assert_err(String::from_utf8(v));
+    assert_eq(e2.valid_up_to(), up);
+    assert_eq(e2.error_len(), len);
+    let e3 = assert_err(Utf8View::new(b));
+    assert_eq(e3.valid_up_to(), up);
+    assert_eq(e3.error_len(), len);
+}
+
+fn main() -> Int with Panic, Alloc {
+    let _ = assert_ok(String::from_utf8_bytes(b"\xf0\x9f\x98\x80"));
+    let e = assert_err(String::from_utf8_bytes(b"\xff"));
+    let shown: String = debug_string(&e);
+    assert_eq(shown.as_bytes(), b"Utf8Error { valid_up_to: 0, error_len: Some(1) }");
+    let e = assert_err(String::from_utf8_bytes(b"a\xc3"));
+    let shown: String = debug_string(&e);
+    assert_eq(shown.as_bytes(), b"Utf8Error { valid_up_to: 1, error_len: None }");
+    0
+}
+
+#[test]
+fn incomplete() with Panic, Alloc {
+    fails(b"\xc3", 0, None, "incomplete utf-8 byte sequence from index 0");
+    fails(b"a\xc3", 1, None, "incomplete utf-8 byte sequence from index 1");
+    fails(b"\xe2\x82", 0, None, "incomplete utf-8 byte sequence from index 0");
+    fails(b"\xf0\x9f\x98", 0, None, "incomplete utf-8 byte sequence from index 0");
+    fails(b"ab\xe0\xa0", 2, None, "incomplete utf-8 byte sequence from index 2");
+    fails(b"\xf1\x80\x80", 0, None, "incomplete utf-8 byte sequence from index 0");
+}
+
+#[test]
+fn invalid_sequences() with Panic, Alloc {
+    fails(b"\xff", 0, Some(1), "invalid utf-8 sequence of 1 bytes from index 0");
+    fails(b"a\xffb", 1, Some(1), "invalid utf-8 sequence of 1 bytes from index 1");
+    fails(b"\xe2\x82x", 0, Some(2), "invalid utf-8 sequence of 2 bytes from index 0");
+    fails(b"\xf0\x9fx", 0, Some(2), "invalid utf-8 sequence of 2 bytes from index 0");
+    fails(b"\xed\xa0\x80", 0, Some(1), "invalid utf-8 sequence of 1 bytes from index 0");
+    fails(b"\xc0\x80", 0, Some(1), "invalid utf-8 sequence of 1 bytes from index 0");
+    fails(b"\xf4\x90\x80\x80", 0, Some(1), "invalid utf-8 sequence of 1 bytes from index 0");
+    fails(b"\xf5", 0, Some(1), "invalid utf-8 sequence of 1 bytes from index 0");
+    fails(b"\x80\x80", 0, Some(1), "invalid utf-8 sequence of 1 bytes from index 0");
+    fails(b"ab\xe0\x80", 2, Some(1), "invalid utf-8 sequence of 1 bytes from index 2");
+    fails(b"\xe0\xa0\x80\xff", 3, Some(1), "invalid utf-8 sequence of 1 bytes from index 3");
+    fails(b"\xf1\x80\x80z", 0, Some(3), "invalid utf-8 sequence of 3 bytes from index 0");
+}
+
+//> outcome: value 0
+//> trace:

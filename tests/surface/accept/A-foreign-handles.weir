@@ -1,0 +1,93 @@
+// surface A-foreign-handles
+struct Pos: forget {
+    n: i64,
+}
+
+enum File: linear {
+    Lib(Ptr<u8> in foreign),
+    Sim(Box<Pos> in heap),
+}
+
+effect Stdio {
+    fn tmp() -> Option<File>;
+    fn puts(f: &mut File, s: Str) -> i32;
+    fn tell(f: &File) -> i64;
+    fn close(f: File) -> i32;
+}
+
+extern "C" fn c_tmpfile() -> Option<Ptr<u8> in foreign> with {block} link "tmpfile";
+
+extern "C" fn c_fputs(s: Str, f: Ptr<u8> in foreign) -> i32 with {block} link "fputs";
+
+extern "C" fn c_ftell(f: Ptr<u8> in foreign) -> i64 with {block} link "ftell";
+
+extern "C" fn c_fclose(f: Ptr<u8> in foreign) -> i32 with {block} link "fclose";
+
+handler StdioLib: link for Stdio with Alloc in heap {
+    fn tmp() {
+        match c_tmpfile() {
+            Some(p) => Some(Lib(p)),
+            None => None,
+        }
+    }
+    fn puts(f: &mut File, s: Str) {
+        match f {
+            Lib(p) => c_fputs(s, *p),
+            Sim(_) => -1i32,
+        }
+    }
+    fn tell(f: &File) {
+        match f {
+            Lib(p) => c_ftell(*p),
+            Sim(_) => -1i64,
+        }
+    }
+    fn close(f: File) {
+        match f {
+            Lib(p) => c_fclose(p),
+            Sim(_) => -1i32,
+        }
+    }
+}
+
+handler StdioSim: model for Stdio with Alloc in heap {
+    fn tmp() {
+        Some(Sim(new Pos { n: 0i64 }))
+    }
+    fn puts(f: &mut File, s: Str) {
+        match f {
+            Lib(_) => -1i32,
+            Sim(b) => {
+                b.n +%= s.len().wrap::<i64>();
+                1i32
+            },
+        }
+    }
+    fn tell(f: &File) {
+        match f {
+            Lib(_) => -1i64,
+            Sim(b) => b.n,
+        }
+    }
+    fn close(f: File) {
+        match f {
+            Lib(_) => -1i32,
+            Sim(_) => 0i32,
+        }
+    }
+}
+
+fn main() -> Int with Stdio {
+    match tmp() {
+        Some(f) => {
+            let w = puts(&mut f, "hello, ");
+            let v = puts(&mut f, "world");
+            let at = tell(&f);
+            let shut = close(f);
+            Int::from(at) *% 100 +% Int::from(shut)
+        },
+        None => 0,
+    }
+}
+//~ WARNING S-UnusedVar @83
+//~ WARNING S-UnusedVar @84

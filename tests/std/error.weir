@@ -1,0 +1,280 @@
+// `std::error::Error`, Rust's `io::Error` (decisions 10741-10744). Every expected line is what
+// rustc 1.99.1's `std::io::Error` printed on glibc 2.44 for the same error
+// (spikes/r10620-io/README.md): `Display` of `from_raw_os_error(n)` for every errno 0..=140
+// (glibc's `strerror` text and `(os error n)`, `Unknown error n` past its table), `Debug` as
+// `Os { … }`, `Kind(…)` and `Custom { … }`, and the texts of the four kinds with no errno.
+// `Debug`'s `kind:` field names std's kind where Rust's would name another (Rust files `EPERM`
+// under `PermissionDenied`, std under `NotPermitted`): the errnos below are ones both name alike.
+// Then `?` makes an `Error` of an `Err(kind)`, the accessors answer Rust's, an `Error<Str>` is
+// `copy` (so `expect` takes it), and a `String` message lives in the region it was built in.
+use std::debug::{Debug, DeriveDebug};
+use std::error::{Error, ErrorKind};
+use std::string::{Display, Fmt, String, println, put_str};
+use std::test::{assert, assert_eq};
+
+// An error type of the program's own, carried as Rust's `Custom` carries a `Box<dyn Error>`.
+struct BadHeader: copy {
+    line: usize,
+}
+
+impl Display for BadHeader {
+    fn fmt(&self) with Fmt {
+        put_str("bad header at line ");
+        self.line.fmt()
+    }
+}
+
+impl Debug for BadHeader = DeriveDebug;
+
+// A device's answer passed up by `?`, beside the function's own error.
+fn header(r: Result<usize, ErrorKind>) -> Result<usize, Error<Str>> {
+    let n = r?;
+    if n == 0 { return Err(Error::new(ErrorKind::InvalidData, "empty header")) };
+    Ok(n)
+}
+
+// The same with a message built at run time, in the caller's region.
+fn sized<r>(res: Result<usize, ErrorKind>) -> Result<usize, Error<String in r>> with Alloc in r {
+    let n = res?;
+    if n > 9 {
+        let m: String in r = String::new();
+        m.push_fmt(&f"{n} is too long");
+        return Err(Error::new(ErrorKind::InvalidData, m))
+    };
+    Ok(n)
+}
+
+fn show<M: Display + Debug>(e: &Error<M>) with Stdout {
+    println(&f"{e} / {e:?}")
+}
+
+fn main() -> usize with Alloc, Panic, Stdout {
+    let n = 0;
+    while n <= 140 {
+        let e: Error<Str> = Error::from_raw_os_error(n);
+        assert_eq(e.raw_os_error(), Some(n));
+        assert_eq(e.kind(), ErrorKind::from_errno(n));
+        println(&e);
+        n += 1
+    };
+    let codes: [Int; 7] = [2, 4, 32, 117, 200, 0, -1];
+    for c in &codes {
+        let e: Error<Str> = Error::from_raw_os_error(*c);
+        println(&f"{e:?}")
+    }
+    let kinds: [ErrorKind; 4] = [
+        ErrorKind::UnexpectedEof,
+        ErrorKind::WriteZero,
+        ErrorKind::InvalidData,
+        ErrorKind::Other,
+    ];
+    for k in &kinds {
+        let e: Error<Str> = Error::Kind(*k);
+        assert_eq(e.raw_os_error(), None);
+        show(&e)
+    }
+    let boom: Error<Str> = Error::other("boom \"q\"\n");
+    println(&f"{boom:?}");
+    show(&Error::other("bad config"));
+    show(&Error::new(ErrorKind::InvalidData, BadHeader { line: 3 }));
+    assert_eq(boom.kind(), ErrorKind::Other);
+    assert_eq(boom.raw_os_error(), None);
+    assert_eq(boom.get_ref().copied(), Some("boom \"q\"\n"));
+    assert_eq(boom.into_inner(), Some("boom \"q\"\n"));
+    let pipe: Error<Str> = Error::from_raw_os_error(32);
+    assert(pipe.get_ref().is_none(), "an errno carries no value");
+    assert_eq(pipe.into_inner(), None);
+    let custom = Error::new(ErrorKind::TimedOut, BadHeader { line: 1 });
+    if let Some(b) = custom.get_mut() { b.line = 7 };
+    println(&custom);
+
+    // `?` converts, and an `Error<Str>` is `copy`, so `expect` and `unwrap_err` take it.
+    let up = header(Err(ErrorKind::BrokenPipe)).unwrap_err();
+    assert_eq(up.kind(), ErrorKind::BrokenPipe);
+    assert_eq(up.raw_os_error(), Some(32));
+    show(&up);
+    let eof = header(Err(ErrorKind::UnexpectedEof)).unwrap_err();
+    assert_eq(eof.raw_os_error(), None);
+    show(&eof);
+    show(&header(Ok(0)).unwrap_err());
+    let ok = header(Ok(5)).expect("a header of 5");
+    assert_eq(ok, 5);
+
+    // A message built in an arena, read before the arena ends.
+    let ar = arena();
+    let len = with ar {
+        let Err(e) = sized(Ok(12)) else { Panic.panic("12 is too long") };
+        assert_eq(e.kind(), ErrorKind::InvalidData);
+        show(&e);
+        let Err(d) = sized(Err(ErrorKind::NotFound)) else { Panic.panic("not found") };
+        show(&d);
+        let m = e.into_inner().expect("a custom error");
+        m.byte_len()
+    };
+    assert(sized(Ok(3)).is_ok(), "3 fits");
+    ok +% len
+}
+
+//> Success (os error 0)
+//> Operation not permitted (os error 1)
+//> No such file or directory (os error 2)
+//> No such process (os error 3)
+//> Interrupted system call (os error 4)
+//> Input/output error (os error 5)
+//> No such device or address (os error 6)
+//> Argument list too long (os error 7)
+//> Exec format error (os error 8)
+//> Bad file descriptor (os error 9)
+//> No child processes (os error 10)
+//> Resource temporarily unavailable (os error 11)
+//> Cannot allocate memory (os error 12)
+//> Permission denied (os error 13)
+//> Bad address (os error 14)
+//> Block device required (os error 15)
+//> Device or resource busy (os error 16)
+//> File exists (os error 17)
+//> Invalid cross-device link (os error 18)
+//> No such device (os error 19)
+//> Not a directory (os error 20)
+//> Is a directory (os error 21)
+//> Invalid argument (os error 22)
+//> Too many open files in system (os error 23)
+//> Too many open files (os error 24)
+//> Inappropriate ioctl for device (os error 25)
+//> Text file busy (os error 26)
+//> File too large (os error 27)
+//> No space left on device (os error 28)
+//> Illegal seek (os error 29)
+//> Read-only file system (os error 30)
+//> Too many links (os error 31)
+//> Broken pipe (os error 32)
+//> Numerical argument out of domain (os error 33)
+//> Numerical result out of range (os error 34)
+//> Resource deadlock avoided (os error 35)
+//> File name too long (os error 36)
+//> No locks available (os error 37)
+//> Function not implemented (os error 38)
+//> Directory not empty (os error 39)
+//> Too many levels of symbolic links (os error 40)
+//> Unknown error 41 (os error 41)
+//> No message of desired type (os error 42)
+//> Identifier removed (os error 43)
+//> Channel number out of range (os error 44)
+//> Level 2 not synchronized (os error 45)
+//> Level 3 halted (os error 46)
+//> Level 3 reset (os error 47)
+//> Link number out of range (os error 48)
+//> Protocol driver not attached (os error 49)
+//> No CSI structure available (os error 50)
+//> Level 2 halted (os error 51)
+//> Invalid exchange (os error 52)
+//> Invalid request descriptor (os error 53)
+//> Exchange full (os error 54)
+//> No anode (os error 55)
+//> Invalid request code (os error 56)
+//> Invalid slot (os error 57)
+//> Unknown error 58 (os error 58)
+//> Bad font file format (os error 59)
+//> Device not a stream (os error 60)
+//> No data available (os error 61)
+//> Timer expired (os error 62)
+//> Out of streams resources (os error 63)
+//> Machine is not on the network (os error 64)
+//> Package not installed (os error 65)
+//> Object is remote (os error 66)
+//> Link has been severed (os error 67)
+//> Advertise error (os error 68)
+//> Srmount error (os error 69)
+//> Communication error on send (os error 70)
+//> Protocol error (os error 71)
+//> Multihop attempted (os error 72)
+//> RFS specific error (os error 73)
+//> Bad message (os error 74)
+//> Value too large for defined data type (os error 75)
+//> Name not unique on network (os error 76)
+//> File descriptor in bad state (os error 77)
+//> Remote address changed (os error 78)
+//> Can not access a needed shared library (os error 79)
+//> Accessing a corrupted shared library (os error 80)
+//> .lib section in a.out corrupted (os error 81)
+//> Attempting to link in too many shared libraries (os error 82)
+//> Cannot exec a shared library directly (os error 83)
+//> Invalid or incomplete multibyte or wide character (os error 84)
+//> Interrupted system call should be restarted (os error 85)
+//> Streams pipe error (os error 86)
+//> Too many users (os error 87)
+//> Socket operation on non-socket (os error 88)
+//> Destination address required (os error 89)
+//> Message too long (os error 90)
+//> Protocol wrong type for socket (os error 91)
+//> Protocol not available (os error 92)
+//> Protocol not supported (os error 93)
+//> Socket type not supported (os error 94)
+//> Operation not supported (os error 95)
+//> Protocol family not supported (os error 96)
+//> Address family not supported by protocol (os error 97)
+//> Address already in use (os error 98)
+//> Cannot assign requested address (os error 99)
+//> Network is down (os error 100)
+//> Network is unreachable (os error 101)
+//> Network dropped connection on reset (os error 102)
+//> Software caused connection abort (os error 103)
+//> Connection reset by peer (os error 104)
+//> No buffer space available (os error 105)
+//> Transport endpoint is already connected (os error 106)
+//> Transport endpoint is not connected (os error 107)
+//> Cannot send after transport endpoint shutdown (os error 108)
+//> Too many references: cannot splice (os error 109)
+//> Connection timed out (os error 110)
+//> Connection refused (os error 111)
+//> Host is down (os error 112)
+//> No route to host (os error 113)
+//> Operation already in progress (os error 114)
+//> Operation now in progress (os error 115)
+//> Stale file handle (os error 116)
+//> Structure needs cleaning (os error 117)
+//> Not a XENIX named type file (os error 118)
+//> No XENIX semaphores available (os error 119)
+//> Is a named type file (os error 120)
+//> Remote I/O error (os error 121)
+//> Disk quota exceeded (os error 122)
+//> No medium found (os error 123)
+//> Wrong medium type (os error 124)
+//> Operation canceled (os error 125)
+//> Required key not available (os error 126)
+//> Key has expired (os error 127)
+//> Key has been revoked (os error 128)
+//> Key was rejected by service (os error 129)
+//> Owner died (os error 130)
+//> State not recoverable (os error 131)
+//> Operation not possible due to RF-kill (os error 132)
+//> Memory page has hardware error (os error 133)
+//> Unknown error 134 (os error 134)
+//> Unknown error 135 (os error 135)
+//> Unknown error 136 (os error 136)
+//> Unknown error 137 (os error 137)
+//> Unknown error 138 (os error 138)
+//> Unknown error 139 (os error 139)
+//> Unknown error 140 (os error 140)
+//> Os { code: 2, kind: NotFound, message: "No such file or directory" }
+//> Os { code: 4, kind: Interrupted, message: "Interrupted system call" }
+//> Os { code: 32, kind: BrokenPipe, message: "Broken pipe" }
+//> Os { code: 117, kind: Uncategorized, message: "Structure needs cleaning" }
+//> Os { code: 200, kind: Uncategorized, message: "Unknown error 200" }
+//> Os { code: 0, kind: Uncategorized, message: "Success" }
+//> Os { code: -1, kind: Uncategorized, message: "Unknown error -1" }
+//> unexpected end of file / Kind(UnexpectedEof)
+//> write zero / Kind(WriteZero)
+//> invalid data / Kind(InvalidData)
+//> other error / Kind(Other)
+//> Custom { kind: Other, error: "boom \"q\"\n" }
+//> bad config / Custom { kind: Other, error: "bad config" }
+//> bad header at line 3 / Custom { kind: InvalidData, error: BadHeader { line: 3 } }
+//> bad header at line 7
+//> Broken pipe (os error 32) / Os { code: 32, kind: BrokenPipe, message: "Broken pipe" }
+//> unexpected end of file / Kind(UnexpectedEof)
+//> empty header / Custom { kind: InvalidData, error: "empty header" }
+//> 12 is too long / Custom { kind: InvalidData, error: "12 is too long" }
+//> No such file or directory (os error 2) / Os { code: 2, kind: NotFound, message: "No such file or directory" }
+//> outcome: value 19
+//> trace:

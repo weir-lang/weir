@@ -1,0 +1,42 @@
+// `std::retire::Reclaimer` handed between threads: a `Reclaimer<T>` is portable when `T` is. On
+// `std::task::Pool`'s two workers, two tasks each retire two nodes into a reclaimer of their own
+// and race to publish it in a `OnceCell`: the loser destroys its reclaimer, and with it its
+// nodes, in its own task; the winner's waits in the cell until the body, after the pool, destroys
+// the cell, so those nodes' destructors run on the body's thread, on every schedule.
+use std::retire::{Reclaimer};
+use std::cell::{OnceCell};
+use std::task::{Pool};
+
+struct Node: destruct {
+    key: Int,
+} drop {
+    event("node")
+}
+
+fn fill(cell: &OnceCell<Reclaimer<Node>>, k: Int) with Alloc, Free {
+    let rc: Reclaimer<Node> = Reclaimer::new(2);
+    if let Some(back) = rc.retire(Node { key: k }) { destroy back };
+    if let Some(back) = rc.retire(Node { key: k +% 1 }) { destroy back };
+    if let Err(lost) = cell.try_set(rc) {
+        event("lost");
+        destroy lost
+    }
+}
+
+fn main() -> Int with Alloc, Free, Reactor, Sys, Threads {
+    let cell: OnceCell<Reclaimer<Node>> = OnceCell::new();
+    with Pool(slots(), 2, atomic(false)) {
+        spawn(|| fill(&cell, 1));
+        spawn(|| fill(&cell, 3))
+    };
+    let held = match cell.get() {
+        Some(rc) => rc.len(),
+        None => 0,
+    };
+    event("published");
+    destroy cell;
+    held.wrap::<Int>()
+}
+
+//> outcome: value 2
+//> trace: lost, node, node, published, node, node

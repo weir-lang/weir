@@ -1,0 +1,164 @@
+// surface-only A-slice-pattern-forms ✅ slice and array patterns the mutation pass named: an array `[x, .., y]` of exactly two, a rest with a suffix in an exact-length class, a whole binder in a guarded arm before an arm indexing `w` (its facts kept), a field binder of a `copy` element beside a variant binder of another, a non-`copy` struct field bound by value under a slice's classes, in every class or in the long one alone, a tuple column beside a slice, a variant binder below a nested slice's exact-length case or its default rows alone, and a byte view's elements over `u8`'s whole range (round r12553)
+//~ OUTCOME value 51517124186111145
+use std::buf::{Buf};
+
+struct S {
+    b: Buf<u8>,
+    w: &[u32],
+}
+
+fn two(a: [u32; 2]) -> u32 {
+    match a {
+        [x, .., y] => x *% 10 +% y,
+    }
+}
+
+fn exact_rest(w: &[u32]) -> usize {
+    match w {
+        [_, _, _, _] => 0,
+        [_, r @ .., _] => r.len(),
+        _ => 9,
+    }
+}
+
+fn whole(w: &mut [u32]) -> u32 {
+    match w {
+        s @ [_, ..] if s.len() > 5 => 0,
+        [_, ..] => {
+            w[w.len() - 1] = 8;
+            1
+        },
+        [] => 2,
+    }
+}
+
+fn mixed(w: &mut [(u32, Option<u32>)]) -> u32 {
+    match w {
+        [_, (_, Some(x)), ..] if *x > 100 => {
+            *x = 0;
+            5
+        },
+        [(a, _), r @ ..] if r.len() > 0 => {
+            *a = 6;
+            1
+        },
+        _ => 0,
+    }
+}
+
+fn moved(s: S) -> usize with Alloc {
+    match s {
+        S { b, w: [_, _, ..] } => {
+            let n = b.len();
+            destroy b;
+            n
+        },
+        S { b, w: _ } => {
+            destroy b;
+            7
+        },
+    }
+}
+
+fn sibling(w: &[u32]) -> u32 {
+    match (w, (1u32, Some(5u32))) {
+        ([a, ..], (_, Some(k))) => *a +% k,
+        _ => 0,
+    }
+}
+
+fn nested(w: &mut [(&[u32], Option<u32>)]) -> u32 {
+    match w {
+        [([1], _), ..] => 0,
+        [(_, Some(x)), ..] => {
+            *x = 5;
+            1
+        },
+        _ => 2,
+    }
+}
+
+fn nested_default(w: &mut [(&[u32], Option<u32>)]) -> u32 {
+    match w {
+        [([_], _), ..] => 0,
+        [(_, Some(x)), ..] => {
+            *x = 5;
+            1
+        },
+        _ => 2,
+    }
+}
+
+fn nested_case(w: &mut [(&[u32], Option<u32>)]) -> u32 {
+    match w {
+        [([_], Some(x)), ..] => {
+            *x = 5;
+            1
+        },
+        _ => 2,
+    }
+}
+
+fn bytes_all(b: &[u8]) -> u32 {
+    match b {
+        [0..=255, ..] => 1,
+        [] => 0,
+    }
+}
+
+fn moved_long(s: S) -> usize with Alloc {
+    match s {
+        S { b, w: [_, _, ..] } => {
+            let n = b.len();
+            destroy b;
+            n
+        },
+        other => {
+            let S { b, w: _ } = other;
+            destroy b;
+            7
+        },
+    }
+}
+
+fn main() -> u64 with Alloc {
+    let x: [u32; 3] = [1, 2, 3];
+    let m: [(u32, Option<u32>); 2] = [(1, None), (2, Some(3))];
+    let r = two([4, 5]) +% mixed(&mut m) *% 100 +% whole(&mut x) *% 1000;
+    let b: Buf<u8> = Buf::new();
+    b.push(1);
+    let k = moved(S { b: b, w: &x });
+    let d = r.wrap::<usize>() +% exact_rest(&x) *% 10000 +% k *% 100000;
+    let d = d +% m[0].0.wrap::<usize>() *% 1000000 +% x[2].wrap::<usize>() *% 10000000;
+    let one: [u32; 2] = [2, 3];
+    let w: [(&[u32], Option<u32>); 1] = [(&one, Some(1))];
+    let n = nested(&mut w);
+    let v = match w[0].1 {
+        Some(v) => v,
+        None => 9,
+    };
+    let s: [u8; 2] = [7, 8];
+    let e = n +% v *% 10 +% bytes_all(&s) *% 100;
+    let y: [u32; 1] = [4];
+    let b3: Buf<u8> = Buf::new();
+    b3.push(1);
+    let k3 = moved_long(S { b: b3, w: &x });
+    let k4 = moved_long(S { b: Buf::new(), w: &y });
+    let f = k3.wrap::<u64>() +% k4.wrap::<u64>() *% 10;
+    let t = d.wrap::<u64>() +% u64::from(e) *% 100000000;
+    let w2: [(&[u32], Option<u32>); 1] = [(&one, Some(1))];
+    let n2 = nested_default(&mut w2);
+    let v2 = match w2[0].1 {
+        Some(v) => v,
+        None => 9,
+    };
+    let one1: [u32; 1] = [2];
+    let w3: [(&[u32], Option<u32>); 1] = [(&one1, Some(1))];
+    let n3 = nested_case(&mut w3);
+    let v3 = match w3[0].1 {
+        Some(v) => v,
+        None => 9,
+    };
+    let g = u64::from(n2 +% v2 *% 10 +% n3 *% 100 +% v3 *% 1000);
+    t +% u64::from(sibling(&y)) *% 1000000000 +% f *% 100000000000 +% g *% 10000000000000
+}

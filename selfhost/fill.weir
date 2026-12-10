@@ -1,0 +1,884 @@
+// What `weir elaborate` prints beyond the text: the homes `fill_homes` (src/syntax/fill.rs) writes
+// into a parsed program's types (docs/syntax.md "Types": an omitted home is filled after parsing).
+// A port of `Homes` (`new`, `fill`, `fill_caps`), `brand_owners`, the walk `walk_items` makes
+// with `HomeSites`, and of `derive_canon_bounds` the `shared` receivers it writes, the one part
+// of it the printer reads.
+use std::buf::{Buf};
+use std::string::{String};
+use ast::{Program, Item, ItEffect, ItLimit, ItStruct, ItEnum, ItFn, ItExtern, ItHandler, ItConst};
+use ast::{ItCanon, Ty, TyUnit, TyNamed, TyBoxed, TyBorrow, TyRRef, TyPtr, TyMem, TySlice, TyGen};
+use ast::{TyRc, TyCont, TyQueue, TyAtomic, TyMutex, TySlots, TyOwner, TyFn, TyDyn, TyParam};
+use ast::{TyArray, FnTy, TypeParam, SortType, Param};
+use ast::{CapParam, EffectDecl, StructDecl, EnumDecl, Block, Stmt, SLet, SExpr, Expr};
+use ast::{GuardBlock, NiStruct, NiVariant, NiValue};
+use ast::{LdVariants, LdFields, RqTypeName};
+use ast::{EStructLit, ENew, EArrayLit, EField, EBorrow, EDeref, EAssign, ECall, EPerform, EIf};
+use ast::{EWith, EActivate, EEvent, ELoop, EFor, EBlock, EShield, EWithin, EUnsafe};
+use ast::{EOnAbort, EClosure, EDyn, EBinary, EResume, EAbort, EPar, EMatch, EReturn, EBreak};
+use ast::{EHole, EWithCanon, EFieldLoop, EReflectField, EReflect, EVariantMatch, EReflectLit};
+use ast::{EReflectMatch};
+use ast::{ConstDecl, FnDecl, ExternDecl, HandlerDecl, CanonDecl, FieldInit, NewExpr, Call};
+use ast::{WithExpr, WithCanon, Closure, LoopDomain, ForExpr, Guard, MatchArm, VariantMatch};
+use ast::{Moved, RecvShared};
+
+// The ambient region and a homed struct's own region.
+const AMBIENT: &[u8] = b"_";
+const HOME: &[u8] = b"home";
+
+// What normalising a written type needs: the homed structs and enums, the structs one of whose
+// fields holds their home's owner, and the effects whose capabilities serve a region.
+struct Homes {
+    homed: Buf<String>,
+    owned: Buf<String>,
+    served: Buf<String>,
+}
+
+// Whether `names` holds `n`.
+fn has(names: &Buf<String>, n: &[u8]) -> Bool {
+    for x in names { if x.as_bytes() == n { return true } };
+    false
+}
+
+// Whether the std item with Core W name `core` is a homed struct (`Homes::homed` over the std
+// items a `use` loads). This front end does not load std, so the set is listed: every `pub`
+// struct or enum of std/*.weir that `weir elaborate` prints with a home in a parameter's type.
+fn std_homed(core: &String) -> Bool {
+    let homed = [
+        "Buf__std__buf",
+        "BufIter__std__buf",
+        "BufIntoIter__std__buf",
+        "OnceCell__std__cell",
+        "JsonIndex__std__codec",
+        "JsonCursor__std__codec",
+        "ByteBuf__std__codec",
+        "Deque__std__deque",
+        "DequeIter__std__deque",
+        "DequeIterMut__std__deque",
+        "BinaryHeap__std__heap",
+        "LfmEpoch__std__lockfree",
+        "LockFreeMap__std__lockfree",
+        "MapGuard__std__lockfree",
+        "HashMap__std__map",
+        "MapIter__std__map",
+        "MapKeys__std__map",
+        "MapValues__std__map",
+        "MapIterMut__std__map",
+        "HashSet__std__set",
+        "SetIter__std__set",
+        "SliceIter__std__slice",
+        "IterMut__std__slice",
+        "String__std__string",
+        "Notify__std__sync",
+        "Watch__std__sync",
+        "Channel__std__sync",
+    ];
+    for n in &homed { if core.eq_str(*n) { return true } };
+    false
+}
+
+// Whether the std effect with Core W name `core` serves a region (`Homes::served`): listed as
+// `std_homed`'s set is, the effects of std/*.weir whose capability in a `fn` type gets `[_]`.
+fn std_served(core: &String) -> Bool {
+    core.eq_str("Decoder__std__codec")
+        || core.eq_str("Journal__std__durable")
+        || core.eq_str("Display__std__string")
+}
+
+// `b` as a `String`.
+fn owned_str(b: &[u8]) -> String with Alloc {
+    let s = String::new();
+    s.push_utf8_lossy(b);
+    s
+}
+
+// The names of the type parameters among `tps` (`TypeParam::types`).
+fn type_names(tps: &Buf<TypeParam>) -> Buf<String> with Alloc {
+    let out: Buf<String> = Buf::new();
+    for tp in tps { if let SortType = tp.bound.sort { out.push(tp.name.clone()) } };
+    out
+}
+
+// Whether `t`, filled under `tps` with unwritten homes `dflt`, mentions region `r`.
+fn mentions(cx: &Homes, t: &Ty, tps: &Buf<String>, dflt: &[u8], r: &[u8]) -> Bool with
+    Alloc,
+    Panic,
+{
+    let c = t.clone();
+    let c = fill(cx, c, tps, dflt);
+    let regions: Buf<String> = Buf::new();
+    ty_regions(&c, &mut regions);
+    has(&regions, r)
+}
+
+impl Homes {
+    // The structs and enums with home-relative fields or payloads, transitively (`Homes::new`).
+    // Each set is the least fixpoint of a monotone test, reached here by rounds until none grows.
+    fn new(prog: &Program) -> Homes with Alloc, Panic {
+        let cx = Homes { homed: Buf::new(), owned: Buf::new(), served: Buf::new() };
+        // The prelude's `Alloc` and `Free` serve a region (`RootEffect::serves_region`).
+        cx.served.push(String::from_str("Alloc"));
+        cx.served.push(String::from_str("Free"));
+        for u in &prog.uses {
+            for i in &u.items {
+                if std_homed(&i.core) { cx.homed.push(i.core.clone()) };
+                if std_served(&i.core) { cx.served.push(i.core.clone()) }
+            }
+        };
+        // An effect whose op signature holds a `fn` type with a capability of a served effect
+        // names `_` once that capability's region is filled, so it is served too.
+        let grew = true;
+        while grew {
+            grew = false;
+            for it in &prog.items {
+                let ItEffect(e) = it else { continue };
+                if has(&cx.served, e.name.as_bytes()) { continue };
+                if serves(&cx, e) {
+                    cx.served.push(e.name.clone());
+                    grew = true
+                }
+            }
+        };
+        // Homing only adds homes, so an item found homed stays so.
+        grew = true;
+        while grew {
+            grew = false;
+            for it in &prog.items {
+                let found = match it {
+                    ItStruct(s) => !has(&cx.homed, s.name.as_bytes()) && struct_homed(&cx, s),
+                    ItEnum(e) => !has(&cx.homed, e.name.as_bytes()) && enum_homed(&cx, e),
+                    _ => false,
+                };
+                if found {
+                    let name = match it {
+                        ItStruct(s) => s.name.clone(),
+                        ItEnum(e) => e.name.clone(),
+                        _ => String::new(),
+                    };
+                    cx.homed.push(name);
+                    grew = true
+                }
+            }
+        };
+        // A homed struct with a region owner field, or a field of such a struct in the same home,
+        // is owned: that owner owns its home (R-Home clause 15).
+        grew = true;
+        while grew {
+            grew = false;
+            for it in &prog.items {
+                let ItStruct(s) = it else { continue };
+                if !has(&cx.homed, s.name.as_bytes()) || has(&cx.owned, s.name.as_bytes()) {
+                    continue
+                };
+                let any = false;
+                for f in &s.fields { if owner_field(&f.ty, &cx.owned) { any = true } };
+                if any {
+                    cx.owned.push(s.name.clone());
+                    grew = true
+                }
+            }
+        };
+        cx
+    }
+}
+
+// Whether effect `e`'s op signatures, filled, name `_`.
+fn serves(cx: &Homes, e: &EffectDecl) -> Bool with Alloc, Panic {
+    let tps = type_names(&e.tparams);
+    for o in &e.ops {
+        for p in &o.params { if mentions(cx, &p.ty, &tps, AMBIENT, AMBIENT) { return true } };
+        if mentions(cx, &o.ret, &tps, AMBIENT, AMBIENT) { return true }
+    };
+    false
+}
+
+// Whether a field of `s` mentions its home.
+fn struct_homed(cx: &Homes, s: &StructDecl) -> Bool with Alloc, Panic {
+    let tps = type_names(&s.tparams);
+    for f in &s.fields { if mentions(cx, &f.ty, &tps, HOME, HOME) { return true } };
+    false
+}
+
+// Whether a payload of `e` mentions its home.
+fn enum_homed(cx: &Homes, e: &EnumDecl) -> Bool with Alloc, Panic {
+    let tps = type_names(&e.tparams);
+    for v in &e.variants {
+        for t in &v.fields { if mentions(cx, t, &tps, HOME, HOME) { return true } }
+    };
+    false
+}
+
+// Whether a homed struct's field of type `t` holds its home's owner (R-Home clause 15): a region
+// owner, or an `owned` struct in the same home (`owner_field`).
+fn owner_field(t: &Ty, owned: &Buf<String>) -> Bool {
+    match t {
+        TyOwner(_, _, _) => true,
+        TyNamed(n, h, _) => {
+            let at_home = match h {
+                None => true,
+                Some(h) => h.as_bytes() == HOME,
+            };
+            at_home && has(owned, n.as_bytes())
+        },
+        _ => false,
+    }
+}
+
+// Gives `t`'s homed structs their homes (unwritten ones `dflt`) and turns the names in `tps` into
+// parameters (`Homes::fill`). By value; a named type's arguments and a boxed part are filled in
+// place (`fill_at`), a recursive walk that rewrites each variant through `&mut`.
+fn fill(cx: &Homes, t: Ty, tps: &Buf<String>, dflt: &[u8]) -> Ty with Alloc, Panic {
+    match t {
+        TyNamed(n, h, args) => {
+            if h.is_none() && args.len() == 0 && has(tps, n.as_bytes()) { return TyParam(n) };
+            let h = if h.is_none() && has(&cx.homed, n.as_bytes()) {
+                Some(owned_str(dflt))
+            } else {
+                h
+            };
+            for a in args.iter_mut() { fill_at(cx, a, tps, dflt) };
+            TyNamed(n, h, args)
+        },
+        TyBoxed(r, inner) => {
+            fill_at(cx, &mut *inner, tps, r.as_bytes());
+            TyBoxed(r, inner)
+        },
+        TyRRef(r, inner) => {
+            fill_at(cx, &mut *inner, tps, r.as_bytes());
+            TyRRef(r, inner)
+        },
+        TyPtr(r, inner) => {
+            fill_at(cx, &mut *inner, tps, r.as_bytes());
+            TyPtr(r, inner)
+        },
+        TySlice(r, inner) => {
+            fill_at(cx, &mut *inner, tps, r.as_bytes());
+            TySlice(r, inner)
+        },
+        TyGen(r, inner) => {
+            fill_at(cx, &mut *inner, tps, r.as_bytes());
+            TyGen(r, inner)
+        },
+        TyRc(c, r, inner) => {
+            fill_at(cx, &mut *inner, tps, r.as_bytes());
+            TyRc(c, r, inner)
+        },
+        TyMutex(inner) => {
+            // A `Mutex` payload holding its home's owner is homed in the mutex's own region,
+            // which `with_lock`'s callback binds (R-Home clause 15).
+            let owned_payload = match &*inner {
+                TyNamed(n, None, _) => has(&cx.owned, n.as_bytes()),
+                _ => false,
+            };
+            fill_at(cx, &mut *inner, tps, if owned_payload { HOME } else { dflt });
+            TyMutex(inner)
+        },
+        TyBorrow(m, inner, o) => {
+            fill_at(cx, &mut *inner, tps, dflt);
+            TyBorrow(m, inner, o)
+        },
+        TyAtomic(inner) => {
+            fill_at(cx, &mut *inner, tps, dflt);
+            TyAtomic(inner)
+        },
+        TyCont(inner, k) => {
+            fill_at(cx, &mut *inner, tps, dflt);
+            TyCont(inner, k)
+        },
+        TyQueue(inner, k) => {
+            fill_at(cx, &mut *inner, tps, dflt);
+            TyQueue(inner, k)
+        },
+        TySlots(inner, k) => {
+            fill_at(cx, &mut *inner, tps, dflt);
+            TySlots(inner, k)
+        },
+        TyArray(n, inner) => {
+            fill_at(cx, &mut *inner, tps, dflt);
+            TyArray(n, inner)
+        },
+        TyFn(f) => {
+            fill_fn(cx, &mut *f, tps);
+            TyFn(f)
+        },
+        TyDyn(r, m, h, f) => {
+            fill_fn(cx, &mut *f, tps);
+            TyDyn(r, m, h, f)
+        },
+        // What a tracked owner lists lives in its own region.
+        TyOwner(c, b, ts) => TyOwner(c, b, fill_all(cx, ts, tps, HOME)),
+        other => other,
+    }
+}
+
+// `fill` of the type at `t`, in place: a named type's arguments are filled where they lie, each
+// by recursion (its variant replaced in place where it is a type parameter), then its home; any
+// other type is taken out, rebuilt and stored back. The home is written by a second `match`:
+// in one, writing the binder `h` would retire the shape `args` depends on (R-ShapeStable), and
+// iterating `args` first ends `h`'s loan (docs/research/loan-precision.md §2).
+fn fill_at(cx: &Homes, t: &mut Ty, tps: &Buf<String>, dflt: &[u8]) with Alloc, Panic {
+    let param = match &*t {
+        TyNamed(n, h, args) => h.is_none() && args.len() == 0 && has(tps, n.as_bytes()),
+        _ => false,
+    };
+    match t {
+        TyNamed(_, _, args) if !param => {
+            for a in args.iter_mut() { fill_at(cx, a, tps, dflt) };
+        },
+        _ => {
+            let old = replace(t, TyUnit);
+            replace(t, fill(cx, old, tps, dflt));
+        },
+    };
+    match t {
+        TyNamed(n, h, _) if !param && h.is_none() && has(&cx.homed, n.as_bytes()) => {
+            replace(h, Some(owned_str(dflt)));
+        },
+        _ => {},
+    }
+}
+
+// `fill` of each of `ts`.
+fn fill_all(cx: &Homes, ts: Buf<Ty>, tps: &Buf<String>, dflt: &[u8]) -> Buf<Ty> with Alloc, Panic {
+    let out: Buf<Ty> = Buf::new();
+    for t in ts.into_iter() { out.push(fill(cx, t, tps, dflt)) };
+    out
+}
+
+// A `fn` or `dyn` type's capabilities, parameters and result.
+fn fill_fn(cx: &Homes, f: &mut FnTy, tps: &Buf<String>) with Alloc, Panic {
+    let caps = replace(&mut f.caps, Buf::new());
+    replace(&mut f.caps, fill_caps(cx, caps, tps));
+    let ps = replace(&mut f.params, Buf::new());
+    replace(&mut f.params, fill_all(cx, ps, tps, AMBIENT));
+    fill_at(cx, &mut f.ret, tps, AMBIENT)
+}
+
+// A `fn` or `dyn` type's capabilities, or a closure literal's: their effect arguments, and the
+// unwritten region of one whose effect carries a region, which is the `_` of the code that wrote
+// it (R-Home clause 5) (`Homes::fill_caps`).
+fn fill_caps(cx: &Homes, caps: Buf<CapParam>, tps: &Buf<String>) -> Buf<CapParam> with
+    Alloc,
+    Panic,
+{
+    let out: Buf<CapParam> = Buf::new();
+    for c in caps.into_iter() {
+        let CapParam { name, effect, region, bound, binder, effect_args, reserve } = c;
+        let effect_args = fill_all(cx, effect_args, tps, AMBIENT);
+        let region = if region.is_none() && has(&cx.served, effect.as_bytes()) {
+            Some(owned_str(AMBIENT))
+        } else {
+            region
+        };
+        out.push(CapParam { name, effect, region, bound, binder, effect_args, reserve })
+    };
+    out
+}
+
+// Pushes `r` unless `skip` holds it.
+fn push_region(out: &mut Buf<String>, r: &String, skip: &Buf<String>) with Alloc {
+    if !has(skip, r.as_bytes()) { out.push(r.clone()) }
+}
+
+// Regions mentioned anywhere in `t` (`Ty::regions`).
+fn ty_regions(t: &Ty, out: &mut Buf<String>) with Alloc, Panic {
+    match t {
+        TyBoxed(r, x) | TyRRef(r, x) | TyPtr(r, x) | TySlice(r, x) | TyGen(r, x) | TyRc(_, r, x) => {
+            out.push(r.clone());
+            ty_regions(x, out)
+        },
+        TyNamed(_, h, args) => {
+            if let Some(h) = h { out.push(h.clone()) };
+            for a in args { ty_regions(a, out) }
+        },
+        TyBorrow(_, x, _) | TyAtomic(x) | TyMutex(x) | TyCont(x, _) | TyQueue(x, _) | TySlots(x, _) | TyArray(_, x) => ty_regions(
+            x,
+            out,
+        ),
+        TyMem(r) => out.push(r.clone()),
+        // A `fn` type's binders are its own; a box's region is outside them.
+        TyFn(f) => fn_regions(f, out),
+        TyDyn(r, _, _, f) => {
+            out.push(r.clone());
+            fn_regions(f, out)
+        },
+        TyOwner(_, brand, ts) => {
+            if let Some(b) = brand { out.push(b.clone()) };
+            let inner: Buf<String> = Buf::new();
+            for x in ts { ty_regions(x, &mut inner) };
+            for r in &inner { if r.as_bytes() != HOME { out.push(r.clone()) } }
+        },
+        _ => (),
+    }
+}
+
+fn fn_regions(f: &FnTy, out: &mut Buf<String>) with Alloc, Panic {
+    let rps = &f.rparams;
+    let inner: Buf<String> = Buf::new();
+    for c in &f.caps {
+        if let Some(r) = &c.region { push_region(out, r, rps) };
+        for a in &c.effect_args { ty_regions(a, &mut inner) }
+    };
+    for p in &f.params { ty_regions(p, &mut inner) };
+    ty_regions(&f.ret, &mut inner);
+    for r in &inner { push_region(out, r, rps) }
+}
+
+// R-Owner: an owner field takes the region it owns as its brand: a homed struct's, `home`
+// (R-Home clause 15), and a handler's, the instance's `_`, unless the handler is an allocator
+// (`brand_owners`).
+fn brand(f: &mut Param, r: &[u8]) with Alloc {
+    if let TyOwner(_, b, _) = &mut f.ty {
+        if b.is_none() {
+            replace(b, Some(owned_str(r)));
+        }
+    }
+}
+
+// The owner fields of `fs` branded `r`.
+fn brand_all(fs: &mut Buf<Param>, r: &[u8]) with Alloc {
+    for f in fs { brand(f, r) }
+}
+
+// Fills every omitted home of `prog`'s types, as src/syntax/fill.rs `fill_homes` does: a field's
+// unwritten home is the holder's `home`, a value inside `Box[r]`/`Ref[r]` lives in `r`, and any
+// other unwritten home is the ambient region `_` (design §4.5 rule 2). Then brands the owners
+// whose region a binder names.
+pub fn fill_homes(prog: &mut Program) with Alloc, Panic {
+    let cx = Homes::new(prog);
+    for it in &mut prog.items { fill_item(&cx, it) };
+    for it in &mut prog.items {
+        match it {
+            ItStruct(s) => {
+                if has(&cx.homed, s.name.as_bytes()) { brand_all(&mut s.fields, HOME) }
+            },
+            ItHandler(h) => {
+                if !(h.effect.eq_str("Alloc") || h.effect.eq_str("Free")) {
+                    brand_all(&mut h.fields, AMBIENT)
+                }
+            },
+            _ => (),
+        }
+    };
+    mark_shared(prog)
+}
+
+// The `shared` receivers `derive_canon_bounds` (src/syntax/derive.rs) writes: a trait effect
+// (one a `canon` declaration, or a `canon` or `reflect` bound, names, or one with an op declaring
+// a `row`) whose row names no effect is stateless (R-Canon clause 10), and each handler a `canon`
+// declaration installs for it has a `shared` receiver whatever it declares. The bound handlers
+// themselves are not printed, so they are not built.
+fn mark_shared(prog: &mut Program) with Alloc, Panic {
+    let traits: Buf<String> = Buf::new();
+    for it in &prog.items {
+        match it {
+            ItCanon(c) => {
+                traits.push(c.effect.clone());
+                bound_traits(&c.tparams, &mut traits)
+            },
+            ItEffect(e) => bound_traits(&e.tparams, &mut traits),
+            ItStruct(s) => bound_traits(&s.tparams, &mut traits),
+            ItEnum(e) => bound_traits(&e.tparams, &mut traits),
+            ItFn(f) => bound_traits(&f.tparams, &mut traits),
+            ItHandler(h) => bound_traits(&h.tparams, &mut traits),
+            _ => (),
+        }
+    };
+    let stateless: Buf<String> = Buf::new();
+    for it in &prog.items {
+        let ItEffect(e) = it else { continue };
+        let declared = false;
+        let stateful = false;
+        for o in &e.ops {
+            let Some(row) = &o.row else { continue };
+            declared = true;
+            for n in row { if names_effect(prog, n) { stateful = true } }
+        };
+        if (declared || has(&traits, e.name.as_bytes())) && !stateful {
+            stateless.push(e.name.clone())
+        }
+    };
+    let canonical: Buf<String> = Buf::new();
+    for it in &prog.items {
+        let ItCanon(c) = it else { continue };
+        if has(&stateless, c.effect.as_bytes()) { canonical.push(c.handler.clone()) }
+    };
+    for it in &mut prog.items {
+        let ItHandler(h) = it else { continue };
+        if has(&canonical, h.name.as_bytes()) { h.attrs.recv = RecvShared }
+    }
+}
+
+// Pushes the traits the `reflect` and `canon` bounds of `tps` name onto `out`.
+fn bound_traits(tps: &Buf<TypeParam>, out: &mut Buf<String>) with Alloc {
+    for tp in tps {
+        if let Some(r) = &tp.bound.reflect { for t in &r.traits { out.push(t.clone()) } };
+        for c in &tp.bound.canon { out.push(c.effect.clone()) }
+    }
+}
+
+// Whether `n` names an effect: the file's, the prelude's (src/prelude.rs), or one a `use` line
+// imports, which this front end takes to be one where a row names it.
+fn names_effect(prog: &Program, n: &String) -> Bool {
+    for it in &prog.items { if let ItEffect(e) = it { if e.name == *n { return true } } };
+    for u in &prog.uses { for i in &u.items { if i.core == *n { return true } } };
+    let prelude = [
+        "Panic",
+        "Fatal",
+        "Process",
+        "Throw",
+        "Signal",
+        "Stderr",
+        "Free",
+        "Alloc",
+        "Io",
+        "Spawn",
+        "Reactor",
+        "Sys",
+        "Loopback",
+        "Threads",
+        "Lock",
+        "Retire",
+        "Env",
+        "Exit",
+        "Stdout",
+        "Stdin",
+    ];
+    for p in &prelude { if n.eq_str(*p) { return true } };
+    false
+}
+
+// The type parameter names of `tps`, after filling their defaults and `canon` bounds' arguments
+// under them (`walk_items`'s `tparams`).
+fn tparams(cx: &Homes, tps: &mut Buf<TypeParam>) -> Buf<String> with Alloc, Panic {
+    let names = type_names(tps);
+    for tp in &mut *tps { fill_tparam(cx, tp, &names) };
+    names
+}
+
+fn fill_tparam(cx: &Homes, tp: &mut TypeParam, names: &Buf<String>) with Alloc, Panic {
+    if let Some(d) = &mut tp.default { fill_at(cx, d, names, AMBIENT) };
+    for c in &mut tp.bound.canon { targs(cx, &mut c.args, names) }
+}
+
+fn params(cx: &Homes, ps: &mut Buf<Param>, tps: &Buf<String>, dflt: &[u8]) with Alloc, Panic {
+    for p in ps { fill_at(cx, &mut p.ty, tps, dflt) }
+}
+
+fn targs(cx: &Homes, ts: &mut Buf<Ty>, tps: &Buf<String>) with Alloc, Panic {
+    fill_tys(cx, ts, tps, AMBIENT)
+}
+
+fn fill_tys(cx: &Homes, ts: &mut Buf<Ty>, tps: &Buf<String>, dflt: &[u8]) with Alloc, Panic {
+    for t in ts { fill_at(cx, t, tps, dflt) }
+}
+
+fn caps(cx: &Homes, cs: &mut Buf<CapParam>, tps: &Buf<String>) with Alloc, Panic {
+    for c in cs { targs(cx, &mut c.effect_args, tps) }
+}
+
+// Fills the written types of one item (`walk_items` with `HomeSites`), one function per kind of
+// item (see the gap log: a loop inside a `match` arm on `&mut Item` is refused).
+fn fill_item(cx: &Homes, it: &mut Item) with Alloc, Panic {
+    match it {
+        ItConst(c) => fill_const(cx, c),
+        ItEffect(e) => fill_effect(cx, e),
+        ItStruct(s) => fill_struct(cx, s),
+        ItEnum(e) => fill_enum(cx, e),
+        ItFn(f) => fill_fn_decl(cx, f),
+        ItExtern(x) => fill_extern(cx, x),
+        ItHandler(h) => fill_handler(cx, h),
+        ItCanon(c) => fill_canon(cx, c),
+        ItLimit(_) => (),
+    }
+}
+
+fn fill_const(cx: &Homes, c: &mut ConstDecl) with Alloc, Panic {
+    let none: Buf<String> = Buf::new();
+    fill_at(cx, &mut c.ty, &none, AMBIENT);
+    walk_block(cx, &mut c.body, &none)
+}
+
+fn fill_effect(cx: &Homes, e: &mut EffectDecl) with Alloc, Panic {
+    let tps = tparams(cx, &mut e.tparams);
+    for o in &mut e.ops {
+        params(cx, &mut o.params, &tps, AMBIENT);
+        fill_at(cx, &mut o.ret, &tps, AMBIENT)
+    }
+}
+
+fn fill_struct(cx: &Homes, s: &mut StructDecl) with Alloc, Panic {
+    let tps = tparams(cx, &mut s.tparams);
+    params(cx, &mut s.fields, &tps, HOME);
+    if let Some(d) = &mut s.drop {
+        caps(cx, &mut d.caps, &tps);
+        walk_block(cx, &mut d.body, &tps)
+    }
+}
+
+fn fill_enum(cx: &Homes, e: &mut EnumDecl) with Alloc, Panic {
+    let tps = tparams(cx, &mut e.tparams);
+    for v in &mut e.variants { fill_tys(cx, &mut v.fields, &tps, HOME) }
+}
+
+fn fill_fn_decl(cx: &Homes, f: &mut FnDecl) with Alloc, Panic {
+    let tps = tparams(cx, &mut f.tparams);
+    caps(cx, &mut f.caps, &tps);
+    params(cx, &mut f.params, &tps, AMBIENT);
+    fill_at(cx, &mut f.ret, &tps, AMBIENT);
+    walk_block(cx, &mut f.body, &tps)
+}
+
+fn fill_extern(cx: &Homes, x: &mut ExternDecl) with Alloc, Panic {
+    let none: Buf<String> = Buf::new();
+    params(cx, &mut x.params, &none, AMBIENT);
+    fill_at(cx, &mut x.ret, &none, AMBIENT);
+    if let Some(b) = &mut x.body { walk_block(cx, b, &none) }
+}
+
+fn fill_handler(cx: &Homes, h: &mut HandlerDecl) with Alloc, Panic {
+    let tps = tparams(cx, &mut h.tparams);
+    caps(cx, &mut h.caps, &tps);
+    targs(cx, &mut h.effect_args, &tps);
+    params(cx, &mut h.fields, &tps, AMBIENT);
+    for c in &mut h.clauses {
+        params(cx, &mut c.params, &tps, AMBIENT);
+        walk_block(cx, &mut c.body, &tps)
+    };
+    if let Some(b) = &mut h.finally { walk_block(cx, b, &tps) }
+}
+
+fn fill_canon(cx: &Homes, c: &mut CanonDecl) with Alloc, Panic {
+    let tps = tparams(cx, &mut c.tparams);
+    targs(cx, &mut c.effect_args, &tps);
+    targs(cx, &mut c.targs, &tps)
+}
+
+// The written types of the block at `b`, in place. The walk below is by value: a walk through
+// `&mut Expr` that recurses with two bindings of one `match` arm, or loops over a binding's `Buf`,
+// is refused (see the gap log), so each expression is moved out, rebuilt and moved back.
+fn walk_block(cx: &Homes, b: &mut Block, tps: &Buf<String>) with Alloc, Panic {
+    let old = replace(b, Block { stmts: Buf::new(), tail: None });
+    replace(b, block(cx, old, tps));
+}
+
+fn block(cx: &Homes, b: Block, tps: &Buf<String>) -> Block with Alloc, Panic {
+    let Block { stmts, tail } = b;
+    let out: Buf<Stmt> = Buf::new();
+    for s in stmts.into_iter() {
+        out.push(match s {
+            SLet(n, ty, init) => SLet(n, opt_ty(cx, ty, tps), expr(cx, init, tps)),
+            SExpr(e) => SExpr(expr(cx, e, tps)),
+        })
+    };
+    Block { stmts: out, tail: opt_box(cx, tail, tps) }
+}
+
+fn opt_ty(cx: &Homes, t: Option<Ty>, tps: &Buf<String>) -> Option<Ty> with Alloc, Panic {
+    match t {
+        Some(t) => Some(fill(cx, t, tps, AMBIENT)),
+        None => None,
+    }
+}
+
+fn opt_box(cx: &Homes, e: Option<Box<Expr>>, tps: &Buf<String>) -> Option<Box<Expr>> with
+    Alloc,
+    Panic,
+{
+    match e {
+        Some(x) => Some(boxed(cx, x, tps)),
+        None => None,
+    }
+}
+
+// The boxed expression `x`, filled: moved out of its box, filled, and boxed again.
+fn boxed(cx: &Homes, x: Box<Expr>, tps: &Buf<String>) -> Box<Expr> with Alloc, Panic {
+    Box::new(expr(cx, Box::into_inner(x), tps))
+}
+
+fn exprs(cx: &Homes, es: Buf<Expr>, tps: &Buf<String>) -> Buf<Expr> with Alloc, Panic {
+    let out: Buf<Expr> = Buf::new();
+    for e in es.into_iter() { out.push(expr(cx, e, tps)) };
+    out
+}
+
+fn fields(cx: &Homes, fs: Buf<FieldInit>, tps: &Buf<String>) -> Buf<FieldInit> with Alloc, Panic {
+    let out: Buf<FieldInit> = Buf::new();
+    for f in fs.into_iter() {
+        let FieldInit { name, value } = f;
+        out.push(FieldInit { name, value: expr(cx, value, tps) })
+    };
+    out
+}
+
+fn tys(cx: &Homes, ts: Buf<Ty>, tps: &Buf<String>) -> Buf<Ty> with Alloc, Panic {
+    fill_all(cx, ts, tps, AMBIENT)
+}
+
+fn param_list(cx: &Homes, ps: Buf<Param>, tps: &Buf<String>) -> Buf<Param> with Alloc, Panic {
+    let out: Buf<Param> = Buf::new();
+    for p in ps.into_iter() {
+        let Param { name, ty, held, keep, mutable, out: o } = p;
+        out.push(Param { name, ty: fill(cx, ty, tps, AMBIENT), held, keep, mutable, out: o })
+    };
+    out
+}
+
+fn guard(cx: &Homes, g: Guard, tps: &Buf<String>) -> Guard with Alloc, Panic {
+    match g {
+        GuardBlock(b) => GuardBlock(block(cx, b, tps)),
+        other => other,
+    }
+}
+
+fn closure(cx: &Homes, c: Closure, tps: &Buf<String>) -> Closure with Alloc, Panic {
+    let Closure { rparams, caps, params, ret, body, moves } = c;
+    let caps = fill_caps(cx, caps, tps);
+    let params = param_list(cx, params, tps);
+    let ret = fill(cx, ret, tps, AMBIENT);
+    let ms: Buf<Moved> = Buf::new();
+    for m in moves.into_iter() {
+        let Moved { name, guard: g } = m;
+        let g = match g {
+            Some(g) => Some(guard(cx, g, tps)),
+            None => None,
+        };
+        ms.push(Moved { name, guard: g })
+    };
+    let body = block(cx, body, tps);
+    Closure { rparams, caps, params, ret, body, moves: ms }
+}
+
+// A `comptime for`'s or reflected literal's domain, filled.
+fn domain(cx: &Homes, d: LoopDomain, tps: &Buf<String>) -> LoopDomain with Alloc, Panic {
+    match d {
+        LdVariants(t) => LdVariants(fill(cx, t, tps, AMBIENT)),
+        LdFields(t) => LdFields(fill(cx, t, tps, AMBIENT)),
+        other => other,
+    }
+}
+
+// The body under binder `x`: a field binder also names the field's type in its body; a variant
+// binder names none.
+fn loop_body(cx: &Homes, d: &LoopDomain, x: &String, body: Block, tps: &Buf<String>) -> Block with
+    Alloc,
+    Panic,
+{
+    if let LdVariants(_) = d { return block(cx, body, tps) };
+    let inner = tps.clone();
+    inner.push(x.clone());
+    block(cx, body, &inner)
+}
+
+fn variant_match(cx: &Homes, m: VariantMatch, tps: &Buf<String>) -> VariantMatch with Alloc, Panic {
+    let VariantMatch { mutability, scrutinee, variant, binder, then, otherwise } = m;
+    VariantMatch {
+        mutability,
+        scrutinee: boxed(cx, scrutinee, tps),
+        variant,
+        binder,
+        then: boxed(cx, then, tps),
+        otherwise: opt_box(cx, otherwise, tps),
+    }
+}
+
+// `e` with its written types filled, and those of every expression inside it (`walk_expr`).
+fn expr(cx: &Homes, e: Expr, tps: &Buf<String>) -> Expr with Alloc, Panic {
+    match e {
+        EReflect(RqTypeName(t)) => EReflect(RqTypeName(fill(cx, t, tps, AMBIENT))),
+        EHole(n, Some(t)) => EHole(n, Some(fill(cx, t, tps, AMBIENT))),
+        EStructLit(n, ts, fs) => EStructLit(n, tys(cx, ts, tps), fields(cx, fs, tps)),
+        ENew(n) => {
+            let NewExpr { cap, name, targs, init } = n;
+            let init = match init {
+                NiStruct(fs) => NiStruct(fields(cx, fs, tps)),
+                NiVariant(Some(es)) => NiVariant(Some(exprs(cx, es, tps))),
+                NiValue(x) => NiValue(boxed(cx, x, tps)),
+                other => other,
+            };
+            ENew(NewExpr { cap, name, targs: tys(cx, targs, tps), init })
+        },
+        ECall(c) => {
+            let Call { callee, targs, caps, args } = c;
+            ECall(Call { callee, targs: tys(cx, targs, tps), caps, args: exprs(cx, args, tps) })
+        },
+        EWith(w) => {
+            let WithExpr { cap, handler, targs, caps, args, body } = w;
+            let targs = tys(cx, targs, tps);
+            let args = exprs(cx, args, tps);
+            EWith(WithExpr { cap, handler, targs, caps, args, body: block(cx, body, tps) })
+        },
+        EWithCanon(w) => {
+            let WithCanon { cap, effect, targs, caps, body } = w;
+            let targs = tys(cx, targs, tps);
+            EWithCanon(WithCanon { cap, effect, targs, caps, body: block(cx, body, tps) })
+        },
+        EClosure(c) => EClosure(closure(cx, c, tps)),
+        EFieldLoop(x, d, body) => {
+            let d = domain(cx, d, tps);
+            let body = loop_body(cx, &d, &x, body, tps);
+            EFieldLoop(x, d, body)
+        },
+        EReflectLit(d, x, body) => {
+            let d = domain(cx, d, tps);
+            let body = loop_body(cx, &d, &x, body, tps);
+            EReflectLit(d, x, body)
+        },
+        EArrayLit(es) => EArrayLit(exprs(cx, es, tps)),
+        EPerform(c, o, es) => EPerform(c, o, exprs(cx, es, tps)),
+        EField(x, f) => EField(boxed(cx, x, tps), f),
+        EReflectField(x, f) => EReflectField(boxed(cx, x, tps), f),
+        EBorrow(m, x) => EBorrow(m, boxed(cx, x, tps)),
+        EDeref(x, cs) => EDeref(boxed(cx, x, tps), cs),
+        EEvent(x) => EEvent(boxed(cx, x, tps)),
+        EResume(k, x) => EResume(k, boxed(cx, x, tps)),
+        EAbort(x) => EAbort(boxed(cx, x, tps)),
+        EDyn(c, m, h, x) => EDyn(c, m, h, boxed(cx, x, tps)),
+        EReturn(Some(x)) => EReturn(Some(boxed(cx, x, tps))),
+        EBreak(l, Some(x)) => EBreak(l, Some(boxed(cx, x, tps))),
+        EAssign(a, b) => {
+            let a = boxed(cx, a, tps);
+            EAssign(a, boxed(cx, b, tps))
+        },
+        EBinary(op, a, b) => {
+            let a = boxed(cx, a, tps);
+            EBinary(op, a, boxed(cx, b, tps))
+        },
+        EIf(c, t, el) => {
+            let c = boxed(cx, c, tps);
+            let t = block(cx, t, tps);
+            EIf(c, t, block(cx, el, tps))
+        },
+        EPar(c, v, x, body) => {
+            let x = boxed(cx, x, tps);
+            EPar(c, v, x, block(cx, body, tps))
+        },
+        EFor(f) => {
+            let ForExpr { label, var, lo, hi, inclusive, body } = f;
+            let lo = boxed(cx, lo, tps);
+            let hi = boxed(cx, hi, tps);
+            EFor(ForExpr { label, var, lo, hi, inclusive, body: block(cx, body, tps) })
+        },
+        EActivate(r, body) => EActivate(r, block(cx, body, tps)),
+        ELoop(l, body) => ELoop(l, block(cx, body, tps)),
+        EBlock(body) => EBlock(block(cx, body, tps)),
+        EShield(body) => EShield(block(cx, body, tps)),
+        EWithin(b, body) => EWithin(b, block(cx, body, tps)),
+        EUnsafe(body) => EUnsafe(block(cx, body, tps)),
+        EOnAbort(x, g) => {
+            let x = boxed(cx, x, tps);
+            EOnAbort(x, guard(cx, g, tps))
+        },
+        EMatch(m, s, arms) => {
+            let s = boxed(cx, s, tps);
+            let out: Buf<MatchArm> = Buf::new();
+            for a in arms.into_iter() {
+                let MatchArm { pats, body } = a;
+                out.push(MatchArm { pats, body: expr(cx, body, tps) })
+            };
+            EMatch(m, s, out)
+        },
+        EVariantMatch(m) => EVariantMatch(variant_match(cx, m, tps)),
+        EReflectMatch(m) => EReflectMatch(variant_match(cx, m, tps)),
+        other => other,
+    }
+}

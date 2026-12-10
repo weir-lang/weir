@@ -1,0 +1,73 @@
+// An argument as a path (decision 4182): `std::env::arg` answers a `Buf<u8>`, and its
+// `as_bytes()` view goes where `std::fs` takes `&[u8]`. `Args` answers one argument, `a.txt`; it
+// is `shared` (it has no state), since the `Fs` ops it is in scope over may suspend under a
+// migrating handler (R-Migrate). Under `std::memfs`'s `MemFs` the program writes the file named
+// by it, reads it back and opens it through the same view (the `Reader` closes itself when dropped).
+use std::env::{arg};
+use std::fs::{Fs, Dir};
+use std::memfs::{MemFs, root};
+
+handler Args: shared for Env {
+    tail fn arg(i: usize, b: &mut [u8]) {
+        if i == 0 {
+            let _s = b.set(0, b'a')
+                && b.set(1, b'.')
+                && b.set(2, b't')
+                && b.set(3, b'x')
+                && b.set(4, b't');
+            Ok(5)
+        } else {
+            Err(2)
+        }
+    }
+    tail fn var(_name: &[u8], _b: &mut [u8]) {
+        Err(2)
+    }
+    tail fn var_at(_i: usize, _b: &mut [u8]) {
+        Err(2)
+    }
+    tail fn program(_b: &mut [u8]) {
+        Err(2)
+    }
+}
+
+// Writes and reads back the file the first argument names, beneath `dir`.
+fn named(dir: &Dir) with Fs, Env, Alloc portable, Panic {
+    let text = b"hi\n";
+    match arg(0) {
+        Some(p) => {
+            match dir.write_all(p.as_bytes(), text) {
+                Ok(_) => event("wrote a.txt"),
+                Err(_) => event("cannot write a.txt"),
+            };
+            match dir.read_all(p.as_bytes()) {
+                Ok(b) => if b.len == 3 && b[0] == b'h' { event("read a.txt back") },
+                Err(_) => event("cannot read a.txt"),
+            };
+            match dir.open(p.as_bytes()) {
+                Ok(_f) => event("opened and closed a.txt"),
+                Err(_) => event("cannot open a.txt"),
+            }
+        },
+        None => event("no argument"),
+    };
+    match arg(1) {
+        Some(_p) => event("a second argument"),
+        None => event("one argument"),
+    }
+}
+
+fn main() -> Int with Alloc, Loopback, Panic {
+    with Args {
+        with MemFs(slots()) {
+            match root() {
+                Ok(r) => named(&r),
+                Err(_) => event("no root"),
+            }
+        }
+    };
+    0
+}
+
+//> outcome: value 0
+//> trace: wrote a.txt, read a.txt back, opened and closed a.txt, one argument

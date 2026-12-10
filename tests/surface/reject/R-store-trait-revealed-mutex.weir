@@ -1,0 +1,32 @@
+// surface-only R-store-trait-revealed-mutex ❌ R-Escape: `g<T: View>(h: &T)` gets the concrete `&Mutex` its `T` is through `T::get2(&h)` and has `store_in` store `&x` of a block local in it, so `h`, which points at the caller's `m`, holds a borrow of `x` past the block (decision 12629: the holder's type fails the store walk's gate, `plain_through_shared`, so the store lands wherever the holders reach, as at the base; a narrower walk that passed it on through borrows alone missed it, found by review)
+//~ ERROR R-Escape @22
+//~ UNCHECKED violation borrow-liveness
+trait View {
+    fn get2(s: & &Self) -> &Mutex<Option<&Int>>;
+}
+
+impl View for Mutex<Option<&Int>> {
+    fn get2(s: & &Self) -> &Mutex<Option<&Int>> {
+        *s
+    }
+}
+
+fn store_in(mx: &mut &Mutex<Option<&Int>>, v: &Int) with Lock {
+    (**mx).with_lock(|o| { *o = Some(v); });
+}
+
+fn g<T: View>(h: &T) -> Int with Lock {
+    {
+        let x = 5;
+        let mx = T::get2(&h);
+        store_in(&mut mx, &x);
+    };
+    let _y = 9;
+    0
+}
+
+fn main() -> Int with Lock {
+    let m: Mutex<Option<&Int>> = mutex(None);
+    let k = g(&m);
+    k +% m.with_lock(|o| match *o { Some(r) => *r, None => 0 })
+}

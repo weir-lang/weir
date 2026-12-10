@@ -1,0 +1,31 @@
+// surface-only R-migrate-nested-bound-chain ❌ R-Bound: `send` holds its `Lock` (whose bound does not say `portable`) across a `sleep` of a `Tasks portable`, so inference narrows its `Tasks` to `any`, and `produce`'s with it; a `Pool` task supplies a migrating `Tasks`. The message names the innermost R-Migrate and the fix (`Lock portable`); the call between (`send` in `produce`) is a note.
+//~ ERROR R-Bound @28
+use std::task::{Tasks, Pool};
+
+struct Bounded {
+    slot: Mutex<Int>,
+}
+
+impl Bounded {
+    fn try_send(&self, v: Int) -> Bool with Lock {
+        self.slot.with_lock(|s| { if *s == 0 { *s = v; true } else { false } })
+    }
+
+    fn send(&self, v: Int) with Tasks portable, Lock {
+        while !self.try_send(v) {
+            sleep(0)
+        }
+    }
+}
+
+fn produce(q: &Bounded) with Tasks portable, Lock {
+    q.send(1)
+}
+
+fn main() -> Int with Alloc, Lock, Reactor, Sys, Threads {
+    let q = Bounded { slot: mutex(0) };
+    with Pool(slots(), 2, atomic(false)) {
+        spawn(|| produce(&q))
+    };
+    0
+}

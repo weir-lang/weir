@@ -1,0 +1,555 @@
+//! UTF-8 validation: [`valid_up_to`] is the length of the longest UTF-8 prefix of a byte view,
+//! checked 16 to 64 bytes at a time; [`block_ok`] checks one `std::scan` block of a view, for a
+//! codec that validates as it scans; [`seq_at`] and [`walk`] are the byte-at-a-time reference
+//! the vector paths fall back to for the exact answer. Nothing here panics or allocates.
+//! [`valid_up_to_in`] is the check under a [`Lookup`] handler a caller chooses, so a caller
+//! holding a CPU feature's capability (`Avx2Lookup`, `Sse42Lookup`) has it compiled with that
+//! feature's shuffles (systems.md §18.4).
+//! [`chars_lossy`] iterates the characters of any bytes, U+FFFD for each invalid subpart;
+//! [`char_count`] counts them, and [`floor_char_boundary`] and [`ceil_char_boundary`] move an
+//! offset to the nearest place they start.
+// systems.md §18.8 (decisions 7450–7459). The vector check is Keiser and Lemire's ("Validating
+// UTF-8 in less than one instruction per byte", 2021; simdjson's and simdutf8's `lookup4`):
+// three nibble lookups of each byte and the one before it name the errors a two-byte window can
+// hold, and two saturating subtractions mark the bytes a three- or four-byte lead two or three
+// before requires to be continuation bytes. The bytes before a vector are loaded from the view
+// one, two and three bytes back, not carried from the previous vector: there is no lane shuffle
+// to carry them by, and a store and reload costs more (decision 7451). The first lane a check
+// finds in error is walked to byte by byte from the sequence boundary before it (decision 7453).
+use iter::{Iterator};
+use scan::{Block};
+use tuple::{};
+
+// Whether `b` continues a multi-byte sequence (`10xxxxxx`).
+fn is_cont(b: u8) -> Bool {
+    b & 192 == 128
+}
+
+/// The length of the sequence lead byte `b0` starts: 1 for ASCII, 2 to 4 for a lead byte, 0 for
+/// a byte that starts none (a continuation byte, an overlong lead `C0`/`C1`, or `F5` and above,
+/// past U+10FFFF; Unicode §3.9, table 3-7).
+pub fn seq_len(b0: u8) -> usize {
+    match b0 {
+        0u8..=127u8 => 1,
+        194u8..=223u8 => 2,
+        224u8..=239u8 => 3,
+        240u8..=244u8 => 4,
+        _ => 0,
+    }
+}
+
+// Whether `b1` may follow lead byte `b0` (table 3-7's second column: no overlong form, no
+// surrogate, nothing past U+10FFFF).
+fn second_ok(b0: u8, b1: u8) -> Bool {
+    let lo = if b0 == 224 { 160u8 } else if b0 == 240 { 144u8 } else { 128u8 };
+    let hi = if b0 == 237 { 159u8 } else if b0 == 244 { 143u8 } else { 191u8 };
+    b1 >= lo && b1 <= hi
+}
+
+/// The length of the well-formed sequence at `i` of `b`, 0 when none starts there (`i` at or
+/// past the end included).
+pub fn seq_at(b: &[u8], i: usize) -> usize {
+    let n = b.len();
+    if i >= n { return 0 };
+    let b0 = b[i];
+    let w = seq_len(b0);
+    if w < 2 { return w };
+    if n - i < w { return 0 };
+    let j = i +% 1;
+    if j < n && !second_ok(b0, b[j]) { return 0 };
+    let k = i +% 2;
+    if w >= 3 && k < n && !is_cont(b[k]) { return 0 };
+    let l = i +% 3;
+    if w == 4 && l < n && !is_cont(b[l]) { return 0 };
+    w
+}
+
+/// The length of the maximal subpart at `i`, where [`seq_at`] finds no sequence: the lead byte
+/// and the continuation bytes that may still follow it, at least one byte (Unicode's
+/// "substitution of maximal subparts", which one U+FFFD replaces).
+pub fn subpart_at(b: &[u8], i: usize) -> usize {
+    let n = b.len();
+    if i >= n { return 1 };
+    let b0 = b[i];
+    let want = seq_len(b0);
+    let j = i +% 1;
+    if want < 2 || j >= n || !second_ok(b0, b[j]) { return 1 };
+    let k = j +% 1;
+    if want == 4 && k < n && is_cont(b[k]) { 3 } else { 2 }
+}
+
+/// The end of the longest run of well-formed sequences of `b` from `from`, a sequence at a time:
+/// with `from` 0, the reference [`valid_up_to`] answers as.
+pub fn walk(b: &[u8], from: usize) -> usize ensures result <= b.len {
+    let n = b.len();
+    let i = from;
+    while i < n {
+        let w = seq_at(b, i);
+        if w == 0 { return i };
+        i +%= w;
+    }
+    n
+}
+
+/// The character whose well-formed sequence starts at `i` of `b`, and that sequence's length,
+/// or `None` where [`seq_at`] finds none (`i` at or past the end included): the decoder beside
+/// the validation, `while let Some((c, w)) = char_at(b, i) { …; i +%= w }` walking UTF-8 a
+/// character at a time.
+pub fn char_at(b: &[u8], i: usize) -> Option<(char, usize)> ensures Some((_, w)) => w <= 4 {
+    let w = seq_at(b, i);
+    if w == 0 || w > 4 || i >= b.len() { return None };
+    let lead: u32 = match w {
+        1 => 0x7f,
+        2 => 0x1f,
+        3 => 0x0f,
+        _ => 0x07,
+    };
+    let v = u32::from(b[i]) & lead;
+    for k in 1..w {
+        let j = i +% k;
+        if j < b.len() { v = v << 6 | u32::from(b[j] & 0x3f) }
+    };
+    let c = char::from_u32(v)?;
+    Some((c, w))
+}
+
+/// The length of the longest UTF-8 prefix of `b`: `b.len()` exactly when all of `b` is UTF-8.
+/// [`valid_up_to_in`] under [`PlainLookup`]: the baseline's instructions, whatever the CPU has.
+pub fn valid_up_to(b: &[u8]) -> usize ensures result <= b.len {
+    // `valid_up_to_in` promises the bound, but a `with`'s answer carries no fact (a handler may
+    // answer in its stead), so one compare restates it.
+    let r = with PlainLookup { valid_up_to_in(b) };
+    if r <= b.len() { r } else { b.len() }
+}
+
+/// The byte shuffles of the check, `lookup16` of 64, 32 and 16 lanes in a 16-lane table: an
+/// effect, so that a caller holding a CPU feature's capability has the whole check compiled with
+/// it (systems.md §18.4, "An instance holds what its capabilities hold"). Dispatch once, above
+/// the loop that validates: `if Cpu.avx2() { with HasAvx2 { with Avx2Lookup { … } } }`.
+pub effect Lookup {
+    /// `v.lookup16(t)` over 64 lanes.
+    fn lookup64(v: Simd<u8, 64>, t: Simd<u8, 16>) -> Simd<u8, 64>;
+    /// `v.lookup16(t)` over 32 lanes.
+    fn lookup32(v: Simd<u8, 32>, t: Simd<u8, 16>) -> Simd<u8, 32>;
+    /// `v.lookup16(t)` over 16 lanes.
+    fn lookup16(v: Simd<u8, 16>, t: Simd<u8, 16>) -> Simd<u8, 16>;
+}
+
+/// [`Lookup`] at the baseline: generic shuffles, `pshufb` only where the build's target has
+/// SSSE3.
+pub handler PlainLookup for Lookup {
+    fn lookup64(v, t) {
+        v.lookup16(t)
+    }
+    fn lookup32(v, t) {
+        v.lookup16(t)
+    }
+    fn lookup16(v, t) {
+        v.lookup16(t)
+    }
+}
+
+/// [`Lookup`] holding the `Sse42` token: every function reached through it is compiled with
+/// SSE4.2, so a 16-lane lookup is one `pshufb`.
+pub handler Sse42Lookup for Lookup with Sse42 {
+    fn lookup64(v, t) {
+        v.lookup16(t)
+    }
+    fn lookup32(v, t) {
+        v.lookup16(t)
+    }
+    fn lookup16(v, t) {
+        v.lookup16(t)
+    }
+}
+
+/// [`Lookup`] holding the `Avx2` token: every function reached through it is compiled with
+/// AVX2, so a 32-lane lookup is one `vpshufb`.
+pub handler Avx2Lookup for Lookup with Avx2 {
+    fn lookup64(v, t) {
+        v.lookup16(t)
+    }
+    fn lookup32(v, t) {
+        v.lookup16(t)
+    }
+    fn lookup16(v, t) {
+        v.lookup16(t)
+    }
+}
+
+/// [`valid_up_to`] with the shuffles of the [`Lookup`] handler given.
+/// Below 16 bytes an ASCII test of two words, then one 16-lane check; below 64 an ASCII test of
+/// two vectors, then one or two 32-lane checks; past that 64-byte blocks ([`block_ok`]), an
+/// all-ASCII block costing a test, the last one overlapping the block before it. The first
+/// byte a check finds in error is walked to by [`walk`] from the sequence boundary before it.
+pub fn valid_up_to_in(b: &[u8]) -> usize with Lookup ensures result <= b.len {
+    let n = b.len();
+    if n < 16 { return tiny(b) };
+    if n < 64 { return short(b) };
+    // One call of the block check, so that it is inlined into the loop: the last block is the
+    // last 64 bytes, whose lanes before `i` were found well formed already and are again.
+    let last = n - 64;
+    let i: usize = 0;
+    while i <= last {
+        let e = block_errors(b, &Block::load(b, i));
+        if e != 0 { return exact(b, i +% e.trailing_zeros().wrap::<usize>()) };
+        if i == last { break };
+        i = if i + 64 <= last { i + 64 } else { last };
+    }
+    if cut_at_end(b) { exact(b, n) } else { n }
+}
+
+/// Whether the sequences of `b` whose last byte is one of `blk`'s lanes inside `b` are
+/// well-formed, `blk` being [`Block::load`] or [`Block::load_tail`] of `b` at `blk.at` (any
+/// fill byte), and, when `blk` reaches `b`'s end, whether no sequence is cut there: `b` is UTF-8
+/// exactly when every block of it is. The three bytes before the block are read from `b`.
+pub fn block_ok(b: &[u8], blk: &Block) -> Bool {
+    let e = with PlainLookup { block_errors(b, blk) };
+    e == 0 && (blk.at +% 64 < b.len() || !cut_at_end(b))
+}
+
+// The lanes of `blk`, a block of `b`, inside `b` whose byte is found in error: one that ends no
+// two-byte window of a well-formed sequence, or a three- or four-byte lead two or three bytes
+// back wants it to continue that sequence and it does not, or the reverse. When the lanes below
+// lane `k` and the blocks before are clean, `b[..blk.at + k]` is UTF-8 but for a sequence its
+// end may cut.
+fn block_errors(b: &[u8], blk: &Block) -> u64 with Lookup {
+    let n = b.len();
+    let at = blk.at;
+    let cur = blk.v;
+    // The bytes before the block, from `b` where the block is a whole one past the first three
+    // bytes, and loaded only when the block or the byte before it is not ASCII: an ASCII block
+    // after an ASCII byte ends no sequence and cuts none.
+    let (p1, p2, p3) = if 3 <= at && 64 <= n && at <= n - 64 {
+        if is_ascii(cur) && b[at - 1] < 128 { return 0 };
+        let p1 = Simd::<u8, 64>::load(b, at - 1);
+        let p2 = Simd::<u8, 64>::load(b, at - 2);
+        (p1, p2, Simd::<u8, 64>::load(b, at - 3))
+    } else {
+        let (p1, p2, p3) = before(b, at, cur);
+        if is_ascii(cur | p3) { return 0 };
+        (p1, p2, p3)
+    };
+    !errors(cur, p1, p2, p3).simd_eq(Simd::splat(0)).to_bits() & blk.valid
+}
+
+// The 64 bytes one, two and three before the block `cur` of `b` at `at` (zero before `b`'s
+// start), through a copy: the block's lanes after the three bytes before it.
+fn before(b: &[u8], at: usize, cur: Simd<u8, 64>) -> (Simd<u8, 64>, Simd<u8, 64>, Simd<u8, 64>) {
+    let n = b.len();
+    let a = [0u8; 67];
+    let t = &mut a[..];
+    if 67 <= t.len() {
+        for k in 0..3 {
+            let j = at +% k;
+            if 3 <= j && j - 3 < n { t[k] = b[j - 3] };
+        }
+        Simd::store(t, 3, cur);
+        (Simd::<u8, 64>::load(t, 2), Simd::<u8, 64>::load(t, 1), Simd::<u8, 64>::load(t, 0))
+    } else {
+        (cur, cur, cur)
+    }
+}
+
+// Whether `b` ends inside a sequence: a lead byte among its last three bytes wants more bytes
+// than follow it.
+fn cut_at_end(b: &[u8]) -> Bool {
+    let n = b.len();
+    (1 <= n && b[n - 1] >= 192) || (2 <= n && b[n - 2] >= 224) || (3 <= n && b[n - 3] >= 240)
+}
+
+// The start of the sequence holding byte `i - 1` of `b` (0 when `i` is): where a walk resumes
+// when `b[..i]` is UTF-8 but for a sequence its end cuts.
+fn back(b: &[u8], i: usize) -> usize {
+    let j = i;
+    let k = 0;
+    while k < 4 && 0 < j {
+        j -= 1;
+        if j < b.len() && !is_cont(b[j]) { return j };
+        k += 1;
+    }
+    j
+}
+
+// Whether every lane of `v` is ASCII.
+fn is_ascii(v: Simd<u8, 64>) -> Bool {
+    !v.simd_ge(Simd::splat(128)).any()
+}
+
+// The check's three nibble tables, each naming an error class per bit: TOO_SHORT 1 (a lead
+// followed by no continuation), TOO_LONG 2 (ASCII then one), OVERLONG_3 4, TOO_LARGE 8 (past
+// U+10FFFF), SURROGATE 16, OVERLONG_2 32, TOO_LARGE_1000 and OVERLONG_4 64, TWO_CONTS 128 (two
+// continuation bytes, which a lead two or three bytes back must explain) [from simdjson's
+// `utf8_lookup4_algorithm`]: the classes of the byte before by its high and its low nibble, and
+// of the byte by its high nibble.
+const LEAD_HI: [u8; 16] = [2, 2, 2, 2, 2, 2, 2, 2, 128, 128, 128, 128, 33, 1, 21, 73];
+const LEAD_LO: [u8; 16] = [
+    231,
+    163,
+    131,
+    131,
+    139,
+    203,
+    203,
+    203,
+    203,
+    203,
+    203,
+    203,
+    203,
+    219,
+    203,
+    203,
+];
+const NEXT_HI: [u8; 16] = [1, 1, 1, 1, 1, 1, 1, 1, 230, 174, 186, 186, 1, 1, 1, 1];
+
+// The error lanes of the 64 bytes `cur`, whose bytes one, two and three before are `p1`, `p2`
+// and `p3`: nonzero where a two-byte window `p1`, `cur` is no part of a well-formed sequence,
+// or where a three- or four-byte lead two or three bytes back wants a continuation byte and
+// `cur` is none, or the reverse.
+fn errors(
+    cur: Simd<u8, 64>,
+    p1: Simd<u8, 64>,
+    p2: Simd<u8, 64>,
+    p3: Simd<u8, 64>,
+) -> Simd<u8, 64> with Lookup {
+    let lead_hi = Simd::from_array(LEAD_HI);
+    let lead_lo = Simd::from_array(LEAD_LO);
+    let next_hi = Simd::from_array(NEXT_HI);
+    let hi = Lookup.lookup64(p1 >> 4, lead_hi);
+    let sc = hi & Lookup.lookup64(p1, lead_lo) & Lookup.lookup64(cur >> 4, next_hi);
+    let must = p2.saturating_sub(Simd::splat(0x60)) | p3.saturating_sub(Simd::splat(0x70));
+    (must & Simd::splat(0x80)) ^ sc
+}
+
+// [`errors`] over 32 lanes. No function is generic over a lane count, so each width has its
+// copy.
+fn errors32(
+    cur: Simd<u8, 32>,
+    p1: Simd<u8, 32>,
+    p2: Simd<u8, 32>,
+    p3: Simd<u8, 32>,
+) -> Simd<u8, 32> with Lookup {
+    let lead_hi = Simd::from_array(LEAD_HI);
+    let lead_lo = Simd::from_array(LEAD_LO);
+    let next_hi = Simd::from_array(NEXT_HI);
+    let hi = Lookup.lookup32(p1 >> 4, lead_hi);
+    let sc = hi & Lookup.lookup32(p1, lead_lo) & Lookup.lookup32(cur >> 4, next_hi);
+    let must = p2.saturating_sub(Simd::splat(0x60)) | p3.saturating_sub(Simd::splat(0x70));
+    (must & Simd::splat(0x80)) ^ sc
+}
+
+// [`errors`] over 16 lanes.
+fn errors16(
+    cur: Simd<u8, 16>,
+    p1: Simd<u8, 16>,
+    p2: Simd<u8, 16>,
+    p3: Simd<u8, 16>,
+) -> Simd<u8, 16> with Lookup {
+    let lead_hi = Simd::from_array(LEAD_HI);
+    let lead_lo = Simd::from_array(LEAD_LO);
+    let next_hi = Simd::from_array(NEXT_HI);
+    let hi = Lookup.lookup16(p1 >> 4, lead_hi);
+    let sc = hi & Lookup.lookup16(p1, lead_lo) & Lookup.lookup16(cur >> 4, next_hi);
+    let must = p2.saturating_sub(Simd::splat(0x60)) | p3.saturating_sub(Simd::splat(0x70));
+    (must & Simd::splat(0x80)) ^ sc
+}
+
+// `valid_up_to` below 16 bytes: two words' ASCII test, then the bytes zero-padded into one
+// 16-lane check, whose zero lanes after the last byte are ASCII, so a sequence cut by the end
+// is an error there.
+fn tiny(b: &[u8]) -> usize with Lookup ensures result <= b.len {
+    let n = b.len();
+    let w: u64 = if 8 <= n {
+        load_le::<u64>(b, 0) | load_le::<u64>(b, n - 8)
+    } else if 4 <= n {
+        u64::from(load_le::<u32>(b, 0) | load_le::<u32>(b, n - 4))
+    } else if 2 <= n {
+        u64::from(load_le::<u16>(b, 0) | load_le::<u16>(b, n - 2))
+    } else if 1 <= n {
+        u64::from(b[0])
+    } else {
+        0
+    };
+    if w & 0x8080808080808080 == 0 { return n };
+    let a = [0u8; 32];
+    let t = &mut a[..];
+    if 32 <= t.len() && n < 16 {
+        if 8 <= n {
+            store_le(t, 16, load_le::<u64>(b, 0));
+            store_le(t, n + 8, load_le::<u64>(b, n - 8));
+        } else if 4 <= n {
+            store_le(t, 16, load_le::<u32>(b, 0));
+            store_le(t, n + 12, load_le::<u32>(b, n - 4));
+        } else if 2 <= n {
+            store_le(t, 16, load_le::<u16>(b, 0));
+            store_le(t, n + 14, load_le::<u16>(b, n - 2));
+        } else if 1 <= n {
+            t[16] = b[0];
+        };
+        let e = errors16(
+            Simd::<u8, 16>::load(t, 16),
+            Simd::<u8, 16>::load(t, 15),
+            Simd::<u8, 16>::load(t, 14),
+            Simd::<u8, 16>::load(t, 13),
+        );
+        let m = !e.simd_eq(Simd::splat(0)).to_bits() & 0xffff;
+        if m == 0 { return n };
+        return exact(b, m.trailing_zeros().wrap::<usize>());
+    };
+    walk(b, 0)
+}
+
+// The walk from the sequence boundary before byte `i` of `b` (its end, if `i` is past it), where
+// a check found the first error: `b[..i]` is UTF-8 but for a sequence its end may cut.
+fn exact(b: &[u8], i: usize) -> usize ensures result <= b.len {
+    let n = b.len();
+    walk(b, back(b, if i < n { i } else { n }))
+}
+
+// `valid_up_to` from 16 to 63 bytes: two vectors' ASCII test, then the bytes zero-padded into
+// one 32-lane check per 32 bytes, which a loop holds once.
+fn short(b: &[u8]) -> usize with Lookup ensures result <= b.len {
+    let n = b.len();
+    if 16 <= n && n < 64 {
+        let high = if 32 <= n {
+            (Simd::<u8, 32>::load(b, 0) | Simd::<u8, 32>::load(b, n - 32)).simd_ge(
+                Simd::splat(128),
+            ).any()
+        } else {
+            (Simd::<u8, 16>::load(b, 0) | Simd::<u8, 16>::load(b, n - 16)).simd_ge(
+                Simd::splat(128),
+            ).any()
+        };
+        if !high { return n };
+        let a = [0u8; 80];
+        let t = &mut a[..];
+        if 80 <= t.len() {
+            if 32 <= n {
+                Simd::store(t, 16, Simd::<u8, 32>::load(b, 0));
+                Simd::store(t, n - 16, Simd::<u8, 32>::load(b, n - 32));
+            } else {
+                Simd::store(t, 16, Simd::<u8, 16>::load(b, 0));
+                Simd::store(t, n, Simd::<u8, 16>::load(b, n - 16));
+            };
+            // Each window's zero lanes after the view are ASCII, so one cuts no sequence unseen,
+            // but a view of 32 bytes fills its window and its end is tested apart.
+            let k: usize = 16;
+            while k < n + 16 && 16 <= k && k <= 48 {
+                let e = errors32(
+                    Simd::<u8, 32>::load(t, k),
+                    Simd::<u8, 32>::load(t, k - 1),
+                    Simd::<u8, 32>::load(t, k - 2),
+                    Simd::<u8, 32>::load(t, k - 3),
+                );
+                let m = !e.simd_eq(Simd::splat(0)).to_bits() & 0xffffffff;
+                if m != 0 { return exact(b, (k - 16) +% m.trailing_zeros().wrap::<usize>()) };
+                k += 32;
+            }
+            if n == 32 && cut_at_end(b) { return exact(b, n) };
+            return n;
+        };
+    };
+    walk(b, 0)
+}
+
+/// The iterator [`chars_lossy`] returns: the characters of a byte view, first to last, U+FFFD
+/// for each maximal invalid subpart. It borrows the view and nothing else, so it is `copy`.
+pub struct CharsLossy: copy {
+    b: &[u8],
+    i: usize,
+}
+
+/// The characters of `b` as UTF-8, with U+FFFD in place of each maximal subpart that is not
+/// (Unicode's "substitution of maximal subparts", which Rust's `from_utf8_lossy` and
+/// `String::push_utf8_lossy` follow), so any bytes iterate as text with no allocation: what
+/// `Str::chars` and `String::chars` are for text known to be valid. O(1) a character.
+pub fn chars_lossy(b: &[u8]) -> CharsLossy {
+    CharsLossy { b, i: 0 }
+}
+
+impl CharsLossy {
+    /// The byte offset of the next character: `b.len()` once every one has been pulled.
+    pub fn offset(&self) -> usize {
+        self.i
+    }
+}
+
+impl Iterator for CharsLossy {
+    type Item = char;
+
+    fn next(&mut self) -> Option<char> {
+        let b = self.b;
+        let i = self.i;
+        if i >= b.len() { return None };
+        match char_at(b, i) {
+            Some((c, w)) => {
+                self.i = i +% w;
+                Some(c)
+            },
+            None => {
+                self.i = i +% subpart_at(b, i);
+                Some('\u{FFFD}')
+            },
+        }
+    }
+}
+
+// The length of the character `chars_lossy` reads at `i`: the well-formed sequence's, else the
+// maximal subpart's (at least one byte).
+fn unit_at(b: &[u8], i: usize) -> usize {
+    let w = seq_at(b, i);
+    if w == 0 { subpart_at(b, i) } else { w }
+}
+
+/// The number of characters [`chars_lossy`] yields for `b`: one for each well-formed sequence
+/// and one for each maximal invalid subpart (Rust's `String::from_utf8_lossy(b).chars().count()`),
+/// with no allocation. Each valid run is counted by its lead bytes after one [`valid_up_to`]
+/// check. O(`b.len()`).
+pub fn char_count(b: &[u8]) -> usize {
+    let n = b.len();
+    let c = 0usize;
+    let i = 0usize;
+    while i < n {
+        let e = i +% valid_up_to(&b[i..]);
+        for k in i..e { if k < n && !is_cont(b[k]) { c +%= 1 } };
+        i = e;
+        if i < n {
+            c +%= 1;
+            i +%= subpart_at(b, i)
+        }
+    };
+    c
+}
+
+/// The largest character boundary at most `i`: Rust's `str::floor_char_boundary` (1.91) when
+/// `b` is UTF-8, and `b.len()` for an `i` past the end, as Rust's. Over any bytes a boundary is
+/// an offset where [`chars_lossy`] starts a character, or the end, so a cut there splits no
+/// well-formed sequence and no invalid subpart. O(1): it looks at most three bytes back.
+pub fn floor_char_boundary(b: &[u8], i: usize) -> usize ensures result <= b.len {
+    let n = b.len();
+    if i >= n { return n };
+    let d = 0usize;
+    while d <= 3 && d <= i {
+        let j = i -% d;
+        if j < n && !is_cont(b[j]) {
+            if i < j +% unit_at(b, j) { return j };
+            return i
+        };
+        d +%= 1
+    };
+    // Four continuation bytes end at `i`: no sequence or subpart reaches it, so it starts one.
+    i
+}
+
+/// The smallest character boundary at least `i`: Rust's `str::ceil_char_boundary` (1.91) when
+/// `b` is UTF-8, and `b.len()` for an `i` past the end, as Rust's. A boundary is as
+/// [`floor_char_boundary`] defines it. O(1).
+pub fn ceil_char_boundary(b: &[u8], i: usize) -> usize ensures result <= b.len {
+    let n = b.len();
+    if i >= n { return n };
+    let j = floor_char_boundary(b, i);
+    if j == i { return i };
+    let e = j +% unit_at(b, j);
+    if e <= n { e } else { n }
+}

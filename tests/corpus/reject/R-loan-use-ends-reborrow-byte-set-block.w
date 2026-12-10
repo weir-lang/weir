@@ -1,0 +1,11 @@
+// corpus.md §5.S.4 R-loan-use-ends-reborrow-byte-set-block ❌ R-Loan: `w = &*m`, a reborrow through `m`, is held across a use of `m` itself: `byte_set[p]({ m }, …)` moves `m` into a block, which ends `w` (clause 14, a use of an `&mut` ends the reborrows taken through it), and `w` is read after (hole H1's reborrow form, decision 7181; decisions 7180, 7200)
+// Accepted at `bd8dc47bf`, where the run reads `w` after the write (frozen-referent): the ExclusiveProbe reborrow variant of the round's LoanAudit p56-byte-set-block (spikes/r7100-loan/audit/reborrow/). A-loan-reborrow-read-before-byte-set-block is the neighbour: the reborrow read before `m` is used.
+//~ ERROR R-Loan @10
+//~ UNCHECKED violation frozen-referent
+fn main[p: Panic]() -> u8 {
+    let b = bytes_new(4);
+    let m = &mut b;
+    let w = &*m;
+    byte_set[p]({ m }, 0usize, 7u8);
+    byte_at[p](w, 0usize)
+}

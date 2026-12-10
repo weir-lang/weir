@@ -1,0 +1,191 @@
+// How `std::codec` reads a string's text (`Decoder::copy_text`): appended to the caller's
+// `String` with no second UTF-8 check where the reader vouches for it, else `false` and the
+// bytes read by `copy_str`/`read_into` and checked. `Probe` performs the protocol by hand and says
+// which path each string took and what it read: JSON's reader appends from the view its index
+// checked (a string from the text's first byte past ASCII on), checks one before it itself, and
+// unescapes an escaped one into the string; past the text's UTF-8 prefix, in a byte string or
+// with no room it answers `false`. The binary reader checks and appends; the zero reader answers
+// `false`. Then `String` itself through `from_json` and `from_bytes`: ASCII, 2-, 3- and 4-byte
+// text, with and without escapes, and the empty string, each as it was before the op existed.
+use std::buf::{Buf};
+use std::codec::{Decode, Decoder, ByteBuf, DecodeError, ZeroReader, to_bytes, from_bytes, to_json, from_json};
+use std::string::{String, println};
+
+// A string read as a `String` decode reads it, saying whether `copy_text` appended it; with
+// `room` false the string has no spare capacity.
+struct Probe {
+    text: Bool,
+    s: String,
+}
+
+fn probe(room: Bool) -> Probe with Decoder, Alloc {
+    let n = read_str();
+    let s = if room { String::with_capacity(n) } else { String::new() };
+    let text = copy_text(n, &mut s);
+    if !text {
+        let b: Buf<u8> = Buf::with_capacity(n);
+        if !copy_str(n, &mut b) {
+            for _i in 0..n { b.push(0) };
+            read_into(b.as_bytes_mut())
+        };
+        s.push_utf8_lossy(b.as_bytes())
+    };
+    Probe { text: text, s: s }
+}
+
+impl Decode for Probe {
+    fn decode() -> Probe with Decoder, Alloc {
+        probe(true)
+    }
+}
+
+// As `Probe`, with no room in the string.
+struct Tight {
+    p: Probe,
+}
+
+impl Decode for Tight {
+    fn decode() -> Tight with Decoder, Alloc {
+        Tight { p: probe(false) }
+    }
+}
+
+// A byte string offered to `copy_text`, which never takes one.
+struct Raw {
+    text: Bool,
+}
+
+impl Decode for Raw {
+    fn decode() -> Raw with Decoder, Alloc {
+        let n = read_bytes();
+        let s = String::with_capacity(n);
+        let text = copy_text(n, &mut s);
+        let b: Buf<u8> = Buf::with_capacity(n);
+        if !copy_str(n, &mut b) {
+            for _i in 0..n { b.push(0) };
+            read_into(b.as_bytes_mut())
+        };
+        Raw { text: text }
+    }
+}
+
+fn say(how: Str, p: &Probe) with Alloc, Stdout {
+    let s = String::from_str(how);
+    s.push_str(if p.text { ": text " } else { ": copied " });
+    s.push_utf8_lossy(to_json(&p.s).as_bytes());
+    s.println()
+}
+
+fn say_err(e: &DecodeError) with Alloc, Stdout {
+    let s = String::new();
+    s.push_fmt(e);
+    s.println()
+}
+
+fn say_probe(how: Str, r: Result<Probe, DecodeError>) with Alloc, Stdout {
+    match r {
+        Ok(p) => say(how, &p),
+        Err(e) => say_err(&e),
+    }
+}
+
+fn say_probes(how: Str, r: Result<Buf<Probe>, DecodeError>) with Alloc, Stdout {
+    match r {
+        Ok(ps) => for p in &ps { say(how, p) },
+        Err(e) => say_err(&e),
+    }
+}
+
+fn tight(r: Result<Tight, DecodeError>) -> Result<Probe, DecodeError> {
+    match r {
+        Ok(Tight { p }) => Ok(p),
+        Err(e) => Err(e),
+    }
+}
+
+fn say_string(r: Result<String, DecodeError>) with Alloc, Stdout {
+    match r {
+        Ok(s) => println(&to_json(&s)),
+        Err(e) => say_err(&e),
+    }
+}
+
+fn main() -> Int with Alloc, Stdout {
+    // JSON: an ASCII text (each string checked by the reader), then a text whose first byte past
+    // ASCII is in its second string (the first checked, the rest from the index's view).
+    say_probe("json ascii", from_json::<Probe>(b"\"hello\""));
+    say_probe("json first wide", from_json::<Probe>(b"\"h\xc3\xa9llo\""));
+    say_probes(
+        "json",
+        from_json::<Buf<Probe>>(
+            b"[\"abc\", \"a\\\"b\\u00e9\", \"\xc3\xa9t\xc3\xa9\", \"\xe2\x82\xac5\", \"\xf0\x9f\x98\x80!\", \"\", \"a\\u00e9\\n\", \"\\ud83d\\ude00\xc3\xa9\", \"tab\\t\xe2\x82\xac\\/\"]",
+        ),
+    );
+    say_probe("json, no room", tight(from_json::<Tight>(b"\"h\xc3\xa9llo\"")));
+    say_probe("json escape, no room", tight(from_json::<Tight>(b"\"\xc3\xa9\\n\"")));
+    say_probe("json empty, no room", tight(from_json::<Tight>(b"\"\"")));
+    // Past the text's UTF-8 prefix the reader cannot vouch: the string is read and checked.
+    say_probes("json past utf-8", from_json::<Buf<Probe>>(b"[\"\xc3\xa9\", \"a\xffb\", \"c\"]"));
+    let bytes = to_json(&ByteBuf { bytes: to_bytes(&7u8) });
+    match from_json::<Raw>(bytes.as_bytes()) {
+        Ok(r) => println(&r.text),
+        Err(e) => say_err(&e),
+    };
+    // Binary: the bytes checked, then appended; not UTF-8, or no room, read and checked.
+    let hello = to_bytes(&String::from_str("h\u{e9}llo \u{20ac}\u{1f600}"));
+    say_probe("binary", from_bytes::<Probe>(hello.as_bytes()));
+    say_probe("binary, no room", tight(from_bytes::<Tight>(hello.as_bytes())));
+    say_probe("binary not utf-8", from_bytes::<Probe>(b"\x02\x00\x00\x00\x00\x00\x00\x00a\xff"));
+    say_probe("binary empty", from_bytes::<Probe>(b"\x00\x00\x00\x00\x00\x00\x00\x00"));
+    // The zero reader.
+    let z = with ZeroReader::<Probe> { Some(Probe::decode()) };
+    if let Some(p) = z { say("zero", &p) };
+    // `String` through each path.
+    say_string(from_json::<String>(b"\"plain ascii\""));
+    match from_json::<Buf<String>>(
+        b"[\"x\", \"\xc3\xa9\xe2\x82\xac\xf0\x9f\x98\x80\", \"a\\u00e9\"]",
+    ) {
+        Ok(v) => println(&to_json(&v)),
+        Err(e) => say_err(&e),
+    };
+    say_string(from_json::<String>(b"\"\xc3\xa9\xe2\x82\xac\xf0\x9f\x98\x80\""));
+    say_string(from_json::<String>(b"\"\\u00e9\\u20ac\\ud83d\\ude00 \xc3\xa9\""));
+    say_string(from_json::<String>(b"\"\""));
+    say_string(from_json::<String>(b"\"a\xffb\""));
+    say_string(from_bytes::<String>(hello.as_bytes()));
+    say_string(from_bytes::<String>(b"\x02\x00\x00\x00\x00\x00\x00\x00a\xff"));
+    0
+}
+//> json ascii: text "hello"
+//> json first wide: text "héllo"
+//> json: text "abc"
+//> json: text "a\"bé"
+//> json: text "été"
+//> json: text "€5"
+//> json: text "😀!"
+//> json: text ""
+//> json: text "aé\n"
+//> json: text "😀é"
+//> json: text "tab\t€/"
+//> json, no room: copied "héllo"
+//> json escape, no room: copied "é\n"
+//> json empty, no room: text ""
+//> json past utf-8: text "é"
+//> json past utf-8: copied "a�b"
+//> json past utf-8: copied "c"
+//> false
+//> binary: text "héllo €😀"
+//> binary, no room: copied "héllo €😀"
+//> binary not utf-8: copied "a�"
+//> binary empty: text ""
+//> zero: copied ""
+//> "plain ascii"
+//> ["x","é€😀","aé"]
+//> "é€😀"
+//> "é€😀 é"
+//> ""
+//> expected UTF-8 at line 1 column 6
+//> "héllo €😀"
+//> expected UTF-8 at byte 10
+//> outcome: value 0
+//> trace:

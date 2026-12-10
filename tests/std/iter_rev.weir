@@ -1,0 +1,91 @@
+// `std::iter`'s back end (decision 10540): `rev()` over the range iterators (an inclusive one
+// ending at its type's maximum and starting at its minimum), a slice's, an array's, a `Buf`'s
+// and a `Deque`'s iterators; `next` and `next_back` meeting in the middle with no item twice;
+// `rfind`, `nth_back`, `rfold` and `rposition` pulling from the back no further than their
+// answer (each pull traced by `seen`); `enumerate().rev()` numbering from the front; `map`,
+// `filter`, `chain` and `copied` reversed; `rev().rev()`; and `len` of the exact-size ones.
+use std::buf::{Buf};
+use std::deque::{Deque};
+use std::iter::{rposition};
+use std::test::{assert, assert_eq};
+
+fn seen(x: &Int) -> Int {
+    event(match *x {
+        1 => "1",
+        2 => "2",
+        3 => "3",
+        4 => "4",
+        5 => "5",
+        _ => "?",
+    });
+    *x
+}
+
+fn main() -> Int with Alloc, Panic {
+    let down: Buf<Int> = (0..5).iter().rev().collect();
+    assert_eq(down, Buf::from_slice(&[4, 3, 2, 1, 0]));
+    assert_eq((5..0).iter().rev().count(), 0usize);
+    let top: Buf<u8> = (253u8..=255u8).iter().rev().collect();
+    assert(top.len() == 3 && top[0] == 255u8 && top[2] == 253u8, "down from the maximum");
+    let bottom: Buf<u8> = (0u8..=1u8).iter().rev().collect();
+    assert(bottom.len() == 2 && bottom[0] == 1u8 && bottom[1] == 0u8, "down to the minimum");
+    assert_eq((3..=2).iter().rev().count(), 0usize);
+    // Both ends of one iterator: no item twice, none lost.
+    let r = (1..=5).iter();
+    assert_eq(r.next(), Some(1));
+    assert_eq(r.next_back(), Some(5));
+    assert_eq(r.next_back(), Some(4));
+    assert_eq(r.next(), Some(2));
+    assert_eq(r.next(), Some(3));
+    assert(r.next().is_none() && r.next_back().is_none(), "met in the middle");
+
+    let xs = [1, 2, 3, 4, 5];
+    let s = &xs[..];
+    let back: Buf<Int> = s.iter().rev().copied().collect();
+    assert_eq(back, Buf::from_slice(&[5, 4, 3, 2, 1]));
+    let it = s.iter();
+    assert_eq(it.len(), 5usize);
+    assert_eq(*it.next_back().unwrap(), 5);
+    assert_eq(*it.next().unwrap(), 1);
+    assert_eq(it.len(), 3usize);
+    assert_eq(it.rev().copied().sum(), 9);
+    event("rfind");
+    assert_eq(s.iter().map(seen).rfind(|x| *x < 4).unwrap(), 3);
+    event("nth_back");
+    assert_eq(s.iter().map(seen).nth_back(1).unwrap(), 4);
+    assert(s.iter().nth_back(5).is_none(), "past the front");
+    event("rposition");
+    assert_eq(rposition(&mut s.iter().map(seen), |x: Int| x % 2 == 0), Some(3usize));
+    event("rfold");
+    let digits = s.iter().rfold(0, |acc, x| { *acc = *acc *% 10 +% *x });
+    assert_eq(digits, 54321);
+
+    let v: Buf<Int> = Buf::from_slice(&[10, 20, 30]);
+    let numbered: Buf<(usize, Int)> = v.iter().copied().enumerate().rev().collect();
+    assert_eq(numbered, Buf::from_slice(&[(2usize, 30), (1usize, 20), (0usize, 10)]));
+    let odd_back: Buf<Int> = (0..10).iter().filter(|x| *x % 2 == 1).rev().collect();
+    assert_eq(odd_back, Buf::from_slice(&[9, 7, 5, 3, 1]));
+    let both: Buf<Int> = (0..2).iter().chain((5..7).iter()).rev().map(|x| x * 10).collect();
+    assert_eq(both, Buf::from_slice(&[60, 50, 10, 0]));
+    let twice: Buf<Int> = v.iter().rev().rev().copied().collect();
+    assert(twice == v, "rev().rev() is the order itself");
+    assert_eq(v.iter().map(|x| *x).len(), 3usize);
+    assert_eq(v.iter().take(2).len(), 2usize);
+    assert_eq(v.iter().skip(5).len(), 0usize);
+    assert_eq(v.iter().zip(s.iter()).len(), 3usize);
+
+    let d: Deque<Int> = Deque::new();
+    d.push_back(2);
+    d.push_back(3);
+    d.push_front(1);
+    let dr: Buf<Int> = d.iter().rev().copied().collect();
+    assert_eq(dr, Buf::from_slice(&[3, 2, 1]));
+    assert_eq(d.iter().len(), 3usize);
+    // A descending index loop, written as one.
+    let total = 0;
+    for i in (0..xs.len()).iter().rev() { total = total * 10 + xs[i] };
+    total
+}
+
+//> outcome: value 54321
+//> trace: rfind, 5, 4, 3, nth_back, 5, 4, rposition, 5, 4, rfold

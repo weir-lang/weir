@@ -1,0 +1,87 @@
+// A log that retries a failed `sync` (systems.md §21.14; `tests/std.rs`
+// `storage_bugs_found_by_search`). On Linux since 4.13 a failed `fsync` marks the pages it could
+// not write clean and reports the error once, so the writes stay readable, a retry succeeds
+// without writing them, and a crash loses them: PostgreSQL's "fsyncgate" (2018), after which it
+// treats a failed `fsync` as fatal. A boot checks that the log holds every put it acknowledged,
+// then appends two one-byte puts, each made durable by a `sync` it retries up to three times.
+// Under `Search(2)` `weir explore` finds the history that breaks it: a sync fails (its put still
+// read, but never to be durable), the retry succeeds, the put is acknowledged, and a crash before
+// the next op finds the log a byte short (value -2). Stopping at the first failed sync instead
+// (`tests/std.rs` makes that change) passes every history.
+use std::fs::{Fs, Dir, Writer};
+use std::error::{ErrorKind};
+use std::memfs::{MemTree, root};
+use std::sim::{disk_world, Disk, Draws};
+
+const PUTS: usize = 2;
+
+// Syncs `f`, trying up to three times: the bug, since no sync after a failure makes its writes
+// durable.
+fn sync_log(f: &Writer) -> Result<Unit, ErrorKind> with Fs {
+    let r: Result<Unit, ErrorKind> = Err(InputOutputError);
+    let tries = 0;
+    let synced = false;
+    while !synced && tries < 3 {
+        match f.sync() {
+            Ok(_) => {
+                r = Ok(());
+                synced = true
+            },
+            Err(e) => r = Err(e),
+        };
+        tries += 1
+    };
+    r
+}
+
+// The puts still to make after the `n` the log holds, each acknowledged once `sync_log` answers:
+// how many the log then holds, -1 when the disk failed one (the boot stops there).
+fn append(f: &Writer, n: usize, acked: &Atomic<Int>) -> Int with Fs {
+    let one = [0u8; 1];
+    let i = n;
+    let failed = false;
+    while !failed && i < PUTS {
+        one[0] = i.wrap::<u8>() +% 1;
+        match f.write_at(&one, i) {
+            Ok(1) => match sync_log(f) {
+                Ok(_) => {
+                    i +%= 1;
+                    acked.store(i.wrap::<Int>(), SeqCst)
+                },
+                Err(_) => failed = true,
+            },
+            _ => failed = true,
+        }
+    };
+    if failed { -1 } else { i.wrap::<Int>() }
+}
+
+// One boot: -2 when the log lost a put it acknowledged, else `append`'s answer.
+fn work(d: &Dir, acked: &Atomic<Int>) -> Int with Fs {
+    let Ok(f) = d.open_or_create(b"log") else { return -1 };
+    // The log's name, durable before any put: a failed directory sync is fatal too.
+    let r = match d.sync() {
+        Ok(_) => match f.size() {
+            Ok(n) => if n.wrap::<Int>() < acked.load(SeqCst) { -2 } else { append(&f, n, acked) },
+            Err(_) => -1,
+        },
+        Err(_) => -1,
+    };
+    let _c = f.close();
+    r
+}
+
+fn boot(acked: &Atomic<Int>) -> Int with MemTree {
+    match root() {
+        Ok(d) => work(&d, acked),
+        Err(_) => -1,
+    }
+}
+
+fn main() -> Int with Alloc, Loopback, Panic {
+    let acked = atomic(0);
+    disk_world(Draws::Search(2), Disk { fail: 1, short: 0, full: 0, crash: 1 }, || boot(&acked))
+}
+
+//> outcome: value 2
+//> trace:

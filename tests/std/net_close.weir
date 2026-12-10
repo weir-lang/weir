@@ -1,0 +1,139 @@
+// How a `std::net` connection closes when its task does not finish normally, under `Evented`:
+// a server task that panics mid-connection under its own `Panic` handler unwinds, and its
+// `Socket`'s glue closes the descriptor, so the client reads end of stream; a client that
+// panics holding a bare `Fd` closes it in its `on_abort` block, so the server reads end of
+// stream; a client that drops its `Socket` without sending closes it, so the server reads end of
+// stream; and a connect nobody listens for fails, `ConnectionRefused`. `close` is `linear`, so
+// none of these closes can itself be cancelled.
+use std::net::{Addr, Net, Evented, Socket, accept, connect, recv, send, close};
+
+const PORT: u16 = 18321;
+const UNUSED: u16 = 18322;
+
+// A connection task's own `Panic`: it counts the panic, which unwinds the task. It prints
+// nothing: the unwinding closes the connection, and the peer's task, which may run on the other
+// worker, prints at once.
+handler ConnPanic(hit: &Atomic<Int>): shared for Panic {
+    raise fn panic(_m: Str) {
+        let _n = self.hit.fetch_add(1, SeqCst);
+    }
+}
+
+// Reads one byte and then fails.
+fn serve_then_panic(s: Socket) with Net, p: Panic {panic: raise} portable {
+    let b = [0u8; 1];
+    let _r = recv(&s.fd, &mut b);
+    p.panic("server panicked")
+}
+
+// Reads until end of stream: the count read.
+fn drain(fd: &Fd) -> Int with Net {
+    let b = [0u8; 8];
+    let total = 0;
+    let open = true;
+    while open {
+        match recv(fd, &mut b) {
+            Ok(n) => { if n == 0 { open = false } else { total = total +% n.wrap::<Int>() } },
+            Err(_) => open = false,
+        }
+    };
+    total
+}
+
+// Sends one byte, then reads to end of stream, which the server's unwinding causes.
+fn client_sees_eof(port: u16) with Net {
+    match connect(Addr::loopback(port)) {
+        Ok(fd) => {
+            let s = Socket { fd: fd };
+            let b = [0u8; 1];
+            let _r = send(&s.fd, &b);
+            if drain(&s.fd) == 0 { event("client read end of stream") }
+        },
+        Err(_) => event("connect failed"),
+    }
+}
+
+// Panics holding a bare descriptor; the `on_abort` block closes it.
+fn client_panics(port: u16) with Net, p: Panic {panic: raise} portable {
+    match connect(Addr::loopback(port)) {
+        Ok(fd) => {
+            { p.panic("client panicked") } on_abort {
+                close(fd);
+            };
+            close(fd);
+        },
+        Err(_) => event("connect failed"),
+    }
+}
+
+// Connects and closes at once, through the `Socket`'s drop.
+fn client_leaves(port: u16) with Net {
+    match connect(Addr::loopback(port)) {
+        Ok(fd) => {
+            let _s = Socket { fd: fd };
+        },
+        Err(_) => event("connect failed"),
+    }
+}
+
+// The server reads to end of stream.
+fn server_sees_eof(l: &Fd, what: Str) with Net {
+    match accept(l) {
+        Ok(c) => {
+            let s = Socket { fd: c };
+            if drain(&s.fd) == 0 { event(what) }
+        },
+        Err(_) => event("accept failed"),
+    }
+}
+
+// A connect to a port nobody listens on: 1 when it is refused, 0 for another answer.
+fn refused(port: u16) -> Int with Net {
+    match connect(Addr::loopback(port)) {
+        Ok(fd) => {
+            close(fd);
+            0
+        },
+        Err(ConnectionRefused) => 1,
+        Err(_) => 0,
+    }
+}
+
+fn main() -> Int with Alloc, Panic, Reactor, Sys, Threads {
+    match sys_run(op_listen(0x7f000001, PORT, 8)) {
+        Ok(l) => {
+            let panics = atomic(0);
+            with Evented(slots(), 2, atomic(false)) {
+                spawn(|| -> Unit {
+                    match accept(&l) {
+                        Ok(c) => with ConnPanic(&panics) { serve_then_panic(Socket { fd: c }) },
+                        Err(_) => event("accept failed"),
+                    }
+                });
+                spawn(|| -> Unit { client_sees_eof(PORT) })
+            };
+            with Evented(slots(), 2, atomic(false)) {
+                spawn(|| -> Unit {
+                    server_sees_eof(&l, "server read end of stream after a panic")
+                });
+                spawn(|| -> Unit { with ConnPanic(&panics) { client_panics(PORT) } })
+            };
+            with Evented(slots(), 2, atomic(false)) {
+                spawn(|| -> Unit { server_sees_eof(&l, "server read end of stream after a drop") });
+                spawn(|| -> Unit { client_leaves(PORT) })
+            };
+            let e = atomic(0);
+            with Evented(slots(), 2, atomic(false)) {
+                spawn(|| -> Unit {
+                    let _x = e.fetch_add(refused(UNUSED), SeqCst);
+                })
+            };
+            sys_run(op_close(l));
+            panics.load(SeqCst) * 1000 + e.load(SeqCst)
+        },
+        Err(e) => e,
+    }
+}
+
+//> outcome: value 2001
+//> trace: client read end of stream, server read end of stream after a panic, server read end of stream after a drop

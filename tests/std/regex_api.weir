@@ -1,0 +1,233 @@
+// std::regex's API beyond the corpus (tests/std/regex_corpus.weir): `shortest_match`, `find_at`,
+// named groups and `expand`, `replace*`, `Split::with_limit`, `escape`, the errors, a DFA of
+// many states, a Unicode word boundary past ASCII, `clone`, and a regex in an arena. Unless a
+// line says otherwise, each expected value was printed by the regex crate 1.13.2 (`regex::bytes`) for the same pattern and haystack.
+use std::buf::{Buf};
+use std::debug::{debug_string};
+use std::regex::{CaptureLocations, Error, ErrorKind, Match, Matches, Regex, Split, escape, is_meta_character};
+use std::string::{String};
+use std::test::{assert, assert_eq};
+
+fn compile(p: &[u8]) -> Regex with Alloc, Panic {
+    match Regex::new(p) {
+        Ok(re) => re,
+        Err(_e) => Panic.panic("does not compile"),
+    }
+}
+
+fn error_of(p: &[u8]) -> Error with Alloc, Panic {
+    match Regex::new(p) {
+        Ok(_re) => Panic.panic("compiles"),
+        Err(e) => e,
+    }
+}
+
+fn span(m: Option<Match>) -> Option<(usize, usize)> {
+    match m {
+        Some(m) => Some((m.start(), m.end())),
+        None => None,
+    }
+}
+
+// The pieces `Split` answers, joined by `|`.
+fn pieces(re: &mut Regex, hay: &[u8], limit: usize) -> Buf<u8> with Alloc {
+    let out: Buf<u8> = Buf::new();
+    let sp = if limit == 0 { Split::new() } else { Split::with_limit(limit -% 1) };
+    let first = true;
+    while let Some(p) = sp.next(re, hay) {
+        if !first { out.push(b'|') };
+        first = false;
+        out.extend_from_bytes(p);
+    }
+    out
+}
+
+#[test]
+fn shortest_match_stops_at_the_first_end() with Alloc, Panic, Free {
+    let re = compile(b"a+");
+    // The crate's documented example: `a+` on `aaaaa` ends at 1.
+    assert_eq(re.shortest_match(b"aaaaa"), Some(1));
+    assert_eq(re.shortest_match_at(b"xaaa", 2), Some(3));
+    assert_eq(span(re.find(b"aaaaa")), Some((0, 5)));
+    assert(re.is_match(b"xa"), "is_match");
+    assert(!re.is_match(b"xyz"), "no a");
+}
+
+#[test]
+fn find_at_sees_the_bytes_before_it() with Alloc, Panic, Free {
+    let re = compile(b"\\bab");
+    assert_eq(span(re.find_at(b"xab ab", 1)), Some((4, 6)));
+    assert_eq(span(re.find_at(b"ab", 2)), None);
+    assert_eq(span(re.find_at(b"ab", 3)), None);
+    assert(!re.is_match_at(b"xab ab", 5), "no boundary inside ab");
+}
+
+#[test]
+fn named_groups_and_expand() with Alloc, Panic, Free {
+    let re = compile(b"(?<y>[0-9]{4})-(?<m>[0-9]{2})-(?<d>[0-9]{2})");
+    let hay = b"on 2024-11-27 and 1999-01-02";
+    assert_eq(re.captures_len(), 4);
+    assert_eq(re.capture_name(0), None);
+    assert_eq(re.capture_name(2), Some(b"m"));
+    assert_eq(re.capture_index(b"d"), Some(3));
+    assert_eq(re.capture_index(b"z"), None);
+    let locs: CaptureLocations = re.capture_locations();
+    assert_eq(span(re.captures_read(&mut locs, hay)), Some((3, 13)));
+    assert_eq(locs.get(1), Some((3, 7)));
+    assert_eq(locs.get(4), None);
+    let dst: Buf<u8> = Buf::new();
+    re.expand(&locs, hay, b"$d/$m/$y $$ $1a ${1}a $9 ${y} $ x${", &mut dst);
+    assert_eq(dst.as_bytes(), b"27/11/2024 $  2024a  2024 $ x${");
+    let again = re.captures(b"1999-01-02").expect("captures");
+    assert_eq(again.get(3), Some((8, 10)));
+}
+
+#[test]
+fn replace_forms() with Alloc, Panic, Free {
+    let re = compile(b"(?<y>[0-9]{4})-(?<m>[0-9]{2})-(?<d>[0-9]{2})");
+    let hay = b"on 2024-11-27 and 1999-01-02";
+    let out: Buf<u8> = Buf::new();
+    re.replace(hay, b"$d.$m.$y", &mut out);
+    assert_eq(out.as_bytes(), b"on 27.11.2024 and 1999-01-02");
+    let out2: Buf<u8> = Buf::new();
+    re.replace_all(hay, b"[$y]", &mut out2);
+    assert_eq(out2.as_bytes(), b"on [2024] and [1999]");
+    let out3: Buf<u8> = Buf::new();
+    re.replacen(hay, 1, b"X", &mut out3);
+    assert_eq(out3.as_bytes(), b"on X and 1999-01-02");
+}
+
+#[test]
+fn split_with_limits() with Alloc, Panic, Free {
+    let re = compile(b",");
+    assert_eq(pieces(&mut re, b"a,b,c,d", 3).as_bytes(), b"a|b,c,d");
+    assert_eq(pieces(&mut re, b"a,b", 6).as_bytes(), b"a|b");
+    assert_eq(pieces(&mut re, b"a,b", 1).as_bytes(), b"");
+    assert_eq(pieces(&mut re, b"", 0).as_bytes(), b"");
+    assert_eq(pieces(&mut re, b",a,", 0).as_bytes(), b"|a|");
+}
+
+#[test]
+fn escape_and_meta_characters() with Alloc, Panic, Free {
+    let out: Buf<u8> = Buf::new();
+    escape(b"a.b*c\\d[x]{1}", &mut out);
+    assert_eq(out.as_bytes(), b"a\\.b\\*c\\\\d\\[x\\]\\{1\\}");
+    let re = compile(out.as_bytes());
+    assert(re.is_match(b"a.b*c\\d[x]{1}"), "escaped text matches itself");
+    assert(is_meta_character('*'), "*");
+    assert(is_meta_character('~'), "~");
+    assert(!is_meta_character('%'), "%");
+    assert(!is_meta_character('a'), "a");
+}
+
+#[test]
+fn errors_say_what_kind() with Alloc, Panic, Free {
+    let e = error_of(b"(?i)([");
+    assert(e.kind() == ErrorKind::Syntax, "a syntax error");
+    assert_eq(
+        e.message(),
+        b"regex parse error:\n    (?i)([\n         ^\nerror: unclosed character class",
+    );
+    let big = error_of(b"a{100000}{100000}");
+    assert(big.kind() == ErrorKind::CompiledTooBig(10485760), "too big");
+    let d: String = debug_string(&big);
+    assert(d.eq_str("CompiledTooBig(10485760)"), "Debug of too big");
+    let d2: String = debug_string(&error_of(b"ab("));
+    assert(
+        d2.eq_str(
+            "Syntax(\n~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\nregex parse error:\n    ab(\n      ^\nerror: unclosed group\n~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\n)",
+        ),
+        "Debug of a syntax error",
+    );
+    // Not the crate's (a Rust pattern is a `&str`): std's message for bytes that are not UTF-8.
+    let bad = error_of(b"a\xffb");
+    assert_eq(
+        bad.message(),
+        b"regex parse error:\n    a\xef\xbf\xbdb\n     ^\nerror: pattern is not valid UTF-8",
+    );
+}
+
+#[test]
+fn case_insensitive_words() with Alloc, Panic, Free {
+    let re = compile(b"(?i)hello");
+    assert(re.is_match(b"Hello world"), "Hello world");
+    assert(re.is_match(b"HELLO"), "HELLO");
+    assert(!re.is_match(b"plain"), "plain");
+}
+
+// Taurcen's: a byte that starts no UTF-8 sequence matches no Unicode class.
+#[test]
+fn invalid_utf8_matches_nothing() with Alloc, Panic, Free {
+    let re = compile(b"a.b");
+    assert(!re.is_match(b"a\xffb"), "a.b on a\\xffb");
+    let re2 = compile(b"[^x]");
+    assert(!re2.is_match(b"\xff\xfe"), "[^x] on invalid bytes");
+    let re3 = compile(b"(?-u:\\xff)");
+    assert_eq(span(re3.find(b"a\xffb")), Some((1, 2)));
+}
+
+// Taurcen's: an anchored pattern answers without scanning on.
+#[test]
+fn anchored_patterns() with Alloc, Panic, Free {
+    let re = compile(b"^ab|\\Acd");
+    assert(!re.is_match(b"xxab"), "not at the start");
+    assert(re.is_match(b"cdxx"), "at the start");
+    let re2 = compile(b"(?m)^ab");
+    assert(re2.is_match(b"x\nab"), "multi-line is not anchored");
+}
+
+// A pattern whose DFA needs 2^7 states, more than its cache holds: built and dropped as the
+// search goes (tests/std/regex_long.weir thrashes it for good).
+#[test]
+fn a_dfa_with_many_states() with Alloc, Panic, Free {
+    let re = compile(b"(a|b)*a(a|b)(a|b)(a|b)(a|b)(a|b)(a|b)");
+    let h: Buf<u8> = Buf::new();
+    for i in 0..48u32 { h.push(if (i *% 7919) % 13 < 6 { b'a' } else { b'b' }) }
+    h[30] = b'x';
+    let it = Matches::new();
+    assert_eq(span(it.next(&mut re, h.as_bytes())), Some((0, 29)));
+    assert_eq(span(it.next(&mut re, h.as_bytes())), Some((31, 48)));
+    assert_eq(span(it.next(&mut re, h.as_bytes())), None);
+}
+
+// A Unicode word boundary beside a byte past ASCII: the DFA gives up, the Pike VM answers.
+#[test]
+fn unicode_word_boundary_past_ascii() with Alloc, Panic, Free {
+    let re = compile(b"(?i)\\bstra\\x{DF}e\\b");
+    assert_eq(span(re.find(b"die STRASSE und Stra\xc3\x9fe")), Some((16, 23)));
+}
+
+#[test]
+fn a_clone_searches_on_its_own() with Alloc, Panic, Free {
+    let re = compile(b"b+");
+    let other = re.clone();
+    assert_eq(span(re.find(b"abbc")), Some((1, 3)));
+    assert_eq(span(other.find(b"bb")), Some((0, 2)));
+    assert_eq(other.as_bytes(), b"b+");
+}
+
+fn in_region<r>(hay: &[u8]) -> Option<(usize, usize)> with Alloc in r {
+    let made: Result<Regex in r, Error in r> = Regex::new(b"[0-9]+");
+    match made {
+        Ok(re) => span(re.find(hay)),
+        Err(_e) => None,
+    }
+}
+
+#[test]
+fn a_regex_in_an_arena() with Alloc, Panic, Free {
+    let a = arena();
+    let got = with a { in_region(b"ab 42") };
+    assert_eq(got, Some((3, 5)));
+}
+
+fn main() -> usize with Alloc, Panic {
+    let re = compile(b"[0-9]+");
+    match re.find(b"ab 42") {
+        Some(m) => m.end(),
+        None => 0,
+    }
+}
+
+//> outcome: value 5
+//> trace:

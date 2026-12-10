@@ -1,0 +1,71 @@
+// `std::time::Instant`, `sleep` and `sleep_until` (decision 10553): typed time over `Clock`'s
+// nanoseconds, under `SimClock` and in `world`'s virtual time, where tasks written with the
+// typed helpers wake in deadline order; and an instant's arithmetic at the clock's range.
+use std::sim::{SimClock, world, Draws};
+use std::task::{Tasks};
+use std::test::{assert, assert_eq, assert_none, assert_some};
+use std::time::{Clock, Duration, Instant, sleep, sleep_until};
+
+// Library code: a typed nap, written `with Clock`, runs in a task unchanged.
+fn nap(name: Str, d: Duration) with Clock {
+    sleep(d);
+    event(name)
+}
+
+// How long a nap of `d` took on the caller's clock.
+fn timed(d: Duration) -> Duration with Clock {
+    let start = Instant::now();
+    sleep(d);
+    start.elapsed()
+}
+
+fn main() -> Int with Alloc, Panic {
+    // `SimClock` counts nanoseconds: `sleep` of a `Duration` moves it that many.
+    let took = with SimClock(0) { timed(Duration::from_millis(5)) };
+    assert_eq(took, Duration::from_millis(5));
+    let (a, b, c) = with SimClock(1000) {
+        let a = Instant::now();
+        sleep(Duration::from_nanos(-3));
+        let b = Instant::now();
+        let deadline = a.saturating_add(Duration::from_micros(2));
+        sleep_until(deadline);
+        let c = Instant::now();
+        sleep_until(a);
+        (a, b, c)
+    };
+    assert_eq(b, a);
+    assert_eq(c.duration_since(a), Duration::from_micros(2));
+    // A signed span: earlier minus later is negative, not a panic.
+    assert_eq(a.duration_since(c), Duration::from_micros(-2));
+    assert(a < c, "instants are ordered");
+    assert_eq(assert_some(a.checked_add(Duration::from_micros(2))), c);
+    assert_eq(assert_some(c.checked_sub(Duration::from_micros(2))), a);
+    assert_eq(c.saturating_sub(Duration::from_micros(2)), a);
+    let far = a.saturating_add(Duration::MAX).saturating_add(Duration::MAX);
+    assert_none(far.checked_add(Duration::NANOSECOND));
+    assert_eq(far.saturating_add(Duration::NANOSECOND), far);
+    let low = a.saturating_sub(Duration::MAX).saturating_sub(Duration::MAX);
+    assert_none(low.checked_sub(Duration::NANOSECOND));
+    assert_eq(far.duration_since(low), Duration::MAX);
+    assert_eq(low.duration_since(far), Duration::MIN);
+    assert_none(far.checked_duration_since(low));
+    assert_eq(assert_some(c.checked_duration_since(a)), Duration::from_micros(2));
+    assert_eq(f"{c:?}".as_bytes(), "Instant(3µs)".as_bytes());
+    // In `world`, tasks wake in deadline order; the clock reads the body's last wake.
+    let t = world(0, Draws::Seed(3), || {
+        spawn(|| nap("slow", Duration::from_millis(30)));
+        spawn(|| nap("fast", Duration::from_millis(10)));
+        sleep(Duration::from_millis(20));
+        event("body");
+        Instant::now().duration_since(Instant::now().saturating_sub(Duration::SECOND))
+    });
+    assert_eq(t, Duration::SECOND);
+    let ms = world(0, Draws::Seed(3), || {
+        sleep(Duration::from_millis(20));
+        Duration::from_nanos(Clock.now()).as_millis()
+    });
+    ms
+}
+
+//> outcome: value 20
+//> trace: fast, body, slow

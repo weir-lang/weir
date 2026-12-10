@@ -1,0 +1,7 @@
+# fuzz/ — AFL targets
+
+A standalone cargo-afl crate, not a member of the weir package ([docs/architecture.md](../docs/architecture.md)). A checker-accepted program that trips a monitor is a soundness hole ([CONTRIBUTING.md](../CONTRIBUTING.md) "The soundness challenge"). afl-fuzz saves an input that runs past its limit (`-t`, 10 s) as a hang, and on a loaded machine it saves inputs that finish in under half a second alone: `just fuzz-smoke` and `just fuzz` list every saved hang, then, once the campaign has ended, replay each alone on the target built without AFL's instrumentation (`fuzz/target/replay`); a hang that still exceeds 10 s, or crashes, is a finding.
+
+`just fuzz <target>` runs one target: `fuzz/afl.sh` builds the targets without a `RUSTC_WRAPPER`, seeds the text targets with the surface or Core W corpus as unchanged edits, and builds their dictionary. Shrink a `generate` crash with `WEIR_GEN_BYTES=$PWD/target/afl/<target>/out/<instance>/crashes/<id> cargo test --release --test generate` (`WEIR_GEN_IO=only` for `io`, `WEIR_GEN_FRAGMENT=1` for `kernel`); replay a `text` one with `fuzz/target/release/text <weir|w> < <crash>`.
+
+Needs cargo-afl ≥ 0.18 and its runtime built for the pinned nightly against the system LLVM of the same major version as rustc's (23: `cargo afl config --build --force`, again after each toolchain bump; `just fuzz-smoke` fails until then). Run campaigns with `TMPDIR` on disk, not tmpfs.

@@ -1,0 +1,67 @@
+// surface-only A-closure-exit-kinds ✅ `return` and `?` leave the closure literal they are written in whatever it is passed as: a `fn` callback, a `Box<dyn Fn>`, a `let`-bound closure, a closure `map` stores and its puller calls later, and a closure written inside another, whose `return` leaves the inner one only (reference.md §3.8); what each owns at the exit is dropped there
+//~ OUTCOME value 4321
+//~ TRACE g, g, g, inner, after inner, g, pull, g
+use std::fun::{};
+
+struct Guard {
+    name: Str,
+} drop {
+    event(self.name)
+}
+
+fn half(n: Int) -> Option<Int> {
+    if n > 1 { Some(n -% 1) } else { None }
+}
+
+fn call_back(x: Int, f: fn(Int) -> Option<Int>) -> Option<Int> {
+    f(x)
+}
+
+fn twice<F: Fn(Int) -> Option<Int>>(f: F, x: Int) -> Option<Int> with F::E {
+    f(x)
+}
+
+fn main() -> Int with Alloc, Panic {
+    // A `fn` callback.
+    let a = call_back(1, |x| {
+        let _g = Guard { name: "g" };
+        if x < 2 { return Some(4) };
+        None
+    });
+    // A boxed closure.
+    let boxed: Box<dyn Fn(Int) -> Option<Int>> = |x| {
+        let _g = Guard { name: "g" };
+        Some(half(x)? +% 2)
+    };
+    let b = boxed(2);
+    // A `let`-bound closure.
+    let local = |x: Int| -> Option<Int> {
+        let _g = Guard { name: "g" };
+        match x {
+            0 => return Some(2),
+            _ => None,
+        }
+    };
+    let c = local(0);
+    // A closure inside another: the inner `return` leaves the inner closure only.
+    let d = twice(|x| {
+        let inner = |m: Int| -> Option<Int> {
+            event("inner");
+            if m > 0 { return Some(1) };
+            None
+        };
+        let r = inner(x);
+        event("after inner");
+        let _g = Guard { name: "g" };
+        r
+    }, 5);
+    // A closure `map` stores, called when its iterator is pulled.
+    let it = (0..3).iter().map(|x: Int| -> Option<Int> {
+        let _g = Guard { name: "g" };
+        if x == 0 { return Some(0) };
+        half(x)
+    });
+    event("pull");
+    let e = it.next().expect("an item");
+    a.unwrap_or(9) *% 1000 +% b.unwrap_or(9) *% 100 +% c.unwrap_or(9) *% 10 +% d.unwrap_or(9) +% e.unwrap_or(9)
+}

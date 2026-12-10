@@ -1,0 +1,134 @@
+// A lost update only a preemption at an atomic operation finds (systems.md §21.17): two tasks add
+// one to a shared counter, each by a `load` and then a `store` with no suspension between. On the
+// multi-threaded executors (`Evented`, `Blocking`, `Pool`) both loads can come before either
+// store, and an increment is lost. A world runs its tasks on one thread, but under `Search(1)` a
+// task may be preempted after any atomic operation where another task could run, so
+// `weir explore --stop-on-failure` finds it with that one rare arm (`p0`), explained at the
+// `load` it came after. A `fetch_add`, or a `compare_exchange` loop, passes every history. The
+// same bug under a lock: a read in one critical section and the write in the next, found by a
+// preemption after the first; one critical section passes.
+use std::sim::{world, Draws};
+use std::test::{assert};
+
+// Adds one by a load, then a store.
+fn bump(c: &Atomic<Int>) {
+    let v = c.load(SeqCst);
+    c.store(v +% 1, SeqCst)
+}
+
+// Adds one in one atomic operation.
+fn bump_rmw(c: &Atomic<Int>) {
+    let _ = c.fetch_add(1, SeqCst);
+}
+
+// Adds one by a load and a `compare_exchange`, which fails and retries when another task changed
+// the count between.
+fn bump_cas(c: &Atomic<Int>) {
+    let v = c.load(SeqCst);
+    loop {
+        match c.compare_exchange(v, v +% 1, SeqCst, SeqCst) {
+            Ok(_) => break,
+            Err(now) => v = now,
+        }
+    }
+}
+
+fn bump_with(c: &Atomic<Int>, how: Int) {
+    if how == 0 { bump(c) } else if how == 1 { bump_rmw(c) } else { bump_cas(c) }
+}
+
+// Adds one by a read in one critical section and the write in the next: the lock is let go
+// between.
+fn bump_split(m: &Mutex<Int>) with Lock {
+    let v = m.with_lock(|x| *x);
+    m.with_lock(|x| { *x = v +% 1 })
+}
+
+// Adds one in one critical section.
+fn bump_whole(m: &Mutex<Int>) with Lock {
+    m.with_lock(|x| { *x = *x +% 1 })
+}
+
+// Two tasks bump one atomic counter in a searched world; panics unless the count is 2.
+fn atomics(how: Int) -> Int with Alloc, Panic {
+    let c = atomic(0);
+    world(0, Draws::Search(1), || {
+        spawn(|| bump_with(&c, how));
+        spawn(|| bump_with(&c, how));
+        0
+    });
+    let n = c.load(SeqCst);
+    assert(n == 2, "lost update: the count is not 2");
+    n
+}
+
+// Two tasks bump one locked counter; panics unless the count is 2.
+fn locked(split: Bool) -> Int with Alloc, Lock, Panic {
+    let m = mutex(0);
+    world(0, Draws::Search(1), || {
+        spawn(|| if split { bump_split(&m) } else { bump_whole(&m) });
+        spawn(|| if split { bump_split(&m) } else { bump_whole(&m) });
+        0
+    });
+    let n = m.with_lock(|x| *x);
+    assert(n == 2, "lost update: the count is not 2");
+    n
+}
+
+fn racy() -> Int with Alloc, Panic {
+    atomics(0)
+}
+
+fn rmw() -> Int with Alloc, Panic {
+    atomics(1)
+}
+
+fn cas() -> Int with Alloc, Panic {
+    atomics(2)
+}
+
+fn split() -> Int with Alloc, Lock, Panic {
+    locked(true)
+}
+
+fn whole() -> Int with Alloc, Lock, Panic {
+    locked(false)
+}
+
+// Two tasks bump the counter by `fetch_add`, the first then adding literals once, or once on the
+// result of another: no other task can observe an addition, but each is a built-in call, so the
+// point after the first task's `fetch_add` takes a child, which it does not when the task ends
+// there. Literals, since a local's value is read on the data-race monitor's record once a task
+// is forked, which no step fuses (`M::scalar_cell`): each `add` on two literals here is taken in
+// the turn that asks for its value (`M::fused_call`), which counts it as the plain machine does.
+fn bumped_then_added(adds: Int) -> Int with Alloc, Panic {
+    let c = atomic(0);
+    world(0, Draws::Search(1), || {
+        spawn(|| {
+            bump_rmw(&c);
+            let _ = if adds == 0 { 0 } else if adds == 1 { 2 + 1 } else { (2 + 1) + 1 };
+        });
+        spawn(|| bump_rmw(&c));
+        0
+    });
+    c.load(SeqCst)
+}
+
+fn bumped() -> Int with Alloc, Panic {
+    bumped_then_added(0)
+}
+
+fn added() -> Int with Alloc, Panic {
+    bumped_then_added(1)
+}
+
+fn added_twice() -> Int with Alloc, Panic {
+    bumped_then_added(2)
+}
+
+fn main() -> Int with Alloc, Panic {
+    racy()
+}
+
+//> outcome: value 2
+//> trace:

@@ -1,0 +1,86 @@
+// Decoding under `weir explore` (research/json-decode.md §7): the JSON and binary encodings of
+// one value, cut short or with one byte replaced at a position the search chooses (`choice`),
+// then decoded. On every path the decode ends, with `Err` or a value, and neither reader
+// panics or reads past its input (no `Panic` in any row: each index is proved in range). A cut
+// encoding never decodes (a strict prefix of one value is none); a replaced byte that still
+// decodes gives a value whose encoding decodes back to it. `name` is read by both readers'
+// one-copy string path (`Decoder::copy_str`), its UTF-8 checked after the copy. `tests/std.rs`
+// `decoders_survive_searched_corruption` explores every path and asserts each outcome is 0.
+use std::buf::{Buf};
+use std::codec::{Encode, Decode, DeriveEncode, DeriveDecode, to_json, from_json, to_bytes, from_bytes};
+use std::string::{String};
+
+enum Shape {
+    Dot,
+    Line(i16, i16),
+}
+
+impl Encode for Shape = DeriveEncode;
+
+impl Decode for Shape = DeriveDecode;
+
+struct Rec {
+    id: u16,
+    on: Bool,
+    tag: Option<u8>,
+    shape: Shape,
+    pts: Buf<i8>,
+    name: String,
+}
+
+impl Encode for Rec = DeriveEncode;
+
+impl Decode for Rec = DeriveDecode;
+
+// The byte the search puts in place of the one chosen: JSON's structural bytes, a digit, a
+// letter, a quote, a backslash, a control byte and one that is no UTF-8.
+fn replacement(k: usize) -> u8 {
+    let r = b"{}[],:\"\\0a\x01\xff";
+    if k < r.len() { r[k] } else { 32 }
+}
+
+// 0 when the chosen damage to `enc` decodes as the property says, else 1.
+fn damaged(json: Bool, enc: &[u8]) -> Int with Alloc {
+    let n = enc.len();
+    let at = choice(n.wrap::<Int>()).wrap::<usize>();
+    let cut = coin();
+    let b: Buf<u8> = Buf::new();
+    if cut {
+        if at <= enc.len() { b.extend_from_bytes(&enc[..at]) }
+    } else {
+        b.extend_from_bytes(enc);
+        if at < b.len() { b[at] = replacement(choice(12).wrap::<usize>()) }
+    };
+    let r = if json { from_json::<Rec>(b.as_bytes()) } else { from_bytes::<Rec>(b.as_bytes()) };
+    let Ok(x) = r else { return 0 };
+    if cut { return 1 };
+    let again = if json { to_json(&x) } else { to_bytes(&x) };
+    let y = if json {
+        from_json::<Rec>(again.as_bytes())
+    } else {
+        from_bytes::<Rec>(again.as_bytes())
+    };
+    let Ok(z) = y else { return 1 };
+    let third = if json { to_json(&z) } else { to_bytes(&z) };
+    if third.as_bytes() == again.as_bytes() { 0 } else { 1 }
+}
+
+fn main() -> Int with Alloc {
+    let pts: Buf<i8> = Buf::new();
+    pts.push(-1);
+    pts.push(7);
+    let x = Rec {
+        id: 300,
+        on: true,
+        tag: None,
+        shape: Line(-2, 9),
+        pts: pts,
+        name: String::from_str("hé"),
+    };
+    let j = to_json(&x);
+    let b = to_bytes(&x);
+    if coin() { damaged(true, j.as_bytes()) } else { damaged(false, b.as_bytes()) }
+}
+
+//> outcome: value 0
+//> trace:

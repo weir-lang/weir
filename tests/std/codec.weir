@@ -1,0 +1,120 @@
+// `std::codec`'s impls under the binary format: every one round-trips (decoding its encoding and
+// encoding again gives the same bytes, and `from_bytes` consumes them all), a few encodings are
+// spelled out byte by byte, and malformed or short input decodes as `None`.
+use std::buf::{Buf};
+use std::codec::{Encode, Decode, to_bytes, from_bytes};
+use std::string::{String};
+
+// 1 when `x` round-trips; else 0, tracing `name`.
+fn rt<T: Encode + Decode + drops {Alloc}>(name: Str, x: T) -> Int with Alloc {
+    let a = to_bytes(&x);
+    let ok = match from_bytes::<T>(a.as_bytes()) {
+        Ok(y) => to_bytes(&y).as_bytes() == a.as_bytes(),
+        Err(_) => false,
+    };
+    if ok {
+        1
+    } else {
+        event(name);
+        0
+    }
+}
+
+// 1 when `x` encodes as exactly `want`; else 0, tracing `name`.
+fn is<T: Encode + drops {Alloc}>(name: Str, x: T, want: &[u8]) -> Int with Alloc {
+    if to_bytes(&x).as_bytes() == want {
+        1
+    } else {
+        event(name);
+        0
+    }
+}
+
+// 1 when `b` decodes as no `T`; else 0, tracing `name`.
+fn bad<T: Decode + drops {Alloc}>(name: Str, b: &[u8]) -> Int with Alloc {
+    match from_bytes::<T>(b) {
+        Ok(_) => {
+            event(name);
+            0
+        },
+        Err(_) => 1,
+    }
+}
+
+fn scalars() -> Int with Alloc {
+    let n = rt("unit", ());
+    n = n +% rt("true", true) +% rt("false", false);
+    n = n +% rt("int", -5) +% rt("int max", 9223372036854775807);
+    n = n +% rt("i8", -7i8) +% rt("i16", -300i16) +% rt("i32", -70000i32);
+    n = n +% rt("i64", -5000000000i64) +% rt("u8", 200u8) +% rt("u16", 60000u16);
+    n = n +% rt("u32", 4000000000u32) +% rt("u64", 18446744073709551615u64);
+    n = n +% rt("usize", 12usize) +% rt("isize", -12isize) +% rt("char", 'é');
+    n +% rt("f32", 1.5f32) +% rt("f64", -0.25)
+}
+
+fn owned() -> Int with Alloc {
+    let bytes: Buf<u8> = Buf::new();
+    bytes.extend_from_bytes(b"\x00\xffab");
+    let ints: Buf<Int> = Buf::new();
+    ints.push(1);
+    ints.push(-2);
+    let empty: Buf<u8> = Buf::new();
+    let some: Option<Int> = Some(3);
+    let none: Option<Int> = None;
+    let ok: Result<Int, Bool> = Ok(4);
+    let err: Result<Int, Bool> = Err(true);
+    let n = rt("string", String::from_str("héllo")) +% rt("buf u8", bytes);
+    n = n +% rt("buf int", ints) +% rt("empty", empty) +% rt("some", some) +% rt("none", none);
+    n = n +% rt("ok", ok) +% rt("err", err) +% rt("pair", (1, true));
+    n = n +% rt("triple", (1u8, 'x', -1)) +% rt("four", (1, 2u16, 3u32, false));
+    n +% rt("five", (1, 2, 3, 4, ())) +% rt("six", (1i8, 2i16, 3i32, 4i64, 5u64, 6.0f32))
+}
+
+fn layouts() -> Int with Alloc {
+    let none: Option<u8> = None;
+    let err: Result<u8, Bool> = Err(false);
+    let n = is("int bytes", 258, b"\x02\x01\x00\x00\x00\x00\x00\x00");
+    n = n +% is("neg bytes", -1i16, b"\xff\xff") +% is("bool bytes", true, b"\x01");
+    n = n +% is("unit bytes", (), b"") +% is("char bytes", 'A', b"A\x00\x00\x00");
+    n +%= is("f64 bytes", 1.0, b"\x00\x00\x00\x00\x00\x00\xf0?");
+    n +%= is("str bytes", "hi", b"\x02\x00\x00\x00\x00\x00\x00\x00hi");
+    n +%= is("string bytes", String::from_str("hi"), b"\x02\x00\x00\x00\x00\x00\x00\x00hi");
+    n +%= is("view bytes", b"ab", b"\x02\x00\x00\x00\x00\x00\x00\x00ab");
+    n = n +% is("some bytes", Some(1u8), b"\x01\x01") +% is("none bytes", none, b"\x00");
+    n +% is("err bytes", err, b"\x01\x00\x00\x00\x00") +% is(
+        "pair bytes",
+        (1u8, 2u16),
+        b"\x01\x02\x00",
+    )
+}
+
+fn malformed() -> Int with Alloc {
+    let n = bad::<Int>("short int", b"\x01\x02\x03");
+    n +%= bad::<Int>("long int", b"\x01\x00\x00\x00\x00\x00\x00\x00\x00");
+    n = n +% bad::<Bool>("bool 2", b"\x02") +% bad::<Bool>("no bool", b"");
+    n +%= bad::<char>("surrogate", b"\x00\xd8\x00\x00");
+    n +%= bad::<char>("past max", b"\x00\x00\x11\x00");
+    n +%= bad::<String>("not utf-8", b"\x01\x00\x00\x00\x00\x00\x00\x00\xff");
+    n +%= bad::<String>("short string", b"\x05\x00\x00\x00\x00\x00\x00\x00hi");
+    n +%= bad::<String>("huge length", b"\xff\xff\xff\xff\xff\xff\xff\xffhi");
+    n +%= bad::<Buf<Int>>(
+        "short buf",
+        b"\x02\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00",
+    );
+    n = n +% bad::<Option<Int>>("option tag", b"\x02") +% bad::<Option<Int>>(
+        "short some",
+        b"\x01\x01",
+    );
+    n +%= bad::<Result<Int, Int>>(
+        "result index",
+        b"\x07\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00",
+    );
+    n +% bad::<(Int, Bool)>("short pair", b"\x01\x00\x00\x00\x00\x00\x00\x00")
+}
+
+fn main() -> Int with Alloc {
+    scalars() *% 1000000 +% owned() *% 10000 +% layouts() *% 100 +% malformed()
+}
+
+//> outcome: value 18131314
+//> trace:

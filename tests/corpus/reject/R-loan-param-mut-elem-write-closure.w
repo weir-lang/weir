@@ -1,0 +1,14 @@
+// corpus.md §5.S.2 R-loan-param-mut-elem-write-closure ❌ R-Loan: R-loan-param-mut-elem-write with the write made by a closure capturing the element, called by name (hole 9090)
+// The closure's body writes through the captured `e`, the element range lent from `*r`, where `c()` runs it: that ends `v`'s loan of `r` (R-Loan clause 15). Unchecked, frozen-referent reports the read. Since decision 13714 the shared borrow of the holder ends the element range's exclusive loan too, taken through the `&mut` it holds, so the next use of that range is a second R-Loan pair, as Rust's E0502 at the shared borrow (review r13701-closure2, rs/ew*.rs).
+//~ ERROR R-Loan @10
+//~ ERROR R-Loan @12
+//~ UNCHECKED violation frozen-referent
+use std::slice::{get_mut as elem_mut};
+fn f(r: &mut Array[2] Int) -> Int {
+    let e = elem_mut<Int>(array_view_mut(r), 0usize);
+    let v = &r;
+    let c = || -> Unit { *e = 22 };
+    c();
+    array_get(&**v, 0usize)
+}
+fn main() -> Int { let n = [1, 2]; f(&mut n) }

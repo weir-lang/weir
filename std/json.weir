@@ -1,0 +1,3616 @@
+//! JSON as a value: [`Json`] is serde_json's `Value`, built, read, changed, compared and
+//! written as serde_json 1.0.154 (default features, no `preserve_order`) does. An object is a
+//! [`Map`], its members in byte order of their keys (a [`std::btree::BTreeMap`], as serde_json's
+//! map is without `preserve_order`), a later duplicate key replacing an earlier one; a number is
+//! a [`Number`], an integer that fits a `u64`, a negative one that fits an `i64`, or a finite
+//! `f64`.
+//!
+//! Reading: [`from_slice`] (serde_json's `from_slice::<Value>`) and the [`Reader`] it drives read
+//! strict RFC 8259 text in one pass over a borrowed view, nothing copied but the strings the value
+//! keeps: at most 128 levels deep, strings checked as UTF-8 and their surrogate pairs joined,
+//! numbers parsed as serde_json parses them (`-0` as `-0.0`, an integer past `u64`/`i64` as an
+//! `f64`), and the first fault in input order reported in serde_json's words at its line and
+//! column (`expected value at line 2 column 5`).
+//!
+//! Writing: `Display` for `Json` is the compact text and [`Json::pretty`] the pretty one
+//! (serde_json's `{}` and `{:#}`); [`to_string`] and [`to_string_pretty`] write any
+//! [`std::codec::Encode`] value, a `Json` or a type with `DeriveEncode`, as serde_json writes it:
+//! two-space indentation, strings escaped as serde_json escapes them, floats in its layout
+//! (`1e+16`, `0.1`, `-0.0`), a struct's fields in declaration order.
+//!
+//! Typed values: `Json` implements [`std::codec::Encode`] and [`std::codec::Decode`], so
+//! [`to_value`] makes a `Json` of any `Encode` value (serde_json's `to_value`) and [`from_value`]
+//! decodes any `Decode` type from one (`from_value`), with serde's error texts (`invalid type:
+//! string "x", expected u64`, ``missing field `id` ``). [`Unexpected`], [`Expected`] and
+//! [`DataError`] are serde's error vocabulary for any format that reports data errors as serde
+//! does.
+//!
+//! Every allocating function serves the region of the value it builds or changes: `from_slice`
+//! called for an arena builds the whole value there.
+use btree::{BTreeMap, Iter, Keys, Values, IterMut};
+use buf::{Buf};
+use bytes::{rfind_byte, parse_i64, parse_u64};
+use char::{};
+use clone::{Clone, CopyClone, DeriveClone};
+use cmp::{Eq, DeriveEq, Order, Less, Equal, Greater};
+use codec::{Encode, Decode, Encoder, Decoder, Kind, Mark, put_json_f64, put_json_f32};
+use debug::{Debug, put_debug_str};
+use default::{Default};
+use scan::{blocks, find};
+use string::{String, Display, Fmt, Utf8Error, Utf8View, put_str, put_char, put_utf8_lossy, put_f64_plain};
+use utf8::{char_at};
+
+// ---------------------------------------------------------------------------------------------
+// Numbers
+
+// A number's representation: serde_json's `N`. `PosInt` holds every non-negative integer,
+// `NegInt` negative ones only, `Float` finite values only.
+enum N: copy {
+    PosInt(u64),
+    NegInt(i64),
+    Float(f64),
+}
+
+/// A JSON number: serde_json's `Number`. An integer that fits a `u64` is held as one; a negative
+/// integer that fits an `i64` as one; any other number as a finite `f64`. Two numbers are equal
+/// when they are held alike and equal: `1` and `1.0` are not.
+pub struct Number: copy {
+    n: N,
+}
+
+impl Number {
+    /// `n` as a number.
+    pub fn from_u64(n: u64) -> Number {
+        Number { n: N::PosInt(n) }
+    }
+
+    /// `n` as a number, held as a `u64` when it is not negative.
+    pub fn from_i64(n: i64) -> Number {
+        if n < 0 { Number { n: N::NegInt(n) } } else { Number { n: N::PosInt(n.wrap::<u64>()) } }
+    }
+
+    /// `x` as a number, or `None` for an infinity or NaN, which JSON cannot hold.
+    pub fn from_f64(x: f64) -> Option<Number> {
+        if x - x == 0.0 { Some(Number { n: N::Float(x) }) } else { None }
+    }
+
+    /// The value when it is an integer that fits a `u64`.
+    pub fn as_u64(&self) -> Option<u64> {
+        match self.n {
+            N::PosInt(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    /// The value when it is an integer that fits an `i64`.
+    pub fn as_i64(&self) -> Option<i64> {
+        match self.n {
+            N::PosInt(v) => if v <= 9223372036854775807 { Some(v.wrap::<i64>()) } else { None },
+            N::NegInt(v) => Some(v),
+            N::Float(_) => None,
+        }
+    }
+
+    /// The value as an `f64`, an integer rounded to the nearest; always `Some`, as serde_json's
+    /// is without `arbitrary_precision`.
+    pub fn as_f64(&self) -> Option<f64> {
+        Some(self.to_f64())
+    }
+
+    /// Whether it is an integer that fits a `u64`.
+    pub fn is_u64(&self) -> Bool {
+        self.as_u64().is_some()
+    }
+
+    /// Whether it is an integer that fits an `i64`.
+    pub fn is_i64(&self) -> Bool {
+        self.as_i64().is_some()
+    }
+
+    /// Whether it is held as an `f64`: it was written with a fraction or an exponent, or it is
+    /// an integer past both `u64` and `i64`.
+    pub fn is_f64(&self) -> Bool {
+        match self.n {
+            N::Float(_) => true,
+            _ => false,
+        }
+    }
+
+    // The value as an `f64`.
+    fn to_f64(&self) -> f64 {
+        match self.n {
+            N::PosInt(v) => v.nearest::<f64>(),
+            N::NegInt(v) => v.nearest::<f64>(),
+            N::Float(x) => x,
+        }
+    }
+}
+
+impl Eq for Number {
+    fn eq(&self, o: &Number) -> Bool {
+        match (self.n, o.n) {
+            (N::PosInt(a), N::PosInt(b)) => a == b,
+            (N::NegInt(a), N::NegInt(b)) => a == b,
+            (N::Float(a), N::Float(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+/// A copy of the number.
+impl Clone for Number = CopyClone;
+
+/// serde_json's text: an integer in decimal, a float as serde_json writes it (`1.0`, `1e+16`).
+impl Display for Number {
+    fn fmt(&self) with Fmt {
+        match self.n {
+            N::PosInt(v) => v.fmt(),
+            N::NegInt(v) => v.fmt(),
+            N::Float(x) => put_float(x),
+        }
+    }
+}
+
+/// serde_json's `Debug`: `Number(1)`, `Number(1.5)`.
+impl Debug for Number {
+    fn debug(&self) with Fmt {
+        put_str("Number(");
+        self.fmt();
+        put_str(")")
+    }
+}
+
+/// The number as serde writes it: `write_u64`, `write_i64` or `write_f64`.
+impl Encode for Number {
+    fn encode(&self) with Encoder {
+        match self.n {
+            N::PosInt(v) => Encoder.write_u64(v),
+            N::NegInt(v) => Encoder.write_i64(v),
+            N::Float(x) => Encoder.write_f64(x),
+        }
+    }
+}
+
+/// The number a self-describing input holds ([`Decoder::peek_kind`]); anything else fails.
+impl Decode for Number {
+    fn decode() -> Number with Decoder, Alloc {
+        match Decoder.peek_kind() {
+            Kind::U64 => Number::from_u64(Decoder.read_u64()),
+            Kind::I64 => Number::from_i64(Decoder.read_i64()),
+            Kind::F64 => match Number::from_f64(Decoder.read_f64()) {
+                Some(n) => n,
+                None => Decoder.invalid("a finite number"),
+            },
+            _ => Decoder.invalid("a number"),
+        }
+    }
+}
+
+// Writes the finite `x` as serde_json does.
+fn put_float(x: f64) with Fmt {
+    let t = [0u8; 24];
+    let k = put_json_f64(&mut t, 0, x);
+    if k <= 24 { Fmt.put(Utf8View::prefix(&t[..k])) }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Values
+
+/// A JSON value: serde_json's `Value`. A `Json in r` keeps its strings, arrays and objects in
+/// region `r`. Build one by its variants (`Json::Bool(true)`, `Json::Array(b)`), by the
+/// constructors below, by [`from_slice`] or by [`to_value`]; compare with `==`; clone with
+/// `clone`; write with `Display` (compact) or [`Json::pretty`].
+pub enum Json {
+    /// `null`.
+    Null,
+    /// `true` or `false`.
+    Bool(Bool),
+    /// A number.
+    Number(Number),
+    /// A string.
+    String(String),
+    /// An array.
+    Array(Buf<Json>),
+    /// An object.
+    Object(Map),
+}
+
+/// A deep copy, in the region of the original.
+impl Clone for Json = DeriveClone;
+
+/// Equal as serde_json's `Value`s are: the same variant holding equal contents, an object's
+/// members compared key by key.
+impl Eq for Json = DeriveEq;
+
+/// `Null`, as serde_json's `Value::default()`.
+impl Default for Json {
+    fn default() -> Json with Alloc {
+        Json::Null
+    }
+}
+
+impl<r> Json in r {
+    /// The string `s`.
+    pub fn str(s: Str) -> Json in r with Alloc in r {
+        Json::String(String::from_str(s))
+    }
+
+    /// The string of the UTF-8 text `b`, each maximal subpart that is not UTF-8 as U+FFFD.
+    pub fn from_utf8_lossy(b: &[u8]) -> Json in r with Alloc in r {
+        let s: String in r = String::with_capacity(b.len());
+        s.push_utf8_lossy(b);
+        Json::String(s)
+    }
+
+    /// Takes the value out, leaving `Null` (`Value::take`).
+    pub fn take(&mut self) -> Json in r {
+        replace(self, Json::Null)
+    }
+
+    /// `n` as a number (serde_json's `Value::from(u64)`), in the region the call expects it in,
+    /// else the caller's: it allocates nothing.
+    pub fn from_u64(n: u64) -> Json in r {
+        Json::Number(Number::from_u64(n))
+    }
+
+    /// `n` as a number (`Value::from(i64)`), in the region the call expects it in.
+    pub fn from_i64(n: i64) -> Json in r {
+        Json::Number(Number::from_i64(n))
+    }
+
+    /// `x` as a number, or `Null` for an infinity or NaN (`Value::from(f64)`), in the region the
+    /// call expects it in.
+    pub fn from_f64(x: f64) -> Json in r {
+        match Number::from_f64(x) {
+            Some(n) => Json::Number(n),
+            None => Json::Null,
+        }
+    }
+}
+
+impl Json {
+    /// Whether it is `Null`.
+    pub fn is_null(&self) -> Bool {
+        match self {
+            Json::Null => true,
+            _ => false,
+        }
+    }
+
+    /// Whether it is a `Bool`.
+    pub fn is_boolean(&self) -> Bool {
+        match self {
+            Json::Bool(_) => true,
+            _ => false,
+        }
+    }
+
+    /// Whether it is a number.
+    pub fn is_number(&self) -> Bool {
+        match self {
+            Json::Number(_) => true,
+            _ => false,
+        }
+    }
+
+    /// Whether it is a string.
+    pub fn is_string(&self) -> Bool {
+        match self {
+            Json::String(_) => true,
+            _ => false,
+        }
+    }
+
+    /// Whether it is an array.
+    pub fn is_array(&self) -> Bool {
+        match self {
+            Json::Array(_) => true,
+            _ => false,
+        }
+    }
+
+    /// Whether it is an object.
+    pub fn is_object(&self) -> Bool {
+        match self {
+            Json::Object(_) => true,
+            _ => false,
+        }
+    }
+
+    /// Whether it is a number that fits a `u64` ([`Number::is_u64`]).
+    pub fn is_u64(&self) -> Bool {
+        self.as_u64().is_some()
+    }
+
+    /// Whether it is a number that fits an `i64`.
+    pub fn is_i64(&self) -> Bool {
+        self.as_i64().is_some()
+    }
+
+    /// Whether it is a number held as an `f64` ([`Number::is_f64`]).
+    pub fn is_f64(&self) -> Bool {
+        match self {
+            Json::Number(n) => n.is_f64(),
+            _ => false,
+        }
+    }
+
+    /// `()` when it is `Null`.
+    pub fn as_null(&self) -> Option<Unit> {
+        match self {
+            Json::Null => Some(()),
+            _ => None,
+        }
+    }
+
+    /// The boolean, when it is one.
+    pub fn as_bool(&self) -> Option<Bool> {
+        match self {
+            Json::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+
+    /// The number, when it is one.
+    pub fn as_number(&self) -> Option<&{self} Number> {
+        match self {
+            Json::Number(n) => Some(n),
+            _ => None,
+        }
+    }
+
+    /// The number when it is one that fits a `u64`.
+    pub fn as_u64(&self) -> Option<u64> {
+        match self {
+            Json::Number(n) => n.as_u64(),
+            _ => None,
+        }
+    }
+
+    /// The number when it is one that fits an `i64`.
+    pub fn as_i64(&self) -> Option<i64> {
+        match self {
+            Json::Number(n) => n.as_i64(),
+            _ => None,
+        }
+    }
+
+    /// The number as an `f64`, when it is a number.
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            Json::Number(n) => n.as_f64(),
+            _ => None,
+        }
+    }
+
+    /// The string, when it is one.
+    pub fn as_str(&self) -> Option<&{self} String> {
+        match self {
+            Json::String(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    /// The array, when it is one.
+    pub fn as_array(&self) -> Option<&{self} Buf<Json>> {
+        match self {
+            Json::Array(a) => Some(a),
+            _ => None,
+        }
+    }
+
+    /// The array, to change in place, when it is one.
+    pub fn as_array_mut(&mut self) -> Option<&{self} mut Buf<Json>> {
+        match self {
+            Json::Array(a) => Some(a),
+            _ => None,
+        }
+    }
+
+    /// The object, when it is one.
+    pub fn as_object(&self) -> Option<&{self} Map> {
+        match self {
+            Json::Object(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    /// The object, to change in place, when it is one.
+    pub fn as_object_mut(&mut self) -> Option<&{self} mut Map> {
+        match self {
+            Json::Object(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    /// The member with key `k` of an object (`Value::get` with a `&str`); `None` for another
+    /// value or a missing key.
+    pub fn get(&self, k: &[u8]) -> Option<&{self} Json> {
+        match self {
+            Json::Object(m) => m.get(k),
+            _ => None,
+        }
+    }
+
+    /// The member with key `k` of an object, to change in place.
+    pub fn get_mut(&mut self, k: &[u8]) -> Option<&{self} mut Json> {
+        match self {
+            Json::Object(m) => m.get_mut(k),
+            _ => None,
+        }
+    }
+
+    /// The element at `i` of an array (`Value::get` with a `usize`); `None` for another value or
+    /// an index past the end.
+    pub fn at(&self, i: usize) -> Option<&{self} Json> {
+        match self {
+            Json::Array(a) => if i < a.len() { Some(a.get_ref(i)) } else { None },
+            _ => None,
+        }
+    }
+
+    /// The element at `i` of an array, to change in place.
+    pub fn at_mut(&mut self, i: usize) -> Option<&{self} mut Json> {
+        match self {
+            Json::Array(a) => if i < a.len() { Some(a.get_mut(i)) } else { None },
+            _ => None,
+        }
+    }
+
+    /// The value an RFC 6901 JSON Pointer names (`Value::pointer`): `""` is the value itself;
+    /// otherwise `p` starts with `/` and each `/`-separated token names an object's member, or an
+    /// array's element by a decimal index with no sign and no leading zero; `~1` in a token is
+    /// `/` and `~0` is `~`. `None` when a token names nothing. No allocation: a token is compared
+    /// with the keys as it stands.
+    pub fn pointer(&self, p: &[u8]) -> Option<&{self} Json> {
+        if p.len() == 0 { return Some(self) };
+        if byte_at(p, 0) != b'/' { return None };
+        let cur = self;
+        let start: usize = 1;
+        loop {
+            let end = find(p, start, b'/');
+            if end > p.len() || start > end { return None };
+            let Some(next) = step(cur, &p[start..end]) else { return None };
+            cur = next;
+            if end == p.len() { return Some(cur) };
+            start = end +% 1;
+        }
+    }
+
+    /// The value an RFC 6901 JSON Pointer names, to change in place (`Value::pointer_mut`).
+    pub fn pointer_mut(&mut self, p: &[u8]) -> Option<&{self} mut Json> {
+        if p.len() == 0 { return Some(self) };
+        if byte_at(p, 0) != b'/' { return None };
+        let cur = self;
+        let start: usize = 1;
+        loop {
+            let end = find(p, start, b'/');
+            if end > p.len() || start > end { return None };
+            let Some(next) = step_mut(cur, &p[start..end]) else { return None };
+            cur = next;
+            if end == p.len() { return Some(cur) };
+            start = end +% 1;
+        }
+    }
+
+    /// The value as `to_string_pretty` writes it, as a `Display` value (serde_json's `{:#}`):
+    /// `println(&v.pretty())`, `s.push_fmt(&v.pretty())`.
+    pub fn pretty(&self) -> Pretty {
+        Pretty { v: self }
+    }
+}
+
+// One step of a JSON pointer: the member `tok` of an object, the element `tok` of an array.
+fn step(v: &Json, tok: &[u8]) -> Option<&{v} Json> {
+    match v {
+        Json::Object(m) => m.m.get_by(|k| cmp_token(k.as_bytes(), tok)),
+        Json::Array(a) => {
+            let Some(i) = parse_index(tok) else { return None };
+            if i < a.len() { Some(a.get_ref(i)) } else { None }
+        },
+        _ => None,
+    }
+}
+
+fn step_mut(v: &mut Json, tok: &[u8]) -> Option<&{v} mut Json> {
+    match v {
+        Json::Object(m) => m.m.get_mut_by(|k| cmp_token(k.as_bytes(), tok)),
+        Json::Array(a) => {
+            let Some(i) = parse_index(tok) else { return None };
+            if i < a.len() { Some(a.get_mut(i)) } else { None }
+        },
+        _ => None,
+    }
+}
+
+// How `key` orders against the RFC 6901 token `tok` read with `~1` as `/` and `~0` as `~` (any
+// other `~` as itself), byte by byte, with no copy of the token.
+fn cmp_token(key: &[u8], tok: &[u8]) -> Order {
+    let i: usize = 0;
+    let j: usize = 0;
+    while j < tok.len() {
+        let c = tok[j];
+        j += 1;
+        if c == b'~' && j < tok.len() {
+            if tok[j] == b'1' {
+                c = b'/';
+                j += 1
+            } else if tok[j] == b'0' {
+                j += 1
+            }
+        };
+        if i >= key.len() { return Less };
+        let k = key[i];
+        if k != c { return if k < c { Less } else { Greater } };
+        i += 1;
+    }
+    if i < key.len() { Greater } else { Equal }
+}
+
+// An RFC 6901 array index, as serde_json reads one: `0`, or decimal digits not starting with `0`
+// (no sign), that fit a `usize`.
+fn parse_index(t: &[u8]) -> Option<usize> {
+    if t.len() == 0 || t.len() > 1 && t[0] == b'0' { return None };
+    let n: usize = 0;
+    for i in 0..t.len() {
+        let c = t[i];
+        if c < b'0' || c > b'9' { return None };
+        n = n.checked_mul(10)?.checked_add(usize::from(c -% b'0'))?;
+    }
+    Some(n)
+}
+
+/// The compact text, as `to_string` writes it (serde_json's `Display for Value`).
+impl Display for Json {
+    fn fmt(&self) with Fmt {
+        let s = Layout::new(false);
+        let _ = with Writer(&mut s) {
+            self.encode();
+            Ok(())
+        };
+    }
+}
+
+/// serde_json's `Debug`: `Null`, `Bool(true)`, `Number(1)`, `String("a")`, `Array [Null]`,
+/// `Object {"a": Null}`.
+impl Debug for Json {
+    fn debug(&self) with Fmt {
+        match self {
+            Json::Null => put_str("Null"),
+            Json::Bool(b) => {
+                put_str("Bool(");
+                b.fmt();
+                put_str(")")
+            },
+            Json::Number(n) => n.debug(),
+            Json::String(s) => {
+                put_str("String(");
+                s.debug();
+                put_str(")")
+            },
+            Json::Array(a) => {
+                put_str("Array ");
+                a.debug()
+            },
+            Json::Object(m) => {
+                put_str("Object ");
+                m.debug()
+            },
+        }
+    }
+}
+
+/// The value as serde describes it: `Null` a unit, an array a sequence, an object a map of
+/// string keys.
+impl Encode for Json {
+    fn encode(&self) with Encoder {
+        match self {
+            Json::Null => Encoder.write_unit(),
+            Json::Bool(b) => Encoder.write_bool(*b),
+            Json::Number(n) => n.encode(),
+            Json::String(s) => Encoder.write_str(s.as_bytes()),
+            Json::Array(a) => {
+                Encoder.begin_seq(a.len());
+                for x in a {
+                    Encoder.element();
+                    x.encode()
+                };
+                Encoder.end_seq()
+            },
+            Json::Object(m) => m.encode(),
+        }
+    }
+}
+
+/// Any value a self-describing input holds, as serde_json's `Value::deserialize` reads it
+/// through [`Decoder::peek_kind`]: the binary format, which does not describe its values, fails.
+impl Decode for Json {
+    fn decode() -> Json with Decoder, Alloc {
+        match Decoder.peek_kind() {
+            Kind::Null => {
+                Decoder.read_unit();
+                Json::Null
+            },
+            Kind::Bool => Json::Bool(Decoder.read_bool()),
+            Kind::U64 => Json::Number(Number::from_u64(Decoder.read_u64())),
+            Kind::I64 => Json::Number(Number::from_i64(Decoder.read_i64())),
+            Kind::F64 => match Number::from_f64(Decoder.read_f64()) {
+                Some(n) => Json::Number(n),
+                None => Decoder.invalid("a finite number"),
+            },
+            Kind::Str => Json::String(String::decode()),
+            Kind::Seq => Json::Array(Buf::decode()),
+            Kind::Map => Json::Object(Map::decode()),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Objects
+
+/// A JSON object: serde_json's `Map<String, Value>` without `preserve_order`, a
+/// [`std::btree::BTreeMap`] from keys to values, so its members iterate in byte order of their
+/// keys and a key is looked up in O(log n) comparisons. A key is looked up by its bytes, with no
+/// `String` made for it.
+pub struct Map {
+    m: BTreeMap<String, Json>,
+}
+
+/// A deep copy, in the region of the original.
+impl Clone for Map = DeriveClone;
+
+/// Equal when they hold the same keys with equal values.
+impl Eq for Map = DeriveEq;
+
+/// An empty object.
+impl Default for Map {
+    fn default() -> Map with Alloc {
+        Map::new()
+    }
+}
+
+impl<r> Map in r {
+    /// An empty object.
+    pub fn new() -> Map in r with Alloc in r {
+        Map { m: BTreeMap::new() }
+    }
+
+    /// Sets key `k` to `v`, answering the value it replaces; a replaced key keeps the stored
+    /// `String` (`BTreeMap::insert`). O(log n).
+    pub fn insert(&mut self, k: String in r, v: Json in r) -> Option<Json in r> with Alloc in r {
+        self.m.insert(k, v)
+    }
+
+    /// The value of key `k`, or `v` set for it when there is none; on a hit `k` and `v` are
+    /// dropped (`BTreeMap::get_or_insert`). O(log n).
+    pub fn get_or_insert(&mut self, k: String in r, v: Json in r) -> &mut Json in r with
+        Alloc in r,
+    {
+        self.m.get_or_insert(k, v)
+    }
+
+    /// The value of key `k`, or the one `make()` answers set for it when there is none; on a
+    /// hit `k` is dropped and `make` does not run (`BTreeMap::get_or_insert_with`). O(log n).
+    pub fn get_or_insert_with(
+        &mut self,
+        k: String in r,
+        make: fn() -> Json in r,
+    ) -> &mut Json in r with Alloc in r {
+        self.m.get_or_insert_with(k, make)
+    }
+
+    /// Removes the member with key `k`, answering its value. O(log n).
+    pub fn remove(&mut self, k: &[u8]) -> Option<Json in r> with Free in r {
+        let Some((key, v)) = self.m.remove_entry_by(|x| x.as_bytes().cmp(&k)) else { return None };
+        destroy key;
+        Some(v)
+    }
+
+    /// Removes the member with key `k`, answering its key and value.
+    pub fn remove_entry(&mut self, k: &[u8]) -> Option<(String in r, Json in r)> {
+        self.m.remove_entry_by(|x| x.as_bytes().cmp(&k))
+    }
+
+    /// Removes every member.
+    pub fn clear(&mut self) with Free in r {
+        self.m.clear()
+    }
+}
+
+impl Map {
+    /// How many members it has.
+    pub fn len(&self) -> usize {
+        self.m.len()
+    }
+
+    /// Whether it has no member.
+    pub fn is_empty(&self) -> Bool {
+        self.m.is_empty()
+    }
+
+    /// The value of key `k`. O(log n).
+    pub fn get(&self, k: &[u8]) -> Option<&{self} Json> {
+        self.m.get_by(|x| x.as_bytes().cmp(&k))
+    }
+
+    /// The value of key `k`, to change in place.
+    pub fn get_mut(&mut self, k: &[u8]) -> Option<&{self} mut Json> {
+        self.m.get_mut_by(|x| x.as_bytes().cmp(&k))
+    }
+
+    /// The stored key equal to `k` and its value.
+    pub fn get_key_value(&self, k: &[u8]) -> Option<(&{self} String, &Json)> {
+        self.m.get_key_value_by(|x| x.as_bytes().cmp(&k))
+    }
+
+    /// Whether a member has key `k`.
+    pub fn contains_key(&self, k: &[u8]) -> Bool {
+        self.get(k).is_some()
+    }
+
+    /// The members as `(&key, &value)`, in byte order of the keys.
+    pub fn iter(&self) -> Iter<String, Json> {
+        self.m.iter()
+    }
+
+    /// The keys, in byte order.
+    pub fn keys(&self) -> Keys<String, Json> {
+        self.m.keys()
+    }
+
+    /// The values, in byte order of their keys.
+    pub fn values(&self) -> Values<String, Json> {
+        self.m.values()
+    }
+
+    /// A cursor over the members as `(&key, &mut value)`, in byte order of the keys.
+    pub fn iter_mut(&mut self) -> IterMut<String, Json> {
+        self.m.iter_mut()
+    }
+}
+
+/// As serde_json's: `{"a": Null}`.
+impl Debug for Map {
+    fn debug(&self) with Fmt {
+        self.m.debug()
+    }
+}
+
+/// A map of string keys, in key order.
+impl Encode for Map {
+    fn encode(&self) with Encoder {
+        Encoder.begin_map(self.m.len());
+        for (k, v) in self.m.iter() {
+            Encoder.key();
+            Encoder.write_str(k.as_bytes());
+            Encoder.value();
+            v.encode()
+        };
+        Encoder.end_map()
+    }
+}
+
+/// A map of string keys to any values, a later duplicate key replacing an earlier one.
+impl Decode for Map {
+    fn decode() -> Map with Decoder, Alloc {
+        let m = Map::new();
+        match Decoder.read_map() {
+            Some(n) => for _i in 0..n {
+                Decoder.read_key();
+                let k = String::decode();
+                Decoder.read_value();
+                let v = Json::decode();
+                m.insert(k, v);
+            },
+            None => while Decoder.next_key() {
+                let k = String::decode();
+                Decoder.read_value();
+                let v = Json::decode();
+                m.insert(k, v);
+            },
+        };
+        Decoder.read_map_end();
+        m
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Errors
+
+// What went wrong in the text, or in a value written: serde_json's `ErrorCode` but `Message`
+// and `Io` (a view cannot fail to read).
+enum ErrorCode: copy {
+    EofWhileParsingList,
+    EofWhileParsingObject,
+    EofWhileParsingString,
+    EofWhileParsingValue,
+    ExpectedColon,
+    ExpectedListCommaOrEnd,
+    ExpectedObjectCommaOrEnd,
+    ExpectedSomeIdent,
+    ExpectedSomeValue,
+    InvalidEscape,
+    InvalidNumber,
+    NumberOutOfRange,
+    InvalidUnicodeCodePoint,
+    ControlCharacterWhileParsingString,
+    KeyMustBeAString,
+    FloatKeyMustBeFinite,
+    LoneLeadingSurrogateInHexEscape,
+    TrailingComma,
+    TrailingCharacters,
+    UnexpectedEndOfHexEscape,
+    RecursionLimitExceeded,
+}
+
+impl ErrorCode {
+    // serde_json's `Display for ErrorCode`.
+    fn text(self) -> Str {
+        match self {
+            ErrorCode::EofWhileParsingList => "EOF while parsing a list",
+            ErrorCode::EofWhileParsingObject => "EOF while parsing an object",
+            ErrorCode::EofWhileParsingString => "EOF while parsing a string",
+            ErrorCode::EofWhileParsingValue => "EOF while parsing a value",
+            ErrorCode::ExpectedColon => "expected `:`",
+            ErrorCode::ExpectedListCommaOrEnd => "expected `,` or `]`",
+            ErrorCode::ExpectedObjectCommaOrEnd => "expected `,` or `}`",
+            ErrorCode::ExpectedSomeIdent => "expected ident",
+            ErrorCode::ExpectedSomeValue => "expected value",
+            ErrorCode::InvalidEscape => "invalid escape",
+            ErrorCode::InvalidNumber => "invalid number",
+            ErrorCode::NumberOutOfRange => "number out of range",
+            ErrorCode::InvalidUnicodeCodePoint => "invalid unicode code point",
+            ErrorCode::ControlCharacterWhileParsingString => "control character (\\u0000-\\u001F) found while parsing a string",
+            ErrorCode::KeyMustBeAString => "key must be a string",
+            ErrorCode::FloatKeyMustBeFinite => "float key must be finite (got NaN or +/-inf)",
+            ErrorCode::LoneLeadingSurrogateInHexEscape => "lone leading surrogate in hex escape",
+            ErrorCode::TrailingComma => "trailing comma",
+            ErrorCode::TrailingCharacters => "trailing characters",
+            ErrorCode::UnexpectedEndOfHexEscape => "unexpected end of hex escape",
+            ErrorCode::RecursionLimitExceeded => "recursion limit exceeded",
+        }
+    }
+
+    // serde_json's `Error::classify` of the code.
+    fn category(self) -> Category {
+        match self {
+            ErrorCode::EofWhileParsingList | ErrorCode::EofWhileParsingObject | ErrorCode::EofWhileParsingString | ErrorCode::EofWhileParsingValue => Category::Eof,
+            _ => Category::Syntax,
+        }
+    }
+}
+
+// An error's message: a syntax error's code, or a data error's text.
+enum Code {
+    Syntax(ErrorCode),
+    Message(String),
+}
+
+/// Why reading or writing failed: serde_json's `Error`, its message in serde_json's words and,
+/// for a fault in text, where it is. `Display` writes `<message> at line L column C`, or the
+/// message alone when there is no position (an error from [`to_value`], [`from_value`] or a
+/// writer). An `Error in r` owns its message in region `r`; a syntax error allocates nothing.
+pub struct Error {
+    code: Code,
+    line: usize,
+    column: usize,
+}
+
+/// The kind of an [`Error`]: serde_json's `Category`.
+pub enum Category: copy {
+    /// Reading or writing the underlying bytes failed: never, over a view or a `String`.
+    Io,
+    /// The text is not JSON.
+    Syntax,
+    /// The text is JSON, but not of the type asked for.
+    Data,
+    /// The text ended before the value did.
+    Eof,
+}
+
+/// As written: `Syntax`.
+impl Debug for Category {
+    fn debug(&self) with Fmt {
+        put_str(match self {
+            Category::Io => "Io",
+            Category::Syntax => "Syntax",
+            Category::Data => "Data",
+            Category::Eof => "Eof",
+        })
+    }
+}
+
+impl<r> Error in r {
+    /// A data error with no position, worded as serde_json's `Error` words what a decoder
+    /// raises (serde's `de::Error::invalid_type`, `missing_field`, `custom`, ...): as
+    /// `DataError`'s `Display`, but a unit is `null` and a float is in serde_json's layout.
+    pub fn data(d: &DataError) -> Error in r with Alloc in r {
+        let x = JsonData { d: *d };
+        let m: String in r = String::new();
+        m.push_fmt(&x);
+        Error { code: Code::Message(m), line: 0, column: 0 }
+    }
+
+    // A syntax error at `line` and `column` (0 and 0: no position).
+    fn syntax(c: ErrorCode, line: usize, column: usize) -> Error in r {
+        Error { code: Code::Syntax(c), line, column }
+    }
+}
+
+impl Error {
+    /// The line of the fault, from 1; 0 when the error has no position.
+    pub fn line(&self) -> usize {
+        self.line
+    }
+
+    /// The column of the fault: bytes from the start of its line, as serde_json counts them; 0
+    /// when the error has no position.
+    pub fn column(&self) -> usize {
+        self.column
+    }
+
+    /// Which kind of error it is (serde_json's `classify`).
+    pub fn classify(&self) -> Category {
+        match &self.code {
+            Code::Syntax(c) => c.category(),
+            Code::Message(_) => Category::Data,
+        }
+    }
+
+    /// Whether reading the bytes failed: never here.
+    pub fn is_io(&self) -> Bool {
+        false
+    }
+
+    /// Whether the text is not JSON.
+    pub fn is_syntax(&self) -> Bool {
+        match self.classify() {
+            Category::Syntax => true,
+            _ => false,
+        }
+    }
+
+    /// Whether the text is JSON of another type than asked.
+    pub fn is_data(&self) -> Bool {
+        match self.classify() {
+            Category::Data => true,
+            _ => false,
+        }
+    }
+
+    /// Whether the text ended too early.
+    pub fn is_eof(&self) -> Bool {
+        match self.classify() {
+            Category::Eof => true,
+            _ => false,
+        }
+    }
+
+    // The message alone.
+    fn put_message(&self) with Fmt {
+        match &self.code {
+            Code::Syntax(c) => put_str(c.text()),
+            Code::Message(m) => m.fmt(),
+        }
+    }
+}
+
+/// serde_json's `Display for Error`: the message, then ` at line L column C` when the error has
+/// a position.
+impl Display for Error {
+    fn fmt(&self) with Fmt {
+        self.put_message();
+        if self.line != 0 {
+            put_str(" at line ");
+            self.line.fmt();
+            put_str(" column ");
+            self.column.fmt()
+        }
+    }
+}
+
+/// serde_json's `Debug for Error`: `Error("expected value", line: 1, column: 1)`.
+impl Debug for Error {
+    fn debug(&self) with Fmt {
+        put_str("Error(");
+        match &self.code {
+            Code::Syntax(c) => c.text().debug(),
+            Code::Message(m) => m.debug(),
+        };
+        put_str(", line: ");
+        self.line.fmt();
+        put_str(", column: ");
+        self.column.fmt();
+        put_str(")")
+    }
+}
+
+/// What a decoder found where it expected something else: serde's `de::Unexpected`, borrowing
+/// what it names. `Display` writes serde's words: ``boolean `true` ``, ``integer `5` ``,
+/// ``floating point `1.5` `` (Rust's `{}` of the `f64`, `.0` added when it has no point),
+/// ``character `c` ``, `string "a\"b"` (Rust's `{:?}`), `byte array`, `unit value`, `Option
+/// value`, `newtype struct`, `sequence`, `map`, `enum`, `unit variant`, `newtype variant`,
+/// `tuple variant`, `struct variant`, and `Other`'s text as it is.
+pub enum Unexpected: copy {
+    /// A boolean.
+    Bool(Bool),
+    /// A non-negative integer.
+    Unsigned(u64),
+    /// A negative integer.
+    Signed(i64),
+    /// A float.
+    Float(f64),
+    /// A character.
+    Char(char),
+    /// A string, its UTF-8 bytes, shown as Rust's `{:?}` of a `str` shows it.
+    Str(&[u8]),
+    /// A byte string.
+    Bytes,
+    /// A unit, `null` in JSON.
+    Unit,
+    /// An option.
+    Option,
+    /// A newtype struct.
+    NewtypeStruct,
+    /// A sequence, a JSON array.
+    Seq,
+    /// A map, a JSON object.
+    Map,
+    /// An enum.
+    Enum,
+    /// A variant without payload.
+    UnitVariant,
+    /// A variant with one payload.
+    NewtypeVariant,
+    /// A variant with several payloads.
+    TupleVariant,
+    /// A variant with named fields.
+    StructVariant,
+    /// Anything else, as the text says.
+    Other(Str),
+}
+
+impl Display for Unexpected {
+    fn fmt(&self) with Fmt {
+        put_unexpected(*self, false)
+    }
+}
+
+// `u` in serde's words or, `json`, in serde_json's: its `Error` writes a unit as `null` and a
+// float in its own layout (`floating point `1e+16``).
+fn put_unexpected(u: Unexpected, json: Bool) with Fmt {
+    match u {
+        Unexpected::Bool(b) => {
+            put_str("boolean `");
+            b.fmt();
+            put_str("`")
+        },
+        Unexpected::Unsigned(v) => {
+            put_str("integer `");
+            v.fmt();
+            put_str("`")
+        },
+        Unexpected::Signed(v) => {
+            put_str("integer `");
+            v.fmt();
+            put_str("`")
+        },
+        Unexpected::Float(x) => {
+            put_str("floating point `");
+            if json { put_float_any(x) } else { put_with_point(x) };
+            put_str("`")
+        },
+        Unexpected::Char(c) => {
+            put_str("character `");
+            put_char(c);
+            put_str("`")
+        },
+        Unexpected::Str(s) => {
+            put_str("string ");
+            put_debug_str(s)
+        },
+        Unexpected::Bytes => put_str("byte array"),
+        Unexpected::Unit => put_str(if json { "null" } else { "unit value" }),
+        Unexpected::Option => put_str("Option value"),
+        Unexpected::NewtypeStruct => put_str("newtype struct"),
+        Unexpected::Seq => put_str("sequence"),
+        Unexpected::Map => put_str("map"),
+        Unexpected::Enum => put_str("enum"),
+        Unexpected::UnitVariant => put_str("unit variant"),
+        Unexpected::NewtypeVariant => put_str("newtype variant"),
+        Unexpected::TupleVariant => put_str("tuple variant"),
+        Unexpected::StructVariant => put_str("struct variant"),
+        Unexpected::Other(t) => put_str(t),
+    }
+}
+
+// A float as zmij's `format` writes any `f64`: serde_json's layout, `NaN`, `inf`, `-inf`.
+fn put_float_any(x: f64) with Fmt {
+    if x - x == 0.0 { put_float(x) } else { put_with_point(x) }
+}
+
+// serde's `WithDecimalPoint`: Rust's `{}` of `x`, and `.0` when that has no `.` and `x` is
+// finite.
+fn put_with_point(x: f64) with Fmt {
+    let t = [0u8; 328];
+    let k = put_f64_plain(&mut t, 0, x);
+    if k > t.len() { return };
+    let d = &t[..k];
+    put_utf8_lossy(d);
+    if x - x == 0.0 && find(d, 0, b'.') == d.len() { put_str(".0") }
+}
+
+/// What expected a value an [`Unexpected`] answered: serde's `Expected`. `Text` is the text as
+/// it is (`a string`, `u64`, `struct Args with 2 elements`), `Struct` writes `struct Name`,
+/// `Tuple` writes `a tuple of size N`, and `TupleVariant` writes `tuple variant Ty::Name with N
+/// elements` (`1 element`), as serde's derive words them.
+pub enum Expected: copy {
+    /// The text as it is.
+    Text(&[u8]),
+    /// `struct Name`.
+    Struct(Str),
+    /// `a tuple of size N`.
+    Tuple(usize),
+    /// `tuple variant Ty::Name with N elements`: the enum's name, the variant's and its
+    /// payload count; a count of 0 writes `tuple variant Ty::Name` alone, the derive's
+    /// expectation of the variant's value.
+    TupleVariant(Str, Str, usize),
+}
+
+impl Display for Expected {
+    fn fmt(&self) with Fmt {
+        match self {
+            Expected::Text(t) => put_utf8_lossy(*t),
+            Expected::Struct(n) => {
+                put_str("struct ");
+                put_str(*n)
+            },
+            Expected::Tuple(n) => {
+                put_str("a tuple of size ");
+                n.fmt()
+            },
+            Expected::TupleVariant(ty, name, n) => {
+                put_str("tuple variant ");
+                put_str(*ty);
+                put_str("::");
+                put_str(*name);
+                if *n != 0 {
+                    put_str(" with ");
+                    n.fmt();
+                    put_str(if *n == 1 { " element" } else { " elements" })
+                }
+            },
+        }
+    }
+}
+
+/// A data error as serde's `de::Error` constructors word it, borrowing what it names: `Display`
+/// writes the message, so `msg.push_fmt(&e)` makes it in any region, and [`Error::data`] makes
+/// it an [`Error`]. Every format reporting data errors as serde does can share it.
+pub enum DataError: copy {
+    /// `custom`: the text as it is.
+    Custom(&[u8]),
+    /// `invalid type: {unexpected}, expected {expected}`.
+    InvalidType(Unexpected, Expected),
+    /// `invalid value: {unexpected}, expected {expected}`.
+    InvalidValue(Unexpected, Expected),
+    /// `invalid length {n}, expected {expected}`.
+    InvalidLength(usize, Expected),
+    /// ``unknown variant `{name}`, expected …``: `` `a` ``, `` `a` or `b` ``, `` one of `a`,
+    /// `b`, `c` ``, or `, there are no variants` when the list is empty.
+    UnknownVariant(&[u8], &[Str]),
+    /// ``unknown field `{name}`, expected …``, worded as `UnknownVariant`'s list (`, there are no
+    /// fields` when it is empty).
+    UnknownField(&[u8], &[Str]),
+    /// ``missing field `{name}` ``.
+    MissingField(Str),
+    /// ``duplicate field `{name}` ``.
+    DuplicateField(Str),
+}
+
+impl Display for DataError {
+    fn fmt(&self) with Fmt {
+        put_data(*self, false)
+    }
+}
+
+// `DataError` as serde_json's `Error` words it: a unit `null`, a float in its layout.
+struct JsonData: copy {
+    d: DataError,
+}
+
+impl Display for JsonData {
+    fn fmt(&self) with Fmt {
+        put_data(self.d, true)
+    }
+}
+
+// `d`'s message, its `Unexpected` in serde's words or, `json`, serde_json's.
+fn put_data(d: DataError, json: Bool) with Fmt {
+    match d {
+        DataError::Custom(t) => put_utf8_lossy(t),
+        DataError::InvalidType(u, e) => {
+            put_str("invalid type: ");
+            put_unexpected(u, json);
+            put_str(", expected ");
+            e.fmt()
+        },
+        DataError::InvalidValue(u, e) => {
+            put_str("invalid value: ");
+            put_unexpected(u, json);
+            put_str(", expected ");
+            e.fmt()
+        },
+        DataError::InvalidLength(n, e) => {
+            put_str("invalid length ");
+            n.fmt();
+            put_str(", expected ");
+            e.fmt()
+        },
+        DataError::UnknownVariant(v, names) => {
+            put_str("unknown variant `");
+            put_utf8_lossy(v);
+            put_expected_names(names, "variants")
+        },
+        DataError::UnknownField(f, names) => {
+            put_str("unknown field `");
+            put_utf8_lossy(f);
+            put_expected_names(names, "fields")
+        },
+        DataError::MissingField(f) => {
+            put_str("missing field `");
+            put_str(f);
+            put_str("`")
+        },
+        DataError::DuplicateField(f) => {
+            put_str("duplicate field `");
+            put_str(f);
+            put_str("`")
+        },
+    }
+}
+
+// The end of an unknown name's message: `` `, expected `a` ``, `` `a` or `b` ``, `` one of `a`,
+// `b`, `c` `` (serde's `OneOf`), or ``, there are no {what}`` for none.
+fn put_expected_names(names: &[Str], what: Str) with Fmt {
+    let n = names.len();
+    if n == 0 {
+        put_str("`, there are no ");
+        return put_str(what)
+    };
+    put_str("`, expected ");
+    if n == 2 {
+        put_str("`");
+        put_str(names[0]);
+        put_str("` or `");
+        put_str(names[1]);
+        put_str("`");
+        return
+    };
+    if n != 1 { put_str("one of ") };
+    for i in 0..n {
+        if i > 0 { put_str(", ") };
+        put_str("`");
+        put_str(names[i]);
+        put_str("`")
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Writing
+
+// The writer's place: serde_json's `CompactFormatter` or `PrettyFormatter` state, carried
+// between the [`Encoder`] ops.
+struct Layout: copy {
+    pretty: Bool,
+    // The nesting depth: the pretty layout's indentation, two spaces a level.
+    indent: usize,
+    // The element or member next is the first of its container.
+    first: Bool,
+    // The container closing next holds a value (`PrettyFormatter`'s `has_value`).
+    has_value: Bool,
+    // A map's key is next: a scalar is written as a string, and a container is an error.
+    key: Bool,
+    // A variant's payload is next, after its name: no separator before it.
+    bare: Bool,
+}
+
+impl Layout {
+    fn new(pretty: Bool) -> Layout {
+        Layout { pretty, indent: 0, first: true, has_value: false, key: false, bare: false }
+    }
+}
+
+fn put_indent(n: usize) with Fmt {
+    for _i in 0..n { put_str("  ") }
+}
+
+// Before an element or a member: `,` after the first; in the pretty layout a line break and the
+// indentation before each.
+fn put_sep(s: &mut Layout) with Fmt {
+    if s.bare {
+        s.bare = false;
+        return
+    };
+    if s.pretty {
+        put_str(if s.first { "\n" } else { ",\n" });
+        put_indent(s.indent)
+    } else if !s.first {
+        put_str(",")
+    };
+    s.first = false;
+    s.has_value = true
+}
+
+fn put_open(s: &mut Layout, c: Str) with Fmt {
+    put_str(c);
+    s.indent +%= 1;
+    s.first = true;
+    s.has_value = false
+}
+
+// A container's end: in the pretty layout on a line of its own when it holds a value (`[]` and
+// `{}` stay empty).
+fn put_close(s: &mut Layout, c: Str) with Fmt {
+    s.indent -%= 1;
+    if s.pretty && s.has_value {
+        put_str("\n");
+        put_indent(s.indent)
+    };
+    put_str(c);
+    s.first = false;
+    s.has_value = true
+}
+
+fn put_colon(s: &Layout) with Fmt {
+    put_str(if s.pretty { ": " } else { ":" })
+}
+
+// An integer, in quotes when it is a map's key (serde_json's `MapKeySerializer`).
+fn put_u64(s: &Layout, v: u64) with Fmt {
+    if s.key { put_str("\"") };
+    v.fmt();
+    if s.key { put_str("\"") }
+}
+
+fn put_i64(s: &Layout, v: i64) with Fmt {
+    if s.key { put_str("\"") };
+    v.fmt();
+    if s.key { put_str("\"") }
+}
+
+// The digits `put_json_f64` or `put_json_f32` wrote, in quotes for a key.
+fn put_digits(s: &Layout, t: &[u8]) with Fmt {
+    if s.key { put_str("\"") };
+    put_utf8_lossy(t);
+    if s.key { put_str("\"") }
+}
+
+// The first offset from `from` of a byte a JSON string escapes, or reading one stops at: `"`,
+// `\` or a control character; `b.len()` when there is none. 64 bytes a step.
+fn skip_to_escape(b: &[u8], from: usize) -> usize {
+    for blk in blocks(b, from, b'a') {
+        let m = blk.eq(b'"') | blk.eq(b'\\') | blk.lt(0x20);
+        if m != 0 { return blk.at +% m.trailing_zeros().wrap::<usize>() }
+    }
+    b.len()
+}
+
+const HEX: [u8; 16] = [
+    b'0',
+    b'1',
+    b'2',
+    b'3',
+    b'4',
+    b'5',
+    b'6',
+    b'7',
+    b'8',
+    b'9',
+    b'a',
+    b'b',
+    b'c',
+    b'd',
+    b'e',
+    b'f',
+];
+
+// `s` as a JSON string, escaped as serde_json's `format_escaped_str`: `\"`, `\\`, `\b`, `\f`,
+// `\n`, `\r`, `\t`, any other control character `\u00XX` (lowercase hex), the rest as it is
+// (DEL and every non-ASCII character too); bytes that are not UTF-8 as U+FFFD.
+fn put_escaped(s: &[u8]) with Fmt {
+    put_str("\"");
+    let start: usize = 0;
+    let i = skip_to_escape(s, 0);
+    while i < s.len() {
+        if start < i { put_utf8_lossy(&s[start..i]) };
+        let c = s[i];
+        match c {
+            b'"' => put_str("\\\""),
+            b'\\' => put_str("\\\\"),
+            0x08 => put_str("\\b"),
+            0x0C => put_str("\\f"),
+            b'\n' => put_str("\\n"),
+            b'\r' => put_str("\\r"),
+            b'\t' => put_str("\\t"),
+            _ => {
+                put_str("\\u00");
+                put_char(char::from(HEX[usize::from(c >> 4)]));
+                put_char(char::from(HEX[usize::from(c & 15)]))
+            },
+        };
+        start = i +% 1;
+        i = skip_to_escape(s, start);
+    }
+    if start < s.len() { put_utf8_lossy(&s[start..]) };
+    put_str("\"")
+}
+
+// Writes what is encoded as serde_json writes it, compact or pretty as `s` says, through `Fmt`.
+// The `Encoder` data model maps onto JSON as `std::codec`'s `Json` writer maps it: a sequence,
+// a tuple and a byte string are arrays, a struct and a map objects, `None` and `Unit` `null`, a
+// variant without payload its name, with one `{"Name": value}`, with more `{"Name": [a, b]}`.
+// A map's key must be a string, an integer, a float, a `Bool`, a `char` or a variant without
+// payload, written as a string (serde_json's `MapKeySerializer`); anything else ends the write
+// with `KeyMustBeAString`, and a non-finite float key with `FloatKeyMustBeFinite`.
+handler Writer(mut s: &mut Layout) for Encoder -> Result<Unit, ErrorCode> with Fmt {
+    fallible fn write_unit() {
+        if self.s.key { abort(Err(ErrorCode::KeyMustBeAString)) };
+        put_str("null")
+    }
+    tail fn write_bool(v) {
+        if self.s.key { put_str("\"") };
+        put_str(if v { "true" } else { "false" });
+        if self.s.key { put_str("\"") }
+    }
+    tail fn write_u8(v) {
+        put_u64(self.s, u64::from(v))
+    }
+    tail fn write_u16(v) {
+        put_u64(self.s, u64::from(v))
+    }
+    tail fn write_u32(v) {
+        put_u64(self.s, u64::from(v))
+    }
+    tail fn write_u64(v) {
+        put_u64(self.s, v)
+    }
+    tail fn write_i8(v) {
+        put_i64(self.s, i64::from(v))
+    }
+    tail fn write_i16(v) {
+        put_i64(self.s, i64::from(v))
+    }
+    tail fn write_i32(v) {
+        put_i64(self.s, i64::from(v))
+    }
+    tail fn write_i64(v) {
+        put_i64(self.s, v)
+    }
+    fallible fn write_f32(v) {
+        if !(v - v == 0.0f32) {
+            if self.s.key { abort(Err(ErrorCode::FloatKeyMustBeFinite)) };
+            return put_str("null")
+        };
+        let t = [0u8; 16];
+        let k = put_json_f32(&mut t, 0, v);
+        if k <= 16 { put_digits(self.s, &t[..k]) }
+    }
+    fallible fn write_f64(v) {
+        if !(v - v == 0.0) {
+            if self.s.key { abort(Err(ErrorCode::FloatKeyMustBeFinite)) };
+            return put_str("null")
+        };
+        let t = [0u8; 24];
+        let k = put_json_f64(&mut t, 0, v);
+        if k <= 24 { put_digits(self.s, &t[..k]) }
+    }
+    tail fn write_char(v) {
+        let t = [0u8; 4];
+        let n = v.encode_utf8(&mut t);
+        put_escaped(&t[..n])
+    }
+    tail fn write_str(v) {
+        put_escaped(v)
+    }
+    fallible fn write_bytes(v) {
+        if self.s.key { abort(Err(ErrorCode::KeyMustBeAString)) };
+        put_open(self.s, "[");
+        for i in 0..v.len() {
+            put_sep(self.s);
+            v[i].fmt()
+        };
+        put_close(self.s, "]")
+    }
+    fallible fn write_none() {
+        if self.s.key { abort(Err(ErrorCode::KeyMustBeAString)) };
+        put_str("null")
+    }
+    tail fn write_some() {}
+    fallible fn begin_seq(_len) {
+        if self.s.key { abort(Err(ErrorCode::KeyMustBeAString)) };
+        put_open(self.s, "[")
+    }
+    tail fn element() {
+        put_sep(self.s)
+    }
+    tail fn end_seq() {
+        put_close(self.s, "]")
+    }
+    fallible fn begin_tuple(_len) {
+        if self.s.key { abort(Err(ErrorCode::KeyMustBeAString)) };
+        put_open(self.s, "[")
+    }
+    tail fn end_tuple() {
+        put_close(self.s, "]")
+    }
+    fallible fn begin_struct(_name, _len) {
+        if self.s.key { abort(Err(ErrorCode::KeyMustBeAString)) };
+        put_open(self.s, "{")
+    }
+    tail fn field(name) {
+        put_sep(self.s);
+        put_escaped(name.as_bytes());
+        put_colon(self.s)
+    }
+    tail fn end_struct() {
+        put_close(self.s, "}")
+    }
+    fallible fn begin_variant(_ty, name, _index, len) {
+        if len == 0 { return put_escaped(name.as_bytes()) };
+        if self.s.key { abort(Err(ErrorCode::KeyMustBeAString)) };
+        put_open(self.s, "{");
+        put_sep(self.s);
+        put_escaped(name.as_bytes());
+        put_colon(self.s);
+        if len == 1 { self.s.bare = true } else { put_open(self.s, "[") }
+    }
+    tail fn end_variant(len) {
+        if len == 0 { return };
+        if len != 1 { put_close(self.s, "]") };
+        put_close(self.s, "}")
+    }
+    fallible fn begin_map(_len) {
+        if self.s.key { abort(Err(ErrorCode::KeyMustBeAString)) };
+        put_open(self.s, "{")
+    }
+    tail fn key() {
+        put_sep(self.s);
+        self.s.key = true
+    }
+    tail fn value() {
+        self.s.key = false;
+        put_colon(self.s)
+    }
+    tail fn end_map() {
+        put_close(self.s, "}")
+    }
+}
+
+// A sink of `Fmt` that only counts: the length of the text a pass would write.
+handler Measure(mut n: &mut usize) for Fmt {
+    tail fn put(s) {
+        *self.n +%= s.len()
+    }
+}
+
+// An `Encode` value as the `Display` text the writer makes of it.
+struct Encoded<T> {
+    x: &T,
+    pretty: Bool,
+}
+
+impl<T: Encode> Display for Encoded<T> {
+    fn fmt(&self) with Fmt {
+        let s = Layout::new(self.pretty);
+        let _ = with Writer(&mut s) {
+            self.x.encode();
+            Ok(())
+        };
+    }
+}
+
+/// A value shown as `to_string_pretty` writes it: what [`Json::pretty`] answers, a `Display`
+/// value (serde_json's `{:#}`).
+pub struct Pretty {
+    v: &Json,
+}
+
+impl Display for Pretty {
+    fn fmt(&self) with Fmt {
+        let s = Layout::new(true);
+        let _ = with Writer(&mut s) {
+            self.v.encode();
+            Ok(())
+        };
+    }
+}
+
+// The text of `x`, compact or pretty: a pass that measures it and finds a key that cannot be
+// one, then one allocation and the pass that writes it.
+fn text_of<T: Encode, r>(x: &T, pretty: Bool) -> Result<String in r, Error in r> with Alloc in r {
+    let n: usize = 0;
+    let s = Layout::new(pretty);
+    let res = with Measure(&mut n) {
+        with Writer(&mut s) {
+            x.encode();
+            Ok(())
+        }
+    };
+    if let Err(c) = res { return Err(Error::syntax(c, 0, 0)) };
+    let out: String in r = String::with_capacity(n);
+    out.push_fmt(&Encoded { x, pretty });
+    Ok(out)
+}
+
+/// `x` as compact JSON text: serde_json's `to_string`, for a [`Json`] or any `Encode` value (a
+/// struct's fields in declaration order; [`std::codec`] has the data model). It
+/// fails only for a map key that is not a string, an integer, a float, a `Bool`, a `char` or a
+/// variant without payload (`key must be a string`), or a key that is an infinite or NaN float.
+/// The text is measured first, so the `String` is allocated once at its length.
+pub fn to_string<T: Encode, r>(x: &T) -> Result<String in r, Error in r> with Alloc in r {
+    text_of(x, false)
+}
+
+/// `x` as pretty JSON text: serde_json's `to_string_pretty` (its `PrettyFormatter`): each element
+/// and member on a line of its own, indented two spaces a level, `": "` after a key, and `[]` and
+/// `{}` for empty containers. Fails as [`to_string`] does.
+pub fn to_string_pretty<T: Encode, r>(x: &T) -> Result<String in r, Error in r> with Alloc in r {
+    text_of(x, true)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Reading
+
+// A fault in the text: its code, the offset its position is reported at, and how many bytes
+// before that the column is moved back (an invalid UTF-8 byte inside a string is reported from
+// the string's end, as serde_json does).
+struct Fault: copy {
+    code: ErrorCode,
+    at: usize,
+    back: usize,
+}
+
+/// serde_json's `Deserializer` over a byte view: it reads JSON values from the text one after
+/// another, in one pass, holding the view and copying nothing but the strings a value keeps.
+/// [`from_slice`] reads one value and checks that only whitespace follows; a `Reader` also reads
+/// a stream of whitespace-separated values (`Reader::value` until `Reader::at_end`).
+pub struct Reader {
+    b: &[u8],
+    i: usize,
+    // How many more levels may open before the limit (serde_json's `remaining_depth`).
+    depth: usize,
+    // An escaped string's text, decoded before it is checked and copied (serde_json's
+    // `scratch`), kept from one string to the next.
+    scratch: Buf<u8>,
+}
+
+// serde's `overflow!(a * 10 + d, u64::MAX)`.
+fn overflows(a: u64, d: u64) -> Bool {
+    a >= 1844674407370955161 && (a > 1844674407370955161 || d > 5)
+}
+
+// serde's `overflow!(a * 10 + d, i32::MAX)`.
+fn overflows_i32(a: i32, d: i32) -> Bool {
+    a >= 214748364 && (a > 214748364 || d > 7)
+}
+
+// The byte at `i` of `b`, or 0 past its end.
+fn byte_at(b: &[u8], i: usize) -> u8 {
+    if i < b.len() { b[i] } else { 0 }
+}
+
+// A hex digit's value, or 16.
+fn hex_val(c: u8) -> u16 {
+    if b'0' <= c && c <= b'9' { return u16::from(c -% b'0') };
+    let l = c | 32;
+    if b'a' <= l && l <= b'f' { u16::from(l -% b'a' +% 10) } else { 16 }
+}
+
+// Appends scalar `n` as UTF-8.
+fn push_utf8<r>(b: &mut Buf<u8> in r, n: u32) with Alloc in r {
+    if n < 0x80 {
+        b.push(n.wrap::<u8>())
+    } else if n < 0x800 {
+        b.push((n >> 6 & 0x1F | 0xC0).wrap::<u8>());
+        b.push((n & 0x3F | 0x80).wrap::<u8>())
+    } else if n < 0x10000 {
+        b.push((n >> 12 & 0x0F | 0xE0).wrap::<u8>());
+        b.push((n >> 6 & 0x3F | 0x80).wrap::<u8>());
+        b.push((n & 0x3F | 0x80).wrap::<u8>())
+    } else {
+        b.push((n >> 18 & 0x07 | 0xF0).wrap::<u8>());
+        b.push((n >> 12 & 0x3F | 0x80).wrap::<u8>());
+        b.push((n >> 6 & 0x3F | 0x80).wrap::<u8>());
+        b.push((n & 0x3F | 0x80).wrap::<u8>())
+    }
+}
+
+// serde_json's `POW10` (without `float_roundtrip`): `1e0` to `1e308`.
+const POW10: [f64; 309] = [
+    1e0,
+    1e1,
+    1e2,
+    1e3,
+    1e4,
+    1e5,
+    1e6,
+    1e7,
+    1e8,
+    1e9,
+    1e10,
+    1e11,
+    1e12,
+    1e13,
+    1e14,
+    1e15,
+    1e16,
+    1e17,
+    1e18,
+    1e19,
+    1e20,
+    1e21,
+    1e22,
+    1e23,
+    1e24,
+    1e25,
+    1e26,
+    1e27,
+    1e28,
+    1e29,
+    1e30,
+    1e31,
+    1e32,
+    1e33,
+    1e34,
+    1e35,
+    1e36,
+    1e37,
+    1e38,
+    1e39,
+    1e40,
+    1e41,
+    1e42,
+    1e43,
+    1e44,
+    1e45,
+    1e46,
+    1e47,
+    1e48,
+    1e49,
+    1e50,
+    1e51,
+    1e52,
+    1e53,
+    1e54,
+    1e55,
+    1e56,
+    1e57,
+    1e58,
+    1e59,
+    1e60,
+    1e61,
+    1e62,
+    1e63,
+    1e64,
+    1e65,
+    1e66,
+    1e67,
+    1e68,
+    1e69,
+    1e70,
+    1e71,
+    1e72,
+    1e73,
+    1e74,
+    1e75,
+    1e76,
+    1e77,
+    1e78,
+    1e79,
+    1e80,
+    1e81,
+    1e82,
+    1e83,
+    1e84,
+    1e85,
+    1e86,
+    1e87,
+    1e88,
+    1e89,
+    1e90,
+    1e91,
+    1e92,
+    1e93,
+    1e94,
+    1e95,
+    1e96,
+    1e97,
+    1e98,
+    1e99,
+    1e100,
+    1e101,
+    1e102,
+    1e103,
+    1e104,
+    1e105,
+    1e106,
+    1e107,
+    1e108,
+    1e109,
+    1e110,
+    1e111,
+    1e112,
+    1e113,
+    1e114,
+    1e115,
+    1e116,
+    1e117,
+    1e118,
+    1e119,
+    1e120,
+    1e121,
+    1e122,
+    1e123,
+    1e124,
+    1e125,
+    1e126,
+    1e127,
+    1e128,
+    1e129,
+    1e130,
+    1e131,
+    1e132,
+    1e133,
+    1e134,
+    1e135,
+    1e136,
+    1e137,
+    1e138,
+    1e139,
+    1e140,
+    1e141,
+    1e142,
+    1e143,
+    1e144,
+    1e145,
+    1e146,
+    1e147,
+    1e148,
+    1e149,
+    1e150,
+    1e151,
+    1e152,
+    1e153,
+    1e154,
+    1e155,
+    1e156,
+    1e157,
+    1e158,
+    1e159,
+    1e160,
+    1e161,
+    1e162,
+    1e163,
+    1e164,
+    1e165,
+    1e166,
+    1e167,
+    1e168,
+    1e169,
+    1e170,
+    1e171,
+    1e172,
+    1e173,
+    1e174,
+    1e175,
+    1e176,
+    1e177,
+    1e178,
+    1e179,
+    1e180,
+    1e181,
+    1e182,
+    1e183,
+    1e184,
+    1e185,
+    1e186,
+    1e187,
+    1e188,
+    1e189,
+    1e190,
+    1e191,
+    1e192,
+    1e193,
+    1e194,
+    1e195,
+    1e196,
+    1e197,
+    1e198,
+    1e199,
+    1e200,
+    1e201,
+    1e202,
+    1e203,
+    1e204,
+    1e205,
+    1e206,
+    1e207,
+    1e208,
+    1e209,
+    1e210,
+    1e211,
+    1e212,
+    1e213,
+    1e214,
+    1e215,
+    1e216,
+    1e217,
+    1e218,
+    1e219,
+    1e220,
+    1e221,
+    1e222,
+    1e223,
+    1e224,
+    1e225,
+    1e226,
+    1e227,
+    1e228,
+    1e229,
+    1e230,
+    1e231,
+    1e232,
+    1e233,
+    1e234,
+    1e235,
+    1e236,
+    1e237,
+    1e238,
+    1e239,
+    1e240,
+    1e241,
+    1e242,
+    1e243,
+    1e244,
+    1e245,
+    1e246,
+    1e247,
+    1e248,
+    1e249,
+    1e250,
+    1e251,
+    1e252,
+    1e253,
+    1e254,
+    1e255,
+    1e256,
+    1e257,
+    1e258,
+    1e259,
+    1e260,
+    1e261,
+    1e262,
+    1e263,
+    1e264,
+    1e265,
+    1e266,
+    1e267,
+    1e268,
+    1e269,
+    1e270,
+    1e271,
+    1e272,
+    1e273,
+    1e274,
+    1e275,
+    1e276,
+    1e277,
+    1e278,
+    1e279,
+    1e280,
+    1e281,
+    1e282,
+    1e283,
+    1e284,
+    1e285,
+    1e286,
+    1e287,
+    1e288,
+    1e289,
+    1e290,
+    1e291,
+    1e292,
+    1e293,
+    1e294,
+    1e295,
+    1e296,
+    1e297,
+    1e298,
+    1e299,
+    1e300,
+    1e301,
+    1e302,
+    1e303,
+    1e304,
+    1e305,
+    1e306,
+    1e307,
+    1e308,
+];
+
+impl<r> Reader in r {
+    /// A reader of the JSON text `b` from its start, 128 levels deep at most (serde_json's
+    /// recursion limit), whose values are built in region `r`. Only an escaped string's text is
+    /// copied, into a buffer the reader keeps.
+    pub fn new(b: &[u8]) -> Reader in r with Alloc in r {
+        Reader { b, i: 0, depth: 128, scratch: Buf::new() }
+    }
+
+    /// The offset of the next byte to read (serde_json's `byte_offset`).
+    pub fn offset(&self) -> usize {
+        self.i
+    }
+
+    /// Whether only whitespace is left: the end of a stream of values.
+    pub fn at_end(&mut self) -> Bool {
+        self.ws().is_none()
+    }
+
+    /// The next value (serde_json's `Value::deserialize`), in region `r`: on a fault, the first
+    /// in input order, as serde_json reports it, at its line and column. The value read so far is
+    /// dropped and the reader is left where the fault is.
+    pub fn value(&mut self) -> Result<Json in r, Error in r> with Alloc in r {
+        let res: Result<Json in r, Fault> = self.parse_value();
+        match res {
+            Ok(v) => Ok(v),
+            Err(f) => Err(located(self.b, f)),
+        }
+    }
+
+    /// Only whitespace follows (serde_json's `Deserializer::end`): else `trailing characters`
+    /// at the first byte that is not.
+    pub fn end(&mut self) -> Result<Unit, Error in r> {
+        match self.ws() {
+            Some(_) => Err(located(self.b, self.peek_error(ErrorCode::TrailingCharacters))),
+            None => Ok(()),
+        }
+    }
+
+    // -- serde_json's `Read` over a slice
+
+    fn peek_or_null(&self) -> u8 {
+        if self.i < self.b.len() { self.b[self.i] } else { 0 }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        if self.i < self.b.len() { Some(self.b[self.i]) } else { None }
+    }
+
+    fn eat(&mut self) {
+        self.i +%= 1
+    }
+
+    fn next(&mut self) -> Option<u8> {
+        let i = self.i;
+        if i < self.b.len() {
+            self.i = i +% 1;
+            Some(self.b[i])
+        } else {
+            None
+        }
+    }
+
+    // A fault at the byte just read (serde_json's `error`).
+    fn error(&self, code: ErrorCode) -> Fault {
+        Fault { code, at: self.i, back: 0 }
+    }
+
+    // A fault at the byte about to be read (serde_json's `peek_error`).
+    fn peek_error(&self, code: ErrorCode) -> Fault {
+        let n = self.b.len();
+        Fault { code, at: if self.i < n { self.i +% 1 } else { n }, back: 0 }
+    }
+
+    // The next byte that is not whitespace, not consumed.
+    fn ws(&mut self) -> Option<u8> {
+        let b = self.b;
+        let i = self.i;
+        while i < b.len() {
+            let c = b[i];
+            if c != b' ' && c != b'\n' && c != b'\t' && c != b'\r' {
+                self.i = i;
+                return Some(c)
+            };
+            i += 1
+        };
+        self.i = b.len();
+        None
+    }
+
+    fn parse_ident(&mut self, ident: &[u8]) -> Result<Unit, Fault> {
+        for k in 0..ident.len() {
+            let Some(c) = self.next() else {
+                return Err(self.error(ErrorCode::EofWhileParsingValue))
+            };
+            if c != ident[k] { return Err(self.error(ErrorCode::ExpectedSomeIdent)) }
+        }
+        Ok(())
+    }
+
+    // -- strings
+
+    fn decode_hex_escape(&mut self) -> Result<u16, Fault> {
+        let b = self.b;
+        let i = self.i;
+        if i < b.len() && 4 <= b.len() - i {
+            self.i = i +% 4;
+            let d0 = hex_val(byte_at(b, i));
+            let d1 = hex_val(byte_at(b, i +% 1));
+            let d2 = hex_val(byte_at(b, i +% 2));
+            let d3 = hex_val(byte_at(b, i +% 3));
+            if (d0 | d1 | d2 | d3) < 16 {
+                Ok(d0 << 12 | d1 << 8 | d2 << 4 | d3)
+            } else {
+                Err(self.error(ErrorCode::InvalidEscape))
+            }
+        } else {
+            self.i = b.len();
+            Err(self.error(ErrorCode::EofWhileParsingString))
+        }
+    }
+
+    // After `\u`: one escape, or a surrogate pair: the scalar it names.
+    fn parse_unicode_escape(&mut self) -> Result<u32, Fault> {
+        let n = self.decode_hex_escape()?;
+        if 0xDC00 <= n && n <= 0xDFFF {
+            return Err(self.error(ErrorCode::LoneLeadingSurrogateInHexEscape))
+        };
+        if n < 0xD800 || n > 0xDBFF { return Ok(u32::from(n)) };
+        match self.peek() {
+            None => return Err(self.error(ErrorCode::EofWhileParsingString)),
+            Some(b'\\') => self.eat(),
+            Some(_) => {
+                self.eat();
+                return Err(self.error(ErrorCode::UnexpectedEndOfHexEscape))
+            },
+        };
+        match self.peek() {
+            None => return Err(self.error(ErrorCode::EofWhileParsingString)),
+            Some(b'u') => self.eat(),
+            Some(_) => {
+                self.eat();
+                return Err(self.error(ErrorCode::UnexpectedEndOfHexEscape))
+            },
+        };
+        let n2 = self.decode_hex_escape()?;
+        if n2 < 0xDC00 || n2 > 0xDFFF {
+            return Err(self.error(ErrorCode::LoneLeadingSurrogateInHexEscape))
+        };
+        Ok((u32::from(n -% 0xD800) << 10 | u32::from(n2 -% 0xDC00)) +% 0x10000)
+    }
+
+    // After `\`: the scalar one escape names.
+    fn parse_escape(&mut self) -> Result<u32, Fault> {
+        let Some(c) = self.next() else { return Err(self.error(ErrorCode::EofWhileParsingString)) };
+        match c {
+            b'"' | b'\\' | b'/' => Ok(u32::from(c)),
+            b'b' => Ok(0x08),
+            b'f' => Ok(0x0C),
+            b'n' => Ok(0x0A),
+            b'r' => Ok(0x0D),
+            b't' => Ok(0x09),
+            b'u' => self.parse_unicode_escape(),
+            _ => Err(self.error(ErrorCode::InvalidEscape)),
+        }
+    }
+
+    // An invalid UTF-8 byte in the string just read, whose decoded text is `len` bytes, the
+    // first `ok` of them UTF-8: reported from the string's end, moved back by the bytes after
+    // the fault (serde_json's `as_str`).
+    fn utf8_fault(&self, len: usize, ok: usize) -> Fault {
+        Fault { code: ErrorCode::InvalidUnicodeCodePoint, at: self.i, back: len -% ok }
+    }
+
+    // After the opening `"`: the string, in region `r`. An unescaped string is checked and
+    // copied in one step from the text; an escaped one is decoded into a buffer, then checked.
+    fn parse_str(&mut self) -> Result<String in r, Fault> with Alloc in r {
+        let b = self.b;
+        let start = self.i;
+        let j = skip_to_escape(b, start);
+        if j < b.len() && b[j] == b'"' && start <= j {
+            self.i = j + 1;
+            let run = &b[start..j];
+            let res: Result<String in r, Utf8Error> = String::from_utf8_bytes(run);
+            return match res {
+                Ok(s) => Ok(s),
+                Err(e) => Err(self.utf8_fault(run.len(), e.valid_up_to())),
+            }
+        };
+        self.scratch.clear();
+        let from = start;
+        loop {
+            let j = skip_to_escape(b, self.i);
+            self.i = j;
+            if j >= b.len() { return Err(self.error(ErrorCode::EofWhileParsingString)) };
+            // A byte at a time: `extend_from_bytes` of a view of `self.b` beside `&mut
+            // self.scratch` is refused (R-Loan: the checker takes the two to overlap).
+            for k in from..j { if k < b.len() { self.scratch.push(b[k]) } };
+            let c = b[j];
+            self.i = j + 1;
+            if c == b'"' { break };
+            if c != b'\\' { return Err(self.error(ErrorCode::ControlCharacterWhileParsingString)) };
+            let cp = self.parse_escape()?;
+            push_utf8(&mut self.scratch, cp);
+            from = self.i;
+        }
+        let res: Result<String in r, Utf8Error> = String::from_utf8_bytes(self.scratch.as_bytes());
+        match res {
+            Ok(s) => Ok(s),
+            Err(e) => Err(self.utf8_fault(self.scratch.len(), e.valid_up_to())),
+        }
+    }
+
+    // -- numbers (serde_json without `float_roundtrip` or `arbitrary_precision`)
+
+    fn f64_from_parts(
+        &self,
+        positive: Bool,
+        significand: u64,
+        exponent: i32,
+    ) -> Result<f64, Fault> {
+        let f = significand.nearest::<f64>();
+        let e = exponent;
+        loop {
+            let a = if e < 0 {
+                (0i64 -% i64::from(e)).wrap::<u64>()
+            } else {
+                i64::from(e).wrap::<u64>()
+            };
+            let k = a.wrap::<usize>();
+            if a < 309 && k < 309 {
+                let pow = POW10[k];
+                if e >= 0 {
+                    f = f * pow;
+                    if !(f - f == 0.0) { return Err(self.error(ErrorCode::NumberOutOfRange)) }
+                } else {
+                    f = f / pow
+                };
+                break
+            };
+            if f == 0.0 { break };
+            if e >= 0 { return Err(self.error(ErrorCode::NumberOutOfRange)) };
+            f = f / 1e308;
+            e = e +% 308
+        }
+        Ok(if positive { f } else { -f })
+    }
+
+    fn parse_exponent_overflow(
+        &mut self,
+        positive: Bool,
+        zero: Bool,
+        positive_exp: Bool,
+    ) -> Result<f64, Fault> {
+        if !zero && positive_exp { return Err(self.error(ErrorCode::NumberOutOfRange)) };
+        while b'0' <= self.peek_or_null() && self.peek_or_null() <= b'9' { self.eat() }
+        Ok(if positive { 0.0 } else { -0.0 })
+    }
+
+    fn parse_exponent(
+        &mut self,
+        positive: Bool,
+        significand: u64,
+        starting_exp: i32,
+    ) -> Result<f64, Fault> {
+        self.eat();
+        let positive_exp = match self.peek_or_null() {
+            b'+' => {
+                self.eat();
+                true
+            },
+            b'-' => {
+                self.eat();
+                false
+            },
+            _ => true,
+        };
+        let Some(c) = self.next() else { return Err(self.error(ErrorCode::EofWhileParsingValue)) };
+        if c < b'0' || c > b'9' { return Err(self.error(ErrorCode::InvalidNumber)) };
+        let exp = i32::from(c -% b'0');
+        loop {
+            let c = self.peek_or_null();
+            if c < b'0' || c > b'9' { break };
+            self.eat();
+            let d = i32::from(c -% b'0');
+            if overflows_i32(exp, d) {
+                return self.parse_exponent_overflow(positive, significand == 0, positive_exp)
+            };
+            exp = exp *% 10 +% d
+        }
+        let e = if positive_exp {
+            starting_exp.saturating_add(exp)
+        } else {
+            starting_exp.saturating_sub(exp)
+        };
+        self.f64_from_parts(positive, significand, e)
+    }
+
+    fn parse_decimal_overflow(
+        &mut self,
+        positive: Bool,
+        significand: u64,
+        exponent: i32,
+    ) -> Result<f64, Fault> {
+        while b'0' <= self.peek_or_null() && self.peek_or_null() <= b'9' { self.eat() }
+        match self.peek_or_null() {
+            b'e' | b'E' => self.parse_exponent(positive, significand, exponent),
+            _ => self.f64_from_parts(positive, significand, exponent),
+        }
+    }
+
+    fn parse_decimal(
+        &mut self,
+        positive: Bool,
+        significand: u64,
+        exponent_before: i32,
+    ) -> Result<f64, Fault> {
+        self.eat();
+        let s = significand;
+        let after: i32 = 0;
+        loop {
+            let c = self.peek_or_null();
+            if c < b'0' || c > b'9' { break };
+            let d = u64::from(c -% b'0');
+            if overflows(s, d) {
+                return self.parse_decimal_overflow(positive, s, exponent_before +% after)
+            };
+            self.eat();
+            s = s *% 10 +% d;
+            after -%= 1
+        }
+        if after == 0 {
+            return match self.peek() {
+                Some(_) => Err(self.peek_error(ErrorCode::InvalidNumber)),
+                None => Err(self.peek_error(ErrorCode::EofWhileParsingValue)),
+            }
+        };
+        let e = exponent_before +% after;
+        match self.peek_or_null() {
+            b'e' | b'E' => self.parse_exponent(positive, s, e),
+            _ => self.f64_from_parts(positive, s, e),
+        }
+    }
+
+    fn parse_long_integer(&mut self, positive: Bool, significand: u64) -> Result<f64, Fault> {
+        let exponent: i32 = 0;
+        loop {
+            match self.peek_or_null() {
+                b'0'..=b'9' => {
+                    self.eat();
+                    exponent +%= 1
+                },
+                b'.' => return self.parse_decimal(positive, significand, exponent),
+                b'e' | b'E' => return self.parse_exponent(positive, significand, exponent),
+                _ => return self.f64_from_parts(positive, significand, exponent),
+            }
+        }
+    }
+
+    fn parse_number(&mut self, positive: Bool, significand: u64) -> Result<Number, Fault> {
+        match self.peek_or_null() {
+            b'.' => Ok(Number { n: N::Float(self.parse_decimal(positive, significand, 0)?) }),
+            b'e' | b'E' => Ok(Number {
+                n: N::Float(self.parse_exponent(positive, significand, 0)?),
+            }),
+            _ => if positive {
+                Ok(Number { n: N::PosInt(significand) })
+            } else {
+                let neg = 0 -% significand.wrap::<i64>();
+                if neg >= 0 {
+                    Ok(Number { n: N::Float(-significand.nearest::<f64>()) })
+                } else {
+                    Ok(Number { n: N::NegInt(neg) })
+                }
+            },
+        }
+    }
+
+    // After the sign: the number (serde_json's `parse_integer`).
+    fn parse_integer(&mut self, positive: Bool) -> Result<Number, Fault> {
+        let Some(c) = self.next() else { return Err(self.error(ErrorCode::EofWhileParsingValue)) };
+        if c == b'0' {
+            let p = self.peek_or_null();
+            if b'0' <= p && p <= b'9' { return Err(self.peek_error(ErrorCode::InvalidNumber)) };
+            return self.parse_number(positive, 0)
+        };
+        if c < b'1' || c > b'9' { return Err(self.error(ErrorCode::InvalidNumber)) };
+        let s = u64::from(c -% b'0');
+        loop {
+            let p = self.peek_or_null();
+            if p < b'0' || p > b'9' { return self.parse_number(positive, s) };
+            let d = u64::from(p -% b'0');
+            if overflows(s, d) {
+                return Ok(Number { n: N::Float(self.parse_long_integer(positive, s)?) })
+            };
+            self.eat();
+            s = s *% 10 +% d
+        }
+    }
+
+    // -- containers
+
+    // `[` or `{` next: one level deeper, past it (serde_json's `check_recursion!`).
+    fn enter(&mut self) -> Result<Unit, Fault> {
+        self.depth -%= 1;
+        if self.depth == 0 { return Err(self.peek_error(ErrorCode::RecursionLimitExceeded)) };
+        self.eat();
+        Ok(())
+    }
+
+    fn end_seq(&mut self) -> Result<Unit, Fault> {
+        match self.ws() {
+            Some(b']') => {
+                self.eat();
+                Ok(())
+            },
+            Some(b',') => {
+                self.eat();
+                match self.ws() {
+                    Some(b']') => Err(self.peek_error(ErrorCode::TrailingComma)),
+                    _ => Err(self.peek_error(ErrorCode::TrailingCharacters)),
+                }
+            },
+            Some(_) => Err(self.peek_error(ErrorCode::TrailingCharacters)),
+            None => Err(self.peek_error(ErrorCode::EofWhileParsingList)),
+        }
+    }
+
+    fn end_map(&mut self) -> Result<Unit, Fault> {
+        match self.ws() {
+            Some(b'}') => {
+                self.eat();
+                Ok(())
+            },
+            Some(b',') => Err(self.peek_error(ErrorCode::TrailingComma)),
+            Some(_) => Err(self.peek_error(ErrorCode::TrailingCharacters)),
+            None => Err(self.peek_error(ErrorCode::EofWhileParsingObject)),
+        }
+    }
+
+    // serde_json's `SeqAccess::has_next_element`.
+    fn has_next_element(&mut self, first: Bool) -> Result<Bool, Fault> {
+        let Some(c) = self.ws() else {
+            return Err(self.peek_error(ErrorCode::EofWhileParsingList))
+        };
+        if c == b']' { return Ok(false) };
+        if first { return Ok(true) };
+        if c != b',' { return Err(self.peek_error(ErrorCode::ExpectedListCommaOrEnd)) };
+        self.eat();
+        match self.ws() {
+            Some(b']') => Err(self.peek_error(ErrorCode::TrailingComma)),
+            Some(_) => Ok(true),
+            None => Err(self.peek_error(ErrorCode::EofWhileParsingValue)),
+        }
+    }
+
+    // serde_json's `MapAccess::has_next_key`.
+    fn has_next_key(&mut self, first: Bool) -> Result<Bool, Fault> {
+        let Some(c) = self.ws() else {
+            return Err(self.peek_error(ErrorCode::EofWhileParsingObject))
+        };
+        if c == b'}' { return Ok(false) };
+        let next = if first {
+            c
+        } else {
+            if c != b',' { return Err(self.peek_error(ErrorCode::ExpectedObjectCommaOrEnd)) };
+            self.eat();
+            let Some(d) = self.ws() else {
+                return Err(self.peek_error(ErrorCode::EofWhileParsingValue))
+            };
+            d
+        };
+        match next {
+            b'"' => Ok(true),
+            b'}' => Err(self.peek_error(ErrorCode::TrailingComma)),
+            _ => Err(self.peek_error(ErrorCode::KeyMustBeAString)),
+        }
+    }
+
+    fn parse_object_colon(&mut self) -> Result<Unit, Fault> {
+        match self.ws() {
+            Some(b':') => {
+                self.eat();
+                Ok(())
+            },
+            Some(_) => Err(self.peek_error(ErrorCode::ExpectedColon)),
+            None => Err(self.peek_error(ErrorCode::EofWhileParsingObject)),
+        }
+    }
+
+    fn parse_elements(&mut self) -> Result<Buf<Json in r> in r, Fault> with Alloc in r {
+        let out: Buf<Json in r> in r = Buf::new();
+        let first = true;
+        while self.has_next_element(first)? {
+            first = false;
+            out.push(self.parse_value()?)
+        }
+        Ok(out)
+    }
+
+    fn parse_members(&mut self) -> Result<Map in r, Fault> with Alloc in r {
+        let m: Map in r = Map::new();
+        let first = true;
+        while self.has_next_key(first)? {
+            first = false;
+            self.eat();
+            let k = self.parse_str()?;
+            self.parse_object_colon()?;
+            let v = self.parse_value()?;
+            m.insert(k, v);
+        }
+        Ok(m)
+    }
+
+    // The next value: serde_json's `deserialize_any` of a `Value`.
+    fn parse_value(&mut self) -> Result<Json in r, Fault> with Alloc in r {
+        let Some(c) = self.ws() else {
+            return Err(self.peek_error(ErrorCode::EofWhileParsingValue))
+        };
+        match c {
+            b'n' => {
+                self.eat();
+                self.parse_ident(b"ull")?;
+                Ok(Json::Null)
+            },
+            b't' => {
+                self.eat();
+                self.parse_ident(b"rue")?;
+                Ok(Json::Bool(true))
+            },
+            b'f' => {
+                self.eat();
+                self.parse_ident(b"alse")?;
+                Ok(Json::Bool(false))
+            },
+            b'-' => {
+                self.eat();
+                Ok(Json::Number(self.parse_integer(false)?))
+            },
+            b'0'..=b'9' => Ok(Json::Number(self.parse_integer(true)?)),
+            b'"' => {
+                self.eat();
+                Ok(Json::String(self.parse_str()?))
+            },
+            b'[' => {
+                self.enter()?;
+                let elems = self.parse_elements()?;
+                self.depth +%= 1;
+                self.end_seq()?;
+                Ok(Json::Array(elems))
+            },
+            b'{' => {
+                self.enter()?;
+                let members = self.parse_members()?;
+                self.depth +%= 1;
+                self.end_map()?;
+                Ok(Json::Object(members))
+            },
+            _ => Err(self.peek_error(ErrorCode::ExpectedSomeValue)),
+        }
+    }
+}
+
+// The error a fault in `b` becomes: its line (from 1) and column (bytes from its line's start)
+// as serde_json's `position_of_index` counts them.
+fn located<r>(b: &[u8], f: Fault) -> Error in r {
+    let i = if f.at < b.len() { f.at } else { b.len() };
+    let head = &b[..i];
+    let start = match rfind_byte(head, b'\n') {
+        Some(p) => p +% 1,
+        None => 0,
+    };
+    let line: usize = 1;
+    let k = find(head, 0, b'\n');
+    while k < start {
+        line +%= 1;
+        k = find(head, k +% 1, b'\n')
+    }
+    Error::syntax(f.code, line, (i -% start).saturating_sub(f.back))
+}
+
+/// The JSON text `b` as a value in region `r`: serde_json's `from_slice::<Value>` (and
+/// `from_str`). Strict RFC 8259; an object's later duplicate key replaces the earlier; at most
+/// 128 levels deep; only whitespace may follow the value. A fault is the first in input order,
+/// in serde_json's words at its line and column: `expected value at line 1 column 1`.
+pub fn from_slice<r>(b: &[u8]) -> Result<Json in r, Error in r> with Alloc in r {
+    let rd: Reader in r = Reader::new(b);
+    let v: Json in r = rd.value()?;
+    rd.end()?;
+    Ok(v)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Typed values to and from a `Json`
+
+// A container `Build` is filling: an array's elements, an object and the key of its next
+// member, or a variant's name, its payload count and its payloads.
+enum Frame {
+    Arr(Buf<Json>),
+    Obj(Map, Option<String>),
+    Var(Str, usize, Buf<Json>),
+}
+
+// What `Build` has made: the containers open, innermost last; the value once whole; and whether
+// a map's key is next.
+struct Builder {
+    stack: Buf<Frame>,
+    done: Json,
+    key: Bool,
+}
+
+impl<r> Builder in r {
+    // `v` into the innermost open container, or as the whole value.
+    fn put(&mut self, v: Json in r) with Alloc in r {
+        let key: Option<String in r> = match self.stack.last_mut() {
+            Some(Frame::Obj(_, k)) => replace(k, None),
+            _ => None,
+        };
+        match self.stack.last_mut() {
+            Some(Frame::Arr(a)) => a.push(v),
+            Some(Frame::Obj(m, _)) => {
+                let k: String in r = match key {
+                    Some(s) => s,
+                    None => String::new(),
+                };
+                m.insert(k, v);
+            },
+            Some(Frame::Var(_, _, p)) => p.push(v),
+            None => {
+                let old = replace(&mut self.done, v);
+                destroy old
+            },
+        }
+    }
+
+    // `s` as the key of the innermost object's next member.
+    fn set_key(&mut self, s: String in r) with Alloc in r {
+        self.key = false;
+        if let Some(Frame::Obj(_, k)) = self.stack.last_mut() {
+            let old = replace(k, Some(s));
+            destroy old
+        }
+    }
+
+    // A scalar written: the next key when a key is next, else a value.
+    fn scalar(&mut self, v: Json in r, text: &[u8]) with Alloc in r {
+        if self.key {
+            let s: String in r = String::with_capacity(text.len());
+            s.push_utf8_lossy(text);
+            destroy v;
+            self.set_key(s)
+        } else {
+            self.put(v)
+        }
+    }
+
+    // The innermost container closes, and is put where it belongs.
+    fn end(&mut self) with Alloc in r {
+        let Some(f) = self.stack.pop() else { return };
+        match f {
+            Frame::Arr(a) => self.put(Json::Array(a)),
+            Frame::Obj(m, k) => {
+                destroy k;
+                self.put(Json::Object(m))
+            },
+            Frame::Var(name, n, p) => {
+                let payload: Json in r = if n == 1 {
+                    let x = p.pop();
+                    destroy p;
+                    match x {
+                        Some(v) => v,
+                        None => Json::Null,
+                    }
+                } else {
+                    Json::Array(p)
+                };
+                let m: Map in r = Map::new();
+                m.insert(String::from_str(name), payload);
+                self.put(Json::Object(m))
+            },
+        }
+    }
+}
+
+// Builds a `Json` of what is encoded: serde_json's `to_value` serializer. An object's members
+// are sorted by key, a later duplicate replacing an earlier; a map's key must be a string, an
+// integer, a finite float, a `Bool`, a `char` or a variant without payload, made a string.
+handler Build<r>(mut b: &mut Builder in r) for Encoder -> Result<Unit, ErrorCode> with Alloc in r {
+    fallible fn write_unit() {
+        if self.b.key { abort(Err(ErrorCode::KeyMustBeAString)) };
+        self.b.put(Json::Null)
+    }
+    tail fn write_bool(v) {
+        self.b.scalar(Json::Bool(v), if v { b"true" } else { b"false" })
+    }
+    tail fn write_u8(v) {
+        self.b.unsigned(u64::from(v))
+    }
+    tail fn write_u16(v) {
+        self.b.unsigned(u64::from(v))
+    }
+    tail fn write_u32(v) {
+        self.b.unsigned(u64::from(v))
+    }
+    tail fn write_u64(v) {
+        self.b.unsigned(v)
+    }
+    tail fn write_i8(v) {
+        self.b.signed(i64::from(v))
+    }
+    tail fn write_i16(v) {
+        self.b.signed(i64::from(v))
+    }
+    tail fn write_i32(v) {
+        self.b.signed(i64::from(v))
+    }
+    tail fn write_i64(v) {
+        self.b.signed(v)
+    }
+    fallible fn write_f32(v) {
+        if !(v - v == 0.0f32) {
+            if self.b.key { abort(Err(ErrorCode::FloatKeyMustBeFinite)) };
+            return self.b.put(Json::Null)
+        };
+        let t = [0u8; 16];
+        let k = put_json_f32(&mut t, 0, v);
+        if k <= 16 { self.b.scalar(Json::Number(Number { n: N::Float(f64::from(v)) }), &t[..k]) }
+    }
+    fallible fn write_f64(v) {
+        if !(v - v == 0.0) {
+            if self.b.key { abort(Err(ErrorCode::FloatKeyMustBeFinite)) };
+            return self.b.put(Json::Null)
+        };
+        let t = [0u8; 24];
+        let k = put_json_f64(&mut t, 0, v);
+        if k <= 24 { self.b.scalar(Json::Number(Number { n: N::Float(v) }), &t[..k]) }
+    }
+    tail fn write_char(v) {
+        let t = [0u8; 4];
+        let n = v.encode_utf8(&mut t);
+        self.b.text(&t[..n])
+    }
+    tail fn write_str(v) {
+        self.b.text(v)
+    }
+    fallible fn write_bytes(v) {
+        if self.b.key { abort(Err(ErrorCode::KeyMustBeAString)) };
+        let a: Buf<Json in r> in r = Buf::with_capacity(v.len());
+        for i in 0..v.len() { a.push(Json::Number(Number::from_u64(u64::from(v[i])))) };
+        self.b.put(Json::Array(a))
+    }
+    fallible fn write_none() {
+        if self.b.key { abort(Err(ErrorCode::KeyMustBeAString)) };
+        self.b.put(Json::Null)
+    }
+    tail fn write_some() {}
+    fallible fn begin_seq(len) {
+        if self.b.key { abort(Err(ErrorCode::KeyMustBeAString)) };
+        self.b.stack.push(Frame::Arr(Buf::with_capacity(len)))
+    }
+    tail fn element() {}
+    tail fn end_seq() {
+        self.b.end()
+    }
+    fallible fn begin_tuple(len) {
+        if self.b.key { abort(Err(ErrorCode::KeyMustBeAString)) };
+        self.b.stack.push(Frame::Arr(Buf::with_capacity(len)))
+    }
+    tail fn end_tuple() {
+        self.b.end()
+    }
+    fallible fn begin_struct(_name, _len) {
+        if self.b.key { abort(Err(ErrorCode::KeyMustBeAString)) };
+        self.b.stack.push(Frame::Obj(Map::new(), None))
+    }
+    tail fn field(name) {
+        self.b.set_key(String::from_str(name))
+    }
+    tail fn end_struct() {
+        self.b.end()
+    }
+    fallible fn begin_variant(_ty, name, _index, len) {
+        if len == 0 { return self.b.text(name.as_bytes()) };
+        if self.b.key { abort(Err(ErrorCode::KeyMustBeAString)) };
+        self.b.stack.push(Frame::Var(name, len, Buf::new()))
+    }
+    tail fn end_variant(len) {
+        if len != 0 { self.b.end() }
+    }
+    fallible fn begin_map(_len) {
+        if self.b.key { abort(Err(ErrorCode::KeyMustBeAString)) };
+        self.b.stack.push(Frame::Obj(Map::new(), None))
+    }
+    tail fn key() {
+        self.b.key = true
+    }
+    tail fn value() {
+        self.b.key = false
+    }
+    tail fn end_map() {
+        self.b.end()
+    }
+}
+
+impl<r> Builder in r {
+    fn unsigned(&mut self, v: u64) with Alloc in r {
+        if self.key {
+            let s: String in r = String::new();
+            s.push_fmt(&v);
+            self.set_key(s)
+        } else {
+            self.put(Json::Number(Number::from_u64(v)))
+        }
+    }
+
+    fn signed(&mut self, v: i64) with Alloc in r {
+        if self.key {
+            let s: String in r = String::new();
+            s.push_fmt(&v);
+            self.set_key(s)
+        } else {
+            self.put(Json::Number(Number::from_i64(v)))
+        }
+    }
+
+    // A string: the next key, or a value.
+    fn text(&mut self, v: &[u8]) with Alloc in r {
+        let s: String in r = String::with_capacity(v.len());
+        s.push_utf8_lossy(v);
+        if self.key { self.set_key(s) } else { self.put(Json::String(s)) }
+    }
+}
+
+/// `x` as a [`Json`] in region `r`: serde_json's `to_value`, for any `Encode` value. A struct is
+/// an object (its members then in key order, as a `Map` keeps them), a sequence or tuple an
+/// array, `None` and `Unit` `Null`, a variant as `to_string` writes it, and a non-finite float
+/// `Null`. Fails as [`to_string`] does, for a map key that cannot be a string.
+pub fn to_value<T: Encode, r>(x: &T) -> Result<Json in r, Error in r> with
+    Alloc in r {alloc: tail},
+{
+    let b: Builder in r = Builder { stack: Buf::new(), done: Json::Null, key: false };
+    let res = with Build(&mut b) {
+        x.encode();
+        Ok(())
+    };
+    let Builder { stack, done, key: _key } = b;
+    destroy stack;
+    match res {
+        Ok(_) => Ok(done),
+        Err(c) => {
+            destroy done;
+            Err(Error::syntax(c, 0, 0))
+        },
+    }
+}
+
+// One value of a `Json` laid out flat, in pre-order: its kind, its payload (a `Bool` 0 or 1, a
+// number's bits, a string's offset in the text, an object's first slot in the member table), a
+// count (a string's length, an array's elements, an object's members) and the index past its
+// tokens, so a value is skipped in one step.
+struct Tok: copy forget {
+    kind: Kind,
+    v: u64,
+    n: usize,
+    end: usize,
+}
+
+// A `Json` laid out for `ValueReader`: the tokens, the token of each object's members' keys (in
+// key order, so a field is found by binary search), and the strings' bytes.
+struct Flat {
+    toks: Buf<Tok>,
+    keys: Buf<usize>,
+    text: Buf<u8>,
+}
+
+// Appends the tokens of `v`.
+fn flatten(f: &mut Flat, v: &Json) with Alloc {
+    match v {
+        Json::Null => f.toks.push(Tok { kind: Kind::Null, v: 0, n: 0, end: f.toks.len() +% 1 }),
+        Json::Bool(b) => f.toks.push(Tok {
+            kind: Kind::Bool,
+            v: if *b { 1 } else { 0 },
+            n: 0,
+            end: f.toks.len() +% 1,
+        }),
+        Json::Number(x) => {
+            let (kind, bits) = match x.n {
+                N::PosInt(u) => (Kind::U64, u),
+                N::NegInt(i) => (Kind::I64, i.wrap::<u64>()),
+                N::Float(d) => (Kind::F64, d.to_bits()),
+            };
+            f.toks.push(Tok { kind, v: bits, n: 0, end: f.toks.len() +% 1 })
+        },
+        Json::String(s) => flat_str(f, s.as_bytes()),
+        Json::Array(a) => {
+            let at = f.toks.len();
+            f.toks.push(Tok { kind: Kind::Seq, v: 0, n: a.len(), end: 0 });
+            for x in a { flatten(f, x) };
+            let end = f.toks.len();
+            if at < f.toks.len() { f.toks[at].end = end }
+        },
+        Json::Object(m) => {
+            let at = f.toks.len();
+            let base = f.keys.len();
+            f.toks.push(Tok { kind: Kind::Map, v: base.wrap::<u64>(), n: m.len(), end: 0 });
+            for _i in 0..m.len() { f.keys.push(0) };
+            let slot = base;
+            for (k, x) in m.iter() {
+                if slot < f.keys.len() { f.keys[slot] = f.toks.len() };
+                slot +%= 1;
+                flat_str(f, k.as_bytes());
+                flatten(f, x)
+            };
+            let end = f.toks.len();
+            if at < f.toks.len() { f.toks[at].end = end }
+        },
+    }
+}
+
+fn flat_str(f: &mut Flat, s: &[u8]) with Alloc {
+    let off = f.text.len();
+    f.text.extend_from_bytes(s);
+    f.toks.push(Tok { kind: Kind::Str, v: off.wrap::<u64>(), n: s.len(), end: f.toks.len() +% 1 })
+}
+
+// A container `ValueReader` is inside: its token, the token of its next element or member, and
+// for a variant's payload the payload count (one: the payload is the token itself).
+struct Lvl: copy forget {
+    tok: usize,
+    next: usize,
+    n: usize,
+    // A sequence's elements not yet begun: it has no end op, so its level goes when its last
+    // element begins (0 for every other container).
+    left: usize,
+}
+
+// `ValueReader`'s state: the value laid out, the token the next op reads (a map's key when `key`),
+// the containers it is inside, the field asked for that the object lacks, the string or byte
+// array `read_str`/`read_bytes` began, and the variant begun: its name, its payload token
+// (`usize::MAX` for none), whether a variant asked of it matched, and the names asked.
+struct Walk {
+    f: Flat,
+    at: usize,
+    key: Bool,
+    stack: Buf<Lvl>,
+    missing: Option<Str>,
+    bytes: Bool,
+    vname: usize,
+    payload: usize,
+    begun: Bool,
+    vty: Str,
+    matched: Bool,
+    asked: Buf<Str>,
+}
+
+impl Walk {
+    fn tok(&self, i: usize) -> Tok {
+        if i < self.f.toks.len() {
+            self.f.toks[i]
+        } else {
+            Tok { kind: Kind::Null, v: 0, n: 0, end: i +% 1 }
+        }
+    }
+
+    // The bytes of string token `t`.
+    fn str_of(&self, t: Tok) -> &[u8] {
+        let lo = t.v.wrap::<usize>();
+        let hi = lo +% t.n;
+        let b = self.f.text.as_bytes();
+        if lo <= hi && hi <= b.len() { &b[lo..hi] } else { b"" }
+    }
+
+    // serde's `Unexpected` for token `t`, as serde_json's `Value::unexpected`.
+    fn unexpected(&self, t: Tok) -> Unexpected {
+        match t.kind {
+            Kind::Null => Unexpected::Unit,
+            Kind::Bool => Unexpected::Bool(t.v == 1),
+            Kind::U64 => Unexpected::Unsigned(t.v),
+            Kind::I64 => Unexpected::Signed(t.v.wrap::<i64>()),
+            Kind::F64 => Unexpected::Float(f64::from_bits(t.v)),
+            Kind::Str => Unexpected::Str(self.str_of(t)),
+            Kind::Seq => Unexpected::Seq,
+            Kind::Map => Unexpected::Map,
+        }
+    }
+
+    // The error of a value of another type than `exp`.
+    fn wrong(&self, t: Tok, exp: Expected) -> Error with Alloc {
+        Error::data(&DataError::InvalidType(self.unexpected(t), exp))
+    }
+
+    // The token the next op reads, or the error the field it lacks makes.
+    fn current(&self) -> Result<Tok, Error> with Alloc {
+        match self.missing {
+            Some(f) => Err(Error::data(&DataError::MissingField(f))),
+            None => Ok(self.tok(self.at)),
+        }
+    }
+
+    // An unsigned integer at most `max` (serde's primitive visitors: a negative one or one past
+    // `max` an invalid value, a float or anything else an invalid type); a map's key is parsed.
+    fn unsigned(&self, max: u64, exp: Str) -> Result<u64, Error> with Alloc {
+        let t = self.current()?;
+        let e = Expected::Text(exp.as_bytes());
+        if self.key {
+            let s = self.str_of(t);
+            return match parse_u64(s) {
+                Ok(v) if v <= max => Ok(v),
+                Ok(v) => Err(Error::data(&DataError::InvalidValue(Unexpected::Unsigned(v), e))),
+                Err(_) => Err(self.wrong(t, e)),
+            }
+        };
+        match t.kind {
+            Kind::U64 => if t.v <= max {
+                Ok(t.v)
+            } else {
+                Err(Error::data(&DataError::InvalidValue(Unexpected::Unsigned(t.v), e)))
+            },
+            Kind::I64 => Err(
+                Error::data(&DataError::InvalidValue(Unexpected::Signed(t.v.wrap::<i64>()), e)),
+            ),
+            _ => Err(self.wrong(t, e)),
+        }
+    }
+
+    // A signed integer from `min` to `max`.
+    fn signed(&self, min: i64, max: i64, exp: Str) -> Result<i64, Error> with Alloc {
+        let t = self.current()?;
+        let e = Expected::Text(exp.as_bytes());
+        if self.key {
+            let s = self.str_of(t);
+            return match parse_i64(s) {
+                Ok(v) if min <= v && v <= max => Ok(v),
+                Ok(v) => Err(Error::data(&DataError::InvalidValue(Unexpected::Signed(v), e))),
+                Err(_) => Err(self.wrong(t, e)),
+            }
+        };
+        match t.kind {
+            Kind::U64 => if t.v <= max.wrap::<u64>() {
+                Ok(t.v.wrap::<i64>())
+            } else {
+                Err(Error::data(&DataError::InvalidValue(Unexpected::Unsigned(t.v), e)))
+            },
+            Kind::I64 => {
+                let v = t.v.wrap::<i64>();
+                if min <= v {
+                    Ok(v)
+                } else {
+                    Err(Error::data(&DataError::InvalidValue(Unexpected::Signed(v), e)))
+                }
+            },
+            _ => Err(self.wrong(t, e)),
+        }
+    }
+
+    // Any number, as an `f64`.
+    fn float(&self, exp: Str) -> Result<f64, Error> with Alloc {
+        let t = self.current()?;
+        if self.key { return Err(self.wrong(t, Expected::Text(exp.as_bytes()))) };
+        match t.kind {
+            Kind::U64 => Ok(t.v.nearest::<f64>()),
+            Kind::I64 => Ok(t.v.wrap::<i64>().nearest::<f64>()),
+            Kind::F64 => Ok(f64::from_bits(t.v)),
+            _ => Err(self.wrong(t, Expected::Text(exp.as_bytes()))),
+        }
+    }
+
+    // A container's token: its first child next.
+    fn enter(&mut self, tok: usize, n: usize) with Alloc {
+        self.stack.push(Lvl { tok, next: tok +% 1, n, left: 0 })
+    }
+
+    fn leave(&mut self) {
+        let _ = self.stack.pop();
+        self.missing = None;
+        self.key = false
+    }
+
+    // The next element of the innermost array, tuple or variant payload is read next.
+    fn element(&mut self) {
+        let Some(l) = self.stack.last_mut() else { return };
+        if l.n == 1 {
+            self.at = l.tok
+        } else {
+            let at = l.next;
+            l.next = if at < self.f.toks.len() { self.f.toks[at].end } else { at +% 1 };
+            self.at = at
+        };
+        if l.left == 1 {
+            let _ = self.stack.pop();
+        } else if l.left > 1 {
+            l.left -= 1
+        }
+    }
+
+    // The next member of the innermost map: its key is read next.
+    fn member(&mut self) {
+        let Some(l) = self.stack.last_mut() else { return };
+        let at = l.next;
+        let v = at +% 1;
+        l.next = if v < self.f.toks.len() { self.f.toks[v].end } else { v +% 1 };
+        self.at = at;
+        self.key = true
+    }
+
+    // The value of the member `name` of the object `t`, by binary search of its keys.
+    fn find_field(&self, t: Tok, name: &[u8]) -> Option<usize> {
+        let base = t.v.wrap::<usize>();
+        let lo: usize = 0;
+        let hi = t.n;
+        for _step in 0..64usize {
+            if lo >= hi { return None };
+            let mid = lo +% (hi -% lo) / 2;
+            let slot = base +% mid;
+            if slot >= self.f.keys.len() { return None };
+            let k = self.f.keys[slot];
+            match self.str_of(self.tok(k)).cmp(&name) {
+                Less => lo = mid +% 1,
+                Greater => hi = mid,
+                Equal => return Some(k +% 1),
+            }
+        };
+        None
+    }
+}
+
+// Reads a `Decode` value out of a laid-out `Json`: serde_json's `Deserializer for Value`, with
+// its error texts and no position.
+handler ValueReader<T>(mut w: &mut Walk) for Decoder -> Result<T, Error> with Alloc {
+    fallible fn read_unit() {
+        match self.w.current() {
+            Ok(t) => if self.w.key || t.kind != Kind::Null {
+                abort(Err(self.w.wrong(t, Expected::Text(b"unit"))))
+            },
+            Err(e) => abort(Err(e)),
+        }
+    }
+    fallible fn read_bool() {
+        match self.w.current() {
+            Ok(t) => if self.w.key {
+                let s = self.w.str_of(t);
+                if s == b"true" {
+                    true
+                } else if s == b"false" {
+                    false
+                } else {
+                    abort(Err(self.w.wrong(t, Expected::Text(b"a boolean"))))
+                }
+            } else if t.kind == Kind::Bool {
+                t.v == 1
+            } else {
+                abort(Err(self.w.wrong(t, Expected::Text(b"a boolean"))))
+            },
+            Err(e) => abort(Err(e)),
+        }
+    }
+    fallible fn read_u8() {
+        match self.w.unsigned(255, "u8") {
+            Ok(v) => v.wrap::<u8>(),
+            Err(e) => abort(Err(e)),
+        }
+    }
+    fallible fn read_u16() {
+        match self.w.unsigned(65535, "u16") {
+            Ok(v) => v.wrap::<u16>(),
+            Err(e) => abort(Err(e)),
+        }
+    }
+    fallible fn read_u32() {
+        match self.w.unsigned(4294967295, "u32") {
+            Ok(v) => v.wrap::<u32>(),
+            Err(e) => abort(Err(e)),
+        }
+    }
+    fallible fn read_u64() {
+        match self.w.unsigned(18446744073709551615, "u64") {
+            Ok(v) => v,
+            Err(e) => abort(Err(e)),
+        }
+    }
+    fallible fn read_i8() {
+        match self.w.signed(-128, 127, "i8") {
+            Ok(v) => v.wrap::<i8>(),
+            Err(e) => abort(Err(e)),
+        }
+    }
+    fallible fn read_i16() {
+        match self.w.signed(-32768, 32767, "i16") {
+            Ok(v) => v.wrap::<i16>(),
+            Err(e) => abort(Err(e)),
+        }
+    }
+    fallible fn read_i32() {
+        match self.w.signed(-2147483648, 2147483647, "i32") {
+            Ok(v) => v.wrap::<i32>(),
+            Err(e) => abort(Err(e)),
+        }
+    }
+    fallible fn read_i64() {
+        match self.w.signed(-9223372036854775808, 9223372036854775807, "i64") {
+            Ok(v) => v,
+            Err(e) => abort(Err(e)),
+        }
+    }
+    fallible fn read_f32() {
+        match self.w.float("f32") {
+            Ok(v) => v.nearest::<f32>(),
+            Err(e) => abort(Err(e)),
+        }
+    }
+    fallible fn read_f64() {
+        match self.w.float("f64") {
+            Ok(v) => v,
+            Err(e) => abort(Err(e)),
+        }
+    }
+    fallible fn read_char() {
+        match self.w.current() {
+            Ok(t) => {
+                if t.kind != Kind::Str {
+                    abort(Err(self.w.wrong(t, Expected::Text(b"a character"))))
+                };
+                let s = self.w.str_of(t);
+                match char_at(s, 0) {
+                    Some((c, k)) if k == s.len() => c,
+                    _ => abort(
+                        Err(
+                            Error::data(
+                                &DataError::InvalidValue(
+                                    Unexpected::Str(s),
+                                    Expected::Text(b"a character"),
+                                ),
+                            ),
+                        ),
+                    ),
+                }
+            },
+            Err(e) => abort(Err(e)),
+        }
+    }
+    fallible fn read_str() {
+        match self.w.current() {
+            Ok(t) => {
+                if t.kind != Kind::Str { abort(Err(self.w.wrong(t, Expected::Text(b"a string")))) };
+                self.w.bytes = false;
+                t.n
+            },
+            Err(e) => abort(Err(e)),
+        }
+    }
+    fallible fn read_bytes() {
+        match self.w.current() {
+            Ok(t) => {
+                if t.kind == Kind::Str {
+                    self.w.bytes = false;
+                    return t.n
+                };
+                if t.kind != Kind::Seq {
+                    abort(Err(self.w.wrong(t, Expected::Text(b"a byte array"))))
+                };
+                for k in self.w.at +% 1..t.end {
+                    let x = self.w.tok(k);
+                    if x.kind != Kind::U64 || x.v > 255 {
+                        abort(Err(self.w.wrong(x, Expected::Text(b"u8"))))
+                    }
+                };
+                self.w.bytes = true;
+                t.n
+            },
+            Err(e) => abort(Err(e)),
+        }
+    }
+    tail fn copy_text(len, dst) {
+        let t = self.w.tok(self.w.at);
+        let s = self.w.str_of(t);
+        !self.w.bytes && s.len() == len && dst.try_push_view(Utf8View::prefix(s), 0, len)
+    }
+    tail fn copy_str(len, dst) {
+        let t = self.w.tok(self.w.at);
+        let s = self.w.str_of(t);
+        !self.w.bytes && s.len() == len && dst.try_extend_from_bytes(s)
+    }
+    tail fn read_into(dst) {
+        let t = self.w.tok(self.w.at);
+        if self.w.bytes {
+            for i in 0..dst.len() { dst[i] = self.w.tok(self.w.at +% 1 +% i).v.wrap::<u8>() }
+        } else {
+            let s = self.w.str_of(t);
+            for i in 0..dst.len() { if i < s.len() { dst[i] = s[i] } }
+        }
+    }
+    tail fn read_option() {
+        if self.w.missing.is_some() {
+            self.w.missing = None;
+            return false
+        };
+        self.w.key || self.w.tok(self.w.at).kind != Kind::Null
+    }
+    fallible fn read_seq() {
+        match self.w.current() {
+            Ok(t) => {
+                if self.w.key || t.kind != Kind::Seq {
+                    abort(Err(self.w.wrong(t, Expected::Text(b"a sequence"))))
+                };
+                let at = self.w.at;
+                if t.n > 0 { self.w.stack.push(Lvl { tok: at, next: at +% 1, n: 0, left: t.n }) };
+                Some(t.n)
+            },
+            Err(e) => abort(Err(e)),
+        }
+    }
+    tail fn next_element() {
+        let Some(l) = self.w.stack.last() else { return false };
+        let t = self.w.tok(l.tok);
+        let more = l.next < t.end;
+        if more { self.w.element() };
+        more
+    }
+    tail fn read_element() {
+        self.w.element()
+    }
+    fallible fn read_tuple(len) {
+        match self.w.current() {
+            Ok(t) => {
+                if self.w.key || t.kind != Kind::Seq {
+                    abort(Err(self.w.wrong(t, Expected::Tuple(len))))
+                };
+                if t.n < len {
+                    abort(Err(Error::data(&DataError::InvalidLength(t.n, Expected::Tuple(len)))))
+                };
+                if t.n > len {
+                    abort(
+                        Err(
+                            Error::data(
+                                &DataError::InvalidLength(
+                                    t.n,
+                                    Expected::Text(b"fewer elements in array"),
+                                ),
+                            ),
+                        ),
+                    )
+                };
+                let at = self.w.at;
+                self.w.enter(at, 0)
+            },
+            Err(e) => abort(Err(e)),
+        }
+    }
+    tail fn read_tuple_end() {
+        self.w.leave()
+    }
+    fallible fn read_struct(name) {
+        match self.w.current() {
+            Ok(t) => {
+                if self.w.key || t.kind != Kind::Map {
+                    abort(Err(self.w.wrong(t, Expected::Struct(name))))
+                };
+                let at = self.w.at;
+                self.w.enter(at, 0);
+                0
+            },
+            Err(e) => abort(Err(e)),
+        }
+    }
+    tail fn read_field(name) {
+        self.w.missing = None;
+        let Some(l) = self.w.stack.last() else { return false };
+        let t = self.w.tok(l.tok);
+        match self.w.find_field(t, name.as_bytes()) {
+            Some(v) => {
+                self.w.at = v;
+                true
+            },
+            None => {
+                self.w.missing = Some(name);
+                false
+            },
+        }
+    }
+    tail fn read_struct_end(_outer) {
+        self.w.leave()
+    }
+    fallible fn read_variant(ty) {
+        self.w.asked.clear();
+        self.w.matched = false;
+        self.w.begun = true;
+        self.w.vty = ty;
+        match self.w.current() {
+            Ok(t) => if t.kind == Kind::Str && !self.w.key {
+                self.w.vname = self.w.at;
+                self.w.payload = usize::MAX
+            } else if t.kind == Kind::Map && !self.w.key {
+                if t.n != 1 {
+                    abort(
+                        Err(
+                            Error::data(
+                                &DataError::InvalidValue(
+                                    Unexpected::Map,
+                                    Expected::Text(b"map with a single key"),
+                                ),
+                            ),
+                        ),
+                    )
+                };
+                self.w.vname = self.w.at +% 1;
+                self.w.payload = self.w.at +% 2
+            } else {
+                abort(Err(self.w.wrong(t, Expected::Text(b"string or map"))))
+            },
+            Err(e) => abort(Err(e)),
+        }
+    }
+    fallible fn is_variant(name, _index, len) {
+        let named = self.w.tok(self.w.vname);
+        if self.w.str_of(named) != name.as_bytes() {
+            self.w.asked.push(name);
+            return false
+        };
+        self.w.matched = true;
+        let p = self.w.payload;
+        if p == usize::MAX {
+            if len != 0 {
+                let what = if len == 1 { b"newtype variant" } else { b"tuple variant" };
+                abort(
+                    Err(
+                        Error::data(
+                            &DataError::InvalidType(Unexpected::UnitVariant, Expected::Text(what)),
+                        ),
+                    ),
+                )
+            };
+            let at = self.w.at;
+            self.w.enter(at, 0)
+        } else {
+            let t = self.w.tok(p);
+            if len == 0 {
+                if t.kind != Kind::Null { abort(Err(self.w.wrong(t, Expected::Text(b"unit")))) };
+                self.w.enter(p, 0)
+            } else if len == 1 {
+                self.w.enter(p, 1)
+            } else {
+                if t.kind != Kind::Seq {
+                    abort(Err(self.w.wrong(t, Expected::Text(b"tuple variant"))))
+                };
+                let named = self.w.vty;
+                if t.n == 0 {
+                    abort(
+                        Err(
+                            Error::data(
+                                &DataError::InvalidType(
+                                    Unexpected::Unit,
+                                    Expected::TupleVariant(named, name, 0),
+                                ),
+                            ),
+                        ),
+                    )
+                };
+                if t.n < len {
+                    abort(
+                        Err(
+                            Error::data(
+                                &DataError::InvalidLength(
+                                    t.n,
+                                    Expected::TupleVariant(named, name, len),
+                                ),
+                            ),
+                        ),
+                    )
+                };
+                if t.n > len {
+                    abort(
+                        Err(
+                            Error::data(
+                                &DataError::InvalidLength(
+                                    t.n,
+                                    Expected::Text(b"fewer elements in array"),
+                                ),
+                            ),
+                        ),
+                    )
+                };
+                self.w.enter(p, 0)
+            }
+        };
+        true
+    }
+    tail fn read_variant_end(_len) {
+        self.w.begun = false;
+        self.w.leave()
+    }
+    fallible fn read_map() {
+        match self.w.current() {
+            Ok(t) => {
+                if self.w.key || t.kind != Kind::Map {
+                    abort(Err(self.w.wrong(t, Expected::Text(b"a map"))))
+                };
+                let at = self.w.at;
+                self.w.enter(at, 0);
+                Some(t.n)
+            },
+            Err(e) => abort(Err(e)),
+        }
+    }
+    tail fn next_key() {
+        let Some(l) = self.w.stack.last() else { return false };
+        let t = self.w.tok(l.tok);
+        let more = l.next < t.end;
+        if more { self.w.member() };
+        more
+    }
+    tail fn read_key() {
+        self.w.member()
+    }
+    tail fn read_value() {
+        self.w.key = false;
+        self.w.at +%= 1
+    }
+    tail fn read_map_end() {
+        self.w.leave()
+    }
+    tail fn mark() {
+        Mark::at(self.w.at)
+    }
+    tail fn reset(m) {
+        self.w.missing = None;
+        self.w.at = m.position()
+    }
+    tail fn skip() {
+        self.w.missing = None
+    }
+    fallible fn peek_kind() {
+        match self.w.current() {
+            Ok(t) => if self.w.key { Kind::Str } else { t.kind },
+            Err(e) => abort(Err(e)),
+        }
+    }
+    fn invalid(what) {
+        if self.w.begun && !self.w.matched {
+            let named = self.w.tok(self.w.vname);
+            let a = &self.w.asked;
+            let n = a.len();
+            return Err(Error::data(&DataError::UnknownVariant(self.w.str_of(named), &a[..n])))
+        };
+        match self.w.current() {
+            Ok(t) => Err(self.w.wrong(t, Expected::Text(what.as_bytes()))),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+/// The `T` that `v` holds: serde_json's `from_value`, for any `Decode` type, with serde's texts
+/// and no position: `invalid type: string "a", expected u64`, ``missing field `id` ``,
+/// ``unknown variant `x`, expected `A` or `B` ``. A struct's fields are looked up by name (a
+/// binary search of the object's keys), so their order in `v` is free, and members the type does
+/// not name are ignored; an `Option` field the object lacks is `None`. `v` is first laid out
+/// flat, its strings copied once into one buffer, and read from there: O(size of `v`) time and
+/// memory, freed before it answers.
+pub fn from_value<T: Decode + drops {Alloc}>(v: &Json) -> Result<T, Error> with Alloc {
+    let f = Flat { toks: Buf::new(), keys: Buf::new(), text: Buf::new() };
+    flatten(&mut f, v);
+    let w = Walk {
+        f,
+        at: 0,
+        key: false,
+        stack: Buf::new(),
+        missing: None,
+        bytes: false,
+        vname: 0,
+        payload: usize::MAX,
+        begun: false,
+        vty: "",
+        matched: false,
+        asked: Buf::new(),
+    };
+    with ValueReader::<T>(&mut w) { Ok(T::decode()) }
+}

@@ -1,0 +1,50 @@
+// `std::durable`'s record limit, on the working directory's file system (a simulated file stops
+// at 16 MiB): a record whose body is 16 MiB, the most a journal reads back, replays with the one
+// after it; one a byte longer halts as it is journaled, where it would have read back as the
+// journal's end and lost every record after it. Built and run by tests/native.rs
+// `durable_record_limit_real_backends`.
+use std::buf::{Buf};
+use std::fs::{Fs, Dir, Blocking, cwd};
+use std::durable::{Journal, JournalFile, Position, open_journal};
+use std::effect::{Op};
+
+// Journals an answer `n` bytes long and then a one-byte one in the journal `name`, or with
+// `replay` answers how many of the two the journal replays.
+fn boot(d: &Dir, name: &[u8], n: usize, replay: Bool) -> Int with
+    Fs,
+    Alloc {alloc: tail} portable,
+    Panic portable,
+{
+    let Ok(f) = open_journal(d, name) else { return -1 };
+    let pos = Position::new();
+    let op = Op { effect: "Big", name: "answer", index: 0usize };
+    let r = with JournalFile(&f, &pos) {
+        if replay {
+            let found = 0;
+            if let Some(_) = Journal.replay(op, b"") { found += 1 };
+            if let Some(_) = Journal.replay(op, b"") { found += 1 };
+            found
+        } else {
+            let big: Buf<u8> = Buf::new();
+            big.resize(n, 0u8);
+            Journal.record(op, b"", big.as_bytes());
+            Journal.record(op, b"", b"x");
+            0
+        }
+    };
+    let _ = f.close();
+    r
+}
+
+fn main() -> Int with Alloc, Panic, Sys {
+    with Blocking {
+        if let Ok(d) = cwd() {
+            let _ = boot(&d, b"at", 16777208usize, false);
+            if boot(&d, b"at", 0usize, true) == 2 { event("16 MiB replays") };
+            let _ = d.remove(b"at");
+            let _ = boot(&d, b"over", 16777209usize, false);
+            if boot(&d, b"over", 0usize, true) < 2 { event("lost a record") };
+        }
+    };
+    0
+}

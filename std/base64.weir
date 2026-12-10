@@ -1,0 +1,408 @@
+//! Base64 (RFC 4648): bytes to text of 64 letters and back, in the standard alphabet with `=`
+//! padding (`Standard`, §4) or the URL- and filename-safe one without (`UrlSafe`, §5).
+//! `Standard.encode(b, &mut out)` appends the encoding of `b` to a `Buf<u8>`;
+//! `Standard.decode(t, &mut out)` appends the bytes `t` encodes, or answers a [`DecodeError`]
+//! saying where the first byte that cannot stand is, and why. Decoding is strict (§3.5): a byte
+//! outside the alphabet, padding before the end, a length no encoding has and nonzero bits past
+//! the last byte are errors, so each byte string has one encoding. Nothing here panics.
+// Decisions 7485–7489. The vector method of Muła and Lemire ("Faster Base64 Encoding and
+// Decoding using AVX2 Instructions", ACM TWEB 2018), in 32-lane steps on `Simd<u8, 32>`: one
+// source for both x86 levels (two `pshufb` per lookup at x86-64-v2, one `vpshufb ymm` at v3).
+// The byte-at-a-time code before and after the vector loops is the whole codec for short
+// inputs, which tests/std/base64*.weir compare the vector paths to.
+use buf::{Buf};
+use cmp::{Eq, DeriveEq};
+use debug::{Debug, DeriveDebug};
+use option::{};
+use result::{};
+use string::{Display, Fmt, put_str};
+
+/// Which of RFC 4648's two alphabets, each with its padding rule.
+pub enum Alphabet: copy forget {
+    /// §4: `A`–`Z`, `a`–`z`, `0`–`9`, `+`, `/`; padded with `=` to a multiple of four letters.
+    Standard,
+    /// §5, URL- and filename-safe: `-` and `_` for `+` and `/`; never padded.
+    UrlSafe,
+}
+
+/// Why a decode failed, and where: an index of the input, or `InvalidLength`'s input length.
+pub enum DecodeError: copy forget {
+    /// The byte at this index is no letter of the alphabet.
+    InvalidByte(usize),
+    /// A `=` at this index, where padding may not stand: anywhere in `UrlSafe` text, and in
+    /// `Standard` text before the last two bytes or before a letter.
+    InvalidPadding(usize),
+    /// The input's length, which no encoding has: one letter past a multiple of four, or a
+    /// `Standard` text not a multiple of four bytes long.
+    InvalidLength(usize),
+    /// The last letter, at this index, has a bit set that no decoded byte holds (§3.5): the
+    /// text is not the encoding of any byte string.
+    TrailingBits(usize),
+}
+
+impl Eq for DecodeError = DeriveEq;
+
+impl Eq for Alphabet = DeriveEq;
+
+impl Debug for DecodeError = DeriveDebug;
+
+impl Debug for Alphabet = DeriveDebug;
+
+impl Display for DecodeError {
+    fn fmt(&self) with Fmt {
+        let at = match *self {
+            InvalidByte(i) => {
+                put_str("invalid base64 byte");
+                i
+            },
+            InvalidPadding(i) => {
+                put_str("misplaced base64 padding");
+                i
+            },
+            InvalidLength(n) => {
+                put_str("no base64 encoding has length");
+                n
+            },
+            TrailingBits(i) => {
+                put_str("nonzero trailing bits in base64 letter");
+                i
+            },
+        };
+        put_str(" at ");
+        at.fmt()
+    }
+}
+
+// Encoding: a value's letter is the value plus the entry its range selects (two's complement
+// for the negative offsets): 13 for 0–25, 0 for 26–51, 1–10 for the digits, 11 and 12 for the
+// last two letters.
+const TO_STD: [u8; 16] = [71, 252, 252, 252, 252, 252, 252, 252, 252, 252, 252, 237, 240, 65, 0, 0];
+const TO_URL: [u8; 16] = [71, 252, 252, 252, 252, 252, 252, 252, 252, 252, 252, 239, 32, 65, 0, 0];
+
+// Decoding: a byte is outside the alphabet exactly when `LO[low nibble] & HI[high nibble]` is
+// nonzero; `HI` gives each of the high nibbles 2–7 a bit and the others a shared one.
+const LO_STD: [u8; 16] = [85, 65, 65, 65, 65, 65, 65, 65, 65, 65, 67, 106, 107, 107, 107, 106];
+const LO_URL: [u8; 16] = [85, 65, 65, 65, 65, 65, 65, 65, 65, 65, 67, 107, 107, 106, 107, 99];
+const HI: [u8; 16] = [64, 64, 1, 2, 4, 8, 16, 32, 64, 64, 64, 64, 64, 64, 64, 64];
+
+// Decoding: a letter's value is the letter plus the entry its high nibble selects; the 64th
+// letter, which shares its nibble with letters of another offset, selects entry `nibble | 14`.
+const ROLL_STD: [u8; 16] = [0, 0, 19, 4, 191, 191, 185, 185, 0, 0, 0, 0, 0, 0, 16, 0];
+const ROLL_URL: [u8; 16] = [0, 0, 17, 4, 191, 191, 185, 185, 0, 0, 0, 0, 0, 0, 0, 224];
+
+impl Alphabet {
+    /// The length of the encoding of `n` bytes: four letters per three bytes, the last group
+    /// padded to four in `Standard` and cut to two or three letters in `UrlSafe`. `None`
+    /// when it is past `usize::MAX`.
+    pub fn encoded_len(self, n: usize) -> Option<usize> {
+        let r = n % 3;
+        let last: usize = match self {
+            Standard => if r == 0 { 0 } else { 4 },
+            UrlSafe => if r == 0 { 0 } else { r +% 1 },
+        };
+        (n / 3).checked_mul(4)?.checked_add(last)
+    }
+
+    /// The most bytes a text of `n` bytes decodes to (the exact count when it ends in no
+    /// `=`), or `None` when no encoding is `n` bytes long.
+    pub fn decoded_len(self, n: usize) -> Option<usize> {
+        let r = n % 4;
+        let ok = match self {
+            Standard => r == 0,
+            UrlSafe => r != 1,
+        };
+        if ok { Some(held(n)) } else { None }
+    }
+
+    /// Appends the encoding of `src` to `out`: 24 bytes per vector step, the rest a byte at a
+    /// time. The only effect is growing `out` (`Alloc` aborts where no memory holds the text).
+    pub fn encode(self, src: &[u8], out: &mut Buf<u8>) with Alloc {
+        let m = self.encoded_len(src.len()).unwrap_or(usize::MAX);
+        encode_into(src, out.extend_zeroed(m), self)
+    }
+
+    /// Appends the bytes `src` encodes to `out`, or answers why `src` is no encoding: the
+    /// [`DecodeError`] of the first byte that cannot stand, else of the length, else of the
+    /// trailing bits; `out` is then as it was. 32 letters per vector step, the rest a byte at a
+    /// time.
+    pub fn decode(self, src: &[u8], out: &mut Buf<u8>) -> Result<Unit, DecodeError> with Alloc {
+        let letters = unpadded(src, self);
+        let start = out.len();
+        let r = decode_into(letters, src.len(), out.extend_zeroed(held(letters.len())), self);
+        if r.is_err() { out.truncate(start) };
+        r
+    }
+
+    // The vector steps' tables: each value range's offset to its letter, which bytes are no
+    // letter, and each letter's offset to its value. By value: a `const` has no place, so
+    // `&TO_STD` would borrow a temporary that ends with the `match`.
+    fn to_letter(self) -> [u8; 16] {
+        match self {
+            Standard => TO_STD,
+            UrlSafe => TO_URL,
+        }
+    }
+
+    fn not_letter(self) -> [u8; 16] {
+        match self {
+            Standard => LO_STD,
+            UrlSafe => LO_URL,
+        }
+    }
+
+    fn to_value(self) -> [u8; 16] {
+        match self {
+            Standard => ROLL_STD,
+            UrlSafe => ROLL_URL,
+        }
+    }
+
+    // The 64th letter, whose high nibble's other letters have another offset to their value.
+    fn letter63(self) -> u8 {
+        match self {
+            Standard => b'/',
+            UrlSafe => b'_',
+        }
+    }
+}
+
+// The letter of the value `x < 64` as a vector step finds it: `x` plus the offset its range
+// selects in `to` ([`Alphabet::to_letter`]).
+fn letter(x: u8, to: &[u8; 16]) -> u8 {
+    let r = if x < 26 { 13 } else if x < 52 { 0 } else { x -% 51 };
+    let k = usize::from(r);
+    if k < 16 { x +% to[k] } else { 0 }
+}
+
+// The value of the byte `c` as a vector step finds it, or 64 when it is no letter: `not` and
+// `to` are [`Alphabet::not_letter`] and [`Alphabet::to_value`], `special` the 64th letter.
+fn value(c: u8, not: &[u8; 16], to: &[u8; 16], special: u8) -> u8 {
+    let h = usize::from(c >> 4);
+    let l = usize::from(c & 15);
+    if not[l] & HI[h] != 0 { return 64 };
+    let s = if c == special { h | 14 } else { h };
+    if s < 16 { c +% to[s] } else { 64 }
+}
+
+// The bytes `n` letters hold: three per four, and one or two for a last group of two or three
+// (a lone letter holds none). Never more than `n`, so `*%` cannot wrap.
+fn held(n: usize) -> usize {
+    let r = n % 4;
+    n / 4 *% 3 +% (if r < 2 { 0 } else { r - 1 })
+}
+
+// The letters of `src`: all of it but a `=` or `==` that ends `Standard` text.
+fn unpadded(src: &[u8], a: Alphabet) -> &[u8] {
+    let n = src.len();
+    if a == UrlSafe || n < 1 { return src };
+    if src[n - 1] != b'=' { return src };
+    if 2 <= n && src[n - 2] == b'=' { &src[..n - 2] } else { &src[..n - 1] }
+}
+
+// The encoding of `src` into `dst`, which is its length: two groups a byte at a time, so the
+// first vector load can start four bytes before its step, then the vector steps, then the rest
+// a group at a time and the last one or two bytes with their padding.
+fn encode_into(src: &[u8], dst: &mut [u8], a: Alphabet) {
+    let table = a.to_letter();
+    let to = &table;
+    let n = src.len();
+    let i: usize = 0;
+    let j: usize = 0;
+    if 34 <= n {
+        put_group(src, 0, dst, 0, to);
+        put_group(src, 3, dst, 4, to);
+        let (si, sj) = encode_steps(src, 6, dst, 8, to);
+        i = si;
+        j = sj;
+    };
+    if 3 <= n {
+        while i <= n - 3 {
+            put_group(src, i, dst, j, to);
+            i += 3;
+            j +%= 4;
+        }
+    };
+    let r = n -% i;
+    if r < 1 || 2 < r || n < r { return };
+    let first = n - r;
+    let b1 = if r == 2 { src[n - 1] } else { 0 };
+    let w = (u32::from(src[first]) << 16) | (u32::from(b1) << 8);
+    let third = if r == 2 { letter((w >> 6).wrap::<u8>() & 63, to) } else { b'=' };
+    let t: [u8; 4] = [
+        letter((w >> 18).wrap::<u8>(), to),
+        letter((w >> 12).wrap::<u8>() & 63, to),
+        third,
+        b'=',
+    ];
+    for q in 0..4 {
+        let p = j +% q;
+        if p < dst.len() { dst[p] = t[q] };
+    }
+}
+
+// Encodes 24 bytes of `src` from `i` into 32 letters of `dst` from `j`, step after step while
+// a 32-byte load from `i - 4` fits, answering where the steps stopped.
+fn encode_steps(src: &[u8], i: usize, dst: &mut [u8], j: usize, to: &[u8; 16]) -> (usize, usize) {
+    let n = src.len();
+    let m = dst.len();
+    let i = i;
+    let j = j;
+    if n < 28 || m < 32 { return (i, j) };
+    let shift = Simd::<u8, 16>::load(to, 0);
+    // Lane 0 of a step is the input's bytes `i..i + 12` at its lanes 4..16 (the load starts 4
+    // bytes early), lane 1 its bytes `i + 12..i + 24` at lanes 0..12: each 32-bit lane of the
+    // spread gets one triple as bytes 1, 0, 2, 1.
+    let spread = Simd::<u64, 4>::from_array(
+        [0x0809070805060405, 0x0e0f0d0e0b0c0a0b, 0x0405030401020001, 0x0a0b090a07080607],
+    ).bitcast::<Simd<u8, 32>>();
+    while 4 <= i && i <= n - 28 && j <= m - 32 {
+        let v = spread.lookup16(Simd::<u8, 32>::load(src, i - 4)).bitcast::<Simd<u32, 8>>();
+        // Each 32-bit lane cut into four 6-bit values, one per byte: the first and third by a
+        // right shift of each 16-bit half by its own amount (two shifts, each half masked:
+        // `mul_high` by the powers of two, Muła's form, becomes a 32-bit variable shift at
+        // AVX2), the second and fourth by a multiply of each half by its own power of two.
+        let ac = (v & Simd::splat(0x0fc0fc00)).bitcast::<Simd<u16, 16>>();
+        let first = (ac >> 10).bitcast::<Simd<u32, 8>>() & Simd::splat(0x0000ffff);
+        let third = (ac >> 6).bitcast::<Simd<u32, 8>>() & Simd::splat(0xffff0000);
+        let bd = (v & Simd::splat(0x003f03f0)).bitcast::<Simd<u16, 16>>();
+        let bd = bd *% Simd::<u32, 8>::splat(0x01000010).bitcast::<Simd<u16, 16>>();
+        let x = (first | third | bd.bitcast::<Simd<u32, 8>>()).bitcast::<Simd<u8, 32>>();
+        // Each value's letter: the value plus the offset of its range, the range read off the
+        // value by a saturating subtraction and one compare.
+        let r = x -| Simd::splat(51);
+        let r = x.simd_lt(Simd::splat(26)).select(Simd::splat(13), r);
+        Simd::store(dst, j, x +% r.lookup16(shift));
+        i += 24;
+        j += 32;
+    }
+    (i, j)
+}
+
+// The four letters of the bytes `src[i..i + 3]` at `dst[j..j + 4]`, where both fit.
+fn put_group(src: &[u8], i: usize, dst: &mut [u8], j: usize, to: &[u8; 16]) {
+    if src.len() < 3 || src.len() - 3 < i || dst.len() < 4 || dst.len() - 4 < j { return };
+    let w = (u32::from(src[i]) << 16) | (u32::from(src[i + 1]) << 8) | u32::from(src[i + 2]);
+    dst[j] = letter((w >> 18).wrap::<u8>() & 63, to);
+    dst[j + 1] = letter((w >> 12).wrap::<u8>() & 63, to);
+    dst[j + 2] = letter((w >> 6).wrap::<u8>() & 63, to);
+    dst[j + 3] = letter(w.wrap::<u8>() & 63, to);
+}
+
+// The bytes the letters `src` encode (an input less its padding), into `dst`, which is their
+// length; `n` is the input's length. The vector steps, then the byte loop from where they
+// stopped.
+fn decode_into(src: &[u8], n: usize, dst: &mut [u8], a: Alphabet) -> Result<Unit, DecodeError> {
+    let (i, j) = decode_steps(src, dst, a)?;
+    decode_rest(src, i, n, dst, j, a)
+}
+
+// Decodes 32 letters of `src` into 24 bytes of `dst`, step after step while both fit (the 24
+// bytes are written as two 16-byte stores, 12 bytes apart), answering where the steps stopped,
+// or the first byte of a step outside the alphabet: a `=`, since `src` holds no padding, is
+// misplaced padding.
+fn decode_steps(src: &[u8], dst: &mut [u8], a: Alphabet) -> Result<(usize, usize), DecodeError> {
+    let n = src.len();
+    let m = dst.len();
+    let i: usize = 0;
+    let j: usize = 0;
+    if n < 32 || m < 28 { return Ok((i, j)) };
+    let not = a.not_letter();
+    let to = a.to_value();
+    let lo = Simd::<u8, 16>::load(&not, 0);
+    let roll = Simd::<u8, 16>::load(&to, 0);
+    let special = a.letter63();
+    let hi = Simd::<u8, 16>::load(&HI, 0);
+    // The three bytes of each 32-bit lane's 24-bit value, high first, to the front of each
+    // half.
+    let pack = Simd::<u64, 4>::from_array(
+        [0x090a040506000102, 0x0f0f0f0f0c0d0e08, 0x090a040506000102, 0x0f0f0f0f0c0d0e08],
+    ).bitcast::<Simd<u8, 32>>();
+    while i <= n - 32 && j <= m - 28 {
+        let v = Simd::<u8, 32>::load(src, i);
+        let nib = v >> 4;
+        // A lane is a letter where its two classes share no bit.
+        let ok = (v.lookup16(lo) & nib.lookup16(hi)).simd_eq(Simd::splat(0));
+        if !ok.all() {
+            let at = i +% (!ok.to_bits()).trailing_zeros().wrap::<usize>();
+            let pad = at < n && src[at] == b'=';
+            return Err(if pad { InvalidPadding(at) } else { InvalidByte(at) });
+        };
+        // Each letter's value, by the offset its high nibble selects.
+        let sel = nib | v.simd_eq(Simd::splat(special)).select(Simd::splat(14), Simd::splat(0));
+        let x = v +% sel.lookup16(roll);
+        // Two values to 12 bits in each 16-bit lane, then two of those to 24 in each 32-bit
+        // lane: the first of each pair by 64, then by 4096, the second by 1.
+        let x = x.saturating_madd(Simd::<u16, 16>::splat(0x0140).bitcast::<Simd<i8, 32>>());
+        let x = x.madd(Simd::<u32, 8>::splat(0x00011000).bitcast::<Simd<i16, 16>>());
+        // Each half's first 12 bytes: the second half's stored over the first's last four.
+        let p = pack.lookup16(x.bitcast::<Simd<u8, 32>>()).to_array();
+        let ps = &p[..];
+        if ps.len() < 32 { break };
+        Simd::store(dst, j, Simd::<u8, 16>::load(ps, 0));
+        Simd::store(dst, j + 12, Simd::<u8, 16>::load(ps, 16));
+        i += 32;
+        j += 24;
+    }
+    Ok((i, j))
+}
+
+// The byte-at-a-time decoder: the letters `src[from..]` into `dst` from `at`, a group of four
+// at a time, then the last letters and a group holding a byte that is no letter one at a time,
+// then the checks of the input's end, `n` the input's length.
+fn decode_rest(
+    src: &[u8],
+    from: usize,
+    n: usize,
+    dst: &mut [u8],
+    at: usize,
+    a: Alphabet,
+) -> Result<Unit, DecodeError> {
+    let not_table = a.not_letter();
+    let to_table = a.to_value();
+    let not = &not_table;
+    let to = &to_table;
+    let special = a.letter63();
+    let m = src.len();
+    let p = from;
+    let j = at;
+    if 4 <= m {
+        while p <= m - 4 {
+            let v0 = u32::from(value(src[p], not, to, special));
+            let v1 = u32::from(value(src[p + 1], not, to, special));
+            let v2 = u32::from(value(src[p + 2], not, to, special));
+            let v3 = u32::from(value(src[p + 3], not, to, special));
+            if (v0 | v1 | v2 | v3) & 64 != 0 { break };
+            let w = (v0 << 18) | (v1 << 12) | (v2 << 6) | v3;
+            if 3 <= dst.len() && j <= dst.len() - 3 {
+                dst[j] = (w >> 16).wrap::<u8>();
+                dst[j + 1] = (w >> 8).wrap::<u8>();
+                dst[j + 2] = w.wrap::<u8>();
+            };
+            p += 4;
+            j +%= 3;
+        }
+    };
+    let acc: u32 = 0;
+    let k: usize = 0;
+    for q in p..m {
+        let c = src[q];
+        let v = value(c, not, to, special);
+        if v == 64 { return Err(if c == b'=' { InvalidPadding(q) } else { InvalidByte(q) }) };
+        acc <<= 6;
+        acc |= u32::from(v);
+        k +%= 1;
+    }
+    if k == 1 || (a == Standard && n % 4 != 0) { return Err(InvalidLength(n)) };
+    let last = src.len() -% 1;
+    if k == 2 {
+        if acc & 15 != 0 { return Err(TrailingBits(last)) };
+        if j < dst.len() { dst[j] = (acc >> 4).wrap::<u8>() };
+    } else if k == 3 {
+        if acc & 3 != 0 { return Err(TrailingBits(last)) };
+        if 2 <= dst.len() && j <= dst.len() - 2 {
+            dst[j] = (acc >> 10).wrap::<u8>();
+            dst[j + 1] = (acc >> 2).wrap::<u8>();
+        };
+    };
+    Ok(())
+}

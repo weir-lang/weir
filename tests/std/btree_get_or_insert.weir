@@ -1,0 +1,187 @@
+// `BTreeMap`'s `get_or_insert`, `get_or_insert_with` and `get_or_insert_from`, as
+// `std::map::HashMap`'s: each on a hit and on a miss, the borrow it answers writing through;
+// `make` run once on a miss and never on a hit; a borrowed key cloned only on a miss; splits at
+// every depth to three levels through `get_or_insert` alone, `check` after each; no allocation
+// on a hit (under `Quota(0)`, which refuses every one). `main` traces a `c` for each comparison
+// with a probe key: each method descends once, so it compares as often as `get` of that key, and
+// so does `BTreeSet::insert`, as often as `contains`, on a hit and on a miss.
+use std::btree::{BTreeMap, BTreeSet};
+use std::buf::{Buf};
+use std::cmp::{Eq, Ord};
+use std::string::{String};
+use std::test::{assert, assert_eq, assert_ok};
+
+// A key ordered by `k`, whose comparisons with a probe (`loud`) trace `c`.
+struct Key: copy forget {
+    k: u64,
+    loud: Bool,
+}
+
+impl Eq for Key {
+    fn eq(&self, o: &Key) -> Bool {
+        self.k == o.k
+    }
+}
+
+impl Ord for Key {
+    fn cmp(&self, o: &Key) -> Order {
+        if self.loud || o.loud { event("c") };
+        self.k.cmp(&o.k)
+    }
+}
+
+fn quiet(k: u64) -> Key {
+    Key { k, loud: false }
+}
+
+fn probe(k: u64) -> Key {
+    Key { k, loud: true }
+}
+
+// Grants `left` allocations and aborts the next one with 0.
+handler Quota(mut left: Int) for Alloc in up with up: Alloc {
+    fallible fn alloc(l: Layout) {
+        if self.left == 0 {
+            abort(0u64)
+        } else {
+            self.left -%= 1;
+            up.alloc(l)
+        }
+    }
+    fn free(p: Mem) {
+        up.free(p)
+    }
+    fn resize(p: &mut Mem, l: Layout) {
+        up.resize(p, l)
+    }
+}
+
+#[test]
+fn hit_and_miss_write_through() with Alloc, Panic {
+    let m: BTreeMap<u64, u64> = BTreeMap::new();
+    for i in 0..20 {
+        let _ = m.insert(i * 2, i);
+    };
+    let hit = m.get_or_insert(10, 99);
+    assert_eq(*hit, 5);
+    *hit += 100;
+    assert_eq(m.get(&10).copied(), Some(105));
+    let miss = m.get_or_insert(11, 7);
+    *miss += 1;
+    assert_eq(m.get(&11).copied(), Some(8));
+    let w = m.get_or_insert_with(13, || 30);
+    *w += 1;
+    assert_eq(m.get(&13).copied(), Some(31));
+    let f = m.get_or_insert_from(&15, |k| (*k, 50));
+    *f += 1;
+    assert_eq(m.get(&15).copied(), Some(51));
+    assert_eq(m.len(), 23);
+    assert_ok(m.check());
+}
+
+#[test]
+fn make_runs_only_on_a_miss() with Alloc, Panic {
+    let m: BTreeMap<u64, Buf<u64>> = BTreeMap::new();
+    let made = 0;
+    for i in 0..30 {
+        m.get_or_insert_with(i % 4, || {
+            made += 1;
+            Buf::new()
+        }).push(i);
+    };
+    assert_eq(made, 4);
+    assert_eq(m.get(&1).map(|b| b.len()), Some(8));
+    let names: BTreeMap<String, u64> = BTreeMap::new();
+    let cloned = 0;
+    let words: [Str; 6] = ["b", "a", "b", "c", "a", "b"];
+    for w in &words {
+        let n = names.get_or_insert_from(&String::from_str(*w), |s| {
+            cloned += 1;
+            (s.clone(), 0)
+        });
+        *n += 1;
+    };
+    assert_eq(cloned, 3);
+    assert_eq(names.get(&String::from_str("b")).copied(), Some(3));
+    assert_ok(names.check());
+}
+
+#[test]
+fn a_hit_destroys_the_given_value() with Alloc, Panic {
+    let m: BTreeMap<u64, String> = BTreeMap::new();
+    m.get_or_insert(1, String::from_str("first")).push_str("!");
+    m.get_or_insert(1, String::from_str("second")).push_str("?");
+    assert_eq(m.get(&1).map(|s| s.byte_len()), Some(7));
+}
+
+// Ascending keys through `get_or_insert` alone, `check` after every eighth: the leaves split,
+// then the root above them, so the 151st key makes the tree three levels deep.
+#[test]
+fn splits_to_three_levels() with Alloc, Panic {
+    let m: BTreeMap<u64, u64> = BTreeMap::new();
+    let tall = 0usize;
+    for k in 0..151 {
+        let v = m.get_or_insert(k, 0);
+        *v += k;
+        if k % 8 == 7 { tall = assert_ok(m.check()).height };
+    };
+    assert_eq(tall, 2);
+    let st = assert_ok(m.check());
+    assert_eq(st.height, 3);
+    assert(st.splits >= 17, "leaves and an internal node split");
+    for i in 0..151 { assert_eq(m.get(&i).copied(), Some(i)) };
+}
+
+fn hit(m: &mut BTreeMap<u64, u64>) -> u64 with Alloc {
+    let v = m.get_or_insert(6, 0);
+    *v +%= 1;
+    let w = m.get_or_insert_with(6, || 0);
+    *w +%= 1;
+    *m.get_or_insert_from(&6, |k| (*k, 0))
+}
+
+#[test]
+fn a_hit_allocates_nothing() with Alloc, Panic {
+    let m: BTreeMap<u64, u64> = BTreeMap::new();
+    for i in 0..40 {
+        let _ = m.insert(i * 2, i);
+    };
+    assert_eq(with Quota(0) { hit(&mut m) }, 5);
+    assert_ok(m.check());
+}
+
+fn main() -> u64 with Alloc, Panic {
+    let m: BTreeMap<Key, u64> = BTreeMap::new();
+    for i in 0..40 {
+        let _ = m.insert(quiet(i * 2), i);
+    };
+    event("get");
+    let a = m.get(&probe(30)).copied().expect("30");
+    event("get_or_insert");
+    let b = *m.get_or_insert(probe(30), 0);
+    event("get_or_insert_with");
+    let c = *m.get_or_insert_with(probe(30), || 0);
+    event("get_or_insert_from");
+    let d = *m.get_or_insert_from(&probe(30), |k| (quiet(k.k), 0));
+    event("get of a missing key");
+    let e = m.get(&probe(31)).copied().unwrap_or(0);
+    event("get_or_insert_from of it");
+    let f = *m.get_or_insert_from(&probe(31), |k| (quiet(k.k), 9));
+    let s: BTreeSet<Key> = BTreeSet::new();
+    for i in 0..40 {
+        s.insert(quiet(i * 2));
+    };
+    event("contains");
+    let g = s.contains(&probe(30));
+    event("set insert of it");
+    let h = s.insert(probe(30));
+    event("contains of a missing key");
+    let i = s.contains(&probe(31));
+    event("set insert of it");
+    let j = s.insert(probe(31));
+    assert(g && !h && !i && j && s.len() == 41, "the set's answers");
+    a + b + c + d + e + f
+}
+
+//> outcome: value 69
+//> trace: get, c, c, c, c, get_or_insert, c, c, c, c, get_or_insert_with, c, c, c, c, get_or_insert_from, c, c, c, c, get of a missing key, c, c, c, c, c, get_or_insert_from of it, c, c, c, c, c, contains, c, c, c, c, set insert of it, c, c, c, c, contains of a missing key, c, c, c, c, c, set insert of it, c, c, c, c, c

@@ -1,0 +1,222 @@
+// `HashSet<String>` against a model: a `Buf<String>` scanned linearly, kept in the set's own key
+// order (a push for a new key, `swap_remove` for a removal, an order-keeping compaction for
+// `retain`). 120 operations (the std suite's million steps hold no more; `weir run
+// tests/std/set_model.weir -- full` runs 10,000, a check every 1,000 against 20 keys) from a
+// fixed-seed generator over 40 keys mix `insert` (an equal key held stays, the new one is dropped),
+// `remove`, `take`, `get`, `contains`, `retain`, `extend` and `drain`; every 100 steps a second set
+// built from 8 random keys checks `union`, `intersection`, `difference` and `symmetric_difference`
+// (each key and the order), `is_subset`, `is_superset`, `is_disjoint`, `clone` and `==` against the
+// definitions over the model. The model is scanned by key number, an integer kept beside each key.
+// The value is the operations, the keys left and the set-algebra checks.
+use std::buf::{Buf};
+use std::cmp::{Eq};
+use std::env::{args_len};
+use std::set::{HashSet};
+use std::string::{String};
+use std::test::{assert, assert_eq};
+
+struct Lcg {
+    s: u64,
+}
+
+impl Lcg {
+    // A draw below `n` (`n > 0`).
+    fn below(&mut self, n: u64) -> u64 with Panic {
+        self.s = self.s *% 6364136223846793005 +% 1442695040888963407;
+        (self.s >> 33) % n
+    }
+}
+
+fn key(i: u64) -> String with Alloc {
+    let s = String::from_str("k");
+    s.push_fmt(&i);
+    s
+}
+
+// The index of `k` in `xs`, or its length.
+fn at(xs: &Buf<String>, k: &String) -> usize ensures result <= xs.len {
+    for i in 0..xs.len() { if (&xs[i]).eq(k) { return i } };
+    xs.len()
+}
+
+// The index of key number `id` in `ids`, or its length.
+fn at_id(ids: &Buf<u64>, id: u64) -> usize ensures result <= ids.len {
+    for i in 0..ids.len() { if ids[i] == id { return i } };
+    ids.len()
+}
+
+// The set holds exactly `model`'s keys, in its order.
+fn same(s: &HashSet<String>, model: &Buf<String>) with Alloc, Panic {
+    assert_eq(s.len(), model.len());
+    let i = 0;
+    for k in s.iter() {
+        assert(i < model.len(), "the set iterates more keys than it holds");
+        assert(k == &model[i], "a key out of order");
+        i += 1;
+    };
+    for k in model { assert(s.contains(k), "a key of the model is missing") };
+}
+
+// The set algebra of `s` (model `a`) and `t` (model `b`) against the definitions.
+fn algebra(s: &HashSet<String>, a: &Buf<String>, t: &HashSet<String>, b: &Buf<String>) with
+    Alloc,
+    Panic,
+{
+    // union: `a`, then `b`'s keys `a` lacks.
+    let want: Buf<String> = Buf::new();
+    for k in a { want.push(k.clone()) };
+    for k in b { if at(a, k) == a.len() { want.push(k.clone()) } };
+    let got: Buf<String> = Buf::new();
+    for k in s.union(t) { got.push(k.clone()) };
+    assert(got == want, "union differs");
+    // intersection and difference, in `a`'s order.
+    let inter: Buf<String> = Buf::new();
+    let diff: Buf<String> = Buf::new();
+    for k in a { if at(b, k) < b.len() { inter.push(k.clone()) } else { diff.push(k.clone()) } };
+    let gi: Buf<String> = Buf::new();
+    for k in s.intersection(t) { gi.push(k.clone()) };
+    assert(gi == inter, "intersection differs");
+    let gd: Buf<String> = Buf::new();
+    for k in s.difference(t) { gd.push(k.clone()) };
+    assert(gd == diff, "difference differs");
+    // symmetric difference: `a`'s keys `b` lacks, then `b`'s keys `a` lacks.
+    let sym: Buf<String> = Buf::new();
+    for k in &diff { sym.push(k.clone()) };
+    for k in b { if at(a, k) == a.len() { sym.push(k.clone()) } };
+    let gs: Buf<String> = Buf::new();
+    for k in s.symmetric_difference(t) { gs.push(k.clone()) };
+    assert(gs == sym, "symmetric_difference differs");
+    assert_eq(s.is_subset(t), diff.len() == 0);
+    assert_eq(t.is_superset(s), diff.len() == 0);
+    assert_eq(s.is_disjoint(t), inter.len() == 0);
+    assert_eq(s == t, diff.len() == 0 && a.len() == b.len());
+    let c = s.clone();
+    assert(c == *s, "a clone differs");
+    same(&c, a);
+}
+
+fn main() -> usize with Alloc, Env, Panic {
+    let g = Lcg { s: 7177 };
+    let s: HashSet<String> = HashSet::new();
+    let model: Buf<String> = Buf::new();
+    // Each model key's number, beside it: the model is scanned by number.
+    let ids: Buf<u64> = Buf::new();
+    let names: Buf<String> = Buf::new();
+    for j in 0..40 { names.push(key(j)) };
+    let full = args_len() > 0;
+    let steps = if full { 10000 } else { 120 };
+    let every = if full { 1000 } else { 100 };
+    let tn = if full { 20 } else { 8 };
+    let checks = 0usize;
+    for step in 0..steps {
+        let id = g.below(40);
+        let k = names[id.wrap::<usize>()].clone();
+        let i = at_id(&ids, id);
+        let i = if i < model.len() { i } else { model.len() };
+        let op = g.below(100);
+        if op < 40 {
+            let fresh = s.insert(k.clone());
+            assert_eq(fresh, i == model.len());
+            if fresh {
+                model.push(k.clone());
+                ids.push(id);
+            };
+        } else if op < 60 {
+            let gone = s.remove(&k);
+            assert_eq(gone, i < model.len());
+            if gone {
+                let _old = model.swap_remove(i);
+                ids.swap_remove_checked(i);
+            };
+        } else if op < 68 {
+            let got = s.take(&k);
+            if i < model.len() {
+                let want = model.swap_remove(i);
+                ids.swap_remove_checked(i);
+                let Some(q) = got else { Panic.panic("take missed") };
+                assert(q == want, "take's key differs");
+            } else {
+                assert(got.is_none(), "take found a key the model lacks");
+            }
+        } else if op < 90 {
+            assert_eq(s.contains(&k), i < model.len());
+            match s.get(&k) {
+                Some(stored) => assert(i < model.len() && stored == &model[i], "get differs"),
+                None => assert_eq(i, model.len()),
+            }
+        } else if op < 92 {
+            let cut = g.below(4).wrap::<usize>();
+            s.retain(|q| q.byte_len() % 4 != cut);
+            model.retain(|q| q.byte_len() % 4 != cut);
+            ids.clear();
+            for q in &model { ids.push(at(&names, q).wrap::<u64>()) };
+        } else if op < 97 {
+            let more: Buf<String> = Buf::new();
+            for _j in 0..4 {
+                let id2 = g.below(40);
+                let q = names[id2.wrap::<usize>()].clone();
+                if at_id(&ids, id2) == ids.len() {
+                    model.push(q.clone());
+                    ids.push(id2);
+                };
+                more.push(q);
+            };
+            s.extend(more.into_iter());
+        } else if op < 98 {
+            if g.below(10) == 0 {
+                let n = 0usize;
+                for q in s.drain() {
+                    assert(n < model.len() && &q == &model[n], "drain out of order");
+                    n += 1;
+                    if n == 3 { break };
+                };
+                assert(s.is_empty(), "drain leaves keys");
+                model.clear();
+                ids.clear();
+            }
+        } else {
+            if g.below(2) == 0 {
+                s.shrink_to_fit()
+            } else {
+                s.reserve(g.below(32).wrap::<usize>())
+            };
+        };
+        if step % every == 0 {
+            same(&s, &model);
+            let t: HashSet<String> = HashSet::with_seed(step.wrap::<u64>());
+            let b: Buf<String> = Buf::new();
+            for _j in 0..tn {
+                let q = key(g.below(40));
+                if t.insert(q.clone()) { b.push(q) };
+            };
+            algebra(&s, &model, &t, &b);
+            algebra(&t, &b, &s, &model);
+            // A subset of `s`, and `s` itself rebuilt in reverse order.
+            let half: HashSet<String> = HashSet::new();
+            let hb: Buf<String> = Buf::new();
+            let back: HashSet<String> = HashSet::new();
+            for j in 0..model.len() {
+                if j % 2 == 0 {
+                    half.insert(model[j].clone());
+                    hb.push(model[j].clone());
+                };
+                back.insert(model[model.len() - 1 - j].clone());
+            };
+            algebra(&half, &hb, &s, &model);
+            assert(back == s, "a set rebuilt in another order differs");
+            checks += 1;
+        };
+    };
+    same(&s, &model);
+    let left = s.len();
+    let n = 0usize;
+    for q in s.into_iter() {
+        assert(&q == &model[n], "into_iter out of order");
+        n += 1;
+    };
+    assert_eq(n, left);
+    steps *% 10000 +% left *% 100 +% checks
+}
+
+//> outcome: value 1202402
+//> trace:

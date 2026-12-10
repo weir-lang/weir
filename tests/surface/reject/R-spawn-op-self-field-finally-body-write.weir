@@ -1,0 +1,39 @@
+// surface R-spawn-op-self-field-finally-body-write
+//~ ERROR R-Loan @32
+//~ ERROR R-Spawn @34
+//~ UNCHECKED violation frozen-referent
+use std::task::{Pool, Scope, Tasks};
+
+effect E {
+    once fn wait();
+}
+
+handler H(s: Slots<Unit, once>, r: &Int): shared strict cross for E with Tasks portable migrates cross {
+    once fn wait() cont k {
+        slot_push_ready(self.s, k)
+    }
+    finally {
+        let q = self.r;
+        with Scope(open()) {
+            fork(|| { let x = *q; });
+            if slot_next(self.s) {
+                let k = slot_take(self.s);
+                resume k(());
+                slot_done(self.s)
+            }
+        }
+        slot_drop(self.s)
+    }
+}
+
+fn main() -> Int with Alloc, Reactor, Sys, Threads {
+    let n = 0;
+    with Pool(slots(), 2, atomic(false)) {
+        with H(slots(), &n) {
+            wait();
+            n = 5;
+        }
+    };
+    n
+}
+//~ WARNING S-UnusedVar @18

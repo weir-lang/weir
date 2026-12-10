@@ -1,0 +1,200 @@
+// std::bytes's integer parsers at every width (docs/research/float-parse.md §1): `MIN` and `MAX`,
+// one past each (`Overflow`, never wrapped), leading zeros, an explicit `+`, the empty input and a
+// lone sign (`Empty`), and the index of the first byte that is no digit (`InvalidDigit`), a `-`
+// before an unsigned type's digits included. Rust's `from_str` agrees on every line but the lone
+// sign, which it calls `InvalidDigit`.
+use std::bytes::{parse_int, parse_i8, parse_i16, parse_i32, parse_i64, parse_isize, parse_u8, parse_u16, parse_u32, parse_u64, parse_usize, ParseIntError, Empty, InvalidDigit, Overflow};
+use std::string::{String};
+
+fn show_err(s: &mut String, e: ParseIntError) with Alloc {
+    match e {
+        Empty => s.push_str("Empty"),
+        InvalidDigit(i) => {
+            s.push_str("InvalidDigit(");
+            s.push_fmt(&i);
+            s.push_str(")")
+        },
+        Overflow => s.push_str("Overflow"),
+    }
+}
+
+fn signed(b: &[u8], r: Result<i64, ParseIntError>) with Alloc, Stdout {
+    let s = String::new();
+    s.push_utf8_lossy(b);
+    s.push_str(" -> ");
+    match r {
+        Ok(v) => s.push_fmt(&v),
+        Err(e) => show_err(&mut s, e),
+    };
+    s.println()
+}
+
+fn unsigned(b: &[u8], r: Result<u64, ParseIntError>) with Alloc, Stdout {
+    let s = String::new();
+    s.push_utf8_lossy(b);
+    s.push_str(" -> ");
+    match r {
+        Ok(v) => s.push_fmt(&v),
+        Err(e) => show_err(&mut s, e),
+    };
+    s.println()
+}
+
+fn i8s(b: &[u8]) with Alloc, Stdout {
+    signed(b, parse_i8(b).map(|v| i64::from(v)))
+}
+
+fn i16s(b: &[u8]) with Alloc, Stdout {
+    signed(b, parse_i16(b).map(|v| i64::from(v)))
+}
+
+fn i32s(b: &[u8]) with Alloc, Stdout {
+    signed(b, parse_i32(b).map(|v| i64::from(v)))
+}
+
+fn i64s(b: &[u8]) with Alloc, Stdout {
+    signed(b, parse_i64(b))
+}
+
+fn isizes(b: &[u8]) with Alloc, Stdout {
+    signed(b, parse_isize(b).map(|v| v.wrap::<i64>()))
+}
+
+fn ints(b: &[u8]) with Alloc, Stdout {
+    signed(b, parse_int(b).map(|v| i64::from(v)))
+}
+
+fn u8s(b: &[u8]) with Alloc, Stdout {
+    unsigned(b, parse_u8(b).map(|v| u64::from(v)))
+}
+
+fn u16s(b: &[u8]) with Alloc, Stdout {
+    unsigned(b, parse_u16(b).map(|v| u64::from(v)))
+}
+
+fn u32s(b: &[u8]) with Alloc, Stdout {
+    unsigned(b, parse_u32(b).map(|v| u64::from(v)))
+}
+
+fn u64s(b: &[u8]) with Alloc, Stdout {
+    unsigned(b, parse_u64(b))
+}
+
+fn usizes(b: &[u8]) with Alloc, Stdout {
+    unsigned(b, parse_usize(b).map(|v| v.wrap::<u64>()))
+}
+
+fn main() -> Int with Alloc, Stdout {
+    i8s(b"-128");
+    i8s(b"127");
+    i8s(b"-129");
+    i8s(b"128");
+    i8s(b"+127");
+    i8s(b"-0");
+    i8s(b"000127");
+    i8s(b"");
+    i8s(b"-");
+    i8s(b"+");
+    i8s(b"12a");
+    i8s(b" 1");
+    i8s(b"--1");
+    i8s(b"99999999999999999999999");
+    i16s(b"-32768");
+    i16s(b"32767");
+    i16s(b"-32769");
+    i16s(b"32768");
+    i32s(b"-2147483648");
+    i32s(b"2147483647");
+    i32s(b"-2147483649");
+    i32s(b"2147483648");
+    i64s(b"-9223372036854775808");
+    i64s(b"9223372036854775807");
+    i64s(b"-9223372036854775809");
+    i64s(b"9223372036854775808");
+    i64s(b"-");
+    i64s(b"1_000");
+    isizes(b"-9223372036854775808");
+    isizes(b"9223372036854775807");
+    isizes(b"9223372036854775808");
+    ints(b"-9223372036854775808");
+    ints(b"9223372036854775807");
+    ints(b"-9223372036854775809");
+    ints(b"+42");
+    u8s(b"0");
+    u8s(b"255");
+    u8s(b"256");
+    u8s(b"+255");
+    u8s(b"-1");
+    u8s(b"-0");
+    u8s(b"");
+    u8s(b"+");
+    u8s(b"1-");
+    u16s(b"65535");
+    u16s(b"65536");
+    u32s(b"4294967295");
+    u32s(b"4294967296");
+    u64s(b"18446744073709551615");
+    u64s(b"18446744073709551616");
+    u64s(b"00000000000000000000000018446744073709551615");
+    u64s(b"184467440737095516150");
+    usizes(b"18446744073709551615");
+    usizes(b"18446744073709551616");
+    0
+}
+
+//> -128 -> -128
+//> 127 -> 127
+//> -129 -> Overflow
+//> 128 -> Overflow
+//> +127 -> 127
+//> -0 -> 0
+//> 000127 -> 127
+//>  -> Empty
+//> - -> Empty
+//> + -> Empty
+//> 12a -> InvalidDigit(2)
+//>  1 -> InvalidDigit(0)
+//> --1 -> InvalidDigit(1)
+//> 99999999999999999999999 -> Overflow
+//> -32768 -> -32768
+//> 32767 -> 32767
+//> -32769 -> Overflow
+//> 32768 -> Overflow
+//> -2147483648 -> -2147483648
+//> 2147483647 -> 2147483647
+//> -2147483649 -> Overflow
+//> 2147483648 -> Overflow
+//> -9223372036854775808 -> -9223372036854775808
+//> 9223372036854775807 -> 9223372036854775807
+//> -9223372036854775809 -> Overflow
+//> 9223372036854775808 -> Overflow
+//> - -> Empty
+//> 1_000 -> InvalidDigit(1)
+//> -9223372036854775808 -> -9223372036854775808
+//> 9223372036854775807 -> 9223372036854775807
+//> 9223372036854775808 -> Overflow
+//> -9223372036854775808 -> -9223372036854775808
+//> 9223372036854775807 -> 9223372036854775807
+//> -9223372036854775809 -> Overflow
+//> +42 -> 42
+//> 0 -> 0
+//> 255 -> 255
+//> 256 -> Overflow
+//> +255 -> 255
+//> -1 -> InvalidDigit(0)
+//> -0 -> InvalidDigit(0)
+//>  -> Empty
+//> + -> Empty
+//> 1- -> InvalidDigit(1)
+//> 65535 -> 65535
+//> 65536 -> Overflow
+//> 4294967295 -> 4294967295
+//> 4294967296 -> Overflow
+//> 18446744073709551615 -> 18446744073709551615
+//> 18446744073709551616 -> Overflow
+//> 00000000000000000000000018446744073709551615 -> 18446744073709551615
+//> 184467440737095516150 -> Overflow
+//> 18446744073709551615 -> 18446744073709551615
+//> 18446744073709551616 -> Overflow
+//> outcome: value 0
+//> trace:

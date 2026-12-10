@@ -1,0 +1,59 @@
+// surface A-held-inside-captures
+//~ OUTCOME value 7
+//~ TRACE tick
+// `run` installs `Ticker` outside `Seq`, inside the call; the task reads `main`'s `b` and ticks (value 7, trace `tick`).
+effect Exec {
+    fn spawn(f: held fn());
+}
+
+effect Clk {
+    fn tick();
+}
+
+handler Seq(s: Slots<Unit, once>): shared cross for Exec {
+    fn spawn(f: fn()) {
+        slot_push_ready(self.s, task(f))
+    }
+    finally {
+        loop {
+            if slot_next(self.s) {
+                let k = slot_take(self.s);
+                resume k(());
+                slot_done(self.s)
+            } else {
+                break
+            }
+        }
+        slot_drop(self.s)
+    }
+}
+
+handler Ticker: shared for Clk {
+    fn tick() {
+        event("tick")
+    }
+}
+
+struct B {
+    v: Int,
+}
+
+fn run(body: fn() with Exec any cross inside(Clk, captures), Clk any portable) with Alloc {
+    with Ticker {
+        with Seq(slots()) {
+            body()
+        }
+    }
+}
+
+fn main() -> Int with Alloc {
+    let b = B { v: 7 };
+    run(|| {
+        spawn(|| {
+            let v = b.v;
+            Clk.tick()
+        })
+    });
+    b.v
+}
+//~ WARNING S-UnusedVar @53

@@ -1,0 +1,23 @@
+// surface-only R-store-read-out-rc-mutex-frozen ❌ R-Escape, R-Loan: R-store-read-out-rc-mutex's store, of a borrow of `n`, which is then written while the `Rc`'s mutex still holds the shared loan (decision 12629: an `Rc` fails the store walk's gate, `plain_through_shared`, so the store lands wherever the holders reach, as at the base; a narrower walk that passed a store on through borrows alone missed it, found by review)
+//~ ERROR R-Escape @16
+//~ ERROR R-Loan @19
+//~ ERROR R-Escape @20
+//~ UNCHECKED violation frozen-referent
+struct S { r: &Rc<Mutex<Option<&Int>>> }
+fn store_in(h: &mut &Rc<Mutex<Option<&Int>>>, v: &Int) with Lock {
+    let c = *h;
+    (**c).with_lock(|o| { *o = Some(v); });
+}
+fn g() -> Int with Lock, Alloc {
+    let c: Rc<Mutex<Option<&Int>>> = rc(mutex(None));
+    let n = 5;
+    {
+        let s = S { r: &c }; let rr = &s; let h = rr.r;
+        store_in(&mut h, &n);
+    };
+    n = 7;
+    (*c).with_lock(|o| match *o { Some(r) => *r, None => 0 })
+}
+fn main() -> Int with Lock, Alloc {
+    g()
+}

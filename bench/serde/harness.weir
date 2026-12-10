@@ -1,0 +1,116 @@
+// The loop each of bench/serde's programs runs, as bench/serde/rust/src/lib.rs's `run` does:
+// `<op> <n> <input.json> [<out>]`, `n` rounds of `op` over one in-memory document, then
+// `outcome: value <x>`, where `x` adds `probe` of each value decoded (or each output's length) to
+// `fold` of the last output (a decode's: the value's binary encoding, which is bincode's).
+// `json-write` and `bin-write` write `to_json` or `to_bytes` of the decoded document to `out`.
+// Paths are beneath the working directory, the one the root hands a program.
+use std::buf::{Buf};
+use std::bytes::{parse_int};
+use std::codec::{Encode, Decode, JsonIndex, from_json_in, from_bytes, to_json, to_bytes};
+use std::env::{arg};
+use std::fs::{Blocking, cwd};
+use std::string::{eprintln};
+
+// A digest of `b` that ignores its bytes' order (a map's entries come out in another order than
+// the Rust twin's sorted `BTreeMap`): its length, then the sum of its bytes.
+fn fold(b: &[u8]) -> i64 {
+    let s = b.len().wrap::<i64>() *% 1000003;
+    for i in 0..b.len() { s = s +% i64::from(b[i]) };
+    s
+}
+
+fn fail(msg: Str) -> ExitCode with Stderr {
+    eprintln(&msg);
+    ExitCode { code: 2 }
+}
+
+// `doc` decoded from JSON, indexed into `ix` (one index for every round, as simd-json reuses its
+// buffers); a failure is said on stderr.
+fn decode<T: Decode + drops {Alloc}>(ix: &mut JsonIndex, doc: &[u8]) -> Option<T> with
+    Alloc,
+    Stderr,
+{
+    match from_json_in::<T>(ix, doc) {
+        Ok(v) => Some(v),
+        Err(e) => {
+            let s = f"decode error: expected {e.what} at byte {e.at}\n";
+            Stderr.write_bytes(s.as_bytes());
+            None
+        },
+    }
+}
+
+// `n` rounds of `op` over `doc`, adding to `*acc`; the last output, or `None` after a failure.
+fn rounds<T: Encode + Decode + drops {Alloc}>(
+    op: &[u8],
+    n: Int,
+    doc: &[u8],
+    probe: fn(&T) -> i64,
+    acc: &mut i64,
+) -> Option<Buf<u8>> with Alloc, Stderr {
+    let ix = JsonIndex::new();
+    if op == b"json-decode" {
+        for _ in 1..n {
+            let v = decode::<T>(&mut ix, doc)?;
+            *acc +%= probe(&v)
+        };
+        let v = decode::<T>(&mut ix, doc)?;
+        *acc +%= probe(&v);
+        Some(to_bytes(&v))
+    } else if op == b"json-encode" || op == b"bin-encode" {
+        let v = decode::<T>(&mut ix, doc)?;
+        let json = op == b"json-encode";
+        let out: Buf<u8> = Buf::new();
+        for _ in 0..n {
+            out = if json { to_json(&v) } else { to_bytes(&v) };
+            *acc +%= out.len().wrap::<i64>()
+        };
+        Some(out)
+    } else if op == b"bin-decode" {
+        let d = decode::<T>(&mut ix, doc)?;
+        let b = to_bytes(&d);
+        for _ in 1..n {
+            let v = from_bytes::<T>(b.as_bytes()).ok()?;
+            *acc +%= probe(&v)
+        };
+        let v = from_bytes::<T>(b.as_bytes()).ok()?;
+        *acc +%= probe(&v);
+        Some(to_bytes(&v))
+    } else if op == b"json-write" || op == b"bin-write" {
+        let v = decode::<T>(&mut ix, doc)?;
+        Some(if op == b"json-write" { to_json(&v) } else { to_bytes(&v) })
+    } else {
+        None
+    }
+}
+
+/// A program's `main`: reads its arguments and input, runs [`rounds`], prints the outcome.
+pub fn bench<T: Encode + Decode + drops {Alloc}>(
+    probe: fn(&T) -> i64 within edges {S},
+) -> ExitCode with Sys portable, Env, Alloc {alloc: tail} portable, Stdout, Stderr {
+    let Some(op) = arg(0) else {
+        return fail(
+            "usage: <json-decode|json-encode|bin-encode|bin-decode|json-write|bin-write> <n> <input> [<out>]",
+        )
+    };
+    let Some(a) = arg(1) else { return fail("no n") };
+    let Ok(n) = parse_int(a.as_bytes()) else { return fail("n is not a number") };
+    let Some(path) = arg(2) else { return fail("no input") };
+    with Blocking {
+        let Ok(d) = cwd() else { return fail("cannot open the working directory") };
+        let Ok(doc) = d.read_all(path.as_bytes()) else { return fail("cannot read the input") };
+        let acc: i64 = 0;
+        let Some(last) = rounds::<T>(op.as_bytes(), n, doc.as_bytes(), probe, &mut acc) else {
+            return fail("the op failed")
+        };
+        if op.as_bytes() == b"json-write" || op.as_bytes() == b"bin-write" {
+            let Some(o) = arg(3) else { return fail("cannot write the output") };
+            if d.write_all(o.as_bytes(), last.as_bytes()).is_err() {
+                return fail("cannot write the output")
+            };
+        };
+        let s = f"outcome: value {acc +% fold(last.as_bytes())}";
+        s.println();
+        ExitCode::SUCCESS
+    }
+}

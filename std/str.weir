@@ -1,0 +1,495 @@
+//! `Str`'s methods. `Str` is the type of a string literal, UTF-8 by the core invariant; its
+//! inherent methods are this module's, which every program loads, so `"…".chars()` needs no
+//! `use` (systems.md §23.3). `Chars` and `CharIndices` keep their fields private, so only
+//! `chars` and `char_indices` make one, over a `Str`'s bytes: the decoder trusts them.
+//! Searching, splitting and trimming answer byte offsets and views of the text (`&[u8]`, which
+//! live as long as the `Str`, the whole program): no built-in makes a `Str` of part of one. The
+//! searches run on bytes, and a match of valid UTF-8 in valid UTF-8 starts and ends on
+//! character boundaries, so every offset and view here is one of whole characters.
+//! [`split_text`], [`lines_text`] and [`trim_text`] are the same over any UTF-8 bytes, which
+//! `String`'s methods call. Nothing here panics; only `repeat`, `replace` and the case
+//! mappings allocate, into a `String` of the region the caller names (`with Alloc in r`).
+//!
+//! Three methods are built in rather than written here: `s.len()`, the length in bytes;
+//! `s.byte(i)`, the `u8` at byte `i`; and `s.as_bytes()`, the text as a `&[u8]` byte view, which
+//! `std::bytes`'s functions and every byte-view parameter take.
+// An `unsafe` module (std's manifest, systems.md §3.8): `step` builds each `char` with
+// `char::from_u32_unchecked`, sound because a `Str`'s bytes are UTF-8 (decision 4036) and a
+// `Chars`'s offset stays on a character boundary.
+use iter::{Iterator};
+use string::{String, Utf8View};
+use tuple::{};
+use unicode::{to_lowercase, to_uppercase};
+
+/// The character starting at byte `i` of `s` and the offset past it, or `None` at the end. A
+/// lead byte tells the width; the continuation bytes are only masked, never tested.
+fn step(s: Str, i: usize) -> Option<(char, usize)> {
+    let n = s.len();
+    if i >= n { return None };
+    let b = s.byte(i);
+    if b < 0x80u8 { return Some((char::from(b), i + 1usize)) };
+    let lead = u32::from(b);
+    let j = i + 1usize;
+    if j >= n { return None };
+    let c = u32::from(s.byte(j)) & 0x3Fu32;
+    if lead < 0xE0u32 {
+        return Some(
+            (unsafe { char::from_u32_unchecked(((lead & 0x1Fu32) << 6u32) | c) }, j + 1usize),
+        )
+    };
+    let k = j + 1usize;
+    if k >= n { return None };
+    let c = (c << 6u32) | (u32::from(s.byte(k)) & 0x3Fu32);
+    if lead < 0xF0u32 {
+        return Some(
+            (unsafe { char::from_u32_unchecked(((lead & 0x0Fu32) << 12u32) | c) }, k + 1usize),
+        )
+    };
+    let l = k + 1usize;
+    if l >= n { return None };
+    let c = (c << 6u32) | (u32::from(s.byte(l)) & 0x3Fu32);
+    Some((unsafe { char::from_u32_unchecked(((lead & 0x07u32) << 18u32) | c) }, l + 1usize))
+}
+
+/// The characters of a `Str`, front to back: what [`Str::chars`] returns.
+pub struct Chars: copy {
+    s: Str,
+    i: usize,
+}
+
+/// The characters of a `Str` with the byte offset each starts at: what [`Str::char_indices`]
+/// returns.
+pub struct CharIndices: copy {
+    s: Str,
+    i: usize,
+}
+
+// The first offset where `p` occurs in `b`, by its first byte, then the rest compared (not
+// `std::bytes::find`'s vector search: a program naming only `Str`'s methods loads no `std::bytes`).
+fn find_in(b: &[u8], p: &[u8]) -> Option<usize> ensures Some(i) => i <= b.len {
+    let n = b.len();
+    let m = p.len();
+    if m > n { return None };
+    let Some(first) = p.get(0) else { return Some(0) };
+    let last = n - m;
+    for i in 0..=last { if i < n && b[i] == first && same_at(b, i, p) { return Some(i) } };
+    None
+}
+
+// The last offset where `p` occurs in `b`; `b.len()` for an empty `p`.
+fn rfind_in(b: &[u8], p: &[u8]) -> Option<usize> ensures Some(i) => i <= b.len {
+    let n = b.len();
+    let m = p.len();
+    if m > n { return None };
+    let i = n - m;
+    loop {
+        if same_at(b, i, p) { return Some(i) };
+        if 0 < i { i -= 1 } else { return None }
+    }
+}
+
+// Whether `p` occurs in `b` at `at`.
+fn same_at(b: &[u8], at: usize, p: &[u8]) -> Bool {
+    let n = b.len();
+    for j in 0..p.len() {
+        let k = at +% j;
+        if k >= n || b[k] != p[j] { return false }
+    };
+    true
+}
+
+// `b` before `i` and after `i + m`.
+fn cut(b: &[u8], i: usize, m: usize) -> Option<(&[u8], &[u8])> {
+    let j = i +% m;
+    if i <= j && j <= b.len() { Some((&b[..i], &b[j..])) } else { None }
+}
+
+// Whether `u` is Unicode `White_Space` (Rust's `char::is_whitespace`): the set has been the
+// same 25 code points since Unicode 6.3, so it is written here rather than read from
+// `std::unicode`'s tables (tests/std/str_text.weir compares it with `char::is_whitespace`).
+fn white(u: u32) -> Bool {
+    if u < 128 { return u == 32 || 9 <= u && u <= 13 };
+    u == 0x85
+        || u == 0xA0
+        || u == 0x1680
+        || 0x2000 <= u && u <= 0x200A
+        || u == 0x2028
+        || u == 0x2029
+        || u == 0x202F
+        || u == 0x205F
+        || u == 0x3000
+}
+
+// The width of the white-space character that starts at `i` of `b`, 0 if none does.
+fn white_at(b: &[u8], i: usize) -> usize {
+    let (c, w) = decode(b, i);
+    if 0 < w && white(c) { w } else { 0 }
+}
+
+// The scalar value whose UTF-8 sequence starts at `i` of `b` and its width, `(0, 0)` at the
+// end; the continuation bytes are masked, not tested.
+fn decode(b: &[u8], i: usize) -> (u32, usize) {
+    let n = b.len();
+    if i >= n { return (0, 0) };
+    let b0 = u32::from(b[i]);
+    if b0 < 0x80 { return (b0, 1) };
+    let w = if b0 < 0xE0 { 2usize } else if b0 < 0xF0 { 3usize } else { 4usize };
+    let c = if w == 2 { b0 & 0x1F } else if w == 3 { b0 & 0x0F } else { b0 & 0x07 };
+    for k in 1..w {
+        let j = i +% k;
+        c = c << 6 | (if j < n { u32::from(b[j]) & 0x3F } else { 0 })
+    };
+    (c, w)
+}
+
+// The width of the white-space character that ends at `e` of `b`, 0 if none does.
+fn white_before(b: &[u8], e: usize) -> usize {
+    // The lead byte of the character before `e`: at most three continuation bytes back.
+    let i = e;
+    let k = 0usize;
+    while 0 < i && k < 4 {
+        i -%= 1;
+        k +%= 1;
+        if i < b.len() && b[i] & 0xC0 != 0x80 {
+            let w = white_at(b, i);
+            return if w == k { w } else { 0 }
+        }
+    };
+    0
+}
+
+/// `b`, UTF-8 text, without its leading Unicode white space (Rust's `str::trim_start`); a
+/// view, no copy. O(the white space).
+pub fn trim_text_start(b: &[u8]) -> &[u8] {
+    let n = b.len();
+    let i = 0usize;
+    loop {
+        let w = white_at(b, i);
+        if w == 0 { break };
+        i +%= w
+    };
+    if i <= n { &b[i..] } else { &b[n..] }
+}
+
+/// `b`, UTF-8 text, without its trailing Unicode white space (Rust's `str::trim_end`).
+pub fn trim_text_end(b: &[u8]) -> &[u8] {
+    let e = b.len();
+    loop {
+        let w = white_before(b, e);
+        if w == 0 || e < w { break };
+        e -%= w
+    };
+    if e <= b.len() { &b[..e] } else { b }
+}
+
+/// `b`, UTF-8 text, without its leading and trailing Unicode white space (Rust's
+/// `str::trim`): `"\u{3000} a b\n"` trims to `a b`.
+pub fn trim_text(b: &[u8]) -> &[u8] {
+    trim_text_end(trim_text_start(b))
+}
+
+/// The pieces of UTF-8 text between occurrences of a separator, from [`Str::split`],
+/// [`Str::splitn`], `String::split` or [`split_text`]: an `Iterator` of views of the text, each
+/// borrowing what the text borrows, not the iterator, so pieces can be kept side by side
+/// (`collect`ed into a `Buf<&[u8]>`).
+pub struct Split: copy {
+    rest: &[u8],
+    sep: &[u8],
+    // An empty separator has not matched at the start yet.
+    fresh: Bool,
+    // Pieces left, the last all of what remains; `usize::MAX` for no limit.
+    left: usize,
+}
+
+/// At most `n` pieces of `b`, UTF-8 text, between non-overlapping occurrences of `sep`, found
+/// from the front, empty pieces included, the last all of what remains (Rust's `str::splitn`;
+/// `usize::MAX` is `str::split`). An empty `sep` matches between characters: `"ab"` gives
+/// `""`, `"a"`, `"b"`, `""`. Pieces of valid text at a valid separator are valid text. O(n·m)
+/// at worst over all the pulls.
+pub fn split_text(b: &[u8], n: usize, sep: &[u8]) -> Split {
+    Split { rest: b, sep, fresh: true, left: n }
+}
+
+impl Iterator for Split {
+    type Item = &[u8];
+
+    fn next(&mut self) -> Option<&[u8]> {
+        let left = self.left;
+        if left == 0 { return None };
+        if left != usize::MAX { self.left = left -% 1 };
+        let b = self.rest;
+        let n = b.len();
+        if left == 1 { return Some(b) };
+        let m = self.sep.len();
+        let (found, end, next) = if 0 < m {
+            match find_in(b, self.sep) {
+                Some(i) => (true, i, i +% m),
+                None => (false, n, n),
+            }
+        } else if self.fresh {
+            self.fresh = false;
+            (true, 0usize, 0usize)
+        } else {
+            let (_, w) = decode(b, 0);
+            (0 < n, w, w)
+        };
+        if found && end <= next && next <= n {
+            self.rest = &b[next..];
+            Some(&b[..end])
+        } else {
+            self.left = 0;
+            Some(b)
+        }
+    }
+}
+
+/// The lines of UTF-8 text, from [`Str::lines`], `String::lines` or [`lines_text`]: an
+/// `Iterator` of views, each borrowing what the text borrows.
+pub struct Lines: copy {
+    rest: &[u8],
+}
+
+/// The lines of `b`: each run up to a `\n`, without it and a `\r` before it, then what follows
+/// the last `\n` unless that is empty (Rust's `str::lines`, as `std::bytes::lines`).
+pub fn lines_text(b: &[u8]) -> Lines {
+    Lines { rest: b }
+}
+
+impl Iterator for Lines {
+    type Item = &[u8];
+
+    fn next(&mut self) -> Option<&[u8]> {
+        let b = self.rest;
+        let n = b.len();
+        if n == 0 { return None };
+        let i = 0usize;
+        while i < n && b[i] != b'\n' { i +%= 1 };
+        let line = if i < n {
+            self.rest = &b[i + 1..];
+            &b[..i]
+        } else {
+            self.rest = &b[n..];
+            b
+        };
+        let m = line.len();
+        if 0 < m && i < n && line[m - 1] == b'\r' { Some(&line[..m - 1]) } else { Some(line) }
+    }
+}
+
+impl Str {
+    /// Its characters (Unicode scalar values), front to back. No allocation.
+    pub fn chars(self) -> Chars {
+        Chars { s: self, i: 0usize }
+    }
+
+    /// Its characters, each with the byte offset it starts at.
+    pub fn char_indices(self) -> CharIndices {
+        CharIndices { s: self, i: 0usize }
+    }
+
+    /// The largest character boundary at most `i`, `len()` for an `i` past the end (Rust's
+    /// `floor_char_boundary`, 1.91): where to cut the text to at most `i` bytes. O(1).
+    pub fn floor_char_boundary(self, i: usize) -> usize {
+        let n = self.len();
+        if i >= n { return n };
+        // A `Str` is UTF-8: the lead byte is at most three continuation bytes back. Read here,
+        // not by `std::utf8`'s, whose load every program calling a `Str` method would pay.
+        let j = i;
+        while 0 < j && j < n && self.byte(j) & 0xC0 == 0x80 { j -%= 1 };
+        j
+    }
+
+    /// The smallest character boundary at least `i`, `len()` for an `i` past the end (Rust's
+    /// `ceil_char_boundary`, 1.91). O(1).
+    pub fn ceil_char_boundary(self, i: usize) -> usize {
+        let n = self.len();
+        let j = i;
+        while j < n && self.byte(j) & 0xC0 == 0x80 { j +%= 1 };
+        if j < n { j } else { n }
+    }
+
+    /// Whether its bytes begin with `p`'s (`"main.weir".starts_with("main")`).
+    pub fn starts_with(self, p: Str) -> Bool {
+        let a = self.as_bytes();
+        let b = p.as_bytes();
+        let n = b.len();
+        n <= a.len() && &a[..n] == b
+    }
+
+    /// Whether its bytes end with `p`'s (`"main.weir".ends_with(".weir")`).
+    pub fn ends_with(self, p: Str) -> Bool {
+        let a = self.as_bytes();
+        let b = p.as_bytes();
+        let m = a.len();
+        let n = b.len();
+        if n > m { return false };
+        let k = m - n;
+        &a[k..] == b
+    }
+
+    /// The byte offset where `p` first occurs, a character boundary, or `None`; `Some(0)` for
+    /// an empty `p` (Rust's `str::find`). O(n·m) at worst.
+    pub fn find(self, p: Str) -> Option<usize> ensures Some(i) => i <= self.len {
+        find_in(self.as_bytes(), p.as_bytes())
+    }
+
+    /// The byte offset where `p` last occurs, or `None`; `Some(len)` for an empty `p`.
+    pub fn rfind(self, p: Str) -> Option<usize> ensures Some(i) => i <= self.len {
+        rfind_in(self.as_bytes(), p.as_bytes())
+    }
+
+    /// Whether `p` occurs in it (an empty `p` always does).
+    pub fn contains(self, p: Str) -> Bool {
+        match find_in(self.as_bytes(), p.as_bytes()) {
+            Some(_) => true,
+            None => false,
+        }
+    }
+
+    /// The text after `p` when it begins with `p`, else `None` (Rust's `strip_prefix`).
+    pub fn strip_prefix(self, p: Str) -> Option<&[u8]> {
+        let a = self.as_bytes();
+        let m = p.len();
+        if m <= a.len() && same_at(a, 0, p.as_bytes()) { Some(&a[m..]) } else { None }
+    }
+
+    /// The text before `p` when it ends with `p`, else `None` (Rust's `strip_suffix`).
+    pub fn strip_suffix(self, p: Str) -> Option<&[u8]> {
+        let a = self.as_bytes();
+        let n = a.len();
+        let m = p.len();
+        if m <= n && same_at(a, n - m, p.as_bytes()) { Some(&a[..n - m]) } else { None }
+    }
+
+    /// The pieces between occurrences of `sep` ([`split_text`]): `"a,b".split(",")`.
+    pub fn split(self, sep: Str) -> Split {
+        split_text(self.as_bytes(), usize::MAX, sep.as_bytes())
+    }
+
+    /// At most `n` pieces between occurrences of `sep`, the last all of what remains.
+    pub fn splitn(self, n: usize, sep: Str) -> Split {
+        split_text(self.as_bytes(), n, sep.as_bytes())
+    }
+
+    /// The text before the first `sep` and after it, or `None` (Rust's `split_once`).
+    pub fn split_once(self, sep: Str) -> Option<(&[u8], &[u8])> {
+        let b = self.as_bytes();
+        cut(b, find_in(b, sep.as_bytes())?, sep.len())
+    }
+
+    /// The text before the last `sep` and after it, or `None` (Rust's `rsplit_once`).
+    pub fn rsplit_once(self, sep: Str) -> Option<(&[u8], &[u8])> {
+        let b = self.as_bytes();
+        cut(b, rfind_in(b, sep.as_bytes())?, sep.len())
+    }
+
+    /// Its lines ([`lines_text`]).
+    pub fn lines(self) -> Lines {
+        lines_text(self.as_bytes())
+    }
+
+    /// It without leading and trailing Unicode white space ([`trim_text`]).
+    pub fn trim(self) -> &[u8] {
+        trim_text(self.as_bytes())
+    }
+
+    /// It without leading Unicode white space.
+    pub fn trim_start(self) -> &[u8] {
+        trim_text_start(self.as_bytes())
+    }
+
+    /// It without trailing Unicode white space.
+    pub fn trim_end(self) -> &[u8] {
+        trim_text_end(self.as_bytes())
+    }
+
+    /// Whether it and `o` are equal once their ASCII letters are lowercased.
+    pub fn eq_ignore_ascii_case(self, o: Str) -> Bool {
+        let a = self.as_bytes();
+        let b = o.as_bytes();
+        let n = a.len();
+        if n != b.len() { return false };
+        for i in 0..n { if i < b.len() && lower(a[i]) != lower(b[i]) { return false } };
+        true
+    }
+
+    /// It `n` times over, in a new `String` of region `r` sized once, or `None` when that
+    /// length would not fit a `usize` (Rust's `str::repeat`, which panics there).
+    pub fn repeat<r>(self, n: usize) -> Option<String in r> with Alloc in r {
+        let len = self.len().checked_mul(n)?;
+        let out: String in r = String::with_capacity(len);
+        for _i in 0..n { out.push_str(self) };
+        Some(out)
+    }
+
+    /// A copy with each non-overlapping occurrence of `from`, found from the front, replaced by
+    /// `to`, in a new `String` of region `r` (Rust's `str::replace`); an empty `from` matches
+    /// between characters, as [`Str::split`]'s does. O(n·m) at worst; the pieces between
+    /// matches are copied with no UTF-8 check ([`Utf8View::of_str`]).
+    pub fn replace<r>(self, from: Str, to: Str) -> String in r with Alloc in r {
+        let out: String in r = String::with_capacity(self.len());
+        let m = from.len();
+        if m == 0 {
+            out.push_str(to);
+            for c in self.chars() {
+                out.push(c);
+                out.push_str(to)
+            };
+            return out
+        };
+        let v = Utf8View::of_str(self);
+        let b = self.as_bytes();
+        let n = b.len();
+        let at = 0usize;
+        while at <= n {
+            let Some(i) = find_in(&b[at..], from.as_bytes()) else { break };
+            out.push_view(v, at, at +% i);
+            out.push_str(to);
+            at = at +% i +% m
+        };
+        out.push_view(v, at, n);
+        out
+    }
+
+    /// A copy lowercased by Unicode's full case mapping, without locale (Rust's
+    /// `str::to_lowercase` but for its final-sigma rule), in a new `String` of region `r`.
+    pub fn to_lowercase<r>(self) -> String in r with Alloc in r {
+        let out: String in r = String::with_capacity(self.len());
+        for c in self.chars() { for d in to_lowercase(c) { out.push(d) } };
+        out
+    }
+
+    /// A copy uppercased by Unicode's full case mapping (Rust's `str::to_uppercase`): `"ß"`
+    /// gives `"SS"`.
+    pub fn to_uppercase<r>(self) -> String in r with Alloc in r {
+        let out: String in r = String::with_capacity(self.len());
+        for c in self.chars() { for d in to_uppercase(c) { out.push(d) } };
+        out
+    }
+}
+
+// `c` with `A`–`Z` lowered.
+fn lower(c: u8) -> u8 {
+    if b'A' <= c && c <= b'Z' { c +% 32 } else { c }
+}
+
+impl Iterator for Chars {
+    type Item = char;
+
+    fn next(&mut self) -> Option<char> {
+        let (c, j) = step(self.s, self.i)?;
+        self.i = j;
+        Some(c)
+    }
+}
+
+impl Iterator for CharIndices {
+    type Item = (usize, char);
+
+    fn next(&mut self) -> Option<(usize, char)> {
+        let at = self.i;
+        let (c, j) = step(self.s, at)?;
+        self.i = j;
+        Some((at, c))
+    }
+}

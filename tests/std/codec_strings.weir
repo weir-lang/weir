@@ -1,0 +1,143 @@
+// How `std::codec` reads a string or byte string (`Decoder::copy_str`): copied once out of the
+// input when the reader holds its bytes as they are (the binary format; a JSON string with no
+// escape), else read into zeros by `read_into` (a JSON escape, a JSON byte string, a buffer
+// with no room). `Probe` performs the protocol by hand and says which path a string took; the
+// rest decode `String` and `ByteBuf` through `from_bytes` and `from_json`: the empty string, an
+// escape, bytes that are no UTF-8 and a truncated binary string, each error where it was.
+use std::buf::{Buf};
+use std::codec::{Encode, Decode, Encoder, Decoder, ByteBuf, DecodeError, to_bytes, from_bytes, to_json, from_json};
+use std::string::{String, println};
+
+// A string read as a `String` decode reads it, saying whether `copy_str` copied it; with `room`
+// false its buffer has no spare capacity, so `copy_str` cannot and `read_into` reads it.
+struct Probe {
+    copied: Bool,
+    text: Buf<u8>,
+}
+
+fn probe(room: Bool) -> Probe with Decoder, Alloc {
+    let n = read_str();
+    let b: Buf<u8> = if room { Buf::with_capacity(n) } else { Buf::new() };
+    let copied = copy_str(n, &mut b);
+    if !copied {
+        for _i in 0..n { b.push(0) };
+        read_into(b.as_bytes_mut())
+    };
+    Probe { copied: copied, text: b }
+}
+
+impl Encode for Probe {
+    fn encode(&self) with Encoder {
+        write_str(self.text.as_bytes())
+    }
+}
+
+impl Decode for Probe {
+    fn decode() -> Probe with Decoder, Alloc {
+        probe(true)
+    }
+}
+
+// As `Probe`, with no room in the buffer.
+struct Tight {
+    p: Probe,
+}
+
+impl Decode for Tight {
+    fn decode() -> Tight with Decoder, Alloc {
+        Tight { p: probe(false) }
+    }
+}
+
+fn say_err(e: &DecodeError) with Alloc, Stdout {
+    let s = String::new();
+    s.push_fmt(e);
+    s.println()
+}
+
+fn say_probe(how: Str, r: Result<Probe, DecodeError>) with Alloc, Stdout {
+    match r {
+        Ok(p) => {
+            let s = String::from_str(how);
+            s.push_str(if p.copied { ": copied `" } else { ": read_into `" });
+            s.push_utf8_lossy(p.text.as_bytes());
+            s.push_str("`");
+            s.println()
+        },
+        Err(e) => say_err(&e),
+    }
+}
+
+fn tight(r: Result<Tight, DecodeError>) -> Result<Probe, DecodeError> {
+    match r {
+        Ok(Tight { p }) => Ok(p),
+        Err(e) => Err(e),
+    }
+}
+
+fn say_string(r: Result<String, DecodeError>) with Alloc, Stdout {
+    match r {
+        Ok(s) => println(&to_json(&s)),
+        Err(e) => say_err(&e),
+    }
+}
+
+fn say_bytes(r: Result<ByteBuf, DecodeError>) with Alloc, Stdout {
+    match r {
+        Ok(b) => println(&to_json(&b)),
+        Err(e) => say_err(&e),
+    }
+}
+
+fn main() -> Int with Alloc, Stdout {
+    let hello = to_bytes(&String::from_str("héllo"));
+    say_probe("binary", from_bytes::<Probe>(hello.as_bytes()));
+    say_probe("binary, no room", tight(from_bytes::<Tight>(hello.as_bytes())));
+    say_probe("json", from_json::<Probe>(b"\"h\xc3\xa9llo\""));
+    say_probe("json, no room", tight(from_json::<Tight>(b"\"h\xc3\xa9llo\"")));
+    say_probe("json escape", from_json::<Probe>(b"\"h\\u00e9l\\nlo\""));
+    say_probe("json empty", from_json::<Probe>(b"\"\""));
+    say_probe("binary empty", from_bytes::<Probe>(b"\x00\x00\x00\x00\x00\x00\x00\x00"));
+    // `String` and `ByteBuf` themselves.
+    say_string(from_bytes::<String>(hello.as_bytes()));
+    say_string(from_bytes::<String>(b"\x00\x00\x00\x00\x00\x00\x00\x00"));
+    say_string(from_bytes::<String>(b"\x02\x00\x00\x00\x00\x00\x00\x00a\xff"));
+    say_string(from_bytes::<String>(b"\x05\x00\x00\x00\x00\x00\x00\x00hi"));
+    say_string(from_json::<String>(b" \"h\xc3\xa9llo\" "));
+    say_string(from_json::<String>(b"\"\""));
+    say_string(from_json::<String>(b"\"tab\\there \\ud83d\\ude00\""));
+    say_string(from_json::<String>(b"\"a\xffb\""));
+    say_string(from_json::<String>(b"\"a\\n\xff\""));
+    let raw: Buf<u8> = Buf::new();
+    raw.extend_from_bytes(b"\x00\xffA");
+    let bb = ByteBuf { bytes: raw };
+    say_bytes(from_bytes::<ByteBuf>(to_bytes(&bb).as_bytes()));
+    say_bytes(from_bytes::<ByteBuf>(b"\x03\x00\x00\x00\x00\x00\x00\x00ab"));
+    say_bytes(from_json::<ByteBuf>(to_json(&bb).as_bytes()));
+    say_bytes(from_json::<ByteBuf>(b"[]"));
+    0
+}
+
+//> binary: copied `héllo`
+//> binary, no room: read_into `héllo`
+//> json: copied `héllo`
+//> json, no room: read_into `héllo`
+//> json escape: read_into `hél
+//> lo`
+//> json empty: copied ``
+//> binary empty: copied ``
+//> "héllo"
+//> ""
+//> expected UTF-8 at byte 10
+//> expected a length the input holds at byte 0
+//> "héllo"
+//> ""
+//> "tab\there 😀"
+//> expected UTF-8 at line 1 column 6
+//> expected UTF-8 at line 1 column 7
+//> [0,255,65]
+//> expected a length the input holds at byte 0
+//> [0,255,65]
+//> []
+//> outcome: value 0
+//> trace:

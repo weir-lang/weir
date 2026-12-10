@@ -1,0 +1,34 @@
+// surface R-held-move-linear-unguarded
+// A linear `Tok` moves into a task with no guard; a cancelled unstarted task leaks it.
+effect Exec {
+    fn spawn(f: held fn());
+}
+
+handler Drain(s: Slots<Unit, once>): shared strict cross for Exec {
+    fn spawn(f: fn()) {
+        slot_push_ready(self.s, task(f))
+    }
+    finally {
+        loop {
+            if slot_next(self.s) {
+                let k = slot_take(self.s);
+                cancel k;
+                slot_done(self.s)
+            } else {
+                break
+            }
+        }
+        slot_drop(self.s)
+    }
+}
+
+struct Tok: linear { n: Int }
+
+fn main() -> Int with Alloc {
+    let t = Tok { n: 1 };
+    with Drain(slots()) {
+        spawn(move(t) || discard t)
+    }
+    0
+}
+//~ ERROR R-Edge @30

@@ -1,0 +1,1019 @@
+//! Native backend for the Core W slice: Core W → MIR → step frames → LLVM IR → clang.
+
+pub mod confine;
+pub mod frame;
+pub mod llvm;
+pub mod lower;
+pub mod manifest;
+pub mod mir;
+pub mod tails;
+pub mod unwind;
+pub mod visit;
+
+use std::borrow::Cow;
+use std::fmt::Write as _;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::path::Path;
+use std::process::{Command, Output};
+use std::sync::Mutex;
+
+use crate::cache::{self, Scratch, io_err};
+use crate::check::Index;
+use crate::prelude::Feature as CpuFeature;
+use crate::syntax::{FileId, Render, SourceMap, Span, rename};
+
+/// Why a program is outside the native slice: what, where when known, and the units of code
+/// whose lowering met it (`within`).
+#[derive(Debug, Clone)]
+pub struct Outside {
+    pub what: String,
+    pub span: Option<Span>,
+    /// The function, clause and glue instances being lowered when it was met, innermost
+    /// first, each with where it is declared or run: the instantiation chain down from `main`.
+    pub within: Vec<(String, Span)>,
+}
+
+impl Outside {
+    pub fn at(what: impl Into<String>, span: Span) -> Self {
+        Outside {
+            what: what.into(),
+            span: Some(span),
+            within: Vec::new(),
+        }
+    }
+
+    /// It, met while lowering `unit` (declared or run at `span`).
+    pub fn within(mut self, unit: String, span: Span) -> Self {
+        self.within.push((unit, span));
+        self
+    }
+}
+
+impl From<String> for Outside {
+    fn from(what: String) -> Self {
+        Outside {
+            what,
+            span: None,
+            within: Vec::new(),
+        }
+    }
+}
+
+/// `text` as the author reads it at `span` (`syntax::rename`), then where `span` is: the
+/// prelude, or `file:line:col`.
+fn render_at(
+    sm: &SourceMap,
+    text: &str,
+    span: Span,
+    f: &mut std::fmt::Formatter<'_>,
+) -> std::fmt::Result {
+    match span.file {
+        FileId::Prelude => write!(f, "{text} in the prelude"),
+        FileId::User(_) => write!(f, "{} at {}", rename(sm, span, text), sm.at(span)),
+    }
+}
+
+/// How many units of a refusal's chain its message names innermost first, before the
+/// outermost: a recursion's chain (`INSTANCE_DEPTH`) runs to hundreds.
+const WITHIN_SHOWN: usize = 8;
+
+impl Render for Outside {
+    fn render(&self, sm: &SourceMap, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.span {
+            None => write!(f, "{}", self.what)?,
+            Some(span) => render_at(sm, &self.what, span, f)?,
+        }
+        let n = self.within.len();
+        for (i, (unit, span)) in self.within.iter().enumerate() {
+            if i == WITHIN_SHOWN && n > WITHIN_SHOWN + 1 {
+                write!(f, ", in {} more", n - WITHIN_SHOWN - 1)?;
+            }
+            if i < WITHIN_SHOWN || i + 1 == n {
+                f.write_str(", in ")?;
+                render_at(sm, unit, *span, f)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+pub const RT_C: &str = include_str!("rt.c");
+/// The real I/O backend (decision 390), built and linked with every program's runtime.
+pub const RT_DEV_C: &str = include_str!("rt_dev.c");
+pub const RT_DEV_H: &str = include_str!("rt_dev.h");
+
+#[derive(Debug)]
+pub enum BuildError {
+    OutsideSlice(Outside),
+    /// No compiler `weir build` can run: none found, or one [`Clang::usable`] refuses.
+    ClangMissing(String),
+    /// clang ran and failed, or the host is not one `weir build` targets.
+    CompileFailed(String),
+    /// A scratch or cache file could not be made, read or trusted; the message names the path.
+    Io(String),
+}
+
+/// A scratch or cache failure (`crate::cache`), as a build reports it.
+impl From<cache::Error> for BuildError {
+    fn from(e: cache::Error) -> BuildError {
+        BuildError::Io(e.0)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OptLevel {
+    O0,
+    O2,
+}
+
+/// What a build does with what the checker proved of a function's values (`Index::fn_claims`)
+/// and with what every `Bool` holds (design decision 94).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ClaimMode {
+    /// States ranges to LLVM: a `range` attribute, a `!range` load. Relations are not stated:
+    /// assumed, they changed no measured row and cost build time (decision 12066).
+    #[default]
+    Stated,
+    /// The ranges, and each relation between two values as an `llvm.assume`
+    /// (`--assume-claims`).
+    Assumed,
+    /// Tests each claim, relations included, where it would be stated (and a result at each
+    /// return), a false one halting `a native claim failed` (`--check-claims`): a run with no
+    /// such halt shows none it reached was wrong.
+    Checked,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sanitizer {
+    Thread,
+}
+
+/// What the binary keeps of where its code came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DebugInfo {
+    None,
+    /// DWARF line tables (`weir build -g`), the program's naming Weir lines and the runtime's C.
+    LineTables,
+}
+
+/// What a build reports of LLVM's optimiser on stderr: a report only, since acceptance never
+/// depends on the optimiser (design Principle 5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Remarks {
+    Off,
+    /// Each loop the loop vectorizer met (`weir build -O --remarks`): vectorized and at what
+    /// width, or why not; in the program's own files, and std's too under `std`
+    /// (`--remarks=all`).
+    LoopVectorize {
+        std: bool,
+    },
+}
+
+/// A target feature switched on (`+name`) or off (`-name`) beside the CPU's own.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Feature {
+    pub name: String,
+    pub on: bool,
+}
+
+impl Feature {
+    /// A comma-separated list of `+name` and `-name` items (`+avx2,-fma`).
+    pub fn parse_list(list: &str) -> Result<Vec<Feature>, String> {
+        (list.split(','))
+            .map(|item| {
+                let (on, name) = match item.split_at_checked(1) {
+                    Some(("+", name)) => (true, name),
+                    Some(("-", name)) => (false, name),
+                    _ => {
+                        return Err(format!(
+                            "a target feature is `+name` or `-name`, not `{item}`"
+                        ));
+                    }
+                };
+                if name.is_empty()
+                    || !(name.bytes()).all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                {
+                    return Err(format!("`{item}` names no target feature"));
+                }
+                Ok(Feature {
+                    name: name.to_string(),
+                    on,
+                })
+            })
+            .collect()
+    }
+}
+
+/// The machine the code is generated for: clang's default for the host unless a CPU (or
+/// `native`, the host's own) or features are named.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Target<'a> {
+    pub cpu: Option<&'a str>,
+    pub features: &'a [Feature],
+}
+
+impl Target<'_> {
+    pub const HOST: Target<'static> = Target {
+        cpu: None,
+        features: &[],
+    };
+}
+
+/// What the build's target has that the emitter chooses an instruction by (decision 7490): one
+/// built-in, whose result is already defined lane by lane, is emitted as a target instruction
+/// where the target has it and as generic IR otherwise, so this never chooses a result. Read by
+/// [`target_isa`] from the clang the build runs, with the build's own target flags; the default
+/// is a target with none of them (`--emit-llvm`'s generic IR).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Isa {
+    /// x86's SSE2 (`__SSE2__`, every x86-64 level): `pmaddwd` on 16 bytes.
+    pub sse2: bool,
+    /// x86's SSSE3 (`__SSSE3__`): `pshufb` and `pmaddubsw` on 16 bytes.
+    pub ssse3: bool,
+    /// x86's SSE4.1 (`__SSE4_1__`): `ptest` on 16 bytes.
+    pub sse41: bool,
+    /// x86's SSE4.2 (`__SSE4_2__`): the prelude's `Sse42`.
+    pub sse42: bool,
+    /// x86's AVX2 (`__AVX2__`): `vpshufb` on 32 bytes; the prelude's `Avx2`.
+    pub avx2: bool,
+    /// x86's BMI1 and BMI2 (`__BMI__`, `__BMI2__`): the prelude's `Bmi2`.
+    pub bmi2: bool,
+    /// x86's AVX-512BW (`__AVX512BW__`): `vpshufb` on 64 bytes.
+    pub avx512bw: bool,
+    /// x86's AVX-512 F, CD, BW, DQ and VL (`__AVX512F__`, …): the prelude's `Avx512`.
+    pub avx512: bool,
+    /// AArch64's Advanced SIMD (`__aarch64__` and `__ARM_NEON`): `tbl` on 16 bytes.
+    pub neon: bool,
+}
+
+impl Isa {
+    /// The features named by `macros`, the output of `clang -E -dM` (one `#define NAME VALUE`
+    /// per line).
+    fn from_macros(macros: &str) -> Isa {
+        let defined: std::collections::HashSet<&str> = (macros.lines())
+            .filter_map(|l| l.strip_prefix("#define ")?.split_whitespace().next())
+            .collect();
+        let has = |m: &str| defined.contains(m);
+        let avx512 = ["F", "CD", "BW", "DQ", "VL"];
+        Isa {
+            sse2: has("__SSE2__"),
+            ssse3: has("__SSSE3__"),
+            sse41: has("__SSE4_1__"),
+            sse42: has("__SSE4_2__"),
+            avx2: has("__AVX2__"),
+            bmi2: has("__BMI__") && has("__BMI2__"),
+            avx512bw: has("__AVX512BW__"),
+            avx512: (avx512.iter()).all(|x| has(&format!("__AVX512{x}__"))),
+            neon: has("__aarch64__") && has("__ARM_NEON"),
+        }
+    }
+
+    /// The prelude's CPU features the target has (`Feature::bit`s): code built for it requires
+    /// them, so a `Cpu` query of one folds to `true` (systems.md §18.4).
+    pub fn cpu_features(self) -> u8 {
+        let has = [
+            (CpuFeature::Sse42, self.sse42),
+            (CpuFeature::Avx2, self.avx2 && self.sse42),
+            (CpuFeature::Bmi2, self.bmi2),
+            (CpuFeature::Avx512, self.avx512 && self.avx2 && self.sse42),
+        ];
+        (has.into_iter()).fold(0, |acc, (f, on)| if on { acc | f.bit() } else { acc })
+    }
+
+    /// The ISA of a function compiled with the prelude's CPU features `bits` (`Feature::bit`s,
+    /// inclusions taken, `MirFn::features`): the target's, with the instruction sets the emitter
+    /// chooses by that those features bring, so such a function's instructions are chosen as
+    /// for a target with them (systems.md §18.4).
+    pub fn with_cpu_features(self, bits: u8) -> Isa {
+        let has = |f: CpuFeature| bits & f.bit() != 0;
+        let sse42 = has(CpuFeature::Sse42);
+        Isa {
+            ssse3: self.ssse3 || sse42,
+            sse41: self.sse41 || sse42,
+            avx2: self.avx2 || has(CpuFeature::Avx2),
+            avx512bw: self.avx512bw || has(CpuFeature::Avx512),
+            ..self
+        }
+    }
+}
+
+/// The [`Isa`] of `target` as the build's clang compiles for it: the predefined macros of
+/// `clang <target flags> -E -dM -x c /dev/null`, asked once per process for each compiler and
+/// set of flags.
+pub fn target_isa(target: Target<'_>) -> Result<Isa, BuildError> {
+    type Seen = Vec<((String, Vec<u8>, Vec<String>), Isa)>;
+    static SEEN: Mutex<Seen> = Mutex::new(Vec::new());
+    let Clang { cmd, version } = Clang::usable()?;
+    let flags: Vec<String> = target_flags(target)
+        .into_iter()
+        .map(Cow::into_owned)
+        .collect();
+    let key = (cmd, version, flags);
+    if let Some((_, isa)) =
+        (SEEN.lock().unwrap_or_else(|e| e.into_inner()).iter()).find(|(k, _)| *k == key)
+    {
+        return Ok(*isa);
+    }
+    let mut cmd = Command::new(&key.0);
+    cmd.args(&key.2).args(["-E", "-dM", "-x", "c", "/dev/null"]);
+    let out = run_clang(&key.0, &mut cmd)?;
+    let isa = Isa::from_macros(&String::from_utf8_lossy(&out.stdout));
+    (SEEN.lock().unwrap_or_else(|e| e.into_inner())).push((key, isa));
+    Ok(isa)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BuildOpts<'a> {
+    pub opt: OptLevel,
+    pub sanitizer: Option<Sanitizer>,
+    pub target: Target<'a>,
+    pub debug: DebugInfo,
+    pub remarks: Remarks,
+    /// Libraries the link adds beside libc and libm, each passed as `-l<name>`.
+    pub libs: &'a [String],
+    /// `--confine`: the binary has the kernel enforce its root authority before `main` runs
+    /// (systems.md §26).
+    pub confine: bool,
+    /// `--check-claims`: each claim tested where it would be stated (`ClaimMode`).
+    pub claims: ClaimMode,
+}
+
+impl<'a> BuildOpts<'a> {
+    /// No optimisation, sanitizer, debug information or remarks, for the host.
+    pub const O0: BuildOpts<'static> = BuildOpts {
+        opt: OptLevel::O0,
+        sanitizer: None,
+        target: Target::HOST,
+        debug: DebugInfo::None,
+        remarks: Remarks::Off,
+        libs: &[],
+        confine: false,
+        claims: ClaimMode::Stated,
+    };
+
+    /// The source positions the program's IR must carry for these options, if any.
+    pub fn locations(self, sources: &'a SourceMap) -> Option<Locations<'a>> {
+        let kind = match (self.debug, self.remarks) {
+            (DebugInfo::LineTables, _) => LocKind::LineTables,
+            (DebugInfo::None, Remarks::LoopVectorize { .. }) => LocKind::Remarks,
+            (DebugInfo::None, Remarks::Off) => return None,
+        };
+        Some(Locations {
+            sources,
+            kind,
+            opt: self.opt,
+        })
+    }
+}
+
+/// Source positions in the emitted IR, resolved through `sources`.
+#[derive(Clone, Copy, Debug)]
+pub struct Locations<'a> {
+    pub sources: &'a SourceMap,
+    pub kind: LocKind,
+    /// The optimisation the IR is compiled under, which debuggers read as the subprograms'.
+    pub opt: OptLevel,
+}
+
+/// What the binary keeps of the IR's locations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocKind {
+    /// DWARF line tables (`weir build -g`).
+    LineTables,
+    /// Locations for LLVM's remarks only: no DWARF is emitted (clang's location tracking).
+    Remarks,
+}
+
+/// What [`emit_llvm`] does beyond lowering.
+#[derive(Clone, Copy, Debug)]
+pub struct EmitOpts<'a> {
+    /// The program's source map: a root panic's halt names its site (decision 4441).
+    pub sources: &'a SourceMap,
+    /// Marks every function for this sanitizer's instrumentation.
+    pub sanitizer: Option<Sanitizer>,
+    /// The root function the binary runs: `main` when `None`, else that `#[test]`.
+    pub entry: Option<&'a str>,
+    /// The source positions the IR carries as debug metadata.
+    pub locations: Option<Locations<'a>>,
+    /// What the target has that an instruction is chosen by; [`Isa::default`] for generic IR.
+    pub isa: Isa,
+    /// The build's `--target-feature`s: an instance compiled with a CPU feature names them
+    /// again in its `"target-features"`, which replaces the target's (systems.md §18.4).
+    pub target_features: &'a [Feature],
+    /// C `main` calls `weir_rt_confine` with the program's [`confine::Authority`] after
+    /// `weir_rt_init` (systems.md §26).
+    pub confine: bool,
+    /// The optimisation level the IR is compiled at: functions lowering marks `alwaysinline`
+    /// (closures, drop glue, tail clauses, `with` bodies) are only so when optimising, since at
+    /// `-O0` the inliner's copies cost clang more than the calls (decision 10619).
+    pub opt: OptLevel,
+    /// What the IR does with the checker's claims (`ClaimMode`).
+    pub claims: ClaimMode,
+}
+
+impl<'a> EmitOpts<'a> {
+    /// `main`'s binary, with no sanitizer, no debug metadata and generic IR (no target's
+    /// instruction).
+    pub fn new(sources: &'a SourceMap) -> Self {
+        EmitOpts {
+            sources,
+            sanitizer: None,
+            entry: None,
+            locations: None,
+            isa: Isa::default(),
+            target_features: &[],
+            confine: false,
+            opt: OptLevel::O2,
+            claims: ClaimMode::Stated,
+        }
+    }
+
+    /// What a build with `opts` emits: its sanitizer, optimisation level, target features and
+    /// confinement, for instruction sets `isa`, with debug metadata at `locations`.
+    pub fn for_build(
+        opts: BuildOpts<'a>,
+        sources: &'a SourceMap,
+        isa: Isa,
+        locations: Option<Locations<'a>>,
+    ) -> Self {
+        EmitOpts {
+            sources,
+            sanitizer: opts.sanitizer,
+            entry: None,
+            locations,
+            isa,
+            target_features: opts.target.features,
+            confine: opts.confine,
+            opt: opts.opt,
+            claims: opts.claims,
+        }
+    }
+}
+
+/// A lowered program: its LLVM IR, each `par` site's verdict (threaded, or on one thread
+/// because of the named handler), its native instances per source item, the source items its
+/// units instantiate, and the root authority its device ops add up to.
+#[derive(Debug)]
+pub struct Emitted {
+    pub ir: String,
+    pub pars: Vec<mir::ParVerdict>,
+    pub instances: Vec<(String, usize)>,
+    pub reached: manifest::Reached,
+    pub authority: confine::Authority,
+}
+
+/// An item with more native instances than this gets a note from `weir build`: each closure
+/// literal and handler tuple an item is called with specialises it, and wrapping a callback
+/// that may suspend doubles that per level (advrev2 CostModel finding 5); 64 is past the
+/// review's realistic middleware depths, and a `Box<dyn Fn …>` parameter makes the item one.
+pub const INSTANCE_NOTE: usize = 64;
+
+/// Lowers an accepted program (`Analysis::accepted`) to textual LLVM IR.
+pub fn emit_llvm(prog: &Index<'_>, opts: EmitOpts<'_>) -> Result<Emitted, Outside> {
+    let mut mir = lower::lower(prog, opts.sources, opts.entry.unwrap_or("main"))?;
+    if opts.opt == OptLevel::O0 {
+        for f in &mut mir.fns {
+            f.inline = mir::Inline::Auto;
+        }
+    }
+    let pars = std::mem::take(&mut mir.pars);
+    let instances = std::mem::take(&mut mir.instances);
+    let reached = std::mem::take(&mut mir.reached);
+    Ok(Emitted {
+        ir: llvm::emit(
+            &mir,
+            opts.sanitizer,
+            opts.locations,
+            opts.isa,
+            opts.target_features,
+            opts.confine,
+            opts.claims,
+        ),
+        pars,
+        instances,
+        reached,
+        authority: mir.authority,
+    })
+}
+
+/// A built program: what lowering reported, the instruction sets the target was compiled with,
+/// and what clang wrote to stderr compiling it (remarks, and warnings such as a target feature
+/// it does not know), as [`report`] tidies it.
+#[derive(Debug)]
+pub struct Built {
+    pub pars: Vec<mir::ParVerdict>,
+    pub instances: Vec<(String, usize)>,
+    pub reached: manifest::Reached,
+    pub authority: confine::Authority,
+    pub isa: Isa,
+    pub clang: String,
+}
+
+/// Compiles `prog`, whose source map is `sources`, to a native executable at `out_path` using
+/// the system `clang`.
+pub fn build_executable(
+    prog: &Index<'_>,
+    sources: &SourceMap,
+    out_path: &Path,
+    opts: BuildOpts<'_>,
+) -> Result<Built, BuildError> {
+    let isa = target_isa(opts.target)?;
+    let emitted = emit_llvm(
+        prog,
+        EmitOpts::for_build(opts, sources, isa, opts.locations(sources)),
+    )
+    .map_err(BuildError::OutsideSlice)?;
+    let clang = report(&compile_llvm(&emitted.ir, out_path, opts)?, opts.remarks);
+    Ok(Built {
+        pars: emitted.pars,
+        instances: emitted.instances,
+        reached: emitted.reached,
+        authority: emitted.authority,
+        isa,
+        clang,
+    })
+}
+
+/// clang's stderr from a successful compile, each line once (a loop inlined into several
+/// callers is several loops, reported alike). A remark at a position clang's own source
+/// manager does not hold, as every Weir one is, reads `remark: path:line:col: message`; it is
+/// written position first, as weir's diagnostics are, and dropped under `--remarks` without
+/// `=all` when the path is std's copy on disk (`stdlib::disk_path`): std's loops are not the
+/// program's to change.
+fn report(stderr: &str, remarks: Remarks) -> String {
+    let own = remarks == Remarks::LoopVectorize { std: false };
+    let std_dir = own.then(crate::stdlib::on_disk).and_then(Result::ok);
+    let mut seen = std::collections::HashSet::new();
+    let mut out = String::with_capacity(stderr.len());
+    for line in stderr.lines().filter(|l| seen.insert(*l)) {
+        let positioned = (line.strip_prefix("remark: "))
+            .and_then(|rest| rest.split_once(": "))
+            .filter(|(at, _)| {
+                let mut parts = at.rsplitn(3, ':');
+                let numeric = |p: Option<&str>| p.is_some_and(|n| n.parse::<u32>().is_ok());
+                numeric(parts.next()) && numeric(parts.next()) && parts.next().is_some()
+            });
+        match positioned {
+            Some((at, _)) if std_dir.is_some_and(|d| Path::new(at).starts_with(d)) => {}
+            Some((at, message)) => {
+                let _ = writeln!(out, "{at}: remark: {message}");
+            }
+            None => {
+                let _ = writeln!(out, "{line}");
+            }
+        }
+    }
+    out
+}
+
+/// The exit status of a native run whose `--report` output is `stdout`, from its outcome line
+/// (decision 4211; the same with or without `--report`): `exit <code>` its code, a value 0, a
+/// halt or an unwind `Exit::Failed`, an inconclusive run `Exit::Inconclusive`; `None` when
+/// no line is an outcome (the run ended on a signal).
+pub fn report_status(stdout: &str) -> Option<i32> {
+    use crate::exit::Exit;
+    let outcome = stdout.lines().find_map(|l| l.strip_prefix("outcome: "))?;
+    let exit = match outcome.split_once(' ').map_or(outcome, |(head, _)| head) {
+        "exit" => return outcome["exit ".len()..].parse().ok(),
+        "value" => Exit::Ok,
+        "inconclusive" => Exit::Inconclusive,
+        _ => Exit::Failed,
+    };
+    Some(i32::from(exit.code()))
+}
+
+/// `weir test --native`: builds `prog` with its `#[test]` `entry` as the binary's root function,
+/// in a scratch directory, and runs the binary once with `--report`, its output captured; a
+/// nonempty `coins` is its `--coins` path, its first choices (a path that pauses a task the
+/// runtime refuses, as it would from `weir explore`'s output). Both reach the runtime through
+/// `WEIR_RT` (decision 4503).
+pub fn run_test(
+    prog: &Index<'_>,
+    sources: &SourceMap,
+    entry: &str,
+    coins: &crate::coins::CoinPath,
+    opts: BuildOpts<'_>,
+) -> Result<Output, BuildError> {
+    let emit = EmitOpts {
+        entry: Some(entry),
+        ..EmitOpts::for_build(opts, sources, target_isa(opts.target)?, None)
+    };
+    let ir = emit_llvm(prog, emit).map_err(BuildError::OutsideSlice)?.ir;
+    let tmp = Scratch::in_temp("test")?;
+    let bin = tmp.path().join("test");
+    compile_llvm(&ir, &bin, opts)?;
+    let mut cmd = Command::new(&bin);
+    let mut rt = String::from("--report");
+    if *coins != crate::coins::CoinPath::default() {
+        rt.push_str(&format!(" --coins {coins}"));
+    }
+    cmd.env("WEIR_RT", rt);
+    cmd.output()
+        .map_err(|e| io_err("cannot run", &bin, e).into())
+}
+
+/// Compiles textual LLVM IR + the runtime (`rt.c`, `rt_dev.c`) into an executable at `out_path`;
+/// returns what clang wrote to stderr compiling the IR.
+pub fn compile_llvm(ir: &str, out_path: &Path, opts: BuildOpts<'_>) -> Result<String, BuildError> {
+    let clang = Clang::usable()?;
+    let tmp = Scratch::in_temp("build")?;
+    let rt = runtime_objects(&clang, opts, tmp.owner())?;
+    let ll_path = tmp.write("prog.ll", ir.as_bytes())?;
+    let clang = clang.cmd.as_str();
+    let mut cmd = Command::new(clang);
+    cmd.args(flags(opts).iter().map(|f| f.as_ref()));
+    if opts.opt == OptLevel::O2 {
+        // The program's loops start on a 64-byte boundary, so the fetch windows a loop spans
+        // follow from its own size, not from how much code the linker put before it: at clang's
+        // default 16 bytes, a runtime importing more libc functions (a longer `.plt`) moved
+        // ring_audio's 98-byte vector loop across a third window, +23% cycles (decision 4400).
+        // The runtime's cached objects keep the default: aligning theirs too added 8–9% to a
+        // binary's text.
+        cmd.arg("-falign-loops=64");
+    }
+    if opts.remarks != Remarks::Off {
+        // The runtime's objects are cached, so only the program's own loops are reported.
+        cmd.args([
+            "-Rpass=loop-vectorize",
+            "-Rpass-missed=loop-vectorize",
+            "-Rpass-analysis=loop-vectorize",
+        ]);
+    }
+    // `frem`, `llvm.fma` and the rounding intrinsics may lower to libm calls, and the runtime
+    // makes none: `--as-needed` records libm only when something before it references one of its
+    // symbols, so a program with no such call loads no libm at start. GNU ld decides at `-lm`, so
+    // it comes after the `link` libraries (one of which may call libm), which keep the default
+    // `--no-as-needed`: each is recorded as the program names it.
+    cmd.arg(&ll_path)
+        .args(&rt)
+        .arg("-Wl,--gc-sections")
+        .args(opts.libs.iter().map(|l| format!("-l{l}")))
+        .args(["-Wl,--as-needed", "-lm", "-Wl,--no-as-needed"])
+        .arg("-o")
+        .arg(out_path);
+    let out = run_clang(clang, &mut cmd)?;
+    Ok(String::from_utf8_lossy(&out.stderr).into_owned())
+}
+
+/// Runs `clang -O2 -S -emit-llvm` on `ir` and returns the optimised LLVM IR text.
+pub fn optimise_llvm(ir: &str) -> Result<String, BuildError> {
+    let clang = Clang::usable()?.cmd;
+    let tmp = Scratch::in_temp("opt")?;
+    let ll_in = tmp.write("in.ll", ir.as_bytes())?;
+    let ll_out = tmp.path().join("out.ll");
+    let mut cmd = Command::new(&clang);
+    cmd.args(["-O2", "-S", "-emit-llvm", "-Wno-override-module"])
+        .arg(&ll_in)
+        .arg("-o")
+        .arg(&ll_out);
+    run_clang(&clang, &mut cmd)?;
+    std::fs::read_to_string(&ll_out).map_err(|e| io_err("cannot read", &ll_out, e).into())
+}
+
+/// `clang --version` of compiler `clang`, asked once per process.
+fn clang_version(clang: &str) -> Result<Vec<u8>, BuildError> {
+    static SEEN: Mutex<Vec<(String, Vec<u8>)>> = Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, v)) = seen.iter().find(|(c, _)| c == clang) {
+        return Ok(v.clone());
+    }
+    let v = run_clang(clang, Command::new(clang).arg("--version"))?.stdout;
+    seen.push((clang.to_string(), v.clone()));
+    Ok(v)
+}
+
+/// The C compiler `weir build` runs: `WEIR_CLANG`, else `clang` on `PATH`.
+pub fn clang() -> String {
+    std::env::var("WEIR_CLANG").unwrap_or_else(|_| "clang".into())
+}
+
+/// The oldest LLVM release whose clang `weir build` runs: `carryless_mul` lowers to
+/// `@llvm.clmul`, which LLVM 23 introduced (and clang 21's binaries differ from the interpreter in
+/// `float_signed_zero_differential` and `simd_ops_differential`).
+const MIN_CLANG: u32 = 23;
+
+/// What `clang --version` says the compiler is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ClangVersion {
+    /// An LLVM release (`clang version 23.1.4`, `Ubuntu clang version 18.1.3 (1ubuntu1)`).
+    Llvm { major: u32, version: String },
+    /// Apple's clang, numbered by Xcode's releases, not LLVM's.
+    Apple { version: String },
+}
+
+impl ClangVersion {
+    /// Reads the line `[<distributor> ]clang version <major>[.<minor>…]` of `text`.
+    fn parse(text: &str) -> Option<ClangVersion> {
+        let (vendor, rest) = text.lines().find_map(|l| l.split_once("clang version "))?;
+        let version = rest.split_whitespace().next()?.to_string();
+        let major = version.split(|c: char| !c.is_ascii_digit()).next()?;
+        let major = major.parse().ok()?;
+        Some(match vendor.trim() {
+            "Apple" => ClangVersion::Apple { version },
+            _ => ClangVersion::Llvm { major, version },
+        })
+    }
+
+    /// Why `weir build` does not run this compiler, invoked as `cmd`; `None` when it does.
+    fn refusal(&self, cmd: &str) -> Option<String> {
+        match self {
+            ClangVersion::Llvm { major, .. } if *major >= MIN_CLANG => None,
+            ClangVersion::Llvm { version, .. } => Some(format!(
+                "weir build needs clang {MIN_CLANG} or newer; found clang {version} (`{cmd}`); \
+                 set WEIR_CLANG to a newer one"
+            )),
+            ClangVersion::Apple { version } => Some(format!(
+                "weir build needs LLVM's clang {MIN_CLANG} or newer; found Apple clang {version} \
+                 (`{cmd}`), which Apple numbers by its own releases; set WEIR_CLANG to an LLVM \
+                 clang"
+            )),
+        }
+    }
+}
+
+/// A compiler `weir build` runs: on a Linux host, LLVM's clang at `MIN_CLANG` or newer.
+struct Clang {
+    cmd: String,
+    /// Its `--version` output, part of the cached runtime objects' key.
+    version: Vec<u8>,
+}
+
+impl Clang {
+    /// [`clang`], or why nothing can be built with it, before anything is compiled.
+    fn usable() -> Result<Clang, BuildError> {
+        if !cfg!(target_os = "linux") {
+            return Err(BuildError::CompileFailed(
+                "weir build targets Linux only (io_uring/epoll runtime); check, run, explore, \
+                 test, fmt and lsp work here"
+                    .into(),
+            ));
+        }
+        let cmd = clang();
+        let version = clang_version(&cmd)?;
+        let refusal = match ClangVersion::parse(&String::from_utf8_lossy(&version)) {
+            Some(v) => v.refusal(&cmd),
+            None => Some(format!(
+                "weir build needs clang {MIN_CLANG} or newer; `{cmd} --version` names no clang \
+                 version; set WEIR_CLANG to a clang"
+            )),
+        };
+        match refusal {
+            Some(why) => Err(BuildError::ClangMissing(why)),
+            None => Ok(Clang { cmd, version }),
+        }
+    }
+}
+
+/// The flags both the program and the runtime are compiled with.
+fn flags<'a>(opts: BuildOpts<'a>) -> Vec<Cow<'a, str>> {
+    let mut f: Vec<Cow<'a, str>> = vec![
+        match opts.opt {
+            OptLevel::O0 => "-O0",
+            OptLevel::O2 => "-O2",
+        }
+        .into(),
+        "-pthread".into(),
+        "-Wno-override-module".into(),
+        // With the link's `--gc-sections`: the runtime's objects are linked whole, so without
+        // these every binary carried all of the runtime, used or not.
+        "-ffunction-sections".into(),
+        "-fdata-sections".into(),
+    ];
+    f.extend(target_flags(opts.target));
+    if opts.debug == DebugInfo::LineTables {
+        f.push("-gline-tables-only".into());
+    }
+    if opts.sanitizer == Some(Sanitizer::Thread) {
+        // `.ll` input is instrumented only where functions carry `sanitize_thread`.
+        f.extend(["-fsanitize=thread".into(), "-g".into()]);
+    }
+    f
+}
+
+/// The flags naming the machine `target` is: its CPU and its features.
+fn target_flags(target: Target<'_>) -> Vec<Cow<'_, str>> {
+    let mut f: Vec<Cow<'_, str>> = Vec::new();
+    if let Some(cpu) = target.cpu {
+        // x86's clang names the CPU it generates for with `-march`, every other target `-mcpu`.
+        let flag = if cfg!(any(target_arch = "x86", target_arch = "x86_64")) {
+            "-march"
+        } else {
+            "-mcpu"
+        };
+        f.push(format!("{flag}={cpu}").into());
+    }
+    for feat in target.features {
+        let sign = if feat.on { '+' } else { '-' };
+        f.extend(["-Xclang".into(), "-target-feature".into(), "-Xclang".into()]);
+        f.push(format!("{sign}{}", feat.name).into());
+    }
+    f
+}
+
+/// The runtime's objects (`rt.c`, `rt_dev.c`) compiled with `opts`' flags, once per runtime
+/// sources, flags and compiler, in the per-user cache (`cache::cache_dir`; `owner` is the uid
+/// this process creates files as): compiling them at `-O2` is about two thirds of building a
+/// small program. Keyed by `clang --version` too, so an upgraded compiler never links a stale
+/// object.
+fn runtime_objects(
+    clang: &Clang,
+    opts: BuildOpts<'_>,
+    owner: Option<u32>,
+) -> Result<Vec<std::path::PathBuf>, BuildError> {
+    const UNITS: [(&str, &str); 2] = [("rt", RT_C), ("rt_dev", RT_DEV_C)];
+    let Clang {
+        cmd: clang,
+        version,
+    } = clang;
+    let flags = flags(opts);
+    let mut h = DefaultHasher::new();
+    (RT_C, RT_DEV_C, RT_DEV_H, &flags, clang, version).hash(&mut h);
+    let key = format!("{:016x}", h.finish());
+    let dir = cache::cache_dir(owner)?;
+    let hits: Option<Vec<_>> = (UNITS.iter())
+        .map(|(u, _)| cache::cached(&dir, u, &key))
+        .collect();
+    if let Some(objs) = hits {
+        return Ok(objs);
+    }
+    // Built inside the cache directory, so each object is renamed into place on one file system.
+    let tmp = Scratch::new(&dir, "rt")?;
+    tmp.write("rt_dev.h", RT_DEV_H.as_bytes())?;
+    let mut objs = Vec::with_capacity(UNITS.len());
+    for (u, src) in UNITS {
+        let c = tmp.write(&format!("{u}.c"), src.as_bytes())?;
+        let part = tmp.path().join(format!("{u}.o"));
+        let mut cmd = Command::new(clang);
+        cmd.args(flags.iter().map(|f| f.as_ref()));
+        cmd.arg("-c").arg(&c).arg("-o").arg(&part);
+        run_clang(clang, &mut cmd)?;
+        objs.push(cache::store(&dir, &tmp, u, &key, &part)?);
+    }
+    drop(tmp);
+    cache::sweep(&dir, owner, true);
+    Ok(objs)
+}
+
+fn run_clang(clang: &str, cmd: &mut Command) -> Result<Output, BuildError> {
+    let output = cmd.output().map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            BuildError::ClangMissing(format!("`{clang}` not found in PATH: {e}"))
+        } else {
+            BuildError::CompileFailed(format!("failed to invoke `{clang}`: {e}"))
+        }
+    })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(BuildError::CompileFailed(format!(
+            "`{clang}` failed ({}):\n{stderr}",
+            output.status
+        )));
+    }
+    Ok(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ClangVersion, Isa};
+
+    /// `clang -E -dM`'s macros name the features: each x86 level's, AArch64's (Advanced SIMD
+    /// only with `__aarch64__`: 32-bit ARM's `tbl` is another instruction), SSE2 alone at the
+    /// x86-64 baseline; a macro is matched by its whole name, never a prefix.
+    #[test]
+    fn isa_from_macros() {
+        let isa = |defs: &[&str]| {
+            let text: String = defs.iter().map(|d| format!("#define {d} 1\n")).collect();
+            Isa::from_macros(&text)
+        };
+        let base = Isa {
+            sse2: true,
+            ..Isa::default()
+        };
+        assert_eq!(isa(&["__x86_64__", "__SSE2__"]), base);
+        let v2 = Isa {
+            ssse3: true,
+            sse41: true,
+            ..base
+        };
+        assert_eq!(isa(&["__SSE2__", "__SSSE3__", "__SSE4_1__"]), v2);
+        let v3 = Isa { avx2: true, ..v2 };
+        let v3_macros = [
+            "__SSE2__",
+            "__SSSE3__",
+            "__SSE4_1__",
+            "__AVX2__",
+            "__AVX512F__",
+        ];
+        assert_eq!(isa(&v3_macros), v3);
+        let v4 = Isa {
+            avx512bw: true,
+            ..v3
+        };
+        let v4_macros = [
+            "__SSE2__",
+            "__SSSE3__",
+            "__SSE4_1__",
+            "__AVX2__",
+            "__AVX512BW__",
+        ];
+        assert_eq!(isa(&v4_macros), v4);
+        // The prelude's CPU features (systems.md §18.4): `Bmi2` needs BMI1 too, `Avx512` all
+        // five of x86-64-v4's sets, and a feature counts only with those its effect includes.
+        let v3 = ["__SSE4_2__", "__AVX2__", "__BMI__", "__BMI2__"];
+        assert_eq!(isa(&v3).cpu_features(), 0b0111);
+        assert_eq!(isa(&["__SSE4_2__", "__BMI2__"]).cpu_features(), 0b0001);
+        assert_eq!(isa(&["__AVX2__"]).cpu_features(), 0);
+        let v4 = [
+            "__SSE4_2__",
+            "__AVX2__",
+            "__BMI__",
+            "__BMI2__",
+            "__AVX512F__",
+            "__AVX512CD__",
+            "__AVX512BW__",
+            "__AVX512DQ__",
+            "__AVX512VL__",
+        ];
+        assert_eq!(isa(&v4).cpu_features(), 0b1111);
+        assert_eq!(isa(&v4[..v4.len() - 1]).cpu_features(), 0b0111);
+        let neon = Isa {
+            neon: true,
+            ..Isa::default()
+        };
+        assert_eq!(isa(&["__aarch64__", "__ARM_NEON"]), neon);
+        assert_eq!(isa(&["__arm__", "__ARM_NEON"]), Isa::default());
+        assert_eq!(isa(&["__aarch64__", "__ARM_NEON_FP"]), Isa::default());
+        let near = "#define __AVX2___X 1\n#undef __SSSE3__\n";
+        assert_eq!(Isa::from_macros(near), Isa::default());
+    }
+
+    fn llvm(major: u32, version: &str) -> Option<ClangVersion> {
+        let version = version.to_string();
+        Some(ClangVersion::Llvm { major, version })
+    }
+
+    /// The version line as upstream, distributors and Apple write it, wherever it stands in
+    /// the output; text naming no clang version parses to nothing.
+    #[test]
+    fn clang_version_parses() {
+        let parse = ClangVersion::parse;
+        let upstream = "clang version 23.1.4\nTarget: x86_64-pc-linux-gnu\nThread model: posix\n";
+        assert_eq!(parse(upstream), llvm(23, "23.1.4"));
+        let ubuntu = "Ubuntu clang version 18.1.3 (1ubuntu1)\nTarget: x86_64-pc-linux-gnu\n";
+        assert_eq!(parse(ubuntu), llvm(18, "18.1.3"));
+        assert_eq!(
+            parse("Debian clang version 21.1.8 (3+b1)"),
+            llvm(21, "21.1.8")
+        );
+        let trunk = "clang version 22.0.0git (https://github.com/llvm/llvm-project 0a1b2c3)";
+        assert_eq!(parse(trunk), llvm(22, "22.0.0git"));
+        assert_eq!(
+            parse("a wrapper's banner\nHomebrew clang version 22.1.0\n"),
+            llvm(22, "22.1.0")
+        );
+        assert_eq!(parse("clang version 100"), llvm(100, "100"));
+        let apple = "Apple clang version 17.0.0 (clang-1700.0.13.3)\nTarget: arm64-apple-darwin\n";
+        let version = "17.0.0".to_string();
+        assert_eq!(parse(apple), Some(ClangVersion::Apple { version }));
+        for none in [
+            "",
+            "cc (GCC) 15.2.1 20260103",
+            "clang version ",
+            "clang version x.1",
+            "clang version .5",
+            "clang version 99999999999.0",
+        ] {
+            assert_eq!(parse(none), None, "{none:?}");
+        }
+    }
+
+    /// LLVM's clang from 23 on is run; an older one and Apple's are refused, each in one line
+    /// naming what was found and the command that answered.
+    #[test]
+    fn clang_refusals() {
+        let refusal = |text: &str| ClangVersion::parse(text).unwrap().refusal("clang");
+        assert_eq!(refusal("clang version 23.1.4"), None);
+        assert_eq!(refusal("clang version 24.0.0git"), None);
+        assert_eq!(
+            refusal("Ubuntu clang version 18.1.3 (1ubuntu1)").as_deref(),
+            Some(
+                "weir build needs clang 23 or newer; found clang 18.1.3 (`clang`); set \
+                 WEIR_CLANG to a newer one"
+            )
+        );
+        assert_eq!(
+            refusal("clang version 22.1.8").as_deref(),
+            Some(
+                "weir build needs clang 23 or newer; found clang 22.1.8 (`clang`); set \
+                 WEIR_CLANG to a newer one"
+            )
+        );
+        assert_eq!(
+            refusal("Apple clang version 23.0.0 (clang-2300.0.1)").as_deref(),
+            Some(
+                "weir build needs LLVM's clang 23 or newer; found Apple clang 23.0.0 (`clang`), \
+                 which Apple numbers by its own releases; set WEIR_CLANG to an LLVM clang"
+            )
+        );
+    }
+}

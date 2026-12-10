@@ -1,0 +1,149 @@
+# The repository's gates on GitHub (docs/process.md §8): `just quick`, fmt, clippy, the native
+# suite, the stable build and the type-check for macOS and Windows on every push and pull request,
+# and the Lean model in a job of its own. `just check` and `just deep` stay with the maintainers:
+# their sweeps, fixed mutant set, mutation testing and AFL smoke take a 32-thread host hours.
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # Never an incremental release build (decision 3859).
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  lint:
+    name: fmt and clippy
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Toolchain (rust-toolchain.toml)
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+
+  quick:
+    name: just quick
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Toolchain (rust-toolchain.toml)
+        run: rustup toolchain install
+      - uses: ./.github/actions/clang
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just
+      - uses: Swatinem/rust-cache@v2
+      - run: just quick
+        env:
+          # A hosted runner is a VM with no PMU: `perf_event_open` refuses the instruction counter
+          # tests/cli/cost.rs reads, and its four tests skip, saying so (docs/commands.md).
+          WEIR_ALLOW_NO_PERF: "1"
+
+  native:
+    name: native suite (clang 23)
+    runs-on: ubuntu-24.04
+    # In the `gate` profile, as `just check` runs it (optimized, assertions and overflow checks on;
+    # decision 4571): in `test` the suite took 56 min of this runner's four vCPUs (2026-11-08),
+    # 43 of them `http_mains_differential` interpreting up to 1024 paths of each HTTP main in debug
+    # code. The runner shut down mid-suite in the other runs: `generated_programs_differential`
+    # held 14 GB on four cores, one program's 1024 paths kept whole (0.7 GB since decision 4761).
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v7
+      - name: Toolchain (rust-toolchain.toml)
+        run: rustup toolchain install
+      - uses: ./.github/actions/clang
+      - uses: Swatinem/rust-cache@v2
+      - run: .github/monitor.sh cargo test --locked --profile gate --test native --test rt_dev
+
+  stable:
+    name: stable and rust-version
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Toolchains
+        run: |
+          rustup toolchain install stable --profile minimal
+          msrv=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)
+          rustup toolchain install "$msrv" --profile minimal
+          echo "MSRV=$msrv" >> "$GITHUB_ENV"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just
+      - uses: Swatinem/rust-cache@v2
+      - run: just stable
+      - name: cargo check on rust-version
+        run: cargo "+$MSRV" check --all-targets --locked
+
+  portable:
+    name: type-check ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            runner: macos-latest
+          # Cross-checked from Linux: the crate has no dependency and no build script, so the
+          # target's std is all it needs.
+          - target: x86_64-pc-windows-gnu
+            runner: ubuntu-24.04
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Toolchain (stable)
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup target add --toolchain stable ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      # No test run: only Linux runs the suites (README.md "Install").
+      - run: cargo +stable check --locked --target ${{ matrix.target }}
+
+  model:
+    name: Lean model (just model)
+    runs-on: ubuntu-24.04
+    # A cold build took 474 CPU-minutes, user and system (2026-11-07, 32-thread host): two to
+    # three hours on this runner's four vCPUs, under the six-hour job limit; a warm cache rebuilds
+    # only the modules whose inputs changed. Memory: one `lean` process peaked at 27 GB
+    # (KW/Refine/FrameChk.lean, before its `fr_no_info`), and this 16 GB runner was killed
+    # ("received a shutdown signal") at that point of every cold build; the largest is now 6.8 GB.
+    # No swap: the runner's 14 GB disk holds the toolchain and the build, and a swap file sized
+    # past its free space filled it and killed the runner (2026-11-09).
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v7
+      # The build directory alone: Lake rebuilds only modules whose inputs changed since. Not
+      # ~/.elan: its artifact cache (model/lakefile.toml) keeps every version of every module and
+      # outgrows GitHub's 10 GB cache limit; the toolchain downloads in seconds.
+      - uses: actions/cache/restore@v6
+        with:
+          path: model/.lake
+          key: lean-${{ hashFiles('model/lean-toolchain') }}-${{ hashFiles('model/lakefile.toml', 'model/**/*.lean') }}
+          restore-keys: |
+            lean-${{ hashFiles('model/lean-toolchain') }}-${{ hashFiles('model/lakefile.toml', 'model/**/*.lean') }}-
+            lean-${{ hashFiles('model/lean-toolchain') }}-
+      - name: elan
+        run: curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just
+      - run: .github/monitor.sh just model
+      # Saved whatever the build did, under a key of its own: a run cut short (a timeout, a
+      # cancelled run) leaves the modules it built to the next, so a cold build finishes over
+      # several runs instead of starting over in each.
+      - uses: actions/cache/save@v6
+        if: always()
+        with:
+          path: model/.lake
+          key: lean-${{ hashFiles('model/lean-toolchain') }}-${{ hashFiles('model/lakefile.toml', 'model/**/*.lean') }}-${{ github.run_id }}-${{ github.run_attempt }}

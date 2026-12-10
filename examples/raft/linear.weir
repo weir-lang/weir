@@ -1,0 +1,290 @@
+// A linearizability checker for the key-value history the simulated clients record (Wing and
+// Gong's search with Lowe's memoization of seen states): small histories, exact answers.
+use std::buf::{Buf};
+use std::set::{HashSet};
+use std::test::{assert};
+
+/// What a client did to one key.
+pub enum Kind: copy {
+    Set(Int),
+    Get,
+    Incr,
+    Del,
+}
+
+/// What came back: `Unknown` when the client gave up, so the op may or may not have happened.
+pub enum Outcome: copy {
+    Done,
+    Value(Option<Int>),
+    Count(Int),
+    Unknown,
+}
+
+/// One operation of the history: invoked at `call`, answered at `ret` (logical times from one
+/// counter; `ret` is past every time of the history when the outcome is `Unknown`).
+pub struct Op: copy {
+    pub client: u64,
+    pub key: u8,
+    pub kind: Kind,
+    pub out: Outcome,
+    pub call: u64,
+    pub ret: u64,
+}
+
+/// Whether some order of `h`'s operations, each placed between its call and its return, is a
+/// legal run of a map whose keys start absent.
+pub fn linearizable(h: &Buf<Op>) -> Bool with Alloc {
+    // Keys are independent objects, so the history is linearizable when each key's is
+    // (Herlihy and Wing's locality; Lowe's P-compositionality).
+    let checked = [false; 256];
+    for i in 0..h.len {
+        let k = h.get(i).key;
+        let slot = usize::from(k);
+        if slot < 256 && !checked[slot] {
+            checked[slot] = true;
+            let ops: Buf<Op> = Buf::new();
+            for j in i..h.len {
+                let o = h.get(j);
+                if o.key == k {
+                    ops.push(o);
+                }
+            }
+            if !key_linearizable(&ops) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+// One key's sub-history.
+fn key_linearizable(h: &Buf<Op>) -> Bool with Alloc {
+    let ops: Buf<Op> = Buf::with_capacity(h.len);
+    let need = 0usize;
+    for o in h {
+        ops.push(*o);
+        if !is_unknown(o.out) {
+            need +%= 1;
+        }
+    }
+    // In call order, the ops that may go next are a prefix of those left.
+    ops.sort_by(|a, b| a.call < b.call);
+    let placed = Placed { flags: Buf::with_capacity(ops.len), words: Buf::new() };
+    for _i in 0..ops.len {
+        placed.flags.push(false);
+    }
+    for _w in 0..(ops.len / 64 +% 1) {
+        placed.words.push(0);
+    }
+    // Each placed set with the key's value after it that led to no linearization.
+    let memo: HashSet<(Buf<u64>, Option<Int>)> = HashSet::new();
+    search(&ops, &mut placed, 0, need, None, &mut memo)
+}
+
+fn is_unknown(o: Outcome) -> Bool {
+    match o {
+        Unknown => true,
+        _ => false,
+    }
+}
+
+// Which ops are placed: a flag per op to test, and the same as bits to remember.
+struct Placed {
+    flags: Buf<Bool>,
+    words: Buf<u64>,
+}
+
+impl Placed {
+    fn has(&self, i: usize) -> Bool {
+        if i < self.flags.len { self.flags.get(i) } else { true }
+    }
+
+    fn flip(&mut self, i: usize) {
+        if i < self.flags.len {
+            let x = self.flags.get(i);
+            let _old = self.flags.replace_at(i, !x);
+        }
+        let w = i / 64;
+        let b = (i % 64).wrap::<u64>();
+        if w < self.words.len && b < 64 {
+            let x = self.words.get(w);
+            let _old = self.words.replace_at(w, x ^ (1 << b));
+        }
+    }
+
+    fn bits(&self) -> Buf<u64> with Alloc {
+        let c: Buf<u64> = Buf::with_capacity(self.words.len);
+        for w in &self.words {
+            c.push(*w);
+        }
+        c
+    }
+}
+
+// Depth first: place next each op that may come first among those left, if its outcome fits
+// the value. `done` of the `need` ops with a known outcome are placed; one with an `Unknown`
+// outcome may be placed or left out, since it may never have taken effect.
+fn search(
+    ops: &Buf<Op>,
+    placed: &mut Placed,
+    done: usize,
+    need: usize,
+    value: Option<Int>,
+    memo: &mut HashSet<(Buf<u64>, Option<Int>)>,
+) -> Bool with Alloc {
+    if done >= need {
+        return true;
+    }
+    // An op called after another left returned cannot be next.
+    let horizon = u64::MAX;
+    for i in 0..ops.len {
+        let o = ops.get(i);
+        if o.ret < horizon && !placed.has(i) {
+            horizon = o.ret;
+        }
+    }
+    for i in 0..ops.len {
+        let o = ops.get(i);
+        if o.call >= horizon {
+            break;
+        }
+        if placed.has(i) {
+            continue;
+        }
+        let Some(after) = apply(o, value) else { continue };
+        placed.flip(i);
+        let key = (placed.bits(), after);
+        if !memo.contains(&key) {
+            let gained = if is_unknown(o.out) { 0 } else { 1 };
+            if search(ops, placed, done +% gained, need, after, memo) {
+                return true;
+            }
+            memo.insert(key);
+        }
+        placed.flip(i);
+    }
+    false
+}
+
+// The key's value after `o` takes effect on `value`, or `None` when its outcome cannot follow
+// from `value`.
+fn apply(o: Op, value: Option<Int>) -> Option<Option<Int>> {
+    match o.kind {
+        Set(v) => match o.out {
+            Done | Unknown => Some(Some(v)),
+            _ => None,
+        },
+        Get => match o.out {
+            Value(x) => if x == value { Some(value) } else { None },
+            Unknown => Some(value),
+            _ => None,
+        },
+        Incr => {
+            // Past `Int::MAX` the increment fails and changes nothing, which no outcome but
+            // `Unknown` reports.
+            let Some(n) = value.unwrap_or(0).checked_add(1) else {
+                return if is_unknown(o.out) { Some(value) } else { None };
+            };
+            match o.out {
+                Count(c) => if c == n { Some(Some(n)) } else { None },
+                Unknown => Some(Some(n)),
+                _ => None,
+            }
+        },
+        Del => {
+            let gone = if value.is_some() { 1 } else { 0 };
+            match o.out {
+                Count(c) => if c == gone { Some(None) } else { None },
+                Unknown => Some(None),
+                _ => None,
+            }
+        },
+    }
+}
+
+// The tests' history: ops on key 0 unless `key` says otherwise.
+fn op(client: u64, kind: Kind, out: Outcome, call: u64, ret: u64) -> Op {
+    Op { client, key: 0, kind, out, call, ret }
+}
+
+const NEVER: u64 = 1000000;
+
+#[test]
+fn a_linearizable_history() with Panic, Alloc {
+    let h: Buf<Op> = Buf::new();
+    // Two clients overlap on key 0; a third key's ops interleave.
+    h.push(op(1, Set(1), Done, 0, 3));
+    h.push(op(2, Get, Value(Some(1)), 1, 4));
+    h.push(op(2, Get, Value(None), 2, 5));
+    h.push(Op { client: 3, key: 9, kind: Incr, out: Count(1), call: 2, ret: 6 });
+    h.push(op(1, Incr, Count(2), 6, 7));
+    h.push(op(2, Del, Count(1), 8, 10));
+    h.push(op(1, Incr, Count(1), 9, 12));
+    h.push(Op { client: 3, key: 9, kind: Get, out: Value(Some(1)), call: 7, ret: 8 });
+    h.push(op(2, Get, Value(Some(1)), 13, 14));
+    h.push(op(2, Del, Count(1), 15, 16));
+    h.push(op(1, Del, Count(0), 17, 18));
+    assert(linearizable(&h), "linearizable");
+}
+
+#[test]
+fn a_stale_read() with Panic, Alloc {
+    let h: Buf<Op> = Buf::new();
+    h.push(op(1, Set(1), Done, 0, 1));
+    h.push(op(1, Set(2), Done, 2, 3));
+    h.push(op(2, Get, Value(Some(1)), 4, 5));
+    assert(!linearizable(&h), "a read of an overwritten value");
+}
+
+#[test]
+fn a_lost_write() with Panic, Alloc {
+    let h: Buf<Op> = Buf::new();
+    h.push(op(1, Incr, Count(1), 0, 2));
+    h.push(op(2, Incr, Count(1), 1, 3));
+    assert(!linearizable(&h), "two increments that both saw nothing");
+    let g: Buf<Op> = Buf::new();
+    g.push(op(1, Set(5), Done, 0, 1));
+    g.push(op(2, Get, Value(None), 2, 3));
+    assert(!linearizable(&g), "a write that vanished");
+}
+
+#[test]
+fn an_unknown_that_took_effect_late() with Panic, Alloc {
+    let h: Buf<Op> = Buf::new();
+    h.push(op(1, Set(7), Unknown, 0, NEVER));
+    h.push(op(2, Get, Value(None), 5, 6));
+    h.push(op(2, Incr, Count(1), 7, 8));
+    h.push(op(2, Get, Value(Some(7)), 9, 10));
+    assert(linearizable(&h), "the set took effect after the increment");
+    let g: Buf<Op> = Buf::new();
+    g.push(op(1, Set(7), Unknown, 0, NEVER));
+    g.push(op(2, Get, Value(Some(7)), 1, 2));
+    g.push(op(2, Get, Value(None), 3, 4));
+    assert(!linearizable(&g), "a value cannot come and then go by itself");
+}
+
+#[test]
+fn an_unknown_that_never_did() with Panic, Alloc {
+    let h: Buf<Op> = Buf::new();
+    h.push(op(1, Incr, Unknown, 0, NEVER));
+    h.push(op(1, Incr, Unknown, 1, NEVER));
+    h.push(op(2, Get, Value(None), 2, 3));
+    h.push(op(2, Set(3), Done, 4, 5));
+    h.push(op(2, Get, Value(Some(3)), 6, 7));
+    h.push(op(2, Del, Count(1), 8, 9));
+    h.push(op(2, Get, Value(None), 10, 11));
+    assert(linearizable(&h), "neither increment happened");
+}
+
+#[test]
+fn many_ops_on_one_key() with Panic, Alloc {
+    // Past 64 ops the placed set spans two words.
+    let h: Buf<Op> = Buf::new();
+    for i in 0u64..80u64 {
+        let n = i.wrap::<Int>() + 1;
+        h.push(op(i % 3, Incr, Count(n), 2 * i, 2 * i + 1));
+    }
+    assert(linearizable(&h), "sequential increments");
+    h.push(op(9, Get, Value(Some(3)), 200, 201));
+    assert(!linearizable(&h), "a stale read after them");
+}

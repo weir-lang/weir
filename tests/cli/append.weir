@@ -1,0 +1,41 @@
+// Appends one byte to `log.txt` beneath the working directory, `a` or `b` as `coin()` says, and
+// answers the file's length after (an errno negated when an op fails). Under `weir explore`
+// every path starts from the host's file as it was, so every path answers the same length and
+// the host's file is untouched; `weir run` appends to it (systems.md §11.13, decision 4179).
+// `weir test` runs over the overlay too: `appends_to_five_bytes` holds however often it runs.
+use std::fs::{Fs, Blocking, Dir, cwd};
+use std::error::{ErrorKind};
+
+fn append(dir: &Dir, byte: &[u8]) -> Result<usize, ErrorKind> with Fs, Panic {
+    let name = [0u8; 7];
+    name.put_str(0, "log.txt");
+    let f = dir.open_or_create(&name)?;
+    let n = f.size()?;
+    f.write_all_at(byte, n)?;
+    let r = f.size()?;
+    f.close()?;
+    Ok(r)
+}
+
+fn main() -> Int with Sys, Panic {
+    let byte = [0u8; 1];
+    if coin() { byte.put_str(0, "a") } else { byte.put_str(0, "b") };
+    let got = 0;
+    with Blocking {
+        match cwd() {
+            Ok(d) => {
+                got = match append(&d, &byte) {
+                    Ok(n) => n.wrap::<Int>(),
+                    Err(e) => 0 -% e.errno().unwrap_or(0),
+                };
+            },
+            Err(e) => got = 0 -% e.errno().unwrap_or(0),
+        }
+    };
+    got
+}
+
+#[test]
+fn appends_to_five_bytes() with Sys, Panic {
+    if main() != 6 { Panic.panic("log.txt did not start with 5 bytes") }
+}

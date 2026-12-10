@@ -1,0 +1,175 @@
+// `std::rand`'s functions over `Random` and its seeded generator (decisions 10517–10519).
+// `Xoshiro`'s first outputs for seeds 0 and 42, after a `jump`, and from the state [1, 2, 3, 4]
+// are the reference C's (`xoshiro256plusplus.c` seeded by `splitmix64.c`), as is SplitMix64's
+// own stream. `below` has no modulo bias by construction: under a stub `Random` that makes
+// `next_u64` answer each masked value in turn, every value below `n` comes out exactly once and
+// every other is rejected, for each `n` up to 33 (the `#[test]`s). `range` and `range_inclusive` stay in bounds
+// over generated ranges of three types, `next_f64` in [0, 1), `shuffle` permutes owned
+// elements, and the pinned value sums draws a fixed seed makes, so the draws each function
+// spends stay as they are.
+use std::buf::{Buf};
+use std::rand::{Random, Xoshiro, XoshiroRandom, below, chance, choose, coin, fill, index, next_f64, next_u64, range, range_inclusive, shuffle, shuffle_slice, splitmix64};
+use std::sim::{SimRandom};
+use std::string::{String};
+use std::test::{assert, assert_eq};
+
+fn reference() with Panic, Alloc {
+    let g = Xoshiro::seed(0);
+    let want0: [u64; 6] = [
+        5987356902031041503,
+        7051070477665621255,
+        6633766593972829180,
+        211316841551650330,
+        9136120204379184874,
+        379361710973160858,
+    ];
+    for i in 0..6 { assert_eq(g.next_u64(), want0[i]) };
+    let g = Xoshiro::seed(42);
+    let want42: [u64; 3] = [15021278609987233951, 5881210131331364753, 18149643915985481100];
+    for i in 0..3 { assert_eq(g.next_u64(), want42[i]) };
+    let g = Xoshiro::seed(42);
+    g.jump();
+    let jumped: [u64; 3] = [13886555598616206053, 6751983904886340403, 635420893945114766];
+    for i in 0..3 { assert_eq(g.next_u64(), jumped[i]) };
+    let g = Xoshiro::from_state([1, 2, 3, 4]).expect("a nonzero state");
+    let small: [u64; 4] = [41943041, 58720359, 3588806011781223, 3591011842654386];
+    for i in 0..4 { assert_eq(g.next_u64(), small[i]) };
+    assert(Xoshiro::from_state([0, 0, 0, 0]).is_none(), "the zero state is refused");
+    let x: u64 = 1477776061723855037;
+    assert_eq(splitmix64(&mut x), 1985237415132408290);
+    assert_eq(splitmix64(&mut x), 2979275885539914483);
+    assert_eq(splitmix64(&mut x), 13511426838097143398);
+}
+
+// `Random` answering, three draws per `next_u64`, the draws that make `next_u64` the values
+// `top`, `top - 1`, … down to 0, then 0 forever: `fmix64`'s inverse of each value cut into the
+// three draws `next_u64` joins.
+handler Values(mut top: u64, mut part: u64, mut x: u64) for Random {
+    fn next() {
+        if self.part == 0 {
+            self.x = unmix(self.top);
+            if self.top > 0 { self.top -%= 1 };
+        };
+        let x = self.x;
+        let p = self.part;
+        self.part = if p == 2 { 0 } else { p +% 1 };
+        if p == 0 {
+            (x >> 33).wrap::<Int>()
+        } else if p == 1 {
+            0
+        } else {
+            (x & 8589934591).wrap::<Int>()
+        }
+    }
+}
+
+// The inverse of MurmurHash3's `fmix64`.
+fn unmix(v: u64) -> u64 {
+    let z = v ^ (v >> 33);
+    let z = z *% 0x9cb4b2f8129337db;
+    let z = z ^ (z >> 33);
+    let z = z *% 0x4f74430c22a54005;
+    z ^ (z >> 33)
+}
+
+// `below(n)` over every value of its mask, highest first: the first call rejects each value
+// from the mask down to `n` and answers `n - 1`, the next ones `n - 2`, …, 0, so each value of
+// the mask is seen once and each value below `n` answered once: no value is favoured.
+fn exhaustive(n: u64) with Panic, Alloc {
+    let m = if n == 1 { 0 } else { u64::MAX >> (n - 1).leading_zeros() };
+    with Values(m, 0, 0) {
+        for k in 0..n {
+            let want = n - 1 - k;
+            if 0 < n { assert_eq(below(n), want) };
+        }
+    }
+}
+
+fn bounds() with Panic, Random {
+    for _t in 0..200 {
+        let a = range(i8::MIN, i8::MAX).expect("a range");
+        let b = range(i8::MIN, i8::MAX).expect("a range");
+        if a < b {
+            let x = range(a, b).expect("a nonempty range");
+            assert(a <= x && x < b, "i8 range");
+        } else {
+            assert(range(a, b).is_none(), "an empty range");
+        };
+        let lo = range(0u8, 255).expect("a range");
+        let x = range_inclusive(lo, 255).expect("a nonempty range");
+        assert(lo <= x, "u8 inclusive range");
+        let c = range(-1000000, 1000000).expect("a range");
+        let x = range(c, c + 3).expect("a nonempty range");
+        assert(c <= x && x < c + 3, "Int range");
+        let n = 1 + next_u64() % 1000;
+        if 0 < n { assert(below(n) < n, "below") };
+        let f = next_f64();
+        assert(0.0 <= f && f < 1.0, "next_f64");
+    }
+    assert(range(5u64, 5).is_none(), "an empty range");
+    assert(range_inclusive(9u8, 8).is_none(), "an empty inclusive range");
+    let _ = range_inclusive(u64::MIN, u64::MAX).expect("the whole type");
+    assert(!chance(0.0), "chance 0");
+    assert(chance(1.0), "chance 1");
+    assert(index(0).is_none(), "no index of nothing");
+}
+
+// The sum of a fixed seed's draws through each function, and the permutation checks.
+fn pinned() -> u64 with Panic, Alloc, Random {
+    let acc = next_u64() % 1000000;
+    acc += below(1000);
+    acc += u64::from(range(10u8, 20).expect("a range"));
+    acc += (next_f64() * 1000.0).sat::<u64>();
+    acc += if coin() { 1 } else { 0 };
+    let b = [0u8; 13];
+    fill(&mut b);
+    for i in 0..13 { acc += u64::from(b[i]) };
+    let words: Buf<String> = Buf::new();
+    let names: [Str; 5] = ["one", "two", "three", "four", "five"];
+    for w in names.iter().copied() { words.push(String::from_str(w)) };
+    shuffle(&mut words);
+    assert_eq(words.len(), 5);
+    let sizes: usize = 0;
+    for w in &words { sizes += w.as_bytes().len() };
+    assert_eq(sizes, 19);
+    let first = &words[0];
+    acc += first.as_bytes().len().wrap::<u64>();
+    let a: [u32; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
+    shuffle_slice(&mut a[..]);
+    let seen: u32 = 0;
+    for i in 0..8 { seen |= 1 << a[i] };
+    assert_eq(seen, 255);
+    acc += u64::from(a[0]);
+    let xs: Buf<Int> = Buf::new();
+    for i in 0..10 { xs.push(i * 3) };
+    let c = *choose(&xs[..]).expect("an element");
+    assert(c % 3 == 0, "choose borrows an element");
+    acc + c.wrap::<u64>()
+}
+
+#[test]
+fn below_unbiased_small() with Panic, Alloc {
+    for n in 1..17 { exhaustive(n) };
+}
+
+#[test]
+fn below_unbiased_large() with Panic, Alloc {
+    for n in 17..34 { exhaustive(n) };
+}
+
+#[test]
+fn in_bounds() with Panic {
+    with XoshiroRandom(Xoshiro::seed(11)) { bounds() }
+}
+
+fn main() -> u64 with Panic, Alloc {
+    reference();
+    let p = with XoshiroRandom(Xoshiro::seed(7)) { pinned() };
+    // The simulation's 31-bit generator serves too: its draws fill all 64 bits.
+    let hi = with SimRandom(atomic(1)) { next_u64() >> 32 };
+    assert(hi != 0, "a 31-bit generator's draws reach the high bits");
+    p
+}
+
+//> outcome: value 414472
+//> trace:

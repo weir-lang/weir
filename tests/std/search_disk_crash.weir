@@ -1,0 +1,43 @@
+// What a crash leaves on `std::sim::disk_world`'s disk (systems.md §21.14; `tests/std.rs`
+// `searched_worlds_explore_every_history`). The first boot creates `f` and syncs the directory,
+// writes `ab` and syncs it, then writes `cdef` and reads the file's size; a boot that finds `f`
+// reports its length. Under `Search(2)` a crash may come before the directory's sync (`f`'s name
+// unsynced: lost, so the next boot starts over), before the write (`f` empty), before the sync
+// (`ab` unsynced: lost, kept, torn to `a`, or torn with `f` 2 bytes long and one of them zero)
+// and before the size (`cdef` unsynced: lost, kept, torn to `cd`, or torn with `f` 6 bytes long
+// and half of `cdef` zeros), so `weir explore` meets every length a crash can leave, 0, 1, 2, 4
+// and 6, beside the boot that runs to its end (9). `weir run` takes no crash.
+use std::fs::{Fs, Dir};
+use std::memfs::{MemTree, root};
+use std::sim::{disk_world, Disk, Draws};
+
+// The first boot's writes: `ab`, synced, then `cdef`; 9 once it is done, -1 on an error.
+fn write(dir: &Dir, name: &[u8]) -> Int with Fs {
+    let Ok(f) = dir.open_or_create(name) else { return -1 };
+    let _n = dir.sync();
+    let _a = f.write_at(b"ab", 0);
+    let _s = f.sync();
+    let _c = f.write_at(b"cdef", 2);
+    let r = if f.size() == Ok(6) { 9 } else { -1 };
+    let _c = f.close();
+    r
+}
+
+// One boot: the length of `f` if a crash left it, else the first boot's writes.
+fn boot() -> Int with MemTree {
+    let Ok(d) = root() else { return -1 };
+    match d.open(b"f") {
+        Ok(f) => match f.size() {
+            Ok(k) => k.wrap::<Int>(),
+            Err(_) => -1,
+        },
+        Err(_) => write(&d, b"f"),
+    }
+}
+
+fn main() -> Int with Alloc, Loopback, Panic {
+    disk_world(Draws::Search(2), Disk { fail: 0, short: 0, full: 0, crash: 1 }, || boot())
+}
+
+//> outcome: value 9
+//> trace:

@@ -1,0 +1,84 @@
+// `std::hash::crc32` and `crc32c` (decision 10511): the polynomial is the one source of truth.
+// Every entry of each of `crc32`'s eight slicing tables (tests/std/hash_crc32c.weir does
+// `crc32c`'s) is reached through the public functions (an
+// eight-byte input holding one byte `n` at position `p`, from a zero register, reads entry
+// `[7 - p][n]` alone) and compared with the bit-at-a-time definition (the byte step a bit at a
+// time, advanced over zero bytes); then the check values
+// (`123456789`), RFC 3720 B.4's CRC-32C vectors, and every split of a longer message folded in
+// two pieces against the bit-at-a-time CRC of the whole.
+use std::hash::{CRC32C_POLY, CRC32_POLY, crc32, crc32c};
+use std::test::{assert_eq};
+
+// The reflected CRC of `b` from the register `reg`, a bit at a time: the definition.
+fn bitwise(poly: u32, reg: u32, b: &[u8]) -> u32 {
+    let c = reg;
+    for i in 0..b.len() {
+        c ^= u32::from(b[i]);
+        for _k in 0..8 { c = if c & 1 == 1 { poly ^ (c >> 1) } else { c >> 1 } }
+    }
+    c
+}
+
+// The CRC with `poly`: std's, chosen by the polynomial.
+fn std_crc(poly: u32, crc: u32, b: &[u8]) -> u32 {
+    if poly == CRC32_POLY { crc32(crc, b) } else { crc32c(crc, b) }
+}
+
+// Every table entry of `poly`'s CRC against the definition; the count of entries checked. The
+// entry std reads for `n` at `p` is the register after `n` and `7 - p` zero bytes, from zero:
+// the bit-at-a-time byte step of `n`, then `7 - p` byte steps of a zero, each a shift by eight
+// and the byte step of the low byte.
+fn tables(poly: u32) -> usize with Panic, Alloc {
+    let byte = [0u32; 256];
+    for n in 0..256 { byte[n] = bitwise(poly, n.wrap::<u32>(), b"\x00") };
+    let checked: usize = 0;
+    for p in 0..8 {
+        for n in 0..256usize {
+            let b = [0u8; 8];
+            b[p] = n.wrap::<u8>();
+            let want = byte[n];
+            for _k in 0..7 - p { want = (want >> 8) ^ byte[(want & 255).wrap::<usize>()] };
+            // From a zero register: `crc` is the register's complement.
+            assert_eq(std_crc(poly, 0xFFFFFFFF, &b), !want);
+            checked += 1;
+        }
+    }
+    checked
+}
+
+fn main() -> usize with Panic, Alloc {
+    let n = tables(CRC32_POLY);
+    assert_eq(crc32(0, b"123456789"), 0xCBF43926);
+    assert_eq(crc32c(0, b"123456789"), 0xE3069283);
+    assert_eq(crc32(0, b""), 0);
+    assert_eq(crc32c(0, b""), 0);
+    assert_eq(crc32(0, b"The quick brown fox jumps over the lazy dog"), 0x414FA339);
+    // RFC 3720 B.4: 32 bytes of zeros, of ones, ascending and descending.
+    let up = [0u8; 32];
+    let down = [0u8; 32];
+    for i in 0..32 {
+        up[i] = i.wrap::<u8>();
+        down[i] = (31 - i).wrap::<u8>();
+    }
+    assert_eq(crc32c(0, &[0u8; 32]), 0x8A9136AA);
+    assert_eq(crc32c(0, &[0xFFu8; 32]), 0x62A8AB43);
+    assert_eq(crc32c(0, &up), 0x46DD794E);
+    assert_eq(crc32c(0, &down), 0x113FDB5C);
+    // Folded in two pieces at every split, over both paths and their boundary.
+    let m = [0u8; 41];
+    let x: u32 = 12345;
+    for i in 0..41 {
+        x = x *% 1103515245 +% 12345;
+        m[i] = (x >> 16).wrap::<u8>();
+    }
+    let whole = !bitwise(CRC32_POLY, 0xFFFFFFFF, &m);
+    let whole_c = !bitwise(CRC32C_POLY, 0xFFFFFFFF, &m);
+    for k in 0..42 {
+        assert_eq(crc32(crc32(0, &m[..k]), &m[k..]), whole);
+        assert_eq(crc32c(crc32c(0, &m[..k]), &m[k..]), whole_c);
+    }
+    n
+}
+
+//> outcome: value 2048
+//> trace:

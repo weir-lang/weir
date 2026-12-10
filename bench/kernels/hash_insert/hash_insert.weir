@@ -1,0 +1,49 @@
+// hash_insert: open-addressing hash set of u64 keys, linear probing over a CAP-slot (2^20)
+// Buf<u64> (0 = empty). Each round fills a fresh table with KEYS LCG-generated keys,
+// counts fresh insertions and folds the slots into a wrapping checksum. The insert loop
+// is the hot path; the probe index is checked (Panic), so the facts need not prove it.
+// Rust twin: bench/kernels/rust/src/bin/hash_insert.rs.
+use std::buf::Buf;
+
+const CAP: usize = 1048576;
+// `CAP` as the hash's modulus, computed once at compile time.
+const CAP_U64: u64 = CAP.wrap::<u64>();
+const KEYS: Int = 700000;
+const ROUNDS: u64 = 60;
+
+fn insert(t: &mut Buf<u64>, key: u64) -> Bool with Panic {
+    let h = (key *% 11400714819323198485 % CAP_U64).wrap::<usize>();
+    loop {
+        let cur = t[h];
+        if cur == 0 {
+            t[h] = key;
+            break true
+        } else if cur == key {
+            break false
+        } else {
+            h += 1;
+            if h == CAP { h = 0 }
+        }
+    }
+}
+
+fn main() -> i64 with Alloc, Panic {
+    let checksum = 0;
+    for r in 0..ROUNDS {
+        let x = r +% 1;
+        let t = Buf::with_capacity(CAP);
+        for _ in 0..CAP { t.push(0) }
+        let inserted = 0;
+        for _ in 0..KEYS {
+            x = x *% 6364136223846793005 +% 1442695040888963407;
+            let key = x % 4294967291 + 1;
+            if insert(&mut t, key) { inserted = inserted +% 1 }
+        }
+        let slots = 0;
+        for s in &t { slots = slots +% (*s).wrap::<i64>() }
+        checksum = checksum +% inserted +% slots;
+    }
+    checksum
+}
+
+//> outcome: value 90176270807471578

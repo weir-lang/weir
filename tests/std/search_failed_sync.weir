@@ -1,0 +1,60 @@
+// What a read sees after a failed `sync`, and what a crash leaves of it (systems.md §21.14;
+// `tests/std.rs` `searched_worlds_explore_every_history`), after a newcomer's probe. On Linux
+// since 4.13 a failed `fsync` marks the pages it could not write clean: reads still see the
+// writes, a retried `fsync` succeeds without writing them, and a crash loses them (PostgreSQL's
+// "fsyncgate", 2018; Rebello et al., ATC 2020). The first boot makes `f` durable, writes four
+// bytes and syncs them; if the sync fails it notes the file's size, then retries the sync. The
+// world's value is ten times that size (9 when no sync failed) plus the size `f` has when the
+// world ends (-1 when a write or the directory's sync failed first), which a boot after a crash
+// reports. Under `Search(2)`: no failure (94); a failed write or directory sync (89); a failed
+// sync whose writes stay readable (44), lost by a crash after the retry succeeded (40); the rare
+// arm where the failed sync's pages are evicted too, so reads see the disk at once (0); and a
+// crash with no failure, which leaves `f` 0, 2 or 4 bytes long (90, 92, 94).
+use std::fs::{Fs, Writer};
+use std::memfs::{MemTree, root};
+use std::sim::{disk_world, Disk, Draws};
+
+// The first boot's writes; the size of `f` when it ends, -1 on an error.
+fn write(f: &Writer, seen: &Atomic<Int>) -> Int with Fs {
+    let Ok(4) = f.write_at(&[7u8; 4], 0) else { return -1 };
+    if f.sync().is_err() {
+        if let Ok(n) = f.size() { seen.store(n.wrap::<Int>(), SeqCst) };
+        let _again = f.sync();
+    };
+    match f.size() {
+        Ok(n) => n.wrap::<Int>(),
+        Err(_) => -1,
+    }
+}
+
+// One boot: the first writes `f`; one after a crash reports the size it finds.
+fn boot(seen: &Atomic<Int>, boots: &Atomic<Int>) -> Int with MemTree {
+    let b = boots.fetch_add(1, SeqCst);
+    let Ok(d) = root() else { return -1 };
+    let Ok(f) = d.open_or_create(b"f") else { return -1 };
+    let r = match d.sync() {
+        Ok(_) => if b > 0 {
+            match f.size() {
+                Ok(n) => n.wrap::<Int>(),
+                Err(_) => -1,
+            }
+        } else {
+            write(&f, seen)
+        },
+        Err(_) => -1,
+    };
+    let _c = f.close();
+    r
+}
+
+fn main() -> Int with Alloc, Loopback, Panic {
+    let seen = atomic(9);
+    let boots = atomic(0);
+    let n = disk_world(Draws::Search(2), Disk { fail: 1, short: 0, full: 0, crash: 1 }, || {
+        boot(&seen, &boots)
+    });
+    seen.load(SeqCst) * 10 + n
+}
+
+//> outcome: value 94
+//> trace:

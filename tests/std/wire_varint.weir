@@ -1,0 +1,120 @@
+// `std::wire`'s varints against a bit-at-a-time reference (the LEB128 definition: seven bits a
+// byte, lowest first, the high bit set while more follow) over generated values of every width
+// (a fixed-seed LCG, each value shifted right by a drawn amount), the edges of each byte count,
+// and zigzag's: each encoding is the reference's bytes and `varint_len` long, decodes back to its
+// value and its end, and every proper prefix of it is `Short` with the cursor unmoved. Bytes no
+// encoder writes are refused as protobuf's decoder refuses them: an eleventh byte, or a tenth
+// past 1, is `Overflow`; a redundant zero byte is `Overlong` (here, unlike protobuf, which
+// accepts it, so each value has one encoding).
+use std::buf::{Buf};
+use std::test::{assert, assert_eq};
+use std::wire::{Cursor, WireError, Short, Overlong, Overflow};
+use std::wire::{put_varint, put_varint_signed, varint_len};
+
+// The reference: a bit at a time, the byte boundary every seventh.
+fn reference(v: u64) -> Buf<u8> with Alloc {
+    let out: Buf<u8> = Buf::new();
+    let x = v;
+    let byte = 0u8;
+    let bit = 0u32;
+    loop {
+        byte |= (x & 1).wrap::<u8>() << (bit & 7);
+        x >>= 1;
+        bit +%= 1;
+        if bit == 7 {
+            if x == 0 {
+                out.push(byte);
+                break
+            };
+            out.push(byte | 0x80);
+            byte = 0;
+            bit = 0
+        }
+    };
+    out
+}
+
+// The value's encoding checked against the reference, its decode and every cut of it: its length.
+fn check(v: u64) -> usize with Alloc, Panic {
+    let mine: Buf<u8> = Buf::new();
+    put_varint(&mut mine, v);
+    let want = reference(v);
+    assert_eq(mine.as_bytes(), want.as_bytes());
+    assert_eq(mine.len(), varint_len(v));
+    let c = Cursor::new(mine.as_bytes());
+    assert(c.get_varint() == Ok(v), "a varint does not decode to its value");
+    assert(c.is_empty(), "a varint's decode stops short of its end");
+    for n in 0..mine.len() {
+        let cut = Cursor::new(&mine.as_bytes()[..n]);
+        assert(cut.get_varint() == Err(Short), "a cut varint is not Short");
+        assert_eq(cut.position(), 0);
+    }
+    mine.len()
+}
+
+fn check_signed(v: i64) with Alloc, Panic {
+    let mine: Buf<u8> = Buf::new();
+    put_varint_signed(&mut mine, v);
+    // Zigzag by its definition: twice the value, or twice its magnitude less one when negative.
+    let z = if v >= 0 { v.wrap::<u64>() *% 2 } else { (0 -% v).wrap::<u64>() *% 2 -% 1 };
+    let plain: Buf<u8> = Buf::new();
+    put_varint(&mut plain, z);
+    assert_eq(mine.as_bytes(), plain.as_bytes());
+    let c = Cursor::new(mine.as_bytes());
+    assert(c.get_varint_signed() == Ok(v), "a signed varint does not decode to its value");
+}
+
+fn refused(b: &[u8], want: WireError) -> Bool {
+    let c = Cursor::new(b);
+    c.get_varint() == Err(want) && c.position() == 0
+}
+
+fn main() -> usize with Alloc, Panic {
+    let bytes = 0;
+    // Each byte count's first and last value, and the edges of 64 bits.
+    for k in 0..10u32 {
+        let lo = if k == 0 { 0u64 } else { 1u64 << (k *% 7) };
+        bytes += check(lo);
+        bytes += check(lo -% 1);
+    }
+    bytes += check(u64::MAX);
+    bytes += check(u64::MAX >> 1);
+    // Generated values of every width: the LCG's high bits, shifted right by a drawn amount.
+    let s: u64 = 42;
+    for _i in 0..120 {
+        s = s *% 6364136223846793005 +% 1442695040888963407;
+        let v = s >> (s & 63);
+        bytes += check(v);
+        check_signed(v.wrap::<i64>());
+        check_signed((v >> 3).wrap::<i64>() -% 1000);
+    }
+    let edges: [i64; 12] = [0, -1, 1, -2, 2, 63, -64, 64, -65, i64::MAX, i64::MIN, i64::MIN + 1];
+    for v in &edges {
+        check_signed(*v);
+    }
+    let small: Buf<u8> = Buf::new();
+    put_varint_signed(&mut small, -1);
+    assert_eq(small.as_bytes(), b"\x01");
+    // Bytes no encoder writes.
+    assert(refused(b"\x80\x00", Overlong), "0 in two bytes");
+    assert(refused(b"\xff\x80\x00", Overlong), "127 in three bytes");
+    assert(refused(b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\x02", Overflow), "a tenth byte of 2");
+    assert(refused(b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\x81\x00", Overflow), "eleven bytes");
+    assert(refused(b"\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\x01", Overflow), "eleven, zero");
+    let top = Cursor::new(b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01");
+    assert(top.get_varint() == Ok(u64::MAX), "the largest varint");
+    // A decode in a run of them stops at each one's end.
+    let run: Buf<u8> = Buf::new();
+    put_varint(&mut run, 300);
+    put_varint(&mut run, 0);
+    put_varint_signed(&mut run, -3);
+    let c = Cursor::new(run.as_bytes());
+    assert(c.get_varint() == Ok(300), "300");
+    assert(c.get_varint() == Ok(0), "0");
+    assert(c.get_varint_signed() == Ok(-3), "-3");
+    assert(c.get_varint() == Err(Short), "past the end");
+    bytes
+}
+
+//> outcome: value 723
+//> trace:

@@ -1,0 +1,135 @@
+// hashmap: bench/kernels/hash_map's kernel (std::map::HashMap<u64, u64>, 700000 LCG keys
+// inserted into a map growing from empty, ROUNDS times), each of the first LOOKUPS rounds followed
+// by a `get` of each of its keys (hits) and of as many absent ones (misses, which probe to an empty
+// slot), with the map's tag buffer placed by the allocator it runs under. `Shift` (below) serves
+// the map's `Alloc` from the root heap and puts the tag buffer (the only block of alignment 1)
+// TAG_OFF bytes past a 64-aligned address, so every sixteen-tag group sits at TAG_OFF mod 16 in
+// its line; every other block, and the tag buffer when TAG_OFF is 64 (std's placement today:
+// `malloc`, 16-aligned), keeps `malloc`'s offset in its line. PROBE 1 puts each tag buffer's
+// address mod 64 in the trace. `run` answers the nanoseconds of the insert phase times 2^32 plus
+// those of the lookup phase (`CLOCK_MONOTONIC`) and puts the checksum in the trace.
+use std::map::HashMap;
+
+const KEYS: Int = 700000;
+const ROUNDS: u64 = 6;
+const LOOKUPS: u64 = 6;
+const TAG_OFF: usize = 64;
+const PROBE: Int = 0;
+
+fn addr(p: Ptr<u8>) -> usize {
+    let top: usize = 140737488355328;
+    (top -% ptr_align_offset(p, top)) & (top -% 1)
+}
+
+fn digit(d: usize) {
+    if d == 0 {
+        event("0")
+    } else if d == 1 {
+        event("1")
+    } else if d == 2 {
+        event("2")
+    } else if d == 3 {
+        event("3")
+    } else if d == 4 {
+        event("4")
+    } else if d == 5 {
+        event("5")
+    } else if d == 6 {
+        event("6")
+    } else if d == 7 {
+        event("7")
+    } else if d == 8 {
+        event("8")
+    } else {
+        event("9")
+    }
+}
+
+fn say(label: Str, n: usize) with Panic {
+    event(label);
+    let p = 1;
+    while p <= n / 10 { p = p * 10 };
+    let r = n;
+    loop {
+        digit(r / p);
+        r %= p;
+        if p == 1 { break };
+        p /= 10;
+    };
+}
+
+// Every block is over-allocated by 256 bytes and handed out `d` bytes in, `d` (64 to 184) kept in
+// the byte before it, so `free` finds the root block again (`ptr_offset` by `0 -% d`: a step back
+// inside the root block; native code only, where `ptr_offset` is a `getelementptr`). `d` is 64 for
+// a block of alignment above 1, keeping its offset in its line as `malloc` gave it, and for the
+// tag buffer when TAG_OFF is 64; else the tag buffer starts TAG_OFF bytes past a 64-aligned address.
+handler Shift for Alloc in up with up: Alloc, Panic {
+    fn alloc(l: Layout) {
+        let shifted = l.align == 1 && TAG_OFF < 64;
+        let big = unsafe { layout_new(l.size +% 256, 16) };
+        let m = up.alloc(big);
+        let p = unsafe { mem_into_ptr(m) };
+        let d = if shifted { ptr_align_offset(p, 64) +% 64 +% TAG_OFF } else { 64 };
+        let q = ptr_offset(p, d);
+        unsafe { ptr_write(ptr_offset(p, d -% 1), d.wrap::<u8>()) };
+        if PROBE == 1 && l.align == 1 { say("tags", addr(q) % 64) };
+        unsafe { mem_from_ptr(q, l.size) }
+    }
+    fn free(m: Mem) {
+        let q = unsafe { mem_into_ptr(m) };
+        let d = unsafe { ptr_read(ptr_offset(q, 0 -% 1)) }.wrap::<usize>();
+        let p = ptr_offset(q, 0 -% d);
+        up.free(unsafe { mem_from_ptr(p, 0) })
+    }
+    fn resize(_m: &mut Mem, _l: Layout) {}
+}
+
+effect Run {
+    fn run() -> Int;
+}
+
+handler Bench for Run with Alloc, Panic, Sys {
+    fn run() {
+        let checksum = 0;
+        let ins = 0;
+        let look = 0;
+        with a = Shift {
+            for r in 0..ROUNDS {
+                let t0 = sys_run(op_now());
+                let x = r +% 1;
+                let m: HashMap<u64, u64> = HashMap::new();
+                let inserted = 0;
+                for _k in 0..KEYS {
+                    x = x *% 6364136223846793005 +% 1442695040888963407;
+                    let key = x % 4294967291 + 1;
+                    if let None = m.insert(key, key) { inserted = inserted +% 1 };
+                };
+                let t1 = sys_run(op_now());
+                ins += (t1 - t0);
+                if r < LOOKUPS {
+                    let y = r +% 1;
+                    let z = r +% 7;
+                    let hits = 0;
+                    for _k in 0..KEYS {
+                        y = y *% 6364136223846793005 +% 1442695040888963407;
+                        z = z *% 6364136223846793005 +% 1442695040888963407;
+                        let key = y % 4294967291 + 1;
+                        let miss = z % 4294967291 + 4294967296;
+                        if m.get(&key).is_some() { hits = hits +% 1 };
+                        if m.get(&miss).is_some() { hits = hits +% 1000000 };
+                    };
+                    checksum +%= hits;
+                    look += (sys_run(op_now()) - t1);
+                };
+                checksum = checksum +% inserted +% m.len().wrap::<i64>();
+                destroy m;
+            }
+        };
+        say("check", checksum.wrap::<usize>());
+        ins * 4294967296 + look
+    }
+}
+
+fn main() -> Int with Alloc, Panic, Sys {
+    with Bench { run() }
+}

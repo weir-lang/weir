@@ -1,0 +1,27 @@
+// surface R-resume-reentered-clause-finally
+// `finally` resumes the body parked in `park`, which re-enters `pause`, whose `io.readable()` (`once`) may be cancelled
+//~ ERROR R-Bound @13
+//~ UNCHECKED violation linear
+effect Park { once fn park(); once fn pause(); }
+handler Sched(mut q: Queue<Unit, once>): shared for Park with Io {
+    once fn park() cont k { event("parked"); push(self.q, k); () }
+    once fn pause() cont k { Io.readable() on_abort { cancel k }; resume k(()) }
+    finally { event("finally"); let k = pop(self.q); resume k(()); drop_empty(self.q) }
+}
+fn main() {
+    with io = LocalExecutor {
+        with s = Sched(queue()) {
+            {
+                let x = 5;
+                s.park();
+                let y = x;
+                event("body read");
+                s.pause();
+                ()
+            };
+            event("block ended");
+            ()
+        }
+    }
+}
+//~ WARNING S-UnusedVar @17

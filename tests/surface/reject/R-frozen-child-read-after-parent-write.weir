@@ -1,0 +1,18 @@
+// surface-only R-frozen-child-read-after-parent-write ❌ R-Loan: a forked task reads `*r`, a shared borrow of `xs[0]`, after the scope's body wrote `xs[0]` (the handout-clause7 hunt's gaps/gap-child.weir, ported from a `spawn_local` child to a task)
+//~ ERROR R-Spawn @14
+//~ ERROR R-Loan @15
+//~ UNCHECKED violation frozen-referent
+// The task holds `r`'s loan until the scope's `with` ends, and `xs[0] = 9` ends it (R-Loan clause 15); the task reads what the body writes (R-Spawn). Unchecked, the task's read of `*r` walks `r` in its frozen zone and meets `xs` written after `r` was taken: frozen-referent.
+use std::task::{Pool, Scope};
+fn main() -> Int with Alloc, Reactor, Sys, Threads {
+    let xs: [Int; 4] = [3, 4, 5, 6];
+    let r = &xs[0];
+    let out = atomic(0);
+    with Pool(slots(), 2, atomic(false)) {
+        with Scope(open()) {
+            fork(|| { out.store(*r, SeqCst) });
+            xs[0] = 9;
+        }
+    };
+    out.load(SeqCst)
+}

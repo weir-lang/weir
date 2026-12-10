@@ -1,0 +1,411 @@
+// lockfree: `std::lockfree`'s map core (std/lockfree.weir at 71793b61) copied with `u64` keys and
+// values and nodes left to the process end, its pin records and header words placed by the
+// constants below, driven by THREADS `par` branches. `run.sh` rewrites the constants per row; the
+// defaults are std's own placement.
+//
+// Pin records: with PIN_SLAB 0, PIN_SLOTS 16-byte slots are allocated per record
+// (`alloc_raw::<LfmPin>`, the root heap: glibc `malloc`, 16-aligned, each thread from its own
+// arena) and the record is the slot `ptr_align_offset(base, PIN_ALIGN)` bytes in: (1, 1) is std's
+// record, alone in a 16-byte block; (4, 1) pads it to 64 bytes without aligning it; (8, 64) puts it
+// alone on a 64-byte line; (16, 128) alone on a 128-byte pair of lines. With PIN_SLAB 1 the records
+// are consecutive, PIN_SLOTS slots apart, in one block the map allocates up front and aligns to
+// PIN_ALIGN, as a bump allocator (an arena) would place them: (1, 1) puts four on a line.
+//
+// Header: the map is a heap block (as a `Box` or an `Arc` holding it would be) whose first 40
+// bytes are std's `LockFreeMap` (`buckets`, `mask`, `epoch`, `pins`, `limbo`), with HPAD_A bytes
+// of padding before `epoch`, HPAD_B before `pins`, HPAD_C before `limbo` and HPAD_D after it; the
+// slab's two words follow. With 56 (120) a padded word is 64 (128) bytes from its neighbour, so
+// never on one line with it, aligned or not.
+//
+// MODE: 0 pins and unpins; 1 pins and reads one of PREFILL keys; 2 pins and inserts a fresh key;
+// 3 pins, inserts and removes a fresh key, and every 64 ops collects (`limbo` written on every
+// op, `epoch` by the collects). PROBE 1 prints addresses instead: every branch pins and waits for
+// the others, so THREADS records exist, then the header's and each record's are reported.
+
+const THREADS: Int = 4;
+const OPS: Int = 2000000;
+const MODE: Int = 1;
+const PIN_SLOTS: usize = 1;
+const PIN_ALIGN: usize = 1;
+const PIN_SLAB: Int = 0;
+const HPAD_A: usize = 0;
+const HPAD_B: usize = 0;
+const HPAD_C: usize = 0;
+const HPAD_D: usize = 0;
+const PROBE: Int = 0;
+const SLAB_RECORDS: usize = 64;
+const BUCKETS: usize = 1048576;
+const PREFILL: u64 = 65536;
+
+struct LfmPin: forget {
+    state: Atomic<u64>,
+    next: Ptr<LfmPin>,
+}
+
+struct LfmNode: forget {
+    key: u64,
+    val: u64,
+    next: Atomic<Ptr<LfmNode>>,
+    stamp: Atomic<u64>,
+    limbo: Atomic<Ptr<LfmNode>>,
+}
+
+struct LockFreeMap: forget unsafe portable {
+    buckets: Ptr<Atomic<Ptr<LfmNode>>>,
+    mask: usize,
+    pad_a: [u8; HPAD_A],
+    epoch: Atomic<u64>,
+    pad_b: [u8; HPAD_B],
+    pins: Atomic<Ptr<LfmPin>>,
+    pad_c: [u8; HPAD_C],
+    limbo: Atomic<Ptr<LfmNode>>,
+    pad_d: [u8; HPAD_D],
+    slab: Ptr<LfmPin>,
+    slab_used: Atomic<usize>,
+}
+
+struct MapGuard: forget {
+    map: &LockFreeMap,
+    rec: Ptr<LfmPin>,
+}
+
+fn lfm_new(n: usize) -> Ptr<LockFreeMap> with Alloc {
+    let size = 1;
+    while size < n { size = size *% 2 };
+    let b = alloc_raw::<Atomic<Ptr<LfmNode>>>(size);
+    let mp = alloc_raw::<LockFreeMap>(1);
+    let sb = if PIN_SLAB == 1 {
+        let raw = alloc_raw::<LfmPin>(SLAB_RECORDS *% PIN_SLOTS +% 8);
+        let soff = ptr_align_offset(raw, PIN_ALIGN);
+        ptr_offset(raw, soff >> 4)
+    } else {
+        ptr_null::<LfmPin>()
+    };
+    unsafe {
+        for i in 0..size { ptr_write(ptr_offset(b, i), atomic(ptr_null())) };
+        ptr_write(mp, LockFreeMap {
+            buckets: b,
+            mask: size -% 1,
+            pad_a: [0; HPAD_A],
+            epoch: atomic(0),
+            pad_b: [0; HPAD_B],
+            pins: atomic(ptr_null()),
+            pad_c: [0; HPAD_C],
+            limbo: atomic(ptr_null()),
+            pad_d: [0; HPAD_D],
+            slab: sb,
+            slab_used: atomic(0),
+        })
+    };
+    mp
+}
+
+// A fresh pin record: with PIN_SLAB 0 slot `ptr_align_offset(base, PIN_ALIGN) / 16` of a block
+// of PIN_SLOTS; with PIN_SLAB 1 the next PIN_SLOTS slots of the map's slab, as a bump allocator
+// (an arena) places consecutive records.
+fn new_pin(m: &LockFreeMap) -> Ptr<LfmPin> with Alloc, Panic {
+    if PIN_SLAB == 1 {
+        let k = fetch_add(unsafe { &m.slab_used }, 1, Relaxed);
+        if k >= SLAB_RECORDS { panic("slab exhausted") };
+        return ptr_offset(m.slab, k *% PIN_SLOTS)
+    };
+    let base = alloc_raw::<LfmPin>(PIN_SLOTS);
+    let off = ptr_align_offset(base, PIN_ALIGN);
+    ptr_offset(base, off >> 4)
+}
+
+fn lfm_pin(m: &LockFreeMap, f: fn(&MapGuard) within edges {A}) with Alloc, Panic {
+    let pinned = atomic_load(unsafe { &m.epoch }, SeqCst) *% 2 +% 1;
+    let cur = atomic_load(unsafe { &m.pins }, Acquire);
+    let found = loop {
+        if ptr_is_null(cur) { break cur };
+        let rec = unsafe { ptr_ref(cur) };
+        match compare_exchange(unsafe { &rec.state }, 0, pinned, SeqCst, Relaxed) {
+            Ok(_) => break cur,
+            Err(_) => cur = rec.next,
+        }
+    };
+    let rec = if ptr_is_null(found) {
+        let fresh = new_pin(m);
+        loop {
+            let head = atomic_load(unsafe { &m.pins }, Relaxed);
+            unsafe { ptr_write(fresh, LfmPin { state: atomic(pinned), next: head }) };
+            if compare_exchange_weak(unsafe { &m.pins }, head, fresh, Release, Relaxed).is_ok() {
+                break fresh
+            }
+        }
+    } else {
+        found
+    };
+    let g = unsafe { MapGuard { map: m, rec: rec } };
+    let held = unsafe { ptr_ref(rec) };
+    f(&g) on_abort { unsafe { atomic_store(&held.state, 0, Release) } };
+    unsafe { atomic_store(&held.state, 0, Release) }
+}
+
+fn lfm_advance(m: &LockFreeMap) -> u64 {
+    let g = atomic_load(unsafe { &m.epoch }, SeqCst);
+    let here = g *% 2 +% 1;
+    let cur = atomic_load(unsafe { &m.pins }, Acquire);
+    let quiet = loop {
+        if ptr_is_null(cur) { break true };
+        let rec = unsafe { ptr_ref(cur) };
+        let s = atomic_load(unsafe { &rec.state }, SeqCst);
+        if s != 0 && s != here { break false };
+        cur = rec.next;
+    };
+    if quiet {
+        match compare_exchange(unsafe { &m.epoch }, g, g +% 1, SeqCst, SeqCst) {
+            Ok(_) => g +% 1,
+            Err(now) => now,
+        }
+    } else {
+        g
+    }
+}
+
+fn lfm_find(g: &MapGuard, h: u64, k: u64, purge: Bool) -> Ptr<LfmNode> {
+    let m = g.map;
+    let b = unsafe { ptr_ref(ptr_offset(m.buckets, h.wrap::<usize>() & m.mask)) };
+    'walk: loop {
+        let prev = b;
+        let cur = atomic_load(prev, Acquire);
+        loop {
+            if ptr_is_null(cur) { break 'walk cur };
+            let n = unsafe { ptr_ref(cur) };
+            let next = atomic_load(&n.next, Acquire);
+            if ptr_tag_of(next) == 1 {
+                let succ = unsafe { ptr_tag(next, 0) };
+                let Ok(_) = compare_exchange(prev, cur, succ, AcqRel, Acquire) else {
+                    continue 'walk
+                };
+                atomic_store(&n.stamp, atomic_load(unsafe { &m.epoch }, SeqCst), Relaxed);
+                loop {
+                    let head = atomic_load(unsafe { &m.limbo }, Relaxed);
+                    atomic_store(&n.limbo, head, Relaxed);
+                    if compare_exchange_weak(
+                        unsafe { &m.limbo },
+                        head,
+                        cur,
+                        Release,
+                        Relaxed,
+                    ).is_ok() {
+                        break
+                    }
+                };
+                cur = succ
+            } else {
+                if !purge && n.key == k { break 'walk cur };
+                prev = &n.next;
+                cur = next;
+            }
+        }
+    }
+}
+
+fn lfm_get(g: &MapGuard, h: u64, k: u64) -> u64 {
+    let cur = lfm_find(g, h, k, false);
+    if ptr_is_null(cur) {
+        0
+    } else {
+        let n = unsafe { ptr_ref(cur) };
+        n.val
+    }
+}
+
+fn lfm_insert(g: &MapGuard, h: u64, k: u64, v: u64) -> Bool with Alloc {
+    let m = g.map;
+    let b = unsafe { ptr_ref(ptr_offset(m.buckets, h.wrap::<usize>() & m.mask)) };
+    let fresh = alloc_raw::<LfmNode>(1);
+    unsafe {
+        ptr_write(fresh, LfmNode {
+            key: k,
+            val: v,
+            next: atomic(ptr_null()),
+            stamp: atomic(0),
+            limbo: atomic(ptr_null()),
+        })
+    };
+    let n = unsafe { ptr_ref(fresh) };
+    loop {
+        let first = atomic_load(b, Acquire);
+        if ptr_is_null(lfm_find(g, h, n.key, false)) {
+            atomic_store(&n.next, first, Relaxed);
+            if compare_exchange(b, first, fresh, Release, Relaxed).is_ok() { break true }
+        } else {
+            unsafe { free_raw(fresh, 1) };
+            break false
+        }
+    }
+}
+
+fn lfm_remove(g: &MapGuard, h: u64, k: u64) -> Bool {
+    loop {
+        let cur = lfm_find(g, h, k, false);
+        if ptr_is_null(cur) { break false };
+        let n = unsafe { ptr_ref(cur) };
+        let next = atomic_load(&n.next, Acquire);
+        if ptr_tag_of(next) == 0 {
+            if compare_exchange(
+                &n.next,
+                next,
+                unsafe { ptr_tag(next, 1) },
+                AcqRel,
+                Acquire,
+            ).is_ok() {
+                let _none = lfm_find(g, h, k, true);
+                break true
+            }
+        }
+    }
+}
+
+// std's collect, but leaving freed nodes to the process end: it unlinks and counts them.
+fn lfm_collect(m: &LockFreeMap) -> usize {
+    let cur = atomic_swap(unsafe { &m.limbo }, ptr_null(), Acquire);
+    let g = lfm_advance(m);
+    let keep = ptr_null::<LfmNode>();
+    let last = ptr_null::<LfmNode>();
+    let count = 0;
+    while !ptr_is_null(cur) {
+        let n = unsafe { ptr_ref(cur) };
+        let next = atomic_load(&n.limbo, Relaxed);
+        if atomic_load(&n.stamp, Relaxed) +% 2 <= g {
+            count +%= 1;
+        } else {
+            atomic_store(&n.limbo, keep, Relaxed);
+            if ptr_is_null(keep) { last = cur };
+            keep = cur;
+        };
+        cur = next;
+    };
+    if !ptr_is_null(keep) {
+        let t = unsafe { ptr_ref(last) };
+        loop {
+            let head = atomic_load(unsafe { &m.limbo }, Relaxed);
+            atomic_store(&t.limbo, head, Relaxed);
+            if compare_exchange_weak(unsafe { &m.limbo }, head, keep, Release, Relaxed).is_ok() {
+                break
+            }
+        }
+    };
+    count
+}
+
+fn hash(k: u64) -> u64 {
+    let h = k *% 11400714819323198485;
+    h ^ (h >> 29)
+}
+
+// The address of `p`: the bytes from it to the next multiple of 2^47, from 2^47.
+fn addr<T>(p: Ptr<T>) -> usize {
+    let top: usize = 140737488355328;
+    (top -% ptr_align_offset(p, top)) & (top -% 1)
+}
+
+fn digit(d: usize) {
+    if d == 0 {
+        event("0")
+    } else if d == 1 {
+        event("1")
+    } else if d == 2 {
+        event("2")
+    } else if d == 3 {
+        event("3")
+    } else if d == 4 {
+        event("4")
+    } else if d == 5 {
+        event("5")
+    } else if d == 6 {
+        event("6")
+    } else if d == 7 {
+        event("7")
+    } else if d == 8 {
+        event("8")
+    } else {
+        event("9")
+    }
+}
+
+// `label` then the decimal digits of `n`, one event each (`run.sh` joins them).
+fn say(label: Str, n: usize) with Panic {
+    event(label);
+    let p = 1;
+    while p <= n / 10 { p = p * 10 };
+    let r = n;
+    loop {
+        digit(r / p);
+        r %= p;
+        if p == 1 { break };
+        p /= 10;
+    };
+}
+
+effect Run {
+    fn run() -> Int;
+}
+
+// `run` answers the nanoseconds the `par` took (the device's `CLOCK_MONOTONIC`, read before the
+// branches start and after they join) and puts the branches' checksum in the trace.
+handler Bench: shared cross for Run with th: Threads, Alloc, Panic, Sys {
+    fn run() {
+        let mp = lfm_new(BUCKETS);
+        let m = unsafe { ptr_ref(mp) };
+        lfm_pin(m, |g| {
+            for k in 0..PREFILL {
+                let _ = lfm_insert(g, hash(k), k, k +% 1);
+            }
+        });
+        let total = atomic(0);
+        let arrived = atomic(0);
+        let t0 = sys_run(op_now());
+        par[th] i in 0..THREADS {
+            let x = i.wrap::<u64>() *% 2654435761 +% 1;
+            let acc = 0;
+            if PROBE == 1 {
+                lfm_pin(m, |_g| {
+                    arrived.fetch_add(1, SeqCst);
+                    while arrived.load(SeqCst) < THREADS {};
+                });
+            } else {
+                for n in 0..OPS {
+                    x = x *% 6364136223846793005 +% 1442695040888963407;
+                    if MODE == 0 {
+                        lfm_pin(m, |_g| {});
+                    } else if MODE == 1 {
+                        let k = (x >> 33) & (PREFILL -% 1);
+                        lfm_pin(m, |g| { acc = acc +% lfm_get(g, hash(k), k) });
+                    } else if MODE == 2 {
+                        let k = (i.wrap::<u64>() << 40) +% n.wrap::<u64>() +% PREFILL;
+                        lfm_pin(m, |g| { if lfm_insert(g, hash(k), k, k) { acc = acc +% 1 } });
+                    } else {
+                        let k = (i.wrap::<u64>() << 40) +% n.wrap::<u64>() +% PREFILL;
+                        lfm_pin(m, |g| {
+                            if lfm_insert(g, hash(k), k, k) { acc = acc +% 1 };
+                            if lfm_remove(g, hash(k), k) { acc = acc +% 1 };
+                        });
+                        if n & 63 == 0 { acc = acc +% lfm_collect(m).wrap::<u64>() };
+                    }
+                };
+            };
+            total.fetch_add(acc, Relaxed);
+        }
+        let t1 = sys_run(op_now());
+        say("sum", total.load(Relaxed).wrap::<usize>());
+        if PROBE == 1 {
+            say("map", addr(mp));
+            say("size", unsafe { layout_of::<LockFreeMap>() }.size);
+            let cur = atomic_load(unsafe { &m.pins }, Acquire);
+            while !ptr_is_null(cur) {
+                say("pin", addr(cur));
+                let rec = unsafe { ptr_ref(cur) };
+                cur = rec.next;
+            };
+        };
+        t1 - t0
+    }
+}
+
+fn main() -> Int with Threads, Alloc, Panic, Sys {
+    with Bench { run() }
+}

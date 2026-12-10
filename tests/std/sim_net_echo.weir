@@ -1,0 +1,87 @@
+// `std::net` under `std::sim::net_world` (systems.md §16.4): an echo server runs on the
+// simulated network in virtual time, its network ops completing in an order drawn from the
+// seed, so a seed is one schedule and `weir explore` finds one path. The body is the client:
+// it opens the listener, moves it into the server task (`move(l on_abort { close(l) })`),
+// connects, sends `ping` and `pong` and reads the echo, so what it returns is what `net_world`
+// returns (a task may not capture the body's locals, std gap G15). The second exchange opens
+// its listener on the same port: the first server closed its own.
+use std::net::{Addr, Net, Socket, listen, accept, connect, close};
+use std::time::{Clock};
+use std::sim::{net_world, Network, Draws};
+use std::test::{assert_eq};
+
+const PORT: u16 = 18401;
+
+// Accepts one connection on `l`, which it owns, echoes eight bytes, then closes both.
+fn server(l: Fd) with Net portable {
+    {
+        match accept(&l) {
+            Ok(c) => {
+                let s = Socket { fd: c };
+                let b = [0u8; 8];
+                if s.recv_exact(&mut b).is_err() || s.send_all(&b).is_err() {
+                    event("server failed")
+                }
+            },
+            Err(_) => event("accept failed"),
+        }
+    } on_abort {
+        close(l);
+    };
+    close(l);
+}
+
+// Connects, sends `ping` and `pong`, and answers the echo's byte count, 8 when it came back whole.
+fn client(port: u16) -> Int with Net portable {
+    match connect(Addr::loopback(port)) {
+        Ok(fd) => {
+            let s = Socket { fd: fd };
+            if s.send_all(b"pingpong").is_ok() {
+                let b = [0u8; 8];
+                if s.recv_exact(&mut b).is_err() { return -3 };
+                if b[1] == b'i' && b[5] == b'o' { event("echoed ping pong") };
+                8
+            } else {
+                event("send failed");
+                -1
+            }
+        },
+        Err(_) => {
+            event("connect failed");
+            -2
+        },
+    }
+}
+
+// One exchange under `seed`: the listener opened by the body, the server a task, the body the
+// client; the virtual clock does not move, since every op completes in zero time.
+fn exchange(seed: Int) -> Int with Alloc, Loopback, Panic {
+    net_world(0, Draws::Seed(seed), Network { fail: 0, short: 0, latency: 0, cut: 0 }, || {
+        match listen(Addr::loopback(PORT), 8) {
+            Ok(l) => {
+                spawn(move(l on_abort {
+                    close(l);
+                }) || -> Unit { server(l) });
+                client(PORT) *% 10 +% Clock.now()
+            },
+            Err(_) => -3,
+        }
+    })
+}
+
+// The echo comes back whole under any seed (`weir test`).
+#[test]
+fn echoes_under_two_seeds() with Alloc, Loopback, Panic {
+    assert_eq(exchange(1), 80);
+    assert_eq(exchange(7), 80);
+}
+
+fn main() -> Int with Alloc, Loopback, Panic {
+    let a = exchange(1);
+    event("|");
+    let b = exchange(2);
+    a +% b
+}
+
+//> outcome: value 160
+//> trace: echoed ping pong, |, echoed ping pong

@@ -1,0 +1,42 @@
+// surface-only A-unwind-take-push-put-back ✅ an enum state that owns a buffer is updated by taking the payload out, pushing and putting it back under a fallible `Alloc`: the push's guard destroys the payload's slot, and `cur`, moved into the `match` before the push, needs none (surface.md §9.6; decision 627)
+//~ OUTCOME value 10
+//~ TRACE
+use std::buf::{Buf};
+enum State {
+    Idle,
+    InWord(Buf<u8>),
+}
+
+fn add_byte(st: &mut State, b: u8) with Alloc {
+    let cur = replace(st, Idle);
+    let next = match cur {
+        InWord(w) => {
+            w.push(b);
+            InWord(w)
+        },
+        Idle => Idle,
+    };
+    let old = replace(st, next);
+}
+
+handler Quota(mut left: Int) for Alloc in up with Panic, up: Alloc {
+    fallible fn alloc(l: Layout) {
+        if self.left == 0 { abort(()) } else { self.left -= 1; up.alloc(l) }
+    }
+    fn free(p: Mem) { up.free(p) }
+    fn resize(p: &mut Mem, l: Layout) { up.resize(p, l) }
+}
+
+fn len(st: &State) -> usize {
+    match &*st { InWord(w) => w.len(), Idle => 0usize }
+}
+
+fn main() -> usize with Alloc, Panic {
+    let st = InWord(Buf::new());
+    with Quota(1) { add_byte(&mut st, 1u8) };
+    let a = len(&st);
+    // The buffer is full: the push needs storage the quota refuses, and its guard destroys `w`.
+    with Quota(0) { add_byte(&mut st, 2u8) };
+    a * 10usize + len(&st)
+}
+//~ WARNING S-UnusedVar @19

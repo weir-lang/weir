@@ -1,0 +1,76 @@
+// surface-only A-try-from-each ✅ the draft's §2 program: `DashboardError` declares `from` variants for the three errors its callees return, so each `?` in `load_customer_count` finds no `Throw<X>` for its operand's error and wraps it by the one conversion variant whose `Throw<DashboardError>` is in scope, `c.throw(DashboardError::V(__e))` (docs/research/error-conversion.md §2; decision 5191)
+//~ OUTCOME value 42107
+use std::result::{catch};
+
+enum SessionError: copy {
+    Expired,
+}
+
+enum SqlError: copy {
+    Timeout(Int),
+}
+
+enum CacheError: copy {
+    Full,
+}
+
+pub enum DashboardError: copy {
+    from Session(SessionError),
+    from Sql(SqlError),
+    from Cache(CacheError),
+}
+
+effect Sessions {
+    fn account_id() -> Result<Int, SessionError>;
+}
+
+effect Db {
+    fn count_customers(account: Int) -> Result<Int, SqlError>;
+}
+
+effect Store {
+    fn save_count(count: Int) -> Result<Int, CacheError>;
+}
+
+handler LiveSession for Sessions {
+    fn account_id() {
+        Ok(7)
+    }
+}
+
+handler SlowSql(limit: Int) for Db {
+    fn count_customers(account: Int) {
+        if account < self.limit { Ok(account *% 6) } else { Err(SqlError::Timeout(account)) }
+    }
+}
+
+handler NoCache for Store {
+    fn save_count(count: Int) {
+        Ok(count)
+    }
+}
+
+fn load_customer_count() -> Int with s: Sessions, db: Db, c: Store, Throw<DashboardError> {
+    let account = s.account_id()?;
+    let count = db.count_customers(account)?;
+    c.save_count(count)?
+}
+
+fn code(r: Result<Int, DashboardError>) -> Int {
+    match r {
+        Ok(n) => n,
+        Err(DashboardError::Session(_)) => 1,
+        Err(DashboardError::Sql(SqlError::Timeout(a))) => 100 +% a,
+        Err(DashboardError::Cache(_)) => 3,
+    }
+}
+
+fn main() -> Int {
+    with LiveSession {
+        with NoCache {
+            let fast = with SlowSql(10) { catch(|| load_customer_count()) };
+            let slow = with SlowSql(5) { catch(|| load_customer_count()) };
+            code(fast) *% 1000 +% code(slow)
+        }
+    }
+}

@@ -1,0 +1,551 @@
+// kvd: writing your own executor (advanced). A small in-memory cache server on a scheduler
+// the program defines itself: std's runtimes (`std::net`, `std::task`) are libraries like this.
+//
+// Two clients send frames to a cache of three entries, over a simulated
+// device; each of two workers accepts and serves one. Each concern of a real server
+// is an effect whose handler picks the policy, and the checker holds every path
+// to it, aborts and suspensions included:
+//
+//   §1 bad input, overflow    Throw<Reject>; a Panic handler turns u32 overflow into an error
+//   §2 eviction               an LRU table of owned value bytes behind a `Mutex`; eviction frees them
+//   §3 admission              a linear lease, a CAS loop on an atomic
+//   §4 metrics                atomics with orderings, a mutex, a `realtime` hot path
+//   §5 I/O and cleanup        a simulated device, `finally`, generic encoding, scratch arenas
+//   §6 scheduling             device completions parked in a continuation table, two workers
+//   §7 a connection           a `pub fn` checked once against its declared bounds
+//
+//   weir run examples/kvd.weir                   one schedule; its output is at the end of the file
+//   weir explore --max-paths 10000 examples/kvd.weir  not exhaustive: 10000 schedules, `value 9` on each
+//   weir interface examples/kvd.weir             what each function may do, inferred or declared
+//   weir query row serve examples/kvd.weir       `serve`'s declared bounds alone
+//   weir query envelope serve examples/kvd.weir  what `serve` tolerates while calling `apply`
+//   weir fmt --check examples/kvd.weir           the file is in the one canonical layout
+
+use std::buf::Buf;
+use std::wire::{Cursor, put_varint};
+
+// ── 1. Wire protocol: typed errors, fixed-width integers, panic sites ──────
+enum Reject: copy {
+    BadOp(u8),
+    TooLarge,
+    Busy,
+}
+
+enum Outcome: copy {
+    Found(u32),
+    Missing,
+    Done,
+    Failed(Reject),
+}
+
+struct Frame: copy {
+    op: u8,
+    key: u8,
+    val: u16,
+}
+
+enum Cmd: copy {
+    Get(u8),
+    Put(u8, u16),
+    Del(u8),
+    Quit,
+}
+
+impl Frame {
+    fn decode(&self) -> Cmd with Throw<Reject> {
+        if self.op == 0 {
+            Get(self.key)
+        } else if self.op == 1 {
+            Put(self.key, self.val)
+        } else if self.op == 2 {
+            Del(self.key)
+        } else if self.op == 9 {
+            Quit
+        } else {
+            throw(BadOp(self.op))
+        }
+    }
+}
+
+// A PUT's value travels as a u16 count of 100 000s and is stored as the u32 it
+// scales to. `*` on `u32` performs `panic` when the product overflows; here that
+// panic is a protocol error, elsewhere the same panic halts the process.
+handler OverflowIsTooLarge for Panic with Throw<Reject> {
+    fn panic(_m) {
+        throw(TooLarge)
+    }
+}
+
+fn scaled(units: u16) -> u32 with Throw<Reject> {
+    with OverflowIsTooLarge { u32::from(units) * 100000 }
+}
+
+// ── 2. Storage: an LRU table behind one lock ───────────────────────────────
+// The table owns its entries and each entry owns its value's bytes, a `Buf<u8>` in the
+// table's region (the heap, here). A generic type takes its kind and drop row from its
+// arguments, so `Buf<Entry>` needs dropping, and dropping an entry, or the table, frees the
+// bytes it holds. A `Mutex` owns the table, and every worker reaches it through `with_lock`.
+// Each entry is stamped with the table's clock at its last use; a PUT of a new key into a
+// full table evicts the entry with the oldest stamp, freeing its bytes.
+const CAPACITY: usize = 3;
+
+struct Entry {
+    key: u8,
+    val: Buf<u8>,
+    used: Int,
+}
+
+struct Table {
+    entries: Buf<Entry>,
+    clock: Int,
+}
+
+// A value's bytes: a LEB128 varint, as many bytes as it needs.
+fn to_bytes(v: u32) -> Buf<u8> with Alloc {
+    let b = Buf::with_capacity(5);
+    put_varint(&mut b, u64::from(v));
+    b
+}
+
+fn from_bytes(b: &Buf<u8>) -> u32 {
+    let v = Cursor::new(&b[..]).get_varint().unwrap_or(0);
+    u32::try_from(v).unwrap_or(0)
+}
+
+impl Table {
+    // Where `key`'s entry is, if the table holds it.
+    fn find(&self, key: u8) -> Option<usize> {
+        self.entries.position(|e| e.key == key)
+    }
+
+    // The least recently used entry: the one with the oldest stamp.
+    fn oldest(&self) -> usize {
+        let at = 0;
+        let stamp = self.clock;
+        for i in 0..self.entries.len() {
+            let e = &self.entries[i];
+            if e.used < stamp {
+                at = i;
+                stamp = e.used;
+            }
+        }
+        at
+    }
+
+    // The functional core: what a command does to the table, with no lock in view.
+    fn exec(&mut self, cmd: Cmd, n: u32) -> Outcome with Alloc, Panic {
+        self.clock += 1;
+        let now = self.clock;
+        match cmd {
+            Get(k) => {
+                let out = Missing;
+                for e in &mut self.entries {
+                    if e.key == k {
+                        e.used = now;
+                        out = Found(from_bytes(&e.val));
+                        break
+                    }
+                }
+                event(if out.found() { "GET hit" } else { "GET miss" });
+                out
+            },
+            Put(k, _) => {
+                let fresh = Entry { key: k, val: to_bytes(n), used: now };
+                let at = match self.find(k) {
+                    Some(i) => i,
+                    None => if self.entries.len() < CAPACITY {
+                        self.entries.len()
+                    } else {
+                        event("evict");
+                        self.oldest()
+                    },
+                };
+                if at < self.entries.len() {
+                    self.entries[at] = fresh
+                } else {
+                    self.entries.push(fresh)
+                }
+                event("PUT");
+                Done
+            },
+            Del(k) => match self.find(k) {
+                Some(i) => {
+                    // The last entry fills the hole.
+                    if let Some(last) = self.entries.pop() {
+                        if i < self.entries.len() { self.entries[i] = last }
+                    }
+                    Done
+                },
+                None => Missing,
+            },
+            Quit => Done,
+        }
+    }
+}
+
+// ── 3. Admission: a lease every path must settle ───────────────────────────
+// A request reserves in-flight memory before its value is decoded and
+// returns it when done (`reserve(64)?` bails out with `Busy` when full).
+// `Lease` is linear: if decoding throws, its `#[on_abort = release]` hands it back; a path
+// that drops it is a compile error (R-Linear, R-Edge), not a slow leak.
+effect Admit {
+    fn reserve(n: Int) -> Bool;
+    fn release(n: Int);
+}
+
+handler Quota(used: Atomic<Int>, cap: Int): shared for Admit with Panic {
+    fn reserve(n) {
+        loop {
+            let cur = self.used.load(Acquire);
+            if cur + n > self.cap { break false }
+            if self.used.compare_exchange_weak(cur, cur + n, AcqRel, Acquire).is_ok() { break true }
+        }
+    }
+    fn release(n) {
+        self.used.fetch_sub(n, AcqRel);
+    }
+}
+
+#[on_abort = release]
+struct Lease: linear {
+    n: Int,
+}
+
+fn reserve(n: Int) -> Result<Lease, Reject> with Admit {
+    if Admit.reserve(n) { Ok(Lease { n }) } else { Err(Busy) }
+}
+
+fn release(l: Lease) with Admit {
+    Admit.release(l.n);
+    event("lease returned");
+    discard l
+}
+
+impl Lease {
+    fn release(self) with Admit {
+        release(self)
+    }
+}
+
+// ── 4. Metrics: atomics with orderings, a mutex, a real-time hot path ──────
+// `bump` is `realtime`: no allocation, no blocking, nothing that suspends.
+fn bump(c: &Atomic<Int>) within realtime {
+    c.fetch_add(1, Relaxed);
+}
+
+effect Stats {
+    fn served();
+    fn hit(h: Bool);
+    fn stored(n: u32);
+    fn frames() -> Int;
+}
+
+handler Metrics(
+    frames: Atomic<Int>,
+    hits: Atomic<Int>,
+    misses: Atomic<Int>,
+    total: Mutex<u64>,
+): shared for Stats with Lock {
+    fn served() {
+        bump(&self.frames)
+    }
+    fn hit(h) {
+        if h { bump(&self.hits) } else { bump(&self.misses) }
+    }
+    fn stored(n) {
+        self.total.with_lock(|b| { *b +|= u64::from(n) })
+    }
+    fn frames() {
+        self.frames.load(Acquire)
+    }
+}
+
+// ── 5. I/O: a simulated device, a connection that always closes ───────────
+// A frame is four bytes: op, key, then the u16 value, low byte first. A client sends its
+// frames, then closes. The server's `recv` takes them from the device loan and `frame_at`
+// parses them: the bytes on the wire are the frames.
+
+// PUT 1 = 3, PUT 2 = 7, GET 1, QUIT.
+const FRAMES_1: [u8; 16] = [1, 1, 3, 0, 1, 2, 7, 0, 0, 1, 0, 0, 9, 0, 0, 0];
+// Op 7, PUT 3 = 60000, PUT 3 = 5, PUT 4 = 9, GET 2.
+const FRAMES_2: [u8; 20] = [7, 0, 0, 0, 1, 3, 96, 234, 1, 3, 5, 0, 1, 4, 9, 0, 0, 2, 0, 0];
+
+// Sends `req` on `fd` until the device has taken it all or a `send` fails.
+fn send_frames(fd: &Fd, req: &[u8]) with Exec, Panic {
+    let sent = 0;
+    while sent < req.len() {
+        match send(fd, &req[sent..]) {
+            Ok(k) if k > 0 => sent += k,
+            _ => break,
+        }
+    }
+}
+
+// The frame at byte `at`, if its four bytes were all received (`n` bytes so far).
+fn frame_at(b: &[u8], n: usize, at: usize) -> Option<Frame> with Panic {
+    let c = Cursor::new(&b[at..n]);
+    Some(Frame { op: c.get_u8()?, key: c.get_u8()?, val: c.get_u16_le()? })
+}
+
+handler ReplyErr for Throw<Reject> {
+    fn throw(e) {
+        event(match e {
+            BadOp(_) => "ERR bad op",
+            TooLarge => "ERR too large",
+            Busy => "ERR busy",
+        });
+        Failed(e)
+    }
+}
+
+// How an outcome goes on the wire is a capability too: `render` is generic
+// over the value and takes its encoding as `Encode<T>` (bounded polymorphism
+// is capability passing). It allocates in whatever region its caller picks;
+// `serve` picks a scratch arena per frame.
+effect Encode<T> {
+    fn status(v: T) -> u16;
+}
+
+handler StatusCodes: shared for Encode<Outcome> {
+    fn status(o) {
+        match o {
+            Found(_) => 200,
+            Missing => 404,
+            Done => 204,
+            Failed(r) => match r {
+                BadOp(_) => 400,
+                TooLarge => 413,
+                Busy => 503,
+            },
+        }
+    }
+}
+
+struct Reply {
+    code: u16,
+}
+
+fn render<T: copy, o>(v: T) -> Box<Reply> in o with Alloc in o, Encode<T> {
+    new Reply { code: status(v) }
+}
+
+impl Outcome {
+    fn found(&self) -> Bool {
+        match *self {
+            Found(_) => true,
+            _ => false,
+        }
+    }
+}
+
+// ── 6. Executor: two workers, a continuation table, the device ────────────
+// A device op is a completion op on a loan: its clause submits the op and parks
+// the continuation in the table; a worker reaps the completion and resumes it.
+// Only `Waker` keys cross between device, tasks and workers (R-ContCapture). A bare `Exec`
+// atom is `Exec portable migrates cross` (its declared `default`): what `serve` needs to run
+// under `Workers`, which is `shared strict cross`.
+effect Exec default portable migrates cross {
+    once fn listen(port: u16, backlog: Int) -> Result<Fd, Int>;
+    once fn connect(port: u16) -> Result<Fd, Int>;
+    once fn accept(l: &Fd) -> Result<Fd, Int>;
+    // recv/send are once: a connection's I/O is cancellable, and an abort out of one unwinds
+    // through the guard that closes its `Fd` through this executor (close is linear)
+    once fn recv(fd: &Fd, b: &mut [u8]) -> Result<usize, Int>;
+    once fn send(fd: &Fd, b: &[u8]) -> Result<usize, Int>;
+    linear fn close(fd: Fd) -> Result<Unit, Int>;
+    fn spawn(f: held fn());
+}
+
+handler Workers(s: Slots<Unit, once>): shared strict cross for Exec with Reactor, th: Threads {
+    fn listen(port, backlog) cont k {
+        let w = slot_new(self.s);
+        slot_submit(self.s, w, k, op_listen(0x7f000001, port, backlog));
+    }
+    fn connect(port) cont k {
+        let w = slot_new(self.s);
+        slot_submit(self.s, w, k, op_connect(0x7f000001, port));
+    }
+    fn accept(l) cont k {
+        let w = slot_new(self.s);
+        slot_submit(self.s, w, k, op_accept(l));
+    }
+    fn recv(fd, b) cont k {
+        let w = slot_new(self.s);
+        slot_submit(self.s, w, k, op_recv(fd, b));
+    }
+    fn send(fd, b) cont k {
+        let w = slot_new(self.s);
+        slot_submit(self.s, w, k, op_send(fd, b));
+    }
+    fn close(fd) cont k {
+        let w = slot_new(self.s);
+        slot_submit(self.s, w, k, op_close(fd));
+    }
+    fn spawn(f) {
+        slot_push_ready(self.s, task(f))
+    }
+    finally {
+        par[th] _i in 0..2 {
+            loop {
+                if slot_next(self.s) {
+                    let k = slot_take(self.s);
+                    resume k(());
+                    slot_done(self.s)
+                } else if slot_inflight(self.s) > 0 {
+                    slot_reap(self.s);
+                } else {
+                    break
+                }
+            }
+        }
+        while slot_inflight(self.s) > 0 {
+            slot_cancel_all(self.s);
+            slot_reap(self.s);
+        }
+        slot_drop(self.s)
+    }
+}
+
+// ── 7. One connection per worker ──────────────────────────────────────────
+// One connection's fault isolation: a panic while it is served (a bounds or overflow fault in its
+// batch) unwinds that connection only; serve's guard closes its `Fd`.
+handler ConnPanic: shared for Panic {
+    fn panic(m) {
+        event(m)
+    }
+}
+
+// `serve` owns its `Fd`. The connection loop is one guarded expression: an abort
+// escaping it closes the `Fd`, so the store's callbacks need no guard of their own.
+// The client pipelines its frames: `recv` reads into the unfilled tail of the 64-byte buffer
+// until the buffer is full or the client closes (a 0 count). `frame_at` parses the frames that
+// arrived and ignores a trailing partial frame. Then one `send` of the last reply's status.
+// QUIT and a failed op `break`, then `close` follows.
+pub fn serve(fd: Fd, apply: fn(Cmd, u32) -> Outcome within edges {A} portable) with
+    Exec,
+    Stats portable,
+    Admit portable,
+    Encode<Outcome> portable,
+    Alloc {alloc: tail} portable,
+    Panic {panic: raise} portable,
+{
+    loop {
+        let b = bytes_new(64);
+        let got = 0;
+        while got < 64 {
+            match recv(&fd, &mut b[got..]) {
+                Ok(k) if k > 0 => got += k,
+                _ => break,
+            }
+        }
+        let last = bytes_new(1);
+        let at = 0;
+        loop {
+            let Some(f) = frame_at(&b, got, at) else { break };
+            at += 4;
+            served();
+            let out = with ReplyErr {
+                match f.decode() {
+                    Quit => {
+                        event("QUIT");
+                        break
+                    },
+                    Get(k) => {
+                        let o = apply(Get(k), 0);
+                        hit(o.found());
+                        o
+                    },
+                    Del(k) => apply(Del(k), 0),
+                    Put(k, units) => {
+                        let lease = reserve(64)?;
+                        let n = scaled(units);
+                        let o = apply(Put(k, units), n);
+                        stored(n);
+                        lease.release();
+                        o
+                    },
+                }
+            };
+            let scratch = arena();
+            let r = with scratch { render(out) };
+            let code = r.code;
+            let _ = byte_put(&mut last, 0, code.wrap());
+        }
+        let _ = send(&fd, &last);
+        break
+    } on_abort {
+        close(fd);
+    };
+    event("close");
+    close(fd);
+}
+
+// The loopback ports the two workers listen on: at least 1024, since Linux lets only a
+// privileged process bind below `ip_unprivileged_port_start` (1024 by default), and below the
+// ephemeral range (32768 and up), so a native build binds them on the real device too.
+const PORT_1: u16 = 17381;
+const PORT_2: u16 = 17382;
+
+// One worker, one connection: the SO_REUSEPORT per-worker-accept pattern. Each worker
+// owns its listener and accepts its own client, so no accept queue is shared.
+pub fn serve_one(port: u16, apply: fn(Cmd, u32) -> Outcome within edges {A} portable) with
+    Exec,
+    Stats portable,
+    Admit portable,
+    Encode<Outcome> portable,
+    Alloc {alloc: tail} portable,
+{
+    let Ok(l) = listen(port, 1) else {
+        event("listen failed");
+        return
+    };
+    // This worker's client connects to its own listener, sends its frames and hangs up, so its
+    // server half waits in the accept queue with the bytes already received.
+    let rc = connect(port) on_abort {
+        close(l);
+    };
+    let Ok(cli) = rc else {
+        close(l);
+        return
+    };
+    with ConnPanic {
+        if port == PORT_1 { send_frames(&cli, &FRAMES_1) } else { send_frames(&cli, &FRAMES_2) }
+    } on_abort {
+        close(cli);
+        close(l);
+    };
+    close(cli);
+    let c = accept(&l) on_abort {
+        close(l);
+    };
+    match c {
+        Ok(fd) => with ConnPanic { serve(fd, apply) } on_abort {
+            close(l);
+        },
+        Err(_) => event("accept failed"),
+    }
+    close(l);
+}
+
+// The root supplies `main`'s capabilities; nothing else exists without one.
+fn main() -> Int with Panic, Alloc, Lock, Reactor, Threads {
+    let table = mutex(Table { entries: Buf::with_capacity(CAPACITY), clock: 0 });
+    // Every entry left, with its bytes, is freed with the table when `main` returns.
+    with Metrics(atomic(0), atomic(0), atomic(0), mutex(0)) {
+        with Quota(atomic(0), 1024) {
+            with StatusCodes {
+                // The store: every command runs `exec` under the table's lock.
+                let apply = |cmd, n| table.with_lock(|t| t.exec(cmd, n));
+                with Workers(slots()) {
+                    spawn(|| serve_one(PORT_1, apply));
+                    spawn(|| serve_one(PORT_2, apply))
+                }
+            }
+        }
+        frames()
+    }
+}
+
+// `weir run examples/kvd.weir` prints:
+//> outcome: value 9
+//> trace: PUT, lease returned, PUT, lease returned, GET hit, QUIT, ERR bad op, lease returned, ERR too large, PUT, lease returned, evict, PUT, lease returned, GET miss, close, close

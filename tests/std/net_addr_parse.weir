@@ -1,0 +1,87 @@
+// `std::net::Addr::parse` is Rust's `SocketAddrV4::from_str`: four decimal octets with no
+// leading zero, at most 255 each, `:`, and a decimal port up to 65535 whose leading zeros are
+// accepted; nothing else, no whitespace, nothing after. Each text below is Rust's verdict
+// (1.101's `"…".parse::<SocketAddrV4>()`), and `Display` writes an address so that it parses
+// back to itself, over generated addresses (a fixed-seed LCG) and the edges.
+use std::net::{Addr};
+use std::string::{String};
+use std::test::{assert, assert_eq};
+
+fn same(a: Addr, b: Addr) -> Bool {
+    a.ip == b.ip && a.port == b.port
+}
+
+fn parses(t: Str, want: Addr) -> Bool {
+    match Addr::parse(t.as_bytes()) {
+        Some(a) => same(a, want),
+        None => false,
+    }
+}
+
+fn refused(t: Str) -> Bool {
+    Addr::parse(t.as_bytes()).is_none()
+}
+
+fn round_trip(a: Addr) with Alloc, Panic {
+    let s: String = f"{a}";
+    let Some(b) = Addr::parse(s.as_bytes()) else { Panic.panic("a displayed address is refused") };
+    assert(same(a, b), "a displayed address parses to another");
+}
+
+fn main() -> Int with Alloc, Panic {
+    assert(parses("127.0.0.1:8080", Addr::loopback(8080)), "loopback");
+    assert(parses("0.0.0.0:1", Addr::any(1)), "any");
+    assert(parses("255.255.255.255:65535", Addr::v4(255, 255, 255, 255, 65535)), "the largest");
+    assert(parses("10.20.30.40:0", Addr::v4(10, 20, 30, 40, 0)), "port 0");
+    assert(parses("1.2.3.4:00080", Addr::v4(1, 2, 3, 4, 80)), "a port's leading zeros");
+    assert(parses("1.2.3.4:065535", Addr::v4(1, 2, 3, 4, 65535)), "a padded largest port");
+    let bad: [Str; 26] = [
+        "",
+        "127.0.0.1",
+        "127.0.0.1:",
+        ":80",
+        "127.0.0.01:80",
+        "127.0.0.00:80",
+        "00.0.0.0:80",
+        "256.0.0.1:80",
+        "1.2.3.4:65536",
+        "1.2.3.4:99999999999999999999",
+        "1.2.3:80",
+        "1.2.3.4.5:80",
+        "1.2.3.4:80 ",
+        " 1.2.3.4:80",
+        "1.2.3.4 :80",
+        "1.2.3.4: 80",
+        "+1.2.3.4:80",
+        "1.2.3.4:+80",
+        "1.2.3.4:-1",
+        "1..3.4:80",
+        "1.2.3.4::80",
+        "1.2.3.4:80:80",
+        "1.2.3.4:8a",
+        "1.2.3.0004:80",
+        "[::1]:80",
+        "localhost:80",
+    ];
+    for t in &bad {
+        assert(refused(*t), *t);
+    }
+    let s: String = f"{Addr::v4(192, 168, 0, 10, 443)}";
+    assert_eq(s.as_bytes(), b"192.168.0.10:443");
+    let z: String = f"{Addr::any(0)}";
+    assert_eq(z.as_bytes(), b"0.0.0.0:0");
+    round_trip(Addr::v4(255, 255, 255, 255, 65535));
+    let x: u64 = 7;
+    let n = 0;
+    for _i in 0..300 {
+        x = x *% 6364136223846793005 +% 1442695040888963407;
+        let ip = (x >> 32).wrap::<u32>() >> (x & 31).wrap::<u32>();
+        let port = (x >> 8).wrap::<u16>() >> (x >> 5 & 15).wrap::<u16>();
+        round_trip(Addr { ip: ip, port: port });
+        n += 1
+    }
+    n
+}
+
+//> outcome: value 300
+//> trace:

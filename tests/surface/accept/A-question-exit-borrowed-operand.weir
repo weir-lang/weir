@@ -1,0 +1,49 @@
+// surface-only A-question-exit-borrowed-operand ✅ `w.put(b, w.size(fail)?)`: the receiver's borrow `&w` is an operand before the `?`, whose error exit abandons `w` (decision 6161), so the operands up to the `?` are bound first and `&w` is taken after it (surface.md §9.7, decision 6195); before, the exit consumed `w` while the in-flight borrow held it (R-Escape at the closing brace). The failing run abandons `w` at the `?`, the other puts and finishes it
+//~ OUTCOME value 1
+//~ TRACE size, put, finish, size, abandon
+#[on_abort = abandon]
+struct W: linear {
+    n: Int,
+}
+
+impl W {
+    fn size(&self, fail: Bool) -> Result<Int, Str> {
+        event("size");
+        if fail { Err("size failed") } else { Ok(self.n) }
+    }
+
+    fn put(&self, b: Int, at: Int) -> Result<Unit, Str> {
+        event("put");
+        if b > at { Err("short") } else { Ok(()) }
+    }
+}
+
+fn finish(w: W) -> Result<Unit, Str> {
+    event("finish");
+    let W { n } = w;
+    Ok(())
+}
+
+fn abandon(w: W) {
+    event("abandon");
+    discard w
+}
+
+fn append(b: Int, fail: Bool) -> Result<Unit, Str> {
+    let w = W { n: 4 };
+    w.put(b, w.size(fail)?)?;
+    finish(w)
+}
+
+fn main() -> Int {
+    let a = match append(1, false) {
+        Ok(_) => 0,
+        Err(_) => 1,
+    };
+    let b = match append(1, true) {
+        Ok(_) => 0,
+        Err(_) => 1,
+    };
+    a +% b
+}
+//~ WARNING S-UnusedVar @23

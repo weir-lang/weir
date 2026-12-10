@@ -1,0 +1,63 @@
+// `std::sim::net_world` on a deadlocked network (systems.md §16.4's `A-sim-net-deadlock-panics`):
+// the server task reads a connection its client never writes, and the client, the body, reads
+// the server's answer, so once both wait every task waits on the network with nothing due and
+// nothing enabled. The world cancels the ops in flight and runs the cancelled tasks' cleanup
+// (each `on_abort` block records the cancel, each `Socket`'s glue closes its connection, the
+// listener's guard closes the listener), then `net_world` panics, which the root's `Panic` makes
+// a halt.
+use std::net::{Addr, Net, Socket, listen, accept, connect, recv, close};
+use std::sim::{net_world, Network, Draws};
+
+const PORT: u16 = 18421;
+
+// Accepts one connection on `l`, which it owns, and waits for a byte that never comes.
+fn server(l: Fd) with Net portable {
+    {
+        match accept(&l) {
+            Ok(c) => {
+                let s = Socket { fd: c };
+                let b = [0u8; 1];
+                {
+                    match recv(&s.fd, &mut b) {
+                        Ok(_) => event("read"),
+                        Err(_) => event("recv failed"),
+                    }
+                } on_abort { event("server cancelled") }
+            },
+            Err(_) => event("accept failed"),
+        }
+    } on_abort {
+        close(l);
+    };
+    close(l);
+}
+
+fn main() -> Int with Alloc, Loopback, Panic {
+    net_world(0, Draws::Seed(1), Network { fail: 0, short: 0, latency: 0, cut: 0 }, || {
+        match listen(Addr::loopback(PORT), 8) {
+            Ok(l) => {
+                spawn(move(l on_abort {
+                    close(l);
+                }) || -> Unit { server(l) });
+                match connect(Addr::loopback(PORT)) {
+                    Ok(c) => {
+                        let s = Socket { fd: c };
+                        event("connected");
+                        let b = [0u8; 1];
+                        {
+                            match recv(&s.fd, &mut b) {
+                                Ok(_) => 1,
+                                Err(_) => 4,
+                            }
+                        } on_abort { event("client cancelled") }
+                    },
+                    Err(_) => 2,
+                }
+            },
+            Err(_) => 3,
+        }
+    })
+}
+
+//> outcome: halt "std::sim::net_world: deadlock: every task left waits on the network or on a key no task can wake" at 36:5
+//> trace: connected, client cancelled, server cancelled, fatal:std::sim::net_world: deadlock: every task left waits on the network or on a key no task can wake

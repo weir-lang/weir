@@ -1,0 +1,46 @@
+// `std::sync`'s timed waits under `std::net`'s two executors, natively too: `Evented` parks the
+// waiting task on the reactor's timer, and `Blocking`, whose tasks otherwise each hold a thread,
+// parks it in its table, and a thread with no task ready reaps the timer. In each, a value sent
+// after a 1 ms sleep reaches a `recv_timeout` of a second, a channel with nothing sent times out
+// after 1 ms, and `notified_timeout` answers `true` once notified and `false` once its time ran
+// out.
+use std::net::{Blocking, Evented, Net};
+use std::sync::{Channel, Notify, RecvTimeoutError};
+use std::time::{Clock, Duration};
+
+// The waits, each an event when it answers as it should.
+fn waits(c: &Channel<Int>, empty: &Channel<Int>, n: &Notify) with Net, Lock, Alloc {
+    if c.recv_timeout(Duration::from_secs(1)) == Ok(5) { event("received in time") };
+    if empty.recv_timeout(Duration::from_millis(1)) == Err(RecvTimeoutError::Timeout) {
+        event("timed out")
+    };
+    if n.notified_timeout(Duration::from_secs(1)) { event("notified") };
+    if !n.notified_timeout(Duration::from_millis(1)) { event("not notified") };
+}
+
+// The sender: a value after 1 ms, then a notification.
+fn later(c: &Channel<Int>, n: &Notify) with Net, Lock, Alloc {
+    Clock.sleep(1000000);
+    let _ = c.send(5);
+    n.notify_one()
+}
+
+fn main() -> Int with Alloc, Lock, Reactor, Sys, Threads {
+    let c: Channel<Int> = Channel::new(1);
+    let empty: Channel<Int> = Channel::new(1);
+    let n = Notify::new();
+    with Evented(slots(), 2, atomic(false)) {
+        spawn(|| later(&c, &n));
+        spawn(|| waits(&c, &empty, &n))
+    };
+    event("evented done");
+    with Blocking(slots(), atomic(false)) {
+        spawn(|| later(&c, &n));
+        spawn(|| waits(&c, &empty, &n))
+    };
+    event("blocking done");
+    0
+}
+
+//> outcome: value 0
+//> trace: received in time, timed out, notified, not notified, evented done, received in time, timed out, notified, not notified, blocking done

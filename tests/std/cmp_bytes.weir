@@ -1,0 +1,120 @@
+// `std::cmp`'s word-at-a-time `Eq` and `Ord` for `Str` and `&[u8]`: equal, unequal in the first
+// word, a later word or only the tail, a proper prefix, empty, lengths 7, 8, 9, 16 and 17, and
+// bytes from 0x80 up, which an unsigned compare puts after 0x7F (a `Str` literal is ASCII).
+// Each case checks both orders and both `eq`s; the outcome counts the cases that hold.
+use std::cmp::{Eq, Ord, Order, Less, Equal, Greater};
+
+fn rank(o: Order) -> Int {
+    match o {
+        Less => 1,
+        Equal => 2,
+        Greater => 3,
+    }
+}
+
+// 1 when `fwd` is `want`, `back` its mirror and both `eq`s say whether it is `Equal`.
+fn holds(want: Order, fwd: Order, back: Order, e1: Bool, e2: Bool) -> Int {
+    let w = rank(want);
+    let mirrored = rank(back) +% w == 4;
+    let eq = if w == 2 { e1 && e2 } else { !e1 && !e2 };
+    if rank(fwd) == w && mirrored && eq { 1 } else { 0 }
+}
+
+fn str_case(a: Str, b: Str, want: Order) -> Int {
+    holds(want, a.cmp(&b), b.cmp(&a), a.eq(&b), b.eq(&a))
+}
+
+// A method call looks its trait up at the receiver's type with every `&` taken off, so the
+// impls for `&[u8]` are reached through a bound, as a collection's keys reach them.
+fn case<T: Eq + Ord>(a: &T, b: &T, want: Order) -> Int {
+    holds(want, a.cmp(b), b.cmp(a), a.eq(b), b.eq(a))
+}
+
+fn bytes_case(a: &[u8], b: &[u8], want: Order) -> Int {
+    case(&a, &b, want)
+}
+
+// ASCII only: the eight-byte strings unequal at their first byte and equal at their last
+// (`a9999999`) order differently as little-endian words.
+fn strs() -> Int {
+    let n = 0;
+    n +%= str_case("", "", Equal);
+    n +%= str_case("", "a", Less);
+    n +%= str_case("abcdefg", "abcdefg", Equal);
+    n +%= str_case("abcdefg", "abcdefh", Less);
+    n +%= str_case("abcdefgh", "abcdefgh", Equal);
+    n +%= str_case("a9999999", "b0000000", Less);
+    n +%= str_case("abcdefgh", "abcdefgh0", Less);
+    n +%= str_case("abcdefgh1", "abcdefgh0", Greater);
+    n +%= str_case("abcdefghijklmnop", "abcdefghijklmnop", Equal);
+    n +%= str_case("abcdefgh19999999", "abcdefgh20000000", Less);
+    n +%= str_case("abcdefghijklmnop", "abcdefghijklmnopq", Less);
+    n +%= str_case("abcdefghijklmnopq", "abcdefghijklmnopr", Less);
+    n +%= str_case("abcdefghijklmnopq", "abcdefghijklmnopq", Equal);
+    n +%= str_case("abcdefghijklmnopq", "abcdefghijklmnp", Less);
+    n +%= str_case("abc", "abcdefghijklmnopq", Less);
+    n +%= str_case("b", "abcdefghijklmnopq", Greater);
+    n
+}
+
+fn bytes() -> Int with Panic {
+    let a = [0u8; 17];
+    let b = [0u8; 17];
+    a.put_str(0, "abcdefghijklmnopq");
+    b.put_str(0, "abcdefghijklmnopq");
+    let n = 0;
+    // Equal views of each length, and a proper prefix of each.
+    n +%= bytes_case(&a[0..0], &b[0..0], Equal);
+    n +%= bytes_case(&a[0..7], &b[0..7], Equal);
+    n +%= bytes_case(&a[0..8], &b[0..8], Equal);
+    n +%= bytes_case(&a[0..9], &b[0..9], Equal);
+    n +%= bytes_case(&a[0..16], &b[0..16], Equal);
+    n +%= bytes_case(&a[0..17], &b[0..17], Equal);
+    n +%= bytes_case(&a[0..0], &b[0..1], Less);
+    n +%= bytes_case(&a[0..8], &b[0..9], Less);
+    n +%= bytes_case(&a[0..16], &b[0..17], Less);
+    // 0x80 after 0x7F in the first word, unequal at its first byte and equal at its last.
+    a.set(0, 127);
+    b.set(0, 128);
+    a.set(7, 2);
+    b.set(7, 1);
+    n +%= bytes_case(&a[0..8], &b[0..8], Less);
+    n +%= bytes_case(&a[0..17], &b[0..17], Less);
+    n +%= bytes_case(&a[0..17], &b[0..9], Less);
+    // In the second word only.
+    a.set(0, 200);
+    b.set(0, 200);
+    a.set(7, 104);
+    b.set(7, 104);
+    a.set(8, 1);
+    b.set(8, 255);
+    a.set(15, 9);
+    b.set(15, 8);
+    n +%= bytes_case(&a[0..16], &b[0..16], Less);
+    n +%= bytes_case(&a[0..17], &b[0..16], Less);
+    // In the tail only: past the last word of a 9- and a 17-byte view.
+    a.set(8, 128);
+    b.set(8, 127);
+    a.set(15, 112);
+    b.set(15, 112);
+    n +%= bytes_case(&a[0..9], &b[0..9], Greater);
+    a.set(8, 105);
+    b.set(8, 105);
+    a.set(16, 129);
+    b.set(16, 128);
+    n +%= bytes_case(&a[0..17], &b[0..17], Greater);
+    n +%= bytes_case(&a[0..16], &b[0..16], Equal);
+    // A 7-byte view is all tail.
+    a.set(6, 255);
+    n +%= bytes_case(&a[0..7], &b[0..7], Greater);
+    destroy a;
+    destroy b;
+    n
+}
+
+fn main() -> Int with Panic {
+    strs() *% 100 +% bytes()
+}
+
+//> outcome: value 1618
+//> trace:

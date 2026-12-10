@@ -1,0 +1,27 @@
+// surface-only A-simd-recast-forms ✅ a byte codec's reinterpretations: `v.bitcast::<Simd<u16, 16>>()` reads 32 bytes as 16 little-endian words, a `bitcast` whose type comes from the expected type, a round trip through `f32` lanes, and `idx.lookup16(data)` with a table of the indices' own 32 lanes, each half permuted by its own indices (decisions 7480, 7481)
+//~ OUTCOME value 5300
+// Byte `k` is `k`. Lane 0 of the words is bytes 0 and 1, `0x0100` (256); the `u32` lane 1 is bytes 4 to 7, `0x07060504` (117835012, less 117830000: 5012); the bytes survive `f32` lanes (1); the reversed halves put byte 15 at lane 0 and byte 16 at lane 31 (index 16 read as 0 of the upper half): 256 + 5012 + 1 + 15 + 16 = 5300.
+fn words(v: Simd<u8, 32>) -> Simd<u16, 16> {
+    v.bitcast::<Simd<u16, 16>>()
+}
+
+fn pack(v: Simd<u8, 32>, idx: Simd<u8, 32>) -> Simd<u8, 32> {
+    idx.lookup16(v)
+}
+
+fn main() -> Int with Panic {
+    let v = Simd::<u8, 32>::splat(0);
+    let k = 0;
+    while k < 32 {
+        v = v.with_lane(k, k.wrap::<u8>());
+        k += 1;
+    }
+    let w = words(v);
+    let d: Simd<u32, 8> = v.bitcast();
+    let f = v.bitcast::<Simd<f32, 8>>();
+    let back = f.bitcast::<Simd<u8, 32>>();
+    let same = if back.simd_eq(v).all() { 1 } else { 0 };
+    let rev = Simd::<u8, 32>::from_array([15u8, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17, 16]);
+    let p = pack(v, rev);
+    w.lane(0).wrap::<Int>() + (d.lane(1).wrap::<Int>() - 117830000) + same + p.lane(0).wrap::<Int>() + p.lane(31).wrap::<Int>()
+}

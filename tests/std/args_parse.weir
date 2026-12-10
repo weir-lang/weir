@@ -1,0 +1,207 @@
+// `std::args`' pull parser over arguments a test supplies: short options alone, in a cluster
+// and with a value attached (`-j4`, `-j=4`) or following (`-j 4`), long options with `=` and
+// with a following value, an option given twice, a value that looks like an option, `--`, `-`,
+// the empty argument, bytes that are not UTF-8, optional values, typed values, and each error's
+// exact text, the parser going on after one. Each case prints its arguments, then what it read.
+use std::args::{Long, Parser, Short, Value};
+use std::buf::{Buf};
+use std::string::{println};
+
+// The arguments `xs`, owned, as a process would hand them over.
+fn argv(xs: &[&[u8]]) -> Buf<Buf<u8>> with Alloc {
+    let out: Buf<Buf<u8>> = Buf::new();
+    for x in xs {
+        let a: Buf<u8> = Buf::new();
+        a.extend_from_bytes(*x);
+        out.push(a);
+    }
+    out
+}
+
+// Prints `xs`, then each option, value and error the parser reads from them, for a program with
+// `-j, --jobs N`, `-o, --out FILE`, `-n, --name TEXT`, `-c, --color[=WHEN]` and `-v, --verbose`,
+// which takes values too.
+fn show(xs: &[&[u8]]) with Alloc, Stdout {
+    println(&f"{xs:?}");
+    let p = Parser::new(argv(xs));
+    loop {
+        let a = match p.next() {
+            Ok(Some(a)) => a,
+            Ok(None) => break,
+            Err(e) => {
+                println(&f"error: {e}");
+                continue
+            },
+        };
+        if a.is('j', "jobs") {
+            match p.value_usize() {
+                Ok(n) => println(&f"jobs {n}"),
+                Err(e) => println(&f"error: {e}"),
+            }
+        } else if a.is('o', "out") {
+            match p.value() {
+                Ok(v) => {
+                    let b = v.as_bytes();
+                    println(&f"out {b:?}")
+                },
+                Err(e) => println(&f"error: {e}"),
+            }
+        } else if a.is('n', "name") {
+            match p.value_string() {
+                Ok(s) => println(&f"name {s}"),
+                Err(e) => println(&f"error: {e}"),
+            }
+        } else if a.is('c', "color") {
+            match p.optional_value() {
+                Some(v) => {
+                    let b = v.as_bytes();
+                    println(&f"color {b:?}")
+                },
+                None => println(&f"color"),
+            }
+        } else if a.is('v', "verbose") {
+            println(&f"verbose")
+        } else {
+            match &a {
+                Value(v) => {
+                    let b = v.as_bytes();
+                    println(&f"value {b:?}")
+                },
+                _ => println(&f"error: {a.unexpected()}"),
+            }
+        }
+    }
+}
+
+// A program that takes no values: each one is `unexpected argument`.
+fn strict(xs: &[&[u8]]) with Alloc, Stdout {
+    let p = Parser::new(argv(xs));
+    while let Ok(Some(a)) = p.next() {
+        match &a {
+            Short('q') => println(&f"quiet"),
+            Long(n) if n.is("quiet") => println(&f"quiet"),
+            _ => println(&f"error: {a.unexpected()}"),
+        }
+    }
+}
+
+fn main() with Alloc, Stdout {
+    let clusters: [&[u8]; 9] = [
+        b"-vj4",
+        b"-j",
+        b"5",
+        b"-j=6",
+        b"--jobs=7",
+        b"--jobs",
+        b"8",
+        b"-vc",
+        b"-cno",
+    ];
+    show(&clusters);
+    let ends: [&[u8]; 8] = [b"-o", b"-x", b"--out", b"--", b"--", b"-", b"", b"--jobs"];
+    show(&ends);
+    let attached: [&[u8]; 5] = [
+        b"--verbose=yes",
+        b"-v=no",
+        b"--color",
+        b"--color=always",
+        b"--out=",
+    ];
+    show(&attached);
+    let missing: [&[u8]; 1] = [b"--jobs"];
+    show(&missing);
+    let missing_short: [&[u8]; 2] = [b"-v", b"-j"];
+    show(&missing_short);
+    let invalid: [&[u8]; 6] = [
+        b"--jobs",
+        b"x",
+        b"-j",
+        b"",
+        b"-j99999999999999999999999",
+        b"--jobs=-1",
+    ];
+    show(&invalid);
+    let unknown: [&[u8]; 3] = [b"--frob=1", b"-xv", b"-\xc3\xa9"];
+    show(&unknown);
+    let bytes: [&[u8]; 5] = [
+        b"\xff",
+        b"--out=\xfe",
+        b"-\xffv",
+        b"--name=h\xc3\xa9",
+        b"--name=\xfd",
+    ];
+    show(&bytes);
+    let long: [&[u8]; 2] = [
+        b"--jobs",
+        b"0123456789012345678901234567890123456789012345678901234567890123456789",
+    ];
+    show(&long);
+    let cut: [&[u8]; 2] = [
+        b"--jobs",
+        b"012345678901234567890123456789012345678901234567890123456789012\xc3\xa9",
+    ];
+    show(&cut);
+    let none: [&[u8]; 0] = [b""; 0];
+    show(&none);
+    let values: [&[u8]; 4] = [b"-q", b"file", b"--quiet", b"--loud"];
+    strict(&values);
+}
+
+//> [b"-vj4", b"-j", b"5", b"-j=6", b"--jobs=7", b"--jobs", b"8", b"-vc", b"-cno"]
+//> verbose
+//> jobs 4
+//> jobs 5
+//> jobs 6
+//> jobs 7
+//> jobs 8
+//> verbose
+//> color
+//> color b"no"
+//> [b"-o", b"-x", b"--out", b"--", b"--", b"-", b"", b"--jobs"]
+//> out b"-x"
+//> out b"--"
+//> value b"-"
+//> value b""
+//> value b"--jobs"
+//> [b"--verbose=yes", b"-v=no", b"--color", b"--color=always", b"--out="]
+//> verbose
+//> error: unexpected value "yes" for --verbose
+//> verbose
+//> error: unexpected value "no" for -v
+//> color
+//> color b"always"
+//> out b""
+//> [b"--jobs"]
+//> error: missing value for --jobs
+//> [b"-v", b"-j"]
+//> verbose
+//> error: missing value for -j
+//> [b"--jobs", b"x", b"-j", b"", b"-j99999999999999999999999", b"--jobs=-1"]
+//> error: invalid value "x" for --jobs: invalid digit found in string
+//> error: invalid value "" for -j: cannot parse integer from empty string
+//> error: invalid value "99999999999999999999999" for -j: number out of range for its type
+//> error: invalid value "-1" for --jobs: invalid digit found in string
+//> [b"--frob=1", b"-xv", b"-\xc3\xa9"]
+//> error: unexpected option --frob
+//> error: unexpected value "1" for --frob
+//> error: unexpected option -x
+//> verbose
+//> error: unexpected option -é
+//> [b"\xff", b"--out=\xfe", b"-\xffv", b"--name=h\xc3\xa9", b"--name=\xfd"]
+//> value b"\xff"
+//> out b"\xfe"
+//> error: unexpected option -�
+//> verbose
+//> name hé
+//> error: invalid value "�" for --name: invalid UTF-8
+//> [b"--jobs", b"0123456789012345678901234567890123456789012345678901234567890123456789"]
+//> error: invalid value "0123456789012345678901234567890123456789012345678901234567890123…" for --jobs: number out of range for its type
+//> [b"--jobs", b"012345678901234567890123456789012345678901234567890123456789012\xc3\xa9"]
+//> error: invalid value "012345678901234567890123456789012345678901234567890123456789012…" for --jobs: number out of range for its type
+//> []
+//> quiet
+//> error: unexpected argument "file"
+//> quiet
+//> error: unexpected option --loud
+//> outcome: value ()
+//> trace:

@@ -1,0 +1,189 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Weir: a systems language of effects and handlers</title>
+<meta name="description" content="Weir is a systems language where a function's signature bounds every effect its code may perform, and the caller decides how each one gets done. No garbage collector, no async keyword, native code in C's range.">
+<meta property="og:title" content="Weir: every effect in the signature, every policy in the caller">
+<meta property="og:description" content="A systems language where a function's signature bounds every effect its code may perform, and the caller decides how each one gets done.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://weir-lang.org/">
+<link rel="icon" href="logo.svg" type="image/svg+xml">
+<link rel="stylesheet" href="fonts.css">
+<link rel="stylesheet" href="theme.css">
+<link rel="stylesheet" href="landing.css">
+<script>
+// The playground lived at this address: its share and lesson links open there, on arrival and
+// when one is pasted over this page's address.
+const moved = () => {
+  if (/^#(s|code|files|lesson)=/.test(location.hash)) location.replace("play/" + location.hash);
+};
+moved();
+addEventListener("hashchange", moved);
+</script>
+</head>
+<body>
+<header class="top">
+  <div class="wrap">
+    <a class="brand" href="./"><img src="logo.svg" alt="" width="29" height="22">Weir</a>
+    <nav aria-label="Site">
+      <a href="play/">Playground</a>
+      <a href="play/#lesson=0">Tutorial</a>
+      <a href="std/">Standard library</a>
+      <a href="https://github.com/weir-lang/weir">GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<main>
+<section class="hero wrap">
+  <p class="eyebrow">Weir 0.1 <span aria-hidden="true">/</span> a systems language</p>
+  <h1>Every effect in the signature.<br><em>Every policy in the caller.</em></h1>
+  <p class="lede">A function's type lists everything its code may do: allocate, block, suspend, spawn a thread, reach the network or the disk, read the clock, throw, panic. The code that calls it installs the handler that decides how. No garbage collector, no <code>async</code> keyword, and no scheduler or allocator the program did not install.</p>
+  <p class="actions">
+    <a class="button primary" href="play/">Open the playground <span aria-hidden="true">→</span></a>
+    <a class="button" href="play/#lesson=0">Read the tutorial</a>
+    <a class="button" href="std/">Standard library</a>
+  </p>
+  <figure class="anatomy">
+    <pre><code><!--signature effects port--></code></pre>
+    <dl>
+      <div><dt>Log</dt><dd>May log. What logging means is whatever handler the caller installed.</dd></div>
+      <div><dt>Throw&lt;ConfigError&gt;</dt><dd>May fail, with this error. What a failure becomes is the caller's choice too.</dd></div>
+      <div class="not"><dt>nothing else</dt><dd>Cannot allocate, block, open a socket or read the clock. Cannot panic, so it cannot even overflow.</dd></div>
+    </dl>
+  </figure>
+</section>
+
+<section class="feature wrap" id="effects">
+  <div class="text">
+    <p class="n">01</p>
+    <h2>The signature is the contract</h2>
+    <p><code>with Log, Throw&lt;ConfigError&gt;</code> is the function's <em>row</em>: everything <code>port</code> may do, and the checker holds it to that. A trap is the <code>Panic</code> effect, so in code without <code>Panic</code> in its row every <code>+</code> and every index is one the checker proved in range, or the code does not compile.</p>
+    <p><code>with H { … }</code> installs a handler for a block. Each operation binds lexically to the innermost handler of its effect: nothing is searched at run time, and a handler like <code>Trace</code> compiles to a direct call.</p>
+    <aside class="vs"><b>Why it matters</b> A signature usually says what a function takes and returns, not whether it allocates, blocks or opens a socket, so a dependency's next release can start doing any of them unnoticed. Here it cannot without changing its row, which every caller sees.</aside>
+  </div>
+  <!--sample effects-->
+</section>
+
+<section class="feature wrap" id="runtimes">
+  <div class="text">
+    <p class="n">02</p>
+    <h2>One function colour</h2>
+    <p>Suspension is an effect, so there is no <code>async</code> and no <code>.await</code>, and a library is written once. <code>ask</code> says <code>with Net</code>. <code>main</code> runs it on threads that block in each call, then on io_uring, where the same source is compiled to a state machine whose frame size is known before LLVM runs.</p>
+    <p>An HTTP server written this way is level with a hand-written C server on liburing, and 1.0 to 1.3 times a hand-written tokio one.</p>
+    <aside class="vs"><b>For comparison</b> With <code>async</code> and <code>await</code>, a library picks blocking or asynchronous, and often a runtime with it, for everyone who calls it. Here the caller picks, one <code>with</code> at a time.</aside>
+  </div>
+  <!--sample runtimes-->
+</section>
+
+<section class="feature wrap" id="linear">
+  <div class="text">
+    <p class="n">03</p>
+    <h2>Cleanup the compiler will not let you forget</h2>
+    <p>A <code>linear</code> type has no destructor to fall back on: every value is consumed by name, on every path. Control leaves a block three ways (a throw, a panic that unwinds, a task cancelled while it waits) and the checker follows all three.</p>
+    <p>Both functions here are rejected, each error naming its rule. The fix for the first is <code>charge(amount) on_abort { rollback(tx) }</code>, or once for every abort, <code>#[on_abort = rollback]</code> on <code>Tx</code>. Cancellation safety is a checked property, and cleanup itself cannot be cancelled, which is what lets a destructor suspend.</p>
+    <aside class="vs"><b>And destructors?</b> Most types still have one, run on every path that does not halt the process. <code>linear</code> is for cleanup a destructor cannot express: it takes an argument, answers a result, or has two endings to choose between.</aside>
+  </div>
+  <!--sample linear-->
+</section>
+
+<section class="feature wrap" id="alloc">
+  <div class="text">
+    <p class="n">04</p>
+    <h2>Allocation is an effect</h2>
+    <p><code>build</code> asks for <code>Alloc</code> and says nothing about where memory comes from. <code>main</code> runs it on the heap, in an arena freed in one go, and under <code>Quota</code>, a handler that refuses the third allocation: that <code>with</code> answers <code>None</code>. One <code>build</code> serves all three, as one <code>push</code> in std does: what a failed allocation becomes is the handler's choice, so there is no <code>try_reserve</code> twin and no allocator parameter on every collection.</p>
+    <p>Code can also be held off the heap. A function that runs <code>within realtime</code> holds itself, everything it calls and every handler it is handed to no heap, no lock and no blocking call. It may still allocate: <code>FixedBuffer</code> bumps through a buffer and touches no heap, so the first call checks, and handing the same function the heap is rejected at the call. The checker proves it; nobody has to remember it.</p>
+    <aside class="vs"><b>For comparison</b> Zig passes its allocator by hand, as an ordinary parameter. Here it is a handler chosen lexically, and the checker knows which code can reach it: <code>realtime</code> proves that none of it is the heap.</aside>
+  </div>
+  <div class="stack">
+    <!--sample alloc-->
+    <!--sample realtime-->
+  </div>
+</section>
+
+<section class="feature wrap" id="explore">
+  <div class="text">
+    <p class="n">05</p>
+    <h2>Search every schedule</h2>
+    <p>Code that reaches threads, the clock, the network and the disk only through its row can be handed simulated ones. <code>weir explore</code> then runs every history with at most a given number of rare events (here one), fewest first, and stops at the one that breaks the invariant: here a preemption between a load and a store, named at its line. <code>weir run --coins p0</code> replays it exactly.</p>
+    <p>The same search drives a simulated network (lost replies, short sends) and a simulated disk (crashes, torn writes). Tutorial lessons <a href="play/#lesson=25">25</a> and <a href="play/#lesson=26">26</a> find a deposit applied twice and a record lost to a crash that way. Where there are too many histories to run them all, <code>--sample</code> and <code>--grow</code> steer the search: within minutes they find five of the seven bugs seeded in <a href="https://github.com/weir-lang/weir/tree/HEAD/examples/raft">a Raft-replicated store</a> of six thousand lines.</p>
+    <aside class="vs"><b>Prior art</b> This is FoundationDB's and TigerBeetle's deterministic simulation. Here it asks no discipline of the code under test and needs no simulation build: the code never had ambient I/O, so only the handler differs.</aside>
+  </div>
+  <!--sample race-->
+</section>
+
+<section class="feature wrap" id="durable">
+  <div class="text">
+    <p class="n">06</p>
+    <h2>Functions that survive a crash</h2>
+    <p><code>checkout</code> reaches <code>Shop</code> and nothing else, so all it sees between two operations is a <code>Shop</code> answer: given the same answers, it takes the same path. That makes crash recovery a library. <code>std::durable::Durable</code> is one handler, generic over the effect it handles, that journals every answer.</p>
+    <p>Below, the first boot loses power as the order ships. The second replays the journal and only ships: nothing is reserved or charged twice. Tutorial <a href="play/#lesson=27">lesson 27</a> builds it up, then crashes the disk at every point to find the one operation that can still run twice.</p>
+    <aside class="vs"><b>Prior art</b> Durable-execution engines (Temporal, Restate, DBOS) ask their users to keep workflow code deterministic. Here the row is the proof.</aside>
+  </div>
+  <!--sample durable-->
+</section>
+
+<section class="more wrap" id="more">
+  <p class="n">07</p>
+  <h2>The rest of the language</h2>
+  <p class="sub">Weir reads like Rust and keeps its core: ownership and borrowing, <code>Result</code> and <code>?</code>, traits with coherence, no implicit conversions. Some defaults are its own; <a href="https://github.com/weir-lang/weir/blob/HEAD/docs/coming-from-rust.md">Coming from Rust</a> lists them, one short program per point.</p>
+  <ul>
+    <li><h3>Borrows without lifetime names</h3><p>A struct that holds a borrow takes no lifetime parameter. The checker follows each borrow to the place it came from; <code>&amp;{x} T</code> is all the annotation there is.</p></li>
+    <li><h3>Conversions that say what they mean</h3><p><code>T::from</code> exists only where every value fits, <code>try_from</code> answers an <code>Option</code>, and <code>wrap</code> or <code>sat</code> say when truncating or clamping is what you mean.</p></li>
+    <li><h3>Overflow traps in every build</h3><p><code>+</code> traps in release too; <code>+%</code> wraps and <code>+|</code> saturates. A build profile never changes what an operation means.</p></li>
+    <li><h3>Facts in signatures</h3><p><code>fn upto(…) -&gt; usize ensures result &lt;= 31</code> is proved at every return and assumed by every caller, so <code>kids[upto(…)]</code> needs no guard and no <code>Panic</code>.</p></li>
+    <li><h3>Thread-safety without marker traits</h3><p>Whether a value may cross threads is computed where a task may start on another one. A value that must not move is a kind, built and destroyed in place.</p></li>
+    <li><h3>No ambient authority</h3><p>There is no global file system, clock, random source or environment. Each is a capability <code>main</code> receives and hands down, and <code>weir build --confine</code> has the Linux kernel refuse the rest, as defence in depth.</p></li>
+    <li><h3>Dependencies with effect ceilings</h3><p><code>dep geo path ../geometry with { Panic }</code>: if its next commit allocates or reaches the network, your build fails and names the function.</p></li>
+    <li><h3>No build-time code with authority</h3><p>No macros, no build scripts, no registry: a <code>const</code> is computed with no capability beyond memory and <code>Panic</code>. A dependency is a directory or one git commit, which <code>weir.lock</code> pins by a hash of its files.</p></li>
+    <li><h3>Formatting is an effect</h3><p><code>f"{n:&gt;8} items"</code> makes a <code>String</code>. <code>&amp;f"…"</code> writes into whatever sink handles it, so <code>println(&amp;f"{n} items")</code> allocates nothing and needs no <code>Alloc</code>.</p></li>
+    <li><h3>CPU features are capabilities</h3><p><code>with HasAvx2 { … }</code> runs code compiled for AVX2, and a function that needs the feature cannot be called without it. One binary carries the fast path and the fallback.</p></li>
+    <li><h3>A standard library written in Weir</h3><p><!-- n:std-modules -->62<!-- /n --> modules: collections, text, time, JSON, sockets, files, a simulated network and disk. <a href="std/">Its reference</a> searches by effect: <code>with Alloc</code> lists what may allocate.</p></li>
+    <li><h3>Every rejection names its rule</h3><p><code>weir explain R-Edge</code> prints the rule and a program it rejects. Diagnostics carry spans, causes and fixes as JSON, for people and for models.</p></li>
+  </ul>
+</section>
+
+<section class="numbers wrap" id="numbers">
+  <p class="n">08</p>
+  <h2>Measured, not promised</h2>
+  <dl>
+    <div><dt>1.34 M</dt><dd>requests a second from an HTTP server on io_uring, eight cores, 64 connections. Hand-written C on liburing: 1.33 M. Tokio: 1.16 M.</dd></div>
+    <div><dt>0.9×</dt><dd>the cycles of Rust's iterator chain for the same <code>map</code>, <code>filter</code>, <code>sum</code> (0.88× to 0.90× over four pinned runs): every adapter and closure inlined, nothing allocated.</dd></div>
+    <div><dt>0.6 s</dt><dd><code>weir build -O</code> of that HTTP server, into a 204 KB binary. <code>weir check</code> takes 0.13 s.</dd></div>
+    <div><dt><!-- n:corpus -->6,779<!-- /n --></dt><dd>programs the checker must accept or reject for a named rule, beside a Lean 4 model in which part of it is proved sound.</dd></div>
+  </dl>
+  <p class="fine">One host, small hand-written comparators: read the timings as "in the same range as", not as a ranking. The <a href="https://github.com/weir-lang/weir#numbers">README</a> has the method and the unfavourable rows.</p>
+</section>
+
+<section class="status wrap" id="status">
+  <div>
+    <p class="n">09</p>
+    <h2>Where it stands</h2>
+  </div>
+  <div class="text">
+    <p>Weir is a research language at its first public release. Part of the checker is proved sound in Lean 4; the rest, which is most of the language, is tested: a corpus whose reject cases name the exact rule and line, an interpreter whose run-time monitors check the checker, generators, fuzzers and mutation testing of every merge.</p>
+    <p>Native binaries are Linux only, and every 0.x release may change the language. It was written in seven weeks by one person directing coding agents, which is why it leans so hard on mechanical evidence. Nothing here asks you to trust that someone read every line. It asks you to run the checks, and to try to break them.</p>
+    <p class="actions">
+      <a class="button primary" href="play/">Open the playground <span aria-hidden="true">→</span></a>
+      <a class="button" href="https://github.com/weir-lang/weir">Source on GitHub</a>
+    </p>
+  </div>
+</section>
+</main>
+
+<footer class="bottom">
+  <div class="wrap">
+    <p class="why"><img src="logo.svg" alt="" width="29" height="22"><span>A weir is a low dam that controls how a river flows. Handlers do the same for effects.</span></p>
+    <nav aria-label="Footer">
+      <a href="play/">Playground</a>
+      <a href="play/#lesson=0">Tutorial</a>
+      <a href="std/">Standard library</a>
+      <a href="https://github.com/weir-lang/weir">GitHub</a>
+      <span>MIT or Apache-2.0</span>
+    </nav>
+  </div>
+</footer>
+</body>
+</html>

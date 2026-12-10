@@ -1,0 +1,773 @@
+//! Declared interfaces (R-Interface, decision 634): a `pub fn`'s committed `.iface`
+//! entry read back as the summary every caller sees instead of its body's, and the order in
+//! which a body's inferred interface must stay below its declaration. The reader is the
+//! printer's inverse (`iface.rs`): `parse(render(s))` renders as `render(s)` for every summary.
+
+use std::sync::Arc;
+
+use super::ifacetext::{self, Order};
+use super::sigtext::abort_cause;
+use super::*;
+
+/// A function interface read back from its lines: the summary callers see, the ambient atoms
+/// it may perform, `diverge` among them (the divergence call graph reads those lines itself,
+/// `ifacetext::entry_ambient`), and its `bound` lines, which the signature fixes.
+#[derive(Clone, Debug)]
+pub(in crate::check) struct Declared {
+    pub(in crate::check) summary: InstSummary,
+    pub(in crate::check) ambient: BTreeSet<String>,
+    bounds: Vec<String>,
+}
+
+/// What a line of interface text failed on: its index among the entry's lines and why.
+pub(in crate::check) type Unread = (usize, String);
+
+/// The lines and the parameters a function's interface names, for reading it back.
+struct Names<'a> {
+    caps: &'a [CapParam],
+    params: &'a [Param],
+}
+
+impl Names<'_> {
+    fn cap(&self, s: &str) -> Result<usize, String> {
+        position(s, self.caps.iter().map(|c| c.name.as_str()))
+            .ok_or_else(|| format!("`{s}` is no capability parameter"))
+    }
+    fn param(&self, s: &str) -> Result<usize, String> {
+        position(s, self.params.iter().map(|p| p.name.as_str()))
+            .ok_or_else(|| format!("`{s}` is no parameter"))
+    }
+    fn caps(&self, s: &str) -> Result<BTreeSet<usize>, String> {
+        split_list(s).into_iter().map(|c| self.cap(c)).collect()
+    }
+    fn params(&self, s: &str) -> Result<BTreeSet<usize>, String> {
+        split_list(s).into_iter().map(|c| self.param(c)).collect()
+    }
+}
+
+/// The index of the name that prints as `s` (`iface::nth`: `self` for a method's receiver,
+/// `#i` past the end).
+fn position<'a>(s: &str, names: impl Iterator<Item = &'a str>) -> Option<usize> {
+    let names: Vec<&str> = names.collect();
+    if let Some(i) = s.strip_prefix('#').and_then(|i| i.parse::<usize>().ok()) {
+        return (i >= names.len()).then_some(i);
+    }
+    names.iter().position(|n| match *n {
+        crate::syntax::SELF_PARAM => s == "self",
+        n => n == s,
+    })
+}
+
+/// `a, b, c` at its commas: no element of a list an interface line prints (names, regions,
+/// effect atoms, field paths, `c.op wider than k`) holds a comma or a bracket; a row, whose
+/// wildcard does, is read by `atoms::parse_row`.
+fn split_list(s: &str) -> Vec<&str> {
+    match s.trim() {
+        "" => Vec::new(),
+        s => s.split(',').map(str::trim).collect(),
+    }
+}
+
+/// `{a, b}` without its braces.
+fn braced(s: &str) -> Result<&str, String> {
+    (s.strip_prefix('{').and_then(|s| s.strip_suffix('}')))
+        .ok_or_else(|| format!("`{s}` is no `{{…}}` list"))
+}
+
+fn kind(s: &str) -> Result<Kind, String> {
+    Kind::from_name(s).ok_or_else(|| format!("`{s}` is no clause kind"))
+}
+
+fn edges(s: &str) -> Result<Edges, String> {
+    let mut e = Edges::default();
+    for x in split_list(braced(s)?) {
+        match x {
+            "A" => e.a = true,
+            "S" => e.s = true,
+            _ => return Err(format!("`{x}` is no edge")),
+        }
+    }
+    Ok(e)
+}
+
+/// `c.op` as its capability and op.
+fn cap_op<'s>(n: &Names, s: &'s str) -> Result<(usize, &'s str), String> {
+    let (c, op) = s
+        .split_once('.')
+        .ok_or_else(|| format!("`{s}` names no op"))?;
+    Ok((n.cap(c)?, op))
+}
+
+/// One cause of a fact as `sigtext::render_fact` prints it.
+fn cause(n: &Names, p: &str) -> Result<Cause, String> {
+    if let Some(c) = p.strip_suffix(" resumes elsewhere") {
+        return Ok(Cause::Moves(n.cap(c)?, Via::Resume));
+    }
+    if let Some(x) = p.strip_suffix(" holds its arguments across a migration") {
+        let (i, op) = cap_op(n, x)?;
+        return Ok(Cause::Moves(i, Via::HoldsArgs(op.into())));
+    }
+    if let Some(x) = p.strip_suffix(" pins its callback argument") {
+        let (i, op) = cap_op(n, x)?;
+        return Ok(Cause::Moves(i, Via::PinsArgs(op.into())));
+    }
+    if let Some(x) = p.strip_suffix(" moves its callback argument's abort") {
+        let (i, op) = cap_op(n, x)?;
+        return Ok(Cause::Moves(i, Via::AbortsArgs(op.into())));
+    }
+    if let Some((c, r)) = p.split_once(" row wider than ") {
+        let atoms = parse_row(r).ok_or_else(|| format!("`{r}` is no row"))?;
+        return Ok(Cause::Cap(n.cap(c)?, Narrowing::Row(atoms)));
+    }
+    if let Some((x, k)) = p.split_once(" wider than ") {
+        let (i, op) = cap_op(n, x)?;
+        return Ok(Cause::Cap(i, Narrowing::Kind(op.into(), kind(k)?)));
+    }
+    if let Some((c, a)) = p.split_once(" not ") {
+        if let Some(x) = a.strip_prefix("inside(").and_then(|x| x.strip_suffix(')')) {
+            return Ok(Cause::Cap(n.cap(c)?, Narrowing::Inside(Inside::of(x))));
+        }
+        let attr = (BoundAttr::ALL.into_iter())
+            .find(|x| x.keyword() == a)
+            .ok_or_else(|| format!("`{a}` is no bound attribute"))?;
+        return Ok(Cause::Cap(n.cap(c)?, Narrowing::Attr(attr)));
+    }
+    Err(format!("`{p}` is no fact"))
+}
+
+/// A fact as `sigtext::render_fact` prints it: `no`, `always`, or causes joined by ` | `.
+fn fact(n: &Names, s: &str) -> Result<Fact, String> {
+    match s {
+        "no" => Ok(Fact::new()),
+        "always" => Ok(fixed()),
+        _ => s.split(" | ").map(|p| cause(n, p)).collect(),
+    }
+}
+
+fn footprint(n: &Names, s: &str) -> Result<Footprint, String> {
+    use super::Step;
+    if s == "everything" {
+        return Ok(Footprint::All);
+    }
+    // A path of fields, `.[..]` after them when it is the element storage they hold, `.[i]`
+    // when it is the slot of it at parameter `i`.
+    let path = |p: &str| -> Result<Vec<Step>, String> {
+        let (fields, elems) = match p.strip_suffix(']').and_then(|q| q.rsplit_once('[')) {
+            Some((f, "..")) => (f, Some(Step::Elems)),
+            Some((f, i)) => (f, Some(Step::Slot(n.param(i)?, i.into()))),
+            None => (p, None),
+        };
+        let fields = fields.split('.').filter(|f| !f.is_empty()).map(Step::field);
+        Ok(fields.chain(elems).collect())
+    };
+    let paths = split_list(braced(s)?).into_iter();
+    Ok(Footprint::Paths(paths.map(path).collect::<Result<_, _>>()?))
+}
+
+impl<'p> Checker<'p> {
+    /// Function `n`'s declared summary (R-Interface): its committed `pub fn` entry read back,
+    /// once per check. An entry that does not read back is reported by its package
+    /// (R-Interface), and its callers read the body's summary meanwhile.
+    pub(in crate::check) fn declared_summary(&self, n: &'p str) -> Option<Arc<InstSummary>> {
+        if let Some(s) = self.declared.borrow().get(n) {
+            return s.clone();
+        }
+        let entry = self.idx.program().interfaces.entries.get(n);
+        let read = entry.and_then(|e| {
+            let f = self.idx.fn_decl(n)?;
+            let lines: Vec<&str> = e.lines.iter().map(String::as_str).collect();
+            Some(Arc::new(self.read_interface(f, &lines).ok()?.summary))
+        });
+        self.declared.borrow_mut().insert(n, read.clone());
+        read
+    }
+
+    /// Function `f`'s interface lines (`weir interface`'s, without the header) read back over
+    /// its signature: the summary they state. The `bound` lines are kept as written: the
+    /// signature decides them (`below` compares them), and a caller reads the declared bounds.
+    pub(in crate::check) fn read_interface(
+        &self,
+        f: &FnDecl,
+        lines: &[&str],
+    ) -> Result<Declared, Unread> {
+        let n = Names {
+            caps: &f.caps,
+            params: &f.params,
+        };
+        // Every component starts at its bottom, the declared bounds at the signature's; each
+        // callback parameter's is its `callback` line's, which it must have (below).
+        let top = optimistic(&self.idx, &f.params, self.declared_bounds(Callee::of_fn(f)));
+        let mut callbacks = vec![false; f.params.len()];
+        let mut d = Declared {
+            summary: top.clone(),
+            ambient: BTreeSet::new(),
+            bounds: Vec::new(),
+        };
+        let fns = |i: usize| matches!(f.params.get(i).map(|p| &p.ty), Some(Ty::Fn(_)));
+        for (at, l) in lines.iter().enumerate() {
+            self.read_line(&n, &mut d, &top, l, &mut callbacks)
+                .map_err(|e| (at, e))?;
+        }
+        if let Some(i) = (0..f.params.len()).find(|&i| fns(i) != callbacks[i]) {
+            let p = &f.params[i].name;
+            let why = match fns(i) {
+                true => format!("callback parameter `{p}` has no `callback` line"),
+                false => format!("`{p}` is no callback parameter"),
+            };
+            return Err((lines.len(), why));
+        }
+        Ok(d)
+    }
+
+    fn read_line(
+        &self,
+        n: &Names,
+        d: &mut Declared,
+        top: &InstSummary,
+        l: &str,
+        callbacks: &mut [bool],
+    ) -> Result<(), String> {
+        let s = &mut d.summary;
+        if l.starts_with("bound ") {
+            d.bounds.push(l.to_string());
+        } else if let Some(atoms) = ifacetext::ambient_line(l) {
+            d.ambient.extend(atoms);
+        } else if let Some(r) = l.strip_prefix("migrates: ") {
+            s.migrates = fact(n, r)?;
+        } else if let Some(r) = l.strip_prefix("scheduling point: ") {
+            s.sched = fact(n, r)?;
+        } else if let Some(r) = l.strip_prefix("aborts: ") {
+            for x in split_list(r) {
+                let (c, f) = match x.split_once(" wider than ") {
+                    Some((x, k)) => (x, Some(kind(k)?)),
+                    None => (x, None),
+                };
+                let (i, op) = cap_op(n, c)?;
+                let cause = match (op, f) {
+                    ("*", None) => Cause::Fixed,
+                    (op, k) => {
+                        let k = k
+                            .or_else(|| abort_cause(top.bounds.get(i), op))
+                            .ok_or_else(|| format!("`{c}` cannot abort"))?;
+                        Cause::Cap(i, Narrowing::Kind(op.into(), k))
+                    }
+                };
+                s.aborts.entry(i).or_default().insert(cause);
+            }
+        } else if let Some(r) = l.strip_prefix("holds the loan of ") {
+            let (c, f) = (r.split_once(" at a scheduling point: "))
+                .ok_or_else(|| format!("`{l}` is no interface line"))?;
+            s.holds_loans.insert(n.cap(c)?, fact(n, f)?);
+        } else if let Some(r) = l.strip_prefix("holds the token of ") {
+            let (c, f) = (r.split_once(" across its migration: "))
+                .ok_or_else(|| format!("`{l}` is no interface line"))?;
+            s.holds_tokens.insert(n.cap(c)?, fact(n, f)?);
+        } else if let Some(r) = l.strip_prefix("holds the free of a frame chunk of ") {
+            let (c, f) = (r.split_once(" across its move: "))
+                .ok_or_else(|| format!("`{l}` is no interface line"))?;
+            s.holds_frames.insert(n.cap(c)?, fact(n, f)?);
+        } else if let Some(r) = l.strip_prefix("carries an abort through ") {
+            let (c, f) = (r.split_once(" across a move: "))
+                .ok_or_else(|| format!("`{l}` is no interface line"))?;
+            s.holds_aborts.insert(n.cap(c)?, fact(n, f)?);
+        } else if let Some(r) = l.strip_prefix("holds ") {
+            let (p, f) = (r.split_once(" across a migration: "))
+                .ok_or_else(|| format!("`{l}` is no interface line"))?;
+            s.holds_params.insert(n.param(p)?, fact(n, f)?);
+        } else if let Some(r) = l.strip_prefix(ENTERS_BACKINGS) {
+            s.enters_backings = n.params(r)?;
+        } else if let Some(r) = l.strip_prefix("writes through ") {
+            let (p, f) =
+                (r.split_once(": ")).ok_or_else(|| format!("`{l}` is no interface line"))?;
+            let i = n.param(p)?;
+            let f = match f.strip_suffix(" and its shape") {
+                Some(f) => {
+                    s.moves.insert(i);
+                    f
+                }
+                None => f,
+            };
+            s.writes.insert(i, footprint(n, f)?);
+        } else if let Some(r) = l.strip_prefix(DESTROYS_VALUES) {
+            s.destroys = split_list(r).into_iter().map(str::to_string).collect();
+        } else if let Some(r) = l.strip_prefix("stores ") {
+            let (t, rs) = (r.split_once(" in regions "))
+                .ok_or_else(|| format!("`{l}` is no interface line"))?;
+            let rs = split_list(rs).into_iter().map(str::to_string).collect();
+            s.stores.insert(t.to_string(), rs);
+        } else if let Some(r) = l.strip_prefix("callback ") {
+            let (p, rest) = r.split_once(": envelope ").ok_or("no envelope")?;
+            let i = n.param(p)?;
+            let mut parts = rest.split("; ");
+            let mut cb = CallbackSummary {
+                env: edges(
+                    (parts.next().unwrap_or_default().strip_prefix("edges "))
+                        .ok_or("no envelope `edges {…}`")?,
+                )?,
+                reenters: BTreeSet::new(),
+                pinned: Vec::new(),
+                holds: BTreeSet::new(),
+                locked: false,
+                aborts_held: Fact::new(),
+                tasks: BTreeSet::new(),
+                task_local: false,
+            };
+            for part in parts {
+                if let Some(cs) = part.strip_prefix("handed to ") {
+                    cb.reenters = n.caps(cs)?;
+                } else if let Some(f) = part.strip_prefix("pinned: ") {
+                    let why = "what its committed interface says it holds".to_string();
+                    let at = n.params.get(i).map_or_default(|p| p.span);
+                    cb.pinned = vec![(at, why, fact(n, f)?)];
+                } else if let Some(ps) = part.strip_prefix("holds ") {
+                    cb.holds = n.params(ps)?;
+                } else if part == ifacetext::LOCKED {
+                    cb.locked = true;
+                } else if let Some(f) = part.strip_prefix(ifacetext::ABORTS_HELD) {
+                    cb.aborts_held = fact(n, f)?;
+                } else if let Some(cs) = part.strip_prefix(ifacetext::TASKS) {
+                    cb.tasks = n.caps(cs)?;
+                } else if part == ifacetext::TASK_LOCAL {
+                    cb.task_local = true;
+                } else {
+                    return Err(format!("`{part}` is no callback fact"));
+                }
+            }
+            if callbacks.get(i).copied() != Some(false) {
+                return Err(format!("a second `callback` line for `{p}`"));
+            }
+            callbacks[i] = true;
+            s.callbacks[i] = Some(cb);
+        } else if let Some(r) = l.strip_prefix("result borrows the state of ") {
+            s.borrows_caps = n.caps(r)?;
+        } else if let Some(r) = l.strip_prefix("result holds the instance of ") {
+            s.holds_caps = n.caps(r)?;
+        } else if let Some(r) = l.strip_prefix("hands a closure entering ") {
+            let (x, u) = r.split_once(" to ").ok_or("no receiving capability")?;
+            s.cap_reenters.insert((n.cap(x)?, n.cap(u)?));
+        } else if let Some(r) = l.strip_prefix("cleanup on an abort suspends on ") {
+            s.cleanup_on = n.caps(r)?;
+        } else if let Some(r) = l.strip_prefix("reads regions ") {
+            s.gets = split_list(r).into_iter().map(str::to_string).collect();
+        } else if let Some(r) = l.strip_prefix("writes regions ") {
+            s.puts = (split_list(r).into_iter())
+                .map(
+                    |x| match (x.strip_prefix("type "), x.strip_prefix("allocator ")) {
+                        (Some(t), _) => Storage::Param(t.into()),
+                        (_, Some(a)) => Storage::Allocator(a.into()),
+                        _ => Storage::Region(x.into()),
+                    },
+                )
+                .collect();
+        } else if let Some(r) = l.strip_prefix("loan of ") {
+            let excl = |c: &str| match c.strip_suffix(" (exclusive)") {
+                Some(c) => (c.to_string(), true),
+                None => (c.to_string(), false),
+            };
+            if let Some((a, b)) = r.split_once(" where ") {
+                let b = b
+                    .strip_suffix(" is entered")
+                    .ok_or("no entered capability")?;
+                let (a, x) = excl(a);
+                s.loans.caps.insert((n.cap(&a)?, n.cap(b)?, x));
+            } else if let Some((a, site)) = r.split_once(" across ") {
+                let (a, x) = excl(a);
+                let site = match site.strip_prefix("the backing of ") {
+                    Some(x) => LoanSite::Backing(n.params[n.param(x)?].name.clone()),
+                    None => {
+                        let g = site.strip_prefix("calls of ").ok_or("no loan site")?;
+                        LoanSite::Callback(n.params[n.param(g)?].name.clone())
+                    }
+                };
+                s.loans.calls.insert((n.cap(&a)?, site, x));
+            } else {
+                return Err(format!("`{l}` is no interface line"));
+            }
+        } else {
+            return Err(format!("`{l}` is no interface line"));
+        }
+        Ok(())
+    }
+}
+
+/// `a ⊑ b` (R-Interface): `b` is what callers may assume of a function whose body has `a`,
+/// component by component, each in the order in which joining two paths' summaries moves it
+/// (a fact holds where more causes do, `always` above every one; a set or footprint grows; a
+/// callback's envelope shrinks; `may diverge` is above its absence, ambient atoms grow);
+/// the bounds, which the signature fixes, are equal.
+pub(in crate::check) fn below(a: &Declared, b: &Declared) -> bool {
+    let InstSummary {
+        callbacks,
+        migrates,
+        aborts,
+        holds_params,
+        enters_backings,
+        borrows_caps,
+        holds_caps,
+        cap_reenters,
+        cleanup_on,
+        gets,
+        puts,
+        sched,
+        holds_loans,
+        holds_tokens,
+        holds_frames,
+        holds_aborts,
+        loans: Loans {
+            caps: loan_caps,
+            calls: loan_calls,
+        },
+        // The signature fixes them: `a.bounds` (the lines) compare them.
+        bounds: _,
+        why: _,
+        handler: _,
+        writes,
+        moves,
+        destroys,
+        stores,
+        // A function's is empty (`InstSummary::destroy_pools`).
+        destroy_pools: _,
+    } = &a.summary;
+    let y = &b.summary;
+    let fact = |f: &Fact, g: &Fact| g.contains(&Cause::Fixed) || f.is_subset(g);
+    let facts = |f: &BTreeMap<usize, Fact>, g: &BTreeMap<usize, Fact>| {
+        (f.iter()).all(|(k, f)| g.get(k).is_some_and(|g| fact(f, g)))
+    };
+    let pins = |c: &CallbackSummary| -> Fact {
+        (c.pinned.iter())
+            .flat_map(|(_, _, f)| f.iter().cloned())
+            .collect()
+    };
+    let callback = |c: &CallbackSummary, d: &CallbackSummary| {
+        let CallbackSummary {
+            env,
+            reenters,
+            pinned: _,
+            holds,
+            locked,
+            aborts_held,
+            tasks,
+            task_local,
+        } = c;
+        d.env.subset(*env)
+            && reenters.is_subset(&d.reenters)
+            && fact(&pins(c), &pins(d))
+            && holds.is_subset(&d.holds)
+            && (!locked || d.locked)
+            && fact(aborts_held, &d.aborts_held)
+            && tasks.is_subset(&d.tasks)
+            && (!task_local || d.task_local)
+    };
+    let callbacks = (callbacks.iter().zip(&y.callbacks)).all(|(c, d)| match (c, d) {
+        (Some(c), Some(d)) => callback(c, d),
+        (None, None) => true,
+        _ => false,
+    });
+    let foot = |f: &Footprint, g: &Footprint| match (f, g) {
+        (_, Footprint::All) => true,
+        (Footprint::All, _) => false,
+        (Footprint::Paths(ps), Footprint::Paths(qs)) => {
+            // A path covers those it prefixes; the whole element storage, each slot of it.
+            let covers = |p: &[Step], q: &[Step]| match (p.split_last(), q.split_last()) {
+                (Some((Step::Slot(..), pre)), Some((Step::Elems, qre))) => pre == qre,
+                _ => p.starts_with(q),
+            };
+            (ps.iter()).all(|p| qs.iter().any(|q| covers(p, q)))
+        }
+    };
+    let writes = (writes.iter()).all(|(k, f)| y.writes.get(k).is_some_and(|g| foot(f, g)));
+    let loan_caps = (loan_caps.iter()).all(|&(p, q, e)| {
+        y.loans.caps.contains(&(p, q, e)) || y.loans.caps.contains(&(p, q, true))
+    });
+    let loan_calls = (loan_calls.iter()).all(|(p, g, e)| {
+        y.loans.calls.contains(&(*p, g.clone(), *e))
+            || y.loans.calls.contains(&(*p, g.clone(), true))
+    });
+    let stores = (stores.iter()).all(|(t, rs)| y.stores.get(t).is_some_and(|ss| rs.is_subset(ss)));
+    a.bounds == b.bounds
+        && a.ambient.is_subset(&b.ambient)
+        && fact(migrates, &y.migrates)
+        && fact(sched, &y.sched)
+        && facts(aborts, &y.aborts)
+        && facts(holds_params, &y.holds_params)
+        && enters_backings.is_subset(&y.enters_backings)
+        && facts(holds_loans, &y.holds_loans)
+        && facts(holds_tokens, &y.holds_tokens)
+        && facts(holds_frames, &y.holds_frames)
+        && facts(holds_aborts, &y.holds_aborts)
+        && callbacks
+        && borrows_caps.is_subset(&y.borrows_caps)
+        && holds_caps.is_subset(&y.holds_caps)
+        && cap_reenters.is_subset(&y.cap_reenters)
+        && cleanup_on.is_subset(&y.cleanup_on)
+        && gets.is_subset(&y.gets)
+        && puts.is_subset(&y.puts)
+        && writes
+        && moves.is_subset(&y.moves)
+        && loan_caps
+        && loan_calls
+        && destroys.is_subset(&y.destroys)
+        && stores
+}
+
+impl Checker<'_> {
+    /// The interface header function `name` prints (`weir interface`), if it has one.
+    fn fn_header_of(&self, name: &str) -> Option<String> {
+        (self.idx.fn_decl(name)).map(|f| sigtext::fn_header(f, &self.idx))
+    }
+
+    /// Function `name`'s interface `lines` read back over its signature (`read_interface`).
+    fn read_interface_of(&self, name: &str, lines: &[&str]) -> Result<Declared, Unread> {
+        let f = (self.idx.fn_decl(name)).ok_or((0, format!("no function `{name}`")))?;
+        self.read_interface(f, lines)
+    }
+}
+
+/// Reads committed interface text against a program (R-Interface): `weir interface --check`
+/// and the packages' check compare a function's interface with its committed entry in the
+/// order `below` defines.
+pub struct InterfaceReader<'p> {
+    c: Checker<'p>,
+}
+
+impl<'p> InterfaceReader<'p> {
+    pub fn new(prog: &'p Program) -> Self {
+        InterfaceReader {
+            c: Checker::new(Index::new(prog), None, None),
+        }
+    }
+
+    /// The interface header function `name` prints (`weir interface`), if it has one.
+    pub fn header(&self, name: &str) -> Option<String> {
+        self.c.fn_header_of(name)
+    }
+
+    /// Whether committed `lines` of function `name` read back over its signature: the line
+    /// that does not, by index, and why.
+    pub fn read(&self, name: &str, lines: &[&str]) -> Result<(), (usize, String)> {
+        self.c.read_interface_of(name, lines).map(|_| ())
+    }
+
+    /// How function `name`'s interface `lines` compare with its `committed` lines: `Err` names
+    /// a committed line that does not read back (`read`).
+    pub fn order(
+        &self,
+        name: &str,
+        lines: &[&str],
+        committed: &[&str],
+    ) -> Result<Order, (usize, String)> {
+        let b = self.c.read_interface_of(name, committed)?;
+        let a = (self.c.read_interface_of(name, lines))
+            .unwrap_or_else(|(i, e)| panic!("an interface weir printed reads back: line {i}: {e}"));
+        Ok(match (below(&a, &b), below(&b, &a)) {
+            (true, true) => Order::Same,
+            (true, false) => Order::Narrower,
+            (false, _) => Order::Wider,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A committed line that does not read back over the function's signature is an error
+    /// naming it, and so is a function the program does not declare (`InterfaceReader::read`).
+    #[test]
+    fn a_line_that_does_not_read_back_is_an_error() {
+        let src = "pub fn f() -> Int { 1 }\nfn main() -> Int { f() }";
+        let prog = crate::Analysis::new("t.w", src)
+            .into_program()
+            .expect("parses");
+        let r = InterfaceReader::new(&prog);
+        assert!(r.read("f", &["no such line"]).is_err());
+        assert!(r.read("g", &[]).is_err());
+    }
+
+    /// The shortcut a header takes is sound for std (decision 2442): every consumer reads a std
+    /// `pub fn`'s committed `.iface` entry instead of its body (surface.md §11), so for each one the
+    /// declaration the reader makes of the entry must be what checking the body publishes, value
+    /// for value, as an interface states it (`stated`): the summary (`InstSummary`'s equality,
+    /// every component but the constraints' provenance), the ambient atoms and the bound lines. A
+    /// summary component the printer or the reader leaves out reads back at its bottom and fails
+    /// here for any std function that has it. Over the std modules whose index in `FILES`' modules
+    /// is `slice` modulo `STD_SLICES`, so the slices' tests share the work.
+    fn std_entries_read_back(slice: usize) {
+        let lib = crate::surface::LoadOptions {
+            headers: false,
+            library: true,
+            std: crate::surface::StdLoad::Reached,
+            partial: crate::surface::Partial::Dropped,
+        };
+        let modules = (crate::stdlib::FILES.iter()).filter(|(p, _)| p.ends_with(".weir"));
+        let (mut read, mut committed) = (0, 0);
+        for (path, src) in modules.skip(slice).step_by(STD_SLICES) {
+            let iface = path.replace(".weir", ".iface");
+            committed += (crate::stdlib::FILES.iter())
+                .find(|(p, _)| *p == iface)
+                .map_or(0, |(_, text)| ifacetext::entries(text).len());
+            let path = format!("{}/{path}", crate::stdlib::ROOT);
+            let an = crate::Analysis::load(&path, src, &crate::surface::NoFiles, lib);
+            let (Ok(prog), Ok(report)) = (an.program(), an.report()) else {
+                panic!("{path} does not elaborate");
+            };
+            assert!(report.diags.is_empty(), "{path} is rejected");
+            let c = Checker::new(Index::new(prog), None, None);
+            for (name, entry) in &prog.interfaces.entries {
+                let f = c.idx.fn_decl(name).expect("an entry's function");
+                if f.span.file != FileId::ENTRY {
+                    continue;
+                }
+                let lines: Vec<&str> = entry.lines.iter().map(String::as_str).collect();
+                let got = (c.read_interface(f, &lines)).unwrap_or_else(|(i, e)| {
+                    panic!("`{name}`'s entry line {i} does not read: {e}")
+                });
+                let unit = UnitName::Fn(name.clone());
+                let body = (report.summaries.iter())
+                    .find_map(|(u, s)| (*u == unit).then_some(&s.0.summary))
+                    .unwrap_or_else(|| panic!("`{name}`'s body was not checked"));
+                assert_eq!(stated(&got.summary), stated(body), "`{name}`'s summary");
+                assert_eq!(
+                    got.ambient,
+                    *c.idx.body_reach(Unit::Fn(name)).ambient,
+                    "`{name}`'s ambient atoms"
+                );
+                let item = (report.interfaces(prog).iter())
+                    .find(|i| i.item == ifacetext::InterfaceItem::Fn(name.clone()))
+                    .expect("a checked function's interface");
+                let bounds: Vec<&str> = (item.lines.iter())
+                    .filter(|l| l.part == ifacetext::Part::Bound)
+                    .map(|l| l.text.as_str())
+                    .collect();
+                assert_eq!(got.bounds, bounds, "`{name}`'s bounds");
+                read += 1;
+            }
+        }
+        assert_eq!(read, committed, "every committed std entry is read");
+    }
+
+    /// How many tests `std_entries_read_back` is split over.
+    const STD_SLICES: usize = 4;
+
+    #[test]
+    fn std_entries_read_back_as_their_bodies_publish_0() {
+        std_entries_read_back(0);
+    }
+
+    #[test]
+    fn std_entries_read_back_as_their_bodies_publish_1() {
+        std_entries_read_back(1);
+    }
+
+    #[test]
+    fn std_entries_read_back_as_their_bodies_publish_2() {
+        std_entries_read_back(2);
+    }
+
+    #[test]
+    fn std_entries_read_back_as_their_bodies_publish_3() {
+        std_entries_read_back(3);
+    }
+
+    /// Summary `s` as an interface states it (decision 2442), by the two normalisations the
+    /// printer makes on purpose: a fact with a cause no bound narrows (`Fixed`) holds always and is
+    /// that cause alone, as an `aborts` fact naming no op is (`c.*`); and a callback's pins are one
+    /// fact, their provenance (where and why each arose) the body's own diagnostics'. Every other
+    /// component is kept as it is, so one the reader does not fill differs.
+    fn stated(s: &InstSummary) -> InstSummary {
+        let always = |f: &Fact| match f.contains(&Cause::Fixed) {
+            true => fixed(),
+            false => f.clone(),
+        };
+        let each = |m: &BTreeMap<usize, Fact>| -> BTreeMap<usize, Fact> {
+            m.iter().map(|(k, f)| (*k, always(f))).collect()
+        };
+        let InstSummary {
+            callbacks,
+            migrates,
+            aborts,
+            holds_params,
+            enters_backings,
+            borrows_caps,
+            holds_caps,
+            cap_reenters,
+            cleanup_on,
+            gets,
+            puts,
+            sched,
+            holds_loans,
+            holds_tokens,
+            holds_frames,
+            holds_aborts,
+            loans,
+            bounds,
+            why,
+            handler,
+            writes,
+            moves,
+            destroys,
+            stores,
+            destroy_pools,
+        } = s.clone();
+        let callback = |cb: CallbackSummary| {
+            let CallbackSummary {
+                env,
+                reenters,
+                pinned,
+                holds,
+                locked,
+                aborts_held,
+                tasks,
+                task_local,
+            } = cb;
+            let joined: Fact = (pinned.iter())
+                .flat_map(|(_, _, f)| f.iter().cloned())
+                .collect();
+            CallbackSummary {
+                env,
+                reenters,
+                pinned: match joined.is_empty() {
+                    true => Vec::new(),
+                    false => vec![(Span::default(), String::new(), always(&joined))],
+                },
+                holds,
+                locked,
+                aborts_held: always(&aborts_held),
+                tasks,
+                task_local,
+            }
+        };
+        InstSummary {
+            callbacks: callbacks.into_iter().map(|c| c.map(callback)).collect(),
+            migrates: always(&migrates),
+            aborts: (aborts.into_iter())
+                .map(|(i, f)| match s.abort_ops(i) {
+                    Some(_) => (i, f),
+                    None => (i, fixed()),
+                })
+                .collect(),
+            holds_params: each(&holds_params),
+            enters_backings,
+            borrows_caps,
+            holds_caps,
+            cap_reenters,
+            cleanup_on,
+            gets,
+            puts,
+            sched: always(&sched),
+            holds_loans: each(&holds_loans),
+            holds_tokens: each(&holds_tokens),
+            holds_frames: each(&holds_frames),
+            holds_aborts: each(&holds_aborts),
+            loans,
+            bounds,
+            why,
+            handler,
+            writes,
+            moves,
+            destroys,
+            stores,
+            destroy_pools,
+        }
+    }
+}

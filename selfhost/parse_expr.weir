@@ -1,0 +1,775 @@
+// Blocks, statements, expressions and match patterns: a port of the `Parser` methods of
+// src/syntax/parse.rs from `block` to `closure_rest` (lines 1823–2693).
+use std::buf::{Buf};
+use std::string::{String};
+use ast::{Block, Stmt, SLet, SExpr, Expr, TyNamed, CapParam, Mutability, MShared, MMut};
+use ast::{BoLt, BoGt, BoLe, BoGe, BoEq, BoWrapAdd, BoWrapSub, BoWrapMul};
+use ast::{Guard, GuardBlock, GuardCanonical, Moved, FieldInit, NiStruct, NiVariant};
+use ast::{NiValue, VariantPat, MatchArm};
+use ast::{MmValue, MmBorrow, LoopDomain, LdVariants, LdFields, LdVariantFields};
+use ast::{RqName, RqIndex, RqTypeName, Call, NewExpr, WithExpr, WithCanon};
+use ast::{ForExpr, Closure, VariantMatch};
+use ast::{EUnit, EInt, EBool, EChar, EStr, EByteStr, EVar, EStructLit, ENew, EArrayLit, EField};
+use ast::{EBorrow, EDeref, EAssign, ECall, EPerform, EIf, EWith, EActivate};
+use ast::{EDiscard, EForget, EDestroy, EEvent, ELoop, EFor, EBlock, EShield, EWithin, EUnsafe};
+use ast::{EOnAbort, EClosure, EDyn, EBinary, EResume, ECancel, EAbort, EPar, EMatch, EReturn};
+use ast::{EBreak, EContinue, EIntLit, EFloatLit, EHole, EUninit, EConst, EWithCanon};
+use ast::{EFieldLoop, EReflectField, EReflect, EVariantMatch, EReflectLit, EReflectMatch};
+use ast::{EVariantLit};
+use parse::{Parser, ParseError, Binder};
+use parse_ty::{ty, type_args, has_expr_type_args, cap_arg, cap_param, param, region_binders};
+use parse_ty::{bound_expr};
+use token::{Sym, Tok};
+use token::{Ident, StrLit, ByteStr, IntNum, IntLit, CharLit, FloatLit, Punct, Label, Hole, Eof};
+
+// `item` one nesting level down (`nested`).
+fn nested<T: owned>(
+    p: &mut Parser,
+    item: (fn(&mut Parser) -> Result<T, ParseError> with Alloc, Panic {panic: terminal}),
+) -> Result<T, ParseError> with Alloc, Panic {
+    p.descend()?;
+    let r = item(p);
+    p.ascend();
+    r
+}
+
+// parse.weir's `comma_list`, with the callback row and element bound it needs to be callable
+// (asked of the parent: its `item` gives `panic: raise` and its `T` cannot be dropped).
+fn comma_list<T: owned + drops {Alloc}>(
+    p: &mut Parser,
+    open: Sym,
+    close: Sym,
+    item: (fn(&mut Parser) -> Result<T, ParseError> with Alloc, Panic {panic: terminal}),
+) -> Result<Buf<T>, ParseError> with Alloc, Panic {
+    p.expect_sym(open)?;
+    let v: Buf<T> = Buf::new();
+    while !p.is_sym(close) {
+        v.push(item(p)?);
+        if !p.eat_sym(Sym::Comma) { break }
+    };
+    p.expect_sym(close)?;
+    Ok(v)
+}
+
+// parse.weir's `opt_list`, likewise.
+fn opt_list<T: owned + drops {Alloc}>(
+    p: &mut Parser,
+    open: Sym,
+    close: Sym,
+    item: (fn(&mut Parser) -> Result<T, ParseError> with Alloc, Panic {panic: terminal}),
+) -> Result<Buf<T>, ParseError> with Alloc, Panic {
+    if !p.is_sym(open) { return Ok(Buf::new()) };
+    comma_list(p, open, close, item)
+}
+
+// `mut` if present (`mutability`).
+fn mutability(p: &mut Parser) -> Mutability with Panic {
+    if p.eat_kw(b"mut") { MMut } else { MShared }
+}
+
+// `{ stmt* [expr] }` (`block`).
+pub fn block(p: &mut Parser) -> Result<Block, ParseError> with Alloc, Panic {
+    nested(p, block_inner)
+}
+
+fn block_inner(p: &mut Parser) -> Result<Block, ParseError> with Alloc, Panic {
+    p.expect_sym(Sym::LBrace)?;
+    let stmts: Buf<Stmt> = Buf::new();
+    let tail: Option<Box<Expr>> = None;
+    loop {
+        if p.eat_sym(Sym::RBrace) { break };
+        if p.eat_kw(b"let") {
+            let name = p.ident()?;
+            let t = if p.eat_sym(Sym::Colon) { Some(ty(p)?) } else { None };
+            p.expect_sym(Sym::Assign)?;
+            let init = expr(p)?;
+            p.expect_sym(Sym::Semi)?;
+            stmts.push(SLet(name, t, init));
+            continue
+        };
+        let e = assign_expr(p)?;
+        if p.eat_sym(Sym::Semi) {
+            stmts.push(SExpr(e))
+        } else {
+            p.expect_sym(Sym::RBrace)?;
+            tail = Some(Box::new(e));
+            break
+        }
+    };
+    Ok(Block { stmts, tail })
+}
+
+// An expression (`expr`).
+pub fn expr(p: &mut Parser) -> Result<Expr, ParseError> with Alloc, Panic {
+    nested(p, expr_inner)
+}
+
+// An expression, or `place = e` where a statement or a `match` arm body may assign.
+fn assign_expr(p: &mut Parser) -> Result<Expr, ParseError> with Alloc, Panic {
+    let e = expr(p)?;
+    if !p.eat_sym(Sym::Assign) { return Ok(e) };
+    let rhs = expr(p)?;
+    Ok(EAssign(Box::new(e), Box::new(rhs)))
+}
+
+fn expr_inner(p: &mut Parser) -> Result<Expr, ParseError> with Alloc, Panic {
+    let e = cmp(p)?;
+    let levels = 0u32;
+    while p.eat_kw(b"on_abort") {
+        p.descend()?;
+        levels += 1;
+        let g = guard(p)?;
+        e = EOnAbort(Box::new(e), g);
+    };
+    p.depth -= levels;
+    Ok(e)
+}
+
+// An `on_abort` guard: a block or a canonical consumer's name.
+fn guard(p: &mut Parser) -> Result<Guard, ParseError> with Alloc, Panic {
+    if p.is_sym(Sym::LBrace) { Ok(GuardBlock(block(p)?)) } else { Ok(GuardCanonical(p.ident()?)) }
+}
+
+fn cmp(p: &mut Parser) -> Result<Expr, ParseError> with Alloc, Panic {
+    let lhs = add(p)?;
+    let op = match p.peek() {
+        Punct(Sym::Lt) => BoLt,
+        Punct(Sym::Gt) => BoGt,
+        Punct(Sym::Le) => BoLe,
+        Punct(Sym::Ge) => BoGe,
+        Punct(Sym::EqEq) => BoEq,
+        _ => return Ok(lhs),
+    };
+    p.bump();
+    let rhs = nested(p, add)?;
+    Ok(EBinary(op, Box::new(lhs), Box::new(rhs)))
+}
+
+fn add(p: &mut Parser) -> Result<Expr, ParseError> with Alloc, Panic {
+    let lhs = mul(p)?;
+    let levels = 0u32;
+    loop {
+        let op = match p.peek() {
+            Punct(Sym::Plus) => {
+                return Err(
+                    p.err_str(
+                        "Core W has no `+`: write `+%` to wrap, `add[p](a, b)` to trap, or `add_proved(a, b)`",
+                    ),
+                )
+            },
+            Punct(Sym::Minus) => {
+                return Err(
+                    p.err_str(
+                        "Core W has no `-`: write `-%` to wrap, `sub[p](a, b)` to trap, or `sub_proved(a, b)`",
+                    ),
+                )
+            },
+            Punct(Sym::WrapAdd) => BoWrapAdd,
+            Punct(Sym::WrapSub) => BoWrapSub,
+            _ => break,
+        };
+        p.descend()?;
+        levels += 1;
+        p.bump();
+        let rhs = mul(p)?;
+        lhs = EBinary(op, Box::new(lhs), Box::new(rhs));
+    };
+    p.depth -= levels;
+    Ok(lhs)
+}
+
+fn mul(p: &mut Parser) -> Result<Expr, ParseError> with Alloc, Panic {
+    let lhs = unary(p)?;
+    let levels = 0u32;
+    while p.eat_sym(Sym::WrapMul) {
+        p.descend()?;
+        levels += 1;
+        let rhs = unary(p)?;
+        lhs = EBinary(BoWrapMul, Box::new(lhs), Box::new(rhs));
+    };
+    p.depth -= levels;
+    Ok(lhs)
+}
+
+fn unary(p: &mut Parser) -> Result<Expr, ParseError> with Alloc, Panic {
+    if p.eat_sym(Sym::Amp) {
+        let m = mutability(p);
+        let e = nested(p, unary)?;
+        return Ok(EBorrow(m, Box::new(e)))
+    };
+    if p.eat_sym(Sym::Star) {
+        // `*[pa] g`: no expression starts with `[`, so a bracket here is a capability list.
+        let caps = opt_list(p, Sym::LBracket, Sym::RBracket, cap_arg)?;
+        let e = nested(p, unary)?;
+        return Ok(EDeref(Box::new(e), caps))
+    };
+    let e = primary(p)?;
+    let levels = 0u32;
+    while p.is_sym(Sym::Dot) && (p.is_ident_at(1) || p.is_sym_at(1, Sym::LBracket)) {
+        p.descend()?;
+        levels += 1;
+        p.bump();
+        if p.eat_sym(Sym::LBracket) {
+            let f = p.ident()?;
+            p.expect_sym(Sym::RBracket)?;
+            e = EReflectField(Box::new(e), f);
+            continue
+        };
+        let f = p.ident()?;
+        e = field_or_query(p, e, f);
+    };
+    p.depth -= levels;
+    Ok(e)
+}
+
+// `e.f`, or `b.name` / `b.index` of a `comptime for` binder `b`.
+fn field_or_query(p: &Parser, e: Expr, f: String) -> Expr with Alloc {
+    if f.eq_str("name") || f.eq_str("index") {
+        if let EVar(b) = &e {
+            if is_comptime(p, b) {
+                let b = b.clone();
+                return EReflect(if f.eq_str("name") { RqName(b) } else { RqIndex(b) })
+            }
+        }
+    };
+    EField(Box::new(e), f)
+}
+
+// Whether `b` is a `comptime for` binder around the current expression.
+fn is_comptime(p: &Parser, b: &String) -> Bool {
+    for c in &p.comptime { if c.name.as_bytes() == b.as_bytes() { return true } };
+    false
+}
+
+// `( e )`.
+fn paren_expr(p: &mut Parser) -> Result<Expr, ParseError> with Alloc, Panic {
+    p.expect_sym(Sym::LParen)?;
+    let e = expr(p)?;
+    p.expect_sym(Sym::RParen)?;
+    Ok(e)
+}
+
+fn field_inits(p: &mut Parser) -> Result<Buf<FieldInit>, ParseError> with Alloc, Panic {
+    comma_list(p, Sym::LBrace, Sym::RBrace, field_init)
+}
+
+fn field_init(p: &mut Parser) -> Result<FieldInit, ParseError> with Alloc, Panic {
+    let name = p.ident()?;
+    p.expect_sym(Sym::Colon)?;
+    Ok(FieldInit { name, value: expr(p)? })
+}
+
+fn with_rest(p: &mut Parser) -> Result<Expr, ParseError> with Alloc, Panic {
+    // `with r { … }`: activation of region owner `r`.
+    if p.is_sym_at(1, Sym::LBrace) {
+        let region = p.ident()?;
+        return Ok(EActivate(region, block(p)?))
+    };
+    let cap = p.ident()?;
+    p.expect_sym(Sym::Assign)?;
+    let handler = p.ident()?;
+    if handler.eq_str("canon") && p.is_ident_at(0) {
+        let effect = p.ident()?;
+        let targs = type_args(p)?;
+        let caps = opt_list(p, Sym::LBracket, Sym::RBracket, cap_arg)?;
+        return Ok(EWithCanon(WithCanon { cap, effect, targs, caps, body: block(p)? }))
+    };
+    let targs = type_args(p)?;
+    let caps = opt_list(p, Sym::LBracket, Sym::RBracket, cap_arg)?;
+    let args = opt_list(p, Sym::LParen, Sym::RParen, expr)?;
+    Ok(EWith(WithExpr { cap, handler, targs, caps, args, body: block(p)? }))
+}
+
+fn primary(p: &mut Parser) -> Result<Expr, ParseError> with Alloc, Panic {
+    let s = match p.peek() {
+        IntNum(_) | IntLit(_, _) | FloatLit(_, _) | CharLit(_) | StrLit(_) | ByteStr(_) => {
+            return Ok(literal(p.take()))
+        },
+        Hole => {
+            let h = p.sigil_name();
+            let t = if p.eat_sym(Sym::Colon) { Some(ty(p)?) } else { None };
+            return Ok(EHole(h, t))
+        },
+        Ident => {
+            let id = String::new();
+            id.push_utf8_lossy(p.word());
+            p.bump();
+            return word_expr(p, id)
+        },
+        Punct(s) => *s,
+        Label | Eof => return Err(p.expected("expression")),
+    };
+    match s {
+        Sym::LParen => {
+            if p.is_sym_at(1, Sym::RParen) {
+                p.bump();
+                p.bump();
+                Ok(EUnit)
+            } else {
+                paren_expr(p)
+            }
+        },
+        Sym::LBrace => Ok(EBlock(block(p)?)),
+        // `[v] { [f]: e }` and `[v] {}` are reflected literals; any other `[e, …]` an array
+        // (R-Array).
+        Sym::LBracket => {
+            if !(p.is_ident_at(1)
+                && p.is_sym_at(2, Sym::RBracket)
+                && p.is_sym_at(3, Sym::LBrace)
+                && (p.is_sym_at(4, Sym::LBracket) || p.is_sym_at(4, Sym::RBrace))) {
+                return Ok(EArrayLit(comma_list(p, Sym::LBracket, Sym::RBracket, expr)?))
+            };
+            p.bump();
+            let v = p.ident()?;
+            p.expect_sym(Sym::RBracket)?;
+            if p.is_sym_at(1, Sym::RBrace) {
+                p.bump();
+                p.bump();
+                return Ok(EVariantLit(v))
+            };
+            reflect_lit_rest(p, LdVariantFields(v))
+        },
+        Sym::Pipe => Ok(EClosure(closure_rest(p, Buf::new(), Buf::new(), Buf::new())?)),
+        _ => Err(p.expected("expression")),
+    }
+}
+
+// The expression a literal token is.
+fn literal(t: Tok) -> Expr {
+    match t {
+        IntNum(n) => EInt(n),
+        IntLit(n, s) => EIntLit(n, s),
+        FloatLit(s, t) => EFloatLit(s, t),
+        CharLit(c) => EChar(c),
+        StrLit(s) => EStr(s),
+        ByteStr(b) => EByteStr(b),
+        Ident | Punct(_) | Label | Hole | Eof => EUnit,
+    }
+}
+
+// The expression an identifier `id`, consumed, starts: a keyword's form, a literal, a call, a
+// perform or a name.
+fn word_expr(p: &mut Parser, id: String) -> Result<Expr, ParseError> with Alloc, Panic {
+    let w = id.as_bytes();
+    if w == b"for" && p.is_sym(Sym::Lt) {
+        let rparams = region_binders(p)?;
+        let caps = opt_list(p, Sym::LBracket, Sym::RBracket, cap_param)?;
+        return Ok(EClosure(closure_rest(p, rparams, caps, Buf::new())?))
+    };
+    if w == b"fn" && p.is_sym(Sym::LBracket) {
+        let caps = comma_list(p, Sym::LBracket, Sym::RBracket, cap_param)?;
+        return Ok(EClosure(closure_rest(p, Buf::new(), caps, Buf::new())?))
+    };
+    if w == b"move" && p.is_sym(Sym::LParen) {
+        let moves = comma_list(p, Sym::LParen, Sym::RParen, moved)?;
+        return Ok(EClosure(closure_rest(p, Buf::new(), Buf::new(), moves)?))
+    };
+    if w == b"true" || w == b"false" { return Ok(EBool(w == b"true")) };
+    if w == b"uninit" { return Ok(EUninit) };
+    if w == b"if" { return if_chain(p) };
+    if w == b"with" { return with_rest(p) };
+    if w == b"discard" { return Ok(EDiscard(p.ident()?)) };
+    if w == b"forget" { return Ok(EForget(p.ident()?)) };
+    if w == b"destroy" {
+        let caps = if p.is_sym(Sym::LBracket) {
+            Some(comma_list(p, Sym::LBracket, Sym::RBracket, cap_arg)?)
+        } else {
+            None
+        };
+        return Ok(EDestroy(caps, p.ident()?))
+    };
+    if w == b"event" { return Ok(EEvent(Box::new(paren_expr(p)?))) };
+    if w == b"loop" {
+        let label = opt_label(p);
+        return Ok(ELoop(label, block(p)?))
+    };
+    if w == b"for" { return for_rest(p) };
+    if w == b"return" { return Ok(EReturn(exit_operand(p)?)) };
+    if w == b"break" {
+        let label = opt_label(p);
+        return Ok(EBreak(label, exit_operand(p)?))
+    };
+    if w == b"continue" { return Ok(EContinue(opt_label(p))) };
+    if w == b"shield" { return Ok(EShield(block(p)?)) };
+    if w == b"within" && p.is_ident_at(0) {
+        let b = bound_expr(p)?;
+        return Ok(EWithin(b, block(p)?))
+    };
+    if w == b"unsafe" { return Ok(EUnsafe(block(p)?)) };
+    if w == b"par" && p.eat_sym(Sym::LBracket) { return par_rest(p) };
+    if w == b"resume" {
+        let k = p.ident()?;
+        return Ok(EResume(k, Box::new(paren_expr(p)?)))
+    };
+    if w == b"cancel" { return Ok(ECancel(p.ident()?)) };
+    if w == b"abort" { return Ok(EAbort(Box::new(paren_expr(p)?))) };
+    if w == b"dyn" {
+        p.expect_sym(Sym::LBracket)?;
+        let cap = cap_arg(p)?;
+        p.expect_sym(Sym::RBracket)?;
+        let mutability = mutability(p);
+        let holds = p.eat_sym(Sym::Amp);
+        let closure = primary(p)?;
+        let EClosure(_) = &closure else {
+            return Err(p.err_str("`dyn[c]` boxes a closure literal"))
+        };
+        return Ok(EDyn(cap, mutability, holds, Box::new(closure)))
+    };
+    if w == b"new" { return new_rest(p) };
+    if w == b"match" { return match_rest(p) };
+    if w == b"comptime" && p.is_kw(b"for") { return field_loop_rest(p) };
+    if w == b"comptime" && p.is_kw(b"match") { return reflect_match_rest(p) };
+    if w == b"type_name" && p.is_sym(Sym::Lt) {
+        p.expect_sym(Sym::Lt)?;
+        let t = ty(p)?;
+        p.expect_sym(Sym::Gt)?;
+        p.expect_sym(Sym::LParen)?;
+        p.expect_sym(Sym::RParen)?;
+        return Ok(EReflect(RqTypeName(t)))
+    };
+    name_expr(p, id)
+}
+
+// `[cap] var in 0..n { body }` after `par`'s `[`.
+fn par_rest(p: &mut Parser) -> Result<Expr, ParseError> with Alloc, Panic {
+    let cap = p.ident()?;
+    p.expect_sym(Sym::RBracket)?;
+    let var = p.ident()?;
+    p.expect_kw(b"in")?;
+    let zero = match p.peek() {
+        IntNum(n) => *n == 0,
+        _ => false,
+    };
+    if !p.eat(zero) { return Err(p.expected("`0` (a `par` range starts at 0)")) };
+    p.expect_sym(Sym::Dot)?;
+    p.expect_sym(Sym::Dot)?;
+    let n = Box::new(nested(p, cmp)?);
+    let body = block(p)?;
+    Ok(EPar(cap, var, n, body))
+}
+
+// `[c] Name<targs> { … }`, `( … )` or nothing, or `[c] (e)`, after `new`.
+fn new_rest(p: &mut Parser) -> Result<Expr, ParseError> with Alloc, Panic {
+    p.expect_sym(Sym::LBracket)?;
+    let cap = cap_arg(p)?;
+    p.expect_sym(Sym::RBracket)?;
+    // `new[c] (e)`: any value, boxed as it is.
+    if p.is_sym(Sym::LParen) {
+        let value = Box::new(paren_expr(p)?);
+        return Ok(
+            ENew(NewExpr { cap, name: String::new(), targs: Buf::new(), init: NiValue(value) }),
+        )
+    };
+    let name = p.ident()?;
+    let targs = type_args(p)?;
+    let init = if p.is_sym(Sym::LBrace) {
+        NiStruct(field_inits(p)?)
+    } else if p.is_sym(Sym::LParen) {
+        NiVariant(Some(comma_list(p, Sym::LParen, Sym::RParen, expr)?))
+    } else {
+        NiVariant(None)
+    };
+    Ok(ENew(NewExpr { cap, name, targs, init }))
+}
+
+// A name `id` that no keyword claims: a struct or reflected literal, a perform, a call, a
+// `const` or a variable.
+fn name_expr(p: &mut Parser, id: String) -> Result<Expr, ParseError> with Alloc, Panic {
+    // A `const`'s name before `{` or `<` is a use, never a literal or type arguments:
+    // `if FLAG { … }`, `i < N`.
+    let konst = p.is_const(id.as_bytes());
+    let w = id.as_bytes();
+    let upper = !konst && 0 < w.len() && b'A' <= w[0] && w[0] <= b'Z';
+    let targs = if !konst && has_expr_type_args(p, upper) { type_args(p)? } else { Buf::new() };
+    if upper && p.is_sym(Sym::LBrace) && p.is_sym_at(1, Sym::LBracket) {
+        return reflect_lit_rest(p, LdFields(TyNamed(id, None, targs)))
+    };
+    if upper && p.is_sym(Sym::LBrace) { return Ok(EStructLit(id, targs, field_inits(p)?)) };
+    if targs.len() == 0 && p.is_sym(Sym::Dot) && p.is_ident_at(1) && p.is_sym_at(2, Sym::LParen) {
+        p.bump();
+        let op = p.ident()?;
+        return Ok(EPerform(id, op, comma_list(p, Sym::LParen, Sym::RParen, expr)?))
+    };
+    if p.is_sym(Sym::LBracket) || p.is_sym(Sym::LParen) || 0 < targs.len() {
+        let caps = opt_list(p, Sym::LBracket, Sym::RBracket, cap_arg)?;
+        let args = if 0 < targs.len() && caps.len() == 0 && !p.is_sym(Sym::LParen) {
+            Buf::new()
+        } else {
+            comma_list(p, Sym::LParen, Sym::RParen, expr)?
+        };
+        return Ok(ECall(Call { callee: id, targs, caps, args }))
+    };
+    if konst { Ok(EConst(id)) } else { Ok(EVar(id)) }
+}
+
+// One arm of an `if … else if …` chain: its condition and its block.
+struct IfArm {
+    cond: Expr,
+    then: Block,
+}
+
+// `if c { … } else if … else { … }` after the first `if`; parsed as a loop so a long chain costs
+// no parser recursion, then folded into nested `EIf`s, one nesting level per arm.
+fn if_chain(p: &mut Parser) -> Result<Expr, ParseError> with Alloc, Panic {
+    let arms: Buf<IfArm> = Buf::new();
+    let levels = 0u32;
+    let last = loop {
+        let cond = nested(p, cmp)?;
+        let then = block(p)?;
+        p.expect_kw(b"else")?;
+        if !p.is_kw(b"if") {
+            let els = block(p)?;
+            break EIf(Box::new(cond), then, els)
+        };
+        arms.push(IfArm { cond, then });
+        p.descend()?;
+        levels += 1;
+        p.bump();
+    };
+    p.depth -= levels;
+    let e = last;
+    while let Some(arm) = arms.pop() {
+        let IfArm { cond, then } = arm;
+        e = EIf(Box::new(cond), then, Block { stmts: Buf::new(), tail: Some(Box::new(e)) });
+    };
+    Ok(e)
+}
+
+fn match_rest(p: &mut Parser) -> Result<Expr, ParseError> with Alloc, Panic {
+    let borrow = p.eat_sym(Sym::Amp);
+    if borrow {
+        let m = mutability(p);
+        let s = nested(p, unary)?;
+        if p.is_sym_at(1, Sym::LBracket) && p.is_sym(Sym::LBrace) {
+            return variant_match_rest(p, m, s)
+        };
+        let arms = comma_list(p, Sym::LBrace, Sym::RBrace, match_arm)?;
+        return Ok(EMatch(MmBorrow(m), Box::new(s), arms))
+    };
+    let s = nested(p, cmp)?;
+    let arms = comma_list(p, Sym::LBrace, Sym::RBrace, match_arm)?;
+    Ok(EMatch(MmValue, Box::new(s), arms))
+}
+
+// A pattern's binder and the byte range it was written at.
+struct SpannedName {
+    name: String,
+    lo: usize,
+    hi: usize,
+}
+
+fn spanned_ident(p: &mut Parser) -> Result<SpannedName, ParseError> with Alloc, Panic {
+    let lo = p.lo();
+    let hi = p.hi();
+    Ok(SpannedName { name: p.ident()?, lo, hi })
+}
+
+// `V(b, …) | … => body`.
+fn match_arm(p: &mut Parser) -> Result<MatchArm, ParseError> with Alloc, Panic {
+    let pats: Buf<VariantPat> = Buf::new();
+    // The first binder other than `_`, by its range.
+    let named: Option<ParseError> = None;
+    loop {
+        let variant = p.ident()?;
+        let has_parens = p.is_sym(Sym::LParen);
+        let spanned = opt_list(p, Sym::LParen, Sym::RParen, spanned_ident)?;
+        let binders: Buf<String> = Buf::new();
+        for b in spanned.into_iter() {
+            let SpannedName { name, lo, hi } = b;
+            if named.is_none() && !name.eq_str("_") {
+                let msg = String::from_str("an arm with several variants binds nothing: write `_`");
+                named = Some(ParseError { lo, hi, msg });
+            };
+            binders.push(name);
+        };
+        pats.push(VariantPat { variant, binders, has_parens });
+        if !p.eat_sym(Sym::Pipe) { break }
+    };
+    if 1 < pats.len() { if let Some(e) = named { return Err(e) } };
+    p.expect_sym(Sym::FatArrow)?;
+    let body = assign_expr(p)?;
+    Ok(MatchArm { pats, body })
+}
+
+// `[v](b)` of a reflected `match`: the variant binder and the payload's, if written.
+struct ReflectPat {
+    variant: String,
+    binder: Option<String>,
+}
+
+fn reflect_pat(p: &mut Parser) -> Result<ReflectPat, ParseError> with Alloc, Panic {
+    p.expect_sym(Sym::LBrace)?;
+    p.expect_sym(Sym::LBracket)?;
+    let variant = p.ident()?;
+    p.expect_sym(Sym::RBracket)?;
+    let binder = if p.eat_sym(Sym::LParen) {
+        let b = p.ident()?;
+        p.expect_sym(Sym::RParen)?;
+        Some(b)
+    } else {
+        None
+    };
+    p.expect_sym(Sym::FatArrow)?;
+    Ok(ReflectPat { variant, binder })
+}
+
+// `{ [v](p) => e₁, _ => e₂ }` after `match &x` (W-FieldLoop clause 6).
+fn variant_match_rest(
+    p: &mut Parser,
+    mutability: Mutability,
+    scrutinee: Expr,
+) -> Result<Expr, ParseError> with Alloc, Panic {
+    let ReflectPat { variant, binder } = reflect_pat(p)?;
+    let then = assign_expr(p)?;
+    p.expect_sym(Sym::Comma)?;
+    if p.word() != b"_" {
+        return Err(p.expected("`_` (a reflected `match` ends with a wildcard arm)"))
+    };
+    p.bump();
+    p.expect_sym(Sym::FatArrow)?;
+    let otherwise = assign_expr(p)?;
+    p.eat_sym(Sym::Comma);
+    p.expect_sym(Sym::RBrace)?;
+    Ok(
+        EVariantMatch(VariantMatch {
+            mutability,
+            scrutinee: Box::new(scrutinee),
+            variant,
+            binder,
+            then: Box::new(then),
+            otherwise: Some(Box::new(otherwise)),
+        }),
+    )
+}
+
+// `comptime match &x { [v](p) => e }` after `comptime` (W-FieldLoop clause 6).
+fn reflect_match_rest(p: &mut Parser) -> Result<Expr, ParseError> with Alloc, Panic {
+    p.expect_kw(b"match")?;
+    p.expect_sym(Sym::Amp)?;
+    let mutability = mutability(p);
+    let scrutinee = nested(p, unary)?;
+    let ReflectPat { variant, binder } = reflect_pat(p)?;
+    p.comptime.push(Binder { name: variant.clone(), field: false });
+    let arm = assign_expr(p);
+    p.comptime.pop();
+    let arm = arm?;
+    p.eat_sym(Sym::Comma);
+    p.expect_sym(Sym::RBrace)?;
+    Ok(
+        EReflectMatch(VariantMatch {
+            mutability,
+            scrutinee: Box::new(scrutinee),
+            variant,
+            binder,
+            then: Box::new(arm),
+            otherwise: None,
+        }),
+    )
+}
+
+// `{ [f]: e }` after a reflected literal's `T` or `[v]` (W-FieldLoop clause 5).
+fn reflect_lit_rest(p: &mut Parser, domain: LoopDomain) -> Result<Expr, ParseError> with
+    Alloc,
+    Panic,
+{
+    p.expect_sym(Sym::LBrace)?;
+    p.expect_sym(Sym::LBracket)?;
+    let field = p.ident()?;
+    p.expect_sym(Sym::RBracket)?;
+    p.expect_sym(Sym::Colon)?;
+    p.comptime.push(Binder { name: field.clone(), field: true });
+    let e = expr(p);
+    p.comptime.pop();
+    let e = e?;
+    p.eat_sym(Sym::Comma);
+    p.expect_sym(Sym::RBrace)?;
+    Ok(EReflectLit(domain, field, Block { stmts: Buf::new(), tail: Some(Box::new(e)) }))
+}
+
+// `for x in variants<T>() | fields<T>() | v.fields() { … }` after `comptime`.
+fn field_loop_rest(p: &mut Parser) -> Result<Expr, ParseError> with Alloc, Panic {
+    p.expect_kw(b"for")?;
+    let var = p.ident()?;
+    p.expect_kw(b"in")?;
+    let word = p.ident()?;
+    let domain = if (word.eq_str("variants") || word.eq_str("fields")) && p.is_sym(Sym::Lt) {
+        p.expect_sym(Sym::Lt)?;
+        let t = ty(p)?;
+        p.expect_sym(Sym::Gt)?;
+        p.expect_sym(Sym::LParen)?;
+        p.expect_sym(Sym::RParen)?;
+        if word.eq_str("variants") { LdVariants(t) } else { LdFields(t) }
+    } else {
+        p.expect_sym(Sym::Dot)?;
+        p.expect_kw(b"fields")?;
+        p.expect_sym(Sym::LParen)?;
+        p.expect_sym(Sym::RParen)?;
+        LdVariantFields(word)
+    };
+    let field = match &domain {
+        LdVariants(_) => false,
+        _ => true,
+    };
+    p.comptime.push(Binder { name: var.clone(), field });
+    let body = block(p);
+    p.comptime.pop();
+    let body = body?;
+    Ok(EFieldLoop(var, domain, body))
+}
+
+// `['l] x in lo..hi { … }` (or `..=`) after `for`: a counted loop.
+fn for_rest(p: &mut Parser) -> Result<Expr, ParseError> with Alloc, Panic {
+    let label = opt_label(p);
+    let var = p.ident()?;
+    p.expect_kw(b"in")?;
+    let lo = nested(p, cmp)?;
+    p.expect_sym(Sym::Dot)?;
+    p.expect_sym(Sym::Dot)?;
+    let inclusive = p.eat_sym(Sym::Assign);
+    let hi = nested(p, cmp)?;
+    Ok(EFor(ForExpr { label, var, lo: Box::new(lo), hi: Box::new(hi), inclusive, body: block(p)? }))
+}
+
+fn opt_label(p: &mut Parser) -> Option<String> with Alloc, Panic {
+    let Label = p.peek() else { return None };
+    Some(p.sigil_name())
+}
+
+// The operand of `return` or `break`, when one follows.
+fn exit_operand(p: &mut Parser) -> Result<Option<Box<Expr>>, ParseError> with Alloc, Panic {
+    let none = match p.peek() {
+        Punct(s) => {
+            *s == Sym::Semi
+                || *s == Sym::RBrace
+                || *s == Sym::Comma
+                || *s == Sym::RParen
+                || *s == Sym::RBracket
+        },
+        Eof => true,
+        _ => false,
+    }
+        || p.is_kw(b"on_abort");
+    if none { Ok(None) } else { Ok(Some(Box::new(expr(p)?))) }
+}
+
+// One entry of a `move(…)` list: `x`, or `x on_abort { … }` / `x on_abort y` (R-Held).
+fn moved(p: &mut Parser) -> Result<Moved, ParseError> with Alloc, Panic {
+    let name = p.ident()?;
+    let guard = if p.eat_kw(b"on_abort") { Some(guard(p)?) } else { None };
+    Ok(Moved { name, guard })
+}
+
+// `|params| -> T { … }` of a closure binding regions `rparams` and capabilities `caps`.
+// `moves` is the `move(…)` list before it, set where Rust's caller patches the result.
+fn closure_rest(
+    p: &mut Parser,
+    rparams: Buf<String>,
+    caps: Buf<CapParam>,
+    moves: Buf<Moved>,
+) -> Result<Closure, ParseError> with Alloc, Panic {
+    let params = comma_list(p, Sym::Pipe, Sym::Pipe, param)?;
+    p.expect_sym(Sym::Arrow)?;
+    let ret = ty(p)?;
+    let body = block(p)?;
+    Ok(Closure { rparams, caps, params, ret, body, moves })
+}

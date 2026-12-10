@@ -1,0 +1,65 @@
+// `skip` over owned items (decision 7041: `Skip` takes any item, as `Filter` does, 5352):
+// `Word`s and `String`s from `Buf::into_iter()`, whose pull is `with Free`, and `Int`s. The
+// items skipped are destroyed at the first pull, each once; those left when the iterator is
+// dropped early are destroyed with it.
+// A leak ends the run in `violation[explicit-drop]`, an item destroyed twice in a
+// `region-liveness` or `raw` violation, and either is a different outcome and trace.
+use std::buf::{Buf};
+use std::iter::{Iterator};
+use std::string::{String, println};
+
+// A `String` that traces `dN` when destroyed, N its length.
+struct Word {
+    s: String,
+} drop {
+    let n = self.s.byte_len();
+    if n == 1 {
+        event("d1")
+    } else if n == 2 {
+        event("d2")
+    } else if n == 3 {
+        event("d3")
+    } else {
+        event("d4")
+    }
+}
+
+fn words() -> Buf<Word> with Alloc {
+    let xs: Buf<Word> = Buf::new();
+    xs.push(Word { s: String::from_str("a") });
+    xs.push(Word { s: String::from_str("bb") });
+    xs.push(Word { s: String::from_str("ccc") });
+    xs.push(Word { s: String::from_str("dddd") });
+    xs
+}
+
+fn strings() -> Buf<String> with Alloc {
+    let xs: Buf<String> = Buf::new();
+    xs.push(String::from_str("a"));
+    xs.push(String::from_str("bb"));
+    xs.push(String::from_str("ccc"));
+    xs.push(String::from_str("dddd"));
+    xs
+}
+
+fn main() -> Int with Alloc, Stdout {
+    event("skip");
+    for w in words().into_iter().skip(2) { println(&w.s) };
+    event("skip all");
+    for w in words().into_iter().skip(9) { println(&w.s) };
+    event("dropped early");
+    let it = words().into_iter().skip(1);
+    if let Some(w) = it.next() { println(&w.s) };
+    destroy it;
+    event("strings");
+    let n = 0usize;
+    for s in strings().into_iter().skip(1) { n = n *% 10 +% s.byte_len() };
+    for x in (1..6).iter().skip(3) { n = n *% 10 +% x.wrap::<usize>() };
+    n.wrap::<Int>()
+}
+
+//> ccc
+//> dddd
+//> bb
+//> outcome: value 23445
+//> trace: skip, d1, d2, d3, d4, skip all, d1, d2, d3, d4, dropped early, d1, d2, d4, d3, strings

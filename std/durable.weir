@@ -1,0 +1,252 @@
+//! Durable functions: code that survives a crash. Install [`Durable`] for an effect `E` around a
+//! workflow whose row names `E`, inside a [`JournalFile`]: each op of `E` the journal already
+//! answers is answered from it without reaching `E`'s handler, and each other op is performed
+//! there and its answer journaled, durably, before the workflow sees it. Run the workflow again
+//! after a crash and it reaches where it died with every journaled op performed once. The
+//! handlers nest as below; `examples/durable/` holds the whole programs (`threads.weir` on real
+//! files, `world.weir` on a simulated disk):
+//!
+//! ```text
+//! with JournalFile(&log, &pos) { with Stripe(&pos) { with Durable::<Shop> { checkout(17) } } }
+//! ```
+//!
+//! What makes the replay exact is the workflow's row: Weir code reaches no clock, random number,
+//! file or network except through a capability, so a function whose row names `E` alone (beside
+//! `Alloc`, `Panic` and `Throw`) sees nothing between two ops of `E` that a replay could see
+//! differently. An op in flight at a crash, performed but not yet journaled, is performed again
+//! on the next run, with the same [`Position::key`]: an op's handler that passes the key on as an
+//! idempotency key makes it exactly once (docs/research/durable.md).
+//!
+//! The journal is a file of records, each `[len: u32][checksum: u32][body]`, little-endian, the
+//! checksum FNV-1a over the body, the body `[op: u32][args len: u32][args][answer]` with the op
+//! an FNV-1a hash of `Effect.op` and the arguments and answer in [`std::codec`]'s binary format. A record
+//! is written whole and synced before the op's answer is returned, so a crash leaves at most one
+//! torn record, the last, which reads as absent and the next record overwrites.
+use buf::{Buf};
+use codec::{Encode, Decode, to_bytes, from_bytes};
+use fs::{Fs, Dir, Writer};
+use error::{ErrorKind};
+use effect::{Op};
+use option::{};
+use result::{};
+
+/// Where a journal is: the offset of its next record and how many records precede it. Made by
+/// the caller, lent to the [`JournalFile`] and to any handler that wants [`Position::key`].
+pub struct Position {
+    at: Atomic<Int>,
+    n: Atomic<Int>,
+}
+
+impl Position {
+    /// The start of a journal.
+    pub fn new() -> Position {
+        Position { at: atomic(0), n: atomic(0) }
+    }
+
+    /// The index of the op being performed among the workflow's ops: the same on every run of
+    /// the workflow, so an op's handler can pass it on as an idempotency key.
+    pub fn key(&self) -> Int {
+        self.n.load(SeqCst)
+    }
+}
+
+/// Opens the journal `name` beneath `dir` for a [`JournalFile`], creating it the first time and
+/// syncing `dir`, so the file's name is durable before any record is: a journal whose creation a
+/// crash could take back would forget every op it recorded. Close it with `Writer::close` once
+/// the workflow is done.
+pub fn open_journal(dir: &Dir, name: &[u8]) -> Result<Writer, ErrorKind> with Fs {
+    let f = dir.open_or_create(name)?;
+    dir.sync()?;
+    Ok(f)
+}
+
+/// A journal of op answers, in the order the ops ran.
+pub effect Journal default portable migrates cross {
+    /// The answer journaled for the next op, if the journal holds one, and the position moves past
+    /// it. Halts when the journal's next record is of another op or other arguments: the
+    /// workflow's code changed under its journal.
+    once fn replay(op: Op, args: &[u8]) -> Option<Buf<u8>>;
+    /// Journals `answer` as the next op's, durably, before it returns.
+    once fn record(op: Op, args: &[u8], answer: &[u8]);
+}
+
+/// A journal in the file `f` ([`open_journal`]), from `pos`: its records are written at `pos`,
+/// not at `f`'s cursor.
+/// A file op that fails halts: a journal that cannot be read or made durable cannot promise
+/// anything, and the next run starts from what reached the disk. So does a record whose body
+/// would pass 16 MiB, which the journal could not read back.
+pub handler JournalFile(f: &Writer, pos: &Position): shared strict cross for Journal with
+    Fs portable,
+    Alloc portable,
+    Panic portable,
+{
+    once fn replay(op: Op, args: &[u8]) cont k {
+        let r = next_answer(self.f, self.pos, op, args) on_abort {
+            cancel k;
+        };
+        resume k(r)
+    }
+    once fn record(op: Op, args: &[u8], answer: &[u8]) cont k {
+        let r = append(self.f, self.pos, op, args, answer) on_abort {
+            cancel k;
+        };
+        resume k(r)
+    }
+}
+
+/// Makes every op of `E` durable: answered from the [`Journal`] when it holds the answer, else
+/// performed at the next handler of `E` out and its answer journaled. Install it as
+/// `with Durable::<E> { … }` inside a handler of `Journal`.
+pub handler Durable<E: effect>: shared strict cross for E with
+    E portable,
+    Journal,
+    Alloc portable,
+    Panic portable,
+{
+    fn _<A: Encode + portable + drops {Alloc}, R: Encode + Decode + portable + drops {Alloc}>(
+        op: Op,
+        args: A,
+    ) -> R {
+        let a = to_bytes(&args);
+        match replay(op, a.as_bytes()) {
+            // A `match`: std calls no `Result::expect`, which is behind a lazy `use` line.
+            Some(b) => match from_bytes::<R>(b.as_bytes()) {
+                Ok(r) => r,
+                Err(_) => Panic.panic("durable: the journal holds an answer this op cannot decode"),
+            },
+            None => {
+                let r = E.forward(args);
+                let out = to_bytes(&r);
+                record(op, a.as_bytes(), out.as_bytes());
+                r
+            },
+        }
+    }
+}
+
+// The largest record body a journal reads back, and so the largest `append` writes: a length
+// past it is a torn header.
+const MAX_RECORD: u32 = 16777216u32;
+
+// FNV-1a's 32-bit offset basis.
+const FNV_BASIS: u32 = 2166136261u32;
+
+// FNV-1a, 32 bits, over `b` from the state `h`: a record's checksum, and an op's identity.
+fn fnv(h: u32, b: &[u8]) -> u32 {
+    let x = h;
+    for i in 0..b.len() { x = (x ^ b[i].wrap::<u32>()) *% 16777619u32 };
+    x
+}
+
+// An op's identity in its record: the hash of `Effect.op`.
+fn op_id(op: Op) -> u32 {
+    fnv(fnv(fnv(FNV_BASIS, str_bytes(op.effect)), b"."), str_bytes(op.name))
+}
+
+fn put_u32(out: &mut Buf<u8>, x: u32) with Alloc {
+    let u = x;
+    for _i in 0..4usize {
+        out.push((u % 256u32).wrap::<u8>());
+        u /= 256u32;
+    }
+}
+
+fn get_u32(b: &[u8], at: &mut usize) -> Option<u32> {
+    if b.len() < 4 || *at > b.len() - 4usize { return None };
+    let v = 0u32;
+    for i in 0..4usize {
+        if let Some(x) = b.get(*at +% 3 -% i) { v = v *% 256u32 +% x.wrap::<u32>() }
+    };
+    *at +%= 4;
+    Some(v)
+}
+
+// Reads `b.len()` bytes of `f` from `off`, however short each read comes: `Ok(false)` when the
+// file ends first, `Err` when a read fails.
+fn read_exact(f: &Writer, b: &mut [u8], off: usize) -> Result<Bool, ErrorKind> with Fs {
+    let done = 0usize;
+    while done < b.len() {
+        let k = f.read_at(&mut b[done..], off +% done)?;
+        if k == 0 || k > b.len() - done { return Ok(false) };
+        done = done +% k
+    };
+    Ok(true)
+}
+
+// The body of the record at `off`: `None` where no whole record is, the end of the journal (a
+// torn record reads so), `Err` when a read fails.
+fn read_record(f: &Writer, off: usize) -> Result<Option<Buf<u8>>, ErrorKind> with
+    Fs,
+    Alloc portable,
+{
+    let head = [0u8; 8];
+    if !read_exact(f, &mut head, off)? { return Ok(None) };
+    let p = 0usize;
+    let Some(len) = get_u32(&head, &mut p) else { return Ok(None) };
+    let Some(sum) = get_u32(&head, &mut p) else { return Ok(None) };
+    if len < 8u32 || len > MAX_RECORD { return Ok(None) };
+    let body: Buf<u8> = Buf::new();
+    for _i in 0u32..len { body.push(0u8) };
+    if !read_exact(f, body.as_bytes_mut(), off +% 8)? { return Ok(None) };
+    if fnv(FNV_BASIS, body.as_bytes()) != sum { return Ok(None) };
+    Ok(Some(body))
+}
+
+// The answer of the record at `pos`, checked to be `op`'s over `args`, and `pos` moved past it.
+fn next_answer(f: &Writer, pos: &Position, op: Op, args: &[u8]) -> Option<Buf<u8>> with
+    Fs,
+    Alloc portable,
+    Panic,
+{
+    let off = pos.at.load(SeqCst).wrap::<usize>();
+    let Ok(read) = read_record(f, off) else {
+        Panic.panic("durable: the journal could not be read")
+    };
+    let body = read?;
+    let b = body.as_bytes();
+    let p = 0usize;
+    let id = get_u32(b, &mut p).unwrap_or(0);
+    let alen = get_u32(b, &mut p).unwrap_or(0).wrap::<usize>();
+    if id != op_id(op) || alen != args.len() || alen > b.len() - p {
+        Panic.panic("durable: the journal records another op here; the code changed under it")
+    };
+    for i in 0..alen {
+        if b[p +% i] != args[i] {
+            Panic.panic(
+                "durable: the journal records this op with other arguments; the code changed under it",
+            )
+        }
+    };
+    let answer: Buf<u8> = Buf::new();
+    answer.extend_from_bytes(&b[(p +% alen)..]);
+    pos.at.store(off.wrap::<Int>() +% 8 +% b.len().wrap::<Int>(), SeqCst);
+    let _ = pos.n.fetch_add(1, SeqCst);
+    Some(answer)
+}
+
+// Appends `op`'s record at `pos`, syncs it, and moves `pos` past it.
+fn append(f: &Writer, pos: &Position, op: Op, args: &[u8], answer: &[u8]) with
+    Fs,
+    Alloc portable,
+    Panic,
+{
+    if 8 +% args.len() +% answer.len() > MAX_RECORD.wrap::<usize>() {
+        Panic.panic("durable: a record over MAX_RECORD (16 MiB) cannot be journaled")
+    };
+    let body: Buf<u8> = Buf::new();
+    put_u32(&mut body, op_id(op));
+    put_u32(&mut body, args.len().wrap::<u32>());
+    body.extend_from_bytes(args);
+    body.extend_from_bytes(answer);
+    let rec: Buf<u8> = Buf::new();
+    put_u32(&mut rec, body.len().wrap::<u32>());
+    put_u32(&mut rec, fnv(FNV_BASIS, body.as_bytes()));
+    rec.extend_from_bytes(body.as_bytes());
+    let off = pos.at.load(SeqCst).wrap::<usize>();
+    if let Err(_) = f.write_all_at(rec.as_bytes(), off) {
+        Panic.panic("durable: the journal could not be written")
+    };
+    if let Err(_) = f.sync() { Panic.panic("durable: the journal could not be synced") };
+    pos.at.store(off.wrap::<Int>() +% rec.len().wrap::<Int>(), SeqCst);
+    let _ = pos.n.fetch_add(1, SeqCst);
+}

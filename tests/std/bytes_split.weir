@@ -1,0 +1,97 @@
+// `std::bytes::split`, `lines` and `split_once` (decision 4845). `split` answers `n + 1`
+// fields for `n` separators, the empty ones at the start, at the end and between adjacent
+// separators included, so an empty input is one empty field; `lines` ends a line at `\n`, drops
+// the `\r` before it, and has no line after a final `\n`, so an empty input has none and a last
+// line ending in a bare `\r` keeps it (Rust's `split` and `lines`). Each cursor answers `None`
+// again once it has ended. `split_once` cuts at the first separator only, and its two views
+// borrow the bytes alone: the key is still read after the value is split again.
+use std::bytes::{lines, parse_int, split, split_once};
+use std::string::{String, println};
+use std::test::{assert, assert_eq};
+
+// Prints the fields of `b` between commas, each in brackets, and their count.
+fn fields(b: &[u8]) with Alloc, Stdout {
+    let s = String::new();
+    let n = 0;
+    for f in split(b, b',') {
+        s.push_fmt(&f"[{f}]");
+        n +%= 1
+    };
+    println(&f"{n}:{s}")
+}
+
+// Prints the lines of `b`, each in angle brackets, and their count.
+fn text(b: &[u8]) with Alloc, Stdout {
+    let s = String::new();
+    let n = 0;
+    for l in lines(b) {
+        s.push_fmt(&f"<{l}>");
+        n +%= 1
+    };
+    println(&f"{n}:{s}")
+}
+
+// `key=value` as its key and the sum of the integers `value` lists between `+`.
+fn sum(b: &[u8]) with Stdout {
+    match split_once(b, b'=') {
+        Some((key, value)) => {
+            let t = 0;
+            for term in split(value, b'+') { t = t +% parse_int(term).unwrap_or(0) };
+            println(&f"[{key}] is {t}")
+        },
+        None => println(&f"no `=` in {b}"),
+    }
+}
+
+fn main() -> Int with Alloc, Panic, Stdout {
+    fields(b"");
+    fields(b"one");
+    fields(b"a,bb,ccc");
+    fields(b",a,,b,");
+    fields(b",,");
+    let it = split(b"x,y", b',');
+    let pulls = 0;
+    for _round in 0..5 { if it.next().is_some() { pulls = pulls +% 1 } };
+    println(&f"{pulls} of 5 pulls answered");
+
+    text(b"");
+    text(b"\n");
+    text(b"one\ntwo\n");
+    text(b"one\ntwo");
+    text(b"dos\r\nline\r\n\r\nend");
+    text(b"a\n\nb\n\n");
+    let cr = lines(b"mid\rdle\nlast\r");
+    let l = cr.next().expect("a first line");
+    assert_eq(l.len(), 7);
+    let l = cr.next().expect("a second line");
+    assert(l.len() == 5 && l[4] == b'\r', "a bare final `\\r` stays");
+    assert(cr.next().is_none() && cr.next().is_none(), "ended");
+
+    sum(b"total=1+20+300");
+    sum(b"=4");
+    sum(b"empty=");
+    sum(b"plain");
+    let Some((before, after)) = split_once(b"a=b=c", b'=') else { Panic.panic("a `=`") };
+    println(&f"{before} then {after}");
+    0
+}
+
+//> 1:[]
+//> 1:[one]
+//> 3:[a][bb][ccc]
+//> 5:[][a][][b][]
+//> 3:[][][]
+//> 2 of 5 pulls answered
+//> 0:
+//> 1:<>
+//> 2:<one><two>
+//> 2:<one><two>
+//> 4:<dos><line><><end>
+//> 4:<a><><b><>
+//> [total] is 321
+//> [] is 4
+//> [empty] is 0
+//> no `=` in plain
+//> a then b=c
+//> outcome: value 0
+//> trace:

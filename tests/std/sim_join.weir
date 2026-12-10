@@ -1,0 +1,60 @@
+// `std::task::Join` in a seeded `std::sim::world`, one schedule, so the trace pins the order.
+// A join that comes before its child has run parks the body until the child's `set` (`b` sleeps
+// first); one that comes after finds the value at once (the body sleeps longer than `a`). Two
+// children are joined in the opposite order to their spawn. A result with a destructor (`Tok`,
+// tracing `dN`) is the joiner's once joined, destroyed where its binding's block ends (`d1` after
+// `scope`); one set and never joined is destroyed with its `Join`, after the world has ended and
+// after the `Join`s declared later (`d3`, then `d2`). A `Join` is set and joined again.
+use std::time::{Clock};
+use std::task::{Join};
+use std::sim::{world, Draws};
+
+struct Tok: forget {
+    n: Int,
+} drop {
+    if self.n == 1 { event("d1") } else if self.n == 2 { event("d2") } else { event("d3") }
+}
+
+fn main() -> Int with Alloc, Lock, Panic {
+    let a: Join<Int> = Join::new();
+    let b: Join<Int> = Join::new();
+    let t1: Join<Tok> = Join::new();
+    let t2: Join<Tok> = Join::new();
+    let r: Join<Int> = Join::new();
+    let t3: Join<Tok> = Join::new();
+    let sum = world(0, Draws::Seed(1), || {
+        spawn(|| {
+            event("a sets");
+            a.set(1)
+        });
+        spawn(|| {
+            Clock.sleep(10);
+            event("b sets");
+            b.set(20)
+        });
+        spawn(|| t1.set(Tok { n: 1 }));
+        spawn(|| t2.set(Tok { n: 2 }));
+        spawn(|| t3.set(Tok { n: 3 }));
+        event("joining b");
+        let y = b.join();
+        event("b joined");
+        Clock.sleep(5);
+        event("joining a");
+        let x = a.join();
+        event("a joined");
+        {
+            let _t = t1.join();
+            event("scope")
+        };
+        spawn(|| r.set(100));
+        let first = r.join();
+        spawn(|| r.set(200));
+        let second = r.join();
+        x +% y +% first +% second
+    });
+    event("ended");
+    sum
+}
+
+//> outcome: value 321
+//> trace: joining b, a sets, b sets, b joined, joining a, a joined, scope, d1, ended, d3, d2

@@ -1,0 +1,81 @@
+// Callers indexing by what std's index-returning functions promise (R-EnsureFact payload
+// atoms), each in a function with no `Panic` in its row, so no index here is checked at run
+// time: `Buf::position`'s `Some(i) => i < self.len`; `binary_search_by`'s `Ok(i) => i < len`
+// and `Err(i) => i <= len` on a `Buf` and on a slice; `char::to_digit`'s `Some(d) => d < radix`;
+// and `scan::Bits::next`'s `Some(i) => i < 64`. A closure is bound to a local before the call:
+// a call with a closure literal for an argument assumes none of its callee's facts (R-EntryFact
+// clause 3), nor does one whose callee takes an `Ord` (`binary_search`, `_by_key`).
+use std::buf::{Buf};
+use std::cmp::{Ord};
+use std::scan::{bits};
+use std::slice::{binary_search_by};
+
+// The first even element, or 0.
+fn first_even(v: &Buf<u64>) -> u64 {
+    let even = |x: &u64| *x % 2 == 0;
+    match v.position(even) {
+        Some(i) => v[i],
+        None => 0,
+    }
+}
+
+// `x` if present, else the element `x` would go before, or 0 past the end.
+fn at_or_next(v: &Buf<u64>, x: u64) -> u64 {
+    let by = |e: &u64| e.cmp(&x);
+    match v.binary_search_by(by) {
+        Ok(i) => v[i],
+        Err(i) => if i < v.len() { v[i] } else { 0 },
+    }
+}
+
+// Inserting at the gap `binary_search_by` answers keeps `v` sorted, with no test before.
+fn insert_sorted(v: &mut Buf<u64>, x: u64) with Alloc {
+    let by = |e: &u64| e.cmp(&x);
+    if let Err(i) = v.binary_search_by(by) { v.insert(i, x) }
+}
+
+// How many elements of a sorted slice are below `x`, read as the prefix before its place.
+fn below(s: &[u64], x: u64) -> usize {
+    let by = |e: &u64| e.cmp(&x);
+    match binary_search_by(s, by) {
+        Ok(i) => {
+            let head = &s[..i];
+            head.len()
+        },
+        Err(i) => {
+            let head = &s[..i];
+            head.len()
+        },
+    }
+}
+
+const VALUES: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+
+// The value of a hexadecimal digit through a table of sixteen entries.
+fn digit(c: char) -> u8 {
+    match c.to_digit(16) {
+        Some(d) => VALUES[usize::from(d)],
+        None => 0,
+    }
+}
+
+const WEIGHTS: [u8; 64] = [1; 64];
+
+// One entry of a 64-entry table per set bit.
+fn per_bit(m: u64) -> usize {
+    let n: usize = 0;
+    for k in bits(m) { n +%= usize::from(WEIGHTS[k]) };
+    n
+}
+
+fn main() -> u64 with Alloc {
+    let v: Buf<u64> = Buf::new();
+    let xs: [u64; 5] = [9, 3, 7, 1, 4];
+    for x in &xs { insert_sorted(&mut v, *x) };
+    let s: [u64; 4] = [2, 4, 6, 8];
+    let n = first_even(&v) +% at_or_next(&v, 5) +% at_or_next(&v, 4);
+    n +% below(&s[..], 5).wrap::<u64>() +% u64::from(digit('b')) +% per_bit(5).wrap::<u64>()
+}
+
+//> outcome: value 30
+//> trace:

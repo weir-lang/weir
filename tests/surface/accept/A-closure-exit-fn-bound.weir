@@ -1,0 +1,63 @@
+// surface-only A-closure-exit-fn-bound ✅ `?` and `return` in a closure literal passed for an `Fn` bound leave the closure, as a hand-written `Fn1` impl's `call` does (reference.md §3.8): the bound fixes its result type, so `?` on an `Option` returns `None`, on a `Result` returns the `Err` converted by a `from` variant, and what the body owns at each exit is dropped there
+//~ OUTCOME value 1403
+//~ TRACE g, start, g, start, after, g, loop, h, h, g, loop, h, g
+use std::fun::{};
+
+struct Guard {
+    name: Str,
+} drop {
+    event(self.name)
+}
+
+enum AppError {
+    from Parse(Str),
+}
+
+fn half(n: Int) -> Option<Int> {
+    if n > 1 { Some(n -% 1) } else { None }
+}
+
+fn parse(n: Int) -> Result<Int, Str> {
+    if n > 1 { Ok(n +% 10) } else { Err("bad") }
+}
+
+fn try_one<F: Fn(Int) -> Result<Int, AppError>>(f: F, x: Int) -> Int with F::E {
+    match f(x) {
+        Ok(v) => v,
+        Err(AppError::Parse(_)) => 1,
+    }
+}
+
+fn twice<F: Fn(Int) -> Option<Int>>(f: F, x: Int, y: Int) -> Int with F::E {
+    f(x).unwrap_or(0) +% f(y).unwrap_or(0)
+}
+
+fn main() -> Int {
+    let k = 3;
+    // `?` on a `Result` whose error converts into the bound's `AppError`.
+    let a = try_one(|x| {
+        let _g = Guard { name: "g" };
+        Ok(parse(x)? +% k)
+    }, 1);
+    // `?` on an `Option`, `None` returned for 1.
+    let b = twice(|x| {
+        let _g = Guard { name: "g" };
+        event("start");
+        let y = half(x)?;
+        event("after");
+        Some(y +% k)
+    }, 1, 2);
+    // `return` in a loop, dropping the loop's `h` and the body's `g`.
+    let c = twice(|x: Int| -> Option<Int> {
+        let _g = Guard { name: "g" };
+        event("loop");
+        let i = 0;
+        while i < 5 {
+            let _h = Guard { name: "h" };
+            if i == x { return Some(i +% 1) };
+            i = i +% 1;
+        }
+        None
+    }, 1, 0);
+    a *% 1000 +% b *% 100 +% c
+}

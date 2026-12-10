@@ -1,0 +1,3889 @@
+//! TOML, as the Rust `toml` crate (1.2, TOML 1.1) and `toml_edit` (0.25) read and write it.
+//!
+//! - [`parse`] reads a document into a [`Table`], as `toml::from_str::<toml::Table>` does: TOML
+//!   1.1 (`\e` and `\xHH` escapes, optional seconds, newlines and a trailing comma in inline
+//!   tables), the same first error, and that error rendered as `toml::de::Error` renders it
+//!   ([`TomlError`]: `TOML parse error at line L, column C`, the line, a caret, the message).
+//!   Every value keeps its byte [`Span`], and every table entry its key's, so a typed reader
+//!   reports its own errors at the place serde would ([`TomlError::new`]).
+//! - [`to_string_pretty`] writes a table as `toml::to_string_pretty` does, and
+//!   [`push_string_value`], [`push_key`] and [`push_float`] write one string, key or float in the
+//!   form `toml_writer` picks.
+//! - [`Document`] edits a text in place, as `toml_edit::DocumentMut::insert` does at the root:
+//!   one `key = value` set, every other byte kept.
+//! - [`to_json`] converts a table as `serde_json::to_value(&table)` does, and
+//!   [`Value::unexpected`] names a value in serde's vocabulary (`std::json::DataError`) for a
+//!   typed reader's errors.
+//!
+//! A [`Table`] keeps its entries in the order the text gives them, as `toml` with its
+//! `preserve_order` feature does, behind a hash index (an `IndexMap`'s layout), so a lookup is
+//! O(1) expected at any width. Writing sorts keys bytewise, as the crate's default `BTreeMap`
+//! table iterates; equality compares tables as maps. Everything allocates in the region of the
+//! value it builds or is handed; nothing panics.
+// The reader is the crates' pipeline, ported: a lexer (tokens), an event parser that stops at
+// the first syntax error (`toml_parser` 1.1.5), then a builder over the events that decodes
+// keys and scalars and checks tables (`toml` 1.2.1's `de::parser`). A syntax error anywhere wins
+// over a decoding or table error, as it does there (the crate parses the whole token stream
+// before it builds). Errors are `Throw<Fail>` inside, a `Fail` being static text and a span, so
+// throwing allocates nothing; `read` catches the first and makes the `TomlError`.
+use buf::{Buf};
+use bytes::{contains, decimal_tail, ends_with, find, find_byte, hex_digit, is_ascii_alphanumeric, is_ascii_digit, parse_f64, starts_with};
+use clone::{Clone, CopyClone, DeriveClone};
+use cmp::{Eq, DeriveEq, Hasher};
+use debug::{Debug, DeriveDebug};
+use json::{Json, Map, Number, Unexpected};
+use math::{};
+use num::{};
+use option::{};
+use result::{catch};
+use string::{String, Display, Fmt, Utf8View, put_char, put_f64_plain, put_str, put_utf8_lossy};
+use tuple::{};
+
+// ---------------------------------------------------------------------------------------------
+// The value tree.
+
+/// A byte range of the parsed text, `start..end`: where a value, a key or a table header is.
+pub struct Span: copy {
+    /// The first byte.
+    pub start: usize,
+    /// The byte after the last.
+    pub end: usize,
+}
+
+impl Span {
+    /// The empty span at `at`: what a value built by hand carries.
+    pub fn at(at: usize) -> Span {
+        Span { start: at, end: at }
+    }
+}
+
+impl Eq for Span = DeriveEq;
+
+impl Clone for Span = CopyClone;
+
+/// Rust's `Range` text, `3..5`.
+impl Debug for Span {
+    fn debug(&self) with Fmt {
+        self.start.debug();
+        put_str("..");
+        self.end.debug()
+    }
+}
+
+/// A calendar date of a TOML date-time (`toml_datetime::Date`).
+pub struct Date: copy {
+    /// The year, 0 to 9999.
+    pub year: u16,
+    /// The month, 1 to 12.
+    pub month: u8,
+    /// The day of the month, 1 to 31.
+    pub day: u8,
+}
+
+impl Eq for Date = DeriveEq;
+
+impl Clone for Date = CopyClone;
+
+impl Debug for Date = DeriveDebug;
+
+/// A time of day of a TOML date-time (`toml_datetime::Time`): seconds are optional in TOML 1.1.
+pub struct Time: copy {
+    /// The hour, 0 to 23.
+    pub hour: u8,
+    /// The minute, 0 to 59.
+    pub minute: u8,
+    /// The second, 0 to 60, if the text has one.
+    pub second: Option<u8>,
+    /// The fraction of a second in nanoseconds, if the text has one (digits past the ninth are
+    /// dropped).
+    pub nanosecond: Option<u32>,
+}
+
+impl Eq for Time = DeriveEq;
+
+impl Clone for Time = CopyClone;
+
+impl Debug for Time = DeriveDebug;
+
+/// A date-time's offset from UTC (`toml_datetime::Offset`).
+pub enum Offset: copy {
+    /// `Z`: UTC.
+    Z,
+    /// Minutes east of UTC, `-1439..=1439`.
+    Custom(i16),
+}
+
+impl Eq for Offset = DeriveEq;
+
+impl Clone for Offset = CopyClone;
+
+/// The derived text of Rust's struct variant: `Z`, `Custom { minutes: -420 }`.
+impl Debug for Offset {
+    fn debug(&self) with Fmt {
+        match self {
+            Offset::Z => put_char('Z'),
+            Offset::Custom(m) => {
+                put_str("Custom { minutes: ");
+                m.debug();
+                put_str(" }")
+            },
+        }
+    }
+}
+
+/// A TOML date-time, as `toml_datetime::Datetime`: an offset date-time (all three parts), a
+/// local date-time (no offset), a local date or a local time. `Display` writes its canonical
+/// text.
+pub struct Datetime: copy {
+    /// The date, if any.
+    pub date: Option<Date>,
+    /// The time, if any.
+    pub time: Option<Time>,
+    /// The offset, only with a date and a time.
+    pub offset: Option<Offset>,
+}
+
+impl Eq for Datetime = DeriveEq;
+
+impl Clone for Datetime = CopyClone;
+
+/// Why a text is not a date-time ([`Datetime::parse`]): `toml_datetime`'s message, such as
+/// `invalid date, expected month between 01 and 12`.
+pub struct DatetimeParseError: copy {
+    what: Str,
+}
+
+impl DatetimeParseError {
+    /// The message.
+    pub fn message(&self) -> Str {
+        self.what
+    }
+}
+
+impl Eq for DatetimeParseError = DeriveEq;
+
+impl Clone for DatetimeParseError = CopyClone;
+
+impl Debug for DatetimeParseError = DeriveDebug;
+
+/// The message.
+impl Display for DatetimeParseError {
+    fn fmt(&self) with Fmt {
+        put_str(self.what)
+    }
+}
+
+/// A TOML value (`toml::Value`).
+pub enum Value {
+    /// A string.
+    String(String),
+    /// An integer: TOML's are 64-bit signed.
+    Integer(i64),
+    /// A float.
+    Float(f64),
+    /// `true` or `false`.
+    Boolean(Bool),
+    /// A date-time.
+    Datetime(Datetime),
+    /// An array.
+    Array(Array),
+    /// A table.
+    Table(Table),
+}
+
+impl Clone for Value = DeriveClone;
+
+/// Rust's derived text: `Integer(1)`, `String("x")`, `Table({"a": Boolean(true)})`.
+impl Debug for Value = DeriveDebug;
+
+/// A value and where it is in the text: an array's element.
+pub struct Item {
+    /// The value.
+    pub value: Value,
+    /// Its span (empty for a value built by hand; a `[[header]]`'s for its table).
+    pub span: Span,
+}
+
+impl Clone for Item = DeriveClone;
+
+/// An array (`toml::Array`), its elements with their spans. `[[name]]` headers build an array
+/// of tables.
+pub struct Array {
+    /// The elements in order.
+    pub items: Buf<Item>,
+    of_tables: Bool,
+}
+
+impl Clone for Array = DeriveClone;
+
+/// A table entry: the key (decoded), its span, the value and its span. A table's span is its
+/// header (`[name]`, `[[name]]`), its braces, or the key that made it implicitly.
+pub struct Entry {
+    /// The key, decoded (`"a b"` is `a b`).
+    pub key: String,
+    /// Where the key is written.
+    pub key_span: Span,
+    /// The value.
+    pub value: Value,
+    /// Where the value is written.
+    pub span: Span,
+}
+
+impl Clone for Entry = DeriveClone;
+
+// Past this many entries a table keeps a hash index; up to it, a scan of the keys is cheaper.
+const SMALL: usize = 8;
+
+// An empty slot of the index.
+const NONE: u32 = 4294967295;
+
+/// A table (`toml::Table`): its entries in the order the text gives them (or the order they
+/// were inserted), each key once. The root table's span is `0..0`, as the crate gives it.
+// `index` is empty up to `SMALL` entries, else an open-addressing table (linear probing, a power
+// of two of slots, at most half full) of entry positions by the hash of their key: an
+// `IndexMap`'s layout. `implicit`, `dotted` and `inline` are the builder's (`toml_edit`'s
+// flags): a table made by a dotted key or a header path, by a dotted key, or by braces.
+pub struct Table {
+    entries: Buf<Entry>,
+    index: Buf<u32>,
+    implicit: Bool,
+    dotted: Bool,
+    inline: Bool,
+}
+
+impl Clone for Table = DeriveClone;
+
+// The hash of a key's bytes, the index's.
+fn key_hash(k: &[u8]) -> usize {
+    let h = Hasher::new();
+    h.write_bytes(k);
+    h.finish().wrap::<usize>()
+}
+
+impl Table {
+    /// The number of entries.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Whether the table has no entries.
+    pub fn is_empty(&self) -> Bool {
+        self.entries.len() == 0
+    }
+
+    /// The entries, in order.
+    pub fn entries(&self) -> &{self} Slice<Entry> {
+        &self.entries[..]
+    }
+
+    // Whether entry `i` is named `key`.
+    fn key_is(&self, i: usize, key: &[u8]) -> Bool {
+        if i < self.entries.len() {
+            let e = self.entries.get_ref(i);
+            e.key.as_bytes() == key
+        } else {
+            false
+        }
+    }
+
+    // The position of the entry named `key`.
+    fn find(&self, key: &[u8]) -> Option<usize> ensures Some(i) => i < self.entries.len {
+        let n = self.index.len();
+        if n == 0 {
+            for i in 0..self.entries.len() { if self.key_is(i, key) { return Some(i) } }
+            return None
+        }
+        let mask = n -% 1;
+        let s = key_hash(key) & mask;
+        for _ in 0..n {
+            if s < n {
+                let v = self.index.get(s);
+                if v == NONE { return None }
+                let i = usize::from(v);
+                if i < self.entries.len() && self.key_is(i, key) { return Some(i) }
+            }
+            s = (s +% 1) & mask;
+        }
+        None
+    }
+
+    /// The value of `key`.
+    pub fn get(&self, key: &[u8]) -> Option<&{self} Value> {
+        match self.find(key) {
+            Some(i) => Some(&self.entries.get_ref(i).value),
+            _ => None,
+        }
+    }
+
+    /// The value of `key`, to change it.
+    pub fn get_mut(&mut self, key: &[u8]) -> Option<&{self} mut Value> {
+        match self.find(key) {
+            Some(i) => Some(&mut self.entries.get_mut(i).value),
+            _ => None,
+        }
+    }
+
+    /// The entry of `key`: its value with the key's and the value's spans.
+    pub fn get_entry(&self, key: &[u8]) -> Option<&{self} Entry> {
+        match self.find(key) {
+            Some(i) => Some(self.entries.get_ref(i)),
+            _ => None,
+        }
+    }
+
+    /// Whether an entry is named `key`.
+    pub fn contains_key(&self, key: &[u8]) -> Bool {
+        self.find(key).is_some()
+    }
+
+    // The entry positions in key order (bytewise, as Rust orders `String`s): the order the
+    // crate's `BTreeMap` table is written in.
+    fn sorted<r>(&self) -> Buf<usize> in r with Alloc in r {
+        let idx: Buf<usize> in r = Buf::with_capacity(self.entries.len());
+        for i in 0..self.entries.len() { idx.push(i) }
+        idx.sort_by(|a, b| self.key_less(*a, *b));
+        idx
+    }
+
+    fn key_less(&self, a: usize, b: usize) -> Bool {
+        let n = self.entries.len();
+        if a < n && b < n {
+            let x = self.entries.get_ref(a);
+            let y = self.entries.get_ref(b);
+            x.key.as_bytes() < y.key.as_bytes()
+        } else {
+            false
+        }
+    }
+
+    // Records every entry in an index of empty slots.
+    fn refill(&mut self) {
+        for i in 0..self.entries.len() {
+            let e = self.entries.get_ref(i);
+            let h = key_hash(e.key.as_bytes());
+            self.index_put(h, i);
+        }
+    }
+
+    // Records entry `i`, whose key hashes to `h`, in an index with a free slot.
+    fn index_put(&mut self, h: usize, i: usize) {
+        let n = self.index.len();
+        let mask = n -% 1;
+        let s = h & mask;
+        for _ in 0..n {
+            if s < n && self.index.get(s) == NONE {
+                self.index.replace_at(s, i.wrap::<u32>());
+                return
+            }
+            s = (s +% 1) & mask;
+        }
+    }
+}
+
+impl<r> Table in r {
+    /// An empty table.
+    pub fn new() -> Table in r with Alloc in r {
+        Table {
+            entries: Buf::new(),
+            index: Buf::new(),
+            implicit: false,
+            dotted: false,
+            inline: false,
+        }
+    }
+
+    // An empty table the builder makes for a header path or a dotted key.
+    fn implicit(dotted: Bool, inline: Bool) -> Table in r with Alloc in r {
+        Table { entries: Buf::new(), index: Buf::new(), implicit: true, dotted, inline }
+    }
+
+    // Indexes the entries afresh in `slots` slots (a power of two, at least twice the entries).
+    fn reindex(&mut self, slots: usize) with Alloc in r {
+        let fresh: Buf<u32> in r = Buf::with_capacity(slots);
+        for _ in 0..slots { fresh.push(NONE) }
+        replace(&mut self.index, fresh);
+        self.refill();
+    }
+
+    // Appends `e`, whose key is not in the table, and answers it.
+    fn push_entry(&mut self, e: Entry in r) -> &{self} mut Entry in r with Alloc in r {
+        let n = self.entries.len();
+        if n >= SMALL {
+            let slots = self.index.len();
+            if (n +% 1) *% 2 > slots {
+                let want: usize = 32;
+                while want < (n +% 1) *% 2 { want = want *% 2 }
+                self.reindex(want);
+            }
+            self.index_put(key_hash(e.key.as_bytes()), n);
+        }
+        self.entries.push_mut(e)
+    }
+
+    /// Sets `key = value`, as `toml::Table::insert` does: an existing key keeps its place and
+    /// its key span, and its old value is answered; a new one goes last, its spans empty.
+    pub fn insert(&mut self, key: String in r, value: Value in r) -> Option<Value in r> with
+        Alloc in r,
+    {
+        match self.find(key.as_bytes()) {
+            Some(i) => { Some(replace(&mut self.entries.get_mut(i).value, value)) },
+            _ => {
+                self.push_entry(Entry { key, key_span: Span::at(0), value, span: Span::at(0) });
+                None
+            },
+        }
+    }
+
+    /// The value of `key`, or `value` set for it, last, when there is none: `HashMap`'s
+    /// `get_or_insert`, one lookup; on a hit `key` and `value` are dropped.
+    pub fn get_or_insert(
+        &mut self,
+        key: String in r,
+        value: Value in r,
+    ) -> &{self} mut Value in r with Alloc in r {
+        if let Some(i) = self.find(key.as_bytes()) { return &mut self.entries.get_mut(i).value };
+        &mut self.push_entry(Entry { key, key_span: Span::at(0), value, span: Span::at(0) }).value
+    }
+
+    /// The value of `key`, or the one `make()` answers set for it, last, when there is none:
+    /// `HashMap`'s `get_or_insert_with`, one lookup; on a hit `key` is dropped and `make` does
+    /// not run.
+    pub fn get_or_insert_with(
+        &mut self,
+        key: String in r,
+        make: fn() -> Value in r,
+    ) -> &{self} mut Value in r with Alloc in r {
+        if let Some(i) = self.find(key.as_bytes()) { return &mut self.entries.get_mut(i).value };
+        let value = make();
+        &mut self.push_entry(Entry { key, key_span: Span::at(0), value, span: Span::at(0) }).value
+    }
+
+    /// The value of `key`, or, when there is none, the one `make()` answers set for it, last:
+    /// `HashMap`'s `get_or_insert_from`, the owned `String` copied from `key` only on a miss, so
+    /// a hit allocates nothing and `make` does not run. One lookup. `key` is borrowed text
+    /// already known to be UTF-8 (`Utf8View::of_str("name")`, `s.as_view()`, or bytes checked by
+    /// `Utf8View::new`), and the table makes the key from it, so the entry is always under `key`
+    /// and no key is held twice.
+    pub fn get_or_insert_from(
+        &mut self,
+        key: Utf8View,
+        make: fn() -> Value in r,
+    ) -> &{self} mut Value in r with Alloc in r {
+        if let Some(i) = self.find(key.bytes()) { return &mut self.entries.get_mut(i).value };
+        let value = make();
+        let k: String in r = String::with_capacity(key.len());
+        let _ = k.push_view(key, 0, key.len());
+        &mut self.push_entry(Entry {
+            key: k,
+            key_span: Span::at(0),
+            value,
+            span: Span::at(0),
+        }).value
+    }
+
+    /// Takes out the entry of `key` and answers its value, keeping the others in order
+    /// (`IndexMap::shift_remove`, which `toml`'s ordered table calls): O(n).
+    pub fn remove(&mut self, key: &[u8]) -> Option<Value in r> with Free in r {
+        match self.find(key) {
+            Some(i) => {
+                let Entry { key: _key, key_span: _key_span, value, span: _span } = self.entries.remove(
+                    i,
+                );
+                if self.index.len() > 0 {
+                    self.index.fill(NONE);
+                    self.refill();
+                }
+                Some(value)
+            },
+            _ => None,
+        }
+    }
+}
+
+impl<r> Array in r {
+    /// An empty array.
+    pub fn new() -> Array in r with Alloc in r {
+        Array { items: Buf::new(), of_tables: false }
+    }
+
+    /// Appends `value`, its span empty.
+    pub fn push(&mut self, value: Value in r) with Alloc in r {
+        self.items.push(Item { value, span: Span::at(0) })
+    }
+}
+
+impl Array {
+    /// The number of elements.
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    /// Whether the array has no elements.
+    pub fn is_empty(&self) -> Bool {
+        self.items.len() == 0
+    }
+
+    /// Element `i`'s value.
+    pub fn get(&self, i: usize) -> Option<&{self} Value> {
+        if i < self.items.len() { Some(&self.items.get_ref(i).value) } else { None }
+    }
+}
+
+impl Value {
+    /// The crate's `type_str`: `string`, `integer`, `float`, `boolean`, `datetime`, `array`,
+    /// `table`.
+    pub fn type_str(&self) -> Str {
+        match self {
+            Value::String(_) => "string",
+            Value::Integer(_) => "integer",
+            Value::Float(_) => "float",
+            Value::Boolean(_) => "boolean",
+            Value::Datetime(_) => "datetime",
+            Value::Array(_) => "array",
+            Value::Table(_) => "table",
+        }
+    }
+
+    /// The string, if this is one.
+    pub fn as_str(&self) -> Option<&{self} String> {
+        match self {
+            Value::String(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    /// The integer, if this is one.
+    pub fn as_integer(&self) -> Option<i64> {
+        match self {
+            Value::Integer(i) => Some(*i),
+            _ => None,
+        }
+    }
+
+    /// The float, if this is one.
+    pub fn as_float(&self) -> Option<f64> {
+        match self {
+            Value::Float(f) => Some(*f),
+            _ => None,
+        }
+    }
+
+    /// The boolean, if this is one.
+    pub fn as_bool(&self) -> Option<Bool> {
+        match self {
+            Value::Boolean(b) => Some(*b),
+            _ => None,
+        }
+    }
+
+    /// The date-time, if this is one.
+    pub fn as_datetime(&self) -> Option<Datetime> {
+        match self {
+            Value::Datetime(d) => Some(*d),
+            _ => None,
+        }
+    }
+
+    /// The array, if this is one.
+    pub fn as_array(&self) -> Option<&{self} Array> {
+        match self {
+            Value::Array(a) => Some(a),
+            _ => None,
+        }
+    }
+
+    /// The table, if this is one.
+    pub fn as_table(&self) -> Option<&{self} Table> {
+        match self {
+            Value::Table(t) => Some(t),
+            _ => None,
+        }
+    }
+
+    /// Whether this is a table.
+    pub fn is_table(&self) -> Bool {
+        match self {
+            Value::Table(_) => true,
+            _ => false,
+        }
+    }
+}
+
+/// `toml::Value`'s `PartialEq`: spans and key order ignored (tables are maps), floats by `==`
+/// (so `nan` is unequal to itself).
+impl Eq for Value {
+    fn eq(&self, o: &Value) -> Bool {
+        match (self, o) {
+            (Value::String(a), Value::String(b)) => a.as_bytes() == b.as_bytes(),
+            (Value::Integer(a), Value::Integer(b)) => *a == *b,
+            (Value::Float(a), Value::Float(b)) => *a == *b,
+            (Value::Boolean(a), Value::Boolean(b)) => *a == *b,
+            (Value::Datetime(a), Value::Datetime(b)) => a == b,
+            (Value::Array(a), Value::Array(b)) => a == b,
+            (Value::Table(a), Value::Table(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+/// Arrays are equal when their values are, in order (spans ignored).
+impl Eq for Array {
+    fn eq(&self, o: &Array) -> Bool {
+        let n = self.items.len();
+        if n != o.items.len() { return false }
+        for i in 0..n {
+            if i < o.items.len() && !(self.items.get_ref(i).value == o.items.get_ref(i).value) {
+                return false
+            }
+        }
+        true
+    }
+}
+
+/// Tables are equal when they hold the same keys with equal values, in any order.
+impl Eq for Table {
+    fn eq(&self, o: &Table) -> Bool {
+        if self.entries.len() != o.entries.len() { return false }
+        for e in &self.entries {
+            match o.get(e.key.as_bytes()) {
+                Some(v) => if !(e.value == *v) { return false },
+                None => return false,
+            }
+        }
+        true
+    }
+}
+
+/// A `Vec<Value>`'s text: `[Integer(1), String("a")]`.
+impl Debug for Array {
+    fn debug(&self) with Fmt {
+        put_char('[');
+        for i in 0..self.items.len() {
+            if i > 0 { put_str(", ") }
+            self.items.get_ref(i).value.debug();
+        }
+        put_char(']')
+    }
+}
+
+/// A map's text, in the table's order: `{"a": Integer(1)}`.
+impl Debug for Table {
+    fn debug(&self) with Fmt {
+        put_char('{');
+        for i in 0..self.entries.len() {
+            if i > 0 { put_str(", ") }
+            let e = self.entries.get_ref(i);
+            e.key.debug();
+            put_str(": ");
+            e.value.debug();
+        }
+        put_char('}')
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Errors.
+
+// The reader's first error: the crate's message as `desc` then `, expected <exp>` unless `exp`
+// is empty (the crate's `None`; its empty list is written `nothing`), and the span it points
+// at (none for the crate's span-less errors). Static text, so a throw allocates nothing.
+struct Fail: copy {
+    desc: Str,
+    exp: Str,
+    span: Option<Span>,
+}
+
+fn fail(desc: Str, exp: Str, at: Span) -> Fail {
+    Fail { desc, exp, span: Some(at) }
+}
+
+fn sp(start: usize, end: usize) -> Span {
+    Span { start, end }
+}
+
+/// An error in a TOML text, as `toml::de::Error` (and `toml_edit::TomlError`) carries one: the
+/// message, the span it points at, and a copy of the text, which `Display` quotes:
+///
+/// ```text
+/// TOML parse error at line 2, column 5
+///   |
+/// 2 | b = = 2
+///   |     ^
+/// extra `=`, expected nothing
+/// ```
+///
+/// with the final newline the crate writes. Without a span it is the message and a newline.
+pub struct TomlError {
+    message: String,
+    span: Option<Span>,
+    input: Buf<u8>,
+}
+
+impl<r> TomlError in r {
+    /// An error about `input` (the whole text) pointing at `span`: how a typed reader reports
+    /// what serde reports through the crate (`unknown field`, `invalid type`), at the key's span
+    /// for an unknown field, the value's for a wrong value, the table's for a missing field.
+    pub fn new(message: String in r, span: Option<Span>, input: &[u8]) -> TomlError in r with
+        Alloc in r,
+    {
+        let copy: Buf<u8> in r = Buf::with_capacity(input.len());
+        copy.extend_from_bytes(input);
+        TomlError { message, span, input: copy }
+    }
+}
+
+impl TomlError {
+    /// The message alone.
+    pub fn message(&self) -> &{self} String {
+        &self.message
+    }
+
+    /// Where the error points.
+    pub fn span(&self) -> Option<Span> {
+        self.span
+    }
+}
+
+/// The crate's rendering: where (line and column, 1-based, the column in chars), the line, a
+/// caret under the span (`^` per byte, at least one, up to the line's end), the message.
+impl Display for TomlError {
+    fn fmt(&self) with Fmt {
+        if let Some(at) = self.span {
+            let input = self.input.as_bytes();
+            let (line, column) = translate_position(input, at.start);
+            let line_num = line +% 1;
+            let gutter = decimal_width(line_num);
+            let content = nth_line(input, line);
+            let width = if at.end > at.start { at.end -% at.start } else { 0 };
+            let room = if content.len() > column { content.len() -% column } else { 0 };
+            let highlight = if width < room { width } else { room };
+            put_str("TOML parse error at line ");
+            put_usize(line_num);
+            put_str(", column ");
+            put_usize(column +% 1);
+            put_char('\n');
+            for _ in 0..gutter +% 1 { put_char(' ') }
+            put_str("|\n");
+            put_usize(line_num);
+            put_str(" | ");
+            put_utf8_lossy(content);
+            put_char('\n');
+            for _ in 0..gutter +% 1 { put_char(' ') }
+            put_char('|');
+            for _ in 0..column +% 1 { put_char(' ') }
+            put_char('^');
+            for _ in 1..highlight { put_char('^') }
+            put_char('\n');
+        }
+        put_utf8_lossy(self.message.as_bytes());
+        put_char('\n')
+    }
+}
+
+/// `TomlError { message: "invalid key", span: Some(0..1) }`: the fields Rust's derive on the
+/// crate's error writes, but the copy of the text, whose line `Display` quotes; so
+/// `parse(text).expect("a config")` shows why it failed.
+impl Debug for TomlError {
+    fn debug(&self) with Fmt {
+        put_str("TomlError { message: ");
+        self.message.debug();
+        put_str(", span: ");
+        self.span.debug();
+        put_str(" }")
+    }
+}
+
+// Writes `n` in decimal.
+fn put_usize(n: usize) with Fmt {
+    let d = [0u8; 21];
+    let k = decimal_tail(&mut d, false, u64::from(n));
+    put_utf8_lossy(&d[k..])
+}
+
+// The number of decimal digits of `n`.
+fn decimal_width(n: usize) -> usize {
+    let w: usize = 1;
+    let m = n;
+    while 10 <= m {
+        m /= 10;
+        w +%= 1;
+    }
+    w
+}
+
+// `b[lo..hi]`, empty when the range is not inside `b`.
+fn slice(b: &[u8], lo: usize, hi: usize) -> &[u8] {
+    if lo <= hi && hi <= b.len() { &b[lo..hi] } else { &b[0..0] }
+}
+
+// Line `n` (0-based) of `input`, split at `\n` (a `\r` before it stays, as the crate's does).
+fn nth_line(input: &[u8], n: usize) -> &[u8] {
+    let line: usize = 0;
+    let start: usize = 0;
+    while line < n {
+        match find_byte(slice(input, start, input.len()), b'\n') {
+            Some(k) => start = start +% k +% 1,
+            None => return slice(input, 0, 0),
+        }
+        line +%= 1;
+    }
+    let rest = slice(input, start, input.len());
+    match find_byte(rest, b'\n') {
+        Some(k) => slice(rest, 0, k),
+        None => rest,
+    }
+}
+
+// The crate's `translate_position`: the 0-based line and column (in chars, when the line up to
+// the index is whole UTF-8; else in bytes) of byte `index`; past the end, the column runs on.
+fn translate_position(input: &[u8], index: usize) -> (usize, usize) {
+    let n = input.len();
+    if n == 0 { return (0, index) }
+    let safe = if index < n { index } else { n -% 1 };
+    let past = index -% safe;
+    let line_start: usize = 0;
+    let line: usize = 0;
+    for i in 0..safe {
+        if i < n && input[i] == b'\n' {
+            line_start = i +% 1;
+            line +%= 1;
+        }
+    }
+    let upto = slice(input, line_start, safe +% 1);
+    let column = if Utf8View::new(upto).is_ok() {
+        char_count(upto) -% 1
+    } else {
+        safe -% line_start
+    };
+    (line, column +% past)
+}
+
+// The chars of UTF-8 text: its bytes that are not continuation bytes.
+fn char_count(b: &[u8]) -> usize {
+    let k: usize = 0;
+    for i in 0..b.len() { if b[i] & 0xC0 != 0x80 { k +%= 1 } }
+    k
+}
+
+// ---------------------------------------------------------------------------------------------
+// Date-times: `toml_datetime`'s `FromStr` and `Display`.
+
+enum Dk: copy {
+    Digits,
+    Dash,
+    Colon,
+    Dot,
+    T,
+    Space,
+    Z,
+    Plus,
+    Unknown,
+}
+
+impl Eq for Dk = DeriveEq;
+
+struct Dtok: copy {
+    kind: Dk,
+    start: usize,
+    end: usize,
+}
+
+// The date-time lexer's next token from `s[*i..]`.
+fn dt_next(s: &[u8], i: &mut usize) -> Option<Dtok> {
+    let at = *i;
+    if at >= s.len() { return None }
+    let c = s[at];
+    let (kind, end) = match c {
+        b'0'..=b'9' => {
+            let e = at;
+            while e < s.len() && b'0' <= s[e] && s[e] <= b'9' { e +%= 1 }
+            (Dk::Digits, e)
+        },
+        b'-' => (Dk::Dash, at +% 1),
+        b':' => (Dk::Colon, at +% 1),
+        b'T' | b't' => (Dk::T, at +% 1),
+        b' ' => (Dk::Space, at +% 1),
+        b'Z' | b'z' => (Dk::Z, at +% 1),
+        b'+' => (Dk::Plus, at +% 1),
+        b'.' => (Dk::Dot, at +% 1),
+        _ => (Dk::Unknown, s.len()),
+    };
+    *i = end;
+    Some(Dtok { kind, start: at, end })
+}
+
+// The decimal value of `s[t.start..t.end]` (a width checked first, so at most 4 digits).
+fn dt_num(s: &[u8], t: Dtok) -> u32 {
+    let v: u32 = 0;
+    for k in t.start..t.end { if k < s.len() { v = v *% 10 +% u32::from(s[k] -% b'0') } }
+    v
+}
+
+// A token of kind `k`, else the error `msg`.
+fn dt_want(t: Option<Dtok>, k: Dk, msg: Str) -> Result<Dtok, DatetimeParseError> {
+    match t {
+        Some(t) if t.kind == k => Ok(t),
+        _ => Err(DatetimeParseError { what: msg }),
+    }
+}
+
+fn dt_err(msg: Str) -> Result<Datetime, DatetimeParseError> {
+    Err(DatetimeParseError { what: msg })
+}
+
+impl Datetime {
+    /// Parses `s` as `toml_datetime`'s `FromStr` does, with its messages (`invalid date,
+    /// expected month between 01 and 12`, `invalid datetime`): `T`, `t` or a space between date
+    /// and time, `Z` or `z`, seconds optional.
+    pub fn parse(s: &[u8]) -> Result<Datetime, DatetimeParseError> {
+        let date: Option<Date> = None;
+        let time: Option<Time> = None;
+        let offset: Option<Offset> = None;
+        let i: usize = 0;
+        let digits = dt_want(
+            dt_next(s, &mut i),
+            Dk::Digits,
+            "invalid datetime, expected year or hour",
+        )?;
+        let Some(sep) = dt_next(s, &mut i) else {
+            return dt_err("invalid datetime, expected `-` (YYYY-MM) or `:` (HH:MM)")
+        };
+        match sep.kind {
+            Dk::Dash => {
+                let year = digits;
+                let month = dt_want(
+                    dt_next(s, &mut i),
+                    Dk::Digits,
+                    "invalid date, expected month",
+                )?;
+                dt_want(dt_next(s, &mut i), Dk::Dash, "invalid date, expected `-` (MM-DD)")?;
+                let day = dt_want(dt_next(s, &mut i), Dk::Digits, "invalid date, expected day")?;
+                if year.end -% year.start != 4 {
+                    return dt_err("invalid date, expected a four-digit year (YYYY)")
+                }
+                if month.end -% month.start != 2 {
+                    return dt_err("invalid date, expected a two-digit month (MM)")
+                }
+                if day.end -% day.start != 2 {
+                    return dt_err("invalid date, expected a two-digit day (DD)")
+                }
+                let y = dt_num(s, year);
+                let m = dt_num(s, month);
+                let d = dt_num(s, day);
+                if m < 1 || m > 12 {
+                    return dt_err("invalid date, expected month between 01 and 12")
+                }
+                let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+                let (max, msg) = match m {
+                    2 => if leap {
+                        (29u32, "invalid date, expected day between 01 and 29")
+                    } else {
+                        (28u32, "invalid date, expected day between 01 and 28")
+                    },
+                    4 | 6 | 9 | 11 => (30u32, "invalid date, expected day between 01 and 30"),
+                    _ => (31u32, "invalid date, expected day between 01 and 31"),
+                };
+                if d < 1 || d > max { return dt_err(msg) }
+                date = Some(Date {
+                    year: y.wrap::<u16>(),
+                    month: m.wrap::<u8>(),
+                    day: d.wrap::<u8>(),
+                });
+            },
+            Dk::Colon => i = 0,
+            _ => return dt_err("invalid datetime, expected `-` (YYYY-MM) or `:` (HH:MM)"),
+        }
+        let partial_time = if date.is_some() {
+            match dt_next(s, &mut i) {
+                Some(t) if t.kind == Dk::T || t.kind == Dk::Space => true,
+                Some(_) => return dt_err("invalid date-time, expected `T` between date and time"),
+                None => false,
+            }
+        } else {
+            true
+        };
+        if partial_time {
+            let hour = dt_want(dt_next(s, &mut i), Dk::Digits, "invalid time, expected hour")?;
+            dt_want(dt_next(s, &mut i), Dk::Colon, "invalid time, expected `:` (HH:MM)")?;
+            let minute = dt_want(dt_next(s, &mut i), Dk::Digits, "invalid time, expected minute")?;
+            let peek = i;
+            let second = match dt_next(s, &mut peek) {
+                Some(t) if t.kind == Dk::Colon => {
+                    i = peek;
+                    Some(dt_want(dt_next(s, &mut i), Dk::Digits, "invalid time, expected second")?)
+                },
+                _ => None,
+            };
+            let peek2 = i;
+            let nanos = if second.is_some() {
+                match dt_next(s, &mut peek2) {
+                    Some(t) if t.kind == Dk::Dot => {
+                        i = peek2;
+                        Some(
+                            dt_want(
+                                dt_next(s, &mut i),
+                                Dk::Digits,
+                                "invalid time, expected nanosecond",
+                            )?,
+                        )
+                    },
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            if hour.end -% hour.start != 2 {
+                return dt_err("invalid time, expected a two-digit hour (HH)")
+            }
+            if minute.end -% minute.start != 2 {
+                return dt_err("invalid time, expected a two-digit minute (MM)")
+            }
+            if let Some(sec) = second {
+                if sec.end -% sec.start != 2 {
+                    return dt_err("invalid time, expected a two-digit second (SS)")
+                }
+            }
+            let h = dt_num(s, hour);
+            let mi = dt_num(s, minute);
+            let se = match second {
+                Some(t) => Some(dt_num(s, t).wrap::<u8>()),
+                None => None,
+            };
+            let ns = match nanos {
+                Some(t) => Some(nanoseconds(s, t)),
+                None => None,
+            };
+            if h > 23 { return dt_err("invalid time, expected hour between 00 and 23") }
+            if mi > 59 { return dt_err("invalid time, expected minute between 00 and 59") }
+            if se.unwrap_or(0) > 60 {
+                return dt_err("invalid time, expected second between 00 and 60")
+            }
+            time = Some(Time {
+                hour: h.wrap::<u8>(),
+                minute: mi.wrap::<u8>(),
+                second: se,
+                nanosecond: ns,
+            });
+        }
+        if date.is_some() && time.is_some() {
+            match dt_next(s, &mut i) {
+                Some(t) if t.kind == Dk::Z => offset = Some(Offset::Z),
+                Some(t) if t.kind == Dk::Plus || t.kind == Dk::Dash => {
+                    let negative = t.kind == Dk::Dash;
+                    let hours = dt_want(
+                        dt_next(s, &mut i),
+                        Dk::Digits,
+                        "invalid offset, expected hour",
+                    )?;
+                    dt_want(dt_next(s, &mut i), Dk::Colon, "invalid offset, expected `:` (HH:MM)")?;
+                    let minutes = dt_want(
+                        dt_next(s, &mut i),
+                        Dk::Digits,
+                        "invalid offset, expected minute",
+                    )?;
+                    if hours.end -% hours.start != 2 {
+                        return dt_err("invalid offset, expected a two-digit hour (HH)")
+                    }
+                    if minutes.end -% minutes.start != 2 {
+                        return dt_err("invalid offset, expected a two-digit minute (MM)")
+                    }
+                    let oh = dt_num(s, hours);
+                    let om = dt_num(s, minutes);
+                    if oh > 23 { return dt_err("invalid offset, expected hours between 00 and 23") }
+                    if om > 59 {
+                        return dt_err("invalid offset, expected minutes between 00 and 59")
+                    }
+                    let total = (oh *% 60 +% om).wrap::<i16>();
+                    offset = Some(Offset::Custom(if negative { 0 -% total } else { total }));
+                },
+                Some(_) => return dt_err("invalid offset, expected `Z`, +OFFSET, -OFFSET"),
+                None => {},
+            }
+        }
+        if i < s.len() { return dt_err("invalid datetime") }
+        Ok(Datetime { date, time, offset })
+    }
+}
+
+// The crate's `s_to_nanoseconds`: the first nine fraction digits, as nanoseconds.
+fn nanoseconds(s: &[u8], t: Dtok) -> u32 {
+    let v: u32 = 0;
+    let p: u32 = 100000000;
+    for k in t.start..t.end {
+        if k < s.len() && k -% t.start < 9 {
+            v +%= p *% u32::from(s[k] -% b'0');
+            p /= 10;
+        }
+    }
+    v
+}
+
+// Writes `v` in at least `width` digits, zero-padded.
+fn put_padded(v: u32, width: usize) with Fmt {
+    let d = [0u8; 21];
+    let k = decimal_tail(&mut d, false, u64::from(v));
+    for _ in 21 -% k..width { put_char('0') }
+    put_utf8_lossy(&d[k..])
+}
+
+/// The canonical text, as `toml_datetime` writes it: `1979-05-27T07:32:00.5-07:00`, the
+/// fraction without trailing zeros, `:00` seconds written when a fraction has none.
+impl Display for Datetime {
+    fn fmt(&self) with Fmt {
+        if let Some(d) = self.date {
+            put_padded(u32::from(d.year), 4);
+            put_char('-');
+            put_padded(u32::from(d.month), 2);
+            put_char('-');
+            put_padded(u32::from(d.day), 2);
+        }
+        if let Some(t) = self.time {
+            if self.date.is_some() { put_char('T') }
+            put_padded(u32::from(t.hour), 2);
+            put_char(':');
+            put_padded(u32::from(t.minute), 2);
+            let second = match t.second {
+                Some(s) => Some(s),
+                None => if t.nanosecond.is_some() { Some(0u8) } else { None },
+            };
+            if let Some(s) = second {
+                put_char(':');
+                put_padded(u32::from(s), 2);
+            }
+            if let Some(ns) = t.nanosecond {
+                // `{:09}` with its trailing zeros trimmed, `0` when nothing is left.
+                let digits = [b'0'; 9];
+                let v = ns;
+                for k in 0..9 {
+                    let at = 8 -% k;
+                    if at < 9 { digits[at] = b'0' +% (v % 10).wrap::<u8>() }
+                    v /= 10;
+                }
+                let n: usize = 9;
+                while n > 1 {
+                    let last = n -% 1;
+                    if last < 9 && digits[last] == b'0' { n = last } else { break }
+                }
+                put_char('.');
+                put_utf8_lossy(slice(&digits, 0, n));
+            }
+        }
+        if let Some(o) = self.offset {
+            match o {
+                Offset::Z => put_char('Z'),
+                Offset::Custom(m) => {
+                    let minutes = i32::from(m);
+                    if minutes < 0 {
+                        minutes = 0 -% minutes;
+                        put_char('-');
+                    } else {
+                        put_char('+');
+                    }
+                    put_padded((minutes / 60).wrap::<u32>(), 2);
+                    put_char(':');
+                    put_padded((minutes % 60).wrap::<u32>(), 2);
+                },
+            }
+        }
+    }
+}
+
+/// The derived text, as `toml_datetime`'s: `Datetime { date: Some(Date { year: 1979, month: 5,
+/// day: 27 }), time: None, offset: None }`.
+impl Debug for Datetime = DeriveDebug;
+
+// ---------------------------------------------------------------------------------------------
+// The lexer (`toml_parser::lexer`): the whole text as tokens, an `Eof` last.
+
+enum Tk: copy {
+    Dot,
+    Equals,
+    Comma,
+    LBracket,
+    RBracket,
+    LBrace,
+    RBrace,
+    Ws,
+    Comment,
+    Newline,
+    Lit,
+    Basic,
+    MlLit,
+    MlBasic,
+    Atom,
+    Eof,
+}
+
+impl Eq for Tk = DeriveEq;
+
+struct Tok: copy {
+    kind: Tk,
+    start: usize,
+    end: usize,
+}
+
+impl Tok {
+    fn span(&self) -> Span {
+        Span { start: self.start, end: self.end }
+    }
+
+    fn before(&self) -> Span {
+        Span { start: self.start, end: self.start }
+    }
+
+    fn after(&self) -> Span {
+        Span { start: self.end, end: self.end }
+    }
+}
+
+// Whether `s[i..]` starts with `p`.
+fn starts_at(s: &[u8], i: usize, p: &[u8]) -> Bool {
+    starts_with(slice(s, i, s.len()), p)
+}
+
+// The byte at `i`, 0 past the end.
+fn byte(s: &[u8], i: usize) -> u8 {
+    if i < s.len() { s[i] } else { 0 }
+}
+
+// Where the text starts: past a byte-order mark.
+fn bom_end(src: &[u8]) -> usize {
+    if starts_with(src, b"\xEF\xBB\xBF") { 3 } else { 0 }
+}
+
+fn lex<r>(src: &[u8]) -> Buf<Tok> in r with Alloc in r {
+    let toks: Buf<Tok> in r = Buf::new();
+    let n = src.len();
+    let i = bom_end(src);
+    while i < n {
+        let c = src[i];
+        let start = i;
+        let kind = match c {
+            b'.' => Tk::Dot,
+            b'=' => Tk::Equals,
+            b',' => Tk::Comma,
+            b'[' => Tk::LBracket,
+            b']' => Tk::RBracket,
+            b'{' => Tk::LBrace,
+            b'}' => Tk::RBrace,
+            b'\n' => Tk::Newline,
+            b' ' | b'\t' => {
+                while i +% 1 < n && (byte(src, i +% 1) == b' ' || byte(src, i +% 1) == b'\t') {
+                    i +%= 1
+                }
+                Tk::Ws
+            },
+            b'#' => {
+                while i +% 1 < n && byte(src, i +% 1) != b'\r' && byte(src, i +% 1) != b'\n' {
+                    i +%= 1
+                }
+                Tk::Comment
+            },
+            b'\r' => {
+                if byte(src, i +% 1) == b'\n' { i +%= 1 }
+                Tk::Newline
+            },
+            b'\'' => if starts_at(src, i, b"'''") {
+                i = lex_ml_literal(src, i) -% 1;
+                Tk::MlLit
+            } else {
+                while i +% 1 < n && byte(src, i +% 1) != b'\'' && byte(src, i +% 1) != b'\n' {
+                    i +%= 1
+                }
+                if byte(src, i +% 1) == b'\'' { i +%= 1 }
+                Tk::Lit
+            },
+            b'"' => if starts_at(src, i, b"\"\"\"") {
+                i = lex_ml_basic(src, i) -% 1;
+                Tk::MlBasic
+            } else {
+                i = lex_basic(src, i) -% 1;
+                Tk::Basic
+            },
+            _ => {
+                while i +% 1 < n && !is_token_start(byte(src, i +% 1)) { i +%= 1 }
+                Tk::Atom
+            },
+        };
+        // `i` is at the token's last byte.
+        i +%= 1;
+        toks.push(Tok { kind, start, end: i });
+    }
+    toks.push(Tok { kind: Tk::Eof, start: n, end: n });
+    toks
+}
+
+// The bytes that end an atom (quotes left out, in case an opening quote is missing).
+fn is_token_start(c: u8) -> Bool {
+    match c {
+        b'.' | b'=' | b',' | b'[' | b']' | b'{' | b'}' | b' ' | b'\t' | b'#' | b'\r' | b'\n' => true,
+        _ => false,
+    }
+}
+
+// The end of the multi-line literal string opening at `i`: past its closing `'''` and up to two
+// more quotes, or the end of the text.
+fn lex_ml_literal(src: &[u8], i: usize) -> usize {
+    let n = src.len();
+    let Some(k) = find(slice(src, i +% 3, n), b"'''") else { return n };
+    let j = i +% 3 +% k +% 3;
+    if byte(src, j) == b'\'' {
+        j +%= 1;
+        if byte(src, j) == b'\'' { j +%= 1 }
+    }
+    j
+}
+
+// The end of the basic string opening at `i`: past its closing `"`, at a newline, or the end.
+fn lex_basic(src: &[u8], i: usize) -> usize {
+    let n = src.len();
+    let j = i +% 1;
+    while j < n {
+        let c = src[j];
+        if c == b'"' { return j +% 1 }
+        if c == b'\n' { return j }
+        j +%= 1;
+        if c == b'\\' {
+            let d = byte(src, j);
+            if d == b'\\' || d == b'"' { j +%= 1 }
+        }
+    }
+    n
+}
+
+// The end of the multi-line basic string opening at `i`.
+fn lex_ml_basic(src: &[u8], i: usize) -> usize {
+    let n = src.len();
+    let j = i +% 3;
+    loop {
+        if j >= n { return n }
+        if starts_at(src, j, b"\"\"\"") {
+            j +%= 3;
+            break;
+        }
+        let c = src[j];
+        j +%= 1;
+        if c == b'\\' {
+            let d = byte(src, j);
+            if d == b'\\' || d == b'"' { j +%= 1 }
+        }
+    }
+    if byte(src, j) == b'"' {
+        j +%= 1;
+        if byte(src, j) == b'"' { j +%= 1 }
+    }
+    j
+}
+
+// ---------------------------------------------------------------------------------------------
+// The event parser (`toml_parser::parser::document`, with the `ValidateWhitespace` and
+// `RecursionGuard` receivers): tokens to events, stopping at the first error. The crate goes on
+// past an error to find more; only the first one is ever shown.
+
+enum Enc: copy {
+    Bare,
+    Lit,
+    Basic,
+    MlLit,
+    MlBasic,
+}
+
+impl Eq for Enc = DeriveEq;
+
+enum Ek: copy {
+    StdTableOpen,
+    StdTableClose,
+    ArrayTableOpen,
+    ArrayTableClose,
+    InlineTableOpen,
+    InlineTableClose,
+    ArrayOpen,
+    ArrayClose,
+    SimpleKey,
+    KeySep,
+    KeyValSep,
+    Scalar,
+    ValueSep,
+    Whitespace,
+    Comment,
+    Newline,
+}
+
+impl Eq for Ek = DeriveEq;
+
+struct Ev: copy {
+    kind: Ek,
+    enc: Enc,
+    start: usize,
+    end: usize,
+}
+
+impl Ev {
+    fn span(&self) -> Span {
+        Span { start: self.start, end: self.end }
+    }
+}
+
+// The crate's recursion limit: arrays and inline tables nested deeper fail.
+const MAX_DEPTH: usize = 80;
+
+struct P {
+    toks: Buf<Tok>,
+    pos: usize,
+    evs: Buf<Ev>,
+    depth: usize,
+}
+
+impl P {
+    fn next(&mut self) -> Option<Tok> {
+        let at = self.pos;
+        if at < self.toks.len() {
+            self.pos = at +% 1;
+            Some(self.toks.get(at))
+        } else {
+            None
+        }
+    }
+
+    fn peek(&self) -> Option<Tok> {
+        self.peek_at(0)
+    }
+
+    fn peek_at(&self, k: usize) -> Option<Tok> {
+        let at = self.pos +% k;
+        if at < self.toks.len() { Some(self.toks.get(at)) } else { None }
+    }
+
+    fn next_if(&mut self, k: Tk) -> Option<Tok> {
+        match self.peek() {
+            Some(t) if t.kind == k => self.next(),
+            _ => None,
+        }
+    }
+
+    // The crate's `seek(-1)`.
+    fn back(&mut self) {
+        if self.pos > 0 { self.pos -%= 1 }
+    }
+
+    // The span of the last token before the cursor that is not whitespace, a comment, a newline
+    // or the end (`0..0` when there is none).
+    fn prev_significant(&self) -> Span {
+        let i = self.pos;
+        while i > 0 {
+            i -%= 1;
+            if i < self.toks.len() {
+                let t = self.toks.get(i);
+                match t.kind {
+                    Tk::Ws | Tk::Comment | Tk::Newline | Tk::Eof => {},
+                    _ => return t.span(),
+                }
+            }
+        }
+        sp(0, 0)
+    }
+}
+
+impl<r> P in r {
+    fn ev(&mut self, kind: Ek, enc: Enc, s: Span) with Alloc in r {
+        self.evs.push(Ev { kind, enc, start: s.start, end: s.end })
+    }
+
+    fn ws(&mut self, t: Tok) with Alloc in r {
+        self.ev(Ek::Whitespace, Enc::Bare, t.span())
+    }
+
+    fn newline(&mut self, src: &[u8], t: Tok) with Throw<Fail>, Alloc in r {
+        if t.end -% t.start == 1 && byte(src, t.start) == b'\r' {
+            throw(fail("carriage return must be followed by newline", "newline", t.after()))
+        }
+        self.ev(Ek::Newline, Enc::Bare, t.span())
+    }
+
+    fn comment(&mut self, src: &[u8], t: Tok) with Throw<Fail>, Alloc in r {
+        for i in t.start..t.end {
+            let c = byte(src, i);
+            if !(c == 0x09 || 0x20 <= c && c <= 0x7E || 0x80 <= c) {
+                throw(fail("invalid comment character", "printable characters", sp(i, i)))
+            }
+        }
+        self.ev(Ek::Comment, Enc::Bare, t.span())
+    }
+
+    fn open(&mut self, kind: Ek, t: Tok) with Throw<Fail>, Alloc in r {
+        self.ev(kind, Enc::Bare, t.span());
+        self.depth +%= 1;
+        if self.depth > MAX_DEPTH {
+            throw(fail("cannot recurse further; max recursion depth met", "", t.span()))
+        }
+    }
+
+    fn close(&mut self, kind: Ek, s: Span) with Alloc in r {
+        self.depth -%= 1;
+        self.ev(kind, Enc::Bare, s)
+    }
+}
+
+fn enc_of(k: Tk) -> Enc {
+    match k {
+        Tk::Lit => Enc::Lit,
+        Tk::Basic => Enc::Basic,
+        Tk::MlLit => Enc::MlLit,
+        Tk::MlBasic => Enc::MlBasic,
+        _ => Enc::Bare,
+    }
+}
+
+// Tokens to events; the first error thrown.
+fn parse_events<r>(src: &[u8]) -> Buf<Ev> in r with Throw<Fail>, Alloc in r {
+    let p: P in r = P { toks: lex(src), pos: 0, evs: Buf::new(), depth: 0 };
+    document(&mut p, src);
+    if let Some(t) = p.next() {
+        if t.kind != Tk::Eof { throw(fail("unexpected content", "nothing", t.before())) }
+    }
+    let P { toks: _toks, pos: _pos, evs, depth: _depth } = p;
+    evs
+}
+
+fn document<r>(p: &mut P in r, src: &[u8]) with Throw<Fail>, Alloc in r {
+    while let Some(t) = p.next() {
+        match t.kind {
+            Tk::LBracket => on_table(p, src, t),
+            Tk::RBracket => throw(fail("missing table open", "`[`", t.before())),
+            Tk::Lit | Tk::Basic | Tk::MlLit | Tk::MlBasic | Tk::Atom => on_expression_key(
+                p,
+                src,
+                t,
+            ),
+            Tk::Equals => {
+                p.ev(Ek::SimpleKey, Enc::Bare, t.before());
+                on_key_val_sep(p, src, t);
+            },
+            Tk::Dot => on_expression_dot(p, src, t),
+            Tk::Comma | Tk::RBrace | Tk::LBrace => {
+                throw(fail("invalid key-value pair", "key", t.before()))
+            },
+            Tk::Ws => p.ws(t),
+            Tk::Newline => p.newline(src, t),
+            Tk::Comment => on_comment(p, src, t),
+            Tk::Eof => break,
+        }
+    }
+}
+
+fn on_table<r>(p: &mut P in r, src: &[u8], open: Tok) with Throw<Fail>, Alloc in r {
+    let is_array = match p.next_if(Tk::LBracket) {
+        Some(second) => {
+            p.ev(Ek::ArrayTableOpen, Enc::Bare, sp(open.start, second.end));
+            true
+        },
+        None => {
+            p.ev(Ek::StdTableOpen, Enc::Bare, open.span());
+            false
+        },
+    };
+    opt_whitespace(p);
+    let valid_key = key(p, "invalid table");
+    opt_whitespace(p);
+    let success = false;
+    if let Some(close) = p.next_if(Tk::RBracket) {
+        if is_array {
+            let Some(second) = p.next_if(Tk::RBracket) else {
+                throw(fail("unclosed array table", "`]`", close.after()))
+            };
+            p.ev(Ek::ArrayTableClose, Enc::Bare, sp(close.start, second.end));
+        } else {
+            p.ev(Ek::StdTableClose, Enc::Bare, close.span());
+        }
+        success = true;
+    } else if valid_key {
+        // The last token before the cursor that is not whitespace (the open bracket at worst).
+        let last = open.after();
+        let i = p.pos;
+        while i > 0 {
+            i -%= 1;
+            if i < p.toks.len() {
+                let t = p.toks.get(i);
+                if t.kind != Tk::Ws {
+                    last = t.after();
+                    break;
+                }
+            }
+        }
+        if is_array { throw(fail("unclosed array table", "`]]`", last)) }
+        throw(fail("unclosed table", "`]`", last))
+    }
+    if success { ws_comment_newline(p, src) } else { ignore_to_newline(p, src) }
+}
+
+// After an error the crate skips to the line's end; here only a header with a missing key
+// reaches it (its error is the key's own, when the builder decodes it).
+fn ignore_to_newline<r>(p: &mut P in r, src: &[u8]) with Throw<Fail>, Alloc in r {
+    while let Some(t) = p.next() {
+        match t.kind {
+            Tk::Comment => {
+                on_comment(p, src, t);
+                break;
+            },
+            Tk::Ws => p.ws(t),
+            Tk::Newline => {
+                p.newline(src, t);
+                break;
+            },
+            Tk::Eof => break,
+            _ => {},
+        }
+    }
+}
+
+// A (dotted) key; false when it is missing.
+fn key<r>(p: &mut P in r, invalid: Str) -> Bool with Throw<Fail>, Alloc in r {
+    while let Some(t) = p.next() {
+        match t.kind {
+            Tk::RBracket | Tk::Comment | Tk::Equals | Tk::Comma | Tk::LBracket | Tk::LBrace | Tk::RBrace | Tk::Newline | Tk::Eof => {
+                p.ev(Ek::SimpleKey, Enc::Bare, t.before());
+                p.back();
+                return false
+            },
+            Tk::Ws => p.ws(t),
+            Tk::Dot => {
+                p.ev(Ek::SimpleKey, Enc::Bare, t.before());
+                p.ev(Ek::KeySep, Enc::Bare, t.span());
+            },
+            _ => {
+                p.ev(Ek::SimpleKey, enc_of(t.kind), t.span());
+                return opt_dot_keys(p)
+            },
+        }
+    }
+    let prev = p.prev_significant();
+    throw(fail(invalid, "key", sp(prev.end, prev.end)))
+}
+
+fn on_expression_key<r>(p: &mut P in r, src: &[u8], k: Tok) with Throw<Fail>, Alloc in r {
+    p.ev(Ek::SimpleKey, enc_of(k.kind), k.span());
+    opt_dot_keys(p);
+    opt_whitespace(p);
+    match p.next_if(Tk::Equals) {
+        Some(eq) => on_key_val_sep(p, src, eq),
+        None => if let Some(peek) = p.peek() {
+            throw(fail("key with no value", "`=`", peek.before()))
+        },
+    }
+}
+
+fn on_expression_dot<r>(p: &mut P in r, src: &[u8], dot: Tok) with Throw<Fail>, Alloc in r {
+    p.ev(Ek::SimpleKey, Enc::Bare, dot.before());
+    p.back();
+    opt_dot_keys(p);
+    opt_whitespace(p);
+    match p.next_if(Tk::Equals) {
+        Some(eq) => on_key_val_sep(p, src, eq),
+        None => if let Some(peek) = p.peek() {
+            throw(fail("missing value for key", "`=`", peek.before()))
+        },
+    }
+}
+
+fn on_key_val_sep<r>(p: &mut P in r, src: &[u8], eq: Tok) with Throw<Fail>, Alloc in r {
+    p.ev(Ek::KeyValSep, Enc::Bare, eq.span());
+    opt_whitespace(p);
+    value(p, src);
+    ws_comment_newline(p, src);
+}
+
+// More `.key`s; false when a key is missing after a dot.
+fn opt_dot_keys<r>(p: &mut P in r) -> Bool with Alloc in r {
+    opt_whitespace(p);
+    loop {
+        let Some(dot) = p.next_if(Tk::Dot) else { return true };
+        p.ev(Ek::KeySep, Enc::Bare, dot.span());
+        let found = false;
+        while let Some(t) = p.next() {
+            match t.kind {
+                Tk::Equals | Tk::Comma | Tk::LBracket | Tk::RBracket | Tk::LBrace | Tk::RBrace | Tk::Comment | Tk::Newline | Tk::Eof => {
+                    p.ev(Ek::SimpleKey, Enc::Bare, t.before());
+                    p.back();
+                    return false
+                },
+                Tk::Ws => p.ws(t),
+                Tk::Dot => {
+                    p.ev(Ek::SimpleKey, Enc::Bare, t.before());
+                    p.ev(Ek::KeySep, Enc::Bare, t.span());
+                },
+                _ => {
+                    p.ev(Ek::SimpleKey, enc_of(t.kind), t.span());
+                    opt_whitespace(p);
+                    found = true;
+                    break;
+                },
+            }
+        }
+        if !found { p.ev(Ek::SimpleKey, Enc::Bare, dot.after()) }
+    }
+}
+
+fn value<r>(p: &mut P in r, src: &[u8]) with Throw<Fail>, Alloc in r {
+    let Some(t) = p.next() else {
+        let prev = p.prev_significant();
+        throw(fail("missing value", "value", sp(prev.end, prev.end)))
+    };
+    match t.kind {
+        Tk::Equals => throw(fail("extra `=`", "nothing", t.span())),
+        Tk::Comment | Tk::Comma | Tk::Newline | Tk::Eof | Tk::Ws => {
+            p.ev(Ek::Scalar, Enc::Bare, t.before());
+            p.back();
+        },
+        Tk::LBrace => on_inline_table_open(p, src, t),
+        Tk::RBrace => throw(fail("missing inline table opening", "`{`", t.before())),
+        Tk::LBracket => on_array_open(p, src, t),
+        Tk::RBracket => throw(fail("missing array opening", "`[`", t.before())),
+        _ => on_scalar(p, t),
+    }
+}
+
+// A scalar; an unquoted one runs on over dots and over whitespace followed by more (`1.5`,
+// `1979-05-27 07:32:00`, and `1 2`, which the decoder rejects).
+fn on_scalar<r>(p: &mut P in r, t: Tok) with Alloc in r {
+    let s = t.span();
+    if t.kind == Tk::Dot || t.kind == Tk::Atom {
+        while let Some(n) = p.peek() {
+            match n.kind {
+                Tk::Ws => {
+                    match p.peek_at(1) {
+                        Some(second) if second.kind == Tk::Atom => {
+                            s.end = second.end;
+                            p.pos +%= 2;
+                        },
+                        _ => break,
+                    }
+                },
+                Tk::Dot | Tk::Atom => {
+                    s.end = n.end;
+                    p.pos +%= 1;
+                },
+                _ => break,
+            }
+        }
+    }
+    p.ev(Ek::Scalar, enc_of(t.kind), s)
+}
+
+fn on_array_open<r>(p: &mut P in r, src: &[u8], open: Tok) with Throw<Fail>, Alloc in r {
+    p.open(Ek::ArrayOpen, open);
+    let needs_value = true;
+    while let Some(t) = p.next() {
+        match t.kind {
+            Tk::Comment => on_comment(p, src, t),
+            Tk::Ws => p.ws(t),
+            Tk::Newline => p.newline(src, t),
+            Tk::Eof => break,
+            Tk::Comma => {
+                if needs_value { throw(fail("extra comma in array", "value", t.span())) }
+                p.ev(Ek::ValueSep, Enc::Bare, t.span());
+                needs_value = true;
+            },
+            Tk::Equals => throw(fail("unexpected `=` in array", "value, `]`", t.span())),
+            Tk::RBracket => {
+                p.close(Ek::ArrayClose, t.span());
+                return
+            },
+            _ => {
+                if !needs_value {
+                    throw(fail("missing comma between array elements", "`,`", t.before()))
+                }
+                match t.kind {
+                    Tk::LBrace => on_inline_table_open(p, src, t),
+                    Tk::RBrace => throw(fail("missing inline table opening", "`{`", t.before())),
+                    Tk::LBracket => on_array_open(p, src, t),
+                    _ => on_scalar(p, t),
+                }
+                needs_value = false;
+            },
+        }
+    }
+    let prev = p.prev_significant();
+    throw(fail("unclosed array", "`]`", sp(prev.end, prev.end)))
+}
+
+enum Need: copy {
+    Key,
+    Equals,
+    Value,
+    Comma,
+}
+
+impl Eq for Need = DeriveEq;
+
+fn need_expected(n: Need) -> Str {
+    match n {
+        Need::Key => "key",
+        Need::Equals => "`=`",
+        Need::Value => "value",
+        Need::Comma => "`,`",
+    }
+}
+
+fn on_inline_table_open<r>(p: &mut P in r, src: &[u8], open: Tok) with Throw<Fail>, Alloc in r {
+    p.open(Ek::InlineTableOpen, open);
+    let state = Need::Key;
+    while let Some(t) = p.next() {
+        let exp = need_expected(state);
+        match t.kind {
+            Tk::Comment => on_comment(p, src, t),
+            Tk::Ws => p.ws(t),
+            Tk::Newline => p.newline(src, t),
+            Tk::Eof => break,
+            Tk::Comma => {
+                if state != Need::Comma {
+                    throw(fail("extra comma in inline table", exp, t.before()))
+                }
+                p.ev(Ek::ValueSep, Enc::Bare, t.span());
+                state = Need::Key;
+            },
+            Tk::Equals => match state {
+                Need::Key => {
+                    p.ev(Ek::SimpleKey, Enc::Bare, t.before());
+                    p.ev(Ek::KeyValSep, Enc::Bare, t.span());
+                    state = Need::Value;
+                },
+                Need::Equals => {
+                    p.ev(Ek::KeyValSep, Enc::Bare, t.span());
+                    state = Need::Value;
+                },
+                _ => throw(fail("extra assignment between key-value pairs", exp, t.before())),
+            },
+            Tk::LBrace | Tk::LBracket => match state {
+                Need::Key | Need::Comma => {
+                    throw(fail("missing key for inline table element", exp, t.before()))
+                },
+                Need::Equals => {
+                    throw(fail("missing assignment between key-value pairs", exp, t.before()))
+                },
+                Need::Value => {
+                    if t.kind == Tk::LBrace {
+                        on_inline_table_open(p, src, t)
+                    } else {
+                        on_array_open(p, src, t)
+                    }
+                    state = Need::Comma;
+                },
+            },
+            Tk::RBrace => {
+                match state {
+                    Need::Equals => {
+                        p.ev(Ek::KeyValSep, Enc::Bare, t.before());
+                        p.ev(Ek::Scalar, Enc::Lit, t.before());
+                    },
+                    Need::Value => p.ev(Ek::Scalar, Enc::Lit, t.before()),
+                    _ => {},
+                }
+                p.close(Ek::InlineTableClose, t.span());
+                return
+            },
+            Tk::RBracket => match state {
+                Need::Value => throw(fail("missing array opening", "`[`", t.before())),
+                _ => throw(fail("invalid inline table element", exp, t.before())),
+            },
+            _ => match state {
+                Need::Key => {
+                    if t.kind == Tk::Dot {
+                        p.ev(Ek::SimpleKey, Enc::Bare, t.before());
+                        p.back();
+                    } else {
+                        p.ev(Ek::SimpleKey, enc_of(t.kind), t.span());
+                    }
+                    opt_dot_keys(p);
+                    state = Need::Equals;
+                },
+                Need::Equals => {
+                    throw(fail("missing assignment between key-value pairs", exp, t.before()))
+                },
+                Need::Value => {
+                    on_scalar(p, t);
+                    state = Need::Comma;
+                },
+                Need::Comma => {
+                    throw(fail("missing comma between key-value pairs", exp, t.before()))
+                },
+            },
+        }
+    }
+    let prev = p.prev_significant();
+    throw(fail("unclosed inline table", "`}`", sp(prev.end, prev.end)))
+}
+
+fn opt_whitespace<r>(p: &mut P in r) with Alloc in r {
+    if let Some(t) = p.next_if(Tk::Ws) { p.ws(t) }
+}
+
+fn ws_comment_newline<r>(p: &mut P in r, src: &[u8]) with Throw<Fail>, Alloc in r {
+    while let Some(t) = p.next() {
+        match t.kind {
+            Tk::Comment => {
+                on_comment(p, src, t);
+                break;
+            },
+            Tk::Ws => p.ws(t),
+            Tk::Newline => {
+                p.newline(src, t);
+                break;
+            },
+            Tk::Eof => break,
+            _ => throw(fail("unexpected key or value", "newline, `#`", t.before())),
+        }
+    }
+}
+
+fn on_comment<r>(p: &mut P in r, src: &[u8], c: Tok) with Throw<Fail>, Alloc in r {
+    p.comment(src, c);
+    let Some(t) = p.next() else { return };
+    match t.kind {
+        Tk::Newline => p.newline(src, t),
+        Tk::Eof => {},
+        _ => throw(fail("unexpected content between comment and newline", "newline", t.before())),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Decoding keys and scalars (`toml_parser::decoder`): the raw text of an event to its value.
+// Error spans are absolute (the crate's are relative to the raw text, then rebased).
+
+const ESCAPES: Str = "`b`, `e`, `f`, `n`, `r`, `\\`, `\"`, `x`, `u`, `U`";
+const KEY_CHARS: Str = "letters, numbers, `-`, `_`";
+
+// `literal-char`: tab, and every visible character but `'`.
+fn is_literal_char(c: u8) -> Bool {
+    c == 0x09 || 0x20 <= c && c <= 0x26 || 0x28 <= c && c <= 0x7E || 0x80 <= c
+}
+
+// `basic-unescaped`: space, tab, and every visible character but `"` and `\`.
+fn is_basic_unescaped(c: u8) -> Bool {
+    c == b' '
+        || c == b'\t'
+        || c == 0x21
+        || 0x23 <= c && c <= 0x5B
+        || 0x5D <= c && c <= 0x7E
+        || 0x80 <= c
+}
+
+fn is_bare_key_byte(c: u8) -> Bool {
+    is_ascii_alphanumeric(c) || c == b'-' || c == b'_'
+}
+
+fn is_hex(c: u8) -> Bool {
+    hex_digit(c).is_some()
+}
+
+// Whether `b[from..]` holds `c`.
+fn has_from(b: &[u8], from: usize, c: u8) -> Bool {
+    find_byte(slice(b, from, b.len()), c).is_some()
+}
+
+// Appends `src[lo..hi]`, UTF-8 text.
+fn push_range<r>(out: &mut String in r, src: &[u8], lo: usize, hi: usize) with Alloc in r {
+    out.push_utf8_lossy(slice(src, lo, hi))
+}
+
+// After an opening newline of a multi-line string (`\n` or `\r\n`) at `i`, where content starts.
+fn skip_start_newline(src: &[u8], i: usize, hi: usize) -> usize {
+    if i < hi && byte(src, i) == b'\n' {
+        i +% 1
+    } else if i +% 1 < hi && byte(src, i) == b'\r' && byte(src, i +% 1) == b'\n' {
+        i +% 2
+    } else {
+        i
+    }
+}
+
+fn decode_literal_string<r>(src: &[u8], s: Span, out: &mut String in r) with
+    Throw<Fail>,
+    Alloc in r,
+{
+    let invalid = "invalid literal string";
+    let lo = s.start;
+    let hi = s.end;
+    if lo < hi && byte(src, lo) == b'\'' {
+        lo +%= 1
+    } else {
+        throw(fail(invalid, "`'`", sp(s.start, s.start)))
+    }
+    if lo < hi && byte(src, hi -% 1) == b'\'' {
+        hi -%= 1
+    } else {
+        throw(fail(invalid, "`'`", sp(s.end, s.end)))
+    }
+    for i in lo..hi {
+        if !is_literal_char(byte(src, i)) {
+            throw(fail(invalid, "non-single-quote visible characters", sp(i, i)))
+        }
+    }
+    push_range(out, src, lo, hi)
+}
+
+fn decode_ml_literal_string<r>(src: &[u8], s: Span, out: &mut String in r) with
+    Throw<Fail>,
+    Alloc in r,
+{
+    let invalid = "invalid multi-line literal string";
+    let lo = s.start;
+    let hi = s.end;
+    if starts_at(src, lo, b"'''") && lo +% 3 <= hi {
+        lo +%= 3
+    } else {
+        throw(fail(invalid, "`'`", sp(s.start, s.start)))
+    }
+    lo = skip_start_newline(src, lo, hi);
+    if hi >= lo +% 3 && starts_at(src, hi -% 3, b"'''") {
+        hi -%= 3
+    } else {
+        throw(fail(invalid, "`'`", sp(s.end, s.end)))
+    }
+    for i in lo..hi {
+        let c = byte(src, i);
+        if c == b'\'' || c == b'\n' {} else if c == b'\r' {
+            if !(i +% 1 < hi && byte(src, i +% 1) == b'\n') {
+                throw(
+                    fail(
+                        "carriage return must be followed by newline",
+                        "newline",
+                        sp(i +% 1, i +% 1),
+                    ),
+                )
+            }
+        } else if !is_literal_char(c) {
+            throw(fail(invalid, "non-single-quote characters", sp(i, i)))
+        }
+    }
+    push_range(out, src, lo, hi)
+}
+
+fn decode_basic_string<r>(src: &[u8], s: Span, out: &mut String in r) with Throw<Fail>, Alloc in r {
+    let invalid = "invalid basic string";
+    let lo = s.start;
+    let hi = s.end;
+    if lo < hi && byte(src, lo) == b'"' {
+        lo +%= 1
+    } else {
+        throw(fail(invalid, "`\"`", sp(s.start, s.start)))
+    }
+    if lo < hi && byte(src, hi -% 1) == b'"' {
+        hi -%= 1
+    } else {
+        throw(fail(invalid, "`\"`", sp(s.end, s.end)))
+    }
+    let i = lo;
+    while i < hi {
+        let start = i;
+        while i < hi && is_basic_unescaped(byte(src, i)) { i +%= 1 }
+        push_range(out, src, start, i);
+        if i >= hi { break }
+        if byte(src, i) == b'\\' {
+            i = escape_seq_char(src, i +% 1, hi, out);
+        } else {
+            let bad = i;
+            while i < hi && !is_basic_unescaped(byte(src, i)) && byte(src, i) != b'\\' { i +%= 1 }
+            throw(fail(invalid, "non-double-quote visible characters, `\\`", sp(bad, i)))
+        }
+    }
+}
+
+// The escape after a `\` (at `i`): its char appended, the index after it answered.
+fn escape_seq_char<r>(src: &[u8], i: usize, hi: usize, out: &mut String in r) -> usize with
+    Throw<Fail>,
+    Alloc in r,
+{
+    if i >= hi { throw(fail("missing escaped value", ESCAPES, sp(i, i))) }
+    let next = i +% 1;
+    match byte(src, i) {
+        b'b' => out.push('\u{8}'),
+        b'e' => out.push('\u{1b}'),
+        b'f' => out.push('\u{c}'),
+        b'n' => out.push('\n'),
+        b'r' => out.push('\r'),
+        b't' => out.push('\t'),
+        b'\\' => out.push('\\'),
+        b'"' => out.push('"'),
+        b'x' => return hex_escape(src, next, hi, 2, out),
+        b'u' => return hex_escape(src, next, hi, 4, out),
+        b'U' => return hex_escape(src, next, hi, 8, out),
+        _ => throw(fail("missing escaped value", ESCAPES, sp(i, i))),
+    }
+    next
+}
+
+fn hex_escape<r>(
+    src: &[u8],
+    i: usize,
+    hi: usize,
+    digits: usize,
+    out: &mut String in r,
+) -> usize with Throw<Fail>, Alloc in r {
+    let j = i;
+    let v: u32 = 0;
+    let wide = false;
+    while j < hi && j -% i < digits {
+        let Some(d) = hex_digit(byte(src, j)) else { break };
+        if v > 0x0FFFFFFF { wide = true }
+        v = v *% 16 +% d;
+        j +%= 1;
+    }
+    if j -% i != digits {
+        throw(fail("too few unicode value digits", "unicode hexadecimal value", sp(j, j)))
+    }
+    let Some(ch) = char::from_u32(v) else {
+        throw(fail("invalid value", "unicode hexadecimal value", sp(i, i)))
+    };
+    if wide { throw(fail("invalid value", "unicode hexadecimal value", sp(i, i))) }
+    out.push(ch);
+    j
+}
+
+fn decode_ml_basic_string<r>(src: &[u8], s: Span, out: &mut String in r) with
+    Throw<Fail>,
+    Alloc in r,
+{
+    let invalid = "invalid multi-line basic string";
+    let lo = s.start;
+    let hi = s.end;
+    if starts_at(src, lo, b"\"\"\"") && lo +% 3 <= hi {
+        lo +%= 3
+    } else {
+        throw(fail(invalid, "`\"`", sp(s.start, s.start)))
+    }
+    lo = skip_start_newline(src, lo, hi);
+    if hi >= lo +% 3 && starts_at(src, hi -% 3, b"\"\"\"") {
+        hi -%= 3
+    } else {
+        throw(fail(invalid, "`\"`", sp(s.end, s.end)))
+    }
+    let i = lo;
+    while i < hi {
+        let start = i;
+        while i < hi && is_mlb_unescaped(byte(src, i)) { i +%= 1 }
+        push_range(out, src, start, i);
+        if i >= hi { break }
+        let c = byte(src, i);
+        if c == b'\\' {
+            i +%= 1;
+            let d = byte(src, i);
+            if i < hi && (d == b' ' || d == b'\t' || d == b'\r' || d == b'\n') {
+                i = mlb_escaped_nl(src, i, hi);
+            } else {
+                i = escape_seq_char(src, i, hi, out);
+            }
+        } else if c == b'\r' {
+            if i +% 1 < hi && byte(src, i +% 1) == b'\n' {
+                out.push_str("\r\n");
+                i +%= 2;
+            } else {
+                throw(
+                    fail(
+                        "carriage return must be followed by newline",
+                        "newline",
+                        sp(i +% 1, i +% 1),
+                    ),
+                )
+            }
+        } else {
+            let bad = i;
+            while i < hi
+                && !is_mlb_unescaped(byte(src, i))
+                && byte(src, i) != b'\\'
+                && byte(src, i) != b'\r'
+            {
+                i +%= 1
+            }
+            throw(fail(invalid, "`\\`, characters", sp(bad, i)))
+        }
+    }
+}
+
+fn is_mlb_unescaped(c: u8) -> Bool {
+    is_basic_unescaped(c) || c == b'"' || c == b'\n'
+}
+
+// A line-ending backslash at `i` (whitespace, a newline, then whitespace and newlines): the
+// index after what it trims.
+fn mlb_escaped_nl(src: &[u8], i: usize, hi: usize) -> usize with Throw<Fail> {
+    while i < hi && (byte(src, i) == b' ' || byte(src, i) == b'\t') { i +%= 1 }
+    let c = if i < hi { byte(src, i) } else { 0 };
+    if c == b'\n' {
+        i +%= 1;
+    } else if c == b'\r' {
+        i +%= 1;
+        if i < hi && byte(src, i) == b'\n' {
+            i +%= 1;
+        } else {
+            throw(fail("carriage return must be followed by newline", "newline", sp(i, i)))
+        }
+    } else {
+        throw(fail("invalid multi-line basic string", "newline", sp(i, i)))
+    }
+    loop {
+        let from = i;
+        while i < hi && (byte(src, i) == b' ' || byte(src, i) == b'\t' || byte(src, i) == b'\n') {
+            i +%= 1
+        }
+        if i < hi && byte(src, i) == b'\r' {
+            if i +% 1 < hi && byte(src, i +% 1) == b'\n' {
+                i +%= 2;
+            } else {
+                throw(
+                    fail(
+                        "carriage return must be followed by newline",
+                        "newline",
+                        sp(i +% 1, i +% 1),
+                    ),
+                )
+            }
+        }
+        if i == from { break }
+    }
+    i
+}
+
+fn decode_unquoted_key<r>(src: &[u8], s: Span, out: &mut String in r) with Throw<Fail>, Alloc in r {
+    if s.start == s.end { throw(fail("unquoted keys cannot be empty", KEY_CHARS, s)) }
+    let i = s.start;
+    while i < s.end {
+        if !is_bare_key_byte(byte(src, i)) {
+            let j = i;
+            while j < s.end && !is_bare_key_byte(byte(src, j)) { j +%= 1 }
+            throw(fail("invalid unquoted key", KEY_CHARS, sp(i, j)))
+        }
+        i +%= 1;
+    }
+    push_range(out, src, s.start, s.end)
+}
+
+// A key event's decoded name.
+fn decode_key<r>(src: &[u8], e: Ev) -> String in r with Throw<Fail>, Alloc in r {
+    let out: String in r = String::new();
+    let s = e.span();
+    match e.enc {
+        Enc::Lit => decode_literal_string(src, s, &mut out),
+        Enc::Basic => decode_basic_string(src, s, &mut out),
+        Enc::MlLit => {
+            throw(
+                fail(
+                    "keys cannot be multi-line literal strings",
+                    "basic string, literal string",
+                    s,
+                ),
+            )
+        },
+        Enc::MlBasic => {
+            throw(
+                fail("keys cannot be multi-line basic strings", "basic string, literal string", s),
+            )
+        },
+        Enc::Bare => decode_unquoted_key(src, s, &mut out),
+    }
+    out
+}
+
+// What an unquoted scalar is.
+enum Sk: copy {
+    Str,
+    Boolean(Bool),
+    DateTime,
+    Float,
+    Integer(u32),
+}
+
+// A scalar event decoded: its kind and text (a string's value, a number's digits without `_`,
+// a date-time as written).
+fn decode_scalar<r>(src: &[u8], e: Ev, out: &mut String in r) -> Sk with Throw<Fail>, Alloc in r {
+    let s = e.span();
+    match e.enc {
+        Enc::Lit => {
+            decode_literal_string(src, s, out);
+            Sk::Str
+        },
+        Enc::Basic => {
+            decode_basic_string(src, s, out);
+            Sk::Str
+        },
+        Enc::MlLit => {
+            decode_ml_literal_string(src, s, out);
+            Sk::Str
+        },
+        Enc::MlBasic => {
+            decode_ml_basic_string(src, s, out);
+            Sk::Str
+        },
+        Enc::Bare => decode_unquoted_scalar(slice(src, s.start, s.end), s.start, out),
+    }
+}
+
+// `raw` is the scalar's text, at offset `base` of the document.
+fn decode_unquoted_scalar<r>(raw: &[u8], base: usize, out: &mut String in r) -> Sk with
+    Throw<Fail>,
+    Alloc in r,
+{
+    if raw.len() == 0 { decode_invalid(raw, base) }
+    let first = byte(raw, 0);
+    if !is_ascii_digit(first) && has_from(raw, 0, b' ') { decode_invalid(raw, base) }
+    match first {
+        b'+' | b'-' => decode_sign_prefix(raw, base, out),
+        b'_' => decode_datetime_float_or_integer(raw, base, 0, out),
+        b'0' => decode_zero_prefix(raw, base, 0, false, out),
+        b'1'..=b'9' => decode_datetime_float_or_integer(raw, base, 0, out),
+        b'.' => {
+            ensure_float(raw, base, 0);
+            decode_float_or_integer(raw, base, 0, Sk::Float, out)
+        },
+        b't' | b'T' => decode_symbol(
+            raw,
+            base,
+            "true",
+            Sk::Boolean(true),
+            "invalid boolean",
+            "`true`",
+            out,
+        ),
+        b'f' | b'F' => decode_symbol(
+            raw,
+            base,
+            "false",
+            Sk::Boolean(false),
+            "invalid boolean",
+            "`false`",
+            out,
+        ),
+        b'i' | b'I' => decode_symbol(raw, base, "inf", Sk::Float, "invalid float", "`inf`", out),
+        b'n' | b'N' => decode_symbol(raw, base, "nan", Sk::Float, "invalid float", "`nan`", out),
+        _ => decode_invalid(raw, base),
+    }
+}
+
+fn decode_sign_prefix<r>(raw: &[u8], base: usize, out: &mut String in r) -> Sk with
+    Throw<Fail>,
+    Alloc in r,
+{
+    let v: usize = 1;
+    if v >= raw.len() { decode_invalid(raw, base) }
+    let first = byte(raw, v);
+    if first == b'+' || first == b'-' {
+        throw(fail("redundant numeric sign", "nothing", sp(base +% v, base +% v +% 1)))
+    }
+    let rest = slice(raw, v, raw.len());
+    match first {
+        b'_' => decode_datetime_float_or_integer(raw, base, v, out),
+        b'0' => decode_zero_prefix(raw, base, v, true, out),
+        b'1'..=b'9' => decode_datetime_float_or_integer(raw, base, v, out),
+        b'.' => {
+            ensure_float(raw, base, 0);
+            decode_float_or_integer(raw, base, 0, Sk::Float, out)
+        },
+        b'i' | b'I' => {
+            if rest != b"inf" {
+                throw(fail("invalid float", "`inf`", sp(base +% v, base +% raw.len())))
+            }
+            out.push_utf8_lossy(raw);
+            Sk::Float
+        },
+        b'n' | b'N' => {
+            if rest != b"nan" {
+                throw(fail("invalid float", "`nan`", sp(base +% v, base +% raw.len())))
+            }
+            out.push_utf8_lossy(raw);
+            Sk::Float
+        },
+        _ => decode_invalid(raw, base),
+    }
+}
+
+fn decode_zero_prefix<r>(
+    raw: &[u8],
+    base: usize,
+    v: usize,
+    signed: Bool,
+    out: &mut String in r,
+) -> Sk with Throw<Fail>, Alloc in r {
+    if raw.len() -% v == 1 { return decode_float_or_integer(raw, base, 0, Sk::Integer(10), out) }
+    let r = byte(raw, v +% 1);
+    let (radix, lower, prefix): (u32, u8, Str) = match r {
+        b'x' | b'X' => (16u32, b'x', "`0x`"),
+        b'o' | b'O' => (8u32, b'o', "`0o`"),
+        b'b' | b'B' => (2u32, b'b', "`0b`"),
+        b'd' | b'D' => (10u32, b'd', ""),
+        _ => return decode_datetime_float_or_integer(raw, base, v, out),
+    };
+    if has_from(raw, v, b' ') { decode_invalid(raw, base) }
+    if signed {
+        throw(fail("integers with a radix cannot be signed", "nothing", sp(base, base +% 1)))
+    }
+    if lower == b'd' {
+        throw(fail("redundant integer number prefix", "nothing", sp(base, base +% 2)))
+    }
+    if r != lower { throw(fail("radix must be lowercase", prefix, sp(base +% v, base +% v +% 2))) }
+    let s = v +% 2;
+    ensure_radixed_value(raw, base, s, radix);
+    decode_float_or_integer(raw, base, s, Sk::Integer(radix), out)
+}
+
+fn decode_datetime_float_or_integer<r>(
+    raw: &[u8],
+    base: usize,
+    v: usize,
+    out: &mut String in r,
+) -> Sk with Throw<Fail>, Alloc in r {
+    let d = v;
+    while d < raw.len() && is_ascii_digit(raw[d]) { d +%= 1 }
+    if d >= raw.len() {
+        ensure_no_leading_zero(raw, base, v);
+        return decode_float_or_integer(raw, base, 0, Sk::Integer(10), out)
+    }
+    let c = raw[d];
+    if c == b'-' || c == b':' {
+        out.push_utf8_lossy(raw);
+        Sk::DateTime
+    } else if has_from(raw, d, b' ') {
+        decode_invalid(raw, base)
+    } else if has_from(raw, d, b'.') || has_from(raw, d, b'e') || has_from(raw, d, b'E') {
+        ensure_float(raw, base, v);
+        decode_float_or_integer(raw, base, 0, Sk::Float, out)
+    } else if c == b'_' {
+        ensure_no_leading_zero(raw, base, v);
+        decode_float_or_integer(raw, base, 0, Sk::Integer(10), out)
+    } else {
+        decode_invalid(raw, base)
+    }
+}
+
+fn ensure_float(raw: &[u8], base: usize, v: usize) with Throw<Fail> {
+    let i = ensure_dec_uint(raw, base, v, false, "invalid mantissa");
+    if byte(raw, i) == b'.' && i < raw.len() {
+        i = ensure_dec_uint(raw, base, i +% 1, true, "invalid fraction");
+    }
+    if i < raw.len() && (byte(raw, i) == b'e' || byte(raw, i) == b'E') {
+        i +%= 1;
+        if i < raw.len() && (byte(raw, i) == b'+' || byte(raw, i) == b'-') { i +%= 1 }
+        i = ensure_dec_uint(raw, base, i, true, "invalid exponent");
+    }
+    if i < raw.len() { throw(fail("invalid float", "nothing", sp(base +% i, base +% raw.len()))) }
+}
+
+// Digits and `_` from `v`: the index after them.
+fn ensure_dec_uint(raw: &[u8], base: usize, v: usize, zero_prefix: Bool, invalid: Str) -> usize with
+    Throw<Fail>,
+{
+    let i = v;
+    let digits: usize = 0;
+    while i < raw.len() {
+        let c = raw[i];
+        if is_ascii_digit(c) {
+            digits +%= 1;
+        } else if c != b'_' {
+            break;
+        }
+        i +%= 1;
+    }
+    if digits == 0 { throw(fail(invalid, "digits", sp(base +% v, base +% v))) }
+    if digits > 1 && byte(raw, v) == b'0' && !zero_prefix {
+        throw(fail("unexpected leading zero", "nothing", sp(base +% v, base +% v +% 1)))
+    }
+    i
+}
+
+fn ensure_no_leading_zero(raw: &[u8], base: usize, v: usize) with Throw<Fail> {
+    if byte(raw, v) == b'0' && v < raw.len() {
+        throw(fail("unexpected leading zero", "nothing", sp(base +% v, base +% v +% 1)))
+    }
+}
+
+fn ensure_radixed_value(raw: &[u8], base: usize, s: usize, radix: u32) with Throw<Fail> {
+    let c0 = byte(raw, s);
+    if s < raw.len() && (c0 == b'+' || c0 == b'-') {
+        let pos: usize = 0;
+        while pos < raw.len() && raw[pos] != b'+' && raw[pos] != b'-' { pos +%= 1 }
+        throw(fail("unexpected sign", "nothing", sp(base +% pos, base +% pos +% 1)))
+    }
+    let invalid = match radix {
+        16 => "invalid hexadecimal number",
+        8 => "invalid octal number",
+        2 => "invalid binary number",
+        _ => "invalid integer number",
+    };
+    for i in s..raw.len() {
+        let c = raw[i];
+        let ok = match radix {
+            16 => is_hex(c),
+            8 => b'0' <= c && c <= b'7',
+            2 => c == b'0' || c == b'1',
+            _ => is_ascii_digit(c),
+        };
+        // A non-ASCII char is one error at its first byte, as the crate's (by char) is.
+        if !ok && c != b'_' && (c < 0x80 || c >= 0xC0) {
+            throw(fail(invalid, "", sp(base +% i, base +% i)))
+        }
+    }
+}
+
+// A number's text from `s` with its `_`s checked and dropped.
+fn decode_float_or_integer<r>(
+    raw: &[u8],
+    base: usize,
+    s: usize,
+    kind: Sk,
+    out: &mut String in r,
+) -> Sk with Throw<Fail>, Alloc in r {
+    let float = match kind {
+        Sk::Float => true,
+        _ => false,
+    };
+    let n = raw.len();
+    let i = s;
+    while i < n {
+        let sep = match find_byte(slice(raw, i, n), b'_') {
+            Some(k) => i +% k,
+            None => n,
+        };
+        push_range(out, raw, i, sep);
+        if sep < n {
+            let bad = if sep > i { !is_any_digit(byte(raw, sep -% 1), float) } else { i == s };
+            let next = sep +% 1;
+            if bad || next >= n || !is_any_digit(byte(raw, next), float) {
+                throw(
+                    fail(
+                        "`_` may only go between digits",
+                        "nothing",
+                        sp(base +% sep, base +% sep +% 1),
+                    ),
+                )
+            }
+        }
+        i = sep +% 1;
+    }
+    kind
+}
+
+fn is_any_digit(c: u8, float: Bool) -> Bool {
+    if float { is_ascii_digit(c) } else { is_hex(c) }
+}
+
+fn decode_symbol<r>(
+    raw: &[u8],
+    base: usize,
+    symbol: Str,
+    kind: Sk,
+    invalid: Str,
+    exp: Str,
+    out: &mut String in r,
+) -> Sk with Throw<Fail>, Alloc in r {
+    if raw != symbol.as_bytes() {
+        if has_from(raw, 0, b' ') { decode_invalid(raw, base) }
+        throw(fail(invalid, exp, sp(base, base +% raw.len())))
+    }
+    out.push_str(symbol);
+    kind
+}
+
+// The error for an unquoted scalar that is no value.
+fn decode_invalid(raw: &[u8], base: usize) -> ! with Throw<Fail> {
+    if ends_with(raw, b"'''") { throw(fail("missing opening quote", "`'''`", sp(base, base))) }
+    if ends_with(raw, b"\"\"\"") {
+        throw(fail("missing opening quote", "`\"\"\"`", sp(base, base)))
+    }
+    if ends_with(raw, b"'") { throw(fail("missing opening quote", "`'`", sp(base, base))) }
+    if ends_with(raw, b"\"") { throw(fail("missing opening quote", "`\"`", sp(base, base))) }
+    throw(fail("string values must be quoted", "literal string", sp(base, base +% raw.len())))
+}
+
+// ---------------------------------------------------------------------------------------------
+// The builder (`toml`'s `de::parser`): events to the value tree, with the table rules
+// (duplicate keys, redefined tables, dotted keys into inline tables and arrays).
+
+// A decoded key and its span.
+struct Key {
+    name: String,
+    span: Span,
+}
+
+// A number its type cannot hold, and what it would be: `toml` reports it when serde visits the
+// value, after the whole text parsed (so a later syntax or table error wins over it), `toml_edit`
+// where it reads it. A 128-bit integer is `(negative, high, low)`.
+enum Over: copy {
+    Float,
+    U64,
+    I128(Bool, u64, u64),
+    U128(u64, u64),
+    Int,
+}
+
+struct Overflow: copy {
+    span: Span,
+    over: Over,
+}
+
+struct B {
+    evs: Buf<Ev>,
+    pos: usize,
+    edit: Bool,
+    // In text order, so by `span.start`.
+    overflow: Buf<Overflow>,
+}
+
+impl B {
+    fn next(&mut self) -> Option<Ev> {
+        let at = self.pos;
+        if at < self.evs.len() {
+            self.pos = at +% 1;
+            Some(self.evs.get(at))
+        } else {
+            None
+        }
+    }
+
+    fn kind_at(&self, k: usize) -> Option<Ek> {
+        let at = self.pos +% k;
+        if at < self.evs.len() { Some(self.evs.get(at).kind) } else { None }
+    }
+
+    fn is_at(&self, k: usize, kind: Ek) -> Bool {
+        match self.kind_at(k) {
+            Some(x) => x == kind,
+            None => false,
+        }
+    }
+
+    // A `.` follows (after whitespace, maybe).
+    fn more_key(&self) -> Bool {
+        self.is_at(0, Ek::KeySep) || self.is_at(0, Ek::Whitespace) && self.is_at(1, Ek::KeySep)
+    }
+}
+
+// A dotted key into `v`, which is no table that takes one.
+fn extend_fail(v: &Value, at: Span) -> Fail {
+    let desc = match v {
+        Value::String(_) => "cannot extend value of type string with a dotted key",
+        Value::Integer(_) => "cannot extend value of type integer with a dotted key",
+        Value::Float(_) => "cannot extend value of type float with a dotted key",
+        Value::Boolean(_) => "cannot extend value of type boolean with a dotted key",
+        Value::Datetime(_) => "cannot extend value of type datetime with a dotted key",
+        Value::Array(_) => "cannot extend value of type array with a dotted key",
+        Value::Table(_) => "cannot extend value of type inline table with a dotted key",
+    };
+    fail(desc, "", at)
+}
+
+fn duplicate(at: Span) -> Fail {
+    fail("duplicate key", "", at)
+}
+
+// The entry `key` names in `t`, made as an implicit table (`dotted`, `inline`) if there is none.
+fn entry_or_table<r>(
+    t: &mut Table in r,
+    key: &Key in r,
+    dotted: Bool,
+    inline: Bool,
+) -> &{t} mut Entry in r with Alloc in r {
+    match t.find(key.name.as_bytes()) {
+        Some(x) => t.entries.get_mut(x),
+        _ => {
+            let made: Table in r = Table::implicit(dotted, inline);
+            let value = Value::Table(made);
+            t.push_entry(Entry { key: key.name.clone(), key_span: key.span, value, span: key.span })
+        },
+    }
+}
+
+// The table at `path[i..]` below `t`, implicit tables made on the way (the crate's
+// `descend_path`).
+fn descend<r>(
+    t: &mut Table in r,
+    path: &Buf<Key in r> in r,
+    i: usize,
+    dotted: Bool,
+) -> &{t} mut Table in r with Throw<Fail>, Alloc in r {
+    if i >= path.len() { return t }
+    let key = path.get_ref(i);
+    let e = entry_or_table(t, key, dotted, false);
+    match &mut e.value {
+        Value::Array(a) => {
+            if !a.of_tables { throw(extend_fail(&e.value, key.span)) }
+            let Some(last) = a.items.last_mut() else { throw(extend_fail(&e.value, key.span)) };
+            match &mut last.value {
+                Value::Table(c) => descend(c, path, i +% 1, dotted),
+                other => throw(extend_fail(other, key.span)),
+            }
+        },
+        Value::Table(c) => {
+            if c.inline {
+                throw(
+                    fail(
+                        "cannot extend value of type inline table with a dotted key",
+                        "",
+                        key.span,
+                    ),
+                )
+            }
+            if dotted && c.implicit { c.dotted = true }
+            if dotted && !c.implicit { throw(duplicate(key.span)) }
+            descend(c, path, i +% 1, dotted)
+        },
+        other => throw(extend_fail(other, key.span)),
+    }
+}
+
+// The same inside an inline table: what it makes is inline, and arrays are values.
+fn descend_inline<r>(
+    t: &mut Table in r,
+    path: &Buf<Key in r> in r,
+    i: usize,
+) -> &{t} mut Table in r with Throw<Fail>, Alloc in r {
+    if i >= path.len() { return t }
+    let key = path.get_ref(i);
+    let e = entry_or_table(t, key, true, true);
+    match &mut e.value {
+        Value::Table(c) => {
+            if !c.implicit { throw(duplicate(key.span)) }
+            descend_inline(c, path, i +% 1)
+        },
+        other => throw(extend_fail(other, key.span)),
+    }
+}
+
+// A (dotted) key from its first `SimpleKey` event: the path to its table and its last part.
+fn on_key<r>(b: &mut B in r, src: &[u8], first: Ev) -> (Buf<Key in r> in r, Key in r) with
+    Throw<Fail>,
+    Alloc in r,
+{
+    let path: Buf<Key in r> in r = Buf::new();
+    let current = first;
+    if b.more_key() {
+        while let Some(e) = b.next() {
+            match e.kind {
+                Ek::SimpleKey => {
+                    current = e;
+                    if !b.more_key() { break }
+                },
+                Ek::KeySep => {
+                    let name: String in r = decode_key(src, current);
+                    path.push(Key { name, span: current.span() })
+                },
+                _ => {},
+            }
+        }
+    }
+    let name: String in r = decode_key(src, current);
+    let last = Key { name, span: current.span() };
+    if path.len() >= MAX_DEPTH { throw(Fail { desc: "recursion limit", exp: "", span: None }) }
+    (path, last)
+}
+
+// The classes of integer text, as `from_str_radix` tries them: `i64`, `u64`, `i128`, `u128`.
+enum IntClass: copy {
+    I64(i64),
+    Wide(Over),
+}
+
+// `(hi, lo) * r + d` in 128 bits, `None` past them.
+fn mul_add(hi: u64, lo: u64, r: u64, d: u64) -> Option<(u64, u64)> {
+    let p0 = (lo & 0xFFFFFFFF) *% r +% d;
+    let p1 = (lo >> 32) *% r +% (p0 >> 32);
+    let new_lo = (p0 & 0xFFFFFFFF) | (p1 << 32);
+    let carry = p1 >> 32;
+    let h = hi.checked_mul(r)?;
+    let h2 = h.checked_add(carry)?;
+    Some((h2, new_lo))
+}
+
+// What `text` (an optional sign, then digits in `radix`) fits in.
+fn int_class(text: &[u8], radix: u32) -> IntClass {
+    let neg = byte(text, 0) == b'-';
+    let i: usize = if neg || byte(text, 0) == b'+' { 1 } else { 0 };
+    if i >= text.len() { return IntClass::Wide(Over::Int) }
+    let hi: u64 = 0;
+    let lo: u64 = 0;
+    while i < text.len() {
+        let d = match hex_digit(text[i]) {
+            Some(d) => d,
+            None => 0,
+        };
+        let Some((h, l)) = mul_add(hi, lo, u64::from(radix), u64::from(d)) else {
+            return IntClass::Wide(Over::Int)
+        };
+        hi = h;
+        lo = l;
+        i +%= 1;
+    }
+    if neg {
+        if hi == 0 && lo <= 0x8000000000000000 {
+            IntClass::I64((0u64 -% lo).wrap::<i64>())
+        } else if hi < 0x8000000000000000 || hi == 0x8000000000000000 && lo == 0 {
+            IntClass::Wide(Over::I128(true, hi, lo))
+        } else {
+            IntClass::Wide(Over::Int)
+        }
+    } else if hi == 0 && lo <= 0x7FFFFFFFFFFFFFFF {
+        IntClass::I64(lo.wrap::<i64>())
+    } else if hi == 0 {
+        IntClass::Wide(Over::U64)
+    } else if hi < 0x8000000000000000 {
+        IntClass::Wide(Over::I128(false, hi, lo))
+    } else {
+        IntClass::Wide(Over::U128(hi, lo))
+    }
+}
+
+// Appends the 128-bit `(hi, lo)` in decimal, after a `-` when `neg`.
+fn push_decimal_128<r>(out: &mut String in r, neg: Bool, hi: u64, lo: u64) with Alloc in r {
+    let digits = [0u8; 40];
+    let n: usize = 40;
+    let h = hi;
+    let l = lo;
+    loop {
+        let qh = h / 10;
+        let x1 = ((h % 10) << 32) | (l >> 32);
+        let x0 = ((x1 % 10) << 32) | (l & 0xFFFFFFFF);
+        n -%= 1;
+        if n < 40 { digits[n] = b'0' +% (x0 % 10).wrap::<u8>() }
+        h = qh;
+        l = ((x1 / 10) << 32) | (x0 / 10);
+        if h == 0 && l == 0 || n == 0 { break }
+    }
+    if neg { out.push('-') }
+    out.push_utf8_lossy(slice(&digits, n, 40))
+}
+
+// `toml::Value`'s message for a number it cannot hold, as its deserializer reports it.
+fn push_overflow_message<r>(out: &mut String in r, o: Over) with Alloc in r {
+    match o {
+        Over::Float => out.push_str("floating-point number overflowed"),
+        Over::U64 => out.push_str("u64 value was too large"),
+        Over::I128(neg, hi, lo) => {
+            out.push_str("invalid type: integer `");
+            push_decimal_128(out, neg, hi, lo);
+            out.push_str("` as i128, expected any valid TOML value");
+        },
+        Over::U128(hi, lo) => {
+            out.push_str("invalid type: integer `");
+            push_decimal_128(out, false, hi, lo);
+            out.push_str("` as u128, expected any valid TOML value");
+        },
+        Over::Int => out.push_str("integer number overflowed"),
+    }
+}
+
+// A number its type cannot hold: an error now (`toml_edit`), or one for the visit after the
+// parse (`toml`).
+fn overflow<r>(b: &mut B in r, e: Ev, over: Over) with Throw<Fail>, Alloc in r {
+    if b.edit {
+        let desc = match over {
+            Over::Float => "floating-point number overflowed",
+            _ => "integer number overflowed",
+        };
+        throw(fail(desc, "", e.span()))
+    }
+    b.overflow.push(Overflow { span: e.span(), over });
+}
+
+fn on_scalar_value<r>(b: &mut B in r, src: &[u8], e: Ev) -> Item in r with Throw<Fail>, Alloc in r {
+    let text: String in r = String::new();
+    let kind = decode_scalar(src, e, &mut text);
+    let value: Value in r = match kind {
+        Sk::Str => Value::String(text),
+        Sk::Boolean(v) => Value::Boolean(v),
+        Sk::DateTime => match Datetime::parse(text.as_bytes()) {
+            Ok(d) => Value::Datetime(d),
+            Err(m) => throw(fail(m.message(), "", e.span())),
+        },
+        Sk::Float => {
+            let t = text.as_bytes();
+            match parse_f64(t) {
+                // Rust's `f64::from_str` answers the positive NaN for `-nan` too.
+                Ok(f) if !(f.is_infinite() && !contains(t, b"inf")) => {
+                    Value::Float(if f.is_nan() { f64::from_bits(0x7FF8000000000000) } else { f })
+                },
+                _ => {
+                    overflow(b, e, Over::Float);
+                    Value::Float(0.0)
+                },
+            }
+        },
+        Sk::Integer(radix) => match int_class(text.as_bytes(), radix) {
+            IntClass::I64(v) => Value::Integer(v),
+            IntClass::Wide(over) => {
+                overflow(b, e, over);
+                Value::Integer(0)
+            },
+        },
+    };
+    Item { value, span: e.span() }
+}
+
+// A value after `=`.
+fn build_value<r>(b: &mut B in r, src: &[u8]) -> Item in r with Throw<Fail>, Alloc in r {
+    if let Some(e) = b.next() {
+        match e.kind {
+            Ek::InlineTableOpen => return on_inline_table(b, src, e),
+            Ek::ArrayOpen => return on_array(b, src, e),
+            Ek::Scalar => return on_scalar_value(b, src, e),
+            _ => {},
+        }
+    }
+    Item { value: Value::Integer(0), span: sp(0, 0) }
+}
+
+fn on_array<r>(b: &mut B in r, src: &[u8], open: Ev) -> Item in r with Throw<Fail>, Alloc in r {
+    let items: Buf<Item in r> in r = Buf::new();
+    let close_end = open.end;
+    let current: Option<Item in r> = None;
+    while let Some(e) = b.next() {
+        close_end = e.end;
+        match e.kind {
+            Ek::InlineTableOpen => current = Some(on_inline_table(b, src, e)),
+            Ek::ArrayOpen => current = Some(on_array(b, src, e)),
+            Ek::Scalar => current = Some(on_scalar_value(b, src, e)),
+            Ek::ValueSep => if let Some(v) = replace(&mut current, None) { items.push(v) },
+            Ek::Whitespace | Ek::Comment | Ek::Newline => {},
+            Ek::ArrayClose => {
+                if let Some(v) = replace(&mut current, None) { items.push(v) }
+                break;
+            },
+            _ => break,
+        }
+    }
+    Item { value: Value::Array(Array { items, of_tables: false }), span: sp(open.start, close_end) }
+}
+
+fn on_inline_table<r>(b: &mut B in r, src: &[u8], open: Ev) -> Item in r with
+    Throw<Fail>,
+    Alloc in r,
+{
+    let result: Table in r = Table::implicit(false, true);
+    result.implicit = false;
+    let close_end = open.end;
+    let key: Option<(Buf<Key in r> in r, Key in r)> = None;
+    let current: Option<Item in r> = None;
+    while let Some(e) = b.next() {
+        close_end = e.end;
+        match e.kind {
+            Ek::SimpleKey => key = Some(on_key(b, src, e)),
+            Ek::KeyValSep | Ek::Whitespace | Ek::Comment | Ek::Newline => {},
+            Ek::InlineTableOpen => current = Some(on_inline_table(b, src, e)),
+            Ek::ArrayOpen => current = Some(on_array(b, src, e)),
+            Ek::Scalar => current = Some(on_scalar_value(b, src, e)),
+            Ek::ValueSep => finish_inline_value(&mut result, &mut key, &mut current),
+            Ek::InlineTableClose => {
+                finish_inline_value(&mut result, &mut key, &mut current);
+                break;
+            },
+            _ => break,
+        }
+    }
+    Item { value: Value::Table(result), span: sp(open.start, close_end) }
+}
+
+fn finish_inline_value<r>(
+    result: &mut Table in r,
+    key: &mut Option<(Buf<Key in r> in r, Key in r)>,
+    current: &mut Option<Item in r>,
+) with Throw<Fail>, Alloc in r {
+    let k = replace(key, None);
+    let v = replace(current, None);
+    let Some((path, last)) = k else { return };
+    let Some(item) = v else { return };
+    let Key { name, span: key_span } = last;
+    let t = descend_inline(result, &path, 0);
+    if t.dotted == (path.len() == 0) { throw(duplicate(key_span)) }
+    if t.contains_key(name.as_bytes()) { throw(duplicate(key_span)) }
+    let Item { value, span } = item;
+    t.push_entry(Entry { key: name, key_span, value, span });
+}
+
+// A `[table]` or `[[table]]` header being filled.
+struct Header {
+    path: Buf<Key>,
+    key: Option<Key>,
+    span: Span,
+    is_array: Bool,
+}
+
+struct State {
+    root: Table,
+    current: Table,
+    header: Option<Header>,
+}
+
+fn on_table_header<r>(b: &mut B in r, src: &[u8], open: Ev, is_array: Bool) -> Header in r with
+    Throw<Fail>,
+    Alloc in r,
+{
+    let path: Buf<Key in r> in r = Buf::new();
+    let key: Option<Key in r> = None;
+    let span = open.span();
+    while let Some(e) = b.next() {
+        match e.kind {
+            Ek::StdTableClose | Ek::ArrayTableClose => {
+                span.end = e.end;
+                break;
+            },
+            Ek::SimpleKey => {
+                let (p, k) = on_key(b, src, e);
+                path = p;
+                key = Some(k);
+            },
+            _ => {},
+        }
+    }
+    Header { path, key, span, is_array }
+}
+
+// The finished table goes into its place.
+fn finish_table<r>(st: &mut State in r) with Throw<Fail>, Alloc in r {
+    let prev = replace(&mut st.current, Table::new());
+    let Some(h) = replace(&mut st.header, None) else {
+        replace(&mut st.root, prev);
+        return
+    };
+    let Header { path, key, span, is_array } = h;
+    let Some(key) = key else { return };
+    let Key { name, span: key_span } = key;
+    let parent = descend(&mut st.root, &path, 0, false);
+    match parent.find(name.as_bytes()) {
+        Some(i) => {
+            let e = parent.entries.get_mut(i);
+            if is_array {
+                match &mut e.value {
+                    Value::Array(a) if a.of_tables => a.items.push(Item {
+                        value: Value::Table(prev),
+                        span,
+                    }),
+                    _ => throw(duplicate(key_span)),
+                }
+            } else {
+                // `start_table` left the slot of a table it reopened: the table goes back
+                // there, where `toml_edit` keeps it (`toml`'s ordered map moves it last).
+                replace(&mut e.value, Value::Table(prev));
+                e.key_span = key_span;
+                e.span = span;
+            }
+        },
+        _ => {
+            let value = if is_array {
+                let items: Buf<Item in r> in r = Buf::new();
+                items.push(Item { value: Value::Table(prev), span });
+                Value::Array(Array { items, of_tables: true })
+            } else {
+                Value::Table(prev)
+            };
+            parent.push_entry(Entry { key: name, key_span, value, span });
+        },
+    }
+}
+
+// A header opens its table: one an earlier header or dotted key made only implicitly is
+// reopened (with the tables below it); any other is a duplicate.
+fn start_table<r>(st: &mut State in r, h: Header in r) with Throw<Fail>, Alloc in r {
+    if !h.is_array {
+        if let Some(key) = &h.key {
+            let parent = descend(&mut st.root, &h.path, 0, false);
+            match parent.find(key.name.as_bytes()) {
+                Some(i) => {
+                    let e = parent.entries.get_mut(i);
+                    let reopen = match &e.value {
+                        Value::Table(t) => t.implicit && !t.dotted,
+                        _ => false,
+                    };
+                    if !reopen { throw(duplicate(key.span)) }
+                    if let Value::Table(t) = replace(&mut e.value, Value::Table(Table::new())) {
+                        replace(&mut st.current, t);
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+    st.current.implicit = false;
+    st.current.dotted = false;
+    replace(&mut st.header, Some(h));
+}
+
+fn capture_key_value<r>(
+    st: &mut State in r,
+    path: Buf<Key in r> in r,
+    key: Key in r,
+    item: Item in r,
+) with Throw<Fail>, Alloc in r {
+    let Key { name, span: key_span } = key;
+    let dotted = path.len() > 0;
+    let parent = descend(&mut st.current, &path, 0, dotted);
+    if dotted && !parent.implicit { throw(duplicate(key_span)) }
+    if parent.contains_key(name.as_bytes()) { throw(duplicate(key_span)) }
+    let Item { value, span } = item;
+    parent.push_entry(Entry { key: name, key_span, value, span });
+}
+
+fn build_document<r>(b: &mut B in r, src: &[u8]) -> Table in r with Throw<Fail>, Alloc in r {
+    let st: State in r = State { root: Table::new(), current: Table::new(), header: None };
+    while let Some(e) = b.next() {
+        match e.kind {
+            Ek::StdTableOpen | Ek::ArrayTableOpen => {
+                finish_table(&mut st);
+                let h = on_table_header(b, src, e, e.kind == Ek::ArrayTableOpen);
+                start_table(&mut st, h);
+            },
+            Ek::SimpleKey => {
+                let (path, key) = on_key(b, src, e);
+                let Some(n) = b.next() else { break };
+                let sep = if n.kind == Ek::Whitespace {
+                    let Some(n2) = b.next() else { break };
+                    n2
+                } else {
+                    n
+                };
+                if sep.kind != Ek::KeyValSep { break }
+                if b.is_at(0, Ek::Whitespace) { b.pos +%= 1 }
+                let item = build_value(b, src);
+                capture_key_value(&mut st, path, key, item);
+            },
+            _ => {},
+        }
+    }
+    finish_table(&mut st);
+    let State { root, current: _current, header: _header } = st;
+    root
+}
+
+// The overflow of the number at `s`, if one.
+fn overflow_at<r>(ov: &Buf<Overflow> in r, s: Span) -> Option<Overflow> {
+    let at = |o: &Overflow| o.span.start.cmp(&s.start);
+    match ov.binary_search_by(at) {
+        Ok(k) => Some(ov.get(k)),
+        _ => None,
+    }
+}
+
+// The first overflowing number in the order serde visits the tree: keys sorted (the crate's
+// table is a `BTreeMap`), arrays in order.
+fn first_overflow<r>(t: &Table, ov: &Buf<Overflow> in r) -> Option<Overflow> with Alloc in r {
+    let order: Buf<usize> in r = t.sorted();
+    for i in &order {
+        let j = *i;
+        if j < t.entries.len() {
+            let e = t.entries.get_ref(j);
+            if let Some(o) = value_overflow(&e.value, e.span, ov) { return Some(o) }
+        }
+    }
+    None
+}
+
+fn value_overflow<r>(v: &Value, s: Span, ov: &Buf<Overflow> in r) -> Option<Overflow> with
+    Alloc in r,
+{
+    match v {
+        Value::Integer(_) | Value::Float(_) => overflow_at(ov, s),
+        Value::Array(a) => {
+            for item in &a.items {
+                if let Some(o) = value_overflow(&item.value, item.span, ov) { return Some(o) }
+            }
+            None
+        },
+        Value::Table(t) => first_overflow(t, ov),
+        _ => None,
+    }
+}
+
+// The error a `Fail` is: its message, its span, the text.
+fn error_of<r>(f: Fail, src: &[u8]) -> TomlError in r with Alloc in r {
+    let msg: String in r = String::from_str(f.desc);
+    if f.exp.len() > 0 {
+        msg.push_str(", expected ");
+        msg.push_str(f.exp);
+    }
+    TomlError::new(msg, f.span, src)
+}
+
+// The whole reader: text to tree, or the first error; `edit` reports overflow as `toml_edit`.
+fn read<r>(src: &[u8], edit: Bool) -> Result<Table in r, TomlError in r> with Alloc in r {
+    let built = catch(|| {
+        let b: B in r = B { evs: parse_events(src), pos: 0, edit, overflow: Buf::new() };
+        let root = build_document(&mut b, src);
+        let B { evs: _evs, pos: _pos, edit: _edit, overflow } = b;
+        (root, overflow)
+    });
+    match built {
+        Ok((root, overflow)) => {
+            if overflow.len() > 0 {
+                if let Some(o) = first_overflow(&root, &overflow) {
+                    let msg: String in r = String::new();
+                    push_overflow_message(&mut msg, o.over);
+                    return Err(TomlError::new(msg, Some(o.span), src))
+                }
+            }
+            Ok(root)
+        },
+        Err(f) => Err(error_of(f, src)),
+    }
+}
+
+/// Parses a TOML document, as `toml::from_str::<toml::Table>` does: the root table, or the
+/// first error, with the crate's message and span. A number too large for its type (an integer
+/// past `i64`, a float past `f64`) is reported after the whole text parsed, the first in sorted
+/// key order, as serde visits the crate's table; any syntax or table error wins over it.
+pub fn parse<r>(src: &[u8]) -> Result<Table in r, TomlError in r> with Alloc in r {
+    read(src, false)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Writing (`toml_writer` 1.1, as `toml` and `toml_edit` use it): keys, strings and numbers.
+
+const HEX_UPPER: Str = "0123456789ABCDEF";
+
+// The body of a basic (`ml` false) or multi-line basic string: `"` past the run a delimiter
+// allows, `\b \t \f \r \\` (and `\n` outside `ml`) by name, other control bytes as `\uXXXX`.
+fn push_escaped<r>(out: &mut String in r, s: &[u8], ml: Bool) with Alloc in r {
+    let max_quotes: usize = if ml { 2 } else { 0 };
+    let quotes: usize = 0;
+    let start: usize = 0;
+    for i in 0..s.len() {
+        let b = s[i];
+        let esc: Str = "";
+        let hex = false;
+        if b == b'"' {
+            quotes +%= 1;
+            if quotes > max_quotes { esc = "\\\"" }
+        } else {
+            quotes = 0;
+            match b {
+                0x08 => esc = "\\b",
+                0x09 => esc = "\\t",
+                0x0A => if !ml { esc = "\\n" },
+                0x0C => esc = "\\f",
+                0x0D => esc = "\\r",
+                0x5C => esc = "\\\\",
+                _ => if b <= 0x1F || b == 0x7F { hex = true },
+            }
+        }
+        if esc.len() > 0 || hex {
+            push_range(out, s, start, i);
+            if hex {
+                let digits = HEX_UPPER.as_bytes();
+                out.push_str("\\u00");
+                out.push(char::from(byte(digits, usize::from(b >> 4))));
+                out.push(char::from(byte(digits, usize::from(b & 15))));
+            } else {
+                out.push_str(esc);
+            }
+            start = i +% 1;
+            quotes = 0;
+        }
+    }
+    push_range(out, s, start, s.len())
+}
+
+fn is_subset_byte(c: u8) -> Bool {
+    is_bare_key_byte(c) || c == b'.' || c == b'/' || c == b' ' || c == b':'
+}
+
+/// Appends `s` (UTF-8 text) as a TOML string value in the form `toml` and `toml_edit` choose for
+/// it (`toml_writer`'s default): `"…"` when nothing needs escaping, else `'…'`, `"""…"""`,
+/// `'''…'''`, or an escaped `"…"` or `"""…"""`.
+pub fn push_string_value<r>(out: &mut String in r, s: &[u8]) with Alloc in r {
+    let subset = true;
+    let max_single: usize = 0;
+    let max_double: usize = 0;
+    let single: usize = 0;
+    let double: usize = 0;
+    let escape_codes = false;
+    let escape = false;
+    let newline = false;
+    for i in 0..s.len() {
+        let b = s[i];
+        if !is_subset_byte(b) { subset = false }
+        if b == b'\'' {
+            single +%= 1;
+            if single > max_single { max_single = single }
+        } else {
+            single = 0;
+        }
+        if b == b'"' {
+            double +%= 1;
+            if double > max_double { max_double = double }
+        } else {
+            double = 0;
+        }
+        if b == b'\\' {
+            escape = true;
+        } else if b == b'\n' {
+            newline = true;
+        } else if b != b'\t' && (b <= 0x1F || b == 0x7F) {
+            escape_codes = true;
+        }
+    }
+    if subset {
+        out.push('"');
+        out.push_utf8_lossy(s);
+        out.push('"');
+    } else if !(escape_codes || escape || max_double > 0 || newline) {
+        out.push('"');
+        push_escaped(out, s, false);
+        out.push('"');
+    } else if !(escape_codes || max_single > 0 || newline) {
+        out.push('\'');
+        out.push_utf8_lossy(s);
+        out.push('\'');
+    } else if !(escape_codes || escape || max_double > 2) {
+        out.push_str("\"\"\"");
+        if newline { out.push('\n') }
+        push_escaped(out, s, true);
+        out.push_str("\"\"\"");
+    } else if !(escape_codes || max_single > 2) {
+        out.push_str("'''");
+        if newline { out.push('\n') }
+        out.push_utf8_lossy(s);
+        out.push_str("'''");
+    } else if newline {
+        out.push_str("\"\"\"\n");
+        push_escaped(out, s, true);
+        out.push_str("\"\"\"");
+    } else {
+        out.push('"');
+        push_escaped(out, s, false);
+        out.push('"');
+    }
+}
+
+/// Appends `k` (UTF-8 text) as a TOML key in the form `toml` and `toml_edit` choose
+/// (`toml_writer`'s default): bare when it can be (`cargo`), else `"git status"`, else
+/// `'say "hi"'`, else an escaped `"…"`.
+pub fn push_key<r>(out: &mut String in r, k: &[u8]) with Alloc in r {
+    let bare = k.len() > 0;
+    let single = false;
+    let double = false;
+    let escape = false;
+    let escape_codes = false;
+    for i in 0..k.len() {
+        let b = k[i];
+        if !is_bare_key_byte(b) { bare = false }
+        if b == b'\'' {
+            single = true;
+        } else if b == b'"' {
+            double = true;
+        } else if b == b'\\' {
+            escape = true;
+        } else if b != b'\t' && (b <= 0x1F || b == 0x7F) {
+            escape_codes = true;
+        }
+    }
+    if bare {
+        out.push_utf8_lossy(k);
+    } else if !(escape_codes || escape || double) {
+        out.push('"');
+        push_escaped(out, k, false);
+        out.push('"');
+    } else if !(escape_codes || single) {
+        out.push('\'');
+        out.push_utf8_lossy(k);
+        out.push('\'');
+    } else {
+        out.push('"');
+        push_escaped(out, k, false);
+        out.push('"');
+    }
+}
+
+/// Appends `f` as a TOML float, as `toml_writer` writes one: `nan`, `-nan`, `inf`, `-inf`,
+/// `0.0`, `-0.0`, and otherwise Rust's `Display` text (`std::string::put_f64_plain`: the
+/// shortest digits that read back, never an exponent) with `.0` added to a whole number
+/// (`1.0`, `1e300` in full).
+pub fn push_float<r>(out: &mut String in r, f: f64) with Alloc in r {
+    let negative = f.to_bits() >> 63 == 1;
+    if f.is_nan() {
+        out.push_str(if negative { "-nan" } else { "nan" });
+    } else if f == 0.0 {
+        out.push_str(if negative { "-0.0" } else { "0.0" });
+    } else {
+        let t = [0u8; 336];
+        let k = put_f64_plain(&mut t, 0, f);
+        let text = slice(&t, 0, k);
+        out.push_utf8_lossy(text);
+        if !f.is_infinite() && find_byte(text, b'.').is_none() { out.push_str(".0") }
+    }
+}
+
+// How the serializer places a value: on a `key = value` line, as a `[table]`, or as
+// `[[array]]` tables (an array, not empty, of tables only).
+enum Place: copy {
+    Line,
+    Section,
+    Tables,
+}
+
+fn place(v: &Value) -> Place {
+    match v {
+        Value::Table(_) => Place::Section,
+        Value::Array(a) => {
+            if a.items.len() == 0 { return Place::Line }
+            for item in &a.items { if !item.value.is_table() { return Place::Line } }
+            Place::Tables
+        },
+        _ => Place::Line,
+    }
+}
+
+// A scalar as the serializer writes it.
+fn push_scalar<r>(out: &mut String in r, v: &Value) with Alloc in r {
+    match v {
+        Value::String(s) => push_string_value(out, s.as_bytes()),
+        Value::Integer(i) => out.push_fmt(i),
+        Value::Float(f) => push_float(out, *f),
+        Value::Boolean(b) => out.push_str(if *b { "true" } else { "false" }),
+        Value::Datetime(d) => out.push_fmt(d),
+        _ => {},
+    }
+}
+
+// A value on a line, as the pretty serializer writes it: arrays of two or more elements one
+// element a line (each at four spaces, nested ones too, as the crate does), tables inline in
+// key order.
+fn push_value_pretty<r>(out: &mut String in r, v: &Value) with Alloc in r {
+    match v {
+        Value::Array(a) => {
+            let multiline = a.items.len() >= 2;
+            out.push('[');
+            for k in 0..a.items.len() {
+                if multiline {
+                    out.push_str("\n    ");
+                } else if k > 0 {
+                    out.push_str(", ");
+                }
+                push_value_pretty(out, &a.items.get_ref(k).value);
+                if multiline { out.push(',') }
+            }
+            if multiline { out.push('\n') }
+            out.push(']');
+        },
+        Value::Table(t) => {
+            out.push('{');
+            let order: Buf<usize> in r = t.sorted();
+            for k in 0..order.len() {
+                let j = order.get(k);
+                if j < t.entries.len() {
+                    let e = t.entries.get_ref(j);
+                    if k > 0 { out.push(',') }
+                    out.push(' ');
+                    push_key(out, e.key.as_bytes());
+                    out.push_str(" = ");
+                    push_value_pretty(out, &e.value);
+                }
+            }
+            if order.len() > 0 { out.push(' ') }
+            out.push('}');
+        },
+        // `toml`'s serializer drops a NaN's sign (`toml_edit`'s writer keeps it).
+        Value::Float(f) => push_float(
+            out,
+            if f.is_nan() { f64::from_bits(0x7FF8000000000000) } else { *f },
+        ),
+        _ => push_scalar(out, v),
+    }
+}
+
+// One table and the tables below it: its header when it needs one, its `key = value` lines,
+// then its subtables and arrays of tables, each section after a blank line.
+fn write_section<r>(out: &mut String in r, t: &Table, path: &[u8], element: Bool) with Alloc in r {
+    let order: Buf<usize> in r = t.sorted();
+    let lines = false;
+    let sections = false;
+    for e in &t.entries {
+        match place(&e.value) {
+            Place::Line => lines = true,
+            _ => sections = true,
+        }
+    }
+    if path.len() > 0 && (lines || !sections || element) {
+        if out.byte_len() > 0 { out.push('\n') }
+        out.push_str(if element { "[[" } else { "[" });
+        out.push_utf8_lossy(path);
+        out.push_str(if element { "]]\n" } else { "]\n" });
+    }
+    for k in 0..order.len() {
+        let j = order.get(k);
+        if j < t.entries.len() {
+            let e = t.entries.get_ref(j);
+            match place(&e.value) {
+                Place::Line => {
+                    push_key(out, e.key.as_bytes());
+                    out.push_str(" = ");
+                    push_value_pretty(out, &e.value);
+                    out.push('\n');
+                },
+                _ => {},
+            }
+        }
+    }
+    for k in 0..order.len() {
+        let j = order.get(k);
+        if j < t.entries.len() {
+            let e = t.entries.get_ref(j);
+            let p = place(&e.value);
+            match p {
+                Place::Line => {},
+                _ => {
+                    let child: String in r = String::with_capacity(
+                        path.len() +% e.key.byte_len() +% 3,
+                    );
+                    child.push_utf8_lossy(path);
+                    if path.len() > 0 { child.push('.') }
+                    push_key(&mut child, e.key.as_bytes());
+                    match &e.value {
+                        Value::Table(c) => write_section(out, c, child.as_bytes(), false),
+                        Value::Array(a) => for item in &a.items {
+                            if let Value::Table(c) = &item.value {
+                                write_section(out, c, child.as_bytes(), true)
+                            }
+                        },
+                        _ => {},
+                    }
+                },
+            }
+        }
+    }
+}
+
+/// Writes `t` as `toml::to_string_pretty` writes a `toml::Table`: keys in sorted order (as its
+/// `BTreeMap` iterates), `key = value` lines first, then each table under its `[header]` after
+/// a blank line, arrays of tables as `[[header]]`s, and arrays of two or more values one element
+/// a line.
+pub fn to_string_pretty<r>(t: &Table) -> String in r with Alloc in r {
+    let out: String in r = String::new();
+    write_section(&mut out, t, b"", false);
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Editing a document in place (`toml_edit::DocumentMut`'s root `insert`).
+
+enum LineKind: copy {
+    RootKeyValue,
+    Header,
+    BodyKeyValue,
+}
+
+impl Eq for LineKind = DeriveEq;
+
+// One item line of a document: a `key = value` (or a header) with the comments and blank lines
+// above it (`decor`, which `toml_edit` keeps with the item), up to its end of line.
+struct Line: copy {
+    kind: LineKind,
+    // The first key of the line: a root key-value's root key, a header's top table.
+    name: Ev,
+    decor: usize,
+    content_end: usize,
+    end: usize,
+}
+
+// The item lines of a valid text, from its events (none if the text is not valid, which a
+// `Document`'s never is).
+fn layout<r>(src: &[u8]) -> Buf<Line> in r with Alloc in r {
+    let lines: Buf<Line> in r = Buf::new();
+    let evs: Buf<Ev> in r = match catch(|| {
+        let e: Buf<Ev> in r = parse_events(src);
+        e
+    }) {
+        Ok(e) => e,
+        Err(_) => return lines,
+    };
+    let decor = bom_end(src);
+    let in_tables = false;
+    let i: usize = 0;
+    let n = evs.len();
+    while i < n {
+        let e = evs.get(i);
+        let header = e.kind == Ek::StdTableOpen || e.kind == Ek::ArrayTableOpen;
+        if e.kind != Ek::SimpleKey && !header {
+            i +%= 1;
+            continue;
+        }
+        let kind = if header {
+            in_tables = true;
+            LineKind::Header
+        } else if in_tables {
+            LineKind::BodyKeyValue
+        } else {
+            LineKind::RootKeyValue
+        };
+        let name = e;
+        if header {
+            let k = i +% 1;
+            while k < n && evs.get(k).kind != Ek::SimpleKey { k +%= 1 }
+            if k < n { name = evs.get(k) }
+        }
+        // To the newline that ends the line (outside any array or inline table).
+        let depth: usize = 0;
+        let content_end = e.end;
+        let end: usize = 0;
+        let found = false;
+        while i < n {
+            let x = evs.get(i);
+            i +%= 1;
+            match x.kind {
+                Ek::Newline => if depth == 0 {
+                    end = x.end;
+                    found = true;
+                    break;
+                },
+                Ek::ArrayOpen | Ek::InlineTableOpen => depth +%= 1,
+                Ek::ArrayClose | Ek::InlineTableClose => depth -%= 1,
+                _ => {},
+            }
+            if x.kind != Ek::Newline { content_end = x.end }
+        }
+        if !found { end = content_end }
+        lines.push(Line { kind, name, decor, content_end, end });
+        decor = end;
+    }
+    lines
+}
+
+// Whether the key event `e` of the valid text `src` decodes to `key`: a bare or literal key is
+// its text, a basic key without escapes too; only a basic key with escapes is decoded.
+fn key_matches<r>(src: &[u8], e: Ev, key: &[u8], scratch: &mut String in r) -> Bool with
+    Alloc in r,
+{
+    let raw = slice(src, e.start, e.end);
+    match e.enc {
+        Enc::Bare => raw == key,
+        Enc::Lit => raw.len() >= 2 && slice(raw, 1, raw.len() -% 1) == key,
+        Enc::Basic => {
+            let inner = if raw.len() >= 2 {
+                slice(raw, 1, raw.len() -% 1)
+            } else {
+                slice(raw, 0, 0)
+            };
+            if find_byte(inner, b'\\').is_none() { return inner == key }
+            scratch.clear();
+            match catch(|| decode_basic_string(src, e.span(), scratch)) {
+                Ok(_) => scratch.as_bytes() == key,
+                Err(_) => false,
+            }
+        },
+        _ => false,
+    }
+}
+
+// A new value as `toml_edit` writes one: scalars as the serializer does, an array `[1, 2]`, a
+// table inline `{ a = 1, b = 2 }` in its own order.
+fn push_edit_value<r>(out: &mut String in r, v: &Value) with Alloc in r {
+    match v {
+        Value::Array(a) => {
+            out.push('[');
+            for k in 0..a.items.len() {
+                if k > 0 { out.push_str(", ") }
+                push_edit_value(out, &a.items.get_ref(k).value);
+            }
+            out.push(']');
+        },
+        Value::Table(t) => {
+            out.push('{');
+            for k in 0..t.entries.len() {
+                let e = t.entries.get_ref(k);
+                if k > 0 { out.push(',') }
+                out.push(' ');
+                push_key(out, e.key.as_bytes());
+                out.push_str(" = ");
+                push_edit_value(out, &e.value);
+            }
+            if t.entries.len() > 0 { out.push(' ') }
+            out.push('}');
+        },
+        _ => push_scalar(out, v),
+    }
+}
+
+/// A TOML text edited in place, as with `toml_edit::DocumentMut`: [`Document::insert`] sets one
+/// `key = value` in the root table and leaves the rest of the text as it is.
+pub struct Document {
+    text: Buf<u8>,
+}
+
+impl<r> Document in r {
+    /// An empty document (`DocumentMut::new()`).
+    pub fn new() -> Document in r with Alloc in r {
+        Document { text: Buf::new() }
+    }
+
+    /// Reads `src` as `toml_edit` does (`str::parse::<DocumentMut>`): the same errors as
+    /// [`parse`], except that a number too large for its type is an error where it is read
+    /// (`integer number overflowed`), not after the whole text.
+    pub fn parse(src: &[u8]) -> Result<Document in r, TomlError in r> with Alloc in r {
+        let checked: Result<Table in r, TomlError in r> = read(src, true);
+        if let Err(e) = checked { return Err(e) }
+        let text: Buf<u8> in r = Buf::with_capacity(src.len());
+        text.extend_from_bytes(src);
+        Ok(Document { text })
+    }
+
+    /// The text as a string.
+    pub fn to_string(&self) -> String in r with Alloc in r {
+        let s: String in r = String::with_capacity(self.text.len());
+        s.push_utf8_lossy(self.text.as_bytes());
+        s
+    }
+
+    /// Sets `key = value` in the root table, as `doc.insert(key, toml_edit::value(v))` does. A
+    /// new key goes on a line of its own after the last root key-value line (at the top when
+    /// there is none). An existing root key is replaced in place: its line, with the comments
+    /// and blank lines just above it (which `toml_edit` keeps with the key), every other line
+    /// of the same root key (`key.a = …`) and every `[key…]` section go, and the new line takes
+    /// the first one's place (after the root lines when the key only had sections). The new
+    /// line is `key = value` and a newline, the key and value written as `toml_edit` writes new
+    /// ones ([`push_key`], [`push_string_value`], an inline array or table). Every other byte
+    /// stays (`toml_edit` also turns `\r\n` outside strings into `\n` and drops a byte-order
+    /// mark; this does not).
+    pub fn insert(&mut self, key: &[u8], value: &Value) with Alloc in r {
+        let src = self.text.as_bytes();
+        let lines: Buf<Line> in r = layout(src);
+        let scratch: String in r = String::new();
+        let line: String in r = String::new();
+        push_key(&mut line, key);
+        line.push_str(" = ");
+        push_edit_value(&mut line, value);
+        line.push('\n');
+        // The ranges to cut, in order, and where the line goes.
+        let cuts: Buf<Span> in r = Buf::new();
+        let at: Option<usize> = None;
+        let after_root: Option<Line> = None;
+        let k: usize = 0;
+        while k < lines.len() {
+            let l = lines.get(k);
+            k +%= 1;
+            match l.kind {
+                LineKind::RootKeyValue => {
+                    after_root = Some(l);
+                    if key_matches(src, l.name, key, &mut scratch) {
+                        if at.is_none() { at = Some(l.decor) }
+                        cuts.push(sp(l.decor, l.end));
+                    }
+                },
+                LineKind::Header => if key_matches(src, l.name, key, &mut scratch) {
+                    // The section runs to the end of its last line before the next header.
+                    let end = l.end;
+                    while k < lines.len() && lines.get(k).kind == LineKind::BodyKeyValue {
+                        end = lines.get(k).end;
+                        k +%= 1;
+                    }
+                    cuts.push(sp(l.decor, end));
+                },
+                LineKind::BodyKeyValue => {},
+            }
+        }
+        let prefix = false;
+        let pos = match at {
+            Some(p) => p,
+            None => match after_root {
+                Some(l) => {
+                    prefix = l.end == l.content_end;
+                    l.end
+                },
+                None => bom_end(src),
+            },
+        };
+        let out: Buf<u8> in r = Buf::with_capacity(src.len() +% line.byte_len() +% 1);
+        let from: usize = 0;
+        let placed = false;
+        for c in &cuts {
+            if !placed && pos <= c.start {
+                out.extend_from_bytes(slice(src, from, pos));
+                if prefix { out.push(b'\n') }
+                out.extend_from_bytes(line.as_bytes());
+                from = pos;
+                placed = true;
+            }
+            out.extend_from_bytes(slice(src, from, c.start));
+            from = c.end;
+        }
+        if !placed {
+            out.extend_from_bytes(slice(src, from, pos));
+            if prefix { out.push(b'\n') }
+            out.extend_from_bytes(line.as_bytes());
+            from = pos;
+        }
+        out.extend_from_bytes(slice(src, from, src.len()));
+        replace(&mut self.text, out);
+    }
+}
+
+impl Document {
+    /// The text.
+    pub fn as_bytes(&self) -> &{self} [u8] {
+        self.text.as_bytes()
+    }
+}
+
+/// The text.
+impl Display for Document {
+    fn fmt(&self) with Fmt {
+        put_utf8_lossy(self.text.as_bytes())
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// serde: what a `toml::Table` turns into through serde (`std::json`'s value and vocabulary).
+
+/// `t` as `serde_json::to_value(&t)` makes it from a `toml::Table`: an object (in key order, as
+/// `std::json::Map` keeps one), integers as integers, a float as a number (`null` for NaN or an
+/// infinity, serde_json's `From<f64>`), and a date-time as the object
+/// `{"$__toml_private_datetime": "<text>"}`, which is how `toml_datetime` serializes one.
+pub fn to_json<r>(t: &Table) -> Json in r with Alloc in r {
+    let m: Map in r = Map::new();
+    for e in &t.entries {
+        let k: String in r = String::with_capacity(e.key.byte_len());
+        k.push_string(&e.key);
+        m.insert(k, value_to_json(&e.value));
+    }
+    Json::Object(m)
+}
+
+/// One value converted as [`to_json`] converts a table's.
+pub fn value_to_json<r>(v: &Value) -> Json in r with Alloc in r {
+    match v {
+        Value::String(s) => {
+            let c: String in r = String::with_capacity(s.byte_len());
+            c.push_string(s);
+            Json::String(c)
+        },
+        Value::Integer(i) => Json::Number(Number::from_i64(*i)),
+        Value::Float(f) => match Number::from_f64(*f) {
+            Some(n) => Json::Number(n),
+            None => Json::Null,
+        },
+        Value::Boolean(b) => Json::Bool(*b),
+        Value::Datetime(d) => {
+            let text: String in r = String::new();
+            text.push_fmt(d);
+            let m: Map in r = Map::new();
+            m.insert(String::from_str("$__toml_private_datetime"), Json::String(text));
+            Json::Object(m)
+        },
+        Value::Array(a) => {
+            let items: Buf<Json in r> in r = Buf::with_capacity(a.items.len());
+            for item in &a.items { items.push(value_to_json(&item.value)) }
+            Json::Array(items)
+        },
+        Value::Table(t) => to_json(t),
+    }
+}
+
+impl Value {
+    /// What serde's `Unexpected` names this value as when `toml`'s deserializer hands it to a
+    /// type that refuses it: `Str`, `Signed`, `Float`, `Bool`, `Seq` for an array, `Map` for a
+    /// table and for a date-time (which the crate deserializes as a struct). With
+    /// `std::json::DataError` it makes serde's message: ``invalid type: integer `3`, expected a
+    /// string``.
+    pub fn unexpected(&self) -> Unexpected {
+        match self {
+            Value::String(s) => Unexpected::Str(s.as_bytes()),
+            Value::Integer(i) => Unexpected::Signed(*i),
+            Value::Float(f) => Unexpected::Float(*f),
+            Value::Boolean(b) => Unexpected::Bool(*b),
+            Value::Array(_) => Unexpected::Seq,
+            Value::Datetime(_) | Value::Table(_) => Unexpected::Map,
+        }
+    }
+}

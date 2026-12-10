@@ -1,0 +1,88 @@
+// `String`'s UTF-8 invariant across an abort (decision 10930): `retain` whose `keep` panics holds
+// the characters it accepted before that call, and `push` and `push_utf8_lossy` whose allocation
+// is refused hold what they had, each character or sequence appended whole or not at all. Each
+// string is then appended to and read a `char` at a time, so a byte left over from the abort
+// meets the raw monitor (`push`'s lone 0xED lead byte, before `ab`, decoded to U+D862).
+use std::string::{String, utf8_prefix};
+use std::test::{assert_eq};
+
+// Grants `left` allocations and aborts the next.
+handler Quota(mut left: Int) for Alloc in up with up: Alloc {
+    fallible fn alloc(l: Layout) {
+        if self.left == 0 {
+            abort(0usize)
+        } else {
+            self.left -%= 1;
+            up.alloc(l)
+        }
+    }
+    fn free(p: Mem) {
+        up.free(p)
+    }
+    fn resize(p: &mut Mem, l: Layout) {
+        up.resize(p, l)
+    }
+}
+
+handler Caught for Panic {
+    raise fn panic(_m: Str) {
+        ()
+    }
+}
+
+// Appends `ab`, reads every `char`, and checks the bytes are UTF-8 and are `want`.
+fn holds(s: &mut String, want: Str) with Panic, Alloc {
+    s.push('a');
+    s.push('b');
+    let n = 0usize;
+    for _c in s.chars() { n +%= 1 };
+    assert_eq(utf8_prefix(s.as_bytes()), s.byte_len());
+    assert_eq(s.as_bytes(), want.as_bytes());
+}
+
+fn main() -> Int with Panic, Alloc {
+    retain_keeps_what_it_accepted();
+    push_is_whole();
+    push_utf8_lossy_is_whole();
+    3
+}
+
+#[test]
+fn retain_keeps_what_it_accepted() with Panic, Alloc {
+    let s: String = String::from_str("aé\u{D7FF}b");
+    let calls = 0;
+    with Caught {
+        s.retain(|c: char| {
+            calls +%= 1;
+            if calls == 3 { Panic.panic("stop") };
+            c != 'a'
+        })
+    };
+    holds(&mut s, "éab");
+}
+
+#[test]
+fn push_is_whole() with Panic, Alloc {
+    let s: String = String::with_capacity(2);
+    s.push('x');
+    let r = with Quota(0) {
+        s.push('\u{D7FF}');
+        1usize
+    };
+    assert_eq(r, 0);
+    holds(&mut s, "xab");
+}
+
+#[test]
+fn push_utf8_lossy_is_whole() with Panic, Alloc {
+    let s: String = String::new();
+    let r = with Quota(1) {
+        s.push_utf8_lossy(b"x\xff");
+        1usize
+    };
+    assert_eq(r, 0);
+    holds(&mut s, "xab");
+}
+
+//> outcome: value 3
+//> trace:

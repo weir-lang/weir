@@ -1,0 +1,34 @@
+// `bank.weir`'s service on std's blocking runtime (`std::net::Blocking`, tutorial lesson 20):
+// the same `serve` and `client` the simulation searches, each a task on its own thread, over the
+// operating system's sockets natively. The client deposits 2 and 3, reads the balance, and stops
+// the runtime, whose `accept` then answers `Cancelled` and ends the server.
+//
+//   weir run examples/bank/threads.weir
+//   weir build examples/bank/threads.weir -o bank && WEIR_RT=--report ./bank
+use std::net::{Addr, Net, Blocking, close, listen};
+use bank::{serve, client};
+
+const PORT: u16 = 7100;
+
+// Opens the listener and starts the server, which owns it, and the client.
+pub fn start(port: u16) with Net {
+    let Ok(l) = listen(Addr::loopback(port), 8) else {
+        event("listen failed");
+        return
+    };
+    spawn(move(l on_abort {
+        close(l);
+    }) || -> Unit { serve(l) });
+    spawn(|| -> Unit {
+        if client(port) == 5 { event("balance 5") } else { event("balance wrong") };
+        stop()
+    })
+}
+
+fn main() -> Int with Alloc, Reactor, Sys, Threads {
+    with Blocking(slots(), atomic(false)) { spawn(|| -> Unit { start(PORT) }) };
+    0
+}
+
+//> outcome: value 0
+//> trace: balance 5

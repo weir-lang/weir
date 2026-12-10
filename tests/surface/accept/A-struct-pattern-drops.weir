@@ -1,0 +1,68 @@
+// surface-only A-struct-pattern-drops ✅ a by-value struct pattern reads its fields in place and moves none out, so the struct it matches is dropped whole where its arm ends, the non-`copy` fields its pattern left unbound (`..`, `_`) with it (§9): each `Noisy` is dropped once. A field of a non-`copy` enum is tested through a borrow, binding nothing it holds, and a binder of the whole struct after such a test takes it unmoved (decision 4291)
+//~ OUTCOME value 1093
+//~ TRACE drop, drop, drop, drop, drop, drop, drop
+struct Noisy: destruct {
+    id: Int,
+} drop {
+    event("drop")
+}
+
+struct Pair {
+    n: Int,
+    a: Noisy,
+    b: Noisy,
+}
+
+enum Holder {
+    Has(Pair),
+    Not,
+}
+
+enum Kind {
+    Big(Noisy),
+    Small,
+}
+
+struct Inner: copy {
+    a: Int,
+    b: Bool,
+}
+
+struct Outer {
+    k: Kind,
+    i: Inner,
+    tag: Int,
+}
+
+fn first(p: Pair) -> Int {
+    match p {
+        Pair { n, .. } => n,
+    }
+}
+
+fn nested(h: Holder) -> Int {
+    match h {
+        Holder::Has(Pair { n: 0, .. }) => 100,
+        Holder::Has(Pair { n, a: _, b: _ }) => n,
+        Holder::Not => 0,
+    }
+}
+
+fn classify(o: Outer) -> Int with Panic {
+    match o {
+        Outer { k: Kind::Small, i: Inner { a, b: true }, .. } => a,
+        Outer { k: Kind::Big(_), tag: 7, .. } => 70,
+        Outer { i: Inner { b: false, .. }, tag, .. } => tag,
+        other => other.tag + 1000,
+    }
+}
+
+fn main() -> Int with Panic {
+    let p = Pair { n: 3, a: Noisy { id: 1 }, b: Noisy { id: 2 } };
+    let q = Pair { n: 4, a: Noisy { id: 3 }, b: Noisy { id: 4 } };
+    let x = classify(Outer { k: Kind::Small, i: Inner { a: 5, b: true }, tag: 1 });
+    let y = classify(Outer { k: Kind::Big(Noisy { id: 5 }), i: Inner { a: 0, b: true }, tag: 7 });
+    let z = classify(Outer { k: Kind::Big(Noisy { id: 6 }), i: Inner { a: 0, b: false }, tag: 9 });
+    let w = classify(Outer { k: Kind::Big(Noisy { id: 7 }), i: Inner { a: 0, b: true }, tag: 2 });
+    first(p) + nested(Holder::Has(q)) + x + y + z + w
+}

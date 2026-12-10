@@ -1,0 +1,49 @@
+// `std::task::Scope` under a searched `std::sim::world` (`Draws::Search(1)`): every pick among
+// the tasks due at once, and one preemption, is a `weir explore` choice. Three tasks of one
+// scope add to disjoint `&mut` views of a buffer the body owns, one forked by a helper into the
+// caller's scope (`with Fork inside(q)`), and a task forks into its own scope while `finally`
+// waits; whichever order runs them, the body reads every write once the `with` has ended: one
+// value on every path (`SEARCHED_WORLDS`).
+use std::buf::{Buf};
+use std::sim::{world, Draws};
+use std::task::{Fork, Scope};
+
+// Adds `k` to each element of `s`.
+fn add(s: &mut Slice<Int>, k: Int) {
+    for x in s { *x = *x +% k }
+}
+
+// Forks a task of the caller's scope that adds 1 to `q`: it borrows only `q`'s referent.
+fn add_in(q: &mut Slice<Int>) with Fork inside(q) {
+    fork(|| add(q, 1))
+}
+
+fn main() -> Int with Alloc, Panic {
+    let v: Buf<Int> = Buf::with_capacity(6);
+    for _i in 0..6 { v.push(0) }
+    let own = atomic(0);
+    world(0, Draws::Search(1), || {
+        if 6 <= v.len() {
+            let q0 = &mut v[0..2];
+            let q1 = &mut v[2..4];
+            let q2 = &mut v[4..6];
+            with s = Scope(open()) {
+                add_in(q0);
+                fork(|| add(q1, 2));
+                fork(|| {
+                    yield_now();
+                    add(q2, 3);
+                    s.fork(|| {
+                        let _ = own.fetch_add(100, SeqCst);
+                    })
+                })
+            }
+        }
+    });
+    let t = 0;
+    for x in &v { t = t +% *x }
+    t +% own.load(SeqCst)
+}
+
+//> outcome: value 112
+//> trace:

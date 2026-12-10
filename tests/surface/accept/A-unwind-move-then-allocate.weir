@@ -1,0 +1,31 @@
+// surface-only A-unwind-move-then-allocate ✅ a slot moved into a struct literal that is the operand of an allocating push, in one statement, under a fallible `Alloc`: the push owns its operand, and destroys it when growth fails, so `a` needs no guard (surface.md §9.6–9.7; decision 627)
+//~ OUTCOME value 10
+//~ TRACE entry, entry
+use std::buf::{Buf};
+struct Entry {
+    key: Buf<u8>,
+    val: Int,
+} drop { event("entry") }
+
+handler Quota(mut left: Int) for Alloc in up with Panic, up: Alloc {
+    fallible fn alloc(l: Layout) {
+        if self.left == 0 { abort(0usize) } else { self.left -= 1; up.alloc(l) }
+    }
+    fn free(p: Mem) { up.free(p) }
+    fn resize(p: &mut Mem, l: Layout) { up.resize(p, l) }
+}
+
+fn fill(n: Int) -> usize with Alloc {
+    let outer = Buf::new();
+    let a = Buf::new();
+    a.push(1u8);
+    outer.push(Entry { key: a, val: n });
+    outer.len()
+}
+
+fn main() -> usize with Alloc, Panic {
+    let ok = with Quota(4) { fill(1) };
+    // The third allocation, the push's, is refused: the push destroys the entry it was handed.
+    let refused = with Quota(3) { fill(2) };
+    ok * 10usize + refused
+}

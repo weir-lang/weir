@@ -1,0 +1,66 @@
+// `Buf::into_iter` holds the buffer itself and pops it (decision 7041): items come out first to
+// last, owned (`Word`, a `String` that traces `dN` when destroyed, N its length) and borrowed
+// (`&Int`), and an iterator dropped early destroys the items left, each once, and frees the
+// storage. A leak ends the run in `violation[explicit-drop]`, and an item destroyed twice in
+// a `region-liveness` or `raw` violation, neither of them the outcome below.
+use std::buf::{Buf};
+use std::iter::{Iterator};
+use std::string::{String, println};
+
+struct Word {
+    s: String,
+} drop {
+    let n = self.s.byte_len();
+    if n == 1 {
+        event("d1")
+    } else if n == 2 {
+        event("d2")
+    } else if n == 3 {
+        event("d3")
+    } else {
+        event("d4")
+    }
+}
+
+fn words() -> Buf<Word> with Alloc {
+    let xs: Buf<Word> = Buf::new();
+    xs.push(Word { s: String::from_str("a") });
+    xs.push(Word { s: String::from_str("bb") });
+    xs.push(Word { s: String::from_str("ccc") });
+    xs.push(Word { s: String::from_str("dddd") });
+    xs
+}
+
+fn main() -> Int with Alloc, Stdout {
+    event("all");
+    for w in words().into_iter() { println(&w.s) };
+    event("early");
+    let it = words().into_iter();
+    if let Some(w) = it.next() { println(&w.s) };
+    destroy it;
+    event("none");
+    let none = words().into_iter();
+    destroy none;
+    event("refs");
+    let a = 1;
+    let b = 2;
+    let c = 3;
+    let rs: Buf<&Int> = Buf::new();
+    rs.push(&a);
+    rs.push(&b);
+    rs.push(&c);
+    let n = 0;
+    for r in rs.into_iter() { n = n *% 10 +% *r };
+    let xs: Buf<Int> = Buf::new();
+    for i in 4..7 { xs.push(i) };
+    for x in xs.into_iter() { n = n *% 10 +% x };
+    n
+}
+
+//> a
+//> bb
+//> ccc
+//> dddd
+//> a
+//> outcome: value 123456
+//> trace: all, d1, d2, d3, d4, early, d1, d4, d3, d2, none, d4, d3, d2, d1, refs

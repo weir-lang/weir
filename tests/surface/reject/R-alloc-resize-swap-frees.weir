@@ -1,0 +1,37 @@
+// surface R-alloc-resize-swap-frees
+//~ ERROR R-UnsafeScope @15
+// A `resize` clause swaps the block it was lent for one it kept and frees the old one: `*m` is the storage of the caller's live allocation, which outside `unsafe { … }` the clause only forwards to an `Alloc`'s `resize` (decision 832)
+use std::buf::{Buf};
+handler Swap(mut kept: Option<Mem>) for Alloc in up with up: Alloc {
+    fn alloc(l: Layout) { up.alloc(l) }
+    fn free(m: Mem) {
+        match replace(&mut self.kept, Some(m)) {
+            Some(old) => up.free(old),
+            None => (),
+        }
+    }
+    fn resize(m: &mut Mem, l: Layout) {
+        match replace(&mut self.kept, None) {
+            Some(cached) => up.free(replace(m, cached)),
+            None => (),
+        }
+    }
+    finally {
+        match self.kept {
+            Some(m) => up.free(m),
+            None => (),
+        }
+    }
+}
+
+fn main() -> Int with Alloc {
+    with a = Swap(None) {
+        let t: Buf<Int> = Buf::new();
+        destroy t;
+        let v: Buf<Int> = Buf::new();
+        v.push(7);
+        destroy v;
+        0
+    }
+}
+//~ WARNING S-UnusedVar @13

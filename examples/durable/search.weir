@@ -1,0 +1,20 @@
+// `checkout` made durable, on a disk that crashes after any op that changed it and keeps, loses
+// or tears what was not synced. `weir explore --stop-on-failure` searches every such history with
+// at most two rare arms and finds the one that charges the card twice: the machine crashes after
+// the charge, before its answer is journaled, so the next boot charges again. An op in flight at a
+// crash runs again; only a service that honours its idempotency key makes it once (`keyed.weir`).
+use std::sim::{disk_world, Disk, Draws};
+use world::{ledger, boot};
+
+fn main() -> Int with Alloc, Loopback, Panic {
+    let l = ledger();
+    let r = disk_world(Draws::Search(2), Disk { fail: 0, short: 1, full: 0, crash: 1 }, || {
+        boot(&l, false)
+    });
+    if l.charges.load(SeqCst) != 1 { Panic.panic("the card was charged twice") };
+    if l.shipped.load(SeqCst) < 1 { Panic.panic("the order was never shipped") };
+    r
+}
+
+//> outcome: value 1001
+//> trace: boot

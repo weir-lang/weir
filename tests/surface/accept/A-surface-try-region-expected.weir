@@ -1,0 +1,61 @@
+// surface-only A-surface-try-region-expected ✅ `e?` where a type in region `q` is expected and `e`'s payload names a region only its callee's result names: the operand is lowered expecting that payload and bound first by a `let` of its type, so the call's region is `q` (decision 10800), on a `Result`, on an `Option` and through `.expect(…)` and `.unwrap()`, and where no capability names the region and the type has no home (`emp`'s `Option<Box<Int> in r>`), by that `let`'s written type alone
+//~ OUTCOME value 1117
+enum Val {
+    Null,
+    Boxed(Box<Int>),
+}
+
+fn tryv<r>(k: Bool) -> Result<Val in r, Int> {
+    if k { Ok(Val::Null) } else { Err(2) }
+}
+
+fn some<r>(n: Int) -> Option<Box<Int> in r> with Alloc in r {
+    if n > 0 { Some(Box::new(n)) } else { None }
+}
+
+fn emp<r>(k: Int) -> Result<Option<Box<Int> in r>, Int> {
+    if k > 0 { Ok(None) } else { Err(k) }
+}
+
+fn score<r>(v: Val in r) -> Int with Free in r {
+    match v {
+        Val::Null => 1,
+        Val::Boxed(b) => *b,
+    }
+}
+
+fn get<q>() -> Result<Int, Int> with Free in q {
+    let v: Val in q = tryv(true)?;
+    Ok(score(v))
+}
+
+fn opt<q>() -> Option<Int> with Alloc in q {
+    let b: Box<Int> in q = some(10)?;
+    Some(*b)
+}
+
+fn none<q>() -> Result<Int, Int> with Free in q {
+    let o: Option<Box<Int> in q> = emp(1)?;
+    match o {
+        Some(b) => Ok(*b),
+        None => Ok(5),
+    }
+}
+
+fn sure<q>() -> Int with Alloc in q, Panic {
+    let v: Val in q = tryv(true).expect("ok");
+    let b: Box<Int> in q = some(100).unwrap();
+    score(v) +% *b
+}
+
+fn main() -> Int with Alloc, Panic {
+    let s = arena();
+    let n = with s { get() };
+    let m = with s { opt() };
+    let k = with s { sure() };
+    let e = with s { none() };
+    match (n, m, e) {
+        (Ok(a), Some(b), Ok(c)) => a +% b +% c +% k +% 1000,
+        _ => 0,
+    }
+}

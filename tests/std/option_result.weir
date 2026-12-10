@@ -1,0 +1,55 @@
+// The prelude types' methods (decision 4230): `std::option` and `std::result`, which every
+// surface program loads, so none is imported here. `take` and `replace` move a non-`copy`
+// payload out of a slot; `unwrap_or` and `ok_or` drop what they do not answer. The combinators
+// take closures at closure-trait bounds (decision 4410), which borrow the locals they read; a
+// value `filter` rejects is dropped there.
+use std::buf::{Buf};
+
+struct Job: destruct {
+    id: Int,
+} drop {
+    event("drop")
+}
+
+fn main() -> Int with Alloc, Panic {
+    let slot: Option<Job> = Some(Job { id: 1 });
+    let t = 0;
+    if slot.is_some() { t = t + 1 };
+    let first = slot.take();
+    if slot.is_none() { t = t + 10 };
+    let was = slot.replace(Job { id: 2 });
+    if was.is_none() { t = t + 100 };
+    if let Some(j) = slot.as_ref() { t = t + j.id * 1000 };
+    if let Some(j) = slot.as_mut() { j.id = 3 };
+    let three = slot.unwrap_or(Job { id: 9 });
+    let none: Option<Int> = None;
+    let r: Result<Int, Str> = none.ok_or("missing");
+    if r.is_err() && !r.is_ok() { t = t + 10000 };
+    let base = 40;
+    let five = r.unwrap_or(5) + none.unwrap_or_else(|| base);
+    let q: Result<Buf<Int>, Str> = Ok(Buf::new());
+    if let Ok(b) = q.as_ref() { t = t + b.len().wrap::<Int>() };
+    let e: Result<Int, Str> = Err("bad");
+    if let Some(m) = e.err() { event(m) };
+    let k: Result<Int, Str> = Err("worse");
+    let k2 = k.unwrap_or_else(|m| {
+        event(m);
+        2
+    });
+    let mapped = Some(4).map(|x| x +% base).and_then(|x| if x > 40 { Some(x) } else { None });
+    let kept: Option<Job> = Some(Job { id: 6 });
+    let gone = kept.filter(|j| j.id > 10).or_else(|| None).is_none();
+    let bad: Result<Int, Str> = Err("e");
+    let fixed = bad.map(|x| x +% 1).map_err(|_m| 7).or_else(|n| -> Result<Int, Int> { Ok(n) });
+    let chained = fixed.and_then(|x| if x == 7 { Ok(x) } else { Err(0) }).is_ok_and(|x| x == 7);
+    let none2: Option<Int> = None;
+    let err_ok = none2.ok_or_else(|| 3).is_err_and(|e| e == 3) && Some(1).is_some_and(|x| x == 1);
+    if mapped.unwrap_or(0) == 44 && gone && chained && err_ok { t = t + 0 } else { t = 0 };
+    let ok: Result<Int, Str> = Ok(7);
+    let seven = ok.expect("ok is Ok");
+    if let Some(j) = first { t = t + j.id * 100000 };
+    t + three.id * 1000000 + (five + k2 + seven) * 10000000
+}
+
+//> outcome: value 543112111
+//> trace: drop, bad, worse, drop, drop, drop

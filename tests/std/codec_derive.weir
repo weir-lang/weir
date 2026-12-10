@@ -1,0 +1,104 @@
+// `std::codec`'s named derives. `Shape`, an enum whose variants carry payloads, and `Point`, a
+// struct holding one, take both: each round-trips, a struct writes its fields with no index
+// and an enum a `u32` variant index first, and every truncation of an encoding, an index no
+// variant has and a trailing byte decode as `Err`. `Item` holds a nested `Option<Buf<u8>>`,
+// whose drop needs `Free`: it derives both, a decoded `note` dropped with the decode's `Alloc`
+// when `shape` fails (R-Canon clause 11).
+use std::buf::{Buf};
+use std::codec::{Encode, Decode, DeriveEncode, DeriveDecode, to_bytes, from_bytes};
+
+enum Shape {
+    Dot,
+    Line(Int, Int),
+    Mark(Bool, char),
+}
+
+impl Encode for Shape = DeriveEncode;
+
+impl Decode for Shape = DeriveDecode;
+
+struct Point {
+    x: i16,
+    y: i16,
+    shape: Shape,
+}
+
+impl Encode for Point = DeriveEncode;
+
+impl Decode for Point = DeriveDecode;
+
+struct Item {
+    id: u32,
+    note: Option<Buf<u8>>,
+    shape: Shape,
+}
+
+impl Encode for Item = DeriveEncode;
+
+impl Decode for Item = DeriveDecode;
+
+fn shape_code(s: &Shape) -> Int {
+    match s {
+        Dot => 1,
+        Line(a, b) => *a *% 10 +% *b,
+        Mark(f, c) => Int::from(u32::from(*c)) *% 10 +% if *f { 1 } else { 0 },
+    }
+}
+
+// Every proper prefix of `b` decodes as no `T`; traces each that does.
+fn prefixes_fail<T: Decode + drops {Alloc}>(b: &[u8]) -> Bool with Alloc {
+    let ok = true;
+    for n in 0..b.len() {
+        if from_bytes::<T>(&b[..n]).is_ok() {
+            event(f"prefix {n} decoded");
+            ok = false
+        }
+    };
+    ok
+}
+
+fn main() -> Int with Alloc {
+    let note: Buf<u8> = Buf::new();
+    note.extend_from_bytes(b"memo");
+    let item = Item { id: 7, note: Some(note), shape: Mark(true, 'A') };
+    let b = to_bytes(&item);
+    // The id 4, the `Some` tag 1, the length 8, the bytes 4, the variant index 4, the `Bool` 1,
+    // the `char` 4.
+    event(f"item {b.len()} bytes");
+    let items = match from_bytes::<Item>(b.as_bytes()) {
+        Ok(i) => {
+            let n = match &i.note {
+                Some(m) => m.len().wrap::<Int>(),
+                None => 0,
+            };
+            Int::from(i.id) *% 10000 +% n *% 1000 +% shape_code(&i.shape)
+        },
+        Err(_) => 0,
+    };
+    let p = to_bytes(&Point { x: -1, y: 2, shape: Line(3, 4) });
+    if p.as_bytes() == b"\xff\xff\x02\x00\x01\x00\x00\x00\x03\x00\x00\x00\x00\x00\x00\x00\x04\x00\x00\x00\x00\x00\x00\x00" {
+        event("point is its fields")
+    };
+    let points = match from_bytes::<Point>(p.as_bytes()) {
+        Ok(q) => Int::from(q.x) *% 1000 +% Int::from(q.y) *% 100 +% shape_code(&q.shape),
+        Err(_) => 0,
+    };
+    if to_bytes(&Dot).as_bytes() == b"\x00\x00\x00\x00" { event("dot is its index") };
+    let dot = match from_bytes::<Shape>(b"\x00\x00\x00\x00") {
+        Ok(s) => shape_code(&s),
+        Err(_) => 0,
+    };
+    let bare = to_bytes(&Item { id: 1, note: None, shape: Dot });
+    let prefixes = prefixes_fail::<Item>(b.as_bytes())
+        && prefixes_fail::<Item>(bare.as_bytes())
+        && prefixes_fail::<Point>(p.as_bytes());
+    if prefixes { event("every prefix fails") };
+    if from_bytes::<Shape>(b"\x03\x00\x00\x00").is_err() { event("index 3 fails") };
+    if from_bytes::<Shape>(b"\x02\x00\x00\x00\x02A\x00\x00\x00").is_err() { event("bool 2 fails") };
+    p.push(0);
+    if from_bytes::<Point>(p.as_bytes()).is_err() { event("trailing byte fails") };
+    items *% 10000 +% points *% 10 +% dot
+}
+
+//> outcome: value 746502341
+//> trace: item 26 bytes, point is its fields, dot is its index, every prefix fails, index 3 fails, bool 2 fails, trailing byte fails

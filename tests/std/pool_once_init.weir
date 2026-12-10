@@ -1,0 +1,33 @@
+// `OnceCell::get_or_init` on `std::task::Pool`'s two workers, explored: three tasks ask one cell
+// for its value at once. On every interleaving exactly one initializer runs, a task that comes
+// while it runs waits for it rather than running its own, and every task answers the value it
+// stored. `get` sees the value once it is published.
+use std::cell::{OnceCell};
+use std::task::{Tasks, Pool};
+
+fn ask(c: &OnceCell<Int>, runs: &Atomic<Int>, sum: &Atomic<Int>) with Tasks, Lock {
+    let v = c.get_or_init(|| {
+        let _ = runs.fetch_add(1, SeqCst);
+        7
+    });
+    let _ = sum.fetch_add(*v, SeqCst);
+}
+
+fn main() -> Int with Alloc, Lock, Reactor, Sys, Threads {
+    let c: OnceCell<Int> = OnceCell::new();
+    let runs = atomic(0);
+    let sum = atomic(0);
+    with Pool(slots(), 2, atomic(false)) {
+        spawn(|| ask(&c, &runs, &sum));
+        spawn(|| ask(&c, &runs, &sum));
+        spawn(|| ask(&c, &runs, &sum))
+    };
+    let got = match c.get() {
+        Some(v) => *v,
+        None => 0,
+    };
+    runs.load(SeqCst) *% 1000 +% sum.load(SeqCst) *% 10 +% got
+}
+
+//> outcome: value 1217
+//> trace:

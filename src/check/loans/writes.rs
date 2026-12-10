@@ -1,0 +1,435 @@
+//! What a write ends (R-Loan clause 15, *Exclusivity*): a write of a place, code a value
+//! runs that writes through the `&mut`s it holds, a call's activated `&mut` operands, a
+//! built-in writing through one, and an instance's clauses entered.
+
+use super::*;
+
+/// Where a write through an `&mut` operand lands (`operand_target`).
+enum Written {
+    /// A place loans lend, with the loans it is taken through.
+    Place(LoanPlace),
+    /// Storage no loan lends: region storage past a handle, which every copy of the handle
+    /// reaches (R-Loan clauses 4 and 17), or what a raw pointer points to. A write there ends
+    /// no loan.
+    Region,
+}
+
+impl Checker<'_> {
+    /// A write of `place` (`cause` names it) ends every loan of an overlapping place but the
+    /// exclusive ones it is made through (`gone_through`).
+    pub(in crate::check) fn write_ends_loans(
+        &mut self,
+        ctx: &mut Ctx,
+        flow: &mut Flow,
+        place: &Expr,
+        span: Span,
+    ) {
+        if ctx.nodes.loans.is_empty() {
+            return;
+        }
+        if let Some(lp) = self.loan_place(ctx, flow, place) {
+            let cause = format!("the write to `{}`", print::expr(place));
+            let keep = ctx.gone_through(&lp.through);
+            self.end_loans(ctx, flow, &lp, &keep, (cause, span));
+        }
+    }
+
+    /// Code holding `own` runs here (a closure called or handed on) and writes `written`,
+    /// whole: every loan of that storage ends but those in `keep` (the other operands', the
+    /// handing check's), the exclusive ones its value holds, which it writes through
+    /// (`gone_through`: a captured `&mut`'s, one stored behind it), and the loans `written`
+    /// holds, its captures, whose uses its body judged where it was checked. None of storage
+    /// its body writes directly (`direct`, a closure's captured local it assigns, a stand-in
+    /// it writes through a received `&mut`) is kept, nor a shared one of storage holding an
+    /// `&mut` to such storage, which that write froze (R-Loan clause 15): the write ends it
+    /// as any write of the place does. Of the rest, a holder loan of a local is kept
+    /// (`frontier_holders`).
+    pub(in crate::check) fn run_ends_loans(
+        &mut self,
+        ctx: &mut Ctx,
+        flow: &mut Flow,
+        (direct, own): (&BTreeSet<usize>, &BTreeSet<usize>),
+        (written, keep): (&BTreeSet<usize>, &BTreeSet<usize>),
+        cause: impl FnOnce() -> String,
+        span: Span,
+    ) {
+        if ctx.nodes.loans.is_empty() || written.is_empty() {
+            return;
+        }
+        let held = ctx.handed_loans(flow, std::slice::from_ref(own));
+        let captured = written
+            .iter()
+            .copied()
+            .filter(|&x| ctx.locals[x].kind == LocalKind::Loan);
+        let written_by = |l: &usize| {
+            let loan = &ctx.nodes.loans[l];
+            !loan.base.is_disjoint(direct)
+                || (!loan.excl && !ctx.contents(flow, &loan.base).is_disjoint(direct))
+        };
+        let through = (ctx.gone_through(&held).into_iter())
+            .chain(captured)
+            .filter(|l| !written_by(l));
+        let mut keep: BTreeSet<usize> = through.chain(keep.iter().copied()).collect();
+        let lp = LoanPlace {
+            base: written.clone(),
+            behind: BTreeSet::new(),
+            path: Vec::new(),
+            through: keep.clone(),
+        };
+        keep.extend(ctx.frontier_holders(flow, written, direct));
+        self.end_loans(ctx, flow, &lp, &keep, (cause(), span));
+    }
+
+    /// Code a value holding `own` runs here writes through the `&mut`s it holds (an instance's
+    /// clauses, drop glue, a callee it is handed to by value): the place each of its exclusive
+    /// loans lends (`exclusive_loans`, a field path kept), and of `written`, what it may write
+    /// (`value_writes`), the storage no such loan lends. Every loan of those places ends but
+    /// those exclusive loans and `keep` (R-Loan clause 15).
+    pub(in crate::check) fn writer_ends_loans(
+        &mut self,
+        ctx: &mut Ctx,
+        flow: &mut Flow,
+        held: (&BTreeSet<usize>, &BTreeSet<usize>, &BTreeSet<usize>),
+        cause: impl FnOnce() -> String,
+        span: Span,
+    ) {
+        if ctx.nodes.loans.is_empty() {
+            return;
+        }
+        let (own, written, keep) = held;
+        let excl = ctx.exclusive_loans(flow, own);
+        let cause = cause();
+        let end = || LoanEnd::Write(cause.clone());
+        self.writer_ends_loans_as(ctx, flow, (excl, written, keep), (end, span));
+    }
+
+    /// `writer_ends_loans` through the exclusive loans `excl`, the ended loans' end made by
+    /// `end`.
+    pub(in crate::check) fn writer_ends_loans_as(
+        &mut self,
+        ctx: &mut Ctx,
+        flow: &mut Flow,
+        (excl, written, keep): (BTreeSet<usize>, &BTreeSet<usize>, &BTreeSet<usize>),
+        (end, span): (impl Fn() -> LoanEnd, Span),
+    ) {
+        let keep: BTreeSet<usize> = keep.union(&excl).copied().collect();
+        let place = |l: &Loan| LoanPlace {
+            base: l.base.clone(),
+            behind: l.behind.clone(),
+            path: l.path.clone(),
+            through: keep.clone(),
+        };
+        let places: Vec<LoanPlace> = excl.iter().map(|l| place(&ctx.nodes.loans[l])).collect();
+        let lent: BTreeSet<usize> = places.iter().flat_map(|p| p.base.iter().copied()).collect();
+        let rest: BTreeSet<usize> = (written.iter().copied())
+            .filter(|x| !lent.contains(x) && ctx.locals[*x].kind != LocalKind::Loan)
+            .collect();
+        for lp in places {
+            self.end_loans_as(ctx, flow, &lp, &keep, (&end, span));
+        }
+        if !rest.is_empty() {
+            let mut keep = keep.clone();
+            keep.extend(ctx.frontier_holders(flow, &rest, &BTreeSet::new()));
+            let lp = LoanPlace {
+                base: rest,
+                behind: BTreeSet::new(),
+                path: Vec::new(),
+                through: keep.clone(),
+            };
+            self.end_loans_as(ctx, flow, &lp, &keep, (end, span));
+        }
+    }
+
+    /// At a call, its `&mut` operands are activated: through each, the callee writes what its
+    /// footprint `foots[i]` covers (R-Footprint; none given: everything), which ends every loan
+    /// of an overlapping place but those the operand is taken through. A loan another operand
+    /// holds is the handing check's (`handed`), not ended here; one only this operand's value
+    /// holds (a shared reborrow `t.a = &*t.m` stored beside `t.m`) ends as a direct write's.
+    pub(in crate::check) fn activate_operands(
+        &mut self,
+        ctx: &mut Ctx,
+        flow: &mut Flow,
+        (args, tys, foots, keeps): (&[Expr], &[Ty], &[&Footprint], &[bool]),
+        per_arg: &[BTreeSet<usize>],
+        callee: &str,
+        span: Span,
+    ) {
+        if ctx.nodes.loans.is_empty() {
+            return;
+        }
+        for (i, (a, t)) in args.iter().zip(tys).enumerate() {
+            let Ty::Borrow(Mutability::Mut, pointee, _) = t else {
+                continue;
+            };
+            let Written::Place(target) = self.operand_target(ctx, flow, a, &per_arg[i]) else {
+                continue;
+            };
+            // A loan another operand holds is the handing check's, not ended here. At the
+            // place it writes, a loan only this operand's value holds ends as a direct write's
+            // would (`t.a = &*t.m; set(t.m)`); behind its `&mut`s, every loan the operands hold
+            // is the handing check's, but one a local it points to holds through an `&mut` of
+            // its own (`s.p = &(*s.w).x`, that local depending on itself, R-Escape clause 4):
+            // the callee receives the two as distinct storage, so the write ends it.
+            let others: Vec<BTreeSet<usize>> = (per_arg.iter().enumerate())
+                .filter(|&(j, _)| j != i)
+                .map(|(_, o)| o.clone())
+                .collect();
+            let handed = ctx.handed_loans(flow, &others);
+            let selves: Vec<BTreeSet<usize>> = (target.base.iter())
+                .filter(|&&b| flow.origins(b).contains(&b))
+                .map(|&b| BTreeSet::from([b]))
+                .collect();
+            let own = ctx.handed_loans(flow, &selves);
+            let handed_all: BTreeSet<usize> = (ctx.handed_loans(flow, per_arg).into_iter())
+                .filter(|l| handed.contains(l) || !own.contains(l))
+                .collect();
+            let paths: Vec<&[Step]> = match foots.get(i) {
+                None | Some(Footprint::All) => vec![&[]],
+                Some(Footprint::Paths(ps)) => ps.iter().map(Vec::as_slice).collect(),
+            };
+            let cause = format!(
+                "the call of {}, which writes through {}",
+                crate::syntax::call_name(span, callee),
+                ctx.arg_name(a, i + 1, span)
+            );
+            // A callee that may change a shape behind the operand ends every borrow into its
+            // elements through that shape (R-ShapeStable clause 7): their loans are left alone.
+            let moves = keeps.get(i) != Some(&true);
+            for p in paths {
+                let (fields, elems) = match p.split_last() {
+                    Some((s, pre)) if is_elements(s) => (pre, Some(s)),
+                    _ => (p, None),
+                };
+                let mut lp = target.clone();
+                lp.path.extend_from_slice(fields);
+                let through = ctx.gone_through(&lp.through);
+                let keep: BTreeSet<usize> = through.union(&handed).copied().collect();
+                let keep_behind: BTreeSet<usize> = through.union(&handed_all).copied().collect();
+                let cause = (cause.clone(), span);
+                match elems {
+                    None => {
+                        self.end_loans(ctx, flow, &lp, &keep, cause.clone());
+                        if (self.foot_ty(pointee, p)).is_none_or(|t| self.has_mut_borrow(&t)) {
+                            self.write_behind(ctx, flow, &target, &keep_behind, cause.clone());
+                        }
+                        // A path of fields covers the element storage held below it, which no
+                        // field names (R-Footprint clauses 6, 8): `{v}`, or everything through
+                        // `&mut c.v`, writes `v`'s elements too.
+                        if !moves
+                            && !lp.path.is_empty()
+                            && (self.ty_at_path(pointee, p))
+                                .is_none_or(|t| self.idx.holds_elements(&t))
+                        {
+                            lp.path.push(Step::Elems);
+                            self.end_loans(ctx, flow, &lp, &keep, cause);
+                        }
+                    }
+                    // It lands on the elements, whose loans R-ShapeStable ends: none ends here.
+                    Some(_) if moves => {
+                        let all: BTreeSet<usize> = ctx.nodes.loans.keys().copied().collect();
+                        lp.path.push(Step::Elems);
+                        self.end_loans(ctx, flow, &lp, &all, cause);
+                    }
+                    // One slot of the operand's whole storage is an element range of it.
+                    Some(Step::Slot(k, _))
+                        if lp.path.is_empty()
+                            && let Some(e) = self.slot_range(ctx, flow, args, *k, &per_arg[i]) =>
+                    {
+                        let lp = LoanPlace {
+                            base: BTreeSet::from([e]),
+                            behind: BTreeSet::new(),
+                            path: Vec::new(),
+                            through: lp.through,
+                        };
+                        self.end_loans(ctx, flow, &lp, &keep, cause);
+                    }
+                    Some(_) => {
+                        lp.path.push(Step::Elems);
+                        self.end_loans(ctx, flow, &lp, &keep, cause);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The type at footprint path `path` below `ty` (`ty_at_path`), a box's dereference being
+    /// no step (R-Footprint clause 1).
+    fn foot_ty(&self, ty: &Ty, path: &[Step]) -> Option<Ty> {
+        let mut t = ty.clone();
+        for s in path {
+            while let Ty::Boxed(_, u) = t {
+                t = *u;
+            }
+            t = self.ty_at_path(&t, std::slice::from_ref(s))?;
+        }
+        Some(t)
+    }
+
+    /// Code writing below a place of `target`'s storage unseen (a callee, by its footprint)
+    /// may go on through the `&mut`s held there: it writes the storage behind them
+    /// (`behind_mut`) whole, ending every loan of it but those in `keep` and those the storage
+    /// holds, which it goes through.
+    fn write_behind(
+        &mut self,
+        ctx: &mut Ctx,
+        flow: &mut Flow,
+        target: &LoanPlace,
+        keep: &BTreeSet<usize>,
+        cause: (String, Span),
+    ) {
+        let behind = self.behind_mut(ctx, flow, &target.base);
+        if behind.is_empty() {
+            return;
+        }
+        let held: BTreeSet<usize> = (target.base.iter())
+            .flat_map(|&b| flow.reach(flow.origins(b)))
+            .filter(|x| ctx.nodes.loans.contains_key(x))
+            .collect();
+        let keep: BTreeSet<usize> = keep.union(&ctx.gone_through(&held)).copied().collect();
+        let lp = LoanPlace {
+            base: behind,
+            behind: BTreeSet::new(),
+            path: Vec::new(),
+            through: target.through.union(&held).copied().collect(),
+        };
+        self.end_loans(ctx, flow, &lp, &keep, cause);
+    }
+
+    /// The element range of the one slot a call writes, at the index its argument `k` holds
+    /// (R-Footprint clauses 6, 8), of the storage operand origins `of` reach: `None` when facts
+    /// name no value of it, or a later argument may change it.
+    fn slot_range(
+        &self,
+        ctx: &mut Ctx,
+        flow: &mut Flow,
+        args: &[Expr],
+        k: usize,
+        of: &BTreeSet<usize>,
+    ) -> Option<usize> {
+        if !args.iter().all(|a| self.inert(ctx, a)) {
+            return None;
+        }
+        let at = self.affine_of(ctx, flow, args.get(k)?)?;
+        let of = (of.iter().copied())
+            .filter(|&x| ctx.locals[x].kind != LocalKind::Loan)
+            .collect();
+        let slot = (at, at.plus(1));
+        Some(ctx.element_node(flow, of, slot, Ty::Unit, args[k].span))
+    }
+
+    /// What an `&mut` call operand `a`, whose value holds `origins`, writes through: where its
+    /// own loan, the reservation it took when it was evaluated, lends (R-Loan clause 16:
+    /// whatever its source holds by now, `f(m, { m = &mut c; 0 })` writes what `m` pointed
+    /// to, decision 8080); without one, `&mut p`'s place `p`, the referent of an `&mut` held
+    /// at place `a`, and for any other operand (a block, an `if`, a field of a temporary, a
+    /// call's result) where its value's origins point, as for a value handed on (`target_of`).
+    /// The place answers stay for an operand whose loan does not say where the write lands
+    /// (handler state no loan lends). Never nothing: storage no loan lends is `Written::Region`.
+    fn operand_target(
+        &mut self,
+        ctx: &mut Ctx,
+        flow: &Flow,
+        a: &Expr,
+        origins: &BTreeSet<usize>,
+    ) -> Written {
+        if (matches!(a.kind, ExprKind::Borrow(Mutability::Mut, _)) || a.is_place())
+            && let Some(&l) = ctx.nodes.loan_sites.get(&LoanAt::Borrow(a.id))
+            && origins.contains(&l)
+            && let Some(loan) = ctx.nodes.loans.get(&l)
+            && loan.excl
+            && !loan.base.is_empty()
+        {
+            let mut through = loan.via.clone();
+            through.insert(l);
+            return Written::Place(LoanPlace {
+                base: loan.base.clone(),
+                behind: loan.behind.clone(),
+                path: loan.path.clone(),
+                through,
+            });
+        }
+        let lp = match &a.kind {
+            ExprKind::Borrow(Mutability::Mut, place) => {
+                self.loan_place(ctx, flow, place).map(|mut lp| {
+                    lp.through
+                        .extend(ctx.nodes.loan_sites.get(&LoanAt::Borrow(a.id)).copied());
+                    lp
+                })
+            }
+            // A copy of the `&mut` there is a reborrow through it, the operand's own loan
+            // (`copy_reborrow`), which the write goes through.
+            _ if a.is_place() => (self.loan_place(ctx, flow, a)).map(|held| {
+                let mut lp = self.borrow_target(ctx, flow, a, held);
+                (lp.through).extend(ctx.nodes.loan_sites.get(&LoanAt::Borrow(a.id)).copied());
+                lp
+            }),
+            _ => Some(self.target_of(ctx, flow, (origins, true), BTreeSet::new())),
+        };
+        match lp {
+            Some(lp) if !lp.base.is_empty() => Written::Place(lp),
+            _ => Written::Region,
+        }
+    }
+
+    /// A built-in writes through its `&mut` operand `a`, argument `arg` (from 1), whose value
+    /// holds `origins` (`simd_store`, `store_le`, a device op's buffer): as `*a = …` does,
+    /// every loan of the place it points to ends but those it is taken through.
+    pub(in crate::check) fn write_through_operand(
+        &mut self,
+        ctx: &mut Ctx,
+        flow: &mut Flow,
+        (a, origins, arg): (&Expr, &BTreeSet<usize>, usize),
+        name: impl std::fmt::Display,
+        span: Span,
+    ) {
+        if ctx.nodes.loans.is_empty() {
+            return;
+        }
+        if let Written::Place(lp) = self.operand_target(ctx, flow, a, origins) {
+            let keep = ctx.gone_through(&lp.through);
+            let cause = format!("`{name}`, which writes through argument {arg}");
+            self.end_loans(ctx, flow, &lp, &keep, (cause, span));
+        }
+    }
+
+    /// Code of instance `id` runs here (its clauses where it is entered, `entry_check`; its
+    /// `finally` and glue at its `with`'s exit, `run_finally`) and writes through the `&mut`s
+    /// its state holds (`writer_ends_loans`), but for `keep` and the loans taken through those:
+    /// a borrow made through the state (an op result lending what a field points to) is the
+    /// receiver's, whose mode says what a use of it meets (R-Loan clauses 1 and 4). Only the
+    /// state's own loans count (`own_exclusive`): not the outer ones they refine (a field
+    /// `&mut *q` refines `q`'s loan), a borrow taken through `q` beside the instance being no
+    /// borrow of its state; nor those held in the storage one of them lends (state holding
+    /// `&mut t0` reaches the `&mut n` in `t0`), a borrow taken through `t0` beside the instance
+    /// being the code's own, which the clauses' writes end (R-Loan clause 25, decision 9080).
+    pub(in crate::check) fn instance_ends_loans(
+        &mut self,
+        ctx: &mut Ctx,
+        flow: &mut Flow,
+        (id, keep): (usize, &BTreeSet<usize>),
+        cause: impl FnOnce() -> String,
+        span: Span,
+    ) {
+        if ctx.nodes.loans.is_empty() {
+            return;
+        }
+        let own = BTreeSet::from([id]);
+        let mut fields: BTreeSet<usize> = ctx
+            .own_exclusive(flow, &flow.reach(&own))
+            .into_iter()
+            .collect();
+        let outer: BTreeSet<usize> = (fields.iter())
+            .flat_map(|l| ctx.nodes.loans[l].via.iter().copied())
+            .collect();
+        fields.retain(|l| !outer.contains(l));
+        let mut keep = keep.clone();
+        keep.extend(
+            (ctx.nodes.loans.iter())
+                .filter(|(_, l)| !l.via.is_disjoint(&fields))
+                .map(|(&l, _)| l),
+        );
+        let written = self.held_writes(ctx, flow, id, (Grain::Atoms, Writes::Places));
+        let own = (&own, &written, &keep);
+        self.writer_ends_loans(ctx, flow, own, cause, span);
+    }
+}

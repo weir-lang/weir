@@ -1,0 +1,94 @@
+// `Buf`, `Deque` and `Clone` serve any region (round r10450): code holding `Alloc in heap`, and
+// code generic over `<r>` with `Alloc in r` called for the heap and for an arena, clones a
+// `Buf<u64>`, extends one from a slice, consumes one with `for x in b.into_iter()`, builds and
+// pushes a `Deque<u64>`, retains and dedups a buffer, and clones a struct deriving `Clone` whose
+// fields are a `String` and a `Buf<u8>`. Each clone owns fresh storage in the original's region,
+// so changing it leaves the original as it was.
+use std::buf::{Buf};
+use std::clone::{Clone, DeriveClone};
+use std::deque::{Deque};
+use std::iter::{Iterator};
+use std::string::{String, println};
+
+struct Node {
+    name: String,
+    data: Buf<u8>,
+}
+
+impl Clone for Node = DeriveClone;
+
+// The heap, named: every shape with `Alloc in heap` alone in the row.
+fn in_heap(b: &Buf<u64> in heap) -> u64 with Alloc in heap, Stdout {
+    let c = b.clone();
+    c.extend_from_slice(&b[..]);
+    c.push(10);
+    c.retain(|x: &u64| *x != 2);
+    c.dedup();
+    let t: u64 = 0;
+    for x in c.into_iter() { t = t *% 100 +% x };
+    let d: Deque<u64> in heap = Deque::new();
+    d.push_back(t);
+    d.push_front(7);
+    let e = d.clone();
+    e.push_back(8);
+    let words: Buf<String in heap> in heap = Buf::new();
+    words.push(String::from_str("ab"));
+    let w2 = words.clone();
+    w2.push(String::from_str("cd"));
+    let data: Buf<u8> in heap = Buf::new();
+    data.push(1);
+    let n: Node in heap = Node { name: String::from_str("node"), data };
+    let m = n.clone();
+    m.name.push_str("'");
+    m.data.push(2);
+    println(&n.name);
+    println(&m.name);
+    println(&f"{d.len()} {e.len()} {words.len()} {w2.len()} {n.data.len()} {m.data.len()}");
+    t
+}
+
+// Any region the caller chooses.
+fn in_any<r>(b: &Buf<u64> in r) -> u64 with Alloc in r {
+    let c = b.clone();
+    c.extend_from_slice(&b[..]);
+    let t: u64 = 0;
+    for x in c.into_iter() { t = t *% 10 +% x };
+    let d: Deque<u64> in r = Deque::new();
+    for i in 0..5 { d.push_back(i) };
+    d.push_front(9);
+    if 3 <= d.len() { d.insert(3, 8) };
+    d.retain(|x: &u64| *x != 0);
+    let q = d.clone();
+    let dq: u64 = 0;
+    for x in q.into_iter() { dq = dq *% 10 +% x };
+    t +%= dq;
+    let data: Buf<u8> in r = Buf::new();
+    data.push(3);
+    let n: Node in r = Node { name: String::from_str("r"), data };
+    let m = n.clone();
+    m.data.push(4);
+    t *% 1000 +% (d.len() *% 10 +% m.data.len()).wrap::<u64>()
+}
+
+fn main() -> u64 with Alloc in heap, Stdout {
+    let b: Buf<u64> in heap = Buf::new();
+    b.push(1);
+    b.push(2);
+    let h = in_heap(&b);
+    let g = in_any(&b);
+    let ar = arena();
+    let a = with ar {
+        let x: Buf<u64> = Buf::new();
+        x.push(3);
+        in_any(&x)
+    };
+    println(&f"{h} {g} {a}");
+    0
+}
+
+//> node
+//> node'
+//> 2 3 1 2 1 2
+//> 110 919446062 918267062
+//> outcome: value 0
+//> trace:

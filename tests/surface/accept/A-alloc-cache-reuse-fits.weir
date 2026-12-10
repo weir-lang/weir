@@ -1,0 +1,47 @@
+// surface A-alloc-cache-reuse-fits
+// A safe allocator keeps the block given back and hands it out again only to a request no larger and no more aligned than any it asked its backing for, so the block it reuses fits (value 11, trace `reuse`)
+struct Small: forget { a: Int }
+struct Big: forget { a: Int, b: Int, c: Int, d: Int }
+handler Reuse(mut kept: Option<Mem>, mut size: usize, mut align: usize) for Alloc in up with up: Alloc {
+    fn alloc(l: Layout) {
+        if l.size <= self.size && l.align <= self.align {
+            match replace(&mut self.kept, None) {
+                Some(m) => { event("reuse"); m },
+                None => {
+                    self.size = l.size;
+                    self.align = l.align;
+                    up.alloc(l)
+                },
+            }
+        } else {
+            if l.size < self.size { self.size = l.size; } else { () }
+            if l.align < self.align { self.align = l.align; } else { () }
+            up.alloc(l)
+        }
+    }
+    fn free(m: Mem) {
+        match replace(&mut self.kept, Some(m)) {
+            Some(old) => up.free(old),
+            None => (),
+        }
+    }
+    fn resize(m: &mut Mem, l: Layout) { up.resize(m, l) }
+    finally {
+        match self.kept {
+            Some(m) => up.free(m),
+            None => (),
+        }
+    }
+}
+fn main() -> Int with Alloc {
+    with c = Reuse(None, 4096usize, 4096usize) {
+        let b = new[c] Big { a: 1, b: 2, c: 3, d: 4 };
+        destroy b;
+        let s = new[c] Small { a: 5 };
+        let t = new[c] Small { a: 6 };
+        let r = s.a +% t.a;
+        destroy s;
+        destroy t;
+        r
+    }
+}

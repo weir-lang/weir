@@ -1,0 +1,30 @@
+// surface-only R-copy-arena-borrow-allocates ❌ R-TypeBound: `T: copy` admitted `&Arena`, and two tasks allocated through copies of it, writing the region's allocator at once; a shared borrow of an owner is a writer its copies share (R-TypeBound clause 8, decision 12582)
+//~ ERROR R-TypeBound @28
+//~ UNCHECKED violation data-race
+use std::task::{Pool, Scope, Tasks};
+
+fn al(s: &Arena) -> u32 {
+    let r = alloc_ref(s, 3u32);
+    *r
+}
+
+fn sp<T: copy + portable>(x: T, g: fn(T) -> u32 portable) -> u32 with Tasks {
+    let t = atomic(0u32);
+    with Scope(open()) {
+        fork(|| {
+            let _ = t.fetch_add(g(x), SeqCst);
+        });
+        fork(|| {
+            let _ = t.fetch_add(g(x), SeqCst);
+        });
+    };
+    t.load(SeqCst)
+}
+
+fn main() -> u32 with Alloc, Reactor, Sys, Threads {
+    let ar = arena();
+    let out = atomic(0u32);
+    let a = &ar;
+    with Pool(slots(), 2, atomic(false)) { spawn(|| { let _ = out.swap(sp(a, al), SeqCst); }) };
+    out.load(SeqCst)
+}

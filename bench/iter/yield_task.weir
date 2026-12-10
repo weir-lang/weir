@@ -1,0 +1,72 @@
+// yield_linear.weir's pipeline run in a task of a std::task `Pool`: what a pipeline costs where a
+// program's code runs, as a task of the executor `main` installs. Each `linear` clause runs in
+// place, as in yield_linear.weir; the task adds its frame, the pool's start and its join. (Until
+// the prelude's `Spawn` stack was retired this program ran the pipeline in a deferred child of a
+// `NurseryOn`, measuring the pending-children check each perform made then; results.md.)
+use std::task::{Pool};
+
+const ROUNDS: Int = 200;
+const N: Int = 1000000;
+
+effect Push {
+    linear fn yield(x: Int);
+    fn total() -> Int;
+}
+
+handler Sum(mut t: Int) for Push {
+    fn yield(x) cont k {
+        self.t +%= x;
+        resume k(())
+    }
+    fn total() {
+        self.t
+    }
+}
+
+handler Square: shared for Push with down: Push {
+    fn yield(x) cont k {
+        down.yield(x *% x);
+        resume k(())
+    }
+    fn total() {
+        down.total()
+    }
+}
+
+handler Thirds: shared for Push with down: Push {
+    fn yield(x) cont k {
+        if x % 3 == 0 { down.yield(x) }
+        resume k(())
+    }
+    fn total() {
+        down.total()
+    }
+}
+
+fn produce(n: Int) with Push {
+    for x in 0..n { yield(x) }
+}
+
+fn run() -> Int {
+    let s = 0;
+    for r in 0..ROUNDS {
+        let t = with Sum(0) {
+            with Thirds {
+                with Square {
+                    produce(N +% r);
+                    total()
+                }
+            }
+        };
+        s +%= t
+    }
+    s
+}
+
+fn main() -> Int with Alloc, Reactor, Sys, Threads {
+    let out = atomic(0);
+    with Pool(slots(), 1, atomic(false)) {
+        spawn(|| out.store(run(), SeqCst));
+    };
+    out.load(SeqCst)
+}

@@ -1,0 +1,259 @@
+// `std::hash`'s digests (decisions 10512–10514): FIPS 180-4's example messages for SHA-256 and
+// SHA-1 (one block, two blocks, the 896-bit message), RFC 6455 §1.3's WebSocket accept key,
+// RFC 4231's HMAC-SHA-256 test cases 1 to 7 and `eq_ct` (`main`, which counts the HMAC
+// cases), and, in the `#[test]`s, a 130-byte message hashed in two pieces at every split point
+// and a byte at a time, each equal to the one-shot digest. The
+// million-`a` message is `million`, which tests/native.rs runs natively as `main` (the
+// interpreter's step budget holds 200 blocks a test, not 15 625).
+use std::base64::{Standard};
+use std::buf::{Buf};
+use std::hash::{Sha1, Sha256, eq_ct, hmac_sha256, sha1, sha256};
+use std::hex::{Lower, decode};
+use std::test::{assert, assert_eq};
+
+// The bytes the hexadecimal text `t` spells.
+fn hex(t: Str) -> Buf<u8> with Panic, Alloc {
+    let out: Buf<u8> = Buf::new();
+    decode(t.as_bytes(), &mut out).expect("hex digits");
+    out
+}
+
+// `d` in lower-case hexadecimal.
+fn text(d: &[u8]) -> Buf<u8> with Alloc {
+    let out: Buf<u8> = Buf::new();
+    Lower.encode(d, &mut out);
+    out
+}
+
+fn vectors() with Panic, Alloc {
+    let two = b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+    let long = b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu";
+    assert_eq(
+        text(&sha256(b"")).as_bytes(),
+        b"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    );
+    assert_eq(
+        text(&sha256(b"abc")).as_bytes(),
+        b"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+    );
+    assert_eq(
+        text(&sha256(two)).as_bytes(),
+        b"248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+    );
+    assert_eq(
+        text(&sha256(long)).as_bytes(),
+        b"cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1",
+    );
+    assert_eq(text(&sha1(b"")).as_bytes(), b"da39a3ee5e6b4b0d3255bfef95601890afd80709");
+    assert_eq(text(&sha1(b"abc")).as_bytes(), b"a9993e364706816aba3e25717850c26c9cd0d89d");
+    assert_eq(text(&sha1(two)).as_bytes(), b"84983e441c3bd26ebaae4aa1f95129e5e54670f1");
+    assert_eq(text(&sha1(long)).as_bytes(), b"a49b2446a02c645bf419f995b67091253a04a259");
+    // RFC 6455 §1.3: the key's SHA-1 with the protocol's GUID, in base64.
+    let accept: Buf<u8> = Buf::new();
+    Standard.encode(
+        &sha1(b"dGhlIHNhbXBsZSBub25jZQ==258EAFA5-E914-47DA-95CA-C5AB0DC85B11"),
+        &mut accept,
+    );
+    assert_eq(accept.as_bytes(), b"s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+}
+
+// RFC 4231 §4.2 to §4.8; case 5's tag is truncated to 128 bits.
+fn hmac() with Panic, Alloc {
+    let k = [0x0bu8; 20];
+    assert_eq(
+        text(&hmac_sha256(&k, b"Hi There")).as_bytes(),
+        b"b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7",
+    );
+    assert_eq(
+        text(&hmac_sha256(b"Jefe", b"what do ya want for nothing?")).as_bytes(),
+        b"5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843",
+    );
+    let k3 = [0xaau8; 20];
+    let m3 = [0xddu8; 50];
+    assert_eq(
+        text(&hmac_sha256(&k3, &m3)).as_bytes(),
+        b"773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe",
+    );
+    let k4 = hex("0102030405060708090a0b0c0d0e0f10111213141516171819");
+    let m4 = [0xcdu8; 50];
+    assert_eq(
+        text(&hmac_sha256(k4.as_bytes(), &m4)).as_bytes(),
+        b"82558a389a443c0ea4cc819899f2083a85f0faa3e578f8077a2e3ff46729665b",
+    );
+    let k5 = [0x0cu8; 20];
+    let t5 = hmac_sha256(&k5, b"Test With Truncation");
+    assert_eq(text(&t5[..16]).as_bytes(), b"a3b6167473100ee06e0c796c2955552b");
+    let big = [0xaau8; 131];
+    assert_eq(
+        text(
+            &hmac_sha256(&big, b"Test Using Larger Than Block-Size Key - Hash Key First"),
+        ).as_bytes(),
+        b"60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54",
+    );
+    let m7 = b"This is a test using a larger than block-size key and a larger than block-size data. The key needs to be hashed before being used by the HMAC algorithm.";
+    let t7 = hmac_sha256(&big, m7);
+    assert_eq(
+        text(&t7).as_bytes(),
+        b"9b09ffa71b942fcb27635fbcd5b0e944bfdc63644f0713938a7f51535c3a35e2",
+    );
+    // A MAC check: equal, a flipped last byte, a short tag.
+    let want = hex("9b09ffa71b942fcb27635fbcd5b0e944bfdc63644f0713938a7f51535c3a35e2");
+    assert(eq_ct(&t7, want.as_bytes()), "the tag matches");
+    let bad = t7;
+    bad[31] ^= 1;
+    assert(!eq_ct(&bad, want.as_bytes()), "a flipped bit matches");
+    assert(!eq_ct(&t7[..31], want.as_bytes()), "a short tag matches");
+    assert(eq_ct(b"", b""), "two empty views differ");
+}
+
+// The 130-byte message: two whole blocks and a part, so a split at `k <= 2` makes the second
+// `update` complete the pending block, compress a whole block from its view and keep the rest.
+fn message() -> [u8; 130] {
+    let m = [0u8; 130];
+    for i in 0..130 { m[i] = (i *% 7 +% 3).wrap::<u8>() };
+    m
+}
+
+// Each split `k` in `lo..hi` of the message into two `update`s, against the one-shot digest of
+// SHA-256 or, with `one`, SHA-1. Each `#[test]` below takes a range, so that each stays
+// inside `weir test`'s step budget; together they cover every split, 0 to 130.
+fn splits(lo: usize, hi: usize, one: Bool) with Panic, Alloc {
+    let m = message();
+    let want = sha256(&m);
+    let want1 = sha1(&m);
+    for k in lo..hi {
+        if k <= m.len() {
+            if one {
+                let t = Sha1::new();
+                t.update(&m[..k]);
+                t.update(&m[k..]);
+                assert_eq(&t.finish()[..], &want1[..]);
+            } else {
+                let s = Sha256::new();
+                s.update(&m[..k]);
+                s.update(&m[k..]);
+                assert_eq(&s.finish()[..], &want[..]);
+            }
+        };
+    }
+}
+
+#[test]
+fn sha256_splits_0() with Panic, Alloc {
+    splits(0, 24, false)
+}
+
+#[test]
+fn sha256_splits_24() with Panic, Alloc {
+    splits(24, 48, false)
+}
+
+#[test]
+fn sha256_splits_48() with Panic, Alloc {
+    splits(48, 72, false)
+}
+
+#[test]
+fn sha256_splits_72() with Panic, Alloc {
+    splits(72, 96, false)
+}
+
+#[test]
+fn sha256_splits_96() with Panic, Alloc {
+    splits(96, 120, false)
+}
+
+#[test]
+fn sha256_splits_120() with Panic, Alloc {
+    splits(120, 131, false)
+}
+
+#[test]
+fn sha1_splits_0() with Panic, Alloc {
+    splits(0, 24, true)
+}
+
+#[test]
+fn sha1_splits_24() with Panic, Alloc {
+    splits(24, 48, true)
+}
+
+#[test]
+fn sha1_splits_48() with Panic, Alloc {
+    splits(48, 72, true)
+}
+
+#[test]
+fn sha1_splits_72() with Panic, Alloc {
+    splits(72, 96, true)
+}
+
+#[test]
+fn sha1_splits_96() with Panic, Alloc {
+    splits(96, 120, true)
+}
+
+#[test]
+fn sha1_splits_120() with Panic, Alloc {
+    splits(120, 131, true)
+}
+
+// A byte at a time, `finish` mid-stream reading the prefix's digest and leaving the state as
+// it was.
+#[test]
+fn bytewise() with Panic, Alloc {
+    let m = message();
+    let s = Sha256::new();
+    let t = Sha1::new();
+    for i in 0..130 {
+        s.update(&m[i..i + 1]);
+        t.update(&m[i..i + 1]);
+        if i == 63 {
+            let p = sha256(&m[..64]);
+            assert_eq(&s.finish()[..], &p[..]);
+        };
+    }
+    let want = sha256(&m);
+    let want1 = sha1(&m);
+    assert_eq(&s.finish()[..], &want[..]);
+    assert_eq(&t.finish()[..], &want1[..]);
+}
+
+// FIPS 180-4's million `a`s: one-shot, in 64-byte pieces (each `update` a whole block), and in
+// pieces of 1 to 127 bytes in turn (a split at every offset of a block); 1 when all six digests
+// are the specification's.
+fn million() -> Int with Panic, Alloc {
+    let a = [b'a'; 1000000];
+    let want = hex("cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
+    let want1 = hex("34aa973cd4c4daa4f61eeb2bdbad27316534016f");
+    let ok = eq_ct(&sha256(&a), want.as_bytes()) && eq_ct(&sha1(&a), want1.as_bytes());
+    let s = Sha256::new();
+    let t = Sha1::new();
+    for k in 0..15625 {
+        s.update(&a[k * 64..k * 64 + 64]);
+        t.update(&a[k * 64..k * 64 + 64]);
+    }
+    ok = ok && eq_ct(&s.finish(), want.as_bytes()) && eq_ct(&t.finish(), want1.as_bytes());
+    let s = Sha256::new();
+    let t = Sha1::new();
+    let i: usize = 0;
+    let w: usize = 1;
+    while i < 1000000 {
+        let e = if i + w < 1000000 { i + w } else { 1000000 };
+        s.update(&a[i..e]);
+        t.update(&a[i..e]);
+        i = e;
+        w = w % 127 + 1;
+    }
+    ok = ok && eq_ct(&s.finish(), want.as_bytes()) && eq_ct(&t.finish(), want1.as_bytes());
+    if ok { 1 } else { 0 }
+}
+
+fn main() -> usize with Panic, Alloc {
+    vectors();
+    hmac();
+    7
+}
+
+//> outcome: value 7
+//> trace:

@@ -1,0 +1,59 @@
+// The shape of `std::durable`'s template clause (research/durable.md §3.1) checked against
+// `std::codec`: generic over an op's arguments `A: Encode + portable` and answer `R: Encode +
+// Decode + portable`, it records both with `to_bytes` and answers `R` from the record with
+// `from_bytes`, under the template's row `Alloc portable, Panic portable`. `from_bytes` drops a
+// value it decoded with bytes left over, so `R` also needs `drops {Alloc}`; an `A` that owns
+// memory (a `String`) needs it too, the body holding `args` across code that may abort. And
+// `with Binary(…) { x.encode() }` meets no abort point: `Binary`'s clauses are `tail`, so a
+// linear value held across it needs no guard.
+use std::buf::{Buf};
+use std::codec::{Encode, Decode, Binary, to_bytes, from_bytes};
+use std::string::{String};
+
+// The arguments and the answer recorded one after the other, then the answer decoded from where
+// the arguments end; the arguments and the original answer are handed back.
+fn roundtrip<A: Encode + portable + drops {Alloc}, R: Encode + Decode + portable + drops {Alloc}>(
+    args: A,
+    r: R,
+) -> (A, R, Option<R>) with Alloc portable, Panic portable {
+    let rec = to_bytes(&args);
+    let start = rec.len();
+    rec.extend_from_bytes(to_bytes(&r).as_bytes());
+    let n = rec.len();
+    let back = if start <= n { from_bytes::<R>(&rec.as_bytes()[start..n]).ok() } else { None };
+    if back.is_none() { Panic.panic("the record holds no answer") };
+    (args, r, back)
+}
+
+struct Token: linear {
+    n: Int,
+}
+
+fn spend(t: Token) -> Int {
+    let Token { n } = t;
+    n
+}
+
+// How many bytes `x` encodes to, written into `out`'s spare capacity or counted as lost, with
+// `t` held across the encoding unguarded.
+fn measure<T: Encode>(out: &mut Buf<u8>, x: &T, t: Token) -> Int {
+    let start = out.len();
+    let lost = 0usize;
+    with Binary(out, &mut lost) { x.encode() };
+    spend(t) +% (out.len() -% start +% lost).wrap::<Int>()
+}
+
+fn main() -> Int with Alloc, Panic {
+    let (a, r, x) = roundtrip(1999, 41);
+    let (pair, _u, _v) = roundtrip((17, true), ());
+    let (card, s, t) = roundtrip(String::from_str("card"), String::from_str("receipt"));
+    let x = x.unwrap_or(0);
+    let t = t.unwrap_or_else(|| String::new());
+    event(f"{a} {r} {x} {pair.0} {card} {t}");
+    if s == t { event("strings equal") };
+    let scratch: Buf<u8> = Buf::new();
+    x +% pair.0 +% measure(&mut scratch, &(1, 2u8), Token { n: 100 })
+}
+
+//> outcome: value 167
+//> trace: 1999 41 41 17 card receipt, strings equal

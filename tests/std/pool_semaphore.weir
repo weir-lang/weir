@@ -1,0 +1,47 @@
+// `std::sync::Semaphore` on `std::task::Pool`'s two workers, explored: three tasks share one
+// permit, one holding it across a yield between `acquire` and `release`, two through
+// `with_permit`. On every interleaving at most one task is inside at once, every task runs, a
+// task that waited is handed the permit in turn, and the permit is free again at the end.
+use std::task::{Pool};
+use std::sync::{Semaphore};
+
+fn enter(inside: &Atomic<Int>, over: &Atomic<Int>) {
+    if inside.fetch_add(1, SeqCst) > 0 { over.store(1, SeqCst) }
+}
+
+fn leave(inside: &Atomic<Int>, ran: &Atomic<Int>) {
+    let _ = inside.fetch_add(-1, SeqCst);
+    let _ = ran.fetch_add(1, SeqCst);
+}
+
+fn main() -> Int with Alloc, Lock, Reactor, Sys, Threads {
+    let s: Semaphore = Semaphore::new(1);
+    let inside = atomic(0);
+    let over = atomic(0);
+    let ran = atomic(0);
+    with Pool(slots(), 2, atomic(false)) {
+        spawn(|| {
+            s.acquire();
+            enter(&inside, &over);
+            yield_now();
+            leave(&inside, &ran);
+            s.release()
+        });
+        spawn(
+            || s.with_permit(|| {
+                enter(&inside, &over);
+                leave(&inside, &ran)
+            }),
+        );
+        spawn(
+            || s.with_permit(|| {
+                enter(&inside, &over);
+                leave(&inside, &ran)
+            }),
+        )
+    };
+    ran.load(SeqCst) *% 100 +% over.load(SeqCst) *% 10 +% s.available_permits().wrap::<Int>()
+}
+
+//> outcome: value 301
+//> trace:

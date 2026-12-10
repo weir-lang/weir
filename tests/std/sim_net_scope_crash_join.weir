@@ -1,0 +1,36 @@
+// A node's task waiting in a `std::task::Scope`'s wait when its node crashes, under
+// `std::sim::net_world` (the review's finding 3, pinned as `Crash`'s doc states it). `T1` waits in
+// a nested scope for `T2`, parked on a key nothing wakes; the node's body crashes. The crash ends
+// the node's process and cancels `T2`; `T1`'s wait, a `linear` op no cancel reaches, answers, and
+// `T1` runs to its next suspension under its dead process: here to its end, adding 1. One
+// schedule, one value.
+use std::sim::{net_world, node, Crash, Network, Draws};
+use std::task::{Scope};
+
+fn main() -> Int with Alloc, Loopback, Panic {
+    let after = atomic(0);
+    let crashed = atomic(0);
+    net_world(0, Draws::Seed(1), Network { fail: 0, short: 0, latency: 0, cut: 0 }, || {
+        spawn(|| -> Unit {
+            let _n = node(|| {
+                let w = waker();
+                with Scope(open()) {
+                    if crashed.load(SeqCst) == 0 {
+                        fork(|| {
+                            with Scope(open()) { fork(|| park(w)) };
+                            let _ = after.fetch_add(1, SeqCst);
+                            event("T1 runs on after the crash")
+                        })
+                    };
+                    sleep(5);
+                    if crashed.fetch_add(1, SeqCst) == 0 { Crash.crash() }
+                }
+            });
+        });
+        sleep(50);
+        after.load(SeqCst)
+    })
+}
+
+//> outcome: value 1
+//> trace: T1 runs on after the crash

@@ -1,0 +1,44 @@
+// A node's crash inside a `std::task::Scope` under `std::sim::net_world`: the node's body forks
+// three tasks and crashes at tick 5, one task parked on a key, one asleep, one done. The crash
+// aborts the body across the scope's `with`, whose `finally` waits; ending the node's process
+// cancels its tasks (R-Device clause 14: a scope's tasks keep their node's label), and the wait,
+// readied as their last one ends, resumes under the dead process rather than being cancelled:
+// a join is `linear`. The second boot forks the three again and wakes the parked one, so each
+// adds; `node` answers one crash. One schedule, one value.
+use std::sim::{net_world, node, Crash, Network, Draws};
+use std::task::{Scope};
+
+fn main() -> Int with Alloc, Loopback, Panic {
+    let crashed = atomic(0);
+    let hits = atomic(0);
+    net_world(0, Draws::Seed(1), Network { fail: 0, short: 0, latency: 0, cut: 0 }, || {
+        spawn(|| -> Unit {
+            let n = node(|| {
+                with Scope(open()) {
+                    let w = waker();
+                    fork(|| {
+                        park(w);
+                        let _ = hits.fetch_add(100, SeqCst);
+                    });
+                    fork(|| {
+                        sleep(10);
+                        let _ = hits.fetch_add(1000, SeqCst);
+                    });
+                    fork(|| {
+                        let _ = hits.fetch_add(1, SeqCst);
+                    });
+                    sleep(5);
+                    if crashed.fetch_add(1, SeqCst) == 0 { Crash.crash() };
+                    event("second boot");
+                    wake(w)
+                }
+            });
+            let _ = hits.fetch_add(n *% 10, SeqCst);
+        });
+        sleep(50);
+        hits.load(SeqCst)
+    })
+}
+
+//> outcome: value 1112
+//> trace: second boot

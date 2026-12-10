@@ -1,0 +1,138 @@
+// simd: a load-bound kernel over SIZE bytes starting OFF bytes past a 64-aligned address, with
+// WIDTH-byte `Simd<u8, WIDTH>` loads, four to an iteration into four accumulators. KERNEL 0 adds
+// the bytes lane-wise (`+%`, `paddb`), KERNEL 1 compares each with a tag and ORs the match bits
+// (`pcmpeqb`, `pmovmskb`, std::map's tag probe without its branch). The buffer is a `Buf<u8>` of
+// SIZE + 256 bytes from the root heap, and the view starts `ptr_align_offset(base, 64) + OFF` bytes
+// in. `run` answers the nanoseconds REPS passes took (`CLOCK_MONOTONIC`) and puts the checksum in
+// the trace; `run.sh` rewrites the constants per row (W2, W3 and STEP are 2, 3 and 4 × WIDTH,
+// literal so the facts prove each load) and simd.c is its C twin.
+use std::buf::Buf;
+
+const SIZE: usize = 16384;
+const OFF: usize = 0;
+const REPS: Int = 100000;
+const KERNEL: Int = 0;
+const WIDTH: usize = 16;
+const W2: usize = 32;
+const W3: usize = 48;
+const STEP: usize = 64;
+
+fn sum(s: &Slice<u8>) -> u64 {
+    let a = Simd::<u8, WIDTH>::splat(0);
+    let b = Simd::<u8, WIDTH>::splat(0);
+    let c = Simd::<u8, WIDTH>::splat(0);
+    let d = Simd::<u8, WIDTH>::splat(0);
+    let i = 0;
+    if STEP <= s.len() {
+        let last = s.len() - STEP;
+        loop {
+            if i > last { break };
+            let i1 = i + WIDTH;
+            let i2 = i + W2;
+            let i3 = i + W3;
+            a +%= Simd::load(s, i);
+            b +%= Simd::load(s, i1);
+            c +%= Simd::load(s, i2);
+            d +%= Simd::load(s, i3);
+            i += STEP;
+        }
+    };
+    let t = (a +% b) +% (c +% d);
+    let r = 0;
+    for l in 0..WIDTH { r = r +% t.lane(l).wrap::<u64>() };
+    r
+}
+
+fn cmp(s: &Slice<u8>, tag: u8) -> u64 {
+    let t = Simd::<u8, WIDTH>::splat(tag);
+    let bits = 0;
+    let i = 0;
+    if STEP <= s.len() {
+        let last = s.len() - STEP;
+        loop {
+            if i > last { break };
+            let i1 = i + WIDTH;
+            let i2 = i + W2;
+            let i3 = i + W3;
+            let x = Simd::<u8, WIDTH>::load(s, i).simd_eq(t).to_bits();
+            let y = Simd::<u8, WIDTH>::load(s, i1).simd_eq(t).to_bits();
+            let z = Simd::<u8, WIDTH>::load(s, i2).simd_eq(t).to_bits();
+            let w = Simd::<u8, WIDTH>::load(s, i3).simd_eq(t).to_bits();
+            bits |= ((x | y) | (z | w));
+            i += STEP;
+        }
+    };
+    bits
+}
+
+fn digit(d: usize) {
+    if d == 0 {
+        event("0")
+    } else if d == 1 {
+        event("1")
+    } else if d == 2 {
+        event("2")
+    } else if d == 3 {
+        event("3")
+    } else if d == 4 {
+        event("4")
+    } else if d == 5 {
+        event("5")
+    } else if d == 6 {
+        event("6")
+    } else if d == 7 {
+        event("7")
+    } else if d == 8 {
+        event("8")
+    } else {
+        event("9")
+    }
+}
+
+fn say(label: Str, n: usize) with Panic {
+    event(label);
+    let p = 1;
+    while p <= n / 10 { p = p * 10 };
+    let r = n;
+    loop {
+        digit(r / p);
+        r %= p;
+        if p == 1 { break };
+        p /= 10;
+    };
+}
+
+effect Run {
+    fn run() -> Int;
+}
+
+handler Bench for Run with Alloc, Panic, Sys {
+    fn run() {
+        let buf = Buf::with_capacity(SIZE +% 256);
+        let x = 1u64;
+        for _k in 0..SIZE +% 256 {
+            x = x *% 6364136223846793005 +% 1442695040888963407;
+            buf.push((x >> 56).wrap::<u8>());
+        };
+        let all = &buf[..];
+        let start = ptr_align_offset(slice_ptr(all), 64) +% OFF;
+        let s = &buf[start..start + SIZE];
+        let check = 0;
+        let t0 = sys_run(op_now());
+        for r in 0..REPS {
+            if KERNEL == 0 {
+                check +%= sum(s);
+            } else {
+                check +%= cmp(s, (r & 255).wrap::<u8>());
+            }
+        };
+        let t1 = sys_run(op_now());
+        say("check", (check & 4294967295).wrap::<usize>());
+        destroy buf;
+        t1 - t0
+    }
+}
+
+fn main() -> Int with Alloc, Panic, Sys {
+    with Bench { run() }
+}

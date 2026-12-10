@@ -1,0 +1,49 @@
+// Bug 7: a cache slot is evicted while a borrow into its value is live: `v` points into `Full`'s
+// payload, and `evict` overwrites it. (counterexamples.org, "Mutable matching".)
+// Rejected by R-Loan: while a borrow is live, nothing else writes its place.
+// Unchecked (`weir run --unchecked`), the run-time monitor reports:
+// violation[shape]: borrow into variant `Full` read after enum became `Empty`
+enum Slot: forget copy {
+    Empty,
+    Full(Int),
+}
+
+impl Slot {
+    fn evict(&mut self) {
+        *self = Empty
+    }
+}
+
+fn stale(s: &mut Slot) -> Int {
+    match &mut *s {
+        Full(v) => {
+            s.evict();
+            *v
+        },
+        Empty => 0,
+    }
+}
+
+fn main() -> Int {
+    let slot = Full(4);
+    stale(&mut slot)
+}
+
+// `weir check examples/bugs/07_evicted_borrow.weir` prints:
+//> error[R-Loan]: `v` holds the exclusive loan `&mut *s`, ended by the call of `Slot::evict`, which
+//>                writes through the receiver `s`
+//>   --> examples/bugs/07_evicted_borrow.weir:21:14
+//>    |
+//> 21 |             *v
+//>    |              ^
+//>    = while a borrow is live, nothing else borrows its place `&mut` or writes it
+//> note: the loan is taken here
+//>   --> examples/bugs/07_evicted_borrow.weir:18:16
+//>    |
+//> 18 |     match &mut *s {
+//>    |                ^^
+//> note: and ended here
+//>   --> examples/bugs/07_evicted_borrow.weir:20:13
+//>    |
+//> 20 |             s.evict();
+//>    |             ^^^^^^^^^

@@ -1,0 +1,57 @@
+// fallible: four `push`es; fallibility is chosen by the caller.
+//
+// The caller decides what an allocation failure means. `Fallible` re-declares
+// `alloc` as `fallible` over the root `Alloc`: a request
+// for more than three slots aborts to the handler, and the whole `with`
+// evaluates to `Err(-1)`. `push` allocates before it writes, so a refused
+// growth leaves the buffer as it was: the earlier pushes are kept, and the
+// refused element is destroyed by `push`'s guard (its drop glue runs) rather
+// than stored. `Dev` has drop glue, so the destruction shows in the trace.
+// `core/fallible.w` is the same program in Core W.
+use std::buf::Buf;
+
+struct Dev: destruct {
+    id: Int,
+} drop {
+    event("dev destroyed")
+}
+
+handler Fallible for Alloc in up with up: Alloc {
+    fallible fn alloc(l) {
+        if l.size > 24 {
+            event("allocation refused");
+            abort(Err::<Unit, Int>(-1))
+        } else {
+            up.alloc(l)
+        }
+    }
+    fn free(p) {
+        up.free(p)
+    }
+    fn resize(p, l) {
+        up.resize(p, l)
+    }
+}
+
+fn main() -> Int with Alloc {
+    let v: Buf<Dev> = Buf::with_capacity(0);
+    // Capacity grows 0 → 1 → 3 → 7; the growth to 7 slots is refused, so the fourth device is destroyed.
+    let r = with Fallible {
+        v.push(Dev { id: 1 });
+        v.push(Dev { id: 2 });
+        v.push(Dev { id: 3 });
+        v.push(Dev { id: 4 });
+        Ok(())
+    };
+    match r {
+        Ok(_) => event("all pushed"),
+        Err(_) => event("push refused"),
+    }
+    let total = 0;
+    for d in &v { total +%= d.id }
+    total
+}
+
+// `weir run examples/fallible.weir` prints:
+//> outcome: value 6
+//> trace: allocation refused, dev destroyed, push refused, dev destroyed, dev destroyed, dev destroyed

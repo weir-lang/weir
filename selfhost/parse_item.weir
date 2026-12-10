@@ -1,0 +1,690 @@
+// Items and handlers: a port of the `Parser` methods of src/syntax/parse.rs from `struct_decl` to
+// `extern_decl` (lines 1109–1705), `uses` and `program` included.
+use std::buf::{Buf};
+use std::string::{String};
+use ast::{Program, Item, Use, UseItem, Destr, Abi, Block};
+use ast::{StructDecl, DropDecl, EnumDecl, VariantDecl, HandlerDecl, HandlerAttrs, Clause};
+use ast::{EffectDecl, OpDecl, CanonDecl, LimitItem, FnDecl, ExternDecl, ConstDecl, Require};
+use ast::{ends_in_fn};
+use ast::{Recv, Policy, Dispatch, Foreign};
+use parse::{Parser, ParseError, Bind};
+use parse_ty::{kind, ty, type_args, type_params, field_param, fn_param, param, param_held};
+use parse_ty::{item_cap_param, cap_param, bound_expr, requires_clause, fact_list};
+use parse_expr::{block, expr};
+use token::{Sym, Tok, Punct};
+
+// A struct's or enum's `fix`, `affine`, `copy` and `align(N)` attributes, while they parse.
+struct Shape: forget copy {
+    fix: Bool,
+    affine: Bool,
+    copy: Bool,
+    align: Option<u64>,
+}
+
+// An effect a later one may name as a parent (`effect_at`): its name and whether it has type
+// parameters.
+struct Earlier {
+    name: String,
+    generic: Bool,
+}
+
+// The prelude's effects (src/prelude.rs), in its order: the effects every file's may extend.
+const PRELUDE: [Str; 20] = [
+    "Panic",
+    "Fatal",
+    "Process",
+    "Throw",
+    "Signal",
+    "Stderr",
+    "Free",
+    "Alloc",
+    "Io",
+    "Spawn",
+    "Reactor",
+    "Sys",
+    "Loopback",
+    "Threads",
+    "Lock",
+    "Retire",
+    "Env",
+    "Exit",
+    "Stdout",
+    "Stdin",
+];
+
+// `PRELUDE` as earlier effects, `Throw` and `Retire` generic.
+fn prelude_effects() -> Buf<Earlier> with Alloc {
+    let out: Buf<Earlier> = Buf::new();
+    for n in &PRELUDE {
+        out.push(Earlier { name: String::from_str(*n), generic: *n == "Throw" || *n == "Retire" })
+    };
+    out
+}
+
+// The error `msg` over bytes `lo..hi`.
+fn fail(lo: usize, hi: usize, msg: String) -> ParseError {
+    ParseError { lo, hi, msg }
+}
+
+// The end of a span opened at byte `lo` and closed after the last consumed token (`close`):
+// `prev_hi` is the parser's.
+fn close(prev_hi: usize, lo: usize) -> usize {
+    if lo < prev_hi { prev_hi } else { lo }
+}
+
+// `parse::comma_list`, with the bounds its callers need: a `T` whose destructor frees, an `item`
+// that calls `pub fn`s (`Panic {panic: terminal}`).
+fn comma_list<T: owned + drops {Alloc}>(
+    p: &mut Parser,
+    open: Sym,
+    close: Sym,
+    item: (fn(&mut Parser) -> Result<T, ParseError> with Alloc, Panic {panic: terminal}),
+) -> Result<Buf<T>, ParseError> with Alloc, Panic {
+    p.expect_sym(open)?;
+    let v: Buf<T> = Buf::new();
+    while !p.is_sym(close) {
+        v.push(item(p)?);
+        if !p.eat_sym(Sym::Comma) { break }
+    };
+    p.expect_sym(close)?;
+    Ok(v)
+}
+
+// `parse::opt_list`, with `comma_list`'s bounds.
+fn opt_list<T: owned + drops {Alloc}>(
+    p: &mut Parser,
+    open: Sym,
+    close: Sym,
+    item: (fn(&mut Parser) -> Result<T, ParseError> with Alloc, Panic {panic: terminal}),
+) -> Result<Buf<T>, ParseError> with Alloc, Panic {
+    if !p.is_sym(open) { return Ok(Buf::new()) };
+    comma_list(p, open, close, item)
+}
+
+// Whether `b` holds `__`.
+fn has_double_underscore(b: &[u8]) -> Bool {
+    for i in 1..b.len() { if b[i - 1] == b'_' && b[i] == b'_' { return true } };
+    false
+}
+
+// `a::b::c`, appended to `m`.
+fn push_path(m: &mut String, path: &Buf<String>) with Alloc {
+    let first = true;
+    for s in path {
+        if !first { m.push_str("::") };
+        first = false;
+        m.push_string(s)
+    }
+}
+
+// Whether the cursor is at the end of input.
+fn at_eof(p: &Parser) -> Bool with Panic {
+    match p.peek() {
+        Tok::Eof => true,
+        _ => false,
+    }
+}
+
+fn struct_decl(p: &mut Parser, on_abort: Option<String>) -> Result<StructDecl, ParseError> with
+    Alloc,
+    Panic,
+{
+    let name = p.decl_name("struct")?;
+    let shown = shown_name(p)?;
+    let tparams = type_params(p, false)?;
+    let destr = destr_decl(p)?;
+    let shape = Shape { fix: false, affine: false, copy: false, align: None };
+    let unsafe_portable: Option<Buf<String>> = None;
+    let invariant: Buf<Require> = Buf::new();
+    let seen: Buf<String> = Buf::new();
+    while !p.is_sym(Sym::LBrace) {
+        if invariant.len() == 0 && p.is_kw(b"invariant") {
+            p.bump();
+            invariant = fact_list(p)?;
+            continue
+        };
+        if unsafe_portable.is_none() && p.eat_kw(b"unsafe") {
+            if !p.is_kw(b"portable") { return Err(p.expected("`portable` after `unsafe`")) };
+            p.bump();
+            unsafe_portable = Some(opt_list(p, Sym::LParen, Sym::RParen, |q| q.ident())?);
+            continue
+        };
+        shape_attr(p, "struct", &mut seen, &mut shape)?;
+    };
+    let fields = comma_list(p, Sym::LBrace, Sym::RBrace, param)?;
+    let drop = if p.eat_kw(b"drop") {
+        let caps = opt_list(p, Sym::LBracket, Sym::RBracket, cap_param)?;
+        Some(DropDecl { caps, body: block(p)? })
+    } else {
+        None
+    };
+    let Shape { fix, affine, copy, align } = shape;
+    Ok(StructDecl {
+        name,
+        shown,
+        destr,
+        fix,
+        affine,
+        copy,
+        align,
+        unsafe_portable,
+        invariant,
+        fields,
+        on_abort,
+        drop,
+        tparams,
+    })
+}
+
+// `: forget|destruct|linear`, a struct's or enum's destruction kind.
+fn destr_decl(p: &mut Parser) -> Result<Destr, ParseError> with Alloc, Panic {
+    p.expect_sym(Sym::Colon)?;
+    let w = p.word();
+    let destr = if w == b"forget" {
+        Destr::DForget
+    } else if w == b"destruct" {
+        Destr::DDestruct
+    } else if w == b"linear" {
+        Destr::DLinear
+    } else {
+        return Err(p.expected("`forget`, `destruct` or `linear`"))
+    };
+    p.bump();
+    Ok(destr)
+}
+
+// One attribute of a struct or enum (`what`) before its `{`.
+fn shape_attr(
+    p: &mut Parser,
+    what: Str,
+    seen: &mut Buf<String>,
+    shape: &mut Shape,
+) -> Result<Unit, ParseError> with Alloc, Panic {
+    let lo = p.lo();
+    let hi = p.hi();
+    let a = p.attr(what, seen)?;
+    if a.eq_str("fix") {
+        shape.fix = true
+    } else if a.eq_str("affine") {
+        shape.affine = true
+    } else if a.eq_str("copy") {
+        shape.copy = true
+    } else if a.eq_str("align") {
+        p.expect_sym(Sym::LParen)?;
+        let n = match p.peek() {
+            Tok::IntNum(n) if 0 <= *n => (*n).wrap::<u64>(),
+            Tok::IntLit(n, None) => *n,
+            _ => return Err(p.expected("an integer literal (the alignment)")),
+        };
+        p.bump();
+        p.expect_sym(Sym::RParen)?;
+        shape.align = Some(n)
+    } else {
+        return Err(fail(lo, hi, f"unknown {what} attribute `{a}`"))
+    };
+    Ok(())
+}
+
+fn enum_decl(p: &mut Parser) -> Result<EnumDecl, ParseError> with Alloc, Panic {
+    let name = p.decl_name("enum")?;
+    let shown = shown_name(p)?;
+    let tparams = type_params(p, false)?;
+    let destr = destr_decl(p)?;
+    let shape = Shape { fix: false, affine: false, copy: false, align: None };
+    let seen: Buf<String> = Buf::new();
+    while !p.is_sym(Sym::LBrace) { shape_attr(p, "enum", &mut seen, &mut shape)? };
+    let variants = comma_list(p, Sym::LBrace, Sym::RBrace, variant_decl)?;
+    let Shape { fix, affine, copy, align } = shape;
+    Ok(EnumDecl { name, shown, destr, fix, affine, copy, align, variants, tparams })
+}
+
+// One variant of an enum: `Name as N(T, …)`.
+fn variant_decl(p: &mut Parser) -> Result<VariantDecl, ParseError> with Alloc, Panic {
+    let name = p.decl_name("variant")?;
+    let shown = shown_name(p)?;
+    let fields = opt_list(p, Sym::LParen, Sym::RParen, ty)?;
+    Ok(VariantDecl { name, shown, fields })
+}
+
+// `as N` after a struct's, enum's or variant's name: the name the program wrote.
+fn shown_name(p: &mut Parser) -> Result<Option<String>, ParseError> with Alloc, Panic {
+    if !p.eat_kw(b"as") { return Ok(None) };
+    Ok(Some(p.ident()?))
+}
+
+fn handler_decl(p: &mut Parser) -> Result<HandlerDecl, ParseError> with Alloc, Panic {
+    let name = p.decl_name("handler")?;
+    let tparams = type_params(p, false)?;
+    let caps = opt_list(p, Sym::LBracket, Sym::RBracket, item_cap_param)?;
+    let fields = opt_list(p, Sym::LParen, Sym::RParen, field_param)?;
+    p.expect_kw(b"for")?;
+    let effect = p.ident()?;
+    let effect_args = type_args(p)?;
+    let recv = Recv::RecvExcl;
+    let policy = Policy::PolAny;
+    let dispatch = Dispatch::DisSame;
+    let fix = false;
+    let destr = Destr::DForget;
+    let region_from: Option<String> = None;
+    let foreign_as: Option<Foreign> = None;
+    let seen: Buf<String> = Buf::new();
+    while !p.is_sym(Sym::LBrace) {
+        let lo = p.lo();
+        let hi = p.hi();
+        let a = p.attr("handler", &mut seen)?;
+        if a.eq_str("shared") {
+            recv = Recv::RecvShared
+        } else if a.eq_str("strict") {
+            policy = Policy::PolStrict
+        } else if a.eq_str("cross") {
+            dispatch = Dispatch::DisCross
+        } else if a.eq_str("fix") {
+            fix = true
+        } else if a.eq_str("destruct") {
+            destr = Destr::DDestruct
+        } else if a.eq_str("region") {
+            region_from = Some(p.ident()?)
+        } else if (a.eq_str("link") || a.eq_str("model")) && foreign_as.is_some() {
+            return Err(fail(lo, hi, String::from_str("a handler is `link` or `model`, not both")))
+        } else if a.eq_str("link") {
+            foreign_as = Some(Foreign::ForLink)
+        } else if a.eq_str("model") {
+            foreign_as = Some(Foreign::ForModel)
+        } else {
+            return Err(fail(lo, hi, f"unknown handler attribute `{a}`"))
+        }
+    };
+    p.expect_sym(Sym::LBrace)?;
+    let clauses: Buf<Clause> = Buf::new();
+    let finally: Option<Block> = None;
+    let finally_cap: Option<String> = None;
+    while !p.eat_sym(Sym::RBrace) {
+        if p.eat_kw(b"finally") {
+            if p.is_sym(Sym::LBracket) {
+                p.expect_sym(Sym::LBracket)?;
+                finally_cap = Some(p.ident()?);
+                p.expect_sym(Sym::RBracket)?
+            };
+            finally = Some(block(p)?);
+            if p.is_kw(b"finally") {
+                return Err(p.err_str("a handler has at most one `finally` block"))
+            };
+            if !p.is_sym(Sym::RBrace) {
+                return Err(p.expected("`}` (`finally` comes after every clause)"))
+            };
+            continue
+        };
+        if !p.is_ident_at(0) { return Err(p.expected("a clause, `finally` or `}`")) };
+        let kind = kind(p)?;
+        let op = p.ident()?;
+        let params = comma_list(p, Sym::LParen, Sym::RParen, param)?;
+        let cont = if p.eat_kw(b"cont") { Some(p.ident()?) } else { None };
+        let body = block(p)?;
+        clauses.push(Clause { kind, op, params, cont, body })
+    };
+    Ok(HandlerDecl {
+        name,
+        effect,
+        caps,
+        fields,
+        attrs: HandlerAttrs { recv, policy, dispatch, fix, destr, region_from },
+        foreign: foreign_as,
+        clauses,
+        finally,
+        finally_cap,
+        tparams,
+        effect_args,
+    })
+}
+
+// `use std::m::{A, A::f as g};` lines, before every item: each binds a name to each item it
+// lists. The names are not resolved against std: each item's Core W name is the name it binds.
+fn uses(p: &mut Parser, prog: &mut Program) -> Result<Unit, ParseError> with Alloc, Panic {
+    while p.is_kw(b"use") {
+        let start_lo = p.lo();
+        let start_hi = p.hi();
+        p.bump();
+        let path: Buf<String> = Buf::new();
+        path.push(p.ident()?);
+        loop {
+            p.expect_sym(Sym::Colon)?;
+            p.expect_sym(Sym::Colon)?;
+            if p.eat_sym(Sym::LBrace) { break };
+            path.push(p.ident()?)
+        };
+        let bad = path.len() < 2 || !path.get_ref_checked(0).eq_str("std");
+        for s in &path { if has_double_underscore(s.as_bytes()) { bad = true } };
+        if bad {
+            let m = String::from_str(
+                "a Core W `use` imports items of a std module: `use std::<module>::{<item>, ..};`",
+            );
+            return Err(fail(start_lo, start_hi, m))
+        };
+        let items: Buf<UseItem> = Buf::new();
+        while !p.eat_sym(Sym::RBrace) {
+            let at = p.lo();
+            let item: Buf<String> = Buf::new();
+            item.push(p.ident()?);
+            while p.eat_sym(Sym::Colon) {
+                p.expect_sym(Sym::Colon)?;
+                item.push(p.ident()?)
+            };
+            let name = if p.is_kw(b"as") {
+                p.bump();
+                p.ident()?
+            } else {
+                item.get_ref_checked(item.len() - 1).clone()
+            };
+            let hi = close(p.prev_hi, at);
+            if let Some(other) = bound_by(&prog.uses, &items, &name) {
+                let m = String::from_str("`");
+                m.push_string(&name);
+                m.push_str("` names both `");
+                push_path(&mut m, other);
+                m.push_str("` and `");
+                push_path(&mut m, &item);
+                m.push('`');
+                return Err(fail(at, hi, m))
+            };
+            let core = core_name(&path, &item);
+            items.push(UseItem { path: item, name, core });
+            if !p.eat_sym(Sym::Comma) {
+                p.expect_sym(Sym::RBrace)?;
+                break
+            }
+        };
+        p.expect_sym(Sym::Semi)?;
+        prog.uses.push(Use { path, items })
+    };
+    for u in &prog.uses {
+        for i in &u.items { p.binds.push(Bind { name: i.name.clone(), core: i.core.clone() }) }
+    };
+    Ok(())
+}
+
+// The path of the import, among `uses` and `items`, that binds `name`.
+fn bound_by(uses: &Buf<Use>, items: &Buf<UseItem>, name: &String) -> Option<&Buf<String>> {
+    for u in uses { for i in &u.items { if i.name == *name { return Some(&i.path) } } };
+    for i in items { if i.name == *name { return Some(&i.path) } };
+    None
+}
+
+// Whether a `use` line binds the item whose Core W name is `core`.
+fn imported(uses: &Buf<Use>, core: &String) -> Bool {
+    for u in uses { for i in &u.items { if i.core == *core { return true } } };
+    false
+}
+
+// The Core W name std gives item `item` of module `module` (src/surface/lower/env.rs `mangle`):
+// its first segment suffixed by the module path, then each further one (an inherent method's
+// name, `Buf::push`) after `__`.
+fn core_name(module: &Buf<String>, item: &Buf<String>) -> String with Alloc, Panic {
+    let s = item.get_ref_checked(0).clone();
+    for m in module {
+        s.push_str("__");
+        s.push_string(m)
+    };
+    for i in 1..item.len() {
+        s.push_str("__");
+        s.push_string(item.get_ref_checked(i))
+    };
+    s
+}
+
+// The `use` lines, then the items, to the end of input (`program`).
+pub fn program(p: &mut Parser) -> Result<Program, ParseError> with Alloc, Panic {
+    let prog = Program { uses: Buf::new(), items: Buf::new() };
+    uses(p, &mut prog)?;
+    let earlier = prelude_effects();
+    while !at_eof(p) {
+        let on_abort: Option<String> = None;
+        let test = false;
+        if p.eat_sym(Sym::Hash) {
+            p.expect_sym(Sym::LBracket)?;
+            if p.eat_kw(b"test") {
+                p.expect_sym(Sym::RBracket)?;
+                if !p.is_kw(b"fn") {
+                    return Err(p.err_str("`#[test]` applies only to non-`pub` functions"))
+                };
+                test = true
+            } else {
+                p.expect_kw(b"on_abort")?;
+                p.expect_sym(Sym::Assign)?;
+                on_abort = Some(p.ident()?);
+                p.expect_sym(Sym::RBracket)?;
+                if !p.is_kw(b"struct") {
+                    return Err(p.err_str("`#[on_abort = …]` applies only to struct declarations"))
+                }
+            }
+        };
+        let public = p.eat_kw(b"pub");
+        if public && !p.is_kw(b"fn") && !p.is_kw(b"const") {
+            return Err(p.err_str("`pub` applies only to functions and `const`s"))
+        };
+        let w = p.word();
+        let item = if w == b"effect" {
+            ItemKw::KwEffect
+        } else if w == b"limit" {
+            ItemKw::KwLimit
+        } else if w == b"struct" {
+            ItemKw::KwStruct
+        } else if w == b"enum" {
+            ItemKw::KwEnum
+        } else if w == b"fn" {
+            ItemKw::KwFn
+        } else if w == b"extern" {
+            ItemKw::KwExtern
+        } else if w == b"handler" {
+            ItemKw::KwHandler
+        } else if w == b"const" {
+            ItemKw::KwConst
+        } else if w == b"canon" {
+            ItemKw::KwCanon
+        } else if w == b"use" {
+            return Err(p.err_str("a `use` comes before every item"))
+        } else {
+            return Err(
+                p.expected(
+                    "an item (`effect`, `limit`, `struct`, `enum`, `fn`, `extern`, `handler`, `const` or `canon`)",
+                ),
+            )
+        };
+        p.bump();
+        let it = match item {
+            KwConst => Item::ItConst(const_decl(p, public)?),
+            KwEffect => {
+                let e = effect_decl(p, &earlier, &prog.uses)?;
+                earlier.push(Earlier { name: e.name.clone(), generic: e.tparams.len() != 0 });
+                Item::ItEffect(e)
+            },
+            KwLimit => Item::ItLimit(limit_item(p)?),
+            KwStruct => Item::ItStruct(struct_decl(p, on_abort)?),
+            KwEnum => Item::ItEnum(enum_decl(p)?),
+            KwFn => Item::ItFn(fn_decl(p, public, test)?),
+            KwExtern => Item::ItExtern(extern_decl(p)?),
+            KwHandler => Item::ItHandler(handler_decl(p)?),
+            KwCanon => Item::ItCanon(canon_decl(p)?),
+        };
+        prog.items.push(it)
+    };
+    Ok(prog)
+}
+
+// The keyword an item starts with.
+enum ItemKw: forget copy {
+    KwEffect,
+    KwLimit,
+    KwStruct,
+    KwEnum,
+    KwFn,
+    KwExtern,
+    KwHandler,
+    KwConst,
+    KwCanon,
+}
+
+// `NAME: T = e;` after `const`.
+fn const_decl(p: &mut Parser, public: Bool) -> Result<ConstDecl, ParseError> with Alloc, Panic {
+    let name = p.decl_name("const")?;
+    p.expect_sym(Sym::Colon)?;
+    let ty = ty(p)?;
+    p.expect_sym(Sym::Assign)?;
+    let init = expr(p)?;
+    p.expect_sym(Sym::Semi)?;
+    let body = Block { stmts: Buf::new(), tail: Some(Box::new(init)) };
+    Ok(ConstDecl { public, name, ty, body })
+}
+
+// `effect E<…> : P + Q { op* }`; `earlier` holds the effects declared before it, the prelude's
+// first, and `uses` the file's imports.
+fn effect_decl(
+    p: &mut Parser,
+    earlier: &Buf<Earlier>,
+    uses: &Buf<Use>,
+) -> Result<EffectDecl, ParseError> with Alloc, Panic {
+    let name = p.decl_name("effect")?;
+    let tparams = type_params(p, true)?;
+    // `effect E : P + Q`: each parent is declared earlier (the prelude's `Alloc : Free`).
+    let parents: Buf<String> = Buf::new();
+    if p.eat_sym(Sym::Colon) {
+        loop {
+            let lo = p.lo();
+            let hi = p.hi();
+            let parent = p.ident()?;
+            let ok = match find_earlier(earlier, &parent) {
+                Some(generic) => !generic && tparams.len() == 0,
+                None => imported(uses, &parent) && tparams.len() == 0,
+            };
+            if !ok {
+                return Err(
+                    fail(lo, hi, f"`{parent}` is not an earlier effect without type parameters"),
+                )
+            };
+            parents.push(parent);
+            if !p.eat_sym(Sym::Plus) { break }
+        }
+    };
+    p.expect_sym(Sym::LBrace)?;
+    let ops: Buf<OpDecl> = Buf::new();
+    while !p.eat_sym(Sym::RBrace) {
+        let kind = kind(p)?;
+        p.expect_kw(b"op")?;
+        let op = p.ident()?;
+        let params = comma_list(p, Sym::LParen, Sym::RParen, |q| param_held(q, true, false))?;
+        p.expect_sym(Sym::Arrow)?;
+        let ret = ty(p)?;
+        let row = if p.eat_kw(b"row") {
+            Some(comma_list(p, Sym::LBrace, Sym::RBrace, |q| q.ident())?)
+        } else {
+            None
+        };
+        let terminates = p.eat_kw(b"terminates");
+        p.expect_sym(Sym::Semi)?;
+        ops.push(OpDecl { kind, name: op, params, ret, row, terminates })
+    };
+    Ok(EffectDecl { name, parents, ops, tparams })
+}
+
+// Whether the first effect named `name` in `earlier` has type parameters, if there is one.
+fn find_earlier(earlier: &Buf<Earlier>, name: &String) -> Option<Bool> {
+    for e in earlier { if e.name == *name { return Some(e.generic) } };
+    None
+}
+
+// `<σ̄> E<τ̄> = H<ā>;` after `canon`.
+fn canon_decl(p: &mut Parser) -> Result<CanonDecl, ParseError> with Alloc, Panic {
+    let tparams = type_params(p, false)?;
+    let effect = p.ident()?;
+    let effect_args = type_args(p)?;
+    p.expect_sym(Sym::Assign)?;
+    let handler = p.ident()?;
+    let targs = type_args(p)?;
+    p.expect_sym(Sym::Semi)?;
+    Ok(CanonDecl { tparams, effect, effect_args, handler, targs })
+}
+
+// `limit NAME = BEXPR;`. A component keyword cannot name a limit: `within names …` would read
+// as the component.
+fn limit_item(p: &mut Parser) -> Result<LimitItem, ParseError> with Alloc, Panic {
+    if p.is_kw(b"names") || p.is_kw(b"ground") || p.is_kw(b"edges") {
+        return Err(p.expected("a limit name (not `names`, `ground` or `edges`)"))
+    };
+    let name = p.ident()?;
+    p.expect_sym(Sym::Assign)?;
+    let expr = bound_expr(p)?;
+    p.expect_sym(Sym::Semi)?;
+    Ok(LimitItem { name, expr })
+}
+
+// Whether the last token consumed is `)` (`Parser::after_paren`): a type ending so is one in
+// parentheses, which closed the limit slots of the `fn` types it ends in.
+fn after_paren(p: &Parser) -> Bool with Panic {
+    if p.pos == 0 { return false };
+    match &p.toks.get_ref_checked(p.pos - 1).tok {
+        Punct(s) => *s == Sym::RParen,
+        _ => false,
+    }
+}
+
+fn fn_decl(p: &mut Parser, public: Bool, test: Bool) -> Result<FnDecl, ParseError> with
+    Alloc,
+    Panic,
+{
+    let name = p.ident()?;
+    let tparams = type_params(p, false)?;
+    let caps = opt_list(p, Sym::LBracket, Sym::RBracket, item_cap_param)?;
+    let params = comma_list(p, Sym::LParen, Sym::RParen, fn_param)?;
+    p.expect_sym(Sym::Arrow)?;
+    let ret = ty(p)?;
+    // A `within` left after a return type ending in a `fn` type would be the function's: the
+    // type is parenthesised for that (`Parser::fn_limit`).
+    if p.is_kw(b"within") && ends_in_fn(&ret) && !after_paren(p) {
+        return Err(p.err_str("parenthesise the return type to give the function a limit"))
+    };
+    let limit = if p.eat_kw(b"within") { Some(bound_expr(p)?) } else { None };
+    let requires = requires_clause(p)?;
+    let body = block(p)?;
+    Ok(FnDecl { public, test, name, caps, params, ret, limit, requires, body, tparams })
+}
+
+fn extern_decl(p: &mut Parser) -> Result<ExternDecl, ParseError> with Alloc, Panic {
+    let abi = match p.peek() {
+        Tok::StrLit(s) => {
+            let b = s.as_bytes();
+            if b == b"C" {
+                Abi::AbiC
+            } else if b == b"C-unwind" {
+                Abi::AbiCUnwind
+            } else {
+                let m = String::from_str("unknown ABI \"");
+                m.push_utf8_lossy(b);
+                m.push('"');
+                return Err(p.err(m))
+            }
+        },
+        _ => return Err(p.expected("ABI string `\"C\"` or `\"C-unwind\"`")),
+    };
+    p.bump();
+    p.expect_kw(b"fn")?;
+    let name = p.ident()?;
+    let params = comma_list(p, Sym::LParen, Sym::RParen, param)?;
+    p.expect_sym(Sym::Arrow)?;
+    let ret = ty(p)?;
+    let row = if p.eat_kw(b"with") {
+        Some(comma_list(p, Sym::LBrace, Sym::RBrace, |q| q.ident())?)
+    } else {
+        None
+    };
+    let link = if p.eat_kw(b"link") {
+        let Tok::StrLit(s) = p.peek() else { return Err(p.expected("symbol string after `link`")) };
+        let v: Buf<u8> = Buf::new();
+        v.extend_from_bytes(s.as_bytes());
+        p.bump();
+        Some(v)
+    } else {
+        None
+    };
+    // `;` for no model: a linked extern with authority, whose model is a handler (W-Link).
+    let body = if link.is_some() && p.eat_sym(Sym::Semi) { None } else { Some(block(p)?) };
+    Ok(ExternDecl { abi, name, params, ret, row, link, body })
+}

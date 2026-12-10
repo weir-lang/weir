@@ -1,0 +1,90 @@
+// `std::log` under each handler: `Capture` keeps the lines at its level and above, and a level
+// it disables formats nothing (`Probe` records each time it is formatted, as an event);
+// `Discard` formats nothing at all; `Filter` inside `Capture` passes on the records of its
+// levels and targets; an inner `Capture` takes the records from an outer one; `ToStderr` writes
+// a line a record (`stderr:` events); a message past 1 KiB is cut and marked; `Level` orders
+// and parses.
+use std::buf::{Buf};
+use std::log::{Capture, Debug, Discard, Error, Filter, Info, Level, Log, ToStderr, Trace, Warn, debug, error, info, log, trace, warn};
+use std::string::{Display, Fmt, println, put_str};
+use std::test::{assert, assert_eq};
+
+// A message that says when it is formatted.
+struct Probe: copy {
+    n: Int,
+}
+
+impl Display for Probe {
+    fn fmt(&self) with Fmt {
+        event("formatted");
+        put_str("probe")
+    }
+}
+
+// A message of 1500 bytes: `a` then `é`s.
+struct Long: copy {}
+
+impl Display for Long {
+    fn fmt(&self) with Fmt {
+        put_str("a");
+        for _i in 0..749 { put_str("é") };
+        put_str("!")
+    }
+}
+
+// What a library logs: one record at each level, the last two for named targets.
+fn work(n: Int) with Log {
+    error(&f"failed {n}");
+    warn(&Probe { n });
+    info(&f"step {n}");
+    debug(&Probe { n });
+    trace(&Probe { n });
+    log(Error, "net::tcp", &f"reset {n}");
+    log(Info, "disk", &f"wrote {n}");
+}
+
+fn main() with Alloc, Stdout, Stderr, Panic {
+    let out: Buf<u8> = Buf::new();
+    with Capture(&mut out, Info) { work(1) };
+    println(&f"capture at Info:\n{out.as_bytes().len()} bytes");
+    let lines = out.as_bytes();
+    assert_eq(
+        lines,
+        b"ERROR failed 1\nWARN probe\nINFO step 1\nERROR net::tcp: reset 1\nINFO disk: wrote 1\n",
+    );
+    event("discard");
+    with Discard { work(2) };
+    event("filter");
+    let kept: Buf<u8> = Buf::new();
+    with Capture(&mut kept, Trace) { with Filter(Warn, "net") { work(3) } };
+    assert_eq(kept.as_bytes(), b"ERROR net::tcp: reset 3\n");
+    event("nested");
+    let outer: Buf<u8> = Buf::new();
+    let inner: Buf<u8> = Buf::new();
+    with Capture(&mut outer, Trace) {
+        with Capture(&mut inner, Error) { work(4) };
+        info(&f"outer");
+    };
+    assert_eq(inner.as_bytes(), b"ERROR failed 4\nERROR net::tcp: reset 4\n");
+    assert_eq(outer.as_bytes(), b"INFO outer\n");
+    event("stderr");
+    with ToStderr(Warn) { work(5) };
+    let long: Buf<u8> = Buf::new();
+    with Capture(&mut long, Info) { info(&Long {}) };
+    let l = long.as_bytes();
+    println(&f"long line: {l.len()} bytes");
+    assert_eq(l.len(), 1030);
+    assert_eq(&l[l.len() - 6..], "é…\n".as_bytes());
+    assert(Error < Warn && Warn < Info && Info < Debug && Debug < Trace, "levels order");
+    assert_eq(Level::parse(b"warn"), Some(Warn));
+    assert_eq(Level::parse(b"TRACE"), Some(Trace));
+    assert_eq(Level::parse(b"verbose"), None);
+    println(&f"{Info} {Debug}");
+}
+
+//> capture at Info:
+//> 81 bytes
+//> long line: 1030 bytes
+//> INFO DEBUG
+//> outcome: value ()
+//> trace: formatted, discard, filter, nested, stderr, stderr:ERROR failed 5, formatted, stderr:WARN probe, stderr:ERROR net::tcp: reset 5

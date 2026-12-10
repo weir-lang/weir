@@ -1,0 +1,84 @@
+// A task of an ended process takes no pause (systems.md §21.17, `may_pause`), for tests/cli.rs
+// `a_task_of_an_ended_process_never_pauses`. The server node hands its connection to a task of
+// its own, which waits for the client's request, then crashes five ticks in, when the request
+// arrives: on the paths where the request's completion reaches the task before the crash
+// cancels it, the task runs on in its ended process to its store, after which no pause comes.
+use std::net::{Addr, Net, Socket, listen, accept, connect, recv, send, close};
+use std::rand::{Draw};
+use std::sim::{net_world, node, crash_point, Crash, Network, Draws};
+
+const PORT: u16 = 7400;
+
+// Reads one request on `c`, notes it in `a` and answers its byte plus one.
+fn answer(c: Fd, a: &Atomic<Int>) with Net {
+    let s = Socket { fd: c };
+    let b = [0u8; 1];
+    match recv(&s.fd, &mut b) {
+        Ok(n) => {
+            a.store(1, SeqCst);
+            if n == 1usize {
+                b[0] = b[0] +% 1u8;
+                let _ = send(&s.fd, &b);
+            }
+        },
+        Err(_) => (),
+    }
+}
+
+// The server: hands the first connection to a task of its own, then crashes `p` times in a
+// hundred, five ticks in.
+fn server(p: Int, a: &Atomic<Int>) with Net, Draw, Crash {
+    match listen(Addr::loopback(PORT), 4) {
+        Ok(l) => {
+            {
+                match accept(&l) {
+                    Ok(c) => spawn(move(c on_abort {
+                        close(c);
+                    }) || -> Unit { answer(c, a) }),
+                    Err(_) => (),
+                };
+                sleep(5);
+                crash_point(p);
+                sleep(100)
+            } on_abort {
+                close(l);
+            };
+            close(l);
+        },
+        Err(_) => (),
+    }
+}
+
+// Connects once the server listens, sends 1 five ticks later, and answers what came back: -1
+// at end of stream.
+fn client() -> Int with Net {
+    sleep(1);
+    match connect(Addr::loopback(PORT)) {
+        Ok(fd) => {
+            let s = Socket { fd: fd };
+            sleep(5);
+            let b = [1u8; 1];
+            match send(&s.fd, &b) {
+                Ok(_) => match recv(&s.fd, &mut b) {
+                    Ok(n) => if n == 1usize { b[0].wrap::<Int>() } else { -1 },
+                    Err(_) => -1,
+                },
+                Err(_) => -1,
+            }
+        },
+        Err(_) => -1,
+    }
+}
+
+// The client's answer times ten, plus 1 if the server's task read the request.
+fn main() -> Int with Alloc, Loopback, Panic {
+    let a = atomic(0);
+    net_world(0, Draws::Search(3), Network { fail: 0, short: 0, latency: 0, cut: 0 }, || {
+        spawn(|| -> Unit {
+            let _ = node(|| server(50, &a));
+        });
+        let r = client();
+        stop();
+        r
+    }) *% 10 +% a.load(SeqCst)
+}

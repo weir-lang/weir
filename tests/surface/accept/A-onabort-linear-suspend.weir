@@ -1,0 +1,22 @@
+// surface A-onabort-linear-suspend
+// A `linear` suspend in cleanup has no A edge; the pending abort survives the resumption
+effect Db { fn log(m: Str); }
+handler DbLog for Db { fn log(m: Str) { event(m) } }
+#[on_abort = rollback]
+struct Tx: linear {}
+fn begin() -> Tx with db: Db { db.log("begin"); Tx {} }
+fn commit(tx: Tx) with db: Db { db.log("commit"); discard tx }
+fn rollback(tx: Tx) with db: Db { db.log("rollback"); discard tx }
+fn parse(x: Int) -> Int with t: Throw { if x < 0 { t.throw("bad input") } else { x } }
+effect Flush { linear fn flush(); }
+handler Flusher for Flush { linear fn flush() cont k { event("flushed"); resume k(()) } }
+fn main() with Throw {
+    with db = DbLog {
+        with fl = Flusher {
+            let tx = begin();
+            let n = parse(0 - 1) on_abort { fl.flush(); rollback(tx) };
+            commit(tx)
+        }
+    }
+}
+//~ WARNING S-UnusedVar @17

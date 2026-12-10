@@ -1,0 +1,51 @@
+// `std::fs` under both of its executors over the root's one directory, `cwd()`: the same `with
+// Fs` code runs under `Blocking`, one system call per op, and under `Evented`, whose body parks
+// in the reactor while each op is in flight. In the simulated world (the library default) the
+// directory is the simulated tree's root, empty at the start; under a bare `weir run` it is the
+// host's working directory, so the program asks whether its file is listed, never how many names
+// the directory holds, and gives the same outcome wherever it runs. Each run removes what it made.
+use std::fs::{Fs, Blocking, Evented, Dir, cwd};
+
+// Writes `f.txt`, reads it back and lists the directory, then removes the file: its length and
+// whether the listing held `f.txt`, 1 or 0 (an error's errno, negated, in place of either).
+fn round_trip(dir: &Dir) -> Int with Fs, Alloc portable, Panic {
+    let p = b"f.txt";
+    let n = match dir.write_all(p, b"abc") {
+        Ok(_) => match dir.read_all(p) {
+            Ok(b) => b.len.wrap::<Int>(),
+            Err(e) => -e.errno().unwrap_or(0),
+        },
+        Err(e) => -e.errno().unwrap_or(0),
+    };
+    let listed = match dir.names() {
+        Ok(ns) => {
+            let found = 0;
+            for nm in &ns { if nm.as_bytes() == p { found = 1 } }
+            found
+        },
+        Err(e) => -e.errno().unwrap_or(0),
+    };
+    if dir.remove(p).is_err() { event("cannot remove f.txt") };
+    n * 10 + listed
+}
+
+// The root's directory under `Blocking`, `round_trip` under `Evented` and then `Blocking`, the
+// directory dropped (closed) under `Blocking`.
+fn main() -> Int with Alloc, Panic, Reactor, Sys {
+    let got = 0;
+    with Blocking {
+        match cwd() {
+            Ok(d) => {
+                with Evented(slots()) { got = round_trip(&d) };
+                got = got * 100 + round_trip(&d);
+                destroy d;
+                event("closed the directory")
+            },
+            Err(_) => event("no working directory"),
+        }
+    };
+    got
+}
+
+//> outcome: value 3131
+//> trace: closed the directory

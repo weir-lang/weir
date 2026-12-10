@@ -1,0 +1,85 @@
+// `std::hex` (decision 10515): RFC 4648 §10's base16 vectors in both cases, decoding of either
+// case into a `Buf` in the caller's region and in an arena and into a caller's buffer, each
+// error with its position, the lengths, and a round trip of every byte value.
+use std::buf::{Buf};
+use std::hex::{BufferTooShort, DecodeError, InvalidByte, Lower, OddLength, Upper, decode, decode_slice, decoded_len, encoded_len, value};
+use std::test::{assert, assert_eq};
+
+fn dec(t: &[u8]) -> Result<Buf<u8>, DecodeError> with Alloc {
+    let out: Buf<u8> = Buf::new();
+    decode(t, &mut out)?;
+    Ok(out)
+}
+
+fn fails(t: &[u8], e: DecodeError) with Panic, Alloc {
+    let out: Buf<u8> = Buf::new();
+    out.push(7);
+    let Err(got) = decode(t, &mut out) else { Panic.panic("an invalid text decoded") };
+    assert(got == e, "the error names the offending byte");
+    assert_eq(out.as_bytes(), b"\x07");
+}
+
+fn main() -> usize with Panic, Alloc {
+    let rfc: [Str; 7] = ["", "f", "fo", "foo", "foob", "fooba", "foobar"];
+    let upper: [Str; 7] = ["", "66", "666F", "666F6F", "666F6F62", "666F6F6261", "666F6F626172"];
+    for i in 0..7 {
+        let t: Buf<u8> = Buf::new();
+        Upper.encode(rfc[i].as_bytes(), &mut t);
+        assert_eq(t.as_bytes(), upper[i].as_bytes());
+        let d = dec(upper[i].as_bytes()).expect("upper case decodes");
+        assert_eq(d.as_bytes(), rfc[i].as_bytes());
+    }
+    let t: Buf<u8> = Buf::new();
+    Lower.encode(b"\x00\xab\xff", &mut t);
+    assert_eq(t.as_bytes(), b"00abff");
+    let d = dec(b"00AbfF").expect("mixed case decodes");
+    assert_eq(d.as_bytes(), b"\x00\xab\xff");
+    // Every byte value, both cases, there and back; into an arena too.
+    let all = [0u8; 256];
+    for i in 0..256 { all[i] = i.wrap::<u8>() };
+    let ar = arena();
+    let n = with ar {
+        let t: Buf<u8> = Buf::new();
+        Lower.encode(&all, &mut t);
+        let back: Buf<u8> = Buf::new();
+        decode(t.as_bytes(), &mut back).expect("an encoding decodes");
+        assert_eq(back.as_bytes(), &all[..]);
+        t.len()
+    };
+    let up: Buf<u8> = Buf::new();
+    Upper.encode(&all, &mut up);
+    let back: Buf<u8> = Buf::new();
+    decode(up.as_bytes(), &mut back).expect("an encoding decodes");
+    assert_eq(back.as_bytes(), &all[..]);
+    // A caller's buffer.
+    let dst = [0u8; 8];
+    assert_eq(Lower.encode_slice(b"\x12\x34", &mut dst), Some(4));
+    assert_eq(&dst[..4], b"1234");
+    assert_eq(Lower.encode_slice(b"12345", &mut dst), None);
+    let raw = [0u8; 3];
+    assert(decode_slice(b"0aff10", &mut raw) == Ok(3), "three bytes decoded");
+    assert_eq(&raw[..], b"\x0a\xff\x10");
+    assert(decode_slice(b"0aff1011", &mut raw) == Err(BufferTooShort(4)), "a short buffer");
+    // Errors, with their positions; the first offending byte wins over the length.
+    fails(b"0g", InvalidByte(1));
+    fails(b"g0", InvalidByte(0));
+    fails(b"abc", OddLength(3));
+    fails(b"abz", InvalidByte(2));
+    fails(b"a z", InvalidByte(1));
+    fails(b"0011223344x", InvalidByte(10));
+    // Lengths and digits.
+    assert_eq(encoded_len(3), Some(6));
+    assert_eq(encoded_len(usize::MAX), None);
+    assert_eq(decoded_len(6), Some(3));
+    assert_eq(decoded_len(5), None);
+    assert_eq(value(b'7'), Some(7));
+    assert_eq(value(b'c'), Some(12));
+    assert_eq(value(b'F'), Some(15));
+    assert_eq(value(b'g'), None);
+    assert_eq(Upper.digit(10), b'A');
+    assert_eq(Lower.digit(0x3e), b'e');
+    n
+}
+
+//> outcome: value 512
+//> trace:

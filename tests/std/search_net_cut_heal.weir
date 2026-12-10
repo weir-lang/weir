@@ -1,0 +1,120 @@
+// A cut heals one op a round (systems.md §21.18, decision 6610). With `Network { fail: 1, cut:
+// CUT, … }` a failure that falls on an op between two nodes' processes isolates the op's process
+// for `CUT` ticks, its ops toward the other node stalling, and when the cut heals each of them
+// fails `ECONNRESET`. The round that healed it once failed them all, readying a completion each,
+// and handed out only the first (`slot_take` takes the head of the ready queue): the next round
+// parked the others as tasks and cancelled one whose process had ended, a halt `cancel of a
+// completed op's continuation` (R-Device clause 7). Node 1 accepts two connections and reads
+// each until it fails or ends; node 2 opens both, sends a byte on each and waits for an answer
+// that never comes; in `ended` it ends its process two ticks in, while its ops are stalled.
+// Under `Scope(1, FAULT)` the one failure falls on each op in turn: on the paths where it cuts
+// node 2 off, its two tasks' ops fail at the heal, one a round. In `stopped` node 2 lives 50
+// ticks and a task whose send fails stops the world, which cancels every parked task next round.
+// In `alive` node 2 lives 50 ticks and nothing stops early: each stalled op's task sees its
+// failure, and no send moves no byte (natively, a completion an executor parked again once read
+// as `Ok(0)`). The body returns at once, and a task of its stops the world later. Every path
+// ends with the world stopped.
+use std::net::{Addr, Net, Socket, listen, accept, connect, recv, send, close};
+use std::sim::{net_world, node, Network, Draws, FAULT};
+use std::test::{assert_eq};
+
+const PORT: u16 = 7460;
+const CUT: Int = 10;
+
+// Reads from `c` until it fails or ends.
+fn drain(c: Fd) with Net {
+    let s = Socket { fd: c };
+    let b = [0u8; 4];
+    let reading = true;
+    while reading {
+        match recv(&s.fd, &mut b) {
+            Ok(n) => if n == 0 { reading = false },
+            Err(_) => reading = false,
+        }
+    }
+}
+
+// Node 1: reads from the first two connections, each in a task of its own.
+fn server() with Net {
+    let Ok(l) = listen(Addr::loopback(PORT), 4) else { return };
+    {
+        let i = 0;
+        while i < 2 {
+            if let Ok(c) = accept(&l) {
+                spawn(move(c on_abort {
+                    close(c);
+                }) || -> Unit { drain(c) })
+            };
+            i += 1
+        };
+        sleep(100)
+    } on_abort {
+        close(l);
+    };
+    close(l);
+}
+
+// Sends one byte to node 1, then waits for an answer that never comes; counts in `none` a send
+// that moved no byte, and stops the world on a failed send when `stopping`.
+fn talk(stopping: Bool, none: &Atomic<Int>) with Net {
+    let Ok(fd) = connect(Addr::loopback(PORT)) else { return };
+    let s = Socket { fd: fd };
+    let b = [1u8; 1];
+    match send(&s.fd, &b) {
+        Ok(n) => {
+            if n == 0 {
+                let _ = none.fetch_add(1, SeqCst);
+            };
+            let _ = recv(&s.fd, &mut b);
+        },
+        Err(_) => if stopping { stop() },
+    }
+}
+
+// Node 2's two tasks talk to node 1; node 2 ends its process after `life` ticks.
+fn cluster(life: Int, stopping: Bool) -> Int with Alloc, Loopback, Panic {
+    let none = atomic(0);
+    let r = net_world(
+        0,
+        Draws::Scope(1, FAULT),
+        Network { fail: 1, short: 0, latency: 0, cut: CUT },
+        || {
+            spawn(|| -> Unit {
+                let _ = node(|| server());
+            });
+            spawn(|| -> Unit {
+                let _ = node(|| {
+                    spawn(|| -> Unit { talk(stopping, &none) });
+                    spawn(|| -> Unit { talk(stopping, &none) });
+                    sleep(life)
+                });
+            });
+            spawn(|| -> Unit {
+                sleep(200);
+                stop()
+            });
+            1
+        },
+    );
+    assert_eq(none.load(SeqCst), 0);
+    r
+}
+
+fn ended() -> Int with Alloc, Loopback, Panic {
+    cluster(2, false)
+}
+
+fn stopped() -> Int with Alloc, Loopback, Panic {
+    cluster(50, true) +% 1
+}
+
+fn alive() -> Int with Alloc, Loopback, Panic {
+    cluster(50, false) +% 2
+}
+
+fn main() -> Int with Alloc, Loopback, Panic {
+    (ended() *% 10 +% stopped()) *% 10 +% alive()
+}
+
+//> outcome: value 123
+//> trace:

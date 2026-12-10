@@ -1,0 +1,35 @@
+// `sum` and `product` halt with "integer overflow" as `+` and `*` do, and `wrapping_sum` and
+// `wrapping_product` are their `+%` and `*%` forms (decision 12640). Each trap but the last is
+// caught by `expect_panic`; the last, two `u32`s past `u32::MAX`, halts the run where `+=` over
+// the same items would.
+use std::test::{assert_eq, expect_panic};
+
+fn main() -> u32 with Panic, Free {
+    // An empty iterator: the sum of no items is 0 and their product 1, by either form.
+    let none: [u32; 0] = [];
+    assert_eq(none.iter().copied().sum(), 0u32);
+    assert_eq(none.iter().copied().wrapping_sum(), 0u32);
+    assert_eq(none.iter().copied().product(), 1u32);
+    assert_eq(none.iter().copied().wrapping_product(), 1u32);
+    // One item at its type's maximum overflows nothing.
+    assert_eq((255u8..=255u8).iter().sum(), u8::MAX);
+    assert_eq([i64::MAX].iter().copied().product(), i64::MAX);
+    // A signed total below the type's minimum traps; wrapped, it comes round to the top.
+    event(expect_panic(|| [-100i8, -29i8].iter().copied().sum()));
+    assert_eq([-100i8, -29i8].iter().copied().wrapping_sum(), 127i8);
+    assert_eq([-100i8, -28i8].iter().copied().sum(), i8::MIN);
+    // A zero ends a product only from where it stands: before the overflowing pair nothing
+    // overflows, after it `300 * 300` has already trapped.
+    assert_eq([0u16, 300, 300].iter().copied().product(), 0u16);
+    event(expect_panic(|| [300u16, 300, 0].iter().copied().product()));
+    assert_eq([300u16, 300, 0].iter().copied().wrapping_product(), 0u16);
+    assert_eq([256u16, 256].iter().copied().wrapping_product(), 0u16);
+    // A checksum wraps: the two `u32`s of the trap below, `+%`-added.
+    let a: [u32; 2] = [4000000000, 300000000];
+    assert_eq(a.iter().copied().wrapping_sum(), 5032704u32);
+    event("total");
+    a.iter().copied().sum()
+}
+
+//> outcome: halt "integer overflow" at 31:5
+//> trace: integer overflow, integer overflow, total, fatal:integer overflow

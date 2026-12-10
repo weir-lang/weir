@@ -1,0 +1,1772 @@
+//! Files as an effect: code reaches the file system only through an `Fs` capability in its row,
+//! and only beneath the directories it is handed: every path is resolved beneath a [`Dir`], and
+//! an absolute one or a `..` that would leave it fails `LeavesDirectory`. The root hands a program
+//! its first directory, [`cwd`] (or [`preopen`]), and the program hands it on. Paths are bytes
+//! (`&[u8]`). Each method answers an [`std::error::ErrorKind`] on failure, so `?` returns it from a
+//! function returning `Result` or throws it through a `Throw<ErrorKind>`. Under
+//! [`std::memfs::MemFs`], the simulated tree, the same code runs with no host file touched:
+//!
+//! ```weir
+//! use std::error::{ErrorKind};
+//! use std::fs::{Dir, Fs};
+//! use std::memfs::{MemFs, root};
+//!
+//! fn save(dir: &Dir, data: &[u8]) -> Result<Unit, ErrorKind> with Fs {
+//!     let file = dir.create(b"out.txt")?;
+//!     file.write_all(data)?;
+//!     file.close()
+//! }
+//!
+//! fn main() with Alloc, Loopback {
+//!     with MemFs(slots()) {
+//!         if let Ok(dir) = root() {
+//!             if save(&dir, b"hello\n").is_ok() { event("saved") };
+//!             if let Ok(b) = dir.read_all(b"out.txt") {
+//!                 if b.len == 6 { event("read back 6 bytes") };
+//!             };
+//!         };
+//!     };
+//! }
+//!
+//! //> outcome: value ()
+//! //> trace: saved, read back 6 bytes
+//! ```
+//!
+//! Four handles, by what their close has to say:
+//! - [`Dir`], a directory: opens files and directories beneath it ([`Dir::open`],
+//!   [`Dir::create`], [`Dir::open_dir`], …), makes, removes, renames and lists names
+//!   ([`Dir::names`], or [`Dir::read_dir`] with each entry's [`FileType`]), makes and reads
+//!   symbolic links ([`Dir::symlink`], [`Dir::read_link`]), answers a path's [`Metadata`]
+//!   ([`Dir::metadata`], [`Dir::symlink_metadata`], [`Dir::try_exists`]), syncs its names, and
+//!   reads or writes a whole file at once ([`Dir::read_all`], [`Dir::write_all`]).
+//! - [`Reader`], a file opened only to read: [`Reader::read_at`], [`Reader::size`],
+//!   [`Reader::read_to_end`], [`Reader::metadata`].
+//! - [`Writer`], a file opened to write (and read): [`Writer::write_all`] at its cursor,
+//!   [`Writer::write_at`]/[`Writer::write_all_at`] at an offset, [`Writer::read_at`],
+//!   [`Writer::size`], [`Writer::metadata`], [`Writer::sync`], and [`Writer::close`].
+//! - [`BufferedWriter`], a `Writer` that holds small writes and writes them [`WRITE_BUFFER`]
+//!   bytes at a time ([`Writer::buffered`]): [`BufferedWriter::write_all`],
+//!   [`BufferedWriter::flush`], [`BufferedWriter::sync`], and [`BufferedWriter::close`].
+//!
+//! A `Dir` and a `Reader` close themselves when dropped: their close has nothing to report. A
+//! `Writer` and a `BufferedWriter` are `linear`: `close` consumes one on the normal path and
+//! answers whether what was written reached the device, so that error cannot be dropped by a
+//! scope's end (one still live there is `R-Linear`). On an abort (a `?`, a throw, a cancel) it is
+//! abandoned automatically (its type's `#[on_abort]`): closed, its answer dropped, and a
+//! `BufferedWriter`'s held bytes never written.
+//!
+//! Opening says what the handle may do, never with flags, so no combination the device rejects
+//! can be written [from Rust's `File::open`, `File::create`, `File::create_new`; against its
+//! `OpenOptions`, whose invalid combinations fail at run time]:
+//!
+//! | method of `Dir` | handle | the file |
+//! |---|---|---|
+//! | `open(path)` | `Reader` | must exist |
+//! | `open_rw(path)` | `Writer` | must exist; its bytes stay |
+//! | `truncate(path)` | `Writer` | must exist; emptied |
+//! | `open_or_create(path)` | `Writer` | created if missing; its bytes stay |
+//! | `create(path)` | `Writer` | created if missing; emptied |
+//! | `create_new(path)` | `Writer` | must not exist (`AlreadyExists`) |
+//! | `open_dir(path)` | `Dir` | a directory |
+//!
+//! Install [`Blocking`] (one system call per op) or [`Evented`] (ops on the root's reactor);
+//! [`std::net::Net`]'s executors serve `Fs` too, and a test uses [`std::memfs::MemFs`]. A bare
+//! `with Fs` is `Fs portable migrates cross`, the bound under which a function runs under each.
+//! The ops of [`Fs`], which a handler implements, take the raw descriptor (`Fd`) and answer the
+//! kernel's errno (`Err(Int)`), each named as the method that makes it the kind with `_errno`
+//! added (`read_at_errno` for [`Reader::read_at`]).
+use buf::{Buf};
+use bytes::{rfind_byte};
+use calendar::{Timestamp};
+use cmp::{Eq, Hasher, DeriveEq};
+use debug::{Debug, DeriveDebug};
+use error::{ErrorKind, InputOutputError, WriteZero, kinded, kinded_count};
+use result::{};
+use scan::{find};
+use string::{Display, fit, render};
+
+// `open_errno`'s flags, the device's: a file is opened with `READ`, `WRITE` or both; `CREATE` and
+// `TRUNC` need `WRITE`, `EXCL` needs `CREATE`; `DIR` opens a directory, with nothing else but
+// `READ`. Any other combination is `InvalidInput`. Only the methods of `Dir` combine them.
+const READ: Int = 1;
+const WRITE: Int = 2;
+const CREATE: Int = 4;
+const TRUNC: Int = 8;
+const EXCL: Int = 16;
+const DIR: Int = 32;
+
+/// The file operations a handler implements, each over a raw descriptor and answering the
+/// kernel's errno on failure (the methods of [`Dir`], [`Reader`] and [`Writer`] answer an
+/// [`ErrorKind`]); an executor may park the task while the op runs. Every path is resolved
+/// beneath its `dir`. `open_errno`'s `flags` combine read 1, write 2, create 4, truncate 8,
+/// exclusive 16 and directory 32, as the methods of `Dir` that open do.
+pub effect Fs default portable migrates cross {
+    /// [`Dir::open`] and the other methods that open.
+    once fn open_errno(dir: &Fd, path: &[u8], flags: Int) -> Result<Fd, Int>;
+    /// [`Reader::read_at`], [`Writer::read_at`].
+    once fn read_at_errno(f: &Fd, b: &mut [u8], off: usize) -> Result<usize, Int>;
+    /// [`Writer::write_at`].
+    once fn write_at_errno(f: &Fd, b: &[u8], off: usize) -> Result<usize, Int>;
+    /// [`Writer::sync`], [`Dir::sync`].
+    once fn sync_errno(f: &Fd) -> Result<Unit, Int>;
+    /// [`Reader::size`], [`Writer::size`].
+    once fn size_errno(f: &Fd) -> Result<usize, Int>;
+    /// [`Dir::mkdir`].
+    once fn mkdir_errno(dir: &Fd, path: &[u8]) -> Result<Unit, Int>;
+    /// [`Dir::remove`].
+    once fn remove_errno(dir: &Fd, path: &[u8]) -> Result<Unit, Int>;
+    /// [`Dir::rename`].
+    once fn rename_errno(dir: &Fd, from: &[u8], to: &[u8]) -> Result<Unit, Int>;
+    /// The entries in `dir` but `.` and `..`, sorted bytewise by name, from the `at`th, into `b`:
+    /// as many whole entries as fit, each its kind byte (`st_mode >> 12`: 8 a file, 4 a directory,
+    /// 10 a link), its name and a NUL byte; the count, 0 past the last ([`Dir::names`],
+    /// [`Dir::read_dir`]).
+    once fn list_errno(dir: &Fd, b: &mut [u8], at: usize) -> Result<usize, Int>;
+    /// [`Dir::metadata`]: the metadata record of `path` (128 bytes, a projection of Linux's
+    /// `struct statx`), its last link followed, written into `b`; its length, `ERANGE` when `b`
+    /// is shorter.
+    once fn metadata_errno(dir: &Fd, path: &[u8], b: &mut [u8]) -> Result<usize, Int>;
+    /// [`Dir::symlink_metadata`]: the record of `path` itself, a link not followed.
+    once fn symlink_metadata_errno(dir: &Fd, path: &[u8], b: &mut [u8]) -> Result<usize, Int>;
+    /// [`Reader::metadata`], [`Writer::metadata`], [`Dir::dir_metadata`]: the record of an open
+    /// descriptor.
+    once fn fd_metadata_errno(f: &Fd, b: &mut [u8]) -> Result<usize, Int>;
+    /// [`Dir::read_link`]: the target of the link `path` written into `b`, its length; `ERANGE`
+    /// when it does not fit with a byte to spare, `EINVAL` when `path` is no link.
+    once fn read_link_errno(dir: &Fd, path: &[u8], b: &mut [u8]) -> Result<usize, Int>;
+    /// [`Dir::symlink`]: makes `link` a symbolic link to `original`.
+    once fn symlink_errno(dir: &Fd, original: &[u8], link: &[u8]) -> Result<Unit, Int>;
+    /// [`Writer::close`], and the drop of a [`Dir`] or [`Reader`]: first brings what was written
+    /// to the device. A `linear` op, never cancelled, so a descriptor is not leaked by a cancel.
+    linear fn close_errno(fd: Fd) -> Result<Unit, Int>;
+}
+
+// The metadata record the `_metadata_errno` ops write, one `const` per field of
+// `syntax::StatField` (tests/std.rs `record_layouts_match_the_device`): little-endian, each at
+// its natural alignment, `STAT_LEN` bytes. A time is an `i64` of seconds then a `u32` of
+// nanoseconds.
+const STAT_MASK: usize = 0;
+const STAT_MODE: usize = 4;
+const STAT_NLINK: usize = 8;
+const STAT_UID: usize = 12;
+const STAT_GID: usize = 16;
+const STAT_BLKSIZE: usize = 20;
+const STAT_INO: usize = 24;
+const STAT_SIZE: usize = 32;
+const STAT_BLOCKS: usize = 40;
+const STAT_DEV: usize = 48;
+const STAT_RDEV: usize = 56;
+const STAT_ATIME_SEC: usize = 64;
+const STAT_ATIME_NSEC: usize = 72;
+const STAT_MTIME_SEC: usize = 80;
+const STAT_MTIME_NSEC: usize = 88;
+const STAT_CTIME_SEC: usize = 96;
+const STAT_CTIME_NSEC: usize = 104;
+const STAT_BTIME_SEC: usize = 112;
+const STAT_BTIME_NSEC: usize = 120;
+const STAT_LEN: usize = 128;
+
+// statx's `STATX_*` bits for the four times, in the record's `mask`: a time whose bit is clear
+// is not known.
+const MASK_ATIME: u32 = 0x20;
+const MASK_MTIME: u32 = 0x40;
+const MASK_CTIME: u32 = 0x80;
+const MASK_BTIME: u32 = 0x800;
+
+// The permission bits of `st_mode`, and its write bits.
+const MODE_PERMISSIONS: u32 = 0o7777;
+const MODE_WRITE: u32 = 0o222;
+
+/// What a file is: the type bits of its mode, which a [`Metadata`] and a [`DirEntry`] carry
+/// alike [from Rust's `fs::FileType` with the Unix `FileTypeExt`]. One variant per type Linux
+/// has, so a `match` names each; [`FileType::is_dir`] and its siblings answer one of them.
+pub enum FileType: copy forget {
+    /// A regular file.
+    File,
+    /// A directory.
+    Directory,
+    /// A symbolic link.
+    Symlink,
+    /// A named pipe.
+    Fifo,
+    /// A character device.
+    CharDevice,
+    /// A block device.
+    BlockDevice,
+    /// A socket.
+    Socket,
+}
+
+impl Eq for FileType = DeriveEq;
+
+impl Debug for FileType = DeriveDebug;
+
+impl FileType {
+    // The type `st_mode >> 12` names (`S_IFMT`'s values): `None` for bits no Linux file has.
+    fn of(bits: u32) -> Option<FileType> {
+        match bits {
+            8 => Some(File),
+            4 => Some(Directory),
+            10 => Some(Symlink),
+            1 => Some(Fifo),
+            2 => Some(CharDevice),
+            6 => Some(BlockDevice),
+            12 => Some(Socket),
+            _ => None,
+        }
+    }
+
+    /// Whether it is a directory.
+    pub fn is_dir(self) -> Bool {
+        self == Directory
+    }
+
+    /// Whether it is a regular file.
+    pub fn is_file(self) -> Bool {
+        self == File
+    }
+
+    /// Whether it is a symbolic link: only what does not follow links answers one
+    /// ([`Dir::symlink_metadata`], [`Dir::read_dir`]).
+    pub fn is_symlink(self) -> Bool {
+        self == Symlink
+    }
+
+    /// Whether it is a block device.
+    pub fn is_block_device(self) -> Bool {
+        self == BlockDevice
+    }
+
+    /// Whether it is a character device.
+    pub fn is_char_device(self) -> Bool {
+        self == CharDevice
+    }
+
+    /// Whether it is a named pipe.
+    pub fn is_fifo(self) -> Bool {
+        self == Fifo
+    }
+
+    /// Whether it is a socket.
+    pub fn is_socket(self) -> Bool {
+        self == Socket
+    }
+}
+
+/// A file's permission bits [from Rust's `fs::Permissions` with the Unix `PermissionsExt`].
+pub struct Permissions: copy forget {
+    bits: u32,
+}
+
+impl Eq for Permissions = DeriveEq;
+
+impl Debug for Permissions = DeriveDebug;
+
+impl Permissions {
+    /// Whether no one may write it: no write bit is set, as Rust's Unix `readonly` answers
+    /// (whether this process may write depends on its user too, which this does not read).
+    pub fn readonly(self) -> Bool {
+        self.bits & MODE_WRITE == 0
+    }
+
+    /// The permission bits alone, `0o644` for a file anyone reads and its owner writes. Rust's
+    /// `PermissionsExt::mode` answers the whole `st_mode`, its type bits included, so its own
+    /// docs mask it (`mode & 0o777`); [`Metadata::mode`] is the whole of it here.
+    pub fn mode(self) -> u32 {
+        self.bits
+    }
+}
+
+/// What the file system knows of a file (Rust's `fs::Metadata` with the Unix `MetadataExt`),
+/// decoded once from the device's record where it is read, so no caller touches the bytes:
+/// [`Dir::metadata`] and [`Dir::symlink_metadata`] of a path, [`Reader::metadata`],
+/// [`Writer::metadata`] and [`Dir::dir_metadata`] of an open file. A time the file system does
+/// not keep (a creation time, often) is `Unsupported` where it is asked for.
+pub struct Metadata: copy forget {
+    kind: FileType,
+    mode: u32,
+    nlink: u32,
+    uid: u32,
+    gid: u32,
+    blksize: u32,
+    ino: u64,
+    size: u64,
+    blocks: u64,
+    dev: u64,
+    rdev: u64,
+    atime: Option<Stamp>,
+    mtime: Option<Stamp>,
+    ctime: Option<Stamp>,
+    btime: Option<Stamp>,
+}
+
+// A time of the record, its nanoseconds checked below a second where it was decoded. Not a
+// `Timestamp`, so a program that names `Fs` and no time loads no `std::calendar`: a type of
+// this file is loaded with it, a method only when named (src/surface/lazy.rs), and a field
+// named as a method that reaches `calendar` would reach it too.
+struct Stamp: copy forget {
+    secs: Int,
+    nanos: u32,
+}
+
+impl Debug for Stamp = DeriveDebug;
+
+impl Debug for Metadata = DeriveDebug;
+
+impl Metadata {
+    /// What the file is.
+    pub fn file_type(self) -> FileType {
+        self.kind
+    }
+
+    /// Whether it is a directory.
+    pub fn is_dir(self) -> Bool {
+        self.kind == Directory
+    }
+
+    /// Whether it is a regular file.
+    pub fn is_file(self) -> Bool {
+        self.kind == File
+    }
+
+    /// Whether it is a symbolic link (only [`Dir::symlink_metadata`] answers one).
+    pub fn is_symlink(self) -> Bool {
+        self.kind == Symlink
+    }
+
+    /// Its length in bytes: a file's contents, a link's target, 0 or the file system's own
+    /// count for a directory.
+    pub fn len(self) -> u64 {
+        self.size
+    }
+
+    /// Its permission bits.
+    pub fn permissions(self) -> Permissions {
+        Permissions { bits: self.mode & MODE_PERMISSIONS }
+    }
+
+    /// When its contents last changed; `Unsupported` when the file system does not say.
+    pub fn modified(self) -> Result<Timestamp, ErrorKind> {
+        timestamp(self.mtime)
+    }
+
+    /// When it was last read (as the mount keeps access times: often only when it changes);
+    /// `Unsupported` when the file system does not say.
+    pub fn accessed(self) -> Result<Timestamp, ErrorKind> {
+        timestamp(self.atime)
+    }
+
+    /// When its metadata last changed (Unix's `ctime`: a write, a rename, a new link count);
+    /// `Unsupported` when the file system does not say.
+    pub fn changed(self) -> Result<Timestamp, ErrorKind> {
+        timestamp(self.ctime)
+    }
+
+    /// When it was made; `Unsupported` when the file system does not keep it, as Rust answers
+    /// "creation time is not available".
+    pub fn created(self) -> Result<Timestamp, ErrorKind> {
+        timestamp(self.btime)
+    }
+
+    /// The device it is on, as `makedev(major, minor)` encodes it.
+    pub fn dev(self) -> u64 {
+        self.dev
+    }
+
+    /// Its inode number, unique on its device.
+    pub fn ino(self) -> u64 {
+        self.ino
+    }
+
+    /// Its whole `st_mode`: the type bits and the permission bits.
+    pub fn mode(self) -> u32 {
+        self.mode
+    }
+
+    /// How many names it has (a directory's count includes its `.` and each subdirectory's
+    /// `..`): 0 for a file still open whose every name was removed.
+    pub fn nlink(self) -> u64 {
+        u64::from(self.nlink)
+    }
+
+    /// Its owner's user id.
+    pub fn uid(self) -> u32 {
+        self.uid
+    }
+
+    /// Its group id.
+    pub fn gid(self) -> u32 {
+        self.gid
+    }
+
+    /// The device it is, for a device file, as `makedev(major, minor)` encodes it.
+    pub fn rdev(self) -> u64 {
+        self.rdev
+    }
+
+    /// The block size the file system prefers for its I/O.
+    pub fn blksize(self) -> u64 {
+        u64::from(self.blksize)
+    }
+
+    /// The 512-byte blocks it takes on the device.
+    pub fn blocks(self) -> u64 {
+        self.blocks
+    }
+}
+
+// The `Timestamp` of a time the record held, `Unsupported` for one it did not; a second count
+// in the last partial day of `i64` seconds, which no `Timestamp` holds, is the device's fault.
+fn timestamp(t: Option<Stamp>) -> Result<Timestamp, ErrorKind> {
+    let Some(t) = t else { return Err(Unsupported) };
+    match Timestamp::new(t.secs, t.nanos) {
+        Some(t) => Ok(t),
+        None => Err(InputOutputError),
+    }
+}
+
+// The `Metadata` an op wrote into `b`, decoded: a record shorter than this one, a type no Linux
+// file has or a nanosecond count past a second is the device's fault.
+fn decode(r: Result<usize, ErrorKind>, b: &[u8; STAT_LEN]) -> Result<Metadata, ErrorKind> {
+    if r? < STAT_LEN { return Err(InputOutputError) };
+    let mask = load_le::<u32>(b, STAT_MASK);
+    let mode = load_le::<u32>(b, STAT_MODE);
+    let Some(kind) = FileType::of(mode >> 12) else { return Err(InputOutputError) };
+    Ok(Metadata {
+        kind,
+        mode,
+        nlink: load_le::<u32>(b, STAT_NLINK),
+        uid: load_le::<u32>(b, STAT_UID),
+        gid: load_le::<u32>(b, STAT_GID),
+        blksize: load_le::<u32>(b, STAT_BLKSIZE),
+        ino: load_le::<u64>(b, STAT_INO),
+        size: load_le::<u64>(b, STAT_SIZE),
+        blocks: load_le::<u64>(b, STAT_BLOCKS),
+        dev: load_le::<u64>(b, STAT_DEV),
+        rdev: load_le::<u64>(b, STAT_RDEV),
+        atime: stamp_at(b, mask & MASK_ATIME, STAT_ATIME_SEC, STAT_ATIME_NSEC)?,
+        mtime: stamp_at(b, mask & MASK_MTIME, STAT_MTIME_SEC, STAT_MTIME_NSEC)?,
+        ctime: stamp_at(b, mask & MASK_CTIME, STAT_CTIME_SEC, STAT_CTIME_NSEC)?,
+        btime: stamp_at(b, mask & MASK_BTIME, STAT_BTIME_SEC, STAT_BTIME_NSEC)?,
+    })
+}
+
+// [`kinded`] of an op that resolves a path beneath a directory (research/io-errors.md §7): its
+// `EXDEV` is the path leaving the directory, `openat2(RESOLVE_BENEATH)`'s, never a second device,
+// which only a rename's two names can be on.
+fn beneath<T: linear>(r: Result<T, Int>) -> Result<T, ErrorKind> {
+    match r {
+        Ok(x) => Ok(x),
+        Err(18) => Err(LeavesDirectory),
+        Err(e) => Err(ErrorKind::from_errno(e)),
+    }
+}
+
+// The time at `secs` and `nanos` when `held` (its mask bit) is set, else `None`.
+fn stamp_at(
+    b: &[u8; STAT_LEN],
+    held: u32,
+    secs: usize,
+    nanos: usize,
+) -> Result<Option<Stamp>, ErrorKind> requires secs + 8 <= STAT_LEN, nanos + 4 <= STAT_LEN {
+    if held == 0 { return Ok(None) };
+    let nanos = load_le::<u32>(b, nanos);
+    if 1000000000 <= nanos { return Err(InputOutputError) };
+    Ok(Some(Stamp { secs: load_le::<u64>(b, secs).wrap::<Int>(), nanos }))
+}
+
+/// An entry of a directory, as [`Dir::read_dir`] lists it: its name and what it is, which the
+/// listing carries, so no entry is opened to learn it [from Rust's `fs::DirEntry`]. A link is
+/// [`FileType::Symlink`], not what it points to, as Rust's `DirEntry::file_type` answers.
+pub struct DirEntry {
+    name: Buf<u8>,
+    kind: FileType,
+}
+
+impl<r> DirEntry in r {
+    /// Its name, beneath the directory listed.
+    pub fn file_name(&self) -> &[u8] {
+        self.name.as_bytes()
+    }
+
+    /// What it is, a link not followed.
+    pub fn file_type(&self) -> FileType {
+        self.kind
+    }
+
+    /// Its name, owned.
+    pub fn into_file_name(self) -> Buf<u8> in r {
+        let DirEntry { name, kind: _kind } = self;
+        name
+    }
+}
+
+// The first buffer `Dir::read_link` reads a target into; a longer one is read again into
+// `PATH_MAX`, Linux's bound on what `symlink(2)` makes.
+const LINK_SHORT: usize = 256;
+
+// The listing entry at `i` of `b`, as `list_errno` writes each: its kind byte, then its name
+// from `s` to the NUL at `j`. `None` past the chunk or for a kind no Linux file has.
+fn entry_at(b: &[u8], i: usize) -> Option<(FileType, usize, usize)> {
+    if b.len() <= i { return None };
+    let kind = FileType::of(u32::from(b[i]))?;
+    let s = i +% 1;
+    let j = find(b, s, 0);
+    if b.len() <= j || j < s { None } else { Some((kind, s, j)) }
+}
+
+// The first `n` bytes of `b` as a new `Buf` in region `r`; a count past `b` is the device's
+// fault.
+fn copied_in<r>(b: &[u8], n: usize) -> Result<Buf<u8> in r, ErrorKind> with Alloc in r {
+    if b.len() < n { return Err(InputOutputError) };
+    let out: Buf<u8> in r = Buf::with_capacity(n);
+    out.extend_from_bytes(&b[..n]);
+    Ok(out)
+}
+
+// The first buffer a listing is taken into, on the stack.
+const LIST_FIRST: usize = 4096;
+
+// The longest entry `list_errno` writes: its kind byte, a name of `NAME_MAX` (255) bytes, a NUL.
+const ENTRY_MAX: usize = 257;
+
+// Whether the `n` entries `list_errno` wrote at the start of `b` are the whole directory: they
+// left room for one more of the longest, so the op stopped because none was left. An entry that
+// is not whole is the device's fault.
+fn whole(b: &[u8], n: usize) -> Result<Bool, ErrorKind> {
+    let i = 0usize;
+    for _k in 0..n {
+        let Some((_, _, j)) = entry_at(b, i) else { return Err(InputOutputError) };
+        i = j +% 1
+    };
+    Ok(ENTRY_MAX <= b.len() -% i)
+}
+
+// Lists directory `fd` again from its first entry into `more`, doubled from twice `LIST_FIRST`
+// until one call holds the whole listing: the entries' count, `more` holding them. One call, so
+// the listing is a snapshot: `list_errno`'s cursor is an index into the listing as it is at each
+// call, and resuming at it skips a name when an earlier one is removed between two calls.
+fn relist<r>(fd: &Fd, more: &mut Buf<u8> in r) -> Result<usize, ErrorKind> with
+    Fs,
+    Alloc in r portable,
+{
+    let zeros = [0u8; LIST_FIRST];
+    loop {
+        // Twice the last buffer, from twice `LIST_FIRST`, `LIST_FIRST` bytes a copy.
+        let size = if more.len() == 0 { LIST_FIRST } else { more.len() };
+        while more.len() < size *% 2 { more.extend_from_bytes(&zeros) };
+        let n = kinded(list_errno(fd, more.as_bytes_mut(), 0))?;
+        if whole(more.as_bytes(), n)? { return Ok(n) }
+    }
+}
+
+// The names of the `n` entries at the start of `b`, each its own `Buf` in region `r`.
+fn names_in<r>(b: &[u8], n: usize) -> Result<Buf<Buf<u8> in r> in r, ErrorKind> with
+    Alloc in r portable,
+{
+    let out: Buf<Buf<u8> in r> in r = Buf::with_capacity(n);
+    let i = 0usize;
+    for _k in 0..n {
+        let Some((_, s, j)) = entry_at(b, i) else { return Err(InputOutputError) };
+        if b.len() < j || j < s { return Err(InputOutputError) };
+        out.push(copied_in(&b[s..j], j -% s)?);
+        i = j +% 1
+    };
+    Ok(out)
+}
+
+// The `n` entries at the start of `b`, each its name in region `r` and its kind.
+fn entries_in<r>(b: &[u8], n: usize) -> Result<Buf<DirEntry in r> in r, ErrorKind> with
+    Alloc in r portable,
+{
+    let out: Buf<DirEntry in r> in r = Buf::with_capacity(n);
+    let i = 0usize;
+    for _k in 0..n {
+        let Some((kind, s, j)) = entry_at(b, i) else { return Err(InputOutputError) };
+        if b.len() < j || j < s { return Err(InputOutputError) };
+        out.push(DirEntry { name: copied_in(&b[s..j], j -% s)?, kind });
+        i = j +% 1
+    };
+    Ok(out)
+}
+
+/// A directory, opened: every path a method takes is resolved beneath it. Made by [`cwd`],
+/// [`preopen`], [`Dir::open_dir`] (and `std::memfs::root`); closed when dropped, which needs
+/// the `Fs` it was opened under in scope.
+pub struct Dir {
+    fd: Fd,
+} drop with Fs portable {
+    let _ = close_errno(self.fd);
+}
+
+/// A file opened only to read, with no cursor: each read names its offset. Made by
+/// [`Dir::open`]; closed when dropped (a close after reads has nothing to report).
+pub struct Reader {
+    fd: Fd,
+} drop with Fs portable {
+    let _ = close_errno(self.fd);
+}
+
+/// A file opened to write, and read. [`Writer::write_all`] writes at its cursor, which starts at
+/// 0 and moves past each write it makes; the positional methods leave it where it is. `linear`:
+/// [`Writer::close`] consumes it and answers whether what was written reached the device. An
+/// abort past a live `Writer` closes it, its answer dropped (`abandon`).
+///
+/// A `Writer` and a [`Reader`] over one file: the writes go at the cursor, one after the other,
+/// and the `Reader` reads at the offset it names; the body answers the count it read there:
+///
+/// ```weir
+/// use std::error::{ErrorKind};
+/// use std::fs::{Dir, Fs};
+/// use std::memfs::{MemFs, root};
+///
+/// fn second_line(dir: &Dir) -> Result<usize, ErrorKind> with Fs {
+///     let w = dir.create(b"log")?;
+///     w.write_all(b"one\n")?;
+///     w.write_all(b"two\n")?;
+///     w.close()?;
+///     let r = dir.open(b"log")?;
+///     let b = [0u8; 8];
+///     let n = r.read_at(&mut b, 4)?;
+///     if b[0] == b't' { event("read two") };
+///     Ok(n)
+/// }
+///
+/// fn main() -> usize with Alloc, Loopback {
+///     let n = 0;
+///     with MemFs(slots()) { if let Ok(dir) = root() { n = second_line(&dir).unwrap_or(0) } };
+///     n
+/// }
+///
+/// //> outcome: value 4
+/// //> trace: read two
+/// ```
+#[on_abort = abandon]
+pub struct Writer: linear {
+    fd: Fd,
+    at: usize,
+}
+
+// `Writer`'s canonical abort consumer: closes it, the answer dropped, since the abort already
+// carries an error.
+fn abandon(w: Writer) with Fs {
+    let Writer { fd, at: _at } = w;
+    let _ = close_errno(fd);
+}
+
+/// The process's working directory: the root's first directory, from which a program reaches
+/// every file it may. Needs the root's `Sys`, so `main` calls it, or a function `main` hands
+/// `Sys` to.
+///
+/// A program that writes where it runs, through the root's file system (`Blocking`), answering
+/// whether the write took; it is only checked, since `weir run` of it leaves `note.txt` behind:
+///
+/// ```weir no_run
+/// use std::fs::{Blocking, cwd};
+///
+/// fn main() -> Bool with Sys {
+///     with Blocking {
+///         match cwd() {
+///             Ok(dir) => dir.write_all(b"note.txt", b"kept\n").is_ok(),
+///             Err(_) => false,
+///         }
+///     }
+/// }
+/// ```
+pub fn cwd() -> Result<Dir, ErrorKind> with Sys {
+    Ok(Dir { fd: kinded(sys_run(op_cwd()))? })
+}
+
+/// The directory the root was handed under `name` (`weir run --dir <path>:<name>`, a native
+/// binary's `--dir`), opened anew. A name it was not handed is `NotFound`, as is every name in the
+/// simulated world.
+pub fn preopen(name: &[u8]) -> Result<Dir, ErrorKind> with Sys {
+    Ok(Dir { fd: kinded(sys_run(op_preopen(name)))? })
+}
+
+impl Dir {
+    /// The directory `fd`, a descriptor a handler's op opened as one: `std::memfs::root` makes
+    /// its tree's root a `Dir` this way.
+    pub fn from_fd(fd: Fd) -> Dir {
+        Dir { fd }
+    }
+
+    /// The descriptor, for a handler of [`Fs`] that serves a tree beneath it
+    /// (`std::sim::disk_world`'s).
+    pub fn fd(&self) -> &Fd {
+        &self.fd
+    }
+
+    // A `Writer` over `path` opened to read and write with `how` added.
+    fn writer(&self, path: &[u8], how: Int) -> Result<Writer, ErrorKind> with Fs {
+        Ok(Writer { fd: beneath(open_errno(&self.fd, path, READ | WRITE | how))?, at: 0usize })
+    }
+
+    /// The file `path`, to read. A missing file is `Err(NotFound)` and a path that leaves the
+    /// directory `Err(LeavesDirectory)`, each a variant of [`ErrorKind`] a `match` names:
+    ///
+    /// ```weir
+    /// use std::fs::{Dir, Fs};
+    /// use std::memfs::{MemFs, root};
+    ///
+    /// fn describe(dir: &Dir, path: &[u8]) -> Str with Fs {
+    ///     match dir.open(path) {
+    ///         Ok(_) => "opened",
+    ///         Err(NotFound) => "missing",
+    ///         Err(LeavesDirectory) => "outside",
+    ///         Err(_) => "other error",
+    ///     }
+    /// }
+    ///
+    /// fn main() with Alloc, Loopback {
+    ///     with MemFs(slots()) {
+    ///         if let Ok(dir) = root() {
+    ///             if dir.write_all(b"a.txt", b"x").is_ok() { event(describe(&dir, b"a.txt")) };
+    ///             event(describe(&dir, b"b.txt"));
+    ///             event(describe(&dir, b"../a.txt"))
+    ///         }
+    ///     }
+    /// }
+    ///
+    /// //> outcome: value ()
+    /// //> trace: opened, missing, outside
+    /// ```
+    pub fn open(&self, path: &[u8]) -> Result<Reader, ErrorKind> with Fs {
+        Ok(Reader { fd: beneath(open_errno(&self.fd, path, READ))? })
+    }
+
+    /// The file `path`, which must exist, to write and read; its bytes stay.
+    pub fn open_rw(&self, path: &[u8]) -> Result<Writer, ErrorKind> with Fs {
+        self.writer(path, 0)
+    }
+
+    /// The file `path`, which must exist, emptied, to write.
+    pub fn truncate(&self, path: &[u8]) -> Result<Writer, ErrorKind> with Fs {
+        self.writer(path, TRUNC)
+    }
+
+    /// The file `path`, created empty if missing, to write and read; its bytes stay: a log or a
+    /// journal reopened where it was.
+    pub fn open_or_create(&self, path: &[u8]) -> Result<Writer, ErrorKind> with Fs {
+        self.writer(path, CREATE)
+    }
+
+    /// The file `path`, created empty if missing, to write at its end: the cursor starts at its
+    /// length, so each [`Writer::write_all`] appends (Rust's `OpenOptions::append`). The end is
+    /// read once, at the open, not at each write as `O_APPEND` does: a second writer of the
+    /// same file moves the end without moving this cursor. The same under every [`Fs`] handler,
+    /// `std::memfs`'s `MemFs` included.
+    ///
+    /// Two opens, each appending a line, leave both lines, the 8 bytes the body answers:
+    ///
+    /// ```weir
+    /// use std::error::{ErrorKind};
+    /// use std::fs::{Dir, Fs};
+    /// use std::memfs::{MemFs, root};
+    ///
+    /// fn note(dir: &Dir, line: &[u8]) -> Result<Unit, ErrorKind> with Fs {
+    ///     let w = dir.append(b"log")?;
+    ///     w.write_all(line)?;
+    ///     w.close()
+    /// }
+    ///
+    /// fn main() -> usize with Alloc, Loopback {
+    ///     let n = 0;
+    ///     with MemFs(slots()) {
+    ///         if let Ok(dir) = root() {
+    ///             if note(&dir, b"one\n").is_ok() && note(&dir, b"two\n").is_ok() {
+    ///                 if let Ok(b) = dir.read_all(b"log") { n = b.len() }
+    ///             }
+    ///         }
+    ///     };
+    ///     n
+    /// }
+    ///
+    /// //> outcome: value 8
+    /// //> trace:
+    /// ```
+    pub fn append(&self, path: &[u8]) -> Result<Writer, ErrorKind> with Fs {
+        let w = self.writer(path, CREATE)?;
+        let n = match w.size() {
+            Ok(n) => n,
+            Err(e) => {
+                abandon(w);
+                return Err(e)
+            },
+        };
+        w.seek(n);
+        Ok(w)
+    }
+
+    /// The file `path`, created if missing and emptied, to write.
+    pub fn create(&self, path: &[u8]) -> Result<Writer, ErrorKind> with Fs {
+        self.writer(path, CREATE | TRUNC)
+    }
+
+    /// The file `path`, which must not exist yet (`AlreadyExists`), created, to write.
+    pub fn create_new(&self, path: &[u8]) -> Result<Writer, ErrorKind> with Fs {
+        self.writer(path, CREATE | EXCL)
+    }
+
+    /// The directory `path`.
+    pub fn open_dir(&self, path: &[u8]) -> Result<Dir, ErrorKind> with Fs {
+        Ok(Dir { fd: beneath(open_errno(&self.fd, path, READ | DIR))? })
+    }
+
+    /// Makes the directory `path`.
+    pub fn mkdir(&self, path: &[u8]) -> Result<Unit, ErrorKind> with Fs {
+        beneath(mkdir_errno(&self.fd, path))
+    }
+
+    /// Removes the file or empty directory `path`.
+    pub fn remove(&self, path: &[u8]) -> Result<Unit, ErrorKind> with Fs {
+        beneath(remove_errno(&self.fd, path))
+    }
+
+    /// Renames `from` to `to`, replacing a file at `to`: `LeavesDirectory` when either name's
+    /// text leaves this directory (absolute, or a `..` above it), `CrossesDevices` when the two
+    /// are on different file systems beneath it (a mount point between them: no rename moves a
+    /// file to another file system). A name that leaves only through a symbolic link on it reads
+    /// `CrossesDevices` too: the device answers both with one errno, and the text is all a
+    /// rename tells them apart by.
+    pub fn rename(&self, from: &[u8], to: &[u8]) -> Result<Unit, ErrorKind> with Fs {
+        let leaves = climbs(from) || climbs(to);
+        match rename_errno(&self.fd, from, to) {
+            Ok(()) => Ok(()),
+            Err(18) => if leaves { Err(LeavesDirectory) } else { Err(CrossesDevices) },
+            Err(e) => Err(ErrorKind::from_errno(e)),
+        }
+    }
+
+    /// Brings the names made, removed or renamed in this directory to the device (`fsync` of the
+    /// directory): a crash may otherwise take them back, a file's creation included, whatever was
+    /// synced inside it. A failure is fatal as [`Writer::sync`]'s is.
+    pub fn sync(&self) -> Result<Unit, ErrorKind> with Fs {
+        kinded(sync_errno(&self.fd))
+    }
+
+    /// The names in the directory but `.` and `..`, sorted bytewise, each its own `Buf`, in the
+    /// region the caller names. One listing, a snapshot: the names the directory held at one
+    /// moment, as [`Dir::read_dir`] takes them.
+    pub fn names<r>(&self) -> Result<Buf<Buf<u8> in r> in r, ErrorKind> with
+        Fs,
+        Alloc in r portable,
+    {
+        let first = [0u8; LIST_FIRST];
+        let n = kinded(list_errno(&self.fd, &mut first, 0))?;
+        if whole(&first, n)? { return names_in(&first, n) };
+        let more: Buf<u8> in r = Buf::new();
+        let n = relist(&self.fd, &mut more)?;
+        names_in(more.as_bytes(), n)
+    }
+
+    /// The entries of the directory but `.` and `..`, sorted bytewise by name, each its name and
+    /// its [`FileType`], in the region the caller names (Rust's `fs::read_dir`, whole): one
+    /// listing, no entry opened. The listing is a snapshot, taken by one call of the device: a
+    /// name another task makes or removes meanwhile is in it or not, and every other name is in
+    /// it once [where Rust's `ReadDir` resumes at `getdents` offsets]. A directory whose listing
+    /// passes 4 KiB is listed again into a buffer in the region, twice as large each time until
+    /// one call holds it with room for one more name of `NAME_MAX` (255) bytes; the buffers
+    /// outgrown stay in the region (no `Free` in a function generic over it), less than the last.
+    ///
+    /// The listing in the heap, `a` before `b.txt`, each entry's kind read with no open; the body
+    /// answers how many entries there are:
+    ///
+    /// ```weir
+    /// use std::error::{ErrorKind};
+    /// use std::fs::{Dir, Fs};
+    /// use std::memfs::{MemFs, root};
+    ///
+    /// fn list(dir: &Dir) -> Result<usize, ErrorKind> with Fs, Alloc portable {
+    ///     dir.write_all(b"b.txt", b"")?;
+    ///     dir.mkdir(b"a")?;
+    ///     let es = dir.read_dir()?;
+    ///     for e in &es { if e.file_type().is_dir() { event("a directory") } else { event("a file") } }
+    ///     Ok(es.len())
+    /// }
+    ///
+    /// fn main() -> usize with Alloc, Loopback {
+    ///     let n = 0;
+    ///     with MemFs(slots()) { if let Ok(dir) = root() { n = list(&dir).unwrap_or(0) } };
+    ///     n
+    /// }
+    ///
+    /// //> outcome: value 2
+    /// //> trace: a directory, a file
+    /// ```
+    pub fn read_dir<r>(&self) -> Result<Buf<DirEntry in r> in r, ErrorKind> with
+        Fs,
+        Alloc in r portable,
+    {
+        let first = [0u8; LIST_FIRST];
+        let n = kinded(list_errno(&self.fd, &mut first, 0))?;
+        if whole(&first, n)? { return entries_in(&first, n) };
+        let more: Buf<u8> in r = Buf::new();
+        let n = relist(&self.fd, &mut more)?;
+        entries_in(more.as_bytes(), n)
+    }
+
+    /// What `path` is, its last link followed (Rust's `fs::metadata`): a dangling link is
+    /// `NotFound`, a loop of links `FilesystemLoop`, a link whose target leaves this directory
+    /// `LeavesDirectory`. A slash after a name needs a directory, as on Linux: `l/` of a link to
+    /// one is that directory, of a link to a file `NotADirectory`.
+    pub fn metadata(&self, path: &[u8]) -> Result<Metadata, ErrorKind> with Fs {
+        let b = [0u8; STAT_LEN];
+        decode(beneath(metadata_errno(&self.fd, path, &mut b)), &b)
+    }
+
+    /// What `path` itself is, a link not followed (Rust's `fs::symlink_metadata`); a trailing
+    /// slash follows a last link all the same.
+    pub fn symlink_metadata(&self, path: &[u8]) -> Result<Metadata, ErrorKind> with Fs {
+        let b = [0u8; STAT_LEN];
+        decode(beneath(symlink_metadata_errno(&self.fd, path, &mut b)), &b)
+    }
+
+    /// What this directory is (cap-std's `Dir::dir_metadata`; [`Dir::metadata`] takes a path).
+    pub fn dir_metadata(&self) -> Result<Metadata, ErrorKind> with Fs {
+        let b = [0u8; STAT_LEN];
+        decode(kinded(fd_metadata_errno(&self.fd, &mut b)), &b)
+    }
+
+    /// Whether `path` names something, its last link followed: `Ok(false)` on `NotFound` only,
+    /// so a dangling link is `false` and a permission or I/O error is that error. There is no
+    /// `exists() -> Bool`: Rust's `Path::exists` answers `false` for an error too, so a file
+    /// that could not be checked reads as absent, and Rust 1.63 added `Path::try_exists` for
+    /// that ("consider using `Path::try_exists`", its docs).
+    pub fn try_exists(&self, path: &[u8]) -> Result<Bool, ErrorKind> with Fs {
+        match self.metadata(path) {
+            Ok(_) => Ok(true),
+            Err(NotFound) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The target of the symbolic link `path` as it was written, in the region the caller names
+    /// (Rust's `fs::read_link`): `InvalidInput` when `path` is no link. A first read takes 256
+    /// bytes, a longer target is read again into 4096, Linux's `PATH_MAX`, the longest target
+    /// `symlink(2)` makes, and one longer still is `InvalidFilename`; one allocation, the
+    /// target's size. Rust's loop doubles a heap buffer without bound, which a function generic
+    /// over its region cannot (no `Free` to drop a buffer outgrown).
+    pub fn read_link<r>(&self, path: &[u8]) -> Result<Buf<u8> in r, ErrorKind> with
+        Fs,
+        Alloc in r portable,
+    {
+        let b = [0u8; LINK_SHORT];
+        match read_link_errno(&self.fd, path, &mut b) {
+            Ok(n) => return copied_in(&b, n),
+            Err(34) => (),
+            Err(e) => return beneath(Err(e)),
+        };
+        let long = [0u8; PATH_MAX];
+        match read_link_errno(&self.fd, path, &mut long) {
+            Ok(n) => copied_in(&long, n),
+            Err(34) => Err(InvalidFilename),
+            Err(e) => beneath(Err(e)),
+        }
+    }
+
+    /// Makes `link` a symbolic link to `original` (Rust's `std::os::unix::fs::symlink(original,
+    /// link)`, cap-std's `Dir::symlink`): `AlreadyExists` when `link` is taken. `original` is
+    /// stored as written and read relative to the link's directory; it must be relative and must
+    /// not climb out of this directory to be followed (`LeavesDirectory` then), and an absolute
+    /// one is refused here, `LeavesDirectory`.
+    pub fn symlink(&self, original: &[u8], link: &[u8]) -> Result<Unit, ErrorKind> with Fs {
+        beneath(symlink_errno(&self.fd, original, link))
+    }
+
+    /// The whole of the file `path`, in the region the caller names.
+    pub fn read_all<r>(&self, path: &[u8]) -> Result<Buf<u8> in r, ErrorKind> with
+        Fs,
+        Alloc in r portable,
+    {
+        let out: Buf<u8> in r = Buf::new();
+        self.open(path)?.read_to_end(&mut out)?;
+        Ok(out)
+    }
+
+    /// Makes `path` hold exactly `data`, creating it if missing. The write's error comes first,
+    /// then the close's, which reports what the device refused after accepting the write.
+    pub fn write_all(&self, path: &[u8], data: &[u8]) -> Result<Unit, ErrorKind> with Fs {
+        let f = self.create(path)?;
+        f.write_all(data)?;
+        f.close()
+    }
+
+    /// Makes the directory `path` and each missing one above it (Rust's `fs::create_dir_all`):
+    /// `Ok` when it exists already as a directory, the empty path too; an existing file at
+    /// `path` or above it fails, `AlreadyExists` or `NotADirectory`. Two callers making the same
+    /// tree at once both succeed. As Rust's, it tries `path` first and climbs only past what is
+    /// missing, each directory above found lexically as `std::path::Path::parent` finds it; a
+    /// path longer than 4096 bytes is `InvalidFilename`.
+    ///
+    /// A tree made, then a part of it made again, which is no error; `c` holds the one name the
+    /// body answers the count of:
+    ///
+    /// ```weir
+    /// use std::error::{ErrorKind};
+    /// use std::fs::{Dir, Fs};
+    /// use std::memfs::{MemFs, root};
+    ///
+    /// fn nest(dir: &Dir) -> Result<usize, ErrorKind> with Fs, Alloc portable {
+    ///     dir.create_dir_all(b"a/b/c")?;
+    ///     dir.create_dir_all(b"a/b")?;
+    ///     dir.write_all(b"a/b/c/x", b"")?;
+    ///     Ok(dir.open_dir(b"a/b/c")?.names()?.len())
+    /// }
+    ///
+    /// fn main() -> usize with Alloc, Loopback {
+    ///     let n = 0;
+    ///     with MemFs(slots()) { if let Ok(dir) = root() { n = nest(&dir).unwrap_or(0) } };
+    ///     n
+    /// }
+    ///
+    /// //> outcome: value 1
+    /// //> trace:
+    /// ```
+    pub fn create_dir_all(&self, path: &[u8]) -> Result<Unit, ErrorKind> with Fs {
+        if PATH_MAX < path.len() { return Err(InvalidFilename) };
+        // Up: the lengths of the directories found missing, `path` first; each is a prefix of
+        // `path`, at least one byte shorter than the one before.
+        let missing = [0u16; PATH_MAX];
+        let k = 0usize;
+        let n = path.len();
+        loop {
+            if n == 0 || path.len() < n { break };
+            let b = &path[..n];
+            match self.mkdir(b) {
+                Ok(()) => break,
+                Err(NotFound) => (),
+                Err(e) => if self.is_dir(b) { break } else { return Err(e) },
+            };
+            if missing.len() <= k { return Err(InvalidFilename) };
+            missing[k] = n.wrap::<u16>();
+            k +%= 1;
+            let Some(q) = parent_len(b) else { return Err(NotFound) };
+            n = q
+        };
+        // Down: each one missing, its parent now made.
+        while 0 < k {
+            k -%= 1;
+            if missing.len() <= k { return Err(InvalidFilename) };
+            let n = usize::from(missing[k]);
+            if path.len() < n { return Err(InvalidFilename) };
+            let b = &path[..n];
+            if let Err(e) = self.mkdir(b) { if !self.is_dir(b) { return Err(e) } }
+        };
+        Ok(())
+    }
+
+    // Whether `path` opens as a directory.
+    fn is_dir(&self, path: &[u8]) -> Bool with Fs {
+        self.open_dir(path).is_ok()
+    }
+
+    /// Replaces the file `path` with exactly `data` so that a reader, or the disk after a crash,
+    /// sees all of the old bytes or all of the new, never a mix: the data goes to a new file
+    /// beside `path` ([`Dir::create_new`]), is written and synced ([`Writer::sync`]), is renamed
+    /// over `path`, and the directory holding it is synced ([`Dir::sync`]), so that the rename
+    /// survives a crash too. `path` need not exist; its directory must. On an error before the
+    /// rename the new file is removed and `path` is as it was; an error from the directory's sync
+    /// leaves `path` holding `data`, which a crash may still take back.
+    ///
+    /// A symbolic link at `path` stays a link: the file it names (through a chain of links, at
+    /// most 40, else `FilesystemLoop`) is the one replaced, its new file made beside it, so an
+    /// editor's save through a link does not turn the link into a file; a link to a name not
+    /// there yet makes it. A directory at `path`, or at the end of its links, is `IsADirectory`
+    /// before anything is written. The new file is named `.` then 16 hexadecimal digits of a
+    /// hash of the file name, `.`, a count of 4 digits and `.tmp`, the same length for any
+    /// name, so a name of 255 bytes still fits; one already taken (another writer's, or one a
+    /// crash left) is skipped for the next count, at most [`ATOMIC_TRIES`] of them, then
+    /// `AlreadyExists`. A path with no file name (``, `/`, `a/..`) is `InvalidInput`; one too
+    /// long for the temporary name, `InvalidFilename`. The file is made with the default
+    /// permissions, not the old file's: std reads modes but sets none (systems.md §27.11). As
+    /// every rename does, it breaks a hard link.
+    pub fn write_atomic(&self, path: &[u8], data: &[u8]) -> Result<Unit, ErrorKind> with Fs {
+        let Some(_) = file_name(path) else { return Err(InvalidInput) };
+        // The path replaced, `cur[..n]`: `path`, then each link's target beside it.
+        let cur = [0u8; PATH_MAX];
+        let n = put_at(&mut cur, 0, path);
+        if cur.len() < n { return Err(InvalidFilename) };
+        let hops = 0usize;
+        loop {
+            if cur.len() < n { return Err(InvalidFilename) };
+            let p = &cur[..n];
+            let m = match self.symlink_metadata(p) {
+                Ok(m) => m,
+                Err(NotFound) => break,
+                Err(e) => return Err(e),
+            };
+            if m.is_dir() { return Err(IsADirectory) };
+            if !m.is_symlink() { break };
+            if MAX_LINKS <= hops { return Err(FilesystemLoop) };
+            hops +%= 1;
+            let target = [0u8; PATH_MAX];
+            let t = beneath(read_link_errno(&self.fd, p, &mut target))?;
+            if t == 0 || target.len() < t { return Err(InputOutputError) };
+            if target[0] == b'/' { return Err(LeavesDirectory) };
+            // The target is read from the link's directory.
+            let next = [0u8; PATH_MAX];
+            let d = match parent_len(p) {
+                Some(d) => d,
+                None => 0,
+            };
+            let at = if 0 < d && d <= n { put_at(&mut next, 0, &cur[..d]) } else { 0 };
+            if 0 < at { at = put_at(&mut next, at, b"/") };
+            at = put_at(&mut next, at, &target[..t]);
+            if next.len() < at { return Err(InvalidFilename) };
+            n = put_at(&mut cur, 0, &next[..at])
+        };
+        if cur.len() < n { return Err(InvalidFilename) };
+        self.replace(&cur[..n], data)
+    }
+
+    // `write_atomic` of `path`, which is no link and no directory.
+    fn replace(&self, path: &[u8], data: &[u8]) -> Result<Unit, ErrorKind> with Fs {
+        let Some((start, end)) = file_name(path) else { return Err(InvalidInput) };
+        if path.len() < end || end < start { return Err(InvalidInput) };
+        let name = &path[start..end];
+        let dir = match parent_len(path) {
+            Some(d) => if d <= path.len() { &path[..d] } else { b"" },
+            None => b"",
+        };
+        // The directory and its `/`, then `.`, the hash, `.`, the count's 4 digits, `.tmp`.
+        let tmp = [0u8; PATH_MAX];
+        let at = put_at(&mut tmp, 0, dir);
+        if 0 < at { at = put_at(&mut tmp, at, b"/") };
+        let h = Hasher::new();
+        h.write_bytes(name);
+        at = put_at(&mut tmp, at, b".");
+        at = put_hex(&mut tmp, at, h.finish(), 16);
+        at = put_at(&mut tmp, at, b".");
+        let count = at;
+        at = put_hex(&mut tmp, at, 0, 4);
+        let len = put_at(&mut tmp, at, b".tmp");
+        if len != count +% 8 || tmp.len() < len { return Err(InvalidFilename) };
+        let n = 0u64;
+        let w = loop {
+            put_hex(&mut tmp, count, n, 4);
+            match self.create_new(&tmp[..len]) {
+                Ok(w) => break w,
+                Err(AlreadyExists) => if n +% 1 < ATOMIC_TRIES {
+                    n +%= 1
+                } else {
+                    return Err(AlreadyExists)
+                },
+                Err(e) => return Err(e),
+            }
+        };
+        let t = &tmp[..len];
+        if let Err(e) = fill(w, data) {
+            let _ = self.remove(t);
+            return Err(e)
+        };
+        if let Err(e) = self.rename(t, path) {
+            let _ = self.remove(t);
+            return Err(e)
+        };
+        if dir.len() == 0 { self.sync() } else { self.open_dir(dir)?.sync() }
+    }
+}
+
+/// The temporary names [`Dir::write_atomic`] tries before it answers `AlreadyExists`.
+pub const ATOMIC_TRIES: u64 = 64;
+
+// The longest path `create_dir_all` takes and `write_atomic` makes for its temporary file:
+// Linux's `PATH_MAX`.
+const PATH_MAX: usize = 4096;
+
+// The links `write_atomic` follows from its path: Linux's `MAXSYMLINKS`.
+const MAX_LINKS: usize = 40;
+
+// Writes all of `data`, brings it to the device and closes the file: the first error.
+fn fill(w: Writer, data: &[u8]) -> Result<Unit, ErrorKind> with Fs {
+    w.write_all(data)?;
+    w.sync()?;
+    w.close()
+}
+
+// Paths read as `std::path` reads them, here so that `std::fs` loads no `std::path`: where the
+// last component of `p` starts and ends, past trailing `/`s and the `.` components after a `/`;
+// `None` for the empty path and the root.
+fn last_component(p: &[u8]) -> Option<(usize, usize)> {
+    let end = p.len();
+    loop {
+        let k = end -% 1;
+        if 0 < end && k < p.len() && p[k] == b'/' {
+            end = k;
+            continue
+        };
+        let j = end -% 2;
+        if 2 <= end && k < p.len() && j < p.len() && p[k] == b'.' && p[j] == b'/' {
+            end = k
+        } else {
+            break
+        }
+    };
+    if end == 0 || p.len() < end { return None };
+    let start = match rfind_byte(&p[..end], b'/') {
+        Some(i) => i +% 1,
+        None => 0,
+    };
+    Some((start, end))
+}
+
+// `Path::parent`'s length: `p` up to its last component, without the `/`s and `.` components
+// before it, the root or a leading `.` kept; `None` for the empty path and the root.
+fn parent_len(p: &[u8]) -> Option<usize> {
+    let (start, _) = last_component(p)?;
+    let lead = 0 < p.len() && p[0] == b'/'
+        || p == b"."
+        || 2 <= p.len() && p[0] == b'.' && p[1] == b'/';
+    let base = if lead { 1usize } else { 0 };
+    let q = start;
+    loop {
+        let k = q -% 1;
+        let j = q -% 2;
+        if base < q && k < p.len() && p[k] == b'/' {
+            q = k
+        } else if base < q && 2 <= q && k < p.len() && j < p.len() && p[k] == b'.' && p[j] == b'/' {
+            q = k
+        } else {
+            break
+        }
+    };
+    Some(q)
+}
+
+// `Path::file_name`'s span: the last component when it is a name, not `.` or `..`.
+fn file_name(p: &[u8]) -> Option<(usize, usize)> {
+    let (start, end) = last_component(p)?;
+    if p.len() < end || end < start { return None };
+    let n = &p[start..end];
+    if n == b"." || n == b".." { None } else { Some((start, end)) }
+}
+
+// Whether `p` leaves the directory it is resolved beneath by its text alone: it is absolute, or a
+// `..` climbs above the directory, `.` and empty components skipped (so a trailing `/` too) and
+// `..` taken lexically, as the simulated tree's walk takes it.
+fn climbs(p: &[u8]) -> Bool {
+    if 0 < p.len() && p[0] == b'/' { return true };
+    let depth = 0usize;
+    // The current component's length, and whether every byte of it so far is `.`.
+    let len = 0usize;
+    let dots = true;
+    let n = p.len();
+    for i in 0..=n {
+        if i < n && p[i] != b'/' {
+            len +%= 1;
+            if p[i] != b'.' { dots = false };
+            continue
+        };
+        if dots && len == 2 {
+            if depth == 0 { return true };
+            depth -%= 1
+        } else if 0 < len && !(dots && len == 1) {
+            depth +%= 1
+        };
+        len = 0;
+        dots = true
+    };
+    false
+}
+
+// Copies `src` into `dst` at `at` when it fits: where the copy ends, else `dst.len() + 1`.
+fn put_at(dst: &mut [u8], at: usize, src: &[u8]) -> usize {
+    if dst.len() < at || dst.len() - at < src.len() { return dst.len() +% 1 };
+    put(&mut dst[at..], src);
+    at +% src.len()
+}
+
+// Writes the low `digits` hexadecimal digits of `v`, most significant first, into `dst` at `at`
+// when they fit: where they end, else `dst.len() + 1`.
+fn put_hex(dst: &mut [u8], at: usize, v: u64, digits: usize) -> usize {
+    if dst.len() < at || dst.len() - at < digits { return dst.len() +% 1 };
+    let x = v;
+    for j in 0..digits {
+        let i = at +% digits -% 1 -% j;
+        let d = (x & 15).wrap::<u8>();
+        if i < dst.len() { dst[i] = if d < 10 { b'0' +% d } else { b'a' +% d -% 10 } };
+        x >>= 4
+    };
+    at +% digits
+}
+
+// Appends the bytes of `fd` from offset 0 to `out` until end of file, reserving its size first:
+// 64 KiB per read, each chunk appended in one copy; a count past the chunk is
+// `InputOutputError`. The count appended.
+fn read_rest<r>(fd: &Fd, out: &mut Buf<u8> in r) -> Result<usize, ErrorKind> with
+    Fs,
+    Alloc in r portable,
+{
+    out.reserve(kinded(size_errno(fd))?);
+    let chunk = [0u8; 65536];
+    let at = 0usize;
+    let more = true;
+    while more {
+        let r = read_at_errno(fd, &mut chunk, at);
+        let n = kinded_count(r, chunk.len())?;
+        if n == 0 {
+            more = false
+        } else {
+            out.extend_from_bytes(&chunk[..n]);
+            at +%= n
+        }
+    };
+    Ok(at)
+}
+
+impl Reader {
+    /// Reads into `b` from offset `off`: the count read, 0 at and past the end, at most
+    /// `b.len()`.
+    pub fn read_at(&self, b: &mut [u8], off: usize) -> Result<usize, ErrorKind> with
+        Fs ensures Ok(n) => n <= b.len {
+        let r = read_at_errno(&self.fd, b, off);
+        kinded_count(r, b.len())
+    }
+
+    /// The file's length in bytes.
+    pub fn size(&self) -> Result<usize, ErrorKind> with Fs {
+        kinded(size_errno(&self.fd))
+    }
+
+    /// Appends the whole file to `out`, in `out`'s region: the count appended.
+    pub fn read_to_end<r>(&self, out: &mut Buf<u8> in r) -> Result<usize, ErrorKind> with
+        Fs,
+        Alloc in r portable,
+    {
+        read_rest(&self.fd, out)
+    }
+
+    /// What the file is (Rust's `File::metadata`).
+    pub fn metadata(&self) -> Result<Metadata, ErrorKind> with Fs {
+        let b = [0u8; STAT_LEN];
+        decode(kinded(fd_metadata_errno(&self.fd, &mut b)), &b)
+    }
+}
+
+impl Writer {
+    /// Writes all of `data` at the cursor, however short each write comes, and moves the cursor
+    /// past it. A write that takes nothing of a non-empty rest is `WriteZero`, Rust's
+    /// `write_all`; one that answers more than it was given, `InputOutputError`. On an error
+    /// the cursor stays past what was written.
+    pub fn write_all(&mut self, data: &[u8]) -> Result<Unit, ErrorKind> with Fs {
+        self.write_all_at(data, self.at)?;
+        self.at +%= data.len();
+        Ok(())
+    }
+
+    /// Where [`Writer::write_all`] writes next.
+    pub fn position(&self) -> usize {
+        self.at
+    }
+
+    /// Moves the cursor to `at`.
+    pub fn seek(&mut self, at: usize) {
+        self.at = at
+    }
+
+    /// Writes `b` at offset `off`: the count written, which may be short, at most `b.len()`.
+    /// The cursor stays.
+    pub fn write_at(&self, b: &[u8], off: usize) -> Result<usize, ErrorKind> with
+        Fs ensures Ok(n) => n <= b.len {
+        let r = write_at_errno(&self.fd, b, off);
+        kinded_count(r, b.len())
+    }
+
+    /// Writes all of `data` at offset `off`, however short each write comes: a write that takes
+    /// nothing of a non-empty rest is `WriteZero` (Rust's `write_all`, as [`std::io::write_all`]
+    /// answers), one that answers more than it was given is `InputOutputError`. The cursor stays.
+    pub fn write_all_at(&self, data: &[u8], off: usize) -> Result<Unit, ErrorKind> with Fs {
+        let done = 0usize;
+        while done < data.len() {
+            let n = self.write_at(&data[done..], off +% done)?;
+            if n == 0 { return Err(WriteZero) };
+            if n > data.len() - done { return Err(InputOutputError) };
+            done +%= n
+        };
+        Ok(())
+    }
+
+    /// Reads into `b` from offset `off`: the count read, 0 at and past the end, at most
+    /// `b.len()`.
+    pub fn read_at(&self, b: &mut [u8], off: usize) -> Result<usize, ErrorKind> with
+        Fs ensures Ok(n) => n <= b.len {
+        let r = read_at_errno(&self.fd, b, off);
+        kinded_count(r, b.len())
+    }
+
+    /// The file's length in bytes.
+    pub fn size(&self) -> Result<usize, ErrorKind> with Fs {
+        kinded(size_errno(&self.fd))
+    }
+
+    /// Brings what was written to the device (`fdatasync`): once it answers `Ok`, a crash keeps
+    /// every write before it (the file's name is durable once its directory is synced,
+    /// [`Dir::sync`]). A failed sync is reported once to every descriptor of the file open when it
+    /// failed. What it was to make durable may still be read but is not on the disk, and a later
+    /// sync that answers `Ok` need not put it there (Linux since 4.13): treat the failure as
+    /// fatal, not as a call to retry.
+    pub fn sync(&self) -> Result<Unit, ErrorKind> with Fs {
+        kinded(sync_errno(&self.fd))
+    }
+
+    /// What the file is (Rust's `File::metadata`): its length counts every write that answered.
+    pub fn metadata(&self) -> Result<Metadata, ErrorKind> with Fs {
+        let b = [0u8; STAT_LEN];
+        decode(kinded(fd_metadata_errno(&self.fd, &mut b)), &b)
+    }
+
+    /// This file, buffered: a [`BufferedWriter`] that writes from this cursor on, a
+    /// [`WRITE_BUFFER`] at a time. Lines formatted straight into its buffer, with no `String`
+    /// made; the body answers the file's length:
+    ///
+    /// ```weir
+    /// use std::error::{ErrorKind};
+    /// use std::fs::{Dir, Fs};
+    /// use std::memfs::{MemFs, root};
+    ///
+    /// fn squares(dir: &Dir, n: usize) -> Result<Unit, ErrorKind> with Fs {
+    ///     let out = dir.create(b"squares.txt")?.buffered();
+    ///     for i in 0..n {
+    ///         out.write_fmt(&f"{i *% i}\n")?;
+    ///     }
+    ///     out.close()
+    /// }
+    ///
+    /// fn main() -> usize with Alloc, Loopback {
+    ///     let n = 0;
+    ///     with MemFs(slots()) {
+    ///         if let Ok(dir) = root() {
+    ///             if squares(&dir, 4).is_ok() {
+    ///                 if let Ok(b) = dir.read_all(b"squares.txt") { n = b.len() }
+    ///             }
+    ///         }
+    ///     };
+    ///     n
+    /// }
+    ///
+    /// //> outcome: value 8
+    /// //> trace:
+    /// ```
+    pub fn buffered(self) -> BufferedWriter {
+        BufferedWriter { w: self, buf: [0u8; WRITE_BUFFER], len: 0 }
+    }
+
+    /// Closes the file, first bringing what was written to the device, and answers the first
+    /// error: whether the data reached it. Never cancelled, so a descriptor is not leaked by a
+    /// cancel.
+    ///
+    /// A `Writer` its function neither closes nor returns is refused, since its close could
+    /// have failed (`R-Linear`); `w.close()` in place of `Ok(())` is the fix:
+    ///
+    /// ```weir error R-Linear
+    /// use std::error::{ErrorKind};
+    /// use std::fs::{Dir, Fs};
+    ///
+    /// fn save(dir: &Dir) -> Result<Unit, ErrorKind> with Fs {
+    ///     let w = dir.create(b"out.txt")?;
+    ///     w.write_all(b"kept\n")?;
+    ///     Ok(())
+    /// }
+    ///
+    /// fn main() {}
+    /// ```
+    pub fn close(self) -> Result<Unit, ErrorKind> with Fs {
+        let Writer { fd, at: _at } = self;
+        kinded(close_errno(fd))
+    }
+}
+
+/// The bytes a [`BufferedWriter`] holds: what it writes to the file at a time.
+pub const WRITE_BUFFER: usize = 8192;
+
+// Decision 10448. A type of its own and not a mode of `Writer`: it has no positional method, so
+// no read or write at an offset can miss the bytes it holds.
+/// A [`Writer`] that holds what it is given and writes it to the file [`WRITE_BUFFER`] bytes at a
+/// time, so that many small writes cost one write of the file per buffer and not one each, and
+/// a write of a buffer or more goes to the file with no copy. Made by [`Writer::buffered`]; it
+/// writes only at its cursor. `linear`, as a `Writer` is [from Rust's `BufWriter`, against its
+/// drop, which writes what it holds and drops that write's error]:
+/// [`BufferedWriter::close`] writes what it holds, closes the file and answers the first error.
+/// An abort past a live one closes the file and drops what it held, unwritten.
+#[on_abort = abandon_buffered]
+pub struct BufferedWriter: linear {
+    w: Writer,
+    // The bytes held are `buf[..len]`, which go to the file at `w`'s cursor.
+    buf: [u8; WRITE_BUFFER],
+    len: usize,
+}
+
+// `BufferedWriter`'s canonical abort consumer: closes the file, what it held unwritten, since the
+// abort already carries an error and a cancel waits on no write.
+fn abandon_buffered(b: BufferedWriter) with Fs {
+    let BufferedWriter { w, buf: _buf, len: _len } = b;
+    abandon(w)
+}
+
+// Copies `src` to the start of `dst`, which holds it.
+fn put(dst: &mut [u8], src: &[u8]) {
+    let n = src.len();
+    if n <= dst.len() {
+        let d = &mut dst[..n];
+        if d.len() == n { d.copy_from_slice(src) }
+    }
+}
+
+impl BufferedWriter {
+    /// Writes all of `data` at the cursor and moves the cursor past it: holds it while it fits
+    /// in what the buffer has left, else fills the buffer and writes it, then writes the rest of
+    /// `data` to the file directly if it is a buffer or more, and holds it if not. On an error
+    /// the writer is as it was: it holds what it held, its cursor is where it was, and calling
+    /// again with the same `data` writes it where it would have gone (the file's bytes past the
+    /// cursor are not specified until then).
+    pub fn write_all(&mut self, data: &[u8]) -> Result<Unit, ErrorKind> with Fs {
+        let held = self.len;
+        if held > WRITE_BUFFER { return Err(InputOutputError) };
+        let room = WRITE_BUFFER - held;
+        if data.len() <= room {
+            put(&mut self.buf[held..], data);
+            self.len = held +% data.len();
+            return Ok(())
+        };
+        let start = self.w.position();
+        put(&mut self.buf[held..], &data[..room]);
+        let rest = &data[room..];
+        let flushed = self.w.write_all(&self.buf[..]);
+        let wrote = if flushed.is_ok() && WRITE_BUFFER <= rest.len() {
+            self.w.write_all(rest)
+        } else {
+            flushed
+        };
+        if let Err(e) = wrote {
+            // `buf[..held]` is still what was held: only the cursor moved.
+            self.w.seek(start);
+            return Err(e)
+        };
+        if rest.len() < WRITE_BUFFER {
+            put(&mut self.buf[..], rest);
+            self.len = rest.len()
+        } else {
+            self.len = 0
+        };
+        Ok(())
+    }
+
+    /// Writes `x`'s text ([`Display`]) at the cursor with no `String` made, as
+    /// `out.write_fmt(&f"{r} {g} {b} ")`: formatted into what the buffer has left, and when it
+    /// does not fit, the buffer is written and the text formatted into it again. A text longer
+    /// than [`WRITE_BUFFER`] is formatted once a buffer of it, each but the last written as it
+    /// fills (bytes already in memory are better given to [`BufferedWriter::write_all`], which
+    /// copies them once). On an error none of the text counts as written: the cursor is where
+    /// it was, and the bytes held before the call are still held or are in the file before it.
+    /// `T` is `portable` because the writes may move the task to another thread holding `x`.
+    pub fn write_fmt<T: Display + portable>(&mut self, x: &T) -> Result<Unit, ErrorKind> with Fs {
+        let held = self.len;
+        if held > WRITE_BUFFER { return Err(InputOutputError) };
+        let total = fit(x, &mut self.buf[held..]);
+        if total <= WRITE_BUFFER - held {
+            self.len = held +% total;
+            return Ok(())
+        };
+        let start = self.w.position();
+        if let Err(e) = self.w.write_all(&self.buf[..held]) {
+            self.w.seek(start);
+            return Err(e)
+        };
+        // What was held is in the file: from here an error moves the cursor back to its end.
+        let skip = 0usize;
+        loop {
+            render(x, &mut self.buf[..], skip);
+            let rest = total -% skip;
+            if rest <= WRITE_BUFFER {
+                self.len = rest;
+                return Ok(())
+            };
+            if let Err(e) = self.w.write_all(&self.buf[..]) {
+                self.w.seek(start +% held);
+                self.len = 0;
+                return Err(e)
+            };
+            skip +%= WRITE_BUFFER
+        }
+    }
+
+    /// Writes what it holds to the file. On an error it still holds it, and the cursor is where
+    /// it was, so another `flush` writes it where it would have gone.
+    pub fn flush(&mut self) -> Result<Unit, ErrorKind> with Fs {
+        let held = self.len;
+        if held > WRITE_BUFFER { return Err(InputOutputError) };
+        self.w.write_all(&self.buf[..held])?;
+        self.len = 0;
+        Ok(())
+    }
+
+    /// Writes what it holds, then brings the file to the device as [`Writer::sync`] does, whose
+    /// failure is as fatal.
+    pub fn sync(&mut self) -> Result<Unit, ErrorKind> with Fs {
+        self.flush()?;
+        self.w.sync()
+    }
+
+    /// Writes what it holds and closes the file, as [`Writer::close`] does, answering the first
+    /// error: the write's, else the close's. The file is closed either way.
+    pub fn close(self) -> Result<Unit, ErrorKind> with Fs {
+        let flushed = self.flush();
+        let BufferedWriter { w, buf: _buf, len: _len } = self;
+        let closed = w.close();
+        flushed?;
+        closed
+    }
+}
+
+/// The blocking executor: each op is one system call on the calling thread. Install it as
+/// `with Blocking { … }` where the root's `Sys` is in scope (`main`); [`Evented`]'s example runs
+/// one function under both.
+pub handler Blocking: shared strict cross for Fs with Sys {
+    tail fn open_errno(dir: &Fd, path: &[u8], flags: Int) {
+        sys_run(op_openat(dir, path, flags))
+    }
+    tail fn read_at_errno(f: &Fd, b: &mut [u8], off: usize) {
+        sys_run(op_read_at(f, b, off))
+    }
+    tail fn write_at_errno(f: &Fd, b: &[u8], off: usize) {
+        sys_run(op_write_at(f, b, off))
+    }
+    tail fn sync_errno(f: &Fd) {
+        sys_run(op_sync(f))
+    }
+    tail fn size_errno(f: &Fd) {
+        sys_run(op_size(f))
+    }
+    tail fn mkdir_errno(dir: &Fd, path: &[u8]) {
+        sys_run(op_mkdirat(dir, path))
+    }
+    tail fn remove_errno(dir: &Fd, path: &[u8]) {
+        sys_run(op_removeat(dir, path))
+    }
+    tail fn rename_errno(dir: &Fd, from: &[u8], to: &[u8]) {
+        sys_run(op_renameat(dir, from, to))
+    }
+    tail fn list_errno(dir: &Fd, b: &mut [u8], at: usize) {
+        sys_run(op_list(dir, b, at))
+    }
+    tail fn metadata_errno(dir: &Fd, path: &[u8], b: &mut [u8]) {
+        sys_run(op_statat(dir, path, 1, b))
+    }
+    tail fn symlink_metadata_errno(dir: &Fd, path: &[u8], b: &mut [u8]) {
+        sys_run(op_statat(dir, path, 0, b))
+    }
+    tail fn fd_metadata_errno(f: &Fd, b: &mut [u8]) {
+        sys_run(op_fstat(f, b))
+    }
+    tail fn read_link_errno(dir: &Fd, path: &[u8], b: &mut [u8]) {
+        sys_run(op_readlinkat(dir, path, b))
+    }
+    tail fn symlink_errno(dir: &Fd, original: &[u8], link: &[u8]) {
+        sys_run(op_symlinkat(dir, original, link))
+    }
+    tail fn close_errno(fd: Fd) {
+        sys_run(op_close(fd))
+    }
+}
+
+/// The completion executor: each op is submitted to the root's reactor and the body parks until
+/// it completes, so a file op never blocks a worker's loop. Install it as
+/// `with Evented(slots()) { … }` (needs `Reactor`); `slots()` is its table. The `with` body is
+/// its one strand: there are no tasks, so at most one op is in flight. A function written `with
+/// Fs` runs under either executor: `save` runs under `Evented`, while `cwd()` and the
+/// directory's close run under [`Blocking`] around it (only checked: run, it writes `note.txt`
+/// where it runs):
+///
+/// ```weir no_run
+/// use std::error::{ErrorKind};
+/// use std::fs::{Blocking, Dir, Evented, Fs, cwd};
+///
+/// fn save(dir: &Dir) -> Result<Unit, ErrorKind> with Fs {
+///     dir.write_all(b"note.txt", b"kept\n")
+/// }
+///
+/// fn main() -> Bool with Alloc, Reactor, Sys {
+///     let ok = false;
+///     with Blocking { if let Ok(dir) = cwd() { with Evented(slots()) { ok = save(&dir).is_ok() } } };
+///     ok
+/// }
+/// ```
+pub handler Evented(s: Slots<Unit, once>): shared strict cross for Fs with Reactor {
+    once fn open_errno(dir: &Fd, path: &[u8], flags: Int) cont k {
+        let w = slot_new(self.s);
+        slot_submit(self.s, w, k, op_openat(dir, path, flags))
+    }
+    once fn read_at_errno(f: &Fd, b: &mut [u8], off: usize) cont k {
+        let w = slot_new(self.s);
+        slot_submit(self.s, w, k, op_read_at(f, b, off))
+    }
+    once fn write_at_errno(f: &Fd, b: &[u8], off: usize) cont k {
+        let w = slot_new(self.s);
+        slot_submit(self.s, w, k, op_write_at(f, b, off))
+    }
+    once fn sync_errno(f: &Fd) cont k {
+        let w = slot_new(self.s);
+        slot_submit(self.s, w, k, op_sync(f))
+    }
+    once fn size_errno(f: &Fd) cont k {
+        let w = slot_new(self.s);
+        slot_submit(self.s, w, k, op_size(f))
+    }
+    once fn mkdir_errno(dir: &Fd, path: &[u8]) cont k {
+        let w = slot_new(self.s);
+        slot_submit(self.s, w, k, op_mkdirat(dir, path))
+    }
+    once fn remove_errno(dir: &Fd, path: &[u8]) cont k {
+        let w = slot_new(self.s);
+        slot_submit(self.s, w, k, op_removeat(dir, path))
+    }
+    once fn rename_errno(dir: &Fd, from: &[u8], to: &[u8]) cont k {
+        let w = slot_new(self.s);
+        slot_submit(self.s, w, k, op_renameat(dir, from, to))
+    }
+    once fn list_errno(dir: &Fd, b: &mut [u8], at: usize) cont k {
+        let w = slot_new(self.s);
+        slot_submit(self.s, w, k, op_list(dir, b, at))
+    }
+    once fn metadata_errno(dir: &Fd, path: &[u8], b: &mut [u8]) cont k {
+        let w = slot_new(self.s);
+        slot_submit(self.s, w, k, op_statat(dir, path, 1, b))
+    }
+    once fn symlink_metadata_errno(dir: &Fd, path: &[u8], b: &mut [u8]) cont k {
+        let w = slot_new(self.s);
+        slot_submit(self.s, w, k, op_statat(dir, path, 0, b))
+    }
+    once fn fd_metadata_errno(f: &Fd, b: &mut [u8]) cont k {
+        let w = slot_new(self.s);
+        slot_submit(self.s, w, k, op_fstat(f, b))
+    }
+    once fn read_link_errno(dir: &Fd, path: &[u8], b: &mut [u8]) cont k {
+        let w = slot_new(self.s);
+        slot_submit(self.s, w, k, op_readlinkat(dir, path, b))
+    }
+    once fn symlink_errno(dir: &Fd, original: &[u8], link: &[u8]) cont k {
+        let w = slot_new(self.s);
+        slot_submit(self.s, w, k, op_symlinkat(dir, original, link))
+    }
+    linear fn close_errno(fd: Fd) cont k {
+        let w = slot_new(self.s);
+        slot_submit(self.s, w, k, op_close(fd));
+        ()
+    }
+    finally {
+        loop {
+            if slot_next(self.s) {
+                let k = slot_take(self.s);
+                resume k(());
+                slot_done(self.s)
+            } else if slot_inflight(self.s) > 0 {
+                let _n = slot_reap(self.s);
+                ()
+            } else {
+                break
+            }
+        };
+        slot_drop(self.s)
+    }
+}

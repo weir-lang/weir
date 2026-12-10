@@ -1,0 +1,45 @@
+// `std::buf`'s `position` over a table of owned entries, from two threads beside each other
+// under a lock: the callback writes nothing its parameter type names, so neither search writes
+// the table's region (decision 870).
+use std::buf::{Buf};
+
+struct Entry {
+    key: u8,
+    val: Buf<u8>,
+}
+
+fn find(t: &Buf<Entry>, key: u8) -> Option<usize> {
+    t.position(|e: &Entry| e.key == key)
+}
+
+effect Run {
+    fn run() -> Int;
+}
+
+handler Workers: shared cross for Run with th: Threads, Alloc, Lock {
+    fn run() {
+        let m = mutex(Buf::with_capacity(2));
+        m.with_lock(|t| {
+            t.push(Entry { key: 3, val: Buf::with_capacity(1) });
+            t.push(Entry { key: 7, val: Buf::with_capacity(1) })
+        });
+        par[th] _i in 0..2 {
+            m.with_lock(|t| {
+                let _ = find(&*t, 7);
+            });
+        }
+        m.with_lock(
+            |t| match find(&*t, 7) {
+                Some(i) => if i == 1 { 1 } else { 2 },
+                None => 0,
+            },
+        )
+    }
+}
+
+fn main() -> Int with Threads, Alloc, Lock {
+    with Workers { run() }
+}
+
+//> outcome: value 1
+//> trace:

@@ -1,0 +1,798 @@
+//! The item grammar: `use` declarations and items, from effects and limits to handlers, traits
+//! and impls, with their members and the clauses a signature writes (`requires`, `ensures`,
+//! `where`, `invariant`). It calls the cursor, the type grammar and the expression grammar.
+
+use super::ty::{BOUND_COMPONENTS, TpSite};
+use super::*;
+
+/// Core W's type names, and `Self`, which names an impl's own type.
+fn type_keyword(name: &str) -> bool {
+    name == "Self" || TYPE_KEYWORDS.contains(&name)
+}
+
+/// The attributes written after a handler's `:`.
+const HANDLER_ATTRS: &[&str] = &[
+    "shared", "strict", "cross", "fix", "destruct", "link", "model",
+];
+
+impl<'s> Parser<'s> {
+    pub(super) fn file(&mut self) -> Node {
+        let lo = self.all_toks.first().map_or(0, |t| t.lo);
+        while self.is_kw("use") {
+            self.member(Self::recover_top, |p| {
+                p.use_decl()?;
+                Ok(SyntaxKind::Use)
+            });
+        }
+        while !self.is_eof() {
+            self.doc_member(Self::recover_top, Self::item);
+        }
+        self.flush_all();
+        let hi = self.all_toks.last().map_or(0, |t| t.hi);
+        Node::new(SyntaxKind::File, std::mem::take(&mut self.children), lo, hi)
+    }
+
+    fn use_decl(&mut self) -> PResult<()> {
+        self.expect_kw("use")?;
+        self.ident()?;
+        while self.eat_sym(Sym::ColonColon) {
+            if self.is_sym(Sym::LBrace) {
+                self.sub(SyntaxKind::UseList, |p| {
+                    p.comma_list(Sym::LBrace, Sym::RBrace, |p| {
+                        p.ident()?;
+                        p.use_alias()
+                    })
+                })?;
+                return self.expect_sym(Sym::Semi);
+            }
+            self.ident()?;
+        }
+        self.use_alias()?;
+        self.expect_sym(Sym::Semi)
+    }
+
+    /// `as name` after an imported item or module: the name the import binds instead of its
+    /// own (reference.md §8.1); nothing when no `as` comes next.
+    fn use_alias(&mut self) -> PResult<()> {
+        if !self.is_kw("as") {
+            return Ok(());
+        }
+        self.sub(SyntaxKind::UseAlias, |p| {
+            p.bump_kw();
+            if p.is_kw("_") {
+                return p.err_here(
+                    "`as _` imports nothing: Weir needs no `use` of a trait to call its methods, so drop the import",
+                );
+            }
+            p.decl_name("import alias")
+        })
+    }
+
+    pub(super) fn item(&mut self) -> PResult<SyntaxKind> {
+        let mut has_on_abort = false;
+        if self.is_sym(Sym::Hash) && self.word_at(2) == "test" {
+            // On any item: S-Test, not S-Parse, names a misplaced one (systems.md §13.1).
+            self.sub(SyntaxKind::TestAttr, |p| {
+                p.bump();
+                p.expect_sym(Sym::LBracket)?;
+                p.expect_kw("test")?;
+                p.expect_sym(Sym::RBracket)
+            })?;
+        } else if self.is_sym(Sym::Hash) {
+            self.sub(SyntaxKind::OnAbortAttr, |p| {
+                p.bump();
+                p.expect_sym(Sym::LBracket)?;
+                p.expect_kw("on_abort")?;
+                p.expect_sym(Sym::Assign)?;
+                p.ident()?;
+                p.expect_sym(Sym::RBracket)
+            })?;
+            has_on_abort = true;
+        }
+        let public = self.eat_kw("pub");
+        // `const fn` (R-Comptime clause 8): the `const` stays in the item's node.
+        if self.is_kw("const") && self.word_at(1) == "fn" {
+            self.bump_kw();
+        }
+        if has_on_abort && !self.is_kw("struct") {
+            return self.err_here("`#[on_abort = …]` applies only to struct declarations");
+        }
+        let (kind, decl): (SyntaxKind, fn(&mut Self) -> PResult<()>) = match self.word() {
+            "effect" => (SyntaxKind::Effect, Self::effect_decl),
+            "limit" => (SyntaxKind::LimitItem, Self::limit_item),
+            "bound" => {
+                let at = self.span();
+                let msg = "a limit is declared `limit NAME = …;`: `bound` is its old keyword";
+                self.old_form(at, msg, ("write `limit`", true), vec![(at, "limit".into())]);
+                (SyntaxKind::LimitItem, Self::limit_item)
+            }
+            "struct" => (SyntaxKind::Struct, Self::struct_decl),
+            "enum" => (SyntaxKind::Enum, Self::enum_decl),
+            "fn" => (SyntaxKind::Fn, |p| p.fn_decl(false, false)),
+            "extern" => (SyntaxKind::Extern, Self::extern_decl),
+            "handler" => (SyntaxKind::Handler, Self::handler_decl),
+            "trait" => (SyntaxKind::Trait, Self::trait_decl),
+            "impl" if public => return self.err_here("`pub` is not written on `impl`"),
+            "impl" => (SyntaxKind::Impl, Self::impl_decl),
+            "const" => (SyntaxKind::Const, Self::const_decl),
+            "type" => {
+                return self.err_here(
+                    "Weir has no type aliases: write the type itself, or a struct wrapping it",
+                );
+            }
+            _ => {
+                return self.expected(
+                    "an item (`effect`, `limit`, `struct`, `enum`, `fn`, `extern`, `handler`, `trait`, `impl` or `const`)",
+                );
+            }
+        };
+        self.bump_kw();
+        decl(self)?;
+        Ok(kind)
+    }
+
+    /// `{ member… }` of an effect, handler, trait or `impl`: each member recovers on its own.
+    fn members(&mut self, mut member: impl FnMut(&mut Self)) -> PResult<()> {
+        self.expect_sym(Sym::LBrace)?;
+        while !self.eat_sym(Sym::RBrace) {
+            if self.is_eof() {
+                return self.expected("`}`");
+            }
+            member(self);
+        }
+        Ok(())
+    }
+
+    fn effect_decl(&mut self) -> PResult<()> {
+        self.decl_name("effect")?;
+        self.opt_tparams(TpSite::Effect)?;
+        if self.eat_sym(Sym::Colon) {
+            self.qual_name()?;
+            while self.eat_sym(Sym::Plus) {
+                self.qual_name()?;
+            }
+        }
+        if self.is_kw("default") {
+            self.effect_default()?;
+        }
+        self.members(|p| {
+            p.doc_member(Self::recover_stmt, |p| {
+                p.op_decl()?;
+                Ok(SyntaxKind::Op)
+            })
+        })
+    }
+
+    /// `default battr+` of an effect, before its body: each one of the six policy attributes,
+    /// at most once (surface.md §3).
+    fn effect_default(&mut self) -> PResult<()> {
+        self.sub(SyntaxKind::EffectDefault, |p| {
+            p.bump_kw();
+            let mut seen = Vec::new();
+            loop {
+                let w = p.word();
+                if !POLICY_ATTRS.contains(&w) {
+                    if seen.is_empty() {
+                        return p.expected("a bound attribute (`shared`, `portable`, `any`, `migrates`, `local` or `cross`)");
+                    }
+                    return Ok(());
+                }
+                let (a, span) = p.ident()?;
+                if seen.contains(&a) {
+                    return p.err(span, format!("duplicate bound attribute `{a}`"));
+                }
+                seen.push(a);
+            }
+        })
+    }
+
+    fn op_decl(&mut self) -> PResult<()> {
+        if Kind::from_name(self.word()).is_some() {
+            self.kind()?;
+        }
+        self.expect_kw("fn")?;
+        self.ident()?;
+        self.comma_list(Sym::LParen, Sym::RParen, |p| {
+            p.sub(SyntaxKind::OpParam, |p| {
+                p.ident()?;
+                p.expect_sym(Sym::Colon)?;
+                if p.is_kw("held") && p.is_sym_at(1, Sym::LParen) {
+                    // `held(g)`: the task joins the group of the op's parameter `g: &Group`
+                    // (core.md R-Held clause 11).
+                    p.bump_kw();
+                    p.expect_sym(Sym::LParen)?;
+                    p.ident()?;
+                    p.expect_sym(Sym::RParen)?;
+                } else if (p.is_kw("held") && matches!(p.word_at(1), "fn" | "for"))
+                    || (p.is_kw("keep") && p.is_sym_at(1, Sym::Amp))
+                {
+                    p.bump_kw();
+                }
+                p.ty()
+            })
+        })?;
+        if self.eat_sym(Sym::Arrow) {
+            self.ty()?;
+        }
+        if self.is_kw("requires") {
+            return self.err_here("an effect op takes no `requires`: its handlers' clauses are its bodies, and version 1 declares entry facts on functions only (R-EntryFact)");
+        }
+        self.opt_ensures()?;
+        self.expect_sym(Sym::Semi)
+    }
+
+    /// `limit NAME = BEXPR;`, after `limit`. A component keyword names no limit: `within names …`
+    /// would read as the component.
+    fn limit_item(&mut self) -> PResult<()> {
+        if BOUND_COMPONENTS.contains(&self.word()) {
+            let w = self.word();
+            return self.err_here(format!(
+                "`{w}` is a limit component; it cannot name a limit"
+            ));
+        }
+        self.decl_name("limit")?;
+        self.expect_sym(Sym::Assign)?;
+        self.bound_expr()?;
+        self.expect_sym(Sym::Semi)
+    }
+
+    /// `const NAME: ty = e;`, after `const`.
+    fn const_decl(&mut self) -> PResult<()> {
+        self.decl_name("const")?;
+        self.expect_sym(Sym::Colon)?;
+        self.ty()?;
+        self.expect_sym(Sym::Assign)?;
+        self.expr()?;
+        self.expect_sym(Sym::Semi)
+    }
+
+    fn type_attrs(&mut self, what: &str) -> PResult<()> {
+        if !self.eat_sym(Sym::Colon) {
+            return Ok(());
+        }
+        let mut seen = Vec::new();
+        let mut has_destr = false;
+        let mut has_align = false;
+        while !self.is_sym(Sym::LBrace) && !self.is_kw("invariant") && !self.is_eof() {
+            if self.is_kw("align") && self.is_sym_at(1, Sym::LParen) {
+                if has_align {
+                    return self.err_here(format!("duplicate {what} attribute `align`"));
+                }
+                has_align = true;
+                self.sub(SyntaxKind::AlignAttr, |p| {
+                    p.bump_kw();
+                    p.expect_sym(Sym::LParen)?;
+                    if !matches!(p.peek().kind, TokenKind::Int(_, None)) {
+                        return p.expected("an integer literal (the alignment)");
+                    }
+                    p.bump();
+                    p.expect_sym(Sym::RParen)
+                })?;
+                continue;
+            }
+            if what == "struct" && self.is_kw("unsafe") {
+                if seen.contains(&None) {
+                    return self.err_here(format!("duplicate {what} attribute `unsafe portable`"));
+                }
+                seen.push(None);
+                self.sub(SyntaxKind::UnsafePortable, |p| {
+                    p.bump_kw();
+                    p.expect_kw("portable")?;
+                    p.opt_list(Sym::LParen, Sym::RParen, |p| p.ident().map(|_| ()))
+                })?;
+                continue;
+            }
+            let m = self.begin();
+            let ident = self.ident();
+            self.end(m, SyntaxKind::Attr);
+            let (a, span) = ident?;
+            match Attr::from_name(a) {
+                Some(Attr::Forget | Attr::Destruct | Attr::Linear) => {
+                    if has_destr {
+                        return self.err(span, format!("duplicate {what} attribute `{a}`"));
+                    }
+                    has_destr = true;
+                }
+                Some(attr @ (Attr::Fix | Attr::Affine | Attr::Copy)) => {
+                    if seen.contains(&Some(attr)) {
+                        return self.err(span, format!("duplicate {what} attribute `{a}`"));
+                    }
+                    seen.push(Some(attr));
+                }
+                None => return self.err(span, format!("unknown {what} attribute `{a}`")),
+            }
+        }
+        if !has_destr && !has_align && seen.is_empty() {
+            return self.expected(&format!("{what} attribute"));
+        }
+        Ok(())
+    }
+
+    fn struct_decl(&mut self) -> PResult<()> {
+        self.decl_name("struct")?;
+        self.opt_tparams(TpSite::Plain)?;
+        self.type_attrs("struct")?;
+        self.opt_invariant()?;
+        if self.is_sym(Sym::Semi) {
+            return self.err_here(
+                "a struct with no fields is written with braces, `struct Name {}`, and its value `Name {}`",
+            );
+        }
+        self.comma_list(Sym::LBrace, Sym::RBrace, |p| {
+            p.doc_sub(SyntaxKind::Param, |p| {
+                p.eat_kw("pub");
+                p.field()
+            })
+        })?;
+        if self.is_kw("drop") {
+            self.sub(SyntaxKind::DropGlue, |p| {
+                p.bump_kw();
+                p.opt_within()?;
+                p.opt_row()?;
+                p.body()
+            })?;
+        }
+        Ok(())
+    }
+
+    fn enum_decl(&mut self) -> PResult<()> {
+        self.decl_name("enum")?;
+        self.opt_tparams(TpSite::Plain)?;
+        self.type_attrs("enum")?;
+        self.comma_list(Sym::LBrace, Sym::RBrace, |p| {
+            p.doc_sub(SyntaxKind::Variant, |p| {
+                // `from V(X)`: a conversion variant (surface.md §3); `from` is contextual.
+                if p.is_kw("from") && p.peek_at(1).kind == TokenKind::Ident {
+                    p.bump_kw();
+                }
+                p.decl_name("variant")?;
+                p.opt_list(Sym::LParen, Sym::RParen, Self::ty)
+            })
+        })
+    }
+
+    /// A `fn` item or an impl's method; `trait_impl`: a method of `impl Tr for T`, which
+    /// lowers to a clause of the trait's effect and takes no `requires` or `ensures`
+    /// (R-EntryFact, R-EnsureFact, version 1).
+    fn fn_decl(&mut self, allow_recv: bool, trait_impl: bool) -> PResult<()> {
+        self.ident()?;
+        self.opt_tparams(TpSite::Plain)?;
+        self.params_with_recv(allow_recv)?;
+        let mut ends_fn = None;
+        if self.eat_sym(Sym::Arrow) {
+            self.ty()?;
+            ends_fn = self.ty_ending_in_fn();
+        }
+        if let Some(ret) = ends_fn
+            && self.is_kw("within")
+        {
+            let msg = "this `within` follows a `fn` type whose limit slot is closed: parenthesise the return type to give the function a limit";
+            let edits = vec![
+                (self.point(ret.lo), "(".to_string()),
+                (self.point(ret.hi), ")".to_string()),
+            ];
+            self.old_form(
+                self.span(),
+                msg,
+                ("parenthesise the return type", true),
+                edits,
+            );
+        }
+        self.opt_within()?;
+        self.opt_row()?;
+        let requires = self.is_kw("requires").then(|| self.span());
+        self.opt_requires()?;
+        if trait_impl && let Some(at) = requires {
+            let msg = "a trait impl's method takes no `requires`: it is a clause of the trait's effect, which version 1 gives no entry facts, so callers would not be held to it; state the precondition on a function or an inherent method the clause calls, or check it in the body";
+            return self.err(at, msg);
+        }
+        let ensures = self.is_kw("ensures").then(|| self.span());
+        self.opt_ensures()?;
+        if trait_impl && let Some(at) = ensures {
+            let msg = "a trait impl's method takes no `ensures`: it is a clause of the trait's effect, which owes the result facts the trait's method declares; declare them on the trait's method, or on a function or an inherent method the clause calls";
+            return self.err(at, msg);
+        }
+        self.opt_where()?;
+        self.body()
+    }
+
+    /// `requires A, B, …` after a `fn`'s row (R-EntryFact), when there is one.
+    fn opt_requires(&mut self) -> PResult<()> {
+        if !self.is_kw("requires") {
+            return Ok(());
+        }
+        self.sub(SyntaxKind::Requires, |p| {
+            p.bump_kw();
+            p.fact_atoms()
+        })
+    }
+
+    /// `ensures A, B, …` after a `fn`'s `requires` (R-EnsureFact), when there is one.
+    fn opt_ensures(&mut self) -> PResult<()> {
+        if !self.is_kw("ensures") {
+            return Ok(());
+        }
+        self.sub(SyntaxKind::Ensures, |p| {
+            p.bump_kw();
+            p.ensure_atoms()
+        })
+    }
+
+    /// `where X::A: bounds, …` after a `fn`'s `requires` (surface.md §10), when there is one: a
+    /// bound on an associated type, which no type parameter list can write, or `X: bounds`.
+    fn opt_where(&mut self) -> PResult<()> {
+        if !self.is_kw("where") {
+            return Ok(());
+        }
+        self.sub(SyntaxKind::Where, |p| {
+            p.bump_kw();
+            loop {
+                p.sub(SyntaxKind::WherePred, |p| {
+                    p.ident()?;
+                    if p.eat_sym(Sym::ColonColon) {
+                        p.ident()?;
+                    }
+                    p.expect_sym(Sym::Colon)?;
+                    let mut seen = Vec::new();
+                    let mut has_destr = false;
+                    loop {
+                        p.tbound(&mut seen, &mut has_destr)?;
+                        if !p.eat_sym(Sym::Plus) {
+                            return Ok(());
+                        }
+                    }
+                })?;
+                if !p.eat_sym(Sym::Comma) || p.is_sym(Sym::LBrace) {
+                    return Ok(());
+                }
+            }
+        })
+    }
+
+    /// `invariant A, B, …` after a `struct`'s attributes (R-Invariant), when there is one.
+    fn opt_invariant(&mut self) -> PResult<()> {
+        if !self.is_kw("invariant") {
+            return Ok(());
+        }
+        self.sub(SyntaxKind::Invariant, |p| {
+            p.bump_kw();
+            p.fact_atoms()
+        })
+    }
+
+    fn extern_decl(&mut self) -> PResult<()> {
+        if self.peek().kind != TokenKind::Str {
+            return self.expected("ABI string `\"C\"` or `\"C-unwind\"`");
+        }
+        let sp = self.span();
+        let s = self.peek().text(self.src);
+        self.bump();
+        let inner = &s[1..s.len() - 1];
+        if Abi::from_name(inner).is_none() {
+            return self.err(sp, format!("unknown ABI {s}"));
+        }
+        self.expect_kw("fn")?;
+        self.ident()?;
+        self.comma_list(Sym::LParen, Sym::RParen, Self::param)?;
+        if self.eat_sym(Sym::Arrow) {
+            self.ty()?;
+        }
+        if self.is_kw("within") {
+            let at = self.span();
+            (self.errors).push(SurfaceError::new(
+                SRule::Name,
+                at,
+                super::super::EXTERN_TAKES_NO_LIMIT,
+            ));
+            self.opt_within()?;
+        }
+        if self.is_kw("with") {
+            self.sub(SyntaxKind::ExternRow, |p| {
+                p.bump_kw();
+                p.qual_name_list()
+            })?;
+        }
+        if self.is_kw("link") {
+            self.sub(SyntaxKind::ExternLink, |p| {
+                p.bump_kw();
+                if p.peek().kind != TokenKind::Str {
+                    return p.expected("a symbol string after `link`");
+                }
+                p.bump();
+                Ok(())
+            })?;
+            // `;` for no model: an authority extern, whose model is a handler (W-Link clause 2).
+            if self.eat_sym(Sym::Semi) {
+                return Ok(());
+            }
+        }
+        self.body()
+    }
+
+    /// `handler Name<T̄>(fields) [: attrs] for E<τ̄> [in c] [-> T] [with row] { … }`.
+    fn handler_decl(&mut self) -> PResult<()> {
+        self.decl_name("handler")?;
+        self.opt_tparams(TpSite::Handler)?;
+        self.opt_list(Sym::LParen, Sym::RParen, Self::field_param)?;
+        if self.eat_sym(Sym::Colon) {
+            let mut seen = Vec::new();
+            while !self.is_kw("for") && !self.is_eof() {
+                let m = self.begin();
+                let r = (|| {
+                    let (a, span) = self.ident()?;
+                    if seen.contains(&a) {
+                        return self.err(span, format!("duplicate handler attribute `{a}`"));
+                    }
+                    let other = match a {
+                        "link" => Some("model"),
+                        "model" => Some("link"),
+                        _ => None,
+                    };
+                    if let Some(o) = other.filter(|o| seen.contains(o)) {
+                        let msg = format!("a handler is `{o}` or `{a}`, not both");
+                        return self.err(span, msg);
+                    }
+                    seen.push(a);
+                    if HANDLER_ATTRS.contains(&a) {
+                        Ok(())
+                    } else {
+                        self.err(span, format!("unknown handler attribute `{a}`"))
+                    }
+                })();
+                self.end(m, SyntaxKind::HandlerAttr);
+                r?;
+            }
+            if seen.is_empty() {
+                return self.expected("handler attribute");
+            }
+        }
+        self.expect_kw("for")?;
+        self.qual_name()?;
+        self.opt_targs()?;
+        if self.eat_kw("in") {
+            self.sub(SyntaxKind::HandlerServes, Self::name)?;
+        }
+        if self.eat_sym(Sym::Arrow) {
+            self.ty()?;
+        }
+        self.opt_within()?;
+        self.opt_row()?;
+        self.members(|p| {
+            p.doc_member(Self::recover_stmt, |p| {
+                if p.is_kw("finally") {
+                    p.finally_decl()?;
+                    Ok(SyntaxKind::Finally)
+                } else {
+                    p.clause_decl()?;
+                    Ok(SyntaxKind::Clause)
+                }
+            })
+        })
+    }
+
+    fn finally_decl(&mut self) -> PResult<()> {
+        self.bump_kw();
+        if self.eat_sym(Sym::LBracket) {
+            self.ident()?;
+            self.expect_sym(Sym::RBracket)?;
+        }
+        self.body()?;
+        if self.is_kw("finally") {
+            return self.err_here("a handler has at most one `finally` block");
+        }
+        if !self.is_sym(Sym::RBrace) {
+            return self.expected("`}` (`finally` comes after every clause)");
+        }
+        Ok(())
+    }
+
+    /// `[kind] fn op(params) [cont k] { … }`, or the generic clause of an effect-generic
+    /// handler, `fn _<tparams>(op: Op, args: A) -> R { … }` (surface.md §3): only `_` takes type
+    /// parameters and a result type.
+    fn clause_decl(&mut self) -> PResult<()> {
+        if Kind::from_name(self.word()).is_some() && self.word_at(1) == "fn" {
+            self.kind()?;
+        }
+        self.expect_kw("fn")?;
+        let (name, _) = self.ident()?;
+        let generic = name == "_";
+        if !generic && self.is_sym(Sym::Lt) {
+            return self.err_here("only the generic clause `_` takes type parameters");
+        }
+        self.opt_tparams(TpSite::Plain)?;
+        self.comma_list(Sym::LParen, Sym::RParen, Self::clause_param)?;
+        if self.is_sym(Sym::Arrow) {
+            if !generic {
+                let msg = "a clause writes no result type (it is the op's); only the generic clause `_` does";
+                return self.err_here(msg);
+            }
+            self.bump();
+            self.ty()?;
+        }
+        if self.eat_kw("cont") {
+            self.ident()?;
+        }
+        self.body()
+    }
+
+    fn trait_decl(&mut self) -> PResult<()> {
+        self.decl_name("trait")?;
+        self.opt_tparams(TpSite::Plain)?;
+        self.members(|p| {
+            p.doc_member(Self::recover_stmt, |p| {
+                if p.eat_kw("type") {
+                    p.decl_name("associated type")?;
+                    p.expect_sym(Sym::Semi)?;
+                    return Ok(SyntaxKind::AssocType);
+                }
+                if p.is_kw("row") && p.peek_at(1).kind == TokenKind::Ident {
+                    p.bump_kw();
+                    p.decl_name("associated row")?;
+                    p.expect_sym(Sym::Semi)?;
+                    return Ok(SyntaxKind::AssocRow);
+                }
+                if p.is_kw("const") && p.word_at(1) == "fn" {
+                    return p.err_here("a trait method takes no `const`: another package's `const` calls a `pub const fn`, which a trait's method is not");
+                }
+                if p.eat_kw("const") {
+                    p.decl_name("const")?;
+                    p.expect_sym(Sym::Colon)?;
+                    p.ty()?;
+                    if p.eat_sym(Sym::Assign) {
+                        p.expr()?;
+                    }
+                    p.expect_sym(Sym::Semi)?;
+                    return Ok(SyntaxKind::Const);
+                }
+                p.expect_kw("fn")?;
+                p.ident()?;
+                p.opt_tparams(TpSite::Plain)?;
+                p.params_with_recv(true)?;
+                if p.eat_sym(Sym::Arrow) {
+                    p.ty()?;
+                }
+                let terminates = p.span();
+                let terminates = p.eat_kw("terminates").then_some(terminates);
+                p.opt_within()?;
+                p.opt_row()?;
+                let requires = p.is_kw("requires");
+                p.opt_requires()?;
+                p.opt_ensures()?;
+                let wheres = p.is_kw("where");
+                p.opt_where()?;
+                if p.is_sym(Sym::LBrace) {
+                    if let Some(at) = terminates {
+                        return p.err(at, "a provided method is not `terminates`: only a required one is");
+                    }
+                    p.body()?;
+                    return Ok(SyntaxKind::ImplMethod);
+                }
+                if requires || wheres {
+                    let msg = "a required trait method takes no `requires` and no `where`: bound its type parameters in place (`fn from_iter<I: Iterator<Item = T>>(iter: I) -> Self;`), or give it a body to make it a provided method";
+                    return p.err_here(msg);
+                }
+                p.expect_sym(Sym::Semi)?;
+                Ok(SyntaxKind::TraitMethod)
+            })
+        })
+    }
+
+    /// After `impl`: `[<σ̄>] [H<σ̄>] [Tr<τ̄> for] ty`, then the methods or `= H;`.
+    fn impl_decl(&mut self) -> PResult<()> {
+        let outer = self.is_sym(Sym::Lt);
+        self.opt_tparams(TpSite::Plain)?;
+        if self.has_impl_name() {
+            if outer {
+                return self.err_here("a named impl writes its type parameters after its name");
+            }
+            self.sub(SyntaxKind::ImplName, |p| {
+                p.decl_name("impl")?;
+                p.opt_tparams(TpSite::Plain)
+            })?;
+        }
+        let trait_impl = self.has_trait_for();
+        if trait_impl {
+            self.sub(SyntaxKind::ImplTrait, |p| {
+                p.qual_name()?;
+                p.opt_targs()?;
+                p.expect_kw("for")
+            })?;
+        }
+        self.ty()?;
+        if self.is_sym(Sym::Assign) {
+            self.sub(SyntaxKind::ImplAlias, |p| {
+                p.bump();
+                p.qual_name()
+            })?;
+            return self.expect_sym(Sym::Semi);
+        }
+        self.members(|p| {
+            p.doc_member(Self::recover_stmt, |p| {
+                if p.eat_kw("type") {
+                    p.decl_name("associated type")?;
+                    p.expect_sym(Sym::Assign)?;
+                    p.ty()?;
+                    p.expect_sym(Sym::Semi)?;
+                    return Ok(SyntaxKind::AssocType);
+                }
+                p.eat_kw("pub");
+                if p.is_kw("const") && p.word_at(1) == "fn" {
+                    if trait_impl {
+                        return p.err_here("a trait impl's method takes no `const`: another package's `const` calls a `pub const fn`, which a clause of the trait's effect is not");
+                    }
+                    p.bump_kw();
+                } else if p.eat_kw("const") {
+                    p.const_decl()?;
+                    return Ok(SyntaxKind::Const);
+                }
+                p.expect_kw("fn")?;
+                p.fn_decl(true, trait_impl)?;
+                Ok(SyntaxKind::ImplMethod)
+            })
+        })
+    }
+
+    /// Lookahead in `impl`: whether `Ident [<...>] Ident` (an impl's name, then its trait)
+    /// starts here.
+    fn has_impl_name(&self) -> bool {
+        if self.peek().kind != TokenKind::Ident || type_keyword(self.word()) {
+            return false;
+        }
+        let n = self.path_end(0);
+        let after = match self.angle_end(n) {
+            Some(n) => n + 1,
+            None => n,
+        };
+        let w = self.word_at(after);
+        !w.is_empty() && w != "for" && w != "in"
+    }
+
+    /// The offset just past `ident (:: ident)*` starting at offset `n`.
+    fn path_end(&self, mut n: usize) -> usize {
+        n += 1;
+        while self.is_sym_at(n, Sym::ColonColon) && self.peek_at(n + 1).kind == TokenKind::Ident {
+            n += 2;
+        }
+        n
+    }
+
+    /// The offset of the `>` closing a `<` at offset `n`, when one is there; a `drops {…}`
+    /// bound's braces lie inside.
+    fn angle_end(&self, n: usize) -> Option<usize> {
+        if !self.is_sym_at(n, Sym::Lt) {
+            return None;
+        }
+        let mut n = n;
+        let mut depth = 0i32;
+        while self.pos + n < self.non_trivia.len() {
+            match &self.peek_at(n).kind {
+                TokenKind::Sym(Sym::Lt) => depth += 1,
+                TokenKind::Sym(Sym::Gt) => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(n);
+                    }
+                }
+                TokenKind::Sym(Sym::LBrace) if self.word_at(n.saturating_sub(1)) != "drops" => {
+                    return None;
+                }
+                TokenKind::Sym(Sym::Semi) | TokenKind::Eof => return None,
+                _ => {}
+            }
+            n += 1;
+        }
+        None
+    }
+
+    /// Lookahead in `impl`: whether `path [<...>] for` precedes the target type.
+    fn has_trait_for(&self) -> bool {
+        if self.peek().kind != TokenKind::Ident || type_keyword(self.word()) {
+            return false;
+        }
+        let n = self.path_end(0);
+        match self.angle_end(n) {
+            Some(n) => self.word_at(n + 1) == "for",
+            None => self.word_at(n) == "for",
+        }
+    }
+}

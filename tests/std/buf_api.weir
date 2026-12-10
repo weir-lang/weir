@@ -1,0 +1,193 @@
+// `Buf`'s methods of round r10450 at their boundaries: empty, one element, at capacity, and past
+// it. `from_slice`, `first`/`last` (and `_mut`), `push_mut`, `append`, `extend`, `fill`,
+// `rotate_left`/`rotate_right` against a rotation by index, `resize` and `resize_with` both
+// ways, `shrink_to_fit`, `starts_with`/`ends_with`. Owned elements (`Word`, which traces `dN`
+// when destroyed, N its length) are moved by `append`, `extend`, `rotate_*` and `resize` and
+// dropped by `resize`, each destroyed once: a leak ends the run in `violation[explicit-drop]`,
+// a double drop in a `raw` or `region-liveness` violation.
+use std::buf::{Buf};
+use std::clone::{Clone};
+use std::string::{String, println};
+use std::test::{assert, assert_eq};
+
+struct Word {
+    s: String,
+} drop {
+    let n = self.s.byte_len();
+    if n == 1 { event("d1") } else if n == 2 { event("d2") } else { event("d3") }
+}
+
+impl Clone for Word {
+    fn clone(&self) -> Word with Alloc {
+        Word { s: self.s.clone() }
+    }
+}
+
+fn word(s: Str) -> Word with Alloc {
+    Word { s: String::from_str(s) }
+}
+
+// The lengths of the words, as digits: `[a, bb]` is 12.
+fn lens(v: &Buf<Word>) -> Int {
+    let n = 0;
+    for w in v { n = n *% 10 +% w.s.byte_len().wrap::<Int>() };
+    n
+}
+
+fn digits(v: &Buf<Int>) -> Int {
+    let n = 0;
+    for x in v { n = n *% 10 +% *x };
+    n
+}
+
+fn ints(n: Int) -> Buf<Int> with Alloc, Panic {
+    let v: Buf<Int> = Buf::new();
+    for i in 1..n + 1 { v.push(i) };
+    v
+}
+
+fn rotations() with Alloc, Panic {
+    // Every split of every length up to 20, against the element at `(i + mid) % n`.
+    for n in 0..21usize {
+        for mid in 0..n + 1 {
+            let v: Buf<usize> = Buf::new();
+            for i in 0..n { v.push(i) };
+            let w: Buf<usize> = Buf::new();
+            for i in 0..n { w.push(i) };
+            if mid <= v.len() { v.rotate_left(mid) };
+            if mid <= w.len() { w.rotate_right(mid) };
+            for i in 0..n {
+                assert_eq(v[i], (i + mid) % n);
+                assert_eq(w[i], (i + n - mid) % n);
+            }
+        }
+    }
+}
+
+fn main() -> Int with Alloc, Panic, Stdout {
+    // `from_slice`: empty, one, many; no spare capacity.
+    let src = ints(5);
+    let e: Buf<Int> = Buf::from_slice(&src[0..0]);
+    assert(e.is_empty(), "from an empty slice");
+    let one: Buf<Int> = Buf::from_slice(&src[4..5]);
+    assert_eq(digits(&one), 5);
+    let all: Buf<Int> = Buf::from_slice(&src[..]);
+    assert_eq(digits(&all), 12345);
+    assert_eq(all.capacity(), 5);
+
+    // `first`, `last` and their `_mut` forms.
+    let v: Buf<Int> = Buf::new();
+    assert(v.first().is_none(), "first of empty");
+    assert(v.last().is_none(), "last of empty");
+    assert(v.first_mut().is_none(), "first_mut of empty");
+    assert(v.last_mut().is_none(), "last_mut of empty");
+    v.push(4);
+    assert_eq(*v.first().expect("one"), 4);
+    assert_eq(*v.last().expect("one"), 4);
+    v.push(6);
+    if let Some(x) = v.first_mut() { *x = 3 };
+    if let Some(x) = v.last_mut() { *x = 7 };
+    assert_eq(digits(&v), 37);
+
+    // `push_mut` at capacity (it grows) and below it.
+    let p: Buf<Word> = Buf::with_capacity(1);
+    p.push_mut(word("a")).s.push_str("b");
+    p.push_mut(word("c")).s.push_str("dd");
+    assert_eq(lens(&p), 23);
+
+    // `append`: from empty, into empty, owned elements move and `other` keeps its storage.
+    let a: Buf<Word> = Buf::new();
+    let b: Buf<Word> = Buf::new();
+    a.append(&mut b);
+    assert(a.is_empty(), "empty into empty");
+    b.push(word("a"));
+    b.push(word("bb"));
+    let cap = b.capacity();
+    a.append(&mut b);
+    assert_eq(lens(&a), 12);
+    assert(b.is_empty(), "append empties other");
+    assert_eq(b.capacity(), cap);
+    b.push(word("ccc"));
+    a.append(&mut b);
+    assert_eq(lens(&a), 123);
+
+    // `extend` from an owning iterator and a copying one.
+    let c: Buf<Word> = Buf::new();
+    c.extend(a.into_iter());
+    assert_eq(lens(&c), 123);
+    let d: Buf<Int> = Buf::new();
+    d.extend(src.iter().copied());
+    d.extend(src.iter().copied().take(0));
+    assert_eq(digits(&d), 12345);
+
+    // `fill`: empty and full.
+    let f: Buf<Int> = Buf::new();
+    f.fill(9);
+    assert(f.is_empty(), "fill of empty");
+    d.fill(2);
+    assert_eq(digits(&d), 22222);
+
+    // `rotate_left` and `rotate_right` on owned elements, then against the reference.
+    if c.len() == 3 {
+        c.rotate_left(1);
+        assert_eq(lens(&c), 231);
+        c.rotate_right(1);
+        assert_eq(lens(&c), 123);
+        c.rotate_left(0);
+        c.rotate_left(3);
+        assert_eq(lens(&c), 123);
+    };
+    rotations();
+    event("resize");
+
+    // `resize`: shorter drops the tail and `x`; longer clones `x`, `x` itself last.
+    c.resize(1, word("bb"));
+    assert_eq(lens(&c), 1);
+    c.resize(4, word("ccc"));
+    assert_eq(lens(&c), 1333);
+    c.resize(4, word("a"));
+    assert_eq(lens(&c), 1333);
+    let r: Buf<Word> = Buf::new();
+    r.resize(0, word("a"));
+    assert(r.is_empty(), "resize of empty to empty");
+    event("resize_with");
+    r.resize_with(2, || word("bb"));
+    assert_eq(lens(&r), 22);
+    r.resize_with(1, || word("a"));
+    assert_eq(lens(&r), 2);
+
+    // `shrink_to_fit`: empty, exact, spare.
+    let s: Buf<Int> = Buf::with_capacity(8);
+    s.shrink_to_fit();
+    assert_eq(s.capacity(), 0);
+    s.push(1);
+    s.push(2);
+    s.push(3);
+    s.shrink_to_fit();
+    assert_eq(s.capacity(), 3);
+    assert_eq(digits(&s), 123);
+    s.shrink_to_fit();
+    assert_eq(s.capacity(), 3);
+
+    // `starts_with` and `ends_with`: empty pattern, whole, longer, mismatch at each end.
+    assert(src.starts_with(&src[0..0]), "empty prefix");
+    assert(src.ends_with(&src[0..0]), "empty suffix");
+    assert(src.starts_with(&src[..]), "whole prefix");
+    assert(src.ends_with(&src[..]), "whole suffix");
+    assert(src.starts_with(&all[0..2]), "12 starts 12345");
+    assert(!src.starts_with(&all[1..3]), "23 does not start 12345");
+    assert(src.ends_with(&all[3..5]), "45 ends 12345");
+    assert(!src.ends_with(&all[2..4]), "34 does not end 12345");
+    let longer = ints(6);
+    assert(!src.starts_with(&longer[..]), "longer prefix");
+    assert(!src.ends_with(&longer[..]), "longer suffix");
+    let empty: Buf<Int> = Buf::new();
+    assert(!empty.starts_with(&src[0..1]), "empty buffer");
+    println(&f"{lens(&c)} {lens(&r)}");
+    event("end");
+    0
+}
+
+//> 1333 2
+//> outcome: value 0
+//> trace: resize, d3, d2, d2, d1, d1, resize_with, d2, end, d2, d1, d3, d3, d3, d2, d3

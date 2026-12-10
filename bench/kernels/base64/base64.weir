@@ -1,0 +1,64 @@
+// std::base64 against the Rust crates `base64` and `base64-simd` (rust/src/main.rs): `<op>
+// <size> <n>` runs `n` rounds of `op` (`encode` or `decode`) over `size` xorshift bytes in the
+// standard alphabet, each round clearing one reused output buffer and appending to it, then
+// prints `outcome: value <x>`, `x` the output lengths summed plus the last output's byte sum.
+// A `decode` round decodes the encoding of the bytes, made once.
+use std::base64::{Standard};
+use std::buf::{Buf};
+use std::bytes::{parse_int};
+use std::env::{arg};
+use std::string::{String, eprintln};
+
+fn input(n: usize) -> Buf<u8> with Alloc {
+    let b: Buf<u8> = Buf::with_capacity(n);
+    let x: u64 = 88172645463325252;
+    for _i in 0..n {
+        x ^= (x << 13);
+        x ^= (x >> 7);
+        x ^= (x << 17);
+        b.push((x >> 32).wrap::<u8>());
+    }
+    b
+}
+
+fn fold(b: &[u8]) -> i64 {
+    let s: i64 = 0;
+    for i in 0..b.len() { s = s +% i64::from(b[i]) };
+    s
+}
+
+fn fail(msg: Str) -> ExitCode with Stderr {
+    eprintln(&msg);
+    ExitCode { code: 2 }
+}
+
+fn main() -> ExitCode with Env, Alloc, Stdout, Stderr {
+    let Some(op) = arg(0) else { return fail("usage: <encode|decode> <size> <n>") };
+    let Some(a) = arg(1) else { return fail("no size") };
+    let Ok(size) = parse_int(a.as_bytes()) else { return fail("size is not a number") };
+    let Some(a) = arg(2) else { return fail("no n") };
+    let Ok(n) = parse_int(a.as_bytes()) else { return fail("n is not a number") };
+    let src = input(size.wrap::<usize>());
+    let text: Buf<u8> = Buf::new();
+    Standard.encode(src.as_bytes(), &mut text);
+    let out: Buf<u8> = Buf::new();
+    let acc: i64 = 0;
+    if op.as_bytes() == b"encode" {
+        for _ in 0..n {
+            out.clear();
+            Standard.encode(src.as_bytes(), &mut out);
+            acc +%= out.len().wrap::<i64>();
+        }
+    } else if op.as_bytes() == b"decode" {
+        for _ in 0..n {
+            out.clear();
+            if Standard.decode(text.as_bytes(), &mut out).is_err() { return fail("not decoded") };
+            acc +%= out.len().wrap::<i64>();
+        }
+    } else {
+        return fail("no such op")
+    };
+    let s: String = f"outcome: value {acc +% fold(out.as_bytes())}";
+    s.println();
+    ExitCode::SUCCESS
+}

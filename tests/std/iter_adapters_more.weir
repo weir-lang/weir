@@ -1,0 +1,127 @@
+// `std::iter`'s adapters of decision 10544: `filter_map`, `flat_map`, `flatten`, `peekable`
+// (`peek`, `next_if`), `scan`, `inspect`, `map_while`, `fuse` and `cloned`. Each is lazy: making
+// one pulls nothing (the trace shows no item before the marker after it), and a pull pulls its
+// source only as far as its item needs (`seen` traces each source item as it is pulled). `scan`
+// and `map_while` pull nothing after their first `None`; `fuse` answers `None` for good after a
+// source's first. Owned `String`s pass through `filter_map`, `flat_map`, `peekable` and `scan`
+// from a `Buf::into_iter`, the ones passed over dropped there.
+use std::buf::{Buf};
+use std::iter::{Iterator};
+use std::string::{String};
+use std::test::{assert, assert_eq};
+
+fn seen(x: Int) -> Int {
+    event(match x {
+        1 => "1",
+        2 => "2",
+        3 => "3",
+        4 => "4",
+        5 => "5",
+        6 => "6",
+        _ => "?",
+    });
+    x
+}
+
+// Answers `Some` then `None` then `Some` again: what `fuse` stops.
+struct Flaky {
+    n: Int,
+}
+
+impl Iterator for Flaky {
+    type Item = Int;
+
+    fn next(&mut self) -> Option<Int> {
+        self.n = self.n +% 1;
+        if self.n == 2 { None } else { Some(self.n) }
+    }
+}
+
+fn words() -> Buf<String> with Alloc {
+    let w: Buf<String> = Buf::new();
+    w.push(String::from_str("ab"));
+    w.push(String::from_str(""));
+    w.push(String::from_str("cde"));
+    w
+}
+
+fn main() -> Int with Alloc, Panic {
+    let xs = [1, 2, 3, 4, 5, 6];
+    event("filter_map");
+    let fm = xs.iter().map(|x| seen(*x)).filter_map(
+        |x| if x % 2 == 0 { Some(x * 10) } else { None },
+    );
+    event("made");
+    assert_eq(fm.next(), Some(20));
+    event("flat_map");
+    let deep = (1..4).iter().map(seen).flat_map(|n| (0..n).iter());
+    event("made");
+    assert_eq(deep.next(), Some(0));
+    assert_eq(deep.next(), Some(0));
+    assert_eq(deep.count(), 4usize);
+    assert(deep.next().is_none() && deep.next().is_none(), "flat_map stays ended");
+    let nested: Buf<Buf<Int>> = Buf::new();
+    nested.push(Buf::from_slice(&[1, 2]));
+    nested.push(Buf::new());
+    nested.push(Buf::from_slice(&[3]));
+    let flat: Buf<Int> = nested.into_iter().map(|b| b.into_iter()).flatten().collect();
+    let n_flat = flat.len();
+    assert_eq(flat, Buf::from_slice(&[1, 2, 3]));
+    event("peekable");
+    let p = xs.iter().map(|x| seen(*x)).peekable();
+    event("made");
+    assert_eq(*p.peek().unwrap(), 1);
+    assert_eq(*p.peek().unwrap(), 1);
+    assert_eq(p.next(), Some(1));
+    assert_eq(p.next_if(|x| *x > 5), None);
+    assert_eq(p.next_if(|x| *x == 2), Some(2));
+    assert_eq(p.count(), 4usize);
+    let empty = (0..0).iter().peekable();
+    assert(empty.peek().is_none() && empty.next().is_none(), "an empty peekable");
+    event("scan");
+    let sums: Buf<Int> = xs.iter().map(|x| seen(*x)).scan(0, |acc, x| {
+        *acc = *acc + x;
+        if *acc > 6 { None } else { Some(*acc) }
+    }).collect();
+    assert_eq(sums, Buf::from_slice(&[1, 3, 6]));
+    event("inspect");
+    let n = 0;
+    let total = (1..4).iter().inspect(|x| { n = n + *x }).sum();
+    assert_eq(total * 10 + n, 66);
+    event("map_while");
+    let small: Buf<Int> = xs.iter().map(|x| seen(*x)).map_while(
+        |x| if x < 3 { Some(x) } else { None },
+    ).collect();
+    assert_eq(small, Buf::from_slice(&[1, 2]));
+    event("fuse");
+    let f = (Flaky { n: 0 }).fuse();
+    assert_eq(f.next(), Some(1));
+    assert(f.next().is_none() && f.next().is_none(), "fused");
+    let raw = Flaky { n: 0 };
+    assert(raw.next().is_some() && raw.next().is_none() && raw.next().is_some(), "not fused");
+    let names = words();
+    let copies: Buf<String> = names.iter().cloned().collect();
+    assert_eq(copies.len(), 3usize);
+    assert_eq(copies.iter().map(|s| s.byte_len()).sum(), 5usize);
+
+    // Owned items through the adapters.
+    let lens: Buf<usize> = words().into_iter().filter_map(
+        |s| if s.is_empty() { None } else { Some(s.byte_len()) },
+    ).collect();
+    assert_eq(lens, Buf::from_slice(&[2usize, 3]));
+    let longest = words().into_iter().peekable();
+    assert_eq(longest.next().unwrap().byte_len(), 2usize);
+    let kept: Buf<String> = longest.collect();
+    assert_eq(kept.len(), 2usize);
+    let joined = words().into_iter().scan(0usize, |k, s| {
+        *k = *k + s.byte_len();
+        Some(*k)
+    }).last();
+    assert_eq(joined, Some(5usize));
+    let chars = words().into_iter().flat_map(|s| (0..s.byte_len()).iter()).count();
+    assert_eq(chars, 5usize);
+    n_flat.wrap::<Int>()
+}
+
+//> outcome: value 3
+//> trace: filter_map, made, 1, 2, flat_map, made, 1, 2, 3, peekable, made, 1, 2, 3, 4, 5, 6, scan, 1, 2, 3, 4, inspect, map_while, 1, 2, 3, fuse

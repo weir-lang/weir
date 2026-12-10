@@ -1,0 +1,33 @@
+// surface-only A-held-par-for-2d-yield ✅ a 2-D parallel loop: a helper whose own `Scope` forks tasks that each run the 1-D helper over the callback; the callback yields on the caller's executor, which every task here runs under (R-Held clause 8; decision 13071; review ReviewPortableCb2 P1, `n03`)
+//~ OUTCOME value 3
+// One row of two: `i *% 2 +% j +% 1` over j in 0..2 sums to 3 (642 paths; the review's two rows take 1,035, past the suite's 1,024).
+use std::task::{Pool, Scope, Tasks};
+
+fn par_for(n: Int, g: fn(Int) portable) with Tasks {
+    with Scope(open()) {
+        for i in 0..n {
+            let j = i;
+            fork(|| g(j))
+        }
+    }
+}
+
+fn par_for_2d(n: Int, m: Int, g: fn(Int, Int) portable) with Tasks {
+    with Scope(open()) {
+        for i in 0..n {
+            let a = i;
+            fork(|| par_for(m, |j: Int| g(a, j)))
+        }
+    }
+}
+
+fn main() -> Int with Alloc, Reactor, Sys, Threads {
+    let total = atomic(0);
+    with Pool(slots(), 2, atomic(false)) {
+        par_for_2d(1, 2, |i: Int, j: Int| {
+            yield_now();
+            let _ = total.fetch_add(i *% 2 +% j +% 1, SeqCst);
+        })
+    };
+    total.load(SeqCst)
+}

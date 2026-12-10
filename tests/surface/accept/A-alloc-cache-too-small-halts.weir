@@ -1,0 +1,35 @@
+// surface A-alloc-cache-too-small-halts
+// A safe allocator keeps the block given back and hands it to a larger request: the 8-byte block does not fit the 32-byte value, and the run halts where it would become storage (decision 668)
+struct Small: forget { a: Int }
+struct Big: forget { a: Int, b: Int, c: Int, d: Int }
+handler Cache(mut kept: Option<Mem>) for Alloc in up with up: Alloc {
+    fn alloc(l: Layout) {
+        match replace(&mut self.kept, None) {
+            Some(m) => m,
+            None => up.alloc(l),
+        }
+    }
+    fn free(m: Mem) {
+        match replace(&mut self.kept, Some(m)) {
+            Some(old) => up.free(old),
+            None => (),
+        }
+    }
+    fn resize(m: &mut Mem, l: Layout) { up.resize(m, l) }
+    finally {
+        match self.kept {
+            Some(m) => up.free(m),
+            None => (),
+        }
+    }
+}
+fn main() -> Int with Alloc {
+    with c = Cache(None) {
+        let s = new[c] Small { a: 1 };
+        destroy s;
+        let b = new[c] Big { a: 1, b: 2, c: 3, d: 4 };
+        let r = b.d;
+        destroy b;
+        r
+    }
+}

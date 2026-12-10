@@ -1,0 +1,222 @@
+// std::json's reader and writers against serde_json 1.0.154: every expected text below is what
+// serde_json printed for the same input (`from_str::<Value>`, then `to_string` and
+// `to_string_pretty`, or the error's `Display`), recorded by a Rust program over the crate.
+use std::json::{Json, Number, from_slice, to_string, to_string_pretty};
+use std::string::{String, println};
+use std::test::{assert, assert_eq, assert_err, assert_ok};
+
+// A small document read and written pretty, as `weir run` shows it.
+fn main() with Alloc, Free, Stdout {
+    match from_slice(b"{\"name\":\"weir\",\"tags\":[\"a\\n\",1,-1.5e300,null],\"empty\":{}}") {
+        Ok(v) => println(&v.pretty()),
+        Err(e) => println(&e),
+    }
+}
+
+// The compact and pretty text of `src` parsed, and `Display` agreeing with the compact one.
+fn texts(src: Str, compact: Str, pretty: Str) with Alloc, Free, Panic {
+    let v = assert_ok(from_slice(src.as_bytes()));
+    let c = assert_ok(to_string(&v));
+    assert_eq(c.as_bytes(), compact.as_bytes());
+    let p = assert_ok(to_string_pretty(&v));
+    assert_eq(p.as_bytes(), pretty.as_bytes());
+    let d = String::new();
+    d.push_fmt(&v);
+    assert_eq(d.as_bytes(), compact.as_bytes());
+    let q = String::new();
+    q.push_fmt(&v.pretty());
+    assert_eq(q.as_bytes(), pretty.as_bytes());
+}
+
+// The error text of reading `src`.
+fn fails(src: Str, want: Str) with Alloc, Free, Panic {
+    let e = assert_err(from_slice(src.as_bytes()));
+    let s = String::new();
+    s.push_fmt(&e);
+    assert_eq(s.as_bytes(), want.as_bytes());
+}
+
+#[test]
+fn syntax_errors_read_as_serde_json_words_them() with Alloc, Free, Panic {
+    fails("", "EOF while parsing a value at line 1 column 0");
+    fails("x", "expected value at line 1 column 1");
+    fails(" \n x", "expected value at line 2 column 2");
+    fails("{} x", "trailing characters at line 1 column 4");
+    fails("[1,]", "trailing comma at line 1 column 4");
+    fails("[1 2]", "expected `,` or `]` at line 1 column 4");
+    fails("{\"a\" 1}", "expected `:` at line 1 column 6");
+    fails("{\"a\":1,}", "trailing comma at line 1 column 8");
+    fails("{1:2}", "key must be a string at line 1 column 2");
+    fails("{\"a\":1 \"b\"}", "expected `,` or `}` at line 1 column 8");
+    fails("\"abc", "EOF while parsing a string at line 1 column 4");
+    fails("\"a\\x\"", "invalid escape at line 1 column 4");
+    fails("\"\\u12\"", "EOF while parsing a string at line 1 column 6");
+    fails("\"\\ud800\"", "unexpected end of hex escape at line 1 column 8");
+    fails("\"\\ud800x\"", "unexpected end of hex escape at line 1 column 8");
+    fails("\"\\udc00\"", "lone leading surrogate in hex escape at line 1 column 7");
+    fails("\"\\ud800\\u0041\"", "lone leading surrogate in hex escape at line 1 column 13");
+    fails(
+        "\"a\u{1}b\"",
+        "control character (\\u0000-\\u001F) found while parsing a string at line 1 column 3",
+    );
+    fails(
+        "\"\t\"",
+        "control character (\\u0000-\\u001F) found while parsing a string at line 1 column 2",
+    );
+    fails("nul", "EOF while parsing a value at line 1 column 3");
+    fails("tru", "EOF while parsing a value at line 1 column 3");
+    fails("tx", "expected ident at line 1 column 2");
+    fails("{\n  \"a\": 1,\n  \"b\": x\n}", "expected value at line 3 column 8");
+}
+
+#[test]
+fn ends_and_structure_read_as_serde_json_words_them() with Alloc, Free, Panic {
+    fails("[1,2", "EOF while parsing a list at line 1 column 4");
+    fails("{\"a\":1", "EOF while parsing an object at line 1 column 6");
+    fails("{\"a\"", "EOF while parsing an object at line 1 column 4");
+    fails("{\"a\":", "EOF while parsing a value at line 1 column 5");
+    fails("[", "EOF while parsing a list at line 1 column 1");
+    fails("{", "EOF while parsing an object at line 1 column 1");
+    fails("\"\\", "EOF while parsing a string at line 1 column 2");
+    fails("\"\\u", "EOF while parsing a string at line 1 column 3");
+    fails("[1,]x", "trailing comma at line 1 column 4");
+    fails("[true false]", "expected `,` or `]` at line 1 column 7");
+    fails("[\"a\" \"b\"]", "expected `,` or `]` at line 1 column 6");
+    fails("{,}", "key must be a string at line 1 column 2");
+    fails("[,1]", "expected value at line 1 column 2");
+    fails("+1", "expected value at line 1 column 1");
+    fails("[.5]", "expected value at line 1 column 2");
+}
+
+#[test]
+fn number_errors_read_as_serde_json_words_them() with Alloc, Free, Panic {
+    fails("01", "invalid number at line 1 column 2");
+    fails("-01", "invalid number at line 1 column 3");
+    fails("1.", "EOF while parsing a value at line 1 column 2");
+    fails("1.e5", "invalid number at line 1 column 3");
+    fails("-", "EOF while parsing a value at line 1 column 1");
+    fails("1e", "EOF while parsing a value at line 1 column 2");
+    fails("1e+", "EOF while parsing a value at line 1 column 3");
+    fails("1.5e", "EOF while parsing a value at line 1 column 4");
+    fails("1e400", "number out of range at line 1 column 5");
+    fails("-1e400", "number out of range at line 1 column 6");
+    fails("[1e1000000000000]", "number out of range at line 1 column 14");
+    texts("[0e1000000000000]", "[0.0]", "[\n  0.0\n]");
+    texts("[1e-1000000000000]", "[0.0]", "[\n  0.0\n]");
+    texts("1e-400", "0.0", "0.0");
+}
+
+#[test]
+fn nesting_stops_at_128_levels() with Alloc, Free, Panic {
+    let deep = String::new();
+    for _i in 0..130 { deep.push('[') };
+    deep.push('1');
+    for _i in 0..130 { deep.push(']') };
+    let e = assert_err(from_slice(deep.as_bytes()));
+    let s = String::new();
+    s.push_fmt(&e);
+    assert_eq(s.as_bytes(), b"recursion limit exceeded at line 1 column 128");
+    let ok = String::new();
+    for _i in 0..127 { ok.push('[') };
+    for _i in 0..127 { ok.push(']') };
+    assert(from_slice(ok.as_bytes()).is_ok(), "127 levels read");
+}
+
+#[test]
+fn invalid_utf8_is_refused_where_serde_json_points() with Alloc, Free, Panic {
+    let b: [u8; 5] = [b'"', b'a', 0xFF, b'b', b'"'];
+    let e = assert_err(from_slice(&b));
+    let s = String::new();
+    s.push_fmt(&e);
+    assert_eq(s.as_bytes(), b"invalid unicode code point at line 1 column 3");
+    // In an escaped string the column is counted back over the decoded text, as serde_json does.
+    let c: [u8; 8] = [b'"', b'\\', b'n', 0xC3, b'x', b'y', b'"', b' '];
+    let f = assert_err(from_slice(&c));
+    let t = String::new();
+    t.push_fmt(&f);
+    assert_eq(t.as_bytes(), b"invalid unicode code point at line 1 column 4");
+}
+
+#[test]
+fn objects_sort_their_keys_and_keep_the_last_duplicate() with Alloc, Free, Panic {
+    texts(
+        "{\"b\":1,\"a\":[true,null,-2,1.5,\"x\"],\"a\":3}",
+        "{\"a\":3,\"b\":1}",
+        "{\n  \"a\": 3,\n  \"b\": 1\n}",
+    );
+    texts(
+        "{\"\\u00e9\":1, \"e\":2, \"z\":3, \"A\":4}",
+        "{\"A\":4,\"e\":2,\"z\":3,\"\u{e9}\":1}",
+        "{\n  \"A\": 4,\n  \"e\": 2,\n  \"z\": 3,\n  \"\u{e9}\": 1\n}",
+    );
+    texts(
+        "{\"a\" : true , \"b\":false}",
+        "{\"a\":true,\"b\":false}",
+        "{\n  \"a\": true,\n  \"b\": false\n}",
+    );
+    texts("  [1, 2]  ", "[1,2]", "[\n  1,\n  2\n]");
+}
+
+#[test]
+fn numbers_read_and_write_as_serde_json_does() with Alloc, Free, Panic {
+    texts(
+        "[1E5, -0, 1.0, 0.1, 123456789012345678901, -9223372036854775808, 18446744073709551615, 18446744073709551616, 1e-7, 1e16, 12345678.9, 2.5e-5, 5e-324, 1.7976931348623157e308, 0.30000000000000004]",
+        "[100000.0,-0.0,1.0,0.1,1.2345678901234567e+20,-9223372036854775808,18446744073709551615,1.8446744073709552e+19,1e-7,1e+16,12345678.9,0.000025,5e-324,1.7976931348623157e+308,0.30000000000000004]",
+        "[\n  100000.0,\n  -0.0,\n  1.0,\n  0.1,\n  1.2345678901234567e+20,\n  -9223372036854775808,\n  18446744073709551615,\n  1.8446744073709552e+19,\n  1e-7,\n  1e+16,\n  12345678.9,\n  0.000025,\n  5e-324,\n  1.7976931348623157e+308,\n  0.30000000000000004\n]",
+    );
+    texts(
+        "[-9223372036854775809, 9223372036854775808, -0.0, 1e15, 1e-5, 0.00001234, 123e-20, 1.5e300, 4.9e-324, 1.0e+2, 1E-2]",
+        "[-9.223372036854776e+18,9223372036854775808,-0.0,1000000000000000.0,0.00001,0.00001234,1.23e-18,1.5e+300,5e-324,100.0,0.01]",
+        "[\n  -9.223372036854776e+18,\n  9223372036854775808,\n  -0.0,\n  1000000000000000.0,\n  0.00001,\n  0.00001234,\n  1.23e-18,\n  1.5e+300,\n  5e-324,\n  100.0,\n  0.01\n]",
+    );
+    let v = assert_ok(from_slice(b"[7, -7, 7.5, 18446744073709551615, -9223372036854775808, -0]"));
+    assert_eq(v.at(0).expect("0").as_u64(), Some(7u64));
+    assert_eq(v.at(1).expect("1").as_i64(), Some(-7i64));
+    assert(v.at(1).expect("1").as_u64().is_none(), "a negative number is no u64");
+    assert(v.at(2).expect("2").as_f64().unwrap_or(0.0) == 7.5, "7.5");
+    assert(v.at(2).expect("2").is_f64(), "7.5 is held as an f64");
+    assert_eq(v.at(3).expect("3").as_u64(), Some(18446744073709551615u64));
+    assert(v.at(3).expect("3").as_i64().is_none(), "u64::MAX is no i64");
+    assert_eq(v.at(4).expect("4").as_i64(), Some(-9223372036854775808i64));
+    assert(v.at(5).expect("5").is_f64(), "-0 is held as -0.0");
+    assert(v.at(6).is_none(), "past the end");
+    let nan: Json = Json::Number(Number::from_u64(1));
+    assert(Number::from_f64(0.0 / 0.0).is_none(), "NaN is no number");
+    assert(!nan.is_null(), "a number");
+}
+
+#[test]
+fn strings_escape_as_serde_json_does() with Alloc, Free, Panic {
+    texts(
+        "\"\\ud83d\\ude00 \\u00e9 \\\" \\\\ \\/ \\b\\f\\n\\r\\t \\u0001 \\u001f \\u007f\"",
+        "\"\u{1F600} \u{e9} \\\" \\\\ / \\b\\f\\n\\r\\t \\u0001 \\u001f \u{7f}\"",
+        "\"\u{1F600} \u{e9} \\\" \\\\ / \\b\\f\\n\\r\\t \\u0001 \\u001f \u{7f}\"",
+    );
+    texts(
+        "[\"\\uD834\\uDD1E\", \"\\u0000\", \"\\t\"]",
+        "[\"\u{1D11E}\",\"\\u0000\",\"\\t\"]",
+        "[\n  \"\u{1D11E}\",\n  \"\\u0000\",\n  \"\\t\"\n]",
+    );
+}
+
+#[test]
+fn pretty_printing_nests_with_two_spaces() with Alloc, Free, Panic {
+    texts(
+        "{\"a\":[],\"b\":{},\"c\":[1,{\"d\":\"e\",\"f\":[[]]}],\"e\":\"\"}",
+        "{\"a\":[],\"b\":{},\"c\":[1,{\"d\":\"e\",\"f\":[[]]}],\"e\":\"\"}",
+        "{\n  \"a\": [],\n  \"b\": {},\n  \"c\": [\n    1,\n    {\n      \"d\": \"e\",\n      \"f\": [\n        []\n      ]\n    }\n  ],\n  \"e\": \"\"\n}",
+    );
+}
+
+//> {
+//>   "empty": {},
+//>   "name": "weir",
+//>   "tags": [
+//>     "a\n",
+//>     1,
+//>     -1.5e+300,
+//>     null
+//>   ]
+//> }
+//> outcome: value ()
+//> trace:

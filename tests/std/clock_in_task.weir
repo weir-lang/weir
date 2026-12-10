@@ -1,0 +1,103 @@
+// `std::time`'s functions and a `pub fn … with Clock` under `std::task::Pool` (decision 13940).
+// Before, `Clock` declared no default, so every `pub fn` with `Clock` in its row published
+// `Clock: any`, which an executor's clock, one that may move a task to another thread at a
+// `sleep`, does not meet: `sleep`, `sleep_until`, `Instant::now` and `Instant::elapsed` were
+// refused (R-Bound) in a task and in the body of `with Pool`, though a private function
+// `with Clock` ran there. `Clock` now declares `default migrates`. Likewise a `pub fn … with
+// Fork` published `Fork: local`, which `Scope`, whose tasks may start on another thread, does not
+// meet; `Fork` now declares `default cross`. One task sleeps, so the trace has one order.
+use std::sim::{SimClock};
+use std::task::{Fork, Pool, Scope};
+use std::test::{assert, assert_eq};
+use std::time::{Clock, Duration, Instant, sleep, sleep_until};
+
+// Library code written with a bare `Clock`: it runs under an executor and under `SimClock`.
+pub fn nap(ms: Int) -> Duration with Clock {
+    let start = Instant::now();
+    sleep(Duration::from_millis(ms));
+    start.elapsed()
+}
+
+// Library code forking into its caller's scope.
+pub fn add_in(out: &Atomic<Int>, k: Int) with Fork inside(out) {
+    fork(|| {
+        let _ = out.fetch_add(k, SeqCst);
+    })
+}
+
+// `sleep` in a task of a `Pool`: the brief's program. 1 once the task has slept.
+fn sleep_in_task() -> Int with Alloc, Reactor, Sys, Threads {
+    let done = atomic(0);
+    with Pool(slots(), 1, atomic(false)) {
+        spawn(|| {
+            sleep(Duration::from_millis(5));
+            event("slept");
+            done.store(1, SeqCst)
+        })
+    };
+    done.load(SeqCst)
+}
+
+// `sleep`, `sleep_until`, `Instant::now` and `elapsed` in the body of `with Pool`, then `nap` in a
+// task: 1 for each wait that took at least its span on the executor's clock.
+fn waits_measure_on_the_executor() -> Int with Alloc, Reactor, Sys, Threads {
+    let ok = atomic(0);
+    with Pool(slots(), 2, atomic(false)) {
+        let start = Instant::now();
+        sleep(Duration::from_millis(1));
+        if Duration::from_millis(1) <= start.elapsed() {
+            let _ = ok.fetch_add(1, SeqCst);
+        };
+        let deadline = Instant::now().saturating_add(Duration::from_millis(2));
+        sleep_until(deadline);
+        if deadline <= Instant::now() {
+            let _ = ok.fetch_add(1, SeqCst);
+        };
+        spawn(|| {
+            if Duration::from_millis(3) <= nap(3) {
+                let _ = ok.fetch_add(1, SeqCst);
+            }
+        })
+    };
+    ok.load(SeqCst)
+}
+
+// `add_in` under a `Scope` on a `Pool`: 1 + 2 + 3 + 4.
+fn forks_under_scope() -> Int with Alloc, Reactor, Sys, Threads {
+    let total = atomic(0);
+    with Pool(slots(), 2, atomic(false)) {
+        with Scope(open()) { for k in 1..=4 { add_in(&total, k) } }
+    };
+    total.load(SeqCst)
+}
+
+fn main() -> Int with Alloc, Reactor, Sys, Threads {
+    let simulated = with SimClock(0) { nap(7) };
+    let s = sleep_in_task();
+    let w = waits_measure_on_the_executor();
+    let f = forks_under_scope();
+    if simulated == Duration::from_millis(7) { s *% 1000 +% w *% 100 +% f } else { 0 }
+}
+
+#[test]
+fn sleep_runs_in_a_pool_task() with Alloc, Reactor, Sys, Threads, Panic {
+    assert_eq(sleep_in_task(), 1)
+}
+
+#[test]
+fn instants_and_waits_run_under_a_pool() with Alloc, Reactor, Sys, Threads, Panic {
+    assert_eq(waits_measure_on_the_executor(), 3)
+}
+
+#[test]
+fn a_pub_fn_with_clock_runs_under_sim_clock_too() with Panic {
+    assert(with SimClock(0) { nap(7) } == Duration::from_millis(7), "nap took 7 ms of SimClock")
+}
+
+#[test]
+fn a_pub_fn_with_fork_runs_under_scope() with Alloc, Reactor, Sys, Threads, Panic {
+    assert_eq(forks_under_scope(), 10)
+}
+
+//> outcome: value 1310
+//> trace: slept

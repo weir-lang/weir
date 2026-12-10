@@ -1,0 +1,37 @@
+// `std::task::join_any` and `join_all` on `std::task::Pool`'s two workers, explored. Two tasks
+// race to set their own `Join`; `join_any` takes whichever value comes first, and a second
+// `join_any` over the same slice the other, whatever the order and wherever a `set` falls between
+// a look and the wait: each index once, each value once. Over an empty slice it answers `None` at
+// once. `join_all` then collects two more in order, the second set first.
+use std::buf::{Buf};
+use std::task::{Pool, Join, join_all, join_any};
+use std::test::{assert_none, assert_some};
+
+fn main() -> Int with Alloc, Lock, Reactor, Sys, Threads, Panic {
+    let race: [Join<Int>; 2] = [Join::new(), Join::new()];
+    let fan: [Join<Int>; 2] = [Join::new(), Join::new()];
+    let seen = 0;
+    let order = 0;
+    with Pool(slots(), 2, atomic(false)) {
+        let r0 = &race[0];
+        let r1 = &race[1];
+        spawn(|| r0.set(10));
+        spawn(|| r1.set(20));
+        for _k in 0..2 {
+            let (i, v) = assert_some(join_any(&race[..]));
+            let bit = if i == 0 { 1 } else { 2 };
+            seen +%= if v == (i.wrap::<Int>() +% 1) *% 10 { bit } else { 100 }
+        };
+        assert_none(join_any(&race[..0]));
+        let f0 = &fan[0];
+        let f1 = &fan[1];
+        spawn(|| f1.set(2));
+        spawn(|| f0.set(1));
+        let all: Buf<Int> = join_all(&fan[..]);
+        for v in &all { order = order *% 10 +% *v }
+    };
+    seen *% 100 +% order
+}
+
+//> outcome: value 312
+//> trace:

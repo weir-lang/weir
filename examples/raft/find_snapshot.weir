@@ -1,0 +1,24 @@
+// The seeded bug `SnapshotKeepsLog`: a follower installs a snapshot but keeps the log entries it
+// covers, which then stand at indexes past it. Scenario: four commands a client (eight writes; three
+// are too few for entries past the install) and a snapshot every four applied entries. A follower
+// crashes before a sync and loses an entry; it falls behind while the leader snapshots, gets
+// `InstallSnapshot`, and under the bug applies a stale entry the leader's next `AppendEntries`
+// matches. One rare arm, a crash (docs/research/explore-steer.md §1); a snapshot after every entry
+// keeps the leader's snapshot at its commit, and the bug never shows. The search needs more than
+// the million fuel `weir explore` gives a path, and less than `weir run`'s hundred million, so a
+// run ends at 1 (the scenario failed). `weir explore --stop-on-failure --max-fuel 50000000
+// examples/raft/find_snapshot.weir` finds it at path 32, and `--sample 1` at path 18
+// (explore-steer.md §4, §6); `-- clean` searches the same scenario without the bug.
+use std::sim::{Draws, FAULT};
+use bugs::{Bug};
+use search::{session, scenario, unless_clean};
+
+fn main() -> Int with Alloc, Loopback, Panic, Lock, Env {
+    let sc = scenario(unless_clean(Bug::SnapshotKeepsLog));
+    sc.ops = 4;
+    let n = session(sc, Draws::Scope(1, FAULT));
+    if n > 0 { 1 } else { 0 }
+}
+
+//> outcome: value 1
+//> trace:

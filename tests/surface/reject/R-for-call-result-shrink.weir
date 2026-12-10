@@ -1,0 +1,32 @@
+// surface-only R-for-call-result-shrink ❌ R-Loan: `for x in f.view()` holds the slice the call returned for the whole loop, so a body shrinking the buffer behind it is refused at that call; run unchecked, the loop reads the slot the shrink retired (decision 9990)
+//~ ERROR R-Loan @16
+//~ UNCHECKED violation raw
+use std::buf::{Buf};
+
+struct Forth { stack: Buf<Int> }
+
+impl Forth {
+    fn view(&self) -> &Slice<Int> { &self.stack[..] }
+}
+
+fn shrink(f: &mut Forth) with Free { let n = f.stack.len(); if 0 < n { f.stack.truncate(n - 1) } }
+
+fn run(f: &mut Forth) -> Int with Free {
+    let t = 0;
+    for x in f.view() {
+        t = t +% *x;
+        shrink(f);
+    }
+    t
+}
+
+fn main() -> Int with Alloc, Free {
+    let v: Buf<Int> = Buf::new();
+    v.push(4);
+    v.push(5);
+    v.push(6);
+    let f = Forth { stack: v };
+    let r = run(&mut f);
+    destroy f;
+    r
+}

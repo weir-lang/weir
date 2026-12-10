@@ -1,0 +1,548 @@
+//! [`Deque`], a double-ended queue (Rust's `VecDeque`): push and pop at both ends in amortised
+//! O(1), index from the front, insert and remove in O(min(i, len - i)). A deque serves the region
+//! it is in (`Deque<T> in heap` with `Alloc in heap`). Pushing and inserting ask `with Alloc in r`
+//! because the ring may grow; popping, reading and removing never allocate. Rust's `as_slices`
+//! and `make_contiguous` are absent: the ring holds `Option<T>` slots, and a view of them would
+//! let a caller empty a live one.
+
+// A double-ended queue: a ring of `ring.len` slots whose `len` live elements start at `head`
+// and wrap.
+use buf::{Buf};
+use clone::{Clone};
+use cmp::{Eq, Ord, Less, Equal, Greater};
+use debug::{Debug};
+use default::{Default};
+use iter::{Iterator, DoubleEndedIterator, ExactSizeIterator, FromIterator};
+use lend::{LendMut};
+use slice::{get_mut};
+use string::{Fmt, put_str};
+
+/// A double-ended queue over a growable ring buffer.
+///
+/// Elements are indexed from the front (`0` is [`Deque::front`]). Pushing at either end is
+/// amortised O(1): a full ring doubles (4 slots at first), in place where the allocator can,
+/// and moves at most one of its two runs of elements. Popping and reading never allocate.
+pub struct Deque<T> {
+    ring: Buf<Option<T>>,
+    head: usize,
+    len: usize,
+}
+
+// The ring slot of element `i`, `ring.len` when `i` is past the end.
+fn slot<T>(d: &Deque<T>, i: usize) -> usize {
+    let n = d.ring.len;
+    if i >= d.len { return n };
+    let j = d.head +% i;
+    if j >= n { j = j -% n };
+    j
+}
+
+impl<T> Deque<T> {
+    /// The number of elements; it is the bound [`Deque::swap`] and [`Deque::insert`] require.
+    pub fn len(&self) -> usize ensures result == self.len {
+        self.len
+    }
+
+    /// Whether the deque holds no element.
+    pub fn is_empty(&self) -> Bool {
+        self.len == 0
+    }
+
+    /// The element at index `i` from the front; `None` when `i` is not below `len()`.
+    pub fn get(&self, i: usize) -> Option<&T> {
+        let j = slot(self, i);
+        if j < self.ring.len {
+            match &self.ring[j] {
+                Some(x) => Some(x),
+                None => None,
+            }
+        } else {
+            None
+        }
+    }
+
+    /// The element at index `i` from the front, mutably; `None` when `i` is not below `len()`.
+    pub fn get_mut(&mut self, i: usize) -> Option<&mut T> {
+        let j = slot(self, i);
+        if j < self.ring.len {
+            match &mut self.ring[j] {
+                Some(x) => Some(x),
+                None => None,
+            }
+        } else {
+            None
+        }
+    }
+
+    /// The first element; `None` when empty.
+    pub fn front(&self) -> Option<&T> {
+        self.get(0usize)
+    }
+
+    /// The last element; `None` when empty.
+    pub fn back(&self) -> Option<&T> {
+        self.get(self.len -% 1)
+    }
+
+    /// Removes and returns the first element; `None` when empty.
+    pub fn pop_front(&mut self) -> Option<T> {
+        if self.len == 0 { return None };
+        let h = self.head;
+        let x = if h < self.ring.len { replace(&mut self.ring[h], None) } else { None };
+        let next = h +% 1;
+        self.head = if next >= self.ring.len { 0usize } else { next };
+        self.len -%= 1;
+        x
+    }
+
+    /// Removes and returns the last element; `None` when empty.
+    pub fn pop_back(&mut self) -> Option<T> {
+        if self.len == 0 { return None };
+        let j = slot(self, self.len -% 1);
+        let x = if j < self.ring.len { replace(&mut self.ring[j], None) } else { None };
+        self.len -%= 1;
+        x
+    }
+
+    // Exchanges the slots of elements `a` and `b`; out-of-range indices change nothing.
+    fn swap_slots(&mut self, a: usize, b: usize) {
+        let p = slot(self, a);
+        let q = slot(self, b);
+        if p < self.ring.len && q < self.ring.len { self.ring.swap(p, q) }
+    }
+
+    /// Exchanges elements `i` and `j` from the front (equal indices are fine); both must be
+    /// below `len()`. O(1).
+    pub fn swap(&mut self, i: usize, j: usize) requires i < self.len, j < self.len {
+        self.swap_slots(i, j)
+    }
+
+    /// Removes and returns element `i` from the front, the elements between it and the nearer
+    /// end each moving one place (Rust's `VecDeque::remove`); `None` when `i` is not below
+    /// `len()`. O(min(i, len - i)).
+    pub fn remove(&mut self, i: usize) -> Option<T> {
+        let n = self.len;
+        if i >= n { return None };
+        if i < n -% 1 -% i {
+            for t in 0..i {
+                let k = i -% t;
+                self.swap_slots(k -% 1, k)
+            };
+            self.pop_front()
+        } else {
+            for k in i..n -% 1 { self.swap_slots(k, k +% 1) };
+            self.pop_back()
+        }
+    }
+
+    /// Calls `f` on every element, front to back.
+    pub fn for_each(&self, f: fn(&T)) {
+        for i in 0..self.len {
+            let j = slot(self, i);
+            if j < self.ring.len { if let Some(x) = &self.ring[j] { f(x) } }
+        }
+    }
+
+    /// Calls `f` on a mutable borrow of every element, front to back.
+    pub fn for_each_mut(&mut self, f: fn(&mut T)) {
+        for i in 0..self.len {
+            let j = slot(self, i);
+            if j < self.ring.len { if let Some(x) = &mut self.ring[j] { f(x) } }
+        }
+    }
+
+    // A lending cursor over a view of the ring, as `Buf::iter_mut` is over `&mut v[..]`
+    // (research/lending-iteration.md §7): each item is an element of the range the view lends,
+    // so `std::lend`'s adapters apply. Holding `&mut Deque` instead ties the cursor to the
+    // deque's shape, which every pull through `&mut c` would retire (R-ShapeStable 5, 7).
+    /// A cursor over `&mut` borrows of the elements, front to back: `for x in d.iter_mut()`,
+    /// or `std::lend::LendMut`'s `filter`, `take`, `map` and `for_each`. Each item holds the
+    /// cursor's loan, so it ends at the next pull, and the deque cannot be pushed to or popped
+    /// from while the cursor lives.
+    pub fn iter_mut(&mut self) -> DequeIterMut<T> {
+        DequeIterMut { s: &mut self.ring[..], head: self.head, len: self.len, i: 0usize }
+    }
+
+    // An iterator over shared borrows of the elements, front to back (R-HandOut clause 7,
+    // decision 6930).
+    /// An iterator over shared borrows of the elements, front to back (`copied()` for copies;
+    /// `rev()` for back to front). It borrows the deque while it or an item lives.
+    pub fn iter(&self) -> DequeIter<T> {
+        DequeIter { d: self, i: 0usize, j: self.len }
+    }
+}
+
+// The elements `i..j` from the front are left; `next` takes from `i`, `next_back` from `j`.
+/// The iterator `Deque::iter` returns: `&T` borrows of the elements front to back, borrowing
+/// the deque.
+pub struct DequeIter<T>: forget {
+    d: &Deque<T>,
+    i: usize,
+    j: usize,
+}
+
+impl<T> Iterator for DequeIter<T> {
+    type Item = &T;
+
+    fn next(&mut self) -> Option<&T> {
+        let i = self.i;
+        if i < self.j {
+            self.i = i +% 1;
+            self.d.get(i)
+        } else {
+            None
+        }
+    }
+}
+
+impl<T> DoubleEndedIterator for DequeIter<T> {
+    type Item = &T;
+
+    fn next_back(&mut self) -> Option<&T> {
+        if self.i < self.j {
+            self.j = self.j -% 1;
+            self.d.get(self.j)
+        } else {
+            None
+        }
+    }
+}
+
+impl<T> ExactSizeIterator for DequeIter<T> {
+    fn len(&self) -> usize {
+        self.j -% self.i
+    }
+}
+
+/// The cursor `Deque::iter_mut` returns: `&mut` borrows of the elements front to back, over a
+/// view of the ring that holds the deque's loan; a ring whose elements wrap past its end is
+/// lent in two runs, each element once.
+pub struct DequeIterMut<T>: forget {
+    s: &mut [Option<T>],
+    head: usize,
+    len: usize,
+    i: usize,
+}
+
+impl<T> LendMut<T> for DequeIterMut<T> {
+    /// The next element, or `None` after the last; good until the next pull.
+    fn next(&mut self) -> Option<&{self} mut T> {
+        let i = self.i;
+        let s = &mut *self.s;
+        if i < self.len {
+            self.i = i +% 1;
+            let j = self.head +% i;
+            if j >= s.len { j = j -% s.len };
+            if j < s.len {
+                match get_mut(s, j) {
+                    Some(x) => Some(x),
+                    None => None,
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+}
+
+// Each removed element is popped from the back and dropped there, so the ring's slots stay
+// `None` and the storage is kept, as `Buf::truncate` keeps its own.
+impl<T: drops {Free}, r> Deque<T> in r {
+    /// Destroys the elements from index `n` on, last first, keeping the ring; an `n` at or past
+    /// `len()` changes nothing.
+    pub fn truncate(&mut self, n: usize) with Free in r {
+        while n < self.len {
+            let _x = self.pop_back();
+        }
+    }
+
+    /// Destroys every element, back to front, keeping the ring for reuse.
+    pub fn clear(&mut self) with Free in r {
+        self.truncate(0)
+    }
+
+    /// Keeps the elements `keep` accepts, in order, and destroys the others (`Free`), keeping the
+    /// ring (Rust's `retain`). One pass, O(n) calls of `keep`.
+    pub fn retain(&mut self, keep: fn(&T) -> Bool) with Free in r {
+        let kept = 0usize;
+        let n = self.len;
+        for i in 0..n {
+            let j = slot(self, i);
+            let yes = if j < self.ring.len {
+                match &self.ring[j] {
+                    Some(x) => keep(x),
+                    None => false,
+                }
+            } else {
+                false
+            };
+            if yes {
+                self.swap_slots(kept, i);
+                kept +%= 1;
+            }
+        };
+        self.truncate(kept)
+    }
+}
+
+impl<T: owned + drops {Alloc}, r> Deque<T> in r {
+    /// Appends each item of `iter` at the back, in order (Rust's `Extend`); the iterator is
+    /// dropped once it is exhausted. Amortised O(1) per item, as `push_back`.
+    pub fn extend<I: Iterator<Item = T> + drops {Alloc}>(&mut self, iter: I) with I::E, Alloc in r {
+        for x in iter { self.push_back(x) }
+    }
+}
+
+impl<T, r> Deque<T> in r {
+    /// Consumes the deque into an iterator over its elements, front to back, by value. A pull is
+    /// `with Free`, as `Buf::into_iter`'s, so an adapter may drop owned items; dropping the
+    /// iterator destroys the elements left and frees the ring.
+    pub fn into_iter(self) -> DequeIntoIter<T> in r {
+        DequeIntoIter { d: self }
+    }
+}
+
+/// The iterator `Deque::into_iter` returns: the elements front to back by value, owning those
+/// left.
+pub struct DequeIntoIter<T> {
+    d: Deque<T>,
+}
+
+impl<T> Iterator for DequeIntoIter<T> {
+    type Item = T;
+
+    fn next(&mut self) -> Option<T> with Free {
+        self.d.pop_front()
+    }
+}
+
+impl<T: Eq> Deque<T> {
+    /// Whether some element equals `x`; a linear scan.
+    pub fn contains(&self, x: &T) -> Bool {
+        for i in 0..self.len { if let Some(y) = self.get(i) { if y.eq(x) { return true } } };
+        false
+    }
+}
+
+impl<T: Ord> Deque<T> {
+    /// On a deque sorted front to back: `Ok` with an index holding `x`, else `Err` with the
+    /// index where `x` would go to keep it sorted (Rust's `VecDeque::binary_search`). O(log n).
+    pub fn binary_search(&self, x: &T) -> Result<usize, usize> {
+        let lo = 0usize;
+        let hi = self.len;
+        // Each step halves `hi - lo`, so 64 steps reach an empty range.
+        for _step in 0..64usize {
+            if lo >= hi { break };
+            let mid = lo +% (hi -% lo) / 2usize;
+            let Some(y) = self.get(mid) else { break };
+            match y.cmp(x) {
+                Less => lo = mid +% 1,
+                Greater => hi = mid,
+                Equal => return Ok(mid),
+            }
+        };
+        Err(lo)
+    }
+}
+
+impl<T: drops {Alloc}, r> Deque<T> in r {
+    /// An empty deque; its ring is sized on the first push.
+    pub fn new() -> Deque<T> in r with Alloc in r {
+        Deque { ring: Buf::new(), head: 0usize, len: 0usize }
+    }
+
+    /// An empty deque that holds `n` elements without growing.
+    pub fn with_capacity(n: usize) -> Deque<T> in r with Alloc in r {
+        let ring: Buf<Option<T>> in r = Buf::with_capacity(n);
+        for _j in 0..n {
+            if ring.len < ring.cap { ring.push_within_capacity(None) } else { break }
+        };
+        Deque { ring: ring, head: 0usize, len: 0usize }
+    }
+
+    // Every path stores `x`: with a free slot the test `len < ring.len` proves the slot index in
+    // range (and `ring.len >= 1` for the remainder, which `head < ring.len` keeps from running),
+    // and a full ring hands `x` to `grow_back`, which appends it with `Buf::push`.
+    /// Appends `x` at the back; `with Alloc` because a full ring grows (amortised O(1)). `x` is
+    /// always kept: a failed allocation aborts through `Alloc`, never a silent drop.
+    pub fn push_back(&mut self, x: T) with Alloc in r {
+        let n = self.ring.len;
+        if self.len < n {
+            let i = self.head +% self.len;
+            if i >= n { i = i -% n };
+            if i >= n { i = i % n };
+            let _old = replace(&mut self.ring[i], Some(x));
+            self.len +%= 1;
+        } else {
+            self.grow_back(x)
+        }
+    }
+
+    // As `push_back`, the front slot proved in range; a full ring hands `x` to `grow_front`.
+    /// Prepends `x` at the front; `with Alloc` because a full ring grows (amortised O(1)). `x` is
+    /// always kept: a failed allocation aborts through `Alloc`, never a silent drop.
+    pub fn push_front(&mut self, x: T) with Alloc in r {
+        let n = self.ring.len;
+        if self.len < n {
+            let h = self.head;
+            if h >= n { h = h % n };
+            if h > 0 { h = h - 1usize } else { h = n - 1usize };
+            let _old = replace(&mut self.ring[h], Some(x));
+            self.head = h;
+            self.len +%= 1;
+        } else {
+            self.grow_front(x)
+        }
+    }
+
+    /// Puts `x` at index `i` from the front, the elements between `i` and the nearer end each
+    /// moving one place (Rust's `VecDeque::insert`); `i` must be at most `len()`. `with Alloc`
+    /// because a full ring grows. O(min(i, len - i)).
+    pub fn insert(&mut self, i: usize, x: T) with Alloc in r requires i <= self.len {
+        let n = self.len;
+        if i < n -% i {
+            self.push_front(x);
+            for k in 0..i { self.swap_slots(k, k +% 1) }
+        } else {
+            self.push_back(x);
+            for t in 0..n -% i {
+                let k = n -% t;
+                self.swap_slots(k -% 1, k)
+            }
+        }
+    }
+
+    // Rotates the ring so its elements start at slot 0. `make_contiguous` and `as_slices` are
+    // not public: the ring is `Buf<Option<T>>`, so the only view of its elements is one of
+    // `Option<T>` slots, through which a caller could empty a live slot.
+    fn rotate_to_front(&mut self) {
+        let h = self.head;
+        if h != 0 && h <= self.ring.len {
+            self.ring.rotate_left(h);
+            self.head = 0usize
+        }
+    }
+
+    /// Gives the ring's storage back down to `len()` slots, after rotating its elements to the
+    /// front (Rust's `shrink_to_fit`); the next push at a full ring doubles it again. O(n).
+    pub fn shrink_to_fit(&mut self) with Alloc in r {
+        self.rotate_to_front();
+        let len = self.len;
+        self.ring.truncate(len);
+        self.ring.shrink_to_fit()
+    }
+
+    // Doubles a full ring in place (decision 1241) and appends `x` at its back by `Buf::push`,
+    // which keeps its value: empty slots, one per element that had wrapped to the ring's front,
+    // then `x`, then empty slots to the new length; the wrapped elements are then swapped into
+    // the first ones, so the run from `head` is contiguous, `x` last, and `head` is unchanged.
+    fn grow_back(&mut self, x: T) with Alloc in r {
+        let n = self.ring.len;
+        let cap = self.reserve_double();
+        let room = n -% self.head;
+        let wrapped = if self.len > room { self.len -% room } else { 0usize };
+        self.fill(n +% wrapped);
+        self.ring.push(Some(x));
+        self.fill(cap);
+        for i in 0..wrapped {
+            let j = n +% i;
+            if i < self.ring.len && j < self.ring.len { self.ring.swap(i, j) }
+        };
+        self.len +%= 1;
+    }
+
+    // Doubles a full ring in place and puts `x` before its front by `Buf::push`. With `head` at
+    // 0 nothing moves and `x` takes the new last slot. Else empty slots, `x`, then one empty slot
+    // per element from `head` to the old end, which are swapped there: the ring ends with `x` and
+    // that run, the wrapped elements stay at its front, and `head` is `x`'s slot.
+    fn grow_front(&mut self, x: T) with Alloc in r {
+        let n = self.ring.len;
+        let cap = self.reserve_double();
+        let h = self.head;
+        let lo = if h > 0 && h < n { h } else { n };
+        let run = n -% lo;
+        self.fill(cap -% run -% 1);
+        self.ring.push(Some(x));
+        let at = self.ring.len -% 1;
+        self.fill(cap);
+        for k in 0..run {
+            let i = lo +% k;
+            let j = at +% 1 +% k;
+            if i < self.ring.len && j < self.ring.len { self.ring.swap(i, j) }
+        };
+        self.head = at;
+        self.len +%= 1;
+    }
+
+    // Reserves storage for the doubled ring (4 slots at first) and returns that length. The
+    // storage grows by `reserve`, which moves no element itself (decision 1241).
+    fn reserve_double(&mut self) -> usize with Alloc in r {
+        let n = self.ring.len;
+        let cap = if n == 0 { 4usize } else { saturating_mul(n, 2usize) };
+        self.ring.reserve(cap -% n);
+        cap
+    }
+
+    // Appends empty slots until the ring has `end` of them or fills its storage. The bound is the
+    // smaller of `end` and the storage's capacity, so the `len < cap` test is the counted loop's
+    // own and LLVM drops it (decision 1801).
+    fn fill(&mut self, end: usize) with Alloc in r {
+        let stop = if end < self.ring.cap { end } else { self.ring.cap };
+        for _j in self.ring.len..stop {
+            if self.ring.len < self.ring.cap { self.ring.push_within_capacity(None) } else { break }
+        };
+    }
+}
+
+// `std::iter`'s container trait (decision 10543).
+/// The items in order in a new deque in region `r`: `Deque::from_iter(v.into_iter())`.
+/// Amortised O(1) per item, as `push_back`.
+impl<T: owned + drops {Alloc}> FromIterator<T> for Deque<T> {
+    fn from_iter<I: Iterator<Item = T> + drops {Alloc}, r>(iter: I) -> Deque<T> in r with
+        I::E,
+        Alloc in r,
+    {
+        let d: Deque<T> in r = Deque::new();
+        let it = iter;
+        loop {
+            match it.next() {
+                Some(x) => d.push_back(x),
+                None => { return d },
+            }
+        }
+    }
+}
+
+// `std::default`'s trait (decision 10487): it adds `std::default` alone to what a `Deque` program
+// loads, nothing a program naming an `Option` method does not load already.
+/// The empty deque, in the caller's region: `Deque::new()`, nothing reserved.
+impl<T: drops {Alloc}> Default for Deque<T> {
+    fn default() -> Deque<T> with Alloc {
+        Deque::new()
+    }
+}
+
+// The ring cloned slot by slot (`Buf<Option<T>>`'s clone), so the clone keeps `head` and the
+// wrap of the original.
+/// The elements cloned in order into a fresh deque, in `self`'s region.
+impl<T: Clone> Clone for Deque<T> {
+    fn clone(&self) -> Deque<T> with Alloc {
+        Deque { ring: self.ring.clone(), head: self.head, len: self.len }
+    }
+}
+
+/// Its elements front to back, as Rust's `VecDeque` shows them: `[1, 2, 3]`.
+impl<T: Debug> Debug for Deque<T> {
+    fn debug(&self) with Fmt {
+        put_str("[");
+        let first = true;
+        self.for_each(|x| {
+            if !first { put_str(", ") };
+            first = false;
+            x.debug()
+        });
+        put_str("]")
+    }
+}

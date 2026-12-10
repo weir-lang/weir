@@ -1,0 +1,352 @@
+//! [`BinaryHeap`], a priority queue in any region: the greatest element by `Ord` (see
+//! `std::cmp`) is read in O(1) and removed in O(log n). `new`, `with_capacity`, `from_iter`,
+//! `push`, `append`, `reserve` and `shrink_to_fit` ask `with Alloc` in the heap's region; `clear`
+//! and `retain` ask `Free` there because they destroy elements. Rust's `peek_mut` guard is
+//! [`BinaryHeap::replace_top`] and [`BinaryHeap::update_top`] here: one call that changes the
+//! top and sifts it once.
+
+// A binary max-heap in one `Buf`: element `i`'s children are `2i + 1` and `2i + 2`, and no
+// element orders after its parent. Elements move only by `Buf::swap`, so `T` need not be `copy`.
+use clone::{Clone};
+use cmp::{Ord, Less, Equal, Greater};
+use debug::{Debug};
+use default::{Default};
+use string::{Fmt, put_str};
+use buf::{Buf};
+use iter::{Iterator};
+
+/// A max-heap over a growable buffer, as Rust's `BinaryHeap`.
+///
+/// [`BinaryHeap::peek`] is O(1); [`BinaryHeap::push`] is O(log n) comparisons and amortised
+/// O(1) allocation (the buffer doubles); [`BinaryHeap::pop`] is O(log n);
+/// [`BinaryHeap::from_buf`] heapifies in O(n). Elements that compare `Equal` leave in no
+/// particular order. Dropping the heap destroys its elements.
+pub struct BinaryHeap<T> {
+    items: Buf<T>,
+}
+
+// Whether element `i` orders after element `j`; `false` when either is past the end.
+fn after<T: Ord>(v: &Buf<T>, i: usize, j: usize) -> Bool {
+    if i < v.len() && j < v.len() {
+        match (&v[i]).cmp(&v[j]) {
+            Less => false,
+            Equal => false,
+            Greater => true,
+        }
+    } else {
+        false
+    }
+}
+
+// Moves element `at` up while it orders after its parent.
+fn sift_up<T: Ord>(v: &mut Buf<T>, at: usize) {
+    let i = at;
+    while 0usize < i {
+        let below = i -% 1;
+        let p = below / 2usize;
+        if !after(v, i, p) { break };
+        if i < v.len() && p < v.len() { v.swap(i, p) };
+        i = p;
+    }
+}
+
+// Moves element `at` of the heap `0..end` down while a child orders after it, swapping with the
+// greater child. A child index past `usize` saturates, so it is past `end`.
+fn sift_down_from<T: Ord>(v: &mut Buf<T>, at: usize, end: usize) {
+    let i = at;
+    loop {
+        let l = saturating_mul(i, 2usize).saturating_add(1usize);
+        if l >= end { break };
+        let r = l +% 1;
+        let c = if r < end && after(v, r, l) { r } else { l };
+        if !after(v, c, i) { break };
+        if c < v.len() && i < v.len() { v.swap(c, i) };
+        i = c;
+    }
+}
+
+// Moves the root of the heap `0..end` down.
+fn sift_down<T: Ord>(v: &mut Buf<T>, end: usize) {
+    sift_down_from(v, 0usize, end)
+}
+
+// Floyd's heapify: every parent sifted down, last first, O(n) comparisons in all.
+fn heapify<T: Ord>(v: &mut Buf<T>) {
+    let n = v.len();
+    let p = n / 2usize;
+    while 0usize < p {
+        p -%= 1;
+        sift_down_from(v, p, n);
+    }
+}
+
+impl<T> BinaryHeap<T> {
+    /// The number of elements.
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    /// Whether the heap holds no element.
+    pub fn is_empty(&self) -> Bool {
+        self.items.len() == 0
+    }
+
+    /// How many elements the buffer holds before a push grows it.
+    pub fn capacity(&self) -> usize {
+        self.items.capacity()
+    }
+
+    /// The greatest element; `None` when empty. O(1).
+    pub fn peek(&self) -> Option<&T> {
+        if 0usize < self.items.len() { Some(&self.items[0usize]) } else { None }
+    }
+
+    /// An iterator over borrows of the elements, in the buffer's order (no particular order:
+    /// not sorted). It and its items borrow the heap.
+    pub fn iter(&self) -> HeapIter<T> {
+        HeapIter { items: &self.items, i: 0usize }
+    }
+}
+
+/// The iterator `BinaryHeap::iter` returns: `&T` borrows of the elements, in no particular
+/// order.
+pub struct HeapIter<T>: forget {
+    items: &Buf<T>,
+    i: usize,
+}
+
+impl<T> Iterator for HeapIter<T> {
+    type Item = &T;
+
+    fn next(&mut self) -> Option<&T> {
+        let i = self.i;
+        if i < self.items.len() {
+            self.i = i +% 1;
+            Some(&self.items[i])
+        } else {
+            None
+        }
+    }
+}
+
+impl<T, r> BinaryHeap<T> in r {
+    /// The heap's buffer, in heap order (no particular order: not sorted), with no copy.
+    pub fn into_buf(self) -> Buf<T> in r {
+        let BinaryHeap { items } = self;
+        items
+    }
+}
+
+impl<T: Ord, r> BinaryHeap<T> in r {
+    /// A heap of `v`'s elements, built in `v`'s own buffer: O(n) comparisons (Floyd's
+    /// heapify), no allocation.
+    pub fn from_buf(v: Buf<T> in r) -> BinaryHeap<T> in r {
+        let items = v;
+        heapify(&mut items);
+        BinaryHeap { items }
+    }
+
+    /// Removes and returns the greatest element; `None` when empty. O(log n).
+    pub fn pop(&mut self) -> Option<T> {
+        let n = self.items.len();
+        if 0usize < n { self.items.swap(0usize, n - 1usize) };
+        let x = self.items.pop();
+        sift_down(&mut self.items, self.items.len());
+        x
+    }
+
+    /// Puts `x` in place of the greatest element and answers that element, sifting `x` down
+    /// once: a `pop` and a `push` in one O(log n) pass, with no allocation. On an empty heap,
+    /// `Err(x)` hands `x` back.
+    pub fn replace_top(&mut self, x: T) -> Result<T, T> {
+        if 0usize < self.items.len() {
+            let top = self.items.replace_at(0usize, x);
+            sift_down(&mut self.items, self.items.len());
+            Ok(top)
+        } else {
+            Err(x)
+        }
+    }
+
+    /// Calls `f` on the greatest element, then sifts it down once, O(log n): Rust's `peek_mut`
+    /// with no guard object. `f` may make the element smaller or greater. Answers `false`, not
+    /// calling `f`, when the heap is empty. If `f` aborts, the heap is restored first.
+    pub fn update_top(&mut self, f: fn(&mut T)) -> Bool {
+        if 0usize < self.items.len() {
+            f(&mut self.items[0usize]) on_abort { sift_down(&mut self.items, self.items.len()) };
+            sift_down(&mut self.items, self.items.len());
+            true
+        } else {
+            false
+        }
+    }
+
+    /// The elements in ascending order, in the heap's own buffer: a heap sort in place, O(n log
+    /// n) comparisons and no allocation.
+    pub fn into_sorted_buf(self) -> Buf<T> in r {
+        let BinaryHeap { items: v } = self;
+        let end = v.len();
+        while 1usize < end {
+            end -%= 1;
+            if end < v.len() { v.swap(0usize, end) };
+            sift_down(&mut v, end);
+        };
+        v
+    }
+}
+
+impl<T: Ord + drops {Free}, r> BinaryHeap<T> in r {
+    /// Keeps the elements `keep` accepts and destroys the others (`with Free`), then restores
+    /// the heap: O(n). If `keep` aborts, the heap is restored first.
+    pub fn retain(&mut self, keep: fn(&T) -> Bool) with Free in r {
+        self.items.retain(keep) on_abort { heapify(&mut self.items) };
+        heapify(&mut self.items);
+    }
+}
+
+impl<T: drops {Free}, r> BinaryHeap<T> in r {
+    /// Destroys every element (`with Free`) and keeps the buffer's memory for reuse.
+    pub fn clear(&mut self) with Free in r {
+        self.items.clear()
+    }
+
+    /// Takes every element out into an iterator by value, in the buffer's order (no particular
+    /// order), leaving the heap empty with its memory. Elements an early `break` leaves are
+    /// destroyed when the iterator is dropped.
+    pub fn drain(&mut self) -> HeapDrain<T> in r {
+        self.items.reverse();
+        HeapDrain { items: &mut self.items }
+    }
+}
+
+// The buffer reversed in place, so each pull is a `pop`; the drop block destroys what is left
+// with the heap's region's `Free`.
+/// The iterator `BinaryHeap::drain` returns: the elements by value, holding the emptied heap's
+/// loan.
+pub struct HeapDrain<T> {
+    items: &mut Buf<T>,
+} drop with Free in home {
+    self.items.clear()
+}
+
+impl<T> Iterator for HeapDrain<T> {
+    type Item = T;
+
+    fn next(&mut self) -> Option<T> {
+        self.items.pop()
+    }
+}
+
+impl<T: drops {Alloc}, r> BinaryHeap<T> in r {
+    /// An empty heap; its buffer is allocated on the first push.
+    pub fn new() -> BinaryHeap<T> in r with Alloc in r {
+        BinaryHeap { items: Buf::new() }
+    }
+
+    /// An empty heap that holds `n` elements without growing.
+    pub fn with_capacity(n: usize) -> BinaryHeap<T> in r with Alloc in r {
+        BinaryHeap { items: Buf::with_capacity(n) }
+    }
+
+    /// Grows the buffer to hold at least `additional` more elements.
+    pub fn reserve(&mut self, additional: usize) with Alloc in r {
+        self.items.reserve(additional)
+    }
+
+    /// Shrinks the buffer to the elements it holds: O(1) where the allocator shrinks in place,
+    /// else O(n) moved.
+    pub fn shrink_to_fit(&mut self) with Alloc in r {
+        self.items.shrink_to_fit()
+    }
+}
+
+impl<T: Ord + drops {Alloc}, r> BinaryHeap<T> in r {
+    /// Adds `x`; `with Alloc` because a full buffer grows (amortised O(1)), then O(log n)
+    /// comparisons. A failing allocation leaves the heap as it was and drops `x`, as
+    /// [`std::buf::Buf::push`] does.
+    pub fn push(&mut self, x: T) with Alloc in r {
+        self.items.push(x);
+        sift_up(&mut self.items, self.items.len() -% 1);
+    }
+
+    // Rust's `FromIterator` impl, as an inherent function of the same spelling (decision 10593):
+    // a `std::iter::FromIterator` impl bounded `T: Ord` is R-Canon. The items collected, then
+    // `from_buf`'s one bottom-up heapify, cheaper than a push each, as Rust's.
+    /// The items in a new heap in region `r` (Rust's `BinaryHeap: FromIterator<T>`):
+    /// `BinaryHeap::from_iter(v.into_iter())`. Amortised O(1) an item to collect them, then O(n)
+    /// comparisons to order them.
+    pub fn from_iter<I: Iterator<Item = T> + drops {Alloc}>(it: I) -> BinaryHeap<T> in r with
+        I::E,
+        Alloc in r,
+    {
+        let i = it;
+        let items: Buf<T> in r = i.collect();
+        BinaryHeap::from_buf(items)
+    }
+}
+
+// `T: owned`: moving elements of a generic `T` from one heap's buffer into another's is R-Loan
+// otherwise (a `T` may hold a borrow of either), as `HashMap::extend`'s keys and values are.
+impl<T: Ord + owned + drops {Alloc}, r> BinaryHeap<T> in r {
+    /// Moves every element of `o` into `self`, leaving `o` empty: the larger of the two buffers
+    /// is kept, so the fewer elements move; those are sifted up one by one, O(m log(n + m)), or
+    /// appended and the whole heapified, O(n + m), whichever Rust's estimate
+    /// (`better_to_rebuild`) says compares less.
+    pub fn append(&mut self, o: &mut BinaryHeap<T> in r) with Alloc in r {
+        if self.items.len() < o.items.len() {
+            let empty: Buf<T> in r = Buf::new();
+            let theirs = replace(&mut o.items, empty);
+            let mine = replace(&mut self.items, theirs);
+            let none = replace(&mut o.items, mine);
+            destroy none;
+        };
+        let m = o.items.len();
+        if m == 0 { return };
+        self.items.reserve(m);
+        let n = self.items.len();
+        let total = n.saturating_add(m);
+        let per = if total <= 2048usize { log2_floor(n) } else { 11usize };
+        let rebuild = total.saturating_mul(2usize) < m.saturating_mul(per);
+        o.items.reverse();
+        while let Some(x) = o.items.pop() {
+            self.items.push(x);
+            if !rebuild { sift_up(&mut self.items, self.items.len() -% 1) };
+        };
+        if rebuild { heapify(&mut self.items) };
+    }
+}
+
+// ⌊log2 n⌋, 0 for n ≤ 1.
+fn log2_floor(n: usize) -> usize {
+    if n <= 1usize { 0usize } else { 63usize -% n.leading_zeros().wrap::<usize>() }
+}
+
+/// The empty heap, in the caller's region: `BinaryHeap::new()`, nothing reserved.
+impl<T: drops {Alloc}> Default for BinaryHeap<T> {
+    fn default() -> BinaryHeap<T> with Alloc {
+        BinaryHeap::new()
+    }
+}
+
+/// The elements cloned, in the same heap order, into a fresh heap. O(n).
+impl<T: Clone> Clone for BinaryHeap<T> {
+    fn clone(&self) -> BinaryHeap<T> with Alloc {
+        BinaryHeap { items: self.items.clone() }
+    }
+}
+
+/// Shown as Rust's `{:?}` shows a heap, `[a, b]`, its elements in the buffer's order (the
+/// greatest first, the rest in no particular order); a heap of `u8` is a list too, where a
+/// `Buf<u8>` is a byte string. O(n), no allocation.
+impl<T: Debug> Debug for BinaryHeap<T> {
+    fn debug(&self) with Fmt {
+        put_str("[");
+        let first = true;
+        for x in &self.items {
+            if !first { put_str(", ") };
+            first = false;
+            x.debug()
+        };
+        put_str("]")
+    }
+}

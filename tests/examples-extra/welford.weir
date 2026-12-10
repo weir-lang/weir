@@ -1,0 +1,70 @@
+// Running mean and variance of a sensor stream, two ways (systems.md §1.7).
+//
+// The readings sit near 1e9 (a nanosecond clock's offset) and differ by a few units. The
+// textbook one-pass formula `E[x²] - E[x]²` subtracts two numbers near 1e18 whose difference is
+// the variance; an `f64` keeps 53 bits of each, so the variance is lost to rounding (here it
+// comes out as -128.0). Welford's update carries the mean and the sum of squared deviations
+// instead, so every subtraction is between nearby values, and the variance is exact: 22.5.
+use std::buf::Buf;
+
+struct Welford: forget {
+    n: Int,
+    mean: f64,
+    m2: f64,
+}
+
+impl Welford {
+    fn new() -> Welford {
+        Welford { n: 0, mean: 0.0, m2: 0.0 }
+    }
+
+    fn push(&mut self, x: f64) {
+        self.n +%= 1;
+        let d = x - self.mean;
+        self.mean += d / self.n.nearest();
+        self.m2 += d * (x - self.mean);
+    }
+
+    // The population variance.
+    fn variance(&self) -> f64 {
+        self.m2 / self.n.nearest()
+    }
+}
+
+struct Naive: forget {
+    n: f64,
+    sum: f64,
+    sq: f64,
+}
+
+fn naive_variance(xs: &Buf<f64>) -> f64 {
+    let acc = Naive { n: 0.0, sum: 0.0, sq: 0.0 };
+    for x in xs {
+        acc.n += 1.0;
+        acc.sum += *x;
+        acc.sq = x.mul_add(*x, acc.sq);
+    }
+    let mean = acc.sum / acc.n;
+    acc.sq / acc.n - mean * mean
+}
+
+fn main() -> f64 with Alloc, Panic {
+    let xs = Buf::new();
+    for d in 0..4 {
+        // 1e9 + 4, 7, 13, 16: mean 1e9 + 10, variance (36 + 9 + 9 + 36) / 4
+        xs.push(1e9 + (4 + d * 3 + d / 2 * 3).nearest());
+    }
+    let w = Welford::new();
+    for x in &xs {
+        w.push(*x);
+    }
+    if naive_variance(&xs) != w.variance() {
+        event("naive formula lost the variance");
+    }
+    destroy xs;
+    w.variance()
+}
+
+// `weir run tests/examples-extra/welford.weir` prints:
+//> outcome: value 22.5
+//> trace: naive formula lost the variance

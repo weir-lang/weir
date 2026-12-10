@@ -1,0 +1,38 @@
+// A forwarder of one's own (R-Held clause 11) whose `finally` spawns a task between its join and
+// its close, inside a node of `std::sim::net_world` (the review's finding 4): the task takes the
+// node's process, not the label the join's continuation carries, so the node's crash cancels it
+// where it sleeps and it never runs its event. One schedule, one value.
+use std::sim::{net_world, node, Crash, Network, Draws};
+use std::task::{Fork, Tasks};
+
+handler Mine(g: Group): shared cross for Fork with t: Tasks portable migrates cross {
+    fn fork(f: fn()) {
+        t.spawn_in(&self.g, f)
+    }
+    finally {
+        t.join(&self.g);
+        t.spawn(|| {
+            sleep(10);
+            event("spawned task ran after its node crashed")
+        });
+        t.close(self.g)
+    }
+}
+
+fn main() -> Int with Alloc, Loopback, Panic {
+    let crashed = atomic(0);
+    net_world(0, Draws::Seed(1), Network { fail: 0, short: 0, latency: 0, cut: 0 }, || {
+        spawn(|| -> Unit {
+            let _n = node(|| {
+                if crashed.load(SeqCst) == 0 { with Mine(open()) { fork(|| ()) } };
+                sleep(5);
+                if crashed.fetch_add(1, SeqCst) == 0 { Crash.crash() }
+            });
+        });
+        sleep(50);
+        crashed.load(SeqCst)
+    })
+}
+
+//> outcome: value 2
+//> trace:

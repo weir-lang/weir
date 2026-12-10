@@ -1,0 +1,62 @@
+// surface-only A-trait-generic-cache ✅ the newcomer's dropped `Cache<K, V>` trait: a generic impl delegates to `HashMap::contains_key`/`get` under `K: Hash + Eq` (nested stateless trait capabilities are `shared`, decision 4450) and grows its homed `Self` with the row's `Alloc` (region-bound impl, decision 4451); a generic consumer installs it at its `C: Cache<Int, Int>`. Cap 3 over keys 0..5 keeps {2, 3, 4}: 0 + 40 + 3
+//~ OUTCOME value 43
+use std::cmp::{Eq, Hash};
+use std::map::{HashMap};
+use std::buf::{Buf};
+
+/// A bounded cache of values by key.
+pub trait Cache<K, V> {
+    fn contains(&self, k: &K) -> Bool;
+    fn get(&self, k: &K) -> Option<V>;
+    fn put(&mut self, k: K, v: V) with Alloc;
+    fn len(&self) -> usize;
+}
+
+/// Evicts the oldest key once `cap` keys are held.
+pub struct Fifo<K, V> {
+    index: HashMap<K, V>,
+    order: Buf<K>,
+    cap: usize,
+}
+
+impl<K: Hash + Eq + copy + owned, V: copy + owned> Cache<K, V> for Fifo<K, V> {
+    fn contains(&self, k: &K) -> Bool {
+        self.index.contains_key(k)
+    }
+    fn get(&self, k: &K) -> Option<V> {
+        match self.index.get(k) {
+            Some(v) => Some(*v),
+            None => None,
+        }
+    }
+    fn put(&mut self, k: K, v: V) with Alloc {
+        if !self.index.contains_key(&k) {
+            if self.cap <= self.order.len() && 0usize < self.order.len() {
+                let old = self.order.remove(0usize);
+                self.index.remove(&old);
+            }
+            self.order.push(k);
+        }
+        self.index.insert(k, v);
+    }
+    fn len(&self) -> usize {
+        self.index.len()
+    }
+}
+
+fn fill<C: Cache<Int, Int>>(c: &mut C, n: Int) with Alloc {
+    for i in 0..n {
+        c.put(i, i *% 10);
+    }
+}
+
+fn main() -> Int with Alloc {
+    let c: Fifo<Int, Int> = Fifo { index: HashMap::new(), order: Buf::new(), cap: 3usize };
+    fill(&mut c, 5);
+    let a = if c.contains(&1) { 1000 } else { 0 };
+    let b = match c.get(&4) {
+        Some(v) => v,
+        None => 0,
+    };
+    a +% b +% c.len().wrap::<Int>()
+}

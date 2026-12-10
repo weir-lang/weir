@@ -1,0 +1,99 @@
+// `range` against a linear scan for pairs of bounds over a small map: the 20 odd keys 1..39 (two
+// levels of nodes), each end `Unbounded`, `Included(x)` or `Excluded(x)` for an `x` in 0..40, 83
+// options a side. The range must yield exactly the keys the scan admits, in order, with their
+// values; a lower bound past the upper one yields nothing (where Rust panics). The same over the
+// set of those keys, for every pair whose two points are both even or both odd. With the
+// argument `full` (tests/native.rs `btree_long_native`): every pair, 83 · 83. With none, as the
+// suite runs it: the lower options that are multiples of 11 against the upper ones that are
+// multiples of 10, each kind of end on each side, whose footer is below.
+use std::btree::{BTreeMap, BTreeSet, Bound, Included, Excluded, Unbounded};
+use std::buf::{Buf};
+use std::env::{arg};
+use std::string::{println};
+use std::test::{assert, assert_eq, assert_ok};
+
+// Option `o` of an end: 0 unbounded, 1 + x included, 42 + x excluded.
+fn end(o: u64, x: &u64) -> Bound<&u64> {
+    if o == 0 { Unbounded } else if o <= 41 { Included(x) } else { Excluded(x) }
+}
+
+fn point(o: u64) -> u64 {
+    if o <= 41 { o -% 1 } else { o - 42 }
+}
+
+// Whether `k` lies within lower end `lo` (at point `a`) and upper end `hi` (at point `b`).
+fn admits(lo: u64, a: u64, hi: u64, b: u64, k: u64) -> Bool {
+    let above = lo == 0 || lo <= 41 && a <= k || lo > 41 && a < k;
+    let below = hi == 0 || hi <= 41 && k <= b || hi > 41 && k < b;
+    above && below
+}
+
+// The pairs whose lower option is a multiple of `sl` and upper one of `sh`.
+fn run(sl: u64, sh: u64) with Alloc, Panic, Stdout {
+    let m: BTreeMap<u64, u64> = BTreeMap::new();
+    let set: BTreeSet<u64> = BTreeSet::new();
+    let keys: Buf<u64> = Buf::new();
+    for i in 0..20u64 {
+        let k = 2 * i + 1;
+        m.insert(k, k * 10);
+        set.insert(k);
+        keys.push(k);
+    };
+    let st = assert_ok(m.check());
+    assert_eq(st.height, 2);
+    let pairs = 0;
+    let items = 0;
+    let empty = 0;
+    for lo in 0..83u64 {
+        if lo % sl != 0 { continue };
+        for hi in 0..83u64 {
+            if hi % sh != 0 { continue };
+            let a = point(lo);
+            let b = point(hi);
+            let it = m.range(end(lo, &a), end(hi, &b));
+            let n = 0;
+            for k in &keys {
+                if admits(lo, a, hi, b, *k) {
+                    match it.next() {
+                        Some((x, v)) => assert(
+                            *x == *k && *v == *k * 10,
+                            "range yields another entry",
+                        ),
+                        None => assert(false, "range ends early"),
+                    };
+                    n += 1;
+                }
+            };
+            assert(it.next().is_none(), "range yields past its end");
+            if a % 2 == b % 2 {
+                let s = set.range(end(lo, &a), end(hi, &b));
+                for k in &keys {
+                    if admits(lo, a, hi, b, *k) { assert_eq(s.next().copied(), Some(*k)) }
+                };
+                assert(s.next().is_none(), "set range yields past its end");
+            };
+            pairs += 1;
+            items += n;
+            if n == 0 { empty += 1 };
+        }
+    };
+    println(&f"{pairs} pairs of bounds, {items} entries yielded, {empty} ranges empty");
+}
+
+// Whether the first argument is `full`: the brief's sizes, which tests/native.rs runs natively
+// (`btree_long_native`) and `weir run <file> -- full` interprets; with none, a size within the
+// suite's million steps.
+fn full() -> Bool with Env, Alloc {
+    match arg(0) {
+        Some(b) => b.as_bytes() == b"full",
+        None => false,
+    }
+}
+
+fn main() with Alloc, Panic, Stdout, Env {
+    if full() { run(1, 1) } else { run(11, 10) }
+}
+
+//> 72 pairs of bounds, 435 entries yielded, 24 ranges empty
+//> outcome: value ()
+//> trace:

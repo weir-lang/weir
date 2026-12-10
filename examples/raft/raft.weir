@@ -1,0 +1,811 @@
+// The Raft core (Ongaro's dissertation, ch. 3, 5, 6): a deterministic step function over plain
+// data. `Node::step` takes one input (a tick, a message, a client request) and leaves what must
+// happen in an `Outbox`; its row is `Alloc` alone: no `Net`, `Fs`, `Clock`, `Random` or `Panic`.
+// Timers are counted in ticks, the election timeout drawn from the node's own generator, seeded
+// by its config. Reads are linearizable through ReadIndex (§6.4).
+use std::buf::{Buf};
+use std::cmp::{Eq, DeriveEq};
+use types::{NodeId, Term, Index, Input, Outbox, Boot, Entry, Msg, Body, Command, ClientOp, Query};
+use types::{Reply, Fault, Answer, Applied, HardState, Snapshot, Session, VoteReq, VoteResp};
+use types::{AppendReq, AppendResp, SnapReq, SnapResp, MAX_NODES, digest, clone_entry, copy_bytes};
+use kv::{Kv};
+use bugs::{Bug};
+
+/// The most entries one `AppendEntries` carries.
+pub const MAX_BATCH: u64 = 64;
+
+/// A node's fixed parameters.
+pub struct Config: copy {
+    pub id: NodeId,
+    /// Cluster size, at most `MAX_NODES`; members are `0..size`.
+    pub size: u8,
+    /// The election timeout is drawn from `election..2 * election` ticks.
+    pub election: u64,
+    /// A leader sends `AppendEntries` to each follower at least this often, in ticks.
+    pub heartbeat: u64,
+    /// A snapshot is taken once this many entries were applied since the last one.
+    pub snapshot_every: u64,
+    /// The seed of the node's election-timeout generator.
+    pub seed: u64,
+    pub bug: Bug,
+}
+
+pub enum Role: copy {
+    Follower,
+    Candidate,
+    Leader,
+}
+
+impl Eq for Role = DeriveEq;
+
+// A client write on the leader, answered when entry `index` applies.
+struct Pending: copy {
+    tag: u64,
+    index: Index,
+}
+
+// A read on the leader (§6.4): `need` is 0 until an entry of the leader's term commits, then the
+// heartbeat round a majority must acknowledge, and `index` the commit index it must apply first.
+struct Read {
+    tag: u64,
+    q: Query,
+    index: Index,
+    need: u64,
+}
+
+pub struct Node {
+    cfg: Config,
+    // Durable (Figure 3.1): the term, the vote in it, the snapshot and the log after it.
+    term: Term,
+    vote: Option<NodeId>,
+    snap_index: Index,
+    snap_term: Term,
+    snap_data: Buf<u8>,
+    log: Buf<Entry>,
+    role: Role,
+    leader: Option<NodeId>,
+    commit: Index,
+    applied: Index,
+    kv: Kv,
+    since_snap: u64,
+    // Election timer: xorshift state, the drawn timeout, ticks since the last reset.
+    rng: u64,
+    timeout: u64,
+    elapsed: u64,
+    votes: [Bool; MAX_NODES],
+    // The leader's: ticks since its last heartbeat round, the round's number, and per peer the
+    // next index to send, the highest index known replicated and the highest round acknowledged.
+    hb: u64,
+    probe: u64,
+    next: [Index; MAX_NODES],
+    matched: [Index; MAX_NODES],
+    acked: [u64; MAX_NODES],
+    writes: Buf<Pending>,
+    reads: Buf<Read>,
+}
+
+impl Node {
+    /// The node as its disk left it.
+    pub fn boot(cfg: Config, b: Boot) -> Node with Alloc {
+        let Boot { hard, snapshot, entries } = b;
+        let (si, st, data) = match snapshot {
+            Some(Snapshot { last_index, last_term, data }) => (last_index, last_term, data),
+            None => (Index::zero(), Term::zero(), Buf::new()),
+        };
+        // The storage checked the snapshot's CRC, so only a bug of `encode` fails to decode it.
+        let kv = match Kv::decode(data.as_bytes()) {
+            Some(k) => k,
+            None => Kv::new(),
+        };
+        // splitmix64 of the seed and the id, so nodes sharing a seed draw apart; never 0.
+        let z = cfg.seed +% (u64::from(cfg.id.v) +% 1) *% 0x9E3779B97F4A7C15;
+        z ^= z >> 30;
+        z *%= 0xBF58476D1CE4E5B9;
+        z ^= z >> 27;
+        z *%= 0x94D049BB133111EB;
+        z ^= z >> 31;
+        z |= 1;
+        let n = Node {
+            cfg: cfg,
+            term: hard.term,
+            vote: hard.vote,
+            snap_index: si,
+            snap_term: st,
+            snap_data: data,
+            log: entries,
+            role: Role::Follower,
+            leader: None,
+            commit: si,
+            applied: si,
+            kv: kv,
+            since_snap: 0,
+            rng: z,
+            timeout: 0,
+            elapsed: 0,
+            votes: [false; MAX_NODES],
+            hb: 0,
+            probe: 0,
+            next: [Index::zero(); MAX_NODES],
+            matched: [Index::zero(); MAX_NODES],
+            acked: [0u64; MAX_NODES],
+            writes: Buf::new(),
+            reads: Buf::new(),
+        };
+        n.reset_timer();
+        n
+    }
+
+    /// Takes one input: what the shell must persist, send and answer is left in `out`, which
+    /// the caller has cleared.
+    pub fn step(&mut self, input: Input, out: &mut Outbox) with Alloc {
+        match input {
+            Tick => self.tick(out),
+            Recv(m) => self.recv(m, out),
+            Client(tag, op) => self.client(tag, op, out),
+        }
+        self.apply_committed(out);
+        if self.role == Role::Leader {
+            self.serve_reads(out);
+        }
+    }
+
+    pub fn config(&self) -> Config {
+        self.cfg
+    }
+
+    pub fn role(&self) -> Role {
+        self.role
+    }
+
+    pub fn term(&self) -> Term {
+        self.term
+    }
+
+    /// The leader of the current term, as far as this node knows.
+    pub fn leader(&self) -> Option<NodeId> {
+        self.leader
+    }
+
+    pub fn commit_index(&self) -> Index {
+        self.commit
+    }
+
+    pub fn applied_index(&self) -> Index {
+        self.applied
+    }
+
+    /// The snapshot's last index, 0 with none: the log holds the entries after it.
+    pub fn snapshot_index(&self) -> Index {
+        self.snap_index
+    }
+
+    pub fn last_index(&self) -> Index {
+        Index { v: self.snap_index.v +% self.log.len.wrap::<u64>() }
+    }
+
+    /// The term of entry `i`: the snapshot's last term at its index, `None` outside
+    /// `snapshot_index..=last_index`.
+    pub fn term_at(&self, i: Index) -> Option<Term> {
+        if i == self.snap_index {
+            return Some(self.snap_term);
+        }
+        Some(self.entry(i)?.term)
+    }
+
+    /// `types::digest` of entry `i`, `None` when the log does not hold it.
+    pub fn digest_at(&self, i: Index) -> Option<u64> {
+        Some(digest(self.entry(i)?))
+    }
+
+    /// Entry `i`, `None` outside `snapshot_index + 1..=last_index`: the shell persists these
+    /// from `Outbox.log_from` on.
+    pub fn entry(&self, i: Index) -> Option<&Entry> {
+        if i <= self.snap_index {
+            return None;
+        }
+        let at = self.offset(i);
+        if at < self.log.len { Some(self.log.get_ref(at)) } else { None }
+    }
+
+    pub fn kv(&self) -> &Kv {
+        &self.kv
+    }
+
+    // Where entry `i` sits in `log`, for `i` past the snapshot.
+    fn offset(&self, i: Index) -> usize {
+        (i.v -% self.snap_index.v -% 1).wrap::<usize>()
+    }
+
+    fn last_term(&self) -> Term {
+        self.term_at(self.last_index()).unwrap_or(self.snap_term)
+    }
+
+    fn size(&self) -> usize {
+        let n = usize::from(self.cfg.size);
+        if n > MAX_NODES { MAX_NODES } else { n }
+    }
+
+    fn quorum(&self) -> usize {
+        let n = self.size();
+        n / 2 +% 1
+    }
+
+    fn is_peer(&self, p: usize) -> Bool {
+        p < self.size() && p != self.cfg.id.slot()
+    }
+
+    // Draws the next election timeout from `election..2 * election` and restarts the count.
+    fn reset_timer(&mut self) {
+        let x = self.rng;
+        x ^= (x << 13);
+        x ^= (x >> 7);
+        x ^= (x << 17);
+        self.rng = x;
+        let e = self.cfg.election;
+        self.timeout = if e > 0 { e +| x % e } else { 1 };
+        self.elapsed = 0;
+    }
+
+    fn persist(&self, out: &mut Outbox) {
+        out.hard = Some(HardState { term: self.term, vote: self.vote });
+    }
+
+    fn send(&self, out: &mut Outbox, to: usize, body: Body) with Alloc {
+        let m = Msg {
+            from: self.cfg.id,
+            to: NodeId { v: to.wrap::<u8>() },
+            term: self.term,
+            body: body,
+        };
+        out.msgs.push(m);
+    }
+
+    fn answer(out: &mut Outbox, tag: u64, reply: Reply) with Alloc {
+        out.replies.push(Answer { tag: tag, reply: reply });
+    }
+
+    fn tick(&mut self, out: &mut Outbox) with Alloc {
+        if self.role == Role::Leader {
+            self.hb +%= 1;
+            if self.hb >= self.cfg.heartbeat {
+                self.heartbeat(out);
+            }
+        } else {
+            self.elapsed +%= 1;
+            if self.elapsed >= self.timeout {
+                self.campaign(out);
+            }
+        }
+    }
+
+    // Steps down to follower of `term` (§3.3), failing what it was serving as leader.
+    fn follow(&mut self, term: Term, leader: Option<NodeId>, out: &mut Outbox) with Alloc {
+        if self.role == Role::Leader {
+            for w in &self.writes {
+                Node::answer(out, w.tag, Reply::Failed(Fault::Lost));
+            }
+            self.writes.clear();
+            for r in &self.reads {
+                Node::answer(out, r.tag, Reply::Failed(Fault::Lost));
+            }
+            self.reads.clear();
+        }
+        if term > self.term {
+            self.term = term;
+            self.vote = None;
+            self.persist(out);
+        }
+        if self.role != Role::Follower {
+            self.reset_timer();
+        }
+        self.role = Role::Follower;
+        self.leader = leader;
+    }
+
+    // Starts an election: a new term, its own vote durable before any `RequestVote` leaves.
+    fn campaign(&mut self, out: &mut Outbox) with Alloc {
+        let me = self.cfg.id.slot();
+        self.term = self.term.next();
+        self.vote = Some(self.cfg.id);
+        self.role = Role::Candidate;
+        self.leader = None;
+        self.votes = [false; MAX_NODES];
+        if me < MAX_NODES {
+            self.votes[me] = true;
+        }
+        self.persist(out);
+        self.reset_timer();
+        let req = VoteReq { last_index: self.last_index(), last_term: self.last_term() };
+        for p in 0..MAX_NODES {
+            if self.is_peer(p) {
+                self.send(out, p, Body::RequestVote(req));
+            }
+        }
+        self.tally(out);
+    }
+
+    fn tally(&mut self, out: &mut Outbox) with Alloc {
+        let n = 0usize;
+        for p in 0..MAX_NODES {
+            if self.votes[p] {
+                n +%= 1;
+            }
+        }
+        if n >= self.quorum() {
+            self.lead(out);
+        }
+    }
+
+    fn lead(&mut self, out: &mut Outbox) with Alloc {
+        self.role = Role::Leader;
+        self.leader = Some(self.cfg.id);
+        // The paper's Figure 8 setting: no entry of the new term until a client writes.
+        if let Figure8 = self.cfg.bug {} else {
+            let s = Session { client: 0, seq: 0 };
+            self.log.push(Entry { term: self.term, session: s, cmd: Command::Noop });
+            mark(out, self.last_index());
+        }
+        let next = self.last_index().next();
+        for p in 0..MAX_NODES {
+            self.next[p] = next;
+            self.matched[p] = Index::zero();
+            self.acked[p] = 0;
+        }
+        self.heartbeat(out);
+        self.advance_commit();
+    }
+
+    // A new round: `AppendEntries` to every peer, carrying the next probe number.
+    fn heartbeat(&mut self, out: &mut Outbox) with Alloc {
+        self.probe +%= 1;
+        self.hb = 0;
+        for p in 0..MAX_NODES {
+            if self.is_peer(p) {
+                self.replicate(p, out);
+            }
+        }
+    }
+
+    // Sends peer `p` the entries from its next index (at most `MAX_BATCH`), or the snapshot when
+    // they were compacted; `next` moves past what was sent, and back on a refusal.
+    fn replicate(&mut self, p: usize, out: &mut Outbox) with Alloc {
+        if p >= MAX_NODES {
+            return;
+        }
+        let last = self.last_index();
+        let next = self.next[p];
+        if next > last.next() {
+            next = last.next();
+        }
+        let prev = next.prev();
+        if prev < self.snap_index {
+            let snap = Snapshot {
+                last_index: self.snap_index,
+                last_term: self.snap_term,
+                data: copy_bytes(self.snap_data.as_bytes()),
+            };
+            self.next[p] = self.snap_index.next();
+            self.send(out, p, Body::InstallSnapshot(SnapReq { snap: snap, probe: self.probe }));
+            return;
+        }
+        let Some(prev_term) = self.term_at(prev) else { return };
+        let entries: Buf<Entry> = Buf::new();
+        let i = next;
+        while i <= last && entries.len.wrap::<u64>() < MAX_BATCH {
+            let Some(e) = self.entry(i) else { break };
+            entries.push(clone_entry(e));
+            i = i.next();
+        }
+        self.next[p] = i;
+        let req = AppendReq {
+            prev_index: prev,
+            prev_term: prev_term,
+            entries: entries,
+            commit: self.commit,
+            probe: self.probe,
+        };
+        self.send(out, p, Body::AppendEntries(req));
+    }
+
+    fn recv(&mut self, m: Msg, out: &mut Outbox) with Alloc {
+        let Msg { from, to, term, body } = m;
+        let p = from.slot();
+        if to != self.cfg.id || !self.is_peer(p) {
+            return;
+        }
+        if term > self.term {
+            let leader = match &body {
+                AppendEntries(_) | InstallSnapshot(_) => Some(from),
+                _ => None,
+            };
+            self.follow(term, leader, out);
+        }
+        match body {
+            RequestVote(r) => self.on_request_vote(from, term, r, out),
+            Voted(r) => {
+                if term == self.term && self.role == Role::Candidate && r.granted && p < MAX_NODES {
+                    self.votes[p] = true;
+                    self.tally(out);
+                }
+            },
+            AppendEntries(r) => self.on_append(from, term, r, out),
+            Appended(r) => {
+                if term == self.term {
+                    self.on_appended(p, r, out);
+                }
+            },
+            InstallSnapshot(r) => self.on_snapshot(from, term, r, out),
+            Installed(r) => {
+                if term == self.term {
+                    self.on_installed(p, r, out);
+                }
+            },
+        }
+    }
+
+    fn on_request_vote(&mut self, from: NodeId, term: Term, r: VoteReq, out: &mut Outbox) with
+        Alloc,
+    {
+        let mine = self.last_term();
+        let current = r.last_term > mine
+            || r.last_term == mine && r.last_index >= self.last_index();
+        let free = match self.vote {
+            Some(v) => v == from,
+            None => true,
+        };
+        let granted = term == self.term && free && current;
+        if granted {
+            self.vote = Some(from);
+            self.reset_timer();
+            // The bug: the reply leaves before the vote is durable.
+            if let VoteNotDurable = self.cfg.bug {} else {
+                self.persist(out);
+            }
+        }
+        self.send(out, from.slot(), Body::Voted(VoteResp { granted: granted }));
+    }
+
+    // Takes the current term's leader `from`, as follower.
+    fn heard(&mut self, from: NodeId, out: &mut Outbox) with Alloc {
+        if self.role != Role::Follower {
+            self.follow(self.term, Some(from), out);
+        }
+        self.leader = Some(from);
+        self.elapsed = 0;
+    }
+
+    fn on_append(&mut self, from: NodeId, term: Term, r: AppendReq, out: &mut Outbox) with Alloc {
+        let p = from.slot();
+        let AppendReq { prev_index, prev_term, entries, commit, probe } = r;
+        if term < self.term || self.role == Role::Leader {
+            let no = AppendResp { ok: false, last: Index::zero(), probe: probe };
+            self.send(out, p, Body::Appended(no));
+            return;
+        }
+        self.heard(from, out);
+        let last = self.last_index();
+        // Log matching (§3.5): refuse unless it holds `prev_index` with `prev_term`; below the
+        // snapshot every entry is committed, so matches.
+        let matches = prev_index < self.snap_index || self.term_at(prev_index) == Some(prev_term);
+        if prev_index > last || !matches {
+            let retry = if prev_index > last { last.next() } else { prev_index };
+            self.send(out, p, Body::Appended(AppendResp { ok: false, last: retry, probe: probe }));
+            return;
+        }
+        let at = prev_index;
+        entries.reverse();
+        while let Some(e) = entries.pop() {
+            at = at.next();
+            if at > self.snap_index {
+                let off = self.offset(at);
+                if off < self.log.len {
+                    if self.log.get_ref(off).term != e.term {
+                        // The bug overwrites in place, keeping the stale entries after it.
+                        if let KeepConflict = self.cfg.bug {
+                            self.log.replace_at(off, e);
+                        } else {
+                            self.log.truncate(off);
+                            self.log.push(e);
+                        }
+                        mark(out, at);
+                    }
+                } else {
+                    self.log.push(e);
+                    mark(out, at);
+                }
+            }
+        }
+        // The last entry this request vouches for; past it the log may still differ.
+        let matched = if at < self.snap_index { self.snap_index } else { at };
+        let known = if commit < matched { commit } else { matched };
+        if known > self.commit {
+            self.commit = known;
+        }
+        let ok = AppendResp { ok: true, last: matched, probe: probe };
+        self.send(out, p, Body::Appended(ok));
+    }
+
+    fn on_appended(&mut self, p: usize, r: AppendResp, out: &mut Outbox) with Alloc {
+        if self.role != Role::Leader || p >= MAX_NODES {
+            return;
+        }
+        if r.probe > self.acked[p] {
+            self.acked[p] = r.probe;
+        }
+        if r.ok {
+            if r.last > self.matched[p] {
+                self.matched[p] = r.last;
+            }
+            if self.next[p] <= self.matched[p] {
+                self.next[p] = self.matched[p].next();
+            }
+            self.advance_commit();
+            if self.next[p] <= self.last_index() {
+                self.replicate(p, out);
+            }
+        } else if r.last > self.matched[p] {
+            self.next[p] = r.last;
+            self.replicate(p, out);
+        }
+    }
+
+    fn on_snapshot(&mut self, from: NodeId, term: Term, r: SnapReq, out: &mut Outbox) with Alloc {
+        let p = from.slot();
+        let SnapReq { snap, probe } = r;
+        if term < self.term || self.role == Role::Leader {
+            let no = SnapResp { last_index: Index::zero(), probe: probe };
+            self.send(out, p, Body::Installed(no));
+            return;
+        }
+        self.heard(from, out);
+        let si = snap.last_index;
+        if si > self.commit && !self.install(snap, out) {
+            return;
+        }
+        self.send(out, p, Body::Installed(SnapResp { last_index: si, probe: probe }));
+    }
+
+    // Replaces the state machine by snapshot `s` (§5.3): the log suffix stays when it holds the
+    // snapshot's last entry, else the log goes. `false` when `s` does not decode.
+    fn install(&mut self, s: Snapshot, out: &mut Outbox) -> Bool with Alloc {
+        let Snapshot { last_index, last_term, data } = s;
+        let Some(kv) = Kv::decode(data.as_bytes()) else {
+            return false;
+        };
+        if let SnapshotKeepsLog = self.cfg.bug {
+            // The bug: the log stays whole, so its entries now stand at indexes past the snapshot.
+        } else if self.term_at(last_index) == Some(last_term) {
+            self.compact(last_index);
+        } else {
+            self.log.clear();
+            mark(out, last_index.next());
+        }
+        replace(&mut self.kv, kv);
+        self.snap_index = last_index;
+        self.snap_term = last_term;
+        replace(&mut self.snap_data, copy_bytes(data.as_bytes()));
+        if self.commit < last_index {
+            self.commit = last_index;
+        }
+        self.applied = last_index;
+        self.since_snap = 0;
+        replace(
+            &mut out.snapshot,
+            Some(Snapshot { last_index: last_index, last_term: last_term, data: data }),
+        );
+        true
+    }
+
+    fn on_installed(&mut self, p: usize, r: SnapResp, out: &mut Outbox) with Alloc {
+        if self.role != Role::Leader || p >= MAX_NODES {
+            return;
+        }
+        if r.probe > self.acked[p] {
+            self.acked[p] = r.probe;
+        }
+        if r.last_index > self.matched[p] {
+            self.matched[p] = r.last_index;
+        }
+        if self.next[p] <= self.matched[p] {
+            self.next[p] = self.matched[p].next();
+        }
+        self.advance_commit();
+        if self.next[p] <= self.last_index() {
+            self.replicate(p, out);
+        }
+    }
+
+    // Commits the highest index a majority holds, if it is of the current term (§3.6.2,
+    // Figure 3.7): an older entry commits only beneath one of this term.
+    fn advance_commit(&mut self) {
+        let me = self.cfg.id.slot();
+        let last = self.last_index();
+        let best = self.commit;
+        for i in 0..MAX_NODES {
+            let m = if i == me { last } else { self.matched[i] };
+            if i < self.size() && m > best {
+                let held = 0usize;
+                for j in 0..MAX_NODES {
+                    let mj = if j == me { last } else { self.matched[j] };
+                    if j < self.size() && mj >= m {
+                        held +%= 1;
+                    }
+                }
+                if held >= self.quorum() {
+                    best = m;
+                }
+            }
+        }
+        if best > self.commit {
+            // The bug counts replicas of an entry of any term.
+            let ok = match self.cfg.bug {
+                Figure8 => true,
+                _ => self.term_at(best) == Some(self.term),
+            };
+            if ok {
+                self.commit = best;
+            }
+        }
+    }
+
+    fn client(&mut self, tag: u64, op: ClientOp, out: &mut Outbox) with Alloc {
+        if self.role != Role::Leader {
+            Node::answer(out, tag, Reply::Failed(Fault::NotLeader(self.leader)));
+            return;
+        }
+        match op {
+            Write(s, cmd) => {
+                self.log.push(Entry { term: self.term, session: s, cmd: cmd });
+                let i = self.last_index();
+                mark(out, i);
+                self.writes.push(Pending { tag: tag, index: i });
+                for p in 0..MAX_NODES {
+                    if self.is_peer(p) {
+                        self.replicate(p, out);
+                    }
+                }
+                self.advance_commit();
+            },
+            Read(q) => {
+                // The bug answers from its own state, which a newer leader may have passed.
+                if let StaleRead = self.cfg.bug {
+                    Node::answer(out, tag, self.kv.read(&q));
+                } else {
+                    self.reads.push(Read { tag: tag, q: q, index: Index::zero(), need: 0 });
+                }
+            },
+        }
+    }
+
+    // Applies the committed entries, answering the leader's writes, and snapshots every
+    // `snapshot_every` entries.
+    fn apply_committed(&mut self, out: &mut Outbox) with Alloc {
+        let dedup = match self.cfg.bug {
+            NoDedup => false,
+            _ => true,
+        };
+        while self.applied < self.commit {
+            let i = self.applied.next();
+            if i <= self.snap_index {
+                return;
+            }
+            let Some((reply, t, d)) = apply_at(
+                &mut self.kv,
+                &self.log,
+                self.offset(i),
+                dedup,
+            ) else {
+                return;
+            };
+            out.applied.push(Applied { index: i, term: t, digest: d });
+            self.applied = i;
+            self.since_snap +%= 1;
+            // Found first, then answered: a move inside the search loop is refused (gap 52).
+            let applied = |w: &Pending| w.index == i;
+            if let Some(k) = self.writes.position(applied) {
+                let w = self.writes.remove(k);
+                Node::answer(out, w.tag, reply);
+            }
+        }
+        if self.cfg.snapshot_every > 0 && self.since_snap >= self.cfg.snapshot_every {
+            self.snapshot(out);
+        }
+    }
+
+    // Snapshots the state machine at the applied index and drops the log it covers.
+    fn snapshot(&mut self, out: &mut Outbox) with Alloc {
+        let i = self.applied;
+        let Some(t) = self.term_at(i) else { return };
+        let data: Buf<u8> = Buf::new();
+        self.kv.encode(&mut data);
+        self.compact(i);
+        self.snap_index = i;
+        self.snap_term = t;
+        replace(&mut self.snap_data, copy_bytes(data.as_bytes()));
+        self.since_snap = 0;
+        replace(&mut out.snapshot, Some(Snapshot { last_index: i, last_term: t, data: data }));
+    }
+
+    // Drops the entries up to `i` from the log, keeping those after it.
+    fn compact(&mut self, i: Index) with Alloc {
+        let covered = (i.v -| self.snap_index.v).wrap::<usize>();
+        let keep = self.log.len -| covered;
+        self.log.reverse();
+        self.log.truncate(keep);
+        self.log.reverse();
+    }
+
+    // ReadIndex (§6.4): once an entry of this term is committed a waiting read takes the commit
+    // index and the next round; it is answered once a majority acknowledged that round and the
+    // state machine reached its index.
+    fn serve_reads(&mut self, out: &mut Outbox) with Alloc {
+        let ready = self.term_at(self.commit) == Some(self.term);
+        let commit = self.commit;
+        let round = self.probe +% 1;
+        let want = false;
+        for r in &mut self.reads {
+            if r.need == 0 && ready {
+                r.index = commit;
+                r.need = round;
+            }
+            if r.need == round {
+                want = true;
+            }
+        }
+        if want {
+            self.heartbeat(out);
+        }
+        let k = 0usize;
+        while k < self.reads.len {
+            let r = self.reads.get_ref(k);
+            if r.need != 0 && self.confirmed(r.need) && r.index <= self.applied {
+                let done = self.reads.remove(k);
+                Node::answer(out, done.tag, self.kv.read(&done.q));
+            } else {
+                k +%= 1;
+            }
+        }
+    }
+
+    // Whether a majority, itself included, acknowledged round `need`.
+    fn confirmed(&self, need: u64) -> Bool {
+        if need > self.probe {
+            return false;
+        }
+        let n = 1usize;
+        for p in 0..MAX_NODES {
+            if self.is_peer(p) && self.acked[p] >= need {
+                n +%= 1;
+            }
+        }
+        n >= self.quorum()
+    }
+}
+
+// Notes that the log changed from `i` on.
+fn mark(out: &mut Outbox, i: Index) {
+    out.log_from = match out.log_from {
+        Some(j) => if j < i { Some(j) } else { Some(i) },
+        None => Some(i),
+    };
+}
+
+// Applies the entry at `off` in `log` to `kv`: its reply, term and digest. Apart from `Node`,
+// since `self.kv.apply(self.log.get_ref(off), …)` is refused (gap 51).
+fn apply_at(kv: &mut Kv, log: &Buf<Entry>, off: usize, dedup: Bool) -> Option<(
+    Reply,
+    Term,
+    u64,
+)> with Alloc {
+    if off >= log.len {
+        return None;
+    }
+    let e = log.get_ref(off);
+    Some((kv.apply(e, dedup), e.term, digest(e)))
+}
+
+/// Watches each step's result: the simulated world checks the Raft invariants here
+/// (`check::Checked`), a production node does nothing (`server::Unobserved`).
+pub effect Observer {
+    fn observe(node: &Node, out: &Outbox);
+}

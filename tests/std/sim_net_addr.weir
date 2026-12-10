@@ -1,0 +1,90 @@
+// `std::net::Addr` under `std::sim::net_world`: the simulated network is one host whose
+// addresses are loopback's. A listener bound with `Addr::any` takes the connection made to
+// `Addr::loopback` on its port and holds the port against a listener on loopback (`AddrInUse`).
+// A connection to an address no listener has, `10.0.0.1` here, is refused (`ConnectionRefused`),
+// as one to a loopback port with no listener is.
+use std::error::{ErrorKind};
+use std::net::{Addr, Net, Socket, listen, accept, connect, recv, send, close};
+use std::sim::{net_world, Network, Draws};
+
+const PORT: u16 = 18461;
+const UNUSED: u16 = 18462;
+
+// Accepts one connection on `l`, which it owns, echoes one byte, then closes both.
+fn server(l: Fd) with Net portable {
+    {
+        match accept(&l) {
+            Ok(c) => {
+                let s = Socket { fd: c };
+                let b = [0u8; 1];
+                match recv(&s.fd, &mut b) {
+                    Ok(_) => {
+                        let _ = send(&s.fd, &b);
+                    },
+                    Err(_) => event("recv failed"),
+                }
+            },
+            Err(_) => event("accept failed"),
+        }
+    } on_abort {
+        close(l);
+    };
+    close(l);
+}
+
+// The error of a connection to `addr`, `Ok` when it is made.
+fn reach(addr: Addr) -> Result<Unit, ErrorKind> with Net portable {
+    let _s = Socket { fd: connect(addr)? };
+    Ok(())
+}
+
+// Sends 7 to the server at `addr` and answers the byte that comes back, -1 without one.
+fn echo(addr: Addr) -> Int with Net portable {
+    match connect(addr) {
+        Ok(c) => {
+            let s = Socket { fd: c };
+            let b = [7u8; 1];
+            match send(&s.fd, &b) {
+                Ok(_) => {
+                    b[0] = 0;
+                    match recv(&s.fd, &mut b) {
+                        Ok(_) => b[0].wrap::<Int>(),
+                        Err(_) => -1,
+                    }
+                },
+                Err(_) => -1,
+            }
+        },
+        Err(_) => -1,
+    }
+}
+
+fn main() -> Int with Alloc, Loopback, Panic {
+    net_world(0, Draws::Seed(1), Network { fail: 0, short: 0, latency: 0, cut: 0 }, || {
+        match listen(Addr::any(PORT), 8) {
+            Ok(l) => {
+                spawn(move(l on_abort {
+                    close(l);
+                }) || -> Unit { server(l) });
+                match listen(Addr::loopback(PORT), 8) {
+                    Ok(x) => {
+                        close(x);
+                    },
+                    Err(AddrInUse) => event("loopback port held"),
+                    Err(_) => (),
+                };
+                if let Err(ConnectionRefused) = reach(Addr::v4(10, 0, 0, 1, PORT)) {
+                    event("10.0.0.1 refused")
+                };
+                if let Err(ConnectionRefused) = reach(Addr::loopback(UNUSED)) {
+                    event("unused port refused")
+                };
+                echo(Addr::loopback(PORT))
+            },
+            Err(e) => e.errno().unwrap_or(0),
+        }
+    })
+}
+
+//> outcome: value 7
+//> trace: loopback port held, 10.0.0.1 refused, unused port refused

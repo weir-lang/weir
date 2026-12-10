@@ -1,0 +1,27 @@
+// A task of a one-worker `std::task::Pool` that gives up its turn in a loop, two calls deep: each
+// `yield_now` is a `once` suspension the pool's drive takes back from its ready queue and
+// resumes, as a server's await on a socket already ready is. Its own outcome, not the others'.
+use std::task::{Tasks, Pool};
+
+const N: Int = 2000000;
+
+fn step(i: Int) -> Int with Tasks {
+    yield_now();
+    i *% i
+}
+
+fn handle(i: Int) -> Int with Tasks {
+    if i % 2 == 0 { step(i) } else { step(i +% 1) }
+}
+
+fn main() -> Int with Alloc, Reactor, Sys, Threads {
+    let total = atomic(0);
+    with Pool(slots(), 1, atomic(false)) {
+        spawn(|| -> Unit {
+            let t = 0;
+            for i in 0..N { t +%= handle(i) };
+            let _x = total.fetch_add(t, SeqCst);
+        })
+    };
+    total.load(SeqCst)
+}

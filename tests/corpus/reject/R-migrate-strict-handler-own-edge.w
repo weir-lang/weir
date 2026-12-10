@@ -1,0 +1,7 @@
+// corpus.md §5.K.19 R-migrate-strict-handler-own-edge ❌ R-Migrate
+
+// `handler SW[io: Io] for Io shared strict { once readable() cont k { shield { io.readable() }; resume k(()) } }` installed in `fn f[io: Io]`, which holds an `Rc` across `s.readable()`: `SW`'s own `strict` S edge migrates whatever `io` is, so the failure has a fixed cause and stays a body diagnostic; `io` is not narrowed to `any`, and `main` may supply `WorkStealing`. (kills `src/check/handlers.rs:1097:28: replace || with && in Checker<'p>::sig_why`; decision 151 moved the clause's `io.readable()` before `resume`, see R-bound-handler-inst-bound-inherited) `SW` is `strict` with a suspending clause, so its own S edge migrates whatever `io` is: the R-Migrate in `f` is a body diagnostic, and `io` is not narrowed to `any`, so `WorkStealing` may be supplied (`sig_why`). The clause's own `io.readable()` is shielded and done before `resume`, so `SW` itself needs nothing of `io` (decision 151: the earlier form, which resumes first, is R-bound-handler-inst-bound-inherited).
+//~ ERROR R-Migrate @6
+handler SW[io: Io] for Io shared strict { once readable() cont k { shield { io.readable() }; resume k(()) } }
+fn f[io: Io, alloc: Alloc, fr: Free]() -> Unit { with s = SW[io] { let r = rc[alloc](1); s.readable() on_abort { destroy r }; let y = *r; destroy r; () } }
+fn main[alloc: Alloc, fr: Free]() -> Unit { with io = WorkStealing { f[io, alloc, fr]() } }

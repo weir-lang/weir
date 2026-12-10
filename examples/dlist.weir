@@ -1,0 +1,144 @@
+// dlist: a doubly linked list in a pool region, with removal from the middle, the head and the tail.
+//
+// Every node lives in one `pool()`; `next` and `prev` are generation-checked handles, so a link
+// never dangles. `push_back` appends a node. `remove` relinks the two neighbours (or the head and
+// the tail) and frees the node's slot. A handle to a removed node is stale: `gen_live` reports it
+// without panicking, and a read through it is a `Panic`, which the `Stale` handler catches and
+// answers with -1 instead of halting the run.
+//
+// `remove` frees through `p: &Pool`, a parameter borrowing the pool owner: the handles it is
+// given name the region `p` it borrows, so `p.free_node(g)` takes the node out there.
+//
+//   weir run examples/dlist.weir      its output is at the end of the file
+//   weir explore examples/dlist.weir  no violation on any path
+
+struct Node: copy {
+    key: Int,
+    prev: Option<Gen<Node>>,
+    next: Option<Gen<Node>>,
+}
+
+handler Stale for Panic -> Int {
+    raise fn panic(_m) {
+        event("stale read caught");
+        -1
+    }
+}
+
+fn push_back<r>(
+    g: Gen<Node> in r,
+    head: &mut Option<Gen<Node> in r>,
+    tail: &mut Option<Gen<Node> in r>,
+) with Panic {
+    let key = g.key;
+    let old_tail = *tail;
+    *g = Node { key, prev: old_tail, next: None };
+    match old_tail {
+        Some(ot) => {
+            let otv = *ot;
+            *ot = Node { key: otv.key, prev: otv.prev, next: Some(g) };
+        },
+        None => *head = Some(g),
+    };
+    *tail = Some(g);
+}
+
+fn remove(
+    p: &Pool,
+    g: Gen<Node> in p,
+    head: &mut Option<Gen<Node> in p>,
+    tail: &mut Option<Gen<Node> in p>,
+) -> Int with Panic {
+    let cur = *g;
+    match cur.prev {
+        Some(pr) => {
+            let pv = *pr;
+            *pr = Node { key: pv.key, prev: pv.prev, next: cur.next };
+        },
+        None => *head = cur.next,
+    };
+    match cur.next {
+        Some(nx) => {
+            let nv = *nx;
+            *nx = Node { key: nv.key, prev: cur.prev, next: nv.next };
+        },
+        None => *tail = cur.prev,
+    };
+    p.free_node(g).key
+}
+
+fn forward<r>(start: Option<Gen<Node> in r>) -> Int with Panic {
+    let cur = start;
+    let acc = 0;
+    loop {
+        let Some(g) = cur else { break acc };
+        let n = *g;
+        acc = acc * 10 + n.key;
+        cur = n.next;
+    }
+}
+
+fn backward<r>(start: Option<Gen<Node> in r>) -> Int with Panic {
+    let cur = start;
+    let acc = 0;
+    loop {
+        let Some(g) = cur else { break acc };
+        let n = *g;
+        acc = acc * 10 + n.key;
+        cur = n.prev;
+    }
+}
+
+fn show(got: Int, want: Int, label: Str) {
+    if got == want { event(label) } else { event("mismatch") }
+}
+
+fn main() -> Int with Alloc, Panic {
+    let p = pool();
+    let head = None;
+    let tail = None;
+    let n1 = p.gen_new(Node { key: 1, prev: None, next: None });
+    push_back(n1, &mut head, &mut tail);
+    let n2 = p.gen_new(Node { key: 2, prev: None, next: None });
+    push_back(n2, &mut head, &mut tail);
+    let n3 = p.gen_new(Node { key: 3, prev: None, next: None });
+    push_back(n3, &mut head, &mut tail);
+    let n4 = p.gen_new(Node { key: 4, prev: None, next: None });
+    push_back(n4, &mut head, &mut tail);
+    let n5 = p.gen_new(Node { key: 5, prev: None, next: None });
+    push_back(n5, &mut head, &mut tail);
+    show(forward(head), 12345, "1 2 3 4 5 forward");
+    show(backward(tail), 54321, "5 4 3 2 1 backward");
+
+    let k3 = remove(&p, n3, &mut head, &mut tail);
+    show(k3, 3, "removed middle 3");
+    show(forward(head), 1245, "1 2 4 5 forward");
+    show(backward(tail), 5421, "5 4 2 1 backward");
+
+    let k1 = remove(&p, n1, &mut head, &mut tail);
+    show(k1, 1, "removed head 1");
+    show(forward(head), 245, "2 4 5 forward");
+    show(backward(tail), 542, "5 4 2 backward");
+
+    let k5 = remove(&p, n5, &mut head, &mut tail);
+    show(k5, 5, "removed tail 5");
+    show(forward(head), 24, "2 4 forward");
+    show(backward(tail), 42, "4 2 backward");
+
+    if gen_live(p, n3) { event("n3 live") } else { event("n3 stale") };
+    let stale = with Stale { n3.key };
+    show(stale, -1, "stale read answered");
+
+    let n6 = p.gen_new(Node { key: 6, prev: None, next: None });
+    push_back(n6, &mut head, &mut tail);
+    if gen_live(p, n3) { event("n3 live") } else { event("n3 still stale") };
+    let fwd = forward(head);
+    let bwd = backward(tail);
+    show(fwd, 246, "2 4 6 forward");
+    show(bwd, 642, "6 4 2 backward");
+    fwd * 1000 + bwd
+}
+
+// `weir run examples/dlist.weir` prints:
+//> outcome: value 246642
+//> trace: 1 2 3 4 5 forward, 5 4 3 2 1 backward, removed middle 3, 1 2 4 5 forward, 5 4 2 1 backward, removed head 1, 2 4 5 forward, 5 4 2 backward, removed tail 5, 2 4 forward, 4 2 backward, n3 stale, stale read caught, stale read answered, n3 still stale, 2 4 6 forward, 6 4 2 backward

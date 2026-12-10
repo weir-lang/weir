@@ -1,0 +1,27 @@
+// The seeded bug `StaleRead`: a leader answers a read from its state machine without confirming
+// it still leads. Scenario: election seed 586, one failure in a hundred network ops, and a failure
+// between two nodes cuts their link for 40 ticks. Node 0 leads term 1 and its first
+// `AppendEntries` is cut, isolating it; node 2 wins term 2; client 1's `Incr` commits through
+// node 2 and its next `Get` reaches node 0, which still believes it leads and answers from its
+// state. Clients have no read timeout, so every visit a client makes to node 0 while no leader is
+// known must fail: six rare arms, a cut and five failed client `connect`s and `send`s, coins
+// `125,154,164,228,229,275` (docs/research/explore-steer.md §1). No strategy yet finds it:
+// `weir explore --stop-on-failure --max-fuel 50000000 --grow 1 --deviations 6
+// examples/raft/find_stale.weir` misses it in ten minutes of six cpus (explore-steer.md §6).
+// `weir run --max-fuel 50000000 --coins 125,154,164,228,229,275 examples/raft/find_stale.weir`
+// replays it; `-- clean` searches the same scenario without the bug.
+use std::sim::{Draws, FAULT};
+use bugs::{Bug};
+use search::{session, scenario, unless_clean};
+
+fn main() -> Int with Alloc, Loopback, Panic, Lock, Env {
+    let sc = scenario(unless_clean(Bug::StaleRead));
+    sc.net.fail = 1;
+    sc.net.cut = 40;
+    sc.seed = 586;
+    let n = session(sc, Draws::Scope(6, FAULT));
+    if n > 0 { 1 } else { 0 }
+}
+
+//> outcome: value 1
+//> trace:

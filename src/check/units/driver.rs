@@ -1,0 +1,843 @@
+//! Declarations, `main`, and the instance worklist: functions, handlers and drop glue, each
+//! checked once under its capability bounds once its callees' summaries are known. The driver
+//! (`Driver`) owns the rounds; each instance check is a function of its unit and what the
+//! driver lends it (`View`), memoised across runs (`memo`).
+
+use std::sync::Arc;
+
+use super::*;
+use memo::{DeclMemo, Entry, EvalPlace, Memo, Prior, Reuse, Skeleton, UnitName};
+use view::Reads;
+
+/// What a round leaves: every instance's published summary.
+type RoundState = Vec<Option<Arc<InstSummary>>>;
+
+/// The body instance of a function, handler or drop glue: checked once under its capability
+/// bounds (R-Bound); each call or `destroy` instantiates its summary with what it supplies.
+pub(in crate::check) struct Inst<'p> {
+    pub(in crate::check) unit: Unit<'p>,
+    /// Its unit by name, shared by the memo entries that name it; diagnostics name the
+    /// instance as it prints.
+    pub(in crate::check) name: Arc<UnitName>,
+    pub(in crate::check) site: Span,
+    /// Its last check: what it read (the summaries it used among them), its summary and its
+    /// diagnostics; `None` until checked.
+    last: Option<Arc<Entry>>,
+    /// The check whose summary the previous round published (`View::publish`).
+    published: Option<Arc<Entry>>,
+    /// Instances whose checks used its summary.
+    callers: BTreeSet<usize>,
+    queued: bool,
+}
+
+/// What the check of the declarations found (`Checker::check_declarations`).
+pub(in crate::check) struct DeclCheck<'p> {
+    /// Its diagnostics, before any instance's.
+    diags: Vec<Diag>,
+    /// Where a name is declared a second time (W-Name).
+    twice: HashSet<Span>,
+    /// The code units to check (`Index::units`), kind by kind; `None` when a name is declared
+    /// twice, which leaves every lookup in a body ambiguous.
+    units: Option<[Vec<(Span, Unit<'p>)>; 5]>,
+    /// What a later run over the program with other values replays (`replay_declarations`).
+    memo: Arc<DeclMemo>,
+}
+
+/// What one instance check found (`Checker::check_instance`): its memo entry's contents.
+pub(in crate::check) struct UnitCheck<'p> {
+    summary: InstSummary,
+    diags: Vec<Diag>,
+    residual: BTreeSet<Atom>,
+    literals: Literals,
+    reads: Reads<'p>,
+}
+
+/// The per-program driver: the declarations' check, then rounds of instance checks (`run`)
+/// over the worklist, each check run by `c` against `view` or reused from an earlier run's memo.
+pub(in crate::check) struct Driver<'p> {
+    pub(in crate::check) c: Checker<'p>,
+    /// What the driver lends every check: each unit's instance and the summaries the previous
+    /// round published, with the round's drop-glue memo.
+    pub(in crate::check) view: View<'p>,
+    /// Every body instance, in discovery order.
+    pub(in crate::check) insts: Vec<Inst<'p>>,
+    /// Instances to check in the current round (`run`), and those queued for the next.
+    work: VecDeque<usize>,
+    /// Instances that read the drop-glue memo: checked again when a ghost call's `get` atoms
+    /// grow.
+    glue_users: BTreeSet<usize>,
+    /// What this run may reuse of an earlier one (`Memo::reusable`).
+    reuse: Reuse<'p>,
+    /// Every check this run ran or reused, in order.
+    memo: Memo,
+    /// The checks run, by instance; the rest were reused.
+    pub(in crate::check) ran: Vec<usize>,
+    pub(in crate::check) reused: usize,
+    /// Per instance, the distinct summaries it has published, and the index there of its
+    /// current one (`u32::MAX` for none): a round's state by value, so `run` finds a repeated
+    /// one by hash instead of comparing it with every earlier round's.
+    versions: Vec<Vec<Arc<InstSummary>>>,
+    version: Vec<u32>,
+}
+
+impl<'p> Checker<'p> {
+    /// The check of `unit`'s body instance, instance `id`, against what the driver lends it
+    /// (`view`), from a clean start (`begin_unit`): one pass of the probe.
+    pub(in crate::check) fn check_instance(
+        &mut self,
+        unit: Unit<'p>,
+        id: usize,
+        view: &mut View<'p>,
+    ) -> UnitCheck<'p> {
+        std::mem::swap(&mut self.view, view);
+        self.begin_unit();
+        if let Some(p) = &mut self.probe {
+            p.begin();
+        }
+        let summary = self.check_unit(unit);
+        let diags = std::mem::take(&mut self.diags);
+        let residual = std::mem::take(&mut self.residual);
+        let literals = std::mem::take(&mut self.literals);
+        if let Some(p) = &mut self.probe {
+            p.end(id);
+        }
+        let reads = self.view.end();
+        std::mem::swap(&mut self.view, view);
+        UnitCheck {
+            summary,
+            diags,
+            residual,
+            literals,
+            reads,
+        }
+    }
+
+    /// The index the run checked with and the probe it recorded into.
+    pub(in crate::check) fn finish(self) -> (Index<'p>, Option<Box<probe::Probe<'p>>>) {
+        (self.idx, self.probe)
+    }
+
+    /// The check of the program's declarations, before any instance, against `view` (a ghost
+    /// check of drop glue memoises its body there): W-Name's duplicates and built-in names,
+    /// every declaration (`check_decls`), and, when no name is declared twice, `main`'s and the
+    /// tests' roots (`check_root`).
+    pub(in crate::check) fn check_declarations(&mut self, view: &mut View<'p>) -> DeclCheck<'p> {
+        std::mem::swap(&mut self.view, view);
+        let prog = self.idx.program();
+        let mut names: HashSet<&str> = HashSet::new();
+        let mut twice = HashSet::new();
+        for (n, span) in namespace(prog) {
+            if !names.insert(n) {
+                self.err(Rule::Name, span, format!("`{n}` is declared twice"));
+                twice.insert(span);
+            }
+            if Builtin::from_name(n).is_some() {
+                self.err(Rule::Name, span, format!("`{n}` is a built-in"));
+            }
+        }
+        let evals = self.check_decls();
+        // Every lookup of a twice-declared name in a body is ambiguous: the index, the call
+        // graph and the installation cycles (R-With) may each pick another declaration.
+        let roots = twice.is_empty().then(|| self.check_root());
+        // No memo entry keys on what the declarations read: it is forgotten with their rows.
+        self.view.end();
+        let (diags, evals) = valueless(&self.diags, &evals);
+        let memo = DeclMemo {
+            diags,
+            evals,
+            twice: twice.clone(),
+            roots: (roots.as_ref()).map(|r| r.iter().map(|n| n.to_string()).collect()),
+            glue: self.view.glue_memo(),
+        };
+        std::mem::swap(&mut self.view, view);
+        DeclCheck {
+            diags: std::mem::take(&mut self.diags),
+            twice,
+            units: roots.map(|r| self.idx.units(&r)),
+            memo: Arc::new(memo),
+        }
+    }
+
+    /// `check_declarations` of a program whose declarations `memo` checked, filled with other
+    /// values that none of them reads (`memo::Reuse::decls`): its diagnostics, each `const`'s
+    /// evaluation reported as it now stands, and the drop-glue memo it left `view`.
+    pub(in crate::check) fn replay_declarations(
+        &mut self,
+        memo: Arc<DeclMemo>,
+        view: &mut View<'p>,
+    ) -> DeclCheck<'p> {
+        let prog = self.idx.program();
+        let mut next = 0;
+        for e in &memo.evals {
+            self.diags.extend_from_slice(&memo.diags[next..e.before]);
+            next = e.before;
+            self.report_eval(&prog.consts[e.konst]);
+        }
+        self.diags.extend_from_slice(&memo.diags[next..]);
+        view.restore_glue(&memo.glue, &self.idx);
+        let units = memo.roots.as_ref().map(|rs| {
+            let decl = |r: &String| self.idx.fn_decl(r).expect("a memoised root");
+            let roots = rs.iter().map(|r| decl(r).name.as_str()).collect();
+            self.idx.units(&roots)
+        });
+        let out = DeclCheck {
+            diags: std::mem::take(&mut self.diags),
+            twice: memo.twice.clone(),
+            units,
+            memo,
+        };
+        #[cfg(debug_assertions)]
+        {
+            let mut cold = Checker::new(Index::new(prog), None, None);
+            let mut cold_view = View::default();
+            let cold = cold.check_declarations(&mut cold_view);
+            assert!(
+                cold.diags == out.diags
+                    && cold.twice == out.twice
+                    && cold.memo.roots == out.memo.roots
+                    && view.same_glue(&cold_view),
+                "a replayed declarations' check differs from the one it replaces"
+            );
+        }
+        out
+    }
+}
+
+/// `diags`, a declarations' check's, as `DeclMemo` keeps them: but each `const`'s evaluation,
+/// which `evals` places, whether or not it reported there.
+fn valueless(diags: &[Diag], evals: &[EvalSlot]) -> (Vec<Diag>, Vec<EvalPlace>) {
+    let mut kept = Vec::with_capacity(diags.len());
+    let mut places = Vec::with_capacity(evals.len());
+    let mut next = 0;
+    for e in evals {
+        kept.extend_from_slice(&diags[next..e.at]);
+        places.push(EvalPlace {
+            before: kept.len(),
+            konst: e.konst,
+        });
+        next = e.at + usize::from(e.reported);
+    }
+    kept.extend_from_slice(&diags[next..]);
+    (kept, places)
+}
+
+impl<'p> Driver<'p> {
+    /// The whole check of `prog`, with `probe` recording what it believes; returns every
+    /// diagnostic, empty when the program is accepted.
+    pub(in crate::check) fn check_program(
+        prog: &'p Program,
+        probe: Option<Box<probe::Probe<'p>>>,
+    ) -> (Self, Vec<Diag>) {
+        Self::check_program_watched(prog, probe, None, None, None)
+    }
+
+    /// `check_program`, reusing the checks of `prev`, a run over another program (`Prior`),
+    /// whose key is unchanged (`memo`), and checking only the code units of the items in `only`
+    /// and what their checks read, when given (`check::report_reach`); `None` if `watch`'s
+    /// cancel becomes true during the run, which `Checker::poll_cancel` abandons by unwinding
+    /// to here. Any other panic goes on unwinding.
+    pub(in crate::check) fn check_program_cancellable(
+        prog: &'p Program,
+        probe: Option<Box<probe::Probe<'p>>>,
+        only: Option<&ItemSet>,
+        prev: Option<(Prior<'_>, Memo)>,
+        watch: Option<Watch<'p>>,
+    ) -> Option<(Self, Vec<Diag>)> {
+        let run = || Self::check_program_watched(prog, probe, only, prev, watch);
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
+            Ok(done) => Some(done),
+            Err(payload) if payload.is::<Cancelled>() => None,
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
+    }
+
+    fn check_program_watched(
+        prog: &'p Program,
+        probe: Option<Box<probe::Probe<'p>>>,
+        only: Option<&ItemSet>,
+        prev: Option<(Prior<'_>, Memo)>,
+        watch: Option<Watch<'p>>,
+    ) -> (Self, Vec<Diag>) {
+        let skeleton = match &prev {
+            Some((Prior::Filled(_), m)) => m.skeleton.clone(),
+            Some((Prior::Program(_), _)) | None => None,
+        };
+        #[cfg(debug_assertions)]
+        if let Some(s) = &skeleton {
+            assert!(
+                *s.live == Liveness::new(prog) && s.expansive == Index::new(prog).expansive(),
+                "a filled program's syntax differs from the one it was filled from"
+            );
+        }
+        let (idx, live) = match skeleton {
+            Some(s) => (Index::with_parts(prog, Some(s.expansive), None), s.live),
+            None => (Index::new(prog), Arc::new(Liveness::new(prog))),
+        };
+        let reuse = prev.map_or_else(Reuse::default, |(old, m)| m.reusable(old, &idx));
+        let finite = idx.finite();
+        let skeleton = Skeleton {
+            live: Arc::clone(&live),
+            expansive: idx.expansive(),
+        };
+        let mut d = Driver {
+            c: Checker::with_live(idx, live, probe, watch.map(|w| w.cancel)),
+            view: View::default(),
+            insts: Vec::new(),
+            work: VecDeque::new(),
+            glue_users: BTreeSet::new(),
+            reuse,
+            memo: Memo {
+                entries: Vec::new(),
+                kept: Vec::new(),
+                finite,
+                decls: None,
+                skeleton: Some(skeleton),
+            },
+            ran: Vec::new(),
+            reused: 0,
+            versions: Vec::new(),
+            version: Vec::new(),
+        };
+        let mut decls = match d.reuse.decls.take() {
+            Some(memo) => d.c.replay_declarations(memo, &mut d.view),
+            None => d.c.check_declarations(&mut d.view),
+        };
+        d.memo.decls = Some(Arc::clone(&decls.memo));
+        if let Some(units) = decls.units.take() {
+            let stuck = d.check_units(prog, units, only, watch.map(|w| w.progress));
+            decls.diags.extend(stuck);
+        }
+        // What this run could have reused of units it did not check stays reusable.
+        d.memo.kept = std::mem::take(&mut d.reuse).unchecked(&d.view);
+        let diags = d.finish(decls);
+        (d, diags)
+    }
+
+    /// Checks every function of the user's files once, `main` and each test under the root's
+    /// capabilities if among `units` (else not at all) and every other one under its bounds (R-Bound), and what they reach; only the
+    /// units of the items in `only`, when given, and what they reach. A prelude unit, and a
+    /// unit of a std module the program loads, is checked where a check reads it (`settle`):
+    /// each is the same text in every program and names only its own library's items, the
+    /// prelude is checked whole by `check::report_reach` over all its items (decision 834) and
+    /// a std module by its own check as the entry (`weir check --lib`; decision 2440). Tells
+    /// `progress` after each instance check. Returns what no check reports: the rounds'
+    /// missing fixpoint.
+    fn check_units(
+        &mut self,
+        prog: &Program,
+        lists: [Vec<(Span, Unit<'p>)>; 5],
+        only: Option<&ItemSet>,
+        progress: Option<&dyn Fn(Progress)>,
+    ) -> Vec<Diag> {
+        for mut units in lists {
+            units.retain(|(site, _)| match only {
+                Some(o) => o.contains(&site.item),
+                None => !prog.library(site.file),
+            });
+            units.sort_by_key(|u| u.0);
+            for (site, unit) in units {
+                self.instance(unit, site);
+            }
+        }
+        let stuck = self.run(progress);
+        // No check emits these, so the probe records them here, as `err_blamed` does a check's.
+        for d in &stuck {
+            self.c.probe_unchecked(d);
+        }
+        stuck
+    }
+
+    /// Every diagnostic once: the declarations' (`decls`, the rounds' own appended), then each
+    /// instance's in discovery order. An item whose reach names a `const` without a value
+    /// reports nothing but W-Const and R-Comptime: its checks may read the missing value
+    /// (R-Comptime clause 2). A name declared twice is always reported: it is why no `const`
+    /// was evaluated.
+    fn finish(&self, decls: DeclCheck<'p>) -> Vec<Diag> {
+        let DeclCheck {
+            diags: mut out,
+            twice,
+            ..
+        } = decls;
+        for e in self.insts.iter().filter_map(|i| i.last.as_ref()) {
+            out.extend(e.diags.iter().cloned());
+        }
+        // A failure that a `pub` default of an unpublished function causes is that function's
+        // (R-Interface, `Diag::relocate`).
+        for d in &mut out {
+            if let Some(decl) = d.relocate.take() {
+                let mut moved = Diag::new(Rule::Bound, decl.param.span, decl.core());
+                moved.declare = Some(decl);
+                *d = moved;
+            }
+        }
+        let mut seen = FxSet::default();
+        out.retain(|d| seen.insert((d.rule, d.span, d.msg.clone())));
+        // A program redeclaring a prelude name makes the prelude's own uses of it ambiguous
+        // (`FixedBuffer`'s clauses of a user `Alloc`): only the redeclaration is reported.
+        if !twice.is_empty() {
+            out.retain(|d| d.span.file != FileId::Prelude || twice.contains(&d.span));
+        }
+        let kept = |d: &Diag| {
+            matches!(d.rule, Rule::Const | Rule::Comptime)
+                || (d.rule == Rule::Name && twice.contains(&d.span))
+        };
+        // Computed only where it may remove one: an accepted program never asks.
+        let silenced = (out.iter().any(|d| !kept(d)))
+            .then(|| self.c.const_graph.as_ref().map(ConstGraph::silenced))
+            .flatten();
+        if let Some(silenced) = silenced {
+            out.retain(|d| kept(d) || !silenced.contains(&d.span.item));
+        }
+        out
+    }
+
+    /// Instance `id`'s published summary; `None` until checked.
+    #[cfg(any(test, debug_assertions))]
+    pub(in crate::check) fn summary(&self, id: usize) -> Option<&Arc<InstSummary>> {
+        self.view.summary(id)
+    }
+
+    /// The probe the run recorded into.
+    pub(in crate::check) fn probe(self) -> Option<Box<probe::Probe<'p>>> {
+        self.c.finish().1
+    }
+
+    /// The body instance of `unit`, created and queued when first reached.
+    fn instance(&mut self, unit: Unit<'p>, site: Span) -> usize {
+        if let Some(id) = self.view.instance_of(unit) {
+            return id;
+        }
+        let id = self.view.new_instance(unit);
+        self.insts.push(Inst {
+            unit,
+            name: Arc::new(UnitName::of(unit)),
+            site,
+            last: None,
+            published: None,
+            callers: BTreeSet::new(),
+            queued: false,
+        });
+        self.versions.push(Vec::new());
+        self.version.push(u32::MAX);
+        self.enqueue(id);
+        id
+    }
+
+    fn enqueue(&mut self, id: usize) {
+        let inst = &mut self.insts[id];
+        if !inst.queued {
+            inst.queued = true;
+            self.work.push_back(id);
+        }
+    }
+
+    /// Rounds (core.md §3.7, *Rounds*): every queued instance, and every one created on the
+    /// way, is checked against the summaries the previous round published, then the round's
+    /// summaries are published at once and the instances that used a changed one are queued
+    /// for the next round, so the result does not depend on the order of checks. A round that
+    /// repeats an earlier state never ends, and is reported (`no_fixpoint`).
+    fn run(&mut self, progress: Option<&dyn Fn(Progress)>) -> Vec<Diag> {
+        let mut states: Vec<RoundState> = Vec::new();
+        // Each round's state by its summaries' versions, to its first round.
+        let mut seen: HashMap<Vec<u32>, usize> = HashMap::new();
+        let mut checked = 0;
+        loop {
+            let round = states.len() as u32 + 1;
+            let mut done = Vec::new();
+            while let Some(id) = self.work.pop_front() {
+                self.c.poll_cancel();
+                self.insts[id].queued = false;
+                done.push((id, self.check_instance(id)));
+                checked += 1;
+                if let Some(tell) = progress {
+                    tell(Progress {
+                        round,
+                        checked,
+                        queued: self.work.len(),
+                    });
+                }
+            }
+            self.publish(done);
+            if self.work.is_empty() {
+                return Vec::new();
+            }
+            let state: RoundState = self.view.state();
+            let k = *seen.entry(self.version.clone()).or_insert(states.len());
+            if k < states.len() {
+                for id in &self.work {
+                    self.insts[*id].queued = false;
+                }
+                self.work.clear();
+                return self.no_fixpoint(&states[k..]);
+            }
+            states.push(state);
+        }
+    }
+
+    /// Publishes a round's summaries; queues the instances that used one that changed.
+    fn publish(&mut self, done: Vec<(usize, Arc<Entry>)>) {
+        let mut changed = Vec::new();
+        for (id, entry) in done {
+            let old = self.view.summary(id);
+            if old == Some(&entry.summary) {
+                continue;
+            }
+            // A ghost call (drop glue's `get` atoms) reads a function's summary without being
+            // its caller: when its `get` atoms change, the memoised drop rows and the instances
+            // that read them are stale (decision 64).
+            if matches!(self.insts[id].unit, Unit::Fn(_))
+                && old.map(|s| &s.gets) != Some(&entry.summary.gets)
+            {
+                self.view.forget_glue();
+                for u in std::mem::take(&mut self.glue_users) {
+                    self.enqueue(u);
+                }
+            }
+            let vs = &mut self.versions[id];
+            let same =
+                |s: &Arc<InstSummary>| Arc::ptr_eq(s, &entry.summary) || **s == *entry.summary;
+            self.version[id] = match vs.iter().position(same) {
+                Some(v) => v,
+                None => {
+                    vs.push(Arc::clone(&entry.summary));
+                    vs.len() - 1
+                }
+            } as u32;
+            self.view.publish(id, Arc::clone(&entry.summary));
+            self.insts[id].published = Some(entry);
+            changed.push(id);
+        }
+        for id in changed {
+            let unit = &self.insts[id].name;
+            let now = self.view.summary(id);
+            let stale: Vec<usize> = (self.insts[id].callers.iter().copied())
+                .filter(|&c| {
+                    let last = self.insts[c].last.as_ref();
+                    last.is_some_and(|e| {
+                        (e.summaries.iter())
+                            .any(|r| r.used && r.unit == *unit && now != Some(&r.summary))
+                    })
+                })
+                .collect();
+            for c in stale {
+                self.enqueue(c);
+            }
+        }
+    }
+
+    /// R-Bound at each code unit whose summary differs between the states of a cycle of rounds
+    /// (`cycle`, from the repeated state on): inference has no fixpoint to report.
+    fn no_fixpoint(&self, cycle: &[RoundState]) -> Vec<Diag> {
+        (self.insts.iter().enumerate())
+            .filter(|(id, _)| cycle.iter().any(|s| s.get(*id) != cycle[0].get(*id)))
+            .map(|(_, i)| {
+                let msg = format!(
+                    "inference reaches no fixpoint: the summary of {} changes in every round of a cycle of {} rounds (an analysis is not monotone; R-Bound)",
+                    i.name,
+                    cycle.len()
+                );
+                Diag::new(Rule::Bound, i.site, msg)
+            })
+            .collect()
+    }
+
+    /// Instance `id`'s check against the published summaries: an earlier run's whose reads see
+    /// the same values now (`Reuse::replay`), or else a check by `c`.
+    fn check_instance(&mut self, id: usize) -> Arc<Entry> {
+        let unit = self.insts[id].unit;
+        let entry = match self.reuse.replay(unit, &mut self.view) {
+            Some(e) => {
+                self.reused += 1;
+                self.settle(id, &e.reads, &e.reached, !e.entry.glue.is_empty());
+                Arc::clone(&e.entry)
+            }
+            None => {
+                self.ran.push(id);
+                let UnitCheck {
+                    summary,
+                    diags,
+                    residual,
+                    literals,
+                    reads,
+                } = self.c.check_instance(unit, id, &mut self.view);
+                let units: Vec<(Unit<'p>, bool)> =
+                    (reads.summaries.iter()).map(|r| (r.unit, r.used)).collect();
+                let ids = self.settle(id, &units, &reads.reached, !reads.glue.is_empty());
+                let names = ids
+                    .iter()
+                    .map(|&k| Arc::clone(&self.insts[k].name))
+                    .collect();
+                let name = Arc::clone(&self.insts[id].name);
+                Arc::new(Entry::new(
+                    name,
+                    reads,
+                    names,
+                    Arc::new(summary),
+                    diags,
+                    residual,
+                    literals,
+                ))
+            }
+        };
+        self.memo.entries.push(Arc::clone(&entry));
+        self.insts[id].last = Some(Arc::clone(&entry));
+        entry
+    }
+
+    /// What instance `id`'s check leaves the driver, from the `units` it read (with whether it
+    /// used each outside a ghost check), the units whose code it runs unread (`reached`) and
+    /// whether it used the drop-glue memo: an instance for every unit, created in the order
+    /// read and then reached, and the readers to queue when what they read changes. Returns the
+    /// instances read, in order.
+    fn settle(
+        &mut self,
+        id: usize,
+        units: &[(Unit<'p>, bool)],
+        reached: &[Unit<'p>],
+        glue: bool,
+    ) -> Vec<usize> {
+        let mut read = Vec::with_capacity(units.len());
+        for &(unit, used) in units {
+            let k = match self.view.instance_of(unit) {
+                Some(k) => k,
+                None => self.instance(unit, self.c.decl_span(unit)),
+            };
+            if used {
+                self.insts[k].callers.insert(id);
+            }
+            read.push(k);
+        }
+        for &unit in reached {
+            if self.view.instance_of(unit).is_none() {
+                self.instance(unit, self.c.decl_span(unit));
+            }
+        }
+        if glue {
+            self.glue_users.insert(id);
+        }
+        read
+    }
+
+    /// What the last check of each instance gave its literals: each unsuffixed one's width
+    /// (R-IntLit) and each `dyn` one's capture types (R-Dyn).
+    pub(in crate::check) fn literals(&self) -> Literals {
+        let mut all = Literals::default();
+        for e in self.insts.iter().filter_map(|i| i.last.as_ref()) {
+            all.extend(&e.literals);
+        }
+        all
+    }
+
+    /// What the run found (`Report`), the index it checked with and the probe it recorded into.
+    pub(in crate::check) fn report(
+        self,
+        diags: Vec<Diag>,
+    ) -> (Report, Index<'p>, Option<Box<probe::Probe<'p>>>) {
+        let literals = self.literals();
+        let rechecked = (self.ran.iter())
+            .map(|&id| (*self.insts[id].name).clone())
+            .collect();
+        let summaries = (self.insts.into_iter())
+            .filter_map(|i| Some(((*i.name).clone(), Summary(i.published?))))
+            .collect();
+        let report = Report {
+            diags,
+            interfaces: std::sync::OnceLock::new(),
+            divergence: self.c.idx.computed_divergence(),
+            summaries,
+            rechecked,
+            reused: self.reused,
+            literals,
+            memo: self.memo,
+        };
+        let (idx, probe) = self.c.finish();
+        (report, idx, probe)
+    }
+}
+
+impl Ctx {}
+
+impl Ctx {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A report's interfaces are rendered over the divergence call graph its check built, not a
+    /// second one (`Index::with_parts`): a package member's check reads them every time.
+    #[test]
+    fn rendering_reuses_the_checks_divergence_call_graph() {
+        let built = || crate::check::index::DIVERGENCES.with(|n| n.get());
+        let src = "fn f() -> Int { 1 }\nfn main() -> Int { f() }";
+        let an = crate::Analysis::new("t.w", src);
+        let before = built();
+        assert!(an.report().expect("parses").diags.is_empty());
+        let checked = built();
+        assert!(checked > before, "the check builds the call graph");
+        assert!(!an.interfaces().expect("parses").is_empty());
+        assert_eq!(built(), checked, "rendering built another call graph");
+    }
+
+    /// `no_fixpoint` on a cycle built by hand (core.md R-Bound clause 20, decision 136; the corpus
+    /// reaches one through the rounds in R-bound-no-fixpoint-sched-cycle-kernel): two states that
+    /// differ only in `f`'s body instance.
+    #[test]
+    fn a_repeated_round_state_is_r_bound_at_each_moving_unit() {
+        let src = "fn f() -> Int { 1 }\nfn main() -> Int { f() }";
+        let prog = crate::Analysis::new("t.w", src)
+            .into_program()
+            .expect("parses");
+        let (d, diags) = Driver::check_program(&prog, None);
+        assert!(diags.is_empty());
+        let f = d.c.idx.fn_decl("f").expect("f");
+        let id = d.view.instance_of(Unit::Fn("f")).expect("f's instance");
+        let a: Vec<Option<Arc<InstSummary>>> =
+            (0..d.insts.len()).map(|i| d.summary(i).cloned()).collect();
+        let mut b = a.clone();
+        Arc::make_mut(b[id].as_mut().expect("checked")).migrates = fixed();
+        let ds = d.no_fixpoint(&[a, b]);
+        let got: Vec<(Rule, Span)> = ds.iter().map(|d| (d.rule, d.span)).collect();
+        assert_eq!(got, vec![(Rule::Bound, f.span)]);
+    }
+
+    /// A published summary's version is its place among the instance's distinct summaries, which
+    /// `run`'s repeated-state stop compares: publishing a changed summary of `f` and then the first
+    /// one again names each by the place it holds (found by the mutation pass, `publish`'s
+    /// `vs.len() - 1`).
+    #[test]
+    fn a_published_summary_is_versioned_by_its_place() {
+        let src = "fn f() -> Int { 1 }\nfn main() -> Int { f() }";
+        let prog = crate::Analysis::new("t.w", src)
+            .into_program()
+            .expect("parses");
+        let (mut d, diags) = Driver::check_program(&prog, None);
+        assert!(diags.is_empty());
+        let id = d.view.instance_of(Unit::Fn("f")).expect("f's instance");
+        let a = Arc::clone(d.summary(id).expect("checked"));
+        let mut b = (*a).clone();
+        b.migrates = fixed();
+        let name = Arc::clone(&d.insts[id].name);
+        for s in [Arc::new(b), a] {
+            let entry = Entry::new(
+                Arc::clone(&name),
+                Reads::default(),
+                Vec::new(),
+                Arc::clone(&s),
+                Vec::new(),
+                Default::default(),
+                Default::default(),
+            );
+            d.publish(vec![(id, Arc::new(entry))]);
+            let v = d.version[id] as usize;
+            assert!(
+                d.versions[id].get(v).is_some_and(|w| **w == *s),
+                "version {v}"
+            );
+        }
+    }
+
+    /// A program's check reaches into the prelude only where its units read it, so a trivial one
+    /// checks `main` alone; the prelude's verdict is the same in every program, and checked whole
+    /// it is clean (decision 834).
+    #[test]
+    fn the_prelude_is_checked_where_reached_and_clean_whole() {
+        let prog = crate::Analysis::new("t.w", "fn main() -> Int { 1 }")
+            .into_program()
+            .expect("parses");
+        let (lazy, diags) = Driver::check_program(&prog, None);
+        assert!(diags.is_empty());
+        let checked: Vec<&UnitName> = lazy.insts.iter().map(|i| &*i.name).collect();
+        assert_eq!(checked, [&UnitName::Fn("main".into())]);
+        let all: ItemSet = prog.items().map(|i| i.span().item).collect();
+        let (whole, diags) = Driver::check_program_cancellable(&prog, None, Some(&all), None, None)
+            .expect("uncancelled");
+        let found: Vec<String> = diags
+            .iter()
+            .map(|d| format!("{:?} {}", d.rule, d.msg))
+            .collect();
+        assert!(found.is_empty(), "{found:#?}");
+        let has = |u| whole.view.instance_of(u).is_some();
+        assert!(prog.fns.iter().all(|f| has(Unit::Fn(&f.name))));
+        assert!(prog.handlers.iter().all(|h| has(Unit::Handler(&h.name))));
+    }
+
+    /// A program's check reaches into a std module it loads only where its units read it: a
+    /// program that loads `std::cmp` (and through it `std::buf`, its trait impls and derives) but
+    /// installs none of its handlers checks `main` alone, whether std's bodies are loaded or read as
+    /// headers; std's own check, as the entry, checks every unit of the module (decision 2440).
+    #[test]
+    fn std_units_are_checked_where_reached() {
+        let src = "use std::cmp::{Order};\nfn main() -> Int { 1 }\n";
+        for headers in [false, true] {
+            let mode = crate::surface::LoadOptions {
+                headers,
+                library: false,
+                std: crate::surface::StdLoad::Reached,
+                partial: crate::surface::Partial::Dropped,
+            };
+            let an = crate::Analysis::load("t.weir", src, &crate::surface::NoFiles, mode);
+            let prog = an.program().expect("elaborates");
+            let (d, diags) = Driver::check_program(prog, None);
+            assert!(diags.is_empty());
+            let checked: Vec<&UnitName> = d.insts.iter().map(|i| &*i.name).collect();
+            assert_eq!(
+                checked,
+                [&UnitName::Fn("main".into())],
+                "headers: {headers}"
+            );
+        }
+        let lib = crate::surface::LoadOptions {
+            headers: true,
+            library: true,
+            std: crate::surface::StdLoad::Reached,
+            partial: crate::surface::Partial::Dropped,
+        };
+        let path = format!("{}/cmp.weir", crate::stdlib::ROOT);
+        let cmp = (crate::stdlib::FILES.iter())
+            .find(|(p, _)| *p == "cmp.weir")
+            .expect("std::cmp");
+        let an = crate::Analysis::load(&path, cmp.1, &crate::surface::NoFiles, lib);
+        let prog = an.program().expect("elaborates");
+        let (d, diags) = Driver::check_program(prog, None);
+        assert!(diags.is_empty());
+        let has = |u| d.view.instance_of(u).is_some();
+        let own = |s: Span| s.file == FileId::ENTRY;
+        assert!(
+            prog.handlers
+                .iter()
+                .filter(|h| own(h.span))
+                .all(|h| has(Unit::Handler(&h.name)))
+        );
+        assert!(
+            prog.fns
+                .iter()
+                .filter(|f| own(f.span))
+                .all(|f| has(Unit::Fn(&f.name)))
+        );
+    }
+
+    /// A declarations' check whose ghost checks memoise a drop glue (an owned struct's fields
+    /// destroyed, `destroy_fields`) leaves that memo to the instance checks, and its replay
+    /// leaves the same (found by the mutation pass: `restore_glue`, `glue_memo`, `same_glue`).
+    #[test]
+    fn a_replayed_declarations_check_leaves_its_drop_glue_memo() {
+        let src = "struct Node: forget copy { key: Int }
+struct G: destruct { k: Int } drop { event(\"g\") }
+struct W: destruct { r: Ref[home] Node, g: G, t: Tracked }
+fn main() -> Int { 1 }";
+        let prog = crate::Analysis::new("t.w", src)
+            .into_program()
+            .expect("parses");
+        let (first, _) = Driver::check_program(&prog, None);
+        let memo = first.memo.decls.clone().expect("declarations checked");
+        assert!(!memo.glue.is_empty(), "no drop glue memoised");
+        let mut cold = Checker::new(Index::new(&prog), None, None);
+        let mut cold_view = View::default();
+        cold.check_declarations(&mut cold_view);
+        let mut c = Checker::new(Index::new(&prog), None, None);
+        let mut view = View::default();
+        c.replay_declarations(memo, &mut view);
+        assert!(view.same_glue(&cold_view));
+        assert!(!View::default().same_glue(&cold_view));
+    }
+}

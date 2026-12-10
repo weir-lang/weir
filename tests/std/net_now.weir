@@ -1,0 +1,34 @@
+// `Clock.now` under `std::net`'s executors reads the device's monotonic clock (`op_now`), in
+// nanoseconds, the unit `sleep` waits in: a task that sleeps `D` between two reads finds them at
+// least `D` apart, and a later read is never below an earlier one, though the task may resume on
+// another thread. The footer names no time: the simulated device's clock is the sum of the
+// timeouts completed so far (interpreter and native simulator alike), the real backends' is
+// CLOCK_MONOTONIC.
+use std::net::{Net, Evented, Blocking};
+
+// One millisecond. Not a port: `tests/native.rs` reads a `const` that fits 16 bits as one.
+const D: Int = 1000000;
+
+// Sleeps `D` between reads of the clock: `name` if time went forward by at least that.
+fn timed(name: Str) with Net {
+    let t0 = now();
+    sleep(D);
+    let t1 = now();
+    let t2 = now();
+    if t1 -% t0 >= D && t2 >= t1 { event(name) } else { event("the clock went back") }
+}
+
+fn main() -> Int with Alloc, Reactor, Sys, Threads {
+    with Evented(slots(), 2, atomic(false)) {
+        spawn(|| -> Unit { timed("evented") });
+        spawn(|| -> Unit { timed("evented") })
+    };
+    with Blocking(slots(), atomic(false)) {
+        spawn(|| -> Unit { timed("blocking") });
+        spawn(|| -> Unit { timed("blocking") })
+    };
+    0
+}
+
+//> outcome: value 0
+//> trace: evented, evented, blocking, blocking

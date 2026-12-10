@@ -1,0 +1,953 @@
+/* Harness for src/native/rt_dev.c (decision 390). Run by tests/rt_dev.rs once per backend:
+ * WEIR_DEVICE=uring and WEIR_DEVICE=epoll. Prints `backend <name>` first, then `ok`. */
+#define _GNU_SOURCE
+#include "../../src/native/rt_dev.h"
+
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/resource.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <time.h>
+#include <unistd.h>
+
+static int failures;
+
+#define CHECK(c, ...)                                  \
+  do {                                                 \
+    if (!(c)) {                                        \
+      failures++;                                      \
+      fprintf(stderr, "FAIL %s:%d: ", __FILE__, __LINE__); \
+      fprintf(stderr, __VA_ARGS__);                    \
+      fputc('\n', stderr);                             \
+    }                                                  \
+  } while (0)
+
+/* Completions that arrived while waiting for another key. */
+static WeirDevCqe stash[64];
+static int nstash;
+
+/* Waits on `worker` until the completion for `key` arrives; other completions are stashed. */
+static void stash_put(WeirDevCqe c) {
+  CHECK(nstash < 64, "completion stash full");
+  if (nstash < 64) stash[nstash++] = c;
+}
+
+static WeirDevCqe wait_key(int worker, uint64_t key) {
+  for (;;) {
+    for (int i = 0; i < nstash; i++) {
+      if (stash[i].key == key) {
+        WeirDevCqe c = stash[i];
+        stash[i] = stash[--nstash];
+        return c;
+      }
+    }
+    WeirDevCqe buf[16];
+    /* An op submitted to a worker is entered by that worker's next reap: reap the other one too,
+     * so ops this thread submitted to it run while it waits. */
+    int m = weir_dev_reap(1 - worker, buf, 16, 0);
+    for (int i = 0; i < m; i++) stash_put(buf[i]);
+    weir_dev_sleep(worker, 1);
+    int n = weir_dev_reap(worker, buf, 16, 1);
+    weir_dev_sleep(worker, 0);
+    for (int i = 0; i < n; i++) stash_put(buf[i]);
+  }
+}
+
+static void submit(int worker, uint64_t key, const WeirDevOp *op) {
+  weir_dev_submit(worker, key, op);
+}
+
+static WeirDevOp op_of(int64_t code) {
+  WeirDevOp o;
+  memset(&o, 0, sizeof o);
+  o.op = code;
+  o.fd = -1;
+  return o;
+}
+
+/* Closes an op's fd as a program does, through the device: a close that bypasses it leaves a
+ * worker's epoll registration of the number looking current (decision 604). */
+static void dev_close_fd(int64_t fd) {
+  WeirDevOp o = op_of(WEIR_DEV_CLOSE);
+  o.fd = fd;
+  int64_t v = 0;
+  CHECK(weir_dev_run(&o, &v) == 1, "close %ld: errno %ld", (long)fd, (long)v);
+}
+
+static void *wake_later(void *arg) {
+  struct timespec ts = {.tv_nsec = 20 * 1000 * 1000};
+  nanosleep(&ts, NULL);
+  weir_dev_wake(*(int *)arg);
+  return NULL;
+}
+
+/* A path op through worker 0 (the file pool): `p`, `q` its paths, `fd` its directory or file. */
+static WeirDevCqe fs_op(uint64_t key, int64_t code, int64_t fd, const char *p, const char *q,
+                        int64_t x) {
+  WeirDevOp o = op_of(code);
+  o.fd = fd;
+  o.buf = (void *)p;
+  o.len = p ? strlen(p) : 0;
+  o.buf2 = (void *)q;
+  o.len2 = q ? strlen(q) : 0;
+  o.x = x;
+  submit(0, key, &o);
+  return wait_key(0, key);
+}
+
+/* Each evaluates its completion `c` once. */
+#define FS_ERR(c, e, what)                                                                        \
+  do {                                                                                            \
+    WeirDevCqe c_ = (c);                                                                          \
+    CHECK(c_.ok == 0 && c_.val == (e), "%s: ok=%ld val=%ld, want errno %d", what, (long)c_.ok,     \
+          (long)c_.val, e);                                                                       \
+  } while (0)
+#define FS_OK(c, what)                                                                            \
+  do {                                                                                            \
+    WeirDevCqe c_ = (c);                                                                          \
+    CHECK(c_.ok == 1, "%s: errno %ld", what, (long)c_.val);                                       \
+  } while (0)
+
+/* A record's field (systems.md §27.3), little-endian at `WEIR_DEV_STAT_<f>`. */
+static uint64_t rec_field(const uint8_t *rec, int at, int w) {
+  uint64_t v = 0;
+  for (int i = w; i-- > 0;) v = v << 8 | rec[at + i];
+  return v;
+}
+#define REC(rec, f) rec_field(rec, WEIR_DEV_STAT_##f, WEIR_DEV_STAT_##f##_W)
+
+/* STATAT, FSTAT, READLINKAT and SYMLINKAT (systems.md §27.3, §27.4) through worker 0's file pool
+ * beneath `dfd`, which holds file `f`, and one STATAT as a blocking call: the record's length
+ * and fields, a link's own record and its target's, each errno, and each operand's domain. `ffd`
+ * is an open file whose name was renamed over (link count 0), `sock` a connected socket. */
+static void link_checks(int dfd, int64_t ffd, int64_t sock) {
+  uint8_t rec[WEIR_DEV_STAT_LEN], ino[8];
+  char back[8] = "xxxxxxx"; /* `fs_op` passes it as `buf2` of strlen's 7 bytes */
+  WeirDevOp sa = op_of(WEIR_DEV_STATAT);
+  sa.fd = dfd;
+  sa.buf = "f";
+  sa.len = 1;
+  sa.buf2 = rec;
+  sa.len2 = sizeof rec;
+  sa.x = 1;
+  submit(0, 60, &sa);
+  WeirDevCqe c = wait_key(0, 60);
+  CHECK(c.ok == 1 && c.val == WEIR_DEV_STAT_LEN && (REC(rec, MODE) & S_IFMT) == S_IFREG &&
+            (REC(rec, MASK) & 0x7ff) == 0x7ff && REC(rec, NLINK) == 1,
+        "statat f: ok=%ld val=%ld mode %lo", (long)c.ok, (long)c.val, (unsigned long)REC(rec, MODE));
+  memcpy(ino, rec + WEIR_DEV_STAT_INO, sizeof ino);
+  FS_OK(fs_op(61, WEIR_DEV_SYMLINKAT, dfd, "f", "lnk", 0), "symlinkat lnk to f");
+  sa.buf = "lnk";
+  sa.len = 3;
+  sa.x = 0;
+  submit(0, 62, &sa);
+  c = wait_key(0, 62);
+  CHECK(c.ok == 1 && REC(rec, MODE) == (S_IFLNK | 0777) && REC(rec, SIZE) == 1,
+        "statat lnk: ok=%ld mode %lo", (long)c.ok, (unsigned long)REC(rec, MODE));
+  sa.x = 1;
+  submit(0, 63, &sa);
+  c = wait_key(0, 63);
+  CHECK(c.ok == 1 && memcmp(rec + WEIR_DEV_STAT_INO, ino, sizeof ino) == 0, "statat lnk followed");
+  sa.x = 2;
+  submit(0, 64, &sa);
+  FS_ERR(wait_key(0, 64), EINVAL, "statat follow 2");
+  sa.x = 1;
+  sa.len2 = WEIR_DEV_STAT_LEN - 1;
+  submit(0, 65, &sa);
+  FS_ERR(wait_key(0, 65), ERANGE, "statat into 127 bytes");
+  sa.len2 = sizeof rec;
+  int64_t v = 0;
+  CHECK(weir_dev_run(&sa, &v) == 1 && v == WEIR_DEV_STAT_LEN, "run statat lnk: errno %ld", (long)v);
+  WeirDevOp rl = op_of(WEIR_DEV_READLINKAT);
+  rl.fd = dfd;
+  rl.buf = "lnk";
+  rl.len = 3;
+  rl.buf2 = back;
+  rl.len2 = sizeof back;
+  submit(0, 66, &rl);
+  c = wait_key(0, 66);
+  CHECK(c.ok == 1 && c.val == 1 && back[0] == 'f', "readlinkat lnk: ok=%ld val=%ld", (long)c.ok,
+        (long)c.val);
+  rl.len2 = 1;
+  submit(0, 67, &rl);
+  FS_ERR(wait_key(0, 67), ERANGE, "readlinkat with no byte to spare");
+  rl.len2 = 0;
+  submit(0, 68, &rl);
+  FS_ERR(wait_key(0, 68), ERANGE, "readlinkat into no byte");
+  FS_ERR(fs_op(69, WEIR_DEV_READLINKAT, dfd, "f", back, 0), EINVAL, "readlinkat a file");
+  FS_ERR(fs_op(69, WEIR_DEV_READLINKAT, dfd, ".", back, 0), EINVAL, "readlinkat .");
+  FS_ERR(fs_op(69, WEIR_DEV_READLINKAT, dfd, "..", back, 0), EXDEV, "readlinkat ..");
+  FS_ERR(fs_op(69, WEIR_DEV_READLINKAT, dfd, "lnk/", back, 0), ENOTDIR, "readlinkat lnk/");
+  FS_ERR(fs_op(69, WEIR_DEV_READLINKAT, dfd, "none/", back, 0), ENOENT, "readlinkat none/");
+  FS_ERR(fs_op(70, WEIR_DEV_SYMLINKAT, dfd, "f", "lnk", 0), EEXIST, "symlinkat a taken name");
+  FS_ERR(fs_op(70, WEIR_DEV_SYMLINKAT, dfd, "/f", "abs", 0), EXDEV, "symlinkat an absolute target");
+  FS_ERR(fs_op(70, WEIR_DEV_SYMLINKAT, dfd, "", "e", 0), ENOENT, "symlinkat an empty target");
+  FS_ERR(fs_op(70, WEIR_DEV_SYMLINKAT, dfd, "f", "..", 0), EINVAL, "symlinkat ..");
+  WeirDevOp fs = op_of(WEIR_DEV_FSTAT);
+  fs.fd = sock;
+  fs.buf = rec;
+  fs.len = sizeof rec;
+  submit(0, 71, &fs);
+  c = wait_key(0, 71);
+  CHECK(c.ok == 1 && (REC(rec, MODE) & S_IFMT) == S_IFSOCK, "fstat a socket: ok=%ld", (long)c.ok);
+  fs.fd = ffd;
+  submit(0, 72, &fs);
+  c = wait_key(0, 72);
+  CHECK(c.ok == 1 && (REC(rec, MODE) & S_IFMT) == S_IFREG, "fstat a file: ok=%ld mode %lo",
+        (long)c.ok, (unsigned long)REC(rec, MODE));
+  fs.len = WEIR_DEV_STAT_LEN - 1;
+  submit(0, 73, &fs);
+  FS_ERR(wait_key(0, 73), ERANGE, "fstat into 127 bytes");
+  FS_OK(fs_op(74, WEIR_DEV_REMOVEAT, dfd, "lnk", NULL, 0), "removeat lnk");
+  /* SHUTDOWN and SOCKNAME (systems.md §27.2, §27.7) as blocking calls: their operand domain, the
+   * record of a connected socket's own address, ERANGE, ENOTSOCK on a directory. */
+  WeirDevOp sh = op_of(WEIR_DEV_SHUTDOWN);
+  sh.fd = sock;
+  sh.x = 3;
+  CHECK(weir_dev_run(&sh, &v) == 0 && v == EINVAL, "shutdown how 3: errno %ld", (long)v);
+  sh.fd = dfd;
+  sh.x = 1;
+  CHECK(weir_dev_run(&sh, &v) == 0 && v == ENOTSOCK, "shutdown a directory: errno %ld", (long)v);
+  WeirDevOp sn = op_of(WEIR_DEV_SOCKNAME);
+  sn.fd = sock;
+  sn.buf = rec;
+  sn.len = WEIR_DEV_ADDR_LEN;
+  sn.x = 2;
+  CHECK(weir_dev_run(&sn, &v) == 0 && v == EINVAL, "sockname peer 2: errno %ld", (long)v);
+  sn.x = 0;
+  CHECK(weir_dev_run(&sn, &v) == 1 && v == WEIR_DEV_ADDR_LEN && rec[WEIR_DEV_ADDR_FAMILY] == 4 &&
+            rec[1] == 0 && rec[WEIR_DEV_ADDR_IP] == 127 && rec[WEIR_DEV_ADDR_IP + 3] == 1,
+        "sockname: errno %ld", (long)v);
+  sn.len = WEIR_DEV_ADDR_LEN - 1;
+  CHECK(weir_dev_run(&sn, &v) == 0 && v == ERANGE, "sockname into 7 bytes: errno %ld", (long)v);
+  sn.fd = dfd;
+  sn.len = WEIR_DEV_ADDR_LEN;
+  CHECK(weir_dev_run(&sn, &v) == 0 && v == ENOTSOCK, "sockname a directory: errno %ld", (long)v);
+}
+
+/* The file system's ops (R-Path, decision 4134) beneath directory `dfd`, which holds file `f`
+ * (open as `ffd`, "abc"); `sock` is a connected socket. Each op goes through worker 0's file
+ * pool, and a few as blocking calls with no worker (`weir_dev_run`). Leaves `dfd` holding `f`. */
+static void fs_checks(int dfd, int64_t ffd, int64_t sock) {
+  const int64_t rd = WEIR_DEV_O_READ, dirf = WEIR_DEV_O_DIR;
+  FS_ERR(fs_op(40, WEIR_DEV_OPENAT, dfd, "/etc/passwd", NULL, rd), EXDEV, "openat absolute");
+  FS_ERR(fs_op(40, WEIR_DEV_OPENAT, dfd, "", NULL, rd), ENOENT, "openat empty");
+  FS_ERR(fs_op(40, WEIR_DEV_OPENAT, dfd, "..", NULL, rd), EXDEV, "openat ..");
+  FS_ERR(fs_op(40, WEIR_DEV_OPENAT, dfd, "f", NULL, 0), EINVAL, "openat no access");
+  FS_ERR(fs_op(40, WEIR_DEV_OPENAT, dfd, "f", NULL, 64), EINVAL, "openat unknown flag");
+  FS_ERR(fs_op(40, WEIR_DEV_OPENAT, dfd, "f", NULL, dirf), ENOTDIR, "openat DIR of a file");
+  FS_ERR(fs_op(40, WEIR_DEV_OPENAT, dfd, "f/", NULL, rd), ENOTDIR, "openat f/");
+  FS_ERR(fs_op(40, WEIR_DEV_OPENAT, dfd, "missing", NULL, rd), ENOENT, "openat missing");
+  {
+    WeirDevOp nul = op_of(WEIR_DEV_OPENAT);
+    nul.fd = dfd;
+    nul.buf = "f\0g";
+    nul.len = 3;
+    nul.x = rd;
+    submit(0, 41, &nul);
+    FS_ERR(wait_key(0, 41), EINVAL, "openat with a NUL byte");
+  }
+  FS_OK(fs_op(42, WEIR_DEV_MKDIRAT, dfd, "d", NULL, 0), "mkdirat d");
+  FS_ERR(fs_op(42, WEIR_DEV_MKDIRAT, dfd, "d", NULL, 0), EEXIST, "mkdirat d again");
+  FS_ERR(fs_op(42, WEIR_DEV_MKDIRAT, dfd, "x/y", NULL, 0), ENOENT, "mkdirat x/y");
+  FS_ERR(fs_op(42, WEIR_DEV_MKDIRAT, dfd, "d/..", NULL, 0), EINVAL, "mkdirat d/..");
+  FS_ERR(fs_op(42, WEIR_DEV_MKDIRAT, dfd, "f/z", NULL, 0), ENOTDIR, "mkdirat through a file");
+  FS_OK(fs_op(43, WEIR_DEV_RENAMEAT, dfd, "f", "d/g", 0), "renameat f d/g");
+  FS_ERR(fs_op(43, WEIR_DEV_RENAMEAT, dfd, "f", "d/g", 0), ENOENT, "renameat a missing file");
+  FS_ERR(fs_op(43, WEIR_DEV_RENAMEAT, dfd, "d", "d/e", 0), EINVAL, "renameat into itself");
+  FS_ERR(fs_op(43, WEIR_DEV_RENAMEAT, dfd, "d/g", "/g", 0), EXDEV, "renameat absolute");
+  WeirDevCqe c = fs_op(44, WEIR_DEV_SIZE, ffd, NULL, NULL, 0);
+  CHECK(c.ok == 1 && c.val == 3, "size of the renamed file: ok=%ld val=%ld", (long)c.ok, (long)c.val);
+  c = fs_op(45, WEIR_DEV_OPENAT, dfd, "d", NULL, rd);
+  FS_OK(c, "openat d READ");
+  int64_t dd = c.val;
+  FS_ERR(fs_op(46, WEIR_DEV_SIZE, dd, NULL, NULL, 0), EISDIR, "size of a directory");
+  FS_ERR(fs_op(46, WEIR_DEV_SIZE, sock, NULL, NULL, 0), ESPIPE, "size of a socket");
+  char names[16];
+  WeirDevOp ls = op_of(WEIR_DEV_LIST);
+  ls.fd = dd;
+  ls.buf = names;
+  ls.len = sizeof names;
+  submit(0, 47, &ls);
+  c = wait_key(0, 47);
+  CHECK(c.ok == 1 && c.val == 1 && memcmp(names, "\x08" "g\0", 3) == 0, "list d: ok=%ld val=%ld",
+        (long)c.ok, (long)c.val);
+  CHECK(symlinkat("/", dfd, "esc") == 0 && symlinkat("..", dfd, "up") == 0, "symlinks: errno %d",
+        errno);
+  ls.fd = dfd;
+  ls.len = 8; /* a directory "d" and a link "esc", each after its kind byte, fit; "up" does not */
+  submit(0, 48, &ls);
+  c = wait_key(0, 48);
+  CHECK(c.ok == 1 && c.val == 2 && memcmp(names, "\x04" "d\0" "\x0a" "esc\0", 8) == 0,
+        "list a page: ok=%ld val=%ld", (long)c.ok, (long)c.val);
+  ls.x = 2;
+  ls.len = 3;
+  submit(0, 49, &ls);
+  FS_ERR(wait_key(0, 49), ERANGE, "list a name that does not fit");
+  ls.x = 3;
+  submit(0, 50, &ls);
+  c = wait_key(0, 50);
+  CHECK(c.ok == 1 && c.val == 0, "list past the last name: ok=%ld val=%ld", (long)c.ok, (long)c.val);
+  ls.fd = ffd;
+  ls.x = 0;
+  submit(0, 51, &ls);
+  FS_ERR(wait_key(0, 51), ENOTDIR, "list of a file");
+  FS_ERR(fs_op(52, WEIR_DEV_OPENAT, dfd, "esc", NULL, dirf), EXDEV, "openat a link to /");
+  FS_ERR(fs_op(52, WEIR_DEV_OPENAT, dfd, "esc/etc/passwd", NULL, rd), EXDEV, "openat through a link to /");
+  FS_ERR(fs_op(52, WEIR_DEV_OPENAT, dfd, "up", NULL, dirf), EXDEV, "openat a link to ..");
+  FS_ERR(fs_op(52, WEIR_DEV_MKDIRAT, dfd, "up/x", NULL, 0), EXDEV, "mkdirat through a link to ..");
+  FS_ERR(fs_op(53, WEIR_DEV_REMOVEAT, dfd, "d", NULL, 0), ENOTEMPTY, "removeat a full directory");
+  FS_ERR(fs_op(53, WEIR_DEV_REMOVEAT, dfd, "d/g/", NULL, 0), ENOTDIR, "removeat d/g/");
+  FS_OK(fs_op(54, WEIR_DEV_RENAMEAT, dfd, "d/g", "f", 0), "renameat d/g f");
+  FS_OK(fs_op(55, WEIR_DEV_REMOVEAT, dfd, "d/", NULL, 0), "removeat d/");
+  FS_OK(fs_op(55, WEIR_DEV_REMOVEAT, dfd, "esc", NULL, 0), "removeat the link esc");
+  FS_OK(fs_op(55, WEIR_DEV_REMOVEAT, dfd, "up", NULL, 0), "removeat the link up");
+  link_checks(dfd, ffd, sock);
+  c = fs_op(56, WEIR_DEV_CLOSE, dd, NULL, NULL, 0);
+  CHECK(c.ok == 1 && c.val == 0, "close a directory: ok=%ld val=%ld", (long)c.ok, (long)c.val);
+  c = fs_op(57, WEIR_DEV_CWD, -1, NULL, NULL, 0);
+  FS_OK(c, "cwd");
+  if (c.ok) dev_close_fd(c.val);
+  /* No worker: the same calls on this thread. */
+  int64_t v = 0;
+  WeirDevOp mk = op_of(WEIR_DEV_MKDIRAT);
+  mk.fd = dfd;
+  mk.buf = "r";
+  mk.len = 1;
+  CHECK(weir_dev_run(&mk, &v) == 1, "run mkdirat r: errno %ld", (long)v);
+  WeirDevOp ab = op_of(WEIR_DEV_OPENAT);
+  ab.fd = dfd;
+  ab.buf = "/r";
+  ab.len = 2;
+  ab.x = dirf;
+  CHECK(weir_dev_run(&ab, &v) == 0 && v == EXDEV, "run openat /r: errno %ld", (long)v);
+  WeirDevOp rm = op_of(WEIR_DEV_REMOVEAT);
+  rm.fd = dfd;
+  rm.buf = "r";
+  rm.len = 1;
+  CHECK(weir_dev_run(&rm, &v) == 1, "run removeat r: errno %ld", (long)v);
+  CHECK(weir_dev_run(&rm, &v) == 0 && v == ENOENT, "run removeat r again: errno %ld", (long)v);
+}
+
+/* LIST's kind byte where the file system gives DT_UNKNOWN, which this host's do not: forced here,
+ * `weir_dev_list_kind` stats a file, a directory and a link, takes a known `d_type` without one,
+ * and answers 0 for an entry removed between `readdir` and the stat, which `fs_list` skips. */
+static void list_kind_checks(int dfd) {
+  int f = openat(dfd, "k", O_CREAT | O_WRONLY | O_CLOEXEC, 0644);
+  CHECK(f >= 0, "create k: errno %d", errno);
+  CHECK(mkdirat(dfd, "kd", 0755) == 0, "mkdir kd: errno %d", errno);
+  CHECK(symlinkat("k", dfd, "kl") == 0, "symlink kl: errno %d", errno);
+  CHECK(weir_dev_list_kind(dfd, "k", DT_UNKNOWN) == 8, "kind of a file");
+  CHECK(weir_dev_list_kind(dfd, "kd", DT_UNKNOWN) == 4, "kind of a directory");
+  CHECK(weir_dev_list_kind(dfd, "kl", DT_UNKNOWN) == 10, "kind of a link, not followed");
+  CHECK(unlinkat(dfd, "k", 0) == 0, "unlink k: errno %d", errno);
+  CHECK(weir_dev_list_kind(dfd, "k", DT_UNKNOWN) == 0, "kind of a removed entry");
+  CHECK(weir_dev_list_kind(dfd, "k", DT_REG) == 8, "a known d_type, no stat");
+  CHECK(weir_dev_list_kind(f, "x", DT_UNKNOWN) == -ENOTDIR, "kind beneath a file");
+  close(f);
+  CHECK(unlinkat(dfd, "kl", 0) == 0, "unlink kl: errno %d", errno);
+  CHECK(unlinkat(dfd, "kd", AT_REMOVEDIR) == 0, "rmdir kd: errno %d", errno);
+}
+
+/* GETRANDOM (decision 4336): weir_dev_getrandom fills a buffer past getrandom(2)'s 256-byte
+ * single-call guarantee and two draws differ; the simulated stream is SplitMix64's from counter 0,
+ * least significant byte first, whatever the split, as the interpreter's `sim_entropy` gives it. */
+static void getrandom_checks(void) {
+  static uint8_t big[1 << 20];
+  uint8_t a[32], b[32];
+  memset(big, 0, sizeof big);
+  int e = weir_dev_getrandom(big, sizeof big);
+  CHECK(e == 0, "getrandom of 1 MiB: errno %d", e);
+  size_t zeros = 0;
+  for (size_t i = 0; i < sizeof big; i++) zeros += big[i] == 0;
+  /* About 4096 zero bytes are expected; a buffer left unfilled past a short read has more. */
+  CHECK(zeros < 8192, "getrandom of 1 MiB left %zu zero bytes", zeros);
+  e = weir_dev_getrandom(a, sizeof a);
+  if (e == 0) e = weir_dev_getrandom(b, sizeof b);
+  CHECK(e == 0, "getrandom of 32 bytes: errno %d", e);
+  CHECK(memcmp(a, b, sizeof a) != 0, "two getrandom draws are equal");
+  CHECK(weir_dev_getrandom(a, 0) == 0, "getrandom of no bytes");
+  const uint8_t want[16] = {0xaf, 0xcd, 0x1d, 0x7b, 0x39, 0xa8, 0x20, 0xe2,
+                            0xf4, 0x65, 0xb9, 0xa1, 0x6a, 0x9e, 0x78, 0x6e};
+  uint8_t s[16];
+  weir_dev_sim_entropy(0, s, 3);
+  weir_dev_sim_entropy(3, s + 3, 13);
+  CHECK(memcmp(s, want, sizeof want) == 0, "the simulated stream's first 16 bytes");
+}
+
+/* REALTIME (systems.md §27.5): weir_dev_realtime is CLOCK_REALTIME in nanoseconds, within a second
+ * of time(2) read around it. */
+static void realtime_checks(void) {
+  int64_t before = (int64_t)time(NULL);
+  int64_t a = weir_dev_realtime();
+  int64_t after = (int64_t)time(NULL);
+  CHECK(a / 1000000000 >= before - 1 && a / 1000000000 <= after + 1,
+        "realtime %ld s, time(2) %ld to %ld s", (long)(a / 1000000000), (long)before, (long)after);
+}
+
+int main(void) {
+  /* Workers 0 and 1 serve the ops below (`wait_key` reaps both); worker 2 starts only to attach. */
+  if (weir_dev_init(3) != 0) {
+    fprintf(stderr, "weir_dev_init failed\n");
+    return 1;
+  }
+  printf("backend %s\n", weir_dev_backend());
+  getrandom_checks();
+  realtime_checks();
+
+  /* TIMEOUT: completes after the delay. */
+  WeirDevOp t = op_of(WEIR_DEV_TIMEOUT);
+  t.x = 5 * 1000 * 1000;
+  submit(0, 1, &t);
+  WeirDevCqe c = wait_key(0, 1);
+  CHECK(c.ok == 1 && c.val == 0, "timeout: ok=%ld val=%ld", (long)c.ok, (long)c.val);
+
+  /* TIMEOUTs complete in deadline order, not submission order, and none before its delay. With
+   * no descriptor left (RLIMIT_NOFILE 0, so any new fd fails EMFILE) a timer still waits: it
+   * needs no fd. Worker 2, not started yet, cannot attach then; the failure is not kept, so it
+   * attaches once the limit is restored (decision 576). */
+  {
+    struct rlimit nofile;
+    CHECK(getrlimit(RLIMIT_NOFILE, &nofile) == 0, "getrlimit: %d", errno);
+    struct rlimit zero = {.rlim_cur = 0, .rlim_max = nofile.rlim_max};
+    CHECK(setrlimit(RLIMIT_NOFILE, &zero) == 0, "setrlimit: %d", errno);
+    CHECK(open("/dev/null", O_RDONLY) < 0 && errno == EMFILE, "open under RLIMIT_NOFILE 0");
+    CHECK(weir_dev_attach(2) == -EMFILE, "attach under RLIMIT_NOFILE 0");
+    CHECK(weir_dev_attach(2) == -EMFILE, "a second attach under RLIMIT_NOFILE 0");
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    int64_t delays[3] = {30, 10, 20}; /* ms, keys 30, 31, 32 */
+    for (int i = 0; i < 3; i++) {
+      WeirDevOp d = op_of(WEIR_DEV_TIMEOUT);
+      d.x = delays[i] * 1000 * 1000;
+      submit(0, 30 + (uint64_t)i, &d);
+    }
+    uint64_t order[3];
+    int fired = 0;
+    while (fired < 3) {
+      WeirDevCqe buf[4];
+      int n = weir_dev_reap(0, buf, 4, 1);
+      for (int i = 0; i < n && fired < 3; i++) {
+        CHECK(buf[i].ok == 1 && buf[i].val == 0, "timer %lu under EMFILE: ok=%ld val=%ld",
+              (unsigned long)buf[i].key, (long)buf[i].ok, (long)buf[i].val);
+        order[fired++] = buf[i].key;
+      }
+    }
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    int64_t ms = (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000;
+    CHECK(order[0] == 31 && order[1] == 32 && order[2] == 30, "timer order %lu %lu %lu",
+          (unsigned long)order[0], (unsigned long)order[1], (unsigned long)order[2]);
+    CHECK(ms >= 30, "timers done after %ld ms, before the longest delay", (long)ms);
+    CHECK(setrlimit(RLIMIT_NOFILE, &nofile) == 0, "restore RLIMIT_NOFILE: %d", errno);
+    CHECK(weir_dev_attach(2) == 0, "attach once descriptors are free");
+  }
+
+  /* LISTEN, CONNECT and ACCEPT on loopback; CONNECT on worker 1. A port picked from the pid could
+   * be held by a concurrent test run (EADDRINUSE), so the port is one the kernel picks for `hold`,
+   * which stays bound until exit with SO_REUSEADDR and never listens: no other bind to port 0 or
+   * connect's local end takes it, and LISTEN, which binds with SO_REUSEADDR too, may. */
+  int one = 1;
+  struct sockaddr_in held = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+  socklen_t heldlen = sizeof held;
+  int hold = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  CHECK(hold >= 0 && setsockopt(hold, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one) == 0 &&
+            bind(hold, (struct sockaddr *)&held, sizeof held) == 0 &&
+            getsockname(hold, (struct sockaddr *)&held, &heldlen) == 0,
+        "hold a loopback port: errno %d", errno);
+  int port = ntohs(held.sin_port);
+  int64_t lo = weir_dev_addr(INADDR_LOOPBACK, (uint16_t)port);
+  WeirDevOp l = op_of(WEIR_DEV_LISTEN);
+  l.x = lo;
+  l.y = 8;
+  submit(0, 2, &l);
+  c = wait_key(0, 2);
+  CHECK(c.ok == 1, "listen: errno %ld", (long)c.val);
+  int64_t lfd = c.val;
+
+  WeirDevOp acc = op_of(WEIR_DEV_ACCEPT);
+  acc.fd = lfd;
+  submit(0, 3, &acc);
+  WeirDevOp con = op_of(WEIR_DEV_CONNECT);
+  con.x = lo;
+  submit(1, 4, &con);
+  c = wait_key(1, 4);
+  CHECK(c.ok == 1, "connect: errno %ld", (long)c.val);
+  int64_t cfd = c.val;
+  c = wait_key(0, 3);
+  CHECK(c.ok == 1, "accept: errno %ld", (long)c.val);
+  int64_t sfd = c.val;
+
+  /* SEND on the client, RECV on the accepted socket. */
+  char msg[] = "hello";
+  WeirDevOp snd = op_of(WEIR_DEV_SEND);
+  snd.fd = cfd;
+  snd.buf = msg;
+  snd.len = 5;
+  submit(1, 5, &snd);
+  c = wait_key(1, 5);
+  CHECK(c.ok == 1 && c.val == 5, "send: ok=%ld val=%ld", (long)c.ok, (long)c.val);
+
+  char got[8] = {0};
+  WeirDevOp rcv = op_of(WEIR_DEV_RECV);
+  rcv.fd = sfd;
+  rcv.buf = got;
+  rcv.len = 8;
+  submit(0, 6, &rcv);
+  c = wait_key(0, 6);
+  CHECK(c.ok == 1 && c.val == 5 && memcmp(got, "hello", 5) == 0, "recv: ok=%ld val=%ld", (long)c.ok,
+        (long)c.val);
+
+  /* RECV blocks until the next byte arrives. */
+  submit(0, 7, &rcv);
+  char more[] = "x";
+  WeirDevOp snd2 = op_of(WEIR_DEV_SEND);
+  snd2.fd = cfd;
+  snd2.buf = more;
+  snd2.len = 1;
+  submit(1, 8, &snd2);
+  c = wait_key(0, 7);
+  CHECK(c.ok == 1 && c.val == 1 && got[0] == 'x', "recv after second send: ok=%ld val=%ld", (long)c.ok,
+        (long)c.val);
+  (void)wait_key(1, 8);
+
+  WeirDevOp pl = op_of(WEIR_DEV_POLL);
+  pl.fd = sfd;
+  pl.x = 0x1 /* POLLIN */;
+  submit(0, 9, &pl);
+  WeirDevOp snd3 = op_of(WEIR_DEV_SEND);
+  snd3.fd = cfd;
+  snd3.buf = more;
+  snd3.len = 1;
+  submit(1, 10, &snd3);
+  c = wait_key(0, 9);
+  CHECK(c.ok == 1 && (c.val & 0x1), "poll POLLIN: ok=%ld val=%ld", (long)c.ok, (long)c.val);
+  (void)wait_key(1, 10);
+  WeirDevOp rcv2 = op_of(WEIR_DEV_RECV);
+  rcv2.fd = sfd;
+  rcv2.buf = got;
+  rcv2.len = 8;
+  submit(0, 11, &rcv2);
+  c = wait_key(0, 11);
+  CHECK(c.ok == 1 && c.val == 1, "drain: ok=%ld val=%ld", (long)c.ok, (long)c.val);
+
+  /* Cancel: a RECV with nothing to read, and a long TIMEOUT. Each completes ECANCELED. */
+  WeirDevOp blocked = op_of(WEIR_DEV_RECV);
+  blocked.fd = sfd;
+  blocked.buf = got;
+  blocked.len = 8;
+  submit(0, 12, &blocked);
+  weir_dev_cancel(0, 12);
+  c = wait_key(0, 12);
+  CHECK(c.ok == 0 && c.val == 125, "cancel recv: ok=%ld val=%ld", (long)c.ok, (long)c.val);
+
+  WeirDevOp longt = op_of(WEIR_DEV_TIMEOUT);
+  longt.x = 60LL * 1000 * 1000 * 1000;
+  submit(0, 13, &longt);
+  weir_dev_cancel(0, 13);
+  c = wait_key(0, 13);
+  CHECK(c.ok == 0 && c.val == 125, "cancel timeout: ok=%ld val=%ld", (long)c.ok, (long)c.val);
+
+  /* PARK_TIMEOUT is a timer: it expires as a TIMEOUT and a cancel (a wake's removal of it)
+   * completes it ECANCELED, which rt.c answers `true` for a woken slot. */
+  WeirDevOp park = op_of(WEIR_DEV_PARK_TIMEOUT);
+  park.x = 1000 * 1000;
+  submit(0, 14, &park);
+  c = wait_key(0, 14);
+  CHECK(c.ok == 1 && c.val == 0, "park expiry: ok=%ld val=%ld", (long)c.ok, (long)c.val);
+  park.x = 60LL * 1000 * 1000 * 1000;
+  submit(0, 15, &park);
+  weir_dev_cancel(0, 15);
+  c = wait_key(0, 15);
+  CHECK(c.ok == 0 && c.val == 125, "cancel park: ok=%ld val=%ld", (long)c.ok, (long)c.val);
+
+  /* An fd closed by one worker and its number reused still works on a worker that had registered
+   * the old fd (decision 601): the close dropped that registration, and the epoll backend keeps
+   * registrations between ops. Worker 0 waits on s3 (registering it), worker 1 closes it, a new
+   * connection takes its number, and worker 0's recv on that number completes. */
+  {
+    WeirDevOp con3 = op_of(WEIR_DEV_CONNECT);
+    con3.x = lo;
+    submit(1, 70, &con3);
+    submit(0, 71, &acc);
+    c = wait_key(1, 70);
+    int64_t c3 = c.val;
+    c = wait_key(0, 71);
+    int64_t s3 = c.val;
+    char buf3[4] = {0};
+    WeirDevOp r3 = op_of(WEIR_DEV_RECV);
+    r3.fd = s3;
+    r3.buf = buf3;
+    r3.len = 4;
+    submit(0, 72, &r3);
+    WeirDevOp s3op = op_of(WEIR_DEV_SEND);
+    s3op.fd = c3;
+    s3op.buf = msg;
+    s3op.len = 2;
+    submit(1, 73, &s3op);
+    (void)wait_key(1, 73);
+    c = wait_key(0, 72);
+    CHECK(c.ok == 1 && c.val == 2, "recv before the reuse: ok=%ld val=%ld", (long)c.ok, (long)c.val);
+    WeirDevOp cl3 = op_of(WEIR_DEV_CLOSE);
+    cl3.fd = s3;
+    submit(1, 74, &cl3);
+    c = wait_key(1, 74);
+    CHECK(c.ok == 1, "close on worker 1: errno %ld", (long)c.val);
+    submit(1, 75, &con3);
+    submit(1, 76, &acc);
+    c = wait_key(1, 75);
+    int64_t c4 = c.val;
+    c = wait_key(1, 76);
+    int64_t s4 = c.val;
+    int64_t reused = c4 == s3 ? c4 : s4 == s3 ? s4 : -1;
+    CHECK(reused >= 0, "no new socket took fd %ld (got %ld, %ld)", (long)s3, (long)c4, (long)s4);
+    if (reused >= 0) {
+      r3.fd = reused;
+      submit(0, 77, &r3);
+      s3op.fd = reused == c4 ? s4 : c4;
+      submit(1, 78, &s3op);
+      (void)wait_key(1, 78);
+      c = wait_key(0, 77);
+      CHECK(c.ok == 1 && c.val == 2, "recv on a reused fd number: ok=%ld val=%ld", (long)c.ok, (long)c.val);
+    }
+    dev_close_fd(c3);
+    dev_close_fd(c4);
+    dev_close_fd(s4);
+  }
+
+  /* A peer's last bytes and its FIN in one batch (decision 604): the recv that takes the bytes
+   * reads short, which on epoll clears the fd's recorded EPOLLIN, and the recv after it must still
+   * read the end of stream, for which no new edge comes. */
+  {
+    WeirDevOp con5 = op_of(WEIR_DEV_CONNECT);
+    con5.x = lo;
+    submit(1, 80, &con5);
+    submit(0, 81, &acc);
+    c = wait_key(1, 80);
+    int64_t c5 = c.val;
+    c = wait_key(0, 81);
+    int64_t s5 = c.val;
+    char buf5[8] = {0};
+    WeirDevOp r5 = op_of(WEIR_DEV_RECV);
+    r5.fd = s5;
+    r5.buf = buf5;
+    r5.len = 8;
+    submit(0, 82, &r5);
+    CHECK(send((int)c5, "ab", 2, MSG_NOSIGNAL) == 2, "raw send: %s", strerror(errno));
+    CHECK(shutdown((int)c5, SHUT_WR) == 0, "shutdown: %s", strerror(errno));
+    c = wait_key(0, 82);
+    CHECK(c.ok == 1 && c.val == 2, "recv before the end of stream: ok=%ld val=%ld", (long)c.ok, (long)c.val);
+    submit(0, 83, &r5);
+    c = wait_key(0, 83);
+    CHECK(c.ok == 1 && c.val == 0, "recv at the end of stream: ok=%ld val=%ld", (long)c.ok, (long)c.val);
+    dev_close_fd(c5);
+    dev_close_fd(s5);
+  }
+
+  /* Regular file: OPENAT beneath a scratch directory, WRITE_AT, READ_AT, then the file system's
+   * ops (`fs_checks`) and CLOSE with `y` set, which brings the written file to the device first
+   * (rt.c sets it for a write no sync covers, decision 4508). */
+  char dir[] = "/tmp/weir_rt_dev_XXXXXX";
+  CHECK(mkdtemp(dir) != NULL, "mkdtemp: errno %d", errno);
+  int dfd = open(dir, O_DIRECTORY | O_RDONLY | O_CLOEXEC);
+  CHECK(dfd >= 0, "open the scratch directory: errno %d", errno);
+  WeirDevOp of = op_of(WEIR_DEV_OPENAT);
+  of.fd = dfd;
+  of.buf = "f";
+  of.len = 1;
+  of.x = WEIR_DEV_O_READ | WEIR_DEV_O_WRITE | WEIR_DEV_O_CREATE | WEIR_DEV_O_TRUNC;
+  submit(0, 14, &of);
+  c = wait_key(0, 14);
+  CHECK(c.ok == 1, "openat: errno %ld", (long)c.val);
+  int64_t ffd = c.val;
+  char data[] = "abc";
+  WeirDevOp wr = op_of(WEIR_DEV_WRITE_AT);
+  wr.fd = ffd;
+  wr.buf = data;
+  wr.len = 3;
+  wr.x = 0;
+  submit(0, 15, &wr);
+  c = wait_key(0, 15);
+  CHECK(c.ok == 1 && c.val == 3, "write_at: ok=%ld val=%ld", (long)c.ok, (long)c.val);
+  char back[4] = {0};
+  WeirDevOp rd = op_of(WEIR_DEV_READ_AT);
+  rd.fd = ffd;
+  rd.buf = back;
+  rd.len = 3;
+  rd.x = 0;
+  submit(0, 16, &rd);
+  c = wait_key(0, 16);
+  CHECK(c.ok == 1 && c.val == 3 && memcmp(back, "abc", 3) == 0, "read_at: ok=%ld val=%ld", (long)c.ok,
+        (long)c.val);
+
+  /* Offsets pread refuses (decision 560): past INT64_MAX (io_uring would take -1 as the
+   * file position), and an end past INT64_MAX. Each fails EINVAL and leaves the file as it was. */
+  char zed[] = "Z";
+  const int64_t bad_offs[] = {-1, INT64_MIN, INT64_MAX};
+  for (int i = 0; i < 3; i++) {
+    WeirDevOp bw = op_of(WEIR_DEV_WRITE_AT);
+    bw.fd = ffd;
+    bw.buf = zed;
+    bw.len = 1;
+    bw.x = bad_offs[i];
+    submit(0, 30, &bw);
+    c = wait_key(0, 30);
+    CHECK(c.ok == 0 && c.val == EINVAL, "write_at %lld: ok=%ld val=%ld", (long long)bad_offs[i],
+          (long)c.ok, (long)c.val);
+    WeirDevOp br = op_of(WEIR_DEV_READ_AT);
+    br.fd = ffd;
+    br.buf = back;
+    br.len = 1;
+    br.x = bad_offs[i];
+    submit(0, 31, &br);
+    c = wait_key(0, 31);
+    CHECK(c.ok == 0 && c.val == EINVAL, "read_at %lld: ok=%ld val=%ld", (long long)bad_offs[i],
+          (long)c.ok, (long)c.val);
+    int64_t rv = 0;
+    int64_t rok = weir_dev_run(&bw, &rv);
+    CHECK(rok == 0 && rv == EINVAL, "run write_at %lld: ok=%ld val=%ld", (long long)bad_offs[i],
+          (long)rok, (long)rv);
+  }
+  memset(back, 0, sizeof back);
+  CHECK(pread((int)ffd, back, 4, 0) == 3 && memcmp(back, "abc", 3) == 0,
+        "file after refused writes: %.3s", back);
+
+  /* Positional ops on fds that cannot seek fail ESPIPE, as pread and pwrite do: io_uring would move
+   * bytes ignoring the offset. A pipe with its reader open, and a connected socket. */
+  int pp[2];
+  CHECK(pipe2(pp, O_NONBLOCK | O_CLOEXEC) == 0, "pipe: errno %d", errno);
+  const int64_t unseekable[] = {pp[0], pp[1], sfd, cfd};
+  for (int i = 0; i < 4; i++) {
+    WeirDevOp sw = op_of(WEIR_DEV_WRITE_AT);
+    sw.fd = unseekable[i];
+    sw.buf = data;
+    sw.len = 3;
+    sw.x = 0;
+    submit(0, 32, &sw);
+    c = wait_key(0, 32);
+    CHECK(c.ok == 0 && c.val == ESPIPE, "write_at unseekable %d: ok=%ld val=%ld", i, (long)c.ok,
+          (long)c.val);
+    WeirDevOp sr = op_of(WEIR_DEV_READ_AT);
+    sr.fd = unseekable[i];
+    sr.buf = back;
+    sr.len = 3;
+    sr.x = 0;
+    submit(0, 33, &sr);
+    c = wait_key(0, 33);
+    CHECK(c.ok == 0 && c.val == ESPIPE, "read_at unseekable %d: ok=%ld val=%ld", i, (long)c.ok,
+          (long)c.val);
+  }
+  char none_read[4];
+  CHECK(read(pp[0], none_read, sizeof none_read) < 0 && errno == EAGAIN,
+        "the pipe received bytes from a refused write_at");
+  close(pp[0]);
+  close(pp[1]);
+
+  /* A CONNECT address with port 0, a LISTEN or CONNECT address that is no `weir_dev_addr` (the
+   * kernel would truncate it and bind or reach `lo`), and a LISTEN backlog below 1 fail EINVAL; a
+   * LISTEN on port 0 binds a port the kernel picks (systems.md §27.7). */
+  const int64_t bad_addrs[] = {weir_dev_addr(INADDR_LOOPBACK, 0), -1, INT64_C(1) << 48,
+                               lo + (INT64_C(1) << 48)};
+  for (int i = 0; i < 4; i++) {
+    if (i > 0) {
+      WeirDevOp bl = op_of(WEIR_DEV_LISTEN);
+      bl.x = bad_addrs[i];
+      bl.y = 4;
+      submit(0, 34, &bl);
+      c = wait_key(0, 34);
+      CHECK(c.ok == 0 && c.val == EINVAL, "listen address %lld: ok=%ld val=%ld",
+            (long long)bad_addrs[i], (long)c.ok, (long)c.val);
+    }
+    WeirDevOp bc = op_of(WEIR_DEV_CONNECT);
+    bc.x = bad_addrs[i];
+    submit(1, 35, &bc);
+    c = wait_key(1, 35);
+    CHECK(c.ok == 0 && c.val == EINVAL, "connect address %lld: ok=%ld val=%ld",
+          (long long)bad_addrs[i], (long)c.ok, (long)c.val);
+  }
+  const int64_t bad_backlogs[] = {0, -1};
+  for (int i = 0; i < 2; i++) {
+    WeirDevOp bl = op_of(WEIR_DEV_LISTEN);
+    bl.x = lo;
+    bl.y = bad_backlogs[i];
+    submit(0, 36, &bl);
+    c = wait_key(0, 36);
+    CHECK(c.ok == 0 && c.val == EINVAL, "listen backlog %lld: ok=%ld val=%ld",
+          (long long)bad_backlogs[i], (long)c.ok, (long)c.val);
+  }
+
+  /* POLL asks for POLLIN and POLLOUT only: an empty mask (it would wait forever) or one with
+   * EPOLLONESHOT, EPOLLET or EPOLLEXCLUSIVE (they would change the fd's shared registration) fails
+   * EINVAL. A POLL on an fd that is not open fails EBADF on both backends. */
+  const int64_t bad_masks[] = {0, 0x4 | (1 << 30), 0x4 | (INT64_C(1) << 31), 0x4 | (1 << 28), 0x2};
+  for (int i = 0; i < 5; i++) {
+    WeirDevOp bp = op_of(WEIR_DEV_POLL);
+    bp.fd = cfd;
+    bp.x = bad_masks[i];
+    submit(0, 37, &bp);
+    c = wait_key(0, 37);
+    CHECK(c.ok == 0 && c.val == EINVAL, "poll mask %#llx: ok=%ld val=%ld",
+          (long long)bad_masks[i], (long)c.ok, (long)c.val);
+  }
+  WeirDevOp po = op_of(WEIR_DEV_POLL);
+  po.fd = cfd;
+  po.x = 0x4 /* POLLOUT */;
+  submit(0, 38, &po);
+  c = wait_key(0, 38);
+  CHECK(c.ok == 1 && (c.val & 0x4), "poll POLLOUT: ok=%ld val=%ld", (long)c.ok, (long)c.val);
+  int closed = dup((int)cfd);
+  close(closed);
+  WeirDevOp pb = op_of(WEIR_DEV_POLL);
+  pb.fd = closed;
+  pb.x = 0x1;
+  submit(0, 39, &pb);
+  c = wait_key(0, 39);
+  CHECK(c.ok == 0 && c.val == EBADF, "poll closed fd: ok=%ld val=%ld", (long)c.ok, (long)c.val);
+  fs_checks(dfd, ffd, cfd);
+  list_kind_checks(dfd);
+  WeirDevOp cl = op_of(WEIR_DEV_CLOSE);
+  cl.fd = ffd;
+  cl.y = 1;
+  submit(0, 17, &cl);
+  c = wait_key(0, 17);
+  CHECK(c.ok == 1 && c.val == 0, "close a written file: ok=%ld val=%ld", (long)c.ok, (long)c.val);
+  CHECK(unlinkat(dfd, "f", 0) == 0, "unlink f: errno %d", errno);
+  close(dfd);
+  CHECK(rmdir(dir) == 0, "rmdir the scratch directory: errno %d", errno);
+
+  /* Blocking form, no worker: CONNECT, then ACCEPT on the pending connection. */
+  int64_t v = 0;
+  WeirDevOp rc = op_of(WEIR_DEV_CONNECT);
+  rc.x = lo;
+  int64_t rok = weir_dev_run(&rc, &v);
+  CHECK(rok == 1 && v > 0, "run connect: ok=%ld val=%ld", (long)rok, (long)v);
+  WeirDevOp ra = op_of(WEIR_DEV_ACCEPT);
+  ra.fd = lfd;
+  rok = weir_dev_run(&ra, &v);
+  CHECK(rok == 1 && v > 0, "run accept: ok=%ld val=%ld", (long)rok, (long)v);
+  WeirDevOp rt = op_of(WEIR_DEV_TIMEOUT);
+  rt.x = 1000000;
+  rok = weir_dev_run(&rt, &v);
+  CHECK(rok == 1 && v == 0, "run timeout");
+
+  /* Addresses. A CONNECT to 127.0.0.2, an address of the host that no listener has, is refused,
+   * on a worker and as a blocking call. Once the loopback listener is closed a LISTEN on 0.0.0.0
+   * takes the port: a LISTEN on 127.0.0.1 beside it is EADDRINUSE, and a CONNECT to 127.0.0.1
+   * reaches it. */
+  WeirDevOp far = op_of(WEIR_DEV_CONNECT);
+  far.x = weir_dev_addr(INADDR_LOOPBACK + 1, (uint16_t)port);
+  submit(1, 90, &far);
+  c = wait_key(1, 90);
+  CHECK(c.ok == 0 && c.val == ECONNREFUSED, "connect 127.0.0.2: ok=%ld val=%ld", (long)c.ok,
+        (long)c.val);
+  rok = weir_dev_run(&far, &v);
+  CHECK(rok == 0 && v == ECONNREFUSED, "run connect 127.0.0.2: ok=%ld val=%ld", (long)rok,
+        (long)v);
+  WeirDevOp lc = op_of(WEIR_DEV_CLOSE);
+  lc.fd = lfd;
+  submit(0, 91, &lc);
+  c = wait_key(0, 91);
+  CHECK(c.ok == 1, "close the loopback listener: errno %ld", (long)c.val);
+  WeirDevOp la = op_of(WEIR_DEV_LISTEN);
+  la.x = weir_dev_addr(INADDR_ANY, (uint16_t)port);
+  la.y = 8;
+  submit(0, 92, &la);
+  c = wait_key(0, 92);
+  CHECK(c.ok == 1, "listen on 0.0.0.0: errno %ld", (long)c.val);
+  int64_t afd = c.val;
+  submit(0, 93, &l);
+  c = wait_key(0, 93);
+  CHECK(c.ok == 0 && c.val == EADDRINUSE, "listen on 127.0.0.1 beside 0.0.0.0: ok=%ld val=%ld",
+        (long)c.ok, (long)c.val);
+  WeirDevOp aa = op_of(WEIR_DEV_ACCEPT);
+  aa.fd = afd;
+  submit(0, 94, &aa);
+  submit(1, 95, &con);
+  c = wait_key(1, 95);
+  CHECK(c.ok == 1, "connect 127.0.0.1 to a 0.0.0.0 listener: errno %ld", (long)c.val);
+  if (c.ok == 1) close((int)c.val);
+  c = wait_key(0, 94);
+  CHECK(c.ok == 1, "accept on a 0.0.0.0 listener: errno %ld", (long)c.val);
+  if (c.ok == 1) close((int)c.val);
+  close((int)afd);
+
+  /* Wake: a reap with nothing pending returns 0 once woken. */
+  int w0 = 0;
+  pthread_t th;
+  pthread_create(&th, NULL, wake_later, &w0);
+  WeirDevCqe none[4];
+  weir_dev_sleep(0, 1);
+  int n = weir_dev_reap(0, none, 4, 1);
+  weir_dev_sleep(0, 0);
+  pthread_join(th, NULL);
+  CHECK(n == 0, "wake: reap returned %d", n);
+
+  /* A reserved key is refused with EINVAL. */
+  WeirDevOp rsv = op_of(WEIR_DEV_TIMEOUT);
+  rsv.x = 0;
+  uint64_t rkey = (UINT64_C(1) << 63) | 5;
+  submit(0, rkey, &rsv);
+  c = wait_key(0, rkey);
+  CHECK(c.ok == 0 && c.val == EINVAL, "reserved key: ok=%ld val=%ld", (long)c.ok, (long)c.val);
+
+  /* Closing an fd fails the ops waiting on it with ECANCELED. io_uring keeps a pending op's file
+   * open, so there the op is cancelled first. */
+  int sp[2];
+  CHECK(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sp) == 0,
+        "socketpair: errno %d", errno);
+  WeirDevOp pr = op_of(WEIR_DEV_RECV);
+  pr.fd = sp[0];
+  pr.buf = got;
+  pr.len = 8;
+  submit(0, 20, &pr);
+  if (strcmp(weir_dev_backend(), "epoll") != 0) weir_dev_cancel(0, 20);
+  WeirDevOp pc = op_of(WEIR_DEV_CLOSE);
+  pc.fd = sp[0];
+  submit(0, 21, &pc);
+  c = wait_key(0, 20);
+  CHECK(c.ok == 0 && c.val == ECANCELED, "close drops recv: ok=%ld val=%ld", (long)c.ok,
+        (long)c.val);
+  c = wait_key(0, 21);
+  CHECK(c.ok == 1, "close socket: errno %ld", (long)c.val);
+  close(sp[1]);
+
+  /* More completions than the ring holds, none reaped in between: the kernel keeps the overflow
+   * until an enter with GETEVENTS flushes it. Every completion must still arrive. */
+  char opath[64];
+  snprintf(opath, sizeof opath, "/tmp/weir_rt_dev_ovf_%d", (int)getpid());
+  int ofd = open(opath, O_RDWR | O_CREAT | O_TRUNC, 0600);
+  CHECK(ofd >= 0, "overflow file: errno %d", errno);
+  enum { OVF = 3000 };
+  for (int i = 0; i < OVF; i++) {
+    WeirDevOp ow = op_of(WEIR_DEV_WRITE_AT);
+    ow.fd = ofd;
+    ow.buf = data;
+    ow.len = 1;
+    ow.x = i;
+    submit(0, 1000 + (uint64_t)i, &ow);
+  }
+  int seen = 0, bad = 0;
+  WeirDevCqe batch[256];
+  for (long spins = 0; seen < OVF && spins < 1000000L; spins++) {
+    int n = weir_dev_reap(0, batch, 256, 0);
+    for (int i = 0; i < n; i++) {
+      if (batch[i].key < 1000 || batch[i].key >= 1000 + OVF) continue;
+      seen++;
+      if (batch[i].ok != 1 || batch[i].val != 1) bad++;
+    }
+  }
+  CHECK(seen == OVF && bad == 0, "overflow: seen %d of %d, %d bad", seen, OVF, bad);
+  close(ofd);
+  unlink(opath);
+
+  if (failures) printf("FAILED %d\n", failures);
+  else printf("ok\n");
+  return failures ? 1 : 0;
+}

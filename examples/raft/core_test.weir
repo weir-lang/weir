@@ -1,0 +1,495 @@
+// Scripted three-node clusters of the core alone: a deterministic loop steps each node, keeps
+// what each outbox asked to persist as the shell would, and delivers the messages in the order
+// they were sent, dropping those to or from a node cut off or down.
+use std::buf::{Buf};
+use std::test::{assert, assert_eq};
+use types::{NodeId, Term, Index, Input, Outbox, Boot, Entry, Msg, Body, Command, ClientOp, Query};
+use types::{Reply, Fault, Answer, Applied, HardState, Snapshot, Session, clone_entry, copy_bytes};
+use types::{AppendReq, SnapReq, VoteReq};
+use raft::{Node, Config, Role};
+use kv::{Kv};
+use bugs::{Bug};
+
+const N: usize = 3;
+
+// A node's disk as the shell keeps it: the vote state, the snapshot, and the entries after
+// `base`, its last index.
+struct Disk {
+    hard: HardState,
+    snap: Option<Snapshot>,
+    base: Index,
+    log: Buf<Entry>,
+}
+
+struct Member {
+    node: Node,
+    disk: Disk,
+    applied: Buf<Applied>,
+}
+
+struct Cluster {
+    members: Buf<Member>,
+    up: [Bool; N],
+    cut: [Bool; N],
+    wire: Buf<Msg>,
+    answers: Buf<Answer>,
+    snapshots_sent: u64,
+}
+
+fn config(id: usize, snapshot_every: u64, bug: Bug) -> Config {
+    Config {
+        id: NodeId { v: id.wrap::<u8>() },
+        size: 3,
+        election: 10,
+        heartbeat: 3,
+        snapshot_every: snapshot_every,
+        seed: 7,
+        bug: bug,
+    }
+}
+
+fn cluster(snapshot_every: u64, bug: Bug) -> Cluster with Alloc {
+    let members: Buf<Member> = Buf::new();
+    for i in 0..N {
+        let hard = HardState { term: Term::zero(), vote: None };
+        let boot = Boot { hard: hard, snapshot: None, entries: Buf::new() };
+        let disk = Disk { hard: hard, snap: None, base: Index::zero(), log: Buf::new() };
+        let node = Node::boot(config(i, snapshot_every, bug), boot);
+        members.push(Member { node: node, disk: disk, applied: Buf::new() });
+    }
+    Cluster {
+        members: members,
+        up: [true; N],
+        cut: [false; N],
+        wire: Buf::new(),
+        answers: Buf::new(),
+        snapshots_sent: 0,
+    }
+}
+
+// What `out` asks to make durable, as the shell's WAL does it: the hard state, the snapshot (and
+// the entries it covers dropped), then the entries from `log_from` to the last, superseding any.
+fn persist(n: &Node, d: &mut Disk, out: &Outbox) with Alloc, Panic {
+    if let Some(h) = out.hard { d.hard = h }
+    if let Some(s) = &out.snapshot {
+        let covered = (s.last_index.v -| d.base.v).wrap::<usize>();
+        let keep = d.log.len -| covered;
+        d.log.reverse();
+        d.log.truncate(keep);
+        d.log.reverse();
+        d.base = s.last_index;
+        replace(&mut d.snap, Some(clone_snapshot(s)));
+    }
+    if let Some(from) = out.log_from {
+        let start = if from > d.base { from } else { d.base.next() };
+        d.log.truncate((start.v - d.base.v - 1).wrap::<usize>());
+        let i = start;
+        while i <= n.last_index() {
+            d.log.push(clone_entry(n.entry(i).expect("the log holds what it asks to persist")));
+            i = i.next();
+        }
+    }
+}
+
+fn clone_snapshot(s: &Snapshot) -> Snapshot with Alloc {
+    Snapshot {
+        last_index: s.last_index,
+        last_term: s.last_term,
+        data: copy_bytes(s.data.as_bytes()),
+    }
+}
+
+// What node `i` finds on its disk at a restart.
+fn recover(d: &Disk) -> Boot with Alloc {
+    let snap = d.snap.as_ref().map(|s| clone_snapshot(s));
+    let entries: Buf<Entry> = Buf::with_capacity(d.log.len);
+    for e in &d.log {
+        entries.push(clone_entry(e));
+    }
+    Boot { hard: d.hard, snapshot: snap, entries: entries }
+}
+
+// One step of node `i`: its outbox persisted, its messages put on the wire, its answers kept.
+fn step(c: &mut Cluster, i: usize, input: Input) with Alloc, Panic {
+    let out = Outbox::new();
+    let m = c.members.get_mut_checked(i);
+    m.node.step(input, &mut out);
+    persist(&m.node, &mut m.disk, &out);
+    for a in &out.applied {
+        m.applied.push(*a);
+    }
+    let msgs = replace(&mut out.msgs, Buf::new());
+    msgs.reverse();
+    while let Some(msg) = msgs.pop() {
+        c.wire.push(msg);
+    }
+    let replies = replace(&mut out.replies, Buf::new());
+    replies.reverse();
+    while let Some(a) = replies.pop() {
+        c.answers.push(a);
+    }
+}
+
+// Delivers what is on the wire, and what that provokes, until it is quiet.
+fn deliver(c: &mut Cluster) with Alloc, Panic {
+    let rounds = 0;
+    while c.wire.len > 0 && rounds < 100 {
+        let batch = replace(&mut c.wire, Buf::new());
+        batch.reverse();
+        while let Some(m) = batch.pop() {
+            let from = m.from.slot();
+            let to = m.to.slot();
+            if c.up[to] && !c.cut[to] && !c.cut[from] {
+                if let InstallSnapshot(_) = &m.body { c.snapshots_sent = c.snapshots_sent +% 1 }
+                step(c, to, Input::Recv(m));
+            }
+        }
+        rounds += 1;
+    }
+}
+
+fn ticks(c: &mut Cluster, n: Int) with Alloc, Panic {
+    for _t in 0..n {
+        for i in 0..N {
+            if c.up[i] {
+                step(c, i, Input::Tick);
+            }
+        }
+        deliver(c);
+    }
+}
+
+fn node(c: &Cluster, i: usize) -> &Node with Panic {
+    &c.members.get_ref_checked(i).node
+}
+
+// The one leader among the nodes up and not cut off, after checking there is one.
+fn leader(c: &Cluster) -> usize with Panic, Alloc {
+    let found = N;
+    let count = 0;
+    for i in 0..N {
+        if c.up[i] && !c.cut[i] && node(c, i).role() == Role::Leader {
+            found = i;
+            count += 1;
+        }
+    }
+    assert_eq(count, 1);
+    found
+}
+
+fn take(c: &mut Cluster, tag: u64) -> Option<Reply> {
+    let tagged = |a: &Answer| a.tag == tag;
+    let Some(k) = c.answers.position(tagged) else { return None };
+    let Answer { reply, .. } = c.answers.remove(k);
+    Some(reply)
+}
+
+fn bytes(b: &[u8]) -> Buf<u8> with Alloc {
+    copy_bytes(b)
+}
+
+fn set(client: u64, seq: u64, k: &[u8], v: &[u8]) -> ClientOp with Alloc {
+    ClientOp::Write(Session { client: client, seq: seq }, Command::Set(bytes(k), bytes(v)))
+}
+
+fn incr(client: u64, seq: u64, k: &[u8]) -> ClientOp with Alloc {
+    ClientOp::Write(Session { client: client, seq: seq }, Command::Incr(bytes(k)))
+}
+
+fn get(k: &[u8]) -> ClientOp with Alloc {
+    ClientOp::Read(Query::Get(bytes(k)))
+}
+
+fn is_done(r: Option<Reply>) -> Bool with Alloc {
+    match r {
+        Some(Reply::Done) => true,
+        _ => false,
+    }
+}
+
+fn integer(r: Option<Reply>) -> Int with Alloc {
+    match r {
+        Some(Reply::Integer(n)) => n,
+        _ => -1,
+    }
+}
+
+fn is_lost(r: Option<Reply>) -> Bool with Alloc {
+    match r {
+        Some(Reply::Failed(Fault::Lost)) => true,
+        _ => false,
+    }
+}
+
+// The value `k` has on node `i`'s state machine, as text compared to `want`.
+fn holds(c: &Cluster, i: usize, k: &[u8], want: &[u8]) -> Bool with Alloc, Panic {
+    let q = Query::Get(bytes(k));
+    match node(c, i).kv().read(&q) {
+        Reply::Bulk(Some(v)) => v.as_bytes() == want,
+        _ => false,
+    }
+}
+
+// State Machine Safety over what the nodes applied: one entry per index, everywhere.
+fn agree(c: &Cluster) with Panic {
+    for i in 0..N {
+        for j in 0..N {
+            for a in &c.members.get_ref_checked(i).applied {
+                for b in &c.members.get_ref_checked(j).applied {
+                    if a.index == b.index {
+                        assert(a.digest == b.digest && a.term == b.term, "the same entry applied");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn elects_and_replicates() with Panic, Alloc {
+    let c = cluster(0, Bug::Clean);
+    ticks(&mut c, 30);
+    let l = leader(&c);
+    let term = node(&c, l).term();
+    for i in 0..N {
+        assert(node(&c, i).term() == term, "one term");
+        assert(node(&c, i).leader() == Some(NodeId { v: l.wrap::<u8>() }), "one leader known");
+    }
+    // A follower refuses, naming the leader.
+    let f = (l + 1) % N;
+    step(&mut c, f, Input::Client(1, set(1, 1, b"k", b"v")));
+    let Some(Reply::Failed(Fault::NotLeader(Some(who)))) = take(&mut c, 1) else {
+        Panic.panic("a follower answers NotLeader")
+    };
+    assert_eq(who.slot(), l);
+    step(&mut c, l, Input::Client(2, set(1, 1, b"k", b"v")));
+    step(&mut c, l, Input::Client(3, incr(1, 2, b"n")));
+    step(&mut c, l, Input::Client(4, incr(1, 3, b"n")));
+    // A retry of the write that applied last answers its reply again and applies nothing.
+    step(&mut c, l, Input::Client(5, incr(1, 3, b"n")));
+    deliver(&mut c);
+    assert(is_done(take(&mut c, 2)), "the write is answered once committed");
+    assert_eq(integer(take(&mut c, 3)), 1);
+    assert_eq(integer(take(&mut c, 4)), 2);
+    assert_eq(integer(take(&mut c, 5)), 2);
+    ticks(&mut c, 4);
+    // The leader's no-op and four writes.
+    let last = node(&c, l).last_index();
+    assert_eq(last.v, 5);
+    for i in 0..N {
+        assert(node(&c, i).applied_index() == last, "applied everywhere");
+        assert(holds(&c, i, b"k", b"v") && holds(&c, i, b"n", b"2"), "the same state");
+        assert_eq(c.members.get_ref_checked(i).applied.len, 5);
+        for x in 1u64..=5u64 {
+            let at = Index { v: x };
+            assert(node(&c, i).digest_at(at) == node(&c, l).digest_at(at), "the same log");
+        }
+    }
+    agree(&c);
+}
+
+#[test]
+fn reads_after_a_round() with Panic, Alloc {
+    let c = cluster(0, Bug::Clean);
+    ticks(&mut c, 30);
+    let l = leader(&c);
+    step(&mut c, l, Input::Client(1, set(1, 1, b"k", b"v")));
+    deliver(&mut c);
+    assert(is_done(take(&mut c, 1)), "written");
+    step(&mut c, l, Input::Client(2, get(b"k")));
+    // Not before a majority acknowledged a heartbeat round sent after the read arrived.
+    assert(take(&mut c, 2).is_none(), "no answer before the round");
+    assert(c.wire.len > 0, "the round is on the wire");
+    deliver(&mut c);
+    let Some(Reply::Bulk(Some(v))) = take(&mut c, 2) else { Panic.panic("the read is answered") };
+    assert(v.as_bytes() == b"v", "the value read");
+    // Cut off from both followers, the leader answers no read.
+    c.cut[l] = true;
+    step(&mut c, l, Input::Client(3, get(b"k")));
+    ticks(&mut c, 3);
+    assert(take(&mut c, 3).is_none(), "no majority, no read");
+    // The `StaleRead` bug answers at once from its own state.
+    let s = cluster(0, Bug::StaleRead);
+    ticks(&mut s, 30);
+    let sl = leader(&s);
+    step(&mut s, sl, Input::Client(4, get(b"k")));
+    assert(take(&mut s, 4).is_some(), "the bug answers without a round");
+}
+
+#[test]
+fn deposed_leader_steps_down() with Panic, Alloc {
+    let c = cluster(0, Bug::Clean);
+    ticks(&mut c, 30);
+    let old = leader(&c);
+    let old_term = node(&c, old).term();
+    step(&mut c, old, Input::Client(1, set(1, 1, b"k", b"v")));
+    deliver(&mut c);
+    assert(is_done(take(&mut c, 1)), "written");
+    c.cut[old] = true;
+    ticks(&mut c, 40);
+    let now = leader(&c);
+    assert(now != old && node(&c, now).term() > old_term, "a new leader in a new term");
+    // The old one still thinks it leads: what it takes now waits.
+    assert(node(&c, old).role() == Role::Leader, "no contact, no news");
+    step(&mut c, old, Input::Client(2, set(1, 2, b"k", b"lost")));
+    step(&mut c, old, Input::Client(3, get(b"k")));
+    assert(take(&mut c, 2).is_none() && take(&mut c, 3).is_none(), "pending");
+    step(&mut c, now, Input::Client(4, set(2, 1, b"k", b"w")));
+    deliver(&mut c);
+    assert(is_done(take(&mut c, 4)), "the new leader commits with the other follower");
+    c.cut[old] = false;
+    ticks(&mut c, 10);
+    assert(node(&c, old).role() == Role::Follower, "stepped down");
+    assert(node(&c, old).term() == node(&c, now).term(), "in the new term");
+    assert(is_lost(take(&mut c, 2)) && is_lost(take(&mut c, 3)), "its pending requests lost");
+    // Its uncommitted entry was truncated: every node holds the new leader's write.
+    for i in 0..N {
+        assert(holds(&c, i, b"k", b"w"), "the new leader's write");
+        assert(node(&c, i).last_index() == node(&c, now).last_index(), "one log");
+    }
+    agree(&c);
+}
+
+#[test]
+fn restarted_follower_catches_up() with Panic, Alloc {
+    let c = cluster(4, Bug::Clean);
+    ticks(&mut c, 30);
+    let l = leader(&c);
+    let f = (l + 1) % N;
+    let tag = 0u64;
+    for _k in 0..3 {
+        tag += 1;
+        step(&mut c, l, Input::Client(tag, incr(1, tag, b"n")));
+    }
+    deliver(&mut c);
+    ticks(&mut c, 4);
+    assert(node(&c, f).applied_index() == node(&c, l).applied_index(), "in step before the crash");
+    // A crash: the follower is down while the others go on, past two snapshots.
+    c.up[f] = false;
+    for _k in 0..10 {
+        tag += 1;
+        step(&mut c, l, Input::Client(tag, incr(1, tag, b"n")));
+        deliver(&mut c);
+    }
+    ticks(&mut c, 4);
+    assert(node(&c, l).snapshot_index().v >= 8, "the leader compacted its log");
+    assert(node(&c, f).last_index() < node(&c, l).snapshot_index(), "the follower is behind it");
+    // It boots from its disk alone.
+    let boot = recover(&c.members.get_ref_checked(f).disk);
+    let reborn = Node::boot(config(f, 4, Bug::Clean), boot);
+    assert(reborn.term() == node(&c, f).term(), "its term");
+    assert(reborn.last_index() == node(&c, f).last_index(), "its log");
+    assert(reborn.commit_index() == reborn.snapshot_index(), "commit from its snapshot");
+    replace(&mut c.members.get_mut_checked(f).node, reborn);
+    c.up[f] = true;
+    ticks(&mut c, 10);
+    assert(c.snapshots_sent > 0, "caught up through InstallSnapshot");
+    assert(node(&c, f).applied_index() == node(&c, l).applied_index(), "caught up");
+    for i in 0..N {
+        assert(holds(&c, i, b"n", b"13"), "every increment, once");
+    }
+    agree(&c);
+    // And once more from what the install left on its disk.
+    let m = c.members.get_ref_checked(f);
+    let again = Node::boot(config(f, 4, Bug::Clean), recover(&m.disk));
+    assert(
+        again.snapshot_index() >= node(&c, l).snapshot_index(),
+        "the installed snapshot is durable",
+    );
+    assert(again.last_index() == node(&c, l).last_index(), "and the entries after it");
+}
+
+// A node of a three-node cluster that the test feeds messages by hand.
+fn lone(bug: Bug) -> Node with Alloc {
+    let hard = HardState { term: Term::zero(), vote: None };
+    Node::boot(config(0, 0, bug), Boot { hard: hard, snapshot: None, entries: Buf::new() })
+}
+
+fn from(peer: u8, term: u64, body: Body) -> Input {
+    Input::Recv(Msg {
+        from: NodeId { v: peer },
+        to: NodeId { v: 0 },
+        term: Term { v: term },
+        body: body,
+    })
+}
+
+// `AppendEntries` of `n` no-ops of `term` after `prev` of `prev_term`, from node 1 in `term`.
+fn append(term: u64, prev: u64, prev_term: u64, n: Int) -> Input with Alloc {
+    let es: Buf<Entry> = Buf::new();
+    for _i in 0..n {
+        let s = Session { client: 0, seq: 0 };
+        es.push(Entry { term: Term { v: term }, session: s, cmd: Command::Noop });
+    }
+    let req = AppendReq {
+        prev_index: Index { v: prev },
+        prev_term: Term { v: prev_term },
+        entries: es,
+        commit: Index::zero(),
+        probe: 1,
+    };
+    from(1, term, Body::AppendEntries(req))
+}
+
+// A conflicting entry 2 of term 2 reaches a node holding 1..=3 of term 1.
+fn conflict(bug: Bug) -> (Node, Option<Index>) with Alloc {
+    let n = lone(bug);
+    let out = Outbox::new();
+    n.step(append(1, 0, 0, 3), &mut out);
+    out.clear();
+    n.step(append(2, 1, 1, 1), &mut out);
+    (n, out.log_from)
+}
+
+// A snapshot at 2 of term 2 reaches a node holding 1..=3 of term 1.
+fn install(bug: Bug) -> (Node, Option<Index>) with Alloc {
+    let n = lone(bug);
+    let out = Outbox::new();
+    n.step(append(1, 0, 0, 3), &mut out);
+    out.clear();
+    let data: Buf<u8> = Buf::new();
+    Kv::new().encode(&mut data);
+    let snap = Snapshot { last_index: Index { v: 2 }, last_term: Term { v: 2 }, data: data };
+    n.step(from(1, 2, Body::InstallSnapshot(SnapReq { snap: snap, probe: 1 })), &mut out);
+    (n, out.log_from)
+}
+
+// The vote a node granting one asks to persist.
+fn durable_vote(bug: Bug) -> Option<NodeId> with Alloc, Panic {
+    let n = lone(bug);
+    let out = Outbox::new();
+    let req = VoteReq { last_index: Index::zero(), last_term: Term::zero() };
+    n.step(from(1, 1, Body::RequestVote(req)), &mut out);
+    let Voted(v) = &out.msgs.get_ref_checked(0).body else { Panic.panic("a vote answered") };
+    assert(v.granted, "granted");
+    out.hard?.vote
+}
+
+#[test]
+fn seeded_bugs() with Panic, Alloc {
+    let (clean, at) = conflict(Bug::Clean);
+    assert(clean.last_index().v == 2 && at == Some(Index { v: 2 }), "truncated at the conflict");
+    let (kept, _at) = conflict(Bug::KeepConflict);
+    assert(
+        kept.last_index().v == 3 && kept.term_at(Index { v: 3 }) == Some(Term { v: 1 }),
+        "stale suffix",
+    );
+    let (clean, at) = install(Bug::Clean);
+    assert(clean.last_index().v == 2 && at == Some(Index { v: 3 }), "the log discarded");
+    assert(clean.snapshot_index().v == 2 && clean.applied_index().v == 2, "installed");
+    let (kept, at) = install(Bug::SnapshotKeepsLog);
+    assert(kept.last_index().v == 5 && at.is_none(), "the log kept past the snapshot");
+    assert(durable_vote(Bug::Clean) == Some(NodeId { v: 1 }), "the vote persisted");
+    assert(durable_vote(Bug::VoteNotDurable).is_none(), "the vote not persisted");
+    // `Figure8`: no no-op from a new leader; `NoDedup`: a retried write applies twice.
+    let c = cluster(0, Bug::Figure8);
+    ticks(&mut c, 30);
+    assert_eq(node(&c, leader(&c)).last_index().v, 0);
+    let d = cluster(0, Bug::NoDedup);
+    ticks(&mut d, 30);
+    let l = leader(&d);
+    step(&mut d, l, Input::Client(1, incr(1, 1, b"n")));
+    step(&mut d, l, Input::Client(2, incr(1, 1, b"n")));
+    deliver(&mut d);
+    assert_eq(integer(take(&mut d, 2)), 2);
+}

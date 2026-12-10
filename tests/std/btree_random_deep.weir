@@ -1,0 +1,180 @@
+// `BTreeMap<u64, u64>` against a reference on a deeper tree, as tests/std/btree_random.weir does
+// on a two-level one: keys drawn among 512 by a fixed-seed LCG, turns of four in five inserts
+// then four in five removals, every answer compared with two buffers kept sorted by key, `check`
+// after every operation and the whole contents compared every 50 operations. With the argument
+// `full` (tests/native.rs `btree_long_native`): 2500 operations by turns of 400, which grow the
+// map past 200 entries and three levels and shrink it back, so steals, merges and collapses run
+// at the internal level too, and every rebalancing count must be nonzero. With none, as the
+// suite runs it: 100 operations by turns of 60 on two levels, whose footer is below.
+use std::btree::{BTreeMap, BTreeStats};
+use std::buf::{Buf};
+use std::env::{arg};
+use std::string::{println};
+use std::test::{assert, assert_eq, assert_ok};
+
+// The high bits of a fixed-seed LCG's next state (Knuth's MMIX constants), below `n`.
+fn draw(s: &mut u64, n: u64) -> u64 with Panic {
+    *s = *s *% 6364136223846793005 +% 1442695040888963407;
+    (*s >> 33) % n
+}
+
+// The reference: the entries as two buffers sorted by key.
+struct Model {
+    keys: Buf<u64>,
+    vals: Buf<u64>,
+}
+
+fn same(m: &BTreeMap<u64, u64>, r: &Model) with Panic, Free {
+    assert_eq(m.len(), r.keys.len());
+    let i = 0usize;
+    for (k, v) in m.iter() {
+        assert(i < r.keys.len() && *k == r.keys[i] && *v == r.vals[i], "an entry differs");
+        i += 1;
+    };
+    assert_eq(i, r.keys.len());
+}
+
+fn insert(m: &mut BTreeMap<u64, u64>, r: &mut Model, k: u64, v: u64) with Alloc, Panic {
+    let want = match r.keys.binary_search(&k) {
+        Ok(i) => Some(r.vals.replace_at_checked(i, v)),
+        Err(i) => {
+            r.keys.insert_checked(i, k);
+            r.vals.insert_checked(i, v);
+            None
+        },
+    };
+    assert_eq(m.insert(k, v), want);
+}
+
+fn remove(m: &mut BTreeMap<u64, u64>, r: &mut Model, k: u64) with Panic, Free {
+    let want = match r.keys.binary_search(&k) {
+        Ok(i) => {
+            r.keys.remove_checked(i);
+            Some(r.vals.remove_checked(i))
+        },
+        Err(_i) => None,
+    };
+    assert_eq(m.remove(&k), want);
+}
+
+fn lookup(m: &BTreeMap<u64, u64>, r: &Model, k: u64) with Panic, Free {
+    let want = match r.keys.binary_search(&k) {
+        Ok(i) => Some(r.vals[i]),
+        Err(_i) => None,
+    };
+    assert_eq(m.get(&k).copied(), want);
+    assert_eq(m.contains_key(&k), want.is_some());
+}
+
+// `pop_first` (or `pop_last`) against the reference's first (or last) entry.
+fn pop(m: &mut BTreeMap<u64, u64>, r: &mut Model, last: Bool) with Panic, Free {
+    let n = r.keys.len();
+    let want = if n == 0 {
+        None
+    } else {
+        let i = if last { n - 1 } else { 0 };
+        Some((r.keys.remove_checked(i), r.vals.remove_checked(i)))
+    };
+    let got = if last { m.pop_last() } else { m.pop_first() };
+    assert_eq(got, want);
+}
+
+fn ends(m: &BTreeMap<u64, u64>, r: &Model) with Panic {
+    let n = r.keys.len();
+    match m.first_key_value() {
+        Some((k, v)) => assert(n != 0 && *k == r.keys[0] && *v == r.vals[0], "first differs"),
+        None => assert(n == 0, "no first entry"),
+    };
+    match m.last_key_value() {
+        Some((k, v)) => assert(
+            n != 0 && *k == r.keys[n - 1] && *v == r.vals[n - 1],
+            "last differs",
+        ),
+        None => assert(n == 0, "no last entry"),
+    };
+}
+
+// `ops` operations on keys drawn among `keys`, growing and shrinking by turns of `turn`.
+fn run(seed: u64, ops: u64, keys: u64, turn: u64) -> BTreeStats with Alloc, Panic, Stdout {
+    let m: BTreeMap<u64, u64> = BTreeMap::new();
+    let r = Model { keys: Buf::new(), vals: Buf::new() };
+    let s = seed;
+    let most: usize = 0;
+    let tall: usize = 0;
+    for step in 0..ops {
+        let grow = step / turn % 2 == 0;
+        let k = draw(&mut s, keys);
+        let d = draw(&mut s, 20);
+        if d < 16 {
+            if grow == (d < 13) {
+                insert(&mut m, &mut r, k, step)
+            } else {
+                remove(&mut m, &mut r, k)
+            }
+        } else if d < 18 {
+            lookup(&m, &r, k)
+        } else {
+            pop(&mut m, &mut r, d == 19)
+        };
+        let st = assert_ok(m.check());
+        assert_eq(m.len(), r.keys.len());
+        if most < m.len() { most = m.len() };
+        if tall < st.height { tall = st.height };
+        if step % 50 == 0 {
+            same(&m, &r);
+            ends(&m, &r);
+        };
+    };
+    same(&m, &r);
+    let st = assert_ok(m.check());
+    println(&f"{m.len()} entries left, at most {most}, at most {tall} levels");
+    println(&f"splits {st.splits}, internal removals {st.inner_removals}");
+    println(&f"steals {st.steals_left} left, {st.steals_right} right");
+    println(
+        &f"merges {st.merges_left} left, {st.merges_right} right, root collapses {st.collapses}",
+    );
+    println(&f"nodes {st.nodes}, free {st.free}");
+    st
+}
+
+// Whether the first argument is `full`: the brief's sizes, which tests/native.rs runs natively
+// (`btree_long_native`) and `weir run <file> -- full` interprets; with none, a size within the
+// suite's million steps.
+fn full() -> Bool with Env, Alloc {
+    match arg(0) {
+        Some(b) => b.as_bytes() == b"full",
+        None => false,
+    }
+}
+
+// Asserts nonzero each rebalancing count `want` names, in the order printed: splits, internal
+// removals, steals left and right, merges left and right, root collapses.
+fn reached(st: BTreeStats, want: [Bool; 7]) with Panic {
+    let counts: [u64; 7] = [
+        st.splits,
+        st.inner_removals,
+        st.steals_left,
+        st.steals_right,
+        st.merges_left,
+        st.merges_right,
+        st.collapses,
+    ];
+    for i in 0..7 { if want[i] { assert(counts[i] != 0, "a rebalancing case never ran") } };
+}
+
+fn main() with Alloc, Panic, Stdout, Env {
+    if full() {
+        reached(run(7, 2500, 512, 400), [true; 7])
+    } else {
+        // 100 operations on two levels reach these cases only; `full` reaches all seven.
+        reached(run(7, 100, 512, 60), [true, false, true, false, false, true, true])
+    }
+}
+
+//> 36 entries left, at most 36, at most 2 levels
+//> splits 3, internal removals 0
+//> steals 1 left, 0 right
+//> merges 0 left, 1 right, root collapses 1
+//> nodes 4, free 0
+//> outcome: value ()
+//> trace:

@@ -1,0 +1,71 @@
+// A node's crash ends every task the node started, as a process's death ends its threads
+// (systems.md §21.12, decision 4513). The server node hands its connection to a task of its own,
+// which waits for the client's request; the node then crashes where its crash point says. The
+// task dies with it: its socket closes, so the client, which sends its request after the crash,
+// reads end of stream (-1) rather than an answer from a dead process (2). Under `Search(1)`
+// `weir explore` meets both: the crash is the one rare arm.
+use std::net::{Addr, Net, Socket, listen, accept, connect, recv, send, close};
+use std::rand::{Draw};
+use std::sim::{net_world, node, crash_point, Crash, Network, Draws};
+
+const PORT: u16 = 7400;
+
+// Answers one request on `c`: its byte plus one.
+fn answer(c: Fd) with Net {
+    let s = Socket { fd: c };
+    let b = [0u8; 1];
+    if let Ok(1) = recv(&s.fd, &mut b) {
+        b[0] = b[0] +% 1;
+        let _ = send(&s.fd, &b);
+    }
+}
+
+// The server: hands the first connection to a task of its own, then crashes `p` times in a
+// hundred, five ticks in.
+fn server(p: Int) with Net, Draw, Crash {
+    let Ok(l) = listen(Addr::loopback(PORT), 4) else { return };
+    {
+        if let Ok(c) = accept(&l) {
+            spawn(move(c on_abort {
+                close(c);
+            }) || -> Unit { answer(c) })
+        };
+        sleep(5);
+        crash_point(p);
+        sleep(100)
+    } on_abort {
+        close(l);
+    };
+    close(l);
+}
+
+// Connects once the server listens, sends 1 twenty ticks later, and answers what came back: -1
+// at end of stream.
+fn client() -> Int with Net {
+    sleep(1);
+    let Ok(fd) = connect(Addr::loopback(PORT)) else { return -1 };
+    let s = Socket { fd: fd };
+    sleep(20);
+    let b = [1u8; 1];
+    match send(&s.fd, &b) {
+        Ok(_) => match recv(&s.fd, &mut b) {
+            Ok(n) => if n == 1 { b[0].wrap::<Int>() } else { -1 },
+            Err(_) => -1,
+        },
+        Err(_) => -1,
+    }
+}
+
+fn main() -> Int with Alloc, Loopback, Panic {
+    net_world(0, Draws::Search(1), Network { fail: 0, short: 0, latency: 0, cut: 0 }, || {
+        spawn(|| -> Unit {
+            let _ = node(|| server(50));
+        });
+        let r = client();
+        stop();
+        r
+    })
+}
+
+//> outcome: value 2
+//> trace:

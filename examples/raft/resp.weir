@@ -1,0 +1,827 @@
+// RESP2, the Redis protocol: the commands a client sends, parsed incrementally from a
+// connection's bytes, and the replies encoded back; and the client side, for the simulated
+// clients of `search.weir` and the tests.
+use std::buf::{Buf};
+use std::bytes::{range, decimal_tail};
+use std::test::{assert, assert_eq};
+use types;
+use types::{ClientOp, Reply, Query, Session, Fault, copy_bytes};
+
+// Redis's limits: an inline line, a bulk string, the count of an array.
+const INLINE_MAX: usize = 65536;
+const BULK_MAX: Int = 536870912;
+const COUNT_MAX: Int = 1048576;
+// The longest decimal a header may hold before its `\r\n`: a sign and 20 digits.
+const DIGITS_MAX: usize = 21;
+
+/// What the bytes at the start of a buffer hold.
+pub enum Parsed {
+    /// Not a whole command yet: read more.
+    Partial,
+    /// A protocol error: answer it and close the connection.
+    Bad,
+    /// A command of `.1` arguments, taking the first `.0` bytes.
+    Command(usize, Buf<Buf<u8>>),
+}
+
+// A header line, `<type><decimal>\r\n`, at some index of a buffer.
+enum Header: copy {
+    // The buffer ends before the line does.
+    Cut,
+    Malformed,
+    // Its number and the index just past its `\r\n`.
+    Num(Int, usize),
+}
+
+// The header whose type byte is at `at`.
+fn header(b: &[u8], at: usize) -> Header {
+    let start = at +% 1;
+    let i = start;
+    while i < b.len() {
+        if b[i] == b'\r' {
+            let next = i +% 1;
+            if next >= b.len() {
+                return Cut;
+            }
+            if b[next] != b'\n' {
+                return Malformed;
+            }
+            let Some(d) = range(b, start, i) else { return Malformed };
+            let Ok(v) = d.parse_int() else { return Malformed };
+            return Num(v, next +% 1);
+        }
+        if i -% start >= DIGITS_MAX {
+            return Malformed;
+        }
+        i +%= 1;
+    }
+    Cut
+}
+
+// A line whose type byte is at `at`, ended by `\r\n`: the index of its `\r`.
+fn line_end(b: &[u8], at: usize) -> Header {
+    let i = at +% 1;
+    while i < b.len() {
+        let c = b[i];
+        if c == b'\n' {
+            return Malformed;
+        }
+        if c == b'\r' {
+            let next = i +% 1;
+            if next >= b.len() {
+                return Cut;
+            }
+            return if b[next] == b'\n' { Num(0, i) } else { Malformed };
+        }
+        i +%= 1;
+    }
+    Cut
+}
+
+// Whether `b` holds `\r\n` at `at`; `None` when it ends first.
+fn crlf_at(b: &[u8], at: usize) -> Option<Bool> {
+    let lf = at +% 1;
+    if lf < b.len() && at < lf { Some(b[at] == b'\r' && b[lf] == b'\n') } else { None }
+}
+
+// A count or a length as a `usize`, `None` past `max` or below 0.
+fn bounded(v: Int, max: Int) -> Option<usize> {
+    if v > max { None } else { usize::try_from(v) }
+}
+
+/// Parses one command, a RESP array of bulk strings or an inline line, at the start of `b`.
+pub fn parse_command(b: &[u8]) -> Parsed with Alloc {
+    match b.get(0) {
+        None => Partial,
+        Some(c) => if c == b'*' { parse_array(b) } else { parse_inline(b) },
+    }
+}
+
+// `*<n>\r\n` then `n` bulk strings; an `n` of 0 or below is a command of no arguments, which
+// Redis ignores.
+fn parse_array(b: &[u8]) -> Parsed with Alloc {
+    let (n, at) = match header(b, 0) {
+        Cut => return Partial,
+        Malformed => return Bad,
+        Num(v, next) => (v, next),
+    };
+    let args: Buf<Buf<u8>> = Buf::new();
+    if n > COUNT_MAX {
+        return Bad;
+    }
+    let k = 0;
+    while k < n {
+        let Some(c) = b.get(at) else { return Partial };
+        if c != b'$' {
+            return Bad;
+        }
+        let (len, from) = match header(b, at) {
+            Cut => return Partial,
+            Malformed => return Bad,
+            Num(v, next) => (v, next),
+        };
+        let Some(l) = bounded(len, BULK_MAX) else {
+            return Bad;
+        };
+        let end = from +% l;
+        let Some(arg) = range(b, from, end) else {
+            return Partial;
+        };
+        let Some(whole) = crlf_at(b, end) else { return Partial };
+        if !whole {
+            return Bad;
+        }
+        args.push(copy_bytes(arg));
+        at = end +% 2;
+        k +%= 1;
+    }
+    Command(at, args)
+}
+
+// A line of arguments separated by spaces or tabs, ended by `\n` or `\r\n`.
+fn parse_inline(b: &[u8]) -> Parsed with Alloc {
+    let Some(nl) = b.find_byte(b'\n') else {
+        return if b.len() > INLINE_MAX { Bad } else { Partial };
+    };
+    let Some(line) = range(b, 0, nl) else {
+        return Bad;
+    };
+    let args: Buf<Buf<u8>> = Buf::new();
+    let i = 0usize;
+    let n = line.len();
+    while i < n {
+        while i < n && is_blank(line[i]) {
+            i +%= 1;
+        }
+        let start = i;
+        while i < n && !is_blank(line[i]) {
+            i +%= 1;
+        }
+        if start < i { if let Some(w) = range(line, start, i) { args.push(copy_bytes(w)) } }
+    }
+    Command(nl +% 1, args)
+}
+
+fn is_blank(c: u8) -> Bool {
+    c == b' ' || c == b'\t' || c == b'\r'
+}
+
+/// A command, classified.
+pub enum Request {
+    /// For the core. A write's session is `{0, 0}` unless a `SEQ <client> <seq>` prefix gave one.
+    Run(ClientOp),
+    /// Answered by the connection itself: these bytes (`PING`, `COMMAND`, `CONFIG`, errors).
+    Local(Buf<u8>),
+}
+
+/// Whether `args` is `QUIT`, after which the connection answers `+OK` and closes.
+pub fn is_quit(args: &Buf<Buf<u8>>) -> Bool {
+    if 0 < args.len { args.get_ref(0).as_bytes().eq_ignore_ascii_case(b"quit") } else { false }
+}
+
+fn local(s: Str) -> Request with Alloc {
+    let o: Buf<u8> = Buf::new();
+    o.extend_from_str(s);
+    Local(o)
+}
+
+// Redis's arity error, naming the command as Redis's lowercase full name.
+fn wrong_arity(cmd: Str) -> Request with Alloc {
+    let o: Buf<u8> = Buf::new();
+    o.extend_from_str("-ERR wrong number of arguments for '");
+    o.extend_from_str(cmd);
+    o.extend_from_str("' command\r\n");
+    Local(o)
+}
+
+// Redis 7's `rejectCommandFormat` of an unknown command: the name and the first arguments, each
+// cut at 128 bytes in all, with `\r` and `\n` made spaces so the line stays one line.
+fn unknown(args: &Buf<Buf<u8>>) -> Request with Alloc {
+    let o: Buf<u8> = Buf::new();
+    o.extend_from_str("-ERR unknown command '");
+    if 0 < args.len {
+        put_clean(&mut o, args.get_ref(0).as_bytes(), 128);
+    }
+    o.extend_from_str("', with args beginning with: ");
+    let start = o.len;
+    for i in 1..args.len {
+        let shown = o.len -% start;
+        if shown >= 128 {
+            break;
+        }
+        o.push(b'\'');
+        put_clean(&mut o, args.get_ref(i).as_bytes(), 128 -% shown);
+        o.extend_from_str("' ");
+    }
+    o.extend_from_str("\r\n");
+    Local(o)
+}
+
+// Appends at most `max` bytes of `b`, each `\r` or `\n` as a space.
+fn put_clean(o: &mut Buf<u8>, b: &[u8], max: usize) with Alloc {
+    for i in 0..b.len() {
+        if i >= max {
+            break;
+        }
+        let c = b[i];
+        o.push(if c == b'\r' || c == b'\n' { b' ' } else { c });
+    }
+}
+
+// A decimal argument that is a `u64`.
+fn arg_u64(b: &Buf<u8>) -> Option<u64> {
+    u64::try_from(b.as_bytes().parse_int().ok()?)
+}
+
+// The first argument, removed, or an empty name for no arguments.
+fn shift(args: &mut Buf<Buf<u8>>) -> Buf<u8> with Alloc {
+    if 0 < args.len { args.remove(0) } else { Buf::new() }
+}
+
+/// Classifies the arguments of a command.
+pub fn to_request(args: Buf<Buf<u8>>) -> Request with Alloc {
+    let session = Session { client: 0, seq: 0 };
+    if 0 < args.len && args.get_ref(0).as_bytes().eq_ignore_ascii_case(b"seq") {
+        if args.len < 4 {
+            return wrong_arity("seq");
+        }
+        let client = arg_u64(args.get_ref(1));
+        let seq = arg_u64(args.get_ref(2));
+        let (Some(c), Some(s)) = (client, seq) else {
+            return local("-ERR value is not an integer or out of range\r\n");
+        };
+        session = Session { client: c, seq: s };
+        for _i in 0usize..3usize {
+            let _gone = shift(&mut args);
+        }
+    }
+    classify(args, session)
+}
+
+// The command after any `SEQ` prefix. No arguments (an empty line or `*0`): Redis answers nothing.
+fn classify(args: Buf<Buf<u8>>, session: Session) -> Request with Alloc {
+    let n = args.len;
+    if args.len < 1 {
+        return Local(Buf::new());
+    }
+    let cmd = args.get_ref(0).as_bytes();
+    if cmd.eq_ignore_ascii_case(b"get") {
+        if n != 2 {
+            return wrong_arity("get");
+        }
+        let Some(k) = args.pop() else {
+            return wrong_arity("get");
+        };
+        Run(ClientOp::Read(Query::Get(k)))
+    } else if cmd.eq_ignore_ascii_case(b"set") {
+        if n < 3 {
+            return wrong_arity("set");
+        }
+        if n > 3 {
+            return local("-ERR syntax error\r\n");
+        }
+        let (Some(v), Some(k)) = (args.pop(), args.pop()) else {
+            return wrong_arity("set");
+        };
+        Run(ClientOp::Write(session, types::Command::Set(k, v)))
+    } else if cmd.eq_ignore_ascii_case(b"incr") {
+        if n != 2 {
+            return wrong_arity("incr");
+        }
+        let Some(k) = args.pop() else {
+            return wrong_arity("incr");
+        };
+        Run(ClientOp::Write(session, types::Command::Incr(k)))
+    } else if cmd.eq_ignore_ascii_case(b"del") {
+        if n < 2 {
+            return wrong_arity("del");
+        }
+        let _first = shift(&mut args);
+        Run(ClientOp::Write(session, types::Command::Del(args)))
+    } else if cmd.eq_ignore_ascii_case(b"exists") {
+        if n < 2 {
+            return wrong_arity("exists");
+        }
+        let _first = shift(&mut args);
+        Run(ClientOp::Read(Query::Exists(args)))
+    } else if cmd.eq_ignore_ascii_case(b"mget") {
+        if n < 2 {
+            return wrong_arity("mget");
+        }
+        let _first = shift(&mut args);
+        Run(ClientOp::Read(Query::MGet(args)))
+    } else if cmd.eq_ignore_ascii_case(b"ping") {
+        if n > 2 {
+            return wrong_arity("ping");
+        }
+        match args.pop() {
+            Some(msg) => {
+                if n == 2 {
+                    let o: Buf<u8> = Buf::new();
+                    put_bulk(&mut o, msg.as_bytes());
+                    Local(o)
+                } else {
+                    local("+PONG\r\n")
+                }
+            },
+            None => local("+PONG\r\n"),
+        }
+    } else if cmd.eq_ignore_ascii_case(b"command") {
+        local("*0\r\n")
+    } else if cmd.eq_ignore_ascii_case(b"config") {
+        if n < 2 {
+            return wrong_arity("config");
+        }
+        if !args.get_ref(1).as_bytes().eq_ignore_ascii_case(b"get") {
+            let o: Buf<u8> = Buf::new();
+            o.extend_from_str("-ERR unknown subcommand '");
+            put_clean(&mut o, args.get_ref(1).as_bytes(), 128);
+            o.extend_from_str("'. Try CONFIG HELP.\r\n");
+            return Local(o);
+        }
+        if n < 3 {
+            return wrong_arity("config|get");
+        }
+        local("*0\r\n")
+    } else if cmd.eq_ignore_ascii_case(b"client") {
+        if n < 2 {
+            return wrong_arity("client");
+        }
+        local("+OK\r\n")
+    } else if cmd.eq_ignore_ascii_case(b"select") {
+        if n != 2 {
+            return wrong_arity("select");
+        }
+        match args.get_ref(1).as_bytes().parse_int() {
+            Ok(0) => local("+OK\r\n"),
+            Ok(_) => local("-ERR DB index is out of range\r\n"),
+            Err(_) => local("-ERR value is not an integer or out of range\r\n"),
+        }
+    } else if cmd.eq_ignore_ascii_case(b"info") {
+        local("$0\r\n\r\n")
+    } else if cmd.eq_ignore_ascii_case(b"quit") {
+        local("+OK\r\n")
+    } else {
+        unknown(&args)
+    }
+}
+
+// Appends `<type><v>\r\n`.
+fn put_num(out: &mut Buf<u8>, t: u8, v: Int) with Alloc {
+    let d = [0u8; 21];
+    let neg = v < 0;
+    // `MIN`'s magnitude too: the wrapping negation of `MIN` is `MIN`, whose bits are 2^63.
+    let u = if neg { (0 -% v).wrap::<u64>() } else { v.wrap::<u64>() };
+    let k = decimal_tail(&mut d, neg, u);
+    out.push(t);
+    out.extend_from_bytes(&d[k..]);
+    out.extend_from_str("\r\n");
+}
+
+fn put_len(out: &mut Buf<u8>, t: u8, n: usize) with Alloc {
+    let d = [0u8; 21];
+    let k = decimal_tail(&mut d, false, n.wrap::<u64>());
+    out.push(t);
+    out.extend_from_bytes(&d[k..]);
+    out.extend_from_str("\r\n");
+}
+
+fn put_bulk(out: &mut Buf<u8>, b: &[u8]) with Alloc {
+    put_len(out, b'$', b.len());
+    out.extend_from_bytes(b);
+    out.extend_from_str("\r\n");
+}
+
+fn put_opt_bulk(out: &mut Buf<u8>, v: &Option<Buf<u8>>) with Alloc {
+    match v {
+        Some(b) => put_bulk(out, b.as_bytes()),
+        None => out.extend_from_str("$-1\r\n"),
+    }
+}
+
+/// Appends `r`'s encoding to `out`. A `NotLeader(Some(n))` is `-MOVED 0 127.0.0.1:<base + n>`,
+/// which `redis-cli -c` follows.
+pub fn put_reply(r: &Reply, base: u16, out: &mut Buf<u8>) with Alloc {
+    match r {
+        Reply::Done => out.extend_from_str("+OK\r\n"),
+        Reply::Pong => out.extend_from_str("+PONG\r\n"),
+        Reply::Integer(n) => put_num(out, b':', *n),
+        Reply::Bulk(v) => put_opt_bulk(out, v),
+        Reply::Bulks(vs) => {
+            put_len(out, b'*', vs.len);
+            for v in vs {
+                put_opt_bulk(out, v);
+            }
+        },
+        Reply::Failed(f) => match f {
+            Fault::NotInteger => out.extend_from_str(
+                "-ERR value is not an integer or out of range\r\n",
+            ),
+            Fault::Overflow => out.extend_from_str(
+                "-ERR increment or decrement would overflow\r\n",
+            ),
+            Fault::NotLeader(Some(n)) => {
+                out.extend_from_str("-MOVED 0 127.0.0.1");
+                // A `u16` and a `u8` add within an `Int`.
+                put_num(out, b':', Int::from(base) +% Int::from(n.v));
+            },
+            Fault::NotLeader(None) => out.extend_from_str("-CLUSTERDOWN no leader\r\n"),
+            Fault::Lost => out.extend_from_str("-TRYAGAIN leadership lost\r\n"),
+        },
+    }
+}
+
+/// A reply as a client reads it.
+pub enum Value {
+    Simple(Buf<u8>),
+    Error(Buf<u8>),
+    Integer(Int),
+    Bulk(Option<Buf<u8>>),
+    Array(Buf<Value>),
+    NilArray,
+}
+
+/// What the bytes at the start of a buffer hold, client side.
+pub enum ParsedReply {
+    // Variants share their module's namespace: `Partial` and `Bad` are `Parsed`'s.
+    More,
+    Broken,
+    Got(usize, Value),
+}
+
+/// Appends a command of `args` as a RESP array of bulk strings.
+pub fn put_command(args: &Buf<Buf<u8>>, out: &mut Buf<u8>) with Alloc {
+    put_len(out, b'*', args.len);
+    for a in args {
+        put_bulk(out, a.as_bytes());
+    }
+}
+
+/// Parses one reply at the start of `b`.
+pub fn parse_reply(b: &[u8]) -> ParsedReply with Alloc {
+    reply_at(b, 0)
+}
+
+// The reply starting at `at`; `Got`'s index is the one just past it.
+fn reply_at(b: &[u8], at: usize) -> ParsedReply with Alloc {
+    let Some(t) = b.get(at) else {
+        return More;
+    };
+    if t == b'+' || t == b'-' {
+        let cr = match line_end(b, at) {
+            Cut => return More,
+            Malformed => return Broken,
+            Num(_, i) => i,
+        };
+        let Some(text) = range(b, at +% 1, cr) else {
+            return Broken;
+        };
+        let v = copy_bytes(text);
+        return Got(cr +% 2, if t == b'+' { Simple(v) } else { Error(v) });
+    }
+    let (v, next) = match header(b, at) {
+        Cut => return More,
+        Malformed => return Broken,
+        Num(v, next) => (v, next),
+    };
+    if t == b':' {
+        Got(next, Integer(v))
+    } else if t == b'$' {
+        if v == -1 {
+            return Got(next, Bulk(None));
+        }
+        let Some(l) = bounded(v, BULK_MAX) else {
+            return Broken;
+        };
+        let end = next +% l;
+        let Some(body) = range(b, next, end) else {
+            return More;
+        };
+        match crlf_at(b, end) {
+            None => More,
+            Some(false) => Broken,
+            Some(true) => Got(end +% 2, Bulk(Some(copy_bytes(body)))),
+        }
+    } else if t == b'*' {
+        if v == -1 {
+            return Got(next, NilArray);
+        }
+        let Some(n) = bounded(v, COUNT_MAX) else {
+            return Broken;
+        };
+        let items: Buf<Value> = Buf::new();
+        let pos = next;
+        for _i in 0..n {
+            match reply_at(b, pos) {
+                Got(p, item) => {
+                    items.push(item);
+                    pos = p;
+                },
+                More => return More,
+                Broken => return Broken,
+            }
+        }
+        Got(pos, Array(items))
+    } else {
+        Broken
+    }
+}
+
+// The arguments `words`, as a parsed command holds them.
+fn words(ws: &[Str]) -> Buf<Buf<u8>> with Alloc {
+    let a: Buf<Buf<u8>> = Buf::new();
+    for w in ws {
+        let b: Buf<u8> = Buf::new();
+        b.extend_from_str(*w);
+        a.push(b);
+    }
+    a
+}
+
+fn same_args(a: &Buf<Buf<u8>>, b: &Buf<Buf<u8>>) -> Bool {
+    if a.len != b.len {
+        return false;
+    }
+    for i in 0..a.len {
+        if i < b.len && a.get_ref(i).as_bytes() != b.get_ref(i).as_bytes() {
+            return false;
+        }
+    }
+    true
+}
+
+// The bytes a request answers locally; empty for a request for the core.
+fn answer(ws: &[Str]) -> Buf<u8> with Alloc {
+    match to_request(words(ws)) {
+        Local(o) => o,
+        Run(_) => Buf::new(),
+    }
+}
+
+fn reply_bytes(r: &Reply) -> Buf<u8> with Alloc {
+    let o: Buf<u8> = Buf::new();
+    put_reply(r, 7000, &mut o);
+    o
+}
+
+#[test]
+fn command_round_trip() with Panic, Alloc {
+    let a = words(&["SET", "key", "a value\r\nwith CRLF", ""]);
+    let b: Buf<u8> = Buf::new();
+    put_command(&a, &mut b);
+    assert(
+        b.as_bytes() == b"*4\r\n$3\r\nSET\r\n$3\r\nkey\r\n$18\r\na value\r\nwith CRLF\r\n$0\r\n\r\n",
+        "encoding",
+    );
+    let Command(n, got) = parse_command(b.as_bytes()) else { Panic.panic("not parsed") };
+    assert_eq(n, b.len);
+    assert(same_args(&got, &a), "same arguments");
+}
+
+#[test]
+fn pipelined() with Panic, Alloc {
+    let b: Buf<u8> = Buf::new();
+    put_command(&words(&["GET", "a"]), &mut b);
+    let first = b.len;
+    put_command(&words(&["INCR", "b"]), &mut b);
+    b.extend_from_str("PING\r\n");
+    let Command(at, got) = parse_command(b.as_bytes()) else { Panic.panic("first parsed") };
+    assert_eq(at, first);
+    assert(same_args(&got, &words(&["GET", "a"])), "first args");
+    let all = b.as_bytes();
+    let rest = &all[at..];
+    let Command(at2, got) = parse_command(rest) else { Panic.panic("second parsed") };
+    assert(same_args(&got, &words(&["INCR", "b"])), "second args");
+    assert(at2 > 0, "second parsed");
+    let Command(n, got) = parse_command(&rest[at2..]) else { Panic.panic("third not parsed") };
+    assert_eq(n, 6);
+    assert(same_args(&got, &words(&["PING"])), "third args");
+}
+
+#[test]
+fn partial_at_every_cut() with Panic, Alloc {
+    let b: Buf<u8> = Buf::new();
+    put_command(&words(&["SET", "k", "0123456789"]), &mut b);
+    for i in 0..b.len {
+        let all = b.as_bytes();
+        let Partial = parse_command(&all[..i]) else { Panic.panic("a cut command is not partial") };
+    }
+    let inline = b"set k v\r\n";
+    for i in 0..inline.len() {
+        let Partial = parse_command(&inline[..i]) else {
+            Panic.panic("a cut inline command is not partial")
+        };
+    }
+}
+
+#[test]
+fn inline_commands() with Panic, Alloc {
+    let Command(n, got) = parse_command(b"  get \t key  \r\nGET x\r\n") else {
+        Panic.panic("inline")
+    };
+    assert_eq(n, 15);
+    assert(same_args(&got, &words(&["get", "key"])), "inline args");
+    let Command(n, got) = parse_command(b"PING\n") else { Panic.panic("bare newline") };
+    assert_eq(n, 5);
+    assert(same_args(&got, &words(&["PING"])), "bare newline args");
+    let Command(n, got) = parse_command(b"\r\n") else { Panic.panic("empty line") };
+    assert(n == 2 && got.len == 0, "empty line");
+    let Local(o) = to_request(got) else { Panic.panic("an empty line runs") };
+    assert_eq(o.len, 0);
+}
+
+#[test]
+fn bad_input() with Panic, Alloc {
+    let bad: [&[u8]; 8] = [
+        b"*1\r\n+GET\r\n",
+        b"*x\r\n",
+        b"*1\r\n$3\r\nGETxx",
+        b"*1\r\n$-1\r\n",
+        b"*1\r\n$3x\r\n",
+        b"*1\n$3\r\nGET\r\n",
+        b"*1\r\n$600000000\r\n",
+        b"*2000000\r\n",
+    ];
+    for b in &bad {
+        let b = *b;
+        let Bad = parse_command(b) else { Panic.panic("accepted bad input") };
+    }
+    let long: Buf<u8> = Buf::new();
+    let chunk = [b'a'; 1024];
+    for _i in 0usize..70usize {
+        long.extend_from_bytes(&chunk);
+    }
+    let Bad = parse_command(long.as_bytes()) else { Panic.panic("an endless inline line") };
+}
+
+#[test]
+fn requests() with Panic, Alloc {
+    let Run(ClientOp::Write(s, c)) = to_request(words(&["sEt", "k", "v"])) else {
+        Panic.panic("set")
+    };
+    assert(s.client == 0 && s.seq == 0, "no session");
+    assert(is_set(&c, b"k", b"v"), "set k v");
+    let Run(ClientOp::Write(s, c)) = to_request(words(&["SEQ", "7", "3", "set", "k", "v"])) else {
+        Panic.panic("seq set")
+    };
+    assert(s.client == 7 && s.seq == 3, "session");
+    assert(is_set(&c, b"k", b"v"), "seq set");
+    let Run(ClientOp::Read(Query::Get(k))) = to_request(words(&["GET", "k"])) else {
+        Panic.panic("get")
+    };
+    assert(k.as_bytes() == b"k", "get");
+    let Run(ClientOp::Read(Query::MGet(ks))) = to_request(words(&["mget", "a", "b"])) else {
+        Panic.panic("mget")
+    };
+    assert(same_args(&ks, &words(&["a", "b"])), "mget");
+    let Run(ClientOp::Read(Query::Exists(ks))) = to_request(words(&["EXISTS", "a"])) else {
+        Panic.panic("exists")
+    };
+    assert(same_args(&ks, &words(&["a"])), "exists");
+    let Run(ClientOp::Write(_, c)) = to_request(words(&["del", "a", "b"])) else {
+        Panic.panic("del")
+    };
+    assert(is_del(&c, &words(&["a", "b"])), "del");
+    let Run(ClientOp::Write(_, c)) = to_request(words(&["INCR", "n"])) else { Panic.panic("incr") };
+    assert(is_incr(&c, b"n"), "incr");
+    assert(answer(&["ping"]).as_bytes() == b"+PONG\r\n", "ping");
+    assert(answer(&["PING", "hi"]).as_bytes() == b"$2\r\nhi\r\n", "ping msg");
+    assert(answer(&["COMMAND", "DOCS"]).as_bytes() == b"*0\r\n", "command");
+    assert(answer(&["CONFIG", "GET", "save"]).as_bytes() == b"*0\r\n", "config get");
+    assert(answer(&["CLIENT", "SETINFO", "lib-name", "x"]).as_bytes() == b"+OK\r\n", "client");
+    assert(answer(&["SELECT", "0"]).as_bytes() == b"+OK\r\n", "select");
+    assert(answer(&["INFO"]).as_bytes() == b"$0\r\n\r\n", "info");
+    assert(answer(&["quit"]).as_bytes() == b"+OK\r\n", "quit");
+    assert(is_quit(&words(&["QUIT"])) && !is_quit(&words(&["GET", "x"])), "is_quit");
+    assert(
+        answer(&["SET", "k", "v", "EX", "10"]).as_bytes() == b"-ERR syntax error\r\n",
+        "set options",
+    );
+    assert(
+        answer(&["GET"]).as_bytes() == b"-ERR wrong number of arguments for 'get' command\r\n",
+        "arity",
+    );
+    assert(
+        answer(
+            &["SEQ", "1", "x", "SET", "k", "v"],
+        ).as_bytes() == b"-ERR value is not an integer or out of range\r\n",
+        "seq",
+    );
+    assert(
+        answer(
+            &["FLUSHALL"],
+        ).as_bytes() == b"-ERR unknown command 'FLUSHALL', with args beginning with: \r\n",
+        "unknown",
+    );
+    assert(
+        answer(
+            &["foo", "a", "b\r\nc"],
+        ).as_bytes() == b"-ERR unknown command 'foo', with args beginning with: 'a' 'b  c' \r\n",
+        "unknown args",
+    );
+}
+
+fn is_set(c: &types::Command, k: &[u8], v: &[u8]) -> Bool {
+    match c {
+        types::Command::Set(a, b) => a.as_bytes() == k && b.as_bytes() == v,
+        _ => false,
+    }
+}
+
+fn is_del(c: &types::Command, ks: &Buf<Buf<u8>>) -> Bool {
+    match c {
+        types::Command::Del(a) => same_args(a, ks),
+        _ => false,
+    }
+}
+
+fn is_incr(c: &types::Command, k: &[u8]) -> Bool {
+    match c {
+        types::Command::Incr(a) => a.as_bytes() == k,
+        _ => false,
+    }
+}
+
+#[test]
+fn replies() with Panic, Alloc {
+    assert(reply_bytes(&Reply::Done).as_bytes() == b"+OK\r\n", "done");
+    assert(reply_bytes(&Reply::Pong).as_bytes() == b"+PONG\r\n", "pong");
+    assert(reply_bytes(&Reply::Integer(-42)).as_bytes() == b":-42\r\n", "integer");
+    assert(reply_bytes(&Reply::Bulk(None)).as_bytes() == b"$-1\r\n", "nil");
+    let vs: Buf<Option<Buf<u8>>> = Buf::new();
+    vs.push(Some(copy_bytes(b"ab")));
+    vs.push(None);
+    assert(reply_bytes(&Reply::Bulks(vs)).as_bytes() == b"*2\r\n$2\r\nab\r\n$-1\r\n", "bulks");
+    assert(
+        reply_bytes(
+            &Reply::Failed(Fault::NotInteger),
+        ).as_bytes() == b"-ERR value is not an integer or out of range\r\n",
+        "not integer",
+    );
+    assert(
+        reply_bytes(
+            &Reply::Failed(Fault::Overflow),
+        ).as_bytes() == b"-ERR increment or decrement would overflow\r\n",
+        "overflow",
+    );
+    assert(
+        reply_bytes(
+            &Reply::Failed(Fault::NotLeader(Some(types::NodeId { v: 2 }))),
+        ).as_bytes() == b"-MOVED 0 127.0.0.1:7002\r\n",
+        "moved",
+    );
+    assert(
+        reply_bytes(
+            &Reply::Failed(Fault::NotLeader(None)),
+        ).as_bytes() == b"-CLUSTERDOWN no leader\r\n",
+        "no leader",
+    );
+    assert(
+        reply_bytes(&Reply::Failed(Fault::Lost)).as_bytes() == b"-TRYAGAIN leadership lost\r\n",
+        "lost",
+    );
+}
+
+#[test]
+fn client_replies() with Panic, Alloc {
+    let b = copy_bytes(b"*3\r\n:5\r\n*2\r\n+OK\r\n$-1\r\n*-1\r\n-ERR no\r\n");
+    let Got(end, Array(items)) = parse_reply(b.as_bytes()) else { Panic.panic("array reply") };
+    assert_eq(items.len, 3);
+    assert(is_int(items.get_ref_checked(0), 5), "integer");
+    let Array(inner) = items.get_ref_checked(1) else { Panic.panic("nested array") };
+    assert_eq(inner.len, 2);
+    assert(is_simple(inner.get_ref_checked(0), b"OK"), "simple");
+    let Bulk(None) = inner.get_ref_checked(1) else { Panic.panic("nil bulk") };
+    let NilArray = items.get_ref_checked(2) else { Panic.panic("nil array") };
+    assert_eq(end, 27);
+    let all = b.as_bytes();
+    let Got(n, Error(e)) = parse_reply(&all[end..]) else { Panic.panic("error reply") };
+    assert(n == 9 && e.as_bytes() == b"ERR no", "error");
+    for i in 0..end {
+        let More = parse_reply(&all[..i]) else { Panic.panic("a cut reply is not More") };
+    }
+    let Broken = parse_reply(b"$3\r\nabcd\r\n") else { Panic.panic("bulk without CRLF") };
+    let Broken = parse_reply(b"?x\r\n") else { Panic.panic("unknown type") };
+    // What `put_reply` writes, `parse_reply` reads.
+    let vs: Buf<Option<Buf<u8>>> = Buf::new();
+    vs.push(Some(copy_bytes(b"v")));
+    let Got(_, Array(items)) = parse_reply(reply_bytes(&Reply::Bulks(vs)).as_bytes()) else {
+        Panic.panic("bulks round trip")
+    };
+    let Bulk(Some(v)) = items.get_ref_checked(0) else { Panic.panic("bulks item") };
+    assert(v.as_bytes() == b"v", "bulks round trip");
+}
+
+fn is_int(v: &Value, n: Int) -> Bool {
+    match v {
+        Integer(x) => *x == n,
+        _ => false,
+    }
+}
+
+fn is_simple(v: &Value, s: &[u8]) -> Bool {
+    match v {
+        Simple(x) => x.as_bytes() == s,
+        _ => false,
+    }
+}

@@ -1,0 +1,5 @@
+// corpus.md §5.W.26 R-char-parse-empty ❌ PARSE (R-Char): an empty character literal
+
+// The lexer names the reason (systems.md §23.1, decision 4890).
+//~ PARSE @5
+fn main() -> Int { let c = ''; 0 }

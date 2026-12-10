@@ -1,0 +1,151 @@
+// The API of `std::btree` on small maps and sets, printed: `Debug` as `{k: v}` and `{a, b}`,
+// lookups, `insert` keeping the stored key (a key type ordered by one field shows which), the
+// ends, `range` with each kind of bound and an inverted one, `keys`, `values`, `for_each`,
+// `for_each_mut`, `iter_mut`, `retain`, `extend`, `clone`, `==` and `cmp` between maps of
+// different shapes, and the set operations. `fill` is generic over the region: called for the
+// heap and for an arena, it builds, changes and empties a map there with `Alloc in r` alone.
+use std::btree::{BTreeMap, BTreeSet, Included, Excluded, Unbounded};
+use std::buf::{Buf};
+use std::cmp::{Eq, Ord};
+use std::debug::{Debug};
+use std::iter::{Iterator};
+use std::string::{String, println};
+use std::test::{assert, assert_eq, assert_some};
+
+// A key ordered by `k` alone, so two keys may be equal and still differ.
+struct Tagged: copy {
+    k: u64,
+    tag: Str,
+}
+
+impl Eq for Tagged {
+    fn eq(&self, o: &Tagged) -> Bool {
+        self.k == o.k
+    }
+}
+
+impl Ord for Tagged {
+    fn cmp(&self, o: &Tagged) -> Order {
+        self.k.cmp(&o.k)
+    }
+}
+
+// Builds a map in the caller's region `r`, changes and empties it: the sum of what it saw.
+fn fill<r>(n: u64) -> u64 with Alloc in r, Panic {
+    let m: BTreeMap<u64, String in r> in r = BTreeMap::new();
+    for i in 0..n {
+        let _old = m.insert(i * 7 % n, String::from_str("v"));
+    };
+    if let Some(v) = m.get_mut(&3) { v.push_str("!") };
+    let t: u64 = 0;
+    for (k, v) in m.iter() { t += *k * v.byte_len().wrap::<u64>() };
+    m.retain(|k: &u64, _v: &mut String in r| *k % 2 == 0);
+    let left = m.len().wrap::<u64>();
+    while let Some((k, _v)) = m.pop_last() { t += k };
+    assert(m.check().is_ok() && m.is_empty(), "the map is not empty");
+    t * 100 + left
+}
+
+fn main() with Alloc, Panic, Stdout {
+    let m: BTreeMap<u64, Str> = BTreeMap::new();
+    m.insert(5, "five");
+    m.insert(1, "one");
+    m.insert(9, "nine");
+    m.insert(3, "three");
+    m.insert(7, "seven");
+    println(&f"{m:?}");
+    assert_eq(m.insert(3, "THREE"), Some("three"));
+    assert_eq(m.get(&3).copied(), Some("THREE"));
+    assert_eq(m.get(&4).copied(), None);
+    assert(m.contains_key(&9) && !m.contains_key(&10), "contains_key");
+    if let Some((k, v)) = m.first_key_value() { println(&f"first {k} {v}") };
+    if let Some((k, v)) = m.last_key_value() { println(&f"last {k} {v}") };
+    let ks: Buf<u64> = Buf::new();
+    for k in m.keys() { ks.push(*k) };
+    println(&f"keys {ks:?}");
+    let vs: Buf<Str> = Buf::new();
+    for v in m.values() { vs.push(*v) };
+    println(&f"values {vs:?}");
+    let r: Buf<u64> = Buf::new();
+    for (k, _v) in m.range(Included(&3), Excluded(&9)) { r.push(*k) };
+    for (k, _v) in m.range(Excluded(&3), Unbounded) { r.push(*k) };
+    for (k, _v) in m.range(Unbounded, Included(&4)) { r.push(*k) };
+    println(&f"ranges {r:?}");
+    assert_eq(m.range(Included(&8), Included(&2)).count(), 0);
+    assert_eq(m.range(Excluded(&5), Excluded(&5)).count(), 0);
+    assert_eq(m.range(Included(&5), Included(&5)).count(), 1);
+    assert_eq(m.remove(&5), Some("five"));
+    assert_eq(m.remove(&5), None);
+    assert_eq(m.remove_entry(&1), Some((1, "one")));
+    assert_eq(m.pop_first(), Some((3, "THREE")));
+    assert_eq(m.pop_last(), Some((9, "nine")));
+    println(&f"{m:?} {m.len()}");
+    m.clear();
+    assert(m.is_empty() && m.first_key_value().is_none(), "clear left entries");
+
+    let t: BTreeMap<Tagged, u64> = BTreeMap::new();
+    t.insert(Tagged { k: 1, tag: "first" }, 10);
+    assert_eq(t.insert(Tagged { k: 1, tag: "second" }, 20), Some(10));
+    let (k, v) = assert_some(t.get_key_value(&Tagged { k: 1, tag: "any" }));
+    println(&f"kept key {k.tag}, value {v}");
+
+    let sq: BTreeMap<u64, u64> = BTreeMap::new();
+    let pairs: Buf<(u64, u64)> = Buf::new();
+    for i in 0..40u64 { pairs.push((39 - i, i)) };
+    sq.extend(pairs.into_iter());
+    sq.for_each_mut(|k: &u64, v: &mut u64| {
+        *v = *k * *k;
+    });
+    for (_k, v) in sq.iter_mut() { *v += 1 };
+    let total: u64 = 0;
+    sq.for_each(|_k: &u64, v: &u64| {
+        total += *v;
+    });
+    println(&f"{sq.len()} squares, total {total}");
+    let copy = sq.clone();
+    assert(copy == sq, "a clone differs");
+    sq.retain(|k: &u64, _v: &mut u64| *k % 3 == 0);
+    let small: BTreeMap<u64, u64> = BTreeMap::new();
+    for i in 0..14u64 { small.insert(i * 3, i * i * 9 + 1) };
+    println(&f"{sq.len()} kept, equal to a map built small: {sq == small}");
+    println(&f"{copy.cmp(&sq):?} {sq.cmp(&copy):?} {sq.cmp(&small):?}");
+
+    let a: BTreeSet<Str> = BTreeSet::new();
+    let b: BTreeSet<Str> = BTreeSet::new();
+    for w in ["pear", "fig", "apple", "kiwi"].iter().copied() { a.insert(w) };
+    for w in ["fig", "plum", "kiwi"].iter().copied() { b.insert(w) };
+    assert(!a.insert("fig"), "fig was not there");
+    println(&f"{a:?} {b:?}");
+    let u: Buf<Str> = Buf::new();
+    for w in a.union(&b) { u.push(*w) };
+    let i: Buf<Str> = Buf::new();
+    for w in a.intersection(&b) { i.push(*w) };
+    let d: Buf<Str> = Buf::new();
+    for w in a.difference(&b) { d.push(*w) };
+    println(&f"union {u:?}, both {i:?}, a only {d:?}");
+    println(
+        &f"subset {a.is_subset(&b)}, disjoint {a.is_disjoint(&b)}, first {a.first().copied():?}",
+    );
+
+    let ar = arena();
+    let x = with ar { fill(30) };
+    println(&f"heap {fill(30)}, arena {x}");
+}
+
+//> {1: "one", 3: "three", 5: "five", 7: "seven", 9: "nine"}
+//> first 1 one
+//> last 9 nine
+//> keys [1, 3, 5, 7, 9]
+//> values ["one", "THREE", "five", "seven", "nine"]
+//> ranges [3, 5, 7, 5, 7, 9, 1, 3]
+//> {7: "seven"} 1
+//> kept key first, value 20
+//> 40 squares, total 20580
+//> 14 kept, equal to a map built small: true
+//> Less Greater Equal
+//> {"apple", "fig", "kiwi", "pear"} {"fig", "kiwi", "plum"}
+//> union ["apple", "fig", "kiwi", "pear", "plum"], both ["fig", "kiwi"], a only ["apple", "pear"]
+//> subset false, disjoint false, first Some("apple")
+//> heap 64815, arena 64815
+//> outcome: value ()
+//> trace:

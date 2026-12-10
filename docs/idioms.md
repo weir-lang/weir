@@ -1,0 +1,1659 @@
+# Idiomatic Weir
+
+Which of the legal forms to write. docs/reference.md says what the language accepts; this page says what Weir code in this repository looks like, so that examples, std, tests and the tutorial teach one style. Read it before writing `.weir`, and hold code you review to it.
+
+It grows with the language. When a review rewrites code that checked into a better form, the form goes here; when the language gains a construct that replaces an idiom, the idiom changes here and the code that used the old one migrates in the same change (0.x keeps no compatibility, CHANGELOG.md). Each ` ```weir ` block is a program that `cargo test --test examples` runs, its `//> ` lines what `weir run` prints (`weir test` for a program with no `main`), and that `cargo test --test fmt` holds to `weir fmt`'s layout. A rewrite meant to keep behaviour is checked with `weir elaborate` before and after: it prints every literal with its type and every `let … else` as the `match` it is, so a diff shows what moved. A rewrite of examples/ or tests/std/ also runs `cargo test --test cli` and `--test native`, which pin positions, explained paths and halt messages of those files and of text they patch, and `--test examples`, which runs every example's `#[test]`s. Where the language makes an idiom impossible, docs/roadmap.md "Known issues" names the gap.
+
+| Instead of | Write | § |
+|---|---|---|
+| `match o { Some(x) => { … }, None => () }` | `if let Some(x) = o { … }` | 1 |
+| `let x = match o { Some(x) => x, None => return … };` | `let Some(x) = o else { return … };` | 1 |
+| `match r { Ok(v) => v, Err(e) => return Err(e) }` | `r?` | 1 |
+| Rust's `try_fold(0, \|r, d\| r.checked_mul(10)?.checked_add(d))` for a fold that can fail | `for d in v.iter() { r = r.checked_mul(10)?.checked_add(*d)? }`: as short, and std's `try_fold` steps `*acc` in place (`\|acc, d\| { *acc = …?; Ok(()) }`) | 24 |
+| `match r { Ok(v) => Some(v), Err(_) => None }` | `r.ok()`; likewise `r.err()`, `o.unwrap_or(d)`, `o.ok_or(e)`, `o.map(f)` | 1 |
+| `match m.get(&k) { Some(v) => *v, None => 0 }` | `m.get(&k).copied().unwrap_or(0)`; `cloned()` for a `Clone` value | 1 |
+| `match o { Some(s) => s, None => String::new() }` | `o.unwrap_or_else(\|\| String::new())`: an owning or costly default is made only on `None` | 1 |
+| `match r { Ok(_) => { … }, Err(_) => () }`, a payload never read | `if r.is_ok() { … }`; `if send(fd, &b) == Ok(1) { … }` for the one success that counts | 1 |
+| `loop { match c.next() { Some(x) => { … }, None => break } }` | `while let Some(x) = c.next() { … }` | 1 |
+| `match op() { Ok(_) => (), Err(f) => abort(…f…) }` | `if let Err(f) = op() { abort(…f…) }` | 1 |
+| `match o { Some(v) => v, None => Panic.panic("m") }` | `o.expect("m")` (`Option` has it too) | 1 |
+| `for i in 0usize..n`, `c.lines +% 1usize` | `for i in 0..n`, `c.lines +% 1` | 2 |
+| `+%` to quiet R-OverflowFact on a sum that can overflow | `+` with `Panic` in the row, or `checked_add` | 3 |
+| a total by `wrapping_sum()`, a checksum by `sum()` | a total is `sum()` (or `product()`), with `Panic` in the row: it traps as `+` does; a checksum or hash is `wrapping_sum()`, the `+%` form | 3 |
+| `Panic` in a row only for `b[i]` | `for i in 0..b.len()`, or a dominating `if n <= b.len()` | 4 |
+| `if 0 < n { s[n -% 1] }`: a wrapping index, which no fact follows | `if 0 < n { s[n - 1] }`: the facts follow `-`, and here keep it from overflowing | 4 |
+| `if i +% j < a.len() { a[i +% j] }`, `if f(x) < n { v[f(x)] }`: a test of an expression or call as written, which gives no fact | `let k = i +% j; if k < a.len() { a[k] }`: bind it, then test and index the local | 4 |
+| `if k <= 21 { … &d[k..] … }` at every call of a helper that knows `k <= 21` | `ensures result <= 21` on the helper; no test at its calls | 4 |
+| one struct literal of zeros at every site, three field-by-field `+%` | `const ZERO` and an `add` method on the type | 5 |
+| `const fn` on a function only its own package's `const`s call; a library's `pub fn` its users' `const`s need, left unmarked | no mark within a package; `pub const fn` on what another package's `const` may call, a promise its next release keeps | 5 |
+| `match r { Ok(v) => v, Err(_) => Panic.panic("m") }` in a test | `r.expect("m")` for a setup step, whose halt shows the error by `Debug` (`m: NotFound`); `assert_ok(r)` for a check | 6 |
+| `if a != b { Panic.panic("…") }`, `if f(1) != 80 \|\| f(7) != 80 { … }` in a test | `assert_eq(a, b)`, one per compared value | 6 |
+| a `check(got, want)` helper in a test file, `let Err(m) = r else { Panic.panic("…") };` | `assert_eq`, `assert_err(r)`, `assert_some(o)`, `assert_contains(text, part)`, `assert_near(x, y, tol)`; `impl Debug for T = DeriveDebug;` for a type of your own | 6 |
+| `let a = [0u8; 5]; a.put_str(0, "a.txt");` | `b"a.txt"` | 8 |
+| `let b = [0u8; 4]; b[0] = b'p'; b[1] = b'i'; …` | `let b: [u8; 4] = [b'p', b'i', b'n', b'g'];` | 8 |
+| `loop { if c { … } else { break } }`, `if c {} else { x }` | `while c { … }`, `if !c { x }` | 1 |
+| `48u8`, `c -% 55u8` | `b'0'`, `c -% b'A' +% 10` | 8 |
+| `fn put_u64(out, v) { let b = [0u8; 8]; store_le(&mut b, 0, v); … }`, `get_u64(b, &mut at)` testing the length | `std::wire`'s `put_u64_le(&mut out, v)` and `let c = Cursor::new(b); c.get_u64_le()?` | 8 |
+| a `while sent < b.len() { match send(fd, &b[sent..]) { … } }` loop, its `recv` twin | `s.send_all(b)?`, `s.recv_exact(&mut b)?` (`std::net`) | 8 |
+| a `while i < b.len() { if b[i] == b'\n' { … } }` loop to find, count or skip bytes | `find(b, i, b'\n')`, `count`, `skip_while`, or `for blk in blocks(b, i, fill)` with `blk.eq(c)` masks (`std::scan`) | 9 |
+| a hand-written `contains`, `rfind`, `starts_at`, `repeat` or decimal append over bytes or text | `b.rfind(p)`, `b.find_any(set)`, `b.strip_prefix(p)`, `b.repeat(n)` on bytes, `std::bytes::contains(b, p)` for a subsequence, `put_uint(&mut out, n)`; `s.find(p)`, `s.split(",")`, `s.trim()` on a `Str` or `String`, `out.push_fmt(&n)` into a `String in heap` | 9 |
+| `trim(b)`, `find(b, p)`, `parse_u64(w)`: `std::bytes`' functions called as functions | `b.trim()`, `b.find(p)`, `w.parse_u64()`, on a `&[u8]`, a `[u8; N]` or a `Buf<u8>` | 8 |
+| `v.as_bytes()`, `slice_bytes(&v[a..b])` to pass a `Buf<u8>`'s bytes for a `&[u8]` | `&v[..]`, `&v[a..b]` | 8 |
+| a hand-written `Simd` loop where `std::scan` has the kernel; `v >> Simd::splat(4)` with `Panic` in the row; a table as a `load` from a view | `std::scan`; `v >> 4`; `const T: [u8; 16] = […]` and `Simd::from_array(T)` | 9 |
+| a handler installed inside library code | the effect in the function's row; the handler in `main` or the test | 7 |
+| an `enum` of policies matched at every use in a hot loop, or a policy handed down as a parameter, where one choice holds for the whole run | an effect with one handler per policy, installed where the choice is made: `if dense { with Table(&mut t) { search() } } else { with Sparse(&mut m) { search() } }`; each handler gets its own instance, with no branch per operation | 29 |
+| `replace(&mut c.cur, b)` with `cur: Box<T>` behind an `Rc`, an `&` or a `shared` receiver | `cur: Mutex<Box<T>>` changed in `with_lock`, the value kept inline, or an exclusive receiver | 10 |
+| a handler holding `mut h: &mut T` that only reads it, its results kept past the `with` or across another op | `h: &T`; a handler that writes ends each result's use before its next op | 11 |
+| `f(b, g(b))` with `b: &mut T` and `g` writing through it (`put_raw(b, put8(b, i, n), v)`) | `let j = g(b); f(b, j)`: the inner call first, its result bound | 12 |
+| `&self.n`, `&mut self.n` of a `mut` field in a `shared` handler's clause | `self.n` read by copy; `let s = self.s; s.hi = …; self.s = s`; lend only fields not declared `mut`, or drop `shared` | 13 |
+| `eval(&**a)` with `a: &Box<Expr>`, `size(&*m)` with `m: &mut T`, at a call | `eval(a)`, `size(m)`: a call weakens the reference to the one it declares | 14 |
+| `destroy old` (or an implicit drop, or a discarded `Some(v)`) of a value that frees, inside code within `realtime` | `dead.retire_or_abort(old)` into a `std::retire::Reclaimer` made before the limited code; `dead.reclaim()` after it | 15 |
+| `r.unwrap()` or `r.expect("m")` on a `Result` inside code within `realtime` or in a `terminal` clause | `r.ok().unwrap()`, `r.ok().expect("m")` or a `match`: `Result`'s own run the error's `Debug` to show it, which may diverge (`R-Residual`, `R-Conform`) | 15 |
+| `f: Box<dyn Fn(&[T]) -> T>` built with `Box::new(\|xs\| …)` | `f: Box<dyn Fn(&Slice<T> in heap) -> T>` built with `f: \|xs: &[T]\| …` | 16 |
+| `(*b).clone()` then dropping `b`, or `replace(&mut *b, placeholder)`, to take a value out of an owned box | `Box::into_inner(b)` | 18 |
+| `impl<T> Stack<T> { fn len … }` beside `impl<T: drops {Alloc}> Stack<T> { fn push … }`, split only for the bound | one `impl<T: drops {Alloc}> Stack<T>` holding both: `len`, with no `Alloc` in its row, takes no bound | 19 |
+| `file.write_all(f"…".as_bytes())?` on a `Writer` per line, number or record | `let out = dir.create(p)?.buffered();`, `out.write_fmt(&f"…")?` per piece, `out.close()` | 20 |
+| `s.push_string(&f"…")`, `let t = f"…";` only to write `t`: a `String` built to be copied | `s.push_fmt(&f"…")`, `println(&f"…")`, `out.write_fmt(&f"…")`: `&f"…"` formats into the sink, no `String` | 20 |
+| `s.push_padded(&n, 4, '0')`, a hand-written hex digit loop, `s.push_fixed(x, 3)`, `f"{debugged(&v)}"`, for a literal width, radix or precision | a hole's format specification, as Rust's: `f"{n:04}"`, `{b:02x}`, `{x:.3}`, `{v:?}`, `{name:<12}`; the methods for a width or precision known only at run time | 20 |
+| `fn int_arg(i, d) { let Some(a) = arg(i) else { return d }; parse_int(a.as_bytes()).unwrap_or(d) }`, an index loop over `arg(i)` testing for `-` | `parse_arg_or(i, parse_int, d)`; a `std::args::Parser` loop for flags | 21 |
+| a `Log` effect of the program's own, a `verbose: Bool` threaded through calls | `std::log`: `info(&f"…")` with `Log` in the row, the handler (`ToStderr`, `Capture`, `Discard`, `Filter`, or one of yours) chosen in `main` | 21 |
+| counters threaded through calls, numbers packed into a result, or a copy of the program, to see what a run did | `debug(&f"…")` with `Log` in the row; `main` installs `ToStderr`, a test or a benchmark `Discard` | 21 |
+| a binder, import, `mut` field or private item nothing uses, kept "for later" | delete it; a binder an interface fixes (a trait impl's or a clause's parameter, a `let` whose value must live to the scope's end) is named `_x`, which `S-UnusedVar` never reports (surface.md §12) | 1 |
+| a test's input cut down until `weir test`'s fuel holds it | the full-size test, run compiled by `weir test --native`; small cases under `weir test`, where the monitors watch them | 6 |
+| a `fn describe(e) -> String`, or a `match` on the error at each place that prints it | `impl Display for E` with `(&f"…").fmt()` in each arm of `fn fmt(&self) with Fmt`; then `f"{e}"` | 22 |
+| `parse: fn(&[u8]) -> T with Alloc, Panic {panic: terminal}`, the row repeated in every caller's signature | `P: Fn(&[u8]) -> T`, called `parse(b)`, with `P::E` in the row: each caller supplies what its own callback performs | 23 |
+| a callback parameter with `Throw<E>` in its row | a callback answering `Result<T, E>`, read with `match` or `?`; the function's own helpers throw (§29) | 24 |
+| a private helper answering `Option<Unit>` or `Result<Unit, E>` whose every caller writes `?` | `Throw<E>` in its row and `throw(e)` where it fails; its calls are statements, and the one caller that wants a value writes `catch(\|\| …)` | 29 |
+| a loop pushing each `Ok` item into a `Buf` and returning the first `Err` | `it.try_collect()?` over an iterator of `Result`s: a `Result<Buf<T>, E>`, which pulls no further than the first `Err` | 24 |
+| `perf report` on a build without `-g`, which names only functions | `weir build -O -g`, then `perf record` and `perf annotate`, which shows each instruction under its Weir line | 25 |
+| `const EXAMPLES: Unit = examples();` that nothing reads, to check a puzzle's examples as the program compiles | `const _: Unit = examples();`, which is never reported unused | 26 |
+| `[v] { [f]: f::blank() }` over a trait nothing implements, `[f]: loop { }` or `[f]: Panic.panic(…)`, to build a variant with no fields from its binder | `[v] {}`, over a concrete enum none of whose variants has a payload field | 26 |
+| a `Pool` installed per fork-join, or a `Join` per task only to wait for it | `with Scope(open()) { fork(\|\| …); … }` under the executor in scope, its tasks borrowing what is bound outside the `with`; a helper that forks into its caller's scope has `Fork inside(x)` in its row | 27 |
+| a doc comment's code fragment, or an example under every `pub fn` | a whole program (`use`, `fn main() -> T with …`, `//> ` lines) where a run says more than the doc's sentence, run by `weir test` | 28 |
+
+## 1. One case: `let … else`, `if let`, `?`, a method
+
+A `match` whose other arm is `()`, a `continue`, a `break`, a `return`, an `abort` or a panic takes one case, and the forms for one case keep the code flat: `if let` when the other case does nothing, `let … else` when it leaves (the names stay bound for the rest of the block), `while let` for a loop that runs while the case holds, `?` when it passes the error or `None` up (through conversions: `usize::try_from(get8(b, i)?)?`; a `Result` into an `Option` function: `from_bytes(b).ok()?`), and `ok`, `err`, `unwrap_or`, `unwrap_or_else`, `ok_or`, `map`, `copied`, `is_ok`, `is_some` or `expect` when it converts or tests. A lookup with a default is one line, `m.get(&k).copied().unwrap_or(0)` (`cloned()` where the value is `Clone` and not `copy`). A default with effects, a cost or memory of its own is `unwrap_or_else(|| String::new())`, made only on the empty case: `unwrap_or(d)` evaluates `d` on every path and drops the unused value with no capability, so an owning `d` there is R-TypeBound. The `else` of a `let … else` may do work before it leaves: log, close a resource taken earlier, then `return`, `break acc`, `continue`, `abort(…)` or a `raise` op. Inside a closure, `return` leaves the closure, so a closure body takes `let … else { return -1 };` too. A small `fn … -> Option<T>` built with `?` and an `unwrap_or(d)` at its caller replaces a nest of matches with one default (examples/echo.weir `port_arg`). The same flattening applies to plain control flow: a `loop` whose body is `if c { … } else { break }` is `while c { … }` (a `loop` stays where it `break`s with a value), and an `if` with an empty then-branch is `if !c { x }`.
+
+Keep `match` when two or more arms do work (as `count` in `main` of examples/wc.weir does), when the other arm needs the error's payload (`Err(f) => abort(jfail(c, f))`: a `let … else` binds nothing in its `else`), and when an arm has a guard (`Ok(k) if k > 0 => …`). A shape the input must have is one `let … else` too: `let [b'[', inner @ .., b']'] = word else { return None };` in place of a `strip_prefix` and a `strip_suffix`, each with its `return`. In a loop a benchmark times, `if let` and `let … else` compile to the `match` they abbreviate, but a method (`is_none`, `map(…).unwrap_or(…)`) may not: measure it with `perf stat -e instructions:u` before keeping it. Nesting deeper than three levels is the sign to look for: examples/wc.weir was eight deep before it was written this way.
+
+```weir
+use std::buf::{Buf};
+
+fn digit(c: u8) -> Option<Int> {
+    if b'0' <= c && c <= b'9' { Some(Int::from(c -% b'0')) } else { None }
+}
+
+fn pair(a: u8, b: u8) -> Option<Int> {
+    Some(digit(a)? *% 10 +% digit(b)?)
+}
+
+fn checked(x: Int) -> Result<Int, Str> {
+    if x < 50 { Ok(x) } else { Err("too big") }
+}
+
+fn main() -> Int with Alloc {
+    let s = b"4x2";
+    let sum = 0;
+    for i in 0..s.len() {
+        let Some(d) = digit(s[i]) else { continue };
+        sum +%= d;
+    }
+    if let Some(n) = pair(b'1', b'9') {
+        event("a pair");
+        sum +%= n;
+    }
+    let Err(m) = checked(99) else {
+        event("99 passed");
+        return -1
+    };
+    event(m);
+    let stack: Buf<Int> = Buf::new();
+    stack.push(3);
+    stack.push(4);
+    while let Some(top) = stack.pop() { sum = sum +% top }
+    if checked(sum) == Ok(32) { event("32") };
+    checked(sum).map(|x| x *% 2).unwrap_or(0)
+}
+
+//> outcome: value 64
+//> trace: a pair, too big, 32
+```
+
+## 2. A literal's suffix only where nothing fixes its type
+
+An unsuffixed literal takes the type its context expects: the other operand's, on either side, the parameter's, the annotation's (reference.md §1.4). Write the suffix, or annotate the `let`, only where nothing does, as for a new local; `0usize..n` with `n: usize`, `+% 1usize` on a `usize` and `let h: u64 = (14695981039346656037 ^ seed) *% …` with `seed: u64` are noise. Two places keep one: a fresh array, `[0u8; N]` (`[0; N]` is an array of `Int`); and a literal that fixes a handler's answer type (`255u8` in a `panic` clause), which is read before the `with` that uses it.
+
+```weir
+fn digits(n: usize) -> usize {
+    let d: usize = 1;
+    let m = n;
+    while 10 <= m {
+        m /= 10;
+        d +%= 1;
+    }
+    d
+}
+
+fn main() -> usize {
+    let big = digits(12345);
+    for _ in 0..big {
+        event("digit");
+    }
+    big +% digits(0)
+}
+
+//> outcome: value 6
+//> trace: digit, digit, digit, digit, digit
+```
+
+## 3. The operator says what overflow means
+
+`+`, `-`, `*` and their compound assignments `+=`, `-=`, `*=` trap, so they put `Panic` in the row or need a fact that proves them (reference.md §3.1). Pick the operator by what an overflow would be: a bug, so `+` and `Panic` in the row; the intended arithmetic, as in a hash, so `+%` and `*%`; the caller's to handle, so `checked_add`. An iterator's total is chosen the same way: `sum()` and `product()` trap as `+` and `*` do, so `xs.iter().copied().sum()` puts `Panic` in the row (`total` below), and `wrapping_sum()` and `wrapping_product()` are the `+%` and `*%` forms, for a checksum. R-OverflowFact proves an operator, not a call: `sum()` keeps its `Panic` even over items a fact bounds, so where the total cannot overflow and `Panic` must stay out, write `wrapping_sum()`, or the loop whose `+` a dominating `if` proves. A dominating `if` that the code needs anyway proves the operation and keeps `Panic` out (`next` below). Never write `+%` only to quiet R-OverflowFact on a value that can really overflow: that turns a trap into a wrong answer. Where the left side repeats, write the compound form of the operator chosen, `h *%= p`, `n +|= 1`, `bits |= m`, `x <<= 1`, not `h = h *% p` (reference.md §3.2): it says the place once.
+
+```weir
+fn fnv(b: &[u8]) -> u64 {
+    let h: u64 = 14695981039346656037;
+    for i in 0..b.len() {
+        h ^= u64::from(b[i]);
+        h *%= 1099511628211;
+    }
+    h
+}
+
+fn next(i: usize, n: usize) -> usize {
+    if i < n { i + 1 } else { n }
+}
+
+fn total(xs: &[u32]) -> u64 with Panic {
+    xs.iter().map(|x| u64::from(*x)).sum()
+}
+
+fn main() -> u64 with Panic {
+    let a: [u32; 3] = [1, 2, 3];
+    total(&a[..]) + u64::from(next(4, 9).wrap::<u32>()) + fnv(b"") % 10
+}
+
+//> outcome: value 18
+//> trace:
+```
+
+## 4. Index and slice under the facts the code has
+
+`b[i]` and `&b[..n]` need `Panic` or a fact that puts the index in range (reference.md §3.7). Loop over `0..b.len()`, so the loop bound is the fact; pass the view of exactly the bytes a callee should see, `&chunk[..n]`, rather than a buffer and a length; and where `n` comes from outside, one `if n <= chunk.len()` proves the slice. A table indexed by a byte's nibble needs no guard: `t[usize::from(b & 15)]` and `t[usize::from(b >> 4)]` into 16 entries are proved, as `t[c & 31]` into 32 is; clamp with `if i < N { i } else { N - 1 }`, which proves `i < N` after it. Iterate a slice or `Buf` by element (`for x in xs`); a byte view `&[u8]` is indexed, not iterated (docs/coming-from-rust.md).
+Some values carry no fact into the index, and are tested again where they are used: an `if` that picks an index on another condition (`let hi = if c { lo } else { n };`, even with `lo` and `n` each in range: `if hi <= b.len() { &b[..hi] }`), and the index a call answers when the callee takes an `Ord` bound (`v.binary_search(&x)`, `binary_search_by_key`), whose call keeps none of the callee's facts; `v.binary_search_by(by)` with `let by = |e| e.cmp(&x);` keeps them.
+
+```weir
+fn spaces(b: &[u8]) -> usize {
+    let k: usize = 0;
+    for i in 0..b.len() { if b[i] == b' ' { k = k +% 1 } }
+    k
+}
+
+fn fill(b: &mut [u8; 8]) -> usize {
+    b[0] = b' ';
+    b[2] = b' ';
+    b[5] = b' ';
+    4
+}
+
+fn main() -> usize {
+    let chunk = [b'x'; 8];
+    let n = fill(&mut chunk);
+    if n <= chunk.len() { spaces(&chunk[..n]) } else { 0 }
+}
+
+//> outcome: value 2
+//> trace:
+```
+
+With `Panic` in scope the surface elaborates an index to its checked form. For the index built-ins that have a proved form, an element of a byte view or an array (`byte_at[Panic]`, `array_get[Panic]`) and a byte view's part `&b[..n]`, native code computes an index the facts prove in range as the proved form, with no compare and no panic path (core.md §1.3): in `fn count(b: &[u8]) -> u64 with Panic`, `b[i]` under `for i in 0..b.len()` has no bounds test in `weir build -O --emit-llvm` (its one `weir_rt_fatal` is the overflow of `t += 1`), while `b[i]` in a function that knows nothing of `i` keeps its `weir_rt_fatal_bounds`. An element of a `Buf<T>` or of another slice `&[T]` under `Panic` is std's checked getter (`get_checked`), which compares the index itself though the facts prove it: `weir build -O` usually removes that compare, and `-O0`, which `weir test --native` builds, keeps it. The same loop with no `Panic` in the row checks and calls no getter that tests, so keep a hot loop over a `Buf` or a `&[T]` in a function without `Panic`.
+
+A helper that computes an index or a length gives its callers its bound, so they index by its result with no test and no `Panic` (reference.md §5.1, rule R-EnsureFact). Write the bound as `ensures`, on a private helper as on a `pub` one: nothing infers it, so `match col_to_idx(c) { Some(i) => WPS[i], None => 0 }` needs no test once `col_to_idx` declares `ensures Some(i) => i < WPS.len()`, and the declaration is a promise the body's next edit must keep. A helper whose body needs a fact of its arguments (`v[i]`, `% m`) writes it as `requires`, and its callers establish it; the diagnostic at the body's site offers the line. An effect op or a trait method declares its `ensures` once, and every handler proves it. std's `pub` helpers do: `decimal_tail` and `hex_tail` answer at most 21 and 16, `c.encode_utf8(buf)` at most 4 and `buf.len()`, `utf8_prefix`, `valid_up_to` and `walk` at most `b.len()`, so `&d[decimal_tail(&mut d, neg, u)..]` and `&b[..utf8_prefix(b)]` are proved. A count inside an `Ok` or a `Some` is promised under a guard, `ensures Some(i) => i < b.len`, which the arm binding the payload assumes (`if let Some(i) = find(b, c) { b[i] }`, `match`, `?`): std's `find_byte`, `v.position(p)`, `v.binary_search_by(f)` (`Ok(i) => i < len`, `Err(i) => i <= len`, on a `Buf` and a slice), `c.to_digit(radix)` and `bits(m)`'s positions (below 64) promise theirs, so `v.remove(i)` or `t[usize::from(d)]` takes no test. A closure argument is bound to a local first (`let p = |s: &Slot| s.key == k; v.position(p)`): a call with a closure literal or a function's name among its arguments assumes none of its callee's facts.
+
+```weir
+// The child to descend into: how many keys are at most `k`, at most 8, promised to every
+// caller, as a `pub` function's bound must be.
+pub fn slot(keys: &[u64; 8], k: u64) -> usize ensures result <= 8 {
+    let c: usize = 0;
+    for i in 0..8usize { if keys[i] <= k { c +%= 1 } };
+    if c <= 8 { c } else { 8 }
+}
+
+fn main() -> u32 {
+    let keys: [u64; 8] = [2, 4, 6, 8, 10, 12, 14, 16];
+    let kids: [u32; 9] = [0, 1, 2, 3, 4, 5, 6, 7, 8];
+    kids[slot(&keys, 9)]
+}
+
+//> outcome: value 4
+//> trace:
+```
+
+Write the bound as the program knows it: a fact term is a parameter's path plus a constant expression, so `ensures Some(i) => i < TABLE.len()`, `requires n <= CAP * 2` and `ensures result <= b.len() - HEADER` need no `const` of their own, and a guard destructures a tuple or struct payload, `ensures Some((_, w)) => w <= 4` (std's `utf8::char_at`), with `&&` for two facts of one payload (`Some((i, j)) => i < j && j < N`).
+
+A `with` expression's answer is no value of the fact fragment, so `ensures` is not established by returning `with H { f(x) }`, even when `f` promises it. The facts do combine `i <= n` and `i != n` into `i < n`: after `while i <= t.len()`, `if i == t.len() || t[i] == b' '` indexes `t[i]` with no other test.
+
+A count a handler answers is promised on the op, or on a trait's required method, not re-tested at each perform: `std::io::Write`'s `fn write(b: &[u8]) -> Result<usize, ErrorKind> ensures Ok(n) => n <= b.len;` makes every handler prove it, so `write_all` slices `&rest[n..]` with no test. Bind a perform's result with `let` before indexing by it: a perform is no argument the facts read through, since its clause may write what the index's entry fact names.
+
+Two `&mut` into one pool at once take a fact that their indexes differ: `if x == y { return }` before `&mut pool[x]` and `&mut pool[y]` is Rust's `get_disjoint_mut` with the check where the code already knows the answer, so a node is changed in place from another, never copied out and back (reference.md §3.7, core.md R-Disjoint clause 3). `x < y` or `y == x + 1` serve as well; assigning `x` or `y` another value between the test and the borrows loses the fact. The pool is a `Buf` or a slice: an array's elements are one place to the checker. Two halves written at once, around a cut, are `std::slice`'s `split_at_mut`: `let p = s.split_at_mut(mid);` then `p.0[i]` and `p.1[j]` (a destructuring `let (l, r) = …` is refused today).
+
+```weir
+use std::buf::{Buf};
+
+struct Node: copy {
+    len: usize,
+    keys: [u64; 4],
+}
+
+// Moves the upper half of node `x` into node `y` of the same pool, in place.
+fn split(pool: &mut Buf<Node>, x: usize, y: usize) with Panic {
+    if x == y { return };
+    let l = &mut pool[x];
+    let r = &mut pool[y];
+    for i in 2..4 {
+        r.keys[i - 2] = l.keys[i];
+        l.keys[i] = 0;
+    }
+    r.len = 2;
+    l.len = 2;
+}
+
+fn main() -> u64 with Alloc, Panic {
+    let pool: Buf<Node> = Buf::new();
+    pool.push(Node { len: 4, keys: [1, 2, 3, 4] });
+    pool.push(Node { len: 0, keys: [0; 4] });
+    split(&mut pool, 0, 1);
+    let r = &pool[1];
+    r.keys[0] + r.keys[1]
+}
+
+//> outcome: value 7
+//> trace:
+```
+
+## 5. A type's common values and operations live on the type
+
+A value written at several sites, such as a zero, is an inherent `const`; an operation over all of a struct's fields is a method. Callers then read `Counts::ZERO` and `total.add(&c)`. A table is a `const` too, an array of numbers, `Str`s, tuples or `forget` structs (`const NAMES: [Str; 4] = […]`), read as `NAMES[i]` or `for n in &NAMES`, never a function whose `match` returns each entry: native code reads it in place. A `const` calls its own package's functions with no mark; a library writes `pub const fn` on what its users' constants are meant to call (a constructor of a `forget` value, an arithmetic helper), since dropping the mark later breaks them (reference.md §5.10). std's integer methods and `Option`'s are marked, so a table's entry is `u8::try_from(k).unwrap_or(0)`, not a `match` of its own.
+
+```weir
+struct Counts: forget copy {
+    lines: usize,
+    words: usize,
+}
+
+impl Counts {
+    const ZERO: Counts = Counts { lines: 0, words: 0 };
+
+    fn add(&mut self, o: &Counts) {
+        self.lines +%= o.lines;
+        self.words +%= o.words;
+    }
+}
+
+fn main() -> usize {
+    let total = Counts::ZERO;
+    let one = Counts { lines: 1, words: 3 };
+    total.add(&one);
+    total.add(&one);
+    total.lines +% total.words
+}
+
+//> outcome: value 8
+//> trace:
+```
+
+## 6. Tests: `expect` for steps, `std::test` for checks
+
+A test's setup steps are `.expect("what failed")`, on an `Option` as on a `Result`; on a `Result` the halt shows the error after the message, by `Debug` as Rust's does (`what failed: NotFound`), so an error type of your own gets `impl Debug for E = DeriveDebug;`. Its checks are `std::test`'s, which show both sides by `Debug` when they fail (`"a b"` quoted, `b"a\n"` escaped): `assert_eq(got, want)`, one per compared value, never one check over an `||`, so a failure names the side that broke; `assert_ok(r)`, `assert_err(r)` and `assert_some(o)`, which check the shape and answer the payload, so the test goes on with it; `assert_contains` and `assert_not_contains` for a byte view inside another or not, and `assert_near` for floats; `assert(c, "m")` for the rest. Bytes that hold text compare as `assert_eq(debug_str(got), debug_str(b"want"))` (`std::debug`), so a failure shows them as strings rather than byte strings. A test helper states its invariants the same way, and a type of your own compared by `assert_eq` gets `impl Debug for T = DeriveDebug;`. `assert_eq` drops its operands, so a function with no `Free` in its row (one generic over a region), or one that uses the values after the check, writes `assert_eq_ref(&got, &want)`. `expect_panic` is for code that must panic. The property a `main` hands to `weir explore` stays a `Panic.panic("…")`: its message is what the search reports.
+`expect_panic` installs a `raise` panic handler, and a `pub fn` with `Panic` in its row publishes `Panic {panic: terminal}` unless it says otherwise, so a test of a `pub` function's panic is `R-Bound` ("the `pub` default") until the function declares `with Panic {panic: raise}`, as `Buf::split_off_checked` does. The callback has `Panic` alone in its row: an `assert_ok`, `assert_err` or `assert_none` inside it gets its `Free` from an arena of its own (`let a = arena(); with a { … }`).
+
+```weir
+use std::test::{assert, assert_eq, assert_err, assert_ok, expect_panic};
+
+fn parse(b: &[u8]) -> Result<usize, Str> {
+    if b.len() == 0 { return Err("empty") };
+    let n: usize = 0;
+    for i in 0..b.len() {
+        let c = b[i];
+        if c < b'0' || b'9' < c { return Err("not a digit") };
+        n = n *% 10 +% usize::from(c -% b'0');
+    }
+    Ok(n)
+}
+
+#[test]
+fn parses_digits() with Panic, Free {
+    let n = assert_ok(parse(b"42"));
+    assert_eq(n, 42);
+    assert_eq(assert_err(parse(b"")), "empty");
+    assert(parse(b"4x").is_err(), "4x parsed");
+}
+
+#[test]
+fn unwrap_of_an_error_panics() with Panic {
+    let m = expect_panic(|| parse(b"x").expect("x parses"));
+    assert(m == "x parses", "another message");
+}
+
+//> test parses_digits: ok
+//> test unwrap_of_an_error_panics: ok
+//> 2 tests: 2 passed, 0 failed
+```
+
+`weir test` interprets each test as a run of its own, under the interpreter's monitors and a fuel of one million steps (`--max-fuel <n>` raises it); a loop pays a step an iteration, so a test over a full-size input runs out and ends `inconclusive`, its line naming `weir test --native`. `weir test --native` builds each test at `-O0` and runs it compiled, with no fuel, none of the interpreter's monitors (a failed bounds check or an overflow still panics) and on the host's files rather than the interpreter's overlay, so a test that writes leaves its files behind: keep a full-size test full-size and run it there, rather than shrinking it to fit, and keep small cases under `weir test`, where the monitors watch every step.
+
+## 7. Rows name effects; the top chooses handlers
+
+A function lists in its row the effects it performs (`with Fs`, `with Log`), never the handler that will serve them, and it installs no handler for its caller's sake. The handler is chosen once, where the policy is known: `main` (`with Blocking { … }` in examples/wc.weir), a test (`with MemFs(slots()) { … }` in the same file), a server's setup. The same function then runs under each.
+
+```weir
+effect Log {
+    fn log(m: Str);
+}
+
+handler Trace for Log {
+    fn log(m) {
+        event(m)
+    }
+}
+
+handler Quiet for Log {
+    fn log(_) {}
+}
+
+fn work(n: Int) -> Int with Log {
+    log("working");
+    n *% 2
+}
+
+fn main() -> Int {
+    let a = with Trace { work(1) };
+    let b = with Quiet { work(2) };
+    a +% b
+}
+
+//> outcome: value 6
+//> trace: working
+```
+
+An operation is `tail` unless its effect declares otherwise: the clause answers and the operation returns, so the clause may not abort. A clause that allocates can abort wherever the `Alloc` it uses may fail, and a bare `Alloc` in a `pub fn`'s row or in a callback's type stands for every kind of allocator, fallible ones included: a handler whose clause grows a `Buf` there is ``error[R-Bound]``, naming the operation to declare `fallible fn` (or the row to narrow to `Alloc {alloc: tail}`). Declare it `fallible` when any handler of it allocates; a private function whose `Alloc` comes from `main`'s needs neither, as §11's `Record` shows. A handler field a clause writes is declared `mut`: an assignment through it (`*self.total +%= v`, `self.best[i] = d`) or an `&mut` of what it points to. A method call that writes through an `&mut` field (`self.out.push(v)`) only reads the field, so it stays unmarked, and marking it is ``warning[S-UnusedMut]``. `Sum` and `Keep` are one of each, under a `pub fn`:
+
+```weir
+use std::buf::{Buf};
+use std::string::{println};
+
+effect Note {
+    // `fallible`: `Keep`'s clause allocates, and a bare `Alloc` may fail.
+    fallible fn note(v: Int);
+}
+
+// Adds each note to a total: the clause writes the field's target, so the field is `mut`.
+handler Sum(mut total: &mut Int) for Note {
+    fn note(v) {
+        *self.total +%= v
+    }
+}
+
+// Keeps each note: a method call through the field needs no `mut`.
+handler Keep(out: &mut Buf<Int>) for Note with Alloc {
+    fn note(v) {
+        self.out.push(v)
+    }
+}
+
+fn work() with Note {
+    note(20);
+    note(22);
+}
+
+// The notes `work` makes, kept, and their total.
+pub fn notes() -> (usize, Int) with Alloc {
+    let (out, total): (Buf<Int>, Int) = (Buf::new(), 0);
+    with Keep(&mut out) { work() };
+    with Sum(&mut total) { work() };
+    (out.len(), total)
+}
+
+fn main() with Alloc, Stdout {
+    let (n, total) = notes();
+    println(&f"{n} notes, total {total}")
+}
+
+//> 2 notes, total 42
+//> outcome: value ()
+//> trace:
+```
+
+## 8. Bytes are literals
+
+A path, a message or a file's contents is a byte string literal, `b"ping"`, which is a `&[u8]`, and one byte is a byte literal, `b'0'`, not its code `48u8`. A word the code dispatches on is matched by its literal, `match cmd { b"scan" => …, b"loop" | b"spin" => …, _ => … }` (a `Buf<u8>` or `String` as `cmd.as_bytes()`), never a chain of `if cmd == b"scan" { return … }`; a prefix it strips is an arm of the same `match`, `[b'*', n @ ..] => …`, never a `strip_prefix` before it, and the literals and the slice patterns are one `match`, whose coverage sees both. A buffer that must be owned or written to is an array literal, `[b'p', b'o', b'n', b'g']` or `[b'k'; 1]`, not a zeroed array filled one index at a time, and it is annotated (`let reply: [u8; 4] = …`) where `&reply` is passed as a `&[u8]`: one bound by a `let` without a type is an `[Int; N]` of its numbers, and `&r` of it is ``W-Type: expected `&[u8]`, found `&[Int; 2]` ``. A literal written at the call takes the parameter's element type, `f(&[1, 2])` for an `&[u32]` and `f(&["-n"])` for an `&[Str]`, and holds variants of literals as they are, `run(&init, &[Push(1)])`, `&[Push(-1)]`; one whose payload reads a local or calls a function after another borrowed argument (`run(&init, &[Push(k)])`) is ``W-Type: only places can be borrowed``: bind it first, `let ops = [Push(k)];`. A binary frame is appended to a `Buf<u8>` with `std::wire`'s `put_u32_le`, `put_varint`, `put_bytes`, and read back field by field with a `wire::Cursor`, never a hand-written `put_u64` over `store_le` or a `get_u64(b, &mut at)` that tests the length itself; `store_le` into a zeroed array stays for a header filled in after its body (`examples/raft/wal.weir`'s `finish`).
+
+```weir
+fn op(w: &[u8]) -> usize {
+    match w {
+        b"ping" => 1,
+        [b'+', n @ ..] => 10 +% n.len(),
+        _ => 0,
+    }
+}
+
+fn sent(b: &[u8]) -> usize {
+    b.len()
+}
+
+fn main() -> usize {
+    let reply: [u8; 4] = [b'p', b'o', b'n', b'g'];
+    let one = [b'k'; 1];
+    sent(b"ping") +% sent(&reply) +% sent(&one) +% op(b"ping") +% op(b"+ab") +% op(b"x")
+}
+
+//> outcome: value 22
+//> trace:
+```
+
+A byte view's helpers are its methods, as Rust's `[u8]`'s are: `b.trim().lines()`, `w.strip_prefix(b"[")?`, `a.parse_u64()`, `line.split_once(b'=')`, written on a `&[u8]`, a `[u8; N]`, a range `b[lo..hi]` or a `Buf<u8>` alike; they are `std::bytes`' functions, and need no `use`. They are a fallback: a method of the receiver's type or of a trait of yours at it wins, and a `Buf<u8>` or `&Slice<u8>` is a slice first, so `v.contains(&x)` and `v.starts_with(&w[..])` are its own (`v.as_bytes().starts_with(b"GET")` for a byte prefix). A `String` or `Str` reaches its bytes' through `s.as_bytes()`, its own `find`, `split` and `lines` being text's. Where a `&[u8]` is taken, a `Buf<u8>`'s bytes are `&v[a..b]` or `&v[..]`, not `v.as_bytes()` or `slice_bytes(&v[..])` spelled out.
+
+```weir
+use std::buf::{Buf};
+
+fn key(line: &[u8]) -> &[u8] {
+    match line.split_once(b'=') {
+        Some((k, _)) => k.trim(),
+        None => line.trim(),
+    }
+}
+
+fn main() -> usize with Alloc {
+    let text: &[u8] = b"a = 1\nbb = 2\n";
+    let n: usize = 0;
+    for l in text.lines() { n +%= key(l).len() };
+    let v: Buf<u8> = Buf::new();
+    v.extend_from_bytes(b"x=y");
+    n +% key(&v[..]).len()
+}
+
+//> outcome: value 4
+//> trace:
+```
+
+## 9. Bytes are scanned by `std::scan`
+
+Finding, counting or skipping bytes is a call of `std::scan` (`find`, `find2`, `find3`, `find_lt`, `skip_while`, `count`), not an index loop: the call is vector code at every length and needs no `Panic`. A scan that keeps state from byte to byte (a quoted field, an escape) is `for blk in blocks(b, from, fill)` over 64-byte blocks, each test a `u64` mask (`blk.eq(b',')`, byte `k` at bit `k`), with `Quotes` and `Escapes` carrying the state across blocks; `examples/wc.weir` and the tutorial's lesson on scanning are written this way. Line-oriented input is `for l in b.lines()` (`std::bytes`), not a `rest.split_once(b'\n')` loop or a block loop of your own: the cursor keeps each block's `\n` mask from line to line, so a block of short lines is loaded once; the offsets of another byte, one at a time, are `for i in find_all(b, from, c)`. A `Simd` of your own is for a kernel std lacks, and then in the forms that need no `Panic` and no memory: `Simd::<u8, 32>::load(b, i)` straight from the byte view under the loop's bound, `v >> 4` for a nibble, a table as a `const` byte array through `Simd::from_array`, `v.lookup16(t)` for the lookup, `v.bitcast::<Simd<u16, 16>>()` to read the same bytes at another lane width (`std/base64.weir` is the worked example). A search for a string rather than a byte is a method of the byte view (`b.find(p)`, `b.rfind(p)`, `b.count(p)`, `b.find_any(set)`, `b.split_str(sep)`, `b.strip_prefix(p)`), `std::bytes`' functions built on `std::scan::find`, and on text the same names are methods of `Str` and `String`; whether `p` occurs at all is the function `std::bytes::contains(b, p)`, since `b.contains(&x)` is Rust's element test. Their index comes inside an `Option`, which an `ensures` cannot bound yet, so take the piece you want from the method that answers it (`b.split_once_str(sep)`, `b.strip_prefix(p)`, `b.rsplit_once(c)`) rather than slicing by the index, or bind the index under a match guard, `Some(i) if i <= b.len() => &b[..i]`.
+
+A block loop that reads whole blocks guards `Block::load` with `if 64 <= n && j <= n - 64` and calls `Block::load_tail` only past it, as `std::scan`'s own kernels do: `load_tail` is not inlined at `-O`, so calling it for every block costs a call and a 64-byte copy each time.
+
+```weir
+use std::scan::{count, find};
+
+fn fields(line: &[u8]) -> usize {
+    count(line, 0, b',') +% 1
+}
+
+fn main() -> usize {
+    let line = b"id,name,email";
+    fields(line) +% find(line, 0, b',')
+}
+
+//> outcome: value 5
+//> trace:
+```
+
+A count or compare over a column of words (a B+tree node's keys) is a scalar loop, `for i in 0..N { if keys[i] < k { c +%= 1 } }`: it has no branch per key, it is the fastest form at the x86-64 baseline, and LLVM vectorizes it wherever a wider instruction set is allowed. Write `Simd` lanes yourself only in a function that holds a feature token (`fn simd_below(…) -> usize with Avx2`), since a `Simd<u64, 8>` compare has no SSE2 instruction and costs 1.8× the scalar loop at the baseline (docs/research/tree-spike.md, gap 1). To use a feature where the CPU has it, make the hot path's choice a program effect and dispatch once, at the top: `if Cpu.avx2() { with HasAvx2 { with Wide { run() } } } else { with Narrow { run() } }`, `Wide` a handler holding `Avx2` and `Narrow` one holding nothing, every function on the hot path declaring the effect. Never test per call: a function compiled with a feature is not inlined into code without it, so the token is held above the loop (docs/systems.md §18.4; bench/tree/README.md, "The dispatch").
+
+A function with no capabilities that a feature-holding instance and a baseline one both call is compiled once, at the baseline, and LLVM inlines it into neither past its size threshold: bench/tree's `split` copies 256 bytes through a libc call where AVX2 code stores `ymm` registers (decision 9479). Declare the dispatch's effect on every function the hot path calls, helpers included.
+
+## 10. Shared owned data changes behind a `Mutex`
+
+What storage reached through an `&`, an `Rc`, an `Arc`, a `Ref` or a `shared` receiver's state owns (a `Box`, a `Vec`, an inner `Rc`, a `dyn` closure) is never written in place there: another copy of the handle, or another clause, may hold a borrow into it that the write would free (W-Type clause 21, decision 7750; reference.md §2.5). Pick the form by what changes. An owner that is replaced while it is shared sits in a `Mutex` and changes in `with_lock`, as `refresh` does below: readers go through `with_lock` too, so none holds a borrow across the change. A value that needs no owner of its own stays inline and is written in place, as `hits` is through the `Rc` copy `d`. An owner only one holder changes is reached exclusively: a `&mut self` method (`Slot::set`), or a handler whose state changes declared without `shared`. Borrowing into a shared owner without changing it (`fn peek(&self) -> &Int` over a `Box<Int>` field) stays allowed; it is the replace that moves to one of these forms.
+
+```weir
+struct Cache {
+    cur: Mutex<Box<Int>>,
+    hits: Int,
+}
+
+impl Cache {
+    fn peek(&self) -> Int with Lock {
+        self.cur.with_lock(|b| **b)
+    }
+
+    fn refresh(&self, v: Int) with Alloc, Lock {
+        self.cur.with_lock(|b| {
+            replace(b, Box::new(v));
+        });
+    }
+}
+
+struct Slot {
+    cur: Box<Int>,
+}
+
+impl Slot {
+    fn set(&mut self, v: Int) with Alloc {
+        replace(&mut self.cur, Box::new(v));
+    }
+}
+
+fn main() -> Int with Alloc, Lock {
+    let c = rc(Cache { cur: mutex(Box::new(1)), hits: 0 });
+    let d = rc_clone(&c);
+    let a = c.peek();
+    d.refresh(2);
+    d.hits +%= 1;
+    let s = Slot { cur: Box::new(3) };
+    s.set(4);
+    a +% c.peek() +% c.hits +% *s.cur
+}
+
+//> outcome: value 8
+//> trace:
+```
+
+## 11. A handler that only reads holds `&T`
+
+An operation's result made through the handler's `&mut` state (`&*self.h` over `h: &mut Int`, `&**self.b` over `b: &mut Box<Int>`) borrows the handler's state, as a reborrow through `&'a mut &'b mut T` lives for `'a` in Rust (R-Loan clauses 3 and 23, design decision 84): it does not outlive the `with`, and the next operation of that handler, unless it is `shared`, is `error[R-Loan]` while it is live. A handler that only reads takes `&T`: a reborrow past a shared `&` keeps what it points to, so its results outlive the `with`. A handler that writes reads each result before its next operation.
+
+```weir
+effect Cursor {
+    fn peek() -> &Int;
+    fn bump();
+}
+
+handler Over(mut h: &mut Int) for Cursor {
+    fn peek() {
+        &*self.h
+    }
+    fn bump() {
+        *self.h +%= 1
+    }
+}
+
+effect Look {
+    fn look() -> &Int;
+}
+
+handler Reader(r: &Int) for Look {
+    fn look() {
+        &*self.r
+    }
+}
+
+fn main() -> Int {
+    let n = 1;
+    let v = with c = Over(&mut n) {
+        let a = *c.peek();
+        c.bump();
+        a +% *c.peek()
+    };
+    let p = with l = Reader(&n) { l.look() };
+    v +% *p
+}
+
+//> outcome: value 5
+//> trace:
+```
+
+A handler that writes the caller's storage holds `&mut T` and may use a capability of its own row on it: `Record` grows the caller's `Buf` in a clause through the `Alloc` its row names. That instance was made before the `with`, which hands `&mut seen` beside it as a call hands its arguments, so the two are distinct storage (R-Loan clause 27); an instance in the row whose state borrows `seen` is `error[R-Loan]` at the `with`.
+
+```weir
+use std::buf::{Buf};
+
+effect Note {
+    fn note(v: Int);
+}
+
+handler Record(out: &mut Buf<Int>) for Note with Alloc {
+    fn note(v) {
+        self.out.push(v)
+    }
+}
+
+fn work() with Note {
+    note(1);
+    note(2);
+}
+
+fn main() -> usize with Alloc {
+    let seen: Buf<Int> = Buf::new();
+    with Record(&mut seen) {
+        work();
+    };
+    seen.len()
+}
+
+//> outcome: value 2
+//> trace:
+```
+
+## 12. An `&mut` used again inside an argument: the inner call first
+
+Handing an `&mut` on copies it, and the copy is a reborrow through it, as Rust's implicit reborrow (R-Loan clause 14, design decision 86); a call's `&mut` arguments start at the call, after the later arguments run. So `put(b, put(b, 1))` hands the outer `put` the reborrow of `b` and then writes through `b` in the inner call, which ends it: ``error[R-Loan]: argument 1 holds the exclusive loan `&mut *b`, ended by the call of `put`, which writes through argument 1``, as Rust's E0499. Call the inner one first and bind its result: `std/codec.weir`'s `put8`/`put_raw` chains are written so. A later argument that only reads stays inline: `v.push(v.len())`, `g(&mut n, f(&n))`.
+A value that holds a borrow and also owns memory (an enum with a `Long(&[u8])` and a `Value(Buf<u8>)` variant, as a parser's argument) is used again where it is dropped, at the end of its scope: a write to what it borrows before then is ``error[R-Escape]: `x` depends on the shape of `p` it was borrowed from``, even after its last written use, which Rust accepts. End its scope first, `{ let x = p.next(); … }`, then write.
+
+```weir
+fn put(b: &mut Int, v: Int) -> Int {
+    *b +%= v;
+    *b
+}
+
+fn twice(b: &mut Int) -> Int {
+    let m = put(b, 1);
+    put(b, m)
+}
+
+fn main() -> Int {
+    let n = 1;
+    twice(&mut n)
+}
+
+//> outcome: value 4
+//> trace:
+```
+
+## 13. A `shared` handler's `mut` field is a cell: copy out, change, store back
+
+Every operation of a `shared` handler may write its `mut` fields in place, so no clause borrows one (R-SharedState clause 8, design decision 87): `&self.n`, `&mut self.n` or `&self.v[0]` there is ``error[R-SharedState]``, as Rust gives no borrow into a `Cell<T>`. Read the field by copy and write it by assignment or `replace`; a `copy` struct field changes as a `Cell<Span>` does, copied out, changed and stored back, as `widen` does below. A field not declared `mut` is frozen, so an operation may lend it (`limit`) and its borrow outlives the operations that change the cells. A handler that must lend the state it changes drops `shared`: its next operation is then ``error[R-Loan]`` while the borrow lives (§11).
+
+```weir
+struct Span: copy {
+    lo: Int,
+    hi: Int,
+}
+
+effect Track {
+    fn limit() -> &Int;
+    fn widen(by: Int) -> Int;
+}
+
+handler Tracker(cap: Int, mut span: Span): shared for Track {
+    fn limit() {
+        &self.cap
+    }
+    fn widen(by) {
+        let s = self.span;
+        s.hi +%= by;
+        self.span = s;
+        s.hi -% s.lo
+    }
+}
+
+fn main() -> Int {
+    with Tracker(10, Span { lo: 1, hi: 2 }) {
+        let c = limit();
+        let w = widen(3);
+        *c +% w +% widen(1)
+    }
+}
+
+//> outcome: value 19
+//> trace:
+```
+
+## 14. Pass the reference you hold: a call weakens it
+
+An argument of type `&mut T`, `&Box<T>` or `&mut Box<T>` goes to a parameter declared `&T` (or `&mut Box<T>` to `&mut T`) as it is: the call elaborates the reborrow `&*x` or `&**x` (surface.md §8, decision 8950), so the reader sees the value passed, not the pointer arithmetic. Write `&*x` only where no call weakens: a `let` with a declared `&T`, a `return`, a struct field, or a parameter that is a bare type parameter.
+
+```weir
+enum Expr {
+    Num(Int),
+    Add(Box<Expr>, Box<Expr>),
+}
+
+fn eval(e: &Expr) -> Int {
+    match e {
+        Num(n) => *n,
+        Add(a, b) => eval(a) +% eval(b),
+    }
+}
+
+fn bump(e: &mut Expr) {
+    if let Num(n) = e { *n +%= 1 }
+}
+
+fn step(e: &mut Expr) -> Int {
+    if let Add(a, _) = e { bump(a) };
+    eval(e)
+}
+
+fn main() -> Int with Alloc {
+    let e = Add(Box::new(Num(1)), Box::new(Num(2)));
+    step(&mut e)
+}
+
+//> outcome: value 4
+//> trace:
+```
+
+## 15. Destruction a limited section cannot run waits in a `Reclaimer`
+
+Code within `realtime` cannot destroy a value that frees: a `destroy`, an implicit drop and a `Some(v)` left unmatched all run the destructor, which performs the heap's `Free`, outside the limit's ground (`error[R-BoundSupply]`). Retire the value instead into a `std::retire::Reclaimer<T>` made before the limited code runs: `Reclaimer::new(n)` allocates its `n` slots then, `retire` moves a value into one with an empty row (a compare, the copy and a count), and the code outside the limit calls `reclaim`, which runs the destructors there, in the order they were retired, with the `Free` in scope there. A function that retires takes `&mut Reclaimer<T>`, the code that owns the reclaimer reclaims, and a reclaimer holds one type in one region, so a second type gets a second reclaimer. Size it for what one period retires, and say what a full one means where you retire: `retire_or_abort` halts; `if let Some(v) = dead.retire(x) { … }` keeps the value, or `forget`s a `forget` one.
+
+```weir
+use std::retire::{Reclaimer};
+
+struct Voice: destruct {
+    samples: Box<Int>,
+}
+
+fn swap(cur: &mut Voice, next: Voice, dead: &mut Reclaimer<Voice>) within realtime with Process {
+    dead.retire_or_abort(replace(cur, next))
+}
+
+fn main() -> Int with Alloc, Free, Process {
+    let dead: Reclaimer<Voice> = Reclaimer::new(2);
+    let cur = Voice { samples: Box::new(0) };
+    for i in 1..=4 {
+        swap(&mut cur, Voice { samples: Box::new(i) }, &mut dead);
+        if dead.len() == dead.capacity() {
+            event("reclaim");
+            dead.reclaim()
+        }
+    }
+    let last = *cur.samples;
+    destroy dead;
+    destroy cur;
+    last
+}
+
+//> outcome: value 4
+//> trace: reclaim, reclaim
+```
+
+A limited section unwraps a `Result` through `Option`: `r.ok().unwrap()` or `r.ok().expect("m")`, or a `match`. `Result`'s own `unwrap` and `expect` run the error's `Debug` impl to show it in the halt, which may diverge, so in `realtime` code they are `R-Residual`, and in a `terminal` clause `R-Conform`.
+
+## 16. A struct holds a closure as `Box<dyn Fn(…)>`, built from the closure
+
+A field that holds a callback is `Box<dyn Fn(A) -> R>` (`FnMut` for one that writes what it captures), written as in Rust: the struct literal gives it the closure itself or `Box::new` of it, either boxed there with the allocation in the row. A borrow in the closure's signature takes a borrow from anywhere, as Rust's elided `dyn Fn(&[T]) -> T` is `for<'a>`: `&[T]` there is a region binder of the type, so one field is handed a slice of a local array, of a `Buf` on the heap and of a `Buf` in an arena, and a method that builds the slice from a `Buf` in any region says so with a region parameter, `fn all<r>(&self, b: &Buf<T> in r)`. The closure may not keep what it is handed past the call, nor return a borrow of it (``error[R-Dyn]``, whose message says to return a copy or an index). Call the field through parentheses, `(s.f)(xs)`, as Rust does; `destroy s` frees the box with the struct.
+
+A boxed closure holds no borrow, as Rust's `'static` `Box<dyn Fn>` field: a closure capturing a reference (`|x| x +% *p` with `p: &Int`) into a `Box<dyn Fn(…)>` is ``error[R-Dyn]``, whose message names the fix. So a struct of boxed closures can be handed `&mut` beside a borrow of a local (`r.add(&deps[..], f)`, `deps` declared in the caller). Capture what the reference points to by value (`let v = *p; |x| x +% v`); where the closure must keep a reference, mark the type `Box<dyn Fn(…) + &>` (Rust's `+ '_`), and then the struct may hold a borrow: a call handed `&mut` of it and a borrow of a local is ``error[R-Store]: `add1` may store a borrow of `deps` through parameter `r` ``, whose message names the field. Declare what is borrowed where it outlives the struct (a parameter of the caller), or keep the marked boxes in a struct of their own that such calls are not handed; the R-Loan of a later call handed both says the same.
+
+```weir
+use std::buf::{Buf};
+
+struct Scorer<T> {
+    name: Str,
+    f: Box<dyn Fn(&[T]) -> T>,
+}
+
+impl<T: copy> Scorer<T> {
+    fn upto<r>(&self, b: &Buf<T> in r, n: usize) -> T {
+        if n <= b.len() { (self.f)(&b[..n]) } else { (self.f)(&b[..]) }
+    }
+
+    fn all<r>(&self, b: &Buf<T> in r) -> T {
+        (self.f)(&b[..])
+    }
+}
+
+fn main() -> Int with Alloc {
+    let bonus = 10;
+    let s: Scorer<Int> = Scorer {
+        name: "sum",
+        f: Box::new(|xs: &[Int]| {
+            let t = 0;
+            for x in xs { t +%= *x }
+            t +% bonus
+        }),
+    };
+    let a: [Int; 3] = [1, 2, 3];
+    let n = (s.f)(&a[..]);
+    let b: Buf<Int> = Buf::new();
+    b.push(4);
+    b.push(5);
+    let m = s.upto(&b, 1) +% s.all(&b);
+    let ar = arena();
+    let k = with ar {
+        let c: Buf<Int> = Buf::new();
+        c.push(30);
+        s.all(&c)
+    };
+    event(s.name);
+    destroy s;
+    n +% m +% k
+}
+
+//> outcome: value 89
+//> trace: sum
+```
+
+## 17. A container's conversions are trait impls, as in Rust
+
+Write `From` and `FromIterator` for a container the way Rust does: declare the trait (std has neither) and implement it. A receiver-less trait method is called on the type, a generic one too, its type arguments inferred (`Buf::from(s)`, decision 9250). A trait method with type parameters of its own, Rust's `from_iter<I: Iterator<Item = T>>`, is a function of each implementing type, not an operation of the trait (decision 9252): call it on the type, `Stack::from_iter(it)`, since `C::from_iter(it)` through a bound `C: FromIterator<T>` is `error[S-Type]`, whose message says so. A container that stores the `T`s it is handed says `T: owned`. `impl<T: Eq> Eq for Set<T>` may compare a `Buf<T>` field with `==` (decision 9251).
+
+```weir
+use std::buf::{Buf};
+use std::iter::{Iterator};
+
+trait From<S> {
+    fn from(s: S) -> Self with Alloc;
+}
+
+trait FromIterator<T> {
+    fn from_iter<I: Iterator<Item = T>>(iter: I) -> Self with Alloc, I::E;
+}
+
+struct Stack<T> {
+    xs: Buf<T>,
+}
+
+impl<T: owned> FromIterator<T> for Stack<T> {
+    fn from_iter<I: Iterator<Item = T>>(iter: I) -> Stack<T> with Alloc, I::E {
+        let xs: Buf<T> = Buf::new();
+        for x in iter { xs.push(x) }
+        Stack { xs }
+    }
+}
+
+impl<T> From<Stack<T>> for Buf<T> {
+    fn from(s: Stack<T>) -> Buf<T> with Alloc {
+        let Stack { xs } = s;
+        xs
+    }
+}
+
+fn main() -> usize with Alloc {
+    let a: [Int; 3] = [1, 2, 3];
+    let s = Stack::from_iter(a.iter().copied());
+    let b: Buf<Int> = Buf::from(s);
+    b.len()
+}
+
+//> outcome: value 3
+//> trace:
+```
+
+A conversion that drops elements says so on its `impl`: under `impl<T: owned + drops {Alloc}>`, a method `with Alloc` may drop a `T` (`From`'s `let _ = xs.pop()`), as an inherent method may (§19). An iterator parameter that owns memory (`v.into_iter()`) is dropped by `from_iter` once the loop ends: bound it `I: drops {Alloc}` and write `Alloc` after `I::E` in the impl's row (`with I::E, Alloc`), since destroying `I` takes the innermost capability of each effect its glue needs, and `I::E` at a `Buf`'s iterator is a `Free` the bound does not name (``error[R-DropRow]`` otherwise, R-DropRow clause 14). A function shaped like `std::sim::world`, which drops a result of its callback's type before returning another, bounds that type `T: drops {Alloc}` with `Alloc` in its row; `world`, `net_world` and `disk_world` do, so their bodies may return a `Buf`.
+
+```weir
+use std::buf::{Buf};
+use std::iter::{Iterator};
+use std::string::{String};
+
+trait FromIterator<T> {
+    fn from_iter<I: Iterator<Item = T>>(iter: I) -> Self with Alloc, I::E;
+}
+
+struct Stack<T> {
+    xs: Buf<T>,
+}
+
+impl<T: owned + drops {Alloc}> FromIterator<T> for Stack<T> {
+    fn from_iter<I: Iterator<Item = T> + drops {Alloc}>(iter: I) -> Stack<T> with I::E, Alloc {
+        let xs: Buf<T> = Buf::new();
+        for x in iter { xs.push(x) }
+        Stack { xs }
+    }
+}
+
+fn retry<T: drops {Alloc}>(make: fn() -> T, n: Int) -> T with Alloc {
+    let out = make();
+    for _ in 1..n {
+        out = make();
+    }
+    out
+}
+
+fn main() -> usize with Alloc {
+    let v: Buf<String> = Buf::new();
+    v.push(String::from_str("a"));
+    v.push(String::from_str("b"));
+    let s = Stack::from_iter(v.into_iter());
+    let b = retry(
+        || {
+            let b: Buf<Int> = Buf::new();
+            b.push(1);
+            b
+        },
+        3,
+    );
+    s.xs.len() +% b.len()
+}
+
+//> outcome: value 3
+//> trace:
+```
+
+## 18. A value leaves its box with `Box::into_inner`
+
+`*b` reads through a box and copies, so a payload that is not `copy` cannot move out by it (`error[W-Move]`). `Box::into_inner(b)` takes the owned box, frees its block and answers the payload, whose destructor does not run there: no `clone()` of the payload, and no placeholder value written in with `replace` (docs/research/unbox.md). Its `Free` comes from the row, as dropping `b` would take it. A list taken apart node by node:
+
+```weir
+struct Node {
+    v: Int,
+    next: Option<Box<Node>>,
+}
+
+fn sum(l: Option<Box<Node>>) -> Int with Free {
+    let acc = 0;
+    let cur = l;
+    while let Some(b) = cur {
+        let Node { v, next } = Box::into_inner(b);
+        acc = acc +% v;
+        cur = next;
+    }
+    acc
+}
+
+fn main() -> Int with Alloc {
+    let l = Some(Box::new(Node { v: 1, next: Some(Box::new(Node { v: 2, next: None })) }));
+    sum(l)
+}
+
+//> outcome: value 3
+//> trace:
+```
+
+## 19. One `impl` block for a container, its `drops` bound on the block
+
+A container over `T` writes its methods in one `impl<T: drops {Alloc}>` block: each method keeps the bound only where its row names `Alloc` (surface.md §10, decision 10066), so `push` and `new`, which allocate, are bounded and `len`, `get` and `pop`, which destroy no `T`, are not, and a caller of `len` needs no `Alloc`. A method that destroys a `T` (dropping a popped element, a `replace` over a slot) writes `with Alloc`; without it each call with a `T` that owns memory is ``error[R-TypeBound]``, whose message names the method and the edit. Two blocks, `impl<T>` for the methods without `Alloc` and the bounded one, are the same program and still valid.
+A method needing a bound the block does not give (`T: Eq` for one method) goes in an `impl` block of its own: an inherent method cannot add a `where` bound on its impl's parameter (``S-Name: `T` is a parameter of the enclosing `impl` ``). And `x.clone()` of a `T` cannot be served by a region-generic `Alloc in r`, so a method that would clone a key for its caller takes a closure that makes it instead (`HashMap::get_or_insert_from(&k, |k| (key, v))`). A cursor over the container's entries holds `&Buf<Entry<K, V>>`, not `&Self`, to yield two borrows of one entry, `(&e.k, &e.v)`: through `&Self` the field is no place an `Iterator` may lend from (R-HandOut).
+
+```weir
+use std::buf::{Buf};
+use std::string::{String};
+
+struct Stack<T> {
+    xs: Buf<T>,
+}
+
+impl<T: drops {Alloc}> Stack<T> {
+    fn new() -> Stack<T> with Alloc {
+        Stack { xs: Buf::new() }
+    }
+
+    fn push(&mut self, x: T) with Alloc {
+        self.xs.push(x)
+    }
+
+    fn drop_top(&mut self) with Alloc {
+        let _ = self.xs.pop();
+    }
+
+    fn len(&self) -> usize {
+        self.xs.len()
+    }
+}
+
+fn main() -> usize with Alloc {
+    let s: Stack<String> = Stack::new();
+    s.push(String::from_str("a"));
+    s.push(String::from_str("b"));
+    s.drop_top();
+    s.len()
+}
+
+//> outcome: value 1
+//> trace:
+```
+
+A container that moves `T` values between its own places, as a linked list's nodes do (`replace(&mut self.head, Some(Box::new(Node { val: v, next: old })))`), writes `impl<T: owned + drops {Alloc}>`: without `owned` a `T` may hold a borrow, and the move is refused, often at many lines at once (R-Loan, R-Store, R-Escape, R-ShapeStable). Each of those reports says what it refused, then that a value of `T` counts as holding a borrow unless its bound says `owned`, and suggests the bound at `T`'s declaration; where one bound causes several, each says how many. The Stack above needs none, since its `Buf` does the moving.
+
+An `Iterator` whose items borrow the container says so in its item type, `type Item = &T;`, and holds the container as a `&` field and its position as a `usize`; `next` copies that field into a local and borrows through it:
+
+```weir
+use std::buf::{Buf};
+use std::iter::{Iterator};
+use std::string::{String};
+
+struct Iter<T>: forget {
+    xs: &Buf<T>,
+    at: usize,
+}
+
+impl<T> Iterator for Iter<T> {
+    type Item = &T;
+
+    fn next(&mut self) -> Option<&T> {
+        let xs = self.xs;
+        let i = self.at;
+        if i < xs.len() {
+            self.at = i +% 1;
+            Some(&xs[i])
+        } else {
+            None
+        }
+    }
+}
+
+fn main() -> usize with Alloc {
+    let v: Buf<String> = Buf::new();
+    v.push(String::from_str("ab"));
+    v.push(String::from_str("c"));
+    let t: usize = 0;
+    let it = Iter { xs: &v, at: 0 };
+    for x in it { t +%= x.byte_len() };
+    t
+}
+
+//> outcome: value 3
+//> trace:
+```
+
+## 20. Text goes to its sink: a `BufferedWriter` for files, `&f"…"` for literals
+
+Each `Writer::write_all` is a write of the file, a system call natively, so writing a file a line or a number at a time costs a call each: a ray tracer writing 786,432 pixels as text made 786,433 `pwrite`s. `w.buffered()` makes the `Writer` a `std::fs::BufferedWriter`, which holds what it is given and writes 8 KiB at a time, with no allocation: the same file took 713, and the run 0.78 s where it had taken 1.24 s. `close` writes the rest and answers its error, and an abort past it drops what it held. Keep the `Writer` for positional writes (`write_at`, `read_at`, `size`), which a `BufferedWriter` does not have, and for data already whole in one buffer, which `write_all` writes in one call either way.
+
+A literal written only to go somewhere is borrowed: `&f"…"` is its text as a `Display` value, whose holes are evaluated where it is written and whose text is formatted straight into the sink, `out.write_fmt(&f"…")`, `s.push_fmt(&f"…")`, `println(&f"…")`, with no `String` and no `Alloc` (reference.md §1.6). `f"…"` alone builds the `String`, for a value that is kept.
+
+A hole formats itself as Rust's `format_spec` asks, `{n:04}`, `{b:02x}`, `{x:.3}`, `{v:?}`, `{name:<12}`, still straight into the sink (reference.md §1.6): a padded, hexadecimal or fixed-point piece needs no helper and no `String` of its own. `String::push_padded(x, width, fill)` and `push_fixed(x, digits)` remain for a width or precision computed at run time.
+
+```weir
+use std::fs::{Fs, Dir};
+use std::error::{ErrorKind};
+use std::memfs::{MemFs, root};
+
+// A line per number, formatted into the file's buffer: no `String`, no `Alloc`.
+fn save(dir: &Dir, n: usize) -> Result<Unit, ErrorKind> with Fs {
+    let out = dir.create(b"squares.txt")?.buffered();
+    for i in 0..n {
+        out.write_fmt(&f"{i *% i}\n")?;
+    }
+    out.close()
+}
+
+fn main() -> usize with Alloc, Loopback {
+    let bytes = 0;
+    with MemFs(slots()) {
+        if let Ok(dir) = root() {
+            if save(&dir, 100).is_ok() {
+                if let Ok(b) = dir.read_all(b"squares.txt") { bytes = b.len() }
+            }
+        }
+    };
+    bytes
+}
+
+//> outcome: value 454
+//> trace:
+```
+
+## 21. Flags are a `std::args` loop, logging is `Log` in the row
+
+A program reads its options with `std::args::Parser` (`Parser::from_env()` in `main`, `Parser::new(args)` in a test): `while let Some(arg) = p.next()? { … }`, `arg.is('j', "jobs")` for the two spellings of an option, `p.value_usize()?` or `p.value_with(f)?` for its value, and `other.unexpected()` for the error, whose text is what the user reads. The values are the arguments' own buffers, so a file list is a `Buf<Buf<u8>>` and nothing is copied. A single positional number is one line, `parse_arg_or(0, parse_int, 4)`, never a helper over `arg(i)`. Code that reports what it does has `Log` in its row and calls `info`, `warn` or `debug` with a `&f"…"`, which is formatted only when the handler enables the level; `main` picks the handler from the flags, as §7 says. A handler of your own is two clauses: `JsonLines` below writes each record as a line of JSON.
+
+```weir
+use std::args::{Error, Parser, Value};
+use std::buf::{Buf};
+use std::log::{Info, Level, Log, debug, info, warn};
+use std::string::{Display, Fmt, println, put_str, put_utf8_lossy};
+
+struct Config {
+    jobs: usize,
+    level: Level,
+    files: Buf<Buf<u8>>,
+}
+
+fn level(b: &[u8]) -> Result<Level, Str> {
+    Level::parse(b).ok_or("not a level")
+}
+
+// The flags `-j, --jobs N` and `-l, --log LEVEL`, then the files.
+fn config(p: &mut Parser) -> Result<Config, Error> with Alloc {
+    let c = Config { jobs: 1, level: Info, files: Buf::new() };
+    while let Some(arg) = p.next()? {
+        if arg.is('j', "jobs") {
+            c.jobs = p.value_usize()?
+        } else if arg.is('l', "log") {
+            c.level = p.value_with(level)?
+        } else {
+            match arg {
+                Value(f) => c.files.push(f),
+                other => return Err(other.unexpected()),
+            }
+        }
+    }
+    Ok(c)
+}
+
+fn work(c: &Config) with Log {
+    info(&f"{c.files.len()} files on {c.jobs} jobs");
+    for f in &c.files {
+        if f.len() == 0 { warn(&f"an empty name") } else { debug(&f"reading {f.as_bytes()}") }
+    }
+}
+
+// The message's bytes as a JSON string's contents: `"` and `\` escaped, a control byte as a space.
+struct Json {
+    b: &[u8],
+}
+
+impl Display for Json {
+    fn fmt(&self) with Fmt {
+        let run = 0usize;
+        for i in 0..self.b.len() {
+            let x = self.b[i];
+            if x != b'"' && x != b'\\' && 0x20 <= x { continue };
+            if run < i { put_utf8_lossy(&self.b[run..i]) };
+            put_str(if x == b'"' { "\\\"" } else if x == b'\\' { "\\\\" } else { " " });
+            run = i +% 1;
+        }
+        if run < self.b.len() { put_utf8_lossy(&self.b[run..]) }
+    }
+}
+
+// A handler of the program's own: each record as a line of JSON on standard output.
+handler JsonLines(max: Level) for Log with Stdout {
+    fn enabled(level, _) {
+        level <= self.max
+    }
+    fn record(level, target, message) {
+        let m = Json { b: message };
+        println(&f"{{\"level\":\"{level}\",\"target\":\"{target}\",\"msg\":\"{m}\"}}")
+    }
+}
+
+// A command line as the process would hand it over.
+fn argv(xs: &[Str]) -> Buf<Buf<u8>> with Alloc {
+    let out: Buf<Buf<u8>> = Buf::new();
+    for x in xs {
+        let a: Buf<u8> = Buf::new();
+        a.extend_from_str(*x);
+        out.push(a)
+    }
+    out
+}
+
+fn main() with Alloc, Stdout {
+    let line: [Str; 5] = ["-j4", "--log=debug", "a.txt", "", "b \"2\".txt"];
+    let p = Parser::new(argv(&line));
+    match config(&mut p) {
+        Ok(c) => with JsonLines(c.level) { work(&c) },
+        Err(e) => println(&f"error: {e}"),
+    };
+    let bad: [Str; 2] = ["--log", "loud"];
+    let p = Parser::new(argv(&bad));
+    if let Err(e) = config(&mut p) { println(&f"error: {e}") }
+}
+
+//> {"level":"INFO","target":"","msg":"3 files on 4 jobs"}
+//> {"level":"DEBUG","target":"","msg":"reading a.txt"}
+//> {"level":"WARN","target":"","msg":"an empty name"}
+//> {"level":"DEBUG","target":"","msg":"reading b \"2\".txt"}
+//> error: invalid value "loud" for --log: not a level
+//> outcome: value ()
+//> trace:
+```
+
+## 22. An error type shows itself through `Display`
+
+An error enum a program prints implements `std::string::Display`: its `fn fmt(&self) with Fmt` matches on `*self` and formats each variant with `(&f"…").fmt()`, the text going straight into whatever sink the caller formats into (§20), or `"…".fmt()` for a text with no hole. Each place that prints the error then writes `f"{e}"`, and no `String` is built to describe it; `impl Debug for E = DeriveDebug;` stays for tests (§6).
+
+```weir
+use std::string::{Display, Fmt, println};
+
+// Why a line could not be read; columns count from 0.
+enum BadLine: copy {
+    // A byte that is no digit, at its column.
+    NotDigit(usize, u8),
+    // A line with nothing on it.
+    Empty,
+}
+
+impl Display for BadLine {
+    fn fmt(&self) with Fmt {
+        match *self {
+            NotDigit(x, c) => (&f"column {x}: '{char::from(c)}' is no digit").fmt(),
+            Empty => "the line is empty".fmt(),
+        }
+    }
+}
+
+// The line's decimal digits as a number.
+fn number(b: &[u8]) -> Result<u64, BadLine> {
+    if b.len() == 0 { return Err(Empty) };
+    let n: u64 = 0;
+    for x in 0..b.len() {
+        let c = b[x];
+        if c < b'0' || b'9' < c { return Err(NotDigit(x, c)) };
+        n = n *% 10 +% u64::from(c -% b'0');
+    }
+    Ok(n)
+}
+
+// Prints the number on `line`, or why there is none.
+fn show(line: &[u8]) with Stdout {
+    match number(line) {
+        Ok(n) => println(&f"{n}"),
+        Err(e) => println(&f"bad line: {e}"),
+    }
+}
+
+fn main() with Stdout {
+    show(b"42");
+    show(b"4x");
+    show(b"");
+}
+
+//> 42
+//> bad line: column 1: 'x' is no digit
+//> bad line: the line is empty
+//> outcome: value ()
+//> trace:
+```
+
+## 23. A callback is a type parameter `P: Fn(A) -> R`
+
+A function that takes a function to call takes it as a type parameter, `P: Fn(&[u8]) -> Result<T, E>`, calls it as `parse(b)` and names `P::E` in its row: `P::E` is what the callback performs, and each caller supplies it (reference.md §3.8). The call is the bound's method, `parse.call(b)`, as Rust's `f(x)` is `Fn::call`'s, and its arguments are typed from the bound as a function's are. A parameter of type `fn(&[u8]) -> T with Alloc, Panic {panic: terminal}` puts the row in the type instead: every callback passed must fit that one row, and every function that passes a callback on repeats it in its own signature. Below, `solve`'s row names no `Panic`, though `first_plus_len` indexes with it: `main`, which passes it, supplies it.
+
+Write `P::E` before the `Alloc` a `T` is destroyed with, `with P::E, F::E, Alloc, Stdout`, as §17 writes `with I::E, Alloc`: destroying a `T` takes the innermost `Alloc` in scope, so with the callbacks' rows last, a callback that allocates (`bytes` below, `P::E` = {Alloc}) makes the destruction of `t` R-DropRow at the call.
+
+```weir
+use std::buf::{Buf};
+use std::string::{Display, println};
+
+// Parses `input` once, runs `part1` on what `parse` made and prints its answer, or why the
+// input could not be parsed.
+fn solve<T: drops {Alloc}, E: Display, A: Display, P: Fn(&[u8]) -> Result<T, E>, F: Fn(&T) -> A>(
+    input: &[u8],
+    parse: P,
+    part1: F,
+) with P::E, F::E, Alloc, Stdout {
+    match parse(input) {
+        Ok(t) => println(&f"part 1: {part1(&t)}"),
+        Err(e) => println(&f"bad input: {e}"),
+    }
+}
+
+// The input's bytes, in a buffer of their own.
+fn bytes(b: &[u8]) -> Result<Buf<u8>, Str> with Alloc {
+    if b.len() == 0 { return Err("the input is empty") };
+    let v: Buf<u8> = Buf::new();
+    v.extend_from_bytes(b);
+    Ok(v)
+}
+
+// The first byte plus how many there are.
+fn first_plus_len(v: &Buf<u8>) -> usize with Panic {
+    usize::from(v[0]) + v.len()
+}
+
+fn main() with Alloc, Panic, Stdout {
+    solve(b"ab", bytes, first_plus_len);
+    solve(b"", bytes, first_plus_len);
+    solve(b"abc", |b| -> Result<usize, Str> { Ok(b.len()) }, |n| *n * 2);
+}
+
+//> part 1: 99
+//> bad input: the input is empty
+//> part 1: 6
+//> outcome: value ()
+//> trace:
+```
+
+A generic function may pass its callbacks on unchanged, `solve(input, parse, part1)`. What does not check yet: a function that adapts a callback by wrapping it in a closure of its own, `|b| { let r: Result<T, BadInput> = Ok(parse(b)); r }` to hand a parser that cannot fail where a fallible one is taken, is refused (R-Store at the call, R-Canon at `parse(b)`), so give such a caller a parser that answers the `Result` itself.
+
+## 24. A callback that can fail answers a `Result`
+
+A callback that can fail answers `Result<T, E>`, and the function that calls it reads the answer with `match` or passes it on with `?`. A `Throw<E>` in the callback's row does not reach that function: under `P: Fn`, the throw is part of `P::E`, which the function's caller supplies, so a `catch(|| parse(b))` the function writes around the call never sees it, and the error lands in the caller's handler instead (a `catch` in `main` around the call of `solve`). With a `fn(&[u8]) -> T with Throw<E>` parameter the function can catch it, but every caller's row repeats the `Throw<E>` (§23), and `catch(|| parse(b))` with a borrowed argument is refused today (R-Loan), leaving a `handler` of the function's own. The `Result` says in the type what can go wrong.
+
+A closure passed as the callback uses `?` as a function does: the bound fixes its result as the `Result`, and `?` returns the `Err` from the closure (`doubled` below; reference.md §3.8). A fold that can fail is the same loop as `total`'s, `?` in its body: std's `try_fold` takes a step that writes its accumulator in place and answers `Ok(())`, which is no shorter than the loop.
+
+```weir
+use std::string::{println};
+
+// The sum of what `parse` reads from each of `words`, or the first word's error.
+fn total<P: Fn(Str) -> Result<u64, Str>>(words: &[Str], parse: P) -> Result<u64, Str> with P::E {
+    let t: u64 = 0;
+    for w in words { t = t +% parse(*w)? };
+    Ok(t)
+}
+
+// A word's decimal digits as a number.
+fn number(s: Str) -> Result<u64, Str> {
+    let b = s.as_bytes();
+    if b.len() == 0 { return Err("an empty word") };
+    let n: u64 = 0;
+    for i in 0..b.len() {
+        let c = b[i];
+        if c < b'0' || b'9' < c { return Err("a byte that is no digit") };
+        n = n *% 10 +% u64::from(c -% b'0');
+    }
+    Ok(n)
+}
+
+// Prints the total of `words`, or why there is none.
+fn show(words: &[Str]) with Stdout {
+    match total(words, number) {
+        Ok(t) => println(&f"total {t}"),
+        Err(e) => println(&f"bad input: {e}"),
+    }
+}
+
+// Prints twice the total of `words`, its callback a closure whose `?` returns from it.
+fn doubled(words: &[Str]) with Stdout {
+    match total(words, |w| Ok(number(w)? *% 2)) {
+        Ok(t) => println(&f"doubled {t}"),
+        Err(e) => println(&f"bad input: {e}"),
+    }
+}
+
+fn main() with Stdout {
+    show(&["12", "30"]);
+    show(&["12", "3x"]);
+    doubled(&["4", "5"]);
+    doubled(&["4", ""]);
+}
+
+//> total 42
+//> bad input: a byte that is no digit
+//> doubled 18
+//> bad input: an empty word
+//> outcome: value ()
+//> trace:
+```
+
+Many such answers, one per item, are collected with `it.try_collect()`, a `Result<Buf<T>, E>`: the items in order, or the first `Err`, after which nothing more is pulled and what was collected is destroyed. `words.map(|w| number(w)).try_collect()?` is Rust's `collect::<Result<Vec<_>, _>>()?`; `try_collect` is `std::iter`'s function, a method of every `Iterator` that declares none of the name.
+
+## 25. Native speed is measured natively, by Weir line
+
+The interpreter's speed says nothing of native code's: measure a build of `weir build -O`. `-g` adds DWARF line tables in Weir lines, so after `perf record`, `perf annotate` shows each instruction under the Weir line it came from, where a build without `-g` gives `perf report` only the function (`w.fn_paths.1`, as native code names a Weir function). `weir build -O --remarks` names, beside it, each loop the vectorizer met at its Weir line (`sum.weir:4:5: remark: vectorized loop (vectorization width: 4, interleaved count: 2)`, or `loop not vectorized: Cannot vectorize early exit loop` for a search), and `perf stat -e instructions:u` compares two forms of one loop (§1). For a recursive count of lattice paths:
+
+```sh
+weir build -O -g paths.weir -o paths
+perf record ./paths
+perf annotate --stdio w.fn_paths.1
+```
+
+```text
+         : 7    fn paths(x: u64, y: u64) -> u64 with Panic {
+         : 8    if x == 0 || y == 0 {
+    2.92 :   2470:   push   %r15
+    …
+   11.89 :   2486:   test   %dl,%cl
+    0.00 :   2488:   je     24b2 <w.fn_paths.1+0x42>
+         : 19   return 1
+         : 20   };
+         : 21   let right = paths(x - 1, y);
+    5.55 :   248a:   lea    -0x1(%rdi),%rax
+    …
+    5.46 :   2497:   call   2470 <w.fn_paths.1>
+    1.82 :   249c:   mov    %rax,%r15
+         : 28   let up = paths(x, y - 1);
+    …
+    5.13 :   24a8:   call   2470 <w.fn_paths.1>
+         : 33   right + up
+    3.64 :   24ad:   add    %r15,%rax
+    0.00 :   24b0:   jb     24b8 <w.fn_paths.1+0x48>
+```
+
+The `jb` under `right + up` is the overflow check `Panic` asks for, its panic path out of line. `weir test --native` builds at `-O0`: time a hot path in a `weir build -O` binary, not in a native test (§6).
+
+## 26. Compile-time checks are `const _`; a fieldless variant from its binder
+
+A puzzle's examples, or any fact the program should never compile without, are a function that panics when one fails and a `const _` that calls it (reference.md §5.10). Every `const` is evaluated while the program compiles, so `weir check`, `weir run`, `weir test` and `weir build` each stop at a wrong example, and nothing can name a `const _`: it draws no `S-UnusedItem`, nor do the functions only it calls, and a module may hold several. A `const` with a name nothing reads is evaluated just the same, but warned of.
+
+```weir
+fn score(line: &[u8]) -> Int {
+    let s = 0;
+    for i in 0..line.len() { if line[i] == b'#' { s = s +% 1 } };
+    s
+}
+
+// The puzzle's examples, checked while the program compiles.
+fn examples() -> Unit with Panic {
+    if score(b"#.#") != 2 { Panic.panic("score of `#.#` is not 2") }
+    if score(b"...") != 0 { Panic.panic("score of `...` is not 0") }
+}
+
+const _: Unit = examples();
+
+fn main() -> Int {
+    score(b"##.#")
+}
+
+//> outcome: value 3
+//> trace:
+```
+
+A wrong example stops the program before it runs:
+
+```weir
+fn score(line: &[u8]) -> Int {
+    let s = 0;
+    for i in 0..line.len() { if line[i] == b'#' { s = s +% 1 } };
+    s
+}
+
+fn examples() -> Unit with Panic {
+    if score(b"#.#") != 3 { Panic.panic("score of `#.#` is not 3") }
+}
+
+const _: Unit = examples();
+
+fn main() -> Int {
+    score(b"##.#")
+}
+
+//> error[R-Comptime]: evaluating `_` halts: "score of `#.#` is not 3"
+//>   --> main.weir:11:1
+//>    |
+//> 11 | const _: Unit = examples();
+//>    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+//> note: the panic site
+//>   --> main.weir:8:29
+//>    |
+//>  8 |     if score(b"#.#") != 3 { Panic.panic("score of `#.#` is not 3") }
+//>    |                             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+```
+
+The check runs at compile time, so what it calls runs there too: within the package any function whose row the compile-time root supplies (`Alloc`, `Free`, `Panic`), and of another package, std's included, only one that package declares `pub const fn`. Calling another is `error[R-Comptime]` at the call, `` `Type::method` of package `std` runs at compile time here, but its interface does not mark it `const fn` ``: write the step out (a `match` for an `Option`), or check it from a test instead.
+
+Reflection builds a variant from its `comptime for` binder with a reflected literal: `[v] {}` is the variant `v` itself where no variant of the type has a payload field, and `[v] { [f]: e }` builds one that has fields, `e` evaluated once per field (reference.md §5.11). The type is a concrete one: a `reflect` bound promises nothing of payloads, so a generic function writes the second form.
+
+```weir
+enum Colour: copy {
+    R,
+    O,
+    Y,
+    G,
+    B,
+    V,
+}
+
+impl Colour {
+    fn by_initial(c: u8) -> Option<Colour> {
+        comptime for v in variants::<Colour>() {
+            if v.name.as_bytes()[0] | 0x20 == c { return Some([v] {}) }
+        };
+        None
+    }
+}
+
+fn main() -> Int {
+    match Colour::by_initial(b'g') {
+        Some(Colour::G) => 1,
+        _ => 0,
+    }
+}
+
+//> outcome: value 1
+//> trace:
+```
+
+A reflected name is never empty, so `v.name.as_bytes()[0]` needs no test, written in place as here or through a `let` (reference.md §5.11).
+
+## 27. A fork-join is a scope over the executor in scope
+
+Tasks that write their results in place, and are all done before the code after them reads those, are a scope: `with Scope(open()) { … }` around the `fork`s, under the caller's executor, never a `Pool` installed for the occasion (§7) and never a `Join` each only to wait. The `with` ends once every task has, so the tasks borrow, even mutably, what is bound outside it. A helper that forks into its caller's scope takes `Fork` in its row, not `Tasks`, and names what its tasks borrow with `inside`: a borrow parameter, or a callback parameter its tasks call (`inside(f)`: what `f` captures outlives the scope). A helper that opens its own scope around its forks (a parallel loop over a callback) names nothing. Either way the callback runs in a task, so, as a task's own code, it may wait or abort only through the executor that task runs under, the caller's `Tasks` however many scopes the helpers nest (a nested loop, a `yield_now`, a send that waits); an op of another handler it performs inside itself, and a helper that installs an executor of its own leaves its callback no edge at all. `Scope` is the one handler a library installs itself: it chooses no policy, it is the block's extent. Code that needs a task's value uses a `Join` (tutorial lesson 15).
+
+```weir
+use std::task::{Fork, Pool, Scope};
+
+// Adds `k` to `*out` in a task of the caller's scope.
+fn add_in(out: &Atomic<Int>, k: Int) with Fork inside(out) {
+    fork(|| {
+        let _ = out.fetch_add(k, SeqCst);
+    })
+}
+
+fn main() -> Int with Alloc, Reactor, Sys, Threads {
+    let total = atomic(0);
+    with Pool(slots(), 2, atomic(false)) {
+        with Scope(open()) { for k in 1..=4 { add_in(&total, k) } };
+        event("all added")
+    };
+    total.load(SeqCst)
+}
+
+//> outcome: value 10
+//> trace: all added
+```
+
+## 28. A doc example is a whole program, written where a run says more than the sentence
+
+A ` ```weir ` block in a doc comment is a program `weir test` runs (`cargo test --test std` for std's; surface.md §15), so it is written whole, as a reader would save it to `main.weir`: nothing is added to it. First its `use` lines, the documented item's module among them (a prelude type's methods need none). Then `fn main() -> T`, `T` a type the outcome line prints in full (`Int`, `usize`, `Bool`; an `Option` prints as `Some(..)`), with the row its body uses, exactly: none for pure code, since rows are written, never inferred, and `R-UnusedCap` refuses one capability too many. Then a blank line and the `//> ` lines `weir run` prints for it, `outcome:` and `trace:`. Its run is `weir test`'s, whose wall clock reads one fixed instant on every run, so an example does not print the time it reads: `weir run` would print another.
+Code that touches files runs under `std::memfs::MemFs`, the simulated tree (std/fs.weir's module example), so it shows the same thing under `weir run` as under `weir test`, whose run reads the working directory's files and writes only an overlay; a program that must not run, a server or one whose `weir run` would write the host's files, is ` ```weir no_run `, only checked, with no `//> ` lines; a refusal the reader should see is ` ```weir error R-Loan `, refused by exactly that rule in the block itself (std/option.weir's `as_mut`).
+A `with` of `MemFs`, `Pool` or `Evented` answers `Unit`, so an example computes its result into a local bound before the `with` and answers that (`let n = 0; with MemFs(slots()) { … n = … }; n`); `slots()` takes `Alloc`, which `main`'s row then names, under `Pool` too.
+An example is the reference's, not a test: write one where a run shows what the sentence cannot (the handler or row a call needs, methods used together, an edge's result, a refusal), and none where the sentence already says everything (`is_some`, `len`); the cases belong in tests/std. It shows one value, which `main` answers (`usize` for a length) and the sentence before the block names; several values are `event` or `println` lines, never a `Bool` `&&` chain or digits packed into a number. That sentence ends in ":" and says what the run shows, or is left out where the item's own doc already says it. In the comment each line is written after `/// ` (`//! ` in a module's), the fence included. `Buf::push`'s example, as `weir test` runs it, with the length it answers:
+
+```weir
+use std::buf::{Buf};
+
+fn main() -> usize with Alloc {
+    let b: Buf<Int> = Buf::new();
+    b.push(1);
+    b.push(2);
+    b.len()
+}
+
+//> outcome: value 2
+//> trace:
+```
+
+## 29. A program's own effects: a policy its caller picks, a failure that ends the work
+
+Declare an effect of the program's own where one of three things holds, and keep the rest plain functions over data:
+
+- **A policy the code using it should not know, chosen once by its caller**: the store a search keeps its distances in, the bound that guides it, the instruction set a hot loop is built for (§9's `Wide` and `Narrow`). The operations the code needs are an effect, each policy a handler, and the handler is installed where the choice is made. The code is compiled once per handler (design.md §3.2), so each operation is a direct call with no test of which policy holds; an `enum` of policies matched at every operation pays a branch each time, and a policy handed down as a parameter repeats in every signature between the choice and its use. Traits are effects underneath (design.md decision 13), so a handler costs what a generic does in Rust.
+- **A failure that ends the work**: a helper that cannot go on throws, with `Throw<E>` in its row and `throw(e)` where it fails, its calls read as statements, and the one caller that wants a value writes `catch(|| …)`. A helper answering `Option<Unit>` or `Result<Unit, E>` only for its callers to write `?` carries the failure in every signature and ends every path in `Some(())`. §24's rule is the other side of this: a callback handed to another function answers a `Result`, since a throw from it lands in that function's caller.
+- **A sink**: what the code reports goes to `Log` (§21), progress or results as they come to a handler of the program's own.
+
+A parse, a matrix product, a search with one way to keep what it has seen (code whose inputs are its arguments and whose result is its value) stays a function. The search below counts the fewest increments and doublings from 1 to a number; it keeps its distances in a table when it reaches a good part of the numbers and in a hash map when it reaches few of many, chosen once by `fewest`:
+
+```weir
+use std::buf::{Buf};
+use std::map::{HashMap};
+use std::string::{println};
+
+// The fewest steps a search has found to each place.
+effect Seen {
+    // Records `d` steps to place `p` unless as few are known; whether it did.
+    fallible fn improve(p: usize, d: u32) -> Bool;
+}
+
+// A table over every place, for a search that reaches most of them.
+handler Table(mut best: &mut Buf<u32>) for Seen with Panic {
+    fn improve(p, d) {
+        let better = d < self.best[p];
+        if better { self.best[p] = d };
+        better
+    }
+}
+
+// A hash map of the places reached, for a search that reaches few of many.
+handler Sparse(best: &mut HashMap<usize, u32>) for Seen with Alloc {
+    fn improve(p, d) {
+        let b = self.best.get_or_insert(p, u32::MAX);
+        let better = d < *b;
+        if better { *b = d };
+        better
+    }
+}
+
+// The fewest increments and doublings that take 1 to `goal`, passing no number above `limit`.
+fn steps(goal: usize, limit: usize) -> Option<u32> with Seen, Alloc, Panic {
+    let (now, next): (Buf<usize>, Buf<usize>) = (Buf::new(), Buf::new());
+    now.push(1);
+    improve(1, 0);
+    let d: u32 = 0;
+    while !now.is_empty() {
+        for p in &now {
+            if *p == goal { return Some(d) };
+            for q in [*p + 1, *p * 2].iter().copied() {
+                if q <= limit && improve(q, d + 1) { next.push(q) }
+            }
+        }
+        now.clear();
+        let t = now;
+        now = next;
+        next = t;
+        d += 1
+    }
+    None
+}
+
+// The table where the search reaches a good part of the numbers, else the map: chosen once.
+fn fewest(goal: usize, limit: usize) -> Option<u32> with Alloc, Panic {
+    if limit <= 1 << 16 {
+        let best: Buf<u32> = Buf::new();
+        best.resize(limit + 1, u32::MAX);
+        with Table(&mut best) { steps(goal, limit) }
+    } else {
+        let best: HashMap<usize, u32> = HashMap::new();
+        with Sparse(&mut best) { steps(goal, limit) }
+    }
+}
+
+fn main() with Alloc, Panic, Stdout {
+    println(&f"{fewest(100, 1000):?}");
+    println(&f"{fewest(100, 1 << 40):?}");
+}
+
+//> Some(8)
+//> Some(8)
+//> outcome: value ()
+//> trace:
+```
+
+A test runs the same `steps` under each handler and compares the answers; a handler that counts what it records and passes each operation on (`handler Counted for Seen with Seen`, as `std::log`'s `Filter` is for `Log`) measures the search without touching it. The failure below ends the wiring of a chain at the first light given a third wire. `wire` and `chain` have `Throw<Broken>` in their rows, so `chain` calls `wire` as a statement, and `show`, the one caller that wants the outcome as a value, catches:
+
+```weir
+use std::result::{catch};
+use std::string::{println};
+
+// Why wires make no chain of lights.
+enum Broken: copy {
+    // A light given a third wire: a light of a chain has at most two.
+    Crowded(usize),
+}
+
+// Wires light `id` once more, or throws why it cannot be.
+fn wire(wires: &mut [u8; 8], id: usize) with Throw<Broken>, Panic {
+    if wires[id] == 2 { throw(Crowded(id)) };
+    wires[id] += 1
+}
+
+// The wires each light of `pairs` has, each pair wired to each other.
+fn chain(pairs: &[(usize, usize)]) -> [u8; 8] with Throw<Broken>, Panic {
+    let wires = [0u8; 8];
+    for p in pairs {
+        let (a, b) = *p;
+        wire(&mut wires, a);
+        wire(&mut wires, b)
+    }
+    wires
+}
+
+// Prints how many lights end the chain `pairs` makes, or why it makes none.
+fn show(pairs: &[(usize, usize)]) with Panic, Stdout {
+    match catch(|| chain(pairs)) {
+        Ok(w) => {
+            let ends = 0;
+            for i in 0..8 { if w[i] == 1 { ends += 1 } };
+            println(&f"{ends} ends")
+        },
+        Err(Crowded(id)) => println(&f"light {id} has a third wire"),
+    }
+}
+
+fn main() with Panic, Stdout {
+    show(&[(0, 1), (1, 2), (2, 3)]);
+    show(&[(0, 1), (1, 2), (1, 3)]);
+}
+
+//> 2 ends
+//> light 1 has a third wire
+//> outcome: value ()
+//> trace:
+```

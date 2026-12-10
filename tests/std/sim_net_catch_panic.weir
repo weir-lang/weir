@@ -1,0 +1,59 @@
+// An in-program seed sweep counts its failing seeds (flagship gap 93, decision 5399):
+// `net_world`'s `Panic` declares `panic: raise`, so `catch_panic` wraps a world and a seed whose
+// session panics is an `Err` the sweep counts, not the end of the sweep. Of seeds 1 to 6, seeds
+// 3 and 6 leave a task waiting in `accept` for a connection no task makes, a deadlock:
+// `net_world` cancels the task (its guard closes the listener) and panics. The others close the
+// listener and answer 1. (`s % 3` would not do in the body: under `catch_panic` its `Panic`
+// raises, an abort edge outside the body's envelope.)
+use std::net::{Addr, Net, listen, accept, close};
+use std::panic::{catch_panic};
+use std::sim::{net_world, Network, Draws};
+
+const PORT: u16 = 18431;
+
+// Waits in `accept` on `l`, which it owns, for a connection no task makes.
+fn waiter(l: Fd) with Net portable {
+    {
+        if let Ok(c) = accept(&l) {
+            close(c);
+        }
+    } on_abort {
+        close(l);
+    };
+    close(l);
+}
+
+// One session: 1, leaving a task that waits forever when `stuck`.
+fn session(stuck: Bool) -> Int with Net portable {
+    match listen(Addr::loopback(PORT), 8) {
+        Ok(l) => {
+            if stuck {
+                spawn(move(l on_abort {
+                    close(l);
+                }) || -> Unit { waiter(l) });
+            } else {
+                close(l);
+            };
+            1
+        },
+        Err(_) => 0,
+    }
+}
+
+fn main() -> Int with Alloc, Loopback {
+    let failed = 0;
+    let passed = 0;
+    let s = 1;
+    while s <= 6 {
+        let net = Network { fail: 0, short: 0, latency: 0, cut: 0 };
+        match catch_panic(|| net_world(0, Draws::Seed(s), net, || session(s == 3 || s == 6))) {
+            Ok(n) => passed = passed +% n,
+            Err(_) => failed = failed +% 1,
+        };
+        s +%= 1
+    };
+    failed *% 10 +% passed
+}
+
+//> outcome: value 24
+//> trace:

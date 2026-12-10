@@ -1,0 +1,236 @@
+// `std::calendar` (decisions 10554–10556): known dates (1970-01-01 is day 0 and a
+// Thursday, 2000-02-29, 1900 and 2100 not leap), the limits of the range, `Timestamp`'s
+// arithmetic at `MIN` and `MAX`, and days to dates and back against a day-by-day walk with its
+// own month table: December to the next year's end around 1900, 2000, 2100 and 2400 (every
+// month boundary and leap rule), years 1 and 9999 and the ends of the range here, a test each
+// (the interpreter's million steps a run walk about 2 000 days), and every day from year 1 to
+// 9999 in `full_range`, which tests/native.rs runs natively as `main`.
+use std::buf::{Buf};
+use std::test::{assert, assert_eq, assert_none, assert_some};
+use std::calendar::{Date, DateTime, Friday, Monday, Saturday, Sunday, Thursday, Time, Timestamp, Tuesday, Wednesday, days_in_month, is_leap_year};
+use std::time::{Duration};
+
+// The walk's own calendar: a date, one day at a time.
+struct Day: copy forget {
+    y: Int,
+    m: u8,
+    d: u8,
+}
+
+impl Day {
+    fn next(&mut self) {
+        let leap = self.y % 4 == 0 && (self.y % 100 != 0 || self.y % 400 == 0);
+        let len: u8 = match self.m {
+            2 => if leap { 29 } else { 28 },
+            4 | 6 | 9 | 11 => 30,
+            _ => 31,
+        };
+        if self.d < len {
+            self.d +%= 1
+        } else if self.m < 12 {
+            self.m +%= 1;
+            self.d = 1
+        } else {
+            self.y +%= 1;
+            self.m = 1;
+            self.d = 1
+        }
+    }
+}
+
+// Walks `n` days from day `k` (whose date is `start`), checking both conversions at each;
+// answers how many agreed.
+fn walk(k: Int, start: Day, n: Int) -> Int with Panic {
+    let day = start;
+    let ok = 0;
+    for i in 0..n {
+        let want = Date::new(day.y, day.m, day.d).expect("the walk's dates are valid");
+        let got = Date::from_unix_days(k +% i).expect("in range");
+        if got == want && want.unix_days() == k +% i { ok +%= 1 };
+        day.next()
+    };
+    ok
+}
+
+// Every day from 0001-01-01 to 9999-12-31: 3 652 059 days.
+fn full_range() -> Int with Panic {
+    if walk(-719162, Day { y: 1, m: 1, d: 1 }, 3652059) == 3652059 { 1 } else { 0 }
+}
+
+fn date(y: Int, m: u8, d: u8) -> Date with Panic {
+    Date::new(y, m, d).expect("a valid date")
+}
+
+fn known() with Panic, Alloc {
+    let epoch = date(1970, 1, 1);
+    assert_eq(epoch, Date::UNIX_EPOCH);
+    assert_eq(epoch.unix_days(), 0);
+    assert_eq(epoch.weekday(), Thursday);
+    assert_eq(date(2000, 2, 29).unix_days(), 11016);
+    assert_eq(date(2000, 2, 29).weekday(), Tuesday);
+    assert_eq(date(1, 1, 1).unix_days(), -719162);
+    assert_eq(date(1, 1, 1).weekday(), Monday);
+    assert_eq(date(9999, 12, 31).unix_days(), 2932896);
+    assert_eq(date(9999, 12, 31).weekday(), Friday);
+    assert_eq(date(2026, 11, 26).weekday(), Thursday);
+    assert_eq(date(1969, 12, 31).unix_days(), -1);
+    assert_eq(date(1969, 12, 31).weekday(), Wednesday);
+    assert_eq(date(0, 3, 1).weekday(), Wednesday);
+    assert_eq(date(-1, 12, 31).unix_days(), -719529);
+    assert_eq(date(2000, 1, 1).weekday(), Saturday);
+    assert_eq(date(2023, 1, 1).weekday(), Sunday);
+    assert_none(Date::new(2023, 2, 29));
+    assert_none(Date::new(1900, 2, 29));
+    assert_none(Date::new(2100, 2, 29));
+    assert_none(Date::new(2024, 4, 31));
+    assert_none(Date::new(2024, 13, 1));
+    assert_none(Date::new(2024, 0, 1));
+    assert_none(Date::new(2024, 1, 0));
+    assert(is_leap_year(2000) && is_leap_year(2024) && is_leap_year(0) && is_leap_year(-4), "leap");
+    assert(
+        !is_leap_year(1900) && !is_leap_year(2100) && !is_leap_year(2023) && !is_leap_year(-1),
+        "not leap",
+    );
+    assert_eq(days_in_month(2024, 2), Some(29));
+    assert_eq(days_in_month(2023, 2), Some(28));
+    assert_eq(days_in_month(2023, 9), Some(30));
+    assert_eq(days_in_month(2023, 12), Some(31));
+    assert_none(days_in_month(2023, 0));
+    assert_none(days_in_month(2023, 13));
+    assert_eq(date(2000, 12, 31).day_of_year(), 366);
+    assert_eq(date(2001, 3, 1).day_of_year(), 60);
+    assert_eq(date(2001, 1, 1).day_of_year(), 1);
+    assert_eq(Sunday.number_from_monday(), 7);
+    assert_eq(Sunday.number_from_sunday(), 1);
+    assert_eq(Saturday.number_from_sunday(), 7);
+    assert_eq(Wednesday.name(), "Wednesday");
+    assert_eq(Wednesday.short_name(), b"Wed");
+    assert_eq(assert_some(date(2024, 2, 28).checked_add_days(1)), date(2024, 2, 29));
+    assert_eq(assert_some(date(2024, 3, 1).checked_add_days(-1)), date(2024, 2, 29));
+    let d = date(2026, 11, 26);
+    assert_eq(d.year(), 2026);
+    assert_eq(d.month(), 11);
+    assert_eq(d.day(), 26);
+    assert_eq(f"{d}".as_bytes(), b"2026-11-26");
+    assert_eq(f"{date(12345, 1, 1)}".as_bytes(), b"+012345-01-01");
+    assert_eq(f"{date(-1, 12, 31)}".as_bytes(), b"-000001-12-31");
+    assert_eq(f"{date(0, 1, 1)}".as_bytes(), b"0000-01-01");
+}
+
+fn limits() with Panic, Alloc {
+    assert_eq(f"{Date::MIN}".as_bytes(), b"-292277022657-01-28");
+    assert_eq(f"{Date::MAX}".as_bytes(), b"+292277026596-12-03");
+    assert_eq(assert_some(Date::from_unix_days(-106751991167300)), Date::MIN);
+    assert_eq(assert_some(Date::from_unix_days(106751991167299)), Date::MAX);
+    assert_none(Date::from_unix_days(-106751991167301));
+    assert_none(Date::from_unix_days(106751991167300));
+    assert_none(Date::new(-292277022657, 1, 27));
+    assert_none(Date::new(292277026596, 12, 4));
+    assert_none(Date::MAX.checked_add_days(1));
+    assert_none(Date::MIN.checked_add_days(-1));
+    assert_none(Date::MIN.checked_add_days(Int::MIN));
+    assert_eq(Date::MIN.unix_days(), -106751991167300);
+    assert_eq(Date::MAX.unix_days(), 106751991167299);
+    assert_eq(Timestamp::MIN.as_secs(), -9223372036854720000);
+    assert_eq(Timestamp::MAX.as_secs(), 9223372036854719999);
+    assert_eq(Timestamp::MIN.to_date_time().date(), Date::MIN);
+    assert_eq(Timestamp::MAX.to_date_time().date(), Date::MAX);
+    assert_eq(f"{Timestamp::MAX}".as_bytes(), b"+292277026596-12-03T23:59:59.999999999Z");
+    assert_eq(Timestamp::MAX.to_date_time().to_timestamp(), Timestamp::MAX);
+    assert_eq(Timestamp::MIN.to_date_time().to_timestamp(), Timestamp::MIN);
+    assert_none(Timestamp::from_secs(-9223372036854720001));
+    assert_none(Timestamp::from_secs(9223372036854720000));
+    assert_none(Timestamp::new(0, 1000000000));
+    assert_eq(Timestamp::from_nanos(Int::MIN).as_secs(), -9223372037);
+    assert_eq(Timestamp::from_millis(Int::MAX).subsec_nanos(), 807000000);
+}
+
+fn moments() with Panic, Alloc {
+    let t = Timestamp::from_nanos(-1);
+    assert_eq(t.as_secs(), -1);
+    assert_eq(t.subsec_nanos(), 999999999);
+    assert_eq(f"{t}".as_bytes(), b"1969-12-31T23:59:59.999999999Z");
+    assert_eq(f"{Timestamp::from_millis(-1500)}".as_bytes(), b"1969-12-31T23:59:58.500Z");
+    assert_eq(f"{Timestamp::UNIX_EPOCH}".as_bytes(), b"1970-01-01T00:00:00Z");
+    let dt = assert_some(Timestamp::new(1795717241, 483100000)).to_date_time();
+    assert_eq(f"{dt}".as_bytes(), b"2026-11-26T18:20:41.483100Z");
+    assert_eq(f"{dt.time()}".as_bytes(), b"18:20:41.483100");
+    assert_eq(dt.time().hour(), 18);
+    assert_eq(dt.time().minute(), 20);
+    assert_eq(dt.time().second(), 41);
+    assert_eq(dt.time().nanosecond(), 483100000);
+    let made = DateTime::new(date(2026, 11, 26), Time::new(18, 20, 41, 483100000).expect("a time"));
+    assert_eq(made, dt);
+    assert_eq(made.to_timestamp().as_secs(), 1795717241);
+    assert_none(Time::new(24, 0, 0, 0));
+    assert_none(Time::new(23, 60, 0, 0));
+    assert_none(Time::new(23, 59, 60, 0));
+    assert_none(Time::new(23, 59, 59, 1000000000));
+    assert_eq(f"{Time::MIDNIGHT}".as_bytes(), b"00:00:00");
+    let tiny = Time::new(1, 2, 3, 4).expect("a time");
+    assert_eq(f"{tiny}".as_bytes(), b"01:02:03.000000004");
+    // Arithmetic carries across seconds and saturates at the range.
+    let a = assert_some(Timestamp::new(10, 900000000));
+    let b = assert_some(a.checked_add(Duration::from_millis(200)));
+    assert_eq(b.as_secs(), 11);
+    assert_eq(b.subsec_nanos(), 100000000);
+    assert_eq(assert_some(b.checked_sub(Duration::from_millis(200))), a);
+    assert_eq(assert_some(a.checked_add(Duration::from_millis(-1000))).subsec_nanos(), 900000000);
+    assert_eq(b.duration_since(a), Duration::from_millis(200));
+    assert_eq(a.duration_since(b), Duration::from_millis(-200));
+    assert_none(Timestamp::MAX.checked_add(Duration::NANOSECOND));
+    assert_eq(Timestamp::MAX.saturating_add(Duration::NANOSECOND), Timestamp::MAX);
+    assert_none(Timestamp::MIN.checked_sub(Duration::NANOSECOND));
+    assert_eq(Timestamp::MIN.saturating_sub(Duration::NANOSECOND), Timestamp::MIN);
+    assert_eq(Timestamp::MIN.saturating_add(Duration::MIN), Timestamp::MIN);
+    assert_eq(Timestamp::MAX.saturating_sub(Duration::MIN), Timestamp::MAX);
+    assert_eq(Timestamp::MAX.duration_since(Timestamp::MIN), Duration::MAX);
+    assert_eq(Timestamp::MIN.duration_since(Timestamp::MAX), Duration::MIN);
+    assert_none(Timestamp::MAX.checked_duration_since(Timestamp::MIN));
+    assert(Timestamp::MIN < a && a < b && b < Timestamp::MAX, "ordered");
+    let out: Buf<u8> = Buf::new();
+    dt.append_to(&mut out);
+    out.push(b' ');
+    dt.date().append_to(&mut out);
+    out.push(b' ');
+    dt.time().append_to(&mut out);
+    out.push(b' ');
+    Timestamp::UNIX_EPOCH.append_to(&mut out);
+    assert_eq(
+        out.as_bytes(),
+        b"2026-11-26T18:20:41.483100Z 2026-11-26 18:20:41.483100 1970-01-01T00:00:00Z",
+    );
+}
+
+// December to January of 1899–1900, 2099–2100 and 2399–2400: 1900 and 2100 not leap, 2400 leap.
+#[test]
+fn turns_of_centuries() with Panic, Free {
+    assert_eq(walk(-25598, Day { y: 1899, m: 12, d: 1 }, 397), 397);
+    assert_eq(walk(47451, Day { y: 2099, m: 12, d: 1 }, 397), 397);
+    assert_eq(walk(157023, Day { y: 2399, m: 12, d: 1 }, 397), 397);
+}
+
+#[test]
+fn first_and_last_years() with Panic, Free {
+    assert_eq(walk(-719162, Day { y: 1, m: 1, d: 1 }, 366), 366);
+    assert_eq(walk(2932532, Day { y: 9999, m: 1, d: 1 }, 365), 365);
+}
+
+#[test]
+fn ends_of_the_range() with Panic, Free {
+    assert_eq(walk(-106751991167300, Day { y: -292277022657, m: 1, d: 28 }, 400), 400);
+    let top = assert_some(Date::MAX.checked_add_days(-399));
+    let from = Day { y: top.year(), m: top.month(), d: top.day() };
+    assert_eq(walk(top.unix_days(), from, 400), 400);
+}
+
+fn main() -> Int with Panic, Alloc {
+    known();
+    limits();
+    moments();
+    // December 1999 to the end of 2000: 2000 is leap, by the 400 rule.
+    walk(10926, Day { y: 1999, m: 12, d: 1 }, 397)
+}
+
+//> outcome: value 397
+//> trace:

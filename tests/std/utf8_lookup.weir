@@ -1,0 +1,56 @@
+// `std::utf8::valid_up_to_in` under each `Lookup` handler the CPU allows (systems.md §18.4):
+// `Avx2Lookup` and `Sse42Lookup` installed above the loop as a dispatch does, so natively every
+// check runs compiled with that feature's shuffles, and each answers what `valid_up_to` does on
+// every prefix of a text of one- to four-byte code points up to 130 bytes and on the whole of it,
+// well-formed, with a byte in error at 77, and cut inside its last code point. Where the CPU
+// lacks a feature its branch runs under `PlainLookup`, so the value is the same on every CPU.
+use std::buf::{Buf};
+use std::test::{assert_eq};
+use std::utf8::{Avx2Lookup, Lookup, PlainLookup, Sse42Lookup, valid_up_to, valid_up_to_in};
+
+// The sum of the valid lengths of `b`'s prefixes of up to 130 bytes and of `b` whole, as
+// `valid_up_to_in` finds them, each checked against `valid_up_to`.
+fn prefixes(b: &[u8]) -> usize with Panic, Alloc, Lookup {
+    let s: usize = 0;
+    let n: usize = 0;
+    while n <= b.len() && n <= 130 {
+        let v = valid_up_to_in(&b[..n]);
+        assert_eq(v, valid_up_to(&b[..n]));
+        s +%= v;
+        n += 1;
+    }
+    let v = valid_up_to_in(b);
+    assert_eq(v, valid_up_to(b));
+    s +% v
+}
+
+// The three texts' `prefixes`.
+fn texts(t: &[u8], bad: &[u8], cut: &[u8]) -> usize with Panic, Alloc, Lookup {
+    prefixes(t) +% prefixes(bad) +% prefixes(cut)
+}
+
+fn main() -> Int with Alloc, Panic, Cpu {
+    let t: Buf<u8> = Buf::new();
+    for _ in 0..20 { t.extend_from_bytes(b"a\xc3\xa9\xe4\xb8\xad\xf0\x9f\x98\x80") };
+    let bad: Buf<u8> = Buf::new();
+    bad.extend_from_bytes(t.as_bytes());
+    if 77 < bad.len { bad[77] = 0xff };
+    let cut: Buf<u8> = Buf::new();
+    cut.extend_from_bytes(t.as_bytes());
+    cut.extend_from_bytes(b"\xf0\x9f\x98");
+    let (t, bad, cut) = (t.as_bytes(), bad.as_bytes(), cut.as_bytes());
+    let wide = if Cpu.avx2() {
+        with HasAvx2 { with Avx2Lookup { texts(t, bad, cut) } }
+    } else {
+        with PlainLookup { texts(t, bad, cut) }
+    };
+    let mid = if Cpu.sse42() {
+        with HasSse42 { with Sse42Lookup { texts(t, bad, cut) } }
+    } else {
+        with PlainLookup { texts(t, bad, cut) }
+    };
+    wide.wrap::<Int>() * 1000000 + mid.wrap::<Int>()
+}
+
+//> outcome: value 24202024202
+//> trace:

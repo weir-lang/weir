@@ -1,0 +1,337 @@
+// The binary codec of a message between nodes, framed by its length: integers little-endian,
+// byte strings length-prefixed, entries as `entry.weir` encodes them. A body is `from` and `to`
+// (u8 each), the sender's term (u64) and a tag (u8, `Body`'s variants in order), then the
+// variant's fields in declaration order: a `Bool` is one byte 0 or 1, `AppendReq`'s entries a
+// u32 count then each entry, a snapshot's data a u32 length then its bytes.
+use std::buf::{Buf};
+use std::test::{assert, assert_eq};
+use std::wire::{Cursor, put_u8, put_u32_le, put_u64_le};
+use types::{Msg, Body, NodeId, Term, Index, Entry, Session, Snapshot, VoteReq, VoteResp, AppendReq, AppendResp, SnapReq, SnapResp, MAX_NODES, Set, copy_bytes};
+use entry::{put_entry, get_entry};
+
+// A frame is a 4-byte length, then that many bytes of message.
+pub const FRAME_HEADER: usize = 4;
+// The largest message a node accepts, header included.
+pub const FRAME_MAX: usize = 16777216;
+
+fn put_bool(out: &mut Buf<u8>, v: Bool) with Alloc {
+    put_u8(out, if v { 1 } else { 0 });
+}
+
+/// Appends `m` to `out` as one frame.
+pub fn put_msg(m: &Msg, out: &mut Buf<u8>) with Alloc {
+    let start = out.len;
+    // The length, written once the body is.
+    put_u32_le(out, 0);
+    put_u8(out, m.from.v);
+    put_u8(out, m.to.v);
+    put_u64_le(out, m.term.v);
+    match &m.body {
+        Body::RequestVote(r) => {
+            put_u8(out, 0);
+            put_u64_le(out, r.last_index.v);
+            put_u64_le(out, r.last_term.v);
+        },
+        Body::Voted(r) => {
+            put_u8(out, 1);
+            put_bool(out, r.granted);
+        },
+        Body::AppendEntries(r) => {
+            put_u8(out, 2);
+            put_u64_le(out, r.prev_index.v);
+            put_u64_le(out, r.prev_term.v);
+            put_u32_le(out, r.entries.len.wrap::<u32>());
+            for e in &r.entries {
+                put_entry(e, out);
+            }
+            put_u64_le(out, r.commit.v);
+            put_u64_le(out, r.probe);
+        },
+        Body::Appended(r) => {
+            put_u8(out, 3);
+            put_bool(out, r.ok);
+            put_u64_le(out, r.last.v);
+            put_u64_le(out, r.probe);
+        },
+        Body::InstallSnapshot(r) => {
+            put_u8(out, 4);
+            put_u64_le(out, r.snap.last_index.v);
+            put_u64_le(out, r.snap.last_term.v);
+            put_u32_le(out, r.snap.data.len.wrap::<u32>());
+            out.extend_from_bytes(r.snap.data.as_bytes());
+            put_u64_le(out, r.probe);
+        },
+        Body::Installed(r) => {
+            put_u8(out, 5);
+            put_u64_le(out, r.last_index.v);
+            put_u64_le(out, r.probe);
+        },
+    }
+    let body = (out.len -% start -% FRAME_HEADER).wrap::<u32>();
+    let all = out.as_bytes_mut();
+    if start <= all.len() {
+        let header = &mut all[start..];
+        if header.len() >= FRAME_HEADER {
+            store_le(header, 0usize, body);
+        }
+    }
+}
+
+/// The length of the frame starting at `b[0]`, header included, once its header is complete;
+/// `Some(0)` when the length is past `FRAME_MAX` (the connection is broken).
+pub fn frame_len(b: &[u8]) -> Option<usize> {
+    let body = usize::from(Cursor::new(b).get_u32_le()?);
+    if body > FRAME_MAX -% FRAME_HEADER { Some(0) } else { Some(body +% FRAME_HEADER) }
+}
+
+fn get_bool(c: &mut Cursor) -> Option<Bool> {
+    match c.get_u8()? {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    }
+}
+
+fn get_node(c: &mut Cursor) -> Option<NodeId> {
+    let v = c.get_u8()?;
+    if usize::from(v) < MAX_NODES { Some(NodeId { v }) } else { None }
+}
+
+/// The message of the whole frame `b`; `None` when it is malformed.
+pub fn get_msg(b: &[u8]) -> Option<Msg> with Alloc {
+    let Some(total) = frame_len(b) else {
+        return None;
+    };
+    if total != b.len() || total == 0 {
+        return None;
+    }
+    let c = Cursor::new(b);
+    let _ = c.take(FRAME_HEADER)?;
+    let from = get_node(&mut c)?;
+    let to = get_node(&mut c)?;
+    let term = Term { v: c.get_u64_le()? };
+    let tag = c.get_u8()?;
+    let body = if tag == 0 {
+        let last_index = Index { v: c.get_u64_le()? };
+        let last_term = Term { v: c.get_u64_le()? };
+        Body::RequestVote(VoteReq { last_index, last_term })
+    } else if tag == 1 {
+        Body::Voted(VoteResp { granted: get_bool(&mut c)? })
+    } else if tag == 2 {
+        let prev_index = Index { v: c.get_u64_le()? };
+        let prev_term = Term { v: c.get_u64_le()? };
+        let n = c.get_u32_le()?;
+        let entries: Buf<Entry> = Buf::new();
+        for _i in 0..n {
+            let e = get_entry(&mut c)?;
+            entries.push(e);
+        }
+        let commit = Index { v: c.get_u64_le()? };
+        let probe = c.get_u64_le()?;
+        Body::AppendEntries(AppendReq { prev_index, prev_term, entries, commit, probe })
+    } else if tag == 3 {
+        let ok = get_bool(&mut c)?;
+        let last = Index { v: c.get_u64_le()? };
+        let probe = c.get_u64_le()?;
+        Body::Appended(AppendResp { ok, last, probe })
+    } else if tag == 4 {
+        let last_index = Index { v: c.get_u64_le()? };
+        let last_term = Term { v: c.get_u64_le()? };
+        let n = usize::from(c.get_u32_le()?);
+        let data = copy_bytes(c.take(n)?);
+        let probe = c.get_u64_le()?;
+        Body::InstallSnapshot(SnapReq { snap: Snapshot { last_index, last_term, data }, probe })
+    } else if tag == 5 {
+        let last_index = Index { v: c.get_u64_le()? };
+        let probe = c.get_u64_le()?;
+        Body::Installed(SnapResp { last_index, probe })
+    } else {
+        return None;
+    };
+    if !c.is_empty() {
+        return None;
+    }
+    Some(Msg { from, to, term, body })
+}
+
+fn bytes(s: Str) -> Buf<u8> with Alloc {
+    let b: Buf<u8> = Buf::new();
+    b.extend_from_str(s);
+    b
+}
+
+fn msg(tag: u8) -> Msg with Alloc {
+    let body = if tag == 0 {
+        Body::RequestVote(VoteReq { last_index: Index { v: 9 }, last_term: Term { v: 3 } })
+    } else if tag == 1 {
+        Body::Voted(VoteResp { granted: true })
+    } else if tag == 2 {
+        let entries: Buf<Entry> = Buf::new();
+        entries.push(Entry {
+            term: Term { v: 4 },
+            session: Session { client: 7, seq: 2 },
+            cmd: Set(bytes("k"), bytes("v")),
+        });
+        entries.push(Entry {
+            term: Term { v: 4 },
+            session: Session { client: 0, seq: 0 },
+            cmd: types::Command::Noop,
+        });
+        Body::AppendEntries(AppendReq {
+            prev_index: Index { v: 10 },
+            prev_term: Term { v: 3 },
+            entries,
+            commit: Index { v: 8 },
+            probe: 77,
+        })
+    } else if tag == 3 {
+        Body::Appended(AppendResp { ok: false, last: Index { v: 5 }, probe: 18446744073709551615 })
+    } else if tag == 4 {
+        let snap = Snapshot {
+            last_index: Index { v: 100 },
+            last_term: Term { v: 6 },
+            data: bytes("state"),
+        };
+        Body::InstallSnapshot(SnapReq { snap, probe: 3 })
+    } else {
+        Body::Installed(SnapResp { last_index: Index { v: 100 }, probe: 3 })
+    };
+    Msg { from: NodeId { v: 1 }, to: NodeId { v: 2 }, term: Term { v: 6 }, body }
+}
+
+fn frame(m: &Msg) -> Buf<u8> with Alloc {
+    let out: Buf<u8> = Buf::new();
+    put_msg(m, &mut out);
+    out
+}
+
+// Whether `b` decodes to a message that encodes back to `b`.
+fn round_trips(b: &[u8]) -> Bool with Alloc {
+    match get_msg(b) {
+        Some(m) => frame(&m).as_bytes() == b,
+        None => false,
+    }
+}
+
+fn tag_of(m: &Msg) -> u8 {
+    match &m.body {
+        Body::RequestVote(_) => 0,
+        Body::Voted(_) => 1,
+        Body::AppendEntries(_) => 2,
+        Body::Appended(_) => 3,
+        Body::InstallSnapshot(_) => 4,
+        Body::Installed(_) => 5,
+    }
+}
+
+#[test]
+fn every_body_round_trips() with Panic, Alloc {
+    for t in 0u8..6u8 {
+        let b = frame(&msg(t));
+        assert(frame_len(b.as_bytes()) == Some(b.len), "frame length");
+        assert(round_trips(b.as_bytes()), "round trip");
+        let m = get_msg(b.as_bytes()).expect("a frame does not decode");
+        assert_eq(tag_of(&m), t);
+        assert(m.from.v == 1 && m.to.v == 2 && m.term.v == 6, "header fields");
+    }
+    let Some(Msg { body: Body::AppendEntries(r), .. }) = get_msg(frame(&msg(2)).as_bytes()) else {
+        Panic.panic("append entries")
+    };
+    assert(r.entries.len == 2 && r.probe == 77 && r.commit.v == 8, "entries");
+    // Two frames back to back: the first one's length splits them.
+    let two = frame(&msg(1));
+    let first = two.len;
+    let rest = frame(&msg(5));
+    two.extend_from_bytes(rest.as_bytes());
+    assert(frame_len(two.as_bytes()) == Some(first), "first frame of two");
+}
+
+#[test]
+fn cut_frames() with Panic, Alloc {
+    for t in 0u8..6u8 {
+        let full = frame(&msg(t));
+        let b = full.as_bytes();
+        for n in 0..b.len() {
+            let cut = &b[..n];
+            if n < FRAME_HEADER {
+                assert(frame_len(cut).is_none(), "a cut header has no length");
+            } else {
+                assert(frame_len(cut) == Some(b.len()), "the length is known from the header");
+            }
+            assert(get_msg(cut).is_none(), "a cut frame decodes");
+        }
+    }
+}
+
+// `b` with its frame header saying `body` bytes.
+fn with_len(b: &Buf<u8>, body: u32) -> Buf<u8> with Alloc {
+    let c = copy_bytes(b.as_bytes());
+    let all = c.as_bytes_mut();
+    if all.len() >= 4 {
+        store_le(all, 0usize, body);
+    }
+    c
+}
+
+// `b` with byte `i` replaced by `v`.
+fn with_byte(b: &Buf<u8>, i: usize, v: u8) -> Buf<u8> with Alloc {
+    let c = copy_bytes(b.as_bytes());
+    if i < c.len {
+        let _old = c.replace_at(i, v);
+    }
+    c
+}
+
+#[test]
+fn garbage() with Panic, Alloc {
+    let vote = frame(&msg(1));
+    // A trailing byte, inside the frame and past it.
+    let longer = copy_bytes(vote.as_bytes());
+    longer.push(0);
+    assert(get_msg(longer.as_bytes()).is_none(), "bytes past the frame");
+    let padded = with_len(&longer, (longer.len - 4).wrap::<u32>());
+    assert(get_msg(padded.as_bytes()).is_none(), "trailing bytes in the body");
+    // Header fields: a node past the cluster, an unknown tag, a `Bool` that is 2.
+    assert(get_msg(with_byte(&vote, 4, 200).as_bytes()).is_none(), "a node past the cluster");
+    assert(get_msg(with_byte(&vote, 14, 9).as_bytes()).is_none(), "an unknown tag");
+    assert(get_msg(with_byte(&vote, 15, 2).as_bytes()).is_none(), "a bool of 2");
+    // Lengths past the body: the snapshot's data, an entry's count.
+    let snap = frame(&msg(4));
+    assert(get_msg(with_byte(&snap, 31, 200).as_bytes()).is_none(), "data past the body");
+    let append = frame(&msg(2));
+    assert(get_msg(with_byte(&append, 31, 3).as_bytes()).is_none(), "an entry past the body");
+    // A length past `FRAME_MAX` breaks the connection.
+    let huge = with_len(&vote, 4294967295);
+    assert(frame_len(huge.as_bytes()) == Some(0), "a frame past the limit");
+    assert(get_msg(huge.as_bytes()).is_none(), "a frame past the limit decodes");
+    // Bytes from a generator under a right header, the sizes of the short bodies and their
+    // header bytes mostly in range so that some decode: whatever decodes is canonical.
+    let sizes = [12usize, 27, 27, 28];
+    let x = 88172645463325252u64;
+    let decoded = 0;
+    for n in 0usize..200usize {
+        let g: Buf<u8> = Buf::new();
+        let body = sizes[n % 4] +% n % 3;
+        put_u32_le(&mut g, body.wrap::<u32>());
+        for i in 0..body {
+            x ^= (x << 13);
+            x ^= (x >> 7);
+            x ^= (x << 17);
+            let small = if i < 2 {
+                x % 6
+            } else if i == 10 {
+                x % 7
+            } else if i == 11 {
+                x % 3
+            } else {
+                x
+            };
+            g.push(small.wrap::<u8>());
+        }
+        if let Some(m) = get_msg(g.as_bytes()) {
+            assert(frame(&m).as_bytes() == g.as_bytes(), "a decoded frame is canonical");
+            decoded += 1;
+        }
+    }
+    assert(decoded > 10, "too few frames decode to test anything");
+}

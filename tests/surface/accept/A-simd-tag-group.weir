@@ -1,0 +1,39 @@
+// surface-only A-simd-tag-group ✅ a hash table's tag-group probe: sixteen tags loaded as `Simd<u8, 16>`, compared with a splat of the wanted tag by `simd_eq`, then the matching lanes' `to_bits` and `first_set`; the proved load needs no `Panic`
+//~ OUTCOME value 3084559
+// Tags `i % 5` for `i` in `0..16`: tag 3 sits in lanes 3, 8 and 13 (bits `8456`, first lane 3); tag 9 in none. Value `3·10⁶ + 8456·10 - 1` (systems.md §18.6, std's map tag-group test).
+use std::buf::{Buf};
+
+fn group_bits(tags: &Slice<u8>, tag: u8) -> u64 {
+    if 16 <= tags.len() {
+        Simd::<u8, 16>::load(tags, 0).simd_eq(Simd::splat(tag)).to_bits()
+    } else {
+        0
+    }
+}
+
+fn first_match(tags: &Slice<u8>, tag: u8) -> Option<usize> {
+    if 16 <= tags.len() {
+        let group = Simd::<u8, 16>::load(tags, 0);
+        group.simd_eq(Simd::splat(tag)).first_set()
+    } else {
+        None
+    }
+}
+
+fn lane_or_miss(o: Option<usize>) -> Int {
+    match o {
+        Some(k) => k.sat::<Int>(),
+        None => -1,
+    }
+}
+
+fn main() -> Int with Alloc, Panic {
+    let tags: Buf<u8> = Buf::with_capacity(16);
+    for i in 0u8..16u8 {
+        tags.push(i % 5);
+    }
+    let hit = lane_or_miss(first_match(&tags[..], 3));
+    let bits = group_bits(&tags[..], 3).sat::<Int>();
+    let miss = lane_or_miss(first_match(&tags[..], 9));
+    hit * 1000000 + bits * 10 + miss
+}

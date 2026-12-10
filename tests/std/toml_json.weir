@@ -1,0 +1,134 @@
+// `std::toml` through serde's eyes (decision 10647): a table converted as
+// `serde_json::to_value(&toml::Table)` converts one, and a typed reader's errors made from
+// `Value::unexpected` and `std::json::DataError`, rendered at the span serde would point at.
+// Every expected text was recorded from `toml` 1.2.1 and `serde_json` 1.0.154 on the same inputs
+// (a `#[derive(Deserialize)] #[serde(deny_unknown_fields)] struct C { host: String, port: u16,
+// n: i64 }` read by `toml::from_str`).
+use std::json::{DataError, Expected, Json};
+use std::string::{String, println};
+use std::test::{assert_eq};
+use std::toml::{Span, Table, TomlError, parse, to_json};
+
+fn parsed(src: &[u8]) -> Table with Alloc, Panic {
+    let got: Result<Table, TomlError> = parse(src);
+    match got {
+        Ok(t) => t,
+        Err(_) => Panic.panic("the text should parse"),
+    }
+}
+
+// `d` about `src` at `at`, rendered as the crate renders a deserializer's error.
+fn rendered(d: DataError, at: Span, src: &[u8]) -> String with Alloc {
+    let msg = String::new();
+    msg.push_fmt(&d);
+    let e = TomlError::new(msg, Some(at), src);
+    let s = String::new();
+    s.push_fmt(&e);
+    s
+}
+
+const FIELDS: [Str; 3] = ["host", "port", "n"];
+
+fn main() -> usize with Alloc, Panic, Stdout {
+    let t = parsed(
+        b"name = \"low\"\nn = -3\nbig = 1e300\nz = [1, nan, inf, 2.5]\nd = 1979-05-27T07:32:00Z\nu = 18446744073709551615e0\n[sub]\nflag = false\nx = 1.5\n",
+    );
+    let j: Json = to_json(&t);
+    let s = String::new();
+    s.push_fmt(&j);
+    println(&s);
+    s.byte_len()
+}
+
+#[test]
+fn serde_messages_render_as_the_crate_renders_them() with Alloc, Panic {
+    let src = b"n = 1\nbogus = 1\n";
+    let t = parsed(src);
+    let bogus = t.get_entry(b"bogus").expect("bogus");
+    assert_eq(
+        rendered(DataError::UnknownField(b"bogus", &FIELDS[..]), bogus.key_span, src).as_bytes(),
+        b"TOML parse error at line 2, column 1\n  |\n2 | bogus = 1\n  | ^^^^^\nunknown field `bogus`, expected one of `host`, `port`, `n`\n",
+    );
+    let src2 = b"host = 3\nport = 1\nn = 1\n";
+    let host = parsed(src2).get_entry(b"host").expect("host");
+    assert_eq(
+        rendered(
+            DataError::InvalidType(host.value.unexpected(), Expected::Text(b"a string")),
+            host.span,
+            src2,
+        ).as_bytes(),
+        b"TOML parse error at line 1, column 8\n  |\n1 | host = 3\n  |        ^\ninvalid type: integer `3`, expected a string\n",
+    );
+    // A missing field points at its table: `0..0` for the root.
+    assert_eq(
+        rendered(DataError::MissingField("port"), Span::at(0), b"host = 'a'\nn = 1\n").as_bytes(),
+        b"TOML parse error at line 1, column 1\n  |\n1 | host = 'a'\n  | ^\nmissing field `port`\n",
+    );
+    let src3 = b"host = 'a'\nport = -1\nn = 1\n";
+    let port = parsed(src3).get_entry(b"port").expect("port");
+    assert_eq(
+        rendered(
+            DataError::InvalidValue(port.value.unexpected(), Expected::Text(b"u16")),
+            port.span,
+            src3,
+        ).as_bytes(),
+        b"TOML parse error at line 2, column 8\n  |\n2 | port = -1\n  |        ^^\ninvalid value: integer `-1`, expected u16\n",
+    );
+    let src4 = b"host = 'a'\nport = 1.5\nn = 1\n";
+    let p4 = parsed(src4).get_entry(b"port").expect("port");
+    assert_eq(
+        rendered(
+            DataError::InvalidType(p4.value.unexpected(), Expected::Text(b"u16")),
+            p4.span,
+            src4,
+        ).as_bytes(),
+        b"TOML parse error at line 2, column 8\n  |\n2 | port = 1.5\n  |        ^^^\ninvalid type: floating point `1.5`, expected u16\n",
+    );
+    let src5 = b"host = 'a'\nport = 1\nn = 'x'\n";
+    let n = parsed(src5).get_entry(b"n").expect("n");
+    assert_eq(
+        rendered(
+            DataError::InvalidType(n.value.unexpected(), Expected::Text(b"i64")),
+            n.span,
+            src5,
+        ).as_bytes(),
+        b"TOML parse error at line 3, column 5\n  |\n3 | n = 'x'\n  |     ^^^\ninvalid type: string \"x\", expected i64\n",
+    );
+    let kinds = parsed(b"c = [1]\nd = {a=1}\ne = 1979-05-27\ng = nan\n");
+    let m = String::new();
+    m.push_fmt(
+        &DataError::InvalidType(
+            kinds.get(b"c").expect("c").unexpected(),
+            Expected::Text(b"a string"),
+        ),
+    );
+    m.push_str(" | ");
+    m.push_fmt(
+        &DataError::InvalidType(
+            kinds.get(b"d").expect("d").unexpected(),
+            Expected::Text(b"a string"),
+        ),
+    );
+    m.push_str(" | ");
+    m.push_fmt(
+        &DataError::InvalidType(
+            kinds.get(b"e").expect("e").unexpected(),
+            Expected::Text(b"a string"),
+        ),
+    );
+    m.push_str(" | ");
+    m.push_fmt(
+        &DataError::InvalidType(
+            kinds.get(b"g").expect("g").unexpected(),
+            Expected::Text(b"a string"),
+        ),
+    );
+    assert_eq(
+        m.as_bytes(),
+        b"invalid type: sequence, expected a string | invalid type: map, expected a string | invalid type: map, expected a string | invalid type: floating point `NaN`, expected a string",
+    );
+}
+
+//> {"big":1e+300,"d":{"$__toml_private_datetime":"1979-05-27T07:32:00Z"},"n":-3,"name":"low","sub":{"flag":false,"x":1.5},"u":1.8446744073709552e+19,"z":[1,null,null,2.5]}
+//> outcome: value 168
+//> trace:

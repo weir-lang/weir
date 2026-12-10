@@ -1,0 +1,98 @@
+// `std::calendar::Timestamp::parse_rfc3339` (decision 10557): RFC 3339 §5.8's examples, the edges
+// of §5.6's grammar (lower-case `t` and `z`, `-00:00`, a fraction of 1 to 9 digits and longer
+// ones of zeros, years 0000 and 9999, an offset that moves the year), leap seconds where §5.7
+// allows them, and texts the grammar refuses, each error at its byte; then `Display` read back
+// over generated moments.
+use std::string::{String};
+use std::test::{assert_eq, assert_ok};
+use std::calendar::{Timestamp};
+use std::time::{Malformed, OutOfRange, ParseError};
+
+// `t` parsed and written back in UTC.
+fn utc(t: Str) -> String with Panic, Alloc {
+    let ts = Timestamp::parse_rfc3339(t.as_bytes()).expect("valid RFC 3339");
+    f"{ts}"
+}
+
+fn reads(t: Str, want: Str) with Panic, Alloc {
+    assert_eq(utc(t).as_bytes(), want.as_bytes());
+}
+
+fn refuses(t: Str, e: ParseError) with Panic, Alloc {
+    assert_eq(Timestamp::parse_rfc3339(t.as_bytes()), Err(e));
+}
+
+fn main() -> Int with Panic, Alloc {
+    // RFC 3339 §5.8.
+    reads("1985-04-12T23:20:50.52Z", "1985-04-12T23:20:50.520Z");
+    reads("1996-12-19T16:39:57-08:00", "1996-12-20T00:39:57Z");
+    reads("1990-12-31T23:59:60Z", "1990-12-31T23:59:59.999999999Z");
+    reads("1990-12-31T15:59:60-08:00", "1990-12-31T23:59:59.999999999Z");
+    reads("1937-01-01T12:00:27.87+00:20", "1937-01-01T11:40:27.870Z");
+    assert_eq(assert_ok(Timestamp::parse_rfc3339(b"1985-04-12T23:20:50.52Z")).as_secs(), 482196050);
+    // The grammar's edges.
+    reads("2026-11-26t19:20:41.483z", "2026-11-26T19:20:41.483Z");
+    reads("2026-11-26T19:20:41-00:00", "2026-11-26T19:20:41Z");
+    reads("2026-11-26T19:20:41+23:59", "2026-11-25T19:21:41Z");
+    reads("2026-11-26T19:20:41.1Z", "2026-11-26T19:20:41.100Z");
+    reads("2026-11-26T19:20:41.000000001Z", "2026-11-26T19:20:41.000000001Z");
+    reads("2026-11-26T19:20:41.123456789000Z", "2026-11-26T19:20:41.123456789Z");
+    reads("2026-11-26T19:20:41.0Z", "2026-11-26T19:20:41Z");
+    reads("0000-01-01T00:00:00Z", "0000-01-01T00:00:00Z");
+    reads("0000-01-01T00:00:00+00:01", "-000001-12-31T23:59:00Z");
+    reads("9999-12-31T23:59:59.999999999Z", "9999-12-31T23:59:59.999999999Z");
+    reads("9999-12-31T23:59:59-00:01", "+010000-01-01T00:00:59Z");
+    reads("2024-02-29T00:00:00Z", "2024-02-29T00:00:00Z");
+    reads("2016-12-31T23:59:60.5Z", "2016-12-31T23:59:59.999999999Z");
+    reads("2015-06-30T23:59:60Z", "2015-06-30T23:59:59.999999999Z");
+    // What it refuses.
+    refuses("", Malformed(0));
+    refuses("2026-11-26", Malformed(10));
+    refuses("2026-11-26 19:20:41Z", Malformed(10));
+    refuses("2026-11-26T19:20:41", Malformed(19));
+    refuses("2026-11-26T19:20Z", Malformed(16));
+    refuses("2026-1-26T19:20:41Z", Malformed(6));
+    refuses("+2026-11-26T19:20:41Z", Malformed(0));
+    refuses("20261-11-26T19:20:41Z", Malformed(4));
+    refuses("2026-11-26T19:20:41.Z", Malformed(20));
+    refuses("2026-11-26T19:20:41,5Z", Malformed(19));
+    refuses("2026-11-26T19:20:41.1234567891Z", OutOfRange(29));
+    refuses("2026-11-26T19:20:41Z ", Malformed(20));
+    refuses("2026-11-26T19:20:41+05:00Z", Malformed(25));
+    refuses("2026-11-26T19:20:41+0500", Malformed(22));
+    refuses("2026-11-26T19:20:41+5:00", Malformed(21));
+    refuses("2026-11-26T19:20:41UTC", Malformed(19));
+    refuses("2026-11-26T19:20:41+24:00", OutOfRange(20));
+    refuses("2026-11-26T19:20:41+05:60", OutOfRange(23));
+    refuses("2026-13-26T19:20:41Z", OutOfRange(5));
+    refuses("2026-00-26T19:20:41Z", OutOfRange(5));
+    refuses("2026-11-31T19:20:41Z", OutOfRange(8));
+    refuses("2026-11-00T19:20:41Z", OutOfRange(8));
+    refuses("2023-02-29T19:20:41Z", OutOfRange(8));
+    refuses("1900-02-29T00:00:00Z", OutOfRange(8));
+    refuses("2026-11-26T24:00:00Z", OutOfRange(11));
+    refuses("2026-11-26T23:60:00Z", OutOfRange(14));
+    refuses("2026-11-26T23:59:61Z", OutOfRange(17));
+    refuses("1990-12-31T23:58:60Z", OutOfRange(17));
+    refuses("1990-12-30T23:59:60Z", OutOfRange(17));
+    refuses("1990-12-31T23:59:60+01:00", OutOfRange(17));
+    let e = Timestamp::parse_rfc3339(b"2026-11-31T00:00:00Z").expect_err("no 31 November");
+    assert_eq(f"{e}".as_bytes(), b"time field out of range at byte 8");
+    // `Display`'s text of every year from 0 to 9999 reads back, by a fixed-seed LCG.
+    let x: u64 = 0x9E3779B97F4A7C15;
+    let n = 0;
+    for i in 0..100 {
+        x = x *% 6364136223846793005 +% 1442695040888963407;
+        let secs = (x >> 1).wrap::<Int>() % 315537897600 -% 62167219200;
+        let nanos = ((x >> 3).wrap::<Int>() % 1000000000).wrap::<u32>();
+        let nanos = if i % 3 == 0 { nanos / 1000000 *% 1000000 } else { nanos };
+        let t = Timestamp::new(secs, nanos).expect("in range");
+        let s = f"{t}";
+        assert_eq(Timestamp::parse_rfc3339(s.as_bytes()), Ok(t));
+        n +%= 1
+    };
+    n
+}
+
+//> outcome: value 100
+//> trace:

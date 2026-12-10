@@ -1,0 +1,49 @@
+// A lost wake-up only a preemption finds (systems.md §21.17), from the second launch newcomer
+// study: the waiter reads an atomic, sees nothing new and waits on a `std::sync::Notify`; the
+// setter stores and calls `notify_all()`, which keeps no notification. When the store and the
+// `notify_all()` land between the waiter's load and its wait, the waiter sleeps forever. On the
+// native runtimes, whose threads run the two at once, that happens within seconds. A world runs
+// both on one thread, so only a preemption at the start of the wait (`Tasks.preempt()`, where
+// `Notify::notified` begins) lets the setter in there: under `Search(1)` the world reports the
+// deadlock and `--explain-path` names the preemption and the task left waiting. The fix keeps
+// the notification for a waiter not yet waiting: `notify_one()`.
+use std::task::{Tasks};
+use std::sync::{Notify};
+use std::sim::{world, Draws};
+
+// Waits until `a` is not 0.
+fn waiter(a: &Atomic<Int>, n: &Notify) with Tasks, Lock, Alloc {
+    while a.load(SeqCst) == 0 { n.notified() }
+}
+
+// Sets `a` and wakes every task waiting now (`keep`: or keeps the wake-up for the next to wait).
+fn setter(a: &Atomic<Int>, n: &Notify, keep: Bool) with Tasks, Lock {
+    a.store(1, SeqCst);
+    if keep { n.notify_one() } else { n.notify_all() }
+}
+
+fn session(keep: Bool) -> Int with Alloc, Lock, Panic {
+    let a = atomic(0);
+    let n = Notify::new();
+    world(0, Draws::Search(1), || {
+        spawn(|| waiter(&a, &n));
+        spawn(|| setter(&a, &n, keep));
+        0
+    });
+    a.load(SeqCst)
+}
+
+fn racy() -> Int with Alloc, Lock, Panic {
+    session(false)
+}
+
+fn fixed() -> Int with Alloc, Lock, Panic {
+    session(true)
+}
+
+fn main() -> Int with Alloc, Lock, Panic {
+    racy()
+}
+
+//> outcome: value 1
+//> trace:

@@ -1,0 +1,79 @@
+// The closed-world clients a self-testing main runs, one admission each: each
+// opens one connection, sends one request, reads the reply to end of stream
+// and prints its label when the reply has the text it wants. So every request
+// here must make the server close, or its client never finishes.
+
+use std::bytes::{contains};
+use std::net::{Addr, Net, Socket, connect, recv};
+use http::REPLY_MAX;
+
+// One request on a new connection: sends req, reads the reply to end of
+// stream into reply, and returns whether the reply contains want (false when
+// the connection fails). The Socket's drop glue closes the connection.
+fn fetch(port: u16, req: &[u8], reply: &mut [u8], want: Str) -> Bool with Net, Panic portable {
+    let Ok(fd) = connect(Addr::loopback(port)) else { return false };
+    let s = Socket { fd };
+    if s.send_all(req).is_err() { return false };
+    let got = 0;
+    while got < reply.len() {
+        match recv(&s.fd, &mut reply[got..]) {
+            Ok(k) if k > 0 => got += k,
+            _ => break,
+        }
+    };
+    contains(&reply[..got], want.as_bytes())
+}
+
+// A client task's own Panic handler: the task is spawned, so it may outlive any
+// handler its spawner could pass it.
+handler ClientPanic: shared for Panic {
+    raise fn panic(m) {
+        event(m)
+    }
+}
+
+// Sends the request text and prints label when the reply contains want.
+fn check(port: u16, text: Str, want: Str, label: Str) with Net {
+    with ClientPanic {
+        let reply = [0u8; REPLY_MAX];
+        if fetch(port, text.as_bytes(), &mut reply, want) { event(label) } else { event("FAILED") }
+    }
+}
+
+// The connections spawn_clients makes: the admissions the closed world needs.
+pub fn admissions() -> Int {
+    6
+}
+
+// Spawns one task per client.
+pub fn spawn_clients(port: u16) with Net {
+    spawn(|| {
+        check(port, "GET / HTTP/1.1\r\nConnection: close\r\n\r\n", "hello, weir\n", "GET / ok")
+    });
+    spawn(|| {
+        check(
+            port,
+            "GET /len/16 HTTP/1.1\r\nConnection: close\r\n\r\n",
+            "xxxxxxxxxxxxxxxx",
+            "GET /len/16 ok",
+        )
+    });
+    spawn(|| {
+        check(
+            port,
+            "GET /nope HTTP/1.1\r\nConnection: close\r\n\r\n",
+            "404 Not Found",
+            "GET /nope ok",
+        )
+    });
+    spawn(|| check(port, "GARBAGE\r\n\r\n", "400 Bad Request", "malformed: 400"));
+    spawn(|| check(port, "GET / HTTP/1.0\r\n\r\n", "Connection: close", "HTTP/1.0: closed"));
+    spawn(|| {
+        check(
+            port,
+            "GET / HTTP/1.1\r\nConnection: TE, close\r\n\r\n",
+            "Connection: close",
+            "Connection list: closed",
+        )
+    })
+}

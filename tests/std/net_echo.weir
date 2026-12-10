@@ -1,0 +1,87 @@
+// `std::net` over loopback under both of its executors: the same code runs under `Evented`,
+// whose tasks park in the reactor, and under `Blocking`, whose tasks each hold a thread while
+// they wait. A task opens the listener with `listen` and moves it into the server task, which
+// owns it (`move(l on_abort { close(l) })`) and closes it when done; the client connects, sends
+// `ping` and `pong` and moves its `Socket` into a reader task, which sleeps, reads the echo and
+// drops the socket, whose glue closes it.
+use std::net::{Addr, Net, Evented, Blocking, Socket, accept, connect, listen, close};
+use std::time::{Clock};
+
+const PORT: u16 = 18301;
+
+// Accepts one connection on `l`, which it owns, echoes eight bytes, then closes both.
+fn server(l: Fd) with Net {
+    {
+        match accept(&l) {
+            Ok(c) => {
+                let s = Socket { fd: c };
+                let b = [0u8; 8];
+                if s.recv_exact(&mut b).is_err() || s.send_all(&b).is_err() {
+                    event("server failed")
+                }
+            },
+            Err(_) => event("accept failed"),
+        }
+    } on_abort {
+        close(l);
+    };
+    close(l);
+}
+
+// Waits `d`: written `with Clock`, it runs in a `Net` task of either executor unchanged.
+fn pause(d: Int) with Clock {
+    Clock.sleep(d)
+}
+
+// Reads the echo on `s` after a pause.
+fn reader(s: Socket) with Net {
+    pause(1000);
+    let b = [0u8; 8];
+    let ok = s.recv_exact(&mut b).is_ok();
+    if ok && b[1] == b'i' && b[5] == b'o' { event("echoed ping pong") } else { event("short") }
+}
+
+// Connects, sends `ping` and `pong`, and hands the connection to a reader task.
+fn client(port: u16) with Net {
+    match connect(Addr::loopback(port)) {
+        Ok(fd) => {
+            let s = Socket { fd: fd };
+            if s.send_all(b"pingpong").is_ok() {
+                spawn(move(s) || -> Unit { reader(s) })
+            } else {
+                event("send failed")
+            }
+        },
+        Err(_) => event("connect failed"),
+    }
+}
+
+// Opens the listener, starts the client, then the server, which the listener moves into.
+fn start(port: u16) with Net {
+    match listen(Addr::loopback(port), 8) {
+        Ok(l) => {
+            spawn(|| -> Unit { client(port) });
+            spawn(move(l on_abort {
+                close(l);
+            }) || -> Unit { server(l) })
+        },
+        Err(_) => event("listen failed"),
+    }
+}
+
+// The blocking executor alone, as `weir test` runs it.
+#[test]
+fn blocking_echoes() with Alloc, Reactor, Sys, Threads {
+    with Blocking(slots(), atomic(false)) { spawn(|| -> Unit { start(PORT) }) }
+}
+
+fn main() -> Int with Alloc, Reactor, Sys, Threads {
+    with Evented(slots(), 2, atomic(false)) { spawn(|| -> Unit { start(PORT) }) };
+    event("evented done");
+    with Blocking(slots(), atomic(false)) { spawn(|| -> Unit { start(PORT) }) };
+    event("blocking done");
+    0
+}
+
+//> outcome: value 0
+//> trace: echoed ping pong, evented done, echoed ping pong, blocking done

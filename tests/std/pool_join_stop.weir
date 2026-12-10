@@ -1,0 +1,39 @@
+// `std::task::Join` under `stop()` on `std::task::Pool`: `join` answers `T`, with no case for a
+// cancelled child, because the stop that cancels the child cancels the joiner too, at `join`'s
+// wait. The body joins `fast`; then it stops the pool and joins `slow`, whose task waits on a
+// `gate` no task sets: the stop cancels that task where it waits, so `slow` is never set, and
+// cancels the body where it waits in `join`, its guard (`Note`) running as it unwinds. The pool's
+// `with` then ends: the line after `join` never runs, on every path `weir explore` takes.
+use std::task::{Pool, Join};
+
+struct Note: forget {
+    n: Int,
+} drop {
+    event("body unwound")
+}
+
+fn main() -> Int with Alloc, Lock, Reactor, Sys, Threads {
+    let fast: Join<Int> = Join::new();
+    let slow: Join<Int> = Join::new();
+    let gate: Join<Int> = Join::new();
+    let got = atomic(0);
+    with Pool(slots(), 2, atomic(false)) {
+        let _guard = Note { n: 0 };
+        spawn(|| fast.set(7));
+        spawn(|| {
+            let g = gate.join();
+            event("slow sets");
+            slow.set(g)
+        });
+        got.store(fast.join(), SeqCst);
+        stop();
+        let s = slow.join();
+        event("unreachable");
+        got.store(s, SeqCst)
+    };
+    event("pool ended");
+    got.load(SeqCst)
+}
+
+//> outcome: value 7
+//> trace: body unwound, pool ended

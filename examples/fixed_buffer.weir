@@ -1,0 +1,56 @@
+// fixed_buffer: a fixed-buffer allocator (Zig's `FixedBufferAllocator`).
+//
+// `FixedBuffer(buf, 0)` hands out storage from `buf`, a byte array its caller
+// owns: each `new` bumps through it, nothing is freed before the `with` ends,
+// and an allocation past its end aborts the process (`Process` is its row).
+// `voices` has no `Alloc` in its row, so none of its allocations can reach the
+// heap, and `realtime` admits it. `main`'s own allocation goes through
+// `Counted`, which logs every heap operation: the trace shows that one alone.
+// The fourth `new` would need 8 more bytes than the 24 the buffer has: try
+// it, and the run ends in `halt "abort"`.
+use std::alloc::FixedBuffer;
+
+struct Voice: forget {
+    id: Int,
+}
+
+handler Counted for Alloc in up with up: Alloc {
+    fn alloc(l) {
+        event("heap alloc");
+        up.alloc(l)
+    }
+    fn free(p) {
+        event("heap free");
+        up.free(p)
+    }
+    fn resize(p, l) {
+        up.resize(p, l)
+    }
+}
+
+fn voices(buf: &mut [u8]) -> Int within realtime with Process {
+    with pool = FixedBuffer(buf, 0) {
+        let a = new[pool] Voice { id: 1 };
+        let b = new[pool] Voice { id: 2 };
+        let c = new[pool] Voice { id: 3 };
+        event("three voices");
+        let n = c.id;
+        forget a;
+        forget b;
+        forget c;
+        n
+    }
+}
+
+fn main() -> Int with Alloc, Panic, Process {
+    with h = Counted {
+        let tag = new[h] Voice { id: 10 };
+        let buf = [0u8; 24];
+        let n = voices(&mut buf);
+        n + tag.id
+    }
+}
+
+// `weir run examples/fixed_buffer.weir` prints:
+//> outcome: value 13
+//> trace: heap alloc, three voices, heap free

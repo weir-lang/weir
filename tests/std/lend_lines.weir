@@ -1,0 +1,67 @@
+// `std::lend`'s byte cursors (`LendBytes`): `lines` and `split` under `map`, `filter` and `take`,
+// each alone and chained, and `for_each`. `filter` and `take` lend views on, so `for` pulls
+// them; `map` makes a value of each view and is a `std::iter::Iterator`, so `sum`, `count`,
+// `collect` and `Iterator`'s own adapters follow it. `take` pulls no further than its `n`th
+// view, `filter` skips the views its predicate rejects, and an empty input yields none.
+use std::buf::{Buf};
+use std::bytes::{lines, parse_int, split, starts_with, trim};
+use std::iter::{Iterator};
+use std::lend::{LendBytes};
+use std::string::{String, println};
+
+// How many lines `filter` keeps and `take` lends, and each in angle brackets.
+fn kept(b: &[u8], n: usize) with Alloc, Stdout {
+    let s = String::new();
+    let k = 0;
+    for l in lines(b).filter(|l| 0 < l.len() && !starts_with(l, b"#")).take(n) {
+        s.push_fmt(&f"<{l}>");
+        k +%= 1
+    };
+    println(&f"{k}:{s}")
+}
+
+fn main() -> Int with Alloc, Panic, Stdout {
+    let text = b"alpha\nbe\n\n# note\ngamma 7\n\ndelta 30\n";
+    // `map`: the length of every line, summed and counted as an `Iterator`.
+    let total = lines(text).map(|l| l.len()).sum();
+    let count = lines(text).map(|l| l.len()).count();
+    println(&f"{count} lines, {total} bytes");
+    // `filter`, then `take`: the non-empty lines that are no comment, the first three.
+    kept(text, 3);
+    kept(text, 0);
+    kept(b"", 2);
+    // `take`, then `filter`: of the first four lines, the non-empty ones.
+    let s = String::new();
+    for l in lines(text).take(4).filter(|l| 0 < l.len()) { s.push_fmt(&f"[{l}]") };
+    println(&s);
+    // `filter`, `take`, `map` and `Iterator::filter`: the number after a space, those above 10.
+    let big: Buf<Int> = lines(text).filter(|l| 0 < l.len()).take(6).map(
+        |l| match split(l, b' ').take(2).map(|w| parse_int(trim(w))).last() {
+            Some(Ok(v)) => v,
+            _ => 0,
+        },
+    ).filter(|v| *v > 10).collect();
+    println(&f"{big.len()} above 10, first {big[0]}");
+    // `for_each` over a filtered `split`: the fields that parse, summed.
+    let t = 0;
+    split(b"1,x,20,,300", b',').filter(|f| 0 < f.len()).for_each(|f| {
+        t +%= parse_int(f).unwrap_or(0)
+    });
+    println(&f"fields sum to {t}");
+    // A `String`'s bytes: `lines` of `as_bytes()`, mapped.
+    let words = String::from_str("one\ntwo\nthree");
+    let widths: Buf<usize> = lines(words.as_bytes()).map(|l| l.len()).collect();
+    println(&f"{widths.len()} widths, last {widths[2]}");
+    0
+}
+
+//> 7 lines, 28 bytes
+//> 3:<alpha><be><gamma 7>
+//> 0:
+//> 0:
+//> [alpha][be][# note]
+//> 1 above 10, first 30
+//> fields sum to 321
+//> 3 widths, last 5
+//> outcome: value 0
+//> trace:

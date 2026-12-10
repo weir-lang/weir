@@ -1,0 +1,51 @@
+// An HTTP/1.1 server on the evented runtime, std's `Evented`: each `Net` operation is submitted
+// to io_uring (or epoll) and its task suspends until the completion is reaped, so a connection is
+// a task frame, not an OS thread. Two worker threads run the ready tasks. `send` first tries the
+// write without waiting: a reply the socket takes at once resumes the task in place, and only a
+// full send buffer parks it.
+//
+//   weir build -O examples/http/evented.weir -o server && ./server        serves on port 8080
+//   ./server 9000                                                         or on the port named
+//   curl -s localhost:8080/        curl -s localhost:8080/len/16
+//
+// The interpreter's network is simulated, so under `weir run` nobody can reach this server and
+// the run ends as the footer shows; `evented_selftest.weir` is the server with clients to answer.
+use std::error::{ErrorKind};
+use std::net::Evented;
+use http::acceptor;
+use port::port_arg;
+use std::string::{eprintln, println};
+
+fn main() -> ExitCode with Alloc, Env, Reactor, Stderr, Stdout, Sys, Threads {
+    // 0: the port is the first argument, 8080 without one. A build for one fixed port names it here.
+    let serve_port = 0;
+    let workers = 2;
+    let port = if serve_port == 0 {
+        let Some(p) = port_arg(8080) else {
+            Stderr.write("usage: server [port]\n");
+            return ExitCode { code: 2 }
+        };
+        p
+    } else {
+        serve_port
+    };
+    match sys_run(op_listen(0x7f000001, port, 128)) {
+        Ok(l) => {
+            println(&f"listening on 127.0.0.1:{port}");
+            // The admissions left: more than any run of the server makes.
+            let left = atomic(1000000000000);
+            with Evented(slots(), workers, atomic(false)) { spawn(|| acceptor(&l, &left)) };
+            sys_run(op_close(l));
+            ExitCode::SUCCESS
+        },
+        Err(e) => {
+            eprintln(&f"server: cannot listen on port {port}: {ErrorKind::from_errno(e)}");
+            ExitCode::FAILURE
+        },
+    }
+}
+
+// `weir run examples/http/evented.weir` prints:
+//> listening on 127.0.0.1:8080
+//> outcome: inconclusive (deadlock)
+//> trace:

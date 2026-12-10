@@ -1,0 +1,51 @@
+// `std::task::Join` holds results that own memory, on `std::task::Pool`'s two workers, explored: a
+// `Join<String>` and a `Join<Buf<u8>>` joined by the body; a `Join<Res>` set twice before it is
+// joined, the second `set` replacing the first value and destroying it; and a `Join<Res>` set and
+// never joined, whose value is destroyed with it where its block ends. `Res` counts its
+// destructions through an `Arc<Atomic<Int>>`: three made, three destroyed, on every path.
+use std::buf::{Buf};
+use std::string::{String};
+use std::task::{Pool, Join};
+
+struct Res {
+    n: Int,
+    drops: Arc<Atomic<Int>>,
+} drop {
+    let _ = self.drops.fetch_add(1, SeqCst);
+}
+
+fn main() -> Int with Alloc, Lock, Reactor, Sys, Threads {
+    let drops = arc(atomic(0));
+    let total = 0;
+    {
+        let s: Join<String> = Join::new();
+        let b: Join<Buf<u8>> = Join::new();
+        let twice: Join<Res> = Join::new();
+        let unjoined: Join<Res> = Join::new();
+        let done: Join<Int> = Join::new();
+        with Pool(slots(), 2, atomic(false)) {
+            spawn(|| s.set(String::from_str("hello")));
+            spawn(|| {
+                let x: Buf<u8> = Buf::new();
+                x.push(1);
+                x.push(2);
+                b.set(x)
+            });
+            spawn(|| {
+                twice.set(Res { n: 1, drops: arc_clone(&drops) });
+                twice.set(Res { n: 2, drops: arc_clone(&drops) });
+                unjoined.set(Res { n: 3, drops: arc_clone(&drops) });
+                done.set(0)
+            });
+            let t = s.join();
+            let u = b.join();
+            let z = done.join();
+            let r = twice.join();
+            total = t.byte_len().wrap::<Int>() *% 100 +% u.len().wrap::<Int>() *% 10 +% r.n +% z
+        };
+    };
+    total *% 10 +% drops.load(SeqCst)
+}
+
+//> outcome: value 5223
+//> trace:

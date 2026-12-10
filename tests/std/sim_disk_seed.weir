@@ -1,0 +1,96 @@
+// `std::sim::disk_world` under seeds (systems.md §21.14): with `Disk { fail: 20, short: 40, full:
+// 20, crash: 0 }` a `write_at` fails `InputOutputError` or `StorageFull` or comes up short, a
+// `read_at` fails or comes up short, each drawn from the seed, so a seed is one history of faults
+// and `weir explore` finds one path. A boot writes eight bytes with a loop that resends what a
+// short write left and stops at an error, then reads them back with a loop to end of file; each
+// fault it meets is an event: seed 4 meets a short write, `StorageFull`, a short read and
+// `InputOutputError` on a read, seed 7 `InputOutputError` on its first write, seed 9
+// `StorageFull` on it. With `crash: 50` instead, seed 3 crashes twice: three boots, the last of
+// which writes and reads back all eight bytes.
+use std::fs::{Fs, Writer};
+use std::memfs::{MemTree, root};
+use std::sim::{disk_world, Disk, Draws};
+
+// Writes `b` at offset 0 of `f`: how many bytes landed before an error stopped it.
+fn write_whole(f: &Writer, b: &[u8]) -> usize with Fs {
+    let done = 0usize;
+    let more = true;
+    while more && done < b.len() {
+        match f.write_at(&b[done..], done) {
+            Ok(k) => {
+                if k < b.len() - done { event("short write") };
+                if k == 0 || k > b.len() - done { more = false } else { done = done +% k }
+            },
+            Err(InputOutputError) => {
+                event("write InputOutputError");
+                more = false
+            },
+            Err(StorageFull) => {
+                event("write StorageFull");
+                more = false
+            },
+            Err(_) => more = false,
+        }
+    };
+    done
+}
+
+// Reads `f` from offset 0 to its end into `b`: how many bytes, or -1 on an error.
+fn read_whole(f: &Writer, b: &mut [u8]) -> Int with Fs {
+    let got = 0usize;
+    let r = 0;
+    let more = true;
+    while more && got < b.len() {
+        match f.read_at(&mut b[got..], got) {
+            Ok(0) => more = false,
+            Ok(k) => {
+                if k < b.len() - got { event("short read") };
+                if k > b.len() - got { more = false } else { got = got +% k }
+            },
+            Err(InputOutputError) => {
+                event("read InputOutputError");
+                r = -1;
+                more = false
+            },
+            Err(_) => {
+                r = -1;
+                more = false
+            },
+        }
+    };
+    if r < 0 { r } else { got.wrap::<Int>() }
+}
+
+// One boot: writes eight bytes to a new file and reads them back; the bytes read, or -1.
+fn boot() -> Int with MemTree {
+    event("boot");
+    let data = [0u8; 8];
+    let back = [0u8; 8];
+    let Ok(d) = root() else { return -1 };
+    let Ok(f) = d.open_or_create(b"f") else { return -1 };
+    let _w = write_whole(&f, &data);
+    let n = read_whole(&f, &mut back);
+    let _c = f.close();
+    n
+}
+
+fn faulty(seed: Int) -> Int with Alloc, Loopback, Panic {
+    disk_world(Draws::Seed(seed), Disk { fail: 20, short: 40, full: 20, crash: 0 }, || boot())
+}
+
+fn crashing(seed: Int) -> Int with Alloc, Loopback, Panic {
+    disk_world(Draws::Seed(seed), Disk { fail: 0, short: 0, full: 0, crash: 50 }, || boot())
+}
+
+fn main() -> Int with Alloc, Loopback, Panic {
+    let _a = faulty(4);
+    event("|");
+    let _b = faulty(7);
+    event("|");
+    let _c = faulty(9);
+    event("|");
+    crashing(3)
+}
+
+//> outcome: value 8
+//> trace: boot, short write, write StorageFull, short read, read InputOutputError, |, boot, write InputOutputError, |, boot, write StorageFull, |, boot, boot, boot

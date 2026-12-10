@@ -1,0 +1,86 @@
+// `std::task::Scope` under a seeded `std::sim::world` when a task waits on a key no task wakes,
+// and when the body stops the world. (1) An abort crossing the scope's `with`: `Scope`'s
+// `finally` waits, nothing is due, and the world cancels the parked task, a task of a group whose
+// wait is parked, alone; the wait answers and the abort reaches `Catch` ("caught"). The world
+// then panics: a task waited on a key no task could wake, a deadlock, which `catch_panic` counts.
+// (2) The review's trace: the scope's task `T` parks forever, an unrelated task `U` parks on a
+// key the body wakes after the scope; the world cancels `T` only, so `U` runs ("U ran") before
+// the same panic. (3) `stop()` inside a scope: both tasks are cancelled at their next suspension,
+// the readied wait is resumed, not cancelled (a join is `linear`), and the body, which does not
+// suspend again, finishes with its value.
+use std::panic::{catch_panic};
+use std::sim::{world, Draws};
+use std::task::{Scope};
+
+effect Fail {
+    fallible fn fail(code: Int) -> Int;
+}
+
+handler Catch for Fail {
+    fallible fn fail(code: Int) {
+        abort(code)
+    }
+}
+
+fn main() -> Int with Alloc, Panic {
+    let hits = atomic(0);
+    let aborted = catch_panic(
+        || world(0, Draws::Seed(1), || {
+            let r = with Catch {
+                with Scope(open()) {
+                    let w = waker();
+                    fork(|| {
+                        park(w);
+                        let _ = hits.fetch_add(100, SeqCst);
+                    });
+                    fork(|| {
+                        let _ = hits.fetch_add(1, SeqCst);
+                    });
+                    fail(7)
+                }
+            };
+            event("caught");
+            r
+        }),
+    );
+    let unrelated = catch_panic(
+        || world(0, Draws::Seed(1), || {
+            let w2 = waker();
+            spawn(|| {
+                park(w2);
+                let _ = hits.fetch_add(10, SeqCst);
+                event("U ran")
+            });
+            with Scope(open()) {
+                let w1 = waker();
+                fork(|| {
+                    park(w1);
+                    let _ = hits.fetch_add(100, SeqCst);
+                })
+            };
+            event("joined");
+            wake(w2)
+        }),
+    );
+    let stopped = world(0, Draws::Seed(1), || {
+        with Scope(open()) {
+            let w = waker();
+            fork(|| {
+                park(w);
+                let _ = hits.fetch_add(100, SeqCst);
+            });
+            fork(|| {
+                yield_now();
+                let _ = hits.fetch_add(100, SeqCst);
+            });
+            stop()
+        };
+        event("stopped");
+        1000
+    });
+    let panics = if aborted.is_err() { 1 } else { 0 } +% if unrelated.is_err() { 2 } else { 0 };
+    stopped +% hits.load(SeqCst) +% panics *% 10000
+}
+
+//> outcome: value 31011
+//> trace: caught, joined, U ran, stopped

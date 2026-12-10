@@ -1,0 +1,178 @@
+// Decisions 4231, 4232, 10484–10486.
+//! Assertions for `#[test]`s and for any code that checks itself. Each failure is a `Panic`
+//! (`raise`) through `panic_detail`, which fails the test: a handler of the `Panic` sees the
+//! message (`assert_eq failed`), and the root's halt reads it with the detail, the values
+//! formatted by their `std::debug::Debug` impls as Rust's `{:?}` writes them:
+//! `assert_eq failed: left "a b", right "a\n"`. The detail is formatted into a 4 KiB buffer on
+//! the stack, the most `panic_detail` keeps, so no assertion allocates; a value whose text is
+//! longer shows its first 4 KiB.
+//!
+//! Which form to call. `assert_eq(got, want)` takes the two values, as a call takes its
+//! arguments: a scalar, a `Str`, a byte view `&[u8]` or an `Option` or tuple of those is copied,
+//! and a value that owns memory (a `String`, a `Buf`) is moved and dropped, which is why its row
+//! has `Free` and `T` the bound `drops {Free}`. That serves values in the heap and in an arena
+//! the calling function owns. A function generic over a region `r`, whose row has only
+//! `Alloc in r`, has no `Free` to hand it: there, and wherever the values must stay usable after
+//! the check, compare borrows with `assert_eq_ref(&got, &want)`, which drops nothing and needs no
+//! capability but `Panic`.
+//!
+//! `assert_some`, `assert_ok` and `assert_err` answer the payload they check for, so a test
+//! states the shape and goes on with the value: `let n = assert_ok(parse(b"42"));`.
+//! `assert_contains` checks that a byte view holds another and `assert_not_contains` that it
+//! does not, `assert_near` that two floats are within a stated tolerance (`==` on floats is
+//! exact). Rust's `#[should_panic]` is a test that calls `expect_panic`.
+use bytes::{contains};
+use cmp::{Eq};
+use debug::{Debug, debugged};
+use string::{Display, render};
+use panic::{catch_panic};
+
+// The room for a failure's detail: what `panic_detail` copies at most.
+const DETAIL: usize = 4096;
+
+/// Panics with `m` unless `c`.
+pub fn assert(c: Bool, m: Str) with Panic {panic: raise} {
+    if !c { Panic.panic(m) }
+}
+
+/// Panics with `assert_eq failed` unless `left` equals `right`; the root's halt names both by
+/// their [`Debug`] text. The values are dropped (`Free`); compare borrows with
+/// [`assert_eq_ref`] to keep them.
+pub fn assert_eq<T: Eq + Debug + drops {Free}>(left: T, right: T) with Panic {panic: raise}, Free {
+    if left != right { fail_sides("assert_eq failed", &left, &right) }
+}
+
+/// Panics with `assert_ne failed` if `left` equals `right`; the root's halt names both.
+pub fn assert_ne<T: Eq + Debug + drops {Free}>(left: T, right: T) with Panic {panic: raise}, Free {
+    if left == right { fail_sides("assert_ne failed", &left, &right) }
+}
+
+/// [`assert_eq`] of two borrows: drops nothing, so it serves values in any region and leaves
+/// them usable.
+pub fn assert_eq_ref<T: Eq + Debug>(left: &T, right: &T) with Panic {panic: raise} {
+    if left != right { fail_sides("assert_eq failed", left, right) }
+}
+
+/// [`assert_ne`] of two borrows: drops nothing.
+pub fn assert_ne_ref<T: Eq + Debug>(left: &T, right: &T) with Panic {panic: raise} {
+    if left == right { fail_sides("assert_ne failed", left, right) }
+}
+
+/// The value in `o`; `None` panics with `assert_some failed`.
+pub fn assert_some<T>(o: Option<T>) -> T with Panic {panic: raise} {
+    match o {
+        Some(x) => x,
+        None => Panic.panic("assert_some failed"),
+    }
+}
+
+/// Panics with `assert_none failed` unless `o` is `None`; the halt shows the value, which is
+/// dropped before the panic.
+pub fn assert_none<T: Debug + drops {Free}>(o: Option<T>) with Panic {panic: raise}, Free {
+    if let Some(x) = o { fail_value("assert_none failed", "Some(", x) }
+}
+
+/// The value in `r`; an `Err` panics with `assert_ok failed`, the halt showing the error,
+/// which is dropped before the panic.
+pub fn assert_ok<T, E: Debug + drops {Free}>(r: Result<T, E>) -> T with Panic {panic: raise}, Free {
+    match r {
+        Ok(x) => x,
+        Err(e) => fail_value("assert_ok failed", "Err(", e),
+    }
+}
+
+/// The error in `r`; an `Ok` panics with `assert_err failed`, the halt showing the value,
+/// which is dropped before the panic.
+pub fn assert_err<T: Debug + drops {Free}, E>(r: Result<T, E>) -> E with
+    Panic {panic: raise},
+    Free,
+{
+    match r {
+        Ok(x) => fail_value("assert_err failed", "Ok(", x),
+        Err(e) => e,
+    }
+}
+
+/// Panics with `assert_contains failed` unless `needle` occurs in `haystack` (the empty needle
+/// occurs in every view); the halt shows both as byte strings. O(`haystack.len()` ·
+/// `needle.len()`) byte compares at worst, no allocation.
+pub fn assert_contains(haystack: &[u8], needle: &[u8]) with Panic {panic: raise} {
+    if !contains(haystack, needle) {
+        let w = [0u8; DETAIL];
+        let at = put(&mut w, 0, &"haystack ");
+        at = put(&mut w, at, &debugged(&haystack));
+        at = put(&mut w, at, &", needle ");
+        at = put(&mut w, at, &debugged(&needle));
+        panic_detail("assert_contains failed", &w[..at])
+    }
+}
+
+/// Panics with `assert_not_contains failed` when `needle` occurs in `haystack` (the empty
+/// needle occurs in every view, so it always fails); the halt shows both as byte strings, as
+/// [`assert_contains`]'s. O(`haystack.len()` · `needle.len()`) byte compares at worst, no
+/// allocation.
+pub fn assert_not_contains(haystack: &[u8], needle: &[u8]) with Panic {panic: raise} {
+    if contains(haystack, needle) {
+        let w = [0u8; DETAIL];
+        let at = put(&mut w, 0, &"haystack ");
+        at = put(&mut w, at, &debugged(&haystack));
+        at = put(&mut w, at, &", needle ");
+        at = put(&mut w, at, &debugged(&needle));
+        panic_detail("assert_not_contains failed", &w[..at])
+    }
+}
+
+/// Panics with `assert_near failed` unless `left` and `right` differ by at most `tolerance`
+/// (`|left - right| <= tolerance`); a NaN on either side fails. An `f32` widens exactly,
+/// `assert_near(f64::from(x), 0.1, 1e-6)`.
+pub fn assert_near(left: f64, right: f64, tolerance: f64) with Panic {panic: raise} {
+    if !((left - right).abs() <= tolerance) {
+        let w = [0u8; DETAIL];
+        let at = put(&mut w, 0, &"left ");
+        at = put(&mut w, at, &debugged(&left));
+        at = put(&mut w, at, &", right ");
+        at = put(&mut w, at, &debugged(&right));
+        at = put(&mut w, at, &", tolerance ");
+        at = put(&mut w, at, &debugged(&tolerance));
+        panic_detail("assert_near failed", &w[..at])
+    }
+}
+
+/// Runs `f`, which must panic, and answers its panic message; `f` returning panics instead.
+/// `f`'s panic unwinds only to here (`std::panic::catch_panic`), running destructors and guards.
+pub fn expect_panic<T>(f: fn() -> T with Panic) -> Str with Panic {panic: raise} {
+    let Err(m) = catch_panic(f) else { Panic.panic("expected a panic, but the code returned") };
+    m
+}
+
+// Formats `x` into `w` from `at` and answers where its text ends there, `w`'s end when it
+// does not fit.
+fn put<T: Display>(w: &mut [u8; DETAIL], at: usize, x: &T) -> usize ensures result <= DETAIL {
+    if DETAIL < at { return DETAIL };
+    let n = render(x, &mut w[at..], 0);
+    let end = at +% n;
+    if n < DETAIL - at && end <= DETAIL { end } else { DETAIL }
+}
+
+// Panics with `what`, its detail `left <left>, right <right>`.
+fn fail_sides<T: Debug>(what: Str, left: &T, right: &T) -> ! with Panic {panic: raise} {
+    let w = [0u8; DETAIL];
+    let at = put(&mut w, 0, &"left ");
+    at = put(&mut w, at, &debugged(left));
+    at = put(&mut w, at, &", right ");
+    at = put(&mut w, at, &debugged(right));
+    panic_detail(what, &w[..at])
+}
+
+// Panics with `what`, its detail `<open><x>)` (`Some(3)`, `Err("bad")`), `x` dropped first.
+fn fail_value<T: Debug + drops {Free}>(what: Str, open: Str, x: T) -> ! with
+    Panic {panic: raise},
+    Free,
+{
+    let w = [0u8; DETAIL];
+    let at = put(&mut w, 0, &open);
+    at = put(&mut w, at, &debugged(&x));
+    at = put(&mut w, at, &")");
+    destroy x;
+    panic_detail(what, &w[..at])
+}

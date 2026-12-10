@@ -1,0 +1,129 @@
+// `wal.weir` on a simulated disk whose every draw is a choice point: `weir run` takes the first
+// answer of each (no fault, one boot appends entries 1 to 4), and `weir explore --stop-on-failure`
+// searches the crashes and what each leaves until a boot recovers a log that lost a synced record
+// or replays one out of order.
+//
+// Each step `i` records hard state term `i`, appends entry `i` and syncs; then `i` is acknowledged.
+// Entry 3 is first written wrong (term 9) and truncated before the right one; after step 2 a
+// snapshot at 2 is saved. Segments hold about one entry, so steps rotate and the snapshot removes
+// segments. A boot checks what it recovered against what was acknowledged and goes on from there.
+use std::buf::{Buf};
+use std::fs::{Fs};
+use std::memfs::{MemTree, root};
+use std::sim::{disk_world, Disk, Draws};
+use types::{HardState, Index, Term, NodeId, Entry, Snapshot, Session, Set};
+use std::wire::{put_u64_le};
+use wal::{Wal, WalConfig, Opened, CORRUPT, open};
+
+const N: u64 = 4;
+const SNAP_AT: u64 = 2;
+const BOGUS_AT: u64 = 3;
+const BOGUS_TERM: u64 = 9;
+
+// What survives the boots: the last entry, hard state term and snapshot acknowledged durable.
+struct Acked {
+    entry: Atomic<Int>,
+    hard: Atomic<Int>,
+    snap: Atomic<Int>,
+}
+
+fn ent(term: u64, i: u64) -> Entry with Alloc {
+    let k: Buf<u8> = Buf::new();
+    k.extend_from_bytes("k".as_bytes());
+    let v: Buf<u8> = Buf::new();
+    put_u64_le(&mut v, i);
+    Entry { term: Term { v: term }, session: Session { client: 1, seq: i }, cmd: Set(k, v) }
+}
+
+// How many entries the recovered log holds in order (snapshot included), or -2 when it is not a
+// state some prefix of the workload leaves, at or past what was acknowledged.
+fn check(o: &Opened, acked: &Acked) -> Int {
+    let s = match &o.boot.snapshot {
+        Some(sn) => {
+            if sn.last_index.v != SNAP_AT || sn.data.len != 8 { return -2 };
+            sn.last_index.v
+        },
+        None => 0,
+    };
+    if s.wrap::<Int>() < acked.snap.load(SeqCst) { return -2 };
+    let k = s;
+    let bogus = false;
+    for e in &o.boot.entries {
+        let i = k +% 1;
+        if bogus || e.session.seq != i { return -2 };
+        if e.term.v == BOGUS_TERM && i == BOGUS_AT {
+            // The wrong entry 3 before its truncation reached the disk: the last thing it holds.
+            bogus = true
+        } else if e.term.v == 1 {
+            k = i
+        } else {
+            return -2
+        }
+    }
+    let h = o.boot.hard.term.v;
+    if k.wrap::<Int>() < acked.entry.load(SeqCst) || h.wrap::<Int>() < acked.hard.load(SeqCst) {
+        return -2
+    };
+    // Hard state `h` was recorded after entry `h - 1`: a later record never outlives an earlier.
+    if h > k +% 1 { return -2 };
+    k.wrap::<Int>()
+}
+
+// Steps `from..=N`; -1 when the disk fails one (no bug: the program stops there), else N.
+fn work(w: &mut Wal, from: u64, acked: &Acked) -> Int with Fs, Alloc portable {
+    let i = from;
+    while i <= N {
+        let r = w.save_hard(HardState { term: Term { v: i }, vote: Some(NodeId { v: 0 }) });
+        if r.is_ok() && i == BOGUS_AT {
+            r = w.append(Index { v: i }, &ent(BOGUS_TERM, i));
+            if r.is_ok() { r = w.truncate(Index { v: i }) }
+        };
+        if r.is_ok() { r = w.append(Index { v: i }, &ent(1, i)) };
+        if r.is_ok() { r = w.sync() };
+        if r.is_err() { return -1 };
+        acked.entry.store(i.wrap::<Int>(), SeqCst);
+        acked.hard.store(i.wrap::<Int>(), SeqCst);
+        if i == SNAP_AT {
+            let data: Buf<u8> = Buf::new();
+            put_u64_le(&mut data, i);
+            let s = Snapshot { last_index: Index { v: i }, last_term: Term { v: 1 }, data: data };
+            if w.save_snapshot(&s).is_err() { return -1 };
+            acked.snap.store(i.wrap::<Int>(), SeqCst);
+        };
+        i +%= 1;
+    };
+    N.wrap::<Int>()
+}
+
+// One boot on the simulated disk: recover, check, go on. -3 when recovery calls the log corrupt.
+fn session(acked: &Acked) -> Int with MemTree, Alloc portable {
+    event("boot");
+    let Ok(d) = root() else { return -1 };
+    match open(d, WalConfig { segment_bytes: 64 }) {
+        Ok(o) => {
+            let k = check(&o, acked);
+            if k < 0 {
+                k
+            } else {
+                let Opened { wal, boot: _boot } = o;
+                work(&mut wal, k.wrap::<u64>() +% 1, acked)
+            }
+        },
+        Err(e) => if e.errno() == Some(CORRUPT) { -3 } else { -1 },
+    }
+}
+
+// Every history of the disk with at most two rare arms: a crash after any op that changed the
+// disk, what it left of each unsynced file, a failed, full or short read or write, a failed sync.
+fn main() -> Int with Alloc, Loopback, Panic {
+    let acked = Acked { entry: atomic(0), hard: atomic(0), snap: atomic(0) };
+    let n = disk_world(Draws::Search(2), Disk { fail: 1, short: 1, full: 1, crash: 1 }, || {
+        session(&acked)
+    });
+    if n == -2 { Panic.panic("the log lost a synced record or replayed one out of order") };
+    if n == -3 { Panic.panic("recovery called a crashed log corrupt") };
+    n
+}
+
+//> outcome: value 4
+//> trace: boot

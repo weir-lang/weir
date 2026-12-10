@@ -1,0 +1,110 @@
+//! An in-memory file system for tests: [`MemFs`] serves [`std::fs::Fs`] over the root's
+//! `Loopback`, whose file ops reach the simulated tree on every backend, interpreted and native,
+//! whatever the run's world. A `#[test]` installs it and runs a tool's `with Fs` code against
+//! files it made, the same way every time. The tree is empty when the run starts.
+//!
+//! [`MemTree`] adds one op to `Fs`, `root_errno()`, which [`root`] answers as the tree's root
+//! directory, a [`std::fs::Dir`]. Only the code that installs `MemFs` holds `MemTree`; the code
+//! it calls `with Fs` reaches only the directories it is handed, as under `std::fs`'s executors.
+use fs::{Fs, Dir};
+use error::{ErrorKind, kinded};
+
+/// [`std::fs::Fs`] plus a way in: the root directory of the in-memory tree.
+pub effect MemTree : Fs default portable migrates cross {
+    /// [`root`], answering the kernel's errno.
+    once fn root_errno() -> Result<Fd, Int>;
+}
+
+/// The simulated tree's root, opened as a directory.
+pub fn root() -> Result<Dir, ErrorKind> with MemTree {
+    Ok(Dir::from_fd(kinded(root_errno())?))
+}
+
+// Each op is submitted to `Loopback` with the body's continuation, which `finally` resumes as the
+// op completes: the `with` body is its one strand.
+/// The in-memory file system: `with MemFs(slots()) { if let Ok(d) = root() { … } }` (needs the
+/// root's `Loopback`; `slots()` is its table). The body is its one strand, one op in flight at a
+/// time, and its value is the handler's answer, `Unit`: it leaves only at its end, so a `?` there
+/// is refused; write `?` in a function with `MemTree` in its row and call it from the body.
+pub handler MemFs(s: Slots<Unit, once>): shared cross for MemTree with Loopback {
+    once fn root_errno() cont k {
+        let w = slot_new(self.s);
+        slot_submit(self.s, w, k, op_cwd())
+    }
+    once fn open_errno(dir: &Fd, path: &[u8], flags: Int) cont k {
+        let w = slot_new(self.s);
+        slot_submit(self.s, w, k, op_openat(dir, path, flags))
+    }
+    once fn read_at_errno(f: &Fd, b: &mut [u8], off: usize) cont k {
+        let w = slot_new(self.s);
+        slot_submit(self.s, w, k, op_read_at(f, b, off))
+    }
+    once fn write_at_errno(f: &Fd, b: &[u8], off: usize) cont k {
+        let w = slot_new(self.s);
+        slot_submit(self.s, w, k, op_write_at(f, b, off))
+    }
+    once fn sync_errno(f: &Fd) cont k {
+        let w = slot_new(self.s);
+        slot_submit(self.s, w, k, op_sync(f))
+    }
+    once fn size_errno(f: &Fd) cont k {
+        let w = slot_new(self.s);
+        slot_submit(self.s, w, k, op_size(f))
+    }
+    once fn mkdir_errno(dir: &Fd, path: &[u8]) cont k {
+        let w = slot_new(self.s);
+        slot_submit(self.s, w, k, op_mkdirat(dir, path))
+    }
+    once fn remove_errno(dir: &Fd, path: &[u8]) cont k {
+        let w = slot_new(self.s);
+        slot_submit(self.s, w, k, op_removeat(dir, path))
+    }
+    once fn rename_errno(dir: &Fd, from: &[u8], to: &[u8]) cont k {
+        let w = slot_new(self.s);
+        slot_submit(self.s, w, k, op_renameat(dir, from, to))
+    }
+    once fn list_errno(dir: &Fd, b: &mut [u8], at: usize) cont k {
+        let w = slot_new(self.s);
+        slot_submit(self.s, w, k, op_list(dir, b, at))
+    }
+    once fn metadata_errno(dir: &Fd, path: &[u8], b: &mut [u8]) cont k {
+        let w = slot_new(self.s);
+        slot_submit(self.s, w, k, op_statat(dir, path, 1, b))
+    }
+    once fn symlink_metadata_errno(dir: &Fd, path: &[u8], b: &mut [u8]) cont k {
+        let w = slot_new(self.s);
+        slot_submit(self.s, w, k, op_statat(dir, path, 0, b))
+    }
+    once fn fd_metadata_errno(f: &Fd, b: &mut [u8]) cont k {
+        let w = slot_new(self.s);
+        slot_submit(self.s, w, k, op_fstat(f, b))
+    }
+    once fn read_link_errno(dir: &Fd, path: &[u8], b: &mut [u8]) cont k {
+        let w = slot_new(self.s);
+        slot_submit(self.s, w, k, op_readlinkat(dir, path, b))
+    }
+    once fn symlink_errno(dir: &Fd, original: &[u8], link: &[u8]) cont k {
+        let w = slot_new(self.s);
+        slot_submit(self.s, w, k, op_symlinkat(dir, original, link))
+    }
+    linear fn close_errno(fd: Fd) cont k {
+        let w = slot_new(self.s);
+        slot_submit(self.s, w, k, op_close(fd));
+        ()
+    }
+    finally {
+        loop {
+            if slot_next(self.s) {
+                let k = slot_take(self.s);
+                resume k(());
+                slot_done(self.s)
+            } else if slot_inflight(self.s) > 0 {
+                let _n = slot_reap(self.s);
+                ()
+            } else {
+                break
+            }
+        };
+        slot_drop(self.s)
+    }
+}

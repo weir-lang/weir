@@ -1,0 +1,202 @@
+// The round's target (r6110): `write_file` as a user writes it, typed handles and `?` alone.
+// `dir` closes itself when dropped (`Dir` is `destruct`), `file` is closed on the success path
+// (`Writer::close`, whose error reaches the caller) and abandoned at every `?` past it by its
+// type's canonical abort consumer. It runs under `std::fs::Blocking` with a stateless
+// `Throw<ErrorKind>` handler and under `catch`, under `std::memfs::MemFs`, and under `Spy`, an
+// `Fs` that forwards every op to `Blocking` but fails the third write: the trace shows that
+// write failing, then `file` closed (abandoned) and then `dir` (its drop), and nothing written
+// after the failure.
+use std::buf::{Buf};
+use std::fs;
+use std::fs::{Blocking};
+use std::memfs::{MemFs};
+use std::error::{ErrorKind, InputOutputError};
+use std::result::{catch};
+use std::string::{Display, Fmt, put_str};
+
+struct Vec: copy {
+    x: Int,
+    y: Int,
+}
+
+impl Display for Vec {
+    fn fmt(&self) with Fmt {
+        put_str("(");
+        self.x.fmt();
+        put_str(",");
+        self.y.fmt();
+        put_str(")")
+    }
+}
+
+fn write_file(buf: Buf<Vec>) with Alloc, Free, fs::Fs, Sys, Throw<ErrorKind> {
+    let dir = fs::cwd()?;
+    let file = dir.create(b"file")?;
+    for elem in &buf {
+        file.write_all(f"{elem}".as_bytes())?;
+    }
+    file.close()?
+}
+
+// A stateless handler: its token is portable, so it serves `write_file` across `Fs`'s
+// migrating handlers.
+handler Fail for Throw<ErrorKind> {
+    raise fn throw(e: ErrorKind) {
+        match e {
+            InputOutputError => event("failed: InputOutputError"),
+            _ => event("failed"),
+        }
+    }
+}
+
+// Forwards each op to the `Fs` outside, but answers `EIO` to the write numbered `fail` (from 1)
+// and to each one after it, and names each close: a directory's (whose descriptor lists) or a
+// file's.
+handler Spy(writes: Atomic<Int>, fail: Int): shared strict cross for fs::Fs with
+    fs::Fs portable,
+    Alloc portable,
+{
+    once fn open_errno(dir: &Fd, path: &[u8], flags: Int) cont k {
+        let r = open_errno(dir, path, flags) on_abort {
+            cancel k;
+        };
+        resume k(r)
+    }
+    once fn read_at_errno(f: &Fd, b: &mut [u8], off: usize) cont k {
+        let r = read_at_errno(f, b, off) on_abort {
+            cancel k;
+        };
+        resume k(r)
+    }
+    once fn write_at_errno(f: &Fd, b: &[u8], off: usize) cont k {
+        let n = self.writes.fetch_add(1, SeqCst) +% 1;
+        if n >= self.fail {
+            event("write fails");
+            resume k(Err(5))
+        } else {
+            let r = write_at_errno(f, b, off) on_abort {
+                cancel k;
+            };
+            resume k(r)
+        }
+    }
+    once fn sync_errno(f: &Fd) cont k {
+        let r = sync_errno(f) on_abort {
+            cancel k;
+        };
+        resume k(r)
+    }
+    once fn size_errno(f: &Fd) cont k {
+        let r = size_errno(f) on_abort {
+            cancel k;
+        };
+        resume k(r)
+    }
+    once fn mkdir_errno(dir: &Fd, path: &[u8]) cont k {
+        let r = mkdir_errno(dir, path) on_abort {
+            cancel k;
+        };
+        resume k(r)
+    }
+    once fn remove_errno(dir: &Fd, path: &[u8]) cont k {
+        let r = remove_errno(dir, path) on_abort {
+            cancel k;
+        };
+        resume k(r)
+    }
+    once fn rename_errno(dir: &Fd, from: &[u8], to: &[u8]) cont k {
+        let r = rename_errno(dir, from, to) on_abort {
+            cancel k;
+        };
+        resume k(r)
+    }
+    once fn list_errno(dir: &Fd, b: &mut [u8], at: usize) cont k {
+        let r = list_errno(dir, b, at) on_abort {
+            cancel k;
+        };
+        resume k(r)
+    }
+    once fn metadata_errno(dir: &Fd, path: &[u8], b: &mut [u8]) cont k {
+        let r = metadata_errno(dir, path, b) on_abort {
+            cancel k;
+        };
+        resume k(r)
+    }
+    once fn symlink_metadata_errno(dir: &Fd, path: &[u8], b: &mut [u8]) cont k {
+        let r = symlink_metadata_errno(dir, path, b) on_abort {
+            cancel k;
+        };
+        resume k(r)
+    }
+    once fn fd_metadata_errno(f: &Fd, b: &mut [u8]) cont k {
+        let r = fd_metadata_errno(f, b) on_abort {
+            cancel k;
+        };
+        resume k(r)
+    }
+    once fn read_link_errno(dir: &Fd, path: &[u8], b: &mut [u8]) cont k {
+        let r = read_link_errno(dir, path, b) on_abort {
+            cancel k;
+        };
+        resume k(r)
+    }
+    once fn symlink_errno(dir: &Fd, original: &[u8], link: &[u8]) cont k {
+        let r = symlink_errno(dir, original, link) on_abort {
+            cancel k;
+        };
+        resume k(r)
+    }
+    linear fn close_errno(fd: Fd) cont k {
+        let b = [0u8; 64];
+        match list_errno(&fd, &mut b, 0) {
+            Ok(_) => event("close a directory"),
+            Err(_) => event("close a file"),
+        };
+        resume k(close_errno(fd))
+    }
+}
+
+fn points(n: Int) -> Buf<Vec> with Alloc {
+    let b: Buf<Vec> = Buf::new();
+    for i in 0..n { b.push(Vec { x: i, y: i *% 10 }) };
+    b
+}
+
+// What `file` holds now, as an event.
+fn show() with Alloc, Free, fs::Fs, Sys {
+    match fs::cwd() {
+        Ok(dir) => match dir.read_all(b"file") {
+            Ok(b) => event(f"file: {b}"),
+            Err(e) => event(f"unread: {e}"),
+        },
+        Err(e) => event(f"no directory: {e}"),
+    }
+}
+
+fn main() -> Int with Alloc, Free, Sys, Loopback {
+    with Blocking {
+        with Fail { write_file(points(3)) };
+        show();
+        match catch(|| write_file(points(2))) {
+            Ok(_) => event("caught nothing"),
+            Err(e) => event(f"caught: {e}"),
+        };
+        show();
+        with Spy(atomic(0), 3) { with Fail { write_file(points(4)) } };
+        show();
+        if let Ok(dir) = fs::cwd() {
+            let _r = dir.remove(b"file");
+        }
+    };
+    with MemFs(slots()) {
+        with Fail { write_file(points(1)) };
+        show();
+        if let Ok(dir) = fs::cwd() {
+            let _r = dir.remove(b"file");
+        }
+    };
+    0
+}
+
+//> outcome: value 0
+//> trace: file: (0,0)(1,10)(2,20), caught nothing, file: (0,0)(1,10), write fails, close a file, close a directory, failed: InputOutputError, file: (0,0)(1,10), file: (0,0)

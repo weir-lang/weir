@@ -1,0 +1,158 @@
+// `std::sync::Notify` and `Channel` under `stop()` on `std::task::Pool`: a task cancelled while
+// it waits takes no notification with it. A first pool's `stop()` cancels a task waiting on the
+// shared `Notify` (or `Channel`); a second pool's task then waits behind where it was, and the
+// notification that comes next reaches it. Before round r10927 the cancelled task's key stayed
+// queued and took the next `notify_one()`: the live receiver stayed parked beside a buffered
+// value, the live sender's value was dropped unsent, and of two notifications one was lost.
+use std::task::{Pool};
+use std::sync::{Channel, Notify};
+use std::test::{assert_eq};
+
+// A task cancelled while it waits in `recv`: the next send reaches a live receiver. 50 when it
+// does (`5`, nothing left buffered).
+fn recv_after_cancelled_receiver() -> Int with Alloc, Lock, Reactor, Sys, Threads {
+    let ch: Channel<Int> = Channel::new(1);
+    with Pool(slots(), 2, atomic(false)) {
+        spawn(|| {
+            let _ = ch.recv();
+        });
+        yield_now();
+        stop()
+    };
+    let got = atomic(0);
+    with Pool(slots(), 2, atomic(false)) {
+        spawn(|| { if let Some(x) = ch.recv() { got.store(x, SeqCst) } });
+        yield_now();
+        let _ = ch.send(5);
+    };
+    got.load(SeqCst) *% 10 +% ch.len().wrap::<Int>()
+}
+
+// A task cancelled while it waits in `send` on a full channel: the next receive makes room for a
+// live sender. 11 when it does (sent, its value buffered).
+fn send_after_cancelled_sender() -> Int with Alloc, Lock, Reactor, Sys, Threads {
+    let ch: Channel<Int> = Channel::new(1);
+    with Pool(slots(), 2, atomic(false)) {
+        let _ = ch.send(1);
+        spawn(|| {
+            let _ = ch.send(2);
+        });
+        yield_now();
+        stop()
+    };
+    let sent = atomic(0);
+    with Pool(slots(), 2, atomic(false)) {
+        spawn(|| { if ch.send(3).is_ok() { sent.store(1, SeqCst) } });
+        yield_now();
+        let _ = ch.recv();
+    };
+    sent.load(SeqCst) *% 10 +% ch.len().wrap::<Int>()
+}
+
+// Two tasks wait behind a cancelled one, and two `notify_one()`s wake both: how many woke. The
+// second pool has one worker, so both wait before the body notifies (a `Notify` keeps one).
+fn two_notifications_after_cancelled_waiter() -> Int with Alloc, Lock, Reactor, Sys, Threads {
+    let n = Notify::new();
+    with Pool(slots(), 2, atomic(false)) {
+        spawn(|| n.notified());
+        yield_now();
+        stop()
+    };
+    let woke = atomic(0);
+    with Pool(slots(), 1, atomic(false)) {
+        spawn(|| {
+            n.notified();
+            let _ = woke.fetch_add(1, SeqCst);
+        });
+        spawn(|| {
+            n.notified();
+            let _ = woke.fetch_add(1, SeqCst);
+        });
+        yield_now();
+        n.notify_one();
+        n.notify_one()
+    };
+    woke.load(SeqCst)
+}
+
+// A notification sent after the stop races the cancelled waiter's cleanup: one that comes first
+// takes the waiter's key, and the cleanup, finding its key gone, passes the notification on,
+// which a later wait takes. 1 on every path: the waiter woke, or the later one did.
+fn taken_notification_survives_cancel() -> Int with Alloc, Lock, Reactor, Sys, Threads {
+    let n = Notify::new();
+    let woke = atomic(0);
+    with Pool(slots(), 2, atomic(false)) {
+        spawn(|| {
+            n.notified();
+            let _ = woke.fetch_add(1, SeqCst);
+        });
+        yield_now();
+        stop();
+        n.notify_one()
+    };
+    with Pool(slots(), 1, atomic(false)) {
+        spawn(|| {
+            n.notified();
+            let _ = woke.fetch_add(1, SeqCst);
+        })
+    };
+    woke.load(SeqCst)
+}
+
+fn main() -> Int with Alloc, Lock, Reactor, Sys, Threads {
+    let r = recv_after_cancelled_receiver();
+    let s = send_after_cancelled_sender();
+    let n = two_notifications_after_cancelled_waiter();
+    r *% 10000 +% s *% 100 +% n *% 10 +% taken_notification_survives_cancel()
+}
+
+#[test]
+fn a_cancelled_receiver_leaves_the_value_to_a_live_one() with
+    Alloc,
+    Lock,
+    Reactor,
+    Sys,
+    Threads,
+    Panic,
+{
+    assert_eq(recv_after_cancelled_receiver(), 50)
+}
+
+#[test]
+fn a_cancelled_sender_leaves_the_room_to_a_live_one() with
+    Alloc,
+    Lock,
+    Reactor,
+    Sys,
+    Threads,
+    Panic,
+{
+    assert_eq(send_after_cancelled_sender(), 11)
+}
+
+#[test]
+fn two_notifications_after_a_cancelled_waiter_wake_two() with
+    Alloc,
+    Lock,
+    Reactor,
+    Sys,
+    Threads,
+    Panic,
+{
+    assert_eq(two_notifications_after_cancelled_waiter(), 2)
+}
+
+#[test]
+fn a_notification_taken_by_a_cancelled_waiter_is_passed_on() with
+    Alloc,
+    Lock,
+    Reactor,
+    Sys,
+    Threads,
+    Panic,
+{
+    assert_eq(taken_notification_survives_cancel(), 1)
+}
+
+//> outcome: value 501121
+//> trace:

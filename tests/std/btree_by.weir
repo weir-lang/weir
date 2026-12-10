@@ -1,0 +1,52 @@
+// Lookups by comparison: a `BTreeMap<String, u64>` searched by a byte view the comparator
+// captures, with no `String` made, as Rust's `K: Borrow<Q>` lets `get(&str)` do. Every lookup is
+// checked against `get` with a `String` built for the key, over keys inserted out of order so the
+// tree has several levels, and absent keys before, between and after the stored ones.
+use std::btree::{BTreeMap};
+use std::string::{String, println};
+use std::test::{assert, assert_eq};
+
+// The key of `i`: `k` and three digits, so byte order is numeric order.
+fn key_of(i: u64) -> String with Alloc {
+    let s = String::from_str("k");
+    if i < 100 { s.push('0') };
+    if i < 10 { s.push('0') };
+    s.push_fmt(&i);
+    s
+}
+
+// The value of `key` found by comparing its bytes.
+fn by_bytes(m: &BTreeMap<String, u64>, key: &[u8]) -> Option<u64> {
+    m.get_by(|k| k.as_bytes().cmp(&key)).copied()
+}
+
+fn main() with Alloc, Free, Panic, Stdout {
+    let m: BTreeMap<String, u64> = BTreeMap::new();
+    for t in 0..50u64 {
+        let i = t *% 37 % 50;
+        m.insert(key_of(i *% 2 +% 1), i);
+    }
+    for i in 0..101u64 {
+        let k = key_of(i);
+        assert_eq(by_bytes(&m, k.as_bytes()), m.get(&k).copied());
+    }
+    assert(by_bytes(&m, b"a").is_none(), "below every key");
+    assert(by_bytes(&m, b"z").is_none(), "past every key");
+    assert(by_bytes(&m, b"k").is_none(), "a prefix of every key");
+    let target = b"k051";
+    if let Some(v) = m.get_mut_by(|k| k.as_bytes().cmp(&target)) { *v +%= 1000 };
+    assert_eq(by_bytes(&m, b"k051"), Some(1025u64));
+    let Some((k, v)) = m.get_key_value_by(|k| k.as_bytes().cmp(&target)) else { return };
+    println(&f"{k} {v}");
+    let gone = m.remove_entry_by(|k| k.as_bytes().cmp(&target));
+    assert_eq(gone.is_some(), true);
+    assert(by_bytes(&m, b"k051").is_none(), "removed");
+    assert(m.remove_entry_by(|k| k.as_bytes().cmp(&target)).is_none(), "removed once");
+    let stats = m.check().expect("a well-formed tree");
+    println(&f"{m.len()} left, depth {stats.height}");
+}
+
+//> k051 1025
+//> 49 left, depth 2
+//> outcome: value ()
+//> trace:

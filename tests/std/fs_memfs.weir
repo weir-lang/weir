@@ -1,0 +1,82 @@
+// `std::fs` over `std::memfs`'s `MemFs`, the simulated tree on every backend: a file written
+// whole and read back, a directory made and listed (sorted, with `names`), a rename and a
+// remove, and the errors of R-Path clause 2's edges: a missing file `NotFound`, a taken name
+// `AlreadyExists`, an absolute path and a `..` past the root `LeavesDirectory`, a non-empty directory removed `DirectoryNotEmpty`.
+// (A write through a file opened to read, and a create without write, no longer type-check:
+// `Reader` has no write, and each `Dir` opener names one mode.) A function `with Fs` reaches only the directory it is
+// handed.
+use std::fs::{Fs, Dir};
+use std::error::{ErrorKind};
+use std::memfs::{MemFs, root};
+
+// Opens `path` beneath `dir` to read and drops it at once: the open's error.
+fn try_open(dir: &Dir, path: &[u8]) -> Result<(), ErrorKind> with Fs {
+    let _f = dir.open(path)?;
+    Ok(())
+}
+
+// Creates `path` beneath `dir`, which must not exist, and closes it: the create's error, else
+// the close's.
+fn try_create_new(dir: &Dir, path: &[u8]) -> Result<(), ErrorKind> with Fs {
+    let f = dir.create_new(path)?;
+    f.close()
+}
+
+// Writes a file, reads it back, and the edges: each result is an event.
+fn files(dir: &Dir) with Fs, Alloc portable, Panic {
+    let a = b"a.txt";
+    if dir.write_all(a, b"hello\n").is_ok() { event("wrote a.txt") };
+    match dir.read_all(a) {
+        Ok(b) => if b.len == 6 && b[0] == b'h' && b[5] == b'\n' { event("read a.txt back") },
+        Err(_) => event("cannot read a.txt"),
+    };
+    if let Err(NotFound) = try_open(dir, b"z.txt") { event("missing: NotFound") };
+    if let Err(AlreadyExists) = try_create_new(dir, a) { event("exclusive: AlreadyExists") };
+    if let Err(LeavesDirectory) = try_open(dir, b"/etc") { event("absolute: LeavesDirectory") };
+    if let Err(LeavesDirectory) = try_open(dir, b"../a.txt") { event("above: LeavesDirectory") };
+}
+
+// Makes a directory with two files, lists it, renames one and removes it all.
+fn tree(dir: &Dir) with Fs, Alloc portable, Panic {
+    let d = b"d";
+    if dir.mkdir(d).is_ok() { event("made d") };
+    if let Err(AlreadyExists) = dir.mkdir(d) { event("again: AlreadyExists") };
+    let x = b"d/x";
+    let y = b"d/y";
+    let z = b"d/z";
+    let _wy = dir.write_all(y, d);
+    let _wx = dir.write_all(x, d);
+    match dir.open_dir(d) {
+        Ok(sub) => match sub.names() {
+            Ok(ns) => if ns.len == 2 && ns[0][0] == b'x' && ns[1][0] == b'y' {
+                event("listed x y")
+            },
+            Err(_) => event("cannot list d"),
+        },
+        Err(_) => event("cannot open d"),
+    };
+    if dir.rename(x, z).is_ok() {
+        if let Err(NotFound) = try_open(dir, x) { event("renamed x to z") }
+    };
+    if let Err(DirectoryNotEmpty) = dir.remove(d) { event("non-empty: DirectoryNotEmpty") };
+    let ry = dir.remove(y);
+    let rz = dir.remove(z);
+    let rd = dir.remove(d);
+    if ry.is_ok() && rz.is_ok() && rd.is_ok() { event("removed d") }
+}
+
+fn main() -> Int with Alloc, Loopback, Panic {
+    with MemFs(slots()) {
+        match root() {
+            Ok(r) => {
+                files(&r);
+                tree(&r)
+            },
+            Err(_) => event("no root"),
+        }
+    };
+    0
+}
+
+//> outcome: value 0
+//> trace: wrote a.txt, read a.txt back, missing: NotFound, exclusive: AlreadyExists, absolute: LeavesDirectory, above: LeavesDirectory, made d, again: AlreadyExists, listed x y, renamed x to z, non-empty: DirectoryNotEmpty, removed d

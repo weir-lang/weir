@@ -1,0 +1,62 @@
+// `BinaryHeap`'s invariant under random pushes and pops (`std::sim::SimRandom`, a seeded
+// generator): beside the heap a `Buf` kept sorted holds the same elements, so after every step
+// the two have one length and the heap's `peek` is the buffer's last, every `pop` is the
+// buffer's last, and at the end `into_sorted_buf` is the buffer, element by element. Values are
+// drawn among 64, so equal elements are common; a draw pops one time in three (and when the
+// heap is empty, pops `None`). Any difference panics; the value is the pushes, the pops and the
+// elements left.
+use std::cmp::{Eq};
+use std::heap::{BinaryHeap};
+use std::buf::{Buf};
+use std::rand::{Random};
+use std::sim::{SimRandom};
+use std::test::{assert, assert_eq};
+
+fn run(steps: Int) -> Int with Alloc, Panic, Random {
+    let h: BinaryHeap<Int> = BinaryHeap::new();
+    let sorted: Buf<Int> = Buf::new();
+    let pushes = 0;
+    let pops = 0;
+    for _step in 0..steps {
+        let x = Random.next() / 1024;
+        if x % 3 == 0 {
+            assert_eq(h.pop(), sorted.pop());
+            pops += 1;
+        } else {
+            let v = x / 3 % 64;
+            let at = match sorted.binary_search(&v) {
+                Ok(i) => i,
+                Err(i) => i,
+            };
+            sorted.insert_checked(at, v);
+            h.push(v);
+            pushes += 1;
+        };
+        assert_eq(h.len(), sorted.len());
+        let n = sorted.len();
+        match h.peek() {
+            Some(t) => assert(n != 0 && *t == sorted[n - 1], "peek is not the greatest"),
+            None => assert_eq(n, 0),
+        };
+    };
+    let v = h.into_sorted_buf();
+    assert_eq(v.len(), sorted.len());
+    for i in 0..v.len() { assert_eq(v[i], sorted[i]) };
+    let left = v.len().wrap::<Int>();
+    destroy v;
+    destroy sorted;
+    pushes * 1000000 + pops * 1000 + left
+}
+
+fn main() -> Int with Alloc, Panic {
+    with SimRandom(atomic(42)) { run(600) }
+}
+
+#[test]
+fn heap_random_seed_7() with Alloc, Panic {
+    let r = with SimRandom(atomic(7)) { run(700) };
+    assert(r != 0, "no step ran")
+}
+
+//> outcome: value 384216168
+//> trace:

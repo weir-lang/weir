@@ -1,0 +1,51 @@
+// The search harness under a scenario named on the command line, for measuring how far the
+// search must look for each seeded bug (docs/research/flagship.md §3):
+// `weir explore --stop-on-failure examples/raft/hunt.weir -- <bug> <rare arms> <kinds> <fail>
+// <cut> <latency> <seed> <snapshot every> <ops> [<draw seed>]`, every argument after the bug
+// optional: the default scenario searched under `Draws::Scope(<rare arms>, <kinds>)` (std::sim's
+// `ORDER` 1, `DELAY` 2, `FAULT` 4, `SHORT` 8, `PAUSE` 16, added up), with `Network { fail, short:
+// 0, latency, cut }`; with a `<draw seed>`, one history sampled under `Draws::Seed(<draw seed>)`
+// instead (`weir run`; rare arms and kinds are then not read). The bug is one of `clean ack vote
+// figure8 conflict stale dedup snapshot`; the default scenario exhibits only NoDedup, and each
+// bug's own (docs/research/explore-steer.md §1) is the arguments its `find_<bug>.weir` sets, e.g.
+// `snapshot 1 4 0 0 0 1 4 4`, `vote 2 4 1 0 0 4 4 3`. `--sample 1` draws the paths instead of
+// enumerating them, which finds a one-arm bug in a few dozen; `--grow 1 --deviations 2` grows
+// them from earlier paths' runs, which finds the two-arm ones in about a thousand
+// (explore-steer.md §4, §6).
+use std::sim::{Draws, EVERY};
+use std::args::{parse_arg_or};
+use std::bytes::{parse_int};
+use bugs::{Bug};
+use search::{session, scenario};
+
+fn bug() -> Bug with Env, Alloc {
+    let Some(a) = std::env::arg(0) else { return Bug::Clean };
+    match a.as_bytes() {
+        b"ack" => Bug::AckBeforeSync,
+        b"vote" => Bug::VoteNotDurable,
+        b"figure8" => Bug::Figure8,
+        b"conflict" => Bug::KeepConflict,
+        b"stale" => Bug::StaleRead,
+        b"dedup" => Bug::NoDedup,
+        b"snapshot" => Bug::SnapshotKeepsLog,
+        _ => Bug::Clean,
+    }
+}
+
+fn main() -> Int with Alloc, Loopback, Panic, Lock, Env {
+    let sc = scenario(bug());
+    sc.net.fail = parse_arg_or(3, parse_int, 0);
+    sc.net.cut = parse_arg_or(4, parse_int, 0);
+    sc.net.latency = parse_arg_or(5, parse_int, 0);
+    sc.seed = parse_arg_or(6, parse_int, 1).wrap::<u64>();
+    sc.snapshot_every = parse_arg_or(7, parse_int, 4).wrap::<u64>();
+    sc.ops = parse_arg_or(8, parse_int, 3);
+    let draws = match std::env::arg(9) {
+        Some(_) => Draws::Seed(parse_arg_or(9, parse_int, 1)),
+        None => Draws::Scope(parse_arg_or(1, parse_int, 1), parse_arg_or(2, parse_int, EVERY)),
+    };
+    let n = session(sc, draws);
+    if n > 0 { 1 } else { 0 }
+}
+//> outcome: value 1
+//> trace:

@@ -1,0 +1,131 @@
+// `std::io::LineReader` (decision 4847) over a scripted standard input: `read_line` means what
+// `std::io::read_line` means whatever the buffer's edges cut. `edges` scripts a line that fits
+// the first fill, one that straddles the first refill, one longer than the buffer, an empty one
+// and a last one with no `\n`, and prints each line's first byte, length and whether a `\n`
+// ends it. `same` reads a script through fills of `step` bytes and, line by line, through
+// `std::io::read_line`, and panics where they differ: at seven bytes a fill every line
+// straddles and the second fill ends in a `\n`, at one byte every fill is a line's edge. A
+// failed fill answers its `ErrorKind` after the bytes already held were appended, the reader goes
+// on from there, and a count past the buffer is `InputOutputError`, as `std::io` answers it.
+use std::buf::{Buf};
+use std::cmp::{Eq};
+use std::error::{ErrorKind, kinded};
+use std::io::{LINE_BUFFER, LineReader, read_line};
+use std::sim::{SimStdin};
+use std::string::{println};
+use std::test::{assert, assert_eq};
+
+// What a `read_line` answered, as one integer: 1 a line, 0 the end, the errno negated.
+fn code(r: Result<Bool, ErrorKind>) -> Int {
+    match r {
+        Ok(true) => 1,
+        Ok(false) => 0,
+        Err(e) => 0 -% e.errno().unwrap_or(0),
+    }
+}
+
+// Appends `n` bytes of `fill`, each `c`, and then a `\n`.
+fn line(script: &mut Buf<u8>, fill: &[u8], c: u8, n: usize) with Alloc, Panic {
+    assert(fill[0] == c, "the fill is the line's byte");
+    script.extend_from_bytes(&fill[..n]);
+    script.push(b'\n')
+}
+
+// The lines `LineReader` cuts at its buffer's edges; answers how many it read.
+fn edges() -> Int with Alloc, Free, Panic, Stdout {
+    let a: [u8; 4096] = [b'a'; 4096];
+    let b: [u8; 4096] = [b'b'; 4096];
+    let c: [u8; 4096] = [b'c'; 4096];
+    let script: Buf<u8> = Buf::new();
+    line(&mut script, &a, b'a', LINE_BUFFER - 97);
+    line(&mut script, &b, b'b', 200);
+    script.extend_from_bytes(&c);
+    line(&mut script, &c, b'c', 300);
+    script.push(b'\n');
+    script.extend_from_bytes(b"ddddd");
+    let lines = 0;
+    with SimStdin(script.as_bytes(), 0) {
+        let r = LineReader::new();
+        let out: Buf<u8> = Buf::new();
+        loop {
+            out.clear();
+            if code(r.read_line(&mut out, |b| kinded(Stdin.read(b)))) != 1 { break };
+            let text = out.as_bytes();
+            let n = text.len();
+            let ended = text[n - 1] == b'\n';
+            let last = if ended && n > 1 { text[n - 2] } else { text[n - 1] };
+            let first = text[0];
+            assert(first == last, "one line's bytes");
+            println(&f"{first} {n} {ended}");
+            lines += 1
+        }
+    };
+    lines
+}
+
+// Reads `script` through a `LineReader` filled `step` bytes at a time and, line by line, through
+// `std::io::read_line` from where the last line ended; answers the lines read.
+fn same(script: &[u8], step: usize) -> Int with Alloc, Free, Panic {
+    let lines = 0;
+    let r = LineReader::new();
+    let mine: Buf<u8> = Buf::new();
+    let theirs: Buf<u8> = Buf::new();
+    let at = 0usize;
+    with SimStdin(script, 0) {
+        loop {
+            mine.clear();
+            theirs.clear();
+            let got = code(r.read_line(&mut mine, |b| kinded(Stdin.read(&mut b[..step]))));
+            let want = with SimStdin(script, at) { code(read_line(&mut theirs)) };
+            assert_eq(got, want);
+            assert_eq(mine.as_bytes(), theirs.as_bytes());
+            if got != 1 { break };
+            at += mine.len();
+            lines += 1
+        }
+    };
+    lines
+}
+
+fn main() -> Int with Alloc, Free, Panic, Stdout {
+    let n = edges();
+    println(&f"{n} lines");
+
+    let text = b"first line\nx\n\nthe fourth is the longest\r\nlast";
+    println(&f"{same(text, 7)} lines by sevens");
+    println(&f"{same(text, 1)} lines by ones");
+    println(&f"{same(text, LINE_BUFFER)} lines by the buffer");
+    println(&f"{same(b"", 7)} lines of nothing");
+    println(&f"{same(b"\n", 7)} line of a newline");
+
+    // The held `cd` is appended before the fill that fails; the next call starts afresh.
+    with SimStdin(b"ab\ncd", 0) {
+        let r = LineReader::new();
+        let out: Buf<u8> = Buf::new();
+        assert_eq(code(r.read_line(&mut out, |b| kinded(Stdin.read(b)))), 1);
+        let Err(WouldBlock) = r.read_line(&mut out, |_b| Err(WouldBlock)) else {
+            Panic.panic("the fill's error")
+        };
+        assert_eq(out.as_bytes(), b"ab\ncd");
+        assert_eq(code(r.read_line(&mut out, |b| kinded(Stdin.read(b)))), 0);
+        let Err(InputOutputError) = r.read_line(&mut out, |_b| Ok(LINE_BUFFER + 1)) else {
+            Panic.panic("a count past the buffer")
+        };
+        assert_eq(out.len(), 5)
+    };
+    0
+}
+
+//> 97 4000 true
+//> 98 201 true
+//> 99 4397 true
+//> 10 1 true
+//> 100 5 false
+//> 5 lines
+//> 5 lines by sevens
+//> 5 lines by ones
+//> 5 lines by the buffer
+//> 0 lines of nothing
+//> 1 line of a newline
+//> outcome: value 0
+//> trace:

@@ -1,0 +1,88 @@
+// A tiny log-structured key-value store (tutorial lesson 26): one source that runs on the real
+// file system under `std::fs`'s blocking and evented runtimes (`threads.weir`, `io_uring.weir`)
+// and on `std::sim`'s simulated disk (`search.weir`, `sweep.weir`), where `weir explore` searches
+// its crashes for a bug.
+//
+// Keys are 0..16 and values bytes. `log` holds records of two bytes, a key then its value, and
+// `index` one byte: how many of `log`'s records are committed. A put appends its record to the
+// log, makes it durable with `sync`, and commits it by replacing `index`: the new count is
+// written whole to `index.tmp`, which its `Writer::close` makes durable, then renamed over `index`, and
+// the directory is synced, which makes the rename durable (and the log's name, the first time).
+// Opening the store replays the committed records; a record past them, from a put that crashed
+// before its commit, is ignored, and the next put overwrites it.
+use std::fs::{Dir, Fs, Writer};
+use std::error::{ErrorKind};
+
+// What `recover` answers when the index commits a record the log lacks: `Uncategorized(CORRUPT)`,
+// `EUCLEAN`, "structure needs cleaning", as Linux's file systems answer for corruption they find.
+pub const CORRUPT: Int = 117;
+
+// The store as replaying its committed records left it: how many there are, and each key's
+// value (0 for a key never put).
+pub struct Store {
+    n: usize,
+    vals: [u8; 16],
+}
+
+// Opens the log in `dir` for the puts to append to, creating it the first time.
+pub fn open_log(dir: &Dir) -> Result<Writer, ErrorKind> with Fs {
+    dir.open_or_create(b"log")
+}
+
+// Replays the committed records in `dir`, or the error that stopped it.
+pub fn recover(dir: &Dir) -> Result<Store, ErrorKind> with Fs, Alloc portable {
+    let n = match dir.read_all(b"index") {
+        Ok(b) => b.as_bytes().get(0).unwrap_or(0).wrap::<usize>(),
+        // No index: nothing was ever committed.
+        Err(NotFound) => 0,
+        Err(e) => return Err(e),
+    };
+    let s = Store { n: n, vals: [0u8; 16] };
+    match dir.read_all(b"log") {
+        Ok(b) => {
+            let r: &[u8] = &b[..];
+            if r.len() < n *% 2 { return Err(ErrorKind::Uncategorized(CORRUPT)) };
+            for i in 0..n {
+                let Some(k) = r.get(i *% 2) else { continue };
+                let Some(v) = r.get(i *% 2 +% 1) else { continue };
+                s.vals.set(k.wrap::<usize>(), v);
+            }
+        },
+        Err(NotFound) => if n > 0 { return Err(ErrorKind::Uncategorized(CORRUPT)) },
+        Err(e) => return Err(e),
+    };
+    Ok(s)
+}
+
+// Commits the first `n` records: `index` replaced, all at once, by one holding `n`, durably.
+fn commit(dir: &Dir, n: usize) -> Result<Unit, ErrorKind> with Fs {
+    let one: [u8; 1] = [n.wrap::<u8>()];
+    dir.write_all(b"index.tmp", &one)?;
+    dir.rename(b"index.tmp", b"index")?;
+    // A rename is a directory's change: durable once the directory is synced.
+    dir.sync()
+}
+
+// Puts `v` under key `k`: its record is appended to `log`, committed, and made durable. `Ok` once
+// the put is durable; after an error the put may or may not be committed.
+pub fn put(s: &mut Store, log: &Writer, dir: &Dir, k: u8, v: u8) -> Result<Unit, ErrorKind> with
+    Fs,
+{
+    let rec: [u8; 2] = [k, v];
+    log.write_all_at(&rec, s.n *% 2)?;
+    commit(dir, s.n +% 1)?;
+    log.sync()?;
+    s.n +%= 1;
+    s.vals.set(k.wrap::<usize>(), v);
+    Ok(())
+}
+
+// The value under `k`, 0 if it was never put.
+pub fn get(s: &Store, k: u8) -> u8 {
+    s.vals.get(k.wrap::<usize>()).unwrap_or(0)
+}
+
+// How many puts the store holds.
+pub fn len(s: &Store) -> usize {
+    s.n
+}

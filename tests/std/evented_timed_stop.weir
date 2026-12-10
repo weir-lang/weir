@@ -1,0 +1,35 @@
+// A `stop()` landing while a task waits in a 10 s `notified_timeout` under `net::Evented` on two
+// threads, small enough for `weir explore` to run every interleaving (`tests/std.rs`, under
+// sleep sets): the wait is cancelled at its park, its task's cleanup leaving the queue, and the
+// executor ends with the clock unmoved (0), or, where the simulated device completes the timer
+// before the cancel (it may for a timer in flight, systems.md §27.6), the wait answers `false`
+// after its 10 s (210000000000). Never a notification taken, a halt or a task left parked.
+use std::net::{Evented};
+use std::sync::{Notify};
+use std::time::{Clock, Duration};
+
+fn main() -> Int with Alloc, Lock, Reactor, Sys, Threads {
+    let n = Notify::new();
+    let res = atomic(0);
+    let t0 = atomic(0);
+    let t1 = atomic(0);
+    with Evented(slots(), 2, atomic(false)) {
+        t0.store(Clock.now(), SeqCst);
+        spawn(|| {
+            if n.notified_timeout(Duration::from_secs(10)) {
+                res.store(1, SeqCst)
+            } else {
+                res.store(2, SeqCst)
+            }
+        });
+        spawn(|| {
+            yield_now();
+            stop()
+        })
+    };
+    with Evented(slots(), 2, atomic(false)) { t1.store(Clock.now(), SeqCst) };
+    res.load(SeqCst) *% 100000000000 +% (t1.load(SeqCst) -% t0.load(SeqCst))
+}
+
+//> outcome: value 210000000000
+//> trace:

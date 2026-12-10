@@ -1,0 +1,35 @@
+// `bank.weir`'s service in a simulated network whose every draw is a choice point: `weir run`
+// takes the first answer of each (no fault, the balance is 5), and `weir explore
+// --stop-on-failure` searches the schedules and fault histories with at most two faults until
+// one ends in the panic below, then prints the choices that replay it with `weir run --coins`.
+use std::net::{Addr, close, listen};
+use std::sim::{net_world, Network, Draws};
+use bank::{serve, client};
+
+const PORT: u16 = 7100;
+
+// One session under `draws`: the balance the client reads.
+pub fn session(draws: Draws) -> Int with Alloc {alloc: tail} portable, Loopback portable, Panic {
+    net_world(0, draws, Network { fail: 1, short: 1, latency: 0, cut: 0 }, || {
+        let Ok(l) = listen(Addr::loopback(PORT), 8) else { return -1 };
+        spawn(move(l on_abort {
+            close(l);
+        }) || -> Unit { serve(l) });
+        let b = client(PORT);
+        stop();
+        b
+    })
+}
+
+// A client that gave up (-1, three failed calls of one request) is no bug; any other balance
+// but 5 lost a deposit or applied one twice.
+fn main() -> Int with Alloc, Loopback, Panic {
+    let b = session(Draws::Search(2));
+    if b != 5 && b != -1 {
+        Panic.panic("the balance is wrong: a deposit was lost or applied twice")
+    };
+    b
+}
+
+//> outcome: value 5
+//> trace:

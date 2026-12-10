@@ -1,0 +1,101 @@
+// `std::bytes`'s affix, trimming, splitting and building functions at their edges:
+// `strip_prefix`/`strip_suffix` (the whole input, the empty affix, one longer than the input),
+// `trim_with` and its one-sided forms under a predicate and a capturing closure, `splitn`
+// (0, 1 and more fields than separators), `rsplit_once` and the multi-byte `split_once_str`
+// and `rsplit_once_str`, `splitn_str`, `split_str` on an empty separator (Rust's fields: an
+// empty one, each byte, an empty one), `repeat`, `to_buf`, `replace` and `replace_into`,
+// `digit_value`, `hex_digit` and `parse_uint_radix` (every radix's edges, overflow, a `+`).
+use std::buf::{Buf};
+use std::bytes::{Empty, InvalidDigit, Overflow, digit_value, hex_digit, is_ascii_digit, parse_uint_radix, repeat, replace, replace_into, rsplit_once, rsplit_once_str, split_once_str, split_str, splitn, splitn_str, strip_prefix, strip_suffix, to_buf, trim_end_with, trim_start_with, trim_with};
+use std::lend::{LendBytes};
+use std::string::{String, println};
+use std::test::{assert, assert_eq};
+
+// The fields a cursor answers, each in brackets.
+fn show<C: LendBytes>(c: C) with Alloc, Stdout, C::E {
+    let s = String::new();
+    for f in c { s.push_fmt(&f"[{f}]") };
+    println(&s)
+}
+
+fn main() -> Int with Alloc, Panic, Stdout {
+    assert_eq(strip_prefix(b"main.weir", b"main"), Some(b".weir"));
+    assert_eq(strip_prefix(b"main", b"main"), Some(b""));
+    assert_eq(strip_prefix(b"main", b""), Some(b"main"));
+    assert_eq(strip_prefix(b"ma", b"main"), None);
+    assert_eq(strip_suffix(b"main.weir", b".weir"), Some(b"main"));
+    assert_eq(strip_suffix(b"main.weir", b".rs"), None);
+    assert_eq(strip_suffix(b"", b""), Some(b""));
+
+    assert_eq(trim_with(b"--a-b--", |c| c == b'-'), b"a-b");
+    assert_eq(trim_with(b"----", |c| c == b'-'), b"");
+    assert_eq(trim_start_with(b"007x", is_ascii_digit), b"x");
+    assert_eq(trim_end_with(b"x700", is_ascii_digit), b"x");
+    let pad = b'.';
+    assert_eq(trim_end_with(b"..", |c| c == pad), b"");
+
+    show(splitn(b"a,b,c", 2, b','));
+    show(splitn(b"a,b,c", 1, b','));
+    show(splitn(b"a,b,c", 0, b','));
+    show(splitn(b"a,b", 9, b','));
+    show(splitn_str(b"k::v::w", 2, b"::"));
+    show(split_str(b"one, two, , three", b", "));
+    show(split_str(b"ab", b""));
+    show(split_str(b"", b""));
+    show(split_str(b"", b"x"));
+    assert_eq(rsplit_once(b"a.tar.gz", b'.'), Some((b"a.tar", b"gz")));
+    assert_eq(rsplit_once(b"plain", b'.'), None);
+    assert_eq(split_once_str(b"k: v: w", b": "), Some((b"k", b"v: w")));
+    assert_eq(rsplit_once_str(b"k: v: w", b": "), Some((b"k: v", b"w")));
+    assert_eq(split_once_str(b"kv", b"=="), None);
+
+    let r: Buf<u8> = repeat(b"ab", 3).expect("fits");
+    assert_eq(r.as_bytes(), b"ababab");
+    let e: Buf<u8> = repeat(b"ab", 0).expect("fits");
+    assert_eq(e.len(), 0);
+    let big: Option<Buf<u8>> = repeat(b"ab", usize::MAX);
+    assert(big.is_none(), "a length past usize");
+    let c: Buf<u8> = to_buf(b"copy");
+    assert_eq(c.as_bytes(), b"copy");
+    assert_eq(c.capacity(), 4);
+    let t: Buf<u8> = replace(b"a-b-c", b"-", b"--");
+    assert_eq(t.as_bytes(), b"a--b--c");
+    let t: Buf<u8> = replace(b"aaa", b"aa", b"b");
+    assert_eq(t.as_bytes(), b"ba");
+    let t: Buf<u8> = replace(b"ab", b"", b"/");
+    assert_eq(t.as_bytes(), b"/a/b/");
+    let out: Buf<u8> = Buf::new();
+    replace_into(&mut out, b"x=1", b"=", b": ");
+    replace_into(&mut out, b";", b"", b"");
+    assert_eq(out.as_bytes(), b"x: 1;");
+
+    assert_eq(digit_value(b'7', 8), Some(7));
+    assert_eq(digit_value(b'8', 8), None);
+    assert_eq(digit_value(b'z', 36), Some(35));
+    assert_eq(digit_value(b'Z', 36), Some(35));
+    assert_eq(digit_value(b'0', 1), None);
+    assert_eq(digit_value(b'0', 37), None);
+    assert_eq(hex_digit(b'F'), Some(15));
+    assert_eq(hex_digit(b'g'), None);
+    assert_eq(parse_uint_radix(b"ff", 16).ok(), Some(255));
+    assert_eq(parse_uint_radix(b"+101", 2).ok(), Some(5));
+    assert_eq(parse_uint_radix(b"ffffffffffffffff", 16).ok(), Some(u64::MAX));
+    let Err(Overflow) = parse_uint_radix(b"10000000000000000", 16) else { Panic.panic("past u64") };
+    let Err(InvalidDigit(1)) = parse_uint_radix(b"0x1f", 16) else { Panic.panic("no prefix") };
+    let Err(Empty) = parse_uint_radix(b"+", 10) else { Panic.panic("a sign alone") };
+    let Err(InvalidDigit(0)) = parse_uint_radix(b"1", 40) else { Panic.panic("a radix past 36") };
+    assert_eq(parse_uint_radix(b"zz", 36).ok(), Some(1295));
+    0
+}
+
+//> [a][b,c]
+//> [a,b,c]
+//>
+//> [a][b]
+//> [k][v::w]
+//> [one][two][][three]
+//> [][a][b][]
+//> [][]
+//> []
+//> outcome: value 0
+//> trace:

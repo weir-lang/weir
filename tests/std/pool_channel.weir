@@ -1,0 +1,49 @@
+// `std::sync::Channel` under `std::task::Pool` on two workers: the newcomer study's pipeline, which
+// had to poll with `sleep(0)` for want of a channel. One producer sends 1 to 1000 into a channel
+// of four slots and closes it, two consumers each sum what they receive. A full `send` and an
+// empty `recv` park their task until the other side wakes it. Every value arrives exactly once, so the
+// sums add to 500500 and the counts to 1000, however the workers split the values.
+use std::task::{Tasks, Pool};
+use std::sync::{Channel};
+
+const N: Int = 1000;
+
+fn produce(c: &Channel<Int>, n: Int) with Tasks, Lock, Alloc {
+    for i in 1..=n {
+        let Ok(_) = c.send(i) else { return };
+    };
+    c.close()
+}
+
+fn consume(c: &Channel<Int>, total: &Atomic<Int>, taken: &Atomic<Int>) with Tasks, Lock, Alloc {
+    let sum = 0;
+    let count = 0;
+    loop {
+        match c.recv() {
+            Some(v) => {
+                sum +%= v;
+                count +%= 1
+            },
+            None => break,
+        }
+    };
+    let _ = total.fetch_add(sum, SeqCst);
+    let _ = taken.fetch_add(count, SeqCst);
+}
+
+fn main() -> Int with Alloc, Lock, Reactor, Sys, Threads {
+    let c: Channel<Int> = Channel::new(4);
+    let total = atomic(0);
+    let a = atomic(0);
+    let b = atomic(0);
+    with Pool(slots(), 2, atomic(false)) {
+        spawn(|| produce(&c, N));
+        spawn(|| consume(&c, &total, &a));
+        spawn(|| consume(&c, &total, &b))
+    };
+    let t = total.load(SeqCst);
+    if a.load(SeqCst) +% b.load(SeqCst) == N { t } else { 0 }
+}
+
+//> outcome: value 500500
+//> trace:

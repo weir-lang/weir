@@ -1,0 +1,32 @@
+// `std::task::Pool`'s sweep spares a task outside every scope (the review's trace): `U`, spawned
+// by the body, parks on `w2`, which the body wakes only after its scope's `with`; the scope's
+// one task `T` parks on `w1`, which no task wakes. Once every task waits, the pool cancels `T`,
+// a task of a group whose wait is parked, not `U`; the wait answers, the body wakes `w2`, and
+// `U` runs. Every interleaving ends in the one value (`scope_programs_explore_one_outcome`).
+use std::task::{Pool, Scope};
+
+fn main() -> Int with Alloc, Reactor, Sys, Threads {
+    let out = atomic(0);
+    with Pool(slots(), 2, atomic(false)) {
+        let w2 = waker();
+        spawn(|| {
+            park(w2);
+            let _ = out.fetch_add(10, SeqCst);
+            event("U ran")
+        });
+        with Scope(open()) {
+            let w1 = waker();
+            fork(|| {
+                park(w1);
+                let _ = out.fetch_add(100, SeqCst);
+            })
+        };
+        let _ = out.fetch_add(1, SeqCst);
+        event("joined");
+        wake(w2)
+    };
+    out.load(SeqCst)
+}
+
+//> outcome: value 11
+//> trace: joined, U ran

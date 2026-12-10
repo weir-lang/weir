@@ -1,0 +1,113 @@
+// `std::sim::net_world`'s network order (systems.md §16.4's `A-sim-net-seed-schedule`): two
+// independent exchanges, each a server task and a client task, race on the simulated network,
+// and which enabled op completes is drawn from the seed, so one seed is one order and another
+// seed may be another; `weir explore` finds one path per seed. The body observes the order
+// through the network itself: each server, once it has read its client's byte, connects to the
+// body's collector listener and sends its id, and the body accepts the two reports in the order
+// they arrived (a task may not capture the body's locals, std gap G15).
+use std::net::{Addr, Net, Socket, listen, accept, connect, recv, send, close};
+use std::sim::{net_world, Network, Draws};
+use std::test::{assert_eq};
+
+const PORT_A: u16 = 18411;
+const PORT_B: u16 = 18412;
+const COLLECT: u16 = 18413;
+
+// Sends one byte, `id`, to `port`.
+fn report(port: u16, id: u8) with Net portable {
+    match connect(Addr::loopback(port)) {
+        Ok(fd) => {
+            let s = Socket { fd: fd };
+            let out = [id; 1];
+            if send(&s.fd, &out).is_err() { event("report failed") }
+        },
+        Err(_) => event("report refused"),
+    }
+}
+
+// Accepts one connection on `l`, which it owns, reads one byte, reports `id`, closes both.
+fn server(l: Fd, id: u8) with Net portable {
+    {
+        match accept(&l) {
+            Ok(c) => {
+                let s = Socket { fd: c };
+                let b = [0u8; 1];
+                match recv(&s.fd, &mut b) {
+                    Ok(n) => { if n == 1 { report(COLLECT, id) } else { event("short") } },
+                    Err(_) => event("recv failed"),
+                }
+            },
+            Err(_) => event("accept failed"),
+        }
+    } on_abort {
+        close(l);
+    };
+    close(l);
+}
+
+// Connects to `port` and sends one byte.
+fn client(port: u16) with Net portable {
+    report(port, b'!')
+}
+
+// The byte the next connection on `l` carries, as an `Int`; a failure is 0.
+fn collect(l: &Fd) -> Int with Net portable {
+    match accept(l) {
+        Ok(c) => {
+            let s = Socket { fd: c };
+            let b = [0u8; 1];
+            match recv(&s.fd, &mut b) {
+                Ok(n) => { if n == 1 { b[0].wrap::<Int>() } else { 0 } },
+                Err(_) => 0,
+            }
+        },
+        Err(_) => 0,
+    }
+}
+
+// Two exchanges under `seed`: the ids of the servers that finished, first in the tens.
+fn race(seed: Int) -> Int with Alloc, Loopback, Panic {
+    net_world(0, Draws::Seed(seed), Network { fail: 0, short: 0, latency: 0, cut: 0 }, || {
+        let got = 0;
+        match listen(Addr::loopback(COLLECT), 8) {
+            Ok(lc) => {
+                let sc = Socket { fd: lc };
+                match listen(Addr::loopback(PORT_A), 8) {
+                    Ok(la) => spawn(move(la on_abort {
+                        close(la);
+                    }) || -> Unit { server(la, 1) }),
+                    Err(_) => event("listen failed"),
+                };
+                match listen(Addr::loopback(PORT_B), 8) {
+                    Ok(lb) => spawn(move(lb on_abort {
+                        close(lb);
+                    }) || -> Unit { server(lb, 2) }),
+                    Err(_) => event("listen failed"),
+                };
+                spawn(|| -> Unit { client(PORT_A) });
+                spawn(|| -> Unit { client(PORT_B) });
+                let first = collect(&sc.fd);
+                let second = collect(&sc.fd);
+                got = first *% 10 +% second
+            },
+            Err(_) => event("listen failed"),
+        };
+        got
+    })
+}
+
+// One seed, one order (`weir test`).
+#[test]
+fn one_seed_one_order() with Alloc, Loopback, Panic {
+    assert_eq(race(3), race(3))
+}
+
+fn main() -> Int with Alloc, Loopback, Panic {
+    let a = race(1);
+    let b = race(2);
+    let c = race(1);
+    a *% 10000 +% b *% 100 +% c
+}
+
+//> outcome: value 122112
+//> trace:

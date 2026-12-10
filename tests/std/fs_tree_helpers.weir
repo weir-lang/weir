@@ -1,0 +1,133 @@
+// `std::fs`'s whole-tree helpers over `std::memfs`: `Dir::create_dir_all` against Rust 1.99.1's
+// `fs::create_dir_all` on the same paths (a probe on disk gave each result: `a/b/c` twice, ``,
+// `a/b/./d/`, `a//e/` and `.` succeed; a file `f` is `AlreadyExists`, `f/x` `NotADirectory`),
+// and `..` past the directory `LeavesDirectory`; `Dir::write_atomic` making and replacing a file
+// with no temporary file left, skipping a temporary name already taken, and refusing a path
+// with no file name or a missing directory; `names` and `read_all` in the region the caller
+// names.
+use std::buf::{Buf};
+use std::cmp::{Hasher};
+use std::fs::{Fs, Dir};
+use std::error::{ErrorKind};
+use std::memfs::{MemFs, root};
+use std::string::{String};
+use std::test::{assert_eq, assert_ok};
+
+fn listing(dir: &Dir, path: &[u8]) -> String with Fs, Alloc portable, Panic {
+    let d = dir.open_dir(path).expect("open");
+    let ns: Buf<Buf<u8>> = d.names().expect("names");
+    let out = String::new();
+    for n in &ns {
+        if 0 < out.byte_len() { out.push_str(" ") };
+        out.push_utf8_lossy(n.as_bytes())
+    }
+    out
+}
+
+fn dirs(dir: &Dir) with Fs, Alloc portable, Panic, Free {
+    dir.write_all(b"f", b"").expect("write f");
+    assert_ok(dir.create_dir_all(b"a/b/c"));
+    assert_ok(dir.create_dir_all(b"a/b/c"));
+    assert_ok(dir.create_dir_all(b""));
+    assert_ok(dir.create_dir_all(b"a/b/./d/"));
+    assert_eq(dir.create_dir_all(b"f"), Err(AlreadyExists));
+    assert_eq(dir.create_dir_all(b"f/x"), Err(NotADirectory));
+    assert_ok(dir.create_dir_all(b"a//e/"));
+    assert_ok(dir.create_dir_all(b"."));
+    assert_eq(dir.create_dir_all(b"../x"), Err(LeavesDirectory));
+    assert_eq(listing(dir, b"a").as_bytes(), b"b e");
+    assert_eq(listing(dir, b"a/b").as_bytes(), b"c d");
+}
+
+// For `weir run`: a tree made and a file written atomically into it, read back.
+fn main() -> usize with Alloc portable, Loopback {
+    let n = 0usize;
+    with MemFs(slots()) {
+        if let Ok(dir) = root() {
+            if dir.create_dir_all(b"x/y").is_ok() && dir.write_atomic(b"x/y/z", b"data").is_ok() {
+                if let Ok(b) = dir.read_all(b"x/y/z") { n = b.len() }
+            }
+        }
+    };
+    n
+}
+
+#[test]
+fn create_dir_all_as_rust() with Alloc portable, Loopback, Panic, Free {
+    with MemFs(slots()) {
+        let dir = root().expect("root");
+        dirs(&dir)
+    }
+}
+
+// The temporary name `write_atomic` tries first for a file named `name`.
+fn first_temp(name: &[u8]) -> String with Alloc {
+    let h = Hasher::new();
+    h.write_bytes(name);
+    f".{h.finish():016x}.0000.tmp"
+}
+
+fn atomic(dir: &Dir) with Fs, Alloc portable, Panic, Free {
+    dir.create_dir_all(b"a/b").expect("dirs");
+    assert_ok(dir.write_atomic(b"a/b/x.txt", b"one"));
+    let got: Buf<u8> = dir.read_all(b"a/b/x.txt").expect("read");
+    assert_eq(got.as_bytes(), b"one");
+    assert_ok(dir.write_atomic(b"a/b/x.txt", b"two"));
+    let got: Buf<u8> = dir.read_all(b"a/b/x.txt").expect("read");
+    assert_eq(got.as_bytes(), b"two");
+    assert_eq(listing(dir, b"a/b").as_bytes(), b"x.txt");
+    // A name in the directory itself, and a temporary name taken: the next count is used.
+    let t = first_temp(b"y");
+    dir.write_all(t.as_bytes(), b"stale").expect("stale");
+    assert_ok(dir.write_atomic(b"y", b"new"));
+    let got: Buf<u8> = dir.read_all(b"y").expect("read y");
+    assert_eq(got.as_bytes(), b"new");
+    let stale: Buf<u8> = dir.read_all(t.as_bytes()).expect("read stale");
+    assert_eq(stale.as_bytes(), b"stale");
+    // No file name, a missing directory, a directory leaving this one.
+    assert_eq(dir.write_atomic(b"", b"x"), Err(InvalidInput));
+    assert_eq(dir.write_atomic(b"a/..", b"x"), Err(InvalidInput));
+    assert_eq(dir.write_atomic(b"nope/x", b"x"), Err(NotFound));
+    assert_eq(dir.write_atomic(b"../x", b"x"), Err(LeavesDirectory));
+    assert_eq(listing(dir, b"a/b").as_bytes(), b"x.txt");
+}
+
+#[test]
+fn write_atomic_replaces_whole() with Alloc portable, Loopback, Panic, Free {
+    with MemFs(slots()) {
+        let dir = root().expect("root");
+        atomic(&dir)
+    }
+}
+
+// `names` and `read_all` serve the region named: the heap, by name, beside the caller's `_`. The
+// region is read from the `Result`'s type: none flows back through `expect`.
+fn regions(dir: &Dir) -> usize with Fs, heap_alloc: Alloc in heap portable, Alloc portable, Panic {
+    dir.create_dir_all(b"d").expect("d");
+    dir.write_all(b"d/one", b"1").expect("one");
+    dir.write_all(b"d/two", b"22").expect("two");
+    let sub = dir.open_dir(b"d").expect("open d");
+    let ns: Result<Buf<Buf<u8> in heap> in heap, ErrorKind> = sub.names();
+    let bytes: Result<Buf<u8> in heap, ErrorKind> = sub.read_all(b"two");
+    let local: Buf<Buf<u8>> = sub.names().expect("names");
+    let ns = ns.expect("names");
+    let bytes = bytes.expect("read");
+    ns.len() +% bytes.len() +% local.len()
+}
+
+#[test]
+fn names_and_read_all_in_a_region() with
+    heap_alloc: Alloc in heap portable,
+    Alloc portable,
+    Loopback,
+    Panic,
+    Free,
+{
+    with MemFs(slots()) {
+        let dir = root().expect("root");
+        assert_eq(regions(&dir), 6)
+    }
+}
+
+//> outcome: value 4
+//> trace:

@@ -1,0 +1,126 @@
+//! Deferred destruction, for code that must not run destructors where it lets go of a value
+//! (a real-time callback): [`Reclaimer`], a library type holding values of one type until its
+//! owner reclaims them.
+
+// Retirement as a library (design §4.4). Its core is `unsafe` code, so this module is listed in
+// std's manifest (`unsafe retire`); the review is systems.md §3.8's. What it does not need to
+// argue, its types carry: a retired value is destructible because `T` defaults to `destruct`
+// (R-TypeBound); it reaches another thread only inside the reclaimer, which is portable exactly
+// when `T` is (`unsafe portable(T)`, R-Spawn); what it borrows and the region it lives in
+// outlive the reclaimer, whose type names both (R-Escape); and its destructor runs with what the
+// caller of `reclaim` or of the glue supplies, `Free` in the reclaimer's region, which `T`'s
+// drop row must be within (R-TypeBound's raw-storage check, `reclaim`'s `drops` bound,
+// R-DropRow).
+use buf::{Buf};
+
+// `cap` slots of `T` at `slots`, an `alloc_raw` block of region `home` that only the glue frees;
+// slots `0..len` hold live values in the order they were retired, the rest are uninitialised,
+// and `len <= cap`. Its fields hold that invariant, so only `unsafe` code writes them
+// (R-UnsafeScope clause 6). `retire` writes slot `len` and only then counts it; `reclaim` sets
+// `len` to 0 before it runs any destructor and then destroys the `n` it read, first retired
+// first, so no slot is destroyed twice whatever a destructor does (it can reach the reclaimer
+// only through a loan, and `reclaim` holds the exclusive one); the glue destroys `0..len`, then
+// frees the block. It owns what it holds: a reclaimer of linear values cannot be made (`T`
+// defaults to `destruct`), so its glue always runs.
+/// Deferred destruction of values of one type `T`, all in one region: up to `capacity` of
+/// them wait in slots allocated when the reclaimer is made, until its owner calls
+/// [`Reclaimer::reclaim`] or destroys it. This is how code that runs within `realtime` lets go
+/// of a value whose destructor frees: it retires the value, and code outside the limit reclaims it.
+///
+/// Its cost: [`Reclaimer::new`] allocates every slot at once (`Alloc`). [`Reclaimer::retire`]
+/// is a compare, the move of the value into the next slot and a count, with no allocation, no
+/// lock, no destructor and no capability: its row is empty. `reclaim` runs each retired
+/// value's destructor where it is called, on that thread, with the capabilities in scope there
+/// (`Free` in the reclaimer's region), first retired first, at a loop step each, and keeps the
+/// slots for reuse; destroying the reclaimer does the same and then frees the slots. Nothing
+/// dispatches through a pointer: bench/retire measures it against freeing inline.
+///
+/// When every slot is taken, `retire` hands the value back as `Some(v)` and the caller's code
+/// chooses: destroy it there (`destroy v`, in its own row), keep it, `forget` it (a `forget`
+/// type), or halt ([`Reclaimer::retire_or_abort`]).
+pub struct Reclaimer<T>: destruct unsafe portable(T) {
+    slots: Ptr<T>,
+    len: usize,
+    cap: usize,
+} drop with Free in home {
+    unsafe {
+        for i in 0..self.len { destroy_raw(ptr_offset(self.slots, i)) };
+        free_raw(self.slots, self.cap)
+    }
+}
+
+impl<T, r> Reclaimer<T> in r {
+    /// A reclaimer with `n` slots, all allocated now (`Alloc`), outside the code that retires.
+    /// With `n` 0 every `retire` hands its value back.
+    pub fn new(n: usize) -> Reclaimer<T> in r with Alloc in r {
+        let slots: Ptr<T> in r = alloc_raw::<T>(n);
+        unsafe { Reclaimer { slots, len: 0, cap: n } }
+    }
+}
+
+impl<T: drops {Free}, r> Reclaimer<T> in r {
+    /// Destroys every value retired so far, first retired first, here, with this caller's
+    /// `Free`, and gives their slots back for reuse; the reclaimer stays.
+    pub fn reclaim(&mut self) with Free in r {
+        let n = self.len;
+        unsafe {
+            self.len = 0;
+            for i in 0..n { destroy_raw(ptr_offset(self.slots, i)) }
+        }
+    }
+}
+
+impl<T> Reclaimer<T> {
+    /// Moves `v` into the next free slot and answers `None`; when every slot is taken, answers
+    /// `Some(v)`, handing the value back for the caller to destroy, keep, `forget` or halt on.
+    /// Allocates nothing, frees nothing and runs no destructor.
+    pub fn retire(&mut self, v: T) -> Option<T> {
+        if self.len == self.cap {
+            Some(v)
+        } else {
+            unsafe {
+                ptr_write(ptr_offset(self.slots, self.len), v);
+                self.len +%= 1;
+            };
+            None
+        }
+    }
+
+    /// Retires `v`, or halts the process (`Process.abort()`) when no slot is free.
+    pub fn retire_or_abort(&mut self, v: T) with Process {
+        // The value handed back is bound, not dropped: the halt ends the process with it, so
+        // this row destroys nothing and needs no `Free`.
+        if let Some(_) = self.retire(v) { Process.abort() }
+    }
+
+    /// Pops the last element of `v` and retires it; `false` when `v` is empty. Halts the process
+    /// if no slot is free.
+    pub fn retire_last(&mut self, v: &mut Buf<T>) -> Bool with Process {
+        match v.pop() {
+            Some(x) => {
+                self.retire_or_abort(x);
+                true
+            },
+            None => false,
+        }
+    }
+
+    /// Pops every element of `v`, last first, and retires each, leaving `v` empty. Halts the
+    /// process at the first element no slot is free for.
+    pub fn retire_all(&mut self, v: &mut Buf<T>) with Process {
+        // A counted loop, not `while let`, so the row has no `diverge` and code that runs within
+        // `realtime` may call it.
+        let n = v.len();
+        for _ in 0..n { if let Some(x) = v.pop() { self.retire_or_abort(x) } }
+    }
+
+    /// How many retired values wait to be destroyed.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// How many values it holds at once.
+    pub fn capacity(&self) -> usize {
+        self.cap
+    }
+}

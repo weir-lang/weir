@@ -1,0 +1,74 @@
+// `std::env::vars` and `program` under an `Env` handler that supplies a fixed environment, as a
+// process's `environ` and `argv[0]` would hold it: entries in their order, a name that begins with
+// `=` (split at the next `=`), an empty value, a value of 300 bytes (past the first read's 256,
+// so read again), bytes that are not UTF-8 (kept as they are, where Rust's `env::vars` panics),
+// and an entry with no `=`, which is left out; a program name of 300 bytes, read again too.
+use std::buf::{Buf};
+use std::debug::{debug_str};
+use std::env::{program, vars};
+use std::test::{assert_eq, assert_some};
+
+// Copies `s` into `b` as far as it fits: `Env`'s contract, which answers the whole length.
+fn put(b: &mut [u8], s: &[u8]) -> Result<usize, Int> {
+    for j in 0..s.len() {
+        let _x = b.set(j, s[j]);
+    };
+    Ok(s.len())
+}
+
+handler Fixed for Env {
+    tail fn arg(_i: usize, _b: &mut [u8]) {
+        Err(2)
+    }
+    tail fn var(_name: &[u8], _b: &mut [u8]) {
+        Err(2)
+    }
+    tail fn var_at(i: usize, b: &mut [u8]) {
+        if i == 0 {
+            put(b, b"HOME=/home/ada")
+        } else if i == 1 {
+            put(b, b"=C:=C:\\work")
+        } else if i == 2 {
+            put(b, b"NOEQUALS")
+        } else if i == 3 {
+            put(b, b"EMPTY=")
+        } else if i == 4 {
+            let long = [b'x'; 305];
+            let _k = long.set(0, b'L') && long.set(1, b'=');
+            put(b, &long[..302])
+        } else if i == 5 {
+            put(b, b"RAW=\xff\xfe")
+        } else {
+            Err(2)
+        }
+    }
+    tail fn program(b: &mut [u8]) {
+        let long = [b't'; 300];
+        let _k = long.set(0, b'/') && long.set(1, b'b') && long.set(2, b'/');
+        put(b, &long)
+    }
+}
+
+fn main() -> usize with Alloc, Panic {
+    with Fixed {
+        let vs = vars();
+        assert_eq(vs.len(), 5);
+        assert_eq(debug_str(vs[0].0.as_bytes()), debug_str(b"HOME"));
+        assert_eq(debug_str(vs[0].1.as_bytes()), debug_str(b"/home/ada"));
+        assert_eq(debug_str(vs[1].0.as_bytes()), debug_str(b"=C:"));
+        assert_eq(debug_str(vs[1].1.as_bytes()), debug_str(b"C:\\work"));
+        assert_eq(debug_str(vs[2].0.as_bytes()), debug_str(b"EMPTY"));
+        assert_eq(vs[2].1.len(), 0);
+        assert_eq(debug_str(vs[3].0.as_bytes()), debug_str(b"L"));
+        assert_eq(vs[3].1.len(), 300);
+        assert_eq(vs[4].1.as_bytes(), b"\xff\xfe");
+        let name: Buf<u8> = assert_some(program());
+        assert_eq(name.len(), 300);
+        assert_eq(&name.as_bytes()[..4], b"/b/t");
+        assert_eq(name.as_bytes()[299], b't');
+        vs.len()
+    }
+}
+
+//> outcome: value 5
+//> trace:

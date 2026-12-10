@@ -1,0 +1,69 @@
+//! Core W concrete syntax: tokens, AST, recursive-descent parser. Bottom to top: positions
+//! (`source`); the AST, as the leaf vocabulary (`vocab`), written bounds (`bounds`), types
+//! (`ty`), expressions and blocks (`expr`) and declarations (`decl`), with the span walk's
+//! trait (`spans`) below the nodes; reserved names (`builtin`) and tokens (`lex`); the tables a
+//! program leaves implicit (`derive`, `fill`); the grammar (`parse`); how a message reads to
+//! its author (`reading`).
+
+/// The types of plain values: no type argument, region, resource or capability. A type query
+/// that tells none of them apart answers them all at once.
+macro_rules! plain_ty {
+    () => {
+        Ty::Unit
+            | Ty::Int
+            | Ty::Bool
+            | Ty::Char
+            | Ty::Str
+            | Ty::Never
+            | Ty::Error
+            | Ty::Waker
+            | Ty::Fixed(_)
+            | Ty::Float(_)
+            | Ty::Simd(..)
+            | Ty::Mask(..)
+            | Ty::Bytes(_)
+    };
+}
+
+/// The types that hold no type argument, region or release list: every structural walk over
+/// `Ty` leaves them as they are.
+macro_rules! scalar_ty {
+    () => {
+        $crate::syntax::plain_ty!()
+            | Ty::NewQueue
+            | Ty::NewSlots
+            | Ty::Fd
+            | Ty::Group
+            | Ty::Answer(_)
+    };
+}
+
+pub(crate) use {plain_ty, scalar_ty};
+
+mod bounds;
+mod builtin;
+mod decl;
+mod derive;
+mod expr;
+mod fill;
+mod lex;
+mod parse;
+mod reading;
+mod source;
+mod spans;
+mod ty;
+mod vocab;
+
+pub use bounds::*;
+pub use builtin::*;
+pub use decl::*;
+pub use derive::*;
+pub use expr::*;
+pub use fill::*;
+pub use lex::*;
+pub use parse::*;
+pub use reading::*;
+pub use source::*;
+pub use spans::*;
+pub use ty::*;
+pub use vocab::*;

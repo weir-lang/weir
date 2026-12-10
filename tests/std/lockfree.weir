@@ -1,0 +1,59 @@
+// `std::lockfree`'s `LockFreeMap` (decision 2280) from two threads beside each other. One
+// removes key 1 and collects while the other adds key 3 and reads key 1: the reader sees 1's
+// value or nothing, and a collect frees 1's entry only once no pinned thread can reach it, so
+// no interleaving reads freed memory or races its free (`weir explore`, the `raw` and
+// data-race monitors; natively, TSan). Once both have joined, nobody is pinned: two more
+// collects free whatever is left removed, and the drop frees the rest.
+use std::lockfree::{LockFreeMap};
+
+struct Entry {
+    n: Int,
+} drop {
+    event("entry gone")
+}
+
+effect Run {
+    fn run() -> Int;
+}
+
+handler Workers: shared cross for Run with th: Threads, Alloc, Free, Panic {
+    fn run() {
+        let m: LockFreeMap<Int, Entry> = LockFreeMap::new(2);
+        m.pin(|g| {
+            let _ = g.insert(1, Entry { n: 10 });
+            let _ = g.insert(2, Entry { n: 20 });
+        });
+        let seen = atomic(0);
+        let freed = atomic(0usize);
+        par[th] i in 0..2 {
+            if i == 0 {
+                m.pin(|g| {
+                    let _ = g.remove(&1);
+                });
+                let n = m.collect() +% m.collect();
+                let _ = freed.fetch_add(n, SeqCst);
+            } else {
+                m.pin(|g| {
+                    let _ = g.insert(3, Entry { n: 30 });
+                    match g.get(&1) {
+                        Some(e) => seen.store(e.n, SeqCst),
+                        None => seen.store(10, SeqCst),
+                    }
+                });
+            }
+        }
+        let n = m.collect() +% m.collect() +% m.collect();
+        let _late = freed.fetch_add(n, SeqCst);
+        let sum = 0;
+        m.pin(|g| { for k in 1..4 { if let Some(e) = g.get(&k) { sum += e.n } } });
+        destroy m;
+        freed.load(SeqCst).wrap::<Int>() * 1000 + seen.load(SeqCst) * 100 + sum
+    }
+}
+
+fn main() -> Int with Threads, Alloc, Free, Panic {
+    with Workers { run() }
+}
+
+//> outcome: value 2050
+//> trace: entry gone, entry gone, entry gone

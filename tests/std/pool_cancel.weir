@@ -1,0 +1,38 @@
+// Cancelling `std::task::Pool`'s tasks: once `stop` is set, each task is cancelled at its next
+// suspension. A looping sleeper started first is cancelled from its sleep, whether that sleep
+// was in flight when `stop` was set or began after; the stopper's own sleep is cancelled; a task
+// it spawns after `stop` is cancelled before it starts, so its `on_abort` entry runs and its
+// body does not; a task that never suspends runs to its end. Each cleanup counts in `hits`, so
+// the outcome does not depend on which worker ran what. The task the stopper spawns cannot
+// capture `hits` (std gap G15: nothing says the counter outlives the executor), so it reports
+// in the trace, which nothing else writes.
+use std::task::{Pool};
+
+fn main() -> Int with Alloc, Reactor, Sys, Threads {
+    let hits = atomic(0);
+    with Pool(slots(), 2, atomic(false)) {
+        spawn(|| -> Unit {
+            { loop { sleep(1) } } on_abort {
+                let _x = hits.fetch_add(1, SeqCst);
+            }
+        });
+        spawn(|| -> Unit {
+            stop();
+            let n = 10;
+            spawn(move(n on_abort { event("cancelled before it started") }) || -> Unit {
+                event("ran")
+            });
+            { sleep(1) } on_abort {
+                let _x = hits.fetch_add(100, SeqCst);
+            };
+            let _x = hits.fetch_add(1000, SeqCst);
+        });
+        spawn(|| -> Unit {
+            let _x = hits.fetch_add(10000, SeqCst);
+        })
+    };
+    hits.load(SeqCst)
+}
+
+//> outcome: value 10101
+//> trace: cancelled before it started

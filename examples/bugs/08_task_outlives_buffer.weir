@@ -1,0 +1,41 @@
+// Bug 8: a background task reads a request buffer its spawner frees first: the task runs until
+// the scope's `with` ends. (counterexamples.org, "Scope escape".)
+// Rejected by R-Escape: the forked task depends on `buf` until the scope's `with` ends.
+// Unchecked, the scope's body frees the buffer before the task starts, and
+// `weir run --unchecked` reports:
+// violation[region-liveness]: `Request` accessed after its region was released
+use std::task::{Pool, Scope};
+
+struct Request: forget {
+    len: Int,
+}
+
+fn main() with Alloc, Reactor, Sys, Threads {
+    with Pool(slots(), 2, atomic(false)) {
+        let buf = arena();
+        let req = buf.alloc_ref(Request { len: 3 });
+        with Scope(open()) {
+            fork(|| {
+                event("task starts");
+                if req.len == 3 { event("read the request") }
+            });
+            destroy buf;
+            event("buffer freed")
+        }
+    }
+}
+
+// `weir check examples/bugs/08_task_outlives_buffer.weir` prints:
+//> error[R-Escape]: `<held task>` depends on `buf`, which has been moved or destroyed
+//>   --> examples/bugs/08_task_outlives_buffer.weir:24:9
+//>    |
+//> 24 |         }
+//>    |         ^
+//> note: held from here until the `with` that runs it ends
+//>   --> examples/bugs/08_task_outlives_buffer.weir:18:18
+//>    |
+//> 18 |             fork(|| {
+//>    |                  ^^^^
+//> ...
+//> 21 |             });
+//>    |             ^

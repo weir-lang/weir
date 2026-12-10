@@ -1,0 +1,145 @@
+// `std::scan`'s mask kernels, sets and `digits8` against bit- and byte-at-a-time twins
+// (decisions 7440–7449): `bits`, `Buf::extend_bits` (appended after an element already there,
+// from an offset near 2^32 so the `u32` offsets wrap) and `prefix_xor` over masks of 0, 1, 8, 9,
+// 12, 13, 16, 17, 32 and 64 bits, the top bit alone and alternate bits, and seeded random ones;
+// `ByteClass::of` on every byte value for sets of one to eight high nibbles, non-ASCII members
+// included, and `None` for nine; `skip_while` over every prefix of runs of a set's members from
+// 0, 1 and 65; `digits8` over every window of a string whose bytes reach both sides of `0` and
+// `9`, and random words of digits, a third with one bit flipped. Any difference panics; the
+// value counts the masks, words and views.
+use std::buf::{Buf};
+use std::rand::{Random};
+use std::scan::{ByteClass, bits, digits8, prefix_xor, skip_while};
+use std::sim::{SimRandom};
+use std::test::{assert, assert_eq};
+
+fn masks(m: u64, at: usize) with Alloc, Panic {
+    let want: Buf<usize> = Buf::new();
+    let p: u64 = 0;
+    let acc: u64 = 0;
+    for k in 0..64 {
+        let b = (m >> k.wrap::<u64>()) & 1;
+        if b == 1 { want.push(k) };
+        acc ^= b;
+        p |= (acc << k.wrap::<u64>());
+    }
+    assert_eq(prefix_xor(m), p);
+    let got: Buf<usize> = Buf::new();
+    for k in bits(m) { got.push(k) };
+    let out: Buf<u32> = Buf::new();
+    out.push(7);
+    out.extend_bits(at.wrap::<u32>(), m);
+    assert_eq(got.len(), want.len());
+    assert_eq(out.len(), want.len() + 1);
+    assert_eq(out.get_checked(0), 7);
+    for i in 0..want.len() {
+        assert_eq(got.get_checked(i), want[i]);
+        assert_eq(out.get_checked(i + 1), (at +% want[i]).wrap::<u32>());
+    }
+}
+
+// Whether `x` is one of the bytes of `set`.
+fn member(set: &[u8], x: u8) -> Bool {
+    for i in 0..set.len() { if set[i] == x { return true } };
+    false
+}
+
+// `ByteClass::of(set)` on every byte; with `runs`, `skip_while` over every prefix of 200 random
+// bytes, each a member but one time in sixteen.
+fn set(set: &[u8], runs: Bool) -> Int with Alloc, Panic, Random {
+    let t = ByteClass::of(set).expect("at most eight high nibbles");
+    for x in 0..256 {
+        let x = x.wrap::<u8>();
+        assert_eq(t.class(x) != 0, member(set, x));
+    }
+    if !runs { return 1 };
+    let b: Buf<u8> = Buf::new();
+    for _i in 0..200 {
+        let r = Random.next();
+        b.push(if r % 16 == 0 { b'Z' } else { set[(r / 16).wrap::<usize>() % set.len()] });
+    }
+    let b = b.as_bytes();
+    // The first non-member at or after each offset.
+    let nx = [0usize; 201];
+    let at = b.len();
+    nx[at] = at;
+    for k in 0..b.len() {
+        let i = b.len() - 1 - k;
+        if !member(set, b[i]) { at = i };
+        nx[i] = at;
+    }
+    let views = 0;
+    for n in 0..201 {
+        let froms: [usize; 3] = [0, 1, 65];
+        for f in 0..3 {
+            let from = froms[f];
+            let want = if nx[from] < n { nx[from] } else { n };
+            assert_eq(skip_while(&b[..n], from, t), want);
+            views += 1;
+        }
+    }
+    views
+}
+
+// The eight bytes of `w` (the first the low byte) as digits, or `None`.
+fn digits_ref(w: u64) -> Option<u32> {
+    let v: u32 = 0;
+    let w = w;
+    for _k in 0..8 {
+        let x = (w & 255).wrap::<u8>();
+        if x < b'0' || b'9' < x { return None };
+        v = v *% 10 +% u32::from(x -% b'0');
+        w >>= 8;
+    }
+    Some(v)
+}
+
+fn draw64() -> u64 with Random {
+    let a = Random.next().wrap::<u64>();
+    let b = Random.next().wrap::<u64>();
+    (a << 32) ^ b
+}
+
+fn run() -> Int with Alloc, Panic, Random {
+    let shapes: [u64; 12] = [
+        0,
+        1,
+        255,
+        511,
+        4095,
+        8191,
+        65535,
+        131071,
+        4294967295,
+        9223372036854775808,
+        12297829382473034410,
+        u64::MAX,
+    ];
+    for s in 0..12 { masks(shapes[s], 4294967290) };
+    for t in 0..40 { masks(draw64(), t * 64) };
+    let text = b"0123456789/:98765432100";
+    for i in 0..text.len() {
+        if 8 <= text.len() && i <= text.len() - 8 {
+            let w = load_le::<u64>(text, i);
+            assert_eq(digits8(w), digits_ref(w));
+        };
+    }
+    for t in 0..300 {
+        // Each byte `0x30` to `0x3f`: a digit or one of the six bytes after `9`.
+        let w = draw64() & 1085102592571150095 | 3472328296227680304;
+        let w = if t % 3 == 0 { w ^ (1u64 << (draw64() % 64)) } else { w };
+        assert_eq(digits8(w), digits_ref(w));
+    }
+    assert_eq(digits8(load_le::<u64>(b"12345678", 0)), Some(12345678));
+    let sets = set(b" \t\n\r", true) + set(b"\x80\xff\x00a", true) + set(b"0123456789", false);
+    let eight = set(b"\x00\x10\x20\x31\x8f\x90\xe0\xff", false);
+    assert(ByteClass::of(b"\x00\x10\x20\x30\x40\x50\x60\x70\x80").is_none(), "nine high nibbles");
+    49 + 16 + 300 + sets + eight
+}
+
+fn main() -> Int with Alloc, Panic {
+    with SimRandom(atomic(42)) { run() }
+}
+
+//> outcome: value 1573
+//> trace:

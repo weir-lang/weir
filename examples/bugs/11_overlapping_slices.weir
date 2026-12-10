@@ -1,0 +1,36 @@
+// Bug 11: two `&mut` views of one buffer overlap at element 2 (`0..3` and `2..4`): a write through
+// one changes what the other reads. Disjoint views are fine, and may even go to two threads
+// (../forkjoin.weir).
+// Rejected by R-Loan: taking the second view ends the first's exclusive loan.
+// Unchecked (`weir run --unchecked`), the run ends with `value 2`: `lo[2]` changed though nothing
+// wrote through `lo`. No run-time monitor objects on one thread; exclusivity is what lets the
+// compiler, and a reader, trust `lo`.
+use std::buf::Buf;
+
+fn main() -> Int with Alloc, Panic {
+    let v = Buf::with_capacity(4);
+    for _ in 0..4 { v.push(0) };
+    let lo = &mut v[0..3];
+    let hi = &mut v[2..4];
+    hi[0] = 2;
+    lo[2]
+}
+
+// `weir check examples/bugs/11_overlapping_slices.weir` prints:
+//> error[R-Loan]: `lo` holds the exclusive loan `Buf::slice_mut_checked(&mut v, 0usize, 3usize)`, ended
+//>                by `Buf::slice_mut_checked(&mut v, 2usize, 4usize)`
+//>   --> examples/bugs/11_overlapping_slices.weir:16:5
+//>    |
+//> 16 |     lo[2]
+//>    |     ^^
+//>    = while a borrow is live, nothing else borrows its place `&mut` or writes it
+//> note: the loan is taken here
+//>   --> examples/bugs/11_overlapping_slices.weir:13:14
+//>    |
+//> 13 |     let lo = &mut v[0..3];
+//>    |              ^^^^^^^^^^^^
+//> note: and ended here
+//>   --> examples/bugs/11_overlapping_slices.weir:14:14
+//>    |
+//> 14 |     let hi = &mut v[2..4];
+//>    |              ^^^^^^^^^^^^

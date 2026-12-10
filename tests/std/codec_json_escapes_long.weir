@@ -1,0 +1,119 @@
+// codec_json_escapes.weir's strings at lengths 127 and 129 (two blocks less one, and two
+// blocks and one byte), a program of their own under the interpreter's fuel (decision 7470).
+use std::buf::{Buf};
+use std::codec::{to_json, from_json};
+use std::string::{String};
+use std::test::{assert};
+
+// The escape `to_json` writes for byte `c`.
+fn esc(c: u8) -> &[u8] {
+    if c == b'"' {
+        b"\\\""
+    } else if c == b'\\' {
+        b"\\\\"
+    } else if c == b'\n' {
+        b"\\n"
+    } else if c == 1 {
+        b"\\u0001"
+    } else if c == 31 {
+        b"\\u001f"
+    } else {
+        b"\\u0000"
+    }
+}
+
+// The bytes escaped in turn.
+fn escaped(k: usize) -> u8 with Panic {
+    let cs = [b'"', b'\\', b'\n', 1, 31, 0];
+    cs[k % 6]
+}
+
+// `n` plain bytes, the bytes at `at` to be replaced: ASCII around the escaped ones, then from
+// offset 64 a two-byte `é` wherever neither of its bytes is to be replaced.
+fn plain(n: usize, at: &[usize]) -> Buf<u8> with Alloc, Panic {
+    let pat = [b'!', b'#', b'[', b']', b' ', 127, b'~', b'a'];
+    let b: Buf<u8> = Buf::new();
+    let i = 0;
+    while i < n {
+        if 64 <= i && i + 1 < n && !has(at, i) && !has(at, i + 1) {
+            b.push(195);
+            b.push(169);
+            i += 2;
+        } else {
+            b.push(pat[i % 8]);
+            i += 1;
+        }
+    }
+    b
+}
+
+fn has(at: &[usize], i: usize) -> Bool {
+    for j in 0..at.len() {
+        if at[j] == i { return true };
+    }
+    false
+}
+
+// Writes the plain bytes of length `n` with the bytes of `at` (positions, increasing) replaced
+// by escaped ones, and with `back` reads the text back.
+fn check(n: usize, at: &[usize], k: usize, back: Bool) with Alloc, Panic {
+    let s = plain(n, at);
+    let want: Buf<u8> = Buf::new();
+    want.push(b'"');
+    let from = 0;
+    for j in 0..at.len() {
+        let p = at[j];
+        let c = escaped(k + j);
+        s[p] = c;
+        want.extend_from_bytes(&s.as_bytes()[from..p]);
+        want.extend_from_bytes(esc(c));
+        from = p + 1;
+    }
+    want.extend_from_bytes(&s.as_bytes()[from..n]);
+    want.push(b'"');
+    let Ok(text) = String::from_utf8_bytes(s.as_bytes()) else { return assert(false, "UTF-8") };
+    let out = to_json(&text);
+    assert(out.as_bytes() == want.as_bytes(), "to_json");
+    if back {
+        let Ok(read) = from_json::<String>(out.as_bytes()) else {
+            return assert(false, "from_json")
+        };
+        assert(read.as_bytes() == s.as_bytes(), "from_json");
+    };
+}
+
+// Strings of each length of `ns`: with no escape; one at the start, the end, around each block
+// boundary and where the last block's lanes start; two side by side across the first boundary
+// and at the end, those read back.
+fn lengths(ns: &[usize]) -> Int with Alloc, Panic {
+    let strings = 0;
+    for i in 0..ns.len() {
+        let n = ns[i];
+        check(n, &[0usize; 0], 0, false);
+        strings += 1;
+        let ps = [0usize, 1, 7, 8, 62, 63, 64, 65, n -% 65, n -% 64, n -% 2, n -% 1];
+        for k in 0..12 {
+            let p = ps[k];
+            if p < n {
+                check(n, &[p], n + k, false);
+                strings += 1;
+            };
+        }
+        if 64 < n {
+            check(n, &[63usize, 64], n, true);
+            strings += 1;
+        };
+        if 2 <= n {
+            check(n, &[n - 2, n - 1], n + 3, true);
+            strings += 1;
+        };
+    }
+    strings
+}
+
+fn main() -> Int with Alloc, Panic {
+    lengths(&[127usize, 129])
+}
+
+//> outcome: value 30
+//> trace:

@@ -1,0 +1,910 @@
+//! Equality, ordering and hashing: [`Eq`], [`Ord`] and [`Hash`], the traits `std::map` and the
+//! sorted collections bound their keys by, with impls for the integers, `Bool`, `char`, `Unit`,
+//! `Box`, `Option`, `Result`, `Buf`, `Str`, `&[u8]` and [`Order`] itself, and named derives
+//! (`impl Eq for Key = DeriveEq;`) for your own types.
+//!
+//! [`min`], [`max`], [`clamp`], [`min_by`] and [`max_by`] pick between values of a `forget` type
+//! (a scalar, a `Str`, a byte view, a `copy` struct): picking between two values that own memory
+//! would drop the other, which needs `Free` in every caller's row, so compare those with `cmp`
+//! and keep the one wanted. [`Reverse`] orders its value backwards (a min-heap from
+//! `std::heap`'s max-heap, a descending sort). [`Hasher`] takes words and byte strings: its
+//! [`Hasher::write_bytes`] is the one path `Str`, `&[u8]` and `String` hash through.
+use buf::{Buf};
+use clone::{Clone};
+
+/// The result of comparing two values with [`Ord::cmp`]. It compares, orders (`Less` first) and
+/// hashes, so `a.cmp(&b) == Less` is a test; [`Order::is_lt`] and its siblings read better.
+pub enum Order: copy {
+    Less,
+    Equal,
+    Greater,
+}
+
+impl Order {
+    /// The opposite order: `Less` and `Greater` swap, `Equal` stays. O(1).
+    pub fn reverse(self) -> Order {
+        match self {
+            Less => Greater,
+            Equal => Equal,
+            Greater => Less,
+        }
+    }
+
+    /// `self`, unless it is `Equal`, then `o`: a lexicographic order by two keys,
+    /// `a.x.cmp(&b.x).then(a.y.cmp(&b.y))`. Both are computed; [`Order::then_with`] computes
+    /// the second only when needed. O(1).
+    pub fn then(self, o: Order) -> Order {
+        match self {
+            Equal => o,
+            c => c,
+        }
+    }
+
+    /// `self`, unless it is `Equal`, then what `f` answers; `f` runs only on `Equal`.
+    pub fn then_with(self, f: fn() -> Order) -> Order {
+        match self {
+            Equal => f(),
+            c => c,
+        }
+    }
+
+    /// Whether it is `Equal`.
+    pub fn is_eq(self) -> Bool {
+        match self {
+            Equal => true,
+            _ => false,
+        }
+    }
+
+    /// Whether it is not `Equal`.
+    pub fn is_ne(self) -> Bool {
+        !self.is_eq()
+    }
+
+    /// Whether it is `Less`.
+    pub fn is_lt(self) -> Bool {
+        match self {
+            Less => true,
+            _ => false,
+        }
+    }
+
+    /// Whether it is `Greater`.
+    pub fn is_gt(self) -> Bool {
+        match self {
+            Greater => true,
+            _ => false,
+        }
+    }
+
+    /// Whether it is `Less` or `Equal`.
+    pub fn is_le(self) -> Bool {
+        !self.is_gt()
+    }
+
+    /// Whether it is `Greater` or `Equal`.
+    pub fn is_ge(self) -> Bool {
+        !self.is_lt()
+    }
+}
+
+/// Equality. `eq` must be reflexive, symmetric and transitive; hashed maps rely on it.
+pub trait Eq {
+    /// `true` when `self` and `o` are equal.
+    fn eq(&self, o: &Self) -> Bool;
+}
+
+/// A total order, consistent with [`Eq`]: `cmp` returns `Equal` exactly when `eq` is `true`.
+pub trait Ord {
+    /// How `self` compares to `o`.
+    fn cmp(&self, o: &Self) -> Order;
+}
+
+/// Hashing into a [`Hasher`]. Values equal by [`Eq`] must feed the hasher the same words.
+pub trait Hash {
+    /// Feeds `self` into `h`.
+    fn hash(&self, h: &mut Hasher);
+}
+
+/// The lesser of `a` and `b` by [`Ord`], `a` when they are equal (Rust's `std::cmp::min`). For
+/// a `forget` type: the other is dropped, which takes no capability. O(1) comparisons.
+pub fn min<T: Ord + forget>(a: T, b: T) -> T {
+    match a.cmp(&b) {
+        Greater => b,
+        _ => a,
+    }
+}
+
+/// The greater of `a` and `b` by [`Ord`], `b` when they are equal (Rust's `std::cmp::max`), so
+/// `min` and `max` of two equal values answer different ones, as a stable sort would.
+pub fn max<T: Ord + forget>(a: T, b: T) -> T {
+    match a.cmp(&b) {
+        Greater => a,
+        _ => b,
+    }
+}
+
+/// `x` brought into `lo..=hi`: `lo` when `x` is less, `hi` when greater, else `x` (Rust's
+/// `Ord::clamp`). Rust panics when `lo > hi`; here nothing panics: `x` below `lo` answers `lo`,
+/// else `x` above `hi` answers `hi`. At most two comparisons.
+pub fn clamp<T: Ord + forget>(x: T, lo: T, hi: T) -> T {
+    match x.cmp(&lo) {
+        Less => lo,
+        _ => match x.cmp(&hi) {
+            Greater => hi,
+            _ => x,
+        },
+    }
+}
+
+/// The lesser of `a` and `b` by `f`, `a` when `f` answers `Equal` (Rust's `min_by`).
+pub fn min_by<T: forget>(a: T, b: T, f: fn(&T, &T) -> Order) -> T {
+    match f(&a, &b) {
+        Greater => b,
+        _ => a,
+    }
+}
+
+/// The greater of `a` and `b` by `f`, `b` when `f` answers `Equal` (Rust's `max_by`).
+pub fn max_by<T: forget>(a: T, b: T, f: fn(&T, &T) -> Order) -> T {
+    match f(&a, &b) {
+        Greater => a,
+        _ => b,
+    }
+}
+
+/// `T` in the reverse order: `Reverse::new(a) < Reverse::new(b)` exactly when `b < a`, so a
+/// `std::heap::BinaryHeap<Reverse<T>>` pops the least first and a sort by it descends (Rust's
+/// `std::cmp::Reverse`). Equality and the hash are `T`'s. `copy`, `forget` or linear as `T`
+/// is; the value is `r.0`. Rust writes `Reverse(x)`; a Weir struct has named fields, so it is
+/// `Reverse::new(x)`.
+pub struct Reverse<T: linear>: forget copy {
+    /// The wrapped value, read as `r.0`.
+    pub _0: T,
+}
+
+impl<T: linear> Reverse<T> {
+    /// `x`, ordered in reverse.
+    pub fn new(x: T) -> Reverse<T> {
+        Reverse { _0: x }
+    }
+
+    /// The wrapped value.
+    pub fn into_inner(self) -> T {
+        let Reverse { _0 } = self;
+        _0
+    }
+}
+
+impl<T: Eq> Eq for Reverse<T> {
+    fn eq(&self, o: &Reverse<T>) -> Bool {
+        self.0.eq(&o.0)
+    }
+}
+
+impl<T: Ord> Ord for Reverse<T> {
+    fn cmp(&self, o: &Reverse<T>) -> Order {
+        o.0.cmp(&self.0)
+    }
+}
+
+// `T`'s hash, as Rust's: a `Reverse` key and its value hash alike.
+impl<T: Hash> Hash for Reverse<T> {
+    fn hash(&self, h: &mut Hasher) {
+        self.0.hash(h)
+    }
+}
+
+impl<T: Clone> Clone for Reverse<T> {
+    fn clone(&self) -> Reverse<T> with Alloc {
+        Reverse { _0: self.0.clone() }
+    }
+}
+
+// rapidhash's in-memory hasher, its fast flavour [from rapidhash, MIT or Apache-2.0,
+// github.com/hoxxep/rapidhash, after Nicoshev's C rapidhash]: words gather two at a time, and
+// each full pair folds into the state as `mix(lo ^ seed, hi ^ secret)`, the 128-bit product's
+// halves XORed; `finish` folds what is left (research/stdlib.md §3.1).
+/// A 64-bit hasher (rapidhash), fed words ([`Hasher::write_u64`], `write_u8` to `write_usize`)
+/// and byte strings ([`Hasher::write_bytes`], [`Hasher::write_str`]); no allocation, no
+/// capability.
+///
+/// The same words give the same hash interpreted, native and on every target. It is not
+/// cryptographic: [`Hasher::new`] uses fixed secrets, fine for trusted keys and simulation;
+/// for keys an attacker chooses, key it with [`Hasher::with_seed`] and a secret seed drawn from
+/// a `Random` capability, so that colliding keys cannot be built without seeing hashes.
+pub struct Hasher: copy {
+    seed: u64,
+    secret: u64,
+    lo: u64,
+    hi: u64,
+    n: u64,
+}
+
+// rapidhash's default secrets 0 and 2.
+const SECRET0: u64 = 3257665815644502181u64;
+const SECRET2: u64 = 5418857496715711651u64;
+
+// The folded multiply: the 128-bit product's halves XORed.
+fn mix(a: u64, b: u64) -> u64 {
+    (a *% b) ^ a.mul_high(b)
+}
+
+// rapidhash's `premix_seed(seed, 0)`: mixed with the secrets, then given a set bit in each of
+// its top, middle and low sixteen-bit windows, so no derived secret is near zero.
+fn premix(seed: u64) -> u64 {
+    let s = seed ^ mix(seed ^ SECRET2, SECRET0);
+    if s & 18446462598732840960u64 == 0u64 { s = s | 9223372036854775808u64 };
+    if s & 1099494850560u64 == 0u64 { s = s | 2147483648u64 };
+    if s & 65535u64 == 0u64 { s = s | 1u64 };
+    s
+}
+
+impl Hasher {
+    /// A hasher with fixed seed and secrets: the same hashes on every run, so deterministic,
+    /// and open to keys built to collide.
+    pub fn new() -> Hasher {
+        Hasher { seed: 4766890152743124950u64, secret: SECRET0, lo: 0u64, hi: 0u64, n: 0u64 }
+    }
+
+    /// A hasher whose seed and secret derive from `seed` (rapidhash's `RapidSecrets::seed`);
+    /// a secret `seed`, drawn from the `Random` capability, keeps an attacker from building
+    /// colliding keys.
+    pub fn with_seed(seed: u64) -> Hasher {
+        let s = premix(seed);
+        Hasher { seed: s, secret: premix(s), lo: 0u64, hi: 0u64, n: 0u64 }
+    }
+
+    /// Adds the word `x` to the state.
+    pub fn write_u64(&mut self, x: u64) {
+        if self.n == 2u64 {
+            self.seed = mix(self.lo ^ self.seed, self.hi ^ self.secret);
+            self.lo = x;
+            self.hi = 0u64;
+            self.n = 1u64;
+        } else if self.n == 1u64 {
+            self.hi = x;
+            self.n = 2u64;
+        } else {
+            self.lo = x;
+            self.n = 1u64;
+        }
+    }
+
+    /// Adds `x` as one word, as [`Hash`] for `u8` does.
+    pub fn write_u8(&mut self, x: u8) {
+        self.write_u64(u64::from(x))
+    }
+
+    /// Adds `x` as one word, as [`Hash`] for `u16` does.
+    pub fn write_u16(&mut self, x: u16) {
+        self.write_u64(u64::from(x))
+    }
+
+    /// Adds `x` as one word, as [`Hash`] for `u32` does.
+    pub fn write_u32(&mut self, x: u32) {
+        self.write_u64(u64::from(x))
+    }
+
+    /// Adds `x` as one word, as [`Hash`] for `usize` does: the same hash on 32- and 64-bit
+    /// targets.
+    pub fn write_usize(&mut self, x: usize) {
+        self.write_u64(x.wrap::<u64>())
+    }
+
+    /// Adds the byte string `b`: its length as a word, then each 8 bytes as a little-endian
+    /// word, the last zero-padded. The length makes it prefix-free, so `"ab", "c"` and
+    /// `"a", "bc"` hash apart (Rust's `Hasher::write` leaves that to the caller, through
+    /// `write_length_prefix`). `Str`, `&[u8]` and `String` hash by it (decision 4032). One word
+    /// per 8 bytes.
+    pub fn write_bytes(&mut self, b: &[u8]) {
+        let n = b.len();
+        self.write_u64(n.wrap::<u64>());
+        let i = 0usize;
+        if 8usize <= n {
+            while i <= n - 8 {
+                self.write_u64(load_le::<u64>(b, i));
+                i += 8;
+            }
+        };
+        if i < n {
+            let w = 0u64;
+            let s = 0u64;
+            while i < n {
+                w |= u64::from(b[i]).rotate_left(s);
+                s +%= 8u64;
+                i += 1;
+            };
+            self.write_u64(w)
+        }
+    }
+
+    /// Adds the bytes of `s`, as [`Hasher::write_bytes`]: as [`Hash`] for `Str` does.
+    pub fn write_str(&mut self, s: Str) {
+        self.write_bytes(s.as_bytes())
+    }
+
+    /// The hash of the words written so far; the hasher stays usable.
+    pub fn finish(&self) -> u64 {
+        if self.n == 0u64 { self.seed } else { mix(self.lo ^ self.seed, self.hi ^ self.secret) }
+    }
+}
+
+impl Eq for Int {
+    fn eq(&self, o: &Int) -> Bool {
+        *self == *o
+    }
+}
+
+impl Ord for Int {
+    fn cmp(&self, o: &Int) -> Order {
+        if *self < *o { Less } else if *self == *o { Equal } else { Greater }
+    }
+}
+
+impl Hash for Int {
+    fn hash(&self, h: &mut Hasher) {
+        h.write_u64((*self).wrap::<u64>())
+    }
+}
+
+impl Eq for u8 {
+    fn eq(&self, o: &u8) -> Bool {
+        *self == *o
+    }
+}
+
+impl Ord for u8 {
+    fn cmp(&self, o: &u8) -> Order {
+        if *self < *o { Less } else if *self == *o { Equal } else { Greater }
+    }
+}
+
+impl Hash for u8 {
+    fn hash(&self, h: &mut Hasher) {
+        h.write_u8(*self)
+    }
+}
+
+impl Eq for u16 {
+    fn eq(&self, o: &u16) -> Bool {
+        *self == *o
+    }
+}
+
+impl Ord for u16 {
+    fn cmp(&self, o: &u16) -> Order {
+        if *self < *o { Less } else if *self == *o { Equal } else { Greater }
+    }
+}
+
+impl Hash for u16 {
+    fn hash(&self, h: &mut Hasher) {
+        h.write_u16(*self)
+    }
+}
+
+impl Eq for u32 {
+    fn eq(&self, o: &u32) -> Bool {
+        *self == *o
+    }
+}
+
+impl Ord for u32 {
+    fn cmp(&self, o: &u32) -> Order {
+        if *self < *o { Less } else if *self == *o { Equal } else { Greater }
+    }
+}
+
+impl Hash for u32 {
+    fn hash(&self, h: &mut Hasher) {
+        h.write_u32(*self)
+    }
+}
+
+impl Eq for u64 {
+    fn eq(&self, o: &u64) -> Bool {
+        *self == *o
+    }
+}
+
+impl Ord for u64 {
+    fn cmp(&self, o: &u64) -> Order {
+        if *self < *o { Less } else if *self == *o { Equal } else { Greater }
+    }
+}
+
+impl Hash for u64 {
+    fn hash(&self, h: &mut Hasher) {
+        h.write_u64(*self)
+    }
+}
+
+impl Eq for i8 {
+    fn eq(&self, o: &i8) -> Bool {
+        *self == *o
+    }
+}
+
+impl Ord for i8 {
+    fn cmp(&self, o: &i8) -> Order {
+        if *self < *o { Less } else if *self == *o { Equal } else { Greater }
+    }
+}
+
+impl Hash for i8 {
+    fn hash(&self, h: &mut Hasher) {
+        h.write_u64((*self).wrap::<u64>())
+    }
+}
+
+impl Eq for i16 {
+    fn eq(&self, o: &i16) -> Bool {
+        *self == *o
+    }
+}
+
+impl Ord for i16 {
+    fn cmp(&self, o: &i16) -> Order {
+        if *self < *o { Less } else if *self == *o { Equal } else { Greater }
+    }
+}
+
+impl Hash for i16 {
+    fn hash(&self, h: &mut Hasher) {
+        h.write_u64((*self).wrap::<u64>())
+    }
+}
+
+impl Eq for i32 {
+    fn eq(&self, o: &i32) -> Bool {
+        *self == *o
+    }
+}
+
+impl Ord for i32 {
+    fn cmp(&self, o: &i32) -> Order {
+        if *self < *o { Less } else if *self == *o { Equal } else { Greater }
+    }
+}
+
+impl Hash for i32 {
+    fn hash(&self, h: &mut Hasher) {
+        h.write_u64((*self).wrap::<u64>())
+    }
+}
+
+impl Eq for i64 {
+    fn eq(&self, o: &i64) -> Bool {
+        *self == *o
+    }
+}
+
+impl Ord for i64 {
+    fn cmp(&self, o: &i64) -> Order {
+        if *self < *o { Less } else if *self == *o { Equal } else { Greater }
+    }
+}
+
+impl Hash for i64 {
+    fn hash(&self, h: &mut Hasher) {
+        h.write_u64((*self).wrap::<u64>())
+    }
+}
+
+impl Eq for usize {
+    fn eq(&self, o: &usize) -> Bool {
+        *self == *o
+    }
+}
+
+impl Ord for usize {
+    fn cmp(&self, o: &usize) -> Order {
+        if *self < *o { Less } else if *self == *o { Equal } else { Greater }
+    }
+}
+
+impl Hash for usize {
+    fn hash(&self, h: &mut Hasher) {
+        h.write_usize(*self)
+    }
+}
+
+impl Eq for isize {
+    fn eq(&self, o: &isize) -> Bool {
+        *self == *o
+    }
+}
+
+impl Ord for isize {
+    fn cmp(&self, o: &isize) -> Order {
+        if *self < *o { Less } else if *self == *o { Equal } else { Greater }
+    }
+}
+
+impl Hash for isize {
+    fn hash(&self, h: &mut Hasher) {
+        h.write_u64((*self).wrap::<u64>())
+    }
+}
+
+impl Eq for Bool {
+    fn eq(&self, o: &Bool) -> Bool {
+        if *self { *o } else { !*o }
+    }
+}
+
+// `false` before `true`.
+impl Ord for Bool {
+    fn cmp(&self, o: &Bool) -> Order {
+        if *self { if *o { Equal } else { Greater } } else if *o { Less } else { Equal }
+    }
+}
+
+impl Hash for Bool {
+    fn hash(&self, h: &mut Hasher) {
+        h.write_u64(if *self { 1u64 } else { 0u64 })
+    }
+}
+
+impl Eq for char {
+    fn eq(&self, o: &char) -> Bool {
+        *self == *o
+    }
+}
+
+// Scalar-value order, which is UTF-8 byte order.
+impl Ord for char {
+    fn cmp(&self, o: &char) -> Order {
+        if *self < *o { Less } else if *self == *o { Equal } else { Greater }
+    }
+}
+
+impl Hash for char {
+    fn hash(&self, h: &mut Hasher) {
+        h.write_u64(u64::from(*self))
+    }
+}
+
+impl Eq for Unit {
+    fn eq(&self, _o: &Unit) -> Bool {
+        true
+    }
+}
+
+impl Ord for Unit {
+    fn cmp(&self, _o: &Unit) -> Order {
+        Equal
+    }
+}
+
+// Nothing to feed, as Rust's `()`.
+impl Hash for Unit {
+    fn hash(&self, _h: &mut Hasher) {}
+}
+
+impl Eq for Order = DeriveEq;
+
+impl Ord for Order = DeriveOrd;
+
+impl Hash for Order = DeriveHash;
+
+impl<T: Eq> Eq for Box<T> {
+    fn eq(&self, o: &Box<T>) -> Bool {
+        **self == **o
+    }
+}
+
+impl<T: Ord> Ord for Box<T> {
+    fn cmp(&self, o: &Box<T>) -> Order {
+        (**self).cmp(&**o)
+    }
+}
+
+impl<T: Hash> Hash for Box<T> {
+    fn hash(&self, h: &mut Hasher) {
+        (**self).hash(h)
+    }
+}
+
+impl<T: Eq> Eq for Option<T> {
+    fn eq(&self, o: &Option<T>) -> Bool {
+        match &*self {
+            Some(a) => match &*o {
+                Some(b) => a == b,
+                None => false,
+            },
+            None => match &*o {
+                Some(_) => false,
+                None => true,
+            },
+        }
+    }
+}
+
+// `None` before every `Some`.
+impl<T: Ord> Ord for Option<T> {
+    fn cmp(&self, o: &Option<T>) -> Order {
+        match &*self {
+            Some(a) => match &*o {
+                Some(b) => a.cmp(b),
+                None => Greater,
+            },
+            None => match &*o {
+                Some(_) => Less,
+                None => Equal,
+            },
+        }
+    }
+}
+
+impl<T: Hash> Hash for Option<T> {
+    fn hash(&self, h: &mut Hasher) {
+        match &*self {
+            Some(a) => {
+                h.write_u64(1u64);
+                a.hash(h)
+            },
+            None => h.write_u64(0u64),
+        }
+    }
+}
+
+impl<T: Eq, E: Eq> Eq for Result<T, E> {
+    fn eq(&self, o: &Result<T, E>) -> Bool {
+        match &*self {
+            Ok(a) => match &*o {
+                Ok(b) => a == b,
+                Err(_) => false,
+            },
+            Err(a) => match &*o {
+                Ok(_) => false,
+                Err(b) => a == b,
+            },
+        }
+    }
+}
+
+// Every `Ok` before every `Err`, as Rust's derived order.
+impl<T: Ord, E: Ord> Ord for Result<T, E> {
+    fn cmp(&self, o: &Result<T, E>) -> Order {
+        match &*self {
+            Ok(a) => match &*o {
+                Ok(b) => a.cmp(b),
+                Err(_) => Less,
+            },
+            Err(a) => match &*o {
+                Ok(_) => Greater,
+                Err(b) => a.cmp(b),
+            },
+        }
+    }
+}
+
+impl<T: Hash, E: Hash> Hash for Result<T, E> {
+    fn hash(&self, h: &mut Hasher) {
+        match &*self {
+            Ok(a) => {
+                h.write_u64(0u64);
+                a.hash(h)
+            },
+            Err(e) => {
+                h.write_u64(1u64);
+                e.hash(h)
+            },
+        }
+    }
+}
+
+// A word at a time: unequal lengths differ at once, then 8-byte words, then the tail.
+impl Eq for Str {
+    fn eq(&self, o: &Str) -> Bool {
+        let a = *self;
+        let b = *o;
+        let n = a.len();
+        if n != b.len() { return false };
+        let i = 0usize;
+        if 8usize <= n {
+            while i <= n - 8 {
+                if str_load_le::<u64>(a, i) != str_load_le::<u64>(b, i) { return false };
+                i += 8;
+            }
+        };
+        while i < n {
+            if a.byte(i) != b.byte(i) { return false };
+            i += 1;
+        };
+        true
+    }
+}
+
+// Lexicographic by unsigned byte, the shorter first on a common prefix. The first unequal
+// big-endian word decides: comparing such words unsigned compares their bytes in order.
+impl Ord for Str {
+    fn cmp(&self, o: &Str) -> Order {
+        let a = *self;
+        let b = *o;
+        let n = a.len();
+        let m = b.len();
+        let i = 0usize;
+        if 8usize <= n && 8usize <= m {
+            while i <= n - 8 && i <= m - 8 {
+                let x = str_load_be::<u64>(a, i);
+                let y = str_load_be::<u64>(b, i);
+                if x != y { return if x < y { Less } else { Greater } };
+                i += 8;
+            }
+        };
+        while i < n && i < m {
+            let x = a.byte(i);
+            let y = b.byte(i);
+            if x != y { return if x < y { Less } else { Greater } };
+            i += 1;
+        };
+        if n < m { Less } else if n == m { Equal } else { Greater }
+    }
+}
+
+// The bytes, by `Hasher::write_bytes`: `&[u8]` and `std::string::String` hash the same bytes
+// alike (decision 4032).
+impl Hash for Str {
+    fn hash(&self, h: &mut Hasher) {
+        h.write_str(*self)
+    }
+}
+
+// A borrowed byte view, as `Str`. The impl is for `&[u8]`: Core W writes the unsized `Bytes`
+// only behind a borrow (W-Type, R-Bytes), so `Eq<Bytes>` is no type.
+impl Eq for &[u8] {
+    fn eq(&self, o: & &[u8]) -> Bool {
+        let a = *self;
+        let b = *o;
+        let n = a.len();
+        if n != b.len() { return false };
+        let i = 0usize;
+        if 8usize <= n {
+            while i <= n - 8 {
+                if load_le::<u64>(a, i) != load_le::<u64>(b, i) { return false };
+                i += 8;
+            }
+        };
+        while i < n {
+            if a[i] != b[i] { return false };
+            i += 1;
+        };
+        true
+    }
+}
+
+impl Ord for &[u8] {
+    fn cmp(&self, o: & &[u8]) -> Order {
+        let a = *self;
+        let b = *o;
+        let n = a.len();
+        let m = b.len();
+        let i = 0usize;
+        if 8usize <= n && 8usize <= m {
+            while i <= n - 8 && i <= m - 8 {
+                let x = load_be::<u64>(a, i);
+                let y = load_be::<u64>(b, i);
+                if x != y { return if x < y { Less } else { Greater } };
+                i += 8;
+            }
+        };
+        while i < n && i < m {
+            let x = a[i];
+            let y = b[i];
+            if x != y { return if x < y { Less } else { Greater } };
+            i += 1;
+        };
+        if n < m { Less } else if n == m { Equal } else { Greater }
+    }
+}
+
+impl Hash for &[u8] {
+    fn hash(&self, h: &mut Hasher) {
+        h.write_bytes(*self)
+    }
+}
+
+// Element by element.
+impl<T: Eq> Eq for Buf<T> {
+    fn eq(&self, o: &Buf<T>) -> Bool {
+        if self.len() != o.len() { return false };
+        for i in 0..self.len() { if &self[i] != &o[i] { return false } };
+        true
+    }
+}
+
+// Lexicographic: the first unequal element decides, else the shorter is less.
+impl<T: Ord> Ord for Buf<T> {
+    fn cmp(&self, o: &Buf<T>) -> Order {
+        for i in 0..self.len() {
+            if i < o.len() {
+                match (&self[i]).cmp(&o[i]) {
+                    Equal => (),
+                    c => return c,
+                }
+            }
+        };
+        if self.len() < o.len() { Less } else if self.len() == o.len() { Equal } else { Greater }
+    }
+}
+
+// The length, then each element.
+impl<T: Hash> Hash for Buf<T> {
+    fn hash(&self, h: &mut Hasher) {
+        h.write_u64(self.len().wrap::<u64>());
+        for i in 0..self.len() { (&self[i]).hash(h) }
+    }
+}
+
+// Named derives. Each serves enums and structs: a struct is its one variant.
+/// Derived equality: same variant, then every field equal. Install it in the type's module with
+/// `impl Eq for Key = DeriveEq;`; every field type must be [`Eq`].
+impl DeriveEq<T: reflect(Eq)> Eq for T {
+    fn eq(&self, o: &T) -> Bool {
+        comptime for v in variants::<T>() {
+            match self {
+                [v](a) => match o {
+                    [v](b) => {
+                        comptime for f in v.fields() { if !a.[f].eq(&b.[f]) { return false } }
+                        return true
+                    },
+                    _ => return false,
+                },
+                _ => (),
+            }
+        }
+        false
+    }
+}
+
+/// Derived order: variants in declaration order, then fields in order, by [`Ord`].
+/// Install with `impl Ord for Key = DeriveOrd;`.
+impl DeriveOrd<T: reflect(Ord)> Ord for T {
+    fn cmp(&self, o: &T) -> Order {
+        comptime for v in variants::<T>() {
+            match self {
+                [v](a) => {
+                    match o {
+                        [v](b) => {
+                            comptime for f in v.fields() {
+                                match a.[f].cmp(&b.[f]) {
+                                    Equal => (),
+                                    c => return c,
+                                }
+                            }
+                            return Equal
+                        },
+                        _ => (),
+                    };
+                    comptime for w in variants::<T>() {
+                        match o {
+                            [w](_b) => return if v.index < w.index { Less } else { Greater },
+                            _ => (),
+                        }
+                    }
+                },
+                _ => (),
+            }
+        }
+        Equal
+    }
+}
+
+/// Derived hash: the variant's index, then each field's [`Hash`]. Install with
+/// `impl Hash for Key = DeriveHash;`.
+impl DeriveHash<T: reflect(Hash)> Hash for T {
+    fn hash(&self, h: &mut Hasher) {
+        comptime for v in variants::<T>() {
+            match self {
+                [v](a) => {
+                    h.write_u64(v.index.wrap::<u64>());
+                    comptime for f in v.fields() { a.[f].hash(h) }
+                },
+                _ => (),
+            }
+        }
+    }
+}

@@ -1,0 +1,45 @@
+// `std::sync`'s timed waits under `std::sim::world`, whose timed park answers `false` at once
+// and lets no time pass: the waits sleep out the rest of their deadline, so the world's clock
+// moves and its other tasks run. A receiver that tries again after each 100 ns `Timeout` gets
+// the value a sender sends after sleeping 1 µs, where a wait that let no time pass would spin:
+// ten timeouts, then the wait the send lands in, which learns of it at its deadline, 1.1 µs (a
+// world's timed wait learns of a value or a notification only then); a `notified_timeout` of
+// 5 µs takes the notification sent at 2 µs at its deadline, and one with nothing to take answers
+// `false` once its 500 ns have passed.
+use std::sim::{Draws, world};
+use std::sync::{Channel, Notify, RecvTimeoutError};
+use std::task::{Tasks};
+use std::test::{assert, assert_eq};
+use std::time::{Clock, Duration};
+
+fn main() -> Int with Alloc, Lock, Panic {
+    let c: Channel<Int> = Channel::new(1);
+    let n = Notify::new();
+    world(0, Draws::Seed(1), || {
+        spawn(|| {
+            Clock.sleep(1000);
+            let _ = c.send(7);
+            Clock.sleep(1000);
+            n.notify_one()
+        });
+        let tries = 0;
+        let got = 0;
+        while got == 0 && tries < 1000 {
+            match c.recv_timeout(Duration::from_nanos(100)) {
+                Ok(v) => got = v,
+                Err(RecvTimeoutError::Timeout) => tries += 1,
+                Err(RecvTimeoutError::Closed) => tries = 1000,
+            }
+        };
+        assert_eq(got, 7);
+        assert_eq(Clock.now(), 1100);
+        assert(n.notified_timeout(Duration::from_nanos(5000)), "notified");
+        assert_eq(Clock.now(), 6100);
+        assert(!n.notified_timeout(Duration::from_nanos(500)), "nothing kept");
+        assert_eq(Clock.now(), 6600);
+        tries
+    })
+}
+
+//> outcome: value 10
+//> trace:

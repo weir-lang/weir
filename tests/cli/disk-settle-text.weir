@@ -1,0 +1,87 @@
+// What a crash or a failed sync did, as `weir explore --stop-on-failure` explains it under the
+// draw (tests/cli.rs `mut_gate::disk_settle_lines_name_each_write_as_settled`): `WANT` 1, a
+// five-byte write torn to its last three; 2, a kept write and a one-byte write torn to nothing;
+// 3, a write a failed sync doomed, kept unsynced by the retried sync and lost by the crash; 4,
+// a directory's creation lost. Each later boot halts on the state its `WANT` looks for.
+use std::fs::{Fs, Dir, Writer};
+use std::memfs::{MemTree, root};
+use std::sim::{disk_world, Disk, Draws};
+
+const WANT: Int = 1;
+
+// The first boot's writes to `f`, as `want` says; then a read, before which the machine may crash.
+fn first(d: &Dir, f: &Writer, want: Int, stage: &Atomic<Int>) -> Int with Fs {
+    let s = d.sync();
+    if want == 1 {
+        let w = f.write_at(b"abcde", 0usize);
+    } else if want == 2 {
+        let w = f.write_at(b"ab", 0usize);
+        let v = f.write_at(b"c", 2usize);
+    } else if want == 3 {
+        let w = f.write_at(b"ab", 0usize);
+        let s = f.sync();
+        let v = f.write_at(b"cd", 2usize);
+        match f.sync() {
+            Ok(_) => (),
+            Err(_) => match f.sync() {
+                Ok(_) => stage.store(1, SeqCst),
+                Err(_) => (),
+            },
+        };
+    } else {
+        let m = d.mkdir(b"sub");
+    };
+    if want != 3 { stage.store(1, SeqCst) };
+    let buf = [0u8; 1];
+    let r = f.read_at(&mut buf, 0usize);
+    0
+}
+
+// After a crash: halts on the state `want` looks for.
+fn again(d: &Dir, f: &Writer, want: Int, stage: &Atomic<Int>) -> Int with Fs, Panic {
+    let buf = [0u8; 1];
+    let r = f.read_at(&mut buf, 0usize);
+    if stage.load(SeqCst) == 0 { return 0 };
+    match f.size() {
+        Ok(n) => if want == 1 && n == 5usize && buf[0usize] == 0u8 {
+            Panic.panic("no head")
+        } else if want == 2 && n == 2usize {
+            Panic.panic("torn")
+        } else if want == 3 && n == 2usize {
+            Panic.panic("doomed")
+        },
+        Err(_) => (),
+    };
+    if want == 4 {
+        match d.open_dir(b"sub") {
+            Ok(_) => (),
+            Err(_) => Panic.panic("no sub"),
+        }
+    };
+    0
+}
+
+fn boot(want: Int, boots: &Atomic<Int>, stage: &Atomic<Int>) -> Int with MemTree, Panic {
+    let b = boots.fetch_add(1, SeqCst);
+    match root() {
+        Ok(d) => match d.open_or_create(b"f") {
+            Ok(f) => {
+                let r = if b > 0 { again(&d, &f, want, stage) } else { first(&d, &f, want, stage) };
+                let c = f.close();
+                r
+            },
+            Err(_) => -1,
+        },
+        Err(_) => -1,
+    }
+}
+
+fn main() -> Int with Alloc, Loopback, Panic {
+    let boots = atomic(0);
+    let stage = atomic(0);
+    disk_world(
+        Draws::Search(2),
+        Disk { fail: 1, short: 0, full: 0, crash: 1 },
+        || boot(WANT, &boots, &stage),
+    )
+}

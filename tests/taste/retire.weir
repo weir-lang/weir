@@ -1,0 +1,39 @@
+// design.md §1.7: deferred destruction is a library type, `std::retire::Reclaimer<T>`. Its rules are the ones every type meets (R-TypeBound, R-Escape, R-Spawn, R-DropRow).
+use std::retire::{Reclaimer};
+use std::buf::{Buf};
+
+struct Node: destruct {
+    key: Int,
+} drop {
+    event("node destroyed")
+}
+
+// `remove` lets go of a node without running its destructor: it moves it into a slot of the
+// caller's reclaimer, and halts if none is free. Its row has no `Free`.
+fn remove(list: &mut Buf<Node>, rc: &mut Reclaimer<Node>) -> Bool with Process {
+    match list.pop() {
+        Some(node) => {
+            rc.retire_or_abort(node);
+            true
+        },
+        None => false,
+    }
+}
+
+fn main() -> Bool with Alloc, Free, Process {
+    let list: Buf<Node> = Buf::with_capacity(2);
+    list.push(Node { key: 1 });
+    list.push(Node { key: 2 });
+    let rc: Reclaimer<Node> = Reclaimer::new(4);
+    let removed = remove(&mut list, &mut rc);
+    event("removed");
+    rc.retire_all(&mut list);
+    rc.reclaim();
+    event("reclaimed");
+    destroy rc;
+    destroy list;
+    removed
+}
+
+//> outcome: value true
+//> trace: removed, node destroyed, node destroyed, reclaimed

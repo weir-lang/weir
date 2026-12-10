@@ -1,0 +1,155 @@
+// `Dir::read_dir` and `Dir::names` take a listing as one snapshot. `list_errno`'s cursor is an
+// index into the listing as it is at each call, so a listing resumed at it after another task
+// removed an earlier name skips the name that slid across the chunks' boundary. `RemoveA`
+// removes `a` right after each listing call, deterministically, as another task may: a
+// directory of `a` and 24 names of 183 bytes, which pass one 4 KiB chunk, must still list all 24
+// (`a` listed or not), as Linux's `getdents` does. It also lists a directory of 100 such names
+// (about 18 KiB, listed again into 8, 16 and 32 KiB) whole, and an empty one.
+use std::buf::{Buf};
+use std::fs::{Dir, DirEntry, Fs};
+use std::memfs::{MemFs, MemTree, root};
+use std::test::{assert_eq, assert_ok};
+
+const PAD: [u8; 180] = [b'x'; 180];
+
+// `b` and `i` in three digits, padded to 184 bytes.
+fn name(i: usize) -> Buf<u8> with Alloc portable {
+    let b: Buf<u8> = Buf::new();
+    b.push(b'b');
+    b.push(b'0' +% (i / 100).wrap::<u8>());
+    b.push(b'0' +% (i / 10 % 10).wrap::<u8>());
+    b.push(b'0' +% (i % 10).wrap::<u8>());
+    b.extend_from_bytes(&PAD);
+    b
+}
+
+// How many of `d`'s names start with `b`, by `read_dir` and by `names`; with `again`, `a` is
+// made anew between the two, so the second listing meets its removal too.
+fn listed(d: &Dir, again: Bool) -> (usize, usize) with Fs, Alloc portable, Panic {
+    let es: Buf<DirEntry> = assert_ok(d.read_dir());
+    let n = 0usize;
+    for e in es.iter() { if e.file_name()[0] == b'b' { n +%= 1 } };
+    if again { assert_ok(d.write_all(b"a", b"")) };
+    let ns: Buf<Buf<u8>> = assert_ok(d.names());
+    let m = 0usize;
+    for x in ns.iter() { if x[0] == b'b' { m +%= 1 } };
+    (n, m)
+}
+
+// Every `Fs` op forwarded; `a` removed after each listing call (a later removal answers
+// `ENOENT`, dropped).
+handler RemoveA: shared strict cross for Fs with Fs portable, Alloc portable {
+    once fn open_errno(dir: &Fd, path: &[u8], flags: Int) cont k {
+        let r = open_errno(dir, path, flags) on_abort {
+            cancel k;
+        };
+        resume k(r)
+    }
+    once fn read_at_errno(f: &Fd, b: &mut [u8], off: usize) cont k {
+        let r = read_at_errno(f, b, off) on_abort {
+            cancel k;
+        };
+        resume k(r)
+    }
+    once fn write_at_errno(f: &Fd, b: &[u8], off: usize) cont k {
+        let r = write_at_errno(f, b, off) on_abort {
+            cancel k;
+        };
+        resume k(r)
+    }
+    once fn sync_errno(f: &Fd) cont k {
+        let r = sync_errno(f) on_abort {
+            cancel k;
+        };
+        resume k(r)
+    }
+    once fn size_errno(f: &Fd) cont k {
+        let r = size_errno(f) on_abort {
+            cancel k;
+        };
+        resume k(r)
+    }
+    once fn mkdir_errno(dir: &Fd, path: &[u8]) cont k {
+        let r = mkdir_errno(dir, path) on_abort {
+            cancel k;
+        };
+        resume k(r)
+    }
+    once fn remove_errno(dir: &Fd, path: &[u8]) cont k {
+        let r = remove_errno(dir, path) on_abort {
+            cancel k;
+        };
+        resume k(r)
+    }
+    once fn rename_errno(dir: &Fd, from: &[u8], to: &[u8]) cont k {
+        let r = rename_errno(dir, from, to) on_abort {
+            cancel k;
+        };
+        resume k(r)
+    }
+    once fn list_errno(dir: &Fd, b: &mut [u8], at: usize) cont k {
+        let r = list_errno(dir, b, at) on_abort {
+            cancel k;
+        };
+        let _gone = remove_errno(dir, b"a") on_abort {
+            cancel k;
+        };
+        resume k(r)
+    }
+    once fn metadata_errno(dir: &Fd, path: &[u8], b: &mut [u8]) cont k {
+        let r = metadata_errno(dir, path, b) on_abort {
+            cancel k;
+        };
+        resume k(r)
+    }
+    once fn symlink_metadata_errno(dir: &Fd, path: &[u8], b: &mut [u8]) cont k {
+        let r = symlink_metadata_errno(dir, path, b) on_abort {
+            cancel k;
+        };
+        resume k(r)
+    }
+    once fn fd_metadata_errno(f: &Fd, b: &mut [u8]) cont k {
+        let r = fd_metadata_errno(f, b) on_abort {
+            cancel k;
+        };
+        resume k(r)
+    }
+    once fn read_link_errno(dir: &Fd, path: &[u8], b: &mut [u8]) cont k {
+        let r = read_link_errno(dir, path, b) on_abort {
+            cancel k;
+        };
+        resume k(r)
+    }
+    once fn symlink_errno(dir: &Fd, original: &[u8], link: &[u8]) cont k {
+        let r = symlink_errno(dir, original, link) on_abort {
+            cancel k;
+        };
+        resume k(r)
+    }
+    linear fn close_errno(fd: Fd) cont k {
+        resume k(close_errno(fd))
+    }
+}
+
+fn on_memfs() with MemTree, Alloc portable, Panic {
+    let top = root().expect("the tree's root");
+    assert_ok(top.mkdir(b"t"));
+    let d = assert_ok(top.open_dir(b"t"));
+    assert_ok(d.write_all(b"a", b""));
+    for i in 0..24 { assert_ok(d.write_all(name(i).as_bytes(), b"")) };
+    with RemoveA { assert_eq(listed(&d, true), (24, 24)) };
+    assert_ok(top.mkdir(b"big"));
+    let big = assert_ok(top.open_dir(b"big"));
+    for i in 0..100 { assert_ok(big.write_all(name(i).as_bytes(), b"")) };
+    assert_eq(listed(&big, false), (100, 100));
+    assert_ok(top.mkdir(b"empty"));
+    assert_eq(listed(&assert_ok(top.open_dir(b"empty")), false), (0, 0));
+}
+
+fn main() -> Int with Alloc, Loopback, Panic {
+    with MemFs(slots()) { on_memfs() };
+    0
+}
+
+//> outcome: value 0
+//> trace:

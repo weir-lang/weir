@@ -1,0 +1,217 @@
+//! Hexadecimal (base 16, RFC 4648 §8): each byte as two digits, high nibble first.
+//! `Lower.encode(b, &mut out)` appends the digits of `b` to a `Buf<u8>` in any region and
+//! `Lower.encode_slice(b, &mut dst)` writes them into a caller's buffer; [`decode`] and
+//! [`decode_slice`] take digits of either case back to bytes, or answer a [`DecodeError`] naming
+//! the first byte that cannot stand. [`value`] is one digit's value and [`Case::digit`] one
+//! value's digit. Nothing here panics; only appending to a `Buf` allocates.
+// Decision 10515. A table lookup per nibble each way; no vector path (a 16-byte `pshufb` step is
+// the obvious next one, worth it only where hex is a hot path: Backlog).
+use buf::{Buf};
+use cmp::{Eq, DeriveEq};
+use debug::{Debug, DeriveDebug};
+use option::{};
+use result::{};
+use string::{Display, Fmt, put_str};
+
+/// Which letters stand for the values 10 to 15.
+pub enum Case: copy forget {
+    /// `a`–`f`, as Rust's `{:x}` and most protocols write them.
+    Lower,
+    /// `A`–`F`, as Rust's `{:X}`.
+    Upper,
+}
+
+impl Eq for Case = DeriveEq;
+
+// `std::debug`'s trait in the type's module (decision 10591): `std::hex` already loads
+// `std::string`, so the impl adds `std::debug`'s few other modules to a program naming `std::hex`,
+// where in `std::debug` it would load `std::hex` into every program that asserts.
+impl Debug for Case = DeriveDebug;
+
+/// Why a decode failed, and where: each payload is an index of the input, or a length.
+pub enum DecodeError: copy forget {
+    /// The byte at this index is no hexadecimal digit.
+    InvalidByte(usize),
+    /// The input's length, which is odd: no encoding has it.
+    OddLength(usize),
+    /// The caller's buffer is shorter than this many bytes, which the input decodes to
+    /// ([`decode_slice`] only).
+    BufferTooShort(usize),
+}
+
+impl Eq for DecodeError = DeriveEq;
+
+impl Debug for DecodeError = DeriveDebug;
+
+impl Display for DecodeError {
+    fn fmt(&self) with Fmt {
+        let at = match *self {
+            InvalidByte(i) => {
+                put_str("invalid hex digit at");
+                i
+            },
+            OddLength(n) => {
+                put_str("odd hex length");
+                n
+            },
+            BufferTooShort(n) => {
+                put_str("hex output needs bytes:");
+                n
+            },
+        };
+        put_str(" ");
+        at.fmt()
+    }
+}
+
+const LOWER: [u8; 16] = [
+    b'0',
+    b'1',
+    b'2',
+    b'3',
+    b'4',
+    b'5',
+    b'6',
+    b'7',
+    b'8',
+    b'9',
+    b'a',
+    b'b',
+    b'c',
+    b'd',
+    b'e',
+    b'f',
+];
+const UPPER: [u8; 16] = [
+    b'0',
+    b'1',
+    b'2',
+    b'3',
+    b'4',
+    b'5',
+    b'6',
+    b'7',
+    b'8',
+    b'9',
+    b'A',
+    b'B',
+    b'C',
+    b'D',
+    b'E',
+    b'F',
+];
+
+// Each byte's digit value, or 16 for a byte that is no digit.
+const VALUES: [u8; 256] = values();
+
+fn values() -> [u8; 256] {
+    let t = [16u8; 256];
+    for i in 0..10usize { t[usize::from(b'0') + i] = i.wrap::<u8>() };
+    for i in 0..6usize {
+        t[usize::from(b'a') + i] = 10 +% i.wrap::<u8>();
+        t[usize::from(b'A') + i] = 10 +% i.wrap::<u8>();
+    }
+    t
+}
+
+/// The value of the hexadecimal digit `c` (`0`–`9`, `a`–`f`, `A`–`F`), or `None`.
+pub fn value(c: u8) -> Option<u8> {
+    let v = nibble(c);
+    if v < 16 { Some(v) } else { None }
+}
+
+/// The length of the encoding of `n` bytes, `2 * n`, or `None` past `usize::MAX`.
+pub fn encoded_len(n: usize) -> Option<usize> {
+    n.checked_mul(2)
+}
+
+/// The length of the bytes `n` digits decode to, `n / 2`, or `None` when `n` is odd.
+pub fn decoded_len(n: usize) -> Option<usize> {
+    if n % 2 == 0 { Some(n / 2) } else { None }
+}
+
+impl Case {
+    /// The digit of the value `v & 15`, in this case.
+    pub fn digit(self, v: u8) -> u8 {
+        let i = usize::from(v & 15);
+        match self {
+            Lower => LOWER[i],
+            Upper => UPPER[i],
+        }
+    }
+
+    /// Appends the two digits of each byte of `src` to `out`, in any region: one reservation,
+    /// then a table lookup per nibble. O(n).
+    pub fn encode<r>(self, src: &[u8], out: &mut Buf<u8> in r) with Alloc in r {
+        let m = encoded_len(src.len()).unwrap_or(usize::MAX);
+        put_digits(src, out.extend_zeroed(m), self)
+    }
+
+    /// Writes the digits of `src` at the start of `dst`, answering how many (`2 * src.len()`),
+    /// or `None`, writing nothing, when `dst` is shorter. O(n), no allocation.
+    pub fn encode_slice(self, src: &[u8], dst: &mut [u8]) -> Option<usize> {
+        let m = encoded_len(src.len())?;
+        if dst.len() < m { return None };
+        put_digits(src, &mut dst[..m], self);
+        Some(m)
+    }
+}
+
+// The digits of `src` into `dst`, which is their length.
+fn put_digits(src: &[u8], dst: &mut [u8], c: Case) {
+    let t = match c {
+        Lower => LOWER,
+        Upper => UPPER,
+    };
+    for i in 0..src.len() {
+        let j = i *% 2;
+        let b = src[i];
+        if j < dst.len() && 1 <= dst.len() - j {
+            dst[j] = t[usize::from(b >> 4)];
+            if j + 1 < dst.len() { dst[j + 1] = t[usize::from(b & 15)] };
+        };
+    }
+}
+
+/// Appends the bytes the digits `src` encode to `out`, in any region, either case accepted, or
+/// answers why `src` is no encoding: the [`DecodeError`] of its first byte that is no digit,
+/// else of its odd length; `out` is then as it was. One pass, O(n).
+pub fn decode<r>(src: &[u8], out: &mut Buf<u8> in r) -> Result<Unit, DecodeError> with Alloc in r {
+    let start = out.len();
+    let r = take_digits(src, out.extend_zeroed(src.len() / 2));
+    if r.is_err() { out.truncate(start) };
+    r
+}
+
+/// Writes the bytes the digits `src` encode at the start of `dst`, answering how many
+/// (`src.len() / 2`), or why not: `BufferTooShort` when `dst` cannot hold them (nothing
+/// written), else a [`DecodeError`] as [`decode`]'s, the bytes of `dst` before the offending
+/// digit's pair then written. One pass, O(n), no allocation.
+pub fn decode_slice(src: &[u8], dst: &mut [u8]) -> Result<usize, DecodeError> {
+    let m = src.len() / 2;
+    if dst.len() < m { return Err(BufferTooShort(m)) };
+    take_digits(src, &mut dst[..m])?;
+    Ok(m)
+}
+
+// The bytes of the digit pairs of `src` into `dst`, which is `src.len() / 2` long, then the
+// check of an odd last byte.
+fn take_digits(src: &[u8], dst: &mut [u8]) -> Result<Unit, DecodeError> {
+    let n = src.len();
+    for k in 0..dst.len() {
+        let i = k *% 2;
+        if n < 2 || n - 2 < i { break };
+        let hi = nibble(src[i]);
+        let lo = nibble(src[i + 1]);
+        if 16 <= hi { return Err(InvalidByte(i)) };
+        if 16 <= lo { return Err(InvalidByte(i + 1)) };
+        dst[k] = (hi << 4) | lo;
+    }
+    if n % 2 == 0 || n < 1 { return Ok(()) };
+    if nibble(src[n - 1]) == 16 { Err(InvalidByte(n - 1)) } else { Err(OddLength(n)) }
+}
+
+// The digit value of `c`, or 16.
+fn nibble(c: u8) -> u8 {
+    VALUES[usize::from(c)]
+}

@@ -1,0 +1,54 @@
+// surface-only A-foreign-mock ✅ W-Root clause 6: a foreign effect is an ordinary effect to user code: a handler of it written by the user (a mock failing one descriptor) is installed by a `with` as any handler is, and one decorating the capability it is given (a retry) wraps the root's or the mock's; only the `link` handler is the root's alone
+//~ OUTCOME value 112
+effect Desc {
+    fn close(fd: i32) -> i32;
+}
+
+extern "C" fn c_close(fd: i32) -> i32 with {block} link "close";
+
+handler DescLib: link for Desc {
+    fn close(fd: i32) {
+        c_close(fd)
+    }
+}
+
+handler DescSim: model for Desc {
+    fn close(fd: i32) {
+        if coin() { 0i32 } else { -1i32 }
+    }
+}
+
+// A mock, as a test installs one: descriptor 2 fails to close.
+handler FailTwo for Desc {
+    fn close(fd: i32) {
+        if fd == 2i32 { -1i32 } else { 0i32 }
+    }
+}
+
+// Retries a failed close once, on whichever `Desc` it decorates.
+handler Retry for Desc with inner: Desc {
+    fn close(fd: i32) {
+        let r = inner.close(fd);
+        if r == 0i32 { r } else { inner.close(fd) }
+    }
+}
+
+fn close_all(n: i32) -> Int with Desc {
+    let failed = 0;
+    let fd = 0i32;
+    while fd < n {
+        if close(fd) != 0i32 {
+            failed +%= 1;
+        }
+        fd +%= 1i32;
+    }
+    failed
+}
+
+fn main() -> Int with Desc {
+    let mocked = with FailTwo { close_all(4i32) };
+    let retried = with FailTwo { with Retry { close_all(4i32) } };
+    let real = with Retry { close_all(2i32) };
+    mocked *% 100 +% retried *% 10 +% real
+}
+//~ WARNING S-UnusedVar @16

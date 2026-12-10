@@ -1,0 +1,114 @@
+// `std::slice`'s functions over a view (decision 10541), called as methods of a slice, an array
+// and a `Buf`: `first`/`last` and their `_mut`s, `split_first`/`split_last`, `split_at` and
+// `split_at_mut` (both halves written at once), `swap`, `reverse`, `rotate_left`/`rotate_right`
+// (against a rotation built element by element), `fill`, `contains`, `starts_with`/`ends_with`,
+// the binary searches and `partition_point` (against a linear scan), the `is_sorted`s,
+// `chunks`, `chunks_exact` with its `remainder`, `windows`, and `concat`/`join` of buffers.
+use std::buf::{Buf};
+use std::cmp::{Ord};
+use std::iter::{Iterator};
+use std::test::{assert, assert_eq};
+
+fn main() -> Int with Alloc, Panic {
+    let a = [4, 8, 15, 16, 23, 42];
+    assert_eq(*a.first().unwrap(), 4);
+    assert_eq(*a.last().unwrap(), 42);
+    let e: Buf<Int> = Buf::new();
+    assert(e.first().is_none() && e[..].last().is_none(), "empty has no ends");
+    *a.first_mut().unwrap() = 3;
+    *a.last_mut().unwrap() = 43;
+    let s = &a[..];
+    let (h, t) = s.split_first().unwrap();
+    assert_eq(*h, 3);
+    assert_eq(t.len(), 5usize);
+    let (l, init) = s.split_last().unwrap();
+    assert_eq(*l, 43);
+    assert_eq(init.len(), 5usize);
+    let halves = s.split_at(2);
+    assert_eq(halves.0.len() * 10 + halves.1.len(), 24usize);
+    let m = &mut a[..];
+    let p = m.split_at_mut(3);
+    p.0[0] = p.1[0];
+    p.1[2] = p.0[2];
+    assert_eq(a[0], 16);
+    assert_eq(a[5], 15);
+
+    let v: Buf<Int> = Buf::new();
+    for i in 0..10 { v.push(i) };
+    v.swap(0, 9);
+    assert_eq(v[0] * 10 + v[9], 90);
+    v.swap(0, 9);
+    for k in 0..11usize {
+        let w = v.clone();
+        if k <= w.len() {
+            w.rotate_left(k);
+            for i in 0..10usize { assert_eq(w[i], v[(i + k) % 10]) };
+        };
+        if k <= w.len() { w.rotate_right(k) };
+        assert(w == v, "rotate_right undoes rotate_left");
+        let x = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+        x.rotate_left(k);
+        for i in 0..10usize { assert_eq(x[i], v[(i + k) % 10]) };
+    };
+    let r = v.clone();
+    r.reverse();
+    for i in 0..10usize { assert_eq(r[i], v[9 - i]) };
+    assert(v.contains(&7) && !v.contains(&10), "contains");
+    assert(v.starts_with(&[0, 1, 2]) && !v.starts_with(&[1]), "starts_with");
+    assert(v.ends_with(&[8, 9]) && v.ends_with(&[]), "ends_with");
+    let z = [1, 2, 3];
+    z.fill(7);
+    assert(z[0] == 7 && z[2] == 7, "fill");
+    assert(z.contains(&7), "an array's contains");
+
+    // Searches over a sorted buffer with repeats, against a linear scan.
+    let sorted: Buf<Int> = Buf::new();
+    for i in 0..20 { sorted.push(i / 3 * 2) };
+    for t in 0..15 {
+        let below: usize = 0;
+        for x in &sorted { if *x < t { below += 1 } };
+        let found = sorted.contains(&t);
+        match sorted.binary_search(&t) {
+            Ok(i) => assert(found && sorted[i] == t, "found where it is"),
+            Err(i) => assert(!found && i == below, "the insertion point"),
+        };
+        let pp = sorted.partition_point(|x: &Int| *x < t);
+        assert_eq(pp, below);
+        let w = &sorted[..];
+        assert(w.binary_search_by(|x: &Int| x.cmp(&t)) == w.binary_search(&t), "by");
+        assert(w.binary_search_by_key(&t, |x: &Int| *x) == w.binary_search(&t), "by_key");
+    };
+    assert(sorted.is_sorted() && !r.is_sorted(), "is_sorted");
+    assert(r.is_sorted_by(|a: &Int, b: &Int| *a >= *b), "is_sorted_by");
+    assert(r[..].is_sorted_by_key(|x: &Int| 0 -% *x), "is_sorted_by_key");
+
+    // `chunks` of 10 by 4: 4, 4, 2; `chunks_exact`: 4, 4 and a remainder of 2; `windows` of 3: 8.
+    let sizes: Buf<usize> = v.chunks(4).map(|c| c.len()).collect();
+    assert_eq(sizes, Buf::from_slice(&[4usize, 4, 2]));
+    let ce = v.chunks_exact(4);
+    let firsts: Buf<Int> = ce.map(|c| c[0]).collect();
+    assert_eq(firsts, Buf::from_slice(&[0, 4]));
+    let _sizes: Buf<usize> = v.chunks(4).map(|c| {
+        let s = c;
+        s.len()
+    }).collect();
+    let sums: Buf<Int> = v.windows(3).map(|w| w[0] + w[1] + w[2]).collect();
+    assert_eq(sums.len(), 8usize);
+    assert_eq(sums[7], 24);
+    assert_eq(v.windows(11).count(), 0usize);
+    assert_eq(e.chunks(3).count(), 0usize);
+
+    let parts: Buf<Buf<Int>> = Buf::new();
+    parts.push(Buf::from_slice(&[1, 2]));
+    parts.push(Buf::new());
+    parts.push(Buf::from_slice(&[3]));
+    let flat: Buf<Int> = parts.concat();
+    assert_eq(flat, Buf::from_slice(&[1, 2, 3]));
+    let joined: Buf<Int> = parts.join(&[0, 0]);
+    let n = joined.len();
+    assert_eq(joined, Buf::from_slice(&[1, 2, 0, 0, 0, 0, 3]));
+    n.wrap::<Int>()
+}
+
+//> outcome: value 7
+//> trace:

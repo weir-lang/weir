@@ -1,0 +1,113 @@
+// Arithmetic-expression arena kernel: one BUF_LEN-byte (64 KiB) expression is generated once;
+// each round parses it into boxed nodes in a fresh arena, evaluates it and releases the arena.
+// Rust twin: bench/kernels/rust/src/bin/arena_parse.rs; both must print the same value.
+
+const BUF_LEN: usize = 65536;
+
+enum Node {
+    Num(Int),
+    Add(Box<Node>, Box<Node>),
+    Mul(Box<Node>, Box<Node>),
+}
+
+fn lcg(x: u64) -> u64 {
+    x *% 6364136223846793005 +% 1442695040888963407
+}
+
+fn emit_num(buf: &mut [u8], pos: &mut usize, x: &mut u64) with Panic {
+    *x = lcg(*x);
+    let digits = (*x % 3).wrap::<usize>() +% 1;
+    for _ in 0..digits {
+        *x = lcg(*x);
+        buf[*pos] = b'0' +% wrap(*x % 10);
+        *pos +%= 1;
+    }
+}
+
+fn fill(buf: &mut [u8]) -> usize with Panic {
+    let pos = 0;
+    let x = 1;
+    emit_num(buf, &mut pos, &mut x);
+    while pos +% 4 <= BUF_LEN {
+        x = lcg(x);
+        buf[pos] = if x % 3 == 0 { b'+' } else { b'*' };
+        pos +%= 1;
+        emit_num(buf, &mut pos, &mut x);
+    }
+    pos
+}
+
+fn digit(c: u8) -> Int {
+    match c {
+        b'0' => 0,
+        b'1' => 1,
+        b'2' => 2,
+        b'3' => 3,
+        b'4' => 4,
+        b'5' => 5,
+        b'6' => 6,
+        b'7' => 7,
+        b'8' => 8,
+        b'9' => 9,
+        _ => 0,
+    }
+}
+
+fn parse_num(buf: &[u8], pos: &mut usize) -> Int with Panic {
+    let v = 0;
+    while *pos < buf.len() && buf[*pos] >= b'0' && buf[*pos] <= b'9' {
+        v = v *% 10 +% digit(buf[*pos]);
+        *pos +%= 1;
+    }
+    v
+}
+
+fn parse_term<r>(buf: &[u8], pos: &mut usize) -> Box<Node> in r with
+    Panic,
+    Alloc in r {alloc: tail},
+{
+    let acc = new Num(parse_num(buf, pos));
+    while *pos < buf.len() && buf[*pos] == b'*' {
+        *pos +%= 1;
+        let rhs = new Num(parse_num(buf, pos));
+        acc = new Mul(acc, rhs);
+    }
+    acc
+}
+
+fn parse_expr<r>(buf: &[u8], pos: &mut usize) -> Box<Node> in r with
+    Panic,
+    Alloc in r {alloc: tail},
+{
+    let acc: Box<Node> in r = parse_term(buf, pos);
+    while *pos < buf.len() && buf[*pos] == b'+' {
+        *pos +%= 1;
+        let rhs: Box<Node> in r = parse_term(buf, pos);
+        acc = new Add(acc, rhs);
+    }
+    acc
+}
+
+fn eval<r>(n: &Box<Node> in r) -> Int {
+    match &**n {
+        Num(v) => *v,
+        Add(l, q) => eval(l) +% eval(q),
+        Mul(l, q) => eval(l) *% eval(q),
+    }
+}
+
+fn main() -> Int with Alloc, Panic {
+    let buf = [0u8; BUF_LEN];
+    let n = fill(&mut buf);
+    let checksum = 0;
+    for _ in 0..400 {
+        let a = arena();
+        with a {
+            let pos = 0;
+            let root = parse_expr(&buf[..n], &mut pos);
+            checksum +%= eval(&root);
+        }
+    }
+    checksum
+}
+//> outcome: value 8024577115998223168

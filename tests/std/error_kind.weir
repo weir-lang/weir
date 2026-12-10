@@ -1,0 +1,112 @@
+// `std::error::ErrorKind` (research/io-errors.md): every errno is one kind and back
+// (`ErrorKind::from_errno(n).errno() == Some(n)`, `Uncategorized(n)` for one with no kind), each
+// kind's `Display` is glibc's `strerror` text, kinds compare with `==`, and a missing file is
+// `Err(NotFound)` from the simulated tree (`std::memfs`) and from the root's file system
+// (`std::fs::Blocking`). The four kinds no system call answers, `UnexpectedEof`, `WriteZero`,
+// `InvalidData` and `Other`, have no errno, no number maps to them, and their text is Rust's
+// (`ErrorKind`'s `Display` in rustc 1.99.1).
+use std::fs::{Fs, Blocking, Dir, cwd};
+use std::error::{ErrorKind};
+use std::memfs::{MemFs, root};
+use std::string::{println};
+use std::test::{assert, assert_eq};
+
+// 1 when opening `missing` beneath `d` is `NotFound`, 0 for another answer.
+fn missing(d: &Dir) -> Int with Fs {
+    match d.open(b"missing") {
+        Ok(_f) => 0,
+        Err(NotFound) => 1,
+        Err(_) => 0,
+    }
+}
+
+fn main() -> Int with Sys, Loopback, Alloc, Stdout, Panic {
+    let n = 0;
+    while n <= 140 {
+        let k = ErrorKind::from_errno(n);
+        assert_eq(k.errno(), Some(n));
+        match k {
+            Uncategorized(m) => assert_eq(m, n),
+            _ => {
+                assert(k.description().is_some(), "a kind without a description");
+                f"{n} {k}".println()
+            },
+        };
+        n += 1
+    };
+    assert(ErrorKind::from_errno(2) == ErrorKind::NotFound, "2 is NotFound");
+    assert(ErrorKind::from_errno(4242) != ErrorKind::NotFound, "4242 is not");
+    println(&ErrorKind::from_errno(4242));
+    println(&ErrorKind::Uncategorized(2));
+    let nameless: [ErrorKind; 4] = [
+        ErrorKind::UnexpectedEof,
+        ErrorKind::WriteZero,
+        ErrorKind::InvalidData,
+        ErrorKind::Other,
+    ];
+    for k in &nameless {
+        assert(k.errno().is_none(), "a kind no system call answers has an errno");
+        println(k);
+    }
+    let m = 0;
+    while m <= 140 {
+        let k = ErrorKind::from_errno(m);
+        for x in &nameless { assert(k != *x, "a number maps to a kind with no errno") };
+        m += 1
+    };
+    println(&ErrorKind::ConnectionReset);
+    let mem = 0;
+    with MemFs(slots()) { if let Ok(d) = root() { mem = missing(&d) } };
+    let real = 0;
+    with Blocking { if let Ok(d) = cwd() { real = missing(&d) } };
+    assert_eq(mem, 1);
+    assert_eq(real, 1);
+    mem + real
+}
+
+//> 1 Operation not permitted
+//> 2 No such file or directory
+//> 4 Interrupted system call
+//> 5 Input/output error
+//> 9 Bad file descriptor
+//> 11 Resource temporarily unavailable
+//> 12 Cannot allocate memory
+//> 13 Permission denied
+//> 16 Device or resource busy
+//> 17 File exists
+//> 18 Invalid cross-device link
+//> 20 Not a directory
+//> 21 Is a directory
+//> 22 Invalid argument
+//> 24 Too many open files
+//> 27 File too large
+//> 28 No space left on device
+//> 29 Illegal seek
+//> 30 Read-only file system
+//> 32 Broken pipe
+//> 34 Numerical result out of range
+//> 36 File name too long
+//> 38 Function not implemented
+//> 39 Directory not empty
+//> 40 Too many levels of symbolic links
+//> 95 Operation not supported
+//> 98 Address already in use
+//> 99 Cannot assign requested address
+//> 101 Network is unreachable
+//> 103 Software caused connection abort
+//> 104 Connection reset by peer
+//> 107 Transport endpoint is not connected
+//> 110 Connection timed out
+//> 111 Connection refused
+//> 113 No route to host
+//> 122 Disk quota exceeded
+//> 125 Operation canceled
+//> Unknown error 4242
+//> No such file or directory
+//> unexpected end of file
+//> write zero
+//> invalid data
+//> other error
+//> Connection reset by peer
+//> outcome: value 2
+//> trace:

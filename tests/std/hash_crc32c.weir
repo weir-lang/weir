@@ -1,0 +1,49 @@
+// `std::hash::crc32c`'s eight slicing tables (decision 10511), as tests/std/hash_crc32.weir checks
+// `crc32`'s: every entry, reached through `crc32c` (eight bytes holding `n` at `p`, from a zero
+// register, read entry `[7 - p][n]` alone), against the bit-at-a-time definition.
+use std::hash::{CRC32C_POLY, crc32c};
+use std::test::{assert_eq};
+
+// The reflected CRC of `b` from the register `reg`, a bit at a time: the definition.
+fn bitwise(poly: u32, reg: u32, b: &[u8]) -> u32 {
+    let c = reg;
+    for i in 0..b.len() {
+        c ^= u32::from(b[i]);
+        for _k in 0..8 { c = if c & 1 == 1 { poly ^ (c >> 1) } else { c >> 1 } }
+    }
+    c
+}
+
+// The CRC with `poly`: std's.
+fn std_crc(_poly: u32, crc: u32, b: &[u8]) -> u32 {
+    crc32c(crc, b)
+}
+
+// Every table entry of `poly`'s CRC against the definition; the count of entries checked. The
+// entry std reads for `n` at `p` is the register after `n` and `7 - p` zero bytes, from zero:
+// the bit-at-a-time byte step of `n`, then `7 - p` byte steps of a zero, each a shift by eight
+// and the byte step of the low byte.
+fn tables(poly: u32) -> usize with Panic, Alloc {
+    let byte = [0u32; 256];
+    for n in 0..256 { byte[n] = bitwise(poly, n.wrap::<u32>(), b"\x00") };
+    let checked: usize = 0;
+    for p in 0..8 {
+        for n in 0..256usize {
+            let b = [0u8; 8];
+            b[p] = n.wrap::<u8>();
+            let want = byte[n];
+            for _k in 0..7 - p { want = (want >> 8) ^ byte[(want & 255).wrap::<usize>()] };
+            // From a zero register: `crc` is the register's complement.
+            assert_eq(std_crc(poly, 0xFFFFFFFF, &b), !want);
+            checked += 1;
+        }
+    }
+    checked
+}
+
+fn main() -> usize with Panic, Alloc {
+    tables(CRC32C_POLY)
+}
+
+//> outcome: value 2048
+//> trace:

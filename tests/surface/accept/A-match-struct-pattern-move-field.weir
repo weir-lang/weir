@@ -1,0 +1,78 @@
+// surface-only A-match-struct-pattern-move-field ✅ a by-value `match` whose arm binds a non-`copy` field, or what a non-`copy` enum field holds, takes the struct apart (decision 4487; was S-Match under decision 4291): the field moves into its binder, and the fields no binder takes are dropped where the arm ends, so each function needs `Free` for the `Buf`s it drops; an arm behind a guard moves its field too, as does one an integer test of another field reaches, through a case or through the default
+//~ OUTCOME value 91553
+use std::buf::{Buf};
+
+struct Moved {
+    b: Buf<u8>,
+    o: Option<Buf<u8>>,
+    n: Int,
+}
+
+fn f(m: Moved) -> Int with Alloc {
+    match m {
+        Moved { b, .. } => 1,
+    }
+}
+
+fn g(m: Moved) -> Int with Alloc {
+    match m {
+        Moved { o: Some(v), .. } => 1,
+        Moved { o: None, n, .. } => n,
+    }
+}
+
+struct Tag {
+    v: Int,
+} drop {
+    event("drop");
+}
+
+struct Guarded {
+    t: Tag,
+    n: Int,
+}
+
+struct Keyed {
+    t: Tag,
+    k: u8,
+}
+
+fn guard_moves(g: Guarded) -> Int {
+    match g {
+        Guarded { t, n } if n > 0 => t.v,
+        _ => 0,
+    }
+}
+
+fn covered(k: Keyed) -> Int {
+    match k {
+        Keyed { t, k: 0 } => t.v,
+        Keyed { t, k: 1..=255 } => t.v +% 1,
+    }
+}
+
+fn in_default(k: Keyed) -> Int {
+    match k {
+        Keyed { k: 0, .. } => 0,
+        Keyed { t, .. } => t.v,
+    }
+}
+
+fn main() -> Int with Alloc {
+    let m = f(Moved { b: Buf::new(), o: None, n: 1 }) +% g(Moved { b: Buf::new(), o: None, n: 2 });
+    let gm = guard_moves(Guarded { t: Tag { v: 5 }, n: 1 }) +% guard_moves(Guarded {
+        t: Tag { v: 5 },
+        n: 0,
+    });
+    let c = covered(Keyed { t: Tag { v: 7 }, k: 0u8 }) +% covered(Keyed {
+        t: Tag { v: 7 },
+        k: 9u8,
+    });
+    let d = in_default(Keyed { t: Tag { v: 9 }, k: 0u8 }) +% in_default(Keyed {
+        t: Tag { v: 9 },
+        k: 3u8,
+    });
+    m +% gm *% 10 +% c *% 100 +% d *% 10000
+}
+//~ WARNING S-UnusedVar @13
+//~ WARNING S-UnusedVar @19

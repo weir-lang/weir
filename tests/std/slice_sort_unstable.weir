@@ -1,0 +1,125 @@
+// `std::slice`'s unstable sorts and selection (decision 10542): `sort_unstable` agrees with the
+// stable `sort` on fixed-seed LCG inputs of every length from 0 to 64 (keys from a small range,
+// so runs of equal keys occur); on the adversarial shapes (sorted, reversed, all equal, two
+// values, organ pipe, sawtooth) of 64 elements in `main` and 256 in the tests it sorts with at
+// most `3 n log2 n` comparisons, counted by the comparator, which a quadratic sort exceeds
+// (`main` answers the most taken); `select_nth_unstable` leaves the element a sort would put at
+// `k` there with none greater before it and none less after it, for every `k` of every length
+// to 16; `sort_unstable_by_key` and the views of an array and a `Buf` reach the same code.
+use std::buf::{Buf};
+use std::test::{assert, assert_eq};
+
+struct Lcg: copy forget {
+    s: u64,
+}
+
+impl Lcg {
+    fn next(&mut self, m: u64) -> Int requires 0 < m {
+        self.s = self.s *% 6364136223846793005 +% 1442695040888963407;
+        ((self.s >> 33) % m).wrap::<Int>()
+    }
+}
+
+// Shape `k` of `n` elements: sorted, reversed, all equal, two values, organ pipe, sawtooth.
+fn shape(k: usize, n: usize) -> Buf<Int> with Alloc {
+    let v: Buf<Int> = Buf::with_capacity(n);
+    let g = Lcg { s: 11 };
+    for i in 0..n {
+        let x = i.wrap::<Int>();
+        let m = n.wrap::<Int>();
+        v.push(match k {
+            0 => x,
+            1 => m -% x,
+            2 => 7,
+            3 => g.next(2),
+            4 => if x < m / 2 { x } else { m -% x },
+            _ => x % 32,
+        })
+    };
+    v
+}
+
+// Sorts shapes `from..to` of `n` elements, counting comparisons, each count at most `bound`;
+// answers the largest.
+fn shapes(from: usize, to: usize, n: usize, bound: usize) -> usize with Alloc, Panic {
+    let most = 0usize;
+    for k in from..to {
+        let v = shape(k, n);
+        let c = 0usize;
+        v.sort_unstable_by(|a: &Int, b: &Int| {
+            c += 1;
+            *a < *b
+        });
+        assert(v.is_sorted(), "sorted");
+        assert(c <= bound, "O(n log n) comparisons");
+        if c > most { most = c };
+    };
+    most
+}
+
+// `sort_unstable` agrees with `sort` on LCG buffers of every length in `from..to`.
+fn agree(seed: u64, from: usize, to: usize) with Alloc, Panic {
+    let g = Lcg { s: seed };
+    for n in from..to {
+        let a: Buf<Int> = Buf::new();
+        for _i in 0..n { a.push(g.next(12)) };
+        let b = a.clone();
+        a.sort();
+        b.sort_unstable();
+        assert_eq(a, b);
+    }
+}
+
+#[test]
+fn agree_lengths_33_to_48() with Alloc, Panic {
+    agree(6, 33, 49);
+}
+
+#[test]
+fn agree_lengths_49_to_64() with Alloc, Panic {
+    agree(7, 49, 65);
+}
+
+fn main() -> usize with Alloc, Panic {
+    agree(5, 0, 33);
+    let keys = [5, -3, 9, -1, 0, 2];
+    keys.sort_unstable_by_key(|x: &Int| -> Int { if *x < 0 { 0 -% *x } else { *x } });
+    assert_eq(keys[0], 0);
+    assert_eq(keys[5], 9);
+    let w = &mut keys[..];
+    w.sort_unstable();
+    assert(w.is_sorted(), "a view sorts");
+    // 3 n log2 n for n = 64: 1152.
+    shapes(0, 6, 64, 1152)
+}
+
+// 3 n log2 n for n = 256: 6144; a quadratic sort takes ~32000.
+#[test]
+fn shapes_256_sorted_reversed_equal() with Alloc, Panic {
+    shapes(0, 3, 256, 6144);
+}
+
+#[test]
+fn shapes_256_two_organ_saw() with Alloc, Panic {
+    shapes(3, 6, 256, 6144);
+}
+
+#[test]
+fn select_nth_every_k() with Alloc, Panic {
+    let g = Lcg { s: 9 };
+    for n in 1..17usize {
+        for k in 0..n {
+            let v: Buf<Int> = Buf::new();
+            for _i in 0..n { v.push(g.next(8)) };
+            let s = v.clone();
+            s.sort();
+            let x = *v.select_nth_unstable(k);
+            assert_eq(x, s[k]);
+            for i in 0..k { assert(v[i] <= x, "none greater before") };
+            for i in k + 1..n { assert(v[i] >= x, "none less after") };
+        }
+    };
+}
+
+//> outcome: value 611
+//> trace:

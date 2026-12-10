@@ -1,0 +1,322 @@
+// The plain data every module of `raft/` shares: identifiers, log entries, the messages nodes
+// exchange, what a client asks and is answered, and the record a step of the core leaves for the
+// shell (`Outbox`). Nothing here performs an effect but allocation.
+use std::buf::{Buf};
+use std::cmp::{Eq, Ord, DeriveEq, DeriveOrd};
+
+// The largest cluster the core sizes its per-peer arrays for.
+pub const MAX_NODES: usize = 5;
+
+/// A Raft term: elections number them, a node never goes back to an older one.
+pub struct Term: copy {
+    pub v: u64,
+}
+
+impl Eq for Term = DeriveEq;
+impl Ord for Term = DeriveOrd;
+
+impl Term {
+    pub fn zero() -> Term {
+        Term { v: 0 }
+    }
+
+    pub fn next(self) -> Term {
+        Term { v: self.v +% 1 }
+    }
+}
+
+/// A log position, from 1; 0 is the empty prefix before the first entry.
+pub struct Index: copy {
+    pub v: u64,
+}
+
+impl Eq for Index = DeriveEq;
+impl Ord for Index = DeriveOrd;
+
+impl Index {
+    pub fn zero() -> Index {
+        Index { v: 0 }
+    }
+
+    pub fn next(self) -> Index {
+        Index { v: self.v +% 1 }
+    }
+
+    // The position before, 0 staying 0.
+    pub fn prev(self) -> Index {
+        Index { v: self.v -| 1 }
+    }
+}
+
+/// A cluster member, `0..size`.
+pub struct NodeId: copy {
+    pub v: u8,
+}
+
+impl Eq for NodeId = DeriveEq;
+
+impl NodeId {
+    pub fn slot(self) -> usize {
+        usize::from(self.v)
+    }
+}
+
+/// Who sent a write and its place in that client's order: the state machine applies each
+/// `(client, seq)` once (exactly-once, Ongaro §6.3). `client` 0 is a write with no session.
+pub struct Session: copy {
+    pub client: u64,
+    pub seq: u64,
+}
+
+/// A replicated write.
+pub enum Command {
+    /// A new leader's first entry: committing it commits every earlier one (§5.4.2).
+    Noop,
+    Set(Buf<u8>, Buf<u8>),
+    Del(Buf<Buf<u8>>),
+    Incr(Buf<u8>),
+}
+
+/// A log entry.
+pub struct Entry {
+    pub term: Term,
+    pub session: Session,
+    pub cmd: Command,
+}
+
+/// A read, answered from the state machine once the node knows it is still the leader.
+pub enum Query {
+    Get(Buf<u8>),
+    MGet(Buf<Buf<u8>>),
+    Exists(Buf<Buf<u8>>),
+}
+
+/// What a client asks the core.
+pub enum ClientOp {
+    Write(Session, Command),
+    Read(Query),
+}
+
+/// Why a request failed.
+pub enum Fault: copy {
+    /// `INCR` of a value that is no decimal integer.
+    NotInteger,
+    /// `INCR` past `i64`.
+    Overflow,
+    /// This node is not the leader; the leader it knows of, if any.
+    NotLeader(Option<NodeId>),
+    /// Leadership was lost before the request was known to commit: it may or may not apply.
+    Lost,
+}
+
+/// An answer to a client.
+pub enum Reply {
+    Done,
+    Pong,
+    Integer(Int),
+    Bulk(Option<Buf<u8>>),
+    Bulks(Buf<Option<Buf<u8>>>),
+    Failed(Fault),
+}
+
+/// A node's durable vote state: persisted before any message that depends on it is sent.
+pub struct HardState: copy {
+    pub term: Term,
+    pub vote: Option<NodeId>,
+}
+
+/// The state machine as of `last_index`, serialized (`kv::Kv::encode`).
+pub struct Snapshot {
+    pub last_index: Index,
+    pub last_term: Term,
+    pub data: Buf<u8>,
+}
+
+pub struct VoteReq: copy {
+    pub last_index: Index,
+    pub last_term: Term,
+}
+
+pub struct VoteResp: copy {
+    pub granted: Bool,
+}
+
+/// `probe` numbers the leader's heartbeat rounds; a reply echoes it, which confirms ReadIndex.
+pub struct AppendReq {
+    pub prev_index: Index,
+    pub prev_term: Term,
+    pub entries: Buf<Entry>,
+    pub commit: Index,
+    pub probe: u64,
+}
+
+/// On success `last` is the follower's match index; on a refusal, the index the leader should
+/// try next (the follower's last index + 1 when its log is short, else `prev_index`).
+pub struct AppendResp: copy {
+    pub ok: Bool,
+    pub last: Index,
+    pub probe: u64,
+}
+
+pub struct SnapReq {
+    pub snap: Snapshot,
+    pub probe: u64,
+}
+
+pub struct SnapResp: copy {
+    pub last_index: Index,
+    pub probe: u64,
+}
+
+/// A Raft RPC or its reply.
+pub enum Body {
+    RequestVote(VoteReq),
+    Voted(VoteResp),
+    AppendEntries(AppendReq),
+    Appended(AppendResp),
+    InstallSnapshot(SnapReq),
+    Installed(SnapResp),
+}
+
+/// A message between nodes, stamped with the sender's term.
+pub struct Msg {
+    pub from: NodeId,
+    pub to: NodeId,
+    pub term: Term,
+    pub body: Body,
+}
+
+/// What reaches the core: time passing, a message, or a client request with the shell's tag.
+pub enum Input {
+    Tick,
+    Recv(Msg),
+    Client(u64, ClientOp),
+}
+
+/// The answer to the client request tagged `tag`.
+pub struct Answer {
+    pub tag: u64,
+    pub reply: Reply,
+}
+
+/// An entry the state machine applied, for the invariant checker: `digest` is `digest(entry)`.
+pub struct Applied: copy {
+    pub index: Index,
+    pub term: Term,
+    pub digest: u64,
+}
+
+/// What one step leaves for the shell, in the order the shell must carry it out: `hard`, the
+/// log suffix from `log_from` and `snapshot` made durable (one sync), then `msgs` and `replies`
+/// sent. Nothing in `msgs` or `replies` may leave before the storage above it is durable.
+pub struct Outbox {
+    pub hard: Option<HardState>,
+    /// The entries from this index to the last are new: persist them, superseding any at or
+    /// past it.
+    pub log_from: Option<Index>,
+    pub snapshot: Option<Snapshot>,
+    pub msgs: Buf<Msg>,
+    pub replies: Buf<Answer>,
+    pub applied: Buf<Applied>,
+}
+
+impl Outbox {
+    pub fn new() -> Outbox with Alloc {
+        Outbox {
+            hard: None,
+            log_from: None,
+            snapshot: None,
+            msgs: Buf::new(),
+            replies: Buf::new(),
+            applied: Buf::new(),
+        }
+    }
+
+    // Empties it for the next step, keeping the buffers.
+    pub fn clear(&mut self) with Alloc {
+        self.hard = None;
+        self.log_from = None;
+        let _old = replace(&mut self.snapshot, None);
+        self.msgs.clear();
+        self.replies.clear();
+        self.applied.clear();
+    }
+
+    pub fn is_empty(&self) -> Bool {
+        self.hard.is_none()
+            && self.log_from.is_none()
+            && self.snapshot.is_none()
+            && self.msgs.len == 0
+            && self.replies.len == 0
+    }
+}
+
+/// What a node recovered from its disk at boot: its vote state, its snapshot, and the entries
+/// after the snapshot (from index `snapshot.last_index + 1`, or 1).
+pub struct Boot {
+    pub hard: HardState,
+    pub snapshot: Option<Snapshot>,
+    pub entries: Buf<Entry>,
+}
+
+/// FNV-1a over bytes, continuing from `h`.
+pub fn fnv(h: u64, b: &[u8]) -> u64 {
+    let x = h;
+    for i in 0..b.len() {
+        x = wrapping { (x ^ u64::from(b[i])) * 1099511628211 };
+    }
+    x
+}
+
+const FNV0: u64 = 14695981039346656037;
+
+fn fnv_u64(h: u64, v: u64) -> u64 {
+    let b = [0u8; 8];
+    store_le(&mut b, 0usize, v);
+    fnv(h, &b)
+}
+
+/// A digest of an entry's term, session and command, which the invariant checker compares
+/// across nodes.
+pub fn digest(e: &Entry) -> u64 {
+    let h = fnv_u64(fnv_u64(fnv_u64(FNV0, e.term.v), e.session.client), e.session.seq);
+    match &e.cmd {
+        Noop => fnv_u64(h, 0),
+        Set(k, v) => fnv(
+            fnv(fnv_u64(fnv_u64(h, 1), k.len.wrap::<u64>()), k.as_bytes()),
+            v.as_bytes(),
+        ),
+        Del(ks) => {
+            let d = fnv_u64(h, 2);
+            for k in ks {
+                d = fnv(fnv_u64(d, k.len.wrap::<u64>()), k.as_bytes());
+            }
+            d
+        },
+        Incr(k) => fnv(fnv_u64(h, 3), k.as_bytes()),
+    }
+}
+
+/// A copy of `b`.
+pub fn copy_bytes(b: &[u8]) -> Buf<u8> with Alloc {
+    let c: Buf<u8> = Buf::with_capacity(b.len());
+    c.extend_from_bytes(b);
+    c
+}
+
+/// A deep copy of `e` (`Buf` has no `Clone`).
+pub fn clone_entry(e: &Entry) -> Entry with Alloc {
+    let cmd = match &e.cmd {
+        Noop => Noop,
+        Set(k, v) => Set(copy_bytes(k.as_bytes()), copy_bytes(v.as_bytes())),
+        Del(ks) => {
+            let c: Buf<Buf<u8>> = Buf::with_capacity(ks.len);
+            for k in ks {
+                c.push(copy_bytes(k.as_bytes()));
+            }
+            Del(c)
+        },
+        Incr(k) => Incr(copy_bytes(k.as_bytes())),
+    };
+    Entry { term: e.term, session: e.session, cmd: cmd }
+}

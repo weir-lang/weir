@@ -1,0 +1,39 @@
+// `OnceCell::get_or_init` whose initializer aborts, on `std::task::Pool`'s two workers, explored.
+// Task `a`'s initializer raises `Fail`, whose handler ends `a`'s `with` with -1 (as a panic
+// caught by `catch_panic` would); task `b`'s initializer answers 7. Whichever comes first, the
+// cell ends set to 7 and `b` answers 7: when `a`'s initializer runs first, its abort leaves the
+// cell empty and wakes `b` if it waits, and `b` runs its own; when `b`'s runs first, `a` answers 7
+// without running its own. No task is left waiting.
+use std::cell::{OnceCell};
+use std::task::{Pool};
+
+effect Fail {
+    raise fn fail() -> !;
+}
+
+handler Bail: shared for Fail -> Int {
+    fn fail() {
+        -1
+    }
+}
+
+fn main() -> Int with Alloc, Lock, Reactor, Sys, Threads {
+    let c: OnceCell<Int> = OnceCell::new();
+    let a_ok = atomic(0);
+    let b_got = atomic(0);
+    with Pool(slots(), 2, atomic(false)) {
+        spawn(|| {
+            let v = with Bail { *c.get_or_init(|| fail()) };
+            a_ok.store(if v == 7 || v == -1 { 1 } else { 100 }, SeqCst)
+        });
+        spawn(|| b_got.store(*c.get_or_init(|| 7), SeqCst))
+    };
+    let got = match c.get() {
+        Some(v) => *v,
+        None => 0,
+    };
+    a_ok.load(SeqCst) *% 100 +% b_got.load(SeqCst) *% 10 +% got
+}
+
+//> outcome: value 177
+//> trace:

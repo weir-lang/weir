@@ -1,0 +1,249 @@
+//! Logging as an effect. Code that logs has [`Log`] in its row and calls [`info`], [`warn`] or
+//! [`log`] with a `Display` value, `info(&f"listening on {addr}")`; the caller chooses the
+//! handler: [`ToStderr`] writes a line a record to standard error, [`Capture`] appends the lines
+//! to a buffer a test reads, [`Discard`] drops everything, and [`Filter`] passes on, to the `Log`
+//! around it, the records of some levels and targets. A handler of your own (one that stamps the
+//! time through `Clock`, writes JSON lines or a file) implements the two operations.
+//!
+//! Why an effect and not a global logger: one logger set once per process lets a library log
+//! behind its program's back, and a test can neither capture its records nor keep them apart
+//! from another test's. Here a library's `Log` is in its signature, each test installs its own
+//! handler, and a program that wants none installs `Discard`, so a disabled record costs the
+//! one `enabled` call.
+//!
+//! A record is a [`Level`], a target naming the subsystem (`""` from the five shortcuts, any
+//! `Str` through [`log`]) and the message's bytes. The message is formatted only when the handler
+//! says its level and target are `enabled`, into a 1 KiB buffer on the stack, so logging needs no
+//! `Alloc`; a longer message is cut at a character boundary and ends with `…`. A record carries
+//! no key-value fields: an interpolated `&f"…"` already writes typed values into the message
+//! without allocating, and fields as a slice of `(Str, &[u8])` pairs would make every caller
+//! format each value to bytes before the handler could decline it.
+use buf::{Buf};
+use cmp::{DeriveEq, DeriveOrd, Eq, Ord};
+use debug::{DeriveDebug};
+use string::{Display, Fmt, fit, put_str, render};
+
+/// How severe a record is, most severe first: `Error < Warn < Info < Debug < Trace`, so a handler
+/// keeps a record when its level is at most the handler's `max` (Rust's `log::Level`).
+pub enum Level: copy {
+    /// Something failed.
+    Error,
+    /// Something is wrong but the work goes on.
+    Warn,
+    /// What the program is doing, at the grain a user reads.
+    Info,
+    /// What a developer reads to follow the program.
+    Debug,
+    /// Every step.
+    Trace,
+}
+
+impl Eq for Level = DeriveEq;
+
+impl Ord for Level = DeriveOrd;
+
+impl debug::Debug for Level = DeriveDebug;
+
+impl Level {
+    /// Its name in capitals, as a line shows it: `"ERROR"`, `"WARN"`, `"INFO"`, `"DEBUG"`,
+    /// `"TRACE"`.
+    pub fn as_str(self) -> Str {
+        match self {
+            Error => "ERROR",
+            Warn => "WARN",
+            Info => "INFO",
+            Debug => "DEBUG",
+            Trace => "TRACE",
+        }
+    }
+
+    /// The level `b` names in either case (`b"info"`, `b"WARN"`), `None` for any other bytes:
+    /// Rust's `Level::from_str`, for a `--log` flag or a variable. O(1).
+    pub fn parse(b: &[u8]) -> Option<Level> {
+        for l in &LEVELS { if same_ascii(b, l.as_str().as_bytes()) { return Some(*l) } };
+        None
+    }
+}
+
+// Every level, most severe first.
+const LEVELS: [Level; 5] = [Error, Warn, Info, Debug, Trace];
+
+// Whether `b` is `upper`, which is uppercase ASCII, in either case.
+fn same_ascii(b: &[u8], upper: &[u8]) -> Bool {
+    if b.len() != upper.len() { return false };
+    for i in 0..b.len() {
+        let x = b[i];
+        let u = if b'a' <= x && x <= b'z' { x -% 32 } else { x };
+        if u != upper[i] { return false }
+    };
+    true
+}
+
+impl Display for Level {
+    fn fmt(&self) with Fmt {
+        put_str(self.as_str())
+    }
+}
+
+/// Where records go. A function that logs names `Log` in its row; the handler around its call
+/// decides what is kept and where it is written.
+pub effect Log {
+    /// Whether a record at `level` for `target` would be kept: the shortcuts ask it first and
+    /// format nothing when it answers `false`.
+    fn enabled(level: Level, target: Str) -> Bool;
+    /// Keeps the record of `message` at `level` for `target`, or drops it; `message` is the
+    /// formatted text, at most 1 KiB from the shortcuts.
+    fn record(level: Level, target: Str, message: &[u8]);
+}
+
+// The message buffer's size, and where a longer message's mark `…` starts at the latest.
+const ROOM: usize = 1024;
+
+/// Logs `x` at `level` for `target`: when `Log.enabled(level, target)`, formats `x` into a 1 KiB
+/// buffer on the stack and performs `Log.record`. A text longer than 1 KiB is formatted a
+/// second time to take its first bytes, cut at a character boundary, and ends with `…`.
+pub fn log<T: Display>(level: Level, target: Str, x: &T) with Log {
+    if !Log.enabled(level, target) { return };
+    let w = [0u8; 1024];
+    let n = fit(x, &mut w);
+    if n <= w.len() {
+        Log.record(level, target, &w[..n]);
+        return
+    };
+    render(x, &mut w, 0);
+    // The mark replaces the end, from the start of the character it would cut.
+    let k = ROOM -% 3;
+    while 0 < k && k < w.len() && w[k] & 192 == 128 { k -%= 1 };
+    let m = copy_at(&mut w, k, "…".as_bytes());
+    if m <= w.len() { Log.record(level, target, &w[..m]) }
+}
+
+/// Logs `x` at `Error` with the target `""`, as [`log`].
+pub fn error<T: Display>(x: &T) with Log {
+    log(Error, "", x)
+}
+
+/// Logs `x` at `Warn` with the target `""`, as [`log`].
+pub fn warn<T: Display>(x: &T) with Log {
+    log(Warn, "", x)
+}
+
+/// Logs `x` at `Info` with the target `""`, as [`log`].
+pub fn info<T: Display>(x: &T) with Log {
+    log(Info, "", x)
+}
+
+/// Logs `x` at `Debug` with the target `""`, as [`log`].
+pub fn debug<T: Display>(x: &T) with Log {
+    log(Debug, "", x)
+}
+
+/// Logs `x` at `Trace` with the target `""`, as [`log`].
+pub fn trace<T: Display>(x: &T) with Log {
+    log(Trace, "", x)
+}
+
+// The line a record is written as: `LEVEL target: message`, or `LEVEL message` for the target
+// `""`, then a newline; its pieces in order.
+fn line_len(level: Level, target: Str, message: &[u8]) -> usize {
+    let head = level.as_str().len() +% 1;
+    let t = if target.len() == 0 { 0 } else { target.len() +% 2 };
+    head +% t +% message.len() +% 1
+}
+
+/// Writes each record at `max` or more severe to standard error as one line, `INFO net:
+/// listening` (`INFO listening` for the target `""`), in one write when the line is at most
+/// 1280 bytes.
+pub handler ToStderr(max: Level) for Log with Stderr {
+    fn enabled(level, _target) {
+        level <= self.max
+    }
+    fn record(level, target, message) {
+        if self.max < level { return };
+        let w = [0u8; 1280];
+        if line_len(level, target, message) <= w.len() {
+            let n = put_line(&mut w, level, target, message);
+            if n <= w.len() { Stderr.write_bytes(&w[..n]) }
+        } else {
+            Stderr.write(level.as_str());
+            Stderr.write(" ");
+            if target.len() != 0 {
+                Stderr.write(target);
+                Stderr.write(": ")
+            };
+            Stderr.write_bytes(message);
+            Stderr.write("\n")
+        }
+    }
+}
+
+// Copies the line of a record into `w`, which holds it, and answers its length.
+fn put_line(w: &mut [u8], level: Level, target: Str, message: &[u8]) -> usize {
+    let n = 0usize;
+    n = copy_at(w, n, level.as_str().as_bytes());
+    n = copy_at(w, n, b" ");
+    if target.len() != 0 {
+        n = copy_at(w, n, target.as_bytes());
+        n = copy_at(w, n, b": ")
+    };
+    n = copy_at(w, n, message);
+    copy_at(w, n, b"\n")
+}
+
+// Copies `b` to `w` at `at` when it fits and answers where it ends; else answers `at`.
+fn copy_at(w: &mut [u8], at: usize, b: &[u8]) -> usize {
+    if at <= w.len() {
+        let room = &mut w[at..];
+        if b.len() <= room.len() {
+            let d = &mut room[..b.len()];
+            if d.len() == b.len() { d.copy_from_slice(b) };
+            return at +% b.len()
+        }
+    };
+    at
+}
+
+/// Appends each record at `max` or more severe to `out` as the line [`ToStderr`] would write, in
+/// `out`'s region: a test's capture, read back with `out.as_bytes()`.
+pub handler Capture<r>(out: &mut Buf<u8> in r, max: Level) for Log with Alloc in r {
+    fn enabled(level, _target) {
+        level <= self.max
+    }
+    fn record(level, target, message) {
+        if self.max < level { return };
+        self.out.extend_from_bytes(level.as_str().as_bytes());
+        self.out.push(b' ');
+        if target.len() != 0 {
+            self.out.extend_from_bytes(target.as_bytes());
+            self.out.extend_from_bytes(b": ")
+        };
+        self.out.extend_from_bytes(message);
+        self.out.push(b'\n')
+    }
+}
+
+/// Drops every record and says no level is enabled, so a record costs the `enabled` call and
+/// formats nothing: what a program installs for a library whose logs it does not want.
+pub handler Discard for Log {
+    fn enabled(_level, _target) {
+        false
+    }
+    fn record(_level, _target, _message) {}
+}
+
+/// Passes on to the `Log` around it the records at `max` or more severe whose target starts
+/// with `prefix` (`""` passes every target, `"net"` passes `"net"` and `"net::tcp"`), and drops
+/// the others: a stricter filter for one part of a program, inside the handler that writes.
+pub handler Filter(max: Level, prefix: Str) for Log with Log {
+    fn enabled(level, target) {
+        passes(self.max, self.prefix, level, target) && Log.enabled(level, target)
+    }
+    fn record(level, target, message) {
+        if passes(self.max, self.prefix, level, target) { Log.record(level, target, message) }
+    }
+}
+
+// Whether `Filter(max, prefix)` passes a record at `level` for `target`.
+fn passes(max: Level, prefix: Str, level: Level, target: Str) -> Bool {
+    level <= max && target.starts_with(prefix)
+}

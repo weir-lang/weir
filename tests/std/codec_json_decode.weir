@@ -1,0 +1,140 @@
+// `std::codec`'s JSON reader (research/json-decode.md): what `to_json` writes `from_json` reads
+// back to the same text; a struct's keys in any order, unknown keys skipped and checked, the
+// first of duplicate keys read, a missing `Option` field `None`; enums, tuples, sequences,
+// maps, `ByteBuf`, escapes and surrogate pairs; and each failure says where, with its line and
+// column: a missing field, a wrong type, an integer out of range, a trailing comma, nesting
+// past the limit, text after the value.
+use std::buf::{Buf};
+use std::codec::{Encode, Decode, DeriveEncode, DeriveDecode, ByteBuf, DecodeError, to_json, from_json, from_json_limit};
+use std::map::{HashMap};
+use std::string::{String, println};
+
+enum Shape {
+    Dot,
+    Circle(f64),
+    Line(Int, Int),
+}
+
+impl Encode for Shape = DeriveEncode;
+
+impl Decode for Shape = DeriveDecode;
+
+struct Point {
+    x: i16,
+    y: i16,
+    tag: Option<u8>,
+    shape: Shape,
+}
+
+impl Encode for Point = DeriveEncode;
+
+impl Decode for Point = DeriveDecode;
+
+struct User {
+    id: u64,
+    name: String,
+    tags: Buf<u32>,
+    pos: (i8, Bool),
+}
+
+impl Encode for User = DeriveEncode;
+
+impl Decode for User = DeriveDecode;
+
+fn say(e: &DecodeError) with Alloc, Stdout {
+    let s = String::new();
+    s.push_fmt(e);
+    s.println()
+}
+
+// Decodes `b` as a `T` and prints it back as JSON, or prints the error.
+fn back<T: Encode + Decode + drops {Alloc}>(b: &[u8]) with Alloc, Stdout {
+    match from_json::<T>(b) {
+        Ok(x) => println(&to_json(&x)),
+        Err(e) => say(&e),
+    }
+}
+
+fn main() -> Int with Alloc, Stdout {
+    let tags: Buf<u32> = Buf::new();
+    tags.push(1);
+    tags.push(4000000000);
+    let u = User {
+        id: 18446744073709551615,
+        name: String::from_str("a \"q\" \\ \u{1}\té"),
+        tags: tags,
+        pos: (-3, true),
+    };
+    let text = to_json(&u);
+    println(&text);
+    match from_json::<User>(text.as_bytes()) {
+        Ok(v) => if to_json(&v).as_bytes() == text.as_bytes() { event("user round-trips") },
+        Err(e) => say(&e),
+    };
+    // Any order, whitespace, an unknown key holding nested values, a duplicate, `tag` missing.
+    back::<Point>(
+        b" { \"shape\" : {\"Line\":[1,-2]}, \"junk\": {\"a\":[1,{\"b\":null}],\"c\":\"\\u00e9\"},\n \"y\": 7, \"x\": -1, \"x\": 99 } ",
+    );
+    back::<Point>(b"{\"x\":1,\"y\":2,\"tag\":null,\"shape\":\"Dot\"}");
+    back::<Point>(b"{\"x\":1,\"y\":2,\"tag\":5,\"shape\":{\"Circle\":2.5}}");
+    // `tag` absent after keys read in order: the miss scans from the reader's place on, an
+    // unknown key and a later duplicate of a key already read included.
+    back::<Point>(b"{\"x\":1,\"y\":2,\"junk\":[3],\"shape\":{\"Circle\":1.5},\"x\":9}");
+    back::<Point>(b"{\"x\":1,\"y\":2,\"shape\":\"Dot\",\"tag\":4}");
+    back::<User>(
+        b"{\"name\":\"\\ud83d\\ude00 \\\"\\/\\b\\f\\n\\r\\t\",\"pos\":[0,false],\"tags\":[],\"id\":0}",
+    );
+    back::<(Int, Option<Bool>, char)>(b"[-9223372036854775808, null, \"\\u00e9\"]");
+    let m: HashMap<u32, i16> = HashMap::new();
+    m.insert(7, -5);
+    m.insert(9, 0);
+    let mt = to_json(&m);
+    println(&mt);
+    back::<HashMap<u32, i16>>(mt.as_bytes());
+    let raw: Buf<u8> = Buf::new();
+    raw.extend_from_bytes(b"\x00\xff");
+    back::<ByteBuf>(to_json(&ByteBuf { bytes: raw }).as_bytes());
+    // Failures.
+    back::<Point>(b"{\"x\":1,\n\"tag\":2,\"shape\":\"Dot\"}");
+    back::<Point>(b"{\"x\":1,\"y\":true,\"shape\":\"Dot\"}");
+    back::<Point>(b"{\"x\":1,\"y\":40000,\"shape\":\"Dot\"}");
+    back::<Point>(b"{\"x\":1,\"y\":2,\"shape\":\"Dot\",}");
+    back::<Point>(b"{\"x\":1,\"y\":2,\"shape\":\"Square\"}");
+    back::<Point>(b"{\"x\":1,\"y\":2,\"shape\":\"Dot\"} x");
+    back::<Point>(b"{\"x\":01,\"y\":2,\"shape\":\"Dot\"}");
+    back::<User>(b"{\"id\":1,\"name\":\"\\ud800\",\"tags\":[],\"pos\":[0,true]}");
+    back::<User>(b"{\"id\":1,\"name\":\"tab\there\",\"tags\":[],\"pos\":[0,true]}");
+    back::<User>(b"{\"id\":1,\"name\":\"\xff\",\"tags\":[],\"pos\":[0,true]}");
+    back::<(((u8, u8), u8), u8)>(b"[[[1,2],3],4]");
+    match from_json_limit::<(((u8, u8), u8), u8)>(b"[[[1,2],3],4]", 2) {
+        Ok(_) => event("depth 3 read under a limit of 2"),
+        Err(e) => say(&e),
+    };
+    0
+}
+
+//> {"id":18446744073709551615,"name":"a \"q\" \\ \u0001\té","tags":[1,4000000000],"pos":[-3,true]}
+//> {"x":-1,"y":7,"tag":null,"shape":{"Line":[1,-2]}}
+//> {"x":1,"y":2,"tag":null,"shape":"Dot"}
+//> {"x":1,"y":2,"tag":5,"shape":{"Circle":2.5}}
+//> {"x":1,"y":2,"tag":null,"shape":{"Circle":1.5}}
+//> {"x":1,"y":2,"tag":4,"shape":"Dot"}
+//> {"id":0,"name":"😀 \"/\b\f\n\r\t","tags":[],"pos":[0,false]}
+//> [-9223372036854775808,null,"é"]
+//> {"7":-5,"9":0}
+//> {"7":-5,"9":0}
+//> [0,255]
+//> missing field `y` at line 1 column 7
+//> expected an integer in field `y` at line 1 column 12
+//> expected an integer in range in field `y` at line 1 column 12
+//> expected a key in field `tag` at line 1 column 28
+//> expected Shape in field `shape` at line 1 column 30
+//> expected the end of input at line 1 column 29
+//> expected an integer in field `x` at line 1 column 6
+//> expected a low surrogate after a high one in field `name` at line 1 column 17
+//> expected no control character in field `name` at line 1 column 20
+//> expected UTF-8 in field `name` at line 1 column 19
+//> [[[1,2],3],4]
+//> expected less nesting at line 1 column 3
+//> outcome: value 0
+//> trace: user round-trips

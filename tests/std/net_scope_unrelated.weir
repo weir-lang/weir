@@ -1,0 +1,34 @@
+// The review's trace `U` under `std::net::Evented`'s two workers, `U` sleeping once after it is
+// woken: `U` parks on `w2`, which the body wakes after its scope's `with`; the scope's task `T`
+// parks on `w1`, which no task wakes. The executor cancels `T` only, the workers run again, the
+// body wakes `w2`, and `U` sleeps and adds. Every interleaving ends in the one value
+// (`scope_programs_explore_one_outcome`).
+use std::net::{Evented};
+use std::task::{Scope};
+
+fn main() -> Int with Alloc, Reactor, Sys, Threads {
+    let out = atomic(0);
+    with Evented(slots(), 2usize, atomic(false)) {
+        let w2 = waker();
+        spawn(|| {
+            park(w2);
+            sleep(10);
+            let _ = out.fetch_add(10, SeqCst);
+            event("U ran")
+        });
+        with Scope(open()) {
+            let w1 = waker();
+            fork(|| {
+                park(w1);
+                let _ = out.fetch_add(100, SeqCst);
+            })
+        };
+        let _ = out.fetch_add(1, SeqCst);
+        event("joined");
+        wake(w2)
+    };
+    out.load(SeqCst)
+}
+
+//> outcome: value 11
+//> trace: joined, U ran

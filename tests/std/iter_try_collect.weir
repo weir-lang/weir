@@ -1,0 +1,50 @@
+// `try_collect` over an iterator of `Result`s (Rust's `Iterator::try_collect`): the `Ok` items in
+// a new `Buf`, or the first `Err`, after which no item is pulled and the items collected so far
+// are destroyed, each once (`Word` traces `dN` when destroyed, N its length); over no items, an
+// empty buffer. A method of no type nor trait on an `Iterator`, it calls `std::iter`'s function
+// over `&mut I`, as `unzip` does.
+use std::buf::{Buf};
+use std::iter::{Iterator};
+use std::string::{String};
+
+struct Word {
+    s: String,
+} drop {
+    let n = self.s.byte_len();
+    if n == 1 { event("d1") } else if n == 2 { event("d2") } else { event("d3") }
+}
+
+fn word(w: &[u8]) -> Result<Word, usize> with Alloc {
+    event("pull");
+    if w == b"x" { return Err(w.len()) };
+    match String::from_utf8_bytes(w) {
+        Ok(s) => Ok(Word { s: s }),
+        Err(_) => Err(0),
+    }
+}
+
+fn main() -> usize with Alloc {
+    event("ok");
+    let ok: Result<Buf<Word>, usize> = b"a bb ccc".split(b' ').map(|w| word(w)).try_collect();
+    let n = match ok {
+        Ok(ws) => ws.len(),
+        Err(_) => 9,
+    };
+    event("err");
+    let bad: Result<Buf<Word>, usize> = b"a bb x ccc".split(b' ').map(|w| word(w)).try_collect();
+    let e = match bad {
+        Ok(_) => 9,
+        Err(k) => k,
+    };
+    event("empty");
+    let none: Buf<u32> = Buf::new();
+    let empty: Result<Buf<u32>, usize> = none.iter().map(|x| Ok(*x)).try_collect();
+    let z = match empty {
+        Ok(v) => v.len(),
+        Err(_) => 9,
+    };
+    n *% 100 +% e *% 10 +% z
+}
+
+//> outcome: value 310
+//> trace: ok, pull, pull, pull, d1, d2, d3, err, pull, pull, pull, d1, d2, empty

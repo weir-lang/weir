@@ -1,0 +1,95 @@
+// `std::codec`'s JSON reader checks a value it skips as strictly as one it reads (RFC 8259,
+// research/json-decode.md §5): JSONTestSuite's `n_` shapes inside the value of a key the type
+// does not name, skipped at the struct's end (`{"a":1,"x":V}`), by the walk a field read out of
+// order makes (`{"x":V,"a":1}`), and nested (`{"a":1,"x":{"y":[V]}}`). Each line is one
+// document's error; a valid `V` in the same places decodes.
+use std::buf::{Buf};
+use std::codec::{Decode, DeriveDecode, DecodeError, from_json};
+use std::string::{String};
+
+struct K {
+    a: u8,
+    o: Option<u8>,
+}
+
+impl Decode for K = DeriveDecode;
+
+fn say(e: &DecodeError) with Alloc, Stdout {
+    let s = String::new();
+    s.push_fmt(e);
+    s.println()
+}
+
+// `pre`, `v` and `post` decoded as a `K`: 0 when the verdict is `ok`'s, else 1.
+fn doc(pre: &[u8], v: &[u8], post: &[u8], ok: Bool) -> Int with Alloc, Stdout {
+    let t: Buf<u8> = Buf::new();
+    t.extend_from_bytes(pre);
+    t.extend_from_bytes(v);
+    t.extend_from_bytes(post);
+    match from_json::<K>(t.as_bytes()) {
+        Ok(k) => if ok && k.a == 1 { 0 } else { 1 },
+        Err(e) => {
+            say(&e);
+            if ok { 1 } else { 0 }
+        },
+    }
+}
+
+// `v` as an unknown key's value in each of the three places.
+fn places(v: &[u8], ok: Bool) -> Int with Alloc, Stdout {
+    doc(b"{\"a\":1,\"x\":", v, b"}", ok) +% doc(b"{\"x\":", v, b",\"a\":1}", ok) +% doc(
+        b"{\"a\":1,\"x\":{\"y\":[",
+        v,
+        b"]}}",
+        ok,
+    )
+}
+
+fn main() -> Int with Alloc, Stdout {
+    places(b"\"\\q\"", false) +% places(b"012", false) +% places(b"tru", false) +% places(
+        b"[1,]",
+        false,
+    ) +% places(b"{\"k\":1,}", false) +% places(b"\"\t\"", false) +% places(
+        b"\"\xff\"",
+        false,
+    ) +% places(b"\"\\uD800\"", false) +% places(b"1x", false) +% places(b"-", false) +% places(
+        b"[1 2]",
+        false,
+    ) +% places(b"{\"y\":[1,\"\\u00e9\",true,null,-0.5e3,\"h\xc3\xa9\"]}", true)
+}
+
+//> expected an escape in field `o` at line 1 column 13
+//> expected an escape in field `a` at line 1 column 7
+//> expected an escape in field `o` at line 1 column 19
+//> expected `,` or `}` in field `o` at line 1 column 13
+//> expected `,` or `}` in field `a` at line 1 column 7
+//> expected `,` or `]` in field `o` at line 1 column 19
+//> expected a value in field `o` at line 1 column 12
+//> expected a value in field `a` at line 1 column 6
+//> expected a value in field `o` at line 1 column 18
+//> expected a value in field `o` at line 1 column 15
+//> expected a value in field `a` at line 1 column 9
+//> expected a value in field `o` at line 1 column 21
+//> expected a key in field `o` at line 1 column 19
+//> expected a key in field `a` at line 1 column 13
+//> expected a key in field `o` at line 1 column 25
+//> expected no control character in field `o` at line 1 column 13
+//> expected no control character in field `a` at line 1 column 7
+//> expected no control character in field `o` at line 1 column 19
+//> expected UTF-8 in field `o` at line 1 column 13
+//> expected UTF-8 in field `a` at line 1 column 7
+//> expected UTF-8 in field `o` at line 1 column 19
+//> expected a low surrogate after a high one in field `o` at line 1 column 13
+//> expected a low surrogate after a high one in field `a` at line 1 column 7
+//> expected a low surrogate after a high one in field `o` at line 1 column 19
+//> expected `,` or `}` in field `o` at line 1 column 13
+//> expected `,` or `}` in field `a` at line 1 column 7
+//> expected `,` or `]` in field `o` at line 1 column 19
+//> expected a value in field `o` at line 1 column 12
+//> expected a value in field `a` at line 1 column 6
+//> expected a value in field `o` at line 1 column 18
+//> expected `,` or `]` in field `o` at line 1 column 15
+//> expected `,` or `]` in field `a` at line 1 column 9
+//> expected `,` or `]` in field `o` at line 1 column 21
+//> outcome: value 0
+//> trace:

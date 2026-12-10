@@ -1,0 +1,69 @@
+// `std::percent` (decision 10516): one text under each preset (the expected encodings are
+// Python's `urllib.parse.quote` with the preset's bytes as `safe`, and WHATWG's form encoding,
+// which escapes `~`), a set built by hand, every byte value there and back, the encoded length,
+// and decoding: either case, `+` kept or a space, and each malformed escape with its index.
+use std::buf::{Buf};
+use std::percent::{AsciiSet, FORM, InvalidEscape, NOTHING, PATH_SEGMENT, QUERY_COMPONENT, UNRESERVED, decode, decode_form};
+use std::test::{assert, assert_eq};
+
+fn enc(s: AsciiSet, b: &[u8]) -> Buf<u8> with Alloc {
+    let out: Buf<u8> = Buf::new();
+    s.encode(b, &mut out);
+    out
+}
+
+fn fails(t: &[u8], at: usize) with Panic, Alloc {
+    let out: Buf<u8> = Buf::new();
+    out.push(b'x');
+    let Err(e) = decode(t, &mut out) else { Panic.panic("a malformed escape decoded") };
+    assert(e == InvalidEscape(at), "the error names the `%`");
+    assert_eq(out.as_bytes(), b"x");
+}
+
+fn main() -> usize with Panic, Alloc {
+    let t = b"a b/c?d=e&f+g~h;";
+    assert_eq(enc(UNRESERVED, t).as_bytes(), b"a%20b%2Fc%3Fd%3De%26f%2Bg~h%3B");
+    assert_eq(enc(PATH_SEGMENT, t).as_bytes(), b"a%20b%2Fc%3Fd=e&f+g~h;");
+    assert_eq(enc(QUERY_COMPONENT, t).as_bytes(), b"a%20b/c?d%3De%26f%2Bg~h%3B");
+    assert_eq(enc(FORM, t).as_bytes(), b"a+b%2Fc%3Fd%3De%26f%2Bg%7Eh%3B");
+    assert_eq(enc(UNRESERVED, b"\xc3\xa9\x00\x7f").as_bytes(), b"%C3%A9%00%7F");
+    assert_eq(enc(NOTHING, b"ab").as_bytes(), b"%61%62");
+    let digits = NOTHING.add_range(b'0', b'9').add(b'-').remove(b'5');
+    assert_eq(enc(digits, b"12-56x").as_bytes(), b"12-%356%78");
+    assert(digits.contains(b'9') && !digits.contains(b'5'), "the set's bytes");
+    assert(!UNRESERVED.add(0xe9).contains(0xe9), "a byte past ASCII is always escaped");
+    assert_eq(UNRESERVED.encoded_len(t), Some(30));
+    // Every byte value under each preset, and back.
+    let all = [0u8; 256];
+    for i in 0..256 { all[i] = i.wrap::<u8>() };
+    let total: usize = 0;
+    let sets: [AsciiSet; 5] = [NOTHING, UNRESERVED, PATH_SEGMENT, QUERY_COMPONENT, FORM];
+    for k in 0..5 {
+        let e = enc(sets[k], &all);
+        assert_eq(sets[k].encoded_len(&all), Some(e.len()));
+        let back: Buf<u8> = Buf::new();
+        if k == 4 {
+            decode_form(e.as_bytes(), &mut back).expect("an encoding decodes")
+        } else {
+            decode(e.as_bytes(), &mut back).expect("an encoding decodes")
+        };
+        assert_eq(back.as_bytes(), &all[..]);
+        total += e.len();
+    }
+    // Decoding: either case, `+` itself or a space, any bytes out.
+    let d: Buf<u8> = Buf::new();
+    decode(b"%e2%82%AC+1%25", &mut d).expect("escapes decode");
+    assert_eq(d.as_bytes(), b"\xe2\x82\xac+1%");
+    let f: Buf<u8> = Buf::new();
+    decode_form(b"a+b%2Bc", &mut f).expect("a form decodes");
+    assert_eq(f.as_bytes(), b"a b+c");
+    fails(b"%", 0);
+    fails(b"ab%4", 2);
+    fails(b"%4g", 0);
+    fails(b"ok%20%zz", 5);
+    fails(b"%%41", 0);
+    total
+}
+
+//> outcome: value 3262
+//> trace:

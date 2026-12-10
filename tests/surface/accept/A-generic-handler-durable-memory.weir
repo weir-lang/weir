@@ -1,0 +1,182 @@
+// surface-only A-generic-handler-durable-memory ✅ research/durable.md §3.1's `Durable` over an in-memory journal: a first run crashes at `ship` after `charge` was journaled, and a second replays `charge` from the journal (no second charge) and runs `ship` for real; the clause bounds its types by local codec traits whose methods allocate (surface.md §3, decision 4910)
+//~ OUTCOME value -9
+//~ TRACE charge, crash, ship
+use std::effect::{Op};
+use std::buf::{Buf};
+
+trait Encode {
+    fn encode(&self, out: &mut Buf<u8>) with Alloc;
+}
+
+trait Decode {
+    fn decode(b: &[u8], at: &mut usize) -> Option<Self> with Alloc;
+}
+
+impl Encode for Int {
+    fn encode(&self, out: &mut Buf<u8>) with Alloc {
+        let u = (*self).wrap::<u64>();
+        for i in 0usize..8usize {
+            out.push((u % 256u64).wrap::<u8>());
+            u /= 256u64;
+        }
+    }
+}
+
+impl Decode for Int {
+    fn decode(b: &[u8], at: &mut usize) -> Option<Int> with Alloc {
+        if b.len() < *at +% 8usize { return None };
+        let v = 0u64;
+        for i in 0usize..8usize {
+            match b.get(*at +% 7usize -% i) {
+                Some(x) => v = v *% 256u64 +% x.wrap::<u64>(),
+                None => (),
+            }
+        };
+        *at +%= 8usize;
+        Some(v.wrap::<Int>())
+    }
+}
+
+impl Encode for Unit {
+    fn encode(&self, out: &mut Buf<u8>) with Alloc {}
+}
+
+impl Decode for Unit {
+    fn decode(b: &[u8], at: &mut usize) -> Option<Unit> with Alloc {
+        Some(())
+    }
+}
+
+// The journal: each record an op's answer, encoded; `replay` hands out the next one.
+effect Journal default portable migrates cross {
+    once fn replay() -> Option<Buf<u8>>;
+    once fn record(b: &[u8]);
+}
+
+handler Durable<E: effect>: shared strict cross for E with
+    E,
+    Journal,
+    Alloc portable,
+    Panic portable,
+{
+    fn _<A: Encode + portable, R: Encode + Decode + portable>(op: Op, args: A) -> R {
+        match replay() {
+            Some(b) => {
+                let at = 0usize;
+                match R::decode(b.as_bytes(), &mut at) {
+                    Some(r) => r,
+                    None => Panic.panic("journal holds a malformed answer"),
+                }
+            },
+            None => {
+                let r = forward(args);
+                let out = Buf::new();
+                r.encode(&mut out);
+                record(out.as_bytes());
+                r
+            },
+        }
+    }
+}
+
+// An in-memory journal of at most four records, each an answer's length and its bytes as one
+// little-endian word; `at` is where the next replay reads and the next record is written. Its state is atomic cells, so the
+// `strict` template may carry it across threads.
+struct Tape {
+    n: Atomic<usize>,
+    lens: [Atomic<usize>; 4],
+    words: [Atomic<u64>; 4],
+}
+
+handler Memory(tape: &Tape, at: Atomic<usize>): shared strict cross for Journal with
+    Alloc portable,
+{
+    once fn replay() cont k {
+        let i = self.at.load(SeqCst);
+        let r = if i < self.tape.n.load(SeqCst) && i < 4usize {
+            let n = self.tape.lens[i].load(SeqCst);
+            let w = self.tape.words[i].load(SeqCst);
+            let out = Buf::new();
+            for j in 0usize..n {
+                out.push((w % 256u64).wrap::<u8>());
+                w /= 256u64;
+            }
+            self.at.store(i +% 1usize, SeqCst);
+            Some(out)
+        } else {
+            None
+        } on_abort {
+            cancel k;
+        };
+        resume k(r)
+    }
+    once fn record(b: &[u8]) cont k {
+        let i = self.at.load(SeqCst);
+        self.at.store(i +% 1usize, SeqCst);
+        self.tape.n.store(i +% 1usize, SeqCst);
+        if i < 4usize {
+            let w = 0u64;
+            for j in 0usize..b.len() {
+                match b.get(b.len() -% 1usize -% j) {
+                    Some(x) => w = w *% 256u64 +% x.wrap::<u64>(),
+                    None => (),
+                }
+            }
+            self.tape.lens[i].store(b.len(), SeqCst);
+            self.tape.words[i].store(w, SeqCst);
+        };
+        resume k(())
+    }
+}
+
+effect Shop default portable migrates cross {
+    once fn charge(cents: Int) -> Int;
+    once fn ship(receipt: Int);
+}
+
+// The payment service; `crash` stops the workflow at its first `ship`, as a crashed process.
+handler Stripe(next: Atomic<Int>, crash: Bool): shared for Shop {
+    once fn charge(cents) cont k {
+        event("charge");
+        resume k(self.next.fetch_add(1, SeqCst) +% 1)
+    }
+    once fn ship(_r) cont k {
+        if self.crash {
+            event("crash");
+            cancel k;
+            -1
+        } else {
+            event("ship");
+            resume k(())
+        }
+    }
+}
+
+fn checkout() -> Int with Shop {
+    let r = charge(1999);
+    ship(r);
+    r
+}
+
+fn run(tape: &Tape, crash: Bool) -> Int with Alloc, Panic {
+    with Memory(tape, atomic(0usize)) {
+        with Stripe(atomic(0), crash) { with Durable::<Shop> { checkout() } }
+    }
+}
+
+fn main() -> Int with Alloc, Panic {
+    let tape = Tape {
+        n: atomic(0usize),
+        lens: [atomic(0usize), atomic(0usize), atomic(0usize), atomic(0usize)],
+        words: [atomic(0u64), atomic(0u64), atomic(0u64), atomic(0u64)],
+    };
+    let first = run(&tape, true);
+    let second = run(&tape, false);
+    first *% 10 +% second
+}
+//~ WARNING S-UnusedVar @18
+//~ WARNING S-UnusedVar @41
+//~ WARNING S-UnusedVar @45
+//~ WARNING S-UnusedVar @62
+//~ WARNING S-UnusedVar @100
+//~ WARNING S-UnusedVar @139

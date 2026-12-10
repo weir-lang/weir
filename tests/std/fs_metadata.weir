@@ -1,0 +1,288 @@
+// `std::fs`'s metadata, links and typed listing (systems.md §27.3, §27.4), the same code over
+// `std::memfs`'s `MemFs` and over `std::sim::disk_world`'s disk: a file's `Metadata` decoded from
+// the device's record (its type, mode, permissions, length, blocks, link count and times, the
+// simulated wall clock's epoch where nothing slept), a directory's and a link's, followed and not;
+// `read_link`, `try_exists`, `read_dir` with each entry's kind, and an open file's and directory's
+// own metadata. Each error of a link: a dangling one `NotFound` when followed (and `try_exists`
+// false), a loop `FilesystemLoop`, a target leaving the directory `LeavesDirectory` when followed
+// and an absolute one refused when made, `read_link` of a file `InvalidInput`, a taken name
+// `AlreadyExists`; a slash after a name needs a directory, as on Linux (a link to one followed,
+// a link to a file `NotADirectory`, a name made with one `IsADirectory`), and a removed file
+// still open has no link left. A record whose mask lacks the birth time, which `NoBirth` clears
+// on its way through, makes `created()` `Unsupported`.
+use std::buf::{Buf};
+use std::calendar::{Timestamp};
+use std::debug::{debug_str};
+use std::error::{ErrorKind};
+use std::fs::{Dir, DirEntry, FileType, Fs};
+use std::memfs::{MemFs, MemTree, root};
+use std::sim::{Disk, Draws, disk_world};
+use std::test::{assert, assert_eq, assert_err, assert_ok};
+
+// The simulated wall clock's start, 2001-09-09T01:46:40Z.
+fn epoch() -> Timestamp with Panic {
+    Timestamp::from_secs(1000000000).expect("in range")
+}
+
+// A file, a directory and a link to each, made and read back through `Metadata`.
+fn kinds(dir: &Dir) with Fs, Alloc portable, Panic {
+    assert_ok(dir.write_all(b"f", b"abc"));
+    assert_ok(dir.mkdir(b"d"));
+    assert_ok(dir.symlink(b"f", b"l"));
+    assert_ok(dir.symlink(b"d", b"ld"));
+    let f = assert_ok(dir.metadata(b"f"));
+    assert_eq(f.file_type(), FileType::File);
+    assert(f.is_file() && !f.is_dir() && !f.is_symlink(), "f is a file");
+    assert_eq(f.len(), 3);
+    assert_eq(f.mode(), 0o100644);
+    assert_eq(f.permissions().mode(), 0o644);
+    assert(!f.permissions().readonly(), "f is writable");
+    assert_eq(f.nlink(), 1);
+    assert_eq(f.blocks(), 1);
+    assert_eq(f.blksize(), 4096);
+    assert_eq(assert_ok(f.modified()), epoch());
+    assert_eq(assert_ok(f.accessed()), epoch());
+    assert_eq(assert_ok(f.created()), epoch());
+    let d = assert_ok(dir.metadata(b"d"));
+    assert(d.is_dir(), "d is a directory");
+    assert_eq(d.permissions().mode(), 0o755);
+    assert_eq(d.nlink(), 2);
+    // A link not followed is itself, its length its target's; followed, it is its target.
+    let l = assert_ok(dir.symlink_metadata(b"l"));
+    assert_eq(l.file_type(), FileType::Symlink);
+    assert_eq(l.len(), 1);
+    assert_eq(assert_ok(dir.metadata(b"l")).ino(), f.ino());
+    assert(assert_ok(dir.metadata(b"ld")).is_dir(), "ld leads to a directory");
+    assert(f.ino() != d.ino() && f.ino() != l.ino(), "three inodes");
+    let target: Buf<u8> = assert_ok(dir.read_link(b"l"));
+    assert_eq(debug_str(target.as_bytes()), debug_str(b"f"));
+    // An open file's and directory's own.
+    let r = assert_ok(dir.open(b"f"));
+    assert_eq(assert_ok(r.metadata()).ino(), f.ino());
+    let Ok(w) = dir.open_rw(b"f") else { Panic.panic("f opens to write") };
+    assert_ok(w.write_all(b"abcdef"));
+    assert_eq(assert_ok(w.metadata()).len(), 6);
+    assert_ok(w.close());
+    let sub = assert_ok(dir.open_dir(b"d"));
+    assert_eq(assert_ok(sub.dir_metadata()).ino(), d.ino());
+    // The listing carries each entry's kind, a link's not followed.
+    let es: Buf<DirEntry> = assert_ok(dir.read_dir());
+    assert_eq(es.len(), 4);
+    let want: [FileType; 4] = [
+        FileType::Directory,
+        FileType::File,
+        FileType::Symlink,
+        FileType::Symlink,
+    ];
+    let i = 0usize;
+    for e in &es {
+        if i == 0 { assert_eq(debug_str(e.file_name()), debug_str(b"d")) };
+        if i < 4 { assert_eq(e.file_type(), want[i]) };
+        i +%= 1
+    };
+}
+
+// Each error a path or a link can meet.
+fn errors(dir: &Dir) with Fs, Alloc portable, Panic {
+    assert_eq(dir.try_exists(b"f"), Ok(true));
+    assert_eq(dir.try_exists(b"nothing"), Ok(false));
+    assert_eq(assert_err(dir.metadata(b"nothing")), NotFound);
+    assert_ok(dir.symlink(b"missing", b"dangling"));
+    assert_eq(assert_err(dir.metadata(b"dangling")), NotFound);
+    assert_eq(dir.try_exists(b"dangling"), Ok(false));
+    assert(assert_ok(dir.symlink_metadata(b"dangling")).is_symlink(), "a dangling link is a link");
+    assert_ok(dir.symlink(b"b", b"a"));
+    assert_ok(dir.symlink(b"a", b"b"));
+    assert_eq(assert_err(dir.metadata(b"a")), FilesystemLoop);
+    assert_ok(dir.symlink(b"../outside", b"out"));
+    assert_eq(assert_err(dir.metadata(b"out")), LeavesDirectory);
+    assert_eq(assert_err(dir.symlink(b"/etc/passwd", b"abs")), LeavesDirectory);
+    assert_eq(assert_err(dir.symlink(b"f", b"a")), AlreadyExists);
+    let none: Result<Buf<u8>, ErrorKind> = dir.read_link(b"f");
+    assert_eq(assert_err(none), InvalidInput);
+    // A target past the first read's 256 bytes is read again, whole.
+    let far = [b'x'; 300];
+    let _k = far.set(299, b'y');
+    assert_ok(dir.symlink(&far, b"far"));
+    let target: Buf<u8> = assert_ok(dir.read_link(b"far"));
+    assert_eq(target.as_bytes(), &far[..]);
+    // A slash after a name needs a directory: a link to one is followed, to a file refused, and
+    // `read_link` of a link with a slash reads what it leads to, which is no link.
+    assert(assert_ok(dir.metadata(b"ld/")).is_dir(), "ld/ is its directory");
+    assert(assert_ok(dir.symlink_metadata(b"ld/")).is_dir(), "a slash follows the last link");
+    assert_eq(assert_err(dir.metadata(b"l/")), NotADirectory);
+    assert_eq(assert_err(dir.metadata(b"f/")), NotADirectory);
+    let to_dir: Result<Buf<u8>, ErrorKind> = dir.read_link(b"ld/");
+    assert_eq(assert_err(to_dir), InvalidInput);
+    let to_file: Result<Buf<u8>, ErrorKind> = dir.read_link(b"l/");
+    assert_eq(assert_err(to_file), NotADirectory);
+    let to_nothing: Result<Buf<u8>, ErrorKind> = dir.read_link(b"dangling/");
+    assert_eq(assert_err(to_nothing), NotFound);
+    match dir.create(b"new/") {
+        Ok(w) => {
+            let _ = w.close();
+            Panic.panic("a name ending in a slash is made")
+        },
+        Err(e) => assert_eq(e, IsADirectory),
+    };
+    // An open file whose name was removed has no link left.
+    assert_ok(dir.write_all(b"gone", b"x"));
+    let r = assert_ok(dir.open(b"gone"));
+    assert_ok(dir.remove(b"gone"));
+    assert_eq(assert_ok(r.metadata()).nlink(), 0);
+}
+
+// Every forwarded op, the metadata ones with the birth time's mask bit (0x800, byte 1 of the
+// little-endian mask) cleared and each field `restamp` writes told apart.
+handler NoBirth: shared strict cross for Fs with Fs portable, Alloc portable {
+    once fn open_errno(dir: &Fd, path: &[u8], flags: Int) cont k {
+        let r = open_errno(dir, path, flags) on_abort {
+            cancel k;
+        };
+        resume k(r)
+    }
+    once fn read_at_errno(f: &Fd, b: &mut [u8], off: usize) cont k {
+        let r = read_at_errno(f, b, off) on_abort {
+            cancel k;
+        };
+        resume k(r)
+    }
+    once fn write_at_errno(f: &Fd, b: &[u8], off: usize) cont k {
+        let r = write_at_errno(f, b, off) on_abort {
+            cancel k;
+        };
+        resume k(r)
+    }
+    once fn sync_errno(f: &Fd) cont k {
+        let r = sync_errno(f) on_abort {
+            cancel k;
+        };
+        resume k(r)
+    }
+    once fn size_errno(f: &Fd) cont k {
+        let r = size_errno(f) on_abort {
+            cancel k;
+        };
+        resume k(r)
+    }
+    once fn mkdir_errno(dir: &Fd, path: &[u8]) cont k {
+        let r = mkdir_errno(dir, path) on_abort {
+            cancel k;
+        };
+        resume k(r)
+    }
+    once fn remove_errno(dir: &Fd, path: &[u8]) cont k {
+        let r = remove_errno(dir, path) on_abort {
+            cancel k;
+        };
+        resume k(r)
+    }
+    once fn rename_errno(dir: &Fd, from: &[u8], to: &[u8]) cont k {
+        let r = rename_errno(dir, from, to) on_abort {
+            cancel k;
+        };
+        resume k(r)
+    }
+    once fn list_errno(dir: &Fd, b: &mut [u8], at: usize) cont k {
+        let r = list_errno(dir, b, at) on_abort {
+            cancel k;
+        };
+        resume k(r)
+    }
+    once fn metadata_errno(dir: &Fd, path: &[u8], b: &mut [u8]) cont k {
+        let r = metadata_errno(dir, path, b) on_abort {
+            cancel k;
+        };
+        restamp(b, 0x24);
+        resume k(r)
+    }
+    once fn symlink_metadata_errno(dir: &Fd, path: &[u8], b: &mut [u8]) cont k {
+        let r = symlink_metadata_errno(dir, path, b) on_abort {
+            cancel k;
+        };
+        restamp(b, 0x24);
+        resume k(r)
+    }
+    once fn fd_metadata_errno(f: &Fd, b: &mut [u8]) cont k {
+        let r = fd_metadata_errno(f, b) on_abort {
+            cancel k;
+        };
+        restamp(b, 0x34);
+        resume k(r)
+    }
+    once fn read_link_errno(dir: &Fd, path: &[u8], b: &mut [u8]) cont k {
+        let r = read_link_errno(dir, path, b) on_abort {
+            cancel k;
+        };
+        resume k(r)
+    }
+    once fn symlink_errno(dir: &Fd, original: &[u8], link: &[u8]) cont k {
+        let r = symlink_errno(dir, original, link) on_abort {
+            cancel k;
+        };
+        resume k(r)
+    }
+    linear fn close_errno(fd: Fd) cont k {
+        resume k(close_errno(fd))
+    }
+}
+
+// Over a record of epoch times (nothing slept): the low byte of each seconds and nanoseconds
+// field (atime 1, mtime 2, ctime 3), of the ids (uid 5, gid 6, dev 7, rdev 8) and of the mode
+// (`mode`: 0x24 leaves 0o100444, no write bit; 0x34 0o100464, its group's alone), so a decoder
+// that reads one field for another, or a write mask of the owner's bit only, is told.
+fn restamp(b: &mut [u8], mode: u8) {
+    let _x = b.set(1, 0) && b.set(4, mode) && b.set(12, 5) && b.set(16, 6) && b.set(48, 7);
+    let _y = b.set(56, 8) && b.set(64, 1) && b.set(72, 1) && b.set(80, 2) && b.set(88, 2);
+    let _z = b.set(96, 3) && b.set(104, 3);
+}
+
+// The epoch plus `s` seconds and `ns` nanoseconds.
+fn after(s: Int, ns: u32) -> Timestamp with Panic {
+    Timestamp::new(1000000000 + s, ns).expect("in range")
+}
+
+// The birth time is unknown where the mask says so; each other field is its own.
+fn no_birth(dir: &Dir) with Fs, Alloc portable, Panic {
+    with NoBirth {
+        let f = assert_ok(dir.metadata(b"f"));
+        assert_eq(assert_err(f.created()), Unsupported);
+        assert_eq(assert_ok(f.accessed()), after(1, 1));
+        assert_eq(assert_ok(f.modified()), after(2, 2));
+        assert_eq(assert_ok(f.changed()), after(3, 3));
+        assert_eq(f.uid(), 5);
+        assert_eq(f.gid(), 6);
+        assert_eq(f.dev(), 7);
+        assert_eq(f.rdev(), 8);
+        assert_eq(f.mode(), 0o100444);
+        assert_eq(f.permissions().mode(), 0o444);
+        assert(f.permissions().readonly(), "no write bit");
+        let r = assert_ok(dir.open(b"f"));
+        let g = assert_ok(r.metadata());
+        assert_eq(g.permissions().mode(), 0o464);
+        assert(!g.permissions().readonly(), "its group may write it");
+    }
+}
+
+fn all(dir: &Dir) with Fs, Alloc portable, Panic {
+    kinds(dir);
+    errors(dir);
+    no_birth(dir);
+}
+
+fn on_memfs() with MemTree, Alloc portable, Panic {
+    all(&root().expect("the tree's root"));
+}
+
+fn on_disk() with MemTree any portable, Alloc portable, Panic {
+    all(&root().expect("the disk's root"));
+}
+
+fn main() -> Int with Alloc, Loopback, Panic {
+    with MemFs(slots()) { on_memfs() };
+    disk_world(Draws::Seed(1), Disk { fail: 0, short: 0, full: 0, crash: 0 }, || on_disk());
+    0
+}
+
+//> outcome: value 0
+//> trace:

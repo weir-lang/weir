@@ -1,0 +1,47 @@
+// surface-only A-sim-net-task-reads-outer ✅ a `net_world` task borrows a `portable` counter declared outside the body and the test reads it once the world ended: `net_world`'s `Net` is `inside(Draw, captures)`, as `world`'s `Tasks` (decision 4313; was R-Escape "it captures `hits`, which may end first"); the server counts the one connection (value 1)
+//~ OUTCOME value 1
+use std::net::{Addr, Net, Socket, listen, accept, connect, close};
+use std::sim::{net_world, Network, Draws};
+
+fn serve(l: Fd, hits: &Atomic<Int>) with Net {
+    let serving = true;
+    {
+        while serving {
+            match accept(&l) {
+                Ok(c) => {
+                    let s = Socket { fd: c };
+                    let _ = hits.fetch_add(1, SeqCst);
+                },
+                Err(Cancelled) => serving = false,
+                Err(_) => (),
+            }
+        }
+    } on_abort {
+        close(l);
+    };
+    close(l);
+}
+
+fn main() -> Int with Alloc, Loopback, Panic {
+    let hits = atomic(0);
+    net_world(0, Draws::Seed(1), Network { fail: 0, short: 0, latency: 0, cut: 0 }, || {
+        match listen(Addr::loopback(18498), 8) {
+            Ok(l) => {
+                spawn(move(l on_abort {
+                    close(l);
+                }) || -> Unit { serve(l, &hits) });
+                match connect(Addr::loopback(18498)) {
+                    Ok(fd) => {
+                        let s = Socket { fd: fd };
+                    },
+                    Err(_) => (),
+                };
+                stop();
+            },
+            Err(_) => (),
+        }
+    });
+    hits.load(SeqCst)
+}
+//~ WARNING S-UnusedVar @12
+//~ WARNING S-UnusedVar @35

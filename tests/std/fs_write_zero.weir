@@ -1,0 +1,133 @@
+// `std::fs::Writer::write_all_at`'s `WriteZero`: a write that takes nothing of a non-empty rest
+// would make the loop spin, so it answers `Err(WriteZero)`, as `std::io::write_all` and
+// `std::net::send_all` do (Rust's `write_all`). No file system std has answers a write with 0
+// (`MemFs` and the simulated disk write at least a byte), so `ZeroWrite` forwards every op of `Fs`
+// to the one outside but answers each write so. `Writer::write_all` and `BufferedWriter::flush`,
+// which write through it, answer the same, and an empty write is `Ok` under it all the same.
+use std::fs::{Fs, Dir};
+use std::error::{ErrorKind, WriteZero};
+use std::memfs::{MemFs, root};
+
+// Forwards every op of `Fs` to the one outside, but answers each write with 0 bytes written.
+handler ZeroWrite: shared strict cross for Fs with Fs portable {
+    once fn open_errno(dir: &Fd, path: &[u8], flags: Int) cont k {
+        let r = open_errno(dir, path, flags) on_abort {
+            cancel k;
+        };
+        resume k(r)
+    }
+    once fn read_at_errno(f: &Fd, b: &mut [u8], off: usize) cont k {
+        let r = read_at_errno(f, b, off) on_abort {
+            cancel k;
+        };
+        resume k(r)
+    }
+    once fn write_at_errno(_f: &Fd, _b: &[u8], _off: usize) cont k {
+        resume k(Ok(0usize))
+    }
+    once fn sync_errno(f: &Fd) cont k {
+        let r = sync_errno(f) on_abort {
+            cancel k;
+        };
+        resume k(r)
+    }
+    once fn size_errno(f: &Fd) cont k {
+        let r = size_errno(f) on_abort {
+            cancel k;
+        };
+        resume k(r)
+    }
+    once fn mkdir_errno(dir: &Fd, path: &[u8]) cont k {
+        let r = mkdir_errno(dir, path) on_abort {
+            cancel k;
+        };
+        resume k(r)
+    }
+    once fn remove_errno(dir: &Fd, path: &[u8]) cont k {
+        let r = remove_errno(dir, path) on_abort {
+            cancel k;
+        };
+        resume k(r)
+    }
+    once fn rename_errno(dir: &Fd, from: &[u8], to: &[u8]) cont k {
+        let r = rename_errno(dir, from, to) on_abort {
+            cancel k;
+        };
+        resume k(r)
+    }
+    once fn list_errno(dir: &Fd, b: &mut [u8], at: usize) cont k {
+        let r = list_errno(dir, b, at) on_abort {
+            cancel k;
+        };
+        resume k(r)
+    }
+    once fn metadata_errno(dir: &Fd, path: &[u8], b: &mut [u8]) cont k {
+        let r = metadata_errno(dir, path, b) on_abort {
+            cancel k;
+        };
+        resume k(r)
+    }
+    once fn symlink_metadata_errno(dir: &Fd, path: &[u8], b: &mut [u8]) cont k {
+        let r = symlink_metadata_errno(dir, path, b) on_abort {
+            cancel k;
+        };
+        resume k(r)
+    }
+    once fn fd_metadata_errno(f: &Fd, b: &mut [u8]) cont k {
+        let r = fd_metadata_errno(f, b) on_abort {
+            cancel k;
+        };
+        resume k(r)
+    }
+    once fn read_link_errno(dir: &Fd, path: &[u8], b: &mut [u8]) cont k {
+        let r = read_link_errno(dir, path, b) on_abort {
+            cancel k;
+        };
+        resume k(r)
+    }
+    once fn symlink_errno(dir: &Fd, original: &[u8], link: &[u8]) cont k {
+        let r = symlink_errno(dir, original, link) on_abort {
+            cancel k;
+        };
+        resume k(r)
+    }
+    linear fn close_errno(fd: Fd) cont k {
+        resume k(close_errno(fd))
+    }
+}
+
+// The three writes under `ZeroWrite`: each non-empty one answers `WriteZero` with the cursor
+// unmoved, and the empty one `Ok`; a `BufferedWriter`'s `flush` answers `WriteZero` too, and still
+// holds its bytes, which `close` writes under `MemFs`.
+fn run(dir: &Dir) -> Result<Bool, ErrorKind> with Fs, Alloc portable {
+    let w = dir.create(b"f")?;
+    let at = Ok(());
+    let all = Ok(());
+    let empty = Err(WriteZero);
+    with ZeroWrite {
+        at = w.write_all_at(b"abc", 2);
+        all = w.write_all(b"abc");
+        empty = w.write_all(b"")
+    };
+    let moved = w.position();
+    let b = w.buffered();
+    b.write_all(b"held")?;
+    let flushed = Ok(());
+    with ZeroWrite { flushed = b.flush() };
+    b.close()?;
+    let bytes = dir.read_all(b"f")?;
+    let size = bytes.len();
+    Ok(match (at, all, empty, flushed) {
+        (Err(WriteZero), Err(WriteZero), Ok(_), Err(WriteZero)) => moved == 0 && size == 4,
+        _ => false,
+    })
+}
+
+fn main() -> Int with Alloc, Loopback {
+    let ok = 0;
+    with MemFs(slots()) { if let Ok(r) = root() { if let Ok(true) = run(&r) { ok = 1 } } };
+    ok
+}
+
+//> outcome: value 1
+//> trace:

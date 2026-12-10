@@ -1,0 +1,26 @@
+// surface-only A-held-par-for-nested ✅ a parallel loop helper opening its own `Scope` over the caller's `Tasks`, whose callback runs a nested parallel loop: the callback waits only on the executor of the task it runs in, which R-Held clause 8 admits (decision 13071; review of round r13000, s02)
+//~ OUTCOME value 2
+// `k *% 2 +% m` over k in 0..2, m in 0..1 sums to 2 on every path; the inner loop has one task so the suite's 1,024-path exploration is exhaustive (605 paths; the review's s02, two inner tasks, has 1,071).
+// Nested parallel-for: the outer callback runs an inner parallel-for (its scope joins on the executor).
+use std::task::{Pool, Scope, Tasks};
+
+fn par_for(n: Int, g: fn(Int) portable) with Tasks {
+    with Scope(open()) {
+        for i in 0..n {
+            let j = i;
+            fork(|| g(j))
+        }
+    }
+}
+
+fn main() -> Int with Alloc, Reactor, Sys, Threads {
+    let total = atomic(0);
+    with Pool(slots(), 2, atomic(false)) {
+        par_for(2, |k: Int| {
+            par_for(1, |m: Int| {
+                let _ = total.fetch_add(k *% 2 +% m, SeqCst);
+            })
+        })
+    };
+    total.load(SeqCst)
+}

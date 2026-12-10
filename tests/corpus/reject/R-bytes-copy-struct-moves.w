@@ -1,0 +1,12 @@
+// corpus.md §5.Z.2 R-bytes-copy-struct-moves ❌ W-Move: a struct that does not declare `copy` moves though its only field is a `Bytes[n]`: the second by-value use of `w` is refused (decision 4865)
+// `W` holds a `copy` field and is not `copy` itself, as any struct that does not say so (R-Kinds); A-bytes-copy-struct-field declares it. Unchecked, the second `take(w)` reads the moved-out local.
+//~ ERROR W-Move @10
+//~ UNCHECKED violation object-liveness
+struct W: forget { b: Bytes[4] }
+fn take(w: W) -> Int { 0 }
+fn main() -> Int {
+    let w = W { b: bytes_new(4) };
+    let x = take(w);
+    let y = take(w);
+    x +% y
+}

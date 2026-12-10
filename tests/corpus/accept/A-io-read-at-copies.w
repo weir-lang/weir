@@ -1,0 +1,26 @@
+// corpus.md §5.K.26 A-io-read-at-copies ✅ `read_at` copies the file's bytes from `off` into the buffer: a byte written at 0 reads back as 7 (value 7)
+
+//~ OUTCOME value 7
+fn main[sy: Sys, p: Panic]() -> Int {
+    let src: Bytes[1] = bytes_new(1);
+    byte_set[p](&mut src, 0, 7u8);
+    let dst: Bytes[1] = bytes_new(1);
+    match sys_run[sy](op_cwd()) {
+        Ok(d) => {
+            let name: Bytes[1] = bytes_new(1);
+            let named = byte_put(&mut name, 0, 102u8);
+            let r = match sys_run[sy](op_openat(&d, &name, 15)) {
+                Ok(fd) => {
+                    sys_run[sy](op_write_at(&fd, &src, 0usize));
+                    sys_run[sy](op_read_at(&fd, &mut dst, 0usize));
+                    sys_run[sy](op_close(fd));
+                    if byte_at[p](&dst, 0) == 7u8 { 7 } else { 0 }
+                },
+                Err(e) => e
+            };
+            sys_run[sy](op_close(d));
+            r
+        },
+        Err(e) => e
+    }
+}

@@ -1,0 +1,65 @@
+// Bug 1: an error between `begin` and `commit` leaks the open transaction.
+// Rejected by R-Edge: `?` may abort past `tx`, which is linear, so no implicit drop ends it, and
+// `Tx` names no canonical abort consumer, so nothing else does: the program must say what
+// happens to it there (`transfer(500)? on_abort { rollback(tx) }`). Declaring
+// `#[on_abort = rollback]` on `Tx` says it once for every abort: elaboration then rolls `tx` back
+// wherever an abort leaves it open, and the normal path still has to commit (bug 2).
+// Unchecked (`weir run --unchecked`), the run-time monitor reports the leak:
+// violation[linear]: linear `tx: Tx` is unconsumed at scope exit
+effect Db {
+    fn log(m: Str);
+}
+
+handler DbLog for Db {
+    fn log(m) {
+        event(m)
+    }
+}
+
+struct Tx: linear {}
+
+impl Tx {
+    fn begin() -> Tx with Db {
+        log("begin");
+        Tx {}
+    }
+
+    fn commit(self) with Db {
+        log("commit");
+        discard self
+    }
+}
+
+fn rollback(tx: Tx) with Db {
+    log("rollback");
+    discard tx
+}
+
+fn transfer(amount: Int) -> Result<Int, Str> {
+    if amount > 100 { Err("no funds") } else { Ok(amount) }
+}
+
+handler Fail for Throw {
+    raise fn throw(m) {
+        event(m)
+    }
+}
+
+fn leaky() with Db {
+    with t = Fail {
+        let tx = Tx::begin();
+        let _n = transfer(500)?;
+        tx.commit()
+    }
+}
+
+fn main() {
+    with DbLog { leaky() }
+}
+
+// `weir check examples/bugs/01_leaked_transaction.weir` prints:
+//> error[R-Edge]: `t.throw` may abort, and linear value `tx: Tx` is live and unguarded
+//>   --> examples/bugs/01_leaked_transaction.weir:51:18
+//>    |
+//> 51 |         let _n = transfer(500)?;
+//>    |                  ^^^^^^^^^^^^^^

@@ -1,0 +1,199 @@
+// `std::bytes::lines`, which tests 64 bytes at a time for `\n` and keeps the block's mask from
+// pull to pull (decision 12480), against `Before`, the cursor it replaced: one `split_once` per
+// line, then the `\r` before the `\n` dropped. Both are walked in step over every byte string
+// up to 6 bytes over `a`, `\r` and `\n`, alone and after 60 or 61 `a`s, so that it straddles
+// the first block's end; over `a`s with `\r\n`, a bare `\r` or a `\n` placed at each byte
+// 56..=72 (a `\r` on a block's last byte, a `\n` on the next block's first), each cut where the
+// mark ends and at either side of each block boundary up to 200 bytes; and over seeded random
+// inputs of 130 to 400 bytes, lines straddling block boundaries and longer than a block. Each
+// cursor answers `None` again once it has ended. `std::scan::find_all`, which finds the `\n`s,
+// is compared to `find` on its own. The value counts the lines walked.
+use std::buf::{Buf};
+use std::bytes::{lines, split_once};
+use std::lend::{LendBytes};
+use std::rand::{Random};
+use std::scan::{find, find_all};
+use std::sim::{SimRandom};
+use std::test::{assert_eq};
+
+// base 0f03e5e63's `lines`, the reference.
+struct Before {
+    rest: &[u8],
+}
+
+impl LendBytes for Before {
+    fn next(&mut self) -> Option<&{self} [u8]> {
+        let b = self.rest;
+        let n = b.len();
+        if n == 0 { return None };
+        match split_once(b, b'\n') {
+            Some((line, rest)) => {
+                self.rest = rest;
+                let m = line.len();
+                if 0 < m && line[m - 1] == b'\r' { Some(&line[..m - 1]) } else { Some(line) }
+            },
+            None => {
+                self.rest = &b[n..];
+                Some(b)
+            },
+        }
+    }
+}
+
+// Walks both cursors over `b` in step, each line compared, and answers how many there were.
+fn agree(b: &[u8]) -> usize with Panic, Free {
+    let now = lines(b);
+    let was = Before { rest: b };
+    let k: usize = 0;
+    loop {
+        match (now.next(), was.next()) {
+            (Some(x), Some(y)) => assert_eq(x, y),
+            (None, None) => break,
+            (x, y) => assert_eq(x, y),
+        };
+        k +%= 1;
+    }
+    assert_eq(now.next(), None);
+    k
+}
+
+// Every string of `len` bytes over `a`, `\r` and `\n` after `pad` `a`s whose number, its bytes
+// read as base-3 digits, is `part` modulo `parts`.
+fn every(len: usize, pad: usize, part: usize, parts: usize) -> usize with Panic, Free {
+    let alphabet: [u8; 3] = [b'a', b'\r', b'\n'];
+    let total: usize = 1;
+    for _ in 0..len { total *= 3 };
+    let t = [b'a'; 72];
+    let k: usize = 0;
+    for code in 0..total {
+        if code % parts != part { continue };
+        let c = code;
+        for j in 0..len {
+            t[pad + j] = alphabet[c % 3];
+            c /= 3;
+        }
+        k +%= agree(&t[..pad + len]);
+    }
+    k
+}
+
+// 200 `a`s with `mark` written over the bytes from `at`, cut where the mark ends, a byte
+// either side of that, and a byte either side of each block boundary.
+fn marked(mark: &[u8], at: usize) -> usize with Panic, Free {
+    let t = [b'a'; 200];
+    for j in 0..mark.len() { t[at + j] = mark[j] };
+    let end = at + mark.len();
+    let cuts: [usize; 12] = [end - 1, end, end + 1, 63, 64, 65, 127, 128, 129, 191, 192, 200];
+    let k: usize = 0;
+    for n in cuts.iter().copied() { k +%= agree(&t[..n]) };
+    k
+}
+
+// `count` inputs of 130 to 400 bytes, each byte `\n` with chance one in `nl`, `\r` one in `cr`.
+fn random(count: usize, nl: Int, cr: Int) -> usize with Alloc, Panic, Random {
+    let t: Buf<u8> = Buf::with_capacity(400);
+    let k: usize = 0;
+    for _ in 0..count {
+        t.clear();
+        let n = 130 + (Random.next() % 271).wrap::<usize>();
+        for _ in 0..n {
+            let r = Random.next();
+            t.push(if r % nl == 0 { b'\n' } else if r / nl % cr == 0 { b'\r' } else { b'a' });
+        }
+        k +%= agree(t.as_bytes());
+    }
+    k
+}
+
+#[test]
+fn up_to_five() with Panic, Free {
+    let k: usize = 0;
+    for len in 0..6 { k +%= every(len, 0, 0, 1) };
+    assert_eq(k, 789);
+}
+
+#[test]
+fn six_even() with Panic, Free {
+    assert_eq(every(6, 0, 0, 2), 975);
+}
+
+#[test]
+fn six_odd() with Panic, Free {
+    assert_eq(every(6, 0, 1, 2), 969);
+}
+
+#[test]
+fn five_across_a_block() with Panic, Free {
+    assert_eq(every(5, 61, 0, 1), 567);
+}
+
+#[test]
+fn five_across_a_block_later() with Panic, Free {
+    assert_eq(every(5, 60, 0, 1), 567);
+}
+
+#[test]
+fn marks_at_block_ends() with Panic, Free {
+    let k: usize = 0;
+    for at in 56..73 { k +%= marked(b"\r\n", at) +% marked(b"\r", at) +% marked(b"\n", at) };
+    assert_eq(k, 889);
+}
+
+#[test]
+fn random_short_lines() with Alloc, Panic {
+    let k = with SimRandom(atomic(7)) { random(12, 6, 3) };
+    assert_eq(k, 445);
+}
+
+#[test]
+fn random_long_lines() with Alloc, Panic {
+    let k = with SimRandom(atomic(11)) { random(12, 90, 2) };
+    assert_eq(k, 49);
+}
+
+// `std::scan::find_all`, under `lines`, against `find` called from the byte after each hit, from
+// offsets either side of each block boundary and past the end, for a byte that is there and one
+// that is not; it answers `None` again once it has ended.
+#[test]
+fn find_all_agrees_with_find() with Alloc, Panic, Free {
+    let t: Buf<u8> = Buf::with_capacity(300);
+    with SimRandom(atomic(5)) {
+        for _ in 0..300 { t.push(if Random.next() % 5 == 0 { b'x' } else { b'a' }) }
+    };
+    let b = t.as_bytes();
+    let n = b.len();
+    let froms: [usize; 10] = [0, 1, 63, 64, 65, 130, 255, 299, 300, 301];
+    let k: usize = 0;
+    for from in froms.iter().copied() {
+        for j in 0..2 {
+            let c = if j == 0 { b'x' } else { b'b' };
+            let all = find_all(b, from, c);
+            let i = find(b, from, c);
+            while i < n {
+                assert_eq(all.next(), Some(i));
+                k +%= 1;
+                i = find(b, i + 1, c);
+            }
+            assert_eq(all.next(), None);
+            assert_eq(all.next(), None);
+        }
+    }
+    assert_eq(k, 312);
+}
+
+// A pull after the last costs no block loads again: over 4096 bytes, a whole number of blocks
+// holding no `\n`, 500 pulls after the end run in the suite's one million steps only if each
+// is a few dozen steps (one that rescans the 64 blocks is about 2 500).
+#[test]
+fn find_all_ends_once() with Panic, Free {
+    let t = [b'a'; 4096];
+    let all = find_all(&t, 0, b'\n');
+    for _ in 0..500 { assert_eq(all.next(), None) }
+}
+
+fn main() -> usize with Panic, Free {
+    every(4, 62, 0, 1) +% marked(b"\r\n", 62)
+}
+
+//> outcome: value 182
+//> trace:

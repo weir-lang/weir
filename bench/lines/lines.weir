@@ -1,0 +1,125 @@
+// Line splitting and byte search on short and long lines (bench/lines/README.md):
+// `lines.weir <what> <len> <crlf> <rounds>` builds about 4 MiB of lines, each `len` bytes of
+// text then `\n` (`\r\n` when `crlf` is 1), and walks them `rounds` times: `what` 0 through
+// `std::bytes::lines`, 1 by a plain byte loop, 2 through `Before` (the `lines` of base
+// 0f03e5e63: one `split_once`, so one `std::scan::find`, per line), 3 by one
+// `std::scan::find` per line from the byte after the last `\n`, so each call finds its needle
+// `len` bytes from where it starts. Each line folds its length into a hash; prints the hash
+// of the last round and the number of lines, which the four agree on.
+use std::args::{parse_arg};
+use std::buf::{Buf};
+use std::bytes::{lines, parse_int, split_once};
+use std::lend::{LendBytes};
+use std::scan::{find};
+use std::string::{println};
+
+fn num(i: usize) -> Int with Env, Panic {
+    parse_arg(i, parse_int).expect("four numeric arguments")
+}
+
+// The `lines` cursor of base 0f03e5e63, the reference the new one is measured against.
+struct Before {
+    rest: &[u8],
+}
+
+impl LendBytes for Before {
+    fn next(&mut self) -> Option<&{self} [u8]> {
+        let b = self.rest;
+        let n = b.len();
+        if n == 0 { return None };
+        match split_once(b, b'\n') {
+            Some((line, rest)) => {
+                self.rest = rest;
+                let m = line.len();
+                if 0 < m && line[m - 1] == b'\r' { Some(&line[..m - 1]) } else { Some(line) }
+            },
+            None => {
+                self.rest = &b[n..];
+                Some(b)
+            },
+        }
+    }
+}
+
+fn mix(h: usize, len: usize) -> usize {
+    (h ^ len) *% 1099511628211
+}
+
+// Each walk runs its own rounds, so that no walk's code shares a loop with another's.
+fn by_lines(b: &[u8], rounds: Int) -> usize {
+    let h: usize = 0;
+    for _ in 0..rounds {
+        h = 0;
+        for l in lines(b) { h = mix(h, l.len()) };
+    }
+    h
+}
+
+fn by_before(b: &[u8], rounds: Int) -> usize {
+    let h: usize = 0;
+    for _ in 0..rounds {
+        h = 0;
+        for l in (Before { rest: b }) { h = mix(h, l.len()) };
+    }
+    h
+}
+
+fn by_bytes(b: &[u8], rounds: Int) -> usize {
+    let h: usize = 0;
+    let n = b.len();
+    for _ in 0..rounds {
+        h = 0;
+        let start: usize = 0;
+        for i in 0..n {
+            if b[i] == b'\n' {
+                let end = if start < i && b[i - 1] == b'\r' { i - 1 } else { i };
+                h = mix(h, end -% start);
+                start = i + 1;
+            }
+        }
+        if start < n { h = mix(h, n - start) };
+    }
+    h
+}
+
+fn by_find(b: &[u8], rounds: Int) -> usize {
+    let h: usize = 0;
+    let n = b.len();
+    for _ in 0..rounds {
+        h = 0;
+        let i: usize = 0;
+        while i < n {
+            let j = find(b, i, b'\n');
+            h = mix(h, j -% i);
+            i = j +% 1;
+        }
+    }
+    h
+}
+
+fn main() -> Int with Env, Alloc, Panic, Stdout {
+    let what = num(0);
+    let len = num(1).wrap::<usize>();
+    let crlf = num(2) == 1;
+    let rounds = num(3);
+    let eol: usize = if crlf { 2 } else { 1 };
+    let count = 4194304 / (len + eol);
+    let t: Buf<u8> = Buf::with_capacity(count * (len + eol));
+    for k in 0..count {
+        for j in 0..len { t.push(b'a' +% ((k +% j) % 26).wrap::<u8>()) };
+        if crlf { t.push(b'\r') };
+        t.push(b'\n');
+    }
+    let b = t.as_bytes();
+    let h = if what == 0 {
+        by_lines(b, rounds)
+    } else if what == 1 {
+        by_bytes(b, rounds)
+    } else if what == 2 {
+        by_before(b, rounds)
+    } else {
+        by_find(b, rounds)
+    };
+    println(&f"{h} {count}");
+    0
+}

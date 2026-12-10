@@ -1,0 +1,38 @@
+// rust: tests/ui/nll/polonius/nll-problem-case-3-issue-123839.rs @ ec65cd52bba13d491ff65c9d218b39753755c84a
+// rust-verdict: reject E0506
+// adapted: the `&str` error is a byte view `&[u8]` (a literal, or `err_str.as_bytes()`); `format!` is a fixed `String::from_str`, stored by `replace` (Weir refuses the implicit drop of the old `String`, W-ExplicitDrop).
+// `self.bar()?` returns the error borrow of `*self` from `foo` on one path; NLL keeps `*self` borrowed on the other, so writing `self.status` is refused (problem case 3).
+use std::string::{String};
+
+struct Foo {
+    val: i32,
+    status: i32,
+    err_str: String,
+}
+
+impl Foo {
+    fn bar(&mut self) -> Result<Unit, &[u8]> with Alloc {
+        if self.val == 0 {
+            self.status = -1;
+            Err(b"val is zero")
+        } else if self.val < 0 {
+            self.status = -2;
+            let old = replace(&mut self.err_str, String::from_str("unexpected negative val"));
+            Err(self.err_str.as_bytes())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn foo(&mut self) -> Result<Unit, &[u8]> with Alloc {
+        self.bar()?;
+        self.status = 1;
+        Ok(())
+    }
+}
+
+fn main() -> Int with Alloc {
+    let f = Foo { val: 1, status: 0, err_str: String::new() };
+    let r = f.foo();
+    if r.is_ok() { 0 } else { 1 }
+}

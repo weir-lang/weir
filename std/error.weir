@@ -1,0 +1,567 @@
+//! The errors of I/O, Rust's `std::io::ErrorKind` and `std::io::Error` in a module of their own,
+//! which loads none of `std::io`'s readers and writers: every function of std that touches a
+//! device answers an [`ErrorKind`]: `copy`, one word, no allocation, an errno or one of the four
+//! kinds Rust has that no errno stands for, and [`kinded`] makes one of a device op's errno.
+//! [`Error`] is Rust's `io::Error` for a program's own errors, a kind and a value saying more (a
+//! `Str`, a `String` in any region, an error type of the program's own); `?` makes one from an
+//! `Err(kind)`, and its `Display` and `Debug` are Rust's (`No such file or directory (os error
+//! 2)`).
+use cmp::{Eq, DeriveEq};
+use debug::{Debug, DeriveDebug};
+use string::{Display, Fmt, put_str};
+
+// research/io-errors.md. One variant per errno an op of std can answer, so `errno()` gives back
+// the number `from_errno` was given; the order is Linux's numbers. `EXDEV` has two (§7): the
+// errno's own, `CrossesDevices`, and `LeavesDirectory`, which `std::fs` makes of the `EXDEV` of an
+// op resolving a path beneath a `Dir` (`openat2(RESOLVE_BENEATH)`'s, never a second device), so
+// the text says why the path was refused. Then the kinds with no errno
+// (decisions 10504, 10740): `UnexpectedEof` and `WriteZero`, which std's own loops answer, and
+// `InvalidData` and `Other`, which no function of std answers (std reads no text that it
+// validates, where Rust's `read_to_string` answers `InvalidData`) and which a program's own
+// errors carry, `Error::new(InvalidData, "…")`, as Rust's do.
+/// Why an I/O operation failed: the kernel's errno, named, or one of the four kinds Rust has that
+/// no errno stands for (`UnexpectedEof`, `WriteZero`, `InvalidData`, `Other`). A `match` writes
+/// the kind bare, `Err(NotFound)`; any errno std names no kind for is `Uncategorized(n)`.
+/// [`ErrorKind::from_errno`] makes one from the number the device answers and
+/// [`ErrorKind::errno`] gives the number back; its `Display` is glibc's `strerror` text (`No
+/// such file or directory`), Rust's for the kinds without an errno (`invalid data`), and its own
+/// for `LeavesDirectory`, the one kind `from_errno` never makes.
+pub enum ErrorKind: copy {
+    /// `EPERM` (1): the operation needs a privilege the process lacks.
+    NotPermitted,
+    /// `ENOENT` (2): no file or directory has the name.
+    NotFound,
+    /// `EINTR` (4): a signal interrupted the call.
+    Interrupted,
+    /// `EIO` (5): the device failed, or answered a count past the buffer.
+    InputOutputError,
+    /// `EBADF` (9): the descriptor is not open for this operation.
+    BadDescriptor,
+    /// `EAGAIN` (11): the operation would block.
+    WouldBlock,
+    /// `ENOMEM` (12): the kernel is out of memory.
+    OutOfMemory,
+    /// `EACCES` (13): the file's permissions refuse the access.
+    PermissionDenied,
+    /// `EBUSY` (16): the device or resource is busy.
+    ResourceBusy,
+    /// `EEXIST` (17): the name exists already.
+    AlreadyExists,
+    /// `EXDEV` (18): a rename's two names are on different file systems beneath the directory.
+    CrossesDevices,
+    /// `EXDEV` (18) where `std::fs` resolves a path beneath a [`std::fs::Dir`]: the path is
+    /// absolute, or a `..` or a symbolic link on it climbs out of the directory. `std::fs`'s
+    /// methods make it ([`ErrorKind::from_errno`] makes `CrossesDevices` of 18); there is no
+    /// ambient file system, so every path is relative to the directory it is resolved beneath
+    /// (cap-std's "a path led outside of the filesystem").
+    LeavesDirectory,
+    /// `ENOTDIR` (20): a component of the path, or the directory, is not a directory.
+    NotADirectory,
+    /// `EISDIR` (21): the name is a directory.
+    IsADirectory,
+    /// `EINVAL` (22): an argument is out of the operation's domain.
+    InvalidInput,
+    /// `EMFILE` (24): the process has as many descriptors open as it may.
+    TooManyOpenFiles,
+    /// `EFBIG` (27): the file would grow past the largest size allowed.
+    FileTooLarge,
+    /// `ENOSPC` (28): the device is full.
+    StorageFull,
+    /// `ESPIPE` (29): the descriptor has no offsets.
+    NotSeekable,
+    /// `EROFS` (30): the file system is read-only.
+    ReadOnlyFilesystem,
+    /// `EPIPE` (32): the other end of the connection is closed.
+    BrokenPipe,
+    /// `ERANGE` (34): a result does not fit.
+    OutOfRange,
+    /// `ENAMETOOLONG` (36): the name is too long.
+    InvalidFilename,
+    /// `ENOSYS` (38): the kernel does not implement the call.
+    Unsupported,
+    /// `ENOTEMPTY` (39): the directory is not empty.
+    DirectoryNotEmpty,
+    /// `ELOOP` (40): too many symbolic links.
+    FilesystemLoop,
+    /// `EOPNOTSUPP` (95): the object does not support the operation.
+    OperationNotSupported,
+    /// `EADDRINUSE` (98): a socket is bound to the address.
+    AddrInUse,
+    /// `EADDRNOTAVAIL` (99): the host has no such address.
+    AddrNotAvailable,
+    /// `ENETUNREACH` (101): no route to the network.
+    NetworkUnreachable,
+    /// `ECONNABORTED` (103): the connection was aborted.
+    ConnectionAborted,
+    /// `ECONNRESET` (104): the peer reset the connection.
+    ConnectionReset,
+    /// `ENOTCONN` (107): the socket is not connected.
+    NotConnected,
+    /// `ETIMEDOUT` (110): the connection timed out.
+    TimedOut,
+    /// `ECONNREFUSED` (111): nothing listens at the address.
+    ConnectionRefused,
+    /// `EHOSTUNREACH` (113): no route to the host.
+    HostUnreachable,
+    /// `EDQUOT` (122): the user's disk quota is spent.
+    QuotaExceeded,
+    /// `ECANCELED` (125): the operation was cancelled (an executor's `stop()`).
+    Cancelled,
+    /// Any other errno, its number (Rust's `Uncategorized`).
+    Uncategorized(Int),
+    /// No errno: the stream ended before an operation that needed a count of bytes had them
+    /// all, as [`std::net::recv_exact`] answers when the peer closes mid-message (Rust's
+    /// `UnexpectedEof`, which its `read_exact` answers).
+    UnexpectedEof,
+    /// No errno: a write moved no bytes and failed no other way, so a loop that writes until
+    /// all are gone would never end, as [`std::net::send_all`] and
+    /// [`std::fs::Writer::write_all_at`] answer (Rust's `WriteZero`, its `write_all`'s).
+    WriteZero,
+    /// No errno: the bytes are not what they should be, a malformed message or text that is not
+    /// UTF-8 (Rust's `InvalidData`).
+    InvalidData,
+    /// No errno: an error that is no other kind, as Rust's `io::Error::other` makes (Rust's
+    /// `Other`; no errno maps to it, as none does in Rust).
+    Other,
+}
+
+impl ErrorKind {
+    /// The kind of the errno `e`; `Uncategorized(e)` for one with no kind, `CrossesDevices` for
+    /// 18 (`std::fs` makes `LeavesDirectory`, knowing the op).
+    pub fn from_errno(e: Int) -> ErrorKind {
+        match e {
+            1 => NotPermitted,
+            2 => NotFound,
+            4 => Interrupted,
+            5 => InputOutputError,
+            9 => BadDescriptor,
+            11 => WouldBlock,
+            12 => OutOfMemory,
+            13 => PermissionDenied,
+            16 => ResourceBusy,
+            17 => AlreadyExists,
+            18 => CrossesDevices,
+            20 => NotADirectory,
+            21 => IsADirectory,
+            22 => InvalidInput,
+            24 => TooManyOpenFiles,
+            27 => FileTooLarge,
+            28 => StorageFull,
+            29 => NotSeekable,
+            30 => ReadOnlyFilesystem,
+            32 => BrokenPipe,
+            34 => OutOfRange,
+            36 => InvalidFilename,
+            38 => Unsupported,
+            39 => DirectoryNotEmpty,
+            40 => FilesystemLoop,
+            95 => OperationNotSupported,
+            98 => AddrInUse,
+            99 => AddrNotAvailable,
+            101 => NetworkUnreachable,
+            103 => ConnectionAborted,
+            104 => ConnectionReset,
+            107 => NotConnected,
+            110 => TimedOut,
+            111 => ConnectionRefused,
+            113 => HostUnreachable,
+            122 => QuotaExceeded,
+            125 => Cancelled,
+            n => Uncategorized(n),
+        }
+    }
+
+    /// The errno, Rust's `raw_os_error()`: `from_errno(n).errno()` is `Some(n)` for every `n`,
+    /// and `None` for the kinds no system call answers (`UnexpectedEof`, `WriteZero`,
+    /// `InvalidData`, `Other`).
+    pub fn errno(&self) -> Option<Int> {
+        let n = match *self {
+            NotPermitted => 1,
+            NotFound => 2,
+            Interrupted => 4,
+            InputOutputError => 5,
+            BadDescriptor => 9,
+            WouldBlock => 11,
+            OutOfMemory => 12,
+            PermissionDenied => 13,
+            ResourceBusy => 16,
+            AlreadyExists => 17,
+            CrossesDevices => 18,
+            LeavesDirectory => 18,
+            NotADirectory => 20,
+            IsADirectory => 21,
+            InvalidInput => 22,
+            TooManyOpenFiles => 24,
+            FileTooLarge => 27,
+            StorageFull => 28,
+            NotSeekable => 29,
+            ReadOnlyFilesystem => 30,
+            BrokenPipe => 32,
+            OutOfRange => 34,
+            InvalidFilename => 36,
+            Unsupported => 38,
+            DirectoryNotEmpty => 39,
+            FilesystemLoop => 40,
+            OperationNotSupported => 95,
+            AddrInUse => 98,
+            AddrNotAvailable => 99,
+            NetworkUnreachable => 101,
+            ConnectionAborted => 103,
+            ConnectionReset => 104,
+            NotConnected => 107,
+            TimedOut => 110,
+            ConnectionRefused => 111,
+            HostUnreachable => 113,
+            QuotaExceeded => 122,
+            Cancelled => 125,
+            Uncategorized(n) => n,
+            UnexpectedEof => return None,
+            WriteZero => return None,
+            InvalidData => return None,
+            Other => return None,
+        };
+        Some(n)
+    }
+
+    /// glibc's `strerror` text for the errno (`LeavesDirectory` its own, `EXDEV`'s being about a
+    /// rename across file systems), Rust's text for a kind without one, `None` for an
+    /// `Uncategorized(n)` outside the table.
+    pub fn description(&self) -> Option<Str> {
+        // `Uncategorized(2)` is `NotFound`'s errno, so it reads as `NotFound` does.
+        let k = match *self {
+            Uncategorized(n) => ErrorKind::from_errno(n),
+            k => k,
+        };
+        match k {
+            NotPermitted => Some("Operation not permitted"),
+            NotFound => Some("No such file or directory"),
+            Interrupted => Some("Interrupted system call"),
+            InputOutputError => Some("Input/output error"),
+            BadDescriptor => Some("Bad file descriptor"),
+            WouldBlock => Some("Resource temporarily unavailable"),
+            OutOfMemory => Some("Cannot allocate memory"),
+            PermissionDenied => Some("Permission denied"),
+            ResourceBusy => Some("Device or resource busy"),
+            AlreadyExists => Some("File exists"),
+            CrossesDevices => Some("Invalid cross-device link"),
+            LeavesDirectory => Some(
+                "Path leaves the directory it is resolved beneath (paths are relative to that directory and stay beneath it)",
+            ),
+            NotADirectory => Some("Not a directory"),
+            IsADirectory => Some("Is a directory"),
+            InvalidInput => Some("Invalid argument"),
+            TooManyOpenFiles => Some("Too many open files"),
+            FileTooLarge => Some("File too large"),
+            StorageFull => Some("No space left on device"),
+            NotSeekable => Some("Illegal seek"),
+            ReadOnlyFilesystem => Some("Read-only file system"),
+            BrokenPipe => Some("Broken pipe"),
+            OutOfRange => Some("Numerical result out of range"),
+            InvalidFilename => Some("File name too long"),
+            Unsupported => Some("Function not implemented"),
+            DirectoryNotEmpty => Some("Directory not empty"),
+            FilesystemLoop => Some("Too many levels of symbolic links"),
+            OperationNotSupported => Some("Operation not supported"),
+            AddrInUse => Some("Address already in use"),
+            AddrNotAvailable => Some("Cannot assign requested address"),
+            NetworkUnreachable => Some("Network is unreachable"),
+            ConnectionAborted => Some("Software caused connection abort"),
+            ConnectionReset => Some("Connection reset by peer"),
+            NotConnected => Some("Transport endpoint is not connected"),
+            TimedOut => Some("Connection timed out"),
+            ConnectionRefused => Some("Connection refused"),
+            HostUnreachable => Some("No route to host"),
+            QuotaExceeded => Some("Disk quota exceeded"),
+            Cancelled => Some("Operation canceled"),
+            Uncategorized(n) => strerror(n),
+            UnexpectedEof => Some("unexpected end of file"),
+            WriteZero => Some("write zero"),
+            InvalidData => Some("invalid data"),
+            Other => Some("other error"),
+        }
+    }
+}
+
+// glibc 2.44's `strerror` text for the Linux errnos `ErrorKind` names no kind for (its `Display`
+// for the named ones), as Rust 1.99.1's `io::Error::from_raw_os_error(n)` showed them for every
+// `n` in 0..=140 (spikes/r10620-io/README.md); `None` past glibc's table.
+fn strerror(n: Int) -> Option<Str> {
+    let t = match n {
+        0 => "Success",
+        3 => "No such process",
+        6 => "No such device or address",
+        7 => "Argument list too long",
+        8 => "Exec format error",
+        10 => "No child processes",
+        14 => "Bad address",
+        15 => "Block device required",
+        19 => "No such device",
+        23 => "Too many open files in system",
+        25 => "Inappropriate ioctl for device",
+        26 => "Text file busy",
+        31 => "Too many links",
+        33 => "Numerical argument out of domain",
+        35 => "Resource deadlock avoided",
+        37 => "No locks available",
+        42 => "No message of desired type",
+        43 => "Identifier removed",
+        44 => "Channel number out of range",
+        45 => "Level 2 not synchronized",
+        46 => "Level 3 halted",
+        47 => "Level 3 reset",
+        48 => "Link number out of range",
+        49 => "Protocol driver not attached",
+        50 => "No CSI structure available",
+        51 => "Level 2 halted",
+        52 => "Invalid exchange",
+        53 => "Invalid request descriptor",
+        54 => "Exchange full",
+        55 => "No anode",
+        56 => "Invalid request code",
+        57 => "Invalid slot",
+        59 => "Bad font file format",
+        60 => "Device not a stream",
+        61 => "No data available",
+        62 => "Timer expired",
+        63 => "Out of streams resources",
+        64 => "Machine is not on the network",
+        65 => "Package not installed",
+        66 => "Object is remote",
+        67 => "Link has been severed",
+        68 => "Advertise error",
+        69 => "Srmount error",
+        70 => "Communication error on send",
+        71 => "Protocol error",
+        72 => "Multihop attempted",
+        73 => "RFS specific error",
+        74 => "Bad message",
+        75 => "Value too large for defined data type",
+        76 => "Name not unique on network",
+        77 => "File descriptor in bad state",
+        78 => "Remote address changed",
+        79 => "Can not access a needed shared library",
+        80 => "Accessing a corrupted shared library",
+        81 => ".lib section in a.out corrupted",
+        82 => "Attempting to link in too many shared libraries",
+        83 => "Cannot exec a shared library directly",
+        84 => "Invalid or incomplete multibyte or wide character",
+        85 => "Interrupted system call should be restarted",
+        86 => "Streams pipe error",
+        87 => "Too many users",
+        88 => "Socket operation on non-socket",
+        89 => "Destination address required",
+        90 => "Message too long",
+        91 => "Protocol wrong type for socket",
+        92 => "Protocol not available",
+        93 => "Protocol not supported",
+        94 => "Socket type not supported",
+        96 => "Protocol family not supported",
+        97 => "Address family not supported by protocol",
+        100 => "Network is down",
+        102 => "Network dropped connection on reset",
+        105 => "No buffer space available",
+        106 => "Transport endpoint is already connected",
+        108 => "Cannot send after transport endpoint shutdown",
+        109 => "Too many references: cannot splice",
+        112 => "Host is down",
+        114 => "Operation already in progress",
+        115 => "Operation now in progress",
+        116 => "Stale file handle",
+        117 => "Structure needs cleaning",
+        118 => "Not a XENIX named type file",
+        119 => "No XENIX semaphores available",
+        120 => "Is a named type file",
+        121 => "Remote I/O error",
+        123 => "No medium found",
+        124 => "Wrong medium type",
+        126 => "Required key not available",
+        127 => "Key has expired",
+        128 => "Key has been revoked",
+        129 => "Key was rejected by service",
+        130 => "Owner died",
+        131 => "State not recoverable",
+        132 => "Operation not possible due to RF-kill",
+        133 => "Memory page has hardware error",
+        _ => return None,
+    };
+    Some(t)
+}
+
+impl Eq for ErrorKind = DeriveEq;
+
+impl Display for ErrorKind {
+    fn fmt(&self) with Fmt {
+        match self.description() {
+            Some(t) => put_str(t),
+            None => {
+                put_str("Unknown error ");
+                if let Some(n) = self.errno() { n.fmt() }
+            },
+        }
+    }
+}
+
+/// `r` with its errno made an [`ErrorKind`]: how std turns the answer of a device op, or of an op
+/// of `Fs`, `Net`, `Stdin` or `Env`, which answer the kernel's number, into its own.
+pub fn kinded<T: linear>(r: Result<T, Int>) -> Result<T, ErrorKind> {
+    match r {
+        Ok(x) => Ok(x),
+        Err(e) => Err(ErrorKind::from_errno(e)),
+    }
+}
+
+/// [`kinded`] of a count a device op answers for a view of `cap` bytes: a count past `cap` is
+/// the device's fault, `InputOutputError` (decision 10505), so a caller may slice by the count.
+pub fn kinded_count(
+    r: Result<usize, Int>,
+    cap: usize,
+) -> Result<usize, ErrorKind> ensures Ok(n) => n <= cap {
+    match r {
+        Ok(n) => if n <= cap { Ok(n) } else { Err(InputOutputError) },
+        Err(e) => Err(ErrorKind::from_errno(e)),
+    }
+}
+
+// Decisions 10741-10744. Generic over what a custom error carries, where Rust's boxes a
+// `dyn Error`: a `Str` keeps the error `copy` and allocation-free (Rust's internal
+// `const_error!`), so `unwrap` and `expect` take it, while an owned `String` or error value
+// frees, which `Result::expect` refuses (docs/research/std-rough-edges.md E1).
+/// Rust's `io::Error`: an [`ErrorKind`], or a kind and a value `M` that says more. `?` makes the
+/// first from an `Err(kind)` where the function answers `Result<T, Error<M>>`, so a device's
+/// errors pass up unchanged beside the program's own, `Error::new(InvalidData, "bad header")`.
+/// `M` is a `Str` for a fixed message (the error is then `copy`), a `String` in any region for a
+/// built one, or an error type of the program's own, as Rust's `Custom` holds any error; its
+/// `Display` is `M`'s, and an errno's is Rust's, `No such file or directory (os error 2)`.
+pub enum Error<M: linear>: copy {
+    /// An error of kind `k` alone: the OS's errno when `k` has one (Rust's `Os`, as
+    /// `io::Error::from_raw_os_error` makes), a kind with no errno else (Rust's `Simple`, as
+    /// `io::Error::from(kind)` makes).
+    from Kind(ErrorKind),
+    /// A kind and the value that says more (Rust's `Custom`, as `io::Error::new` makes).
+    Custom(ErrorKind, M),
+}
+
+impl<M: linear> Error<M> {
+    /// The error of kind `kind` carrying `error`, Rust's `io::Error::new`.
+    pub fn new(kind: ErrorKind, error: M) -> Error<M> {
+        Custom(kind, error)
+    }
+
+    /// The error of kind `Other` carrying `error`, Rust's `io::Error::other`.
+    pub fn other(error: M) -> Error<M> {
+        Custom(Other, error)
+    }
+
+    /// The error of the errno `code`, Rust's `io::Error::from_raw_os_error`: its kind is
+    /// `ErrorKind::from_errno(code)`, and `raw_os_error()` gives `code` back.
+    pub fn from_raw_os_error(code: Int) -> Error<M> {
+        Kind(ErrorKind::from_errno(code))
+    }
+
+    /// Its kind, Rust's `io::Error::kind`.
+    pub fn kind(&self) -> ErrorKind {
+        match self {
+            Kind(k) => *k,
+            Custom(k, _) => *k,
+        }
+    }
+
+    /// The errno, Rust's `io::Error::raw_os_error`: `None` for a custom error and for a kind with
+    /// no errno.
+    pub fn raw_os_error(&self) -> Option<Int> {
+        match self {
+            Kind(k) => k.errno(),
+            Custom(_, _) => None,
+        }
+    }
+
+    /// The value a custom error carries, Rust's `io::Error::get_ref`.
+    pub fn get_ref(&self) -> Option<&M> {
+        match self {
+            Kind(_) => None,
+            Custom(_, m) => Some(m),
+        }
+    }
+
+    /// The value a custom error carries, to change, Rust's `io::Error::get_mut`.
+    pub fn get_mut(&mut self) -> Option<&mut M> {
+        match self {
+            Kind(_) => None,
+            Custom(_, m) => Some(m),
+        }
+    }
+
+    /// The value a custom error carries, the error consumed, Rust's `io::Error::into_inner`.
+    pub fn into_inner(self) -> Option<M> {
+        match self {
+            Kind(_) => None,
+            Custom(_, m) => Some(m),
+        }
+    }
+}
+
+/// Rust's: the carried value's text for a custom error; for a kind, its errno's `strerror` text
+/// and number, `No such file or directory (os error 2)`, or, when it has no errno, the kind's
+/// text, `unexpected end of file`.
+impl<M: Display> Display for Error<M> {
+    fn fmt(&self) with Fmt {
+        match self {
+            Kind(k) => {
+                k.fmt();
+                if let Some(n) = k.errno() {
+                    put_str(" (os error ");
+                    n.fmt();
+                    put_str(")")
+                }
+            },
+            Custom(_, m) => m.fmt(),
+        }
+    }
+}
+
+// The variant, as the derive writes it: `NotFound`, `Uncategorized(71)`.
+impl Debug for ErrorKind = DeriveDebug;
+
+/// As Rust's `io::Error`: `Os { code: 2, kind: NotFound, message: "No such file or directory" }`
+/// for a kind with an errno (`kind: Uncategorized` for an errno with no kind, as Rust writes it),
+/// `Kind(UnexpectedEof)` for a kind without one, `Custom { kind: InvalidData, error: "bad" }`
+/// for a custom error, its value shown by its own `Debug`.
+impl<M: Debug> Debug for Error<M> {
+    fn debug(&self) with Fmt {
+        match self {
+            Error::Kind(k) => match k.errno() {
+                Some(n) => {
+                    put_str("Os { code: ");
+                    n.debug();
+                    put_str(", kind: ");
+                    match k {
+                        ErrorKind::Uncategorized(_) => put_str("Uncategorized"),
+                        _ => k.debug(),
+                    };
+                    put_str(", message: ");
+                    match k.description() {
+                        Some(t) => t.debug(),
+                        None => {
+                            put_str("\"Unknown error ");
+                            n.debug();
+                            put_str("\"")
+                        },
+                    };
+                    put_str(" }")
+                },
+                None => {
+                    put_str("Kind(");
+                    k.debug();
+                    put_str(")")
+                },
+            },
+            Error::Custom(k, m) => {
+                put_str("Custom { kind: ");
+                k.debug();
+                put_str(", error: ");
+                m.debug();
+                put_str(" }")
+            },
+        }
+    }
+}

@@ -1,0 +1,279 @@
+// std::json's typed paths against serde_json 1.0.154: `to_string`, `to_string_pretty` and
+// `to_value` of a derived type, and `from_value` of the values a Rust program read with
+// `from_str::<Value>` then decoded with `from_value::<Point>`, its errors' texts as serde_json
+// printed them, recorded by a Rust program over the crate with the same types derived.
+use std::json::{Json, Error, from_slice, from_value, to_string, to_string_pretty, to_value};
+use std::buf::{Buf};
+use std::codec::{Encode, Decode, Encoder, DeriveEncode, DeriveDecode};
+use std::debug::{Debug, DeriveDebug};
+use std::string::{String, println};
+use std::test::{assert, assert_eq, assert_err, assert_ok};
+
+enum Shape {
+    Dot,
+    Circle(u32),
+    Line(i32, i32),
+}
+
+impl Encode for Shape = DeriveEncode;
+impl Decode for Shape = DeriveDecode;
+impl Debug for Shape = DeriveDebug;
+
+struct Point {
+    y: i64,
+    x: f64,
+    tag: Option<String>,
+    shapes: Buf<Shape>,
+    pair: (u8, Bool),
+    c: char,
+}
+
+impl Encode for Point = DeriveEncode;
+impl Decode for Point = DeriveDecode;
+impl Debug for Point = DeriveDebug;
+
+// A typed value written compact, as `weir run` shows it.
+fn main() with Alloc, Free, Stdout {
+    match to_string(&point()) {
+        Ok(s) => println(&s),
+        Err(e) => println(&e),
+    }
+}
+
+fn point() -> Point with Alloc {
+    let shapes: Buf<Shape> = Buf::new();
+    shapes.push(Shape::Dot);
+    shapes.push(Shape::Circle(7));
+    shapes.push(Shape::Line(1, -2));
+    Point {
+        y: -3,
+        x: 2.5,
+        tag: Some(String::from_str("a\"b")),
+        shapes,
+        pair: (9, true),
+        c: '\u{e9}',
+    }
+}
+
+#[test]
+fn typed_values_write_in_field_order_and_build_sorted() with Alloc, Free, Panic {
+    let p = point();
+    let c = assert_ok(to_string(&p));
+    assert_eq(
+        c.as_bytes(),
+        "{\"y\":-3,\"x\":2.5,\"tag\":\"a\\\"b\",\"shapes\":[\"Dot\",{\"Circle\":7},{\"Line\":[1,-2]}],\"pair\":[9,true],\"c\":\"\u{e9}\"}".as_bytes(),
+    );
+    let pr = assert_ok(to_string_pretty(&p));
+    assert_eq(
+        pr.as_bytes(),
+        "{\n  \"y\": -3,\n  \"x\": 2.5,\n  \"tag\": \"a\\\"b\",\n  \"shapes\": [\n    \"Dot\",\n    {\n      \"Circle\": 7\n    },\n    {\n      \"Line\": [\n        1,\n        -2\n      ]\n    }\n  ],\n  \"pair\": [\n    9,\n    true\n  ],\n  \"c\": \"\u{e9}\"\n}".as_bytes(),
+    );
+    let v = assert_ok(to_value(&p));
+    let s = String::new();
+    s.push_fmt(&v);
+    assert_eq(
+        s.as_bytes(),
+        "{\"c\":\"\u{e9}\",\"pair\":[9,true],\"shapes\":[\"Dot\",{\"Circle\":7},{\"Line\":[1,-2]}],\"tag\":\"a\\\"b\",\"x\":2.5,\"y\":-3}".as_bytes(),
+    );
+    let back: Point = assert_ok(from_value(&v));
+    assert_eq(back.y, -3);
+    assert_eq(back.c, '\u{e9}');
+    assert_eq(back.shapes.len(), 3);
+}
+
+// A map with an integer key, then one whose key is a pair, then a float key, written by hand as
+// serde writes a map.
+struct Keys {
+    kind: u8,
+}
+
+impl Encode for Keys {
+    fn encode(&self) with Encoder {
+        Encoder.begin_map(2);
+        Encoder.key();
+        if self.kind == 0 {
+            Encoder.write_u32(10)
+        } else if self.kind == 1 {
+            (1u8, 2u8).encode()
+        } else if self.kind == 2 {
+            Encoder.write_f64(0.0 / 0.0)
+        } else {
+            Encoder.write_f64(1e16)
+        };
+        Encoder.value();
+        Encoder.write_bool(true);
+        Encoder.key();
+        Encoder.write_u32(2);
+        Encoder.value();
+        Encoder.write_bool(false);
+        Encoder.end_map()
+    }
+}
+
+fn text_of_err(e: &Error) -> String with Alloc {
+    let s = String::new();
+    s.push_fmt(e);
+    s
+}
+
+#[test]
+fn map_keys_are_strings_or_errors() with Alloc, Free, Panic {
+    let c = assert_ok(to_string(&Keys { kind: 0 }));
+    assert_eq(c.as_bytes(), b"{\"10\":true,\"2\":false}");
+    let v = assert_ok(to_value(&Keys { kind: 0 }));
+    assert_eq(assert_ok(to_string(&v)).as_bytes(), b"{\"10\":true,\"2\":false}");
+    let f = assert_ok(to_string(&Keys { kind: 3 }));
+    assert_eq(f.as_bytes(), b"{\"1e+16\":true,\"2\":false}");
+    let e = assert_err(to_string(&Keys { kind: 1 }));
+    assert_eq(text_of_err(&e).as_bytes(), b"key must be a string");
+    let e2 = assert_err(to_value(&Keys { kind: 1 }));
+    assert_eq(text_of_err(&e2).as_bytes(), b"key must be a string");
+    let e3 = assert_err(to_string(&Keys { kind: 2 }));
+    assert_eq(text_of_err(&e3).as_bytes(), b"float key must be finite (got NaN or +/-inf)");
+    let e4 = assert_err(to_value(&Keys { kind: 2 }));
+    assert_eq(text_of_err(&e4).as_bytes(), b"float key must be finite (got NaN or +/-inf)");
+    let t = assert_ok(to_string(&(0.0 / 0.0, 1e16, -0.0, 1.5f32)));
+    assert_eq(t.as_bytes(), b"[null,1e+16,-0.0,1.5]");
+}
+
+// The error `from_value::<Point>` gives for the text `src`.
+fn point_fails(src: Str, want: Str) with Alloc, Free, Panic {
+    let v = assert_ok(from_slice(src.as_bytes()));
+    let r: Result<Point, Error> = from_value(&v);
+    let e = assert_err(r);
+    assert_eq(text_of_err(&e).as_bytes(), want.as_bytes());
+}
+
+#[test]
+fn from_value_reads_fields_by_name() with Alloc, Free, Panic {
+    let v = assert_ok(
+        from_slice(
+            b"{\"x\":2.5,\"shapes\":[],\"pair\":[9,true],\"c\":\"\\u00e9\",\"y\":4,\"extra\":[1,{}]}",
+        ),
+    );
+    let p: Point = assert_ok(from_value(&v));
+    assert_eq(p.y, 4);
+    assert(p.tag.is_none(), "a missing Option is None");
+    assert_eq(p.pair.0, 9);
+}
+
+#[test]
+fn from_value_errors_read_as_serde_json_words_them() with Alloc, Free, Panic {
+    point_fails(
+        "{\"y\":\"a\",\"x\":2.5,\"shapes\":[],\"pair\":[9,true],\"c\":\"e\"}",
+        "invalid type: string \"a\", expected i64",
+    );
+    point_fails(
+        "{\"y\":\"a\\\"b\\n\",\"x\":2.5,\"shapes\":[],\"pair\":[9,true],\"c\":\"e\"}",
+        "invalid type: string \"a\\\"b\\n\", expected i64",
+    );
+    point_fails("{\"x\":2.5,\"shapes\":[],\"pair\":[9,true],\"c\":\"e\"}", "missing field `y`");
+    point_fails(
+        "{\"y\":1,\"x\":null,\"shapes\":[],\"pair\":[9,true],\"c\":\"e\"}",
+        "invalid type: null, expected f64",
+    );
+    point_fails(
+        "{\"y\":1,\"x\":1,\"shapes\":[{\"Circle\":5000000000}],\"pair\":[9,true],\"c\":\"e\"}",
+        "invalid value: integer `5000000000`, expected u32",
+    );
+    point_fails(
+        "{\"y\":1,\"x\":1,\"shapes\":[{\"Circle\":-1}],\"pair\":[9,true],\"c\":\"e\"}",
+        "invalid value: integer `-1`, expected u32",
+    );
+    point_fails(
+        "{\"y\":1,\"x\":1,\"shapes\":[{\"Circle\":1.5}],\"pair\":[9,true],\"c\":\"e\"}",
+        "invalid type: floating point `1.5`, expected u32",
+    );
+    point_fails(
+        "{\"y\":18446744073709551615,\"x\":1,\"shapes\":[],\"pair\":[9,true],\"c\":\"e\"}",
+        "invalid value: integer `18446744073709551615`, expected i64",
+    );
+    point_fails(
+        "{\"y\":1,\"x\":1,\"tag\":7,\"shapes\":[],\"pair\":[9,true],\"c\":\"e\"}",
+        "invalid type: integer `7`, expected a string",
+    );
+}
+
+#[test]
+fn variant_errors_read_as_serde_json_words_them() with Alloc, Free, Panic {
+    point_fails(
+        "{\"y\":1,\"x\":1,\"shapes\":[\"Square\"],\"pair\":[9,true],\"c\":\"e\"}",
+        "unknown variant `Square`, expected one of `Dot`, `Circle`, `Line`",
+    );
+    point_fails(
+        "{\"y\":1,\"x\":1,\"shapes\":[\"Circle\"],\"pair\":[9,true],\"c\":\"e\"}",
+        "invalid type: unit variant, expected newtype variant",
+    );
+    point_fails(
+        "{\"y\":1,\"x\":1,\"shapes\":[{\"Dot\":1}],\"pair\":[9,true],\"c\":\"e\"}",
+        "invalid type: integer `1`, expected unit",
+    );
+    point_fails(
+        "{\"y\":1,\"x\":1,\"shapes\":[{\"Line\":[1]}],\"pair\":[9,true],\"c\":\"e\"}",
+        "invalid length 1, expected tuple variant Shape::Line with 2 elements",
+    );
+    point_fails(
+        "{\"y\":1,\"x\":1,\"shapes\":[{\"Line\":[1,2,3]}],\"pair\":[9,true],\"c\":\"e\"}",
+        "invalid length 3, expected fewer elements in array",
+    );
+    point_fails(
+        "{\"y\":1,\"x\":1,\"shapes\":[{\"Line\":[]}],\"pair\":[9,true],\"c\":\"e\"}",
+        "invalid type: null, expected tuple variant Shape::Line",
+    );
+    point_fails(
+        "{\"y\":1,\"x\":1,\"shapes\":[{\"Line\":5}],\"pair\":[9,true],\"c\":\"e\"}",
+        "invalid type: integer `5`, expected tuple variant",
+    );
+    point_fails(
+        "{\"y\":1,\"x\":1,\"shapes\":[{\"Dot\":null,\"Circle\":1}],\"pair\":[9,true],\"c\":\"e\"}",
+        "invalid value: map, expected map with a single key",
+    );
+    point_fails(
+        "{\"y\":1,\"x\":1,\"shapes\":[5],\"pair\":[9,true],\"c\":\"e\"}",
+        "invalid type: integer `5`, expected string or map",
+    );
+}
+
+#[test]
+fn container_errors_read_as_serde_json_words_them() with Alloc, Free, Panic {
+    point_fails(
+        "{\"y\":1,\"x\":1,\"shapes\":{},\"pair\":[9,true],\"c\":\"e\"}",
+        "invalid type: map, expected a sequence",
+    );
+    point_fails(
+        "{\"y\":1,\"x\":1,\"shapes\":[],\"pair\":[9],\"c\":\"e\"}",
+        "invalid length 1, expected a tuple of size 2",
+    );
+    point_fails(
+        "{\"y\":1,\"x\":1,\"shapes\":[],\"pair\":[9,true,3],\"c\":\"e\"}",
+        "invalid length 3, expected fewer elements in array",
+    );
+    point_fails(
+        "{\"y\":1,\"x\":1,\"shapes\":[],\"pair\":[256,true],\"c\":\"e\"}",
+        "invalid value: integer `256`, expected u8",
+    );
+    point_fails(
+        "{\"y\":1,\"x\":1,\"shapes\":[],\"pair\":[9,true],\"c\":\"ab\"}",
+        "invalid value: string \"ab\", expected a character",
+    );
+    point_fails(
+        "{\"y\":1,\"x\":1,\"shapes\":[],\"pair\":[9,true],\"c\":5}",
+        "invalid type: integer `5`, expected a character",
+    );
+    point_fails("5", "invalid type: integer `5`, expected struct Point");
+    point_fails("null", "invalid type: null, expected struct Point");
+    point_fails("\"s\"", "invalid type: string \"s\", expected struct Point");
+    point_fails("1e16", "invalid type: floating point `1e+16`, expected struct Point");
+}
+
+#[test]
+fn json_decodes_through_codec_readers() with Alloc, Free, Panic {
+    let v: Json = assert_ok(
+        from_value(&assert_ok(from_slice(b"{\"b\":[1,-2,2.5,null,true,\"s\"],\"a\":{}}"))),
+    );
+    assert_eq(assert_ok(to_string(&v)).as_bytes(), b"{\"a\":{},\"b\":[1,-2,2.5,null,true,\"s\"]}");
+}
+
+//> {"y":-3,"x":2.5,"tag":"a\"b","shapes":["Dot",{"Circle":7},{"Line":[1,-2]}],"pair":[9,true],"c":"é"}
+//> outcome: value ()
+//> trace:

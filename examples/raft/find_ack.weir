@@ -1,0 +1,23 @@
+// The seeded bug `AckBeforeSync`: a follower acknowledges entries before syncing them, crashes
+// and loses them after the leader counted it. Scenario: one failure in a hundred network ops,
+// and a failure between two nodes cuts their link for 30 ticks. Leader L sends entry E to F and
+// G; G's link is cut; F acknowledges E before its sync, the sync fails and F crashes, losing E; L
+// counts F and commits E; G times out through the cut, F grants it its vote, and G leads without
+// E. Two rare arms, both faults: coins `136,138` (docs/research/explore-steer.md §1). `weir
+// explore --stop-on-failure --max-fuel 50000000 --grow 1 --deviations 2
+// examples/raft/find_ack.weir` finds it at path 1133 (explore-steer.md §6); enumerating, its
+// pairs lie near path 24 500. `-- clean` searches the same scenario without the bug.
+use std::sim::{Draws, FAULT};
+use bugs::{Bug};
+use search::{session, scenario, unless_clean};
+
+fn main() -> Int with Alloc, Loopback, Panic, Lock, Env {
+    let sc = scenario(unless_clean(Bug::AckBeforeSync));
+    sc.net.fail = 1;
+    sc.net.cut = 30;
+    let n = session(sc, Draws::Scope(2, FAULT));
+    if n > 0 { 1 } else { 0 }
+}
+
+//> outcome: value 1
+//> trace:

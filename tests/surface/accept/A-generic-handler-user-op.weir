@@ -1,0 +1,57 @@
+// surface-only A-generic-handler-user-op ✅ a program's own `struct Op` sits beside `std::durable::Durable`, whose clause's `Op` is `std::effect::Op` and whose elaboration names it by path: the first run performs both `accrue`s and journals them in an in-memory file, the second answers both from the journal (surface.md §3, decision 5030)
+//~ OUTCOME value 4242
+//~ TRACE accrue, accrue
+use std::durable::{Durable, JournalFile, Position, open_journal};
+use std::fs::{Fs, Dir};
+use std::memfs::{MemFs, root};
+
+// The program's own `Op`: one step of a calculator.
+struct Op {
+    a: Int,
+}
+
+effect Calc default portable migrates cross {
+    once fn accrue(n: Int) -> Int;
+}
+
+handler Acc(total: Atomic<Int>): shared for Calc {
+    tail fn accrue(n) {
+        event("accrue");
+        self.total.fetch_add(n, SeqCst) +% n
+    }
+}
+
+fn steps(x: Op, y: Op) -> Int with Calc {
+    accrue(x.a);
+    accrue(y.a)
+}
+
+fn run(d: &Dir, x: Op, y: Op) -> Int with Fs, Alloc portable, Panic {
+    match open_journal(d, b"calc.journal") {
+        Ok(f) => {
+            let pos = Position::new();
+            let r = with JournalFile(&f, &pos) {
+                with Acc(atomic(0)) { with Durable::<Calc> { steps(x, y) } }
+            };
+            let c = f.close();
+            r
+        },
+        Err(_) => -1,
+    }
+}
+
+fn main() -> Int with Alloc, Loopback, Panic {
+    let out = atomic(0);
+    with MemFs(slots()) {
+        match root() {
+            Ok(d) => {
+                let first = run(&d, Op { a: 40 }, Op { a: 2 });
+                let second = run(&d, Op { a: 40 }, Op { a: 2 });
+                out.store(first *% 100 +% second, SeqCst);
+            },
+            Err(_) => event("no root"),
+        }
+    };
+    out.load(SeqCst)
+}
+//~ WARNING S-UnusedVar @36

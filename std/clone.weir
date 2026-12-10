@@ -1,0 +1,83 @@
+// Decisions 4488, 5350.
+//! Duplicating values: [`Clone`]. A `copy` value is duplicated by naming it; `clone` is for the
+//! rest, a value that owns memory (`String`, `Box<T>`, `Buf<T>`, `Deque<T>`, `HashMap<K, V>`),
+//! whose clone owns fresh memory of its own. Allocating is an effect, so `clone` asks for
+//! `Alloc`, which serves the region `self` is in: the clone lives where the original does.
+//! `x.clone()` of a value whose type names its region (`Buf<T> in heap`, `Box<T> in r`) takes the
+//! `Alloc` serving that region, so code holding only `Alloc in heap` clones a heap value; at a
+//! bare type parameter `T` the type names none, and the clone takes the caller's. A collection's
+//! clone clones each element (`std::buf`, `std::deque`, `std::map`).
+//!
+//! Every program loads this module (through `std::tuple`), so `x.clone()` needs no `use`; a bound
+//! `T: Clone` does. Your own types implement it with a derive, `impl Clone for Entry =
+//! DeriveClone;` (each field cloned), or `impl Clone for Point = CopyClone;` for a `copy` type,
+//! or by writing `clone`.
+
+/// A value that can be duplicated: `clone` makes an independent value equal to `self`, owning
+/// memory of its own where `self` owns some.
+pub trait Clone {
+    /// A duplicate of `self`, allocated by the `Alloc` serving `self`'s region.
+    fn clone(&self) -> Self with Alloc;
+}
+
+/// The clone of a `copy` type: the value itself, allocating nothing. Install it with
+/// `impl Clone for Point = CopyClone;`.
+impl CopyClone<T: copy> Clone for T {
+    fn clone(&self) -> T {
+        *self
+    }
+}
+
+/// Derived clone: the same variant, each field cloned in declaration order. Install it in the
+/// type's module with `impl Clone for Entry = DeriveClone;`; every field type must be [`Clone`].
+impl DeriveClone<T: reflect(Clone)> Clone for T {
+    fn clone(&self) -> T with Alloc {
+        comptime match self { [v](a) => [v] { [f]: a.[f].clone() } }
+    }
+}
+
+impl Clone for Unit = CopyClone;
+impl Clone for Bool = CopyClone;
+impl Clone for Int = CopyClone;
+impl Clone for u8 = CopyClone;
+impl Clone for u16 = CopyClone;
+impl Clone for u32 = CopyClone;
+impl Clone for u64 = CopyClone;
+impl Clone for usize = CopyClone;
+impl Clone for i8 = CopyClone;
+impl Clone for i16 = CopyClone;
+impl Clone for i32 = CopyClone;
+impl Clone for i64 = CopyClone;
+impl Clone for isize = CopyClone;
+impl Clone for f32 = CopyClone;
+impl Clone for f64 = CopyClone;
+impl Clone for Str = CopyClone;
+
+// Written out rather than derived: each variant holds one value, so a clone that fails
+// leaves nothing half-built to drop, which `DeriveClone`, checked once for every type with
+// any number of fields, cannot know (R-DropRow at its `impl … = DeriveClone;`).
+impl<T: Clone> Clone for Option<T> {
+    fn clone(&self) -> Option<T> with Alloc {
+        match self {
+            Some(x) => Some(x.clone()),
+            None => None,
+        }
+    }
+}
+
+impl<T: Clone, E: Clone> Clone for Result<T, E> {
+    fn clone(&self) -> Result<T, E> with Alloc {
+        match self {
+            Ok(x) => Ok(x.clone()),
+            Err(e) => Err(e.clone()),
+        }
+    }
+}
+
+// The pointee cloned into a fresh box in `self`'s region; a failing `Box::new` drops the clone
+// with the installation's `Alloc` (R-Canon clause 11).
+impl<T: Clone> Clone for Box<T> {
+    fn clone(&self) -> Box<T> with Alloc {
+        Box::new((**self).clone())
+    }
+}

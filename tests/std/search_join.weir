@@ -1,0 +1,41 @@
+// `std::task::Join` in searched worlds (`Draws::Search`): three children compute `k * k` and set
+// it, the second after a `yield_now` and the third after a sleep, while the body joins them in
+// the opposite order to their spawn. Every pick among the tasks due at once, every preemption
+// point and every pause after a critical section is a `weir explore` choice within the budget, so
+// a join lands before its child's `set` on some paths and after it on others; on every one the
+// sum is 1 + 4 + 9. Then the same under `net_world`, whose tasks are `Net`'s.
+use std::time::{Clock};
+use std::task::{Join};
+use std::sim::{world, net_world, Draws, Network};
+
+fn main() -> Int with Alloc, Lock, Loopback, Panic {
+    let a: Join<Int> = Join::new();
+    let b: Join<Int> = Join::new();
+    let c: Join<Int> = Join::new();
+    let s = world(0, Draws::Search(3), || {
+        spawn(|| a.set(1));
+        spawn(|| {
+            yield_now();
+            b.set(4)
+        });
+        spawn(|| {
+            Clock.sleep(3);
+            c.set(9)
+        });
+        c.join() +% b.join() +% a.join()
+    });
+    let d: Join<Int> = Join::new();
+    let e: Join<Int> = Join::new();
+    let t = net_world(0, Draws::Search(2), Network { fail: 0, short: 0, latency: 0, cut: 0 }, || {
+        spawn(|| {
+            yield_now();
+            d.set(1)
+        });
+        spawn(|| e.set(4));
+        e.join() +% d.join()
+    });
+    s *% 10 +% t
+}
+
+//> outcome: value 145
+//> trace:

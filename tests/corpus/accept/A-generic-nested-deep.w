@@ -1,0 +1,11 @@
+// corpus.md §5.V A-generic-nested-deep ✅ W-TypeArity, R-TypeBound: a nested generic type is checked once per level
+// A type 64 `Option`s deep, written and inferred. Its well-formedness checks each level's arguments once (decision 564), the argument and parameter types compare in one walk at the invariant `Option` position, and the bound checks of each level walk the arguments without copying them: the check is polynomial in the depth, not 2^64. The result is 1.
+//~ OUTCOME value 1
+fn depth(x: Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Int>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>) -> Int {
+    match x { Some(y) => 1, None => 0 }
+}
+fn main() -> Int {
+    depth(Some<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Int>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>(None<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Int>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>))
+}
+//| fn depth(x: Option<Option<…64 levels…<Int>…>>) -> Int { match x { Some(_) => 1, None => 0 } }
+//| depth(Some(Some(…64 levels…(1)…)))   // value 1

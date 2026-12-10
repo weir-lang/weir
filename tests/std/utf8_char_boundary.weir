@@ -1,0 +1,112 @@
+// `floor_char_boundary` and `ceil_char_boundary` (Rust 1.91's, decision 10703) on a `String`,
+// a `Str` and bytes; `std::utf8::char_count` (decision 10704); `char::is_control` (decision
+// 10705). The boundary table of "a\u{e9}\u{20AC}\u{1F600}b" at every offset to two past the end, the
+// character counts and the control-character answers were printed by Rust
+// 1.101.0-nightly-2026-11-02 (the round's probe /var/tmp/r10620/Text/rp/p.rs:
+// `str::floor_char_boundary`, `String::from_utf8_lossy(b).chars().count()`,
+// `char::is_control`). Over bytes that are not UTF-8, where Rust has no `str`, a boundary is
+// where `chars_lossy` starts a character: checked against its offsets.
+use std::string::{String};
+use std::test::{assert, assert_eq};
+use std::utf8::{ceil_char_boundary, char_count, chars_lossy, floor_char_boundary};
+
+const TEXT: Str = "a\u{e9}\u{20AC}\u{1F600}b";
+
+// Offset `i` of `TEXT` floors to `f` and ceils to `c`, on each of the three.
+fn at(s: &String, i: usize, f: usize, c: usize) with Panic, Alloc {
+    assert_eq(s.floor_char_boundary(i), f);
+    assert_eq(s.ceil_char_boundary(i), c);
+    assert_eq(TEXT.floor_char_boundary(i), f);
+    assert_eq(TEXT.ceil_char_boundary(i), c);
+    assert_eq(floor_char_boundary(TEXT.as_bytes(), i), f);
+    assert_eq(ceil_char_boundary(TEXT.as_bytes(), i), c);
+}
+
+// Over `b`, every offset to one past the end floors and ceils to the nearest offset
+// `chars_lossy` starts a character at (or the end), and `char_count` counts them: `n`.
+fn lossy(b: &[u8], n: usize) with Panic, Alloc {
+    assert_eq(char_count(b), n);
+    let starts = [false; 16];
+    let it = chars_lossy(b);
+    let k = 0usize;
+    while it.offset() < b.len() && it.offset() < 16 {
+        starts[it.offset()] = true;
+        let _ = it.next();
+        k += 1
+    };
+    assert_eq(k, n);
+    for i in 0..b.len() +% 2 {
+        let f = floor_char_boundary(b, i);
+        let c = ceil_char_boundary(b, i);
+        if i >= b.len() {
+            assert_eq(f, b.len());
+            assert_eq(c, b.len());
+        } else {
+            assert(f <= i && i <= c && c <= b.len(), "f <= i <= c");
+            assert(f < 16 && starts[f], "floor starts a character");
+            assert(c == b.len() || c < 16 && starts[c], "ceil starts a character");
+            for j in f +% 1..c { assert(j >= 16 || !starts[j], "nothing starts between") }
+        }
+    }
+}
+
+fn main() -> Int with Panic, Alloc {
+    let s = String::from_str(TEXT);
+    at(&s, 0, 0, 0);
+    at(&s, 1, 1, 1);
+    at(&s, 2, 1, 3);
+    at(&s, 3, 3, 3);
+    at(&s, 4, 3, 6);
+    at(&s, 5, 3, 6);
+    at(&s, 6, 6, 6);
+    at(&s, 7, 6, 10);
+    at(&s, 8, 6, 10);
+    at(&s, 9, 6, 10);
+    at(&s, 10, 10, 10);
+    at(&s, 11, 11, 11);
+    at(&s, 12, 11, 11);
+    at(&s, 13, 11, 11);
+    let e = String::new();
+    assert_eq(e.floor_char_boundary(5), 0);
+    assert_eq(e.ceil_char_boundary(0), 0);
+    lossy(b"", 0);
+    lossy(b"abc", 3);
+    lossy(TEXT.as_bytes(), 5);
+    lossy(b"\xff", 1);
+    lossy(b"a\xffb", 3);
+    lossy(b"a\xc3", 2);
+    lossy(b"\xe2\x82x", 2);
+    lossy(b"\xf0\x9f\x98", 1);
+    lossy(b"\xed\xa0\x80", 3);
+    lossy(b"\xc0\x80", 2);
+    lossy(b"\xf4\x90\x80\x80", 4);
+    lossy(b"ab\xe0\x80", 4);
+    lossy(b"\xe0\xa0\x80\xff", 2);
+    lossy(b"\xf1\x80\x80z", 2);
+    lossy(b"\x80\x80\x80\x80\x80a", 6);
+    lossy(b"\xe2\x82\xac\x80\x80\x80\x80\xe2\x82", 6);
+    control();
+    0
+}
+
+// Rust's `is_control`: general category `Cc`, 65 scalar values, all below U+00A0.
+fn control() with Panic, Alloc {
+    let n = 0usize;
+    for u in 0u32..0x3000u32 {
+        let Some(c) = char::from_u32(u) else { continue };
+        if c.is_control() { n += 1 }
+    };
+    assert_eq(n, 65);
+    assert('\0'.is_control() && '\t'.is_control() && '\n'.is_control(), "C0");
+    assert('\x1F'.is_control() && '\x7F'.is_control(), "US and DEL");
+    assert('\u{80}'.is_control() && '\u{9F}'.is_control(), "C1");
+    assert(!' '.is_control() && !'~'.is_control() && !'\u{A0}'.is_control(), "printable");
+    assert(!'\u{AD}'.is_control() && !'\u{200B}'.is_control(), "format characters are Cf");
+    assert(
+        !'\u{2028}'.is_control() && !'\u{FEFF}'.is_control() && !'\u{e9}'.is_control(),
+        "others",
+    );
+}
+
+//> outcome: value 0
+//> trace:

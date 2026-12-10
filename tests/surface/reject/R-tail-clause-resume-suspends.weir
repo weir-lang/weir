@@ -1,0 +1,22 @@
+// surface R-tail-clause-resume-suspends
+// `tail` clause `kick` resumes a parked body that suspends on `n`: the S edge escapes the `tail` clause
+//~ ERROR R-Bound @20
+effect Park { linear fn park(); fn kick(); }
+effect Kick { fn kick(); }
+effect Nap { linear fn nap(); }
+handler N for Nap { linear fn nap() cont k { resume k(()) } }
+handler Poker for Kick with s: Park { fn kick() { s.kick() } }
+extern "C-unwind" fn call(f: fn() -> Int) -> Int { f() }
+handler Sched(mut q: Queue<Unit, linear>) for Park {
+    linear fn park() cont k { push(self.q, k) }
+    fn kick() { let k = pop(self.q); resume k(()) }
+    finally[s] {
+        with p = Poker { let f = || -> Int { p.kick(); 0 }; let _r = call(f); () };
+        drop_empty(self.q)
+    }
+}
+fn main() {
+    with n = N {
+        with s = Sched(queue()) { s.park(); event("resumed"); n.nap(); () }
+    }
+}

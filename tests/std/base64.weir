@@ -1,0 +1,155 @@
+// `std::base64` (decisions 7485–7489): RFC 4648 §10's vectors in both alphabets, the lengths,
+// and each error with its position, in short texts (the byte loops) and inside and after a
+// vector step.
+use std::base64::{Alphabet, DecodeError, InvalidByte, InvalidLength, InvalidPadding, Standard, TrailingBits, UrlSafe};
+use std::buf::{Buf};
+use std::string::{String};
+use std::test::{assert, assert_eq};
+
+fn enc(a: Alphabet, b: &[u8]) -> Buf<u8> with Alloc {
+    let out: Buf<u8> = Buf::new();
+    a.encode(b, &mut out);
+    out
+}
+
+fn dec(a: Alphabet, t: &[u8]) -> Result<Buf<u8>, DecodeError> with Alloc {
+    let out: Buf<u8> = Buf::new();
+    a.decode(t, &mut out)?;
+    Ok(out)
+}
+
+// `b` encodes to `t` in `a`, and `t` decodes back to `b`.
+fn both(a: Alphabet, b: &[u8], t: &[u8]) with Panic, Alloc {
+    assert_eq(enc(a, b).as_bytes(), t);
+    let d = dec(a, t).expect("an encoding decodes");
+    assert_eq(d.as_bytes(), b);
+}
+
+fn fails(a: Alphabet, t: &[u8], e: DecodeError) with Panic, Alloc {
+    let Err(got) = dec(a, t) else { Panic.panic("an invalid text decoded") };
+    assert_eq(got, e);
+}
+
+// 64 letters, `c` at `at`.
+fn with_byte(c: u8, at: usize) -> [u8; 64] with Panic {
+    let t = [b'Q'; 64];
+    t[at] = c;
+    t
+}
+
+// The RFC vectors as `main`; the `#[test]`s below run under `weir test`. The value counts the
+// texts round-tripped.
+fn main() -> Int with Alloc, Panic {
+    rfc_vectors();
+    14
+}
+
+#[test]
+fn rfc_vectors() with Panic, Alloc {
+    both(Standard, b"", b"");
+    both(Standard, b"f", b"Zg==");
+    both(Standard, b"fo", b"Zm8=");
+    both(Standard, b"foo", b"Zm9v");
+    both(Standard, b"foob", b"Zm9vYg==");
+    both(Standard, b"fooba", b"Zm9vYmE=");
+    both(Standard, b"foobar", b"Zm9vYmFy");
+    both(UrlSafe, b"", b"");
+    both(UrlSafe, b"f", b"Zg");
+    both(UrlSafe, b"fo", b"Zm8");
+    both(UrlSafe, b"foo", b"Zm9v");
+    both(UrlSafe, b"foob", b"Zm9vYg");
+    both(UrlSafe, b"fooba", b"Zm9vYmE");
+    both(UrlSafe, b"foobar", b"Zm9vYmFy");
+}
+
+#[test]
+fn the_alphabets_differ_in_two_letters() with Panic, Alloc {
+    let b: [u8; 3] = [0xfb, 0xef, 0xff];
+    both(Standard, &b, b"++//");
+    both(UrlSafe, &b, b"--__");
+    fails(Standard, b"--__", InvalidByte(0));
+    fails(UrlSafe, b"++//", InvalidByte(0));
+    // A text long enough for a vector step, its last letters the two that differ.
+    both(
+        Standard,
+        b"0123456789abcdefghijklmnopqrstuvwxyz\xfb\xef\xff",
+        b"MDEyMzQ1Njc4OWFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHl6++//",
+    );
+    both(
+        UrlSafe,
+        b"0123456789abcdefghijklmnopqrstuvwxyz\xfb\xef\xff",
+        b"MDEyMzQ1Njc4OWFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHl6--__",
+    );
+}
+
+#[test]
+fn lengths() with Panic, Alloc {
+    for n in 0..20 {
+        let m = Standard.encoded_len(n).expect("small");
+        assert_eq(m, (n + 2) / 3 * 4);
+        assert_eq(Standard.decoded_len(m), Some(m / 4 * 3));
+        let u = UrlSafe.encoded_len(n).expect("small");
+        assert_eq(u, (n * 4 + 2) / 3);
+        assert_eq(UrlSafe.decoded_len(u), Some(n));
+    }
+    assert_eq(Standard.decoded_len(5), None);
+    assert_eq(UrlSafe.decoded_len(5), None);
+    assert_eq(UrlSafe.decoded_len(6), Some(4));
+    assert_eq(Standard.encoded_len(usize::MAX), None);
+    assert_eq(UrlSafe.encoded_len(usize::MAX / 4 * 3), Some(usize::MAX / 4 * 4));
+}
+
+#[test]
+fn errors_say_where_and_why() with Panic, Alloc {
+    fails(Standard, b"Zm9v!mFy", InvalidByte(4));
+    fails(Standard, b"Zm9v\nmFy", InvalidByte(4));
+    fails(Standard, b"Zg=", InvalidLength(3));
+    fails(Standard, b"Zm9vYg", InvalidLength(6));
+    fails(Standard, b"Zg=a", InvalidPadding(2));
+    fails(Standard, b"Z===", InvalidPadding(1));
+    fails(Standard, b"====", InvalidPadding(0));
+    fails(Standard, b"Zm9v=mFy", InvalidPadding(4));
+    fails(Standard, b"Zg==Zg==", InvalidPadding(2));
+    fails(Standard, b"Zh==", TrailingBits(1));
+    fails(Standard, b"Zm9=", TrailingBits(2));
+    fails(UrlSafe, b"Zg==", InvalidPadding(2));
+    fails(UrlSafe, b"Z", InvalidLength(1));
+    fails(UrlSafe, b"Zm9vY", InvalidLength(5));
+    fails(UrlSafe, b"Zh", TrailingBits(1));
+    fails(UrlSafe, b"Zm9", TrailingBits(2));
+    // The first error wins: a bad byte before a bad length, a bad length before trailing bits.
+    fails(Standard, b"Z!h", InvalidByte(1));
+    fails(Standard, b"Zh=", InvalidLength(3));
+    // Inside a vector step and after it.
+    fails(Standard, &with_byte(b'!', 5), InvalidByte(5));
+    fails(Standard, &with_byte(b'=', 31), InvalidPadding(31));
+    fails(UrlSafe, &with_byte(b'+', 40), InvalidByte(40));
+    fails(Standard, &with_byte(b'=', 61), InvalidPadding(61));
+    let ok = dec(Standard, &with_byte(b'=', 63)).expect("one `=` ends a text");
+    assert_eq(ok.len(), 47);
+    let t = with_byte(b'=', 63);
+    t[62] = b'B';
+    fails(Standard, &t, TrailingBits(62));
+}
+
+#[test]
+fn a_failed_decode_leaves_the_buffer() with Panic, Alloc {
+    let out: Buf<u8> = Buf::new();
+    out.extend_from_bytes(b"kept");
+    assert(Standard.decode(&with_byte(b'*', 50), &mut out).is_err(), "a `*` decoded");
+    assert_eq(out.as_bytes(), b"kept");
+    Standard.decode(b"Zm9v", &mut out).expect("decodes");
+    assert_eq(out.as_bytes(), b"keptfoo");
+    Standard.encode(b"!", &mut out);
+    assert_eq(out.as_bytes(), b"keptfooIQ==");
+}
+
+#[test]
+fn errors_display() with Panic, Alloc {
+    let s = String::new();
+    s.push_fmt(&InvalidByte(4));
+    assert_eq(s.as_bytes(), b"invalid base64 byte at 4");
+}
+
+//> outcome: value 14
+//> trace:

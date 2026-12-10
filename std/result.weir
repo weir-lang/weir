@@ -1,0 +1,453 @@
+// Decision 4230; combinators take callback parameters, decision 5010 (revising 4410); 10488.
+//! `Result<T, E>`'s methods. `Result` is the prelude's enum; its inherent methods are this
+//! module's, which every program loads, so `r.is_ok()` needs no `use`. Only `unwrap`, `expect`,
+//! `unwrap_err` and `expect_err` can panic: their rows ask for `Panic`, and the side they drop
+//! must be [`std::debug::Debug`], whose text the root's halt shows as Rust's does:
+//! `f().expect("no config")` on an `Err(NotFound)` halts with `no config: NotFound`, and a handler
+//! of the `Panic` sees `no config`. The combinators call their closure before returning, so they
+//! take it as a callback parameter (`f: fn(T) -> U`, design.md §3.6): the closure performs the
+//! capabilities in scope where it is written, and the combinators' own rows stay empty.
+//! `std::string` prints a result as it is written, `Ok(3)` or `Err(e)`.
+//!
+//! A function that can fail returns a `Result`; `?` in a function returning one passes an `Err`
+//! on, so `total(30, 200)` stops at `age(200)`:
+//!
+//! ```weir
+//! use std::string::{println};
+//!
+//! fn age(n: Int) -> Result<Int, Str> {
+//!     if n < 0 { Err("negative") } else if n > 150 { Err("too old") } else { Ok(n) }
+//! }
+//!
+//! fn total(a: Int, b: Int) -> Result<Int, Str> {
+//!     Ok(age(a)? +% age(b)?)
+//! }
+//!
+//! fn main() with Stdout {
+//!     println(&total(30, 40));
+//!     println(&total(30, 200));
+//! }
+//!
+//! //> Ok(70)
+//! //> Err(too old)
+//! //> outcome: value ()
+//! //> trace:
+//! ```
+//!
+//! An error of another type converts on `?` through a `from` variant of the function's own error
+//! type, declared once on the enum (Rust's `#[from]`), so no `map_err` restates it:
+//!
+//! ```weir
+//! use std::string::{println};
+//!
+//! enum AgeError: copy {
+//!     TooOld,
+//! }
+//!
+//! enum FormError: copy {
+//!     from Age(AgeError),
+//!     Blank,
+//! }
+//!
+//! fn age(n: Int) -> Result<Int, AgeError> {
+//!     if n > 150 { Err(TooOld) } else { Ok(n) }
+//! }
+//!
+//! fn form(name: Str, n: Int) -> Result<Int, FormError> {
+//!     if name.len() == 0 { return Err(Blank) };
+//!     Ok(age(n)?)
+//! }
+//!
+//! fn main() with Stdout {
+//!     let said = match form("ada", 200) {
+//!         Ok(_) => "accepted",
+//!         Err(Age(_)) => "the age is wrong",
+//!         Err(Blank) => "the name is blank",
+//!     };
+//!     println(&said);
+//! }
+//!
+//! //> the age is wrong
+//! //> outcome: value ()
+//! //> trace:
+//! ```
+//!
+//! A method that drops the side it does not answer (`ok` drops the error, `unwrap_or` the
+//! error or the default, `expect` the error it shows) drops it with no capability, so it serves
+//! payloads that free no memory: a drop that takes the `Free` a type argument needs cannot be
+//! written yet (decision 8984). For a `String` or a `Box` on that side, write a `match`, or the
+//! `_else` form, which hands the value to its closure.
+use clone::{Clone};
+use debug::{Debug, debugged};
+use default::{Default};
+use string::{render};
+
+impl<T: linear, E: linear> Result<T, E> {
+    /// Whether it is `Ok`.
+    pub fn is_ok(&self) -> Bool {
+        match &*self {
+            Ok(_) => true,
+            Err(_) => false,
+        }
+    }
+
+    /// Whether it is `Err`.
+    pub fn is_err(&self) -> Bool {
+        match &*self {
+            Ok(_) => false,
+            Err(_) => true,
+        }
+    }
+
+    /// A borrow of the value or of the error.
+    pub fn as_ref(&self) -> Result<&T, &E> {
+        match &*self {
+            Ok(x) => Ok(x),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// A mutable borrow of the value or of the error.
+    pub fn as_mut(&mut self) -> Result<&mut T, &mut E> {
+        match &mut *self {
+            Ok(x) => Ok(x),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// `f(x)` of the value, else `d(e)` of the error; exactly one of them runs.
+    pub fn map_or_else<U: linear>(self, d: fn(E) -> U, f: fn(T) -> U) -> U {
+        match self {
+            Ok(x) => f(x),
+            Err(e) => d(e),
+        }
+    }
+
+    /// Itself, after `f` has seen the value if it is `Ok`. `f` may suspend but not abort
+    /// (`within edges {S}`): the result is held across the call.
+    pub fn inspect(self, f: fn(&T) within edges {S}) -> Result<T, E> {
+        if let Ok(x) = &self { f(x) };
+        self
+    }
+
+    /// Itself, after `f` has seen the error if it is `Err`; `f` may suspend but not abort.
+    pub fn inspect_err(self, f: fn(&E) within edges {S}) -> Result<T, E> {
+        if let Err(e) = &self { f(e) };
+        self
+    }
+
+    /// The value, else what `f` makes of the error; `f` runs only on `Err`.
+    pub fn unwrap_or_else(self, f: fn(E) -> T) -> T {
+        match self {
+            Ok(x) => x,
+            Err(e) => f(e),
+        }
+    }
+
+    /// `Ok(f(x))` of the value `x`; an error is passed on unchanged.
+    pub fn map<U: linear>(self, f: fn(T) -> U) -> Result<U, E> {
+        match self {
+            Ok(x) => Ok(f(x)),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// `Err(f(e))` of the error `e`; a value is passed on unchanged.
+    ///
+    /// A callee's error becomes the function's own before `?` passes it on:
+    ///
+    /// ```weir
+    /// use std::bytes::{parse_int};
+    /// use std::string::{println};
+    ///
+    /// fn port(text: &[u8]) -> Result<Int, Str> {
+    ///     let p = parse_int(text).map_err(|_| "not a number")?;
+    ///     if p < 65536 { Ok(p) } else { Err("out of range") }
+    /// }
+    ///
+    /// fn main() with Stdout {
+    ///     println(&port(b"8080"));
+    ///     println(&port(b"80x"));
+    /// }
+    ///
+    /// //> Ok(8080)
+    /// //> Err(not a number)
+    /// //> outcome: value ()
+    /// //> trace:
+    /// ```
+    pub fn map_err<G: linear>(self, f: fn(E) -> G) -> Result<T, G> {
+        match self {
+            Ok(x) => Ok(x),
+            Err(e) => Err(f(e)),
+        }
+    }
+
+    /// `f(x)` of the value `x`, which may itself fail; an error is passed on unchanged.
+    pub fn and_then<U: linear>(self, f: fn(T) -> Result<U, E>) -> Result<U, E> {
+        match self {
+            Ok(x) => f(x),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// `f(e)` of the error `e`, which may recover; a value is passed on unchanged.
+    pub fn or_else<G: linear>(self, f: fn(E) -> Result<T, G>) -> Result<T, G> {
+        match self {
+            Ok(x) => Ok(x),
+            Err(e) => f(e),
+        }
+    }
+}
+
+impl<T: linear, E: linear> Result<Option<T>, E> {
+    /// `Ok(Some(x))` as `Some(Ok(x))`, `Ok(None)` as `None`, `Err(e)` as `Some(Err(e))`: the
+    /// inverse of `Option::transpose`.
+    pub fn transpose(self) -> Option<Result<T, E>> {
+        match self {
+            Ok(Some(x)) => Some(Ok(x)),
+            Ok(None) => None,
+            Err(e) => Some(Err(e)),
+        }
+    }
+}
+
+impl<T: copy, E: linear> Result<&T, E> {
+    /// A copy of the borrowed value; an error is passed on unchanged.
+    pub fn copied(self) -> Result<T, E> {
+        match self {
+            Ok(x) => Ok(*x),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+impl<T: Clone, E: linear> Result<&T, E> {
+    /// A clone of the borrowed value, made by the `Alloc` serving its region; an error is
+    /// passed on unchanged.
+    pub fn cloned(self) -> Result<T, E> with Alloc {
+        match self {
+            Ok(x) => Ok(x.clone()),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+impl<T: Default, E> Result<T, E> {
+    /// The value, else `T`'s default, made only on `Err` by the `Alloc` in scope; the error is
+    /// dropped.
+    pub fn unwrap_or_default(self) -> T with Alloc {
+        match self {
+            Ok(x) => x,
+            Err(_) => T::default(),
+        }
+    }
+}
+
+impl<T, E> Result<T, E> {
+    /// `other` if it is `Ok`, else its own error; the value and, on `Err`, `other` are dropped.
+    pub fn and<U>(self, other: Result<U, E>) -> Result<U, E> {
+        match self {
+            Ok(_) => other,
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The value, if there is one; the error is dropped.
+    pub fn ok(self) -> Option<T> {
+        match self {
+            Ok(x) => Some(x),
+            Err(_) => None,
+        }
+    }
+
+    /// The error, if there is one; the value is dropped.
+    pub fn err(self) -> Option<E> {
+        match self {
+            Ok(_) => None,
+            Err(e) => Some(e),
+        }
+    }
+
+    /// The value, else `d`; `d` and the error are dropped with no capability, so an owning
+    /// default (`String::new()`) is `unwrap_or_else(|e| …)`.
+    pub fn unwrap_or(self, d: T) -> T {
+        match self {
+            Ok(x) => x,
+            Err(_) => d,
+        }
+    }
+
+    /// `f(x)` of the value, else `d`; `d` or the error is dropped with no capability, so an
+    /// owning default is `map_or_else`.
+    pub fn map_or<U>(self, d: U, f: fn(T) -> U) -> U {
+        match self {
+            Ok(x) => f(x),
+            Err(_) => d,
+        }
+    }
+
+    /// Itself if it is `Ok`, else `o`; the error, and `o` on `Ok`, are dropped.
+    pub fn or<G>(self, o: Result<T, G>) -> Result<T, G> {
+        match self {
+            Ok(x) => Ok(x),
+            Err(_) => o,
+        }
+    }
+
+    /// Whether it is `Ok` and `p` holds of the value; `p` takes the value, an error is dropped.
+    pub fn is_ok_and(self, p: fn(T) -> Bool) -> Bool {
+        match self {
+            Ok(x) => p(x),
+            Err(_) => false,
+        }
+    }
+
+    /// Whether it is `Err` and `p` holds of the error; `p` takes the error, a value is dropped.
+    pub fn is_err_and(self, p: fn(E) -> Bool) -> Bool {
+        match self {
+            Ok(_) => false,
+            Err(e) => p(e),
+        }
+    }
+}
+
+impl<T, E: Debug> Result<T, E> {
+    /// The value; an `Err` panics (`raise`) with ``called `Result::unwrap()` on an `Err` value``,
+    /// and the root's halt adds the error's [`Debug`] text after a colon, as Rust's does. The
+    /// error is dropped before the panic.
+    pub fn unwrap(self) -> T with Panic {panic: raise} {
+        match self {
+            Ok(x) => x,
+            Err(e) => fail_shown("called `Result::unwrap()` on an `Err` value", e),
+        }
+    }
+
+    /// The value; an `Err` panics with the message `m`, and the root's halt reads `m: <error>`,
+    /// the error by its [`Debug`] text as Rust's `expect` shows it. The error is dropped before
+    /// the panic.
+    ///
+    /// The first call answers 42; the second halts with the message, then the error as `{:?}`
+    /// writes it:
+    ///
+    /// ```weir
+    /// use std::bytes::{parse_int};
+    /// use std::debug::{Debug, DeriveDebug};
+    ///
+    /// enum ParseError {
+    ///     Bad(Str),
+    /// }
+    ///
+    /// impl Debug for ParseError = DeriveDebug;
+    ///
+    /// fn parse(s: Str) -> Result<Int, ParseError> {
+    ///     parse_int(s.as_bytes()).map_err(|_| Bad(s))
+    /// }
+    ///
+    /// fn main() -> Int with Panic {
+    ///     parse("42").expect("a number") + parse("4x").expect("a number")
+    /// }
+    ///
+    /// //> outcome: halt "a number: Bad(\"4x\")" at 15:38
+    /// //> trace: fatal:a number: Bad("4x")
+    /// ```
+    ///
+    /// An error that owns memory, a `String`, would need `Free` to be dropped, which `expect`'s
+    /// row does not have, so it is refused (`R-TypeBound`); match it, or map it to one that frees
+    /// nothing, first:
+    ///
+    /// ```weir error R-TypeBound
+    /// use std::string::{String};
+    ///
+    /// fn read() -> Result<Int, String> with Alloc {
+    ///     Err(String::from_str("no such file"))
+    /// }
+    ///
+    /// fn main() -> Int with Alloc, Panic {
+    ///     read().expect("a count")
+    /// }
+    /// ```
+    pub fn expect(self, m: Str) -> T with Panic {panic: raise} {
+        match self {
+            Ok(x) => x,
+            Err(e) => fail_shown(m, e),
+        }
+    }
+}
+
+impl<T: Debug, E> Result<T, E> {
+    /// The error; an `Ok` panics (`raise`) with ``called `Result::unwrap_err()` on an `Ok`
+    /// value``, and the root's halt adds the value's [`Debug`] text after a colon. The value is
+    /// dropped before the panic.
+    pub fn unwrap_err(self) -> E with Panic {panic: raise} {
+        match self {
+            Ok(x) => fail_shown("called `Result::unwrap_err()` on an `Ok` value", x),
+            Err(e) => e,
+        }
+    }
+
+    /// The error; an `Ok` panics with the message `m`, and the root's halt reads `m: <value>`,
+    /// the value by its [`Debug`] text. The value is dropped before the panic.
+    pub fn expect_err(self, m: Str) -> E with Panic {panic: raise} {
+        match self {
+            Ok(x) => fail_shown(m, x),
+            Err(e) => e,
+        }
+    }
+}
+
+// The room for a shown value's text: one byte past the most of a detail the root's halt copies
+// (`panic_detail`, 4096 bytes), so a longer text ends in `…` there.
+const SHOWN: usize = 4097;
+
+// Panics with `m`, the root's halt reading `m: <x's Debug text>` (`panic_detail`); a handler of
+// the `Panic` sees `m`. The text is formatted into the frame, so nothing allocates; `x` is
+// dropped before the `raise`, which an abstract `T` is not held across (R-ShareCap).
+fn fail_shown<T: Debug>(m: Str, x: T) -> ! with Panic {panic: raise} {
+    let w = [0u8; SHOWN];
+    let n = render(&debugged(&x), &mut w, 0);
+    destroy x;
+    panic_detail(m, &w[..if n < SHOWN { n } else { SHOWN }])
+}
+
+// The error of a `Throw<E>` body as a value (decision 4536). `E: owned`: the clause hands the
+// error out past the frame that threw it, so it may borrow nothing. `shared`, so the body may
+// also suspend under a migrating handler (`Fs`) with its `Throw<E>` declared `portable`.
+handler CatchThrow<T: linear, E: owned>: shared for Throw<E> -> Result<T, E> {
+    raise fn throw(e: E) {
+        Err(e)
+    }
+}
+
+/// Runs `f`, answering `Ok` with its result, or `Err(e)` if it throws `e`.
+///
+/// The `Throw<E>` that `e?` and `throw(e)` in `f` use is served here, so
+/// `catch(|| parse(s))` is a `Result` again. The error borrows nothing (`E: owned`).
+///
+/// `?` in a function whose result is no `Result` throws the error through the `Throw<Str>` in its
+/// row, and `catch` at the caller makes it a value again:
+///
+/// ```weir
+/// use std::result::{catch};
+/// use std::string::{println};
+///
+/// fn half(n: Int) -> Result<Int, Str> {
+///     if n % 2 == 0 { Ok(n / 2) } else { Err("odd") }
+/// }
+///
+/// fn quarter(n: Int) -> Int with Throw<Str> {
+///     half(half(n)?)?
+/// }
+///
+/// fn main() with Stdout {
+///     println(&catch(|| quarter(8)));
+///     println(&catch(|| quarter(6)));
+/// }
+///
+/// //> Ok(2)
+/// //> Err(odd)
+/// //> outcome: value ()
+/// //> trace:
+/// ```
+pub fn catch<T: linear, E: owned>(f: fn() -> T with Throw<E> portable) -> Result<T, E> {
+    with CatchThrow { Ok(f()) }
+}

@@ -1,0 +1,61 @@
+// `std::sim::world` as an executor (systems.md §13.2's `sim_sleep`): tasks sleep in virtual
+// time, wake in deadline order, and the clock moves only while every task waits.
+use std::time::{Clock};
+use std::task::{Tasks};
+use std::sim::{world, Draws};
+use std::test::{assert_eq};
+
+// Library code: it reaches time only through its row, so it runs the same in a task.
+fn nap(name: Str, d: Int) with Clock {
+    Clock.sleep(d);
+    event(name)
+}
+
+// A task that starts another and then sleeps past it.
+fn parent() with Tasks {
+    spawn(|| nap("child", 1));
+    Clock.sleep(2);
+    event("parent")
+}
+
+// Two tasks sleep 5 and 3 ticks: they print in deadline order and the clock reads 5 at the end.
+#[test]
+fn sleepers_wake_in_deadline_order() with Alloc, Panic {
+    let t = world(0, Draws::Seed(1), || {
+        spawn(|| nap("five", 5));
+        spawn(|| nap("three", 3));
+        Clock.sleep(5);
+        Clock.now()
+    });
+    assert_eq(t, 5)
+}
+
+fn main() -> Int with Alloc, Panic {
+    // The body sleeps between its tasks: it wakes at 4, between `three` and `five`.
+    let a = world(10, Draws::Seed(7), || {
+        spawn(|| nap("five", 5));
+        spawn(|| nap("three", 3));
+        Clock.sleep(4);
+        event("body");
+        Clock.now()
+    });
+    // A task spawns from a task; a sleep of 0 or less waits for nothing but lets due tasks run.
+    let b = world(0, Draws::Seed(7), || {
+        spawn(|| parent());
+        Clock.sleep(0);
+        event("yielded");
+        Clock.sleep(-4);
+        Clock.now()
+    });
+    // A body that never suspends runs its tasks after it returns, which end at 3: `world`
+    // returns after every task has finished.
+    let c = world(100, Draws::Seed(7), || {
+        spawn(|| nap("late", 3));
+        Clock.now()
+    });
+    event("done");
+    a *% 10000 +% b *% 1000 +% c
+}
+
+//> outcome: value 140100
+//> trace: three, body, five, yielded, child, parent, late, done

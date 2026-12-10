@@ -1,0 +1,83 @@
+// `std::io::LineReader` over a socket (decision 4847), the source std has no buffer for: under
+// `std::sim::net_world` with `Network { short: 60, … }` six in ten `recv` completions bring
+// fewer bytes than were sent, as many as the seed draws, so the lines of a line protocol arrive
+// cut anywhere. The server sends three commands in one `s.send_all` and closes; the client reads
+// them through `read_line(&mut line, |b| recv(&s.fd, b))`, one `recv` per fill, and each line
+// is an event. Whatever the seed cuts, the three lines come out whole, the last without the
+// `\n` it was sent without, and then the end of the stream.
+use std::buf::{Buf};
+use std::bytes::{ends_with, trim_end};
+use std::io::{LineReader};
+use std::net::{Addr, Net, Socket, accept, connect, listen, recv, close};
+use std::sim::{net_world, Network, Draws};
+
+const PORT: u16 = 18447;
+
+// Accepts one connection on `l`, which it owns, sends three commands and closes both.
+fn server(l: Fd) with Net portable {
+    {
+        match accept(&l) {
+            Ok(c) => {
+                let s = Socket { fd: c };
+                if s.send_all(b"inc\nset 12\r\nquit").is_err() { event("server failed") }
+            },
+            Err(_) => event("accept failed"),
+        }
+    } on_abort {
+        close(l);
+    };
+    close(l);
+}
+
+// Connects and reads lines to the end of the stream, each an event without its line ending; answers
+// the fills that brought bytes, in the hundreds, plus the lines.
+fn client(port: u16) -> Int with Net portable, Alloc, Free {
+    let Ok(fd) = connect(Addr::loopback(port)) else { return -2 };
+    let s = Socket { fd: fd };
+    let r = LineReader::new();
+    let line: Buf<u8> = Buf::new();
+    let lines = 0;
+    let fills = 0;
+    loop {
+        line.clear();
+        let got = r.read_line(&mut line, |b| {
+            let k = recv(&s.fd, b);
+            if let Ok(n) = k { if n != 0 { fills = fills +% 1 } };
+            k
+        });
+        match got {
+            Ok(true) => {
+                lines +%= 1;
+                if !ends_with(line.as_bytes(), b"\n") { event("no newline:") };
+                event(trim_end(line.as_bytes()))
+            },
+            Ok(false) => break,
+            Err(_) => return -1,
+        }
+    };
+    fills *% 100 +% lines
+}
+
+fn exchange(seed: Int) -> Int with Alloc, Free, Loopback, Panic {
+    net_world(0, Draws::Seed(seed), Network { fail: 0, short: 60, latency: 0, cut: 0 }, || {
+        match listen(Addr::loopback(PORT), 8) {
+            Ok(l) => {
+                spawn(move(l on_abort {
+                    close(l);
+                }) || -> Unit { server(l) });
+                client(PORT)
+            },
+            Err(_) => -3,
+        }
+    })
+}
+
+fn main() -> Int with Alloc, Free, Loopback, Panic {
+    let a = exchange(6);
+    event("|");
+    let b = exchange(5);
+    a *% 10000 +% b
+}
+
+//> outcome: value 3030203
+//> trace: inc, set 12, no newline:, quit, |, inc, set 12, no newline:, quit

@@ -1,0 +1,119 @@
+// `std::cmp::Hasher` is rapidhash's in-memory hasher (research/stdlib.md §3.1): its hashes are
+// the `rapidhash` crate's (`fast::SeedableState::fixed()`, and `RapidSecrets::seed(s)` for
+// `with_seed(s)`), interpreted and native alike; seeds change them; and keys built to collide
+// under FNV-1a for every seed, the hasher `std::cmp` had before, do not collide under it.
+// Each check that holds adds its bit; all twelve hold.
+use std::cmp::{Hasher};
+use std::map::{HashMap};
+use std::buf::{Buf};
+use std::sim::{SimRandom};
+use std::rand::{Random, OsRandom};
+
+fn bit(c: Bool, k: Int) -> Int {
+    if c { k } else { 0 }
+}
+
+// A map keyed from `Random` holds every key it is given.
+fn randomized() -> Bool with Alloc, Random {
+    let r: HashMap<u64, u64> = HashMap::new_randomized();
+    for k in 0..100 { r.insert(k, k *% 3) };
+    let ok = r.len() == 100 && got(r.get(&40)) == 120;
+    destroy r;
+    ok
+}
+
+fn got(o: Option<&u64>) -> u64 {
+    let Some(v) = o else { return 0 };
+    *v
+}
+
+// The hash of the words `ws` under `h`.
+fn words(h: Hasher, ws: &Buf<u64>) -> u64 {
+    let g = h;
+    for i in 0..ws.len() { g.write_u64(ws[i]) };
+    g.finish()
+}
+
+fn upto(n: u64) -> Buf<u64> with Alloc {
+    let b = Buf::new();
+    for x in 1..n +% 1 { b.push(x) };
+    b
+}
+
+// FNV-1a over words, seeded as `std::cmp::Hasher::with_seed` was.
+fn fnv(seed: u64, k: &Buf<u64>) -> u64 {
+    let h = (14695981039346656037 ^ seed) *% 1099511628211;
+    h ^= k.len().wrap::<u64>();
+    h *%= 1099511628211;
+    for i in 0..k.len() { h = (h ^ k[i]) *% 1099511628211 };
+    h
+}
+
+// Key `m` of 64: six pairs of words, pair `i`'s top bits flipped when bit `i` of `m` is set.
+// FNV multiplies by an odd prime, so a flipped top bit stays the top bit alone, and the pair's
+// second flip cancels it: every key leaves FNV in the same state, whatever the seed.
+fn key(m: u64) -> Buf<u64> with Alloc {
+    let b = Buf::new();
+    for i in 0..6 {
+        let t = ((m >> i) & 1) *% 9223372036854775808;
+        b.push((i *% 2 +% 11) ^ t);
+        b.push((i *% 2 +% 12) ^ t);
+    };
+    b
+}
+
+// How many of the 64 keys' hashes are distinct, under `seed`'s FNV (`old`) or `h`.
+fn distinct(old: Bool, seed: u64, h: Hasher) -> Int with Alloc, Panic {
+    let hs: Buf<u64> = Buf::new();
+    for m in 0..64 {
+        let k = key(m);
+        hs.push(if old { fnv(seed, &k) } else { words(h, &k) });
+        destroy k;
+    };
+    hs.sort();
+    let n = 1;
+    for i in 1..hs.len() { if hs[i] != hs[i - 1] { n += 1 } };
+    destroy hs;
+    n
+}
+
+fn main() -> Int with Alloc, Panic, Sys {
+    let one = upto(1);
+    let five = upto(5);
+    let none: Buf<u64> = Buf::new();
+    // The crate's vectors: `fixed` on [], [1] and [1, 2, 3, 4, 5]; seed 42 on [1, 2, 3, 4, 5].
+    let a = bit(words(Hasher::new(), &none) == 4766890152743124950, 1) +% bit(
+        words(Hasher::new(), &one) == 275370920896279860,
+        2,
+    ) +% bit(words(Hasher::new(), &five) == 14894951448146319737, 4) +% bit(
+        words(Hasher::with_seed(42), &five) == 11058728293968459784,
+        8,
+    );
+    // A seed changes the hash.
+    let b = bit(words(Hasher::with_seed(1), &five) != words(Hasher::with_seed(2), &five), 16);
+    // All 64 keys collide under FNV for seeds 0 and 12345; none collide under rapidhash.
+    let c = bit(distinct(true, 0, Hasher::new()) == 1, 32) +% bit(
+        distinct(true, 12345, Hasher::new()) == 1,
+        64,
+    ) +% bit(distinct(false, 0, Hasher::new()) == 64, 128) +% bit(
+        distinct(false, 0, Hasher::with_seed(12345)) == 64,
+        256,
+    );
+    // A seeded map, one seeded from a simulated `Random` and one from the device's entropy
+    // (`OsRandom`; the harness's simulated device gives a fixed stream) hold every key.
+    let m: HashMap<Buf<u64>, u64> = HashMap::with_seed(7);
+    for k in 0..64 { m.insert(key(k), k) };
+    let probe = key(37);
+    let d = bit(m.len() == 64 && got(m.get(&probe)) == 37, 512);
+    let e = with SimRandom(atomic(3)) { bit(randomized(), 1024) };
+    let f = with OsRandom([0u8; 256], 0) { bit(randomized(), 2048) };
+    destroy probe;
+    destroy m;
+    destroy one;
+    destroy five;
+    destroy none;
+    a +% b +% c +% d +% e +% f
+}
+
+//> outcome: value 4095
+//> trace:

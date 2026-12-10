@@ -1,0 +1,117 @@
+// surface-only S-match-guard-parts-below ❌ by value, a guard reading a whole value that an earlier arm took apart is refused when a later arm reads its parts on any path the guard is reached by, whatever node reads them (a guarded arm binding one; a variant, integer, `bool` or struct test of one; a binding of one under a test beside it) and whichever path is lowered first: a later path's refusal was dropped, leaving W-Type and W-Move on the elaborated Core W, or, with only `copy` parts read and a guard not reading the binder, an acceptance that hung on the variants' order (decision 5410)
+//~ ERROR S-Match @44
+//~ ERROR S-Match @53
+//~ ERROR S-Match @62
+//~ ERROR S-Match @71
+//~ ERROR S-Match @80
+//~ ERROR S-Match @89
+//~ ERROR S-Match @98
+//~ ERROR S-Match @107
+struct D {
+    v: Int,
+} drop {
+    event("drop");
+}
+
+struct P {
+    d: D,
+    k: Int,
+}
+
+enum T {
+    A(D),
+    B(Int),
+    C(Bool, D),
+    E(Option<D>),
+    S(P),
+}
+
+enum W {
+    Two(T, Int),
+    Flag(T, Bool),
+}
+
+fn big(t: &T) -> Bool {
+    match t {
+        B(n) => *n > 5,
+        _ => true,
+    }
+}
+
+fn guard_below(t: T) -> Int {
+    match t {
+        B(0) => 0,
+        x if big(x) => 1,
+        A(d) if d.v > 0 => 2,
+        _ => 3,
+    }
+}
+
+fn switch_below(t: T) -> Int {
+    match t {
+        B(0) => 0,
+        x if big(x) => 1,
+        E(Some(_)) => 2,
+        _ => 3,
+    }
+}
+
+fn int_below(t: T) -> Int {
+    match t {
+        A(_) => 0,
+        x if big(x) => 1,
+        B(5) => 2,
+        _ => 3,
+    }
+}
+
+fn bool_below(t: T) -> Int {
+    match t {
+        B(0) => 0,
+        x if big(x) => 1,
+        C(true, _) => 2,
+        _ => 3,
+    }
+}
+
+fn struct_below(t: T) -> Int {
+    match t {
+        B(0) => 0,
+        x if big(x) => 1,
+        S(P { .. }) => 2,
+        _ => 3,
+    }
+}
+
+fn int_beside(w: W) -> Int {
+    match w {
+        Two(B(0), _) => 0,
+        Two(x, _) if big(x) => 1,
+        Two(A(d), 1) => d.v,
+        _ => 3,
+    }
+}
+
+fn bool_beside(w: W) -> Int {
+    match w {
+        Flag(B(0), _) => 0,
+        Flag(x, _) if big(x) => 1,
+        Flag(A(d), true) => d.v,
+        _ => 3,
+    }
+}
+
+fn copy_part_later(t: T) -> Int {
+    match t {
+        S(_) => 0,
+        x if true => 1,
+        B(5) => 2,
+        _ => 3,
+    }
+}
+
+fn main() -> Int {
+    guard_below(B(1)) +% switch_below(B(1)) +% int_below(B(1)) +% bool_below(B(1)) +% struct_below(
+        B(1),
+    ) +% int_beside(Two(B(1), 0)) +% bool_beside(Flag(B(1), false)) +% copy_part_later(B(1))
+}

@@ -1,0 +1,22 @@
+//! Recovering from a panic: [`catch_panic`] runs a function and turns a panic inside it into an
+//! `Err` carrying the panic's message, after unwinding (destructors and guards run).
+//! Without it the root's `Panic` handler is `terminal` and a panic ends the program.
+
+// Recovery from a panic (design §5.4). The root's `Panic` is `terminal`; code that recovers
+// installs a `raise` handler around the work, which `catch_panic` does: a panic in `f` unwinds
+// to it, running destructors and guards on the way, and its message is the `Err`. The callback
+// panics through the `Panic` it is handed, which this handler serves, so the abort ends here:
+// a caller holding a value that needs drop needs no guard for it.
+handler CatchPanic<T: linear> for Panic -> Result<T, Str> {
+    raise fn panic(m: Str) {
+        Err(m)
+    }
+}
+
+/// Runs `f`, answering `Ok` with its result, or `Err(message)` if it panics.
+///
+/// `f`'s `with Panic` is served here, so the panic stops at this call: the unwind runs every
+/// destructor and guard between the panic and here, and the caller needs no guard of its own.
+pub fn catch_panic<T: linear>(f: fn() -> T with Panic) -> Result<T, Str> {
+    with CatchPanic { Ok(f()) }
+}

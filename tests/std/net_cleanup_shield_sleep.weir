@@ -1,0 +1,24 @@
+// `std::net::Evented` cancels a task parked under a key no task wakes once every task waits, and
+// runs its workers again: the cancelled task's cleanup sleeps under `shield`, and the sleep
+// completes, so the cleanup adds both times. At the base the executor's last pass cancelled every
+// op in flight, the shielded sleep's included, and the cancel escaped the `on_abort` block
+// (`violation[cleanup-escape]`, a hole the review found; decision 12902).
+use std::net::{Evented};
+
+fn main() -> Int with Alloc, Reactor, Sys, Threads {
+    let out = atomic(0);
+    with Evented(slots(), 1usize, atomic(false)) {
+        let w = waker();
+        spawn(|| {
+            park(w) on_abort {
+                let _ = out.fetch_add(1, SeqCst);
+                shield { sleep(1000) };
+                let _ = out.fetch_add(10, SeqCst);
+            }
+        })
+    };
+    out.load(SeqCst)
+}
+
+//> outcome: value 11
+//> trace:

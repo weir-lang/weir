@@ -1,0 +1,107 @@
+// surface-only A-slice-pattern-mut-nested ✅ a binder below an element of a `&mut [T]` (a tuple's field, a struct's, an `Option`'s or an enum's payload, an inner array's element) binds `&mut` of that part of the slice's element, which the arm writes through, as Rust's default binding modes give, a guard reading it first; a rest binder the guard does not read beside it (review of round r12553: the element was read by value and the write lost)
+//~ OUTCOME value 2411496051
+struct P: copy {
+    x: u32,
+    y: u32,
+}
+
+enum E: copy {
+    A(u32),
+    B,
+}
+
+fn tuple(w: &mut [(u32, u32)]) -> u32 {
+    match w {
+        [(a, 0), ..] => {
+            *a = 50;
+            1
+        },
+        [(_, b), rest @ ..] => {
+            *b +%= 60;
+            2 +% rest.len().wrap::<u32>()
+        },
+        [] => 0,
+    }
+}
+
+fn last_x(w: &mut [P]) {
+    if let [.., P { x, y: _ }] = w {
+        *x +%= 100;
+    }
+}
+
+fn some(w: &mut [Option<u32>]) {
+    match w {
+        [Some(x), ..] => *x +%= 10,
+        _ => {},
+    }
+}
+
+fn payload(w: &mut [E]) {
+    match w {
+        [A(x), ..] => *x +%= 10,
+        _ => {},
+    }
+}
+
+fn inner(w: &mut [[u32; 2]]) -> u32 {
+    match w {
+        [[a, _], ..] => {
+            *a +%= 1;
+            *a
+        },
+        [] => 0,
+    }
+}
+
+fn guarded(w: &mut [Option<u32>]) -> u32 {
+    match w {
+        [Some(x), r @ ..] if *x % 2 == 1 => {
+            *x +%= 1;
+            r.len().wrap::<u32>()
+        },
+        _ => 0,
+    }
+}
+
+fn pair_guard(w: &mut [(u32, u32)]) -> u32 {
+    match w {
+        [(a, b), ..] if *a > *b => {
+            *a = *b;
+            7
+        },
+        _ => 0,
+    }
+}
+
+fn main() -> u32 {
+    let t: [(u32, u32); 2] = [(5, 0), (6, 1)];
+    let u: [(u32, u32); 1] = [(5, 1)];
+    let r = tuple(&mut t) +% tuple(&mut u) *% 10;
+    let s: [P; 2] = [P { x: 1, y: 2 }, P { x: 3, y: 4 }];
+    last_x(&mut s);
+    let o: [Option<u32>; 2] = [Some(1), None];
+    some(&mut o);
+    let e: [E; 1] = [A(2)];
+    payload(&mut e);
+    let p: [[u32; 2]; 2] = [[3, 0], [4, 5]];
+    let i = inner(&mut p);
+    let ov = match o[0] {
+        Some(v) => v,
+        None => 0,
+    };
+    let ev = match e[0] {
+        A(v) => v,
+        B => 0,
+    };
+    let g: [Option<u32>; 2] = [Some(3), None];
+    let gr = guarded(&mut g);
+    let gv = match g[0] {
+        Some(v) => v,
+        None => 0,
+    };
+    let q: [(u32, u32); 1] = [(9, 2)];
+    let pg = pair_guard(&mut q);
+    let base = r +% t[0].0 *% 100 +% u[0].1 *% 1000 +% s[1].x *% 10000 +% ov +% ev +% i *% 0;
+    base +% p[0][0] *% 100000 +% gr *% 10000000 +% gv *% 100000000 +% q[0].0 *% 1000000000 +% pg
+}

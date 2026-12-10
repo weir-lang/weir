@@ -1,0 +1,243 @@
+// `HashMap<String, Buf<u8>>` against a model: a `Buf` of `(key, value)` pairs scanned linearly by
+// key number (an integer kept beside each key), kept in the map's own entry order (a push for a new
+// key, `swap_remove` for a removal, an order-keeping compaction for `retain`), so every answer and
+// the iteration order are compared exactly. 200 operations (the std suite's million steps hold no
+// more; `weir run tests/std/map_model.weir -- full` runs 12,000 within its hundred million) from a
+// fixed-seed generator over 48 keys mix `insert`, `get_or_insert_with`, `get_or_insert_from`,
+// `get_mut`, `remove`, `remove_entry`, `get`, `get_key_value`, `retain`, `extend`, `drain`,
+// `clone`, `==`, `reserve` and `shrink_to_fit`, through every growth of the table; keys and values
+// own memory, so each moved and dropped one is exercised (the native differential's free oracle
+// checks none leaks). The value is the number of operations and the entries left.
+use std::buf::{Buf};
+use std::cmp::{Eq};
+use std::env::{args_len};
+use std::map::{HashMap};
+use std::string::{String};
+use std::test::{assert, assert_eq};
+
+struct Lcg {
+    s: u64,
+}
+
+impl Lcg {
+    // A draw below `n` (`n > 0`).
+    fn below(&mut self, n: u64) -> u64 with Panic {
+        self.s = self.s *% 6364136223846793005 +% 1442695040888963407;
+        (self.s >> 33) % n
+    }
+}
+
+// An entry of the model.
+struct Pair {
+    id: u64,
+    k: String,
+    v: Buf<u8>,
+}
+
+// Whether two optional buffers are equal; both are destroyed.
+fn owned_eq(a: Option<Buf<u8>>, b: Option<Buf<u8>>) -> Bool with Free {
+    match (a, b) {
+        (Some(x), Some(y)) => x == y,
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+// Whether a lookup's answer is the model's value.
+fn ref_eq(a: Option<&Buf<u8>>, b: Option<&Buf<u8>>) -> Bool {
+    match (a, b) {
+        (Some(x), Some(y)) => x == y,
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+fn key(i: u64) -> String with Alloc {
+    let s = String::from_str("key");
+    s.push_fmt(&i);
+    s
+}
+
+fn value(g: &mut Lcg) -> Buf<u8> with Alloc, Panic {
+    let v: Buf<u8> = Buf::new();
+    for _j in 0..g.below(4) { v.push(g.below(256).wrap::<u8>()) };
+    v
+}
+
+// The model's index of key number `id`, or its length.
+fn at(model: &Buf<Pair>, id: u64) -> usize ensures result <= model.len {
+    for i in 0..model.len() { if model[i].id == id { return i } };
+    model.len()
+}
+
+// The map and the model hold the same entries in the same order.
+fn same(m: &HashMap<String, Buf<u8>>, model: &Buf<Pair>) with Alloc, Panic {
+    assert_eq(m.len(), model.len());
+    let i = 0;
+    for (k, v) in m.iter() {
+        assert(i < model.len(), "the map iterates more entries than it holds");
+        let p = &model[i];
+        assert(k == &p.k, "a key out of order");
+        assert(v == &p.v, "a value out of order");
+        i += 1;
+    };
+    assert_eq(i, model.len());
+    assert_eq(m.keys().count(), model.len());
+    assert_eq(m.values().count(), model.len());
+    for p in model {
+        assert(ref_eq(m.get(&p.k), Some(&p.v)), "a lookup differs from the model");
+        assert(m.contains_key(&p.k), "a key of the model is missing");
+    };
+}
+
+fn main() -> usize with Alloc, Env, Panic {
+    let g = Lcg { s: 20261126 };
+    let m: HashMap<String, Buf<u8>> = HashMap::new();
+    let model: Buf<Pair> = Buf::new();
+    let names: Buf<String> = Buf::new();
+    for j in 0..48 { names.push(key(j)) };
+    let full = args_len() > 0;
+    let steps = if full { 12000 } else { 200 };
+    let every = if full { 400 } else { 100 };
+    for step in 0..steps {
+        let id = g.below(48);
+        let k = names[id.wrap::<usize>()].clone();
+        let i = at(&model, id);
+        let op = g.below(100);
+        if op < 28 {
+            let v = value(&mut g);
+            let old = m.insert(k.clone(), v.clone());
+            if i < model.len() {
+                let p = &mut model[i];
+                assert(owned_eq(old, Some(replace(&mut p.v, v))), "insert's old value differs");
+            } else {
+                assert(old.is_none(), "insert of a new key answered a value");
+                model.push(Pair { id, k: k.clone(), v });
+            }
+        } else if op < 40 {
+            let b = g.below(256).wrap::<u8>();
+            m.get_or_insert_with(k.clone(), || Buf::new()).push(b);
+            if i == model.len() { model.push(Pair { id, k: k.clone(), v: Buf::new() }) };
+            let p = &mut model[i];
+            p.v.push(b);
+        } else if op < 50 {
+            let b = g.below(256).wrap::<u8>();
+            m.get_or_insert_from(&k, |q| (q.clone(), Buf::new())).push(b);
+            if i == model.len() { model.push(Pair { id, k: k.clone(), v: Buf::new() }) };
+            let p = &mut model[i];
+            p.v.push(b);
+        } else if op < 58 {
+            let b = g.below(256).wrap::<u8>();
+            if let Some(v) = m.get_mut(&k) {
+                assert(i < model.len(), "get_mut found a key the model lacks");
+                v.push(b);
+                let p = &mut model[i];
+                p.v.push(b);
+            } else {
+                assert_eq(i, model.len());
+            }
+        } else if op < 72 {
+            let got = m.remove(&k);
+            if i < model.len() {
+                let Pair { k: _k0, v: v0, .. } = model.swap_remove(i);
+                assert(owned_eq(got, Some(v0)), "remove's value differs");
+            } else {
+                assert(got.is_none(), "remove found a key the model lacks");
+            }
+        } else if op < 78 {
+            let got = m.remove_entry(&k);
+            if i < model.len() {
+                let Pair { k: k0, v: v0, .. } = model.swap_remove(i);
+                let Some((k1, v1)) = got else { Panic.panic("remove_entry missed") };
+                assert(k1 == k0, "remove_entry's key differs");
+                assert(v1 == v0, "remove_entry's value differs");
+            } else {
+                assert(got.is_none(), "remove_entry found a key the model lacks");
+            }
+        } else if op < 92 {
+            if i < model.len() {
+                let p = &model[i];
+                assert(ref_eq(m.get(&k), Some(&p.v)), "get differs from the model");
+                let Some((k2, v2)) = m.get_key_value(&k) else {
+                    Panic.panic("get_key_value missed")
+                };
+                assert(k2 == &p.k, "get_key_value's key differs");
+                assert(v2 == &p.v, "get_key_value's value differs");
+            } else {
+                assert(m.get(&k).is_none(), "get found a removed key");
+                assert(m.get_key_value(&k).is_none(), "get_key_value found a removed key");
+            }
+        } else if op < 94 {
+            let cut = g.below(5).wrap::<usize>();
+            m.retain(|q, v| (q.byte_len() +% v.len()) % 5 != cut);
+            model.retain(|p| (p.k.byte_len() +% p.v.len()) % 5 != cut);
+        } else if op < 97 {
+            let more: Buf<(String, Buf<u8>)> = Buf::new();
+            for _j in 0..3 {
+                let id2 = g.below(48);
+                let k2 = names[id2.wrap::<usize>()].clone();
+                let v = value(&mut g);
+                let at2 = at(&model, id2);
+                if at2 < model.len() {
+                    let q = &mut model[at2];
+                    let _old = replace(&mut q.v, v.clone());
+                } else {
+                    model.push(Pair { id: id2, k: k2.clone(), v: v.clone() });
+                };
+                more.push((k2, v));
+            };
+            m.extend(more.into_iter());
+        } else if op < 98 {
+            if g.below(20) == 0 {
+                // Two taken, the rest dropped with the iterator.
+                let n = 0usize;
+                for (k2, v2) in m.drain() {
+                    assert(n < model.len(), "drain yields more than the map held");
+                    let p = &model[n];
+                    assert(k2 == p.k, "drain's key out of order");
+                    assert(v2 == p.v, "drain's value out of order");
+                    n += 1;
+                    if n == 2 { break };
+                };
+                assert(m.is_empty(), "drain leaves entries");
+                model.clear();
+            }
+        } else if op < 99 {
+            let c = m.clone();
+            assert(c == m, "a clone differs");
+            same(&c, &model);
+            if c.remove(&k).is_some() { assert(c != m, "a smaller clone equals the map") };
+        } else {
+            if g.below(2) == 0 {
+                m.shrink_to_fit()
+            } else {
+                m.reserve(g.below(64).wrap::<usize>())
+            };
+            assert(m.capacity() >= m.len(), "capacity below len");
+        };
+        if step % every == 0 { same(&m, &model) };
+    };
+    same(&m, &model);
+    // An equal map built in another order, under another seed.
+    let o: HashMap<String, Buf<u8>> = HashMap::with_seed(7);
+    let j = model.len();
+    while 0 < j {
+        j -= 1;
+        let p = &model[j];
+        o.insert(p.k.clone(), p.v.clone());
+    };
+    assert(o == m, "maps with the same entries differ");
+    let left = m.len();
+    let n = 0usize;
+    for (k, v) in m.into_iter() {
+        let p = &model[n];
+        assert(k == p.k, "into_iter's key out of order");
+        assert(v == p.v, "into_iter's value out of order");
+        n += 1;
+    };
+    assert_eq(n, left);
+    steps *% 1000 +% left
+}
+
+//> outcome: value 200024
+//> trace:

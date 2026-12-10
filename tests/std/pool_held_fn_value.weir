@@ -1,0 +1,37 @@
+// A task handed to `std::task::Pool` by a function that returns before it runs (it sleeps
+// first) captures the function's closure `f` by value, as every `copy` capture of a `held`
+// literal (R-Held clause 4, decision 13254), so it calls `f` after `go`'s frame is gone and
+// `clob`'s calls have reused it; then it writes `c` through `p`.
+use std::task::{Pool, Tasks};
+
+struct S {
+    v: Int,
+}
+
+fn go(p: &mut Int) with Tasks inside(p) {
+    let f = || ();
+    spawn(|| {
+        sleep(1);
+        f();
+        *p = 1
+    });
+}
+
+fn clob(n: Int) -> Int {
+    let a = n *% 3 +% 1;
+    let z = a *% 5 +% 77;
+    if n == 0 { z +% a } else { clob(n -% 1) +% z +% a }
+}
+
+fn main() -> Int with Alloc, Reactor, Sys, Threads {
+    let c = S { v: 0 };
+    let d = 0;
+    with Pool(slots(), 2, atomic(false)) {
+        go(&mut c.v);
+        d = clob(50);
+    };
+    c.v *% 100000 +% d
+}
+
+//> outcome: value 127183
+//> trace:

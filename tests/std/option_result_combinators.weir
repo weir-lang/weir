@@ -1,0 +1,132 @@
+// `Option` and `Result` combinators added in decision 10488, and `Default` (decision 10487):
+// `map_or`, `map_or_else`, `or`, `xor`, `zip`, `flatten`, `inspect`, `is_none_or`, `insert`,
+// `get_or_insert_with` (an owned payload too), `get_or_insert` on `Some` and on `None`,
+// `take_if`, `transpose` both ways,
+// `unwrap_or_default`; `Result`'s `unwrap_err`, `expect_err`, `or`, `map_or`, `map_or_else`,
+// `as_mut`, `inspect`, `inspect_err`, `copied`, `cloned`; and `DeriveDefault`.
+use std::buf::{Buf};
+use std::default::{Default, DeriveDefault};
+use std::string::{String};
+use std::test::{assert, assert_eq, expect_panic};
+
+struct Config {
+    port: u16,
+    name: Str,
+    verbose: Bool,
+    tags: Buf<Str>,
+    pair: (Int, char),
+    limit: Option<usize>,
+}
+
+impl Default for Config = DeriveDefault;
+
+fn main() with Alloc, Panic {
+    let none: Option<Int> = None;
+    assert_eq(Some(2).map_or(0, |x| x * 10), 20);
+    assert_eq(none.map_or(0, |x| x * 10), 0);
+    assert_eq(none.map_or_else(|| -1, |x| x), -1);
+    assert_eq(none.or(Some(4)), Some(4));
+    assert_eq(Some(1).or(Some(4)), Some(1));
+    assert_eq(Some(1).xor(none), Some(1));
+    assert_eq(Some(1).xor(Some(2)), None);
+    assert_eq(none.xor(none), None);
+    assert_eq(Some(1).zip(Some('a')), Some((1, 'a')));
+    let nc: Option<char> = None;
+    assert_eq(Some(1).zip(nc), None);
+    assert_eq(Some(Some(3)).flatten(), Some(3));
+    assert_eq(Some(none).flatten(), None);
+    let seen = 0;
+    assert_eq(
+        Some(5).inspect(|x| {
+            seen = *x;
+        }),
+        Some(5),
+    );
+    assert_eq(seen, 5);
+    assert(none.is_none_or(|x| x > 0) && Some(1).is_none_or(|x| x > 0), "is_none_or");
+    assert(!Some(0).is_none_or(|x| x > 0), "is_none_or of a failing value");
+    let slot: Option<Int> = None;
+    let v = slot.insert(3);
+    *v += 1;
+    assert_eq(slot, Some(4));
+    let w = slot.get_or_insert_with(|| 100);
+    *w += 1;
+    assert_eq(slot, Some(5));
+    let x = slot.get_or_insert(100);
+    *x += 1;
+    assert_eq(slot, Some(6));
+    let empty: Option<Int> = None;
+    let y = empty.get_or_insert(8);
+    *y += 1;
+    assert_eq(empty, Some(9));
+    let owned: Option<Buf<Int>> = None;
+    let buf = owned.get_or_insert_with(|| Buf::new());
+    buf.push(7);
+    assert_eq(owned.map(|b| b.len()), Some(1));
+    let t: Option<Int> = Some(9);
+    assert_eq(t.take_if(|x| *x < 5), None);
+    assert_eq(
+        t.take_if(|x| {
+            *x += 1;
+            *x == 10
+        }),
+        Some(10),
+    );
+    assert_eq(t, None);
+    let r: Result<Int, Str> = Ok(2);
+    assert_eq(Some(r).transpose(), Ok(Some(2)));
+    let e: Result<Option<Int>, Str> = Err("bad");
+    assert_eq(e.transpose(), Some(Err("bad")));
+    let nothing: Result<Option<Int>, Str> = Ok(None);
+    assert_eq(nothing.transpose(), None);
+    assert_eq(none.unwrap_or_default(), 0);
+    let s: Option<Str> = None;
+    assert_eq(s.unwrap_or_default(), "");
+    let failed: Result<Int, Str> = Err("no");
+    assert_eq(failed.unwrap_err(), "no");
+    assert_eq(failed.expect_err("an error"), "no");
+    let one: Result<Int, u8> = Ok(1);
+    assert_eq(failed.or(one), Ok(1));
+    assert_eq(r.or(one), Ok(2));
+    assert_eq(failed.map_or(0, |x| x + 1), 0);
+    assert_eq(r.map_or_else(|e| e.len().wrap::<Int>(), |x| x + 1), 3);
+    assert_eq(failed.map_or_else(|e| e.len().wrap::<Int>(), |x| x + 1), 2);
+    assert_eq(failed.unwrap_or_default(), 0);
+    let m: Result<Int, Str> = Ok(1);
+    if let Ok(x) = m.as_mut() { *x = 6 };
+    assert_eq(m, Ok(6));
+    let got = "";
+    assert_eq(
+        failed.inspect(|_x| {
+            got = "ok";
+        }).inspect_err(|e| {
+            got = *e;
+        }),
+        Err("no"),
+    );
+    assert_eq(got, "no");
+    let n = 3;
+    let by_ref: Result<&Int, Str> = Ok(&n);
+    assert_eq(by_ref.copied(), Ok(3));
+    let owned = String::from_str("x");
+    let text: Result<&String, Str> = Ok(&owned);
+    assert_eq(text.cloned(), Ok(String::from_str("x")));
+    assert_eq(
+        expect_panic(|| -> Str with Panic { r.unwrap_err() }),
+        "called `Result::unwrap_err()` on an `Ok` value",
+    );
+    assert_eq(expect_panic(|| -> Str with Panic { r.expect_err("must fail") }), "must fail");
+    let c: Config = Config::default();
+    assert_eq(c.port, 0);
+    assert_eq(c.name, "");
+    assert_eq(c.verbose, false);
+    assert_eq(c.tags.len(), 0);
+    assert_eq(c.pair, (0, '\0'));
+    assert_eq(c.limit, None);
+    let a = arena();
+    let b: Buf<Int> in a = with a { Buf::default() };
+    assert_eq(b.len(), 0);
+}
+
+//> outcome: value ()
+//> trace:

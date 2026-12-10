@@ -1,0 +1,75 @@
+// `std::task::Scope` on `std::task::Pool`'s two workers: a fork-join whose tasks borrow `&mut`
+// views of a buffer the body owns, which the body reads once the scope's `with` has ended. One
+// view is forked by a helper into the caller's scope (`with Fork inside(q)`), one by the body,
+// one by a recursive split whose every level opens a scope of its own in a task (nested scopes),
+// and a task forks into its own scope after the body has ended, while `finally` waits: its
+// child still counts, so the wait answers after it. Every interleaving ends in the one value
+// (`scope_programs_explore_one_outcome`).
+use std::buf::{Buf};
+use std::task::{Fork, Pool, Scope, Tasks};
+
+// Squares each element of `s`.
+fn square(s: &mut Slice<Int>) {
+    for x in s {
+        let y = *x;
+        *x = y *% y
+    }
+}
+
+// Forks a task of the caller's scope that squares `q`: the task borrows only `q`'s referent.
+fn square_in(q: &mut Slice<Int>) with Fork inside(q) {
+    fork(|| square(q))
+}
+
+// Squares `v` by halves, each in a task of a scope of its own, `d` levels down.
+fn tree(v: &mut Slice<Int>, d: Int) with Tasks {
+    let n = v.len();
+    if d == 0 || n < 2 {
+        square(v)
+    } else {
+        let h = n / 2;
+        let a = &mut v[0..h];
+        let b = &mut v[h..n];
+        with Scope(open()) {
+            fork(|| tree(a, d -% 1));
+            fork(|| tree(b, d -% 1))
+        }
+    }
+}
+
+fn sum(v: &Buf<Int>) -> Int {
+    let t = 0;
+    for x in v { t = t +% *x }
+    t
+}
+
+fn main() -> Int with Alloc, Reactor, Sys, Threads {
+    let v = Buf::with_capacity(16);
+    for i in 0..16 { v.push(i) }
+    let own = atomic(0);
+    with Pool(slots(), 2, atomic(false)) {
+        if 16 <= v.len() {
+            let q0 = &mut v[0..4];
+            let q1 = &mut v[4..8];
+            let q2 = &mut v[8..16];
+            with s = Scope(open()) {
+                square_in(q0);
+                fork(|| square(q1));
+                fork(|| tree(q2, 1));
+                fork(|| {
+                    yield_now();
+                    s.fork(|| {
+                        let _ = own.fetch_add(1, SeqCst);
+                        event("own")
+                    })
+                })
+            };
+            event("joined")
+        }
+    };
+    // The squares of 0..15 sum to 1240.
+    sum(&v) *% 10 +% own.load(SeqCst)
+}
+
+//> outcome: value 12401
+//> trace: own, joined

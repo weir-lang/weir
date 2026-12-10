@@ -1,0 +1,38 @@
+// surface-only R-owned-cause-shape-slab ❌ R-ShapeStable: a slab whose `alloc` stores a `T` in a slot's `Option` payload: "what `Slab::alloc` stores through parameter `self` borrows into an enum payload of `*self`: no write outside this code would end it when the variant changes; a value of type parameter `T` counts as holding a borrow unless its bound says `owned`: declare `T: owned` …", once per parameter
+//~ ERROR R-ShapeStable @16
+use std::buf::{Buf};
+
+struct Slot<T> {
+    val: Option<T>,
+    next: Option<usize>,
+}
+
+struct Slab<T> {
+    slots: Buf<Slot<T>>,
+    free: Option<usize>,
+}
+
+impl<T: drops {Alloc}> Slab<T> {
+    fn alloc(&mut self, val: T) -> usize with Alloc, Panic {
+        match self.free {
+            Some(i) => {
+                let s = &mut self.slots[i];
+                let rest = s.next;
+                replace(&mut s.val, Some(val));
+                self.free = rest;
+                i
+            },
+            None => {
+                self.slots.push(Slot { val: Some(val), next: None });
+                self.slots.len() - 1
+            },
+        }
+    }
+}
+
+fn main() -> usize with Alloc, Panic {
+    let s: Slab<Int> = Slab { slots: Buf::new(), free: None };
+    let i = s.alloc(3);
+    let _ = s;
+    i
+}

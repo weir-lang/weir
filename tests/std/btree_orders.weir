@@ -1,0 +1,146 @@
+// `BTreeMap<u64, u64>` filled and emptied in fixed orders: keys inserted ascending, descending
+// and in a shuffled order (a fixed-seed LCG's Fisher-Yates), and removed in pairings of those
+// orders (each removal twice, the second finding nothing), so the tree grows and shrinks back to
+// none through splits, steals, merges and root collapses. After every operation `check` proves
+// the structure and the answer is compared with a reference, two buffers kept sorted by key;
+// after each filling and each emptying the whole contents are compared in order. With the
+// argument `full` (tests/native.rs `btree_long_native`): 256 keys in five pairings, three levels
+// each time, so every case runs at the internal level too. With none, as the suite runs it: 24
+// keys in three pairings on two levels, whose footer is below; both reach every case.
+use std::btree::{BTreeMap, BTreeStats};
+use std::buf::{Buf};
+use std::env::{arg};
+use std::string::{println};
+use std::test::{assert, assert_eq, assert_ok};
+
+fn draw(s: &mut u64, n: u64) -> u64 with Panic {
+    *s = *s *% 6364136223846793005 +% 1442695040888963407;
+    (*s >> 33) % n
+}
+
+struct Model {
+    keys: Buf<u64>,
+    vals: Buf<u64>,
+}
+
+fn same(m: &BTreeMap<u64, u64>, r: &Model) with Panic, Free {
+    assert_eq(m.len(), r.keys.len());
+    let i = 0usize;
+    for (k, v) in m.iter() {
+        assert(i < r.keys.len() && *k == r.keys[i] && *v == r.vals[i], "an entry differs");
+        i += 1;
+    };
+    assert_eq(i, r.keys.len());
+}
+
+// The keys `0..n` in order 0 (ascending), 1 (descending) or 2 (shuffled).
+fn order(n: u64, how: Int, s: &mut u64) -> Buf<u64> with Alloc, Panic {
+    let ks: Buf<u64> = Buf::new();
+    for i in 0..n { ks.push(if how == 1 { n - 1 - i } else { i }) };
+    if how == 2 {
+        for t in 1..ks.len() {
+            let i = ks.len() - t;
+            let j = draw(s, (i + 1).wrap::<u64>()).wrap::<usize>();
+            ks.swap_checked(i, j);
+        }
+    };
+    ks
+}
+
+// Inserts the keys in order `fill`, then removes them in order `empty`, checking each step;
+// answers the most levels the tree had.
+fn round(m: &mut BTreeMap<u64, u64>, n: u64, fill: Int, empty: Int, s: &mut u64) -> usize with
+    Alloc,
+    Panic,
+{
+    let r = Model { keys: Buf::new(), vals: Buf::new() };
+    let tall: usize = 0;
+    for k in order(n, fill, s).into_iter() {
+        let at = match r.keys.binary_search(&k) {
+            Ok(i) => i,
+            Err(i) => i,
+        };
+        r.keys.insert_checked(at, k);
+        r.vals.insert_checked(at, k * 3);
+        assert_eq(m.insert(k, k * 3), None);
+        let st = assert_ok(m.check());
+        assert_eq(m.len(), r.keys.len());
+        if tall < st.height { tall = st.height };
+    };
+    assert_eq(m.insert(7, 21), Some(21));
+    same(m, &r);
+    for k in order(n, empty, s).into_iter() {
+        let at = assert_ok(r.keys.binary_search(&k));
+        r.keys.remove_checked(at);
+        r.vals.remove_checked(at);
+        assert_eq(m.remove(&k), Some(k * 3));
+        assert_eq(m.remove(&k), None);
+        let _st = assert_ok(m.check());
+        assert_eq(m.len(), r.keys.len());
+    };
+    same(m, &r);
+    tall
+}
+
+// The first `count` of five pairings of a filling order and an emptying order over `n` keys.
+fn rounds(n: u64, count: usize) -> BTreeStats with Alloc, Panic, Stdout {
+    let m: BTreeMap<u64, u64> = BTreeMap::new();
+    let s: u64 = 42;
+    let names: [Str; 3] = ["ascending", "descending", "shuffled"];
+    let fills: [Int; 5] = [0, 1, 2, 0, 2];
+    let empties: [Int; 5] = [1, 2, 0, 0, 2];
+    for i in 0..5 {
+        if i >= count { break };
+        let tall = round(&mut m, n, fills[i], empties[i], &mut s);
+        let f = names[fills[i].wrap::<usize>() % 3];
+        let e = names[empties[i].wrap::<usize>() % 3];
+        println(&f"filled {f}, emptied {e}: {tall} levels");
+    };
+    let st = assert_ok(m.check());
+    println(&f"splits {st.splits}, internal removals {st.inner_removals}");
+    println(&f"steals {st.steals_left} left, {st.steals_right} right");
+    println(
+        &f"merges {st.merges_left} left, {st.merges_right} right, root collapses {st.collapses}",
+    );
+    println(&f"nodes {st.nodes}, free {st.free}, {m.len()} entries");
+    st
+}
+
+// Whether the first argument is `full`: the brief's sizes, which tests/native.rs runs natively
+// (`btree_long_native`) and `weir run <file> -- full` interprets; with none, a size within the
+// suite's million steps.
+fn full() -> Bool with Env, Alloc {
+    match arg(0) {
+        Some(b) => b.as_bytes() == b"full",
+        None => false,
+    }
+}
+
+// Asserts nonzero each rebalancing count `want` names, in the order printed: splits, internal
+// removals, steals left and right, merges left and right, root collapses.
+fn reached(st: BTreeStats, want: [Bool; 7]) with Panic {
+    let counts: [u64; 7] = [
+        st.splits,
+        st.inner_removals,
+        st.steals_left,
+        st.steals_right,
+        st.merges_left,
+        st.merges_right,
+        st.collapses,
+    ];
+    for i in 0..7 { if want[i] { assert(counts[i] != 0, "a rebalancing case never ran") } };
+}
+
+fn main() with Alloc, Panic, Stdout, Env {
+    if full() { reached(rounds(256, 5), [true; 7]) } else { reached(rounds(24, 3), [true; 7]) }
+}
+
+//> filled ascending, emptied descending: 2 levels
+//> filled descending, emptied shuffled: 2 levels
+//> filled shuffled, emptied ascending: 2 levels
+//> splits 4, internal removals 1
+//> steals 4 left, 5 right
+//> merges 2 left, 2 right, root collapses 3
+//> nodes 0, free 4, 0 entries
+//> outcome: value ()
+//> trace:

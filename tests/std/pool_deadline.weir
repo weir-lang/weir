@@ -1,0 +1,56 @@
+// Round r10450's probe of rough edge E8 (`spikes/r10450-tasks/deadline-helper-sleeps.weir`), on
+// `std::sync`'s timed waits: the deadline is a timed park, not a helper task that sleeps. Under
+// `std::task::Pool` the message comes after a 10 ns sleep and `recv_timeout` has it then: the
+// wake ends the waiter's 10 s timer, so the pool's `with` ends long before the 10 s a helper
+// would have kept it open (10 ns on the simulated device, which completes the earliest deadline
+// first on `weir run`'s path, so the sender's 10 ns sleep ends before the 10 s timer; `weir
+// explore` runs the other order too, tests/std/pool_timed_race.weir). Then each way a timed wait
+// ends: a channel with nothing sent times out once its 5 ns pass, a closed one answers `Closed`
+// after its values, and `notified_timeout` answers `true` for a kept notification and `false`
+// once its time passes. Every check is against the clock's own readings, so the program prints
+// the same on the simulated device and on a real one (tests/native.rs
+// `std_pool_programs_threaded`).
+use std::sync::{Channel, Notify, RecvTimeoutError};
+use std::task::{Pool};
+use std::test::{assert, assert_eq};
+use std::time::{Clock, Duration};
+
+fn main() -> Int with Alloc, Lock, Reactor, Sys, Threads, Panic {
+    let c: Channel<Int> = Channel::new(1);
+    let took = atomic(0);
+    with Pool(slots(), 1, atomic(false)) {
+        let t0 = Clock.now();
+        spawn(|| {
+            Clock.sleep(10);
+            let _ = c.send(1);
+        });
+        spawn(|| {
+            let got = c.recv_timeout(Duration::from_secs(10));
+            event("waiter done");
+            if got == Ok(1) { took.store(Clock.now() - t0, SeqCst) }
+        })
+    };
+    let took = took.load(SeqCst);
+    assert(10 <= took && took < 10000000000, "the message, not the 10 s deadline, ended the wait");
+    let empty: Channel<Int> = Channel::new(1);
+    let n = Notify::new();
+    let waited = atomic(0);
+    with Pool(slots(), 1, atomic(false)) {
+        let t0 = Clock.now();
+        assert_eq(empty.recv_timeout(Duration::from_nanos(5)), Err(RecvTimeoutError::Timeout));
+        assert(Clock.now() - t0 >= 5, "the timeout waited its 5 ns");
+        let _ = empty.send(7);
+        empty.close();
+        assert_eq(empty.recv_timeout(Duration::from_nanos(5)), Ok(7));
+        assert_eq(empty.recv_timeout(Duration::from_nanos(5)), Err(RecvTimeoutError::Closed));
+        n.notify_one();
+        assert(n.notified_timeout(Duration::from_nanos(5)), "the kept notification");
+        assert(!n.notified_timeout(Duration::from_nanos(5)), "none left");
+        waited.store(Clock.now() - t0, SeqCst)
+    };
+    assert(10 <= waited.load(SeqCst), "two timeouts waited their 5 ns each");
+    0
+}
+
+//> outcome: value 0
+//> trace: waiter done

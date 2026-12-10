@@ -1,0 +1,114 @@
+// `std::iter`'s consumers of decisions 10543 and 10544: `reduce`, `product`, `min_by`,
+// `max_by`, `min_by_key`, `max_by_key` (the first, resp. last, of equal ones), `find_map` and
+// `try_fold` (pulling no further than their answer, traced by `seen`), `partition`, `unzip`,
+// `eq` and `cmp` (lexicographic, the shorter `Less`), the `is_sorted`s; `collect` of owned
+// `String`s into an arena's region; consumers borrowing an owning iterator (`into_iter()`),
+// which the caller then drops; and `FromIterator` for `Buf`, `Deque` and `String`.
+use std::buf::{Buf};
+use std::cmp::{Less, Equal, Greater};
+use std::deque::{Deque};
+use std::iter::{unzip};
+use std::string::{String};
+use std::test::{assert, assert_eq};
+
+fn seen(x: &Int) -> Int {
+    event(match *x {
+        1 => "1",
+        2 => "2",
+        3 => "3",
+        4 => "4",
+        _ => "?",
+    });
+    *x
+}
+
+struct Tagged: copy {
+    key: Int,
+    tag: Int,
+}
+
+fn main() -> usize with Alloc, Panic {
+    let xs = [3, 1, 4, 1, 2];
+    assert_eq(xs.iter().copied().reduce(|a, x| { *a = *a * 10 + x }), Some(31412));
+    let none = &xs[0..0];
+    assert(none.iter().copied().reduce(|a, x| { *a = *a + x }).is_none(), "reduce of none");
+    assert_eq((1..6).iter().product(), 120);
+    assert_eq((0u8..0u8).iter().product(), 1u8);
+    let ts = [
+        Tagged { key: 2, tag: 1 },
+        Tagged { key: 1, tag: 2 },
+        Tagged { key: 2, tag: 3 },
+        Tagged { key: 1, tag: 4 },
+    ];
+    assert_eq(ts.iter().min_by(|a, b| a.key.cmp(&b.key)).unwrap().tag, 2);
+    assert_eq(ts.iter().max_by(|a, b| a.key.cmp(&b.key)).unwrap().tag, 3);
+    assert_eq(ts.iter().min_by_key(|t| t.key).unwrap().tag, 2);
+    assert_eq(ts.iter().max_by_key(|t| t.key).unwrap().tag, 3);
+    let no_ts = &ts[0..0];
+    assert(no_ts.iter().min_by_key(|t| t.key).is_none(), "min_by_key of none");
+    event("find_map");
+    assert_eq(xs.iter().map(seen).find_map(|x| if x == 4 { Some(x * 2) } else { None }), Some(8));
+    event("try_fold");
+    let r: Result<Int, Int> = xs.iter().map(seen).try_fold(0, |acc, x| {
+        if x == 4 {
+            Err(*acc)
+        } else {
+            *acc = *acc + x;
+            Ok(())
+        }
+    });
+    assert(r == Err(4), "stopped at 4");
+    let ok: Result<Int, Int> = (1..4).iter().try_fold(0, |acc, x| {
+        *acc = *acc + x;
+        Ok(())
+    });
+    assert(ok == Ok(6), "all folded");
+    event("rest");
+    let (even, odd) = (0..7).iter().partition(|x| *x % 2 == 0);
+    assert_eq(even, Buf::from_slice(&[0, 2, 4, 6]));
+    assert_eq(odd, Buf::from_slice(&[1, 3, 5]));
+    let pairs: Buf<(Int, Bool)> = Buf::from_slice(&[(1, true), (2, false)]);
+    let (ns, bs) = unzip(&mut pairs.iter().copied());
+    assert_eq(ns, Buf::from_slice(&[1, 2]));
+    assert_eq(bs, Buf::from_slice(&[true, false]));
+    assert((1..4).iter().eq((1..4).iter()), "equal");
+    assert(!(1..4).iter().eq((1..5).iter()), "longer");
+    assert((1..4).iter().cmp((1..5).iter()) == Less, "shorter is less");
+    assert((1..4).iter().cmp((1..3).iter()) == Greater, "longer is greater");
+    assert((1..4).iter().cmp([1, 2, 3].iter().copied()) == Equal, "same");
+    assert([1, 5].iter().copied().cmp([2].iter().copied()) == Less, "first difference");
+    assert((1..4).iter().is_sorted() && !xs.iter().copied().is_sorted(), "is_sorted");
+    assert(xs.iter().is_sorted_by(|_a, _b| true), "is_sorted_by");
+    assert((0..5).iter().is_sorted_by_key(|x| 0 - *x) == false, "is_sorted_by_key");
+
+    // Owned items: collected into an arena, and consumers on an owning iterator.
+    let names: Buf<String> = Buf::new();
+    names.push(String::from_str("ann"));
+    names.push(String::from_str("bo"));
+    names.push(String::from_str("cy"));
+    let ar = arena();
+    let n = with ar {
+        let kept: Buf<Int> in ar = (0..9).iter().filter(|x| *x % 4 == 0).collect();
+        kept.len()
+    };
+    assert_eq(n, 3usize);
+    assert_eq(names.clone().into_iter().map(|s| s.byte_len()).sum(), 7usize);
+    assert_eq(names.clone().into_iter().fold(0usize, |a, s| { *a = *a + s.byte_len() }), 7usize);
+    let longest = names.clone().into_iter().map(|s| s.byte_len()).max();
+    assert_eq(longest, Some(3usize));
+
+    let d: Deque<Int> = Deque::from_iter((1..4).iter());
+    assert_eq(d.len(), 3usize);
+    assert_eq(*d.back().unwrap(), 3);
+    let owned: Deque<String> = Deque::from_iter(names.clone().into_iter());
+    assert_eq(owned.len(), 3usize);
+    let b: Buf<Int> = Buf::from_iter((0..3).iter());
+    assert_eq(b, Buf::from_slice(&[0, 1, 2]));
+    let cs = ['h', 'é', '!'];
+    let s: String = String::from_iter(cs.iter().copied());
+    assert(s == String::from_str("hé!"), "chars into a string");
+    s.byte_len()
+}
+
+//> outcome: value 4
+//> trace: find_map, 3, 1, 4, try_fold, 3, 1, 4, rest

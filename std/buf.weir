@@ -1,0 +1,1221 @@
+//! `Buf<T>`, the growable buffer (Rust's `Vec`), and its algorithms: search, retain, dedup,
+//! rotate. Every function of `std::slice` over a view is a method of a buffer too, as Rust's
+//! slice methods are `Vec`'s: `v.sort()`, `v.chunks(n)` and `v.split_at(mid)` call it on
+//! `&mut v[..]` or `&v[..]`. Growing asks for `Alloc` and destroying elements for `Free`, each
+//! serving the region the buffer is in (`Buf<T> in heap` with `Alloc in heap`), so code holding
+//! any region's allocator has every method; `resize` alone, which clones at a type parameter,
+//! serves only the caller's (`resize_with` serves any). The index forms `v[i]`, `v[lo..hi]`,
+//! `v.remove(i)` require their index fact or use the `_checked` methods (`Panic`). `truncate`
+//! and `clear` of elements whose drop does nothing are one store of the length natively.
+//!
+//! A buffer made from literals, one more element pushed, sorted in place and read by
+//! `for x in &v`:
+//!
+//! ```weir
+//! use std::buf::{Buf};
+//! use std::string::{println};
+//!
+//! fn main() with Alloc, Stdout {
+//!     let v: Buf<Int> = Buf::from_slice(&[5, 3, 8]);
+//!     v.push(1);
+//!     v.sort();
+//!     for x in &v { println(x) };
+//! }
+//!
+//! //> 1
+//! //> 3
+//! //> 5
+//! //> 8
+//! //> outcome: value ()
+//! //> trace:
+//! ```
+
+// WP3.4. Its core is `unsafe` code, so this module is listed in std's manifest (`unsafe buf`,
+// decision 2320); the review is systems.md §3.8's (decisions 828, 1421). An index computed with
+// wrapping arithmetic is tested against `self.len` before it is used, so no row of the
+// algorithms has `Panic`. The index forms `v[i]`, `&v[i]`, `&mut v[i]`, `&v[lo..hi]` and
+// `for x in &v`, and `v.swap(i, j)`, `v.insert(i, x)`, `v.remove(i)`, `v.swap_remove(i)`, call
+// the methods below: the forms that require their index facts (R-EntryFact), or the `_checked`
+// ones under `Panic` (surface.md §10).
+use clone::{Clone};
+use cmp::{Eq, Ord, Order};
+use iter::{Iterator, DoubleEndedIterator, ExactSizeIterator};
+use slice;
+
+// `len` initialised slots of `cap` from `data`, in region `home`. Its fields hold the invariant
+// `len <= cap`, so only `unsafe` code writes them (R-UnsafeScope). It owns its elements
+// (R-Kinds clause 5): a `Buf` of linear elements is linear, consumed by `drain`, and its glue,
+// which destroys elements with its `Free in home`, runs on the others.
+/// A growable buffer of `T` in region `r`: `len` initialised elements in storage for `cap`.
+/// It owns its elements: dropping it destroys them and frees the storage (`Free`), and a `Buf`
+/// of linear elements is itself linear, consumed by [`Buf::drain`].
+///
+/// `push` grows the storage by doubling (amortised O(1)), under `Alloc`. Index with `v[i]`
+/// where `i < v.len` is known, or with the `_checked` methods, which raise `Panic` otherwise.
+///
+/// What a growth that finds no memory does is the `Alloc` handler's choice, not the buffer's.
+/// Under `std::alloc::FixedBuffer` over 64 bytes, the four elements `with_capacity(4)` made room
+/// for fit, and the fifth push, which needs more storage, aborts the process, as that handler
+/// does when its bytes are spent:
+///
+/// ```weir
+/// use std::alloc::{FixedBuffer};
+/// use std::buf::{Buf};
+///
+/// fn main() -> usize with Process {
+///     let bytes = [0u8; 64];
+///     with pool = FixedBuffer(&mut bytes, 0) {
+///         let v: Buf<Int> in pool = Buf::with_capacity(4);
+///         for i in 0..5 {
+///             v.push(i);
+///             event("pushed");
+///         };
+///         v.len()
+///     }
+/// }
+///
+/// //> outcome: halt "abort"
+/// //> trace: pushed, pushed, pushed, pushed
+/// ```
+pub struct Buf<T: linear>: destruct unsafe portable(T) {
+    data: Ptr<T>,
+    /// The number of initialised elements, `v.len()`; writing it is `unsafe` (R-UnsafeScope).
+    pub len: usize,
+    /// How many elements the storage holds, `v.capacity()`; `v.len < v.cap` is what
+    /// `push_within_capacity` requires. Writing it is `unsafe` (R-UnsafeScope).
+    pub cap: usize,
+} drop with Free in home {
+    unsafe {
+        for i in 0..self.len { destroy_raw(ptr_offset(self.data, i)) };
+        free_raw(self.data, self.cap)
+    }
+}
+
+impl<T: linear, r> Buf<T> in r {
+    /// An empty buffer with storage for `cap` elements, allocated now (`Alloc`).
+    pub fn with_capacity(cap: usize) -> Buf<T> in r with Alloc in r {
+        let data: Ptr<T> in r = alloc_raw::<T>(cap);
+        unsafe { Buf { data: data, len: 0usize, cap: cap } }
+    }
+
+    /// An empty buffer with no capacity; the first `push` grows it.
+    pub fn new() -> Buf<T> in r with Alloc in r {
+        Buf::with_capacity(0usize)
+    }
+
+    /// How many elements the storage holds before a `push` grows it.
+    pub fn capacity(&self) -> usize {
+        self.cap
+    }
+
+    /// Whether it holds no element (`v.len() == 0`).
+    pub fn is_empty(&self) -> Bool {
+        self.len == 0usize
+    }
+
+    /// Grows the storage to hold at least `extra` more elements (at least doubling). A failing
+    /// allocation leaves the buffer as it was, so it serves linear elements too.
+    pub fn reserve(&mut self, extra: usize) with Alloc in r {
+        let need = self.len.saturating_add(extra);
+        if self.cap < need {
+            let doubled = self.cap.saturating_mul(2usize).saturating_add(1usize);
+            let cap = if doubled < need { need } else { doubled };
+            // Grown in place where the allocator can, else moved (decision 1241).
+            unsafe {
+                self.data = realloc_raw(self.data, self.cap, cap);
+                self.cap = cap;
+            }
+        }
+    }
+
+    /// Appends `x` without allocating; the caller must establish `self.len < self.cap`, e.g.
+    /// after [`Buf::reserve`].
+    pub fn push_within_capacity(&mut self, x: T) requires self.len < self.cap {
+        unsafe {
+            ptr_write(ptr_offset(self.data, self.len), x);
+            self.len +%= 1;
+        }
+    }
+
+    /// Appends `x` into a free slot, or hands it back as `Err(x)` when the storage is full;
+    /// never allocates (Rust's `push_within_capacity`).
+    ///
+    /// ```weir
+    /// use std::buf::{Buf};
+    /// use std::string::{println};
+    ///
+    /// fn main() with Alloc, Stdout {
+    ///     let v: Buf<Int> = Buf::with_capacity(1);
+    ///     let first = v.try_push(7);
+    ///     let second = v.try_push(8);
+    ///     println(&first.is_ok());
+    ///     println(&second.err());
+    /// }
+    ///
+    /// //> true
+    /// //> Some(8)
+    /// //> outcome: value ()
+    /// //> trace:
+    /// ```
+    pub fn try_push(&mut self, x: T) -> Result<Unit, T> {
+        if self.len < self.cap {
+            unsafe {
+                ptr_write(ptr_offset(self.data, self.len), x);
+                self.len +%= 1;
+            }
+            Ok(())
+        } else {
+            Err(x)
+        }
+    }
+
+    /// Consumes the buffer, handing each element to `each` (last first), then frees its
+    /// storage: the way to dispose of a `Buf` of linear elements.
+    ///
+    /// A `Buf` of linear elements is filled within its capacity (`push` would drop an element
+    /// on a failing allocation) and emptied here, the callback consuming each element, last
+    /// first:
+    ///
+    /// ```weir
+    /// use std::buf::{Buf};
+    /// use std::string::{println};
+    ///
+    /// struct Token: linear {
+    ///     n: Int,
+    /// }
+    ///
+    /// fn main() with Alloc, Stdout {
+    ///     let v: Buf<Token> = Buf::with_capacity(2);
+    ///     if v.len < v.cap { v.push_within_capacity(Token { n: 1 }) };
+    ///     if v.len < v.cap { v.push_within_capacity(Token { n: 2 }) };
+    ///     v.drain(|t| {
+    ///         let Token { n } = t;
+    ///         println(&n);
+    ///     });
+    /// }
+    ///
+    /// //> 2
+    /// //> 1
+    /// //> outcome: value ()
+    /// //> trace:
+    /// ```
+    pub fn drain(self, each: fn(T) within edges {S}) with Free in r {
+        unsafe {
+            loop {
+                if 0usize < self.len {
+                    self.len -%= 1;
+                    each(ptr_read(ptr_offset(self.data, self.len)))
+                } else {
+                    break;
+                }
+            };
+            free_raw(self.data, self.cap);
+            discard self
+        }
+    }
+
+    /// Removes and returns the last element, or `None` when the buffer is empty.
+    pub fn pop(&mut self) -> Option<T> {
+        if 0usize < self.len {
+            unsafe {
+                self.len -%= 1;
+                Some(ptr_read(ptr_offset(self.data, self.len)))
+            }
+        } else {
+            None
+        }
+    }
+
+    /// A shared reference to element `i` (what `&v[i]` uses); `i` must be below `self.len`.
+    pub fn get_ref(&self, i: usize) -> &{self[i]} T requires i < self.len {
+        unsafe { ptr_ref(ptr_offset(self.data, i)) }
+    }
+
+    /// A shared reference to element `i`, or a `panic` when `i` is out of bounds.
+    pub fn get_ref_checked(&self, i: usize) -> &{self[i]} T with Panic {panic: raise} {
+        if i < self.len { self.get_ref(i) } else { panic_bounds(i, self.len) }
+    }
+
+    /// A mutable reference to element `i` (what `&mut v[i]` and `v[i] = x` use); `i` must be
+    /// below `self.len`.
+    pub fn get_mut(&mut self, i: usize) -> &{self[i]} mut T requires i < self.len {
+        unsafe { ptr_mut(ptr_offset(self.data, i)) }
+    }
+
+    /// A mutable reference to element `i`, or a `panic` when `i` is out of bounds.
+    pub fn get_mut_checked(&mut self, i: usize) -> &{self[i]} mut T with Panic {panic: raise} {
+        if i < self.len { self.get_mut(i) } else { panic_bounds(i, self.len) }
+    }
+
+    /// Writes `x` into slot `i` and returns the old element, so it works for any `T`; `i`
+    /// must be below `self.len`.
+    pub fn replace_at(&mut self, i: usize, x: T) -> T requires i < self.len {
+        unsafe {
+            let old = ptr_read(ptr_offset(self.data, i));
+            ptr_write(ptr_offset(self.data, i), x);
+            old
+        }
+    }
+
+    /// Exchanges elements `i` and `j` (equal indices are fine); both must be below `self.len`.
+    pub fn swap(&mut self, i: usize, j: usize) requires i < self.len, j < self.len {
+        let lo = if i < j { i } else { j };
+        let hi = if i < j { j } else { i };
+        if lo < hi {
+            unsafe {
+                let a = ptr_read(ptr_offset(self.data, lo));
+                let b = ptr_read(ptr_offset(self.data, hi));
+                ptr_write(ptr_offset(self.data, lo), b);
+                ptr_write(ptr_offset(self.data, hi), a);
+            }
+        }
+    }
+
+    /// [`Buf::swap`], or a `panic` when `i` or `j` is out of bounds.
+    pub fn swap_checked(&mut self, i: usize, j: usize) with Panic {panic: raise} {
+        if i < self.len {
+            if j < self.len { Buf::swap(self, i, j) } else { panic_bounds(j, self.len) }
+        } else {
+            panic_bounds(i, self.len)
+        }
+    }
+
+    /// Removes and returns element `i`, shifting the later ones down (O(n), order kept); `i`
+    /// must be below `self.len`.
+    pub fn remove(&mut self, i: usize) -> T requires i < self.len {
+        unsafe {
+            let x = ptr_read(ptr_offset(self.data, i));
+            let last = self.len -% 1;
+            ptr_move(ptr_offset(self.data, i +% 1), ptr_offset(self.data, i), last -% i);
+            self.len = last;
+            x
+        }
+    }
+
+    /// [`Buf::remove`], or a `panic` when `i` is out of bounds.
+    pub fn remove_checked(&mut self, i: usize) -> T with Panic {panic: raise} {
+        if i < self.len { Buf::remove(self, i) } else { panic_bounds(i, self.len) }
+    }
+
+    /// Removes and returns element `i`, moving the last element into its slot (O(1), order
+    /// lost); `i` must be below `self.len`.
+    pub fn swap_remove(&mut self, i: usize) -> T requires i < self.len {
+        unsafe {
+            let x = ptr_read(ptr_offset(self.data, i));
+            let last = self.len -% 1;
+            if i < last {
+                ptr_write(ptr_offset(self.data, i), ptr_read(ptr_offset(self.data, last)))
+            };
+            self.len = last;
+            x
+        }
+    }
+
+    /// [`Buf::swap_remove`], or a `panic` when `i` is out of bounds.
+    pub fn swap_remove_checked(&mut self, i: usize) -> T with Panic {panic: raise} {
+        if i < self.len { Buf::swap_remove(self, i) } else { panic_bounds(i, self.len) }
+    }
+
+    /// Moves the elements from `at` on, in order, into a new buffer and answers it (Rust's
+    /// `split_off`); `self` keeps the first `at` and its storage. `at` must be at most
+    /// `self.len`. The new buffer is allocated first, so a failing allocation leaves `self` as
+    /// it was.
+    ///
+    /// A test of `v.len()` establishes what it requires:
+    ///
+    /// ```weir
+    /// use std::buf::{Buf};
+    /// use std::string::{println};
+    ///
+    /// fn main() with Alloc, Stdout {
+    ///     let v: Buf<Int> = Buf::from_slice(&[0, 1, 2, 3, 4, 5]);
+    ///     if 4 <= v.len() {
+    ///         let tail = v.split_off(4);
+    ///         for x in &tail { println(x) };
+    ///     };
+    ///     println(&v.len());
+    /// }
+    ///
+    /// //> 4
+    /// //> 5
+    /// //> 4
+    /// //> outcome: value ()
+    /// //> trace:
+    /// ```
+    pub fn split_off(&mut self, at: usize) -> Buf<T> in r with Alloc in r requires at <= self.len {
+        let n = self.len -% at;
+        let tail: Buf<T> in r = Buf::with_capacity(n);
+        unsafe {
+            ptr_move(ptr_offset(self.data, at), tail.data, n);
+            tail.len = n;
+            self.len = at;
+        };
+        tail
+    }
+
+    /// [`Buf::split_off`], or a `panic` when `at > self.len`.
+    pub fn split_off_checked(&mut self, at: usize) -> Buf<T> in r with
+        Alloc in r,
+        Panic {panic: raise},
+    {
+        if at <= self.len { Buf::split_off(self, at) } else { panic_bounds(at, self.len) }
+    }
+
+    /// A view of elements `lo..hi` (what `&v[lo..hi]` uses), borrowing `self`; requires
+    /// `lo <= hi` and `hi <= self.len`. See [`std::slice`] for what a view offers.
+    pub fn slice(
+        &self,
+        lo: usize,
+        hi: usize,
+    ) -> &{self[lo..hi]} Slice<T> in r requires lo <= hi, hi <= self.len {
+        unsafe { ptr_slice(ptr_offset(self.data, lo), hi - lo) }
+    }
+
+    /// The view `lo..hi`, or a `panic` when the range is out of bounds.
+    pub fn slice_checked(&self, lo: usize, hi: usize) -> &{self[lo..hi]} Slice<T> in r with
+        Panic {panic: raise},
+    {
+        if lo <= hi {
+            if hi <= self.len { self.slice(lo, hi) } else { panic("slice out of bounds") }
+        } else {
+            panic("slice out of bounds")
+        }
+    }
+
+    /// A mutable view of elements `lo..hi`; requires `lo <= hi` and `hi <= self.len`.
+    pub fn slice_mut(
+        &mut self,
+        lo: usize,
+        hi: usize,
+    ) -> &{self[lo..hi]} mut Slice<T> in r requires lo <= hi, hi <= self.len {
+        unsafe { ptr_slice_mut(ptr_offset(self.data, lo), hi - lo) }
+    }
+
+    /// The mutable view `lo..hi`, or a `panic` when the range is out of bounds.
+    pub fn slice_mut_checked(
+        &mut self,
+        lo: usize,
+        hi: usize,
+    ) -> &{self[lo..hi]} mut Slice<T> in r with Panic {panic: raise} {
+        if lo <= hi {
+            if hi <= self.len { self.slice_mut(lo, hi) } else { panic("slice out of bounds") }
+        } else {
+            panic("slice out of bounds")
+        }
+    }
+}
+
+impl<T: copy, r> Buf<T> in r {
+    /// A copy of element `i` (what `v[i]` uses for `copy` elements); `i` must be below
+    /// `self.len`.
+    ///
+    /// `v[i]` needs a fact proving `i < v.len`, here the `if`:
+    ///
+    /// ```weir
+    /// use std::buf::{Buf};
+    ///
+    /// fn main() -> Int with Alloc {
+    ///     let v: Buf<Int> = Buf::from_slice(&[10, 20]);
+    ///     if 1 < v.len() { v[1] } else { 0 }
+    /// }
+    ///
+    /// //> outcome: value 20
+    /// //> trace:
+    /// ```
+    ///
+    /// Without one, and without `Panic` in the row for the checked form, the index is refused
+    /// (`R-EntryFact`), though the buffer holds two elements:
+    ///
+    /// ```weir error R-EntryFact
+    /// use std::buf::{Buf};
+    ///
+    /// fn main() -> Int with Alloc {
+    ///     let v: Buf<Int> = Buf::from_slice(&[10, 20]);
+    ///     v[1]
+    /// }
+    /// ```
+    pub fn get(&self, i: usize) -> T requires i < self.len {
+        unsafe { ptr_read(ptr_offset(self.data, i)) }
+    }
+
+    /// A copy of element `i`, or a `panic` when `i` is out of bounds.
+    ///
+    /// ```weir
+    /// use std::buf::{Buf};
+    ///
+    /// fn main() -> Int with Alloc, Panic {
+    ///     let v: Buf<Int> = Buf::from_slice(&[10, 20]);
+    ///     v.get_checked(2)
+    /// }
+    ///
+    /// //> outcome: halt "index out of bounds: the len is 2 but the index is 2" at 5:5
+    /// //> trace: fatal:index out of bounds: the len is 2 but the index is 2
+    /// ```
+    pub fn get_checked(&self, i: usize) -> T with Panic {panic: raise} {
+        if i < self.len { self.get(i) } else { panic_bounds(i, self.len) }
+    }
+}
+
+impl<T> Buf<T> {
+    // An iterator over shared borrows of the elements (R-HandOut clause 7: an unlent `next`
+    // hands out what its cursor's `&Buf` holds, decision 6930). It holds `&self`, so the buffer
+    // is pushed to only after the last pull and the last item.
+    /// An iterator over shared borrows of the elements, first to last (`copied()` for copies;
+    /// `rev()` for last to first). It borrows the buffer while it or an item lives, so the
+    /// buffer cannot be changed until then.
+    ///
+    /// ```weir
+    /// use std::buf::{Buf};
+    ///
+    /// fn main() -> Int with Alloc, Panic {
+    ///     let v: Buf<Int> = Buf::from_slice(&[10, 20, 30, 40]);
+    ///     v.iter().copied().filter(|x| *x > 15).sum()
+    /// }
+    ///
+    /// //> outcome: value 90
+    /// //> trace:
+    /// ```
+    ///
+    /// A push while the iterator lives is refused (`R-Loan`), since it may move the storage the
+    /// iterator reads:
+    ///
+    /// ```weir error R-Loan
+    /// use std::buf::{Buf};
+    ///
+    /// fn main() -> usize with Alloc {
+    ///     let v: Buf<Int> = Buf::new();
+    ///     v.push(1);
+    ///     for x in v.iter() { v.push(*x) };
+    ///     v.len()
+    /// }
+    /// ```
+    pub fn iter(&self) -> BufIter<T> {
+        BufIter { b: self, i: 0usize, j: self.len }
+    }
+}
+
+// The elements `i..j` are left; `next` takes from `i`, `next_back` from `j`.
+/// The iterator `Buf::iter` returns: `&T` borrows of the elements, borrowing the buffer.
+pub struct BufIter<T>: forget {
+    b: &Buf<T>,
+    i: usize,
+    j: usize,
+}
+
+impl<T> Iterator for BufIter<T> {
+    type Item = &T;
+
+    fn next(&mut self) -> Option<&T> {
+        let i = self.i;
+        if i < self.j && i < self.b.len {
+            self.i = i +% 1;
+            Some(&self.b[i])
+        } else {
+            None
+        }
+    }
+}
+
+impl<T> DoubleEndedIterator for BufIter<T> {
+    type Item = &T;
+
+    fn next_back(&mut self) -> Option<&T> {
+        let k = self.j -% 1;
+        if self.i < self.j && k < self.b.len {
+            self.j = k;
+            Some(&self.b[k])
+        } else {
+            None
+        }
+    }
+}
+
+impl<T> ExactSizeIterator for BufIter<T> {
+    fn len(&self) -> usize {
+        self.j -% self.i
+    }
+}
+
+impl<T, r> Buf<T> in r {
+    /// Consumes the buffer into an iterator over its elements, first to last, by value: `for s
+    /// in xs.into_iter()` takes each element out. A pull is `with Free`, so an adapter that
+    /// drops items (`filter`, `skip`) may drop owned ones, a `String`. Dropping the iterator
+    /// destroys the elements left and frees the storage.
+    ///
+    /// ```weir
+    /// use std::buf::{Buf};
+    /// use std::string::{String, println};
+    ///
+    /// fn main() with Alloc, Stdout {
+    ///     let names: Buf<String> = Buf::new();
+    ///     names.push(String::from_str("ada"));
+    ///     names.push(String::from_str("grace"));
+    ///     for s in names.into_iter() { println(&s) };
+    /// }
+    ///
+    /// //> ada
+    /// //> grace
+    /// //> outcome: value ()
+    /// //> trace:
+    /// ```
+    pub fn into_iter(self) -> BufIntoIter<T> in r {
+        self.reverse();
+        BufIntoIter { b: self }
+    }
+}
+
+// The consumed buffer reversed in place, so each pull is a `pop` (no `unsafe`), and the
+// iterator's glue is the buffer's: it destroys the elements left and frees the storage. The
+// buffer is a field, never moved out for a pull, so an item may hold a borrow (decision 7041;
+// it was `Option<Buf<T>>` under `T: owned`, 5351). A pull performs nothing; its row is `Free`
+// so that an adapter over it may destroy owned items with it (decision 5352).
+/// The iterator `Buf::into_iter` returns: the buffer's elements by value, owning those left.
+pub struct BufIntoIter<T> {
+    b: Buf<T>,
+}
+
+impl<T> Iterator for BufIntoIter<T> {
+    type Item = T;
+
+    fn next(&mut self) -> Option<T> with Free {
+        self.b.pop()
+    }
+}
+
+impl<T, r> Buf<T> in r {
+    /// [`Buf::replace_at`], or a `panic` when `i` is out of bounds. The `Panic` clause is
+    /// `terminal` (the handler cannot resume), since `x` would otherwise be lost.
+    pub fn replace_at_checked(&mut self, i: usize, x: T) -> T with Panic {panic: terminal} {
+        if i < self.len { self.replace_at(i, x) } else { panic_bounds(i, self.len) }
+    }
+
+    /// The first element, or `None` when the buffer is empty. O(1).
+    pub fn first(&self) -> Option<&{self} T> {
+        if 0usize < self.len { Some(self.get_ref(0usize)) } else { None }
+    }
+
+    /// The last element, or `None` when the buffer is empty. O(1).
+    pub fn last(&self) -> Option<&{self} T> {
+        let n = self.len;
+        if 0usize < n { Some(self.get_ref(n - 1usize)) } else { None }
+    }
+
+    /// The first element, mutably, or `None` when the buffer is empty. O(1).
+    pub fn first_mut(&mut self) -> Option<&{self} mut T> {
+        if 0usize < self.len { Some(self.get_mut(0usize)) } else { None }
+    }
+
+    /// The last element, mutably, or `None` when the buffer is empty. O(1).
+    pub fn last_mut(&mut self) -> Option<&{self} mut T> {
+        let n = self.len;
+        if 0usize < n { Some(self.get_mut(n - 1usize)) } else { None }
+    }
+
+    /// Moves every element of `other` to the end of `self`, in order, leaving `other` empty with
+    /// its storage (Rust's `append`): room for all of them is reserved first, so a failing
+    /// allocation leaves both as they were, then one move of the slots. O(`other.len()`).
+    pub fn append(&mut self, other: &mut Buf<T> in r) with Alloc in r {
+        let n = other.len;
+        self.reserve(n);
+        // Safety: the `n` slots from `self.len` are inside the storage (tested), the two buffers
+        // are distinct (`&mut` both), and `other` forgets its slots before anything else runs.
+        if n <= self.cap -% self.len {
+            unsafe {
+                ptr_copy(other.data, ptr_offset(self.data, self.len), n);
+                self.len +%= n;
+                other.len = 0usize;
+            }
+        }
+    }
+
+    // The delegations that write and call no closure make the view of the `len` elements
+    // themselves (decision 10541): through the view `&mut self[..]` makes, a write counts as one
+    // through all of `self`, its length included, so a caller would lose its facts about
+    // `v.len`. With the raw view the summary is the one the loops here had, `{[..]}`.
+    /// Moves the elements `mid..` to the front and `..mid` after them, each keeping its order
+    /// (Rust's `rotate_left`); `mid` must be at most `self.len`. O(n) moves, no allocation:
+    /// [`std::slice::rotate_left`] of the whole view.
+    pub fn rotate_left(&mut self, mid: usize) requires mid <= self.len {
+        let s = unsafe { ptr_slice_mut(self.data, self.len) };
+        if mid <= s.len { slice::rotate_left(s, mid) }
+    }
+
+    /// Moves the last `k` elements to the front, each run keeping its order (Rust's
+    /// `rotate_right`); `k` must be at most `self.len`. O(n) moves, no allocation.
+    pub fn rotate_right(&mut self, k: usize) requires k <= self.len {
+        let s = unsafe { ptr_slice_mut(self.data, self.len) };
+        if k <= s.len { slice::rotate_right(s, k) }
+    }
+
+    /// Gives the storage back down to `len` elements, moving them where the allocator cannot
+    /// shrink in place (Rust's `shrink_to_fit`); nothing happens when it is already exact. A
+    /// failing allocation leaves the buffer as it was. O(1) in place, O(n) moved.
+    pub fn shrink_to_fit(&mut self) with Alloc in r {
+        let n = self.len;
+        if n < self.cap {
+            unsafe {
+                self.data = realloc_raw(self.data, self.cap, n);
+                self.cap = n;
+            }
+        }
+    }
+}
+
+impl<T: copy, r> Buf<T> in r {
+    /// A buffer holding a copy of each element of `s`, in order, with no spare capacity (Rust's
+    /// `s.to_vec()`): one allocation and one copy of the slots. O(`s.len()`).
+    pub fn from_slice(s: &Slice<T>) -> Buf<T> in r with Alloc in r {
+        let n = s.len();
+        let out: Buf<T> in r = Buf::with_capacity(n);
+        // Safety: the new storage holds `n` slots, `T` is `copy`, and the view is `n` long.
+        unsafe {
+            ptr_copy(slice_ptr(s), out.data, n);
+            out.len = n;
+        };
+        out
+    }
+
+    /// Overwrites every element with `x` (Rust's `fill`). O(n), no allocation.
+    pub fn fill(&mut self, x: T) {
+        slice::fill(unsafe { ptr_slice_mut(self.data, self.len) }, x)
+    }
+}
+
+impl<T: drops {Alloc}, r> Buf<T> in r {
+    /// Appends `x`, doubling the storage when full (amortised O(1)). A failing allocation
+    /// leaves the buffer as it was and drops `x`.
+    ///
+    /// ```weir
+    /// use std::buf::{Buf};
+    ///
+    /// fn main() -> usize with Alloc {
+    ///     let b: Buf<Int> = Buf::new();
+    ///     b.push(1);
+    ///     b.push(2);
+    ///     b.len()
+    /// }
+    ///
+    /// //> outcome: value 2
+    /// //> trace:
+    /// ```
+    ///
+    /// A borrow of an element ends at a push, which may move the storage, so a use of it after
+    /// one is refused (`R-Loan`):
+    ///
+    /// ```weir error R-Loan
+    /// use std::buf::{Buf};
+    ///
+    /// fn main() -> Int with Alloc {
+    ///     let v: Buf<Int> = Buf::new();
+    ///     v.push(1);
+    ///     let first = v.first();
+    ///     v.push(2);
+    ///     first.copied().unwrap_or(0)
+    /// }
+    /// ```
+    pub fn push(&mut self, x: T) with Alloc in r {
+        if self.len == self.cap {
+            let cap = self.cap.saturating_mul(2usize).saturating_add(1usize);
+            // Grown in place where the allocator can, else moved (decision 1241). A failing
+            // allocation (a fallible `Alloc`, design §1.4) leaves the buffer as it was and drops
+            // `x`.
+            let data = unsafe { realloc_raw(self.data, self.cap, cap) } on_abort { destroy x };
+            unsafe {
+                self.data = data;
+                self.cap = cap;
+            }
+        }
+        unsafe {
+            ptr_write(ptr_offset(self.data, self.len), x);
+            self.len +%= 1;
+        }
+    }
+
+    /// Appends `x` as [`Buf::push`] does and answers the new last element, mutably (Rust's
+    /// `push_mut`): the way to fill in an entry just added without indexing it again.
+    pub fn push_mut(&mut self, x: T) -> &{self} mut T with Alloc in r {
+        self.push(x);
+        // Safety: `push` stored `x` in slot `len - 1`, so the slot is initialised and in bounds.
+        unsafe { ptr_mut(ptr_offset(self.data, self.len -% 1)) }
+    }
+
+    /// Puts `x` at `i`, moving the elements from `i` on up one slot (O(n)); `i` must be at most
+    /// `self.len`. A failing allocation leaves the buffer as it was and drops `x`.
+    pub fn insert(&mut self, i: usize, x: T) with Alloc in r requires i <= self.len {
+        self.reserve(1usize) on_abort { destroy x };
+        unsafe {
+            let n = self.len;
+            ptr_move(ptr_offset(self.data, i), ptr_offset(self.data, i +% 1), n -% i);
+            ptr_write(ptr_offset(self.data, i), x);
+            self.len = n +% 1;
+        }
+    }
+
+    /// [`Buf::insert`], or a `panic` when `i > self.len` (`x` is dropped first).
+    pub fn insert_checked(&mut self, i: usize, x: T) with Alloc in r, Panic {panic: raise} {
+        if i <= self.len {
+            Buf::insert(self, i, x)
+        } else {
+            destroy x;
+            panic_bounds(i, self.len)
+        }
+    }
+}
+
+impl<T: owned + drops {Alloc}, r> Buf<T> in r {
+    /// Appends each item of `iter`, in order (Rust's `Extend`); the iterator is dropped once it
+    /// is exhausted. Amortised O(1) per item, as `push`. The items hold no borrow (`T: owned`),
+    /// as a container that stores what it is handed says (docs/idioms.md §17).
+    ///
+    /// ```weir
+    /// use std::buf::{Buf};
+    /// use std::string::{String, println};
+    ///
+    /// fn main() with Alloc, Stdout {
+    ///     let all: Buf<String> = Buf::new();
+    ///     let more: Buf<String> = Buf::new();
+    ///     more.push(String::from_str("b"));
+    ///     more.push(String::from_str("c"));
+    ///     all.push(String::from_str("a"));
+    ///     all.extend(more.into_iter());
+    ///     for s in &all { println(s) };
+    /// }
+    ///
+    /// //> a
+    /// //> b
+    /// //> c
+    /// //> outcome: value ()
+    /// //> trace:
+    /// ```
+    pub fn extend<I: Iterator<Item = T> + drops {Alloc}>(&mut self, iter: I) with I::E, Alloc in r {
+        for x in iter { self.push(x) }
+    }
+}
+
+impl<T: drops {Alloc}, r> Buf<T> in r {
+    /// Makes the length `n`: drops the elements from `n` on when `n <= len`, else appends
+    /// `n - len` values `f` makes, in order (Rust's `resize_with`). Room is reserved once.
+    /// O(|n - len|) calls of `f`. `f` allocates in `r` where its values own memory: a
+    /// region-generic caller writes `|| String::new()`.
+    pub fn resize_with(&mut self, n: usize, f: fn() -> T with Alloc in r) with Alloc in r {
+        let len = self.len;
+        if n <= len {
+            self.truncate(n);
+            return
+        };
+        self.reserve(n -% len);
+        for _i in len..n { self.push(f()) }
+    }
+}
+
+// `resize` serves the caller's region: `x.clone()` at a type parameter installs `T`'s
+// canonical `Clone` with an `Alloc` serving the caller's `_`, and no `Alloc in r` there can bind
+// it (R-Canon clause 8, decision 4565). `resize_with` serves any region.
+impl<T: Clone + owned + drops {Alloc}> Buf<T> {
+    /// Makes the length `n`: drops the elements from `n` on and `x` when `n <= len`, else
+    /// appends `n - len` elements, clones of `x` and `x` itself last (Rust's `resize`). Room is
+    /// reserved once. O(|n - len|) clones. A buffer in a named region takes
+    /// [`Buf::resize_with`].
+    pub fn resize(&mut self, n: usize, x: T) with Alloc {
+        let len = self.len;
+        if n <= len {
+            self.truncate(n);
+            return
+        };
+        self.reserve(n -% len);
+        for _i in len +% 1..n {
+            let c = x.clone();
+            self.push(c)
+        };
+        self.push(x)
+    }
+}
+
+impl<T: drops {Free}, r> Buf<T> in r {
+    /// Destroys the elements from `n` on, last first, keeping the storage; an `n` at or past
+    /// `len` changes nothing.
+    pub fn truncate(&mut self, n: usize) with Free in r {
+        unsafe {
+            let len = self.len;
+            for _t in n..len {
+                self.len -%= 1;
+                destroy_raw(ptr_offset(self.data, self.len))
+            }
+        }
+    }
+
+    /// Destroys every element, keeping the storage for reuse.
+    pub fn clear(&mut self) with Free in r {
+        self.truncate(0usize)
+    }
+}
+
+impl<T> Buf<T> {
+    /// The index of the first element `p` accepts, or `None`.
+    pub fn position(&self, p: fn(&T) -> Bool) -> Option<usize> ensures Some(i) => i < self.len {
+        for i in 0..self.len() { if p(&self[i]) { return Some(i) } };
+        None
+    }
+
+    /// Reverses the order of the elements in place. O(n) moves.
+    pub fn reverse(&mut self) {
+        slice::reverse(unsafe { ptr_slice_mut(self.data, self.len) })
+    }
+}
+
+// A buffer's sorts are `std::slice`'s, which `v.sort()`, `v.sort_by(less)` and
+// `v.sort_by_key(key)` reach through the view `&mut v[..]` (a `Buf` declaring no method of the
+// name, decision 10541): a method here handing `&mut self[..]` on would summarise its writes as
+// writes of all of `self`, so its callers would lose their facts about `v.len`, and one making
+// the view raw would hide from its callers that `less` runs while the buffer is held.
+
+/// The elements cloned in order into a fresh buffer of the same length, in `self`'s region.
+impl<T: Clone> Clone for Buf<T> {
+    fn clone(&self) -> Buf<T> with Alloc {
+        let out = Buf::with_capacity(self.len);
+        for i in 0..self.len() {
+            let c = (&self[i]).clone();
+            out.push(c)
+        };
+        out
+    }
+}
+
+impl<T: Eq> Buf<T> {
+    /// Whether some element equals `x`; a linear scan.
+    pub fn contains(&self, x: &T) -> Bool {
+        slice::contains(&self[..], x)
+    }
+
+    /// Whether the first `p.len()` elements equal `p`'s, in order (Rust's `starts_with`); an
+    /// empty `p` starts every buffer. O(`p.len()`).
+    pub fn starts_with(&self, p: &Slice<T>) -> Bool {
+        slice::starts_with(&self[..], p)
+    }
+
+    /// Whether the last `p.len()` elements equal `p`'s, in order (Rust's `ends_with`); an empty
+    /// `p` ends every buffer. O(`p.len()`).
+    pub fn ends_with(&self, p: &Slice<T>) -> Bool {
+        slice::ends_with(&self[..], p)
+    }
+}
+
+impl<T> Buf<T> {
+    /// On a buffer sorted as `f` sees it, where `f(e)` answers how element `e` stands to the
+    /// target: `Ok` with an index where `f` answers `Equal`, else `Err` with the index where the
+    /// target would go (Rust's `binary_search_by`). O(log n) calls of `f`.
+    pub fn binary_search_by(
+        &self,
+        f: fn(&T) -> Order,
+    ) -> Result<usize, usize> ensures Ok(i) => i < self.len, Err(i) => i <= self.len {
+        // `slice::binary_search_by`'s loop over `self` itself: a full view `&self[..]` has no
+        // length term, so its facts would not reach `self.len`.
+        let lo = 0usize;
+        let hi = self.len;
+        for _ in 0..64usize {
+            if lo >= hi { break };
+            let mid = lo +% (hi -% lo) / 2usize;
+            if mid < self.len {
+                match f(&self[mid]) {
+                    Less => lo = mid +% 1,
+                    Greater => hi = mid,
+                    Equal => return Ok(mid),
+                }
+            } else {
+                break
+            }
+        };
+        Err(if lo <= self.len { lo } else { self.len })
+    }
+
+    /// [`Buf::binary_search_by`] comparing `key(e)` with `k`, on a buffer sorted by `key`
+    /// (Rust's `binary_search_by_key`). O(log n) calls of `key`.
+    pub fn binary_search_by_key<K: Ord + forget>(
+        &self,
+        k: &K,
+        key: fn(&T) -> K,
+    ) -> Result<usize, usize> ensures Ok(i) => i < self.len, Err(i) => i <= self.len {
+        let by = |e: &T| key(e).cmp(k);
+        self.binary_search_by(by)
+    }
+
+    /// Whether each element is at most the next by `le`, `le(a, b)` answering `a <= b` (Rust's
+    /// `is_sorted_by`); empty and one-element buffers are sorted. O(n) calls of `le`.
+    pub fn is_sorted_by(&self, le: fn(&T, &T) -> Bool) -> Bool {
+        slice::is_sorted_by(&self[..], le)
+    }
+}
+
+impl<T: Ord> Buf<T> {
+    /// Whether the elements are in ascending order by `Ord`, equal neighbours allowed (Rust's
+    /// `is_sorted`): what `v.sort()` leaves and [`Buf::binary_search`] needs. O(n).
+    pub fn is_sorted(&self) -> Bool {
+        slice::is_sorted(&self[..])
+    }
+
+    /// On a sorted buffer: `Ok` with an index holding `x`, else `Err` with the index where `x`
+    /// would go to keep it sorted. O(log n).
+    ///
+    /// ```weir
+    /// use std::buf::{Buf};
+    /// use std::string::{println};
+    ///
+    /// fn main() with Alloc, Stdout {
+    ///     let v: Buf<Int> = Buf::from_slice(&[10, 20, 30]);
+    ///     println(&v.binary_search(&20));
+    ///     println(&v.binary_search(&25));
+    /// }
+    ///
+    /// //> Ok(1)
+    /// //> Err(2)
+    /// //> outcome: value ()
+    /// //> trace:
+    /// ```
+    pub fn binary_search(
+        &self,
+        x: &T,
+    ) -> Result<usize, usize> ensures Ok(i) => i < self.len, Err(i) => i <= self.len {
+        let by = |e: &T| e.cmp(x);
+        self.binary_search_by(by)
+    }
+}
+
+impl<T: drops {Free}, r> Buf<T> in r {
+    /// Keeps the elements `keep` accepts, in order, and destroys the others (`Free`): one pass,
+    /// O(n) calls of `keep`.
+    pub fn retain(&mut self, keep: fn(&T) -> Bool) with Free in r {
+        let kept = 0usize;
+        let n = self.len();
+        for i in 0..n {
+            if keep(&self[i]) {
+                if kept < self.len() { self.swap(kept, i) };
+                kept +%= 1;
+            }
+        };
+        self.truncate(kept)
+    }
+}
+
+impl<T: drops {Free}, r> Buf<T> in r {
+    /// Removes each element `same(e, kept)` answers true for, `kept` the last element kept
+    /// before it, and destroys it: consecutive runs `same` joins keep their first element
+    /// (Rust's `dedup_by`, the later element first). One pass, O(n) calls of `same`.
+    pub fn dedup_by(&mut self, same: fn(&T, &T) -> Bool) with Free in r {
+        let kept = 0usize;
+        let n = self.len();
+        for i in 0..n {
+            let last = kept -% 1;
+            let fresh = if kept == 0 {
+                true
+            } else if last < self.len() {
+                !same(&self[i], &self[last])
+            } else {
+                false
+            };
+            if fresh {
+                if kept < self.len() { self.swap(kept, i) };
+                kept +%= 1;
+            }
+        };
+        self.truncate(kept)
+    }
+
+    /// Removes consecutive elements whose keys are equal, keeping the first of each run (Rust's
+    /// `dedup_by_key`). One pass, O(n) calls of `key`, two per comparison.
+    pub fn dedup_by_key<K: Eq + forget>(&mut self, key: fn(&T) -> K) with Free in r {
+        self.dedup_by(|a: &T, b: &T| key(a).eq(&key(b)))
+    }
+}
+
+impl<T: Eq + drops {Free}, r> Buf<T> in r {
+    /// Removes consecutive equal elements, keeping the first of each run; sort first to
+    /// remove all duplicates. One pass, O(n) comparisons.
+    ///
+    /// ```weir
+    /// use std::buf::{Buf};
+    /// use std::string::{println};
+    ///
+    /// fn main() with Alloc, Stdout {
+    ///     let v: Buf<Int> = Buf::from_slice(&[3, 1, 3, 2, 1]);
+    ///     v.sort();
+    ///     v.dedup();
+    ///     for x in &v { println(x) };
+    /// }
+    ///
+    /// //> 1
+    /// //> 2
+    /// //> 3
+    /// //> outcome: value ()
+    /// //> trace:
+    /// ```
+    pub fn dedup(&mut self) with Free in r {
+        self.dedup_by(|a: &T, b: &T| a.eq(b))
+    }
+}
+
+impl<T: copy, r> Buf<T> in r {
+    /// Appends a copy of each element of `s`, reserving room for all of them first: one copy of
+    /// the slots, no `push` per element. O(`s.len()`).
+    pub fn extend_from_slice(&mut self, s: &Slice<T>) with Alloc in r {
+        let n = s.len();
+        self.reserve(n);
+        if n <= self.cap -% self.len {
+            unsafe {
+                ptr_copy(slice_ptr(s), ptr_offset(self.data, self.len), n);
+                self.len +%= n;
+            }
+        }
+    }
+}
+
+impl<r> Buf<u32> in r {
+    /// Appends `at + k` for each set bit `k` of `m`, lowest first, the sums wrapping: the
+    /// offsets of a bit mask's set bits ([`std::scan`]'s masks). Room for 64 is made once; the
+    /// first eight offsets are stored whether or not as many bits are set, then four and four
+    /// more as the count passes 8 and 12, the rest one at a time, and the length moves once, so
+    /// no branch is taken per bit below seventeen [from simdjson's `bit_indexer`].
+    pub fn extend_bits(&mut self, at: u32, m: u64) with Alloc in r {
+        if self.cap -% self.len < 64 { self.reserve(64usize) };
+        // Safety: the 64 slots from `len` are inside the storage (`len + 64 <= cap`, tested),
+        // at most 64 are written (one per set bit, eight at least, sixteen when more than 12),
+        // and `u32` is `copy`, so the slots past the new length hold values no glue reads.
+        if 64usize <= self.cap -% self.len {
+            let n = m.count_ones().wrap::<usize>();
+            let m = m;
+            unsafe {
+                let p = ptr_offset(self.data, self.len);
+                for k in 0..8 {
+                    ptr_write(ptr_offset(p, k), at +% m.trailing_zeros().wrap::<u32>());
+                    m &= (m -% 1);
+                }
+                if 8 < n {
+                    for k in 8..12 {
+                        ptr_write(ptr_offset(p, k), at +% m.trailing_zeros().wrap::<u32>());
+                        m &= (m -% 1);
+                    }
+                    if 12 < n {
+                        for k in 12..16 {
+                            ptr_write(ptr_offset(p, k), at +% m.trailing_zeros().wrap::<u32>());
+                            m &= (m -% 1);
+                        }
+                        for k in 16..n {
+                            ptr_write(ptr_offset(p, k), at +% m.trailing_zeros().wrap::<u32>());
+                            m &= (m -% 1);
+                        }
+                    };
+                };
+                self.len +%= n;
+            }
+        }
+    }
+}
+
+impl<r> Buf<u8> in r {
+    // `slice_bytes`, R-Bytes "Slice views".
+    /// Its bytes as a borrowed `&[u8]`, so a byte buffer goes wherever `&[u8]` is taken (a
+    /// path, [`std::bytes`]). The view holds a loan of `self`: no `push` while it lives.
+    pub fn as_bytes(&self) -> &[u8] {
+        slice_bytes(&self[..])
+    }
+
+    // `slice_bytes_mut`, R-Bytes "Slice views".
+    /// Its bytes as a borrowed `&mut [u8]`, what [`std::fs::Reader::read_at`] fills and the
+    /// in-place [`std::bytes`] functions change. The view holds a loan of `self`.
+    pub fn as_bytes_mut(&mut self) -> &mut [u8] {
+        slice_bytes_mut(&mut self[..])
+    }
+
+    /// Appends the bytes of `b`, reserving room for all of them first: one copy, no `push` per
+    /// byte (Rust's `extend_from_slice` of a `&[u8]`; [`Buf::extend_from_slice`] takes a
+    /// `&Slice<u8>`).
+    pub fn extend_from_bytes(&mut self, b: &[u8]) with Alloc in r {
+        self.reserve(b.len());
+        self.try_extend_from_bytes(b);
+    }
+
+    /// Appends the bytes of `b` when the spare capacity holds them all, answering whether it
+    /// did: one copy, never an allocation ([`Buf::try_push`] for a byte view).
+    pub fn try_extend_from_bytes(&mut self, b: &[u8]) -> Bool {
+        let n = b.len();
+        if n > self.cap -% self.len { return false };
+        unsafe {
+            let dst = slice_bytes_mut(ptr_slice_mut(ptr_offset(self.data, self.len), n));
+            if dst.len() != b.len() { return false };
+            dst.copy_from_slice(b);
+            self.len +%= n;
+        };
+        true
+    }
+
+    /// Appends the first `n` bytes of `b` when the spare capacity holds all of `b`, answering
+    /// whether it did. All of `b` is copied, eight bytes a move and the rest a byte a move, so
+    /// where `b` is a small array (a number formatted into a scratch buffer) the copy is a few
+    /// moves where a copy of `n` bytes is a call; the bytes past `n` stay spare capacity, never
+    /// read. `false` when the capacity is short or `n > b.len()`.
+    pub fn try_extend_prefix(&mut self, b: &[u8], n: usize) -> Bool {
+        let w = b.len();
+        if w > self.cap -% self.len || n > w { return false };
+        unsafe {
+            let dst = slice_bytes_mut(ptr_slice_mut(ptr_offset(self.data, self.len), w));
+            if dst.len() != w { return false };
+            let words = w / 8;
+            for k in 0..words {
+                let i = k *% 8;
+                if 8 <= w && i <= w - 8 { store_le(dst, i, load_le::<u64>(b, i)) }
+            };
+            for i in words *% 8..w { dst[i] = b[i] };
+            self.len +%= n;
+        };
+        true
+    }
+
+    /// Appends `n` zero bytes and answers them as a `&mut [u8]`, for a writer that knows its
+    /// output's length and stores into it at offsets ([`std::base64`]): one fill, no `push` per
+    /// byte. The view holds a loan of `self`. The bytes are zeroed because a safe view of
+    /// uninitialised storage could be read.
+    pub fn extend_zeroed(&mut self, n: usize) -> &mut [u8] with Alloc in r {
+        self.reserve(n);
+        let len = self.len;
+        // Safety: the `n` slots from `len` are inside the storage (`len + n <= cap`, tested),
+        // and each is written before the length covers it.
+        if n <= self.cap -% len {
+            unsafe {
+                for i in 0..n { ptr_write(ptr_offset(self.data, len +% i), 0u8) };
+                self.len = len +% n;
+            }
+        };
+        // `len <= self.len` always (the length only grew); the test restates it for the checker.
+        let end = self.len;
+        if len <= end { return slice_bytes_mut(self.slice_mut(len, end)) };
+        slice_bytes_mut(self.slice_mut(end, end))
+    }
+
+    /// Appends the bytes of the literal `s`, as [`Buf::extend_from_bytes`] does.
+    pub fn extend_from_str(&mut self, s: Str) with Alloc in r {
+        let n = s.len();
+        self.reserve(n);
+        unsafe {
+            let len = self.len;
+            for i in 0..n { ptr_write(ptr_offset(self.data, len +% i), s.byte(i)) };
+            self.len = len +% n;
+        }
+    }
+
+    /// Puts the bytes of `b` at `i`, moving the bytes from `i` on up by `b.len()`: one move and
+    /// one copy, no `insert` per byte. `i` must be at most `self.len`.
+    pub fn insert_bytes(&mut self, i: usize, b: &[u8]) with Alloc in r requires i <= self.len {
+        let n = b.len();
+        self.reserve(n);
+        let len = self.len;
+        // Safety: the `n` slots from `len` are inside the storage (`len + n <= cap`, tested), so
+        // the move stays inside it, and the copy fills exactly the `n` slots it opened at `i`.
+        if n <= self.cap -% len {
+            unsafe {
+                ptr_move(ptr_offset(self.data, i), ptr_offset(self.data, i +% n), len -% i);
+                let dst = slice_bytes_mut(ptr_slice_mut(ptr_offset(self.data, i), n));
+                if dst.len() == n { dst.copy_from_slice(b) };
+                self.len = len +% n;
+            }
+        }
+    }
+}

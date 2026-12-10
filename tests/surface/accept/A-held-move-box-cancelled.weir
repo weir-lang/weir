@@ -1,0 +1,36 @@
+// surface A-held-move-box-cancelled
+// `Drain` cancels the unstarted task; elaboration guards the moved box with `on_abort { destroy n }`, run at the task's start (value 1, trace `node destroyed`).
+effect Exec {
+    fn spawn(f: held fn());
+}
+
+handler Drain(s: Slots<Unit, once>): shared strict cross for Exec {
+    fn spawn(f: fn()) {
+        slot_push_ready(self.s, task(f))
+    }
+    finally {
+        loop {
+            if slot_next(self.s) {
+                let k = slot_take(self.s);
+                cancel k;
+                slot_done(self.s)
+            } else {
+                break
+            }
+        }
+        slot_drop(self.s)
+    }
+}
+
+struct Node: destruct { v: Int } drop { event("node destroyed") }
+
+fn main() -> Int with Alloc {
+    let n = new Node { v: 7 };
+    with Drain(slots()) {
+        spawn(move(n) || {
+            event("ran");
+            destroy n
+        })
+    }
+    1
+}

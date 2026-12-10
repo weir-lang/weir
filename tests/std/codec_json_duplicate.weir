@@ -1,0 +1,80 @@
+// A duplicate key is read at its first occurrence (decision 7524), as `from_json` says: after a
+// seek found a field out of order, the next key is taken in order only while every key before
+// it was asked in order. Duplicates before, after and around the key asked, read in order and out
+// of order, with an absent `Option` field between, and in a nested object.
+use std::codec::{Encode, Decode, DeriveEncode, DeriveDecode, DecodeError, to_json, from_json};
+use std::string::{String};
+
+struct P {
+    x: u8,
+    y: u8,
+}
+
+impl Encode for P = DeriveEncode;
+impl Decode for P = DeriveDecode;
+
+struct Q {
+    x: u8,
+    o: Option<u8>,
+    y: u8,
+}
+
+impl Encode for Q = DeriveEncode;
+impl Decode for Q = DeriveDecode;
+
+struct N {
+    p: P,
+    z: u8,
+}
+
+impl Encode for N = DeriveEncode;
+impl Decode for N = DeriveDecode;
+
+fn say<T: Encode>(r: Result<T, DecodeError>) with Alloc, Stdout {
+    let s = String::new();
+    match r {
+        Ok(v) => s.push_utf8_lossy(to_json(&v).as_bytes()),
+        Err(e) => s.push_fmt(&e),
+    };
+    s.println()
+}
+
+fn main() -> Int with Alloc, Stdout {
+    // `P`: the second `y` after an out-of-order `x`, after an in-order `y`, both `y`s first, a
+    // second `x` before `y`, a second `x` last.
+    say(from_json::<P>(b"{\"y\":1,\"x\":2,\"y\":3}"));
+    say(from_json::<P>(b"{\"x\":2,\"y\":1,\"y\":3}"));
+    say(from_json::<P>(b"{\"y\":1,\"y\":3,\"x\":2}"));
+    say(from_json::<P>(b"{\"x\":2,\"x\":5,\"y\":1}"));
+    say(from_json::<P>(b"{\"x\":1,\"y\":2,\"x\":3}"));
+    say(from_json::<P>(b"{\"y\":1,\"x\":2,\"x\":4,\"y\":3}"));
+    // `Q`: `o` absent between `x` and `y`, then present, duplicated, around the others.
+    say(from_json::<Q>(b"{\"y\":1,\"x\":2,\"y\":3}"));
+    say(from_json::<Q>(b"{\"x\":2,\"y\":1,\"y\":3}"));
+    say(from_json::<Q>(b"{\"x\":2,\"y\":1,\"o\":7,\"y\":3}"));
+    say(from_json::<Q>(b"{\"o\":7,\"x\":2,\"o\":8,\"y\":1,\"y\":5}"));
+    // `N`: the nested object's duplicates, and a duplicate of the nested object itself.
+    say(from_json::<N>(b"{\"p\":{\"y\":1,\"x\":2,\"y\":3},\"z\":4,\"p\":{\"x\":9,\"y\":9}}"));
+    say(from_json::<N>(b"{\"z\":4,\"p\":{\"x\":2,\"y\":1,\"y\":3},\"z\":5}"));
+    say(
+        from_json::<N>(
+            b"{\"z\":4,\"p\":{\"y\":1,\"x\":2,\"y\":3},\"p\":{\"x\":9,\"y\":9},\"z\":5}",
+        ),
+    );
+    0
+}
+//> {"x":2,"y":1}
+//> {"x":2,"y":1}
+//> {"x":2,"y":1}
+//> {"x":2,"y":1}
+//> {"x":1,"y":2}
+//> {"x":2,"y":1}
+//> {"x":2,"o":null,"y":1}
+//> {"x":2,"o":null,"y":1}
+//> {"x":2,"o":7,"y":1}
+//> {"x":2,"o":7,"y":1}
+//> {"p":{"x":2,"y":1},"z":4}
+//> {"p":{"x":2,"y":1},"z":4}
+//> {"p":{"x":2,"y":1},"z":4}
+//> outcome: value 0
+//> trace:

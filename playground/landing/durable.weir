@@ -1,0 +1,70 @@
+use std::durable::{Durable, JournalFile, Position, open_journal};
+use std::fs::{Fs, Dir, Writer};
+use std::memfs::{MemFs, root};
+
+effect Shop {
+    once fn reserve(order: Int) -> Int;
+    once fn charge(card: Int, cents: Int) -> Int;
+    once fn ship(reservation: Int, receipt: Int);
+}
+
+// `checkout` reaches `Shop` and nothing else: no clock, no file.
+// Same answers in, same path taken: its row is the proof.
+fn checkout(order: Int) -> Int with Shop {
+    let held = reserve(order);
+    let receipt = charge(4242, 1999);
+    ship(held, receipt);
+    receipt
+}
+
+// One boot of the machine. `Durable` answers each operation from
+// the journal, or asks `Services` and journals the answer, synced.
+fn boot(journal: &Writer, power: Bool) -> Int with Fs, Alloc portable, Panic portable {
+    let pos = Position::new();
+    with JournalFile(journal, &pos) {
+        with Services(power) { with Durable::<Shop> { checkout(17) } }
+    }
+}
+
+// ---
+// The shop's services. Without `power`, the machine dies as the order ships: the workflow is
+// cancelled where it stands, and nothing after the charge reaches the journal.
+handler Services(power: Bool): shared for Shop -> Int {
+    tail fn reserve(_order) {
+        event("reserved");
+        500
+    }
+    tail fn charge(_card, _cents) {
+        event("charged");
+        1001
+    }
+    fn ship(_reservation, _receipt) cont k {
+        if self.power {
+            event("shipped");
+            resume k(())
+        } else {
+            cancel k;
+            event("power cut");
+            -1
+        }
+    }
+}
+
+// Two boots over one journal: the first loses power, the second finishes the order.
+fn boots(d: &Dir) -> Int with Fs, Alloc portable, Panic portable {
+    let Ok(f) = open_journal(d, b"checkout.journal") else { return -1 };
+    let _first = boot(&f, false);
+    let second = boot(&f, true);
+    let _ = f.close();
+    second
+}
+
+fn main() -> Int with Alloc, Loopback, Panic {
+    let receipt = -1;
+    with MemFs(slots()) { if let Ok(d) = root() { receipt = boots(&d) } };
+    receipt
+}
+
+//$ run
+//> outcome: value 1001
+//> trace: reserved, charged, power cut, shipped

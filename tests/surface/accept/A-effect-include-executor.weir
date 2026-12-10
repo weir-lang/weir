@@ -1,0 +1,53 @@
+// surface-only A-effect-include-executor ✅ a `Tasks : Clock` capability supplies a `with Clock` callee, an explicit `Clock.sleep` and a bare inherited `sleep` and, with no capability named `Clock`, `Clock.now()` in an anonymous `with`; its handler writes the inherited clauses (value 10)
+//~ OUTCOME value 10
+//~ TRACE main, five, one
+effect Clock {
+    fn now() -> Int;
+    once fn sleep(d: Int);
+}
+
+effect Tasks : Clock {
+    fn spawn(f: held fn());
+}
+
+handler Exec(s: Slots<Unit, once>, t: Atomic<Int>): shared cross for Tasks {
+    fn now() {
+        self.t.load(SeqCst)
+    }
+    once fn sleep(d: Int) cont k {
+        let _ = self.t.fetch_add(d, SeqCst);
+        slot_push_ready(self.s, k)
+    }
+    fn spawn(f: fn()) {
+        slot_push_ready(self.s, task(f))
+    }
+    finally {
+        loop {
+            if slot_next(self.s) {
+                let k = slot_take(self.s);
+                resume k(());
+                slot_done(self.s)
+            } else {
+                break
+            }
+        }
+        slot_drop(self.s)
+    }
+}
+
+fn worker(name: Str, d: Int) with Clock {
+    Clock.sleep(d);
+    event(name)
+}
+
+fn main() -> Int with Alloc {
+    let t = 0;
+    with Exec(slots(), atomic(0)) {
+        spawn(|| worker("five", 5));
+        spawn(|| worker("one", 1));
+        sleep(4);
+        event("main");
+        t = Clock.now()
+    };
+    t
+}

@@ -1,0 +1,16 @@
+// surface R-loan-callback-arg-suspends
+//~ ERROR R-Loan @14
+//~ ERROR R-NoReentry @14
+// Exclusive `Runner` calls its callback argument under the loan, and the callback parks in `s = Scheduler[r]`, whose `finally` re-enters `r`
+effect Park { once fn park(); }
+effect Run { fn run(f: fn()); }
+handler Runner for Run { fn run(f: fn()) { f() } }
+handler Scheduler(mut q: Queue<Unit, once>) for Park with rr: Run {
+    once fn park() cont k { push(self.q, k) }
+    finally { let k = pop(self.q); rr.run(|| event("reenter")); resume k(()); drop_empty(self.q) }
+}
+fn main() {
+    with r = Runner {
+        with s = Scheduler(queue()) { r.run(|| s.park()) }
+    }
+}

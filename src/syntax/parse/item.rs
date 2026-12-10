@@ -1,0 +1,757 @@
+//! The item grammar: the `use` lines, the program's items one by one (effects, bounds,
+//! structs, enums, functions, externs, handlers, `const`s, `canon`s) and their attributes and
+//! entry facts.
+
+use super::*;
+
+impl Parser {
+    fn struct_decl(&mut self, on_abort: Option<String>, start: Span) -> PResult<StructDecl> {
+        let name = self.decl_name("struct", NameRole::Decl)?;
+        let shown = self.shown_name()?;
+        let tparams = self.type_params(false)?;
+        let destr = self.destr_decl()?;
+        let mut shape = Shape::default();
+        let mut unsafe_portable = None;
+        let mut invariant = Vec::new();
+        let mut seen = Vec::new();
+        while !self.is_sym(Sym::LBrace) {
+            if invariant.is_empty() && self.word() == "invariant" {
+                self.bump();
+                invariant = self.fact_list()?;
+                continue;
+            }
+            let at = self.span();
+            if unsafe_portable.is_none() && self.eat_kw("unsafe") {
+                self.unsafes.push(at);
+                if self.word() != "portable" {
+                    return self.expected("`portable` after `unsafe`");
+                }
+                self.bump();
+                unsafe_portable =
+                    Some(self.opt_list(Sym::LParen, Sym::RParen, |p| p.named(NameRole::Header))?);
+                continue;
+            }
+            self.shape_attr("struct", &mut seen, &mut shape)?;
+        }
+        let fields = self.comma_list(Sym::LBrace, Sym::RBrace, Self::param)?;
+        let drop = if self.eat_kw("drop") {
+            let caps = self.opt_list(Sym::LBracket, Sym::RBracket, Self::cap_param)?;
+            Some(DropDecl {
+                caps,
+                body: self.block()?,
+            })
+        } else {
+            None
+        };
+        let Shape {
+            fix,
+            affine,
+            copy,
+            align,
+        } = shape;
+        Ok(StructDecl {
+            name,
+            shown,
+            destr,
+            fix,
+            affine,
+            copy,
+            align,
+            unsafe_portable,
+            invariant,
+            fields,
+            on_abort,
+            drop,
+            span: self.close(start),
+            tparams,
+        })
+    }
+
+    /// `: forget|destruct|linear`, a struct's or enum's destruction kind.
+    fn destr_decl(&mut self) -> PResult<Destr> {
+        self.expect_sym(Sym::Colon)?;
+        let Some(destr) = Destr::from_name(self.word()) else {
+            return self.expected("`forget`, `destruct` or `linear`");
+        };
+        self.bump();
+        Ok(destr)
+    }
+
+    /// One attribute of a struct or enum (`what`) before its `{`.
+    fn shape_attr(&mut self, what: &str, seen: &mut Vec<String>, shape: &mut Shape) -> PResult<()> {
+        let (a, span) = self.attr(what, seen)?;
+        match a.as_str() {
+            "fix" => shape.fix = true,
+            "affine" => shape.affine = true,
+            "copy" => shape.copy = true,
+            "align" => {
+                self.expect_sym(Sym::LParen)?;
+                let n = match *self.peek() {
+                    Tok::Int(n) if n >= 0 => n as u64,
+                    Tok::IntLit(n, None) => n,
+                    _ => return self.expected("an integer literal (the alignment)"),
+                };
+                self.bump();
+                self.expect_sym(Sym::RParen)?;
+                shape.align = Some(Align {
+                    n,
+                    span: self.close(span),
+                });
+            }
+            other => return fail(span, format!("unknown {what} attribute `{other}`")),
+        }
+        Ok(())
+    }
+
+    fn enum_decl(&mut self, start: Span) -> PResult<EnumDecl> {
+        let name = self.decl_name("enum", NameRole::Decl)?;
+        let shown = self.shown_name()?;
+        let tparams = self.type_params(false)?;
+        let destr = self.destr_decl()?;
+        let mut shape = Shape::default();
+        let mut seen = Vec::new();
+        while !self.is_sym(Sym::LBrace) {
+            self.shape_attr("enum", &mut seen, &mut shape)?;
+        }
+        let variants = self.comma_list(Sym::LBrace, Sym::RBrace, |p| {
+            let vstart = p.span();
+            let vname = p.decl_name("variant", NameRole::Decl)?;
+            let shown = p.shown_name()?;
+            let fields = p.opt_list(Sym::LParen, Sym::RParen, Self::spanned_ty)?;
+            Ok(VariantDecl {
+                name: vname,
+                shown,
+                fields,
+                span: p.close(vstart),
+            })
+        })?;
+        let Shape {
+            fix,
+            affine,
+            copy,
+            align,
+        } = shape;
+        Ok(EnumDecl {
+            name,
+            shown,
+            destr,
+            fix,
+            affine,
+            copy,
+            align,
+            variants,
+            span: self.close(start),
+            tparams,
+        })
+    }
+
+    fn handler_decl(&mut self, start: Span) -> PResult<HandlerDecl> {
+        let name = self.decl_name("handler", NameRole::Decl)?;
+        let tparams = self.type_params(false)?;
+        let caps = self.opt_list(Sym::LBracket, Sym::RBracket, Self::item_cap_param)?;
+        let fields = self.opt_list(Sym::LParen, Sym::RParen, Self::field_param)?;
+        self.expect_kw("for")?;
+        let effect = self.named(NameRole::Header)?;
+        let effect_args = self.type_args_spanned()?;
+        let mut attrs = HandlerAttrs::default();
+        let mut foreign = None;
+        let mut seen = Vec::new();
+        while !self.is_sym(Sym::LBrace) {
+            let (a, span) = self.attr("handler", &mut seen)?;
+            match a.as_str() {
+                "shared" => attrs.recv = Recv::Shared,
+                "strict" => attrs.policy = Policy::Strict,
+                "cross" => attrs.dispatch = Dispatch::Cross,
+                "fix" => attrs.fix = true,
+                "destruct" => attrs.destr = Destr::Destruct,
+                "region" => attrs.region_from = Some(self.named(NameRole::Ref)?),
+                "link" | "model" if foreign.is_some() => {
+                    return fail(span, "a handler is `link` or `model`, not both");
+                }
+                "link" => foreign = Some(Foreign::Link),
+                "model" => foreign = Some(Foreign::Model),
+                other => return fail(span, format!("unknown handler attribute `{other}`")),
+            }
+        }
+        let open = self.span();
+        self.expect_sym(Sym::LBrace)?;
+        let mut clauses = Vec::new();
+        let mut finally = None;
+        let mut finally_cap = None;
+        while !self.eat_sym(Sym::RBrace) {
+            if self.eat_kw("finally") {
+                finally_cap = self
+                    .is_sym(Sym::LBracket)
+                    .then(|| self.bracketed_name(NameRole::Bind))
+                    .transpose()?;
+                finally = Some(self.block()?);
+                if self.is_kw("finally") {
+                    return self.err("a handler has at most one `finally` block");
+                }
+                if !self.is_sym(Sym::RBrace) {
+                    return self.expected("`}` (`finally` comes after every clause)");
+                }
+                continue;
+            }
+            if !matches!(self.peek(), Tok::Ident(_)) {
+                return self.expected("a clause, `finally` or `}`");
+            }
+            let cstart = self.span();
+            let kind = self.kind()?;
+            let op = self.named(NameRole::Op)?;
+            let params = self.comma_list(Sym::LParen, Sym::RParen, Self::param)?;
+            let cont = self
+                .eat_kw("cont")
+                .then(|| self.named(NameRole::Bind))
+                .transpose()?;
+            let body = self.block()?;
+            clauses.push(Clause {
+                kind,
+                op,
+                params,
+                cont,
+                body,
+                span: self.close(cstart),
+            });
+        }
+        Ok(HandlerDecl {
+            name,
+            effect,
+            caps,
+            fields,
+            attrs,
+            foreign,
+            clauses,
+            finally,
+            finally_cap,
+            span: self.close(start),
+            open,
+            tparams,
+            effect_args,
+        })
+    }
+
+    /// `use std::m::{A, A::f as g};` lines, before every item: each loads a module of the
+    /// embedded std and binds a name to each item it lists.
+    pub(super) fn uses(&mut self, prog: &mut Program) -> PResult<()> {
+        while self.is_kw("use") {
+            let start = self.span();
+            self.bump();
+            let mut path = vec![self.ident()?];
+            loop {
+                self.expect_sym(Sym::Colon)?;
+                self.expect_sym(Sym::Colon)?;
+                if self.eat_sym(Sym::LBrace) {
+                    break;
+                }
+                path.push(self.ident()?);
+            }
+            if path.len() < 2 || path[0] != "std" || path.iter().any(|s| s.contains("__")) {
+                return fail(
+                    start,
+                    "a Core W `use` imports items of a std module: `use std::<module>::{<item>, ..};`",
+                );
+            }
+            let mut items = Vec::new();
+            while !self.eat_sym(Sym::RBrace) {
+                let at = self.span();
+                let mut item = vec![self.ident()?];
+                while self.eat_sym(Sym::Colon) {
+                    self.expect_sym(Sym::Colon)?;
+                    item.push(self.ident()?);
+                }
+                let name = if self.is_kw("as") {
+                    self.bump();
+                    self.ident()?
+                } else {
+                    item.last().expect("a segment").clone()
+                };
+                let span = self.close(at);
+                let bound = prog.uses.iter().flat_map(|u| &u.items).chain(&items);
+                if let Some(other) = bound.into_iter().find(|i: &&UseItem| i.name == name) {
+                    let msg = format!(
+                        "`{name}` names both `{}` and `{}`",
+                        other.path.join("::"),
+                        item.join("::")
+                    );
+                    return fail(span, msg);
+                }
+                items.push(UseItem {
+                    path: item,
+                    name,
+                    core: String::new(),
+                    span,
+                });
+                if !self.eat_sym(Sym::Comma) {
+                    self.expect_sym(Sym::RBrace)?;
+                    break;
+                }
+            }
+            self.expect_sym(Sym::Semi)?;
+            let span = self.close(start);
+            prog.uses.push(Use { path, items, span });
+        }
+        Ok(())
+    }
+
+    /// Takes the resolved `use` lines in place of those just parsed, which they are, and reads
+    /// each name they bind, from here on, as the Core W name of the item it imports.
+    fn bind_imports(&mut self, prog: &mut Program) {
+        prog.uses = std::mem::take(&mut self.imports);
+        let bound: HashMap<&str, &str> = (prog.uses.iter().flat_map(|u| &u.items))
+            .map(|i| (i.name.as_str(), i.core.as_str()))
+            .collect();
+        for (t, _) in &mut self.toks[self.pos..] {
+            if let Tok::Ident(s) = t
+                && let Some(core) = bound.get(s.as_str())
+            {
+                *s = (*core).to_string();
+            }
+        }
+    }
+
+    pub(super) fn program(&mut self, prog: &mut Program) -> PResult<()> {
+        self.uses(prog)?;
+        if !self.imports.is_empty() {
+            self.bind_imports(prog);
+        }
+        for (i, e) in prog.effects.iter().enumerate() {
+            self.effect_at.entry(e.name.clone()).or_insert(i);
+        }
+        while *self.peek() != Tok::Eof {
+            self.begin_item();
+            let start = self.span();
+            let mut on_abort = None;
+            let mut test = false;
+            if self.eat_sym(Sym::Hash) {
+                self.expect_sym(Sym::LBracket)?;
+                if self.eat_kw("test") {
+                    self.expect_sym(Sym::RBracket)?;
+                    if !self.is_kw("fn") {
+                        return self.err("`#[test]` applies only to non-`pub` functions");
+                    }
+                    test = true;
+                } else {
+                    self.expect_kw("on_abort")?;
+                    self.expect_sym(Sym::Assign)?;
+                    on_abort = Some(self.named(NameRole::Ref)?);
+                    self.expect_sym(Sym::RBracket)?;
+                    if !self.is_kw("struct") {
+                        return self.err("`#[on_abort = …]` applies only to struct declarations");
+                    }
+                }
+            }
+            let public = self.eat_kw("pub");
+            let marked =
+                self.is_kw("const") && matches!(self.peek_at(1), Tok::Ident(w) if w == "fn");
+            let evaluable = match self.eat(marked) {
+                true => Evaluable::Declared,
+                false => Evaluable::Implied,
+            };
+            if public && !self.is_kw("fn") && !self.is_kw("const") {
+                return self.err("`pub` applies only to functions and `const`s");
+            }
+            if self.is_kw("bound") {
+                let at = self.span();
+                let fix = ParseFix {
+                    title: "write `limit`".into(),
+                    edits: vec![(at, "limit".into())],
+                };
+                let msg = "a limit is declared `limit NAME = …;`: `bound` is its old keyword";
+                return fail_fixed(at, msg, fix);
+            }
+            let item = match self.word() {
+                "effect" => ItemKw::Effect,
+                "limit" => ItemKw::Limit,
+                "struct" => ItemKw::Struct,
+                "enum" => ItemKw::Enum,
+                "fn" => ItemKw::Fn,
+                "extern" => ItemKw::Extern,
+                "handler" => ItemKw::Handler,
+                "const" => ItemKw::Const,
+                "canon" => ItemKw::Canon,
+                "use" => return self.err("a `use` comes before every item"),
+                _ => {
+                    return self.expected(
+                        "an item (`effect`, `limit`, `struct`, `enum`, `fn`, `extern`, `handler`, `const` or `canon`)",
+                    );
+                }
+            };
+            self.bump();
+            match item {
+                ItemKw::Const => {
+                    let name = self.decl_name("const", NameRole::Decl)?;
+                    self.expect_sym(Sym::Colon)?;
+                    let (ty, ty_span) = self.spanned_ty()?;
+                    self.expect_sym(Sym::Assign)?;
+                    let bstart = self.span();
+                    let init = self.expr()?;
+                    let end = self.span();
+                    self.expect_sym(Sym::Semi)?;
+                    let id = self.block_id();
+                    let body = Block {
+                        stmts: Vec::new(),
+                        span: self.close(bstart),
+                        tail: Some(Box::new(init)),
+                        end,
+                        id,
+                    };
+                    let span = self.close(start);
+                    prog.consts.push(ConstDecl {
+                        public,
+                        caps: Vec::new(),
+                        name,
+                        ty,
+                        ty_span,
+                        body,
+                        span,
+                        eval: ConstEval::Pending,
+                    });
+                }
+                ItemKw::Effect => {
+                    let e = self.effect_decl(start, prog)?;
+                    self.effect_at
+                        .entry(e.name.clone())
+                        .or_insert(prog.effects.len());
+                    prog.effects.push(e)
+                }
+                ItemKw::Limit => prog.limits.push(self.limit_item(start)?),
+                ItemKw::Struct => prog.structs.push(self.struct_decl(on_abort, start)?),
+                ItemKw::Enum => prog.enums.push(self.enum_decl(start)?),
+                ItemKw::Fn => prog
+                    .fns
+                    .push(self.fn_decl((public, evaluable), test, start)?),
+                ItemKw::Extern => prog.externs.push(self.extern_decl(start)?),
+                ItemKw::Handler => prog.handlers.push(self.handler_decl(start)?),
+                ItemKw::Canon => prog.canons.push(self.canon_decl(start)?),
+            }
+        }
+        Ok(())
+    }
+
+    fn effect_decl(&mut self, start: Span, prog: &Program) -> PResult<EffectDecl> {
+        let name = self.decl_name("effect", NameRole::Decl)?;
+        let tparams = self.type_params(true)?;
+        // `effect E : P + Q`: each parent is declared earlier (the prelude's `Alloc : Free`), and
+        // their ops become `E`'s first ones (design decision 52, `included_ops`).
+        let mut parents = Vec::new();
+        let mut found = Vec::new();
+        if self.eat_sym(Sym::Colon) {
+            loop {
+                let at = self.span();
+                let p = self.named(NameRole::Ref)?;
+                match self.effect_at.get(&p).map(|&i| &prog.effects[i]) {
+                    Some(pe) if pe.tparams.is_empty() && tparams.is_empty() => found.push(pe),
+                    _ => {
+                        let msg = format!("`{p}` is not an earlier effect without type parameters");
+                        return fail(at, msg);
+                    }
+                }
+                parents.push(EffectParent {
+                    name: p,
+                    span: self.close(at),
+                    ops: 0,
+                });
+                if !self.eat_sym(Sym::Plus) {
+                    break;
+                }
+            }
+        }
+        let effect_at = &self.effect_at;
+        let get = |n: &str| effect_at.get(n).map(|&i| &prog.effects[i]);
+        let (mut ops, counts) = included_ops(&found, &get);
+        for (p, n) in parents.iter_mut().zip(counts) {
+            p.ops = n;
+        }
+        self.expect_sym(Sym::LBrace)?;
+        while !self.eat_sym(Sym::RBrace) {
+            let ostart = self.span();
+            let kind = self.kind()?;
+            self.expect_kw("op")?;
+            let op = self.named(NameRole::Decl)?;
+            let params =
+                self.comma_list(Sym::LParen, Sym::RParen, |p| p.param_held(true, false))?;
+            self.expect_sym(Sym::Arrow)?;
+            let (ret, ret_span) = self.spanned_ty()?;
+            let row = if self.eat_kw("row") {
+                Some(self.comma_list(Sym::LBrace, Sym::RBrace, |p| {
+                    let s = p.span();
+                    let n = p.named(NameRole::Header)?;
+                    Ok((n, p.close(s)))
+                })?)
+            } else {
+                None
+            };
+            let terminates = self.eat_kw("terminates");
+            let ensures = if self.eat_kw("ensures") {
+                self.ensure_list()?
+            } else {
+                Vec::new()
+            };
+            self.expect_sym(Sym::Semi)?;
+            ops.push(OpDecl {
+                kind,
+                name: op,
+                params,
+                ret,
+                ret_span,
+                row,
+                terminates,
+                ensures,
+                span: self.close(ostart),
+            });
+        }
+        Ok(EffectDecl {
+            name,
+            parents,
+            ops,
+            span: self.close(start),
+            tparams,
+        })
+    }
+
+    /// `<σ̄> E<τ̄> = H<ā>;` after `canon`.
+    fn canon_decl(&mut self, start: Span) -> PResult<CanonDecl> {
+        let tparams = self.type_params(false)?;
+        let effect_at = self.span();
+        let effect = self.named(NameRole::Header)?;
+        let effect_span = self.close(effect_at);
+        let effect_args = self.type_args_spanned()?;
+        self.expect_sym(Sym::Assign)?;
+        let handler_at = self.span();
+        let handler = self.named(NameRole::Ref)?;
+        let handler_span = self.close(handler_at);
+        let targs = self.type_args_spanned()?;
+        self.expect_sym(Sym::Semi)?;
+        Ok(CanonDecl {
+            tparams,
+            effect,
+            effect_span,
+            effect_args,
+            handler,
+            handler_span,
+            targs,
+            span: self.close(start),
+        })
+    }
+
+    /// `limit NAME = BEXPR;`. A component keyword cannot name a limit: `within names …` would
+    /// read as the component.
+    fn limit_item(&mut self, start: Span) -> PResult<LimitItem> {
+        if matches!(self.word(), "names" | "ground" | "edges") {
+            return self.expected("a limit name (not `names`, `ground` or `edges`)");
+        }
+        let name = self.named(NameRole::Decl)?;
+        self.expect_sym(Sym::Assign)?;
+        let expr = self.bound_expr()?;
+        self.expect_sym(Sym::Semi)?;
+        Ok(LimitItem {
+            name,
+            expr,
+            span: self.close(start),
+        })
+    }
+
+    /// `[within B]` after a function's return type `ret`, spanning `ret_span`. A `within` after
+    /// a return type ending in a `fn` type is that type's while its limit slot is open, so one
+    /// left over is refused: the function's limit follows the type in parentheses. The old form
+    /// `with B` is refused with the fix that writes `within B`, parenthesising such a type.
+    fn fn_limit(&mut self, ret: &Ty, ret_span: Span) -> PResult<Option<BoundExpr>> {
+        let at = self.span();
+        let open = ret.ends_in_fn() && !self.after_paren();
+        let parens = || {
+            let lo = Span {
+                hi: ret_span.lo,
+                ..ret_span
+            };
+            let hi = Span {
+                lo: ret_span.hi,
+                ..ret_span
+            };
+            [(lo, "(".to_string()), (hi, ")".to_string())]
+        };
+        if self.is_kw("with") {
+            let mut edits = vec![(at, "within".to_string())];
+            if open {
+                edits.extend(parens());
+            }
+            let fix = ParseFix {
+                title: "write `within`".into(),
+                edits,
+            };
+            let msg = "a function's limit is written `within B`: `with B` is its old form";
+            return fail_fixed(at, msg, fix);
+        }
+        if !self.is_kw("within") {
+            return Ok(None);
+        }
+        if open {
+            let fix = ParseFix {
+                title: "parenthesise the return type".into(),
+                edits: parens().into(),
+            };
+            let msg = "this `within` follows a `fn` type whose limit is already written: \
+                       parenthesise the return type to give the function a limit";
+            return fail_fixed(at, msg, fix);
+        }
+        self.bump();
+        Ok(Some(self.bound_expr()?))
+    }
+
+    fn fn_decl(
+        &mut self,
+        (public, evaluable): (bool, Evaluable),
+        test: bool,
+        start: Span,
+    ) -> PResult<FnDecl> {
+        let name = self.named(NameRole::Decl)?;
+        let tparams = self.type_params(false)?;
+        let caps = self.opt_list(Sym::LBracket, Sym::RBracket, Self::item_cap_param)?;
+        let params = self.comma_list(Sym::LParen, Sym::RParen, Self::fn_param)?;
+        self.expect_sym(Sym::Arrow)?;
+        let (ret, ret_span) = self.spanned_ty()?;
+        let limit_start = self.span();
+        let limit = self.fn_limit(&ret, ret_span)?;
+        let limit_span = self.close(limit_start);
+        let requires = self.requires_clause()?;
+        let ensures = if self.eat_kw("ensures") {
+            self.ensure_list()?
+        } else {
+            Vec::new()
+        };
+        let body = self.block()?;
+        Ok(FnDecl {
+            public,
+            evaluable,
+            test,
+            name,
+            caps,
+            params,
+            ret,
+            ret_span,
+            limit,
+            limit_span,
+            requires,
+            ensures,
+            body,
+            span: self.close(start),
+            tparams,
+        })
+    }
+
+    fn extern_decl(&mut self, start: Span) -> PResult<ExternDecl> {
+        let abi = match self.peek() {
+            Tok::Str(s) => match Abi::from_name(s) {
+                Some(abi) => abi,
+                None => return self.err(format!("unknown ABI \"{s}\"")),
+            },
+            _ => return self.expected("ABI string `\"C\"` or `\"C-unwind\"`"),
+        };
+        self.bump();
+        self.expect_kw("fn")?;
+        let name = self.named(NameRole::Decl)?;
+        let params = self.comma_list(Sym::LParen, Sym::RParen, Self::param)?;
+        self.expect_sym(Sym::Arrow)?;
+        let (ret, ret_span) = self.spanned_ty()?;
+        let row = (self.eat_kw("with"))
+            .then(|| self.comma_list(Sym::LBrace, Sym::RBrace, |p| p.named(NameRole::Header)))
+            .transpose()?;
+        let link = if self.eat_kw("link") {
+            let Tok::Str(s) = self.peek() else {
+                return self.expected("symbol string after `link`");
+            };
+            let s = s.to_string();
+            self.bump();
+            Some(s)
+        } else {
+            None
+        };
+        // `;` for no model: a linked extern with authority, whose model is a handler (W-Link).
+        let body = if link.is_some() && self.eat_sym(Sym::Semi) {
+            None
+        } else {
+            Some(self.block()?)
+        };
+        Ok(ExternDecl {
+            abi,
+            name,
+            params,
+            ret,
+            ret_span,
+            row,
+            link,
+            body,
+            span: self.close(start),
+        })
+    }
+
+    /// `requires A, B, …` before a function body (R-EntryFact); empty when the clause is absent.
+    fn requires_clause(&mut self) -> PResult<Vec<Require>> {
+        if !self.eat_kw("requires") {
+            return Ok(Vec::new());
+        }
+        self.fact_list()
+    }
+
+    /// `A, B, …`: one or more facts, after `requires` or `invariant`.
+    fn fact_list(&mut self) -> PResult<Vec<Require>> {
+        let mut atoms = vec![self.require()?];
+        while self.eat_sym(Sym::Comma) {
+            atoms.push(self.require()?);
+        }
+        Ok(atoms)
+    }
+
+    /// `A, B, …` after `ensures`: one or more result facts, each under a payload guard
+    /// `V(x) =>` when one leads it (R-EnsureFact clause 1).
+    fn ensure_list(&mut self) -> PResult<Vec<Ensure>> {
+        let mut out = vec![self.ensure()?];
+        while self.eat_sym(Sym::Comma) {
+            out.push(self.ensure()?);
+        }
+        Ok(out)
+    }
+
+    /// `[V(x) =>] term op term`: a fact term is never followed by `(`, so one is a guard.
+    fn ensure(&mut self) -> PResult<Ensure> {
+        let start = self.span();
+        let guard = if matches!(self.peek(), Tok::Ident(_))
+            && matches!(self.peek_at(1), Tok::Sym(Sym::LParen))
+        {
+            let variant = self.named(NameRole::Ref)?;
+            self.expect_sym(Sym::LParen)?;
+            let binder = self.named(NameRole::Fact)?;
+            self.expect_sym(Sym::RParen)?;
+            self.expect_sym(Sym::FatArrow)?;
+            Some(PayloadGuard { variant, binder })
+        } else {
+            None
+        };
+        let mut fact = self.require()?;
+        fact.span = self.close(start);
+        Ok(Ensure { guard, fact })
+    }
+
+    /// `term op term`, the op one of `< <= > >= == !=`.
+    fn require(&mut self) -> PResult<Require> {
+        let start = self.span();
+        let lhs = self.fact_term()?;
+        let op = match self.peek() {
+            Tok::Sym(Sym::Lt) => FactOp::Lt,
+            Tok::Sym(Sym::Le) => FactOp::Le,
+            Tok::Sym(Sym::Gt) => FactOp::Gt,
+            Tok::Sym(Sym::Ge) => FactOp::Ge,
+            Tok::Sym(Sym::EqEq) => FactOp::Eq,
+            Tok::Sym(Sym::Ne) => FactOp::Ne,
+            _ => return self.expected("a comparison `<`, `<=`, `>`, `>=`, `==` or `!=`"),
+        };
+        self.bump();
+        let rhs = self.fact_term()?;
+        Ok(Require {
+            lhs,
+            op,
+            rhs,
+            span: self.close(start),
+        })
+    }
+}

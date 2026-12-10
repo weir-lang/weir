@@ -1,0 +1,41 @@
+// corpus.md §5.F R-spawn-child-calls-closure-alloc-over-excl ❌ R-Spawn: as R-spawn-child-arena-over-excl with the allocation in a let-bound closure the task calls: the closure's run joins its record of the backing into the task's
+// Hunt probe h42 of decision 7910. The task captures only `f`, whose code allocates through the arena over the exclusive `Trace`; the task's identity set (R-Spawn clause 6) holds what `f` runs, the backing included. Migration monitor.
+//~ ERROR R-Spawn @36
+//~ UNCHECKED violation migration
+// --- shared setup ---
+effect Tasks {
+    once op yield_now() -> Unit;
+    tail op spawn(f: held fn() -> Unit) -> Unit;
+}
+handler Exec[th: Threads](s: Slots[Unit, once]) for Tasks shared strict cross {
+    once yield_now() cont k { slot_push_ready(self.s, k) }
+    tail spawn(f: fn() -> Unit) { slot_push_ready(self.s, task(f)) }
+    finally {
+        par[th] i in 0..2 {
+            loop {
+                if slot_next(self.s) {
+                    let k = slot_take(self.s);
+                    resume k(());
+                    slot_done(self.s)
+                } else {
+                    break
+                }
+            }
+        };
+        slot_drop(self.s)
+    }
+}
+// --- case ---
+struct P: forget copy { x: Int }
+handler Trace[up: Alloc](tag: Int) for Alloc region up { tail alloc(l: Layout) { up.alloc(l) } tail free(p: Mem[_]) { up.free(p) } tail resize(p: &mut Mem[_], l: Layout) { up.resize(p, l) } }
+fn main[th: Threads, al: Alloc]() -> Int {
+    with t = Trace[al](0) {
+        let a = arena[t]();
+        let f = || -> Unit { let r = alloc_ref(a, P { x: 1 }); () };
+        with x = Exec[th](slots[al]()) {
+            x.spawn(|| -> Unit { f() });
+            ()
+        };
+        1
+    }
+}

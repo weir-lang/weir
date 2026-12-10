@@ -1,0 +1,81 @@
+// The classifier cliff of decision 7454, which decision 7491 closes: one 64-lane classifier
+// (three nibble lookups in `const` tables, std::utf8's check) called from two loops,
+// `count_bad` and `first_bad`, each kept out of `main` by tests/native/simd.rs, which finds
+// no call in either at x86-64-v3.
+use std::buf::{Buf};
+
+const LEAD_HI: [u8; 16] = [2, 2, 2, 2, 2, 2, 2, 2, 128, 128, 128, 128, 33, 1, 21, 73];
+const LEAD_LO: [u8; 16] = [
+    231,
+    163,
+    131,
+    131,
+    139,
+    203,
+    203,
+    203,
+    203,
+    203,
+    203,
+    203,
+    203,
+    219,
+    203,
+    203,
+];
+const NEXT_HI: [u8; 16] = [1, 1, 1, 1, 1, 1, 1, 1, 230, 174, 186, 186, 1, 1, 1, 1];
+
+// The error lanes of the 64 bytes `cur`, whose bytes one, two and three before are `p1`, `p2`
+// and `p3` (std::utf8's `errors`).
+fn classify(cur: Simd<u8, 64>, p1: Simd<u8, 64>, p2: Simd<u8, 64>, p3: Simd<u8, 64>) -> u64 {
+    let lead_hi = Simd::from_array(LEAD_HI);
+    let lead_lo = Simd::from_array(LEAD_LO);
+    let next_hi = Simd::from_array(NEXT_HI);
+    let sc = (p1 >> 4).lookup16(lead_hi) & p1.lookup16(lead_lo) & (cur >> 4).lookup16(next_hi);
+    let must = p2.saturating_sub(Simd::splat(0x60)) | p3.saturating_sub(Simd::splat(0x70));
+    !((must & Simd::splat(0x80)) ^ sc).simd_eq(Simd::splat(0)).to_bits()
+}
+
+// The error lanes of the whole 64-byte blocks of `b` after its first three bytes.
+fn count_bad(b: &[u8]) -> u64 {
+    let n = b.len();
+    let c: u64 = 0;
+    let i: usize = 3;
+    while 3 <= i && 64 <= n && i <= n - 64 {
+        let e = classify(
+            Simd::<u8, 64>::load(b, i),
+            Simd::<u8, 64>::load(b, i - 1),
+            Simd::<u8, 64>::load(b, i - 2),
+            Simd::<u8, 64>::load(b, i - 3),
+        );
+        c +%= e.count_ones();
+        i +%= 64;
+    }
+    c
+}
+
+// The offset of the first such block holding an error, or `b.len()`.
+fn first_bad(b: &[u8]) -> usize {
+    let n = b.len();
+    let i: usize = 3;
+    while 3 <= i && 64 <= n && i <= n - 64 {
+        let e = classify(
+            Simd::<u8, 64>::load(b, i),
+            Simd::<u8, 64>::load(b, i - 1),
+            Simd::<u8, 64>::load(b, i - 2),
+            Simd::<u8, 64>::load(b, i - 3),
+        );
+        if e != 0 { return i };
+        i +%= 64;
+    }
+    n
+}
+
+fn main() -> Int with Alloc {
+    let b: Buf<u8> = Buf::new();
+    for i in 0..300 { b.push(if i == 200 { 0xC0 } else if i % 3 == 0 { 0xC3 } else { 0xA9 }) };
+    count_bad(b.as_bytes()).wrap::<Int>() *% 1000 +% first_bad(b.as_bytes()).wrap::<Int>()
+}
+
+//> outcome: value 85003
+//> trace:

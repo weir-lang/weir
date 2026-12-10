@@ -1,0 +1,148 @@
+// `std::bytes`'s searches against the definition over generated inputs: `find`, `rfind`,
+// `contains`, `count`, `find_byte`, `rfind_byte`, `find_any`, `split_str` (whose fields joined
+// by the needle give the input back, one more field than `count`) and `replace`. Haystacks and
+// needles are concatenations of `a`, `b` and the two-, three- and four-byte characters `é`,
+// `€` and `😀` from a fixed-seed LCG, so needles are empty, longer than the haystack, at
+// both ends, overlapping (`aa` in `aaa`), and cut at every boundary of a multi-byte character;
+// a match of a UTF-8 needle in UTF-8 text starts and ends on a character boundary.
+use std::buf::{Buf};
+use std::bytes::{contains, count, find, find_any, find_byte, replace, rfind, rfind_byte, split_str};
+use std::lend::{LendBytes};
+use std::string::{println};
+use std::test::{assert, assert_eq};
+use std::utf8::{valid_up_to};
+
+const TOKENS: [Str; 5] = ["a", "b", "é", "€", "😀"];
+
+struct Lcg {
+    s: u64,
+}
+
+impl Lcg {
+    // A value below `n`, 0 when `n` is 0.
+    fn next(&mut self, n: usize) -> usize {
+        self.s = self.s *% 6364136223846793005 +% 1442695040888963407;
+        let v = (self.s >> 33).wrap::<usize>();
+        if n == 0 { 0 } else { v % n }
+    }
+}
+
+// `k` tokens from the generator, mostly `a` and `b` so that matches are common.
+fn text(g: &mut Lcg, k: usize) -> Buf<u8> with Alloc, Panic {
+    let out: Buf<u8> = Buf::new();
+    for _i in 0..k {
+        let t = g.next(8);
+        let s = if t < 5 { TOKENS[t % 2] } else { TOKENS[t - 3] };
+        out.extend_from_str(s)
+    };
+    out
+}
+
+fn at(b: &[u8], i: usize, p: &[u8]) -> Bool with Panic {
+    if b.len() < i + p.len() { return false };
+    for j in 0..p.len() { if b[i + j] != p[j] { return false } };
+    true
+}
+
+fn naive_find(b: &[u8], p: &[u8]) -> Option<usize> with Panic {
+    for i in 0..=b.len() { if at(b, i, p) { return Some(i) } };
+    None
+}
+
+fn naive_rfind(b: &[u8], p: &[u8]) -> Option<usize> with Panic {
+    let i = b.len() + 1;
+    while 0 < i {
+        i -= 1;
+        if at(b, i, p) { return Some(i) }
+    };
+    None
+}
+
+fn naive_count(b: &[u8], p: &[u8]) -> usize with Panic {
+    if p.len() == 0 { return b.len() + 1 };
+    let c = 0;
+    let i = 0;
+    while i < b.len() {
+        if at(b, i, p) {
+            c += 1;
+            i += p.len()
+        } else {
+            i += 1
+        }
+    };
+    c
+}
+
+fn naive_any(b: &[u8], set: &[u8]) -> Option<usize> with Panic {
+    for i in 0..b.len() { for j in 0..set.len() { if b[i] == set[j] { return Some(i) } } };
+    None
+}
+
+fn boundary(b: &[u8], i: usize) -> Bool with Panic {
+    i == b.len() || b[i] & 192 != 128
+}
+
+fn main() -> Int with Alloc, Panic, Stdout {
+    let g = Lcg { s: 10450 };
+    let found = 0;
+    for _round in 0..100 {
+        let len = g.next(9);
+        let hay = text(&mut g, len);
+        let k = g.next(4);
+        let needle = if g.next(4) == 0 && 0 < hay.len() {
+            // A cut of the haystack itself, possibly inside a character.
+            let lo = g.next(hay.len() + 1);
+            let hi = lo + g.next(hay.len() - lo + 1);
+            let c: Buf<u8> = Buf::new();
+            c.extend_from_bytes(&hay.as_bytes()[lo..hi]);
+            c
+        } else {
+            text(&mut g, k)
+        };
+        let b = hay.as_bytes();
+        let p = needle.as_bytes();
+        let f = find(b, p);
+        assert_eq(f, naive_find(b, p));
+        assert_eq(rfind(b, p), naive_rfind(b, p));
+        assert_eq(contains(b, p), f.is_some());
+        let c = count(b, p);
+        assert_eq(c, naive_count(b, p));
+        if let Some(i) = f {
+            found += 1;
+            if valid_up_to(p) == p.len() {
+                assert(boundary(b, i) && boundary(b, i + p.len()), "a match on a boundary")
+            }
+        };
+        if 0 < p.len() {
+            assert_eq(find_byte(b, p[0]), naive_find(b, &p[..1]));
+            assert_eq(rfind_byte(b, p[0]), naive_rfind(b, &p[..1]));
+        };
+        let set = &p[..if p.len() < 6 { p.len() } else { 6 }];
+        assert_eq(find_any(b, set), naive_any(b, set));
+        // The fields between the needle's occurrences, rejoined.
+        let back: Buf<u8> = Buf::new();
+        let fields = 0;
+        for piece in split_str(b, p) {
+            if 0 < fields { back.extend_from_bytes(p) };
+            back.extend_from_bytes(piece);
+            fields += 1
+        };
+        assert_eq(fields, c + 1);
+        assert_eq(back.as_bytes(), b);
+        let r: Buf<u8> = replace(b, p, b"<>");
+        assert_eq(r.len(), b.len() + c * 2 - c * p.len());
+    };
+    assert_eq(find(b"", b""), Some(0));
+    assert_eq(rfind(b"abc", b""), Some(3));
+    assert_eq(find(b"ab", b"abc"), None);
+    assert_eq(count(b"aaaa", b"aa"), 2);
+    assert_eq(count(b"", b""), 1);
+    assert_eq(find_any(b"key=value;", b";="), Some(3));
+    assert_eq(find_any(b"abc", b""), None);
+    println(&f"{found} of 100 found");
+    0
+}
+
+//> 54 of 100 found
+//> outcome: value 0
+//> trace:

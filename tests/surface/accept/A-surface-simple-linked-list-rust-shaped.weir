@@ -1,0 +1,275 @@
+// surface-only A-surface-simple-linked-list-rust-shaped ✅ the agent-bench task `simple-linked-list` as its failed rounds first wrote it from the Rust interface: `impl FromIterator<T> for SimpleLinkedList<T>` with Rust's generic `from_iter<I: Iterator<Item = T>>` (decision 9252) and `Buf::from(list)` through `impl From<SimpleLinkedList<T>> for Buf<T>` (decision 9250); the expected output is the task's
+//~ OUTCOME value ()
+use std::buf::{Buf};
+use std::iter::{Iterator};
+use std::string::{String, join};
+
+// `elem` is `None` only while `pop` takes a node apart: a value is not
+// moved out of a `Box`, so `pop` takes it out of the node instead.
+struct Node<T> {
+    elem: Option<T>,
+    next: Option<Box<Node<T>>>,
+}
+
+struct SimpleLinkedList<T> {
+    head: Option<Box<Node<T>>>,
+    len: usize,
+}
+
+impl<T> SimpleLinkedList<T> {
+    fn new() -> SimpleLinkedList<T> {
+        SimpleLinkedList { head: None, len: 0 }
+    }
+
+    fn is_empty(&self) -> Bool {
+        self.head.is_none()
+    }
+
+    // len() is cheap: the list keeps its count.
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn peek(&self) -> Option<&T> {
+        match &self.head {
+            Some(n) => n.elem.as_ref(),
+            None => None,
+        }
+    }
+}
+
+impl<T: owned + drops {Alloc}> SimpleLinkedList<T> {
+    fn push(&mut self, element: T) with Alloc {
+        let next = self.head.take();
+        replace(&mut self.head, Some(Box::new(Node { elem: Some(element), next })));
+        self.len +%= 1;
+    }
+
+    fn pop(&mut self) -> Option<T> with Alloc {
+        let Some(node) = self.head.take() else { return None };
+        let next = node.next.take();
+        replace(&mut self.head, next);
+        if self.len > 0 {
+            self.len -= 1;
+        }
+        node.elem.take()
+    }
+
+    fn rev(self) -> SimpleLinkedList<T> with Alloc {
+        let src = self;
+        let out = SimpleLinkedList::new();
+        while let Some(x) = src.pop() {
+            out.push(x);
+        }
+        out
+    }
+}
+
+trait FromIterator<T> {
+    fn from_iter<I: Iterator<Item = T>>(iter: I) -> Self with Alloc, I::E;
+}
+
+impl<T: owned + drops {Alloc}> FromIterator<T> for SimpleLinkedList<T> {
+    fn from_iter<I: Iterator<Item = T>>(iter: I) -> SimpleLinkedList<T> with Alloc, I::E {
+        let l = SimpleLinkedList::new();
+        for x in iter {
+            l.push(x);
+        }
+        l
+    }
+}
+
+trait From<S> {
+    fn from(s: S) -> Self with Alloc;
+}
+
+// The front of the list is the back of the vector.
+impl<T: owned + forget> From<SimpleLinkedList<T>> for Buf<T> {
+    fn from(linked_list: SimpleLinkedList<T>) -> Buf<T> with Alloc {
+        let r = linked_list.rev();
+        let v: Buf<T> = Buf::new();
+        while let Some(x) = r.pop() {
+            v.push(x);
+        }
+        v
+    }
+}
+
+enum Op: copy {
+    Push(Int),
+    Pop,
+    Peek,
+    Count,
+    ToList,
+    Reverse,
+}
+
+fn shown(o: Option<Int>) -> String with Alloc {
+    match o {
+        Some(v) => f"{v}",
+        None => String::from_str("none"),
+    }
+}
+
+fn run(name: Str, init: &[Int], ops: &[Op]) with Alloc, Stdout {
+    let list: SimpleLinkedList<Int> = SimpleLinkedList::new();
+    for x in init {
+        list.push(*x);
+    }
+    let parts: Buf<String> = Buf::new();
+    for op in ops {
+        match *op {
+            Push(v) => list.push(v),
+            Pop => parts.push(shown(list.pop())),
+            Peek => parts.push(shown(list.peek().copied())),
+            Count => parts.push(f"{list.len()}"),
+            ToList => {
+                let v: Buf<Int> = Buf::from(list);
+                let items: Buf<String> = Buf::new();
+                for x in &v {
+                    items.push(f"{*x}");
+                }
+                let s = String::from_str("[");
+                s.push_string(&join(&items, ", "));
+                s.push_str("]");
+                parts.push(s);
+                list = SimpleLinkedList::from_iter(v.iter().copied());
+            },
+            Reverse => {
+                list = list.rev();
+            },
+        }
+    }
+    let line = String::from_str(name);
+    line.push_str(": ");
+    if parts.is_empty() {
+        line.push_str("(none)");
+    } else {
+        line.push_string(&join(&parts, " "));
+    }
+    line.println();
+}
+
+fn main() with Alloc, Stdout {
+    {
+        let i: [Int; 0] = [];
+        let o: [Op; 1] = [Count];
+        run("empty_list_has_length_of_zero", &i, &o);
+    }
+    {
+        let i: [Int; 1] = [1];
+        let o: [Op; 1] = [Count];
+        run("singleton_list_has_length_of_one", &i, &o);
+    }
+    {
+        let i: [Int; 3] = [1, 2, 3];
+        let o: [Op; 1] = [Count];
+        run("non_empty_list_has_correct_length", &i, &o);
+    }
+    {
+        let i: [Int; 0] = [];
+        let o: [Op; 1] = [Pop];
+        run("pop_from_empty_list_is_an_error", &i, &o);
+    }
+    {
+        let i: [Int; 1] = [1];
+        let o: [Op; 1] = [Pop];
+        run("can_pop_from_singleton_list", &i, &o);
+    }
+    {
+        let i: [Int; 2] = [1, 2];
+        let o: [Op; 1] = [Pop];
+        run("can_pop_from_non_empty_list", &i, &o);
+    }
+    {
+        let i: [Int; 2] = [1, 2];
+        let o: [Op; 2] = [Pop, Pop];
+        run("can_pop_multiple_items", &i, &o);
+    }
+    {
+        let i: [Int; 2] = [1, 2];
+        let o: [Op; 5] = [Count, Pop, Count, Pop, Count];
+        run("pop_updates_the_count", &i, &o);
+    }
+    {
+        let i: [Int; 0] = [];
+        let o: [Op; 1] = [Push(1)];
+        run("can_push_to_an_empty_list", &i, &o);
+    }
+    {
+        let i: [Int; 2] = [1, 2];
+        let o: [Op; 1] = [Push(3)];
+        run("can_push_to_a_non_empty_list", &i, &o);
+    }
+    {
+        let i: [Int; 2] = [1, 2];
+        let o: [Op; 2] = [Push(3), Count];
+        run("push_updates_count", &i, &o);
+    }
+    {
+        let i: [Int; 0] = [];
+        let o: [Op; 8] = [Push(1), Push(2), Pop, Push(3), Count, Pop, Pop, Count];
+        run("push_and_pop", &i, &o);
+    }
+    {
+        let i: [Int; 0] = [];
+        let o: [Op; 1] = [Peek];
+        run("peek_on_empty_list_is_an_error", &i, &o);
+    }
+    {
+        let i: [Int; 1] = [1];
+        let o: [Op; 1] = [Peek];
+        run("can_peek_on_singleton_list", &i, &o);
+    }
+    {
+        let i: [Int; 2] = [1, 2];
+        let o: [Op; 1] = [Peek];
+        run("can_peek_on_non_empty_list", &i, &o);
+    }
+    {
+        let i: [Int; 2] = [1, 2];
+        let o: [Op; 2] = [Peek, Count];
+        run("peek_does_not_change_the_count", &i, &o);
+    }
+    {
+        let i: [Int; 0] = [];
+        let o: [Op; 7] = [Push(1), Push(2), Peek, Pop, Peek, Push(3), Peek];
+        run("can_peek_after_a_pop_and_push", &i, &o);
+    }
+    {
+        let i: [Int; 0] = [];
+        let o: [Op; 1] = [ToList];
+        run("empty_linked_list_to_list_is_empty_2", &i, &o);
+    }
+    {
+        let i: [Int; 3] = [1, 2, 3];
+        let o: [Op; 1] = [ToList];
+        run("to_list_with_multiple_values_2", &i, &o);
+    }
+    {
+        let i: [Int; 0] = [];
+        let o: [Op; 6] = [Push(1), Push(2), Push(3), Pop, Push(4), ToList];
+        run("to_list_after_a_pop_2", &i, &o);
+    }
+    {
+        let i: [Int; 0] = [];
+        let o: [Op; 2] = [Reverse, ToList];
+        run("reversed_empty_list_has_same_values", &i, &o);
+    }
+    {
+        let i: [Int; 1] = [1];
+        let o: [Op; 2] = [Reverse, ToList];
+        run("reversed_singleton_list_is_same_list", &i, &o);
+    }
+    {
+        let i: [Int; 3] = [1, 2, 3];
+        let o: [Op; 5] = [Reverse, Count, Pop, Pop, Pop];
+        run("reversed_non_empty_list_is_reversed", &i, &o);
+    }
+    {
+        let i: [Int; 3] = [1, 2, 3];
+        let o: [Op; 5] = [Reverse, Reverse, Pop, Pop, Pop];
+        run("double_reverse", &i, &o);
+    }
+}
+//~ WARNING S-UnusedItem @24

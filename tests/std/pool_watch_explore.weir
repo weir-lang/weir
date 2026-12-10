@@ -1,0 +1,40 @@
+// `std::sync::Watch` under `std::task::Pool` on two workers, small enough for `weir explore` to
+// run every interleaving (`tests/std.rs`, under sleep sets): a sender sends 1, then raises the
+// value to 2 with `send_if_modified`, while two watchers read the value and its version and wait
+// past it until they see 2. Whichever worker runs which task, and wherever a send falls between
+// a watcher's look and its wait (the window a check followed by `Notify::notified()` loses),
+// every path ends with both watchers done: no lost wake-up, which would leave one parked.
+use std::task::{Tasks, Pool};
+use std::sync::{Watch};
+
+fn sender(w: &Watch<Int>) with Tasks, Lock {
+    w.send(1);
+    let _ = w.send_if_modified(
+        |x| if *x < 2 {
+            *x = 2;
+            true
+        } else {
+            false
+        },
+    );
+}
+
+fn watcher(w: &Watch<Int>, done: &Atomic<Int>) with Tasks, Lock, Alloc {
+    let seen = 0usize;
+    while w.read(&mut seen) < 2 { w.changed(&mut seen) };
+    let _ = done.fetch_add(1, SeqCst);
+}
+
+fn main() -> Int with Alloc, Lock, Reactor, Sys, Threads, Panic {
+    let w = Watch::new(0);
+    let done = atomic(0);
+    with Pool(slots(), 2, atomic(false)) {
+        spawn(|| watcher(&w, &done));
+        spawn(|| watcher(&w, &done));
+        spawn(|| sender(&w))
+    };
+    done.load(SeqCst) * 10 + w.get()
+}
+
+//> outcome: value 22
+//> trace:

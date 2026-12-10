@@ -1,0 +1,32 @@
+// rust: tests/ui/nll/polonius/nll-problem-case-3-issue-21906.rs @ ec65cd52bba13d491ff65c9d218b39753755c84a
+// rust-verdict: reject E0499,E0502
+// adapted: MCVE 3 only; `Vec<u8>` is `Buf<u8>`; `vec.iter_mut().find(…)` is a helper returning the first `&mut` element equal to 1 (Weir's `iter_mut` is a lending cursor with no `find`); `last().unwrap()` is an indexed borrow of the last element; the `&mut`-to-`&` coercion of the returned `n` is written `&*n`.
+// The `&mut` element found in the `if let` scrutinee and returned from that branch keeps `*vec` borrowed in the `else` under NLL, so `vec.push` and the following borrow are refused (problem case 3).
+use std::buf::{Buf};
+
+fn find_one(v: &mut Buf<u8>) -> Option<&mut u8> {
+    for i in 0..v.len() {
+        if v[i] == 1 {
+            return Some(&mut v[i]);
+        }
+    }
+    None
+}
+
+fn f(vec: &mut Buf<u8>) -> &u8 with Alloc, Panic {
+    if let Some(n) = find_one(vec) {
+        *n = 10;
+        &*n
+    } else {
+        vec.push(10);
+        &vec[vec.len() - 1]
+    }
+}
+
+fn main() -> Int with Alloc, Panic {
+    let v: Buf<u8> = Buf::new();
+    v.push(1);
+    v.push(2);
+    let r = f(&mut v);
+    Int::from(*r)
+}

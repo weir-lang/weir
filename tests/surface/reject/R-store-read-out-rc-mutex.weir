@@ -1,0 +1,23 @@
+// surface-only R-store-read-out-rc-mutex ❌ R-Escape: R-store-read-out-mutex with the `&Mutex` behind an `Rc`: `h = rr.r` copies the `&Rc<Mutex<…>>` that `s` holds out through `rr = &s`, and `store_in(&mut h, &x)` stores `&x` in the mutex, so `c` outlives `x` (decision 12629: an `Rc` fails the store walk's gate, `plain_through_shared`, so the store lands wherever the holders reach, as at the base; a narrower walk that passed a store on through borrows alone missed it, found by review)
+//~ ERROR R-Escape @19
+//~ UNCHECKED violation borrow-liveness
+struct S {
+    r: &Rc<Mutex<Option<&Int>>>,
+}
+
+fn store_in(h: &mut &Rc<Mutex<Option<&Int>>>, v: &Int) with Lock {
+    (***h).with_lock(|o| { *o = Some(v); });
+}
+
+fn main() -> Int with Alloc, Lock {
+    let c: Rc<Mutex<Option<&Int>>> = rc(mutex(None));
+    let s = S { r: &c };
+    {
+        let x = 5;
+        let rr = &s;
+        let h = rr.r;
+        store_in(&mut h, &x);
+    };
+    let _y = 9;
+    (*c).with_lock(|o| match *o { Some(r) => *r, None => 0 })
+}

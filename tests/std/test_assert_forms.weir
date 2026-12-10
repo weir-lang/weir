@@ -1,0 +1,91 @@
+// `std::test`'s forms (decisions 10484–10486): `assert_eq` on values that free memory, in the heap
+// and in an arena; `assert_eq_ref` in a function generic over a region, which has no `Free` to
+// drop with; `assert_some`, `assert_ok`, `assert_err` answering their payload; `assert_none`,
+// `assert_contains`, `assert_near`; `assert_eq` on a `Result<Unit, E>` and on an `Order`. Each
+// failure is caught by `expect_panic`, which sees the message; the last halts through the root,
+// whose halt shows the detail by `Debug`.
+use std::buf::{Buf};
+use std::cmp::{Order};
+use std::string::{String};
+use std::test::{assert_contains, assert_eq, assert_eq_ref, assert_err, assert_ne, assert_ne_ref, assert_near, assert_none, assert_ok, assert_some, expect_panic};
+
+fn parse(b: &[u8]) -> Result<usize, Str> {
+    if b.len() == 0 { return Err("empty") };
+    let n: usize = 0;
+    for i in 0..b.len() {
+        let c = b[i];
+        if c < b'0' || b'9' < c { return Err("not a digit") };
+        n = n *% 10 +% usize::from(c -% b'0');
+    }
+    Ok(n)
+}
+
+// A function generic over the region of its strings, with no `Free` in its row: it compares
+// borrows.
+fn same_text<r>(a: &String in r, b: &String in r, c: &String in r) with Panic {
+    assert_eq_ref(a, b);
+    assert_ne_ref(a, c);
+}
+
+fn main() with Alloc, Panic {
+    assert_eq(String::from_str("a b"), String::from_str("a b"));
+    let ar = tracked_arena();
+    let x: String in ar = with ar { String::from_str("in an arena") };
+    let y: String in ar = with ar { String::from_str("in an arena") };
+    assert_eq(x, y);
+    let p: String in ar = with ar { String::from_str("p") };
+    let q: String in ar = with ar { String::from_str("p") };
+    assert_eq_ref(&p, &q);
+    let other: String in ar = with ar { String::from_str("o") };
+    same_text(&p, &q, &other);
+    let n = assert_ok(parse(b"42"));
+    assert_eq(n, 42);
+    assert_eq(assert_err(parse(b"")), "empty");
+    assert_eq(assert_some(Some('x')), 'x');
+    let none: Option<Buf<u8>> = None;
+    assert_none(none);
+    assert_contains(b"GET /index.html HTTP/1.1", b"index");
+    assert_contains(b"abc", b"");
+    assert_near(0.1 + 0.2, 0.3, 1e-12);
+    let done: Result<Unit, Str> = Ok(());
+    assert_eq(done, Ok(()));
+    assert_eq(3.cmp(&4), Less);
+    assert_ne(3.cmp(&4), Greater);
+    event(expect_panic(|| -> Unit with Panic { assert_eq_ref(&p, &other) }));
+    // `expect_panic`'s callback has `Panic` alone in its row; the forms that drop their payload
+    // take the `Free` of an arena the callback owns.
+    event(
+        expect_panic(|| -> usize with Panic {
+            let a = arena();
+            with a { assert_ok(parse(b"4x")) }
+        }),
+    );
+    event(
+        expect_panic(|| -> Str with Panic {
+            let a = arena();
+            with a { assert_err(parse(b"7")) }
+        }),
+    );
+    event(expect_panic(|| -> char with Panic { assert_some(None) }));
+    event(
+        expect_panic(|| -> Unit with Panic {
+            let a = arena();
+            with a { assert_none(Some(1)) }
+        }),
+    );
+    event(expect_panic(|| -> Unit with Panic { assert_contains(b"abc", b"abd") }));
+    event(expect_panic(|| -> Unit with Panic { assert_near(1.0, 1.5, 0.25) }));
+    event(
+        expect_panic(|| -> Unit with Panic {
+            assert_near(f64::from_bits(0x7ff8000000000000), 0.0, 1.0)
+        }),
+    );
+    let got: Buf<u8> = Buf::new();
+    got.extend_from_bytes(b"a\n");
+    let want: Buf<u8> = Buf::new();
+    want.extend_from_bytes(b"a\r\n");
+    assert_eq(got, want);
+}
+
+//> outcome: halt "assert_eq failed: left b\"a\\n\", right b\"a\\r\\n\"" at 87:5
+//> trace: assert_eq failed, assert_ok failed, assert_err failed, assert_some failed, assert_none failed, assert_contains failed, assert_near failed, assert_near failed, fatal:assert_eq failed: left b"a\n", right b"a\r\n"

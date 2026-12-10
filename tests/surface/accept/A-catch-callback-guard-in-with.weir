@@ -1,0 +1,36 @@
+// surface-only A-catch-callback-guard-in-with ✅ inside `with MemFs(…) { … }`, `catch(|| write_one(&f))` calls a closure that performs on the `with`'s `Fs`, whose ops may abort to that `with`, so the call is an abort point there: the live `d: Dir` (`destruct`) is destroyed and `f: Writer` abandoned by its `#[on_abort]` if it aborts (surface.md §9.6, decision 6196). Before, rule 6 read a call's abort targets from its capabilities and callee alone, not from a closure it is given: R-Edge for `f` at the `catch` (with `d` bound by a `let` in the arm, W-ExplicitDrop for it too; the `d` half predates round r6110)
+//~ OUTCOME value 1
+use std::fs::{Fs, Writer};
+use std::error::{ErrorKind};
+use std::memfs::{MemFs, root};
+use std::result::{catch};
+
+fn write_one(f: &Writer) -> usize with Fs, Throw<ErrorKind> portable {
+    let b = [7u8; 1];
+    let n = f.write_at(&b, 0usize)?;
+    f.sync()?;
+    n
+}
+
+fn main() -> Int with Alloc, Loopback {
+    let c = 0;
+    with MemFs(slots()) {
+        match root() {
+            Ok(d) => {
+                match d.open_or_create(b"f") {
+                    Ok(f) => {
+                        let r = catch(|| write_one(&f));
+                        match r {
+                            Ok(n) => c = if n == 1usize { 1 } else { 2 },
+                            Err(e) => c = e.errno().unwrap_or(0),
+                        };
+                        let _r = f.close();
+                    },
+                    Err(_) => (),
+                }
+            },
+            Err(_) => (),
+        }
+    };
+    c
+}

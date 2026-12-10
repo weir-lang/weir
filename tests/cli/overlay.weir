@@ -1,0 +1,94 @@
+// File ops over a working directory holding `a.txt` (5 bytes), `d/x` (1 byte), `l`, a symbolic
+// link to `d/x`, and `up`, one to `..`: each answer checked against Linux's, the run's value the
+// count of checks that held (10), an event naming each that did not. `weir explore` answers
+// through its overlay what `weir run` answers through the host's files, and leaves them as they
+// were (systems.md §11.13, decision 4179).
+use std::fs::{Fs, Blocking, Dir, cwd};
+use std::error::{ErrorKind};
+
+// The size of the file `path` beneath `dir` opened for reading, or its errno negated.
+fn size_of(dir: &Dir, path: &[u8]) -> Int with Fs {
+    match dir.open(path) {
+        Ok(f) => match f.size() {
+            Ok(n) => n.wrap::<Int>(),
+            Err(e) => 0 -% e.errno().unwrap_or(0),
+        },
+        Err(e) => 0 -% e.errno().unwrap_or(0),
+    }
+}
+
+// 0 when `path` beneath `dir` was created, else the errno negated.
+fn create_new(dir: &Dir, path: &[u8]) -> Int with Fs {
+    match dir.create_new(path) {
+        Ok(f) => {
+            let c = f.close();
+            0
+        },
+        Err(e) => 0 -% e.errno().unwrap_or(0),
+    }
+}
+
+fn unit(r: Result<Unit, ErrorKind>) -> Int {
+    match r {
+        Ok(_) => 0,
+        Err(e) => 0 -% e.errno().unwrap_or(0),
+    }
+}
+
+// The names `dir` lists, or the errno negated.
+fn count_names(dir: &Dir) -> Int with Fs, Alloc {
+    match dir.names() {
+        Ok(names) => names.len().wrap::<Int>(),
+        Err(e) => 0 -% e.errno().unwrap_or(0),
+    }
+}
+
+fn check(got: Int, want: Int, what: Str) -> Int {
+    if got == want {
+        1
+    } else {
+        event(what);
+        0
+    }
+}
+
+fn checks(dir: &Dir) -> Int with Fs, Alloc, Panic {
+    let l = [0u8; 1];
+    l.put_str(0, "l");
+    let a = [0u8; 5];
+    a.put_str(0, "a.txt");
+    let d = [0u8; 1];
+    d.put_str(0, "d");
+    let e = [0u8; 1];
+    e.put_str(0, "e");
+    let ex = [0u8; 3];
+    ex.put_str(0, "e/x");
+    let n = [0u8; 1];
+    n.put_str(0, "n");
+    let upx = [0u8; 4];
+    upx.put_str(0, "up/x");
+    let held = check(size_of(dir, &l), 1, "l does not reach d/x");
+    held += check(create_new(dir, &a), 0 - 17, "a.txt is not there to refuse EXCL");
+    held += check(unit(dir.remove(&a)), 0, "a.txt is not removed");
+    held += check(size_of(dir, &a), 0 - 2, "a.txt is still there");
+    held += check(unit(dir.rename(&d, &e)), 0, "d is not renamed");
+    held += check(size_of(dir, &ex), 1, "e/x is not d's x");
+    held += check(size_of(dir, &l), 0 - 2, "l still reaches a file");
+    held += check(unit(dir.mkdir(&n)), 0, "n is not made");
+    held += check(size_of(dir, &upx), 0 - 18, "up escapes the directory");
+    held += check(count_names(dir), 4, "the listing is not e, l, n, up");
+    held
+}
+
+fn main() -> Int with Sys, Alloc, Panic {
+    let held = 0;
+    with Blocking {
+        match cwd() {
+            Ok(d) => {
+                held = checks(&d);
+            },
+            Err(_) => event("no working directory"),
+        }
+    };
+    held
+}

@@ -1,0 +1,98 @@
+// `Cow`, Rust's `Cow<'_, str>` (decisions 10702, 10802), and the lossy constructors (decision
+// 10701): `Cow::from_utf8_lossy` borrows UTF-8 input and copies only input that is not,
+// as Rust's `String::from_utf8_lossy`; `String::from_utf8_lossy` always copies, into the
+// region asked. The decoded texts and which inputs Rust borrows were printed by Rust
+// 1.101.0-nightly-2026-11-02 (the round's probe /var/tmp/r10620/Text/rp/p.rs). Then
+// `push_string` of a string of another region (decision 10708), and `String::as_view` with
+// `Utf8View::get` (decision 10709).
+use std::debug::{debug_string};
+use std::string::{Cow, String, Utf8View};
+use std::test::{assert, assert_eq, assert_none, assert_some};
+
+// `b` decodes to `want`, borrowed exactly when `borrowed`.
+fn lossy(b: &[u8], want: Str, borrowed: Bool) with Panic, Alloc {
+    let c: Cow = Cow::from_utf8_lossy(b);
+    assert_eq(c.as_bytes(), want.as_bytes());
+    assert_eq(c.is_borrowed(), borrowed);
+    assert_eq(c.is_owned(), !borrowed);
+    let same = match &c {
+        Cow::Borrowed(x) => (*x).len() == b.len(),
+        Cow::Owned(_) => false,
+    };
+    assert_eq(same, borrowed);
+    let shown = f"{c}";
+    assert_eq(shown.as_bytes(), want.as_bytes());
+    let s: String = String::from_utf8_lossy(b);
+    assert_eq(s.as_bytes(), want.as_bytes());
+    let o: String = c.into_owned();
+    assert_eq(o.as_bytes(), want.as_bytes());
+}
+
+fn main() -> Int with Panic, Alloc {
+    lossy(b"", "", true);
+    lossy(b"abc", "abc", true);
+    lossy(b"\xf0\x9f\x98\x80", "\u{1F600}", true);
+    lossy(b"\xff", "\u{FFFD}", false);
+    lossy(b"a\xffb", "a\u{FFFD}b", false);
+    lossy(b"a\xc3", "a\u{FFFD}", false);
+    lossy(b"\xe2\x82x", "\u{FFFD}x", false);
+    lossy(b"\xed\xa0\x80", "\u{FFFD}\u{FFFD}\u{FFFD}", false);
+    lossy(b"\xf4\x90\x80\x80", "\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}", false);
+    lossy(b"ab\xe0\xa0", "ab\u{FFFD}", false);
+    lossy(b"\xe0\xa0\x80\xff", "\u{800}\u{FFFD}", false);
+    lossy(b"\xf1\x80\x80z", "\u{FFFD}z", false);
+    // Rust's `{:?}` of a `Cow<str>` is its text's.
+    let c: Cow = Cow::from_utf8_lossy(b"a\tb\xff");
+    let d: String = debug_string(&c);
+    assert_eq(d.as_bytes(), "\"a\\tb\u{FFFD}\"".as_bytes());
+    let b: Cow = Cow::Borrowed(b"x\xff");
+    assert(b.is_borrowed(), "a Borrowed borrows");
+    let d: String = debug_string(&b);
+    assert_eq(d.as_bytes(), b"\"x\\xFF\"");
+    let own: String = String::from_str("own");
+    let o: Cow = Cow::Owned(own);
+    assert(o.is_owned(), "an Owned owns");
+    assert_eq(o.as_bytes(), b"own");
+    views();
+    0
+}
+
+// A `Cow` and a lossy `String` in an arena, a `Borrowed` homed there by its annotation with no
+// capability asked, and `push_string` across regions both ways.
+#[test]
+fn regions_in_arena() with Panic, Alloc in heap, Free {
+    let h: String in heap = String::from_str("heap:");
+    let ar = arena();
+    let n = with ar {
+        let k: Cow in ar = Cow::Borrowed(b"abc");
+        assert_eq(k.as_bytes(), b"abc");
+        let c: Cow = Cow::from_utf8_lossy(b"x\xffy");
+        let s: String = c.into_owned();
+        h.push_string(&s);
+        s.push_string(&h);
+        assert_eq(s.as_bytes(), "x\u{FFFD}yheap:x\u{FFFD}y".as_bytes());
+        s.byte_len()
+    };
+    assert_eq(n, 15);
+    assert_eq(h.as_bytes(), "heap:x\u{FFFD}y".as_bytes());
+}
+
+// `as_view` takes a `String`'s bytes as a view unchecked; `get` takes runs between boundaries.
+fn views() with Panic, Alloc {
+    let s = String::from_str("a\u{e9}\u{20AC}b");
+    let v: Utf8View = s.as_view();
+    assert_eq(v.len(), 7);
+    let mid = assert_some(v.get(1, 6));
+    assert_eq(mid.bytes(), "\u{e9}\u{20AC}".as_bytes());
+    let all = assert_some(v.get(0, 7));
+    assert_eq(all.bytes(), s.as_bytes());
+    let empty = assert_some(v.get(7, 7));
+    assert_eq(empty.len(), 0);
+    assert_none(v.get(2, 6));
+    assert_none(v.get(1, 5));
+    assert_none(v.get(3, 1));
+    assert_none(v.get(0, 8));
+}
+
+//> outcome: value 0
+//> trace:

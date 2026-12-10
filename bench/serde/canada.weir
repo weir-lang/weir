@@ -1,0 +1,95 @@
+// canada: json-benchmark's `Canada` (`FeatureCollection`, src/canada.rs at 17b13dd2) field for
+// field, against bench/serde/rust/src/canada.rs. `ObjType`'s variants carry a `Type` suffix (a
+// variant is a module-level name, and `FeatureCollection` and `Feature` name the structs). Rust's `obj_type`, renamed `type` by serde, is
+// the field `type` (Weir reserves no word in a field's place); `Latitude`/`Longitude` are `f32`,
+// `BTreeMap` std::map's `HashMap`. Every struct derives `Decode` (decision 5210) but `Feature`,
+// whose `properties` is keyed by `String`, which std's map decoding does not take: it decodes
+// that map through `prims::map`.
+use std::buf::{Buf};
+use std::codec::{Encode, Decode, Encoder, Decoder, DeriveEncode, DeriveDecode};
+use std::string::{String};
+use harness::{bench};
+use prims::{SHORT, read_short, map, next};
+use std::map::{HashMap};
+
+struct FeatureCollection {
+    type: ObjType,
+    features: Buf<Feature>,
+}
+
+impl Encode for FeatureCollection = DeriveEncode;
+
+impl Decode for FeatureCollection = DeriveDecode;
+
+struct Feature {
+    type: ObjType,
+    properties: HashMap<String, String>,
+    geometry: Geometry,
+}
+
+impl Encode for Feature = DeriveEncode;
+
+impl Decode for Feature {
+    fn decode() -> Feature with Decoder, Alloc {
+        let outer = read_struct("Feature");
+        read_field("type");
+        let type = next();
+        read_field("properties");
+        let properties = map::<String, String>();
+        read_field("geometry");
+        let geometry = next();
+        read_struct_end(outer);
+        Feature { type: type, properties: properties, geometry: geometry }
+    }
+}
+
+struct Geometry {
+    type: ObjType,
+    coordinates: Buf<Buf<(f32, f32)>>,
+}
+
+impl Encode for Geometry = DeriveEncode;
+
+impl Decode for Geometry = DeriveDecode;
+
+enum ObjType: copy {
+    FeatureCollectionType,
+    FeatureType,
+    PolygonType,
+}
+
+impl Encode for ObjType {
+    fn encode(&self) with Encoder {
+        write_str(match self {
+            ObjType::FeatureCollectionType => b"FeatureCollection",
+            ObjType::FeatureType => b"Feature",
+            ObjType::PolygonType => b"Polygon",
+        })
+    }
+}
+
+impl Decode for ObjType {
+    fn decode() -> ObjType with Decoder, Alloc {
+        let b = [0u8; SHORT];
+        let n = read_short(&mut b, "unit variant");
+        if n > SHORT { invalid("unit variant") };
+        let s = &b[..n];
+        if s == b"FeatureCollection" {
+            ObjType::FeatureCollectionType
+        } else if s == b"Feature" {
+            ObjType::FeatureType
+        } else if s == b"Polygon" {
+            ObjType::PolygonType
+        } else {
+            invalid("unit variant")
+        }
+    }
+}
+
+fn probe(c: &FeatureCollection) -> i64 {
+    c.features.len().wrap::<i64>()
+}
+
+fn main() -> ExitCode with Sys, Env, Alloc, Stdout, Stderr {
+    bench::<FeatureCollection>(|c| probe(c))
+}

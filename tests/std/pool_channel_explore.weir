@@ -1,0 +1,41 @@
+// `std::sync::Channel` under `std::task::Pool` on two workers, small enough for `weir explore` to
+// run every interleaving (`tests/std.rs`, under sleep sets): one producer sends 1 and 2 through a
+// channel of one slot, so its second send finds it full, and two consumers race for the values.
+// Whichever worker runs which task, whenever a park and a wake cross, and whichever atomic
+// operation of the channel's ring comes first, every path ends with each value received exactly
+// once (no `data-race` on the ring's slots, no lost wake-up, which would leave a task parked).
+use std::task::{Tasks, Pool};
+use std::sync::{Channel};
+
+fn produce(c: &Channel<Int>) with Tasks, Lock, Alloc {
+    let _ = c.send(1);
+    let _ = c.send(2);
+    c.close()
+}
+
+fn consume(c: &Channel<Int>, total: &Atomic<Int>, taken: &Atomic<Int>) with Tasks, Lock, Alloc {
+    loop {
+        match c.recv() {
+            Some(v) => {
+                let _ = total.fetch_add(v, SeqCst);
+                let _ = taken.fetch_add(1, SeqCst);
+            },
+            None => break,
+        }
+    }
+}
+
+fn main() -> Int with Alloc, Lock, Reactor, Sys, Threads {
+    let c: Channel<Int> = Channel::new(1);
+    let total = atomic(0);
+    let taken = atomic(0);
+    with Pool(slots(), 2, atomic(false)) {
+        spawn(|| produce(&c));
+        spawn(|| consume(&c, &total, &taken));
+        spawn(|| consume(&c, &total, &taken))
+    };
+    if taken.load(SeqCst) == 2 { total.load(SeqCst) } else { 0 }
+}
+
+//> outcome: value 3
+//> trace:

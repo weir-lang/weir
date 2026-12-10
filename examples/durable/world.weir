@@ -1,0 +1,65 @@
+// `checkout` on a simulated disk that crashes (`std::sim::disk_world`), for `search.weir` and
+// `keyed.weir`. The payment service lives outside the machine that crashes, as a real one does:
+// what it charged and shipped is counted in atomics the test reads after the world ends.
+use std::memfs::{MemTree, root};
+use std::durable::{Durable, JournalFile, Position, open_journal};
+use checkout::{Shop, checkout};
+
+// What the outside world saw: charges made, orders shipped, and the keys already served.
+pub struct Ledger {
+    pub charges: Atomic<Int>,
+    pub shipped: Atomic<Int>,
+    pub seen: Atomic<Int>,
+}
+
+pub fn ledger() -> Ledger {
+    Ledger { charges: atomic(0), shipped: atomic(0), seen: atomic(0) }
+}
+
+// The shop's services. Each op's idempotency key is the journal's position (`Position::key`),
+// the same on every run of the workflow. `keyed` services remember the keys they served and
+// answer a repeated one without acting again, as a payment API's idempotency keys do.
+handler Services(pos: &Position, l: &Ledger, keyed: Bool): shared for Shop {
+    tail fn reserve(_) {
+        500 +% self.pos.key()
+    }
+    tail fn charge(_card, _cents) {
+        let k = self.pos.key();
+        if !served(self.l, k, self.keyed) {
+            let _ = self.l.charges.fetch_add(1, SeqCst);
+        };
+        1000 +% k
+    }
+    tail fn ship(_reservation, _receipt) {
+        let k = self.pos.key();
+        if !served(self.l, k, self.keyed) {
+            let _ = self.l.shipped.fetch_add(1, SeqCst);
+        };
+    }
+}
+
+// Whether key `k` was served before, when keys are honoured; marks it served.
+fn served(l: &Ledger, k: Int, keyed: Bool) -> Bool {
+    let bit = 1;
+    for _ in 0..k { bit = bit *% 2 };
+    let before = l.seen.fetch_or(bit, SeqCst);
+    keyed && before & bit != 0
+}
+
+// One boot of the machine: the workflow from its start, resumed from its journal.
+pub fn boot(l: &Ledger, keyed: Bool) -> Int with
+    MemTree,
+    Alloc {alloc: tail} portable,
+    Panic portable,
+{
+    event("boot");
+    let Ok(d) = root() else { return -1 };
+    let Ok(f) = open_journal(&d, b"journal") else { return -1 };
+    let pos = Position::new();
+    let r = with JournalFile(&f, &pos) {
+        with Services(&pos, l, keyed) { with Durable::<Shop> { checkout(17) } }
+    };
+    // Each record was synced as it was written: the close has nothing to add.
+    let _ = f.close();
+    r
+}

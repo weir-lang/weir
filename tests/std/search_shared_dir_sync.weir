@@ -1,0 +1,78 @@
+// A failed sync's error is each description's, and a later name change writes its directory
+// again (decisions 5415, 5416; docs/research/sim-machines.md §7; `tests/std.rs`
+// `searched_worlds_explore_every_history`): the Raft harness's boot, reduced. Three nodes make a
+// directory each in the disk's root and sync the root a tick later, nodes 1 and 2 on
+// descriptors opened at tick 0, node 3 on one opened at tick 3; a node told `Ok` by both records
+// it, then every node may crash at tick 9. Once the world ends, each recorded directory must be
+// in the root. Before 5415 node 1's failed sync went to node 1 alone, node 2's sync answered `Ok`
+// over a creation the failure doomed, and node 1's crash took it back; before 5416 node 3's
+// creation, made after the failure was reported, was doomed at birth, so its `Ok` sync left it to
+// the next crash. `Scope(2, FAULT)`: one failed sync, then one crash.
+use std::memfs::{MemFs, root};
+use std::net::{Net};
+use std::rand::{Draw};
+use std::sim::{net_world, node, crash_point, disk_root, Crash, Network, Draws, FAULT};
+
+// Node `i`'s directory: `n1`, `n2`, `n3`.
+fn name(i: u8) -> [u8; 2] {
+    [b'n', b'0' +% i]
+}
+
+// Node `i`: at tick `at` opens the root, makes its directory and a tick later syncs the root;
+// told `Ok` by both it sets `made`. At tick 9 it may crash.
+fn boot(i: u8, at: Int, made: &Atomic<Bool>) with Net, Alloc, Draw, Crash, Loopback {
+    sleep(at);
+    let ok = match disk_root() {
+        Ok(d) => match d.mkdir(&name(i)) {
+            Ok(_) | Err(AlreadyExists) => {
+                sleep(1);
+                d.sync().is_ok()
+            },
+            Err(_) => false,
+        },
+        Err(_) => false,
+    };
+    if ok { made.store(true, SeqCst) };
+    sleep(9 -% at);
+    crash_point(1)
+}
+
+// Whether directory `n<i>` is in the root once the world has ended; a directory not recorded
+// counts as there.
+fn kept(i: u8, made: &Atomic<Bool>) -> Bool with Alloc {alloc: tail} portable, Loopback portable {
+    let there = !made.load(SeqCst);
+    with MemFs(slots()) {
+        if let Ok(d) = root() { if d.open_dir(&name(i)).is_ok() { there = true } }
+    };
+    there
+}
+
+fn main() -> Int with Alloc, Loopback, Panic {
+    let m1 = atomic(false);
+    let m2 = atomic(false);
+    let m3 = atomic(false);
+    net_world(0, Draws::Scope(2, FAULT), Network { fail: 1, short: 0, latency: 0, cut: 0 }, || {
+        spawn(|| -> Unit {
+            let _ = node(|| boot(1, 0, &m1));
+        });
+        spawn(|| -> Unit {
+            let _ = node(|| boot(2, 0, &m2));
+        });
+        spawn(|| -> Unit {
+            let _ = node(|| boot(3, 3, &m3));
+        });
+        sleep(20);
+        stop()
+    });
+    if !(kept(1, &m1) && kept(2, &m2) && kept(3, &m3)) {
+        Panic.panic("a directory whose sync answered Ok was lost")
+    };
+    let made = 0;
+    if m1.load(SeqCst) { made = made +% 1 };
+    if m2.load(SeqCst) { made = made +% 1 };
+    if m3.load(SeqCst) { made = made +% 1 };
+    made
+}
+
+//> outcome: value 3
+//> trace:

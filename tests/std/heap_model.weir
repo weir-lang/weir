@@ -1,0 +1,146 @@
+// `BinaryHeap<String>` against a model: a `Buf<String>` kept sorted ascending, whose last is the
+// greatest. 250 operations (the std suite's million steps hold no more; `weir run
+// tests/std/heap_model.weir -- full` runs 10,000) from a fixed-seed generator mix `push`, `pop`,
+// `replace_top`, `update_top` (which may make the top smaller or greater), `retain`, `append` of a
+// second heap, a heap rebuilt with `from_buf` from `into_buf`, `clone`, `drain` and the growth of
+// the buffer; after each the lengths agree with the model, after every eighth `peek` and `iter`
+// too, and at the end `into_sorted_buf` is the model; the heap is kept below 24 elements (a push
+// past them is a pop). Elements own memory, so each moved and dropped one is exercised. The value
+// is the operations and the elements left.
+use std::buf::{Buf};
+use std::cmp::{Ord};
+use std::env::{args_len};
+use std::heap::{BinaryHeap};
+use std::string::{String};
+use std::test::{assert, assert_eq};
+
+struct Lcg {
+    s: u64,
+}
+
+impl Lcg {
+    // A draw below `n` (`n > 0`).
+    fn below(&mut self, n: u64) -> u64 with Panic {
+        self.s = self.s *% 6364136223846793005 +% 1442695040888963407;
+        (self.s >> 33) % n
+    }
+}
+
+// A string of three digits, so the order of strings is the order of numbers.
+fn item(g: &mut Lcg) -> String with Alloc, Panic {
+    let s = String::new();
+    let n = g.below(1000);
+    s.push_fmt(&(n / 100));
+    s.push_fmt(&(n / 10 % 10));
+    s.push_fmt(&(n % 10));
+    s
+}
+
+// Puts `x` into the sorted model.
+fn add(model: &mut Buf<String>, x: String) with Alloc {
+    let at = match model.binary_search(&x) {
+        Ok(i) => i,
+        Err(i) => i,
+    };
+    if at <= model.len() { model.insert(at, x) } else { model.push(x) }
+}
+
+// The heap's length and top are the model's.
+fn same(h: &BinaryHeap<String>, model: &Buf<String>) with Alloc, Panic {
+    assert_eq(h.len(), model.len());
+    let n = model.len();
+    match h.peek() {
+        Some(t) => assert(0 < n && t == &model[n - 1], "peek is not the greatest"),
+        None => assert_eq(n, 0),
+    };
+    assert_eq(h.iter().count(), n);
+}
+
+fn main() -> usize with Alloc, Env, Panic {
+    let g = Lcg { s: 424242 };
+    let h: BinaryHeap<String> = BinaryHeap::new();
+    let model: Buf<String> = Buf::new();
+    let steps = if args_len() > 0 { 10000 } else { 250 };
+    for step in 0..steps {
+        let op = g.below(100);
+        // Kept below 24 elements, so each step's checks stay cheap: a push becomes a pop.
+        if 24 <= model.len() && (op < 40 || 82 <= op && op < 88) { op = 40 };
+        if op < 40 {
+            let x = item(&mut g);
+            add(&mut model, x.clone());
+            h.push(x);
+        } else if op < 60 {
+            let got = h.pop();
+            let want = model.pop();
+            assert(got == want, "pop is not the greatest");
+        } else if op < 70 {
+            let x = item(&mut g);
+            match h.replace_top(x.clone()) {
+                Ok(top) => {
+                    let want = model.pop().expect("a top to replace");
+                    assert(top == want, "replace_top answered another element");
+                    add(&mut model, x);
+                },
+                Err(back) => {
+                    assert_eq(model.len(), 0);
+                    assert(back == x, "replace_top on an empty heap kept another element");
+                },
+            }
+        } else if op < 80 {
+            let x = item(&mut g);
+            let c = x.clone();
+            let changed = h.update_top(|t| {
+                let _old = replace(t, c.clone());
+            });
+            assert_eq(changed, model.len() > 0);
+            if changed {
+                let _old = model.pop();
+                add(&mut model, x);
+            };
+            destroy c;
+        } else if op < 82 {
+            let d = g.below(10).wrap::<u8>();
+            h.retain(|s| s.as_bytes()[2] % 10 != d);
+            model.retain(|s| s.as_bytes()[2] % 10 != d);
+        } else if op < 88 {
+            let o: BinaryHeap<String> = BinaryHeap::new();
+            for _j in 0..g.below(6) {
+                let x = item(&mut g);
+                add(&mut model, x.clone());
+                o.push(x);
+            };
+            h.append(&mut o);
+            assert(o.is_empty(), "append left elements behind");
+        } else if op < 92 {
+            let b = replace(&mut h, BinaryHeap::new()).into_buf();
+            b.reverse();
+            h = BinaryHeap::from_buf(b);
+        } else if op < 95 {
+            let c = h.clone();
+            same(&c, &model);
+            assert(c.into_sorted_buf() == model, "a clone sorts to another buffer");
+        } else if op < 96 {
+            if g.below(8) == 0 {
+                let n = 0usize;
+                for _x in h.drain() {
+                    n += 1;
+                    if n == 3 { break };
+                };
+                assert(h.is_empty(), "drain leaves elements");
+                model.clear();
+            }
+        } else if op < 98 {
+            h.reserve(g.below(16).wrap::<usize>());
+        } else {
+            h.shrink_to_fit();
+            assert_eq(h.capacity(), h.len());
+        };
+        if step % 8 == 0 { same(&h, &model) } else { assert_eq(h.len(), model.len()) };
+    };
+    let left = h.len();
+    assert(h.into_sorted_buf() == model, "into_sorted_buf is not the model");
+    steps *% 1000 +% left
+}
+
+//> outcome: value 250024
+//> trace:

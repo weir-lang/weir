@@ -1,0 +1,50 @@
+// forkjoin_scope: a four-quarter fork-join over disjoint slices under `std::task::Scope`.
+//
+// A buffer of 0..15 is cut into four quarters, one `&mut` view each. Four
+// tasks of the caller's `Pool` square their own quarter; the scope's `with`
+// ends once all of them have, and only then does `main` read the buffer
+// back. The tasks borrow views the body never names again, and the quarters
+// are disjoint element ranges, so no two tasks write the same slot. One
+// quarter is forked by a helper into its caller's scope: its row says `Fork`,
+// and `inside(q)` names what its task borrows. `forkjoin.weir` forks all
+// four quarters in one function whose row names `Tasks`.
+use std::buf::{Buf};
+use std::task::{Fork, Pool, Scope};
+
+// One task: square each element of its view.
+fn square(s: &mut Slice<Int>) {
+    for x in s {
+        let y = *x;
+        *x = y *% y
+    }
+}
+
+// Forks a task of the caller's scope that squares `q`.
+fn square_in(q: &mut Slice<Int>) with Fork inside(q) {
+    fork(|| square(q))
+}
+
+fn main() -> Int with Alloc, Panic, Reactor, Sys, Threads {
+    let v = Buf::with_capacity(16);
+    for i in 0..16 { v.push(i) }
+    with Pool(slots(), 4, atomic(false)) {
+        if 16 <= v.len() {
+            let q0 = &mut v[0..4];
+            let q1 = &mut v[4..8];
+            let q2 = &mut v[8..12];
+            let q3 = &mut v[12..16];
+            with Scope(open()) {
+                fork(|| square(q0));
+                fork(|| square(q1));
+                fork(|| square(q2));
+                square_in(q3)
+            };
+            event("joined")
+        }
+    };
+    v.iter().copied().sum()
+}
+
+// `weir run examples/forkjoin_scope.weir` prints:
+//> outcome: value 1240
+//> trace: joined

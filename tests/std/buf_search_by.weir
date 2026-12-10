@@ -1,0 +1,111 @@
+// `Buf::sort_by_key`, `binary_search_by`, `binary_search_by_key`, `is_sorted`, `is_sorted_by`,
+// `dedup_by` and `dedup_by_key`, against references over LCG-generated buffers of every length
+// to 40: the search answers `Ok` exactly where a linear scan finds the key, at an index holding
+// it, and `Err` at the count of smaller keys; `sort_by_key` is stable (equal keys keep their
+// order); `dedup_by_key` keeps the first of each run. Owned elements (`String`s) are sorted
+// by a key and deduplicated, the dropped ones destroyed once.
+use std::buf::{Buf};
+use std::cmp::{Less, Equal, Greater};
+use std::string::{String, println};
+use std::test::{assert, assert_eq};
+
+struct Lcg: copy forget {
+    s: u64,
+}
+
+impl Lcg {
+    fn next(&mut self, m: u64) -> u64 requires 0 < m {
+        self.s = self.s *% 6364136223846793005 +% 1442695040888963407;
+        (self.s >> 33) % m
+    }
+}
+
+struct Rec: copy forget {
+    key: u64,
+    seq: usize,
+}
+
+fn key_of(r: &Rec) -> u64 {
+    r.key
+}
+
+fn main() -> Int with Alloc, Panic, Stdout {
+    let g = Lcg { s: 7 };
+    for n in 0..41usize {
+        let v: Buf<Rec> = Buf::new();
+        for i in 0..n { v.push(Rec { key: g.next(8), seq: i }) };
+        assert(n < 2 || !v.is_sorted_by(|_a: &Rec, _b: &Rec| false), "an unsorted order");
+        v.sort_by_key(key_of);
+        assert(v.is_sorted_by(|a: &Rec, b: &Rec| a.key <= b.key), "sorted by key");
+        // Stable: equal keys in increasing `seq`.
+        for i in 1..v.len() {
+            if v[i - 1].key == v[i].key { assert(v[i - 1].seq < v[i].seq, "stable") }
+        };
+        for k in 0..9u64 {
+            let below: usize = 0;
+            let found = false;
+            for r in &v {
+                if r.key < k { below += 1 };
+                if r.key == k { found = true };
+            };
+            let by = v.binary_search_by(|r: &Rec| r.key.cmp(&k));
+            let by_key = v.binary_search_by_key(&k, key_of);
+            match by {
+                Ok(i) => {
+                    assert(found, "Ok only where the key is");
+                    assert_eq(v.get_checked(i).key, k);
+                },
+                Err(i) => {
+                    assert(!found, "Err only where it is not");
+                    assert_eq(i, below);
+                },
+            };
+            assert(by == by_key, "by_key agrees with by");
+        };
+        // `dedup_by_key` against the count of key changes.
+        let runs: usize = 0;
+        for i in 0..v.len() { if i == 0 || v[i - 1].key != v[i].key { runs += 1 } };
+        v.dedup_by_key(key_of);
+        assert_eq(v.len(), runs);
+        for i in 1..v.len() { assert(v[i - 1].key < v[i].key, "one of each key") };
+    };
+
+    let ints: Buf<Int> = Buf::new();
+    assert(ints.is_sorted(), "empty is sorted");
+    ints.push(3);
+    assert(ints.is_sorted(), "one is sorted");
+    ints.push(3);
+    assert(ints.is_sorted(), "equal neighbours are sorted");
+    ints.push(1);
+    assert(!ints.is_sorted(), "3 3 1");
+    assert_eq(ints.binary_search_by(|_x: &Int| Less), Err(3));
+    assert_eq(ints.binary_search_by(|_x: &Int| Greater), Err(0));
+    let empty: Buf<Int> = Buf::new();
+    assert_eq(empty.binary_search_by(|_x: &Int| Equal), Err(0));
+
+    // Owned elements: sorted by length, then by first letter, each stably; neighbours of one
+    // length deduplicated, the later ones destroyed.
+    let w: Buf<String> = Buf::new();
+    w.push(String::from_str("pear"));
+    w.push(String::from_str("fig"));
+    w.push(String::from_str("plum"));
+    w.push(String::from_str("kiwi"));
+    w.push(String::from_str("apple"));
+    w.sort_by_key(|s: &String| s.byte_len());
+    for s in &w { println(s) };
+    w.sort_by_key(|s: &String| s.as_bytes()[0]);
+    w.dedup_by(|a: &String, b: &String| a.byte_len() == b.byte_len());
+    for s in &w { println(s) };
+    0
+}
+
+//> fig
+//> pear
+//> plum
+//> kiwi
+//> apple
+//> apple
+//> fig
+//> kiwi
+//> outcome: value 0
+//> trace:

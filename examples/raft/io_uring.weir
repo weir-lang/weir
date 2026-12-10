@@ -1,0 +1,32 @@
+// A cluster node on `std::net::Evented`, io_uring (or epoll) completions on a few threads:
+//   weir build -O examples/raft/io_uring.weir -o raftd-uring && ./raftd-uring <id> <size> <dir>
+// the same node and self-test as `threads.weir`, each task a frame parked in the reactor while
+// it waits instead of a thread.
+//   weir run examples/raft/io_uring.weir
+use std::fs::{cwd};
+use std::net::{Evented};
+use threads::{Plan, plan, launch, USAGE, FAILED};
+
+// The threads that run ready tasks and reap completions.
+const WORKERS: usize = 4;
+
+fn main() -> Int with Alloc, Reactor, Sys, Threads, Lock, Env, Exit, Stderr {
+    let p = plan();
+    if let Usage = &p {
+        Stderr.write(USAGE);
+        exit(2)
+    };
+    let failed = atomic(false);
+    let result = atomic(-1);
+    with Evented(slots(), WORKERS, atomic(false)) {
+        match cwd() {
+            Ok(d) => launch(&d, &p, &failed, &result),
+            Err(_) => failed.store(true, SeqCst),
+        }
+    };
+    if failed.load(SeqCst) { exit(FAILED) };
+    result.load(SeqCst)
+}
+
+//> outcome: value 42
+//> trace: set ok, get ok

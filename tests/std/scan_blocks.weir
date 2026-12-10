@@ -1,0 +1,215 @@
+// `std::scan`'s blocks and string scanner against byte-at-a-time twins (decisions 7440–7449):
+// seeded random bytes from an alphabet heavy in quotes and backslashes, every prefix of length
+// 0..=200. The twins answer every view at once: a pass over the bytes marks each byte, and a
+// backward pass makes each offset's 64-bit window of marks, so a prefix's answer is the window
+// cut to the prefix. A block from 0, 63 and the end holds the view's bytes then its fill byte,
+// which is one of the needles, and each test answers the view's lanes only: the byte tests,
+// simdjson's classifier (each lane's class, the structural characters) and a set's members.
+// The escape and quote scanners, block by block from 0 and 1 with a backslash as the fill
+// byte, mark what the byte loop marks: a byte is escaped when it follows a backslash not itself
+// escaped, an unescaped quote opens or closes a string, and the opening quote is inside. Any
+// difference panics; the value counts the prefixes compared.
+use std::buf::{Buf};
+use std::rand::{Random};
+use std::scan::{Block, ByteClass, Quotes, blocks};
+use std::sim::{SimRandom};
+use std::test::{assert_eq};
+
+fn pick(k: Int) -> u8 {
+    let alpha = b"ab\"\"\\\\\\\n, \x00\x1f\x7f\x80\xff{";
+    let j = (k & 15).wrap::<usize>();
+    if j < alpha.len() { alpha[j] } else { 0 }
+}
+
+// The 64-bit windows of per-byte marks: `w[i]` has bit `k` set when byte `i + k` is marked.
+struct Windows: copy {
+    w: [u64; 265],
+}
+
+impl Windows {
+    fn new() -> Windows {
+        Windows { w: [0u64; 265] }
+    }
+
+    // Marks byte `i` when `on`, given the bytes after it are marked already.
+    fn mark(&mut self, i: usize, on: Bool) with Panic {
+        self.w[i] = (self.w[i + 1] << 1) | if on { 1 } else { 0 };
+    }
+}
+
+// simdjson's tables: class 1 `[]{}`, 2 `,`, 4 `:`, 8 tab, newline and return, 16 space.
+const LO: [u8; 16] = [16, 0, 0, 0, 0, 0, 0, 0, 0, 8, 12, 1, 2, 9, 0, 0];
+const HI: [u8; 16] = [8, 0, 18, 4, 0, 1, 0, 1, 0, 0, 0, 3, 2, 1, 0, 0];
+
+// The class of `x` under `LO` and `HI`.
+fn class(x: u8) -> u8 with Panic {
+    LO[usize::from(x & 15)] & HI[usize::from(x >> 4)]
+}
+
+// What a block test answers, over the first `n <= 264` bytes of `b`: byte `x` is marked when
+// `t` holds of it (0: `x == c`, 1: `x < c`, 2: `x <= c`, 3: `x >= 128`, 4: its class has a
+// bit of `c`, 5: it is JSON whitespace).
+fn tests(b: &[u8], t: Int, c: u8) -> Windows with Panic {
+    let ws = Windows::new();
+    for k in 0..b.len() {
+        let i = b.len() - 1 - k;
+        let x = b[i];
+        ws.mark(
+            i,
+            if t == 0 {
+                x == c
+            } else if t == 1 {
+                x < c
+            } else if t == 2 {
+                x <= c
+            } else if t == 3 {
+                128 <= x
+            } else if t == 4 {
+                class(x) & c != 0
+            } else {
+                x == b' ' || x == b'\t' || x == b'\n' || x == b'\r'
+            },
+        );
+    }
+    ws
+}
+
+// Every test's answers over the whole bytes, and each byte's class.
+struct Twins {
+    eq: [Windows; 4],
+    lt: Windows,
+    le: Windows,
+    hi: Windows,
+    ops: Windows,
+    space: Windows,
+    classes: Buf<u8>,
+}
+
+// The bits `0..r` of a mask (all of them from 64 on).
+fn low(r: usize) -> u64 with Panic {
+    let s = r.wrap::<u64>();
+    if s == 0 { 0 } else if s < 64 { u64::MAX >> (64 - s) } else { u64::MAX }
+}
+
+// The block of the prefix `b` at `i` with `fill` (needle `k` of `t.eq`) past the end, against
+// the whole bytes `all`.
+fn block(all: &[u8], b: &[u8], i: usize, k: usize, t: &Twins) with Alloc, Panic {
+    let fills = [b'"', 0, b'\\', b'a'];
+    let fill = fills[k];
+    let blk = Block::load_tail(b, i, fill);
+    let valid = if i < b.len() { low(b.len() - i) } else { 0 };
+    let same = blk.v.simd_eq(Simd::<u8, 64>::load(all, i)).to_bits();
+    let filled = blk.v.simd_eq(Simd::splat(fill)).to_bits();
+    assert_eq(blk.at, i);
+    assert_eq(blk.valid, valid);
+    assert_eq(same & valid | filled & !valid, u64::MAX);
+    assert_eq(blk.eq(fill), t.eq[k].w[i] & valid);
+    assert_eq(blk.lt(b'a'), t.lt.w[i] & valid);
+    assert_eq(blk.le(b'"'), t.le.w[i] & valid);
+    assert_eq(blk.non_ascii(), t.hi.w[i] & valid);
+    let json = ByteClass::new(&LO, &HI);
+    let space = ByteClass::of(b" \t\n\r").expect("four ASCII bytes");
+    let c = blk.classify(json);
+    let classes = t.classes.as_bytes();
+    let want = c.simd_eq(Simd::<u8, 64>::load(classes, i)).to_bits();
+    let fill_class = c.simd_eq(Simd::splat(class(fill))).to_bits();
+    assert_eq(want & valid | fill_class & !valid, u64::MAX);
+    assert_eq(blk.has(c, 7), t.ops.w[i] & valid);
+    assert_eq(blk.in_set(space), t.space.w[i] & valid);
+}
+
+// What the scanners answer over the bytes of `b` from `from`, block by block: bit `k` of
+// element `j` is byte `from + 64 * j + k`.
+struct Strings {
+    escaped: Buf<u64>,
+    quote: Buf<u64>,
+    inside: Buf<u64>,
+}
+
+fn strings(b: &[u8], from: usize) -> Strings with Alloc, Panic {
+    let s = Strings { escaped: Buf::new(), quote: Buf::new(), inside: Buf::new() };
+    let e = false;
+    let ins = false;
+    let one: u64 = 1;
+    let escaped: u64 = 0;
+    let quote: u64 = 0;
+    let inside: u64 = 0;
+    for i in from..b.len() {
+        let x = b[i];
+        if e {
+            escaped |= one;
+            e = false;
+        } else if x == b'\\' {
+            e = true;
+        } else if x == b'"' {
+            quote |= one;
+            ins = !ins;
+        };
+        if ins { inside = inside | one };
+        one <<= 1;
+        if one == 0 || i + 1 == b.len() {
+            s.escaped.push(escaped);
+            s.quote.push(quote);
+            s.inside.push(inside);
+            one = 1;
+            escaped = 0;
+            quote = 0;
+            inside = 0;
+        };
+    }
+    s
+}
+
+// The scanners over the prefix `b` from `from`, against `want`.
+fn scan(b: &[u8], from: usize, want: &Strings) with Alloc, Panic {
+    let q = Quotes::new();
+    let j: usize = 0;
+    for blk in blocks(b, from, b'\\') {
+        let r = q.next(blk.eq(b'\\'), blk.eq(b'"'));
+        let valid = blk.valid;
+        assert_eq(r.escaped & valid, want.escaped.get_checked(j) & valid);
+        assert_eq(r.quote, want.quote.get_checked(j) & valid);
+        assert_eq(r.inside & valid, want.inside.get_checked(j) & valid);
+        j += 1;
+    }
+}
+
+fn lengths(all: &[u8]) -> Int with Alloc, Panic {
+    let classes: Buf<u8> = Buf::new();
+    for i in 0..all.len() { classes.push(class(all[i])) };
+    let t = Twins {
+        eq: [tests(all, 0, b'"'), tests(all, 0, 0), tests(all, 0, b'\\'), tests(all, 0, b'a')],
+        lt: tests(all, 1, b'a'),
+        le: tests(all, 2, b'"'),
+        hi: tests(all, 3, 0),
+        ops: tests(all, 4, 7),
+        space: tests(all, 5, 0),
+        classes,
+    };
+    let s0 = strings(all, 0);
+    let s1 = strings(all, 1);
+    let views = 0;
+    for n in 0..201 {
+        let b = &all[..n];
+        let froms: [usize; 3] = [0, 63, n];
+        for f in 0..3 { block(all, b, froms[f], (n + f) % 4, &t) };
+        scan(b, 0, &s0);
+        scan(b, 1, &s1);
+        views += 1;
+    }
+    views
+}
+
+fn random_bytes(n: usize) -> Buf<u8> with Alloc, Random {
+    let b: Buf<u8> = Buf::with_capacity(n);
+    for _i in 0..n { b.push(pick(Random.next() / 7)) };
+    b
+}
+
+fn main() -> Int with Alloc, Panic {
+    let buf = with SimRandom(atomic(7)) { random_bytes(264) };
+    lengths(buf.as_bytes())
+}
+
+//> outcome: value 201
+//> trace:

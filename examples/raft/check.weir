@@ -1,0 +1,178 @@
+// The Raft safety properties (Ongaro Figure 3.2), checked after every step of every node of a
+// simulated cluster: Election Safety, Log Matching, Leader Completeness and State Machine
+// Safety. A violation panics, naming the property. Applied entries stand in for committed ones:
+// an entry is applied only once committed, so a check over them is sound, if later.
+use std::map::{HashMap};
+use std::cmp::{Eq, Hash, DeriveEq, DeriveHash};
+use types::{Outbox, MAX_NODES};
+use raft::{Node, Observer, Role};
+
+// A log position and its entry's term: Log Matching's key.
+struct At: copy {
+    index: u64,
+    term: u64,
+}
+
+impl Eq for At = DeriveEq;
+impl Hash for At = DeriveHash;
+
+// What a (index, term) entry was: its digest and the term of the entry before it.
+struct Seen: copy {
+    digest: u64,
+    prev: u64,
+}
+
+// What was applied at an index.
+struct Fact: copy {
+    term: u64,
+    digest: u64,
+}
+
+/// What the cluster has done so far, as the checks need it.
+pub struct Ledger {
+    // The leader of each term that had one.
+    leaders: HashMap<u64, u8>,
+    // Every (index, term) any log held, with its entry.
+    entries: HashMap<At, Seen>,
+    // The entry applied at each index.
+    applied: HashMap<u64, Fact>,
+    // The highest applied index.
+    top: u64,
+    // Each node's role and term at its last step, to see it become leader.
+    led: [u64; MAX_NODES],
+    steps: u64,
+}
+
+pub fn ledger() -> Ledger with Alloc {
+    Ledger {
+        leaders: HashMap::new(),
+        entries: HashMap::new(),
+        applied: HashMap::new(),
+        top: 0,
+        led: [0u64; MAX_NODES],
+        steps: 0,
+    }
+}
+
+/// How many steps the ledger has seen.
+pub fn steps(l: &Ledger) -> u64 {
+    l.steps
+}
+
+// Election Safety: at most one leader per term.
+fn election_safety(l: &mut Ledger, n: &Node) -> Bool with Alloc {
+    match n.role() {
+        Leader => {
+            let t = n.term().v;
+            let me = n.config().id.v;
+            match l.leaders.get(&t) {
+                Some(other) => *other == me,
+                None => {
+                    let _ = l.leaders.insert(t, me);
+                    true
+                },
+            }
+        },
+        _ => true,
+    }
+}
+
+// Log Matching, inductively: every (index, term) any log held is one entry, after an entry of
+// one term. If two logs agree at (i, t) they then agree at i - 1, and so down to the start.
+fn log_matching(l: &mut Ledger, n: &Node, out: &Outbox) -> Bool with Alloc {
+    let ok = true;
+    if let Some(from) = out.log_from {
+        let i = from;
+        while ok && i.v <= n.last_index().v {
+            if let (Some(t), Some(d)) = (n.term_at(i), n.digest_at(i)) {
+                let prev = match n.term_at(i.prev()) {
+                    Some(p) => p.v,
+                    None => 0,
+                };
+                let at = At { index: i.v, term: t.v };
+                let now = Seen { digest: d, prev: prev };
+                match l.entries.get(&at) {
+                    Some(was) => ok = was.digest == now.digest && was.prev == now.prev,
+                    None => {
+                        let _ = l.entries.insert(at, now);
+                    },
+                }
+            };
+            i = i.next()
+        }
+    };
+    ok
+}
+
+// State Machine Safety: no two nodes apply different entries at one index.
+fn state_machine_safety(l: &mut Ledger, out: &Outbox) -> Bool with Alloc {
+    let ok = true;
+    for a in &out.applied {
+        let f = Fact { term: a.term.v, digest: a.digest };
+        match l.applied.get(&a.index.v) {
+            Some(was) => { if was.term != f.term || was.digest != f.digest { ok = false } },
+            None => {
+                let _ = l.applied.insert(a.index.v, f);
+                if a.index.v > l.top { l.top = a.index.v }
+            },
+        }
+    };
+    ok
+}
+
+// Leader Completeness: a node that has just become leader holds every entry applied anywhere
+// so far, at its index with its term (or covered by its snapshot).
+fn leader_completeness(l: &mut Ledger, n: &Node) -> Bool {
+    let ok = true;
+    let slot = n.config().id.slot();
+    let fresh = match n.role() {
+        Leader => {
+            let t = n.term().v;
+            let was = if slot < MAX_NODES { l.led[slot] } else { t };
+            if slot < MAX_NODES { l.led[slot] = t };
+            was != t
+        },
+        _ => false,
+    };
+    if fresh {
+        let i = n.snapshot_index().next();
+        while ok && i.v <= l.top {
+            if let Some(f) = l.applied.get(&i.v) {
+                match n.term_at(i) {
+                    Some(t) => ok = t.v == f.term && n.digest_at(i) == Some(f.digest),
+                    None => ok = false,
+                }
+            };
+            i = i.next()
+        }
+    };
+    ok
+}
+
+// The first property this step breaks, or `None`.
+fn verdict(l: &mut Ledger, n: &Node, out: &Outbox) -> Option<Str> with Alloc {
+    l.steps +%= 1;
+    if !election_safety(l, n) {
+        Some("Election Safety: two leaders in one term")
+    } else if !log_matching(l, n, out) {
+        Some("Log Matching: two logs hold different entries at one index and term")
+    } else if !state_machine_safety(l, out) {
+        Some("State Machine Safety: two nodes applied different entries at one index")
+    } else if !leader_completeness(l, n) {
+        Some("Leader Completeness: a new leader lacks an applied entry")
+    } else {
+        None
+    }
+}
+
+/// Checks each step against the ledger and records it.
+pub handler Checked(l: &Mutex<Ledger>): shared for Observer with
+    Lock portable,
+    Alloc portable,
+    Panic portable,
+{
+    fn observe(node, out) {
+        // The panic waits until the lock is released.
+        if let Some(m) = self.l.with_lock(|g| verdict(g, node, out)) { Panic.panic(m) }
+    }
+}

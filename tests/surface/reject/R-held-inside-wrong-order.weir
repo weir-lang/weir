@@ -1,0 +1,56 @@
+// surface R-held-inside-wrong-order
+//~ ERROR R-Bound @43
+// `run` installs `Seq` outside `Ticker`, but `body`'s bound says `Exec` is inside `Clk`.
+effect Exec {
+    fn spawn(f: held fn());
+}
+
+effect Clk {
+    fn tick();
+}
+
+handler Seq(s: Slots<Unit, once>): shared cross for Exec {
+    fn spawn(f: fn()) {
+        slot_push_ready(self.s, task(f))
+    }
+    finally {
+        loop {
+            if slot_next(self.s) {
+                let k = slot_take(self.s);
+                resume k(());
+                slot_done(self.s)
+            } else {
+                break
+            }
+        }
+        slot_drop(self.s)
+    }
+}
+
+handler Ticker: shared for Clk {
+    fn tick() {
+        event("tick")
+    }
+}
+
+struct B {
+    v: Int,
+}
+
+fn run(body: fn() with Exec any cross inside(Clk), Clk any portable) with Alloc {
+    with Seq(slots()) {
+        with Ticker {
+            body()
+        }
+    }
+}
+
+fn main() -> Int with Alloc {
+    let b = B { v: 7 };
+    run(|| {
+        spawn(|| {
+            Clk.tick()
+        })
+    });
+    b.v
+}

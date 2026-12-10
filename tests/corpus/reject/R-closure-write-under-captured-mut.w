@@ -1,0 +1,15 @@
+// corpus.md §5.W.13 R-closure-write-under-captured-mut ❌ R-Loan: a closure capturing `s`, which holds `&mut b`'s loan, assigns `b` directly
+// The call kept the exclusive loans the closure's value holds as ones it writes through, but the body writes `b` itself, not through `s`: that write ends the loan (decision 719). Borrow-liveness monitor.
+//~ ERROR R-Loan @12
+//~ UNCHECKED violation borrow-liveness
+fn main[p: Panic]() -> Int {
+    let b: Bytes[4] = bytes_new(4);
+    let s = slice_mut[p](&mut b, 1, 4);
+    let f = || -> Unit {
+        let t = &s;
+        b = bytes_new(4);
+    };
+    f();
+    put_str[p](s, 0usize, "x");
+    1
+}

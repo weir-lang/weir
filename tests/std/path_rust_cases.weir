@@ -1,0 +1,499 @@
+// std::path against Rust 1.99.1's std::path on Unix: each table line below is what a Rust probe
+// printed for the same path (spikes/r10620-path/rust_probe.rs), and each test rebuilds the line
+// from std::path and compares. Components from both ends, parent, file name, stem and
+// extension; `pop` until it answers false; `join` (an absolute argument replaces);
+// `with_file_name`, `with_extension` and `set_extension`; `starts_with`, `ends_with`,
+// `strip_prefix`, equality and order, all by components. Then what Rust's std pins elsewhere:
+// equal paths hash alike, an extension holding `/` is refused (where Rust panics), and a
+// `PathBuf` lives in the region its caller names.
+use std::cmp::{Less, Equal, Greater, Hasher};
+use std::iter::{Iterator};
+use std::path::{Component, Path, PathBuf, RootDir, CurDir, ParentDir, Normal};
+use std::debug::{debug_string, push_debug};
+use std::string::{String};
+use std::test::{assert_eq};
+
+// `/`, `.`, `..` or `N(name)`, as the probe writes a component.
+fn put_comp(out: &mut String, c: Component) with Alloc {
+    match c {
+        RootDir => out.push_str("/"),
+        CurDir => out.push_str("."),
+        ParentDir => out.push_str(".."),
+        Normal(n) => {
+            out.push_str("N(");
+            out.push_utf8_lossy(n);
+            out.push_str(")")
+        },
+    }
+}
+
+// `[bytes]` or `-`.
+fn put_opt(out: &mut String, o: Option<&[u8]>) with Alloc {
+    match o {
+        Some(b) => {
+            out.push_str("[");
+            out.push_utf8_lossy(b);
+            out.push_str("]")
+        },
+        None => out.push_str("-"),
+    }
+}
+
+fn put_bit(out: &mut String, b: Bool) with Alloc {
+    out.push_str(if b { "1" } else { "0" })
+}
+
+fn unary_line(b: &[u8]) -> String with Alloc {
+    let p = Path::new(b);
+    let out = String::new();
+    out.push_str("[");
+    out.push_fmt(&p);
+    out.push_str("] comps=");
+    let c = p.components();
+    let first = true;
+    for x in c {
+        if !first { out.push_str(",") };
+        first = false;
+        put_comp(&mut out, x)
+    }
+    out.push_str(" back=");
+    let c = p.components();
+    first = true;
+    while let Some(x) = c.next_back() {
+        if !first { out.push_str(",") };
+        first = false;
+        put_comp(&mut out, x)
+    }
+    out.push_str(" parent=");
+    match p.parent() {
+        Some(q) => put_opt(&mut out, Some(q.as_bytes())),
+        None => put_opt(&mut out, None),
+    };
+    out.push_str(" name=");
+    put_opt(&mut out, p.file_name());
+    out.push_str(" stem=");
+    put_opt(&mut out, p.file_stem());
+    out.push_str(" ext=");
+    put_opt(&mut out, p.extension());
+    out.push_str(" abs=");
+    put_bit(&mut out, p.is_absolute());
+    out.push_str(" root=");
+    put_bit(&mut out, p.has_root());
+    out
+}
+
+fn pop_line(b: &[u8]) -> String with Alloc {
+    let p: PathBuf = PathBuf::from_bytes(b);
+    let out = String::new();
+    out.push_fmt(&f"pop [{p}]");
+    while p.pop() { out.push_fmt(&f" [{p}]") }
+    out
+}
+
+fn join_line(b: &[u8]) -> String with Alloc {
+    let out = String::new();
+    out.push_str("join [");
+    out.push_utf8_lossy(b);
+    out.push_str("]");
+    for a in &ARGS {
+        let j: PathBuf = Path::new(b).join(*a);
+        out.push_fmt(&f" [{j}]")
+    }
+    out
+}
+
+fn with_line(b: &[u8]) -> String with Alloc {
+    let p = Path::new(b);
+    let out = String::new();
+    out.push_str("with [");
+    out.push_utf8_lossy(b);
+    out.push_str("]");
+    for n in &NAMES {
+        let w: PathBuf = p.with_file_name(*n);
+        out.push_fmt(&f" fn[{w}]")
+    }
+    for e in &EXTS {
+        let w: PathBuf = p.with_extension(*e);
+        out.push_fmt(&f" ext[{w}]")
+    }
+    for e in &EXTS {
+        let w: PathBuf = p.to_path_buf();
+        let ok = w.set_extension(*e);
+        out.push_str(if ok { " set1[" } else { " set0[" });
+        out.push_fmt(&w);
+        out.push_str("]")
+    }
+    out
+}
+
+fn rel_line(a: &[u8], b: &[u8]) -> String with Alloc {
+    let p = Path::new(a);
+    let q = Path::new(b);
+    let out = String::new();
+    out.push_str("rel [");
+    out.push_utf8_lossy(a);
+    out.push_str("] [");
+    out.push_utf8_lossy(b);
+    out.push_str("] starts=");
+    put_bit(&mut out, p.starts_with(b));
+    out.push_str(" ends=");
+    put_bit(&mut out, p.ends_with(b));
+    out.push_str(" strip=");
+    match p.strip_prefix(b) {
+        Ok(r) => out.push_fmt(&f"[{r}]"),
+        Err(e) => out.push_fmt(&f"err({e})"),
+    };
+    out.push_str(" eq=");
+    put_bit(&mut out, p == q);
+    out.push_str(match p.cmp(&q) {
+        Less => " cmp=Less",
+        Equal => " cmp=Equal",
+        Greater => " cmp=Greater",
+    });
+    out
+}
+
+// One line of each table, for `weir run`: the tests check them all.
+fn main() -> usize with Alloc, Free {
+    let a = unary_line(PATHS[32]);
+    let b = rel_line(b"/a/b/c", b"/a");
+    if a.as_bytes() == UNARY[32].as_bytes() && b.as_bytes() == REL[0].as_bytes() { 2 } else { 0 }
+}
+
+#[test]
+fn components_parent_name_stem_extension() with Alloc, Panic, Free {
+    for i in 0..PATHS.len() {
+        let got = unary_line(PATHS[i]);
+        assert_eq(got.as_bytes(), UNARY[i].as_bytes())
+    }
+}
+
+#[test]
+fn pop_to_the_root() with Alloc, Panic, Free {
+    for i in 0..PATHS.len() {
+        let got = pop_line(PATHS[i]);
+        assert_eq(got.as_bytes(), POP[i].as_bytes())
+    }
+}
+
+#[test]
+fn join_replaces_on_an_absolute_argument() with Alloc, Panic, Free {
+    for i in 0..BASES.len() {
+        let got = join_line(BASES[i]);
+        assert_eq(got.as_bytes(), JOIN[i].as_bytes())
+    }
+}
+
+#[test]
+fn with_file_name_and_extension() with Alloc, Panic, Free {
+    for i in 0..WITH_BASES.len() {
+        let got = with_line(WITH_BASES[i]);
+        assert_eq(got.as_bytes(), WITH[i].as_bytes())
+    }
+}
+
+#[test]
+fn starts_ends_strip_eq_cmp_by_components() with Alloc, Panic, Free {
+    for i in 0..PAIRS.len() {
+        let (a, b) = PAIRS[i];
+        let got = rel_line(a, b);
+        assert_eq(got.as_bytes(), REL[i].as_bytes())
+    }
+}
+
+#[test]
+fn extension_with_a_separator_is_refused() with Alloc, Panic, Free {
+    let p: PathBuf = PathBuf::from_bytes(b"x.y");
+    assert_eq(p.set_extension(b"a/b"), false);
+    assert_eq(p.as_bytes(), b"x.y");
+    let w: PathBuf = Path::new(b"x.y").with_extension(b"/");
+    assert_eq(w.as_bytes(), b"x.y");
+}
+
+fn hash_of(b: &[u8]) -> u64 {
+    let h = Hasher::new();
+    Path::new(b).hash(&mut h);
+    h.finish()
+}
+
+#[test]
+fn equal_paths_hash_alike() with Panic, Free {
+    assert_eq(hash_of(b"a//b/"), hash_of(b"a/b"));
+    assert_eq(hash_of(b"a/./b/."), hash_of(b"a/b"));
+    assert_eq(hash_of(b"/x/."), hash_of(b"/x"));
+    assert_eq(hash_of(b"./a/"), hash_of(b"./a"));
+    assert_eq(hash_of(b"a/b") == hash_of(b"ab"), false);
+    assert_eq(hash_of(b"a/b") == hash_of(b"a/c"), false);
+}
+
+// Built, changed and cloned in the region the caller names.
+fn edited<r>(b: &[u8]) -> PathBuf in r with Alloc in r {
+    let p: PathBuf in r = PathBuf::from_bytes(b);
+    p.push(b"c.txt");
+    let ok = p.set_extension(b"rs");
+    p.set_file_name(b"d.weir");
+    let q = p.clone();
+    q.push(b"e");
+    let j: PathBuf in r = q.as_path().join(b"/abs");
+    if ok && j.as_bytes() == b"/abs" { q } else { p }
+}
+
+#[test]
+fn a_path_in_an_arena() with heap_alloc: Alloc in heap, a: Alloc, Panic, Free {
+    let hp: PathBuf in heap = edited(b"a/b");
+    assert_eq(hp.as_bytes(), b"a/b/d.weir/e");
+    let ar = arena();
+    let n = with ar {
+        let p: PathBuf = edited(b"x");
+        p.as_bytes().len()
+    };
+    assert_eq(n, 10);
+}
+
+// Rust's `{:?}` of each path, from the probe: escaped as a string, a byte that is not UTF-8
+// `\xHH`; and a component as Rust's derive writes it.
+#[test]
+fn debug_as_rust() with Alloc, Panic, Free {
+    let cases: [(&[u8], Str); 9] = [
+        (b"a/b", "\"a/b\""),
+        (b"a\"b\\c", "\"a\\\"b\\\\c\""),
+        (b"tab\there\n", "\"tab\\there\\n\""),
+        (b"a\xffb", "\"a\\xFFb\""),
+        (b"\xe2\x82", "\"\\xE2\\x82\""),
+        (b"\xf0\x9f\x98\x80", "\"\u{1F600}\""),
+        (b"x\x7f\x01", "\"x\\u{7f}\\u{1}\""),
+        (b"e\xcc\x81", "\"e\\u{301}\""),
+        (b"'q'", "\"'q'\""),
+    ];
+    for c in &cases {
+        let (b, want) = *c;
+        let s: String = debug_string(&Path::new(b));
+        assert_eq(s.as_bytes(), want.as_bytes());
+        let o: PathBuf = PathBuf::from_bytes(b);
+        let s: String = debug_string(&o);
+        assert_eq(s.as_bytes(), want.as_bytes())
+    }
+    let p = Path::new(b"/a/..");
+    let c = p.components();
+    let s = String::new();
+    for x in c { push_debug(&mut s, &x) }
+    assert_eq(s.as_bytes(), b"RootDirNormal(\"a\")ParentDir");
+}
+
+const PATHS: [&[u8]; 35] = [
+    b"",
+    b"/",
+    b"//",
+    b"///a",
+    b".",
+    b"./",
+    b"./a",
+    b".//a",
+    b"a/.",
+    b"a/./b",
+    b"a//b",
+    b"a/b/",
+    b"a/b//",
+    b"..",
+    b"../a",
+    b"a/..",
+    b"/..",
+    b"/.",
+    b"/./a",
+    b"/a/b",
+    b"foo.txt",
+    b".bashrc",
+    b"..txt",
+    b"foo.tar.gz",
+    b"foo.",
+    b"a/b.c/d",
+    b"a/b.c/",
+    b"a/.hidden",
+    b"a\xffb.\xfe",
+    b"./.",
+    b"././a",
+    b"a/./",
+    b"/a/./b/../c/",
+    b"a/b/.",
+    b".a.b",
+];
+
+const UNARY: [Str; 35] = [
+    "[] comps= back= parent=- name=- stem=- ext=- abs=0 root=0",
+    "[/] comps=/ back=/ parent=- name=- stem=- ext=- abs=1 root=1",
+    "[//] comps=/ back=/ parent=- name=- stem=- ext=- abs=1 root=1",
+    "[///a] comps=/,N(a) back=N(a),/ parent=[/] name=[a] stem=[a] ext=- abs=1 root=1",
+    "[.] comps=. back=. parent=[] name=- stem=- ext=- abs=0 root=0",
+    "[./] comps=. back=. parent=[] name=- stem=- ext=- abs=0 root=0",
+    "[./a] comps=.,N(a) back=N(a),. parent=[.] name=[a] stem=[a] ext=- abs=0 root=0",
+    "[.//a] comps=.,N(a) back=N(a),. parent=[.] name=[a] stem=[a] ext=- abs=0 root=0",
+    "[a/.] comps=N(a) back=N(a) parent=[] name=[a] stem=[a] ext=- abs=0 root=0",
+    "[a/./b] comps=N(a),N(b) back=N(b),N(a) parent=[a] name=[b] stem=[b] ext=- abs=0 root=0",
+    "[a//b] comps=N(a),N(b) back=N(b),N(a) parent=[a] name=[b] stem=[b] ext=- abs=0 root=0",
+    "[a/b/] comps=N(a),N(b) back=N(b),N(a) parent=[a] name=[b] stem=[b] ext=- abs=0 root=0",
+    "[a/b//] comps=N(a),N(b) back=N(b),N(a) parent=[a] name=[b] stem=[b] ext=- abs=0 root=0",
+    "[..] comps=.. back=.. parent=[] name=- stem=- ext=- abs=0 root=0",
+    "[../a] comps=..,N(a) back=N(a),.. parent=[..] name=[a] stem=[a] ext=- abs=0 root=0",
+    "[a/..] comps=N(a),.. back=..,N(a) parent=[a] name=- stem=- ext=- abs=0 root=0",
+    "[/..] comps=/,.. back=..,/ parent=[/] name=- stem=- ext=- abs=1 root=1",
+    "[/.] comps=/ back=/ parent=- name=- stem=- ext=- abs=1 root=1",
+    "[/./a] comps=/,N(a) back=N(a),/ parent=[/] name=[a] stem=[a] ext=- abs=1 root=1",
+    "[/a/b] comps=/,N(a),N(b) back=N(b),N(a),/ parent=[/a] name=[b] stem=[b] ext=- abs=1 root=1",
+    "[foo.txt] comps=N(foo.txt) back=N(foo.txt) parent=[] name=[foo.txt] stem=[foo] ext=[txt] abs=0 root=0",
+    "[.bashrc] comps=N(.bashrc) back=N(.bashrc) parent=[] name=[.bashrc] stem=[.bashrc] ext=- abs=0 root=0",
+    "[..txt] comps=N(..txt) back=N(..txt) parent=[] name=[..txt] stem=[.] ext=[txt] abs=0 root=0",
+    "[foo.tar.gz] comps=N(foo.tar.gz) back=N(foo.tar.gz) parent=[] name=[foo.tar.gz] stem=[foo.tar] ext=[gz] abs=0 root=0",
+    "[foo.] comps=N(foo.) back=N(foo.) parent=[] name=[foo.] stem=[foo] ext=[] abs=0 root=0",
+    "[a/b.c/d] comps=N(a),N(b.c),N(d) back=N(d),N(b.c),N(a) parent=[a/b.c] name=[d] stem=[d] ext=- abs=0 root=0",
+    "[a/b.c/] comps=N(a),N(b.c) back=N(b.c),N(a) parent=[a] name=[b.c] stem=[b] ext=[c] abs=0 root=0",
+    "[a/.hidden] comps=N(a),N(.hidden) back=N(.hidden),N(a) parent=[a] name=[.hidden] stem=[.hidden] ext=- abs=0 root=0",
+    "[a�b.�] comps=N(a�b.�) back=N(a�b.�) parent=[] name=[a�b.�] stem=[a�b] ext=[�] abs=0 root=0",
+    "[./.] comps=. back=. parent=[] name=- stem=- ext=- abs=0 root=0",
+    "[././a] comps=.,N(a) back=N(a),. parent=[.] name=[a] stem=[a] ext=- abs=0 root=0",
+    "[a/./] comps=N(a) back=N(a) parent=[] name=[a] stem=[a] ext=- abs=0 root=0",
+    "[/a/./b/../c/] comps=/,N(a),N(b),..,N(c) back=N(c),..,N(b),N(a),/ parent=[/a/./b/..] name=[c] stem=[c] ext=- abs=1 root=1",
+    "[a/b/.] comps=N(a),N(b) back=N(b),N(a) parent=[a] name=[b] stem=[b] ext=- abs=0 root=0",
+    "[.a.b] comps=N(.a.b) back=N(.a.b) parent=[] name=[.a.b] stem=[.a] ext=[b] abs=0 root=0",
+];
+
+const POP: [Str; 35] = [
+    "pop []",
+    "pop [/]",
+    "pop [//]",
+    "pop [///a] [/]",
+    "pop [.] []",
+    "pop [./] []",
+    "pop [./a] [.] []",
+    "pop [.//a] [.] []",
+    "pop [a/.] []",
+    "pop [a/./b] [a] []",
+    "pop [a//b] [a] []",
+    "pop [a/b/] [a] []",
+    "pop [a/b//] [a] []",
+    "pop [..] []",
+    "pop [../a] [..] []",
+    "pop [a/..] [a] []",
+    "pop [/..] [/]",
+    "pop [/.]",
+    "pop [/./a] [/]",
+    "pop [/a/b] [/a] [/]",
+    "pop [foo.txt] []",
+    "pop [.bashrc] []",
+    "pop [..txt] []",
+    "pop [foo.tar.gz] []",
+    "pop [foo.] []",
+    "pop [a/b.c/d] [a/b.c] [a] []",
+    "pop [a/b.c/] [a] []",
+    "pop [a/.hidden] [a] []",
+    "pop [a�b.�] []",
+    "pop [./.] []",
+    "pop [././a] [.] []",
+    "pop [a/./] []",
+    "pop [/a/./b/../c/] [/a/./b/..] [/a/./b] [/a] [/]",
+    "pop [a/b/.] [a] []",
+    "pop [.a.b] []",
+];
+
+const BASES: [&[u8]; 6] = [b"", b"a", b"a/", b"/", b"a/b.c", b"/x/."];
+
+const ARGS: [&[u8]; 7] = [b"", b"b", b"/b", b"./b", b"../b", b"b/", b"c.d"];
+
+const JOIN: [Str; 6] = [
+    "join [] [] [b] [/b] [./b] [../b] [b/] [c.d]",
+    "join [a] [a/] [a/b] [/b] [a/./b] [a/../b] [a/b/] [a/c.d]",
+    "join [a/] [a/] [a/b] [/b] [a/./b] [a/../b] [a/b/] [a/c.d]",
+    "join [/] [/] [/b] [/b] [/./b] [/../b] [/b/] [/c.d]",
+    "join [a/b.c] [a/b.c/] [a/b.c/b] [/b] [a/b.c/./b] [a/b.c/../b] [a/b.c/b/] [a/b.c/c.d]",
+    "join [/x/.] [/x/./] [/x/./b] [/b] [/x/././b] [/x/./../b] [/x/./b/] [/x/./c.d]",
+];
+
+const WITH_BASES: [&[u8]; 12] = [
+    b"",
+    b"/",
+    b"a",
+    b"a/b.c",
+    b"a/b.c/",
+    b"..",
+    b"a/..",
+    b".",
+    b"a/.x",
+    b"a/x.",
+    b"/x.y.z",
+    b"a/b.c/.",
+];
+
+const NAMES: [&[u8]; 4] = [b"x", b"", b"x.y", b"/abs"];
+
+const EXTS: [&[u8]; 4] = [b"rs", b"", b"tar.gz", b".rs"];
+
+const WITH: [Str; 12] = [
+    "with [] fn[x] fn[] fn[x.y] fn[/abs] ext[] ext[] ext[] ext[] set0[] set0[] set0[] set0[]",
+    "with [/] fn[/x] fn[/] fn[/x.y] fn[/abs] ext[/] ext[/] ext[/] ext[/] set0[/] set0[/] set0[/] set0[/]",
+    "with [a] fn[x] fn[] fn[x.y] fn[/abs] ext[a.rs] ext[a] ext[a.tar.gz] ext[a..rs] set1[a.rs] set1[a] set1[a.tar.gz] set1[a..rs]",
+    "with [a/b.c] fn[a/x] fn[a/] fn[a/x.y] fn[/abs] ext[a/b.rs] ext[a/b] ext[a/b.tar.gz] ext[a/b..rs] set1[a/b.rs] set1[a/b] set1[a/b.tar.gz] set1[a/b..rs]",
+    "with [a/b.c/] fn[a/x] fn[a/] fn[a/x.y] fn[/abs] ext[a/b.rs] ext[a/b] ext[a/b.tar.gz] ext[a/b..rs] set1[a/b.rs] set1[a/b] set1[a/b.tar.gz] set1[a/b..rs]",
+    "with [..] fn[../x] fn[../] fn[../x.y] fn[/abs] ext[..] ext[..] ext[..] ext[..] set0[..] set0[..] set0[..] set0[..]",
+    "with [a/..] fn[a/../x] fn[a/../] fn[a/../x.y] fn[/abs] ext[a/..] ext[a/..] ext[a/..] ext[a/..] set0[a/..] set0[a/..] set0[a/..] set0[a/..]",
+    "with [.] fn[./x] fn[./] fn[./x.y] fn[/abs] ext[.] ext[.] ext[.] ext[.] set0[.] set0[.] set0[.] set0[.]",
+    "with [a/.x] fn[a/x] fn[a/] fn[a/x.y] fn[/abs] ext[a/.x.rs] ext[a/.x] ext[a/.x.tar.gz] ext[a/.x..rs] set1[a/.x.rs] set1[a/.x] set1[a/.x.tar.gz] set1[a/.x..rs]",
+    "with [a/x.] fn[a/x] fn[a/] fn[a/x.y] fn[/abs] ext[a/x.rs] ext[a/x] ext[a/x.tar.gz] ext[a/x..rs] set1[a/x.rs] set1[a/x] set1[a/x.tar.gz] set1[a/x..rs]",
+    "with [/x.y.z] fn[/x] fn[/] fn[/x.y] fn[/abs] ext[/x.y.rs] ext[/x.y] ext[/x.y.tar.gz] ext[/x.y..rs] set1[/x.y.rs] set1[/x.y] set1[/x.y.tar.gz] set1[/x.y..rs]",
+    "with [a/b.c/.] fn[a/x] fn[a/] fn[a/x.y] fn[/abs] ext[a/b.rs] ext[a/b] ext[a/b.tar.gz] ext[a/b..rs] set1[a/b.rs] set1[a/b] set1[a/b.tar.gz] set1[a/b..rs]",
+];
+
+const PAIRS: [(&[u8], &[u8]); 24] = [
+    (b"/a/b/c", b"/a"),
+    (b"/a/b/c", b"/a/b/c"),
+    (b"/a/b/c", b"/a/b/c/"),
+    (b"/a/bc", b"/a/b"),
+    (b"a/./b", b"a"),
+    (b"a", b"./a"),
+    (b"./a", b"."),
+    (b"./a", b"./a"),
+    (b"/a", b""),
+    (b"a", b""),
+    (b"", b""),
+    (b"a//b/", b"a/b"),
+    (b"/a/b", b"a/b"),
+    (b"a/b", b"b"),
+    (b"a/b", b"/b"),
+    (b"/a/b", b"/a/b"),
+    (b"a/b/c", b"b/c"),
+    (b"a/b/c", b"bc"),
+    (b"/a/b", b"/"),
+    (b"..", b".."),
+    (b"../a", b"a"),
+    (b"a/../b", b"a/.."),
+    (b"a/./b", b"a/b"),
+    (b"./a", b"a"),
+];
+
+const REL: [Str; 24] = [
+    "rel [/a/b/c] [/a] starts=1 ends=0 strip=[b/c] eq=0 cmp=Greater",
+    "rel [/a/b/c] [/a/b/c] starts=1 ends=1 strip=[] eq=1 cmp=Equal",
+    "rel [/a/b/c] [/a/b/c/] starts=1 ends=1 strip=[] eq=1 cmp=Equal",
+    "rel [/a/bc] [/a/b] starts=0 ends=0 strip=err(prefix not found) eq=0 cmp=Greater",
+    "rel [a/./b] [a] starts=1 ends=0 strip=[b] eq=0 cmp=Greater",
+    "rel [a] [./a] starts=0 ends=0 strip=err(prefix not found) eq=0 cmp=Greater",
+    "rel [./a] [.] starts=1 ends=0 strip=[a] eq=0 cmp=Greater",
+    "rel [./a] [./a] starts=1 ends=1 strip=[] eq=1 cmp=Equal",
+    "rel [/a] [] starts=1 ends=1 strip=[/a] eq=0 cmp=Greater",
+    "rel [a] [] starts=1 ends=1 strip=[a] eq=0 cmp=Greater",
+    "rel [] [] starts=1 ends=1 strip=[] eq=1 cmp=Equal",
+    "rel [a//b/] [a/b] starts=1 ends=1 strip=[] eq=1 cmp=Equal",
+    "rel [/a/b] [a/b] starts=0 ends=1 strip=err(prefix not found) eq=0 cmp=Less",
+    "rel [a/b] [b] starts=0 ends=1 strip=err(prefix not found) eq=0 cmp=Less",
+    "rel [a/b] [/b] starts=0 ends=0 strip=err(prefix not found) eq=0 cmp=Greater",
+    "rel [/a/b] [/a/b] starts=1 ends=1 strip=[] eq=1 cmp=Equal",
+    "rel [a/b/c] [b/c] starts=0 ends=1 strip=err(prefix not found) eq=0 cmp=Less",
+    "rel [a/b/c] [bc] starts=0 ends=0 strip=err(prefix not found) eq=0 cmp=Less",
+    "rel [/a/b] [/] starts=1 ends=0 strip=[a/b] eq=0 cmp=Greater",
+    "rel [..] [..] starts=1 ends=1 strip=[] eq=1 cmp=Equal",
+    "rel [../a] [a] starts=0 ends=1 strip=err(prefix not found) eq=0 cmp=Less",
+    "rel [a/../b] [a/..] starts=1 ends=0 strip=[b] eq=0 cmp=Greater",
+    "rel [a/./b] [a/b] starts=1 ends=1 strip=[] eq=1 cmp=Equal",
+    "rel [./a] [a] starts=0 ends=1 strip=err(prefix not found) eq=0 cmp=Less",
+];
+
+//> outcome: value 2
+//> trace:

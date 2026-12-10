@@ -1,0 +1,135 @@
+// `std::env`'s whole-argument reads and `std::args` over the process's arguments, under an
+// `Env` handler the test installs: `args()` (one argument longer than the first read's buffer,
+// one empty, one not UTF-8), `arg_string`'s checked text, `var_or`, `Parser::from_env`,
+// `parse_arg` and `parse_arg_or` with its default, and `args()` into an arena. In the simulated
+// world there are none.
+use std::args::{Parser, Value, parse_arg, parse_arg_or};
+use std::buf::{Buf};
+use std::bytes::{parse_int};
+use std::env::{arg_string, args, var_or};
+use std::string::{println};
+use std::test::{assert_eq};
+
+// The arguments `xs` and the one variable `WEIR_TEST_HOME=/home/w`.
+handler Given(xs: &[&[u8]]) for Env {
+    tail fn arg(i: usize, b: &mut [u8]) {
+        let xs = self.xs;
+        if i < xs.len() {
+            let x = xs[i];
+            let n = if x.len() < b.len() { x.len() } else { b.len() };
+            if n <= x.len() && n <= b.len() {
+                let s = &x[..n];
+                let d = &mut b[..n];
+                if d.len() == s.len() { d.copy_from_slice(s) }
+            };
+            Ok(x.len())
+        } else {
+            Err(2)
+        }
+    }
+    tail fn var(name: &[u8], b: &mut [u8]) {
+        let s = b"/home/w";
+        if name == b"WEIR_TEST_HOME" && s.len() <= b.len() {
+            let d = &mut b[..s.len()];
+            if d.len() == s.len() { d.copy_from_slice(s) };
+            Ok(s.len())
+        } else {
+            Err(2)
+        }
+    }
+    tail fn var_at(_i: usize, _b: &mut [u8]) {
+        Err(2)
+    }
+    tail fn program(_b: &mut [u8]) {
+        Err(2)
+    }
+}
+
+// What `std::env` and `std::args` read under whichever `Env` is in scope.
+fn report() with Env, Alloc, Stdout, Panic {
+    let all = args();
+    println(&f"{all.len()} arguments");
+    for a in &all {
+        let b = a.as_bytes();
+        if b.len() <= 16 { println(&f"  {b:?}") } else { println(&f"  {b.len()} bytes") }
+    };
+    for i in 0..6 {
+        match arg_string(i) {
+            Some(Ok(s)) => if s.byte_len() <= 16 {
+                println(&f"arg {i} is the text {s:?}")
+            } else {
+                println(&f"arg {i} is {s.byte_len()} bytes of text")
+            },
+            Some(Err(e)) => println(&f"arg {i} is UTF-8 up to {e.valid_up_to()}"),
+            None => println(&f"no arg {i}"),
+        }
+    };
+    let home = var_or(b"WEIR_TEST_HOME", b"/");
+    let h = home.as_bytes();
+    println(&f"home {h:?}");
+    let shell = var_or(b"WEIR_TEST_SHELL", b"/bin/sh");
+    let s = shell.as_bytes();
+    println(&f"shell {s:?}");
+    let one = parse_arg_or(1, parse_int, -1);
+    let zero = parse_arg_or(0, parse_int, -1);
+    let nine = parse_arg_or(9, parse_int, -1);
+    println(&f"parse_arg_or 1: {one}, 0: {zero}, 9: {nine}");
+    if let Some(n) = parse_arg(1, parse_int) { println(&f"parse_arg 1: {n}") };
+    let p = Parser::from_env();
+    let values = 0;
+    loop {
+        match p.next() {
+            Ok(Some(Value(_))) => values +%= 1,
+            Ok(Some(a)) => println(&f"error: {a.unexpected()}"),
+            Ok(None) => break,
+            Err(e) => println(&f"error: {e}"),
+        }
+    };
+    println(&f"{values} values")
+}
+
+fn main() with Alloc, Env, Stdout, Panic {
+    report();
+    let long = [b'x'; 300];
+    let xs: [&[u8]; 5] = [b"caf\xc3\xa9", b"42", &long[..], b"", b"ab\xffc"];
+    with Given(&xs) { report() };
+    let ar = arena();
+    let n = with ar {
+        with Given(&xs) {
+            let a: Buf<Buf<u8>> = args();
+            a.len()
+        }
+    };
+    assert_eq(n, 5);
+}
+
+//> 0 arguments
+//> no arg 0
+//> no arg 1
+//> no arg 2
+//> no arg 3
+//> no arg 4
+//> no arg 5
+//> home b"/"
+//> shell b"/bin/sh"
+//> parse_arg_or 1: -1, 0: -1, 9: -1
+//> 0 values
+//> 5 arguments
+//>   b"caf\xc3\xa9"
+//>   b"42"
+//>   300 bytes
+//>   b""
+//>   b"ab\xffc"
+//> arg 0 is the text "café"
+//> arg 1 is the text "42"
+//> arg 2 is 300 bytes of text
+//> arg 3 is the text ""
+//> arg 4 is UTF-8 up to 2
+//> no arg 5
+//> home b"/home/w"
+//> shell b"/bin/sh"
+//> parse_arg_or 1: 42, 0: -1, 9: -1
+//> parse_arg 1: 42
+//> 5 values
+//> outcome: value ()
+//> trace:

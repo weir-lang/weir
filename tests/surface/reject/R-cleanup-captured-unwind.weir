@@ -1,0 +1,24 @@
+// surface R-cleanup-captured-unwind
+//~ ERROR R-OnAbort @17
+// The closure captured `cp` (kind `raise`); cleanup does not rebind it (R-OnAbort).
+effect Db { fn log(m: Str); }
+handler DbLog for Db { fn log(m: Str) { event(m) } }
+#[on_abort = rollback]
+struct Tx: linear {}
+fn begin() -> Tx with Db { log("begin"); Tx {} }
+fn commit(tx: Tx) with Db { log("commit"); discard tx }
+fn rollback(tx: Tx) with Db { log("rollback"); discard tx }
+handler CatchPanic for Panic { raise fn panic(m: Str) { event("caught") } }
+fn parse(x: Int) -> Int with Throw { if x < 0 { throw("bad input") } else { x } }
+fn main() with Throw {
+    with DbLog {
+        with cp = CatchPanic {
+            let tx = begin();
+            let check = || { cp.panic("x") };
+            let n = parse(-1) on_abort { rollback(tx); check() };
+            commit(tx)
+        }
+    }
+}
+//~ WARNING S-UnusedVar @11
+//~ WARNING S-UnusedVar @18

@@ -1,0 +1,461 @@
+// sqlite3: libsqlite3 as a foreign effect, a module a program `use`s (`sqlite.weir`).
+//
+// `Sqlite` is an ordinary effect whose ops are calls of C. Two handlers implement it:
+// `SqliteLib` (`link`) calls the real library through externs declaring `block`, and only the
+// root installs it, natively (`weir build --link-lib sqlite3`); `SqliteSim` (`model`) is what
+// `weir run` and `weir explore` install in its place. A program is checked once, against both.
+//
+// Handles are linear, so every statement is finalized and the connection closed on every
+// path, aborts included; every statement op takes the connection too, so no statement
+// outlives `close`. A handle has one representation per handler: the C pointer (`ConnLib`,
+// `StmtLib`) or the model's simulation in a box (`ConnSim`, `StmtSim`), each handler
+// answering the other's as SQLITE_MISUSE.
+
+// ── The effect and its handles ─────────────────────────────────────────────
+pub enum Conn: linear {
+    ConnLib(Ptr<u8> in foreign),
+    ConnSim(Box<SimDb> in heap),
+}
+
+pub enum Stmt: linear {
+    StmtLib(Ptr<u8> in foreign),
+    StmtSim(Box<SimStmt> in heap),
+}
+
+pub effect Sqlite {
+    fn open(path: Str) -> Result<Conn, i32>;
+    fn prepare(c: &mut Conn, sql: Str) -> Result<Stmt, i32>;
+    fn bind_int(c: &mut Conn, s: &mut Stmt, i: i32, v: i64) -> i32;
+    fn bind_text(c: &mut Conn, s: &mut Stmt, i: i32, v: Str) -> i32;
+    fn step(c: &mut Conn, s: &mut Stmt) -> i32;
+    fn column_int(c: &mut Conn, s: &mut Stmt, i: i32) -> i64;
+    // Copies the column's text into `out`, as much as fits, and answers how much it copied.
+    fn column_text(c: &mut Conn, s: &mut Stmt, i: i32, out: &mut [u8]) -> usize;
+    fn finalize(c: &mut Conn, s: Stmt) -> i32;
+    fn close(c: Conn) -> i32;
+}
+
+// Result codes (sqlite3.h).
+pub const OK: i32 = 0;
+pub const ERROR: i32 = 1;
+pub const BUSY: i32 = 5;
+pub const FULL: i32 = 13;
+pub const CANTOPEN: i32 = 14;
+pub const CONSTRAINT: i32 = 19;
+pub const MISUSE: i32 = 21;
+pub const RANGE: i32 = 25;
+pub const ROW: i32 = 100;
+pub const DONE: i32 = 101;
+
+// ── The real library ───────────────────────────────────────────────────────
+extern "C" fn sqlite3_open(
+    path: Str,
+    db: &mut Ptr<u8> in foreign,
+) -> i32 with {block} link "sqlite3_open";
+
+extern "C" fn sqlite3_close(db: Ptr<u8> in foreign) -> i32 with {block} link "sqlite3_close";
+
+extern "C" fn sqlite3_prepare_v2(
+    db: Ptr<u8> in foreign,
+    sql: Str,
+    n: i32,
+    stmt: &mut Ptr<u8> in foreign,
+    tail: Option<&mut Ptr<u8> in foreign>,
+) -> i32 with {block} link "sqlite3_prepare_v2";
+
+extern "C" fn sqlite3_bind_int64(
+    stmt: Ptr<u8> in foreign,
+    i: i32,
+    v: i64,
+) -> i32 with {block} link "sqlite3_bind_int64";
+
+// The last argument is the destructor; null is SQLITE_STATIC, right for a `Str`, which is static data.
+extern "C" fn sqlite3_bind_text(
+    stmt: Ptr<u8> in foreign,
+    i: i32,
+    v: Str,
+    n: i32,
+    free: Option<Ptr<u8> in foreign>,
+) -> i32 with {block} link "sqlite3_bind_text";
+
+extern "C" fn sqlite3_step(stmt: Ptr<u8> in foreign) -> i32 with {block} link "sqlite3_step";
+
+extern "C" fn sqlite3_column_int64(
+    stmt: Ptr<u8> in foreign,
+    i: i32,
+) -> i64 with {block} link "sqlite3_column_int64";
+
+extern "C" fn sqlite3_column_text(
+    stmt: Ptr<u8> in foreign,
+    i: i32,
+) -> Option<Ptr<u8> in foreign> with {block} link "sqlite3_column_text";
+
+extern "C" fn sqlite3_column_bytes(
+    stmt: Ptr<u8> in foreign,
+    i: i32,
+) -> i32 with {block} link "sqlite3_column_bytes";
+
+extern "C" fn sqlite3_finalize(
+    stmt: Ptr<u8> in foreign,
+) -> i32 with {block} link "sqlite3_finalize";
+
+// Copies the first `n` bytes C holds at `t` into `out`, as many as fit; natively only, since
+// the interpreter holds no foreign memory.
+fn copy_out(t: Ptr<u8> in foreign, n: usize, out: &mut [u8]) -> usize {
+    let m = if n < out.len() { n } else { out.len() };
+    for k in 0..m {
+        let b = unsafe { ptr_read(ptr_offset(t, k)) };
+        out.set(k, b);
+    }
+    m
+}
+
+handler SqliteLib: link for Sqlite with Alloc in heap {
+    fn open(path) {
+        let p: Ptr<u8> in foreign = ptr_null::<u8>();
+        let rc = sqlite3_open(path, &mut p);
+        // A failed open still allocates a handle, which only `sqlite3_close` frees.
+        if rc == OK {
+            Ok(ConnLib(p))
+        } else {
+            sqlite3_close(p);
+            Err(rc)
+        }
+    }
+    fn prepare(c, sql) {
+        match c {
+            ConnLib(db) => {
+                let p: Ptr<u8> in foreign = ptr_null::<u8>();
+                let rc = sqlite3_prepare_v2(*db, sql, -1, &mut p, None);
+                if rc == OK { Ok(StmtLib(p)) } else { Err(rc) }
+            },
+            ConnSim(_) => Err(MISUSE),
+        }
+    }
+    fn bind_int(_c, s, i, v) {
+        match s {
+            StmtLib(p) => sqlite3_bind_int64(*p, i, v),
+            StmtSim(_) => MISUSE,
+        }
+    }
+    fn bind_text(_c, s, i, v) {
+        match s {
+            StmtLib(p) => sqlite3_bind_text(*p, i, v, -1, None),
+            StmtSim(_) => MISUSE,
+        }
+    }
+    fn step(_c, s) {
+        match s {
+            StmtLib(p) => sqlite3_step(*p),
+            StmtSim(_) => MISUSE,
+        }
+    }
+    fn column_int(_c, s, i) {
+        match s {
+            StmtLib(p) => sqlite3_column_int64(*p, i),
+            StmtSim(_) => 0,
+        }
+    }
+    fn column_text(_c, s, i, out) {
+        match s {
+            StmtLib(p) => match sqlite3_column_text(*p, i) {
+                // `sqlite3_column_bytes` after `sqlite3_column_text`: the length of the UTF-8 text.
+                Some(t) => copy_out(t, sqlite3_column_bytes(*p, i).wrap::<usize>(), out),
+                None => 0,
+            },
+            StmtSim(_) => 0,
+        }
+    }
+    fn finalize(_c, s) {
+        match s {
+            StmtLib(p) => sqlite3_finalize(p),
+            StmtSim(_) => MISUSE,
+        }
+    }
+    fn close(c) {
+        match c {
+            ConnLib(p) => sqlite3_close(p),
+            ConnSim(_) => MISUSE,
+        }
+    }
+}
+
+// ── The model ──────────────────────────────────────────────────────────────
+// It understands the statements a program prepares by prefix, and answers SQLITE_ERROR to
+// any other: a table `t(id, name)`, transactions, an insert of both columns and a query of
+// every row in id order.
+struct Row: copy {
+    id: i64,
+    name: Str,
+}
+
+enum Sql: copy {
+    Create,
+    Begin,
+    Commit,
+    Rollback,
+    Insert,
+    Select,
+}
+
+pub struct SimDb: forget {
+    table: Bool,
+    rows: [Row; 16],
+    n: usize,
+    saved: [Row; 16],
+    saved_n: usize,
+    in_tx: Bool,
+}
+
+pub struct SimStmt: copy {
+    sql: Sql,
+    id: i64,
+    name: Str,
+    row: Row,
+    started: Bool,
+    rc: i32,
+}
+
+fn starts(s: Str, p: Str) -> Bool {
+    s.as_bytes().starts_with(p.as_bytes())
+}
+
+fn classify(sql: Str) -> Option<Sql> {
+    if starts(sql, "CREATE TABLE t(") {
+        Some(Create)
+    } else if starts(sql, "BEGIN") {
+        Some(Begin)
+    } else if starts(sql, "COMMIT") {
+        Some(Commit)
+    } else if starts(sql, "ROLLBACK") {
+        Some(Rollback)
+    } else if starts(sql, "INSERT INTO t(id, name) VALUES(?1, ?2)") {
+        Some(Insert)
+    } else if starts(sql, "SELECT id, name FROM t ORDER BY id") {
+        Some(Select)
+    } else {
+        None
+    }
+}
+
+fn sim_insert(d: &mut Box<SimDb> in heap, st: &mut SimStmt) -> i32 {
+    let dup = false;
+    for i in 0..16 {
+        if i < d.n && d.rows[i].id == st.id {
+            dup = true;
+        }
+    }
+    if dup {
+        CONSTRAINT
+    } else if d.n >= 16 {
+        FULL
+    } else {
+        let row = Row { id: st.id, name: st.name };
+        for i in 0..16 {
+            if i == d.n {
+                d.rows[i] = row;
+            }
+        }
+        d.n +%= 1;
+        DONE
+    }
+}
+
+// The row with the least id above the one last returned.
+fn sim_next(d: &mut Box<SimDb> in heap, st: &mut SimStmt) -> i32 {
+    let found = false;
+    let best = Row { id: 0, name: "" };
+    for i in 0..16 {
+        if i < d.n {
+            let r = d.rows[i];
+            let after = !st.started || r.id > st.row.id;
+            let better = !found || r.id < best.id;
+            if after && better {
+                found = true;
+                best = r;
+            }
+        }
+    }
+    if found {
+        st.row = best;
+        st.started = true;
+        ROW
+    } else {
+        DONE
+    }
+}
+
+fn sim_step(d: &mut Box<SimDb> in heap, st: &mut SimStmt) -> i32 {
+    match st.sql {
+        Create => if d.table {
+            ERROR
+        } else {
+            d.table = true;
+            DONE
+        },
+        Begin => if d.in_tx {
+            ERROR
+        } else {
+            d.saved = d.rows;
+            d.saved_n = d.n;
+            d.in_tx = true;
+            DONE
+        },
+        Commit => if d.in_tx {
+            d.in_tx = false;
+            DONE
+        } else {
+            ERROR
+        },
+        Rollback => if d.in_tx {
+            d.rows = d.saved;
+            d.n = d.saved_n;
+            d.in_tx = false;
+            DONE
+        } else {
+            ERROR
+        },
+        Insert => sim_insert(d, st),
+        Select => sim_next(d, st),
+    }
+}
+
+handler SqliteSim: model for Sqlite with Alloc in heap {
+    fn open(path) {
+        if starts(path, ":memory:") {
+            let none = Row { id: 0, name: "" };
+            let db = new SimDb {
+                table: false,
+                rows: [none; 16],
+                n: 0,
+                saved: [none; 16],
+                saved_n: 0,
+                in_tx: false,
+            };
+            Ok(ConnSim(db))
+        } else {
+            Err(CANTOPEN)
+        }
+    }
+    fn prepare(c, sql) {
+        match c {
+            ConnLib(_) => Err(MISUSE),
+            ConnSim(d) => match classify(sql) {
+                Some(k) => {
+                    // A statement naming `t` compiles only once `t` exists.
+                    let needs_table = match k {
+                        Insert | Select => true,
+                        Create | Begin | Commit | Rollback => false,
+                    };
+                    if needs_table && !d.table {
+                        Err(ERROR)
+                    } else {
+                        let st = new SimStmt {
+                            sql: k,
+                            id: 0,
+                            name: "",
+                            row: Row { id: 0, name: "" },
+                            started: false,
+                            rc: OK,
+                        };
+                        Ok(StmtSim(st))
+                    }
+                },
+                None => Err(ERROR),
+            },
+        }
+    }
+    fn bind_int(_c, s, i, v) {
+        match s {
+            StmtLib(_) => MISUSE,
+            StmtSim(st) => match st.sql {
+                Insert => if i == 1 {
+                    st.id = v;
+                    OK
+                } else {
+                    RANGE
+                },
+                Create | Begin | Commit | Rollback | Select => RANGE,
+            },
+        }
+    }
+    fn bind_text(_c, s, i, v) {
+        match s {
+            StmtLib(_) => MISUSE,
+            StmtSim(st) => match st.sql {
+                Insert => if i == 2 {
+                    st.name = v;
+                    OK
+                } else {
+                    RANGE
+                },
+                Create | Begin | Commit | Rollback | Select => RANGE,
+            },
+        }
+    }
+    fn step(c, s) {
+        match c {
+            ConnLib(_) => MISUSE,
+            ConnSim(d) => match s {
+                StmtLib(_) => MISUSE,
+                StmtSim(st) => {
+                    // Another connection may hold the write lock: the model says so where C could.
+                    let busy = match st.sql {
+                        Insert => coin(),
+                        Create | Begin | Commit | Rollback | Select => false,
+                    };
+                    // A copy of the statement: a clause's two `&mut` parameters count as one
+                    // storage (R-Loan), so `d` and `st` cannot be handed on together.
+                    let cur = **st;
+                    let rc = if busy { BUSY } else { sim_step(d, &mut cur) };
+                    st.row = cur.row;
+                    st.started = cur.started;
+                    st.rc = rc;
+                    rc
+                },
+            },
+        }
+    }
+    fn column_int(_c, s, i) {
+        match s {
+            StmtLib(_) => 0,
+            StmtSim(st) => if st.rc == ROW && i == 0 { st.row.id } else { 0 },
+        }
+    }
+    fn column_text(_c, s, i, out) {
+        match s {
+            StmtLib(_) => 0,
+            StmtSim(st) => if st.rc != ROW {
+                0
+            } else if i == 1 {
+                let src = st.row.name.as_bytes();
+                let m = if src.len() < out.len() { src.len() } else { out.len() };
+                for k in 0..m {
+                    out.set(k, src.get(k).unwrap_or(0));
+                }
+                m
+            } else if i == 0 {
+                // The integer column as text, as C converts it.
+                out.fmt_int(Int::from(st.row.id)).unwrap_or(0)
+            } else {
+                0
+            },
+        }
+    }
+    fn finalize(_c, s) {
+        match s {
+            StmtLib(_) => MISUSE,
+            StmtSim(st) => {
+                // As C does, `finalize` answers the error of the statement's last step.
+                let rc = st.rc;
+                if rc == ROW || rc == DONE { OK } else { rc }
+            },
+        }
+    }
+    fn close(c) {
+        match c {
+            ConnLib(_) => MISUSE,
+            ConnSim(_) => OK,
+        }
+    }
+}

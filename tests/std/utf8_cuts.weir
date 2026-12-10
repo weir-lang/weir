@@ -1,0 +1,61 @@
+// `std::utf8::valid_up_to` against the byte-at-a-time walk on sequences cut by the end of the
+// view, at every length around the first and second 64-byte block's end (60 to 70, 124 to 132;
+// decisions 7450–7459): text of `é中a` and ASCII that ends between two code points, then the
+// first one to four bytes of a two-, three- or four-byte sequence, whole or cut; and the same
+// with two more bytes of text after it, an error inside the view rather than at its end. The
+// walk from the text's end is the walk from 0. The value counts the views, and the well-formed
+// ones.
+use std::buf::{Buf};
+use std::test::{assert_eq};
+use std::utf8::{valid_up_to, walk};
+
+// `n` bytes of `é中a` repeated, then ASCII: UTF-8, ending between two code points.
+fn text(n: usize) -> Buf<u8> with Alloc, Panic {
+    let b: Buf<u8> = Buf::new();
+    while b.len + 6 <= n { b.extend_from_bytes(b"\xc3\xa9\xe4\xb8\xada") };
+    while b.len < n { b.push(b'z') };
+    b
+}
+
+// A sequence of `w` bytes: `é`, `中`, `😀`.
+fn char_of(w: usize) -> &[u8] {
+    if w == 2 { b"\xc3\xa9" } else if w == 3 { b"\xe4\xb8\xad" } else { b"\xf0\x9f\x98\x80" }
+}
+
+// Views of length `len` ending in the first `c` bytes of a `w`-byte sequence, alone and with
+// text after: how many were UTF-8.
+fn cut(len: usize, w: usize, c: usize) -> Int with Alloc, Panic {
+    let from = len - c;
+    let b = text(from);
+    b.extend_from_bytes(&char_of(w)[..c]);
+    assert_eq(b.len, len);
+    let good = 0;
+    let v = b.as_bytes();
+    assert_eq(valid_up_to(v), walk(v, from));
+    if walk(v, from) == len { good += 1 };
+    b.extend_from_bytes(b"ab");
+    let v = b.as_bytes();
+    assert_eq(valid_up_to(v), walk(v, from));
+    if walk(v, from) == len + 2 { good += 1 };
+    good
+}
+
+fn main() -> Int with Alloc, Panic {
+    assert_eq(walk(text(132).as_bytes(), 0), 132);
+    let views = 0;
+    let good = 0;
+    for len in 60..133 {
+        if len <= 70 || 124 <= len {
+            for w in 2..5 {
+                for c in 1..w + 1 {
+                    good += cut(len, w, c);
+                    views += 2;
+                }
+            }
+        }
+    }
+    views * 1000 + good
+}
+
+//> outcome: value 360120
+//> trace:

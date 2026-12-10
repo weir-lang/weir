@@ -1,0 +1,111 @@
+// surface-only A-match-guard ✅ a match guard: a false guard falls through to the arms after it, the same variant's included; by value each binder is a shared borrow of its part in the guard and moves only into the arm taken, so a payload with drop glue drops once and a linear one is consumed by the taken arm alone; a guard reading a whole value an earlier arm took apart sees it rebuilt once; or-pattern alternatives each try the guard; `x @ p` binds a tested value; a borrowing match's guard sees shared borrows
+//~ OUTCOME value 1289
+//~ TRACE drop, drop, drop, drop
+struct D {
+    v: Int,
+} drop {
+    event("drop");
+}
+
+struct Tok: linear {
+    n: Int,
+}
+
+enum T {
+    A(D),
+    B(Int),
+    C,
+}
+
+fn eat(t: Tok) -> Int {
+    let Tok { n } = t;
+    n
+}
+
+fn sign(o: Option<Int>) -> Int {
+    match o {
+        Some(n) if n < 0 => -1,
+        Some(0) => 0,
+        Some(n) if n > 100 => 2,
+        Some(_) => 1,
+        None => 9,
+    }
+}
+
+fn rest(t: T) -> Int {
+    match t {
+        A(d) => d.v,
+        B(n) => n,
+        C => 0,
+    }
+}
+
+fn dtor(t: T) -> Int {
+    match t {
+        A(d) if d.v > 5 => d.v,
+        A(d) => d.v +% 100,
+        other => rest(other),
+    }
+}
+
+fn lin(o: Option<Tok>) -> Int {
+    match o {
+        Some(t) if t.n > 5 => eat(t),
+        Some(t) => eat(t) +% 1000,
+        None => 0,
+    }
+}
+
+fn big(t: &T) -> Bool {
+    match t {
+        A(d) => d.v > 5,
+        B(n) => *n > 5,
+        C => false,
+    }
+}
+
+fn whole(t: T) -> Int {
+    match t {
+        B(0) => 0,
+        x if big(x) => 50,
+        x => rest(x),
+    }
+}
+
+fn at(o: Option<Int>) -> Int {
+    match o {
+        Some(n @ 1..=9) => n,
+        all @ Some(_) => match all {
+            Some(k) => k *% 2,
+            None => 0,
+        },
+        None => -5,
+    }
+}
+
+fn pair(p: (Int, Int)) -> Int {
+    match p {
+        (x, _) | (_, x) if x > 10 => x,
+        (a, b) => a +% b,
+    }
+}
+
+fn borrowed(v: &Option<D>) -> Int {
+    match v {
+        Some(d) if d.v == 1 => 10,
+        Some(d) => d.v,
+        None => 0,
+    }
+}
+
+fn main() -> Int {
+    let s = sign(Some(-4)) +% sign(Some(0)) +% sign(Some(500)) +% sign(Some(7)) +% sign(None);
+    let d = dtor(A(D { v: 9 })) +% dtor(A(D { v: 2 })) +% dtor(B(4));
+    let l = lin(Some(Tok { n: 7 })) +% lin(Some(Tok { n: 1 })) +% lin(None);
+    let w = whole(B(0)) +% whole(A(D { v: 8 })) +% whole(B(3)) +% whole(C);
+    let a = at(Some(4)) +% at(Some(20)) +% at(None);
+    let p = pair((3, 20)) +% pair((30, 1)) +% pair((1, 2));
+    let o = Some(D { v: 1 });
+    let b = borrowed(&o);
+    s +% d +% l +% w +% a +% p +% b
+}

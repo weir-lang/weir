@@ -1,0 +1,42 @@
+// The first task's end stalls in the table backing's `free` (the first free of the run spins
+// until the body has read), right after its group leave: its thread releases nothing more, so
+// only the leave's release / the last leave's acquire orders `a`'s write before the body's read.
+handler Slow[up: Alloc](frees: &Atomic[Int], done: &Atomic[Int]) for Alloc shared region up {
+    tail alloc(l: Layout) { up.alloc(l) }
+    tail free(p: Mem[_]) {
+        let n = fetch_add(self.frees, 1, Relaxed);
+        if n == 0 {
+            let i = 0;
+            loop { if atomic_load(self.done, Relaxed) == 1 { break } else if i == 200000000 { break } else { i = i +% 1 } }
+        } else { () };
+        up.free(p)
+    }
+    tail resize(p: &mut Mem[_], l: Layout) { up.resize(p, l) }
+}
+fn main[th: Threads, al: Alloc]() -> Int {
+    let a = 0;
+    let b = 0;
+    let frees = atomic(0);
+    let done = atomic(0);
+    let out = atomic(0);
+    with sb = Slow[al](&frees, &done) {
+        with t = Exec[th](slots[sb]()) {
+            with s = Scope[t](t.open()) {
+                let ra = &mut a;
+                let rb = &mut b;
+                let fr = &frees;
+                s.fork(move(ra) || -> Unit { *ra = 1 });
+                s.fork(move(rb) || -> Unit {
+                    let i = 0;
+                    loop { if atomic_load(fr, Relaxed) >= 1 { break } else if i == 200000000 { break } else { i = i +% 1 } };
+                    *rb = 2
+                });
+                ()
+            };
+            let o = atomic_swap(&out, a +% b, Relaxed);
+            atomic_store(&done, 1, Relaxed);
+            ()
+        }
+    };
+    atomic_load(&out, SeqCst)
+}

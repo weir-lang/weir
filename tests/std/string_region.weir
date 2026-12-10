@@ -1,0 +1,75 @@
+// Formatting into a value of a named region (decision 10470): the shapes a port holding
+// `Alloc in heap` wrote by hand. `push_fmt` (of a value and of `&f"{n:x}"`, `&f"{n:06x}"`),
+// `push_padded`, `push_fixed` and `push_debug_char` append to a `String in heap`; `join`,
+// `to_lowercase`, `repeat` and `Str::replace` make one; `std::bytes::put_int`, `put_uint`, `put_hex`,
+// `to_buf`, `repeat` and `replace_into` write a `Buf<u8> in heap`. Each function's row names
+// only `Alloc in heap`, and the same calls run in an arena, whose values are read before it ends.
+use std::buf::{Buf};
+use std::bytes::{put_hex, put_int, put_uint, replace_into, to_buf};
+use std::string::{String, join, println};
+
+fn line(out: &mut String in heap, n: u64, x: f64) with Alloc in heap {
+    out.push_fmt(&n);
+    out.push(' ');
+    out.push_padded(&n, 6, '.');
+    out.push(' ');
+    out.push_fmt(&f"{n:x}");
+    out.push(' ');
+    out.push_fmt(&f"{n:06x}");
+    out.push(' ');
+    out.push_fixed(x, 2);
+    out.push(' ');
+    out.push_debug_char('\n');
+}
+
+fn bytes(out: &mut Buf<u8> in heap, n: u64) with Alloc in heap {
+    put_uint(out, n);
+    out.push(b' ');
+    put_int(out, -7);
+    out.push(b' ');
+    put_hex(out, n, 4);
+    replace_into(out, b" a-b", b"-", b"+");
+}
+
+fn made(parts: &Buf<String in heap> in heap) -> String in heap with Alloc in heap {
+    let s: String in heap = join(parts, ", ");
+    let r: String in heap = "ab".replace("b", "B");
+    s.push_string(&r);
+    s
+}
+
+fn main() -> usize with Alloc in heap, Panic, Stdout {
+    let s: String in heap = String::new();
+    line(&mut s, 255, 2.345);
+    println(&s);
+    let b: Buf<u8> in heap = Buf::new();
+    bytes(&mut b, 4096);
+    println(&b);
+    let parts: Buf<String in heap> in heap = Buf::new();
+    let x: String in heap = String::from_str("x");
+    let y: String in heap = String::from_str("Y");
+    parts.push(x);
+    parts.push(y);
+    let m = made(&parts);
+    let low = m.to_lowercase();
+    println(&f"{m} {low}");
+    let ar = arena();
+    let n = with ar {
+        let t: String = String::new();
+        t.push_fmt(&f"{12}-{true}");
+        t.push_fmt(&f"{10:02x}");
+        let c: Buf<u8> = to_buf(t.as_bytes());
+        put_uint(&mut c, 3);
+        let r = t.repeat(2).expect("fits");
+        println(&f"{t} {c} {r}");
+        c.len()
+    };
+    n
+}
+
+//> 255 ...255 ff 0000ff 2.35 '\n'
+//> 4096 -7 1000 a+b
+//> x, YaB x, yab
+//> 12-true0a 12-true0a3 12-true0a12-true0a
+//> outcome: value 10
+//> trace:

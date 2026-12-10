@@ -1,0 +1,305 @@
+// stream: a streaming pipeline whose control flow is all effect handlers.
+//
+// A producer, written as straight-line code, parses numbers out of a fixed
+// input and yields them one at a time to whatever consumer is installed
+// around it. Generators, filters, early exit, typed errors and per-batch
+// memory are all handlers; the producer's signature never changes. (Rust
+// would need an `Iterator`, a `Drop` guard and an allocator parameter.)
+//
+//   §1 records, typed errors  `?` turns a parse `Result` into `throw<ParseError>`; `Catch` turns it back
+//   §2 the input              a `Source` handler; `Corrupt` layers a fault over it
+//   §3 scratch memory         each batch parses into its own arena; a counting `Alloc` reports the cost
+//   §4 a generator            `yield` is `linear`: a consumer resumes every record exactly once
+//   §5 stages                 filter, map and sum are handlers; choosing one changes no signature
+//   §6 early termination      `more` is `once`: a consumer that has enough cancels the producer,
+//                             whose guard and its batch's `finally` run, innermost first
+//
+//   weir run examples/stream.weir      four runs; the output is at the end of the file
+//   weir explore examples/stream.weir  one path, no monitor fires
+//   weir fmt --check examples/stream.weir
+
+// ── 1. Records and typed parse errors ─────────────────────────────────────
+struct Rec: copy {
+    seq: Int,
+    val: Int,
+}
+
+enum ParseError: copy {
+    BadByte(u8, usize),
+    NoDigits(usize),
+}
+
+enum Sep: copy {
+    Next,
+    EndBatch,
+    EndInput,
+}
+
+handler Catch for Throw<ParseError> -> Result<Int, ParseError> {
+    fn throw(e) {
+        event("catch: parse error");
+        Err(e)
+    }
+}
+
+// ── 2. The input ──────────────────────────────────────────────────────────
+effect Source {
+    fn byte(i: usize) -> Option<u8>;
+}
+
+// "12,7,40;3,25;9,31": three batches of comma-separated numbers.
+handler Text for Source with Panic {
+    fn byte(i) {
+        let s = "12,7,40;3,25;9,31";
+        if i < s.len() { Some(s.byte(i)) } else { None }
+    }
+}
+
+// The same input with byte `at` replaced by `x`.
+handler Corrupt(at: usize) for Source with up: Source {
+    fn byte(i) {
+        if i == self.at { Some(b'x') } else { up.byte(i) }
+    }
+}
+
+// The read position is linear: every path out of the producer, aborts
+// included, must close it (R-Linear, R-Edge).
+#[on_abort = close]
+struct Cursor: linear {
+    pos: usize,
+}
+
+fn close(cur: Cursor) {
+    event("producer: input closed");
+    discard cur
+}
+
+impl Cursor {
+    fn number(&mut self) -> Result<Int, ParseError> with Panic, Source {
+        let start = self.pos;
+        let v = 0;
+        loop {
+            let Some(b @ b'0'..=b'9') = byte(self.pos) else { break };
+            v = v * 10 + from(b - b'0');
+            self.pos += 1
+        }
+        if self.pos > start {
+            Ok(v)
+        } else {
+            match byte(start) {
+                Some(b) => Err(BadByte(b, start)),
+                None => Err(NoDigits(start)),
+            }
+        }
+    }
+
+    fn sep(&mut self) -> Result<Sep, ParseError> with Panic, Source {
+        let at = self.pos;
+        self.pos += 1;
+        match byte(at) {
+            Some(b',') => Ok(Next),
+            Some(b';') => Ok(EndBatch),
+            Some(b) => Err(BadByte(b, at)),
+            None => Ok(EndInput),
+        }
+    }
+}
+
+// ── 3. Scratch memory ─────────────────────────────────────────────────────
+// A batch's records live in its own arena, and consumers borrow them in
+// place.
+
+// Installed over a batch's arena: counts the allocations it serves, and
+// reports them when the batch ends, on every path out of it.
+handler Tally(mut n: Int) for Alloc in up with Panic, up: Alloc {
+    tail fn alloc(l) {
+        self.n += 1;
+        up.alloc(l)
+    }
+    fn free(p) {
+        up.free(p)
+    }
+    fn resize(p, l) {
+        up.resize(p, l)
+    }
+    finally {
+        event(released(self.n))
+    }
+}
+
+fn released(n: Int) -> Str {
+    match n {
+        1 => "batch: 1 alloc released",
+        2 => "batch: 2 allocs released",
+        3 => "batch: 3 allocs released",
+        _ => "batch: allocs released",
+    }
+}
+
+// ── 4. The generator ──────────────────────────────────────────────────────
+// `yield` lends each record to the consumer, which must resume it exactly
+// once; `more` asks, after each batch, whether to go on, and may be
+// cancelled; `result` is what the consumer made of the stream.
+effect Stream {
+    linear fn yield(r: &Rec);
+    once fn more();
+    fn result() -> Int;
+}
+
+// One batch: parse, allocate and yield records up to `;` or the end.
+fn batch(cur: &mut Cursor, seq: &mut Int) -> Bool with
+    Panic,
+    Source,
+    Stream,
+    Alloc,
+    Throw<ParseError>,
+{
+    loop {
+        let v = cur.number()?;
+        let s = new Rec { seq: *seq, val: v };
+        *seq += 1;
+        yield(&s);
+        match cur.sep()? {
+            Next => (),
+            EndBatch => break true,
+            EndInput => break false,
+        }
+    }
+}
+
+// The producer knows nothing of its consumer: who reads, how much, or what
+// an error means. Every abort through it closes the cursor, inside the
+// batch's `with`, so before its `finally`: the guards are written there.
+// Without them `Cursor`'s `#[on_abort = close]` still closes it, at the
+// statement around the `with`, after the batch's `finally` has run.
+fn produce() with Panic, Source, Stream, Alloc, Throw<ParseError> {
+    let cur = Cursor { pos: 0 };
+    let seq = 0;
+    loop {
+        let scratch = arena();
+        let go = with scratch {
+            with Tally(0) {
+                let go = batch(&mut cur, &mut seq) on_abort cur;
+                if go { more() on_abort cur }
+                go
+            }
+        };
+        if !go { break }
+    }
+    close(cur)
+}
+
+fn drain() -> Int with Panic, Source, Stream, Alloc, Throw<ParseError> {
+    produce();
+    result()
+}
+
+// ── 5. Stages ─────────────────────────────────────────────────────────────
+// The sink. Its `more` is declared `linear`, stricter than the op: it
+// never stops the producer.
+handler Sum(mut total: Int) for Stream with Panic {
+    fn yield(r) cont k {
+        self.total += r.val;
+        resume k(())
+    }
+    linear fn more() cont k {
+        resume k(())
+    }
+    fn result() {
+        self.total
+    }
+}
+
+// A filter: passes on records of at least `min`. A stage holds its
+// producer's continuation while it asks `down` for more, so if `down`
+// cancels it, the guard passes the cancel on.
+handler Keep(min: Int): shared for Stream with down: Stream {
+    fn yield(r) cont k {
+        if r.val >= self.min { down.yield(r) }
+        resume k(())
+    }
+    fn more() cont k {
+        down.more() on_abort {
+            event("keep: passing the cancel on");
+            cancel k
+        };
+        resume k(())
+    }
+    fn result() {
+        down.result()
+    }
+}
+
+// A map: passes on every record scaled by `by`.
+handler Scale(by: Int): shared for Stream with Panic, down: Stream {
+    fn yield(r) cont k {
+        down.yield(&Rec { seq: r.seq, val: r.val * self.by });
+        resume k(())
+    }
+    fn more() cont k {
+        down.more() on_abort { cancel k };
+        resume k(())
+    }
+    fn result() {
+        down.result()
+    }
+}
+
+// ── 6. Early termination ──────────────────────────────────────────────────
+// Once the stream is past input record `n`, `Head` cancels at the next
+// `more`: the cancel unwinds every frame up to `Head`'s `with`, running each
+// guard and `finally` there innermost first, and then `Head`'s clause goes on
+// with the total so far.
+handler Head(n: Int, mut seen: Int): shared for Stream with Panic, down: Stream {
+    fn yield(r) cont k {
+        self.seen = r.seq + 1;
+        down.yield(r);
+        resume k(())
+    }
+    fn more() cont k {
+        if self.seen >= self.n {
+            event("head: enough; cancelling the producer");
+            cancel k;
+            event("head: producer stopped");
+            down.result()
+        } else {
+            down.more() on_abort { cancel k };
+            resume k(())
+        }
+    }
+    fn result() {
+        down.result()
+    }
+}
+
+// A run's result as one number: its total, or the offset of the bad byte.
+fn code(r: Result<Int, ParseError>) -> Int {
+    match r {
+        Ok(v) => v,
+        Err(BadByte(_, at) | NoDigits(at)) => at.wrap(),
+    }
+}
+
+fn main() -> Int with Panic, Alloc {
+    with Text {
+        event("== 1: filter");
+        let kept = with Catch { Ok(with Sum(0) { with Keep(10) { drain() } }) };
+
+        event("== 2: map, by swapping one handler");
+        let scaled = with Catch { Ok(with Sum(0) { with Scale(2) { drain() } }) };
+
+        event("== 3: early termination, through the filter");
+        let head = with Catch { Ok(with Sum(0) { with Head(3, 0) { with Keep(10) { drain() } } }) };
+
+        event("== 4: a parse error");
+        let bad = with Corrupt(10) { with Catch { Ok(with Sum(0) { drain() }) } };
+
+        // Three digits per run: 108 (12+40+25+31), 254 (127 doubled),
+        // 052 (12+40, then cancelled), 010 (the `x` at byte 10).
+        code(kept) * 1000000000 + code(scaled) * 1000000 + code(head) * 1000 + code(bad)
+    }
+}
+
+// `weir run examples/stream.weir` prints:
+//> outcome: value 108254052010
+//> trace: == 1: filter, batch: 3 allocs released, batch: 2 allocs released, batch: 2 allocs released, producer: input closed, == 2: map, by swapping one handler, batch: 3 allocs released, batch: 2 allocs released, batch: 2 allocs released, producer: input closed, == 3: early termination, through the filter, head: enough; cancelling the producer, keep: passing the cancel on, producer: input closed, batch: 3 allocs released, head: producer stopped, == 4: a parse error, batch: 3 allocs released, producer: input closed, batch: 1 alloc released, catch: parse error

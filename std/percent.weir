@@ -1,0 +1,217 @@
+//! Percent-encoding (RFC 3986 §2.1): a byte outside a set of ASCII bytes left as they are
+//! becomes `%` and its two hexadecimal digits, upper case. An [`AsciiSet`] names the bytes kept;
+//! the presets are [`UNRESERVED`] (§2.3), [`PATH_SEGMENT`] (§3.3's `pchar`), [`QUERY_COMPONENT`]
+//! (a key or value of a query, whose `&`, `=`, `+` and `;` are escaped) and [`FORM`]
+//! (`application/x-www-form-urlencoded`, WHATWG URL §5.2, a space written `+`). `set.encode(b,
+//! &mut out)` appends to a `Buf<u8>` in any region; [`decode`] and [`decode_form`] append the
+//! bytes back, strict about escapes: a `%` not followed by two hexadecimal digits is a
+//! [`DecodeError`] naming its index. Bytes from 0x80 up are always escaped. Nothing here panics.
+// Decision 10516. Rust's `percent-encoding` crate names the set of bytes *escaped*, which reads
+// backwards at every preset ("CONTROLS.add(b' ')"); this one names the bytes kept, as RFC 3986
+// does, and decoding rejects a malformed escape where the crate passes it through.
+use buf::{Buf};
+use cmp::{Eq, DeriveEq};
+use debug::{Debug, DeriveDebug};
+use hex::{Upper, value};
+use string::{Display, Fmt, put_str};
+
+/// A set of ASCII bytes left unescaped, a bit per byte, and whether a space is written `+`.
+pub struct AsciiSet: copy forget {
+    lo: u64,
+    hi: u64,
+    plus: Bool,
+}
+
+/// No byte kept: every byte escaped.
+pub const NOTHING: AsciiSet = AsciiSet { lo: 0, hi: 0, plus: false };
+
+/// RFC 3986 §2.3's unreserved bytes, `A`–`Z`, `a`–`z`, `0`–`9`, `-`, `.`, `_`, `~`: what is kept
+/// in any part of a URI.
+pub const UNRESERVED: AsciiSet = ALNUM.add_all(b"-._~");
+
+// The ASCII letters and digits.
+const ALNUM: AsciiSet = NOTHING.add_range(b'A', b'Z').add_range(b'a', b'z').add_range(b'0', b'9');
+
+/// A path segment's bytes (§3.3 `pchar`): [`UNRESERVED`], the sub-delimiters `!$&'()*+,;=`, `:`
+/// and `@`. `/` is escaped, so a segment holding one stays one segment.
+pub const PATH_SEGMENT: AsciiSet = UNRESERVED.add_all(b"!$&'()*+,;=:@");
+
+/// A query key or value: [`PATH_SEGMENT`] and `/` and `?` (§3.4), less `&`, `=`, `+` and `;`,
+/// which separate pairs or stand for a space in the forms servers read.
+pub const QUERY_COMPONENT: AsciiSet = PATH_SEGMENT.add_all(b"/?").remove_all(b"&=+;");
+
+/// `application/x-www-form-urlencoded` (WHATWG URL §5.2): `A`–`Z`, `a`–`z`, `0`–`9`, `*`, `-`,
+/// `.`, `_` kept, a space written `+`, everything else escaped. Decode with [`decode_form`].
+pub const FORM: AsciiSet = AsciiSet { lo: 0, hi: 0, plus: true }.add_range(b'A', b'Z').add_range(
+    b'a',
+    b'z',
+).add_range(b'0', b'9').add_all(b"*-._");
+
+impl AsciiSet {
+    /// The set with `c` kept too; a byte from 0x80 up is always escaped, so it changes nothing.
+    pub fn add(self, c: u8) -> AsciiSet {
+        let s = self;
+        if c < 64 { s.lo |= 1u64 << c } else if c < 128 { s.hi |= 1u64 << (c - 64) };
+        s
+    }
+
+    /// The set with `c` escaped.
+    pub fn remove(self, c: u8) -> AsciiSet {
+        let s = self;
+        if c < 64 { s.lo &= !(1u64 << c) } else if c < 128 { s.hi &= !(1u64 << (c - 64)) };
+        s
+    }
+
+    /// The set with every byte of `cs` kept too.
+    pub fn add_all(self, cs: &[u8]) -> AsciiSet {
+        let s = self;
+        for i in 0..cs.len() { s = s.add(cs[i]) };
+        s
+    }
+
+    /// The set with every byte of `cs` escaped.
+    pub fn remove_all(self, cs: &[u8]) -> AsciiSet {
+        let s = self;
+        for i in 0..cs.len() { s = s.remove(cs[i]) };
+        s
+    }
+
+    /// The set with the bytes `lo..=hi` kept too.
+    pub fn add_range(self, lo: u8, hi: u8) -> AsciiSet {
+        let s = self;
+        for c in usize::from(lo)..usize::from(hi) + 1 { s = s.add(c.wrap::<u8>()) };
+        s
+    }
+
+    /// Whether `c` is written as it is.
+    pub fn contains(self, c: u8) -> Bool {
+        if c < 64 {
+            self.lo >> c & 1 == 1
+        } else if c < 128 {
+            self.hi >> (c - 64) & 1 == 1
+        } else {
+            false
+        }
+    }
+
+    /// The length of the encoding of `src`: one byte per kept byte (and per space written `+`),
+    /// three per escape; `None` past `usize::MAX`. O(n).
+    pub fn encoded_len(self, src: &[u8]) -> Option<usize> {
+        let escaped: usize = 0;
+        for i in 0..src.len() { if !self.keeps(src[i]) { escaped +%= 1 } };
+        escaped.checked_mul(2)?.checked_add(src.len())
+    }
+
+    /// Appends the encoding of `src` to `out`, in any region: one reservation of the exact
+    /// length, then a byte or an escape per byte. O(n).
+    pub fn encode<r>(self, src: &[u8], out: &mut Buf<u8> in r) with Alloc in r {
+        let m = self.encoded_len(src).unwrap_or(usize::MAX);
+        let d = out.extend_zeroed(m);
+        let j: usize = 0;
+        for i in 0..src.len() {
+            let c = src[i];
+            if self.keeps(c) {
+                if j < d.len() { d[j] = if c == b' ' { b'+' } else { c } };
+                j +%= 1;
+            } else {
+                if 3 <= d.len() && j <= d.len() - 3 {
+                    d[j] = b'%';
+                    d[j + 1] = Upper.digit(c >> 4);
+                    d[j + 2] = Upper.digit(c);
+                };
+                j +%= 3;
+            }
+        }
+    }
+
+    // Whether `c` is written as one byte: kept, or a space written `+`.
+    fn keeps(self, c: u8) -> Bool {
+        self.contains(c) || (self.plus && c == b' ')
+    }
+}
+
+/// Why a decode failed, and where: the index of the `%` that starts no escape.
+pub enum DecodeError: copy forget {
+    /// The `%` at this index is not followed by two hexadecimal digits.
+    InvalidEscape(usize),
+}
+
+impl Eq for DecodeError = DeriveEq;
+
+// `std::debug`'s trait in the types' module, as `std::hex`'s (decision 10591).
+impl Debug for DecodeError = DeriveDebug;
+
+/// The bytes kept, ascending, as a byte string, and whether a space is written `+`:
+/// `AsciiSet { kept: b"-.0123…xyz~", plus: false }` for [`UNRESERVED`]. O(128).
+impl Debug for AsciiSet {
+    fn debug(&self) with Fmt {
+        let kept = [0u8; 128];
+        let n = 0usize;
+        for c in 0..128u8 {
+            if self.contains(c) && n < kept.len() {
+                kept[n] = c;
+                n +%= 1
+            }
+        };
+        put_str("AsciiSet { kept: ");
+        let v = if n <= kept.len() { &kept[..n] } else { &kept[..] };
+        v.debug();
+        put_str(", plus: ");
+        self.plus.debug();
+        put_str(" }")
+    }
+}
+
+impl Display for DecodeError {
+    fn fmt(&self) with Fmt {
+        let InvalidEscape(i) = *self;
+        put_str("invalid percent escape at ");
+        i.fmt()
+    }
+}
+
+/// Appends the bytes `src` encodes to `out`, in any region: each `%XY` (either case) the byte
+/// `0xXY`, every other byte itself (a `+` too). A `%` not followed by two hexadecimal digits is
+/// `Err(InvalidEscape(i))`, `out` then as it was. The result may be any bytes, UTF-8 or not.
+/// O(n).
+pub fn decode<r>(src: &[u8], out: &mut Buf<u8> in r) -> Result<Unit, DecodeError> with Alloc in r {
+    unescape(src, out, false)
+}
+
+/// [`decode`] for `application/x-www-form-urlencoded` text: a `+` is a space too.
+pub fn decode_form<r>(src: &[u8], out: &mut Buf<u8> in r) -> Result<Unit, DecodeError> with
+    Alloc in r,
+{
+    unescape(src, out, true)
+}
+
+fn unescape<r>(src: &[u8], out: &mut Buf<u8> in r, plus: Bool) -> Result<Unit, DecodeError> with
+    Alloc in r,
+{
+    let start = out.len();
+    out.reserve(src.len());
+    let n = src.len();
+    let i: usize = 0;
+    while i < n {
+        let c = src[i];
+        if c == b'%' {
+            let Some(b) = escape_at(src, i) else {
+                out.truncate(start);
+                return Err(InvalidEscape(i))
+            };
+            out.push(b);
+            i +%= 3;
+        } else {
+            out.push(if plus && c == b'+' { b' ' } else { c });
+            i +%= 1;
+        }
+    }
+    Ok(())
+}
+
+// The byte of the escape whose `%` is at `i`, if two digits follow it.
+fn escape_at(src: &[u8], i: usize) -> Option<u8> {
+    let n = src.len();
+    if n < 3 || n - 3 < i { return None };
+    Some(value(src[i + 1])? << 4 | value(src[i + 2])?)
+}

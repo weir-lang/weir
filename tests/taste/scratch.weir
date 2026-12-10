@@ -1,0 +1,52 @@
+// design.md §1.2: a scratch arena, the result in the caller's region. Corpus: A-exit-scratch-escape, R-exit-scratch-escape (R-Escape).
+enum CompileError: copy {
+    Empty,
+}
+
+struct Ast: forget {
+    nodes: Int,
+}
+
+struct Ir: forget {
+    ops: Int,
+}
+
+struct Bytecode: forget {
+    len: Int,
+}
+
+fn parse(src: &[u8]) -> Box<Ast> with Alloc, Throw<CompileError> {
+    if src.len() == 0 { throw(Empty) } else { new Ast { nodes: 2 } }
+}
+
+fn lower(ast: &Ast) -> Box<Ir> with Alloc, Panic {
+    new Ir { ops: ast.nodes * 3 }
+}
+
+fn emit(ir: &Ir) -> Box<Bytecode> with Alloc, Panic {
+    new Bytecode { len: ir.ops + 1 }
+}
+
+fn compile(src: &[u8]) -> Box<Bytecode> with Alloc, Panic, Throw<CompileError> {
+    let scratch = arena(); // region value: second-class, lives on the stack
+    let ast = with scratch { parse(src) }; // ast: Box<Ast> in scratch
+    let ir = with scratch { lower(&*ast) };
+    emit(&*ir) // allocates in the caller's ambient region
+} // ast, ir destroyed here, outside any `with scratch`: legal (R-Owner)
+
+handler Report for Throw<CompileError> {
+    raise fn throw(_e: CompileError) {
+        0
+    }
+}
+
+fn main() -> Int with Alloc, Panic {
+    let src = [0u8; 4];
+    with Report {
+        let code = compile(&src);
+        code.len
+    }
+}
+
+//> outcome: value 7
+//> trace:

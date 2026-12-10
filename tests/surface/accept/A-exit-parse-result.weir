@@ -1,0 +1,55 @@
+// surface A-exit-parse-result
+// A parser over `Throw<ParseError>` returning `Result<Ast, ParseError>`.
+enum ParseError: forget copy { BadDigit(u8), Overflow }
+struct Ast: forget copy { val: u8 }
+struct Input: forget copy { d0: u8, d1: u8, d2: u8 }
+
+handler OverflowThrows for Panic with t: Throw<ParseError> {
+    raise fn panic(m: Str) { t.throw(Overflow) }
+}
+handler CatchParse<T: linear> for Throw<ParseError> {
+    raise fn throw(e: ParseError) { Err::<T, ParseError>(e) }
+}
+
+fn step_digit(acc: u8, b: u8) -> u8 with t: Throw<ParseError>, Panic {
+    if b > 9u8 { t.throw(BadDigit(b)) } else { acc * 10u8 + b }
+}
+
+pub fn parse_num(src: &Input) -> Ast with t: Throw<ParseError> {
+    let n = with p = OverflowThrows {
+        let a0 = step_digit(0u8, src.d0);
+        let a1 = step_digit(a0, src.d1);
+        step_digit(a1, src.d2)
+    };
+    Ast { val: n }
+}
+
+pub fn parse(src: &Input) -> Result<Ast, ParseError> {
+    with t = CatchParse::<Ast> {
+        Ok(parse_num(src))
+    }
+}
+
+fn inspect(res: Result<Ast, ParseError>) -> u8 {
+    match res {
+        Ok(ast) => {
+            event("ok:42");
+            ast.val
+        },
+        Err(err) => match err {
+            BadDigit(b) => { event("err:digit:99"); b },
+            Overflow => { event("err:overflow"); 0u8 },
+        },
+    }
+}
+
+fn main() -> u8 {
+    let ok_in = Input { d0: 0u8, d1: 4u8, d2: 2u8 };
+    let ov_in = Input { d0: 3u8, d1: 0u8, d2: 0u8 };
+    let bd_in = Input { d0: 1u8, d1: 99u8, d2: 0u8 };
+    let v1 = inspect(parse(&ok_in));
+    let v2 = inspect(parse(&ov_in));
+    let v3 = inspect(parse(&bd_in));
+    wrapping { v1 + v2 + (v3 - 99u8) }
+}
+//~ WARNING S-UnusedVar @8

@@ -1,0 +1,604 @@
+//! The simulated device's records (R-Device, R-Path): the descriptors a `Value::Fd` indexes
+//! (`Desc`: an open file description, a directory, a listener or one end of a connection), the
+//! ops in flight a continuation table queues (`InFlight`), the errnos the device answers with,
+//! and the readiness predicate the scheduler reads (`enabled_on`).
+
+use std::collections::VecDeque;
+
+use super::*;
+
+/// The errnos the device answers with, as Linux numbers them.
+pub(super) const EIO: i64 = 5;
+pub(super) const EINVAL: i64 = 22;
+pub(super) const ESPIPE: i64 = 29;
+pub(super) const EPIPE: i64 = 32;
+pub(super) const EADDRINUSE: i64 = 98;
+pub(super) const ECONNREFUSED: i64 = 111;
+pub(super) const ENOTSOCK: i64 = 88;
+pub(super) const EADDRNOTAVAIL: i64 = 99;
+pub(super) const ENOTCONN: i64 = 107;
+pub(super) const ECONNRESET: i64 = 104;
+
+/// An IPv4 socket address, the operands of `op_listen` and `op_connect`. A listen on port 0 takes
+/// the lowest free port from `EPHEMERAL_PORT` (systems.md §27.7), which `op_sockname` reads back.
+#[derive(Clone, Copy)]
+pub(super) struct SockAddr {
+    pub(super) ip: u32,
+    pub(super) port: u16,
+}
+
+/// `0.0.0.0`: every address of the host to a listener, the host itself to a connect.
+const ANY: u32 = 0;
+pub(super) const LOOPBACK: u32 = 0x7f00_0001;
+
+impl SockAddr {
+    /// The operands `ip` and `port`: a `u32` and a `u16`, an unsuffixed literal still an `Int`.
+    pub(super) fn of(ip: &Value<'_>, port: &Value<'_>) -> R<SockAddr> {
+        let int = |v: &Value<'_>| match v {
+            Value::Int(n) => Some(i128::from(*n)),
+            Value::Fixed(_, n) => Some(*n),
+            _ => None,
+        };
+        let ip = int(ip).and_then(|n| u32::try_from(n).ok());
+        let port = int(port).and_then(|n| u16::try_from(n).ok());
+        match (ip, port) {
+            (Some(ip), Some(port)) => Ok(SockAddr { ip, port }),
+            _ => ill("a socket address is a `u32` and a `u16`"),
+        }
+    }
+
+    /// Whether the simulated host has the address without a listener bound to it: `127.0.0.0/8`.
+    fn is_loopback(self) -> bool {
+        self.ip >> 24 == 127
+    }
+
+    /// Whether a bind of `a` shares this address (`EADDRINUSE` between sockets that may not
+    /// share one): the same port, on the same IP or with either on every address.
+    fn overlaps(self, a: SockAddr) -> bool {
+        self.port == a.port && (self.ip == a.ip || self.ip == ANY || a.ip == ANY)
+    }
+}
+
+/// The most bytes a simulated file may grow to in a run.
+pub(super) const MAX_FILE_BYTES: usize = 1 << 24;
+
+/// A descriptor of the device; a `Value::Fd` indexes the run's `fds`.
+#[derive(Clone)]
+pub(super) enum Desc {
+    /// `op_listen`: `op_accept` takes the connections queued for its address, up to its backlog.
+    Listener(Listener),
+    /// One end of a connection (`op_connect`): `op_recv` takes the bytes its peer sent.
+    Conn(Conn),
+    /// `op_openat` of a file: `op_read_at` and `op_write_at` read and write its bytes.
+    File(OpenFile),
+    /// A directory of the simulated tree, its node (R-Path), and whether it owes the error of a
+    /// failed sync (`OpenFile::failed`).
+    Dir {
+        node: usize,
+        failed: bool,
+    },
+    /// A directory of the host's file system, its path beneath the run's working directory.
+    HostDir(std::path::PathBuf),
+    Closed,
+}
+
+/// A socket descriptor's `label` is the label of the `Loopback` completion that made it (R-Device
+/// clause 14), -1 for one no `Loopback` completion made; a connection's server half takes its
+/// listener's until an `accept` hands it out. The socket ops (`listen`, `connect`, `accept`,
+/// `recv`, `send`, `close` in device.rs) go through the records' own operations.
+#[derive(Clone)]
+pub(super) struct Listener {
+    pub(super) addr: SockAddr,
+    state: Listen,
+    pub(super) label: i64,
+}
+
+/// Whether a listener still listens (Linux's `TCP_LISTEN`), or a read shutdown stopped it.
+#[derive(Clone)]
+enum Listen {
+    /// Queueing at most `backlog` connections, oldest first.
+    On {
+        backlog: i64,
+        pending: VecDeque<usize>,
+    },
+    /// `op_shutdown` of its reading stopped it (Linux's `tcp_disconnect`): a connect is refused,
+    /// an accept `EINVAL`, and its address is free to another listener (`SO_REUSEADDR`).
+    Stopped,
+}
+
+impl Listener {
+    /// A listener on `addr` queueing at most `backlog` connections, made with `label`.
+    pub(super) fn new(addr: SockAddr, backlog: i64, label: i64) -> Self {
+        Listener {
+            addr,
+            state: Listen::On {
+                backlog,
+                pending: VecDeque::new(),
+            },
+            label,
+        }
+    }
+
+    /// Whether a listener on `a` would share an address with this one (`EADDRINUSE`): a
+    /// listening one on the same port, on the same address or with either on every address.
+    pub(super) fn overlaps(&self, a: SockAddr) -> bool {
+        matches!(self.state, Listen::On { .. }) && self.addr.overlaps(a)
+    }
+
+    /// Whether a connect to `to` reaches this listener: listening, bound to that address, or to
+    /// every address when `to` is one of the host's own.
+    fn serves(&self, to: SockAddr) -> bool {
+        matches!(self.state, Listen::On { .. })
+            && self.addr.port == to.port
+            && (self.addr.ip == to.ip || (self.addr.ip == ANY && to.is_loopback()))
+    }
+
+    /// A connection's server half, descriptor `c`, waits to be accepted (`serves` said so).
+    pub(super) fn queue(&mut self, c: usize) {
+        if let Listen::On { pending, .. } = &mut self.state {
+            pending.push_back(c);
+        }
+    }
+
+    /// The connection that has waited longest, accepted; `EINVAL` once stopped.
+    pub(super) fn accept(&mut self) -> Result<Option<usize>, i64> {
+        match &mut self.state {
+            Listen::On { pending, .. } => Ok(pending.pop_front()),
+            Listen::Stopped => Err(EINVAL),
+        }
+    }
+
+    /// Whether its queue holds `backlog` connections, so a connect is refused.
+    fn full(&self) -> bool {
+        match &self.state {
+            Listen::On { backlog, pending } => pending.len() as i64 >= *backlog,
+            Listen::Stopped => true,
+        }
+    }
+
+    /// Whether an accept completes now: a connection waits, or it was stopped (`EINVAL`).
+    fn accepts(&self) -> bool {
+        match &self.state {
+            Listen::On { pending, .. } => !pending.is_empty(),
+            Listen::Stopped => true,
+        }
+    }
+
+    /// `op_shutdown`'s `how` on it (Linux's `inet_shutdown` of a listener): a write shutdown
+    /// changes nothing, a read one stops it; `ENOTCONN` once stopped. The connections still
+    /// waiting, which close with it, as at its close.
+    pub(super) fn shut(&mut self, how: Shut) -> Result<VecDeque<usize>, i64> {
+        match (&mut self.state, how) {
+            (Listen::Stopped, _) => Err(ENOTCONN),
+            (Listen::On { .. }, Shut::Write) => Ok(VecDeque::new()),
+            (Listen::On { pending, .. }, Shut::Read | Shut::Both) => {
+                let left = std::mem::take(pending);
+                self.state = Listen::Stopped;
+                Ok(left)
+            }
+        }
+    }
+
+    /// It closes: the connections still waiting, which close with it.
+    pub(super) fn close(self) -> impl Iterator<Item = usize> {
+        match self.state {
+            Listen::On { pending, .. } => pending,
+            Listen::Stopped => VecDeque::new(),
+        }
+        .into_iter()
+    }
+}
+
+/// Which end of its connection a half is: the connect's own, bound to a port of its own without
+/// `SO_REUSEADDR` (rt_dev.c's client socket), or one a listener accepted, which shares its
+/// listener's address as the listener's `SO_REUSEADDR` lets it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Side {
+    Connected,
+    Accepted,
+}
+
+/// What its peer did to the bytes it sends this end.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Incoming {
+    /// It may still send.
+    Open,
+    /// It shut its writing down (`op_shutdown`): once the inbox is drained this end reads end of
+    /// file, while its own sends still go through.
+    Done,
+    /// It closed: once the inbox is drained this end reads end of file, and a send is `EPIPE`.
+    Gone,
+}
+
+/// A connection as one end sees it (Linux's TCP states, as the loopback network shows them).
+#[derive(Clone, Copy)]
+enum Link {
+    /// Up: whether this end shut its reading and its writing down, and what its peer did. A read
+    /// shutdown answers end of file past the inbox but keeps what arrives later; with its
+    /// writing shut too, bytes arriving reset the connection (Linux's `tcp_rcv_state_process`).
+    Up {
+        shut_read: bool,
+        shut_write: bool,
+        incoming: Incoming,
+    },
+    /// This end refused bytes with both directions shut and reset the connection: its next
+    /// receive past the inbox answers `ECONNRESET`, then it is `Reset`.
+    Refused,
+    /// Reset: a receive reads the inbox then end of file, a send is `EPIPE`, and the connection
+    /// has no peer and no shutdown left (`ENOTCONN`).
+    Reset,
+}
+
+#[derive(Clone)]
+pub(super) struct Conn {
+    pub(super) peer: usize,
+    inbox: VecDeque<u8>,
+    link: Link,
+    side: Side,
+    pub(super) label: i64,
+    /// Its own address and its peer's (`op_sockname`).
+    pub(super) local: SockAddr,
+    remote: SockAddr,
+}
+
+impl Conn {
+    /// One half of a connection, whose other half is descriptor `peer`, made with `label`, at
+    /// address `local` facing `remote`, the connect's own end or an accepted one (`side`).
+    pub(super) fn new(
+        peer: usize,
+        label: i64,
+        local: SockAddr,
+        remote: SockAddr,
+        side: Side,
+    ) -> Self {
+        Conn {
+            peer,
+            inbox: VecDeque::new(),
+            link: Link::Up {
+                shut_read: false,
+                shut_write: false,
+                incoming: Incoming::Open,
+            },
+            side,
+            label,
+            local,
+            remote,
+        }
+    }
+
+    /// Whether an explicit listen on `a` collides with this end (`EADDRINUSE`): the connect's own
+    /// end holds its port without `SO_REUSEADDR`; an accepted end shares its listener's.
+    pub(super) fn holds(&self, a: SockAddr) -> bool {
+        self.side == Side::Connected && self.local.overlaps(a)
+    }
+
+    /// The bytes its peer sent that it has not read.
+    pub(super) fn unread(&self) -> usize {
+        self.inbox.len()
+    }
+
+    /// Whether a read past its inbox answers at once rather than waiting: end of file once its
+    /// peer closed or shut its writing down, or it shut its reading down; or the reset.
+    pub(super) fn at_eof(&self) -> bool {
+        match self.link {
+            Link::Up {
+                shut_read,
+                incoming,
+                ..
+            } => shut_read || incoming != Incoming::Open,
+            Link::Refused | Link::Reset => true,
+        }
+    }
+
+    /// Whether a send goes through: neither its peer closed nor its own writing was shut down,
+    /// nor the connection reset.
+    pub(super) fn sends(&self) -> bool {
+        match self.link {
+            Link::Up {
+                shut_write,
+                incoming,
+                ..
+            } => !shut_write && incoming != Incoming::Gone,
+            Link::Refused | Link::Reset => false,
+        }
+    }
+
+    /// Whether the connection is over for this end (Linux's `TCP_CLOSE`): both directions
+    /// ended, its own writing shut and its peer's shut or closed, or it was reset.
+    fn over(&self) -> bool {
+        match self.link {
+            Link::Up {
+                shut_write,
+                incoming,
+                ..
+            } => shut_write && incoming != Incoming::Open,
+            Link::Refused | Link::Reset => true,
+        }
+    }
+
+    /// Its peer's address; `ENOTCONN` once the connection is over.
+    pub(super) fn remote(&self) -> Result<SockAddr, i64> {
+        if self.over() {
+            Err(ENOTCONN)
+        } else {
+            Ok(self.remote)
+        }
+    }
+
+    /// The first `n` unread bytes, read.
+    pub(super) fn take(&mut self, n: usize) -> Vec<u8> {
+        self.inbox.drain(..n).collect()
+    }
+
+    /// The error a receive past its drained inbox answers once: `ECONNRESET` for the end that
+    /// reset the connection.
+    pub(super) fn report(&mut self) -> Option<i64> {
+        match self.link {
+            Link::Refused if self.inbox.is_empty() => {
+                self.link = Link::Reset;
+                Some(ECONNRESET)
+            }
+            Link::Up { .. } | Link::Refused | Link::Reset => None,
+        }
+    }
+
+    /// Its peer sent `bytes`; whether it kept them. With both its directions shut, bytes reset
+    /// the connection instead, which its peer then sees (`reset`).
+    pub(super) fn push(&mut self, bytes: &[u8]) -> bool {
+        match self.link {
+            _ if bytes.is_empty() => true,
+            Link::Up {
+                shut_read: true,
+                shut_write: true,
+                ..
+            } => {
+                self.link = Link::Refused;
+                false
+            }
+            Link::Up { .. } => {
+                self.inbox.extend(bytes);
+                true
+            }
+            Link::Refused | Link::Reset => false,
+        }
+    }
+
+    /// Its peer reset the connection.
+    pub(super) fn reset(&mut self) {
+        self.link = Link::Reset;
+    }
+
+    /// An `accept` hands it out: one a `Loopback` completion made (`label`) gives it that
+    /// completion's label, any other leaves it its listener's.
+    pub(super) fn handed_out(&mut self, label: Option<i64>) {
+        if let Some(l) = label {
+            self.label = l;
+        }
+    }
+
+    /// Its peer closed: once its inbox is drained, it reads end of file.
+    pub(super) fn peer_gone(&mut self) {
+        if let Link::Up { incoming, .. } = &mut self.link {
+            *incoming = Incoming::Gone;
+        }
+    }
+
+    /// `op_shutdown`'s `how` on it; whether its writing went down, which its peer then reads as
+    /// end of file (`peer_shut`). `ENOTCONN` once the connection is over.
+    pub(super) fn shut(&mut self, how: Shut) -> Result<bool, i64> {
+        if self.over() {
+            return Err(ENOTCONN);
+        }
+        let (read, write) = match how {
+            Shut::Read => (true, false),
+            Shut::Write => (false, true),
+            Shut::Both => (true, true),
+        };
+        if let Link::Up {
+            shut_read,
+            shut_write,
+            ..
+        } = &mut self.link
+        {
+            *shut_read |= read;
+            *shut_write |= write;
+        }
+        Ok(write)
+    }
+
+    /// Its peer shut its writing down.
+    pub(super) fn peer_shut(&mut self) {
+        if let Link::Up { incoming, .. } = &mut self.link
+            && *incoming == Incoming::Open
+        {
+            *incoming = Incoming::Done;
+        }
+    }
+
+    /// It closes: its peer, and the bytes it had not read, freed.
+    pub(super) fn close(self) -> (usize, usize) {
+        (self.peer, self.inbox.len())
+    }
+}
+
+/// What `op_shutdown` shuts down of a connection (`how` 0, 1, 2; Rust's `net::Shutdown`).
+#[derive(Clone, Copy)]
+pub(super) enum Shut {
+    Read,
+    Write,
+    Both,
+}
+
+impl Shut {
+    /// `how` read as `shutdown(2)` reads it; another value is `EINVAL`.
+    pub(super) fn of(how: i128) -> Result<Shut, i64> {
+        match how {
+            0 => Ok(Shut::Read),
+            1 => Ok(Shut::Write),
+            2 => Ok(Shut::Both),
+            _ => Err(EINVAL),
+        }
+    }
+}
+
+/// A device op in flight, as `slot_submit` queued it. `cancel` is a request that a `once`
+/// op's `device-cancel` choice may grant. A `loopback` entry is the simulated network's
+/// (submitted with the root's `Loopback`): it delivers full counts, as `weir run` does. `due` is
+/// a timer's deadline, the device clock at its submit plus its delay (§4 *Device clock*).
+#[derive(Clone)]
+pub(super) struct InFlight<'p> {
+    pub(super) slot: usize,
+    pub(super) k: Id,
+    pub(super) op: DeviceOp,
+    pub(super) args: Vec<Value<'p>>,
+    pub(super) strand: usize,
+    pub(super) once: bool,
+    pub(super) cancel: bool,
+    pub(super) loopback: bool,
+    pub(super) due: Option<i64>,
+}
+
+/// How `complete_inflight` completes an entry: as the device chooses (the `device-fault` and,
+/// off the loopback network, `device-short` choices), or as the program names it on the
+/// loopback network (R-Device clause 12): `Fail(e)`, `slot_fail_at`'s errno for a faultable op;
+/// `Short(r)`, `slot_short_at`'s draw for a byte op.
+#[derive(Clone, Copy)]
+pub(super) enum Finish {
+    Device,
+    Fail(i64),
+    Short(i64),
+}
+
+/// A file a descriptor opened, of the simulated tree or the host's, and the access it was
+/// opened for.
+pub(super) enum FileRef {
+    Sim(usize),
+    Host(std::fs::File),
+}
+
+/// A host file is reached only by a run with real effects (`Host::overlay` `None`), which no
+/// exploration checkpoints (`explore_on`).
+impl Clone for FileRef {
+    fn clone(&self) -> Self {
+        match self {
+            FileRef::Sim(n) => FileRef::Sim(*n),
+            FileRef::Host(_) => unreachable!("a checkpointed run reaches no host file"),
+        }
+    }
+}
+
+/// An open file description (`op_openat`): its file, the access it was opened for, and its
+/// sync state, which the file ops (files.rs) read and set.
+#[derive(Clone)]
+pub(super) struct OpenFile {
+    pub(super) file: FileRef,
+    pub(super) read: bool,
+    pub(super) write: bool,
+    /// A write through it completed since its last successful sync: what its close brings to
+    /// the device first (decision 4508).
+    pub(super) dirty: bool,
+    /// It owes the error of a failed sync of its file, which its next sync reports: set for
+    /// every description open at the failure, and at an open while no description has reported
+    /// it yet, as Linux's errseq keeps a sample in each open file description (`f_wb_err`).
+    pub(super) failed: bool,
+}
+
+impl<'a, 'p, 't> M<'a, 'p, 't> {
+    /// The open listener a connect to `to` reaches, if any, and whether its backlog is full. At
+    /// most one serves an address (`Listener::overlaps`).
+    pub(super) fn listener_serving(&self, mut to: SockAddr) -> Option<(usize, bool)> {
+        if to.ip == ANY {
+            to.ip = LOOPBACK;
+        }
+        (self.fds.iter().enumerate()).find_map(|(i, d)| match d {
+            Desc::Listener(l) if l.serves(to) => Some((i, l.full())),
+            _ => None,
+        })
+    }
+
+    /// The lowest port from `EPHEMERAL_PORT` no listener and no connection holds: what a listen
+    /// on port 0 binds and a connect's own end takes (systems.md §27.7), deterministic.
+    pub(super) fn free_port(&self) -> Option<u16> {
+        let used: std::collections::BTreeSet<u16> = (self.fds.iter())
+            .filter_map(|d| match d {
+                Desc::Listener(l) => Some(l.addr.port),
+                Desc::Conn(cn) => Some(cn.local.port),
+                _ => None,
+            })
+            .collect();
+        (EPHEMERAL_PORT..=u16::MAX).find(|p| !used.contains(p))
+    }
+
+    /// The open descriptor an `&Fd` or owned `Fd` operand names.
+    pub(super) fn fd_of(&self, v: &Value<'p>) -> R<usize> {
+        let v = match v {
+            Value::Ref(p, _) => self.peek(p)?,
+            v => v.clone(),
+        };
+        match v {
+            Value::Fd(f) if !matches!(self.fds[f], Desc::Closed) => Ok(f),
+            v => ill(format!("{} is not an open descriptor", self.show(&v))),
+        }
+    }
+
+    /// The connection half `c` names, `None` for any other descriptor.
+    pub(super) fn conn(&self, c: usize) -> Option<&Conn> {
+        match &self.fds[c] {
+            Desc::Conn(cn) => Some(cn),
+            _ => None,
+        }
+    }
+
+    /// Whether `op` on the descriptor `fd` (its first operand, if it has one) completes now: an
+    /// `accept` needs a queued connection or a stopped listener, a `recv` needs bytes or a closed
+    /// peer. Every other op completes at once.
+    pub(super) fn enabled_on(&self, op: DeviceOp, fd: Option<usize>) -> bool {
+        match (op, fd.map(|f| &self.fds[f])) {
+            (DeviceOp::Accept, Some(Desc::Listener(l))) => l.accepts(),
+            (DeviceOp::Recv, Some(Desc::Conn(cn))) => cn.unread() > 0 || cn.at_eof(),
+            _ => true,
+        }
+    }
+
+    /// The descriptor an `&Fd` or owned `Fd` first operand names, if it has one.
+    pub(super) fn fd_arg(&self, args: &[Value<'p>]) -> Option<usize> {
+        match args.first()? {
+            v @ (Value::Ref(..) | Value::Fd(_)) => self.fd_of(v).ok(),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A listener's queue holds at most its backlog: full at it, a connect is refused
+    /// (`listener_serving`); an accept makes room, and a close hands back the connections still
+    /// waiting, which close with it (`close_fd`). A read shutdown hands them back too and stops
+    /// it: it serves no connect, an accept is `EINVAL` at once, a second shutdown `ENOTCONN`. No
+    /// corpus case fills a backlog or closes a listener with a connection waiting.
+    #[test]
+    fn a_listener_is_full_at_its_backlog() {
+        let addr = SockAddr {
+            ip: LOOPBACK,
+            port: 8080,
+        };
+        let mut l = Listener::new(addr, 2, -1);
+        assert!(!l.full() && !l.accepts());
+        l.queue(3);
+        assert!(!l.full() && l.accepts());
+        l.queue(5);
+        assert!(l.full());
+        assert_eq!(l.accept(), Ok(Some(3)));
+        assert!(!l.full() && l.accepts());
+        l.queue(7);
+        let mut m = l.clone();
+        assert_eq!(l.close().collect::<Vec<_>>(), [5, 7]);
+        assert_eq!(m.shut(Shut::Write).map(Vec::from), Ok(vec![]));
+        assert_eq!(m.shut(Shut::Read).map(Vec::from), Ok(vec![5, 7]));
+        assert!(!m.serves(addr) && !m.overlaps(addr) && m.accepts());
+        assert_eq!(m.accept(), Err(EINVAL));
+        assert_eq!(m.shut(Shut::Write).map(Vec::from), Err(ENOTCONN));
+    }
+}

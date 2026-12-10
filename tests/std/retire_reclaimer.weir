@@ -1,0 +1,69 @@
+// `std::retire::Reclaimer`: `retire_last` and `retire_all` beside a box retired into its own
+// reclaimer (a reclaimer holds one type), then each method: `retire` answering
+// `None` while a slot is free and handing the value back when none is, `len` and `capacity`,
+// `reclaim` destroying first retired first and freeing the slots for reuse, and the glue
+// destroying what is left.
+use std::retire::{Reclaimer};
+use std::buf::{Buf};
+
+struct Node: destruct {
+    key: Int,
+} drop {
+    event("node")
+}
+
+struct Tag: destruct {
+    name: Str,
+} drop {
+    event(self.name)
+}
+
+fn retire_boxed(n: Box<Node>, rc: &mut Reclaimer<Box<Node>>) with Process {
+    rc.retire_or_abort(n)
+}
+
+fn ported() -> Int with Alloc, Free, Panic, Process {
+    let a: Buf<Node> = Buf::with_capacity(1);
+    a.push(Node { key: 1 });
+    let c: Buf<Node> = Buf::with_capacity(2);
+    c.push(Node { key: 2 });
+    c.push(Node { key: 3 });
+    let b: Reclaimer<Node> = Reclaimer::new(4);
+    let bb: Reclaimer<Box<Node>> = Reclaimer::new(1);
+    let one = if b.retire_last(&mut a) { 1 } else { 0 };
+    retire_boxed(new Node { key: 4 }, &mut bb);
+    event("retired");
+    b.retire_all(&mut c);
+    let empty = if c.len() == 0 { 1 } else { 0 };
+    destroy b;
+    destroy bb;
+    destroy a;
+    destroy c;
+    one * 10 + empty
+}
+
+fn methods() -> Int with Alloc, Free, Panic, Process {
+    let rc: Reclaimer<Tag> = Reclaimer::new(2);
+    let free_at_first = rc.retire(Tag { name: "a" }).is_none();
+    rc.retire_or_abort(Tag { name: "b" });
+    if let Some(back) = rc.retire(Tag { name: "c" }) {
+        event("full");
+        destroy back
+    };
+    let held = rc.len();
+    rc.reclaim();
+    let after = rc.len();
+    rc.retire_or_abort(Tag { name: "d" });
+    event("left");
+    let cap = rc.capacity();
+    destroy rc;
+    let first = if free_at_first { 1000 } else { 0 };
+    first + held.wrap::<Int>() * 100 + after.wrap::<Int>() * 10 + cap.wrap::<Int>()
+}
+
+fn main() -> Int with Alloc, Free, Panic, Process {
+    ported() * 10000 + methods()
+}
+
+//> outcome: value 111202
+//> trace: retired, node, node, node, node, full, c, a, b, left, d

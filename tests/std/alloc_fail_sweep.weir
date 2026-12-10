@@ -1,0 +1,157 @@
+// Every allocation of std's collections refused in turn: `Quota(k)` grants `k` allocations and
+// aborts the `k+1`th, and each workload runs under `Quota(0)`, `Quota(1)`, … until one completes.
+// The root `Alloc` never fails, so only such a handler drives std's `unsafe` code down its refusal
+// paths mid-update; the monitors (raw, linear, explicit-drop) and, natively, the differential's
+// live-block count check that every owned element and block is given back. 7169: each of the 7
+// workloads was refused at least once (7000), then completed with its result (169).
+use std::buf::{Buf};
+use std::bytes::{to_ascii_lowercase};
+use std::cell::{OnceCell};
+use std::deque::{Deque};
+use std::heap::{BinaryHeap};
+use std::map::{HashMap};
+use std::set::{HashSet};
+use std::string::{String};
+
+handler Quota(mut left: Int) for Alloc in up with up: Alloc {
+    fallible fn alloc(l: Layout) {
+        if self.left == 0 {
+            abort(0usize)
+        } else {
+            self.left -%= 1;
+            up.alloc(l)
+        }
+    }
+    fn free(p: Mem) {
+        up.free(p)
+    }
+    fn resize(p: &mut Mem, l: Layout) {
+        up.resize(p, l)
+    }
+}
+
+// An owned element, so a refused growth has elements of its own to keep or give back.
+fn bytes(i: Int) -> Buf<u8> with Alloc {
+    let b = Buf::new();
+    b.push(i.wrap::<u8>());
+    b
+}
+
+fn buf_work() -> usize with Alloc {
+    let v: Buf<Buf<u8>> = Buf::new();
+    for i in 0..9 { v.push(bytes(i)) };
+    let e = bytes(40);
+    if 2 <= v.len { v.insert(2, e) } else { destroy e };
+    let w: Buf<u8> = Buf::with_capacity(2);
+    w.extend_from_str("abcdef");
+    let n = v.len() +% w.len();
+    destroy w;
+    destroy v;
+    n
+}
+
+fn deque_work() -> usize with Alloc {
+    let q: Deque<Buf<u8>> = Deque::new();
+    for i in 0..9 {
+        if i % 3 == 0 { q.push_front(bytes(i)) } else { q.push_back(bytes(i)) };
+        if i % 4 == 0 { if let Some(x) = q.pop_front() { destroy x } };
+    };
+    let n = q.len();
+    destroy q;
+    n
+}
+
+fn map_work() -> usize with Alloc {
+    let m: HashMap<Int, Buf<u8>> = HashMap::new();
+    for i in 0..10 {
+        if let Some(old) = m.insert(i % 7, bytes(i)) { destroy old };
+    };
+    if let Some(x) = m.remove(&3) { destroy x };
+    let n = m.len();
+    destroy m;
+    n
+}
+
+fn set_work() -> usize with Alloc {
+    let s: HashSet<Int> = HashSet::new();
+    for i in 0..10 {
+        s.insert(i *% 3);
+        ()
+    };
+    let n = s.len();
+    destroy s;
+    n
+}
+
+fn heap_work() -> usize with Alloc {
+    let h: BinaryHeap<Int> = BinaryHeap::new();
+    for i in 0..9 {
+        let x = i *% 5;
+        h.push(x % 11)
+    };
+    let top = match h.pop() {
+        Some(x) => x.wrap::<usize>(),
+        None => 0,
+    };
+    destroy h;
+    top
+}
+
+fn string_work() -> usize with Alloc {
+    let s: String = String::from_str("weir");
+    for _i in 0..4 { s.push_str(" and more text") };
+    let low = to_ascii_lowercase(s.as_bytes());
+    let n = s.byte_len() +% low.len();
+    destroy low;
+    destroy s;
+    n
+}
+
+fn cell_work() -> usize with Alloc {
+    let c: OnceCell<Buf<u8>> = OnceCell::new();
+    if let Err(b) = c.try_set(bytes(7)) { destroy b };
+    let n = match c.get() {
+        Some(b) => b.len(),
+        None => 0,
+    };
+    destroy c;
+    n
+}
+
+fn work(which: Int) -> usize with Alloc {
+    if which == 0 {
+        buf_work()
+    } else if which == 1 {
+        deque_work()
+    } else if which == 2 {
+        map_work()
+    } else if which == 3 {
+        set_work()
+    } else if which == 4 {
+        heap_work()
+    } else if which == 5 {
+        string_work()
+    } else {
+        cell_work()
+    }
+}
+
+// Grants 0, 1, … allocations until a run completes; its result, plus 1000 when some run was refused.
+// Every workload's result is nonzero, so 0 is a refusal.
+fn sweep(which: Int) -> usize with Alloc {
+    let k = 0;
+    loop {
+        let r = with Quota(k) { work(which) };
+        if r != 0 { return if k > 0 { r +% 1000 } else { r } };
+        k +%= 1;
+    }
+}
+
+fn main() -> Int with Alloc {
+    let total = 0usize;
+    for which in 0..7 { total = total +% sweep(which) };
+    total.wrap::<Int>()
+}
+
+//> outcome: value 7169
+//> trace:

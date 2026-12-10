@@ -1,0 +1,3418 @@
+//! Text: [`String`], an owned, growable UTF-8 string whose borrowed view is its bytes, `&[u8]`;
+//! [`Display`], the trait a value writes its text by, through the effect [`Fmt`] whose handler
+//! is the sink; and [`print`]/[`println`], [`eprint`]/[`eprintln`]. Appending asks for `Alloc`
+//! in the string's region (it may grow), printing for `Stdout` or `Stderr`; formatting asks for
+//! nothing, and nothing here panics.
+//!
+//! An `f"…"` literal makes a new `String`, so it needs `Alloc`, and lengths say their unit: the
+//! text below is 8 characters in 11 bytes:
+//!
+//! ```weir
+//! use std::string::{println};
+//!
+//! fn main() with Alloc, Stdout {
+//!     let s = f"café {42}";
+//!     s.push('€');
+//!     s.println();
+//!     println(&s.char_count());
+//!     println(&s.byte_len());
+//! }
+//!
+//! //> café 42€
+//! //> 8
+//! //> 11
+//! //> outcome: value ()
+//! //> trace:
+//! ```
+// Text (decisions 4030–4039, research/text.md): `String`, an owned growable UTF-8 string over a
+// `Buf<u8>`, whose borrowed view is its bytes, `&[u8]`; `Display`, whose `fmt` performs `Fmt`
+// and nothing else, so a sink may format a value twice (decision 10449); and printing through
+// the root's `Stdout`. Every way into a `String` keeps its bytes UTF-8: a `Str` literal is
+// UTF-8, `push` encodes a `char`, the byte paths validate, and `Fmt::put` takes a `Utf8View`.
+// Lengths say their unit (`byte_len`, `char_count`), and a range is taken only between code
+// points (`get`, `None` elsewhere). No row here has `Panic`: an index the facts cannot prove is
+// re-tested.
+use buf::{Buf};
+use bytes::{ascii_lower, ascii_upper, decimal_tail, digit_pair_byte, eq_ignore_ascii_case, find, rfind};
+use clone::{Clone};
+use cmp::{Eq, Ord, Hash, Hasher};
+use default::{Default};
+use iter::{Iterator, FromIterator};
+use option::{};
+use result::{};
+use str::{Lines, Split, lines_text, split_text, trim_text, trim_text_end, trim_text_start};
+use tuple::{};
+use unicode::{to_lowercase, to_uppercase};
+use utf8::{ceil_char_boundary, floor_char_boundary, seq_at, seq_len, subpart_at, valid_up_to};
+
+/// Why bytes are not UTF-8, as Rust's `std::str::Utf8Error`: the bytes before
+/// [`Utf8Error::valid_up_to`] are, and [`Utf8Error::error_len`] says what follows. Its
+/// `Display` text is Rust's: `invalid utf-8 sequence of 1 bytes from index 3`, or
+/// `incomplete utf-8 byte sequence from index 3` when the bytes end inside a sequence.
+pub struct Utf8Error: copy {
+    valid_up_to: usize,
+    // The invalid sequence's length, 0 when the bytes end inside a sequence (Rust's `None`).
+    error_len: usize,
+}
+
+// The error for `b`, whose bytes before `at` are UTF-8 and the sequence at `at` is not. Rust's
+// `error_len` is the maximal subpart's length, `None` when that subpart is a sequence the end of
+// `b` cut short (its lead wants more bytes than reach the end).
+fn utf8_error(b: &[u8], at: usize) -> Utf8Error {
+    let w = subpart_at(b, at);
+    let cut = at < b.len() && at +% w == b.len() && w < seq_len(b[at]);
+    Utf8Error { valid_up_to: at, error_len: if cut { 0 } else { w } }
+}
+
+impl Utf8Error {
+    /// The length of the longest UTF-8 prefix of the rejected bytes.
+    pub fn valid_up_to(&self) -> usize {
+        self.valid_up_to
+    }
+
+    /// The length of the invalid sequence at [`Utf8Error::valid_up_to`], 1 to 3 bytes (the
+    /// maximal subpart that one U+FFFD replaces), or `None` when the bytes end inside a sequence
+    /// that more bytes could complete, as when a read cut a character in two (Rust's
+    /// `error_len`).
+    pub fn error_len(&self) -> Option<usize> {
+        if self.error_len == 0 { None } else { Some(self.error_len) }
+    }
+}
+
+impl Display for Utf8Error {
+    fn fmt(&self) with Fmt {
+        if self.error_len == 0 {
+            put_str("incomplete utf-8 byte sequence from index ")
+        } else {
+            put_str("invalid utf-8 sequence of ");
+            self.error_len.fmt();
+            put_str(" bytes from index ")
+        };
+        self.valid_up_to.fmt()
+    }
+}
+
+/// Bytes known to be UTF-8: a borrowed byte view that only a validation makes
+/// ([`Utf8View::new`], [`Utf8View::prefix`]), so a run of it between two character boundaries
+/// is appended to a [`String`] without a second check ([`String::push_view`]).
+pub struct Utf8View: copy {
+    b: &[u8],
+}
+
+impl Utf8View {
+    /// `b` as a view when its bytes are UTF-8, else `Err` with where they stop being (the error
+    /// [`String::from_utf8_bytes`] gives).
+    pub fn new(b: &[u8]) -> Result<Utf8View, Utf8Error> {
+        let ok = utf8_prefix(b);
+        if ok == b.len() { Ok(Utf8View { b: b }) } else { Err(utf8_error(b, ok)) }
+    }
+
+    /// The longest prefix of `b` that is UTF-8, as a view: all of `b` exactly when the view's
+    /// length is `b.len()`. No test: [`utf8_prefix`] promises its result is at most `b.len()`.
+    pub fn prefix(b: &[u8]) -> Utf8View {
+        Utf8View { b: &b[..utf8_prefix(b)] }
+    }
+
+    /// A literal's bytes as a view, with no check: a `Str` is UTF-8 by the core invariant.
+    pub fn of_str(s: Str) -> Utf8View {
+        Utf8View { b: s.as_bytes() }
+    }
+
+    /// Its bytes, which are UTF-8.
+    pub fn bytes(&self) -> &[u8] {
+        self.b
+    }
+
+    /// Its length in bytes.
+    pub fn len(&self) -> usize {
+        self.b.len()
+    }
+
+    /// The run `lo..hi` as a view, or `None` unless `lo <= hi <= len()` and both are character
+    /// boundaries (Rust's `str::get(lo..hi)`): a run of UTF-8 between two boundaries is UTF-8,
+    /// so no check is made. O(1).
+    pub fn get(&self, lo: usize, hi: usize) -> Option<Utf8View> {
+        Some(Utf8View { b: self.run(lo, hi)? })
+    }
+
+    // The bytes `lo..hi` when `lo <= hi <= len()` and both are character boundaries: a byte
+    // that does not continue a sequence, or the end.
+    //
+    // # Safety
+    //
+    // A run of a valid text between two character boundaries is valid text. The view's bytes
+    // are UTF-8 (its field is private; `new` and `prefix` make one only of bytes `utf8_prefix`
+    // passed, `of_str` and `String::as_view` of text UTF-8 by invariant, and `get` of a run this
+    // answers), so the run this answers is too, and `push_view` and `try_push_view` append it
+    // to a `String` unchecked.
+    fn run(&self, lo: usize, hi: usize) -> Option<&[u8]> {
+        let b = self.b;
+        let n = b.len();
+        if hi < lo || n < hi { return None };
+        let hb = if hi < n { !is_cont(b[hi]) } else { true };
+        let lb = if lo < n { !is_cont(b[lo]) } else { true };
+        if hb && lb { Some(&b[lo..hi]) } else { None }
+    }
+}
+
+// Its bytes are UTF-8: only this module writes them, and each write keeps them so.
+/// An owned, growable string, always valid UTF-8: every way in (`from_str`, `push`, the
+/// validating `from_utf8`) keeps it so. Lengths name their unit ([`String::byte_len`],
+/// [`String::char_count`]); a byte range is taken only between code points ([`String::get`]).
+/// A `String in r` lives in region `r`, and its growing methods ask for `Alloc in r`. To format
+/// one into another, use [`String::push_string`], or its `Display` impl (`push_fmt`, `{s}`).
+pub struct String {
+    bytes: Buf<u8>,
+}
+
+// Whether `b` continues a multi-byte sequence (`10xxxxxx`).
+fn is_cont(b: u8) -> Bool {
+    b & 192 == 128
+}
+
+/// The length of the longest UTF-8 prefix of `b`: `b.len()` exactly when all of `b` is UTF-8
+/// ([`std::utf8::valid_up_to`], 16 to 64 bytes at a time).
+pub fn utf8_prefix(b: &[u8]) -> usize ensures result <= b.len {
+    valid_up_to(b)
+}
+
+// The low six bits of continuation byte `j`; the bound is re-tested only for the facts.
+fn cont_bits(b: &[u8], j: usize) -> u32 {
+    if j < b.len() { u32::from(b[j]) & 63 } else { 0u32 }
+}
+
+// The `char` whose sequence starts at `i` and its length, `None` at the end. Only this module
+// calls it, on a `String`'s bytes, which are UTF-8, so the value is a scalar value (`unsafe
+// string`; not shared with std::str: a shared one would need a public constructor on a promise).
+fn decode_at(b: &[u8], i: usize) -> Option<(char, usize)> {
+    if i >= b.len() { return None };
+    let b0 = u32::from(b[i]);
+    let c = b0;
+    let w = 1usize;
+    if b0 >= 240 {
+        let hi = (b0 & 7) << 18 | cont_bits(b, i +% 1) << 12;
+        c = hi | cont_bits(b, i +% 2) << 6 | cont_bits(b, i +% 3);
+        w = 4;
+    } else if b0 >= 224 {
+        c = (b0 & 15) << 12 | cont_bits(b, i +% 1) << 6 | cont_bits(b, i +% 2);
+        w = 3;
+    } else if b0 >= 128 {
+        c = (b0 & 31) << 6 | cont_bits(b, i +% 1);
+        w = 2;
+    };
+    Some((unsafe { char::from_u32_unchecked(c) }, w))
+}
+
+// Writes the UTF-8 encoding of scalar value `c` right-aligned in `e`, its last byte at 3, and
+// answers where its lead byte is (3 for ASCII, 0 for four bytes).
+fn encode_tail(c: u32, e: &mut [u8; 4]) -> usize {
+    if c < 128 {
+        e[3] = c.wrap::<u8>();
+        return 3
+    };
+    e[3] = (128 | c & 63).wrap::<u8>();
+    if c < 2048 {
+        e[2] = (192 | c >> 6).wrap::<u8>();
+        2
+    } else if c < 65536 {
+        e[2] = (128 | c >> 6 & 63).wrap::<u8>();
+        e[1] = (224 | c >> 12).wrap::<u8>();
+        1
+    } else {
+        e[2] = (128 | c >> 6 & 63).wrap::<u8>();
+        e[1] = (128 | c >> 12 & 63).wrap::<u8>();
+        e[0] = (240 | c >> 18).wrap::<u8>();
+        0
+    }
+}
+
+/// The iterator [`String::chars`] returns: a string's `char`s, first to last, borrowing it.
+pub struct Chars: forget {
+    b: &[u8],
+    i: usize,
+}
+
+impl Iterator for Chars {
+    type Item = char;
+
+    fn next(&mut self) -> Option<char> {
+        let (c, w) = decode_at(self.b, self.i)?;
+        self.i +%= w;
+        Some(c)
+    }
+}
+
+/// The iterator [`String::char_indices`] returns: each `char` with its byte offset.
+pub struct CharIndices: forget {
+    b: &[u8],
+    i: usize,
+}
+
+impl Iterator for CharIndices {
+    type Item = (usize, char);
+
+    fn next(&mut self) -> Option<(usize, char)> {
+        let i = self.i;
+        let (c, w) = decode_at(self.b, i)?;
+        self.i = i +% w;
+        Some((i, c))
+    }
+}
+
+impl<r> String in r {
+    /// An empty string; allocates nothing until the first append.
+    pub fn new() -> String in r with Alloc in r {
+        String { bytes: Buf::new() }
+    }
+
+    /// An empty string that holds `n` bytes before it grows.
+    pub fn with_capacity(n: usize) -> String in r with Alloc in r {
+        String { bytes: Buf::with_capacity(n) }
+    }
+
+    /// A copy of the literal `s`.
+    pub fn from_str(s: Str) -> String in r with Alloc in r {
+        let out: String in r = String::with_capacity(s.len());
+        out.push_str(s);
+        out
+    }
+
+    /// Takes `b` without copying when its bytes are UTF-8; else frees it (`with Free`) and
+    /// returns `Err` with where they stop being UTF-8.
+    pub fn from_utf8(b: Buf<u8> in r) -> Result<String in r, Utf8Error> with Free in r {
+        let ok = utf8_prefix(slice_bytes(&b[..]));
+        if ok == b.len() {
+            Ok(String { bytes: b })
+        } else {
+            let e = utf8_error(slice_bytes(&b[..]), ok);
+            destroy b;
+            Err(e)
+        }
+    }
+
+    /// A copy of `b` when its bytes are UTF-8, else `Err` with where they stop being.
+    ///
+    /// ```weir
+    /// use std::string::{String, println};
+    ///
+    /// fn main() with Alloc, Stdout {
+    ///     match String::from_utf8_bytes(b"ab\xffc") {
+    ///         Ok(s) => s.println(),
+    ///         Err(e) => println(&e),
+    ///     }
+    /// }
+    ///
+    /// //> invalid utf-8 sequence of 1 bytes from index 2
+    /// //> outcome: value ()
+    /// //> trace:
+    /// ```
+    pub fn from_utf8_bytes(b: &[u8]) -> Result<String in r, Utf8Error> with Alloc in r {
+        let ok = utf8_prefix(b);
+        if ok != b.len() { return Err(utf8_error(b, ok)) };
+        let out: String in r = String::with_capacity(b.len());
+        out.push_valid(b);
+        Ok(out)
+    }
+
+    /// A copy of `b` with U+FFFD in place of each maximal subpart that is not UTF-8, as
+    /// [`String::push_utf8_lossy`] appends it: always a new string, in the region asked. Rust's
+    /// `String::from_utf8_lossy` answers a `Cow`, copying only bytes that need it: that is
+    /// [`Cow::from_utf8_lossy`].
+    pub fn from_utf8_lossy(b: &[u8]) -> String in r with Alloc in r {
+        let out: String in r = String::new();
+        out.push_utf8_lossy(b);
+        out
+    }
+
+    /// The length in bytes (O(1)).
+    pub fn byte_len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    /// The number of code points (O(n): counts the bytes that start one).
+    pub fn char_count(&self) -> usize {
+        let b = self.as_bytes();
+        let c = 0usize;
+        let n = b.len();
+        for i in 0..n { if !is_cont(b[i]) { c = c +% 1 } };
+        c
+    }
+
+    /// `true` when the string has no bytes.
+    pub fn is_empty(&self) -> Bool {
+        self.bytes.len() == 0
+    }
+
+    /// Its bytes as a [`Utf8View`], with no check: a `String` is UTF-8. A sink of [`Fmt`] takes
+    /// a run of it ([`Utf8View::get`]) without a second validation.
+    pub fn as_view(&self) -> Utf8View {
+        Utf8View { b: self.as_bytes() }
+    }
+
+    /// How many bytes it holds before it grows.
+    pub fn capacity(&self) -> usize {
+        self.bytes.capacity()
+    }
+
+    /// Its bytes: the borrowed view of the text.
+    ///
+    /// The view is what [`std::bytes`]' functions take:
+    ///
+    /// ```weir
+    /// use std::bytes::{parse_int, trim};
+    /// use std::string::{String};
+    ///
+    /// fn main() -> Int with Alloc {
+    ///     let s = String::from_str(" 8080\n");
+    ///     parse_int(trim(s.as_bytes())).unwrap_or(0)
+    /// }
+    ///
+    /// //> outcome: value 8080
+    /// //> trace:
+    /// ```
+    pub fn as_bytes(&self) -> &[u8] {
+        slice_bytes(&self.bytes[..])
+    }
+
+    /// Whether byte offset `i` is between two code points (`0` and `byte_len()` included).
+    pub fn is_char_boundary(&self, i: usize) -> Bool {
+        let n = self.bytes.len();
+        if i == n { return true };
+        i < n && !is_cont(self.bytes[i])
+    }
+
+    /// The largest character boundary at most `i`, `byte_len()` for an `i` past the end (Rust's
+    /// `floor_char_boundary`, 1.91): where to cut the text to at most `i` bytes. O(1).
+    pub fn floor_char_boundary(&self, i: usize) -> usize {
+        floor_char_boundary(self.as_bytes(), i)
+    }
+
+    /// The smallest character boundary at least `i`, `byte_len()` for an `i` past the end
+    /// (Rust's `ceil_char_boundary`, 1.91). O(1).
+    pub fn ceil_char_boundary(&self, i: usize) -> usize {
+        ceil_char_boundary(self.as_bytes(), i)
+    }
+
+    /// The bytes `lo..hi`, or `None` unless `lo <= hi <= byte_len()` and both are code point
+    /// boundaries: a range is never cut inside a code point.
+    ///
+    /// `é` is bytes 1 and 2, so a range ending at 2 cuts it:
+    ///
+    /// ```weir
+    /// use std::string::{String, println};
+    ///
+    /// fn main() with Alloc, Stdout {
+    ///     let s = String::from_str("héllo");
+    ///     println(&s.get(0, 2));
+    ///     println(&s.get(0, 3));
+    /// }
+    ///
+    /// //> None
+    /// //> Some(hé)
+    /// //> outcome: value ()
+    /// //> trace:
+    /// ```
+    pub fn get(&self, lo: usize, hi: usize) -> Option<&[u8]> {
+        let b = self.as_bytes();
+        if lo <= hi && hi <= b.len() && self.is_char_boundary(lo) && self.is_char_boundary(hi) {
+            Some(&b[lo..hi])
+        } else {
+            None
+        }
+    }
+
+    /// Makes room for at least `extra` more bytes, so appends that fit do not reallocate.
+    pub fn reserve(&mut self, extra: usize) with Alloc in r {
+        self.bytes.reserve(extra)
+    }
+
+    /// Empties the string and keeps its capacity.
+    pub fn clear(&mut self) with Free in r {
+        self.bytes.clear()
+    }
+
+    /// Appends the literal `s`.
+    pub fn push_str(&mut self, s: Str) with Alloc in r {
+        self.bytes.extend_from_str(s)
+    }
+
+    /// Appends a copy of `s`'s text; `s` may live in any region.
+    pub fn push_string(&mut self, s: &String) with Alloc in r {
+        self.push_valid(s.as_bytes())
+    }
+
+    // Appends `b`, whose bytes the caller proved UTF-8.
+    fn push_valid(&mut self, b: &[u8]) with Alloc in r {
+        self.bytes.extend_from_bytes(b)
+    }
+
+    /// Appends the bytes `lo..hi` of `v` and answers `true` when `lo <= hi <= v.len()` and
+    /// both are character boundaries of `v` (a byte that does not continue a sequence, or its
+    /// end): such a run of UTF-8 is UTF-8, so it is copied without a check. Else answers
+    /// `false`, the string unchanged.
+    pub fn push_view(&mut self, v: Utf8View, lo: usize, hi: usize) -> Bool with Alloc in r {
+        let Some(run) = v.run(lo, hi) else { return false };
+        self.push_valid(run);
+        true
+    }
+
+    /// As [`String::push_view`], within the spare capacity: never allocates, and answers
+    /// `false`, the string unchanged, when the run does not fit either (what a handler clause,
+    /// which has no `Alloc`, fills a string its caller sized with).
+    pub fn try_push_view(&mut self, v: Utf8View, lo: usize, hi: usize) -> Bool {
+        let Some(run) = v.run(lo, hi) else { return false };
+        self.bytes.try_extend_from_bytes(run)
+    }
+
+    /// Appends `b` where it is UTF-8 and U+FFFD for each maximal invalid subpart (Unicode's
+    /// "substitution of maximal subparts"), so any bytes can be shown as text. Each sequence
+    /// is appended whole, so an allocation that aborts leaves the text of a prefix of `b`.
+    pub fn push_utf8_lossy(&mut self, b: &[u8]) with Alloc in r {
+        let n = b.len();
+        self.bytes.reserve(n);
+        let i = 0usize;
+        while i < n {
+            let w = seq_at(b, i);
+            if w == 0 {
+                self.push('\u{FFFD}');
+                i +%= subpart_at(b, i);
+            } else {
+                let e = i +% w;
+                for k in i..e {
+                    if k < n { self.bytes.push(b[k]) on_abort { self.unpush(k -% i) } }
+                };
+                i = e;
+            }
+        }
+    }
+
+    /// Appends `c` as UTF-8 (one to four bytes), whole or, when the allocation aborts, not at
+    /// all.
+    pub fn push(&mut self, c: char) with Alloc in r {
+        let c = u32::from(c);
+        if c < 128 {
+            self.bytes.push(c.wrap::<u8>());
+        } else if c < 2048 {
+            self.bytes.push((192 | c >> 6).wrap::<u8>());
+            self.bytes.push((128 | c & 63).wrap::<u8>()) on_abort { self.unpush(1) };
+        } else if c < 65536 {
+            self.bytes.push((224 | c >> 12).wrap::<u8>());
+            self.bytes.push((128 | c >> 6 & 63).wrap::<u8>()) on_abort { self.unpush(1) };
+            self.bytes.push((128 | c & 63).wrap::<u8>()) on_abort { self.unpush(2) };
+        } else {
+            self.bytes.push((240 | c >> 18).wrap::<u8>());
+            self.bytes.push((128 | c >> 12 & 63).wrap::<u8>()) on_abort { self.unpush(1) };
+            self.bytes.push((128 | c >> 6 & 63).wrap::<u8>()) on_abort { self.unpush(2) };
+            self.bytes.push((128 | c & 63).wrap::<u8>()) on_abort { self.unpush(3) };
+        }
+    }
+
+    // Drops the last `k` bytes, at most three: the part of a character an aborted `push` wrote.
+    fn unpush(&mut self, k: usize) {
+        for _ in 0..3 {
+            if k > 0 {
+                let _ = self.bytes.pop();
+                k -%= 1
+            }
+        }
+    }
+
+    /// Appends `c` as UTF-8 when the spare capacity holds it, answering whether it did; never
+    /// allocates ([`String::push`] within the capacity).
+    pub fn try_push(&mut self, c: char) -> Bool {
+        let c = u32::from(c);
+        if c < 128 { return self.bytes.try_push(c.wrap::<u8>()).is_ok() };
+        let e = [0u8; 4];
+        let s = encode_tail(c, &mut e);
+        if s < 4 { self.bytes.try_extend_from_bytes(&e[s..]) } else { false }
+    }
+
+    /// Puts `s` at byte offset `i` and answers `true` when `i` is a character boundary
+    /// ([`String::is_char_boundary`], `byte_len()` included), moving the text from `i` on up;
+    /// else answers `false`, the string unchanged (Rust's `insert_str`, which panics there).
+    pub fn insert_str(&mut self, i: usize, s: Str) -> Bool with Alloc in r {
+        if i <= self.bytes.len() && self.is_char_boundary(i) {
+            self.bytes.insert_bytes(i, s.as_bytes());
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Puts `c` at byte offset `i` as UTF-8, as [`String::insert_str`] puts a `Str`: `false`,
+    /// the string unchanged, when `i` is not a character boundary.
+    pub fn insert(&mut self, i: usize, c: char) -> Bool with Alloc in r {
+        let e = [0u8; 4];
+        let s = encode_tail(u32::from(c), &mut e);
+        if i <= self.bytes.len() && self.is_char_boundary(i) && s < 4 {
+            self.bytes.insert_bytes(i, &e[s..]);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Removes and returns its last `char`, `None` when it is empty.
+    pub fn pop(&mut self) -> Option<char> with Free in r {
+        let n = self.bytes.len();
+        if n == 0 { return None };
+        let j = n -% 1;
+        while j > 0 && j < self.bytes.len() && is_cont(self.bytes[j]) { j = j -% 1 };
+        let last = decode_at(self.as_bytes(), j);
+        self.bytes.truncate(j);
+        let (c, _) = last?;
+        Some(c)
+    }
+
+    /// Its `char`s, first to last.
+    pub fn chars(&self) -> Chars {
+        Chars { b: self.as_bytes(), i: 0 }
+    }
+
+    /// Its `char`s with the byte offset each starts at.
+    ///
+    /// ```weir
+    /// use std::string::{String, println};
+    ///
+    /// fn main() with Alloc, Stdout {
+    ///     let s = String::from_str("aé€");
+    ///     for (i, c) in s.char_indices() { println(&f"{i} {c}") };
+    /// }
+    ///
+    /// //> 0 a
+    /// //> 1 é
+    /// //> 3 €
+    /// //> outcome: value ()
+    /// //> trace:
+    /// ```
+    pub fn char_indices(&self) -> CharIndices {
+        CharIndices { b: self.as_bytes(), i: 0 }
+    }
+
+    /// Whether its bytes are the literal's.
+    pub fn eq_str(&self, s: Str) -> Bool {
+        let b = self.as_bytes();
+        let n = s.len();
+        if n != b.len() { return false };
+        for i in 0..n { if b[i] != s.byte(i) { return false } };
+        true
+    }
+
+    /// A copy in the same region.
+    pub fn clone(&self) -> String in r with Alloc in r {
+        let out: String in r = String::with_capacity(self.bytes.len());
+        out.push_valid(self.as_bytes());
+        out
+    }
+
+    /// A copy with its ASCII letters lowercased, every other code point as it is; allocates
+    /// (`Alloc`), where [`String::make_ascii_lowercase`] works in place.
+    pub fn to_ascii_lowercase(&self) -> String in r with Alloc in r {
+        let out: String in r = self.clone();
+        out.make_ascii_lowercase();
+        out
+    }
+
+    /// A copy with its ASCII letters uppercased; allocates (`Alloc`).
+    pub fn to_ascii_uppercase(&self) -> String in r with Alloc in r {
+        let out: String in r = self.clone();
+        out.make_ascii_uppercase();
+        out
+    }
+
+    /// Lowercases its ASCII letters in place. A UTF-8 sequence's bytes are all above 127, so
+    /// they stay as they are and the text stays UTF-8.
+    pub fn make_ascii_lowercase(&mut self) {
+        for i in 0..self.bytes.len() { self.bytes[i] = ascii_lower(self.bytes[i]) }
+    }
+
+    /// Uppercases its ASCII letters in place; the text stays UTF-8.
+    pub fn make_ascii_uppercase(&mut self) {
+        for i in 0..self.bytes.len() { self.bytes[i] = ascii_upper(self.bytes[i]) }
+    }
+
+    /// Whether its bytes equal `b` once the ASCII letters of both are lowercased.
+    pub fn eq_ignore_ascii_case(&self, b: &[u8]) -> Bool {
+        eq_ignore_ascii_case(self.as_bytes(), b)
+    }
+
+    /// Appends `x` as its [`Display`] impl formats it, into the spare capacity; when that is
+    /// short, `x` is formatted again after one `reserve` of the length the first pass measured.
+    ///
+    /// ```weir
+    /// use std::string::{String};
+    ///
+    /// fn main() with Alloc, Stdout {
+    ///     let s = String::from_str("x = ");
+    ///     s.push_fmt(&-12);
+    ///     s.push_str(", ok = ");
+    ///     s.push_fmt(&true);
+    ///     s.println();
+    /// }
+    ///
+    /// //> x = -12, ok = true
+    /// //> outcome: value ()
+    /// //> trace:
+    /// ```
+    pub fn push_fmt<T: Display>(&mut self, x: &T) with Alloc in r {
+        let lost = 0usize;
+        loop {
+            let start = self.bytes.len();
+            with Spare(&mut self.bytes, &mut lost) { x.fmt() };
+            if lost == 0 { return };
+            let n = self.bytes.len() -% start +% lost;
+            self.bytes.truncate(start);
+            self.bytes.reserve(n);
+            lost = 0
+        }
+    }
+
+    /// Appends `x` right-aligned: after as many `fill` `char`s as bring it to `width` code
+    /// points (none when it is already as wide), as [`padded`] writes it, with no allocation
+    /// but the string's own. A literal width is a hole's, `f"{x:>5}"`; this takes one known only
+    /// at run time.
+    pub fn push_padded<T: Display>(&mut self, x: &T, width: usize, fill: char) with Alloc in r {
+        self.push_fmt(&padded(x, fill, 3, width, 0))
+    }
+
+    /// Appends `c` as Rust's `{:?}` writes a `char`: quoted, with `\0`, `\t`, `\n`, `\r`, `\'`
+    /// and `\\` for those, and `\u{…}` (lowercase hex) for every other control character
+    /// (U+0000 to U+001F, U+007F to U+009F); any other character as itself.
+    pub fn push_debug_char(&mut self, c: char) with Alloc in r {
+        self.push('\'');
+        match c {
+            '\0' => self.push_str("\\0"),
+            '\t' => self.push_str("\\t"),
+            '\n' => self.push_str("\\n"),
+            '\r' => self.push_str("\\r"),
+            '\'' => self.push_str("\\'"),
+            '\\' => self.push_str("\\\\"),
+            _ => {
+                let v = u32::from(c);
+                if v < 0x20 || 0x7f <= v && v < 0xa0 {
+                    self.push_str("\\u{");
+                    self.push_fmt(&int_fmt(&v, ' ', 256, 0));
+                    self.push('}')
+                } else {
+                    self.push(c)
+                }
+            },
+        };
+        self.push('\'')
+    }
+
+    /// Appends `x` in fixed notation with `digits` fraction digits: its exact value rounded
+    /// half to even, as Rust's `{:.N}` prints it; a `-` on any negative value (`-0.0`, and one
+    /// that rounds to zero, included); `NaN`, `inf` and `-inf` as `Display` writes them. An
+    /// `f32` widens exactly: `push_fixed(f64::from(y), n)`. A literal digit count is a hole's
+    /// precision, `f"{x:.3}"`; this takes one known only at run time.
+    pub fn push_fixed(&mut self, x: f64, digits: usize) with Alloc in r {
+        self.push_fmt(&float_fmt(&x, ' ', 32, 0, digits))
+    }
+
+    /// A copy with each character lowercased by Unicode's full case mapping, without locale
+    /// (Rust's `str::to_lowercase`, but for its final-sigma rule: `Σ` lowers to `σ` everywhere);
+    /// one allocation of its length first, more where a mapping grows the text.
+    pub fn to_lowercase(&self) -> String in r with Alloc in r {
+        let out: String in r = String::with_capacity(self.bytes.len());
+        for c in self.chars() { for d in to_lowercase(c) { out.push(d) } };
+        out
+    }
+
+    /// A copy with each character uppercased by Unicode's full case mapping, without locale
+    /// (Rust's `str::to_uppercase`): `ß` becomes `SS`.
+    pub fn to_uppercase(&self) -> String in r with Alloc in r {
+        let out: String in r = String::with_capacity(self.bytes.len());
+        for c in self.chars() { for d in to_uppercase(c) { out.push(d) } };
+        out
+    }
+
+    /// The byte offset where `p` first occurs, or `None`; `Some(0)` for an empty `p` (Rust's
+    /// `str::find`). A match of UTF-8 `p` starts and ends on character boundaries. O(n·m) at
+    /// worst.
+    ///
+    /// The offset counts bytes, not characters:
+    ///
+    /// ```weir
+    /// use std::string::{String, println};
+    ///
+    /// fn main() with Alloc, Stdout {
+    ///     let s = String::from_str("héllo");
+    ///     println(&s.find(b"l"));
+    ///     println(&s.find(b"x"));
+    /// }
+    ///
+    /// //> Some(3)
+    /// //> None
+    /// //> outcome: value ()
+    /// //> trace:
+    /// ```
+    pub fn find(&self, p: &[u8]) -> Option<usize> {
+        find(self.as_bytes(), p)
+    }
+
+    /// The byte offset where `p` last occurs, or `None`; `Some(byte_len())` for an empty `p`.
+    pub fn rfind(&self, p: &[u8]) -> Option<usize> {
+        rfind(self.as_bytes(), p)
+    }
+
+    /// Whether `p` occurs in its text (an empty `p` always does).
+    pub fn contains(&self, p: &[u8]) -> Bool {
+        find(self.as_bytes(), p).is_some()
+    }
+
+    /// Whether its text begins with `p`.
+    pub fn starts_with(&self, p: &[u8]) -> Bool {
+        let b = self.as_bytes();
+        let m = p.len();
+        m <= b.len() && &b[..m] == p
+    }
+
+    /// Whether its text ends with `p`.
+    pub fn ends_with(&self, p: &[u8]) -> Bool {
+        let b = self.as_bytes();
+        let n = b.len();
+        let m = p.len();
+        m <= n && &b[n - m..] == p
+    }
+
+    /// Its text after `p` when it begins with `p`, else `None` (Rust's `strip_prefix`).
+    pub fn strip_prefix(&self, p: &[u8]) -> Option<&[u8]> {
+        let b = self.as_bytes();
+        let m = p.len();
+        if m <= b.len() && &b[..m] == p { Some(&b[m..]) } else { None }
+    }
+
+    /// Its text before `p` when it ends with `p`, else `None` (Rust's `strip_suffix`).
+    pub fn strip_suffix(&self, p: &[u8]) -> Option<&[u8]> {
+        let b = self.as_bytes();
+        let n = b.len();
+        let m = p.len();
+        if m <= n && &b[n - m..] == p { Some(&b[..n - m]) } else { None }
+    }
+
+    /// The pieces of its text between occurrences of `sep` (`std::str::split_text`): views
+    /// borrowing the string, which may be kept side by side while it is unchanged.
+    pub fn split(&self, sep: &[u8]) -> Split {
+        split_text(self.as_bytes(), usize::MAX, sep)
+    }
+
+    /// At most `n` pieces between occurrences of `sep`, the last all of what remains.
+    pub fn splitn(&self, n: usize, sep: &[u8]) -> Split {
+        split_text(self.as_bytes(), n, sep)
+    }
+
+    /// Its text before the first `sep` and after it, or `None` (Rust's `split_once`).
+    ///
+    /// ```weir
+    /// use std::string::{String, println};
+    ///
+    /// fn main() with Alloc, Stdout {
+    ///     let line = String::from_str("port = 8080");
+    ///     if let Some((k, v)) = line.split_once(b" = ") {
+    ///         println(&k);
+    ///         println(&v);
+    ///     }
+    /// }
+    ///
+    /// //> port
+    /// //> 8080
+    /// //> outcome: value ()
+    /// //> trace:
+    /// ```
+    pub fn split_once(&self, sep: &[u8]) -> Option<(&[u8], &[u8])> {
+        let b = self.as_bytes();
+        let i = find(b, sep)?;
+        let j = i +% sep.len();
+        if i <= j && j <= b.len() { Some((&b[..i], &b[j..])) } else { None }
+    }
+
+    /// Its text before the last `sep` and after it, or `None` (Rust's `rsplit_once`).
+    pub fn rsplit_once(&self, sep: &[u8]) -> Option<(&[u8], &[u8])> {
+        let b = self.as_bytes();
+        let i = rfind(b, sep)?;
+        let j = i +% sep.len();
+        if i <= j && j <= b.len() { Some((&b[..i], &b[j..])) } else { None }
+    }
+
+    /// Its lines (`std::str::lines_text`), views borrowing the string.
+    pub fn lines(&self) -> Lines {
+        lines_text(self.as_bytes())
+    }
+
+    /// Its text without leading and trailing Unicode white space; a view.
+    ///
+    /// The view borrows the string, so a change to the string while the view is used is refused
+    /// (`R-Loan`):
+    ///
+    /// ```weir error R-Loan
+    /// use std::string::{String};
+    ///
+    /// fn main() -> usize with Alloc {
+    ///     let s = String::from_str("  key ");
+    ///     let t = s.trim();
+    ///     s.push_str("!");
+    ///     t.len()
+    /// }
+    /// ```
+    pub fn trim(&self) -> &[u8] {
+        trim_text(self.as_bytes())
+    }
+
+    /// Its text without leading Unicode white space; a view.
+    pub fn trim_start(&self) -> &[u8] {
+        trim_text_start(self.as_bytes())
+    }
+
+    /// Its text without trailing Unicode white space; a view.
+    pub fn trim_end(&self) -> &[u8] {
+        trim_text_end(self.as_bytes())
+    }
+
+    /// Its text `n` times over, in a new string of its region sized once, or `None` when that
+    /// length would not fit a `usize` (Rust's `repeat`, which panics there).
+    pub fn repeat(&self, n: usize) -> Option<String in r> with Alloc in r {
+        let len = self.bytes.len().checked_mul(n)?;
+        let out: String in r = String::with_capacity(len);
+        for _i in 0..n { out.push_valid(self.as_bytes()) };
+        Some(out)
+    }
+
+    /// A copy in its region with each non-overlapping occurrence of `from`, found from the
+    /// front, replaced by `to` (Rust's `replace`); `None` when `from` or `to` is not UTF-8, or
+    /// `from` is empty and `to` is not (Rust's empty pattern matches between characters: use
+    /// `Str::replace`). The pieces between matches are copied with no second check.
+    ///
+    /// ```weir
+    /// use std::string::{String};
+    ///
+    /// fn main() with Alloc, Stdout {
+    ///     let s = String::from_str("a-b-c");
+    ///     if let Some(t) = s.replace(b"-", b"+") { t.println() }
+    /// }
+    ///
+    /// //> a+b+c
+    /// //> outcome: value ()
+    /// //> trace:
+    /// ```
+    pub fn replace(&self, from: &[u8], to: &[u8]) -> Option<String in r> with Alloc in r {
+        let tv = Utf8View::new(to).ok()?;
+        if utf8_prefix(from) != from.len() { return None };
+        let out: String in r = String::with_capacity(self.bytes.len());
+        let b = self.as_bytes();
+        let n = b.len();
+        let m = from.len();
+        if m == 0 {
+            if 0 < to.len() { return None };
+            out.push_valid(b);
+            return Some(out)
+        };
+        let v = Utf8View { b };
+        let at = 0usize;
+        while at <= n {
+            let Some(i) = find(&b[at..], from) else { break };
+            out.push_view(v, at, at +% i);
+            out.push_view(tv, 0, tv.len());
+            at = at +% i +% m
+        };
+        out.push_view(v, at, n);
+        Some(out)
+    }
+
+    /// Shortens it to its first `n` bytes and answers `true` when `n` is a character boundary
+    /// at most `byte_len()` (Rust's `truncate`, a no-op past the end, which this answers `true`
+    /// for too); else answers `false`, the string unchanged, where Rust panics. Keeps the
+    /// capacity.
+    ///
+    /// Byte 2 is inside `é`, so cutting there fails and cutting at 3 keeps `hé`:
+    ///
+    /// ```weir
+    /// use std::string::{String, println};
+    ///
+    /// fn main() with Alloc, Stdout {
+    ///     let s = String::from_str("héllo");
+    ///     println(&s.truncate(2));
+    ///     println(&s.truncate(3));
+    ///     s.println();
+    /// }
+    ///
+    /// //> false
+    /// //> true
+    /// //> hé
+    /// //> outcome: value ()
+    /// //> trace:
+    /// ```
+    pub fn truncate(&mut self, n: usize) -> Bool with Free in r {
+        if self.bytes.len() <= n { return true };
+        if !self.is_char_boundary(n) { return false };
+        self.bytes.truncate(n);
+        true
+    }
+
+    /// Removes and answers the `char` starting at byte offset `i`, moving the text after it
+    /// down, or `None`, the string unchanged, when no character starts there (Rust's `remove`,
+    /// which panics). O(n).
+    pub fn remove(&mut self, i: usize) -> Option<char> {
+        let b = self.as_bytes();
+        if i >= b.len() || is_cont(b[i]) { return None };
+        let (c, w) = decode_at(b, i)?;
+        self.cut(i, i +% w);
+        Some(c)
+    }
+
+    /// Keeps the characters `keep` accepts, in order, and removes the others, in place in one
+    /// pass (Rust's `retain`). O(n). When `keep` aborts, the string holds the characters it
+    /// accepted before that call; the rest are gone.
+    pub fn retain<P: Fn(char) -> Bool>(&mut self, keep: P) with Free in r, P::E {
+        let n = self.bytes.len();
+        let rd = 0usize;
+        let wr = 0usize;
+        while rd < n {
+            let Some((c, w)) = decode_at(self.as_bytes(), rd) else { break };
+            let yes = keep(c) on_abort { self.bytes.truncate(wr) };
+            if yes {
+                for k in 0..w {
+                    let x = rd +% k;
+                    let y = wr +% k;
+                    if x < self.bytes.len() && y < self.bytes.len() {
+                        self.bytes[y] = self.bytes[x]
+                    }
+                };
+                wr +%= w
+            };
+            rd +%= w
+        };
+        self.bytes.truncate(wr)
+    }
+
+    /// Removes the bytes `lo..hi` and answers them as a new string of its region, or `None`,
+    /// the string unchanged, unless `lo <= hi <= byte_len()` and both are character boundaries
+    /// (Rust's `drain(lo..hi)`, collected: an iterator that removes when dropped needs a
+    /// destructor writing through a borrow, which Weir has not). O(n).
+    pub fn drain(&mut self, lo: usize, hi: usize) -> Option<String in r> with Alloc in r {
+        let part = self.get(lo, hi)?;
+        let out: String in r = String::with_capacity(part.len());
+        out.push_valid(part);
+        self.cut(lo, hi);
+        Some(out)
+    }
+
+    // Removes the bytes `lo..hi`, which are whole characters, moving the rest down.
+    fn cut(&mut self, lo: usize, hi: usize) {
+        let n = self.bytes.len();
+        if hi < lo || n < hi { return };
+        let d = hi -% lo;
+        for k in hi..n {
+            let to = k -% d;
+            if to < n { self.bytes[to] = self.bytes[k] }
+        };
+        for _k in 0..d {
+            let _ = self.bytes.pop();
+        }
+    }
+
+    /// Writes it to standard output.
+    pub fn print(&self) with Stdout {
+        Stdout.write_bytes(self.as_bytes())
+    }
+
+    /// Writes it and a newline to standard output.
+    pub fn println(&self) with Stdout {
+        Stdout.write_bytes(self.as_bytes());
+        Stdout.write("\n")
+    }
+}
+
+/// Text that is either borrowed bytes, uncopied, or a [`String`] of its own: Rust's
+/// `Cow<'_, str>`, so code that rewrites its input only sometimes (a lossy decode, an escape)
+/// copies only then. Build one by its variants or by [`Cow::from_utf8_lossy`], Rust's
+/// `String::from_utf8_lossy`, and read it by a `match`, [`Cow::as_bytes`] or `Display`. A
+/// `Cow in r` holds its string in `r`; a `Borrowed` one holds nothing there and takes the
+/// region it is expected in, so building one allocates nothing and asks for no capability.
+/// Borrowed bytes that are not UTF-8 are kept as they are; `Display` and [`Cow::into_owned`]
+/// read them lossily.
+pub enum Cow {
+    /// The bytes themselves, uncopied (Rust's `Cow::Borrowed`).
+    Borrowed(&[u8]),
+    /// A string of its own (Rust's `Cow::Owned`).
+    Owned(String),
+}
+
+impl<r> Cow in r {
+    /// `b` as text: borrowed when it is UTF-8, else a copy in `r` with U+FFFD in place of each
+    /// maximal invalid subpart (Rust's `String::from_utf8_lossy`). One validation, and one
+    /// allocation only when a byte needs replacing.
+    pub fn from_utf8_lossy(b: &[u8]) -> Cow in r with Alloc in r {
+        if utf8_prefix(b) == b.len() { return Cow::Borrowed(b) };
+        Cow::Owned(String::from_utf8_lossy(b))
+    }
+
+    /// The text's bytes, borrowed or owned.
+    pub fn as_bytes(&self) -> &[u8] {
+        match self {
+            Cow::Borrowed(b) => *b,
+            Cow::Owned(s) => s.as_bytes(),
+        }
+    }
+
+    /// Whether it is the borrowed bytes, uncopied (Rust's `Cow::is_borrowed`).
+    pub fn is_borrowed(&self) -> Bool {
+        match self {
+            Cow::Borrowed(_) => true,
+            Cow::Owned(_) => false,
+        }
+    }
+
+    /// Whether it owns its text (Rust's `Cow::is_owned`).
+    pub fn is_owned(&self) -> Bool {
+        !self.is_borrowed()
+    }
+
+    /// Its text as a `String` in `r`: the owned one as it is, the borrowed bytes copied (lossily
+    /// when they are not UTF-8), as Rust's `into_owned`.
+    pub fn into_owned(self) -> String in r with Alloc in r {
+        match self {
+            Cow::Borrowed(b) => String::from_utf8_lossy(b),
+            Cow::Owned(s) => s,
+        }
+    }
+}
+
+impl Display for Cow {
+    fn fmt(&self) with Fmt {
+        put_utf8_lossy(self.as_bytes())
+    }
+}
+
+/// Where formatted text goes: [`Display::fmt`] performs [`Fmt::put`] for each run of its text,
+/// and the handler installed around it is the sink. `put` is `tail`: a sink takes each run at
+/// once, so no formatting waits on a device or fails partway. A sink with bounded room (a
+/// string's spare capacity, a file's buffer) counts what did not fit, makes room and formats
+/// again, which [`Display`]'s row makes unobservable; [`render`] is that for a byte window.
+pub effect Fmt {
+    /// Writes `s`, which is UTF-8, after the text written so far.
+    tail fn put(s: Utf8View);
+}
+
+/// How a value is written as text: integers in decimal, `Bool` as `true` or `false`, `Str` as
+/// its characters, floats as the shortest decimal that reads back. Implement it to make your
+/// type printable with [`print`], [`String::push_fmt`], an `f"…"` hole and any other sink of
+/// [`Fmt`]. `fmt`'s row is `Fmt` alone: it reads `self` and writes text, and allocates, fails
+/// and waits on nothing, so a sink may run it twice and get the same text (but for a value
+/// another thread changes as it is formatted, as through an `Atomic`). An impl prints a field
+/// or an element by calling its `fmt()` (`for x in &self.items { x.fmt() }` under
+/// `T: Display`); `Buf<T>` has no `Display` but for `Buf<u8>`, and neither has a `&T`, so
+/// `println(&x)` of an `x: &T` is refused where `println(x)` or `&f"{x}"` prints it.
+///
+/// ```weir
+/// use std::string::{Display, Fmt, println};
+///
+/// struct Point: copy {
+///     x: Int,
+///     y: Int,
+/// }
+///
+/// impl Display for Point {
+///     fn fmt(&self) with Fmt {
+///         (&f"({self.x}, {self.y})").fmt()
+///     }
+/// }
+///
+/// fn main() with Stdout {
+///     let p = Point { x: 3, y: -4 };
+///     println(&p);
+///     println(&f"p = {p}");
+/// }
+///
+/// //> (3, -4)
+/// //> p = (3, -4)
+/// //> outcome: value ()
+/// //> trace:
+/// ```
+pub trait Display {
+    /// Writes `self`'s text by [`Fmt::put`] ([`put_str`], [`put_char`], a field's `fmt()`).
+    fn fmt(&self) with Fmt;
+}
+
+/// Writes the literal `s`.
+pub fn put_str(s: Str) with Fmt {
+    Fmt.put(Utf8View { b: s.as_bytes() })
+}
+
+/// Writes `c` as UTF-8.
+pub fn put_char(c: char) with Fmt {
+    let e = [0u8; 4];
+    let s = encode_tail(u32::from(c), &mut e);
+    if s < 4 { Fmt.put(Utf8View { b: &e[s..] }) }
+}
+
+/// Writes `b` where it is UTF-8 and U+FFFD for each maximal subpart that is not, as
+/// [`String::push_utf8_lossy`] appends it: a valid run is one `put`.
+pub fn put_utf8_lossy(b: &[u8]) with Fmt {
+    let i = 0usize;
+    while i < b.len() {
+        let rest = &b[i..];
+        let ok = utf8_prefix(rest);
+        if 0 < ok { Fmt.put(Utf8View { b: &rest[..ok] }) };
+        i +%= ok;
+        if i < b.len() {
+            put_str("\u{FFFD}");
+            i +%= subpart_at(b, i)
+        }
+    }
+}
+
+// Decision 10449: what `&f"…"` elaborates to (surface.md §5), nested to the left.
+/// Two texts one after the other, each borrowed: `&f"a{x}b"` is
+/// `&formatted_then(&formatted(&"a", &x), &"b")`. Its holes are evaluated where the literal is,
+/// once, and written when a sink formats it, so no `String` is made.
+pub struct Formatted<A, B> {
+    a: &A,
+    b: &B,
+}
+
+/// [`Formatted`]: `a`'s text, then `b`'s; what `&f"…"` makes of its first two parts.
+pub fn formatted<A: Display, B: Display>(a: &A, b: &B) -> Formatted<A, B> {
+    Formatted { a, b }
+}
+
+/// [`Formatted`] of the text so far, `a`, then a next part, `b`: only `B` is bounded, so a hole
+/// without a `Display` impl is reported at its own call and not again at each call holding it.
+pub fn formatted_then<A, B: Display>(a: &A, b: &B) -> Formatted<A, B> {
+    Formatted { a, b }
+}
+
+impl<A: Display, B: Display> Display for Formatted<A, B> {
+    fn fmt(&self) with Fmt {
+        self.a.fmt();
+        self.b.fmt()
+    }
+}
+
+// Decision 10600: what a hole's format specification elaborates to (surface.md §5), a view of
+// the borrowed value that writes through `Fmt`, as the value's own `Display` does. A view's
+// `flags` hold the spec: the alignment in bits 0–1 (none, `<`, `^`, `>`), `+` in bit 2, `#` in
+// 3, `0` in 4, whether a precision is given in 5, and from bit 8 the type (none, `x`, `X`,
+// `b`, `o`, `e`, `E`). A width counts `char`s, as Rust's does; a text is measured by formatting
+// it into [`Count`] first, so nothing is buffered.
+
+/// An integer a format specification writes with a sign, `#`, `0` and a radix (`{n:+}`,
+/// `{n:04}`, `{n:#x}`, `{b:08b}`): Rust's `Display` flags with its `LowerHex`, `UpperHex`,
+/// `Binary` and `Octal` in one trait. Every integer type has it; a type of your own takes those
+/// specs by implementing it, and a generic `T` by the bound `T: FmtInt`.
+pub trait FmtInt {
+    /// Its bits as an unsigned number of `bits` bits (the bits above them are ignored), and
+    /// whether they are a signed value in two's complement: `(255, 8, true)` for `-1i8`. Decimal
+    /// writes the value; `x`, `X`, `b` and `o` write the bits, as Rust does (`{:x}` of `-1i8` is
+    /// `ff`). Its row is `Fmt`, which it need not perform: a bound `T: FmtInt` then serves
+    /// [`IntFmt`]'s `Display` in a generic caller, which a bound of a trait with an empty row
+    /// does not (decision 10603).
+    fn int_bits(&self) -> (u64, u64, Bool) with Fmt;
+}
+
+/// A float a format specification writes with a sign, `0`, a precision and an exponent
+/// (`{x:+}`, `{x:08.3}`, `{x:e}`, `{x:.2E}`): Rust's float `Display` flags with its `LowerExp`
+/// and `UpperExp`. `f32` and `f64` have it.
+pub trait FmtFloat {
+    /// Its IEEE 754 bits, and whether they are an `f32`'s 32 (else an `f64`'s 64). Its row is
+    /// `Fmt` for the reason [`FmtInt::int_bits`]'s is.
+    fn float_bits(&self) -> (u64, Bool) with Fmt;
+}
+
+/// An integer written as a format specification asks: what a hole `{n:spec}` of an integer
+/// type, or of a spec with a radix, `#`, `+` or `0`, makes. What [`int_fmt`] makes.
+pub struct IntFmt<T> {
+    x: &T,
+    fill: char,
+    flags: u32,
+    width: usize,
+}
+
+/// [`IntFmt`] of `x` with a spec's `fill`, `flags` (as decision 10600 lays them out; a
+/// precision is ignored, as Rust ignores it on an integer) and `width`. Writes the sign (`-`, or
+/// `+` under `+`), the prefix `0x`, `0b` or `0o` under `#`, then the digits; with `0`, zeros
+/// between those to the width, else `fill` on the side the alignment leaves, the left when none
+/// is given. No allocation.
+pub fn int_fmt<T: FmtInt>(x: &T, fill: char, flags: u32, width: usize) -> IntFmt<T> {
+    IntFmt { x, fill, flags, width }
+}
+
+impl<T: FmtInt> Display for IntFmt<T> {
+    fn fmt(&self) with Fmt {
+        let (raw, bits, signed) = self.x.int_bits();
+        let all = if bits < 64 { (1u64 << bits) -% 1 } else { 18446744073709551615u64 };
+        let v = raw & all;
+        let kind = self.flags >> 8 & 15;
+        let top = bits -% 1;
+        let neg = kind == 0 && signed && top < 64 && v >> top & 1 == 1;
+        let mag = if neg { (0u64 -% v) & all } else { v };
+        let sign = if neg { "-" } else if self.flags & 4 != 0 { "+" } else { "" };
+        if kind == 0 {
+            let d = [0u8; 21];
+            let k = decimal_tail(&mut d, false, mag);
+            let body: &[u8] = &d[k..];
+            put_number(sign, "", &body, body.len(), self.fill, self.flags, self.width)
+        } else {
+            let alt = self.flags & 8 != 0;
+            let (shift, prefix) = if kind == 3 {
+                (1u64, if alt { "0b" } else { "" })
+            } else if kind == 4 {
+                (3u64, if alt { "0o" } else { "" })
+            } else {
+                (4u64, if alt { "0x" } else { "" })
+            };
+            let d = [0u8; 64];
+            let k = radix_tail(&mut d, mag, shift, kind == 2);
+            let body: &[u8] = &d[k..];
+            put_number(sign, prefix, &body, body.len(), self.fill, self.flags, self.width)
+        }
+    }
+}
+
+// Writes the digits of `x` in radix `2^shift` (`0 < shift <= 4`), uppercase when `upper`, from
+// the right of `d`; the index of the first.
+fn radix_tail(d: &mut [u8; 64], x: u64, shift: u64, upper: Bool) -> usize ensures result <= 64 {
+    let k = 64usize;
+    if shift == 0 || 4 < shift { return k };
+    let v = x;
+    let m = (1u64 << shift) -% 1;
+    let a = if upper { 55u8 } else { 87u8 };
+    loop {
+        let digit = (v & m).wrap::<u8>();
+        if 0 < k {
+            k -= 1;
+            d[k] = if digit < 10 { digit +% 48 } else { digit +% a };
+        };
+        v >>= shift;
+        if v == 0 { break }
+    };
+    k
+}
+
+/// A float written as a format specification asks: what a hole `{x:spec}` of a float type, or
+/// of a spec with `e` or `E`, makes. What [`float_fmt`] makes.
+pub struct FloatFmt<T> {
+    x: &T,
+    fill: char,
+    flags: u32,
+    width: usize,
+    precision: usize,
+}
+
+/// [`FloatFmt`] of `x` with a spec's `fill`, `flags` (as decision 10600 lays them out),
+/// `width` and `precision`. Writes the sign (`-` on a negative value, `-0.0` included, or `+`
+/// under `+`; none on a NaN), then the magnitude: with a precision, that many fraction digits of
+/// its exact value rounded half to even (`{:.2}`), or under `e`/`E` that many after the first
+/// significant digit with an exponent (`1.23e4`); else as `Display` writes it, or under `e`/`E`
+/// the same shortest digits with an exponent (`1.2345e3`). Padded as [`int_fmt`] pads. No
+/// allocation; O(digits), with a `Big` of the exact value when a precision is given.
+pub fn float_fmt<T: FmtFloat>(
+    x: &T,
+    fill: char,
+    flags: u32,
+    width: usize,
+    precision: usize,
+) -> FloatFmt<T> {
+    FloatFmt { x, fill, flags, width, precision }
+}
+
+impl<T: FmtFloat> Display for FloatFmt<T> {
+    fn fmt(&self) with Fmt {
+        let (bits, single) = self.x.float_bits();
+        let body = FloatBody { bits, single, flags: self.flags, precision: self.precision };
+        let negative = if single { bits >> 31 & 1 == 1 } else { bits >> 63 == 1 };
+        let n = 0usize;
+        if self.width != 0 { with Count(&mut n) { body.fmt() } };
+        let sign = if body.nan() {
+            ""
+        } else if negative {
+            "-"
+        } else if self.flags & 4 != 0 {
+            "+"
+        } else {
+            ""
+        };
+        put_number(sign, "", &body, n, self.fill, self.flags, self.width)
+    }
+}
+
+// The magnitude of the float of bits `bits` (an `f32`'s when `single`) as a `FloatFmt` writes it.
+struct FloatBody: copy {
+    bits: u64,
+    single: Bool,
+    flags: u32,
+    precision: usize,
+}
+
+impl FloatBody {
+    // Its biased exponent, fraction, the exponent of a NaN or infinity, the implicit bit and the
+    // exponent of a subnormal's unit, as `put_float` takes them.
+    fn parts(&self) -> (u64, u64, u64, u64, i64) {
+        if self.single {
+            (self.bits >> 23 & 255, self.bits & 8388607, 255u64, 8388608u64, -149i64)
+        } else {
+            (self.bits >> 52 & 2047, self.bits & 4503599627370495, 2047u64, 4503599627370496u64, -1074i64)
+        }
+    }
+
+    fn nan(&self) -> Bool {
+        let (be, f, emask, _hidden, _bias) = self.parts();
+        be == emask && f != 0
+    }
+}
+
+impl Display for FloatBody {
+    fn fmt(&self) with Fmt {
+        let (be, f, emask, hidden, bias) = self.parts();
+        if be == emask {
+            put_str(if f != 0 { "NaN" } else { "inf" });
+            return
+        };
+        let kind = self.flags >> 8 & 15;
+        let upper = kind == 6;
+        let given = self.flags & 32 != 0;
+        if kind != 5 && !upper {
+            if given {
+                put_fixed(f, be, hidden, bias, self.precision)
+            } else {
+                put_float_text(false, be, f, emask, hidden, bias)
+            }
+        } else if given {
+            put_exp_exact(f, be, hidden, bias, self.precision, upper)
+        } else {
+            put_exp_shortest(be, f, hidden, bias, upper)
+        }
+    }
+}
+
+// Writes a number's `sign`, `prefix` and `body`, which is `len` characters, to `width`: under
+// `0` (`flags` bit 4) with zeros between the prefix and the body, Rust's sign-aware zero padding,
+// which ignores the fill and the alignment; else with `fill` on the side the alignment leaves,
+// the left when none is given.
+fn put_number<B: Display>(
+    sign: Str,
+    prefix: Str,
+    body: &B,
+    len: usize,
+    fill: char,
+    flags: u32,
+    width: usize,
+) with Fmt {
+    let n = sign.len() +% prefix.len() +% len;
+    let pad = if n < width { width -% n } else { 0 };
+    if flags & 16 != 0 {
+        put_str(sign);
+        put_str(prefix);
+        put_fill('0', pad);
+        body.fmt()
+    } else {
+        let (before, after) = sides(pad, flags & 3, 3);
+        put_fill(fill, before);
+        put_str(sign);
+        put_str(prefix);
+        body.fmt();
+        put_fill(fill, after)
+    }
+}
+
+// The fill before and after a text `pad` characters short of its width under the alignment
+// `align` (0 none, 1 `<`, 2 `^`, 3 `>`), `none` standing for 0: centred, the odd one after.
+fn sides(pad: usize, align: u32, none: u32) -> (usize, usize) {
+    let a = if align == 0 { none } else { align };
+    if a == 1 { (0, pad) } else if a == 2 { (pad / 2, pad -% pad / 2) } else { (pad, 0) }
+}
+
+// Writes `c` `n` times, one `put` of its encoding each.
+fn put_fill(c: char, n: usize) with Fmt {
+    if n == 0 { return };
+    let e = [0u8; 4];
+    let s = encode_tail(u32::from(c), &mut e);
+    if s < 4 {
+        let v = Utf8View { b: &e[s..] };
+        for _i in 0..n { Fmt.put(v) }
+    }
+}
+
+/// A value's text padded and cut as a format specification asks: what a hole `{s:>12}`,
+/// `{s:.3}` or `{x:^9?}` of a type that is not a number makes. What [`padded`] makes.
+pub struct Padded<T> {
+    x: &T,
+    fill: char,
+    flags: u32,
+    width: usize,
+    precision: usize,
+}
+
+/// [`Padded`] of `x` with a spec's `fill`, `flags` (as decision 10600 lays them out), `width`
+/// and `precision`: `x`'s text cut to its first `precision` `char`s when one is given (Rust cuts
+/// a `str` so; a type of yours is cut too, where Rust leaves the precision to its impl), with
+/// `fill` on the side the alignment leaves to make `width` `char`s, the right when none is
+/// given. No allocation: with a width, `x` is formatted twice, first only to count.
+pub fn padded<T: Display>(
+    x: &T,
+    fill: char,
+    flags: u32,
+    width: usize,
+    precision: usize,
+) -> Padded<T> {
+    Padded { x, fill, flags, width, precision }
+}
+
+impl<T: Display> Display for Padded<T> {
+    fn fmt(&self) with Fmt {
+        let cut = self.flags & 32 != 0;
+        let n = 0usize;
+        if self.width != 0 { with Count(&mut n) { self.x.fmt() } };
+        if cut && self.precision < n { n = self.precision };
+        let pad = if n < self.width { self.width -% n } else { 0 };
+        let (before, after) = sides(pad, self.flags & 3, 1);
+        put_fill(self.fill, before);
+        if cut {
+            let left = self.precision;
+            with Cut(&mut left) { self.x.fmt() }
+        } else {
+            self.x.fmt()
+        };
+        put_fill(self.fill, after)
+    }
+}
+
+// A sink that writes nothing and adds the `char`s of the text to `n`: a view's first pass,
+// which measures the text it then pads.
+handler Count(mut n: &mut usize) for Fmt {
+    tail fn put(s) {
+        let b = s.bytes();
+        let c = 0usize;
+        for i in 0..b.len() { if !is_cont(b[i]) { c = c +% 1 } };
+        *self.n +%= c
+    }
+}
+
+// A sink that hands the text's first `*left` `char`s to the sink around it and drops the rest.
+handler Cut(mut left: &mut usize) for Fmt with Fmt {
+    tail fn put(s) {
+        let b = s.bytes();
+        let left = *self.left;
+        let i = 0usize;
+        let c = 0usize;
+        while i < b.len() && c < left {
+            i +%= 1;
+            while i < b.len() && is_cont(b[i]) { i +%= 1 };
+            c +%= 1
+        };
+        *self.left = left -% c;
+        if 0 < i {
+            match s.run(0, i) {
+                Some(r) => Fmt.put(Utf8View { b: r }),
+                None => {},
+            }
+        }
+    }
+}
+
+// `push_fmt`'s sink: appends each run while `out`'s spare capacity holds it, and from the first
+// run that does not fit counts the bytes it did not append in `lost` instead.
+handler Spare(out: &mut Buf<u8>, mut lost: &mut usize) for Fmt {
+    tail fn put(s) {
+        let b = s.bytes();
+        if *self.lost != 0 || !self.out.try_extend_from_bytes(b) { *self.lost +%= b.len() }
+    }
+}
+
+// `render`'s sink: of the text, which is `*seen` bytes long so far, copies to `w` the bytes from
+// offset `skip` on that fit it.
+handler Window(mut w: &mut [u8], skip: usize, mut seen: &mut usize) for Fmt {
+    tail fn put(s) {
+        let b = s.bytes();
+        let at = *self.seen;
+        *self.seen = at +% b.len();
+        let w = &mut *self.w;
+        let off = at -% self.skip;
+        // A run that starts in the window and fits it, the common case, in one test.
+        if self.skip <= at && off <= w.len() {
+            let room = &mut w[off..];
+            if b.len() <= room.len() {
+                let d = &mut room[..b.len()];
+                if d.len() == b.len() { d.copy_from_slice(b) }
+            } else {
+                copy_window(w, self.skip, at, b)
+            }
+        } else {
+            copy_window(w, self.skip, at, b)
+        }
+    }
+}
+
+// Copies the bytes of `b`, which are the text's from offset `at`, that fall in the window of
+// `w.len()` bytes from offset `skip`, to their place in `w`.
+fn copy_window(w: &mut [u8], skip: usize, at: usize, b: &[u8]) {
+    let end = at +% b.len();
+    let wend = skip +% w.len();
+    if end <= skip || wend <= at { return };
+    let from = if at < skip { skip -% at } else { 0 };
+    let to = if at < skip { 0 } else { at -% skip };
+    let last = if end < wend { end } else { wend };
+    let n = last -% at -% from;
+    if from <= b.len() && to <= w.len() {
+        let src = &b[from..];
+        let dst = &mut w[to..];
+        if n <= src.len() && n <= dst.len() {
+            let s = &src[..n];
+            let d = &mut dst[..n];
+            if d.len() == s.len() { d.copy_from_slice(s) }
+        }
+    }
+}
+
+/// Formats `x` and copies to `w` the bytes of its text from offset `skip` on that fit, from
+/// `w`'s start; answers the text's whole length. A sink that writes to a device takes a text
+/// longer than its buffer a window at a time, `skip` growing by `w.len()`, which formats `x`
+/// once a window ([`std::fs::BufferedWriter::write_fmt`]); [`fit`] is the cheaper first pass.
+/// No allocation.
+pub fn render<T: Display>(x: &T, w: &mut [u8], skip: usize) -> usize {
+    let seen = 0usize;
+    with Window(w, skip, &mut seen) { x.fmt() };
+    seen
+}
+
+/// Formats `x` into `w` and answers its text's length: the text is `w[..length]` when that
+/// length is at most `w.len()`, and otherwise `w` holds the runs before the first that did not
+/// fit. A sink's first pass, which tracks no window and so does less for each run. No allocation.
+pub fn fit<T: Display>(x: &T, w: &mut [u8]) -> usize {
+    let len = 0usize;
+    let lost = 0usize;
+    with Room(w, &mut len, &mut lost) { x.fmt() };
+    len +% lost
+}
+
+// `fit`'s sink: copies each run after the last while `w` holds it, and from the first run that
+// does not fit counts the bytes it did not copy in `lost` instead, as `Spare` does.
+handler Room(mut w: &mut [u8], mut len: &mut usize, mut lost: &mut usize) for Fmt {
+    tail fn put(s) {
+        let b = s.bytes();
+        let at = *self.len;
+        let w = &mut *self.w;
+        let fits = if *self.lost == 0 && at <= w.len() {
+            let room = &mut w[at..];
+            if b.len() <= room.len() {
+                let d = &mut room[..b.len()];
+                if d.len() == b.len() { d.copy_from_slice(b) };
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if fits { *self.len = at +% b.len() } else { *self.lost +%= b.len() }
+    }
+}
+
+/// Writes `x` formatted to standard output: in one write when its text is at most 1 KiB, so
+/// another thread's text does not land inside it, else a run at a time. No allocation.
+pub fn print<T: Display>(x: &T) with Stdout {
+    print_text(x, false)
+}
+
+/// Writes `x` formatted and a newline to standard output, as [`print`] does.
+///
+/// No `String` is made for a value or a borrowed `&f"…"`, so printing needs no `Alloc`:
+///
+/// ```weir
+/// use std::string::{print, println};
+///
+/// fn main() with Stdout {
+///     print(&"x = ");
+///     println(&42);
+///     println(&f"{1} + {2} = {1 + 2}");
+/// }
+///
+/// //> x = 42
+/// //> 1 + 2 = 3
+/// //> outcome: value ()
+/// //> trace:
+/// ```
+pub fn println<T: Display>(x: &T) with Stdout {
+    print_text(x, true)
+}
+
+// Formats `x` into a window on the stack and writes it, a newline after it when `nl`, in one
+// write when they fit; else writes each run as it comes.
+fn print_text<T: Display>(x: &T, nl: Bool) with Stdout {
+    let w = [0u8; 1024];
+    let n = fit(x, &mut w);
+    if n < w.len() {
+        let m = if nl {
+            w[n] = b'\n';
+            n +% 1
+        } else {
+            n
+        };
+        if m <= w.len() { Stdout.write_bytes(&w[..m]) }
+    } else {
+        with ToStdout { x.fmt() };
+        if nl { Stdout.write("\n") }
+    }
+}
+
+// `print`'s sink for a text past its window: each run goes to standard output, copied through a
+// chunk on the stack. (Handing `s`'s own bytes to `Stdout` makes the token fail `Display`'s
+// canonical bound, R-Bound, decision 10449.)
+handler ToStdout for Fmt with Stdout {
+    tail fn put(s) {
+        let b = s.bytes();
+        let c = [0u8; 256];
+        let i = 0usize;
+        while i < b.len() {
+            copy_window(&mut c, i, 0, b);
+            let n = b.len() -% i;
+            let m = if n < c.len() { n } else { c.len() };
+            Stdout.write_bytes(&c[..m]);
+            i +%= m
+        }
+    }
+}
+
+/// Writes `x` formatted to standard error, as [`print`] writes to standard output: in one
+/// write when its text is at most 1 KiB, else a run at a time. No allocation.
+pub fn eprint<T: Display>(x: &T) with Stderr {
+    eprint_text(x, false)
+}
+
+/// Writes `x` formatted and a newline to standard error (Rust's `eprintln!`), as [`eprint`].
+pub fn eprintln<T: Display>(x: &T) with Stderr {
+    eprint_text(x, true)
+}
+
+// `print_text` to standard error.
+fn eprint_text<T: Display>(x: &T, nl: Bool) with Stderr {
+    let w = [0u8; 1024];
+    let n = fit(x, &mut w);
+    if n < w.len() {
+        let m = if nl {
+            w[n] = b'\n';
+            n +% 1
+        } else {
+            n
+        };
+        if m <= w.len() { Stderr.write_bytes(&w[..m]) }
+    } else {
+        with ToStderr { x.fmt() };
+        if nl { Stderr.write("\n") }
+    }
+}
+
+// `eprint`'s sink for a text past its window, as `ToStdout` is `print`'s.
+handler ToStderr for Fmt with Stderr {
+    tail fn put(s) {
+        let b = s.bytes();
+        let c = [0u8; 256];
+        let i = 0usize;
+        while i < b.len() {
+            copy_window(&mut c, i, 0, b);
+            let n = b.len() -% i;
+            let m = if n < c.len() { n } else { c.len() };
+            Stderr.write_bytes(&c[..m]);
+            i +%= m
+        }
+    }
+}
+
+/// The texts of `parts` with `sep` between each two, in one new string (Rust's `join` of a
+/// `[String]`): `""` for no parts, the one text for one. Its length is counted first, so it
+/// allocates once.
+pub fn join<r>(parts: &Buf<String>, sep: Str) -> String in r with Alloc in r {
+    let n = 0usize;
+    for s in parts { n +%= s.byte_len() +% sep.len() };
+    let out: String in r = String::with_capacity(n);
+    for i in 0..parts.len() {
+        if 0 < i { out.push_str(sep) };
+        out.push_string(parts.get_ref(i));
+    }
+    out
+}
+
+// Writes the decimal digits of `u`, after a `-` when `neg`: `std::bytes::decimal_tail` writes
+// them from the right into a stack buffer, one `put` (decision 4401).
+fn put_decimal(neg: Bool, u: u64) with Fmt {
+    let d = [0u8; 21];
+    let k = decimal_tail(&mut d, neg, u);
+    Fmt.put(Utf8View { b: &d[k..] })
+}
+
+// A signed value: its sign, then its magnitude as `u64` (`MIN`'s too).
+fn put_signed(x: i64) with Fmt {
+    let neg = x < 0;
+    let u = if neg { (0 -% x).wrap::<u64>() } else { x.wrap::<u64>() };
+    put_decimal(neg, u)
+}
+
+impl Display for Int {
+    fn fmt(&self) with Fmt {
+        put_signed(i64::from(*self))
+    }
+}
+
+impl Display for i8 {
+    fn fmt(&self) with Fmt {
+        put_signed(i64::from(*self))
+    }
+}
+
+impl Display for i16 {
+    fn fmt(&self) with Fmt {
+        put_signed(i64::from(*self))
+    }
+}
+
+impl Display for i32 {
+    fn fmt(&self) with Fmt {
+        put_signed(i64::from(*self))
+    }
+}
+
+impl Display for i64 {
+    fn fmt(&self) with Fmt {
+        put_signed(*self)
+    }
+}
+
+impl Display for isize {
+    fn fmt(&self) with Fmt {
+        put_signed((*self).wrap::<i64>())
+    }
+}
+
+impl Display for u8 {
+    fn fmt(&self) with Fmt {
+        put_decimal(false, u64::from(*self))
+    }
+}
+
+impl Display for u16 {
+    fn fmt(&self) with Fmt {
+        put_decimal(false, u64::from(*self))
+    }
+}
+
+impl Display for u32 {
+    fn fmt(&self) with Fmt {
+        put_decimal(false, u64::from(*self))
+    }
+}
+
+impl Display for u64 {
+    fn fmt(&self) with Fmt {
+        put_decimal(false, *self)
+    }
+}
+
+impl Display for usize {
+    fn fmt(&self) with Fmt {
+        put_decimal(false, (*self).wrap::<u64>())
+    }
+}
+
+impl Display for Bool {
+    fn fmt(&self) with Fmt {
+        put_str(if *self { "true" } else { "false" })
+    }
+}
+
+impl Display for char {
+    fn fmt(&self) with Fmt {
+        put_char(*self)
+    }
+}
+
+impl Display for Str {
+    fn fmt(&self) with Fmt {
+        put_str(*self)
+    }
+}
+
+// Bytes as text: UTF-8 where they are, U+FFFD for each maximal subpart that is not (as
+// `push_utf8_lossy`), so `assert_eq` on two byte views shows them (decision 4231).
+impl Display for &[u8] {
+    fn fmt(&self) with Fmt {
+        put_utf8_lossy(*self)
+    }
+}
+
+// A `Buf<u8>` as its bytes are, lossily (decision 4540): what `std::env::arg`, `std::io` and
+// `std::fs::Dir::read_all` answer goes straight into an f-string hole or `println`.
+impl Display for Buf<u8> {
+    fn fmt(&self) with Fmt {
+        put_utf8_lossy(self.as_bytes())
+    }
+}
+
+// `Option` and `Result` print as they are written, `Some(3)`, `None`, `Ok(3)`, `Err(e)`, the
+// payload by its own `Display` (decision 4841).
+impl<T: Display> Display for Option<T> {
+    fn fmt(&self) with Fmt {
+        match self.as_ref() {
+            Some(x) => {
+                put_str("Some(");
+                x.fmt();
+                put_str(")")
+            },
+            None => put_str("None"),
+        }
+    }
+}
+
+impl<T: Display, E: Display> Display for Result<T, E> {
+    fn fmt(&self) with Fmt {
+        match self.as_ref() {
+            Ok(x) => {
+                put_str("Ok(");
+                x.fmt();
+                put_str(")")
+            },
+            Err(e) => {
+                put_str("Err(");
+                e.fmt();
+                put_str(")")
+            },
+        }
+    }
+}
+
+// `std::iter`'s container trait (decision 10543).
+/// The characters in order, encoded into a new string in region `r` (Rust's `String:
+/// FromIterator<char>`): `String::from_iter(cs.iter().copied())`.
+impl FromIterator<char> for String {
+    fn from_iter<I: Iterator<Item = char> + drops {Alloc}, r>(iter: I) -> String in r with
+        I::E,
+        Alloc in r,
+    {
+        let s: String in r = String::new();
+        for c in iter { s.push(c) };
+        s
+    }
+}
+
+// `std::default`'s trait: `std::string` already loads `std::default` (through `std::option`), so
+// the impl costs no program a module.
+/// The empty string, in the caller's region: `String::new()`, nothing reserved.
+impl Default for String {
+    fn default() -> String with Alloc {
+        String::new()
+    }
+}
+
+/// A string as its characters: its bytes, one `put`.
+impl Display for String {
+    fn fmt(&self) with Fmt {
+        Fmt.put(Utf8View { b: self.as_bytes() })
+    }
+}
+
+// Tuples print as they are written, `(1, true)`, each component by its own `Display`.
+impl<A: Display, B: Display> Display for (A, B) {
+    fn fmt(&self) with Fmt {
+        put_str("(");
+        self.0.fmt();
+        put_str(", ");
+        self.1.fmt();
+        put_str(")")
+    }
+}
+
+impl<A: Display, B: Display, C: Display> Display for (A, B, C) {
+    fn fmt(&self) with Fmt {
+        put_str("(");
+        self.0.fmt();
+        put_str(", ");
+        self.1.fmt();
+        put_str(", ");
+        self.2.fmt();
+        put_str(")")
+    }
+}
+
+impl<A: Display, B: Display, C: Display, D: Display> Display for (A, B, C, D) {
+    fn fmt(&self) with Fmt {
+        put_str("(");
+        self.0.fmt();
+        put_str(", ");
+        self.1.fmt();
+        put_str(", ");
+        self.2.fmt();
+        put_str(", ");
+        self.3.fmt();
+        put_str(")")
+    }
+}
+
+impl<A: Display, B: Display, C: Display, D: Display, E: Display> Display for (A, B, C, D, E) {
+    fn fmt(&self) with Fmt {
+        put_str("(");
+        self.0.fmt();
+        put_str(", ");
+        self.1.fmt();
+        put_str(", ");
+        self.2.fmt();
+        put_str(", ");
+        self.3.fmt();
+        put_str(", ");
+        self.4.fmt();
+        put_str(")")
+    }
+}
+
+impl<A: Display, B: Display, C: Display, D: Display, E: Display, F: Display> Display for (
+    A,
+    B,
+    C,
+    D,
+    E,
+    F,
+) {
+    fn fmt(&self) with Fmt {
+        put_str("(");
+        self.0.fmt();
+        put_str(", ");
+        self.1.fmt();
+        put_str(", ");
+        self.2.fmt();
+        put_str(", ");
+        self.3.fmt();
+        put_str(", ");
+        self.4.fmt();
+        put_str(", ");
+        self.5.fmt();
+        put_str(")")
+    }
+}
+
+// The shortest decimal that reads back as the value (decision 4043), the closest of those, a tie
+// rounded up, in `weir run`'s layout: `0.30000000000000004`, `100.0`, `1e16`, `1.5e-7`, `-0.0`,
+// `inf`, `NaN`. Grisu3 settles almost every value in 64-bit arithmetic and the exact algorithm the
+// rest, as Rust's `flt2dec` does, so the digits are Rust's.
+impl Display for f64 {
+    fn fmt(&self) with Fmt {
+        let b = self.to_bits();
+        let be = b >> 52 & 2047;
+        put_float_text(
+            b >> 63 == 1,
+            be,
+            b & 4503599627370495,
+            2047u64,
+            4503599627370496u64,
+            -1074i64,
+        )
+    }
+}
+
+// As `f64`'s, over the shortest digits that read back as the `f32`: `0.1`, `3.4028235e38`.
+impl Display for f32 {
+    fn fmt(&self) with Fmt {
+        let b = u64::from(self.to_bits());
+        let be = b >> 23 & 255;
+        put_float_text(b >> 31 == 1, be, b & 8388607, 255, 8388608, -149i64)
+    }
+}
+
+impl FmtFloat for f64 {
+    fn float_bits(&self) -> (u64, Bool) with Fmt {
+        (self.to_bits(), false)
+    }
+}
+
+impl FmtFloat for f32 {
+    fn float_bits(&self) -> (u64, Bool) with Fmt {
+        (u64::from(self.to_bits()), true)
+    }
+}
+
+impl FmtInt for Int {
+    fn int_bits(&self) -> (u64, u64, Bool) with Fmt {
+        (i64::from(*self).wrap::<u64>(), 64, true)
+    }
+}
+
+impl FmtInt for i8 {
+    fn int_bits(&self) -> (u64, u64, Bool) with Fmt {
+        (i64::from(*self).wrap::<u64>(), 8, true)
+    }
+}
+
+impl FmtInt for i16 {
+    fn int_bits(&self) -> (u64, u64, Bool) with Fmt {
+        (i64::from(*self).wrap::<u64>(), 16, true)
+    }
+}
+
+impl FmtInt for i32 {
+    fn int_bits(&self) -> (u64, u64, Bool) with Fmt {
+        (i64::from(*self).wrap::<u64>(), 32, true)
+    }
+}
+
+impl FmtInt for i64 {
+    fn int_bits(&self) -> (u64, u64, Bool) with Fmt {
+        ((*self).wrap::<u64>(), 64, true)
+    }
+}
+
+impl FmtInt for isize {
+    fn int_bits(&self) -> (u64, u64, Bool) with Fmt {
+        ((*self).wrap::<u64>(), 64, true)
+    }
+}
+
+impl FmtInt for u8 {
+    fn int_bits(&self) -> (u64, u64, Bool) with Fmt {
+        (u64::from(*self), 8, false)
+    }
+}
+
+impl FmtInt for u16 {
+    fn int_bits(&self) -> (u64, u64, Bool) with Fmt {
+        (u64::from(*self), 16, false)
+    }
+}
+
+impl FmtInt for u32 {
+    fn int_bits(&self) -> (u64, u64, Bool) with Fmt {
+        (u64::from(*self), 32, false)
+    }
+}
+
+impl FmtInt for u64 {
+    fn int_bits(&self) -> (u64, u64, Bool) with Fmt {
+        (*self, 64, false)
+    }
+}
+
+impl FmtInt for usize {
+    fn int_bits(&self) -> (u64, u64, Bool) with Fmt {
+        ((*self).wrap::<u64>(), 64, false)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Float digits (decision 4043): Grisu3 (Loitsch, "Printing Floating-Point Numbers Quickly and
+// Accurately with Integers", PLDI 2010), and Steele and White's exact free-format algorithm over
+// `Big` where Grisu3 cannot decide, each as Rust's `core::num::flt2dec` has it, so `Display`
+// writes the digits Rust's `{}`/`{:?}` do. `push_fixed` rounds the exact value over `Big`.
+
+// An unsigned integer of up to 128 32-bit limbs (4096 bits), least significant first in `d`;
+// `n` limbs are in use, the top one nonzero, and every limb above them is zero.
+struct Big {
+    d: [u8; 512],
+    n: usize,
+}
+
+// Limb `i` of `b`, 0 past its end.
+fn limb(b: &[u8], i: usize) -> u64 {
+    let n = b.len();
+    let at = i *% 4;
+    if 4 <= n && at <= n - 4 { u64::from(load_le::<u32>(b, at)) } else { 0u64 }
+}
+
+// Sets limb `i` of `b` to the low 32 bits of `v`; nothing past its end.
+fn set_limb(b: &mut [u8], i: usize, v: u64) {
+    let n = b.len();
+    let at = i *% 4;
+    if 4 <= n && at <= n - 4 { store_le::<u32>(b, at, v.wrap::<u32>()) }
+}
+
+impl Big {
+    fn of(v: u64) -> Big {
+        let b = Big { d: [0u8; 512], n: 2 };
+        set_limb(&mut b.d, 0, v & 4294967295);
+        set_limb(&mut b.d, 1, v >> 32);
+        b.trim();
+        b
+    }
+
+    fn trim(&mut self) {
+        while 0 < self.n && limb(&self.d, self.n -% 1) == 0 { self.n = self.n -% 1 }
+    }
+
+    // `o`'s value.
+    fn set(&mut self, o: &Big) {
+        let n = self.n;
+        for i in 0..o.n {
+            let v = limb(&o.d, i);
+            set_limb(&mut self.d, i, v)
+        };
+        for i in o.n..n { set_limb(&mut self.d, i, 0) };
+        self.n = o.n
+    }
+
+    // Times `m`, `m < 2^32`.
+    fn mul_small(&mut self, m: u64) {
+        let carry = 0u64;
+        for i in 0..self.n {
+            let p = limb(&self.d, i) *% m +% carry;
+            set_limb(&mut self.d, i, p & 4294967295);
+            carry = p >> 32;
+        };
+        if carry != 0 {
+            set_limb(&mut self.d, self.n, carry);
+            self.n +%= 1
+        }
+    }
+
+    // Times `2^k`.
+    fn mul_pow2(&mut self, k: usize) {
+        if self.n == 0 { return };
+        let s = k / 32;
+        let r = (k % 32).wrap::<u64>();
+        if 0 < r {
+            let back = 32 -% r;
+            let carry = 0u64;
+            for i in 0..self.n {
+                let v = limb(&self.d, i);
+                let lo = if r < 64 { v << r } else { 0u64 };
+                set_limb(&mut self.d, i, lo & 4294967295 | carry);
+                carry = if back < 64 { v >> back } else { 0u64 };
+            };
+            if carry != 0 {
+                set_limb(&mut self.d, self.n, carry);
+                self.n +%= 1
+            }
+        };
+        if 0 < s {
+            let i = self.n;
+            while 0 < i {
+                i -%= 1;
+                let v = limb(&self.d, i);
+                set_limb(&mut self.d, i +% s, v)
+            };
+            for j in 0..s { set_limb(&mut self.d, j, 0) };
+            self.n +%= s
+        }
+    }
+
+    // Times `10^k`.
+    fn mul_pow10(&mut self, k: usize) {
+        let left = k;
+        while 9 <= left {
+            self.mul_small(1000000000);
+            left -%= 9
+        };
+        let p = 1u64;
+        for _i in 0..left { p = p *% 10 };
+        self.mul_small(p)
+    }
+
+    fn add(&mut self, o: &Big) {
+        let n = if self.n < o.n { o.n } else { self.n };
+        let carry = 0u64;
+        for i in 0..n {
+            let s = limb(&self.d, i) +% limb(&o.d, i) +% carry;
+            set_limb(&mut self.d, i, s & 4294967295);
+            carry = s >> 32;
+        };
+        self.n = n;
+        if carry != 0 {
+            set_limb(&mut self.d, n, carry);
+            self.n = n +% 1
+        }
+    }
+
+    // Minus `o`, which is at most it.
+    fn sub(&mut self, o: &Big) {
+        let borrow = 0u64;
+        for i in 0..self.n {
+            let a = limb(&self.d, i);
+            let b = limb(&o.d, i) +% borrow;
+            if b <= a {
+                set_limb(&mut self.d, i, a -% b);
+                borrow = 0
+            } else {
+                set_limb(&mut self.d, i, a +% 4294967296 -% b);
+                borrow = 1
+            }
+        };
+        self.trim()
+    }
+
+    // 0, 1 or 2 as it is less than, equal to or greater than `o`.
+    fn cmp(&self, o: &Big) -> u8 {
+        if self.n != o.n { return if self.n < o.n { 0u8 } else { 2u8 } };
+        let i = self.n;
+        while 0 < i {
+            i -%= 1;
+            let a = limb(&self.d, i);
+            let b = limb(&o.d, i);
+            if a != b { return if a < b { 0u8 } else { 2u8 } }
+        };
+        1
+    }
+
+    // Divided by `m`, `0 < m < 2^32`; the remainder.
+    fn div_small(&mut self, m: u64) -> u64 {
+        if m == 0 { return 0 };
+        let rem = 0u64;
+        let i = self.n;
+        while 0 < i {
+            i -%= 1;
+            let cur = rem << 32 | limb(&self.d, i);
+            set_limb(&mut self.d, i, cur / m);
+            rem = cur % m
+        };
+        self.trim();
+        rem
+    }
+
+    fn bit(&self, i: usize) -> u64 {
+        let r = (i % 32).wrap::<u64>();
+        let v = limb(&self.d, i / 32);
+        if r < 64 { v >> r & 1 } else { 0u64 }
+    }
+
+    // Whether a bit below `i` is set.
+    fn any_below(&self, i: usize) -> Bool {
+        let s = i / 32;
+        for j in 0..s { if limb(&self.d, j) != 0 { return true } };
+        let r = (i % 32).wrap::<u64>();
+        let mask = if r < 64 { (1 << r) -% 1 } else { 0u64 };
+        limb(&self.d, s) & mask != 0
+    }
+
+    // Divided by `2^k`, rounded down.
+    fn shr(&mut self, k: usize) {
+        let s = k / 32;
+        let r = (k % 32).wrap::<u64>();
+        let back = 32 -% r;
+        for i in 0..self.n {
+            let lo = limb(&self.d, i +% s);
+            let hi = limb(&self.d, i +% s +% 1);
+            let a = if r < 64 { lo >> r } else { 0u64 };
+            let b = if back < 32 { hi << back & 4294967295 } else { 0u64 };
+            set_limb(&mut self.d, i, a | b)
+        };
+        self.trim()
+    }
+}
+
+// Whether `a < b`, or `a <= b` when `inclusive`.
+fn below(a: &Big, b: &Big, inclusive: Bool) -> Bool {
+    let c = a.cmp(b);
+    c == 0 || inclusive && c == 1
+}
+
+// The shortest decimal digits of `x`, its digit count `n` and exponent `k`: `x = 0.d₁…dₙ · 10^k`.
+struct Dec: copy {
+    n: usize,
+    k: i64,
+}
+
+// A `k` with `10^(k-1) < v · 2^exp <= 10^(k+1)`, `0 < v` (`flt2dec::estimate_scaling_factor`):
+// `floor((bits(v - 1) + exp) · log₁₀ 2)`, never above the truth.
+fn estimate(v: u64, exp: i64) -> i64 {
+    let bits = 64 -% (v -% 1).leading_zeros().wrap::<i64>();
+    let t = (bits +% exp) *% 1292913986;
+    t >> 32
+}
+
+// Writes into `out` the shortest digits of `mant · 2^exp` that read back to it: no more than any
+// number in `(mant - minus, mant + plus) · 2^exp`, the ends included when `inclusive`, needs,
+// and of those the closest, a tie rounded up (Steele and White's free-format algorithm as Rust's
+// `flt2dec::strategy::dragon::format_shortest` has it).
+fn shortest(mant: u64, minus: u64, plus: u64, exp: i64, inclusive: Bool, out: &mut [u8]) -> Dec {
+    let m = Big::of(mant);
+    let lo = Big::of(minus);
+    let hi = Big::of(plus);
+    let s = Big::of(1);
+    if exp < 0 {
+        s.mul_pow2((0 -% exp).wrap::<usize>())
+    } else {
+        let e = exp.wrap::<usize>();
+        m.mul_pow2(e);
+        lo.mul_pow2(e);
+        hi.mul_pow2(e)
+    };
+    let k = estimate(mant +% plus, exp);
+    if 0 <= k {
+        s.mul_pow10(k.wrap::<usize>())
+    } else {
+        let nk = (0 -% k).wrap::<usize>();
+        m.mul_pow10(nk);
+        lo.mul_pow10(nk);
+        hi.mul_pow10(nk)
+    };
+    let t = Big::of(0);
+    t.set(&m);
+    t.add(&hi);
+    if below(&s, &t, inclusive) {
+        k +%= 1
+    } else {
+        m.mul_small(10);
+        lo.mul_small(10);
+        hi.mul_small(10)
+    };
+    let i = 0usize;
+    let down = false;
+    let up = false;
+    loop {
+        let d = 0u8;
+        while s.cmp(&m) != 2 {
+            m.sub(&s);
+            d +%= 1
+        };
+        out.set(i, d +% 48);
+        i +%= 1;
+        down = below(&m, &lo, inclusive);
+        t.set(&m);
+        t.add(&hi);
+        up = below(&s, &t, inclusive);
+        if down || up || 30 < i { break };
+        m.mul_small(10);
+        lo.mul_small(10);
+        hi.mul_small(10)
+    };
+    if up {
+        m.mul_pow2(1);
+        if !down || s.cmp(&m) != 2 {
+            // Round the last digit up, carrying through nines.
+            let j = i;
+            let carried = true;
+            while carried && 0 < j {
+                j -%= 1;
+                match out.get(j) {
+                    Some(57) => {
+                        out.set(j, 48);
+                    },
+                    Some(c) => {
+                        out.set(j, c +% 1);
+                        carried = false
+                    },
+                    None => (),
+                }
+            };
+            if carried {
+                out.set(0, 49);
+                k +%= 1
+            }
+        }
+    };
+    Dec { n: i, k }
+}
+
+// Byte `i` of `b`, `0` past its end.
+fn digit(b: &[u8], i: usize) -> u8 {
+    b.get(i).unwrap_or(48)
+}
+
+// Writes `c` at `at` of `b`; the next position.
+fn put(b: &mut [u8], at: usize, c: u8) -> usize {
+    b.set(at, c);
+    at +% 1
+}
+
+// Writes at `at` of `b`, as far as it fits, the first `dec.n` of `digits`, `x = 0.d₁…dₙ · 10^k`:
+// fixed notation, at least one fraction digit, when `lo <= k <= hi`, else `d.ddde<X>` (`1e16`,
+// `1.5e-7`); the index after it. `weir run`'s layout is `lo = -3`, `hi = 16`; ryu's, which
+// serde_json writes, `-4` and `16` for an `f64` and `-5` and `13` for an `f32`.
+fn put_dec(b: &mut [u8], at: usize, neg: Bool, digits: &[u8], dec: Dec, lo: i64, hi: i64) -> usize {
+    let n = dec.n;
+    while 1 < n && digit(digits, n -% 1) == 48 { n = n -% 1 };
+    if neg { at = put(b, at, 45) };
+    let k = dec.k;
+    if k < lo || hi < k {
+        at = put(b, at, digit(digits, 0));
+        if 1 < n {
+            at = put(b, at, 46);
+            for i in 1..n { at = put(b, at, digit(digits, i)) }
+        };
+        at = put(b, at, 101);
+        let e = k -% 1;
+        if e < 0 {
+            at = put(b, at, 45);
+            e = 0 -% e
+        };
+        // At most three digits: `|e| <= 324`.
+        if 100 <= e { at = put(b, at, (e / 100 % 10).wrap::<u8>() +% 48) };
+        if 10 <= e { at = put(b, at, (e / 10 % 10).wrap::<u8>() +% 48) };
+        put(b, at, (e % 10).wrap::<u8>() +% 48)
+    } else if 0 < k {
+        let int = k.wrap::<usize>();
+        for i in 0..int { at = put(b, at, if i < n { digit(digits, i) } else { 48u8 }) };
+        at = put(b, at, 46);
+        if n <= int {
+            put(b, at, 48)
+        } else {
+            for i in int..n { at = put(b, at, digit(digits, i)) };
+            at
+        }
+    } else {
+        at = put(b, at, 48);
+        at = put(b, at, 46);
+        let z = (0 -% k).wrap::<usize>();
+        for _i in 0..z { at = put(b, at, 48) };
+        for i in 0..n { at = put(b, at, digit(digits, i)) };
+        at
+    }
+}
+
+// A cached power of ten `f · 2^e ≈ 10^k`, `f` normalised (`flt2dec::strategy::grisu::CACHED_POW10`).
+struct Pow: copy {
+    f: u64,
+    e: i64,
+    k: i64,
+}
+
+// Entry `i` of the 81 cached powers `10^-308`, `10^-300`, … `10^332`, each the 64 bits after the
+// leading one, rounded (generated by the Python in Rust's `grisu.rs`).
+fn cached_pow(i: usize) -> Pow {
+    match i {
+        0 => Pow { f: 16580792590934885855u64, e: -1087i64, k: -308i64 },
+        1 => Pow { f: 12353653155963782858u64, e: -1060i64, k: -300i64 },
+        2 => Pow { f: 18408377700990114895u64, e: -1034i64, k: -292i64 },
+        3 => Pow { f: 13715310171984221708u64, e: -1007i64, k: -284i64 },
+        4 => Pow { f: 10218702384817765436u64, e: -980i64, k: -276i64 },
+        5 => Pow { f: 15227053142812498563u64, e: -954i64, k: -268i64 },
+        6 => Pow { f: 11345038669416679861u64, e: -927i64, k: -260i64 },
+        7 => Pow { f: 16905424996341287883u64, e: -901i64, k: -252i64 },
+        8 => Pow { f: 12595523146049147757u64, e: -874i64, k: -244i64 },
+        9 => Pow { f: 9384396036005875287u64, e: -847i64, k: -236i64 },
+        10 => Pow { f: 13983839803942852151u64, e: -821i64, k: -228i64 },
+        11 => Pow { f: 10418772551374772303u64, e: -794i64, k: -220i64 },
+        12 => Pow { f: 15525180923007089351u64, e: -768i64, k: -212i64 },
+        13 => Pow { f: 11567161174868858868u64, e: -741i64, k: -204i64 },
+        14 => Pow { f: 17236413322193710309u64, e: -715i64, k: -196i64 },
+        15 => Pow { f: 12842128665889583758u64, e: -688i64, k: -188i64 },
+        16 => Pow { f: 9568131466127621947u64, e: -661i64, k: -180i64 },
+        17 => Pow { f: 14257626930069360058u64, e: -635i64, k: -172i64 },
+        18 => Pow { f: 10622759856335341974u64, e: -608i64, k: -164i64 },
+        19 => Pow { f: 15829145694278690180u64, e: -582i64, k: -156i64 },
+        20 => Pow { f: 11793632577567316726u64, e: -555i64, k: -148i64 },
+        21 => Pow { f: 17573882009934360870u64, e: -529i64, k: -140i64 },
+        22 => Pow { f: 13093562431584567480u64, e: -502i64, k: -132i64 },
+        23 => Pow { f: 9755464219737475723u64, e: -475i64, k: -124i64 },
+        24 => Pow { f: 14536774485912137811u64, e: -449i64, k: -116i64 },
+        25 => Pow { f: 10830740992659433045u64, e: -422i64, k: -108i64 },
+        26 => Pow { f: 16139061738043178685u64, e: -396i64, k: -100i64 },
+        27 => Pow { f: 12024538023802026127u64, e: -369i64, k: -92i64 },
+        28 => Pow { f: 17917957937422433684u64, e: -343i64, k: -84i64 },
+        29 => Pow { f: 13349918974505688015u64, e: -316i64, k: -76i64 },
+        30 => Pow { f: 9946464728195732843u64, e: -289i64, k: -68i64 },
+        31 => Pow { f: 14821387422376473014u64, e: -263i64, k: -60i64 },
+        32 => Pow { f: 11042794154864902060u64, e: -236i64, k: -52i64 },
+        33 => Pow { f: 16455045573212060422u64, e: -210i64, k: -44i64 },
+        34 => Pow { f: 12259964326927110867u64, e: -183i64, k: -36i64 },
+        35 => Pow { f: 18268770466636286478u64, e: -157i64, k: -28i64 },
+        36 => Pow { f: 13611294676837538539u64, e: -130i64, k: -20i64 },
+        37 => Pow { f: 10141204801825835212u64, e: -103i64, k: -12i64 },
+        38 => Pow { f: 15111572745182864684u64, e: -77i64, k: -4i64 },
+        39 => Pow { f: 11258999068426240000u64, e: -50i64, k: 4 },
+        40 => Pow { f: 16777216000000000000u64, e: -24i64, k: 12 },
+        41 => Pow { f: 12500000000000000000u64, e: 3, k: 20 },
+        42 => Pow { f: 9313225746154785156u64, e: 30, k: 28 },
+        43 => Pow { f: 13877787807814456755u64, e: 56, k: 36 },
+        44 => Pow { f: 10339757656912845936u64, e: 83, k: 44 },
+        45 => Pow { f: 15407439555097886824u64, e: 109, k: 52 },
+        46 => Pow { f: 11479437019748901445u64, e: 136, k: 60 },
+        47 => Pow { f: 17105694144590052135u64, e: 162, k: 68 },
+        48 => Pow { f: 12744735289059618216u64, e: 189, k: 76 },
+        49 => Pow { f: 9495567745759798747u64, e: 216, k: 84 },
+        50 => Pow { f: 14149498560666738074u64, e: 242, k: 92 },
+        51 => Pow { f: 10542197943230523224u64, e: 269, k: 100 },
+        52 => Pow { f: 15709099088952724970u64, e: 295, k: 108 },
+        53 => Pow { f: 11704190886730495818u64, e: 322, k: 116 },
+        54 => Pow { f: 17440603504673385349u64, e: 348, k: 124 },
+        55 => Pow { f: 12994262207056124023u64, e: 375, k: 132 },
+        56 => Pow { f: 9681479787123295682u64, e: 402, k: 140 },
+        57 => Pow { f: 14426529090290212157u64, e: 428, k: 148 },
+        58 => Pow { f: 10748601772107342003u64, e: 455, k: 156 },
+        59 => Pow { f: 16016664761464807395u64, e: 481, k: 164 },
+        60 => Pow { f: 11933345169920330789u64, e: 508, k: 172 },
+        61 => Pow { f: 17782069995880619868u64, e: 534, k: 180 },
+        62 => Pow { f: 13248674568444952270u64, e: 561, k: 188 },
+        63 => Pow { f: 9871031767461413346u64, e: 588, k: 196 },
+        64 => Pow { f: 14708983551653345445u64, e: 614, k: 204 },
+        65 => Pow { f: 10959046745042015199u64, e: 641, k: 212 },
+        66 => Pow { f: 16330252207878254650u64, e: 667, k: 220 },
+        67 => Pow { f: 12166986024289022870u64, e: 694, k: 228 },
+        68 => Pow { f: 18130221999122236476u64, e: 720, k: 236 },
+        69 => Pow { f: 13508068024458167312u64, e: 747, k: 244 },
+        70 => Pow { f: 10064294952495520794u64, e: 774, k: 252 },
+        71 => Pow { f: 14996968138956309548u64, e: 800, k: 260 },
+        72 => Pow { f: 11173611982879273257u64, e: 827, k: 268 },
+        73 => Pow { f: 16649979327439178909u64, e: 853, k: 276 },
+        74 => Pow { f: 12405201291620119593u64, e: 880, k: 284 },
+        75 => Pow { f: 9242595204427927429u64, e: 907, k: 292 },
+        76 => Pow { f: 13772540099066387757u64, e: 933, k: 300 },
+        77 => Pow { f: 10261342003245940623u64, e: 960, k: 308 },
+        78 => Pow { f: 15290591125556738113u64, e: 986, k: 316 },
+        79 => Pow { f: 11392378155556871081u64, e: 1013, k: 324 },
+        80 => Pow { f: 16975966327722178521u64, e: 1039, k: 332 },
+        _ => Pow { f: 0u64, e: 0, k: 0 },
+    }
+}
+
+// The high 64 bits of `a · b`, rounded (`flt2dec::diy_float::Fp::mul`).
+fn mul_hi(a: u64, b: u64) -> u64 {
+    let ah = a >> 32;
+    let al = a & 4294967295;
+    let bh = b >> 32;
+    let bl = b & 4294967295;
+    let ac = ah *% bh;
+    let bc = al *% bh;
+    let ad = ah *% bl;
+    let bd = al *% bl;
+    let tmp = (bd >> 32) +% (ad & 4294967295) +% (bc & 4294967295) +% 2147483648;
+    ac +% (ad >> 32) +% (bc >> 32) +% (tmp >> 32)
+}
+
+// Grisu3's shortest digits (Loitsch 2010, as Rust's `grisu::format_shortest_opt`): exact
+// whenever it answers, and it answers `n == 0` where 64-bit arithmetic cannot decide, which
+// `shortest` then settles.
+fn grisu(mant: u64, minus: u64, plus: u64, exp: i64, out: &mut [u8]) -> Dec {
+    let fail = Dec { n: 0, k: 0 };
+    let p0 = mant +% plus;
+    let lz = p0.leading_zeros();
+    if 64 <= lz { return fail };
+    let pf = p0 << lz;
+    let pe = exp -% lz.wrap::<i64>();
+    let m0 = mant -% minus;
+    let mf = m0 << lz;
+    let vf = mant << lz;
+    // A cached `10^-k` that brings `plus` into `[4, 2^32)` (ALPHA -60, GAMMA -32).
+    let gamma = 0i64 -% 96 -% pe;
+    let scaled = (gamma +% 1087) *% 80;
+    let idx = scaled / 2126;
+    if idx < 0 || 80 < idx { return fail };
+    let c = cached_pow(idx.wrap::<usize>());
+    let plus1 = mul_hi(pf, c.f) +% 1;
+    let minus1 = mul_hi(mf, c.f) -% 1;
+    let v = mul_hi(vf, c.f);
+    let neg_e = pe +% c.e +% 64;
+    let e = (0 -% neg_e).wrap::<u64>();
+    if 64 <= e { return fail };
+    let one = 1 << e;
+    let emask = one -% 1;
+    let plus1int = plus1 >> e;
+    let plus1frac = plus1 & emask;
+    // `10^max_kappa <= plus1int < 10^(max_kappa + 1)`.
+    let max_kappa = 0usize;
+    let ten_kappa = 1u64;
+    while ten_kappa <= plus1int / 10 {
+        ten_kappa *%= 10;
+        max_kappa +%= 1
+    };
+    let dexp = max_kappa.wrap::<i64>() -% c.k +% 1;
+    let delta1 = plus1 -% minus1;
+    let delta1frac = delta1 & emask;
+    let i = 0usize;
+    let remainder = plus1int;
+    loop {
+        if ten_kappa == 0 { return fail };
+        let q = remainder / ten_kappa;
+        let r = remainder % ten_kappa;
+        out.set(i, q.wrap::<u8>() +% 48);
+        i +%= 1;
+        let plus1rem = (r << e) +% plus1frac;
+        if plus1rem < delta1 {
+            let tk = ten_kappa << e;
+            return if weed(out, i, plus1rem, delta1, plus1 -% v, tk, 1) {
+                Dec { n: i, k: dexp }
+            } else {
+                fail
+            }
+        };
+        if max_kappa < i { break };
+        ten_kappa /= 10;
+        remainder = r
+    };
+    let rem = plus1frac;
+    let threshold = delta1frac;
+    let ulp = 1u64;
+    loop {
+        rem *%= 10;
+        threshold *%= 10;
+        ulp *%= 10;
+        let q = rem >> e;
+        let r = rem & emask;
+        out.set(i, q.wrap::<u8>() +% 48);
+        i +%= 1;
+        if r < threshold {
+            return if weed(out, i, r, threshold, (plus1 -% v) *% ulp, one, ulp) {
+                Dec { n: i, k: dexp }
+            } else {
+                fail
+            }
+        };
+        if 20 < i { return fail };
+        rem = r
+    }
+}
+
+// Grisu3's round-and-weed over the `n` digits in `out`: lowers the last one to the candidate
+// closest to `v`, and answers whether it is provably the closest and inside the interval (each
+// argument scaled by one implicit factor: `rem` is `plus1 % 10^kappa`, `threshold`
+// `plus1 - minus1`, `plus1v` `plus1 - v`, `ten_kappa` `10^kappa`, `ulp` the unit of error).
+fn weed(
+    out: &mut [u8],
+    n: usize,
+    rem: u64,
+    threshold: u64,
+    plus1v: u64,
+    ten_kappa: u64,
+    ulp: u64,
+) -> Bool {
+    if n == 0 { return false };
+    let last = n -% 1;
+    let down = plus1v +% ulp;
+    let up = plus1v -% ulp;
+    let w = rem;
+    while w < up
+        && threshold -% w >= ten_kappa
+        && (w +% ten_kappa < up || up -% w >= w +% ten_kappa -% up)
+    {
+        if let Some(c) = out.get(last) {
+            out.set(last, c -% 1);
+        };
+        w +%= ten_kappa
+    };
+    if w < down
+        && threshold -% w >= ten_kappa
+        && (w +% ten_kappa < down || down -% w >= w +% ten_kappa -% down)
+    {
+        return false
+    };
+    2 *% ulp <= w && w <= threshold -% 4 *% ulp
+}
+
+// Grisu, else the exact algorithm.
+fn first(mant: u64, minus: u64, plus: u64, exp: i64, inclusive: Bool, out: &mut [u8]) -> Dec {
+    let d = grisu(mant, minus, plus, exp, out);
+    if 0 < d.n { d } else { shortest(mant, minus, plus, exp, inclusive, out) }
+}
+
+// ryu's choice where two shortest candidates are equally close to `v = mant · 2^exp`: the even
+// one, where `flt2dec`, and so `Display`, takes the upper. The `n` digits `D` stand for
+// `D · 10^p`, `p = k - n`; a tie is `2v · 10^-p = 2D - 1` exactly, and then, `D` odd, `D - 1` is
+// written if it too reads back: above `v - minus · 2^exp`, that is `mant < minus · (2D - 1)`.
+fn tie_to_even(digits: &mut [u8], dec: Dec, mant: u64, minus: u64, exp: i64, inclusive: Bool) {
+    let n = dec.n;
+    while 1 < n && digit(digits, n -% 1) == 48 { n = n -% 1 };
+    let last = digit(digits, n -% 1);
+    if n == 0 || 17 < n || last & 1 == 0 || mant == 0 { return };
+    let d = 0u64;
+    for i in 0..n { d = d *% 10 +% u64::from(digit(digits, i) -% 48) };
+    let odd = d *% 2 -% 1;
+    let p = dec.k -% n.wrap::<i64>();
+    // The powers of two must cancel: `odd` is odd.
+    let tz = mant.trailing_zeros();
+    if exp +% 1 -% p +% tz.wrap::<i64>() != 0 { return };
+    let m = if tz < 64 { mant >> tz } else { 0u64 };
+    let five = 1u64;
+    let k = if p < 0 { 0 -% p } else { p };
+    for _i in 0..k {
+        let Some(x) = five.checked_mul(5) else { return };
+        five = x
+    };
+    let exact = if p <= 0 {
+        match m.checked_mul(five) {
+            Some(x) => x == odd,
+            None => false,
+        }
+    } else {
+        0 < five && m % five == 0 && m / five == odd
+    };
+    let bound = minus *% odd;
+    if exact && (mant < bound || inclusive && mant == bound) {
+        digits.set(n -% 1, last -% 1);
+    }
+}
+
+// Writes `x` at `at` of `b`, as far as it fits, in `put_dec`'s layout over `lo..=hi`, decoded
+// (`flt2dec::decode`) as its sign `neg`, biased exponent `be` (`emask` for a NaN or infinity) and
+// fraction `f`; `hidden` is the implicit bit of a normal one, `bias` the exponent of a
+// subnormal's unit; `even` breaks a tie between two closest shortest digit strings as ryu does.
+// The index after it.
+fn put_float(
+    b: &mut [u8],
+    at: usize,
+    neg: Bool,
+    be: u64,
+    f: u64,
+    emask: u64,
+    hidden: u64,
+    bias: i64,
+    lo: i64,
+    hi: i64,
+    even: Bool,
+) -> usize {
+    if be == emask {
+        let text: &[u8] = if f != 0 { b"NaN" } else if neg { b"-inf" } else { b"inf" };
+        for i in 0..text.len() { at = put(b, at, text[i]) };
+        return at
+    };
+    if neg { at = put(b, at, 45) };
+    if be == 0 && f == 0 {
+        at = put(b, at, 48);
+        at = put(b, at, 46);
+        return put(b, at, 48)
+    };
+    let digits = [0u8; 32];
+    let dec = digits_of(be, f, hidden, bias, even, &mut digits);
+    put_dec(b, at, false, &digits, dec, lo, hi)
+}
+
+// The shortest digits of the nonzero finite float of biased exponent `be` and fraction `f`
+// into `digits`, as `put_float` takes them.
+fn digits_of(be: u64, f: u64, hidden: u64, bias: i64, even: Bool, digits: &mut [u8; 32]) -> Dec {
+    // `mant · 2^exp`, with `(mant - minus, mant + plus) · 2^exp` reading back to it.
+    let mant = f << 1;
+    let plus = 1u64;
+    let exp = bias -% 1;
+    let inclusive = true;
+    if be != 0 {
+        let e = be.wrap::<i64>() -% 1 +% bias;
+        if f == 0 {
+            mant = hidden << 2;
+            plus = 2;
+            exp = e -% 2
+        } else {
+            mant = (f | hidden) << 1;
+            exp = e -% 1;
+            inclusive = f & 1 == 0
+        }
+    };
+    let dec = first(mant, 1, plus, exp, inclusive, digits);
+    if even { tie_to_even(digits, dec, mant, 1, exp, inclusive) };
+    dec
+}
+
+// Writes the float of sign `neg`, biased exponent `be` and fraction `f` (decoded as
+// `put_float` decodes it) at `at` of `b`, as far as it fits, as Rust's `Display` writes it:
+// the shortest digits, in fixed notation with no exponent and no fraction when it has none
+// (`1`, `-0`, `10000000000000000`, `0.00000015`); the index after it.
+fn put_plain(
+    b: &mut [u8],
+    at: usize,
+    neg: Bool,
+    be: u64,
+    f: u64,
+    emask: u64,
+    hidden: u64,
+    bias: i64,
+) -> usize {
+    if be == emask {
+        let text: &[u8] = if f != 0 { b"NaN" } else if neg { b"-inf" } else { b"inf" };
+        for i in 0..text.len() { at = put(b, at, text[i]) };
+        return at
+    };
+    if neg { at = put(b, at, 45) };
+    if be == 0 && f == 0 { return put(b, at, 48) };
+    let digits = [0u8; 32];
+    let dec = digits_of(be, f, hidden, bias, false, &mut digits);
+    let n = dec.n;
+    while 1 < n && digit(&digits, n -% 1) == 48 { n = n -% 1 };
+    let k = dec.k;
+    if 0 < k {
+        let int = k.wrap::<usize>();
+        for i in 0..int { at = put(b, at, if i < n { digit(&digits, i) } else { 48u8 }) };
+        if int < n {
+            at = put(b, at, 46);
+            for i in int..n { at = put(b, at, digit(&digits, i)) }
+        };
+        at
+    } else {
+        at = put(b, at, 48);
+        at = put(b, at, 46);
+        for _i in 0..(0 -% k).wrap::<usize>() { at = put(b, at, 48) };
+        for i in 0..n { at = put(b, at, digit(&digits, i)) };
+        at
+    }
+}
+
+// Writes `x` as `put_float` writes it in `weir run`'s layout: 24 bytes at most, one `put`.
+fn put_float_text(neg: Bool, be: u64, f: u64, emask: u64, hidden: u64, bias: i64) with Fmt {
+    let t = [0u8; 32];
+    let k = put_float(&mut t, 0, neg, be, f, emask, hidden, bias, -3i64, 16, false);
+    if k <= 32 { Fmt.put(Utf8View { b: &t[..k] }) }
+}
+
+// `mant · 2^e2`: the finite float of biased exponent `be` and fraction `f`, decoded as
+// `put_float` decodes it.
+fn exact_of(f: u64, be: u64, hidden: u64, bias: i64) -> (u64, i64) {
+    if be == 0 { (f, bias) } else { (f | hidden, be.wrap::<i64>() -% 1 +% bias) }
+}
+
+// Writes backwards, to end at `text[1120]`, the decimal digits of `mant · 2^e2 · 10^s` rounded
+// to an integer, a tie to the even one; answers their count, at least one. `s` is at most `-e2`
+// when that is positive, else at most 0: past it the digits are zeros, so a `Big` holds it.
+fn exact_digits(mant: u64, e2: i64, s: i64, text: &mut [u8; 1120]) -> usize {
+    let n = Big::of(mant);
+    if 0 < s { n.mul_pow10(s.wrap::<usize>()) };
+    if 0 < e2 { n.mul_pow2(e2.wrap::<usize>()) };
+    // What is dropped below the units: above half of one, or exactly half.
+    let above = false;
+    let tie = false;
+    if e2 < 0 {
+        let sh = (0 -% e2).wrap::<usize>();
+        let half = n.bit(sh -% 1) == 1;
+        let rest = n.any_below(sh -% 1);
+        above = half && rest;
+        tie = half && !rest;
+        n.shr(sh)
+    };
+    if s < 0 {
+        // The digits taken off, nine at a time, then the last one to nine at once: the first
+        // of those below the units is `top`, and any other nonzero one makes the dropped part
+        // more than `top` tenths.
+        let sticky = above || tie;
+        let j = (0 -% s).wrap::<usize>();
+        while 9 < j {
+            let r = n.div_small(1000000000);
+            sticky = sticky || r != 0;
+            j -%= 9
+        };
+        let unit = 10u64;
+        for _i in 1..j { unit *%= 10 };
+        let top = n.div_small(unit);
+        for _i in 1..j {
+            sticky = sticky || top % 10 != 0;
+            top /= 10
+        };
+        above = 5 < top || top == 5 && sticky;
+        tie = top == 5 && !sticky
+    };
+    if above || tie && n.bit(0) == 1 { n.add(&Big::of(1)) };
+    let len = 0usize;
+    loop {
+        let chunk = n.div_small(1000000000);
+        for _j in 0usize..9usize {
+            text.set(1119 -% len, (chunk % 10).wrap::<u8>() +% 48);
+            len +%= 1;
+            chunk /= 10;
+            if n.n == 0 && chunk == 0 { break }
+        };
+        if n.n == 0 || 1110 < len { break }
+    };
+    len
+}
+
+// Writes the finite nonnegative float of fraction `f` and biased exponent `be` in fixed
+// notation with `p` fraction digits, its exact value rounded half to even (Rust's `{:.p}`).
+fn put_fixed(f: u64, be: u64, hidden: u64, bias: i64, p: usize) with Fmt {
+    let (mant, e2) = exact_of(f, be, hidden, bias);
+    let sh = if e2 < 0 { (0 -% e2).wrap::<usize>() } else { 0 };
+    // `d`: the fraction digits of the exact value, at most `p` (past them it has only zeros).
+    let d = if p < sh { p } else { sh };
+    let text = [0u8; 1120];
+    let len = exact_digits(mant, e2, d.wrap::<i64>(), &mut text);
+    while len <= d && len < 1120 {
+        text.set(1119 -% len, 48);
+        len +%= 1
+    };
+    let start = 1120 -% len;
+    let point = 1120 -% d;
+    if start <= point && point <= 1120 { Fmt.put(Utf8View { b: &text[start..point] }) };
+    if 0 < p {
+        put_str(".");
+        if point < 1120 { Fmt.put(Utf8View { b: &text[point..] }) };
+        put_fill('0', p -% d)
+    }
+}
+
+// Writes the finite nonnegative float of fraction `f` and biased exponent `be` with `p` digits
+// after its first significant one and an exponent, its exact value rounded half to even (Rust's
+// `{:.pe}`): `1.23e4`, `0.00e0`; `E` for the exponent when `upper`.
+fn put_exp_exact(f: u64, be: u64, hidden: u64, bias: i64, p: usize, upper: Bool) with Fmt {
+    let e = if upper { "E" } else { "e" };
+    let (mant, e2) = exact_of(f, be, hidden, bias);
+    if mant == 0 {
+        put_str("0");
+        if 0 < p {
+            put_str(".");
+            put_fill('0', p)
+        };
+        put_str(e);
+        put_str("0");
+        return
+    };
+    let sh = if e2 < 0 { 0 -% e2 } else { 0i64 };
+    let want = p.wrap::<i64>() +% 1;
+    // `k`, the exponent of the first digit: the estimate is it or one above, and a rounding that
+    // carries (`9.99` to `10.0`) moves it up one.
+    let k = estimate(mant, e2);
+    let text = [0u8; 1120];
+    let len = 0usize;
+    let zeros = 0i64;
+    for _t in 0..4 {
+        let s = p.wrap::<i64>() -% k;
+        let exact = if sh < s { sh } else { s };
+        len = exact_digits(mant, e2, exact, &mut text);
+        zeros = s -% exact;
+        let got = len.wrap::<i64>() +% zeros;
+        if got == want { break };
+        if got < want { k -%= 1 } else { k +%= 1 }
+    };
+    let start = 1120 -% len;
+    let first = start +% 1;
+    if start < first && first <= 1120 {
+        Fmt.put(Utf8View { b: &text[start..first] });
+        if 0 < p {
+            put_str(".");
+            if first < 1120 { Fmt.put(Utf8View { b: &text[first..] }) };
+            if 0 < zeros { put_fill('0', zeros.wrap::<usize>()) }
+        }
+    };
+    put_str(e);
+    put_signed(k)
+}
+
+// Writes the finite nonnegative float of biased exponent `be` and fraction `f` as its shortest
+// digits that read back, with an exponent (Rust's `{:e}`): `1.2345e3`, `1e0`, `0e0`; `E` for
+// the exponent when `upper`.
+fn put_exp_shortest(be: u64, f: u64, hidden: u64, bias: i64, upper: Bool) with Fmt {
+    let t = [0u8; 32];
+    let k = if be == 0 && f == 0 {
+        let a = put(&mut t, 0, 48);
+        let b = put(&mut t, a, 101);
+        put(&mut t, b, 48)
+    } else {
+        let digits = [0u8; 32];
+        let dec = digits_of(be, f, hidden, bias, false, &mut digits);
+        put_dec(&mut t, 0, false, &digits, dec, 1000i64, -1000i64)
+    };
+    if upper { for i in 0..t.len() { if t[i] == 101 { t[i] = 69 } } };
+    if k <= 32 { Fmt.put(Utf8View { b: &t[..k] }) }
+}
+
+/// Writes the finite `v` at `b[i..]` as serde_json writes a float (the `ryu` crate's
+/// `format64`): the shortest digits that read back as `v`, the closest of those, a tie to the
+/// even one (where `Display` takes the upper: `631196540751334.2`, not `.3`), in fixed notation
+/// with at least one fraction digit when `1e-5 <= |v| < 1e16` (`0.00001`, `1.5`, `123.0`,
+/// `1000000000000000.0`), else as `1e16`, `1.5e-7`, `5e-324`; zero as `0.0` or `-0.0`. It writes
+/// only the bytes that fit and answers the index after the value, so a call on an empty slice
+/// measures it (24 bytes at most). No allocation. JSON has no NaN or infinity: given one, it
+/// writes `NaN`, `inf` or `-inf`, as `Display` does, and the caller writes `null` instead.
+pub fn put_f64(b: &mut [u8], i: usize, v: f64) -> usize {
+    let x = v.to_bits();
+    let be = x >> 52 & 2047;
+    let f = x & 4503599627370495;
+    put_float(b, i, x >> 63 == 1, be, f, 2047u64, 4503599627370496u64, -1074i64, -4i64, 16i64, true)
+}
+
+/// Writes `v` at `b[i..]` as Rust's `Display` (`{}`) writes an `f64`: the shortest digits that
+/// read back as `v`, the closest of those, a tie rounded up (as `Display` for `f64` does), in
+/// plain decimal at every magnitude, never an exponent, and no fraction where there is none:
+/// `1`, `-0`, `1.5`, `10000000000000000`, `0.00000015`, `NaN`, `inf`. It writes only the bytes
+/// that fit and answers the index after the value, so a call on an empty slice measures it
+/// (at most 327 bytes, for `-5e-324`; 310 for `-f64::MAX`). No allocation. [`put_f64`] is
+/// serde_json's layout of the same digits, with an exponent past `1e16`.
+pub fn put_f64_plain(b: &mut [u8], i: usize, v: f64) -> usize {
+    let x = v.to_bits();
+    let be = x >> 52 & 2047;
+    put_plain(b, i, x >> 63 == 1, be, x & 4503599627370495, 2047u64, 4503599627370496u64, -1074i64)
+}
+
+/// Writes `v` at `b[i..]` as Rust's `Display` writes an `f32`, as [`put_f64_plain`] does an
+/// `f64` over the `f32`'s own shortest digits (`0.1`, `340282350000000000000000000000000000000`):
+/// at most 48 bytes.
+pub fn put_f32_plain(b: &mut [u8], i: usize, v: f32) -> usize {
+    let x = u64::from(v.to_bits());
+    let be = x >> 23 & 255;
+    put_plain(b, i, x >> 31 == 1, be, x & 8388607, 255, 8388608, -149i64)
+}
+
+/// An `f64` formatted as [`put_f64_plain`] writes it, Rust's `Display` layout with no exponent:
+/// `println(&plain(1e16))` prints `10000000000000000`, and `{plain(x)}` in an `f"…"` hole.
+/// What [`plain`] makes.
+pub struct Plain: copy {
+    v: f64,
+}
+
+/// `v` as a [`Plain`], to format in Rust's layout.
+pub fn plain(v: f64) -> Plain {
+    Plain { v }
+}
+
+impl Display for Plain {
+    fn fmt(&self) with Fmt {
+        let t = [0u8; 336];
+        let k = put_f64_plain(&mut t, 0, self.v);
+        if k <= t.len() { Fmt.put(Utf8View { b: &t[..k] }) }
+    }
+}
+
+// The decimal `d · 10^e`.
+struct Short: copy {
+    d: u64,
+    e: i64,
+}
+
+// Entry `i < 31` of ryu's `FLOAT_POW5_INV_SPLIT`: `floor(2^(pow5_bits(i) + 58) / 5^i) + 1`.
+fn pow5_inv_split(i: u64) -> u64 {
+    match i {
+        0 => 576460752303423489,
+        1 => 461168601842738791,
+        2 => 368934881474191033,
+        3 => 295147905179352826,
+        4 => 472236648286964522,
+        5 => 377789318629571618,
+        6 => 302231454903657294,
+        7 => 483570327845851670,
+        8 => 386856262276681336,
+        9 => 309485009821345069,
+        10 => 495176015714152110,
+        11 => 396140812571321688,
+        12 => 316912650057057351,
+        13 => 507060240091291761,
+        14 => 405648192073033409,
+        15 => 324518553658426727,
+        16 => 519229685853482763,
+        17 => 415383748682786211,
+        18 => 332306998946228969,
+        19 => 531691198313966350,
+        20 => 425352958651173080,
+        21 => 340282366920938464,
+        22 => 544451787073501542,
+        23 => 435561429658801234,
+        24 => 348449143727040987,
+        25 => 557518629963265579,
+        26 => 446014903970612463,
+        27 => 356811923176489971,
+        28 => 570899077082383953,
+        29 => 456719261665907162,
+        30 => 365375409332725730,
+        _ => 0,
+    }
+}
+
+// Entry `i < 47` of ryu's `FLOAT_POW5_SPLIT`: `5^i` scaled to 61 bits, truncated.
+fn pow5_split(i: u64) -> u64 {
+    match i {
+        0 => 1152921504606846976,
+        1 => 1441151880758558720,
+        2 => 1801439850948198400,
+        3 => 2251799813685248000,
+        4 => 1407374883553280000,
+        5 => 1759218604441600000,
+        6 => 2199023255552000000,
+        7 => 1374389534720000000,
+        8 => 1717986918400000000,
+        9 => 2147483648000000000,
+        10 => 1342177280000000000,
+        11 => 1677721600000000000,
+        12 => 2097152000000000000,
+        13 => 1310720000000000000,
+        14 => 1638400000000000000,
+        15 => 2048000000000000000,
+        16 => 1280000000000000000,
+        17 => 1600000000000000000,
+        18 => 2000000000000000000,
+        19 => 1250000000000000000,
+        20 => 1562500000000000000,
+        21 => 1953125000000000000,
+        22 => 1220703125000000000,
+        23 => 1525878906250000000,
+        24 => 1907348632812500000,
+        25 => 1192092895507812500,
+        26 => 1490116119384765625,
+        27 => 1862645149230957031,
+        28 => 1164153218269348144,
+        29 => 1455191522836685180,
+        30 => 1818989403545856475,
+        31 => 2273736754432320594,
+        32 => 1421085471520200371,
+        33 => 1776356839400250464,
+        34 => 2220446049250313080,
+        35 => 1387778780781445675,
+        36 => 1734723475976807094,
+        37 => 2168404344971008868,
+        38 => 1355252715606880542,
+        39 => 1694065894508600678,
+        40 => 2117582368135750847,
+        41 => 1323488980084844279,
+        42 => 1654361225106055349,
+        43 => 2067951531382569187,
+        44 => 1292469707114105741,
+        45 => 1615587133892632177,
+        46 => 2019483917365790221,
+        _ => 0,
+    }
+}
+
+// `ceil(log₂ 5^e)` for `0 < e <= 3528`, and 1 for `e = 0` (ryu's `pow5bits`).
+fn pow5_bits(e: i64) -> i64 {
+    let t = e *% 1217359;
+    (t >> 19) +% 1
+}
+
+// `(m · factor) >> shift`, `m < 2^32`, `32 < shift`, in 64-bit halves (ryu's `mulShift32`).
+fn mul_shift32(m: u64, factor: u64, shift: i64) -> u64 {
+    let lo = m *% (factor & 4294967295);
+    let hi = m *% (factor >> 32);
+    let sum = (lo >> 32) +% hi;
+    let s = (shift -% 32).wrap::<u64>();
+    if s < 64 { sum >> s } else { 0u64 }
+}
+
+// Whether `5^p` divides `v`, `0 < v` (ryu's `multipleOfPowerOf5`).
+fn has_pow5(v: u64, p: i64) -> Bool {
+    let count = 0i64;
+    while v % 5 == 0 && count < p {
+        v /= 5;
+        count +%= 1
+    };
+    p <= count
+}
+
+// The shortest digits `d · 10^e` that read back as the nonzero finite `f32` of biased exponent
+// `be` and fraction `f`, the closest of those, a tie to the even one, `d` without trailing
+// zeros: Ryu's `f2s` (Adams 2018, as the `ryu` crate's `f2s.rs`), all in 64-bit arithmetic.
+fn f2s(be: u64, f: u64) -> Short {
+    // `m2 · 2^e2`, with `e2` lowered by 2 for the interval's quarter-units.
+    let e2 = -151i64;
+    let m2 = f;
+    if be != 0 {
+        e2 = be.wrap::<i64>() -% 152;
+        m2 = f | 8388608
+    };
+    let even = m2 & 1 == 0;
+    let mv = m2 << 2;
+    let mp = mv +% 2;
+    // The gap below is half the one above at a power of two, but for the smallest normal.
+    let mm_shift = f != 0 || be <= 1;
+    let mm = if mm_shift { mv -% 2 } else { mv -% 1 };
+    let vr = 0u64;
+    let vp = 0u64;
+    let vm = 0u64;
+    let e10 = 0i64;
+    let vm_tz = false;
+    let vr_tz = false;
+    let last = 0u64;
+    if 0 <= e2 {
+        let t = e2 *% 78913;
+        let q = t >> 18;
+        e10 = q;
+        let i = q -% e2 +% 58 +% pow5_bits(q);
+        let fct = pow5_inv_split(q.wrap::<u64>());
+        vr = mul_shift32(mv, fct, i);
+        vp = mul_shift32(mp, fct, i);
+        vm = mul_shift32(mm, fct, i);
+        let below = vp -% 1;
+        if q != 0 && below / 10 <= vm / 10 {
+            // The loop below may not run, and the rounding needs the last removed digit.
+            let l = q -% 1 -% e2 +% 58 +% pow5_bits(q -% 1);
+            let r = mul_shift32(mv, pow5_inv_split((q -% 1).wrap::<u64>()), l);
+            last = r % 10
+        };
+        // At most one of `mp`, `mv` and `mm` is a multiple of 5.
+        if q <= 9 {
+            if mv % 5 == 0 {
+                vr_tz = has_pow5(mv, q)
+            } else if even {
+                vm_tz = has_pow5(mm, q)
+            } else if has_pow5(mp, q) {
+                vp -%= 1
+            }
+        }
+    } else {
+        let t = (0 -% e2) *% 732923;
+        let q = t >> 20;
+        e10 = q +% e2;
+        let i = 0 -% e2 -% q;
+        let j = q -% pow5_bits(i) +% 61;
+        let fct = pow5_split(i.wrap::<u64>());
+        vr = mul_shift32(mv, fct, j);
+        vp = mul_shift32(mp, fct, j);
+        vm = mul_shift32(mm, fct, j);
+        let below = vp -% 1;
+        if q != 0 && below / 10 <= vm / 10 {
+            let l = q -% 1 -% pow5_bits(i +% 1) +% 61;
+            let r = mul_shift32(mv, pow5_split((i +% 1).wrap::<u64>()), l);
+            last = r % 10
+        };
+        // `vr`, `vp`, `vm` end in zeros where `mv`, `mp`, `mm` have `q` trailing zero bits.
+        if q <= 1 {
+            vr_tz = true;
+            if even { vm_tz = mm_shift } else { vp = vp -% 1 }
+        } else if q < 31 {
+            vr_tz = q -% 1 <= mv.trailing_zeros().wrap::<i64>()
+        }
+    };
+    let removed = 0i64;
+    let output = 0u64;
+    if vm_tz || vr_tz {
+        while vm / 10 < vp / 10 {
+            vm_tz = vm_tz && vm % 10 == 0;
+            vr_tz = vr_tz && last == 0;
+            last = vr % 10;
+            vr /= 10;
+            vp /= 10;
+            vm /= 10;
+            removed +%= 1
+        };
+        if vm_tz {
+            while vm % 10 == 0 {
+                vr_tz = vr_tz && last == 0;
+                last = vr % 10;
+                vr /= 10;
+                vp /= 10;
+                vm /= 10;
+                removed +%= 1
+            }
+        };
+        // An exact tie, `…50…0`, rounds to the even `vr`.
+        if vr_tz && last == 5 && vr % 2 == 0 { last = 4u64 };
+        let up = vr == vm && (!even || !vm_tz) || 5 <= last;
+        output = if up { vr +% 1 } else { vr }
+    } else {
+        while vm / 10 < vp / 10 {
+            last = vr % 10;
+            vr /= 10;
+            vp /= 10;
+            vm /= 10;
+            removed +%= 1
+        };
+        output = if vr == vm || 5 <= last { vr +% 1 } else { vr }
+    };
+    let e = e10 +% removed;
+    while output % 10 == 0 {
+        output /= 10;
+        e +%= 1
+    };
+    Short { d: output, e }
+}
+
+// The decimal digit count of `0 < v < 10^9`.
+fn dec_len(v: u64) -> usize {
+    if v < 10000 {
+        if v < 100 { if v < 10 { 1usize } else { 2usize } } else if v < 1000 { 3 } else { 4 }
+    } else if v < 1000000 {
+        if v < 100000 { 5usize } else { 6usize }
+    } else if v < 10000000 {
+        7
+    } else if v < 100000000 {
+        8
+    } else {
+        9
+    }
+}
+
+// Writes the last `n` decimal digits of `v` at `b[end - n..end]`, as far as they fit, two a step
+// from `digit_pair_byte`'s table; `v / 10^n`.
+fn put_digits(b: &mut [u8], end: usize, v: u64, n: usize) -> u64 {
+    let j = end;
+    let left = n;
+    while 2 <= left {
+        let q = v / 100;
+        let p = (v -% q *% 100).wrap::<usize>() *% 2;
+        j -%= 2;
+        if p < 199 {
+            b.set(j, digit_pair_byte(p));
+            b.set(j +% 1, digit_pair_byte(p + 1));
+        };
+        v = q;
+        left -%= 2
+    };
+    if left == 1 {
+        let q = v / 10;
+        b.set(j -% 1, (v -% q *% 10).wrap::<u8>() +% 48);
+        v = q
+    };
+    v
+}
+
+// Writes `c` `n` times from `at` of `b`, as far as it fits; the index after.
+fn put_run(b: &mut [u8], at: usize, c: u8, n: usize) -> usize {
+    for i in 0..n { b.set(at +% i, c) };
+    at +% n
+}
+
+// `put_dec`'s layout over `-5..=13` for the digits `s.d · 10^s.e`, written straight from the
+// integer: the index after.
+fn put_short(b: &mut [u8], at: usize, neg: Bool, s: Short) -> usize {
+    if neg { at = put(b, at, 45) };
+    let n = dec_len(s.d);
+    let k = s.e +% n.wrap::<i64>();
+    if k < -5i64 || 13 < k {
+        if 1 < n {
+            let top = put_digits(b, at +% n +% 1, s.d, n -% 1);
+            put(b, at, top.wrap::<u8>() +% 48);
+            put(b, at +% 1, 46);
+            at = at +% n +% 1
+        } else {
+            at = put(b, at, s.d.wrap::<u8>() +% 48)
+        };
+        at = put(b, at, 101);
+        let x = k -% 1;
+        if x < 0 {
+            at = put(b, at, 45);
+            x = 0 -% x
+        };
+        // At most two digits: `|x| <= 45`.
+        let e = x.wrap::<u64>();
+        if 10 <= e { at = put(b, at, (e / 10).wrap::<u8>() +% 48) };
+        put(b, at, (e % 10).wrap::<u8>() +% 48)
+    } else if 0 < k {
+        let int = k.wrap::<usize>();
+        if n <= int {
+            put_digits(b, at +% n, s.d, n);
+            at = put_run(b, at +% n, 48, int -% n);
+            at = put(b, at, 46);
+            put(b, at, 48)
+        } else {
+            let top = put_digits(b, at +% n +% 1, s.d, n -% int);
+            put_digits(b, at +% int, top, int);
+            put(b, at +% int, 46);
+            at +% n +% 1
+        }
+    } else {
+        at = put(b, at, 48);
+        at = put(b, at, 46);
+        at = put_run(b, at, 48, (0 -% k).wrap::<usize>());
+        put_digits(b, at +% n, s.d, n);
+        at +% n
+    }
+}
+
+/// Writes the finite `v` at `b[i..]` as serde_json writes an `f32` (ryu's `format32`), as
+/// [`put_f64`] does an `f64` over the `f32`'s own shortest digits (`0.1`, `3.4028235e38`,
+/// `-3290493.2`), in fixed notation when `1e-6 <= |v| < 1e13` (16 bytes at most).
+pub fn put_f32(b: &mut [u8], i: usize, v: f32) -> usize {
+    let x = u64::from(v.to_bits());
+    let be = x >> 23 & 255;
+    let f = x & 8388607;
+    let neg = x >> 31 == 1;
+    // NaN, the infinities and the zeros take `put_float`'s text; Ryu needs a nonzero value.
+    if be == 255 || be == 0 && f == 0 {
+        return put_float(b, i, neg, be, f, 255, 8388608, -149i64, -5i64, 13, true)
+    };
+    put_short(b, i, neg, f2s(be, f))
+}
+
+// The same three impls `std::cmp` gives `&[u8]`, over the bytes.
+impl Eq for String {
+    fn eq(&self, o: &String) -> Bool {
+        self.as_bytes() == o.as_bytes()
+    }
+}
+
+// Lexicographic by byte, which for UTF-8 is by code point; a proper prefix first.
+impl Ord for String {
+    fn cmp(&self, o: &String) -> Order {
+        self.as_bytes().cmp(&o.as_bytes())
+    }
+}
+
+// As `&[u8]` and `Str` hash, so equal text hashes alike whatever holds it.
+impl Hash for String {
+    fn hash(&self, h: &mut Hasher) {
+        self.as_bytes().hash(h)
+    }
+}
+
+// The bytes copied into a fresh buffer in `self`'s region: the impl keeps `Self`'s `_`, which
+// the row's `Alloc` serves, so it is region-bound (decision 4451).
+impl Clone for String {
+    fn clone(&self) -> String with Alloc {
+        let out = String::with_capacity(self.bytes.len());
+        out.push_valid(self.as_bytes());
+        out
+    }
+}

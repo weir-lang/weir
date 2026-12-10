@@ -1,0 +1,120 @@
+// bench/regex's Weir side, the twin of rust/src/main.rs: `<model> <n> <pattern> <haystack>` runs
+// `n` rounds of one of rebar's measurement models over one haystack, both files read before the
+// first round, and prints `count <c>`, `c` the count every round gave (README.md).
+// Paths are beneath the working directory, the one the root hands a program.
+use std::args::{parse_arg_or};
+use std::bytes::{lines, parse_usize};
+use std::env::{arg};
+use std::fs::{Blocking, cwd};
+use std::regex::{CaptureLocations, Matches, Regex};
+use std::string::{eprintln, println};
+
+// What a round does, as rebar's models name it.
+enum Model: copy {
+    // The matches of the regex in the haystack.
+    Count,
+    // The sum of the matches' lengths.
+    CountSpans,
+    // The lines with a match.
+    Grep,
+    // The capture groups that took part in a match, over every match of every line.
+    GrepCaptures,
+    // `Regex::new`, then the matches in the haystack (a few dozen bytes).
+    Compile,
+}
+
+fn model(b: &[u8]) -> Option<Model> {
+    if b == b"count" {
+        Some(Count)
+    } else if b == b"count-spans" {
+        Some(CountSpans)
+    } else if b == b"grep" {
+        Some(Grep)
+    } else if b == b"grep-captures" {
+        Some(GrepCaptures)
+    } else if b == b"compile" {
+        Some(Compile)
+    } else {
+        None
+    }
+}
+
+fn count(re: &mut Regex, hay: &[u8]) -> usize {
+    let it = Matches::new();
+    let c: usize = 0;
+    while let Some(_) = it.next(re, hay) { c +%= 1 }
+    c
+}
+
+fn count_spans(re: &mut Regex, hay: &[u8]) -> usize {
+    let it = Matches::new();
+    let c: usize = 0;
+    while let Some(m) = it.next(re, hay) { c +%= m.len() }
+    c
+}
+
+fn grep(re: &mut Regex, hay: &[u8]) -> usize {
+    let c: usize = 0;
+    for l in lines(hay) { if re.is_match(l) { c +%= 1 } }
+    c
+}
+
+fn grep_captures(re: &mut Regex, locs: &mut CaptureLocations, hay: &[u8]) -> usize {
+    let c: usize = 0;
+    for l in lines(hay) {
+        let it = Matches::new();
+        while let Some(_) = it.next_captures(re, l, locs) {
+            for i in 0..locs.len() { if locs.get(i).is_some() { c +%= 1 } }
+        }
+    }
+    c
+}
+
+fn fail(msg: Str) -> ExitCode with Stderr {
+    eprintln(&msg);
+    ExitCode { code: 2 }
+}
+
+fn main() -> ExitCode with Sys, Env, Alloc, Stdout, Stderr {
+    let Some(a) = arg(0) else {
+        return fail(
+            "usage: regex <count|count-spans|grep|grep-captures|compile> <n> <pattern> <haystack>",
+        )
+    };
+    let Some(m) = model(a.as_bytes()) else { return fail("unknown model") };
+    let n = parse_arg_or(1, parse_usize, 0);
+    if n == 0 { return fail("n is not a positive number") };
+    let Some(pp) = arg(2) else { return fail("no pattern file") };
+    let Some(hp) = arg(3) else { return fail("no haystack file") };
+    with Blocking {
+        let Ok(d) = cwd() else { return fail("cannot open the working directory") };
+        let Ok(pat) = d.read_all(pp.as_bytes()) else { return fail("cannot read the pattern") };
+        let Ok(hay) = d.read_all(hp.as_bytes()) else { return fail("cannot read the haystack") };
+        let Ok(re) = Regex::new(pat.as_bytes()) else {
+            return fail("the pattern does not compile")
+        };
+        let locs: CaptureLocations = re.capture_locations();
+        let first: usize = 0;
+        for k in 0..n {
+            let c = match m {
+                Count => count(&mut re, hay.as_bytes()),
+                CountSpans => count_spans(&mut re, hay.as_bytes()),
+                Grep => grep(&mut re, hay.as_bytes()),
+                GrepCaptures => grep_captures(&mut re, &mut locs, hay.as_bytes()),
+                Compile => {
+                    let Ok(fresh) = Regex::new(pat.as_bytes()) else {
+                        return fail("the pattern does not compile")
+                    };
+                    count(&mut fresh, hay.as_bytes())
+                },
+            };
+            if k == 0 {
+                first = c
+            } else if c != first {
+                return fail("two rounds counted differently")
+            };
+        }
+        println(&f"count {first}");
+        ExitCode::SUCCESS
+    }
+}

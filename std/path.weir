@@ -1,0 +1,751 @@
+//! Paths as bytes, with Rust's `std::path` semantics on Unix (Rust 1.99): [`Path`], a borrowed
+//! view of a path (`Path::new(b"a/b.txt")`), and [`PathBuf`], an owned one in any region. The
+//! separator is `/` alone; a path is any bytes, UTF-8 or not, and every method works on the
+//! bytes, so a name that is not UTF-8 is handled as any other.
+//!
+//! A path is read as its [`Components`], each a [`Component`]: a leading `/` is `RootDir`, a
+//! leading `.` alone or before a `/` is `CurDir`, `..` is `ParentDir` and every other name is
+//! `Normal`; repeated separators, a trailing separator and an interior or trailing `.` are not
+//! components, so `a//b/./c/` reads as `a`, `b`, `c`. [`Path::parent`], [`Path::file_name`],
+//! [`Path::file_stem`], [`Path::extension`], [`Path::starts_with`], [`Path::ends_with`],
+//! [`Path::strip_prefix`], equality and order all go by components, as Rust's do: `a/b/` equals
+//! `a//b`, and `a/bc` does not start with `a/b`.
+//! [`PathBuf::push`] (and [`Path::join`]) adds a separator unless the path ends in one, and an
+//! absolute argument replaces the whole path: `Path::new(b"a").join(b"/etc")` is `/etc`.
+//!
+//! Every operation here is lexical: nothing reads the file system, `..` is a component like any
+//! other (`a/b/..` has the parent `a/b`, not the directory above `a`), and no path is made
+//! absolute or canonical. `std::fs` resolves a path only beneath a `Dir` it is handed, where an
+//! absolute path, or a `..` that would leave the `Dir`, fails `LeavesDirectory`.
+//!
+//! Differences from Rust, each because Weir's paths are bytes: an argument is a `&[u8]`, not
+//! `AsRef<Path>` (`p.push(b"x")`, `p.join(q.as_bytes())`); a [`Path`] is a `copy` view whose
+//! methods take it by value; [`PathBuf::set_extension`] answers `false` where Rust panics, for an
+//! extension holding a `/`, and [`Path::with_extension`] then answers the path unchanged.
+//! [`Path`] and [`PathBuf`] implement [`Display`] themselves, writing a byte that is not UTF-8 as
+//! U+FFFD (Rust's `path.display()`), and [`Debug`] as Rust's `{:?}` of a path: `"a/b"`, a byte
+//! that is not UTF-8 as `\xFF`.
+use buf::{Buf};
+use bytes::{ends_with, rfind_byte};
+use clone::{Clone, DeriveClone};
+use cmp::{Eq, Ord, Less, Equal, Greater, Hash, Hasher};
+use debug::{Debug, put_debug_str};
+use iter::{Iterator};
+use scan::{find};
+use string::{Display, Fmt, put_str, put_utf8_lossy};
+
+// Components's states, Rust's `State`, in its order: no prefix exists on Unix, the start
+// directory (`/` or a leading `.`), the names, and nothing left.
+const PREFIX: u8 = 0;
+const START: u8 = 1;
+const BODY: u8 = 2;
+const DONE: u8 = 3;
+
+// What a step yields: nothing (the components are exhausted), or a component's kind.
+const NONE: u8 = 0;
+const ROOT: u8 = 1;
+const CUR: u8 = 2;
+const PARENT: u8 = 3;
+const NORMAL: u8 = 4;
+
+/// The separator, `/`: the only one on Unix (Rust's `std::path::MAIN_SEPARATOR`).
+pub const MAIN_SEPARATOR: u8 = b'/';
+
+/// Whether `b` separates components: `b'/'` (Rust's `std::path::is_separator`).
+pub fn is_separator(b: u8) -> Bool {
+    b == b'/'
+}
+
+/// One component of a path, borrowing the path's bytes (Rust's `std::path::Component`, without
+/// Windows' `Prefix`). Ordered as Rust's: `RootDir` < `CurDir` < `ParentDir` < every `Normal`,
+/// and `Normal`s by their bytes.
+pub enum Component: copy {
+    /// The root, `/`: a path that starts with it is absolute.
+    RootDir,
+    /// `.` at the start of a relative path.
+    CurDir,
+    /// `..`.
+    ParentDir,
+    /// A name: anything between separators but `.` and `..`.
+    Normal(&[u8]),
+}
+
+impl Component {
+    /// The component's bytes: `/`, `.`, `..` or the name (Rust's `as_os_str`).
+    pub fn as_bytes(self) -> &[u8] {
+        match self {
+            RootDir => b"/",
+            CurDir => b".",
+            ParentDir => b"..",
+            Normal(b) => b,
+        }
+    }
+
+    // The kind's position in Rust's order.
+    fn rank(self) -> u8 {
+        match self {
+            RootDir => ROOT,
+            CurDir => CUR,
+            ParentDir => PARENT,
+            Normal(_) => NORMAL,
+        }
+    }
+}
+
+impl Eq for Component {
+    fn eq(&self, o: &Component) -> Bool {
+        self.rank() == o.rank() && self.as_bytes() == o.as_bytes()
+    }
+}
+
+impl Ord for Component {
+    fn cmp(&self, o: &Component) -> Order {
+        let a = self.rank();
+        let b = o.rank();
+        if a < b { return Less };
+        if b < a { return Greater };
+        self.as_bytes().cmp(&o.as_bytes())
+    }
+}
+
+impl Debug for Component {
+    fn debug(&self) with Fmt {
+        match *self {
+            RootDir => put_str("RootDir"),
+            CurDir => put_str("CurDir"),
+            ParentDir => put_str("ParentDir"),
+            Normal(b) => {
+                put_str("Normal(");
+                put_debug_str(b);
+                put_str(")")
+            },
+        }
+    }
+}
+
+// The component `comp`, the bytes between two separators, names: none for `` and `.`.
+fn kind_of(comp: &[u8]) -> u8 {
+    if comp.len() == 0 || comp == b"." { return NONE };
+    if comp == b".." { PARENT } else { NORMAL }
+}
+
+// The first `n` bytes of `b` (all of it when shorter).
+fn head(b: &[u8], n: usize) -> &[u8] {
+    if n <= b.len() { &b[..n] } else { b }
+}
+
+// `b` without its first `n` bytes (empty when shorter).
+fn tail(b: &[u8], n: usize) -> &[u8] {
+    if n <= b.len() { &b[n..] } else { &b[b.len()..] }
+}
+
+// Rust's `parse_next_component`: the bytes of `p` up to its first separator are a component of
+// `kind_of` them, `n` long; `size` is what taking it consumes, the separator included.
+fn front_part(p: &[u8]) -> (usize, usize, u8) {
+    let i = find(p, 0, b'/');
+    let size = if i < p.len() { i +% 1 } else { p.len() };
+    (size, i, kind_of(head(p, i)))
+}
+
+// Rust's `parse_next_component_back` over `p` past its first `start` bytes: the bytes after the
+// last separator are a component, `n` long, ending `p`; `size` counts the separator too.
+fn back_part(p: &[u8], start: usize) -> (usize, usize, u8) {
+    let body = tail(p, start);
+    let j = match rfind_byte(body, b'/') {
+        Some(i) => i +% 1,
+        None => 0,
+    };
+    let n = body.len() -% j;
+    let size = if 0 < j { n +% 1 } else { n };
+    (size, n, kind_of(tail(body, j)))
+}
+
+/// The components of a path, from either end (Rust's `std::path::Components`): made by
+/// [`Path::components`]; an [`Iterator`] from the front, [`Components::next_back`] from the
+/// back, and [`Components::as_path`] for what is left. Each component borrows the path, not the
+/// iterator. O(1) per separator skipped.
+pub struct Components: copy {
+    // What is left of the path: its front and back move in as components are taken.
+    path: &[u8],
+    has_root: Bool,
+    front: u8,
+    back: u8,
+}
+
+impl Components {
+    fn finished(&self) -> Bool {
+        self.front == DONE || self.back == DONE || self.back < self.front
+    }
+
+    // Whether the start holds a `.` component: a relative path that is `.` or starts `./`.
+    fn include_cur_dir(&self) -> Bool {
+        if self.has_root { return false };
+        let p = self.path;
+        if p.len() == 1 { return p[0] == b'.' };
+        2 <= p.len() && p[0] == b'.' && p[1] == b'/'
+    }
+
+    // The bytes before the names: the root or a leading `.`, while the front has not taken it.
+    fn len_before_body(&self) -> usize {
+        if START < self.front { return 0 };
+        if self.has_root || self.include_cur_dir() { 1 } else { 0 }
+    }
+
+    // Takes the next component from the front: its kind (`NONE` when there is none), its length
+    // and where it starts in the path as it was before the step.
+    fn step(&mut self) -> (u8, usize, usize) {
+        let whole = self.path.len();
+        while !self.finished() {
+            if self.front == PREFIX {
+                self.front = START
+            } else if self.front == START {
+                self.front = BODY;
+                if self.has_root || self.include_cur_dir() {
+                    self.path = tail(self.path, 1);
+                    return (if self.has_root { ROOT } else { CUR }, 1, 0)
+                }
+            } else if self.front == BODY && 0 < self.path.len() {
+                let at = whole -% self.path.len();
+                let (size, n, k) = front_part(self.path);
+                self.path = tail(self.path, size);
+                if k != NONE { return (k, n, at) }
+            } else {
+                self.front = DONE
+            }
+        };
+        (NONE, 0, 0)
+    }
+
+    // Takes the next component from the back: its kind, its length and where it ends in the
+    // path as it was before the step (a prefix of it: the back only moves in).
+    fn step_back(&mut self) -> (u8, usize, usize) {
+        while !self.finished() {
+            let p = self.path;
+            let start = self.len_before_body();
+            if self.back == BODY && start < p.len() {
+                let (size, n, k) = back_part(p, start);
+                self.path = head(p, p.len() -% size);
+                if k != NONE { return (k, n, p.len()) }
+            } else if self.back == BODY {
+                self.back = START
+            } else if self.back == START {
+                self.back = PREFIX;
+                if self.has_root || self.include_cur_dir() {
+                    self.path = head(p, p.len() -% 1);
+                    return (if self.has_root { ROOT } else { CUR }, 1, p.len())
+                }
+            } else {
+                self.back = DONE
+            }
+        };
+        (NONE, 0, 0)
+    }
+
+    /// The next component from the back, or `None` once none is left at either end (Rust's
+    /// `next_back`).
+    pub fn next_back(&mut self) -> Option<Component> {
+        let p = self.path;
+        let (k, n, end) = self.step_back();
+        let q = head(p, end);
+        component(k, tail(q, q.len() -% n))
+    }
+
+    /// What is left, as a path (Rust's `as_path`): the components not yet taken from either end,
+    /// with the separators and `.`s around them dropped.
+    pub fn as_path(self) -> Path {
+        let c = self;
+        if c.front == BODY {
+            while 0 < c.path.len() {
+                let (size, _n, k) = front_part(c.path);
+                if k != NONE { break };
+                c.path = tail(c.path, size)
+            }
+        };
+        if c.back == BODY {
+            while c.len_before_body() < c.path.len() {
+                let (size, _n, k) = back_part(c.path, c.len_before_body());
+                if k != NONE { break };
+                c.path = head(c.path, c.path.len() -% size)
+            }
+        };
+        Path { b: c.path }
+    }
+}
+
+// The component of kind `k` whose bytes are `b`.
+fn component(k: u8, b: &[u8]) -> Option<Component> {
+    if k == ROOT { return Some(RootDir) };
+    if k == CUR { return Some(CurDir) };
+    if k == PARENT { return Some(ParentDir) };
+    if k == NORMAL { Some(Normal(b)) } else { None }
+}
+
+impl Iterator for Components {
+    type Item = Component;
+
+    /// The next component from the front, or `None` once none is left at either end.
+    fn next(&mut self) -> Option<Component> {
+        let p = self.path;
+        let (k, n, at) = self.step();
+        component(k, head(tail(p, at), n))
+    }
+}
+
+/// A path, borrowed: a `copy` view of its bytes (Rust's `&Path`). `Path::new(b"src/main.weir")`;
+/// [`PathBuf::as_path`] views an owned one.
+pub struct Path: copy {
+    b: &[u8],
+}
+
+/// Why [`Path::strip_prefix`] failed: the path does not start with the prefix (Rust's
+/// `StripPrefixError`).
+pub struct StripPrefixError: copy {}
+
+impl Display for StripPrefixError {
+    fn fmt(&self) with Fmt {
+        put_str("prefix not found")
+    }
+}
+
+impl Debug for StripPrefixError {
+    fn debug(&self) with Fmt {
+        put_str("StripPrefixError(())")
+    }
+}
+
+// Rust's `iter_after`: what is left of `it` once `prefix` is taken off its front, by
+// components; `None` when `it` does not start with all of `prefix`.
+fn after(it: Components, prefix: Components) -> Option<Components> {
+    let it = it;
+    let prefix = prefix;
+    loop {
+        let next = it;
+        match (next.next(), prefix.next()) {
+            (Some(x), Some(y)) => if x != y { return None },
+            (_, None) => return Some(it),
+            (None, Some(_)) => return None,
+        };
+        it = next
+    }
+}
+
+// `after` from the back: whether `it` ends with all of `suffix`.
+fn after_back(it: Components, suffix: Components) -> Bool {
+    let it = it;
+    let suffix = suffix;
+    loop {
+        match (it.next_back(), suffix.next_back()) {
+            (Some(x), Some(y)) => if x != y { return false },
+            (_, None) => return true,
+            (None, Some(_)) => return false,
+        }
+    }
+}
+
+// Rust's `rsplit_file_at_dot` as offsets into `name`: where the part before the last `.` ends
+// and the part after it starts. `..` and a name whose only `.` leads (`.bashrc`) have no
+// extension: `(name.len(), None)`.
+fn split_dot(name: &[u8]) -> (usize, Option<usize>) {
+    let n = name.len();
+    if name == b".." { return (n, None) };
+    match rfind_byte(name, b'.') {
+        Some(i) => if i == 0 { (n, None) } else { (i, Some(i +% 1)) },
+        None => (n, None),
+    }
+}
+
+impl Path {
+    /// The path `b`. No check and no copy: any bytes are a path.
+    pub fn new(b: &[u8]) -> Path {
+        Path { b }
+    }
+
+    /// The path's bytes as given.
+    pub fn as_bytes(self) -> &[u8] {
+        self.b
+    }
+
+    /// Whether the path is empty.
+    pub fn is_empty(self) -> Bool {
+        self.b.len() == 0
+    }
+
+    /// Whether the path starts at the root, `/`: on Unix the same as [`Path::has_root`].
+    pub fn is_absolute(self) -> Bool {
+        self.has_root()
+    }
+
+    /// Whether the path is not absolute.
+    pub fn is_relative(self) -> Bool {
+        !self.has_root()
+    }
+
+    /// Whether the path starts with `/`.
+    pub fn has_root(self) -> Bool {
+        0 < self.b.len() && self.b[0] == b'/'
+    }
+
+    /// The path's [`Components`], from either end.
+    pub fn components(self) -> Components {
+        Components { path: self.b, has_root: self.has_root(), front: PREFIX, back: BODY }
+    }
+
+    /// The path without its last component, or `None` when that is the root or there is none:
+    /// `a/b` → `a`, `a` → the empty path, `/a` → `/`, `/` and `` → `None`. Lexical: the parent of
+    /// `a/..` is `a`.
+    pub fn parent(self) -> Option<Path> {
+        let c = self.components();
+        let (k, _n, _end) = c.step_back();
+        if k == NONE || k == ROOT { return None };
+        Some(c.as_path())
+    }
+
+    /// The last component when it is a name: `c` of `a/b/c`, `c` of `a/c/.` and `a/c/`; `None`
+    /// for a path ending in `..`, for `/`, `.` and ``.
+    pub fn file_name(self) -> Option<&[u8]> {
+        let (start, end) = self.name_span()?;
+        Some(tail(head(self.b, end), start))
+    }
+
+    /// The file name without its extension: all of it when it has none, else up to its last
+    /// `.` (`foo.tar` of `foo.tar.gz`, `.bashrc` of `.bashrc`).
+    pub fn file_stem(self) -> Option<&[u8]> {
+        let name = self.file_name()?;
+        let (end, _) = split_dot(name);
+        Some(head(name, end))
+    }
+
+    /// The file name's extension: after its last `.`, which is neither its first byte nor
+    /// absent (`gz` of `foo.tar.gz`, the empty extension of `foo.`, none for `.bashrc`).
+    pub fn extension(self) -> Option<&[u8]> {
+        let name = self.file_name()?;
+        let (_, at) = split_dot(name);
+        Some(tail(name, at?))
+    }
+
+    /// Whether `base`'s components are the first of the path's: `a/b/c` starts with `a/b` and
+    /// with `a//b/`, not with `a/bc`; every path starts with the empty one.
+    pub fn starts_with(self, base: &[u8]) -> Bool {
+        after(self.components(), Path::new(base).components()).is_some()
+    }
+
+    /// Whether `child`'s components are the last of the path's: `a/b/c` ends with `b/c` and
+    /// `c/`, not with `bc`.
+    pub fn ends_with(self, child: &[u8]) -> Bool {
+        after_back(self.components(), Path::new(child).components())
+    }
+
+    /// The path without `base`'s components at its start: `b/c` of `/a/b/c` without `/a`, the
+    /// empty path without itself; [`StripPrefixError`] when it does not start with them.
+    pub fn strip_prefix(self, base: &[u8]) -> Result<Path, StripPrefixError> {
+        match after(self.components(), Path::new(base).components()) {
+            Some(c) => Ok(c.as_path()),
+            None => Err(StripPrefixError {}),
+        }
+    }
+
+    /// An owned copy in the region the caller names (Rust's `to_path_buf`).
+    pub fn to_path_buf<r>(self) -> PathBuf in r with Alloc in r {
+        PathBuf::from_bytes(self.b)
+    }
+
+    /// The path with `p` pushed onto it, as [`PathBuf::push`] does: a `/` between unless the
+    /// path ends in one, and an absolute `p` replacing it.
+    pub fn join<r>(self, p: &[u8]) -> PathBuf in r with Alloc in r {
+        let out: PathBuf in r = PathBuf::with_capacity(self.b.len() +% p.len() +% 1);
+        out.b.extend_from_bytes(self.b);
+        out.push(p);
+        out
+    }
+
+    /// The path with its file name replaced by `name`, as [`PathBuf::set_file_name`] does: added
+    /// when the path has none (`a/..` → `a/../name`); an absolute `name` replaces the path.
+    pub fn with_file_name<r>(self, name: &[u8]) -> PathBuf in r with Alloc in r {
+        let base = if self.file_name().is_some() {
+            match self.parent() {
+                Some(p) => p,
+                None => self,
+            }
+        } else {
+            self
+        };
+        base.join(name)
+    }
+
+    /// The path with its extension replaced by `ext`, as [`PathBuf::set_extension`] does:
+    /// unchanged when it has no file name or `ext` holds a `/`; with no extension when `ext` is
+    /// empty.
+    pub fn with_extension<r>(self, ext: &[u8]) -> PathBuf in r with Alloc in r {
+        let b = self.b;
+        let end = match self.stem_end() {
+            Some(e) => if find(ext, 0, b'/') < ext.len() { None } else { Some(e) },
+            None => None,
+        };
+        let Some(e) = end else { return PathBuf::from_bytes(b) };
+        let out: PathBuf in r = PathBuf::with_capacity(e +% ext.len() +% 1);
+        out.b.extend_from_bytes(head(b, e));
+        if 0 < ext.len() {
+            out.b.push(b'.');
+            out.b.extend_from_bytes(ext)
+        };
+        out
+    }
+
+    // Where the file name starts and ends in the path's bytes, if the path has one.
+    fn name_span(self) -> Option<(usize, usize)> {
+        let c = self.components();
+        let (k, n, end) = c.step_back();
+        if k != NORMAL || end < n { return None };
+        Some((end -% n, end))
+    }
+
+    // Where the file stem ends in the path's bytes, if the path has a file name.
+    fn stem_end(self) -> Option<usize> {
+        let (start, end) = self.name_span()?;
+        let (stem, _) = split_dot(tail(head(self.b, end), start));
+        Some(start +% stem)
+    }
+}
+
+impl Eq for Path {
+    /// By components, as Rust's: `a//b/` equals `a/b`, and `./a/.` equals `./a` but not `a`.
+    fn eq(&self, o: &Path) -> Bool {
+        if self.b == o.b { return true };
+        let a = self.components();
+        let b = o.components();
+        loop {
+            match (a.next(), b.next()) {
+                (Some(x), Some(y)) => if x != y { return false },
+                (None, None) => return true,
+                _ => return false,
+            }
+        }
+    }
+}
+
+impl Ord for Path {
+    /// By components, each as [`Component`] orders them (Rust's `compare_components`, its
+    /// shortcut past a common prefix of whole names included).
+    fn cmp(&self, o: &Path) -> Order {
+        let a = self.components();
+        let b = o.components();
+        let x = a.path;
+        let y = b.path;
+        let n = if x.len() < y.len() { x.len() } else { y.len() };
+        let d = 0usize;
+        while d < n && x[d] == y[d] { d +%= 1 };
+        if d == n && x.len() == y.len() { return Equal };
+        let j = match rfind_byte(head(x, d), b'/') {
+            Some(i) => i +% 1,
+            None => 0,
+        };
+        if 0 < j {
+            a.path = tail(x, j);
+            a.front = BODY;
+            b.path = tail(y, j);
+            b.front = BODY
+        };
+        loop {
+            match (a.next(), b.next()) {
+                (Some(p), Some(q)) => match p.cmp(&q) {
+                    Equal => (),
+                    ord => return ord,
+                },
+                (None, None) => return Equal,
+                (None, Some(_)) => return Less,
+                (Some(_), None) => return Greater,
+            }
+        }
+    }
+}
+
+impl Hash for Path {
+    /// Each name's bytes and a word folding their lengths, the separators and the `.`s that are
+    /// no component skipped, as Rust's: equal paths hash alike.
+    fn hash(&self, h: &mut Hasher) {
+        let b = self.b;
+        let start = 0usize;
+        let bits = 0u64;
+        for i in 0..b.len() {
+            if b[i] != b'/' { continue };
+            if start < i {
+                let part = &b[start..i];
+                bits +%= part.len().wrap::<u64>();
+                bits = (bits >> 2) | (bits << 62);
+                h.write_bytes(part)
+            };
+            start = i +% 1;
+            let rest = tail(b, start);
+            if rest.len() == 1 && rest[0] == b'.' {
+                start +%= 1
+            } else if 2 <= rest.len() && rest[0] == b'.' && rest[1] == b'/' {
+                start +%= 1
+            }
+        };
+        if start < b.len() {
+            let part = tail(b, start);
+            bits +%= part.len().wrap::<u64>();
+            bits = (bits >> 2) | (bits << 62);
+            h.write_bytes(part)
+        };
+        h.write_usize(bits.wrap::<usize>())
+    }
+}
+
+impl Display for Path {
+    /// The bytes as text, each maximal run that is not UTF-8 written U+FFFD (Rust's
+    /// `path.display()`).
+    fn fmt(&self) with Fmt {
+        put_utf8_lossy(self.b)
+    }
+}
+
+impl Debug for Path {
+    /// Rust's `{:?}` of a path: quoted, escaped as a string, a byte that is not UTF-8 `\xHH`.
+    fn debug(&self) with Fmt {
+        put_debug_str(self.b)
+    }
+}
+
+/// An owned path in any region (Rust's `PathBuf`): its bytes in a `Buf<u8>`. Read it through
+/// [`PathBuf::as_path`]; change it with [`PathBuf::push`], [`PathBuf::pop`],
+/// [`PathBuf::set_file_name`] and [`PathBuf::set_extension`], each serving the region the path
+/// is in.
+pub struct PathBuf {
+    b: Buf<u8>,
+}
+
+impl Clone for PathBuf = DeriveClone;
+
+impl<r> PathBuf in r {
+    /// An empty path.
+    pub fn new() -> PathBuf in r with Alloc in r {
+        PathBuf { b: Buf::new() }
+    }
+
+    /// An empty path with room for `n` bytes.
+    pub fn with_capacity(n: usize) -> PathBuf in r with Alloc in r {
+        PathBuf { b: Buf::with_capacity(n) }
+    }
+
+    /// A copy of the path `b`.
+    pub fn from_bytes(b: &[u8]) -> PathBuf in r with Alloc in r {
+        let out: Buf<u8> in r = Buf::with_capacity(b.len());
+        out.extend_from_bytes(b);
+        PathBuf { b: out }
+    }
+
+    /// The path `b`, taken with no copy (Rust's `From<OsString>`).
+    pub fn from_buf(b: Buf<u8> in r) -> PathBuf in r {
+        PathBuf { b }
+    }
+
+    /// The bytes, given back with no copy (Rust's `into_os_string`).
+    pub fn into_buf(self) -> Buf<u8> in r {
+        let PathBuf { b } = self;
+        b
+    }
+
+    /// The path, borrowed.
+    pub fn as_path(&self) -> Path {
+        Path { b: self.b.as_bytes() }
+    }
+
+    /// The path's bytes.
+    pub fn as_bytes(&self) -> &[u8] {
+        self.b.as_bytes()
+    }
+
+    /// Appends `p`: a `/` first unless the path is empty or ends in one; an absolute `p`
+    /// replaces the path (`a` with `/etc` pushed is `/etc`). `p` is copied as it is, so pushing
+    /// the empty path adds only the `/` (`a` → `a/`).
+    pub fn push(&mut self, p: &[u8]) with Alloc in r {
+        if 0 < p.len() && p[0] == b'/' {
+            cut(&mut self.b, 0)
+        } else {
+            let s = self.b.as_bytes();
+            if !ends_with(s, b"/") && 0 < s.len() { self.b.push(b'/') }
+        };
+        self.b.extend_from_bytes(p)
+    }
+
+    /// Cuts the path to its [`Path::parent`]: `false`, the path unchanged, when it has none.
+    pub fn pop(&mut self) -> Bool {
+        let Some(p) = self.as_path().parent() else { return false };
+        let n = p.b.len();
+        cut(&mut self.b, n);
+        true
+    }
+
+    /// Replaces the file name with `name`, or adds it when there is none, as
+    /// [`Path::with_file_name`] describes.
+    pub fn set_file_name(&mut self, name: &[u8]) with Alloc in r {
+        if self.as_path().file_name().is_some() {
+            let _ = self.pop();
+        };
+        self.push(name)
+    }
+
+    /// Replaces the extension with `ext`, or removes it when `ext` is empty: the path is cut
+    /// after the file stem (and its trailing `/`s with it), then `.` and `ext` appended.
+    /// `false`, the path unchanged, when it has no file name or when `ext` holds a `/` (where
+    /// Rust panics).
+    pub fn set_extension(&mut self, ext: &[u8]) -> Bool with Alloc in r {
+        let Some(end) = self.as_path().stem_end() else { return false };
+        if find(ext, 0, b'/') < ext.len() { return false };
+        cut(&mut self.b, end);
+        if 0 < ext.len() {
+            self.b.push(b'.');
+            self.b.extend_from_bytes(ext)
+        };
+        true
+    }
+
+    /// Empties the path, keeping its storage.
+    pub fn clear(&mut self) {
+        cut(&mut self.b, 0)
+    }
+}
+
+// Cuts `b` to its first `n` bytes. A byte owns nothing, so popping frees nothing and takes no
+// `Free`, where `Buf::truncate` asks for one at every element type.
+fn cut<r>(b: &mut Buf<u8> in r, n: usize) {
+    while n < b.len() {
+        let _ = b.pop();
+    }
+}
+
+impl Eq for PathBuf {
+    /// By components, as [`Path`]'s.
+    fn eq(&self, o: &PathBuf) -> Bool {
+        self.as_path() == o.as_path()
+    }
+}
+
+impl Ord for PathBuf {
+    /// By components, as [`Path`]'s.
+    fn cmp(&self, o: &PathBuf) -> Order {
+        self.as_path().cmp(&o.as_path())
+    }
+}
+
+impl Hash for PathBuf {
+    /// As [`Path`]'s.
+    fn hash(&self, h: &mut Hasher) {
+        self.as_path().hash(h)
+    }
+}
+
+impl Display for PathBuf {
+    /// As [`Path`]'s: lossy.
+    fn fmt(&self) with Fmt {
+        put_utf8_lossy(self.b.as_bytes())
+    }
+}
+
+impl Debug for PathBuf {
+    /// As [`Path`]'s.
+    fn debug(&self) with Fmt {
+        put_debug_str(self.b.as_bytes())
+    }
+}

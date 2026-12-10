@@ -1,0 +1,70 @@
+// workers: a pool of tasks that take jobs from one channel and send answers to another.
+//
+// `spawn` returns nothing: a task is not a future to await. A task hands a value back the way a
+// thread would, through something its spawner lends it: here a `Channel` for the answers and an
+// `Atomic` for their sum. Both are made before the `with Pool`, which ends only once every task
+// has, so the borrows the tasks hold are sound, and the checker has checked that.
+//
+//   weir run examples/workers.weir                               one schedule
+//   weir explore --max-paths 200 examples/workers.weir           200 more: `value 42` on each
+//   weir build -O examples/workers.weir -o workers && ./workers  four OS threads stealing work
+use std::sync::{Channel};
+use std::string::{println};
+use std::task::{Tasks, Pool};
+
+const JOBS: Int = 8;
+const WORKERS: Int = 4;
+
+// The work: how many steps `n` takes to reach 1 under the Collatz rule.
+fn steps(n: Int) -> Int {
+    let x = n;
+    let k = 0;
+    while x > 1 {
+        x = if x % 2 == 0 { x / 2 } else { 3 *% x +% 1 };
+        k +%= 1
+    };
+    k
+}
+
+// Sends the jobs 1..=JOBS, then closes the channel: that is how the workers learn there are no more.
+fn feed(jobs: &Channel<Int>) with Tasks, Lock, Alloc {
+    for n in 1..=JOBS {
+        let _ = jobs.send(n);
+    };
+    jobs.close()
+}
+
+// One worker: takes jobs until the channel is closed and empty, sending each answer.
+fn work(jobs: &Channel<Int>, answers: &Channel<Int>) with Tasks, Lock, Alloc {
+    loop {
+        let Some(n) = jobs.recv() else { break };
+        let _ = answers.send(steps(n));
+    }
+}
+
+// Adds up one answer per job. Any task could do this; it is the only reader of `answers`.
+fn collect(answers: &Channel<Int>, sum: &Atomic<Int>) with Tasks, Lock, Alloc {
+    for _ in 0..JOBS {
+        if let Some(k) = answers.recv() {
+            let _ = sum.fetch_add(k, SeqCst);
+        }
+    }
+}
+
+fn main() -> Int with Alloc, Lock, Reactor, Stdout, Sys, Threads {
+    let jobs: Channel<Int> = Channel::new(2);
+    let answers: Channel<Int> = Channel::new(2);
+    let sum = atomic(0);
+    with Pool(slots(), 4, atomic(false)) {
+        spawn(|| feed(&jobs));
+        for _ in 0..WORKERS { spawn(|| work(&jobs, &answers)) };
+        spawn(|| collect(&answers, &sum))
+    };
+    let total = sum.load(SeqCst);
+    println(&f"{JOBS} jobs, {WORKERS} workers: {total} steps");
+    total
+}
+
+//> 8 jobs, 4 workers: 42 steps
+//> outcome: value 42
+//> trace:

@@ -1,0 +1,132 @@
+//! `weir build --confine` (systems.md §26): the program's root authority, computed from the
+//! device ops its lowering reaches, which the runtime's `weir_rt_confine` (rt_dev.c) has the
+//! kernel enforce before `main`'s body runs.
+//!
+//! The authority is an over-approximation by construction: an op lowered in any instance reachable
+//! from `main` counts, on a path that never runs or under the simulated `Loopback` too, so the
+//! kernel never refuses what the program's Weir code may do. Process creation, io_uring and
+//! metadata writes are never held (no root capability grants them); threads, clocks, entropy and
+//! inherited descriptors are never confined (research/confine.md §3).
+
+use std::fmt;
+
+use crate::syntax::DeviceOp;
+
+/// The classes of root authority a confined binary keeps; `Default` is none.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Authority {
+    /// TCP: sockets, bind, listen, connect, accept.
+    pub net: bool,
+    /// Files beneath the working directory and the `--dir` preopens.
+    pub files: bool,
+}
+
+/// `weir_rt_confine`'s `held` bit for the network (rt_dev.c `CONFINE_NET`).
+const NET: i64 = 1;
+/// `weir_rt_confine`'s `held` bit for files (rt_dev.c `CONFINE_FILES`).
+const FILES: i64 = 2;
+
+impl Authority {
+    /// Adds the class `op` needs; an op of neither class (`op_close`, `op_poll`, `op_timeout`,
+    /// `op_park_timeout`, `op_now`, `op_realtime`, `op_getrandom`) adds nothing.
+    pub fn add(&mut self, op: DeviceOp) {
+        match op {
+            DeviceOp::Listen
+            | DeviceOp::Connect
+            | DeviceOp::Accept
+            | DeviceOp::Recv
+            | DeviceOp::Send
+            | DeviceOp::Shutdown
+            | DeviceOp::Sockname => self.net = true,
+            DeviceOp::Cwd
+            | DeviceOp::Preopen
+            | DeviceOp::Openat
+            | DeviceOp::Mkdirat
+            | DeviceOp::Removeat
+            | DeviceOp::Renameat
+            | DeviceOp::Size
+            | DeviceOp::List
+            | DeviceOp::ReadAt
+            | DeviceOp::WriteAt
+            | DeviceOp::Sync
+            | DeviceOp::Statat
+            | DeviceOp::Fstat
+            | DeviceOp::Readlinkat
+            | DeviceOp::Symlinkat => self.files = true,
+            DeviceOp::Close
+            | DeviceOp::Poll
+            | DeviceOp::Timeout
+            | DeviceOp::ParkTimeout
+            | DeviceOp::Now
+            | DeviceOp::Realtime
+            | DeviceOp::Getrandom => {}
+        }
+    }
+
+    /// The `held` operand of `weir_rt_confine`.
+    pub fn bits(self) -> i64 {
+        (if self.net { NET } else { 0 }) | (if self.files { FILES } else { 0 })
+    }
+}
+
+/// What `weir build --confine` reports: which classes the program holds and which the kernel
+/// refuses it, `holds files; refused: network, process creation, io_uring, metadata writes`.
+impl fmt::Display for Authority {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let classes = [(self.net, "network"), (self.files, "files")];
+        let held: Vec<&str> = (classes.iter())
+            .filter_map(|&(on, name)| on.then_some(name))
+            .collect();
+        let refused: Vec<&str> = (classes.iter())
+            .filter_map(|&(on, name)| (!on).then_some(name))
+            .chain(["process creation", "io_uring", "metadata writes"])
+            .collect();
+        match held.is_empty() {
+            true => f.write_str("holds nothing")?,
+            false => write!(f, "holds {}", held.join(", "))?,
+        }
+        write!(f, "; refused: {}", refused.join(", "))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classes_and_bits() {
+        let mut a = Authority::default();
+        assert_eq!(
+            (a.bits(), a.to_string().as_str()),
+            (
+                0,
+                "holds nothing; refused: network, files, process creation, io_uring, metadata writes"
+            )
+        );
+        for op in [
+            DeviceOp::Close,
+            DeviceOp::Poll,
+            DeviceOp::Now,
+            DeviceOp::Getrandom,
+        ] {
+            a.add(op);
+        }
+        assert_eq!(a, Authority::default());
+        a.add(DeviceOp::ReadAt);
+        assert_eq!(
+            (a.bits(), a.to_string().as_str()),
+            (
+                FILES,
+                "holds files; refused: network, process creation, io_uring, metadata writes"
+            )
+        );
+        a.add(DeviceOp::Connect);
+        assert_eq!(
+            (a.bits(), a.to_string().as_str()),
+            (
+                NET | FILES,
+                "holds network, files; refused: process creation, io_uring, metadata writes"
+            )
+        );
+    }
+}

@@ -1,0 +1,471 @@
+// Decision 4230; combinators take callback parameters, decision 5010 (revising 4410); 10488.
+//! `Option<T>`'s methods. `Option` is the prelude's enum; its inherent methods are this module's,
+//! which every program loads, so `o.is_none()` needs no `use`. `unwrap` and `expect` are
+//! built-ins, not methods here; no method here can panic. The combinators call their closure before
+//! returning, so they take it as a callback parameter (`f: fn(T) -> U`, design.md §3.6): a
+//! closure literal there may borrow the enclosing locals and performs the capabilities in scope
+//! where it is written, while these methods' own rows stay empty. `std::string` prints an option as it is written, `Some(3)` or `None`.
+//!
+//! A function with no answer for some input returns `None`, and `?` in a function returning an
+//! `Option` passes it on, so `quarter(6)` stops at `half(3)`:
+//!
+//! ```weir
+//! use std::string::{println};
+//!
+//! fn half(n: Int) -> Option<Int> {
+//!     if n % 2 == 0 { Some(n / 2) } else { None }
+//! }
+//!
+//! fn quarter(n: Int) -> Option<Int> {
+//!     let h = half(n)?;
+//!     half(h)
+//! }
+//!
+//! fn main() with Stdout {
+//!     println(&quarter(8));
+//!     println(&quarter(6));
+//! }
+//!
+//! //> Some(2)
+//! //> None
+//! //> outcome: value ()
+//! //> trace:
+//! ```
+//!
+//! A method that drops a value it was handed (`unwrap_or`'s default on `Some`, `or`'s other
+//! option, `insert`'s old value) drops it with no capability, so it serves a payload that frees
+//! no memory (a scalar, a `Str`, a borrow, a `copy` struct): a drop that takes the `Free` a type
+//! argument needs cannot be written yet (decision 8984). For a `String` or a `Box`, write the
+//! `_else` form, whose closure runs only when its value is needed, or a `match`.
+//!
+//! Every method is `pub const fn`, so another package's `const` may call it, but `cloned` and
+//! `unwrap_or_default`, which run a trait's impls from other modules (`Clone`, `Default`). A
+//! combinator's closure runs at compile time as the `const`'s own code (Rust, lacking `const`
+//! closures, leaves its combinators non-`const`).
+use clone::{Clone};
+use default::{Default};
+
+impl<T: linear> Option<T> {
+    /// Whether there is a value.
+    pub const fn is_some(&self) -> Bool {
+        match &*self {
+            Some(_) => true,
+            None => false,
+        }
+    }
+
+    /// Whether there is none.
+    pub const fn is_none(&self) -> Bool {
+        match &*self {
+            Some(_) => false,
+            None => true,
+        }
+    }
+
+    /// Puts `Some(v)` in place and answers what was there.
+    pub const fn replace(&mut self, v: T) -> Option<T> {
+        replace(self, Some(v))
+    }
+
+    /// Takes the value out, leaving `None` in place.
+    ///
+    /// It moves a payload that is not `copy` out of a slot the caller only borrows:
+    ///
+    /// ```weir
+    /// use std::string::{String, println};
+    ///
+    /// fn next_job(slot: &mut Option<String>) -> Option<String> {
+    ///     slot.take()
+    /// }
+    ///
+    /// fn main() with Alloc, Stdout {
+    ///     let slot: Option<String> = Some(String::from_str("job"));
+    ///     println(&next_job(&mut slot));
+    ///     println(&slot);
+    /// }
+    ///
+    /// //> Some(job)
+    /// //> None
+    /// //> outcome: value ()
+    /// //> trace:
+    /// ```
+    pub const fn take(&mut self) -> Option<T> {
+        replace(self, None)
+    }
+
+    /// A borrow of the value, if there is one.
+    pub const fn as_ref(&self) -> Option<&T> {
+        match &*self {
+            Some(x) => Some(x),
+            None => None,
+        }
+    }
+
+    /// A mutable borrow of the value, if there is one.
+    ///
+    /// The option is lent while the borrow is live: a write to it ends the loan, so a use of
+    /// the borrow after the write is refused (`R-Loan`):
+    ///
+    /// ```weir error R-Loan
+    /// fn main() -> Int {
+    ///     let o: Option<Int> = Some(1);
+    ///     let r = o.as_mut();
+    ///     o = None;
+    ///     match r {
+    ///         Some(x) => *x,
+    ///         None => 0,
+    ///     }
+    /// }
+    /// ```
+    pub const fn as_mut(&mut self) -> Option<&mut T> {
+        match &mut *self {
+            Some(x) => Some(x),
+            None => None,
+        }
+    }
+
+    /// `Some(f(x))` of the value `x`, else `None`; `f` runs only on `Some`.
+    ///
+    /// Under `|x| x < 10`, `Some(3)` maps to `Some(true)` and `None` stays `None`:
+    ///
+    /// ```weir
+    /// fn main() {
+    ///     let some: Option<Int> = Some(3);
+    ///     let none: Option<Int> = None;
+    ///     if some.map(|x| x < 10) == Some(true) { event("Some(true)") };
+    ///     if none.map(|x| x < 10).is_none() { event("None") };
+    /// }
+    ///
+    /// //> outcome: value ()
+    /// //> trace: Some(true), None
+    /// ```
+    pub const fn map<U: linear>(self, f: fn(T) -> U) -> Option<U> {
+        match self {
+            Some(x) => Some(f(x)),
+            None => None,
+        }
+    }
+
+    /// `f(x)` of the value `x`, else `None`: `f` may itself answer `None`.
+    pub const fn and_then<U: linear>(self, f: fn(T) -> Option<U>) -> Option<U> {
+        match self {
+            Some(x) => f(x),
+            None => None,
+        }
+    }
+
+    /// Itself if it holds a value, else what `f` makes; `f` runs only on `None`.
+    pub const fn or_else(self, f: fn() -> Option<T>) -> Option<T> {
+        match self {
+            Some(x) => Some(x),
+            None => f(),
+        }
+    }
+
+    /// The value, else what `f` makes; `f` runs only on `None`.
+    ///
+    /// An owning default goes here: it is made only on `None`, so nothing drops it unused
+    /// ([`Option::unwrap_or`] refuses one):
+    ///
+    /// ```weir
+    /// use std::string::{String, println};
+    ///
+    /// fn main() with Alloc, Stdout {
+    ///     let name: Option<String> = None;
+    ///     let s = name.unwrap_or_else(|| String::from_str("anonymous"));
+    ///     println(&s);
+    /// }
+    ///
+    /// //> anonymous
+    /// //> outcome: value ()
+    /// //> trace:
+    /// ```
+    pub const fn unwrap_or_else(self, f: fn() -> T) -> T {
+        match self {
+            Some(x) => x,
+            None => f(),
+        }
+    }
+
+    /// `Ok` of the value, else `Err` of what `f` makes; `f` runs only on `None`.
+    pub const fn ok_or_else<E: linear>(self, f: fn() -> E) -> Result<T, E> {
+        match self {
+            Some(x) => Ok(x),
+            None => Err(f()),
+        }
+    }
+
+    /// Whether there is a value and `p` holds of it; `p` takes the value.
+    pub const fn is_some_and(self, p: fn(T) -> Bool) -> Bool {
+        match self {
+            Some(x) => p(x),
+            None => false,
+        }
+    }
+
+    /// Whether there is none, or `p` holds of the value; `p` takes the value (Rust's
+    /// `is_none_or`).
+    pub const fn is_none_or(self, p: fn(T) -> Bool) -> Bool {
+        match self {
+            Some(x) => p(x),
+            None => true,
+        }
+    }
+
+    /// `f(x)` of the value `x`, else what `d` makes; exactly one of them runs.
+    pub const fn map_or_else<U: linear>(self, d: fn() -> U, f: fn(T) -> U) -> U {
+        match self {
+            Some(x) => f(x),
+            None => d(),
+        }
+    }
+
+    /// Itself, after `f` has seen the value if there is one. `f` may suspend but not abort
+    /// (`within edges {S}`, as `Buf::drain`'s callback): the option is held across the call.
+    pub const fn inspect(self, f: fn(&T) within edges {S}) -> Option<T> {
+        if let Some(x) = &self { f(x) };
+        self
+    }
+
+    /// Takes the value out, leaving `None`, when there is one and `p` accepts it; `p` may change
+    /// it in place either way. Else `None`, `self` unchanged but for what `p` did.
+    pub const fn take_if(&mut self, p: fn(&mut T) -> Bool) -> Option<T> {
+        let hit = match self {
+            Some(x) => p(x),
+            None => false,
+        };
+        if hit { replace(self, None) } else { None }
+    }
+
+    /// A mutable borrow of the value, put there first by `f` when there is none; `f` runs only
+    /// on `None`. (The arms after the store that cannot be reached loop, which the interface
+    /// reports as `may diverge`.)
+    ///
+    /// The second call finds the buffer the first one made, so it holds both pushes:
+    ///
+    /// ```weir
+    /// use std::buf::{Buf};
+    ///
+    /// fn main() -> usize with Alloc {
+    ///     let cache: Option<Buf<Int>> = None;
+    ///     cache.get_or_insert_with(|| Buf::new()).push(1);
+    ///     cache.get_or_insert_with(|| Buf::new()).push(2);
+    ///     cache.map_or(0, |b| b.len())
+    /// }
+    ///
+    /// //> outcome: value 2
+    /// //> trace:
+    /// ```
+    pub const fn get_or_insert_with(&mut self, f: fn() -> T) -> &mut T {
+        if let None = self {
+            match replace(self, Some(f())) {
+                None => (),
+                Some(_old) => loop {},
+            }
+        };
+        match self {
+            Some(x) => x,
+            None => loop {},
+        }
+    }
+}
+
+impl<T: linear> Option<Option<T>> {
+    /// The inner option: `Some(Some(x))` is `Some(x)`, the others `None`.
+    pub const fn flatten(self) -> Option<T> {
+        match self {
+            Some(o) => o,
+            None => None,
+        }
+    }
+}
+
+impl<T: linear, E: linear> Option<Result<T, E>> {
+    /// `Some(Ok(x))` as `Ok(Some(x))`, `Some(Err(e))` as `Err(e)`, `None` as `Ok(None)`: the
+    /// inverse of `Result::transpose`.
+    pub const fn transpose(self) -> Result<Option<T>, E> {
+        match self {
+            Some(Ok(x)) => Ok(Some(x)),
+            Some(Err(e)) => Err(e),
+            None => Ok(None),
+        }
+    }
+}
+
+impl<T> Option<T> {
+    /// `other` if it holds a value, else `None`; the value and, on `None`, `other` are dropped.
+    pub const fn and<U>(self, other: Option<U>) -> Option<U> {
+        match self {
+            Some(_) => other,
+            None => None,
+        }
+    }
+
+    /// The value, else `d`; `d` is evaluated by the caller either way and dropped on `Some` with
+    /// no capability, so an owning default (`String::new()`) is `unwrap_or_else(|| …)`.
+    ///
+    /// A `String` default, whose drop needs `Free`, is refused (`R-TypeBound`):
+    ///
+    /// ```weir error R-TypeBound
+    /// use std::string::{String};
+    ///
+    /// fn main() -> usize with Alloc {
+    ///     let name: Option<String> = None;
+    ///     let s = name.unwrap_or(String::from_str("anonymous"));
+    ///     s.byte_len()
+    /// }
+    /// ```
+    pub const fn unwrap_or(self, d: T) -> T {
+        match self {
+            Some(x) => x,
+            None => d,
+        }
+    }
+
+    /// `Ok` of the value, else `Err(e)`.
+    ///
+    /// `?` on it makes a missing value the error of a function returning a `Result`:
+    ///
+    /// ```weir
+    /// use std::string::{println};
+    ///
+    /// fn port(arg: Option<Int>) -> Result<Int, Str> {
+    ///     let p = arg.ok_or("no port given")?;
+    ///     if p < 65536 { Ok(p) } else { Err("port out of range") }
+    /// }
+    ///
+    /// fn main() with Stdout {
+    ///     println(&port(Some(8080)));
+    ///     println(&port(None));
+    /// }
+    ///
+    /// //> Ok(8080)
+    /// //> Err(no port given)
+    /// //> outcome: value ()
+    /// //> trace:
+    /// ```
+    pub const fn ok_or<E>(self, e: E) -> Result<T, E> {
+        match self {
+            Some(x) => Ok(x),
+            None => Err(e),
+        }
+    }
+
+    /// Itself if it holds a value `p` accepts, else `None`; a rejected value is dropped.
+    ///
+    /// ```weir
+    /// use std::string::{println};
+    ///
+    /// fn main() with Stdout {
+    ///     let base = 10;
+    ///     let some: Option<Int> = Some(4);
+    ///     println(&some.map(|x| x +% base).filter(|x| *x > 12));
+    ///     println(&some.filter(|x| *x > 12));
+    /// }
+    ///
+    /// //> Some(14)
+    /// //> None
+    /// //> outcome: value ()
+    /// //> trace:
+    /// ```
+    pub const fn filter(self, p: fn(&T) -> Bool) -> Option<T> {
+        match self {
+            Some(x) if p(x) => Some(x),
+            _ => None,
+        }
+    }
+
+    /// `f(x)` of the value `x`, else `d`; `d` is dropped on `Some` with no capability, so an
+    /// owning default is `map_or_else`.
+    pub const fn map_or<U>(self, d: U, f: fn(T) -> U) -> U {
+        match self {
+            Some(x) => f(x),
+            None => d,
+        }
+    }
+
+    /// Itself if it holds a value, else `o`; `o` is dropped on `Some`.
+    pub const fn or(self, o: Option<T>) -> Option<T> {
+        match self {
+            Some(x) => Some(x),
+            None => o,
+        }
+    }
+
+    /// The one value of the two, when exactly one holds one; else `None`, both dropped.
+    pub const fn xor(self, o: Option<T>) -> Option<T> {
+        match self {
+            Some(x) => match o {
+                Some(_) => None,
+                None => Some(x),
+            },
+            None => o,
+        }
+    }
+
+    /// Both values as a pair, when both hold one; else `None`, the one value dropped.
+    pub const fn zip<U>(self, o: Option<U>) -> Option<(T, U)> {
+        match self {
+            Some(x) => match o {
+                Some(y) => Some((x, y)),
+                None => None,
+            },
+            None => None,
+        }
+    }
+
+    /// A mutable borrow of the value, `v` put there first when there is none; on `Some`, `v` is
+    /// dropped (Rust's `get_or_insert`). [`Option::get_or_insert_with`] makes the value only on
+    /// `None`.
+    pub const fn get_or_insert(&mut self, v: T) -> &mut T {
+        if let None = self {
+            let _ = replace(self, Some(v));
+        } else {
+            destroy v
+        };
+        match self {
+            Some(x) => x,
+            None => loop {},
+        }
+    }
+
+    /// Puts `Some(v)` in place and answers a mutable borrow of `v`; the old value is dropped.
+    pub const fn insert(&mut self, v: T) -> &mut T {
+        let _ = replace(self, Some(v));
+        match self {
+            Some(x) => x,
+            None => loop {},
+        }
+    }
+}
+
+impl<T: Default> Option<T> {
+    /// The value, else `T`'s default; the default is made only on `None`, by the `Alloc` in
+    /// scope (`Default::default`'s row).
+    pub fn unwrap_or_default(self) -> T with Alloc {
+        match self {
+            Some(x) => x,
+            None => T::default(),
+        }
+    }
+}
+
+impl<T: copy> Option<&T> {
+    /// A copy of the borrowed value, if there is one: `m.get(&k).copied().unwrap_or(0)`.
+    pub const fn copied(self) -> Option<T> {
+        match self {
+            Some(x) => Some(*x),
+            None => None,
+        }
+    }
+}
+
+impl<T: Clone> Option<&T> {
+    /// A clone of the borrowed value, if there is one, made by the `Alloc` serving its region.
+    pub fn cloned(self) -> Option<T> with Alloc {
+        match self {
+            Some(x) => Some(x.clone()),
+            None => None,
+        }
+    }
+}

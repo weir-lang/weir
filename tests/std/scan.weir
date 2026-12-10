@@ -1,0 +1,100 @@
+// `std::scan`'s searches against byte-at-a-time twins (decisions 7440–7449): seeded random
+// bytes from an alphabet heavy in quotes and backslashes, every length 0..=200 from 0, 1, 64,
+// 65 and the end, for two sets of needles. The twins answer every view at once: one backward
+// pass per search gives, for each offset, the first match at or after it in the whole buffer,
+// so a prefix's answer is that or the prefix's length, and one forward pass counts. A `0`
+// needle is the fill byte of the tail block every search reads. Any difference panics; the
+// value counts the views compared.
+use std::buf::{Buf};
+use std::rand::{Random};
+use std::scan::{count, find, find2, find3, find_lt};
+use std::sim::{SimRandom};
+use std::test::{assert_eq};
+
+// A byte of the alphabet: quotes and backslashes often, a newline, a comma, a space, and the
+// bytes at the edges of ASCII and of the control characters.
+fn pick(k: Int) -> u8 {
+    let alpha = b"ab\"\"\\\\\\\n, \x00\x1f\x7f\x80\xff{";
+    let j = (k & 15).wrap::<usize>();
+    if j < alpha.len() { alpha[j] } else { 0 }
+}
+
+// Search `t`'s test of byte `x`: equal to `c`; to `c` or `d`; to one of the three; below `c`.
+fn hit(t: Int, x: u8, c: u8, d: u8, e: u8) -> Bool {
+    if t == 0 {
+        x == c
+    } else if t == 1 {
+        x == c || x == d
+    } else if t == 2 {
+        x == c || x == d || x == e
+    } else {
+        x < c
+    }
+}
+
+// For each offset `i` of `b` (at most 200 bytes), the first index at or after it whose byte
+// passes test `t`, or `b.len()`.
+fn nexts(b: &[u8], t: Int, c: u8, d: u8, e: u8) -> [usize; 201] with Panic {
+    let nx = [0usize; 201];
+    let at = b.len();
+    nx[at] = at;
+    for k in 0..b.len() {
+        let i = b.len() - 1 - k;
+        if hit(t, b[i], c, d, e) { at = i };
+        nx[i] = at;
+    }
+    nx
+}
+
+// For each `i`, how many of the first `i` bytes of `b` are `c`.
+fn counts(b: &[u8], c: u8) -> [usize; 201] with Panic {
+    let cnt = [0usize; 201];
+    for i in 0..b.len() { cnt[i + 1] = cnt[i] + if b[i] == c { 1 } else { 0 } };
+    cnt
+}
+
+fn at_most(x: usize, n: usize) -> usize {
+    if x < n { x } else { n }
+}
+
+// Every prefix of `all` from the first `used` offsets of `froms` (a third standing for the
+// prefix's end), against the twins, for the needles `c`, `d`, `e`.
+fn lengths(all: &[u8], froms: [usize; 3], used: usize, c: u8, d: u8, e: u8) -> Int with
+    Alloc,
+    Panic,
+{
+    let f1 = nexts(all, 0, c, d, e);
+    let f2 = nexts(all, 1, c, d, e);
+    let f3 = nexts(all, 2, c, d, e);
+    let lt = nexts(all, 3, c, d, e);
+    let cnt = counts(all, c);
+    let views = 0;
+    for n in 0..all.len() + 1 {
+        let b = &all[..n];
+        for f in 0..used {
+            let from = if f == 2 { n } else { froms[f] };
+            assert_eq(find(b, from, c), at_most(f1[from], n));
+            assert_eq(find2(b, from, c, d), at_most(f2[from], n));
+            assert_eq(find3(b, from, c, d, e), at_most(f3[from], n));
+            assert_eq(find_lt(b, from, c), at_most(lt[from], n));
+            assert_eq(count(b, from, c), if from < n { cnt[n] - cnt[from] } else { 0 });
+            views += 1;
+        }
+    }
+    views
+}
+
+fn random_bytes(n: usize) -> Buf<u8> with Alloc, Random {
+    let b: Buf<u8> = Buf::with_capacity(n);
+    for _i in 0..n { b.push(pick(Random.next() / 7)) };
+    b
+}
+
+fn main() -> Int with Alloc, Panic {
+    let buf = with SimRandom(atomic(42)) { random_bytes(200) };
+    let all = buf.as_bytes();
+    lengths(all, [0, 64, 0], 3, 0, b'"', b'\\') + lengths(all, [1, 65, 0], 2, b'\\', b'\n', 255)
+}
+
+//> outcome: value 1005
+//> trace:

@@ -1,0 +1,98 @@
+// `std::utf8::valid_up_to` against the byte-at-a-time walk on the boundary code points
+// (decisions 7450–7459): either side of each length's first and last code point (U+007F/80,
+// U+07FF/800, U+FFFF/10000, U+10FFFF/110000, the last encoded as `F4 90 80 80`), of the
+// surrogates (U+D7FF, U+D800, U+DFFF, U+E000; a surrogate's three bytes are `ED A0 80` to
+// `ED BF BF`), the overlong forms of each length (`C0 80`, `C1 BF`, `E0 80 80`, `E0 9F BF`,
+// `F0 80 80 80`, `F0 8F BF BF`), stray continuation bytes, and leads past U+10FFFF. Each
+// sequence is checked alone, after text of every length from 0 to 40 and 56 to 70 (so it meets
+// every path and sits astride the first block's end), as the last bytes of a 128-byte view (its
+// last whole block) and 4 bytes before the end of a 132-byte one (the last block, overlapping
+// the one before). `String::from_utf8_bytes` reports the same prefix. The value counts the
+// views compared, and the well-formed ones.
+use std::buf::{Buf};
+use std::string::{String, Utf8Error};
+use std::test::{assert_eq};
+use std::utf8::{valid_up_to, walk};
+
+const SEQS: usize = 22;
+
+// Sequence `k`.
+fn seq(k: usize) -> &[u8] {
+    match k {
+        0 => b"\x7f",
+        1 => b"\xc2\x80",
+        2 => b"\xdf\xbf",
+        3 => b"\xe0\xa0\x80",
+        4 => b"\xed\x9f\xbf",
+        5 => b"\xed\xa0\x80",
+        6 => b"\xed\xbf\xbf",
+        7 => b"\xee\x80\x80",
+        8 => b"\xef\xbf\xbf",
+        9 => b"\xf0\x90\x80\x80",
+        10 => b"\xf4\x8f\xbf\xbf",
+        11 => b"\xf4\x90\x80\x80",
+        12 => b"\xc0\x80",
+        13 => b"\xc1\xbf",
+        14 => b"\xe0\x80\x80",
+        15 => b"\xe0\x9f\xbf",
+        16 => b"\xf0\x80\x80\x80",
+        17 => b"\xf0\x8f\xbf\xbf",
+        18 => b"\x80",
+        19 => b"\xbf\x80\x80",
+        20 => b"\xf5\x80\x80\x80",
+        _ => b"\xff",
+    }
+}
+
+// `valid_up_to(b)` is the walk's answer from `from`, where `b` is UTF-8 up to; whether `b` is
+// UTF-8.
+fn agree(b: &[u8], from: usize) -> Bool with Panic, Alloc {
+    let want = walk(b, from);
+    assert_eq(valid_up_to(b), want);
+    want == b.len()
+}
+
+// `agree`, and `from_utf8_bytes`'s error says the same.
+fn agree_string(b: &[u8], from: usize) -> Bool with Panic, Alloc {
+    let want = walk(b, from);
+    assert_eq(valid_up_to(b), want);
+    let got: Result<String, Utf8Error> = String::from_utf8_bytes(b);
+    match got {
+        Ok(s) => assert_eq(s.byte_len(), b.len()),
+        Err(e) => assert_eq(e.valid_up_to(), want),
+    };
+    want == b.len()
+}
+
+fn main() -> Int with Panic, Alloc {
+    let views = 0;
+    let good = 0;
+    for k in 0..SEQS {
+        // 70 bytes of text, then the sequence; a view from each of the text's last 71 offsets.
+        let b: Buf<u8> = Buf::new();
+        for i in 0..70 { b.push(b'a' +% (i % 26).wrap::<u8>()) };
+        b.extend_from_bytes(seq(k));
+        let all = b.as_bytes();
+        for pad in 0..71 {
+            if pad <= 40 || 56 <= pad {
+                if 70 - pad <= all.len() && agree(&all[70 - pad..], pad) { good += 1 };
+                views += 1;
+            }
+        }
+        // The sequence as the last bytes of 128, then 4 bytes before the end of 132.
+        let s = seq(k).len();
+        let t: Buf<u8> = Buf::new();
+        t.extend_from_bytes(b"\xe4\xb8\xad\xc3\xa9");
+        for _i in 0..123 - s { t.push(b'.') };
+        let from = t.len;
+        t.extend_from_bytes(seq(k));
+        if agree_string(t.as_bytes(), from) { good += 1 };
+        t.extend_from_bytes(b"\xc3\xa9..");
+        if agree_string(t.as_bytes(), from) { good += 1 };
+        views += 2;
+    }
+    views * 1000 + good
+}
+
+//> outcome: value 1276522
+//> trace:

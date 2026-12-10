@@ -1,0 +1,104 @@
+// Stopping `std::net`'s executors on request (std gap G20, decisions 1762, 2560). Under
+// `Evented` an acceptor waits for more connections than arrive; the one client connects, closes
+// and calls `stop()`, then spawns a task. The acceptor's `accept`, in flight or performed after
+// the stop, is cancelled (its `on_abort` block counts it in `hits`), and the task spawned after it
+// is cancelled before it starts, so the `with` ends where it used to wait forever. Under
+// `Blocking` (decision 2523's probe) the acceptor waits in `accept`'s system call while a client
+// connects, closes, sleeps 50 ms and calls `stop()`, which asks the call waiting in the
+// executor's table to cancel (`sys_run_in`): `accept` answers `Err(Cancelled)`, the acceptor's
+// error path reports, and the late task is cancelled before it starts. Before decision 2560 that
+// `accept` waited for ever on the real backends. The client is spawned first, so on one thread it
+// stops the executor before the acceptor runs, whose first `accept` then answers
+// `Err(Cancelled)` without waiting. The outcome is the same whichever worker runs what and
+// whether an `accept` completes before the cancel request.
+use std::net::{Addr, Net, Socket, Evented, Blocking, accept, connect, close};
+
+const PORT: u16 = 18481;
+
+// Accepts on `l`, closing each connection, until an `accept` fails; counts a cancel in `hits`.
+fn acceptor(l: &Fd, hits: &Atomic<Int>) with Net {
+    {
+        let open = true;
+        while open {
+            match accept(l) {
+                Ok(c) => {
+                    let _s = Socket { fd: c };
+                },
+                Err(Cancelled) => {
+                    event("accept stopped");
+                    open = false
+                },
+                Err(_) => {
+                    event("accept failed");
+                    open = false
+                },
+            }
+        }
+    } on_abort {
+        let _x = hits.fetch_add(1, SeqCst);
+    }
+}
+
+// Connects to `port` and closes the connection.
+fn client(port: u16) with Net {
+    match connect(Addr::loopback(port)) {
+        Ok(fd) => {
+            close(fd);
+        },
+        Err(_) => event("connect failed"),
+    }
+}
+
+// Under `Blocking`, a task spawned after `stop()` never runs (`weir test`).
+#[test]
+fn blocking_stops_before_start() with Alloc, Reactor, Sys, Threads {
+    let Ok(l) = sys_run(op_listen(0x7f000001, PORT, 8)) else { return };
+    with Blocking(slots(), atomic(false)) {
+        stop();
+        spawn(|| -> Unit {
+            if let Ok(c) = accept(&l) {
+                close(c);
+            }
+        })
+    };
+    sys_run(op_close(l));
+}
+
+fn main() -> Int with Alloc, Reactor, Sys, Threads {
+    match sys_run(op_listen(0x7f000001, PORT, 8)) {
+        Ok(l) => {
+            let hits = atomic(0);
+            with Evented(slots(), 2, atomic(false)) {
+                spawn(|| -> Unit { acceptor(&l, &hits) });
+                spawn(|| -> Unit {
+                    client(PORT);
+                    stop();
+                    let n = 1;
+                    spawn(move(n on_abort { event("cancelled before it started") }) || -> Unit {
+                        event("ran")
+                    })
+                })
+            };
+            event("evented done");
+            with Blocking(slots(), atomic(false)) {
+                spawn(|| -> Unit {
+                    client(PORT);
+                    sleep(50000000);
+                    stop();
+                    let n = 1;
+                    spawn(move(n on_abort { event("cancelled before it started") }) || -> Unit {
+                        event("ran")
+                    })
+                });
+                spawn(|| -> Unit { acceptor(&l, &hits) })
+            };
+            event("blocking done");
+            sys_run(op_close(l));
+            hits.load(SeqCst)
+        },
+        Err(e) => e,
+    }
+}
+
+//> outcome: value 1
+//> trace: cancelled before it started, evented done, accept stopped, cancelled before it started, blocking done

@@ -1,0 +1,204 @@
+// std::ucd's API beyond its tables (tests/std/ucd_tables.weir is those): names resolved as
+// regex-syntax 0.8.12 resolves them, the error each wrong name gives, the class shapes, simple
+// case folding and the per-character answers. The expected values are regex-syntax's own tests
+// (`simple_fold_k`, `simple_fold_a`, `range_contains`, `regression_466`, `sym_normalize`),
+// its `unicode::class` run on the same names (round r10620), or the UCD 18.0.0 files' lines
+// named beside them.
+use std::iter::{Iterator};
+use std::test::{assert, assert_eq};
+use std::ucd::{BinaryProperty, Class, ClassError, GeneralCategory, GraphemeClusterBreak, Script, SentenceBreak, WordBreak, age, class, class_by_value, fold_orbit, fold_overlaps, general_category, grapheme_cluster_break, is_word_char, next_folded, perl_digit, perl_space, perl_word, script, script_extensions, sentence_break, simple_fold, word_break};
+
+// The error `r` holds: 0 for none, 1 for PropertyNotFound, 2 for PropertyValueNotFound (std::ucd's
+// types have no `Debug`, which `assert_eq` needs).
+fn err(r: Result<Class, ClassError>) -> u8 {
+    match r {
+        Ok(_) => 0,
+        Err(ClassError::PropertyNotFound) => 1,
+        Err(ClassError::PropertyValueNotFound) => 2,
+    }
+}
+
+// Whether `a` and `b` are classes with the same first range: walking a whole class costs the
+// interpreter a run's fuel (tests/native.rs `ucd_every_scalar_native` compares every class
+// whole, the surrogate gap's shapes included).
+fn same(a: Result<Class, ClassError>, b: Result<Class, ClassError>) -> Bool {
+    let (Ok(x), Ok(y)) = (a, b) else { return false };
+    let i = x.ranges();
+    let j = y.ranges();
+    i.next() == j.next()
+}
+
+// The first range of `r`'s class.
+fn first(r: Result<Class, ClassError>) -> Option<(char, char)> {
+    match r {
+        Ok(k) => k.ranges().next(),
+        Err(_) => None,
+    }
+}
+
+// How many ranges `k` has.
+fn count(k: Class) -> usize {
+    let n: usize = 0;
+    for _ in k.ranges() { n = n +% 1 };
+    n
+}
+
+// How many ranges `\w` has.
+fn main() -> usize {
+    count(perl_word())
+}
+
+// `\pX`, `\p{Name}` and `\p{name=value}` match names loosely: case, ` `, `_` and `-`, and a
+// leading `is` (regex-syntax's `sym_normalize`).
+#[test]
+fn loose_names() with Panic, Alloc {
+    assert(same(class(b"Greek"), class(b"greek")), "greek");
+    assert(same(class(b"Greek"), class(b"isGreek")), "isGreek");
+    assert(same(class(b"Greek"), class(b"IS_Greek")), "IS_Greek");
+    assert(same(class(b"Greek"), class(b"Grek")), "Grek");
+    assert(same(class(b"Greek"), class_by_value(b"Script", b"greek")), "sc=greek");
+    assert(same(class(b"Greek"), class_by_value(b"sc", b"Grek")), "sc=Grek");
+    assert(same(class(b"Decimal_Number"), class(b"decimal-number")), "decimal-number");
+    assert(same(class(b"Alphabetic"), class(b"alpha")), "alpha");
+    assert(same(class(b"White_Space"), class(b"space")), "space");
+    assert(same(class(b"Lu"), class_by_value(b"General_Category", b"uppercaseletter")), "gc=Lu");
+    assert_eq(first(class(b"Greek")), Some(('\u{370}', '\u{373}')));
+}
+
+// `cf`, `sc` and `lc` name General_Category values in `\p{…}`, not the properties Case_Folding,
+// Script and Lowercase_Mapping; `C` is Other (regex-syntax's `regression_466`).
+#[test]
+fn gc_before_properties() with Panic {
+    assert(same(class(b"cf"), class(b"Format")), "cf");
+    assert(same(class(b"sc"), class(b"Currency_Symbol")), "sc");
+    assert(same(class(b"lc"), class(b"Cased_Letter")), "lc");
+    assert(same(class(b"C"), class_by_value(b"gc", b"Other")), "C");
+    assert(same(class(b"Lc"), class(b"LC")), "Lc");
+}
+
+// Which wrong name gives which error, as regex-syntax's `unicode::class`.
+#[test]
+fn errors() with Panic, Alloc {
+    assert_eq(err(class(b"Bogus")), 1);
+    assert_eq(err(class(b"gc")), 1);
+    assert_eq(err(class(b"Line_Break")), 1);
+    assert_eq(err(class(b"isc")), 1);
+    assert_eq(err(class(b"InCB")), 1);
+    assert_eq(err(class(b"Unknown")), 2);
+    assert_eq(err(class(b"Katakana_Or_Hiragana")), 2);
+    assert_eq(err(class(b"Cs")), 2);
+    assert_eq(err(class_by_value(b"Bogus", b"x")), 1);
+    assert_eq(err(class_by_value(b"gc", b"Bogus")), 2);
+    assert_eq(err(class_by_value(b"Line_Break", b"AI")), 2);
+    assert_eq(err(class_by_value(b"Alphabetic", b"Yes")), 2);
+    assert_eq(err(class_by_value(b"age", b"Unassigned")), 2);
+    assert_eq(err(class_by_value(b"gcb", b"Other")), 2);
+    assert_eq(err(class_by_value(b"scx", b"Zzzz")), 2);
+    assert_eq(err(class_by_value(b"age", b"1.1")), 0);
+    assert_eq(err(class_by_value(b"Script_Extensions", b"Latn")), 0);
+}
+
+// The special names and the shapes of a few classes, as regex-syntax gives them.
+#[test]
+fn shapes() with Panic, Alloc {
+    assert_eq(first(class(b"Any")), Some(('\0', '\u{10FFFF}')));
+    assert_eq(count(class(b"any").expect("Any")), 1);
+    assert_eq(first(class(b"ASCII")), Some(('\0', '\u{7F}')));
+    let w = perl_word().ranges();
+    assert_eq(w.next(), Some(('0', '9')));
+    assert_eq(w.next(), Some(('A', 'Z')));
+    assert_eq(w.next(), Some(('_', '_')));
+    assert_eq(w.next(), Some(('a', 'z')));
+    assert_eq(first(Ok(perl_space())), Some(('\t', '\r')));
+    assert_eq(first(Ok(perl_digit())), Some(('0', '9')));
+}
+
+// Assigned is every category but Unassigned; an age class every version up to the one named.
+#[test]
+fn assigned_and_age() with Panic {
+    let assigned = class(b"Assigned").expect("Assigned");
+    assert(!assigned.contains('\u{378}'), "U+0378 is unassigned");
+    assert(assigned.contains('\u{E000}'), "private use is assigned");
+    // Age takes every version up to the one named (DerivedAge.txt: 2.0 added U+0591).
+    let a11 = class_by_value(b"age", b"V1_1").expect("1.1");
+    let a20 = class_by_value(b"age", b"2.0").expect("2.0");
+    assert(!a11.contains('\u{591}') && a20.contains('\u{591}') && a20.contains('A'), "ages");
+}
+
+// regex-syntax's `simple_fold_k`, `simple_fold_a` and `range_contains`.
+#[test]
+fn folding() with Panic, Alloc {
+    let k = fold_orbit('k');
+    assert_eq(k.len(), 2);
+    assert_eq(k.next(), Some('K'));
+    assert_eq(k.next(), Some('\u{212A}'));
+    assert_eq(k.next(), None);
+    let k = fold_orbit('K');
+    assert_eq(k.next(), Some('k'));
+    assert_eq(k.next(), Some('\u{212A}'));
+    let k = fold_orbit('\u{212A}');
+    assert_eq(k.next(), Some('K'));
+    assert_eq(k.next(), Some('k'));
+    assert_eq(fold_orbit('a').next(), Some('A'));
+    assert_eq(fold_orbit('A').next(), Some('a'));
+    assert_eq(fold_orbit('1').len(), 0);
+    assert(fold_overlaps('A', 'A'), "A");
+    assert(fold_overlaps('Z', 'Z'), "Z");
+    assert(fold_overlaps('A', 'Z'), "A-Z");
+    assert(fold_overlaps('@', 'A'), "@-A");
+    assert(fold_overlaps('Z', '['), "Z-[");
+    assert(fold_overlaps('☃', 'Ⰰ'), "snowman-Ⰰ");
+    assert(!fold_overlaps('[', '['), "[");
+    assert(!fold_overlaps('[', '`'), "[-`");
+    assert(!fold_overlaps('☃', '☃'), "snowman");
+    assert(!fold_overlaps('Z', 'A'), "an empty range");
+    assert_eq(next_folded('['), Some('a'));
+    // CaseFolding.txt: `03C2; C; 03C3;`, `1E9E; S; 00DF;`, `AB70; C; 13A0;`, `212A; C; 006B;`.
+    assert_eq(simple_fold('ς'), 'σ');
+    assert_eq(simple_fold('ẞ'), 'ß');
+    assert_eq(simple_fold('\u{AB70}'), '\u{13A0}');
+    assert_eq(simple_fold('\u{212A}'), 'k');
+    assert_eq(simple_fold('k'), 'k');
+    assert_eq(simple_fold('1'), '1');
+    // Āā (U+0100, U+0101) interleave two runs of the table.
+    assert_eq(simple_fold('\u{102}'), '\u{103}');
+    assert_eq(fold_orbit('\u{103}').next(), Some('\u{102}'));
+}
+
+// One character's properties, from the UCD files' lines.
+#[test]
+fn characters() with Panic, Alloc {
+    assert(general_category('a') == GeneralCategory::LowercaseLetter, "a is Ll");
+    assert(general_category('\u{378}') == GeneralCategory::Unassigned, "U+0378 is Cn");
+    assert(general_category('\u{D7FF}') == GeneralCategory::Unassigned, "U+D7FF is Cn");
+    assert(general_category('\u{10FFFF}') == GeneralCategory::Unassigned, "U+10FFFF is Cn");
+    assert_eq(general_category('_').short_name(), b"Pc");
+    assert_eq(general_category('_').name(), b"Connector_Punctuation");
+    assert_eq(script('a').name(), b"Latin");
+    assert_eq(script('a').short_name(), b"Latn");
+    assert_eq(script('1').name(), b"Common");
+    assert(Script::from_name(b"is_latin") == Some(script('a')), "is_latin");
+    assert(Script::from_name(b"Klingon").is_none(), "Klingon");
+    // ScriptExtensions.txt: `0951 ; Beng Deva Gran Gujr Guru Knda Latn Mlym Nand Newa Orya Shrd Taml Telu Tirh`.
+    let x = script_extensions('\u{951}');
+    assert_eq(x.len(), 15);
+    assert(x.contains(script('a')), "Latin");
+    assert_eq(x.next().map(|s| s.short_name()), Some(b"Beng"));
+    assert_eq(script_extensions('a').len(), 1);
+    assert_eq(age('A'), Some((1, 1)));
+    assert_eq(age('\u{378}'), None);
+    assert(grapheme_cluster_break('\r') == GraphemeClusterBreak::CR, "CR");
+    assert(grapheme_cluster_break('\u{200D}') == GraphemeClusterBreak::ZWJ, "ZWJ");
+    assert(grapheme_cluster_break('a') == GraphemeClusterBreak::Other, "gcb Other");
+    assert(word_break('a') == WordBreak::ALetter, "ALetter");
+    assert(sentence_break('.') == SentenceBreak::ATerm, "ATerm");
+    assert(is_word_char('é') && is_word_char('_') && is_word_char('٣'), "word");
+    assert(!is_word_char('-') && !is_word_char('\u{2028}'), "not word");
+    let ws = BinaryProperty::from_name(b"WSpace").expect("WSpace");
+    assert_eq(ws.name(), b"White_Space");
+    assert(ws.contains('\u{3000}') && !ws.contains('a'), "White_Space");
+    assert(BinaryProperty::from_name(b"gc").is_none(), "gc is not binary");
+}
+
+//> outcome: value 817
+//> trace:

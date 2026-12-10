@@ -1,0 +1,36 @@
+// rust: tests/ui/nll/polonius/nll-problem-case-3-issue-68934.rs @ ec65cd52bba13d491ff65c9d218b39753755c84a
+// rust-verdict: reject E0505
+// adapted: the generic `A`, `B` are `Int` (`PartialOrd` compare is `>` on `Int`); lifetimes not written; Weir matches no variant through a `&mut` inside a tuple, so the guarded arm is nested `if let`s on `self` (binding `a`, `v` through it) and `value` (a `copy` enum here), returning `a.deep_fetch(…)`, and the fallback arm the `Err((self, value))` after them.
+// The recursive result through `a` (borrowed from `*self`) returned from the guarded arm keeps `*self` borrowed under NLL, so moving `self` into the fallback arm's `Err` is refused (problem case 3).
+enum Either: copy {
+    Left(Int),
+    Right(Int),
+}
+
+enum Tree {
+    ALeaf(Int),
+    BLeaf(Int),
+    ABranch(&mut Tree, Int),
+    BBranch(&mut Tree, Int),
+}
+
+impl Tree {
+    fn deep_fetch(&mut self, value: Either) -> Result<&mut Tree, (&mut Tree, Either)> {
+        if let Tree::ABranch(a, v) = self {
+            if let Either::Left(vv) = value {
+                if *v > vv {
+                    return a.deep_fetch(Either::Left(vv));
+                }
+            }
+        }
+        Err((self, value))
+    }
+}
+
+fn main() -> Int {
+    let t = Tree::ALeaf(1);
+    match t.deep_fetch(Either::Left(0)) {
+        Ok(_) => 0,
+        Err(_) => 1,
+    }
+}

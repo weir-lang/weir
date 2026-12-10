@@ -1,0 +1,53 @@
+// `std::sync::Channel` and `yield_now` under `std::net`'s executors, `Evented` on two workers and
+// `Blocking`: a producer sends 1 to 100 through a channel of two slots to two consumers, which
+// park and wake one another as under `std::task::Pool`, so every value arrives exactly once
+// (5050, 100 values); then two tasks that yield in turn on each executor both finish.
+use std::net::{Net, Evented, Blocking};
+use std::sync::{Channel};
+
+fn produce(c: &Channel<Int>) with Net, Lock, Alloc {
+    for i in 1..=100 {
+        let _ = c.send(i);
+    };
+    c.close()
+}
+
+fn consume(c: &Channel<Int>, total: &Atomic<Int>, taken: &Atomic<Int>) with Net, Lock, Alloc {
+    loop {
+        let Some(v) = c.recv() else { break };
+        let _ = total.fetch_add(v, SeqCst);
+        let _ = taken.fetch_add(1, SeqCst);
+    }
+}
+
+// Yields `n` times, then counts itself done.
+fn yielder(n: Int, done: &Atomic<Int>) with Net {
+    for _i in 0..n { yield_now() };
+    let _ = done.fetch_add(1, SeqCst);
+}
+
+fn main() -> Int with Alloc, Lock, Reactor, Sys, Threads {
+    let total = atomic(0);
+    let taken = atomic(0);
+    let done = atomic(0);
+    let e: Channel<Int> = Channel::new(2);
+    with Evented(slots(), 2, atomic(false)) {
+        spawn(|| produce(&e));
+        spawn(|| consume(&e, &total, &taken));
+        spawn(|| consume(&e, &total, &taken));
+        spawn(|| yielder(3, &done));
+        spawn(|| yielder(3, &done))
+    };
+    let b: Channel<Int> = Channel::new(2);
+    with Blocking(slots(), atomic(false)) {
+        spawn(|| produce(&b));
+        spawn(|| consume(&b, &total, &taken));
+        spawn(|| consume(&b, &total, &taken));
+        spawn(|| yielder(3, &done));
+        spawn(|| yielder(3, &done))
+    };
+    if taken.load(SeqCst) == 200 && done.load(SeqCst) == 4 { total.load(SeqCst) } else { 0 }
+}
+
+//> outcome: value 10100
+//> trace:

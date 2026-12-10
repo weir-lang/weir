@@ -1,0 +1,118 @@
+// Seeded short counts under `std::sim::net_world` (systems.md §16.4's `A-sim-net-short`): with
+// `Network { short: 60, … }` six in ten `recv` and `send` completions that could move more than
+// one byte move fewer, as many as the seed draws, so a seed is one network history and
+// `weir explore` finds one path. The server sends twelve bytes with a loop that resends what a
+// short `send` left and closes; the client reads with a loop to end of stream. Each short count
+// is an event; whatever the seed, the twelve bytes arrive in order.
+use std::net::{Addr, Net, Socket, listen, accept, connect, recv, send, close};
+use std::sim::{net_world, Network, Draws};
+use std::test::{assert, assert_eq};
+
+const PORT: u16 = 18441;
+
+// Sends all of `b`, or answers false when the connection fails; a short send is an event.
+fn send_all(fd: &Fd, b: &[u8]) -> Bool with Net portable {
+    let sent = 0;
+    let ok = true;
+    while ok && sent < b.len() {
+        match send(fd, &b[sent..]) {
+            Ok(k) => {
+                if k == 0 || k > b.len() - sent {
+                    ok = false
+                } else {
+                    if k < b.len() - sent { event("short send") };
+                    sent +%= k
+                }
+            },
+            Err(_) => ok = false,
+        }
+    };
+    ok
+}
+
+// Accepts one connection on `l`, which it owns, sends `hello, world` and closes both.
+fn server(l: Fd) with Net portable {
+    {
+        match accept(&l) {
+            Ok(c) => {
+                let s = Socket { fd: c };
+                if !send_all(&s.fd, b"hello, world") { event("server failed") }
+            },
+            Err(_) => event("accept failed"),
+        }
+    } on_abort {
+        close(l);
+    };
+    close(l);
+}
+
+// Connects and reads to end of stream: the reads that brought bytes, in the hundreds, plus the
+// bytes, when they spell `hello, world`; -1 when they do not.
+fn client(port: u16) -> Int with Net portable {
+    match connect(Addr::loopback(port)) {
+        Ok(fd) => {
+            let s = Socket { fd: fd };
+            let b = [0u8; 12];
+            let got = 0;
+            let reads = 0;
+            let open = true;
+            while open && got < b.len() {
+                match recv(&s.fd, &mut b[got..]) {
+                    Ok(k) => {
+                        if k == 0 || k > b.len() - got {
+                            open = false
+                        } else {
+                            if k < b.len() - got { event("short recv") };
+                            got +%= k;
+                            reads +%= 1
+                        }
+                    },
+                    Err(_) => open = false,
+                }
+            };
+            // End of stream after the last byte.
+            let end = [0u8; 1];
+            let eof = recv(&s.fd, &mut end) == Ok(0);
+            if eof && got == 12 && b[0] == b'h' && b[5] == b',' && b[11] == b'd' {
+                reads *% 100 +% got.wrap::<Int>()
+            } else {
+                -1
+            }
+        },
+        Err(_) => -2,
+    }
+}
+
+fn exchange(seed: Int) -> Int with Alloc, Loopback, Panic {
+    net_world(0, Draws::Seed(seed), Network { fail: 0, short: 60, latency: 0, cut: 0 }, || {
+        match listen(Addr::loopback(PORT), 8) {
+            Ok(l) => {
+                spawn(move(l on_abort {
+                    close(l);
+                }) || -> Unit { server(l) });
+                client(PORT)
+            },
+            Err(_) => -3,
+        }
+    })
+}
+
+// Under seeds 6 and 5 the twelve bytes take several reads and still arrive whole (`weir test`).
+#[test]
+fn short_counts_arrive_whole() with Alloc, Loopback, Panic {
+    let a = exchange(6);
+    let b = exchange(5);
+    assert_eq(a % 100, 12);
+    assert_eq(b % 100, 12);
+    assert(a >= 200 && b >= 200, "the bytes arrived in one read");
+}
+
+fn main() -> Int with Alloc, Loopback, Panic {
+    let a = exchange(6);
+    event("|");
+    let b = exchange(5);
+    a *% 10000 +% b
+}
+
+//> outcome: value 3120212
+//> trace: short recv, short recv, |, short recv

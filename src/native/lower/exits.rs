@@ -1,0 +1,344 @@
+//! Structured exits: `return`, `break` and `continue` through scopes and `with` bodies, and the scope ends they run.
+
+use std::ops::ControlFlow;
+
+use super::*;
+use crate::syntax::Child;
+
+impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
+    pub(super) fn loop_target_ty(&self, loop_idx: usize) -> Ty {
+        if loop_idx < self.outer_loops.len() {
+            self.outer_loops[loop_idx].1.clone()
+        } else {
+            self.loops[loop_idx - self.outer_loops.len()].ty.clone()
+        }
+    }
+
+    pub(super) fn resolve_loop_idx(&self, label: Option<&str>, span: Span) -> Res<usize> {
+        let base = self.outer_loops.len();
+        match label {
+            None => {
+                if !self.loops.is_empty() {
+                    Ok(base + self.loops.len() - 1)
+                } else if base > 0 {
+                    Ok(base - 1)
+                } else {
+                    Err(Outside::at("loop exit outside loop", span))
+                }
+            }
+            Some(lbl) => {
+                if let Some(pos) = self
+                    .loops
+                    .iter()
+                    .rposition(|lt| lt.label.as_deref() == Some(lbl))
+                {
+                    return Ok(base + pos);
+                }
+                if let Some(pos) = self
+                    .outer_loops
+                    .iter()
+                    .rposition(|(l, _, _)| l.as_deref() == Some(lbl))
+                {
+                    return Ok(pos);
+                }
+                Err(Outside::at(format!("unknown loop label `'{lbl}`"), span))
+            }
+        }
+    }
+
+    pub(super) fn cleanup_scope_vars(
+        &mut self,
+        scope: &[(String, VarBinding)],
+        keep: Option<LocalId>,
+    ) {
+        let ends = self.scope_ends(scope, keep);
+        self.emit_scope_ends(ends);
+    }
+
+    /// An exit or unwind leaves the scopes from `target_depth` in: each one's held operands,
+    /// the innermost list first and a list's in the order evaluated, then its bindings.
+    pub(super) fn cleanup_scopes_from(&mut self, target_depth: usize) {
+        let mut ends = Vec::new();
+        for depth in (target_depth..self.scopes.len()).rev() {
+            let held = self.held_ops.iter().rev().filter(|(d, _)| *d == depth);
+            ends.extend(held.flat_map(|(_, ops)| ops.iter().cloned()));
+            ends.extend(self.scope_ends(&self.scopes[depth], None));
+        }
+        self.emit_scope_ends(ends);
+    }
+
+    /// Destroys the arenas that `scope_ends` collected.
+    fn emit_scope_ends(&mut self, arenas: Vec<Place>) {
+        for p in arenas {
+            self.rt(None, RtFn::ArenaDestroy, vec![Operand::Addr(p)]);
+        }
+    }
+
+    /// What leaving the bindings of `scope` ends, innermost first: the arenas they own or hold
+    /// in a mutex, other than `keep` (the value a block hands out).
+    fn scope_ends(&self, scope: &[(String, VarBinding)], keep: Option<LocalId>) -> Vec<Place> {
+        (scope.iter().rev())
+            .filter(|(_, vb)| !vb.by_ref && Some(vb.local) != keep)
+            .filter_map(|(_, vb)| {
+                let mty = match vb.ty {
+                    Ty::Owner(..) => MirTy::Arena,
+                    _ => self.locals[vb.local.0 as usize],
+                };
+                self.dropped_arena(Place::local(vb.local, mty), &vb.ty)
+            })
+            .collect()
+    }
+
+    /// Starts an operand list: each operand `hold_operand` adds waits in it for the ones
+    /// evaluated after it, until `take_operands`.
+    pub(super) fn hold_operands(&mut self) {
+        self.held_ops.push((self.scopes.len() - 1, Vec::new()));
+    }
+
+    /// The evaluated operand `op` of type `ty` waits for the operands after it: an exit or
+    /// unwind out of one of them drops it (the interpreter's `K::Args`).
+    pub(super) fn hold_operand(&mut self, op: &Operand, ty: &Ty) {
+        if let Operand::Place(p) = op
+            && let Some(a) = self.dropped_arena(p.clone(), ty)
+        {
+            let list = self.held_ops.last_mut().expect("an open operand list");
+            list.1.push(a);
+        }
+    }
+
+    /// The operands of the innermost list are evaluated: what they are for takes them.
+    pub(super) fn take_operands(&mut self) {
+        self.held_ops.pop();
+    }
+
+    pub(super) fn emit_structured_exit(
+        &mut self,
+        target: ExitTargetKey,
+        val: Option<(Operand, Ty)>,
+        span: Span,
+    ) -> Res<()> {
+        match target {
+            ExitTargetKey::Return => {
+                let (vop, vty) = val.unwrap_or((Operand::Unit, Ty::Unit));
+                if let Some(rt) = &mut self.ret_exit {
+                    if rt.terminal {
+                        self.emit_unreachable();
+                        return Ok(());
+                    }
+                    rt.reach = true;
+                    if rt.ty == Ty::Never && vty != Ty::Never {
+                        let mty = self.cx.mir_ty(&vty, span)?;
+                        rt.ty = vty;
+                        rt.mty = mty;
+                        let dst = rt.dst;
+                        self.locals[dst.0 as usize] = mty;
+                    }
+                    let dst = rt.dst;
+                    let mty = rt.mty;
+                    let exit_bb = rt.exit_bb;
+                    let vop = coerce_to_mir(&mty, vop);
+                    self.assign(Place::local(dst, mty), Rvalue::Use(vop));
+                    self.exit_literal_fields(0)?;
+                    self.cleanup_scopes_from(0);
+                    self.terminate(Terminator::Goto(exit_bb));
+                    return Ok(());
+                }
+                let slot_idx = self
+                    .with_exit_slots
+                    .iter()
+                    .position(|s| s.key == ExitTargetKey::Return)
+                    .ok_or_else(|| Outside::at("missing `with` return slot", span))?;
+                if self.with_exit_slots[slot_idx].ty == Ty::Never && vty != Ty::Never {
+                    let mty = self.cx.mir_ty(&vty, span)?;
+                    self.with_exit_slots[slot_idx].ty = vty;
+                    self.with_exit_slots[slot_idx].mty = mty;
+                }
+                let code = self.with_exit_slots[slot_idx].code;
+                let mty = self.with_exit_slots[slot_idx].mty;
+                if let Some(plid) = self.with_exit_slots[slot_idx].param_local {
+                    let vop = coerce_to_mir(&mty, vop);
+                    let out_place = Place::deref(plid, mty);
+                    self.assign(out_place, Rvalue::Use(vop));
+                }
+                self.exit_literal_fields(0)?;
+                self.cleanup_scopes_from(0);
+                self.emit_return_exit(code);
+                Ok(())
+            }
+            ExitTargetKey::Break(loop_idx) => {
+                let (vop, vty) = val.unwrap_or((Operand::Unit, Ty::Unit));
+                let base = self.outer_loops.len();
+                if loop_idx >= base {
+                    let local_idx = loop_idx - base;
+                    if (self.loops[local_idx].ty == Ty::Never
+                        || (self.loops[local_idx].ty == Ty::Int && matches!(vty, Ty::Fixed(_))))
+                        && vty != Ty::Never
+                    {
+                        let mty = self.cx.mir_ty(&vty, span)?;
+                        self.loops[local_idx].ty = vty;
+                        self.loops[local_idx].mty = mty;
+                        let dst = self.loops[local_idx].dst;
+                        self.locals[dst.0 as usize] = mty;
+                    }
+                    self.loops[local_idx].has_break = true;
+                    let dst = self.loops[local_idx].dst;
+                    let mty = self.loops[local_idx].mty;
+                    let exit_bb = self.loops[local_idx].exit_bb;
+                    let scope_depth = self.loops[local_idx].scope_depth;
+                    let vop = coerce_to_mir(&mty, vop);
+                    self.assign(Place::local(dst, mty), Rvalue::Use(vop));
+                    self.exit_literal_fields(scope_depth)?;
+                    self.cleanup_scopes_from(scope_depth);
+                    self.terminate(Terminator::Goto(exit_bb));
+                    return Ok(());
+                }
+                let slot_idx = self
+                    .with_exit_slots
+                    .iter()
+                    .position(|s| s.key == ExitTargetKey::Break(loop_idx))
+                    .ok_or_else(|| Outside::at("missing `with` break slot", span))?;
+                if (self.with_exit_slots[slot_idx].ty == Ty::Never
+                    || (self.with_exit_slots[slot_idx].ty == Ty::Int
+                        && matches!(vty, Ty::Fixed(_))))
+                    && vty != Ty::Never
+                {
+                    let mty = self.cx.mir_ty(&vty, span)?;
+                    self.with_exit_slots[slot_idx].ty = vty;
+                    self.with_exit_slots[slot_idx].mty = mty;
+                }
+                let code = self.with_exit_slots[slot_idx].code;
+                let mty = self.with_exit_slots[slot_idx].mty;
+                if let Some(plid) = self.with_exit_slots[slot_idx].param_local {
+                    let vop = coerce_to_mir(&mty, vop);
+                    let out_place = Place::deref(plid, mty);
+                    self.assign(out_place, Rvalue::Use(vop));
+                }
+                self.exit_literal_fields(0)?;
+                self.cleanup_scopes_from(0);
+                self.emit_return_exit(code);
+                Ok(())
+            }
+            ExitTargetKey::Continue(loop_idx) => {
+                let base = self.outer_loops.len();
+                if loop_idx >= base {
+                    let local_idx = loop_idx - base;
+                    let hdr_bb = self.loops[local_idx].hdr_bb;
+                    self.loops[local_idx].has_continue = true;
+                    let scope_depth = self.loops[local_idx].scope_depth;
+                    self.exit_literal_fields(scope_depth)?;
+                    self.cleanup_scopes_from(scope_depth);
+                    self.terminate(Terminator::Goto(hdr_bb));
+                    return Ok(());
+                }
+                let slot_idx = self
+                    .with_exit_slots
+                    .iter()
+                    .position(|s| s.key == ExitTargetKey::Continue(loop_idx))
+                    .ok_or_else(|| Outside::at("missing `with` continue slot", span))?;
+                let code = self.with_exit_slots[slot_idx].code;
+                self.exit_literal_fields(0)?;
+                self.cleanup_scopes_from(0);
+                self.emit_return_exit(code);
+                Ok(())
+            }
+        }
+    }
+
+    /// A structured exit to scope depth `depth` (W-Exit) leaves the reflected literals whose
+    /// guards lie at or above it: each destroys the fields it has evaluated, innermost
+    /// literal and last field first (W-FieldLoop clause 5).
+    pub(super) fn exit_literal_fields(&mut self, depth: usize) -> Res<()> {
+        let crossed: Vec<(LocalId, Ty, Span)> = (self.guards.iter().rev())
+            .filter_map(|(g, d)| match g {
+                UnwindGuard::Field(v, t, s) if *d >= depth => Some((*v, t.clone(), *s)),
+                _ => None,
+            })
+            .collect();
+        for (v, t, s) in crossed {
+            if self.cur.is_none() {
+                break;
+            }
+            self.emit_destroy_value(v, &t, None, s)?;
+        }
+        Ok(())
+    }
+}
+
+/// An exit a `with` body may take past its `with`.
+#[derive(Clone, Copy)]
+pub(super) enum Exit<'l> {
+    Return,
+    Break(LoopRef<'l>),
+    Continue(LoopRef<'l>),
+}
+
+/// An enclosing loop: its label, and whether it is the innermost one, which an unlabelled exit
+/// outside every inner loop leaves.
+#[derive(Clone, Copy)]
+pub(super) struct LoopRef<'l> {
+    pub(super) label: Option<&'l str>,
+    pub(super) innermost: bool,
+}
+
+impl Exit<'_> {
+    /// Whether `b` takes this exit; closures and `par` branches are their own functions, so
+    /// they are not entered.
+    pub(super) fn taken_by(self, b: &Block) -> bool {
+        self.in_block(b, 0)
+    }
+
+    /// `taken_by`, `depth` loops inside the body.
+    fn in_block(self, b: &Block, depth: usize) -> bool {
+        self.in_child(Child::Block(b), depth)
+    }
+
+    /// Whether some child of `n` takes this exit, `depth` loops inside the body.
+    fn in_child(self, n: Child<'_>, depth: usize) -> bool {
+        let found = n.try_children(&mut |c| match c {
+            Child::Expr(x) if self.in_expr(x, depth) => ControlFlow::Break(()),
+            Child::Block(b) if self.in_block(b, depth) => ControlFlow::Break(()),
+            Child::Expr(_) | Child::Block(_) => ControlFlow::Continue(()),
+        });
+        found.is_break()
+    }
+
+    fn in_expr(self, e: &Expr, depth: usize) -> bool {
+        let leaves = |l: &Option<String>, lp: LoopRef<'_>| match l.as_deref() {
+            None => lp.innermost && depth == 0,
+            Some(l) => Some(l) == lp.label,
+        };
+        // An inner loop with the target's label shadows it: an exit to that label inside
+        // leaves the inner loop.
+        let shadowed = |inner: &Option<String>| match self {
+            Exit::Return => false,
+            Exit::Break(lp) | Exit::Continue(lp) => {
+                lp.label.is_some() && inner.as_deref() == lp.label
+            }
+        };
+        match &e.kind {
+            ExprKind::Return(_) if matches!(self, Exit::Return) => true,
+            ExprKind::Break(l, _) if matches!(self, Exit::Break(lp) if leaves(l, lp)) => true,
+            ExprKind::Continue(l) => matches!(self, Exit::Continue(lp) if leaves(l, lp)),
+            ExprKind::Loop(inner, body) => !shadowed(inner) && self.in_block(body, depth + 1),
+            ExprKind::For {
+                label: inner,
+                lo,
+                hi,
+                body,
+                ..
+            } => {
+                self.in_expr(lo, depth)
+                    || self.in_expr(hi, depth)
+                    || (!shadowed(inner) && self.in_block(body, depth + 1))
+            }
+            // A field loop is an unlabelled loop: an unlabelled `break` or `continue` in it
+            // targets it.
+            ExprKind::FieldLoop { body, .. } => self.in_block(body, depth + 1),
+            ExprKind::Closure { .. } | ExprKind::Dyn { .. } => false,
+            // The width runs here, before the branches; an exit in a branch leaves only it.
+            ExprKind::Par { n, .. } => self.in_expr(n, depth),
+            // No exit targets a reflected literal: its field expression is at this depth.
+            _ => self.in_child(Child::Expr(e), depth),
+        }
+    }
+}

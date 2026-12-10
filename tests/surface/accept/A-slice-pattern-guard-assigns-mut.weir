@@ -1,0 +1,104 @@
+// surface-only A-slice-pattern-guard-assigns-mut ✅ over a `&mut` view, a guard that assigns the scrutinee and re-proves a length of the new one leaves the later arms matching and writing the view the `match` took: an element binder and a field binder of a `copy` element write the old slice, never the new; so does the guarded arm's own binder when its guard holds, and an element binder of a `match` large enough to compile as a chain of its arms' tests (second review of round r12553: the arm's `get_mut` re-read the place and wrote `o[1]`)
+//~ OUTCOME value 200508200507200508
+fn elem(w: &mut [u32], o: &mut [u32]) -> u32 {
+    match w {
+        [_, ..] if {
+            w = o;
+            if w.len() < 3 {
+                return 9;
+            }
+            false
+        } => 1,
+        [_, b, ..] => {
+            *b = 5;
+            2
+        },
+        _ => 0,
+    }
+}
+
+fn field(w: &mut [(u32, u32)], o: &mut [(u32, u32)]) -> u32 {
+    match w {
+        [(_, 1), ..] if {
+            w = o;
+            if w.len() < 3 {
+                return 9;
+            }
+            false
+        } => 1,
+        [(a, _), ..] => {
+            *a = 5;
+            2
+        },
+        _ => 0,
+    }
+}
+
+fn held(w: &mut [u32], o: &mut [u32]) -> u32 {
+    match w {
+        [_, b, ..] if {
+            w = o;
+            w.len() >= 3
+        } => {
+            *b = 5;
+            2
+        },
+        _ => 0,
+    }
+}
+
+enum E: copy {
+    A(u32),
+    B(u32, u32),
+    C,
+}
+
+fn chain(w: &mut [E], o: &mut [E]) -> u32 {
+    match w {
+        [.., B(0, _), C | C, B(0, _), _] => 3000,
+        [_, B(2, _), C | C, B(0, _), C | C, ..] => 5000,
+        [B(1, 0), C | C, B(0, _), _, ..] if {
+            w = o;
+            false
+        } => 1000,
+        [.., B(x2, _)] => {
+            *x2 +%= 1;
+            2000
+        },
+        [x3, ..] => {
+            *x3 = C;
+            4000
+        },
+        _ => 0,
+    }
+}
+
+fn tag(e: E) -> u32 {
+    match e {
+        A(v) => v,
+        B(a, b) => a *% 10 +% b,
+        C => 99,
+    }
+}
+
+fn main() -> u64 {
+    let x: [u32; 3] = [1, 2, 3];
+    let y: [u32; 3] = [7, 8, 9];
+    let r = elem(&mut x, &mut y);
+    let e = r *% 100000 +% x[1] *% 100 +% y[1];
+    let p: [(u32, u32); 3] = [(1, 1), (2, 2), (3, 3)];
+    let q: [(u32, u32); 3] = [(7, 7), (8, 8), (9, 9)];
+    let s = field(&mut p, &mut q);
+    let f = s *% 100000 +% p[0].0 *% 100 +% q[0].0;
+    let g1: [u32; 3] = [1, 2, 3];
+    let g2: [u32; 3] = [7, 8, 9];
+    let h = held(&mut g1, &mut g2);
+    let g = h *% 100000 +% g1[1] *% 100 +% g2[1];
+    let c1: [E; 4] = [B(1, 0), C, B(0, 0), A(4)];
+    let c2: [E; 4] = [A(1), A(2), A(3), A(5)];
+    let c = chain(&mut c1, &mut c2) +% tag(c1[0]) *% 10000 +% tag(c2[0]) *% 1000000;
+    if c != 1994000 {
+        return 1;
+    }
+    u64::from(e) +% u64::from(f) *% 1000000 +% u64::from(g) *% 1000000000000
+}

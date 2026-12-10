@@ -1,0 +1,549 @@
+//! The module around the functions: every function's text from the walk, then the C `main`
+//! that calls the entry and prints its result, the backing trampolines no code names left out,
+//! and the module's header: layout types, intrinsic, runtime and foreign declarations, the
+//! inline thread-local helpers, interned strings and data, and the metadata.
+
+use super::*;
+
+impl<'a> Emitter<'a> {
+    pub(super) fn emit_program(&mut self) -> String {
+        let prog = self.prog;
+        let mut fns = String::new();
+        let mut spans = Vec::with_capacity(prog.fns.len());
+        // The entry's subprogram, which C `main`'s wraps.
+        let mut entry_sub = None;
+        for f in &prog.fns {
+            let start = fns.len();
+            let mut b = Body {
+                f,
+                text: Located::new(fns),
+                next: 0,
+                sub: None,
+                states: HashMap::new(),
+                byval: vec![false; f.locals.len()],
+                slot: (0..f.locals.len() as u32).collect(),
+            };
+            self.emit_fn(&mut b);
+            if f.name == prog.entry {
+                entry_sub = b.sub;
+            }
+            fns = b.text.out;
+            fns.push('\n');
+            spans.push(start..fns.len());
+        }
+        let main_at = fns.len();
+        let mut main = Located::new(fns);
+        self.emit_c_main(&mut main, entry_sub);
+        fns = main.out;
+        let mut claims = String::new();
+        self.claim_helper(&mut claims);
+        let dead = dead_backings(prog, &fns, &spans, main_at);
+        if dead.iter().any(|&d| d) {
+            let mut kept = String::with_capacity(fns.len());
+            for (span, _) in spans.iter().zip(&dead).filter(|(_, d)| !**d) {
+                kept.push_str(&fns[span.clone()]);
+            }
+            kept.push_str(&fns[main_at..]);
+            fns = kept;
+        }
+
+        let mut out = String::with_capacity(fns.len() + 4096);
+        ir!(out, "; ModuleID = 'weir'");
+        // rt.c's `WeirArena` (`layout::ARENA_WORDS` pointers), `WeirPoolSlot` and `WeirPool`.
+        let arena = ["ptr"; crate::layout::ARENA_WORDS].join(", ");
+        ir!(out, "%WeirArena = type {{ {arena} }}");
+        ir!(
+            out,
+            "%WeirPoolSlot = type {{ i32, i32, ptr, i64, i32, i32, i32, i32 }}"
+        );
+        ir!(
+            out,
+            "%WeirPool = type {{ ptr, i32, i32, i32, i32, ptr, ptr }}"
+        );
+        for id in self.layouts.ids() {
+            let row = &self.layouts[id];
+            // A reserved row never laid out has no value.
+            if matches!(row.kind, LayoutKind::Pending) {
+                continue;
+            }
+            let _ = write!(out, "{} = type {{ ", Ident(&row.name));
+            match &row.kind {
+                LayoutKind::Pending => {}
+                LayoutKind::Struct { fields, .. } => {
+                    if fields.is_empty() {
+                        out.push_str("i8");
+                    }
+                    for (i, &t) in fields.iter().enumerate() {
+                        if i > 0 {
+                            out.push_str(", ");
+                        }
+                        let _ = write!(out, "{}", self.ir(t));
+                    }
+                    // A declared `align(N)` past the fields' alignment (`raise_align`).
+                    let natural = fields.iter().map(|&t| self.layouts.type_layout(t).1);
+                    push_align_member(&mut out, natural.max().unwrap_or(1), row.align);
+                }
+                &LayoutKind::Enum {
+                    tag,
+                    payload_offset,
+                    payload_align,
+                    ..
+                } => {
+                    // Then a declared `align(N)` past the natural alignment (`raise_align`),
+                    // the payload where it was.
+                    push_enum_members(&mut out, tag, payload_align, row.size - payload_offset);
+                    push_align_member(&mut out, tag.bytes().max(payload_align), row.align);
+                }
+                &LayoutKind::Array { elem, len } => {
+                    let _ = write!(out, "[{len} x {}]", self.ir(elem));
+                }
+            }
+            out.push_str(" }\n");
+        }
+        ir!(out);
+        let mut intrinsics: Vec<String> = self.intrinsics.iter().map(|i| i.decl()).collect();
+        intrinsics.sort_unstable();
+        for decl in intrinsics {
+            ir!(out, "{decl}");
+        }
+        for &rt in &self.runtime {
+            let (ret, params) = rt.sig();
+            let params: Vec<&str> = params.iter().map(|p| p.decl()).collect();
+            let (name, attrs) = (rt.name(), rt.decl_attrs());
+            ir!(out, "declare {ret} @{name}({}){attrs}", params.join(", "));
+        }
+        for f in &self.prog.foreign {
+            let params: Vec<String> = (f.params.iter())
+                .map(|&p| match p {
+                    CPass::Plain(MirTy::Struct(LayoutId::VIEW)) => "ptr, i64".to_string(),
+                    CPass::Plain(t) => match c_ext(t) {
+                        Some(ext) => format!("{} {ext}", self.ir(t)),
+                        None => self.ir(t).to_string(),
+                    },
+                    CPass::Nullable(_) => "ptr".to_string(),
+                })
+                .collect();
+            let ret = match f.ret {
+                CPass::Plain(MirTy::Unit) => "void".to_string(),
+                CPass::Plain(t) => match c_ext(t) {
+                    Some(ext) => format!("{ext} {}", self.ir(t)),
+                    None => self.ir(t).to_string(),
+                },
+                CPass::Nullable(_) => "ptr".to_string(),
+            };
+            ir!(
+                out,
+                "declare {ret} @{}({}) nounwind",
+                f.sym,
+                params.join(", ")
+            );
+        }
+        if self.helpers.contains(&IrFn::Comm) {
+            ir!(out, "{COMM_FAST}");
+        }
+        if self.cpu_word {
+            ir!(out, "@weir_rt_cpu = external global i64");
+        }
+        // A drive's direct step is in its code whether or not its body's chain notes, where it
+        // is dead once the note reads null.
+        if self.helpers.contains(&IrFn::Direct)
+            || (self.prog.fns.iter()).any(|f| f.step.as_ref().is_some_and(|s| s.notes))
+        {
+            out.push_str(&inner_note(&self.helpers));
+        }
+        for (id, s) in self.string_list.iter().enumerate() {
+            let len = s.len() + 1;
+            let _ = write!(
+                out,
+                "@.str.{id} = private unnamed_addr constant {{ i64, [{len} x i8] }} {{ i64 {}, [{len} x i8] c\"",
+                s.len()
+            );
+            write_llvm_bytes(&mut out, s.as_bytes());
+            ir!(out, "\\00\" }}, align 8");
+        }
+        for (id, b) in self.byte_list.iter().enumerate() {
+            let _ = write!(
+                out,
+                "@.bytes.{id} = private unnamed_addr constant [{} x i8] c\"",
+                b.len()
+            );
+            write_llvm_bytes(&mut out, b);
+            ir!(out, "\", align 1");
+        }
+        for d in &self.data_list {
+            ir!(out, "{d}");
+        }
+        ir!(out);
+        out.push_str(&fns);
+        out.push_str(&claims);
+        if self.has_branch_weights {
+            ir!(out);
+            ir!(out, "!0 = !{{!\"branch_weights\", i32 1, i32 2000}}");
+            ir!(out, "!1 = !{{!\"branch_weights\", i32 2000, i32 1}}");
+        }
+        if self.has_unpredictable {
+            ir!(out, "!2 = !{{}}");
+        }
+        if let Some(meta) = self.meta.take() {
+            ir!(out);
+            meta.finish(&mut out);
+        }
+        out
+    }
+
+    /// C `main`: starts the runtime, calls the entry and prints its result. With debug
+    /// locations it is an artificial subprogram at the entry's (`entry`) line, so the code LLVM
+    /// inlines into it from the entry keeps its Weir lines (`Meta::wrapper`).
+    fn emit_c_main(&mut self, s: &mut Located, entry: Option<Sub>) {
+        let prog = self.prog;
+        let sub = (self.meta.as_mut().zip(entry)).map(|(meta, of)| meta.wrapper("main", of, true));
+        match sub {
+            Some(sub) => ir!(
+                s,
+                "define i32 @main(i32 %argc, ptr %argv) {} !dbg !{} {{",
+                self.fn_attrs,
+                sub.id
+            ),
+            None => ir!(
+                s,
+                "define i32 @main(i32 %argc, ptr %argv) {} {{",
+                self.fn_attrs
+            ),
+        }
+        if let Some((meta, sub)) = self.meta.as_mut().zip(sub) {
+            s.locate(meta.entry(sub));
+        }
+        ir!(s, "entry:");
+        // A result in memory is written through `%out`, the first argument, not returned.
+        let ret_ty = self.ret_ty(prog.main_ret, FnShape::Fallible);
+        let inline = ret_ty.value.is_none();
+        let mut args = String::new();
+        if inline {
+            args.push_str("ptr %out");
+        }
+        for i in 0..prog.main_cap_count {
+            arg_sep(&mut args);
+            if prog.main_throw_idx == Some(i) {
+                ir!(s, "  %throw_slot = alloca ptr, align 8");
+                ir!(s, "  store ptr null, ptr %throw_slot, align 8");
+                args.push_str("ptr %throw_slot");
+            } else if prog.main_exit_idx == Some(i) {
+                // The root `Exit`'s slot: the code its `exit` raises (W-Root clause 4).
+                ir!(s, "  %exit_slot = alloca i8, align 1");
+                ir!(s, "  store i8 0, ptr %exit_slot, align 1");
+                args.push_str("ptr %exit_slot");
+            } else {
+                args.push_str("ptr null");
+            }
+        }
+        self.call_rt(s, None, RtFn::Init, &[&"%argc", &"%argv"]);
+        if self.confine {
+            // After the runtime's own start, before `main`'s body (systems.md §26.4); an
+            // unconfined binary has no call, so its link keeps none of the confinement code.
+            self.call_rt(s, None, RtFn::Confine, &[&prog.authority.bits()]);
+        }
+        if inline {
+            ir!(
+                s,
+                "  %out = alloca {}, align {}",
+                self.ir(prog.main_ret),
+                self.alloca_align(prog.main_ret)
+            );
+        }
+        ir!(s, "  %res = call {ret_ty} @{}({args})", prog.entry);
+        ir!(s, "  %unw = extractvalue {ret_ty} %res, 0");
+        if !inline {
+            ir!(s, "  %val = extractvalue {ret_ty} %res, 1");
+        }
+        let shown = if inline { "%out" } else { "%val" };
+        if prog.main_throw_idx.is_some() || prog.main_exit_idx.is_some() {
+            ir!(s, "  %is_unw = icmp ne ptr %unw, null");
+            ir!(s, "  br i1 %is_unw, label %on_unw, label %on_ok");
+            ir!(s, "on_unw:");
+            if prog.main_exit_idx.is_some() {
+                ir!(s, "  %is_exit = icmp eq ptr %unw, %exit_slot");
+                ir!(s, "  br i1 %is_exit, label %on_exit, label %on_throw");
+                ir!(s, "on_exit:");
+                ir!(s, "  %raised = load i8, ptr %exit_slot, align 1");
+                self.call_rt(s, None, RtFn::Exit, &[&"%raised"]);
+                ir!(s, "  unreachable");
+                ir!(s, "on_throw:");
+            }
+            if prog.main_throw_idx.is_some() {
+                ir!(s, "  %msg = load ptr, ptr %throw_slot, align 8");
+                self.call_rt(s, None, RtFn::Unwind, &[&"%msg"]);
+            }
+            ir!(s, "  unreachable");
+            ir!(s, "on_ok:");
+        }
+        self.emit_main_print(s, shown, inline);
+        ir!(s, "  ret i32 0");
+        ir!(s, "}}");
+    }
+
+    /// `inline`: `val` is the address of a result that holds `Bytes`, so it is read in place.
+    fn emit_main_print(&mut self, s: &mut Located, val: &str, inline: bool) {
+        let prog = self.prog;
+        match &prog.main_out {
+            MainOut::Unit => self.call_rt(s, None, RtFn::OutUnit, &[]),
+            MainOut::Int => self.call_rt(s, None, RtFn::OutInt, &[&val]),
+            MainOut::Fixed(it) => {
+                let ext = if it.bits() == 64 {
+                    val
+                } else {
+                    let cast = if it.signed() { "sext" } else { "zext" };
+                    ir!(s, "  %ext_val = {cast} {} {val} to i64", llvm_int_ty(*it));
+                    "%ext_val"
+                };
+                let out = if it.signed() {
+                    RtFn::OutInt
+                } else {
+                    RtFn::OutUint
+                };
+                self.call_rt(s, None, out, &[&ext]);
+            }
+            MainOut::Float(ft) => {
+                let bits = match ft {
+                    FloatTy::F64 => {
+                        ir!(s, "  %float_bits = bitcast double {val} to i64");
+                        "%float_bits"
+                    }
+                    FloatTy::F32 => {
+                        ir!(s, "  %float_bits32 = bitcast float {val} to i32");
+                        ir!(s, "  %float_bits = zext i32 %float_bits32 to i64");
+                        "%float_bits"
+                    }
+                };
+                let is_f32 = u8::from(*ft == FloatTy::F32);
+                self.call_rt(s, None, RtFn::OutFloat, &[&bits, &is_f32]);
+            }
+            MainOut::Bool => self.call_rt(s, None, RtFn::OutBool, &[&val]),
+            MainOut::Char => {
+                ir!(s, "  %char_val = zext i32 {val} to i64");
+                self.call_rt(s, None, RtFn::OutChar, &[&"%char_val"]);
+            }
+            MainOut::Str => self.call_rt(s, None, RtFn::OutStr, &[&val]),
+            MainOut::Tag(tag) => {
+                let ptr = self.intern_str(tag);
+                self.call_rt(s, None, RtFn::OutTag, &[&ptr]);
+            }
+            MainOut::Enum(variants) => {
+                let MirTy::Struct(id) = prog.main_ret else {
+                    unreachable!("an enum is a laid-out row")
+                };
+                let ety = self.ir(prog.main_ret);
+                let (t, discr) = match self.layouts[id].tag() {
+                    // One variant: it is the one returned.
+                    Tag::Implied => ("i8", "0"),
+                    Tag::Stored(st) => {
+                        let t = llvm_int_ty(st.int.int_ty());
+                        if inline {
+                            let _ = write!(
+                                s,
+                                "  %enum_tag = load {t}, ptr {val}, align {}",
+                                st.int.bytes()
+                            );
+                            if let Some(range) = tag_range(st) {
+                                let _ = write!(s, ", !range {range}");
+                            }
+                            ir!(s);
+                        } else {
+                            ir!(s, "  %enum_tag = extractvalue {ety} {val}, 0");
+                        }
+                        (t, "%enum_tag")
+                    }
+                    // The tag read is whether the pointer, the whole value, is null.
+                    Tag::Null { .. } => {
+                        if inline {
+                            ir!(s, "  %enum_ptr = load ptr, ptr {val}, align 8");
+                        } else {
+                            ir!(s, "  %enum_word = extractvalue {ety} {val}, 0, 0");
+                            ir!(s, "  %enum_ptr = inttoptr i64 %enum_word to ptr");
+                        }
+                        ir!(s, "  %enum_null = icmp eq ptr %enum_ptr, null");
+                        ir!(s, "  %enum_tag = zext i1 %enum_null to i8");
+                        ("i8", "%enum_tag")
+                    }
+                };
+                let _ = write!(s, "  switch {t} {discr}, label %enum_out_end [");
+                for (tag, _) in variants {
+                    let _ = write!(s, " {t} {tag}, label %enum_out_{tag}");
+                }
+                ir!(s, " ]");
+                for (tag, label) in variants {
+                    let ptr = self.intern_str(label);
+                    ir!(s, "enum_out_{tag}:");
+                    self.call_rt(s, None, RtFn::OutTag, &[&ptr]);
+                    ir!(s, "  br label %enum_out_end");
+                }
+                ir!(s, "enum_out_end:");
+            }
+            MainOut::Exit => {
+                let ety = self.ir(prog.main_ret);
+                if inline {
+                    ir!(
+                        s,
+                        "  %exit_code_p = getelementptr inbounds {ety}, ptr {val}, i32 0, i32 0"
+                    );
+                    ir!(s, "  %exit_code = load i8, ptr %exit_code_p, align 1");
+                } else {
+                    ir!(s, "  %exit_code = extractvalue {ety} {val}, 0");
+                }
+                self.call_rt(s, None, RtFn::Exit, &[&"%exit_code"]);
+            }
+            MainOut::Array { dims, elem } => {
+                assert!(inline, "an array result is passed in memory");
+                let tag: Box<dyn Display> = match &**elem {
+                    MainOut::Tag(tag) => Box::new(self.intern_str(tag)),
+                    _ => Box::new("null"),
+                };
+                let pairs: Vec<String> = (dims.iter())
+                    .map(|(n, stride)| format!("i64 {n}, i64 {stride}"))
+                    .collect();
+                let ty = format!("[{} x i64]", 2 * dims.len());
+                ir!(s, "  %dims = alloca {ty}, align 8");
+                ir!(s, "  store {ty} [{}], ptr %dims, align 8", pairs.join(", "));
+                let (depth, kind) = (dims.len(), elem_kind(elem));
+                let args: [&dyn Display; 5] = [&val, &"%dims", &depth, &kind, &tag];
+                self.call_rt(s, None, RtFn::OutArray, &args);
+            }
+        }
+    }
+}
+
+/// `weir_rt_comm`'s hit test, inlined at each call: the calling thread's last (frame, comm area)
+/// pair sits in initial-exec thread-locals that `rt.c` defines, so a drive's repeated lookups of
+/// one frame are a load and a compare. The miss path stores the pair here, not in `rt.c`:
+/// `weir_rt_comm` is declared `memory(none)`, so a store inside it would be invisible to LLVM,
+/// which could then forward a stale key across the call.
+const COMM_FAST: &str = "\
+@weir_rt_comm_key = external thread_local(initialexec) global ptr
+@weir_rt_comm_val = external thread_local(initialexec) global ptr
+define internal ptr @weir.comm(ptr %frame, i64 %size, i64 %align) nounwind \"probe-stack\"=\"inline-asm\" alwaysinline {
+  %k = load ptr, ptr @weir_rt_comm_key, align 8
+  %hit = icmp eq ptr %k, %frame
+  br i1 %hit, label %fast, label %slow
+fast:
+  %v = load ptr, ptr @weir_rt_comm_val, align 8
+  ret ptr %v
+slow:
+  %s = call ptr @weir_rt_comm(ptr %frame, i64 %size, i64 %align)
+  store ptr %frame, ptr @weir_rt_comm_key, align 8
+  store ptr %s, ptr @weir_rt_comm_val, align 8
+  ret ptr %s
+}";
+
+/// The thread-locals of `INNER_FRAME`, and the helpers of them `helpers` uses.
+fn inner_note(helpers: &BTreeSet<IrFn>) -> String {
+    let mut ir = format!(
+        "@{INNER_FRAME} = internal thread_local(initialexec) global ptr null, align 8\n\
+         @{INNER_STEP} = internal thread_local(initialexec) global ptr null, align 8\n"
+    );
+    for (h, g) in [(IrFn::Inner, INNER_FRAME), (IrFn::InnerStep, INNER_STEP)] {
+        if helpers.contains(&h) {
+            let _ = write!(
+                ir,
+                "define internal ptr @{}() nounwind \"probe-stack\"=\"inline-asm\" alwaysinline {{\n  \
+                 %p = load ptr, ptr @{g}, align 8\n  ret ptr %p\n}}\n",
+                h.name()
+            );
+        }
+    }
+    if helpers.contains(&IrFn::Direct) {
+        let _ = write!(
+            ir,
+            "define internal i8 @{}(ptr %f, ptr %frame, i8 %cancel) nounwind \"probe-stack\"=\"inline-asm\" alwaysinline {{\n  \
+             %r = call i8 %f(ptr %frame, i8 %cancel)\n  ret i8 %r\n}}\n",
+            IrFn::Direct.name()
+        );
+    }
+    ir
+}
+
+/// Which of `prog`'s functions to leave out of the module: a backing trampoline
+/// (`LowerCtx::backing_trampoline`, made wherever a frame might come from a user `Alloc`) that
+/// no emitted code names, and every function only such left-out code named (its `free` clause).
+/// Each function is `internal`, so one the module's text does not name is dead, as LLVM's
+/// `globaldce` finds at `-O`; leaving these out spares `-O0` compiling them. `fns` holds each
+/// function's text at `spans[i]` and `main`'s from `main_at` on.
+fn dead_backings(
+    prog: &MirProgram,
+    fns: &str,
+    spans: &[std::ops::Range<usize>],
+    main_at: usize,
+) -> Vec<bool> {
+    let mut dead = vec![false; spans.len()];
+    let backing = |i: usize| prog.fns[i].name.starts_with("w.backing.");
+    if !(0..spans.len()).any(backing) {
+        return dead;
+    }
+    let index: HashMap<&str, usize> = (prog.fns.iter().enumerate())
+        .map(|(i, f)| (f.name.as_str(), i))
+        .collect();
+    // The functions `text` names (`@w.…`), each once. A `char` pattern searches by `memchr`.
+    let named = |text: &str| -> BTreeSet<usize> {
+        (text.match_indices('@'))
+            .filter_map(|(at, _)| {
+                let rest = text[at + 1..].strip_prefix("w.")?;
+                let end = (rest
+                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.')))
+                .unwrap_or(rest.len());
+                index.get(&text[at + 1..at + 3 + end]).copied()
+            })
+            .collect()
+    };
+    let mut refs: Vec<BTreeSet<usize>> = Vec::with_capacity(spans.len());
+    // How many functions other than itself, `main` counted, name each function.
+    let mut namers = vec![0usize; spans.len()];
+    for j in named(&fns[main_at..]) {
+        namers[j] += 1;
+    }
+    for (i, span) in spans.iter().enumerate() {
+        let mut r = named(&fns[span.clone()]);
+        r.remove(&i);
+        for &j in &r {
+            namers[j] += 1;
+        }
+        refs.push(r);
+    }
+    let mut work: Vec<usize> = (0..spans.len())
+        .filter(|&i| namers[i] == 0 && backing(i))
+        .collect();
+    while let Some(i) = work.pop() {
+        dead[i] = true;
+        for &j in &refs[i] {
+            namers[j] -= 1;
+            if namers[j] == 0 && !dead[j] {
+                work.push(j);
+            }
+        }
+    }
+    dead
+}
+
+/// The extension C's ABI asks of the caller for a narrow integer or a `_Bool` (W-Link).
+fn c_ext(t: MirTy) -> Option<&'static str> {
+    match t {
+        MirTy::Bool => Some("zeroext"),
+        MirTy::Fixed(it) if it.bits() < 32 => Some(if it.signed() { "signext" } else { "zeroext" }),
+        _ => None,
+    }
+}
+
+/// The form `weir_rt_out_array` (rt.c) prints an element of `main`'s array as.
+fn elem_kind(elem: &MainOut) -> u8 {
+    match elem {
+        MainOut::Unit => 0,
+        MainOut::Int => 1,
+        MainOut::Fixed(it) if it.signed() => 1,
+        MainOut::Fixed(_) => 2,
+        MainOut::Float(_) => 3,
+        MainOut::Bool => 4,
+        MainOut::Char => 7,
+        MainOut::Str => 5,
+        MainOut::Tag(_) => 6,
+        MainOut::Enum(_) | MainOut::Exit | MainOut::Array { .. } => {
+            unreachable!("lowering prints no array of these")
+        }
+    }
+}

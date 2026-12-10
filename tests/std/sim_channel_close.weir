@@ -1,0 +1,77 @@
+// Closing a `std::sync::Channel`, in a simulated world: what was sent before the close is still
+// received, then `recv` answers `None`, every time; a `send` after the close hands its value back
+// in `Err`; and a task parked in `recv` on an empty channel, or in `send` on a full one, is woken
+// by the close and answers so too. Closing twice is closing once.
+use std::task::{Tasks};
+use std::sync::{Channel};
+use std::sim::{world, Draws};
+
+// Receives until `None`: the values, as decimal digits in order.
+fn drain(c: &Channel<Int>) -> Int with Tasks, Lock, Alloc {
+    let got = 0;
+    loop {
+        match c.recv() {
+            Some(v) => got = got *% 10 +% v,
+            None => break,
+        }
+    };
+    got
+}
+
+fn main() -> Int with Alloc, Lock, Panic {
+    // Buffered values outlive the close; a late send is refused.
+    let a: Channel<Int> = Channel::new(3);
+    let r = world(0, Draws::Seed(1), || {
+        let _ = a.send(1);
+        let _ = a.send(2);
+        a.close();
+        a.close();
+        let late = match a.send(3) {
+            Ok(_) => 0,
+            Err(v) => v,
+        };
+        let got = drain(&a);
+        let again = match a.recv() {
+            Some(_) => 1,
+            None => 0,
+        };
+        got *% 100 +% late *% 10 +% again
+    });
+    // Parked on empty: the receivers wait until the close, then end.
+    let b: Channel<Int> = Channel::new(1);
+    let ended = atomic(0);
+    world(0, Draws::Seed(1), || {
+        spawn(|| {
+            let got = drain(&b);
+            event("receiver ended");
+            let _ = ended.fetch_add(got +% 1, SeqCst);
+        });
+        spawn(|| {
+            let got = drain(&b);
+            event("receiver ended");
+            let _ = ended.fetch_add(got +% 1, SeqCst);
+        });
+        yield_now();
+        event("closing");
+        b.close()
+    });
+    // Parked on full: the second send waits until the close, then gets its value back.
+    let c: Channel<Int> = Channel::new(1);
+    let refused = atomic(0);
+    world(0, Draws::Seed(1), || {
+        spawn(|| {
+            let _ = c.send(5);
+            if let Err(v) = c.send(6) {
+                event("send refused");
+                let _ = refused.store(v, SeqCst);
+            }
+        });
+        yield_now();
+        event("closing");
+        c.close()
+    });
+    r *% 100 +% ended.load(SeqCst) *% 10 +% refused.load(SeqCst)
+}
+
+//> outcome: value 123026
+//> trace: closing, receiver ended, receiver ended, closing, send refused

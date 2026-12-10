@@ -1,0 +1,312 @@
+// The HTTP/1.1 server library the mains beside it link, unchanged: they
+// differ only in the `std::net` executor they install. It performs std's
+// `Net` and serves one connection per `serve`; it has no `main`.
+//
+// Limits: a request head must end within HEAD_MAX bytes (a longer one gets
+// 400); GET /len/<n> answers n bytes of `x` for n <= BODY_MAX and 404 above
+// that; any method is routed by path.
+
+use std::net::{Net, Socket, accept, close, recv};
+use std::scan;
+
+pub const HEAD_MAX: usize = 1024;
+pub const BODY_MAX: usize = 4096;
+
+// A reply: its status line and headers, then a body of at most BODY_MAX bytes.
+pub const REPLY_MAX: usize = BODY_MAX + 256;
+
+// The wait after a failed accept the queued connection did not cause, in ns:
+// BACKOFF_MIN, doubled on each failure in a row up to BACKOFF_MAX.
+const BACKOFF_MIN: Int = 5000000;
+const BACKOFF_MAX: Int = 1000000000;
+
+// What a well-formed request asks for.
+enum Route: copy {
+    Hello,
+    Len(usize),
+    NotFound,
+}
+
+// What happens to the connection after the reply: it stays open (HTTP/1.1's
+// default, no header), stays open and says so (HTTP/1.0 that asked), or closes.
+enum Conn: copy {
+    Persist,
+    KeepAlive,
+    Close,
+}
+
+struct Request: copy {
+    route: Route,
+    conn: Conn,
+}
+
+// The byte helpers below need no `Panic`: each index is proved in bounds by a
+// dominating comparison with b.len(), so an argument out of range answers
+// false, hi or nl instead of trapping; each passes its range to std::bytes or
+// std::scan, whose `find` tests 64 bytes a step.
+
+// Whether b[at..end) begins with s.
+fn starts_at(b: &[u8], at: usize, end: usize, s: Str) -> Bool {
+    at <= end && end <= b.len() && b[at..end].starts_with(s.as_bytes())
+}
+
+// Whether b[lo..hi) is the lowercase text s, ignoring ASCII case: header names are
+// case-insensitive (RFC 9110 §5.1).
+fn eq_nocase(b: &[u8], lo: usize, hi: usize, s: Str) -> Bool {
+    lo <= hi && hi <= b.len() && b[lo..hi].eq_ignore_ascii_case(s.as_bytes())
+}
+
+// The end (after CRLF CRLF) of the header block in b[0..n), or 0 while the
+// block is incomplete.
+fn header_end(b: &[u8], n: usize) -> usize {
+    let v = if n <= b.len() { &b[..n] } else { b };
+    match v.find(b"\r\n\r\n") {
+        Some(i) => i +% 4,
+        None => 0,
+    }
+}
+
+// The index of the first byte equal to c in b[lo..hi), or hi.
+fn find(b: &[u8], lo: usize, hi: usize, c: u8) -> usize {
+    let e = if hi > b.len() { b.len() } else { hi };
+    let i = scan::find(&b[..e], lo, c);
+    if i < e { i } else { hi }
+}
+
+// The end of the line b[at..nl) without its trailing '\r'.
+fn line_end(b: &[u8], at: usize, nl: usize) -> usize {
+    if nl > at && nl <= b.len() && b[nl - 1] == b'\r' { nl - 1 } else { nl }
+}
+
+// The first index of b[lo..hi) past spaces and tabs, or hi.
+fn skip_ows(b: &[u8], lo: usize, hi: usize) -> usize {
+    let e = hi;
+    if e > b.len() { e = b.len() };
+    let i = lo;
+    while i < e && (b[i] == b' ' || b[i] == b'\t') { i += 1 };
+    if i < e { i } else { hi }
+}
+
+// The end of b[lo..hi) without its trailing spaces and tabs.
+fn trim_ows(b: &[u8], lo: usize, hi: usize) -> usize {
+    let i = hi;
+    if i > b.len() { i = b.len() };
+    while i > lo && (b[i - 1] == b' ' || b[i - 1] == b'\t') { i -= 1 };
+    i
+}
+
+// The connection's fate from the header lines in b[lo..hi). Each `Connection`
+// field is a comma-separated list of options (RFC 9110 §7.6.1); HTTP/1.0
+// closes unless it lists keep-alive, HTTP/1.1 stays open unless it lists close.
+fn connection(b: &[u8], lo: usize, hi: usize, http10: Bool) -> Conn with Panic {
+    let close = false;
+    let keep_alive = false;
+    let at = lo;
+    while at < hi {
+        let nl = find(b, at, hi, b'\n');
+        let e = line_end(b, at, nl);
+        let colon = find(b, at, e, b':');
+        if colon < e && eq_nocase(b, at, colon, "connection") {
+            let i = colon + 1;
+            while i <= e {
+                let comma = find(b, i, e, b',');
+                let s = skip_ows(b, i, comma);
+                let t = trim_ows(b, s, comma);
+                if eq_nocase(b, s, t, "close") { close = true };
+                if eq_nocase(b, s, t, "keep-alive") { keep_alive = true };
+                i = comma + 1
+            }
+        };
+        at = nl + 1
+    };
+    if close || (http10 && !keep_alive) { Close } else if http10 { KeepAlive } else { Persist }
+}
+
+// The value of the decimal text b[lo..hi): one to five digits, at most BODY_MAX.
+fn decimal(b: &[u8], lo: usize, hi: usize) -> Option<usize> with Panic {
+    if lo >= hi || hi - lo > 5 {
+        None
+    } else {
+        let v = 0;
+        let i = lo;
+        let ok = true;
+        while ok && i < hi {
+            let c = b[i];
+            if c >= b'0' && c <= b'9' {
+                v = v * 10 + (c - b'0').wrap::<usize>()
+            } else {
+                ok = false
+            };
+            i += 1
+        };
+        if ok && v <= BODY_MAX { Some(v) } else { None }
+    }
+}
+
+// The route for the target b[lo..hi), which starts with '/'.
+fn route(b: &[u8], lo: usize, hi: usize) -> Route with Panic {
+    if hi - lo == 1 {
+        Hello
+    } else if starts_at(b, lo, hi, "/len/") {
+        decimal(b, lo + 5, hi).map(|n| Len(n)).unwrap_or(NotFound)
+    } else {
+        NotFound
+    }
+}
+
+// The request whose head is b[0..end) (through its blank line), or None when
+// its request line is not `METHOD SP TARGET SP VERSION` with TARGET starting
+// with '/'.
+fn parse(b: &[u8], end: usize) -> Option<Request> with Panic {
+    let nl = find(b, 0, end, b'\n');
+    let e = line_end(b, 0, nl);
+    let s1 = find(b, 0, e, b' ');
+    let s2 = if s1 < e { find(b, s1 + 1, e, b' ') } else { e };
+    if s1 == 0 || s2 + 1 >= e || s2 == s1 + 1 || b[s1 + 1] != b'/' {
+        None
+    } else {
+        let http10 = e - (s2 + 1) == 8 && starts_at(b, s2 + 1, e, "HTTP/1.0");
+        Some(Request { route: route(b, s1 + 1, s2), conn: connection(b, nl + 1, end, http10) })
+    }
+}
+
+// Whether the connection ends after the reply to req.
+fn closes(req: Option<Request>) -> Bool {
+    let Some(q) = req else { return true };
+    match q.conn {
+        Close => true,
+        _ => false,
+    }
+}
+
+// Writes the status line and headers for a reply with a body of len bytes;
+// returns the index after the blank line.
+fn put_head(out: &mut [u8], status: Str, len: usize, conn: Conn) -> usize with Panic {
+    let at = out.put_str(0, "HTTP/1.1 ");
+    at = out.put_str(at, status);
+    at = out.put_str(at, "\r\nContent-Length: ");
+    at += out[at..].fmt_uint(len.wrap::<u64>()).unwrap();
+    at = out.put_str(at, "\r\n");
+    at = match conn {
+        Persist => at,
+        KeepAlive => out.put_str(at, "Connection: keep-alive\r\n"),
+        Close => out.put_str(at, "Connection: close\r\n"),
+    };
+    out.put_str(at, "\r\n")
+}
+
+// Writes the reply to req (None: a malformed or over-long request) into out;
+// returns its length.
+fn respond(req: Option<Request>, out: &mut [u8]) -> usize with Panic {
+    match req {
+        None => {
+            let at = put_head(out, "400 Bad Request", 12, Close);
+            out.put_str(at, "bad request\n")
+        },
+        Some(q) => match q.route {
+            Hello => {
+                let at = put_head(out, "200 OK", 12, q.conn);
+                out.put_str(at, "hello, weir\n")
+            },
+            Len(n) => {
+                let at = put_head(out, "200 OK", n, q.conn);
+                let i = 0;
+                while i < n {
+                    out.set(at + i, b'x');
+                    i += 1
+                };
+                at + n
+            },
+            NotFound => {
+                let at = put_head(out, "404 Not Found", 10, q.conn);
+                out.put_str(at, "not found\n")
+            },
+        },
+    }
+}
+
+// Serves requests on s until the client closes, a read or write fails, or a
+// reply closes the connection. Bytes after a request's header block are kept
+// for the next request. `Socket` is std's: its drop glue closes the fd through
+// the executor's own Net, so a connection that ends, panics or is cancelled in
+// recv or send closes it as it unwinds.
+pub fn serve(s: Socket) with Net, Panic {panic: raise} portable {
+    let buf = [0u8; HEAD_MAX];
+    let out = [0u8; REPLY_MAX];
+    let have = 0;
+    let open = true;
+    while open {
+        let end = header_end(&buf, have);
+        let eof = false;
+        while end == 0 && have < HEAD_MAX && !eof {
+            match recv(&s.fd, &mut buf[have..]) {
+                Ok(n) => if n == 0 { eof = true } else { have += n },
+                Err(_) => eof = true,
+            };
+            end = header_end(&buf, have)
+        };
+        if eof {
+            open = false
+        } else {
+            let req = if end == 0 { None } else { parse(&buf, end) };
+            let total = respond(req, &mut out);
+            let ok = s.send_all(&out[..total]).is_ok();
+            let j = 0;
+            while end + j < have {
+                buf.set(j, buf[end + j]);
+                j += 1
+            };
+            have -= end;
+            if !ok || closes(req) { open = false }
+        }
+    }
+}
+
+// One connection's fault isolation: a panic performed while serving it (an
+// index out of bounds) unwinds that connection only, and its Socket's drop glue closes the fd.
+handler ConnPanic: shared for Panic {
+    raise fn panic(m) {
+        event(m)
+    }
+}
+
+// The next connection on l. A failed accept is retried, so the server outlives
+// any number of them: at once when the queued connection failed, and otherwise
+// (out of descriptors, `TooManyOpenFiles` or `ENFILE`, or `OutOfMemory`) after
+// a back-off, so the acceptor neither spins nor stops while connections close.
+fn accept_retrying(l: &Fd) -> Fd with Net {
+    let wait = 0;
+    loop {
+        match accept(l) {
+            Ok(c) => break c,
+            // The queued connection's own failure: it was aborted or reset before
+            // it was taken (or `EPROTO`, 71, which has no kind of its own), so the
+            // next one may already wait.
+            Err(ConnectionAborted | ConnectionReset | Uncategorized(71)) => (),
+            Err(_) => {
+                wait = if wait == 0 {
+                    BACKOFF_MIN
+                } else if wait *% 2 > BACKOFF_MAX {
+                    BACKOFF_MAX
+                } else {
+                    wait *% 2
+                };
+                sleep(wait)
+            },
+        }
+    }
+}
+
+// The acceptor: while an admission is left in `left`, accepts a connection on
+// l and moves it into a task of its own, which serves it under ConnPanic (if
+// that task is cancelled before it starts, it closes the connection). The
+// caller spawns the acceptor where the listener is a local: a task the
+// acceptor spawned could not borrow `l` itself.
+pub fn acceptor(l: &Fd, left: &Atomic<Int>) with Net {
+    while left.fetch_sub(1, AcqRel) > 0 {
+        let c = accept_retrying(l);
+        spawn(move(c on_abort {
+            close(c);
+        }) || { with ConnPanic { serve(Socket { fd: c }) } })
+    }
+}

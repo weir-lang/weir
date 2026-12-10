@@ -1,0 +1,152 @@
+// surface-only A-match-rebuild-under-struct ✅ by value, a struct or tuple an arm moves a field out of is taken apart, so a later binder of a field an earlier arm tested, or of the struct holding it, rebuilds the tested variant from its fields: each variant's payload is held in a local (an internal error before decision 5411), a payload with drop glue drops once, also one level deeper, behind a guard on the first arm and under `x @ p` on the second; a struct no arm moves a field out of, or one with drop glue, is still read in place, its field tested through a borrow and a binder of the whole taking it unmoved
+//~ OUTCOME value 1483
+//~ TRACE h, h, h, h, h, g, g
+struct D {
+    v: Int,
+} drop {
+    event("h");
+}
+
+enum T {
+    A(Int),
+    B,
+}
+
+enum U {
+    H(D, Int),
+    N,
+}
+
+struct P {
+    t: T,
+    u: T,
+}
+
+struct Q {
+    h: U,
+    n: Int,
+}
+
+struct R {
+    p: P,
+    k: Int,
+}
+
+fn val(t: T) -> Int {
+    match t {
+        A(n) => n,
+        B => 9,
+    }
+}
+
+fn hv(u: U) -> Int {
+    match u {
+        H(d, k) => d.v +% k,
+        N => 0,
+    }
+}
+
+fn field(p: P) -> Int {
+    match p {
+        P { t: B, .. } => 0,
+        P { t, .. } => val(t),
+    }
+}
+
+fn tuple(a: T, b: T) -> Int {
+    match (a, b) {
+        (B, B) => 0,
+        (x, y) => val(x) +% val(y) *% 10,
+    }
+}
+
+fn glue(q: Q) -> Int {
+    match q {
+        Q { h: N, .. } => 0,
+        Q { h, n } => n +% hv(h),
+    }
+}
+
+fn glue_tuple(a: U, b: U) -> Int {
+    match (a, b) {
+        (N, N) => 0,
+        (x, y) => hv(x) +% hv(y),
+    }
+}
+
+fn deeper(o: Option<P>) -> Int {
+    match o {
+        Some(P { t: B, .. }) => 0,
+        Some(P { t, .. }) => val(t),
+        None => 7,
+    }
+}
+
+fn nested(r: R) -> Int {
+    match r {
+        R { p: P { u: B, .. }, .. } => 0,
+        R { p: P { u, .. }, k } => val(u) +% k,
+    }
+}
+
+fn guarded(a: T, b: T, go: Bool) -> Int {
+    match (a, b) {
+        (A(_), B) if go => 1000,
+        (x, y) => val(x) +% val(y),
+    }
+}
+
+fn at(p: P) -> Int {
+    match p {
+        P { t: B, .. } => 0,
+        whole @ P { t: A(n), .. } => n +% field(whole),
+    }
+}
+
+fn at_glue(a: U, b: U) -> Int {
+    match (a, b) {
+        (N, _) => 0,
+        (x @ H(_, _), y) => hv(x) +% hv(y),
+    }
+}
+
+struct G {
+    t: T,
+    n: Int,
+} drop {
+    event("g");
+}
+
+fn kept(p: P) -> Int {
+    match p {
+        P { t: B, .. } => 0,
+        whole => field(whole) +% 1,
+    }
+}
+
+fn glued(g: G) -> Int {
+    match g {
+        G { t: B, .. } => 0,
+        whole => whole.n,
+    }
+}
+
+fn main() -> Int {
+    let a = field(P { t: A(5), u: B }) +% field(P { t: B, u: A(1) });
+    let b = tuple(B, A(1)) +% tuple(A(3), B) +% tuple(B, B);
+    let c = glue(Q { h: H(D { v: 20 }, 1), n: 1 }) +% glue(Q { h: N, n: 2 });
+    let d = glue_tuple(H(D { v: 30 }, 1), N) +% glue_tuple(N, H(D { v: 40 }, 1)) +% glue_tuple(
+        N,
+        N,
+    );
+    let e = deeper(Some(P { t: A(6), u: B })) +% deeper(Some(P { t: B, u: B })) +% deeper(None);
+    let f = nested(R { p: P { t: B, u: A(8) }, k: 100 }) +% nested(R { p: P { t: B, u: B }, k: 1 });
+    let g = guarded(A(9), B, true) +% guarded(A(9), B, false) +% guarded(A(2), A(3), true);
+    let h = at(P { t: A(4), u: B }) +% at(P { t: B, u: B });
+    let i = at_glue(H(D { v: 50 }, 1), H(D { v: 60 }, 1)) +% at_glue(N, N);
+    let j = kept(P { t: A(2), u: B }) +% kept(P { t: B, u: B }) +% glued(G {
+        t: A(1),
+        n: 5,
+    }) +% glued(G { t: B, n: 6 });
+    a +% b +% c +% d +% e +% f +% g +% h +% i +% j
+}

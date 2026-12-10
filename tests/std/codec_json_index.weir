@@ -1,0 +1,133 @@
+// `std::codec`'s `JsonIndex` (the JSON reader's first stage, systems.md §18.8) against a byte-at-a-time
+// indexer written here: for each document the same token offsets, the same first control
+// character inside a string, the same UTF-8 prefix and, as the view `build` answers, the text
+// from its first byte past ASCII to that prefix's end. The documents are the JSON texts of
+// `tests/std`'s codec programs and, at every shift across a block boundary, texts whose escapes,
+// quotes, scalars and control bytes straddle it, and texts holding a block of whitespace only and
+// blocks wholly inside one string (opened on a block's first byte, holding backslashes, an
+// escaped quote, a control byte and non-ASCII bytes). One index is reused for every document.
+use std::buf::{Buf};
+use std::codec::{JsonIndex};
+use std::string::{utf8_prefix};
+use std::test::{assert_eq};
+
+// The reference: the tokens of `b`, a byte at a time, then the first control byte inside a string
+// (or `b.len()`).
+fn reference(b: &[u8], out: &mut Buf<u32>) -> usize with Alloc {
+    let ins = false;
+    let esc = false;
+    let prev = false;
+    let ctl = b.len();
+    for i in 0..b.len() {
+        let c = b[i];
+        let escaped = esc;
+        esc = false;
+        if ins {
+            if c < 32 && ctl == b.len() { ctl = i };
+            if escaped {} else if c == b'\\' { esc = true } else if c == b'"' { ins = false };
+            prev = false;
+        } else if c == b'{' || c == b'}' || c == b'[' || c == b']' || c == b':' || c == b',' {
+            out.push(i.wrap::<u32>());
+            prev = false;
+        } else if c == b' ' || c == b'\t' || c == b'\n' || c == b'\r' {
+            prev = false
+        } else if c == b'"' && !escaped {
+            if !prev { out.push(i.wrap::<u32>()) };
+            ins = true;
+            prev = false;
+        } else {
+            if !prev { out.push(i.wrap::<u32>()) };
+            prev = true;
+            if c == b'\\' && !escaped { esc = true };
+        }
+    }
+    ctl
+}
+
+// 1 when the index of `b` differs from the reference's, after asserting where.
+fn check(ix: &mut JsonIndex, b: &[u8]) -> Int with Alloc, Panic {
+    let up = utf8_prefix(b);
+    let wide = 0usize;
+    while wide < b.len() && b[wide] < 128 { wide = wide + 1 };
+    // The view `build` answers borrows `ix` as the `&mut self` call did: read it before `ix`
+    // is read again.
+    let text = ix.build(b);
+    assert_eq(text.bytes(), &b[wide..up]);
+    let want: Buf<u32> = Buf::new();
+    let ctl = reference(b, &mut want);
+    assert_eq(ix.len(), want.len());
+    for k in 0..want.len() {
+        assert_eq(ix.offset(k), want.get(k).wrap::<usize>());
+    }
+    assert_eq(ix.offset(want.len()), b.len());
+    assert_eq(ix.first_control(), ctl);
+    assert_eq(ix.utf8_up_to(), up);
+    1
+}
+
+// The codec programs' documents.
+fn documents(ix: &mut JsonIndex) -> Int with Alloc, Panic {
+    check(ix, b"") +% check(ix, b"  ") +% check(ix, b"[[]   ]") +% check(
+        ix,
+        b"[null, 1, \"1\", {}]",
+    ) +% check(
+        ix,
+        b"{\"id\": 7, \"name\": \"ann\", \"tags\": [\"a\", \"b\"], \"ok\": true}",
+    ) +% check(ix, b"{\"x\": 1,\n \"y\": true}") +% check(ix, b"\"h\\u00e9l\\nlo\"") +% check(
+        ix,
+        b"\"tab\\there \\ud83d\\ude00\"",
+    ) +% check(ix, b"\"a\xffb\"") +% check(ix, b"\"a\\n\xff\"") +% check(
+        ix,
+        b" \"h\xc3\xa9llo\" ",
+    ) +% check(ix, b"[1.5,-2e3,0,-0.0e+1,true,false,null]") +% check(
+        ix,
+        b"[1x,tru,\"a\"b,01,\\\"q\",\"\x01\"]",
+    ) +% check(ix, b"{\"a\":\"unterminated}") +% check(ix, b"[\"\\\\\",\"\\\\\\\\\\\"\"]") +% check(
+        ix,
+        b"\t\r\n{\"k\" :\t[ ]\n}\r\n",
+    )
+}
+
+// Texts whose 64-byte boundary falls at every place in a run of escapes, quotes, scalars and a
+// control byte: `pad` spaces, then the run.
+fn shifted(ix: &mut JsonIndex) -> Int with Alloc, Panic {
+    let run = b"[\"a\\\\\\\"b\\\\\",12,true,{\"k\":\"\x01\xc3\xa9\"},x\"y\"]";
+    let k: Int = 0;
+    for pad in 40..72 {
+        let t: Buf<u8> = Buf::new();
+        for _i in 0..pad { t.push(b' ') }
+        t.extend_from_bytes(run);
+        k +%= check(ix, t.as_bytes());
+    }
+    k
+}
+
+// `pad` spaces, then an array holding a run of spaces and a long string, whose blocks are
+// whitespace only and wholly inside the string, at ten shifts two bytes apart (each text costs
+// the interpreter about 30,000 steps); with `pad` 60 the string opens on a block's first byte,
+// the rest of that block inside it.
+fn spans(ix: &mut JsonIndex) -> Int with Alloc, Panic {
+    let k: Int = 0;
+    for s in 0..10 {
+        let pad = 52 + s * 2;
+        let t: Buf<u8> = Buf::new();
+        for _i in 0..pad { t.push(b' ') }
+        t.extend_from_bytes(b"[1,");
+        for i in 0..129 { t.push(if i % 50 == 7 { b'\n' } else { b' ' }) }
+        t.push(b'"');
+        for i in 0..140 { t.push(if i % 90 == 9 { b'\\' } else { b'a' }) }
+        t.extend_from_bytes(b"\\\"\x01\xc3\xa9");
+        for _i in 0..70 { t.push(b'b') }
+        t.extend_from_bytes(b"\",x]");
+        k +%= check(ix, t.as_bytes());
+    }
+    k
+}
+
+fn main() -> Int with Alloc, Panic {
+    let ix = JsonIndex::new();
+    documents(&mut ix) +% shifted(&mut ix) +% spans(&mut ix)
+}
+
+//> outcome: value 58
+//> trace:

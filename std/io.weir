@@ -1,0 +1,410 @@
+//! Bytes in and out. Standard input is read through the root's `Stdin` (a prelude effect, beside
+//! `Stdout` and `Stderr`): `Stdin.read(&mut b)` copies the next bytes there are into `b`, and
+//! `Stdin.read_line(&mut b)` those up to and including the next `\n`, each answering the count, 0
+//! at the end of the input, or the kernel's errno. [`read_line`] and [`read_to_end`] append to a
+//! `Buf<u8>` instead (hence `with Stdin, Alloc`) and answer a [`std::error::ErrorKind`]; the root
+//! buffers standard input, so a line is no system call. A socket or a file has no such buffer: a
+//! [`LineReader`] is one, for any source of bytes. The input is bytes, as given: a line need not
+//! be UTF-8, and `String::from_utf8` validates one. In the simulated
+//! world (the library default, the playground, `weir explore` and `weir test`) standard input is
+//! empty; a test scripts it with [`std::sim::SimStdin`].
+//!
+//! Output that can fail goes through the effect [`Write`], Rust's `io::Write`: code that writes
+//! bytes has `Write` in its row and calls [`write_all`] or [`write_fmt`], and the caller chooses
+//! where they go: [`StdoutWrite`] and [`StderrWrite`] to the process's standard streams,
+//! [`BufWrite`] into a `Buf<u8>` in any region, [`FailingWrite`] nowhere, failing as a closed
+//! pipe or a full disk would, and a handler of your own (a layer that counts or transforms the
+//! bytes and passes them on to the `Write` around it, a sink over your own system calls). It is
+//! the byte sibling of `std::string`'s `Fmt`, the sink of text: a `Display` value writes text
+//! through `Fmt`, which can neither fail nor wait, and [`write_fmt`] hands that text to a
+//! `Write`, which can fail. `std::log`'s `Log` is the same shape for records, whose handler
+//! decides what is kept.
+//!
+//! One function that writes, its bytes sent to standard output by one handler and kept in a
+//! `Buf<u8>` by another; the body answers how many bytes were kept:
+//!
+//! ```weir
+//! use std::buf::{Buf};
+//! use std::error::{ErrorKind};
+//! use std::io::{BufWrite, StdoutWrite, Write, write_all, write_fmt};
+//!
+//! fn report(n: usize) -> Result<Unit, ErrorKind> with Write {
+//!     write_all(b"items: ")?;
+//!     write_fmt(&f"{n}\n")
+//! }
+//!
+//! fn main() -> usize with Alloc, Stdout {
+//!     let _ = with StdoutWrite { report(3) };
+//!     let kept: Buf<u8> = Buf::new();
+//!     let _ = with BufWrite(&mut kept) { report(40) };
+//!     kept.len()
+//! }
+//!
+//! //> items: 3
+//! //> outcome: value 10
+//! //> trace:
+//! ```
+//!
+//! Every function of std that touches a device answers a [`std::error::ErrorKind`], and a
+//! program's own errors are a [`std::error::Error`]: both are in a module of their own, which a
+//! program can answer and match without loading these readers and writers.
+use buf::{Buf};
+use error::{ErrorKind, InputOutputError, Interrupted, WriteZero, kinded};
+use string::{Display, Fmt, fit};
+
+// Decisions 10745-10749. The operations are `tail`, as `Fmt::put` and `Log`'s are: with `once`
+// operations a file's or a socket's write could suspend the task, but `write_fmt` could not
+// hand `Fmt`'s runs on as they come (a `tail` clause cannot suspend), so it would allocate or
+// format once per window, and every layer would need a `shared` handler and a continuation
+// (spikes/r10620-io/once_write.weir). A file is written through `std::fs::BufferedWriter`.
+/// A sink of bytes whose writes can fail and may take part of what they are given, Rust's
+/// `io::Write`. Code that writes has `Write` in its row and calls [`write_all`] or
+/// [`write_fmt`]; the handler around it decides where the bytes go. The operations are `tail`:
+/// a handler answers each at once, so a write neither waits for a device nor is cancelled (a
+/// handler over the prelude's `Stdout` blocks as `print` does). Neither keeps `b` past its
+/// answer.
+///
+/// A handler of your own may be a layer: `Count` counts the bytes and passes them on to the
+/// `Write` around it, here a [`BufWrite`]; the body answers the count:
+///
+/// ```weir
+/// use std::buf::{Buf};
+/// use std::io::{BufWrite, Write, write_all};
+///
+/// handler Count(mut n: &mut usize) for Write with Write {
+///     fn write(b) {
+///         let r = Write.write(b);
+///         if let Ok(k) = r { *self.n +%= k };
+///         r
+///     }
+///     fn flush() {
+///         Write.flush()
+///     }
+/// }
+///
+/// fn main() -> usize with Alloc {
+///     let out: Buf<u8> = Buf::new();
+///     let n = 0usize;
+///     let r = with BufWrite(&mut out) { with Count(&mut n) { write_all(b"twelve bytes") } };
+///     if r.is_ok() && out.len() == n { event("all passed on") };
+///     n
+/// }
+///
+/// //> outcome: value 12
+/// //> trace: all passed on
+/// ```
+///
+/// Writing needs a handler: the root gives `main` none, so a `main` that calls a function
+/// `with Write` without installing one is refused (`S-Cap`):
+///
+/// ```weir error S-Cap
+/// use std::error::{ErrorKind};
+/// use std::io::{Write, write_all};
+///
+/// fn greet() -> Result<Unit, ErrorKind> with Write {
+///     write_all(b"hello\n")
+/// }
+///
+/// fn main() -> Bool {
+///     greet().is_ok()
+/// }
+/// ```
+pub effect Write {
+    /// Writes a prefix of `b` and answers its length: all of `b`, or as much as the sink took,
+    /// at least one byte when `b` is not empty unless it fails; 0 means the sink takes no more.
+    /// A handler answering more than `b` holds is refused. Rust's `Write::write`.
+    fn write(b: &[u8]) -> Result<usize, ErrorKind> ensures Ok(n) => n <= b.len;
+    /// Pushes what the sink holds on to its device, Rust's `Write::flush`.
+    fn flush() -> Result<Unit, ErrorKind>;
+}
+
+/// Writes all of `b` through [`Write::write`], however short each write comes, Rust's
+/// `write_all`: a write that answers `Interrupted` is made again, and one that takes nothing of
+/// a non-empty rest is `WriteZero`. On an error, what came before it was written.
+pub fn write_all(b: &[u8]) -> Result<Unit, ErrorKind> with Write {
+    let rest = b;
+    while rest.len() > 0 {
+        match Write.write(rest) {
+            Ok(0) => return Err(WriteZero),
+            Ok(n) => rest = &rest[n..],
+            Err(Interrupted) => {},
+            Err(e) => return Err(e),
+        }
+    };
+    Ok(())
+}
+
+/// The bytes [`write_fmt`] formats into on the stack: a text that fits is one [`write_all`].
+pub const WRITE_WINDOW: usize = 1024;
+
+/// Writes `x`'s text ([`Display`]), Rust's `write!`: as `write_fmt(&f"{n} items\n")?` does, with
+/// no allocation. A text of at most [`WRITE_WINDOW`] bytes is formatted on the stack and
+/// written by one [`write_all`]; a longer one is formatted again and each of its runs written as
+/// it comes, as Rust's `write_fmt` writes each piece. `Fmt` cannot stop partway, so after the
+/// first failed write the rest of the text is formatted and dropped, and the error answered.
+pub fn write_fmt<T: Display>(x: &T) -> Result<Unit, ErrorKind> with Write {
+    let w = [0u8; WRITE_WINDOW];
+    let n = fit(x, &mut w);
+    if n <= w.len() { return write_all(&w[..n]) };
+    let failed = None;
+    with Pieces(&mut failed) { x.fmt() };
+    match failed {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+// `write_fmt`'s sink for a text past its window: each run goes to `write_all` until one fails,
+// whose error it keeps.
+handler Pieces(mut failed: &mut Option<ErrorKind>) for Fmt with Write {
+    tail fn put(s) {
+        if self.failed.is_none() { if let Err(e) = write_all(s.bytes()) { *self.failed = Some(e) } }
+    }
+}
+
+/// Appends each write to `out`, whole, in `out`'s region, Rust's `Vec<u8>` as an `io::Write`:
+/// a test's capture, or bytes kept for one later write. `flush` does nothing.
+pub handler BufWrite<r>(out: &mut Buf<u8> in r) for Write with Alloc in r {
+    fn write(b) {
+        self.out.extend_from_bytes(b);
+        Ok(b.len())
+    }
+    fn flush() {
+        Ok(())
+    }
+}
+
+/// Writes each write whole to standard output through the prelude's `Stdout`, which answers no
+/// error (a native binary's root drops a failed write's), Rust's `io::stdout()` without its
+/// buffer. `flush` does nothing.
+pub handler StdoutWrite for Write with Stdout {
+    fn write(b) {
+        Stdout.write_bytes(b);
+        Ok(b.len())
+    }
+    fn flush() {
+        Ok(())
+    }
+}
+
+/// Writes each write whole to standard error through the prelude's `Stderr`, as
+/// [`StdoutWrite`] does to standard output: Rust's `io::stderr()`.
+pub handler StderrWrite for Write with Stderr {
+    fn write(b) {
+        Stderr.write_bytes(b);
+        Ok(b.len())
+    }
+    fn flush() {
+        Ok(())
+    }
+}
+
+/// Fails every write and every flush with `kind`, writing nothing: a closed pipe
+/// (`BrokenPipe`) or a full disk (`StorageFull`) for a test of the code that writes. The code
+/// under test answers the error, and the body whether it was `BrokenPipe`:
+///
+/// ```weir
+/// use std::error::{ErrorKind};
+/// use std::io::{FailingWrite, Write, write_all};
+///
+/// fn greet() -> Result<Unit, ErrorKind> with Write {
+///     write_all(b"hello\n")
+/// }
+///
+/// fn main() -> Bool {
+///     let r = with FailingWrite(BrokenPipe) { greet() };
+///     r == Err(BrokenPipe)
+/// }
+///
+/// //> outcome: value true
+/// //> trace:
+/// ```
+pub handler FailingWrite(kind: ErrorKind) for Write {
+    fn write(_b) {
+        Err(self.kind)
+    }
+    fn flush() {
+        Err(self.kind)
+    }
+}
+
+/// Appends the next line of standard input to `out`, its `\n` included (the last line of an
+/// input that does not end in one has none): `Ok(true)` when there was a line, `Ok(false)` at
+/// the end of the input, `Err(kind)` when a read failed.
+///
+/// A test scripts standard input with `std::sim::SimStdin`; the last of the three lines the body
+/// counts has no `\n`:
+///
+/// ```weir
+/// use std::buf::{Buf};
+/// use std::io::{read_line};
+/// use std::sim::{SimStdin};
+///
+/// fn count_lines() -> Int with Stdin, Alloc {
+///     let n = 0;
+///     let line: Buf<u8> = Buf::new();
+///     while let Ok(true) = read_line(&mut line) {
+///         n +%= 1;
+///         line.clear()
+///     };
+///     n
+/// }
+///
+/// fn main() -> Int with Alloc {
+///     with SimStdin(b"one\ntwo\nthree", 0) { count_lines() }
+/// }
+///
+/// //> outcome: value 3
+/// //> trace:
+/// ```
+pub fn read_line(out: &mut Buf<u8>) -> Result<Bool, ErrorKind> with Stdin, Alloc {
+    let chunk = [0u8; 4096];
+    let r = Ok(false);
+    let more = true;
+    while more {
+        match kinded(Stdin.read_line(&mut chunk)) {
+            Ok(n) => {
+                if n == 0 {
+                    more = false
+                } else if n <= chunk.len() {
+                    out.extend_from_bytes(&chunk[..n]);
+                    r = Ok(true);
+                    // A line longer than the chunk goes on in the next read.
+                    if let Some(b'\n') = chunk.get(n -% 1) { more = false }
+                } else {
+                    r = Err(InputOutputError);
+                    more = false
+                }
+            },
+            Err(e) => {
+                r = Err(e);
+                more = false
+            },
+        }
+    };
+    r
+}
+
+/// Appends the rest of standard input to `out`: the count appended, or `Err(kind)` when a read
+/// failed (what came before it stays appended).
+pub fn read_to_end(out: &mut Buf<u8>) -> Result<usize, ErrorKind> with Stdin, Alloc {
+    let chunk = [0u8; 65536];
+    let total = 0usize;
+    let r = Ok(());
+    let more = true;
+    while more {
+        match kinded(Stdin.read(&mut chunk)) {
+            Ok(n) => {
+                if n == 0 {
+                    more = false
+                } else if n <= chunk.len() {
+                    out.extend_from_bytes(&chunk[..n]);
+                    total +%= n
+                } else {
+                    r = Err(InputOutputError);
+                    more = false
+                }
+            },
+            Err(e) => {
+                r = Err(e);
+                more = false
+            },
+        }
+    };
+    r?;
+    Ok(total)
+}
+
+/// The bytes a [`LineReader`] holds.
+pub const LINE_BUFFER: usize = 4096;
+
+// Decision 4847. The source is a callback of each call and not a field or a type parameter: a
+// `fn` value lives for the call it is passed to and may use the capabilities around it, so one
+// reader serves `Stdin.read`, `recv` and `read_at` under any executor.
+/// A buffer between a source of bytes and its reader, so that reading by the line costs one
+/// read of the source per [`LINE_BUFFER`] bytes and not one per line or per byte. One reader
+/// serves one source: the bytes it holds are that source's next ones.
+pub struct LineReader {
+    buf: [u8; LINE_BUFFER],
+    // The bytes read and not yet handed out are `buf[at..end]`.
+    at: usize,
+    end: usize,
+}
+
+impl LineReader {
+    /// A reader holding no bytes.
+    pub fn new() -> LineReader {
+        LineReader { buf: [0u8; LINE_BUFFER], at: 0usize, end: 0usize }
+    }
+
+    /// Appends the source's next line to `out`, its `\n` included (the last line of an input
+    /// that does not end in one has none), as [`read_line`] does for standard input: `Ok(true)`
+    /// when there was a line, `Ok(false)` at the end of the input, `Err(kind)` when a read
+    /// failed (what came before it stays appended). `fill` reads the source: it copies the next
+    /// bytes there are into the view it is given and answers their count, 0 at the end, as
+    /// `|b| recv(&conn, b)` and `|b| kinded(Stdin.read(b))` do. A line may be longer than the buffer,
+    /// and `out` grows by all of it: a `fill` that answers an error once it has brought more
+    /// than a peer may send is the bound.
+    ///
+    /// Each line printed with a `|` after it: the `\n` is the line's, and the last has none:
+    ///
+    /// ```weir
+    /// use std::buf::{Buf};
+    /// use std::error::{kinded};
+    /// use std::io::{LineReader};
+    /// use std::sim::{SimStdin};
+    /// use std::string::{print, println};
+    ///
+    /// fn main() -> Int with Alloc, Stdout {
+    ///     let n = 0;
+    ///     with SimStdin(b"ab\ncd\nlast", 0) {
+    ///         let r = LineReader::new();
+    ///         let line: Buf<u8> = Buf::new();
+    ///         while let Ok(true) = r.read_line(&mut line, |b| kinded(Stdin.read(b))) {
+    ///             print(&line);
+    ///             println(&"|");
+    ///             n +%= 1;
+    ///             line.clear()
+    ///         }
+    ///     };
+    ///     n
+    /// }
+    ///
+    /// //> ab
+    /// //> |
+    /// //> cd
+    /// //> |
+    /// //> last|
+    /// //> outcome: value 3
+    /// //> trace:
+    /// ```
+    pub fn read_line(
+        &mut self,
+        out: &mut Buf<u8>,
+        fill: fn(&mut [u8]) -> Result<usize, ErrorKind>,
+    ) -> Result<Bool, ErrorKind> with Alloc {
+        let some = false;
+        loop {
+            let at = self.at;
+            let end = self.end;
+            if at < end && end <= LINE_BUFFER {
+                let i = at;
+                while i < end && self.buf[i] != b'\n' { i = i + 1usize };
+                if i < end {
+                    out.extend_from_bytes(&self.buf[at..i + 1usize]);
+                    self.at = i + 1usize;
+                    return Ok(true)
+                };
+                // A line longer than what is held goes on in the next read.
+                out.extend_from_bytes(&self.buf[at..end]);
+                self.at = end;
+                some = true
+            };
+            let n = fill(&mut self.buf[..])?;
+            if n == 0 { return Ok(some) };
+            if n > LINE_BUFFER { return Err(InputOutputError) };
+            self.at = 0usize;
+            self.end = n
+        }
+    }
+}

@@ -1,0 +1,129 @@
+// `Buf::sort` and `Buf::sort_by`, a stable merge sort in place (decision 4260): reversed,
+// sorted, random (a fixed LCG) and duplicate-heavy inputs of 0, 1, 2, 3 and 17 records in
+// `main` and of 1000 in the tests, each checked sorted by key, stable (records with equal keys
+// keep their input order) and keeping its records (their count and a checksum of them).
+use std::cmp::{Eq, Ord, Less, Equal, Greater};
+use std::buf::{Buf};
+use std::test::{assert};
+
+// A key and the record's input position; `Eq` and `Ord` see the key alone.
+struct Rec: copy {
+    key: Int,
+    at: Int,
+}
+
+impl Eq for Rec {
+    fn eq(&self, o: &Rec) -> Bool {
+        self.key == o.key
+    }
+}
+
+impl Ord for Rec {
+    fn cmp(&self, o: &Rec) -> Order {
+        if self.key < o.key { Less } else if self.key == o.key { Equal } else { Greater }
+    }
+}
+
+// A record's share of a checksum that tells records apart: its position and its key.
+fn print(r: Rec) -> Int with Panic {
+    r.at * r.at * 1000003 + r.key * (r.at + 1)
+}
+
+// `n` records, keys by `kind`: 0 descending, 1 ascending, 2 random, 3 random among four; adds
+// each record's `print` to `sum`.
+fn input(kind: Int, n: Int, sum: &mut Int) -> Buf<Rec> with Alloc, Panic {
+    let v: Buf<Rec> = Buf::new();
+    let x = 12345;
+    for i in 0..n {
+        x = (x * 1103515245 + 12345) % 2147483648;
+        let key = if kind == 0 {
+            n - i
+        } else if kind == 1 {
+            i
+        } else if kind == 2 {
+            x / 16 % 1000000
+        } else {
+            x / 65536 % 4
+        };
+        let r = Rec { key: key, at: i };
+        *sum += print(r);
+        v.push(r);
+    };
+    v
+}
+
+// Sorts `kind`'s `n` records with `sort` or, when `by`, `sort_by`, and panics unless the
+// result is sorted by key, stable, and holds the input's records (the same count and sum of
+// `print`).
+fn run(kind: Int, n: Int, by: Bool) with Alloc, Panic {
+    let sum = 0;
+    let v = input(kind, n, &mut sum);
+    if by { v.sort_by(|a: &Rec, b: &Rec| a.key < b.key) } else { v.sort() };
+    for i in 0..v.len() {
+        let r = v[i];
+        sum -= print(r);
+        if 0 < i {
+            let p = v[i - 1];
+            assert(p.key <= r.key, "out of order");
+            assert(r.key != p.key || p.at <= r.at, "equal keys reordered");
+        }
+    };
+    assert(v.len().wrap::<Int>() == n && sum == 0, "a record was lost");
+    destroy v;
+}
+
+fn main() -> Int with Alloc, Panic {
+    let runs = 0;
+    for kind in 0..4 {
+        for s in 0..5 {
+            let n = if s < 4 { s } else { 17 };
+            run(kind, n, false);
+            run(kind, n, true);
+            runs += 2;
+        }
+    };
+    runs
+}
+
+#[test]
+fn sort_reversed_1000() with Alloc, Panic {
+    run(0, 1000, false)
+}
+
+#[test]
+fn sort_sorted_1000() with Alloc, Panic {
+    run(1, 1000, false)
+}
+
+#[test]
+fn sort_random_1000() with Alloc, Panic {
+    run(2, 1000, false)
+}
+
+#[test]
+fn sort_duplicates_1000() with Alloc, Panic {
+    run(3, 1000, false)
+}
+
+#[test]
+fn sort_by_reversed_1000() with Alloc, Panic {
+    run(0, 1000, true)
+}
+
+#[test]
+fn sort_by_sorted_1000() with Alloc, Panic {
+    run(1, 1000, true)
+}
+
+#[test]
+fn sort_by_random_1000() with Alloc, Panic {
+    run(2, 1000, true)
+}
+
+#[test]
+fn sort_by_duplicates_1000() with Alloc, Panic {
+    run(3, 1000, true)
+}
+
+//> outcome: value 40
+//> trace:

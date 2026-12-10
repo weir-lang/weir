@@ -1,0 +1,45 @@
+// ring_audio: an oscillator accumulates into a ring buffer, one period at a time.
+//
+// A `Buf<i32>` of RING_LEN zeros is the ring. Each of PERIODS periods renders PERIOD
+// samples into `&mut ring[w..w + PERIOD]`, a sub-view that `render` reads and writes
+// in place (a load and a store per sample), then advances the write cursor and
+// the oscillator's increment. The result is the wrapping sum of the ring.
+// The Rust twin is `bench/kernels/rust/src/bin/ring_audio.rs`.
+use std::buf::Buf;
+
+const PERIODS: Int = 8000000;
+const PERIOD: usize = 256;
+const RING_LEN: usize = 4096;
+
+struct Osc {
+    phase: i32,
+    inc: i32,
+    gain: i32,
+}
+
+// Accumulate one period into `out`: the loop fact `i < out.len()` covers every index. A
+// counted `for` performs no `diverge`, so `render` carries the `realtime` profile it stands for.
+fn render(s: &mut Osc, out: &mut Slice<i32>) within realtime {
+    for i in 0..out.len() {
+        s.phase +%= s.inc;
+        out[i] = out[i] +% s.phase *% s.gain;
+    }
+}
+
+fn main() -> i64 with Alloc, Panic {
+    let ring = Buf::with_capacity(RING_LEN);
+    for _ in 0..RING_LEN { ring.push(0) }
+    let osc = Osc { phase: 0, inc: 3, gain: 5 };
+    let w = 0;
+    for _ in 0..PERIODS {
+        render(&mut osc, &mut ring[w..w + PERIOD]);
+        w += PERIOD;
+        if w == RING_LEN { w = 0 }
+        osc.inc +%= 1;
+    }
+    let total = 0;
+    for x in &ring { total = total +% i64::from(*x) }
+    total
+}
+
+//> outcome: value 8983183360

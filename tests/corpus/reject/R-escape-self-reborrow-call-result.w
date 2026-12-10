@@ -1,0 +1,14 @@
+// corpus.md §5.S.2 R-escape-self-reborrow-call-result ❌ R-Escape: `s.p = get(&s.w)` stores into `s` a call's result that reaches what `s.w` points to through a shared borrow of `s.w`, and `take(s)` hands the pair to code that writes through `s.w` and reads `*s.p` (decision 13430)
+// The result holds no loan taken through `&mut o`, but it depends on `s`, the root of `&s.w`, so the store keeps `s` among what `s` holds and `s` depends on itself (R-Store clause 1, R-Escape clause 4): the argument depends on `s`, moved by that use. Base accepted it (decision 13480's H3). Rust refuses the move (E0505). Unchecked, frozen-referent reports the read.
+//~ ERROR R-Escape @13
+//~ UNCHECKED violation frozen-referent
+struct S: forget { p: &Int, w: &mut Int }
+fn get(x: &&mut Int) -> &Int { &**x }
+fn take(v: S) -> Int { *v.w = 5; *v.p }
+fn main() -> Int {
+    let o = 41;
+    let z = 0;
+    let s = S { p: &z, w: &mut o };
+    s.p = get(&s.w);
+    take(s)
+}

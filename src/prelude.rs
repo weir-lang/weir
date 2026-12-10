@@ -1,0 +1,500 @@
+//! Built-in prelude and root handlers.
+
+use std::sync::LazyLock;
+
+use crate::syntax::{
+    self, FileId, Ground, GroundAtom, HandlerDecl, Kind, PRELUDE_NAME, Program, RootEffect,
+    SourceMap, Ty,
+};
+
+/// Effects, the `realtime` bound, the standard panic handlers and executors, written in Core W.
+/// `migrate()` is an interpreter built-in that moves work to another simulated worker thread;
+/// only a `strict` handler's suspending clause may `migrate()` (no ambient authority).
+pub const PRELUDE: &str = r#"
+effect Panic   { raise op panic(m: Str) -> !; }
+effect Fatal   { terminal op fatal(m: Str) -> !; }
+effect Process { terminal op abort() -> !; }
+effect Throw<E: linear = Str> { raise op throw(e: E) -> !; }
+effect Signal  { tail op store(m: Str) -> Unit; }
+// Standard error (decision 4185): each op's text is a `stderr:` event of the run's trace, as a
+// panic's message is; `write_bytes` writes bytes the program assembled (a path, a number), each
+// byte outside well-formed UTF-8, and each NUL, as U+FFFD.
+effect Stderr {
+    tail op write(m: Str) -> Unit;
+    tail op write_bytes(b: &Bytes) -> Unit;
+}
+// Storage (design §4.2, decision 52): `alloc` hands out a block of at least `l.size` bytes of the
+// instance's region aligned to `l.align`, `free` takes back a block an `alloc` returned, `resize`
+// grows or shrinks `*m` in place to `l` or leaves it as it is. An `Alloc` is also its region's
+// `Free`. A block is a linear `Mem[r]`, its address and its size, given back at most once; a
+// `Layout` is a request safe code is handed and passes on, never makes, copies or stores
+// (decision 653). A block that does not fit its request, or a `resize` that replaced the block,
+// halts where it would become storage (decision 668).
+struct Layout: forget { size: usize, align: usize }
+effect Free    { tail op free(m: Mem[_]) -> Unit; }
+effect Alloc : Free {
+    fallible op alloc(l: Layout) -> Mem[_];
+    tail op resize(m: &mut Mem[_], l: Layout) -> Unit;
+}
+effect Io      { once op readable() -> Unit; }
+// Root authorities of the executor layer (systems.md §8): only the root implements them.
+effect Reactor {}
+// The blocking device authority: `sys_run` runs a device op on the calling strand (systems.md §11).
+effect Sys {}
+// The simulated network's authority (systems.md §16.4): `slot_submit[lb]` puts an op on the
+// in-memory loopback network on every backend, and the program chooses which enabled op completes.
+effect Loopback {}
+effect Threads { tail op start() -> Unit; }
+effect Lock    { tail op with_lock(m: &Mutex[Int], f: fn(&mut Int) -> Int within edges {A}) -> Int; }
+// The process's arguments, environment and exit status (systems.md §11.13, decisions 4135, 4136).
+struct ExitCode: forget copy { code: u8 }
+effect Env {
+    tail op arg(i: usize, b: &mut Bytes) -> Result<usize, Int>;
+    tail op var(name: &Bytes, b: &mut Bytes) -> Result<usize, Int>;
+    tail op var_at(i: usize, b: &mut Bytes) -> Result<usize, Int>;
+    tail op program(b: &mut Bytes) -> Result<usize, Int>;
+}
+effect Exit    { raise op exit(code: u8) -> !; }
+
+// Standard output (decision 4030): the root writes each op's bytes to the process's stdout,
+// which `weir run` prints before the outcome.
+effect Stdout {
+    tail op write(s: Str) -> Unit;
+    tail op write_bytes(b: &Bytes) -> Unit;
+}
+
+// Standard input (decision 4502): the root reads the process's stdin through a buffer of its
+// own. `read` copies the next bytes there are into `b`, as many as fit; `read_line` those up to
+// and including the next `\n`, as many as fit. Each answers the count, 0 at the end of the
+// input, or the errno of a failed read.
+effect Stdin {
+    tail op read(b: &mut Bytes) -> Result<usize, Int>;
+    tail op read_line(b: &mut Bytes) -> Result<usize, Int>;
+}
+
+// CPU features as capabilities (systems.md §18.4, decision 9460). The root's `Cpu` answers
+// whether the CPU running the program has a feature, an answer fixed for the run. A feature
+// effect has no op: a capability of one is the proof that the CPU has the feature, and a
+// function taking one is compiled with it. Only the prelude's `Has…` handlers implement a
+// feature effect (W-Root clause 1); installing one asks the `Cpu` it is given and halts where
+// the CPU lacks the feature. `Avx2` includes `Sse42` and `Avx512` includes `Avx2`, as the
+// instruction sets do.
+effect Cpu {
+    tail op sse42() -> Bool;
+    tail op avx2() -> Bool;
+    tail op bmi2() -> Bool;
+    tail op avx512() -> Bool;
+}
+effect Sse42 {}
+effect Avx2 : Sse42 {}
+effect Bmi2 {}
+effect Avx512 : Avx2 {}
+
+// No heap, no blocking, no I/O, no thread, no divergence, no foreign code; may halt and abort
+// (effect-bounds.md §4.5).
+limit realtime = ground { halt } edges { A };
+enum Option<T: linear>: forget copy { Some(T), None }
+enum Result<T: linear, E: linear>: forget copy { Ok(T), Err(E) }
+enum Ordering: forget copy { Relaxed, Acquire, Release, AcqRel, SeqCst }
+
+handler PanicIsFatal[f: Fatal] for Panic { terminal panic(m: Str) { f.fatal(m) } }
+handler RtFailsafe[a: Signal, p: Process] for Panic { terminal panic(m: Str) { a.store("fault"); p.abort() } }
+
+// Executors: the migrating handler of `Io` declares the policy (design §6.5).
+handler WorkStealing for Io shared strict { once readable() cont k { migrate(); resume k(()) } }
+handler LocalExecutor for Io shared { once readable() cont k { resume k(()) } }
+handler HasSse42[c: Cpu] for Sse42 {}
+handler HasAvx2[c: Cpu] for Avx2 {}
+handler HasBmi2[c: Cpu] for Bmi2 {}
+handler HasAvx512[c: Cpu] for Avx512 {}
+"#;
+
+/// `PRELUDE` as `syntax::parse_into` parses it into an empty program, parsed once per process:
+/// its text is constant, so the program is, and so are the item anchors the parse hands a
+/// `SourceMap` (they depend on the program's items alone).
+struct ParsedPrelude {
+    program: Program,
+    /// `program` with its homes filled (`fill_homes`).
+    filled: Program,
+    anchors: Vec<u32>,
+}
+
+static PARSED: LazyLock<ParsedPrelude> = LazyLock::new(|| {
+    let mut program = Program::default();
+    let anchors =
+        syntax::parse_anchored(&mut program, FileId::Prelude, PRELUDE).expect("prelude parses");
+    let mut filled = program.clone();
+    syntax::fill_homes(&mut filled);
+    ParsedPrelude {
+        program,
+        filled,
+        anchors,
+    }
+});
+
+/// Registers the prelude in `sm` as `syntax::parse_into` does: its text, and its items' anchors
+/// after those `sm` holds.
+fn register(sm: &mut SourceMap) -> &'static ParsedPrelude {
+    let parsed = &*PARSED;
+    sm.add(FileId::Prelude, PRELUDE_NAME, PRELUDE);
+    sm.anchor_items(&parsed.anchors);
+    parsed
+}
+
+/// The prelude parsed into `sm` (`syntax::parse_into` of it into an empty program).
+pub fn prelude_into(sm: &mut SourceMap) -> &'static Program {
+    &register(sm).program
+}
+
+/// `prelude_into`, with the program's homes filled.
+pub fn filled_prelude_into(sm: &mut SourceMap) -> &'static Program {
+    &register(sm).filled
+}
+
+/// Whether `h` is a prelude executor whose `once` suspensions `explore` may cancel (core.md §4).
+/// Their clauses always resume, so without this ghost choice the A edge of `Io.readable` is never
+/// taken.
+pub fn cancelling_executor(h: &HandlerDecl) -> bool {
+    h.span.file == FileId::Prelude && matches!(h.name.as_str(), "WorkStealing" | "LocalExecutor")
+}
+
+/// A CPU feature a capability proves (systems.md §18.4, decision 9460): an x86-64 instruction
+/// set beyond the baseline, its prelude effect, the `Cpu` op answering it and the handler whose
+/// installation asks that op.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Feature {
+    /// SSE4.2 and what it implies (SSE3, SSSE3's `pshufb`, SSE4.1).
+    Sse42,
+    /// AVX2 and what it implies (AVX, SSE4.2): 32-byte integer vectors.
+    Avx2,
+    /// BMI1 and BMI2 (`tzcnt`, `blsr`, `pext`, `pdep`, `bzhi`).
+    Bmi2,
+    /// AVX-512 F, CD, BW, DQ and VL, x86-64-v4's set: 64-byte vectors and mask registers.
+    Avx512,
+}
+
+impl Feature {
+    pub const ALL: [Feature; 4] = [
+        Feature::Sse42,
+        Feature::Avx2,
+        Feature::Bmi2,
+        Feature::Avx512,
+    ];
+
+    /// Its prelude effect.
+    pub const fn effect(self) -> &'static str {
+        match self {
+            Feature::Sse42 => "Sse42",
+            Feature::Avx2 => "Avx2",
+            Feature::Bmi2 => "Bmi2",
+            Feature::Avx512 => "Avx512",
+        }
+    }
+    /// The `Cpu` op answering it, also its name in `WEIR_CPU` (docs/commands.md).
+    pub const fn op(self) -> &'static str {
+        match self {
+            Feature::Sse42 => "sse42",
+            Feature::Avx2 => "avx2",
+            Feature::Bmi2 => "bmi2",
+            Feature::Avx512 => "avx512",
+        }
+    }
+    /// The prelude handler implementing its effect.
+    pub const fn handler(self) -> &'static str {
+        match self {
+            Feature::Sse42 => "HasSse42",
+            Feature::Avx2 => "HasAvx2",
+            Feature::Bmi2 => "HasBmi2",
+            Feature::Avx512 => "HasAvx512",
+        }
+    }
+    /// Its bit in a `CpuSet`, and in the native runtime's word of detected features.
+    pub const fn bit(self) -> u8 {
+        1 << self as u8
+    }
+    /// The feature of prelude effect `name`.
+    pub fn of_effect(name: &str) -> Option<Feature> {
+        Feature::ALL.into_iter().find(|f| f.effect() == name)
+    }
+    /// The feature `Cpu` op `name` answers.
+    pub fn of_op(name: &str) -> Option<Feature> {
+        Feature::ALL.into_iter().find(|f| f.op() == name)
+    }
+    /// The feature a prelude handler `h` gives: W-Root clause 1 leaves the prelude's the only
+    /// handlers of a feature effect, so the effect, not the handler's name, says which.
+    pub fn of_handler(h: &HandlerDecl) -> Option<Feature> {
+        let prelude = h.span.file == FileId::Prelude;
+        (Feature::ALL.into_iter()).find(|f| prelude && f.effect() == h.effect)
+    }
+    /// The halt where its handler is installed on a CPU lacking it.
+    pub fn lacked(self) -> String {
+        format!("the CPU lacks `{}`", self.effect())
+    }
+}
+
+impl std::fmt::Display for Feature {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.effect())
+    }
+}
+
+/// The features a run's `Cpu` answers present: under the interpreter the set `WEIR_CPU` names,
+/// every feature when it is unset (decision 9462).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CpuSet(u8);
+
+impl CpuSet {
+    pub const ALL: CpuSet = CpuSet(0b1111);
+    pub const NONE: CpuSet = CpuSet(0);
+
+    pub const fn has(self, f: Feature) -> bool {
+        self.0 & f.bit() != 0
+    }
+    /// `WEIR_CPU`'s value: `all`, `none`, or features by their `Cpu` op's name separated by
+    /// commas. A feature brings those its effect includes (`avx2` brings `sse42`).
+    pub fn parse(s: &str) -> Result<CpuSet, String> {
+        match s.trim() {
+            "all" => return Ok(CpuSet::ALL),
+            "none" | "" => return Ok(CpuSet::NONE),
+            _ => {}
+        }
+        let mut set = 0u8;
+        for name in s.split(',').map(str::trim) {
+            let f = Feature::of_op(name).ok_or_else(|| {
+                format!(
+                    "`WEIR_CPU` names `{name}`, which is no feature: `all`, `none`, or any of `sse42`, `avx2`, `bmi2`, `avx512` separated by commas"
+                )
+            })?;
+            set |= f.bit();
+            set |= match f {
+                Feature::Avx512 => Feature::Avx2.bit() | Feature::Sse42.bit(),
+                Feature::Avx2 => Feature::Sse42.bit(),
+                Feature::Sse42 | Feature::Bmi2 => 0,
+            };
+        }
+        Ok(CpuSet(set))
+    }
+    /// The set `WEIR_CPU` names in this process's environment, every feature when unset.
+    pub fn from_env() -> Result<CpuSet, String> {
+        match std::env::var("WEIR_CPU") {
+            Ok(s) => CpuSet::parse(&s),
+            Err(_) => Ok(CpuSet::ALL),
+        }
+    }
+}
+
+/// The halt where a handler's `alloc` returned a block smaller or less aligned than its request
+/// (decision 668).
+pub const UNFIT_BLOCK: &str = "an allocator returned a block that does not fit its request";
+/// The halt where a handler's `resize` put another block in place of the one it was lent.
+pub const REPLACED_BLOCK: &str = "an allocator's `resize` replaced the block it was lent";
+
+/// A handler supplied by the root Δ to `main`.
+pub struct RootHandler {
+    pub effect: RootEffect,
+    pub kinds: &'static [(&'static str, Kind)],
+    /// The ground atoms its own clauses charge (R-BoundSupply); `ground` adds those of the root
+    /// handlers it runs.
+    pub own: Ground,
+    /// The root handlers its clauses run (`Panic` runs `Fatal`, `Fatal` the heap and stderr).
+    pub runs: &'static [RootEffect],
+}
+
+pub const HEAP: &str = "heap";
+
+/// The root `Alloc`'s clauses: `alloc` infallible (process abort), and the `free` and `resize`
+/// it includes (design decision 52).
+const ALLOC_KINDS: &[(&str, Kind)] = &[
+    ("free", Kind::Tail),
+    ("alloc", Kind::Tail),
+    ("resize", Kind::Tail),
+];
+
+const fn handler(
+    effect: RootEffect,
+    kinds: &'static [(&'static str, Kind)],
+    (own, runs): (Ground, &'static [RootEffect]),
+) -> RootHandler {
+    RootHandler {
+        effect,
+        kinds,
+        own,
+        runs,
+    }
+}
+
+impl RootHandler {
+    /// Its clause row (R-BoundSupply): the ground atoms its clauses charge and those of every
+    /// root handler they run, transitively. A root handler performs on no capability a bound's
+    /// names could hold, so the row is ground atoms alone.
+    pub fn ground(&self) -> Ground {
+        (self.runs.iter())
+            .filter_map(|e| ROOT.iter().find(|r| r.effect == *e))
+            .fold(self.own, |g, r| g.union(r.ground()))
+    }
+}
+
+const NONE: Ground = Ground::NONE;
+const HALT: Ground = Ground::of(&[GroundAtom::Halt]);
+const BLOCK: Ground = Ground::of(&[GroundAtom::Block]);
+/// The process heap: a lock, and the out-of-memory halt.
+const HEAP_ROW: Ground = Ground::of(&[GroundAtom::Heap, GroundAtom::Block, GroundAtom::Halt]);
+/// OS-level I/O, which blocks.
+const IO: Ground = Ground::of(&[GroundAtom::Io, GroundAtom::Block]);
+/// The process heap taken or given back where no clause runs, under its lock.
+const HEAP_BLOCK: Ground = Ground::of(&[GroundAtom::Heap, GroundAtom::Block]);
+
+#[rustfmt::skip]
+const ROOT: &[RootHandler] = &[
+    // panic_is_fatal at the root: reports through the root Fatal, which formats on the heap and
+    // writes to stderr, each of which blocks (decision 5425).
+    // panic_is_fatal at the root: reports through the root Fatal (decision 5425).
+    handler(RootEffect::Panic, &[("panic", Kind::Terminal)], (NONE, &[RootEffect::Fatal])),
+    // Formats the message on the heap, writes it to stderr and ends the process.
+    handler(RootEffect::Fatal, &[("fatal", Kind::Terminal)], (HALT, &[RootEffect::Alloc, RootEffect::Stderr])),
+    // Natively the halt waits for no other thread: no lock it may hold, no `atexit`, `_exit`
+    // (rt.c `weir_rt_halt`, decision 5720).
+    handler(RootEffect::Process, &[("abort", Kind::Terminal)], (HALT, &[])),
+    // An abort to the root Throw handler unwinds all of `main`: the `unwind` outcome.
+    handler(RootEffect::Throw, &[("throw", Kind::Raise)], (NONE, &[])),
+    handler(RootEffect::Signal, &[("store", Kind::Tail)], (NONE, &[])),
+    handler(RootEffect::Stderr, &[("write", Kind::Tail), ("write_bytes", Kind::Tail)], (IO, &[])),
+    handler(RootEffect::Stdout, &[("write", Kind::Tail), ("write_bytes", Kind::Tail)], (IO, &[])),
+    // A read waits for the input on the calling thread.
+    handler(RootEffect::Stdin, &[("read", Kind::Tail), ("read_line", Kind::Tail)], (IO, &[])),
+    // The heap with the process-abort default declares `alloc` at kind `fn` (design §4.8).
+    handler(RootEffect::Alloc, ALLOC_KINDS, (HEAP_ROW, &[])),
+    handler(RootEffect::Free, &[("free", Kind::Tail)], (HEAP_ROW, &[])),
+    // The root `Reactor` is a capability only: the device built-ins drive it (systems.md §11).
+    handler(RootEffect::Reactor, &[], (IO, &[])),
+    // The root `Sys` is a capability only: `sys_run` drives the device on the calling strand.
+    handler(RootEffect::Sys, &[], (IO, &[])),
+    // The root `Loopback` is a capability only: the device built-ins put ops on the simulated
+    // network with it, and `slot_reap_at` completes the one the program picks (systems.md §16.4).
+    handler(RootEffect::Loopback, &[], (IO, &[])),
+    // Starts an OS thread, whose stack and record come from the heap under its lock.
+    handler(RootEffect::Threads, &[("start", Kind::Tail)], (Ground::of(&[GroundAtom::Thread]).union(HEAP_BLOCK), &[])),
+    handler(RootEffect::Lock, &[("with_lock", Kind::Tail)], (BLOCK, &[])),
+    // Reading the process's arguments and variables blocks on nothing.
+    handler(RootEffect::Env, &[("arg", Kind::Tail), ("var", Kind::Tail), ("var_at", Kind::Tail), ("program", Kind::Tail)], (NONE, &[])),
+    // An exit to the root unwinds all of `main`: the `exit` outcome.
+    handler(RootEffect::Exit, &[("exit", Kind::Raise)], (NONE, &[])),
+    // The CPU's features, read from what the runtime detected at start-up (systems.md §18.4).
+    handler(RootEffect::Cpu, &[("sse42", Kind::Tail), ("avx2", Kind::Tail), ("bmi2", Kind::Tail), ("avx512", Kind::Tail)], (NONE, &[])),
+];
+
+/// R-GroundCharge: what `par` charges where it runs: it starts OS threads and takes their
+/// records from the heap, under its lock.
+pub const PAR_GROUND: Ground =
+    Ground::of(&[GroundAtom::Thread, GroundAtom::Heap, GroundAtom::Block]);
+
+/// The root handler of `main`'s capability parameter of `effect<args>` (defaults filled):
+/// the root's `Throw` is `Throw<Str>`, and no other root effect takes type arguments.
+pub fn root(effect: &str, args: &[Ty]) -> Option<&'static RootHandler> {
+    let r = ROOT.iter().find(|r| r.effect.name() == effect)?;
+    let instance = args.is_empty() || (r.effect == RootEffect::Throw && args == [Ty::Str]);
+    instance.then_some(r)
+}
+
+/// The region of a `const` initialiser's `_` (systems.md §12.2): its storage ends with the
+/// evaluation, and a frozen value reaches none of it.
+pub const CT: &str = "ct";
+
+/// The compile-time root (systems.md §12.2): the handlers a `const` initialiser's capabilities
+/// are, and nothing else. `Alloc` and `Free` serve `ct`; `Panic` halts the evaluation, whose
+/// message is R-Comptime's diagnostic.
+#[rustfmt::skip]
+pub const COMPTIME: &[RootHandler] = &[
+    handler(RootEffect::Alloc, ALLOC_KINDS, (NONE, &[])),
+    handler(RootEffect::Free, &[("free", Kind::Tail)], (NONE, &[])),
+    handler(RootEffect::Panic, &[("panic", Kind::Terminal)], (NONE, &[])),
+];
+
+/// The compile-time root's handler of `effect`, if it supplies one.
+pub fn comptime_root(effect: &str) -> Option<&'static RootHandler> {
+    COMPTIME.iter().find(|r| r.effect.name() == effect)
+}
+
+/// Every effect the run-time root supplies, in declaration order.
+pub fn root_effects() -> impl Iterator<Item = RootEffect> {
+    ROOT.iter().map(|r| r.effect)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `RootEffect::ALL`, which `RootEffect::from_name` searches, lists the root effects in
+    /// `ROOT`'s order, one handler each.
+    #[test]
+    fn root_effects_are_root_order() {
+        let root: Vec<RootEffect> = ROOT.iter().map(|r| r.effect).collect();
+        assert_eq!(root, RootEffect::ALL);
+    }
+
+    /// The root rows are closed (each holds the row of every root handler it runs) and are the
+    /// table of effect-bounds.md §4.4.
+    #[test]
+    fn root_rows_are_closed() {
+        for table in [ROOT, COMPTIME] {
+            for r in table {
+                for e in r.runs {
+                    let run = ROOT
+                        .iter()
+                        .find(|n| n.effect == *e)
+                        .expect("a root handler");
+                    assert!(
+                        run.ground().subset(r.ground()),
+                        "the root `{}` runs `{e}` but lacks its {}",
+                        r.effect,
+                        run.ground()
+                    );
+                }
+            }
+        }
+        use GroundAtom::*;
+        let table: &[(&[RootEffect], &[GroundAtom])] = &[
+            (
+                &[
+                    RootEffect::Throw,
+                    RootEffect::Exit,
+                    RootEffect::Signal,
+                    RootEffect::Env,
+                    RootEffect::Cpu,
+                ],
+                &[],
+            ),
+            (&[RootEffect::Process], &[Halt]),
+            (&[RootEffect::Lock], &[Block]),
+            (
+                &[
+                    RootEffect::Stdout,
+                    RootEffect::Stderr,
+                    RootEffect::Stdin,
+                    RootEffect::Sys,
+                    RootEffect::Reactor,
+                    RootEffect::Loopback,
+                ],
+                &[Io, Block],
+            ),
+            (&[RootEffect::Alloc, RootEffect::Free], &[Heap, Block, Halt]),
+            (&[RootEffect::Threads], &[Thread, Heap, Block]),
+            (
+                &[RootEffect::Fatal, RootEffect::Panic],
+                &[Heap, Block, Io, Halt],
+            ),
+        ];
+        let mut seen = 0;
+        for (effects, row) in table {
+            for e in *effects {
+                let r = ROOT
+                    .iter()
+                    .find(|r| r.effect == *e)
+                    .expect("a root handler");
+                assert_eq!(r.ground(), Ground::of(row), "the root `{e}`'s row");
+                seen += 1;
+            }
+        }
+        assert_eq!(seen, ROOT.len(), "every root handler is in the table");
+    }
+}

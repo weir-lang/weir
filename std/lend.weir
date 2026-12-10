@@ -1,0 +1,174 @@
+//! Lending cursors: pulls whose item borrows the cursor, so it is good until the next pull.
+//! [`LendMut`] hands out `&mut` elements (`v.iter_mut()`), [`LendBytes`] byte views
+//! (`std::bytes`'s `lines` and `split`). `for x in c` pulls either. Their adapters keep that
+//! order: `filter` and `take` lend on, `map` turns each item into a value and is an
+//! `Iterator`, with all of `std::iter` after it, and `for_each` visits each.
+// The lending trait of research/lending-iteration.md §3 (c): `next` names its receiver as the
+// item's origin, `&{self}`, so each item holds the cursor's loan and the next pull ends it
+// (R-Loan), and no item outlives the cursor. An adapter drops each item before it pulls again:
+// `collect`, `last`, `max_by` or `peekable` would keep one, and are not here. A byte view is
+// no type argument (`Bytes` is unsized, W-Type), so byte cursors have a trait of their own.
+use iter::{Iterator};
+use fun::{Fn1};
+
+/// A cursor handing out `&mut` borrows of `T`s, each good until the next pull:
+/// `for x in v.iter_mut() { … }`. Adapters take the cursor by value.
+pub trait LendMut<T> {
+    /// What a pull performs: an adapter's source's and closure's.
+    row E;
+
+    /// Lends the next item, or `None` once the cursor is exhausted.
+    fn next(&mut self) -> Option<&{self} mut T> with Self::E;
+
+    /// The value `f` makes of each item: an `Iterator`, so `std::iter`'s adapters follow.
+    fn map<B, F: Fn(&mut T) -> B>(self, f: F) -> MapMut<Self, F> {
+        MapMut { inner: self, f }
+    }
+
+    /// The items `p` accepts, still lent.
+    fn filter<P: Fn(&T) -> Bool>(self, p: P) -> FilterMut<Self, P> {
+        FilterMut { inner: self, p }
+    }
+
+    /// At most the first `n` items; no pull after the `n`th.
+    fn take(self, n: usize) -> TakeMut<Self> {
+        TakeMut { inner: self, left: n }
+    }
+
+    /// Calls `f` on each item in order.
+    fn for_each<F: Fn(&mut T)>(self, f: F) with Self::E, F::E {
+        loop {
+            match self.next() {
+                Some(x) => f(&mut *x),
+                None => { return },
+            }
+        }
+    }
+}
+
+/// The iterator `LendMut::map` returns: the value the closure makes of each item.
+pub struct MapMut<I, F> {
+    inner: I,
+    f: F,
+}
+
+impl<I: LendMut<T>, T, F: Fn(&mut T) -> B, B> Iterator for MapMut<I, F> {
+    type Item = B;
+
+    fn next(&mut self) -> Option<B> with I::E, F::E {
+        let x = self.inner.next()?;
+        Some((self.f)(&mut *x))
+    }
+}
+
+/// The cursor `LendMut::filter` returns: the items the predicate accepts.
+pub struct FilterMut<I, P> {
+    inner: I,
+    p: P,
+}
+
+impl<I: LendMut<T>, T, P: Fn(&T) -> Bool> LendMut<T> for FilterMut<I, P> {
+    fn next(&mut self) -> Option<&{self} mut T> with I::E, P::E {
+        loop {
+            match self.inner.next() {
+                Some(x) => { if (self.p)(&*x) { return Some(x) } },
+                None => { return None },
+            }
+        }
+    }
+}
+
+/// The cursor `LendMut::take` returns: at most the first `n` items.
+pub struct TakeMut<I> {
+    inner: I,
+    left: usize,
+}
+
+impl<I: LendMut<T>, T> LendMut<T> for TakeMut<I> {
+    fn next(&mut self) -> Option<&{self} mut T> with I::E {
+        if self.left == 0 { return None };
+        self.left -%= 1;
+        self.inner.next()
+    }
+}
+
+/// A cursor handing out views of bytes, each good until the next pull:
+/// `for l in lines(b) { … }`. Adapters take the cursor by value.
+pub trait LendBytes {
+    /// What a pull performs: an adapter's source's and closure's.
+    row E;
+
+    /// Lends the next view, or `None` once the cursor is exhausted.
+    fn next(&mut self) -> Option<&{self} [u8]> with Self::E;
+
+    /// The value `f` makes of each view: an `Iterator`, so `std::iter`'s adapters follow.
+    fn map<B, F: Fn(&[u8]) -> B>(self, f: F) -> MapBytes<Self, F> {
+        MapBytes { inner: self, f }
+    }
+
+    /// The views `p` accepts, still lent.
+    fn filter<P: Fn(&[u8]) -> Bool>(self, p: P) -> FilterBytes<Self, P> {
+        FilterBytes { inner: self, p }
+    }
+
+    /// At most the first `n` views; no pull after the `n`th.
+    fn take(self, n: usize) -> TakeBytes<Self> {
+        TakeBytes { inner: self, left: n }
+    }
+
+    /// Calls `f` on each view in order.
+    fn for_each<F: Fn(&[u8])>(self, f: F) with Self::E, F::E {
+        loop {
+            match self.next() {
+                Some(x) => f(&*x),
+                None => { return },
+            }
+        }
+    }
+}
+
+/// The iterator `LendBytes::map` returns: the value the closure makes of each view.
+pub struct MapBytes<I, F> {
+    inner: I,
+    f: F,
+}
+
+impl<I: LendBytes, F: Fn(&[u8]) -> B, B> Iterator for MapBytes<I, F> {
+    type Item = B;
+
+    fn next(&mut self) -> Option<B> with I::E, F::E {
+        let x = self.inner.next()?;
+        Some((self.f)(&*x))
+    }
+}
+
+/// The cursor `LendBytes::filter` returns: the views the predicate accepts.
+pub struct FilterBytes<I, P> {
+    inner: I,
+    p: P,
+}
+
+impl<I: LendBytes, P: Fn(&[u8]) -> Bool> LendBytes for FilterBytes<I, P> {
+    fn next(&mut self) -> Option<&{self} [u8]> with I::E, P::E {
+        loop {
+            match self.inner.next() {
+                Some(x) => { if (self.p)(&*x) { return Some(x) } },
+                None => { return None },
+            }
+        }
+    }
+}
+
+/// The cursor `LendBytes::take` returns: at most the first `n` views.
+pub struct TakeBytes<I> {
+    inner: I,
+    left: usize,
+}
+
+impl<I: LendBytes> LendBytes for TakeBytes<I> {
+    fn next(&mut self) -> Option<&{self} [u8]> with I::E {
+        if self.left == 0 { return None };
+        self.left -%= 1;
+        self.inner.next()
+    }
+}

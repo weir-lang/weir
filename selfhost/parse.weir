@@ -1,0 +1,497 @@
+// The Core W parser's cursor and the helpers every part of the grammar shares, a port of the
+// `Parser` methods of src/syntax/parse.rs. The grammar is split by what it parses: types,
+// capability lists, bounds and facts (parse_ty.weir), expressions, blocks and patterns
+// (parse_expr.weir), items and handlers (parse_item.weir). Each is a port of the Rust methods of
+// the same names, written as free functions over `&mut Parser`.
+use std::buf::{Buf};
+use std::bytes::{put_uint};
+use std::string::{String};
+use token::{Sym, Tok, Token, LexError};
+use token::{Ident, StrLit, ByteStr, IntNum, IntLit, CharLit, FloatLit, Punct, Label, Hole, Eof};
+use lex::{lex};
+
+// The deepest nesting the parser accepts (`MAX_NESTING`, docs/syntax.md "Lexical").
+pub const MAX_NESTING: u32 = 1000;
+
+// Why the source does not parse: the byte range of the token the parser stopped at and the
+// message src/syntax/parse.rs gives.
+pub struct ParseError {
+    pub lo: usize,
+    pub hi: usize,
+    pub msg: String,
+}
+
+// A `comptime for` binder around the expression being parsed, and whether it binds fields.
+pub struct Binder {
+    pub name: String,
+    pub field: Bool,
+}
+
+// A name a `use` line binds and the Core W name the parser reads it as (`bind_imports`).
+pub struct Bind {
+    pub name: String,
+    pub core: String,
+}
+
+// The token cursor.
+pub struct Parser {
+    pub src: Buf<u8>,
+    pub toks: Buf<Token>,
+    pub pos: usize,
+    // The end byte of the last consumed token.
+    pub prev_hi: usize,
+    pub depth: u32,
+    // Every name the file declares `const` (`const_names`).
+    pub consts: Buf<String>,
+    // The `comptime for` binders around the expression being parsed, innermost last.
+    pub comptime: Buf<Binder>,
+    // The names the `use` lines bind, each identifier after them read as its Core W name.
+    pub binds: Buf<Bind>,
+}
+
+// The names `toks` declares `const` outside every brace.
+fn const_names(src: &[u8], toks: &Buf<Token>) -> Buf<String> with Alloc, Panic {
+    let out: Buf<String> = Buf::new();
+    let depth = 0u32;
+    for i in 0..toks.len() {
+        let t = toks.get_ref_checked(i);
+        match &t.tok {
+            Punct(s) => {
+                if *s == Sym::LBrace {
+                    depth +%= 1
+                } else if *s == Sym::RBrace && 0 < depth {
+                    depth -= 1
+                }
+            },
+            Ident => {
+                if depth == 0 && &src[t.lo..t.hi] == b"const" && i + 1 < toks.len() {
+                    let n = toks.get_ref_checked(i + 1);
+                    if let Ident = &n.tok { out.push(name_of(src, n)) }
+                }
+            },
+            _ => (),
+        }
+    };
+    out
+}
+
+// The text of the name token `t` (a label's or hole's without its sigil).
+fn name_of(src: &[u8], t: &Token) -> String with Alloc, Panic {
+    let from = match t.tok {
+        Label | Hole => t.lo + 1,
+        _ => t.lo,
+    };
+    let s = String::new();
+    s.push_utf8_lossy(&src[from..t.hi]);
+    s
+}
+
+impl Parser {
+    // A parser over `src`, or the lexer's error.
+    pub fn new(src: Buf<u8>) -> Result<Parser, ParseError> with Alloc, Panic {
+        let toks: Buf<Token> = Buf::new();
+        if let Err(e) = lex(src.as_bytes(), &mut toks) {
+            let LexError { lo, hi, msg } = e;
+            return Err(ParseError { lo, hi, msg })
+        };
+        let consts = const_names(src.as_bytes(), &toks);
+        Ok(Parser {
+            src,
+            toks,
+            pos: 0,
+            prev_hi: 0,
+            depth: 0,
+            consts,
+            comptime: Buf::new(),
+            binds: Buf::new(),
+        })
+    }
+
+    // The current token.
+    pub fn peek(&self) -> &Tok with Panic {
+        &self.toks.get_ref_checked(self.pos).tok
+    }
+
+    // The token `n` after the current one, or the last (`Eof`).
+    pub fn peek_at(&self, n: usize) -> &Tok with Panic {
+        let i = self.pos + n;
+        let last = self.toks.len() - 1;
+        &self.toks.get_ref_checked(if i < last { i } else { last }).tok
+    }
+
+    // The byte range of the current token.
+    pub fn lo(&self) -> usize with Panic {
+        self.toks.get_ref_checked(self.pos).lo
+    }
+
+    pub fn hi(&self) -> usize with Panic {
+        self.toks.get_ref_checked(self.pos).hi
+    }
+
+    pub fn bump(&mut self) with Panic {
+        self.prev_hi = self.toks.get_ref_checked(self.pos).hi;
+        if self.pos + 1 < self.toks.len() { self.pos += 1 }
+    }
+
+    // Consumes the current token and returns it by value.
+    pub fn take(&mut self) -> Tok with Alloc, Panic {
+        let at = self.pos;
+        let t = self.toks.get_ref_checked(at);
+        let blank = Token { tok: Eof, lo: t.lo, hi: t.hi };
+        self.bump();
+        let old = self.toks.replace_at_checked(at, blank);
+        let Token { tok, .. } = old;
+        tok
+    }
+
+    // The error `msg` at the current token.
+    pub fn err(&self, msg: String) -> ParseError with Alloc, Panic {
+        ParseError { lo: self.lo(), hi: self.hi(), msg }
+    }
+
+    // The error at the current token `msg`, from a literal.
+    pub fn err_str(&self, msg: Str) -> ParseError with Alloc, Panic {
+        self.err(String::from_str(msg))
+    }
+
+    // `expected <what>, found <the current token>`.
+    pub fn expected(&self, what: Str) -> ParseError with Alloc, Panic {
+        let m = String::from_str("expected ");
+        m.push_str(what);
+        m.push_str(", found ");
+        self.push_tok(&mut m);
+        self.err(m)
+    }
+
+    // `expected `<what>`, found <the current token>`.
+    pub fn expected_quoted(&self, what: &[u8]) -> ParseError with Alloc, Panic {
+        let m = String::from_str("expected `");
+        m.push_utf8_lossy(what);
+        m.push_str("`, found ");
+        self.push_tok(&mut m);
+        self.err(m)
+    }
+
+    // Appends how parse errors name the current token (`Display for Tok` in src/syntax/lex.rs).
+    pub fn push_tok(&self, m: &mut String) with Alloc, Panic {
+        let t = self.toks.get_ref_checked(self.pos);
+        let text = &self.src.as_bytes()[t.lo..t.hi];
+        match &t.tok {
+            Ident => {
+                m.push('`');
+                m.push_utf8_lossy(text);
+                m.push('`')
+            },
+            StrLit(v) => {
+                m.push_str("string \"");
+                m.push_utf8_lossy(v.as_bytes());
+                m.push('"')
+            },
+            ByteStr(_) => {
+                m.push_str("byte string ");
+                m.push_utf8_lossy(text)
+            },
+            IntNum(n) => {
+                m.push_str("integer ");
+                m.push_fmt(n)
+            },
+            IntLit(u, s) => {
+                m.push_str("integer ");
+                m.push_fmt(u);
+                if let Some(s) = s { m.push_str(s.name()) }
+            },
+            CharLit(_) => {
+                m.push_str("character ");
+                m.push_utf8_lossy(text)
+            },
+            FloatLit(d, s) => {
+                m.push_str("float ");
+                m.push_utf8_lossy(d.as_bytes());
+                if let Some(s) = s { m.push_str(s.name()) }
+            },
+            Punct(s) => {
+                m.push('`');
+                m.push_str(s.text());
+                m.push('`')
+            },
+            Label | Hole => {
+                m.push('`');
+                m.push_utf8_lossy(text);
+                m.push('`')
+            },
+            Eof => m.push_str("end of input"),
+        }
+    }
+
+    // Enters one level of nesting; `ascend` leaves it.
+    pub fn descend(&mut self) -> Result<Unit, ParseError> with Alloc, Panic {
+        if MAX_NESTING <= self.depth {
+            return Err(self.err_str("nesting too deep: more than 1000 levels"))
+        };
+        self.depth += 1;
+        Ok(())
+    }
+
+    pub fn ascend(&mut self) {
+        if 0 < self.depth { self.depth -= 1 }
+    }
+
+    pub fn is_sym(&self, s: Sym) -> Bool with Panic {
+        match self.peek() {
+            Punct(x) => *x == s,
+            _ => false,
+        }
+    }
+
+    // The text of token `i` if it is an identifier, else empty: for a name a `use` line binds,
+    // its Core W name, as src/syntax/parse.rs `bind_imports` rewrites the tokens after them.
+    pub fn text_at(&self, i: usize) -> &[u8] with Panic {
+        let t = self.toks.get_ref_checked(i);
+        let Ident = &t.tok else { return b"" };
+        let w = &self.src.as_bytes()[t.lo..t.hi];
+        for b in &self.binds { if b.name.as_bytes() == w { return b.core.as_bytes() } };
+        w
+    }
+
+    // The current token's text if it is an identifier, else empty.
+    pub fn word(&self) -> &[u8] with Panic {
+        self.text_at(self.pos)
+    }
+
+    // Whether the token `n` after the current one is the identifier `k`.
+    pub fn is_kw_at(&self, n: usize, k: &[u8]) -> Bool with Panic {
+        let i = self.pos + n;
+        i < self.toks.len() && self.text_at(i) == k
+    }
+
+    // Whether the token `n` after the current one is the symbol `s`.
+    pub fn is_sym_at(&self, n: usize, s: Sym) -> Bool with Panic {
+        match self.peek_at(n) {
+            Punct(x) => *x == s,
+            _ => false,
+        }
+    }
+
+    // Whether the token `n` after the current one is an identifier.
+    pub fn is_ident_at(&self, n: usize) -> Bool with Panic {
+        match self.peek_at(n) {
+            Ident => true,
+            _ => false,
+        }
+    }
+
+    pub fn is_kw(&self, k: &[u8]) -> Bool with Panic {
+        self.word() == k
+    }
+
+    pub fn eat(&mut self, hit: Bool) -> Bool with Panic {
+        if hit { self.bump() };
+        hit
+    }
+
+    pub fn eat_sym(&mut self, s: Sym) -> Bool with Panic {
+        let hit = self.is_sym(s);
+        self.eat(hit)
+    }
+
+    pub fn eat_kw(&mut self, k: &[u8]) -> Bool with Panic {
+        let hit = self.is_kw(k);
+        self.eat(hit)
+    }
+
+    pub fn expect_sym(&mut self, s: Sym) -> Result<Unit, ParseError> with Alloc, Panic {
+        if self.eat_sym(s) { return Ok(()) };
+        let m = String::from_str("expected `");
+        m.push_str(s.text());
+        m.push_str("`, found ");
+        self.push_tok(&mut m);
+        Err(self.err(m))
+    }
+
+    pub fn expect_kw(&mut self, k: &[u8]) -> Result<Unit, ParseError> with Alloc, Panic {
+        if self.eat_kw(k) { return Ok(()) };
+        Err(self.expected_quoted(k))
+    }
+
+    // An identifier, consumed (its `text_at`); `requires` and `uninit` are keywords.
+    pub fn ident(&mut self) -> Result<String, ParseError> with Alloc, Panic {
+        let Ident = self.peek() else { return Err(self.expected("identifier")) };
+        let s = String::new();
+        s.push_utf8_lossy(self.word());
+        if s.eq_str("requires") || s.eq_str("uninit") {
+            let m = String::from_str("`");
+            m.push_string(&s);
+            m.push_str("` is a keyword, not an identifier");
+            return Err(self.err(m))
+        };
+        self.bump();
+        Ok(s)
+    }
+
+    // The name of the label or hole token at the current position, consumed.
+    pub fn sigil_name(&mut self) -> String with Alloc, Panic {
+        let t = self.toks.get_ref_checked(self.pos);
+        let s = name_of(self.src.as_bytes(), t);
+        self.bump();
+        s
+    }
+
+    // The name a declaration (`what`) introduces: no built-in type name (`reserved_decl_name`).
+    pub fn decl_name(&mut self, what: Str) -> Result<String, ParseError> with Alloc, Panic {
+        let lo = self.lo();
+        let hi = self.hi();
+        let name = self.ident()?;
+        let handler = what == "handler";
+        if !is_type_keyword(name.as_bytes())
+            || (handler && (name.eq_str("Pool") || name.eq_str("Gen")))
+        {
+            return Ok(name)
+        };
+        let m = String::from_str("`");
+        m.push_string(&name);
+        m.push_str("` is a built-in type name; it cannot name ");
+        m.push_str(articled(what));
+        m.push_str(" ");
+        m.push_str(what);
+        Err(ParseError { lo, hi, msg: m })
+    }
+
+    // Whether the file declares a `const` named `n`.
+    pub fn is_const(&self, n: &[u8]) -> Bool {
+        for c in &self.consts { if c.as_bytes() == n { return true } };
+        false
+    }
+
+    // An attribute name (`what`: `struct`, `handler`, `bound`), rejected if `seen` has it.
+    pub fn attr(&mut self, what: Str, seen: &mut Buf<String>) -> Result<String, ParseError> with
+        Alloc,
+        Panic,
+    {
+        let Ident = self.peek() else {
+            let m = String::from_str("expected ");
+            m.push_str(what);
+            m.push_str(" attribute or `{`, found ");
+            self.push_tok(&mut m);
+            return Err(self.err(m))
+        };
+        let lo = self.lo();
+        let hi = self.hi();
+        let a = self.ident()?;
+        for s in &*seen {
+            if s.as_bytes() == a.as_bytes() {
+                let m = String::from_str("duplicate ");
+                m.push_str(what);
+                m.push_str(" attribute `");
+                m.push_string(&a);
+                m.push('`');
+                return Err(ParseError { lo, hi, msg: m })
+            }
+        };
+        seen.push(a.clone());
+        Ok(a)
+    }
+}
+
+// `a` or `an` before `what`, as `crate::surface::articled` chooses it.
+fn articled(what: Str) -> Str {
+    let first = match what.chars().next() {
+        Some(c) => c,
+        None => 'x',
+    };
+    if first == 'a' || first == 'e' || first == 'i' || first == 'o' || first == 'u' {
+        "an"
+    } else {
+        "a"
+    }
+}
+
+// Whether `n` is a type name built into the grammar (`TYPE_KEYWORDS`).
+pub fn is_type_keyword(n: &[u8]) -> Bool {
+    n == b"Unit"
+        || n == b"Int"
+        || n == b"Bool"
+        || n == b"Str"
+        || n == b"Bytes"
+        || n == b"Cont"
+        || n == b"Queue"
+        || n == b"Box"
+        || n == b"Ref"
+        || n == b"Ptr"
+        || n == b"Mem"
+        || n == b"Slice"
+        || n == b"Rc"
+        || n == b"Arc"
+        || n == b"Arena"
+        || n == b"Tracked"
+        || n == b"Pool"
+        || n == b"Gen"
+        || n == b"Waker"
+        || n == b"Fd"
+        || n == b"Mutex"
+        || n == b"Slots"
+        || n == b"Simd"
+        || n == b"Mask"
+        || n == b"char"
+        || n == b"i8"
+        || n == b"i16"
+        || n == b"i32"
+        || n == b"i64"
+        || n == b"isize"
+        || n == b"u8"
+        || n == b"u16"
+        || n == b"u32"
+        || n == b"u64"
+        || n == b"usize"
+        || n == b"f32"
+        || n == b"f64"
+        || n == b"dyn"
+}
+
+// `open f, … close`: zero or more items `f` parses, comma-separated, a trailing comma allowed.
+// The parameter is named `f` so its parenthesised type fits on one line: `weir fmt` breaks a
+// longer one into a 1-tuple, `(\n fn(…) …,\n)`, which no longer checks.
+pub fn comma_list<T: owned + drops {Alloc}>(
+    p: &mut Parser,
+    open: Sym,
+    close: Sym,
+    f: (
+        fn(&mut Parser) -> Result<T, ParseError> within edges {S} with
+            Alloc,
+            Panic {panic: terminal}
+    ),
+) -> Result<Buf<T>, ParseError> with Alloc, Panic {
+    p.expect_sym(open)?;
+    let v: Buf<T> = Buf::new();
+    while !p.is_sym(close) {
+        v.push(f(p)?);
+        if !p.eat_sym(Sym::Comma) { break }
+    };
+    p.expect_sym(close)?;
+    Ok(v)
+}
+
+// A `comma_list`, or nothing when `open` is absent.
+pub fn opt_list<T: owned + drops {Alloc}>(
+    p: &mut Parser,
+    open: Sym,
+    close: Sym,
+    f: (
+        fn(&mut Parser) -> Result<T, ParseError> within edges {S} with
+            Alloc,
+            Panic {panic: terminal}
+    ),
+) -> Result<Buf<T>, ParseError> with Alloc, Panic {
+    if !p.is_sym(open) { return Ok(Buf::new()) };
+    comma_list(p, open, close, f)
+}
+
+// Appends the line a parse error prints: `error <lo> <hi> <message>`.
+pub fn put_error(out: &mut Buf<u8>, e: &ParseError) with Alloc {
+    out.extend_from_str("error ");
+    put_uint(out, u64::from(e.lo));
+    out.push(b' ');
+    put_uint(out, u64::from(e.hi));
+    out.push(b' ');
+    out.extend_from_bytes(e.msg.as_bytes());
+    out.push(b'\n')
+}

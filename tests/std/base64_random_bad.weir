@@ -1,0 +1,46 @@
+// `std::base64` finds a byte outside both alphabets put at a random place of the text of 501
+// seeded random bytes, in a vector step or after the last, in each alphabet: the error names
+// its position and leaves the output empty. The value sums the positions.
+use std::base64::{Alphabet, InvalidByte, Standard, UrlSafe};
+use std::buf::{Buf};
+use std::rand::{Random};
+use std::sim::{SimRandom};
+use std::test::{assert_eq};
+
+fn random_bytes(n: usize) -> Buf<u8> with Alloc, Random {
+    let b: Buf<u8> = Buf::with_capacity(n);
+    for _i in 0..n { b.push((Random.next() / 7).wrap::<u8>()) };
+    b
+}
+
+// `count` bytes outside both alphabets, each at a random place of the text of `b` (a multiple
+// of three bytes, so no padding), found there.
+fn bad_bytes(a: Alphabet, b: &[u8], count: usize) -> usize with Alloc, Panic, Random {
+    let bad = b"!*.~ \x00\x7f\x80\xff";
+    let t: Buf<u8> = Buf::new();
+    a.encode(b, &mut t);
+    let found = 0;
+    for _k in 0..count {
+        let p = (Random.next() / 3).wrap::<usize>() % t.len();
+        let c = bad[(Random.next() / 3).wrap::<usize>() % bad.len()];
+        let was = t[p];
+        t[p] = c;
+        let d: Buf<u8> = Buf::new();
+        let Err(e) = a.decode(t.as_bytes(), &mut d) else { Panic.panic("a bad byte decoded") };
+        assert_eq(e, InvalidByte(p));
+        assert_eq(d.len(), 0);
+        t[p] = was;
+        found += p;
+    }
+    found
+}
+
+fn main() -> usize with Alloc, Panic {
+    with SimRandom(atomic(7)) {
+        let b = random_bytes(501);
+        bad_bytes(Standard, b.as_bytes(), 30) + bad_bytes(UrlSafe, b.as_bytes(), 30)
+    }
+}
+
+//> outcome: value 22388
+//> trace:

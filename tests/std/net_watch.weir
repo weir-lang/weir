@@ -1,0 +1,62 @@
+// `std::sync::Watch` under `std::net`'s executors, `Evented` on two workers and `Blocking`: a
+// sender sends 1 and 2, then raises the value to 3 with `send_if_modified` (a raise to 2 after it
+// changes nothing), while two watchers wait for each change, each reading the value and its
+// version, then waiting past that version. A watcher may skip a value (two sends before it looks
+// are one change), but it never misses the last: a send between its look and its wait still
+// wakes it, so both watchers end having seen 3 on every executor, and none is left parked.
+use std::net::{Net, Evented, Blocking};
+use std::sync::{Watch};
+
+fn sender(w: &Watch<Int>, unchanged: &Atomic<Int>) with Net, Lock {
+    w.send(1);
+    yield_now();
+    w.send(2);
+    yield_now();
+    let _ = w.send_if_modified(
+        |x| if *x < 3 {
+            *x = 3;
+            true
+        } else {
+            false
+        },
+    );
+    if !w.send_if_modified(
+        |x| if *x < 2 {
+            *x = 2;
+            true
+        } else {
+            false
+        },
+    ) {
+        let _ = unchanged.fetch_add(1, SeqCst);
+    }
+}
+
+// Waits until the value is 3; counts itself done.
+fn watcher(w: &Watch<Int>, done: &Atomic<Int>) with Net, Lock, Alloc {
+    let seen = 0usize;
+    while w.read(&mut seen) < 3 { w.changed(&mut seen) };
+    let _ = done.fetch_add(1, SeqCst);
+}
+
+fn main() -> Int with Alloc, Lock, Reactor, Sys, Threads, Panic {
+    let done = atomic(0);
+    let unchanged = atomic(0);
+    let e = Watch::new(0);
+    with Evented(slots(), 2, atomic(false)) {
+        spawn(|| watcher(&e, &done));
+        spawn(|| watcher(&e, &done));
+        spawn(|| sender(&e, &unchanged))
+    };
+    let b = Watch::new(0);
+    with Blocking(slots(), atomic(false)) {
+        spawn(|| watcher(&b, &done));
+        spawn(|| watcher(&b, &done));
+        spawn(|| sender(&b, &unchanged))
+    };
+    // 4 watchers done, 2 raises that changed nothing, and the values are the last raised.
+    done.load(SeqCst) * 1000 + unchanged.load(SeqCst) * 100 + e.get() * 10 + b.get()
+}
+
+//> outcome: value 4233
+//> trace:

@@ -1,0 +1,28 @@
+// `std::net::Evented` on two workers runs the body on after a scope whose one task the sweep
+// cancelled (the review's finding 1): the task parks on a key no task wakes, the workers go idle,
+// the executor cancels it, the wait answers, and the workers run again, so the body's `sleep`
+// after the `with` completes and the body adds. Every interleaving ends in the one value
+// (`scope_programs_explore_one_outcome`).
+use std::net::{Evented};
+use std::task::{Scope};
+
+fn main() -> Int with Alloc, Reactor, Sys, Threads {
+    let out = atomic(0);
+    with Evented(slots(), 2usize, atomic(false)) {
+        with Scope(open()) {
+            let w = waker();
+            fork(|| {
+                park(w);
+                let _ = out.fetch_add(100, SeqCst);
+            })
+        };
+        event("joined");
+        sleep(1000);
+        event("slept");
+        let _ = out.fetch_add(1, SeqCst);
+    };
+    out.load(SeqCst)
+}
+
+//> outcome: value 1
+//> trace: joined, slept

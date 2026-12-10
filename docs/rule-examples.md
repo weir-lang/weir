@@ -1,0 +1,1845 @@
+# Rule examples
+
+One program per rule that `weir check` rejects with that rule alone, and what it prints for the program saved as `example.weir`: what `weir explain <rule>` shows after the rule's statement (`src/rules.rs` embeds this file). Generated from the smallest case of each rule in tests/surface/reject (`tests/spec.rs`); `WEIR_BLESS=1 cargo test --test spec` rewrites it. A rule with no section has no surface case that reports it alone.
+
+## R-AllocNoSuspend
+
+From tests/surface/reject/R-alloc-suspend.weir.
+
+```weir
+// Allocator handler cannot suspend.
+handler AsyncPool for Alloc in up with io: Io, up: Alloc { fallible fn alloc(l: Layout) { io.readable(); up.alloc(l) } fn free(p: Mem) { up.free(p) } fn resize(p: &mut Mem, l: Layout) { up.resize(p, l) } }
+fn main() with Alloc { with io = LocalExecutor { with p = AsyncPool { () } } }
+```
+
+```text
+error[R-AllocNoSuspend]: `Alloc` clause `alloc` may suspend
+ --> example.weir:2:91
+  |
+2 | ...oc(l: Layout) { io.readable(); up.alloc(l) } fn free(p: Mem) { up.free(p) } fn resize(p: &...
+  |                    ^^^^^^^^^^^^^
+  = every allocation site would become a suspension point
+```
+
+## R-Bound
+
+From tests/surface/reject/R-const-row.weir.
+
+```weir
+// `noisy` needs `Stderr`, which the compile-time root does not supply (it supplies `Alloc` and `Free` over `ct`, and `Panic`)
+fn noisy() -> Int with Stderr { write("hi"); 1 }
+const N: Int = noisy();
+fn main() -> Int { N }
+```
+
+```text
+error[R-Bound]: the initialiser of `N` uses `Stderr`, which the compile-time root does not supply
+ --> example.weir:3:1
+  |
+3 | const N: Int = noisy();
+  | ^^^^^^^^^^^^^^^^^^^^^^^
+  = it supplies only `Alloc` and `Free` over `ct`, and `Panic`
+```
+
+## R-BoundSupply
+
+From tests/surface/reject/R-bound-root-main-index-panic.weir.
+
+```weir
+// An index's implicit `Panic` is `main`'s capability, which the root supplies with its row `{heap, block, io, halt}`.
+fn main() -> Int within realtime with Panic { let v = [1, 2, 3]; let i = 5; v[i] }
+```
+
+```text
+error[R-BoundSupply]: the root supplies `main`'s `Panic` capability `Panic` with clause row {heap,
+                      block, io, halt}
+ --> example.weir:2:39
+  |
+2 | fn main() -> Int within realtime with Panic { let v = [1, 2, 3]; let i = 5; v[i] }
+  |                                       ^^^^^
+  = {heap, block, io} is not within `realtime`
+note: `main` runs within `realtime` here
+ --> example.weir:2:25
+  |
+2 | fn main() -> Int within realtime with Panic { let v = [1, 2, 3]; let i = 5; v[i] }
+  |                         ^^^^^^^^
+```
+
+## R-Canon
+
+From tests/surface/reject/R-interp-spec-no-radix-impl.weir.
+
+```weir
+use std::string::{String};
+fn main() -> Int with Alloc {
+    let s = f"<{"ab":x}>";
+    destroy s;
+    0
+}
+```
+
+```text
+error[R-Canon]: no canonical handler of `std::string::FmtInt<Str>` serves
+                `T: canon(std::string::FmtInt)` of `std::string::int_fmt`
+ --> example.weir:3:17
+  |
+3 |     let s = f"<{"ab":x}>";
+  |                 ^^^^^^
+
+error[R-Canon]: no canonical handler of `std::string::Display<std::string::IntFmt<Str>>` serves
+                `B: canon(std::string::Display)` of `std::string::formatted`
+ --> example.weir:3:17
+  |
+3 |     let s = f"<{"ab":x}>";
+  |                 ^^^^
+  = `canon std::string::Display<std::string::IntFmt<T>>` matches it at `T = Str`, and no canonical
+    handler of `std::string::FmtInt<Str>` serves `T: canon(std::string::FmtInt)` of
+    `canon std::string::Display<std::string::IntFmt<T>>`
+
+error[R-Canon]: no canonical handler of
+                `std::string::Display<std::string::Formatted<std::string::Formatted<Str, std::string::IntFmt<Str>>, Str>>`
+                serves `T: canon(std::string::Display)` of `String::push_fmt`
+ --> example.weir:3:13
+  |
+3 |     let s = f"<{"ab":x}>";
+  |             ^
+  = `canon std::string::Display<std::string::Formatted<A, B>>` matches it at
+    `A = std::string::Formatted<Str, std::string::IntFmt<Str>>`, and no canonical handler of
+    `std::string::Display<std::string::Formatted<Str, std::string::IntFmt<Str>>>` serves
+    `A: canon(std::string::Display)` of `canon std::string::Display<std::string::Formatted<A, B>>`:
+    `canon std::string::Display<std::string::Formatted<A, B>>` matches it at
+    `B = std::string::IntFmt<Str>`, and no canonical handler of
+    `std::string::Display<std::string::IntFmt<Str>>` serves `B: canon(std::string::Display)` of
+    `canon std::string::Display<std::string::Formatted<A, B>>`:
+    `canon std::string::Display<std::string::IntFmt<T>>` matches it at `T = Str`, and no canonical
+    handler of `std::string::FmtInt<Str>` serves `T: canon(std::string::FmtInt)` of
+    `canon std::string::Display<std::string::IntFmt<T>>`
+```
+
+## R-Canonical
+
+From tests/surface/reject/R-canonical-nonlinear.weir.
+
+```weir
+// `#[on_abort = ...]` requires a linear struct
+#[on_abort = close]
+struct File: destruct {} drop { event("close") }
+fn close(f: File) { destroy f }
+fn main() {}
+```
+
+```text
+error[R-Canonical]: `#[on_abort = close]` requires a linear type
+ --> example.weir:2:1
+  |
+2 | #[on_abort = close]
+  | ^^^^^^^^^^^^^^^^^^^
+3 | struct File: destruct {} drop { event("close") }
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  = `File` already has a destruction policy
+```
+
+## R-Comptime
+
+From tests/surface/reject/R-const-fuel.weir.
+
+```weir
+// `loop {}` never ends: the evaluation exhausts the compile-time fuel
+const N: Int = loop {};
+fn main() -> Int { N }
+```
+
+```text
+error[R-Comptime]: evaluating `N` exhausts its 10 million units of fuel per `const`
+ --> example.weir:2:1
+  |
+2 | const N: Int = loop {};
+  | ^^^^^^^^^^^^^^^^^^^^^^^
+  = split the computation over several `const`s, or compute the value at start-up
+```
+
+## R-Conform
+
+From tests/surface/reject/R-conform-once-for-tail.weir.
+
+```weir
+// A `once` clause is more permissive than the `tail` op it implements (R-Conform).
+effect Get { fn get() -> Int; }
+handler Lazy for Get { once fn get() cont k { resume k(1) } }
+fn main() -> Int { with g = Lazy { g.get() } }
+```
+
+```text
+error[R-Conform]: `get` is declared `tail`
+ --> example.weir:3:24
+  |
+3 | handler Lazy for Get { once fn get() cont k { resume k(1) } }
+  |                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  = a `once` clause is more permissive or changes its outcome
+```
+
+## R-ContCapture
+
+From tests/surface/reject/R-finally-borrowed-queue-resume.weir.
+
+```weir
+// `go(&mut q)` pops a continuation through the borrow and resumes it
+effect Park { once fn park(); }
+fn go(q: &mut Queue<Unit, once>) { let k = pop(q); resume k(()) }
+handler Sched(mut q: Queue<Unit, once>) for Park {
+    once fn park() cont k { push(self.q, k) }
+    finally {
+        let q = self.q;
+        go(&mut q);
+        drop_empty(q)
+    }
+}
+fn main() { with s = Sched(queue()) { s.park(); s.park() } }
+```
+
+```text
+error[R-ContCapture]: continuation `k` is not this code's
+ --> example.weir:3:52
+  |
+3 | fn go(q: &mut Queue<Unit, once>) { let k = pop(q); resume k(()) }
+  |                                                    ^^^^^^^^^^^^
+  = only a clause or `finally` owns its handler's continuations, and not what crossed an op, call or
+    `with` boundary or is reached through a borrow
+```
+
+## R-Convert
+
+From tests/surface/reject/R-convert-narrowing-from.weir.
+
+```weir
+// `from<S, D>` accepts only lossless conversions; narrowing `u32 -> u8` is rejected
+fn main() -> u8 {
+    from::<u32, u8>(42u32)
+}
+```
+
+```text
+error[R-Convert]: `from<u32, u8>` is not lossless on every supported target (`u32` does not fit in
+                  `u8`)
+ --> example.weir:3:5
+  |
+3 |     from::<u32, u8>(42u32)
+  |     ^^^^^^^^^^^^^^^^^^^^^^
+  = use `try_from`, `wrap` or `sat`
+```
+
+## R-DropRow
+
+From tests/surface/reject/R-drop-box-free.weir.
+
+```weir
+// Destroying `Box<P>` needs free<_>, and a `Free` handler that serves no region does not supply it; `drop_it` has no `Alloc`, which would
+struct P: forget { x: Int }
+handler NoFree for Free { fn free(p: Mem) { discard p } }
+fn drop_it(b: Box<P>) { with NoFree { destroy b } }
+fn main() with Alloc { drop_it(new P { x: 1 }) }
+```
+
+```text
+error[R-DropRow]: destroying `b: Box<P>` frees its storage, which needs a `Free` capability, and
+                  none is in scope
+ --> example.weir:4:39
+  |
+4 | fn drop_it(b: Box<P>) { with NoFree { destroy b } }
+  |                                       ^^^^^^^^^
+  = add `Free` to the row (an `Alloc` includes it)
+```
+
+## R-Dyn
+
+From tests/surface/reject/R-dyn-shared-writes-capture.weir.
+
+```weir
+fn main() -> Int with Alloc {
+    let n = 0;
+    let c: Box<dyn Fn() -> Int> = || { n = n +% 1; n };
+    c()
+}
+```
+
+```text
+error[R-Dyn]: the boxed closure writes its captures (or calls a captured `dyn mut` box)
+ --> example.weir:3:35
+  |
+3 |     let c: Box<dyn Fn() -> Int> = || { n = n +% 1; n };
+  |                                   ^^^^^^^^^^^^^^^^^^^^
+  = write `dyn[…] mut` for a closure whose calls write its environment
+```
+
+## R-Edge
+
+From tests/surface/reject/R-call-once-abort.weir.
+
+```weir
+// A call that passes a `once` capability takes an A edge, and linear `t` is unguarded (R-Call, R-Edge).
+struct Tok: linear {}
+fn finish(t: Tok) { discard t }
+fn wait() with Io { readable() }
+fn main() { with LocalExecutor { let t = Tok {}; wait(); finish(t) } }
+```
+
+```text
+error[R-Edge]: `wait` may abort, and linear value `t: Tok` is live and unguarded
+ --> example.weir:5:50
+  |
+5 | fn main() { with LocalExecutor { let t = Tok {}; wait(); finish(t) } }
+  |                                                  ^^^^^^
+```
+
+## R-EnsureFact
+
+From tests/surface/reject/R-ensures-return.weir.
+
+```weir
+fn pick(n: usize) -> usize ensures result < 8 {
+    if n < 8 { n } else { 8 }
+}
+
+fn main() -> usize {
+    pick(3)
+}
+```
+
+```text
+error[R-EnsureFact]: `8` returns where the function ensures `result < 8`, and no fact here proves it
+ --> example.weir:2:27
+  |
+2 |     if n < 8 { n } else { 8 }
+  |                           ^
+  = it names only literals, and it is false of them; establish it with a dominating `if`, or return
+    a value it bounds
+```
+
+## R-EntryFact
+
+From tests/surface/reject/R-surface-bytes-index-unproved.weir.
+
+```weir
+pub fn second(b: &[u8]) -> u8 {
+    b[1]
+}
+
+fn main() -> u8 {
+    let b = [0u8; 4];
+    second(&b)
+}
+```
+
+```text
+error[R-EntryFact]: `b[1]` needs `1usize < b.len`
+ --> example.weir:2:5
+  |
+2 |     b[1]
+  |     ^^^^
+  = `byte_at` requires `i < b.len` at entry, and no fact here proves it; no fact here names `b.len`
+    beyond its type; establish it with a dominating `if`, or call a checked form
+```
+
+## R-Envelope
+
+From tests/surface/reject/R-abort-closure-envelope.weir.
+
+```weir
+// `run` calls its callback while a linear value is live, so its envelope has no A; the closure's `abort` is an A edge.
+struct Tok: linear { n: Int }
+effect E { fallible fn op() -> Int; }
+fn run(f: fn() -> Int) -> Int { let t = Tok { n: 1 }; let x = f(); discard t; x }
+handler F for E { fallible fn op() { let f = || { abort(5) }; run(f) } }
+fn main() -> Int { with F { op() } }
+```
+
+```text
+error[R-Envelope]: the callback passed for `f` takes edges {A}, outside `run`'s envelope {S}
+ --> example.weir:5:63
+  |
+5 | handler F for E { fallible fn op() { let f = || { abort(5) }; run(f) } }
+  |                                                               ^^^^^^
+```
+
+## R-Envelope-Decl
+
+From tests/surface/reject/R-env-decl.weir.
+
+```weir
+// A `pub fn` whose callback parameter needs a narrower envelope than `{A, S}` must declare it (R-Envelope-Decl).
+effect Db { fn log(m: Str); }
+handler DbLog for Db { fn log(m: Str) { event(m) } }
+// `Tx` designates no canonical abort consumer: one would guard `tx` implicitly (surface.md §9.6)
+struct Tx: linear {}
+fn begin() -> Tx with Db { Db.log("begin"); Tx {} }
+fn commit(tx: Tx) with Db { Db.log("commit"); discard tx }
+fn rollback(tx: Tx) with Db { Db.log("rollback"); discard tx }
+fn parse(x: Int) -> Int with t: Throw { if x < 0 { t.throw("bad input") } else { x } }
+pub fn with_tx(f: fn(Int) -> Int) -> Int with Db any {
+    let tx = begin();
+    let r = f(1);
+    commit(tx);
+    r
+}
+fn main() -> Int with Panic { with DbLog { with_tx(|x| x + 1) } }
+```
+
+```text
+error[R-Envelope-Decl]: pub `with_tx` must declare the envelope of `f`
+  --> example.weir:10:16
+   |
+10 | pub fn with_tx(f: fn(Int) -> Int) -> Int with Db any {
+   |                ^^^^^^^^^^^^^^^^^
+   = its inferred envelope {S} does not include {A, S}
+```
+
+## R-Escape
+
+From tests/surface/reject/R-borrow-param-origin.weir.
+
+```weir
+// A result borrowing a by-value parameter dangles once the call returns
+fn bad(x: Int) -> &Int { &x }
+fn main() -> Int { let b = bad(1); *b }
+```
+
+```text
+error[R-Escape]: the result of `bad` borrows parameter `x`, which ends with the call
+ --> example.weir:2:26
+  |
+2 | fn bad(x: Int) -> &Int { &x }
+  |                          ^^
+```
+
+## R-FFI-Unwind
+
+From tests/surface/reject/R-abort-closure-extern-c.weir.
+
+```weir
+// A closure written in the clause carries its `abort`, which cannot cross a plain "C" frame.
+effect E { fallible fn op() -> Int; }
+extern "C" fn call(f: fn() -> Int) -> Int { f() }
+handler F for E { fallible fn op() { let f = || -> Int { abort(5) }; call(f) } }
+fn main() -> Int { with F { op() } }
+```
+
+```text
+error[R-FFI-Unwind]: callback `f` passed to extern "C" `call` may abort
+ --> example.weir:4:70
+  |
+4 | handler F for E { fallible fn op() { let f = || -> Int { abort(5) }; call(f) } }
+  |                                                                      ^^^^^^^
+  = an A edge cannot cross a plain "C" frame (declare "C-unwind")
+```
+
+## R-Forget
+
+From tests/surface/reject/R-discard-box.weir.
+
+```weir
+// `discard` consumes only linear values: a box would leave its storage without free⟨r⟩.
+struct P: forget { x: Int }
+fn main() -> Int with Alloc { let a = arena(); let b = with a { new P { x: 1 } }; discard b; 1 }
+```
+
+```text
+error[R-Forget]: `discard` consumes only a linear value
+ --> example.weir:3:83
+  |
+3 | fn main() -> Int with Alloc { let a = arena(); let b = with a { new P { x: 1 } }; discard b; 1 }
+  |                                                                                   ^^^^^^^^^
+  = `Box<P> in a` is not linear: use `destroy`, or `forget` for a `forget` type
+```
+
+## R-HandOut
+
+From tests/surface/reject/R-clause-param-to-with.weir.
+
+```weir
+// The `once` clause parks the body and returns its borrow parameter as the `with`'s value, which outlives the body's frames.
+effect P { once fn park(x: &Int); }
+handler H(mut q: Queue<Unit, once>) for P {
+    once fn park(x: &Int) cont k { push(self.q, k); x }
+    finally { let k = pop(self.q); cancel k; drop_empty(self.q) }
+}
+fn main() -> Int { let w = 7; let r = with H(queue()) { let z = 5; park(&z); &w }; *r }
+```
+
+```text
+error[R-HandOut]: the value of `once` clause `park`, the `with`'s, outlives this code, and it
+                  borrows the perform site's frame, which ends first
+ --> example.weir:4:53
+  |
+4 |     once fn park(x: &Int) cont k { push(self.q, k); x }
+  |                                                     ^
+```
+
+## R-Held
+
+From tests/surface/reject/R-held-task-not-cross.weir.
+
+```weir
+effect Exec {
+    fn spawn(f: held fn());
+}
+
+handler Loop(s: Slots<Unit, once>): shared for Exec {
+    fn spawn(f: fn()) {
+        slot_push_ready(self.s, task(f))
+    }
+    finally {
+        loop {
+            if slot_next(self.s) {
+                let k = slot_take(self.s);
+                resume k(());
+                slot_done(self.s)
+            } else {
+                break
+            }
+        }
+        slot_drop(self.s)
+    }
+}
+
+fn main() with Alloc {
+    with Loop(slots()) {
+        spawn(|| event("a"))
+    }
+}
+```
+
+```text
+error[R-Held]: `task(f)` is written only in a clause of a `cross` handler, and this one is not
+ --> example.weir:7:33
+  |
+7 |         slot_push_ready(self.s, task(f))
+  |                                 ^^^^^^^
+  = only a `cross` handler's perform site checks that the task may run on another thread (add
+    `cross`)
+```
+
+## R-Home
+
+From tests/surface/reject/R-region-shadowed-owner.weir.
+
+```weir
+// A shadowing `let a = arena()` is a new region; `l.to = other` stores into the wrong home.
+struct P: forget { x: Int }
+struct Link: forget { to: Ref<P> }
+fn main() -> Int with Alloc {
+    let a = arena();
+    let first = alloc_ref(a, P { x: 1 });
+    let l = alloc_ref(a, Link { to: first });
+    { let a = arena(); let other = alloc_ref(a, P { x: 2 }); l.to = other; () };
+    l.to.x
+}
+```
+
+```text
+error[R-Home]: field `to: Ref<P> in a#2` is in region `a#2`, but the value's home is `a`
+ --> example.weir:8:69
+  |
+8 |     { let a = arena(); let other = alloc_ref(a, P { x: 2 }); l.to = other; () };
+  |                                                                     ^^^^^
+  = `a#2` is the region of an inner `a`, which shadows an outer `a`
+```
+
+## R-Init
+
+From tests/surface/reject/R-surface-init-read.weir.
+
+```weir
+struct S {
+    a: i64,
+    b: i64,
+}
+
+fn main() -> i64 {
+    let s: S;
+    s.a = 1;
+    s.a
+}
+```
+
+```text
+error[R-Init]: `s.a` is read before it is initialised
+ --> example.weir:9:5
+  |
+9 |     s.a
+  |     ^^^
+```
+
+## R-IntLit
+
+From tests/surface/reject/R-bytes-array-list-range.weir.
+
+```weir
+fn main() -> Int {
+    let a: [u8; 3] = [1, 2, 300];
+    if a[0] == 1u8 { 1 } else { 0 }
+}
+```
+
+```text
+error[R-IntLit]: integer literal `300` is out of range for `u8` (0..=255)
+ --> example.weir:2:29
+  |
+2 |     let a: [u8; 3] = [1, 2, 300];
+  |                             ^^^
+```
+
+## R-Invariant
+
+From tests/surface/reject/R-surface-invariant-write.weir.
+
+```weir
+struct Span: forget copy invariant lo <= hi {
+    lo: usize,
+    hi: usize,
+}
+
+pub fn clobber(s: &mut Span) {
+    s.hi = 0;
+}
+
+fn main() -> Int {
+    0
+}
+```
+
+```text
+error[R-Invariant]: this write may break `Span`'s invariant `lo <= hi`
+ --> example.weir:7:5
+  |
+7 |     s.hi = 0;
+  |     ^^^^^^^^
+  = the facts here do not entail it
+```
+
+## R-Kinds
+
+From tests/surface/reject/R-copy-destruct.weir.
+
+```weir
+// `copy` implies `forget`, so `destruct copy` is rejected (R-Kinds).
+struct C: destruct copy { x: Int }
+fn main() { () }
+```
+
+```text
+error[R-Kinds]: bitcopy `C` must be `forget` with no drop glue
+ --> example.weir:2:1
+  |
+2 | struct C: destruct copy { x: Int }
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+```
+
+## R-Linear
+
+From tests/surface/reject/R-project-temporary-linear.weir.
+
+```weir
+// Projecting `v` out of a linear temporary consumes it only in part
+struct L: linear { v: Int }
+fn make() -> L { L { v: 1 } }
+fn main() -> Int { make().v }
+```
+
+```text
+error[R-Linear]: projecting `v` out of a temporary `L` consumes it only in part
+ --> example.weir:4:20
+  |
+4 | fn main() -> Int { make().v }
+  |                    ^^^^^^^^
+```
+
+## R-Loan
+
+From tests/surface/reject/R-resume-value-state-loan.weir.
+
+```weir
+// `p` borrows the state through `peek`'s `resume` value and is live across `h.bump()`
+effect Rd { once fn peek() -> &Int; fn bump(); }
+handler H(mut n: Int) for Rd with Panic { once fn peek() cont k { resume k(&self.n) } fn bump() { self.n += 1 } }
+fn main() -> Int with Panic { with h = H(1) { let p = h.peek(); h.bump(); *p } }
+```
+
+```text
+error[R-Loan]: `p` borrows the state of `h`, which this use may enter a clause of while the borrow
+               is held
+ --> example.weir:4:65
+  |
+4 | fn main() -> Int with Panic { with h = H(1) { let p = h.peek(); h.bump(); *p } }
+  |                                                                 ^^^^^^^^
+```
+
+## R-Migrate
+
+From tests/surface/reject/R-migrate-closure.weir.
+
+```weir
+// A closure's S edge through a `strict` executor keeps the policy at its call (R-Migrate)
+fn main() -> Int with Alloc { with io = WorkStealing { let c = rc(1); let w = || { io.readable() }; w(); *c } }
+```
+
+```text
+error[R-Migrate]: `io.readable` may suspend under the `strict` migrating handler of `io`, and the
+                  suspension state holds non-portable `c: Rc<Int> in heap`
+ --> example.weir:2:84
+  |
+2 | ...); let w = || { io.readable() }; w(); *c } }
+  |                    ^^^^^^^^^^^^^
+```
+
+## R-NoMove
+
+From tests/surface/reject/R-fix-move.weir.
+
+```weir
+// A `fix` struct value cannot be moved after it is constructed.
+struct Pinned: forget fix { n: Int }
+fn main() -> Int { let p = Pinned { n: 1 }; let q = p; q.n }
+```
+
+```text
+error[R-NoMove]: `p: Pinned` is `fix`; it cannot be moved after construction
+ --> example.weir:3:53
+  |
+3 | fn main() -> Int { let p = Pinned { n: 1 }; let q = p; q.n }
+  |                                                     ^
+```
+
+## R-NoReentry
+
+From tests/surface/reject/R-cap-self-backing.weir.
+
+```weir
+// A `with` cannot pass its own capability to its handler constructor (R-NoReentry).
+handler ArenaOver for Alloc in up with up: Alloc { fallible fn alloc(l: Layout) { up.alloc(l) } fn free(p: Mem) { up.free(p) } fn resize(p: &mut Mem, l: Layout) { up.resize(p, l) } }
+fn main() -> Int { with a = ArenaOver[a] { 1 } }
+```
+
+```text
+error[R-NoReentry]: `ArenaOver` is given `a`, the capability it is creating, which it cannot be
+                    given
+ --> example.weir:3:20
+  |
+3 | fn main() -> Int { with a = ArenaOver[a] { 1 } }
+  |                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+```
+
+## R-OnAbort
+
+From tests/surface/reject/R-retire-block-edge.weir.
+
+```weir
+// An abort to an outer handler escapes the `with` of a handler whose state holds a box, and with it the `on_abort` block
+effect Db { fn log(m: Str); }
+handler DbLog for Db { fn log(m: Str) { event(m) } }
+#[on_abort = rollback]
+struct Tx: linear {}
+fn begin() -> Tx with Db { log("begin"); Tx {} }
+fn commit(tx: Tx) with Db { log("commit"); discard tx }
+fn rollback(tx: Tx) with Db { log("rollback"); discard tx }
+struct N: forget { x: Int }
+effect K { fn k(); }
+handler Keep(b: Box<N>) for K with f: Free { fn k() {} finally { let b = self.b; destroy b } }
+fn main() with Throw, Alloc {
+    with DbLog {
+        let tx = begin();
+        throw("boom") on_abort {
+            rollback(tx);
+            with k = Keep(new N { x: 1 }) { throw("x") }
+        };
+        commit(tx)
+    }
+}
+```
+
+```text
+error[R-OnAbort]: `Throw.throw` is an A edge (`throw: raise`)
+  --> example.weir:17:45
+   |
+17 |             with k = Keep(new N { x: 1 }) { throw("x") }
+   |                                             ^^^^^^^^^^
+   = cleanup cannot unwind (handle the abort inside the block, or use a terminal capability)
+note: in this `on_abort` block
+  --> example.weir:15:32
+   |
+15 |         throw("boom") on_abort {
+   |                                ^
+...
+18 |         };
+   |         ^
+```
+
+## R-OverflowFact
+
+From tests/surface/reject/R-const-fact-overflow.weir.
+
+```weir
+// A-const-fact-term with `LIMIT = 210`: `49 + 210` leaves `u8`, and the fact fragment cannot prove the addition
+const LIMIT: u8 = 210;
+fn bump(x: u8) -> u8 { if x < 50 { x + LIMIT } else { x } }
+fn main() -> u8 { bump(49) }
+```
+
+```text
+error[R-OverflowFact]: `+` may overflow
+ --> example.weir:3:36
+  |
+3 | fn bump(x: u8) -> u8 { if x < 50 { x + LIMIT } else { x } }
+  |                                    ^^^^^^^^^
+  = no fact keeps `x` below the top of the range of `u8`; the facts here about `x`: x <= 49, which
+    keep `x + 1` in range, not `x + 210`; put `Panic` in the row to trap instead, use a wrapping or
+    `checked_` form, or establish it with a dominating `if`
+help: add `Panic` to the row of `bump`
+  |
+3 | fn bump(x: u8) -> u8 with Panic { if x < 50 { x + LIMIT } else { x } }
+  |                      +++++++++++
+```
+
+## R-Owner
+
+From tests/surface/reject/R-alloc-other-region-active.weir.
+
+```weir
+// `s.alloc` taken inside `with t { … }` for a different region `t`: activation is per region.
+struct P: forget { x: Int }
+fn main() with Alloc { let s = arena(); let t = arena(); let b = with t { new[s.alloc] P { x: 1 } }; destroy b }
+```
+
+```text
+error[R-Owner]: `s.alloc` is ambient only inside `with s { … }`
+ --> example.weir:3:79
+  |
+3 | ... = with t { new[s.alloc] P { x: 1 } }; destroy b }
+  |                    ^^^^^^^
+```
+
+## R-PanicSite
+
+From tests/surface/reject/R-int-div-unproved.weir.
+
+```weir
+// `/` on `Int` under a declared empty row requires a `Panic` capability (R-PanicSite).
+pub fn avg(total: Int, count: Int) -> Int {
+    div[](total, count)
+}
+fn main() -> Int {
+    avg(10, 0)
+}
+```
+
+```text
+error[R-PanicSite]: `div` may panic, so it needs a `Panic` capability
+ --> example.weir:3:5
+  |
+3 |     div[](total, count)
+  |     ^^^^^^^^^^^^^^^^^^^
+  = add `Panic` to the row; or use `+%`/`-%`/`*%`, `saturating_*`, `checked_*`, `match` on `Option`,
+    or `gen_live(p, g)` for a panic-free form
+```
+
+## R-Par
+
+From tests/surface/reject/R-par-handler-not-cross.weir.
+
+```weir
+effect Work {
+    fn run() -> Int;
+}
+
+handler Sum: shared for Work with Panic, th: Threads, Lock {
+    fn run() {
+        let total = mutex(0);
+        par[th] i in 0..2 {
+            total.with_lock(|t| { *t += i + 1 });
+        }
+        total.with_lock(|t| *t)
+    }
+}
+
+fn main() -> Int with Panic, Threads, Lock {
+    with Sum { run() }
+}
+```
+
+```text
+error[R-Par]: `par` is written only in a `cross` handler, and `Sum` is not
+  --> example.weir:8:9
+   |
+ 8 |         par[th] i in 0..2 {
+   |         ^^^^^^^^^^^^^^^^^^^
+ 9 |             total.with_lock(|t| { *t += i + 1 });
+10 |         }
+   |         ^
+   = its branches run its clauses on several threads (add `cross`)
+```
+
+## R-Path
+
+From tests/surface/reject/R-fs-path-without-dir.weir.
+
+```weir
+// `op_openat(&f, 1)` names a file by a path alone, with no directory to resolve it beneath.
+fn main() -> Int with Sys, Panic {
+    let f = [0u8; 1];
+    f.put_str(0, "f");
+    match sys_run(op_openat(&f, 1)) {
+        Ok(fd) => {
+            sys_run(op_close(fd));
+            0
+        },
+        Err(e) => e,
+    }
+}
+```
+
+```text
+error[R-Path]: `op_openat` takes 3 operands, 2 given
+ --> example.weir:5:19
+  |
+5 |     match sys_run(op_openat(&f, 1)) {
+  |                   ^^^^^^^^^^^^^^^^
+  = the directory `&Fd` its path resolves beneath, then the path; no op names a file by a path alone
+```
+
+## R-Reflect
+
+From tests/surface/reject/R-reflect-invariant.weir.
+
+```weir
+// `Span` declares an invariant a field-by-field `DeriveDecode` could break.
+trait Decode {
+    fn decode(n: Int) -> Self with Throw;
+}
+
+impl Decode for Int {
+    fn decode(n: Int) -> Int with Throw {
+        if n == 0 { throw("zero") } else { n }
+    }
+}
+
+impl DeriveDecode<T: reflect struct(Decode)> Decode for T {
+    fn decode(n: Int) -> T with Throw {
+        T { [f]: f::decode(n) }
+    }
+}
+
+struct Span: copy invariant lo <= hi {
+    lo: Int,
+    hi: Int,
+}
+
+impl Decode for Span = DeriveDecode;
+
+fn main() -> Int {
+    0
+}
+```
+
+```text
+error[R-Reflect]: `Span` does not satisfy `T: reflect struct(Decode)` of handler `DeriveDecode`
+  --> example.weir:23:24
+   |
+23 | impl Decode for Span = DeriveDecode;
+   |                        ^^^^^^^^^^^^
+   = `Span` declares an `invariant`, which code over abstract fields cannot establish
+```
+
+## R-RegionRef
+
+From tests/surface/reject/R-arena-queue.weir.
+
+```weir
+// a queue owns continuations (needs_drop), so an arena cannot hold it
+fn main() with Alloc { let a = arena(); let _r = alloc_ref(a, queue()); }
+```
+
+```text
+error[R-RegionRef]: arena `a` runs no destructors and frees no boxes, and `Queue<_, _>` must be
+                    destroyed (use `tracked_arena`, or `leak_ref` for a `forget` type)
+ --> example.weir:2:50
+  |
+2 | fn main() with Alloc { let a = arena(); let _r = alloc_ref(a, queue()); }
+  |                                                  ^^^^^^^^^^^^^^^^^^^^^
+```
+
+## R-Residual
+
+From tests/surface/reject/R-rt-diverge.weir.
+
+```weir
+// Unbounded recursion performs `diverge`, which `realtime` excludes.
+fn spin() -> Int within realtime { spin() +% 1 }
+fn main() -> Int { spin() }
+```
+
+```text
+error[R-Residual]: the residual row of `spin` contains `diverge`, which `realtime` excludes
+ --> example.weir:2:36
+  |
+2 | fn spin() -> Int within realtime { spin() +% 1 }
+  |                                    ^^^^^^
+note: `spin` runs within `realtime` here
+ --> example.weir:2:25
+  |
+2 | fn spin() -> Int within realtime { spin() +% 1 }
+  |                         ^^^^^^^^
+```
+
+## R-ShapeStable
+
+From tests/surface/reject/R-exit-region-option-list-shape.weir.
+
+```weir
+// Borrowing into `n.next`'s `Some(next_ref)` payload through `n: Ref<Node> in r` (a non-unique path) is rejected by R-ShapeStable
+struct Node: forget { val: Int, next: Option<Ref<Node>> }
+
+fn step_bad<r>(n: Ref<Node> in r) -> Int {
+    match &n.next {
+        Some(next_ref) => {
+            n.next = None;
+            (*next_ref).val
+        },
+        None => 0,
+    }
+}
+
+fn main() -> Int with Alloc {
+    let r = arena();
+    let n2 = alloc_ref(r, Node { val: 20, next: None });
+    let n1 = alloc_ref(r, Node { val: 10, next: Some(n2) });
+    step_bad(n1)
+}
+```
+
+```text
+error[R-ShapeStable]: cannot borrow into an enum payload through a non-unique path (a `Ref<T>`, or
+                      `shared` handler state)
+ --> example.weir:6:9
+  |
+6 |         Some(next_ref) => {
+  |         ^^^^^^^^^^^^^^
+  = another alias could change the variant
+```
+
+## R-SharedState
+
+From tests/surface/reject/R-shared-state-cell-peek.weir.
+
+```weir
+// R-SharedState clause 8 (decisions 8061, 8065): every clause of a `shared` handler may write a `mut` field in place, so none borrows it; `peek` reads it by copy, or lends a field declared without `mut` (A-shared-state-cell-peek-copy). As `Cell<T>` in Rust is read and replaced by value, never borrowed. A type rule: nothing writes `n` while `p` is held here, and no monitor fires.
+effect Counter { fn peek() -> &Int; fn bump(); }
+handler C(mut n: Int): shared for Counter {
+    fn peek() { &self.n }
+    fn bump() { self.n = self.n +% 1; }
+}
+fn main() -> Int {
+    with c = C(1) {
+        c.bump();
+        let p = c.peek();
+        *p
+    }
+}
+```
+
+```text
+error[R-SharedState]: this borrows `self.n`, a `mut` field of a `shared` receiver's state, which
+                      every clause of the instance may write in place
+ --> example.weir:4:17
+  |
+4 |     fn peek() { &self.n }
+  |                 ^^^^^^^
+  = read it by copy and write it by assignment or `replace`, or declare it without `mut` or the
+    receiver exclusive
+```
+
+## R-Spawn
+
+From tests/surface/reject/R-share-excl.weir.
+
+```weir
+// An `excl` token is affine; a task may run on another thread
+use std::task::{Pool};
+effect Log { fn log(m: Str); }
+handler CountingLog(mut n: Int) for Log with Panic { fn log(m: Str) { self.n += 1; event(m) } }
+fn main() with Panic, Alloc, Reactor, Sys, Threads {
+    with ctr = CountingLog(0) {
+        with Pool(slots(), 2, atomic(false)) { spawn(|| ctr.log("hi")) }
+    }
+}
+```
+
+```text
+error[R-Spawn]: the child may start on another thread, and it captures `ctr`, a non-portable `Log`
+                token (its handler has fields and an exclusive receiver, and its clauses write its
+                state plainly; R-ShareCap, R-SharedState)
+ --> example.weir:7:48
+  |
+7 |         with Pool(slots(), 2, atomic(false)) { spawn(|| ctr.log("hi")) }
+  |                                                ^^^^^^^^^^^^^^^^^^^^^^^
+```
+
+## R-Store
+
+From tests/surface/reject/R-clause-store-local.weir.
+
+```weir
+// The clause stores a borrow of its by-value parameter through its `&mut` parameter.
+struct S: forget { r: &Int }
+effect Put { fn put(dst: &mut S, v: Int); }
+handler H for Put { fn put(dst: &mut S, v: Int) { dst.r = &v; } }
+fn main() -> Int {
+    let z = 0;
+    let s = S { r: &z };
+    with H { put(&mut s, 5); *s.r }
+}
+```
+
+```text
+error[R-Store]: clause `put` may store a borrow of `v` through parameter `dst`, into storage that
+                outlives the clause
+ --> example.weir:4:51
+  |
+4 | handler H for Put { fn put(dst: &mut S, v: Int) { dst.r = &v; } }
+  |                                                   ^^^^^^^^^^
+```
+
+## R-TypeBound
+
+From tests/surface/reject/R-option-unwrap-or-owning-default.weir.
+
+```weir
+use std::string::{String};
+
+fn main() -> usize with Alloc {
+    let o: Option<String> = None;
+    let d = String::new();
+    let s = o.unwrap_or(d);
+    s.byte_len()
+}
+```
+
+```text
+error[R-TypeBound]: destroying `String in heap` runs the drop glue of `std::buf::Buf`, which needs
+                    `Free in heap`, which `T`'s `drops` bound on `Option::unwrap_or` does not supply
+ --> example.weir:6:13
+  |
+6 |     let s = o.unwrap_or(d);
+  |             ^^^^^^^^^^^^^^
+```
+
+## R-UnsafeScope
+
+From tests/surface/reject/R-unsafe-surface-raw-outside.weir.
+
+```weir
+fn main() -> u64 with Alloc {
+    let p = alloc_raw::<u64>(1usize);
+    ptr_read(p)
+}
+```
+
+```text
+error[R-UnsafeScope]: `ptr_read` may break memory safety: write it inside `unsafe { … }`
+ --> example.weir:3:5
+  |
+3 |     ptr_read(p)
+  |     ^^^^^^^^^^^
+```
+
+## R-UnusedCap
+
+From tests/surface/reject/R-unused-cap-main.weir.
+
+```weir
+// `main`'s root grant is judged too: it never panics, so its `Panic` is authority it does not need.
+fn main() -> Int with Panic {
+    4
+}
+```
+
+```text
+error[R-UnusedCap]: `main` declares `Panic` and never uses it
+ --> example.weir:2:23
+  |
+2 | fn main() -> Int with Panic {
+  |                       ^^^^^
+  = nothing in its code performs on it, supplies it or captures it, and its signature does not need
+    it
+help: delete the unused `Panic`
+  |
+2 | fn main() -> Int {
+```
+
+## S-Cap
+
+From tests/surface/reject/R-box-value-no-alloc.weir.
+
+```weir
+fn f() -> Int { let b = Box::new(1); *b }
+fn main() -> Int with Alloc { f() }
+```
+
+```text
+error[S-Cap]: no `Alloc` capability in scope
+ --> example.weir:1:25
+  |
+1 | fn f() -> Int { let b = Box::new(1); *b }
+  |                         ^^^^^^^^^^^
+help: add `Alloc` to the row of `f`
+  |
+1 | fn f() -> Int with Alloc { let b = Box::new(1); *b }
+  |               +++++++++++
+```
+
+## S-Coherence
+
+From tests/surface/reject/R-surface-oncecell-impl-outside-home.weir.
+
+```weir
+use std::cell::{OnceCell};
+impl<T> OnceCell<T> {
+    fn peek(&self) -> Bool { match self.get() { Some(_) => true, None => false } }
+}
+fn main() -> Int { 0 }
+```
+
+```text
+error[S-Coherence]: inherent `impl` must be written in the module of its type
+ --> example.weir:2:1
+  |
+2 | impl<T> OnceCell<T> {
+  | ^^^^^^^^^^^^^^^^^^^^^
+3 |     fn peek(&self) -> Bool { match self.get() { Some(_) => true, None => false } }
+4 | }
+  | ^
+```
+
+## S-EffectGeneric
+
+From tests/surface/reject/R-foreign-generic-handler.weir.
+
+```weir
+effect Desc {
+    fn close(fd: i32) -> i32;
+}
+
+handler Trace<E: effect>: link for E with E {
+    fn _<A, R>(op: Op, args: A) -> R {
+        forward(args)
+    }
+}
+
+fn main() -> Int {
+    0
+}
+```
+
+```text
+error[S-EffectGeneric]: effect-generic handler `Trace` is no `link` handler
+ --> example.weir:5:27
+  |
+5 | handler Trace<E: effect>: link for E with E {
+  |                           ^^^^
+  = the root supplies a foreign effect one handler of that effect
+```
+
+## S-Match
+
+From tests/surface/reject/S-match-fact-guard-bound-twice.weir.
+
+```weir
+// A guard's pattern binds a name once, as a `let`'s does
+fn f(k: usize) -> Option<(usize, usize)> ensures Some((i, i)) => i < 3 { if k < 2 { Some((1, 2)) } else { None } }
+fn main() -> usize { 0 }
+```
+
+```text
+error[S-Match]: `i` is bound twice in one pattern
+ --> example.weir:2:59
+  |
+2 | ...nsures Some((i, i)) => i < 3 { if k < 2 { Some((1, 2)) } else { None } }
+  |                    ^
+```
+
+## S-Module
+
+From tests/surface/reject/R-module-missing.weir.
+
+```weir
+use nosuch;
+fn main() -> Int { 42 }
+```
+
+```text
+error[S-Module]: cannot load module `nosuch` (nosuch.weir)
+ --> example.weir:1:1
+  |
+1 | use nosuch;
+  | ^^^^^^^^^^^
+```
+
+## S-Name
+
+From tests/surface/reject/S-name-index-unknown-once.weir.
+
+```weir
+fn main() -> Int { nope[0] }
+```
+
+```text
+error[S-Name]: `nope` is not in scope
+ --> example.weir:1:20
+  |
+1 | fn main() -> Int { nope[0] }
+  |                    ^^^^
+```
+
+## S-Parse
+
+From tests/surface/reject/S-parse-type-alias.weir.
+
+```weir
+type Id = u64;
+
+fn main() -> Int { 0 }
+```
+
+```text
+error[S-Parse]: Weir has no type aliases: write the type itself, or a struct wrapping it
+ --> example.weir:1:1
+  |
+1 | type Id = u64;
+  | ^^^^
+```
+
+## S-Type
+
+From tests/surface/reject/R-bytes-repeat-over-max.weir.
+
+```weir
+fn main() -> usize { let b = [0u8; 2000000]; b.len() }
+```
+
+```text
+error[S-Type]: `[u8; 2000000]` exceeds the byte array limit of 1048576
+ --> example.weir:1:36
+  |
+1 | fn main() -> usize { let b = [0u8; 2000000]; b.len() }
+  |                                    ^^^^^^^
+```
+
+## S-Unsafe
+
+From tests/surface/reject/R-unsafe-surface-scope-end-drop.weir.
+
+```weir
+struct S: destruct { v: Int } drop { event("drop") }
+
+fn main() -> Int {
+    unsafe {
+        let s = S { v: 1 };
+        s.v
+    }
+}
+```
+
+```text
+error[S-Unsafe]: inside `unsafe { … }` nothing is destroyed implicitly, and `s` would be destroyed
+                 here
+ --> example.weir:7:5
+  |
+7 |     }
+  |     ^
+  = write `destroy s` where it should end, or move it, so the destructions `unsafe` code runs are
+    written in it
+```
+
+## S-Unwind
+
+From tests/surface/reject/R-unwind-closure-move-before-abort.weir.
+
+```weir
+struct S { v: Int } drop { event("drop") }
+fn consume(s: S) -> Int { s.v }
+fn take_fn(f: fn() -> Int, x: Int) -> Int { f() +% x }
+fn fail() -> Int with Throw { throw("err") }
+fn main() -> Int with Throw {
+    let a = S { v: 1 };
+    take_fn(|| -> Int { consume(a) }, fail())
+}
+```
+
+```text
+error[S-Unwind]: bind the call that may abort before moving `a`
+ --> example.weir:7:13
+  |
+7 |     take_fn(|| -> Int { consume(a) }, fail())
+  |             ^^^^^^^^^^^^^^^^^^^^^^^^
+```
+
+## W-Abort
+
+From tests/surface/reject/R-abort-tail-clause.weir.
+
+```weir
+// A `tail` clause cannot `abort`: only a `fallible` clause has an abort exit
+effect Get { fn get() -> Int; }
+handler H for Get { fn get() { abort(1) } }
+fn main() -> Int { with g = H { g.get() } }
+```
+
+```text
+error[W-Abort]: `abort` is used only in `fallible` clauses
+ --> example.weir:3:32
+  |
+3 | handler H for Get { fn get() { abort(1) } }
+  |                                ^^^^^^^^
+```
+
+## W-Align
+
+From tests/surface/reject/R-align-surface-not-pow2.weir.
+
+```weir
+enum Tag: copy align(48) {
+    X(u8),
+    Y,
+}
+fn main() -> Int {
+    match Tag::Y {
+        Tag::X(n) => Int::from(n),
+        Tag::Y => 0,
+    }
+}
+```
+
+```text
+error[W-Align]: `align(48)`: an alignment is a power of two from 1 to 4096
+ --> example.weir:1:16
+  |
+1 | enum Tag: copy align(48) {
+  |                ^^^^^^^^^
+```
+
+## W-Arity
+
+From tests/surface/reject/R-row-copy-method-call-arity.weir.
+
+```weir
+use std::iter::Iterator;
+
+struct Square {
+    side: Int,
+}
+
+impl Square {
+    fn area(&self) -> Int {
+        self.side *% self.side
+    }
+}
+
+fn total<I: Iterator<Item = Int>>(it: &mut I, s: &Square) -> Int with I::E {
+    let t = 0;
+    while let Some(x) = it.next() {
+        t = t +% x;
+    }
+    t +% s.area(2)
+}
+
+fn main() -> Int {
+    let s = Square { side: 2 };
+    let it = (0..3).iter();
+    total(&mut it, &s)
+}
+```
+
+```text
+error[W-Arity]: method `Square::area` takes 0 arguments, 1 given
+  --> example.weir:18:10
+   |
+18 |     t +% s.area(2)
+   |          ^^^^^^^^^
+
+error[W-Arity]: method `Square::area` takes 0 arguments, 1 given
+  --> example.weir:24:5
+   |
+24 |     total(&mut it, &s)
+   |     ^^^^^^^^^^^^^^^^^^
+note: in `total` at `I::E` = {}
+  --> example.weir:24:5
+   |
+24 |     total(&mut it, &s)
+   |     ^^^^^^^^^^^^^^^^^^
+```
+
+## W-ClosureBorrow
+
+From tests/surface/reject/R-closure-borrow-with-lock-once.weir.
+
+```weir
+fn main() -> Int with Lock {
+    let m = mutex(0);
+    let _r = m.with_lock(|n| n);
+    1
+}
+```
+
+```text
+error[W-ClosureBorrow]: `with_lock` callback cannot return `&mut Int`, which can hold a borrow
+ --> example.weir:3:26
+  |
+3 |     let _r = m.with_lock(|n| n);
+  |                          ^^^^^
+```
+
+## W-Const
+
+From tests/surface/reject/R-const-type-box.weir.
+
+```weir
+// A `Box` is not frozen: the value would hold storage in `ct`, which ends with the evaluation
+struct P: forget { x: Int }
+const B: Box<P> = new P { x: 1 };
+fn main() -> Int { 1 }
+```
+
+```text
+error[W-Const]: `B` has type `Box<P>`, which is not frozen
+ --> example.weir:3:10
+  |
+3 | const B: Box<P> = new P { x: 1 };
+  |          ^^^^^^
+  = a `const` is `Unit`, `Bool`, `char`, an integer, a float, `Str`, `[u8; n]`, `&[u8]`, or an
+    array, or a `forget` struct or enum without a home, whose elements and fields are frozen; build
+    the value where it is used, in a function `fn b()` returning `Box<P>`, or in a local
+```
+
+## W-Cont
+
+From tests/surface/reject/R-cont-binder-missing.weir.
+
+```weir
+// A `once` clause must bind its continuation (`cont k`).
+effect Park { once fn park(); }
+handler H for Park { once fn park() { () } }
+fn main() { with p = H { p.park() } }
+```
+
+```text
+error[W-Cont]: a `once` clause needs a continuation binder (`cont k`)
+ --> example.weir:3:22
+  |
+3 | handler H for Park { once fn park() { () } }
+  |                      ^^^^^^^^^^^^^^^^^^^^^
+```
+
+## W-Exit
+
+From tests/surface/reject/R-closure-exit-break.weir.
+
+```weir
+use std::fun::{};
+
+fn apply<F: Fn(Int) -> Option<Int>>(f: F, x: Int) -> Option<Int> with F::E {
+    f(x)
+}
+
+fn call_back(x: Int, f: fn(Int) -> Option<Int>) -> Option<Int> {
+    f(x)
+}
+
+fn main() -> Int {
+    let t = 0;
+    for i in 0..3 {
+        t = t +% apply(|x| {
+            if x > 1 { break };
+            Some(x)
+        }, i).unwrap_or(0);
+        t = t +% call_back(i, |x| {
+            if x > 1 { continue };
+            Some(x)
+        }).unwrap_or(0);
+    }
+    t
+}
+```
+
+```text
+error[W-Exit]: `continue` is outside any `loop` in this body
+  --> example.weir:19:24
+   |
+19 |             if x > 1 { continue };
+   |                        ^^^^^^^^
+
+error[W-Exit]: `break` is outside any `loop` in this body
+  --> example.weir:15:24
+   |
+15 |             if x > 1 { break };
+   |                        ^^^^^
+```
+
+## W-ExplicitDrop
+
+From tests/surface/reject/R-project-temporary-box.weir.
+
+```weir
+// Projecting `v` out of a fresh box drops the box, so its storage is never reclaimed by `free` (W-ExplicitDrop).
+struct P: forget { v: Int }
+fn main() -> Int with Alloc {
+    (new P { v: 1 }).v
+}
+```
+
+```text
+error[W-ExplicitDrop]: `(new P { v: 1 }).v` reads `v` out of a temporary `Box<P> in heap` it never
+                       binds, which drops the rest without `destroy`
+ --> example.weir:4:5
+  |
+4 |     (new P { v: 1 }).v
+  |     ^^^^^^^^^^^^^^^^^^
+  = bind the value first (`let v = …;`), use `v` (`for x in &v`, `v.len()`), then destroy it
+```
+
+## W-FieldLoop
+
+From tests/surface/reject/R-variant-lit-reflect-param.weir.
+
+```weir
+enum Colour: copy { R, G }
+
+fn first<T: reflect>() -> Option<T> {
+    comptime for v in variants::<T>() { return Some([v] {}) };
+    None
+}
+
+fn main() -> Int { match first::<Colour>() { Some(_) => 1, None => 0 } }
+```
+
+```text
+error[W-FieldLoop]: `[v] {}` builds a variant with no payload field, but `T` is a type parameter,
+                    and no bound promises its variants have no payload field
+ --> example.weir:4:53
+  |
+4 |     comptime for v in variants::<T>() { return Some([v] {}) };
+  |                                                     ^^^^^^
+  = build it with `[v] { [f]: e }`
+```
+
+## W-FnValue
+
+From tests/surface/reject/R-fnvalue-block-tail.weir.
+
+```weir
+// `let d = { c; g }` ends in callback `g`; the summary of closure `c`, an earlier statement, must not stand for it.
+struct L: linear { x: Int }
+fn run(g: fn()) {
+    let c = || {};
+    let d = { c; g };
+    let l = L { x: 1 };
+    d();
+    discard l;
+}
+fn main() with t: Throw {
+    run(|| { t.throw("boom") })
+}
+```
+
+```text
+error[W-FnValue]: `d` binds a fn value with no known summary
+ --> example.weir:5:5
+  |
+5 |     let d = { c; g };
+  |     ^^^^^^^^^^^^^^^^^
+  = bind a closure literal, or give `d` a boxed closure's type, `Box<dyn Fn(…) -> …>`
+
+error[W-FnValue]: `d` is a fn value with no known summary
+ --> example.weir:7:5
+  |
+7 |     d();
+  |     ^^^
+  = only closures bound by `let`, callback parameters and boxed closures (`Box<dyn Fn(…) -> …>`) can
+    be called
+```
+
+## W-GuardMoved
+
+From tests/surface/reject/R-guard-nested-double.weir.
+
+```weir
+// One abort crosses both guards: the inner one destroys `g`, then the outer one destroys it again.
+struct G: destruct { n: Int } drop { event("drop") }
+fn main() -> Int with t: Throw {
+    let g = G { n: 1 };
+    let v = { t.throw("x") on_abort { destroy g; }; 1 } on_abort { destroy g; };
+    v
+}
+```
+
+```text
+error[W-GuardMoved]: `t.throw` may abort through a guard that names `g`, which is moved or consumed
+                     by then (by this code or by an inner guard on the same abort)
+ --> example.weir:5:15
+  |
+5 |     let v = { t.throw("x") on_abort { destroy g; }; 1 } on_abort { destroy g; };
+  |               ^^^^^^^^^^^^
+```
+
+## W-Hole
+
+From tests/surface/reject/R-hole-expected-cap.weir.
+
+```weir
+// `?todo` elaborates to `?todo: Int`, the type of its `let`; the notes name `alloc` and `t`.
+fn f(x: Int) -> Int with Panic, t: Throw {
+    let n: Int = ?todo;
+    if x < n { t.throw("small") } else { x + n }
+}
+
+fn main() -> Int with Panic, t: Throw { f(1) }
+```
+
+```text
+error[W-Hole]: `?todo` is an unfilled hole
+ --> example.weir:3:18
+  |
+3 |     let n: Int = ?todo;
+  |                  ^^^^^
+note: expected type: Int
+ --> example.weir:3:18
+  |
+3 |     let n: Int = ?todo;
+  |                  ^^^^^
+note: capability in scope: Panic: Panic
+ --> example.weir:3:18
+  |
+3 |     let n: Int = ?todo;
+  |                  ^^^^^
+note: capability in scope: t: Throw<Str>
+ --> example.weir:3:18
+  |
+3 |     let n: Int = ?todo;
+  |                  ^^^^^
+```
+
+## W-Link
+
+From tests/surface/reject/R-foreign-extern-outside.weir.
+
+```weir
+effect Desc {
+    fn close(fd: i32) -> i32;
+}
+
+extern "C" fn c_close(fd: i32) -> i32 with {block} link "close";
+
+handler DescLib: link for Desc {
+    fn close(fd: i32) {
+        c_close(fd)
+    }
+}
+
+handler DescSim: model for Desc {
+    fn close(fd: i32) {
+        c_close(fd)
+    }
+}
+
+fn raw_close(fd: i32) -> i32 {
+    c_close(fd)
+}
+
+fn main() -> Int with Desc {
+    Int::from(raw_close(3i32)) +% Int::from(close(4i32))
+}
+```
+
+```text
+error[W-Link]: `c_close` has authority, so it is called only in a `link` handler
+  --> example.weir:20:5
+   |
+20 |     c_close(fd)
+   |     ^^^^^^^^^^^
+   = code reaches it through its foreign effect's ops, which the root supplies
+
+error[W-Link]: `c_close` has authority, so it is called only in a `link` handler
+  --> example.weir:15:9
+   |
+15 |         c_close(fd)
+   |         ^^^^^^^^^^^
+   = code reaches it through its foreign effect's ops, which the root supplies
+```
+
+## W-Move
+
+From tests/surface/reject/R-dyn-box-moved-into-box.weir.
+
+```weir
+fn main() -> Int with Alloc {
+    let f: Box<dyn Fn(Int) -> Int> = |x| x +% 1;
+    let g: Box<dyn Fn(Int) -> Int> = |x| f(x) *% 2;
+    f(1) +% g(1)
+}
+```
+
+```text
+error[W-Move]: use of moved value `f`
+ --> example.weir:4:5
+  |
+4 |     f(1) +% g(1)
+  |     ^^^^
+```
+
+## W-Name
+
+From tests/surface/reject/R-array-len-type-param.weir.
+
+```weir
+struct Node<K: copy>: copy { keys: [K; 512 / size_of::<K>()] }
+fn main() -> usize { 0 }
+```
+
+```text
+error[W-Name]: unknown type `K`
+ --> example.weir:1:56
+  |
+1 | struct Node<K: copy>: copy { keys: [K; 512 / size_of::<K>()] }
+  |                                                        ^
+```
+
+## W-Root
+
+From tests/surface/reject/R-main-value-param.weir.
+
+```weir
+// `main` takes only capability parameters: the root supplies no values.
+fn main(x: Int) -> Int { x }
+```
+
+```text
+error[W-Root]: `main` takes only capability parameters
+ --> example.weir:2:9
+  |
+2 | fn main(x: Int) -> Int { x }
+  |         ^^^^^^
+```
+
+## W-Type
+
+From tests/surface/reject/R-call-not-callable.weir.
+
+```weir
+// Calling a local that is not a `fn` value is a type error.
+fn main() -> Int { let x = 1; x() }
+```
+
+```text
+error[W-Type]: `x` is not callable
+ --> example.weir:2:31
+  |
+2 | fn main() -> Int { let x = 1; x() }
+  |                               ^^^
+```

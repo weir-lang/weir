@@ -1,0 +1,457 @@
+//! How a message about a span reads to its author: `rename` rewrites the Core W names and types
+//! it quotes into the surface's, and `HERE` into the source text of the span. The one module of
+//! `syntax` that uses both the parser and the printer of types; the tables it reads stay in
+//! `SourceMap`.
+
+use std::borrow::Cow;
+
+use super::*;
+
+/// In a diagnostic's message, the source text of the span it is about, as written (`rename`):
+/// how a message names the user's own expression, which the checker sees only elaborated.
+pub const HERE: &str = "\u{1}";
+
+/// `text`, a message about `at`, with every identifier that is a renamed Core W item name
+/// replaced by its surface path as `at`'s file writes it (`SourceMap::as_imported`), every
+/// capability elaboration generated in `at`'s item by the handler or trait it is an
+/// instance of, in a surface program every checker-proved built-in by the operator
+/// it was written as and Core W's byte types as the surface writes them (`Bytes` as
+/// `[u8]`, `Bytes[n]` as `[u8; n]`; decision 4296), and each `HERE` by the source text
+/// `at` covers: how the message reads where the author reads it.
+pub fn rename<'a>(sm: &SourceMap, at: Span, text: &'a str) -> Cow<'a, str> {
+    match resolve_calls(sm, text) {
+        Cow::Borrowed(text) => rename_resolved(sm, at, text),
+        Cow::Owned(text) => Cow::Owned(rename_resolved(sm, at, &text).into_owned()),
+    }
+}
+
+/// `rename`, every call's mark resolved (`resolve_calls`).
+fn rename_resolved<'a>(sm: &SourceMap, at: Span, text: &'a str) -> Cow<'a, str> {
+    let args = rename_args(sm, at, text);
+    let renamed = match &args {
+        Some(t) => Cow::Owned(rename_names(sm, at, t).into_owned()),
+        None => rename_names(sm, at, text),
+    };
+    if !renamed.contains(HERE) {
+        return renamed;
+    }
+    // The expression as written, on one line; a long one is named, not quoted.
+    let quoted = (sm
+        .slice(at)
+        .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" ")))
+    .filter(|s| !s.is_empty() && s.chars().count() <= 60);
+    Cow::Owned(match quoted {
+        Some(q) => renamed.replace(HERE, &q),
+        None => (renamed.replace(&format!("`{HERE}`"), "this expression"))
+            .replace(HERE, "this expression"),
+    })
+}
+
+/// `text` with its subject `argument {n}`, when that names an argument of a call
+/// elaboration generated at `at`, replaced by the construct it stands for (only the
+/// subject: a later `argument {n}` is of a call the text names); a scope's end at the
+/// `return` of a `?` named as that `?`'s; `None` when there is none.
+fn rename_args(sm: &SourceMap, at: Span, text: &str) -> Option<String> {
+    sm.generated(at.item).iter().find_map(|g| match g {
+        Generated::Arg {
+            at: call,
+            arg,
+            what,
+        } => {
+            let rest = text.strip_prefix(&format!("argument {arg} "))?;
+            sm.same(*call, at).then(|| format!("{what} {rest}"))
+        }
+        Generated::TryExit { at: exit, returns } => {
+            let name = (text.strip_prefix("the scope of `"))
+                .and_then(|r| r.strip_suffix("` ends here"))?;
+            sm.same(*exit, at)
+                .then(|| format!("this `?` returns {returns} here, ending the scope of `{name}`"))
+        }
+        Generated::Local { .. }
+        | Generated::Method { .. }
+        | Generated::Callee { .. }
+        | Generated::Wrapping { .. } => None,
+    })
+}
+
+/// Opens a mark of a call's operand or name in a checker's message (`call_arg`, `call_arg_of`,
+/// `call_name`), which `rename` resolves; `END` closes it.
+const MARK: char = '\u{2}';
+const END: char = '\u{3}';
+
+/// `what` of the call at `call`, marked with the call's span.
+fn mark(call: Span, what: &str) -> String {
+    let file = match call.file {
+        FileId::Prelude => 0,
+        FileId::User(n) => n + 1,
+    };
+    format!(
+        "{MARK}{file}.{}.{}.{}.{what}{END}",
+        call.item.0, call.lo, call.hi
+    )
+}
+
+/// Argument `n` (from 1) of the call at `call` as a message names it: "argument {n}", but where
+/// the call is a call `f(a…)` of a value (`Generated::Callee`), which the checker sees as
+/// `f.call(a…)`, its argument 1 is the callee `` `f` `` and argument `n` the written `n - 1`th.
+pub fn call_arg(call: Span, n: usize) -> String {
+    mark(call, &format!("a{n}"))
+}
+
+/// `call_arg`, followed by "of" and the call's callee `what` as the checker names it.
+pub fn call_arg_of(call: Span, n: usize, what: &str) -> String {
+    mark(call, &format!("o{n}.{what}"))
+}
+
+/// The callee `name` (as quoted) of the call at `call`: the callee `` `f` `` where the call is
+/// a call `f(a…)` of a value (`Generated::Callee`).
+pub fn call_name(call: Span, name: &str) -> String {
+    mark(call, &format!("c{name}"))
+}
+
+/// `text` with each mark of a call's operand or name (`call_arg`, `call_arg_of`, `call_name`)
+/// as the author of that call reads it.
+fn resolve_calls<'a>(sm: &SourceMap, text: &'a str) -> Cow<'a, str> {
+    if !text.contains(MARK) {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(open) = rest.find(MARK) {
+        out.push_str(&rest[..open]);
+        let body = &rest[open + MARK.len_utf8()..];
+        let close = body.find(END).unwrap_or(body.len());
+        out.push_str(&resolve_mark(sm, &body[..close]));
+        rest = body.get(close + END.len_utf8()..).unwrap_or("");
+    }
+    out.push_str(rest);
+    Cow::Owned(out)
+}
+
+/// One mark's text (`mark`), its call's callee as written where the call is one of a value.
+fn resolve_mark(sm: &SourceMap, body: &str) -> String {
+    let mut parts = body.splitn(5, '.');
+    let mut num = || {
+        parts
+            .next()
+            .and_then(|p| p.parse::<u32>().ok())
+            .unwrap_or(0)
+    };
+    let (file, item, lo, hi) = (num(), num(), num(), num());
+    let what = parts.next().unwrap_or("");
+    let call = Span {
+        file: match file {
+            0 => FileId::Prelude,
+            n => FileId::User(n - 1),
+        },
+        item: ItemId(item),
+        lo,
+        hi,
+    };
+    let callee = sm.callee_call(call);
+    let (kind, rest) = what.split_at(what.len().min(1));
+    match (kind, callee) {
+        ("c", Some(callee)) => callee.to_string(),
+        ("c", None) => rest.to_string(),
+        (_, callee) => {
+            let (n, of) = match rest.split_once('.') {
+                Some((n, of)) => (n, Some(of)),
+                None => (rest, None),
+            };
+            let n: usize = n.parse().unwrap_or(0);
+            match (callee, of) {
+                (Some(callee), _) if n == 1 => callee.to_string(),
+                (Some(callee), Some(_)) => format!("argument {} of {callee}", n.saturating_sub(1)),
+                (Some(_), None) => format!("argument {}", n.saturating_sub(1)),
+                (None, Some(of)) => format!("argument {n} of {of}"),
+                (None, None) => format!("argument {n}"),
+            }
+        }
+    }
+}
+
+fn rename_names<'a>(sm: &SourceMap, at: Span, text: &'a str) -> Cow<'a, str> {
+    let locals = sm.locals(at.item);
+    let generated = sm.generated(at.item);
+    let surface = sm.surface();
+    if !surface && !sm.has_names() && locals.is_empty() {
+        return Cow::Borrowed(text);
+    }
+    let quoted;
+    let text = match surface {
+        true => {
+            quoted = surface_types(text);
+            quoted.as_str()
+        }
+        false => text,
+    };
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find(|c: char| c.is_ascii_alphabetic() || c == '_') {
+        out.push_str(&rest[..start]);
+        let word = &rest[start..];
+        let len = word
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(word.len());
+        let word = &word[..len];
+        let local = locals
+            .iter()
+            .find(|(n, _)| n == word)
+            .map(|(_, s)| Cow::Borrowed(s.as_str()));
+        let operator = ProvedOp::from_name(word).filter(|_| surface);
+        // A rule name (`R-Bytes`) is no type.
+        let bytes = surface && word == "Bytes" && !out.ends_with('-');
+        let mut after = start + len;
+        // A tuple prints as written, `(Int, Bool)`, not as `std::tuple`'s struct.
+        let tuple =
+            surface && (word.strip_suffix("__std__tuple")).is_some_and(|h| h.starts_with("Tuple"));
+        if tuple && let Some(args) = angle_args(&rest[after..]) {
+            out.push('(');
+            out.push_str(&rename_names(sm, at, args));
+            out.push(')');
+            rest = &rest[after + args.len() + 2..];
+            continue;
+        }
+        // A generated local is named by what it stands for: alone in quotes, the phrase
+        // replaces the quoted name; inside quoted code, its text there.
+        let made = (generated.iter())
+            .find_map(|g| match g {
+                Generated::Local {
+                    name,
+                    alone,
+                    inline,
+                } if name == word => Some((alone.as_str(), inline.as_str())),
+                _ => None,
+            })
+            .or_else(|| generated_kind(word).filter(|_| surface));
+        if let Some((alone, inline)) = made {
+            if out.ends_with('`') && rest[after..].starts_with('`') {
+                out.pop();
+                out.push_str(alone);
+                after += 1;
+            } else {
+                out.push_str(inline);
+            }
+            rest = &rest[after..];
+            continue;
+        }
+        match local.or_else(|| sm.surface_path(word)) {
+            Some(path) => out.push_str(&sm.as_imported(at.file, &path)),
+            None if bytes => {
+                let len = (rest[after..].strip_prefix('['))
+                    .and_then(|l| Some(&l[..l.find(']')?]))
+                    .filter(|n| !n.is_empty());
+                match len {
+                    Some(n) => {
+                        out.push_str(&format!("[u8; {}]", rename(sm, at, n)));
+                        after += n.len() + 2;
+                    }
+                    None => out.push_str("[u8]"),
+                }
+            }
+            None => out.push_str(operator.map_or(word, |op| op.operator())),
+        }
+        rest = &rest[after..];
+    }
+    out.push_str(rest);
+    Cow::Owned(out)
+}
+
+/// The text between the `<` that `s` starts with and its matching `>` (an arrow's `>` aside).
+fn angle_args(s: &str) -> Option<&str> {
+    let body = s.strip_prefix('<')?;
+    let mut depth = 0usize;
+    let mut prev = ' ';
+    for (i, c) in body.char_indices() {
+        match c {
+            '<' => depth += 1,
+            '>' if prev != '-' => match depth.checked_sub(1) {
+                Some(d) => depth = d,
+                None => return Some(&body[..i]),
+            },
+            _ => {}
+        }
+        prev = c;
+    }
+    None
+}
+
+/// How a surface program's messages name a generated local no item records (`Generated`), by
+/// the form of its Core W name: what it stands alone as and what it is inside quoted code.
+fn generated_kind(word: &str) -> Option<(&'static str, &'static str)> {
+    // `{prefix}N`: the prefix followed by at least one digit.
+    let numbered = |prefix: &str| {
+        (word.strip_prefix(prefix))
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    };
+    let temps = [
+        "__b", "__bc", "__ab", "__bv", "__bp", "__bo", "__bi", "__ba", "__bx",
+    ];
+    Some(if numbered("__it") {
+        ("the iterator of a `for` loop", "_")
+    } else if numbered("__fmt") {
+        ("the string an `f\"…\"` literal builds", "_")
+    } else if numbered("__t") {
+        ("the value of the block", "_")
+    } else if numbered("__p") {
+        ("the scrutinee of the `match`", "_")
+    } else if numbered("__w") {
+        ("the value `_` matched", "_")
+    } else if numbered("__s") {
+        ("`Self`", "Self")
+    } else if word == "__v" {
+        ("the value `?` passes on", "_")
+    } else if word == "__e" {
+        ("the error `?` passes on", "_")
+    } else if word == "__i" {
+        ("the index of the `for` loop", "_")
+    } else if word == "__for" {
+        ("the item of a `for` loop", "_")
+    } else if temps.iter().any(|p| numbered(p)) {
+        ("a temporary", "_")
+    } else {
+        return None;
+    })
+}
+
+/// `text` with each quoted Core W type, alone or after a place (`` `b: Box[_] P` ``,
+/// `` `<argument 1 of f>: Rc[heap] Int` ``), written as the surface writes it
+/// (`` `b: Box<P>` ``, `SurfaceTy`). A quote is a type only where it parses as one whole, prints
+/// back as written and starts with a capitalised name or as a `fn` type, so a quoted expression
+/// (`` `v[i]` ``, `` `div[p](…)` ``) stays as it is. Two quoted types that differ but print
+/// alike differ in region: both print every region (`SurfaceTyRegions`) and the message says so.
+/// A shadowed region keeps its identity (`a#2`), and the message says what it names.
+fn surface_types(text: &str) -> String {
+    let parts: Vec<&str> = text.split('`').collect();
+    // Odd parts are quoted; a quoted type's place and Core W type.
+    let typed: Vec<Option<(Option<&str>, Ty)>> = (parts.iter().enumerate())
+        .map(|(i, q)| (i % 2 == 1).then(|| surface_quote(q)).flatten())
+        .collect();
+    let plain: Vec<Option<String>> = (typed.iter())
+        .map(|t| t.as_ref().map(|(_, ty)| SurfaceTy(ty).to_string()))
+        .collect();
+    // A type whose surface text another, different, type's also prints.
+    let alike = |i: usize| {
+        let (Some((_, a)), Some(pa)) = (&typed[i], &plain[i]) else {
+            return false;
+        };
+        (0..typed.len()).any(|j| match (&typed[j], &plain[j]) {
+            (Some((_, b)), Some(pb)) => pa == pb && a != b,
+            _ => false,
+        })
+    };
+    let mut out = String::with_capacity(text.len());
+    let mut shadowed: Vec<String> = Vec::new();
+    let mut regions_shown = false;
+    for (i, part) in parts.iter().enumerate() {
+        if i > 0 {
+            out.push('`');
+        }
+        let shown = match &typed[i] {
+            Some((place, ty)) => {
+                let ty_text = if alike(i) {
+                    regions_shown = true;
+                    SurfaceTyRegions(ty).to_string()
+                } else {
+                    plain[i].clone().unwrap_or_default()
+                };
+                let ty_text = reshadow(&ty_text);
+                match place {
+                    Some(p) => format!("{p}: {ty_text}"),
+                    None => ty_text,
+                }
+            }
+            None => part.to_string(),
+        };
+        if i % 2 == 1 {
+            for (name, k) in shadows(&shown) {
+                let id = format!("{name}#{k}");
+                if !shadowed.contains(&id) {
+                    shadowed.push(id);
+                }
+            }
+        }
+        out.push_str(&shown);
+    }
+    if regions_shown {
+        out.push_str("; the two types differ only in region");
+    }
+    for id in shadowed {
+        let name = id.split('#').next().unwrap_or_default();
+        out.push_str(&format!(
+            "; `{id}` is the region of an inner `{name}`, which shadows an outer `{name}`"
+        ));
+    }
+    out
+}
+
+/// One quote's place and Core W type, where `surface_types` rewrites it.
+fn surface_quote(q: &str) -> Option<(Option<&str>, Ty)> {
+    // A value with no name of its own is `<argument 1 of f>`.
+    let placed = q.split_once(": ").filter(|(place, _)| {
+        place.starts_with('<')
+            || !place.is_empty()
+                && (place.chars()).all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '*'))
+    });
+    let (place, ty_text) = match placed {
+        Some((p, t)) => (Some(p), t),
+        None => (None, q),
+    };
+    let mut head = ty_text;
+    while let Some(rest) = (head.strip_prefix('&')).or_else(|| head.strip_prefix("mut ")) {
+        head = rest;
+    }
+    let capitalised = head.chars().next().is_some_and(char::is_uppercase);
+    let callback = (head.strip_prefix("fn")).is_some_and(|r| r.starts_with(['(', '[']));
+    // A shadowed region's identity (`a#2`) is no syntax: parse it under a name standing for it.
+    let ty_text = unshadow(ty_text);
+    let ty = (parse_ty_text(&ty_text).or_else(|| untyped(&ty_text)))
+        .filter(|t| (capitalised || callback) && t.to_string() == ty_text)?;
+    Some((place, ty))
+}
+
+/// What a shadowed region `name#k` is parsed as, a name no program declares.
+const SHADOW: &str = "__shadow";
+
+/// Each `name#k` of `text` (a region of one name declared again in an inner scope) as a name
+/// that parses, `name__shadowk`.
+fn unshadow(text: &str) -> String {
+    let mut out = text.to_string();
+    for (name, k) in shadows(text) {
+        out = out.replace(&format!("{name}#{k}"), &format!("{name}{SHADOW}{k}"));
+    }
+    out
+}
+
+/// `unshadow` undone.
+fn reshadow(text: &str) -> String {
+    match text.contains(SHADOW) {
+        true => text.replace(SHADOW, "#"),
+        false => text.to_string(),
+    }
+}
+
+/// Each `name#k` in `text`, a region identity: a word, `#`, digits.
+fn shadows(text: &str) -> Vec<(&str, &str)> {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut found = Vec::new();
+    for (at, _) in text.match_indices('#') {
+        let name_start = text[..at].rfind(|c: char| !word(c)).map_or(0, |s| s + 1);
+        let rest = &text[at + 1..];
+        let digits = rest
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(rest.len());
+        if name_start < at && digits > 0 {
+            found.push((&text[name_start..at], &rest[..digits]));
+        }
+    }
+    found
+}
+
+/// The type `text` prints, of those Core W has no syntax for: a queue or slot table whose
+/// element type nothing has fixed yet.
+fn untyped(text: &str) -> Option<Ty> {
+    [Ty::NewQueue, Ty::NewSlots]
+        .into_iter()
+        .find(|t| t.to_string() == text)
+}

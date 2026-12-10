@@ -1,0 +1,84 @@
+// `std::string::String`'s API: validation (`from_utf8_bytes`, `Utf8Error::valid_up_to`), code
+// points (`push` of a `char`, `pop`, `char_count`), checked ranges (`get`), lossy appends,
+// `Eq`/`Ord` through the bytes, and `std::bytes`'s parsing and trimming. Each check that holds
+// adds one; the outcome counts them.
+use std::string::{String, println};
+use std::bytes::{parse_int, trim, find, starts_with, range, Overflow, InvalidDigit};
+use std::cmp::{Less};
+
+fn one(b: Bool) -> Int {
+    if b { 1 } else { 0 }
+}
+
+fn main() -> Int with Alloc, Panic, Stdout {
+    let n = 0;
+    let s = String::from_str("héllo");
+    n += one(s.byte_len() == 6) + one(s.char_count() == 5);
+    n += one(s.is_char_boundary(1)) + one(!s.is_char_boundary(2));
+    n += one(s.get(0, 2).is_none());
+    n += one(s.get(0, 3).is_some_and(|b| b.len() == 3));
+    s.push('€');
+    n += one(s.pop() == Some('€'));
+    s.push('€');
+    n += 1;
+    n += one(s.byte_len() == 9);
+    let bad = String::from_str("ab");
+    if let Some(h) = range(s.as_bytes(), 0, 2) { bad.push_utf8_lossy(h) };
+    n += one(bad.char_count() == 4);
+    n += one(match String::from_utf8_bytes(b"a\xffb") {
+        Ok(v) => {
+            destroy v;
+            false
+        },
+        Err(e) => e.valid_up_to() == 1,
+    });
+    let a = String::from_str("apple");
+    let b = String::from_str("apples");
+    n += one(match a.cmp(&b) {
+        Less => true,
+        _ => false,
+    }) + one(!a.eq(&b));
+    let c = a.clone();
+    n += one(a.eq(&c));
+    let t = String::from_str("  -9223372036854775808 \n");
+    n += one(match parse_int(trim(t.as_bytes())) {
+        Ok(v) => v == -9223372036854775807 - 1,
+        Err(_) => false,
+    });
+    let o = String::from_str("9223372036854775808");
+    n += one(match parse_int(o.as_bytes()) {
+        Err(Overflow) => true,
+        _ => false,
+    });
+    let x = String::from_str("12a");
+    n += one(match parse_int(x.as_bytes()) {
+        Err(InvalidDigit(2)) => true,
+        _ => false,
+    });
+    n += one(find(s.as_bytes(), a.as_bytes()).is_none());
+    n += one(starts_with(b.as_bytes(), a.as_bytes()));
+    let out = String::new();
+    out.push_fmt(&-127i8);
+    out.push_str(" ");
+    out.push_fmt(&18446744073709551615u64);
+    out.push_str(" ");
+    out.push_fmt(&f"{48879u64:x}");
+    out.push_str(" ");
+    out.push_padded(&42, 5, '0');
+    out.println();
+    println(&n);
+    destroy s;
+    destroy bad;
+    destroy a;
+    destroy b;
+    destroy c;
+    destroy t;
+    destroy o;
+    destroy x;
+    destroy out;
+    n
+}
+//> -127 18446744073709551615 beef 00042
+//> 19
+//> outcome: value 19
+//> trace:

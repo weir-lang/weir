@@ -1,0 +1,72 @@
+// surface-only A-slice-pattern-mut-guard-views ✅ over a `&mut` view, a guard that reads the rest beside an element binder (`[x, r @ ..] if r.len() > 0`), a field binder of a `copy` element and a non-`copy` element, and a guard reading a field binder below a variant (`[Some((a, _)), ..] if *a > 0`), check and write the slice; a `&mut` view inside a tuple scrutinee is reborrowed, its element written (round r12553, mutation pass)
+//~ OUTCOME value 177905
+use std::buf::{Buf};
+
+fn opt_pair(w: &mut [Option<(u32, u32)>]) -> u32 {
+    match w {
+        [Some((a, _)), ..] if *a > 0 => {
+            *a = 0;
+            1
+        },
+        _ => 0,
+    }
+}
+
+fn pair_rest(w: &mut [(u32, u32)]) -> u32 {
+    match w {
+        [(a, _), r @ ..] if r.len() > 0 => {
+            *a = 9;
+            1
+        },
+        _ => 0,
+    }
+}
+
+fn elem_rest(w: &mut [u32]) -> u32 {
+    match w {
+        [x, r @ ..] if r.len() > 0 => {
+            *x = 7;
+            1
+        },
+        _ => 0,
+    }
+}
+
+fn buf_rest(w: &mut [Buf<u8>]) -> u32 with Alloc {
+    match w {
+        [b, r @ ..] if r.len() > 0 => {
+            b.push(1);
+            1
+        },
+        _ => 0,
+    }
+}
+
+fn in_tuple(w: &mut [u32]) -> u32 {
+    match (w, 7u32) {
+        ([a, ..], k) => {
+            *a = k;
+            1
+        },
+        (_, _) => 0,
+    }
+}
+
+fn main() -> u32 with Alloc, Panic {
+    let o: [Option<(u32, u32)>; 1] = [Some((4, 5))];
+    let p: [(u32, u32); 2] = [(1, 2), (3, 4)];
+    let e: [u32; 2] = [1, 2];
+    let t: [u32; 1] = [1];
+    let bs: Buf<Buf<u8>> = Buf::new();
+    bs.push(Buf::new());
+    bs.push(Buf::new());
+    let r = opt_pair(&mut o) +% pair_rest(&mut p) +% elem_rest(&mut e);
+    let r = r +% in_tuple(&mut t) +% buf_rest(&mut bs[..]);
+    let n = bs[0].len().wrap::<u32>();
+    let ov = match o[0] {
+        Some((v, _)) => v,
+        None => 9,
+    };
+    destroy bs;
+    r +% ov *% 10 +% p[0].0 *% 100 +% e[0] *% 1000 +% t[0] *% 10000 +% n *% 100000
+}

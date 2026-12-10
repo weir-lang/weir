@@ -1,0 +1,69 @@
+// `std::codec`'s JSON writer grows its buffer itself: the ops that format or scan (strings, names,
+// floats, a `char`, a byte string, a sequence's or map's opening) grow it, keeping room for the
+// others, which count what they could not write, and `to_json_in` writes a second pass into a
+// buffer of the measured length when they lost bytes. A document holding every kind of op is
+// written after a prefix byte into buffers of every third capacity from 0 to 24 past its length (the
+// explorer's fuel holds no more), so ops meet a full buffer in the first pass and the second. Any
+// difference panics; the value counts the checks.
+use std::buf::{Buf};
+use std::codec::{Encode, DeriveEncode, ByteBuf, to_json, to_json_in};
+use std::map::{HashMap};
+use std::string::{String};
+use std::test::{assert};
+
+enum Shape {
+    D,
+    C(f64),
+    L(Int, Int),
+}
+
+impl Encode for Shape = DeriveEncode;
+
+struct G {
+    n: String,
+    s: Buf<Shape>,
+    p: (i8, char),
+    x: f32,
+    z: f64,
+    k: HashMap<i32, Str>,
+    o: Option<ByteBuf>,
+    g: Option<u16>,
+}
+
+impl Encode for G = DeriveEncode;
+
+fn main() -> Int with Alloc, Panic {
+    let s: Buf<Shape> = Buf::new();
+    s.push(D);
+    s.push(C(1.5));
+    s.push(L(-1, 2));
+    let k: HashMap<i32, Str> = HashMap::new();
+    k.insert(-12, "a");
+    let raw: Buf<u8> = Buf::new();
+    raw.extend_from_bytes(b"\x00\xff");
+    let v = G {
+        n: String::from_str("q\"\n\u{1}é"),
+        s: s,
+        p: (-3, '😀'),
+        x: 0.5,
+        z: 0.0 / 0.0,
+        k: k,
+        o: Some(ByteBuf { bytes: raw }),
+        g: None,
+    };
+    let want = b"{\"n\":\"q\\\"\\n\\u0001\xc3\xa9\",\"s\":[\"D\",{\"C\":1.5},{\"L\":[-1,2]}],\"p\":[-3,\"\xf0\x9f\x98\x80\"],\"x\":0.5,\"z\":null,\"k\":{\"-12\":\"a\"},\"o\":[0,255],\"g\":null}";
+    assert(to_json(&v).as_bytes() == want, "to_json");
+    let checks = 1;
+    for i in 0..(want.len() + 24) / 3 {
+        let o: Buf<u8> = Buf::with_capacity(3 * i);
+        o.push(b'>');
+        to_json_in(&mut o, &v);
+        let b = o.as_bytes();
+        assert(b.len() == want.len() + 1 && &b[1..] == want, "to_json_in");
+        checks += 1
+    }
+    checks
+}
+
+//> outcome: value 50
+//> trace:

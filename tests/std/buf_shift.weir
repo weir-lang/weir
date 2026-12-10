@@ -1,0 +1,81 @@
+// `std::slice::copy_within` moving a range up and down inside a `Buf`'s view, and panicking,
+// with the view unchanged, when the destination range does not fit; `Buf`'s `insert` and
+// `remove` at the front, the middle and the end, of `Int` and of a non-copy struct. Each shift
+// is one `ptr_move` (decision 3900). Each check compares a buffer's digits with the expected
+// ones and names itself in the trace when they differ.
+use std::slice::{copy_within};
+use std::buf::{Buf};
+
+struct P {
+    v: Int,
+}
+
+fn digits(v: &Buf<Int>) -> Int with Panic {
+    let acc = 0;
+    for i in 0..v.len() { acc = acc * 10 + v[i] };
+    acc
+}
+
+fn p_digits(v: &Buf<P>) -> Int with Panic {
+    let acc = 0;
+    for i in 0..v.len() { acc = acc * 10 + v[i].v };
+    acc
+}
+
+fn check(what: Str, got: Int, want: Int) -> Int {
+    if got == want {
+        1
+    } else {
+        event(what);
+        0
+    }
+}
+
+handler Caught for Panic {
+    raise fn panic(m: Str) {
+        event(m)
+    }
+}
+
+fn main() -> Int with Alloc, Panic {
+    let v: Buf<Int> = Buf::new();
+    for i in 0..6 { v.push(i + 1) };
+    copy_within(v.slice_mut_checked(0, 6), 0, 3, 2);
+    let ok = check("up", digits(&v), 121236);
+    copy_within(v.slice_mut_checked(0, 6), 3, 6, 0);
+    ok += check("down", digits(&v), 236236);
+    copy_within(v.slice_mut_checked(0, 5), 1, 5, 0);
+    ok += check("view", digits(&v), 362336);
+    // Each bound alone: the destination past the end, `hi` past the end, `lo` past `hi` (with
+    // `hi - lo` wrapping to 1), and `dst` past the end with nothing to copy.
+    with Caught { copy_within(v.slice_mut_checked(0, 6), 0, 4, 3) };
+    with Caught { copy_within(v.slice_mut_checked(0, 6), 5, 7, 0) };
+    with Caught { copy_within(v.slice_mut_checked(0, 6), 18446744073709551615, 0, 0) };
+    with Caught { copy_within(v.slice_mut_checked(0, 6), 0, 0, 7) };
+    ok += check("unchanged by the panics", digits(&v), 362336);
+    let w: Buf<Int> = Buf::new();
+    for i in 0..4 { w.push(i + 1) };
+    w.insert(0, 5);
+    w.insert(2, 6);
+    w.insert(6, 7);
+    ok += check("insert", digits(&w), 5162347);
+    let r = w.remove(0) * 100 + w.remove(2) * 10 + w.remove(4);
+    ok += check("removed", r, 527);
+    ok += check("remove", digits(&w), 1634);
+    let q: Buf<P> = Buf::new();
+    for i in 0..3 { q.push(P { v: i + 1 }) };
+    q.insert(0, P { v: 4 });
+    q.insert(2, P { v: 5 });
+    q.insert(5, P { v: 6 });
+    ok += check("insert P", p_digits(&q), 415236);
+    let a = q.remove(0).v * 100 + q.remove(2).v * 10 + q.remove(3).v;
+    ok += check("removed P", a, 426);
+    ok += check("remove P", p_digits(&q), 153);
+    destroy v;
+    destroy w;
+    destroy q;
+    ok
+}
+
+//> outcome: value 10
+//> trace: slice out of bounds, slice out of bounds, slice out of bounds, slice out of bounds

@@ -1,0 +1,36 @@
+// rust: tests/ui/nll/polonius/nll-problem-case-3-issue-58787.rs @ ec65cd52bba13d491ff65c9d218b39753755c84a
+// rust-verdict: reject E0499,E0506
+// adapted: tuple struct `List(Option<Box<Node>>)` is a one-field struct; the six matches (`ref mut`, by-binding-mode and `&mut list.0` forms) are the one Weir form `match &mut list.o`, kept as the last two (conditional then unconditional re-point) and the final write; `list.0 = None` is `replace(&mut list.o, None)` (Weir refuses the implicit drop, W-ExplicitDrop).
+// Re-pointing the cursor into the matched payload only conditionally keeps `list.o` borrowed under NLL, so the next `&mut list.o` and the final write are refused (problem case 3).
+struct Node {
+    rest: List,
+}
+
+struct List {
+    o: Option<Box<Node>>,
+}
+
+fn issue_58787(arg: &mut List) with Alloc {
+    let list = arg;
+    match &mut list.o {
+        Some(d) => {
+            if true {
+                list = &mut d.rest;
+            }
+        },
+        None => (),
+    }
+    match &mut list.o {
+        Some(d) => {
+            list = &mut d.rest;
+        },
+        None => (),
+    }
+    let old = replace(&mut list.o, None);
+}
+
+fn main() -> Int with Alloc {
+    let l = List { o: Some(Box::new(Node { rest: List { o: None } })) };
+    issue_58787(&mut l);
+    0
+}

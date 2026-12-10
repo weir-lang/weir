@@ -1,0 +1,275 @@
+// std::glob's walk, `glob_in`, over `std::memfs`, against the glob crate 0.3.4 walking the same
+// tree on disk: the tree of the crate's tests/glob-std.rs without its symbolic links (MemFs has
+// none), and each table line is a pattern and the paths the crate yielded for it, recorded by
+// a Rust probe (spikes/r10620-path/walk.rs) in a scratch directory. Then what differs by design:
+// an absolute pattern and a `..` past the directory are a `GlobError` (`LeavesDirectory`), a
+// directory that cannot be listed is one and the walk goes on, and a name that is not UTF-8 is
+// matched.
+use std::fs::{Fs, Dir};
+use std::glob::{MatchOptions, Paths, PatternError, glob_in, glob_in_with};
+use std::error::{ErrorKind};
+use std::memfs::{MemFs, MemTree, root};
+use std::path::{PathBuf};
+use std::string::{String};
+use std::test::{assert, assert_eq};
+
+// The crate's tree: `/` ends a directory.
+const TREE: [Str; 39] = [
+    "aaa/",
+    "aaa/apple/",
+    "aaa/orange/",
+    "aaa/tomato/",
+    "aaa/tomato/tomato.txt",
+    "aaa/tomato/tomoto.txt",
+    "bbb/",
+    "bbb/specials/",
+    "bbb/specials/!",
+    "bbb/specials/*",
+    "bbb/specials/?",
+    "bbb/specials/[",
+    "bbb/specials/]",
+    "ccc/",
+    "xyz/",
+    "xyz/x",
+    "xyz/y",
+    "xyz/z",
+    "r/",
+    "r/current_dir.md",
+    "r/one/",
+    "r/one/a.md",
+    "r/one/another/",
+    "r/one/another/a.md",
+    "r/one/another/deep/",
+    "r/one/another/deep/spelunking.md",
+    "r/another/",
+    "r/another/a.md",
+    "r/two/",
+    "r/two/b.md",
+    "r/three/",
+    "r/three/c.md",
+    "i/",
+    "i/qwe/",
+    "i/qwe/.aaa",
+    "i/qwe/.bbb/",
+    "i/qwe/.bbb/ccc",
+    "i/qwe/.bbb/.ddd",
+    "i/qwe/eee",
+];
+
+fn build(dir: &Dir) with Fs, Panic {
+    for e in &TREE {
+        let b = e.as_bytes();
+        let n = b.len();
+        if 0 < n && b[n - 1] == b'/' {
+            dir.mkdir(&b[..n - 1]).expect("mkdir")
+        } else {
+            dir.write_all(b, b"").expect("write")
+        }
+    }
+}
+
+// The paths `pattern` yields beneath `dir`, joined by spaces; `!` before a `GlobError`'s path.
+fn walk(dir: &Dir, pattern: Str, o: MatchOptions) -> String with Fs, Alloc portable, Panic {
+    let r: Result<Paths, PatternError> = glob_in_with(dir, pattern.as_bytes(), o);
+    let paths = r.expect("the pattern compiles");
+    let out = String::new();
+    while let Some(p) = paths.next() {
+        if 0 < out.byte_len() { out.push_str(" ") };
+        match p {
+            Ok(p) => out.push_fmt(&p),
+            Err(e) => out.push_fmt(&f"!{e.path()}"),
+        }
+    }
+    out
+}
+
+// Each pattern of `cases[from..to]`, walked and compared with the crate's paths.
+fn check(cases: &[(Str, Str)], from: usize, to: usize, o: MatchOptions) with
+    MemTree,
+    Alloc portable,
+    Panic,
+    Free,
+{
+    let dir = root().expect("root");
+    build(&dir);
+    for i in from..to {
+        let (pattern, want) = cases[i];
+        let got = walk(&dir, pattern, o);
+        assert_eq(got.as_bytes(), want.as_bytes())
+    }
+}
+
+fn literal() -> MatchOptions {
+    MatchOptions {
+        case_sensitive: false,
+        require_literal_separator: true,
+        require_literal_leading_dot: true,
+    }
+}
+
+#[test]
+fn recursive_patterns() with Alloc portable, Loopback, Panic, Free {
+    with MemFs(slots()) { check(&PLAIN, 0, 7, MatchOptions::new()) }
+}
+
+// For `weir run`: the crate's `*/*/*.txt` over its tree, two paths.
+fn main() -> usize with Alloc portable, Loopback, Panic {
+    let n = 0usize;
+    with MemFs(slots()) {
+        if let Ok(dir) = root() {
+            build(&dir);
+            let r: Result<Paths, PatternError> = glob_in(&dir, b"*/*/*.txt");
+            if let Ok(paths) = r { while let Some(Ok(_p)) = paths.next() { n +%= 1 } }
+        }
+    };
+    n
+}
+
+#[test]
+fn literal_components() with Alloc portable, Loopback, Panic, Free {
+    with MemFs(slots()) { check(&PLAIN, 7, 20, MatchOptions::new()) }
+}
+
+#[test]
+fn wildcard_components() with Alloc portable, Loopback, Panic, Free {
+    with MemFs(slots()) { check(&PLAIN, 20, 36, MatchOptions::new()) }
+}
+
+#[test]
+fn dot_dot_and_files() with Alloc portable, Loopback, Panic, Free {
+    with MemFs(slots()) { check(&PLAIN, 36, 51, MatchOptions::new()) }
+}
+
+#[test]
+fn bracket_sets() with Alloc portable, Loopback, Panic, Free {
+    with MemFs(slots()) { check(&PLAIN, 51, 62, MatchOptions::new()) }
+}
+
+#[test]
+fn hidden_and_whole_tree() with Alloc portable, Loopback, Panic, Free {
+    with MemFs(slots()) { check(&PLAIN, 62, PLAIN.len(), MatchOptions::new()) }
+}
+
+#[test]
+fn literal_separator_and_leading_dot() with Alloc portable, Loopback, Panic, Free {
+    with MemFs(slots()) { check(&LITERAL, 0, LITERAL.len(), literal()) }
+}
+
+// Where `glob_in` cannot follow the crate: what `std::fs` refuses is reported as it reports it.
+fn edges(dir: &Dir) with Fs, Alloc portable, Panic, Free {
+    build(dir);
+    let o = MatchOptions::new();
+    assert_eq(walk(dir, "/*", o).as_bytes(), b"!/");
+    assert_eq(walk(dir, "/aaa", o).as_bytes(), b"!/");
+    assert_eq(walk(dir, "../*", o).as_bytes(), b"!..");
+    // A name that is not UTF-8, which the crate skips.
+    dir.write_all(b"xyz/w\xff", b"").expect("write");
+    assert_eq(walk(dir, "xyz/w?", o).as_bytes(), b"xyz/w\xef\xbf\xbd");
+    // A walk stopped early reads no further, and an error's text is the crate's.
+    let r: Result<Paths, PatternError> = glob_in(dir, b"/x");
+    let paths = r.expect("compiles");
+    let Some(Err(e)) = paths.next() else { Panic.panic("no error") };
+    let s: String = f"{e}";
+    assert_eq(
+        s.as_bytes(),
+        b"attempting to read `/` resulted in an error: Path leaves the directory it is resolved beneath (paths are relative to that directory and stay beneath it)",
+    );
+    assert(paths.next().is_none(), "one error, then the end");
+}
+
+#[test]
+fn what_std_fs_refuses() with Alloc portable, Loopback, Panic, Free {
+    with MemFs(slots()) {
+        let dir = root().expect("root");
+        edges(&dir)
+    }
+}
+
+const PLAIN: [(Str, Str); 72] = [
+    ("r/**", "r/another r/one r/one/another r/one/another/deep r/three r/two"),
+    ("r/**/**", "r/another r/one r/one/another r/one/another/deep r/three r/two"),
+    ("r/**/*", "r/another r/another/a.md r/current_dir.md r/one r/one/a.md r/one/another r/one/another/a.md r/one/another/deep r/one/another/deep/spelunking.md r/three r/three/c.md r/two r/two/b.md"),
+    ("r/**/*.md", "r/another/a.md r/current_dir.md r/one/a.md r/one/another/a.md r/one/another/deep/spelunking.md r/three/c.md r/two/b.md"),
+    ("r/one/**/a.md", "r/one/a.md r/one/another/a.md"),
+    ("r/one/**/**/a.md", "r/one/a.md r/one/another/a.md"),
+    ("r/**/another/a.md", "r/another/a.md r/one/another/a.md"),
+    ("", ""),
+    (".", "."),
+    ("..", ".."),
+    ("aaa", "aaa"),
+    ("aaa/", "aaa"),
+    ("a", ""),
+    ("aa", ""),
+    ("aaaa", ""),
+    ("aaa/apple", "aaa/apple"),
+    ("aaa/apple/nope", ""),
+    ("???/", "aaa bbb ccc xyz"),
+    ("aaa/tomato/tom?to.txt", "aaa/tomato/tomato.txt aaa/tomato/tomoto.txt"),
+    ("xyz/?", "xyz/x xyz/y xyz/z"),
+    ("a*", "aaa"),
+    ("*a*", "aaa"),
+    ("a*a", "aaa"),
+    ("aaa*", "aaa"),
+    ("*aaa", "aaa"),
+    ("*aaa*", "aaa"),
+    ("*a*a*a*", "aaa"),
+    ("aaa*/", "aaa"),
+    ("aaa/*", "aaa/apple aaa/orange aaa/tomato"),
+    ("aaa/*a*", "aaa/apple aaa/orange aaa/tomato"),
+    ("*/*/*.txt", "aaa/tomato/tomato.txt aaa/tomato/tomoto.txt"),
+    ("*/*/t[aob]m?to[.]t[!y]t", "aaa/tomato/tomato.txt aaa/tomato/tomoto.txt"),
+    ("./aaa", "aaa"),
+    ("./*", "aaa bbb ccc i r xyz"),
+    ("*", "aaa bbb ccc i r xyz"),
+    ("*/..", "aaa/.. bbb/.. ccc/.. i/.. r/.. xyz/.."),
+    ("aaa/../bbb", "aaa/../bbb"),
+    ("nonexistent/../bbb", ""),
+    ("aaa/tomato/tomato.txt/..", ""),
+    ("aaa/tomato/tomato.txt/", ""),
+    ("aa[a]", "aaa"),
+    ("aa[abc]", "aaa"),
+    ("a[bca]a", "aaa"),
+    ("aa[b]", ""),
+    ("aa[xyz]", ""),
+    ("aa[]]", ""),
+    ("aa[!b]", "aaa"),
+    ("aa[!bcd]", "aaa"),
+    ("a[!bcd]a", "aaa"),
+    ("aa[!a]", ""),
+    ("aa[!abc]", ""),
+    ("bbb/specials/[[]", "bbb/specials/["),
+    ("bbb/specials/!", "bbb/specials/!"),
+    ("bbb/specials/[]]", "bbb/specials/]"),
+    ("bbb/specials/[*]", "bbb/specials/*"),
+    ("bbb/specials/[?]", "bbb/specials/?"),
+    ("bbb/specials/[![]", "bbb/specials/! bbb/specials/* bbb/specials/? bbb/specials/]"),
+    ("bbb/specials/[!]]", "bbb/specials/! bbb/specials/* bbb/specials/? bbb/specials/["),
+    ("bbb/specials/[!!]", "bbb/specials/* bbb/specials/? bbb/specials/[ bbb/specials/]"),
+    ("bbb/specials/[!*]", "bbb/specials/! bbb/specials/? bbb/specials/[ bbb/specials/]"),
+    ("bbb/specials/[!?]", "bbb/specials/! bbb/specials/* bbb/specials/[ bbb/specials/]"),
+    ("i/**/*a*", "i/qwe/.aaa"),
+    ("i/.*", "i/.. i/."),
+    ("i/qwe/.*", "i/qwe/.. i/qwe/. i/qwe/.aaa i/qwe/.bbb"),
+    ("i/qwe/.*/", "i/qwe/.. i/qwe/. i/qwe/.bbb"),
+    ("**/*.md", "r/another/a.md r/current_dir.md r/one/a.md r/one/another/a.md r/one/another/deep/spelunking.md r/three/c.md r/two/b.md"),
+    ("*/", "aaa bbb ccc i r xyz"),
+    ("**", "aaa aaa/apple aaa/orange aaa/tomato bbb bbb/specials ccc i i/qwe i/qwe/.bbb r r/another r/one r/one/another r/one/another/deep r/three r/two xyz"),
+    ("r/*/*.md", "r/another/a.md r/one/a.md r/three/c.md r/two/b.md"),
+    ("R/*", ""),
+    ("xyz/./x", "xyz/./x"),
+    ("r/one/../two/*", "r/one/../two/b.md"),
+];
+
+const LITERAL: [(Str, Str); 8] = [
+    ("i/**/*a*", ""),
+    ("i/**/*c*", ""),
+    ("i/**/*d*", ""),
+    ("i/**/*e*", "i/qwe i/qwe/eee"),
+    ("i/qwe/*", "i/qwe/eee"),
+    ("i/qwe/.*", "i/qwe/.. i/qwe/."),
+    ("R/ONE/*.MD", ""),
+    ("*", "aaa bbb ccc i r xyz"),
+];
+
+//> outcome: value 2
+//> trace:

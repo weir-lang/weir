@@ -1,0 +1,59 @@
+// `std::sim` (design §1.6): code that reaches time and randomness only through its row, run in
+// a simulated world and under its handlers directly.
+use std::time::{Clock};
+use std::rand::{Random};
+use std::sim::{world, SimClock, SimRandom, Draws};
+use std::test::{assert_eq};
+
+fn digit() -> Int with Random {
+    let x = Random.next();
+    x % 10
+}
+
+// Three draws in order, one decimal digit each.
+fn draws() -> Int with Random {
+    let a = digit();
+    let b = digit();
+    let c = digit();
+    event("drew");
+    a *% 100 +% b *% 10 +% c
+}
+
+fn deadline(after: Int) -> Int with Clock {
+    Clock.now() +% after
+}
+
+// A stopped clock that `sleep` moves.
+fn later(d: Int) -> Int with Clock {
+    Clock.sleep(d);
+    Clock.now()
+}
+
+// A test: one seed, one schedule of draws, whatever the clock reads (`weir test`).
+#[test]
+fn same_seed_same_draws() with Alloc, Panic {
+    let a = world(0, Draws::Seed(7), || draws());
+    let b = world(99, Draws::Seed(7), || draws());
+    assert_eq(b, a)
+}
+
+fn main() -> Int with Alloc, Panic {
+    let a = world(0, Draws::Seed(7), || draws());
+    // The same seed draws the same numbers.
+    let b = world(0, Draws::Seed(7), || draws());
+    let c = with SimRandom(atomic(8)) { draws() };
+    let d = world(500, Draws::Seed(7), || deadline(20));
+    // A world's clock, not the one outside it.
+    let e = with SimClock(9) { world(100, Draws::Seed(1), || Clock.now()) };
+    let same = world(3, Draws::Seed(7), || Clock.now() == 3);
+    // `SimClock` runs no tasks: `sleep` moves it and returns; a sleep of 0 or less leaves it.
+    let f = with SimClock(9) {
+        let g = later(5);
+        g +% later(-3)
+    };
+    event("done");
+    if a == b && same { a *% 1000000 +% c *% 1000 +% d +% e +% f } else { 0 }
+}
+
+//> outcome: value 638307648
+//> trace: drew, drew, drew, done

@@ -1,0 +1,1983 @@
+//! Ordered collections by `Ord` (see `std::cmp`): [`BTreeMap`], a map whose entries are kept in
+//! key order, and [`BTreeSet`], its keys alone (Rust's `std::collections::{BTreeMap, BTreeSet}`).
+//! Lookup, insert and remove are O(log n); iteration visits the keys in ascending order, whatever
+//! the order they were inserted in; [`BTreeMap::range`] visits the keys between two [`Bound`]s
+//! in O(log n + k). Methods that may grow the map ask for `Alloc in r` (`new`, `insert`,
+//! `get_or_insert_with`, `extend`), those that destroy entries ask for `Free in r` (`remove`,
+//! `retain`, `clear`), each serving the region the map is in (`BTreeMap<K, V> in heap` with
+//! `Alloc in heap`); lookups and iteration need no capability.
+//!
+//! Rust's `entry` API is `std::map::HashMap`'s three methods here, each answering `&mut V` after
+//! one descent: [`BTreeMap::get_or_insert`] (`or_insert(v)`), [`BTreeMap::get_or_insert_with`]
+//! (`m.get_or_insert_with(k, || Buf::new()).push(x)`) and [`BTreeMap::get_or_insert_from`], which
+//! takes the key by reference and makes the owned key only on a miss. Bind the answer before a
+//! compound assignment (`let n = m.get_or_insert(k, 0); *n += 1;`): `*m.get_or_insert(k, 0) += 1`
+//! evaluates the place twice, which is R-Loan.
+//!
+//! One deliberate difference from Rust: a range whose lower bound lies past its upper bound
+//! (`range(Included(&5), Included(&3))`, or one key excluded at both ends) is empty, where Rust's
+//! `range` panics. A range is a question about the keys, and no key answers it; the panic put
+//! `Panic` in the row of every caller that builds its bounds from data.
+// The layout (decisions 10530-10531). The entries sit densely, in no particular order, in one
+// `Buf<Entry<K, V>>`, as `std::map::HashMap`'s do; the tree is a `Buf<Node>` of `copy` nodes that
+// name entries by `u32` position. A node holds at most `CAP` = 15 keys and `EDGES` = 16 children,
+// 128 bytes, two cache lines: a node is searched by binary search over its keys, so a lookup visits
+// about log_16 n nodes. Every node but the root holds at least `MIN` = 7 keys; a full node splits
+// into nodes of 8 and 7 keys around its median, so the tree is at most 12 levels deep at 2^32
+// entries, and a path is a fixed array of `DEPTH` = 16 (node, slot) pairs with no parent pointer.
+// A freed node is marked `len == NIL` and chained through `kids[0]` onto a free list, which
+// `insert` takes from before growing the pool. Space per entry: the entry itself, its `u32` in a
+// node, and the nodes' fill, 128 bytes per 7 to 15 keys (9 to 18 bytes an entry).
+//
+// Why the keys are not inline in the nodes: an array element of a non-`copy` type cannot be
+// borrowed in place, and the checker reads an array as one place, so `[Option<K>; 15]` nodes give
+// no `&K` and no per-slot moves (spikes/r10450-btree/inline_array_slots.weir); keys and values in
+// two buffers lend no `&K` beside an `&mut V` of the same entry (two_buf_fields.weir), which
+// `for_each_mut`, `iter_mut` and `retain` need. With the entries apart, every move the tree makes
+// (split, steal, merge) copies `u32`s, and a borrow of a key or value is an element borrow. The
+// cost is one indirection per comparison. `remove` takes the entry out by `swap_remove`, so the
+// node slot naming the last entry is found again by its key and re-pointed (one more descent).
+use buf::{Buf};
+use clone::{Clone};
+use cmp::{Eq, Ord, Order, Less, Equal, Greater};
+use debug::{Debug, DeriveDebug};
+use default::{Default};
+use iter::{Iterator};
+use option::{};
+use string::{Fmt, put_str};
+use tuple::{};
+
+// Keys a node holds at most; children at most; keys at least, outside the root.
+const CAP: usize = 15;
+const EDGES: usize = 16;
+const MIN: usize = 7;
+// The keys a split leaves in the left node; the median goes up, the rest (7) to the right.
+const HALF: usize = 8;
+const RIGHT: usize = 7;
+// A full node with one more key and child, while it splits.
+const CAP1: usize = 16;
+const EDGES1: usize = 17;
+// The levels a path holds: more than the 12 that 2^32 entries can reach.
+const DEPTH: usize = 16;
+// No node, no entry; a free node's `len`.
+const NIL: u32 = 4294967295;
+// The most entries a map holds: an entry's position must fit a `u32` below `NIL`.
+const MAX_LEN: usize = 4294967295;
+
+// A key and its value, matched as `E(k, v)` by value or through a borrow (a one-variant enum,
+// since a struct's fields cannot be moved out).
+enum Entry<K, V> {
+    E(K, V),
+}
+
+// `len` keys, each the position of its entry, ascending by key; an internal node's `len + 1`
+// children, `kids[i]` holding the keys between `keys[i - 1]` and `keys[i]`. A leaf's children
+// are `NIL`, so `kids[0]` tells the two apart. Slots past `len` hold `NIL`.
+struct Node: forget copy {
+    len: u32,
+    keys: [u32; CAP],
+    kids: [u32; EDGES],
+}
+
+impl Node {
+    const EMPTY: Node = Node { len: 0, keys: [NIL; CAP], kids: [NIL; EDGES] };
+}
+
+// A path from the root: `node[d]` at level `d` and `slot[d]` the child taken there, or at the
+// last level the key it ends at. As a cursor it ends at the next key to visit (each level above
+// visits its slot's key once the child below is done), and it stops when it reaches the key at
+// (`end_node`, `end_slot`): a range's first key past its upper bound.
+struct Path: forget copy {
+    node: [u32; DEPTH],
+    slot: [u32; DEPTH],
+    len: usize,
+    end_node: u32,
+    end_slot: u32,
+}
+
+impl Path {
+    const EMPTY: Path = Path {
+        node: [NIL; DEPTH],
+        slot: [0; DEPTH],
+        len: 0,
+        end_node: NIL,
+        end_slot: 0,
+    };
+}
+
+/// An end of a range of keys (Rust's `std::ops::Bound`): [`BTreeMap::range`] and
+/// [`BTreeSet::range`] take one for each end.
+pub enum Bound<T> {
+    /// The keys from (or up to) this one, itself included.
+    Included(T),
+    /// The keys past (or before) this one, itself excluded.
+    Excluded(T),
+    /// No bound at this end.
+    Unbounded,
+}
+
+/// The variant, as Rust's derive shows `std::ops::Bound`: `Included(3)`, `Unbounded`.
+impl<T: Debug> Debug for Bound<T> = DeriveDebug;
+
+/// What [`BTreeMap::check`] answers: the tree's shape, and how often each step that keeps it
+/// balanced has run since the map was made (a clone starts from its original's counts). For
+/// tests that must show every case ran, and for tuning.
+pub struct BTreeStats: forget copy {
+    /// Levels from the root to the leaves; 0 when the map is empty.
+    pub height: usize,
+    /// Nodes in the tree.
+    pub nodes: usize,
+    /// Nodes on the free list, kept for the next insertions.
+    pub free: usize,
+    /// Full nodes an insertion split in two.
+    pub splits: u64,
+    /// Keys removed from an internal node, whose place their predecessor took.
+    pub inner_removals: u64,
+    /// Nodes left short by a removal that took a key from their left sibling.
+    pub steals_left: u64,
+    /// Nodes left short by a removal that took a key from their right sibling.
+    pub steals_right: u64,
+    /// Nodes left short by a removal that merged into their left sibling.
+    pub merges_left: u64,
+    /// Nodes left short by a removal that merged with their right sibling.
+    pub merges_right: u64,
+    /// Roots emptied by a merge below them, their one child becoming the root.
+    pub collapses: u64,
+}
+
+/// Every field, as the derive writes a struct: `BTreeStats { height: 1, nodes: 1, … }`.
+impl Debug for BTreeStats = DeriveDebug;
+
+impl BTreeStats {
+    const ZERO: BTreeStats = BTreeStats {
+        height: 0,
+        nodes: 0,
+        free: 0,
+        splits: 0,
+        inner_removals: 0,
+        steals_left: 0,
+        steals_right: 0,
+        merges_left: 0,
+        merges_right: 0,
+        collapses: 0,
+    };
+}
+
+/// A map from `K` to `V` ordered by `K`'s `Ord`: a B-tree of nodes of up to 15 keys over the
+/// entries stored densely in one buffer.
+///
+/// [`BTreeMap::get`], [`BTreeMap::insert`] and [`BTreeMap::remove`] are O(log n) comparisons
+/// (`insert` amortised O(1) allocation: the buffers double); iteration is in ascending key order,
+/// O(1) amortised per entry. The keys must not change their order while in the map (an `Ord`
+/// that answers differently for the same keys leaves lookups unspecified, never unsafe). At most
+/// 2^32 − 1 entries; a larger map fails as an allocation does. Dropping the map destroys its
+/// entries.
+pub struct BTreeMap<K, V> {
+    entries: Buf<Entry<K, V>>,
+    nodes: Buf<Node>,
+    root: u32,
+    free: u32,
+    height: usize,
+    stats: BTreeStats,
+}
+
+// Node `n` (a copy); an empty node past the pool.
+fn node<K, V>(m: &BTreeMap<K, V>, n: u32) -> Node {
+    let i = usize::from(n);
+    if i < m.nodes.len() { m.nodes[i] } else { Node::EMPTY }
+}
+
+fn set_node<K, V>(m: &mut BTreeMap<K, V>, n: u32, nd: Node) {
+    let i = usize::from(n);
+    if i < m.nodes.len() { m.nodes[i] = nd }
+}
+
+// Puts node `n` on the free list.
+fn release<K, V>(m: &mut BTreeMap<K, V>, n: u32) {
+    let nd = Node::EMPTY;
+    nd.len = NIL;
+    nd.kids[0] = m.free;
+    set_node(m, n, nd);
+    m.free = n;
+}
+
+fn count(nd: &Node) -> usize {
+    usize::from(nd.len)
+}
+
+fn is_leaf(nd: &Node) -> Bool {
+    nd.kids[0] == NIL
+}
+
+// Key `i` and child `i` of a node, `NIL` past its arrays; the setters ignore such an `i`.
+fn key(nd: &Node, i: usize) -> u32 {
+    if i < CAP { nd.keys[i] } else { NIL }
+}
+
+fn kid(nd: &Node, i: usize) -> u32 {
+    if i < EDGES { nd.kids[i] } else { NIL }
+}
+
+fn set_key(nd: &mut Node, i: usize, x: u32) {
+    if i < CAP { nd.keys[i] = x }
+}
+
+fn set_kid(nd: &mut Node, i: usize, x: u32) {
+    if i < EDGES { nd.kids[i] = x }
+}
+
+// Puts key `x` at `i` and child `c` right of it, moving the keys from `i` and the children from
+// `i + 1` up a place; the node has room.
+fn insert_key(nd: &mut Node, i: usize, x: u32, c: u32) {
+    let n = count(nd);
+    if i > n { return };
+    for t in 0..n -% i {
+        let j = n -% t;
+        set_key(nd, j, key(nd, j -% 1));
+        set_kid(nd, j +% 1, kid(nd, j));
+    };
+    set_key(nd, i, x);
+    set_kid(nd, i +% 1, c);
+    nd.len +%= 1;
+}
+
+// Takes out key `i` and the child right of it, moving the later ones down a place.
+fn remove_key(nd: &mut Node, i: usize) {
+    let n = count(nd);
+    if i >= n { return };
+    for j in i +% 1..n {
+        set_key(nd, j -% 1, key(nd, j));
+        set_kid(nd, j, kid(nd, j +% 1));
+    };
+    set_key(nd, n -% 1, NIL);
+    set_kid(nd, n, NIL);
+    nd.len -%= 1;
+}
+
+// Puts key `x` first and child `c` before every other.
+fn insert_front(nd: &mut Node, x: u32, c: u32) {
+    let n = count(nd);
+    for t in 0..n {
+        let j = n -% t;
+        set_key(nd, j, key(nd, j -% 1));
+    };
+    for t in 0..n +% 1 {
+        let j = n +% 1 -% t;
+        set_kid(nd, j, kid(nd, j -% 1));
+    };
+    set_key(nd, 0, x);
+    set_kid(nd, 0, c);
+    nd.len +%= 1;
+}
+
+// Takes out the first key and the first child.
+fn remove_front(nd: &mut Node) {
+    let n = count(nd);
+    if n == 0 { return };
+    for j in 1..n { set_key(nd, j -% 1, key(nd, j)) };
+    for j in 1..n +% 1 { set_kid(nd, j -% 1, kid(nd, j)) };
+    set_key(nd, n -% 1, NIL);
+    set_kid(nd, n, NIL);
+    nd.len -%= 1;
+}
+
+// Appends key `x` and child `c` after every other; the node has room.
+fn push_back(nd: &mut Node, x: u32, c: u32) {
+    let n = count(nd);
+    set_key(nd, n, x);
+    set_kid(nd, n +% 1, c);
+    nd.len +%= 1;
+}
+
+// Takes out the last key and the last child.
+fn remove_back(nd: &mut Node) {
+    let n = count(nd);
+    if n == 0 { return };
+    set_key(nd, n -% 1, NIL);
+    set_kid(nd, n, NIL);
+    nd.len -%= 1;
+}
+
+// Appends separator `x` and then every key and child of `b` to `a`: a merge of two siblings
+// around the key between them. They fit: a short node and a sibling at the minimum hold
+// `2 · MIN = 14` keys with the separator.
+fn merge_into(a: &mut Node, x: u32, b: &Node) {
+    let n = count(a);
+    let k = count(b);
+    set_key(a, n, x);
+    for j in 0..k { set_key(a, n +% 1 +% j, key(b, j)) };
+    for j in 0..k +% 1 { set_kid(a, n +% 1 +% j, kid(b, j)) };
+    a.len = (n +% 1 +% k).wrap::<u32>();
+}
+
+// The two halves of the full node `nd` once key `x` goes in at `i` with child `c` right of it:
+// the left with the first `HALF` keys, the right with the last `CAP - HALF`, and the median
+// between them, which goes up.
+fn split(nd: &Node, i: usize, x: u32, c: u32) -> (Node, Node, u32) {
+    let tk = [NIL; CAP1];
+    let tc = [NIL; EDGES1];
+    for j in 0..CAP1 {
+        tk[j] = if j < i { key(nd, j) } else if j == i { x } else { key(nd, j -% 1) };
+    };
+    for j in 0..EDGES1 {
+        tc[j] = if j <= i { kid(nd, j) } else if j == i +% 1 { c } else { kid(nd, j -% 1) };
+    };
+    let l = Node::EMPTY;
+    let r = Node::EMPTY;
+    for j in 0..HALF {
+        l.keys[j] = tk[j];
+        l.kids[j] = tc[j];
+    };
+    l.kids[HALF] = tc[HALF];
+    l.len = HALF.wrap::<u32>();
+    for j in 0..RIGHT {
+        let s = j +% HALF +% 1;
+        if s < CAP1 { r.keys[j] = tk[s] };
+        if s < EDGES1 { r.kids[j] = tc[s] };
+    };
+    r.kids[RIGHT] = tc[EDGES1 - 1];
+    r.len = RIGHT.wrap::<u32>();
+    (l, r, tk[HALF])
+}
+
+fn push(p: &mut Path, n: u32, s: usize) {
+    let d = p.len;
+    if d < DEPTH {
+        p.node[d] = n;
+        p.slot[d] = s.wrap::<u32>();
+        p.len = d +% 1;
+    }
+}
+
+// The node and slot a path ends at; `NIL` and 0 for an empty one.
+fn top_node(p: &Path) -> u32 {
+    let d = p.len -% 1;
+    if d < DEPTH { p.node[d] } else { NIL }
+}
+
+fn top_slot(p: &Path) -> usize {
+    let d = p.len -% 1;
+    if d < DEPTH { usize::from(p.slot[d]) } else { 0 }
+}
+
+// The keys of node `n`, 0 past the pool.
+fn len_of<K, V>(m: &BTreeMap<K, V>, n: u32) -> usize {
+    let i = usize::from(n);
+    if i < m.nodes.len() { usize::from(m.nodes[i].len) } else { 0 }
+}
+
+// The position of the entry a cursor is at; past the entries when it is done.
+fn front<K, V>(m: &BTreeMap<K, V>, p: &Path) -> usize {
+    if p.len == 0 { return MAX_LEN };
+    usize::from(key(&node(m, top_node(p)), top_slot(p)))
+}
+
+// Goes down from node `c` to its leftmost leaf, each level at slot 0.
+fn descend_first<K, V>(m: &BTreeMap<K, V>, p: &mut Path, c: u32) {
+    let n = c;
+    for _step in 0..DEPTH {
+        if n == NIL { return };
+        push(p, n, 0);
+        n = kid(&node(m, n), 0);
+    }
+}
+
+// Goes down from node `c` to its rightmost leaf: each internal level at its last child, the
+// leaf at its last key.
+fn descend_last<K, V>(m: &BTreeMap<K, V>, p: &mut Path, c: u32) {
+    let n = c;
+    for _step in 0..DEPTH {
+        if n == NIL { return };
+        let nd = node(m, n);
+        let k = count(&nd);
+        if is_leaf(&nd) {
+            push(p, n, k -% 1);
+            return
+        };
+        push(p, n, k);
+        n = kid(&nd, k);
+    }
+}
+
+// Leaves the levels whose slot is past their keys, so a cursor ends at its next key; one that
+// runs out of levels, or reaches its end position, is done (empty).
+fn settle<K, V>(m: &BTreeMap<K, V>, p: &mut Path) {
+    for _step in 0..DEPTH {
+        let d = p.len -% 1;
+        if d >= DEPTH { return };
+        if usize::from(p.slot[d]) < len_of(m, p.node[d]) { break };
+        p.len = d;
+    };
+    if p.len != 0 && top_node(p) == p.end_node && top_slot(p) == usize::from(p.end_slot) {
+        p.len = 0
+    }
+}
+
+// Moves a cursor past the key it is at: to the leftmost leaf of the child right of the key, or
+// along its leaf, then up past finished levels.
+fn advance<K, V>(m: &BTreeMap<K, V>, p: &mut Path) {
+    let d = p.len -% 1;
+    if d >= DEPTH { return };
+    let n = p.node[d];
+    let s = usize::from(p.slot[d]) +% 1;
+    p.slot[d] = s.wrap::<u32>();
+    descend_first(m, p, kid(&node(m, n), s));
+    settle(m, p);
+}
+
+// The entry a cursor is at and the cursor moved past it: an iterator's step, the cursor taken
+// and given back by value.
+fn pull<K, V>(m: &BTreeMap<K, V>, p: Path) -> (usize, Path) {
+    let q = p;
+    let e = front(m, &q);
+    advance(m, &mut q);
+    (e, q)
+}
+
+// A cursor at the first key.
+fn first_path<K, V>(m: &BTreeMap<K, V>) -> Path {
+    let p = Path::EMPTY;
+    descend_first(m, &mut p, m.root);
+    p
+}
+
+// A path to the last key.
+fn last_path<K, V>(m: &BTreeMap<K, V>) -> Path {
+    let p = Path::EMPTY;
+    descend_last(m, &mut p, m.root);
+    p
+}
+
+// The key of entry `e`; `None` past the entries.
+fn key_at<K, V>(m: &BTreeMap<K, V>, e: usize) -> Option<&{m} K> {
+    if e < m.entries.len() {
+        match &m.entries[e] {
+            E(k, _) => Some(k),
+        }
+    } else {
+        None
+    }
+}
+
+// How the key of entry `e` orders against `k` (`Greater` past the entries).
+fn order_at<K: Ord, V>(m: &BTreeMap<K, V>, e: u32, k: &K) -> Order {
+    let i = usize::from(e);
+    if i < m.entries.len() {
+        match &m.entries[i] {
+            E(x, _) => x.cmp(k),
+        }
+    } else {
+        Greater
+    }
+}
+
+// Where `k` is in node `nd`: `(true, i)` when key `i` equals it, else `(false, i)` with `i` the
+// number of keys below it, the child to descend into. A binary search: at most 4 comparisons.
+fn find_in<K: Ord, V>(m: &BTreeMap<K, V>, nd: &Node, k: &K) -> (Bool, usize) {
+    let lo = 0usize;
+    let hi = count(nd);
+    for _step in 0..5usize {
+        if lo >= hi { break };
+        let mid = lo +% (hi -% lo) / 2;
+        match order_at(m, key(nd, mid), k) {
+            Less => lo = mid +% 1,
+            Greater => hi = mid,
+            Equal => return (true, mid),
+        }
+    };
+    (false, lo)
+}
+
+// The path to `k`: `(p, true)` with `p` ending at the node and slot that hold it, else
+// `(p, false)` with `p` ending at the leaf slot where it would go (empty in an empty map).
+fn seek<K: Ord, V>(m: &BTreeMap<K, V>, k: &K) -> (Path, Bool) {
+    let p = Path::EMPTY;
+    let n = m.root;
+    for _d in 0..DEPTH {
+        if n == NIL { break };
+        let nd = node(m, n);
+        let (hit, i) = find_in(m, &nd, k);
+        push(&mut p, n, i);
+        if hit { return (p, true) };
+        n = kid(&nd, i);
+    };
+    (p, false)
+}
+
+// A cursor at the first key at least `k` (`past`: greater than `k`).
+fn lower<K: Ord, V>(m: &BTreeMap<K, V>, k: &K, past: Bool) -> Path {
+    let p = Path::EMPTY;
+    let n = m.root;
+    for _d in 0..DEPTH {
+        if n == NIL { break };
+        let nd = node(m, n);
+        let (hit, i) = find_in(m, &nd, k);
+        if hit && !past {
+            push(&mut p, n, i);
+            break
+        };
+        let j = if hit { i +% 1 } else { i };
+        push(&mut p, n, j);
+        n = kid(&nd, j);
+    };
+    settle(m, &mut p);
+    p
+}
+
+// A cursor over the keys a pair of bounds admits: from the first key the lower one admits to
+// the first key past the upper one. Empty when the lower bound lies past the upper one.
+fn span<K: Ord, V>(m: &BTreeMap<K, V>, lo: Bound<&K>, hi: Bound<&K>) -> Path {
+    let (a, a_past) = match lo {
+        Included(k) => (Some(k), false),
+        Excluded(k) => (Some(k), true),
+        Unbounded => (None, false),
+    };
+    let (b, b_incl) = match hi {
+        Included(k) => (Some(k), true),
+        Excluded(k) => (Some(k), false),
+        Unbounded => (None, false),
+    };
+    if let Some(x) = a {
+        if let Some(y) = b {
+            match x.cmp(y) {
+                Greater => return Path::EMPTY,
+                Equal => if a_past && !b_incl { return Path::EMPTY },
+                Less => (),
+            }
+        }
+    };
+    let p = match a {
+        Some(x) => lower(m, x, a_past),
+        None => first_path(m),
+    };
+    if let Some(y) = b {
+        let end = lower(m, y, b_incl);
+        if end.len != 0 {
+            p.end_node = top_node(&end);
+            p.end_slot = top_slot(&end).wrap::<u32>();
+        }
+    };
+    settle(m, &mut p);
+    p
+}
+
+// The path to the key of entry `e` (empty past the entries).
+fn path_of<K: Ord, V>(m: &BTreeMap<K, V>, e: usize) -> Path {
+    match key_at(m, e) {
+        Some(k) => {
+            let (p, _hit) = seek(m, k);
+            p
+        },
+        None => Path::EMPTY,
+    }
+}
+
+// Takes the key `p` ends at out of the tree and answers its entry's position; the entry stays
+// in `entries`. A leaf loses the key; an internal node takes in its place its predecessor, the
+// last key of the rightmost leaf below its left child, which that leaf loses. Then the short
+// nodes up the path are mended (`rebalance`).
+fn unlink<K, V>(m: &mut BTreeMap<K, V>, p: Path) -> usize {
+    let p = p;
+    let d = p.len -% 1;
+    if d >= DEPTH { return MAX_LEN };
+    let n = p.node[d];
+    let i = usize::from(p.slot[d]);
+    let nd = node(m, n);
+    let e = usize::from(key(&nd, i));
+    if is_leaf(&nd) {
+        remove_key(&mut nd, i);
+        set_node(m, n, nd);
+    } else {
+        descend_last(m, &mut p, kid(&nd, i));
+        let l = top_node(&p);
+        let ln = node(m, l);
+        set_key(&mut nd, i, key(&ln, count(&ln) -% 1));
+        remove_back(&mut ln);
+        set_node(m, l, ln);
+        set_node(m, n, nd);
+        m.stats.inner_removals +%= 1;
+    };
+    rebalance(m, p);
+    e
+}
+
+// Mends the nodes a removal left short, from the end of `p` up: a node below `MIN` keys takes
+// one through its parent from a sibling that can spare one, the left first, else merges with a
+// sibling around the key between them, which leaves the parent a key shorter. A root left with
+// no key gives way to its one child, or empties the map.
+fn rebalance<K, V>(m: &mut BTreeMap<K, V>, p: Path) {
+    let d = p.len -% 1;
+    for _step in 0..DEPTH {
+        if d >= DEPTH { return };
+        let c = p.node[d];
+        let cn = node(m, c);
+        if d == 0 {
+            if cn.len == 0 {
+                let down = kid(&cn, 0);
+                if down == NIL {
+                    m.height = 0;
+                } else {
+                    m.height -%= 1;
+                    m.stats.collapses +%= 1;
+                };
+                m.root = down;
+                release(m, c);
+            };
+            return
+        };
+        if count(&cn) >= MIN { return };
+        let up = d -% 1;
+        if up >= DEPTH { return };
+        let pid = p.node[up];
+        let s = usize::from(p.slot[up]);
+        let pn = node(m, pid);
+        let left = if s > 0 { kid(&pn, s -% 1) } else { NIL };
+        let right = if s < count(&pn) { kid(&pn, s +% 1) } else { NIL };
+        let ln = node(m, left);
+        let rn = node(m, right);
+        if left != NIL && count(&ln) > MIN {
+            let last = count(&ln);
+            insert_front(&mut cn, key(&pn, s -% 1), kid(&ln, last));
+            set_key(&mut pn, s -% 1, key(&ln, last -% 1));
+            remove_back(&mut ln);
+            set_node(m, left, ln);
+            set_node(m, c, cn);
+            set_node(m, pid, pn);
+            m.stats.steals_left +%= 1;
+            return
+        };
+        if right != NIL && count(&rn) > MIN {
+            push_back(&mut cn, key(&pn, s), kid(&rn, 0));
+            set_key(&mut pn, s, key(&rn, 0));
+            remove_front(&mut rn);
+            set_node(m, right, rn);
+            set_node(m, c, cn);
+            set_node(m, pid, pn);
+            m.stats.steals_right +%= 1;
+            return
+        };
+        if left != NIL {
+            merge_into(&mut ln, key(&pn, s -% 1), &cn);
+            remove_key(&mut pn, s -% 1);
+            set_node(m, left, ln);
+            release(m, c);
+            m.stats.merges_left +%= 1;
+        } else {
+            merge_into(&mut cn, key(&pn, s), &rn);
+            remove_key(&mut pn, s);
+            set_node(m, c, cn);
+            release(m, right);
+            m.stats.merges_right +%= 1;
+        };
+        set_node(m, pid, pn);
+        d = up;
+    }
+}
+
+// Takes entry `e` out of `entries` by `swap_remove`, first re-pointing the node slot that names
+// the last entry, which moves into `e`'s place, found by its key.
+fn take<K: Ord, V>(m: &mut BTreeMap<K, V>, e: usize) -> Option<Entry<K, V>> {
+    let n = m.entries.len();
+    if e >= n { return None };
+    let last = n -% 1;
+    if e != last {
+        let p = path_of(m, last);
+        let at = top_node(&p);
+        let nd = node(m, at);
+        set_key(&mut nd, top_slot(&p), e.wrap::<u32>());
+        set_node(m, at, nd);
+    };
+    if e < m.entries.len() { Some(m.entries.swap_remove(e)) } else { None }
+}
+
+// Takes the key `p` ends at out of the map, entry and all.
+fn take_at<K: Ord, V>(m: &mut BTreeMap<K, V>, p: Path) -> Option<(K, V)> {
+    let e = unlink(m, p);
+    match take(m, e) {
+        Some(E(k, v)) => Some((k, v)),
+        None => None,
+    }
+}
+
+// Where `k` is, after one descent: `Ok` with its entry's position, else `Err` with the path to
+// the leaf slot where it would go (`seek`'s on a miss). A hit always names an entry: `order_at`
+// answers `Equal` only for a position below `len`, so a hit's `e` past the entries cannot occur.
+fn locate<K: Ord, V>(
+    m: &BTreeMap<K, V>,
+    k: &K,
+) -> Result<usize, Path> ensures Ok(e) => e < m.entries.len {
+    let (p, hit) = seek(m, k);
+    if hit {
+        let e = front(m, &p);
+        if e < m.entries.len() { return Ok(e) };
+    };
+    Err(p)
+}
+
+// The entry a lookup for `k` finds; past the entries when there is none.
+fn find<K: Ord, V>(m: &BTreeMap<K, V>, k: &K) -> usize {
+    let n = m.root;
+    for _d in 0..DEPTH {
+        if n == NIL { break };
+        let nd = node(m, n);
+        let (hit, s) = find_in(m, &nd, k);
+        if hit { return usize::from(key(&nd, s)) };
+        n = kid(&nd, s);
+    };
+    MAX_LEN
+}
+
+// How the key of entry `e` orders against the target `f` compares with (`Greater` past the
+// entries).
+fn order_by<K, V>(m: &BTreeMap<K, V>, e: u32, f: fn(&K) -> Order) -> Order {
+    let i = usize::from(e);
+    if i < m.entries.len() {
+        match &m.entries[i] {
+            E(x, _) => f(x),
+        }
+    } else {
+        Greater
+    }
+}
+
+// `find_in` with the comparison made by `f`: a binary search of node `nd`.
+fn find_in_by<K, V>(m: &BTreeMap<K, V>, nd: &Node, f: fn(&K) -> Order) -> (Bool, usize) {
+    let lo = 0usize;
+    let hi = count(nd);
+    for _step in 0..5usize {
+        if lo >= hi { break };
+        let mid = lo +% (hi -% lo) / 2;
+        match order_by(m, key(nd, mid), f) {
+            Less => lo = mid +% 1,
+            Greater => hi = mid,
+            Equal => return (true, mid),
+        }
+    };
+    (false, lo)
+}
+
+// `seek` with the comparison made by `f`.
+fn seek_by<K, V>(m: &BTreeMap<K, V>, f: fn(&K) -> Order) -> (Path, Bool) {
+    let p = Path::EMPTY;
+    let n = m.root;
+    for _d in 0..DEPTH {
+        if n == NIL { break };
+        let nd = node(m, n);
+        let (hit, i) = find_in_by(m, &nd, f);
+        push(&mut p, n, i);
+        if hit { return (p, true) };
+        n = kid(&nd, i);
+    };
+    (p, false)
+}
+
+// `find` with the comparison made by `f`.
+fn find_by<K, V>(m: &BTreeMap<K, V>, f: fn(&K) -> Order) -> usize {
+    let n = m.root;
+    for _d in 0..DEPTH {
+        if n == NIL { break };
+        let nd = node(m, n);
+        let (hit, s) = find_in_by(m, &nd, f);
+        if hit { return usize::from(key(&nd, s)) };
+        n = kid(&nd, s);
+    };
+    MAX_LEN
+}
+
+impl<K, V> BTreeMap<K, V> {
+    /// The number of entries. O(1).
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// `true` when the map has no entries. O(1).
+    pub fn is_empty(&self) -> Bool {
+        self.entries.len() == 0
+    }
+
+    /// The entry with the least key, or `None` when the map is empty. O(log n).
+    pub fn first_key_value(&self) -> Option<(&K, &V)> {
+        let e = front(self, &first_path(self));
+        if e < self.entries.len() {
+            match &self.entries[e] {
+                E(k, v) => Some((k, v)),
+            }
+        } else {
+            None
+        }
+    }
+
+    /// The entry with the greatest key, or `None` when the map is empty. O(log n).
+    pub fn last_key_value(&self) -> Option<(&K, &V)> {
+        let e = front(self, &last_path(self));
+        if e < self.entries.len() {
+            match &self.entries[e] {
+                E(k, v) => Some((k, v)),
+            }
+        } else {
+            None
+        }
+    }
+
+    /// Calls `f` on every key and value, in ascending key order. O(n).
+    pub fn for_each(&self, f: fn(&K, &V)) {
+        let c = first_path(self);
+        for _step in 0..self.entries.len() {
+            let e = front(self, &c);
+            advance(self, &mut c);
+            if e < self.entries.len() {
+                match &self.entries[e] {
+                    E(k, v) => f(k, v),
+                }
+            }
+        }
+    }
+
+    /// Calls `f` on every key and a mutable borrow of its value, in ascending key order. O(n).
+    pub fn for_each_mut(&mut self, f: fn(&K, &mut V)) {
+        let c = first_path(self);
+        for _step in 0..self.entries.len() {
+            let e = front(self, &c);
+            advance(self, &mut c);
+            if e < self.entries.len() {
+                match &mut self.entries[e] {
+                    E(k, v) => f(&*k, v),
+                }
+            }
+        }
+    }
+
+    /// An iterator over the entries as `(&key, &value)`, in ascending key order:
+    /// `for (k, v) in m.iter()`. It borrows the map while it or an item lives. O(1) amortised a
+    /// step, O(log n) at worst.
+    pub fn iter(&self) -> Iter<K, V> {
+        Iter { m: self, p: first_path(self) }
+    }
+
+    /// An iterator over borrows of the keys, in ascending order (`copied()` for copies).
+    pub fn keys(&self) -> Keys<K, V> {
+        Keys { m: self, p: first_path(self) }
+    }
+
+    /// An iterator over borrows of the values, in the order of their keys.
+    pub fn values(&self) -> Values<K, V> {
+        Values { m: self, p: first_path(self) }
+    }
+
+    // A lending cursor, as `HashMap::iter_mut` is (research/lending-iteration.md): its item
+    // borrows into an `E(k, v)` entry.
+    /// A cursor over the entries as `(&key, &mut value)`, in ascending key order:
+    /// `for (k, v) in m.iter_mut()`. Each item holds the cursor's loan, so it ends at the next
+    /// pull, and the map cannot be inserted into or removed from while the cursor lives.
+    pub fn iter_mut(&mut self) -> IterMut<K, V> {
+        let p = first_path(self);
+        IterMut { m: self, p }
+    }
+
+    // No `Borrow`: Rust's `get<Q>(&self, k: &Q) where K: Borrow<Q> + Ord, Q: Ord` looks a
+    // `String` key up by a `&str`; Weir has no `Borrow`, so the lookup that needs no `K` takes
+    // the comparison instead, as `binary_search_by` does (decision 10620s, a departure from Rust).
+    /// The value whose key `f` finds, or `None`: `f(k)` answers how the stored key `k` orders
+    /// against the target, consistently with the map's order (`Less` for a key below it), so
+    /// `m.get_by(|k| k.as_bytes().cmp(&key))` looks a `String` key up by the bytes `key` with
+    /// no `String` made. Rust reaches this with `K: Borrow<Q>`. O(log n) calls of `f`.
+    pub fn get_by(&self, f: fn(&K) -> Order) -> Option<&{self} V> {
+        let e = find_by(self, f);
+        if e < self.entries.len() {
+            match &self.entries[e] {
+                E(_, v) => Some(v),
+            }
+        } else {
+            None
+        }
+    }
+
+    /// A mutable borrow of the value whose key `f` finds, as [`BTreeMap::get_by`] finds it.
+    pub fn get_mut_by(&mut self, f: fn(&K) -> Order) -> Option<&{self} mut V> {
+        let e = find_by(self, f);
+        if e < self.entries.len() {
+            match &mut self.entries[e] {
+                E(_, v) => Some(v),
+            }
+        } else {
+            None
+        }
+    }
+
+    /// The stored key `f` finds and its value, as [`BTreeMap::get_by`] finds it.
+    pub fn get_key_value_by(&self, f: fn(&K) -> Order) -> Option<(&{self} K, &V)> {
+        let e = find_by(self, f);
+        if e < self.entries.len() {
+            match &self.entries[e] {
+                E(k, v) => Some((k, v)),
+            }
+        } else {
+            None
+        }
+    }
+}
+
+impl<K: Ord, V> BTreeMap<K, V> {
+    /// The value for `k`, or `None` when the map has no such key. O(log n) comparisons.
+    pub fn get(&self, k: &K) -> Option<&{self} V> {
+        let e = find(self, k);
+        if e < self.entries.len() {
+            match &self.entries[e] {
+                E(_, v) => Some(v),
+            }
+        } else {
+            None
+        }
+    }
+
+    /// A mutable borrow of the value for `k`, or `None` when the map has no such key.
+    /// O(log n) comparisons.
+    pub fn get_mut(&mut self, k: &K) -> Option<&{self} mut V> {
+        let e = find(self, k);
+        if e < self.entries.len() {
+            match &mut self.entries[e] {
+                E(_, v) => Some(v),
+            }
+        } else {
+            None
+        }
+    }
+
+    /// The stored key equal to `k` and its value, or `None`. O(log n) comparisons.
+    pub fn get_key_value(&self, k: &K) -> Option<(&K, &V)> {
+        let e = find(self, k);
+        if e < self.entries.len() {
+            match &self.entries[e] {
+                E(k2, v) => Some((k2, v)),
+            }
+        } else {
+            None
+        }
+    }
+
+    /// `true` when the map has an entry for `k`. O(log n) comparisons.
+    pub fn contains_key(&self, k: &K) -> Bool {
+        find(self, k) < self.entries.len()
+    }
+
+    /// An iterator over the entries whose keys lie between `lo` and `hi`, in ascending order:
+    /// `m.range(Included(&a), Excluded(&b))` is Rust's `m.range(a..b)`. Empty when `lo` lies
+    /// past `hi` (see the module documentation). O(log n) to start, then as [`BTreeMap::iter`].
+    pub fn range(&self, lo: Bound<&K>, hi: Bound<&K>) -> Iter<K, V> {
+        Iter { m: self, p: span(self, lo, hi) }
+    }
+
+    /// Removes the entry for `k` and answers it, key and value, or `None` when there is none
+    /// (Rust's `remove_entry`). O(log n) comparisons.
+    pub fn remove_entry(&mut self, k: &K) -> Option<(K, V)> {
+        let (p, hit) = seek(self, k);
+        if !hit { return None };
+        take_at(self, p)
+    }
+
+    /// Removes the entry whose key `f` finds, as [`BTreeMap::get_by`] finds it, and answers it,
+    /// key and value, or `None` when there is none. O(log n).
+    pub fn remove_entry_by(&mut self, f: fn(&K) -> Order) -> Option<(K, V)> {
+        let (p, hit) = seek_by(self, f);
+        if !hit { return None };
+        take_at(self, p)
+    }
+
+    /// Removes and answers the entry with the least key, or `None` when the map is empty.
+    /// O(log n).
+    pub fn pop_first(&mut self) -> Option<(K, V)> {
+        if self.root == NIL { return None };
+        take_at(self, first_path(self))
+    }
+
+    /// Removes and answers the entry with the greatest key, or `None` when the map is empty.
+    /// O(log n).
+    pub fn pop_last(&mut self) -> Option<(K, V)> {
+        if self.root == NIL { return None };
+        take_at(self, last_path(self))
+    }
+
+    /// Checks the tree's structure and answers its shape and counts ([`BTreeStats`]), or what
+    /// is wrong: the keys strictly ascending in order, every node within its fill bounds (the
+    /// root 1 to 15 keys, the others 7 to 15), every leaf at one depth, `len()` the entries the
+    /// tree reaches, and no node both free and in the tree. It holds after every method; tests
+    /// call it to show so. O(n).
+    pub fn check(&self) -> Result<BTreeStats, Str> {
+        let s = self.stats;
+        s.height = self.height;
+        let f = self.free;
+        for _step in 0..self.nodes.len() {
+            if f == NIL { break };
+            let nd = node(self, f);
+            if usize::from(f) >= self.nodes.len() { return Err("a free node is past the pool") };
+            if nd.len != NIL { return Err("a node on the free list is in use") };
+            s.free +%= 1;
+            f = kid(&nd, 0);
+        };
+        if f != NIL { return Err("the free list does not end") };
+        // One walk: each node checked as it is entered, each key compared with the one before
+        // it in order (a leaf's keys as it is entered, an internal node's key `i - 1` on the
+        // way back from child `i - 1`).
+        let seen = 0usize;
+        let prev = MAX_LEN;
+        if self.root == NIL {
+            if self.height != 0 || self.entries.len() != 0 {
+                return Err("an empty tree has entries")
+            };
+        } else {
+            check_node(self, self.root, 1)?;
+            s.nodes = 1;
+            let p = Path::EMPTY;
+            push(&mut p, self.root, 0);
+            for _step in 0..self.nodes.len() *% (EDGES +% 2) {
+                let d = p.len -% 1;
+                if d >= DEPTH { break };
+                let nd = node(self, p.node[d]);
+                let i = usize::from(p.slot[d]);
+                if is_leaf(&nd) {
+                    for j in 0..count(&nd) {
+                        let e = usize::from(key(&nd, j));
+                        in_order(self, seen, prev, e)?;
+                        prev = e;
+                        seen +%= 1;
+                    };
+                    p.len = d;
+                    continue
+                };
+                if i > count(&nd) {
+                    p.len = d;
+                    continue
+                };
+                if i > 0 {
+                    let e = usize::from(key(&nd, i -% 1));
+                    in_order(self, seen, prev, e)?;
+                    prev = e;
+                    seen +%= 1;
+                };
+                p.slot[d] = (i +% 1).wrap::<u32>();
+                if p.len >= self.height { return Err("an internal node at the leaves' depth") };
+                let c = kid(&nd, i);
+                push(&mut p, c, 0);
+                check_node(self, c, p.len)?;
+                s.nodes +%= 1;
+            };
+            if p.len != 0 { return Err("the walk of the nodes did not finish") };
+        };
+        if s.nodes +% s.free != self.nodes.len() {
+            return Err("a node is neither in the tree nor free")
+        };
+        if seen != self.entries.len() { return Err("len() is not the keys in the tree") };
+        Ok(s)
+    }
+}
+
+// Entry `e`, the key after entry `prev` in order when `seen` keys came before: it must exist,
+// and its key must order after `prev`'s.
+fn in_order<K: Ord, V>(
+    m: &BTreeMap<K, V>,
+    seen: usize,
+    prev: usize,
+    e: usize,
+) -> Result<Unit, Str> {
+    let Some(y) = key_at(m, e) else { return Err("a key names no entry") };
+    if seen == 0 { return Ok(()) };
+    let Some(x) = key_at(m, prev) else { return Err("a key names no entry") };
+    match x.cmp(y) {
+        Less => Ok(()),
+        _ => Err("the keys do not ascend"),
+    }
+}
+
+// Node `n` at `level` (the root's is 1): in the pool, not free, within its fill bounds, its
+// children all present (internal) or all absent at the leaves' depth (a leaf).
+fn check_node<K, V>(m: &BTreeMap<K, V>, n: u32, level: usize) -> Result<Unit, Str> {
+    if usize::from(n) >= m.nodes.len() { return Err("a child is past the pool") };
+    let nd = node(m, n);
+    if nd.len == NIL { return Err("a node in the tree is free") };
+    let k = count(&nd);
+    if k > CAP || k == 0 { return Err("a node holds no key or too many") };
+    if level != 1 && k < MIN { return Err("a node below the root holds too few keys") };
+    let leaf = is_leaf(&nd);
+    if leaf && level != m.height { return Err("leaves at different depths") };
+    for j in 0..EDGES {
+        let c = nd.kids[j];
+        if (j <= k && !leaf) != (c != NIL) {
+            return Err("a node's children do not match its keys")
+        };
+    };
+    Ok(())
+}
+
+impl<K: Ord + drops {Free}, V: drops {Free}, r> BTreeMap<K, V> in r {
+    /// Removes `k`'s entry and answers its value, or `None` when there is none. The stored key
+    /// is destroyed, hence `with Free`. O(log n) comparisons; the nodes a removal leaves short
+    /// take a key from a sibling or merge with one, and a freed node is kept for reuse.
+    pub fn remove(&mut self, k: &K) -> Option<V> with Free in r {
+        let (p, hit) = seek(self, k);
+        if !hit { return None };
+        match take_at(self, p) {
+            Some((k0, v0)) => {
+                destroy k0;
+                Some(v0)
+            },
+            None => None,
+        }
+    }
+
+    /// Keeps the entries `keep` accepts, visiting them in ascending key order, and destroys the
+    /// others (Rust's `retain`). O(n) calls of `keep`, O(log n) more for each entry removed.
+    pub fn retain(&mut self, keep: fn(&K, &mut V) -> Bool) with Free in r {
+        let c = first_path(self);
+        for _step in 0..self.entries.len() {
+            let e = front(self, &c);
+            if e >= self.entries.len() { break };
+            let kept = match &mut self.entries[e] {
+                E(k, v) => keep(&*k, v),
+            };
+            let next = c;
+            advance(self, &mut next);
+            if kept {
+                c = next;
+                continue
+            };
+            // The next key's entry, found again once the tree has changed: the last entry moves
+            // into the removed one's place.
+            let after = front(self, &next);
+            let last = self.entries.len() -% 1;
+            let _gone = take_at(self, c);
+            let after = if after == last { e } else { after };
+            if after >= self.entries.len() { break };
+            c = path_of(self, after);
+        }
+    }
+
+    /// Destroys every entry and keeps the storage for reuse. O(n).
+    pub fn clear(&mut self) with Free in r {
+        self.entries.clear();
+        self.nodes.clear();
+        self.root = NIL;
+        self.free = NIL;
+        self.height = 0;
+    }
+}
+
+impl<K: drops {Alloc}, V: drops {Alloc}, r> BTreeMap<K, V> in r {
+    /// An empty map; its buffers are allocated on the first insertion.
+    pub fn new() -> BTreeMap<K, V> in r with Alloc in r {
+        BTreeMap {
+            entries: Buf::new(),
+            nodes: Buf::new(),
+            root: NIL,
+            free: NIL,
+            height: 0,
+            stats: BTreeStats::ZERO,
+        }
+    }
+}
+
+impl<K: Ord + drops {Alloc}, V: drops {Alloc}, r> BTreeMap<K, V> in r {
+    /// Maps `k` to `v`. Answers the old value when `k` was present, which `v` replaces (the
+    /// stored key stays and `k` is dropped, as in Rust), else `None`. O(log n) comparisons;
+    /// `with Alloc in r`, since the entry buffer and the node pool may grow (amortised O(1)). A
+    /// failing allocation leaves the map as it was.
+    pub fn insert(&mut self, k: K, v: V) -> Option<V> with Alloc in r {
+        let (p, hit) = seek(self, &k);
+        if hit {
+            // The old entry out and the stored key back with `v`, at the same position: the
+            // last entry fills the hole and returns to the end.
+            let e = front(self, &p);
+            destroy k;
+            if e >= self.entries.len() {
+                destroy v;
+                return None
+            };
+            match self.entries.swap_remove(e) {
+                E(k0, v0) => {
+                    self.entries.push(E(k0, v));
+                    let last = self.entries.len() -% 1;
+                    if e < last && last < self.entries.len() { self.entries.swap(e, last) };
+                    return Some(v0)
+                },
+            }
+        };
+        let _ = self.vacant(p, E(k, v));
+        None
+    }
+
+    /// The value for `k`, or `v` inserted with `k` when there is none: Rust's
+    /// `entry(k).or_insert(v)`, for a value already in hand (a `fn` closure cannot move a
+    /// captured value into the map). One descent, the insertion made where it ends; on a hit `k`
+    /// and `v` are destroyed and nothing is allocated. O(log n) comparisons.
+    pub fn get_or_insert(&mut self, k: K, v: V) -> &mut V with Alloc in r {
+        let p = match locate(self, &k) {
+            Ok(e) => {
+                destroy k;
+                destroy v;
+                return match &mut self.entries[e] {
+                    E(_, x) => x,
+                }
+            },
+            Err(p) => p,
+        };
+        self.vacant(p, E(k, v))
+    }
+
+    /// The value for `k`, made by `make()` and inserted with `k` when there is none: Rust's
+    /// `entry(k).or_insert_with(make)`, so `let n = m.get_or_insert_with(k, || 0); *n += 1`
+    /// counts and `m.get_or_insert_with(k, || Buf::new()).push(x)` groups. One descent; on a hit
+    /// `k` is destroyed and `make` does not run. O(log n) comparisons.
+    pub fn get_or_insert_with(&mut self, k: K, make: fn() -> V) -> &mut V with Alloc in r {
+        let p = match locate(self, &k) {
+            Ok(e) => {
+                destroy k;
+                return match &mut self.entries[e] {
+                    E(_, x) => x,
+                }
+            },
+            Err(p) => p,
+        };
+        let v = make();
+        self.vacant(p, E(k, v))
+    }
+
+    /// The value for the key equal to `k`, or, when there is none, the entry `make(k)` answers
+    /// (an owned key equal to `k` and its value) inserted: hashbrown's `entry_ref`, which makes
+    /// the owned key only on a miss, so `m.get_or_insert_from(&name, |n| (n.clone(), 0))` clones
+    /// no key on a hit. One descent. `make` must answer a key equal to `k`; one that differs is
+    /// stored where `k`'s descent ended, so the keys may no longer ascend, and entries may become
+    /// unreachable to lookup, iteration and removal (never unsafe). O(log n) comparisons.
+    pub fn get_or_insert_from(&mut self, k: &K, make: fn(&K) -> (K, V)) -> &mut V with Alloc in r {
+        let p = match locate(self, k) {
+            Ok(e) => {
+                return match &mut self.entries[e] {
+                    E(_, x) => x,
+                }
+            },
+            Err(p) => p,
+        };
+        let (k2, v) = make(k);
+        self.vacant(p, E(k2, v))
+    }
+
+    // Puts `x` in as the last entry, named at the leaf slot `p` ends at (a missed `seek`'s path),
+    // and answers its value. Room for the entry, and for a node at each level a split may reach,
+    // first, so nothing changes before an allocation fails and `place` names only an entry the
+    // push makes. Past `MAX_LEN` entries the request is one no allocator can serve.
+    fn vacant(&mut self, p: Path, x: Entry<K, V>) -> &mut V with Alloc in r {
+        let n = self.entries.len();
+        self.entries.reserve(if n < MAX_LEN { 1usize } else { MAX_LEN });
+        self.nodes.reserve(self.height +% 1);
+        self.place(p, n.wrap::<u32>());
+        match self.entries.push_mut(x) {
+            E(_, x) => x,
+        }
+    }
+
+    // A node for the tree: the first on the free list, else a new one at the pool's end.
+    fn new_node(&mut self) -> u32 with Alloc in r {
+        let n = self.free;
+        if n != NIL {
+            self.free = kid(&node(self, n), 0);
+            set_node(self, n, Node::EMPTY);
+            return n
+        };
+        let i = self.nodes.len();
+        self.nodes.push(Node::EMPTY);
+        i.wrap::<u32>()
+    }
+
+    // Puts entry `x` into the leaf `p` ends at, at its slot. A full node splits around its
+    // median, which goes up into the parent with the new right half; a split root (or none, in
+    // an empty map) gives way to a new root of one key.
+    fn place(&mut self, p: Path, x: u32) with Alloc in r {
+        let up = x;
+        let right = NIL;
+        let d = p.len;
+        for _step in 0..DEPTH +% 1 {
+            if d == 0 {
+                let n = self.new_node();
+                let nd = Node::EMPTY;
+                nd.len = 1;
+                nd.keys[0] = up;
+                nd.kids[0] = self.root;
+                nd.kids[1] = right;
+                set_node(self, n, nd);
+                self.root = n;
+                self.height +%= 1;
+                return
+            };
+            d -%= 1;
+            if d >= DEPTH { return };
+            let n = p.node[d];
+            let i = usize::from(p.slot[d]);
+            let nd = node(self, n);
+            if count(&nd) < CAP {
+                insert_key(&mut nd, i, up, right);
+                set_node(self, n, nd);
+                return
+            };
+            let (l, r2, mid) = split(&nd, i, up, right);
+            let fresh = self.new_node();
+            set_node(self, n, l);
+            set_node(self, fresh, r2);
+            self.stats.splits +%= 1;
+            up = mid;
+            right = fresh;
+        }
+    }
+}
+
+impl<K: Ord + owned + drops {Alloc}, V: owned + drops {Alloc}, r> BTreeMap<K, V> in r {
+    /// Inserts each `(key, value)` of `iter`, in order, a later value replacing an earlier one
+    /// for the same key (Rust's `Extend`); the iterator is dropped once it is exhausted.
+    /// O(log n) comparisons per item, as [`BTreeMap::insert`].
+    pub fn extend<I: Iterator<Item = (K, V)> + drops {Alloc}>(&mut self, iter: I) with
+        I::E,
+        Alloc in r,
+    {
+        for (k, v) in iter {
+            let _ = self.insert(k, v);
+        }
+    }
+
+    // Rust's `FromIterator` impl, as an inherent function of the same spelling (decision 10593):
+    // a `std::iter::FromIterator` impl bounded `K: Ord` is R-Canon.
+    /// The `(key, value)` pairs in a new map in region `r`, a later value replacing an earlier
+    /// one for the same key (Rust's `BTreeMap: FromIterator<(K, V)>`):
+    /// `BTreeMap::from_iter(pairs.into_iter())`. O(log n) comparisons per item, as `insert`.
+    pub fn from_iter<I: Iterator<Item = (K, V)> + drops {Alloc}>(
+        iter: I,
+    ) -> BTreeMap<K, V> in r with I::E, Alloc in r {
+        let m: BTreeMap<K, V> in r = BTreeMap::new();
+        for (k, v) in iter {
+            let _ = m.insert(k, v);
+        }
+        m
+    }
+}
+
+/// The empty map, in the caller's region: `BTreeMap::new()`, no node allocated.
+impl<K: drops {Alloc}, V: drops {Alloc}> Default for BTreeMap<K, V> {
+    fn default() -> BTreeMap<K, V> with Alloc {
+        BTreeMap::new()
+    }
+}
+
+/// The iterator [`BTreeMap::iter`] and [`BTreeMap::range`] return: `(&key, &value)` in
+/// ascending key order, borrowing the map.
+pub struct Iter<K, V>: forget {
+    m: &BTreeMap<K, V>,
+    p: Path,
+}
+
+impl<K, V> Iterator for Iter<K, V> {
+    type Item = (&K, &V);
+
+    fn next(&mut self) -> Option<(&K, &V)> {
+        let m = self.m;
+        let (e, p) = pull(m, self.p);
+        self.p = p;
+        if e < m.entries.len() {
+            match &m.entries[e] {
+                E(k, v) => Some((k, v)),
+            }
+        } else {
+            None
+        }
+    }
+}
+
+/// The iterator [`BTreeMap::keys`] returns: borrows of the keys in ascending order.
+pub struct Keys<K, V>: forget {
+    m: &BTreeMap<K, V>,
+    p: Path,
+}
+
+impl<K, V> Iterator for Keys<K, V> {
+    type Item = &K;
+
+    fn next(&mut self) -> Option<&K> {
+        let m = self.m;
+        let (e, p) = pull(m, self.p);
+        self.p = p;
+        if e < m.entries.len() {
+            match &m.entries[e] {
+                E(k, _) => Some(k),
+            }
+        } else {
+            None
+        }
+    }
+}
+
+/// The iterator [`BTreeMap::values`] returns: borrows of the values in the order of their keys.
+pub struct Values<K, V>: forget {
+    m: &BTreeMap<K, V>,
+    p: Path,
+}
+
+impl<K, V> Iterator for Values<K, V> {
+    type Item = &V;
+
+    fn next(&mut self) -> Option<&V> {
+        let m = self.m;
+        let (e, p) = pull(m, self.p);
+        self.p = p;
+        if e < m.entries.len() {
+            match &m.entries[e] {
+                E(_, v) => Some(v),
+            }
+        } else {
+            None
+        }
+    }
+}
+
+/// The cursor [`BTreeMap::iter_mut`] returns: each entry as `(&key, &mut value)` in ascending
+/// key order, holding the map's loan.
+pub struct IterMut<K, V>: forget {
+    m: &mut BTreeMap<K, V>,
+    p: Path,
+}
+
+impl<K, V> IterMut<K, V> {
+    /// The next entry, or `None` after the last; good until the next pull.
+    pub fn next(&mut self) -> Option<(&K, &mut V)> {
+        let (e, p) = pull(&*self.m, self.p);
+        self.p = p;
+        let m = &mut *self.m;
+        if e < m.entries.len() {
+            match &mut m.entries[e] {
+                E(k, v) => Some((&*k, v)),
+            }
+        } else {
+            None
+        }
+    }
+}
+
+// The key cloned first; a failing value clone drops the key's clone.
+impl<K: Clone, V: Clone> Clone for Entry<K, V> {
+    fn clone(&self) -> Entry<K, V> with Alloc {
+        match self {
+            E(k, v) => {
+                let k2 = k.clone();
+                E(k2, v.clone())
+            },
+        }
+    }
+}
+
+// The entries cloned in place and the nodes copied, so the clone has the original's shape.
+/// The entries cloned, keys and values, into a map of the same shape. O(n) clones.
+impl<K: Clone, V: Clone> Clone for BTreeMap<K, V> {
+    fn clone(&self) -> BTreeMap<K, V> with Alloc {
+        BTreeMap {
+            entries: self.entries.clone(),
+            nodes: Buf::from_slice(&self.nodes[..]),
+            root: self.root,
+            free: self.free,
+            height: self.height,
+            stats: self.stats,
+        }
+    }
+}
+
+/// Two maps are equal when they hold equal keys with equal values, whatever their shapes. O(n).
+impl<K: Eq, V: Eq> Eq for BTreeMap<K, V> {
+    fn eq(&self, o: &BTreeMap<K, V>) -> Bool {
+        if self.entries.len() != o.entries.len() { return false };
+        let a = first_path(self);
+        let b = first_path(o);
+        for _step in 0..self.entries.len() {
+            let i = front(self, &a);
+            let j = front(o, &b);
+            advance(self, &mut a);
+            advance(o, &mut b);
+            if i < self.entries.len() && j < o.entries.len() {
+                match &self.entries[i] {
+                    E(k1, v1) => match &o.entries[j] {
+                        E(k2, v2) => if !k1.eq(k2) || !v1.eq(v2) { return false },
+                    },
+                }
+            } else {
+                return false
+            }
+        };
+        true
+    }
+}
+
+/// Maps compare lexicographically, as Rust's: entry by entry in key order, the key first and
+/// then the value, and a map that is a prefix of the other first. O(n).
+impl<K: Ord, V: Ord> Ord for BTreeMap<K, V> {
+    fn cmp(&self, o: &BTreeMap<K, V>) -> Order {
+        let a = first_path(self);
+        let b = first_path(o);
+        for _step in 0..self.entries.len() +% 1 {
+            let i = front(self, &a);
+            let j = front(o, &b);
+            advance(self, &mut a);
+            advance(o, &mut b);
+            if i < self.entries.len() && j < o.entries.len() {
+                match &self.entries[i] {
+                    E(k1, v1) => match &o.entries[j] {
+                        E(k2, v2) => match k1.cmp(k2) {
+                            Equal => match v1.cmp(v2) {
+                                Equal => (),
+                                c => return c,
+                            },
+                            c => return c,
+                        },
+                    },
+                }
+            } else if i < self.entries.len() {
+                return Greater
+            } else {
+                return if j < o.entries.len() { Less } else { Equal }
+            }
+        };
+        Equal
+    }
+}
+
+/// `{k: v, …}` in key order, each key and value by its own `Debug`, as Rust prints a map.
+impl<K: Debug, V: Debug> Debug for BTreeMap<K, V> {
+    fn debug(&self) with Fmt {
+        put_str("{");
+        let c = first_path(self);
+        for i in 0..self.entries.len() {
+            let e = front(self, &c);
+            advance(self, &mut c);
+            if e < self.entries.len() {
+                if i != 0 { put_str(", ") };
+                match &self.entries[e] {
+                    E(k, v) => {
+                        k.debug();
+                        put_str(": ");
+                        v.debug()
+                    },
+                }
+            }
+        };
+        put_str("}")
+    }
+}
+
+/// A set of `K` ordered by `K`'s `Ord`: the keys of a [`BTreeMap`] with no values, with its
+/// costs. Iteration and the set operations ([`BTreeSet::union`], [`BTreeSet::intersection`],
+/// [`BTreeSet::difference`]) visit keys in ascending order; the operations on two sets are
+/// ordered merges, O(n + m).
+pub struct BTreeSet<K> {
+    m: BTreeMap<K, Unit>,
+}
+
+// How the key of entry `i` of `a` orders against the key of entry `j` of `b`.
+fn order_across<K: Ord>(a: &BTreeMap<K, Unit>, i: usize, b: &BTreeMap<K, Unit>, j: usize) -> Order {
+    match key_at(a, i) {
+        Some(x) => match key_at(b, j) {
+            Some(y) => x.cmp(y),
+            None => Less,
+        },
+        None => Greater,
+    }
+}
+
+impl<K> BTreeSet<K> {
+    /// The number of keys. O(1).
+    pub fn len(&self) -> usize {
+        self.m.len()
+    }
+
+    /// `true` when the set has no keys. O(1).
+    pub fn is_empty(&self) -> Bool {
+        self.m.is_empty()
+    }
+
+    /// The least key, or `None` when the set is empty. O(log n).
+    pub fn first(&self) -> Option<&K> {
+        key_at(&self.m, front(&self.m, &first_path(&self.m)))
+    }
+
+    /// The greatest key, or `None` when the set is empty. O(log n).
+    pub fn last(&self) -> Option<&K> {
+        key_at(&self.m, front(&self.m, &last_path(&self.m)))
+    }
+
+    /// An iterator over borrows of the keys, in ascending order (`copied()` for copies). It
+    /// borrows the set while it or an item lives.
+    pub fn iter(&self) -> SetIter<K> {
+        SetIter { m: &self.m, p: first_path(&self.m) }
+    }
+
+    /// Calls `f` on every key, in ascending order. O(n).
+    pub fn for_each(&self, f: fn(&K)) {
+        for k in self.iter() { f(k) }
+    }
+}
+
+impl<K: Ord> BTreeSet<K> {
+    /// `true` when the set holds `k`. O(log n) comparisons.
+    pub fn contains(&self, k: &K) -> Bool {
+        self.m.contains_key(k)
+    }
+
+    /// The stored key equal to `k`, or `None`. O(log n) comparisons.
+    pub fn get(&self, k: &K) -> Option<&K> {
+        key_at(&self.m, find(&self.m, k))
+    }
+
+    /// An iterator over the keys between `lo` and `hi`, in ascending order (see
+    /// [`BTreeMap::range`]); empty when `lo` lies past `hi`. O(log n) to start.
+    pub fn range(&self, lo: Bound<&K>, hi: Bound<&K>) -> SetIter<K> {
+        SetIter { m: &self.m, p: span(&self.m, lo, hi) }
+    }
+
+    /// Removes and answers the stored key equal to `k`, or `None` (Rust's `take`). O(log n).
+    pub fn take(&mut self, k: &K) -> Option<K> {
+        match self.m.remove_entry(k) {
+            Some((x, _u)) => Some(x),
+            None => None,
+        }
+    }
+
+    /// Removes and answers the least key, or `None` when the set is empty. O(log n).
+    pub fn pop_first(&mut self) -> Option<K> {
+        match self.m.pop_first() {
+            Some((x, _u)) => Some(x),
+            None => None,
+        }
+    }
+
+    /// Removes and answers the greatest key, or `None` when the set is empty. O(log n).
+    pub fn pop_last(&mut self) -> Option<K> {
+        match self.m.pop_last() {
+            Some((x, _u)) => Some(x),
+            None => None,
+        }
+    }
+
+    /// `true` when every key of `self` is in `o`: one ordered pass over both, O(n + m).
+    pub fn is_subset(&self, o: &BTreeSet<K>) -> Bool {
+        let a = &self.m;
+        let b = &o.m;
+        if a.len() > b.len() { return false };
+        let pa = first_path(a);
+        let pb = first_path(b);
+        for _step in 0..a.len() +% b.len() {
+            let i = front(a, &pa);
+            let j = front(b, &pb);
+            if i >= a.entries.len() { return true };
+            if j >= b.entries.len() { return false };
+            match order_across(a, i, b, j) {
+                Less => return false,
+                Equal => {
+                    advance(a, &mut pa);
+                    advance(b, &mut pb);
+                },
+                Greater => advance(b, &mut pb),
+            }
+        };
+        front(a, &pa) >= a.entries.len()
+    }
+
+    /// `true` when every key of `o` is in `self`. O(n + m).
+    pub fn is_superset(&self, o: &BTreeSet<K>) -> Bool {
+        o.is_subset(self)
+    }
+
+    /// `true` when the two sets have no key in common: one ordered pass, O(n + m).
+    pub fn is_disjoint(&self, o: &BTreeSet<K>) -> Bool {
+        let a = &self.m;
+        let b = &o.m;
+        let pa = first_path(a);
+        let pb = first_path(b);
+        for _step in 0..a.len() +% b.len() {
+            let i = front(a, &pa);
+            let j = front(b, &pb);
+            if i >= a.entries.len() || j >= b.entries.len() { return true };
+            match order_across(a, i, b, j) {
+                Less => advance(a, &mut pa),
+                Equal => return false,
+                Greater => advance(b, &mut pb),
+            }
+        };
+        true
+    }
+
+    /// An iterator over the keys in `self` or `o`, each once, in ascending order: an ordered
+    /// merge, O(n + m) in all. A key in both is `self`'s.
+    pub fn union(&self, o: &BTreeSet<K>) -> Union<K> {
+        Union { a: &self.m, b: &o.m, pa: first_path(&self.m), pb: first_path(&o.m) }
+    }
+
+    /// An iterator over the keys in both `self` and `o` (`self`'s), in ascending order: an
+    /// ordered merge, O(n + m) in all.
+    pub fn intersection(&self, o: &BTreeSet<K>) -> Intersection<K> {
+        Intersection { a: &self.m, b: &o.m, pa: first_path(&self.m), pb: first_path(&o.m) }
+    }
+
+    /// An iterator over the keys in `self` and not in `o`, in ascending order: an ordered merge,
+    /// O(n + m) in all.
+    pub fn difference(&self, o: &BTreeSet<K>) -> Difference<K> {
+        Difference { a: &self.m, b: &o.m, pa: first_path(&self.m), pb: first_path(&o.m) }
+    }
+
+    /// Checks the structure of the set's tree, as [`BTreeMap::check`] does. O(n).
+    pub fn check(&self) -> Result<BTreeStats, Str> {
+        self.m.check()
+    }
+}
+
+impl<K: Ord + drops {Free}, r> BTreeSet<K> in r {
+    /// Removes `k`, answering whether it was present; the stored key is destroyed, hence
+    /// `with Free`. O(log n) comparisons.
+    pub fn remove(&mut self, k: &K) -> Bool with Free in r {
+        self.m.remove(k).is_some()
+    }
+
+    /// Keeps the keys `keep` accepts, visiting them in ascending order, and destroys the
+    /// others. O(n) calls of `keep`, O(log n) more for each key removed.
+    pub fn retain(&mut self, keep: fn(&K) -> Bool) with Free in r {
+        self.m.retain(|k: &K, _u: &mut Unit| keep(k))
+    }
+
+    /// Destroys every key and keeps the storage for reuse. O(n).
+    pub fn clear(&mut self) with Free in r {
+        self.m.clear()
+    }
+}
+
+impl<K: drops {Alloc}, r> BTreeSet<K> in r {
+    /// An empty set; its buffers are allocated on the first insertion.
+    pub fn new() -> BTreeSet<K> in r with Alloc in r {
+        BTreeSet { m: BTreeMap::new() }
+    }
+}
+
+impl<K: Ord + drops {Alloc}, r> BTreeSet<K> in r {
+    /// Adds `k`, answering `true` when it was not present; when it was, the set keeps its
+    /// stored key and drops `k`, as Rust's does. O(log n) comparisons.
+    pub fn insert(&mut self, k: K) -> Bool with Alloc in r {
+        let p = match locate(&self.m, &k) {
+            Ok(_) => {
+                destroy k;
+                return false
+            },
+            Err(p) => p,
+        };
+        let _ = self.m.vacant(p, E(k, ()));
+        true
+    }
+}
+
+impl<K: Ord + owned + drops {Alloc}, r> BTreeSet<K> in r {
+    /// Adds each key of `iter` (Rust's `Extend`); the iterator is dropped once it is
+    /// exhausted. O(log n) comparisons per item.
+    pub fn extend<I: Iterator<Item = K> + drops {Alloc}>(&mut self, iter: I) with I::E, Alloc in r {
+        for k in iter {
+            let _ = self.insert(k);
+        }
+    }
+
+    // Rust's `FromIterator` impl, as an inherent function of the same spelling, as
+    // `BTreeMap::from_iter` is (decision 10593).
+    /// The keys in a new set in region `r`, each once (Rust's `BTreeSet: FromIterator<K>`):
+    /// `BTreeSet::from_iter(keys.into_iter())`. O(log n) comparisons per item, as `insert`.
+    pub fn from_iter<I: Iterator<Item = K> + drops {Alloc}>(iter: I) -> BTreeSet<K> in r with
+        I::E,
+        Alloc in r,
+    {
+        let s: BTreeSet<K> in r = BTreeSet::new();
+        for k in iter {
+            let _ = s.insert(k);
+        }
+        s
+    }
+}
+
+/// The empty set, in the caller's region: `BTreeSet::new()`, no node allocated.
+impl<K: drops {Alloc}> Default for BTreeSet<K> {
+    fn default() -> BTreeSet<K> with Alloc {
+        BTreeSet::new()
+    }
+}
+
+/// The iterator [`BTreeSet::iter`] and [`BTreeSet::range`] return: borrows of the keys in
+/// ascending order, borrowing the set.
+pub struct SetIter<K>: forget {
+    m: &BTreeMap<K, Unit>,
+    p: Path,
+}
+
+impl<K> Iterator for SetIter<K> {
+    type Item = &K;
+
+    fn next(&mut self) -> Option<&K> {
+        let m = self.m;
+        let (e, p) = pull(m, self.p);
+        self.p = p;
+        key_at(m, e)
+    }
+}
+
+/// The iterator [`BTreeSet::union`] returns.
+pub struct Union<K>: forget {
+    a: &BTreeMap<K, Unit>,
+    b: &BTreeMap<K, Unit>,
+    pa: Path,
+    pb: Path,
+}
+
+impl<K: Ord> Iterator for Union<K> {
+    type Item = &K;
+
+    fn next(&mut self) -> Option<&K> {
+        let a = self.a;
+        let b = self.b;
+        let i = front(a, &self.pa);
+        let j = front(b, &self.pb);
+        let o = if i >= a.entries.len() {
+            Greater
+        } else if j >= b.entries.len() {
+            Less
+        } else {
+            order_across(a, i, b, j)
+        };
+        match o {
+            Greater => {
+                let (x, q) = pull(b, self.pb);
+                self.pb = q;
+                key_at(b, x)
+            },
+            Equal => {
+                let (_x, q) = pull(b, self.pb);
+                self.pb = q;
+                let (y, r) = pull(a, self.pa);
+                self.pa = r;
+                key_at(a, y)
+            },
+            Less => {
+                let (y, r) = pull(a, self.pa);
+                self.pa = r;
+                key_at(a, y)
+            },
+        }
+    }
+}
+
+/// The iterator [`BTreeSet::intersection`] returns.
+pub struct Intersection<K>: forget {
+    a: &BTreeMap<K, Unit>,
+    b: &BTreeMap<K, Unit>,
+    pa: Path,
+    pb: Path,
+}
+
+impl<K: Ord> Iterator for Intersection<K> {
+    type Item = &K;
+
+    fn next(&mut self) -> Option<&K> {
+        let a = self.a;
+        let b = self.b;
+        for _step in 0..a.entries.len() +% b.entries.len() {
+            let i = front(a, &self.pa);
+            let j = front(b, &self.pb);
+            if i >= a.entries.len() || j >= b.entries.len() { return None };
+            match order_across(a, i, b, j) {
+                Less => {
+                    let (_x, q) = pull(a, self.pa);
+                    self.pa = q;
+                },
+                Greater => {
+                    let (_x, q) = pull(b, self.pb);
+                    self.pb = q;
+                },
+                Equal => {
+                    let (_x, q) = pull(b, self.pb);
+                    self.pb = q;
+                    let (y, r) = pull(a, self.pa);
+                    self.pa = r;
+                    return key_at(a, y)
+                },
+            }
+        };
+        None
+    }
+}
+
+/// The iterator [`BTreeSet::difference`] returns.
+pub struct Difference<K>: forget {
+    a: &BTreeMap<K, Unit>,
+    b: &BTreeMap<K, Unit>,
+    pa: Path,
+    pb: Path,
+}
+
+impl<K: Ord> Iterator for Difference<K> {
+    type Item = &K;
+
+    fn next(&mut self) -> Option<&K> {
+        let a = self.a;
+        let b = self.b;
+        for _step in 0..a.entries.len() +% b.entries.len() +% 1 {
+            let i = front(a, &self.pa);
+            if i >= a.entries.len() { return None };
+            let j = front(b, &self.pb);
+            let o = if j >= b.entries.len() { Less } else { order_across(a, i, b, j) };
+            match o {
+                Less => {
+                    let (y, r) = pull(a, self.pa);
+                    self.pa = r;
+                    return key_at(a, y)
+                },
+                Equal => {
+                    let (_x, q) = pull(b, self.pb);
+                    self.pb = q;
+                    let (_y, r) = pull(a, self.pa);
+                    self.pa = r;
+                },
+                Greater => {
+                    let (_x, q) = pull(b, self.pb);
+                    self.pb = q;
+                },
+            }
+        };
+        None
+    }
+}
+
+/// The keys cloned into a set of the same shape. O(n) clones.
+impl<K: Clone> Clone for BTreeSet<K> {
+    fn clone(&self) -> BTreeSet<K> with Alloc {
+        BTreeSet { m: self.m.clone() }
+    }
+}
+
+/// Two sets are equal when they hold equal keys. O(n).
+impl<K: Eq> Eq for BTreeSet<K> {
+    fn eq(&self, o: &BTreeSet<K>) -> Bool {
+        self.m.eq(&o.m)
+    }
+}
+
+/// Sets compare lexicographically by their keys in ascending order, as Rust's. O(n).
+impl<K: Ord> Ord for BTreeSet<K> {
+    fn cmp(&self, o: &BTreeSet<K>) -> Order {
+        self.m.cmp(&o.m)
+    }
+}
+
+/// `{a, b, …}` in ascending order, each key by its own `Debug`, as Rust prints a set.
+impl<K: Debug> Debug for BTreeSet<K> {
+    fn debug(&self) with Fmt {
+        put_str("{");
+        let i = 0usize;
+        for k in self.iter() {
+            if i != 0 { put_str(", ") };
+            k.debug();
+            i +%= 1;
+        };
+        put_str("}")
+    }
+}

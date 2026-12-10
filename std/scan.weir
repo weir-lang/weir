@@ -1,0 +1,455 @@
+//! Vector scanning kernels for text and binary formats: 64 input bytes at a time as a [`Block`],
+//! tested into bit masks (byte `k` of a block is bit `k` of a `u64`) by compares and by a
+//! two-table classifier ([`ByteClass`]), the masks a codec carries from block to block
+//! ([`Escapes`], [`Quotes`], [`prefix_xor`]), their set positions ([`bits`]; a `Buf<u32>`'s
+//! [`std::buf::Buf::extend_bits`] appends them as offsets), whole-view searches ([`find`],
+//! [`find_all`], [`skip_while`], [`count`]) and eight ASCII digits at once ([`digits8`]). A line
+//! counter, a field splitter or a JSON indexer is written on these without a `Simd` in sight.
+//! Nothing here panics or allocates.
+// systems.md §18.8 (decisions 7440–7449). Every kernel is the vector form of a byte-at-a-time
+// loop that tests/std/scan*.weir compare it to over every length, offset and block boundary. A
+// block is one `Simd<u8, 64>`, which LLVM splits to the build's registers (four `xmm` at the
+// x86-64 baseline, two `ymm` at v3); a block test is a compare and a `pmovmskb` per register.
+// The cursor [`Blocks`] is the loop a whole-view kernel runs: whole blocks by proved loads, then
+// one tail block whose lanes past the end are a fill byte and are cleared from every mask a
+// test answers (`valid`), so a fill byte equal to a needle is never found.
+use option::{};
+use slice::{};
+
+/// 64 bytes of a byte view as one vector, lane `k` the byte at `at + k`. A test answers a `u64`
+/// mask whose bit `k` is lane `k`'s answer, and only lanes inside the view (`valid`) answer: the
+/// lanes of a tail block past the view's end hold the fill byte and are never set.
+pub struct Block: copy forget {
+    /// The 64 bytes, lane `k` the byte at `at + k` of the view (the fill byte past its end).
+    pub v: Simd<u8, 64>,
+    /// The offset in the view of lane 0.
+    pub at: usize,
+    /// The lanes inside the view: all of them but in a tail block, whose low `len - at` lanes.
+    pub valid: u64,
+}
+
+impl Block {
+    /// The 64 bytes of `b` at `i`, which the caller's facts place inside it: one unaligned
+    /// vector load.
+    pub fn load(b: &[u8], i: usize) -> Block requires i + 64 <= b.len() {
+        Block { v: Simd::<u8, 64>::load(b, i), at: i, valid: u64::MAX }
+    }
+
+    /// The bytes of `b` from `i`, the lanes past its end read as `fill`: [`Block::load`] where
+    /// 64 bytes remain, else a copy of the rest into a block of `fill` (no lane is inside the
+    /// view when `i` is at or past its end).
+    pub fn load_tail(b: &[u8], i: usize, fill: u8) -> Block {
+        let n = b.len();
+        if 64 <= n && i <= n - 64 { return Block::load(b, i) };
+        let a = Simd::<u8, 64>::splat(fill).to_array();
+        let r: usize = if i < n { n - i } else { 0 };
+        // The rest, `r < 64` bytes, by two overlapping moves of the widest window that fits in
+        // it, so no byte loop runs: the second ends where the view does. Each guard restates
+        // what `r = n - i < 64` and `a`'s 64 lanes already give, for the checker.
+        let t = &mut a[..];
+        if 64 <= t.len() {
+            if 32 <= r && r <= 64 && 32 <= n && i <= n - 32 {
+                Simd::store(t, 0, Simd::<u8, 32>::load(b, i));
+                Simd::store(t, r - 32, Simd::<u8, 32>::load(b, n - 32));
+            } else if 16 <= r && r <= 64 && 16 <= n && i <= n - 16 {
+                Simd::store(t, 0, Simd::<u8, 16>::load(b, i));
+                Simd::store(t, r - 16, Simd::<u8, 16>::load(b, n - 16));
+            } else if 8 <= r && r <= 64 && 8 <= n && i <= n - 8 {
+                Simd::store(t, 0, Simd::<u8, 8>::load(b, i));
+                Simd::store(t, r - 8, Simd::<u8, 8>::load(b, n - 8));
+            } else if 4 <= r && r <= 64 && 4 <= n && i <= n - 4 {
+                Simd::store(t, 0, Simd::<u8, 4>::load(b, i));
+                Simd::store(t, r - 4, Simd::<u8, 4>::load(b, n - 4));
+            } else if 2 <= r && r <= 64 && 2 <= n && i <= n - 2 {
+                Simd::store(t, 0, Simd::<u8, 2>::load(b, i));
+                Simd::store(t, r - 2, Simd::<u8, 2>::load(b, n - 2));
+            } else if i < n {
+                t[0] = b[i];
+            };
+        };
+        let s = r.wrap::<u64>();
+        let valid = if s < 64 { (1u64 << s) -% 1 } else { u64::MAX };
+        Block { v: Simd::from_array(a), at: i, valid }
+    }
+
+    /// The lanes equal to `c`.
+    pub fn eq(&self, c: u8) -> u64 {
+        self.v.simd_eq(Simd::splat(c)).to_bits() & self.valid
+    }
+
+    /// The lanes below `c`, unsigned.
+    pub fn lt(&self, c: u8) -> u64 {
+        self.v.simd_lt(Simd::splat(c)).to_bits() & self.valid
+    }
+
+    /// The lanes at or below `c`, unsigned.
+    pub fn le(&self, c: u8) -> u64 {
+        self.v.simd_le(Simd::splat(c)).to_bits() & self.valid
+    }
+
+    /// The lanes outside ASCII, 128 and above: a byte of a multi-byte UTF-8 sequence.
+    pub fn non_ascii(&self) -> u64 {
+        self.v.simd_ge(Simd::splat(128u8)).to_bits() & self.valid
+    }
+
+    /// Each lane's class under `t`, `lo[b & 15] & hi[b >> 4]`: two table lookups (`pshufb`
+    /// where the build has it) and an AND, every lane, the fill byte's included.
+    pub fn classify(&self, t: ByteClass) -> Simd<u8, 64> {
+        self.v.lookup16(t.lo) & (self.v >> 4).lookup16(t.hi)
+    }
+
+    /// The lanes whose byte of `classes` (from [`Block::classify`]) shares a bit with `bits`.
+    pub fn has(&self, classes: Simd<u8, 64>, bits: u8) -> u64 {
+        !(classes & Simd::splat(bits)).simd_eq(Simd::splat(0)).to_bits() & self.valid
+    }
+
+    /// The lanes whose byte is in the set `t` was made of ([`ByteClass::of`]).
+    pub fn in_set(&self, t: ByteClass) -> u64 {
+        self.has(self.classify(t), 255)
+    }
+}
+
+/// A byte classifier of two sixteen-entry tables, simdjson's: byte `b`'s class is
+/// `lo[b & 15] & hi[b >> 4]`, so each class bit is a set of low nibbles crossed with a set of
+/// high ones [from simdjson's `json_character_block::classify`]. [`ByteClass::of`] makes the
+/// tables of a set of bytes.
+pub struct ByteClass: copy forget {
+    lo: Simd<u8, 16>,
+    hi: Simd<u8, 16>,
+}
+
+impl ByteClass {
+    /// The classifier of the tables `lo` (indexed by a byte's low nibble) and `hi` (by its high
+    /// one).
+    pub fn new(lo: &[u8; 16], hi: &[u8; 16]) -> ByteClass {
+        ByteClass { lo: Simd::<u8, 16>::load(lo, 0), hi: Simd::<u8, 16>::load(hi, 0) }
+    }
+
+    /// The classifier of a set of bytes: a byte's class is nonzero exactly when it is in `set`.
+    /// `None` when the members have more than eight high nibbles, one class bit each; an ASCII
+    /// set has at most eight.
+    pub fn of(set: &[u8]) -> Option<ByteClass> {
+        let lo = Simd::<u8, 16>::splat(0).to_array();
+        let hi = Simd::<u8, 16>::splat(0).to_array();
+        let next: u8 = 1;
+        for i in 0..set.len() {
+            let h = usize::from(set[i] >> 4);
+            let l = usize::from(set[i] & 15);
+            if h < 16 && l < 16 {
+                if hi[h] == 0 {
+                    if next == 0 { return None };
+                    hi[h] = next;
+                    next <<= 1;
+                };
+                lo[l] = lo[l] | hi[h];
+            };
+        }
+        Some(ByteClass { lo: Simd::from_array(lo), hi: Simd::from_array(hi) })
+    }
+
+    /// The class of the byte `b`, a byte at a time.
+    pub fn class(&self, b: u8) -> u8 {
+        let lo = self.lo.to_array();
+        let hi = self.hi.to_array();
+        let h = usize::from(b >> 4);
+        let l = usize::from(b & 15);
+        lo[l] & hi[h]
+    }
+}
+
+/// The blocks of a byte view from an offset, from [`blocks`]: `for blk in blocks(b, i, fill)`
+/// visits each whole block, then the tail block if bytes remain.
+pub struct Blocks {
+    b: &[u8],
+    at: usize,
+    fill: u8,
+}
+
+/// The blocks of `b` from `from`: whole ones by proved loads, then, where fewer than 64 bytes
+/// remain, a tail block whose lanes past the end are `fill` (and outside its `valid` lanes).
+/// None when `from` is at or past the end. The loop it drives holds no call and no bounds check
+/// per block.
+pub fn blocks(b: &[u8], from: usize, fill: u8) -> Blocks {
+    Blocks { b, at: from, fill }
+}
+
+impl Blocks {
+    /// The next block, or `None` after the last.
+    pub fn next(&mut self) -> Option<Block> {
+        let b = self.b;
+        let i = self.at;
+        let n = b.len();
+        if 64 <= n && i <= n - 64 {
+            self.at = i + 64;
+            Some(Block::load(b, i))
+        } else if i < n {
+            self.at = n;
+            Some(Block::load_tail(b, i, self.fill))
+        } else {
+            None
+        }
+    }
+}
+
+/// Bit `k` the XOR of bits `0..=k` of `m`: the lanes from each odd-numbered set bit up to the
+/// next one, as the inside of strings is from their quotes. One carry-less multiply by all ones
+/// (`pclmulqdq` where the build has it, a six-step shift-and-XOR prefix where not).
+pub fn prefix_xor(m: u64) -> u64 {
+    m.carryless_mul(u64::MAX)
+}
+
+/// Which bytes a backslash escapes, block after block: the byte after each backslash that is not
+/// itself escaped, so `\\` escapes the second backslash and `\\"` leaves the quote alone. Carries
+/// whether a block's last backslash escapes the next block's first byte [from simdjson's
+/// `json_escape_scanner`].
+pub struct Escapes: copy forget {
+    carry: u64,
+}
+
+impl Escapes {
+    /// A scanner at the start of the input, where nothing is escaped yet.
+    pub fn new() -> Escapes {
+        Escapes { carry: 0 }
+    }
+
+    /// The escaped bytes of the next block, whose backslashes are `slash`.
+    pub fn next(&mut self, slash: u64) -> u64 {
+        if slash == 0 {
+            let escaped = self.carry;
+            self.carry = 0;
+            return escaped;
+        };
+        let odd: u64 = 12297829382473034410;
+        // A backslash escaped by the one before it starts no run; a run's bits subtracted from
+        // the odd bits carry through it, so the bit after a run of odd length differs from its
+        // parity.
+        let potential = slash & !self.carry;
+        let code = (((potential << 1) | odd) -% potential) ^ odd;
+        let escaped = code ^ (slash | self.carry);
+        self.carry = (code & slash) >> 63;
+        escaped
+    }
+}
+
+/// A block's quotes and string interiors, from [`Quotes::next`].
+pub struct Quoted: copy forget {
+    /// The escaped bytes, as [`Escapes::next`] answers them.
+    pub escaped: u64,
+    /// The quotes no backslash escapes: each opens or closes a string.
+    pub quote: u64,
+    /// The bytes inside a string, its opening quote included and its closing one not.
+    pub inside: u64,
+}
+
+/// Which bytes lie inside double-quoted strings, block after block: an [`Escapes`] scanner and
+/// whether the input is inside a string where a block ends.
+pub struct Quotes: copy forget {
+    escapes: Escapes,
+    inside: u64,
+}
+
+impl Quotes {
+    /// A scanner at the start of the input, outside any string.
+    pub fn new() -> Quotes {
+        Quotes { escapes: Escapes::new(), inside: 0 }
+    }
+
+    /// The quotes and string interiors of the next block, whose backslashes are `slash` and
+    /// whose `"` bytes are `quote`.
+    pub fn next(&mut self, slash: u64, quote: u64) -> Quoted {
+        let escaped = self.escapes.next(slash);
+        let quote = quote & !escaped;
+        let inside = prefix_xor(quote) ^ self.inside;
+        self.inside = 0 -% (inside >> 63);
+        Quoted { escaped, quote, inside }
+    }
+}
+
+/// The set positions of a mask, lowest first, from [`bits`]: `for k in bits(m)`.
+pub struct Bits: copy forget {
+    /// The positions not yet visited.
+    pub m: u64,
+}
+
+/// The positions of the set bits of `m`, lowest first.
+pub fn bits(m: u64) -> Bits {
+    Bits { m }
+}
+
+impl Bits {
+    /// The lowest position not yet visited, or `None` after the last.
+    pub fn next(&mut self) -> Option<usize> ensures Some(i) => i < 64 {
+        let m = self.m;
+        if m == 0 { return None };
+        self.m = m & (m -% 1);
+        Some(m.trailing_zeros().wrap::<usize>() & 63)
+    }
+}
+
+// The searches loop over whole blocks by hand rather than through `blocks`: a cursor's `Block`
+// carries its `valid` lanes through the loop, which costs a block five more instructions at
+// x86-64-v3 (decision 7444). `i` passes the view's end only when `from` does; the tail block
+// is then empty.
+
+/// The offset of the first `c` in `b` at or after `from`, or `b.len()` when there is none
+/// (`memchr`).
+pub fn find(b: &[u8], from: usize, c: u8) -> usize {
+    let n = b.len();
+    let i = from;
+    if 64 <= n {
+        while i <= n - 64 {
+            let m = Block::load(b, i).eq(c);
+            if m != 0 { return first(i, m) };
+            i += 64;
+        }
+    };
+    let m = Block::load_tail(b, i, 0).eq(c);
+    if m != 0 { first(i, m) } else { n }
+}
+
+/// The offsets of each `c` in a byte view, lowest first, from [`find_all`]:
+/// `for i in find_all(b, from, c)`. Each 64-byte block is loaded once and the mask of its `c`s
+/// kept from pull to pull, so `c`s a few bytes apart (the ends of short lines, as
+/// `std::bytes::lines` finds them) cost a few instructions each rather than a search each.
+pub struct FindAll: copy forget {
+    b: &[u8],
+    c: u8,
+    // The offset of the next block to load.
+    at: usize,
+    // The `c`s of the last block loaded not yet answered, bit `k` the byte at `at - 64 + k`.
+    m: u64,
+}
+
+/// The offsets of each `c` in `b` at or after `from`, lowest first.
+pub fn find_all(b: &[u8], from: usize, c: u8) -> FindAll {
+    FindAll { b, c, at: from, m: 0 }
+}
+
+impl FindAll {
+    /// The offset of the next `c`, or `None` after the last.
+    pub fn next(&mut self) -> Option<usize> {
+        let m = self.m;
+        if m == 0 {
+            let b = self.b;
+            let n = b.len();
+            let c = self.c;
+            let i = self.at;
+            if 64 <= n {
+                while i <= n - 64 {
+                    m = Simd::<u8, 64>::load(b, i).simd_eq(Simd::splat(c)).to_bits();
+                    i += 64;
+                    if m != 0 { break };
+                }
+            };
+            if m == 0 && i < n {
+                // The tail block, after which `at` is past the view's end.
+                m = Block::load_tail(b, i, 0).eq(c);
+                i +%= 64;
+            };
+            self.at = i;
+            if m == 0 { return None };
+        };
+        self.m = m & (m -% 1);
+        Some(self.at -% 64 +% m.trailing_zeros().wrap::<usize>())
+    }
+}
+
+/// The offset of the first `c` or `d` in `b` at or after `from`, or `b.len()`.
+pub fn find2(b: &[u8], from: usize, c: u8, d: u8) -> usize {
+    let n = b.len();
+    let i = from;
+    if 64 <= n {
+        while i <= n - 64 {
+            let blk = Block::load(b, i);
+            let m = blk.eq(c) | blk.eq(d);
+            if m != 0 { return first(i, m) };
+            i += 64;
+        }
+    };
+    let blk = Block::load_tail(b, i, 0);
+    let m = blk.eq(c) | blk.eq(d);
+    if m != 0 { first(i, m) } else { n }
+}
+
+/// The offset of the first `c`, `d` or `e` in `b` at or after `from`, or `b.len()`.
+pub fn find3(b: &[u8], from: usize, c: u8, d: u8, e: u8) -> usize {
+    let n = b.len();
+    let i = from;
+    if 64 <= n {
+        while i <= n - 64 {
+            let blk = Block::load(b, i);
+            let m = blk.eq(c) | blk.eq(d) | blk.eq(e);
+            if m != 0 { return first(i, m) };
+            i += 64;
+        }
+    };
+    let blk = Block::load_tail(b, i, 0);
+    let m = blk.eq(c) | blk.eq(d) | blk.eq(e);
+    if m != 0 { first(i, m) } else { n }
+}
+
+/// The offset of the first byte below `c` (unsigned) in `b` at or after `from`, or `b.len()`:
+/// with `c` 32, the first control character.
+pub fn find_lt(b: &[u8], from: usize, c: u8) -> usize {
+    let n = b.len();
+    let i = from;
+    if 64 <= n {
+        while i <= n - 64 {
+            let m = Block::load(b, i).lt(c);
+            if m != 0 { return first(i, m) };
+            i += 64;
+        }
+    };
+    let m = Block::load_tail(b, i, 0).lt(c);
+    if m != 0 { first(i, m) } else { n }
+}
+
+/// The offset of the first byte of `b` at or after `from` that is not in the set `t` was made
+/// of ([`ByteClass::of`]), or `b.len()`: past whitespace, digits or a field's plain bytes.
+pub fn skip_while(b: &[u8], from: usize, t: ByteClass) -> usize {
+    let n = b.len();
+    let i = from;
+    if 64 <= n {
+        while i <= n - 64 {
+            let m = !Block::load(b, i).in_set(t);
+            if m != 0 { return first(i, m) };
+            i += 64;
+        }
+    };
+    let blk = Block::load_tail(b, i, 0);
+    let m = !blk.in_set(t) & blk.valid;
+    if m != 0 { first(i, m) } else { n }
+}
+
+/// How many bytes of `b` at or after `from` are `c`.
+pub fn count(b: &[u8], from: usize, c: u8) -> usize {
+    let n = b.len();
+    let i = from;
+    let k: usize = 0;
+    if 64 <= n {
+        while i <= n - 64 {
+            k +%= Block::load(b, i).eq(c).count_ones().wrap::<usize>();
+            i += 64;
+        }
+    };
+    k +% Block::load_tail(b, i, 0).eq(c).count_ones().wrap::<usize>()
+}
+
+// The offset of the lowest set bit of `m`, a mask of the block at `at`.
+fn first(at: usize, m: u64) -> usize {
+    at +% m.trailing_zeros().wrap::<usize>()
+}
+
+/// The value of eight ASCII digits loaded little-endian (the first digit the low byte, as
+/// `load_le::<u64>` reads text), or `None` when a byte is not a digit: a few word operations,
+/// no loop [from Lemire's SWAR digit parsing].
+pub fn digits8(w: u64) -> Option<u32> {
+    let hi: u64 = 17361641481138401520;
+    // Each byte is `0x30..=0x39` exactly when its high nibble is 3 and adding 6 leaves it 3.
+    if ((w & hi) | (((w +% 434041037028460038) & hi) >> 4)) != 3689348814741910323 { return None };
+    let d = w -% 3472328296227680304;
+    let d = d *% 10 +% (d >> 8);
+    let mask: u64 = 1095216660735;
+    let t = (d & mask) *% 4294967296000100 +% ((d >> 16) & mask) *% 42949672960001;
+    Some((t >> 32).wrap::<u32>())
+}

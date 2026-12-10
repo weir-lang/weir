@@ -1,0 +1,181 @@
+// `Str`'s and `String`'s search, split and trim vocabulary, against the definition over
+// generated texts of `a`, `b`, a space, `é`, `€`, `😀` and U+3000: `find`, `rfind`,
+// `contains`, `split` (whose pieces rejoined by the separator give the text back, every piece
+// itself UTF-8 and the separator found on character boundaries), `split_once`, `rsplit_once`,
+// `trim` against `char::is_whitespace`, then the fixed edges: empty texts and separators
+// (Rust's empty pattern splits between characters), `lines`, `strip_prefix`/`strip_suffix`,
+// `eq_ignore_ascii_case`, `repeat`, `replace`, the Unicode case mappings, and `String`'s
+// `truncate`, `remove`, `retain` and `drain` on and off character boundaries. `Str` pieces live
+// as long as the literal: they are collected and outlive the iterator.
+use std::buf::{Buf};
+use std::iter::{Iterator};
+use std::string::{String, println};
+use std::test::{assert, assert_eq};
+use std::utf8::{valid_up_to};
+
+const TOKENS: [Str; 7] = ["a", "b", " ", "é", "€", "😀", "\u{3000}"];
+
+fn next(s: &mut u64, n: usize) -> usize requires 0 < n {
+    *s = *s *% 6364136223846793005 +% 1442695040888963407;
+    (*s >> 33).wrap::<usize>() % n
+}
+
+fn text(s: &mut u64, k: usize) -> String with Alloc, Panic {
+    let out = String::new();
+    for _i in 0..k {
+        let t = next(s, 7);
+        out.push_str(TOKENS[t])
+    };
+    out
+}
+
+fn at(b: &[u8], i: usize, p: &[u8]) -> Bool with Panic {
+    if b.len() < i + p.len() { return false };
+    &b[i..i + p.len()] == p
+}
+
+fn naive_find(b: &[u8], p: &[u8]) -> Option<usize> with Panic {
+    for i in 0..=b.len() { if at(b, i, p) { return Some(i) } };
+    None
+}
+
+fn naive_rfind(b: &[u8], p: &[u8]) -> Option<usize> with Panic {
+    let i = b.len() + 1;
+    while 0 < i {
+        i -= 1;
+        if at(b, i, p) { return Some(i) }
+    };
+    None
+}
+
+// The text without leading and trailing `char::is_whitespace` characters.
+fn naive_trim(s: &String) -> String with Alloc, Panic {
+    let lo = s.byte_len();
+    let hi = 0;
+    for (i, c) in s.char_indices() {
+        if !c.is_whitespace() {
+            if i < lo { lo = i };
+            hi = i + c.len_utf8()
+        }
+    };
+    let out = String::new();
+    if lo < hi { out.push_utf8_lossy(s.get(lo, hi).expect("boundaries")) };
+    out
+}
+
+fn main() -> Int with Alloc, Panic, Stdout {
+    let seed: u64 = 10471;
+    let pieces = 0;
+    for _round in 0..60 {
+        let k = next(&mut seed, 8);
+        let s = text(&mut seed, k);
+        let k = next(&mut seed, 3);
+        let p = text(&mut seed, k);
+        let b = s.as_bytes();
+        let pb = p.as_bytes();
+        assert_eq(s.find(pb), naive_find(b, pb));
+        assert_eq(s.rfind(pb), naive_rfind(b, pb));
+        let has = naive_find(b, pb).is_some();
+        assert_eq(s.contains(pb), has);
+        if let Some(i) = s.find(pb) {
+            let j = i + pb.len();
+            assert(s.is_char_boundary(i) && s.is_char_boundary(j), "on boundaries")
+        };
+        let back = String::new();
+        let n = 0;
+        for piece in s.split(pb) {
+            assert_eq(valid_up_to(piece), piece.len());
+            if 0 < n { back.push_utf8_lossy(pb) };
+            back.push_utf8_lossy(piece);
+            n += 1
+        };
+        assert_eq(back.as_bytes(), b);
+        pieces += n;
+        if let Some((l, r)) = s.split_once(pb) {
+            assert_eq(l.len(), naive_find(b, pb).expect("found"));
+            assert_eq(l.len() + pb.len() + r.len(), b.len())
+        };
+        if let Some((l, r)) = s.rsplit_once(pb) {
+            assert_eq(l.len(), naive_rfind(b, pb).expect("found"));
+            assert_eq(l.len() + pb.len() + r.len(), b.len())
+        };
+        let t = naive_trim(&s);
+        assert_eq(s.trim(), t.as_bytes());
+    };
+    println(&f"{pieces} pieces");
+
+    // `Str` pieces outlive their iterator, and the empty pattern splits between characters.
+    let parts: Buf<&[u8]> = "k=v=w".split("=").collect();
+    assert_eq(parts.len(), 3);
+    assert_eq(parts[2], b"w");
+    let s = String::new();
+    for p in "é€".split("") { s.push_fmt(&f"[{p}]") };
+    for p in "".split("") { s.push_fmt(&f"<{p}>") };
+    for p in "".split(",") { s.push_fmt(&f"({p})") };
+    for p in "a,b,c".splitn(2, ",") { s.push_fmt(&f"{{{p}}}") };
+    println(&s);
+    let s = String::new();
+    for l in "one\r\ntwo\n\nthree\n".lines() { s.push_fmt(&f"<{l}>") };
+    println(&s);
+    assert_eq("main.weir".find("."), Some(4));
+    assert_eq("a😀b😀".rfind("😀"), Some(6));
+    assert_eq("abc".rfind(""), Some(3));
+    assert("€uro".contains("€"), "a multi-byte needle");
+    assert(!"ab".contains("abc"), "longer than the text");
+    assert_eq("main.weir".strip_suffix(".weir"), Some(b"main"));
+    assert_eq("main.weir".strip_prefix("lib"), None);
+    assert_eq("a.tar.gz".rsplit_once("."), Some((b"a.tar", b"gz")));
+    assert_eq("key: v: w".split_once(": "), Some((b"key", b"v: w")));
+    assert_eq("\u{3000}\t text \u{85}".trim(), b"text");
+    assert_eq("  x ".trim_start(), b"x ");
+    assert_eq("  x ".trim_end(), b"  x");
+    assert_eq(" \u{2028} ".trim(), b"");
+    assert("Content-Length".eq_ignore_ascii_case("content-length"), "ASCII case");
+    assert(!"É".eq_ignore_ascii_case("é"), "ASCII only");
+    let r: String = "ab".repeat(3).expect("fits");
+    assert_eq(r.as_bytes(), b"ababab");
+    let r: Option<String> = "ab".repeat(usize::MAX);
+    assert(r.is_none(), "a length past usize");
+    let r: String = "a-b-c".replace("-", "€");
+    assert_eq(r.as_bytes(), "a€b€c".as_bytes());
+    let r: String = "éa".replace("", "/");
+    assert_eq(r.as_bytes(), "/é/a/".as_bytes());
+    let up: String = "straße ǆ".to_uppercase();
+    let low: String = "ÀÉ İ".to_lowercase();
+    println(&f"{up} {low}");
+
+    let s = String::from_str("héllo wörld");
+    assert(s.starts_with(b"h\xC3\xA9"), "a prefix");
+    assert(s.ends_with("wörld".as_bytes()), "a suffix");
+    assert(!s.truncate(2), "inside `é`");
+    assert_eq(s.remove(2), None);
+    assert_eq(s.remove(1), Some('é'));
+    assert_eq(s.as_bytes(), b"hllo w\xC3\xB6rld");
+    s.retain(|c| c != 'l');
+    assert_eq(s.as_bytes(), "ho wörd".as_bytes());
+    assert(s.drain(4, 5).is_none(), "inside `ö`");
+    let d = s.drain(2, 6).expect("boundaries");
+    assert_eq(d.as_bytes(), " wö".as_bytes());
+    assert_eq(s.as_bytes(), b"hord");
+    assert(s.truncate(9), "past the end");
+    assert(s.truncate(2), "a boundary");
+    assert_eq(s.as_bytes(), b"ho");
+    let t = String::from_str("a.b");
+    let r = t.replace(b".", "€".as_bytes()).expect("UTF-8");
+    assert_eq(r.as_bytes(), "a€b".as_bytes());
+    assert(t.replace(b".", b"\xFF").is_none(), "not UTF-8");
+    let r = t.repeat(2).expect("fits");
+    let x: Buf<&[u8]> = t.split(b".").collect();
+    assert_eq(x.len(), 2);
+    let low = String::from_str("ΑΒΓ").to_lowercase();
+    println(&f"{r} {low}");
+    0
+}
+
+//> 154 pieces
+//> [][é][€][]<><>(){a}{b,c}
+//> <one><two><><three>
+//> STRASSE Ǆ àé i̇
+//> a.ba.b αβγ
+//> outcome: value 0
+//> trace:

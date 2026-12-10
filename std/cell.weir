@@ -1,0 +1,206 @@
+//! Cells for sharing between threads: [`OnceCell`], set once and then read from any thread
+//! without a lock, or initialised by the first task that asks ([`OnceCell::get_or_init`]), and
+//! [`CachePadded`], which keeps a value on cache lines of its own so threads writing
+//! neighbouring values do not slow each other down (false sharing).
+use option::{};
+use result::{};
+use task::{Tasks};
+
+// `OnceCell<T>`, a cell set once and then read from any thread (systems.md §16.5, decision
+// 1980). Its core is `unsafe` code, so this module is listed in std's manifest (`unsafe cell`,
+// decision 2320); the review is systems.md §3.8's.
+
+// One slot of `T` at `data` and the state word `state`, 0 empty, 1 being written by a setter, 2
+// set, 3 being made by an initializer. A setter claims the slot by moving `state` from 0 to 1
+// (only one claim succeeds), writes it, and publishes it with a `Release` store of 2; an
+// initializer claims it by moving `state` from 0 to 3, runs its function, and then writes and
+// publishes the slot as a setter does, or, when the function aborts, stores 0 and the slot stays
+// unwritten. A reader that loads 2 with `Acquire` reads the slot from then on, and no code writes
+// it again until the glue. `waiting` is the newest task waiting for an initializer: each waiting
+// task keeps the key it displaced and wakes it once it is woken (or cancelled), so one wake
+// reaches all of them with nothing allocated; the initializer publishes the state before it
+// takes `waiting`, and a waiter reads the state under `waiting`'s lock before it waits, so no
+// wake is lost. Its fields hold that invariant, so only `unsafe` code writes them (R-UnsafeScope
+// clause 6). A setter stores `v` through `&`, and the caller must learn that the cell then holds
+// what `v` borrows (R-UnsafeScope clause 4): a `Mutex` payload is the storage behind `&` a
+// callee may store into (R-Store clause 4), so `stores` holds the slot's address there. Nothing
+// locks it.
+/// A cell set at most once, then read from any thread without locking: lazy, thread-safe
+/// initialisation of a shared value, as Rust's `OnceLock`.
+///
+/// One setter wins ([`OnceCell::try_set`]); readers see `None` from [`OnceCell::get`] until the
+/// value is published, and the value from then on. [`OnceCell::get_or_init`] makes the value
+/// the first time a task asks for it, with exactly one initializer running while the others
+/// wait. It is destroyed with the cell.
+pub struct OnceCell<T>: destruct unsafe portable(T) {
+    state: Atomic<u8>,
+    data: Ptr<T>,
+    stores: Mutex<Ptr<T>>,
+    waiting: Mutex<Option<Waker>>,
+} drop with Free in home {
+    unsafe {
+        if atomic_load(&self.state, Acquire) == 2u8 { destroy_raw(self.data) };
+        free_raw(self.data, 1usize)
+    }
+}
+
+impl<T, r> OnceCell<T> in r {
+    /// An empty cell; allocates the value's slot, hence `with Alloc`.
+    pub fn new() -> OnceCell<T> in r with Alloc in r {
+        let data: Ptr<T> in r = alloc_raw::<T>(1usize);
+        unsafe { OnceCell { state: atomic(0u8), data, stores: mutex(data), waiting: mutex(None) } }
+    }
+
+    /// Sets the cell to `v`, or hands `v` back as `Err(v)` when it is set (or being set, by a
+    /// setter or an initializer) already. Never blocks: a losing setter returns at once.
+    pub fn try_set(&self, v: T) -> Result<Unit, T> {
+        match compare_exchange(unsafe { &self.state }, 0u8, 1u8, Relaxed, Relaxed) {
+            Ok(_) => {
+                unsafe {
+                    ptr_write(self.data, v);
+                    atomic_store(&self.state, 2u8, Release);
+                }
+                Ok(())
+            },
+            Err(_) => Err(v),
+        }
+    }
+
+    /// Sets the cell to `v`; panics (`with Panic`) if it is set (or being set) already.
+    /// Use [`OnceCell::try_set`] to get `v` back instead.
+    pub fn set(&self, v: T) with Panic {panic: terminal} {
+        if let Err(_) = self.try_set(v) { panic("a `OnceCell` is set twice") }
+    }
+
+    /// The value, once a setter has published it; `None` before (and while a setter is still
+    /// writing it).
+    pub fn get(&self) -> Option<&{self} T> {
+        if atomic_load(unsafe { &self.state }, Acquire) == 2u8 {
+            Some(unsafe { ptr_ref(self.data) })
+        } else {
+            None
+        }
+    }
+}
+
+impl<T: owned + portable, r> OnceCell<T> in r {
+    /// The value, made by `f` and stored first if the cell is empty, as Rust's
+    /// `OnceLock::get_or_init`: exactly one caller runs its `f`, and every other caller that
+    /// comes while it runs waits (the task parks, `Tasks`) and answers the value it stores. When
+    /// `f` aborts (a panic, a cancelled wait), the abort goes on to its caller, the cell stays
+    /// empty, and the tasks waiting are woken to try again, one of them running its own `f`.
+    /// A waiting task may move between threads, so `T`, `f` and what it performs (`F::E`) are
+    /// `portable`. Once the cell is set it answers at once, with one `Acquire` load and no lock.
+    /// A caller that meets a setter's [`OnceCell::try_set`] still writing (only threads that run
+    /// beside each other can) yields until it publishes: a setter never suspends there, but
+    /// `weir explore` of such a program on `std::task::Pool` may follow the yielding task
+    /// without end.
+    pub fn get_or_init<F: Fn() -> T + portable>(&self, f: F) -> &{self} T with
+        Tasks,
+        Lock portable,
+        F::E portable,
+    {
+        loop {
+            let s = atomic_load(unsafe { &self.state }, Acquire);
+            if s == 2u8 { return unsafe { ptr_ref(self.data) } };
+            if s == 0u8 {
+                if compare_exchange(unsafe { &self.state }, 0u8, 3u8, Relaxed, Relaxed).is_ok() {
+                    let v = f() on_abort { self.finish(0u8) };
+                    unsafe { ptr_write(self.data, v) };
+                    self.finish(2u8);
+                    return unsafe { ptr_ref(self.data) }
+                }
+            } else if s == 1u8 {
+                yield_now()
+            } else {
+                self.wait_init()
+            }
+        }
+    }
+
+    // Ends an initializer's claim: publishes state `s` (2 set, 0 empty again) and wakes the
+    // newest task waiting, which wakes the one before it, and so on down the chain.
+    fn finish(&self, s: u8) with Tasks, Lock {
+        atomic_store(unsafe { &self.state }, s, Release);
+        let head = unsafe { &self.waiting }.with_lock(|h| h.take());
+        if let Some(w) = head { wake(w) }
+    }
+
+    // Waits for the initializer running now, if one still is: the task's key goes at the head
+    // of the chain, and once it is woken, or cancelled, it wakes the key it displaced.
+    fn wait_init(&self) with Tasks, Lock {
+        // The key is made outside the lock, which no operation of the executor may meet.
+        let w = waker();
+        let prev = unsafe { &self.waiting }.with_lock(|h| {
+            if atomic_load(unsafe { &self.state }, Acquire) == 3u8 {
+                Some(replace(h, Some(w)))
+            } else {
+                None
+            }
+        });
+        match prev {
+            // The initializer has finished since the look: the key is woken and parked at
+            // once, which gives it back to the executor.
+            None => {
+                wake(w);
+                park(w)
+            },
+            Some(before) => {
+                park(w) on_abort { if let Some(b) = before { wake(b) } };
+                if let Some(b) = before { wake(b) }
+            },
+        }
+    }
+}
+
+impl<T> OnceCell<T> {
+    /// Whether a setter has published the value: [`OnceCell::get`] answers `Some` from then on.
+    pub fn is_set(&self) -> Bool {
+        self.get().is_some()
+    }
+}
+
+// `CachePadded<T>` (systems.md §19.2, decision 3876)
+// [from crossbeam-utils `CachePadded`]: aligned to 128 bytes, and sized to a multiple of it, so
+// no other value shares a line, or the adjacent line Intel's spatial prefetcher pairs with it,
+// with what one thread writes. 128 on every target, never derived from `--target-cpu`, so the
+// layout is one per target. No `unsafe`: an enum of one variant, which a match by value takes
+// apart (`into_inner`) as it would a struct (decision 4480); its tag shares the value's line, so
+// a `T` of up to 120 bytes takes one 128-byte block. Copied and destroyed as `T`.
+/// A value on cache lines of its own: aligned to 128 bytes and sized to a multiple of 128, so
+/// no other value shares its line (or the adjacent line some CPUs prefetch with it).
+///
+/// Wrap a value that one thread writes often while others touch its neighbours, such as a
+/// per-thread counter in an array. A `T` of up to 120 bytes takes one 128-byte block. It is
+/// copied and destroyed as `T` is.
+pub enum CachePadded<T: linear>: forget copy align(128) {
+    Padded(T),
+}
+
+impl<T: linear> CachePadded<T> {
+    /// Wraps `v`.
+    pub fn new(v: T) -> CachePadded<T> {
+        CachePadded::Padded(v)
+    }
+
+    /// Borrows the value.
+    pub fn get(&self) -> &T {
+        match self {
+            CachePadded::Padded(v) => v,
+        }
+    }
+
+    /// Borrows the value mutably.
+    pub fn get_mut(&mut self) -> &mut T {
+        match self {
+            CachePadded::Padded(v) => v,
+        }
+    }
+
+    /// Unwraps the value.
+    pub fn into_inner(self) -> T {
+        match self {
+            CachePadded::Padded(v) => v,
+        }
+    }
+}

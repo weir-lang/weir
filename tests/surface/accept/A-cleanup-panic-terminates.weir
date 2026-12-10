@@ -1,0 +1,33 @@
+// surface A-cleanup-panic-terminates
+// A panic during abort cleanup halts the process under PanicIsFatal
+effect Db { fn log(m: Str); }
+handler DbLog for Db { fn log(m: Str) { event(m) } }
+#[on_abort = rollback]
+struct Tx: linear {}
+fn begin() -> Tx with Db { log("begin"); Tx {} }
+fn commit(tx: Tx) with Db { log("commit"); discard tx }
+fn rollback(tx: Tx) with Db { log("rollback"); discard tx }
+struct Guard: destruct {} drop { event("drop:guard") }
+handler CatchPanic for Panic { raise fn panic(m: Str) { event("caught") } }
+fn parse(x: Int) -> Int with Throw { if x < 0 { throw("bad input") } else { x } }
+fn index(i: Int) -> Int with Panic { if i >= 3 { panic("oob") } else { i } }
+fn log_entry(k: Int) with Panic { let v = index(k); () }
+fn main() with Throw, Fatal {
+    with DbLog {
+        with CatchPanic {
+            let g = Guard {};
+            let tx = begin();
+            let n = parse(0 - 1) on_abort {
+                event("cleanup");
+                with PanicIsFatal { log_entry(9) };
+                event("after");
+                rollback(tx)
+            };
+            commit(tx)
+        }
+    }
+}
+//~ WARNING S-UnusedVar @11
+//~ WARNING S-UnusedVar @14
+//~ WARNING S-UnusedVar @18
+//~ WARNING S-UnusedVar @20

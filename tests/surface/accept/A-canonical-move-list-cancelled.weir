@@ -1,0 +1,45 @@
+// surface-only A-canonical-move-list-cancelled ✅ a `move(…)` entry of an abort-implicit slot with no guard of its own is guarded `on_abort w` (surface.md §5 move lists, §9): `Drain` cancels the unstarted task, which runs `abandon` (R-Held clause 9)
+//~ OUTCOME value 1
+//~ TRACE abandon
+effect Exec {
+    fn spawn(f: held fn());
+}
+
+handler Drain(s: Slots<Unit, once>): shared strict cross for Exec {
+    fn spawn(f: fn()) {
+        slot_push_ready(self.s, task(f))
+    }
+    finally {
+        loop {
+            if slot_next(self.s) {
+                let k = slot_take(self.s);
+                cancel k;
+                slot_done(self.s)
+            } else {
+                break
+            }
+        }
+        slot_drop(self.s)
+    }
+}
+
+#[on_abort = abandon]
+struct W: linear {
+    v: Int,
+}
+
+fn abandon(w: W) {
+    event("abandon");
+    discard w
+}
+
+fn finish(w: W) {
+    event("ran");
+    discard w
+}
+
+fn main() -> Int with Alloc {
+    let w = W { v: 7 };
+    with Drain(slots()) { spawn(move(w) || finish(w)) }
+    1
+}

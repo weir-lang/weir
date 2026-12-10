@@ -1,0 +1,71 @@
+// `HashMap`, `HashSet` and `BinaryHeap` serve any region, as `Buf` does: `build` names only
+// `heap`'s allocator (`with Alloc in heap`), yet makes, fills, grows, looks up, updates, removes
+// from, retains, shrinks and clones a `HashMap<u64, Buf<u8>> in heap` whose values own memory
+// there, a `HashSet<String in heap> in heap` and a `BinaryHeap<u64> in heap`; `scratch` builds a
+// map and a heap in an arena it owns and answers the heap's top. The value is 1 per check that
+// held.
+use std::buf::{Buf};
+use std::heap::{BinaryHeap};
+use std::map::{HashMap};
+use std::set::{HashSet};
+use std::string::{String};
+
+fn bit(c: Bool, k: usize) -> usize {
+    if c { k } else { 0 }
+}
+
+fn build() -> usize with Alloc in heap {
+    let m: HashMap<u64, Buf<u8> in heap> in heap = HashMap::with_capacity(4);
+    for i in 0..100u64 {
+        let b: Buf<u8> in heap = Buf::new();
+        b.push(i.wrap::<u8>());
+        m.insert(i, b);
+    };
+    m.get_or_insert_with(7, || Buf::new()).push(70u8);
+    let fresh: Buf<u8> in heap = Buf::new();
+    m.get_or_insert(1000, fresh).push(1u8);
+    let a = bit(m.get(&7).map(|b| b.len()) == Some(2), 1);
+    let gone = m.remove(&3);
+    let b = bit(gone.is_some() && !m.contains_key(&3) && m.len() == 100, 2);
+    m.retain(|k, _v| *k % 2 == 0);
+    m.shrink_to_fit();
+    let c = bit(m.len() == 51 && m.capacity() >= 51, 4);
+    let s: HashSet<String in heap> in heap = HashSet::new();
+    s.insert(String::from_str("a"));
+    s.insert(String::from_str("b"));
+    let q: String in heap = String::from_str("a");
+    let d = bit(!s.insert(String::from_str("a")) && s.contains(&q) && s.remove(&q), 8);
+    let h: BinaryHeap<u64> in heap = BinaryHeap::new();
+    for i in 0..10u64 { h.push(i *% 7 % 10) };
+    let o: BinaryHeap<u64> in heap = BinaryHeap::with_capacity(2);
+    o.push(42);
+    h.append(&mut o);
+    let e = bit(h.pop() == Some(42) && h.len() == 10, 16);
+    let mc = m.clone();
+    let sc = s.clone();
+    let hc = h.clone();
+    let f = bit(mc == m && sc == s && hc.len() == h.len(), 32);
+    a +% b +% c +% d +% e +% f
+}
+
+fn scratch() -> u64 with Alloc in heap {
+    let ar = arena();
+    with ar {
+        let m: HashMap<u64, u64> = HashMap::new();
+        for i in 0..40u64 {
+            let n = m.get_or_insert(i % 8, 0);
+            *n +%= i;
+        };
+        let h: BinaryHeap<u64> = BinaryHeap::from_buf(Buf::new());
+        for (k, v) in m.iter() { h.push(*k *% 1000 +% *v) };
+        h.pop().unwrap_or(0)
+    }
+}
+
+fn main() -> usize with Alloc in heap {
+    let top = scratch();
+    build() *% 100000 +% top.wrap::<usize>()
+}
+
+//> outcome: value 6307115
+//> trace:

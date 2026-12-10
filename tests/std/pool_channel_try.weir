@@ -1,0 +1,51 @@
+// `std::sync::Channel`'s tries, which never wait, on `std::task::Pool`'s two workers, explored. The
+// producer sends 10 into a channel of one slot, then tries 20: `Full` hands 20 back when the
+// consumer has not taken 10 yet, and the producer sends it the waiting way. The consumer tries a
+// receive first (`Empty` before 10 is sent) and then receives until the close. On every path the
+// consumer gets 30, a snapshot of `len` never exceeds `capacity`, and the closed, drained channel
+// answers `Err(Closed)` to both tries, the value handed back.
+use std::task::{Tasks, Pool, Join};
+use std::sync::{Channel, TryRecvError, TrySendError};
+use std::test::{assert, assert_eq, assert_err};
+
+fn produce(c: &Channel<Int>, over: &Atomic<Int>) with Tasks, Lock, Alloc {
+    let _ = c.send(10);
+    match c.try_send(20) {
+        Ok(_) => (),
+        Err(TrySendError::Full(v)) => {
+            let _ = c.send(v);
+        },
+        Err(TrySendError::Closed(_)) => over.store(1, SeqCst),
+    };
+    if c.len() > c.capacity() { over.store(1, SeqCst) };
+    c.close()
+}
+
+fn consume(c: &Channel<Int>) -> Int with Tasks, Lock, Alloc {
+    let got = 0;
+    if let Ok(v) = c.try_recv() { got +%= v };
+    while let Some(v) = c.recv() { got +%= v }
+    got
+}
+
+fn main() -> Int with Alloc, Lock, Reactor, Sys, Threads, Panic {
+    let c: Channel<Int> = Channel::new(1);
+    let got: Join<Int> = Join::new();
+    let over = atomic(0);
+    let total = 0;
+    with Pool(slots(), 2, atomic(false)) {
+        spawn(|| produce(&c, &over));
+        spawn(|| got.set(consume(&c)));
+        total = got.join();
+        assert_eq(c.try_recv(), Err(TryRecvError::Closed));
+        assert_eq(assert_err(c.try_send(5)), TrySendError::Closed(5))
+    };
+    assert(c.is_closed(), "closed");
+    assert(c.is_empty(), "drained");
+    assert_eq(c.len(), 0);
+    assert_eq(c.capacity(), 1);
+    total +% over.load(SeqCst) *% 1000
+}
+
+//> outcome: value 30
+//> trace:

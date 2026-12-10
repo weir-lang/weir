@@ -1,0 +1,64 @@
+// Cancelling a task parked in a timed wait, and closing a channel under one, under
+// `std::task::Pool` on two workers, small enough for `weir explore` to run every interleaving
+// (`tests/std.rs`, under sleep sets). A receiver waits up to 1 ms in `recv_timeout` and a waiter
+// up to 1 ms in `notified_timeout` while a third task sends a value, notifies, then calls
+// `stop()`: wherever the stop lands (before the send, between, after either wait took its
+// wake), a wait it cancels takes nothing with it. The value is received or still in the channel,
+// and the notification is taken, or kept for the `notified_timeout` after the pool, or passed on
+// by the cancelled waiter's cleanup: one of each on every path, 11 whatever the stop cancelled.
+// A second channel is closed while its receiver waits up to 1 ms: the wait answers `Closed`
+// (100) or, where the simulated device ran its timer out first, `Timeout` (200), never a value
+// and never a wait left parked. So 111 and 211 are every path's outcomes.
+use std::sync::{Channel, Notify, RecvTimeoutError};
+use std::task::{Pool};
+use std::time::{Duration};
+
+fn main() -> Int with Alloc, Lock, Reactor, Sys, Threads {
+    let c: Channel<Int> = Channel::new(1);
+    let n = Notify::new();
+    let got = atomic(0);
+    let sent = atomic(0);
+    with Pool(slots(), 2, atomic(false)) {
+        spawn(|| {
+            if let Ok(v) = c.recv_timeout(Duration::from_millis(1)) {
+                let _ = got.fetch_add(v, SeqCst);
+            }
+        });
+        spawn(|| {
+            if n.notified_timeout(Duration::from_millis(1)) {
+                let _ = got.fetch_add(10, SeqCst);
+            }
+        });
+        spawn(|| {
+            if c.try_send(1).is_ok() {
+                let _ = sent.fetch_add(1, SeqCst);
+            };
+            n.notify_one();
+            let _ = sent.fetch_add(10, SeqCst);
+            stop()
+        })
+    };
+    let closed: Channel<Int> = Channel::new(1);
+    let ended = atomic(0);
+    with Pool(slots(), 2, atomic(false)) {
+        if let Ok(v) = c.try_recv() {
+            let _ = got.fetch_add(v, SeqCst);
+        };
+        if n.notified_timeout(Duration::ZERO) {
+            let _ = got.fetch_add(10, SeqCst);
+        };
+        spawn(|| {
+            match closed.recv_timeout(Duration::from_millis(1)) {
+                Err(RecvTimeoutError::Closed) => ended.store(100, SeqCst),
+                Err(RecvTimeoutError::Timeout) => ended.store(200, SeqCst),
+                Ok(_) => (),
+            }
+        });
+        spawn(|| closed.close())
+    };
+    // Each value or notification made is found exactly once; what the stop prevented, never.
+    if got.load(SeqCst) == sent.load(SeqCst) { got.load(SeqCst) +% ended.load(SeqCst) } else { -1 }
+}
+
+//> outcome: value 111
+//> trace:

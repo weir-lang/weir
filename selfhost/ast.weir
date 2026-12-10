@@ -1,0 +1,746 @@
+// Core W's abstract syntax, as src/syntax/ast.rs has it, less what printing never reads (spans,
+// node ids, the checker's tables). A module's variants share one namespace (reference.md §5.3),
+// so each enum's variants carry a prefix naming the enum: `TyNamed`, `ENew`, `KTail`.
+use std::buf::{Buf};
+use std::string::{String};
+use std::clone::{Clone, CopyClone, DeriveClone};
+use token::{IntTy, FloatTy};
+
+// A control kind: an op's, a clause's or a continuation's.
+pub enum Kind: forget copy {
+    KTail,
+    KFallible,
+    KRaise,
+    KTerminal,
+    KLinear,
+    KOnce,
+}
+
+// A destruction kind.
+pub enum Destr: forget copy {
+    DForget,
+    DDestruct,
+    DLinear,
+}
+
+pub enum Abi: forget copy {
+    AbiC,
+    AbiCUnwind,
+}
+
+// The owner types: `Arena`, `Tracked`, `Pool`.
+pub enum RegionClass: forget copy {
+    OwnArena,
+    OwnTracked,
+    OwnPool,
+}
+
+// `Rc` or `Arc`.
+pub enum Count: forget copy {
+    CountPlain,
+    CountAtomic,
+}
+
+pub enum Mutability: forget copy {
+    MShared,
+    MMut,
+}
+
+// A length: a literal or a `const`'s name.
+pub enum Len {
+    LenLit(u64),
+    LenConst(String),
+}
+
+// A `Simd`'s or `Mask`'s lane type.
+pub enum Lane: forget copy {
+    LaneInt(IntTy),
+    LaneFloat(FloatTy),
+}
+
+// A type (docs/syntax.md "Types").
+pub enum Ty {
+    TyUnit,
+    TyInt,
+    TyBool,
+    TyChar,
+    TyStr,
+    TyNever,
+    // A struct or enum: its name, its home and its type arguments.
+    TyNamed(String, Option<String>, Buf<Ty>),
+    // `Box[r] T`.
+    TyBoxed(String, Box<Ty>),
+    // `&{origins} mut T`.
+    TyBorrow(Mutability, Box<Ty>, Option<Buf<OriginPath>>),
+    TyRRef(String, Box<Ty>),
+    TyPtr(String, Box<Ty>),
+    TyMem(String),
+    TySlice(String, Box<Ty>),
+    TyGen(String, Box<Ty>),
+    TyRc(Count, String, Box<Ty>),
+    TyCont(Box<Ty>, Kind),
+    TyQueue(Box<Ty>, Kind),
+    TyNewQueue,
+    TyWaker,
+    TyFd,
+    TyAtomic(Box<Ty>),
+    TyMutex(Box<Ty>),
+    TySlots(Box<Ty>, Kind),
+    TyNewSlots,
+    // An owner: its class, its brand and its release list.
+    TyOwner(RegionClass, Option<String>, Buf<Ty>),
+    TyFn(Box<FnTy>),
+    // `Box[r] dyn [mut] [&] fn …`; `true`: marked `&`, may hold borrows (R-Dyn clause 9).
+    TyDyn(String, Mutability, Bool, Box<FnTy>),
+    TyParam(String),
+    TyFixed(IntTy),
+    TyFloat(FloatTy),
+    TyBytes(Option<Len>),
+    TySimd(Len, Lane),
+    TyMask(Len, Lane),
+    TyArray(Len, Box<Ty>),
+}
+
+// A function type.
+pub struct FnTy {
+    pub rparams: Buf<String>,
+    pub caps: Buf<CapParam>,
+    pub params: Buf<Ty>,
+    pub ret: Ty,
+    pub limit: Option<BoundExpr>,
+    pub portable: Bool,
+}
+
+// Whether `t`'s text ends in a `fn` type's (`Ty::ends_in_fn`): a `within` after it is that type's,
+// so a function with a limit writes such a return type in parentheses.
+pub fn ends_in_fn(t: &Ty) -> Bool {
+    match t {
+        TyBoxed(_, u) => ends_in_fn(u),
+        TyBorrow(_, u, _) => ends_in_fn(u),
+        TyRRef(_, u) => ends_in_fn(u),
+        TyPtr(_, u) => ends_in_fn(u),
+        TySlice(_, u) => ends_in_fn(u),
+        TyGen(_, u) => ends_in_fn(u),
+        TyRc(_, _, u) => ends_in_fn(u),
+        TyArray(_, u) => ends_in_fn(u),
+        TyDyn(_, _, _, f) => ends_in_fn(&f.ret),
+        TyFn(_) => true,
+        _ => false,
+    }
+}
+
+pub enum ParamSort: forget copy {
+    SortType,
+    SortRegion,
+}
+
+// `reflect [struct] (E, …)`.
+pub struct ReflectBound {
+    pub structs_only: Bool,
+    pub traits: Buf<String>,
+}
+
+// `canon(E<…>)`.
+pub struct CanonBound {
+    pub effect: String,
+    pub args: Buf<Ty>,
+}
+
+// A type parameter's bounds.
+pub struct TypeBoundDecl {
+    pub sort: ParamSort,
+    pub destr: Option<Destr>,
+    pub copy: Bool,
+    pub portable: Bool,
+    pub fix: Bool,
+    pub owned: Bool,
+    pub drops: Option<Buf<String>>,
+    pub reflect: Option<ReflectBound>,
+    pub canon: Buf<CanonBound>,
+}
+
+pub struct TypeParam {
+    pub name: String,
+    pub bound: TypeBoundDecl,
+    pub default: Option<Ty>,
+}
+
+// A value parameter, a struct field or a handler field.
+pub struct Param {
+    pub name: String,
+    pub ty: Ty,
+    pub held: Bool,
+    pub keep: Bool,
+    pub mutable: Bool,
+    pub out: Bool,
+}
+
+// A capability parameter.
+pub struct CapParam {
+    pub name: String,
+    pub effect: String,
+    pub region: Option<String>,
+    pub bound: BoundDecl,
+    // Whether the binder `name:` was written.
+    pub binder: Bool,
+    pub effect_args: Buf<Ty>,
+    pub reserve: Bool,
+}
+
+// `op: kind` in a bound.
+pub struct OpKind {
+    pub op: String,
+    pub kind: Kind,
+}
+
+// A capability parameter's bound.
+pub struct BoundDecl {
+    pub kinds: Buf<OpKind>,
+    pub attrs: Buf<BoundAttr>,
+    pub opt_in: Buf<BoundOptIn>,
+    pub row: Option<Buf<BoundRowAtom>>,
+    pub inside: Buf<Inside>,
+    // Whether any of it was written.
+    pub written: Bool,
+}
+
+// An atom of a bound's `row { … }`.
+pub enum BoundRowAtom {
+    RowName(String),
+    // `names any` or `names except { … }`, then its `ground`.
+    RowRest(Option<Buf<String>>, Option<GroundSpec>),
+}
+
+pub enum Inside {
+    InsideName(String),
+    InsideCaptures,
+}
+
+pub enum BoundAttr: forget copy {
+    BaAny,
+    BaUnpinned,
+    BaShared,
+    BaPortable,
+    BaLocal,
+    BaQuiet,
+    BaTerminates,
+    BaMovable,
+    BaForget,
+}
+
+pub enum BoundOptIn: forget copy {
+    OptMigrates,
+    OptCross,
+}
+
+pub enum RegionCap: forget copy {
+    RcAlloc,
+    RcFree,
+}
+
+// A capability argument: `c`, or `r.alloc`.
+pub enum CapArg {
+    CapName(String),
+    CapRegion(String, RegionCap),
+}
+
+// An effect's op.
+pub struct OpDecl {
+    pub kind: Kind,
+    pub name: String,
+    pub params: Buf<Param>,
+    pub ret: Ty,
+    pub row: Option<Buf<String>>,
+    pub terminates: Bool,
+}
+
+pub struct EffectDecl {
+    pub name: String,
+    pub parents: Buf<String>,
+    pub ops: Buf<OpDecl>,
+    pub tparams: Buf<TypeParam>,
+}
+
+// `limit name = e;`.
+pub struct LimitItem {
+    pub name: String,
+    pub expr: BoundExpr,
+}
+
+// A bound expression: terms joined by `+`.
+pub struct BoundExpr {
+    pub terms: Buf<BoundTerm>,
+}
+
+pub enum BoundTerm {
+    BtNamed(String),
+    BtParts(Option<BoundNames>, Option<GroundSpec>, Option<Edges>),
+}
+
+pub enum BoundNames {
+    NamesAny,
+    NamesOnly(Buf<String>),
+    NamesExcept(Buf<String>),
+}
+
+// The ground atoms, one bit each in `GroundSpec::atoms`, in this order.
+pub enum GroundAtom: forget copy {
+    GHeap,
+    GBlock,
+    GIo,
+    GHalt,
+    GThread,
+    GDiverge,
+    GForeign,
+}
+
+pub struct GroundSpec: forget copy {
+    pub except: Bool,
+    // Bit `k` for the `k`th atom of `GroundAtom`.
+    pub atoms: u8,
+}
+
+pub struct Edges: forget copy {
+    pub a: Bool,
+    pub s: Bool,
+}
+
+// A struct's `drop[caps] { … }`.
+pub struct DropDecl {
+    pub caps: Buf<CapParam>,
+    pub body: Block,
+}
+
+pub struct StructDecl {
+    pub name: String,
+    // `as N`: the name the program wrote, which reflection yields.
+    pub shown: Option<String>,
+    pub destr: Destr,
+    pub fix: Bool,
+    pub affine: Bool,
+    pub copy: Bool,
+    pub align: Option<u64>,
+    pub unsafe_portable: Option<Buf<String>>,
+    pub invariant: Buf<Require>,
+    pub fields: Buf<Param>,
+    pub on_abort: Option<String>,
+    pub drop: Option<DropDecl>,
+    pub tparams: Buf<TypeParam>,
+}
+
+pub struct VariantDecl {
+    pub name: String,
+    pub shown: Option<String>,
+    pub fields: Buf<Ty>,
+}
+
+pub struct EnumDecl {
+    pub name: String,
+    pub shown: Option<String>,
+    pub destr: Destr,
+    pub fix: Bool,
+    pub affine: Bool,
+    pub copy: Bool,
+    pub align: Option<u64>,
+    pub variants: Buf<VariantDecl>,
+    pub tparams: Buf<TypeParam>,
+}
+
+pub enum FactOp: forget copy {
+    FoLt,
+    FoLe,
+    FoGt,
+    FoGe,
+    FoEq,
+    FoNe,
+}
+
+// An entry fact or invariant: `lhs op rhs`.
+pub struct Require {
+    pub lhs: FactTerm,
+    pub op: FactOp,
+    pub rhs: FactTerm,
+}
+
+// `path + offset`, an integer alone (empty path), or a `const` alone (`konst`). The offset is
+// Rust's `i128`, kept as a sign and a magnitude.
+pub struct FactTerm {
+    pub path: Buf<String>,
+    pub negative: Bool,
+    pub offset: u64,
+    pub konst: Option<String>,
+}
+
+// The two ends of an origin's element range.
+pub struct FactRange {
+    pub lo: FactTerm,
+    pub hi: FactTerm,
+}
+
+// A result origin: `v.f` or `v[lo..hi]`.
+pub struct OriginPath {
+    pub path: Buf<String>,
+    pub range: Option<FactRange>,
+}
+
+pub struct FnDecl {
+    pub public: Bool,
+    pub test: Bool,
+    pub name: String,
+    pub caps: Buf<CapParam>,
+    pub params: Buf<Param>,
+    pub ret: Ty,
+    pub limit: Option<BoundExpr>,
+    pub requires: Buf<Require>,
+    pub body: Block,
+    pub tparams: Buf<TypeParam>,
+}
+
+pub struct ExternDecl {
+    pub abi: Abi,
+    pub name: String,
+    pub params: Buf<Param>,
+    pub ret: Ty,
+    pub row: Option<Buf<String>>,
+    // The `link` symbol, decoded.
+    pub link: Option<Buf<u8>>,
+    pub body: Option<Block>,
+}
+
+pub struct ConstDecl {
+    pub public: Bool,
+    pub name: String,
+    pub ty: Ty,
+    pub body: Block,
+}
+
+// `canon<σ̄> E<τ̄> = H<ā>;`.
+pub struct CanonDecl {
+    pub tparams: Buf<TypeParam>,
+    pub effect: String,
+    pub effect_args: Buf<Ty>,
+    pub handler: String,
+    pub targs: Buf<Ty>,
+}
+
+// A handler's clause.
+pub struct Clause {
+    pub kind: Kind,
+    pub op: String,
+    pub params: Buf<Param>,
+    pub cont: Option<String>,
+    pub body: Block,
+}
+
+pub enum Recv: forget copy {
+    RecvExcl,
+    RecvShared,
+}
+
+pub enum Policy: forget copy {
+    PolAny,
+    PolStrict,
+}
+
+pub enum Dispatch: forget copy {
+    DisSame,
+    DisCross,
+}
+
+pub struct HandlerAttrs {
+    pub recv: Recv,
+    pub policy: Policy,
+    pub dispatch: Dispatch,
+    pub fix: Bool,
+    pub destr: Destr,
+    pub region_from: Option<String>,
+}
+
+pub enum Foreign: forget copy {
+    ForLink,
+    ForModel,
+}
+
+pub struct HandlerDecl {
+    pub name: String,
+    pub effect: String,
+    pub caps: Buf<CapParam>,
+    pub fields: Buf<Param>,
+    pub attrs: HandlerAttrs,
+    pub foreign: Option<Foreign>,
+    pub clauses: Buf<Clause>,
+    pub finally: Option<Block>,
+    pub finally_cap: Option<String>,
+    pub tparams: Buf<TypeParam>,
+    pub effect_args: Buf<Ty>,
+}
+
+// One name a `use` line imports: its path, the name it is bound to, and its Core W name.
+pub struct UseItem {
+    pub path: Buf<String>,
+    pub name: String,
+    pub core: String,
+}
+
+pub struct Use {
+    pub path: Buf<String>,
+    pub items: Buf<UseItem>,
+}
+
+// A top-level item.
+pub enum Item {
+    ItEffect(EffectDecl),
+    ItLimit(LimitItem),
+    ItStruct(StructDecl),
+    ItEnum(EnumDecl),
+    ItFn(FnDecl),
+    ItExtern(ExternDecl),
+    ItHandler(HandlerDecl),
+    ItConst(ConstDecl),
+    ItCanon(CanonDecl),
+}
+
+// A parsed `.w` file: its `use` lines and its items in source order.
+pub struct Program {
+    pub uses: Buf<Use>,
+    pub items: Buf<Item>,
+}
+
+pub struct Block {
+    pub stmts: Buf<Stmt>,
+    pub tail: Option<Box<Expr>>,
+}
+
+pub enum Stmt {
+    // `let name: ty = init;`.
+    SLet(String, Option<Ty>, Expr),
+    SExpr(Expr),
+}
+
+pub enum BinOp: forget copy {
+    BoLt,
+    BoGt,
+    BoLe,
+    BoGe,
+    BoEq,
+    BoWrapAdd,
+    BoWrapSub,
+    BoWrapMul,
+}
+
+// An `on_abort` guard, or a closure's moved value's: a block or a canonical consumer's name.
+pub enum Guard {
+    GuardBlock(Block),
+    GuardCanonical(String),
+}
+
+// A value a closure moves in, with its guard.
+pub struct Moved {
+    pub name: String,
+    pub guard: Option<Guard>,
+}
+
+pub struct FieldInit {
+    pub name: String,
+    pub value: Expr,
+}
+
+// What `new` builds.
+pub enum NewInit {
+    NiStruct(Buf<FieldInit>),
+    NiVariant(Option<Buf<Expr>>),
+    NiValue(Box<Expr>),
+}
+
+// One pattern of a match arm: a variant and its binders (`_` included).
+pub struct VariantPat {
+    pub variant: String,
+    pub binders: Buf<String>,
+    pub has_parens: Bool,
+}
+
+pub struct MatchArm {
+    pub pats: Buf<VariantPat>,
+    pub body: Expr,
+}
+
+pub enum MatchMode: forget copy {
+    MmValue,
+    MmBorrow(Mutability),
+}
+
+// What a `comptime for` ranges over.
+pub enum LoopDomain {
+    LdVariants(Ty),
+    LdFields(Ty),
+    LdVariantFields(String),
+}
+
+pub enum ReflectQuery {
+    RqName(String),
+    RqIndex(String),
+    RqTypeName(Ty),
+}
+
+// `callee<targs>[caps](args)`.
+pub struct Call {
+    pub callee: String,
+    pub targs: Buf<Ty>,
+    pub caps: Buf<CapArg>,
+    pub args: Buf<Expr>,
+}
+
+// `new[cap] Name<targs> …`.
+pub struct NewExpr {
+    pub cap: CapArg,
+    pub name: String,
+    pub targs: Buf<Ty>,
+    pub init: NewInit,
+}
+
+// `with cap = Handler<targs>[caps](args) { body }`.
+pub struct WithExpr {
+    pub cap: String,
+    pub handler: String,
+    pub targs: Buf<Ty>,
+    pub caps: Buf<CapArg>,
+    pub args: Buf<Expr>,
+    pub body: Block,
+}
+
+// `with cap = canon E<targs>[caps] { body }`.
+pub struct WithCanon {
+    pub cap: String,
+    pub effect: String,
+    pub targs: Buf<Ty>,
+    pub caps: Buf<CapArg>,
+    pub body: Block,
+}
+
+// `'label: for var in lo..hi { body }`.
+pub struct ForExpr {
+    pub label: Option<String>,
+    pub var: String,
+    pub lo: Box<Expr>,
+    pub hi: Box<Expr>,
+    pub inclusive: Bool,
+    pub body: Block,
+}
+
+pub struct Closure {
+    pub rparams: Buf<String>,
+    pub caps: Buf<CapParam>,
+    pub params: Buf<Param>,
+    pub ret: Ty,
+    pub body: Block,
+    pub moves: Buf<Moved>,
+}
+
+// `match &x { [v](b) => then, _ => otherwise }` (`ReflectMatch` has no `otherwise`).
+pub struct VariantMatch {
+    pub mutability: Mutability,
+    pub scrutinee: Box<Expr>,
+    pub variant: String,
+    pub binder: Option<String>,
+    pub then: Box<Expr>,
+    pub otherwise: Option<Box<Expr>>,
+}
+
+// An expression (`ExprKind` of src/syntax/ast.rs).
+pub enum Expr {
+    EUnit,
+    EInt(Int),
+    EBool(Bool),
+    EChar(char),
+    // A string literal's value, UTF-8.
+    EStr(Buf<u8>),
+    EByteStr(Buf<u8>),
+    EVar(String),
+    EStructLit(String, Buf<Ty>, Buf<FieldInit>),
+    ENew(NewExpr),
+    EArrayLit(Buf<Expr>),
+    EField(Box<Expr>, String),
+    EBorrow(Mutability, Box<Expr>),
+    EDeref(Box<Expr>, Buf<CapArg>),
+    EAssign(Box<Expr>, Box<Expr>),
+    ECall(Call),
+    // `cap.op(args)`.
+    EPerform(String, String, Buf<Expr>),
+    EIf(Box<Expr>, Block, Block),
+    EWith(WithExpr),
+    EActivate(String, Block),
+    EDiscard(String),
+    EForget(String),
+    EDestroy(Option<Buf<CapArg>>, String),
+    EEvent(Box<Expr>),
+    ELoop(Option<String>, Block),
+    EFor(ForExpr),
+    EBlock(Block),
+    EShield(Block),
+    EWithin(BoundExpr, Block),
+    EUnsafe(Block),
+    EOnAbort(Box<Expr>, Guard),
+    EClosure(Closure),
+    EDyn(CapArg, Mutability, Bool, Box<Expr>),
+    EBinary(BinOp, Box<Expr>, Box<Expr>),
+    EResume(String, Box<Expr>),
+    ECancel(String),
+    EAbort(Box<Expr>),
+    // `par cap(var in n) { body }`.
+    EPar(String, String, Box<Expr>, Block),
+    EMatch(MatchMode, Box<Expr>, Buf<MatchArm>),
+    EReturn(Option<Box<Expr>>),
+    EBreak(Option<String>, Option<Box<Expr>>),
+    EContinue(Option<String>),
+    EIntLit(u64, Option<IntTy>),
+    // A float literal's digits, without `_`, and its suffix.
+    EFloatLit(Buf<u8>, Option<FloatTy>),
+    EHole(String, Option<Ty>),
+    EUninit,
+    EConst(String),
+    EWithCanon(WithCanon),
+    EFieldLoop(String, LoopDomain, Block),
+    EReflectField(Box<Expr>, String),
+    EReflect(ReflectQuery),
+    EVariantMatch(VariantMatch),
+    EReflectLit(LoopDomain, String, Block),
+    // `[v] {}`: the variant the binder `v` stands for, which has no payload field.
+    EVariantLit(String),
+    EReflectMatch(VariantMatch),
+}
+
+// Types, bounds and facts are copied where the parser and `fill_homes` substitute or reuse them;
+// a derive is installed only in the type's own module (S-Coherence), so they are all here.
+impl Clone for Kind = CopyClone;
+impl Clone for Destr = CopyClone;
+impl Clone for RegionClass = CopyClone;
+impl Clone for Count = CopyClone;
+impl Clone for Mutability = CopyClone;
+impl Clone for Lane = CopyClone;
+impl Clone for ParamSort = CopyClone;
+impl Clone for BoundAttr = CopyClone;
+impl Clone for BoundOptIn = CopyClone;
+impl Clone for RegionCap = CopyClone;
+impl Clone for GroundSpec = CopyClone;
+impl Clone for Edges = CopyClone;
+impl Clone for FactOp = CopyClone;
+impl Clone for Len = DeriveClone;
+impl Clone for Ty = DeriveClone;
+impl Clone for FnTy = DeriveClone;
+impl Clone for ReflectBound = DeriveClone;
+impl Clone for CanonBound = DeriveClone;
+impl Clone for TypeBoundDecl = DeriveClone;
+impl Clone for TypeParam = DeriveClone;
+impl Clone for Param = DeriveClone;
+impl Clone for CapParam = DeriveClone;
+impl Clone for OpKind = DeriveClone;
+impl Clone for BoundDecl = DeriveClone;
+impl Clone for BoundRowAtom = DeriveClone;
+impl Clone for Inside = DeriveClone;
+impl Clone for CapArg = DeriveClone;
+impl Clone for BoundExpr = DeriveClone;
+impl Clone for BoundTerm = DeriveClone;
+impl Clone for BoundNames = DeriveClone;
+impl Clone for FactTerm = DeriveClone;
+impl Clone for FactRange = DeriveClone;
+impl Clone for OriginPath = DeriveClone;

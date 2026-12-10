@@ -1,0 +1,91 @@
+// `std::cmp`'s free functions and `Order`'s methods (decision 10482): `min`, `max`, `clamp`,
+// `min_by`, `max_by` (ties: `min` the first, `max` the second, as Rust's), `Order` compared with
+// `==` and ordered, `reverse`, `then`, `then_with`, the `is_*` tests; `Reverse`, whose order is
+// backwards, sorting a `Buf` descending and making `BinaryHeap` pop the least first; `Eq`, `Ord`
+// and `Hash` for `Unit`; and `Hasher`'s byte path, which `Str` and `&[u8]` hash through: the
+// pinned values are the ones the word-at-a-time impls gave before it (decision 4032).
+use std::buf::{Buf};
+use std::cmp::{Hash, Hasher, Order, Reverse, clamp, max, max_by, min, min_by};
+use std::heap::{BinaryHeap};
+use std::test::{assert, assert_eq};
+
+fn by_len(a: &Str, b: &Str) -> Order {
+    a.len().cmp(&b.len())
+}
+
+fn hash_of<T: Hash>(x: &T) -> u64 {
+    let h = Hasher::new();
+    x.hash(&mut h);
+    h.finish()
+}
+
+fn main() with Alloc, Panic {
+    assert_eq(min(3, 5), 3);
+    assert_eq(max(3, 5), 5);
+    assert_eq(min("b", "a"), "a");
+    assert_eq(clamp(7, 0, 5), 5);
+    assert_eq(clamp(-2, 0, 5), 0);
+    assert_eq(clamp(4, 0, 5), 4);
+    assert_eq(min_by("ab", "cd", by_len), "ab");
+    assert_eq(max_by("ab", "cd", by_len), "cd");
+    assert_eq(max_by("abc", "cd", by_len), "abc");
+    assert_eq(1.cmp(&2), Less);
+    assert(Less < Equal && Equal < Greater, "Order's order");
+    assert_eq(Less.reverse(), Greater);
+    assert_eq(Equal.reverse(), Equal);
+    assert_eq(Equal.then(Greater), Greater);
+    assert_eq(Less.then(Greater), Less);
+    assert_eq(Equal.then_with(|| 2.cmp(&1)), Greater);
+    assert(Less.is_lt() && Less.is_le() && Less.is_ne() && !Less.is_ge(), "Less");
+    assert(Equal.is_eq() && Equal.is_le() && Equal.is_ge() && !Equal.is_gt(), "Equal");
+    assert(Greater.is_gt() && Greater.is_ge() && !Greater.is_le() && !Greater.is_eq(), "Greater");
+    assert_eq(Reverse::new(1).cmp(&Reverse::new(2)), Greater);
+    assert(Reverse::new(1) == Reverse::new(1), "Reverse's equality");
+    assert_eq(Reverse::new("x").into_inner(), "x");
+    let v: Buf<Reverse<Int>> = Buf::new();
+    let xs: [Int; 5] = [3, 1, 4, 1, 5];
+    for x in &xs { v.push(Reverse::new(*x)) };
+    v.sort();
+    let got: Buf<Int> = Buf::new();
+    for r in &v { got.push(r.0) };
+    let want: Buf<Int> = Buf::new();
+    let ys: [Int; 5] = [5, 4, 3, 1, 1];
+    for y in &ys { want.push(*y) };
+    assert_eq(got, want);
+    let heap: BinaryHeap<Reverse<Int>> = BinaryHeap::new();
+    heap.push(Reverse::new(7));
+    heap.push(Reverse::new(2));
+    heap.push(Reverse::new(9));
+    assert_eq(heap.pop().map(|r| r.0), Some(2));
+    assert_eq((), ());
+    assert_eq(().cmp(&()), Equal);
+    assert_eq(hash_of(&Reverse::new(5)), hash_of(&5));
+    // `Str`, `&[u8]` and a `Hasher` fed by `write_str` agree, and `write_bytes` is prefix-free.
+    let s = "a string of 23 bytes ok";
+    let b: &[u8] = s.as_bytes();
+    assert_eq(hash_of(&s), hash_of(&b));
+    let h = Hasher::new();
+    h.write_str(s);
+    assert_eq(h.finish(), hash_of(&s));
+    let ab = Hasher::new();
+    ab.write_str("ab");
+    ab.write_str("c");
+    let a = Hasher::new();
+    a.write_str("a");
+    a.write_str("bc");
+    assert(ab.finish() != a.finish(), "write_bytes is prefix-free");
+    let w = Hasher::new();
+    w.write_u8(1);
+    w.write_u16(2);
+    w.write_u32(3);
+    w.write_usize(4);
+    let x = Hasher::new();
+    for k in 1u64..5 { x.write_u64(k) };
+    assert_eq(w.finish(), x.finish());
+    assert_eq(hash_of(&""), 15053780621864414280);
+    assert_eq(hash_of(&s), 6075122372124261092);
+    assert_eq(hash_of(&"abcdefgh"), 4781645791252884763);
+}
+
+//> outcome: value ()
+//> trace:

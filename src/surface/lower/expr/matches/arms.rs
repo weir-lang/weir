@@ -1,0 +1,453 @@
+//! An arm reached: the values its binders take (`materialize`), its body lowered (`emit_leaf`),
+//! and behind its guard (`emit_guard`), what the guard sees of each binder (`guard_view`).
+
+use super::*;
+
+impl BodyLowerer<'_> {
+    /// A field part of an element `MatchEmit::lazy` borrows, borrowed `&mut` through the
+    /// local its arm holds the element's `get_mut` in (`emit_leaf`): `&mut (*__pN).f.g`, the
+    /// fields from that element down; none when no such element is above it.
+    fn lazy_field(&mut self, occ: &[u32], span: Span, em: &MatchEmit<'_>) -> Option<(Expr, ITy)> {
+        let mut fields = Vec::new();
+        let mut at = occ;
+        let held = loop {
+            let st = em.occs.get(at)?;
+            if em.lazy.contains_key(at) {
+                break em.lazy_held.get(at)?.clone();
+            }
+            fields.push((st.field.clone()?, st.ty.clone()));
+            at = &at[..at.len() - 1];
+        };
+        let elem_ty = em.occs[at].ty.clone();
+        let var_ty = ITy::Borrow(Mutability::Mut, Box::new(elem_ty.clone()), None);
+        let var = self.mk(ExprKind::Var(held), span, var_ty);
+        let mut place = self.mk(ExprKind::Deref(Box::new(var), Vec::new()), span, elem_ty);
+        for (f, t) in fields.into_iter().rev() {
+            place = self.mk(ExprKind::Field(Box::new(place), f), span, t);
+        }
+        let t = ITy::Borrow(Mutability::Mut, Box::new(em.occs[occ].ty.clone()), None);
+        Some(self.typed(ExprKind::Borrow(Mutability::Mut, Box::new(place)), span, t))
+    }
+
+    /// The value at `occ` for a binder: its local, or (by value, once tested) the variant
+    /// rebuilt from its fields, or (borrowing, at the scrutinee) the scrutinee borrowed again,
+    /// or a struct's field: borrowed, or by value copied out of it in place; a part of a `&mut`
+    /// slice borrowed afresh (`MatchEmit::lazy`).
+    fn materialize(&mut self, occ: &Occ, span: Span, em: &MatchEmit<'_>) -> (Expr, ITy) {
+        if let Some((e, _)) = em.lazy.get(occ) {
+            return self.lower_expr(&e.clone(), None);
+        }
+        let st = &em.occs[occ];
+        let ty = st.ty.clone();
+        if let Some(f) = st.field.clone() {
+            // A field of an element of a `&mut` slice borrowed in its arm (`slice.rs`).
+            if let Some(borrowed) = self.lazy_field(occ, span, em) {
+                return borrowed;
+            }
+            let place = self.occ_value(occ, span, em);
+            return match em.lent(occ) {
+                Some(m) => {
+                    let t = ITy::Borrow(m, Box::new(ty), None);
+                    self.typed(ExprKind::Borrow(m, Box::new(place)), span, t)
+                }
+                None if self.ity_is_copy(&ty) => (place, ty),
+                None => {
+                    let msg = format!(
+                        "binding field `{f}` by value would move it out of its struct, whose \
+                         drop glue keeps it whole: match on a borrow (`match &e`) to bind it"
+                    );
+                    self.err(SRule::Match, span, msg);
+                    self.error_node(span)
+                }
+            };
+        }
+        match (em.lent(occ), &st.rebuilt, &st.local) {
+            (Some(m), _, Some(l)) => {
+                let t = ITy::Borrow(m, Box::new(ty), None);
+                self.typed(ExprKind::Var(l.clone()), span, t)
+            }
+            (Some(m), _, None) => {
+                let (place, pty) = self.lower_place_or_expr(em.scrutinee);
+                let t = ITy::Borrow(m, Box::new(pty), None);
+                self.typed(ExprKind::Borrow(m, Box::new(place)), span, t)
+            }
+            (None, Some(rb), _) if !st.in_place => {
+                let rb = rb.clone();
+                let args = rb
+                    .fields
+                    .iter()
+                    .map(|f| self.materialize(f, span, em).0)
+                    .collect::<Vec<_>>();
+                let ety = ITy::Named(rb.en.clone(), rb.home.clone(), rb.targs.clone());
+                let targs = (rb.targs.iter())
+                    .map(|t| (self.infer.resolve(t), span))
+                    .collect();
+                // A struct taken apart is rebuilt as its literal.
+                if let Some(names) = rb.names {
+                    let fields = (names.into_iter().zip(args))
+                        .map(|(name, value)| FieldInit { name, span, value })
+                        .collect();
+                    let lit = self.mk(
+                        ExprKind::StructLit(rb.en, Vec::new(), fields),
+                        span,
+                        ety.clone(),
+                    );
+                    self.per.targs_itys.insert(lit.id, targs);
+                    return (lit, ety);
+                }
+                if args.is_empty() && rb.targs.is_empty() {
+                    return self.typed(ExprKind::Var(rb.variant), span, ety);
+                }
+                let call = self.mk(
+                    ExprKind::Call {
+                        callee: rb.variant,
+                        targs: Vec::new(),
+                        caps: Vec::new(),
+                        args,
+                    },
+                    span,
+                    ety.clone(),
+                );
+                self.per.targs_itys.insert(call.id, targs);
+                (call, ety)
+            }
+            (None, _, Some(l)) => self.typed(ExprKind::Var(l.clone()), span, ty),
+            (None, _, None) => {
+                unreachable!("the scrutinee is held in a local unless tested first")
+            }
+        }
+    }
+
+    pub(super) fn emit_leaf(
+        &mut self,
+        arm: usize,
+        binds: &[(ast::Ident, Occ)],
+        em: &mut MatchEmit<'_>,
+    ) -> (Expr, ITy) {
+        self.caps.restore(em.saved_moved.clone());
+        if em.borrow.is_none() && !em.lowered.contains(&arm) {
+            self.moved_twice(binds, em);
+        }
+        self.push_scope();
+        let mut stmts = Vec::new();
+        // A `&mut` slice's element whose fields the arm binds is borrowed once for them all.
+        let mut held = Vec::new();
+        for (_, occ) in binds {
+            let Some(k) = (1..occ.len()).find(|&k| em.lazy.contains_key(&occ[..k])) else {
+                continue;
+            };
+            let elem = occ[..k].to_vec();
+            if em.lazy_held.contains_key(&elem) {
+                continue;
+            }
+            let (init, ity) = self.lower_expr(&em.lazy[&elem].0.clone(), None);
+            let name = self.fresh_p();
+            let name = self.bind_local(&name, None, ity);
+            stmts.push(Stmt::Let {
+                name: name.clone(),
+                ty: None,
+                ty_span: Span::default(),
+                init,
+                span: em.arms[arm].span,
+            });
+            em.lazy_held.insert(elem.clone(), name);
+            held.push(elem);
+        }
+        for (b, occ) in binds {
+            let held = (self.local(&b.name)).filter(|l| {
+                em.occs[occ].local.as_ref() == Some(&l.core) || em.hoisted.contains(&l.core)
+            });
+            let ty = if let Some(l) = held.cloned() {
+                self.insert_local(&b.name, Some(b.span), l.ty.clone(), l.core);
+                l.ty
+            } else {
+                let (init, ty) = self.materialize(occ, b.span, em);
+                let name = self.bind_local(&b.name, Some(b.span), ty.clone());
+                stmts.push(Stmt::Let {
+                    name,
+                    ty: None,
+                    ty_span: Span::default(),
+                    init,
+                    span: b.span,
+                });
+                ty
+            };
+            // Alternatives of one arm bind each name at one type.
+            match em.binder_tys.get(&(arm, b.name.clone())).cloned() {
+                Some(prev) if !self.infer.unify(&prev, &ty) => {
+                    let msg = format!(
+                        "`{}` is `{}` here and `{}` in another alternative",
+                        b.name,
+                        self.infer.resolve(&ty),
+                        self.infer.resolve(&prev)
+                    );
+                    self.err(SRule::Type, b.span, msg);
+                }
+                Some(_) => {}
+                None => {
+                    em.binder_tys.insert((arm, b.name.clone()), ty);
+                }
+            }
+        }
+        let arms = em.arms;
+        let a = &arms[arm];
+        let (errors, env_mark) = (self.errors.len(), self.env.report.mark());
+        let (body, bty) = self.lower_scoped(&a.body, Some(&em.arm_exp));
+        if arm + 1 == arms.len() {
+            self.else_leaves(em.form, &body, a.span);
+        }
+        if !em.lowered.insert(arm) {
+            self.errors.truncate(errors);
+            self.env.report.drop_errors_since(env_mark);
+        }
+        self.pop_scope();
+        for elem in &held {
+            em.lazy_held.remove(elem);
+        }
+        self.caps.join_into(&mut em.union_moved);
+        if stmts.is_empty() {
+            return (body, bty);
+        }
+        let block = self.mk_block(stmts, Some(Box::new(body)), a.span, a.span);
+        self.typed(ExprKind::Block(block), a.span, bty)
+    }
+
+    /// By value, `x @ p` binding the whole and a binder in `p` binding a non-`copy` part
+    /// would move the part twice (`S-Match`), as Rust 2021 refuses. `binds` lists the binders
+    /// of one occurrence in source order (`x @ y @ p`), so the first of them is the one named.
+    fn moved_twice(&mut self, binds: &[(ast::Ident, Occ)], em: &MatchEmit<'_>) {
+        for (outer, o) in binds {
+            let inner = binds.iter().find(|(b, i)| {
+                b.name != outer.name
+                    && i.starts_with(o)
+                    && em.lent(i).is_none()
+                    && em.occs.get(i).is_some_and(|s| !self.ity_is_copy(&s.ty))
+            });
+            if let Some((inner, _)) = inner {
+                let msg = format!(
+                    "`{}` binds the whole value and `{}` a part of it, which would move that \
+                     part twice: match on a borrow (`match &e`)",
+                    outer.name, inner.name
+                );
+                self.err(SRule::Match, outer.span, msg);
+                return;
+            }
+        }
+    }
+
+    /// Arm `arm` behind its guard: `{ let b = <view>; …; if guard { the arm } else { rest } }`,
+    /// `rest` the rows after it, and in a chain `if <tests> { guard } else { false }` for the
+    /// condition. The guard is a bare condition, so what it compares is a fact in
+    /// the arm: by value, a `copy` binder is bound once, the guard's and the arm's own local;
+    /// any other binder is in the guard a shared borrow of its part, so nothing moves until the
+    /// arm is taken. By value, a non-`copy` whole value a binder reads after an earlier test
+    /// took it apart is first rebuilt into a local the guard borrows, the arm moves and `rest`
+    /// reads whole.
+    pub(super) fn emit_guard(
+        &mut self,
+        arm: usize,
+        binds: &[(ast::Ident, Occ)],
+        tests: &[(Occ, Rc<Pat>)],
+        rest: &pattern::Tree,
+        em: &mut MatchEmit<'_>,
+    ) -> (Expr, ITy) {
+        let arms = em.arms;
+        let a = &arms[arm];
+        let guard = a.guard.as_ref().expect("a guarded arm has a guard");
+        let span = guard.span;
+        self.push_scope();
+        let mut outer = Vec::new();
+        let mut restore: Vec<(Occ, Option<String>, Option<Rebuild>)> = Vec::new();
+        for (b, occ) in binds {
+            let st = &em.occs[occ];
+            // Every struct field is `in_place`; a value an earlier binder of it rebuilt (`x @ y`)
+            // has no `rebuilt` left.
+            if em.lent(occ).is_some()
+                || st.rebuilt.is_none()
+                || st.in_place
+                || self.ity_is_copy(&st.ty)
+            {
+                continue;
+            }
+            let parts_read = pattern::reads_below(rest, occ)
+                || (binds.iter()).any(|(_, o)| o.len() > occ.len() && o.starts_with(occ));
+            if parts_read {
+                if em.parts_refused.insert(arm) {
+                    let msg = format!(
+                        "the guard reads `{}` whole, which an earlier arm's pattern took apart, \
+                         and a later arm reads its parts: match on a borrow (`match &e`), or put \
+                         this arm first",
+                        b.name
+                    );
+                    self.err(SRule::Match, b.span, msg);
+                }
+                continue;
+            }
+            let (init, ty) = self.materialize(occ, b.span, em);
+            let name = self.binder_core(&b.name);
+            self.bind_local_as(&name, None, ty, name.clone());
+            outer.push(Stmt::Let {
+                name: name.clone(),
+                ty: None,
+                ty_span: Span::default(),
+                init,
+                span: b.span,
+            });
+            let st = em.occs.get_mut(occ).expect("a bound occurrence");
+            restore.push((occ.clone(), st.local.replace(name), st.rebuilt.take()));
+        }
+        self.caps.restore(em.saved_moved.clone());
+        // Each binder is bound before the `if`, so the guard is a bare condition whose facts
+        // reach the arm: a hoisted `copy` binder is the guard's and the arm's, never `rest`'s.
+        // A `&mut` slice's part is the guard's shared view, borrowed `&mut` in the arm alone.
+        self.push_scope();
+        let mut hoisted = Vec::new();
+        let hoists = |me: &Self, occ: &Occ| {
+            em.lent(occ).is_none() && !em.under_lazy(occ) && me.ity_is_copy(&em.occs[occ].ty)
+        };
+        for (b, occ) in binds {
+            if !hoists(self, occ) {
+                continue;
+            }
+            let (init, ty) = self.materialize(occ, b.span, em);
+            let core = self.binder_core(&b.name);
+            self.bind_local_as(&b.name, Some(b.span), ty, core.clone());
+            outer.push(Stmt::Let {
+                name: core.clone(),
+                ty: None,
+                ty_span: Span::default(),
+                init,
+                span: b.span,
+            });
+            hoisted.push(core);
+        }
+        // The guard's own views: shared borrows of the parts the arm moves. One of a `&mut`
+        // slice's part the guard does not read is left out: it would borrow the slice while an
+        // element the class holds `&mut` is live (`[Some(x), r @ ..] if *x > 0`).
+        self.push_scope();
+        let mut lazy_views = Vec::new();
+        for (b, occ) in binds {
+            if hoists(self, occ) {
+                continue;
+            }
+            let (init, ty) = self.guard_view(occ, b.span, em);
+            let core = self.binder_core(&b.name);
+            self.bind_local_as(&b.name, Some(b.span), ty, core.clone());
+            let stmt = Stmt::Let {
+                name: core,
+                ty: None,
+                ty_span: Span::default(),
+                init,
+                span: b.span,
+            };
+            match em.under_lazy(occ) {
+                true => lazy_views.push(stmt),
+                false => outer.push(stmt),
+            }
+        }
+        let (errors, env_mark) = (self.errors.len(), self.env.report.mark());
+        // Scoped: a temporary the guard borrows (`iv.iter().any(…)`, a `&mut self` method on a
+        // call's result) is bound in a block of the condition; a guard with none stays bare.
+        let (mut cond, gty) = self.lower_scoped(guard, Some(&ITy::Bool));
+        self.infer.unify(&ITy::Bool, &gty);
+        outer.extend(lazy_views.into_iter().filter(|s| match s {
+            Stmt::Let { name, .. } => reads_var(crate::syntax::Child::Expr(&cond), name),
+            _ => true,
+        }));
+        if !tests.is_empty() {
+            let tested = self.emit_tests(tests, span, em);
+            cond = self.emit_and(tested, cond, span);
+        }
+        if !em.guards_lowered.insert(arm) {
+            self.errors.truncate(errors);
+            self.env.report.drop_errors_since(env_mark);
+        }
+        self.pop_scope();
+        // What the guard moved stays moved on both branches.
+        let saved = std::mem::replace(&mut em.saved_moved, self.caps.moved());
+        em.hoisted.extend(hoisted.iter().cloned());
+        let (then, tty) = self.emit_leaf(arm, binds, em);
+        for core in &hoisted {
+            em.hoisted.remove(core);
+        }
+        self.pop_scope();
+        em.after_guard = true;
+        let (els, ety) = self.emit_tree(rest, em);
+        em.saved_moved = saved;
+        for (occ, local, rebuilt) in restore.into_iter().rev() {
+            let st = em.occs.get_mut(&occ).expect("a bound occurrence");
+            (st.local, st.rebuilt) = (local, rebuilt);
+        }
+        self.pop_scope();
+        let mut joined = None;
+        self.join_arm(&mut joined, tty);
+        self.join_arm(&mut joined, ety);
+        let ty = joined.unwrap_or(ITy::Never);
+        let then_b = self.mk_block(Vec::new(), Some(Box::new(then)), a.span, a.span);
+        let else_b = self.mk_block(Vec::new(), Some(Box::new(els)), span, span);
+        let e = self.mk(
+            ExprKind::If(Box::new(cond), then_b, else_b),
+            span,
+            ty.clone(),
+        );
+        if outer.is_empty() {
+            return (e, ty);
+        }
+        let block = self.mk_block(outer, Some(Box::new(e)), span, span);
+        self.typed(ExprKind::Block(block), span, ty)
+    }
+
+    /// What a guard sees for the binder of `occ`, one that is not a by-value `copy` one (those
+    /// `emit_guard` binds once, before the guard): a shared borrow of its part (of the
+    /// scrutinee's, in a borrowing `match`; of a `&mut` slice's part, its shared reading).
+    fn guard_view(&mut self, occ: &Occ, span: Span, em: &MatchEmit<'_>) -> (Expr, ITy) {
+        if let Some((_, shared)) = em.lazy.get(occ) {
+            return self.lower_expr(&shared.clone(), None);
+        }
+        let st = &em.occs[occ];
+        let ty = st.ty.clone();
+        let shared = |me: &mut Self, place: Expr, ty: ITy| {
+            let t = ITy::Borrow(Mutability::Shared, Box::new(ty), None);
+            me.typed(
+                ExprKind::Borrow(Mutability::Shared, Box::new(place)),
+                span,
+                t,
+            )
+        };
+        match em.lent(occ) {
+            None if st.field.is_some() || st.local.is_some() => {
+                let place = self.occ_value(occ, span, em);
+                shared(self, place, ty)
+            }
+            None => self.materialize(occ, span, em),
+            Some(Mutability::Shared) => self.materialize(occ, span, em),
+            Some(Mutability::Mut) => {
+                // A part reached by a field is `&mut place`: the guard sees `&place`, as
+                // `&*&mut place` borrows no place.
+                let (b, _) = self.materialize(occ, span, em);
+                let place = match b.kind {
+                    ExprKind::Borrow(Mutability::Mut, place) => *place,
+                    _ => {
+                        self.typed(ExprKind::Deref(Box::new(b), Vec::new()), span, ty.clone())
+                            .0
+                    }
+                };
+                shared(self, place, ty)
+            }
+        }
+    }
+}
+
+/// Whether `c` reads local `x` (a Core W `Var` of it), at any depth.
+fn reads_var(c: crate::syntax::Child<'_>, x: &str) -> bool {
+    if let crate::syntax::Child::Expr(e) = c
+        && matches!(&e.kind, ExprKind::Var(v) if v == x)
+    {
+        return true;
+    }
+    c.try_children(&mut |c| match reads_var(c, x) {
+        true => std::ops::ControlFlow::Break(()),
+        false => std::ops::ControlFlow::Continue(()),
+    })
+    .is_break()
+}

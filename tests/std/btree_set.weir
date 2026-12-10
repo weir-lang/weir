@@ -1,0 +1,159 @@
+// `BTreeSet<u64>` against references over operations drawn by a fixed-seed LCG: two sets of
+// keys among 40, each beside a buffer kept sorted, with inserts, removals, `take`, `pop_first`,
+// `pop_last` and lookups compared with the reference's answers and `check` after every
+// operation. Every 25 operations the set operations are compared with ordered merges of the
+// references: `union`, `intersection` and `difference` key by key, `is_subset`, `is_superset`
+// and `is_disjoint`, `==` and `cmp`; a `retain` keeps the even keys now and then. With the
+// argument `full` (tests/native.rs `btree_long_native`): 3000 operations by turns of 100, a
+// `retain` every 300. With none, as the suite runs it: 140 by turns of 35, a `retain` every
+// 70, whose footer is below.
+use std::btree::{BTreeSet};
+use std::buf::{Buf};
+use std::cmp::{Ord};
+use std::env::{arg};
+use std::string::{println};
+use std::test::{assert, assert_eq, assert_ok};
+
+fn draw(s: &mut u64, n: u64) -> u64 with Panic {
+    *s = *s *% 6364136223846793005 +% 1442695040888963407;
+    (*s >> 33) % n
+}
+
+fn same(t: &BTreeSet<u64>, r: &Buf<u64>) with Panic, Free {
+    assert_eq(t.len(), r.len());
+    let i = 0usize;
+    for k in t.iter() {
+        assert(i < r.len() && *k == r[i], "a key differs");
+        i += 1;
+    };
+    assert_eq(i, r.len());
+    assert_eq(t.first().copied(), r.first().copied());
+    assert_eq(t.last().copied(), r.last().copied());
+}
+
+fn step(t: &mut BTreeSet<u64>, r: &mut Buf<u64>, s: &mut u64, grow: Bool) with Alloc, Panic {
+    let k = draw(s, 40);
+    let d = draw(s, 10);
+    let at = r.binary_search(&k);
+    if d < 6 && grow == (d < 4) {
+        if let Err(i) = at { r.insert_checked(i, k) };
+        assert_eq(t.insert(k), at.is_err());
+    } else if d < 6 {
+        if let Ok(i) = at {
+            let _gone = r.remove_checked(i);
+        };
+        if d % 2 == 0 {
+            assert_eq(t.remove(&k), at.is_ok())
+        } else {
+            assert_eq(t.take(&k), if at.is_ok() { Some(k) } else { None })
+        };
+    } else if d < 8 {
+        assert_eq(t.contains(&k), at.is_ok());
+        assert_eq(t.get(&k).copied(), if at.is_ok() { Some(k) } else { None });
+    } else {
+        let n = r.len();
+        let want = if n == 0 {
+            None
+        } else {
+            Some(r.remove_checked(if d == 9 { n - 1 } else { 0 }))
+        };
+        assert_eq(if d == 9 { t.pop_last() } else { t.pop_first() }, want);
+    }
+}
+
+// The keys in `a` and in `b` (`both`), in `a` alone (`only_a`), or in either.
+fn merged(a: &Buf<u64>, b: &Buf<u64>, both: Bool, only_a: Bool) -> Buf<u64> with Alloc, Panic {
+    let out: Buf<u64> = Buf::new();
+    for k in a {
+        let inb = b.binary_search(k).is_ok();
+        if both && inb || only_a && !inb || !both && !only_a { out.push(*k) }
+    };
+    if !both && !only_a {
+        for k in b { if a.binary_search(k).is_err() { out.push(*k) } };
+        out.sort();
+    };
+    out
+}
+
+fn compare(a: &BTreeSet<u64>, ra: &Buf<u64>, b: &BTreeSet<u64>, rb: &Buf<u64>) with Alloc, Panic {
+    let u = merged(ra, rb, false, false);
+    let i = merged(ra, rb, true, false);
+    let d = merged(ra, rb, false, true);
+    let n = 0usize;
+    for k in a.union(b) {
+        assert(n < u.len() && *k == u[n], "union differs");
+        n += 1;
+    };
+    assert_eq(n, u.len());
+    n = 0;
+    for k in a.intersection(b) {
+        assert(n < i.len() && *k == i[n], "intersection differs");
+        n += 1;
+    };
+    assert_eq(n, i.len());
+    n = 0;
+    for k in a.difference(b) {
+        assert(n < d.len() && *k == d[n], "difference differs");
+        n += 1;
+    };
+    assert_eq(n, d.len());
+    assert_eq(a.is_subset(b), d.len() == 0);
+    assert_eq(b.is_superset(a), d.len() == 0);
+    assert_eq(a.is_disjoint(b), i.len() == 0);
+    assert_eq(a == b, ra == rb);
+    assert_eq(a.cmp(b), ra.cmp(rb));
+}
+
+// `ops` operations, growing and shrinking by turns of `turn`, a `retain` every `every`.
+fn run(ops: Int, turn: Int, every: Int) with Alloc, Panic, Stdout {
+    let a: BTreeSet<u64> = BTreeSet::new();
+    let b: BTreeSet<u64> = BTreeSet::new();
+    let ra: Buf<u64> = Buf::new();
+    let rb: Buf<u64> = Buf::new();
+    let s: u64 = 5;
+    let subsets = 0;
+    for n in 0..ops {
+        let grow = n / turn % 2 == 0;
+        if n % 2 == 0 {
+            step(&mut a, &mut ra, &mut s, grow);
+            assert_ok(a.check());
+        } else {
+            step(&mut b, &mut rb, &mut s, grow);
+            assert_ok(b.check());
+        };
+        if n % 25 == 0 {
+            same(&a, &ra);
+            same(&b, &rb);
+            compare(&a, &ra, &b, &rb);
+            compare(&b, &rb, &a, &ra);
+            if a.is_subset(&b) { subsets += 1 };
+        };
+        if n % every == every - 1 {
+            a.retain(|k: &u64| *k % 2 == 0);
+            ra.retain(|k: &u64| *k % 2 == 0);
+            assert_ok(a.check());
+            same(&a, &ra);
+        }
+    };
+    let c = a.clone();
+    assert(c == a, "a clone differs");
+    println(&f"{a.len()} and {b.len()} keys left; a was a subset of b {subsets} times");
+}
+
+// Whether the first argument is `full`: the brief's sizes, which tests/native.rs runs natively
+// (`btree_long_native`) and `weir run <file> -- full` interprets; with none, a size within the
+// suite's million steps.
+fn full() -> Bool with Env, Alloc {
+    match arg(0) {
+        Some(b) => b.as_bytes() == b"full",
+        None => false,
+    }
+}
+
+fn main() with Alloc, Panic, Stdout, Env {
+    if full() { run(3000, 100, 300) } else { run(140, 35, 70) }
+}
+
+//> 4 and 7 keys left; a was a subset of b 1 times
+//> outcome: value ()
+//> trace:

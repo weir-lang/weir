@@ -1,0 +1,103 @@
+// `std::scan`'s adversarial shapes (decisions 7440–7449): a needle at each position around the
+// first block boundary, searched for from just before it, at it and just past it; and backslash
+// runs of every length 1..12 ending on each byte around the boundary, among quotes, through the
+// escape and quote scanners against the byte loop (a byte is escaped when it follows a
+// backslash not itself escaped, an unescaped quote opens or closes a string, and the opening
+// quote is inside). Any difference panics; the value counts the views compared.
+use std::buf::{Buf};
+use std::scan::{Quotes, blocks, count, find, find2, find3, find_lt};
+use std::test::{assert_eq};
+
+// A `1` at each position `p` around the first block boundary of 140 `a`s.
+fn boundaries() -> Int with Alloc, Panic {
+    let views = 0;
+    for p in 54..76 {
+        let b = [b'a'; 140];
+        b[p] = 1;
+        for from in p - 1..p + 2 {
+            let one = if from <= p { p } else { 140 };
+            assert_eq(find(&b, from, 1), one);
+            assert_eq(find2(&b, from, b'"', 1), one);
+            assert_eq(find3(&b, from, 0, b'\\', 1), one);
+            assert_eq(find_lt(&b, from, b'a'), one);
+            assert_eq(count(&b, from, 1), if from <= p { 1 } else { 0 });
+            assert_eq(find(&b, from, b'a'), if from == p { p + 1 } else { from });
+            assert_eq(count(&b, from, b'a'), 140 - from - if from <= p { 1 } else { 0 });
+            views += 1;
+        }
+    }
+    views
+}
+
+// What the scanners answer over the bytes of `b`, block by block: bit `k` of element `j` is
+// byte `64 * j + k`.
+struct Strings {
+    escaped: Buf<u64>,
+    quote: Buf<u64>,
+    inside: Buf<u64>,
+}
+
+fn strings(b: &[u8]) -> Strings with Alloc, Panic {
+    let s = Strings { escaped: Buf::new(), quote: Buf::new(), inside: Buf::new() };
+    let e = false;
+    let ins = false;
+    let one: u64 = 1;
+    let escaped: u64 = 0;
+    let quote: u64 = 0;
+    let inside: u64 = 0;
+    for i in 0..b.len() {
+        let x = b[i];
+        if e {
+            escaped |= one;
+            e = false;
+        } else if x == b'\\' {
+            e = true;
+        } else if x == b'"' {
+            quote |= one;
+            ins = !ins;
+        };
+        if ins { inside = inside | one };
+        one <<= 1;
+        if one == 0 || i + 1 == b.len() {
+            s.escaped.push(escaped);
+            s.quote.push(quote);
+            s.inside.push(inside);
+            one = 1;
+            escaped = 0;
+            quote = 0;
+            inside = 0;
+        };
+    }
+    s
+}
+
+// Backslash runs ending before, at and across the boundary of 80 quotes.
+fn runs() -> Int with Alloc, Panic {
+    let views = 0;
+    for len in 1..12 {
+        for end in 58..70 {
+            let b = [b'"'; 80];
+            for k in 0..len { b[end - k] = b'\\' };
+            let want = strings(&b);
+            let q = Quotes::new();
+            let j: usize = 0;
+            for blk in blocks(&b, 0, b'\\') {
+                let r = q.next(blk.eq(b'\\'), blk.eq(b'"'));
+                let valid = blk.valid;
+                assert_eq(r.escaped & valid, want.escaped.get_checked(j));
+                assert_eq(r.quote, want.quote.get_checked(j));
+                assert_eq(r.inside & valid, want.inside.get_checked(j));
+                j += 1;
+            }
+            views += 1;
+        }
+    }
+    views
+}
+
+fn main() -> Int with Alloc, Panic {
+    boundaries() + runs()
+}
+
+//> outcome: value 198
+//> trace:

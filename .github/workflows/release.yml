@@ -1,0 +1,156 @@
+# On a `v*` tag: `weir` for Linux on x86_64 and aarch64, each built natively on its own runner and
+# smoke-tested there, packed with the README and licences, then one GitHub release with SHA256SUMS
+# and the tag's CHANGELOG.md section as its notes. Run by hand (`workflow_dispatch`, any ref) it
+# rehearses the build and smoke jobs and stops before the release.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch, tag or commit to build and smoke-test; nothing is released.
+        default: master
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # Never an incremental release build (decision 3859).
+  CARGO_INCREMENTAL: "0"
+  # The edit-loop `release` profile has no LTO and rustc's default codegen units
+  # (.cargo/config.toml); a shipped binary gets ThinLTO and one unit, as `--profile measure` does.
+  CARGO_PROFILE_RELEASE_LTO: thin
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
+
+defaults:
+  run:
+    # A container job's default is `sh`; the steps use `pipefail`.
+    shell: bash
+
+jobs:
+  build:
+    name: build ${{ matrix.target }}
+    strategy:
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-24.04
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    # The binary needs no glibc newer than its build host's, so it is built on Debian 12
+    # (glibc 2.36), older than every Linux distribution in support that ships clang 23.
+    container:
+      image: debian:12
+      # Docker's default seccomp profile refuses io_uring, which the native runtime's tests use.
+      options: --security-opt seccomp=unconfined
+    steps:
+      # git before the checkout, which otherwise downloads an archive with no `.git` to name the
+      # commit from; gcc is rustc's linker; sudo and lsb-release are what the clang action calls.
+      - name: Build prerequisites
+        run: |
+          set -euo pipefail
+          apt-get update -q
+          apt-get install -yq --no-install-recommends ca-certificates curl git gcc libc6-dev binutils sudo lsb-release
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+      - name: The tag names Cargo.toml's version
+        if: github.event_name == 'push'
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "tag $GITHUB_REF_NAME, Cargo.toml version $version" >&2
+            exit 1
+          fi
+      # In the environment of every later step: `weir --version` reads WEIR_COMMIT at compile time,
+      # so a step building without it would rebuild the binary without its commit.
+      - name: Commit and package label
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          commit=$(git rev-parse --short=12 HEAD)
+          if [ "$GITHUB_EVENT_NAME" = push ]; then label=$GITHUB_REF_NAME; else label="rehearsal-$commit"; fi
+          echo "WEIR_COMMIT=$commit" >> "$GITHUB_ENV"
+          echo "LABEL=$label" >> "$GITHUB_ENV"
+      # Stable, not the nightly rust-toolchain.toml pins for the repository's test tooling.
+      - name: Toolchain (stable)
+        run: |
+          set -euo pipefail
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          "$HOME/.cargo/bin/rustup" toolchain install stable --profile minimal
+      - name: Build
+        run: cargo +stable build --release --locked
+      - name: glibc floor
+        run: |
+          set -euo pipefail
+          ldd --version | sed -n 1p
+          floor=2.34 # README.md promises glibc 2.34 or newer
+          newest=$(objdump -T target/release/weir | grep -o 'GLIBC_[0-9.]*' | sed 's/^GLIBC_//' | sort -uV | tail -n 1)
+          echo "newest glibc symbol version the binary needs: $newest (floor $floor)"
+          if [ "$(printf '%s\n%s\n' "$floor" "$newest" | sort -V | tail -n 1)" != "$floor" ]; then
+            echo "::error::the binary needs glibc $newest, newer than the promised floor $floor"
+            exit 1
+          fi
+      # clang is for the smoke test alone: `weir build` runs the user's clang, the binary links none.
+      - uses: ./.github/actions/clang
+      - name: Smoke test
+        run: |
+          set -euo pipefail
+          weir=target/release/weir
+          "$weir" --version
+          "$weir" run tests/readme/effects.weir
+          "$weir" build -O tests/readme/realtime.weir -o "$RUNNER_TEMP/realtime"
+          "$RUNNER_TEMP/realtime"
+          cargo +stable test --release --locked --test examples --test cli
+      - name: Package
+        run: |
+          set -euo pipefail
+          name="weir-$LABEL-${{ matrix.target }}"
+          mkdir -p "dist/$name"
+          cp target/release/weir README.md CHANGELOG.md LICENSE-MIT LICENSE-APACHE "dist/$name/"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  release:
+    name: GitHub release
+    if: github.event_name == 'push'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: SHA256SUMS
+        working-directory: dist
+        run: sha256sum -- *.tar.gz > SHA256SUMS
+      # The lines between the tag's `## [x.y.z]` heading and the next `## [` heading.
+      - name: Release notes (CHANGELOG.md)
+        run: |
+          set -euo pipefail
+          awk -v v="${GITHUB_REF_NAME#v}" '
+            /^## \[/ { on = index($0, "## [" v "]") == 1; next }
+            on' CHANGELOG.md > "$RUNNER_TEMP/notes.md"
+          if ! grep -q '[^[:space:]]' "$RUNNER_TEMP/notes.md"; then
+            echo "CHANGELOG.md has no section for ${GITHUB_REF_NAME#v}" >&2
+            exit 1
+          fi
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/*.tar.gz dist/SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --title "Weir $GITHUB_REF_NAME" \
+            --notes-file "$RUNNER_TEMP/notes.md"

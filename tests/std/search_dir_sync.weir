@@ -1,0 +1,81 @@
+// Replacing a file by writing a temporary one and renaming it over the old (systems.md §21.14;
+// `tests/std.rs` `storage_bugs_found_by_search`). The rename is atomic, but on its own it is not
+// durable: a name is a directory entry, which only a sync of the directory brings to the device
+// (POSIX `fsync` of the directory; ALICE found this class in widely used stores, OSDI 2014). A
+// boot checks that `cur` holds at least the last value it acknowledged, then sets it to 1 and to
+// 2, each by writing `cur.tmp`, whose close makes its byte durable, and renaming it over `cur`,
+// acknowledging each once the rename answers. Under `Search(1)` `weir explore` finds the history
+// that breaks it: a crash after an acknowledged rename loses the unsynced names, `cur` among
+// them (value -2). Syncing the directory before the acknowledgement (`tests/std.rs` makes that
+// change) passes every history.
+use std::fs::{Fs, Dir};
+use std::error::{ErrorKind};
+use std::memfs::{MemTree, root};
+use std::sim::{disk_world, Disk, Draws};
+
+// The value `cur` beneath `d` holds, 0 when there is none, -1 on an error.
+fn current(d: &Dir, cur: &[u8]) -> Int with Fs {
+    match d.open(cur) {
+        Ok(f) => {
+            let one = [0u8; 1];
+            match f.read_at(&mut one, 0) {
+                Ok(1) => one[0].wrap::<Int>(),
+                _ => -1,
+            }
+        },
+        Err(NotFound) => 0,
+        Err(_) => -1,
+    }
+}
+
+// `cur` replaced by one holding `v`: `cur.tmp` written whole, then renamed over it.
+fn put(d: &Dir, cur: &[u8], tmp: &[u8], v: Int) -> Result<Unit, ErrorKind> with Fs {
+    let one = [v.wrap::<u8>(); 1];
+    let f = d.create(tmp)?;
+    let w = f.write_at(&one, 0);
+    f.close()?;
+    match w {
+        Ok(1) => d.rename(tmp, cur),
+        _ => Err(InputOutputError),
+    }
+}
+
+// One boot: -2 when `cur` lost a value it acknowledged, else the value it ends with (-1 on an
+// error).
+fn work(d: &Dir, acked: &Atomic<Int>) -> Int with Fs {
+    let cur = b"cur";
+    let tmp = b"cur.tmp";
+    let v = current(d, cur);
+    if v < 0 {
+        -1
+    } else if v < acked.load(SeqCst) {
+        -2
+    } else {
+        let failed = false;
+        while !failed && v < 2 {
+            match put(d, cur, tmp, v + 1) {
+                Ok(_) => {
+                    v += 1;
+                    acked.store(v, SeqCst)
+                },
+                Err(_) => failed = true,
+            }
+        };
+        if failed { -1 } else { v }
+    }
+}
+
+fn boot(acked: &Atomic<Int>) -> Int with MemTree {
+    match root() {
+        Ok(d) => work(&d, acked),
+        Err(_) => -1,
+    }
+}
+
+fn main() -> Int with Alloc, Loopback, Panic {
+    let acked = atomic(0);
+    disk_world(Draws::Search(1), Disk { fail: 0, short: 0, full: 0, crash: 1 }, || boot(&acked))
+}
+
+//> outcome: value 2
+//> trace:

@@ -1,0 +1,52 @@
+// rust: tests/ui/nll/polonius/filtering-lending-iterator-issue-92985.rs @ ec65cd52bba13d491ff65c9d218b39753755c84a
+// rust-verdict: reject E0499
+// adapted: the generic lending-iterator trait with a GAT item is one concrete cursor over a `Buf<Int>` lending `&mut Int`, and the predicate a plain function (no stored closure); `Filter::next`'s body is kept: loop pulling `self.iter.next()` and returning the item when the predicate holds (Rust's NLL revision rejects).
+// A borrow returned conditionally from a loop keeps `self.iter` borrowed for the rest of the function under NLL, so the next iteration's `&mut self.iter` conflicts (NLL problem case 3).
+use std::buf::{Buf};
+
+struct Cursor {
+    v: Buf<Int>,
+    i: usize,
+}
+
+impl Cursor {
+    fn next(&mut self) -> Option<&mut Int> {
+        if self.i < self.v.len() {
+            let k = self.i;
+            self.i = k +% 1;
+            Some(&mut self.v[k])
+        } else {
+            None
+        }
+    }
+}
+
+struct Filter {
+    iter: Cursor,
+}
+
+impl Filter {
+    fn next(&mut self) -> Option<&mut Int> {
+        while let Some(item) = self.iter.next() {
+            if odd(&*item) {
+                return Some(item);
+            }
+        }
+        return None;
+    }
+}
+
+fn odd(x: &Int) -> Bool {
+    *x % 2 == 1
+}
+
+fn main() -> Int with Alloc {
+    let v: Buf<Int> = Buf::new();
+    v.push(2);
+    v.push(3);
+    let f = Filter { iter: Cursor { v: v, i: 0 } };
+    match f.next() {
+        Some(x) => *x,
+        None => 0,
+    }
+}

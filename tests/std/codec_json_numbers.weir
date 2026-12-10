@@ -1,0 +1,219 @@
+// std::codec's JSON reader on numbers, which it reads in one pass, grammar and digits together
+// (decision 7510): each text decoded as an `f64` and as an `f32`, at the end of the input and
+// inside an array, gives the bits std::bytes's `parse_f64` and `parse_f32` give it (themselves
+// held to Rust's by tests/std/float_parse.weir), printed as hex; past 19 significant digits, at
+// the formats' limits and at exact halfway points. Each malformed number fails with its message
+// and position, and integers at their widths' ends.
+use std::buf::{Buf};
+use std::bytes::{parse_f64, parse_f32};
+use std::codec::{DecodeError, from_json};
+use std::string::{String};
+
+fn say(e: &DecodeError) with Alloc, Stdout {
+    let s = String::new();
+    s.push_fmt(e);
+    s.println()
+}
+
+// 0 when `t` reads as std::bytes reads it, alone and as `[t,t]`; its bits printed.
+fn num(t: &[u8]) -> Int with Alloc, Stdout {
+    let (Ok(want64), Ok(want32)) = (parse_f64(t), parse_f32(t)) else { return 1 };
+    let (Ok(a), Ok(b)) = (from_json::<f64>(t), from_json::<f32>(t)) else { return 1 };
+    let arr: Buf<u8> = Buf::new();
+    arr.extend_from_str("[");
+    arr.extend_from_bytes(t);
+    arr.extend_from_str(",");
+    arr.extend_from_bytes(t);
+    arr.extend_from_str("]");
+    let Ok((c, d)) = from_json::<(f64, f32)>(arr.as_bytes()) else { return 1 };
+    let w = want64.to_bits();
+    let v = want32.to_bits();
+    if a.to_bits() != w || c.to_bits() != w || b.to_bits() != v || d.to_bits() != v { return 1 };
+    let s = String::new();
+    s.push_utf8_lossy(t);
+    s.push_fmt(&f" {w:x} {v:x}");
+    s.println();
+    0
+}
+
+// Prints why `t` is not a number, alone and as `[t]`; 1 when either decoded.
+fn bad(t: &[u8]) -> Int with Alloc, Stdout {
+    let arr: Buf<u8> = Buf::new();
+    arr.extend_from_str("[");
+    arr.extend_from_bytes(t);
+    arr.extend_from_str("]");
+    let Err(e) = from_json::<f64>(t) else { return 1 };
+    say(&e);
+    let Err(e) = from_json::<Buf<f32>>(arr.as_bytes()) else { return 1 };
+    say(&e);
+    0
+}
+
+// Prints an integer read as each width, or why not.
+fn ints(t: &[u8]) with Alloc, Stdout {
+    match from_json::<u64>(t) {
+        Ok(v) => {
+            let s = String::new();
+            s.push_fmt(&v);
+            s.println()
+        },
+        Err(e) => say(&e),
+    };
+    match from_json::<i64>(t) {
+        Ok(v) => {
+            let s = String::new();
+            s.push_fmt(&v);
+            s.println()
+        },
+        Err(e) => say(&e),
+    };
+    match from_json::<u8>(t) {
+        Ok(v) => {
+            let s = String::new();
+            s.push_fmt(&v);
+            s.println()
+        },
+        Err(e) => say(&e),
+    }
+}
+
+fn main() -> Int with Alloc, Stdout {
+    let wrong = num(b"0") +% num(b"-0") +% num(b"-0.0") +% num(b"1") +% num(b"-65.613616999999977");
+    // 19, 20 and 40 significant digits; leading zeros after the point.
+    wrong = wrong +% num(b"9999999999999999999") +% num(b"1234567890123456789e-19");
+    wrong = wrong +% num(b"18446744073709551615") +% num(b"18446744073709551616");
+    wrong = wrong +% num(b"99999999999999999999") +% num(b"1.2345678901234567890");
+    wrong +%= num(b"1234567890123456789012345678901234567890");
+    wrong +%= num(b"0.1234567890123456789012345678901234567890e-3");
+    wrong = wrong +% num(b"0.000000000000000000000000001") +% num(b"-0.0000000000000000000012345");
+    wrong +%= num(b"0.00000000000000000000000000000000000001234567890123456789");
+    // The formats' limits: largest, past it, smallest subnormals, halfway below them.
+    wrong = wrong +% num(b"1.7976931348623157e308") +% num(b"1.7976931348623159e308");
+    wrong = wrong +% num(b"1e309") +% num(b"5e-324") +% num(b"2.4703282292062327e-324");
+    wrong = wrong +% num(b"2.4703282292062328e-324") +% num(b"2.2250738585072011e-308");
+    wrong = wrong +% num(b"3.4028235e38") +% num(b"3.4028236e38") +% num(b"1.4e-45");
+    wrong = wrong +% num(b"7.006492321624085e-46") +% num(b"7.006492321624086e-46");
+    wrong = wrong +% num(b"1e-400") +% num(b"0e99999999999999999999") +% num(b"1E+2");
+    wrong = wrong +% num(b"1e-99999999999999999999") +% num(b"123.456e78");
+    // Exact halfway points, ties to even, and a digit past them.
+    wrong = wrong +% num(b"9007199254740993") +% num(b"9007199254740995") +% num(b"16777217");
+    wrong = wrong +% num(b"16777219") +% num(b"1.000000059604644775390625");
+    wrong +%= num(b"1.0000000596046447753906250000000001");
+    wrong +%= num(b"1.00000000000000011102230246251565404236316680908203125");
+    wrong +%= num(b"1.00000000000000011102230246251565404236316680908203126");
+    // RFC 8259's grammar errors, each where it was.
+    wrong = wrong +% bad(b"1.") +% bad(b".5") +% bad(b"1e") +% bad(b"01") +% bad(b"-");
+    wrong = wrong +% bad(b"1e+") +% bad(b"-01") +% bad(b"+1") +% bad(b"1.e5") +% bad(b"-.5");
+    wrong = wrong +% bad(b"1E-") +% bad(b"--1") +% bad(b"0x1") +% bad(b"1.5.") +% bad(b"NaN");
+    ints(b"18446744073709551615");
+    ints(b"18446744073709551616");
+    ints(b"-9223372036854775808");
+    ints(b"-9223372036854775809");
+    ints(b"100000000000000000000");
+    ints(b"-0");
+    ints(b"300.5");
+    ints(b"255");
+    ints(b"12345678");
+    wrong
+}
+
+//> 0 0 0
+//> -0 8000000000000000 80000000
+//> -0.0 8000000000000000 80000000
+//> 1 3ff0000000000000 3f800000
+//> -65.613616999999977 c0506745803cd140 c2833a2c
+//> 9999999999999999999 43e158e460913d00 5f0ac723
+//> 1234567890123456789e-19 3fbf9add3746f65f 3dfcd6ea
+//> 18446744073709551615 43f0000000000000 5f800000
+//> 18446744073709551616 43f0000000000000 5f800000
+//> 99999999999999999999 4415af1d78b58c40 60ad78ec
+//> 1.2345678901234567890 3ff3c0ca428c59fb 3f9e0652
+//> 1234567890123456789012345678901234567890 480d064903ae06e0 7f800000
+//> 0.1234567890123456789012345678901234567890e-3 3f202e85be180b74 3901742e
+//> 0.000000000000000000000000001 3a53ce9a36f23c10 129e74d2
+//> -0.0000000000000000000012345 bb9751acfa7ed4fb 9cba8d68
+//> 0.00000000000000000000000000000000000001234567890123456789 3810cdd75ba076af 866ebb
+//> 1.7976931348623157e308 7fefffffffffffff 7f800000
+//> 1.7976931348623159e308 7ff0000000000000 7f800000
+//> 1e309 7ff0000000000000 7f800000
+//> 5e-324 1 0
+//> 2.4703282292062327e-324 0 0
+//> 2.4703282292062328e-324 1 0
+//> 2.2250738585072011e-308 fffffffffffff 0
+//> 3.4028235e38 47efffffe54daff8 7f7fffff
+//> 3.4028236e38 47effffff514a7bc 7f800000
+//> 1.4e-45 369ff868bf4d956a 1
+//> 7.006492321624085e-46 3690000000000000 0
+//> 7.006492321624086e-46 3690000000000000 1
+//> 1e-400 0 0
+//> 0e99999999999999999999 0 0
+//> 1E+2 4059000000000000 42c80000
+//> 1e-99999999999999999999 0 0
+//> 123.456e78 5090a8bf4f16c2a7 7f800000
+//> 9007199254740993 4340000000000000 5a000000
+//> 9007199254740995 4340000000000002 5a000000
+//> 16777217 4170000010000000 4b800000
+//> 16777219 4170000030000000 4b800002
+//> 1.000000059604644775390625 3ff0000010000000 3f800000
+//> 1.0000000596046447753906250000000001 3ff0000010000000 3f800001
+//> 1.00000000000000011102230246251565404236316680908203125 3ff0000000000000 3f800000
+//> 1.00000000000000011102230246251565404236316680908203126 3ff0000000000001 3f800000
+//> expected a number at line 1 column 1
+//> expected a number at line 1 column 2
+//> expected a number at line 1 column 1
+//> expected a number at line 1 column 2
+//> expected a number at line 1 column 1
+//> expected a number at line 1 column 2
+//> expected the end of input at line 1 column 2
+//> expected `,` or `]` at line 1 column 3
+//> expected a number at line 1 column 1
+//> expected a number at line 1 column 2
+//> expected a number at line 1 column 1
+//> expected a number at line 1 column 2
+//> expected the end of input at line 1 column 3
+//> expected `,` or `]` at line 1 column 4
+//> expected a number at line 1 column 1
+//> expected a number at line 1 column 2
+//> expected a number at line 1 column 1
+//> expected a number at line 1 column 2
+//> expected a number at line 1 column 1
+//> expected a number at line 1 column 2
+//> expected a number at line 1 column 1
+//> expected a number at line 1 column 2
+//> expected a number at line 1 column 1
+//> expected a number at line 1 column 2
+//> expected the end of input at line 1 column 2
+//> expected `,` or `]` at line 1 column 3
+//> expected the end of input at line 1 column 4
+//> expected `,` or `]` at line 1 column 5
+//> expected a number at line 1 column 1
+//> expected a number at line 1 column 2
+//> 18446744073709551615
+//> expected an integer in range at line 1 column 1
+//> expected an integer in range at line 1 column 1
+//> expected an integer in range at line 1 column 1
+//> expected an integer in range at line 1 column 1
+//> expected an integer in range at line 1 column 1
+//> expected an integer in range at line 1 column 1
+//> -9223372036854775808
+//> expected an integer in range at line 1 column 1
+//> expected an integer in range at line 1 column 1
+//> expected an integer in range at line 1 column 1
+//> expected an integer in range at line 1 column 1
+//> expected an integer in range at line 1 column 1
+//> expected an integer in range at line 1 column 1
+//> expected an integer in range at line 1 column 1
+//> 0
+//> 0
+//> 0
+//> expected an integer at line 1 column 1
+//> expected an integer at line 1 column 1
+//> expected an integer in range at line 1 column 1
+//> 255
+//> 255
+//> 255
+//> 12345678
+//> 12345678
+//> expected an integer in range at line 1 column 1
+//> outcome: value 0
+//> trace:

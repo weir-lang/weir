@@ -1,0 +1,50 @@
+// surface-only A-unsafe-surface-slab ✅ a raw-holding struct written in surface: built and its fields written only inside `unsafe` (R-UnsafeScope clause 6), asserted portable (`unsafe portable`, U3), its glue destroying the initialised slots with `destroy_raw` and freeing the storage through its `drop with Free in home` row; the third `put` finds it full and destroys its item (decision 2300)
+//~ OUTCOME value 7
+//~ TRACE item, item, item
+
+struct Item: destruct { v: Int } drop { event("item") }
+
+// Invariant: `len <= cap`, and the slots below `len` hold items.
+struct Slab: destruct unsafe portable { data: Ptr<Item>, len: usize, cap: usize } drop with Free in home {
+    unsafe {
+        for i in 0usize..self.len { destroy_raw(ptr_offset(self.data, i)) };
+        free_raw(self.data, self.cap);
+    }
+}
+
+fn slab(cap: usize) -> Slab with Alloc {
+    let data = alloc_raw::<Item>(cap);
+    unsafe { Slab { data: data, len: 0usize, cap: cap } }
+}
+
+fn put(s: &mut Slab, x: Item) -> Bool {
+    if s.len < s.cap {
+        unsafe {
+            ptr_write(ptr_offset(s.data, s.len), x);
+            s.len +%= 1usize;
+        }
+        true
+    } else {
+        destroy x;
+        false
+    }
+}
+
+fn get(s: &Slab, i: usize) -> Int with Panic {
+    if i < s.len {
+        unsafe {
+            let r = ptr_ref(ptr_offset(s.data, i));
+            r.v
+        }
+    } else {
+        panic("index")
+    }
+}
+
+fn main() -> Int with Alloc, Panic {
+    let s = slab(2usize);
+    put(&mut s, Item { v: 3 });
+    put(&mut s, Item { v: 4 });
+    put(&mut s, Item { v: 5 });
+    get(&s, 0usize) +% get(&s, 1usize)
+}

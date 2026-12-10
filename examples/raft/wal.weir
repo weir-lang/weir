@@ -1,0 +1,724 @@
+// A node's durable state over `std::fs`: a segmented write-ahead log of vote states and entries,
+// each record framed by its length and a CRC-32C, and a snapshot file replaced atomically.
+// Recovery reads the records back to the first torn or corrupt one and writes after it.
+//
+// The directory holds segments `wal-<n>` (`n` zero-padded to 20 digits, so names sort as numbers)
+// and the snapshot `snap`. A record is `[len u32][crc u32][kind u8][payload]`, integers
+// little-endian, `len` counting kind and payload and `crc` the CRC-32C of them: kind 1 a hard
+// state (term u64, vote u8, 0xFF for none), 2 an entry (index u64, then `entry::put_entry`), 3 a
+// truncation (from u64). Replay applies the records in order: the last hard state wins, and an
+// entry at `i` or a truncation from `i` voids every entry at or past `i`. A segment is synced
+// before the next is created, so only the last can end torn; recovery stops at the first short,
+// oversized or bad record, removes every later segment, rewrites the torn one to its valid
+// prefix, and appends there. Each new segment starts with the current hard state, so removing
+// the segments a snapshot covers never loses it. `snap` is `[len u32][crc u32][last_index u64]
+// [last_term u64][data]`, written to `snap.tmp`, synced, renamed over `snap` with the directory
+// synced: a bad `snap` is corruption, not a torn write.
+use std::buf::{Buf};
+use std::fs::{Fs, Dir, Writer};
+use std::hash::{crc32c};
+use std::error::{ErrorKind};
+use std::memfs::{MemTree, MemFs, root};
+use std::test::{assert, assert_eq};
+use types::{HardState, Index, Term, NodeId, Entry, Snapshot, Boot, Session, Set, copy_bytes};
+use std::wire::{Cursor, put_u8, put_u32_le, put_u64_le};
+use entry::{put_entry, get_entry};
+
+/// What `open` answers when the disk holds what no crash leaves: a bad `snap`, or entries that do
+/// not follow on from each other or the snapshot. `EUCLEAN`, as `examples/kvstore` answers.
+pub const CORRUPT: Int = 117;
+
+// A record's kind byte.
+const HARD: u8 = 1;
+const ENTRY: u8 = 2;
+const TRUNCATE: u8 = 3;
+
+// A record longer than this is garbage: a torn length, not a record the log wrote.
+const MAX_RECORD: usize = 67108864;
+
+// The digits of a segment's number in its name, enough for any u64.
+const DIGITS: usize = 20;
+
+pub struct WalConfig: copy {
+    /// A segment is closed and a new one started once it holds this many bytes.
+    pub segment_bytes: usize,
+}
+
+// A segment and the highest entry index any of its records holds (0 for none): a snapshot at or
+// past it covers the whole segment.
+struct Seg: copy {
+    n: u64,
+    last: u64,
+}
+
+/// An open log in its directory, which it owns.
+pub struct Wal {
+    dir: Dir,
+    // The open segment, appended to at `len`.
+    seg: Writer,
+    cfg: WalConfig,
+    cur: Seg,
+    len: usize,
+    // The segments before `cur`, oldest first.
+    closed: Buf<Seg>,
+    // The hard state last recorded, written again at the start of each new segment.
+    hard: HardState,
+    snap: u64,
+    // The index the next entry in order takes: an append past it would leave a gap.
+    next: u64,
+    // A record being framed, reused.
+    rec: Buf<u8>,
+} drop with Fs portable {
+    // What `sync` made durable is all the log promises: the close's answer adds nothing.
+    let _ = self.seg.close();
+}
+
+/// What `open` recovered, and the log to go on writing.
+pub struct Opened {
+    pub wal: Wal,
+    pub boot: Boot,
+}
+
+// Segment `n`'s file name.
+fn seg_name(n: u64) -> [u8; 24] {
+    let b = [0u8; 24];
+    let _w = b.set(0, b'w') && b.set(1, b'a') && b.set(2, b'l') && b.set(3, b'-');
+    let v = n;
+    for i in 0..DIGITS {
+        let d = v % 10;
+        b.set(23 -% i, b'0' +% d.wrap::<u8>());
+        v /= 10;
+    }
+    b
+}
+
+// The name segment `n` is rewritten under before it is renamed over `seg_name(n)`.
+fn seg_tmp(n: u64) -> [u8; 28] {
+    let b = [0u8; 28];
+    let s = seg_name(n);
+    for i in 0usize..24usize {
+        b.set(i, s[i]);
+    }
+    let _t = b.set(24, b'.') && b.set(25, b't') && b.set(26, b'm') && b.set(27, b'p');
+    b
+}
+
+// The number of the segment named `nm`, `None` for any other name.
+fn seg_number(nm: &[u8]) -> Option<u64> {
+    if nm.len() != 24 { return None };
+    if nm[0] != b'w' || nm[1] != b'a' || nm[2] != b'l' || nm[3] != b'-' { return None };
+    let v = 0u64;
+    for i in 4..nm.len() {
+        let c = nm[i];
+        if c < b'0' || c > b'9' { return None };
+        v = v *% 10 +% u64::from(c -% b'0');
+    }
+    Some(v)
+}
+
+// The segments in `dir`, in order.
+fn segments(dir: &Dir) -> Result<Buf<u64>, ErrorKind> with Fs, Alloc portable {
+    let all = dir.names()?;
+    let ns: Buf<u64> = Buf::new();
+    for nm in &all { if let Some(n) = seg_number(nm.as_bytes()) { ns.push(n) } }
+    Ok(ns)
+}
+
+// Makes `path` in `dir` hold exactly `data`, durably (the name itself once `dir` is synced).
+fn put_file(dir: &Dir, path: &[u8], data: &[u8]) -> Result<Unit, ErrorKind> with Fs {
+    let f = dir.create(path)?;
+    f.write_all(data)?;
+    f.sync()?;
+    f.close()
+}
+
+// Starts a frame in `out`: room for the length and checksum, then the kind.
+fn begin(out: &mut Buf<u8>, kind: u8) with Alloc {
+    out.clear();
+    put_u32_le(out, 0);
+    put_u32_le(out, 0);
+    put_u8(out, kind);
+}
+
+// Fills in the length and checksum of the frame `begin` started.
+fn finish(out: &mut Buf<u8>) {
+    let b = out.as_bytes_mut();
+    if b.len() >= 8 {
+        let crc = crc32c(0, &b[8..]);
+        let len = (b.len() - 8).wrap::<u32>();
+        store_le(b, 0usize, len);
+        store_le(b, 4usize, crc);
+    }
+}
+
+// A hard state's record payload.
+fn put_hard(out: &mut Buf<u8>, h: HardState) with Alloc {
+    put_u64_le(out, h.term.v);
+    match h.vote {
+        Some(id) => put_u8(out, id.v),
+        None => put_u8(out, 0xFF),
+    }
+}
+
+// One record as replay reads it.
+enum Rec {
+    Hard(HardState),
+    Ent(u64, Entry),
+    Trunc(u64),
+}
+
+// The record whose frame starts at `at` in `b` and where it ends; `None` when it is short,
+// oversized, fails its checksum or does not parse: the torn tail.
+fn record(b: &[u8], at: usize) -> Option<(Rec, usize)> with Alloc {
+    if at > b.len() { return None };
+    let c = Cursor::new(&b[at..]);
+    let len = usize::from(c.get_u32_le()?);
+    let crc = c.get_u32_le()?;
+    if len > MAX_RECORD { return None };
+    let rec = c.take(len)?;
+    if crc32c(0, rec) != crc { return None };
+    let p = Cursor::new(rec);
+    let kind = p.get_u8()?;
+    let r = if kind == HARD {
+        let term = p.get_u64_le()?;
+        let vote = match p.get_u8()? {
+            0xFF => None,
+            v => Some(NodeId { v: v }),
+        };
+        Hard(HardState { term: Term { v: term }, vote: vote })
+    } else if kind == ENTRY {
+        let i = p.get_u64_le()?;
+        Ent(i, get_entry(&mut p)?)
+    } else if kind == TRUNCATE {
+        Trunc(p.get_u64_le()?)
+    } else {
+        return None
+    };
+    // Bytes the payload does not use: not a record this log wrote.
+    if !p.is_empty() { return None };
+    Some((r, at +% 8 +% len))
+}
+
+// The log as replaying records rebuilds it: `entries` hold indexes `snap + 1` on.
+struct Replay {
+    hard: HardState,
+    snap: u64,
+    entries: Buf<Entry>,
+}
+
+// Voids every entry at or past `i`.
+fn void(r: &mut Replay, i: u64) with Alloc {
+    if i <= r.snap {
+        r.entries.clear()
+    } else {
+        let k = i -% r.snap -% 1;
+        if k < r.entries.len.wrap::<u64>() { r.entries.truncate(k.wrap::<usize>()) }
+    }
+}
+
+// Applies one record; a gap in the entries is corruption.
+fn apply(r: &mut Replay, rec: Rec) -> Result<Unit, ErrorKind> with Alloc {
+    match rec {
+        Hard(h) => r.hard = h,
+        Ent(i, e) => {
+            void(r, i);
+            if i > r.snap {
+                if i -% r.snap -% 1 != r.entries.len.wrap::<u64>() {
+                    return Err(ErrorKind::Uncategorized(CORRUPT))
+                };
+                r.entries.push(e)
+            }
+        },
+        Trunc(i) => void(r, i),
+    };
+    Ok(())
+}
+
+// The snapshot in `dir`, if one was ever saved.
+fn read_snap(dir: &Dir) -> Result<Option<Snapshot>, ErrorKind> with Fs, Alloc portable {
+    let b = match dir.read_all(b"snap") {
+        Ok(b) => b,
+        Err(NotFound) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let s = b.as_bytes();
+    if s.len() < 24 { return Err(ErrorKind::Uncategorized(CORRUPT)) };
+    let len = usize::from(load_le::<u32>(s, 0usize));
+    let crc = load_le::<u32>(s, 4usize);
+    let body = &s[8..];
+    if len != body.len() || crc32c(0, body) != crc || body.len() < 16 {
+        return Err(ErrorKind::Uncategorized(CORRUPT))
+    };
+    Ok(
+        Some(Snapshot {
+            last_index: Index { v: load_le::<u64>(body, 0usize) },
+            last_term: Term { v: load_le::<u64>(body, 8usize) },
+            data: copy_bytes(&body[16..]),
+        }),
+    )
+}
+
+// What recovery leaves for `open`.
+struct Recovered {
+    boot: Boot,
+    closed: Buf<Seg>,
+    cur: Seg,
+    len: usize,
+    snap: u64,
+    next: u64,
+    // The WAL's scratch frame, allocated here: once its segment is open, nothing may allocate.
+    rec: Buf<u8>,
+}
+
+// Removes the segments of `ns` from position `from` on, and syncs `dir` if there were any.
+fn remove_from(dir: &Dir, ns: &Buf<u64>, from: usize) -> Result<Unit, ErrorKind> with Fs {
+    if from < ns.len {
+        for j in from..ns.len {
+            dir.remove(&seg_name(ns.get(j)))?;
+        }
+        dir.sync()?;
+    };
+    Ok(())
+}
+
+// Reads the snapshot and replays the segments; leaves the directory as appends continue it.
+fn recover(dir: &Dir) -> Result<Recovered, ErrorKind> with Fs, Alloc portable {
+    let snapshot = read_snap(dir)?;
+    let snap = match &snapshot {
+        Some(s) => s.last_index.v,
+        None => 0,
+    };
+    let r = Replay {
+        hard: HardState { term: Term::zero(), vote: None },
+        snap: snap,
+        entries: Buf::new(),
+    };
+    let ns = segments(dir)?;
+    if ns.len == 0 {
+        dir.open_or_create(&seg_name(1))?.close()?;
+        dir.sync()?;
+        ns.push(1);
+    };
+    let segs: Buf<Seg> = Buf::new();
+    let len = 0usize;
+    let torn = false;
+    let k = 0usize;
+    while !torn && k < ns.len {
+        let n = ns.get(k);
+        let b = dir.read_all(&seg_name(n))?;
+        let bytes = b.as_bytes();
+        let at = 0usize;
+        let last = 0u64;
+        while !torn && at < bytes.len() {
+            match record(bytes, at) {
+                Some((rec, end)) => {
+                    if let Ent(i, _) = &rec { if *i > last { last = *i } };
+                    apply(&mut r, rec)?;
+                    at = end
+                },
+                None => torn = true,
+            }
+        };
+        segs.push(Seg { n: n, last: last });
+        len = at;
+        k +%= 1;
+        if torn && at <= bytes.len() {
+            // Later segments were written after a record that never became durable.
+            remove_from(dir, &ns, k)?;
+            put_file(dir, &seg_tmp(n), &bytes[..at])?;
+            dir.rename(&seg_tmp(n), &seg_name(n))?;
+            dir.sync()?;
+        }
+    };
+    let Some(cur) = segs.pop() else { return Err(ErrorKind::Uncategorized(CORRUPT)) };
+    let Replay { hard, snap: _, entries } = r;
+    let next = snap +% entries.len.wrap::<u64>() +% 1;
+    Ok(Recovered {
+        boot: Boot { hard: hard, snapshot: snapshot, entries: entries },
+        closed: segs,
+        cur: cur,
+        len: len,
+        snap: snap,
+        next: next,
+        rec: Buf::new(),
+    })
+}
+
+/// Opens the log in `dir`, creating it the first time, and recovers what it holds.
+pub fn open(dir: Dir, cfg: WalConfig) -> Result<Opened, ErrorKind> with Fs, Alloc portable {
+    let Recovered { boot, closed, cur, len, snap, next, rec } = recover(&dir)?;
+    let seg = dir.open_rw(&seg_name(cur.n))?;
+    Ok(Opened {
+        wal: Wal {
+            dir: dir,
+            seg: seg,
+            cfg: cfg,
+            cur: cur,
+            len: len,
+            closed: closed,
+            hard: boot.hard,
+            snap: snap,
+            next: next,
+            rec: rec,
+        },
+        boot: boot,
+    })
+}
+
+impl Wal {
+    // Writes the frame in `rec` at the end of the open segment.
+    fn write_rec(&mut self) -> Result<Unit, ErrorKind> with Fs {
+        self.seg.write_all_at(self.rec.as_bytes(), self.len)?;
+        self.len +%= self.rec.len;
+        Ok(())
+    }
+
+    // Frames and writes the hard state `h`.
+    fn write_hard(&mut self, h: HardState) -> Result<Unit, ErrorKind> with Fs, Alloc portable {
+        begin(&mut self.rec, HARD);
+        put_hard(&mut self.rec, h);
+        finish(&mut self.rec);
+        self.write_rec()
+    }
+
+    // Closes the open segment once it is full and starts the next, which opens with the hard
+    // state.
+    fn rotate_if_full(&mut self) -> Result<Unit, ErrorKind> with Fs, Alloc portable {
+        if self.len >= self.cfg.segment_bytes && self.len > 0 {
+            // Its records are durable before any later segment exists: only the last can be torn.
+            self.seg.sync()?;
+            let n = self.cur.n +% 1;
+            let f = self.dir.create(&seg_name(n))?;
+            self.dir.sync()?;
+            self.closed.push(self.cur);
+            let old = replace(&mut self.seg, f);
+            self.cur = Seg { n: n, last: 0 };
+            self.len = 0;
+            old.close()?;
+            self.write_hard(self.hard)?;
+        };
+        Ok(())
+    }
+
+    /// Records `h`: durable once `sync` returns.
+    pub fn save_hard(&mut self, h: HardState) -> Result<Unit, ErrorKind> with Fs, Alloc portable {
+        self.rotate_if_full()?;
+        self.write_hard(h)?;
+        self.hard = h;
+        Ok(())
+    }
+
+    /// Records that every entry at or past `from` is void: durable once `sync` returns.
+    pub fn truncate(&mut self, from: Index) -> Result<Unit, ErrorKind> with Fs, Alloc portable {
+        self.rotate_if_full()?;
+        begin(&mut self.rec, TRUNCATE);
+        put_u64_le(&mut self.rec, from.v);
+        finish(&mut self.rec);
+        self.write_rec()?;
+        if from.v <= self.snap {
+            self.next = self.snap +% 1
+        } else if from.v < self.next {
+            self.next = from.v
+        };
+        Ok(())
+    }
+
+    /// Records entry `e` at index `at`, voiding any at or past it: durable once `sync` returns.
+    /// `at` is at most one past the last entry (or the snapshot's index): `InvalidInput` else.
+    pub fn append(&mut self, at: Index, e: &Entry) -> Result<Unit, ErrorKind> with
+        Fs,
+        Alloc portable,
+    {
+        if at.v > self.next && at.v > self.snap +% 1 { return Err(ErrorKind::InvalidInput) };
+        self.rotate_if_full()?;
+        begin(&mut self.rec, ENTRY);
+        put_u64_le(&mut self.rec, at.v);
+        put_entry(e, &mut self.rec);
+        finish(&mut self.rec);
+        self.write_rec()?;
+        if at.v > self.cur.last { self.cur.last = at.v };
+        self.next = if at.v <= self.snap { self.snap +% 1 } else { at.v +% 1 };
+        Ok(())
+    }
+
+    /// Makes every record so far durable.
+    pub fn sync(&mut self) -> Result<Unit, ErrorKind> with Fs {
+        self.seg.sync()
+    }
+
+    /// Replaces the snapshot with `s`, durably, then drops the segments it covers. Call it before
+    /// appending the entries that follow it when they would leave a gap after the last one.
+    pub fn save_snapshot(&mut self, s: &Snapshot) -> Result<Unit, ErrorKind> with
+        Fs,
+        Alloc portable,
+    {
+        self.rec.clear();
+        put_u32_le(&mut self.rec, 0);
+        put_u32_le(&mut self.rec, 0);
+        put_u64_le(&mut self.rec, s.last_index.v);
+        put_u64_le(&mut self.rec, s.last_term.v);
+        self.rec.extend_from_bytes(s.data.as_bytes());
+        finish(&mut self.rec);
+        let last = s.last_index.v;
+        put_file(&self.dir, b"snap.tmp", self.rec.as_bytes())?;
+        self.dir.rename(b"snap.tmp", b"snap")?;
+        self.dir.sync()?;
+        self.snap = last;
+        if self.next <= last { self.next = last +% 1 };
+        // The open segment's hard state must be durable before the segments behind it go.
+        self.seg.sync()?;
+        let removed = false;
+        while self.closed.len > 0 && self.closed.get(0).last <= last {
+            self.dir.remove(&seg_name(self.closed.get(0).n))?;
+            let _gone = self.closed.remove(0);
+            removed = true;
+        };
+        if removed {
+            self.dir.sync()?;
+        };
+        Ok(())
+    }
+}
+
+// Tests, over `std::memfs`: each runs in a fresh tree, the log in its root.
+
+fn cfg(segment_bytes: usize) -> WalConfig {
+    WalConfig { segment_bytes: segment_bytes }
+}
+
+// A `Set` whose session's seq is `seq`, at term `term`.
+fn ent(term: u64, seq: u64) -> Entry with Alloc {
+    let k: Buf<u8> = Buf::new();
+    k.extend_from_bytes("key".as_bytes());
+    let v: Buf<u8> = Buf::new();
+    put_u64_le(&mut v, seq);
+    Entry { term: Term { v: term }, session: Session { client: 1, seq: seq }, cmd: Set(k, v) }
+}
+
+fn ok(r: Result<Unit, ErrorKind>) with Panic {
+    r.expect("a WAL operation failed")
+}
+
+// Opens the log in the tree's root.
+fn boot(c: WalConfig) -> Result<Opened, ErrorKind> with MemTree, Alloc portable {
+    open(root()?, c)
+}
+
+fn boot_ok(c: WalConfig) -> Opened with MemTree, Alloc portable, Panic {
+    boot(c).expect("open failed")
+}
+
+// Whether `es` are the entries `first..first + n` at `term` as `ent` makes them.
+fn holds(es: &Buf<Entry>, first: u64, n: usize, term: u64) -> Bool {
+    if es.len != n { return false };
+    let i = first;
+    for e in es {
+        if e.session.seq != i || e.term.v != term { return false };
+        i +%= 1;
+    }
+    true
+}
+
+// How many segments the root holds.
+fn seg_count() -> usize with MemTree, Alloc portable, Panic {
+    let d = root().expect("no root");
+    let all = d.names().expect("cannot list the root");
+    let n = 0usize;
+    for nm in &all { if seg_number(nm.as_bytes()).is_some() { n = n +% 1 } };
+    n
+}
+
+// Writes `b` at the end of the file `path` in the root: what a crash mid-write leaves.
+fn scribble(path: &[u8], b: &[u8]) with MemTree, Panic {
+    ok(append_to(path, b))
+}
+
+fn append_to(path: &[u8], b: &[u8]) -> Result<Unit, ErrorKind> with MemTree {
+    let d = root()?;
+    let f = d.open_or_create(path)?;
+    let end = f.size()?;
+    f.write_all_at(b, end)?;
+    f.close()
+}
+
+#[test]
+fn round_trip() with Alloc, Loopback, Panic {
+    with MemFs(slots()) {
+        {
+            let Opened { wal, boot } = boot_ok(cfg(65536));
+            assert(boot.entries.len == 0 && boot.snapshot.is_none(), "a new log is empty");
+            assert_eq(boot.hard.term.v, 0);
+            ok(wal.save_hard(HardState { term: Term { v: 3 }, vote: Some(NodeId { v: 1 }) }));
+            for i in 1u64..6u64 {
+                ok(wal.append(Index { v: i }, &ent(3, i)));
+            }
+            ok(wal.save_hard(HardState { term: Term { v: 4 }, vote: None }));
+            ok(wal.sync());
+        };
+        let Opened { wal, boot } = boot_ok(cfg(65536));
+        assert(holds(&boot.entries, 1, 5, 3), "entries 1..5 come back");
+        assert_eq(boot.hard.term.v, 4);
+        assert(boot.hard.vote.is_none(), "the last hard state wins");
+        // An append past the end would leave a gap.
+        let Err(InvalidInput) = wal.append(Index { v: 7 }, &ent(3, 7)) else {
+            Panic.panic("an append past the end is accepted")
+        };
+    }
+}
+
+#[test]
+fn torn_tail_is_ignored_and_overwritten() with Alloc, Loopback, Panic {
+    with MemFs(slots()) {
+        {
+            let Opened { wal, boot: _boot } = boot_ok(cfg(65536));
+            for i in 1u64..4u64 {
+                ok(wal.append(Index { v: i }, &ent(2, i)));
+            }
+            ok(wal.sync());
+        };
+        // Half a record: a length promising more bytes than follow.
+        let half = [0u8; 12];
+        store_le(&mut half, 0usize, 40u32);
+        scribble(&seg_name(1), &half);
+        {
+            let Opened { wal, boot } = boot_ok(cfg(65536));
+            assert(holds(&boot.entries, 1, 3, 2), "the torn record is ignored");
+            ok(wal.append(Index { v: 4 }, &ent(2, 4)));
+            ok(wal.sync());
+        };
+        // A whole frame with a bad checksum.
+        let bad = [7u8; 20];
+        store_le(&mut bad, 0usize, 12u32);
+        scribble(&seg_name(1), &bad);
+        {
+            let Opened { wal, boot } = boot_ok(cfg(65536));
+            assert(holds(&boot.entries, 1, 4, 2), "the append overwrote the torn tail");
+            ok(wal.append(Index { v: 5 }, &ent(2, 5)));
+            ok(wal.sync());
+        };
+        let Opened { wal: _wal, boot } = boot_ok(cfg(65536));
+        assert(holds(&boot.entries, 1, 5, 2), "a corrupt record is ignored too");
+    }
+}
+
+// A torn tail longer than what is appended over it, then a rotation: the old segment must end
+// at its last record, or the next boot would stop there and lose the segments after it.
+#[test]
+fn torn_tail_then_rotation() with Alloc, Loopback, Panic {
+    with MemFs(slots()) {
+        {
+            let Opened { wal, boot: _boot } = boot_ok(cfg(256));
+            ok(wal.append(Index { v: 1 }, &ent(1, 1)));
+            ok(wal.sync());
+        };
+        let junk = [0xA5u8; 300];
+        store_le(&mut junk, 0usize, 1000u32);
+        scribble(&seg_name(1), &junk);
+        {
+            let Opened { wal, boot } = boot_ok(cfg(256));
+            assert(holds(&boot.entries, 1, 1, 1), "the junk is ignored");
+            for i in 2u64..12u64 {
+                ok(wal.append(Index { v: i }, &ent(1, i)));
+            }
+            ok(wal.sync());
+        };
+        assert(seg_count() > 1, "the log rotated");
+        let Opened { wal: _wal, boot } = boot_ok(cfg(256));
+        assert(holds(&boot.entries, 1, 11, 1), "every entry after the junk survives");
+    }
+}
+
+#[test]
+fn truncation() with Alloc, Loopback, Panic {
+    with MemFs(slots()) {
+        {
+            let Opened { wal, boot: _boot } = boot_ok(cfg(65536));
+            for i in 1u64..6u64 {
+                ok(wal.append(Index { v: i }, &ent(1, i)));
+            }
+            ok(wal.truncate(Index { v: 4 }));
+            ok(wal.sync());
+        };
+        {
+            let Opened { wal, boot } = boot_ok(cfg(65536));
+            assert(holds(&boot.entries, 1, 3, 1), "a truncation voids 4 and 5");
+            // A conflicting entry at 2 voids 3 as well.
+            ok(wal.append(Index { v: 2 }, &ent(5, 2)));
+            ok(wal.sync());
+        };
+        let Opened { wal: _wal, boot } = boot_ok(cfg(65536));
+        assert_eq(boot.entries.len, 2);
+        assert_eq(boot.entries.get_ref_checked(1).term.v, 5);
+    }
+}
+
+#[test]
+fn rotation_and_compaction() with Alloc, Loopback, Panic {
+    with MemFs(slots()) {
+        {
+            let Opened { wal, boot: _boot } = boot_ok(cfg(128));
+            ok(wal.save_hard(HardState { term: Term { v: 9 }, vote: Some(NodeId { v: 2 }) }));
+            for i in 1u64..21u64 {
+                ok(wal.append(Index { v: i }, &ent(9, i)));
+            }
+            ok(wal.sync());
+        };
+        let segs = seg_count();
+        assert(segs > 3, "a small segment size rotates");
+        {
+            let Opened { wal, boot } = boot_ok(cfg(128));
+            assert(holds(&boot.entries, 1, 20, 9), "every segment is read in order");
+            let data: Buf<u8> = Buf::new();
+            data.extend_from_bytes("state".as_bytes());
+            let s = Snapshot { last_index: Index { v: 12 }, last_term: Term { v: 9 }, data: data };
+            ok(wal.save_snapshot(&s));
+        };
+        assert(seg_count() < segs, "a snapshot removes the segments it covers");
+        {
+            let Opened { wal, boot } = boot_ok(cfg(128));
+            let s = boot.snapshot.as_ref().expect("the snapshot is lost");
+            assert_eq(s.last_index.v, 12);
+            assert_eq(s.data.len, 5);
+            assert(holds(&boot.entries, 13, 8, 9), "the entries after the snapshot");
+            assert_eq(boot.hard.term.v, 9);
+            assert(boot.hard.vote.is_some(), "the hard state outlives its segment");
+            let s = Snapshot {
+                last_index: Index { v: 20 },
+                last_term: Term { v: 9 },
+                data: Buf::new(),
+            };
+            ok(wal.save_snapshot(&s));
+            assert_eq(seg_count(), 1);
+            ok(wal.append(Index { v: 21 }, &ent(9, 21)));
+            ok(wal.sync());
+        };
+        let Opened { wal: _wal, boot } = boot_ok(cfg(128));
+        assert(holds(&boot.entries, 21, 1, 9), "an append after the snapshot");
+        assert_eq(boot.hard.term.v, 9);
+    }
+}
+
+#[test]
+fn corruption_is_an_error() with Alloc, Loopback, Panic {
+    with MemFs(slots()) {
+        {
+            let Opened { wal, boot: _boot } = boot_ok(cfg(65536));
+            ok(wal.append(Index { v: 1 }, &ent(1, 1)));
+            ok(wal.sync());
+        };
+        // An entry at 3 after 1: a gap no crash leaves.
+        let rec: Buf<u8> = Buf::new();
+        begin(&mut rec, ENTRY);
+        put_u64_le(&mut rec, 3);
+        put_entry(&ent(1, 3), &mut rec);
+        finish(&mut rec);
+        scribble(&seg_name(1), rec.as_bytes());
+        let Err(Uncategorized(117)) = boot(cfg(65536)) else {
+            Panic.panic("a gap is not corruption")
+        };
+        scribble(b"snap", b"not a snapshot, long enough");
+        let Err(Uncategorized(117)) = boot(cfg(65536)) else {
+            Panic.panic("a bad snapshot is not corruption")
+        };
+    }
+}

@@ -1,0 +1,49 @@
+// surface-only A-surface-iter-mut-cursors ✅ `d.iter_mut()` on a `Deque` and `m.iter_mut()` on a `HashMap` are lending cursors (`DequeIterMut`, `MapIterMut`) whose inherent `next(&mut self)` hands out the payload of an `Option<T>` ring slot or an `E(k, v)` entry two borrows down, which R-ShapeStable clauses 6-7 admit (decision 5340); `for (k, v) in &mut m` over a type with an inherent `iter_mut(&mut self)` and no indexed `get_mut` pulls `m.iter_mut()`, each `k` a `&K` and `v` a `&mut V` good until the next pull, and `break` and `continue` reach the pull loop
+//~ OUTCOME value 1684
+// d wraps (0 1 2 3, two pushed at the front): *10 -> 0 10 20 30, then +1 until the first > 25 -> 1 11 21 30,
+// which sum to 63. m: 1 -> 100, 2 -> 200, 3 -> 300; `bump` adds k (101 202 303), `for (k, v) in &mut m`
+// counts 3 and doubles all but key 2 (202 202 606), `m.iter_mut()` adds 1 to the others and counts the
+// 606 it skips by `continue` (203 203 606, sum 1012; n = 3 + 606): 63 + 1012 + 609 = 1684.
+use std::deque::{Deque};
+use std::map::{HashMap};
+
+fn bump(m: &mut HashMap<Int, Int>) {
+    for (k, v) in &mut *m { *v = *v +% *k }
+}
+
+fn main() -> Int with Alloc {
+    let d: Deque<Int> = Deque::with_capacity(4usize);
+    d.push_back(2);
+    d.push_back(3);
+    d.push_front(1);
+    d.push_front(0);
+    for x in d.iter_mut() { *x = *x *% 10 };
+    for x in d.iter_mut() {
+        if *x > 25 { break };
+        *x +%= 1
+    };
+    let s = 0;
+    for x in &d { s = s +% *x };
+    let m: HashMap<Int, Int> = HashMap::new();
+    m.insert(1, 100);
+    m.insert(2, 200);
+    m.insert(3, 300);
+    bump(&mut m);
+    let n = 0;
+    for (k, v) in &mut m {
+        n +%= 1;
+        if *k == 2 { continue };
+        *v *%= 2
+    };
+    for (k, v) in m.iter_mut() {
+        if *v > 600 {
+            n +%= *v;
+            continue
+        };
+        *v +%= 1
+    };
+    m.for_each(|k: &Int, v: &Int| { s = s +% *v });
+    s +% n
+}
+//~ WARNING S-UnusedVar @38
+//~ WARNING S-UnusedVar @45

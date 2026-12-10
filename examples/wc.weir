@@ -1,0 +1,222 @@
+// wc: counts the lines, words and bytes of the files named on the command line, or of standard
+// input when none is named, and prints what GNU coreutils' `wc` prints: a line `lines words bytes
+// path` per file, then a `total` line when more than one file was named, each number
+// right-aligned to the width of the files' combined size (7 at least when one of them has no
+// size: a directory, standard input). A word is a maximal run of bytes that are not whitespace.
+//
+//   weir run examples/wc.weir -- examples/hello.weir examples/wc.weir
+//   weir build -O examples/wc.weir -o wc && ./wc README.md && ./wc < README.md
+//   weir test examples/wc.weir       `count` against files made in memory (`std::memfs`)
+//
+// A program reaches only the files beneath the directory it runs in, the one directory the root
+// hands it (`cwd()`): `./wc /etc/hostname` is refused, and the diagnostic says so. The paths are
+// the arguments' bytes, never text: `std::env::arg(i)` answers a `Buf<u8>`. A file it cannot open
+// or read is a diagnostic on the root's `Stderr`, `wc: <path>: <error>`, and the others are still
+// counted; `main` then returns status 1.
+use std::buf::{Buf};
+use std::env::{arg, args_len};
+use std::fs::{Fs, Dir, Reader, Blocking, cwd};
+use std::error::{ErrorKind};
+use std::io::{read_to_end};
+use std::memfs::{MemFs, root};
+use std::scan::{blocks};
+use std::string::{String, eprintln};
+use std::test::{assert_eq};
+
+struct Counts: forget copy {
+    lines: usize,
+    words: usize,
+    bytes: usize,
+}
+
+impl Counts {
+    const ZERO: Counts = Counts { lines: 0, words: 0, bytes: 0 };
+
+    fn add(&mut self, o: &Counts) {
+        self.lines +%= o.lines;
+        self.words +%= o.words;
+        self.bytes +%= o.bytes
+    }
+}
+
+// A file opened and counted: its counts as far as it was read, its size (`None` when it has none,
+// a directory), and the read's error.
+struct Counted: forget copy {
+    counts: Counts,
+    size: Option<usize>,
+    err: Option<ErrorKind>,
+}
+
+// Whether `b` separates words.
+fn is_space(b: u8) -> Bool {
+    b == b' ' || (b'\t' <= b && b <= b'\r')
+}
+
+// Adds the bytes `b` to `c`; `word` is whether the bytes before them ended in a word. A block's
+// words are its runs of non-space bytes, each counted where it starts: at a non-space byte
+// after a space, the byte before the block's first being the last block's.
+fn tally(b: &[u8], c: &mut Counts, word: &mut Bool) {
+    let before: u64 = if *word { 1 } else { 0 };
+    for blk in blocks(b, 0, b' ') {
+        let text = !(blk.eq(b' ') | blk.le(b'\r') & !blk.lt(b'\t')) & blk.valid;
+        c.lines +%= blk.eq(b'\n').count_ones().wrap::<usize>();
+        c.words +%= (text & !(text << 1 | before)).count_ones().wrap::<usize>();
+        before = text >> 63;
+    };
+    if 0 < b.len() { *word = !is_space(b[b.len() - 1]) };
+    c.bytes +%= b.len()
+}
+
+// Adds the bytes of the open file `f` to `c`.
+fn count_open(f: &Reader, c: &mut Counts) -> Result<Unit, ErrorKind> with Fs {
+    let chunk = [0u8; 16384];
+    let at = 0usize;
+    let word = false;
+    loop {
+        let n = f.read_at(&mut chunk, at)?;
+        // `read_at` answers at most `chunk.len()`; the test is the fact `&chunk[..n]` needs.
+        if n == 0 || chunk.len() < n { return Ok(()) };
+        tally(&chunk[..n], c, &mut word);
+        at +%= n
+    }
+}
+
+// The file `path` beneath `dir`, counted, or the error opening it.
+fn count(dir: &Dir, path: &[u8]) -> Result<Counted, ErrorKind> with Fs {
+    let f = dir.open(path)?;
+    let c = Counts::ZERO;
+    let size = f.size().ok();
+    let err = count_open(&f, &mut c).err();
+    Ok(Counted { counts: c, size, err })
+}
+
+// Reports the error `e` of the file `path` as coreutils does, `wc: <path>: <error>`, the error in
+// `strerror`'s words (`ErrorKind`'s `Display`). `LeavesDirectory` is how a path that leaves the
+// working directory is refused, and wc names that directory, which the kind's text cannot.
+fn diagnose(path: &[u8], e: ErrorKind) with Stderr {
+    match e {
+        LeavesDirectory => eprintln(
+            &f"wc: {path}: outside the working directory (this program is only given the directory it runs in)",
+        ),
+        _ => eprintln(&f"wc: {path}: {e}"),
+    }
+}
+
+// The decimal digits of `n`.
+fn digits(n: usize) -> usize {
+    let d = 1usize;
+    let m = n;
+    while 10 <= m {
+        m /= 10;
+        d +%= 1
+    };
+    d
+}
+
+// Prints the counts `c`, each right-aligned to `width` with spaces (code point 32), a space
+// between them.
+fn print_counts(c: &Counts, width: usize) with Alloc, Stdout {
+    let s: String = String::new();
+    s.push_padded(&c.lines, width, ' ');
+    s.push_str(" ");
+    s.push_padded(&c.words, width, ' ');
+    s.push_str(" ");
+    s.push_padded(&c.bytes, width, ' ');
+    s.print()
+}
+
+// Counts standard input to its end, as `wc` does when no file is named.
+fn count_stdin() -> ExitCode with Alloc, Stdin, Stdout, Stderr {
+    let input: Buf<u8> = Buf::with_capacity(0);
+    let read = read_to_end(&mut input);
+    let c = Counts::ZERO;
+    let word = false;
+    tally(&input[..], &mut c, &mut word);
+    print_counts(&c, 7);
+    Stdout.write("\n");
+    if let Err(e) = read {
+        diagnose(b"-", e);
+        return ExitCode::FAILURE
+    };
+    ExitCode::SUCCESS
+}
+
+fn main() -> ExitCode with Sys, Env, Alloc, Stdin, Stdout, Stderr {
+    let n = args_len();
+    if n == 0 { return count_stdin() };
+    // Every file is counted before the first line is printed, which needs the width.
+    let rows: Buf<Option<Counts>> = Buf::with_capacity(n);
+    let sizes = 0usize;
+    let least = 1usize;
+    let failed = false;
+    with Blocking {
+        let Ok(d) = cwd() else {
+            Stderr.write("wc: cannot open the working directory\n");
+            return ExitCode::FAILURE
+        };
+        for i in 0..n {
+            let Some(p) = arg(i) else {
+                rows.push(None);
+                continue
+            };
+            let row = match count(&d, &p[..]) {
+                Ok(f) => {
+                    if let Some(k) = f.size { sizes +%= k } else { least = 7 };
+                    if let Some(e) = f.err {
+                        diagnose(&p[..], e);
+                        failed = true
+                    };
+                    Some(f.counts)
+                },
+                Err(e) => {
+                    diagnose(&p[..], e);
+                    failed = true;
+                    None
+                },
+            };
+            rows.push(row)
+        }
+    };
+    let width = digits(sizes);
+    if width < least { width = least };
+    let total = Counts::ZERO;
+    for i in 0..rows.len() {
+        let Some(c) = rows[i] else { continue };
+        let Some(p) = arg(i) else { continue };
+        print_counts(&c, width);
+        Stdout.write(" ");
+        Stdout.write_bytes(&p[..]);
+        Stdout.write("\n");
+        total.add(&c)
+    };
+    if 1 < n {
+        print_counts(&total, width);
+        Stdout.write(" total\n")
+    };
+    if failed { ExitCode::FAILURE } else { ExitCode::SUCCESS }
+}
+
+// `count` against a file made in the simulated tree, a directory and a missing file.
+#[test]
+fn counts_files_made_in_memory() with Alloc, Loopback, Panic {
+    with MemFs(slots()) {
+        let d = root().expect("no root");
+        d.write_all(b"a.txt", b"one two\n\tthree  four\nfive").expect("cannot write a.txt");
+        let f = count(&d, b"a.txt").expect("cannot count a.txt");
+        assert_eq(f.counts.lines, 2);
+        assert_eq(f.counts.words, 5);
+        assert_eq(f.counts.bytes, 25);
+        assert_eq(f.size, Some(25));
+        assert_eq(f.err, None);
+        d.mkdir(b"d").expect("cannot make d");
+        let f = count(&d, b"d").expect("cannot open d");
+        assert_eq(f.size, None);
+        assert_eq(f.err, Some(IsADirectory));
+        let Err(NotFound) = count(&d, b"b.txt") else { Panic.panic("b.txt is not missing") };
+    }
+}
+
+// `weir run examples/wc.weir` with no file named and standard input empty prints:
+//>       0       0       0
+//> outcome: exit 0
+//> trace:

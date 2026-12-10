@@ -1,0 +1,65 @@
+// surface-only A-trait-lending-payload-cursor ✅ a lending cursor over `Buf<Slot>` hands out `&mut` into enum payloads two borrows down (`*self.s`): its result may reach the shapes of what `self` reaches through its borrows, which each pull ties to the caller's own (R-ShapeStable clauses 6, 7; decision 5340)
+//~ OUTCOME value 20
+use std::buf::Buf;
+
+trait LendMut<T> {
+    fn next(&mut self) -> Option<&{self} mut T>;
+}
+
+enum Slot {
+    Full(Int),
+    Empty,
+}
+
+struct Cells {
+    v: Buf<Slot>,
+}
+
+impl Cells {
+    fn get_mut(&mut self, i: usize) -> Option<&mut Int> {
+        if i < self.v.len() {
+            match &mut self.v[i] {
+                Full(x) => Some(x),
+                Empty => None,
+            }
+        } else {
+            None
+        }
+    }
+}
+
+struct CellsMut {
+    s: &mut Cells,
+    i: usize,
+}
+
+impl LendMut<Int> for CellsMut {
+    fn next(&mut self) -> Option<&{self} mut Int> {
+        let i = self.i;
+        let s = &mut *self.s;
+        if i < s.v.len() {
+            self.i = i +% 1usize;
+            s.get_mut(i)
+        } else {
+            None
+        }
+    }
+}
+
+fn bump_all<C: LendMut<Int>>(c: &mut C) {
+    loop {
+        match c.next() {
+            Some(x) => { *x = *x *% 10 },
+            None => break,
+        }
+    }
+}
+
+fn main() -> Int with Alloc {
+    let s = Cells { v: Buf::new() };
+    s.v.push(Full(1));
+    s.v.push(Full(2));
+    let c = CellsMut { s: &mut s, i: 0usize };
+    bump_all(&mut c);
+    match s.get_mut(1usize) { Some(x) => *x, None => 0 }
+}

@@ -1,0 +1,18 @@
+// corpus.md §5.S.2 R-loan-param-mut-elem-write-deref-field ❌ R-Loan: R-loan-param-mut-elem-write with the `&mut` held in a field behind a parameter's `&mut`, `v = &(*t0).r` (hole 9090)
+// The element range lends from `*(*t0).r`, a stand-in below the parameter's referent: the write through it ends `v`'s loan of `(*t0).r` (R-Loan clause 15). Unchecked, frozen-referent reports the read. Since decision 13714 the shared borrow of the holder ends the element range's exclusive loan too, taken through the `&mut` it holds, so the next use of that range is a second R-Loan pair, as Rust's E0502 at the shared borrow (review r13701-closure2, rs/ew*.rs).
+//~ ERROR R-Loan @11
+//~ ERROR R-Loan @12
+//~ UNCHECKED violation frozen-referent
+use std::slice::{get_mut_checked as slice_mut_checked};
+struct S: forget { r: &mut Array[2] Int }
+fn f[pn: Panic](t0: &mut S) -> Int {
+    let t1 = slice_mut_checked<Int>[pn](array_view_mut(&mut *(*t0).r), 0usize);
+    let v = &(*t0).r;
+    *t1 = 22;
+    array_get(&**v, 0usize)
+}
+fn main[pn: Panic]() -> Int {
+    let n = [1, 2];
+    let m = S { r: &mut n };
+    f[pn](&mut m)
+}

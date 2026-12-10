@@ -1,0 +1,91 @@
+// `std::task::Join` under `std::net`'s `Blocking` and `Evented` and `std::task::Pool`: eight
+// children each sum the squares of their slice of `0..800` and set the sum in a `Join` of their
+// own, which a `Buf` holds before the executor's `with`; the body joins the eight and adds them.
+// `Blocking` joins in spawn order, `Evented` and `Pool` in the opposite order. Each executor's
+// total must be the other two's (799 * 800 * 1599 / 6 = 170346800), whatever thread ran which
+// child, natively too (`std_net_programs_real_backends`).
+use std::task::{Pool, Join};
+use std::net::{Blocking, Evented};
+use std::buf::{Buf};
+
+const N: Int = 8;
+
+// The sum of `i * i` over `lo..hi`.
+fn squares(lo: Int, hi: Int) -> Int {
+    let t = 0;
+    let i = lo;
+    while i < hi {
+        t +%= i *% i;
+        i +%= 1
+    };
+    t
+}
+
+// `N` empty cells, one per child.
+fn cells() -> Buf<Join<Int>> with Alloc {
+    let c: Buf<Join<Int>> = Buf::new();
+    for _i in 0..N { c.push(Join::new()) };
+    c
+}
+
+fn on_blocking() -> Int with Alloc, Lock, Reactor, Sys, Threads, Panic {
+    let c = cells();
+    let total = 0;
+    with Blocking(slots(), atomic(false)) {
+        for k in 0..N {
+            let j = &c[k.wrap::<usize>()];
+            spawn(|| j.set(squares(k *% 100, k *% 100 +% 100)))
+        };
+        for k in 0..N {
+            let j = &c[k.wrap::<usize>()];
+            total +%= j.join()
+        }
+    };
+    total
+}
+
+fn on_evented() -> Int with Alloc, Lock, Reactor, Sys, Threads, Panic {
+    let c = cells();
+    let total = 0;
+    with Evented(slots(), 2, atomic(false)) {
+        for k in 0..N {
+            let j = &c[k.wrap::<usize>()];
+            spawn(|| j.set(squares(k *% 100, k *% 100 +% 100)))
+        };
+        let k = N;
+        while k > 0 {
+            k -%= 1;
+            let j = &c[k.wrap::<usize>()];
+            total +%= j.join()
+        }
+    };
+    total
+}
+
+fn on_pool() -> Int with Alloc, Lock, Reactor, Sys, Threads, Panic {
+    let c = cells();
+    let total = 0;
+    with Pool(slots(), 4, atomic(false)) {
+        for k in 0..N {
+            let j = &c[k.wrap::<usize>()];
+            spawn(|| j.set(squares(k *% 100, k *% 100 +% 100)))
+        };
+        let k = N;
+        while k > 0 {
+            k -%= 1;
+            let j = &c[k.wrap::<usize>()];
+            total +%= j.join()
+        }
+    };
+    total
+}
+
+fn main() -> Int with Alloc, Lock, Reactor, Sys, Threads, Panic {
+    let b = on_blocking();
+    let e = on_evented();
+    let p = on_pool();
+    if b == e && e == p { b } else { -1 }
+}
+
+//> outcome: value 170346800
+//> trace:

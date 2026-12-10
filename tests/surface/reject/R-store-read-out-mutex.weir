@@ -1,0 +1,31 @@
+// surface-only R-store-read-out-mutex ❌ R-Escape: `sl = Slot { m: r.m }` copies the `&Mutex` that `s` holds out through `r = &s`, and `store_in(&mut sl, &x)` stores `&x` in the mutex through it, so `m` outlives `x`: the holder's origins name `s`, the place its value was read from, not the mutex it points at (decision 12629: the holder's type fails the store walk's gate, `plain_through_shared`, so the store lands wherever the holders reach, as at the base; a narrower walk that passed it on through borrows alone missed it, found by review)
+//~ ERROR R-Escape @23
+//~ UNCHECKED violation borrow-liveness
+struct S {
+    m: &Mutex<Option<&Int>>,
+}
+
+struct Slot {
+    m: &Mutex<Option<&Int>>,
+}
+
+fn store_in(sl: &mut Slot, v: &Int) with Lock {
+    sl.m.with_lock(|o| { *o = Some(v); });
+}
+
+fn g() -> Int with Lock {
+    let m: Mutex<Option<&Int>> = mutex(None);
+    let s = S { m: &m };
+    {
+        let x = 5;
+        let r = &s;
+        let sl = Slot { m: r.m };
+        store_in(&mut sl, &x);
+    };
+    let _y = 9;
+    m.with_lock(|o| match *o { Some(r) => *r, None => 0 })
+}
+
+fn main() -> Int with Lock {
+    g()
+}

@@ -1,0 +1,67 @@
+// A searched world's task pauses while another thread's nested allocator run is open
+// (systems.md §21.17, decision 10840), for tests/cli.rs
+// `a_task_pauses_beside_another_threads_nested_allocator_run`: branch 0 refills an arena from
+// `Up`, whose `alloc` clause runs a `par` and so hands over inside its nested run; branch 1 runs
+// a world whose two tasks bump a counter by a load and a store, so a pause after a load loses
+// an update. A pause point in branch 1 is offered whether or not branch 0's run is open.
+use std::sim::{world, Draws};
+
+handler Up: shared cross for Alloc in up with up: Alloc, th: Threads {
+    tail fn alloc(l: Layout) {
+        par[th] j in 0..2 { () }
+        up.alloc(l)
+    }
+    tail fn free(p: Mem) {
+        up.free(p)
+    }
+    tail fn resize(p: &mut Mem, l: Layout) {
+        up.resize(p, l)
+    }
+}
+
+struct P: forget {
+    x: Int,
+}
+
+fn bump(c: &Atomic<Int>) {
+    let v = c.load(SeqCst);
+    c.store(v +% 1, SeqCst)
+}
+
+fn counted() -> Int with Alloc, Panic {
+    let c = atomic(0);
+    world(0, Draws::Search(1), || {
+        spawn(|| bump(&c));
+        spawn(|| bump(&c));
+        0
+    });
+    c.load(SeqCst)
+}
+
+effect E {
+    fn get() -> Int;
+}
+
+handler C: shared cross for E with th: Threads, Alloc, Panic {
+    fn get() {
+        let out = atomic(0);
+        par[th] i in 0..2 {
+            if i == 0 {
+                with Up {
+                    let a = arena();
+                    with a {
+                        let b = new P { x: 1 };
+                        ()
+                    }
+                }
+            } else {
+                out.store(counted(), SeqCst)
+            }
+        }
+        out.load(SeqCst)
+    }
+}
+
+fn main() -> Int with Threads, Alloc, Panic {
+    with C { get() }
+}

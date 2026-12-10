@@ -1,0 +1,65 @@
+// `std::base64`'s vector paths against its byte loops on seeded random bytes: inputs of 500 to
+// 502 bytes encoded whole and 33 bytes at a time (the byte loops only), and their texts decoded
+// whole and 36 letters at a time (base64_random_bad.weir puts bad bytes in such texts). The
+// value sums the texts' lengths.
+use std::base64::{Alphabet, Standard, UrlSafe};
+use std::buf::{Buf};
+use std::rand::{Random};
+use std::sim::{SimRandom};
+use std::test::{assert_eq};
+
+fn random_bytes(n: usize) -> Buf<u8> with Alloc, Random {
+    let b: Buf<u8> = Buf::with_capacity(n);
+    for _i in 0..n { b.push((Random.next() / 7).wrap::<u8>()) };
+    b
+}
+
+fn encode_pieces(a: Alphabet, b: &[u8], k: usize) -> Buf<u8> with Alloc, Panic {
+    let out: Buf<u8> = Buf::new();
+    let i = 0;
+    while i < b.len() {
+        let e = if b.len() - i < k { b.len() } else { i + k };
+        a.encode(&b[i..e], &mut out);
+        i = e;
+    }
+    out
+}
+
+fn decode_pieces(a: Alphabet, t: &[u8], k: usize) -> Buf<u8> with Alloc, Panic {
+    let out: Buf<u8> = Buf::new();
+    let i = 0;
+    while i < t.len() {
+        let e = if t.len() - i < k { t.len() } else { i + k };
+        a.decode(&t[i..e], &mut out).expect("a piece decodes");
+        i = e;
+    }
+    out
+}
+
+fn round_trip(a: Alphabet, b: &[u8]) -> usize with Alloc, Panic {
+    let t: Buf<u8> = Buf::new();
+    a.encode(b, &mut t);
+    let pieces = encode_pieces(a, b, 33);
+    assert_eq(t.as_bytes(), pieces.as_bytes());
+    let d: Buf<u8> = Buf::new();
+    a.decode(t.as_bytes(), &mut d).expect("an encoding decodes");
+    assert_eq(d.as_bytes(), b);
+    let pieces = decode_pieces(a, t.as_bytes(), 36);
+    assert_eq(pieces.as_bytes(), b);
+    t.len()
+}
+
+fn main() -> usize with Alloc, Panic {
+    with SimRandom(atomic(7)) {
+        let b = random_bytes(502);
+        let total = 0;
+        for n in 500..503 {
+            let v = &b.as_bytes()[..n];
+            total = total + round_trip(Standard, v) + round_trip(UrlSafe, v);
+        }
+        total
+    }
+}
+
+//> outcome: value 4013
+//> trace:

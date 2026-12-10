@@ -1,0 +1,136 @@
+// surface-only A-let-else-forms ✅ `let p = e else { d };` and the rest of its block are `match e { p => { rest }, _ => { d } }` (decision 4825): `p`'s names are bound to the block's end, `d` leaves by `return`, `break`, `continue`, a `raise` op or a call of type `!`, as a statement or as its tail, `e` moves or borrows as a `match` scrutinee does, a written type annotates `e`, a payload is dropped once on either path, and a pattern that matches every value (a tuple, a name, `_`) is accepted, its `else` never run
+//~ OUTCOME value 7613
+//~ TRACE got, drop a, none, drop b, c, both, drop y, drop x, drop e, thrown, e, whole, drop w, drop o
+use std::buf::{Buf};
+
+struct Res {
+    v: Int,
+    tag: Str,
+} drop {
+    event(self.tag)
+}
+
+enum Tok {
+    Num(Int),
+    Word(Str),
+    End,
+}
+
+handler Zero for Throw {
+    raise fn throw(m: Str) {
+        event(m);
+        0
+    }
+}
+
+fn take(r: Result<Res, Res>) -> Int {
+    let Ok(res) = r else {
+        event("none");
+        return 0;
+    };
+    event("got");
+    res.v
+}
+
+fn peek(o: &Option<Res>) -> Int {
+    let Some(res) = o else { return -1 };
+    res.v
+}
+
+fn both(a: Option<Res>, b: Option<Res>) -> Int {
+    let Some(x) = a else { return 1 };
+    let Some(y) = b else { return 2 };
+    event("both");
+    x.v +% y.v
+}
+
+fn deep(t: Option<(Int, Tok)>) -> Int {
+    let Some((n, Num(k))): Option<(Int, Tok)> = t else { return 0 };
+    n *% k
+}
+
+fn nums(v: &Buf<Tok>) -> Int {
+    let sum = 0;
+    for t in v {
+        let Num(n) = t else { continue };
+        let true = *n < 50 else { break };
+        sum +%= *n;
+    }
+    sum
+}
+
+fn first(v: &mut Buf<Int>) -> Int {
+    loop {
+        let Some(x) = v.pop() else { break 0 };
+        let false = x % 2 == 0 else { continue };
+        break x;
+    }
+}
+
+fn must(o: Option<Res>) -> Int with Throw {
+    let Some(res) = o else { throw("thrown") };
+    res.v
+}
+
+fn sure(o: Option<Int>) -> Int with Panic {
+    let None = o else { panic("some") };
+    6000
+}
+
+fn either(o: Option<Int>, c: Bool) -> Int {
+    let Some(x) = o else {
+        if c {
+            return 100;
+        } else {
+            return 200;
+        }
+    };
+    let Some(y) = o else {
+        match c {
+            true => return 3,
+            false => return 4,
+        }
+    };
+    let Num(z) = Num(x) else {
+        match o {
+            Some(n) => return n,
+            None => return 5,
+        }
+    };
+    y +% z
+}
+
+fn whole(t: (Int, Int), r: Res) -> Int {
+    let (a, b) = t else { return 0 };
+    let sum = a +% b else { return 1 };
+    let _ = r else { return 2 };
+    event("whole");
+    sum
+}
+
+fn main() -> Int with Alloc, Panic {
+    let a = take(Ok(Res { v: 1, tag: "drop a" }));
+    let b = take(Err(Res { v: 9, tag: "drop b" }));
+    let o = Some(Res { v: 10, tag: "drop o" });
+    let none: Option<Res> = None;
+    let c = peek(&o) +% peek(&none);
+    event("c");
+    let d = both(Some(Res { v: 20, tag: "drop x" }), Some(Res { v: 30, tag: "drop y" }));
+    let toks: Buf<Tok> = Buf::new();
+    toks.push(Word("w"));
+    toks.push(Num(3));
+    toks.push(End);
+    toks.push(Num(4));
+    toks.push(Num(70));
+    toks.push(Num(5));
+    let ints: Buf<Int> = Buf::new();
+    ints.push(8);
+    ints.push(5);
+    ints.push(6);
+    let e = with Zero { must(Some(Res { v: 40, tag: "drop e" })) } +% with Zero { must(None) };
+    event("e");
+    let f = deep(Some((7, Num(8)))) +% deep(Some((7, End))) +% nums(&toks) *% 100;
+    let g = first(&mut ints) *% 10 +% first(&mut ints) +% sure(None);
+    let h = either(Some(250), true) +% either(None, false) +% whole((3, 4), Res { v: 0, tag: "drop w" });
+    a +% b +% c +% d +% e +% f +% g +% h
+}

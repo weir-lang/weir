@@ -1,0 +1,2173 @@
+//! Iteration: the `Iterator` pull trait, its adaptors and consumers, and integer ranges.
+//!
+//! A collection's `iter()` yields shared borrows of its elements (`&T`, a map's `(&K, &V)`;
+//! `copied()` copies them out), or its items are moved out of it by an owning iterator
+//! (`Buf::into_iter`). A collection's iterator and its items hold a loan of it.
+//! An iterator's row `I::E` is what a pull performs: an adapter's is its source's and its
+//! closure's, so a closure may trap or perform an effect.
+//!
+//! The index of each failing score and the best score printed, and the passing scores' total
+//! answered:
+//!
+//! ```weir
+//! use std::buf::{Buf};
+//! use std::string::{println};
+//!
+//! fn main() -> Int with Alloc, Panic, Stdout {
+//!     let scores: Buf<Int> = Buf::from_slice(&[72, 95, 40, 88]);
+//!     for (i, s) in scores.iter().enumerate() { if *s < 50 { println(&i) } };
+//!     println(&scores.iter().copied().max());
+//!     scores.iter().copied().filter(|s| *s >= 50).sum()
+//! }
+//!
+//! //> 2
+//! //> Some(95)
+//! //> outcome: value 255
+//! //> trace:
+//! ```
+// One pull trait, its adapters and consumers, and range values (roadmap 6.3,
+// docs/research/iterators.md §2.2). `Iterator`'s `Item` is Core W's trailing effect argument,
+// determined by `Self` (decision 4065). Its row is associated (design decision 74): each impl
+// fixes it, an adapter's the union of its source's and its closure's, so a consumer writes
+// `with Self::E` and a closure written under `Panic` traps. An item may be a shared borrow of
+// what the iterator's `&` holds (R-HandOut clause 7, decision 6930): `Buf`, `Deque` and slice
+// iterators yield `&T`, a set's `&K`, a map's `(&K, &V)`. No `Iterator` lends
+// from an `&mut` it holds: that is a lending cursor (std::lend, decision 4412).
+// Adapters are provided methods taking the iterator by value; consumers borrow it (`&mut self`,
+// decision 10543), so the caller drops what is left, an owning iterator under the caller's
+// `Free`. A consumer that drops an item (`count`, `find`, `last`, `min`, `max`, `nth`, the
+// `_by` forms) requires the item to be `forget` (decision 4064, G6): the kind whose drop needs
+// no capability, not a leak, so each item it discards is destroyed there and its `drop` runs
+// (decision 4413, tests/std/iter_drops.weir, iter_drops_consumers.weir). An adapter takes any
+// item (`filter`, `filter_map`, `skip`, `zip`, `take_while`,
+// `skip_while`, `step_by`): the glue of those it discards is held to its own row, its source's
+// with its closure's, where its canonical impl resolves (decisions 5210, 5352, 7041), so owned
+// `String`s pass through one under a source whose row has `Free` (`Buf::into_iter`), and not yet
+// under one whose row has `Alloc` (R-DropRow: the pool's region, closure-rows-s5.md §2 item 5).
+use buf::{Buf};
+use clone::{Clone};
+use cmp::{Eq, Ord, Order, Less, Equal, Greater};
+use fun::{Fn1, Fn2};
+use tuple::{};
+
+/// A source of items pulled one at a time; `for x in it` loops until `next` returns `None`.
+/// Adaptors take the iterator by value; consumers borrow it (`&mut self`), so the caller drops
+/// what is left, and an owning iterator (`v.into_iter()`) is consumed under the caller's `Free`.
+///
+/// An iterator of your own is a `next`; `for` and the adaptors come with it, and `sum` answers
+/// 3 + 2 + 1:
+///
+/// ```weir
+/// use std::iter::{Iterator};
+/// use std::string::{println};
+///
+/// struct Countdown {
+///     n: Int,
+/// }
+///
+/// impl Iterator for Countdown {
+///     type Item = Int;
+///
+///     fn next(&mut self) -> Option<Int> {
+///         if self.n <= 0 { return None };
+///         self.n -%= 1;
+///         Some(self.n +% 1)
+///     }
+/// }
+///
+/// fn main() -> Int with Panic, Stdout {
+///     let c = Countdown { n: 3 };
+///     for x in c.map(|x| x * 10) { println(&x) };
+///     Countdown { n: 3 }.sum()
+/// }
+///
+/// //> 30
+/// //> 20
+/// //> 10
+/// //> outcome: value 6
+/// //> trace:
+/// ```
+pub trait Iterator {
+    type Item;
+    /// What a pull performs: an adapter's source's and closure's.
+    row E;
+
+    /// Pulls the next item, or `None` once the iterator is exhausted.
+    fn next(&mut self) -> Option<Self::Item> with Self::E;
+
+    /// Each item passed through `f`, lazily: nothing is pulled until the result is.
+    ///
+    /// Making the chain pulls nothing; `sum` pulls each item through `f`:
+    ///
+    /// ```weir
+    /// fn main() -> Int with Panic {
+    ///     let doubled = (1..4).iter().map(|x| {
+    ///         event("pulled");
+    ///         x * 2
+    ///     });
+    ///     event("made");
+    ///     doubled.sum()
+    /// }
+    ///
+    /// //> outcome: value 12
+    /// //> trace: made, pulled, pulled, pulled
+    /// ```
+    fn map<B, F: Fn(Self::Item) -> B>(self, f: F) -> Map<Self, F> {
+        Map { inner: self, f }
+    }
+
+    /// Copies each `&T` item out, for an iterator of shared borrows of `copy` elements:
+    /// `v.iter().copied()` pulls `T` values.
+    fn copied(self) -> Copied<Self> {
+        Copied { inner: self }
+    }
+
+    /// Clones each `&T` item out (Rust's `cloned`): a pull performs `T`'s `clone`, so it asks for
+    /// `Alloc`.
+    fn cloned(self) -> Cloned<Self> {
+        Cloned { inner: self }
+    }
+
+    /// The items `p` accepts, lazily; the others are dropped.
+    fn filter<P: Fn(&Self::Item) -> Bool>(self, p: P) -> Filter<Self, P> {
+        Filter { inner: self, p }
+    }
+
+    /// The values `f` answers `Some` with, lazily (Rust's `filter_map`); an item it answers
+    /// `None` for is passed over.
+    ///
+    /// The words that parse as numbers, added; `"x"` is passed over:
+    ///
+    /// ```weir
+    /// use std::bytes::{parse_int};
+    ///
+    /// fn main() -> Int with Panic {
+    ///     let words = ["12", "x", "7"];
+    ///     words.iter().filter_map(|w| parse_int(w.as_bytes()).ok()).sum()
+    /// }
+    ///
+    /// //> outcome: value 19
+    /// //> trace:
+    /// ```
+    fn filter_map<B, F: Fn(Self::Item) -> Option<B>>(self, f: F) -> FilterMap<Self, F> {
+        FilterMap { inner: self, f }
+    }
+
+    /// The items of each iterator `f` makes of an item, in order, lazily (Rust's `flat_map`): an
+    /// inner iterator is pulled until it ends, then dropped, before the next item is pulled.
+    fn flat_map<U: Iterator, F: Fn(Self::Item) -> U>(self, f: F) -> FlatMap<Self, F, U> {
+        FlatMap { inner: self, f, cur: None }
+    }
+
+    /// The items of each item, itself an iterator, in order, lazily (Rust's `flatten`).
+    fn flatten(self) -> Flatten<Self, Self::Item> {
+        Flatten { inner: self, cur: None }
+    }
+
+    /// An iterator whose next item can be looked at without taking it (`peek`), or taken only
+    /// when it passes a test (`next_if`).
+    ///
+    /// Runs of equal items counted, `next_if` taking each repeat of the item before it:
+    ///
+    /// ```weir
+    /// fn main() -> Int {
+    ///     let it = [1, 1, 2, 3, 3, 3].iter().copied().peekable();
+    ///     let runs = 0;
+    ///     while let Some(x) = it.next() {
+    ///         while it.next_if(|y| *y == x).is_some() {};
+    ///         runs +%= 1;
+    ///     };
+    ///     runs
+    /// }
+    ///
+    /// //> outcome: value 3
+    /// //> trace:
+    /// ```
+    fn peekable(self) -> Peekable<Self, Self::Item> {
+        Peekable { inner: self, peeked: None }
+    }
+
+    /// The values `f` answers `Some` with, given a state `f` updates in place from `init`,
+    /// until its first `None` (Rust's `scan`), after which nothing is pulled.
+    ///
+    /// Running totals printed, until one passes 20:
+    ///
+    /// ```weir
+    /// use std::string::{println};
+    ///
+    /// fn main() with Stdout {
+    ///     let xs = [5, 9, 2, 8];
+    ///     let running = xs.iter().scan(0, |sum, x| {
+    ///         *sum +%= *x;
+    ///         if *sum > 20 { None } else { Some(*sum) }
+    ///     });
+    ///     for s in running { println(&s) };
+    /// }
+    ///
+    /// //> 5
+    /// //> 14
+    /// //> 16
+    /// //> outcome: value ()
+    /// //> trace:
+    /// ```
+    fn scan<S, B, F: Fn(&mut S, Self::Item) -> Option<B>>(self, init: S, f: F) -> Scan<Self, S, F> {
+        Scan { inner: self, state: init, f, done: false }
+    }
+
+    /// The items unchanged, `f` called on each as it is pulled (Rust's `inspect`).
+    fn inspect<F: Fn(&Self::Item)>(self, f: F) -> Inspect<Self, F> {
+        Inspect { inner: self, f }
+    }
+
+    /// The values `f` answers `Some` with, until its first `None` (Rust's `map_while`), after
+    /// which nothing is pulled.
+    fn map_while<B, F: Fn(Self::Item) -> Option<B>>(self, f: F) -> MapWhile<Self, F> {
+        MapWhile { inner: self, f, done: false }
+    }
+
+    /// The items until the first `None`, then `None` for good, whatever this iterator does
+    /// after it (Rust's `fuse`). Every std iterator already stays exhausted.
+    fn fuse(self) -> Fuse<Self> {
+        Fuse { inner: self, done: false }
+    }
+
+    /// Each item paired with its index from 0, as `(index, item)`.
+    fn enumerate(self) -> Enumerate<Self> {
+        Enumerate { inner: self, i: 0usize }
+    }
+
+    /// Items of both iterators pulled in step, as pairs, ending with the shorter.
+    ///
+    /// ```weir
+    /// fn main() -> Int with Panic {
+    ///     let prices = [3, 5, 2];
+    ///     let counts = [10, 1, 4];
+    ///     let total = 0;
+    ///     for (p, n) in prices.iter().zip(counts.iter()) { total += *p * *n };
+    ///     total
+    /// }
+    ///
+    /// //> outcome: value 43
+    /// //> trace:
+    /// ```
+    fn zip<J: Iterator>(self, other: J) -> Zip<Self, J> {
+        Zip { a: self, b: other }
+    }
+
+    /// At most the first `n` items; nothing is pulled after the `n`th.
+    fn take(self, n: usize) -> Take<Self> {
+        Take { inner: self, left: n }
+    }
+
+    /// The items after the first `n`, which are pulled and dropped at the first pull.
+    fn skip(self, n: usize) -> Skip<Self> {
+        Skip { inner: self, n }
+    }
+
+    /// This iterator's items, then `other`'s.
+    fn chain<J: Iterator<Item = Self::Item>>(self, other: J) -> Chain<Self, J> {
+        Chain { a: self, b: other, first: true }
+    }
+
+    /// The items before the first that `p` rejects; that item is pulled and dropped, and nothing
+    /// is pulled after it.
+    fn take_while<P: Fn(&Self::Item) -> Bool>(self, p: P) -> TakeWhile<Self, P> {
+        TakeWhile { inner: self, p, done: false }
+    }
+
+    /// The items from the first that `p` rejects on; those before it are dropped, and `p` is
+    /// not called again once it has rejected one.
+    fn skip_while<P: Fn(&Self::Item) -> Bool>(self, p: P) -> SkipWhile<Self, P> {
+        SkipWhile { inner: self, p, skipping: true }
+    }
+
+    /// The first item, then every `n`th after it, the `n - 1` items between dropped. `n` is
+    /// at least 1: the caller establishes `0 < n` (Rust's `step_by(0)` panics).
+    ///
+    /// A step of 0 is refused where the call is checked (`R-EntryFact`):
+    ///
+    /// ```weir error R-EntryFact
+    /// fn main() -> Int {
+    ///     (0..10).iter().step_by(0).fold(0, |acc, x| { *acc +%= x })
+    /// }
+    /// ```
+    fn step_by(self, n: usize) -> StepBy<Self> requires 0usize < n {
+        StepBy { inner: self, gap: n -% 1, first: true }
+    }
+
+    // `f` steps the accumulator in place: a step returning the next accumulator could hand back
+    // a borrow of what `f` captured, which its next call may write.
+    /// The accumulator `init` stepped in place by `f` with each item in order.
+    ///
+    /// Digits folded into a number, `f` stepping the accumulator through `*acc`:
+    ///
+    /// ```weir
+    /// fn main() -> Int {
+    ///     let digits = [4, 0, 2];
+    ///     digits.iter().fold(0, |acc, d| { *acc = *acc *% 10 +% *d })
+    /// }
+    ///
+    /// //> outcome: value 402
+    /// //> trace:
+    /// ```
+    fn fold<B, F: Fn(&mut B, Self::Item)>(&mut self, init: B, f: F) -> B with Self::E, F::E {
+        let acc = init;
+        loop {
+            match self.next() {
+                Some(x) => f(&mut acc, x),
+                None => { return acc },
+            }
+        }
+    }
+
+    /// [`Iterator::fold`] stopping at the first `Err` `f` answers, which it returns with nothing
+    /// pulled after its item (Rust's `try_fold`); the accumulator is then dropped, so it is
+    /// `forget`.
+    fn try_fold<B: forget, X: owned, F: Fn(&mut B, Self::Item) -> Result<Unit, X>>(
+        &mut self,
+        init: B,
+        f: F,
+    ) -> Result<B, X> with Self::E, F::E {
+        let acc = init;
+        loop {
+            match self.next() {
+                Some(x) => { f(&mut acc, x)? },
+                None => { return Ok(acc) },
+            }
+        }
+    }
+
+    /// The items folded with `f` from the first, which is the accumulator `f` steps in place
+    /// (Rust's `reduce`); `None` of an empty iterator.
+    fn reduce<F: Fn(&mut Self::Item, Self::Item)>(&mut self, f: F) -> Option<Self::Item> with
+        Self::E,
+        F::E,
+    {
+        let acc = self.next()?;
+        loop {
+            match self.next() {
+                Some(x) => f(&mut acc, x),
+                None => { return Some(acc) },
+            }
+        }
+    }
+
+    // Drops every item, so they are `forget` (G6).
+    /// The number of items left, each pulled and dropped.
+    fn count(&mut self) -> usize with Self::E where Self::Item: forget {
+        let n = 0usize;
+        loop {
+            match self.next() {
+                Some(_) => { n = n +% 1 },
+                None => { return n },
+            }
+        }
+    }
+
+    /// Whether some item satisfies `p`, pulling no further than the first that does.
+    fn any<P: Fn(Self::Item) -> Bool>(&mut self, p: P) -> Bool with Self::E, P::E {
+        loop {
+            match self.next() {
+                Some(x) => { if p(x) { return true } },
+                None => { return false },
+            }
+        }
+    }
+
+    /// Whether every item satisfies `p`, pulling no further than the first that does not.
+    fn all<P: Fn(Self::Item) -> Bool>(&mut self, p: P) -> Bool with Self::E, P::E {
+        loop {
+            match self.next() {
+                Some(x) => { if !p(x) { return false } },
+                None => { return true },
+            }
+        }
+    }
+
+    /// The least item, the first of several equal ones; `None` of an empty iterator. The items
+    /// passed over are dropped, so they are `forget` (G6).
+    fn min(&mut self) -> Option<Self::Item> with Self::E where Self::Item: Ord + forget {
+        let best = self.next()?;
+        loop {
+            match self.next() {
+                Some(x) => { if x.cmp(&best).is_lt() { best = x } },
+                None => { return Some(best) },
+            }
+        }
+    }
+
+    /// The greatest item, the last of several equal ones; `None` of an empty iterator.
+    fn max(&mut self) -> Option<Self::Item> with Self::E where Self::Item: Ord + forget {
+        let best = self.next()?;
+        loop {
+            match self.next() {
+                Some(x) => { if !x.cmp(&best).is_lt() { best = x } },
+                None => { return Some(best) },
+            }
+        }
+    }
+
+    /// The least item by `f`, `f(a, b)` answering how `a` stands to `b`, the first of several
+    /// equal ones (Rust's `min_by`); `None` of an empty iterator.
+    fn min_by<F: Fn(&Self::Item, &Self::Item) -> Order>(&mut self, f: F) -> Option<Self::Item> with
+        Self::E,
+        F::E where Self::Item: forget {
+        let best = self.next()?;
+        loop {
+            match self.next() {
+                Some(x) => { if f(&x, &best).is_lt() { best = x } },
+                None => { return Some(best) },
+            }
+        }
+    }
+
+    /// The greatest item by `f`, the last of several equal ones (Rust's `max_by`).
+    fn max_by<F: Fn(&Self::Item, &Self::Item) -> Order>(&mut self, f: F) -> Option<Self::Item> with
+        Self::E,
+        F::E where Self::Item: forget {
+        let best = self.next()?;
+        loop {
+            match self.next() {
+                Some(x) => { if !f(&x, &best).is_lt() { best = x } },
+                None => { return Some(best) },
+            }
+        }
+    }
+
+    /// The item whose key `key` gives is least, the first of several equal ones (Rust's
+    /// `min_by_key`); each item's key is computed once.
+    fn min_by_key<K: Ord + forget + owned, F: Fn(&Self::Item) -> K>(
+        &mut self,
+        key: F,
+    ) -> Option<Self::Item> with Self::E, F::E where Self::Item: forget {
+        let best = self.next()?;
+        let bk = key(&best);
+        loop {
+            match self.next() {
+                Some(x) => {
+                    let k = key(&x);
+                    if k.cmp(&bk).is_lt() {
+                        best = x;
+                        bk = k
+                    }
+                },
+                None => { return Some(best) },
+            }
+        }
+    }
+
+    /// The item whose key is greatest, the last of several equal ones (Rust's `max_by_key`).
+    fn max_by_key<K: Ord + forget + owned, F: Fn(&Self::Item) -> K>(
+        &mut self,
+        key: F,
+    ) -> Option<Self::Item> with Self::E, F::E where Self::Item: forget {
+        let best = self.next()?;
+        let bk = key(&best);
+        loop {
+            match self.next() {
+                Some(x) => {
+                    let k = key(&x);
+                    if !k.cmp(&bk).is_lt() {
+                        best = x;
+                        bk = k
+                    }
+                },
+                None => { return Some(best) },
+            }
+        }
+    }
+
+    /// The first item `p` accepts, pulling no further; those before it are dropped.
+    fn find<P: Fn(&Self::Item) -> Bool>(&mut self, p: P) -> Option<Self::Item> with
+        Self::E,
+        P::E where Self::Item: forget {
+        loop {
+            match self.next() {
+                Some(x) => { if p(&x) { return Some(x) } },
+                None => { return None },
+            }
+        }
+    }
+
+    /// The first `Some` `f` answers for an item, pulling no further (Rust's `find_map`).
+    fn find_map<B, F: Fn(Self::Item) -> Option<B>>(&mut self, f: F) -> Option<B> with
+        Self::E,
+        F::E,
+    {
+        loop {
+            match self.next() {
+                Some(x) => { if let Some(y) = f(x) { return Some(y) } },
+                None => { return None },
+            }
+        }
+    }
+
+    /// The index, from 0, of the first item `p` accepts, pulling no further; `p` takes each item.
+    ///
+    /// The index carries no fact about the collection the items came from, so indexing with it is
+    /// refused (`R-EntryFact`); `find` answers the item itself:
+    ///
+    /// ```weir error R-EntryFact
+    /// fn main() -> Int {
+    ///     let v = [4, 7, 9];
+    ///     match v.iter().position(|x| *x > 5) {
+    ///         Some(i) => v[i],
+    ///         None => 0,
+    ///     }
+    /// }
+    /// ```
+    fn position<P: Fn(Self::Item) -> Bool>(&mut self, p: P) -> Option<usize> with Self::E, P::E {
+        let i = 0usize;
+        loop {
+            match self.next() {
+                Some(x) => { if p(x) { return Some(i) } },
+                None => { return None },
+            };
+            i +%= 1
+        }
+    }
+
+    /// The last item; `None` of an empty iterator. Every item before it is pulled and dropped:
+    /// O(n), where a double-ended iterator's `next_back()` takes the last in O(1).
+    fn last(&mut self) -> Option<Self::Item> with Self::E where Self::Item: forget {
+        let last = None;
+        loop {
+            match self.next() {
+                Some(x) => { last = Some(x) },
+                None => { return last },
+            }
+        }
+    }
+
+    /// The item at index `n` from 0, pulling no further; `None` if there are `n` items or
+    /// fewer. The `n` items before it are dropped.
+    fn nth(&mut self, n: usize) -> Option<Self::Item> with Self::E where Self::Item: forget {
+        let left = n;
+        loop {
+            match self.next() {
+                Some(x) => { if left == 0 { return Some(x) } },
+                None => { return None },
+            };
+            left -%= 1
+        }
+    }
+
+    /// Calls `f` on each item in order.
+    fn for_each<F: Fn(Self::Item)>(&mut self, f: F) with Self::E, F::E {
+        loop {
+            match self.next() {
+                Some(x) => f(x),
+                None => { return },
+            }
+        }
+    }
+
+    // Items are `copy`: two items of one iterator may share storage, which `plus` would take as
+    // distinct (R-Loan, Handing) if an item could write. `sum` and `product` halt as `+` and `*`
+    // do, with their message, where the checked op answers `None`; the `wrapping_` forms are `+%`
+    // and `*%` (decision 12640).
+    /// The items added; 0 of an empty iterator. Halts with "integer overflow" when the total
+    /// leaves the item type, as `+` does; `wrapping_sum` wraps instead.
+    ///
+    /// `100 + 28` leaves `i8`: `wrapping_sum` comes round to -128, and `sum` halts the run, as
+    /// the root's `Panic` handler does with every trap:
+    ///
+    /// ```weir
+    /// fn main() -> i8 with Panic {
+    ///     let over: [i8; 2] = [100, 28];
+    ///     let wrapped = over.iter().copied().wrapping_sum();
+    ///     if wrapped == -128 { event("wrapped") };
+    ///     over.iter().copied().sum()
+    /// }
+    ///
+    /// //> outcome: halt "integer overflow" at 5:5
+    /// //> trace: wrapped, fatal:integer overflow
+    /// ```
+    fn sum(&mut self) -> Self::Item with Self::E, Panic where Self::Item: Sum + copy {
+        let s = Self::Item::zero();
+        loop {
+            match self.next() {
+                Some(x) => {
+                    let Some(t) = s.checked_plus(x) else { Panic.panic("integer overflow") };
+                    s = t
+                },
+                None => { return s },
+            }
+        }
+    }
+
+    /// The items added, wrapping on overflow as `+%` does (a checksum, a hash); 0 of an empty
+    /// iterator.
+    fn wrapping_sum(&mut self) -> Self::Item with Self::E where Self::Item: Sum + copy {
+        let s = Self::Item::zero();
+        loop {
+            match self.next() {
+                Some(x) => { s = s.wrapping_plus(x) },
+                None => { return s },
+            }
+        }
+    }
+
+    /// The items multiplied; 1 of an empty iterator. Halts with "integer overflow" when the
+    /// product leaves the item type, as `*` does; `wrapping_product` wraps instead.
+    fn product(&mut self) -> Self::Item with Self::E, Panic where Self::Item: Product + copy {
+        let s = Self::Item::one();
+        loop {
+            match self.next() {
+                Some(x) => {
+                    let Some(t) = s.checked_times(x) else { Panic.panic("integer overflow") };
+                    s = t
+                },
+                None => { return s },
+            }
+        }
+    }
+
+    /// The items multiplied, wrapping on overflow as `*%` does; 1 of an empty iterator.
+    fn wrapping_product(&mut self) -> Self::Item with Self::E where Self::Item: Product + copy {
+        let s = Self::Item::one();
+        loop {
+            match self.next() {
+                Some(x) => { s = s.wrapping_times(x) },
+                None => { return s },
+            }
+        }
+    }
+
+    // Decision 10543. One allocation per doubling of the buffer, in the region the caller names
+    // (`let v: Buf<String> in ar = it.collect()`); an item may own memory, its drop then served
+    // by the `Alloc` (with its `Free`) the buffer grows under.
+    /// The items in order in a new buffer in region `r` (Rust's `collect::<Vec<_>>()`). Other
+    /// containers are built with their [`FromIterator`] impl: `Deque::from_iter(it)`.
+    ///
+    /// ```weir
+    /// use std::buf::{Buf};
+    ///
+    /// fn main() -> usize with Alloc {
+    ///     let words = ["apple", "fig", "banana", "kiwi"];
+    ///     let long: Buf<Str> = words.iter().copied().filter(|w| w.len() > 3).collect();
+    ///     long.len()
+    /// }
+    ///
+    /// //> outcome: value 3
+    /// //> trace:
+    /// ```
+    fn collect<r>(&mut self) -> Buf<Self::Item> in r with
+        Self::E,
+        Alloc in r where Self::Item: drops {Alloc} {
+        let b: Buf<Self::Item> in r = Buf::new();
+        loop {
+            match self.next() {
+                Some(x) => b.push(x),
+                None => { return b },
+            }
+        }
+    }
+
+    /// The items `p` accepts and the others, in order, in two new buffers in region `r` (Rust's
+    /// `partition`).
+    ///
+    /// The even numbers of 1 to 7 printed in order, and the number of odd ones answered:
+    ///
+    /// ```weir
+    /// use std::buf::{Buf};
+    /// use std::string::{println};
+    ///
+    /// fn main() -> usize with Alloc, Stdout {
+    ///     let (even, odd): (Buf<Int>, Buf<Int>) = (1..8).iter().partition(|x| *x % 2 == 0);
+    ///     for x in &even { println(x) };
+    ///     odd.len()
+    /// }
+    ///
+    /// //> 2
+    /// //> 4
+    /// //> 6
+    /// //> outcome: value 4
+    /// //> trace:
+    /// ```
+    fn partition<r, P: Fn(&Self::Item) -> Bool>(&mut self, p: P) -> (
+        Buf<Self::Item> in r,
+        Buf<Self::Item> in r,
+    ) with Self::E, P::E, Alloc in r where Self::Item: drops {Alloc} {
+        let yes: Buf<Self::Item> in r = Buf::new();
+        let no: Buf<Self::Item> in r = Buf::new();
+        loop {
+            match self.next() {
+                Some(x) => { if p(&x) { yes.push(x) } else { no.push(x) } },
+                None => { return (yes, no) },
+            }
+        }
+    }
+
+    /// Whether the two iterators hold equal items in the same order and end together (Rust's
+    /// `eq`), pulling no further than the first difference.
+    fn eq<J: Iterator<Item = Self::Item>>(&mut self, other: J) -> Bool with
+        Self::E,
+        J::E where Self::Item: Eq + forget {
+        let o = other;
+        loop {
+            match self.next() {
+                Some(x) => match o.next() {
+                    Some(y) => { if !x.eq(&y) { return false } },
+                    None => { return false },
+                },
+                None => {
+                    return match o.next() {
+                        Some(_) => false,
+                        None => true,
+                    }
+                },
+            }
+        }
+    }
+
+    /// How the items compare with `other`'s in order, lexicographically (Rust's `cmp`): at the
+    /// first unequal pair, its order; else the shorter is `Less`.
+    fn cmp<J: Iterator<Item = Self::Item>>(&mut self, other: J) -> Order with
+        Self::E,
+        J::E where Self::Item: Ord + forget {
+        let o = other;
+        loop {
+            match self.next() {
+                Some(x) => match o.next() {
+                    Some(y) => {
+                        let c = x.cmp(&y);
+                        if !c.is_eq() { return c }
+                    },
+                    None => { return Greater },
+                },
+                None => {
+                    return match o.next() {
+                        Some(_) => Less,
+                        None => Equal,
+                    }
+                },
+            }
+        }
+    }
+
+    /// Whether each item is at most the next by `Ord` (Rust's `is_sorted`), pulling no further
+    /// than the first that is not.
+    fn is_sorted(&mut self) -> Bool with Self::E where Self::Item: Ord + forget {
+        let Some(prev) = self.next() else { return true };
+        loop {
+            match self.next() {
+                Some(x) => {
+                    if x.cmp(&prev).is_lt() { return false };
+                    prev = x
+                },
+                None => { return true },
+            }
+        }
+    }
+
+    /// Whether `le(a, b)`, answering `a <= b`, holds for each item and the next (Rust's
+    /// `is_sorted_by`).
+    fn is_sorted_by<F: Fn(&Self::Item, &Self::Item) -> Bool>(&mut self, le: F) -> Bool with
+        Self::E,
+        F::E where Self::Item: forget {
+        let Some(prev) = self.next() else { return true };
+        loop {
+            match self.next() {
+                Some(x) => {
+                    if !le(&prev, &x) { return false };
+                    prev = x
+                },
+                None => { return true },
+            }
+        }
+    }
+
+    /// Whether the keys `key` gives the items are in ascending order (Rust's
+    /// `is_sorted_by_key`).
+    fn is_sorted_by_key<K: Ord + forget + owned, F: Fn(&Self::Item) -> K>(
+        &mut self,
+        key: F,
+    ) -> Bool with Self::E, F::E where Self::Item: forget {
+        let Some(first) = self.next() else { return true };
+        let prev = key(&first);
+        loop {
+            match self.next() {
+                Some(x) => {
+                    let k = key(&x);
+                    if k.cmp(&prev).is_lt() { return false };
+                    prev = k
+                },
+                None => { return true },
+            }
+        }
+    }
+}
+
+// Decision 10540. Weir's traits have no supertraits and no `where Self: …` bound on a provided
+// method, so the back end is a trait of its own, Rust's name and shape: it declares the `Item`
+// and row an `Iterator` impl of the same type does (each std impl writes the same ones; an
+// adapter needing both, `Rev`'s back end, is refused for a type whose two rows differ).
+/// An iterator that also pulls from the back (Rust's `DoubleEndedIterator`): `next_back` and
+/// `next` take from the two ends of what is left, which meet, so no item comes twice.
+/// `it.rev()` iterates backward; `for i in (0..n).iter().rev()` counts down.
+pub trait DoubleEndedIterator {
+    type Item;
+    /// What a pull from the back performs, as one from the front does.
+    row E;
+
+    /// Pulls the last item left, or `None` once the iterator is exhausted.
+    fn next_back(&mut self) -> Option<Self::Item> with Self::E;
+
+    /// The items from back to front: its `next` is this iterator's `next_back`.
+    fn rev(self) -> Rev<Self> {
+        Rev { inner: self }
+    }
+
+    /// The last item `p` accepts, pulling from the back no further; those after it are dropped.
+    fn rfind<P: Fn(&Self::Item) -> Bool>(&mut self, p: P) -> Option<Self::Item> with
+        Self::E,
+        P::E where Self::Item: forget {
+        loop {
+            match self.next_back() {
+                Some(x) => { if p(&x) { return Some(x) } },
+                None => { return None },
+            }
+        }
+    }
+
+    /// The item `n` from the back, from 0, pulling no further; `None` if there are `n` items or
+    /// fewer. The `n` items after it are dropped.
+    fn nth_back(&mut self, n: usize) -> Option<Self::Item> with Self::E where Self::Item: forget {
+        let left = n;
+        loop {
+            match self.next_back() {
+                Some(x) => { if left == 0 { return Some(x) } },
+                None => { return None },
+            };
+            left -%= 1
+        }
+    }
+
+    /// [`Iterator::fold`] from the back.
+    fn rfold<B, F: Fn(&mut B, Self::Item)>(&mut self, init: B, f: F) -> B with Self::E, F::E {
+        let acc = init;
+        loop {
+            match self.next_back() {
+                Some(x) => f(&mut acc, x),
+                None => { return acc },
+            }
+        }
+    }
+}
+
+/// An iterator that knows how many items are left (Rust's `ExactSizeIterator`): what
+/// `enumerate().rev()` and [`rposition`] need to number items from the back.
+pub trait ExactSizeIterator {
+    /// The number of items left. O(1).
+    fn len(&self) -> usize;
+}
+
+// A free function: as a method it would bound `Self` by both traits (Rust's `where Self:
+// ExactSizeIterator + DoubleEndedIterator`), which a provided method cannot (decision 10540).
+/// The index, from the front, of the last item `p` accepts, pulling from the back no further
+/// (Rust's `Iterator::rposition`): `rposition(v.iter(), |x| *x == 0)`.
+pub fn rposition<I: DoubleEndedIterator + ExactSizeIterator, P: Fn(I::Item) -> Bool>(
+    it: &mut I,
+    p: P,
+) -> Option<usize> with I::E, P::E {
+    let i = it.len();
+    loop {
+        match it.next_back() {
+            Some(x) => {
+                i -%= 1;
+                if p(x) { return Some(i) }
+            },
+            None => { return None },
+        }
+    }
+}
+
+/// The iterator `rev` returns: the items from back to front.
+pub struct Rev<I> {
+    inner: I,
+}
+
+impl<I: DoubleEndedIterator> Iterator for Rev<I> {
+    type Item = I::Item;
+
+    fn next(&mut self) -> Option<I::Item> with I::E {
+        self.inner.next_back()
+    }
+}
+
+impl<I: Iterator<Item = A> + DoubleEndedIterator<Item = A>, A> DoubleEndedIterator for Rev<I> {
+    type Item = A;
+
+    fn next_back(&mut self) -> Option<A> with I::E {
+        self.inner.next()
+    }
+}
+
+impl<I: ExactSizeIterator> ExactSizeIterator for Rev<I> {
+    fn len(&self) -> usize {
+        self.inner.len()
+    }
+}
+
+// Decision 10544: the adapters Rust has and std lacked. Each is lazy (a pull pulls its source
+// only as far as its own item needs) and owns its source, so an item it passes over is dropped
+// under its own row, its source's with its closure's, as `filter`'s is (decision 5352).
+/// The iterator `cloned` returns: a clone of each `&T` item.
+pub struct Cloned<I> {
+    inner: I,
+}
+
+impl<I: Iterator<Item = &T>, T: Clone> Iterator for Cloned<I> {
+    type Item = T;
+
+    fn next(&mut self) -> Option<T> with I::E, Alloc {
+        let x = self.inner.next()?;
+        Some(x.clone())
+    }
+}
+
+/// The iterator `filter_map` returns: the values the closure answers `Some` with.
+pub struct FilterMap<I, F> {
+    inner: I,
+    f: F,
+}
+
+impl<I: Iterator, F: Fn(I::Item) -> Option<B>, B> Iterator for FilterMap<I, F> {
+    type Item = B;
+
+    fn next(&mut self) -> Option<B> with I::E, F::E {
+        loop {
+            let x = self.inner.next()?;
+            if let Some(y) = (self.f)(x) { return Some(y) }
+        }
+    }
+}
+
+impl<I: DoubleEndedIterator, F: Fn(I::Item) -> Option<B>, B> DoubleEndedIterator for FilterMap<I, F> {
+    type Item = B;
+
+    fn next_back(&mut self) -> Option<B> with I::E, F::E {
+        loop {
+            let x = self.inner.next_back()?;
+            if let Some(y) = (self.f)(x) { return Some(y) }
+        }
+    }
+}
+
+// `cur` is the inner iterator being drained; an ended one is dropped before the next is made.
+/// The iterator `flat_map` returns: the items of each iterator the closure makes, in order.
+pub struct FlatMap<I, F, U> {
+    inner: I,
+    f: F,
+    cur: Option<U>,
+}
+
+impl<I: Iterator, F: Fn(I::Item) -> U, U: Iterator> Iterator for FlatMap<I, F, U> {
+    type Item = U::Item;
+
+    fn next(&mut self) -> Option<U::Item> with I::E, F::E, U::E {
+        loop {
+            if let Some(c) = &mut self.cur { if let Some(x) = c.next() { return Some(x) } };
+            let y = self.inner.next()?;
+            let _old = replace(&mut self.cur, Some((self.f)(y)));
+        }
+    }
+}
+
+/// The iterator `flatten` returns: the items of each item, itself an iterator, in order.
+pub struct Flatten<I, U> {
+    inner: I,
+    cur: Option<U>,
+}
+
+impl<I: Iterator<Item = U>, U: Iterator> Iterator for Flatten<I, U> {
+    type Item = U::Item;
+
+    fn next(&mut self) -> Option<U::Item> with I::E, U::E {
+        loop {
+            if let Some(c) = &mut self.cur { if let Some(x) = c.next() { return Some(x) } };
+            let y = self.inner.next()?;
+            let _old = replace(&mut self.cur, Some(y));
+        }
+    }
+}
+
+// `peeked` is `None` when nothing was looked at, `Some(x)` holding the source's next answer
+// (`Some(None)` when it had ended) when something was.
+/// The iterator `peekable` returns: its next item can be looked at first (`peek`).
+pub struct Peekable<I, A> {
+    inner: I,
+    peeked: Option<Option<A>>,
+}
+
+impl<I: Iterator<Item = A>, A> Iterator for Peekable<I, A> {
+    type Item = A;
+
+    fn next(&mut self) -> Option<A> with I::E {
+        match replace(&mut self.peeked, None) {
+            Some(x) => x,
+            None => self.inner.next(),
+        }
+    }
+}
+
+// `peek` stores the source's next answer over the `None` in `peeked`: that destroys a value of
+// `Option<Option<A>>` (W-ExplicitDrop wants it written as `replace`), whose glue an inherent
+// method charges its caller at `A`, so the items peeked at are `forget`, as a consumer's are
+// (G6). Pulling a `Peekable` of owned items is `Iterator`'s, so it takes any.
+impl<I: Iterator<Item = A>, A: forget> Peekable<I, A> {
+    /// The next item, left in place for `next` to take, or `None` at the end: pulls the source
+    /// at most once however often it is called.
+    ///
+    /// What `peek` answers borrows the iterator, so it ends at the next pull, and using it after
+    /// `next` is refused (`R-Loan`); copy it out first, with `.copied()`:
+    ///
+    /// ```weir error R-Loan
+    /// fn main() -> Int {
+    ///     let it = [1, 2].iter().copied().peekable();
+    ///     let first = it.peek();
+    ///     let _ = it.next();
+    ///     match first {
+    ///         Some(x) => *x,
+    ///         None => 0,
+    ///     }
+    /// }
+    /// ```
+    pub fn peek(&mut self) -> Option<&{self} A> with I::E {
+        if let None = &self.peeked {
+            let x = self.inner.next();
+            let _old = replace(&mut self.peeked, Some(x));
+        };
+        match &self.peeked {
+            Some(Some(x)) => Some(x),
+            _ => None,
+        }
+    }
+
+    /// The next item when `p` accepts it, else `None` with the item left in place (Rust's
+    /// `next_if`).
+    pub fn next_if<P: Fn(&A) -> Bool>(&mut self, p: P) -> Option<A> with I::E, P::E {
+        let take = match self.peek() {
+            Some(x) => p(&*x),
+            None => false,
+        };
+        if take { self.next() } else { None }
+    }
+}
+
+/// The iterator `scan` returns: what the closure answers with its state and each item, until
+/// its first `None`.
+pub struct Scan<I, S, F> {
+    inner: I,
+    state: S,
+    f: F,
+    done: Bool,
+}
+
+impl<I: Iterator, S, F: Fn(&mut S, I::Item) -> Option<B>, B> Iterator for Scan<I, S, F> {
+    type Item = B;
+
+    fn next(&mut self) -> Option<B> with I::E, F::E {
+        if self.done { return None };
+        let x = self.inner.next()?;
+        let y = (self.f)(&mut self.state, x);
+        if let None = &y { self.done = true };
+        y
+    }
+}
+
+/// The iterator `inspect` returns: the items unchanged, the closure called on each.
+pub struct Inspect<I, F> {
+    inner: I,
+    f: F,
+}
+
+impl<I: Iterator<Item = A>, F: Fn(&A), A> Iterator for Inspect<I, F> {
+    type Item = A;
+
+    fn next(&mut self) -> Option<A> with I::E, F::E {
+        let x = self.inner.next()?;
+        (self.f)(&x);
+        Some(x)
+    }
+}
+
+impl<I: DoubleEndedIterator<Item = A>, F: Fn(&A), A> DoubleEndedIterator for Inspect<I, F> {
+    type Item = A;
+
+    fn next_back(&mut self) -> Option<A> with I::E, F::E {
+        let x = self.inner.next_back()?;
+        (self.f)(&x);
+        Some(x)
+    }
+}
+
+impl<I: ExactSizeIterator, F> ExactSizeIterator for Inspect<I, F> {
+    fn len(&self) -> usize {
+        self.inner.len()
+    }
+}
+
+/// The iterator `map_while` returns: what the closure answers `Some` with, until its first
+/// `None`.
+pub struct MapWhile<I, F> {
+    inner: I,
+    f: F,
+    done: Bool,
+}
+
+impl<I: Iterator, F: Fn(I::Item) -> Option<B>, B> Iterator for MapWhile<I, F> {
+    type Item = B;
+
+    fn next(&mut self) -> Option<B> with I::E, F::E {
+        if self.done { return None };
+        let x = self.inner.next()?;
+        let y = (self.f)(x);
+        if let None = &y { self.done = true };
+        y
+    }
+}
+
+/// The iterator `fuse` returns: the items until the first `None`, then `None` for good.
+pub struct Fuse<I> {
+    inner: I,
+    done: Bool,
+}
+
+impl<I: Iterator> Iterator for Fuse<I> {
+    type Item = I::Item;
+
+    fn next(&mut self) -> Option<I::Item> with I::E {
+        if self.done { return None };
+        let x = self.inner.next();
+        if let None = &x { self.done = true };
+        x
+    }
+}
+
+// A free function: a provided method cannot require `Self::Item` to be a pair.
+/// The pairs' first parts and second parts, in order, in two new buffers in region `r` (Rust's
+/// `unzip`): `let (ks, vs) = unzip(&mut pairs.into_iter())`.
+///
+/// The names printed in order, and the numbers added:
+///
+/// ```weir
+/// use std::buf::{Buf};
+/// use std::iter::{unzip};
+/// use std::string::{println};
+///
+/// fn main() -> Int with Alloc, Panic, Stdout {
+///     let pairs: Buf<(Str, Int)> = Buf::from_slice(&[("a", 1), ("b", 2)]);
+///     let (names, nums): (Buf<Str>, Buf<Int>) = unzip(&mut pairs.into_iter());
+///     for n in &names { println(n) };
+///     nums.iter().copied().sum()
+/// }
+///
+/// //> a
+/// //> b
+/// //> outcome: value 3
+/// //> trace:
+/// ```
+pub fn unzip<r, I: Iterator<Item = (A, B)>, A: drops {Alloc}, B: drops {Alloc}>(it: &mut I) -> (
+    Buf<A> in r,
+    Buf<B> in r,
+) with I::E, Alloc in r {
+    let xs: Buf<A> in r = Buf::new();
+    let ys: Buf<B> in r = Buf::new();
+    loop {
+        match it.next() {
+            Some((x, y)) => {
+                xs.push(x);
+                ys.push(y)
+            },
+            None => { return (xs, ys) },
+        }
+    }
+}
+
+// A free function for `unzip`'s reason: a provided method cannot require `Self::Item` to be a
+// `Result`.
+/// The `Ok` items in order in a new buffer in region `r`, or the first `Err`, after which it
+/// pulls no more and destroys the items it had collected (Rust's `Iterator::try_collect`, and
+/// its `collect::<Result<Vec<_>, _>>()`): `let v = words.map(|w| parse(w)).try_collect()?;`.
+///
+/// The first `Err`, `-2`, is the answer, and `-3` is never pulled (`check` traces each pull):
+///
+/// ```weir
+/// use std::buf::{Buf};
+///
+/// fn check(x: Int) -> Result<Int, Int> {
+///     event("pulled");
+///     if x < 0 { Err(x) } else { Ok(x) }
+/// }
+///
+/// fn main() -> Int with Alloc {
+///     let all: Result<Buf<Int>, Int> = [1, -2, -3].iter().map(|x| check(*x)).try_collect();
+///     match all {
+///         Ok(_) => 0,
+///         Err(x) => x,
+///     }
+/// }
+///
+/// //> outcome: value -2
+/// //> trace: pulled, pulled
+/// ```
+pub fn try_collect<r, I: Iterator<Item = Result<T, E>>, T: drops {Alloc}, E>(
+    it: &mut I,
+) -> Result<Buf<T> in r, E> with I::E, Alloc in r {
+    let out: Buf<T> in r = Buf::new();
+    loop {
+        match it.next() {
+            Some(x) => out.push(x?),
+            None => { return Ok(out) },
+        }
+    }
+}
+
+// Decision 10543. `collect::<C>()` would need a method generic over the container it builds,
+// which a provided method's own type parameter's trait cannot be called through (a trait
+// method with type parameters of its own is resolved per impl), so a container's impl is
+// called by name: `Deque::from_iter(it)`, `String::from_iter(chars)`.
+/// Containers built from an iterator's items (Rust's `FromIterator`), in the region `r` the
+/// caller names: `Deque::from_iter(v.iter().copied())`. `Iterator::collect` builds a `Buf`.
+/// `HashMap`, `HashSet`, `BTreeMap`, `BTreeSet` and `BinaryHeap` have an inherent `from_iter`
+/// of the same spelling instead: an impl whose element type needs `Hash`, `Eq` or `Ord` is
+/// R-Canon, this trait having no op whose row their capabilities fit in.
+pub trait FromIterator<A> {
+    /// The container holding `iter`'s items in order.
+    fn from_iter<I: Iterator<Item = A> + drops {Alloc}, r>(iter: I) -> Self with I::E, Alloc in r;
+}
+
+impl<T: drops {Alloc}> FromIterator<T> for Buf<T> {
+    fn from_iter<I: Iterator<Item = T> + drops {Alloc}, r>(iter: I) -> Buf<T> in r with
+        I::E,
+        Alloc in r,
+    {
+        let it = iter;
+        it.collect()
+    }
+}
+
+/// The iterator `map` returns: each item passed through the closure.
+pub struct Map<I, F> {
+    inner: I,
+    f: F,
+}
+
+impl<I: Iterator, F: Fn(I::Item) -> B, B> Iterator for Map<I, F> {
+    type Item = B;
+
+    fn next(&mut self) -> Option<B> with I::E, F::E {
+        let x = self.inner.next()?;
+        Some((self.f)(x))
+    }
+}
+
+/// The iterator `copied` returns: a copy of each `&T` item of the iterator before it.
+pub struct Copied<I> {
+    inner: I,
+}
+
+impl<I: Iterator<Item = &T>, T: copy> Iterator for Copied<I> {
+    type Item = T;
+
+    fn next(&mut self) -> Option<T> with I::E {
+        let x = self.inner.next()?;
+        Some(*x)
+    }
+}
+
+/// The iterator `filter` returns: the items the predicate accepts, others dropped.
+pub struct Filter<I, P> {
+    inner: I,
+    p: P,
+}
+
+impl<I: Iterator<Item = A>, P: Fn(&A) -> Bool, A> Iterator for Filter<I, P> {
+    type Item = A;
+
+    fn next(&mut self) -> Option<A> with I::E, P::E {
+        loop {
+            let Some(x) = self.inner.next() else { return None };
+            if (self.p)(&x) { return Some(x) }
+        }
+    }
+}
+
+/// The iterator `enumerate` returns: each item paired with its index from 0, as `(index, item)`.
+pub struct Enumerate<I> {
+    inner: I,
+    i: usize,
+}
+
+impl<I: Iterator<Item = A>, A> Iterator for Enumerate<I> {
+    type Item = (usize, A);
+
+    fn next(&mut self) -> Option<(usize, A)> with I::E {
+        let x = self.inner.next()?;
+        let i = self.i;
+        self.i = i +% 1;
+        Some((i, x))
+    }
+}
+
+// Ends with the shorter source: an item of `a` pulled when `b` has ended is dropped.
+/// The iterator `zip` returns: items of both sources pulled in step, ending with the shorter.
+pub struct Zip<A, B> {
+    a: A,
+    b: B,
+}
+
+impl<A: Iterator<Item = X>, B: Iterator<Item = Y>, X, Y> Iterator for Zip<A, B> {
+    type Item = (X, Y);
+
+    fn next(&mut self) -> Option<(X, Y)> with A::E, B::E {
+        let x = self.a.next()?;
+        let y = self.b.next()?;
+        Some((x, y))
+    }
+}
+
+/// The iterator `take` returns: at most the first `n` items.
+pub struct Take<I> {
+    inner: I,
+    left: usize,
+}
+
+impl<I: Iterator> Iterator for Take<I> {
+    type Item = I::Item;
+
+    fn next(&mut self) -> Option<I::Item> with I::E {
+        if self.left == 0 { return None };
+        self.left -%= 1;
+        self.inner.next()
+    }
+}
+
+// Drops its first `n` items at the first pull.
+/// The iterator `skip` returns: all items after the first `n`, which it drops at the first pull.
+pub struct Skip<I> {
+    inner: I,
+    n: usize,
+}
+
+impl<I: Iterator<Item = A>, A> Iterator for Skip<I> {
+    type Item = A;
+
+    fn next(&mut self) -> Option<A> with I::E {
+        loop {
+            if self.n == 0 { return self.inner.next() };
+            self.n -%= 1;
+            match self.inner.next() {
+                Some(_) => {},
+                None => { return None },
+            }
+        }
+    }
+}
+
+// `a`'s items, then `b`'s.
+/// The iterator `chain` returns: the first source's items, then the second's.
+pub struct Chain<A, B> {
+    a: A,
+    b: B,
+    first: Bool,
+}
+
+impl<A: Iterator, B: Iterator<Item = A::Item>> Iterator for Chain<A, B> {
+    type Item = A::Item;
+
+    fn next(&mut self) -> Option<A::Item> with A::E, B::E {
+        if self.first {
+            match self.a.next() {
+                Some(x) => { return Some(x) },
+                None => { self.first = false },
+            }
+        };
+        self.b.next()
+    }
+}
+
+/// The iterator `take_while` returns: the items before the first the predicate rejects.
+pub struct TakeWhile<I, P> {
+    inner: I,
+    p: P,
+    done: Bool,
+}
+
+impl<I: Iterator<Item = A>, P: Fn(&A) -> Bool, A> Iterator for TakeWhile<I, P> {
+    type Item = A;
+
+    fn next(&mut self) -> Option<A> with I::E, P::E {
+        if self.done { return None };
+        match self.inner.next() {
+            Some(x) if (self.p)(x) => Some(x),
+            Some(_) => {
+                self.done = true;
+                None
+            },
+            None => None,
+        }
+    }
+}
+
+/// The iterator `skip_while` returns: the items from the first the predicate rejects on.
+pub struct SkipWhile<I, P> {
+    inner: I,
+    p: P,
+    skipping: Bool,
+}
+
+impl<I: Iterator<Item = A>, P: Fn(&A) -> Bool, A> Iterator for SkipWhile<I, P> {
+    type Item = A;
+
+    fn next(&mut self) -> Option<A> with I::E, P::E {
+        loop {
+            match self.inner.next() {
+                Some(x) => {
+                    if !self.skipping { return Some(x) };
+                    if !(self.p)(&x) {
+                        self.skipping = false;
+                        return Some(x)
+                    }
+                },
+                None => { return None },
+            }
+        }
+    }
+}
+
+// `gap` is the step less one: the items dropped before each pull but the first.
+/// The iterator `step_by` returns: the first item, then every `n`th after it.
+pub struct StepBy<I> {
+    inner: I,
+    gap: usize,
+    first: Bool,
+}
+
+impl<I: Iterator<Item = A>, A> Iterator for StepBy<I> {
+    type Item = A;
+
+    fn next(&mut self) -> Option<A> with I::E {
+        if self.first {
+            self.first = false;
+            return self.inner.next()
+        };
+        let left = self.gap;
+        loop {
+            if left == 0 { return self.inner.next() };
+            left -%= 1;
+            match self.inner.next() {
+                Some(_) => {},
+                None => { return None },
+            }
+        }
+    }
+}
+
+// The adapters' back ends and lengths (decision 10540): where the source has one, an adapter
+// that keeps the order of its items pulls from the back as from the front, and one that keeps
+// their number answers its source's `len`. `Enumerate` numbers an item from the back by what is
+// left, so its back end needs its source's length.
+impl<I: DoubleEndedIterator, F: Fn(I::Item) -> B, B> DoubleEndedIterator for Map<I, F> {
+    type Item = B;
+
+    fn next_back(&mut self) -> Option<B> with I::E, F::E {
+        let x = self.inner.next_back()?;
+        Some((self.f)(x))
+    }
+}
+
+impl<I: ExactSizeIterator, F> ExactSizeIterator for Map<I, F> {
+    fn len(&self) -> usize {
+        self.inner.len()
+    }
+}
+
+impl<I: DoubleEndedIterator<Item = &T>, T: copy> DoubleEndedIterator for Copied<I> {
+    type Item = T;
+
+    fn next_back(&mut self) -> Option<T> with I::E {
+        let x = self.inner.next_back()?;
+        Some(*x)
+    }
+}
+
+impl<I: ExactSizeIterator> ExactSizeIterator for Copied<I> {
+    fn len(&self) -> usize {
+        self.inner.len()
+    }
+}
+
+impl<I: DoubleEndedIterator<Item = A>, P: Fn(&A) -> Bool, A> DoubleEndedIterator for Filter<I, P> {
+    type Item = A;
+
+    fn next_back(&mut self) -> Option<A> with I::E, P::E {
+        loop {
+            let Some(x) = self.inner.next_back() else { return None };
+            if (self.p)(&x) { return Some(x) }
+        }
+    }
+}
+
+impl<I: DoubleEndedIterator<Item = A> + ExactSizeIterator, A> DoubleEndedIterator for Enumerate<I> {
+    type Item = (usize, A);
+
+    fn next_back(&mut self) -> Option<(usize, A)> with I::E {
+        let x = self.inner.next_back()?;
+        Some((self.i +% self.inner.len(), x))
+    }
+}
+
+impl<I: ExactSizeIterator> ExactSizeIterator for Enumerate<I> {
+    fn len(&self) -> usize {
+        self.inner.len()
+    }
+}
+
+impl<A: DoubleEndedIterator, B: DoubleEndedIterator<Item = A::Item>> DoubleEndedIterator for Chain<A, B> {
+    type Item = A::Item;
+
+    fn next_back(&mut self) -> Option<A::Item> with A::E, B::E {
+        match self.b.next_back() {
+            Some(x) => Some(x),
+            None => self.a.next_back(),
+        }
+    }
+}
+
+impl<A: ExactSizeIterator, B: ExactSizeIterator> ExactSizeIterator for Zip<A, B> {
+    fn len(&self) -> usize {
+        let a = self.a.len();
+        let b = self.b.len();
+        if a < b { a } else { b }
+    }
+}
+
+impl<I: ExactSizeIterator> ExactSizeIterator for Take<I> {
+    fn len(&self) -> usize {
+        let n = self.inner.len();
+        if n < self.left { n } else { self.left }
+    }
+}
+
+impl<I: ExactSizeIterator> ExactSizeIterator for Skip<I> {
+    fn len(&self) -> usize {
+        self.inner.len().saturating_sub(self.n)
+    }
+}
+
+// The integers `sum` and `wrapping_sum` add (decision 12640). `sum` halts with "integer overflow"
+// where `checked_plus` answers `None`, as `+` would, and `wrapping_sum` adds by `+%`. Each op's row
+// is empty: a trait capability's row is its ops' together, so a `plus` with `Panic` would put
+// `Panic` in `wrapping_sum`'s row too. Floats have no impl: their `+` neither traps nor wraps, so a
+// float total is a `fold`.
+/// Integer types `sum` and `wrapping_sum` can add.
+pub trait Sum {
+    /// The sum of no items.
+    fn zero() -> Self;
+    /// `self + o`, or `None` when it leaves the type (`checked_add`).
+    fn checked_plus(self, o: Self) -> Option<Self>;
+    /// `self +% o`, wrapping on overflow.
+    fn wrapping_plus(self, o: Self) -> Self;
+}
+
+impl Sum for Int {
+    fn zero() -> Int {
+        0
+    }
+
+    fn checked_plus(self, o: Int) -> Option<Int> {
+        self.checked_add(o)
+    }
+
+    fn wrapping_plus(self, o: Int) -> Int {
+        self +% o
+    }
+}
+
+impl Sum for i8 {
+    fn zero() -> i8 {
+        0i8
+    }
+
+    fn checked_plus(self, o: i8) -> Option<i8> {
+        self.checked_add(o)
+    }
+
+    fn wrapping_plus(self, o: i8) -> i8 {
+        self +% o
+    }
+}
+
+impl Sum for i16 {
+    fn zero() -> i16 {
+        0i16
+    }
+
+    fn checked_plus(self, o: i16) -> Option<i16> {
+        self.checked_add(o)
+    }
+
+    fn wrapping_plus(self, o: i16) -> i16 {
+        self +% o
+    }
+}
+
+impl Sum for i32 {
+    fn zero() -> i32 {
+        0i32
+    }
+
+    fn checked_plus(self, o: i32) -> Option<i32> {
+        self.checked_add(o)
+    }
+
+    fn wrapping_plus(self, o: i32) -> i32 {
+        self +% o
+    }
+}
+
+impl Sum for i64 {
+    fn zero() -> i64 {
+        0i64
+    }
+
+    fn checked_plus(self, o: i64) -> Option<i64> {
+        self.checked_add(o)
+    }
+
+    fn wrapping_plus(self, o: i64) -> i64 {
+        self +% o
+    }
+}
+
+impl Sum for isize {
+    fn zero() -> isize {
+        0isize
+    }
+
+    fn checked_plus(self, o: isize) -> Option<isize> {
+        self.checked_add(o)
+    }
+
+    fn wrapping_plus(self, o: isize) -> isize {
+        self +% o
+    }
+}
+
+impl Sum for u8 {
+    fn zero() -> u8 {
+        0u8
+    }
+
+    fn checked_plus(self, o: u8) -> Option<u8> {
+        self.checked_add(o)
+    }
+
+    fn wrapping_plus(self, o: u8) -> u8 {
+        self +% o
+    }
+}
+
+impl Sum for u16 {
+    fn zero() -> u16 {
+        0u16
+    }
+
+    fn checked_plus(self, o: u16) -> Option<u16> {
+        self.checked_add(o)
+    }
+
+    fn wrapping_plus(self, o: u16) -> u16 {
+        self +% o
+    }
+}
+
+impl Sum for u32 {
+    fn zero() -> u32 {
+        0u32
+    }
+
+    fn checked_plus(self, o: u32) -> Option<u32> {
+        self.checked_add(o)
+    }
+
+    fn wrapping_plus(self, o: u32) -> u32 {
+        self +% o
+    }
+}
+
+impl Sum for u64 {
+    fn zero() -> u64 {
+        0u64
+    }
+
+    fn checked_plus(self, o: u64) -> Option<u64> {
+        self.checked_add(o)
+    }
+
+    fn wrapping_plus(self, o: u64) -> u64 {
+        self +% o
+    }
+}
+
+impl Sum for usize {
+    fn zero() -> usize {
+        0usize
+    }
+
+    fn checked_plus(self, o: usize) -> Option<usize> {
+        self.checked_add(o)
+    }
+
+    fn wrapping_plus(self, o: usize) -> usize {
+        self +% o
+    }
+}
+
+// The integers `product` and `wrapping_product` multiply, as `Sum`'s add.
+/// Integer types `product` and `wrapping_product` can multiply.
+pub trait Product {
+    /// The product of no items.
+    fn one() -> Self;
+    /// `self * o`, or `None` when it leaves the type (`checked_mul`).
+    fn checked_times(self, o: Self) -> Option<Self>;
+    /// `self *% o`, wrapping on overflow.
+    fn wrapping_times(self, o: Self) -> Self;
+}
+
+impl Product for Int {
+    fn one() -> Int {
+        1
+    }
+
+    fn checked_times(self, o: Int) -> Option<Int> {
+        self.checked_mul(o)
+    }
+
+    fn wrapping_times(self, o: Int) -> Int {
+        self *% o
+    }
+}
+
+impl Product for i8 {
+    fn one() -> i8 {
+        1i8
+    }
+
+    fn checked_times(self, o: i8) -> Option<i8> {
+        self.checked_mul(o)
+    }
+
+    fn wrapping_times(self, o: i8) -> i8 {
+        self *% o
+    }
+}
+
+impl Product for i16 {
+    fn one() -> i16 {
+        1i16
+    }
+
+    fn checked_times(self, o: i16) -> Option<i16> {
+        self.checked_mul(o)
+    }
+
+    fn wrapping_times(self, o: i16) -> i16 {
+        self *% o
+    }
+}
+
+impl Product for i32 {
+    fn one() -> i32 {
+        1i32
+    }
+
+    fn checked_times(self, o: i32) -> Option<i32> {
+        self.checked_mul(o)
+    }
+
+    fn wrapping_times(self, o: i32) -> i32 {
+        self *% o
+    }
+}
+
+impl Product for i64 {
+    fn one() -> i64 {
+        1i64
+    }
+
+    fn checked_times(self, o: i64) -> Option<i64> {
+        self.checked_mul(o)
+    }
+
+    fn wrapping_times(self, o: i64) -> i64 {
+        self *% o
+    }
+}
+
+impl Product for isize {
+    fn one() -> isize {
+        1isize
+    }
+
+    fn checked_times(self, o: isize) -> Option<isize> {
+        self.checked_mul(o)
+    }
+
+    fn wrapping_times(self, o: isize) -> isize {
+        self *% o
+    }
+}
+
+impl Product for u8 {
+    fn one() -> u8 {
+        1u8
+    }
+
+    fn checked_times(self, o: u8) -> Option<u8> {
+        self.checked_mul(o)
+    }
+
+    fn wrapping_times(self, o: u8) -> u8 {
+        self *% o
+    }
+}
+
+impl Product for u16 {
+    fn one() -> u16 {
+        1u16
+    }
+
+    fn checked_times(self, o: u16) -> Option<u16> {
+        self.checked_mul(o)
+    }
+
+    fn wrapping_times(self, o: u16) -> u16 {
+        self *% o
+    }
+}
+
+impl Product for u32 {
+    fn one() -> u32 {
+        1u32
+    }
+
+    fn checked_times(self, o: u32) -> Option<u32> {
+        self.checked_mul(o)
+    }
+
+    fn wrapping_times(self, o: u32) -> u32 {
+        self *% o
+    }
+}
+
+impl Product for u64 {
+    fn one() -> u64 {
+        1u64
+    }
+
+    fn checked_times(self, o: u64) -> Option<u64> {
+        self.checked_mul(o)
+    }
+
+    fn wrapping_times(self, o: u64) -> u64 {
+        self *% o
+    }
+}
+
+impl Product for usize {
+    fn one() -> usize {
+        1usize
+    }
+
+    fn checked_times(self, o: usize) -> Option<usize> {
+        self.checked_mul(o)
+    }
+
+    fn wrapping_times(self, o: usize) -> usize {
+        self *% o
+    }
+}
+
+// The integers a range steps over. `succ` is called only on a value `before` some other, so it
+// never wraps.
+/// Integer types a range steps over.
+pub trait Step {
+    /// Whether `self` is less than `o`.
+    fn before(&self, o: &Self) -> Bool;
+    /// The next value, `self + 1`; ranges call it only below their end, so it never wraps.
+    fn succ(self) -> Self;
+    /// The value before, `self - 1`; ranges call it only above their start, so it never wraps.
+    fn pred(self) -> Self;
+}
+
+impl Step for Int {
+    fn before(&self, o: &Int) -> Bool {
+        *self < *o
+    }
+
+    fn succ(self) -> Int {
+        self +% 1
+    }
+
+    fn pred(self) -> Int {
+        self -% 1
+    }
+}
+
+impl Step for i8 {
+    fn before(&self, o: &i8) -> Bool {
+        *self < *o
+    }
+
+    fn succ(self) -> i8 {
+        self +% 1i8
+    }
+
+    fn pred(self) -> i8 {
+        self -% 1i8
+    }
+}
+
+impl Step for i16 {
+    fn before(&self, o: &i16) -> Bool {
+        *self < *o
+    }
+
+    fn succ(self) -> i16 {
+        self +% 1i16
+    }
+
+    fn pred(self) -> i16 {
+        self -% 1i16
+    }
+}
+
+impl Step for i32 {
+    fn before(&self, o: &i32) -> Bool {
+        *self < *o
+    }
+
+    fn succ(self) -> i32 {
+        self +% 1i32
+    }
+
+    fn pred(self) -> i32 {
+        self -% 1i32
+    }
+}
+
+impl Step for i64 {
+    fn before(&self, o: &i64) -> Bool {
+        *self < *o
+    }
+
+    fn succ(self) -> i64 {
+        self +% 1i64
+    }
+
+    fn pred(self) -> i64 {
+        self -% 1i64
+    }
+}
+
+impl Step for isize {
+    fn before(&self, o: &isize) -> Bool {
+        *self < *o
+    }
+
+    fn succ(self) -> isize {
+        self +% 1isize
+    }
+
+    fn pred(self) -> isize {
+        self -% 1isize
+    }
+}
+
+impl Step for u8 {
+    fn before(&self, o: &u8) -> Bool {
+        *self < *o
+    }
+
+    fn succ(self) -> u8 {
+        self +% 1u8
+    }
+
+    fn pred(self) -> u8 {
+        self -% 1u8
+    }
+}
+
+impl Step for u16 {
+    fn before(&self, o: &u16) -> Bool {
+        *self < *o
+    }
+
+    fn succ(self) -> u16 {
+        self +% 1u16
+    }
+
+    fn pred(self) -> u16 {
+        self -% 1u16
+    }
+}
+
+impl Step for u32 {
+    fn before(&self, o: &u32) -> Bool {
+        *self < *o
+    }
+
+    fn succ(self) -> u32 {
+        self +% 1u32
+    }
+
+    fn pred(self) -> u32 {
+        self -% 1u32
+    }
+}
+
+impl Step for u64 {
+    fn before(&self, o: &u64) -> Bool {
+        *self < *o
+    }
+
+    fn succ(self) -> u64 {
+        self +% 1u64
+    }
+
+    fn pred(self) -> u64 {
+        self -% 1u64
+    }
+}
+
+impl Step for usize {
+    fn before(&self, o: &usize) -> Bool {
+        *self < *o
+    }
+
+    fn succ(self) -> usize {
+        self +% 1
+    }
+
+    fn pred(self) -> usize {
+        self -% 1
+    }
+}
+
+// `start..end`, a `copy` value and not an iterator (Rust RFC 3550's fix): `.iter()` makes one,
+// so a range is iterated any number of times. `for i in a..b` stays the counted loop.
+/// The half-open range `start..end`: a `copy` value, not an iterator; `iter` makes one, any number of times.
+pub struct Range<T: copy>: copy {
+    pub start: T,
+    pub end: T,
+}
+
+// `start..=end`.
+/// The closed range `start..=end`: a `copy` value; `iter` makes an iterator.
+pub struct RangeInclusive<T: copy>: copy {
+    pub start: T,
+    pub end: T,
+}
+
+// The form `a..b` (surface.md §5).
+/// The range `start..end`, as written `a..b`.
+pub fn range<T: copy>(start: T, end: T) -> Range<T> {
+    Range { start, end }
+}
+
+// The form `a..=b`.
+/// The range `start..=end`, as written `a..=b`.
+pub fn range_inclusive<T: copy>(start: T, end: T) -> RangeInclusive<T> {
+    RangeInclusive { start, end }
+}
+
+/// The iterator over a `Range`: `start` up to, not including, `end`; empty if `end` is not above `start`.
+pub struct RangeIter<T: copy> {
+    cur: T,
+    end: T,
+}
+
+// `done` once `end` itself is pulled, so `end` may be the type's maximum.
+/// The iterator over a `RangeInclusive`: `start` through `end`, which may be the type's maximum.
+pub struct RangeInclusiveIter<T: copy> {
+    cur: T,
+    end: T,
+    done: Bool,
+}
+
+impl<T: Step + copy> Range<T> {
+    /// An iterator from `start` up to, not including, `end`.
+    pub fn iter(self) -> RangeIter<T> {
+        RangeIter { cur: self.start, end: self.end }
+    }
+}
+
+impl<T: Step + copy> RangeInclusive<T> {
+    /// An iterator from `start` through `end`.
+    pub fn iter(self) -> RangeInclusiveIter<T> {
+        RangeInclusiveIter { cur: self.start, end: self.end, done: false }
+    }
+}
+
+impl<T: Step + copy> Iterator for RangeIter<T> {
+    type Item = T;
+
+    fn next(&mut self) -> Option<T> {
+        let x = self.cur;
+        if x.before(&self.end) {
+            self.cur = x.succ();
+            Some(x)
+        } else {
+            None
+        }
+    }
+}
+
+impl<T: Step + copy> Iterator for RangeInclusiveIter<T> {
+    type Item = T;
+
+    fn next(&mut self) -> Option<T> {
+        if self.done { return None };
+        let x = self.cur;
+        if x.before(&self.end) {
+            self.cur = x.succ()
+        } else {
+            self.done = true;
+            if self.end.before(&x) { return None }
+        };
+        Some(x)
+    }
+}
+
+impl<T: Step + copy> DoubleEndedIterator for RangeIter<T> {
+    type Item = T;
+
+    fn next_back(&mut self) -> Option<T> {
+        if self.cur.before(&self.end) {
+            self.end = self.end.pred();
+            Some(self.end)
+        } else {
+            None
+        }
+    }
+}
+
+impl<T: Step + copy> DoubleEndedIterator for RangeInclusiveIter<T> {
+    type Item = T;
+
+    fn next_back(&mut self) -> Option<T> {
+        if self.done { return None };
+        let x = self.end;
+        if self.cur.before(&x) {
+            self.end = x.pred()
+        } else {
+            self.done = true;
+            if x.before(&self.cur) { return None }
+        };
+        Some(x)
+    }
+}

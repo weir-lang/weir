@@ -1,0 +1,41 @@
+// reclaimer: the retirement bench's loop over the library, `std::retire::Reclaimer` (decision 9075).
+//
+// Each of ROUNDS rounds allocates BATCH nodes, each owning a `Buf<u8>` of SIZE bytes, retires
+// them into a reclaimer of BATCH slots (`retire_or_abort`, a row of `Process` only: no
+// allocation, no destructor), then calls `b.reclaim()`: each node's destructor (one `free`
+// each) runs on this thread, first retired first, and the slots are kept for the next round.
+// `run.sh` builds it beside `inline.weir` (no deferral) at these constants and compares their
+// instructions.
+use std::buf::Buf;
+use std::retire::{Reclaimer};
+
+const ROUNDS: Int = 20000;
+const BATCH: Int = 256;
+const SIZE: usize = 64;
+
+struct Node: destruct {
+    key: Int,
+    data: Buf<u8>,
+}
+
+fn make(k: Int) -> Node with Alloc {
+    let d = Buf::with_capacity(SIZE);
+    d.push(1);
+    Node { key: k, data: d }
+}
+
+fn main() -> Int with Alloc, Free, Panic, Process {
+    let b: Reclaimer<Node> = Reclaimer::new(BATCH.wrap::<usize>());
+    let sum = 0;
+    for _ in 0..ROUNDS {
+        for i in 0..BATCH {
+            let n = make(i);
+            sum += n.key;
+            b.retire_or_abort(n)
+        };
+        b.reclaim()
+    }
+    sum
+}
+
+//> outcome: value 652800000

@@ -1,0 +1,214 @@
+// std::json's value API: lookups by key, position and RFC 6901 pointer, changes in place, the
+// object's map, equality, cloning, `Debug` as serde_json writes it, serde's error vocabulary,
+// and the same calls building and reading a value in an arena. Expected texts are serde_json
+// 1.0.154's (`{:?}` of a `Value`, `Value::pointer`), recorded by a Rust program over the crate.
+use std::json::{Json, Map, Error, DataError, Expected, Unexpected, from_slice, to_string};
+use std::debug::{push_debug};
+use std::string::{String, println};
+use std::test::{assert, assert_eq, assert_err, assert_ok};
+
+// A value found by pointer, shown as serde_json's `Debug` writes it.
+fn main() with Alloc, Free, Stdout {
+    let Ok(v) = from_slice(b"{\"a\":[{\"b\":[1.5,\"x\"]}]}") else { return };
+    let s = String::new();
+    if let Some(x) = v.pointer(b"/a/0/b") { push_debug(&mut s, x) };
+    println(&s);
+}
+
+#[test]
+fn values_compare_and_look_up() with Alloc, Free, Panic {
+    let a = assert_ok(
+        from_slice(b"{\"x\":{\"y\":[1,{\"z~/\":true}]},\"s\":\"t\",\"\":0,\"a/b\":1,\"m~n\":2}"),
+    );
+    let b = assert_ok(
+        from_slice(
+            b"{ \"s\" : \"t\", \"x\" : { \"y\" : [ 1, { \"z~/\" : true } ] }, \"m~n\": 2, \"a/b\": 1, \"\": 0 }",
+        ),
+    );
+    assert(a == b, "the same value, other spacing and order");
+    assert_eq(a.pointer(b"/x/y/1/z~0~1").expect("pointer").as_bool(), Some(true));
+    assert(a.pointer(b"/x/y/01").is_none(), "no leading zero");
+    assert(a.pointer(b"/x/y/+1").is_none(), "no sign");
+    assert(a.pointer(b"/x/y/2").is_none(), "past the end");
+    assert(a.pointer(b"x").is_none(), "no leading slash");
+    assert(a.pointer(b"").expect("root") == &a, "the empty pointer is the value");
+    assert_eq(a.pointer(b"/").expect("the empty key").as_u64(), Some(0u64));
+    assert_eq(a.pointer(b"/a~1b").expect("a/b").as_u64(), Some(1u64));
+    assert_eq(a.pointer(b"/m~0n").expect("m~n").as_u64(), Some(2u64));
+    assert_eq(a.get(b"s").expect("s").as_str().expect("a string").as_bytes(), b"t");
+    assert(a.get(b"nope").is_none(), "no such key");
+    assert(a.at(0).is_none(), "an object has no positions");
+    assert_eq(a.as_object().expect("object").len(), 5);
+}
+
+#[test]
+fn values_change_in_place() with Alloc, Free, Panic {
+    let v = assert_ok(from_slice(b"{\"a\":[1,2],\"b\":{\"c\":null}}"));
+    let slot = v.pointer_mut(b"/a/1").expect("a/1");
+    let one = replace(slot, Json::from_u64(5));
+    assert_eq(one.as_u64(), Some(2u64));
+    let c = v.get_mut(b"b").expect("b").get_mut(b"c").expect("c");
+    let c0 = replace(c, Json::Bool(false));
+    assert(c0.is_null(), "c was null");
+    assert(v.at_mut(0).is_none(), "an object has no positions");
+    let old = v.pointer_mut(b"/a/0").expect("a/0").take();
+    assert_eq(old.as_u64(), Some(1u64));
+    let s = assert_ok(to_string(&v));
+    assert_eq(s.as_bytes(), b"{\"a\":[null,5],\"b\":{\"c\":false}}");
+    let c = v.clone();
+    assert(c == v, "a clone is equal");
+    let m = v.as_object_mut().expect("object");
+    let removed = m.remove(b"a").expect("removed");
+    assert(removed.is_array(), "the array came out");
+    assert(!m.contains_key(b"a"), "a is gone");
+    assert(!(c == v), "the clone kept it");
+}
+
+#[test]
+fn a_map_keeps_keys_in_byte_order() with Alloc, Free, Panic {
+    let m = Map::new();
+    m.insert(String::from_str("b"), Json::from_u64(1));
+    m.insert(String::from_str("a"), Json::str("x"));
+    let old = m.insert(String::from_str("b"), Json::from_i64(-2));
+    assert_eq(old.expect("replaced").as_u64(), Some(1u64));
+    let keys = String::new();
+    for k in m.keys() { keys.push_string(k) };
+    assert_eq(keys.as_bytes(), b"ab");
+    let o = Json::Object(m);
+    let s = String::new();
+    s.push_fmt(&o);
+    assert_eq(s.as_bytes(), b"{\"a\":\"x\",\"b\":-2}");
+}
+
+#[test]
+fn a_map_gets_or_inserts() with Alloc, Free, Panic {
+    let m = Map::new();
+    m.insert(String::from_str("a"), Json::from_u64(1));
+    let hit = m.get_or_insert(String::from_str("a"), Json::from_u64(9));
+    assert_eq(hit.as_u64(), Some(1u64));
+    let _ = replace(hit, Json::from_u64(2));
+    let made = 0;
+    let w = m.get_or_insert_with(String::from_str("b"), || {
+        made += 1;
+        Json::from_u64(3)
+    });
+    let _ = replace(w, Json::from_u64(4));
+    let again = m.get_or_insert_with(String::from_str("b"), || {
+        made += 1;
+        Json::Null
+    });
+    assert_eq(again.as_u64(), Some(4u64));
+    assert_eq(made, 1);
+    assert_eq(m.get(b"a").and_then(|j| j.as_u64()), Some(2u64));
+    assert_eq(m.len(), 2);
+}
+
+#[test]
+fn debug_writes_as_serde_json_does() with Alloc, Free, Panic {
+    let v = assert_ok(from_slice(b"{\"a\":[null,true,1,-1,1.5,\"q\\\"\"],\"b\":{}}"));
+    let s = String::new();
+    push_debug(&mut s, &v);
+    assert_eq(
+        s.as_bytes(),
+        b"Object {\"a\": Array [Null, Bool(true), Number(1), Number(-1), Number(1.5), String(\"q\\\"\")], \"b\": Object {}}",
+    );
+    let e = assert_err(from_slice(b"[1,]"));
+    let t = String::new();
+    push_debug(&mut t, &e);
+    assert_eq(t.as_bytes(), b"Error(\"trailing comma\", line: 1, column: 4)");
+    assert_eq(e.line(), 1);
+    assert_eq(e.column(), 4);
+    assert(e.is_syntax(), "a syntax error");
+    let f = assert_err(from_slice(b"[1"));
+    assert(f.is_eof(), "an end of input");
+}
+
+#[test]
+fn serde_words_its_data_errors() with Alloc, Free, Panic {
+    let s = String::new();
+    s.push_fmt(&DataError::InvalidType(Unexpected::Float(1e16), Expected::Text(b"u8")));
+    assert_eq(s.as_bytes(), b"invalid type: floating point `10000000000000000.0`, expected u8");
+    let t = String::new();
+    t.push_fmt(&DataError::InvalidValue(Unexpected::Unit, Expected::Struct("Args")));
+    assert_eq(t.as_bytes(), b"invalid value: unit value, expected struct Args");
+    let names: [Str; 3] = ["file_path", "offset", "limit"];
+    let u = String::new();
+    u.push_fmt(&DataError::UnknownField(b"path", &names));
+    assert_eq(
+        u.as_bytes(),
+        b"unknown field `path`, expected one of `file_path`, `offset`, `limit`",
+    );
+    let two: [Str; 2] = ["a", "b"];
+    let w = String::new();
+    w.push_fmt(&DataError::UnknownVariant(b"c", &two));
+    assert_eq(w.as_bytes(), b"unknown variant `c`, expected `a` or `b`");
+    let none: [Str; 0] = [];
+    let x = String::new();
+    x.push_fmt(&DataError::UnknownField(b"c", &none));
+    assert_eq(x.as_bytes(), b"unknown field `c`, there are no fields");
+    let e: Error = Error::data(
+        &DataError::InvalidType(Unexpected::Float(1e16), Expected::Text(b"u8")),
+    );
+    let y = String::new();
+    y.push_fmt(&e);
+    assert_eq(y.as_bytes(), b"invalid type: floating point `1e+16`, expected u8");
+    assert(e.is_data(), "a data error");
+    assert_eq(e.line(), 0);
+}
+
+// Reads `b` into region `r`, files it under a key, and answers that object's compact text length
+// times ten plus the member `a` read back by pointer: `{"k":{…}}` is 26 bytes for the text below.
+fn in_region<r>(b: &[u8]) -> usize with Alloc in r {
+    let res: Result<Json in r, Error in r> = from_slice(b);
+    let v: Json in r = match res {
+        Ok(v) => v,
+        Err(_e) => return 0,
+    };
+    let m: Map in r = Map::new();
+    m.insert(String::from_str("k"), v);
+    let o: Json in r = Json::Object(m);
+    let n = match o.pointer(b"/k/a") {
+        Some(x) => x.as_u64().unwrap_or(0),
+        None => 0,
+    };
+    let s: String in r = String::new();
+    s.push_fmt(&o);
+    s.byte_len() *% 10 +% n.wrap::<usize>()
+}
+
+#[test]
+fn values_live_in_the_region_they_are_built_in() with Alloc, Free, Panic {
+    assert_eq(in_region(b"{\"a\":3,\"b\":[\"x\",{}]}"), 263);
+    let ar = arena();
+    let k = with ar { in_region(b"{\"a\":3,\"b\":[\"x\",{}]}") };
+    assert_eq(k, 263);
+}
+
+// `Json::from_u64` and its siblings build in the region the call expects, as a `Json::Null`
+// literal does: an annotated `let`, and a map's value. `{"a":7,"b":-2,"c":0.5,"d":9}` is 28 bytes.
+fn numbers_in<r>() -> usize with Alloc in r {
+    let a: Json in r = Json::from_u64(7);
+    let b: Json in r = Json::from_i64(-2);
+    let c: Json in r = Json::from_f64(0.5);
+    let m: Map in r = Map::new();
+    m.insert(String::from_str("a"), a);
+    m.insert(String::from_str("b"), b);
+    m.insert(String::from_str("c"), c);
+    m.insert(String::from_str("d"), Json::from_u64(9));
+    let o: Json in r = Json::Object(m);
+    let s: String in r = String::new();
+    s.push_fmt(&o);
+    s.byte_len()
+}
+
+#[test]
+fn numbers_take_the_region_they_are_expected_in() with Alloc, Free, Panic {
+    let ar = arena();
+    let k = with ar { numbers_in() };
+    assert_eq(k, 28);
+    assert_eq(numbers_in(), 28);
+}
+
+//> Array [Number(1.5), String("x")]
+//> outcome: value ()
+//> trace:

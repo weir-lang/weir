@@ -1,0 +1,39 @@
+// surface-only A-simd-surface-forms ✅ the scalar spellings on vectors, lane by lane: `&`, `|`, `^`, `!`, `<<` and `+` under `Panic`, `*`/`+` inside `wrapping`, the float methods and `-`; lane-wise `Simd::from`, `Simd::try_from`, `sat` and `nearest`; a `const` lane count; `Mask<T, N>`, `select`, `all`, `any`; the integer reductions; a method on a borrowed vector
+//~ OUTCOME value 10126
+// `w = [-3, 7, -3, -3]`: `-3 + 7 + 1 + 7 + 15 + 20 - 6 + 74 + 28 - 24 + 7 + 0·1000 + 1·10000` (systems.md §18.2).
+const L: usize = 4;
+
+fn widen(v: Simd<i8, L>) -> Simd<i16, 4> {
+    Simd::<i16, 4>::from(v)
+}
+
+fn lane0(v: &Simd<i16, 4>) -> i16 {
+    v.lane(0)
+}
+
+fn main() -> Int with Panic {
+    let a = Simd::<i8, 4>::splat(-3).with_lane(1, 7);
+    let w = widen(a);
+    let n = w.sat::<Simd<u8, 4>>();
+    let back = match Simd::<i8, 4>::try_from(w) {
+        Some(_) => 1,
+        None => 0,
+    };
+    let m: Mask<i16, 4> = w.simd_lt(Simd::splat(0));
+    let pick = m.select(Simd::splat(100), w);
+    let bits = (w & Simd::splat(6)) | Simd::splat(1) ^ Simd::splat(8);
+    let sh = w << Simd::splat(2);
+    let neg = !w;
+    let wr = wrapping { w * w + w };
+    let f = Simd::<f32, 4>::splat(2.0).mul_add(Simd::splat(3.0), Simd::splat(1.0));
+    let g = -f.min(Simd::splat(5.0)).max(Simd::splat(6.0));
+    let h = w.nearest::<Simd<f32, 4>>();
+    let all = if m.all() { 1 } else { 0 };
+    let any = if m.any() { 1 } else { 0 };
+    let ints = Int::from(lane0(&w)) + Int::from(n.reduce_max()) + back;
+    let masked = Int::from(pick.reduce_min()) + Int::from(bits.reduce_or());
+    let bitwise = Int::from(sh.reduce_and()) + Int::from(neg.reduce_xor());
+    let wrapped = Int::from(wr.reduce_wrapping_add());
+    let floats = f.reduce_add().sat::<Int>() + g.reduce_add().sat::<Int>() + h.lane(1).sat::<Int>();
+    ints + masked + bitwise + wrapped + floats + all * 1000 + any * 10000
+}

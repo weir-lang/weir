@@ -1,0 +1,88 @@
+// `std::string::Utf8View`, bytes a validation proved UTF-8, and the appends that take a run of one
+// unchecked: `Utf8View::new` (the view, or where the bytes stop being UTF-8, as
+// `String::from_utf8_bytes` says), `Utf8View::prefix`, and `String::push_view`/`try_push_view`
+// of every run `lo..hi` over a text of a 1-, 2-, 3- and 4-byte character, which succeed exactly
+// at character boundaries inside the view (and, for `try_push_view`, within the spare
+// capacity), else leave the string as it was; `String::try_push` of a `char` likewise.
+use std::string::{String, Utf8View};
+use std::test::{assert, assert_eq};
+
+// Whether `i` is a character boundary of "aé€😀": before each character or at the end.
+fn boundary(i: usize) -> Bool {
+    i == 0 || i == 1 || i == 3 || i == 6 || i == 10
+}
+
+// Every run `lo..hi` of `v` up to one past its end appended to "x": the string is "x" and the run
+// when the append succeeds, which it does exactly at two boundaries in order; "x" when it does
+// not. `fit` answers through `try_push_view` into a string with room for 11 bytes. The count of
+// the runs appended.
+fn runs(v: Utf8View, fit: Bool) -> Int with Alloc, Panic {
+    let k = 0;
+    for lo in 0..12 {
+        for hi in 0..12 {
+            let s = String::with_capacity(11);
+            s.push_str("x");
+            let ok = if fit { s.try_push_view(v, lo, hi) } else { s.push_view(v, lo, hi) };
+            assert_eq(ok, lo <= hi && hi <= 10 && boundary(lo) && boundary(hi));
+            if ok {
+                assert_eq(s.byte_len(), 1 + hi - lo);
+                assert_eq(s.get(1, s.byte_len()).expect("the run"), &v.bytes()[lo..hi]);
+                k += 1
+            } else {
+                assert(s.eq_str("x"), "a refused run changed the string");
+            }
+        }
+    };
+    k
+}
+
+fn main() -> Int with Alloc, Panic {
+    let text = b"a\xc3\xa9\xe2\x82\xac\xf0\x9f\x98\x80";
+    let v = Utf8View::new(text).expect("the text is UTF-8");
+    assert_eq(v.len(), 10);
+    assert_eq(v.bytes(), text);
+    // The error `String::from_utf8_bytes` gives: a stray byte, a cut sequence, a surrogate.
+    assert_eq(Utf8View::new(b"ab\xffc").err().expect("refused").valid_up_to(), 2);
+    assert_eq(Utf8View::new(b"a\xe2\x82").err().expect("refused").valid_up_to(), 1);
+    assert_eq(Utf8View::new(b"\xed\xa0\x80").err().expect("refused").valid_up_to(), 0);
+    let Err(e) = String::from_utf8_bytes(b"a\xe2\x82") else {
+        Panic.panic("a cut sequence passed")
+    };
+    assert_eq(e.valid_up_to(), 1);
+    assert_eq(Utf8View::new(b"").expect("empty").len(), 0);
+    // The longest UTF-8 prefix: the cut sequence and what follows are not in the view.
+    assert_eq(Utf8View::prefix(b"a\xc3\xa9\xe2\x82").bytes(), b"a\xc3\xa9");
+    assert_eq(Utf8View::prefix(text).len(), 10);
+    assert_eq(Utf8View::prefix(b"\x80a").len(), 0);
+    // A run ending at the view's end is whole, though the bytes past it would continue it.
+    let cut = Utf8View::prefix(b"\xc3\xa9\xc3");
+    let s = String::new();
+    assert(s.push_view(cut, 0, 2), "the run to the view's end");
+    assert(!s.push_view(cut, 0, 3), "a run past the view's end");
+    assert(s.eq_str("é"), "the run appended");
+    // Past the spare capacity nothing is appended; within it, each run that fits is.
+    let t = String::with_capacity(4);
+    let room = t.capacity();
+    assert(!t.try_push_view(v, 0, 10) || room >= 10, "ten bytes in a small string");
+    t.clear();
+    assert_eq(t.try_push_view(v, 6, 10), room >= 4);
+    assert_eq(t.try_push_view(v, 0, 1), room >= 5);
+    // `try_push` writes the bytes `push` does, within the capacity.
+    let c = String::with_capacity(10);
+    let want = String::new();
+    let chars: [char; 4] = ['a', 'é', '€', '😀'];
+    for ch in &chars {
+        assert(c.try_push(*ch), "a char with room");
+        want.push(*ch);
+    };
+    assert_eq(c.as_bytes(), want.as_bytes());
+    assert_eq(c.as_bytes(), text);
+    let full = String::with_capacity(0);
+    while full.byte_len() < full.capacity() { full.push('a') };
+    assert(!full.try_push('é'), "a char with no room");
+    assert_eq(full.byte_len(), full.capacity());
+    runs(v, false) * 100 + runs(v, true)
+}
+
+//> outcome: value 1515
+//> trace:

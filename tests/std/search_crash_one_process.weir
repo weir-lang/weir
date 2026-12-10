@@ -1,0 +1,44 @@
+// A crash is one process's (gap 90, systems.md §21.18, decision 5380; `tests/std.rs`
+// `searched_worlds_explore_every_history`): node B writes 3 bytes and does not sync, node A
+// crashes once while B waits, then B reads its own file back. A crash settles only the crashed
+// process's page cache, so B reads 3 bytes on every path; before decision 5380 A's crash settled
+// the whole tree and B read 0 (`spikes/flagship/gaps/90-crash-settles-every-node.weir`).
+use std::net::{Net};
+use std::sim::{net_world, node, disk_root, crash_point, Network, Draws};
+
+// Node B: writes 3 bytes, does not sync, waits past A's crash, then reads its own file back.
+fn b(seen: &Atomic<Int>) with Net, Alloc, Loopback {
+    let Ok(root) = disk_root() else { return };
+    let opened = root.open_or_create(b"b");
+    destroy root;
+    let Ok(f) = opened else { return };
+    let _w = f.write_at(b"abc", 0);
+    sleep(5);
+    let got = [0u8; 3];
+    if let Ok(n) = f.read_at(&mut got, 0) { seen.store(n.wrap::<Int>(), SeqCst) };
+    let _c = f.close();
+}
+
+fn main() -> Int with Alloc, Loopback, Panic {
+    let seen = atomic(-1);
+    let once = atomic(false);
+    net_world(0, Draws::Search(2), Network { fail: 0, short: 0, latency: 0, cut: 0 }, || {
+        spawn(|| -> Unit {
+            let _ = node(|| b(&seen));
+        });
+        // Node A crashes once, at time 2, and then returns.
+        spawn(|| -> Unit {
+            let _ = node(|| {
+                sleep(2);
+                if !once.swap(true, SeqCst) { crash_point(100) }
+            });
+        });
+        sleep(10);
+        stop()
+    });
+    if seen.load(SeqCst) != 3 { Panic.panic("node B lost a write though only node A crashed") };
+    3
+}
+
+//> outcome: value 3
+//> trace:

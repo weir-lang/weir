@@ -1,0 +1,32 @@
+// surface-only R-reclaimer-reentrant-effect ❌ R-DropRow, R-Forget, R-TypeBound: a retired value's destructor performs an effect whose handler holds `&mut` of the same reclaimer
+//~ ERROR R-Forget @22
+//~ ERROR R-TypeBound @22
+//~ ERROR R-TypeBound @28
+//~ ERROR R-DropRow @29
+//~ UNCHECKED violation ambient
+// handler holds `&mut` of the same reclaimer, and `reclaim` runs that destructor.
+use std::retire::{Reclaimer};
+
+effect Stash {
+    fn stash(k: Int);
+}
+
+struct Node: destruct {
+    key: Int,
+} drop with Stash {
+    Stash.stash(self.key)
+}
+
+handler Into(rc: &mut Reclaimer<Node>) for Stash {
+    fn stash(k: Int) {
+        if let Some(n) = self.rc.retire(Node { key: k }) { forget n }
+    }
+}
+
+fn main() -> Int with Alloc, Free, Process {
+    let rc: Reclaimer<Node> = Reclaimer::new(2);
+    rc.retire_or_abort(Node { key: 1 });
+    with Into(&mut rc) { rc.reclaim() };
+    destroy rc;
+    0
+}

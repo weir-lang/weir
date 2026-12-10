@@ -1,0 +1,28 @@
+// `std::sync::Semaphore` under `stop()` on `std::task::Pool`'s two workers, explored: no permit is
+// lost to a task cancelled while it waits for one. On `a`, the body holds the one permit while a
+// task waits for it, then stops the pool: the waiter's cleanup takes its key out of the queue, so
+// the body's release after the `with` frees the permit rather than handing it to a key no task
+// waits on. On `b`, the body releases after the stop, racing the waiter's cleanup: a release that
+// comes first hands the permit to the cancelled waiter's key, and the cleanup, finding its key
+// gone, passes the permit on. Both permits are free on every path.
+use std::task::{Pool};
+use std::sync::{Semaphore};
+
+fn main() -> Int with Alloc, Lock, Reactor, Sys, Threads {
+    let a: Semaphore = Semaphore::new(1);
+    let b: Semaphore = Semaphore::new(1);
+    with Pool(slots(), 2, atomic(false)) {
+        a.acquire();
+        b.acquire();
+        spawn(|| a.with_permit(|| ()));
+        spawn(|| b.with_permit(|| ()));
+        yield_now();
+        stop();
+        b.release()
+    };
+    with Pool(slots(), 1, atomic(false)) { a.release() };
+    a.available_permits().wrap::<Int>() *% 10 +% b.available_permits().wrap::<Int>()
+}
+
+//> outcome: value 11
+//> trace:

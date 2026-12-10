@@ -1,0 +1,54 @@
+// Bug 2: one branch commits the transaction and the other forgets it.
+// Rejected by R-Linear: a linear value is consumed exactly once on every path.
+// Unchecked (`weir run --unchecked`), the run-time monitor reports the leak:
+// violation[linear]: linear `tx: Tx` is unconsumed at scope exit
+effect Db {
+    fn log(m: Str);
+}
+
+handler DbLog for Db {
+    fn log(m) {
+        event(m)
+    }
+}
+
+#[on_abort = rollback]
+struct Tx: linear {}
+
+impl Tx {
+    fn begin() -> Tx with Db {
+        log("begin");
+        Tx {}
+    }
+
+    fn commit(self) with Db {
+        log("commit");
+        discard self
+    }
+}
+
+fn rollback(tx: Tx) with Db {
+    log("rollback");
+    discard tx
+}
+
+fn forgetful(ok: Bool) with Db {
+    let tx = Tx::begin();
+    if ok { tx.commit() }
+}
+
+fn main() {
+    with DbLog { forgetful(false) }
+}
+
+// `weir check examples/bugs/02_forgotten_commit.weir` prints:
+//> error[R-Linear]: `tx: Tx` is consumed on only one of the paths that join here
+//>   --> examples/bugs/02_forgotten_commit.weir:37:5
+//>    |
+//> 37 |     if ok { tx.commit() }
+//>    |     ^^^^^^^^^^^^^^^^^^^^^
+//> note: `tx` is bound here
+//>   --> examples/bugs/02_forgotten_commit.weir:36:5
+//>    |
+//> 36 |     let tx = Tx::begin();
+//>    |     ^^^^^^^^^^^^^^^^^^^^^

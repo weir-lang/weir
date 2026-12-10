@@ -1,0 +1,56 @@
+use std::net::{Addr, Net, Socket, accept, close, connect, listen, recv, send};
+use std::sim::{net_world, Network, Draws};
+
+// Accepts one connection on `l`, which it owns, and sends back the four bytes it reads.
+pub fn serve(l: Fd) with Net portable cross {
+    {
+        match accept(&l) {
+            Ok(c) => {
+                let s = Socket { fd: c };
+                let b = [0u8; 4];
+                match recv(&s.fd, &mut b) {
+                    Ok(4) => {
+                        match send(&s.fd, &b) {
+                            Ok(_) => event("echoed"),
+                            Err(ConnectionReset) => event("send reset"),
+                            Err(_) => event("send failed"),
+                        }
+                    },
+                    _ => event("recv failed"),
+                }
+            },
+            Err(_) => event("accept failed"),
+        }
+    } on_abort {
+        event("server cancelled");
+        close(l);
+    };
+    close(l);
+}
+
+// Connects to `port`, sends `ping` and answers how many bytes came back, -1 on a failure.
+pub fn ping(port: u16) -> Int with Net portable cross {
+    let Ok(fd) = connect(Addr::loopback(port)) else { return -1 };
+    let s = Socket { fd };
+    let b = [b'p', b'i', b'n', b'g'];
+    let Ok(4) = send(&s.fd, &b) else { return -1 };
+    match recv(&s.fd, &mut b) {
+        Ok(n) => n.wrap::<Int>(),
+        Err(_) => -1,
+    }
+}
+
+// One echo on `port` under `draws` and `net`: the body is the client, the server a task.
+pub fn exchange(port: u16, draws: Draws, net: Network) -> Int with
+    Alloc {alloc: tail} portable,
+    Loopback portable,
+    Panic,
+{
+    net_world(0, draws, net, || {
+        let Ok(l) = listen(Addr::loopback(port), 8) else { return -1 };
+        spawn(move(l on_abort {
+            close(l);
+        }) || -> Unit { serve(l) });
+        ping(port)
+    })
+}

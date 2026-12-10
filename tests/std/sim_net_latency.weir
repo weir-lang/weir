@@ -1,0 +1,101 @@
+// Seeded latency under `std::sim::net_world` (systems.md §16.4's `A-sim-net-latency`): with
+// `Network { latency: 10, … }` each completion takes up to ten ticks of virtual time after the
+// one before it, drawn from the seed, and the world runs a sleeper or a completion, whichever is
+// due first, so `Clock` and the network share one clock and a seed is one history: `weir explore`
+// finds one path. The client sends a request and waits for the reply while a watchdog task
+// sleeps until the deadline, thirty ticks on. Under seed 1 the reply wins the race after 29
+// ticks; under seed 5 the deadline passes first and the reply comes after 44.
+use std::net::{Addr, Net, Socket, listen, accept, connect, recv, send, close};
+use std::time::{Clock};
+use std::sim::{net_world, Network, Draws};
+use std::test::{assert};
+
+const PORT: u16 = 18451;
+
+// The watchdog's deadline, in ticks from the race's start (a function, not a `const`: the native
+// real-backend test rewrites every small integer `const` as a port).
+fn deadline_ticks() -> Int {
+    30
+}
+
+// Accepts one connection on `l`, which it owns, reads a one-byte request and answers it.
+fn server(l: Fd) with Net portable {
+    {
+        match accept(&l) {
+            Ok(c) => {
+                let s = Socket { fd: c };
+                let b = [0u8; 1];
+                match recv(&s.fd, &mut b) {
+                    Ok(1) => { if send(&s.fd, &b).is_err() { event("send failed") } },
+                    _ => event("recv failed"),
+                }
+            },
+            Err(_) => event("accept failed"),
+        }
+    } on_abort {
+        close(l);
+    };
+    close(l);
+}
+
+// Sends a request and waits for the reply: the ticks it took, plus a thousand when it came before
+// `deadline` (a sleeper due when the reply is wins the tie, so the deadline is exclusive); -1 when
+// the exchange failed.
+fn client(port: u16, deadline: Int) -> Int with Net portable {
+    let start = Clock.now();
+    match connect(Addr::loopback(port)) {
+        Ok(fd) => {
+            let s = Socket { fd: fd };
+            let b = [b'?'; 1];
+            let ok = send(&s.fd, &b) == Ok(1) && recv(&s.fd, &mut b) == Ok(1);
+            let at = Clock.now();
+            if !ok {
+                -1
+            } else if at < deadline {
+                event("reply in time");
+                1000 +% (at -% start)
+            } else {
+                event("reply late");
+                at -% start
+            }
+        },
+        Err(_) => -2,
+    }
+}
+
+fn exchange(seed: Int) -> Int with Alloc, Loopback, Panic {
+    net_world(0, Draws::Seed(seed), Network { fail: 0, short: 0, latency: 10, cut: 0 }, || {
+        match listen(Addr::loopback(PORT), 8) {
+            Ok(l) => {
+                // The listener came after its own latency: the race starts now.
+                let deadline = Clock.now() +% deadline_ticks();
+                spawn(move(l on_abort {
+                    close(l);
+                }) || -> Unit { server(l) });
+                spawn(|| -> Unit {
+                    Clock.sleep(deadline_ticks());
+                    event("deadline")
+                });
+                client(PORT, deadline)
+            },
+            Err(_) => -3,
+        }
+    })
+}
+
+// Seed 1's reply beats the deadline and seed 5's does not (`weir test`).
+#[test]
+fn latency_races_the_deadline() with Alloc, Loopback, Panic {
+    assert(exchange(1) >= 1000, "seed 1's reply missed the deadline");
+    assert(exchange(5) < 1000, "seed 5's reply beat the deadline");
+}
+
+fn main() -> Int with Alloc, Loopback, Panic {
+    let a = exchange(1);
+    event("|");
+    let b = exchange(5);
+    a *% 10000 +% b
+}
+
+//> outcome: value 10290044
+//> trace: reply in time, deadline, |, deadline, reply late

@@ -1,0 +1,604 @@
+//! Command-line parsing: [`Parser`], a pull parser over byte arguments [from the `lexopt`
+//! crate's design]. The program loops over what it finds and asks for an option's value when
+//! the option takes one:
+//!
+//! ```text
+//! let p = Parser::from_env();
+//! while let Some(arg) = p.next()? {
+//!     if arg.is('j', "jobs") {
+//!         jobs = p.value_usize()?
+//!     } else if arg.is('v', "verbose") {
+//!         verbose = true
+//!     } else {
+//!         match arg {
+//!             Value(v) => files.push(v),
+//!             other => return Err(other.unexpected()),
+//!         }
+//!     }
+//! }
+//! ```
+//!
+//! `match arg` with `Short('j')` and `Long(n) if n.is("jobs")` arms reads the same arguments.
+//!
+//! It reads `-abc` as three short options, `-j4`, `-j=4` and `-j 4` as `-j` with the value `4`,
+//! `--jobs=4` and `--jobs 4` as `--jobs` with it, `-` and the empty argument as values, and every
+//! argument after `--` as a value. An option's value is the next argument whatever it looks like
+//! (`--file -x` names the file `-x`), as getopt reads it. A failure is an [`Error`] value whose
+//! text is the conventional message (`missing value for --jobs`, `invalid value "x" for --jobs:
+//! invalid digit found in string`).
+//!
+//! Why a pull parser and not a declarative one: it needs no reflection and no allocation beyond
+//! the arguments themselves (each value is the argument's own buffer, moved out), a subcommand
+//! is an ordinary `match` on a [`Arg::Value`] followed by more pulls, and the program's own
+//! code says what each option does. It lives in the standard library, as Go's `flag` package
+//! does, so that a binary needs no dependency for this loop. The arguments are bytes
+//! ([`std::env`]): a long name is compared as bytes, a value is a `Buf<u8>`, and text is the
+//! checked view [`Parser::value_string`].
+//!
+//! [`help`] writes a usage text from a table of [`Opt`] rows the program supplies, and
+//! [`parse_arg`] and [`parse_arg_or`] read one positional argument through a parse function,
+//! with no allocation and, for the second, a default.
+use buf::{Buf};
+use bytes::{ParseIntError, find_byte, parse_i64, parse_u64, parse_usize};
+use char::{};
+use cmp::{DeriveEq, Eq};
+use debug::{Debug, DeriveDebug};
+use env::{args};
+use result::{};
+use string::{Display, Fmt, String, put_char, put_str, put_utf8_lossy};
+use utf8::{char_at};
+
+/// At most the first 64 bytes of an argument or a piece of one, kept by value: a long option's
+/// name in [`Arg::Long`], an option as written (`--jobs`, `-j`) or a value in an [`Error`]. So
+/// an `Arg` borrows nothing from the parser and an `Error` is `copy`, and neither allocates. Its
+/// `Display` text is its bytes, each byte that is not UTF-8 as U+FFFD, then `…` when the
+/// argument was longer.
+pub struct Excerpt: copy {
+    b: [u8; 64],
+    // Bytes held, at most 64, ending on a character boundary when the argument was longer.
+    n: usize,
+    // The argument's whole length.
+    full: usize,
+}
+
+impl Excerpt {
+    /// The bytes it holds: all of the argument's when it was at most 64 bytes long.
+    pub fn bytes(&self) -> &[u8] {
+        let n = self.n;
+        if n <= self.b.len() { &self.b[..n] } else { &self.b[..] }
+    }
+
+    /// Whether it holds the whole argument.
+    pub fn is_whole(&self) -> Bool {
+        self.n == self.full
+    }
+
+    /// Whether the whole argument is `s`: `name.is("jobs")`.
+    pub fn is(&self, s: Str) -> Bool {
+        self.is_whole() && self.bytes() == s.as_bytes()
+    }
+}
+
+impl Display for Excerpt {
+    fn fmt(&self) with Fmt {
+        put_utf8_lossy(self.bytes());
+        if !self.is_whole() { put_str("…") }
+    }
+}
+
+// `std::debug`'s trait in the types' module, as `std::hex`'s (decision 10591).
+/// Its bytes as a byte string, then `…` when the argument was longer: `b"--jobs"`.
+impl Debug for Excerpt {
+    fn debug(&self) with Fmt {
+        let b = self.bytes();
+        b.debug();
+        if !self.is_whole() { put_str("…") }
+    }
+}
+
+// The excerpt of `a`, then `b`, cut back to a character boundary when they are longer than
+// 64 bytes together.
+fn excerpt2(a: &[u8], b: &[u8]) -> Excerpt {
+    let e = Excerpt { b: [0u8; 64], n: 0, full: a.len() +% b.len() };
+    keep(&mut e, a);
+    keep(&mut e, b);
+    if e.n < e.full && continues(a, b, e.n) {
+        // The cut split a character: drop the bytes of it held, back to and with its lead.
+        let k = e.n;
+        loop {
+            if k == 0 { break };
+            let j = k -% 1;
+            if e.b.len() <= j { break };
+            let x = e.b[j];
+            k = j;
+            if x & 192 != 128 { break }
+        };
+        e.n = k
+    };
+    e
+}
+
+// Whether byte `i` of `a` then `b` continues a UTF-8 sequence (`10xxxxxx`).
+fn continues(a: &[u8], b: &[u8], i: usize) -> Bool {
+    let x = if i < a.len() {
+        a[i]
+    } else {
+        let j = i -% a.len();
+        if j < b.len() { b[j] } else { 0 }
+    };
+    x & 192 == 128
+}
+
+// Appends what of `x` fits after the bytes `e` holds.
+fn keep(e: &mut Excerpt, x: &[u8]) {
+    for i in 0..x.len() {
+        let n = e.n;
+        if n < e.b.len() {
+            e.b[n] = x[i];
+            e.n = n +% 1
+        }
+    }
+}
+
+// The excerpt of `a`.
+fn excerpt(a: &[u8]) -> Excerpt {
+    excerpt2(a, b"")
+}
+
+const NOTHING: Excerpt = Excerpt { b: [0u8; 64], n: 0, full: 0 };
+
+// `-c` for the short option `c`.
+fn short_excerpt(c: char) -> Excerpt {
+    let u = [0u8; 4];
+    let n = c.encode_utf8(&mut u);
+    excerpt2(b"-", &u[..n])
+}
+
+/// Why the arguments do not parse; its `Display` text is the message to print (Rust's `lexopt`
+/// errors, worded as getopt's). An option is named as it was written, `-j` or `--jobs`, and a
+/// value is quoted.
+pub enum Error: copy {
+    /// An option that takes a value came last: `missing value for --jobs`. The excerpt is empty
+    /// when [`Parser::value`] was asked for a value after no option at all: `missing value`.
+    MissingValue(Excerpt),
+    /// An option the program does not know: `unexpected option --frob` ([`Arg::unexpected`]).
+    UnexpectedOption(Excerpt),
+    /// A value the program does not take: `unexpected argument "x"` ([`Arg::unexpected`]).
+    UnexpectedArgument(Excerpt),
+    /// A value attached to an option that takes none, `--verbose=yes` or `-v=yes`, which the
+    /// next pull reports: `unexpected value "yes" for --verbose`.
+    UnexpectedValue(Excerpt, Excerpt),
+    /// An option's value that does not parse, and why: `invalid value "x" for --jobs: invalid
+    /// digit found in string`.
+    InvalidValue(Excerpt, Excerpt, Str),
+}
+
+// Writes `v` between double quotes.
+fn put_quoted(v: &Excerpt) with Fmt {
+    put_str("\"");
+    v.fmt();
+    put_str("\"")
+}
+
+impl Display for Error {
+    fn fmt(&self) with Fmt {
+        match self {
+            MissingValue(o) => {
+                put_str("missing value");
+                if o.full != 0 {
+                    put_str(" for ");
+                    o.fmt()
+                }
+            },
+            UnexpectedOption(o) => {
+                put_str("unexpected option ");
+                o.fmt()
+            },
+            UnexpectedArgument(v) => {
+                put_str("unexpected argument ");
+                put_quoted(v)
+            },
+            UnexpectedValue(o, v) => {
+                put_str("unexpected value ");
+                put_quoted(v);
+                put_str(" for ");
+                o.fmt()
+            },
+            InvalidValue(o, v, why) => {
+                put_str("invalid value ");
+                put_quoted(v);
+                if o.full != 0 {
+                    put_str(" for ");
+                    o.fmt()
+                };
+                put_str(": ");
+                put_str(*why)
+            },
+        }
+    }
+}
+
+/// The variant, as the derive writes it: `MissingValue(b"--jobs")`.
+impl Debug for Error = DeriveDebug;
+
+/// What [`Parser::next`] found. `B` is the parser's `Buf<u8>`: a value is the argument's own
+/// buffer, moved out of the parser, so the program keeps it without a copy. An `Arg` borrows
+/// nothing, so the program asks the parser for the option's value while it holds one.
+pub enum Arg<B> {
+    /// A short option, `-j` or one of a cluster `-abc` (a byte that is not UTF-8 is U+FFFD).
+    Short(char),
+    /// A long option's name without its dashes, `--jobs` and `--jobs=4` both `Long(n)` with
+    /// `n.is("jobs")`: a copy of at most 64 bytes, so a longer name is no option's.
+    Long(Excerpt),
+    /// A value that belongs to no option: a positional argument, `-`, the empty argument, or
+    /// anything after `--`.
+    Value(B),
+}
+
+/// The variant, as the derive writes it: `Short('j')`, `Long(b"jobs")`, `Value(b"a.txt")`.
+impl<B: Debug> Debug for Arg<B> = DeriveDebug;
+
+impl<B> Arg<B> {
+    /// Whether it is the option `-short` or `--long`: `arg.is('j', "jobs")`, one test for the
+    /// two spellings of an option.
+    pub fn is(&self, short: char, long: Str) -> Bool {
+        match self {
+            Short(c) => *c == short,
+            Long(n) => n.is(long),
+            Value(_) => false,
+        }
+    }
+}
+
+impl<r> Arg<Buf<u8> in r> {
+    /// The error for an argument the program does not take: `unexpected option -x` or
+    /// `unexpected option --frob` for an option, `unexpected argument "x"` for a value.
+    pub fn unexpected(&self) -> Error {
+        match self {
+            Short(c) => UnexpectedOption(short_excerpt(*c)),
+            Long(n) => {
+                let e = excerpt2(b"--", n.bytes());
+                e.full = n.full +% 2;
+                UnexpectedOption(e)
+            },
+            Value(v) => UnexpectedArgument(excerpt(v.as_bytes())),
+        }
+    }
+}
+
+// Where the parser is inside the argument it holds.
+enum Mode: copy {
+    // Between arguments.
+    Between,
+    // Inside a cluster of short options, the next one at `at`.
+    Cluster,
+    // After `--name=`, the value at `at`.
+    Attached,
+}
+
+impl Eq for Mode = DeriveEq;
+
+/// The pull parser over a program's arguments: [`Parser::next`] answers each option and value
+/// in order, and [`Parser::value`] (or a typed `value_…`) the value of the option just
+/// answered. It owns the arguments and hands each value out by moving its buffer; each call is
+/// O(1) but for the bytes of the argument it reads, and none allocates.
+pub struct Parser {
+    // The arguments not yet read, the next one last.
+    rest: Buf<Buf<u8>>,
+    // The argument being read: a cluster of short options or a long option.
+    cur: Option<Buf<u8>>,
+    mode: Mode,
+    at: usize,
+    // `--` was read: every argument after it is a value.
+    done: Bool,
+    // The last option answered, as written, for an error's message; empty after a value.
+    last: Excerpt,
+}
+
+// Rust's messages for a `ParseIntError` (`core::num::IntErrorKind`).
+fn int_why(e: ParseIntError) -> Str {
+    match e {
+        Empty => "cannot parse integer from empty string",
+        InvalidDigit(_) => "invalid digit found in string",
+        Overflow => "number out of range for its type",
+    }
+}
+
+impl<r> Parser in r {
+    /// A parser over `args`, the arguments after the program's name: a test's, or a
+    /// subcommand's rest.
+    pub fn new(args: Buf<Buf<u8> in r> in r) -> Parser in r {
+        args.reverse();
+        Parser { rest: args, cur: None, mode: Between, at: 0, done: false, last: NOTHING }
+    }
+
+    /// A parser over the process's arguments, read through `Env` ([`std::env::args`]).
+    pub fn from_env() -> Parser in r with Env, Alloc in r {
+        let a: Buf<Buf<u8> in r> in r = args();
+        Parser::new(a)
+    }
+
+    /// The next option or value, `Ok(None)` past the last argument. An attached value nobody
+    /// asked for (`--verbose=yes`, `-v=yes`) is `Err(UnexpectedValue)`, and the parser goes on
+    /// after it. `Free` drops the arguments it has read through.
+    pub fn next(&mut self) -> Result<Option<Arg<Buf<u8> in r>>, Error> with Free in r {
+        if self.mode == Attached {
+            self.mode = Between;
+            return Err(UnexpectedValue(self.last, self.attached()))
+        };
+        if self.mode == Cluster { if let Some(c) = self.short() { return c } };
+        loop {
+            let Some(a) = self.rest.pop() else { return Ok(None) };
+            let b = a.as_bytes();
+            let n = b.len();
+            if self.done || n < 2 || b[0] != b'-' {
+                self.last = NOTHING;
+                return Ok(Some(Value(a)))
+            };
+            if b[1] != b'-' {
+                let _old = replace(&mut self.cur, Some(a));
+                self.mode = Cluster;
+                self.at = 1;
+                if let Some(c) = self.short() { return c };
+                continue
+            };
+            if n == 2 {
+                self.done = true;
+                continue
+            };
+            let found = match find_byte(&b[2..], b'=') {
+                Some(e) => e +% 2,
+                None => n,
+            };
+            let end = if found < n { found } else { n };
+            self.last = excerpt(&b[..end]);
+            let name = if 2 <= end { excerpt(&b[2..end]) } else { NOTHING };
+            if end < n {
+                self.mode = Attached;
+                self.at = end +% 1;
+                let _old = replace(&mut self.cur, Some(a));
+            } else {
+                self.mode = Between
+            };
+            return Ok(Some(Long(name)))
+        }
+    }
+
+    // The next short option of the cluster in `cur`, `None` once it has none left; an `=` where
+    // an option would be is the value attached to the one before.
+    fn short(&mut self) -> Option<Result<Option<Arg<Buf<u8> in r>>, Error>> {
+        let Some(c) = &self.cur else { return None };
+        let b = c.as_bytes();
+        let i = self.at;
+        if b.len() <= i {
+            self.mode = Between;
+            return None
+        };
+        if b[i] == b'=' && 1 < i {
+            self.mode = Between;
+            let j = i +% 1;
+            let v = if j <= b.len() { excerpt(&b[j..]) } else { NOTHING };
+            return Some(Err(UnexpectedValue(self.last, v)))
+        };
+        let (ch, w) = match char_at(b, i) {
+            Some(cw) => cw,
+            None => ('\u{FFFD}', 1),
+        };
+        self.at = i +% w;
+        if b.len() <= self.at { self.mode = Between };
+        self.last = short_excerpt(ch);
+        Some(Ok(Some(Short(ch))))
+    }
+
+    // The excerpt of the value attached in `cur` from `at`.
+    fn attached(&self) -> Excerpt {
+        let Some(c) = &self.cur else { return NOTHING };
+        let b = c.as_bytes();
+        if self.at <= b.len() { excerpt(&b[self.at..]) } else { NOTHING }
+    }
+
+    // The rest of `cur` from `at` (past an `=` in a cluster), as its own buffer: `cur`'s, its
+    // bytes moved to the front; empty for `--out=`. `None` when no argument is held.
+    fn take_rest(&mut self) -> Option<Buf<u8> in r> with Free in r {
+        let from = self.at;
+        let cluster = self.mode == Cluster;
+        self.mode = Between;
+        let Some(c) = self.cur.take() else { return None };
+        let n = c.len();
+        if n < from { return None };
+        if cluster && from < n && c[from] == b'=' { from +%= 1 };
+        if n < from { return None };
+        c.rotate_left(from);
+        c.truncate(n -% from);
+        Some(c)
+    }
+
+    /// The value of the option [`Parser::next`] just answered: what is attached to it (`-j4`,
+    /// `-j=4`, `--jobs=4`), else the next argument, whatever it looks like (`-`, `--`, `-x`).
+    /// `Err(MissingValue)` when there is no next argument.
+    pub fn value(&mut self) -> Result<Buf<u8> in r, Error> with Free in r {
+        if self.mode != Between {
+            if let Some(v) = self.take_rest() { return Ok(v) };
+        };
+        match self.rest.pop() {
+            Some(v) => Ok(v),
+            None => Err(MissingValue(self.last)),
+        }
+    }
+
+    /// The value attached to the option just answered (`--color=always`, `-cauto`), `None` when
+    /// none is: for an option whose value is optional, which never takes the next argument.
+    pub fn optional_value(&mut self) -> Option<Buf<u8> in r> with Free in r {
+        if self.mode == Between { None } else { self.take_rest() }
+    }
+
+    // `parse` of the next value, or the `InvalidValue` error naming it and `why` of the failure.
+    fn parsed<T: owned, E: copy + owned>(
+        &mut self,
+        parse: fn(&[u8]) -> Result<T, E>,
+        why: fn(E) -> Str,
+    ) -> Result<T, Error> with Free in r {
+        let v = self.value()?;
+        match parse(v.as_bytes()) {
+            Ok(x) => Ok(x),
+            Err(e) => Err(InvalidValue(self.last, excerpt(v.as_bytes()), why(e))),
+        }
+    }
+
+    /// The value as an `i64`, by [`std::bytes::parse_i64`]: `Err(InvalidValue)` with Rust's
+    /// reason when it is not one.
+    pub fn value_i64(&mut self) -> Result<i64, Error> with Free in r {
+        self.parsed(parse_i64, int_why)
+    }
+
+    /// The value as a `u64`, by [`std::bytes::parse_u64`], as [`Parser::value_i64`].
+    pub fn value_u64(&mut self) -> Result<u64, Error> with Free in r {
+        self.parsed(parse_u64, int_why)
+    }
+
+    /// The value as a `usize`, by [`std::bytes::parse_usize`], as [`Parser::value_i64`].
+    pub fn value_usize(&mut self) -> Result<usize, Error> with Free in r {
+        self.parsed(parse_usize, int_why)
+    }
+
+    /// The value parsed by `parse`, whose `Err` is the reason [`Error::InvalidValue`] gives:
+    /// `p.value_with(level)` for a `fn level(b: &[u8]) -> Result<Level, Str>`.
+    pub fn value_with<T: owned>(
+        &mut self,
+        parse: fn(&[u8]) -> Result<T, Str>,
+    ) -> Result<T, Error> with Free in r {
+        let v = self.value()?;
+        match parse(v.as_bytes()) {
+            Ok(x) => Ok(x),
+            Err(why) => Err(InvalidValue(self.last, excerpt(v.as_bytes()), why)),
+        }
+    }
+
+    /// The value as text: the argument's buffer, validated in place, or `Err(InvalidValue)` with
+    /// the reason `invalid UTF-8` (a value is bytes, [`Parser::value`]; text is this view).
+    pub fn value_string(&mut self) -> Result<String in r, Error> with Free in r {
+        let v = self.value()?;
+        let shown = excerpt(v.as_bytes());
+        match String::from_utf8(v) {
+            Ok(s) => Ok(s),
+            Err(_) => Err(InvalidValue(self.last, shown, "invalid UTF-8")),
+        }
+    }
+}
+
+/// The positional argument `i` (after the program's name; options are not told apart) parsed by
+/// `parse`, `None` when it is missing or does not parse: `parse_arg(2, parse_u64).expect("usage:
+/// …")`. It reads the argument into a buffer on the stack, so it allocates nothing.
+pub fn parse_arg<T: owned, E: copy + owned>(
+    i: usize,
+    parse: fn(&[u8]) -> Result<T, E>,
+) -> Option<T> with Env {
+    let b = [0u8; 256];
+    match Env.arg(i, &mut b) {
+        Ok(n) if n <= b.len() => parse(&b[..n]).ok(),
+        Ok(_) => long_parse_arg(i, parse),
+        Err(_) => None,
+    }
+}
+
+// `parse_arg` for an argument longer than 256 bytes, which Linux holds to 131072.
+fn long_parse_arg<T: owned, E: copy + owned>(
+    i: usize,
+    parse: fn(&[u8]) -> Result<T, E>,
+) -> Option<T> with Env {
+    let b = [0u8; 131072];
+    match Env.arg(i, &mut b) {
+        Ok(n) if n <= b.len() => parse(&b[..n]).ok(),
+        _ => None,
+    }
+}
+
+/// [`parse_arg`], or `default` when it answers `None`: the positional argument with a default
+/// in one line, `parse_arg_or(0, parse_int, 4)`. No allocation.
+pub fn parse_arg_or<T: owned, E: copy + owned>(
+    i: usize,
+    parse: fn(&[u8]) -> Result<T, E>,
+    default: T,
+) -> T with Env {
+    let b = [0u8; 256];
+    let got = match Env.arg(i, &mut b) {
+        Ok(n) if n <= b.len() => parse(&b[..n]).ok(),
+        Ok(_) => long_parse_arg(i, parse),
+        Err(_) => None,
+    };
+    match got {
+        Some(x) => x,
+        None => default,
+    }
+}
+
+/// One row of a [`help`] table, which the program writes as a `const`:
+/// `Opt { short: 'j', long: "jobs", value: "N", help: "run N jobs at once" }`.
+pub struct Opt: copy forget {
+    /// The short name, `'j'` for `-j`; `' '` for none.
+    pub short: char,
+    /// The long name without its dashes, `"jobs"` for `--jobs`; `""` for none.
+    pub long: Str,
+    /// What the value is called in the text, `"N"`; `""` for an option that takes none.
+    pub value: Str,
+    /// What the option does, one line.
+    pub help: Str,
+}
+
+/// Every field, as the derive writes a struct: `Opt { short: 'j', long: "jobs", … }`.
+impl Debug for Opt = DeriveDebug;
+
+/// A usage text, [`help`]'s: a `Display` value, printed with `println(&help(…))`.
+pub struct Help {
+    usage: Str,
+    opts: &[Opt],
+}
+
+/// The text `usage: <usage>` and, when `opts` has rows, a blank line, `options:` and a line per
+/// row: the names (`-j, --jobs N`) in a column as wide as the widest, and the help after them.
+/// It says exactly what the table says: the parser does not read the table, and the program's
+/// `match` is what accepts each option. Widths count bytes, so names are ASCII.
+pub fn help(usage: Str, opts: &[Opt]) -> Help {
+    Help { usage, opts }
+}
+
+// The width of `o`'s names: `-j, --jobs N` is 12, `-j N` 4, `    --jobs` 10.
+fn names_width(o: &Opt) -> usize {
+    let w: usize = 2;
+    if o.long.len() != 0 { w +%= 4 +% o.long.len() };
+    if o.value.len() != 0 { w +%= 1 +% o.value.len() };
+    w
+}
+
+impl Display for Help {
+    fn fmt(&self) with Fmt {
+        put_str("usage: ");
+        put_str(self.usage);
+        if self.opts.len() == 0 { return };
+        put_str("\n\noptions:");
+        let width: usize = 0;
+        for o in self.opts {
+            let w = names_width(o);
+            if width < w { width = w }
+        };
+        for o in self.opts {
+            put_str("\n  ");
+            if o.short != ' ' {
+                put_char('-');
+                put_char(o.short)
+            } else {
+                put_str("  ")
+            };
+            if o.long.len() != 0 {
+                put_str(if o.short != ' ' { ", --" } else { "  --" });
+                put_str(o.long)
+            };
+            if o.value.len() != 0 {
+                put_char(' ');
+                put_str(o.value)
+            };
+            for _i in names_width(o)..width +% 2 { put_char(' ') };
+            put_str(o.help)
+        }
+    }
+}

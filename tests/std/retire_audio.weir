@@ -1,0 +1,62 @@
+// An audio-shaped loop over `std::retire::Reclaimer` (examples/audio.weir's shape over the
+// library): each period's callback runs within `realtime`, whose ground excludes the heap, so
+// it cannot free; it swaps the next patch in and retires the displaced one, which allocates and
+// destroys nothing. The control loop reclaims after each period, outside the limit, with the heap
+// `Free` in scope there, so each displaced patch is destroyed after the callback that let it go.
+use std::retire::{Reclaimer};
+use std::buf::{Buf};
+
+struct Patch: destruct {
+    gain: i16,
+} drop {
+    event("patch destroyed")
+}
+
+struct Synth: destruct {
+    patch: Patch,
+    phase: i16,
+}
+
+fn render(s: &mut Synth, out: &mut [i16]) {
+    for i in 0..out.len() {
+        s.phase +%= 1;
+        out[i] = s.phase *% s.patch.gain;
+    }
+}
+
+fn callback(
+    s: &mut Synth,
+    inbox: &mut Buf<Patch>,
+    b: &mut Reclaimer<Patch>,
+    out: &mut [i16],
+) within realtime with Process {
+    if let Some(p) = inbox.pop() {
+        let old = replace(&mut s.patch, p);
+        b.retire_or_abort(old)
+    };
+    render(s, out)
+}
+
+fn main() -> Int with Alloc, Free, Process {
+    let s = Synth { patch: Patch { gain: 1 }, phase: 0 };
+    let inbox: Buf<Patch> = Buf::with_capacity(3);
+    inbox.push(Patch { gain: 4 });
+    inbox.push(Patch { gain: 3 });
+    inbox.push(Patch { gain: 2 });
+    let b: Reclaimer<Patch> = Reclaimer::new(1);
+    let out: [i16; 4] = [0; 4];
+    let total = 0;
+    for _ in 0..4 {
+        callback(&mut s, &mut inbox, &mut b, &mut out);
+        for x in &out { total +%= Int::from(*x) }
+        event("period");
+        b.reclaim()
+    }
+    destroy b;
+    destroy inbox;
+    destroy s;
+    total
+}
+
+//> outcome: value 498
+//> trace: period, patch destroyed, period, patch destroyed, period, patch destroyed, period, patch destroyed

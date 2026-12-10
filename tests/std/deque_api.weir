@@ -1,0 +1,128 @@
+// `Deque`'s methods of round r10450 against a `Buf` holding the same elements: `insert` and
+// `remove` at every index (front, middle, back, past the end) of deques whose elements wrap past
+// the ring's end and of ones that do not, `swap`, `contains`, `retain`, `extend`,
+// `binary_search` (`Ok` where the key is, else `Err` at the count of smaller keys), `shrink_to_fit`
+// and `into_iter`. Owned elements (`Word`, which traces `dN` when destroyed, N its length) move
+// through `insert`, `remove`, `retain` and `into_iter`, each destroyed once.
+use std::buf::{Buf};
+use std::deque::{Deque};
+use std::iter::{Iterator};
+use std::string::{String, println};
+use std::test::{assert, assert_eq};
+
+struct Word {
+    s: String,
+} drop {
+    let n = self.s.byte_len();
+    if n == 1 { event("d1") } else if n == 2 { event("d2") } else { event("d3") }
+}
+
+fn word(s: Str) -> Word with Alloc {
+    Word { s: String::from_str(s) }
+}
+
+// A deque of `0..n` whose ring of `cap` slots has had `shift` elements popped from the front and
+// pushed at the back first, so for `0 < shift < cap` and `n` near `cap` its elements wrap.
+fn made(n: usize, cap: usize, shift: usize) -> Deque<usize> with Alloc {
+    let d: Deque<usize> = Deque::with_capacity(cap);
+    for i in 0..shift { d.push_back(i) };
+    for _i in 0..shift {
+        let _ = d.pop_front();
+    };
+    for i in 0..n { d.push_back(i) };
+    d
+}
+
+fn same(d: &Deque<usize>, b: &Buf<usize>) with Alloc, Panic {
+    assert_eq(d.len(), b.len());
+    for i in 0..b.len() { assert_eq(*d.get(i).expect("in range"), b[i]) }
+}
+
+fn main() -> Int with Alloc, Panic, Stdout {
+    // A ring of 4 slots: `n` from empty to one past full (the insert grows it), `shift` 0 (no
+    // wrap) to 3 (all but one element wrapped).
+    for n in 0..6usize {
+        for shift in 0..4usize {
+            for i in 0..n + 2 {
+                let b: Buf<usize> = Buf::new();
+                for k in 0..n { b.push(k) };
+                // `insert` at `i`, the reference's own `insert`.
+                let d = made(n, 4, shift);
+                if i <= d.len() {
+                    d.insert(i, 99);
+                    b.insert(i, 99);
+                };
+                same(&d, &b);
+                // `remove` at `i` of the result.
+                let got = d.remove(i);
+                if i < b.len() {
+                    assert_eq(got, Some(b.remove(i)))
+                } else {
+                    assert(got.is_none(), "remove past the end")
+                };
+                same(&d, &b);
+                // `swap` of the ends.
+                if 0 < d.len() {
+                    let last = d.len() - 1;
+                    d.swap(0, last);
+                    b.swap(0, last);
+                };
+                same(&d, &b);
+            }
+        }
+    };
+
+    // `contains` and `binary_search` on wrapped and unwrapped sorted deques.
+    for shift in 0..8usize {
+        let d = made(6, 8, shift);
+        for k in 0..8usize {
+            assert(d.contains(&k) == (k < 6), "contains");
+            let want = if k < 6 { Ok(k) } else { Err(6) };
+            assert_eq(d.binary_search(&k), want);
+        }
+    };
+    let e: Deque<usize> = Deque::new();
+    assert_eq(e.binary_search(&3), Err(0));
+    assert(!e.contains(&3), "empty contains nothing");
+
+    // `retain` keeps the evens in order, wrapped; `extend` appends; `shrink_to_fit` keeps them.
+    let r = made(8, 8, 5);
+    r.retain(|x: &usize| *x % 2 == 0);
+    r.extend((0..3usize).iter());
+    let out = 0;
+    for x in r.iter() { out = out *% 10 +% *x };
+    println(&out);
+    r.shrink_to_fit();
+    r.push_front(9);
+    r.push_back(9);
+    let out = 0;
+    for x in r.iter() { out = out *% 10 +% *x };
+    println(&out);
+
+    // Owned elements.
+    let w: Deque<Word> = Deque::with_capacity(4);
+    w.push_back(word("a"));
+    w.push_back(word("a"));
+    let _ = w.pop_front();
+    w.push_back(word("bb"));
+    w.push_back(word("ccc"));
+    let b = word("bb");
+    if 1 <= w.len() { w.insert(1, b) };
+    event("insert");
+    if let Some(x) = w.remove(0) { println(&x.s) };
+    event("remove");
+    w.retain(|x: &Word| x.s.byte_len() != 3);
+    event("retain");
+    let it = w.into_iter();
+    if let Some(x) = it.next() { println(&x.s) };
+    destroy it;
+    event("end");
+    0
+}
+
+//> 246012
+//> 902460129
+//> a
+//> bb
+//> outcome: value 0
+//> trace: insert, d1, remove, d3, retain, d2, d2, end, d1

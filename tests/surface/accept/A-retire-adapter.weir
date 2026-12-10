@@ -1,0 +1,23 @@
+// surface A-retire-adapter
+// the consumer is named explicitly by a destructible adapter, held as handler state and destroyed by the handler's `finally` with the `Db` that `droprow(RollbackOnDrop)` names
+effect Db { fn log(m: Str); }
+handler DbLog: shared for Db { fn log(m: Str) { event(m) } }
+#[on_abort = rollback]
+struct Tx: linear {}
+fn begin() -> Tx with Db { log("begin"); Tx {} }
+fn commit(tx: Tx) with Db { log("commit"); discard tx }
+fn rollback(tx: Tx) with Db { log("rollback"); discard tx }
+fn parse(x: Int) -> Int with t: Throw { if x < 0 { t.throw("bad input") } else { x } }
+struct RollbackOnDrop: destruct { tx: Tx } drop with Db { rollback(self.tx) }
+effect Mark { fn mark(); }
+handler Hold(a: RollbackOnDrop) for Mark with db: Db {
+    fn mark() { () }
+    finally { let x = self.a; destroy x }
+}
+fn main() {
+    with db = DbLog {
+        with h = Hold[db](RollbackOnDrop { tx: begin() }) { () }
+    }
+}
+//~ WARNING S-UnusedItem @8
+//~ WARNING S-UnusedItem @10

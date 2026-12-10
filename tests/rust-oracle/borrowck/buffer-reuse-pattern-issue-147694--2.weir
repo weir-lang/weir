@@ -1,0 +1,34 @@
+// rust: tests/ui/borrowck/buffer-reuse-pattern-issue-147694.rs @ ec65cd52bba13d491ff65c9d218b39753755c84a
+// rust-verdict: reject E0597
+// adapted: `vec!` is a `Buf` filled by `push`; `extend(data.split(…))` pushes one subslice view `&data[0..2]` of the loop's own `Buf` (Weir's `split` is a lending cursor whose views cannot be stored), and `&[u8]` elements are `&Slice<u8>`, a byte view being no type argument; the consuming `for` over `sources` is `sources.into_iter()`.
+// A `Buf` outside a loop stores a borrow of a `Buf` owned by one iteration and is cleared at the start of the next, which still uses it after `data` was dropped.
+
+use std::buf::{Buf};
+
+fn process_data(b: &Buf<&Slice<u8>>) {}
+
+fn source(a: u8, b: u8) -> Buf<u8> with Alloc {
+    let v: Buf<u8> = Buf::new();
+    v.push(a);
+    v.push(b);
+    v.push(3);
+    v
+}
+
+fn test() with Alloc, Panic {
+    let sources: Buf<Buf<u8>> = Buf::new();
+    sources.push(source(1, 2));
+    sources.push(source(6, 7));
+    let buffer: Buf<&Slice<u8>> = Buf::new();
+    for source in sources.into_iter() {
+        buffer.clear();
+        let data: Buf<u8> = source;
+        buffer.push(&data[0..2]);
+        process_data(&buffer);
+    }
+}
+
+fn main() -> Int with Alloc, Panic {
+    test();
+    0
+}

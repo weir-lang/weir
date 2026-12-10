@@ -1,0 +1,246 @@
+//! What lowering reported (surface.md §1 "Errors of every phase"): the errors, the warnings and
+//! the prelude clashes, with what is recorded beside an error (the ambiguous variant uses, the
+//! unresolved names, the error nodes), so a trial lowering undoes its reports with the rest.
+
+use std::collections::HashSet;
+
+use crate::surface::{SRule, SurfaceError, ast};
+use crate::syntax::{FileId, Span};
+
+#[derive(Clone, Default)]
+pub struct Report {
+    errors: Vec<SurfaceError>,
+    /// The warnings of the bodies lowered (design decision 91), never errors: a program whose
+    /// only reports are warnings lowers as it would without them. A body lowered twice (an arm
+    /// in two leaves) reports again, which `finish` folds.
+    warnings: Vec<SurfaceError>,
+    /// A root-module item named as a prelude item, per declaration: it replaces the prelude's
+    /// for every file lowered after, so these are the only errors reported (`finish`).
+    prelude_clashes: Vec<SurfaceError>,
+    /// The names no scope of their file resolves that were reported there (`unresolved`), in
+    /// report order: each is reported once per file, its later uses following from the first.
+    unresolved: Vec<(FileId, String)>,
+    /// The uses an ambiguous unqualified variant name was reported at (step 4 or 5), in report
+    /// order.
+    ambiguous: Vec<Span>,
+    /// Where each `error_node` a body lowering made stands, which a reported error must account
+    /// for (`account_error_nodes`).
+    error_nodes: Vec<Span>,
+}
+
+/// How far each list of a `Report` reached: what a trial lowering rolls back to.
+#[derive(Clone, Copy)]
+pub struct Mark {
+    errors: usize,
+    unresolved: usize,
+    ambiguous: usize,
+    error_nodes: usize,
+}
+
+/// The reports `keep_since` lifted off, which `restore` puts back after a rollback.
+pub struct Kept {
+    errors: Vec<SurfaceError>,
+    unresolved: Vec<(FileId, String)>,
+    ambiguous: Vec<Span>,
+}
+
+/// What lowering reported once it ends: the program's errors (the prelude clashes alone when
+/// there is one), and its warnings, each once, in report order.
+pub struct Reported {
+    pub errors: Result<(), Vec<SurfaceError>>,
+    pub warnings: Vec<SurfaceError>,
+}
+
+impl Report {
+    pub fn err(&mut self, rule: SRule, span: Span, msg: impl Into<String>) {
+        self.errors.push(SurfaceError::new(rule, span, msg));
+    }
+
+    pub fn push(&mut self, e: SurfaceError) {
+        self.errors.push(e);
+    }
+
+    /// A root-module item named as a prelude item (`finish`).
+    pub fn prelude_clash(&mut self, e: SurfaceError) {
+        self.prelude_clashes.push(e);
+    }
+
+    /// A lowered body's errors and warnings, after those reported so far.
+    pub fn body(&mut self, errors: Vec<SurfaceError>, warnings: Vec<SurfaceError>) {
+        self.errors.extend(errors);
+        self.warnings.extend(warnings);
+    }
+
+    /// Whether an error was reported.
+    pub fn has_errors(&self) -> bool {
+        !self.errors.is_empty()
+    }
+
+    pub fn mark(&self) -> Mark {
+        Mark {
+            errors: self.errors.len(),
+            unresolved: self.unresolved.len(),
+            ambiguous: self.ambiguous.len(),
+            error_nodes: self.error_nodes.len(),
+        }
+    }
+
+    /// Whether no error was reported since `m`.
+    pub fn clean_since(&self, m: Mark) -> bool {
+        self.errors.len() == m.errors
+    }
+
+    /// The errors reported since `m`, to annotate.
+    pub fn since_mut(&mut self, m: Mark) -> &mut [SurfaceError] {
+        &mut self.errors[m.errors..]
+    }
+
+    /// Undoes every report since `m`.
+    pub fn rollback(&mut self, m: Mark) {
+        self.errors.truncate(m.errors);
+        self.error_nodes.truncate(m.error_nodes);
+        self.ambiguous.truncate(m.ambiguous);
+        self.unresolved.truncate(m.unresolved);
+    }
+
+    /// Undoes the errors reported since `m`, and only them: a lowering repeated (an arm in two
+    /// leaves) reports what it records once.
+    pub fn drop_errors_since(&mut self, m: Mark) {
+        self.errors.truncate(m.errors);
+    }
+
+    /// Lifts off the errors reported since `m`, with the ambiguous uses and unresolved names
+    /// reported with them, so a `rollback` to `m` keeps them once they are `restore`d.
+    pub fn keep_since(&mut self, m: Mark) -> Kept {
+        Kept {
+            errors: self.errors.split_off(m.errors),
+            ambiguous: self.ambiguous.split_off(m.ambiguous),
+            unresolved: self.unresolved.split_off(m.unresolved),
+        }
+    }
+
+    pub fn restore(&mut self, kept: Kept) {
+        self.errors.extend(kept.errors);
+        self.ambiguous.extend(kept.ambiguous);
+        self.unresolved.extend(kept.unresolved);
+    }
+
+    /// Whether an ambiguous variant name was reported at `span`.
+    pub fn ambiguous_at(&self, span: Span) -> bool {
+        self.ambiguous.contains(&span)
+    }
+
+    /// `S-Name` at `id`, an unqualified variant name the enums `enums` (as the file writes them,
+    /// two or more: each caller resolves a single one) all have, once per use.
+    pub fn ambiguous_variant(&mut self, id: &ast::Ident, enums: &[String]) {
+        if self.ambiguous.contains(&id.span) {
+            return;
+        }
+        self.ambiguous.push(id.span);
+        let v = &id.name;
+        let list = |sep: &str, f: &dyn Fn(&String) -> String| {
+            let items: Vec<String> = enums.iter().map(f).collect();
+            let (last, rest) = (items.split_last()).expect("an ambiguity names two enums or more");
+            format!("{}{sep}{last}", rest.join(", "))
+        };
+        let of = list(" and of ", &|e| format!("`{e}`"));
+        let write = list(" or ", &|e| format!("`{e}::{v}`"));
+        let msg = format!("`{v}` names a variant of {of}: write {write}");
+        self.err(SRule::Name, id.span, msg);
+    }
+
+    /// `S-Name` for `id`, a name no scope of its file binds in any namespace, with `msg` the
+    /// report: once per name and file, later uses following from the first (as rustc reports an
+    /// unresolved import), and, when std declares a `pub` item of that name, with the `use` that
+    /// imports it (`; it is `std::buf::Buf`: add `use std::buf::{Buf};``). Reached only through
+    /// `Env::unresolved`, which holds the rule for when the hint applies.
+    pub(super) fn unresolved(&mut self, id: &ast::Ident, msg: String) {
+        let hint = match crate::stdlib::module_of(&id.name) {
+            Some(m) => {
+                let n = &id.name;
+                format!("; it is `std::{m}::{n}`: add `use std::{m}::{{{n}}};`")
+            }
+            None => String::new(),
+        };
+        self.wrong_kind(id, format!("{msg}{hint}"));
+    }
+
+    /// `S-Name` for `id`, a name in scope that is another kind of item than its use needs, with
+    /// `msg` the report: once per name and file, as `unresolved` reports, and with no `use`
+    /// hint, since std's item of that name is not the one written.
+    pub fn wrong_kind(&mut self, id: &ast::Ident, msg: String) {
+        let key = (id.span.file, id.name.clone());
+        if self.unresolved.contains(&key) {
+            return;
+        }
+        self.unresolved.push(key);
+        self.err(SRule::Name, id.span, msg);
+    }
+
+    /// An error node a body lowering made at `span`, which a reported error must account for.
+    pub fn error_node(&mut self, span: Span) {
+        self.error_nodes.push(span);
+    }
+
+    /// `lower_program`'s check once every body is lowered: each `error_node` stands where an
+    /// error was reported, so one with no error standing (a lowering that undid its report but
+    /// kept what it implied) is reported here, never elaborated as `()` in a program that checks.
+    pub fn account_error_nodes(&mut self) {
+        if self.errors.is_empty()
+            && let Some(&span) = self.error_nodes.first()
+        {
+            let msg = format!(
+                "internal error: this expression was lowered as an error, but no error was reported; {}",
+                crate::BUG_NOTE
+            );
+            self.err(SRule::Name, span, msg);
+        }
+    }
+
+    /// What was reported, taken: the prelude clashes when there is one, else the errors, each
+    /// unit's uses of a capability it lacks one error (`fold_lacks`).
+    pub fn finish(&mut self) -> Reported {
+        let clashes = std::mem::take(&mut self.prelude_clashes);
+        let errors = if !clashes.is_empty() {
+            Err(clashes)
+        } else if self.errors.is_empty() {
+            Ok(())
+        } else {
+            Err(crate::surface::fold_lacks(std::mem::take(&mut self.errors)))
+        };
+        let mut seen = HashSet::new();
+        let mut warnings = std::mem::take(&mut self.warnings);
+        warnings.retain(|w| seen.insert((w.rule, w.span, w.msg.clone())));
+        Reported { errors, warnings }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::syntax::ItemId;
+
+    fn sp(lo: u32) -> Span {
+        Span {
+            file: FileId::ENTRY,
+            item: ItemId::FILE,
+            lo,
+            hi: lo + 1,
+        }
+    }
+
+    /// An arm lowered in a second leaf drops the errors it reports again, and only them: the
+    /// ambiguous use it recorded the first time stays recorded.
+    #[test]
+    fn drop_errors_since_keeps_the_other_lists() {
+        let mut report = Report::default();
+        assert!(!report.has_errors());
+        let m = report.mark();
+        report.err(SRule::Name, sp(1), "first");
+        assert!(report.has_errors());
+        report.ambiguous.push(sp(2));
+        report.drop_errors_since(m);
+        assert!(report.clean_since(m) && !report.has_errors());
+        assert!(report.ambiguous_at(sp(2)));
+    }
+}

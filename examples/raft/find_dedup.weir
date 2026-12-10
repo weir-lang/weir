@@ -1,0 +1,23 @@
+// The seeded bug `NoDedup`: the state machine applies a retried write again. Scenario: a
+// snapshot after every applied entry, so the leader's step that applies a client's INCR writes
+// and has crash points before the reply leaves; the client retries the INCR on the next leader,
+// which applies it twice. Two commands a client (client 1's first is the INCR) keep the first
+// path under `weir run`'s default fuel, which a snapshot per entry otherwise exceeds. One rare
+// arm, a crash in `server::finish` (docs/research/explore-steer.md §1). `weir explore
+// --stop-on-failure --max-fuel 50000000 examples/raft/find_dedup.weir` finds it at path 24, and
+// `--sample 1` at path 19 (explore-steer.md §4, §6); `-- clean` searches the same scenario
+// without the bug.
+use std::sim::{Draws, FAULT};
+use bugs::{Bug};
+use search::{session, scenario, unless_clean};
+
+fn main() -> Int with Alloc, Loopback, Panic, Lock, Env {
+    let sc = scenario(unless_clean(Bug::NoDedup));
+    sc.snapshot_every = 1;
+    sc.ops = 2;
+    let n = session(sc, Draws::Scope(1, FAULT));
+    if n > 0 { 1 } else { 0 }
+}
+
+//> outcome: value 1
+//> trace:

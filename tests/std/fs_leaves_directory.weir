@@ -1,0 +1,149 @@
+// `std::fs`'s `EXDEV` (research/io-errors.md §7). A path that leaves the directory it is resolved
+// beneath, absolute or a `..` above it, is `LeavesDirectory`, whose text says so: under
+// `std::fs::Blocking` beneath the root's directory, where a program's `-- /abs/path` argument
+// meets it, and under `std::memfs`; `Error`'s `Display` and `Debug` add the errno as Rust's do. A
+// rename whose two names are on different file systems keeps `CrossesDevices` and glibc's text:
+// no test can mount a second file system beneath its directory, so `Mounted` stands in for one by
+// answering `EXDEV` to every rename, and a rename to a name above the directory under it is still
+// `LeavesDirectory`. A rename decides by its names' text alone, before its op runs: absolute, or
+// a `..` above the directory once `.`, empty components and a trailing `/` are skipped (`l/`, a
+// link out met at a rename's last component, is not followed, as `renameat` does not follow it).
+// `ErrorKind::from_errno(18)` stays `CrossesDevices`; both kinds' errno is 18.
+use std::fs::{Fs, Dir, Blocking, cwd};
+use std::error::{Error, ErrorKind};
+use std::memfs::{MemFs, root};
+use std::string::{println};
+use std::test::{assert_eq};
+
+// What reading `path` beneath `dir` answers: its error's text.
+fn read(dir: &Dir, path: &[u8]) with Fs, Alloc portable, Stdout {
+    match dir.read_all(path) {
+        Ok(_) => println(&"read"),
+        Err(e) => println(&f"read {path}: {e}"),
+    }
+}
+
+// What renaming `from` to `to` beneath `dir` answers: its error's kind and text.
+fn rename(dir: &Dir, from: &[u8], to: &[u8]) with Fs, Stdout {
+    match dir.rename(from, to) {
+        Ok(()) => println(&"renamed"),
+        Err(e) => println(&f"rename {from} {to}: {e:?}: {e}"),
+    }
+}
+
+// The kind a rename of `from` to `to` beneath `dir` answers.
+fn kind(dir: &Dir, from: &[u8], to: &[u8]) with Fs, Stdout {
+    match dir.rename(from, to) {
+        Ok(()) => println(&f"{from} {to}: renamed"),
+        Err(e) => println(&f"{from} {to}: {e:?}"),
+    }
+}
+
+// The root's file system, but every rename answers `EXDEV`, as one between two file systems does.
+handler Mounted: shared strict cross for Fs with Sys {
+    tail fn open_errno(dir: &Fd, path: &[u8], flags: Int) {
+        sys_run(op_openat(dir, path, flags))
+    }
+    tail fn read_at_errno(f: &Fd, b: &mut [u8], off: usize) {
+        sys_run(op_read_at(f, b, off))
+    }
+    tail fn write_at_errno(f: &Fd, b: &[u8], off: usize) {
+        sys_run(op_write_at(f, b, off))
+    }
+    tail fn sync_errno(f: &Fd) {
+        sys_run(op_sync(f))
+    }
+    tail fn size_errno(f: &Fd) {
+        sys_run(op_size(f))
+    }
+    tail fn mkdir_errno(dir: &Fd, path: &[u8]) {
+        sys_run(op_mkdirat(dir, path))
+    }
+    tail fn remove_errno(dir: &Fd, path: &[u8]) {
+        sys_run(op_removeat(dir, path))
+    }
+    tail fn rename_errno(_dir: &Fd, _from: &[u8], _to: &[u8]) {
+        Err(18)
+    }
+    tail fn list_errno(dir: &Fd, b: &mut [u8], at: usize) {
+        sys_run(op_list(dir, b, at))
+    }
+    tail fn metadata_errno(dir: &Fd, path: &[u8], b: &mut [u8]) {
+        sys_run(op_statat(dir, path, 1, b))
+    }
+    tail fn symlink_metadata_errno(dir: &Fd, path: &[u8], b: &mut [u8]) {
+        sys_run(op_statat(dir, path, 0, b))
+    }
+    tail fn fd_metadata_errno(f: &Fd, b: &mut [u8]) {
+        sys_run(op_fstat(f, b))
+    }
+    tail fn read_link_errno(dir: &Fd, path: &[u8], b: &mut [u8]) {
+        sys_run(op_readlinkat(dir, path, b))
+    }
+    tail fn symlink_errno(dir: &Fd, original: &[u8], link: &[u8]) {
+        sys_run(op_symlinkat(dir, original, link))
+    }
+    tail fn close_errno(fd: Fd) {
+        sys_run(op_close(fd))
+    }
+}
+
+fn main() -> Int with Sys, Loopback, Alloc, Stdout, Panic, Free {
+    with Blocking {
+        if let Ok(d) = cwd() {
+            read(&d, b"/tmp/bad.txt");
+            read(&d, b"../bad.txt");
+            rename(&d, b"/tmp/a", b"b");
+        }
+    };
+    with MemFs(slots()) {
+        if let Ok(d) = root() {
+            read(&d, b"/etc/passwd");
+            read(&d, b"../a.txt");
+        }
+    };
+    with Mounted {
+        if let Ok(d) = cwd() {
+            rename(&d, b"a", b"b");
+            rename(&d, b"a", b"../b");
+            kind(&d, b"x", b"a/../../b");
+            kind(&d, b"x", b"./../b");
+            kind(&d, b"x", b"/abs");
+            kind(&d, b"x", b"a/..");
+            kind(&d, b"x", b"..");
+            kind(&d, b"x", b"a/b/../..");
+            kind(&d, b"x", b"a/b/../../..");
+            kind(&d, b"x", b"l/");
+            kind(&d, b"x", b"a//./b/");
+            kind(&d, b"./../x", b"y");
+        }
+    };
+    let e: Error<Str> = Error::Kind(LeavesDirectory);
+    println(&f"{e}");
+    println(&f"{e:?}");
+    assert_eq(LeavesDirectory.errno(), Some(18));
+    assert_eq(ErrorKind::from_errno(18), CrossesDevices);
+    0
+}
+
+//> read /tmp/bad.txt: Path leaves the directory it is resolved beneath (paths are relative to that directory and stay beneath it)
+//> read ../bad.txt: Path leaves the directory it is resolved beneath (paths are relative to that directory and stay beneath it)
+//> rename /tmp/a b: LeavesDirectory: Path leaves the directory it is resolved beneath (paths are relative to that directory and stay beneath it)
+//> read /etc/passwd: Path leaves the directory it is resolved beneath (paths are relative to that directory and stay beneath it)
+//> read ../a.txt: Path leaves the directory it is resolved beneath (paths are relative to that directory and stay beneath it)
+//> rename a b: CrossesDevices: Invalid cross-device link
+//> rename a ../b: LeavesDirectory: Path leaves the directory it is resolved beneath (paths are relative to that directory and stay beneath it)
+//> x a/../../b: LeavesDirectory
+//> x ./../b: LeavesDirectory
+//> x /abs: LeavesDirectory
+//> x a/..: CrossesDevices
+//> x ..: LeavesDirectory
+//> x a/b/../..: CrossesDevices
+//> x a/b/../../..: LeavesDirectory
+//> x l/: CrossesDevices
+//> x a//./b/: CrossesDevices
+//> ./../x y: LeavesDirectory
+//> Path leaves the directory it is resolved beneath (paths are relative to that directory and stay beneath it) (os error 18)
+//> Os { code: 18, kind: LeavesDirectory, message: "Path leaves the directory it is resolved beneath (paths are relative to that directory and stay beneath it)" }
+//> outcome: value 0
+//> trace:

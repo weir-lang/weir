@@ -1,0 +1,74 @@
+// `std::sim::world`'s schedule (systems.md §13.2's `sim_seed_schedule`): tasks due at one time
+// run in an order drawn from the seed, so one seed is one schedule and another seed may be
+// another; `weir explore` finds one path.
+use std::time::{Clock};
+use std::rand::{Random};
+use std::task::{Tasks};
+use std::sim::{world, Draws};
+use std::test::{assert_eq};
+
+// Two steps of a task, each recorded as an event and followed by a yield to the tasks due now.
+fn steps(first: Str, second: Str) with Clock {
+    event(first);
+    Clock.sleep(0);
+    event(second);
+    Clock.sleep(0)
+}
+
+// Three tasks, all due at every turn: the order of their steps is the seed's.
+fn race(seed: Int) -> Int with Alloc, Panic {
+    world(0, Draws::Seed(seed), || {
+        spawn(|| steps("a1", "a2"));
+        spawn(|| steps("b1", "b2"));
+        spawn(|| steps("c1", "c2"));
+        Clock.now()
+    })
+}
+
+// A draw's last decimal digit.
+fn digit() -> Int with Random {
+    let x = Random.next();
+    x % 10
+}
+
+// What the tasks sleep is drawn from the world's generator, so the order they wake in is the
+// seed's too; a task captures the draw by value, since it may not capture the body's `Random`
+// (std gap G15). The body sleeps past them and draws once more, after every draw before it.
+fn naps(seed: Int) -> Int with Alloc, Panic {
+    world(0, Draws::Seed(seed), || {
+        let dx = digit();
+        let dy = digit();
+        spawn(|| {
+            Clock.sleep(dx);
+            event("x")
+        });
+        spawn(|| {
+            Clock.sleep(dy);
+            event("y")
+        });
+        Clock.sleep(10);
+        digit()
+    })
+}
+
+// One seed, one schedule (`weir test`).
+#[test]
+fn one_seed_one_draw_sequence() with Alloc, Panic {
+    assert_eq(naps(5), naps(5))
+}
+
+fn main() -> Int with Alloc, Panic {
+    let a = race(1);
+    event("|");
+    let b = race(2);
+    event("|");
+    let c = race(1);
+    event("|");
+    let d = naps(4);
+    event("|");
+    let e = naps(6);
+    a +% b +% c +% d *% 10 +% e
+}
+
+//> outcome: value 24
+//> trace: a1, c1, b1, c2, b2, a2, |, b1, c1, a1, b2, a2, c2, |, a1, c1, b1, c2, b2, a2, |, y, x, |, x, y

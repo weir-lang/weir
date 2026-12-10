@@ -1,0 +1,32 @@
+// rust: tests/ui/borrowck/issue-62007-assign-field.rs @ ec65cd52bba13d491ff65c9d218b39753755c84a
+// rust-verdict: accept
+// adapted: `Vec<&mut T>` is `Buf<&mut T>`; the 1-tuple `(&mut List<T>,)` is a one-field struct (Weir tuples have 2 to 6 components); the deref coercion of `n: &mut Box<List<T>>` is written `&mut **n`.
+// Assigning the field `list.0` kills the borrows through the old one, so `list.0.value` can be borrowed `&mut` again on the next iteration.
+use std::buf::{Buf};
+
+struct List<T> {
+    value: T,
+    next: Option<Box<List<T>>>,
+}
+
+struct One<T> {
+    f0: &mut List<T>,
+}
+
+fn to_refs<T>(list: One<T>) -> Buf<&mut T> with Alloc, Free {
+    let result = Buf::new();
+    loop {
+        result.push(&mut list.f0.value);
+        if let Some(n) = list.f0.next.as_mut() {
+            list.f0 = &mut **n;
+        } else {
+            return result;
+        }
+    }
+}
+
+fn main() -> Int with Alloc, Free {
+    let l = List { value: 1, next: Some(Box::new(List { value: 2, next: None })) };
+    let r = to_refs(One { f0: &mut l });
+    r.len().wrap::<Int>()
+}

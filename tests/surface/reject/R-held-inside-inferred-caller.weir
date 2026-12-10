@@ -1,0 +1,54 @@
+// surface R-held-inside-inferred-caller
+//~ ERROR R-Bound @50
+// `start`'s inferred `inside(l)` is not met: `b` is bound inside the `with`.
+effect Exec {
+    fn spawn(f: held fn());
+}
+
+effect Clk {
+    fn tick();
+}
+
+handler Seq(s: Slots<Unit, once>): shared cross for Exec {
+    fn spawn(f: fn()) {
+        slot_push_ready(self.s, task(f))
+    }
+    finally {
+        loop {
+            if slot_next(self.s) {
+                let k = slot_take(self.s);
+                resume k(());
+                slot_done(self.s)
+            } else {
+                break
+            }
+        }
+        slot_drop(self.s)
+    }
+}
+
+handler Ticker: shared for Clk {
+    fn tick() {
+        event("tick")
+    }
+}
+
+struct B {
+    v: Int,
+}
+
+fn start(l: &B) with Exec {
+    spawn(|| {
+        let v = l.v;
+        event("read")
+    })
+}
+
+fn main() -> Int with Alloc {
+    with Seq(slots()) {
+        let b = B { v: 5 };
+        start(&b)
+    };
+    0
+}
+//~ WARNING S-UnusedVar @42

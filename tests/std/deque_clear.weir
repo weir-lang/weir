@@ -1,0 +1,48 @@
+// `Deque::truncate` and `clear` destroy the elements they remove, last first, and keep the ring:
+// `String` items across a wrap (no leak under the monitors), then `Tok`s tracing `dN` when
+// destroyed, each exactly once.
+use std::deque::{Deque};
+use std::string::{String, println};
+
+struct Tok: forget {
+    n: Int,
+} drop {
+    if self.n == 1 { event("d1") } else if self.n == 2 { event("d2") } else { event("d3") }
+}
+
+fn main() -> Int with Alloc, Stdout {
+    let q: Deque<String> = Deque::with_capacity(4);
+    q.push_back(String::from_str("c"));
+    q.push_back(String::from_str("d"));
+    q.push_front(String::from_str("b"));
+    q.push_front(String::from_str("a"));
+    q.truncate(9);
+    let full = q.len();
+    q.truncate(2);
+    for s in q.iter() { println(s) };
+    let kept = q.len();
+    q.clear();
+    let cleared = q.len();
+    q.push_back(String::from_str("e"));
+    if let Some(s) = q.front() { println(s) };
+
+    let t: Deque<Tok> = Deque::new();
+    t.push_back(Tok { n: 1 });
+    t.push_back(Tok { n: 2 });
+    t.push_back(Tok { n: 3 });
+    event("truncate");
+    t.truncate(1);
+    event("clear");
+    t.clear();
+    event("cleared");
+    t.push_back(Tok { n: 2 });
+    event("drop");
+    destroy t;
+    (full *% 100 +% kept *% 10 +% cleared).wrap::<Int>()
+}
+
+//> a
+//> b
+//> e
+//> outcome: value 420
+//> trace: truncate, d3, d2, clear, d1, cleared, drop, d2

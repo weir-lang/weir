@@ -1,0 +1,53 @@
+// surface-only A-generic-handler-count-once-shared ✅ an effect-generic handler over an effect of `once` ops under a `shared` handler: the clause counts each op through another effect, by `op.index`, and forwards it; each generated clause cancels its continuation on an abort and resumes with the answer (surface.md §3, decision 4910)
+//~ OUTCOME value 42199
+//~ TRACE charge, charge, ship, ship, charge, charge
+use std::effect::{Op};
+
+effect Shop {
+    once fn charge(cents: Int) -> Int;
+    once fn ship(order: Int, receipt: Int);
+}
+
+effect Tally {
+    fn bump(i: usize);
+}
+
+handler Count<E: effect>: shared for E with E, Tally {
+    fn _<A, R>(op: Op, args: A) -> R {
+        bump(op.index);
+        let r = forward(args);
+        event(op.name);
+        r
+    }
+}
+
+handler Counter(n: &Atomic<usize>): shared for Tally {
+    fn bump(i) {
+        self.n.fetch_add(i +% 1, SeqCst);
+    }
+}
+
+handler Stripe(next: Atomic<Int>): shared for Shop {
+    once fn charge(cents) cont k {
+        event("charge");
+        resume k(self.next.fetch_add(cents, SeqCst))
+    }
+    once fn ship(order, receipt) cont k {
+        event("ship");
+        resume k(())
+    }
+}
+
+fn checkout(order: Int) -> Int with Shop {
+    let r = charge(1999);
+    ship(order, r);
+    let s = charge(1);
+    r +% s
+}
+
+fn main() -> Int {
+    let n = atomic(0usize);
+    let r = with Stripe(atomic(100)) { with Counter(&n) { with Count::<Shop> { checkout(7) } } };
+    r +% n.load(SeqCst).wrap::<Int>() *% 10000
+}
+//~ WARNING S-UnusedVar @35

@@ -1,0 +1,44 @@
+// `std::fs::Dir::append` under `std::memfs`'s `MemFs`: a missing file is created and written at
+// 0, a second open writes after what the first left, and `position` starts at the file's length;
+// the file reads back as both writes in order.
+use std::fs::{Fs, Dir};
+use std::error::{ErrorKind};
+use std::memfs::{MemFs, root};
+use std::string::{println};
+
+// Appends `line` to `path` beneath `dir` and closes it; answers the cursor it started at.
+fn log(dir: &Dir, path: &[u8], line: &[u8]) -> Result<usize, ErrorKind> with Fs {
+    let w = dir.append(path)?;
+    let at = w.position();
+    if let Err(e) = w.write_all(line) {
+        let _ = w.close();
+        return Err(e)
+    };
+    w.close()?;
+    Ok(at)
+}
+
+// Two appends, then the file read back.
+fn run(dir: &Dir) -> Result<Unit, ErrorKind> with Fs, Alloc portable, Stdout {
+    let a = log(dir, b"log.txt", b"one\n")?;
+    let b = log(dir, b"log.txt", b"two\n")?;
+    if a == 0 && b == 4 { event("at 0, then at 4") };
+    let all = dir.read_all(b"log.txt")?;
+    println(&all);
+    Ok(())
+}
+
+fn main() -> usize with Alloc, Loopback, Stdout {
+    with MemFs(slots()) {
+        if let Ok(r) = root() {
+            if run(&r).is_ok() { event("both appended") };
+        }
+    };
+    0
+}
+
+//> one
+//> two
+//>
+//> outcome: value 0
+//> trace: at 0, then at 4, both appended

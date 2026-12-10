@@ -1,0 +1,1056 @@
+//! The printer is the parser's inverse: `print::program` output reparses to the same AST
+//! (spans and ids aside), prints identically again, and checks to the same verdict and rules.
+//! Covers every corpus case, every ```weir block of docs/core-examples.md, the prelude, and random
+//! expressions, types and entry facts (`requires`; precedence and parenthesisation the corpus may
+//! never exercise).
+
+mod common;
+
+use std::collections::BTreeMap;
+
+use hegel::TestCase;
+use hegel::generators as gs;
+use weir::Analysis;
+use weir::check::Rule;
+use weir::print;
+use weir::syntax::{
+    BinOp, Block, BoundDecl, BoundExpr, BoundNames, BoundRowAtom, BoundTerm, CapArg, CapArgKind,
+    CapParam, Count, DynHolds, Edges, Expr, ExprKind, FactConst, FactOp, FactTerm, FieldInit,
+    FileId, FloatTy, FnTy, GroundSpec, Guard, IntTy, Kind, Len, MatchArm, MatchMode, Moved,
+    Mutability, NewInit, OriginPath, Param, Program, RegionClass, Require, Sign, SourceMap, Span,
+    Stmt, Ty, VariantPat,
+};
+use weir::syntax::{Ground, GroundAtom};
+
+/// `Debug` of an AST with every `Span { … }`, `ExprId { … }`, `BlockId { … }` and item node
+/// count blanked, so two trees compare equal exactly when they differ only in positions and id
+/// numbering. Scrubbing the rendering keeps the comparison complete for AST fields added later.
+fn erased(ast: &impl std::fmt::Debug) -> String {
+    let s = format!("{ast:?}");
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s.as_str();
+    while let Some(at) = rest.find(" {") {
+        let head = &rest[..at];
+        match ["Span", "ExprId", "BlockId", "ItemNodes"]
+            .into_iter()
+            .find(|n| head.ends_with(n))
+        {
+            Some(n) => {
+                let close = rest[at..]
+                    .find('}')
+                    .expect("a Span's or an id's Debug closes");
+                out.push_str(&head[..at - n.len()]);
+                out.push_str("Id");
+                rest = &rest[at + close + 1..];
+            }
+            None => {
+                out.push_str(&rest[..at + 2]);
+                rest = &rest[at + 2..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The rules the analysis reports, with multiplicity; lines move when a program is reprinted.
+fn rules(an: &Analysis) -> BTreeMap<Rule, usize> {
+    let mut m = BTreeMap::new();
+    for d in &an.report().expect("parses").diags {
+        *m.entry(d.rule).or_insert(0) += 1;
+    }
+    m
+}
+
+/// `src` parsed as file `file` named `name` into `p` and `sm`; the rendered error otherwise.
+fn parse_into(
+    p: &mut Program,
+    sm: &mut SourceMap,
+    file: FileId,
+    name: &str,
+    src: &str,
+) -> Result<(), String> {
+    weir::syntax::parse_into(p, sm, file, name, src).map_err(|e| sm.show(&e).to_string())
+}
+
+/// `src` alone parsed as file `file` named `name`.
+fn parse(file: FileId, name: &str, src: &str) -> Result<Program, String> {
+    let (mut p, mut sm) = (Program::default(), SourceMap::default());
+    parse_into(&mut p, &mut sm, file, name, src).map(|()| p)
+}
+
+/// Why the program `a1` loaded fails to round-trip through the printer, if it does; its printed
+/// text otherwise.
+fn roundtrip(a1: &Analysis) -> Result<String, String> {
+    let p1 =
+        (a1.program()).map_err(|e| format!("original does not parse: {}", a1.sources().show(e)))?;
+    let s = print::program(p1);
+    let a2 = Analysis::new("printed.w", &s);
+    let p2 = (a2.program()).map_err(|e| {
+        let sm = a2.sources();
+        format!("printed program does not parse: {}\n{s}", sm.show(e))
+    })?;
+    if erased(&p1) != erased(&p2) {
+        return Err(format!("reparsed AST differs; printed:\n{s}"));
+    }
+    let again = print::program(p2);
+    if again != s {
+        return Err(format!("printing is not idempotent:\n{s}\n---\n{again}"));
+    }
+    let (r1, r2) = (rules(a1), rules(&a2));
+    if r1 != r2 {
+        return Err(format!("verdict changed: {r1:?} -> {r2:?}; printed:\n{s}"));
+    }
+    Ok(s)
+}
+
+/// The ```weir blocks of docs/core-examples.md, named by their opening line.
+fn examples() -> Vec<(String, String)> {
+    (common::examples_md_programs(&common::examples_md()).into_iter())
+        .map(|p| (format!("examples.md:{}", p.line), p.src))
+        .collect()
+}
+
+fn all_cases() -> Vec<(String, String)> {
+    let ex_files = common::example_files("w").into_iter().map(|f| {
+        let name = format!("examples/{}", f.file_name().unwrap().to_string_lossy());
+        let src = std::fs::read_to_string(f).expect("read example");
+        (name, src)
+    });
+    common::programs()
+        .into_iter()
+        .map(|p| (p.name, p.src))
+        .chain(examples())
+        .chain(ex_files)
+        .collect()
+}
+
+/// Every corpus case and example round-trips (`roundtrip`).
+#[test]
+fn corpus_and_examples_roundtrip() {
+    let cases = all_cases();
+    assert!(cases.len() > 600, "corpus and examples found");
+    let failures: Vec<String> = common::par_map(&cases, |(name, src)| {
+        let an = Analysis::new("src.w", src);
+        roundtrip(&an).err().map(|e| format!("{name}: {e}"))
+    })
+    .into_iter()
+    .flatten()
+    .collect();
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
+
+#[test]
+fn prelude_roundtrips() {
+    let prelude = |src: &str| parse(FileId::Prelude, weir::syntax::PRELUDE_NAME, src);
+    let p1 = prelude(weir::prelude::PRELUDE).expect("prelude parses");
+    let s = print::prelude(&p1);
+    let p2 = prelude(&s).unwrap_or_else(|e| panic!("printed prelude does not parse: {e}\n{s}"));
+    assert_eq!(erased(&p1), erased(&p2), "printed:\n{s}");
+    assert_eq!(print::prelude(&p2), s);
+}
+
+/// The parser admits only an earlier effect as a parent, but a mutated AST (the fuzzer's
+/// `item-rename` giving two effects one name) can make inclusion a cycle: printing it ends, each
+/// effect printed once (decision 1481).
+#[test]
+fn effect_parent_cycle_prints() {
+    let src = "effect A { tail op a() -> Unit; }\neffect B : A { tail op b() -> Unit; }\n";
+    let mut p = parse(FileId::USER, "cycle.w", src).expect("parses");
+    p.effects[0].parents = vec![weir::syntax::EffectParent {
+        name: "B".to_string(),
+        span: p.effects[1].parents[0].span,
+        ops: 0,
+    }];
+    let s = print::program(&p);
+    assert_eq!(s.matches("effect ").count(), 2, "printed:\n{s}");
+}
+
+/// `syntax::fill_values` overwrites every value an earlier fill wrote (`comptime`'s rounds fill
+/// one parse again and again): over every case and example declaring a `const`, filling from no
+/// values, from other values and back to none gives what filling the unvalued parse gives,
+/// compared whole (`Debug`, positions and ids included).
+#[test]
+fn filled_values_do_not_depend_on_earlier_fills() {
+    use std::sync::Arc;
+    use weir::syntax::{ConstEval, ConstTable, ConstValue, Frozen};
+    let parse = |src: &str| {
+        let (mut p, mut sm) = (Program::default(), SourceMap::default());
+        let prelude = (weir::prelude::PRELUDE, weir::syntax::PRELUDE_NAME);
+        weir::syntax::parse_into(&mut p, &mut sm, FileId::Prelude, prelude.1, prelude.0)
+            .expect("prelude parses");
+        weir::syntax::parse_into(&mut p, &mut sm, FileId::USER, "t.w", src).ok()?;
+        weir::syntax::fill_homes(&mut p);
+        Some(p)
+    };
+    // Integer and `Bool` `const`s get values from `k` on; any other none.
+    let table = |p: &Program, k: i128| -> ConstTable {
+        (p.consts.iter().enumerate())
+            .map(|(i, c)| {
+                let value = match &c.ty {
+                    Ty::Fixed(_) | Ty::Int => Some(Frozen::Int(k + i as i128)),
+                    Ty::Bool => Some(Frozen::Bool(true)),
+                    _ => None,
+                };
+                let eval = match value {
+                    Some(value) => ConstEval::Value(Arc::new(ConstValue {
+                        ty: c.ty.clone(),
+                        value,
+                    })),
+                    None => ConstEval::Failed(None),
+                };
+                (c.name.clone(), eval)
+            })
+            .collect()
+    };
+    let filled = |p: &Program, values: &ConstTable| {
+        let mut p = p.clone();
+        weir::syntax::fill_values(&mut p, values);
+        p
+    };
+    let mut seen = 0;
+    for (name, src) in all_cases() {
+        let Some(bare) = parse(&src) else {
+            continue;
+        };
+        if bare.consts.is_empty() {
+            continue;
+        }
+        seen += 1;
+        let (a, b) = (table(&bare, 7), table(&bare, 40));
+        for (from, to) in [
+            (ConstTable::new(), &a),
+            (a.clone(), &b),
+            (b.clone(), &ConstTable::new()),
+        ] {
+            let got = filled(&filled(&bare, &from), to);
+            let want = filled(&bare, to);
+            assert_eq!(format!("{got:?}"), format!("{want:?}"), "{name}");
+        }
+        let none = filled(&bare, &ConstTable::new());
+        assert_eq!(format!("{none:?}"), format!("{bare:?}"), "{name}");
+    }
+    assert!(seen > 15, "cases declaring a `const` found: {seen}");
+}
+
+// ---------------------------------------------------------------- random expressions and types
+
+fn mk(kind: ExprKind) -> Expr {
+    Expr {
+        kind,
+        span: Default::default(),
+        id: Default::default(),
+    }
+}
+
+fn blk(stmts: Vec<Stmt>, tail: Option<Expr>) -> Block {
+    Block {
+        stmts,
+        tail: tail.map(Box::new),
+        span: Default::default(),
+        end: Default::default(),
+        id: Default::default(),
+    }
+}
+
+fn pick<T: Clone>(tc: &TestCase, xs: &[T]) -> T {
+    xs[tc.draw(gs::integers::<usize>().max_value(xs.len() - 1))].clone()
+}
+
+fn name(tc: &TestCase) -> String {
+    // `mut` exercises `&(mut)`; `B` an uppercase name, which needs parentheses before `{`.
+    pick(tc, &["a", "b", "x", "mut", "B"]).to_string()
+}
+
+fn region(tc: &TestCase) -> String {
+    pick(tc, &["_", "r", "home", "heap"]).to_string()
+}
+
+fn cap_arg(tc: &TestCase) -> CapArg {
+    let kind = match tc.draw(gs::integers::<u8>().max_value(2)) {
+        0 => CapArgKind::Name(pick(tc, &["c", "t"]).to_string()),
+        1 => CapArgKind::Region(name(tc), weir::syntax::RegionCap::Alloc),
+        _ => CapArgKind::Region(name(tc), weir::syntax::RegionCap::Free),
+    };
+    CapArg {
+        kind,
+        span: Span::default(),
+    }
+}
+
+fn many<T>(tc: &TestCase, max: usize, mut f: impl FnMut() -> T) -> Vec<T> {
+    let n = tc.draw(gs::integers::<usize>().max_value(max));
+    (0..n).map(|_| f()).collect()
+}
+
+fn param(tc: &TestCase, depth: u32) -> Param {
+    Param {
+        name: name(tc),
+        ty: tc.draw(gen_ty(depth)),
+        held: false,
+        keep: false,
+        group: None,
+        mutable: false,
+        out: false,
+        span: Span::default(),
+        ty_span: Span::default(),
+    }
+}
+
+/// A declared origin: a parameter path, optionally naming an element range (`[lo]` as the
+/// sugar for `[lo..lo + 1]`, or any `[lo..hi]`).
+fn origin(tc: &TestCase) -> OriginPath {
+    let n = 1 + tc.draw(gs::integers::<usize>().max_value(1));
+    let path = (0..n)
+        .map(|_| pick(tc, &["v", "w", "i"]).to_string())
+        .collect();
+    let range = if tc.draw(gs::booleans()) {
+        None
+    } else {
+        let lo = fact_term(tc, false);
+        let hi = if tc.draw(gs::booleans()) {
+            FactTerm {
+                path: lo.path.clone(),
+                offset: lo.offset + 1,
+                consts: lo.consts.clone(),
+            }
+        } else {
+            fact_term(tc, false)
+        };
+        Some((lo, hi))
+    };
+    OriginPath { path, range }
+}
+
+/// A type in the parser's normal form: `Budget` rows sorted and deduplicated, with `Alloc` and
+/// `Free` carrying a region; continuation kinds suspending. A `fn` type's result may end in a
+/// `fn` type whose limit slot is open, which the printer parenthesises where this type's limit
+/// or `portable` would reach it.
+#[hegel::composite]
+fn gen_ty(tc: &TestCase, depth: u32) -> Ty {
+    let leaf = tc.draw(gs::integers::<u8>().max_value(if depth == 0 { 6 } else { 23 }));
+    let sub = |tc: &TestCase| Box::new(tc.draw(gen_ty(depth - 1)));
+    match leaf {
+        0 => Ty::Unit,
+        1 => Ty::Int,
+        15 if tc.draw(gs::booleans()) => Ty::Float(pick(tc, &FloatTy::ALL)),
+        15 => Ty::Fixed(pick(tc, &IntTy::ALL)),
+        2 if tc.draw(gs::booleans()) => Ty::Bool,
+        2 => Ty::Char,
+        3 => Ty::Str,
+        4 => Ty::Never,
+        5 => {
+            let home = tc.draw(gs::booleans()).then(|| region(tc).into());
+            let args = if depth > 0 && tc.draw(gs::booleans()) {
+                many(tc, 2, || tc.draw(gen_ty(depth - 1)))
+            } else {
+                Vec::new()
+            };
+            Ty::Named(pick(tc, &["Link", "S", "Option"]).into(), home, args)
+        }
+        6 => Ty::Owner(
+            RegionClass::Arena,
+            tc.draw(gs::booleans()).then(|| region(tc)),
+            Vec::new(),
+        ),
+        7 => Ty::Boxed(region(tc), sub(tc)),
+        8 => Ty::RRef(region(tc), sub(tc)),
+        19 => Ty::Gen(region(tc), sub(tc)),
+        9 => {
+            let mut origs = vec![origin(tc)];
+            origs.extend(many(tc, 2, || origin(tc)));
+            let origs = if tc.draw(gs::booleans()) {
+                None
+            } else {
+                Some(origs)
+            };
+            Ty::Borrow(Mutability::of(tc.draw(gs::booleans())), sub(tc), origs)
+        }
+        10 => Ty::Rc(
+            pick(tc, &[Count::Plain, Count::Atomic]),
+            region(tc),
+            sub(tc),
+        ),
+        21 => Ty::Ptr(region(tc), sub(tc)),
+        11 => Ty::Cont(sub(tc), pick(tc, &[Kind::Linear, Kind::Once])),
+        12 => Ty::Queue(sub(tc), pick(tc, &[Kind::Linear, Kind::Once])),
+        13 => Ty::Owner(
+            RegionClass::Tracked,
+            tc.draw(gs::booleans()).then(|| region(tc)),
+            many(tc, 2, || tc.draw(gen_ty(depth - 1))),
+        ),
+        20 => Ty::Owner(
+            RegionClass::Pool,
+            tc.draw(gs::booleans()).then(|| region(tc)),
+            many(tc, 2, || tc.draw(gen_ty(depth - 1))),
+        ),
+        16 => Ty::Waker,
+        17 => {
+            if tc.draw(gs::booleans()) {
+                Ty::Atomic(sub(tc))
+            } else {
+                Ty::Mutex(sub(tc))
+            }
+        }
+        18 => Ty::Slots(sub(tc), pick(tc, &[Kind::Linear, Kind::Once])),
+        22 => {
+            let n = tc.draw(gs::integers::<u64>().max_value(64));
+            match tc.draw(gs::integers::<u8>().max_value(2)) {
+                0 => Ty::Bytes(None),
+                1 => Ty::Bytes(Some(Len::Lit(n))),
+                _ => Ty::Array(Len::Lit(n), sub(tc)),
+            }
+        }
+        23 => {
+            let ps = many(tc, 2, || tc.draw(gen_ty(depth - 1)));
+            let limit = tc.draw(gs::booleans()).then(|| gen_bound(tc));
+            let port = tc.draw(gs::booleans());
+            let ret = tc.draw(gen_ty(depth - 1));
+            Ty::Fn(Box::new(FnTy {
+                rparams: Vec::new(),
+                caps: Vec::new(),
+                params: ps,
+                ret,
+                limit,
+                portable: port,
+            }))
+        }
+        14 => Ty::Dyn(
+            region(tc),
+            Mutability::of(tc.draw(gs::booleans())),
+            DynHolds::of(tc.draw(gs::booleans())),
+            Box::new(FnTy {
+                rparams: Vec::new(),
+                caps: dyn_caps(tc),
+                params: many(tc, 2, || tc.draw(gen_ty(depth - 1))),
+                ret: tc.draw(gen_ty(depth - 1)),
+                limit: None,
+                portable: false,
+            }),
+        ),
+        24.. => unreachable!("drawn at most 23"),
+    }
+}
+
+/// A bound expression: one or two terms, each a bound's name or components, at least one.
+fn gen_bound(tc: &TestCase) -> BoundExpr {
+    let term = |tc: &TestCase| {
+        if tc.draw(gs::booleans()) {
+            return BoundTerm::Named(pick(tc, &["realtime", "quiet"]).to_string());
+        }
+        let effects = |tc: &TestCase| many(tc, 2, || pick(tc, &["Alloc", "Log"]).to_string());
+        let names = match tc.draw(gs::integers::<u8>().max_value(3)) {
+            0 => None,
+            1 => Some(BoundNames::Any),
+            2 => Some(BoundNames::Only(effects(tc))),
+            _ => Some(BoundNames::Except(effects(tc))),
+        };
+        let ground = tc.draw(gs::booleans()).then(|| GroundSpec {
+            except: tc.draw(gs::booleans()),
+            atoms: (GroundAtom::ALL.into_iter())
+                .filter(|_| tc.draw(gs::booleans()))
+                .fold(Ground::NONE, Ground::with),
+        });
+        let edges =
+            (names.is_none() && ground.is_none() || tc.draw(gs::booleans())).then(|| Edges {
+                a: tc.draw(gs::booleans()),
+                s: tc.draw(gs::booleans()),
+            });
+        BoundTerm::Parts {
+            names,
+            ground,
+            edges,
+        }
+    };
+    let mut terms = vec![term(tc)];
+    if tc.draw(gs::booleans()) {
+        terms.push(term(tc));
+    }
+    BoundExpr { terms }
+}
+
+/// A `dyn` closure's capability parameters, as `fn[c̄]` writes them: named binders over a
+/// non-root effect or a region-serving `Alloc`.
+fn dyn_caps(tc: &TestCase) -> Vec<CapParam> {
+    many(tc, 2, || {
+        let (name, effect) = pick(tc, &[("l", "Log"), ("g", "Ys"), ("a", "Alloc")]);
+        CapParam {
+            name: name.to_string(),
+            effect: effect.to_string(),
+            region: (effect == "Alloc").then(|| region(tc)),
+            bound: BoundDecl::default(),
+            span: Span::default(),
+            binder: Some(Span::default()),
+            effect_args: Vec::new(),
+            reserve: false,
+        }
+    })
+}
+
+fn gen_block(tc: &TestCase, depth: u32) -> Block {
+    let stmts = many(tc, 2, || match tc.draw(gs::integers::<u8>().max_value(2)) {
+        0 => Stmt::Let {
+            name: name(tc),
+            ty: tc.draw(gs::booleans()).then(|| tc.draw(gen_ty(1))),
+            ty_span: Span::default(),
+            init: tc.draw(gen_expr(depth)),
+            span: Span::default(),
+        },
+        1 => Stmt::Expr(tc.draw(gen_expr(depth))),
+        _ => Stmt::Expr(assign(tc, depth)),
+    });
+    let tail = match tc.draw(gs::integers::<u8>().max_value(2)) {
+        0 => None,
+        1 => Some(tc.draw(gen_expr(depth))),
+        _ => Some(assign(tc, depth)),
+    };
+    blk(stmts, tail)
+}
+
+fn assign(tc: &TestCase, depth: u32) -> Expr {
+    let lhs = tc.draw(gen_expr(depth));
+    let rhs = tc.draw(gen_expr(depth));
+    mk(ExprKind::Assign(Box::new(lhs), Box::new(rhs)))
+}
+
+fn field_inits(tc: &TestCase, depth: u32) -> Vec<FieldInit> {
+    many(tc, 2, || FieldInit {
+        name: pick(tc, &["f", "g"]).to_string(),
+        span: Span::default(),
+        value: tc.draw(gen_expr(depth)),
+    })
+}
+
+/// A well-formed expression (no assignment as an operand) of nesting at most `depth`.
+#[hegel::composite]
+fn gen_expr(tc: &TestCase, depth: u32) -> Expr {
+    let leaves = 9;
+    let choice = tc.draw(gs::integers::<u8>().max_value(if depth == 0 { leaves - 1 } else { 47 }));
+    let sub = |tc: &TestCase| Box::new(tc.draw(gen_expr(depth - 1)));
+    let d = depth.saturating_sub(1);
+    mk(match choice {
+        0 => ExprKind::Unit,
+        1 => match tc.draw(gs::integers::<u8>().max_value(2)) {
+            0 => ExprKind::Int(tc.draw(gs::integers::<i64>().min_value(0))),
+            1 => ExprKind::IntLit(tc.draw(gs::integers::<u64>()), Some(pick(tc, &IntTy::ALL))),
+            _ => {
+                let int = tc.draw(gs::integers::<u32>());
+                let frac = tc.draw(gs::integers::<u16>());
+                let exp = tc.draw(gs::integers::<i8>().min_value(-30).max_value(30));
+                let text = match tc.draw(gs::integers::<u8>().max_value(2)) {
+                    0 => format!("{int}.{frac}"),
+                    1 => format!("{int}e{exp}"),
+                    _ => format!("{int}.{frac}E{exp}"),
+                };
+                let suffix = tc.draw(gs::booleans()).then(|| pick(tc, &FloatTy::ALL));
+                ExprKind::FloatLit(text.into(), suffix)
+            }
+        },
+        2 if tc.draw(gs::booleans()) => ExprKind::Bool(tc.draw(gs::booleans())),
+        2 => ExprKind::Char(pick(
+            tc,
+            &['a', '\'', '\\', '\n', '\0', 'é', '\u{10FFFF}', '😀'],
+        )),
+        3 => ExprKind::Str(pick(tc, &["", "s", "a b"]).to_string()),
+        4 | 5 => ExprKind::Var(name(tc)),
+        6 => ExprKind::Discard(name(tc)),
+        7 => ExprKind::Destroy {
+            caps: tc.draw(gs::booleans()).then(|| many(tc, 2, || cap_arg(tc))),
+            var: name(tc),
+        },
+        8 => ExprKind::Cancel(name(tc)),
+        9..=15 => {
+            let op = pick(
+                tc,
+                &[
+                    BinOp::WrapAdd,
+                    BinOp::WrapSub,
+                    BinOp::WrapMul,
+                    BinOp::Lt,
+                    BinOp::Gt,
+                    BinOp::Le,
+                    BinOp::Ge,
+                    BinOp::Eq,
+                ],
+            );
+            ExprKind::Binary(op, sub(tc), sub(tc))
+        }
+        16 | 17 => ExprKind::Field(sub(tc), pick(tc, &["f", "g"]).to_string()),
+        18 => ExprKind::Borrow(Mutability::of(tc.draw(gs::booleans())), sub(tc)),
+        19 => ExprKind::Deref(sub(tc), Vec::new()),
+        20 | 21 => ExprKind::Call {
+            callee: pick(
+                tc,
+                &[
+                    "f",
+                    "g",
+                    "Some",
+                    "None",
+                    "bit_and",
+                    "bit_or",
+                    "bit_xor",
+                    "bit_not",
+                    "shl",
+                    "shr",
+                    "shl_proved",
+                    "shr_proved",
+                    "div",
+                    "rem",
+                    "from",
+                    "try_from",
+                ],
+            )
+            .to_string(),
+            targs: if tc.draw(gs::booleans()) {
+                many(tc, 2, || (tc.draw(gen_ty(1)), Span::default()))
+            } else {
+                Vec::new()
+            },
+            caps: many(tc, 2, || cap_arg(tc)),
+            args: many(tc, 2, || tc.draw(gen_expr(d))),
+        },
+        22 => ExprKind::Perform {
+            cap: pick(tc, &["c", "t"]).to_string(),
+            op: pick(tc, &["op", "f"]).to_string(),
+            args: many(tc, 2, || tc.draw(gen_expr(d))),
+        },
+        23 | 24 => ExprKind::If(sub(tc), gen_block(tc, d), gen_block(tc, d)),
+        // An `else if` chain: the else block holds only an `if`.
+        25 => {
+            let inner = mk(ExprKind::If(sub(tc), gen_block(tc, d), gen_block(tc, d)));
+            ExprKind::If(sub(tc), gen_block(tc, d), blk(Vec::new(), Some(inner)))
+        }
+        26 => ExprKind::Block(gen_block(tc, d)),
+        27 => ExprKind::OnAbort(
+            sub(tc),
+            if tc.draw(gs::booleans()) {
+                Guard::Block(gen_block(tc, d))
+            } else {
+                Guard::Canonical(name(tc), Span::default())
+            },
+        ),
+        28 => ExprKind::Closure {
+            rparams: Vec::new(),
+            caps: Vec::new(),
+            params: many(tc, 2, || param(tc, 1)),
+            ret: tc.draw(gen_ty(1)),
+            body: gen_block(tc, d),
+            moves: many(tc, 2, || Moved {
+                name: name(tc),
+                span: Span::default(),
+                guard: match tc.draw(gs::integers::<u8>().max_value(2)) {
+                    0 => None,
+                    1 => Some(Guard::Block(gen_block(tc, d))),
+                    _ => Some(Guard::Canonical(name(tc), Span::default())),
+                },
+            }),
+        },
+        29 => ExprKind::StructLit(
+            pick(tc, &["S", "Link"]).to_string(),
+            if tc.draw(gs::booleans()) {
+                many(tc, 2, || (tc.draw(gen_ty(1)), Span::default()))
+            } else {
+                Vec::new()
+            },
+            field_inits(tc, d),
+        ),
+        30 if tc.draw(gs::booleans()) => ExprKind::New {
+            cap: cap_arg(tc),
+            name: String::new(),
+            targs: Vec::new(),
+            init: NewInit::Value(Box::new(tc.draw(gen_expr(d)))),
+        },
+        30 => {
+            let variant = tc.draw(gs::booleans());
+            ExprKind::New {
+                cap: cap_arg(tc),
+                name: if variant { "Some" } else { "S" }.into(),
+                targs: if tc.draw(gs::booleans()) {
+                    many(tc, 2, || (tc.draw(gen_ty(1)), Span::default()))
+                } else {
+                    Vec::new()
+                },
+                init: match (variant, tc.draw(gs::booleans())) {
+                    (false, _) => NewInit::Struct(field_inits(tc, d)),
+                    (true, true) => NewInit::Variant(Some(many(tc, 2, || tc.draw(gen_expr(d))))),
+                    (true, false) => NewInit::Variant(None),
+                },
+            }
+        }
+        31 => ExprKind::With {
+            cap: pick(tc, &["c", "h"]).to_string(),
+            handler: pick(tc, &["H", "Nursery"]).to_string(),
+            handler_span: Span::default(),
+            targs: if tc.draw(gs::booleans()) {
+                many(tc, 2, || (tc.draw(gen_ty(1)), Span::default()))
+            } else {
+                Vec::new()
+            },
+            caps: many(tc, 2, || cap_arg(tc)),
+            args: many(tc, 2, || tc.draw(gen_expr(d))),
+            body: gen_block(tc, d),
+        },
+        32 => ExprKind::Activate {
+            region: name(tc),
+            body: gen_block(tc, d),
+        },
+        34 => ExprKind::Loop(
+            tc.draw(gs::booleans())
+                .then(|| pick(tc, &["l", "outer"]).to_string()),
+            gen_block(tc, d),
+        ),
+        35 => match tc.draw(gs::booleans()) {
+            true => ExprKind::Shield(gen_block(tc, d)),
+            false => ExprKind::Within(gen_bound(tc), gen_block(tc, d)),
+        },
+        44 => ExprKind::Unsafe(gen_block(tc, d)),
+        36 => ExprKind::Event(sub(tc)),
+        37 => ExprKind::Resume(name(tc), sub(tc)),
+        38 => ExprKind::Par {
+            cap: name(tc),
+            cap_span: Span::default(),
+            var: name(tc),
+            n: sub(tc),
+            body: gen_block(tc, d),
+        },
+        39 => {
+            let mode = pick(
+                tc,
+                &[
+                    MatchMode::Value,
+                    MatchMode::Borrow(Mutability::Shared),
+                    MatchMode::Borrow(Mutability::Mut),
+                ],
+            );
+            // `match &e` parses as a by-borrow match only of a place.
+            let scrutinee = match mode {
+                MatchMode::Borrow(_) => Box::new(mk(ExprKind::Var(name(tc)))),
+                MatchMode::Value => sub(tc),
+            };
+            ExprKind::Match {
+                mode,
+                scrutinee,
+                arms: many(tc, 2, || {
+                    // An arm with several variants binds only `_`.
+                    let several = tc.draw(gs::booleans());
+                    let names: &[&str] = if several { &["_"] } else { &["a", "b", "_"] };
+                    let pats = (0..1 + usize::from(several))
+                        .map(|_| {
+                            let binders =
+                                many(tc, 2, || (pick(tc, names).to_string(), Span::default()));
+                            VariantPat {
+                                variant: pick(tc, &["V", "W"]).to_string(),
+                                variant_span: Span::default(),
+                                has_parens: !binders.is_empty() || tc.draw(gs::booleans()),
+                                binders,
+                            }
+                        })
+                        .collect();
+                    MatchArm {
+                        pats,
+                        body: tc.draw(gen_expr(d)),
+                        span: Span::default(),
+                    }
+                }),
+            }
+        }
+        40 => ExprKind::Abort(sub(tc)),
+        41 => ExprKind::Return(tc.draw(gs::booleans()).then(|| sub(tc))),
+        42 => ExprKind::Break(
+            tc.draw(gs::booleans())
+                .then(|| pick(tc, &["l", "outer"]).to_string()),
+            tc.draw(gs::booleans()).then(|| sub(tc)),
+        ),
+        43 => ExprKind::Hole(
+            pick(tc, &["h", "todo"]).to_string(),
+            tc.draw(gs::booleans())
+                .then(|| (tc.draw(gen_ty(1)), Span::default())),
+        ),
+        45 => ExprKind::Continue(
+            tc.draw(gs::booleans())
+                .then(|| pick(tc, &["l", "outer"]).to_string()),
+        ),
+        46 => ExprKind::For {
+            label: tc
+                .draw(gs::booleans())
+                .then(|| pick(tc, &["l", "outer"]).to_string()),
+            var: name(tc),
+            var_span: Span::default(),
+            lo: sub(tc),
+            hi: sub(tc),
+            inclusive: tc.draw(gs::booleans()),
+            body: gen_block(tc, d),
+        },
+        47 => ExprKind::Dyn {
+            cap: cap_arg(tc),
+            mutability: Mutability::of(tc.draw(gs::booleans())),
+            holds: DynHolds::of(tc.draw(gs::booleans())),
+            closure: Box::new(mk(ExprKind::Closure {
+                rparams: Vec::new(),
+                caps: dyn_caps(tc),
+                params: many(tc, 2, || param(tc, 1)),
+                ret: tc.draw(gen_ty(1)),
+                body: gen_block(tc, d),
+                moves: Vec::new(),
+            })),
+        },
+        33 => {
+            let mut es = vec![tc.draw(gen_expr(d))];
+            es.extend(many(tc, 2, || tc.draw(gen_expr(d))));
+            ExprKind::ArrayLit(es)
+        }
+        48.. => unreachable!("drawn at most 47"),
+    })
+}
+
+/// `e` reparsed as the tail of a function body.
+fn reparse_expr(e: &Expr) -> Result<Expr, String> {
+    let text = print::expr(e);
+    let src = format!("fn main() -> Int {{\n{text}\n}}\n");
+    let mut prog = parse(FileId::USER, "expr.w", &src).map_err(|err| format!("{err}\n{src}"))?;
+    let f = prog.fns.pop().expect("one fn");
+    match (f.body.stmts.is_empty(), f.body.tail) {
+        (true, Some(t)) => Ok(*t),
+        _ => Err(format!("not a lone tail expression:\n{src}")),
+    }
+}
+
+#[hegel::test(test_cases = 1000)]
+fn printed_expressions_reparse_to_themselves(tc: TestCase) {
+    let e = tc.draw(gen_expr(4));
+    let back = reparse_expr(&e).unwrap_or_else(|err| panic!("{err}"));
+    assert_eq!(erased(&back), erased(&e), "printed:\n{}", print::expr(&e));
+}
+
+#[hegel::test(test_cases = 500)]
+fn printed_types_reparse_to_themselves(tc: TestCase) {
+    let t = tc.draw(gen_ty(3));
+    let src = format!("fn main(p: {t}) -> Unit {{}}\n");
+    let prog = parse(FileId::USER, "ty.w", &src).unwrap_or_else(|err| panic!("{err}\n{src}"));
+    let back = &prog.fns[0].params[0].ty;
+    // Modulo spans: a `dyn` type's capability parameters carry their binders' positions.
+    assert_eq!(erased(back), erased(&t), "printed: {src}");
+}
+
+/// An item's limit and its return type, which may end in a `fn` type whose own limit slot is
+/// open: the printer parenthesises such a return type when the item has a limit, so the `within`
+/// it writes after it is the item's (owner answer 1).
+#[hegel::test(test_cases = 500)]
+fn printed_fn_items_reparse_to_themselves(tc: TestCase) {
+    let mut prog = parse(FileId::USER, "item.w", "fn f() -> Unit {}\n").expect("parses");
+    let mut f = prog.fns.pop().expect("one fn");
+    f.ret = tc.draw(gen_ty(3));
+    f.limit = tc.draw(gs::booleans()).then(|| gen_bound(&tc));
+    let src = print::item_text(weir::syntax::ItemRef::Fn(&f));
+    let back = parse(FileId::USER, "item.w", &src).unwrap_or_else(|err| panic!("{err}\n{src}"));
+    let g = &back.fns[0];
+    assert_eq!(
+        (erased(&g.ret), erased(&g.limit)),
+        (erased(&f.ret), erased(&f.limit)),
+        "printed: {src}"
+    );
+}
+
+/// A `dyn` type's `fn` takes no `within` and no `portable` (R-Dyn), so those ending a `fn` type
+/// whose result is a `dyn` box are the outer `fn` type's: the parser once gave them to the
+/// box's `fn` and rejected the printed type (found by `printed_types_reparse_to_themselves`).
+#[test]
+fn within_and_portable_after_a_dyn_are_the_enclosing_fn_types() {
+    for (t, limit) in [
+        ("fn() -> Box[_] dyn fn() -> Unit portable", false),
+        (
+            "fn() -> Box[_] dyn fn() -> Unit within quiet portable",
+            true,
+        ),
+    ] {
+        let src = format!("fn main(p: {t}) -> Unit {{}}\n");
+        let prog = parse(FileId::USER, "ty.w", &src).unwrap_or_else(|err| panic!("{err}\n{src}"));
+        let back = &prog.fns[0].params[0].ty;
+        let Ty::Fn(f) = back else {
+            panic!("not a `fn` type: {back}")
+        };
+        assert!(f.portable && f.limit.is_some() == limit, "{back}");
+        let Ty::Dyn(_, _, _, d) = &f.ret else {
+            panic!("not a `dyn` result: {back}")
+        };
+        assert!(
+            !d.portable && d.limit.is_none() && matches!(d.ret, Ty::Unit),
+            "{back}"
+        );
+        assert_eq!(back.to_string(), t);
+    }
+}
+
+/// A fact term; with `consts`, it may add or subtract `N` and `M`, which the program declares,
+/// up to three times in all.
+fn fact_term(tc: &TestCase, consts: bool) -> FactTerm {
+    let k = if consts {
+        tc.draw(gs::integers::<usize>().max_value(3))
+    } else {
+        0
+    };
+    let consts = (0..k)
+        .map(|_| FactConst {
+            sign: pick(tc, &[Sign::Plus, Sign::Minus]),
+            name: pick(tc, &["N", "M"]).into(),
+            value: None,
+        })
+        .collect();
+    let offset = i128::from(tc.draw(gs::integers::<i64>().min_value(-20).max_value(20)));
+    if tc.draw(gs::booleans()) {
+        return FactTerm {
+            path: Vec::new(),
+            offset,
+            consts,
+        };
+    }
+    let n = 1 + tc.draw(gs::integers::<usize>().max_value(2));
+    let path = (0..n)
+        .map(|_| pick(tc, &["i", "j", "v", "len"]).to_string())
+        .collect();
+    FactTerm {
+        path,
+        offset,
+        consts,
+    }
+}
+
+fn require(tc: &TestCase) -> Require {
+    Require {
+        lhs: fact_term(tc, true),
+        op: pick(
+            tc,
+            &[
+                FactOp::Lt,
+                FactOp::Le,
+                FactOp::Gt,
+                FactOp::Ge,
+                FactOp::Eq,
+                FactOp::Ne,
+            ],
+        ),
+        rhs: fact_term(tc, true),
+        span: Span::default(),
+    }
+}
+
+#[hegel::test(test_cases = 500)]
+fn printed_requires_reparse_to_themselves(tc: TestCase) {
+    let mut atoms = vec![require(&tc)];
+    atoms.extend(many(&tc, 2, || require(&tc)));
+    let clause: Vec<String> = atoms.iter().map(print::require_text).collect();
+    let src = format!(
+        "const N: Int = 3;\nconst M: Int = 4;\nfn main(i: Int, j: Int, v: Int) -> Unit requires {} {{}}\n",
+        clause.join(", ")
+    );
+    let prog = parse(FileId::USER, "req.w", &src).unwrap_or_else(|err| panic!("{err}\n{src}"));
+    assert_eq!(
+        erased(&prog.fns[0].requires),
+        erased(&atoms),
+        "parsed: {src}"
+    );
+    roundtrip(&Analysis::new("req.w", &src)).unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// A capability bound's `row {…}`: effect and ground atom names and wildcards in bound words
+/// (`names any|except {…}`, then `ground [except] {…}` or none), as R-Bound prints and
+/// declares them (decision 5780).
+fn bound_row(tc: &TestCase) -> Vec<BoundRowAtom> {
+    many(tc, 3, || {
+        if tc.draw(gs::booleans()) {
+            return BoundRowAtom::Name(pick(tc, &["Log", "Signal", "halt", "heap"]).to_string());
+        }
+        let except = tc
+            .draw(gs::booleans())
+            .then(|| many(tc, 2, || pick(tc, &["Log", "Stdout"]).to_string()));
+        let ground = tc.draw(gs::booleans()).then(|| GroundSpec {
+            except: tc.draw(gs::booleans()),
+            atoms: (GroundAtom::ALL.into_iter())
+                .filter(|_| tc.draw(gs::booleans()))
+                .fold(Ground::NONE, Ground::with),
+        });
+        BoundRowAtom::Rest { except, ground }
+    })
+}
+
+#[hegel::test(test_cases = 500)]
+fn printed_bound_rows_reparse_to_themselves(tc: TestCase) {
+    let p = CapParam {
+        name: "c".to_string(),
+        effect: "Log".to_string(),
+        region: None,
+        bound: BoundDecl {
+            row: Some(bound_row(&tc)),
+            span: Some(Span::default()),
+            ..BoundDecl::default()
+        },
+        span: Span::default(),
+        binder: Some(Span::default()),
+        effect_args: Vec::new(),
+        reserve: false,
+    };
+    let src = format!("fn f[{p}]() -> Unit {{}}\n");
+    let prog = parse(FileId::USER, "row.w", &src).unwrap_or_else(|err| panic!("{err}\n{src}"));
+    assert_eq!(
+        erased(&prog.fns[0].caps[0].bound.row),
+        erased(&p.bound.row),
+        "parsed: {src}"
+    );
+}
+
+/// The surface spelling of a `fn` type (`SurfaceTy`, what messages and hover print) reparses to
+/// a type of the same shape: each `fn` type of a chain keeps its own limit, `portable` and row,
+/// the printer parenthesising a result where that type would take what follows it. Each level
+/// is drawn with or without `within nodiv`, `portable` and a row `Panic`, written in Core W with
+/// every result in parentheses so the drawn shape is the parsed one.
+#[hegel::test(test_cases = 300)]
+fn surface_printed_fn_types_reparse_to_their_shape(tc: TestCase) {
+    use weir::surface::{ast, parse as sparse};
+    let depth = tc.draw(gs::integers::<usize>().min_value(1).max_value(3));
+    let levels: Vec<(bool, bool, bool)> = (0..depth)
+        .map(|_| {
+            let b = || tc.draw(gs::booleans());
+            (b(), b(), b())
+        })
+        .collect();
+    let mut core = "Int".to_string();
+    for &(limit, portable, row) in levels.iter().rev() {
+        core = format!(
+            "fn{}() -> ({core}){}{}",
+            if row { "[p: Panic]" } else { "" },
+            if limit { " within nodiv" } else { "" },
+            if portable { " portable" } else { "" }
+        );
+    }
+    let src = format!("limit nodiv = ground {{ halt }};\nfn main(p: {core}) -> Unit {{}}\n");
+    let prog = parse(FileId::USER, "ty.w", &src).unwrap_or_else(|err| panic!("{err}\n{src}"));
+    let printed = weir::syntax::SurfaceTy(&prog.fns[0].params[0].ty).to_string();
+    let text = format!("fn f(p: {printed}) {{}}\n");
+    let (root, errors) = sparse::parse(FileId::USER, &text);
+    assert!(errors.is_empty(), "{errors:?}\nprinted: {printed}");
+    let file = sparse::build(FileId::USER, &text, &root).expect("builds");
+    let ast::ItemKind::Fn(f) = &file.items[0].kind else {
+        panic!("a fn");
+    };
+    let mut ty = f.params[0].ty.as_ref().expect("typed");
+    for (k, &(limit, portable, row)) in levels.iter().enumerate() {
+        let ast::TyKind::Fn {
+            ret,
+            row: r,
+            limit: l,
+            portable: p,
+            ..
+        } = &ty.kind
+        else {
+            panic!("level {k} is no `fn` type: {printed}");
+        };
+        assert_eq!(
+            (l.is_some(), p.is_some(), !r.is_empty()),
+            (limit, portable, row),
+            "level {k} of {printed} (from {core})"
+        );
+        if k + 1 < levels.len() {
+            ty = ret.as_deref().expect("a result");
+        }
+    }
+}

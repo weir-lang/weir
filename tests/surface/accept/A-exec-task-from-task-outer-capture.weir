@@ -1,0 +1,37 @@
+// surface A-exec-task-from-task-outer-capture
+// A task spawned from a task captures `got`, bound before the executor's `with`, which it outlives (decision 1848)
+//~ OUTCOME value 1
+//~ TRACE main, outer, inner
+effect Tasks {
+    fn spawn(f: held fn());
+}
+
+handler Exec(s: Slots<Unit, once>): shared cross for Tasks {
+    fn spawn(f: fn()) {
+        slot_push_ready(self.s, task(f))
+    }
+    finally {
+        loop {
+            if slot_next(self.s) {
+                let k = slot_take(self.s);
+                resume k(());
+                slot_done(self.s)
+            } else {
+                break
+            }
+        }
+        slot_drop(self.s)
+    }
+}
+
+fn main() -> Int with Alloc {
+    let got = atomic(0);
+    with ex = Exec(slots()) {
+        ex.spawn(|| {
+            ex.spawn(|| { let _ = got.fetch_add(1, SeqCst); event("inner") });
+            event("outer")
+        });
+        event("main")
+    };
+    got.load(SeqCst)
+}

@@ -1,0 +1,104 @@
+// Sockets and files on one executor (decision 4158): `std::net::Net` includes `std::fs::Fs`, so
+// a server task that receives bytes and keeps them in a file does both through the executor that
+// runs it, its file ops parked in the same table as its socket ops, and `std::fs`'s helpers,
+// written `with Fs`, run in a `Net` task unchanged. The working directory is the root's `cwd()`:
+// the simulated tree under `weir run`'s library default and `WEIR_DEVICE=sim`, the real one on
+// io_uring and epoll (tests/native.rs runs it there in a scratch directory). The file is removed
+// before the end, so the directory is left as it was.
+use std::net::{Addr, Net, Evented, Blocking, Socket, accept, connect, listen, recv, send, close};
+use std::fs::{cwd};
+use std::buf::{Buf};
+
+const PORT: u16 = 18581;
+
+// Fills `b` from the connection: the count read, short only at end of stream or on a failure.
+fn recv_all(fd: &Fd, b: &mut [u8]) -> usize with Net {
+    let got = 0;
+    let open = true;
+    while open && got < b.len() {
+        match recv(fd, &mut b[got..]) {
+            Ok(k) => { if k == 0 || k > b.len() - got { open = false } else { got = got +% k } },
+            Err(_) => open = false,
+        }
+    };
+    got
+}
+
+// Keeps the four bytes the connection on `l` sends in `got.txt` beneath the working directory,
+// reads them back with `Dir::read_all` and removes the file: socket ops and file ops on one executor.
+fn server(l: Fd) with Net, Sys, Alloc portable, Panic {
+    {
+        match accept(&l) {
+            Ok(c) => {
+                let s = Socket { fd: c };
+                let b = [0u8; 4];
+                if recv_all(&s.fd, &mut b) == 4 { keep(&b) } else { event("short") }
+            },
+            Err(_) => event("accept failed"),
+        }
+    } on_abort {
+        close(l);
+    };
+    close(l);
+}
+
+// Writes `b` to `got.txt`, reads it back, compares, and removes it.
+fn keep(b: &[u8]) with Net, Sys, Alloc portable, Panic {
+    let name = b"got.txt";
+    match cwd() {
+        Ok(d) => {
+            match d.write_all(name, b) {
+                Ok(_) => match d.read_all(name) {
+                    Ok(back) => {
+                        if back.len() == 4 && back[0] == b'p' && back[3] == b'g' {
+                            event("kept ping")
+                        } else {
+                            event("read back wrong")
+                        }
+                    },
+                    Err(_) => event("read failed"),
+                },
+                Err(_) => event("write failed"),
+            };
+            if d.remove(name).is_err() { event("remove failed") }
+        },
+        Err(_) => event("no working directory"),
+    }
+}
+
+// Connects and sends `ping`.
+fn client(port: u16) with Net, Panic {
+    match connect(Addr::loopback(port)) {
+        Ok(fd) => {
+            let s = Socket { fd: fd };
+            let out = [0u8; 4];
+            out.put_str(0, "ping");
+            if send(&s.fd, &out).is_err() { event("send failed") }
+        },
+        Err(_) => event("connect failed"),
+    }
+}
+
+// Opens the listener, starts the client, then the server, which the listener moves into.
+fn start(port: u16) with Net, Sys, Alloc portable, Panic {
+    match listen(Addr::loopback(port), 8) {
+        Ok(l) => {
+            spawn(|| -> Unit { client(port) });
+            spawn(move(l on_abort {
+                close(l);
+            }) || -> Unit { server(l) })
+        },
+        Err(_) => event("listen failed"),
+    }
+}
+
+fn main() -> Int with Alloc, Reactor, Sys, Threads, Panic {
+    with Evented(slots(), 2, atomic(false)) { spawn(|| -> Unit { start(PORT) }) };
+    event("evented done");
+    with Blocking(slots(), atomic(false)) { spawn(|| -> Unit { start(PORT) }) };
+    event("blocking done");
+    0
+}
+
+//> outcome: value 0
+//> trace: kept ping, evented done, kept ping, blocking done

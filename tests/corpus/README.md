@@ -1,0 +1,13 @@
+# tests/corpus — the accept/reject corpus
+
+The corpus is the oracle ([CONTRIBUTING.md](../../CONTRIBUTING.md) invariant 1): a behaviour of the checker or of a run-time monitor is pinned by a case here before anything else. Cases are Core W ([docs/syntax.md](../../docs/syntax.md)), never surface syntax; a case's `//| ` lines are design illustrations, transcribed in `tests/surface/`.
+
+A case is a `.w` file in `accept/` or `reject/` whose line 1 is the header `// corpus.md §5.<X>[.<n>] <ID> <✅|❌> <summary>`, the case comment under it, then a `// --- shared setup ---` block and the program, with any surface snippet after it as `//| ` lines. [docs/corpus.md](../../docs/corpus.md) is generated from the headers: regenerate it with `WEIR_BLESS=1 cargo test --test spec`. A header's sentence may not pass 400 characters (`tests/spec.rs`); corpus subsection titles live only in docs/corpus.md.
+
+- A reject case names the exact *set* of (rule, line) pairs it reports, one `//~ ERROR R-X @<line>` per pair, line = the primary span in the user file. `WEIR_BLESS=1 cargo test --test corpus` rewrites the ERROR lines and prints the moves grouped by rule; a bless also reorders the ERROR lines of a few untouched cases, so commit only the hunks your change explains. Because the judge compares a set, a diagnostic reported twice passes: a bug that is a duplicate gets an exact-output test in `tests/cli.rs`.
+- A reject case protecting a dynamic property also carries `//~ UNCHECKED violation <monitor>`, so the interpreter run without the checker proves the monitor catches it; one structurally ill-formed carries `//~ UNCHECKED ill-formed`. Adding or removing an `UNCHECKED violation` line changes docs/guarantees.md's numbers: run `python3 scripts/guarantees.py --write`.
+- A case file pins only its (rule, line) set: a message is pinned by a `tests/cli.rs` test that reads the case file and checks `err.contains`.
+- Missing drop capabilities make unchecked runs fire the `ambient` monitor, so such R-DropRow cases carry `UNCHECKED violation ambient`.
+- A case whose clause has a non-tail `resume` (or a non-tail `cancel` at a `with` whose cleanup may suspend) takes `[al: Alloc]` (R-FrameAlloc).
+- Run one case with `cargo test --test corpus -- <pat>` or `just quick <pat>`.
+- Every accept case also runs natively (`cargo test --release --test native corpus_accept_differential`), at -O0 and -O2, its output equal to `weir run`'s: a case whose value depends on the interpreter's address model (where an allocation sits beyond its declared alignment) fails there. Run it after adding or changing an accept case.

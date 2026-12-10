@@ -1,0 +1,68 @@
+// `std::task::Pool`, the work-stealing executor, on four workers: a fan-out of sixteen tasks,
+// each summing the squares of its slice of `0..1600` into a total the body owns, which the body
+// reads once the `with` has ended (the fan-in); then a tree of tasks that spawn tasks, each node
+// spawning two children down to depth 3 (fifteen nodes, which count themselves in the trace,
+// whatever thread runs them); then four tasks that sleep, through code written `with Clock`,
+// before they add. Each sleeper reads `now` around its sleep: the device's monotonic clock, in
+// the nanoseconds `sleep` waits in, must have moved by at least the sleep and never back, though
+// the task may resume on another worker. The footer names no time.
+use std::task::{Tasks, Pool};
+use std::time::{Clock};
+
+// The sum of `i * i` over `lo..hi`.
+fn squares(lo: Int, hi: Int) -> Int {
+    let t = 0;
+    let i = lo;
+    while i < hi {
+        t +%= i *% i;
+        i +%= 1
+    };
+    t
+}
+
+// A node of the tree: it spawns its two children, which run on whichever worker takes them.
+fn node(depth: Int) with Tasks {
+    event("node");
+    if depth > 0 {
+        spawn(|| -> Unit { node(depth -% 1) });
+        spawn(|| -> Unit { node(depth -% 1) })
+    }
+}
+
+// Sleeps for `d`, code that knows only a clock, run in a task of the pool: whether the clock
+// read after the sleep is at least `d` past the one before, and a second read not below it.
+fn nap(d: Int) -> Bool with Clock {
+    let t0 = Clock.now();
+    Clock.sleep(d);
+    let t1 = Clock.now();
+    let t2 = Clock.now();
+    t1 -% t0 >= d && t2 >= t1
+}
+
+// Sleeps `n` and adds it if the clock moved as it should; else adds 1000.
+fn later(n: Int, total: &Atomic<Int>) with Tasks {
+    let add = if nap(n) { n } else { 1000 };
+    let _x = total.fetch_add(add, SeqCst);
+}
+
+fn main() -> Int with Alloc, Reactor, Sys, Threads {
+    let total = atomic(0);
+    with Pool(slots(), 4, atomic(false)) {
+        for j in 0..16 {
+            spawn(|| -> Unit {
+                let _x = total.fetch_add(squares(j *% 100, j *% 100 +% 100), SeqCst);
+            })
+        }
+    };
+    let fan = total.load(SeqCst);
+    with Pool(slots(), 4, atomic(false)) { spawn(|| -> Unit { node(3) }) };
+    let slept = atomic(0);
+    with Pool(slots(), 4, atomic(false)) {
+        for j in 1..5 { spawn(|| -> Unit { later(j, &slept) }) }
+    };
+    // 1599 * 1600 * 3199 / 6 = 1364053600, and 1 + 2 + 3 + 4 = 10.
+    if fan == 1364053600 { slept.load(SeqCst) } else { 0 }
+}
+
+//> outcome: value 10
+//> trace: node, node, node, node, node, node, node, node, node, node, node, node, node, node, node

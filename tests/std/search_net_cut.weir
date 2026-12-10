@@ -1,0 +1,96 @@
+// A cut (systems.md §21.18): with `Network { fail: 1, cut: 30, … }` a failure that falls on an
+// op between two nodes' processes isolates the op's process from the other nodes for 30 ticks
+// instead, its ops toward them stalling and then failing `ECONNRESET`, while the test's own
+// tasks still reach it. Node 1 answers each request with its byte plus one; node 2 asks it once;
+// the test's client asks it once a tick later. Outcome: 0 when both are answered; 1 when node 2
+// was cut off (no answer, after at least 30 ticks) and the client still got through; 2 when a
+// plain failure (in no time) cost one of them its answer. Under `Search(1)` `weir explore` meets
+// all three.
+use std::net::{Addr, Net, Socket, listen, accept, connect, recv, send, close};
+use std::sim::{net_world, node, Network, Draws};
+
+const PORT: u16 = 7450;
+const CUT: Int = 30;
+
+// Answers one request on `c`: its byte plus one.
+fn answer(c: Fd) with Net {
+    let s = Socket { fd: c };
+    let b = [0u8; 1];
+    if let Ok(1) = recv(&s.fd, &mut b) {
+        b[0] = b[0] +% 1;
+        let _ = send(&s.fd, &b);
+    }
+}
+
+// Node 1: answers the first two connections, each in a task of its own.
+fn server() with Net {
+    let Ok(l) = listen(Addr::loopback(PORT), 4) else { return };
+    {
+        let i = 0;
+        while i < 2 {
+            if let Ok(c) = accept(&l) {
+                spawn(move(c on_abort {
+                    close(c);
+                }) || -> Unit { answer(c) })
+            };
+            i += 1
+        };
+        sleep(100)
+    } on_abort {
+        close(l);
+    };
+    close(l);
+}
+
+// Asks node 1 for `x + 1` after `wait` ticks: the answer, or -1.
+fn ask(wait: Int, x: u8) -> Int with Net {
+    sleep(wait);
+    let Ok(fd) = connect(Addr::loopback(PORT)) else { return -1 };
+    let s = Socket { fd: fd };
+    let b = [x; 1];
+    let r = match send(&s.fd, &b) {
+        Ok(_) => match recv(&s.fd, &mut b) {
+            Ok(n) => if n == 1 { b[0].wrap::<Int>() } else { -1 },
+            Err(_) => -1,
+        },
+        Err(_) => -1,
+    };
+    r
+}
+
+fn main() -> Int with Alloc, Loopback, Panic {
+    let peer = atomic(0);
+    let took = atomic(0);
+    let client = net_world(
+        0,
+        Draws::Search(1),
+        Network { fail: 1, short: 0, latency: 0, cut: CUT },
+        || {
+            spawn(|| -> Unit {
+                let _ = node(|| server());
+            });
+            spawn(|| -> Unit {
+                let _ = node(|| {
+                    let t = now();
+                    peer.store(ask(1, 1), SeqCst);
+                    took.store(now() -% t, SeqCst);
+                });
+            });
+            let r = ask(2, 5);
+            sleep(200);
+            stop();
+            r
+        },
+    );
+    let p = peer.load(SeqCst);
+    if p == 2 && client == 6 {
+        0
+    } else if p == -1 && client == 6 && took.load(SeqCst) >= CUT {
+        1
+    } else {
+        2
+    }
+}
+
+//> outcome: value 0
+//> trace:

@@ -1,0 +1,79 @@
+// `std::utf8::valid_up_to` against the byte-at-a-time walk on every two-byte class (decisions
+// 7450–7459): a byte of each class a lead or continuation byte falls in, both ends of each (ASCII,
+// `80..=8F`, `90..=9F`, `A0..=BF`, the overlong leads `C0`/`C1`, `C2..=DF`, `E0`, `E1..=EC`, `ED`,
+// `EE..=EF`, `F0`, `F1..=F3`, `F4`, `F5..=FF`), alone, each byte after each, and that pair then two
+// continuation bytes, so the three- and four-byte leads meet the bytes they want. The bytes follow
+// 20 bytes of text, which is UTF-8 and ends between two code points, so the walk from there is the
+// walk from 0: the 32-lane checks run (utf8.weir has the bytes alone, utf8_block.weir astride a
+// block). The value counts the views compared.
+use std::buf::{Buf};
+use std::test::{assert_eq};
+use std::utf8::{valid_up_to, walk};
+
+const REPS: [u8; 24] = [
+    0,
+    127,
+    128,
+    143,
+    144,
+    159,
+    160,
+    191,
+    192,
+    193,
+    194,
+    223,
+    224,
+    225,
+    236,
+    237,
+    238,
+    239,
+    240,
+    241,
+    243,
+    244,
+    245,
+    255,
+];
+
+// `pad` bytes of `é中a` repeated, then `ab` (`pad` is 0 or 2 more than a multiple of 6), then
+// four bytes for the pair and two continuation bytes.
+fn text(pad: usize) -> Buf<u8> with Alloc, Panic {
+    let b: Buf<u8> = Buf::new();
+    while b.len + 2 < pad { b.extend_from_bytes(b"\xc3\xa9\xe4\xb8\xada") };
+    if pad != 0 { b.extend_from_bytes(b"ab") };
+    assert_eq(b.len, pad);
+    assert_eq(walk(b.as_bytes(), 0), pad);
+    b.extend_from_bytes(b"xy\x80\x80");
+    b
+}
+
+fn pairs(pad: usize) -> Int with Panic, Alloc {
+    let b = text(pad);
+    let n = 0;
+    for i in 0..REPS.len() {
+        for j in 0..REPS.len() {
+            b[pad] = REPS[i];
+            b[pad + 1] = REPS[j];
+            let all = b.as_bytes();
+            assert_eq(valid_up_to(all), walk(all, pad));
+            let two = &all[..pad + 2];
+            assert_eq(valid_up_to(two), walk(two, pad));
+            n += 2;
+            if j == 0 {
+                let one = &all[..pad + 1];
+                assert_eq(valid_up_to(one), walk(one, pad));
+                n += 1;
+            };
+        }
+    }
+    n
+}
+
+fn main() -> Int with Panic, Alloc {
+    pairs(20)
+}
+
+//> outcome: value 1176
+//> trace:

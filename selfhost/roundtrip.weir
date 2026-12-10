@@ -1,0 +1,53 @@
+// The Core W front end end to end: parses the `.w` file named by its argument, fills its homes and
+// prints it, which for a file the Rust front end parses is byte for byte what `weir elaborate`
+// prints; a file that does not parse prints `error <lo> <hi> <message>` and exits 1.
+//
+//   weir run selfhost/roundtrip.weir -- tests/corpus/accept/A-abort-closure.w
+//   weir build -O selfhost/roundtrip.weir -o roundtrip && ./roundtrip file.w
+use std::buf::{Buf};
+use std::env::{arg};
+use std::fs::{Blocking, cwd};
+use std::utf8::{valid_up_to};
+use parse::{Parser, put_error};
+use parse_item::{program};
+use fill::{fill_homes};
+use print;
+
+fn main() -> ExitCode with Sys, Env, Alloc, Panic, Stdout, Stderr {
+    let Some(path) = arg(0) else {
+        Stderr.write("usage: roundtrip <file.w>\n");
+        return ExitCode::FAILURE
+    };
+    let read = with Blocking {
+        match cwd() {
+            Ok(d) => d.read_all(path.as_bytes()),
+            Err(e) => Err(e),
+        }
+    };
+    let Ok(src) = read else {
+        Stderr.write("roundtrip: cannot read the file\n");
+        return ExitCode::FAILURE
+    };
+    if valid_up_to(src.as_bytes()) < src.len() {
+        Stderr.write("roundtrip: the file is not UTF-8\n");
+        return ExitCode::FAILURE
+    };
+    let out: Buf<u8> = Buf::new();
+    let parsed = match Parser::new(src) {
+        Ok(p) => program(&mut p),
+        Err(e) => Err(e),
+    };
+    let code = match parsed {
+        Ok(prog) => {
+            fill_homes(&mut prog);
+            print::program(&mut out, &prog);
+            ExitCode::SUCCESS
+        },
+        Err(e) => {
+            put_error(&mut out, &e);
+            ExitCode::FAILURE
+        },
+    };
+    Stdout.write_bytes(out.as_bytes());
+    code
+}

@@ -1,0 +1,42 @@
+// An abort crossing a `std::task::Scope`'s `with` on `std::task::Pool`'s two workers waits for
+// the scope's tasks, cancels none, and goes on: one task ends at once, the other parks under a
+// key no task wakes. The body's `fail(7)` aborts to `Catch`, outside the scope; on its way
+// `Scope`'s `finally` waits, the workers go idle, and the pool cancels the parked task, a task of
+// a group whose wait is parked, so the wait answers and the abort reaches `Catch`. Every
+// interleaving ends in the one value (`scope_programs_explore_one_outcome`).
+use std::task::{Pool, Scope};
+
+effect Fail {
+    fallible fn fail(code: Int) -> Int;
+}
+
+handler Catch for Fail {
+    fallible fn fail(code: Int) {
+        abort(code)
+    }
+}
+
+fn main() -> Int with Alloc, Reactor, Sys, Threads {
+    let hits = atomic(0);
+    let r = 0;
+    with Pool(slots(), 2, atomic(false)) {
+        r = with Catch {
+            with Scope(open()) {
+                let w = waker();
+                fork(|| {
+                    park(w);
+                    let _ = hits.fetch_add(100, SeqCst);
+                });
+                fork(|| {
+                    let _ = hits.fetch_add(1, SeqCst);
+                });
+                fail(7)
+            }
+        };
+        event("caught")
+    };
+    r *% 1000 +% hits.load(SeqCst)
+}
+
+//> outcome: value 7001
+//> trace: caught

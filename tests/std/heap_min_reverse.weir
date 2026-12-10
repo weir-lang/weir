@@ -1,0 +1,85 @@
+// A min-heap: `BinaryHeap<Reverse<String>>` against a model kept sorted ascending, whose first is
+// the least. 200 operations (`weir run tests/std/heap_min_reverse.weir -- full` runs 10,000) from a
+// fixed-seed generator mix `push` and `pop`; each `pop` answers the model's least, and the heap
+// emptied at the end pops in ascending order. The value is the pops whose answer matched and the
+// elements left.
+use std::buf::{Buf};
+use std::cmp::{Reverse};
+use std::env::{args_len};
+use std::heap::{BinaryHeap};
+use std::string::{String};
+use std::test::{assert, assert_eq};
+
+struct Lcg {
+    s: u64,
+}
+
+impl Lcg {
+    // A draw below `n` (`n > 0`).
+    fn below(&mut self, n: u64) -> u64 with Panic {
+        self.s = self.s *% 6364136223846793005 +% 1442695040888963407;
+        (self.s >> 33) % n
+    }
+}
+
+// A string of three digits, so the order of strings is the order of numbers.
+fn item(g: &mut Lcg) -> String with Alloc, Panic {
+    let s = String::new();
+    let n = g.below(1000);
+    s.push_fmt(&(n / 100));
+    s.push_fmt(&(n / 10 % 10));
+    s.push_fmt(&(n % 10));
+    s
+}
+
+// Puts `x` into the sorted model.
+fn add(model: &mut Buf<String>, x: String) with Alloc {
+    let at = match model.binary_search(&x) {
+        Ok(i) => i,
+        Err(i) => i,
+    };
+    if at <= model.len() { model.insert(at, x) } else { model.push(x) }
+}
+
+// The heap's next pop is the model's least, both taken; whether there was one.
+fn pop_least(h: &mut BinaryHeap<Reverse<String>>, model: &mut Buf<String>) -> Bool with
+    Free,
+    Panic,
+{
+    match h.pop() {
+        Some(r) => {
+            assert(0 < model.len(), "the heap holds more than the model");
+            let m = model.remove(0);
+            assert(r.into_inner() == m, "pop is not the least");
+            true
+        },
+        None => {
+            assert_eq(model.len(), 0);
+            false
+        },
+    }
+}
+
+fn main() -> usize with Alloc, Env, Panic {
+    let g = Lcg { s: 1126 };
+    let h: BinaryHeap<Reverse<String>> = BinaryHeap::new();
+    let model: Buf<String> = Buf::new();
+    let pops = 0usize;
+    let steps = if args_len() > 0 { 10000 } else { 200 };
+    for _step in 0..steps {
+        if g.below(5) < 3 {
+            let x = item(&mut g);
+            add(&mut model, x.clone());
+            h.push(Reverse::new(x));
+        } else if pop_least(&mut h, &mut model) {
+            pops += 1
+        };
+        assert_eq(h.len(), model.len());
+    };
+    let left = h.len();
+    while pop_least(&mut h, &mut model) {};
+    pops *% 1000 +% left
+}
+
+//> outcome: value 78044
+//> trace:

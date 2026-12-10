@@ -1,0 +1,744 @@
+// The Core W lexer, a port of src/syntax/lex.rs: `lex` turns a source into its tokens, each with
+// its byte range, or the first error with the range and the message the Rust lexer gives.
+//
+//   weir run selfhost/lex.weir -- tests/corpus/accept/basics/hello.w
+//
+// prints one token per line, `<kind> <lo> <hi> <value>`, ending in `eof <n> <n>`; a source that
+// does not lex prints one line, `error <lo> <hi> <message>`. tests/selfhost.rs prints the Rust
+// lexer's tokens the same way and compares.
+use std::buf::{Buf};
+use std::bytes::{put_hex, put_uint};
+use std::env::{arg};
+use std::fs::{Blocking, cwd};
+use std::scan::{find};
+use std::string::{String};
+use std::utf8::{char_at, seq_len, valid_up_to};
+use token::{Sym, IntTy, FloatTy, Token, LexError};
+use token::{Ident, StrLit, ByteStr, IntNum, IntLit, CharLit, FloatLit, Punct, Label, Hole, Eof};
+
+// Whether `c` starts an identifier.
+fn word_start(c: u8) -> Bool {
+    (b'a' <= c && c <= b'z') || (b'A' <= c && c <= b'Z') || c == b'_'
+}
+
+fn is_digit(c: u8) -> Bool {
+    b'0' <= c && c <= b'9'
+}
+
+// The value of hex digit `c`.
+fn hex_val(c: u8) -> Option<u32> {
+    match c {
+        b'0'..=b'9' => Some(u32::from(c -% b'0')),
+        b'a'..=b'f' => Some(u32::from(c -% b'a') +% 10),
+        b'A'..=b'F' => Some(u32::from(c -% b'A') +% 10),
+        _ => None,
+    }
+}
+
+// The value of the hex digit at `i`, if `b` has one there.
+fn hex_at(b: &[u8], i: usize) -> Option<u32> {
+    if i < b.len() { hex_val(b[i]) } else { None }
+}
+
+// Whether `b` holds byte `c` at `i`.
+fn byte_at(b: &[u8], i: usize, c: u8) -> Bool {
+    i < b.len() && b[i] == c
+}
+
+// Whether `c` is whitespace (Rust's `u8::is_ascii_whitespace`).
+fn is_space(c: u8) -> Bool {
+    c == b' ' || c == b'\n' || c == b'\t' || c == b'\r' || c == 0x0c
+}
+
+// The end of the identifier characters from `i` on. A byte loop, not `std::scan::skip_while`
+// (docs/idioms.md §9): a name or a run of spaces is a few bytes, and classifying a 64-byte block
+// for each made the whole lexer five times slower (docs/research/selfhost.md, "Throughput").
+fn word_end(b: &[u8], i: usize) -> usize {
+    let j = i;
+    while j < b.len() && (word_start(b[j]) || is_digit(b[j])) { j += 1 };
+    j
+}
+
+// The end of the name after the `'` or `?` at `i`, when one follows it directly.
+fn sigil_name_end(b: &[u8], i: usize) -> Option<usize> with Panic {
+    if !(i + 1 < b.len() && word_start(b[i + 1])) { return None };
+    Some(word_end(b, i + 2))
+}
+
+// The end of the run of digits (hexadecimal ones when `hex`) and `_` from `i` on.
+fn digits_end(b: &[u8], i: usize, hex: Bool) -> usize {
+    let j = i;
+    while j < b.len() {
+        let c = b[j];
+        if !(is_digit(c) || c == b'_' || (hex && hex_val(c).is_some())) { break };
+        j += 1;
+    }
+    j
+}
+
+// The end of the suffix word directly after a number ending at `i` (`i` if none).
+fn suffix_end(b: &[u8], i: usize) -> usize {
+    if i < b.len() && word_start(b[i]) { word_end(b, i) } else { i }
+}
+
+// The end of the number at `i` (its digits, then a `.` and digits, then an exponent, each
+// optional but the first; or a radix prefix `0x`, `0o`, `0b` and its digits), of the suffix word
+// directly after it, and whether it has a fraction or an exponent (R-FloatLit).
+fn number_end(b: &[u8], i: usize) -> (usize, usize, Bool) with Panic {
+    if byte_at(b, i, b'0') && i + 1 < b.len() {
+        let p = b[i + 1];
+        // Octal and binary scan every decimal digit, so `0b12` is one bad literal, not two.
+        if p == b'x' || p == b'o' || p == b'b' {
+            let end = digits_end(b, i + 2, p == b'x');
+            return (end, suffix_end(b, end), false)
+        }
+    }
+    let j = digits_end(b, i, false);
+    let float = false;
+    if byte_at(b, j, b'.') && j + 1 < b.len() && is_digit(b[j + 1]) {
+        j = digits_end(b, j + 1, false);
+        float = true;
+    }
+    if byte_at(b, j, b'e') || byte_at(b, j, b'E') {
+        let k = j + 1;
+        if byte_at(b, k, b'+') || byte_at(b, k, b'-') { k += 1 };
+        if k < b.len() && is_digit(b[k]) {
+            j = digits_end(b, k, false);
+            float = true;
+        }
+    }
+    (j, suffix_end(b, j), float)
+}
+
+// The value of integer literal `text` (its digits, prefix included); `Err` says what is wrong.
+fn int_value(text: &[u8]) -> Result<u64, String> with Alloc, Panic {
+    let radix: u32 = 10;
+    let from = 0usize;
+    let name = "a decimal";
+    if 2 <= text.len() && text[0] == b'0' {
+        match text[1] {
+            b'x' => {
+                radix = 16;
+                from = 2;
+                name = "a hexadecimal"
+            },
+            b'o' => {
+                radix = 8;
+                from = 2;
+                name = "an octal"
+            },
+            b'b' => {
+                radix = 2;
+                from = 2;
+                name = "a binary"
+            },
+            _ => (),
+        }
+    };
+    let any = false;
+    for i in from..text.len() {
+        let c = text[i];
+        if c == b'_' { continue };
+        any = true;
+        let ok = match hex_val(c) {
+            Some(d) => d < radix,
+            None => false,
+        };
+        if !ok {
+            let bad = char::from(c);
+            return Err(f"`{bad}` is not {name} digit")
+        }
+    };
+    if !any { return Err(f"{name} literal needs a digit after its prefix") };
+    let v: u64 = 0;
+    for i in from..text.len() {
+        let Some(d) = hex_val(text[i]) else { continue };
+        let Some(m) = v.checked_mul(u64::from(radix)) else {
+            return Err(String::from_str("integer literal out of range"))
+        };
+        let Some(s) = m.checked_add(u64::from(d)) else {
+            return Err(String::from_str("integer literal out of range"))
+        };
+        v = s;
+    };
+    Ok(v)
+}
+
+// The end of the block comment opened at `i`, past its `*/`; block comments nest. `None` when one
+// is still open at the end.
+fn block_comment_end(b: &[u8], i: usize) -> Option<usize> with Panic {
+    let depth = 0usize;
+    let j = i;
+    while j < b.len() {
+        if b[j] == b'/' && byte_at(b, j + 1, b'*') {
+            depth += 1;
+            j += 2;
+        } else if b[j] == b'*' && byte_at(b, j + 1, b'/') {
+            if depth <= 1 { return Some(j + 2) };
+            depth -= 1;
+            j += 2;
+        } else {
+            j += 1;
+        }
+    };
+    None
+}
+
+// The index of the quote closing the string literal opened at `start`, stepping over each escape;
+// `None` when a newline or the end comes first.
+fn string_end(b: &[u8], start: usize) -> Option<usize> with Panic {
+    let i = start + 1;
+    while i < b.len() && b[i] != b'\n' {
+        if b[i] == b'"' { return Some(i) };
+        if b[i] == b'\\' && i + 1 < b.len() && b[i + 1] != b'\n' { i += 2 } else { i += 1 }
+    };
+    None
+}
+
+// The byte the one-character escape `\e` stands for in a string or byte literal.
+fn escape_byte(e: u8) -> Option<u8> {
+    match e {
+        b'n' => Some(b'\n'),
+        b'r' => Some(b'\r'),
+        b't' => Some(b'\t'),
+        b'0' => Some(0),
+        b'\\' | b'"' => Some(e),
+        _ => None,
+    }
+}
+
+// Appends the UTF-8 encoding of `c` to `out`.
+fn push_char(out: &mut Buf<u8>, c: char) with Alloc {
+    let enc = [0u8; 4];
+    let n = c.encode_utf8(&mut enc[..]);
+    out.extend_from_bytes(&enc[..n])
+}
+
+// The value of the hex digits `d`, as Rust's `u32::from_str_radix(d, 16)` reads them: a leading
+// `+` is allowed, any other non-digit is not, and the value must fit in a `u32`.
+fn hex_u32(d: &[u8]) -> Option<u32> with Panic {
+    let from = if byte_at(d, 0, b'+') { 1usize } else { 0 };
+    if d.len() <= from { return None };
+    let v: u32 = 0;
+    for i in from..d.len() {
+        let x = hex_val(d[i])?;
+        v = v.checked_mul(16)?.checked_add(x)?;
+    };
+    Some(v)
+}
+
+// Decodes the body of a string literal into `out` (decisions 389, 4036); `Err` names the bad
+// escape.
+fn decode_str(body: &[u8], out: &mut Buf<u8>) -> Result<Unit, Str> with Alloc, Panic {
+    let i = 0usize;
+    while i < body.len() {
+        let c = body[i];
+        if c != b'\\' {
+            out.push(c);
+            i += 1;
+            continue
+        };
+        if byte_at(body, i + 1, b'x') {
+            let (Some(h), Some(l)) = (hex_at(body, i + 2), hex_at(body, i + 3)) else {
+                return Err("`\\x` takes two hex digits in `00`–`7F`")
+            };
+            if 0x80 <= h * 16 + l { return Err("`\\x` takes two hex digits in `00`–`7F`") };
+            out.push((h * 16 + l).wrap::<u8>());
+            i += 4;
+            continue
+        };
+        if byte_at(body, i + 1, b'u') {
+            let bad = "`\\u{…}` takes one to six hex digits naming a Unicode scalar value";
+            if !byte_at(body, i + 2, b'{') { return Err(bad) };
+            let close = find(body, i + 3, b'}');
+            if body.len() <= close { return Err(bad) };
+            let n = close - (i + 3);
+            if n < 1 || 6 < n { return Err(bad) };
+            let Some(v) = hex_u32(&body[i + 3..close]) else { return Err(bad) };
+            let Some(ch) = char::from_u32(v) else { return Err(bad) };
+            push_char(out, ch);
+            i = close + 1;
+            continue
+        };
+        let Some(v) = if i + 1 < body.len() { escape_byte(body[i + 1]) } else { None } else {
+            return Err("unknown string escape (`\\n \\r \\t \\0 \\\\ \\\" \\xHH \\u{H…}`)")
+        };
+        out.push(v);
+        i += 2;
+    };
+    Ok(())
+}
+
+// Decodes the body of a byte-string literal (decision 4298); `Err` is the message.
+fn decode_bytes(body: &[u8], out: &mut Buf<u8>) -> Result<Unit, String> with Alloc, Panic {
+    let i = 0usize;
+    while i < body.len() {
+        let c = body[i];
+        if c == b'\\' {
+            let v: Option<u8> = None;
+            let len = 1usize;
+            if i + 1 < body.len() {
+                len = 2;
+                let e = body[i + 1];
+                if e == b'x' {
+                    if let (Some(h), Some(l)) = (hex_at(body, i + 2), hex_at(body, i + 3)) {
+                        v = Some((h * 16 + l).wrap::<u8>());
+                        len = 4;
+                    }
+                } else if e == b'\'' {
+                    v = Some(e)
+                } else {
+                    v = escape_byte(e)
+                }
+            };
+            let Some(v) = v else {
+                return Err(
+                    String::from_str(
+                        "unknown byte string escape (`\\n \\r \\t \\0 \\\\ \\' \\\" \\xHH`)",
+                    ),
+                )
+            };
+            out.push(v);
+            i += len;
+        } else if b' ' <= c && c <= b'~' && c != b'"' {
+            out.push(c);
+            i += 1;
+        } else {
+            let len = seq_len(c);
+            let end = if i + len <= body.len() { i + len } else { body.len() };
+            let m = String::from_str("a byte string holds printable ASCII only: write `");
+            m.push_utf8_lossy(&body[i..end]);
+            m.push_str("` as `");
+            for j in i..end {
+                let b = body[j];
+                m.push_fmt(&f"\\x{b:02x}");
+            };
+            m.push_str("`");
+            return Err(m)
+        }
+    };
+    Ok(())
+}
+
+// What a `'` starts: a character literal, a malformed one, or a label.
+enum CharScan {
+    Lit(char, usize),
+    Bad(usize, String),
+    NotChar,
+}
+
+// The end of the line `from` is on.
+fn line_end(b: &[u8], from: usize) -> usize {
+    find(b, from, b'\n')
+}
+
+// The character literal `c` whose body ends at `at`, closed there or malformed.
+fn close_char(b: &[u8], c: char, at: usize) -> CharScan with Alloc, Panic {
+    if byte_at(b, at, b'\'') { return Lit(c, at + 1) };
+    let q = at;
+    while q < b.len() && b[q] != b'\'' && b[q] != b'\n' { q += 1 };
+    if byte_at(b, q, b'\'') {
+        return Bad(
+            q + 1,
+            String::from_str(
+                "a character literal holds one character; text of several is a string literal `\"…\"`",
+            ),
+        )
+    };
+    Bad(line_end(b, at), String::from_str("unterminated character literal"))
+}
+
+// The character literal whose `'` is at `i` (R-Char).
+fn char_literal(b: &[u8], i: usize) -> CharScan with Alloc, Panic {
+    let body = i + 1;
+    if b.len() <= body { return NotChar };
+    let first = b[body];
+    if first == b'\'' {
+        return Bad(
+            body + 1,
+            String::from_str("empty character literal: write one character between the quotes"),
+        )
+    };
+    if first == b'\n' { return NotChar };
+    if first != b'\\' {
+        let (c, n) = char_at(b, body).expect("the source is UTF-8");
+        let after = body + n;
+        if byte_at(b, after, b'\'') { return Lit(c, after + 1) };
+        // `'ab'` is a literal of two characters; `'ab` a label.
+        if let Some(end) = sigil_name_end(b, i) { if !byte_at(b, end, b'\'') { return NotChar } };
+        return close_char(b, c, after)
+    };
+    if body + 1 == b.len() {
+        return Bad(
+            b.len(),
+            String::from_str(
+                "unknown character escape (`\\n \\r \\t \\0 \\\\ \\' \\\" \\xHH \\u{H…}`)",
+            ),
+        )
+    };
+    let e = b[body + 1];
+    if e == b'x' {
+        if let (Some(h), Some(l)) = (hex_at(b, body + 2), hex_at(b, body + 3)) {
+            if h * 16 + l < 0x80 {
+                return close_char(b, char::from((h * 16 + l).wrap::<u8>()), body + 4)
+            }
+        };
+        let end = line_end(b, body);
+        let stop = if end < body + 4 { end } else { body + 4 };
+        return Bad(
+            stop,
+            String::from_str(
+                "`\\x` takes two hex digits in `00`–`7F`; write a code point past them as `\\u{…}`",
+            ),
+        )
+    };
+    if e == b'u' {
+        let braces = "`\\u{…}` takes one to six hex digits between braces";
+        if !byte_at(b, body + 2, b'{') { return Bad(line_end(b, body), String::from_str(braces)) };
+        let from = body + 3;
+        let stop = from;
+        while stop < b.len() && b[stop] != b'}' && b[stop] != b'\n' && b[stop] != b'\'' {
+            stop += 1
+        };
+        let n = stop - from;
+        if !byte_at(b, stop, b'}') || n < 1 || 6 < n {
+            return Bad(line_end(b, body), String::from_str(braces))
+        };
+        let end = body + 4 + n;
+        let d = &b[from..stop];
+        let Some(v) = hex_u32(d) else { return Bad(end, String::from_str(braces)) };
+        let Some(c) = char::from_u32(v) else {
+            let m = String::from_str("`\\u{");
+            m.push_utf8_lossy(d);
+            if 0xD800 <= v && v <= 0xDFFF {
+                m.push_str(
+                    "}` is a surrogate (`D800`–`DFFF`), which is no Unicode scalar value, so no `char`",
+                )
+            } else {
+                m.push_str("}` is past `10FFFF`, the last Unicode scalar value, so no `char`")
+            };
+            return Bad(end, m)
+        };
+        return close_char(b, c, body + 4 + n)
+    };
+    if e == b'\'' { return close_char(b, '\'', body + 2) };
+    let Some(v) = escape_byte(e) else {
+        return Bad(
+            body + 2,
+            String::from_str(
+                "unknown character escape (`\\n \\r \\t \\0 \\\\ \\' \\\" \\xHH \\u{H…}`)",
+            ),
+        )
+    };
+    close_char(b, char::from(v), body + 2)
+}
+
+// The symbol token at `i`, the longest that matches.
+fn sym_at(b: &[u8], i: usize) -> Option<Sym> with Panic {
+    let c = b[i];
+    let next: u8 = if i + 1 < b.len() { b[i + 1] } else { 0 };
+    match c {
+        b'-' => Some(if next == b'>' { Arrow } else if next == b'%' { WrapSub } else { Minus }),
+        b'=' => Some(if next == b'>' { FatArrow } else if next == b'=' { EqEq } else { Assign }),
+        b'!' => Some(if next == b'=' { Ne } else { Bang }),
+        b'<' => Some(if next == b'=' { Le } else { Lt }),
+        b'>' => Some(if next == b'=' { Ge } else { Gt }),
+        b'+' => Some(if next == b'%' { WrapAdd } else { Plus }),
+        b'*' => Some(if next == b'%' { WrapMul } else { Star }),
+        b'{' => Some(LBrace),
+        b'}' => Some(RBrace),
+        b'(' => Some(LParen),
+        b')' => Some(RParen),
+        b'[' => Some(LBracket),
+        b']' => Some(RBracket),
+        b',' => Some(Comma),
+        b';' => Some(Semi),
+        b':' => Some(Colon),
+        b'.' => Some(Dot),
+        b'|' => Some(Pipe),
+        b'#' => Some(Hash),
+        b'&' => Some(Amp),
+        _ => None,
+    }
+}
+
+// The error at `lo..hi` with message `m`.
+fn fail(lo: usize, hi: usize, m: Str) -> LexError with Alloc {
+    LexError { lo, hi, msg: String::from_str(m) }
+}
+
+// The tokens of `src`, which must be UTF-8, ending in `Eof`; or the first error. `out` holds the
+// tokens before the error.
+pub fn lex(src: &[u8], out: &mut Buf<Token>) -> Result<Unit, LexError> with Alloc, Panic {
+    let b = src;
+    // A byte-order mark is skipped.
+    let i = if 3 <= b.len() && b[0] == 0xef && b[1] == 0xbb && b[2] == 0xbf { 3usize } else { 0 };
+    while i < b.len() {
+        let c = b[i];
+        let start = i;
+        if is_space(c) {
+            i += 1;
+            while i < b.len() && is_space(b[i]) { i += 1 };
+            continue
+        };
+        if c == b'/' && byte_at(b, i + 1, b'/') {
+            i = find(b, i, b'\n');
+            continue
+        };
+        if c == b'/' && byte_at(b, i + 1, b'*') {
+            let Some(end) = block_comment_end(b, i) else {
+                return Err(fail(i, i, "unterminated block comment"))
+            };
+            i = end;
+            continue
+        };
+        let tok = if c == b'b' && byte_at(b, i + 1, b'"') {
+            let Some(close) = string_end(b, i + 1) else {
+                return Err(fail(start, start, "unterminated byte string literal"))
+            };
+            i = close + 1;
+            let v: Buf<u8> = Buf::new();
+            if let Err(m) = decode_bytes(&b[start + 2..close], &mut v) {
+                return Err(LexError { lo: start, hi: start, msg: m })
+            };
+            ByteStr(v)
+        } else if word_start(c) {
+            i = word_end(b, i);
+            Ident
+        } else if is_digit(c) {
+            let (digits, end, float) = number_end(b, i);
+            i = end;
+            let suffix = &b[digits..end];
+            let radix = c == b'0'
+                && (byte_at(b, start + 1, b'x')
+                    || byte_at(b, start + 1, b'o')
+                    || byte_at(b, start + 1, b'b'));
+            let fsuffix = FloatTy::from_name(suffix);
+            if !radix && (float || fsuffix.is_some()) {
+                if digits < end && fsuffix.is_none() {
+                    return Err(LexError {
+                        lo: start,
+                        hi: end,
+                        msg: f"unknown float suffix `{suffix}`",
+                    })
+                };
+                let text: Buf<u8> = Buf::new();
+                for j in start..digits { if b[j] != b'_' { text.push(b[j]) } };
+                FloatLit(text, fsuffix)
+            } else {
+                let isuffix = IntTy::from_name(suffix);
+                if digits < end && isuffix.is_none() {
+                    return Err(LexError {
+                        lo: start,
+                        hi: end,
+                        msg: f"unknown integer suffix `{suffix}`",
+                    })
+                };
+                let u = match int_value(&b[start..digits]) {
+                    Ok(u) => u,
+                    Err(m) => return Err(LexError { lo: start, hi: end, msg: m }),
+                };
+                if isuffix.is_none() && u <= 9223372036854775807 {
+                    IntNum(u.wrap::<Int>())
+                } else {
+                    IntLit(u, isuffix)
+                }
+            }
+        } else if c == b'"' {
+            let Some(close) = string_end(b, i) else {
+                return Err(fail(start, start, "unterminated string literal"))
+            };
+            i = close + 1;
+            let v: Buf<u8> = Buf::new();
+            if let Err(m) = decode_str(&b[start + 1..close], &mut v) {
+                return Err(fail(start, start, m))
+            };
+            StrLit(v)
+        } else {
+            let lit = if c == b'\'' { char_literal(b, i) } else { NotChar };
+            match lit {
+                Lit(ch, end) => {
+                    i = end;
+                    CharLit(ch)
+                },
+                Bad(end, m) => return Err(LexError { lo: start, hi: end, msg: m }),
+                NotChar => {
+                    let sigil = if c == b'\'' || c == b'?' { sigil_name_end(b, i) } else { None };
+                    if let Some(end) = sigil {
+                        i = end;
+                        if c == b'\'' { Label } else { Hole }
+                    } else if let Some(s) = sym_at(b, i) {
+                        i += s.len();
+                        Punct(s)
+                    } else {
+                        let (ch, n) = char_at(b, i).expect("the source is UTF-8");
+                        let m = String::from_str("unexpected character ");
+                        m.push_debug_char(ch);
+                        return Err(LexError { lo: start, hi: i + n, msg: m })
+                    }
+                },
+            }
+        };
+        out.push(Token { tok, lo: start, hi: i });
+    };
+    out.push(Token { tok: Eof, lo: i, hi: i });
+    Ok(())
+}
+
+// Appends the literal body `decode_str` reads back as the UTF-8 `s` (`encode_str`).
+fn put_str_body(out: &mut Buf<u8>, s: &[u8]) with Alloc {
+    for i in 0..s.len() {
+        let c = s[i];
+        match c {
+            b'\n' => out.extend_from_str("\\n"),
+            b'\r' => out.extend_from_str("\\r"),
+            b'\t' => out.extend_from_str("\\t"),
+            0 => out.extend_from_str("\\0"),
+            b'\\' => out.extend_from_str("\\\\"),
+            b'"' => out.extend_from_str("\\\""),
+            _ => { if c < 0x20 || c == 0x7f { put_hex_escape(out, c) } else { out.push(c) } },
+        }
+    }
+}
+
+// Appends `\xHH` for `c`, lowercase.
+fn put_hex_escape(out: &mut Buf<u8>, c: u8) with Alloc {
+    out.extend_from_str("\\x");
+    put_hex(out, u64::from(c), 2);
+}
+
+// Appends the literal body `decode_bytes` reads back as `s` (`encode_bytes`).
+fn put_bytes_body(out: &mut Buf<u8>, s: &[u8]) with Alloc {
+    for i in 0..s.len() {
+        let c = s[i];
+        match c {
+            b'\n' => out.extend_from_str("\\n"),
+            b'\r' => out.extend_from_str("\\r"),
+            b'\t' => out.extend_from_str("\\t"),
+            0 => out.extend_from_str("\\0"),
+            b'\\' => out.extend_from_str("\\\\"),
+            b'"' => out.extend_from_str("\\\""),
+            b' '..=b'~' => out.push(c),
+            _ => put_hex_escape(out, c),
+        }
+    }
+}
+
+// Appends the line `dump` prints for token `t` of `src`.
+fn put_token(out: &mut Buf<u8>, src: &[u8], t: &Token) with Alloc, Panic {
+    let kind = match t.tok {
+        Ident => "ident",
+        StrLit(_) => "str",
+        ByteStr(_) => "bytes",
+        IntNum(_) => "int",
+        IntLit(_, _) => "intlit",
+        CharLit(_) => "char",
+        FloatLit(_, _) => "float",
+        Punct(_) => "sym",
+        Label => "label",
+        Hole => "hole",
+        Eof => "eof",
+    };
+    out.extend_from_str(kind);
+    out.push(b' ');
+    put_uint(out, u64::from(t.lo));
+    out.push(b' ');
+    put_uint(out, u64::from(t.hi));
+    match &t.tok {
+        Ident => {
+            out.push(b' ');
+            out.extend_from_bytes(&src[t.lo..t.hi])
+        },
+        Label | Hole => {
+            out.push(b' ');
+            out.extend_from_bytes(&src[t.lo + 1..t.hi])
+        },
+        StrLit(v) => {
+            out.push(b' ');
+            put_str_body(out, v.as_bytes())
+        },
+        ByteStr(v) => {
+            out.push(b' ');
+            put_bytes_body(out, v.as_bytes())
+        },
+        IntNum(n) => {
+            out.push(b' ');
+            put_uint(out, (*n).wrap::<u64>())
+        },
+        IntLit(u, s) => {
+            out.push(b' ');
+            put_uint(out, *u);
+            if let Some(s) = s { out.extend_from_str(s.name()) }
+        },
+        CharLit(c) => {
+            out.push(b' ');
+            put_uint(out, u64::from(u32::from(*c)))
+        },
+        FloatLit(d, s) => {
+            out.push(b' ');
+            out.extend_from_bytes(d.as_bytes());
+            if let Some(s) = s { out.extend_from_str(s.name()) }
+        },
+        Punct(s) => {
+            out.push(b' ');
+            out.extend_from_str(s.text())
+        },
+        Eof => (),
+    };
+    out.push(b'\n')
+}
+
+// Lexes `src` and appends one line per token, then the error line if it does not lex.
+pub fn dump(src: &[u8], out: &mut Buf<u8>) with Alloc, Panic {
+    if valid_up_to(src) < src.len() {
+        out.extend_from_str("error 0 0 not UTF-8\n");
+        return
+    };
+    let toks: Buf<Token> = Buf::new();
+    if let Err(e) = lex(src, &mut toks) {
+        out.extend_from_str("error ");
+        put_uint(out, u64::from(e.lo));
+        out.push(b' ');
+        put_uint(out, u64::from(e.hi));
+        out.push(b' ');
+        out.extend_from_bytes(e.msg.as_bytes());
+        out.push(b'\n');
+        return
+    };
+    for t in &toks { put_token(out, src, t) }
+}
+
+// `lex <file.w>` prints the tokens; `lex --count <file.w>` lexes and prints only how many tokens
+// there are, what the throughput comparison of docs/research/selfhost.md times.
+fn main() -> ExitCode with Sys, Env, Alloc, Panic, Stdout, Stderr {
+    let Some(first) = arg(0) else {
+        Stderr.write("usage: lex [--count] <file.w>\n");
+        return ExitCode::FAILURE
+    };
+    let count = first.as_bytes() == b"--count";
+    let Some(path) = if count { arg(1) } else { Some(first) } else {
+        Stderr.write("usage: lex [--count] <file.w>\n");
+        return ExitCode::FAILURE
+    };
+    let read = with Blocking {
+        match cwd() {
+            Ok(d) => d.read_all(path.as_bytes()),
+            Err(e) => Err(e),
+        }
+    };
+    let Ok(src) = read else {
+        Stderr.write("lex: cannot read the file\n");
+        return ExitCode::FAILURE
+    };
+    let out: Buf<u8> = Buf::new();
+    if count {
+        let toks: Buf<Token> = Buf::new();
+        if lex(src.as_bytes(), &mut toks).is_err() { out.extend_from_str("error ") };
+        put_uint(&mut out, u64::from(toks.len()));
+        out.extend_from_str(" tokens\n")
+    } else {
+        dump(src.as_bytes(), &mut out)
+    };
+    Stdout.write_bytes(out.as_bytes());
+    ExitCode::SUCCESS
+}
