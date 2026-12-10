@@ -7,7 +7,7 @@ test_cache := justfile_directory() / "target" / "test-cache"
 
 # Tier 1, the edit loop: the corpus, spec, examples, CLI, formatter, law tests, a 600-program
 # generator sweep, a 1000-mutant fuzzer smoke, the harness lint and its line budget's test
-# (scripts/harness_test.sh) and its guarantees check's (scripts/guarantees_test.sh, seconds), the landing recipe's test (scripts/land_test.sh, seconds),
+# (scripts/harness_test.sh) and its guarantees check's (scripts/guarantees_test.sh, seconds), the landing recipe's test (scripts/land_test.sh, seconds), `linearize`'s (scripts/linearize_test.sh, a second),
 # scripts/metrics.py's (scripts/metrics_test.sh, a second) and `weir-mutants`' refusal of a tmpfs
 # `TMPDIR` (scripts/weir_mutants_test.sh, a second), the hand-off gate's
 # (scripts/handoff_test.sh, a second), the records fold's (scripts/records_test.sh, seconds) and
@@ -71,6 +71,7 @@ quick *pats:
         scripts/harness_test.sh
         scripts/guarantees_test.sh
         scripts/land_test.sh
+        scripts/linearize_test.sh
         scripts/metrics_test.sh
         scripts/weir_mutants_test.sh
         scripts/handoff_test.sh
@@ -654,6 +655,14 @@ fuzz target secs="0" jobs=num_cpus():
 # without cargo-afl.
 fuzz-smoke secs="60":
     fuzz/afl.sh smoke {{secs}}
+
+# Master's history since `upstream` (default `origin/master`, the last push) as plain commits, one
+# per landing, each with exactly the files of the merge `just land` gated, so nothing is gated
+# again; run in the checkout at the session's end, before the push (decision 14003). `--dry-run`
+# prints the plan. scripts/linearize.sh; its test scripts/linearize_test.sh runs in `quick`.
+[positional-arguments]
+linearize *args:
+    scripts/linearize.sh "$@"
 
 # The mutation pass owed (decision 4573): every mutant src/ has that it did not have, or excluded,
 # at `refs/weir/mutated`, the last commit a pass covered (shared by every worktree), or at `base`
