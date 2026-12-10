@@ -127,6 +127,12 @@ impl Scope {
                 ast::ItemKind::Trait(x) => &x.name,
                 ast::ItemKind::Impl(x) => return x.name.as_ref(),
                 ast::ItemKind::Const(x) => &x.name,
+                ast::ItemKind::Builtin(x) => match x.form {
+                    ast::BuiltinForm::Fn { .. } => &x.name,
+                    ast::BuiltinForm::Type
+                    | ast::BuiltinForm::Effect
+                    | ast::BuiltinForm::Handler => return None,
+                },
             })
         }
         for f in files {
@@ -318,6 +324,12 @@ impl Scope {
         (self.item_vis.get(core))
             .and_then(|(file, _)| self.modules.get(file))
             .is_some_and(|m| m.path.first().is_none_or(|p| p != crate::stdlib::NAME))
+    }
+
+    /// Whether `file` is a module of std.
+    pub fn in_std(&self, file: FileId) -> bool {
+        (self.modules.get(&file))
+            .is_some_and(|m| m.path.first().is_some_and(|p| p == crate::stdlib::NAME))
     }
 
     /// The file of the module whose path is `path`.

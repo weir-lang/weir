@@ -49,6 +49,7 @@ pub const FILES: &[(&str, &str)] = &[
     ("default.iface", include_str!("../std/default.iface")),
     ("deque.weir", include_str!("../std/deque.weir")),
     ("deque.iface", include_str!("../std/deque.iface")),
+    ("device.weir", include_str!("../std/device.weir")),
     ("durable.weir", include_str!("../std/durable.weir")),
     ("durable.iface", include_str!("../std/durable.iface")),
     ("effect.weir", include_str!("../std/effect.weir")),
@@ -99,10 +100,12 @@ pub const FILES: &[(&str, &str)] = &[
     ("path.iface", include_str!("../std/path.iface")),
     ("percent.weir", include_str!("../std/percent.weir")),
     ("percent.iface", include_str!("../std/percent.iface")),
+    ("prelude.weir", include_str!("../std/prelude.weir")),
     ("process.weir", include_str!("../std/process.weir")),
     ("process.iface", include_str!("../std/process.iface")),
     ("rand.weir", include_str!("../std/rand.weir")),
     ("rand.iface", include_str!("../std/rand.iface")),
+    ("raw.weir", include_str!("../std/raw.weir")),
     ("regex.weir", include_str!("../std/regex.weir")),
     ("regex.iface", include_str!("../std/regex.iface")),
     ("result.weir", include_str!("../std/result.weir")),
@@ -111,10 +114,12 @@ pub const FILES: &[(&str, &str)] = &[
     ("retire.iface", include_str!("../std/retire.iface")),
     ("scan.weir", include_str!("../std/scan.weir")),
     ("scan.iface", include_str!("../std/scan.iface")),
+    ("sched.weir", include_str!("../std/sched.weir")),
     ("set.weir", include_str!("../std/set.weir")),
     ("set.iface", include_str!("../std/set.iface")),
     ("sim.weir", include_str!("../std/sim.weir")),
     ("sim.iface", include_str!("../std/sim.iface")),
+    ("simd.weir", include_str!("../std/simd.weir")),
     ("slice.weir", include_str!("../std/slice.weir")),
     ("slice.iface", include_str!("../std/slice.iface")),
     ("str.weir", include_str!("../std/str.weir")),
@@ -212,6 +217,16 @@ pub fn trait_module_of(name: &str) -> Option<&'static str> {
     lookup(STD_TRAITS, name)
 }
 
+/// The std module whose `#[builtin] pub fn` declares the built-in `name` (surface.md §3
+/// "Built-in declarations"): its home, which a call outside it reaches through a `use`, but for
+/// `prelude`'s, which every module calls by name.
+pub fn builtin_home(name: &str) -> Option<&'static str> {
+    lookup(STD_BUILTINS, name)
+}
+
+/// The home of the built-ins every module calls without a `use`.
+pub const PRELUDE: &str = "prelude";
+
 /// The module `table`, sorted by item name, gives `name`.
 fn lookup(table: &'static [(&str, &str)], name: &str) -> Option<&'static str> {
     let at = table.binary_search_by_key(&name, |&(item, _)| item).ok()?;
@@ -225,6 +240,9 @@ static STD_ITEMS: &[(&str, &str)] = &include!(concat!(env!("OUT_DIR"), "/std_ite
 
 /// `trait_module_of`'s index: `STD_ITEMS` over the `pub trait`s alone.
 static STD_TRAITS: &[(&str, &str)] = &include!(concat!(env!("OUT_DIR"), "/std_traits.rs"));
+
+/// `builtin_home`'s index: the `#[builtin] pub fn`s of `STD_ITEMS`.
+static STD_BUILTINS: &[(&str, &str)] = &include!(concat!(env!("OUT_DIR"), "/std_builtins.rs"));
 
 #[cfg(test)]
 mod scan;
@@ -282,7 +300,11 @@ mod tests {
         let modules =
             (FILES.iter()).filter_map(|(f, text)| Some((f.strip_suffix(".weir")?, *text)));
         assert_eq!(STD_ITEMS, scan::index(modules.clone(), scan::Items::Any));
-        assert_eq!(STD_TRAITS, scan::index(modules, scan::Items::Traits));
+        assert_eq!(
+            STD_TRAITS,
+            scan::index(modules.clone(), scan::Items::Traits)
+        );
+        assert_eq!(STD_BUILTINS, scan::index(modules, scan::Items::Builtins));
         assert_eq!(module_of("Buf"), Some("buf"));
         assert_eq!(module_of("buf"), None);
         assert_eq!(trait_module_of("Debug"), Some("debug"));

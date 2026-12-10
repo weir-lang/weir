@@ -6321,7 +6321,9 @@ fn other(i: Int) -> Int {
     assert_eq!(defined(&ir2, "ladder"), [one("ladder")]);
 }
 
-const HELD_FRAMES: &str = r#"effect Push {
+const HELD_FRAMES: &str = r#"use std::sched::{drop_empty, pop, push, queue};
+
+effect Push {
     linear fn yield(x: Int);
     fn total() -> Int;
 }
@@ -7295,7 +7297,7 @@ fn growing_instances_refused() {
         handler Fwd for Log with down: Log {\n    fn log(x) {\n        down.log(x +% 1)\n    }\n}\n\
         fn lvl(n: Int) -> Int with Log {\n    if n == 0 { log(1) } else { let a = with Fwd { lvl(n -% 1) }; a +% log(n) }\n}\n\
         fn main() -> Int {\n    with Base { lvl(5) }\n}\n";
-    const SUSPEND: &str = "effect Push {\n    linear fn yield(x: Int);\n}\n\
+    const SUSPEND: &str = "use std::sched::{drop_empty, pop, push, queue};\n\neffect Push {\n    linear fn yield(x: Int);\n}\n\
         handler Sum(mut t: Int) for Push {\n    fn yield(x) cont k {\n        self.t +%= x;\n        resume k(())\n    }\n}\n\
         handler Drop0(mut q: Queue<Unit, linear>) for Push {\n    fn yield(x) cont k {\n        push(self.q, k);\n        let j = pop(self.q);\n        resume j(())\n    }\n    finally {\n        drop_empty(self.q)\n    }\n}\n\
         fn lvl(n: Int) -> Int with Push, Alloc {\n    yield(n);\n    if n == 0 { 0 } else { let w = with Drop0(queue()) { lvl(n -% 1) }; w +% 1 }\n}\n\

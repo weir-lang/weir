@@ -1935,6 +1935,37 @@ fn hover_names_std_items_and_shows_effects_over_the_protocol() {
     assert_eq!(client.shutdown_and_exit(), 0);
 }
 
+/// Hover on a call of a built-in shows its `#[builtin]` declaration in std and its doc comment
+/// (surface.md §3 "Built-in declarations"): a prelude one by its bare name, a home's through
+/// its `use` and through its path from the root.
+#[test]
+fn hover_shows_builtin_declarations_over_the_protocol() {
+    let src = "use std::raw::{ptr_null};\n\nfn main() -> Bool with Alloc, Panic {\n    \
+               let r = rc(1);\n    let p: Ptr<Int> = ptr_null();\n    \
+               *r == 1 && std::raw::ptr_is_null(p)\n}\n";
+    let uri = "file:///tmp/lsp-builtin-hover.weir";
+    let mut client = LspClient::start(&NAV_CAPS);
+    client.open(uri, src);
+    let mut hover = |needle: &str| {
+        let (line, character) = needle_pos(src, needle, 0, 0);
+        let res = client.request("textDocument/hover", doc_pos(uri, line, character));
+        hover_value(&res).to_string()
+    };
+    for (needle, decl) in [
+        ("rc(1)", "pub fn rc<"),
+        ("ptr_null()", "pub fn ptr_null<"),
+        ("ptr_is_null(p)", "pub fn ptr_is_null<"),
+    ] {
+        let value = hover(needle);
+        let (code, doc) = value.split_once("```\n").unwrap_or((&value, ""));
+        assert!(
+            code.contains(decl) && !doc.trim().is_empty(),
+            "{needle}: {value}"
+        );
+    }
+    assert_eq!(client.shutdown_and_exit(), 0);
+}
+
 /// Hover shows the doc comment (surface.md §15) of the item, method, op, field or named impl the
 /// identifier names, after its signature or declaration, at a use and at the declaration; a local
 /// has none. A named impl's name sits in its own node (`ImplName`), which takes no doc comment, so

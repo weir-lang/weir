@@ -25,9 +25,9 @@ fn main() {
     std_items();
 }
 
-/// Writes `$OUT_DIR/std_items.rs` and `std_traits.rs`: `scan::index` over std's modules in
-/// file-name order, the order of `stdlib::FILES`, each a sorted `&[(item, module)]` (`stdlib`'s
-/// tests check both).
+/// Writes `$OUT_DIR/std_items.rs`, `std_traits.rs` and `std_builtins.rs`: `scan::index` over
+/// std's modules in file-name order, the order of `stdlib::FILES`, each a sorted
+/// `&[(item, module)]` (`stdlib`'s tests check all three).
 fn std_items() {
     println!("cargo:rerun-if-changed=std");
     println!("cargo:rerun-if-changed=src/stdlib/scan.rs");
@@ -49,6 +49,7 @@ fn std_items() {
     for (file, which) in [
         ("std_items.rs", scan::Items::Any),
         ("std_traits.rs", scan::Items::Traits),
+        ("std_builtins.rs", scan::Items::Builtins),
     ] {
         let index = scan::index(files.iter().map(|(m, t)| (m.as_str(), t.as_str())), which);
         let mut out = String::from("[\n");

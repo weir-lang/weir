@@ -1,0 +1,453 @@
+//! The built-ins an executor is written with: continuations held as values ([`Cont`]), FIFO
+//! queues of them ([`Queue`]), a handler's continuation table ([`Slots`]) with its keys
+//! ([`Waker`]), groups and labels, tasks made of `held` closures ([`task`], [`task_in`]),
+//! submission of device ops to the table, and migration of a continuation to another worker
+//! ([`migrate`]).
+//!
+//! They combine in a `shared strict cross` handler whose state holds one `Slots` field. Its
+//! clauses make keys (`slot_new`), park or ready the clause's own `cont k` (`slot_park`,
+//! `slot_push_ready`, `slot_submit`), wake keys (`slot_wake`) and turn `held` closures into
+//! tasks (`slot_push_ready(self.s, task(f))`). Its `finally` runs the workers: `par[th]`
+//! branches that loop `slot_next`, `slot_take`, `resume k(())`, `slot_done`, reap the device
+//! with `slot_reap` while `slot_inflight` is positive, then cancel what stays parked
+//! (`slot_take_parked`) and consume the table with `slot_drop`. The built-ins that hand out or
+//! consume the table's continuations are written in `finally` only (R-Par clause 11); the
+//! ones that store into it in a clause, and some in both. [`std::task::Pool`] in std/task.weir
+//! is the worked example, std's work-stealing executor; the prelude's `LocalExecutor` and
+//! `WorkStealing` are the smallest, the latter one `migrate()`; `std::sim::world` is the
+//! deterministic one over `Loopback`. docs/systems.md specifies the scheduler: §11 the
+//! completion table and R-Device, §11.12 "Scheduler" the native shards and stealing, §16.5
+//! `Pool`.
+//!
+//! An ordinary program needs none of this: it starts tasks, waits and sleeps through
+//! [`std::task::Tasks`] and installs [`std::task::Pool`] (or `std::sim::world` in a test).
+//!
+//! Signatures are documentation: the checker types each call by the built-in's own rule. A
+//! table is written as the handler's field in place, `self.s`, never a borrow or a copy of it;
+//! the signatures say `&mut Slots<T, once>`. They write the kind `once` where the built-in
+//! takes a table, queue or continuation of either kind `linear` or `once`, and say so where
+//! the kind matters. The rows name the device capability a built-in takes, resolved from the
+//! enclosing code as surface.md §7 `resolve_root` says: the unique lexical `Reactor` or
+//! `Loopback` where the row says `Reactor`, `Loopback` alone where it says `Loopback`.
+//! `slots()` takes the `Alloc` that backs the table; every later allocation of the table (a
+//! slot chunk at `slot_new` or `slot_group`, a task's frame at `task`, the release at
+//! `slot_drop`) is charged to that capability, which the table carries, so the handler's row
+//! does not name it (R-FrameAlloc clause 1).
+
+/// A continuation held as a value: the suspended code between a `linear` or `once` op's perform
+/// site and its handler's `with`, waiting for a `T` (`resume k(v)`).
+///
+/// A clause's `cont k` binder is one, as are what [`pop`], [`slot_take`] and
+/// [`slot_take_parked`] hand out and what [`task`] makes (`Cont<Unit, once>`). The kind is the
+/// capturing clause's: a `once` continuation may be cancelled (`cancel k`, unwinding the
+/// suspended code through its destructors and `on_abort` guards), a `linear` one only
+/// resumed. It is consumed by one `resume`, `cancel`, `push` or table built-in, and only by
+/// code of the handler instance that owns it (R-ContCapture clause 3): a function, closure or
+/// drop glue owns none. It holds the frames it captured and what they borrow, so it lives at
+/// most as long as its owner (R-ContCapture clause 1). Rust has no equivalent: a future is the
+/// nearest, but a `Cont` cannot be dropped silently.
+#[builtin]
+pub type Cont<T, K>;
+
+/// A FIFO queue of [`Cont`]s of one type and kind, for a handler that parks continuations and
+/// resumes them later.
+///
+/// Linear: a queue is consumed by [`drop_empty`], which halts if it still holds one. It lives
+/// in a handler's `mut` field or a local of the clause or `finally` that owns it, made by
+/// [`queue`] (R-ContCapture clause 2). Intrusive through a link word in each continuation's
+/// frame: [`push`] and [`pop`] are O(1) and allocate nothing.
+#[builtin]
+pub type Queue<T, K>;
+
+/// One handler instance's continuation table: parked, ready, running and in-flight
+/// [`Cont`]s of one type and kind, with the keys, groups and labels that name them.
+///
+/// Linear and needs dropping ([`slot_drop`]); portable iff `T` is, so a `cross` handler's
+/// workers share it. It lives only as a handler field, made empty by [`std::prelude::slots`] as that
+/// handler's constructor argument (R-ContCapture clause 2, R-FrameAlloc clause 1); a task's
+/// frame and the table's slot array come from the `Alloc` capability `slots()` took. A handler
+/// that uses [`task`], [`slot_submit`] or the group built-ins has exactly one `Slots` field.
+/// Natively each worker thread has its own ready queue in the table and steals the oldest
+/// ready continuation of another when idle (docs/systems.md §11.12 "Scheduler").
+#[builtin]
+pub type Slots<T, K>;
+
+/// A key naming one slot of a [`Slots`] table: what a continuation parks under and what a wake
+/// readies. `std::task::Tasks`' `waker`, `park` and `wake` pass it through.
+///
+/// It holds no continuation: `copy`, `forget`, portable, borrows nothing, usable anywhere (an
+/// op parameter or result, captured, stored). A key is used once: a park under it spends it,
+/// and a key of another table, or of a slot reused since, matches nothing (its slot index
+/// carries a generation unique over the run).
+#[builtin]
+pub type Waker;
+
+/// A fresh key of the table `s`, in no state yet: a later [`slot_park`] parks under it and a
+/// [`slot_wake`] wakes it, in either order.
+///
+/// Written on the handler's `Slots` field in place (`slot_new(self.s)`), in a clause or
+/// `finally`. Takes a freed slot of the calling thread, else grows the table's slot array by a
+/// chunk charged to the table's `Alloc` (R-FrameAlloc clause 1). Constant time.
+#[builtin]
+pub fn slot_new<T>(s: &mut Slots<T, once>) -> Waker;
+
+/// Parks the continuation `k` in the table `s` under the key `w`, until a [`slot_wake`] of `w`
+/// readies it; if `w` was woken already, `k` is readied at once.
+///
+/// In a clause or `finally`, on the handler's `Slots` field; `k` is owned by this handler
+/// (R-ContCapture clause 3), the clause's `cont k` or one the table handed out. Halts when `w`
+/// is already used (parked under, or spent by an earlier park) or names another table. A
+/// parked continuation is seen by [`slot_parked`] and [`slot_take_parked`], which an executor's
+/// `finally` uses to cancel what no wake will reach.
+#[builtin]
+pub fn slot_park<T>(s: &mut Slots<T, once>, w: Waker, k: Cont<T, once>);
+
+/// Wakes the key `w`: readies the continuation parked under it, and answers whether one became
+/// ready.
+///
+/// Also answers `true` when an `op_park_timeout` submitted under `w` is in flight, which the
+/// wake completes `true` (R-Device clause 6). A key woken before its park keeps the wake, so
+/// the park readies at once; a wake of a key already woken or used changes nothing and answers
+/// `false`, so waking one key twice is harmless. A continuation in flight under `w` for another
+/// device op is not readied (R-Device clause 6). In a clause or `finally`.
+#[builtin]
+pub fn slot_wake<T>(s: &mut Slots<T, once>, w: Waker) -> Bool;
+
+/// Puts the continuation `k` in the table as ready, to run at a worker's next [`slot_next`]:
+/// how a clause yields its own `k` or starts a task (`slot_push_ready(self.s, task(f))`).
+///
+/// In a clause or `finally`, on the handler's `Slots` field; `k` owned by this handler
+/// (R-ContCapture clause 3). It goes on the calling thread's ready queue. The continuation
+/// takes the calling thread's label (R-Device clause 14).
+#[builtin]
+pub fn slot_push_ready<T>(s: &mut Slots<T, once>, k: Cont<T, once>);
+
+/// Answers `true` once a ready continuation went into this thread's hand, for [`slot_take`] to
+/// take; `false` when none is ready and none is running.
+///
+/// Blocks while none is ready and some is running, since a running one may ready more. In
+/// `finally` only (R-Par clause 11), normally in each `par[th]` branch's loop. A thread takes
+/// its own oldest ready continuation, else steals one of another thread's.
+#[builtin]
+pub fn slot_next<T>(s: &mut Slots<T, once>) -> Bool;
+
+/// Takes the continuation in this thread's hand, which [`slot_next`] put there, and sets the
+/// thread's label to the one it carries (R-Device clause 14).
+///
+/// In `finally` only (R-Par clause 11). The caller resumes it (`resume k(())` for a task, or
+/// for a device completion, whose continuation is a wrapper that resumes the clause's own with
+/// the op's result) and then calls [`slot_done`]. Cancelling a wrapper of a completed device
+/// op halts (R-Device clause 7). Halts when the hand is empty.
+#[builtin]
+pub fn slot_take<T>(s: &mut Slots<T, once>) -> Cont<T, once>;
+
+/// Records that the continuation last taken by this thread has returned (or suspended again),
+/// so [`slot_next`] stops counting it as running; a task's frame goes back to the table's
+/// `Alloc` here (R-FrameAlloc clause 1).
+///
+/// In `finally` only (R-Par clause 11), after the `resume` of what [`slot_take`] answered.
+/// Halts when nothing is running.
+#[builtin]
+pub fn slot_done<T>(s: &mut Slots<T, once>);
+
+/// Answers whether some continuation is parked under a key (not in flight on the device, which
+/// is never counted as parked, R-Device clause 6).
+///
+/// In `finally` only (R-Par clause 11): after the workers stop, a `true` means tasks wait on
+/// keys no one will wake, which the executor ends with [`slot_take_parked`] and `cancel`.
+#[builtin]
+pub fn slot_parked<T>(s: &mut Slots<T, once>) -> Bool;
+
+/// Takes one parked continuation out of the table (the one whose slot was made first), its key
+/// spent, and sets the thread's label to the one it carries (R-Device clause 14).
+///
+/// In `finally` only (R-Par clause 11); in-flight entries are skipped (R-Device clause 6).
+/// Halts when none is parked. The caller normally `cancel`s it.
+#[builtin]
+pub fn slot_take_parked<T>(s: &mut Slots<T, once>) -> Cont<T, once>;
+
+/// Consumes the table, giving its slot chunks (oldest first) and its state back to the
+/// `Alloc` that [`std::prelude::slots`] took.
+///
+/// In `finally` only (R-Par clause 11), last. Halts when the table holds any continuation
+/// (parked, ready or running), an entry in flight or a blocking call (`sys_run_in`), or a group
+/// not closed (R-Device clauses 8, 15): a `finally` drains with [`slot_cancel_all`] and
+/// [`slot_reap`] until [`slot_inflight`] answers 0, and cancels what stays parked. The release
+/// performs `Free` through the table's backing (R-FrameAlloc clause 1).
+#[builtin]
+pub fn slot_drop<T>(s: Slots<T, once>);
+
+/// Waits for the device to complete one of the table's in-flight entries and readies its
+/// continuation: answers 1 once it has, 0 at once when nothing is in flight.
+///
+/// In `finally` only (R-Par clause 11). With `Reactor` the first completion in the device's
+/// order (core.md §4 *Device clock*; the `device` and `device-oldest` choices), with
+/// `Loopback` the first in the device's order with no choice (R-Device clause 11). A table may
+/// hold entries submitted to both devices; natively each completes on its own. A `-ECANCELED`
+/// completion readies a wrapper that cancels the clause's continuation when resumed (R-Device
+/// clause 7).
+#[builtin]
+pub fn slot_reap<T>(s: &mut Slots<T, once>) -> Int with Reactor;
+
+/// Requests the cancellation of the device op in flight under the key `w`; a no-op when `w` has
+/// no `once` entry in flight.
+///
+/// In a clause or `finally`, with a `Reactor` or `Loopback` capability. A request, not a
+/// cancel: on a `Reactor` entry the device chooses between the request and the op's
+/// completion, on a `Loopback` entry an enabled op's completion wins and the request cancels
+/// one not enabled; a completion other than `-ECANCELED` resumes the continuation with its
+/// value, so no completed result is lost (R-Device clauses 6, 7). A `linear` slot is never
+/// cancelled.
+#[builtin]
+pub fn slot_cancel<T>(s: &mut Slots<T, once>, w: Waker) with Reactor;
+
+/// Requests the cancellation of every in-flight entry of the table and of its blocking calls
+/// (`sys_run_in`), and of every one made from now until [`slot_drop`]: the shutdown of an
+/// executor (`Pool`'s `stop`).
+///
+/// In a clause or `finally`: it readies nothing (R-Par clause 11). Takes the root's `Reactor`,
+/// `Loopback` or `Sys` (`Sys` when neither device capability is in scope). Each request is
+/// [`slot_cancel`]'s; the table keeps it until `slot_drop` (R-Device clause 7, R-Sys clause 7).
+#[builtin]
+pub fn slot_cancel_all<T>(s: &mut Slots<T, once>) with Reactor;
+
+/// Answers how many entries of the table are in flight on the device.
+///
+/// In `finally` only (R-Par clause 11): a worker reaps ([`slot_reap`]) while it is positive,
+/// and [`slot_drop`] halts unless it is 0 (R-Device clause 8).
+#[builtin]
+pub fn slot_inflight<T>(s: &mut Slots<T, once>) -> Int;
+
+/// Answers how many of the table's in-flight `Loopback` entries complete now (enabled, or a
+/// `once` entry with a cancel requested), counted in submission order: the indices the
+/// `slot_*_at` built-ins name.
+///
+/// In `finally` only (R-Par clause 11), with the root's `Loopback`. Changes nothing. With it a
+/// simulated network's completion order is the program's choice, not the device's (R-Device
+/// clause 11): `std::sim::world` draws it from its seed.
+#[builtin]
+pub fn slot_enabled<T>(s: &mut Slots<T, once>) -> Int with Loopback;
+
+/// Completes the `i`th entry [`slot_enabled`] counts and readies its continuation, answering 1;
+/// answers 0 and readies nothing when `i` is not below the count.
+///
+/// In `finally` only (R-Par clause 11), with the root's `Loopback`. No `device` choice: the
+/// program chose (R-Device clause 11). The completion is the op's full result, less an
+/// `--io-faults` fault.
+#[builtin]
+pub fn slot_reap_at<T>(s: &mut Slots<T, once>, i: Int) -> Int with Loopback;
+
+/// Completes the `i`th entry [`slot_enabled`] counts with `Err(e)` when its op has a fault
+/// (`recv`, `send`, `accept`, `connect`, `poll`, `read_at`, `write_at`; R-Device clause 9),
+/// any other op as [`slot_reap_at`]; answers as `slot_reap_at`.
+///
+/// In `finally` only (R-Par clause 11), with the root's `Loopback`: fault injection chosen by
+/// the program, with no `device-fault` choice (R-Device clause 12).
+#[builtin]
+pub fn slot_fail_at<T>(s: &mut Slots<T, once>, i: Int, e: Int) -> Int with Loopback;
+
+/// Completes the `i`th entry [`slot_enabled`] counts with a short count: `1 + r mod (m - 1)`
+/// of the `m > 1` bytes its byte op could move (`r` any `Int`), any other op as
+/// [`slot_reap_at`]; answers as `slot_reap_at`.
+///
+/// In `finally` only (R-Par clause 11), with the root's `Loopback`; no `device-short` choice
+/// (R-Device clause 12).
+#[builtin]
+pub fn slot_short_at<T>(s: &mut Slots<T, once>, i: Int, r: Int) -> Int with Loopback;
+
+/// Answers the bytes the `i`th entry [`slot_enabled`] counts would move whole if it is a `recv`
+/// or `send`, 0 for another socket op or a wait, -1 when it is neither (no network fault
+/// applies; a file op's faults are a disk's, R-Device clauses 9, 13) or `i` is not below the
+/// count.
+///
+/// In `finally` only (R-Par clause 11), with the root's `Loopback`. Changes nothing: a
+/// simulator reads it to choose between [`slot_reap_at`], [`slot_short_at`] and
+/// [`slot_fail_at`] (R-Device clause 12).
+#[builtin]
+pub fn slot_bytes_at<T>(s: &mut Slots<T, once>, i: Int) -> Int with Loopback;
+
+/// Answers a label of the `i`th entry [`slot_enabled`] counts: with `peer` false, the label it
+/// carries (its submitter's); with `peer` true, the label of the socket its op reaches (a
+/// connection's peer for a `recv`, `send` or `poll`, the listener's for a connection not yet
+/// accepted, the listener a `connect` names).
+///
+/// Answers -1 for any other op, a peer that closed, a `connect` no listener serves, or `i` not
+/// below the count. A socket carries the label of the `Loopback` completion that made it
+/// (`listen`, `connect`, `accept`), -1 when none did. In `finally` only (R-Par clause 11), with
+/// the root's `Loopback`; changes nothing (R-Device clause 14). A simulator uses it to cut or
+/// delay the traffic between two processes.
+#[builtin]
+pub fn slot_label_at<T>(s: &mut Slots<T, once>, i: Int, peer: Bool) -> Int with Loopback;
+
+/// Sets the label, an `Int`, that the running thread's continuations take entering the table
+/// from now on to `l`, and answers the one it was.
+///
+/// In a clause or `finally`. [`slot_take`] and [`slot_take_parked`] set it to the label of the
+/// continuation they hand out, so in a clause it is the running task's, and a task [`task`]
+/// makes takes its spawner's. `std::sim::world` runs each simulated process under a label
+/// (R-Device clause 14; docs/systems.md §21.12).
+#[builtin]
+pub fn slot_label<T>(s: &mut Slots<T, once>, l: Int) -> Int;
+
+/// Ends the label `l`: readies each continuation parked under it (as [`slot_wake`] does),
+/// requests the cancellation of each `once` entry in flight under it (as [`slot_cancel`]
+/// does), and marks `l` ended for [`slot_killed`].
+///
+/// In a clause or `finally`, with a `Reactor` or `Loopback` capability as `slot_cancel`'s. The
+/// readied continuations run on; each checks `slot_killed` and cancels itself, as
+/// `std::sim::world`'s clauses do when a process crashes (R-Device clause 14).
+#[builtin]
+pub fn slot_kill<T>(s: &mut Slots<T, once>, l: Int) with Reactor;
+
+/// Answers whether [`slot_kill`] ended the running thread's label: in a clause, the running
+/// task's; in `finally` after [`slot_take`], the label of the continuation in hand.
+///
+/// In a clause or `finally` (R-Device clause 14).
+#[builtin]
+pub fn slot_killed<T>(s: &mut Slots<T, once>) -> Bool;
+
+/// A fresh `Group` of the table: a count of tasks that [`task_in`] starts in it, which
+/// [`slot_group_join`] waits to reach zero. What `std::task::Tasks`' `open` answers.
+///
+/// In a clause or `finally` of a `cross` handler with one `Slots` field (R-Device clause 15).
+/// A `Group` is `linear`, portable, never `fix`, carries no label, and is consumed only by
+/// [`slot_group_close`]; it is used only as an op argument, that operand, a clause's result or
+/// a handler constructor's argument for a `Group` field (R-Held clause 11). Takes a slot of the
+/// table, growing it as [`slot_new`] does.
+#[builtin]
+pub fn slot_group<T>(s: &mut Slots<T, once>) -> Group;
+
+/// Parks the clause's own continuation `k` until the group `g` counts no task, then readies it,
+/// acquiring what the tasks' ends released: a fork-join's wait (`Tasks`' `join`).
+///
+/// In a `linear` or `once` clause (not `finally`) of a `cross` handler with one `Slots` field;
+/// `k` is the clause's `cont k` binder (a `linear` one fits a `once` table). Halts when `g` is
+/// of another table and when the parked join is cancelled; a second parked join of `g`, or a
+/// join of a closed group, halts where the checker has not refused it. A join is never readied
+/// by a key: [`slot_take_parked`] does not hand it out (R-Device clause 15).
+#[builtin]
+pub fn slot_group_join<T>(s: &mut Slots<T, once>, g: &Group, k: Cont<T, linear>);
+
+/// Consumes the group `g`, acquiring what its tasks' ends released, as a join does; halts
+/// unless it counts no task and has no parked join.
+///
+/// In a clause or `finally` of a `cross` handler with one `Slots` field; the only use of a
+/// `Group` by value in a clause (R-Held clause 11, R-Device clause 15).
+#[builtin]
+pub fn slot_group_close<T>(s: &mut Slots<T, once>, g: Group);
+
+/// Kills the tasks of group `g` as [`slot_kill`] does a label's: readies those parked,
+/// requests the cancellation of their in-flight entries, and marks the group cancelled for
+/// [`slot_group_cancelled`].
+///
+/// In a clause or `finally` of a `cross` handler with one `Slots` field (R-Device clause 15).
+#[builtin]
+pub fn slot_group_cancel<T>(s: &mut Slots<T, once>, g: &Group);
+
+/// Answers whether the running task's group was cancelled by [`slot_group_cancel`].
+///
+/// In a clause or `finally` of a `cross` handler with one `Slots` field (R-Device clause 15).
+#[builtin]
+pub fn slot_group_cancelled<T>(s: &mut Slots<T, once>) -> Bool;
+
+/// Answers whether a task of a group whose join is parked is itself parked: such a task holds
+/// up a scope's exit.
+///
+/// In `finally` only (R-Par clause 11). An executor that finds every task waiting cancels
+/// these first ([`slot_take_joined_parked`]), so the scope's `with` goes on (R-Device clause
+/// 15).
+#[builtin]
+pub fn slot_joined_parked<T>(s: &mut Slots<T, once>) -> Bool;
+
+/// Takes the first parked task of a group whose join is parked, as [`slot_take_parked`] takes
+/// a parked one; halts if none.
+///
+/// In `finally` only (R-Par clause 11, R-Device clause 15). The caller normally `cancel`s it.
+#[builtin]
+pub fn slot_take_joined_parked<T>(s: &mut Slots<T, once>) -> Cont<T, once>;
+
+/// An empty [`Queue`]. It has no type of its own: it takes the `Queue<T, K>` expected where it
+/// is used (an argument, a field, an annotated `let`), so `let q = queue()` without a type is
+/// W-Type.
+///
+/// Normally a handler's constructor argument (`with Scheduler(queue()) { … }`). A fresh queue
+/// is owned by whatever code first pushes into it (R-ContCapture clause 2). Allocates nothing.
+#[builtin]
+pub fn queue<T>() -> Queue<T, once>;
+
+/// Appends the continuation `k` to the back of the queue `q`.
+///
+/// `q` is an owned place (a handler's `mut` field, `self.q`, or a local), not a borrow, and
+/// `k` is owned by the same code (R-ContCapture clause 3): normally a clause parks its own
+/// `cont k` (`push(self.q, k)`). The kinds match: a `Queue<T, once>` takes `Cont<T, once>`.
+/// O(1), no allocation.
+#[builtin]
+pub fn push<T>(q: &mut Queue<T, once>, k: Cont<T, once>);
+
+/// Removes and answers the continuation at the front of the queue `q`; halts when it is empty.
+///
+/// `q` is a `Queue` place or an `&mut Queue`. A continuation popped from a queue this code
+/// owns is its own to `resume` or `cancel` (R-ContCapture clause 3); one popped from a fresh
+/// queue halts first. O(1).
+#[builtin]
+pub fn pop<T>(q: &mut Queue<T, once>) -> Cont<T, once>;
+
+/// Consumes the queue `q`, which must be empty; halts if it holds a continuation.
+///
+/// The only way to end a [`Queue`], which is linear: a `finally` resumes or cancels what it
+/// parked, then drops the queue. Not in a `par` branch on a place outside it (R-Par clause 5).
+#[builtin]
+pub fn drop_empty<T>(q: Queue<T, once>);
+
+/// Submits the device op `op` and parks the clause's own continuation `k` under the key `w`
+/// while it runs; the op's completion readies `k`, which resumes with the op's result.
+///
+/// `op` is an `op_*(…)` call written in place as the last operand (`slot_submit(self.s, w, k,
+/// op_timeout(d))`), never a value; its completion type `T` is the clause op's result. Written
+/// directly in a `linear` or `once` clause (not `finally`) of a `cross` handler whose one
+/// `Slots<Unit, …>` field `s` is; `k` is the clause's `cont k` binder itself, not a copy
+/// (R-Device clauses 1, 2). Takes a device capability of the root's: `Reactor`, the process's
+/// device, or `Loopback`, the simulated network on every backend. The perform site's buffers
+/// are lent to the device until the completion, and the clause may not touch them after the
+/// submit (R-Device clauses 3, 4). While in flight, `slot_wake(w)` answers `false` and
+/// [`slot_take_parked`] skips `k`, except under `op_park_timeout` (R-Device clause 6). Halts
+/// when `w` is used or parked; a notified `w` drops its notification. `op_now`,
+/// `op_realtime` and `op_getrandom` are not submitted (R-Device clause 9).
+#[builtin]
+pub fn slot_submit<T>(s: &mut Slots<Unit, once>, w: Waker, k: Cont<T, once>, op: T) with Reactor;
+
+/// A task: a continuation that runs `f()` under the handler's delimiter when resumed, its
+/// frame allocated from the table's `Alloc`. How an executor's `spawn` clause keeps its
+/// closure: `slot_push_ready(self.s, task(f))`.
+///
+/// `f` is a `held` op parameter of the clause (`f: held fn()` in the effect), taken by
+/// `task(f)` exactly once on every path (R-Held clause 1). Written directly in a clause (not
+/// `finally`) of a `cross` handler whose state has exactly one `Slots` field (R-Held clause 2,
+/// R-FrameAlloc clause 2). `f`'s captures were checked at the perform site as a cross-thread
+/// child's (R-Held clauses 4-6). `f`'s result type is the `with`'s answer type (R-Held clause
+/// 3). The task takes the spawner's label (R-Device clause 14); cancelled before it runs, it
+/// never runs its body (R-Held clause 9). Rust's nearest is `tokio::spawn`'s task.
+#[builtin]
+pub fn task(f: fn()) -> Cont<Unit, once>;
+
+/// [`task`] for a `held(g)` parameter `f`, the task counting in group `g` until it ends: a
+/// fork-join's child (`Tasks`' `spawn_in`).
+///
+/// `g` is the clause's own `&Group` parameter, unassigned, and `f` its `held(g) fn()`; not in
+/// a `par` of more than one branch (R-Held clause 11). The task's end, a return or an unwind,
+/// releases into `g` what [`slot_group_join`] and [`slot_group_close`] acquire (R-Device
+/// clause 15).
+#[builtin]
+pub fn task_in(g: &Group, f: fn()) -> Cont<Unit, once>;
+
+/// Moves the clause's continuation: the next `resume` or `cancel` of the continuation a
+/// suspending clause of a `strict` handler holds runs it on another simulated worker, while the
+/// clause and the frames below its `with` stay (R-Migrate clause 3).
+///
+/// Anywhere else it does nothing. The prelude's `WorkStealing` handler is
+/// `once readable() cont k { migrate(); resume k(()) }`. It lets `weir check`'s monitors see a
+/// task change threads; what the continuation holds is checked portable at every `strict`
+/// suspension anyway (R-Migrate). Native code keeps no simulated worker, so it does nothing
+/// there.
+#[builtin]
+pub fn migrate();

@@ -14,6 +14,10 @@ pub enum SyntaxKind {
     Item,
     OnAbortAttr,
     TestAttr,
+    /// `#[builtin]` before a `fn`, a `type` or an inherent method: a built-in's declaration.
+    BuiltinAttr,
+    /// `#[builtin] type Name<…>;`: a built-in type's declaration.
+    BuiltinType,
     Effect,
     /// `default battr+` of an effect: the bound its bare capability atoms take.
     EffectDefault,
@@ -358,6 +362,7 @@ impl SyntaxKind {
                 | K::Struct
                 | K::Enum
                 | K::Fn
+                | K::BuiltinType
                 | K::Extern
                 | K::Handler
                 | K::Trait

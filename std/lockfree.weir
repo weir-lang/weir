@@ -13,6 +13,7 @@ use cmp::{Eq, Hash, Hasher};
 use cell::{CachePadded};
 use option::{};
 use result::{};
+use raw::{alloc_raw, destroy_raw, free_raw, ptr_is_null, ptr_null, ptr_offset, ptr_ref, ptr_tag, ptr_tag_of, ptr_write};
 
 // `mask + 1` buckets (a power of two), each a list of nodes linked through `next`; the low bit
 // of a node's `next` marks it removed (Harris–Michael), and a marked node is unlinked by one
@@ -81,11 +82,11 @@ pub struct LockFreeMap<K, V>: destruct unsafe portable(K, V) {
         let n = self.mask +% 1;
         for i in 0..n {
             let b = ptr_ref(ptr_offset(self.buckets, i));
-            let cur = atomic_load(b, Relaxed);
+            let cur = b.load(Relaxed);
             loop {
                 if ptr_is_null(cur) { break };
                 let node = ptr_ref(cur);
-                let next = ptr_tag(atomic_load(&node.next, Relaxed), 0usize);
+                let next = ptr_tag(node.next.load(Relaxed), 0usize);
                 destroy_raw(cur);
                 free_raw(cur, 1usize);
                 cur = next;
@@ -93,16 +94,16 @@ pub struct LockFreeMap<K, V>: destruct unsafe portable(K, V) {
         };
         free_raw(self.buckets, n);
         let c = self.collector.get();
-        let cur = atomic_load(&c.limbo, Relaxed);
+        let cur = c.limbo.load(Relaxed);
         loop {
             if ptr_is_null(cur) { break };
             let node = ptr_ref(cur);
-            let next = atomic_load(&node.limbo, Relaxed);
+            let next = node.limbo.load(Relaxed);
             destroy_raw(cur);
             free_raw(cur, 1usize);
             cur = next;
         };
-        let rec = atomic_load(&c.pins, Relaxed);
+        let rec = c.pins.load(Relaxed);
         loop {
             if ptr_is_null(rec) { break };
             let pr = ptr_ref(rec);
@@ -150,12 +151,12 @@ pub fn lfm_pin<K, V, r>(
     f: fn(&MapGuard<K, V> in r) within edges {A},
 ) with Alloc in r {
     let c = unsafe { m.collector.get() };
-    let pinned = atomic_load(&c.epoch, SeqCst) *% 2u64 +% 1u64;
-    let cur = atomic_load(&c.pins, Acquire);
+    let pinned = c.epoch.load(SeqCst) *% 2u64 +% 1u64;
+    let cur = c.pins.load(Acquire);
     let found = loop {
         if ptr_is_null(cur) { break cur };
         let rec = unsafe { ptr_ref(cur) };
-        match compare_exchange(unsafe { &rec.state }, 0u64, pinned, SeqCst, Relaxed) {
+        match (unsafe { &rec.state }).compare_exchange(0u64, pinned, SeqCst, Relaxed) {
             Ok(_) => break cur,
             Err(_) => { cur = rec.next },
         }
@@ -163,34 +164,34 @@ pub fn lfm_pin<K, V, r>(
     let rec = if ptr_is_null(found) {
         let fresh: Ptr<LfmPin in r> in r = alloc_raw::<LfmPin in r>(1usize);
         loop {
-            let head = atomic_load(&c.pins, Relaxed);
+            let head = c.pins.load(Relaxed);
             unsafe { ptr_write(fresh, LfmPin { state: atomic(pinned), next: head }) };
-            if compare_exchange_weak(&c.pins, head, fresh, SeqCst, Relaxed).is_ok() { break fresh }
+            if c.pins.compare_exchange_weak(head, fresh, SeqCst, Relaxed).is_ok() { break fresh }
         }
     } else {
         found
     };
     let g = unsafe { MapGuard { map: m, rec } };
     let held = unsafe { ptr_ref(rec) };
-    f(&g) on_abort { unsafe { atomic_store(&held.state, 0u64, Release) } };
-    unsafe { atomic_store(&held.state, 0u64, Release) }
+    f(&g) on_abort { unsafe { held.state.store(0u64, Release) } };
+    unsafe { held.state.store(0u64, Release) }
 }
 
 // The epoch after moving it on, which it does when every pinned record is pinned at it.
 fn lfm_advance<K, V, r>(m: &LockFreeMap<K, V> in r) -> u64 {
     let c = unsafe { m.collector.get() };
-    let g = atomic_load(&c.epoch, SeqCst);
+    let g = c.epoch.load(SeqCst);
     let here = g *% 2u64 +% 1u64;
-    let cur = atomic_load(&c.pins, SeqCst);
+    let cur = c.pins.load(SeqCst);
     let quiet = loop {
         if ptr_is_null(cur) { break true };
         let rec = unsafe { ptr_ref(cur) };
-        let s = atomic_load(unsafe { &rec.state }, SeqCst);
+        let s = (unsafe { &rec.state }).load(SeqCst);
         if s == 0u64 {} else { if s == here {} else { break false } };
         cur = rec.next;
     };
     if quiet {
-        match compare_exchange(&c.epoch, g, g +% 1u64, SeqCst, SeqCst) {
+        match c.epoch.compare_exchange(g, g +% 1u64, SeqCst, SeqCst) {
             Ok(_) => g +% 1u64,
             Err(now) => now,
         }
@@ -210,29 +211,23 @@ fn lfm_find<K: Eq, V, r>(
 ) -> Ptr<LfmNode<K, V> in r> in r {
     let m = g.map;
     let c = unsafe { m.collector.get() };
-    let b = unsafe { ptr_ref(ptr_offset(m.buckets, bit_and(h.wrap::<usize>(), m.mask))) };
+    let b = unsafe { ptr_ref(ptr_offset(m.buckets, (h.wrap::<usize>() & m.mask))) };
     'walk: loop {
         let prev = b;
-        let cur = atomic_load(prev, Acquire);
+        let cur = prev.load(Acquire);
         loop {
             if ptr_is_null(cur) { break 'walk cur };
             let n = unsafe { ptr_ref(cur) };
-            let next = atomic_load(&n.next, Acquire);
+            let next = n.next.load(Acquire);
             if ptr_tag_of(next) == 1 {
                 let succ = unsafe { ptr_tag(next, 0usize) };
-                match compare_exchange(prev, cur, succ, AcqRel, Acquire) {
+                match prev.compare_exchange(cur, succ, AcqRel, Acquire) {
                     Ok(_) => {
-                        atomic_store(&n.stamp, atomic_load(&c.epoch, SeqCst), Relaxed);
+                        n.stamp.store(c.epoch.load(SeqCst), Relaxed);
                         loop {
-                            let head = atomic_load(&c.limbo, Relaxed);
-                            atomic_store(&n.limbo, head, Relaxed);
-                            if compare_exchange_weak(
-                                &c.limbo,
-                                head,
-                                cur,
-                                Release,
-                                Relaxed,
-                            ).is_ok() {
+                            let head = c.limbo.load(Relaxed);
+                            n.limbo.store(head, Relaxed);
+                            if c.limbo.compare_exchange_weak(head, cur, Release, Relaxed).is_ok() {
                                 break
                             }
                         };
@@ -272,7 +267,7 @@ pub fn lfm_insert<K: Eq + owned + drops {Alloc}, V: owned + drops {Alloc}, r>(
     v: V,
 ) -> Bool with Alloc in r {
     let m = g.map;
-    let b = unsafe { ptr_ref(ptr_offset(m.buckets, bit_and(h.wrap::<usize>(), m.mask))) };
+    let b = unsafe { ptr_ref(ptr_offset(m.buckets, (h.wrap::<usize>() & m.mask))) };
     let fresh: Ptr<LfmNode<K, V> in r> in r = alloc_raw::<LfmNode<K, V> in r>(1usize) on_abort {
         destroy k;
         destroy v
@@ -288,10 +283,10 @@ pub fn lfm_insert<K: Eq + owned + drops {Alloc}, V: owned + drops {Alloc}, r>(
     };
     let n = unsafe { ptr_ref(fresh) };
     loop {
-        let first = atomic_load(b, Acquire);
+        let first = b.load(Acquire);
         if ptr_is_null(lfm_find(g, h, &n.key, false)) {
-            atomic_store(&n.next, first, Relaxed);
-            if compare_exchange(b, first, fresh, Release, Relaxed).is_ok() { break true }
+            n.next.store(first, Relaxed);
+            if b.compare_exchange(first, fresh, Release, Relaxed).is_ok() { break true }
         } else {
             unsafe {
                 destroy_raw(fresh);
@@ -310,10 +305,9 @@ pub fn lfm_remove<K: Eq, V, r>(g: &MapGuard<K, V> in r, h: u64, k: &K) -> Bool {
         let cur = lfm_find(g, h, k, false);
         if ptr_is_null(cur) { break false };
         let n = unsafe { ptr_ref(cur) };
-        let next = atomic_load(&n.next, Acquire);
+        let next = n.next.load(Acquire);
         if ptr_tag_of(next) == 0 {
-            if compare_exchange(
-                &n.next,
+            if n.next.compare_exchange(
                 next,
                 unsafe { ptr_tag(next, 1usize) },
                 AcqRel,
@@ -334,7 +328,7 @@ pub fn lfm_collect<K: drops {Free}, V: drops {Free}, r>(m: &LockFreeMap<K, V> in
     Free in r,
 {
     let c = unsafe { m.collector.get() };
-    let cur = atomic_swap(&c.limbo, ptr_null::<LfmNode<K, V> in r>(), Acquire);
+    let cur = c.limbo.swap(ptr_null::<LfmNode<K, V> in r>(), Acquire);
     let g = lfm_advance(m);
     let keep: Ptr<LfmNode<K, V> in r> in r = ptr_null::<LfmNode<K, V> in r>();
     let last: Ptr<LfmNode<K, V> in r> in r = ptr_null::<LfmNode<K, V> in r>();
@@ -342,15 +336,15 @@ pub fn lfm_collect<K: drops {Free}, V: drops {Free}, r>(m: &LockFreeMap<K, V> in
     loop {
         if ptr_is_null(cur) { break };
         let n = unsafe { ptr_ref(cur) };
-        let next = atomic_load(&n.limbo, Relaxed);
-        if atomic_load(&n.stamp, Relaxed) +% 2u64 <= g {
+        let next = n.limbo.load(Relaxed);
+        if n.stamp.load(Relaxed) +% 2u64 <= g {
             unsafe {
                 destroy_raw(cur);
                 free_raw(cur, 1usize);
             };
             count +%= 1;
         } else {
-            atomic_store(&n.limbo, keep, Relaxed);
+            n.limbo.store(keep, Relaxed);
             if ptr_is_null(keep) { last = cur };
             keep = cur;
         };
@@ -359,9 +353,9 @@ pub fn lfm_collect<K: drops {Free}, V: drops {Free}, r>(m: &LockFreeMap<K, V> in
     if ptr_is_null(keep) {} else {
         let t = unsafe { ptr_ref(last) };
         loop {
-            let head = atomic_load(&c.limbo, Relaxed);
-            atomic_store(&t.limbo, head, Relaxed);
-            if compare_exchange_weak(&c.limbo, head, keep, Release, Relaxed).is_ok() { break }
+            let head = c.limbo.load(Relaxed);
+            t.limbo.store(head, Relaxed);
+            if c.limbo.compare_exchange_weak(head, keep, Release, Relaxed).is_ok() { break }
         }
     };
     count

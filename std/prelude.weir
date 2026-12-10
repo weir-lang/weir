@@ -1,0 +1,1037 @@
+//! What every program names without a `use`: the compiler's built-in types (owning pointers,
+//! region owners and their handles, shared cells, byte and slice views, the scalars) and the
+//! built-in functions everyday code calls (`rc`, `arena`, `replace`, `unwrap`, `atomic`,
+//! `mutex`, `coin`, the byte windows, `size_of`, …). The prelude's effects (`Panic`, `Alloc`,
+//! `Free`, `Lock`, …) and handlers (`PanicIsFatal`, `RtFailsafe`, …) are documented here too
+//! (reference.md §9).
+//!
+//! The other built-ins live behind module paths and need a `use`: an executor's continuation
+//! slots and device submission are `std::sched`'s, the device operations `std::device`'s, and
+//! the raw-memory built-ins of `unsafe` code `std::raw`'s.
+//!
+//! Each declaration here is documentation: a call is typed by the built-in's own rule
+//! (docs/syntax.md "Built-ins"), not by the signature written, which is its closest surface form.
+//! A capability in a built-in's row is the one its call resolves from the caller's row
+//! (surface.md §7), never an argument written at the call. Each name may be redeclared by a
+//! program, which then calls its own function where it declares or imports it (reference.md §10).
+
+/// An owned value of `T` in a region, Rust's `Box<T>`: `Box::new(v)` or `new T { … }` allocates
+/// it through the `Alloc` serving its region, and `Box::into_inner(b)` moves the value out and
+/// frees the block without running `T`'s destructor.
+///
+/// `Box<T> in r` names its region; with no `in`, it is the caller's (`_`), or in a struct field
+/// the struct's own home. Dropping a box runs `T`'s glue and frees it, which needs the region's
+/// `Free` (or `Alloc`, which includes it) in the row. A box is not `copy`; it is portable iff `T`
+/// is; `*b` and `b.field` read and write through it.
+#[builtin]
+pub type Box<T>;
+
+/// A reference-counted pointer to a `T` for one thread, Rust's `Rc<T>`: [`rc`] makes one,
+/// [`rc_clone`] another handle to the same cell, and dropping the last handle runs `T`'s glue
+/// and frees the cell.
+///
+/// `Rc<T> in r` names the region of the cell (else the caller's). Every handle shares the
+/// payload and may write it in place (`h.count = e`, `replace(&mut h.f, v)`); below that shared
+/// path an `&mut` the payload holds is only read (W-Type), and an owner in it is not replaced
+/// (reference.md §2.5). A borrow into the payload borrows the handle it went through (R-Loan).
+/// An `Rc` is affine: `forget` and `discard` reject it. It is never portable (R-Migrate, R-Spawn):
+/// share across threads with [`Arc`]. Cells in a cycle leak, their glue never run (R-RegionRef
+/// clause 10).
+#[builtin]
+pub type Rc<T>;
+
+/// An atomically counted, read-only pointer to a `T` that threads may share, Rust's `Arc<T>`:
+/// [`arc`] makes one, [`arc_clone`] another handle, and dropping the last handle runs `T`'s glue
+/// and frees the cell.
+///
+/// A clone increments the count relaxed, a drop decrements it with release order, and the drop
+/// that reaches zero acquires before the glue (decision 775). The payload is read-only: a write
+/// through `*a` or `a.f`, or an `&mut` of it, is W-Type, so a shared value changes through an
+/// [`Atomic`] or a [`Mutex`] inside it. Portable iff `T` is; an `Arc` never mixes with an `Rc`
+/// (W-Type).
+#[builtin]
+pub type Arc<T>;
+
+/// A cell holding a `T` that threads change through a shared borrow, Rust's `AtomicU64` and kin:
+/// [`atomic`] makes one, `T` an integer type, `Bool` or a raw pointer `Ptr<U>`.
+///
+/// Its methods are built-ins: `a.load(ord)`, `a.store(v, ord)`, `a.swap(v, ord)`, `fetch_add`,
+/// `fetch_sub` (integers, wrapping), `fetch_and`, `fetch_or`, `fetch_xor` (integers or `Bool`),
+/// `fetch_max`, `fetch_min` (integers), each `(v, ord)` answering the value before;
+/// `a.compare_exchange(old, new, success, failure)` and `compare_exchange_weak` answering
+/// `Ok(previous)` or `Err(current)`; `a.into_inner()` consumes an owned cell. Each ordering is a
+/// compile-time [`Ordering`] the operation admits (R-AtomicOrd). Writes through `&Atomic<T>` are
+/// not writes for R-Par, R-Spawn and R-SharedState, so a closure captures the cell by reference.
+#[builtin]
+pub type Atomic<T>;
+
+impl<T> Atomic<T> {
+    /// The value the cell holds, read with ordering `ord` (not `Release` or `AcqRel`,
+    /// R-AtomicOrd): Core W `atomic_load(&a, ord)`, Rust's `AtomicU64::load`.
+    #[builtin]
+    pub fn load(&self, ord: Ordering) -> T;
+
+    /// Writes `v` into the cell with ordering `ord` (not `Acquire` or `AcqRel`, R-AtomicOrd):
+    /// Core W `atomic_store(&a, v, ord)`, Rust's `AtomicU64::store`.
+    #[builtin]
+    pub fn store(&self, v: T, ord: Ordering);
+
+    /// Writes `v` into the cell and answers the value before, one atomic step with ordering `ord`
+    /// (R-AtomicOrd): Core W `atomic_swap(&a, v, ord)`, Rust's `AtomicU64::swap`.
+    #[builtin]
+    pub fn swap(&self, v: T, ord: Ordering) -> T;
+
+    /// Adds `v` to an integer cell, wrapping, and answers the value before (ordering `ord`,
+    /// R-AtomicOrd): Core W `fetch_add(&a, v, ord)`, Rust's `AtomicU64::fetch_add`.
+    #[builtin]
+    pub fn fetch_add(&self, v: T, ord: Ordering) -> T;
+
+    /// Subtracts `v` from an integer cell, wrapping, and answers the value before (ordering
+    /// `ord`, R-AtomicOrd): Core W `fetch_sub(&a, v, ord)`, Rust's `AtomicU64::fetch_sub`.
+    #[builtin]
+    pub fn fetch_sub(&self, v: T, ord: Ordering) -> T;
+
+    /// Ands `v` into an integer or `Bool` cell and answers the value before (ordering `ord`,
+    /// R-AtomicOrd): Core W `fetch_and(&a, v, ord)`, Rust's `AtomicU64::fetch_and`.
+    #[builtin]
+    pub fn fetch_and(&self, v: T, ord: Ordering) -> T;
+
+    /// Ors `v` into an integer or `Bool` cell and answers the value before (ordering `ord`,
+    /// R-AtomicOrd): Core W `fetch_or(&a, v, ord)`, Rust's `AtomicU64::fetch_or`.
+    #[builtin]
+    pub fn fetch_or(&self, v: T, ord: Ordering) -> T;
+
+    /// Xors `v` into an integer or `Bool` cell and answers the value before (ordering `ord`,
+    /// R-AtomicOrd): Core W `fetch_xor(&a, v, ord)`, Rust's `AtomicU64::fetch_xor`.
+    #[builtin]
+    pub fn fetch_xor(&self, v: T, ord: Ordering) -> T;
+
+    /// Stores the larger of `v` and an integer cell's value, compared signed or unsigned as `T`
+    /// is, and answers the value before (ordering `ord`, R-AtomicOrd): Core W
+    /// `fetch_max(&a, v, ord)`, Rust's `AtomicU64::fetch_max`.
+    #[builtin]
+    pub fn fetch_max(&self, v: T, ord: Ordering) -> T;
+
+    /// Stores the smaller of `v` and an integer cell's value, compared signed or unsigned as `T`
+    /// is, and answers the value before (ordering `ord`, R-AtomicOrd): Core W
+    /// `fetch_min(&a, v, ord)`, Rust's `AtomicU64::fetch_min`.
+    #[builtin]
+    pub fn fetch_min(&self, v: T, ord: Ordering) -> T;
+
+    /// Writes `new` if the cell holds `old`, answering `Ok(old)`, else leaves it and answers
+    /// `Err(current)`; `success` orders the write, `failure` the read that fails (`Relaxed`,
+    /// `Acquire` or `SeqCst`, no stronger than `success`; R-AtomicOrd). Core W
+    /// `compare_exchange(&a, old, new, success, failure)`, Rust's `AtomicU64::compare_exchange`.
+    #[builtin]
+    pub fn compare_exchange(
+        &self,
+        old: T,
+        new: T,
+        success: Ordering,
+        failure: Ordering,
+    ) -> Result<T, T>;
+
+    /// As `compare_exchange`, but it may fail though the cell held `old` (natively
+    /// `cmpxchg weak`; the interpreter never fails it so), the form for a retry loop: Core W
+    /// `compare_exchange_weak(&a, old, new, success, failure)`, Rust's
+    /// `AtomicU64::compare_exchange_weak`.
+    #[builtin]
+    pub fn compare_exchange_weak(
+        &self,
+        old: T,
+        new: T,
+        success: Ordering,
+        failure: Ordering,
+    ) -> Result<T, T>;
+
+    /// Consumes the owned cell and answers what it holds, with no ordering (no other thread can
+    /// reach it): Core W `atomic_into_inner(a)`, Rust's `AtomicU64::into_inner`.
+    #[builtin]
+    pub fn into_inner(self) -> T;
+}
+
+/// A lock around a `T`, reached only through `m.with_lock(|x| …)`, which hands the closure an
+/// `&mut T` while the lock is held and answers the closure's value: Rust's `Mutex<T>` with the
+/// guard scoped to the closure. [`mutex`] makes one.
+///
+/// Taking the lock is the prelude `Lock` effect's operation, so the caller's row names `Lock`
+/// (R-LockEnvelope). The payload is never indexed or read directly (`m.with_lock(|a| a[0])`, not
+/// `m[0]`). Through a shared borrow a `Mutex` is a synchronised cell for R-Par, R-Spawn and
+/// R-SharedState, and the way an [`Arc`]'s payload is written.
+#[builtin]
+pub type Mutex<T>;
+
+impl<T> Mutex<T> {
+    /// Takes the lock, runs `f` on an `&mut T` of the payload while it is held, releases it and
+    /// answers what `f` answers; performs `Lock` (the caller's row names it), and `f` may not
+    /// suspend (its envelope is `{A}`, R-LockEnvelope). Core W `l.with_lock(&m, f)`, `l` the
+    /// `Lock` capability in scope (reference.md §9.5); Rust's `m.lock().unwrap()` with the guard
+    /// scoped to `f`. A payload whose pool field owns its home is lent as
+    /// `for<r: region> |x: &mut T[r]| …` (R-Home clause 15).
+    #[builtin]
+    pub fn with_lock<U>(&self, f: fn(&mut T) -> U within edges {A}) -> U with Lock;
+}
+
+/// A region owner whose values are freed all at once when the owner is dropped: [`arena`] makes
+/// one, `with a { … }` makes it the region `new` and `Box::new` allocate in, and
+/// [`alloc_ref`] stores a value there behind a [`Ref`].
+///
+/// An arena runs no destructors, so it holds only values that need none (R-RegionRef clause 1;
+/// [`leak_ref`] stores one deliberately skipping its glue). A value that would outlive the
+/// arena's region is rejected (R-Escape). The arena takes its chunks (4 KiB doubling to 1 MiB)
+/// from the `Alloc` it was made under and gives them back when it is dropped (R-Owner clause 5).
+/// It is not `copy`; moving it keeps its region (R-Owner clause 1).
+#[builtin]
+pub type Arena;
+
+impl Arena {
+    /// Stores `v` in the arena and answers a [`Ref`] to it, `T` needing no drop (R-RegionRef
+    /// clause 1): Core W `alloc_ref(a, v)`, as the function [`alloc_ref`].
+    #[builtin]
+    pub fn alloc_ref<T>(&self, v: T) -> Ref<T> in self;
+
+    /// Stores `v` in the arena without ever running its destructor, `T` being `forget`
+    /// (R-Forget, R-RegionRef clause 2): Core W `leak_ref(a, v)`, Rust's `Box::leak` into a
+    /// region.
+    #[builtin]
+    pub fn leak_ref<T: forget>(&self, v: T) -> Ref<T> in self;
+}
+
+/// A region owner that, unlike an [`Arena`], runs the destructors of what it holds when it is
+/// dropped: [`tracked_arena`] makes one and [`alloc_ref`] stores in it.
+///
+/// Its type carries its release list, the types whose glue its release runs: `Tracked<File>`,
+/// `Tracked<A, B>` (R-RegionRef clause 6). A parameter, field, result or annotation must list
+/// what the owner it receives holds (W-Type), and releasing it performs what that glue performs.
+/// A stored value is not linear and its glue does not read the region (R-RegionRef clause 3). It
+/// is portable iff every listed type is.
+#[builtin]
+pub type Tracked;
+
+impl Tracked {
+    /// Stores `v` in the owner, its type joining the release list whose glue runs when the owner
+    /// is dropped, and answers a [`Ref`] to it; `T` is not linear and its glue does not read the
+    /// region (R-RegionRef clause 3). Core W `alloc_ref(t, v)`.
+    #[builtin]
+    pub fn alloc_ref<T>(&self, v: T) -> Ref<T> in self;
+
+    /// Stores `v` in the owner without ever running its destructor, `T` being `forget`
+    /// (R-Forget): Core W `leak_ref(t, v)`, Rust's `Box::leak` into a region.
+    #[builtin]
+    pub fn leak_ref<T: forget>(&self, v: T) -> Ref<T> in self;
+}
+
+/// A region owner of individually freed nodes, each reached by a generation-checked [`Gen`]
+/// handle: [`pool`] makes one, `p.gen_new(v)` stores a node and `p.free_node(g)` takes one out.
+///
+/// Its type carries a release list as [`Tracked`]'s does (`Pool<Node>`), whose glue runs on the
+/// nodes still live, newest first, when the pool is dropped (R-GenCheck clause 3). A node may be
+/// moved by the pool inside any allocation or free of the pool, so nothing borrows into one
+/// (R-GenCheck clause 9).
+#[builtin]
+pub type Pool;
+
+impl Pool {
+    /// Stores `v` as a new node and answers its [`Gen`] handle; `T` is not linear, not `fix`,
+    /// and its glue does not read the pool (R-GenCheck clause 2). Core W `gen_new(p, v)`, as the
+    /// function [`gen_new`].
+    #[builtin]
+    pub fn gen_new<T>(&self, v: T) -> Gen<T> in self;
+
+    /// Moves the node `g` out of the pool and answers it, bumping the slot's generation so every
+    /// copy of `g` is stale; performs `Panic` when `g` already is (R-GenCheck clause 5,
+    /// R-PanicSite). Core W `gen_free[pa](p, g)`, as the function [`gen_free`].
+    #[builtin]
+    pub fn free_node<T>(&self, g: Gen<T> in self) -> T with Panic;
+}
+
+/// A shared handle to a value stored in an [`Arena`] or a [`Tracked`] owner by [`alloc_ref`]:
+/// `copy`, valid while the region lives (R-Escape), read and written in place through `*r` and
+/// `r.f`.
+///
+/// `Ref<T> in r` names the region, `r` the owner's binder; in a field an omitted region is the
+/// holder's home (R-Home). Like an [`Rc`]'s payload, the value is shared by every copy, and an
+/// `&mut` inside it is only read (W-Type). A `Ref` copy lends nothing: its target lives
+/// with its region (reference.md §2.5).
+#[builtin]
+pub type Ref<T>;
+
+/// A generation-checked handle to a node of a [`Pool`], made by [`gen_new`] (`p.gen_new(v)`):
+/// 64 bits, a slot and its generation, `copy` and `forget`, portable iff `T` is.
+///
+/// `*g` reads the node (`gen_get`), `*g = v` replaces it (`gen_set`), and `g.f`, `g.f = v` read
+/// and store one field in place; each checks the generation first and performs `Panic` on a
+/// handle whose node was freed (R-GenCheck). [`gen_live`] asks without panicking. `Gen<T> in p`
+/// names the pool's region; nothing borrows into a node (`&g.f` is W-Type).
+#[builtin]
+pub type Gen<T>;
+
+/// `true` or `false`, Rust's `bool`: the type of comparisons and conditions. `&&` and `||`
+/// short-circuit; `copy`.
+#[builtin]
+pub type Bool;
+
+/// The type of the one value `()`, also written `()`: what a block without a final expression
+/// and a function without `->` answer. `copy`.
+#[builtin]
+pub type Unit;
+
+/// An atomic operation's memory ordering, Rust's `std::sync::atomic::Ordering`: `Relaxed`,
+/// `Acquire`, `Release`, `AcqRel` or `SeqCst`, named bare.
+///
+/// Every [`Atomic`] operation, [`fence`] and [`compiler_fence`] takes compile-time constants of
+/// it, and each admits the ones Rust's does: a load no `Release` or `AcqRel`, a store no
+/// `Acquire` or `AcqRel`, a fence no `Relaxed`, a compare-exchange's failure ordering
+/// `Relaxed`, `Acquire` or `SeqCst`, no stronger than its success ordering (R-AtomicOrd).
+#[builtin]
+pub type Ordering;
+
+/// A run of bytes, written `[u8; N]` for `N` inline bytes and `[u8]` for the unsized view behind
+/// `&` or `&mut`: Core W's `Bytes[n]` and `Bytes`.
+///
+/// `[u8; N]` is made by a byte literal, `[0u8; N]` or [`bytes_new`] (`N` at most 2^20); it is
+/// `copy`, `forget` and portable with no glue, and by-value use copies its bytes. `&[u8; N]`
+/// unsizes to `&[u8]` at a call argument, as `&mut [u8; N]` does to `&mut [u8]` or `&[u8]`
+/// (R-Bytes). Its methods are built-ins: `b.len()`, `b.get(i)` (`Option<u8>`), `b.set(i, v)`
+/// (`Bool`), `b[i]`, `&b[a..e]`, `b.copy_from_slice(src)`, `b.put_str(at, s)`; the byte windows
+/// [`load_le`], [`store_le`] and their big-endian forms read and write integers in it.
+/// `std::bytes` holds the rest.
+#[builtin]
+pub type Bytes;
+
+impl Bytes {
+    /// The number of bytes in the view: Core W `bytes_len(&b)`, Rust's `<[u8]>::len`. Performs
+    /// nothing; a `[u8; N]`'s is `N`.
+    #[builtin]
+    pub fn len(&self) -> usize;
+
+    /// `Some` of byte `i`, or `None` when `i` is out of range; never panics. Core W
+    /// `byte_get(&b, i)`, Rust's `<[u8]>::get`.
+    #[builtin]
+    pub fn get(&self, i: usize) -> Option<u8>;
+
+    /// Writes `v` at byte `i` and answers `true`, or answers `false` and writes nothing when `i`
+    /// is out of range; never panics. Core W `byte_put(&mut b, i, v)`.
+    #[builtin]
+    pub fn set(&mut self, i: usize, v: u8) -> Bool;
+
+    /// Copies the UTF-8 bytes of `s` in from byte `at` and answers `at` plus their count;
+    /// performs `Panic` when they do not fit (R-PanicSite). Core W `put_str[p](&mut b, at, s)`.
+    #[builtin]
+    pub fn put_str(&mut self, at: usize, s: Str) -> usize with Panic;
+
+    /// Copies `src` in from byte `at` (memmove semantics) and answers `at` plus its length;
+    /// performs `Panic` when it does not fit (R-PanicSite). Core W `put_bytes[p](&mut b, at, src)`.
+    #[builtin]
+    pub fn put_bytes(&mut self, at: usize, src: &[u8]) -> usize with Panic;
+
+    /// Copies `src` over the whole view, Rust's `<[u8]>::copy_from_slice`: Core W
+    /// `copy_bytes[p](&mut b, src)`, performing `Panic` "copy between views of different
+    /// lengths" unless `src.len() == b.len()` (R-PanicSite); with no `Panic` in scope it is the
+    /// proved `copy_bytes(&mut b, src)`, whose call must entail that fact (R-EntryFact).
+    #[builtin]
+    pub fn copy_from_slice(&mut self, src: &[u8]) with Panic;
+}
+
+/// The unsized view of consecutive `T` slots, written `&[T]` (`&Slice<T>` where `T` is `u8`,
+/// whose `&[u8]` is [`Bytes`]) and `&mut [T]` behind a borrow only, Rust's `[T]`.
+///
+/// It is made by `&a[..]` or `a.as_slice()` of an array, `&v[a..e]` of a `std::buf::Buf`, or
+/// `std::raw`'s `ptr_slice`; `s.len()`, `s[i]`, `s.iter()` and `std::slice`'s methods use it. A
+/// view of `u8` slots reads and writes as bytes through [`slice_bytes`] and
+/// [`slice_bytes_mut`].
+#[builtin]
+pub type Slice<T>;
+
+/// A fresh [`Arena`] backed by the `Alloc` in scope: Core W `arena[c]()`.
+///
+/// The backing is the `Alloc` serving the ambient region, else the innermost one in the row; its
+/// `alloc` must be `tail` (R-Owner clause 6, a bound inferred into callers and declared by a
+/// `pub` function). Dropping the owner gives every chunk back through that `Alloc`'s `free`.
+///
+/// ```weir
+/// struct Point: copy {
+///     x: Int,
+///     y: Int,
+/// }
+///
+/// fn main() -> Int with Alloc {
+///     let scratch = arena();
+///     let p = with scratch { new Point { x: 40, y: 2 } };
+///     p.x +% p.y
+/// }
+///
+/// //> outcome: value 42
+/// //> trace:
+/// ```
+#[builtin]
+pub fn arena() -> Arena with Alloc;
+
+/// A fresh [`Tracked`] owner backed by the `Alloc` in scope: Core W `tracked_arena[c]()`, an
+/// arena whose release runs the glue of what it stores, as [`arena`] otherwise.
+#[builtin]
+pub fn tracked_arena() -> Tracked with Alloc;
+
+/// A fresh [`Pool`] backed by the `Alloc` in scope: Core W `pool[c]()`, which takes its nodes and
+/// slot table through that `Alloc` and gives a node back at `free_node` (R-GenCheck clause 1).
+///
+/// In a struct literal whose pool field owns its home (`S { nodes: pool(), … }`) the owner is
+/// bound first so the literal's home is a nameable region (surface.md).
+#[builtin]
+pub fn pool() -> Pool with Alloc;
+
+/// Stores `v` in the region `owner` owns and answers a [`Ref`] to it, written `owner.alloc_ref(v)`
+/// or `alloc_ref(owner, v)`.
+///
+/// `owner` is an [`Arena`] or [`Tracked`] owner (a [`Pool`] is R-RegionRef: it takes
+/// [`gen_new`]): a local, a borrow of one, an owned struct's owner field or a handler's
+/// `self.f` (R-GenCheck clause 4). In an arena `T` must need no drop and own no box; in a tracked
+/// owner `T` is not linear, its glue does not read the region, and `T` joins the owner's release
+/// list (R-RegionRef). The storage comes from the owner's backing, whose `alloc` is `tail`; an
+/// owner reached through what the code was handed charges `Alloc` (R-Owner clause 7).
+///
+/// ```weir
+/// fn main() -> Int with Alloc {
+///     let a = arena();
+///     let r = a.alloc_ref(40);
+///     let s = alloc_ref(a, 2);
+///     *r +% *s
+/// }
+///
+/// //> outcome: value 42
+/// //> trace:
+/// ```
+#[builtin]
+pub fn alloc_ref<T>(owner: &Arena, v: T) -> Ref<T> in owner;
+
+/// As [`alloc_ref`], but storing `v` without ever running its destructor, Rust's `Box::leak`
+/// into a region: `T` must be `forget` (R-Forget), and an arena may then hold a value that needs
+/// drop (R-RegionRef clause 2).
+#[builtin]
+pub fn leak_ref<T: forget>(owner: &Arena, v: T) -> Ref<T> in owner;
+
+/// Stores `v` as a new node of the pool `p` and answers its [`Gen`] handle, written
+/// `p.gen_new(v)` or `gen_new(p, v)`.
+///
+/// `T` is not linear, not `fix` (the pool may move its nodes), and its glue does not read the
+/// pool (R-GenCheck clause 2); a `T` that must be destroyed joins the pool's release list. The
+/// owner operand takes the forms [`alloc_ref`]'s does.
+#[builtin]
+pub fn gen_new<T>(p: &Pool, v: T) -> Gen<T> in p;
+
+/// The node `g` refers to, copied out (`T` is `copy`, else W-Move): what `*g` elaborates to.
+/// Performs `Panic` when the node was freed (R-GenCheck clause 5).
+#[builtin]
+pub fn gen_get<T: copy>(g: Gen<T>) -> T with Panic;
+
+/// Replaces the node `g` refers to with `v` and answers the old value, which the caller now
+/// owns; `*g = v` elaborates to it. Performs `Panic` when the node was freed, `v` then destroyed
+/// by the unwind (R-GenCheck clauses 5, 8).
+#[builtin]
+pub fn gen_set<T>(g: Gen<T>, v: T) -> T with Panic;
+
+/// Moves the node `g` out of the pool `p` and answers it, written `p.free_node(g)`: the slot's
+/// generation is bumped, so every copy of `g` is stale from here (a slot whose generation would
+/// pass `u32::MAX` is quarantined until the pool is dropped). Performs `Panic` when `g` is
+/// already stale (R-GenCheck clause 5).
+#[builtin]
+pub fn gen_free<T>(p: &Pool, g: Gen<T> in p) -> T with Panic;
+
+/// Whether `g` still refers to a live node of `p`; performs nothing, so it is how code asks
+/// before a read that would panic.
+#[builtin]
+pub fn gen_live<T>(p: &Pool, g: Gen<T> in p) -> Bool;
+
+/// Moves `v` into a fresh reference-counted cell and answers its first [`Rc`] handle, Rust's
+/// `Rc::new`.
+///
+/// The cell is allocated through the `Alloc` that `Box::new` would use (Core W `rc[c](v)`), in
+/// its region. `T` may have glue, run at the last handle's drop with the capabilities in scope
+/// there, but is not linear and holds no tracked or pool owner (R-RegionRef clause 10).
+///
+/// ```weir
+/// struct Hit {
+///     count: Int,
+/// }
+///
+/// fn main() -> Int with Alloc {
+///     let a = rc(Hit { count: 40 });
+///     let b = rc_clone(&a);
+///     b.count +%= 2;
+///     a.count
+/// }
+///
+/// //> outcome: value 42
+/// //> trace:
+/// ```
+#[builtin]
+pub fn rc<T>(v: T) -> Rc<T> with Alloc;
+
+/// Another handle to the cell `c` refers to, Rust's `Rc::clone`: increments the count and
+/// performs nothing.
+#[builtin]
+pub fn rc_clone<T>(c: &Rc<T>) -> Rc<T>;
+
+/// Moves `v` into a fresh atomically counted cell and answers its first [`Arc`] handle, Rust's
+/// `Arc::new`; allocated as [`rc`]'s cell is, under the same conditions on `T`.
+///
+/// ```weir
+/// fn main() -> Int with Alloc {
+///     let hits = arc(atomic(40));
+///     let other = arc_clone(&hits);
+///     let _ = other.fetch_add(2, SeqCst);
+///     hits.load(SeqCst)
+/// }
+///
+/// //> outcome: value 42
+/// //> trace:
+/// ```
+#[builtin]
+pub fn arc<T>(v: T) -> Arc<T> with Alloc;
+
+/// Another handle to the cell `a` refers to, Rust's `Arc::clone`: increments the count with
+/// relaxed order and performs nothing.
+#[builtin]
+pub fn arc_clone<T>(a: &Arc<T>) -> Arc<T>;
+
+/// Stores `v` into `*p` and answers the old value, which the caller now owns, Rust's
+/// `mem::replace`: no glue runs on the old value.
+///
+/// `p` is a `&mut` place or variable; `v` is checked as a store through it (R-Store,
+/// R-ShapeStable). Into an [`Rc`] payload or a [`Ref`] it writes in place, but an owner there is
+/// not replaced (reference.md §2.5).
+///
+/// ```weir
+/// fn main() -> Int {
+///     let slot = 1;
+///     let old = replace(&mut slot, 41);
+///     old +% slot
+/// }
+///
+/// //> outcome: value 42
+/// //> trace:
+/// ```
+#[builtin]
+pub fn replace<T>(p: &mut T, v: T) -> T;
+
+/// A two-way choice point for tests: `weir run` answers `false` (or the next answer `--coins`
+/// gives), and `weir explore` and the corpus harness run every sequence of answers, together
+/// with the scheduler's own choices (core.md §4).
+///
+/// ```weir
+/// fn main() -> Int {
+///     if coin() {
+///         event("heads");
+///         1
+///     } else {
+///         event("tails");
+///         0
+///     }
+/// }
+///
+/// //> outcome: value 0
+/// //> trace: tails
+/// ```
+#[builtin]
+pub fn coin() -> Bool;
+
+/// An `n`-way choice point answering one of `0..n`: `weir run` answers 0, `weir explore` meets
+/// each answer in order, and `n <= 1` answers 0 with no choice (decision 4000).
+///
+/// It is a chain of [`coin`]-like answers, the `i`th `true` moving past answer `i`, so
+/// `--coins` replays it (core.md §4).
+///
+/// ```weir
+/// fn main() -> Int {
+///     let pick = choice(3);
+///     10 +% pick
+/// }
+///
+/// //> outcome: value 10
+/// //> trace:
+/// ```
+#[builtin]
+pub fn choice(n: Int) -> Int;
+
+/// The value inside `o`, performing `Panic` on `None`, Rust's `Option::unwrap`; also written
+/// `o.unwrap()` on an `Option` (R-PanicSite).
+#[builtin]
+pub fn unwrap<T>(o: Option<T>) -> T with Panic;
+
+/// The value inside `o`, performing `Panic` with the message `m` on `None`, Rust's
+/// `Option::expect`; also written `o.expect(m)` on an `Option` (R-PanicSite).
+#[builtin]
+pub fn expect<T>(o: Option<T>, m: Str) -> T with Panic;
+
+/// Performs `Panic` with `"index out of bounds"`, what a failed bounds check of index `i`
+/// against length `len` performs; a halt at the root names both (decision 4442, R-PanicSite).
+/// `std::slice`'s and `Buf`'s checked accessors call it.
+#[builtin]
+pub fn panic_bounds(i: usize, len: usize) -> ! with Panic;
+
+/// Performs `Panic` with the message `m`, so a handler's clause receives `m`; when the panic
+/// reaches the root the halt reads `m: <detail>`, `detail`'s bytes as text, copied at the
+/// perform, its first 4096 then `…` (decisions 4185, 4885; R-PanicSite).
+///
+/// `detail` is a `&[u8]` (an `&[u8; N]` unsizes). `std::test`'s `assert_eq` and `assert_ne` call
+/// it with the two values shown.
+#[builtin]
+pub fn panic_detail(m: Str, detail: &[u8]) -> ! with Panic;
+
+/// A fresh [`Atomic`] holding `v`, Rust's `AtomicU64::new` and kin: `T` an integer type, `Bool`
+/// or a raw pointer, inferred from `v` or written `atomic::<T>(v)` (decision 2000).
+///
+/// ```weir
+/// fn raise_to(c: &Atomic<Int>, v: Int) {
+///     let cur = c.load(Relaxed);
+///     loop {
+///         if cur >= v { break }
+///         match c.compare_exchange(cur, v, AcqRel, Relaxed) {
+///             Ok(_) => break,
+///             Err(now) => cur = now,
+///         }
+///     }
+/// }
+///
+/// fn main() -> Int {
+///     let best = atomic(3);
+///     raise_to(&best, 7);
+///     raise_to(&best, 5);
+///     best.load(Acquire)
+/// }
+///
+/// //> outcome: value 7
+/// //> trace:
+/// ```
+#[builtin]
+pub fn atomic<T>(v: T) -> Atomic<T>;
+
+/// A fresh [`Mutex`] holding `v`, Rust's `Mutex::new`: any movable `T`, inferred from `v` or
+/// written `mutex::<T>(v)`. Taking the lock later needs `Lock`; making one performs nothing.
+///
+/// ```weir
+/// fn main() -> Int with Lock {
+///     let total = mutex(40);
+///     total.with_lock(|t| { *t = *t +% 2 });
+///     total.with_lock(|t| *t)
+/// }
+///
+/// //> outcome: value 42
+/// //> trace:
+/// ```
+#[builtin]
+pub fn mutex<T>(v: T) -> Mutex<T>;
+
+/// An empty [`std::sched::Slots`] table backed by the `Alloc` capability in scope: what an
+/// executor's handler takes to hold its tasks, as `with Pool(slots(), 4, atomic(false)) { … }`
+/// writes it ([`std::task::Pool`]). It is the prelude's because every program that starts an
+/// executor calls it; the table's operations, which only an executor's own clauses call, are
+/// [`std::sched`]'s.
+///
+/// Only as a handler constructor's argument (R-ContCapture clause 2); its type comes from the
+/// field, as `std::sched::queue`'s does. Takes the table's state through that `Alloc` here, and
+/// the table carries the capability for every later allocation and release (R-FrameAlloc
+/// clause 1), its tasks' frames included. The capability is a portable token, since a `cross`
+/// handler's clauses take and give back frames on any thread, and the handler cannot outlive it
+/// (R-FrameAlloc clauses 3, 4).
+#[builtin]
+pub fn slots<T>() -> Slots<T, once> with Alloc;
+
+/// A memory fence, Rust's `atomic::fence` (C++'s `atomic_thread_fence`): a release fence before
+/// `Relaxed` writes and an acquire fence after `Relaxed` reads order them as release and acquire
+/// operations would (core.md §4). `ord` is a compile-time [`Ordering`] other than `Relaxed`
+/// (R-AtomicOrd). Performs nothing.
+#[builtin]
+pub fn fence(ord: Ordering);
+
+/// A compiler-only fence, Rust's `atomic::compiler_fence`: it keeps the compiler from moving
+/// memory accesses across it within the thread and makes no happens-before edge between threads
+/// (decision 3898). `ord` as [`fence`]'s.
+#[builtin]
+pub fn compiler_fence(ord: Ordering);
+
+/// A busy-wait hint, Rust's `hint::spin_loop` (x86 `pause`, AArch64 `isb`), for the body of a
+/// loop spinning on an [`Atomic`]. Performs nothing (decision 3884).
+#[builtin]
+pub fn spin_loop();
+
+/// A hint that the cache line at `p` will be read soon: one `llvm.prefetch` at locality 3, into
+/// every cache level. It accesses nothing, so a raw pointer operand (`Ptr<T>`, also taken) need
+/// not be valid; the interpreter evaluates `p` and does nothing. `T` is sized (no `[T]` or
+/// `[u8]` view). Performs nothing (decision 9423).
+#[builtin]
+pub fn prefetch<T>(p: &T);
+
+/// As [`prefetch`], for a line about to be written: `p` an `&mut T` or a raw pointer.
+#[builtin]
+pub fn prefetch_write<T>(p: &mut T);
+
+/// `a` when `c` holds, else `b`, both evaluated, lowered as one `select` the optimiser keeps
+/// branch-free: Rust's `hint::select_unpredictable`. `T` is `Int`, a fixed-width integer, a
+/// float, `Bool` or `char` (not a `Simd`; W-Type). Performs nothing (decision 3884).
+#[builtin]
+pub fn select_unpredictable<T>(c: Bool, a: T, b: T) -> T;
+
+/// `T`'s size in bytes, its stride in an array, padding and `align(N)` included, as native code
+/// lays it out (reference.md §2.3), Rust's `mem::size_of`: written `size_of::<T>()`.
+///
+/// In a `const` it is a number at check time, so it may be an array length and a fact term; in a
+/// body it gives no fact. Safe; performs nothing.
+///
+/// ```weir
+/// struct Pair {
+///     a: u8,
+///     b: u32,
+/// }
+///
+/// const SLOTS: usize = 64 / size_of::<Pair>();
+///
+/// fn main() -> usize {
+///     let table = [0u8; SLOTS];
+///     size_of::<Pair>() +% align_of::<u64>() +% table.len()
+/// }
+///
+/// //> outcome: value 24
+/// //> trace:
+/// ```
+#[builtin]
+pub fn size_of<T>() -> usize;
+
+/// `T`'s alignment in bytes, Rust's `mem::align_of`: written `align_of::<T>()`, a number at
+/// check time in a `const`, as [`size_of`].
+#[builtin]
+pub fn align_of<T>() -> usize;
+
+/// `n` zeroed bytes, `n` a literal or `usize` `const` at most 2^20: what `[0u8; N]` elaborates
+/// to (decision 389). Performs nothing; the bytes are inline, not allocated.
+#[builtin]
+pub fn bytes_new(n: usize) -> [u8; n];
+
+/// The `size_of::<T>()` bytes of `b` from `at`, least significant first, as a `T`: Rust's
+/// `T::from_le_bytes` of a window. `T` is a fixed-width integer or a `Simd<τ, N>` (lane `k` the
+/// bytes at `at + k * size_of::<τ>()`, a float lane its bits), written `load_le::<T>(b, at)` or
+/// inferred from the expected type.
+///
+/// With `Panic` in scope it performs `Panic` unless `at + size_of::<T>() <= b.len()`; with none,
+/// it is the proved form, whose call must entail that fact (R-EntryFact; decision 3899).
+///
+/// ```weir
+/// fn main() -> Bool {
+///     let b = [0x78u8, 0x56, 0x34, 0x12];
+///     load_le::<u32>(&b, 0) == 0x1234_5678 && load_be::<u16>(&b, 2) == 0x3412
+/// }
+///
+/// //> outcome: value true
+/// //> trace:
+/// ```
+#[builtin]
+pub fn load_le<T>(b: &[u8], at: usize) -> T with Panic;
+
+/// As [`load_le`], most significant byte first: Rust's `T::from_be_bytes` of a window.
+#[builtin]
+pub fn load_be<T>(b: &[u8], at: usize) -> T with Panic;
+
+/// Writes `v`'s `size_of::<T>()` bytes into `b` from `at`, least significant first: Rust's
+/// `to_le_bytes` copied into a window. `T` is `v`'s type, as [`load_le`]'s, and the bounds rule
+/// is the same: `Panic` past the end with `Panic` in scope, else the proved form's entry fact
+/// `at + size_of::<T>() <= b.len()`.
+///
+/// ```weir
+/// fn main() -> Int with Panic {
+///     let b = [0u8; 8];
+///     store_le(&mut b, 2, 0x0102u16);
+///     Int::from(b[2]) * 10 + Int::from(b[3])
+/// }
+///
+/// //> outcome: value 21
+/// //> trace:
+/// ```
+#[builtin]
+pub fn store_le<T>(b: &mut [u8], at: usize, v: T) with Panic;
+
+/// As [`store_le`], most significant byte first.
+#[builtin]
+pub fn store_be<T>(b: &mut [u8], at: usize, v: T) with Panic;
+
+/// As [`load_le`], over the bytes of the string `s` (`at + size_of::<T>() <= s.len()`).
+#[builtin]
+pub fn str_load_le<T>(s: Str, at: usize) -> T with Panic;
+
+/// As [`load_be`], over the bytes of the string `s`.
+#[builtin]
+pub fn str_load_be<T>(s: Str, at: usize) -> T with Panic;
+
+/// The bytes a shared slice of `u8` views, as a `&[u8]` borrowing what `s` borrows, so the byte
+/// built-ins and `std::bytes` read it: what `Buf<u8>::as_bytes` answers. Safe; no copy (R-Bytes
+/// "Slice views", decision 4031).
+#[builtin]
+pub fn slice_bytes(s: &Slice<u8>) -> &[u8];
+
+/// The bytes an exclusive slice of `u8` views, as a `&mut [u8]` holding the loan `s` holds; a
+/// write through it initialises the slot as `ptr_write` does. Safe; no copy (R-Bytes "Slice
+/// views", decision 4500).
+#[builtin]
+pub fn slice_bytes_mut(s: &mut Slice<u8>) -> &mut [u8];
+
+/// Panicking: the effect behind `panic(m)`, a failed `unwrap`, `expect` or `assert`, and
+/// every checked operation that has no answer (an index out of range, an overflowing `+`, a
+/// division by zero). The root supplies it to `main`: an unhandled panic halts the program with
+/// the message and its place, as `PanicIsFatal` does (the root reports through its `Fatal`).
+/// A handler of its own turns a panic into a value or a log line; `RtFailsafe` serves
+/// `realtime` code.
+#[builtin]
+pub effect Panic {
+    /// Panics with `m`: control never comes back to the caller (`raise`), the handler's clause
+    /// decides what happens instead, and the values between unwind as on an abort. Rust's
+    /// `panic!`.
+    raise fn panic(m: Str) -> !;
+}
+
+/// Aborting with an error value of type `E` (`Throw` alone is `Throw<Str>`): what `throw(e)`
+/// and a `?` performs in a function whose result is no `Result`. A `catch(|| …)` handles it,
+/// answering `Err(e)`. The root supplies only `Throw<Str>` to `main`, where an unhandled throw
+/// ends the run as an unwind; `Throw<E>` for another `E` is a handler's to install.
+#[builtin]
+pub effect Throw<E: linear = Str> {
+    /// Aborts with `e` to the innermost handler (`raise`): the values between unwind, a `linear`
+    /// one through its `#[on_abort]` function.
+    raise fn throw(e: E) -> !;
+}
+
+/// Taking storage back: the effect a destructor, drop glue and a function that only reclaims
+/// need. Every `Alloc` is also its region's `Free` (`Alloc : Free`), so a row with `Alloc`
+/// frees too. The root supplies it to `main`: the process heap.
+#[builtin]
+pub effect Free {
+    /// Gives back `m`, a block an `alloc` of the same region returned; a block is linear, so it
+    /// is given back at most once.
+    fn free(m: Mem);
+}
+
+/// Taking storage: the effect every allocating built-in (`Box::new`, `rc`, `arc`, `alloc_raw`,
+/// …) and std collection takes, `with Alloc` in its row; `with Alloc in r` serves region `r`.
+/// It includes `Free`. The root supplies it to `main`: the process heap, whose `alloc` aborts
+/// the process when memory runs out. A `std::alloc` handler serves an arena, a bump region or
+/// a fixed buffer instead.
+///
+/// A `Layout` is a request safe code is handed and passes on, never makes, copies or stores. A
+/// block that does not fit its request, or a `resize` that replaced the block it was lent,
+/// halts where it would become storage.
+#[builtin]
+pub effect Alloc : Free {
+    /// Hands out a block of at least `l.size` bytes of the instance's region, aligned to
+    /// `l.align` (`fallible`: the clause may abort instead, for out of memory).
+    fallible fn alloc(l: Layout) -> Mem;
+    /// Grows or shrinks `*m` in place to `l`, or leaves it as it is; never moves it. Rust's
+    /// `GlobalAlloc::realloc` without the move.
+    fn resize(m: &mut Mem, l: Layout);
+}
+
+/// Standard output. The root supplies it to `main` and writes each op's bytes to the process's
+/// stdout, which `weir run` prints before the outcome. `std::io`'s `print`/`println` and the
+/// `f"…"` formatting write through it.
+#[builtin]
+pub effect Stdout {
+    /// Writes `s`.
+    fn write(s: Str);
+    /// Writes the bytes `b`, as the program assembled them.
+    fn write_bytes(b: &[u8]);
+}
+
+/// Standard error. The root supplies it to `main`; each op's text is a `stderr:` event of the
+/// run's trace, as a panic's message is.
+#[builtin]
+pub effect Stderr {
+    /// Writes `m`.
+    fn write(m: Str);
+    /// Writes the bytes `b`; in the trace, each byte outside well-formed UTF-8, and each NUL,
+    /// shows as U+FFFD.
+    fn write_bytes(b: &[u8]);
+}
+
+/// Standard input. The root supplies it to `main` and reads the process's stdin through a
+/// buffer of its own, waiting on the calling thread.
+#[builtin]
+pub effect Stdin {
+    /// Copies the next bytes there are into `b`, as many as fit, and answers their count: 0 at
+    /// the end of the input, `Err(errno)` for a failed read.
+    fn read(b: &mut [u8]) -> Result<usize, Int>;
+    /// As `read`, but stops after the next `\n`, which it copies.
+    fn read_line(b: &mut [u8]) -> Result<usize, Int>;
+}
+
+/// The process's arguments and environment variables. The root supplies it to `main`; reading
+/// blocks on nothing. Each op copies a value's bytes into `b` and answers its full length,
+/// which may exceed `b.len()` (call again with a larger buffer), or `Err` with an errno where
+/// there is no such value. `std::env` and `std::args` read through it.
+#[builtin]
+pub effect Env {
+    /// The process's `i`th argument, `Err` past the last.
+    fn arg(i: usize, b: &mut [u8]) -> Result<usize, Int>;
+    /// The value of the variable `name`.
+    fn var(name: &[u8], b: &mut [u8]) -> Result<usize, Int>;
+    /// The `i`th `NAME=value` entry of the environment.
+    fn var_at(i: usize, b: &mut [u8]) -> Result<usize, Int>;
+    /// The path of the running executable.
+    fn program(b: &mut [u8]) -> Result<usize, Int>;
+}
+
+/// Ending the run with a status. The root supplies it to `main`: `exit(code)` unwinds all of
+/// `main`, each value's destructor running, and the process exits with `code`, the `exit`
+/// outcome. Rust's `process::exit`, but unwinding. Returning an `ExitCode` from `main` sets
+/// the status without it.
+#[builtin]
+pub effect Exit {
+    /// Ends the run with status `code`, unwinding (`raise`).
+    raise fn exit(code: u8) -> !;
+}
+
+/// Reporting a fatal error and ending the process. The root supplies it to `main`: it formats
+/// the message on the heap, writes it to stderr and halts. `PanicIsFatal` panics through it.
+#[builtin]
+pub effect Fatal {
+    /// Reports `m` and ends the process (`terminal`: nothing unwinds, no destructor runs).
+    terminal fn fatal(m: Str) -> !;
+}
+
+/// Aborting the process. The root supplies it to `main`: natively the halt waits for no other
+/// thread and runs no `atexit` (`_exit`). Rust's `process::abort`.
+#[builtin]
+pub effect Process {
+    /// Ends the process at once (`terminal`).
+    terminal fn abort() -> !;
+}
+
+/// A one-word failure signal for code that may not allocate or block: `RtFailsafe` stores
+/// `"fault"` through it before aborting. The root supplies it to `main`.
+#[builtin]
+pub effect Signal {
+    /// Records `m`.
+    fn store(m: Str);
+}
+
+/// The authority to start OS threads: what a `par` block and `std::task::Pool` take. The root
+/// supplies it to `main`; each thread's stack and record come from the heap, under its lock.
+#[builtin]
+pub effect Threads {
+    /// Starts a thread.
+    fn start();
+}
+
+/// The authority to take a `Mutex`: what `m.with_lock(|x| …)` performs. The root supplies it to
+/// `main`; taking the lock blocks.
+#[builtin]
+pub effect Lock {
+    /// Runs `f` on the mutex's value under its lock and answers what `f` answers; `f` may not
+    /// suspend (`within edges {A}`).
+    fn with_lock(m: &Mutex<Int>, f: fn(&mut Int) -> Int within edges {A}) -> Int;
+}
+
+/// The authority for blocking device calls: `sys_run` runs a device op on the calling strand,
+/// blocking it until the op completes (systems.md §11). No op: a capability only, supplied by
+/// the root to `main` and implemented by nothing else.
+#[builtin]
+pub effect Sys {}
+
+/// The authority over the event loop: the device built-ins (`slot_submit`, the `op_…`
+/// operations) submit to the reactor with it and an executor reaps completions through it
+/// (systems.md §8). No op: a capability only, supplied by the root to `main` and implemented by
+/// nothing else.
+#[builtin]
+pub effect Reactor {}
+
+/// The authority over the simulated network and disk (systems.md §16.4): with it a device
+/// built-in puts its op on the in-memory loopback network on every backend, and `slot_reap_at`
+/// completes the enabled op the program picks, so `weir explore` can run every order. No op: a
+/// capability only, supplied by the root to `main`.
+#[builtin]
+pub effect Loopback {}
+
+/// Which CPU features the machine running the program has, each answer fixed for the run (under
+/// the interpreter, the set `WEIR_CPU` names; every feature when it is unset). The root
+/// supplies it to `main` and only the root implements it. Test before installing a feature's
+/// handler: `if Cpu.avx2() { with HasAvx2 { fast(xs) } } else { slow(xs) }`.
+#[builtin]
+pub effect Cpu {
+    /// Whether the CPU has SSE4.2.
+    fn sse42() -> Bool;
+    /// Whether the CPU has AVX2.
+    fn avx2() -> Bool;
+    /// Whether the CPU has BMI2.
+    fn bmi2() -> Bool;
+    /// Whether the CPU has AVX-512 F, CD, BW, DQ and VL (x86-64-v4's set).
+    fn avx512() -> Bool;
+}
+
+/// The proof that the CPU has SSE4.2: a function with `Sse42` in its row is compiled with the
+/// instruction set (systems.md §18.4). No op. The root does not supply it; `with HasSse42 { … }`
+/// does, and only the prelude's `Has…` handlers implement a feature effect (W-Root clause 1).
+#[builtin]
+pub effect Sse42 {}
+
+/// The proof that the CPU has AVX2, and so SSE4.2 (`Avx2 : Sse42`). No op. The root does not
+/// supply it; `with HasAvx2 { … }` does.
+#[builtin]
+pub effect Avx2 : Sse42 {}
+
+/// The proof that the CPU has BMI2 (`pdep`, `pext`, …). No op. The root does not supply it;
+/// `with HasBmi2 { … }` does.
+#[builtin]
+pub effect Bmi2 {}
+
+/// The proof that the CPU has AVX-512, and so AVX2 and SSE4.2 (`Avx512 : Avx2`). No op. The
+/// root does not supply it; `with HasAvx512 { … }` does.
+#[builtin]
+pub effect Avx512 : Avx2 {}
+
+/// Waiting on readiness: the effect a task suspends through until its device op can progress,
+/// and what an executor handles. The root does not supply it: install `LocalExecutor` or
+/// `WorkStealing`, or std's `std::task::Pool`, which serves it.
+#[builtin]
+pub effect Io {
+    /// Suspends the caller until it is ready to run again (`once`: the handler resumes it at
+    /// most once, and may cancel it instead).
+    once fn readable();
+}
+
+/// The root's panic policy as a handler: each panic is reported through the `Fatal` in scope,
+/// which ends the process. Install it to restore the default inside a handler that catches
+/// panics.
+#[builtin]
+pub handler PanicIsFatal for Panic;
+
+/// The panic policy for `realtime` code, which may neither allocate nor block: a panic stores
+/// `"fault"` through `Signal` and aborts the process through `Process`, formatting nothing.
+#[builtin]
+pub handler RtFailsafe for Panic;
+
+/// An executor that resumes each suspended task on its own thread: `with LocalExecutor { … }`
+/// serves `Io` for code that must not migrate (an `Rc` across a suspension).
+#[builtin]
+pub handler LocalExecutor for Io;
+
+/// An executor that may resume a suspended task on any worker thread (a `strict` handler, the
+/// only kind that migrates): `with WorkStealing { … }` serves `Io` for portable tasks.
+#[builtin]
+pub handler WorkStealing for Io;
+
+/// Supplies `Sse42` where the CPU has it: installing it asks the `Cpu` in scope and halts where
+/// the CPU lacks SSE4.2, so test `Cpu.sse42()` first.
+#[builtin]
+pub handler HasSse42 for Sse42;
+
+/// Supplies `Avx2` (and so `Sse42`) where the CPU has it: installing it asks the `Cpu` in scope
+/// and halts where the CPU lacks AVX2, so test first:
+/// `if Cpu.avx2() { with HasAvx2 { fast(xs) } } else { slow(xs) }`.
+#[builtin]
+pub handler HasAvx2 for Avx2;
+
+/// Supplies `Bmi2` where the CPU has it: installing it asks the `Cpu` in scope and halts where
+/// the CPU lacks BMI2, so test `Cpu.bmi2()` first.
+#[builtin]
+pub handler HasBmi2 for Bmi2;
+
+/// Supplies `Avx512` (and so `Avx2` and `Sse42`) where the CPU has it: installing it asks the
+/// `Cpu` in scope and halts where the CPU lacks AVX-512, so test `Cpu.avx512()` first.
+#[builtin]
+pub handler HasAvx512 for Avx512;

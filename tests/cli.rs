@@ -3347,7 +3347,7 @@ fn frozen_referent_reaches_views_moved_homes_and_dyn_calls() {
         )
     };
     // A read through a view is checked where std's `get` takes the view's pointer.
-    let std_get = at("a raw slot", "18:44");
+    let std_get = at("a raw slot", "19:44");
     for (name, src, args, want) in [
         (
             "view-get.w",
@@ -6546,7 +6546,7 @@ fn build_lowers_a_borrowed_owner_let_at_its_brand() {
 #[test]
 fn build_reports_instance_blowup() {
     let mut src = String::from(
-        "effect Ys { linear fn yld(x: Int); }\nhandler Sum(mut acc: Int, mut q: Queue<Unit, linear>) for Ys { fn yld(x: Int) cont k { self.acc +%= x; push(self.q, k); let j = pop(self.q); resume j(()) } finally { drop_empty(self.q) } }\n",
+        "use std::sched::{drop_empty, pop, push, queue};\neffect Ys { linear fn yld(x: Int); }\nhandler Sum(mut acc: Int, mut q: Queue<Unit, linear>) for Ys { fn yld(x: Int) cont k { self.acc +%= x; push(self.q, k); let j = pop(self.q); resume j(()) } finally { drop_empty(self.q) } }\n",
     );
     for i in 0..7 {
         let j = i + 1;
@@ -6805,16 +6805,16 @@ fn build_manifest_lists_linked_externs_and_foreign_effects() {
     );
     let at = "examples/ffi/sqlite/sqlite3.weir";
     let linked: String = [
-        ("sqlite3_open", 51),
-        ("sqlite3_close", 56),
-        ("sqlite3_prepare_v2", 58),
-        ("sqlite3_bind_int64", 66),
-        ("sqlite3_bind_text", 73),
-        ("sqlite3_step", 81),
-        ("sqlite3_column_int64", 83),
-        ("sqlite3_column_text", 88),
-        ("sqlite3_column_bytes", 93),
-        ("sqlite3_finalize", 98),
+        ("sqlite3_open", 53),
+        ("sqlite3_close", 58),
+        ("sqlite3_prepare_v2", 60),
+        ("sqlite3_bind_int64", 68),
+        ("sqlite3_bind_text", 75),
+        ("sqlite3_step", 83),
+        ("sqlite3_column_int64", 85),
+        ("sqlite3_column_text", 90),
+        ("sqlite3_column_bytes", 95),
+        ("sqlite3_finalize", 100),
     ]
     .iter()
     .map(|(s, line)| {
@@ -6845,7 +6845,7 @@ trusted code reached from main
   unsafe-program {at} 1
   unsafe-dependency none
   unsafe-std none
-{linked}  foreign-effect sqlite3::Sqlite link handler sqlite3::SqliteLib at {at}:113
+{linked}  foreign-effect sqlite3::Sqlite link handler sqlite3::SqliteLib at {at}:115
   extern-row none
 {MANIFEST_TAIL}"
     );
@@ -7769,7 +7769,7 @@ fn query_answers_std_items_from_the_whole_std_load() {
     assert_eq!(code, 0, "{err}");
     assert_eq!(
         out,
-        "q1.weir:4:5\n<std>/buf.weir:791:25\n<std>/buf.weir:878:13\n<std>/bytes.weir:228:21\n\
+        "q1.weir:4:5\n<std>/buf.weir:792:25\n<std>/buf.weir:879:13\n<std>/bytes.weir:228:21\n\
          <std>/bytes.weir:236:21\n<std>/bytes.weir:723:31\n<std>/iter.weir:661:28\n\
          <std>/iter.weir:696:41\n<std>/iter.weir:696:62\n<std>/iter.weir:1181:17\n\
          <std>/iter.weir:1182:17\n<std>/iter.weir:1222:24\n<std>/iter.weir:1248:9\n"
@@ -9246,12 +9246,12 @@ fn missing_cap_admitted_through_a_parent_offers_the_row() {
 /// says none is, and offers the root in the row (`resolve_root`), not the advice for several.
 #[test]
 fn device_builtin_with_no_root_in_scope_offers_the_row() {
-    let src = "fn main() -> Int {\n    let r = sys_run(op_cwd());\n    0\n}\n";
+    let src = "use std::device::{op_cwd, sys_run};\nfn main() -> Int {\n    let r = sys_run(op_cwd());\n    0\n}\n";
     let (code, out, err) = run("main.weir", src, &["check", "--format", "short"]);
     let out = out + &err;
     assert_eq!(code, 1, "{out}");
-    let want = "main.weir:2:13: error[S-Cap]: `sys_run` needs a `Sys` capability, and none is in scope\n\
-                main.weir:1:18: help: add `Sys` to the row of `main`\n";
+    let want = "main.weir:3:13: error[S-Cap]: `sys_run` needs a `Sys` capability, and none is in scope\n\
+                main.weir:2:18: help: add `Sys` to the row of `main`\n";
     assert_eq!(out, want);
 }
 
@@ -10282,7 +10282,7 @@ fn package_unsafe_is_permitted_per_core_w_module() {
 /// with the line the program elaborates to the Core W it means and runs.
 #[test]
 fn package_unsafe_is_permitted_per_surface_module() {
-    let raw = "pub fn sum(n: usize) -> u64 with Alloc, Free {\n    let p = alloc_raw::<u64>(n);\n    let s = 0u64;\n    unsafe {\n        for i in 0usize..n { ptr_write(ptr_offset(p, i), 3u64) };\n        for i in 0usize..n { s +%= ptr_read(ptr_offset(p, i)) };\n        free_raw(p, n);\n    }\n    s\n}\nextern \"C\" fn y() -> Int with { block } { 1 }\nstruct Cell<T>: destruct unsafe portable(T) { p: Ptr<T> }\nextern \"C\" fn z(x: i32) -> i32 link \"abs\" { x }\n";
+    let raw = "use std::raw::{alloc_raw, free_raw, ptr_offset, ptr_read, ptr_write};\npub fn sum(n: usize) -> u64 with Alloc, Free {\n    let p = alloc_raw::<u64>(n);\n    let s = 0u64;\n    unsafe {\n        for i in 0usize..n { ptr_write(ptr_offset(p, i), 3u64) };\n        for i in 0usize..n { s +%= ptr_read(ptr_offset(p, i)) };\n        free_raw(p, n);\n    }\n    s\n}\nextern \"C\" fn y() -> Int with { block } { 1 }\nstruct Cell<T>: destruct unsafe portable(T) { p: Ptr<T> }\nextern \"C\" fn z(x: i32) -> i32 link \"abs\" { x }\n";
     let main = "use sys::raw::{sum};\nfn main() -> u64 with Alloc, Free { sum(3usize) }\n";
     let dir = Scratch::new("pkg");
     std::fs::create_dir(dir.join("sys")).expect("mkdir sys");
@@ -10294,10 +10294,10 @@ fn package_unsafe_is_permitted_per_surface_module() {
         assert_eq!(code, 1, "{err}");
         assert_eq!(err.matches("error[").count(), 4, "{err}");
         for (at, what) in [
-            ("4:5", "an `unsafe` block"),
-            ("11:15", "an extern's declared row"),
-            ("12:26", "an `unsafe portable` assertion"),
-            ("13:15", "an extern's declared row"),
+            ("5:5", "an `unsafe` block"),
+            ("12:15", "an extern's declared row"),
+            ("13:26", "an `unsafe portable` assertion"),
+            ("14:15", "an extern's declared row"),
         ] {
             let want = format!(
                 "sys/raw.weir:{at}: error[S-Unsafe]: module `app::sys::raw` may not contain {what}: its package's weir.pkg permits `unsafe` per module, so add the line `unsafe sys::raw`"
@@ -12027,9 +12027,9 @@ fn not_run_causes_are_printed(name: &str, src: &str, out: &str) {
 /// The review's programs (round r11349): one helper body's `S-` error makes elaboration remove
 /// a `const` whose initialiser reaches it, and with it an inherent `impl` (`S::N` then reads the
 /// trait's `N`, `s.kind()` calls the trait's method) or a trait `impl` and, by a cascade
-/// `S-Cap`, the function `add` (`add(3, 4)` then calls the built-in). Each test would pass
-/// against what is left, and fails against the program written, once the error is gone: a
-/// removed declaration keeps every test from running.
+/// `S-Cap`, the function `choice` (`choice(3)` then calls the prelude's built-in). Each test
+/// would pass against what is left, and fails against the program written, once the error is
+/// gone: a removed declaration keeps every test from running.
 const REDIRECTED: [(&str, &str, &str); 3] = [
     (
         "assoc.weir",
@@ -12125,17 +12125,17 @@ impl Size for P {
     }
 }
 
-fn add(a: Int, b: Int) -> Int {
-    let p = P { v: a };
-    p.size() *% b
+fn choice(n: Int) -> Int {
+    let p = P { v: n };
+    p.size() *% 4
 }
 
 #[test]
-fn adds() with Panic, Free {
-    assert_eq(add(3, 4), 7);
+fn chooses() with Panic, Free {
+    assert_eq(choice(3), 0);
 }
 "#,
-        "assert_eq failed: left 12, right 7",
+        "assert_eq failed: left 12, right 0",
     ),
 ];
 
@@ -16674,6 +16674,7 @@ fn doc_test_in_a_package_owes_no_interface_and_gets_no_unsafe() {
     let raw = "/// Writes raw.\n\
                ///\n\
                /// ```weir\n\
+               /// use std::raw::{alloc_raw, free_raw, ptr_write};\n\
                /// fn main() -> u64 with Alloc {\n\
                ///     let p = alloc_raw::<u64>(4, 8);\n\
                ///     unsafe { ptr_write(p, 7) };\n\
@@ -16688,7 +16689,7 @@ fn doc_test_in_a_package_owes_no_interface_and_gets_no_unsafe() {
     assert!(
         out.starts_with(
             "doc demo::lib::p (lib.weir:3): FAILED\n  \
-             lib.weir:6:9: error[S-Unsafe]: a doc test's block, its package's `main`, may not \
+             lib.weir:7:9: error[S-Unsafe]: a doc test's block, its package's `main`, may not \
              contain an `unsafe` block: no manifest line grants a block `unsafe`"
         ),
         "{out}"
@@ -16740,7 +16741,8 @@ fn doc_test_without_footer_fails_with_its_run_at_the_files_lines() {
         "{out}"
     );
     let raw = block(
-        "/// fn main() -> u64 with Alloc {\n\
+        "/// use std::raw::{alloc_raw, free_raw, ptr_read};\n\
+         /// fn main() -> u64 with Alloc {\n\
          ///     let p = alloc_raw::<u64>(4, 8);\n\
          ///     let v = unsafe { ptr_read(p) };\n\
          ///     unsafe { free_raw(p, 4) };\n\
@@ -16752,7 +16754,7 @@ fn doc_test_without_footer_fails_with_its_run_at_the_files_lines() {
     assert!(
         out.starts_with(
             "doc raw::f (raw.weir:3): FAILED\n  \
-             violation[raw]: `ptr_read` of an uninitialised slot at 6:35\n"
+             violation[raw]: `ptr_read` of an uninitialised slot at 7:35\n"
         ),
         "{out}"
     );

@@ -528,6 +528,8 @@ pub(super) fn materialise<'a>(
                     Some(r.add(unit(Role::Plain, whole), [c.name.name.as_str()])),
                     Vec::new(),
                 ),
+                // A built-in's declaration lowers to nothing: no declaration pass reads it.
+                ast::ItemKind::Builtin(_) => (None, Vec::new()),
                 ast::ItemKind::Extern(x) => (
                     Some(r.add(unit(Role::Plain, whole), [x.name.name.as_str()])),
                     Vec::new(),

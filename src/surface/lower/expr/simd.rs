@@ -8,37 +8,42 @@ use crate::surface::lower::ity::ITy;
 use crate::surface::{SRule, ast};
 use crate::syntax::{CapArg, Expr, IntTy, Lane, Len, SimdOp, Span};
 
-/// The vector built-in method `m` spells on a `Simd` receiver (`mask`: a `Mask` one), with the
-/// receiver first.
+/// The vector built-in each method spells on a `Simd` receiver (`true`: a `Mask` one), with the
+/// receiver first: what `vector_method` dispatches on and `calls::builtin_methods` lists.
+pub(super) const VECTOR_METHODS: [(bool, &str, SimdOp); 26] = [
+    (false, "lane", SimdOp::Lane),
+    (false, "with_lane", SimdOp::WithLane),
+    (false, "simd_eq", SimdOp::Eq),
+    (false, "simd_lt", SimdOp::Lt),
+    (false, "simd_le", SimdOp::Le),
+    (false, "simd_gt", SimdOp::Gt),
+    (false, "simd_ge", SimdOp::Ge),
+    (false, "reduce_add", SimdOp::ReduceAdd),
+    (false, "reduce_wrapping_add", SimdOp::ReduceAdd),
+    (false, "reduce_min", SimdOp::ReduceMin),
+    (false, "reduce_max", SimdOp::ReduceMax),
+    (false, "reduce_and", SimdOp::ReduceAnd),
+    (false, "reduce_or", SimdOp::ReduceOr),
+    (false, "reduce_xor", SimdOp::ReduceXor),
+    (false, "reverse", SimdOp::Reverse),
+    (false, "lookup16", SimdOp::Lookup16),
+    (false, "madd", SimdOp::Madd),
+    (false, "saturating_madd", SimdOp::SaturatingMadd),
+    (false, "to_array", SimdOp::ToArray),
+    (false, "bitcast", SimdOp::Bitcast),
+    (true, "select", SimdOp::Select),
+    (true, "any", SimdOp::Any),
+    (true, "all", SimdOp::All),
+    (true, "to_bits", SimdOp::Bits),
+    (true, "first_set", SimdOp::First),
+    (true, "count", SimdOp::Count),
+];
+
+/// The vector built-in method `m` spells on a `Simd` receiver (`mask`: a `Mask` one).
 pub(super) fn vector_method(m: &str, mask: bool) -> Option<SimdOp> {
-    Some(match (mask, m) {
-        (false, "lane") => SimdOp::Lane,
-        (false, "with_lane") => SimdOp::WithLane,
-        (false, "simd_eq") => SimdOp::Eq,
-        (false, "simd_lt") => SimdOp::Lt,
-        (false, "simd_le") => SimdOp::Le,
-        (false, "simd_gt") => SimdOp::Gt,
-        (false, "simd_ge") => SimdOp::Ge,
-        (false, "reduce_add" | "reduce_wrapping_add") => SimdOp::ReduceAdd,
-        (false, "reduce_min") => SimdOp::ReduceMin,
-        (false, "reduce_max") => SimdOp::ReduceMax,
-        (false, "reduce_and") => SimdOp::ReduceAnd,
-        (false, "reduce_or") => SimdOp::ReduceOr,
-        (false, "reduce_xor") => SimdOp::ReduceXor,
-        (false, "reverse") => SimdOp::Reverse,
-        (false, "lookup16") => SimdOp::Lookup16,
-        (false, "madd") => SimdOp::Madd,
-        (false, "saturating_madd") => SimdOp::SaturatingMadd,
-        (false, "to_array") => SimdOp::ToArray,
-        (false, "bitcast") => SimdOp::Bitcast,
-        (true, "select") => SimdOp::Select,
-        (true, "any") => SimdOp::Any,
-        (true, "all") => SimdOp::All,
-        (true, "to_bits") => SimdOp::Bits,
-        (true, "first_set") => SimdOp::First,
-        (true, "count") => SimdOp::Count,
-        _ => return None,
-    })
+    (VECTOR_METHODS.iter())
+        .find(|&&(k, name, _)| k == mask && name == m)
+        .map(|&(_, _, op)| op)
 }
 
 /// A comparison operator's text and the method it is written as on vectors (`!=` has no mask
@@ -139,9 +144,6 @@ impl BodyLowerer<'_> {
                 (SimdOp::Lane | SimdOp::WithLane | SimdOp::Load | SimdOp::Store, 1) => {
                     Some(usize_t.clone())
                 }
-                // A `lookup16` table takes no expected type: its lane count, 16 or the
-                // indices', is its own.
-                (SimdOp::WithLane | SimdOp::Reverse | SimdOp::Lookup16, 0) => expected.cloned(),
                 // The array of the vector's lanes.
                 (SimdOp::FromArray, 0) => {
                     match target.as_ref().map(|t| self.infer.shallow_resolve(t)) {

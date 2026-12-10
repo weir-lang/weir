@@ -1,0 +1,340 @@
+//! The raw-memory built-ins `unsafe` code is written with: raw pointers (`Ptr`), raw allocation
+//! of typed slots (`alloc_raw`, `realloc_raw`, `free_raw`), storage blocks (`Mem`) and the
+//! layouts allocators are asked for (`Layout`). A program needs this module only to implement a
+//! data structure or an allocator over memory it manages itself; safe code uses `std::buf`'s
+//! `Buf`, `std::slice`'s views and boxes (`Box::new`) instead, which are built on it and keep its
+//! obligations for their callers.
+//!
+//! Most of these built-ins are unsafe: written outside `unsafe { … }` they are R-UnsafeScope.
+//! A file inside a package may hold an `unsafe` block only when its package's `weir.pkg` lists
+//! its module under `unsafe` (`unsafe sys::ring` for `sys/ring.weir`), else S-Unsafe (surface.md
+//! §11 "The `unsafe` permission is per module"; systems.md §15). The module is the review unit:
+//! its safe code is part of what its `unsafe` code promises, and a type built on raw memory
+//! states its representation invariant and discharges systems.md §3.8's obligations (destroy,
+//! free, block). The safe ones (`alloc_raw`, `ptr_offset`, `ptr_align_offset`, `ptr_tag_of`,
+//! `ptr_null`, `ptr_is_null`, `ptr_from_addr`, `slice_ptr`) access no slot.
+//!
+//! The checker does not prove `unsafe` code: the `raw` monitor (core.md §8.20) checks its
+//! obligations on every run instead, and a violation it reports is a bug in that `unsafe` code
+//! (on a program with no `unsafe` block, a checker bug). It reports an access through a pointer
+//! with no provenance or with mark bits set (R-Provenance), an access to a freed allocation (or
+//! one `realloc_raw` moved) or past its end, a read or destroy of an uninitialised slot, a write
+//! over an initialised slot whose value must be destroyed, `ptr_copy` between overlapping
+//! ranges, a free of a pointer that is not an allocation's base, with the wrong length, twice,
+//! or while a slot still holds a value that must be destroyed, a resize at an alignment other
+//! than the block's (W-Align clause 6), a region released with such a value in unfreed raw
+//! storage, a `mem_from_ptr` of bytes outside one live storage block, and a `layout_new` whose
+//! alignment is no power of two or whose size passes `isize::MAX`.
+
+/// A raw pointer to a slot of `T`: an address plus the allocation it may access (its
+/// provenance), written `Ptr<T>` (region `_`) or `Ptr<T> in r`, as Rust's `*mut T` under strict
+/// provenance.
+///
+/// It is `copy`, `forget` and movable, needs no drop and is never portable; its type names its
+/// region, so it cannot outlive the region's owner (R-Escape; R-UnsafeScope clause 1). A pointer
+/// with provenance comes only from an allocation (`alloc_raw`, `realloc_raw`, `bytes_storage`,
+/// `mem_ptr`, `mem_into_ptr`) or a slice (`slice_ptr`), and from `ptr_offset` and `ptr_tag` of
+/// one; no integer becomes a pointer into a Weir region (R-Provenance clause 1). `Ptr<T> in
+/// foreign` points into memory C owns (`ptr_from_addr`, a linked extern; R-Provenance clause 4).
+/// Only the unsafe built-ins read, write or borrow through it.
+#[builtin]
+pub type Ptr<T>;
+
+/// A storage block: the address and size of bytes an allocator's `alloc` returns and its `free`
+/// consumes, written `Mem` (region `_`) or `Mem in r`; Rust's `NonNull<[u8]>` as
+/// `Allocator::allocate` answers it.
+///
+/// It is linear and portable, and safe code can neither split it nor change its address or
+/// size: an `Alloc` handler's clauses take one (`fn free(m: Mem)`), lend one (`fn resize(m: &mut
+/// Mem, l: Layout)`) or give one back, and `discard m` drops one deliberately (core.md
+/// R-UnsafeScope; decisions 653, 668). Only `unsafe` code makes one from bytes (`mem_from_ptr`)
+/// or takes its address (`mem_ptr`, `mem_into_ptr`).
+#[builtin]
+pub type Mem;
+
+/// The size and alignment of a block, `struct Layout { size: usize, align: usize }`: the request
+/// an allocator's `alloc` and `resize` are handed, as Rust's `std::alloc::Layout`.
+///
+/// Its fields read safely (`l.size`, `l.align`), but a literal, a field assignment or `&mut` of a
+/// field is written only inside `unsafe` (R-UnsafeScope clause 6), and `layout_of`,
+/// `layout_array` and `layout_new` are its only makers (R-UnsafeScope clause 11): an allocator
+/// can trust that `align` is a power of two and that `size` rounded up to it fits an `isize`.
+#[builtin]
+pub type Layout;
+
+/// Allocates `n` uninitialised slots of `T` from the allocator in the row and answers a pointer
+/// to the first: `alloc_raw::<T>(n)`, as Rust's `alloc::alloc(Layout::array::<T>(n))`.
+///
+/// Safe, as it accesses nothing (R-UnsafeScope clause 1); it performs `Alloc`'s `alloc` of
+/// `Layout { size: n · size_of::<T>(), align: max(align, align_of::<T>()) }` and is checked as
+/// that perform is (R-UnsafeScope clause 8): a fallible handler's `alloc` makes it an A edge. The
+/// last parameter is optional: `alloc_raw::<T>(n)` allocates at `T`'s own alignment, and
+/// `alloc_raw::<T>(n, align)` at `align`, an integer literal or `usize` `const`, a power of two
+/// from `align_of::<T>()` to 4096, else W-Align (W-Align clause 5). The slots are the `unsafe`
+/// code's to initialise (`ptr_write`), destroy (`destroy_raw`) and give back exactly once
+/// (`free_raw` of the same `n`); a block still holding a value that must be destroyed when its
+/// region is released is a `raw` violation. A size past `isize::MAX` bytes fails as an exhausted
+/// allocator does: natively the root halts "out of memory"; the interpreter ends the run
+/// inconclusive past 2²⁴ slots.
+#[builtin]
+pub fn alloc_raw<T, r>(n: usize, align: usize) -> Ptr<T> in r with Alloc in r;
+
+/// Asks the allocator to grow or shrink the block at `p`, `n` slots allocated by `alloc_raw`, to
+/// `m` slots without moving it, and answers whether it did; Rust has no stable equivalent
+/// (`Allocator::grow` and `shrink` may move the block).
+///
+/// `unsafe`. It performs `Alloc`'s `resize` with `m` slots' layout (R-UnsafeScope clause 8);
+/// `false` leaves the allocation as it was, `true` means slots `n..m` are now uninitialised
+/// storage of the same block (or, shrinking, that slots past `m` are no longer storage: destroy
+/// them first). The caller restates the block exactly: `p` its base and `n` its length, else a
+/// `raw` violation. The last parameter is optional and restates the block's alignment: omitted,
+/// it states `align_of::<T>()`, and a statement other than the alignment the block was allocated
+/// at is a `raw` violation (W-Align clauses 5 and 6). A handler clause that puts another block in
+/// place of the one it was lent halts the run (R-UnsafeScope clause 9).
+#[builtin]
+pub fn resize_raw<T, r>(p: Ptr<T> in r, n: usize, m: usize, align: usize) -> Bool with Alloc in r;
+
+/// Resizes the block at `p`, `n` slots allocated by `alloc_raw`, to `m` slots, moving it when it
+/// cannot stay in place, and answers the pointer to the block now holding them, as Rust's
+/// `alloc::realloc`.
+///
+/// `unsafe`. The first `min(n, m)` slots are moved to the address answered, the rest of the `m`
+/// uninitialised; `p` is no longer storage, even where the block stayed put, so any later use of
+/// it is a `raw` violation (overwrite the field that held it with the result). Shrinking drops
+/// slots past `m`: destroy them first. It may perform `Alloc`'s `resize`, `alloc` and `free`, and
+/// is checked as performing all three at one point (R-UnsafeScope clause 8); a fallible
+/// handler's `alloc` runs before any copy or free, so on that A edge `p` is still the
+/// allocation. The root `realloc`s, an arena grows its newest block in place or bumps and copies,
+/// and any other allocator tries `resize` and else allocates, copies and frees. `p` and `n`
+/// restate the block, and the optional last parameter restates its alignment exactly as for
+/// `resize_raw` (W-Align clauses 5 and 6).
+#[builtin]
+pub fn realloc_raw<T, r>(p: Ptr<T> in r, n: usize, m: usize, align: usize) -> Ptr<T> in r with
+    Alloc in r;
+
+/// Gives the block at `p` back to the allocator serving its region: `free_raw(p, n)`, as Rust's
+/// `alloc::dealloc`.
+///
+/// `unsafe`. It performs `Free`'s `free` (an `Alloc` capability includes it; R-UnsafeScope
+/// clause 8). `p` must be an `alloc_raw` block's base and `n` its exact length in slots, every
+/// slot holding a value that must be destroyed already destroyed (`destroy_raw`), and nothing may
+/// use `p` or a pointer into the block afterwards; a wrong base or length, a second free, a free
+/// with a live value in it, and an access after it are `raw` violations (systems.md §3.8
+/// **free**). The block's alignment need not be restated (W-Align clause 6).
+#[builtin]
+pub fn free_raw<T, r>(p: Ptr<T> in r, n: usize) with Free in r;
+
+/// Runs `T`'s drop glue on the value in the slot at `p`, in place, leaving the slot
+/// uninitialised, as Rust's `ptr::drop_in_place`.
+///
+/// `unsafe`. Its row is `T`'s drop row, charged to the caller as `destroy` charges it
+/// (R-DropRow, R-UnsafeScope clause 2), so R-Bound sees what destruction really performs; the
+/// declaration's empty row stands for that. The slot must hold an initialised value: a destroy of
+/// an uninitialised slot (a double destroy included) is a `raw` violation, and a type's glue must
+/// destroy every owned element exactly once before it frees the storage (systems.md §3.8
+/// **destroy**).
+#[builtin]
+pub fn destroy_raw<T, r>(p: Ptr<T> in r);
+
+/// The pointer `i` slots of `T` past `p`, in the same allocation, as Rust's `wrapping_add`.
+///
+/// Safe: it accesses nothing, and a slot out of bounds matters only at an access through the
+/// result, where it is a `raw` violation (R-UnsafeScope clause 1). An offset of a pointer with no
+/// provenance has none either (R-Provenance clause 2); mark bits are kept.
+#[builtin]
+pub fn ptr_offset<T, r>(p: Ptr<T> in r, i: usize) -> Ptr<T> in r;
+
+/// Moves the value out of the slot at `p` and answers it, as Rust's `ptr::read`.
+///
+/// `unsafe`. For a copy `T` it copies; otherwise the slot is uninitialised after and the caller
+/// owns the value. The slot must be in a live allocation, in bounds and initialised, through a
+/// pointer with provenance and no mark bits; each failure is a `raw` violation.
+#[builtin]
+pub fn ptr_read<T, r>(p: Ptr<T> in r) -> T;
+
+/// Writes `v` into the uninitialised slot at `p`, initialising it, as Rust's `ptr::write`.
+///
+/// `unsafe`. Nothing is destroyed: a write over an initialised slot whose value must be
+/// destroyed, a slot out of bounds or freed, and a write into the range of a live storage lease
+/// (an allocator writing over a value it handed out) are `raw` violations. `v` becomes a store
+/// into the region (R-RawRegion, R-UnsafeScope clause 4): the region's owner depends on what `v`
+/// borrows.
+#[builtin]
+pub fn ptr_write<T, r>(p: Ptr<T> in r, v: T);
+
+/// Borrows the slot at `p` shared, as Rust's `&*p`.
+///
+/// `unsafe`. It checks that the allocation is live and the slot in range; a read through the
+/// borrow checks the slot is initialised (`raw`). The borrow depends on the region's owner and on
+/// what values stored in it borrow; that the slot stays initialised and that nothing frees,
+/// moves or writes it while the borrow is used is the `unsafe` code's obligation (R-UnsafeScope
+/// clause 2). A safe method handing it out declares the result's origin (`-> &{self} T`), which
+/// R-ShapeStable clause 7 ties to the caller's shape.
+#[builtin]
+pub fn ptr_ref<T, r>(p: Ptr<T> in r) -> &T;
+
+/// Borrows the slot at `p` mutably, as Rust's `&mut *p`.
+///
+/// `unsafe`. As `ptr_ref`, and the borrow must be the only live reference to the slot: two
+/// `&mut` borrows of one slot handed to marked parameters are a `noalias` violation the monitor
+/// reports as the `unsafe` code's (core.md §8.20, R-UnsafeScope clause 2).
+#[builtin]
+pub fn ptr_mut<T, r>(p: Ptr<T> in r) -> &mut T;
+
+/// Moves `n` slots from `src` to `dst`, ranges that must not overlap, as Rust's
+/// `ptr::copy_nonoverlapping`.
+///
+/// `unsafe`. The `n` source slots must be initialised and the `n` destination slots
+/// uninitialised (or of a copy `T`); for a non-copy `T` the source slots are uninitialised after.
+/// Overlapping ranges, an uninitialised source slot, an initialised destination whose value must
+/// be destroyed, and a slot out of bounds are `raw` violations. Use `ptr_move` when the ranges
+/// may overlap.
+#[builtin]
+pub fn ptr_copy<T, r>(src: Ptr<T> in r, dst: Ptr<T> in r, n: usize);
+
+/// Moves `n` slots from `src` to `dst`, ranges free to overlap (memmove), as Rust's `ptr::copy`.
+///
+/// `unsafe`. Afterwards the `n` slots at `dst` hold what the `n` slots at `src` held, and for a
+/// non-copy `T` every source slot outside the destination range is uninitialised. It moves slot
+/// by slot away from the overlap, so it reads no slot it has written; the slot obligations are
+/// `ptr_copy`'s. `std::buf`'s insert and remove shift elements with one `ptr_move`.
+#[builtin]
+pub fn ptr_move<T, r>(src: Ptr<T> in r, dst: Ptr<T> in r, n: usize);
+
+/// A shared view of the `n` slots from `p`, as Rust's `slice::from_raw_parts`.
+///
+/// `unsafe`. The view's length `s.len()` is `n`, read-only and a fact term (R-UnsafeScope clause
+/// 7). It depends as `ptr_ref`'s borrow does: the `n` slots must stay in a live allocation,
+/// initialised and unwritten while the view is used, and a read of a slot that is not is a `raw`
+/// violation.
+#[builtin]
+pub fn ptr_slice<T, r>(p: Ptr<T> in r, n: usize) -> &Slice<T> in r;
+
+/// A mutable view of the `n` slots from `p`, as Rust's `slice::from_raw_parts_mut`.
+///
+/// `unsafe`. As `ptr_slice`, and the view must be the only live reference to those slots (as
+/// `ptr_mut`). A write through it initialises a slot as `ptr_write` does.
+#[builtin]
+pub fn ptr_slice_mut<T, r>(p: Ptr<T> in r, n: usize) -> &mut Slice<T> in r;
+
+/// The number of bytes from `p` to the next address that is a multiple of `align`, 0 when `p`
+/// already is one; Rust's `align_offset`, but in bytes rather than slots.
+///
+/// Safe: it accesses nothing. `std::alloc::bump_alloc` uses it to place a block at `l.align`.
+#[builtin]
+pub fn ptr_align_offset<T, r>(p: Ptr<T> in r, align: usize) -> usize;
+
+/// `p` with the mark bits `t` in the low address bits `align_of::<T>()` leaves zero, its
+/// allocation, slot and region kept; `ptr_tag(p, 0)` clears them. Rust's `p.map_addr(|a| a | t)`.
+///
+/// `unsafe` (R-UnsafeScope). A `t` of `align_of::<T>()` or more is a `raw` violation where it is
+/// made, and so is any access through a pointer with mark bits set, so `unsafe` code clears them
+/// before it reads, writes or frees (R-Provenance clause 3). `std::lockfree` marks a removed
+/// node's `next` this way.
+#[builtin]
+pub fn ptr_tag<T, r>(p: Ptr<T> in r, t: usize) -> Ptr<T> in r;
+
+/// The mark bits of `p` (`ptr_tag`), 0 when it has none; Rust's `p.addr() & (align - 1)`.
+///
+/// Safe: it accesses nothing (R-Provenance clause 3).
+#[builtin]
+pub fn ptr_tag_of<T, r>(p: Ptr<T> in r) -> usize;
+
+/// The null pointer: address 0, no provenance, of the region the context expects (`_`
+/// otherwise); `ptr_null::<T>()`, as Rust's `ptr::null_mut()`.
+///
+/// Safe. An access through it (a read, write, borrow, view, free or resize of its slot), or
+/// through a `ptr_offset` of it, is a `raw` violation (R-Provenance clause 2); test it with
+/// `ptr_is_null`.
+#[builtin]
+pub fn ptr_null<T, r>() -> Ptr<T> in r;
+
+/// Whether `p` is the null pointer `ptr_null` answers, its mark bits ignored; Rust's `is_null`,
+/// which does not ignore them.
+///
+/// Safe: it accesses nothing (R-Provenance clause 2).
+#[builtin]
+pub fn ptr_is_null<T, r>(p: Ptr<T> in r) -> Bool;
+
+/// The pointer at address `a` into memory C owns, the null pointer for 0; `ptr_from_addr::<T>(a)`,
+/// as Rust's `ptr::with_exposed_provenance_mut`.
+///
+/// Safe, as only an access through it is unsafe. It reaches no Weir allocation, so no region
+/// check applies to it and no integer becomes a pointer into a Weir region (R-Provenance clause
+/// 4). The interpreter holds no memory C owns: there a nonzero one is an opaque handle a linked
+/// extern's model hands out and takes back, and an access through it is a `raw` violation.
+#[builtin]
+pub fn ptr_from_addr<T>(a: usize) -> Ptr<T> in foreign;
+
+/// The pointer to element 0 of the view `s`, shared or mutable; Rust's `as_ptr` and
+/// `as_mut_ptr`.
+///
+/// Safe: it accesses nothing. The pointer has the view's provenance (R-Provenance clause 1), and
+/// a later access through it is `unsafe` and held to the view's loan as any raw access is.
+#[builtin]
+pub fn slice_ptr<T, r>(s: &Slice<T> in r) -> Ptr<T> in r;
+
+/// The bytes `b` as storage of the region of the allocator whose clause this is, answered as a
+/// pointer to the first; what an allocator over storage of its own (`std::alloc::FixedBuffer`)
+/// makes its blocks of. Rust has no equivalent: a buffer's `as_mut_ptr`, made allocator storage.
+///
+/// `unsafe`, and written only in a clause of an `Alloc` or `Free` handler with a region of its
+/// own (no `region c`), else R-UnsafeScope (clause 10). `b` is written `&mut` of a place under a
+/// field of `self` (`&mut *self.buf`), or a local every `let` of which binds such a borrow, else
+/// R-Store; the handler uses that field elsewhere only under `&`, and the instance holds a loan
+/// of it for its life (R-Loan). The blocks carved from it with `mem_from_ptr` are the clause's
+/// obligation (systems.md §3.8 **block**).
+#[builtin]
+pub fn bytes_storage<r>(b: &mut [u8]) -> Ptr<u8> in r;
+
+/// The address of the block `m`, which stays a block; `mem_ptr(&m)`, as Rust's `NonNull::as_ptr`
+/// on the block an allocator answered.
+///
+/// `unsafe`: the pointer reaches the block's bytes while `m` still owns them, so what is read or
+/// written through it, and that nothing uses it once `m` is freed, are the caller's obligation
+/// (the `raw` monitor checks the accesses). `m` may be a `&Mem` or `&mut Mem`.
+#[builtin]
+pub fn mem_ptr<r>(m: &Mem in r) -> Ptr<u8> in r;
+
+/// Consumes the block `m` and answers its address, as Rust's `Box::into_raw` does for a box:
+/// giving its bytes back is now the `unsafe` code's.
+///
+/// `unsafe`. The block is no longer linear: the code must hand it back exactly once, as a block
+/// rebuilt with `mem_from_ptr` of its size, or the bytes stay out of every allocator (systems.md
+/// §3.8 **block**).
+#[builtin]
+pub fn mem_into_ptr<r>(m: Mem in r) -> Ptr<u8> in r;
+
+/// The block of `n` bytes at `p`, asserting the caller owns them and hands them out once; Rust's
+/// `NonNull::slice_from_raw_parts`.
+///
+/// `unsafe`. `p` and `n` are an allocator's own bytes (from `bytes_storage`) or a block it took
+/// back with `mem_into_ptr`; bytes outside one live storage block, and a second block of the
+/// same bytes where both are placed, are `raw` violations (systems.md §3.8 **block**). A block a
+/// handler's `alloc` returns that is smaller or less aligned than the request halts the run where
+/// it becomes storage (R-UnsafeScope clause 9).
+#[builtin]
+pub fn mem_from_ptr<r>(p: Ptr<u8> in r, n: usize) -> Mem in r;
+
+/// `T`'s size and alignment, `layout_of::<T>()`, as Rust's `Layout::new::<T>()`.
+///
+/// `unsafe`, as every maker of a `Layout` is (R-UnsafeScope clause 11), though it asserts
+/// nothing: what `size_of` and `align_of` answer, `align(N)` included (W-Align clause 2), which
+/// are safe.
+#[builtin]
+pub fn layout_of<T>() -> Layout;
+
+/// The layout of `n` consecutive `T`s, `layout_array::<T>(n)`, as Rust's `Layout::array::<T>(n)`.
+///
+/// `unsafe` (R-UnsafeScope clause 11). Where Rust answers an error on overflow, the size
+/// saturates at `usize::MAX`, so an allocation of it fails and never answers a small block.
+#[builtin]
+pub fn layout_array<T>(n: usize) -> Layout;
+
+/// The layout of `size` bytes aligned to `align`, as Rust's `Layout::from_size_align_unchecked`.
+///
+/// `unsafe`: it asserts that `align` is a power of two and that `size` rounded up to it fits an
+/// `isize`, the facts every allocator trusts of a `Layout` (R-UnsafeScope clause 11); the `raw`
+/// monitor checks the assertion where it is made (systems.md §3.8 **block**).
+#[builtin]
+pub fn layout_new(size: usize, align: usize) -> Layout;

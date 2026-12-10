@@ -325,6 +325,39 @@ fn std_const_fns_run_only_their_own_module() {
     assert!(fails.is_empty(), "{}", fails.join("\n"));
 }
 
+/// Every built-in method the surface finds on a built-in type (`surface::builtin_methods`) has a
+/// `#[builtin]` declaration in std, its documentation (surface.md §3 "Built-in declarations");
+/// S-Builtin holds each declaration to a method the surface finds on its `impl`'s type.
+fn builtin_methods_are_declared() {
+    use weir::surface::{ast, parse};
+    use weir::syntax::FileId;
+    const HEADS: [&str; 24] = [
+        "Int", "u8", "u16", "u32", "u64", "usize", "i8", "i16", "i32", "i64", "isize", "f32",
+        "f64", "char", "Simd", "Mask", "Option", "Arena", "Tracked", "Pool", "Str", "Bytes",
+        "Atomic", "Mutex",
+    ];
+    let mut declared = std::collections::BTreeSet::new();
+    for m in modules() {
+        let text = std::fs::read_to_string(Path::new(ROOT).join(&m)).expect("read std module");
+        let (node, _) = parse::parse(FileId::ENTRY, &text);
+        let file =
+            parse::build(FileId::ENTRY, &text, &node).unwrap_or_else(|e| panic!("{m}: {e:?}"));
+        for item in &file.items {
+            if let ast::ItemKind::Impl(imp) = &item.kind {
+                declared.extend(imp.builtins.iter().map(|b| b.name.name.clone()));
+            }
+        }
+    }
+    let missing: std::collections::BTreeSet<&str> = (HEADS.iter())
+        .flat_map(|h| weir::surface::builtin_methods(h))
+        .filter(|m| !declared.contains(*m))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "built-in methods no `#[builtin]` method of std declares: {missing:?}"
+    );
+}
+
 /// Every method and const of a prelude type is `pub`, with its entry in the committed `.iface`
 /// of its module, where a program's names find it (decision 8700); and no std file writes a
 /// reserved identifier, so a program builds std's trees without scanning for one
@@ -1542,7 +1575,7 @@ struct Case<'p> {
 }
 
 /// The checks over the whole, by name.
-const WHOLE: [(&str, fn()); 24] = [
+const WHOLE: [(&str, fn()); 25] = [
     ("std_items_have_doc_comments", std_items_have_doc_comments),
     (
         "std_search_index_lands_on_its_pages",
@@ -1559,6 +1592,7 @@ const WHOLE: [(&str, fn()); 24] = [
         std_prelude_items_are_in_their_ifaces,
     ),
     ("num_module_is_generated", num_module_is_generated),
+    ("builtin_methods_are_declared", builtin_methods_are_declared),
     (
         "record_layouts_match_the_device",
         record_layouts_match_the_device,

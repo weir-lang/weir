@@ -1110,7 +1110,7 @@ impl<'a> Fmt<'a> {
                         }
                         self.row(n, end)
                     }
-                    K::OnAbortAttr | K::TestAttr => {
+                    K::OnAbortAttr | K::TestAttr | K::BuiltinAttr => {
                         after = Some(Doc::Hard(false));
                         self.node(n)
                     }

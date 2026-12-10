@@ -222,24 +222,27 @@ fn iter_fix(m: &ast::Ident, args: usize, applicable: bool) -> EditFix {
     EditFix::one(title, applicable, at, "iter().".to_string())
 }
 
-/// The built-in a method call `x.m(…)` spells with `x` itself first (surface.md §10), when the
-/// type of `x` through every `&`, `base`, is one the built-in takes or is still open: an `Option`
-/// for `unwrap` and `expect`, a number or a `char` for the conversions (which Core W judges: a
+/// The built-ins a method call `x.m(…)` spells with `x` itself first (surface.md §10), by
+/// method name: what `receiver_builtin` dispatches on and `builtin_methods` lists.
+const RECEIVER_BUILTINS: [(&str, Builtin); 9] = [
+    ("unwrap", Builtin::Unwrap),
+    ("expect", Builtin::Expect),
+    ("wrap", Builtin::Convert(ConvertOp::Wrap)),
+    ("sat", Builtin::Convert(ConvertOp::Sat)),
+    ("nearest", Builtin::Convert(ConvertOp::Nearest)),
+    ("alloc_ref", Builtin::AllocRef),
+    ("leak_ref", Builtin::LeakRef),
+    ("gen_new", Builtin::Gen(GenOp::New)),
+    ("free_node", Builtin::Gen(GenOp::Free)),
+];
+
+/// The built-in of `RECEIVER_BUILTINS` a method call `x.m(…)` spells, when the type of `x`
+/// through every `&`, `base`, is one the built-in takes or is still open: an `Option` for
+/// `unwrap` and `expect`, a number or a `char` for the conversions (which Core W judges: a
 /// `char` takes none of them, R-Convert), an owner for the region built-ins.
 /// On any other type `m` is that type's own method.
 fn receiver_builtin(method: &str, base: &ITy) -> Option<Builtin> {
-    let b = match method {
-        "unwrap" => Builtin::Unwrap,
-        "expect" => Builtin::Expect,
-        "wrap" => Builtin::Convert(ConvertOp::Wrap),
-        "sat" => Builtin::Convert(ConvertOp::Sat),
-        "nearest" => Builtin::Convert(ConvertOp::Nearest),
-        "alloc_ref" => Builtin::AllocRef,
-        "leak_ref" => Builtin::LeakRef,
-        "gen_new" => Builtin::Gen(GenOp::New),
-        "free_node" => Builtin::Gen(GenOp::Free),
-        _ => return None,
-    };
+    let &(_, b) = RECEIVER_BUILTINS.iter().find(|(m, _)| *m == method)?;
     let takes = match b {
         Builtin::Unwrap | Builtin::Expect => matches!(base, ITy::Named(n, ..) if n == "Option"),
         Builtin::Convert(_) => {
@@ -257,12 +260,15 @@ fn receiver_builtin(method: &str, base: &ITy) -> Option<Builtin> {
 /// by the built-in's own name: one typed over the fixed-width integers or the unsigned ones
 /// (`Sig::t`), or a `checked_*` or `saturating_*` one, typed over `Int` too (decision 4305).
 fn int_method(method: &str) -> Option<Builtin> {
-    Builtin::from_name(method).filter(|b| {
-        b.spec()
-            .sig
-            .is_some_and(|s| matches!(s.t, TyClass::Fixed | TyClass::Unsigned))
-            || int_receiver_method(*b)
-    })
+    Builtin::from_name(method).filter(|&b| is_int_method(b))
+}
+
+/// Whether `b` is an integer method built-in (`int_method`).
+fn is_int_method(b: Builtin) -> bool {
+    b.spec()
+        .sig
+        .is_some_and(|s| matches!(s.t, TyClass::Fixed | TyClass::Unsigned))
+        || int_receiver_method(b)
 }
 
 /// Whether integer method built-in `b` also takes an `Int` receiver: `checked_*` and
@@ -281,33 +287,109 @@ fn int_receiver_method(b: Builtin) -> bool {
     )
 }
 
-/// The float built-in a method call on an `f32` or `f64` spells, with the receiver first
+/// The float built-ins a method call on an `f32` or `f64` spells, with the receiver first
 /// (systems.md §1.7).
+const FLOAT_METHODS: [(&str, FloatOp); 11] = [
+    ("abs", FloatOp::Abs),
+    ("sqrt", FloatOp::Sqrt),
+    ("floor", FloatOp::Floor),
+    ("ceil", FloatOp::Ceil),
+    ("trunc", FloatOp::Trunc),
+    ("round", FloatOp::Round),
+    ("mul_add", FloatOp::MulAdd),
+    ("min", FloatOp::Min),
+    ("max", FloatOp::Max),
+    ("is_nan", FloatOp::IsNan),
+    ("to_bits", FloatOp::ToBits),
+];
+
 fn float_method(method: &str) -> Option<FloatOp> {
-    Some(match method {
-        "abs" => FloatOp::Abs,
-        "sqrt" => FloatOp::Sqrt,
-        "floor" => FloatOp::Floor,
-        "ceil" => FloatOp::Ceil,
-        "trunc" => FloatOp::Trunc,
-        "round" => FloatOp::Round,
-        "mul_add" => FloatOp::MulAdd,
-        "min" => FloatOp::Min,
-        "max" => FloatOp::Max,
-        "is_nan" => FloatOp::IsNan,
-        "to_bits" => FloatOp::ToBits,
-        _ => return None,
-    })
+    (FLOAT_METHODS.iter())
+        .find(|(m, _)| *m == method)
+        .map(|&(_, op)| op)
 }
 
-/// The built-in a method call on an `Atomic` (or a borrow of one) spells, with `&x` first
-/// (`into_inner` takes `x` itself): the op's name without its `atomic_` prefix.
+/// The byte built-ins a method of a `Str` (`true`) or a byte view (`false`) spells, with the
+/// receiver first.
+const VIEW_METHODS: [(&str, bool, BytesOp); 9] = [
+    ("len", true, BytesOp::StrLen),
+    ("byte", true, BytesOp::StrByte),
+    ("as_bytes", true, BytesOp::StrBytes),
+    ("len", false, BytesOp::Len),
+    ("get", false, BytesOp::Get),
+    ("set", false, BytesOp::Put),
+    ("put_str", false, BytesOp::PutStr),
+    ("put_bytes", false, BytesOp::PutBytes),
+    ("copy_from_slice", false, BytesOp::Copy),
+];
+
+/// The method of an `Atomic` (or a borrow of one) for atomic op `op`, with `&x` first
+/// (`into_inner` takes `x` itself): the op's name without its `atomic_` prefix; `atomic(v)`
+/// makes one and is no method.
+fn atomic_method_name(op: AtomicOp) -> Option<&'static str> {
+    (op != AtomicOp::New).then(|| op.name().strip_prefix("atomic_").unwrap_or(op.name()))
+}
+
 fn atomic_method(method: &str) -> Option<Builtin> {
     (AtomicOp::ALL.iter().copied())
-        .find(|op| {
-            *op != AtomicOp::New && op.name().strip_prefix("atomic_").unwrap_or(op.name()) == method
-        })
+        .find(|&op| atomic_method_name(op) == Some(method))
         .map(Builtin::Atomic)
+}
+
+/// The built-in methods the surface finds on a receiver of the type named `head` (`Int`,
+/// `u8`…`isize`, `f32`, `f64`, `char`, `Simd`, `Mask`, `Option`, `Arena`, `Tracked`, `Pool`,
+/// `Str`, `Bytes`, `Atomic`, `Mutex`), from the tables `builtin_method` dispatches on: what a
+/// `#[builtin]` method of an `impl` of `head` may declare (surface.md §3 "Built-in
+/// declarations"). A name is listed where the surface finds it; Core W may still refuse the
+/// receiver (`carryless_mul` on a signed integer, `gen_new` on an arena).
+pub fn builtin_methods(head: &str) -> Vec<&'static str> {
+    let receiver = |pick: fn(Builtin) -> bool| {
+        (RECEIVER_BUILTINS.iter())
+            .filter(move |&&(_, b)| pick(b))
+            .map(|&(m, _)| m)
+    };
+    let convert = || receiver(|b| matches!(b, Builtin::Convert(_)));
+    let ints = |all: bool| {
+        (Builtin::all())
+            .filter(move |&b| is_int_method(b) && (all || int_receiver_method(b)))
+            .map(Builtin::name)
+    };
+    let floats = || FLOAT_METHODS.iter().map(|&(m, _)| m);
+    let view = |on_str: bool| {
+        (VIEW_METHODS.iter())
+            .filter(move |&&(_, s, _)| s == on_str)
+            .map(|&(m, _, _)| m)
+    };
+    let vector = |mask: bool| {
+        (super::simd::VECTOR_METHODS.iter())
+            .filter(move |&&(k, _, _)| k == mask)
+            .map(|&(_, m, _)| m)
+    };
+    match head {
+        "Int" => ints(false).chain(convert()).collect(),
+        "f32" | "f64" => floats().chain(convert()).collect(),
+        "char" => convert().collect(),
+        "Simd" => (vector(false)
+            .chain(ints(true))
+            .chain(floats())
+            .chain(convert()))
+        .collect(),
+        "Mask" => vector(true).collect(),
+        "Option" => receiver(|b| matches!(b, Builtin::Unwrap | Builtin::Expect)).collect(),
+        "Arena" | "Tracked" | "Pool" => {
+            receiver(|b| matches!(b, Builtin::AllocRef | Builtin::LeakRef | Builtin::Gen(_)))
+                .collect()
+        }
+        "Str" => view(true).collect(),
+        "Bytes" => view(false).collect(),
+        "Atomic" => AtomicOp::ALL
+            .iter()
+            .filter_map(|&op| atomic_method_name(op))
+            .collect(),
+        "Mutex" => vec!["with_lock"],
+        _ if IntTy::from_name(head).is_some() => ints(true).chain(convert()).collect(),
+        _ => Vec::new(),
+    }
 }
 
 impl BodyLowerer<'_> {
@@ -724,25 +806,26 @@ impl BodyLowerer<'_> {
             return self.error_node(span);
         }
         // Extract callee name / path; `unseen` a root-module item's name written in another
-        // module that does not resolve it, which no item lookup below may take.
-        let (callee_name, is_path_variant, unseen) = match &callee.kind {
+        // module that does not resolve it, which no item lookup below may take; `resolved` a
+        // name an item lookup gave, a `#[builtin]` declaration's included.
+        let (callee_name, is_path_variant, unseen, resolved) = match &callee.kind {
             ast::ExprKind::Name(id) => {
                 if self.use_local(id).is_some() || is_expr_form(&id.name) {
-                    (id.name.clone(), false, false)
+                    (id.name.clone(), false, false, false)
                 } else if let Some(core) = self.env.lookup_in_file(id.span.file, id) {
-                    (core, false, false)
+                    (core, false, false, true)
                 } else if self.env.report.ambiguous_at(id.span) {
                     return self.error_node(span);
                 } else {
                     let unseen = self.env.scope.root_item_unseen(id.span.file, &id.name);
-                    (id.name.clone(), false, unseen)
+                    (id.name.clone(), false, unseen, false)
                 }
             }
             ast::ExprKind::Path(path) => {
                 if let Some((_, vname)) = self.resolve_variant_path(path) {
-                    (vname, true, false)
+                    (vname, true, false, false)
                 } else if let Some(last) = self.resolve_item_path(path) {
-                    (last.name, false, false)
+                    (last.name, false, false, true)
                 } else {
                     return self.error_node(span);
                 }
@@ -852,8 +935,24 @@ impl BodyLowerer<'_> {
                 expected,
             );
         }
-        // 3. Built-in
-        if let Some(b) = Builtin::from_name(&callee_name) {
+        // 3. Built-in: the one a `#[builtin]` declaration the name resolved to declares, or by
+        // its bare name one `std::prelude` declares (surface.md §3 "Built-in declarations").
+        let builtin = match resolved {
+            true => self.env.decls.builtin_fn(&callee_name),
+            false => Builtin::from_name(&callee_name).filter(|_| {
+                crate::stdlib::builtin_home(&callee_name) == Some(crate::stdlib::PRELUDE)
+            }),
+        };
+        if let Some(b) = builtin {
+            // A bare prelude built-in's use, for hover, when `std::prelude` is loaded.
+            if let ast::ExprKind::Name(id) = &callee.kind
+                && !resolved
+                && let Some(f) =
+                    (self.env.scope).file_of_module(&[crate::stdlib::NAME, crate::stdlib::PRELUDE])
+            {
+                let core = self.env.scope.mangle(f, &callee_name);
+                self.env.nav.record_use(id.span, Target::Item(core));
+            }
             // `replace(&mut v[i], x)` on a view element is the view's own replace.
             if b == Builtin::Replace
                 && targs.is_none()
@@ -2453,15 +2552,12 @@ impl BodyLowerer<'_> {
             ("swap" | "insert" | "remove" | "swap_remove", Shape::Buf { .. }) => {
                 Some((MethodBuiltin::Buf, mutable))
             }
-            ("len", Shape::Str) => bytes(BytesOp::StrLen),
-            ("len", Shape::Bytes(_)) => bytes(BytesOp::Len),
-            ("byte", Shape::Str) => bytes(BytesOp::StrByte),
-            ("as_bytes", Shape::Str) => bytes(BytesOp::StrBytes),
-            ("get", Shape::Bytes(_)) => bytes(BytesOp::Get),
-            ("set", Shape::Bytes(_)) => bytes(BytesOp::Put),
-            ("put_str", Shape::Bytes(_)) => bytes(BytesOp::PutStr),
-            ("put_bytes", Shape::Bytes(_)) => bytes(BytesOp::PutBytes),
-            ("copy_from_slice", Shape::Bytes(_)) => bytes(BytesOp::Copy),
+            (_, shape @ (Shape::Str | Shape::Bytes(_))) => {
+                let on_str = shape == Shape::Str;
+                (VIEW_METHODS.iter())
+                    .find(|&&(name, s, _)| name == m && s == on_str)
+                    .and_then(|&(_, _, op)| bytes(op))
+            }
             ("with_lock", Shape::Mutex) => Some((MethodBuiltin::WithLock, shared)),
             (_, Shape::Atomic) => atomic_method(m).map(|b| match b {
                 Builtin::Atomic(AtomicOp::IntoInner) => (MethodBuiltin::Call(b), None),

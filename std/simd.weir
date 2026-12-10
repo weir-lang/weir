@@ -1,0 +1,307 @@
+//! Vectors: `Simd<T, N>` and `Mask<T, N>`, and the operations the compiler implements on them
+//! (systems.md §18, design decision 71). Each lane operation means exactly what the scalar one
+//! means (systems.md §1.3, §1.7), so a vector program runs lane by lane in the interpreter and
+//! as one LLVM vector instruction natively. The types and their methods are built in: a program
+//! names them with no `use`, and a user method of the same name on another type is unaffected.
+//!
+//! - Construction is a path on `Simd`, the vector type written in the path or taken from the
+//!   expected type: `Simd::splat(x)` (every lane `x`), `Simd::<u32, 4>::from_array([1, 2, 3,
+//!   4])` (lane `k` element `k`; a `[u8; N]` table gives a `Simd<u8, N>`), and the lane-wise
+//!   conversions `Simd::<f32, 4>::from(v)` and `Simd::<u8, 4>::try_from(v)` (an `Option`, `None`
+//!   when any lane does not fit; R-Convert clause 6).
+//! - `Simd::<T, N>::load(s, i)` reads lanes `i .. i + N` of a `&Slice<T>`, `Simd::store(s, i,
+//!   v)` writes them through a `&mut Slice<T>`: with no `Panic` in scope the call must prove
+//!   `i + N <= s.len` (R-EntryFact), under one it panics `"vector out of bounds"`
+//!   (R-PanicSite). Over a byte view, `Simd::<u8, N>::load(b, i)` is the byte window
+//!   `load_le::<Simd<u8, N>>(b, i)`; a wider lane names its byte order,
+//!   `load_le::<Simd<u32, 4>>(b, at)` or `load_be` (decision 7410).
+//! - The operators work lane by lane: `+ - *` trap under `Panic` when any lane overflows,
+//!   `+% -% *%` wrap, `& | ^ !` and the shifts `<<`/`>>` by one amount (`v >> 4`) or a vector of
+//!   them. A comparison is a method giving a `Mask` (`a.simd_lt(b)`); `==` and `<` on vectors
+//!   are refused. A `Mask` feeds `select` and the queries on it.
+//!
+//! The Core W names (`simd_splat::<Simd<i32, 4>>(x)`, `mask_bits(m)`, …) are callable as well.
+//! Not built: `shuffle`, lane-wise integer `min`/`max`, a float `reduce_mul`, a `Mask`'s `|`
+//! and `&`; `checked_*`, `/` and `%` are not lane-wise (W-Type).
+
+/// `N` lanes of `T`, as Rust's `std::simd::Simd<T, N>`: `T` a fixed-width integer or float type
+/// (not `Int` nor `Bool`), `N` a power of two with `N * size(T)` at most 64 bytes, an integer
+/// literal or a `usize` `const`. `copy`, laid out as `N * size(T)` bytes aligned to its size
+/// (an LLVM `<N x T>`). Its methods are below; a float vector also takes the float methods and an
+/// integer vector the integer ones, lane by lane.
+#[builtin]
+pub type Simd<T, N>;
+
+/// One boolean per lane of a `Simd<T, N>`, as Rust's `std::simd::Mask`: what a lane comparison
+/// gives, consumed by `select` and the queries below. `T` only fixes its width (`<N x i1>` in
+/// registers, lanes of all ones or zeros in memory). There is no path on `Mask`.
+#[builtin]
+pub type Mask<T, N>;
+
+impl<T, N> Simd<T, N> {
+    /// Lane `k`, `k` a `usize` the facts prove below `N` (R-EntryFact): Core W
+    /// `simd_lane(v, k)`; Rust's `v[k]`. Performs nothing.
+    #[builtin]
+    pub fn lane(self, k: usize) -> T;
+
+    /// `self` with lane `k` replaced by `x`, `k` proved below `N` (R-EntryFact): Core W
+    /// `simd_with_lane(v, k, x)`; Rust's `v[k] = x` on a copy. Performs nothing.
+    #[builtin]
+    pub fn with_lane(self, k: usize, x: T) -> Simd<T, N>;
+
+    /// Whether each lane equals `other`'s (a NaN lane is unequal): Core W `simd_eq`; Rust's
+    /// `simd_eq`. Performs nothing.
+    #[builtin]
+    pub fn simd_eq(self, other: Simd<T, N>) -> Mask<T, N>;
+
+    /// Whether each lane is below `other`'s (a NaN lane is unordered, so false): Core W
+    /// `simd_lt`; Rust's `simd_lt`. Performs nothing.
+    #[builtin]
+    pub fn simd_lt(self, other: Simd<T, N>) -> Mask<T, N>;
+
+    /// Whether each lane is at most `other`'s (NaN unordered): Core W `simd_le`; Rust's
+    /// `simd_le`. Performs nothing.
+    #[builtin]
+    pub fn simd_le(self, other: Simd<T, N>) -> Mask<T, N>;
+
+    /// Whether each lane is above `other`'s (NaN unordered): Core W `simd_gt`; Rust's
+    /// `simd_gt`. Performs nothing.
+    #[builtin]
+    pub fn simd_gt(self, other: Simd<T, N>) -> Mask<T, N>;
+
+    /// Whether each lane is at least `other`'s (NaN unordered): Core W `simd_ge`; Rust's
+    /// `simd_ge`. Performs nothing.
+    #[builtin]
+    pub fn simd_ge(self, other: Simd<T, N>) -> Mask<T, N>;
+
+    /// The sum of float lanes, combined pairwise (lane `k` with lane `k + N/2`, halving to one
+    /// lane), so it is one value on every target: Core W `simd_reduce_add`; Rust's
+    /// `reduce_sum`. On integer lanes it is `S-Type`: write `reduce_wrapping_add`, the same
+    /// built-in. Performs nothing.
+    #[builtin]
+    pub fn reduce_add(self) -> T;
+
+    /// The wrapping sum of integer lanes, as `+%` adds: Core W `simd_reduce_add`, the built-in
+    /// `reduce_add` is, under the name integer lanes take (on float lanes it is `S-Type`);
+    /// Rust's `reduce_sum`. Performs nothing.
+    #[builtin]
+    pub fn reduce_wrapping_add(self) -> T;
+
+    /// The least lane, pairwise; on floats IEEE `minimumNumber` (`fmin`): Core W
+    /// `simd_reduce_min`; Rust's `reduce_min`. Performs nothing.
+    #[builtin]
+    pub fn reduce_min(self) -> T;
+
+    /// The greatest lane, pairwise; on floats IEEE `maximumNumber` (`fmax`): Core W
+    /// `simd_reduce_max`; Rust's `reduce_max`. Performs nothing.
+    #[builtin]
+    pub fn reduce_max(self) -> T;
+
+    /// The bitwise AND of integer lanes: Core W `simd_reduce_and`; Rust's `reduce_and`.
+    /// Performs nothing.
+    #[builtin]
+    pub fn reduce_and(self) -> T;
+
+    /// The bitwise OR of integer lanes: Core W `simd_reduce_or`; Rust's `reduce_or`. Performs
+    /// nothing.
+    #[builtin]
+    pub fn reduce_or(self) -> T;
+
+    /// The bitwise XOR of integer lanes: Core W `simd_reduce_xor`; Rust's `reduce_xor`.
+    /// Performs nothing.
+    #[builtin]
+    pub fn reduce_xor(self) -> T;
+
+    /// The lanes in reverse order: Core W `simd_reverse`; Rust's `reverse`. Performs nothing.
+    #[builtin]
+    pub fn reverse(self) -> Simd<T, N>;
+
+    /// On a `Simd<u8, N>` of indices (`N >= 16`), lane `k` is lane `self[k] & 15` of `table`'s
+    /// 16 lanes beside lane `k` (a `Simd<u8, 16>` table serves every lane): the receiver is
+    /// always the indices. Core W `simd_lookup16`; `pshufb`/`tbl`, Rust's `swizzle_dyn`.
+    /// Performs nothing.
+    #[builtin]
+    pub fn lookup16<M>(self, table: Simd<u8, M>) -> Simd<u8, N>;
+
+    /// On `Simd<i16, N>` vectors, the `N / 2` lanes `M` of `i32`, lane `k` being
+    /// `a[2k] * b[2k] + a[2k+1] * b[2k+1]`, wrapping (decision 7515): Core W `simd_madd`;
+    /// `pmaddwd`. Performs nothing.
+    #[builtin]
+    pub fn madd<M>(self, other: Simd<T, N>) -> Simd<i32, M>;
+
+    /// On a `Simd<u8, N>` receiver by `Simd<i8, N>` multipliers, the `N / 2` lanes `M` of
+    /// `i16`, each pair's product sum clamped to `i16` (decision 7515): Core W
+    /// `simd_saturating_madd`; `pmaddubsw`. Performs nothing.
+    #[builtin]
+    pub fn saturating_madd<M>(self, other: Simd<i8, N>) -> Simd<i16, M>;
+
+    /// The `[T; N]` of the lanes: Core W `simd_to_array`; Rust's `to_array`. Performs nothing.
+    #[builtin]
+    pub fn to_array(self) -> [T; N];
+
+    /// The vector's bytes (lanes end to end, little-endian) read as the vector type `V`, of
+    /// the same size and no `Mask` (W-Type): Core W `simd_bitcast<V>`; Rust's `transmute`.
+    /// Performs nothing.
+    #[builtin]
+    pub fn bitcast<V>(self) -> V;
+
+    /// Each integer lane clamped to `[MIN, MAX]` after adding `other`'s: Core W
+    /// `saturating_add` lane by lane; Rust's `saturating_add`. Performs nothing.
+    #[builtin]
+    pub fn saturating_add(self, other: Simd<T, N>) -> Simd<T, N>;
+
+    /// Each integer lane minus `other`'s, clamped: Core W `saturating_sub` lane by lane; Rust's
+    /// `saturating_sub`. Performs nothing.
+    #[builtin]
+    pub fn saturating_sub(self, other: Simd<T, N>) -> Simd<T, N>;
+
+    /// Each integer lane times `other`'s, clamped: Core W `saturating_mul` lane by lane.
+    /// Performs nothing.
+    #[builtin]
+    pub fn saturating_mul(self, other: Simd<T, N>) -> Simd<T, N>;
+
+    /// The set bits of each integer lane: Core W `count_ones` lane by lane; Rust's
+    /// `count_ones`. Performs nothing.
+    #[builtin]
+    pub fn count_ones(self) -> Simd<T, N>;
+
+    /// The leading zero bits of each integer lane (the width for a zero): Core W
+    /// `leading_zeros` lane by lane; Rust's `leading_zeros`. Performs nothing.
+    #[builtin]
+    pub fn leading_zeros(self) -> Simd<T, N>;
+
+    /// The trailing zero bits of each integer lane (the width for a zero): Core W
+    /// `trailing_zeros` lane by lane; Rust's `trailing_zeros`. Performs nothing.
+    #[builtin]
+    pub fn trailing_zeros(self) -> Simd<T, N>;
+
+    /// Each integer lane's bytes reversed: Core W `swap_bytes` lane by lane; Rust's
+    /// `swap_bytes`. Performs nothing.
+    #[builtin]
+    pub fn swap_bytes(self) -> Simd<T, N>;
+
+    /// Each integer lane's bits rotated left by `n`'s lane modulo the width: Core W
+    /// `rotate_left` lane by lane; Rust's `rotate_left`. Performs nothing.
+    #[builtin]
+    pub fn rotate_left(self, n: Simd<T, N>) -> Simd<T, N>;
+
+    /// Each integer lane's bits rotated right by `n`'s lane modulo the width: Core W
+    /// `rotate_right` lane by lane; Rust's `rotate_right`. Performs nothing.
+    #[builtin]
+    pub fn rotate_right(self, n: Simd<T, N>) -> Simd<T, N>;
+
+    /// The high half of each lane's exact product with `other`'s at twice the width (signed
+    /// for signed lanes; the low half is `*%`): Core W `mul_high` lane by lane, decision 4330.
+    /// Performs nothing.
+    #[builtin]
+    pub fn mul_high(self, other: Simd<T, N>) -> Simd<T, N>;
+
+    /// On unsigned lanes only (signed is W-Type), the low half of each lane's carry-less
+    /// (GF(2)) product with `other`'s: Core W `carryless_mul` lane by lane (decision 7421);
+    /// `pclmulqdq`/`pmull`. Performs nothing.
+    #[builtin]
+    pub fn carryless_mul(self, other: Simd<T, N>) -> Simd<T, N>;
+
+    /// Each float lane's magnitude: Core W `fabs` lane by lane; Rust's `abs`. Performs nothing.
+    #[builtin]
+    pub fn abs(self) -> Simd<T, N>;
+
+    /// Each float lane's square root, correctly rounded: Core W `fsqrt` lane by lane; Rust's
+    /// `sqrt`. Performs nothing.
+    #[builtin]
+    pub fn sqrt(self) -> Simd<T, N>;
+
+    /// Each float lane rounded down: Core W `ffloor` lane by lane; Rust's `floor`. Performs
+    /// nothing.
+    #[builtin]
+    pub fn floor(self) -> Simd<T, N>;
+
+    /// Each float lane rounded up: Core W `fceil` lane by lane; Rust's `ceil`. Performs
+    /// nothing.
+    #[builtin]
+    pub fn ceil(self) -> Simd<T, N>;
+
+    /// Each float lane rounded toward zero: Core W `ftrunc` lane by lane; Rust's `trunc`.
+    /// Performs nothing.
+    #[builtin]
+    pub fn trunc(self) -> Simd<T, N>;
+
+    /// Each float lane rounded to nearest, ties away from zero: Core W `fround` lane by lane;
+    /// Rust's `round`. Performs nothing.
+    #[builtin]
+    pub fn round(self) -> Simd<T, N>;
+
+    /// `self * a + b` per float lane, rounded once: Core W `fmul_add` lane by lane; Rust's
+    /// `mul_add`. Performs nothing.
+    #[builtin]
+    pub fn mul_add(self, a: Simd<T, N>, b: Simd<T, N>) -> Simd<T, N>;
+
+    /// The lesser of each pair of float lanes, IEEE `minimumNumber`: Core W `fmin` lane by
+    /// lane; Rust's `simd_min`. Integer vectors have none (compare and `select`). Performs
+    /// nothing.
+    #[builtin]
+    pub fn min(self, other: Simd<T, N>) -> Simd<T, N>;
+
+    /// The greater of each pair of float lanes, IEEE `maximumNumber`: Core W `fmax` lane by
+    /// lane; Rust's `simd_max`. Integer vectors have none. Performs nothing.
+    #[builtin]
+    pub fn max(self, other: Simd<T, N>) -> Simd<T, N>;
+
+    /// Which float lanes are NaN: Core W `fis_nan` lane by lane, giving a `Mask`; Rust's
+    /// `is_nan`. Performs nothing.
+    #[builtin]
+    pub fn is_nan(self) -> Mask<T, N>;
+
+    /// Each float lane's bits, as the unsigned lanes `U` of its width (`u32` for `f32`, `u64`
+    /// for `f64`): Core W `fto_bits` lane by lane; Rust's `to_bits`. Performs nothing.
+    #[builtin]
+    pub fn to_bits<U>(self) -> Simd<U, N>;
+
+    /// Each integer lane's low bits (two's complement) as lane type `U`, `N` kept: Core W
+    /// `wrap<S, D>` lane by lane (R-Convert clause 6); Rust's `cast` between integers.
+    /// Performs nothing.
+    #[builtin]
+    pub fn wrap<U>(self) -> Simd<U, N>;
+
+    /// Each lane clamped to integer lane type `U` (from floats truncated toward zero, NaN to
+    /// 0): Core W `sat<S, D>` lane by lane (R-Convert clause 6); Rust's float-to-int `cast`.
+    /// Performs nothing.
+    #[builtin]
+    pub fn sat<U>(self) -> Simd<U, N>;
+
+    /// Each lane rounded to the nearest value of float lane type `U`: Core W
+    /// `nearest<S, D>` lane by lane (R-Convert clause 6); Rust's `cast` to a float. Performs
+    /// nothing.
+    #[builtin]
+    pub fn nearest<U>(self) -> Simd<U, N>;
+}
+
+impl<T, N> Mask<T, N> {
+    /// Lane `k` of `a` where lane `k` is set, else of `b`, both `Simd<T, N>` (W-Type unless
+    /// the mask masks their type): Core W `simd_select(m, a, b)`; Rust's `select`. Performs
+    /// nothing.
+    #[builtin]
+    pub fn select(self, a: Simd<T, N>, b: Simd<T, N>) -> Simd<T, N>;
+
+    /// Whether some lane is set: Core W `mask_any`; Rust's `any`. Performs nothing.
+    #[builtin]
+    pub fn any(self) -> Bool;
+
+    /// Whether every lane is set: Core W `mask_all`; Rust's `all`. Performs nothing.
+    #[builtin]
+    pub fn all(self) -> Bool;
+
+    /// The lanes as bits, lane `k` at bit `k`: Core W `mask_bits`; `pmovmskb`, Rust's
+    /// `to_bitmask`. Performs nothing.
+    #[builtin]
+    pub fn to_bits(self) -> u64;
+
+    /// The lowest set lane, `None` when none is: Core W `mask_first`; Rust's `first_set`.
+    /// Performs nothing.
+    #[builtin]
+    pub fn first_set(self) -> Option<usize>;
+
+    /// The number of set lanes: Core W `mask_count`. Performs nothing.
+    #[builtin]
+    pub fn count(self) -> usize;
+}

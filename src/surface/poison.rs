@@ -80,6 +80,12 @@ fn declared(item: &ast::Item) -> Option<&str> {
         ItemKind::Trait(t) => &t.name,
         ItemKind::Const(c) => &c.name,
         ItemKind::Impl(_) => return None,
+        ItemKind::Builtin(b) => match b.form {
+            ast::BuiltinForm::Fn { .. } => &b.name,
+            ast::BuiltinForm::Type | ast::BuiltinForm::Effect | ast::BuiltinForm::Handler => {
+                return None;
+            }
+        },
     };
     Some(&name.name)
 }

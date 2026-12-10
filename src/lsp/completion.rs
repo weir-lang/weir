@@ -850,8 +850,13 @@ impl Prelude {
                     .push(item(keep(h.name.clone()), Kind::Class, "prelude handler"));
             }
         }
-        p.names
-            .extend(Builtin::all().map(|b| item(b.name(), Kind::Function, "built-in function")));
+        // The built-ins `std::prelude` declares; another needs its home's `use`, which brings
+        // its declaration into scope as any item.
+        p.names.extend(
+            (Builtin::all())
+                .filter(|b| crate::stdlib::builtin_home(b.name()) == Some(crate::stdlib::PRELUDE))
+                .map(|b| item(b.name(), Kind::Function, "built-in function")),
+        );
         p
     }
 }

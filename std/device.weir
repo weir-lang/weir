@@ -1,0 +1,416 @@
+//! The device: the raw descriptor [`Fd`], the device operations `op_*`, the three built-ins that
+//! run one on the calling thread, and the controls of the simulated disk. Ordinary programs never
+//! need it: `std::fs` (files and directories), `std::net` (TCP sockets) and `std::time` (clocks
+//! and sleeps) wrap every op in an effect whose handlers choose how it runs, blocking, evented or
+//! simulated, and `std::rand::OsRandom` reads the device's entropy. Reach for this module to
+//! write such a handler, or a `Loopback` test that drives the simulated disk itself.
+//!
+//! A device op is no value: `op_recv(fd, b)` is written only as the last operand of a runner,
+//! which checks its operands against the op's parameters and answers its *completion*, the
+//! return type each op declares here (mostly `Result<…, Int>`, the `Err` a positive errno). An op
+//! anywhere else is rejected (R-Device clause 9). The op's kind says which runners take it:
+//!
+//! - [`sys_run`] runs it to completion on the calling thread, blocking it, with the root's `Sys`
+//!   in the row (R-Sys): every op but `op_park_timeout`.
+//! - [`sys_try`] tries it once without blocking and answers `None` where it would block: the
+//!   socket ops `op_recv`, `op_send` and `op_accept` (R-Sys clause 5).
+//! - [`sys_run_in`] runs it as `sys_run` does, as an entry of a handler's `Slots` table that a
+//!   `slot_cancel_all` request can end: the socket ops and the waits `op_connect`, `op_poll` and
+//!   `op_timeout` (R-Sys clause 7).
+//! - `std::sched`'s `slot_submit` hands it to the device as an entry of a `cross` handler's table
+//!   and parks the clause's continuation until it completes, with the root's `Reactor` or
+//!   `Loopback` in the row (R-Device): every op but the reads `op_now`, `op_realtime` and
+//!   `op_getrandom`, which are never in flight.
+//!
+//! Every backend runs every op: the interpreter, and native code on io_uring, on epoll and on the
+//! simulated device (`WEIR_DEVICE=sim`). An op submitted with `Loopback` runs on the simulated
+//! network and file tree on every backend, its completion order the program's (R-Device clause
+//! 11). Files are named only beneath a directory descriptor the program was handed (R-Path).
+//!
+//! `disk_unsynced`, `disk_settle` and `disk_lose` read and settle what the simulated disk has not
+//! made durable, as a crash or a failed sync would leave it (R-Device clause 13); they take
+//! `Loopback` and are `std::sim`'s crash and sync-failure faults.
+
+/// A raw descriptor: a socket, a listener, an open file or a directory, made only by an op's
+/// completion (`op_accept`, `op_listen`, `op_connect`, `op_openat`, `op_cwd`, `op_preopen`).
+///
+/// `Fd` is `linear` and not `copy`: it is closed explicitly by `op_close`, which consumes it and
+/// answers the close's error, and a path that loses one is rejected rather than closing it behind
+/// the program's back (R-Path clause 4). Ops borrow it as `&Fd`. A directory descriptor is an
+/// `Fd` too: the path ops resolve beneath it (R-Path), and no op makes one from a path alone, so
+/// the directories code reaches are those it was handed. No `Fd` is made from an integer. Rust's
+/// `OwnedFd`, without the implicit close.
+#[builtin]
+pub type Fd;
+
+/// Runs device op `op` on the calling thread, blocking it until the op completes, and answers
+/// its completion: `sys_run(op_read_at(f, b, off))` is a `pread`.
+///
+/// `T` is the op's completion type. The capability is the root's `Sys`, resolved from the row;
+/// the root row's `block` makes `realtime` reject the call (R-Sys clause 1, R-Residual). It takes
+/// every op but `op_park_timeout`, whose wait only a wake of `slot_submit`'s key cuts short
+/// (R-Device clause 9), and is the only runner of `op_now`, `op_realtime` and `op_getrandom`. A
+/// borrowed operand is lent for the call alone and the call parks no continuation, so it may be
+/// written in any function with `Sys` in scope and in any clause, `tail` clauses included, and
+/// adds no edge (R-Sys clauses 3, 4). An op not yet enabled (a `recv` with nothing to read, an
+/// `accept` with no pending connection) parks the thread until it is; the op's buffer accesses
+/// happen on the calling thread (R-Sys clause 6).
+#[builtin]
+pub fn sys_run<T>(op: T) -> T with Sys;
+
+/// Tries socket op `op` once on the calling thread without blocking: `Some` of its completion
+/// when the device completes it at the call, `None`, changing nothing, when it would block.
+///
+/// `T` is the op's completion type and the capability the root's `Sys` (R-Sys clause 1, so
+/// `realtime` rejects it too: it is still a system call). `op` is `op_recv`, `op_send` or
+/// `op_accept`, which a kernel may answer `EAGAIN` (R-Device clause 9). `None` comes when the op
+/// is not enabled (R-Device clause 10) and, under `weir explore`, once per path for an enabled
+/// one too (the `would-block` choice, core.md §4), so a caller must handle `None` whatever the
+/// device holds (R-Sys clause 5). Borrows only for the call, as [`sys_run`]. A non-blocking
+/// socket's `recv(2)` answering `EWOULDBLOCK`, Rust's `io::ErrorKind::WouldBlock`.
+#[builtin]
+pub fn sys_try<T>(op: T) -> Option<T> with Sys;
+
+/// Runs device op `op` on the calling thread as [`sys_run`] does, as an entry of the handler's
+/// table `t` for the call's duration, so that a cancel request on `t` can end it: `Some` of the
+/// completion, or `None` when the cancel wins.
+///
+/// `t` is a `Slots` field of the handler in whose clause or `finally` the call is written, named
+/// in place as `self.t`, not in a closure; any `Slots` field, whatever its element and kind. `op`
+/// is `op_accept`, `op_connect`, `op_recv`, `op_send`, `op_poll` or `op_timeout`, an op whose
+/// wait a request can end (R-Device clause 9). A `slot_cancel_all` on `t` (made on another
+/// thread, or before the call) answers `None`: at once, without running the op, on a table whose
+/// cancel was already requested; else while the call waits, unless the op is enabled too, when
+/// the device chooses. A `None` acquires what the request released (R-Sys clause 7). The call is
+/// in flight only during itself, and `slot_drop` of the table meanwhile halts (R-Device clause
+/// 8). `std::net::Blocking` runs its network ops so, which is how stopping it ends its blocked
+/// tasks.
+#[builtin]
+pub fn sys_run_in<T, U>(t: &mut Slots<U, once>, op: T) -> Option<T> with Sys;
+
+/// Receives from connection `fd` into `b`: `Ok` of the bytes read, 0 at end of stream (the peer
+/// shut its writing down or closed), or `Err` of an errno.
+///
+/// Enabled once the connection holds bytes or its peer is closed (R-Device clause 10). The count
+/// may be short of `b`'s length; under `weir explore` the `device-short` choice makes it so, and
+/// `device-fault` fails it with `Err(104)` (`ECONNRESET`). Runners: `sys_run`, `sys_try`,
+/// `sys_run_in`, `slot_submit` (R-Device clause 9). `recv(2)`.
+#[builtin]
+pub fn op_recv(fd: &Fd, b: &mut [u8]) -> Result<usize, Int>;
+
+/// Sends `b` on connection `fd`: `Ok` of the bytes sent, or `Err` of an errno (`EPIPE` after this
+/// end shut its writing down).
+///
+/// The count may be short of `b`'s length (`device-short` under `weir explore`), so a caller
+/// loops until all is sent; `device-fault` fails it with `Err(104)`. Runners: `sys_run`,
+/// `sys_try`, `sys_run_in`, `slot_submit` (R-Device clause 9). `send(2)`.
+#[builtin]
+pub fn op_send(fd: &Fd, b: &[u8]) -> Result<usize, Int>;
+
+/// Reads file `fd` at byte offset `off` into `b`: `Ok` of the bytes read, 0 at or past the end of
+/// the file, or `Err` of an errno.
+///
+/// Does not move a file position (there is none). An offset past `i64::MAX` is `EINVAL`. The
+/// count may be short (`device-short`); `device-fault` fails it with `Err(5)` (`EIO`). Runners:
+/// `sys_run`, `slot_submit` (R-Device clause 9); on epoll the device's file pool runs it, since
+/// epoll cannot wait on a regular file. `pread(2)`, Rust's `FileExt::read_at`.
+#[builtin]
+pub fn op_read_at(fd: &Fd, b: &mut [u8], off: usize) -> Result<usize, Int>;
+
+/// Writes `b` to file `fd` at byte offset `off`: `Ok` of the bytes written, or `Err` of an errno.
+///
+/// The write is unsynced until an `op_sync` of the file or the closing `op_close` makes it
+/// durable (core.md §4 *Device disk*). An offset past `i64::MAX` is `EINVAL`. The count may be
+/// short (`device-short`); `device-fault` fails it with `Err(5)`. Runners: `sys_run`,
+/// `slot_submit` (R-Device clause 9). `pwrite(2)`, Rust's `FileExt::write_at`.
+#[builtin]
+pub fn op_write_at(fd: &Fd, b: &[u8], off: usize) -> Result<usize, Int>;
+
+/// Accepts a connection on listener `fd`: `Ok` of the new connection's descriptor, or `Err` of
+/// an errno.
+///
+/// Enabled once the listener has a pending connection (R-Device clause 10); `device-fault` fails
+/// it with `Err(104)`. Runners: `sys_run`, `sys_try`, `sys_run_in`, `slot_submit` (R-Device
+/// clause 9). `accept4(2)`, Rust's `TcpListener::accept`.
+#[builtin]
+pub fn op_accept(fd: &Fd) -> Result<Fd, Int>;
+
+/// Opens a TCP listener on IPv4 address `ip` and port `port` with a pending queue of `backlog`
+/// connections: `Ok` of the listener, or `Err` of an errno.
+///
+/// `ip` holds the first octet in its most significant byte (`0x7f000001u32` is `127.0.0.1`,
+/// `0u32` is `0.0.0.0`). Port 0 binds a port the device picks, which `op_sockname` reads back: the
+/// kernel's on a real backend, the lowest free one from 32768 on the simulated network. A
+/// `backlog` below 1 is `Err(22)` (`EINVAL`). On the simulated network, a one-host network on
+/// `127.0.0.0/8`, an open listener on the same port with the same `ip`, or with either on
+/// `0.0.0.0`, is `Err(98)` (`EADDRINUSE`); a real backend answers the kernel's errno. Runners:
+/// `sys_run`, `slot_submit` (R-Device clause 9). `socket(2)`, `bind(2)` and `listen(2)`, Rust's
+/// `TcpListener::bind`.
+#[builtin]
+pub fn op_listen(ip: u32, port: u16, backlog: Int) -> Result<Fd, Int>;
+
+/// Connects to IPv4 address `ip`, port `port` over TCP: `Ok` of the connection, or `Err` of an
+/// errno.
+///
+/// `ip` as `op_listen`'s; a destination of `0.0.0.0` is `127.0.0.1`, as on Linux, and port 0 is
+/// `Err(22)`. On the simulated network it reaches the open listener on the port bound to `ip`, or
+/// to `0.0.0.0` when `ip` is the host's, and is `Err(111)` (`ECONNREFUSED`) when there is none or
+/// its backlog is full; its own end takes `127.0.0.1` and the lowest free port from 32768.
+/// `device-fault` fails it with `Err(104)`. Runners: `sys_run`, `sys_run_in`, `slot_submit`
+/// (R-Device clause 9). `socket(2)` and `connect(2)`, Rust's `TcpStream::connect`.
+#[builtin]
+pub fn op_connect(ip: u32, port: u16) -> Result<Fd, Int>;
+
+/// Opens the file or directory `path` names beneath directory `dir` with `flags`: `Ok` of its
+/// descriptor, or `Err` of an errno.
+///
+/// `flags` are `READ` 1, `WRITE` 2, `CREATE` 4, `TRUNC` 8, `EXCL` 16 and `DIR` 32; another bit,
+/// no access, `DIR` with a write or creation flag, `CREATE` or `TRUNC` without `WRITE`, or
+/// `EXCL` without `CREATE` is `EINVAL`. A created file has mode `0644` under the umask. The path
+/// resolves component by component beneath `dir` and never leaves it: an absolute path, a `..`
+/// above `dir` or a link whose target leaves it is `EXDEV`, its last link followed (R-Path
+/// clause 2). Runners: `sys_run`, `slot_submit` (R-Device clause 9). `openat2(2)` with
+/// `RESOLVE_BENEATH`, Rust's `OpenOptions::open`.
+#[builtin]
+pub fn op_openat(dir: &Fd, path: &[u8], flags: Int) -> Result<Fd, Int>;
+
+/// Closes `fd`, consuming it: `Ok(())`, or `Err` of the first error.
+///
+/// Any descriptor, socket, listener, file or directory. A file written through since its last
+/// sync is first brought to the device (`fdatasync`), and that sync's error is answered (R-Path
+/// clause 4, core.md §4 *Device disk*). The descriptor is gone either way. Runners: `sys_run`,
+/// `slot_submit` (R-Device clause 9). `close(2)`.
+#[builtin]
+pub fn op_close(fd: Fd) -> Result<Unit, Int>;
+
+/// Waits until socket `fd` is ready for what `mask` asks: `Ok` of the events ready, or `Err` of
+/// an errno.
+///
+/// `mask` is `POLLIN` (1), `POLLOUT` (4) or both (5); 0 or any other bit is `EINVAL`. Readiness
+/// of one descriptor, for code that drives its socket itself; `device-fault` fails it with
+/// `Err(104)`. Runners: `sys_run`, `sys_run_in`, `slot_submit` (R-Device clause 9). `poll(2)` on
+/// one descriptor.
+#[builtin]
+pub fn op_poll(fd: &Fd, mask: Int) -> Result<Int, Int>;
+
+/// Waits `ns` nanoseconds, completing with `()`.
+///
+/// A non-positive `ns` completes at once. On the simulated device the clock moves to the timer's
+/// deadline, the clock at its start plus `ns`, when it completes (core.md §4 *Device clock*), so
+/// a simulated sleep takes no real time. Runners: `sys_run`, `sys_run_in`, `slot_submit`
+/// (R-Device clause 9). `nanosleep(2)` under `sys_run`, an io_uring or epoll timer otherwise;
+/// Rust's `thread::sleep`.
+#[builtin]
+pub fn op_timeout(ns: Int) -> Unit;
+
+/// Reads the device's monotonic clock: nanoseconds from an arbitrary origin.
+///
+/// `CLOCK_MONOTONIC` on the real backends; on the simulated device the latest deadline of the
+/// timers completed so far on the run (core.md §4 *Device clock*). Read where it is made, never
+/// in flight, so its only runner is `sys_run` (R-Device clause 9). `clock_gettime(2)`, Rust's
+/// `Instant::now`; `std::time` wraps it.
+#[builtin]
+pub fn op_now() -> Int;
+
+/// Reads the wall clock: nanoseconds since 1970-01-01T00:00:00Z.
+///
+/// `CLOCK_REALTIME` on the real backends and under `weir run`, saturating outside `Int`; on the
+/// simulated device 1 000 000 000 000 000 000 (2001-09-09T01:46:40Z) plus `op_now()`'s reading
+/// (core.md §4 *Device clock*). Its only runner is `sys_run`, as `op_now`'s (R-Device clause 9).
+/// `clock_gettime(2)` of `CLOCK_REALTIME`, Rust's `SystemTime::now`.
+#[builtin]
+pub fn op_realtime() -> Int;
+
+/// Fills every byte of `b` with the device's entropy, completing with `()`.
+///
+/// `getrandom(2)` on the real backends (a failure halts), `/dev/urandom` under `weir run`, and
+/// otherwise the run's fixed stream from where its last draw ended: on the simulated device and
+/// under `weir explore` and `weir test` (core.md §4 *Device entropy*), so a run is replayable.
+/// With `Sys` the root's only, no entropy is ambient (R-NoAmbient). Its only runner is `sys_run`
+/// (R-Device clause 9). `std::rand::OsRandom` is the `Random` over it.
+#[builtin]
+pub fn op_getrandom(b: &mut [u8]);
+
+/// Opens the working directory: `Ok` of its descriptor, or `Err` of an errno.
+///
+/// The host's under `weir run`, `weir explore`, `weir test` and a native real backend; the
+/// simulated tree's root otherwise and for every `Loopback` op. With `op_preopen` the only op
+/// that makes a directory descriptor from no other (R-Path clause 3). Runners: `sys_run`,
+/// `slot_submit` (R-Device clause 9). `open(".", O_DIRECTORY)`; `std::fs::cwd` wraps it.
+#[builtin]
+pub fn op_cwd() -> Result<Fd, Int>;
+
+/// Opens the directory the run was handed under `name`: `Ok` of a new descriptor at each call,
+/// or `Err` of an errno.
+///
+/// A directory is handed with `--dir <path>[:<name>]` (`weir run`, `weir explore`, `weir test`, a
+/// native binary on a real backend); a name not handed is `ENOENT`, as is every name in the
+/// simulated world and under `Loopback`, which are handed none (R-Path clause 3). Runners:
+/// `sys_run`, `slot_submit` (R-Device clause 9). WASI's preopened directories; `std::fs::preopen`
+/// wraps it.
+#[builtin]
+pub fn op_preopen(name: &[u8]) -> Result<Fd, Int>;
+
+/// Makes directory `path` beneath `dir`: `Ok(())`, or `Err` of an errno.
+///
+/// Mode `0755` under the umask. Resolves as R-Path clause 2 says; a final `.` or `..` is `EINVAL`.
+/// Unsynced until a sync of the directory makes it durable (core.md §4 *Device disk*). Runners:
+/// `sys_run`, `slot_submit` (R-Device clause 9). `mkdirat(2)`.
+#[builtin]
+pub fn op_mkdirat(dir: &Fd, path: &[u8]) -> Result<Unit, Int>;
+
+/// Removes the file, link or empty directory `path` names beneath `dir`: `Ok(())`, or `Err` of an
+/// errno.
+///
+/// Resolves as R-Path clause 2 says, the last link not followed; a final `.` or `..` is `EINVAL`.
+/// Unsynced until a sync of the directory makes it durable. Runners: `sys_run`, `slot_submit`
+/// (R-Device clause 9). `unlinkat(2)`, with `AT_REMOVEDIR` for a directory.
+#[builtin]
+pub fn op_removeat(dir: &Fd, path: &[u8]) -> Result<Unit, Int>;
+
+/// Renames `from` to `to`, both beneath `dir`, replacing what `to` named: `Ok(())`, or `Err` of
+/// an errno.
+///
+/// Both resolve as R-Path clause 2 says; a final `.` or `..` of either is `EINVAL`. Unsynced
+/// until a sync of a directory it changed makes it durable. Runners: `sys_run`, `slot_submit`
+/// (R-Device clause 9). `renameat(2)`.
+#[builtin]
+pub fn op_renameat(dir: &Fd, from: &[u8], to: &[u8]) -> Result<Unit, Int>;
+
+/// Answers the length in bytes of the file `fd` names, or `Err` of an errno.
+///
+/// Runners: `sys_run`, `slot_submit` (R-Device clause 9). `fstat(2)`'s `st_size`.
+#[builtin]
+pub fn op_size(fd: &Fd) -> Result<usize, Int>;
+
+/// Lists directory `dir` into `b` from its `at`th entry: `Ok` of how many entries fit, or `Err`
+/// of an errno.
+///
+/// Entries are sorted bytewise by name, `.` and `..` left out; each is written as its kind byte,
+/// `st_mode >> 12` (8 a file, 4 a directory, 10 a link, 1 a FIFO, 2 a character device, 6 a block
+/// device, 12 a socket), then its name and a NUL byte. A listing that needs every entry takes it
+/// in one call, a snapshot: resuming at `at` skips a name removed meanwhile. Runners: `sys_run`,
+/// `slot_submit` (R-Device clause 9). `getdents64(2)`, Rust's `fs::read_dir`.
+#[builtin]
+pub fn op_list(dir: &Fd, b: &mut [u8], at: usize) -> Result<usize, Int>;
+
+/// Brings what was written to `fd`'s file to the device: `Ok(())`, or `Err` of an errno.
+///
+/// A file's unsynced writes, or a directory's unsynced name changes, become durable (core.md §4
+/// *Device disk*); a directory answers `Ok`, a socket `EINVAL`. A sync failed by `disk_lose`
+/// answers `Err(5)` (`EIO`) once per descriptor, and what it was to make durable stays doomed.
+/// Runners: `sys_run`, `slot_submit` (R-Device clause 9). `fdatasync(2)`, Rust's
+/// `File::sync_data`.
+#[builtin]
+pub fn op_sync(fd: &Fd) -> Result<Unit, Int>;
+
+/// Writes the 128-byte metadata record of what `path` names beneath `dir` into `b`: `Ok(128)`, or
+/// `Err` of an errno (`ERANGE` when `b` is shorter).
+///
+/// `follow` 1 follows the last link, 0 describes the link itself; another value is `EINVAL`. The
+/// record's fields (kind, size, times, mode, …) are systems.md §27.3's, which `std::fs::Metadata`
+/// reads. Resolves as R-Path clause 2 says. Runners: `sys_run`, `slot_submit` (R-Device clause
+/// 9). `fstatat(2)`, Rust's `fs::metadata` (`follow` 1) and `fs::symlink_metadata` (0).
+#[builtin]
+pub fn op_statat(dir: &Fd, path: &[u8], follow: Int, b: &mut [u8]) -> Result<usize, Int>;
+
+/// Writes the 128-byte metadata record of what open descriptor `fd` names, a socket included,
+/// into `b`: `Ok(128)`, or `Err` of an errno (`ERANGE` when `b` is shorter).
+///
+/// The record is `op_statat`'s. Runners: `sys_run`, `slot_submit` (R-Device clause 9).
+/// `fstat(2)`, Rust's `File::metadata`.
+#[builtin]
+pub fn op_fstat(fd: &Fd, b: &mut [u8]) -> Result<usize, Int>;
+
+/// Copies the target of the link `path` names beneath `dir` into `b`: `Ok` of its length, or
+/// `Err` of an errno.
+///
+/// `ERANGE` when the target does not fit with a byte to spare, `EINVAL` when `path` names no
+/// link. Resolves as R-Path clause 2 says, the last link not followed. Runners: `sys_run`,
+/// `slot_submit` (R-Device clause 9). `readlinkat(2)`, Rust's `fs::read_link`.
+#[builtin]
+pub fn op_readlinkat(dir: &Fd, path: &[u8], b: &mut [u8]) -> Result<usize, Int>;
+
+/// Makes `path` beneath `dir` a symbolic link to `target`: `Ok(())`, or `Err` of an errno.
+///
+/// `EEXIST` when the name is taken; a `target` that is empty is `ENOENT`, holds a NUL `EINVAL`,
+/// is absolute `EXDEV`, since no walk may leave `dir` (R-Path clause 2). Runners: `sys_run`,
+/// `slot_submit` (R-Device clause 9). `symlinkat(2)`, Rust's `os::unix::fs::symlink`.
+#[builtin]
+pub fn op_symlinkat(dir: &Fd, target: &[u8], path: &[u8]) -> Result<Unit, Int>;
+
+/// Shuts down connection `s`'s reading (`how` 0), writing (1) or both (2): `Ok(())`, or `Err` of
+/// an errno.
+///
+/// Another `how` is `EINVAL`, a listener `ENOTCONN`, a file or directory `ENOTSOCK`. After a write
+/// shutdown the peer reads what was queued, then end of stream, and this end's `op_send` is
+/// `EPIPE`; after a read shutdown this end reads what was queued, then end of stream, and what
+/// arrives later is dropped. The descriptor stays open until `op_close`. Runners: `sys_run`,
+/// `slot_submit` (R-Device clause 9). `shutdown(2)`, Rust's `TcpStream::shutdown`.
+#[builtin]
+pub fn op_shutdown(s: &Fd, how: Int) -> Result<Unit, Int>;
+
+/// Writes socket `s`'s own address (`peer` 0) or its peer's (1) into `b` as an 8-byte address
+/// record: `Ok(8)`, or `Err` of an errno (`ERANGE` when `b` is shorter).
+///
+/// The record is the family 4, a zero byte, the port little-endian, then the four octets. Another
+/// `peer` is `EINVAL`; a listener's peer is `ENOTCONN`. Reads back the port a listen on port 0
+/// bound. Runners: `sys_run`, `slot_submit` (R-Device clause 9). `getsockname(2)` and
+/// `getpeername(2)`, Rust's `local_addr` and `peer_addr`.
+#[builtin]
+pub fn op_sockname(s: &Fd, peer: Int, b: &mut [u8]) -> Result<usize, Int>;
+
+/// A timed park: completes `true` when the submitting key is woken first, `false` once `d`
+/// nanoseconds have passed.
+///
+/// Its only runner is `slot_submit`, whose key `w` a `slot_wake` reaches; `sys_run` holds no key,
+/// so it would only time out (R-Device clause 9). A wake of `w` while it is in flight, or one
+/// kept from before the submit, completes it `true` with the device clock unmoved, and the wake
+/// answers `true`; otherwise it completes `false` once `d` has passed, the clock moving to its
+/// deadline as an `op_timeout(d)`'s, and a later wake answers `false`. A woken park's completion
+/// wins over every cancel request (R-Device clauses 6, 7). A futex wait with a timeout;
+/// `std::task`'s `Tasks::park_timeout` is built on it.
+#[builtin]
+pub fn op_park_timeout(d: Int) -> Bool;
+
+/// Answers in how many ways a crash of process `who` can leave its first unsynced item on the
+/// simulated disk, 0 when it has none.
+///
+/// `who` is a slot label (R-Device clause 14), the process whose cache holds the changes its ops
+/// made, or -1 for the whole machine. The items: `who`'s unsynced name changes (creations,
+/// `mkdir`s, `remove`s and `rename`s no sync of their directory made durable) with every change
+/// sharing a directory with them, whoever made it, as one item, then each file holding an
+/// unsynced write of `who`'s, with all the file's unsynced writes. Names have 3 ways (2 when one
+/// change is not doomed, 1 when none is); a file 5 (4 when its last write not doomed grew no
+/// file, 3 when that write is one byte, 2 when it is also the only one, 1 when none is not
+/// doomed). The capability is the root's `Loopback`, written wherever it is in scope (R-Device
+/// clause 13, core.md §4 *Device disk*). `std::sim::lose_unsynced` loops it with `disk_settle`.
+#[builtin]
+pub fn disk_unsynced(who: Int) -> Int with Loopback;
+
+/// Settles the first unsynced item of process `who` (as `disk_unsynced` counts) as a crash with
+/// outcome `how` leaves it, makes it durable, and answers `disk_unsynced(who)` of what is left.
+///
+/// `how` 0 or less takes back every unsynced change; 1 keeps every one; 2 or more keeps every one
+/// but the last not doomed, of which a name change is taken back and a file's last write torn: 2
+/// its first half kept and the file no longer than it reaches, 3 its second half kept and its
+/// first not, 4 or more its first half kept, its second not and the file as long as if it were.
+/// A byte not kept reads as before the write, zero past the file's old end; a doomed change is
+/// taken back whatever `how`. The capability is the root's `Loopback` (R-Device clause 13).
+#[builtin]
+pub fn disk_settle(who: Int, how: Int) -> Int with Loopback;
+
+/// Fails a sync of `f` on the simulated disk: what a sync of `f` would make durable is doomed
+/// (`how` 0 or less) or taken back now (1 or more), and the next `op_sync` through each
+/// descriptor of the file or directory answers `Err(5)` (`EIO`). Answers 1 if there was anything
+/// to lose, else 0.
+///
+/// What a sync would make durable is a file's unsynced writes, or a directory's name changes with
+/// those after them sharing a directory. A doomed change is still read, but no later sync makes it
+/// durable and every crash takes it back, until a later name change sharing a directory with it
+/// leaves it unsynced again: Linux's behaviour after a failed `fsync` since 4.13. The error
+/// reaches every descriptor open now and one opened before any sync reported it (Linux's
+/// errseq). The capability is the root's `Loopback` (R-Device clause 13, core.md §4 *Device
+/// disk*).
+#[builtin]
+pub fn disk_lose(f: &Fd, how: Int) -> Int with Loopback;

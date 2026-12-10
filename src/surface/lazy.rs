@@ -855,7 +855,7 @@ mod tests {
         };
         // What `std::slice`, `std::cmp` and `std::tuple` load, which every program loads.
         let implicit = [
-            "buf", "clone", "cmp", "fun", "iter", "lend", "slice", "tuple",
+            "buf", "clone", "cmp", "fun", "iter", "lend", "raw", "slice", "tuple",
         ];
         let main = |body: &str| format!("fn main() -> Int {{\n    {body}\n}}\n");
         let cases: [(String, &[&str]); 44] = [
@@ -989,7 +989,7 @@ mod tests {
             // loads none of them.
             (
                 format!("use std::rand::{{Xoshiro}};\n{}", main("0")),
-                &["rand"],
+                &["device", "rand"],
             ),
             (
                 format!("use std::debug::{{Debug}};\n{}", main("0")),
@@ -1007,7 +1007,7 @@ mod tests {
             ),
             (
                 format!("use std::map::{{HashMap}};\n{}", main("0")),
-                &["default", "map", "option", "rand", "result"],
+                &["default", "device", "map", "option", "rand", "result"],
             ),
             // A hole's spec loads `std::debug` only for `?` (decision 10600): neither another
             // spec nor the operator `?` does.
@@ -1038,7 +1038,9 @@ mod tests {
             // the text methods reach.
             (
                 format!("use std::task::{{Tasks}};\n{}", main("0")),
-                &["default", "option", "result", "task", "time"],
+                &[
+                    "default", "device", "option", "result", "sched", "task", "time",
+                ],
             ),
             // `parse` reaches `std::bytes` alone.
             (
@@ -1046,7 +1048,9 @@ mod tests {
                     "use std::time::{{Duration}};\n{}",
                     main("let d = Duration::parse(b\"1s\"); 0")
                 ),
-                &["bytes", "default", "option", "result", "scan", "time", "utf8"],
+                &[
+                    "bytes", "default", "device", "option", "result", "scan", "time", "utf8",
+                ],
             ),
             // An interpolation loads `std::string`, which follows `Display`'s line and so the
             // one to `std::bytes` its impls reach; `std::debug` stays out.
@@ -1054,8 +1058,8 @@ mod tests {
                 "use std::time::{Duration};\nfn main() -> Int with Alloc {\n    let s = f\"{Duration::ZERO}\"; destroy s; 0\n}\n"
                     .to_string(),
                 &[
-                    "bytes", "default", "option", "result", "scan", "str", "string", "time",
-                    "utf8",
+                    "bytes", "default", "device", "option", "result", "scan", "str", "string",
+                    "time", "utf8",
                 ],
             ),
             // `debug`, a method of the gated `Debug`, follows its line, which loads
@@ -1066,8 +1070,8 @@ mod tests {
                     main("let debug = 0; debug")
                 ),
                 &[
-                    "bytes", "debug", "default", "option", "result", "scan", "str", "string",
-                    "time", "utf8",
+                    "bytes", "debug", "default", "device", "option", "result", "scan", "str",
+                    "string", "time", "utf8",
                 ],
             ),
             // The calendar loads `std::time` and `std::bytes` for its parsers, not its `Debug`
@@ -1075,7 +1079,8 @@ mod tests {
             (
                 format!("use std::calendar::{{Date}};\n{}", main("0")),
                 &[
-                    "bytes", "calendar", "default", "option", "result", "scan", "time", "utf8",
+                    "bytes", "calendar", "default", "device", "option", "result", "scan",
+                    "time", "utf8",
                 ],
             ),
             // `std::error`'s kinds answer and match with no `std::string` behind them, so
@@ -1087,12 +1092,13 @@ mod tests {
             ),
             (
                 format!("use std::fs::{{Fs}};\n{}", main("0")),
-                &["default", "error", "fs", "result"],
+                &["default", "device", "error", "fs", "result", "sched"],
             ),
             (
                 format!("use std::net::{{Evented}};\n{}", main("0")),
                 &[
-                    "default", "error", "fs", "net", "option", "result", "task", "time",
+                    "default", "device", "error", "fs", "net", "option", "result", "sched",
+                    "task", "time",
                 ],
             ),
         ];

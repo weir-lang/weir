@@ -7,7 +7,7 @@
   const KIND_WORDS = new Set(
     "effect op limit struct field enum variant fn extern handler clause trait method impl const type".split(" "),
   );
-  const TYPE_KINDS = ["struct", "enum", "effect", "trait", "handler", "limit"];
+  const TYPE_KINDS = ["struct", "enum", "type", "effect", "trait", "handler", "limit"];
   const LOW_KINDS = new Set(["field", "variant", "clause", "impl"]);
   // Words of a type's text that name no type (the index drops them too).
   const NOT_TYPES = new Set(["mut", "dyn", "impl", "fn", "held", "self", "Unit"]);

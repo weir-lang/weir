@@ -15,6 +15,7 @@ use deque::{Deque};
 use result::{};
 use cmp::{Eq, DeriveEq};
 use debug::{Debug, DeriveDebug};
+use raw::{alloc_raw, destroy_raw, free_raw, ptr_offset, ptr_read, ptr_ref, ptr_write};
 
 // The tasks parked on a `Notify`, oldest first, each under the ticket its cleanup finds it by,
 // and whether a notification is kept for the next task to wait.
@@ -339,8 +340,8 @@ struct Ring<T>: destruct unsafe portable(T) {
     // writes its slot with no suspension after its claim), and the values left are those of
     // positions `head` up to `tail / 2`.
     unsafe {
-        let h = atomic_load(&self.head, Relaxed);
-        let t = atomic_load(&self.tail, Relaxed);
+        let h = self.head.load(Relaxed);
+        let t = self.tail.load(Relaxed);
         let end = t >> 1;
         let p = h;
         while p < end {
@@ -378,13 +379,13 @@ impl<T> Ring<T> {
     // Claims the next position to send, which never waits.
     fn claim(&self) -> Claim {
         loop {
-            let t = atomic_load(unsafe { &self.tail }, Relaxed);
+            let t = (unsafe { &self.tail }).load(Relaxed);
             if t & 1usize == 1 { return Claim::Closed };
             let p = t >> 1;
-            let s = atomic_load(self.word(p), Acquire);
+            let s = self.word(p).load(Acquire);
             let want = free_word(p);
             if s == want {
-                if compare_exchange(unsafe { &self.tail }, t, t +% 2, Relaxed, Relaxed).is_ok() {
+                if (unsafe { &self.tail }).compare_exchange(t, t +% 2, Relaxed, Relaxed).is_ok() {
                     return Claim::Claimed(p)
                 }
             } else if s < want {
@@ -398,27 +399,27 @@ impl<T> Ring<T> {
         unsafe {
             ptr_write(ptr_offset(self.data, slot(p, self.cap)), v);
         };
-        atomic_store(self.word(p), free_word(p) +% 1, Release)
+        self.word(p).store(free_word(p) +% 1, Release)
     }
 
     // Takes the value at the next position to receive, which never waits.
     fn take(&self) -> Pop<T> {
         loop {
-            let p = atomic_load(unsafe { &self.head }, Relaxed);
-            let s = atomic_load(self.word(p), Acquire);
+            let p = (unsafe { &self.head }).load(Relaxed);
+            let s = self.word(p).load(Acquire);
             let want = free_word(p) +% 1;
             if s == want {
-                if compare_exchange(unsafe { &self.head }, p, p +% 1, Relaxed, Relaxed).is_ok() {
+                if (unsafe { &self.head }).compare_exchange(p, p +% 1, Relaxed, Relaxed).is_ok() {
                     let v = unsafe { ptr_read(ptr_offset(self.data, slot(p, self.cap))) };
                     let lap = free_word(p +% unsafe { self.cap });
-                    atomic_store(self.word(p), lap, Release);
+                    self.word(p).store(lap, Release);
                     return Pop::Got(v)
                 }
             } else if s < want {
                 // Nothing written at `p`: empty, unless a sender has claimed `p` and is writing
                 // it (it notifies once it has); ended once closed with no position claimed past
                 // `head`.
-                let t = atomic_load(unsafe { &self.tail }, Acquire);
+                let t = (unsafe { &self.tail }).load(Acquire);
                 let closed = t & 1usize == 1;
                 return if closed && t >> 1 == p { Pop::Ended } else { Pop::Empty }
             }
@@ -427,25 +428,25 @@ impl<T> Ring<T> {
 
     // Whether the slot at `head` holds a value a receiver would take now.
     fn has_value(&self) -> Bool {
-        let p = atomic_load(unsafe { &self.head }, Relaxed);
-        atomic_load(self.word(p), Acquire) == free_word(p) +% 1
+        let p = (unsafe { &self.head }).load(Relaxed);
+        self.word(p).load(Acquire) == free_word(p) +% 1
     }
 
     // Whether the slot at `tail` is free for a sender to fill now.
     fn has_room(&self) -> Bool {
-        let t = atomic_load(unsafe { &self.tail }, Relaxed);
+        let t = (unsafe { &self.tail }).load(Relaxed);
         let p = t >> 1;
-        atomic_load(self.word(p), Acquire) == free_word(p)
+        self.word(p).load(Acquire) == free_word(p)
     }
 
     // Marks the ring closed: no position is claimed from then on.
     fn close(&self) {
-        let _ = fetch_or(unsafe { &self.tail }, 1usize, SeqCst);
+        let _ = (unsafe { &self.tail }).fetch_or(1usize, SeqCst);
     }
 
     // Whether the ring is closed.
     fn is_closed(&self) -> Bool {
-        atomic_load(unsafe { &self.tail }, Acquire) & 1usize == 1
+        (unsafe { &self.tail }).load(Acquire) & 1usize == 1
     }
 
     // The number of slots.
@@ -457,9 +458,9 @@ impl<T> Ring<T> {
     // read twice around `head`, so the two are one view (crossbeam's `ArrayQueue::len`).
     fn len(&self) -> usize {
         loop {
-            let t = atomic_load(unsafe { &self.tail }, Acquire);
-            let h = atomic_load(unsafe { &self.head }, Acquire);
-            if atomic_load(unsafe { &self.tail }, Acquire) == t {
+            let t = (unsafe { &self.tail }).load(Acquire);
+            let h = (unsafe { &self.head }).load(Acquire);
+            if (unsafe { &self.tail }).load(Acquire) == t {
                 let end = t >> 1;
                 let n = if h < end { end - h } else { 0usize };
                 let cap = unsafe { self.cap };

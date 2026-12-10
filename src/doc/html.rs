@@ -10,8 +10,8 @@ mod markdown;
 
 use self::markdown::Escape;
 use super::{
-    Entry, Facts, Index, Kind, LEGEND, Module, Page, Reference, control_gloss, headed_members,
-    page_name, search, summary,
+    Entry, Facts, Index, Kind, LEGEND, Module, Page, Reference, builtin_note, control_gloss,
+    headed_members, page_name, search, summary,
 };
 
 /// The site's theme (colors, type, code colors), then the pages' own rules.
@@ -231,7 +231,8 @@ fn index(s: &mut String, r: &Reference, ix: &Index<'_>, modules: &[(&str, String
 }
 
 /// The groups of a module's summary, in order: each one's heading and the kinds it holds.
-const GROUPS: [(&str, &[Kind]); 10] = [
+const GROUPS: [(&str, &[Kind]); 11] = [
+    ("Types", &[Kind::Type]),
     ("Effects", &[Kind::Effect]),
     ("Handlers", &[Kind::Handler]),
     ("Traits", &[Kind::Trait]),
@@ -362,6 +363,9 @@ fn entry(
                 s,
                 "<p class=\"iface\">Not in the committed interface (<code>{iface}</code>): <code>weir interface --bless</code> publishes it.</p>"
             );
+        }
+        Facts::Builtin => {
+            let _ = writeln!(s, "<p class=\"iface\">{}</p>", Escape(builtin_note(e.kind)));
         }
     }
     let mut listed = (e.members.iter())

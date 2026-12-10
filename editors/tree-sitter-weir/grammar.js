@@ -328,6 +328,8 @@ module.exports = grammar({
       $.trait_item,
       $.impl_item,
       $.const_item,
+      $.builtin_type_item,
+      $.builtin_function_item,
     ),
 
     attribute_item: $ => seq(
@@ -335,9 +337,21 @@ module.exports = grammar({
       '[',
       choice(
         alias('test', $.identifier),
+        alias('builtin', $.identifier),
         seq(alias('on_abort', $.identifier), '=', field('value', $.identifier)),
       ),
       ']',
+    ),
+
+    // `#[builtin] pub type Rc<T>;`: a built-in or prelude type's declaration in std (surface.md
+    // §3 "Built-in declarations").
+    builtin_type_item: $ => seq(
+      $.attribute_item,
+      $.visibility_modifier,
+      'type',
+      field('name', alias($.identifier, $.type_identifier)),
+      optional(field('type_parameters', $.type_parameters)),
+      ';',
     ),
 
     visibility_modifier: _ => 'pub',
@@ -499,6 +513,15 @@ module.exports = grammar({
       field('body', $.block),
     ),
 
+    // `#[builtin] pub fn …;`: a built-in function's or method's declaration in std, bodiless
+    // (surface.md §3 "Built-in declarations").
+    builtin_function_item: $ => seq(
+      $.attribute_item,
+      $.visibility_modifier,
+      $._function_head,
+      ';',
+    ),
+
     // A required trait method (surface.md §3 `titem`).
     function_signature_item: $ => seq(
       $._function_head,
@@ -625,7 +648,7 @@ module.exports = grammar({
       optional(seq('->', field('answer_type', $._type))),
       optional($.within_clause),
       optional($.row),
-      field('body', $.handler_body),
+      choice(field('body', $.handler_body), ';'),
     ),
 
     handler_fields: $ => seq('(', commaSep($.handler_field), ')'),
@@ -715,6 +738,7 @@ module.exports = grammar({
       $.associated_type,
       $.const_item,
       $.function_item,
+      $.builtin_function_item,
     )), '}'),
 
     // ---------------------------------------------------------------- generics and rows

@@ -644,6 +644,7 @@ weir doc --std --out target/doc-std
 ```
 
 Each `pub` item has its declaration as `weir fmt` writes it, its `///` doc comment, its members (ops with their control kinds, methods, `pub` fields, variants, clauses; a struct with other fields shows `/* private fields */`) and a `pub fn`'s committed `.iface` lines.
+A `#[builtin]` item, std's declaration of a compiler built-in (surface.md §3), says `Built-in` where a `pub fn` has `.iface` lines; its built-in types head the Types group, with their methods under them: `std::prelude`, `std::sched`, `std::device`, `std::raw` and `std::simd` are made of them.
 ``[`Name`]`` links resolve as the module's code names them, its imports and std's items included.
 A doc comment's ` ```weir no_run ` and ` ```weir error R-X ` blocks render as Weir, like ` ```weir `; `weir test` runs them (doc tests, "weir test").
 The HTML pages' search box (`/` or `s` focuses it) takes a name or path (`HashMap::get`), a kind filter (`fn:`, `type:`), a signature (`Str -> String`, `HashMap, K -> Option<V>`), `with <Effect>` (what may perform it) or `for <Effect>` (its handlers); surface.md §15.

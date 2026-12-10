@@ -22,6 +22,9 @@
 // op, `epoch` by the collects). PROBE 1 prints addresses instead: every branch pins and waits for
 // the others, so THREADS records exist, then the header's and each record's are reported.
 
+use std::device::{op_now, sys_run};
+use std::raw::{alloc_raw, free_raw, layout_of, ptr_align_offset, ptr_is_null, ptr_null, ptr_offset, ptr_ref, ptr_tag, ptr_tag_of, ptr_write};
+
 const THREADS: Int = 4;
 const OPS: Int = 2000000;
 const MODE: Int = 1;
@@ -105,7 +108,7 @@ fn lfm_new(n: usize) -> Ptr<LockFreeMap> with Alloc {
 // (an arena) places consecutive records.
 fn new_pin(m: &LockFreeMap) -> Ptr<LfmPin> with Alloc, Panic {
     if PIN_SLAB == 1 {
-        let k = fetch_add(unsafe { &m.slab_used }, 1, Relaxed);
+        let k = (unsafe { &m.slab_used }).fetch_add(1, Relaxed);
         if k >= SLAB_RECORDS { panic("slab exhausted") };
         return ptr_offset(m.slab, k *% PIN_SLOTS)
     };
@@ -115,12 +118,12 @@ fn new_pin(m: &LockFreeMap) -> Ptr<LfmPin> with Alloc, Panic {
 }
 
 fn lfm_pin(m: &LockFreeMap, f: fn(&MapGuard) within edges {A}) with Alloc, Panic {
-    let pinned = atomic_load(unsafe { &m.epoch }, SeqCst) *% 2 +% 1;
-    let cur = atomic_load(unsafe { &m.pins }, Acquire);
+    let pinned = (unsafe { &m.epoch }).load(SeqCst) *% 2 +% 1;
+    let cur = (unsafe { &m.pins }).load(Acquire);
     let found = loop {
         if ptr_is_null(cur) { break cur };
         let rec = unsafe { ptr_ref(cur) };
-        match compare_exchange(unsafe { &rec.state }, 0, pinned, SeqCst, Relaxed) {
+        match (unsafe { &rec.state }).compare_exchange(0, pinned, SeqCst, Relaxed) {
             Ok(_) => break cur,
             Err(_) => cur = rec.next,
         }
@@ -128,9 +131,9 @@ fn lfm_pin(m: &LockFreeMap, f: fn(&MapGuard) within edges {A}) with Alloc, Panic
     let rec = if ptr_is_null(found) {
         let fresh = new_pin(m);
         loop {
-            let head = atomic_load(unsafe { &m.pins }, Relaxed);
+            let head = (unsafe { &m.pins }).load(Relaxed);
             unsafe { ptr_write(fresh, LfmPin { state: atomic(pinned), next: head }) };
-            if compare_exchange_weak(unsafe { &m.pins }, head, fresh, Release, Relaxed).is_ok() {
+            if (unsafe { &m.pins }).compare_exchange_weak(head, fresh, Release, Relaxed).is_ok() {
                 break fresh
             }
         }
@@ -139,23 +142,23 @@ fn lfm_pin(m: &LockFreeMap, f: fn(&MapGuard) within edges {A}) with Alloc, Panic
     };
     let g = unsafe { MapGuard { map: m, rec: rec } };
     let held = unsafe { ptr_ref(rec) };
-    f(&g) on_abort { unsafe { atomic_store(&held.state, 0, Release) } };
-    unsafe { atomic_store(&held.state, 0, Release) }
+    f(&g) on_abort { unsafe { held.state.store(0, Release) } };
+    unsafe { held.state.store(0, Release) }
 }
 
 fn lfm_advance(m: &LockFreeMap) -> u64 {
-    let g = atomic_load(unsafe { &m.epoch }, SeqCst);
+    let g = (unsafe { &m.epoch }).load(SeqCst);
     let here = g *% 2 +% 1;
-    let cur = atomic_load(unsafe { &m.pins }, Acquire);
+    let cur = (unsafe { &m.pins }).load(Acquire);
     let quiet = loop {
         if ptr_is_null(cur) { break true };
         let rec = unsafe { ptr_ref(cur) };
-        let s = atomic_load(unsafe { &rec.state }, SeqCst);
+        let s = (unsafe { &rec.state }).load(SeqCst);
         if s != 0 && s != here { break false };
         cur = rec.next;
     };
     if quiet {
-        match compare_exchange(unsafe { &m.epoch }, g, g +% 1, SeqCst, SeqCst) {
+        match (unsafe { &m.epoch }).compare_exchange(g, g +% 1, SeqCst, SeqCst) {
             Ok(_) => g +% 1,
             Err(now) => now,
         }
@@ -169,22 +172,21 @@ fn lfm_find(g: &MapGuard, h: u64, k: u64, purge: Bool) -> Ptr<LfmNode> {
     let b = unsafe { ptr_ref(ptr_offset(m.buckets, h.wrap::<usize>() & m.mask)) };
     'walk: loop {
         let prev = b;
-        let cur = atomic_load(prev, Acquire);
+        let cur = prev.load(Acquire);
         loop {
             if ptr_is_null(cur) { break 'walk cur };
             let n = unsafe { ptr_ref(cur) };
-            let next = atomic_load(&n.next, Acquire);
+            let next = n.next.load(Acquire);
             if ptr_tag_of(next) == 1 {
                 let succ = unsafe { ptr_tag(next, 0) };
-                let Ok(_) = compare_exchange(prev, cur, succ, AcqRel, Acquire) else {
+                let Ok(_) = prev.compare_exchange(cur, succ, AcqRel, Acquire) else {
                     continue 'walk
                 };
-                atomic_store(&n.stamp, atomic_load(unsafe { &m.epoch }, SeqCst), Relaxed);
+                n.stamp.store((unsafe { &m.epoch }).load(SeqCst), Relaxed);
                 loop {
-                    let head = atomic_load(unsafe { &m.limbo }, Relaxed);
-                    atomic_store(&n.limbo, head, Relaxed);
-                    if compare_exchange_weak(
-                        unsafe { &m.limbo },
+                    let head = (unsafe { &m.limbo }).load(Relaxed);
+                    n.limbo.store(head, Relaxed);
+                    if (unsafe { &m.limbo }).compare_exchange_weak(
                         head,
                         cur,
                         Release,
@@ -228,10 +230,10 @@ fn lfm_insert(g: &MapGuard, h: u64, k: u64, v: u64) -> Bool with Alloc {
     };
     let n = unsafe { ptr_ref(fresh) };
     loop {
-        let first = atomic_load(b, Acquire);
+        let first = b.load(Acquire);
         if ptr_is_null(lfm_find(g, h, n.key, false)) {
-            atomic_store(&n.next, first, Relaxed);
-            if compare_exchange(b, first, fresh, Release, Relaxed).is_ok() { break true }
+            n.next.store(first, Relaxed);
+            if b.compare_exchange(first, fresh, Release, Relaxed).is_ok() { break true }
         } else {
             unsafe { free_raw(fresh, 1) };
             break false
@@ -244,15 +246,9 @@ fn lfm_remove(g: &MapGuard, h: u64, k: u64) -> Bool {
         let cur = lfm_find(g, h, k, false);
         if ptr_is_null(cur) { break false };
         let n = unsafe { ptr_ref(cur) };
-        let next = atomic_load(&n.next, Acquire);
+        let next = n.next.load(Acquire);
         if ptr_tag_of(next) == 0 {
-            if compare_exchange(
-                &n.next,
-                next,
-                unsafe { ptr_tag(next, 1) },
-                AcqRel,
-                Acquire,
-            ).is_ok() {
+            if n.next.compare_exchange(next, unsafe { ptr_tag(next, 1) }, AcqRel, Acquire).is_ok() {
                 let _none = lfm_find(g, h, k, true);
                 break true
             }
@@ -262,18 +258,18 @@ fn lfm_remove(g: &MapGuard, h: u64, k: u64) -> Bool {
 
 // std's collect, but leaving freed nodes to the process end: it unlinks and counts them.
 fn lfm_collect(m: &LockFreeMap) -> usize {
-    let cur = atomic_swap(unsafe { &m.limbo }, ptr_null(), Acquire);
+    let cur = (unsafe { &m.limbo }).swap(ptr_null(), Acquire);
     let g = lfm_advance(m);
     let keep = ptr_null::<LfmNode>();
     let last = ptr_null::<LfmNode>();
     let count = 0;
     while !ptr_is_null(cur) {
         let n = unsafe { ptr_ref(cur) };
-        let next = atomic_load(&n.limbo, Relaxed);
-        if atomic_load(&n.stamp, Relaxed) +% 2 <= g {
+        let next = n.limbo.load(Relaxed);
+        if n.stamp.load(Relaxed) +% 2 <= g {
             count +%= 1;
         } else {
-            atomic_store(&n.limbo, keep, Relaxed);
+            n.limbo.store(keep, Relaxed);
             if ptr_is_null(keep) { last = cur };
             keep = cur;
         };
@@ -282,9 +278,9 @@ fn lfm_collect(m: &LockFreeMap) -> usize {
     if !ptr_is_null(keep) {
         let t = unsafe { ptr_ref(last) };
         loop {
-            let head = atomic_load(unsafe { &m.limbo }, Relaxed);
-            atomic_store(&t.limbo, head, Relaxed);
-            if compare_exchange_weak(unsafe { &m.limbo }, head, keep, Release, Relaxed).is_ok() {
+            let head = (unsafe { &m.limbo }).load(Relaxed);
+            t.limbo.store(head, Relaxed);
+            if (unsafe { &m.limbo }).compare_exchange_weak(head, keep, Release, Relaxed).is_ok() {
                 break
             }
         }
@@ -395,7 +391,7 @@ handler Bench: shared cross for Run with th: Threads, Alloc, Panic, Sys {
         if PROBE == 1 {
             say("map", addr(mp));
             say("size", unsafe { layout_of::<LockFreeMap>() }.size);
-            let cur = atomic_load(unsafe { &m.pins }, Acquire);
+            let cur = (unsafe { &m.pins }).load(Acquire);
             while !ptr_is_null(cur) {
                 say("pin", addr(cur));
                 let rec = unsafe { ptr_ref(cur) };

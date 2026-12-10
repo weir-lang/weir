@@ -5,6 +5,7 @@
 use option::{};
 use result::{};
 use task::{Tasks};
+use raw::{alloc_raw, destroy_raw, free_raw, ptr_ref, ptr_write};
 
 // `OnceCell<T>`, a cell set once and then read from any thread (systems.md §16.5, decision
 // 1980). Its core is `unsafe` code, so this module is listed in std's manifest (`unsafe cell`,
@@ -39,7 +40,7 @@ pub struct OnceCell<T>: destruct unsafe portable(T) {
     waiting: Mutex<Option<Waker>>,
 } drop with Free in home {
     unsafe {
-        if atomic_load(&self.state, Acquire) == 2u8 { destroy_raw(self.data) };
+        if self.state.load(Acquire) == 2u8 { destroy_raw(self.data) };
         free_raw(self.data, 1usize)
     }
 }
@@ -54,11 +55,11 @@ impl<T, r> OnceCell<T> in r {
     /// Sets the cell to `v`, or hands `v` back as `Err(v)` when it is set (or being set, by a
     /// setter or an initializer) already. Never blocks: a losing setter returns at once.
     pub fn try_set(&self, v: T) -> Result<Unit, T> {
-        match compare_exchange(unsafe { &self.state }, 0u8, 1u8, Relaxed, Relaxed) {
+        match (unsafe { &self.state }).compare_exchange(0u8, 1u8, Relaxed, Relaxed) {
             Ok(_) => {
                 unsafe {
                     ptr_write(self.data, v);
-                    atomic_store(&self.state, 2u8, Release);
+                    self.state.store(2u8, Release);
                 }
                 Ok(())
             },
@@ -75,7 +76,7 @@ impl<T, r> OnceCell<T> in r {
     /// The value, once a setter has published it; `None` before (and while a setter is still
     /// writing it).
     pub fn get(&self) -> Option<&{self} T> {
-        if atomic_load(unsafe { &self.state }, Acquire) == 2u8 {
+        if (unsafe { &self.state }).load(Acquire) == 2u8 {
             Some(unsafe { ptr_ref(self.data) })
         } else {
             None
@@ -101,10 +102,10 @@ impl<T: owned + portable, r> OnceCell<T> in r {
         F::E portable,
     {
         loop {
-            let s = atomic_load(unsafe { &self.state }, Acquire);
+            let s = (unsafe { &self.state }).load(Acquire);
             if s == 2u8 { return unsafe { ptr_ref(self.data) } };
             if s == 0u8 {
-                if compare_exchange(unsafe { &self.state }, 0u8, 3u8, Relaxed, Relaxed).is_ok() {
+                if (unsafe { &self.state }).compare_exchange(0u8, 3u8, Relaxed, Relaxed).is_ok() {
                     let v = f() on_abort { self.finish(0u8) };
                     unsafe { ptr_write(self.data, v) };
                     self.finish(2u8);
@@ -121,7 +122,7 @@ impl<T: owned + portable, r> OnceCell<T> in r {
     // Ends an initializer's claim: publishes state `s` (2 set, 0 empty again) and wakes the
     // newest task waiting, which wakes the one before it, and so on down the chain.
     fn finish(&self, s: u8) with Tasks, Lock {
-        atomic_store(unsafe { &self.state }, s, Release);
+        (unsafe { &self.state }).store(s, Release);
         let head = unsafe { &self.waiting }.with_lock(|h| h.take());
         if let Some(w) = head { wake(w) }
     }
@@ -132,7 +133,7 @@ impl<T: owned + portable, r> OnceCell<T> in r {
         // The key is made outside the lock, which no operation of the executor may meet.
         let w = waker();
         let prev = unsafe { &self.waiting }.with_lock(|h| {
-            if atomic_load(unsafe { &self.state }, Acquire) == 3u8 {
+            if (unsafe { &self.state }).load(Acquire) == 3u8 {
                 Some(replace(h, Some(w)))
             } else {
                 None

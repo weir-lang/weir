@@ -291,6 +291,14 @@ impl<'a> Decls<'a> {
                             false => leave(&c.name),
                         }
                     }
+                    // Lowers to nothing (surface.md §3 "Built-in declarations").
+                    ast::ItemKind::Builtin(_) => {}
+                    // An impl of `#[builtin]` methods alone documents the compiler's methods of
+                    // its type, which no coherence or declaration pass reads.
+                    ast::ItemKind::Impl(imp)
+                        if imp.methods.is_empty()
+                            && imp.consts.is_empty()
+                            && !imp.builtins.is_empty() => {}
                     ast::ItemKind::Impl(imp) => {
                         let imp = expanded.get(&(fi, ii)).unwrap_or(imp);
                         // A trait impl is its handler and its `canon` declaration, and a function

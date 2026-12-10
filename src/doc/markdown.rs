@@ -5,7 +5,8 @@
 use std::fmt::Write as _;
 
 use super::{
-    Entry, Facts, Index, Kind, LEGEND, Module, Page, Reference, control_gloss, page_name, summary,
+    Entry, Facts, Index, Kind, LEGEND, Module, Page, Reference, builtin_note, control_gloss,
+    page_name, summary,
 };
 
 /// Every page of `r` in Markdown, as `(file name, text)`: the index, then each module's.
@@ -120,6 +121,9 @@ fn entry(s: &mut String, page: &Page<'_>, m: &Module, e: &Entry, level: usize) {
                 s,
                 "Not in the committed interface (`{iface}`): `weir interface --bless` publishes it.\n"
             );
+        }
+        Facts::Builtin => {
+            let _ = writeln!(s, "{}\n", builtin_note(e.kind));
         }
     }
     // Fields, variants and clauses are listed; ops, methods and `impl` blocks get entries.

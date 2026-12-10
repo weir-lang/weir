@@ -184,6 +184,8 @@ From tests/surface/reject/R-finally-borrowed-queue-resume.weir.
 
 ```weir
 // `go(&mut q)` pops a continuation through the borrow and resumes it
+use std::sched::{drop_empty, pop, push, queue};
+
 effect Park { once fn park(); }
 fn go(q: &mut Queue<Unit, once>) { let k = pop(q); resume k(()) }
 handler Sched(mut q: Queue<Unit, once>) for Park {
@@ -199,9 +201,9 @@ fn main() { with s = Sched(queue()) { s.park(); s.park() } }
 
 ```text
 error[R-ContCapture]: continuation `k` is not this code's
- --> example.weir:3:52
+ --> example.weir:5:52
   |
-3 | fn go(q: &mut Queue<Unit, once>) { let k = pop(q); resume k(()) }
+5 | fn go(q: &mut Queue<Unit, once>) { let k = pop(q); resume k(()) }
   |                                                    ^^^^^^^^^^^^
   = only a clause or `finally` owns its handler's continuations, and not what crossed an op, call or
     `with` boundary or is reached through a borrow
@@ -214,7 +216,7 @@ From tests/surface/reject/R-convert-narrowing-from.weir.
 ```weir
 // `from<S, D>` accepts only lossless conversions; narrowing `u32 -> u8` is rejected
 fn main() -> u8 {
-    from::<u32, u8>(42u32)
+    u8::from(42u32)
 }
 ```
 
@@ -223,8 +225,8 @@ error[R-Convert]: `from<u32, u8>` is not lossless on every supported target (`u3
                   `u8`)
  --> example.weir:3:5
   |
-3 |     from::<u32, u8>(42u32)
-  |     ^^^^^^^^^^^^^^^^^^^^^^
+3 |     u8::from(42u32)
+  |     ^^^^^^^^^^^^^^^
   = use `try_from`, `wrap` or `sat`
 ```
 
@@ -457,6 +459,8 @@ From tests/surface/reject/R-clause-param-to-with.weir.
 
 ```weir
 // The `once` clause parks the body and returns its borrow parameter as the `with`'s value, which outlives the body's frames.
+use std::sched::{drop_empty, pop, push, queue};
+
 effect P { once fn park(x: &Int); }
 handler H(mut q: Queue<Unit, once>) for P {
     once fn park(x: &Int) cont k { push(self.q, k); x }
@@ -468,9 +472,9 @@ fn main() -> Int { let w = 7; let r = with H(queue()) { let z = 5; park(&z); &w 
 ```text
 error[R-HandOut]: the value of `once` clause `park`, the `with`'s, outlives this code, and it
                   borrows the perform site's frame, which ends first
- --> example.weir:4:53
+ --> example.weir:6:53
   |
-4 |     once fn park(x: &Int) cont k { push(self.q, k); x }
+6 |     once fn park(x: &Int) cont k { push(self.q, k); x }
   |                                                     ^
 ```
 
@@ -479,6 +483,8 @@ error[R-HandOut]: the value of `once` clause `park`, the `with`'s, outlives this
 From tests/surface/reject/R-held-task-not-cross.weir.
 
 ```weir
+use std::sched::{slot_done, slot_drop, slot_next, slot_push_ready, slot_take, task};
+
 effect Exec {
     fn spawn(f: held fn());
 }
@@ -510,9 +516,9 @@ fn main() with Alloc {
 
 ```text
 error[R-Held]: `task(f)` is written only in a clause of a `cross` handler, and this one is not
- --> example.weir:7:33
+ --> example.weir:9:33
   |
-7 |         slot_push_ready(self.s, task(f))
+9 |         slot_push_ready(self.s, task(f))
   |                                 ^^^^^^^
   = only a `cross` handler's perform site checks that the task may run on another thread (add
     `cross`)
@@ -819,24 +825,24 @@ error[R-Owner]: `s.alloc` is ambient only inside `with s { … }`
 
 ## R-PanicSite
 
-From tests/surface/reject/R-int-div-unproved.weir.
+From tests/surface/reject/R-unwrap-no-panic.weir.
 
 ```weir
-// `/` on `Int` under a declared empty row requires a `Panic` capability (R-PanicSite).
-pub fn avg(total: Int, count: Int) -> Int {
-    div[](total, count)
+// `unwrap` on `Option<T>` may panic on `None`, so calling it without a `Panic` capability is R-PanicSite.
+pub fn take(o: Option<u32>) -> u32 {
+    unwrap[](o)
 }
-fn main() -> Int {
-    avg(10, 0)
+fn main() -> u32 {
+    take(None)
 }
 ```
 
 ```text
-error[R-PanicSite]: `div` may panic, so it needs a `Panic` capability
+error[R-PanicSite]: `unwrap` may panic, so it needs a `Panic` capability
  --> example.weir:3:5
   |
-3 |     div[](total, count)
-  |     ^^^^^^^^^^^^^^^^^^^
+3 |     unwrap[](o)
+  |     ^^^^^^^^^^^
   = add `Panic` to the row; or use `+%`/`-%`/`*%`, `saturating_*`, `checked_*`, `match` on `Option`,
     or `gen_live(p, g)` for a panic-free form
 ```
@@ -883,6 +889,8 @@ From tests/surface/reject/R-fs-path-without-dir.weir.
 
 ```weir
 // `op_openat(&f, 1)` names a file by a path alone, with no directory to resolve it beneath.
+use std::device::{op_openat, sys_run, op_close};
+
 fn main() -> Int with Sys, Panic {
     let f = [0u8; 1];
     f.put_str(0, "f");
@@ -898,9 +906,9 @@ fn main() -> Int with Sys, Panic {
 
 ```text
 error[R-Path]: `op_openat` takes 3 operands, 2 given
- --> example.weir:5:19
+ --> example.weir:7:19
   |
-5 |     match sys_run(op_openat(&f, 1)) {
+7 |     match sys_run(op_openat(&f, 1)) {
   |                   ^^^^^^^^^^^^^^^^
   = the directory `&Fd` its path resolves beneath, then the path; no op names a file by a path alone
 ```
@@ -954,15 +962,17 @@ From tests/surface/reject/R-arena-queue.weir.
 
 ```weir
 // a queue owns continuations (needs_drop), so an arena cannot hold it
+use std::sched::{queue};
+
 fn main() with Alloc { let a = arena(); let _r = alloc_ref(a, queue()); }
 ```
 
 ```text
 error[R-RegionRef]: arena `a` runs no destructors and frees no boxes, and `Queue<_, _>` must be
                     destroyed (use `tracked_arena`, or `leak_ref` for a `forget` type)
- --> example.weir:2:50
+ --> example.weir:4:50
   |
-2 | fn main() with Alloc { let a = arena(); let _r = alloc_ref(a, queue()); }
+4 | fn main() with Alloc { let a = arena(); let _r = alloc_ref(a, queue()); }
   |                                                  ^^^^^^^^^^^^^^^^^^^^^
 ```
 
@@ -1136,6 +1146,8 @@ error[R-TypeBound]: destroying `String in heap` runs the drop glue of `std::buf:
 From tests/surface/reject/R-unsafe-surface-raw-outside.weir.
 
 ```weir
+use std::raw::{alloc_raw, ptr_read};
+
 fn main() -> u64 with Alloc {
     let p = alloc_raw::<u64>(1usize);
     ptr_read(p)
@@ -1144,9 +1156,9 @@ fn main() -> u64 with Alloc {
 
 ```text
 error[R-UnsafeScope]: `ptr_read` may break memory safety: write it inside `unsafe { … }`
- --> example.weir:3:5
+ --> example.weir:5:5
   |
-3 |     ptr_read(p)
+5 |     ptr_read(p)
   |     ^^^^^^^^^^^
 ```
 
@@ -1172,6 +1184,36 @@ error[R-UnusedCap]: `main` declares `Panic` and never uses it
 help: delete the unused `Panic`
   |
 2 | fn main() -> Int {
+```
+
+## S-Builtin
+
+From tests/surface/reject/S-builtin-outside-std.weir.
+
+```weir
+#[builtin]
+pub fn slot_next(s: Int) -> Bool;
+
+#[builtin]
+pub type Rc<T>;
+
+fn main() -> Int {
+    0
+}
+```
+
+```text
+error[S-Builtin]: `#[builtin]` declares what the compiler implements, which only std's modules do
+ --> example.weir:1:1
+  |
+1 | #[builtin]
+  | ^^^^^^^^^^
+
+error[S-Builtin]: `#[builtin]` declares what the compiler implements, which only std's modules do
+ --> example.weir:4:1
+  |
+4 | #[builtin]
+  | ^^^^^^^^^^
 ```
 
 ## S-Cap

@@ -7,9 +7,9 @@ use super::{Entry, Kind, Reference, STD_DIR, Sig, code_span, is_path, page_name,
 use crate::json::Json;
 
 /// The kinds' words, in the order the index numbers them.
-const KINDS: [&str; 15] = [
+const KINDS: [&str; 16] = [
     "effect", "op", "limit", "struct", "field", "enum", "variant", "fn", "extern", "handler",
-    "clause", "trait", "method", "impl", "const",
+    "clause", "trait", "method", "impl", "const", "type",
 ];
 
 /// The text of `search-index.js` for `r`: its own modules, then std's (pages under `STD_DIR`)

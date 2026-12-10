@@ -63,6 +63,12 @@ fn item_symbol(item: &ast::Item, lines: &Lines<'_>) -> Json {
         ast::ItemKind::Handler(h) => sym(&h.name, SymbolKind::Class, Vec::new()),
         ast::ItemKind::Limit(b) => sym(&b.name, SymbolKind::TypeParameter, Vec::new()),
         ast::ItemKind::Const(c) => sym(&c.name, SymbolKind::Constant, Vec::new()),
+        ast::ItemKind::Builtin(b) => match b.form {
+            ast::BuiltinForm::Fn { .. } => sym(&b.name, SymbolKind::Function, Vec::new()),
+            ast::BuiltinForm::Type => sym(&b.name, SymbolKind::Struct, Vec::new()),
+            ast::BuiltinForm::Effect => sym(&b.name, SymbolKind::Interface, Vec::new()),
+            ast::BuiltinForm::Handler => sym(&b.name, SymbolKind::Class, Vec::new()),
+        },
         ast::ItemKind::Trait(t) => {
             let member = |name: &ast::Ident, kind, range: Span| {
                 (

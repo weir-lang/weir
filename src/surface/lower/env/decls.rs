@@ -68,6 +68,9 @@ pub struct Decls {
     conversions: Table<Vec<usize>>,
     fns: Table<Arc<FnSig>>,
     externs: Table<Arc<ExternDecl>>,
+    /// Each `#[builtin] pub fn` by Core W name: the built-in a call resolving to it is
+    /// (surface.md §3 "Built-in declarations").
+    builtin_fns: Table<crate::syntax::Builtin>,
     /// Each `const` by Core W name, with its declared type (`Ty::Error` until pass 4 lowers it).
     consts: Table<Ty>,
     handlers: Table<Arc<HandlerSig>>,
@@ -120,6 +123,7 @@ impl Default for Decls {
             conversions: Layered::default(),
             fns: Layered::default(),
             externs: Layered::default(),
+            builtin_fns: Layered::default(),
             consts: Layered::default(),
             handlers: Layered::default(),
             traits: Layered::default(),
@@ -158,6 +162,7 @@ impl Decls {
             conversions: self.conversions.freeze(),
             fns: self.fns.freeze(),
             externs: self.externs.freeze(),
+            builtin_fns: self.builtin_fns.freeze(),
             consts: self.consts.freeze(),
             handlers: self.handlers.freeze(),
             traits: self.traits.freeze(),
@@ -260,6 +265,10 @@ impl Decls {
 
     pub fn declare_extern(&mut self, name: String, decl: Arc<ExternDecl>) {
         self.externs.insert(name, decl);
+    }
+
+    pub fn declare_builtin_fn(&mut self, name: String, b: crate::syntax::Builtin) {
+        self.builtin_fns.insert(name, b);
     }
 
     pub fn declare_const(&mut self, name: String, ty: Ty) {
@@ -582,6 +591,12 @@ impl Decls {
     #[inline]
     pub fn has_extern(&self, name: &str) -> bool {
         self.taken(name, self.externs.get(name)).is_some()
+    }
+
+    /// The built-in `#[builtin] pub fn` `name` (a Core W name) declares.
+    #[inline]
+    pub fn builtin_fn(&self, name: &str) -> Option<crate::syntax::Builtin> {
+        self.builtin_fns.get(name).copied()
     }
 
     #[inline]

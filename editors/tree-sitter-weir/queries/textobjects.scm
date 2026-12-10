@@ -2,6 +2,7 @@
 
 (function_item body: (_) @function.inside) @function.around
 (function_signature_item) @function.around
+(builtin_function_item) @function.around
 (clause body: (_) @function.inside) @function.around
 (extern_item body: (_) @function.inside) @function.around
 (closure_expression body: (_) @function.inside) @function.around

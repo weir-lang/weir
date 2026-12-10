@@ -89,6 +89,8 @@ pub enum Kind {
     Block,
     Method,
     Const,
+    /// A built-in or prelude type's `#[builtin] type` declaration.
+    Type,
 }
 
 impl Kind {
@@ -110,6 +112,7 @@ impl Kind {
             Kind::TraitMethod | Kind::Method => "method",
             Kind::Impl | Kind::Block => "impl",
             Kind::Const => "const",
+            Kind::Type => "type",
         }
     }
 
@@ -118,7 +121,13 @@ impl Kind {
     fn names_a_type(self) -> bool {
         matches!(
             self,
-            Kind::Effect | Kind::Limit | Kind::Struct | Kind::Enum | Kind::Handler | Kind::Trait
+            Kind::Effect
+                | Kind::Limit
+                | Kind::Struct
+                | Kind::Enum
+                | Kind::Handler
+                | Kind::Trait
+                | Kind::Type
         )
     }
 }
@@ -132,6 +141,9 @@ pub enum Facts {
     Committed(Vec<String>),
     /// A `pub fn` its module's committed `.iface` has no entry for.
     Unpublished,
+    /// A `#[builtin]` function or method: the compiler implements it, and its own rule types
+    /// each call, so it has no `.iface` entry.
+    Builtin,
 }
 
 /// One documented item or member.
@@ -450,7 +462,7 @@ impl Builder<'_> {
             let owners: BTreeMap<(bool, &str), usize> = (out.iter().enumerate())
                 .filter_map(|(i, e)| match e.kind {
                     Kind::Trait => Some(((true, e.name.as_str()), i)),
-                    Kind::Struct | Kind::Enum => Some(((false, e.name.as_str()), i)),
+                    Kind::Struct | Kind::Enum | Kind::Type => Some(((false, e.name.as_str()), i)),
                     _ => None,
                 })
                 .collect();
@@ -513,6 +525,7 @@ impl Builder<'_> {
             K::Struct => Kind::Struct,
             K::Enum => Kind::Enum,
             K::Fn => Kind::Fn,
+            K::BuiltinType => Kind::Type,
             K::Extern => Kind::Extern,
             K::Handler => Kind::Handler,
             K::Trait => Kind::Trait,
@@ -521,7 +534,10 @@ impl Builder<'_> {
         let mut e = self.entry(n, kind, &name, format!("{}.{name}", kind.word()), true);
         match n.kind {
             K::Fn | K::Extern => {
-                e.facts = (self.facts)(std::slice::from_ref(&name));
+                e.facts = match n.child_node(K::BuiltinAttr) {
+                    Some(_) => Facts::Builtin,
+                    None => (self.facts)(std::slice::from_ref(&name)),
+                };
                 e.sig = Some(self.sig(n, None, None, &[]));
             }
             K::Effect => e.members = self.members(n, K::Op, Kind::Op, &name, true),
@@ -537,6 +553,12 @@ impl Builder<'_> {
                 e.sig = Some(self.sig(n, None, None, &[]));
             }
             _ => {}
+        }
+        // A built-in type, or a prelude effect or handler std documents: no `.iface` entry.
+        if matches!(n.kind, K::BuiltinType | K::Effect | K::Handler)
+            && n.child_node(K::BuiltinAttr).is_some()
+        {
+            e.facts = Facts::Builtin;
         }
         if n.kind == K::Struct
             && let Some(glue) = n.child_node(K::DropGlue)
@@ -734,7 +756,10 @@ impl Builder<'_> {
                 let name = self.name(m);
                 let anchor = format!("method.{}.{name}", head.ty);
                 let mut e = self.entry(m, Kind::Method, &name, anchor, true);
-                e.facts = (self.facts)(&[head.ty.clone(), name]);
+                e.facts = match m.child_node(K::BuiltinAttr) {
+                    Some(_) => Facts::Builtin,
+                    None => (self.facts)(&[head.ty.clone(), name]),
+                };
                 e.sig = Some(self.sig(m, Some(&head.ty), n.child_node(K::Ty), &outer));
                 e
             })
@@ -1061,6 +1086,19 @@ fn link_prose(
 
 // ---------------------------------------------------------------------------------------------
 // Rendering.
+
+/// What a `#[builtin]` entry (`Facts::Builtin`) says in place of a committed interface.
+pub fn builtin_note(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Type => {
+            "Built-in type: the compiler implements it, and every module names it without a `use`."
+        }
+        Kind::Effect | Kind::Handler => "The prelude's: every module names it without a `use`.",
+        _ => {
+            "Built-in: the compiler implements it, and its own rule checks each use, so it has no committed interface."
+        }
+    }
+}
 
 /// What a control kind tells a handler's clause and the code that performs the op.
 pub fn control_gloss(kind: &str) -> &'static str {

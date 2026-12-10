@@ -709,9 +709,11 @@ trace: work, work, work, connection closed, cancelled
 
 Continuations are one-shot. `resume` consumes `k`, so a clause that resumes it twice is rejected: ``error[W-Move]: use of moved value `k` ``.
 
-A clause need not resume at once: it can store the continuation and resume it later. That is all an async runtime is. Here a scheduler parks a task in a queue and wakes it in its `finally` block, which runs when the `with` body is done. `Queue<Unit, once>` is the prelude's queue of continuations, here `once` ones that resume with a `Unit`: `queue()` makes an empty one, and `push` and `pop` move a continuation in and out.
+A clause need not resume at once: it can store the continuation and resume it later. That is all an async runtime is. Here a scheduler parks a task in a queue and wakes it in its `finally` block, which runs when the `with` body is done. `Queue<Unit, once>` is the prelude's queue of continuations, here `once` ones that resume with a `Unit`: `queue()` makes an empty one, and `push` and `pop` move a continuation in and out. They are `std::sched`'s, the home of the built-ins executors are written with, so the program imports them; `weir doc --std` documents each.
 
 ```weir
+use std::sched::{drop_empty, pop, push, queue};
+
 effect Task {
     once fn park();
 }
@@ -2165,6 +2167,8 @@ Try it: make `total` a plain `0`, write `total += i + 1;` in the branch, and ret
 There is no guard value: the `&mut T` lives only inside the closure, which cannot return it (W-ClosureBorrow: a closure handed to a `fn(…)` parameter returns no borrow). The closure also may not suspend. Its envelope is at most `{A}`: it may abort, which releases the lock, but a task that parks while holding a lock blocks every other user of the lock until it is resumed. Here the task parks inside `with_lock`, and the scheduler that would resume it needs the same mutex first:
 
 ```weir
+use std::sched::{drop_empty, pop, push, queue};
+
 effect Task {
     once fn park();
 }
@@ -2198,23 +2202,23 @@ fn main() -> Int with Panic, Lock {
 ```text
 error[R-NoReentry]: an argument of `Lock.with_lock` may enter the clauses of the capability it is
                     handed to (directly, or through another capability's clauses)
-  --> main.weir:21:9
+  --> main.weir:23:9
    |
-21 |         m.with_lock(|n| {
+23 |         m.with_lock(|n| {
    |         ^^^^^^^^^^^^^^^^^
 ...
-25 |         });
+27 |         });
    |         ^^
    = the clause would re-enter its own capability
 
 error[R-Envelope]: `Lock.with_lock` holds the lock across its callback, whose envelope is at most
                    {A} (R-LockEnvelope), and the callback takes edges {A, S}
-  --> main.weir:21:9
+  --> main.weir:23:9
    |
-21 |         m.with_lock(|n| {
+23 |         m.with_lock(|n| {
    |         ^^^^^^^^^^^^^^^^^
 ...
-25 |         });
+27 |         });
    |         ^^
 ```
 
@@ -2457,9 +2461,12 @@ trace: joined
 
 ### Writing an executor
 
-The prelude executors are ordinary handlers, and you can write your own. A real one keeps its tasks in a `Slots` table, a continuation table in the handler's state. Waiting tasks submit their I/O to the root `Reactor`, the one capability that drives the device:
+The prelude executors are ordinary handlers, and you can write your own. A real one keeps its tasks in a `Slots` table, a continuation table in the handler's state, which `slots()` makes and `std::sched`'s `slot_…` built-ins work. Waiting tasks submit their I/O to the root `Reactor`, the one capability that drives the device, through `std::device`'s operations:
 
 ```weir
+use std::device::{op_timeout};
+use std::sched::{slot_done, slot_drop, slot_inflight, slot_new, slot_next, slot_push_ready, slot_reap, slot_submit, slot_take, task};
+
 effect Exec {
     once fn readable(src: Int);
     fn spawn(f: held fn());
@@ -4704,6 +4711,7 @@ pub fn spawn_clients(port: u16) with Net {
 use std::net::Blocking;
 use http::acceptor;
 use clients::{admissions, spawn_clients};
+use std::device::{op_listen, sys_run, op_close};
 
 const PORT: u16 = 18080;
 
@@ -4744,6 +4752,7 @@ trace: GET / ok, GET /len/16 ok, GET /nope ok, malformed: 400, HTTP/1.0: closed,
 use std::net::Evented;
 use http::acceptor;
 use clients::{admissions, spawn_clients};
+use std::device::{op_listen, sys_run, op_close};
 
 const PORT: u16 = 18080;
 

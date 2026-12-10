@@ -24,6 +24,7 @@ pub use base::KeptBase;
 pub(crate) use base::{StdBase, StdKey};
 pub use closure::{STRUCT as CLOSURE_STRUCT, literal_rows};
 pub(crate) use env::Made;
+pub use expr::builtin_methods;
 pub(super) use expr::route::byte_method;
 pub(super) use infer::needs_homed_let_annotation;
 pub(crate) use items::Lowering;

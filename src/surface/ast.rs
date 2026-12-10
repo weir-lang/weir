@@ -184,6 +184,33 @@ pub enum ItemKind {
     Trait(Trait),
     Impl(Impl),
     Const(Const),
+    Builtin(BuiltinDecl),
+}
+
+/// `#[builtin] pub fn name(…) -> R with Row;` or `#[builtin] pub type Name<…>;` in std, or a
+/// `#[builtin]` method of an inherent `impl` (surface.md §3 "Built-in declarations"): the home,
+/// documentation and signature of a compiler built-in, whose own rule types its calls. It lowers
+/// to no Core W; a function's binds its name in its module.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BuiltinDecl {
+    pub name: Ident,
+    pub form: BuiltinForm,
+    /// The `#[builtin]` attribute.
+    pub attr: Span,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BuiltinForm {
+    /// A function or method, with its value parameters, the receiver not counted.
+    Fn {
+        recv: bool,
+        params: usize,
+    },
+    Type,
+    /// A prelude effect, with its ops.
+    Effect,
+    /// A prelude handler's head, `handler H for E;`.
+    Handler,
 }
 
 /// `[pub] const NAME: ty = init;` (surface.md §3): a compile-time value; also an associated
@@ -601,6 +628,8 @@ pub struct Impl {
     pub alias: Option<QualName>,
     /// Each method with whether it is written `pub`.
     pub methods: Vec<(bool, Fn)>,
+    /// `#[builtin]` methods (surface.md §3 "Built-in declarations"), each written `pub`.
+    pub builtins: Vec<BuiltinDecl>,
     /// `type X = U;`: the associated types of a trait impl.
     pub types: Vec<(Ident, Ty)>,
     /// `[pub] const N: T = e;`: an inherent impl's associated consts, or a trait impl's (whose

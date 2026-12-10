@@ -14,11 +14,16 @@ pub enum Items {
     Any,
     /// The `pub trait`s alone.
     Traits,
+    /// The `pub fn`s a `#[builtin]` line declares (surface.md §3 "Built-in declarations").
+    Builtins,
 }
 
 /// Each name a line `pub <kind> <name>` of `text` declares for a kind of `which`, in file order.
 fn pub_items(text: &str, which: Items) -> impl Iterator<Item = &str> {
-    (text.lines().filter_map(|l| l.strip_prefix("pub "))).filter_map(move |rest| {
+    let mut builtin = false;
+    text.lines().filter_map(move |l| {
+        let after_attr = std::mem::replace(&mut builtin, l == "#[builtin]");
+        let rest = l.strip_prefix("pub ")?;
         // `pub const fn f` is a function (R-Comptime clause 8), `pub const N` a constant.
         let rest = rest
             .strip_prefix("const ")
@@ -29,6 +34,7 @@ fn pub_items(text: &str, which: Items) -> impl Iterator<Item = &str> {
         let wanted = match which {
             Items::Any => KINDS.contains(&kind),
             Items::Traits => kind == "trait",
+            Items::Builtins => after_attr && kind == "fn",
         };
         match wanted {
             true => words.find(|w| !w.is_empty()),

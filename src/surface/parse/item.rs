@@ -70,7 +70,10 @@ impl<'s> Parser<'s> {
 
     pub(super) fn item(&mut self) -> PResult<SyntaxKind> {
         let mut has_on_abort = false;
-        if self.is_sym(Sym::Hash) && self.word_at(2) == "test" {
+        let builtin = self.at_builtin_attr();
+        if builtin {
+            self.builtin_attr()?;
+        } else if self.is_sym(Sym::Hash) && self.word_at(2) == "test" {
             // On any item: S-Test, not S-Parse, names a misplaced one (systems.md §13.1).
             self.sub(SyntaxKind::TestAttr, |p| {
                 p.bump();
@@ -96,6 +99,45 @@ impl<'s> Parser<'s> {
         }
         if has_on_abort && !self.is_kw("struct") {
             return self.err_here("`#[on_abort = …]` applies only to struct declarations");
+        }
+        if builtin {
+            // `#[builtin]` (surface.md §3 "Built-in declarations"): a bodiless `fn`, a `type`, a
+            // prelude effect or a prelude handler's head, `pub`, since it is what std publishes
+            // of the compiler and the prelude.
+            if !public {
+                return self.expected("`pub` after `#[builtin]`");
+            }
+            return match self.word() {
+                "fn" => {
+                    self.bump_kw();
+                    self.builtin_fn_decl(false)?;
+                    Ok(SyntaxKind::Fn)
+                }
+                "type" => {
+                    self.bump_kw();
+                    // A built-in type's own name, which `decl_name` reserves.
+                    self.ident()?;
+                    self.opt_tparams(TpSite::Plain)?;
+                    self.expect_sym(Sym::Semi)?;
+                    Ok(SyntaxKind::BuiltinType)
+                }
+                "effect" => {
+                    self.bump_kw();
+                    self.effect_decl()?;
+                    Ok(SyntaxKind::Effect)
+                }
+                "handler" => {
+                    self.bump_kw();
+                    self.ident()?;
+                    self.opt_tparams(TpSite::Plain)?;
+                    self.expect_kw("for")?;
+                    self.qual_name()?;
+                    self.opt_targs()?;
+                    self.expect_sym(Sym::Semi)?;
+                    Ok(SyntaxKind::Handler)
+                }
+                _ => self.expected("a `fn`, `type`, `effect` or `handler` after `#[builtin]`"),
+            };
         }
         let (kind, decl): (SyntaxKind, fn(&mut Self) -> PResult<()>) = match self.word() {
             "effect" => (SyntaxKind::Effect, Self::effect_decl),
@@ -129,6 +171,39 @@ impl<'s> Parser<'s> {
         self.bump_kw();
         decl(self)?;
         Ok(kind)
+    }
+
+    /// Whether `#[builtin]` starts here.
+    fn at_builtin_attr(&self) -> bool {
+        self.is_sym(Sym::Hash) && self.is_sym_at(1, Sym::LBracket) && self.word_at(2) == "builtin"
+    }
+
+    /// `#[builtin]`, as an attribute node.
+    fn builtin_attr(&mut self) -> PResult<()> {
+        self.sub(SyntaxKind::BuiltinAttr, |p| {
+            p.bump();
+            p.expect_sym(Sym::LBracket)?;
+            p.expect_kw("builtin")?;
+            p.expect_sym(Sym::RBracket)
+        })
+    }
+
+    /// A built-in's declaration after its `fn`: its name, type parameters, parameters (a
+    /// receiver when `method`), result and row, and `;` where a body would be.
+    fn builtin_fn_decl(&mut self, method: bool) -> PResult<()> {
+        self.ident()?;
+        self.opt_tparams(TpSite::Plain)?;
+        self.params_with_recv(method)?;
+        if self.eat_sym(Sym::Arrow) {
+            self.ty()?;
+        }
+        self.opt_row()?;
+        if self.is_sym(Sym::LBrace) {
+            return self.err_here(
+                "a `#[builtin]` declaration has no body: the compiler implements it; end it with `;`",
+            );
+        }
+        self.expect_sym(Sym::Semi)
     }
 
     /// `{ member… }` of an effect, handler, trait or `impl`: each member recovers on its own.
@@ -714,6 +789,19 @@ impl<'s> Parser<'s> {
                     p.ty()?;
                     p.expect_sym(Sym::Semi)?;
                     return Ok(SyntaxKind::AssocType);
+                }
+                let builtin = p.at_builtin_attr();
+                if builtin {
+                    if trait_impl {
+                        return p.err_here("`#[builtin]` declares an inherent method, never a trait impl's");
+                    }
+                    p.builtin_attr()?;
+                }
+                if builtin {
+                    p.expect_kw("pub")?;
+                    p.expect_kw("fn")?;
+                    p.builtin_fn_decl(true)?;
+                    return Ok(SyntaxKind::ImplMethod);
                 }
                 p.eat_kw("pub");
                 if p.is_kw("const") && p.word_at(1) == "fn" {

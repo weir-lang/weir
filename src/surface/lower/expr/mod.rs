@@ -20,6 +20,8 @@ mod simd;
 mod types;
 mod views;
 
+pub use calls::builtin_methods;
+
 use std::collections::{HashMap, HashSet};
 
 use super::super::nav::Target;

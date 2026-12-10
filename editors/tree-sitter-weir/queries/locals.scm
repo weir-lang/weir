@@ -3,6 +3,7 @@
 [
   (function_item)
   (function_signature_item)
+  (builtin_function_item)
   (clause)
   (closure_expression)
   (block)

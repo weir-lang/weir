@@ -16,6 +16,7 @@ impl<'s> Builder<'s> {
                 | SyntaxKind::Struct
                 | SyntaxKind::Enum
                 | SyntaxKind::Fn
+                | SyntaxKind::BuiltinType
                 | SyntaxKind::Extern
                 | SyntaxKind::Handler
                 | SyntaxKind::Trait
@@ -76,6 +77,9 @@ impl<'s> Builder<'s> {
     pub(super) fn item(&self, n: &Node) -> Item {
         let public = self.has_kw(n, "pub");
         let kind = match n.kind {
+            _ if n.child_node(SyntaxKind::BuiltinAttr).is_some() => {
+                ItemKind::Builtin(self.builtin_decl(n))
+            }
             SyntaxKind::Effect => ItemKind::Effect(self.effect_decl(n)),
             SyntaxKind::LimitItem => ItemKind::Limit(self.limit_item(n)),
             SyntaxKind::Struct => ItemKind::Struct(self.struct_decl(n)),
@@ -94,6 +98,27 @@ impl<'s> Builder<'s> {
             test,
             kind,
             span: n.span(self.file),
+        }
+    }
+
+    /// A `#[builtin]` function, method, type, effect or handler: `n` holds a `BuiltinAttr`.
+    fn builtin_decl(&self, n: &Node) -> BuiltinDecl {
+        let attr = n
+            .child_node(SyntaxKind::BuiltinAttr)
+            .expect("a #[builtin] node");
+        let form = match n.kind {
+            SyntaxKind::BuiltinType => BuiltinForm::Type,
+            SyntaxKind::Effect => BuiltinForm::Effect,
+            SyntaxKind::Handler => BuiltinForm::Handler,
+            _ => BuiltinForm::Fn {
+                recv: n.child_node(SyntaxKind::Recv).is_some(),
+                params: n.child_nodes_of(SyntaxKind::Param).count(),
+            },
+        };
+        BuiltinDecl {
+            name: self.first_ident(n),
+            form,
+            attr: attr.span(self.file),
         }
     }
 
@@ -567,13 +592,15 @@ impl<'s> Builder<'s> {
         });
         let ty = self.ty(n.child_node(SyntaxKind::Ty).unwrap());
         let alias = (n.child_node(SyntaxKind::ImplAlias)).map(|a| self.first_qual_name(a));
-        let methods = n
-            .child_nodes_of(SyntaxKind::ImplMethod)
+        let (builtin, plain): (Vec<&Node>, Vec<&Node>) = (n.child_nodes_of(SyntaxKind::ImplMethod))
+            .partition(|m| m.child_node(SyntaxKind::BuiltinAttr).is_some());
+        let methods = (plain.into_iter())
             .map(|m| {
                 let pub_m = self.has_kw(m, "pub");
                 (pub_m, self.fn_decl(m))
             })
             .collect();
+        let builtins = builtin.into_iter().map(|m| self.builtin_decl(m)).collect();
         let types = (n.child_nodes_of(SyntaxKind::AssocType))
             .map(|t| {
                 let ty = self.ty(t.child_node(SyntaxKind::Ty).unwrap());
@@ -590,6 +617,7 @@ impl<'s> Builder<'s> {
             ty,
             alias,
             methods,
+            builtins,
             types,
             consts,
         }

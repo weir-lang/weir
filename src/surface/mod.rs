@@ -24,6 +24,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock};
 
 use self::ast::Bodies;
+pub use self::lower::builtin_methods;
 use self::nav::Nav;
 pub use self::partial::PartialTypes;
 use crate::stdlib::{Embedded, FILES};
@@ -72,6 +73,10 @@ pub(crate) const IMPLICIT_STD_MODULES: &[&[&str]] = &[
 
 /// The std module an interpolated literal's string functions are in (decision 9276).
 const INTERP_MODULE: &[&str] = &[crate::stdlib::NAME, "string"];
+
+/// The module of the prelude's `#[builtin]` declarations (surface.md §3), which no `use` line
+/// reaches and only a whole-std load reads, so hover and `weir query` find them.
+const PRELUDE_MODULE: &[&str] = &[crate::stdlib::NAME, crate::stdlib::PRELUDE];
 
 /// Whether a file outside std writes an interpolated literal, `f"…"`.
 fn interpolates(ld: &Loading<'_>) -> bool {
@@ -138,6 +143,7 @@ named_enum! {
         Module => "S-Module",
         Test => "S-Test",
         Unsafe => "S-Unsafe",
+        Builtin => "S-Builtin",
         EffectGeneric => "S-EffectGeneric",
         UnusedVar => "S-UnusedVar",
         UnusedImport => "S-UnusedImport",
@@ -185,6 +191,7 @@ impl SRule {
             | SRule::Module
             | SRule::Test
             | SRule::Unsafe
+            | SRule::Builtin
             | SRule::EffectGeneric => true,
         }
     }
@@ -527,8 +534,8 @@ pub enum StdLoad {
     Reached,
     /// The modules the program names, every item of them: what the reach is tested against.
     Named,
-    /// Every prelude-type module and every std `use` line, every item: what lists or answers
-    /// about std's items needs (`weir doc`, `weir query`, the LSP's completion).
+    /// Every prelude-type module, `std::prelude` and every std `use` line, every item: what
+    /// lists or answers about std's items needs (`weir doc`, `weir query`, the LSP's completion).
     Whole,
 }
 
@@ -1798,7 +1805,8 @@ fn elaborate_files(
                 .chain(IMPLICIT_STD_MODULES.iter().copied())
                 .chain(std::iter::once(INTERP_MODULE))
                 .chain(std::iter::once(BYTES_MODULE))
-                .chain(debug.then_some(DEBUG_MODULE));
+                .chain(debug.then_some(DEBUG_MODULE))
+                .chain((opts.std == StdLoad::Whole).then_some(PRELUDE_MODULE));
             for (i, module) in modules.enumerate() {
                 let key = &module[usize::from(in_std)..];
                 let key: Vec<String> = key.iter().map(|s| s.to_string()).collect();
@@ -2809,7 +2817,8 @@ mod tests {
                 ast::ItemKind::Effect(_)
                 | ast::ItemKind::Limit(_)
                 | ast::ItemKind::Enum(_)
-                | ast::ItemKind::Const(_) => {}
+                | ast::ItemKind::Const(_)
+                | ast::ItemKind::Builtin(_) => {}
             }
         }
         file.bodies = Bodies::Skip;

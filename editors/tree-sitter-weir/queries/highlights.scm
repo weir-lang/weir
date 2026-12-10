@@ -84,6 +84,7 @@
 
 (function_item name: (identifier) @function)
 (function_signature_item name: (identifier) @function)
+(builtin_function_item name: (identifier) @function)
 (extern_item name: (identifier) @function)
 (op_declaration name: (identifier) @function)
 (clause name: (identifier) @function)

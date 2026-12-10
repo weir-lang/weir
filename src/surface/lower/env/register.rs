@@ -199,6 +199,7 @@ impl Env {
                     let core = self.declare_item_name(file, public, h, DeclKind::Handler);
                     self.scope.publish(file, &h.name, core);
                 }
+                self.check_builtin_methods(file, imp);
             }
             ast::ItemKind::Const(c) => {
                 if public && crate::surface::lower::assoc::is_check(c) {
@@ -208,6 +209,86 @@ impl Env {
                 let core_name = self.declare_item_name(file, public, &c.name, DeclKind::Const);
                 self.decls.declare_const(core_name, Ty::Error);
             }
+            ast::ItemKind::Builtin(b) => self.register_builtin(file, b),
+        }
+    }
+
+    /// S-Builtin (surface.md §3 "Built-in declarations"): a `#[builtin]` item is std's, and
+    /// declares a built-in function of its own arity, or a built-in or prelude type, effect or
+    /// handler. A function is an item of its module, which a call resolving to it calls.
+    fn register_builtin(&mut self, file: FileId, b: &ast::BuiltinDecl) {
+        if !self.scope.in_std(file) {
+            let msg =
+                "`#[builtin]` declares what the compiler implements, which only std's modules do";
+            self.err(SRule::Builtin, b.attr, msg);
+            return;
+        }
+        let name = &b.name.name;
+        let ast::BuiltinForm::Fn {
+            recv: false,
+            params,
+        } = b.form
+        else {
+            let (known, what) = match b.form {
+                ast::BuiltinForm::Type => (
+                    super::builtin_type(name) || self.scope.is_prelude(name),
+                    "type",
+                ),
+                ast::BuiltinForm::Effect => (self.scope.is_prelude(name), "effect"),
+                _ => (self.scope.is_prelude(name), "handler"),
+            };
+            if !known {
+                let msg = format!("`{name}` is no built-in or prelude {what}");
+                self.err(SRule::Builtin, b.name.span, msg);
+            }
+            return;
+        };
+        let Some(builtin) = crate::syntax::Builtin::from_name(name) else {
+            let msg = format!("`{name}` is no built-in function");
+            self.err(SRule::Builtin, b.name.span, msg);
+            return;
+        };
+        let spec = builtin.spec();
+        if params != spec.arity + spec.optional {
+            let msg = format!(
+                "`{name}` takes {} arguments, so its declaration has as many parameters, not {params}",
+                spec.arity + spec.optional
+            );
+            self.err(SRule::Builtin, b.name.span, msg);
+        }
+        let core = self.declare_item_name(file, true, &b.name, DeclKind::Function);
+        self.decls.declare_builtin_fn(core, builtin);
+    }
+
+    /// S-Builtin for an `impl`'s `#[builtin]` methods: std's alone, each with a receiver and a
+    /// built-in method the surface finds on the impl's type (`lower::builtin_methods`).
+    fn check_builtin_methods(&mut self, file: FileId, imp: &ast::Impl) {
+        let Some(first) = imp.builtins.first() else {
+            return;
+        };
+        if !self.scope.in_std(file) {
+            let msg =
+                "`#[builtin]` declares what the compiler implements, which only std's modules do";
+            self.err(SRule::Builtin, first.attr, msg);
+            return;
+        }
+        let head = builtin_head(&imp.ty);
+        let known = head
+            .map(crate::surface::lower::builtin_methods)
+            .unwrap_or_default();
+        for b in &imp.builtins {
+            let name = &b.name.name;
+            let msg = match (b.form, head) {
+                (ast::BuiltinForm::Fn { recv: false, .. }, _) => format!(
+                    "`{name}` takes no receiver: a built-in method's declaration takes `self`, and a path form (`Box::new`) is documented on its type"
+                ),
+                (_, None) => "a built-in method is declared on a built-in type".to_string(),
+                (_, Some(h)) if !known.contains(&name.as_str()) => {
+                    format!("`{name}` is no built-in method of `{h}`")
+                }
+                _ => continue,
+            };
+            self.err(SRule::Builtin, b.name.span, msg);
         }
     }
 
@@ -442,4 +523,27 @@ impl Env {
         self.scope.declare_variant(file, &id.name, &core, public);
         core
     }
+}
+
+/// The name of the built-in type an `impl` of `#[builtin]` methods is for, as
+/// `lower::builtin_methods` reads it (`u8`, `Simd`, `Mask`, `Atomic`, `Option`).
+fn builtin_head(ty: &ast::Ty) -> Option<&str> {
+    use ast::TyKind as T;
+    Some(match &ty.kind {
+        T::Int => "Int",
+        T::Fixed(it) => it.name(),
+        T::Float(ft) => ft.name(),
+        T::Char => "char",
+        T::Str => "Str",
+        T::Bytes(_) => "Bytes",
+        T::Arena => "Arena",
+        T::Tracked(_) => "Tracked",
+        T::Pool(_) => "Pool",
+        T::Atomic(_) => "Atomic",
+        T::Mutex(_) => "Mutex",
+        T::Simd { mask: false, .. } => "Simd",
+        T::Simd { mask: true, .. } => "Mask",
+        T::Named { path, .. } => path.last()?.name.as_str(),
+        _ => return None,
+    })
 }

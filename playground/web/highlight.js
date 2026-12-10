@@ -4,7 +4,7 @@
 
 const words = (s) => new Set(s.split(/\s+/));
 const KEYWORD = words(
-  "effect limit struct enum fn extern link handler trait impl type use as op drop finally cont for pub in const canon comptime dyn test " +
+  "effect limit struct enum fn extern link handler trait impl type use as op drop finally cont for pub in const canon comptime dyn test builtin " +
   "if else match loop while let with requires ensures where uninit return break continue resume cancel destroy discard forget new " +
   "shield within unsafe par on_abort wrapping move self Self",
 );
