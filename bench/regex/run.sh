@@ -125,14 +125,20 @@ run() {
     (cd "$OUT" && taskset -c "$PIN" "$@" "./$cpu/$prog" "$model" "$n" "prep/$name.pat" "prep/$name.hay" </dev/null)
 }
 
+# counted: the sum of the instruction counts in `perf stat -x,` output on stdin.
+counted() {
+    awk -F, '$3 ~ /instructions/ && $1 ~ /^[0-9]+$/ { s += $1 } END { print s + 0 }'
+}
+
 # instr CPU PROG MODEL ROUNDS NAME PER: (I(n) − I(1)) / (n − 1) / PER over RUNS pairs of runs:
-# the median and the spread.
+# the median and the spread. A hybrid CPU's perf prints a line per core type's PMU, the one the
+# pinned program does not run on `<not counted>`: the counted lines are summed.
 instr() {
     local cpu=$1 prog=$2 model=$3 n=$4 name=$5 per=$6 k vals=() a b
     for k in $(seq "$RUNS"); do
-        a=$(run "$cpu" "$prog" "$model" "$n" "$name" perf stat -x, -e instructions:u 2>&1 >/dev/null | grep instructions)
-        b=$(run "$cpu" "$prog" "$model" 1 "$name" perf stat -x, -e instructions:u 2>&1 >/dev/null | grep instructions)
-        vals+=("$(python3 -c "print((${a%%,*} - ${b%%,*}) / ($n - 1) / $per)")")
+        a=$(run "$cpu" "$prog" "$model" "$n" "$name" perf stat -x, -e instructions:u 2>&1 >/dev/null | counted)
+        b=$(run "$cpu" "$prog" "$model" 1 "$name" perf stat -x, -e instructions:u 2>&1 >/dev/null | counted)
+        vals+=("$(python3 -c "print(($a - $b) / ($n - 1) / $per)")")
     done
     python3 - "${vals[@]}" <<'EOF'
 import statistics, sys
