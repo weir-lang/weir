@@ -10567,7 +10567,9 @@ fn nested_with_bodies_pass_only_reached_capabilities() {
 /// `std::regex` at full size (tests/std's step budget holds a few patterns a test), each program
 /// built with -O2 and run with `full`: tests/std/regex_corpus.weir, every case against what the
 /// regex crate 1.13.2 answered for it; tests/std/regex_long.weir, a DFA that thrashes on 3000
-/// bytes and a search per line over 4 MB of text, the counts the crate's on the same text.
+/// bytes and a search per line over 4 MB of text, the counts the crate's on the same text;
+/// tests/std/regex_literal.weir, a one-literal search at every length to 300 and every position,
+/// against a search a byte at a time.
 #[test]
 fn regex_long_native() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -10577,6 +10579,7 @@ fn regex_long_native() {
             "regex_long",
             "1 match, ending at 2998\n286 lines with an address, 286 with bob",
         ),
+        ("regex_literal", "85610 searches, 0 differ"),
     ];
     common::par_map(cases, |(name, last)| {
         let path = root.join(format!("tests/std/{name}.weir"));

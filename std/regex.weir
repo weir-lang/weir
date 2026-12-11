@@ -21,9 +21,9 @@
 //! those literals and runs no automaton; one whose matches all start with a few literals skips
 //! the forward DFA from one occurrence of them to the next; and one with a literal inside
 //! (`\w+@\w+\.com`) finds it first, then runs back from it for where the match starts. The
-//! literals are found 64 bytes at a time by vector compares. The caches are made by `new` and
-//! live in the `Regex`, so a search takes `&mut self` and allocates nothing: a loop matching
-//! line after line allocates only in `new`.
+//! literals are found by vector compares, 64 bytes at a time, and a single literal by two of its
+//! bytes 128 at a time. The caches are made by `new` and live in the `Regex`, so a search takes
+//! `&mut self` and allocates nothing: a loop matching line after line allocates only in `new`.
 //!
 //! What differs from the crate: searches take `&mut self` (the crate hides its cache behind
 //! `&self` in a pool); iteration is a cursor holding positions only, pulled with the regex and
@@ -4528,7 +4528,14 @@ impl Lits {
         None
     }
 
-    // One literal by two of its bytes, `b0` at `o0` and `b1` at `o1` of a candidate.
+    // One literal by two of its bytes, `b0` at `o0` and `b1` at `o1` of a candidate. The
+    // candidate starts are two streams of one length, `a[i] == b0` and `b[i] == b1`, searched 128
+    // starts a round with no bounds test inside it: four 32-byte windows of each stream,
+    // `(x ^ b0) | (y ^ b1)` zero exactly where both bytes are, their lane-wise minimum tested by
+    // one compare and one mask, and the exact masks taken only on a hit. A round is then XORs, ORs
+    // and minimums, which the x86-64 core measured issues at twice the rate of compares (bench/regex
+    // results.md, 2026-12-11). The last starts, fewer than 128 and their loads near the end, go
+    // 64 at a time.
     fn find_pair(
         &self,
         hay: &[u8],
@@ -4539,11 +4546,39 @@ impl Lits {
         o1: usize,
         b1: u8,
     ) -> Option<(usize, usize)> {
+        let n = hay.len();
         let i = from;
+        if o0 < n && o1 < n {
+            let a = &hay[o0..n];
+            let b = &hay[o1..n];
+            let m = if a.len() < b.len() { a.len() } else { b.len() };
+            let v0 = Simd::<u8, 32>::splat(b0);
+            let v1 = Simd::<u8, 32>::splat(b1);
+            if 128 <= m {
+                while i <= m - 128 {
+                    let x0 = pair_window(a, b, i, v0, v1);
+                    let x1 = pair_window(a, b, i + 32, v0, v1);
+                    let x2 = pair_window(a, b, i + 64, v0, v1);
+                    let x3 = pair_window(a, b, i + 96, v0, v1);
+                    if umin(umin(x0, x1), umin(x2, x3)).simd_eq(Simd::splat(0)).any() {
+                        let h: usize = 0;
+                        while h < 2 {
+                            let mask = if h == 0 { zeros64(x0, x1) } else { zeros64(x2, x3) };
+                            while mask != 0 {
+                                let c = i +% h *% 64 +% mask.trailing_zeros().wrap::<usize>();
+                                if c > last { return None };
+                                if let Some(e) = self.at(hay, c) { return Some((c, e)) };
+                                mask &= mask -% 1;
+                            }
+                            h +%= 1;
+                        }
+                    };
+                    i += 128;
+                }
+            };
+        };
         while i <= last {
-            // A lane is zero where both bytes are there: one compare and one mask a block. The
-            // loads are proved inside `hay` but near its end.
-            let n = hay.len();
+            // The loads are proved inside `hay` but near its end.
             let j0 = i +% o0;
             let j1 = i +% o1;
             let x = if 64 <= n && j0 <= n - 64 {
@@ -4569,6 +4604,28 @@ impl Lits {
         }
         None
     }
+}
+
+// The 32 candidate starts from `i` of `find_pair`'s streams, each lane zero where both bytes are.
+fn pair_window(
+    a: &[u8],
+    b: &[u8],
+    i: usize,
+    v0: Simd<u8, 32>,
+    v1: Simd<u8, 32>,
+) -> Simd<u8, 32> requires i + 32 <= a.len() && i + 32 <= b.len() {
+    (Simd::<u8, 32>::load(a, i) ^ v0) | (Simd::<u8, 32>::load(b, i) ^ v1)
+}
+
+// The lane-wise unsigned minimum, which LLVM selects as `pminub`/`umin`.
+fn umin(x: Simd<u8, 32>, y: Simd<u8, 32>) -> Simd<u8, 32> {
+    x.simd_lt(y).select(x, y)
+}
+
+// The zero lanes of `x` then `y`, bit `k` lane `k` of `x` and bit `32 + k` lane `k` of `y`.
+fn zeros64(x: Simd<u8, 32>, y: Simd<u8, 32>) -> u64 {
+    let z = Simd::<u8, 32>::splat(0);
+    x.simd_eq(z).to_bits() | (y.simd_eq(z).to_bits() << 32)
 }
 
 // The 64 bytes of `hay` from `at` (0 past its end), each zero where it is one of the first `m`

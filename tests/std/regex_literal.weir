@@ -1,0 +1,109 @@
+// std::regex's search for a pattern that is one literal, by two of its bytes (`Lits::find_pair`):
+// every match `Matches` walks, against a search a byte at a time, over haystack lengths on both
+// sides of its 128-byte round and its 64-byte tail, the literal at the start, the middle and the
+// end, among decoys that hold the two bytes it tests but not the literal. Two literals: `zqj`,
+// its bytes `q` and `j` one apart, and `Sherlock Holmes`, `k` and `H` at 7 and 9 (std::regex's
+// byte ranks choose them). tests/native.rs `regex_long_native` runs it with `full`: every length
+// to 300 and every position; as the suite runs it, a few.
+use std::buf::{Buf};
+use std::bytes::{range};
+use std::env::{arg};
+use std::regex::{Matches, Regex};
+use std::string::{println};
+
+fn compile(p: &[u8]) -> Regex with Alloc, Panic {
+    match Regex::new(p) {
+        Ok(re) => re,
+        Err(_e) => Panic.panic("does not compile"),
+    }
+}
+
+fn full() -> Bool with Env, Alloc {
+    match arg(0) {
+        Some(b) => b.as_bytes() == b"full",
+        None => false,
+    }
+}
+
+// The first `needle` in `hay` at or after `from`, a byte at a time.
+fn naive(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+    let i = from;
+    while i < hay.len() {
+        if let Some(w) = range(hay, i, i +% needle.len()) { if w == needle { return Some(i) } };
+        i +%= 1;
+    }
+    None
+}
+
+// `len` bytes of `a`, `decoy` every 37 bytes from 5, `needle` at `pos` when it fits.
+fn haystack(needle: &[u8], decoy: &[u8], len: usize, pos: usize) -> Buf<u8> with Alloc, Panic {
+    let h: Buf<u8> = Buf::new();
+    for _ in 0..len { h.push(b'a') }
+    let d: usize = 5;
+    while d +% decoy.len() <= len {
+        for k in 0..decoy.len() { h[d +% k] = decoy[k] }
+        d +%= 37;
+    }
+    if pos +% needle.len() <= len { for k in 0..needle.len() { h[pos +% k] = needle[k] } };
+    h
+}
+
+// How many of the matches `Matches` walks in `hay` differ from the byte-at-a-time search's.
+fn differ(re: &mut Regex, needle: &[u8], hay: &[u8]) -> usize {
+    let it = Matches::new();
+    let from: usize = 0;
+    loop {
+        let want = naive(hay, needle, from);
+        match (it.next(re, hay), want) {
+            (Some(m), Some(w)) => {
+                if m.start() != w || m.end() != w +% needle.len() { return 1 };
+                from = m.end();
+            },
+            (None, None) => return 0,
+            _ => return 1,
+        }
+    }
+}
+
+fn main() with Alloc, Panic, Stdout, Env {
+    let big = full();
+    let needles: [&[u8]; 2] = [b"zqj", b"Sherlock Holmes"];
+    let decoys: [&[u8]; 2] = [b"aqj", b"aaaaaaakaH"];
+    let small: [usize; 8] = [0, 2, 15, 63, 128, 129, 143, 257];
+    let searches: usize = 0;
+    let bad: usize = 0;
+    for c in 0..2usize {
+        let needle = needles[c];
+        let re = compile(needle);
+        let lens: usize = if big { 301 } else { 8 };
+        for l in 0..lens {
+            let len = if big { l } else { small[l] };
+            let m = needle.len();
+            // The literal at every start (`full`), or at the start, the middle and the end; one
+            // haystack too short to hold it.
+            let ends = if len >= m { len -% m +% 1 } else { 1 };
+            let k: usize = 0;
+            while k < ends {
+                let pos = if big || len < m {
+                    k
+                } else if k == 0 {
+                    0
+                } else if k == 1 {
+                    (len -% m) / 2
+                } else {
+                    len -% m
+                };
+                let h = haystack(needle, decoys[c], len, pos);
+                bad +%= differ(&mut re, needle, h.as_bytes());
+                searches +%= 1;
+                k +%= 1;
+                if !big && len >= m && k >= 3 { break };
+            }
+        }
+    }
+    println(&f"{searches} searches, {bad} differ");
+}
+
+//> 38 searches, 0 differ
+//> outcome: value ()
+//> trace:
