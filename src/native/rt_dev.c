@@ -1,9 +1,10 @@
 /* rt_dev.c — real I/O backend for the native runtime (decision 390).
  * Interface: rt_dev.h. Design and rejected alternatives: docs/systems.md §11.12. Each worker is
  * used by one thread at a time (the thread that attached it); the only locks are the file pool's
- * (its job queue, and each worker's list of posted completions, decision 4134). Out-of-memory in
- * the device's own tables aborts; a failing io_uring_enter aborts too, because a published SQE the
- * kernel never consumed cannot be reported safely. */
+ * (its job queue, and each worker's list of posted completions, decision 4134) and LIST's (one
+ * per descriptor number, `g_list_locks`). Out-of-memory in the device's own tables aborts; a
+ * failing io_uring_enter aborts too, because a published SQE the kernel never consumed cannot be
+ * reported safely. */
 #define _GNU_SOURCE
 #include "rt_dev.h"
 
@@ -486,9 +487,10 @@ static int sync_step(Entry *e, int64_t *val) {
  * Each runs as its blocking call, on the file pool (below) or on a thread with no worker
  * (`weir_dev_run`). A path is checked lexically first, in the interpreter's order
  * (src/interp/files.rs `split`), then resolved by the kernel beneath its directory: OPENAT by
- * `openat2(RESOLVE_BENEATH)` on the whole path, the entry ops on their last component (its
- * trailing slash kept, so the kernel checks it names a directory) after opening what leads to it
- * with `openat2(O_PATH | O_DIRECTORY, RESOLVE_BENEATH)`. */
+ * `openat2(RESOLVE_BENEATH)` on the whole path (one name first by `openat(O_NOFOLLOW)`,
+ * `fs_open_name`), the entry ops on their last component (its trailing slash kept, so the kernel
+ * checks it names a directory) after opening what leads to it with
+ * `openat2(O_PATH | O_DIRECTORY, RESOLVE_BENEATH)`. */
 
 /* A path operand, copied with a NUL at `s[n]`, split at its last component: `s[0..start)` leads
  * to it, `s[start..end)` is it, and `end < n` when the path ends in `/`. */
@@ -532,6 +534,25 @@ static int fs_beneath(int dir, const char *path, int64_t flags, uint64_t mode) {
   }
 }
 
+/* Whether `p` is one name, neither `.` nor `..`: no `/` in it, none after it. */
+static int fs_one_name(const FsPath *p) {
+  return p->start == 0 && p->end == p->n && !fs_dots(p);
+}
+
+/* OPENAT of one name (`fs_one_name`) beneath `dir`, as `fs_beneath` would open it, in one plain
+ * `openat` unless the name is a link (decision 14135). Looked up from `dir`, a name that is no
+ * link is an entry of `dir`, or the root of a file system mounted on one, which RESOLVE_BENEATH
+ * also enters; `O_NOFOLLOW` fails on a link, a magic link too, before anything is opened,
+ * created or truncated: ELOOP, or ENOTDIR under `O_DIRECTORY` (the kernel checks that first).
+ * Those two are answered by `fs_beneath` on the same name, so a link means what it meant. */
+static int fs_open_name(int dir, const char *name, int64_t flags, uint64_t mode) {
+  int fd;
+  do fd = openat(dir, name, (int)flags | O_NOFOLLOW, (mode_t)mode);
+  while (fd < 0 && errno == EINTR);
+  if (fd >= 0 || !(errno == ELOOP || (errno == ENOTDIR && (flags & O_DIRECTORY)))) return fd;
+  return fs_beneath(dir, name, flags, mode);
+}
+
 /* The directory `p`'s last component is an entry of: `dir` itself when nothing leads to it,
  * else a fresh O_PATH descriptor the caller closes (`*owned`). 0 or the errno. */
 static int fs_parent(int dir, FsPath *p, int *out, int *owned) {
@@ -566,7 +587,8 @@ static int fs_open(int dir, char *s, size_t n, int64_t flags, int64_t *val) {
     if (flags & WEIR_DEV_O_TRUNC) fl |= O_TRUNC;
     if (flags & WEIR_DEV_O_EXCL) fl |= O_EXCL;
   }
-  int fd = fs_beneath(dir, s, fl, (fl & O_CREAT) ? 0644 : 0);
+  uint64_t mode = (fl & O_CREAT) ? 0644 : 0;
+  int fd = fs_one_name(&p) ? fs_open_name(dir, s, fl, mode) : fs_beneath(dir, s, fl, mode);
   if (fd < 0) return errno;
   *val = fd;
   return 0;
@@ -631,57 +653,85 @@ int weir_dev_list_kind(int dir, const char *name, unsigned char d_type) {
   return (int)((st.st_mode & S_IFMT) >> 12);
 }
 
-/* LIST: the whole directory read through a fresh descriptor (so `fd`'s own offset is never
- * moved), sorted bytewise, `.` and `..` left out; from the `at`th entry, as many whole entries as
- * fit in `buf`, each its kind byte (`weir_dev_list_kind`), its name and a NUL (systems.md §27.4);
- * ERANGE when the first does not. An entry removed between `readdir` and its `fstatat` is left
- * out, as one removed before the `readdir` would be. */
-static int fs_list(int fd, uint8_t *buf, uint64_t cap, uint64_t at, int64_t *val) {
-  int d = openat(fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-  if (d < 0) return errno;
-  DIR *dp = fdopendir(d);
-  if (!dp) {
-    int err = errno;
-    close(d);
-    return err;
-  }
-  char *bytes = NULL, **names = NULL;
-  size_t nb = 0, cb = 0, nn = 0, cn = 0;
+/* LIST's locks, one per descriptor number modulo LIST_LOCKS: a listing rewinds its descriptor and
+ * reads it to the end, so two at once on one open directory would split its entries between
+ * them. Each descriptor a program holds is an open directory of its own (PREOPEN opens the
+ * directory again rather than `dup` it), so its number names it while it is open. */
+#define LIST_LOCKS 64
+static pthread_mutex_t g_list_locks[LIST_LOCKS] = {[0 ... LIST_LOCKS - 1] =
+                                                       PTHREAD_MUTEX_INITIALIZER};
+
+/* getdents64's record (`linux_dirent64`), each 8-byte aligned in the buffer: its kind byte just
+ * before its name, so a record holds an entry as LIST writes it (kind, name, NUL). */
+typedef struct {
+  uint64_t ino;
+  int64_t off;
+  unsigned short reclen;
+  unsigned char type;
+  char name[];
+} FsDirent;
+_Static_assert(offsetof(FsDirent, name) == 19, "linux_dirent64's layout");
+
+/* The buffer a listing is read into: doubled while less than a page of it is left, so one
+ * getdents64 call takes a directory of a few hundred names. */
+#define LIST_CHUNK 32768
+
+/* Directory `fd` from its first entry to its end, as getdents64's records: `*out` (the caller
+ * frees it, an error or not), `*len` bytes. 0 or the errno; a descriptor that is not a
+ * directory ENOTDIR (getdents64's, after the rewind a socket refuses). */
+static int fs_dirents(int fd, char **out, size_t *len) {
+  pthread_mutex_t *m = &g_list_locks[(unsigned)fd % LIST_LOCKS];
+  size_t cap = LIST_CHUNK, used = 0;
+  char *b = xrealloc(NULL, cap);
   int err = 0;
-  for (;;) {
-    errno = 0;
-    struct dirent *de = readdir(dp);
-    if (!de) {
-      err = errno;
-      break;
+  pthread_mutex_lock(m);
+  if (lseek(fd, 0, SEEK_SET) < 0 && errno != ESPIPE) err = errno;
+  while (!err) {
+    if (cap - used < 4096) {
+      cap *= 2;
+      b = xrealloc(b, cap);
     }
-    const char *nm = de->d_name;
-    if (strcmp(nm, ".") == 0 || strcmp(nm, "..") == 0) continue;
-    int kind = weir_dev_list_kind(dirfd(dp), nm, de->d_type);
+    long r = syscall(SYS_getdents64, fd, b + used, cap - used);
+    if (r > 0) used += (size_t)r;
+    else if (r == 0) break;
+    else if (errno != EINTR) err = errno;
+  }
+  pthread_mutex_unlock(m);
+  *out = b;
+  *len = used;
+  return err;
+}
+
+/* LIST: the whole directory read through `fd` from its start (`fs_dirents`), sorted bytewise,
+ * `.` and `..` left out; from the `at`th entry, as many whole entries as fit in `buf`, each its
+ * kind byte (`weir_dev_list_kind`), its name and a NUL (systems.md §27.4); ERANGE when the first
+ * does not. An entry removed between the read and its `fstatat` is left out, as one removed
+ * before the read would be. */
+static int fs_list(int fd, uint8_t *buf, uint64_t cap, uint64_t at, int64_t *val) {
+  char *ents;
+  size_t len;
+  int err = fs_dirents(fd, &ents, &len);
+  char **names = NULL;
+  size_t nn = 0, cn = 0;
+  for (size_t i = 0; !err && i < len;) {
+    FsDirent *de = (FsDirent *)(ents + i);
+    i += de->reclen;
+    char *nm = de->name;
+    if (nm[0] == '.' && (nm[1] == '\0' || (nm[1] == '.' && nm[2] == '\0'))) continue;
+    int kind = weir_dev_list_kind(fd, nm, de->type);
     if (kind == 0) continue;
     if (kind < 0) {
       err = -kind;
       break;
     }
-    /* The kind byte, then the name and its NUL: an entry as the listing writes it. */
-    size_t k = strlen(nm) + 2;
-    if (nb + k > cb) {
-      cb = cb ? 2 * cb : 4096;
-      while (cb < nb + k) cb *= 2;
-      bytes = xrealloc(bytes, cb);
-    }
-    bytes[nb] = (char)kind;
-    memcpy(bytes + nb + 1, nm, k - 1);
+    de->type = (unsigned char)kind;
     if (nn == cn) {
       cn = cn ? 2 * cn : 64;
       names = xrealloc(names, cn * sizeof *names);
     }
-    names[nn++] = (char *)(uintptr_t)(nb + 1); /* an offset until `bytes` stops moving */
-    nb += k;
+    names[nn++] = nm;
   }
-  closedir(dp);
   if (!err) {
-    for (size_t i = 0; i < nn; i++) names[i] = bytes + (uintptr_t)names[i];
     qsort(names, nn, sizeof *names, fs_name_cmp);
     uint64_t used = 0, count = 0;
     for (uint64_t i = at; i < nn; i++) {
@@ -695,7 +745,7 @@ static int fs_list(int fd, uint8_t *buf, uint64_t cap, uint64_t at, int64_t *val
     else *val = (int64_t)count;
   }
   free(names);
-  free(bytes);
+  free(ents);
   return err;
 }
 
@@ -733,11 +783,12 @@ int weir_dev_preopen(const char *name, size_t n, const char *path) {
   return 0;
 }
 
-/* PREOPEN: a new descriptor of the directory handed under `name`, or ENOENT. */
+/* PREOPEN: a new descriptor of the directory handed under `name`, or ENOENT. A new open
+ * directory, not a `dup` sharing the held one's offset, which LIST rewinds (`g_list_locks`). */
 static int fs_preopen(const char *name, size_t n, int64_t *val) {
   for (size_t i = 0; i < g_npreopens; i++) {
     if (g_preopens[i].n == n && memcmp(g_preopens[i].name, name, n) == 0) {
-      int d = fcntl(g_preopens[i].fd, F_DUPFD_CLOEXEC, 0);
+      int d = openat(g_preopens[i].fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
       if (d < 0) return errno;
       *val = d;
       return 0;

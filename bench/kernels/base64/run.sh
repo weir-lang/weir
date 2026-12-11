@@ -22,7 +22,7 @@ RUST=bench/kernels/base64/rust/target/release/base64_bench
 
 # User-space instructions of one run of the command.
 instr() {
-    perf stat -x, -e instructions:u "$@" 2>&1 >/dev/null | awk -F, '/instructions/ { print $1 }'
+    perf stat -x, -e instructions:u "$@" 2>&1 >/dev/null | bench/perf_counted.sh instructions:u
 }
 
 # Instructions per input byte of `op` over `size` bytes, `n` rounds against one.

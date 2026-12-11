@@ -1,0 +1,211 @@
+// std::regex's search for a pattern that is a set of literals (`Lits::find_places`, its table of
+// first bytes, `Lits::at`): every match `Matches` walks, against a search a byte at a time that
+// tries the literals in order at each start, over haystack lengths on both sides of its 128-byte
+// round and its 64-byte tail, a literal at the start, the middle and the end, among decoys that
+// pass its places but are no literal. The sets: two of three bytes; five names of `alternate-en`;
+// a key shared by three, one the others' prefix and preferred last; ten of two bytes that pass
+// only folded (`Fold8`); nine Cyrillic pairs of letters, folded; four single bytes (one place, a
+// one-byte key); three of two bytes, two places of three bytes; `alternate-casei-ru`'s
+// two-letter prefixes in both cases with `ᲁе` and a preferred `Шер`, whose places leave a start
+// in six a candidate, so Teddy searches them (`Lits::find_teddy`); and nine of four bytes from
+// nine bytes no two of which one bit tells apart, so no place folds to eight, with a preferred
+// longer one: Teddy with no places. tests/native.rs `regex_long_native` runs it with `full`:
+// every length to 200 and every position; as the suite runs it, a few, but not the Cyrillic
+// set, whose compile alone passes the suite's million steps.
+use std::buf::{Buf};
+use std::bytes::{range};
+use std::env::{arg};
+use std::regex::{Matches, Regex};
+use std::string::{println};
+use std::test::{assert_eq};
+
+fn compile(p: &[u8]) -> Regex with Alloc, Panic {
+    match Regex::new(p) {
+        Ok(re) => re,
+        Err(_e) => Panic.panic("does not compile"),
+    }
+}
+
+fn full() -> Bool with Env, Alloc {
+    match arg(0) {
+        Some(b) => b.as_bytes() == b"full",
+        None => false,
+    }
+}
+
+// The literals of `pat`, the alternatives of a `|` list with no other syntax.
+fn literals(pat: &[u8]) -> Buf<Buf<u8>> with Alloc {
+    let out: Buf<Buf<u8>> = Buf::new();
+    let cur: Buf<u8> = Buf::new();
+    for i in 0..pat.len() {
+        if pat[i] == b'|' {
+            out.push(cur);
+            cur = Buf::new();
+        } else {
+            cur.push(pat[i]);
+        }
+    }
+    out.push(cur);
+    out
+}
+
+// The leftmost start at or after `from` where one of `lits` occurs, and the end of the first of
+// them there, a byte at a time.
+fn naive(hay: &[u8], lits: &Buf<Buf<u8>>, from: usize) -> Option<(usize, usize)> {
+    let i = from;
+    while i < hay.len() {
+        for k in 0..lits.len() {
+            let l = lits[k].as_bytes();
+            if let Some(w) = range(hay, i, i +% l.len()) {
+                if w == l { return Some((i, i +% l.len())) }
+            };
+        }
+        i +%= 1;
+    }
+    None
+}
+
+// `len` bytes of `.`, `decoy` every 37 bytes from 5, `lit` at `pos` when it fits.
+fn haystack(lit: &[u8], decoy: &[u8], len: usize, pos: usize) -> Buf<u8> with Alloc, Panic {
+    let h: Buf<u8> = Buf::new();
+    for _ in 0..len { h.push(b'.') }
+    let d: usize = 5;
+    while d +% decoy.len() <= len {
+        for k in 0..decoy.len() { h[d +% k] = decoy[k] }
+        d +%= 37;
+    }
+    if pos +% lit.len() <= len { for k in 0..lit.len() { h[pos +% k] = lit[k] } };
+    h
+}
+
+// How many of the matches `Matches` walks in `hay` differ from the byte-at-a-time search's.
+fn differ(re: &mut Regex, lits: &Buf<Buf<u8>>, hay: &[u8]) -> usize {
+    let it = Matches::new();
+    let from: usize = 0;
+    loop {
+        let want = naive(hay, lits, from);
+        match (it.next(re, hay), want) {
+            (Some(m), Some((s, e))) => {
+                if m.start() != s || m.end() != e { return 1 };
+                from = m.end();
+            },
+            (None, None) => return 0,
+            _ => return 1,
+        }
+    }
+}
+
+// Set `c`'s searches and how many differ: every length to 200 and every start when `big`, else
+// the first `few` of four lengths and three starts.
+fn run(c: usize, big: Bool, few: usize) -> (usize, usize) with Alloc, Panic {
+    let pats: [&[u8]; 9] = [
+        b"zqj|xvk",
+        b"Sherlock Holmes|John Watson|Irene Adler|Inspector Lestrade|Professor Moriarty",
+        b"abcdX|abcdYY|abcd",
+        b"ab|AB|cd|CD|ef|EF|gh|GH|ij|IJ",
+        b"\xd0\xa8\xd0\xb5|\xd1\x88\xd0\xb5|\xd0\x95\xd1\x80|\xd0\xb5\xd1\x80|\xd0\x94\xd0\xb6|\xd0\xb4\xd0\xb6|\xd0\x98\xd1\x80|\xd0\xb8\xd1\x80|\xd0\x9f\xd1\x80",
+        b"w|x|y|z",
+        b"a1b|c2d|e3f",
+        b"\xd0\xa8\xd0\xb5\xd1\x80|\xd0\xa8\xd0\x95|\xd0\xa8\xd0\xb5|\xd1\x88\xd0\x95|\xd1\x88\xd0\xb5|\xd0\x94\xd0\x96|\xd0\x94\xd0\xb6|\xd0\xb4\xd0\x96|\xd0\xb4\xd0\xb6|\xd0\x98\xd0\xa0|\xd0\x98\xd1\x80|\xd0\xb8\xd0\xa0|\xd0\xb8\xd1\x80|\xd0\x98\xd0\x9d|\xd0\x98\xd0\xbd|\xd0\xb8\xd0\x9d|\xd0\xb8\xd0\xbd|\xd0\x9f\xd0\xa0|\xd0\x9f\xd1\x80|\xd0\xbf\xd0\xa0|\xd0\xbf\xd1\x80|\xe1\xb2\x81\xd0\xb5",
+        b"0356X|0356|3569|569A|69AB|9ABD|ABDG|BDG0|DG03|G035",
+    ];
+    // Each set's decoys: its places' bytes in a row that spells no literal.
+    let decoys: [&[u8]; 9] = [
+        b"zqk",
+        b"Sohn Hatson",
+        b"abcdZ",
+        b"aB",
+        b"\xd0\xa8\xd1\x80",
+        b"v",
+        b"a2d",
+        b"\xd0\x98\xd0\x95",
+        b"036A",
+    ];
+    let small: [usize; 4] = [15, 70, 129, 143];
+    let searches: usize = 0;
+    let bad: usize = 0;
+    let c = c % 9;
+    let re = compile(pats[c]);
+    let lits = literals(pats[c]);
+    let lens: usize = if big { 201 } else if few < 4 { few } else { 4 };
+    for l in 0..lens {
+        let len = if big { l } else { small[l] };
+        // Each literal in turn at every start (`big`), or one at the start, the middle and the
+        // end.
+        let lit = lits[l % lits.len()].as_bytes();
+        let m = lit.len();
+        let ends = if len >= m { len -% m +% 1 } else { 1 };
+        let k: usize = 0;
+        while k < ends {
+            let pos = if big || len < m {
+                k
+            } else if k == 0 {
+                0
+            } else if k == 1 {
+                (len -% m) / 2
+            } else {
+                len -% m
+            };
+            let h = haystack(lit, decoys[c], len, pos);
+            bad +%= differ(&mut re, &lits, h.as_bytes());
+            searches +%= 1;
+            k +%= 1;
+            if !big && len >= m && k >= 3 { break };
+        }
+    }
+    (searches, bad)
+}
+
+// Every set with `full`; else the first, the others being the `#[test]`s below.
+fn main() with Alloc, Panic, Stdout, Env {
+    let big = full();
+    let searches: usize = 0;
+    let bad: usize = 0;
+    let sets: usize = if big { 9 } else { 1 };
+    for c in 0..sets {
+        let (s, b) = run(c, big, 4);
+        searches +%= s;
+        bad +%= b;
+    }
+    println(&f"{searches} searches, {bad} differ");
+}
+
+#[test]
+fn five_names() with Alloc, Panic {
+    assert_eq(run(1, false, 4).1, 0);
+}
+
+#[test]
+fn a_shared_key_in_preference_order() with Alloc, Panic {
+    assert_eq(run(2, false, 4).1, 0);
+}
+
+// Two lengths and one: the interpreter's million steps hold a few searches of these sets.
+#[test]
+fn ten_pairs_folded() with Alloc, Panic {
+    assert_eq(run(3, false, 2).1, 0);
+}
+
+#[test]
+fn nine_cyrillic_pairs_folded() with Alloc, Panic {
+    assert_eq(run(4, false, 1).1, 0);
+}
+
+#[test]
+fn four_single_bytes() with Alloc, Panic {
+    assert_eq(run(5, false, 4).1, 0);
+}
+
+#[test]
+fn three_places_of_three() with Alloc, Panic {
+    assert_eq(run(6, false, 4).1, 0);
+}
+
+#[test]
+fn teddy_with_no_places() with Alloc, Panic {
+    assert_eq(run(8, false, 1).1, 0);
+}
+
+//> 12 searches, 0 differ
+//> outcome: value ()
+//> trace:

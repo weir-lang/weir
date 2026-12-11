@@ -1,0 +1,330 @@
+// std::regex's lazy DFAs against searches a character at a time: for seven patterns, each
+// `find_at`, `shortest_match_at` and `is_match_at` from every start of generated haystacks, and
+// the walk of `Matches::next`, must answer what a hand-written search of that pattern answers,
+// and `Matches::count` as many matches as the walk, for these and four patterns with empty
+// matches.
+// The patterns take the DFAs' paths a search can take: a bounded repetition whose match runs on
+// after its shortest end, forward and back (`[ab]{2,4}`, `\p{L}{2,4}`); a prefilter that the
+// forward DFA restarts at (`[ab]+c`); the reverse inner search (`\w+\(`); start states for the
+// byte before the search (`(?-u:\b)`, `(?m)^`); and the Unicode word boundary, where a DFA
+// gives up at a byte past ASCII and the Pike VM answers. One regex per pattern serves every
+// haystack, so its caches carry over from one search to the next. tests/native.rs
+// `regex_long_native` runs it with `full`: 20000 haystacks a pattern, up to 96 characters long;
+// as the suite runs it, one haystack for two patterns and two with empty matches.
+use std::buf::{Buf};
+use std::env::{arg};
+use std::regex::{Matches, Regex};
+use std::string::{println};
+
+fn compile(p: &[u8]) -> Regex with Alloc, Panic {
+    match Regex::new(p) {
+        Ok(re) => re,
+        Err(_e) => Panic.panic("does not compile"),
+    }
+}
+
+fn full() -> Bool with Env, Alloc {
+    match arg(0) {
+        Some(b) => b.as_bytes() == b"full",
+        None => false,
+    }
+}
+
+// xorshift64.
+struct Rng {
+    x: u64,
+}
+
+impl Rng {
+    fn below(&mut self, n: u64) -> usize {
+        self.x ^= self.x << 13;
+        self.x ^= self.x >> 7;
+        self.x ^= self.x << 17;
+        if n == 0 { 0 } else { (self.x % n).wrap::<usize>() }
+    }
+}
+
+// What the hand-written searches tell apart in a haystack: a character, its length in bytes.
+enum Piece: copy {
+    // `a` or `b`.
+    Ab,
+    // `c`.
+    C,
+    // `д`, a letter and a word character past ASCII.
+    De,
+    Space,
+    Paren,
+    Newline,
+    // A byte that starts no character here (a continuation byte on its own).
+    Stray,
+}
+
+fn unit_at(hay: &[u8], i: usize) -> (Piece, usize) {
+    if i >= hay.len() { return (Stray, 1) };
+    let b = hay[i];
+    let j = i +% 1;
+    if b == 0xD0 && j < hay.len() && hay[j] == 0xB4 { return (De, 2) };
+    let u = if b == b'a' || b == b'b' {
+        Ab
+    } else if b == b'c' {
+        C
+    } else if b == b' ' {
+        Space
+    } else if b == b'(' {
+        Paren
+    } else if b == b'\n' {
+        Newline
+    } else {
+        Stray
+    };
+    (u, 1)
+}
+
+fn is_ab(u: Piece) -> Bool {
+    match u {
+        Ab => true,
+        _ => false,
+    }
+}
+
+fn is_letter(u: Piece) -> Bool {
+    match u {
+        Ab | C | De => true,
+        _ => false,
+    }
+}
+
+// Whether the byte at `i` is an ASCII word byte (`(?-u:\b)`'s side); false past the end.
+fn ascii_word(hay: &[u8], i: usize) -> Bool {
+    if i >= hay.len() { return false };
+    let b = hay[i];
+    b'a' <= b && b <= b'z' || b'A' <= b && b <= b'Z' || b'0' <= b && b <= b'9' || b == b'_'
+}
+
+// Whether the character ending at `i` is a Unicode word character (`\b`'s side before `i`).
+fn word_before(hay: &[u8], i: usize) -> Bool {
+    if i == 0 || i > hay.len() { return false };
+    if i >= 2 && hay[i - 2] == 0xD0 && hay[i - 1] == 0xB4 { return true };
+    ascii_word(hay, i - 1)
+}
+
+fn word_after(hay: &[u8], i: usize) -> Bool {
+    let (u, _) = unit_at(hay, i);
+    i < hay.len() && is_letter(u)
+}
+
+// The end of the run of `a` and `b` bytes from `i`.
+fn ab_run(hay: &[u8], i: usize) -> usize {
+    let e = i;
+    while e < hay.len() && (hay[e] == b'a' || hay[e] == b'b') { e +%= 1 }
+    e
+}
+
+// The patterns, in the order `want` numbers them.
+const PATTERNS: [&[u8]; 7] = [
+    b"[ab]{2,4}",
+    b"[ab]+c",
+    b"\\w+\\(",
+    b"(?-u:\\b)[ab]+(?-u:\\b)",
+    b"\\p{L}{2,4}",
+    b"(?m)^[ab]+",
+    b"\\b[ab]+\\b",
+];
+
+// Whether pattern `p` is searched from character boundaries only (its classes are Unicode).
+fn by_chars(p: usize) -> Bool {
+    p == 2 || p == 4 || p == 6
+}
+
+// The match of pattern `p` that starts at `s`, if one does, leftmost-first.
+fn match_at(p: usize, hay: &[u8], s: usize) -> Option<usize> {
+    let n = hay.len();
+    if s >= n { return None };
+    let (u, _) = unit_at(hay, s);
+    if p == 0 {
+        let e = ab_run(hay, s);
+        if e -% s < 2 { return None };
+        return Some(if e -% s > 4 { s +% 4 } else { e })
+    };
+    if p == 1 {
+        let e = ab_run(hay, s);
+        return if e > s && e < n && hay[e] == b'c' { Some(e +% 1) } else { None }
+    };
+    if p == 2 {
+        let e = s;
+        loop {
+            let (v, l) = unit_at(hay, e);
+            if e >= n || !is_letter(v) { break };
+            e +%= l;
+        }
+        return if e > s && e < n && hay[e] == b'(' { Some(e +% 1) } else { None }
+    };
+    if p == 3 {
+        if !is_ab(u) || ascii_word(hay, s -% 1) && s > 0 { return None };
+        let e = ab_run(hay, s);
+        return if ascii_word(hay, e) { None } else { Some(e) }
+    };
+    if p == 4 {
+        let e = s;
+        let k: usize = 0;
+        while k < 4 {
+            let (v, l) = unit_at(hay, e);
+            if e >= n || !is_letter(v) { break };
+            e +%= l;
+            k +%= 1;
+        }
+        return if k >= 2 { Some(e) } else { None }
+    };
+    if p == 5 {
+        if !is_ab(u) || s > 0 && hay[s - 1] != b'\n' { return None };
+        return Some(ab_run(hay, s))
+    };
+    if !is_ab(u) || word_before(hay, s) { return None };
+    let e = ab_run(hay, s);
+    if word_after(hay, e) { None } else { Some(e) }
+}
+
+// The leftmost-first match from `from`, and the end of the first match the search sees: the
+// earliest end of any match from `from` (the core search's; a reverse inner search's is the
+// leftmost-first match's, which is that one here).
+fn want(p: usize, hay: &[u8], from: usize) -> Option<(usize, usize, usize)> {
+    let s = from;
+    while s < hay.len() {
+        if let Some(e) = match_at(p, hay, s) {
+            // A bounded repetition's earliest end is its least count past its start.
+            let early = if p == 0 {
+                s +% 2
+            } else if p == 4 {
+                let (_, a) = unit_at(hay, s);
+                let (_, b) = unit_at(hay, s +% a);
+                s +% a +% b
+            } else if p == 5 {
+                s +% 1
+            } else {
+                e
+            };
+            return Some((s, e, early))
+        };
+        s +%= if by_chars(p) { char_len(hay, s) } else { 1 };
+    }
+    None
+}
+
+fn char_len(hay: &[u8], i: usize) -> usize {
+    let (_, l) = unit_at(hay, i);
+    l
+}
+
+// A haystack of `len` characters drawn from `a`, `b`, `c`, `д`, space, `(` and `\n`, `a` and
+// `b` the likeliest so that runs form.
+fn haystack(g: &mut Rng, len: usize) -> Buf<u8> with Alloc {
+    let h: Buf<u8> = Buf::new();
+    for _ in 0..len {
+        let k = g.below(12);
+        if k < 3 {
+            h.push(b'a')
+        } else if k < 6 {
+            h.push(b'b')
+        } else if k == 6 {
+            h.push(b'c')
+        } else if k == 7 {
+            h.push(0xD0);
+            h.push(0xB4)
+        } else if k == 8 {
+            h.push(b' ')
+        } else if k == 9 {
+            h.push(b'(')
+        } else if k == 10 {
+            h.push(b'\n')
+        } else {
+            h.push(b'a')
+        }
+    }
+    h
+}
+
+// How many of the searches of `re` (pattern `p`) in `hay` differ from `want`'s: every start
+// (every character's for a Unicode pattern), then the walk of `Matches`.
+fn differ(re: &mut Regex, p: usize, hay: &[u8], searches: &mut usize) -> usize {
+    let bad: usize = 0;
+    let from: usize = 0;
+    while from <= hay.len() {
+        let w = want(p, hay, from);
+        let got = match re.find_at(hay, from) {
+            Some(m) => Some((m.start(), m.end())),
+            None => None,
+        };
+        let (wm, we) = match w {
+            Some((s, e, early)) => (Some((s, e)), Some(early)),
+            None => (None, None),
+        };
+        if got != wm
+            || re.shortest_match_at(hay, from) != we
+            || re.is_match_at(hay, from) != w.is_some()
+        {
+            bad +%= 1
+        };
+        *searches +%= 1;
+        from +%= if by_chars(p) { char_len(hay, from) } else { 1 };
+    }
+    let it = Matches::new();
+    let at: usize = 0;
+    let walked: usize = 0;
+    loop {
+        let w = want(p, hay, at);
+        match (it.next(re, hay), w) {
+            (Some(m), Some((s, e, _))) => {
+                if m.start() != s || m.end() != e { return bad +% 1 };
+                at = e;
+                walked +%= 1;
+            },
+            (None, None) => break,
+            _ => return bad +% 1,
+        }
+    }
+    if Matches::new().count(re, hay) != walked { bad +%= 1 };
+    bad
+}
+
+// Whether `Matches::count` counts other than the walk of `Matches::next` does, for a pattern
+// with empty matches, which the walk skips where the last match ended.
+fn count_differs(re: &mut Regex, hay: &[u8]) -> usize {
+    let it = Matches::new();
+    let walked: usize = 0;
+    while let Some(_) = it.next(re, hay) { walked +%= 1 }
+    if Matches::new().count(re, hay) != walked { 1 } else { 0 }
+}
+
+fn main() with Alloc, Panic, Stdout, Env {
+    let big = full();
+    let rounds: usize = if big { 20000 } else { 1 };
+    let searches: usize = 0;
+    let bad: usize = 0;
+    for p in 0..PATTERNS.len() {
+        // Compiling a Unicode class takes more than the suite's fuel, and each pattern a good
+        // part of it: the suite runs two.
+        if !big && p != 0 && p != 3 { continue };
+        let re = compile(PATTERNS[p]);
+        let g = Rng { x: 88172645463325252 +% p.wrap::<u64>() };
+        for k in 0..rounds {
+            let h = haystack(&mut g, if big { k % 97 } else { 6 });
+            bad +%= differ(&mut re, p, h.as_bytes(), &mut searches);
+        }
+    }
+    let empties: [&[u8]; 4] = [b"", b"[ab]*", b"\\b", b"(?m)$"];
+    for p in 0..empties.len() {
+        if !big && p >= 2 { continue };
+        let re = compile(empties[p]);
+        let g = Rng { x: 2463534242 +% p.wrap::<u64>() };
+        for k in 0..rounds {
+            let h = haystack(&mut g, if big { k % 97 } else { 6 });
+            bad +%= count_differs(&mut re, h.as_bytes());
+            searches +%= 1;
+        }
+    }
+    println(&f"{searches} searches, {bad} differ");
+}
+
+//> 18 searches, 0 differ
+//> outcome: value ()
+//> trace:

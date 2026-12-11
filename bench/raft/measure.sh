@@ -22,7 +22,7 @@ for m in search threads io_uring; do
   f=examples/raft/$m.weir
   echo "### $m"
   echo "check wall/rss: $(rss "$WEIR" check "$f")"
-  perf stat -x, -e instructions:u "$WEIR" check "$f" 2>&1 >/dev/null | awk -F, '/instructions/ {printf "check instructions:u %.3e\n", $1}'
+  perf stat -x, -e instructions:u "$WEIR" check "$f" 2>&1 >/dev/null | bench/perf_counted.sh instructions:u | awk '{printf "check instructions:u %.3e\n", $1}'
   if [ "$m" != search ] || [ "${BUILD_SEARCH:-0}" = 1 ]; then
     echo "build -O wall/rss: $(rss "$WEIR" build -O "$f" -o "$OUT/$m")"
     [ -f "$OUT/$m" ] && echo "binary bytes: $(stat -c %s "$OUT/$m")"

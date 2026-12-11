@@ -1,0 +1,130 @@
+// bench/cpu: a pair search under `Widest` (systems.md §18.4 "Dispatch without a `Cpu`"). The
+// kernel is the shape of the regex crate's memchr-style prefilters: the starts where a needle's
+// two rare bytes sit at their offsets, 32 lanes a vector and 128 bytes a round, each candidate
+// checked whole. Its functions take `Isa`, so a default `weir build -O` compiles them at
+// x86-64-v3, at x86-64-v2 and at the baseline, and `Widest` runs the widest the CPU has.
+//   pair <rounds> <haystack> <needle> <o0> <o1> [each]
+// counts the needle's matches `rounds` times and prints the count. `once` (the default)
+// installs `Widest` once per search, `each` once per candidate the vector loop finds, as a
+// prefilter called from code that holds no `Isa` would.
+use std::args::{parse_arg_or};
+use std::bytes::{parse_usize, range};
+use std::env::{arg};
+use std::fs::{Blocking, cwd};
+use std::string::{eprintln, println};
+
+// The 32-byte window at `i`: zero in the lanes where `a` holds `v0` and `b` holds `v1`.
+fn pair_window(
+    a: &[u8],
+    b: &[u8],
+    i: usize,
+    v0: Simd<u8, 32>,
+    v1: Simd<u8, 32>,
+) -> Simd<u8, 32> with Isa requires i + 32 <= a.len() && i + 32 <= b.len() {
+    (Simd::<u8, 32>::load(a, i) ^ v0) | (Simd::<u8, 32>::load(b, i) ^ v1)
+}
+
+fn umin(x: Simd<u8, 32>, y: Simd<u8, 32>) -> Simd<u8, 32> with Isa {
+    x.simd_lt(y).select(x, y)
+}
+
+// The zero lanes of `x` and `y` as one 64-bit mask, `x`'s low.
+fn zeros64(x: Simd<u8, 32>, y: Simd<u8, 32>) -> u64 with Isa {
+    let z = Simd::<u8, 32>::splat(0);
+    x.simd_eq(z).to_bits() | (y.simd_eq(z).to_bits() << 32)
+}
+
+// The first start at or after `from` with `b0` at `o0` and `b1` at `o1` past it, or `hay.len()`.
+fn find_pair(hay: &[u8], from: usize, o0: usize, b0: u8, o1: usize, b1: u8) -> usize with Isa {
+    let n = hay.len();
+    let i = from;
+    if o0 < n && o1 < n {
+        let a = &hay[o0..n];
+        let b = &hay[o1..n];
+        let m = if a.len() < b.len() { a.len() } else { b.len() };
+        let v0 = Simd::<u8, 32>::splat(b0);
+        let v1 = Simd::<u8, 32>::splat(b1);
+        if 128 <= m {
+            while i <= m - 128 {
+                let x0 = pair_window(a, b, i, v0, v1);
+                let x1 = pair_window(a, b, i + 32, v0, v1);
+                let x2 = pair_window(a, b, i + 64, v0, v1);
+                let x3 = pair_window(a, b, i + 96, v0, v1);
+                if umin(umin(x0, x1), umin(x2, x3)).simd_eq(Simd::splat(0)).any() {
+                    let lo = zeros64(x0, x1);
+                    if lo != 0 { return i +% lo.trailing_zeros().wrap::<usize>() };
+                    let hi = zeros64(x2, x3);
+                    return i +% 64 +% hi.trailing_zeros().wrap::<usize>()
+                };
+                i += 128;
+            }
+        };
+        while i < m {
+            if a[i] == b0 && b[i] == b1 { return i };
+            i += 1;
+        }
+    };
+    n
+}
+
+// Whether `needle` is at `p` in `hay`.
+fn at(hay: &[u8], p: usize, needle: &[u8]) -> Bool {
+    let Some(w) = range(hay, p, p +% needle.len()) else { return false };
+    w == needle
+}
+
+// The matches of `needle` in `hay`, its candidates found by `find_pair` with `o0` and `o1`.
+fn count(hay: &[u8], needle: &[u8], o0: usize, o1: usize) -> usize with Isa {
+    if o0 >= needle.len() || o1 >= needle.len() { return 0 };
+    let (c, i, n) = (0, 0, hay.len());
+    loop {
+        let p = find_pair(hay, i, o0, needle[o0], o1, needle[o1]);
+        if p >= n { return c };
+        if at(hay, p, needle) { c +%= 1 };
+        i = p +% 1;
+    }
+}
+
+// `count` with `Widest` installed at each candidate.
+fn count_each(hay: &[u8], needle: &[u8], o0: usize, o1: usize) -> usize {
+    if o0 >= needle.len() || o1 >= needle.len() { return 0 };
+    let (c, i, n) = (0, 0, hay.len());
+    loop {
+        let p = with Widest { find_pair(hay, i, o0, needle[o0], o1, needle[o1]) };
+        if p >= n { return c };
+        if at(hay, p, needle) { c +%= 1 };
+        i = p +% 1;
+    }
+}
+
+fn rounds(hay: &[u8], n: usize) -> Option<usize> with Env, Alloc {
+    let needle = arg(2)?;
+    let (o0, o1) = (parse_arg_or(3, parse_usize, 0), parse_arg_or(4, parse_usize, 0));
+    let each = arg(5).is_some_and(|m| m.as_bytes() == b"each");
+    let first: usize = 0;
+    for _ in 0..n {
+        first = if each {
+            count_each(hay, needle.as_bytes(), o0, o1)
+        } else {
+            with Widest { count(hay, needle.as_bytes(), o0, o1) }
+        }
+    }
+    Some(first)
+}
+
+fn fail(msg: Str) -> ExitCode with Stderr {
+    eprintln(&msg);
+    ExitCode { code: 2 }
+}
+
+fn main() -> ExitCode with Sys, Env, Alloc, Stdout, Stderr {
+    let n = parse_arg_or(0, parse_usize, 0);
+    let Some(hp) = arg(1) else { return fail("no haystack file") };
+    with Blocking {
+        let Ok(d) = cwd() else { return fail("cannot open the working directory") };
+        let Ok(hay) = d.read_all(hp.as_bytes()) else { return fail("cannot read the haystack") };
+        let Some(c) = rounds(hay.as_bytes(), n) else { return fail("no needle") };
+        println(&f"count {c}");
+        ExitCode::SUCCESS
+    }
+}

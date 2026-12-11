@@ -9565,6 +9565,70 @@ fn paths_stay_beneath_real_backends() {
     run_real_backends_in(&bin, &[], &[], prepare, want, |_| {});
 }
 
+/// Decision 14135 on the real backends: one name opened beneath a held directory takes
+/// `openat(O_NOFOLLOW)` and a link is retried by `openat2(RESOLVE_BENEATH)`, so beneath `box`
+/// a link to `/` (to read, as a directory), `..` itself, a loop of links and a dangling link out
+/// opened to create are refused as a path is (`EXDEV` 18, `ELOOP` 40), and nothing is made
+/// outside; a link to a directory or a file inside opens, a dangling one inside creates its
+/// target, and a plain name is created.
+#[test]
+fn one_name_stays_beneath_real_backends() {
+    let src = "fn opened[sy: Sys](r: Result<Fd, Int>) -> Int {
+        match r { Ok(f) => { sys_run[sy](op_close(f)); 0 }, Err(e) => e }
+    }
+    fn open_in[sy: Sys, p: Panic](d: &Fd, name: Str, flags: Int) -> Int {
+        let pb: Bytes[16] = bytes_new(16);
+        let n = put_str[p](&mut pb, 0usize, name);
+        opened[sy](sys_run[sy](op_openat(d, slice[p](&pb, 0usize, n), flags)))
+    }
+    fn main[sy: Sys, p: Panic]() -> Int {
+        let pb: Bytes[4] = bytes_new(4);
+        match sys_run[sy](op_cwd()) {
+            Ok(d) => {
+                let n = put_str[p](&mut pb, 0usize, \"box\");
+                let r = match sys_run[sy](op_openat(&d, slice[p](&pb, 0usize, n), 32)) {
+                    Ok(b) => {
+                        let v = open_in[sy, p](&b, \"esc\", 1);
+                        v = v *% 100 +% open_in[sy, p](&b, \"esc\", 32);
+                        v = v *% 100 +% open_in[sy, p](&b, \"..\", 32);
+                        v = v *% 100 +% open_in[sy, p](&b, \"loop\", 1);
+                        v = v *% 100 +% open_in[sy, p](&b, \"out\", 6);
+                        v = v *% 100 +% open_in[sy, p](&b, \"in\", 32);
+                        v = v *% 100 +% open_in[sy, p](&b, \"lf\", 1);
+                        v = v *% 100 +% open_in[sy, p](&b, \"dang\", 6);
+                        v = v *% 100 +% open_in[sy, p](&b, \"plain\", 6);
+                        sys_run[sy](op_close(b));
+                        v
+                    },
+                    Err(x) => 0 -% x
+                };
+                sys_run[sy](op_close(d));
+                r
+            },
+            Err(x) => 0 -% x
+        }
+    }";
+    let bin = Bin::build(src, O0);
+    let prepare = |dir: &Path| {
+        use std::os::unix::fs::symlink;
+        let b = dir.join("box");
+        std::fs::create_dir_all(b.join("real")).expect("mkdir box/real");
+        std::fs::write(b.join("real/f"), b"x").expect("write box/real/f");
+        symlink("/", b.join("esc")).expect("symlink esc");
+        symlink("loop", b.join("loop")).expect("symlink loop");
+        symlink("../outside", b.join("out")).expect("symlink out");
+        symlink("real", b.join("in")).expect("symlink in");
+        symlink("real/f", b.join("lf")).expect("symlink lf");
+        symlink("made", b.join("dang")).expect("symlink dang");
+    };
+    let after = |dir: &Path| {
+        assert!(!dir.join("outside").exists(), "a file was made outside box");
+        assert!(dir.join("box/made").is_file() && dir.join("box/plain").is_file());
+    };
+    let want = "outcome: value 181818401800000000\ntrace: \n";
+    run_real_backends_in(&bin, &[], &[], prepare, want, after);
+}
+
 /// Systems.md §27.3: the metadata and link ops (`native/metadata.w`) interpreted, on the simulator
 /// and on each real backend beneath an empty working directory print the same checks, each named
 /// in the trace: what Linux answers alike on every file system (type bits, the owner's permission
@@ -10567,7 +10631,23 @@ fn nested_with_bodies_pass_only_reached_capabilities() {
 /// `std::regex` at full size (tests/std's step budget holds a few patterns a test), each program
 /// built with -O2 and run with `full`: tests/std/regex_corpus.weir, every case against what the
 /// regex crate 1.13.2 answered for it; tests/std/regex_long.weir, a DFA that thrashes on 3000
-/// bytes and a search per line over 4 MB of text, the counts the crate's on the same text.
+/// bytes and a search per line over 4 MB of text, the counts the crate's on the same text;
+/// tests/std/regex_literal.weir, a one-literal search at every length to 300 and every position,
+/// against a search a byte at a time; tests/std/regex_engines.weir, the groups of 10000
+/// generated patterns by the engine `Regex::new` chose against the Pike VM's;
+/// tests/std/regex_sets.weir, sets of literals (folded, a shared key, one to three places) at
+/// every length to 200 and every position, against a search a byte at a time;
+/// tests/std/regex_dfa.weir, the lazy DFAs' `find_at`, `shortest_match_at`, `is_match_at` and
+/// `Matches` walk for seven patterns over 20000 haystacks each, against searches a character
+/// at a time; tests/std/regex_walk.weir, `Matches::next` and `Matches::count` over one literal
+/// every 2 to 140 bytes at lengths to 700, against a walk a byte at a time;
+/// tests/std/regex_words.weir, Unicode word boundaries before and after every scalar below
+/// U+0800 and patterns of them around large classes, against a search a character at a time,
+/// 3000 random patterns on the Pike VM against their ASCII spelling on the lazy DFA, and 2000
+/// random patterns of every Unicode word boundary on the lazy DFA, which decodes characters,
+/// against the Pike VM;
+/// tests/std/scan_find.weir, `std::scan`'s `find`, `find2`, `find3` and `rfind` at every length
+/// to 330 and every position, against a search a byte at a time.
 #[test]
 fn regex_long_native() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -10576,6 +10656,16 @@ fn regex_long_native() {
         (
             "regex_long",
             "1 match, ending at 2998\n286 lines with an address, 286 with bob",
+        ),
+        ("regex_literal", "85610 searches, 0 differ"),
+        ("regex_sets", "174678 searches, 0 differ"),
+        ("regex_dfa", "7254391 searches, 0 differ"),
+        ("regex_walk", "42117 walks, 0 differ"),
+        ("regex_words", "1344272 searches, 0 differ"),
+        ("scan_find", "2187910 searches, 0 differ"),
+        (
+            "regex_engines",
+            "10000 patterns, 2369 one-pass, 973170 searches, 0 differ",
         ),
     ];
     common::par_map(cases, |(name, last)| {
@@ -10589,6 +10679,35 @@ fn regex_long_native() {
         let want = format!("{last}\noutcome: value ()\ntrace: \n");
         assert!(got.ends_with(&want), "{name} full: got\n{got}");
     });
+}
+
+/// `std::regex` over every scalar value's encoding (decision 14170): tests/std/regex_scalars.weir
+/// built with -O2 and run as 32 parts (`full k`, every 32nd scalar from `k`, a few CPU-seconds
+/// each, so a loaded host stays inside RUN_LIMIT), each scalar a one-literal pattern and one of a
+/// set, plain and `(?i)`, at six offsets of mixed text, against a search a byte at a time.
+#[test]
+fn regex_scalars_native() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/std/regex_scalars.weir");
+    let src = std::fs::read_to_string(&path).expect("read tests/std/regex_scalars.weir");
+    let bin = Bin::of(&file_analysis(&path, &src), O2);
+    let parts: Vec<usize> = (0..32).collect();
+    let counts = common::par_map(&parts, |k| {
+        let out = (bin
+            .command(Device::Sim, None)
+            .arg("full")
+            .arg(k.to_string()))
+        .output_within(RUN_LIMIT)
+        .expect("run");
+        let got = String::from_utf8_lossy(&out.stdout).into_owned();
+        let line = got.lines().next().unwrap_or_default().to_owned();
+        let n = line.strip_suffix(" searches, 0 differ");
+        assert!(
+            got.ends_with("\noutcome: value ()\ntrace: \n") && n.is_some(),
+            "part {k}: got\n{got}"
+        );
+        n.and_then(|n| n.parse::<usize>().ok()).expect("a count")
+    });
+    assert_eq!(counts.iter().sum::<usize>(), 26_689_536);
 }
 
 /// std::ucd's lookup code over every scalar value and every class: tests/std/ucd_tables.weir

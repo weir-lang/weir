@@ -178,24 +178,32 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         }
     }
 
-    /// The modelled address of the `Bytes` object place `p` reaches (the module's address
-    /// model): 16 for a local's or a handler state field's (its `alloca`, `byval` copy or frame
-    /// field, the `with` frame's field: `Layouts::bytes_blob`), the address recorded when a span
-    /// was cut from it for a span, else 1 (a field of a struct, nested in a state field, or
-    /// behind a `Ref`: native code guarantees no more than the type's alignment there; a `Bytes`
-    /// with storage of its own, a pool node, is reached by no borrow, W-Type). Recorded for the
-    /// spans later cut from it; a home that changes (the object moved while a span of it lives,
-    /// which R-Loan rejects) is a write of the object for the sleep sets, as a span's read of it
-    /// reads the object. The place it is held at is recorded too (`homes`): a write through a
-    /// span cut from it is a write there (frozen-referent).
+    /// The modelled address of the `Bytes` object `o` a borrow's walk ended on at `q` (the
+    /// module's address model): 16 for a local's or a handler state field's (its `alloca`,
+    /// `byval` copy or frame field, the `with` frame's field: `Layouts::bytes_blob`), the address
+    /// recorded when a span was cut from it for a span, else 1 (a field of a struct, nested in a
+    /// state field, or behind a `Ref`: native code guarantees no more than the type's alignment
+    /// there; a `Bytes` with storage of its own, a pool node, is reached by no borrow, W-Type).
+    pub(super) fn bytes_base_at(&self, q: &Place<'p>, o: Id) -> usize {
+        match (&q.root, q.path.as_slice()) {
+            (Root::Span(..), _) => self.bytes_homes.get(&o).copied().unwrap_or(1),
+            (Root::Cell(_), []) | (Root::Inst(_), [PathStep::Field(_)]) => BYTES_ALIGN,
+            _ => 1,
+        }
+    }
+
+    /// `bytes_base_at` of the object place `p` reaches, recorded for the spans later cut from
+    /// it; a home that changes (the object moved while a span of it lives, which R-Loan rejects)
+    /// is a write of the object for the sleep sets, as a span's read of it reads the object. The
+    /// place it is held at is recorded too (`homes`): a write through a span cut from it is a
+    /// write there (frozen-referent).
     pub(super) fn bytes_base(&mut self, p: &Place<'p>, o: Id) -> R<usize> {
         let (_, deeper) = self.walk(p)?;
         let q = deeper.unwrap_or_else(|| p.clone());
-        let at = match (&q.root, q.path.as_slice()) {
-            (Root::Span(..), _) => return Ok(self.bytes_homes.get(&o).copied().unwrap_or(1)),
-            (Root::Cell(_), []) | (Root::Inst(_), [PathStep::Field(_)]) => BYTES_ALIGN,
-            _ => 1,
-        };
+        let at = self.bytes_base_at(&q, o);
+        if matches!(q.root, Root::Span(..)) {
+            return Ok(at);
+        }
         self.set_home(o, q);
         if self.bytes_homes.insert(o, at).is_some_and(|was| was != at) {
             self.objs.note_write(o);
@@ -323,11 +331,11 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         };
         let raw = &mut self.raw[a];
         raw.storage = Some(st);
-        let before = raw.charged;
-        raw.charged = SLOT_BYTES * len;
+        let (before, charged) = (raw.charged, len.saturating_mul(raw.elem));
+        raw.charged = charged;
         raw.len = len;
         raw.slots.split_off(&len);
-        self.mem = self.mem - before + SLOT_BYTES * len;
+        self.mem = self.mem - before + charged;
         self.within_memory()
     }
 

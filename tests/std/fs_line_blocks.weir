@@ -1,0 +1,92 @@
+// `std::fs::LineBlocks` and `Dir::read_all` under `std::memfs`'s `MemFs`. Blocks of 8 bytes a
+// read: every block but the last ends in `\n`, a line longer than a block comes whole in one
+// block (the buffer grows for it), and the blocks in order are the file, whose last line lacks
+// its `\n`; `restart` reads the next file from its start with the same reader, and an empty file
+// has no block. `read_all` answers files of a page, of a page and a byte, and past one 64 KiB
+// read whole.
+use std::buf::{Buf};
+use std::cmp::{Eq};
+use std::fs::{Dir, Fs, LineBlocks};
+use std::error::{ErrorKind};
+use std::memfs::{MemFs, root};
+use std::string::{print, println};
+
+// Reads `path` through `r`, printing each block's length; answers whether the blocks put
+// together are `want`, each block but the last ending in `\n`.
+fn blocks(dir: &Dir, r: &mut LineBlocks, path: &[u8], want: &[u8]) -> Result<Bool, ErrorKind> with
+    Fs,
+    Alloc,
+    Stdout,
+{
+    let f = dir.open(path)?;
+    r.restart();
+    let all: Buf<u8> = Buf::new();
+    let whole_lines = true;
+    let last_ended = true;
+    while let Some(b) = r.next(&f)? {
+        print(&f"[{b.len()}]");
+        if !last_ended { whole_lines = false };
+        last_ended = ends_line(b);
+        all.extend_from_bytes(b)
+    };
+    println(&"");
+    Ok(whole_lines && same(&all[..], want))
+}
+
+// Whether `b` ends in `\n`.
+fn ends_line(b: &[u8]) -> Bool {
+    let n = b.len();
+    0 < n && b[n - 1] == b'\n'
+}
+
+// Whether `a` and `b` are the same bytes.
+fn same(a: &[u8], b: &[u8]) -> Bool {
+    a.eq(&b)
+}
+
+// A file of `n` bytes, lines of 100 numbered by their first byte, the last cut short.
+fn text(n: usize) -> Buf<u8> with Alloc {
+    let b: Buf<u8> = Buf::with_capacity(n);
+    let line = [b'.'; 100];
+    line[99] = b'\n';
+    let k = 0usize;
+    while b.len() < n {
+        line[0] = b'a' +% (k % 26).wrap::<u8>();
+        let room = n - b.len();
+        b.extend_from_bytes(if room < 100 { &line[..room] } else { &line[..] });
+        k +%= 1
+    };
+    b
+}
+
+fn run(dir: &Dir) -> Result<Unit, ErrorKind> with Fs, Alloc, Stdout {
+    let one = b"ab\ncd\nthis line is long\nx\nend";
+    dir.write_all(b"one", one)?;
+    dir.write_all(b"two", b"q\n")?;
+    dir.write_all(b"empty", b"")?;
+    let r = LineBlocks::with_block(8);
+    if blocks(dir, &mut r, b"one", one)? { event("one whole") };
+    if blocks(dir, &mut r, b"two", b"q\n")? { event("two whole") };
+    if blocks(dir, &mut r, b"empty", b"")? { event("empty whole") };
+    for n in [4096usize, 4097, 70001].iter().copied() {
+        let t = text(n);
+        dir.write_all(b"big", &t[..])?;
+        let back = dir.read_all(b"big")?;
+        if same(&back[..], &t[..]) { println(&f"read_all {n}: same") }
+    };
+    Ok(())
+}
+
+fn main() -> usize with Alloc, Loopback, Stdout {
+    with MemFs(slots()) { if let Ok(d) = root() { if run(&d).is_err() { event("failed") } } };
+    0
+}
+
+//> [6][18][2][3]
+//> [2]
+//>
+//> read_all 4096: same
+//> read_all 4097: same
+//> read_all 70001: same
+//> outcome: value 0
+//> trace: one whole, two whole, empty whole

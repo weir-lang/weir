@@ -461,6 +461,20 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 self.write_span(o, off, &bytes)?;
                 Value::Unit
             }
+            // Reads no byte: the view's first byte in storage.rs's address model.
+            BytesOp::AlignOffset => {
+                let [b, n] = arr(vals)?;
+                let Value::Ref(p, a) = &b else {
+                    return ill("a byte built-in takes a borrow of `Bytes`");
+                };
+                let (src, off, _, deeper, _) = self.span_walk(p, *a)?;
+                let addr = match src {
+                    ByteSrc::Obj(o) => self.bytes_base_at(deeper.as_ref().unwrap_or(p), o) + off,
+                    ByteSrc::Raw(r) => self.ptr_addr(r, off),
+                };
+                let n = usize::try_from(int_arg(&n)?).map_or(1, |n| n.max(1));
+                usize_val((n - addr % n) % n)
+            }
         };
         Ok(Mode::Ret(v))
     }

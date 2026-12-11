@@ -78,14 +78,17 @@ effect Stdin {
 // function taking one is compiled with it. Only the prelude's `Has…` handlers implement a
 // feature effect (W-Root clause 1); installing one asks the `Cpu` it is given and halts where
 // the CPU lacks the feature. `Avx2` includes `Sse42` and `Avx512` includes `Avx2`, as the
-// instruction sets do.
+// instruction sets do. `Isa`, which each vector feature includes, is the instruction set a
+// function is compiled for, whichever it is: a function taking one has an instance per level it
+// is called at, and `Widest` (below) supplies the widest level the CPU has with no `Cpu`.
 effect Cpu {
     tail op sse42() -> Bool;
     tail op avx2() -> Bool;
     tail op bmi2() -> Bool;
     tail op avx512() -> Bool;
 }
-effect Sse42 {}
+effect Isa {}
+effect Sse42 : Isa {}
 effect Avx2 : Sse42 {}
 effect Bmi2 {}
 effect Avx512 : Avx2 {}
@@ -107,6 +110,7 @@ handler HasSse42[c: Cpu] for Sse42 {}
 handler HasAvx2[c: Cpu] for Avx2 {}
 handler HasBmi2[c: Cpu] for Bmi2 {}
 handler HasAvx512[c: Cpu] for Avx512 {}
+handler Widest for Isa {}
 "#;
 
 /// `PRELUDE` as `syntax::parse_into` parses it into an empty program, parsed once per process:
@@ -160,14 +164,16 @@ pub fn cancelling_executor(h: &HandlerDecl) -> bool {
 
 /// A CPU feature a capability proves (systems.md §18.4, decision 9460): an x86-64 instruction
 /// set beyond the baseline, its prelude effect, the `Cpu` op answering it and the handler whose
-/// installation asks that op.
+/// installation asks that op. Together they are the psABI's levels, so code holding a level's
+/// tokens is compiled as `--target-cpu` at that level compiles it: `Sse42` is x86-64-v2,
+/// `Avx2` with `Bmi2` x86-64-v3, `Avx512` with them x86-64-v4.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Feature {
-    /// SSE4.2 and what it implies (SSE3, SSSE3's `pshufb`, SSE4.1).
+    /// SSE4.2, what it implies (SSE3, SSSE3's `pshufb`, SSE4.1) and POPCNT.
     Sse42,
-    /// AVX2 and what it implies (AVX, SSE4.2): 32-byte integer vectors.
+    /// AVX2, what it implies (AVX, SSE4.2), FMA, F16C and MOVBE: 32-byte integer vectors.
     Avx2,
-    /// BMI1 and BMI2 (`tzcnt`, `blsr`, `pext`, `pdep`, `bzhi`).
+    /// BMI1, BMI2 and LZCNT (`tzcnt`, `blsr`, `pext`, `pdep`, `bzhi`, `lzcnt`).
     Bmi2,
     /// AVX-512 F, CD, BW, DQ and VL, x86-64-v4's set: 64-byte vectors and mask registers.
     Avx512,
@@ -235,6 +241,39 @@ impl Feature {
 impl std::fmt::Display for Feature {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.effect())
+    }
+}
+
+/// The prelude effect of the instruction set a function is compiled for (systems.md §18.4
+/// "Dispatch without a `Cpu`"): no op, included by every vector feature, so a feature's token
+/// serves it.
+pub const ISA: &str = "Isa";
+
+/// Whether `h` is the prelude's `Widest`, the handler of `Isa` whose body runs at the widest
+/// [`Level`] the CPU has. It tests nothing a program can observe and never halts, so it takes
+/// no `Cpu`: natively its body has an instance per level, under the interpreter one.
+pub fn is_widest(h: &HandlerDecl) -> bool {
+    h.span.file == FileId::Prelude && h.name == "Widest"
+}
+
+/// An x86-64 psABI level above the baseline, by the features that prove it: what a `Widest`
+/// body is compiled for where the CPU has every one of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Level(&'static [Feature]);
+
+impl Level {
+    /// x86-64-v2.
+    pub const V2: Level = Level(&[Feature::Sse42]);
+    /// x86-64-v3.
+    pub const V3: Level = Level(&[Feature::Avx2, Feature::Bmi2]);
+    /// The levels `Widest` tries, the widest first; the build's baseline is what is left.
+    /// `Avx512` is not among them: 512-bit code lowers the clock of the Intel cores before Ice
+    /// Lake, so it waits for a host to measure it on.
+    pub const WIDEST: [Level; 2] = [Level::V3, Level::V2];
+
+    /// The features a CPU at the level has, each asked of the runtime.
+    pub const fn features(self) -> &'static [Feature] {
+        self.0
     }
 }
 

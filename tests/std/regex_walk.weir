@@ -1,0 +1,114 @@
+// A walk of std::regex's matches of one literal, `Matches::next` and `Matches::count`, against a
+// walk a byte at a time: haystacks holding the literal every `gap` bytes, so that one 128-byte
+// round of `Lits::find_pair` holds several matches and each search after the first starts
+// inside a round an earlier one read, with decoys that hold the two bytes the search tests but
+// not the literal, and a literal whose occurrences overlap (`qzq` in `qzqzq`), where a candidate
+// lies inside the match just answered. Each haystack starts a further byte into its buffer, 0 to
+// 31 in turn, so rounds start at every offset. tests/native.rs `regex_long_native` runs it with
+// `full`: every gap to 140 and every length to 700 in steps of 7; as the suite runs it, four
+// walks of `qzq`.
+use std::buf::{Buf};
+use std::bytes::{range};
+use std::env::{arg};
+use std::regex::{Matches, Regex};
+use std::string::{println};
+
+fn compile(p: &[u8]) -> Regex with Alloc, Panic {
+    match Regex::new(p) {
+        Ok(re) => re,
+        Err(_e) => Panic.panic("does not compile"),
+    }
+}
+
+fn full() -> Bool with Env, Alloc {
+    match arg(0) {
+        Some(b) => b.as_bytes() == b"full",
+        None => false,
+    }
+}
+
+// The first `needle` in `hay` at or after `from`, a byte at a time.
+fn naive(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+    let i = from;
+    while i < hay.len() {
+        if let Some(w) = range(hay, i, i +% needle.len()) { if w == needle { return Some(i) } };
+        i +%= 1;
+    }
+    None
+}
+
+// `skip` bytes of `a`, then `len` bytes: `decoy` every 37 bytes from 5, then `needle` every `gap`
+// bytes from `gap / 3`, where it fits.
+fn haystack(needle: &[u8], decoy: &[u8], skip: usize, len: usize, gap: usize) -> Buf<u8> with
+    Alloc,
+    Panic,
+{
+    let h: Buf<u8> = Buf::new();
+    for _ in 0..skip +% len { h.push(b'a') }
+    let d: usize = 5;
+    while d +% decoy.len() <= len {
+        for k in 0..decoy.len() { h[skip +% d +% k] = decoy[k] }
+        d +%= 37;
+    }
+    let p = gap / 3;
+    while p +% needle.len() <= len {
+        for k in 0..needle.len() { h[skip +% p +% k] = needle[k] }
+        p +%= gap;
+    }
+    h
+}
+
+// Whether the walk of `Matches::next` or `Matches::count` differs from the byte-at-a-time walk.
+fn differ(re: &mut Regex, needle: &[u8], hay: &[u8]) -> usize {
+    let it = Matches::new();
+    let from: usize = 0;
+    let walked: usize = 0;
+    loop {
+        let want = naive(hay, needle, from);
+        match (it.next(re, hay), want) {
+            (Some(m), Some(w)) => {
+                if m.start() != w || m.end() != w +% needle.len() { return 1 };
+                from = m.end();
+                walked +%= 1;
+            },
+            (None, None) => break,
+            _ => return 1,
+        }
+    }
+    if Matches::new().count(re, hay) != walked { 1 } else { 0 }
+}
+
+fn main() with Alloc, Panic, Stdout, Env {
+    let big = full();
+    let needles: [&[u8]; 3] = [b"zqj", b"Sherlock Holmes", b"qzq"];
+    let decoys: [&[u8]; 3] = [b"aqj", b"aaaaaaakaH", b"qaq"];
+    let small: [usize; 4] = [64, 129, 200, 300];
+    let walks: usize = 0;
+    let bad: usize = 0;
+    for c in 0..3usize {
+        // The suite's million steps hold a few walks of the overlapping literal.
+        if !big && c != 2 { continue };
+        let needle = needles[c];
+        let re = compile(needle);
+        let gaps: usize = if big { 141 } else { 2 };
+        for g in 0..gaps {
+            // The literal's length or less overlaps the one before (`qzq` alone keeps both).
+            let gap = if big { g } else { 2 +% g *% 17 };
+            if gap < 2 { continue };
+            let lens: usize = if big { 101 } else { 2 };
+            for l in 0..lens {
+                let len = if big { l *% 7 } else { small[l & 3] };
+                let skip = walks % 32;
+                let h = haystack(needle, decoys[c], skip, len, gap);
+                let all = h.as_bytes();
+                bad +%= differ(&mut re, needle, &all[skip..all.len()]);
+                walks +%= 1;
+            }
+        }
+    }
+    println(&f"{walks} walks, {bad} differ");
+}
+
+//> 4 walks, 0 differ
+//> outcome: value ()
+//> trace:

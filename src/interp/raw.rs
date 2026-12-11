@@ -61,8 +61,8 @@ fn raw_ptr(v: Option<Value<'_>>, op: &str) -> R<(usize, usize)> {
     Ok((alloc, index))
 }
 
-/// The most slots one raw allocation may have: as many as the memory limit holds, so a request
-/// for more can never succeed and ends the run before its handler runs.
+/// The most slots one raw allocation may have, whatever their size: as many value slots as the
+/// memory limit holds, so a request for more ends the run before its handler runs.
 pub(super) const MAX_RAW_SLOTS: usize = MAX_MEMORY / SLOT_BYTES;
 
 /// A `usize` operand: a count, offset or length.
@@ -106,7 +106,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
     /// The address slot `k` of raw allocation `a` stands for, counted from a 16-aligned base:
     /// a block's byte, a typed allocation's element on its storage, or an array's element from
     /// a base aligned to the element's alignment and no more (storage.rs's address model).
-    fn ptr_addr(&self, a: Id, k: usize) -> usize {
+    pub(super) fn ptr_addr(&self, a: Id, k: usize) -> usize {
         let raw = &self.raw[a];
         match (raw.storage, raw.elems) {
             (Some(l), _) => self.block_addr(l.block) + l.off + k * raw.elem,
@@ -148,13 +148,16 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         }
     }
 
-    /// A raw allocation of `len` slots in `region`, which count against `MAX_MEMORY` and pay
-    /// for their making (`pay_bytes`): past the limit, the run ends before they are made.
-    pub(super) fn new_raw(&mut self, region: Id, len: usize) -> R<Id> {
+    /// A raw allocation of `len` slots of `elem` bytes in `region`, whose bytes count against
+    /// `MAX_MEMORY` (the program's memory, not the interpreter's slot for each) and which pay for
+    /// their making (`pay_bytes`): past the limit, the run ends before they are made.
+    pub(super) fn new_raw(&mut self, region: Id, len: usize, elem: usize) -> R<Id> {
         self.pay_bytes(SLOT_BYTES * len)?;
-        self.mem += SLOT_BYTES * len;
+        let charged = elem.saturating_mul(len);
+        self.mem += charged;
         self.within_memory()?;
-        let alloc = (self.raw).push(RawAlloc::typed(region, len, SLOT_BYTES * len));
+        let alloc = (self.raw).push(RawAlloc::typed(region, len, charged));
+        self.raw[alloc].elem = elem;
         self.regions[region].add_raw(alloc);
         Ok(alloc)
     }
@@ -867,8 +870,8 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
     /// storage `st` (`realloc_raw`, decision 1241), each recorded and paid for as `ptr_copy`
     /// moves one; `a` is no longer storage, so a pointer to it is dead, as after `free_raw`.
     pub(super) fn realloc_moved(&mut self, a: Id, len: usize, st: Option<Lease>) -> R<Id> {
-        let region = self.raw[a].region;
-        let new = self.new_raw(region, len)?;
+        let (region, elem) = (self.raw[a].region, self.raw[a].elem);
+        let new = self.new_raw(region, len, elem)?;
         let moved: Vec<usize> = self.raw[a].slots.range(..len).map(|(&k, _)| k).collect();
         for k in moved {
             let acc = self.raw_read_acc(a, k);
@@ -881,12 +884,11 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         slots.split_off(&len);
         old.freed = true;
         old.moved = true;
-        let (elem, align) = (old.elem, old.align);
+        let align = old.align;
         self.mem -= std::mem::take(&mut old.charged);
         let raw = &mut self.raw[new];
         raw.slots = slots;
         raw.storage = st;
-        raw.elem = elem;
         raw.align = align;
         Ok(new)
     }

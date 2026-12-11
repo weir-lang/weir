@@ -89,15 +89,13 @@ def outcome(text):
 
 
 def perf(cmd, events):
-    """Runs `cmd` under perf stat; its stdout and the counts of `events`."""
+    """Runs `cmd` under perf stat; its stdout and the counts of `events`, each summed over its
+    counted lines by bench/perf_counted.sh (a hybrid CPU prints one per PMU)."""
     with tempfile.NamedTemporaryFile("r", suffix=".perf") as f:
         out = sh(["perf", "stat", "-x,", "-o", f.name, "-e", ",".join(events), "--", *cmd])
-        counts = {}
-        for line in f.read().splitlines():
-            parts = line.split(",")
-            if len(parts) > 2 and parts[2] in events:
-                counts[parts[2]] = float(parts[0]) if parts[0] not in ("", "<not counted>") else 0.0
-    return out, counts
+        counted = sh([os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "perf_counted.sh"),
+                      *events], stdin=f)
+    return out, dict(zip(events, map(float, counted.split())))
 
 
 def med(xs, fmt="%.1f"):

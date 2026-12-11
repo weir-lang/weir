@@ -1251,12 +1251,14 @@ impl FnShape {
     }
 }
 
-/// Whether a function is inlined at every call.
+/// Whether a function is inlined at every call, at none, or as LLVM decides.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Inline {
     Auto,
     /// LLVM `alwaysinline`.
     Always,
+    /// LLVM `noinline`.
+    Never,
 }
 
 /// What the lowering made a function for, as the frame pass needs it (`frame::lay_out_frames`):

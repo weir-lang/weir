@@ -3708,6 +3708,10 @@ A `cargo mutants` run over `src/check/*.rs` and `src/interp.rs` against the corp
 
 **A-memory-reclaimed-near-limit** ✅ with less than 1 MiB below the memory limit, storage that ends returns its count: a released arena's objects, a removed and closed file's bytes, a freed raw allocation, a closed connection's unread bytes and received bytes
 
+**A-raw-alloc-counts-element-bytes** ✅ a raw allocation counts its slots' bytes against the memory limit, its element's size each: three live `u32` allocations of 2^24 slots hold 192 MiB, under the 2^28-byte limit (value 3)
+
+**R-raw-alloc-element-bytes-past-limit** ❌ W-Type: an unrelated `let`; unchecked, one `alloc_raw` of 2^15 + 1 slots of an 8 KiB array counts 2^28 + 8192 bytes, past the memory limit, and ends the run (memory limit)
+
 **R-raw-alloc-fuel-before-memory** ❌ W-Type: an unrelated `let`; unchecked, a raw allocation of 2^24 slots pays its 32768 fuel units before its memory is counted, more than the run has (fuel limit)
 
 **R-raw-alloc-past-max-slots** ❌ W-Type: an unrelated `let`; unchecked, `alloc_raw` of 2^24 + 1 slots, more than the memory limit holds, ends the run (memory limit) before `Refuse` runs
@@ -4750,7 +4754,7 @@ A literal with a capability parameter of an effect no root handler serves has a 
 
 **A-arena-resize-in-place** ✅ R-Owner: an arena resizes its newest allocation in place when its chunk has room, declines an older one or one past the chunk's end, and bumps the next allocation after the new size (trace `grown, kept, kept, at1016`)
 
-**A-arena-resize-memory-returned** ✅ R-Owner: a raw allocation an arena shrinks and grows in place counts its new slots against the memory limit, and its arena's release returns that count, so twenty rounds of a 1 MiB allocation stay under the limit, and the count stays above what is freed after it
+**A-arena-resize-memory-returned** ✅ R-Owner: a raw allocation an arena shrinks and grows in place counts its new slots against the memory limit, and its arena's release returns that count, so twenty rounds of a 16 MiB allocation stay under the limit, and the count stays above what is freed after it
 
 **R-layout-int-size** ❌ W-Type: a `Layout` whose size is an `Int`; unchecked, the root reads it as its number and hands out a block, which is then freed twice
 
@@ -4950,7 +4954,7 @@ The mutation pass over `realloc_raw` (decision 1420): its type without a pointer
 
 **A-realloc-raw-max-slots** ✅ R-UnsafeScope: `realloc_raw` to exactly `MAX_RAW_SLOTS` (2^24) slots is within the limit: it performs `resize`, which this handler refuses
 
-**A-realloc-raw-memory-returned** ✅ R-UnsafeScope: three `realloc_raw`s of a 4 Mi-slot allocation through the root: each returns what the moved-from allocation counted against the memory limit (value 1)
+**A-realloc-raw-memory-returned** ✅ R-UnsafeScope: three `realloc_raw`s of an 8 Mi-slot `u64` allocation through the root: each returns what the moved-from allocation counted against the memory limit (value 1)
 
 **R-realloc-raw-not-pointer** ❌ W-Type: `realloc_raw` of a value that is no raw pointer is W-Type there alone: what it returns has no type to be wrong, so the read through it reports nothing more
 
@@ -13823,7 +13827,11 @@ The prelude's lock-free map core (`lfm_new`, `lfm_pin`, `lfm_get`, `lfm_insert`,
 
 **R-cpu-feature-wrong-cap** ❌ W-Cap: a feature function called with the root's `Cpu` in place of its `Avx2` token
 
+**R-cpu-isa-handler** ❌ W-Root: a program's own handler of `Isa`, and of an effect including it
+
 **R-cpu-root-only** ❌ W-Root: a program's own handler of `Cpu`, which would answer a feature test for a CPU it is not
+
+**A-cpu-widest-dispatch** ✅ `Widest` supplies `Isa` with no `Cpu`: a function taking `i: Isa` runs under it, and under an `Avx2` token, which includes `Isa`, to the same value
 
 **A-simd-add-trap** ✅ R-PanicSite: `add[p]` on two vectors traps when any lane overflows, with the scalar's message; `saturating_add` clamps lane by lane
 
@@ -14272,6 +14280,10 @@ A hole `?h` stands for an expression still to write. The checker reports W-Hole 
 **A-bytes-across-suspension** ✅ R-Bytes
 
 **R-bytes-alias-shape-stable** ❌ R-Loan R-Bytes
+
+**A-bytes-align-offset** ✅ R-Bytes: `bytes_align_offset(b, n)` is below `n`, the same at each call on one view, 0 for an `n` of 0 or 1, and `k` less modulo `n` for a view `k` bytes into `b`; the value reads no answer itself (decision 14010)
+
+**R-bytes-align-offset-str** ❌ W-Type: `bytes_align_offset` of a `Str`: it takes a borrow of bytes, as the other byte built-ins, and `str_bytes(s)` is a string's view (decision 14010)
 
 **A-bytes-byte-string** ✅ R-Bytes
 

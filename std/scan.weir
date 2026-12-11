@@ -286,26 +286,214 @@ impl Bits {
     }
 }
 
-// The searches loop over whole blocks by hand rather than through `blocks`: a cursor's `Block`
-// carries its `valid` lanes through the loop, which costs a block five more instructions at
-// x86-64-v3 (decision 7444). `i` passes the view's end only when `from` does; the tail block
-// is then empty.
+// What `find`, `find2` and `find3` look for, as two tests of a window: the search generic over
+// it is compiled once per needle count.
+trait Needle {
+    // `acc` with every lane set whose byte of `x` is searched for.
+    fn mark(&self, x: Simd<u8, 32>, acc: Simd<u8, 32>) -> Simd<u8, 32> with Isa;
+    // The lanes of `blk` holding a byte searched for.
+    fn hits(&self, blk: &Block) -> u64 with Isa;
+}
+
+struct One: copy forget {
+    c: u8,
+}
+
+struct Two: copy forget {
+    c: u8,
+    d: u8,
+}
+
+struct Three: copy forget {
+    c: u8,
+    d: u8,
+    e: u8,
+}
+
+impl Needle for One {
+    fn mark(&self, x: Simd<u8, 32>, acc: Simd<u8, 32>) -> Simd<u8, 32> with Isa {
+        x.simd_eq(Simd::splat(self.c)).select(Simd::splat(255), acc)
+    }
+
+    fn hits(&self, blk: &Block) -> u64 with Isa {
+        blk.eq(self.c)
+    }
+}
+
+impl Needle for Two {
+    fn mark(&self, x: Simd<u8, 32>, acc: Simd<u8, 32>) -> Simd<u8, 32> with Isa {
+        One { c: self.d }.mark(x, One { c: self.c }.mark(x, acc))
+    }
+
+    fn hits(&self, blk: &Block) -> u64 with Isa {
+        blk.eq(self.c) | blk.eq(self.d)
+    }
+}
+
+impl Needle for Three {
+    fn mark(&self, x: Simd<u8, 32>, acc: Simd<u8, 32>) -> Simd<u8, 32> with Isa {
+        One { c: self.e }.mark(x, Two { c: self.c, d: self.d }.mark(x, acc))
+    }
+
+    fn hits(&self, blk: &Block) -> u64 with Isa {
+        blk.eq(self.c) | blk.eq(self.d) | blk.eq(self.e)
+    }
+}
+
+// Whether a byte `nd` looks for is among the 128 of `b` from `i`: four windows' compares ORed
+// into one vector (a `Mask` has no `|`: a `select` of all ones is the OR LLVM emits), tested
+// once. Compares, not the pair search's XOR and minimum: on the Zen 3 core measured a round
+// of minimums issues no faster and costs an instruction more (bench/regex results.md).
+fn round<N: Needle>(b: &[u8], i: usize, nd: &N) -> Bool with Isa requires i + 128 <= b.len() {
+    let a = nd.mark(Simd::<u8, 32>::load(b, i), Simd::splat(0));
+    let a = nd.mark(Simd::<u8, 32>::load(b, i + 32), a);
+    let a = nd.mark(Simd::<u8, 32>::load(b, i + 64), a);
+    let a = nd.mark(Simd::<u8, 32>::load(b, i + 96), a);
+    a.reduce_or() != 0
+}
+
+// How many blocks a search tests one by one before its rounds: hits up to 128 bytes apart (a
+// text's line ends) are answered by two compares and a mask each, and never start a round.
+const NEAR: usize = 2;
+
+// The offset of the first byte `nd` looks for in `b` at or after `from`, or `b.len()`. After
+// `NEAR` blocks the view goes 128 bytes a round with no bounds test and no mask but the
+// round's one test, the rounds starting back at the last 32-byte aligned address, under 32
+// bytes the blocks already passed, so that no load of a round crosses a cache line (a 16 KiB
+// view at x86-64-v3, held in L1: 36 bytes a cycle unaligned, 46 aligned). The round that holds a
+// hit, and what the rounds leave, go block by block again, which reads a hit's bytes twice and
+// keeps the round's loads folded into its compares. The last bytes, fewer than 64, are the
+// view's last block shifted to start at `i`: no copy of a tail. A view under 64 bytes is one
+// tail block.
+fn search<N: Needle>(b: &[u8], from: usize, nd: &N) -> usize with Isa {
+    let n = b.len();
+    let i = from;
+    if n < 64 {
+        let m = nd.hits(&Block::load_tail(b, i, 0));
+        return if m != 0 { first(i, m) } else { n }
+    };
+    let k: usize = 0;
+    while k < NEAR && i <= n - 64 {
+        let m = nd.hits(&Block::load(b, i));
+        if m != 0 { return first(i, m) };
+        i += 64;
+        k +%= 1;
+    }
+    if k == NEAR { i -%= (i -% b.align_offset(32)) & 31 };
+    if 128 <= n {
+        while i <= n - 128 {
+            if round(b, i, nd) { break };
+            i += 128;
+        }
+    };
+    while i <= n - 64 {
+        let m = nd.hits(&Block::load(b, i));
+        if m != 0 { return first(i, m) };
+        i += 64;
+    }
+    if i < n {
+        let j = n - 64;
+        let s = (i -% j).wrap::<u64>();
+        let m = if s < 64 { nd.hits(&Block::load(b, j)) >> s } else { 0 };
+        if m != 0 { return first(i, m) };
+    };
+    n
+}
 
 /// The offset of the first `c` in `b` at or after `from`, or `b.len()` when there is none
-/// (`memchr`).
+/// (`memchr`), at the widest level the CPU has (the searches below install `Widest` the same
+/// way; each `_in` form is the search alone, for a caller holding `Isa` that runs many).
 pub fn find(b: &[u8], from: usize, c: u8) -> usize {
     let n = b.len();
     let i = from;
-    if 64 <= n {
-        while i <= n - 64 {
-            let m = Block::load(b, i).eq(c);
-            if m != 0 { return first(i, m) };
-            i += 64;
-        }
-    };
-    let m = Block::load_tail(b, i, 0).eq(c);
-    if m != 0 { first(i, m) } else { n }
+    let k: usize = 0;
+    while k < NEAR && 64 <= n && i <= n - 64 {
+        let m = Block::load(b, i).eq(c);
+        if m != 0 { return near(i, m) };
+        i += 64;
+        k +%= 1;
+    }
+    find_far(b, i, c)
 }
+
+// The first hit of `m`, a mask of the block at `at`. The searches test their `NEAR` blocks at
+// the build's level, small enough to inline into their callers, and only past them call the
+// function that installs `Widest`, which is never inlined: a dense search (a text's line ends
+// or spaces) then costs no call a hit, where the call into a level's instance cost a search
+// for `\n` in English text about 48 instructions a hit.
+fn near(at: usize, m: u64) -> usize {
+    at +% m.trailing_zeros().wrap::<usize>()
+}
+
+fn find_far(b: &[u8], from: usize, c: u8) -> usize {
+    with Widest { find_in(b, from, c) }
+}
+
+/// [`find`] at the caller's level.
+pub fn find_in(b: &[u8], from: usize, c: u8) -> usize with Isa {
+    search(b, from, &One { c })
+}
+
+/// The offset of the last `c` in `b` before `end`, or `None` when there is none (`memrchr` of
+/// `b[..end]`; an `end` past the view's is the view's). The mirror of [`find`]: blocks, then 128
+/// bytes a round towards the start.
+pub fn rfind(b: &[u8], end: usize, c: u8) -> Option<usize> ensures Some(i) => i < b.len {
+    let n = b.len();
+    let e = if end < n { end } else { n };
+    let k: usize = 0;
+    while k < NEAR && 64 <= e {
+        let m = Block::load(b, e - 64).eq(c);
+        if m != 0 {
+            let i = e - 64 +% (63 -% m.leading_zeros().wrap::<usize>());
+            if i < n { return Some(i) };
+            return None
+        };
+        e -= 64;
+        k +%= 1;
+    }
+    rfind_far(b, e, c)
+}
+
+fn rfind_far(b: &[u8], end: usize, c: u8) -> Option<usize> ensures Some(i) => i < b.len {
+    // A call's `ensures` does not reach past its `with`: the test restates it.
+    match with Widest { rfind_in(b, end, c) } {
+        Some(i) if i < b.len() => Some(i),
+        _ => None,
+    }
+}
+
+/// [`rfind`] at the caller's level.
+pub fn rfind_in(b: &[u8], end: usize, c: u8) -> Option<usize> with
+    Isa ensures Some(i) => i < b.len {
+    let n = b.len();
+    let e = if end < n { end } else { n };
+    let nd = One { c };
+    let k: usize = 0;
+    while k < NEAR && 64 <= e {
+        let m = Block::load(b, e - 64).eq(c);
+        if m != 0 { return last(b, e - 64, m) };
+        e -= 64;
+        k +%= 1;
+    }
+    while 128 <= e {
+        if round(b, e - 128, &nd) { break };
+        e -= 128;
+    }
+    while 64 <= e {
+        let m = Block::load(b, e - 64).eq(c);
+        if m != 0 { return last(b, e - 64, m) };
+        e -= 64;
+    }
+    // The view's first block, its lanes from `e` on left out.
+    let s = e.wrap::<u64>();
+    let keep = if s < 64 { (1u64 << s) -% 1 } else { u64::MAX };
+    last(b, 0, Block::load_tail(b, 0, 0).eq(c) & keep)
+}
+
+// The searches below loop over whole blocks by hand rather than through `blocks`: a cursor's
+// `Block` carries its `valid` lanes through the loop, which costs a block five more instructions
+// at x86-64-v3 (decision 7444). `i` passes the view's end only when `from` does; the tail block
+// is then empty.
 
 /// The offsets of each `c` in a byte view, lowest first, from [`find_all`]:
 /// `for i in find_all(b, from, c)`. Each 64-byte block is loaded once and the mask of its `c`s
@@ -326,71 +514,109 @@ pub fn find_all(b: &[u8], from: usize, c: u8) -> FindAll {
 }
 
 impl FindAll {
-    /// The offset of the next `c`, or `None` after the last.
+    /// The offset of the next `c`, or `None` after the last. A pull that finds none in the
+    /// next block installs `Widest` for the rest (as [`find`] does).
     pub fn next(&mut self) -> Option<usize> {
         let m = self.m;
         if m == 0 {
             let b = self.b;
             let n = b.len();
-            let c = self.c;
             let i = self.at;
-            if 64 <= n {
-                while i <= n - 64 {
-                    m = Simd::<u8, 64>::load(b, i).simd_eq(Simd::splat(c)).to_bits();
-                    i += 64;
-                    if m != 0 { break };
-                }
+            if 64 <= n && i <= n - 64 {
+                m = Block::load(b, i).eq(self.c);
+                self.at = i + 64;
             };
-            if m == 0 && i < n {
-                // The tail block, after which `at` is past the view's end.
-                m = Block::load_tail(b, i, 0).eq(c);
-                i +%= 64;
-            };
-            self.at = i;
+            if m == 0 { m = self.refill_far() };
             if m == 0 { return None };
         };
         self.m = m & (m -% 1);
         Some(self.at -% 64 +% m.trailing_zeros().wrap::<usize>())
     }
+
+    fn refill_far(&mut self) -> u64 {
+        with Widest { self.refill() }
+    }
+
+    // The `c`s of the next block holding one, `at` then past it; 0 at the view's end.
+    fn refill(&mut self) -> u64 with Isa {
+        let b = self.b;
+        let n = b.len();
+        let c = self.c;
+        let i = self.at;
+        let m: u64 = 0;
+        if 64 <= n {
+            while i <= n - 64 {
+                m = Simd::<u8, 64>::load(b, i).simd_eq(Simd::splat(c)).to_bits();
+                i += 64;
+                if m != 0 { break };
+            }
+        };
+        if m == 0 && i < n {
+            // The tail block, after which `at` is past the view's end.
+            m = Block::load_tail(b, i, 0).eq(c);
+            i +%= 64;
+        };
+        self.at = i;
+        m
+    }
 }
 
-/// The offset of the first `c` or `d` in `b` at or after `from`, or `b.len()`.
+/// The offset of the first `c` or `d` in `b` at or after `from`, or `b.len()` (`memchr2`).
 pub fn find2(b: &[u8], from: usize, c: u8, d: u8) -> usize {
     let n = b.len();
     let i = from;
-    if 64 <= n {
-        while i <= n - 64 {
-            let blk = Block::load(b, i);
-            let m = blk.eq(c) | blk.eq(d);
-            if m != 0 { return first(i, m) };
-            i += 64;
-        }
-    };
-    let blk = Block::load_tail(b, i, 0);
-    let m = blk.eq(c) | blk.eq(d);
-    if m != 0 { first(i, m) } else { n }
+    let k: usize = 0;
+    while k < NEAR && 64 <= n && i <= n - 64 {
+        let blk = Block::load(b, i);
+        let m = blk.eq(c) | blk.eq(d);
+        if m != 0 { return near(i, m) };
+        i += 64;
+        k +%= 1;
+    }
+    find2_far(b, i, c, d)
 }
 
-/// The offset of the first `c`, `d` or `e` in `b` at or after `from`, or `b.len()`.
+fn find2_far(b: &[u8], from: usize, c: u8, d: u8) -> usize {
+    with Widest { find2_in(b, from, c, d) }
+}
+
+/// [`find2`] at the caller's level.
+pub fn find2_in(b: &[u8], from: usize, c: u8, d: u8) -> usize with Isa {
+    search(b, from, &Two { c, d })
+}
+
+/// The offset of the first `c`, `d` or `e` in `b` at or after `from`, or `b.len()` (`memchr3`).
 pub fn find3(b: &[u8], from: usize, c: u8, d: u8, e: u8) -> usize {
     let n = b.len();
     let i = from;
-    if 64 <= n {
-        while i <= n - 64 {
-            let blk = Block::load(b, i);
-            let m = blk.eq(c) | blk.eq(d) | blk.eq(e);
-            if m != 0 { return first(i, m) };
-            i += 64;
-        }
-    };
-    let blk = Block::load_tail(b, i, 0);
-    let m = blk.eq(c) | blk.eq(d) | blk.eq(e);
-    if m != 0 { first(i, m) } else { n }
+    let k: usize = 0;
+    while k < NEAR && 64 <= n && i <= n - 64 {
+        let blk = Block::load(b, i);
+        let m = blk.eq(c) | blk.eq(d) | blk.eq(e);
+        if m != 0 { return near(i, m) };
+        i += 64;
+        k +%= 1;
+    }
+    find3_far(b, i, c, d, e)
+}
+
+fn find3_far(b: &[u8], from: usize, c: u8, d: u8, e: u8) -> usize {
+    with Widest { find3_in(b, from, c, d, e) }
+}
+
+/// [`find3`] at the caller's level.
+pub fn find3_in(b: &[u8], from: usize, c: u8, d: u8, e: u8) -> usize with Isa {
+    search(b, from, &Three { c, d, e })
 }
 
 /// The offset of the first byte below `c` (unsigned) in `b` at or after `from`, or `b.len()`:
 /// with `c` 32, the first control character.
 pub fn find_lt(b: &[u8], from: usize, c: u8) -> usize {
+    with Widest { find_lt_in(b, from, c) }
+}
+
+/// [`find_lt`] at the caller's level.
+pub fn find_lt_in(b: &[u8], from: usize, c: u8) -> usize with Isa {
     let n = b.len();
     let i = from;
     if 64 <= n {
@@ -407,6 +633,11 @@ pub fn find_lt(b: &[u8], from: usize, c: u8) -> usize {
 /// The offset of the first byte of `b` at or after `from` that is not in the set `t` was made
 /// of ([`ByteClass::of`]), or `b.len()`: past whitespace, digits or a field's plain bytes.
 pub fn skip_while(b: &[u8], from: usize, t: ByteClass) -> usize {
+    with Widest { skip_while_in(b, from, t) }
+}
+
+/// [`skip_while`] at the caller's level.
+pub fn skip_while_in(b: &[u8], from: usize, t: ByteClass) -> usize with Isa {
     let n = b.len();
     let i = from;
     if 64 <= n {
@@ -423,6 +654,11 @@ pub fn skip_while(b: &[u8], from: usize, t: ByteClass) -> usize {
 
 /// How many bytes of `b` at or after `from` are `c`.
 pub fn count(b: &[u8], from: usize, c: u8) -> usize {
+    with Widest { count_in(b, from, c) }
+}
+
+/// [`count`] at the caller's level.
+pub fn count_in(b: &[u8], from: usize, c: u8) -> usize with Isa {
     let n = b.len();
     let i = from;
     let k: usize = 0;
@@ -436,8 +672,16 @@ pub fn count(b: &[u8], from: usize, c: u8) -> usize {
 }
 
 // The offset of the lowest set bit of `m`, a mask of the block at `at`.
-fn first(at: usize, m: u64) -> usize {
+fn first(at: usize, m: u64) -> usize with Isa {
     at +% m.trailing_zeros().wrap::<usize>()
+}
+
+// The offset of the highest set bit of `m`, a mask of the block at `at` of `b`; `None` when
+// `m` is empty.
+fn last(b: &[u8], at: usize, m: u64) -> Option<usize> with Isa ensures Some(i) => i < b.len {
+    if m == 0 { return None };
+    let i = at +% (63 -% m.leading_zeros().wrap::<usize>());
+    if i < b.len() { Some(i) } else { None }
 }
 
 /// The value of eight ASCII digits loaded little-endian (the first digit the low byte, as

@@ -15,6 +15,12 @@ struct WithBody {
 }
 
 impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
+    /// A `with`. The prelude's `Widest` supplies `Isa` at the widest level the CPU has
+    /// (systems.md §18.4 "Dispatch without a `Cpu`"): one installation per level of
+    /// `Level::WIDEST`, each behind the runtime's answer for the level's features and each its
+    /// own instance, so what the body calls with the capability is compiled for that level; the
+    /// last, behind no test, for the build's baseline. The emitter folds a test the build's
+    /// target or the function's own features answer.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn lower_with(
         &mut self,
@@ -26,6 +32,83 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
         body: &'p Block,
         span: Span,
         checked: Option<Ty>,
+    ) -> ExprRes {
+        let widest = (self.cx.idx.handler(handler_name)).is_some_and(crate::prelude::is_widest);
+        if !widest {
+            return self.lower_with_at(
+                cap_binder,
+                handler_name,
+                targs,
+                caps,
+                args,
+                body,
+                span,
+                checked,
+                0,
+            );
+        }
+        // The installer is never inlined: the baseline's arm inlines its callee whole, so a
+        // caller would take it all to save a call (a `find` with a near-hit test before its
+        // installer, called a hit every 45 bytes, ran 1.6 instructions a byte for its 0.85).
+        if self.inline == Inline::Auto {
+            self.inline = Inline::Never;
+        }
+        // The runtime detects x86-64's features alone, so another target has only the baseline.
+        let levels: &[Level] = match cfg!(target_arch = "x86_64") {
+            true => &Level::WIDEST,
+            false => &[],
+        };
+        let join_bb = self.new_block();
+        let mut arms = Vec::with_capacity(levels.len() + 1);
+        let mut res_ty = Ty::Never;
+        let arms_of = levels.iter().map(|&l| (l.features(), level_bits(l)));
+        for (tests, isa) in arms_of.chain([(&[][..], 0)]) {
+            // The baseline's arm, the last, is behind no test; a level's tests its own features,
+            // whose detection includes what they include (`Avx2`'s, `Sse42`).
+            let next_bb = (isa != 0).then(|| self.new_block());
+            if let Some(next_bb) = next_bb {
+                for &f in tests {
+                    let has = self.temp(MirTy::Bool, Rvalue::CpuHas(f));
+                    let ok_bb = self.new_block();
+                    self.branch(has, ok_bb, next_bb);
+                    self.cur = Some(ok_bb);
+                }
+            }
+            let Lowered { op, ty, .. } = self.lower_with_at(
+                cap_binder,
+                handler_name,
+                targs,
+                caps,
+                args,
+                body,
+                span,
+                checked.clone(),
+                isa,
+            )?;
+            if ty != Ty::Never {
+                res_ty = ty;
+            }
+            arms.push((self.cur, op));
+            self.cur = next_bb;
+        }
+        let res = self.join_arms(arms, &res_ty, join_bb, span)?;
+        Ok(Lowered::of(res, res_ty))
+    }
+
+    /// `lower_with` for one installation, which proved the CPU features `isa` (`Feature::bit`s;
+    /// a `Widest` arm's level, else none).
+    #[allow(clippy::too_many_arguments)]
+    fn lower_with_at(
+        &mut self,
+        cap_binder: &str,
+        handler_name: &str,
+        targs: &'p [(Ty, Span)],
+        caps: &'p [CapArg],
+        args: &'p [Expr],
+        body: &'p Block,
+        span: Span,
+        checked: Option<Ty>,
+        isa: u8,
     ) -> ExprRes {
         let hdecl = self
             .cx
@@ -185,6 +268,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             args: inst_args,
             site: suspends.then(|| body_fn_sym.clone()),
             shielded,
+            isa,
         });
         let user_cid = CapId::User(inst.clone());
         let frame_ptr_op = Operand::local(frame_ptr, MirTy::Ptr);
@@ -553,8 +637,10 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
         };
         // The body runs only where the installation's capability exists, so it is compiled
         // with that capability's features; one with more than its installer's is a call, never
-        // inlined into code without them (LLVM's `areInlineCompatible`).
-        let features = self.features | self.cx.cap_features(user_cid);
+        // inlined into code without them (LLVM's `areInlineCompatible`). A `Widest` arm's body
+        // stays its installer's code: it is installed at a kernel's entry on every call, and a
+        // body that is a call reads each local it names through memory.
+        let features = self.features | self.cx.body_features(user_cid);
         let inline = if features == self.features {
             Inline::Always
         } else {

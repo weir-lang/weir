@@ -881,6 +881,7 @@ It runs:
 - `scripts/handoff_test.sh` (below);
 - `scripts/rule30_test.sh` (build.rs: an optimized build under `CARGO_INCREMENTAL=1` fails naming rule 30 and decision 3859; one under `0`, unset, or a debug build passes);
 - `scripts/records_test.sh` ([`just records`](#just-records));
+- `scripts/perf_counted_test.sh` (bench/perf_counted.sh, the benches' reading of `perf stat -x,`: a hybrid CPU's line per PMU, the one not run on `<not counted>`, gives the counted value, two counted lines their sum, and an event with none fails naming it);
 - and `cargo fmt --check`.
 
 All of it in the `gate` profile `check` uses (optimized, assertions and overflow checks on, never incremental: the recipe exports `CARGO_INCREMENTAL=0`; decision 6901);
@@ -899,6 +900,7 @@ It runs:
 - `scripts/metrics_test.sh`;
 - `scripts/weir_mutants_test.sh`;
 - `scripts/rule30_test.sh`;
+- `scripts/perf_counted_test.sh`;
 - `scripts/handoff_test.sh`;
 - `scripts/records_test.sh`;
 - `just rule19-test`;

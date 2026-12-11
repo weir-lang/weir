@@ -42,8 +42,7 @@ for row in "${rows[@]}"; do
     cmd=$(cmd_of "$row")
     # shellcheck disable=SC2086
     out=$(measure taskset -c "$cpu" perf stat -x, -e instructions:u,cycles:u "$weir" $cmd)
-    ins=$(awk -F, '$3 ~ /^instructions/ { print $1 }' <<<"$out")
-    cyc=$(awk -F, '$3 ~ /^cycles/ { print $1 }' <<<"$out")
+    read -r ins cyc <<<"$("$here/../perf_counted.sh" instructions:u cycles:u <<<"$out")"
     rss=$(sed -n 's/^rss=//p' <<<"$out")
     for cell in "$ins" "$cyc" "$rss"; do
         if ! [[ $cell =~ ^[0-9]+$ ]]; then

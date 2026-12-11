@@ -2807,6 +2807,28 @@ fn oversized_raw_allocation_is_inconclusive() {
     );
 }
 
+/// A raw allocation counts its element's bytes against the memory limit, not a 16-byte value
+/// slot each (decision 14041): 48 live regexes, each reserving its two lazy DFAs' 2 MiB caches
+/// of `u32`s, stay under the limit, where counting 16 bytes a slot ended the run before 20.
+#[test]
+fn many_live_regexes_fit_the_memory_limit() {
+    let src = "use std::buf::{Buf};\nuse std::regex::{Regex};\n\n\
+               fn main() -> usize with Alloc, Panic {\n    \
+               let all: Buf<Regex> = Buf::new();\n    \
+               for _ in 0..48 {\n        \
+               match Regex::new(b\"[a-z]+[0-9]\") {\n            \
+               Ok(re) => all.push(re),\n            \
+               Err(_e) => Panic.panic(\"does not compile\"),\n        \
+               }\n    \
+               }\n    \
+               let c: usize = 0;\n    \
+               for i in 0..all.len() { if all[i].is_match(b\"abc1\") { c += 1 } }\n    \
+               c\n}\n";
+    let (code, out) = weir("regexes.weir", src, &["run"]);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(out, "outcome: value 48\ntrace: \n");
+}
+
 /// The explicit-drop monitor names what a value abandons by its count: an `Arc` handle is not
 /// called an `Rc` one (decision 775; kills `src/interp/drop.rs:378:17: delete match arm
 /// ObjKind::Rc(Count::Atomic)` in `M::abandoned`).
@@ -7769,8 +7791,8 @@ fn query_answers_std_items_from_the_whole_std_load() {
     assert_eq!(code, 0, "{err}");
     assert_eq!(
         out,
-        "q1.weir:4:5\n<std>/buf.weir:792:25\n<std>/buf.weir:879:13\n<std>/bytes.weir:228:21\n\
-         <std>/bytes.weir:236:21\n<std>/bytes.weir:723:31\n<std>/iter.weir:661:28\n\
+        "q1.weir:4:5\n<std>/buf.weir:792:25\n<std>/buf.weir:879:13\n<std>/bytes.weir:230:21\n\
+         <std>/bytes.weir:238:21\n<std>/bytes.weir:725:31\n<std>/iter.weir:661:28\n\
          <std>/iter.weir:696:41\n<std>/iter.weir:696:62\n<std>/iter.weir:1181:17\n\
          <std>/iter.weir:1182:17\n<std>/iter.weir:1222:24\n<std>/iter.weir:1248:9\n"
     );
@@ -7781,7 +7803,7 @@ fn query_answers_std_items_from_the_whole_std_load() {
         (code, out.as_str()),
         (
             0,
-            "<std>/bytes.weir:126:5\n<std>/bytes.weir:139:23\n<std>/bytes.weir:341:19\n<std>/bytes.weir:438:19\n"
+            "<std>/bytes.weir:128:5\n<std>/bytes.weir:141:23\n<std>/bytes.weir:343:19\n<std>/bytes.weir:440:19\n"
         ),
         "{err}"
     );
@@ -14050,6 +14072,12 @@ fn comparison_messages_speak_surface() {
         (
             "S-type-cmp-two-types.weir",
             "S-type-cmp-two-types.weir:6:5: error[S-Type]: `==` compares two values of one type: the left is `&[u8]`, the right `Int`\n",
+        ),
+        (
+            "S-type-cmp-bool-literal.weir",
+            "S-type-cmp-bool-literal.weir:8:13: error[S-Type]: `<` compares two values of one type: the left is `Bool`, the right `Int`\n\
+             S-type-cmp-bool-literal.weir:9:13: error[S-Type]: `>=` compares two values of one type: the left is `Bool`, the right `f64`\n\
+             S-type-cmp-bool-literal.weir:10:13: error[S-Type]: `>` compares two values of one type: the left is `Bool`, the right `char`\n",
         ),
         (
             "W-type-cmp-int-bytes.weir",

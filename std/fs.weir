@@ -84,6 +84,7 @@ use error::{ErrorKind, InputOutputError, WriteZero, kinded, kinded_count};
 use result::{};
 use scan::{find};
 use string::{Display, fit, render};
+use raw::{ptr_align_offset, slice_ptr};
 use device::{op_close, op_cwd, op_fstat, op_list, op_mkdirat, op_openat, op_preopen, op_read_at, op_readlinkat, op_removeat, op_renameat, op_size, op_statat, op_symlinkat, op_sync, op_write_at, sys_run};
 use sched::{slot_done, slot_drop, slot_inflight, slot_new, slot_next, slot_reap, slot_submit, slot_take};
 
@@ -592,6 +593,111 @@ fn entries_in<r>(b: &[u8], n: usize) -> Result<Buf<DirEntry in r> in r, ErrorKin
     Ok(out)
 }
 
+/// The entries of a directory, listed by [`Dir::list`] into a buffer this keeps, so that a walk
+/// lists one directory after another with no allocation once the buffer holds the largest
+/// listing, where [`Dir::read_dir`] makes a `Buf` for each name: each entry its name, borrowed
+/// from the buffer, and its [`FileType`], in `read_dir`'s order. [`Listing::split_off`] moves
+/// the entries from one on into a listing of their own, to be searched elsewhere.
+///
+/// A listing of the heap's root, kept for a second directory:
+///
+/// ```weir
+/// use std::error::{ErrorKind};
+/// use std::fs::{Dir, Fs, Listing};
+/// use std::memfs::{MemFs, root};
+///
+/// fn list(dir: &Dir) -> Result<usize, ErrorKind> with Fs, Alloc portable {
+///     dir.write_all(b"b.txt", b"")?;
+///     dir.mkdir(b"a")?;
+///     let l = Listing::new();
+///     let n = dir.list(&mut l)?;
+///     for i in 0..n {
+///         if let Some((_, kind)) = l.get(i) {
+///             if kind.is_dir() { event("a directory") } else { event("a file") }
+///         }
+///     };
+///     let more = dir.open_dir(b"a")?.list(&mut l)?;
+///     Ok(n +% more)
+/// }
+///
+/// fn main() -> usize with Alloc, Loopback {
+///     let n = 0;
+///     with MemFs(slots()) { if let Ok(dir) = root() { n = list(&dir).unwrap_or(0) } };
+///     n
+/// }
+///
+/// //> outcome: value 2
+/// //> trace: a directory, a file
+/// ```
+pub struct Listing {
+    // The device's entries, each its kind byte, its name and a NUL (`list_errno`), in
+    // `bytes[..used]`; the rest is room for the next listing.
+    bytes: Buf<u8>,
+    used: usize,
+    // Where each entry's kind byte is.
+    starts: Buf<usize>,
+}
+
+impl<r> Listing in r {
+    /// An empty listing, whose buffer takes a directory of about a hundred names in one call.
+    pub fn new() -> Listing in r with Alloc in r {
+        let out: Listing in r = Listing { bytes: Buf::new(), used: 0, starts: Buf::new() };
+        out.grow(LIST_FIRST);
+        out
+    }
+
+    /// How many entries it holds.
+    pub fn len(&self) -> usize {
+        self.starts.len()
+    }
+
+    /// The `i`th entry's name and kind, `None` past the last.
+    pub fn get(&self, i: usize) -> Option<(&{self} [u8], FileType)> {
+        if self.starts.len() <= i { return None };
+        let b = self.bytes.as_bytes();
+        let (kind, s, j) = entry_at(b, self.starts[i])?;
+        Some((part(b, s, j)?, kind))
+    }
+
+    /// The entries from the `at`th on, moved into a listing of their own; this one keeps those
+    /// before.
+    pub fn split_off(&mut self, at: usize) -> Listing in r with Alloc in r {
+        let out: Listing in r = Listing { bytes: Buf::new(), used: 0, starts: Buf::new() };
+        if self.starts.len() <= at { return out };
+        let from = self.starts[at];
+        if self.used < from || self.bytes.len() < self.used { return out };
+        out.bytes.extend_from_bytes(&self.bytes[from..self.used]);
+        out.used = self.used -% from;
+        for k in at..self.starts.len() { out.starts.push(self.starts[k] -% from) };
+        self.starts.truncate(at);
+        self.used = from;
+        out
+    }
+
+    // Zero bytes appended until the buffer is `len` long, `LIST_FIRST` a copy.
+    fn grow(&mut self, len: usize) with Alloc in r {
+        let zeros = [0u8; LIST_FIRST];
+        while self.bytes.len() < len { self.bytes.extend_from_bytes(&zeros) }
+    }
+
+    // Indexes the `n` entries `list_errno` wrote at the start of the buffer: whether they are
+    // the whole directory, with room left for one more of the longest (`whole`). An entry that
+    // is not whole is the device's fault.
+    fn index(&mut self, n: usize) -> Result<Bool, ErrorKind> with Alloc in r {
+        self.starts.clear();
+        let i = 0usize;
+        for _k in 0..n {
+            let Some((_, _, j)) = entry_at(self.bytes.as_bytes(), i) else {
+                return Err(InputOutputError)
+            };
+            self.starts.push(i);
+            i = j +% 1
+        };
+        self.used = i;
+        Ok(ENTRY_MAX <= self.bytes.len() -% i)
+    }
+}
+
 /// A directory, opened: every path a method takes is resolved beneath it. Made by [`cwd`],
 /// [`preopen`], [`Dir::open_dir`] (and `std::memfs::root`); closed when dropped, which needs
 /// the `Fs` it was opened under in scope.
@@ -906,6 +1012,22 @@ impl Dir {
         let more: Buf<u8> in r = Buf::new();
         let n = relist(&self.fd, &mut more)?;
         entries_in(more.as_bytes(), n)
+    }
+
+    /// Lists the directory into `into`, what it held replaced, and answers how many entries
+    /// there are: those [`Dir::read_dir`] answers, from one call of the device, so a snapshot
+    /// as `read_dir`'s. The buffer is doubled until one call holds the listing with room for
+    /// one more name of `NAME_MAX` (255) bytes, and keeps its size for the next.
+    pub fn list<r>(&self, into: &mut Listing in r) -> Result<usize, ErrorKind> with
+        Fs,
+        Alloc in r portable,
+    {
+        loop {
+            let n = kinded(list_errno(&self.fd, into.bytes.as_bytes_mut(), 0))?;
+            if into.index(n)? { return Ok(n) };
+            let len = into.bytes.len();
+            into.grow(len *| 2)
+        }
     }
 
     /// What `path` is, its last link followed (Rust's `fs::metadata`): a dangling link is
@@ -1293,28 +1415,55 @@ fn put_hex(dst: &mut [u8], at: usize, v: u64, digits: usize) -> usize {
     at +% digits
 }
 
+// What the kernel copies at a time from its page cache. A read whose buffer address and file
+// offset agree modulo it is copied page onto page; one whose buffer sits 1 to 31 bytes past the
+// file's page offset is copied at a tenth of the speed on AMD Zen 3 (bench/grep/results.md).
+const PAGE: usize = 4096;
+
+// The bytes `read_rest` reads at a time: a file of at most a page through `Page`, a longer one
+// through `Pages`, each on a page boundary so that every read is copied page onto page wherever
+// the caller's frame lies.
+const READ_BYTES: usize = 65536;
+
+struct Page: align(4096) {
+    b: [u8; PAGE],
+}
+
+struct Pages: align(4096) {
+    b: [u8; READ_BYTES],
+}
+
 // Appends the bytes of `fd` from offset 0 to `out` until end of file, reserving its size first:
-// 64 KiB per read, each chunk appended in one copy; a count past the chunk is
-// `InputOutputError`. The count appended.
+// each read into a chunk on a page boundary, then appended in one copy. The count appended.
 fn read_rest<r>(fd: &Fd, out: &mut Buf<u8> in r) -> Result<usize, ErrorKind> with
     Fs,
     Alloc in r portable,
 {
-    out.reserve(kinded(size_errno(fd))?);
-    let chunk = [0u8; 65536];
+    let size = kinded(size_errno(fd))?;
+    out.reserve(size);
+    if size <= PAGE {
+        let chunk = Page { b: [0u8; PAGE] };
+        read_through(fd, out, &mut chunk.b)
+    } else {
+        let chunk = Pages { b: [0u8; READ_BYTES] };
+        read_through(fd, out, &mut chunk.b)
+    }
+}
+
+// `read_rest` through `chunk`; a count past the chunk is `InputOutputError`.
+fn read_through<r>(
+    fd: &Fd,
+    out: &mut Buf<u8> in r,
+    chunk: &mut [u8],
+) -> Result<usize, ErrorKind> with Fs, Alloc in r portable {
     let at = 0usize;
-    let more = true;
-    while more {
-        let r = read_at_errno(fd, &mut chunk, at);
+    loop {
+        let r = read_at_errno(fd, chunk, at);
         let n = kinded_count(r, chunk.len())?;
-        if n == 0 {
-            more = false
-        } else {
-            out.extend_from_bytes(&chunk[..n]);
-            at +%= n
-        }
-    };
-    Ok(at)
+        if n == 0 { return Ok(at) };
+        out.extend_from_bytes(&chunk[..n]);
+        at +%= n
+    }
 }
 
 impl Reader {
@@ -1343,6 +1492,183 @@ impl Reader {
     pub fn metadata(&self) -> Result<Metadata, ErrorKind> with Fs {
         let b = [0u8; STAT_LEN];
         decode(kinded(fd_metadata_errno(&self.fd, &mut b)), &b)
+    }
+}
+
+/// The bytes a [`LineBlocks`] made by [`LineBlocks::new`] asks its file for at a time: a quarter
+/// of a common 512 KiB second-level cache, so a block is searched where it was read.
+pub const BLOCK_BYTES: usize = 131072;
+
+/// A file read as blocks of whole lines, for a search that scans many lines at once and looks
+/// for a line's bounds only around what it found [from ripgrep's `LineBuffer`]: each
+/// [`LineBlocks::next`] answers the file's next bytes up to the last `\n` read, and the line
+/// that read cut is the start of the next block. A block is never empty, every block but the
+/// last ends in `\n`, and the blocks in order are the file. The buffer is the reader's, so a
+/// program holds one a thread and calls [`LineBlocks::restart`] before each file; it grows only
+/// for a line longer than half a block, and stays grown.
+///
+/// Three lines read 6 bytes at a time, each read cutting a line that the next block starts
+/// with; the body answers how many blocks there were:
+///
+/// ```weir
+/// use std::error::{ErrorKind};
+/// use std::fs::{Dir, Fs, LineBlocks};
+/// use std::memfs::{MemFs, root};
+/// use std::string::{print};
+///
+/// fn blocks(dir: &Dir) -> Result<usize, ErrorKind> with Fs, Alloc, Stdout {
+///     dir.write_all(b"t", b"one\ntwo\nlast")?;
+///     let f = dir.open(b"t")?;
+///     let r = LineBlocks::with_block(6);
+///     let n = 0;
+///     while let Some(b) = r.next(&f)? {
+///         print(&f"[{b.len()}]");
+///         n +%= 1
+///     };
+///     Ok(n)
+/// }
+///
+/// fn main() -> usize with Alloc, Loopback, Stdout {
+///     let n = 0;
+///     with MemFs(slots()) { if let Ok(dir) = root() { n = blocks(&dir).unwrap_or(0) } };
+///     n
+/// }
+///
+/// //> [4][4][4]
+/// //> outcome: value 3
+/// //> trace:
+/// ```
+pub struct LineBlocks {
+    // Zeroed to its length once; the bytes read and not yet answered are `buf[lo..hi]`.
+    buf: Buf<u8>,
+    lo: usize,
+    hi: usize,
+    // The file offset the next read starts at, where `buf[hi]` goes.
+    off: usize,
+    // The most a read asks for; half of it is the least room one is given.
+    block: usize,
+    ended: Bool,
+}
+
+impl<r> LineBlocks in r {
+    /// A reader of [`BLOCK_BYTES`] a read.
+    pub fn new() -> LineBlocks in r with Alloc in r {
+        LineBlocks::with_block(BLOCK_BYTES)
+    }
+
+    /// A reader of `block` bytes a read (2 at least), for a cache of another size.
+    pub fn with_block(block: usize) -> LineBlocks in r with Alloc in r {
+        let block = if block < 2 { 2 } else { block };
+        let buf: Buf<u8> in r = Buf::new();
+        let out: LineBlocks in r = LineBlocks { buf, lo: 0, hi: 0, off: 0, block, ended: false };
+        out.grow(PAGE +| block +| block / 2);
+        out
+    }
+
+    /// Forgets the file read so far: the next [`LineBlocks::next`] reads its file from offset 0.
+    pub fn restart(&mut self) {
+        self.lo = 0;
+        self.hi = 0;
+        self.off = 0;
+        self.ended = false
+    }
+
+    // Zero bytes appended until the buffer is `len` long.
+    fn grow(&mut self, len: usize) with Alloc in r {
+        let zeros = [0u8; PAGE];
+        self.buf.reserve(len -| self.buf.len());
+        while self.buf.len() < len {
+            let k = len -% self.buf.len();
+            if k < PAGE {
+                self.buf.extend_from_bytes(&zeros[..k])
+            } else {
+                self.buf.extend_from_bytes(&zeros)
+            }
+        }
+    }
+
+    // Moves the held bytes to where the next read lands on its file offset's place in a page,
+    // growing the buffer until half a block is free after them.
+    fn settle(&mut self) with Alloc in r {
+        let held = self.hi -| self.lo;
+        loop {
+            let to_page = ptr_align_offset(slice_ptr(&self.buf[..]), PAGE);
+            let at = (self.off +% to_page -% held) & (PAGE - 1);
+            let len = self.buf.len();
+            if at +| held +| self.block / 2 <= len {
+                move_bytes(self.buf.as_bytes_mut(), self.lo, at, held);
+                self.lo = at;
+                self.hi = at +% held;
+                return
+            };
+            self.grow(len *| 2)
+        }
+    }
+
+    /// The file's next block of whole lines, `None` after the last: what was read up to its
+    /// last `\n`, or all of the rest once the file has ended, so only the last block may lack
+    /// one. A read's error is answered, and the next call reads there again.
+    pub fn next(&mut self, f: &Reader) -> Result<Option<&{self} [u8]>, ErrorKind> with
+        Fs,
+        Alloc in r portable,
+    {
+        if self.ended { return Ok(None) };
+        self.settle();
+        loop {
+            let (lo, hi) = (self.lo, self.hi);
+            let len = self.buf.len();
+            if len <= hi {
+                self.grow(len *| 2);
+                self.settle();
+                continue
+            };
+            let b = self.buf.as_bytes_mut();
+            let stop = hi +| self.block;
+            let stop = if stop < b.len() { stop } else { b.len() };
+            if stop < hi { return Err(InputOutputError) };
+            let n = f.read_at(&mut b[hi..stop], self.off)?;
+            let end = hi +| n;
+            if n == 0 {
+                self.ended = true;
+                self.lo = hi;
+                return Ok(part(self.buf.as_bytes(), lo, hi))
+            };
+            self.hi = end;
+            self.off +%= n;
+            let Some(read) = part(self.buf.as_bytes(), hi, end) else {
+                return Err(InputOutputError)
+            };
+            if let Some(i) = rfind_byte(read, b'\n') {
+                let cut = hi +% i +% 1;
+                self.lo = cut;
+                return Ok(part(self.buf.as_bytes(), lo, cut))
+            }
+        }
+    }
+}
+
+// `b[lo..hi]` where it is a part of `b` that holds a byte.
+fn part(b: &[u8], lo: usize, hi: usize) -> Option<&[u8]> {
+    if lo < hi && hi <= b.len() { Some(&b[lo..hi]) } else { None }
+}
+
+// Copies the `n` bytes of `b` from `from` to the `n` from `to`, which may overlap them; nothing
+// when either run passes `b`.
+fn move_bytes(b: &mut [u8], from: usize, to: usize, n: usize) {
+    let len = b.len();
+    if from == to || len < n || len - n < from || len - n < to { return };
+    if to < from {
+        for i in 0..n {
+            let (d, s) = (to +% i, from +% i);
+            if d < len && s < len { b[d] = b[s] }
+        }
+    } else {
+        let i = n;
+        while 0 < i {
+            i -= 1;
+            let (d, s) = (to +% i, from +% i);
+            if d < len && s < len { b[d] = b[s] }
+        }
     }
 }
 

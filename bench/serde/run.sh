@@ -172,14 +172,8 @@ counts() { # n cmd... -> instructions cycles at n, at 1
     local n=$1
     shift
     for k in "$n" 1; do
-        perf stat -x, -e instructions:u,cycles:u -r 3 "$@" "$k" 2>&1 >/dev/null | python3 -c "
-import sys
-v = {}
-for l in sys.stdin:
-    f = l.split(',')
-    if len(f) > 2 and f[0].replace('.', '').isdigit():
-        v[f[2].split(':')[0]] = float(f[0])
-print(v.get('instructions', 0), v.get('cycles', 0), end=' ')"
+        printf '%s ' "$(perf stat -x, -e instructions:u,cycles:u -r 3 "$@" "$k" 2>&1 >/dev/null |
+            "$ROOT/bench/perf_counted.sh" instructions:u cycles:u)"
     done
     echo
 }

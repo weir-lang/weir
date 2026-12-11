@@ -55,8 +55,8 @@ fn main[al: Alloc, fr: Free, sy: Sys]() -> Int {
         },
         Err(e) => e
     };
-    let q = alloc_raw<Int>[al](65536usize);
-    unsafe { free_raw[fr](q, 65536usize) };
+    let q = alloc_raw<Int>[al](131072usize);
+    unsafe { free_raw[fr](q, 131072usize) };
     let c1 = conn[sy](&mut buf, false);
     let c2 = conn[sy](&mut buf, true);
     w +% c1 +% c2

@@ -21,9 +21,9 @@
 //! those literals and runs no automaton; one whose matches all start with a few literals skips
 //! the forward DFA from one occurrence of them to the next; and one with a literal inside
 //! (`\w+@\w+\.com`) finds it first, then runs back from it for where the match starts. The
-//! literals are found 64 bytes at a time by vector compares. The caches are made by `new` and
-//! live in the `Regex`, so a search takes `&mut self` and allocates nothing: a loop matching
-//! line after line allocates only in `new`.
+//! literals are found by vector compares, 64 bytes at a time, and a single literal by two of its
+//! bytes 128 at a time. The caches are made by `new` and live in the `Regex`, so a search takes
+//! `&mut self` and allocates nothing: a loop matching line after line allocates only in `new`.
 //!
 //! What differs from the crate: searches take `&mut self` (the crate hides its cache behind
 //! `&self` in a pool); iteration is a cursor holding positions only, pulled with the regex and
@@ -46,6 +46,7 @@ use unicode::{is_alphabetic, is_alphanumeric, is_whitespace};
 use ucd::{Class, ClassError, class, class_by_value, fold_orbit, fold_overlaps, is_word_char, next_folded, perl_digit, perl_space, perl_word};
 use scan;
 use scan::{Block};
+use slice::{fill};
 use utf8::{char_at, valid_up_to};
 
 // ── Errors ──────────────────────────────────────────────────────────────────────────────────
@@ -1916,7 +1917,17 @@ struct Builder {
     hkids: Buf<u32>,
     ranges: Buf<u64>,
     classes: Buf<ClassDef>,
+    // The class each `\d`, `\s`, `\w` or negation, Unicode or not, made, its id plus one (0
+    // for none yet), by `perl_key`: a Unicode one is a walk of the tables, done once.
+    perl: [u32; 16],
+    // Under `(?i)` with Unicode, the class each ASCII literal folded to, by scalar: its id plus
+    // one, 0 for not made yet, NO_FOLD for a literal that folds to nothing else.
+    folded: [u32; 128],
+    // Whether a repetition compiles its part more than once (`x{2,}`, `x{0,3}`).
+    multiplied: Bool,
 }
+
+const NO_FOLD: u32 = 0xFFFFFFFF;
 
 fn hir_at(b: &Buf<Hir>, i: u32) -> Hir {
     let k = usize::from(i);
@@ -1926,6 +1937,11 @@ fn hir_at(b: &Buf<Hir>, i: u32) -> Hir {
 fn class_at(b: &Buf<ClassDef>, i: u32) -> ClassDef {
     let k = usize::from(i);
     if k < b.len() { b[k] } else { ClassDef { at: 0, len: 0, bytes: true } }
+}
+
+fn perl_key(kind: u8, negated: Bool, bytes: Bool) -> usize ensures result < 16 {
+    let k = usize::from(kind) << 2 | (if negated { 2 } else { 0 }) | (if bytes { 1 } else { 0 });
+    k & 15
 }
 
 impl<r> Builder in r {
@@ -1970,8 +1986,13 @@ impl<r> Builder in r {
             Assertion(k) => Ok(self.add(Look(self.look(k)))),
             Perl(kind, negated) => {
                 let bytes = !self.on(FLAG_UNICODE);
+                let key = perl_key(kind, negated, bytes);
+                let made = self.perl[key];
+                if made > 0 { return Ok(self.add(Set(made -% 1))) };
                 let s = self.perl_set(kind, negated);
-                Ok(self.add_class(&s, bytes))
+                let h = self.add_class(&s, bytes);
+                self.perl[key] = self.classes.len().wrap::<u32>();
+                Ok(h)
             },
             Unicode(_, _, _, _, _, _) => {
                 let s = self.unicode_set(p, n)?;
@@ -2023,6 +2044,7 @@ impl<r> Builder in r {
         };
         if lo == 0 && hi == 0 { return self.add(Eps) };
         if lo == 1 && hi == 1 { return h };
+        if if hi == NO_MAX { lo > 1 } else { hi > 1 } { self.multiplied = true };
         self.add(Rep(h, lo, hi, greedy))
     }
 
@@ -2109,11 +2131,18 @@ impl<r> Builder in r {
         };
         if self.on(FLAG_I) {
             if self.on(FLAG_UNICODE) {
-                if fold_overlaps(c, c) {
+                // An ASCII literal folds to the same class each time: made once.
+                let k = usize::from(u);
+                let made = if k < 128 { self.folded[k] } else { 0 };
+                if made > 0 && made != NO_FOLD { return Ok(self.add(Set(made -% 1))) };
+                if made == 0 && fold_overlaps(c, c) {
                     let set: Buf<u64> in r = set_of(u, u);
                     set_case_fold(&mut set);
-                    return Ok(self.add_class(&set, false))
-                }
+                    let h = self.add_class(&set, false);
+                    if k < 128 { self.folded[k] = self.classes.len().wrap::<u32>() };
+                    return Ok(h)
+                };
+                if k < 128 { self.folded[k] = NO_FOLD };
             } else if c.is_ascii_alphabetic() {
                 let set: Buf<u64> in r = set_of(u, u);
                 set_ascii_fold(&mut set);
@@ -2496,8 +2525,9 @@ struct Nfa {
     looks: u32,
 }
 
-// The compiler's state beside the NFA it builds: the bytes charged against SIZE_LIMIT, and the
-// scratch of the UTF-8 compilers (regex-automata's `Utf8Compiler` and `Utf8SuffixMap`).
+// The compiler's state beside the NFA it builds: the bytes charged against SIZE_LIMIT, the
+// scratch of the UTF-8 compilers (regex-automata's `Utf8Compiler` and `Utf8SuffixMap`), and
+// the automaton each class of scalars compiled to, which its next use copies.
 struct Comp {
     nfa: Nfa,
     reverse: Bool,
@@ -2510,6 +2540,24 @@ struct Comp {
     // A direct-mapped cache of compiled nodes or suffixes: key + 1 (0: empty) and state.
     keys: Buf<u64>,
     vals: Buf<u32>,
+    copies: Buf<ClassCopy>,
+    // Each class's index in `copies` plus one, or 0 for none yet.
+    copy_of: Buf<u32>,
+}
+
+// Where the automaton a class compiled to lies: its states, sparse transitions and
+// alternatives, each a run of its own (nothing else is made while a class compiles), every way
+// on inside its states but the exit's; and what it was charged.
+struct ClassCopy: copy {
+    states: u32,
+    n_states: u32,
+    trans: u32,
+    n_trans: u32,
+    alts: u32,
+    n_alts: u32,
+    start: u32,
+    exit: u32,
+    size: usize,
 }
 
 const NO_LAST: u32 = 0xFFFFFFFF;
@@ -2543,11 +2591,23 @@ impl<r> Comp in r {
         Ok((self.nfa.states.len() -% 1).wrap::<u32>())
     }
 
+    // Points the exit `at` at `to`: its way on, or every transition of a sparse exit (a class
+    // of bytes, whose ranges all lead on to one place).
     fn patch(&mut self, at: u32, to: u32) {
         let k = usize::from(at);
         if k < self.nfa.states.len() {
             let s = self.nfa.states[k];
-            self.nfa.states[k] = State { kind: s.kind, a: s.a, b: to };
+            if s.kind == S_SPARSE {
+                for i in 0..usize::from(s.b) {
+                    let j = usize::from(s.a) +% i;
+                    if j < self.nfa.trans.len() {
+                        let t = self.nfa.trans[j];
+                        self.nfa.trans[j] = tr_pack(u32::from(tr_lo(t)), u32::from(tr_hi(t)), to);
+                    }
+                }
+            } else {
+                self.nfa.states[k] = State { kind: s.kind, a: s.a, b: to }
+            }
         }
     }
 
@@ -2732,26 +2792,92 @@ impl<r> Comp in r {
                 let s = self.state(S_RANGE, lo_of(x) | hi_of(x) << 8, 0)?;
                 return Ok(Frag { start: s, exit: s })
             };
-            let end = self.state(S_EMPTY, 0, 0)?;
             let from = self.pending.len();
             for i in 0..n {
                 let x = at64(&b.ranges, at +% i);
-                self.pending.push(tr_pack(lo_of(x), hi_of(x), end));
+                self.pending.push(tr_pack(lo_of(x), hi_of(x), 0));
             }
             let s = self.sparse_from(from)?;
             self.pending.truncate(from);
-            return Ok(Frag { start: s, exit: end })
+            return Ok(Frag { start: s, exit: s })
         };
-        if self.reverse { self.class_reverse(b, at, n) } else { self.class_forward(b, at, n) }
+        let k = usize::from(c);
+        let made = if k < self.copy_of.len() { self.copy_of[k] } else { 0 };
+        if made > 0 {
+            let i = usize::from(made -% 1);
+            if i < self.copies.len() { return self.copy(self.copies[i]) }
+        };
+        let states = self.nfa.states.len().wrap::<u32>();
+        let trans = self.nfa.trans.len().wrap::<u32>();
+        let alts = self.nfa.alts.len().wrap::<u32>();
+        let size = self.size;
+        let f = if self.reverse {
+            self.class_reverse(b, at, n)?
+        } else {
+            self.class_forward(b, at, n)?
+        };
+        self.copies.push(ClassCopy {
+            states,
+            n_states: self.nfa.states.len().wrap::<u32>() -% states,
+            trans,
+            n_trans: self.nfa.trans.len().wrap::<u32>() -% trans,
+            alts,
+            n_alts: self.nfa.alts.len().wrap::<u32>() -% alts,
+            start: f.start,
+            exit: f.exit,
+            size: self.size -| size,
+        });
+        while self.copy_of.len() <= k { self.copy_of.push(0) }
+        if k < self.copy_of.len() { self.copy_of[k] = self.copies.len().wrap::<u32>() };
+        Ok(f)
     }
 
-    // Empties the node cache, made at the first class that needs it.
-    fn clear_cache(&mut self) with Alloc in r {
+    // A fresh copy of the automaton `t` lies at, every way on inside it moved with it and the
+    // exit's left to patch.
+    fn copy(&mut self, t: ClassCopy) -> Result<Frag, Unit> with Alloc in r {
+        self.size = self.size +| t.size;
+        if self.size > SIZE_LIMIT { return Err(()) };
+        let delta = self.nfa.states.len().wrap::<u32>() -% t.states;
+        let trans = self.nfa.trans.len().wrap::<u32>();
+        let alts = self.nfa.alts.len().wrap::<u32>();
+        for i in 0..t.n_trans {
+            let x = at64(&self.nfa.trans, usize::from(t.trans +% i));
+            self.nfa.trans.push(
+                tr_pack(u32::from(tr_lo(x)), u32::from(tr_hi(x)), tr_next(x) +% delta),
+            );
+        }
+        for i in 0..t.n_alts {
+            self.nfa.alts.push(at32(&self.nfa.alts, usize::from(t.alts +% i)) +% delta)
+        }
+        for i in 0..t.n_states {
+            let id = t.states +% i;
+            let s = state_at(&self.nfa.states, id);
+            let copied = if id == t.exit {
+                State { kind: s.kind, a: s.a, b: 0 }
+            } else if s.kind == S_SPARSE {
+                State { kind: s.kind, a: s.a -% t.trans +% trans, b: s.b }
+            } else if s.kind == S_UNION {
+                State { kind: s.kind, a: s.a -% t.alts +% alts, b: s.b }
+            } else if s.kind == S_SPLIT || s.kind == S_RSPLIT {
+                State { kind: s.kind, a: s.a +% delta, b: s.b +% delta }
+            } else if s.kind == S_MATCH || s.kind == S_FAIL {
+                s
+            } else {
+                State { kind: s.kind, a: s.a, b: s.b +% delta }
+            };
+            self.nfa.states.push(copied);
+        }
+        Ok(Frag { start: t.start +% delta, exit: t.exit +% delta })
+    }
+
+    // Makes the node cache at the first class that needs it. It is never emptied: an entry
+    // another class left names a state taking the same transitions (a forward node's are
+    // checked, a reverse key is the transition itself), and every way through one leads to
+    // that class's own exit, so no node of this class can find it.
+    fn make_cache(&mut self) with Alloc in r {
         if self.keys.len() < CACHE_SLOTS {
             replace(&mut self.keys, filled_u64(CACHE_SLOTS, 0));
             replace(&mut self.vals, filled32(CACHE_SLOTS, 0));
-        } else {
-            self.keys.fill(0)
         }
     }
 
@@ -2762,7 +2888,7 @@ impl<r> Comp in r {
         Alloc in r,
     {
         let target = self.state(S_EMPTY, 0, 0)?;
-        self.clear_cache();
+        self.make_cache();
         self.nodes.clear();
         self.pending.clear();
         self.nodes.push((0, NO_LAST));
@@ -2870,7 +2996,7 @@ impl<r> Comp in r {
         Alloc in r,
     {
         let end = self.state(S_EMPTY, 0, 0)?;
-        self.clear_cache();
+        self.make_cache();
         let starts: Buf<u32> in r = Buf::new();
         let seq = [0u8; 8];
         for i in 0..n {
@@ -2978,7 +3104,63 @@ fn word_after_ascii(hay: &[u8], at: usize) -> Bool {
     at < hay.len() && is_word_byte(hay[at])
 }
 
+// Whether each scalar below U+0800 is a word character (`is_word_char`), a bit each: a one- or
+// two-byte sequence is tested with no search of the tables (tests/std/regex_words.weir holds
+// the two to each other).
+const WORD_BITS: [u64; 32] = [
+    0x03FF000000000000,
+    0x07FFFFFE87FFFFFE,
+    0x0420040000000000,
+    0xFF7FFFFFFF7FFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0x0000501F0003FFC3,
+    0xFFFFFFFFFFFFFFFF,
+    0xBCDFFFFFFFFFFFFF,
+    0xFFFFFFFBFFFFD740,
+    0xFFBFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFB,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFEFFFFFFFFFFFF,
+    0xFFFFFFFF037FFFFF,
+    0xBFFFFFFFFFFE19FF,
+    0x000787FFFFFF03B6,
+    0xFFFFFFFF07FF0000,
+    0xFFFFC3FFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0x9FFFFDFF9FEFFFFF,
+    0xFFFFFFFFFFFF0000,
+    0xFFFFFFFFFFFFE7FF,
+    0x0003FFFFFFFFFFFF,
+    0x243FFFFFFFFFFFFF,
+];
+
+fn word_bit(u: u32) -> Bool {
+    let w = usize::from(u >> 6);
+    w < 32 && WORD_BITS[w] >> u64::from(u & 63) & 1 != 0
+}
+
+// The scalar of the two-byte sequence `lead`, `next`, if they are one (`lead` is not C0 or C1,
+// which would be overlong).
+fn scalar2(lead: u8, next: u8) -> Option<u32> {
+    if lead < 0xC2 || lead > 0xDF || next & 0xC0 != 0x80 { return None };
+    Some(u32::from(lead & 0x1F) << 6 | u32::from(next & 0x3F))
+}
+
 fn word_before_unicode(hay: &[u8], at: usize) -> Bool {
+    if at == 0 || at > hay.len() { return false };
+    let p = hay[at - 1];
+    if p < 0x80 { return word_bit(u32::from(p)) };
+    // A lead byte ends no sequence.
+    if p >= 0xC0 { return false };
+    if at >= 2 { if let Some(u) = scalar2(hay[at - 2], p) { return word_bit(u) } };
     match decode_last(hay, at) {
         Some(c) => is_word_char(c),
         None => false,
@@ -2986,6 +3168,13 @@ fn word_before_unicode(hay: &[u8], at: usize) -> Bool {
 }
 
 fn word_after_unicode(hay: &[u8], at: usize) -> Bool {
+    if at >= hay.len() { return false };
+    let b = hay[at];
+    if b < 0x80 { return word_bit(u32::from(b)) };
+    // A continuation byte, C0, C1 and F5 to FF start no sequence.
+    if b < 0xC2 || b > 0xF4 { return false };
+    let j = at +% 1;
+    if j < hay.len() { if let Some(u) = scalar2(b, hay[j]) { return word_bit(u) } };
     match decode_at(hay, at) {
         Some(c) => is_word_char(c),
         None => false,
@@ -3032,9 +3221,9 @@ fn look_matches(k: u8, hay: &[u8], at: usize) -> Bool {
     }
 }
 
-// What the lazy DFA knows of the byte on one side of a position: the haystack's edge, `\n`,
-// `\r`, an ASCII word byte. A Unicode word boundary reads the same where both sides are ASCII
-// or the edge; the DFA gives up at a byte past ASCII when the pattern has one.
+// What the lazy DFA knows of the character on one side of a position: the haystack's edge,
+// `\n`, `\r`, a word character (an ASCII word byte, or under a Unicode word boundary a
+// character `is_word_char` accepts; see `Dfa::compute`).
 const C_EDGE: u8 = 1;
 const C_LF: u8 = 2;
 const C_CR: u8 = 4;
@@ -3075,8 +3264,14 @@ fn look_holds(k: u8, prev: u8, next: u8) -> Bool {
     }
 }
 
-// The LOOK_ bits of the Unicode word boundaries.
+// The LOOK_ bits of the Unicode word boundaries, and of the ASCII ones.
 const UNICODE_WORD_LOOKS: u32 = 0x33300;
+const ASCII_WORD_LOOKS: u32 = 0xCCC0;
+
+// The C_ flags of scalar `u`'s word-ness.
+fn word_flag(u: u32) -> u8 {
+    if word_bit(u) { C_WORD } else { 0 }
+}
 
 // ── The program ─────────────────────────────────────────────────────────────────────────────
 
@@ -3092,17 +3287,29 @@ fn filled_usize<r>(n: usize, x: usize) -> Buf<usize> in r with Alloc in r {
     b
 }
 
+// Each byte's class: the bytes of one class take every DFA state to the same next state, so a
+// state's row has a column a class.
+struct ByteClasses: copy {
+    map: [u8; 256],
+    count: usize,
+}
+
+impl ByteClasses {
+    // The class of byte `b`, its column in a row.
+    fn of(&self, b: u8) -> usize {
+        usize::from(self.map[usize::from(b & 255)])
+    }
+}
+
 // What a pattern compiled to: the forward NFA (with its capture slots), the reverse one, and
 // the byte classes the DFAs step by; and the literals a search looks for first.
 struct Prog {
     fwd: Nfa,
     rev: Nfa,
-    // Each byte's class, and how many classes.
-    byte_class: Buf<u32>,
-    nclasses: usize,
+    classes: ByteClasses,
     // Every match starts at the haystack's start (`\A…`, `^…` without `m`).
     anchored: Bool,
-    // A Unicode word boundary: the DFAs give up at a byte past ASCII.
+    // A Unicode word boundary.
     uword: Bool,
     // Capture groups, the whole match included.
     groups: usize,
@@ -3229,15 +3436,67 @@ fn stack_for<r>(nfa: &Nfa) -> Stack in r with Alloc in r {
 
 // ── The lazy DFA ────────────────────────────────────────────────────────────────────────────
 
-// A transition: `(next + 1) << 3`, bit 0 when a match ends before the byte, bit 1 when no match
-// can follow (the next state is dead, its part 0), bit 2 when the next state holds no thread but
-// the unanchored start, where a prefilter may skip ahead (set only by a DFA that has one);
-// T_QUIT, which no state's id reaches, when the DFA cannot go on (a byte past ASCII beside a
-// Unicode word boundary). 0 is not computed yet.
-const T_MATCH: u32 = 1;
-const T_DEAD: u32 = 2;
-const T_START: u32 = 4;
+// A transition, one word of a DFA's cache. Below T_TAGGED it is the next state and nothing else
+// (a state is named by where its row starts in `Cache::store`), so a search steps through such
+// words on one test a byte. A tagged one keeps the next state in T_NEXT under what the search
+// must act on: T_MATCH when a match ends before the byte; in T_BACK, when one ends before the
+// character the byte ends, how many bytes further back in the search's direction that is
+// (`Dfa::compute`); T_DEAD when no match can follow (and there is no next state); T_START
+// when the next state holds no thread but the unanchored start, where a prefilter may skip
+// ahead (set only by a DFA that has one). T_UNKNOWN is a transition not computed yet, four
+// bytes of UNKNOWN_BYTE so that a new row is a fill (no other transition is tagged with no
+// flag); T_QUIT one the DFA cannot take (a byte past ASCII beside a Unicode word boundary it
+// does not decode).
+const T_TAGGED: u32 = 0x80000000;
+const T_MATCH: u32 = 0x40000000;
+const T_DEAD: u32 = 0x20000000;
+const T_START: u32 = 0x10000000;
+const T_BACK: u32 = 0x06000000;
+const T_BACK_SHIFT: u32 = 25;
+const T_NEXT: u32 = 0x01FFFFFF;
+const T_UNKNOWN: u32 = 0x80808080;
+const UNKNOWN_BYTE: u8 = 0x80;
+const BLANK: [u8; 64] = [UNKNOWN_BYTE; 64];
 const T_QUIT: u32 = 0xFFFFFFFF;
+
+// The length of the UTF-8 sequence lead byte `b` starts, 0 when it starts none.
+fn seq_len(b: u8) -> u32 {
+    if b >= 0xC2 && b <= 0xDF {
+        2
+    } else if b >= 0xE0 && b <= 0xEF {
+        3
+    } else if b >= 0xF0 && b <= 0xF4 {
+        4
+    } else {
+        0
+    }
+}
+
+// The C_ flags of character `c`'s word-ness.
+fn char_flag(c: char) -> u8 {
+    if is_word_char(c) { C_WORD } else { 0 }
+}
+
+// The C_ flags of the character past ASCII that ends at `at` of `hay`; `None` when no
+// well-formed one does (a lazy DFA's start beside one, `Dfa::restart`).
+fn flags_ending(hay: &[u8], at: usize) -> Option<u8> {
+    if at < 2 || at > hay.len() { return None };
+    if let Some(u) = scalar2(hay[at - 2], hay[at - 1]) { return Some(word_flag(u)) };
+    // Back over at most three continuation bytes to a character that ends at `at`.
+    let start = at - 1;
+    while start > 0 && at - start < 4 && hay[start] & 0xC0 == 0x80 { start -= 1 }
+    let (c, w) = char_at(hay, start)?;
+    if start +% w != at { return None };
+    Some(char_flag(c))
+}
+
+// The C_ flags of the character past ASCII that starts at `at` of `hay`, as `flags_ending`.
+fn flags_starting(hay: &[u8], at: usize) -> Option<u8> requires at < hay.len {
+    let j = at +% 1;
+    if j < hay.len() { if let Some(u) = scalar2(hay[at], hay[j]) { return Some(word_flag(u)) } };
+    let (c, _) = char_at(hay, at)?;
+    Some(char_flag(c))
+}
 
 // A search's answer from a DFA: where the match ends (forward) or starts (reverse), none, that
 // it gave up and the Pike VM must answer, or (a limited reverse search) that it went back past
@@ -3249,13 +3508,265 @@ enum Found: copy {
     Quadratic,
 }
 
+// What a decoding DFA does with a byte (`Dfa::decode`): hold it, the next state's flags given;
+// step over the character it ends, its length, its bytes in reading order (the first lowest)
+// and its word flags; or give up.
+enum Wide: copy {
+    Hold(u32),
+    Char(u32, u32, u8),
+    Quit,
+}
+
+// regex-automata's `hybrid::dfa::Config` as its `meta` engine sets it: `cache_capacity`,
+// `minimum_cache_clear_count` and `minimum_bytes_per_state`.
+const CACHE_BYTES: usize = 2097152;
+const MIN_CLEARS: usize = 3;
+const MIN_BYTES_PER_STATE: usize = 10;
+
+// What a state's record holds before its row, in bytes: its flags, its kernel's length and its
+// hash, a word each.
+const HEADER: usize = 12;
+
+// A lazy DFA's states and transitions: one store of CACHE_BYTES, made by `new` and written
+// only as far as states were added, so a search allocates nothing and a small DFA touches
+// little. A state's record is HEADER bytes, its row (a transition a byte class, then the end
+// of the input's) and its kernel, each word little-endian. A state is its row's offset in
+// bytes and a transition's column is its offset in the row (`Columns`), so a search's step is
+// one add and one read of the store, which the CPU addresses unscaled, a cycle sooner than a
+// word index scaled by four. `index` finds a kernel's state: open addressing over rows, 0
+// empty, at most half full, doubled in place.
+struct Cache {
+    // A row's bytes: four a transition.
+    stride: usize,
+    store: Buf<u8>,
+    // The bytes in use, and the states they hold.
+    top: usize,
+    states: usize,
+    index: Buf<u32>,
+    // Each start state (`Dfa::known_start`), 0 until a search asks for it.
+    starts: [u32; 32],
+    // The clears since `new`; the bytes searches read since the last one, and where the search
+    // under way started or was at that clear.
+    clears: usize,
+    searched: usize,
+    origin: usize,
+}
+
+fn cache_for<r>(stride: usize, live: Bool) -> Cache in r with Alloc in r {
+    let total = if live { CACHE_BYTES / 4 } else { 0 };
+    // Slots for twice the states the store holds when a kernel is a few words, at most a
+    // quarter of its words.
+    let record = (stride +| HEADER) / 4 +| 4;
+    let slots = if live && record > 0 { pow2_at_least(total / record *| 2) } else { 0 };
+    let slots = if slots > total / 4 { total / 4 } else { slots };
+    Cache {
+        stride,
+        store: Buf::with_capacity((total -| slots) *| 4),
+        top: 0,
+        states: 0,
+        index: Buf::with_capacity(slots),
+        starts: [0; 32],
+        clears: 0,
+        searched: 0,
+        origin: 0,
+    }
+}
+
+// A clone starts empty with the capacity `new` gave it: its own searches fill it.
+impl Clone for Cache {
+    fn clone(&self) -> Cache with Alloc {
+        Cache {
+            stride: self.stride,
+            store: Buf::with_capacity(self.store.cap),
+            top: 0,
+            states: 0,
+            index: Buf::with_capacity(self.index.cap),
+            starts: [0; 32],
+            clears: 0,
+            searched: 0,
+            origin: 0,
+        }
+    }
+}
+
+fn kernel_hash(k: &Buf<u32>, n: usize, flags: u32) -> u32 {
+    let h: u64 = 14695981039346656037 ^ u64::from(flags);
+    for i in 0..n { h = (h ^ u64::from(at32(k, i))) *% 1099511628211 }
+    (h ^ h >> 32).wrap::<u32>()
+}
+
+fn gap(a: usize, b: usize) -> usize {
+    if a <= b { b -% a } else { a -% b }
+}
+
+impl Cache {
+    fn clear(&mut self) {
+        self.top = 0;
+        self.states = 0;
+        self.index.fill(0);
+        self.starts = [0; 32];
+    }
+
+    // Makes room by clearing the cache, for a search at `at` whose next state does not fit;
+    // false when the cache does not earn its refills (regex-automata's `try_clear_cache`):
+    // cleared MIN_CLEARS times already, and fewer than MIN_BYTES_PER_STATE bytes searched
+    // since the last clear for each state it holds.
+    fn make_room(&mut self, at: usize) -> Bool {
+        if self.clears >= MIN_CLEARS
+            && self.searched +| gap(self.origin, at) < self.states *| MIN_BYTES_PER_STATE
+        {
+            return false
+        };
+        self.clear();
+        self.clears +%= 1;
+        self.searched = 0;
+        self.origin = at;
+        true
+    }
+
+    // A search starts at `at`. Only `make_room` reads what searches read, and only once the
+    // cache was cleared MIN_CLEARS times (that clear restarts the count), so until then
+    // nothing is counted.
+    fn begin(&mut self, at: usize) {
+        if self.clears >= MIN_CLEARS { self.origin = at }
+    }
+
+    // The search under way stopped reading at `stop`.
+    fn end(&mut self, stop: usize) {
+        if self.clears >= MIN_CLEARS { self.searched = self.searched +| gap(self.origin, stop) }
+    }
+
+    // The word at byte `at` of the store: a transition when `at` is a cell; T_QUIT past the
+    // bytes in use.
+    fn get(&self, at: usize) -> u32 {
+        let b = self.store.as_bytes();
+        let m = b.len();
+        if 4 <= m && at <= m - 4 { load_le::<u32>(b, at) } else { T_QUIT }
+    }
+
+    fn set(&mut self, at: usize, t: u32) {
+        let b = self.store.as_bytes_mut();
+        let m = b.len();
+        if 4 <= m && at <= m - 4 { store_le::<u32>(b, at, t) }
+    }
+
+    // Appends `v` to the bytes in use, for `intern`, which found room for it.
+    fn put(&mut self, v: u32) {
+        let k = self.top;
+        if k < self.store.len() {
+            self.set(k, v)
+        } else {
+            let le: [u8; 4] = [
+                (v & 255).wrap::<u8>(),
+                (v >> 8 & 255).wrap::<u8>(),
+                (v >> 16 & 255).wrap::<u8>(),
+                (v >> 24).wrap::<u8>(),
+            ];
+            if k != self.store.len() || !self.store.try_extend_from_bytes(&le[..]) { return }
+        };
+        self.top = k +% 4;
+    }
+
+    // Appends a row of T_UNKNOWN to the bytes in use, for `intern`, which found room for it:
+    // over what an earlier fill of the store left, then past it, BLANK at a time (a copy each,
+    // where a push a byte made a row of a decoding DFA's hundred classes cost the interpreter
+    // thousands of steps).
+    fn blank_row(&mut self) {
+        let k = self.top;
+        let end = k +| self.stride;
+        let m = self.store.len();
+        let mid = if end < m { end } else { m };
+        if k < mid { fill(&mut self.store[k..mid], UNKNOWN_BYTE) };
+        let blank = BLANK;
+        while self.store.len() < end {
+            let n = end -% self.store.len();
+            let n = if n < 64 { n } else { 64 };
+            if !self.store.try_extend_from_bytes(&blank[..n]) { break }
+        }
+        self.top = end;
+    }
+
+    // Whether the state at `row` has `flags` and the kernel `k[..n]`, whose hash is `h`.
+    fn same(&self, row: usize, k: &Buf<u32>, n: usize, h: u32, flags: u32) -> Bool {
+        if row < HEADER || row +% self.stride +% n *% 4 > self.top { return false };
+        if self.get(row -% 4) != h
+            || usize::from(self.get(row -% 8)) != n
+            || self.get(row -% HEADER) != flags
+        {
+            return false
+        };
+        let kernel = row +% self.stride;
+        for i in 0..n { if self.get(kernel +% i *% 4) != at32(k, i) { return false } }
+        true
+    }
+
+    // The first empty slot of the index from hash `h`'s.
+    fn free_slot(&self, h: u32) -> usize {
+        let size = self.index.len();
+        let slot = usize::from(h) & (size -% 1);
+        let probes: usize = 0;
+        while slot < size && probes < size && self.index[slot] != 0 {
+            slot = (slot +% 1) & (size -% 1);
+            probes +%= 1;
+        }
+        slot
+    }
+
+    // Doubles the index in place and enters every state again; false at its capacity.
+    fn grow_index(&mut self) -> Bool {
+        let size = self.index.len();
+        let want = if size == 0 { 64 } else { size *| 2 };
+        if want > self.index.cap { return false };
+        self.index.fill(0);
+        while self.index.len() < want && self.index.len() < self.index.cap {
+            self.index.push_within_capacity(0)
+        }
+        let row = HEADER;
+        while row < self.top {
+            let slot = self.free_slot(self.get(row -% 4));
+            if slot < self.index.len() { self.index[slot] = row.wrap::<u32>() };
+            row +%= self.stride +% usize::from(self.get(row -% 8)) *% 4 +% HEADER;
+        }
+        true
+    }
+
+    // The state of kernel `k[..n]` and `flags`, added if new; `None` when it does not fit.
+    fn intern(&mut self, k: &Buf<u32>, n: usize, flags: u32) -> Option<u32> {
+        let h = kernel_hash(k, n, flags);
+        let size = self.index.len();
+        let slot = usize::from(h) & (size -% 1);
+        let probes: usize = 0;
+        while slot < size && probes < size {
+            let row = usize::from(self.index[slot]);
+            if row == 0 { break };
+            if self.same(row, k, n, h, flags) { return Some(row.wrap::<u32>()) };
+            slot = (slot +% 1) & (size -% 1);
+            probes +%= 1;
+        }
+        if self.top +| HEADER +| self.stride +| n *| 4 > self.store.cap { return None };
+        if (self.states +% 1) *% 2 > size {
+            if !self.grow_index() { return None };
+            slot = self.free_slot(h);
+        };
+        self.put(flags);
+        self.put(n.wrap::<u32>());
+        self.put(h);
+        let row = self.top;
+        self.blank_row();
+        for i in 0..n { self.put(at32(k, i)) }
+        if slot < self.index.len() { self.index[slot] = row.wrap::<u32>() };
+        self.states +%= 1;
+        Some(row.wrap::<u32>())
+    }
+}
+
 // The lazy DFA (regex-automata's `hybrid::dfa`): states are ordered lists of NFA states (the
 // "kernel": those the last byte reached, before their closure) with the flags of that byte,
 // built as the haystack needs them. The closure is taken on the transition, when the next byte
 // and so every look-around is known. Leftmost-first: the closure stops at a match, dropping the
 // threads that rank below it (the unanchored start among them); the reverse DFA keeps them all.
-// The cache has a fixed size, made by `new`: full, it is cleared and refilled, and a search that
-// clears it again and again gives way to the Pike VM.
+// Its cache is cleared when a state does not fit, and a search whose cache does not earn its
+// refills gives way to the Pike VM (`Cache::make_room`).
 struct Dfa {
     // Which program it runs: NFA_FWD, NFA_REV or NFA_INNER (the reverse of the part before
     // the inner literal); every one but the first runs backwards.
@@ -3263,30 +3774,33 @@ struct Dfa {
     reverse: Bool,
     // Transitions into a state with no thread but the unanchored start carry T_START.
     tag_start: Bool,
-    // Where the last forward search stopped when it found nothing: the byte that killed it, or
-    // the end.
+    // The C_ flags its program's look-arounds read: a state keeps no other, so bytes no
+    // look-around tells apart lead to one state.
+    look_mask: u8,
+    // Each byte's C_ flags as the DFA reads them.
+    flags: ByteFlags,
+    // Each byte's column in a row of `cache`.
+    cols: Columns,
+    // Where the last search stopped reading.
     stop: usize,
-    // Byte classes and the end-of-input column.
-    stride: usize,
-    trans: Buf<u32>,
-    cap: usize,
-    nstates: usize,
-    st_at: Buf<u32>,
-    st_len: Buf<u32>,
-    st_flags: Buf<u32>,
-    kern: Buf<u32>,
-    kused: usize,
-    // Open addressing: state + 1, 0 empty; the length a power of two at least twice `cap`.
-    index: Buf<u32>,
-    seen: SparseSet,
-    next: SparseSet,
-    stack: Stack,
-    // This search's clears and where the last one was.
-    clears: usize,
-    clear_at: usize,
+    cache: Cache,
+    // A Unicode word boundary and no ASCII one: the DFA decodes characters (`compute`).
+    // Both: it gives up at a byte past ASCII, where the two disagree.
+    wide: Bool,
+    quit: Bool,
+    // `closure`'s scratch, sized by the NFA: the states to expand; each state's mark, current
+    // when it is `stamp` or above; the kernel being built; and (`wide` only) the kernel inside
+    // a character.
+    stack: Buf<u32>,
+    mark: Buf<u32>,
+    stamp: u32,
+    next: Buf<u32>,
+    hold: Buf<u32>,
 }
 
-const DFA_TRANS_BYTES: usize = 65536;
+// The low bits of a current mark: the state was expanded; it is in `next`.
+const SEEN: u32 = 1;
+const REACHED: u32 = 2;
 
 fn pow2_at_least(n: usize) -> usize {
     let p: usize = 16;
@@ -3298,263 +3812,527 @@ const NFA_FWD: u8 = 0;
 const NFA_REV: u8 = 1;
 const NFA_INNER: u8 = 2;
 
-fn dfa_for<r>(nfa: &Nfa, nclasses: usize, which: u8, tag_start: Bool) -> Dfa in r with Alloc in r {
+// Each byte's C_ flags within a DFA's `look_mask`, as a state or a start state reads them;
+// NO_START for a byte past ASCII when the program has a Unicode word boundary, where a start
+// state's flags are the character's (`flags_ending`, `flags_starting`) or the DFA gives up.
+struct ByteFlags: copy {
+    of: [u8; 256],
+}
+
+impl ByteFlags {
+    fn at(&self, b: u8) -> u8 {
+        self.of[usize::from(b & 255)]
+    }
+}
+
+const NO_START: u8 = 0xFF;
+
+// The tag bits of a transition, and those of one that is a match and nothing else (no T_BACK).
+const T_KIND: u32 = 0xF6000000;
+const T_MATCH_ONLY: u32 = 0xC0000000;
+
+// The C_ flags the look-arounds `looks` (a bit a LOOK_ kind) read.
+fn look_flags(looks: u32) -> u8 {
+    let m: u8 = 0;
+    if looks & 0x3F != 0 { m |= C_EDGE };
+    if looks & 0x3C != 0 { m |= C_LF };
+    if looks & 0x30 != 0 { m |= C_CR };
+    if looks & 0x3FFC0 != 0 { m |= C_WORD };
+    m
+}
+
+fn dfa_for<r>(nfa: &Nfa, classes: &ByteClasses, which: u8, tag_start: Bool) -> Dfa in r with
+    Alloc in r,
+{
     let n = nfa.states.len();
-    let stride = nclasses +| 1;
-    let want = n *| 2 +| 16;
-    let row = stride *| 4;
-    let by_bytes = if row > 0 { DFA_TRANS_BYTES / row } else { 0 };
-    let cap = if want < by_bytes { want } else { by_bytes };
-    let cap = if n == 0 { 0 } else if cap < 32 { 32 } else if cap > 1024 { 1024 } else { cap };
-    let kcap = cap *| 4 +| n;
+    let uword = nfa.looks & UNICODE_WORD_LOOKS != 0;
+    let wide = uword && nfa.looks & ASCII_WORD_LOOKS == 0;
+    let look_mask = look_flags(nfa.looks);
+    let flags = ByteFlags { of: [0u8; 256] };
+    let cols = Columns { col: [0u16; 256] };
+    // A DFA with no program (an exact search's, a pattern with no inner literals') never runs.
+    for b in 0..if n > 0 { 256 } else { 0 } {
+        let c = b.wrap::<u8>();
+        flags.of[b & 255] = if uword && c >= 0x80 { NO_START } else { byte_flags(c) & look_mask };
+        cols.col[b & 255] = (classes.of(c) *% 4).wrap::<u16>();
+    }
     Dfa {
         which,
         reverse: which != NFA_FWD,
         tag_start,
+        look_mask,
+        flags,
+        cols,
         stop: 0,
-        stride,
-        trans: filled32(cap *| stride, 0),
-        cap,
-        nstates: 0,
-        st_at: filled32(cap, 0),
-        st_len: filled32(cap, 0),
-        st_flags: filled32(cap, 0),
-        kern: filled32(kcap, 0),
-        kused: 0,
-        index: filled32(if cap == 0 { 0 } else { pow2_at_least(cap *| 2) }, 0),
-        seen: sparse_set(n),
-        next: sparse_set(n),
-        stack: stack_for(nfa),
-        clears: 0,
-        clear_at: 0,
+        cache: cache_for((classes.count +| 1) *| 4, n > 0),
+        wide,
+        quit: uword && !wide,
+        // Each state is expanded once, pushing at most its ways on.
+        stack: filled32(n *| 2 +| nfa.alts.len() +| 2, 0),
+        mark: filled32(n, 0),
+        stamp: 0,
+        next: filled32(n, 0),
+        hold: filled32(if wide { n } else { 0 }, 0),
     }
 }
 
-fn kernel_hash(k: &SparseSet, flags: u32) -> u64 {
-    let h: u64 = 14695981039346656037 ^ u64::from(flags);
-    for i in 0..k.len {
-        h = (h ^ u64::from(k.at(i))) *% 1099511628211;
+fn push(stack: &mut Buf<u32>, sp: usize, x: u32) -> usize {
+    if sp >= stack.len() { return sp };
+    stack[sp] = x;
+    sp +% 1
+}
+
+// Each byte's column: where its class's transition is in a row, in bytes.
+struct Columns: copy {
+    col: [u16; 256],
+}
+
+impl Columns {
+    fn of(&self, b: u8) -> usize {
+        usize::from(self.col[usize::from(b & 255)])
     }
-    h
+}
+
+// Steps a DFA forward from state `s` at `hay[i]` while its transitions are plain next states:
+// the state and position of the first that is tagged, or the end. `w` is the store's bytes in
+// use. Four bytes a round, each on one test: a tagged word is no offset into `w`.
+fn scan_fwd(w: &[u8], cols: &Columns, hay: &[u8], s: u32, i: usize) -> (u32, usize) {
+    let n = hay.len();
+    let m = w.len();
+    let s = usize::from(s);
+    if m < 4 { return (s.wrap::<u32>(), i) };
+    if 4 <= n {
+        while i <= n - 4 {
+            let c0 = s +% cols.of(hay[i]);
+            if c0 > m - 4 { break };
+            let s1 = usize::from(load_le::<u32>(w, c0));
+            let c1 = s1 +% cols.of(hay[i + 1]);
+            if c1 > m - 4 { break };
+            let s2 = usize::from(load_le::<u32>(w, c1));
+            let c2 = s2 +% cols.of(hay[i + 2]);
+            if c2 > m - 4 { return (s1.wrap::<u32>(), i + 1) };
+            let s3 = usize::from(load_le::<u32>(w, c2));
+            let c3 = s3 +% cols.of(hay[i + 3]);
+            if c3 > m - 4 { return (s2.wrap::<u32>(), i + 2) };
+            let s4 = usize::from(load_le::<u32>(w, c3));
+            if s4 >= usize::from(T_TAGGED) { return (s3.wrap::<u32>(), i + 3) };
+            s = s4;
+            i += 4;
+        }
+    };
+    while i < n {
+        let c = s +% cols.of(hay[i]);
+        if c > m - 4 { break };
+        let t = usize::from(load_le::<u32>(w, c));
+        if t >= usize::from(T_TAGGED) { break };
+        s = t;
+        i += 1;
+    }
+    (s.wrap::<u32>(), i)
+}
+
+// `scan_fwd` backwards: from state `s` with `hay[i - 1]` next, down to `i == lo`.
+fn scan_rev(w: &[u8], cols: &Columns, hay: &[u8], s: u32, i: usize, lo: usize) -> (u32, usize) {
+    let m = w.len();
+    let s = usize::from(s);
+    if i > hay.len() || m < 4 { return (s.wrap::<u32>(), i) };
+    while i >= 4 && i - 4 >= lo {
+        let c0 = s +% cols.of(hay[i - 1]);
+        if c0 > m - 4 { break };
+        let s1 = usize::from(load_le::<u32>(w, c0));
+        let c1 = s1 +% cols.of(hay[i - 2]);
+        if c1 > m - 4 { break };
+        let s2 = usize::from(load_le::<u32>(w, c1));
+        let c2 = s2 +% cols.of(hay[i - 3]);
+        if c2 > m - 4 { return (s1.wrap::<u32>(), i - 1) };
+        let s3 = usize::from(load_le::<u32>(w, c2));
+        let c3 = s3 +% cols.of(hay[i - 4]);
+        if c3 > m - 4 { return (s2.wrap::<u32>(), i - 2) };
+        let s4 = usize::from(load_le::<u32>(w, c3));
+        if s4 >= usize::from(T_TAGGED) { return (s3.wrap::<u32>(), i - 3) };
+        s = s4;
+        i -= 4;
+    }
+    while i > lo {
+        let c = s +% cols.of(hay[i - 1]);
+        if c > m - 4 { break };
+        let t = usize::from(load_le::<u32>(w, c));
+        if t >= usize::from(T_TAGGED) { break };
+        s = t;
+        i -= 1;
+    }
+    (s.wrap::<u32>(), i)
+}
+
+// Steps a DFA forward from state `s` at `hay[i]` while each transition is a match and nothing
+// else, a later end of the match a leftmost-first search keeps extending: the state and position
+// of the first that is not, or the end.
+fn scan_matches(w: &[u8], cols: &Columns, hay: &[u8], s: u32, i: usize) -> (u32, usize) {
+    let n = hay.len();
+    let m = w.len();
+    if m < 4 { return (s, i) };
+    while i < n {
+        let c = usize::from(s) +% cols.of(hay[i]);
+        if c > m - 4 { break };
+        let t = load_le::<u32>(w, c);
+        if t & T_KIND != T_MATCH_ONLY { break };
+        s = t & T_NEXT;
+        i += 1;
+    }
+    (s, i)
+}
+
+// `scan_matches` backwards: from state `s` with `hay[i - 1]` next, down to `i == lo`.
+fn scan_matches_rev(w: &[u8], cols: &Columns, hay: &[u8], s: u32, i: usize, lo: usize) -> (
+    u32,
+    usize,
+) {
+    let m = w.len();
+    if i > hay.len() || m < 4 { return (s, i) };
+    while i > lo {
+        let c = usize::from(s) +% cols.of(hay[i - 1]);
+        if c > m - 4 { break };
+        let t = load_le::<u32>(w, c);
+        if t & T_KIND != T_MATCH_ONLY { break };
+        s = t & T_NEXT;
+        i -= 1;
+    }
+    (s, i)
+}
+
+// A start state's place in `Cache::starts`: one for each anchoring and flags of the byte before.
+fn start_slot(anchored: Bool, f: u8) -> usize ensures result < 32 {
+    (usize::from(f) +% if anchored { 16 } else { 0 }) & 31
 }
 
 impl Dfa {
-    fn clear(&mut self) {
-        self.trans.fill(0);
-        self.index.fill(0);
-        self.nstates = 0;
-        self.kused = 0;
+    // The start state if interned since the cache was last cleared, else 0: the anchored start
+    // in the kernel, or the unanchored start to add to every closure until a match; `f` the
+    // flags of the byte before the search (`edge` for none). Each caller interns a missing one
+    // with `new_start`, which stays out of line.
+    fn known_start(&self, anchored: Bool, f: u8) -> u32 {
+        self.cache.starts[start_slot(anchored, f)]
     }
 
-    // Whether state `s` is kernel `k` with `flags`.
-    fn same(&self, s: usize, k: &SparseSet, flags: u32) -> Bool {
-        if s >= self.nstates
-            || at32(&self.st_flags, s) != flags
-            || usize::from(at32(&self.st_len, s)) != k.len
-        {
-            return false
-        };
-        let at = usize::from(at32(&self.st_at, s));
-        for i in 0..k.len { if at32(&self.kern, at +% i) != k.at(i) { return false } }
-        true
+    // The flags of the haystack's edge, for a search that starts there.
+    fn edge(&self) -> u8 {
+        C_EDGE & self.look_mask
     }
 
-    // The state of kernel `self.next` and `flags`, added if new; `None` when the cache has no
-    // room left for it.
-    fn intern(&mut self, flags: u32) -> Option<u32> {
-        let mask = self.index.len() -% 1;
-        let slot = kernel_hash(&self.next, flags).wrap::<usize>() & mask;
-        let probes: usize = 0;
-        while slot < self.index.len() && probes < self.index.len() {
-            let v = self.index[slot];
-            if v == 0 { break };
-            let s = usize::from(v -% 1);
-            if self.same(s, &self.next, flags) { return Some(v -% 1) };
-            slot = (slot +% 1) & mask;
-            probes +%= 1;
-        }
-        let id = self.nstates;
-        let klen = self.next.len;
-        if id >= self.cap || self.kused +| klen > self.kern.len() || slot >= self.index.len() {
-            return None
+    // The start state `known_start` lacks, interned and kept.
+    fn new_start(&mut self, prog: &Prog, anchored: Bool, f: u8, at: usize) -> Option<u32> {
+        let n: usize = 0;
+        if anchored && self.next.len() > 0 {
+            self.next[0] = prog.nfa(self.which).start;
+            n = 1;
         };
-        if id < self.st_at.len() && id < self.st_len.len() && id < self.st_flags.len() {
-            self.st_at[id] = self.kused.wrap::<u32>();
-            self.st_len[id] = klen.wrap::<u32>();
-            self.st_flags[id] = flags;
-        };
-        for i in 0..klen {
-            let k = self.kused +% i;
-            if k < self.kern.len() { self.kern[k] = self.next.at(i) }
-        }
-        self.kused +%= klen;
-        self.index[slot] = (id +% 1).wrap::<u32>();
-        self.nstates = id +% 1;
-        Some(id.wrap::<u32>())
-    }
-
-    // The start state: the anchored start in the kernel, or the unanchored start to add to
-    // every closure until a match; `flags` those of the byte before the search.
-    fn start(&mut self, nfa: &Nfa, anchored: Bool, flags: u8, at: usize) -> Option<u32> {
-        self.next.clear();
-        if anchored {
-            self.next.insert(nfa.start);
-        };
-        let f = u32::from(flags) | if anchored { 0 } else { u32::from(F_ACTIVE) };
-        match self.intern(f) {
-            Some(s) => Some(s),
+        let flags = u32::from(f) | if anchored { 0 } else { u32::from(F_ACTIVE) };
+        let row = match self.cache.intern(&self.next, n, flags) {
+            Some(row) => row,
             None => {
-                if !self.cleared(at) { return None };
-                self.next.clear();
-                if anchored {
-                    self.next.insert(nfa.start);
-                };
-                self.intern(f)
+                if !self.cache.make_room(at) { return None };
+                self.cache.intern(&self.next, n, flags)?
             },
-        }
+        };
+        self.cache.starts[start_slot(anchored, f)] = row;
+        Some(row)
     }
 
-    // Clears the cache to make room; false when this search has cleared it too often for the
-    // bytes it got through (regex-automata's `minimum_cache_clear_count` of 3 and
-    // `minimum_bytes_per_state` of 10).
-    fn cleared(&mut self, at: usize) -> Bool {
-        let states = self.nstates;
-        let since = if at >= self.clear_at { at -% self.clear_at } else { self.clear_at -% at };
-        self.clears +%= 1;
-        self.clear_at = at;
-        self.clear();
-        !(self.clears >= 3 && since < states *| 10)
+    // Adds NFA state `y` to the `n` of `next` unless it is among them: how many there are then.
+    fn reach(&mut self, n: usize, y: u32) -> usize {
+        let yi = usize::from(y);
+        if yi >= self.mark.len() || n >= self.next.len() { return n };
+        let m = self.mark[yi];
+        let m = if m < self.stamp { self.stamp } else { m };
+        if m & REACHED != 0 { return n };
+        self.mark[yi] = m | REACHED;
+        self.next[n] = y;
+        n +% 1
     }
 
-    // Computes the transition of state `s` on byte `b` (or the end, `eoi`), remembering it
-    // unless the cache was cleared to make room; `None` to give up.
-    fn compute(&mut self, prog: &Prog, s: u32, b: u8, eoi: Bool, at: usize) -> Option<u32> {
-        let nfa = prog.nfa(self.which);
-        let si = usize::from(s);
-        let sflags = at32(&self.st_flags, si);
-        let column = if eoi {
-            self.stride -% 1
+    // Walks the closure of a kernel in priority order, the unanchored start after it when
+    // `active`, between a side of flags `sf` and byte `b` of flags `bf` (the end of the input
+    // when `eoi`): whether it holds a match, and how many states `b` leads to, which it leaves
+    // in `next`. The kernel is the first `kn` states of state `row`'s, or of `hold` when `row`
+    // is 0; `mid` is a position inside a character, where no Unicode word look-around holds.
+    fn closure(
+        &mut self,
+        nfa: &Nfa,
+        row: usize,
+        kn: usize,
+        active: Bool,
+        sf: u8,
+        bf: u8,
+        b: u8,
+        eoi: Bool,
+        mid: Bool,
+    ) -> (Bool, usize) {
+        if self.stamp >= 0xFFFFFFF0 {
+            self.mark.fill(0);
+            self.stamp = 0;
+        };
+        self.stamp +%= 4;
+        let stamp = self.stamp;
+        let sp: usize = 0;
+        if active { sp = push(&mut self.stack, sp, nfa.start) };
+        if row == 0 {
+            let j = kn;
+            while j > 0 {
+                j -%= 1;
+                sp = push(&mut self.stack, sp, at32(&self.hold, j));
+            }
         } else {
-            usize::from(at32(&prog.byte_class, usize::from(b)))
+            let kernel = row +% self.cache.stride;
+            let j = kn;
+            while j > 0 {
+                j -%= 1;
+                sp = push(&mut self.stack, sp, self.cache.get(kernel +% j *% 4));
+            }
         };
-        let cell = si *% self.stride +% column;
-        if !eoi && prog.uword && b >= 0x80 {
-            if cell < self.trans.len() { self.trans[cell] = T_QUIT };
-            return Some(T_QUIT)
-        };
-        let sf = (sflags & 0x7F).wrap::<u8>();
-        let bf = if eoi { C_EDGE } else { byte_flags(b) };
-        let active = sflags & u32::from(F_ACTIVE) != 0;
-        // The closure, in priority order: the kernel, then the unanchored start.
-        self.seen.clear();
-        self.next.clear();
-        self.stack.len = 0;
-        if active { self.stack.push(nfa.start, 0) };
-        let at0 = usize::from(at32(&self.st_at, si));
-        let klen = usize::from(at32(&self.st_len, si));
-        let j = klen;
-        while j > 0 {
-            j -%= 1;
-            self.stack.push(at32(&self.kern, at0 +% j), 0);
-        }
         let matched = false;
-        while let Some((x, _)) = self.stack.pop() {
-            if !self.seen.insert(x) { continue };
-            let st = state_at(&nfa.states, x);
-            if st.kind == S_SPLIT {
-                self.stack.push(st.b, 0);
-                self.stack.push(st.a, 0);
+        let n: usize = 0;
+        while sp > 0 {
+            sp -%= 1;
+            let xi = usize::from(at32(&self.stack, sp));
+            if xi >= self.mark.len() || xi >= nfa.states.len() { continue };
+            let m = self.mark[xi];
+            let m = if m < stamp { stamp } else { m };
+            if m & SEEN != 0 { continue };
+            self.mark[xi] = m | SEEN;
+            let st = nfa.states[xi];
+            if st.kind == S_RANGE {
+                if !eoi && u32::from(b) >= st.a & 0xFF && u32::from(b) <= st.a >> 8 & 0xFF {
+                    n = self.reach(n, st.b)
+                }
+            } else if st.kind == S_SPARSE {
+                if !eoi {
+                    for i in 0..usize::from(st.b) {
+                        let t = at64(&nfa.trans, usize::from(st.a) +% i);
+                        if tr_lo(t) <= b && b <= tr_hi(t) { n = self.reach(n, tr_next(t)) }
+                    }
+                }
+            } else if st.kind == S_SPLIT {
+                sp = push(&mut self.stack, sp, st.b);
+                sp = push(&mut self.stack, sp, st.a);
             } else if st.kind == S_RSPLIT {
-                self.stack.push(st.a, 0);
-                self.stack.push(st.b, 0);
+                sp = push(&mut self.stack, sp, st.a);
+                sp = push(&mut self.stack, sp, st.b);
             } else if st.kind == S_UNION {
-                let n = usize::from(st.b);
-                while n > 0 {
-                    n -%= 1;
-                    self.stack.push(at32(&nfa.alts, usize::from(st.a) +% n), 0);
+                let k = usize::from(st.b);
+                while k > 0 {
+                    k -%= 1;
+                    sp = push(&mut self.stack, sp, at32(&nfa.alts, usize::from(st.a) +% k));
                 }
             } else if st.kind == S_EMPTY || st.kind == S_CAPTURE {
-                self.stack.push(st.b, 0);
+                sp = push(&mut self.stack, sp, st.b)
             } else if st.kind == S_LOOK {
                 let k = st.a.wrap::<u8>();
-                let holds = if self.reverse {
+                let holds = if mid && UNICODE_WORD_LOOKS >> u32::from(k & 31) & 1 != 0 {
+                    false
+                } else if self.reverse {
                     look_holds(k, bf, sf)
                 } else {
                     look_holds(k, sf, bf)
                 };
-                if holds { self.stack.push(st.b, 0) };
+                if holds { sp = push(&mut self.stack, sp, st.b) }
             } else if st.kind == S_MATCH {
                 matched = true;
-                if !self.reverse { break };
-            } else if !eoi && st.kind == S_RANGE {
-                if u32::from(b) >= st.a & 0xFF && u32::from(b) <= st.a >> 8 & 0xFF {
-                    self.next.insert(st.b);
-                };
-            } else if !eoi && st.kind == S_SPARSE {
-                for i in 0..usize::from(st.b) {
-                    let t = at64(&nfa.trans, usize::from(st.a) +% i);
-                    if tr_lo(t) <= b && b <= tr_hi(t) {
-                        self.next.insert(tr_next(t));
-                    }
-                }
+                if !self.reverse { break }
             }
         }
-        let still = active && !matched;
-        let t = if matched { T_MATCH } else { 0 };
-        if eoi || self.next.len == 0 && !still {
-            let t = t | T_DEAD;
-            if cell < self.trans.len() { self.trans[cell] = t };
+        (matched, n)
+    }
+
+    // Computes the transition of state `s` on byte `b` (or the end, `eoi`), remembering it
+    // unless the cache was cleared to make room; `None` to give up. A decoding DFA (`wide`)
+    // reads a character of k bytes in k transitions. Each of the first k - 1 (from the lead
+    // forward, from the last byte backwards) leads to a state that holds the bytes read so far
+    // beside the kernel and flags of the state before the character, and takes no closure.
+    // The last, the character's word-ness now known (`decode`), takes the closure before the
+    // character, then steps over each of its bytes, taking the closure inside the character
+    // (where no Unicode word boundary, `\B` or half boundary holds, `look_matches`) between
+    // each two; a match before the character is tagged T_BACK, k - 1 bytes back. A match
+    // inside a character, which a pattern of characters never has, quits unless it is before
+    // the last byte read.
+    fn compute(&mut self, prog: &Prog, s: u32, b: u8, eoi: Bool, at: usize) -> Option<u32> {
+        let row = usize::from(s);
+        let cell = row +% if eoi { self.cache.stride -% 4 } else { self.cols.of(b) };
+        let sflags = self.cache.get(row -% HEADER);
+        let active = sflags & u32::from(F_ACTIVE) != 0;
+        let kn = usize::from(self.cache.get(row -% 8));
+        // The bytes the transition steps over in reading order, the first lowest, the flags of
+        // the side they start, and the next state's: `b`; the character a decoding DFA ends
+        // with it; or none, the kernel kept and `b` held.
+        let (k, bytes, bf, flags) = if self.wide && (sflags > 0xFF || !eoi && b >= 0x80) {
+            match self.decode(sflags, b, eoi) {
+                Char(k, bytes, f) => (k, bytes, f & self.look_mask, u32::from(f & self.look_mask)),
+                Hold(flags) => {
+                    let kernel = row +% self.cache.stride;
+                    for i in 0..kn {
+                        if i < self.next.len() { self.next[i] = self.cache.get(kernel +% i *% 4) }
+                    }
+                    (0, 0, 0, flags)
+                },
+                Quit => {
+                    self.cache.set(cell, T_QUIT);
+                    return Some(T_QUIT)
+                },
+            }
+        } else if !eoi && self.quit && b >= 0x80 {
+            self.cache.set(cell, T_QUIT);
+            return Some(T_QUIT)
+        } else {
+            let f = (if eoi { C_EDGE } else { byte_flags(b) }) & self.look_mask;
+            (1, u32::from(b), f, u32::from(f))
+        };
+        let sf = (sflags & 0x7F).wrap::<u8>();
+        let nfa = prog.nfa(self.which);
+        let t: u32 = 0;
+        let still = active;
+        let n = kn;
+        for j in 0..k {
+            let x = (bytes >> (8 *% j & 31)).wrap::<u8>();
+            let mid = j > 0;
+            if mid {
+                for i in 0..n {
+                    if i < self.hold.len() && i < self.next.len() { self.hold[i] = self.next[i] }
+                }
+            };
+            let from = if mid { 0 } else { row };
+            let (sj, bj) = if mid { (0, 0) } else { (sf, bf) };
+            let (m, nj) = self.closure(nfa, from, n, still, sj, bj, x, eoi, mid);
+            if m {
+                t = if !mid && k > 1 {
+                    T_TAGGED | (k -% 1) << T_BACK_SHIFT
+                } else if j +% 1 == k {
+                    t | T_TAGGED | T_MATCH
+                } else {
+                    self.cache.set(cell, T_QUIT);
+                    return Some(T_QUIT)
+                };
+            };
+            still = still && !m;
+            n = nj;
+        }
+        // Past the end no thread goes on.
+        self.settle(cell, t, n, still && !eoi, flags, at)
+    }
+
+    // What a decoding DFA does with byte `b` (or the end, `eoi`) in a state of flags `sflags`,
+    // whose bits from 8 up hold the bytes it read of a character, the first lowest: hold `b`
+    // too (the next state's flags), step over the character it ends, or quit at a byte past
+    // ASCII that continues no character, at held bytes the next one does not continue or that
+    // are ill-formed with it, and at the end with a byte held (ill-formed sequences are the
+    // Pike VM's).
+    fn decode(&self, sflags: u32, b: u8, eoi: Bool) -> Wide {
+        let held = sflags >> 8;
+        let h: u32 = if held == 0 {
+            0
+        } else if held < 0x100 {
+            1
+        } else if held < 0x10000 {
+            2
+        } else {
+            3
+        };
+        let cont = b & 0xC0 == 0x80;
+        // Whether to hold `b`; else the character's length, once its lead is read (it ends
+        // with `b` when that is h + 1).
+        let (hold, k) = if eoi {
+            (false, 0)
+        } else if self.reverse {
+            if cont { (h < 3, 0) } else { (false, seq_len(b)) }
+        } else if h == 0 {
+            (seq_len(b) != 0, 0)
+        } else if cont {
+            let k = seq_len((held & 0xFF).wrap::<u8>());
+            (k > h +% 1, k)
+        } else {
+            (false, 0)
+        };
+        if hold {
+            return Hold((sflags & !u32::from(F_ACTIVE)) | u32::from(b) << (8 *% h +% 8 & 31))
+        };
+        if k != h +% 1 { return Quit };
+        let seq = [0u8; 4];
+        for j in 0..k {
+            let p = if self.reverse { k -% 1 -% j } else { j };
+            seq[usize::from(p & 3)] = if j < h { (held >> (8 *% j & 31)).wrap::<u8>() } else { b };
+        }
+        let width = usize::from(k);
+        let decoded = if width <= 4 { char_at(&seq[..width], 0) } else { None };
+        let Some((c, w)) = decoded else { return Quit };
+        if w != width { return Quit };
+        Char(k, held | u32::from(b) << (8 *% h & 31), char_flag(c))
+    }
+
+    // The transition tagged `t` into the state of the `n` states `next` holds with `flags`,
+    // the unanchored start still to add when `still` (a dead end when neither), remembered in
+    // `cell` unless the cache was cleared to make room; `None` to give up. A state that holds
+    // a byte has the start still to add before that byte, so no T_START.
+    fn settle(
+        &mut self,
+        cell: usize,
+        t: u32,
+        n: usize,
+        still: Bool,
+        flags: u32,
+        at: usize,
+    ) -> Option<u32> {
+        if n == 0 && !still {
+            let t = t | T_TAGGED | T_DEAD;
+            self.cache.set(cell, t);
             return Some(t)
         };
-        let flags = u32::from(bf) | if still { u32::from(F_ACTIVE) } else { 0 };
-        let clears = self.clears;
-        let id = match self.intern(flags) {
-            Some(id) => id,
+        let flags = flags | if still { u32::from(F_ACTIVE) } else { 0 };
+        let clears = self.cache.clears;
+        let next = match self.cache.intern(&self.next, n, flags) {
+            Some(row) => row,
             None => {
-                if !self.cleared(at) { return None };
-                self.intern(flags)?
+                if !self.cache.make_room(at) { return None };
+                self.cache.intern(&self.next, n, flags)?
             },
         };
-        let t = t | (id +% 1) << 3;
-        let t = if self.tag_start && still && self.next.len == 0 { t | T_START } else { t };
-        // After a clear, `s` is gone and so is its row.
-        if self.clears == clears && cell < self.trans.len() { self.trans[cell] = t };
+        let t = t | next;
+        let t = if self.tag_start && still && n == 0 && flags <= 0xFF {
+            t | T_TAGGED | T_START
+        } else {
+            t
+        };
+        // After a clear, the state the transition leaves is gone and so is its row.
+        if self.cache.clears == clears { self.cache.set(cell, t) };
         Some(t)
     }
 
     // The transition of `s` at the end of the input: cached, or computed now.
     fn eoi(&mut self, prog: &Prog, s: u32, at: usize) -> Option<u32> {
-        let cell = usize::from(s) *% self.stride +% (self.stride -% 1);
-        if cell < self.trans.len() {
-            let t = self.trans[cell];
-            if t != 0 { return Some(t) }
-        };
+        let t = self.cache.get(usize::from(s) +% self.cache.stride -% 4);
+        if t != T_UNKNOWN { return Some(t) };
         self.compute(prog, s, 0, true, at)
     }
 
     // The transition of `s` on byte `b`: cached, or computed now.
     fn step(&mut self, prog: &Prog, s: u32, b: u8, at: usize) -> Option<u32> {
-        let column = usize::from(at32(&prog.byte_class, usize::from(b)));
-        let cell = usize::from(s) *% self.stride +% column;
-        if cell < self.trans.len() {
-            let t = self.trans[cell];
-            if t != 0 { return Some(t) }
-        };
+        let t = self.cache.get(usize::from(s) +% self.cols.of(b));
+        if t != T_UNKNOWN { return Some(t) };
         self.compute(prog, s, b, false, at)
     }
 
     // The state at `at` holding no thread but the start (the anchored start, or the unanchored
-    // one to add at every byte), its flags those of the byte before `at`; `None` to give up.
+    // one to add at every byte), its flags those of the character before `at`; `None` to give
+    // up, at a byte past ASCII it quits on, or decodes and cannot.
     fn restart(&mut self, prog: &Prog, hay: &[u8], at: usize, anchored: Bool) -> Option<u32> {
         let before = at -% 1;
-        let flags = if at == 0 || before >= hay.len() {
-            C_EDGE
+        let f = if before < hay.len() { self.flags.at(hay[before]) } else { self.edge() };
+        let f = if f != NO_START {
+            f
+        } else if self.wide {
+            flags_ending(hay, at)? & self.look_mask
         } else {
-            let b = hay[before];
-            if prog.uword && b >= 0x80 { return None };
-            byte_flags(b)
+            return None
         };
-        self.start(&prog.fwd, anchored, flags, at)
+        let known = self.known_start(anchored, f);
+        if known != 0 { Some(known) } else { self.new_start(prog, anchored, f, at) }
     }
 
     // The leftmost-first match from `start` (the earliest end when `earliest`): where it ends.
@@ -3568,44 +4346,82 @@ impl Dfa {
         start: usize,
         earliest: Bool,
         anchored: Bool,
-    ) -> Found {
-        self.clears = 0;
-        self.clear_at = start;
+    ) -> Found with Isa {
+        self.cache.begin(start);
+        self.stop = start;
+        let found = self.run_fwd(prog, hay, start, earliest, anchored);
+        self.cache.end(self.stop);
+        found
+    }
+
+    // `find_fwd`'s search, which leaves in `stop` how far it read.
+    fn run_fwd(
+        &mut self,
+        prog: &Prog,
+        hay: &[u8],
+        start: usize,
+        earliest: Bool,
+        anchored: Bool,
+    ) -> Found with Isa {
         let n = hay.len();
-        self.stop = n;
         let pre = !anchored && prog.pre.kind != L_NONE;
         let i = start;
         if pre {
-            let Some((c, _)) = prog.pre.find(hay, start) else { return Nothing };
+            let Some((c, _)) = prog.pre.find(hay, start) else {
+                self.stop = n;
+                return Nothing
+            };
             i = c;
         };
         let Some(s0) = self.restart(prog, hay, i, anchored) else { return GaveUp };
         let s = s0;
         let last = Nothing;
-        while i < n {
+        loop {
+            let (s1, i1) = scan_fwd(self.cache.store.as_bytes(), &self.cols, hay, s, i);
+            s = s1;
+            i = i1;
+            self.stop = i;
+            if i >= n { break };
             let b = hay[i];
-            let cell = usize::from(s) *% self.stride +% usize::from(
-                at32(&prog.byte_class, usize::from(b)),
-            );
-            let t = if cell < self.trans.len() { self.trans[cell] } else { 0 };
-            if t == 0 {
+            let t = self.cache.get(usize::from(s) +% self.cols.of(b));
+            if t == T_UNKNOWN {
                 let Some(t2) = self.compute(prog, s, b, false, i) else { return GaveUp };
                 t = t2;
             };
-            if t & 7 != 0 {
-                if t == T_QUIT { return GaveUp };
-                if t & T_MATCH != 0 {
-                    last = At(i);
+            if t >= T_TAGGED {
+                // T_QUIT has every bit, T_BACK's among them.
+                if t & T_BACK != 0 {
+                    if t == T_QUIT { return GaveUp };
+                    last = At(i -% usize::from(t >> T_BACK_SHIFT & 3));
                     if earliest { return last }
                 };
-                if t & T_DEAD != 0 {
-                    self.stop = i;
-                    return last
+                if t & T_MATCH != 0 {
+                    last = At(i);
+                    if earliest { return last };
+                    if t & T_KIND == T_MATCH_ONLY {
+                        let from = i +% 1;
+                        let (s2, i2) = scan_matches(
+                            self.cache.store.as_bytes(),
+                            &self.cols,
+                            hay,
+                            t & T_NEXT,
+                            from,
+                        );
+                        if i2 > from { last = At(i2 -% 1) };
+                        s = s2;
+                        i = i2;
+                        continue;
+                    }
                 };
+                if t & T_DEAD != 0 { return last };
                 if t & T_START != 0 && pre {
                     let next = i +% 1;
-                    let Some((c, _)) = prog.pre.find(hay, next) else { return last };
+                    let Some((c, _)) = prog.pre.find(hay, next) else {
+                        self.stop = n;
+                        return last
+                    };
                     if c > next {
+                        self.stop = c;
                         let Some(s2) = self.restart(prog, hay, c, false) else { return GaveUp };
                         s = s2;
                         i = c;
@@ -3613,10 +4429,11 @@ impl Dfa {
                     }
                 }
             };
-            s = (t >> 3) -% 1;
+            s = t & T_NEXT;
             i +%= 1;
         }
         let Some(t) = self.eoi(prog, s, n) else { return GaveUp };
+        if t == T_QUIT { return GaveUp };
         if t & T_MATCH != 0 { At(n) } else { last }
     }
 
@@ -3634,37 +4451,110 @@ impl Dfa {
         limited: Bool,
         min_start: usize,
     ) -> Found {
-        self.clears = 0;
-        self.clear_at = end;
+        self.cache.begin(end);
+        self.stop = end;
+        let found = self.run_rev(prog, hay, min, end, limited, min_start);
+        self.cache.end(self.stop);
+        found
+    }
+
+    // `find_rev`'s search, which leaves in `stop` how far it read.
+    fn run_rev(
+        &mut self,
+        prog: &Prog,
+        hay: &[u8],
+        min: usize,
+        end: usize,
+        limited: Bool,
+        min_start: usize,
+    ) -> Found {
         let n = hay.len();
-        let sf0 = if end >= n { C_EDGE } else { byte_flags(hay[end]) };
-        if end < n && prog.uword && hay[end] >= 0x80 { return GaveUp };
-        let Some(s0) = self.start(prog.nfa(self.which), true, sf0, end) else { return GaveUp };
+        if end > n { return GaveUp };
+        let f = if end >= n {
+            self.edge()
+        } else {
+            let f = self.flags.at(hay[end]);
+            if f != NO_START {
+                f
+            } else if self.wide {
+                let Some(g) = flags_starting(hay, end) else { return GaveUp };
+                g & self.look_mask
+            } else {
+                return GaveUp
+            }
+        };
+        let known = self.known_start(true, f);
+        let s0 = if known != 0 {
+            known
+        } else {
+            let Some(s) = self.new_start(prog, true, f, end) else { return GaveUp };
+            s
+        };
         let s = s0;
         let last = Nothing;
         let i = end;
-        while i > min {
-            let k = i -% 1;
-            if k >= n { return GaveUp };
-            if limited && k < min_start { return Quadratic };
-            let Some(t) = self.step(prog, s, hay[k], k) else { return GaveUp };
-            if t & 3 != 0 {
-                if t == T_QUIT { return GaveUp };
-                if t & T_MATCH != 0 { last = At(i) };
+        let lo = if limited && min_start > min { min_start } else { min };
+        loop {
+            let (s1, i1) = scan_rev(self.cache.store.as_bytes(), &self.cols, hay, s, i, lo);
+            s = s1;
+            i = i1;
+            self.stop = i;
+            if i <= lo || i > n { break };
+            let k = i - 1;
+            let b = hay[k];
+            let t = self.cache.get(usize::from(s) +% self.cols.of(b));
+            if t == T_UNKNOWN {
+                let Some(t2) = self.compute(prog, s, b, false, k) else { return GaveUp };
+                t = t2;
+            };
+            if t >= T_TAGGED {
+                // T_QUIT has every bit, T_BACK's among them.
+                if t & T_BACK != 0 {
+                    if t == T_QUIT { return GaveUp };
+                    last = At(i +% usize::from(t >> T_BACK_SHIFT & 3));
+                };
+                if t & T_MATCH != 0 {
+                    last = At(i);
+                    if t & T_KIND == T_MATCH_ONLY {
+                        let (s2, i2) = scan_matches_rev(
+                            self.cache.store.as_bytes(),
+                            &self.cols,
+                            hay,
+                            t & T_NEXT,
+                            k,
+                            lo,
+                        );
+                        if i2 < k { last = At(i2 +% 1) };
+                        s = s2;
+                        i = i2;
+                        continue;
+                    }
+                };
                 if t & T_DEAD != 0 { return last }
             };
-            s = (t >> 3) -% 1;
+            s = t & T_NEXT;
             i = k;
         }
+        if i > min { return Quadratic };
         let before = min -% 1;
         let t = if min == 0 || before >= n {
             self.eoi(prog, s, min)
         } else {
-            self.step(prog, s, hay[before], before)
+            let b = hay[before];
+            // A continuation byte would only be held, the closure at `min` not taken: the
+            // step is on an ASCII byte of its character's flags instead, which takes it; a
+            // continuation byte after held ones puts `min` inside a character.
+            if self.wide && b & 0xC0 == 0x80 {
+                if self.cache.get(usize::from(s) -% HEADER) > 0xFF { return GaveUp };
+                let Some(f) = flags_ending(hay, min) else { return GaveUp };
+                b = if f & C_WORD != 0 { b'a' } else { b' ' };
+            };
+            self.step(prog, s, b, before)
         };
         let Some(t) = t else { return GaveUp };
         if t == T_QUIT { return GaveUp };
         if t & T_MATCH != 0 { return At(min) };
+        if t & T_BACK != 0 { last = At(min +% usize::from(t >> T_BACK_SHIFT & 3)) };
         if limited && end > min { if let At(_) = last { return Quadratic } };
         last
     }
@@ -3679,7 +4569,8 @@ struct Threads {
 }
 
 // The Pike VM's cache (regex-automata's `pikevm::Cache`): two thread lists, the slots being
-// built, the slots of the match found, and the closure's stack.
+// built, the slots of the match found, the closure's stack, and the look-arounds known at the
+// position the closures are at.
 struct Pike {
     a: Threads,
     b: Threads,
@@ -3688,6 +4579,8 @@ struct Pike {
     stack: Stack,
     // Slots a thread carries: two a group.
     per: usize,
+    first: FirstBytes,
+    looks: Looks,
 }
 
 // A slot holds a position plus one, or NONE for a group that did not take part.
@@ -3698,13 +4591,101 @@ const RESTORE: u32 = 0x80000000;
 fn pike_for<r>(nfa: &Nfa, groups: usize) -> Pike in r with Alloc in r {
     let n = nfa.states.len();
     let per = groups *| 2;
-    Pike {
+    let p: Pike in r = Pike {
         a: Threads { set: sparse_set(n), slots: filled_usize(n *| per, NONE) },
         b: Threads { set: sparse_set(n), slots: filled_usize(n *| per, NONE) },
         scratch: filled_usize(per, NONE),
         out: filled_usize(per, NONE),
         stack: stack_for(nfa),
         per,
+        first: FirstBytes { bits: [0; 4], every: false },
+        looks: Looks { at: 0, known: 0, held: 0 },
+    };
+    p.first = first_bytes(nfa, &mut p.a.set, &mut p.stack);
+    p
+}
+
+// The bytes a thread the search starts can read first, a bit each, or every byte when the start
+// reaches a match reading none (the start's closure, every look-around taken to hold). A seed at
+// any other byte adds no thread that lives past it, so the search skips it, and skips ahead
+// while it has no thread.
+struct FirstBytes: copy {
+    bits: [u64; 4],
+    every: Bool,
+}
+
+impl FirstBytes {
+    fn add(&mut self, lo: u32, hi: u32) {
+        for b in lo..hi +% 1 { self.bits[usize::from(b >> 6 & 3)] |= 1u64 << u64::from(b & 63) }
+    }
+
+    // Whether a seed at `at` can start a thread that lives past it.
+    fn admits(&self, hay: &[u8], at: usize, end: usize) -> Bool {
+        if self.every { return true };
+        if at >= end || at >= hay.len() { return false };
+        let b = hay[at];
+        self.bits[usize::from(b >> 6 & 3)] >> u64::from(b & 63) & 1 != 0
+    }
+
+    // The first position from `at` that admits a seed, else `end`.
+    fn next(&self, hay: &[u8], at: usize, end: usize) -> usize {
+        let i = at;
+        while i < end && !self.admits(hay, i, end) { i +%= 1 }
+        i
+    }
+}
+
+// Walks the start's closure with `seen` and `stack`, which it leaves empty.
+fn first_bytes<s>(nfa: &Nfa, seen: &mut SparseSet in s, stack: &mut Stack in s) -> FirstBytes {
+    let f = FirstBytes { bits: [0; 4], every: false };
+    seen.clear();
+    stack.push(nfa.start, 0);
+    while let Some((x, _)) = stack.pop() {
+        if !seen.insert(x) { continue };
+        let st = state_at(&nfa.states, x);
+        if st.kind == S_RANGE {
+            f.add(st.a & 0xFF, st.a >> 8 & 0xFF)
+        } else if st.kind == S_SPARSE {
+            for i in 0..usize::from(st.b) {
+                let t = at64(&nfa.trans, usize::from(st.a) +% i);
+                f.add(u32::from(tr_lo(t)), u32::from(tr_hi(t)));
+            }
+        } else if st.kind == S_MATCH {
+            f.every = true
+        } else if st.kind == S_SPLIT || st.kind == S_RSPLIT {
+            stack.push(st.a, 0);
+            stack.push(st.b, 0);
+        } else if st.kind == S_UNION {
+            for j in 0..usize::from(st.b) { stack.push(at32(&nfa.alts, usize::from(st.a) +% j), 0) }
+        } else if st.kind == S_LOOK || st.kind == S_EMPTY || st.kind == S_CAPTURE {
+            stack.push(st.b, 0)
+        }
+    }
+    seen.clear();
+    f
+}
+
+// The look-arounds evaluated at one position, a bit a LOOK_ kind: the seed's closure at a
+// position and the step's into it ask the same ones.
+struct Looks: copy {
+    at: usize,
+    known: u32,
+    held: u32,
+}
+
+impl Looks {
+    fn holds(&mut self, k: u8, hay: &[u8], at: usize) -> Bool {
+        if at != self.at {
+            self.at = at;
+            self.known = 0;
+            self.held = 0;
+        };
+        let bit = 1u32 << u32::from(k & 31);
+        if self.known & bit == 0 {
+            self.known |= bit;
+            if look_matches(k, hay, at) { self.held |= bit };
+        };
+        self.held & bit != 0
     }
 }
 
@@ -3718,26 +4699,21 @@ enum Step: copy {
 // Follows the empty ways on from `sid` at `at`, adding the states that read a byte (or match),
 // in priority order, to `list`, each with the slots `scratch` holds as it gets there; a capture
 // state sets its slot on the way and the stack restores it after (regex-automata's
-// `epsilon_closure`). `active` slots are kept.
+// `epsilon_closure`). `active` slots are kept. `sid` is explored first, with no stack frame.
 fn closure(
     nfa: &Nfa,
     list: &mut Threads,
     stack: &mut Stack,
     scratch: &mut Buf<usize>,
+    looks: &mut Looks,
     per: usize,
     active: usize,
     hay: &[u8],
     at: usize,
     sid: u32,
 ) {
-    stack.push(sid, 0);
-    while let Some((y, v)) = stack.pop() {
-        if y & RESTORE != 0 {
-            let k = usize::from(y & !RESTORE);
-            if k < scratch.len() { scratch[k] = v };
-            continue
-        };
-        let x = y;
+    let x = sid;
+    loop {
         loop {
             if !list.set.insert(x) { break };
             let st = state_at(&nfa.states, x);
@@ -3749,7 +4725,7 @@ fn closure(
                 }
                 break
             } else if st.kind == S_LOOK {
-                if !look_matches(st.a.wrap::<u8>(), hay, at) { break };
+                if !looks.holds(st.a.wrap::<u8>(), hay, at) { break };
                 x = st.b;
             } else if st.kind == S_SPLIT {
                 stack.push(st.b, 0);
@@ -3779,6 +4755,16 @@ fn closure(
                 break
             }
         }
+        // The next state to explore, past the slots to restore before it.
+        loop {
+            let Some((y, v)) = stack.pop() else { return };
+            if y & RESTORE == 0 {
+                x = y;
+                break
+            };
+            let k = usize::from(y & !RESTORE);
+            if k < scratch.len() { scratch[k] = v };
+        }
     }
 }
 
@@ -3792,6 +4778,7 @@ fn pike_step(
     scratch: &mut Buf<usize>,
     out: &mut Buf<usize>,
     stack: &mut Stack,
+    looks: &mut Looks,
     per: usize,
     active: usize,
     hay: &[u8],
@@ -3802,7 +4789,7 @@ fn pike_step(
     if cur.set.len == 0 && !seed { return Stop };
     if seed {
         for i in 0..active { if i < scratch.len() { scratch[i] = NONE } }
-        closure(nfa, cur, stack, scratch, per, active, hay, at, nfa.start);
+        closure(nfa, cur, stack, scratch, looks, per, active, hay, at, nfa.start);
     };
     nxt.set.clear();
     let b = if at < end && at < hay.len() { hay[at] } else { 0 };
@@ -3831,12 +4818,25 @@ fn pike_step(
         } else {
             NO_TARGET
         };
-        if target != NO_TARGET {
-            for i in 0..active {
-                let k = row +% i;
-                if k < cur.slots.len() && i < scratch.len() { scratch[i] = cur.slots[k] }
+        // A state already in `nxt` came there by a thread ranked higher; one that reads a byte
+        // or matches takes this thread's slots as they are (`closure` with no empty way).
+        if target != NO_TARGET && !nxt.set.contains(target) {
+            let next = state_at(&nfa.states, target);
+            if next.kind == S_RANGE || next.kind == S_SPARSE || next.kind == S_MATCH {
+                let _ = nxt.set.insert(target);
+                let to = usize::from(target) *% per;
+                for i in 0..active {
+                    let k = row +% i;
+                    let j = to +% i;
+                    if k < cur.slots.len() && j < nxt.slots.len() { nxt.slots[j] = cur.slots[k] }
+                }
+            } else {
+                for i in 0..active {
+                    let k = row +% i;
+                    if k < cur.slots.len() && i < scratch.len() { scratch[i] = cur.slots[k] }
+                }
+                closure(nfa, nxt, stack, scratch, looks, per, active, hay, at +% 1, target);
             }
-            closure(nfa, nxt, stack, scratch, per, active, hay, at +% 1, target);
         }
     }
     Go
@@ -3844,11 +4844,19 @@ fn pike_step(
 
 const NO_TARGET: u32 = 0xFFFFFFFF;
 
-// The state a sparse state goes to on `b`: in the forward NFA its ranges are disjoint.
+// The state a sparse state goes to on `b`: in the forward NFA its ranges are sorted and
+// disjoint, so halving narrows them to the last few starting at or below `b`.
 fn sparse_target(nfa: &Nfa, st: State, b: u8) -> u32 {
-    for i in 0..usize::from(st.b) {
-        let t = at64(&nfa.trans, usize::from(st.a) +% i);
-        if tr_lo(t) <= b && b <= tr_hi(t) { return tr_next(t) }
+    let lo = usize::from(st.a);
+    let hi = lo +% usize::from(st.b);
+    while hi -% lo > 8 {
+        let mid = lo +% ((hi -% lo) >> 1);
+        if b < tr_lo(at64(&nfa.trans, mid)) { hi = mid } else { lo = mid }
+    }
+    for i in lo..hi {
+        let t = at64(&nfa.trans, i);
+        if b < tr_lo(t) { break };
+        if b <= tr_hi(t) { return tr_next(t) }
     }
     NO_TARGET
 }
@@ -3868,11 +4876,16 @@ fn pike_search(
 ) -> Option<usize> {
     p.a.set.clear();
     p.b.set.clear();
+    p.looks = Looks { at: start, known: 0, held: 0 };
     let found: Option<usize> = None;
     let at = start;
     let flip = false;
     loop {
-        let seed = found.is_none() && (!anchored || at == start);
+        let may_seed = found.is_none() && (!anchored || at == start);
+        if may_seed && !anchored && (if flip { p.b.set.len } else { p.a.set.len }) == 0 {
+            at = p.first.next(hay, at, end)
+        };
+        let seed = may_seed && p.first.admits(hay, at, end);
         let step = if flip {
             pike_step(
                 nfa,
@@ -3881,6 +4894,7 @@ fn pike_search(
                 &mut p.scratch,
                 &mut p.out,
                 &mut p.stack,
+                &mut p.looks,
                 p.per,
                 active,
                 hay,
@@ -3896,6 +4910,7 @@ fn pike_search(
                 &mut p.scratch,
                 &mut p.out,
                 &mut p.stack,
+                &mut p.looks,
                 p.per,
                 active,
                 hay,
@@ -3917,6 +4932,333 @@ fn pike_search(
         flip = !flip;
     }
     found
+}
+
+// ── The one-pass DFA ────────────────────────────────────────────────────────────────────────
+
+// What a transition of the one-pass DFA does beside moving to the next state, or (a row's last
+// pair) what its state does when it matches: the look-arounds that must hold at the position,
+// a bit a LOOK_ kind; the capture slots to set to the position, a bit a slot from slot 2 on;
+// and flags.
+const OP_LOOKS: u64 = 0x3FF;
+const OP_SLOTS_SHIFT: u64 = 10;
+// The state can match before this byte; on a row's last pair, the state matches.
+const OP_MATCH: u64 = 1 << 42;
+// That match ranks above this transition: the search ends with it.
+const OP_MATCH_WINS: u64 = 1 << 43;
+// No state follows.
+const OP_DEAD: u64 = 1 << 44;
+// What takes more than setting slots.
+const OP_HARD: u64 = 0x1C00000003FF;
+
+// regex-automata's limits: 16 explicit groups, the look-arounds up to the Unicode word
+// boundaries, and as many transitions as fit the megabyte its meta engine allows the table.
+const ONEPASS_GROUPS: usize = 17;
+const ONEPASS_LOOKS: u32 = 0x3FF;
+const ONEPASS_CELLS: usize = 262144;
+
+// The one-pass DFA (regex-automata's `dfa::onepass`), for a pattern whose anchored search
+// never has two threads that can read the same byte: a state for each NFA state a byte leads
+// to, and on each transition what the one thread's empty ways to that byte did, the slots it
+// set and the look-arounds it needs. An anchored search is a table read a byte, and answers
+// the groups the Pike VM would.
+struct OnePass {
+    // A row a state: a pair of cells a byte class, the next state's row (0: none) and the
+    // transition's OP_ work, then a pair whose second cell is how the state matches. The row
+    // is a cell of its own so that the next row is one load from this one, with no shift: that
+    // chain is what bounds the search.
+    table: Buf<u64>,
+    // Cells a row.
+    stride: usize,
+    pairs: PairOfByte,
+    start: usize,
+    // The slots of a match the search went on past, to answer if nothing better follows.
+    saved: Buf<usize>,
+}
+
+// Where each byte's pair is in a row: twice its class in `Prog::classes`, in an array a byte
+// indexes with no test.
+struct PairOfByte: copy {
+    of: [u16; 256],
+}
+
+// The table being built (regex-automata's `onepass::InternalBuilder`).
+struct OnePassBuilder {
+    table: Buf<u64>,
+    stride: usize,
+    // Each NFA state's row; 0, the dead state's, for none yet.
+    rows: Buf<u32>,
+    // The NFA states whose rows are still to fill.
+    todo: Buf<u32>,
+    // The closure's stack: an NFA state, with the looks and slots of the way to it.
+    stack: Buf<(u32, u64)>,
+    seen: SparseSet,
+}
+
+impl<r> OnePassBuilder in r {
+    // The row of the state NFA state `id` starts, made with every byte dead and queued when
+    // new; `Err` past ONEPASS_CELLS.
+    fn row(&mut self, id: u32) -> Result<usize, Unit> with Alloc in r {
+        let k = usize::from(id);
+        if k >= self.rows.len() { return Err(()) };
+        let known = self.rows[k];
+        if known != 0 { return Ok(usize::from(known)) };
+        let row = self.table.len();
+        if row +| self.stride > ONEPASS_CELLS { return Err(()) };
+        self.table.reserve(self.stride);
+        for _ in 0..self.stride / 2 {
+            if self.table.len() < self.table.cap { self.table.push_within_capacity(0) };
+            if self.table.len() < self.table.cap { self.table.push_within_capacity(OP_DEAD) };
+        }
+        if k < self.rows.len() { self.rows[k] = row.wrap::<u32>() };
+        self.todo.push(id);
+        Ok(row)
+    }
+
+    // Goes on to NFA state `id` after the way `eps`; `Err` when another way got there: two
+    // threads.
+    fn push(&mut self, id: u32, eps: u64) -> Result<Unit, Unit> with Alloc in r {
+        if !self.seen.insert(id) { return Err(()) };
+        self.stack.push((id, eps));
+        Ok(())
+    }
+
+    // The transition of `row` over bytes `lo..=hi` to NFA state `next` after the way `eps`;
+    // `Err` when one of the bytes has another. A range covers whole classes, in order.
+    fn transition(
+        &mut self,
+        classes: &ByteClasses,
+        row: usize,
+        lo: u32,
+        hi: u32,
+        next: u32,
+        eps: u64,
+    ) -> Result<Unit, Unit> with Alloc in r {
+        let to = self.row(next)?.wrap::<u64>();
+        let first = classes.of(lo.wrap::<u8>());
+        let last = classes.of(hi.wrap::<u8>());
+        for c in first..last +% 1 {
+            let cell = row +% c *% 2;
+            let work = cell +% 1;
+            if cell >= self.table.len() || work >= self.table.len() { return Err(()) };
+            if self.table[cell] == 0 {
+                self.table[cell] = to;
+                self.table[work] = eps;
+            } else if self.table[cell] != to || self.table[work] != eps {
+                return Err(())
+            };
+        }
+        Ok(())
+    }
+
+    // Fills the row of NFA state `id`: follows its empty ways in priority order, each byte
+    // state a transition, the match state the row's last pair; `Err` when not one-pass.
+    fn fill(&mut self, nfa: &Nfa, classes: &ByteClasses, id: u32) -> Result<Unit, Unit> with
+        Alloc in r,
+    {
+        let row = usize::from(at32(&self.rows, usize::from(id)));
+        // OP_MATCH_WINS once the match is passed: what follows ranks below it.
+        let wins: u64 = 0;
+        self.seen.clear();
+        self.push(id, 0)?;
+        while let Some((x, eps)) = self.stack.pop() {
+            let st = state_at(&nfa.states, x);
+            if st.kind == S_RANGE {
+                self.transition(classes, row, st.a & 0xFF, st.a >> 8 & 0xFF, st.b, eps | wins)?
+            } else if st.kind == S_SPARSE {
+                for j in 0..usize::from(st.b) {
+                    let t = at64(&nfa.trans, usize::from(st.a) +% j);
+                    self.transition(
+                        classes,
+                        row,
+                        u32::from(tr_lo(t)),
+                        u32::from(tr_hi(t)),
+                        tr_next(t),
+                        eps | wins,
+                    )?;
+                }
+            } else if st.kind == S_LOOK {
+                self.push(st.b, eps | 1u64 << u64::from(st.a & 15))?
+            } else if st.kind == S_SPLIT {
+                self.push(st.b, eps)?;
+                self.push(st.a, eps)?;
+            } else if st.kind == S_RSPLIT {
+                self.push(st.a, eps)?;
+                self.push(st.b, eps)?;
+            } else if st.kind == S_UNION {
+                let j = usize::from(st.b);
+                while j > 0 {
+                    j -%= 1;
+                    self.push(at32(&nfa.alts, usize::from(st.a) +% j), eps)?;
+                }
+            } else if st.kind == S_EMPTY {
+                self.push(st.b, eps)?
+            } else if st.kind == S_CAPTURE {
+                let set = if st.a < 2 {
+                    0
+                } else {
+                    (1u64 << u64::from((st.a -% 2) & 31)) << OP_SLOTS_SHIFT
+                };
+                self.push(st.b, eps | set)?
+            } else if st.kind == S_MATCH {
+                if wins != 0 { return Err(()) };
+                wins = OP_MATCH_WINS;
+                let cell = row +% self.stride -% 1;
+                if cell < self.table.len() { self.table[cell] = OP_MATCH | eps };
+            }
+        }
+        // A matching state's transitions say it matches, the dead ones among them.
+        if wins != 0 {
+            let last = row +% self.stride -% 2;
+            let work = row +% 1;
+            while work < last && work < self.table.len() {
+                self.table[work] |= OP_MATCH;
+                work +%= 2;
+            }
+        };
+        Ok(())
+    }
+}
+
+// The one-pass DFA of the forward NFA, when the pattern is one-pass and within the limits.
+fn onepass_for<r>(nfa: &Nfa, classes: &ByteClasses, groups: usize) -> Option<OnePass in r> with
+    Alloc in r,
+{
+    if groups > ONEPASS_GROUPS || nfa.looks & !ONEPASS_LOOKS != 0 { return None };
+    let n = nfa.states.len();
+    let stride = classes.count *| 2 +| 2;
+    // Row 0, every byte dead, is no state's: a transition's next row 0 says none.
+    let b: OnePassBuilder in r = OnePassBuilder {
+        table: filled_u64(stride, OP_DEAD),
+        stride,
+        rows: filled32(n, 0),
+        todo: Buf::new(),
+        stack: Buf::new(),
+        seen: sparse_set(n),
+    };
+    let Ok(start) = b.row(nfa.start) else { return None };
+    while let Some(id) = b.todo.pop() {
+        let Ok(_) = b.fill(nfa, classes, id) else { return None };
+    }
+    let OnePassBuilder { table, stride: _, rows: _, todo: _, stack: _, seen: _ } = b;
+    let pairs = [0u16; 256];
+    for i in 0..256 { pairs[i] = (usize::from(classes.map[i]) *% 2).wrap::<u16>() }
+    Some(OnePass {
+        table,
+        stride,
+        pairs: PairOfByte { of: pairs },
+        start,
+        saved: filled_usize(groups *| 2, NONE),
+    })
+}
+
+// Sets the slots of work `w` to position `at`, those `slots` holds.
+fn set_slots<s>(slots: &mut Buf<usize> in s, w: u64, at: usize) {
+    let m = (w >> OP_SLOTS_SHIFT).wrap::<u32>();
+    while m != 0 {
+        let k = m.trailing_zeros().wrap::<usize>() +% 2;
+        if k < slots.len() { slots[k] = at +% 1 };
+        m &= m -% 1;
+    }
+}
+
+// Whether the look-arounds of work `w` hold at `at`.
+fn looks_hold(w: u64, hay: &[u8], at: usize) -> Bool {
+    let m = (w & OP_LOOKS).wrap::<u32>();
+    while m != 0 {
+        if !look_matches(m.trailing_zeros().wrap::<u8>(), hay, at) { return false };
+        m &= m -% 1;
+    }
+    true
+}
+
+impl OnePass {
+    // The anchored leftmost-first match of `hay[start..]`: where it ends, and its explicit
+    // slots set in `out`, which comes with them none.
+    fn search<s>(&mut self, out: &mut Buf<usize> in s, hay: &[u8], start: usize) -> Option<usize> {
+        self.run(out, hay, start, hay.len(), !0)
+    }
+
+    // Sets in `out` the explicit slots of the leftmost-first match `hay[start..end]`, which
+    // another engine found: the thread cannot end before `end`, so the matches on its way are
+    // passed by.
+    fn resolve<s>(&mut self, out: &mut Buf<usize> in s, hay: &[u8], start: usize, end: usize) {
+        let _ = self.run(out, hay, start, end, !(OP_MATCH | OP_MATCH_WINS));
+    }
+
+    // Runs the thread over `hay[start..end]`, look-around seeing all of `hay`, its slots kept
+    // in `out`; `heed` is what of a transition's work is done.
+    fn run<s>(
+        &mut self,
+        out: &mut Buf<usize> in s,
+        hay: &[u8],
+        start: usize,
+        end: usize,
+        heed: u64,
+    ) -> Option<usize> {
+        let span = if end <= hay.len() { &hay[..end] } else { hay };
+        let row = self.start;
+        let found: Option<usize> = None;
+        let at = start;
+        while at < span.len() {
+            let b = span[at];
+            let cell = row +% usize::from(self.pairs.of[usize::from(b)]);
+            let work = cell +% 1;
+            if cell >= self.table.len() || work >= self.table.len() {
+                return self.saved_match(out, found)
+            };
+            let next = self.table[cell].wrap::<usize>();
+            let w = self.table[work] & heed;
+            if w != 0 {
+                if w & OP_HARD != 0 {
+                    if w & OP_MATCH != 0 {
+                        if let Some(m) = self.match_work(hay, row, at) {
+                            if w & (OP_MATCH_WINS | OP_DEAD) != 0 {
+                                set_slots(out, m, at);
+                                return Some(at)
+                            };
+                            self.save(out, m, at);
+                            found = Some(at);
+                        }
+                    };
+                    if w & OP_DEAD != 0 || !looks_hold(w, hay, at) {
+                        return self.saved_match(out, found)
+                    };
+                };
+                set_slots(out, w, at);
+            };
+            row = next;
+            at +%= 1;
+        }
+        match self.match_work(hay, row, at) {
+            Some(m) => {
+                set_slots(out, m, at);
+                Some(at)
+            },
+            None => self.saved_match(out, found),
+        }
+    }
+
+    // The work of matching in the state at `row`, when it matches at `at`.
+    fn match_work(&self, hay: &[u8], row: usize, at: usize) -> Option<u64> {
+        let cell = row +% self.stride -% 1;
+        let m = if cell < self.table.len() { self.table[cell] } else { 0 };
+        if m & OP_MATCH != 0 && looks_hold(m, hay, at) { Some(m) } else { None }
+    }
+
+    // Keeps the match at `at` with work `m`, the thread going on in `out`.
+    fn save<s>(&mut self, out: &Buf<usize> in s, m: u64, at: usize) {
+        for i in 2..self.saved.len() { self.saved[i] = if i < out.len() { out[i] } else { NONE } }
+        set_slots(&mut self.saved, m, at);
+    }
+
+    // The thread ended with no match: the one kept, if any, is the answer and its slots `out`'s.
+    fn saved_match<s>(&self, out: &mut Buf<usize> in s, found: Option<usize>) -> Option<usize> {
+        if found.is_some() {
+            for i in 2..self.saved.len() { if i < out.len() { out[i] = self.saved[i] } }
+        };
+        found
+    }
 }
 
 // ── Literals and prefilters ─────────────────────────────────────────────────────────────────
@@ -4312,15 +5654,17 @@ const L_BYTE1: u8 = 1;
 const L_BYTE2: u8 = 2;
 const L_BYTE3: u8 = 3;
 const L_SETS: u8 = 4;
+const L_TEDDY: u8 = 5;
 
 // A search for a set of literals, made by `new` (regex-automata's prefilter `Choice`, its
 // searchers taken apart): one, two or three single bytes by `std::scan`'s vector searches;
-// else up to three places of a candidate, each with the bytes the literals have there, tested
-// 64 candidate starts at a time, a vector compare a byte, and each candidate that passes them
-// all compared with the literals in preference order. One literal is two places, its two
-// rarest bytes (memchr's packed pair); several are the places with the fewest and rarest
-// bytes, as Teddy's fingerprint (aho-corasick's `packed::teddy`) without its nibble tables,
-// which have no instruction at the x86-64 baseline.
+// else up to three places of a candidate, each with the bytes the literals have there, and
+// each candidate that passes them all looked up by its first bytes among the literals. One
+// literal is two places, its two rarest bytes (memchr's packed pair); several are the places
+// whose bytes are rarest, a compare a byte, 128 candidates a round as the pair
+// (`find_places`). Where no places leave candidates rare (the two-letter prefixes of `(?i)`
+// Cyrillic names, whose lead bytes are a third of the text), literals of four bytes or more
+// are Teddy's (L_TEDDY, `Teddy`).
 struct Lits {
     kind: u8,
     // The bytes of L_BYTE1..L_BYTE3.
@@ -4331,20 +5675,53 @@ struct Lits {
     minlen: usize,
     count: usize,
     probe: Probe,
+    teddy: Teddy,
     // The literals in preference order, as in `Seq`.
     bytes: Buf<u8>,
     ends: Buf<u32>,
+    // A hash table of the literals' first bytes.
+    index: Index,
+}
+
+// Teddy's fingerprint of the literals' first four bytes [from aho-corasick's `packed::teddy`,
+// its slim form]: each literal is in one of eight buckets, and lane `x` of `lo[j]` (`hi[j]`)
+// holds the buckets with a literal whose byte `j` has low (high) nibble `x`, each table twice
+// over its 32 lanes. A start is a candidate when some bucket passes all eight nibbles: per
+// byte two `lookup16`s, a `vpshufb` per 32 lanes at x86-64-v3 and a `pshufb` per 16 at v2,
+// but a select tree over 16 splats of each table at the baseline, so it is for `Widest`'s levels.
+struct Teddy: copy forget {
+    lo0: Simd<u8, 32>,
+    lo1: Simd<u8, 32>,
+    lo2: Simd<u8, 32>,
+    lo3: Simd<u8, 32>,
+    hi0: Simd<u8, 32>,
+    hi1: Simd<u8, 32>,
+    hi2: Simd<u8, 32>,
+    hi3: Simd<u8, 32>,
 }
 
 // The places L_SETS tests: `npos` of them, place `k` at `pos[k]` of a candidate with the
-// `nset[k]` bytes of `set0`, `set1` or `set2`.
+// `nset[k]` bytes of `set0`, `set1` or `set2` (padded with their first), which a byte of the
+// haystack ORed with `fold[k]` must be one of.
 struct Probe: copy {
     npos: usize,
     pos: [usize; 3],
     nset: [usize; 3],
+    fold: [u8; 3],
     set0: [u8; 8],
     set1: [u8; 8],
     set2: [u8; 8],
+}
+
+// `Lits`' table of its literals' first `klen` bytes (`key_of`): `table` holds at `slot_of(key)`,
+// or the next free slot after it, one more than the first literal with that key, 0 for none;
+// literal `i`'s key is `keys[i]`, and `next[i]` is one more than the next literal with the same
+// key in preference order, 0 at the last.
+struct Index: copy {
+    klen: usize,
+    table: [u8; 256],
+    keys: [u32; 64],
+    next: [u8; 64],
 }
 
 fn lits_none<r>() -> Lits in r with Alloc in r {
@@ -4356,31 +5733,100 @@ fn lits_none<r>() -> Lits in r with Alloc in r {
         c2: 0,
         minlen: 0,
         count: 0,
-        probe: Probe { npos: 0, pos: [0; 3], nset: [0; 3], set0: z, set1: z, set2: z },
+        probe: Probe {
+            npos: 0,
+            pos: [0; 3],
+            nset: [0; 3],
+            fold: [0; 3],
+            set0: z,
+            set1: z,
+            set2: z,
+        },
+        teddy: teddy_none(),
         bytes: Buf::new(),
         ends: Buf::new(),
+        index: Index { klen: 0, table: [0; 256], keys: [0; 64], next: [0; 64] },
     }
 }
 
-// The distinct bytes `s`'s literals have at `j`, into `out`: how many, or 9 past eight.
-fn bytes_at<r>(s: &Seq in r, j: usize, out: &mut [u8; 8]) -> usize {
+// How often byte `b` comes in text, about 2^22 times its frequency: from its rank, doubling
+// every sixteen ranks, the most common (rank 255) about a quarter.
+fn weight(b: u8) -> u64 {
+    let r = usize::from(rank(b));
+    (16 +% (r & 15)).wrap::<u64>() *% POW2[(r >> 4) & 15]
+}
+
+const POW2: [u64; 16] = [
+    1,
+    2,
+    4,
+    8,
+    16,
+    32,
+    64,
+    128,
+    256,
+    512,
+    1024,
+    2048,
+    4096,
+    8192,
+    16384,
+    32768,
+];
+
+// The distinct bytes `s`'s literals have at `j`, each ORed with `f`, into `out`, the rest of
+// `out` the first: how many, or 9 past eight, and their weight, each with the byte it folds
+// from.
+fn bytes_at<r>(s: &Seq in r, j: usize, f: u8, out: &mut [u8; 8]) -> (usize, u64) {
     let k: usize = 0;
     for i in 0..s.len() {
-        let c = at8(s.lit(i), j);
+        let c = at8(s.lit(i), j) | f;
         let seen = false;
         for q in 0..8usize { if q < k && out[q] == c { seen = true } }
         if !seen {
-            if k >= 8 { return 9 };
+            if k >= 8 { return (9, 0) };
             out[k] = c;
             k +%= 1;
         }
     }
-    k
+    let w: u64 = 0;
+    for q in 0..8usize {
+        if q < k {
+            w +%= weight(out[q]);
+            if out[q] & f != 0 { w +%= weight(out[q] ^ f) };
+        } else {
+            out[q] = out[0];
+        }
+    }
+    (k, w)
+}
+
+// The first `k` bytes (four at most) of `b` from `at` as a little-endian number, a byte past
+// `b`'s end 0: four in range one load.
+fn key_of(b: &[u8], at: usize, k: usize) -> u32 {
+    let n = b.len();
+    if k == 4 && 4 <= n && at <= n - 4 {
+        let x = u32::from(b[at]) | u32::from(b[at + 1]) << 8;
+        return x | u32::from(b[at + 2]) << 16 | u32::from(b[at + 3]) << 24
+    };
+    let key: u32 = 0;
+    let j = k;
+    while 0 < j {
+        j -= 1;
+        key = key *% 256 +% u32::from(at8(b, at +% j));
+    }
+    key
+}
+
+// A key's slot in `Lits::table`: its top byte once multiplied by the golden ratio.
+fn slot_of(key: u32) -> usize {
+    usize::from((key *% 0x9e37_79b1) >> 24)
 }
 
 // The searcher of `s`'s literals; L_NONE when `s` is infinite, empty, holds the empty literal
 // or more than 64 literals (where regex-automata would use Aho-Corasick), or no place of a
-// candidate has eight bytes or fewer.
+// candidate has eight bytes or fewer, folded or not.
 fn lits_of<r>(s: &Seq in r) -> Lits in r with Alloc in r {
     let t: Lits in r = lits_none();
     let n = s.len();
@@ -4403,35 +5849,52 @@ fn lits_of<r>(s: &Seq in r) -> Lits in r with Alloc in r {
         t.kind = if n == 1 { L_BYTE1 } else if n == 2 { L_BYTE2 } else { L_BYTE3 };
         return t
     };
-    // Up to three places among the first sixteen, best first: fewest bytes, then the rarest
-    // most common byte; a single byte already tested elsewhere last. Two places of one byte
-    // each are enough.
+    // Up to three places among the first sixteen, lightest first, a place's weight its bytes'.
+    // A place with more than eight bytes has them ORed with the one bit that leaves the
+    // lightest eight or fewer: `(?i)` makes ASCII and Cyrillic letters pairs one bit apart.
+    // Places are added until about one start in 4096 is a candidate; a single byte already
+    // tested elsewhere comes last, and two places of one byte each are enough.
     let width = if minlen < 16 { minlen } else { 16 };
-    // Each place's bytes, how many (9: too many), and the rank of the most common.
     let counts = [9usize; 16];
-    let worsts = [0usize; 16];
+    let weights = [0u64; 16];
+    let folds = [0u8; 16];
     let sets: Buf<u8> in r = Buf::with_capacity(128);
     for j in 0..16usize {
         let set = [0u8; 8];
         if j < width {
-            let m = bytes_at(s, j, &mut set);
-            counts[j] = m;
-            for q in 0..8usize {
-                if q < m && usize::from(rank(set[q])) > worsts[j] {
-                    worsts[j] = usize::from(rank(set[q]))
+            let (m0, w0) = bytes_at(s, j, 0, &mut set);
+            let m = m0;
+            let w = w0;
+            if m > 8 {
+                let g: u8 = 1;
+                for _ in 0..8usize {
+                    let o = [0u8; 8];
+                    let (mg, wg) = bytes_at(s, j, g, &mut o);
+                    if mg <= 8 && (m > 8 || wg < w) {
+                        m = mg;
+                        w = wg;
+                        folds[j] = g;
+                        set = o;
+                    }
+                    g = g *% 2;
                 }
-            }
+            };
+            counts[j] = m;
+            weights[j] = w;
         };
         for q in 0..8usize { sets.push(set[q]) }
     }
     let p = t.probe;
     let one: [u8; 3] = [0; 3];
+    let rate: u64 = 1 << 22;
     for k in 0..3usize {
         let best: usize = 16;
-        let best_score: usize = 0;
+        let best_score: u64 = 0;
         for j in 0..16usize {
             let m = counts[j];
-            if m > 8 { continue };
+            // Past the first, a place that half the bytes pass costs its compares and saves
+            // little (one literal keeps its second byte, for `find_pair`).
+            if m > 8 || k > 0 && n > 1 && weights[j] >= 1 << 21 { continue };
             let taken = false;
             let repeat = false;
             let first = at8(sets.as_bytes(), j *% 8);
@@ -4440,7 +5903,7 @@ fn lits_of<r>(s: &Seq in r) -> Lits in r with Alloc in r {
                 if q < k && p.nset[q] == 1 && m == 1 && one[q] == first { repeat = true };
             }
             if taken { continue };
-            let score = (if repeat { 1024 } else { 0 }) +% m *% 256 +% worsts[j];
+            let score = weights[j] +% (if repeat { 1u64 << 40 } else { 0 });
             if best == 16 || score < best_score {
                 best = j;
                 best_score = score;
@@ -4451,16 +5914,147 @@ fn lits_of<r>(s: &Seq in r) -> Lits in r with Alloc in r {
         for q in 0..8usize { set[q] = at8(sets.as_bytes(), best *% 8 +% q) }
         p.pos[k] = best;
         p.nset[k] = counts[best];
+        p.fold[k] = folds[best];
         one[k] = set[0];
         if k == 0 { p.set0 = set } else if k == 1 { p.set1 = set } else { p.set2 = set };
         p.npos = k +% 1;
         if k == 1 && p.nset[0] == 1 && counts[best] == 1 { break };
+        // One literal keeps its second place whatever the first leaves: `find_pair`.
+        let w = if weights[best] < 1 << 22 { weights[best] } else { 1 << 22 };
+        rate = (rate *% w) >> 22;
+        if rate < 1 << 10 && n > 1 { break };
     }
-    if p.npos == 0 { return t };
+    let teddy = n > 1 && minlen >= 4;
+    if p.npos == 0 && !teddy { return t };
     t.probe = p;
     t.kind = L_SETS;
+    // Every set has its table, one literal too: `find_places` looks each candidate up in it.
+    let x = t.index;
+    x.klen = if minlen < 4 { minlen } else { 4 };
+    for i in 0..n {
+        let key = key_of(s.lit(i), 0, x.klen);
+        x.keys[i & 63] = key;
+        let slot = slot_of(key);
+        loop {
+            let e = x.table[slot & 255];
+            if e == 0 {
+                x.table[slot & 255] = (i +% 1).wrap::<u8>();
+                break
+            };
+            let q = usize::from(e) -% 1;
+            if x.keys[q & 63] == key {
+                while x.next[q & 63] != 0 { q = usize::from(x.next[q & 63]) -% 1 }
+                x.next[q & 63] = (i +% 1).wrap::<u8>();
+                break
+            };
+            slot +%= 1;
+        }
+    }
+    t.index = x;
+    if teddy {
+        // Teddy where the places leave candidates common and its fingerprint makes them
+        // rarer by `TEDDY_GAIN`, each estimate a start's chance of passing, times 2^22.
+        let (td, fingerprint) = teddy_of(s);
+        let placed: u64 = 1 << 22;
+        for k in 0..3usize {
+            if k < p.npos {
+                let w = weights[p.pos[k] & 15];
+                placed = (placed *% (if w < 1 << 22 { w } else { 1 << 22 })) >> 22;
+            }
+        }
+        if p.npos == 0 || placed > TEDDY_ABOVE && fingerprint *% TEDDY_GAIN < placed {
+            t.teddy = td;
+            t.kind = L_TEDDY;
+        }
+    };
     t
 }
+
+// Teddy's round costs about 1.4 instructions a byte at x86-64-v3, the places' 0.3 to 1: it
+// pays where the places' estimate passes one start in sixteen (alternate-casei-ru's place
+// estimates a sixth, Teddy a three-hundredth: 7.98 to 4.83 instructions a byte; alternate-en's
+// places a 44th, where Teddy ran 1.58 to the places' 1.20).
+const TEDDY_ABOVE: u64 = 1 << 18;
+const TEDDY_GAIN: u64 = 4;
+
+fn teddy_none() -> Teddy {
+    let z = Simd::<u8, 32>::splat(0);
+    Teddy { lo0: z, lo1: z, lo2: z, lo3: z, hi0: z, hi1: z, hi2: z, hi3: z }
+}
+
+// The literals' Teddy, each two-byte prefix in its own bucket while there are eight, then in
+// turn (aho-corasick groups its patterns the same way), and the chance (times 2^22) that a
+// start passes it, by `weight`: over the buckets, the product over the four bytes of the
+// weight of the bytes passing there.
+fn teddy_of<r>(s: &Seq in r) -> (Teddy, u64) {
+    let lo = [0u8; 64];
+    let hi = [0u8; 64];
+    let keys = [0u32; 64];
+    let nkeys: usize = 0;
+    for i in 0..s.len() {
+        let l = s.lit(i);
+        let key = key_of(l, 0, 2);
+        let q: usize = 0;
+        while q < nkeys && keys[q & 63] != key { q +%= 1 }
+        if q == nkeys {
+            keys[q & 63] = key;
+            nkeys +%= 1;
+        };
+        let bit = BUCKET[q & 7];
+        for j in 0..4usize {
+            let c = at8(l, j);
+            lo[(j *% 16 +% usize::from(c & 15)) & 63] |= bit;
+            hi[(j *% 16 +% usize::from(c >> 4)) & 63] |= bit;
+        }
+    }
+    // Each bucket's weight at each of the four bytes, from the nibble pairs both tables set:
+    // a few pairs a byte, where testing every byte for every bucket took 8192 rounds (300,000
+    // interpreter steps, a third of the test suite's budget for a program).
+    let ws = [0u64; 32];
+    for j in 0..4usize {
+        for a in 0..16usize {
+            let l = lo[(j *% 16 +% a) & 63];
+            if l == 0 { continue };
+            for h in 0..16usize {
+                let m = l & hi[(j *% 16 +% h) & 63];
+                if m == 0 { continue };
+                let w = weight((h << 4 | a).wrap::<u8>());
+                for b in 0..8usize { if m & BUCKET[b & 7] != 0 { ws[(b *% 4 +% j) & 31] +%= w } }
+            }
+        }
+    }
+    let chance: u64 = 0;
+    for b in 0..8usize {
+        let r: u64 = 1 << 22;
+        for j in 0..4usize {
+            let w = ws[(b *% 4 +% j) & 31];
+            r = (r *% (if w < 1 << 22 { w } else { 1 << 22 })) >> 22;
+        }
+        chance +%= r;
+    }
+    // Each table twice, a 32-lane vector `lookup16` takes whole (a 16-lane one would be
+    // broadcast to 32 again in every round).
+    let lo2 = [0u8; 128];
+    let hi2 = [0u8; 128];
+    for k in 0..128usize {
+        let at = ((k >> 5) << 4 | k & 15) & 63;
+        lo2[k] = lo[at];
+        hi2[k] = hi[at];
+    }
+    let t = Teddy {
+        lo0: Simd::<u8, 32>::load(&lo2, 0),
+        lo1: Simd::<u8, 32>::load(&lo2, 32),
+        lo2: Simd::<u8, 32>::load(&lo2, 64),
+        lo3: Simd::<u8, 32>::load(&lo2, 96),
+        hi0: Simd::<u8, 32>::load(&hi2, 0),
+        hi1: Simd::<u8, 32>::load(&hi2, 32),
+        hi2: Simd::<u8, 32>::load(&hi2, 64),
+        hi3: Simd::<u8, 32>::load(&hi2, 96),
+    };
+    (t, chance)
+}
+
+const BUCKET: [u8; 8] = [1, 2, 4, 8, 16, 32, 64, 128];
 
 impl Lits {
     fn lit(&self, i: usize) -> &[u8] {
@@ -4473,8 +6067,10 @@ impl Lits {
         self.kind != L_NONE && (self.kind != L_SETS || self.count == 1 || self.minlen >= 3)
     }
 
-    // The end of the first literal, in preference order, that occurs at `p`.
-    fn at(&self, hay: &[u8], p: usize) -> Option<usize> {
+    // The end of the first literal, in preference order, that occurs at `p`, each compared in
+    // turn: `find_pair`'s check, inlined whole into its loop (a call there would have LLVM spill
+    // the round's vectors every round).
+    fn at(&self, hay: &[u8], p: usize) -> Option<usize> with Isa {
         for i in 0..self.ends.len() {
             let l = self.lit(i);
             let e = p +% l.len();
@@ -4483,18 +6079,43 @@ impl Lits {
         None
     }
 
+    // `at` by the table: only the literals whose key is the haystack's at `p`.
+    fn at_key(&self, hay: &[u8], p: usize) -> Option<usize> with Isa {
+        let x = &self.index;
+        let n = hay.len();
+        if p > n || n - p < x.klen { return None };
+        let key = key_of(hay, p, x.klen);
+        let slot = slot_of(key);
+        loop {
+            let e = x.table[slot & 255];
+            if e == 0 { return None };
+            let i = usize::from(e) -% 1;
+            if x.keys[i & 63] == key {
+                loop {
+                    let l = self.lit(i);
+                    let end = p +% l.len();
+                    if let Some(w) = range(hay, p, end) { if w == l { return Some(end) } };
+                    let nx = x.next[i & 63];
+                    if nx == 0 { return None };
+                    i = usize::from(nx) -% 1;
+                }
+            };
+            slot +%= 1;
+        }
+    }
+
     // The leftmost place at or after `from` where a literal occurs, and the end of the first
     // literal there in preference order.
-    fn find(&self, hay: &[u8], from: usize) -> Option<(usize, usize)> {
+    fn find(&self, hay: &[u8], from: usize) -> Option<(usize, usize)> with Isa {
         let n = hay.len();
         if from >= n { return None };
         let i = if self.kind == L_BYTE1 {
-            scan::find(hay, from, self.c0)
+            scan::find_in(hay, from, self.c0)
         } else if self.kind == L_BYTE2 {
-            scan::find2(hay, from, self.c0, self.c1)
+            scan::find2_in(hay, from, self.c0, self.c1)
         } else if self.kind == L_BYTE3 {
-            scan::find3(hay, from, self.c0, self.c1, self.c2)
-        } else if self.kind == L_SETS {
+            scan::find3_in(hay, from, self.c0, self.c1, self.c2)
+        } else if self.kind == L_SETS || self.kind == L_TEDDY {
             return self.find_sets(hay, from)
         } else {
             n
@@ -4502,25 +6123,63 @@ impl Lits {
         if i < n { Some((i, i +% 1)) } else { None }
     }
 
-    fn find_sets(&self, hay: &[u8], from: usize) -> Option<(usize, usize)> {
+    // L_SETS: two places of one byte each by `find_pair`, which inlines into `find`; else
+    // `find_wide`, which holds a search for each shape of place and stays out of line (inlined,
+    // it leaves `find` too large to take `find_pair`, whose loop then loses its registers).
+    // L_TEDDY: `find_teddy`.
+    fn find_sets(&self, hay: &[u8], from: usize) -> Option<(usize, usize)> with Isa {
         let n = hay.len();
         let m = self.minlen;
         if m > n { return None };
         let last = n -% m;
+        if self.kind == L_TEDDY { return self.find_teddy(hay, from, last) };
         let p = self.probe;
         if p.npos == 2 && p.nset[0] == 1 && p.nset[1] == 1 {
             return self.find_pair(hay, from, last, p.pos[0], p.set0[0], p.pos[1], p.set1[0])
         };
+        self.find_wide(hay, from, last)
+    }
+
+    // The leftmost candidate from `from` to `last` where a literal occurs, by `Teddy`: 64
+    // starts a round, two windows of 32 ORed and tested once, each start a window's lane holds
+    // a bucket in looked up by `at_key`. The last starts, whose loads would pass the end, go 64
+    // at a time over a copy of their bytes, zeros past the end.
+    fn find_teddy(&self, hay: &[u8], from: usize, last: usize) -> Option<(usize, usize)> with Isa {
+        let n = hay.len();
+        let t = self.teddy;
         let i = from;
+        if 67 <= n {
+            while i <= n - 67 {
+                let a = t.starts32(hay, i);
+                let b = t.starts32(hay, i + 32);
+                let none = (a | b).simd_eq(Simd::splat(0)).all();
+                if !none {
+                    let mask = !zeros64(a, b);
+                    while mask != 0 {
+                        let c = i +% mask.trailing_zeros().wrap::<usize>();
+                        if c > last { return None };
+                        if let Some(e) = self.at_key(hay, c) { return Some((c, e)) };
+                        mask &= mask -% 1;
+                    }
+                };
+                i += 64;
+            }
+        };
         while i <= last {
-            let acc = place(hay, i +% p.pos[0], &p.set0, p.nset[0]);
-            if p.npos > 1 { acc = acc | place(hay, i +% p.pos[1], &p.set1, p.nset[1]) };
-            if p.npos > 2 { acc = acc | place(hay, i +% p.pos[2], &p.set2, p.nset[2]) };
-            let mask = acc.simd_eq(Simd::splat(0)).to_bits();
+            let (lo, hi) = (block_at(hay, i), block_at(hay, i +% 64));
+            let buf = [0u8; 128];
+            let w = &mut buf[..];
+            if 128 <= w.len() {
+                Simd::store(w, 0, lo);
+                Simd::store(w, 64, hi);
+            };
+            let rest = &buf[..];
+            let mask: u64 = 0;
+            if 67 <= rest.len() { mask = !zeros64(t.starts32(rest, 0), t.starts32(rest, 32)) };
             while mask != 0 {
                 let c = i +% mask.trailing_zeros().wrap::<usize>();
                 if c > last { return None };
-                if let Some(e) = self.at(hay, c) { return Some((c, e)) };
+                if let Some(e) = self.at_key(hay, c) { return Some((c, e)) };
                 mask &= mask -% 1;
             }
             i +%= 64;
@@ -4528,7 +6187,151 @@ impl Lits {
         None
     }
 
-    // One literal by two of its bytes, `b0` at `o0` and `b1` at `o1` of a candidate.
+    // L_SETS but the pair: `find_places`, every place's bytes padded to as many as the widest
+    // one's, two, four or eight.
+    fn find_wide(&self, hay: &[u8], from: usize, last: usize) -> Option<(usize, usize)> with Isa {
+        let p = self.probe;
+        let w: usize = 0;
+        let folded = false;
+        for k in 0..3usize {
+            if k < p.npos && p.nset[k] > w { w = p.nset[k] };
+            if k < p.npos && p.fold[k] != 0 { folded = true };
+        }
+        if folded {
+            let f = p.fold;
+            let a = Fold8 { f: f[0], s: p.set0 };
+            let b = Fold8 { f: f[1], s: p.set1 };
+            let c = Fold8 { f: f[2], s: p.set2 };
+            self.by_places(hay, from, last, a, b, c)
+        } else if w <= 2 {
+            self.by_places(hay, from, last, Set2 { s: p.set0 }, Set2 { s: p.set1 }, Set2 {
+                s: p.set2,
+            })
+        } else if w <= 4 {
+            self.by_places(hay, from, last, Set4 { s: p.set0 }, Set4 { s: p.set1 }, Set4 {
+                s: p.set2,
+            })
+        } else {
+            self.by_places(hay, from, last, Set8 { s: p.set0 }, Set8 { s: p.set1 }, Set8 {
+                s: p.set2,
+            })
+        }
+    }
+
+    // `find_places` with the probe's places, `Every` for those it has not.
+    fn by_places<M: Member + copy>(
+        &self,
+        hay: &[u8],
+        from: usize,
+        last: usize,
+        a: M,
+        b: M,
+        c: M,
+    ) -> Option<(usize, usize)> with Isa {
+        let k = self.probe.npos;
+        if k >= 3 {
+            self.find_places(hay, from, last, a, b, c)
+        } else if k == 2 {
+            self.find_places(hay, from, last, a, b, Every {})
+        } else {
+            self.find_places(hay, from, last, a, Every {}, Every {})
+        }
+    }
+
+    // The leftmost candidate from `from` to `last` where a literal occurs, by places `a`, `b`
+    // and `c` at the probe's offsets. As `find_pair`: the candidates are three streams of one
+    // length, searched 128 a round with no bounds test inside it, each place's compares ORed
+    // and the places ANDed in each of four 32-byte windows, the windows ORed and tested once,
+    // and the exact masks taken only on a hit. The last candidates go 64 at a time.
+    fn find_places<A: Member + copy, B: Member + copy, C: Member + copy>(
+        &self,
+        hay: &[u8],
+        from: usize,
+        last: usize,
+        a: A,
+        b: B,
+        c: C,
+    ) -> Option<(usize, usize)> with Isa {
+        let n = hay.len();
+        let p = self.probe;
+        let o0 = p.pos[0];
+        let o1 = if p.npos > 1 { p.pos[1] } else { o0 };
+        let o2 = if p.npos > 2 { p.pos[2] } else { o0 };
+        let i = from;
+        if o0 < n && o1 < n && o2 < n {
+            let s0 = &hay[o0..n];
+            let s1 = &hay[o1..n];
+            let s2 = &hay[o2..n];
+            let m = if s0.len() < s1.len() { s0.len() } else { s1.len() };
+            let m = if s2.len() < m { s2.len() } else { m };
+            if 128 <= m {
+                while i <= m - 128 {
+                    // A place at a time over the four windows, so only one place's bytes are
+                    // held in registers.
+                    let x0 = a.miss32(Simd::<u8, 32>::load(s0, i));
+                    let x1 = a.miss32(Simd::<u8, 32>::load(s0, i + 32));
+                    let x2 = a.miss32(Simd::<u8, 32>::load(s0, i + 64));
+                    let x3 = a.miss32(Simd::<u8, 32>::load(s0, i + 96));
+                    let x0 = x0 | b.miss32(Simd::<u8, 32>::load(s1, i));
+                    let x1 = x1 | b.miss32(Simd::<u8, 32>::load(s1, i + 32));
+                    let x2 = x2 | b.miss32(Simd::<u8, 32>::load(s1, i + 64));
+                    let x3 = x3 | b.miss32(Simd::<u8, 32>::load(s1, i + 96));
+                    let x0 = x0 | c.miss32(Simd::<u8, 32>::load(s2, i));
+                    let x1 = x1 | c.miss32(Simd::<u8, 32>::load(s2, i + 32));
+                    let x2 = x2 | c.miss32(Simd::<u8, 32>::load(s2, i + 64));
+                    let x3 = x3 | c.miss32(Simd::<u8, 32>::load(s2, i + 96));
+                    if umin(umin(x0, x1), umin(x2, x3)).simd_eq(Simd::splat(0)).any() {
+                        // A window's mask at a time: two windows' masks joined into one are a
+                        // shuffle of `i1`s, which the x86-64 baseline takes byte by byte.
+                        let h: usize = 0;
+                        while h < 4 {
+                            let x = if h == 0 {
+                                x0
+                            } else if h == 1 {
+                                x1
+                            } else if h == 2 {
+                                x2
+                            } else {
+                                x3
+                            };
+                            let mask = x.simd_eq(Simd::splat(0)).to_bits();
+                            while mask != 0 {
+                                let at = i +% h *% 32 +% mask.trailing_zeros().wrap::<usize>();
+                                if at > last { return None };
+                                if let Some(e) = self.at_key(hay, at) { return Some((at, e)) };
+                                mask &= mask -% 1;
+                            }
+                            h +%= 1;
+                        }
+                    };
+                    i += 128;
+                }
+            };
+        };
+        while i <= last {
+            let x = a.miss64(hay, i +% o0) | b.miss64(hay, i +% o1) | c.miss64(hay, i +% o2);
+            let mask = x.simd_eq(Simd::splat(0)).to_bits();
+            while mask != 0 {
+                let at = i +% mask.trailing_zeros().wrap::<usize>();
+                if at > last { return None };
+                if let Some(e) = self.at_key(hay, at) { return Some((at, e)) };
+                mask &= mask -% 1;
+            }
+            i +%= 64;
+        }
+        None
+    }
+
+    // One literal by two of its bytes, `b0` at `o0` and `b1` at `o1` of a candidate. The
+    // candidate starts are two streams of one length, `a[i] == b0` and `b[i] == b1`, searched 128
+    // starts a round with no bounds test inside it: four 32-byte windows of each stream,
+    // `(x ^ b0) | (y ^ b1)` zero exactly where both bytes are, their lane-wise minimum tested by
+    // one compare and one mask, and the exact masks taken only on a hit. A round is then XORs, ORs
+    // and minimums, which the x86-64 core measured issues at twice the rate of compares (bench/regex
+    // results.md, 2026-12-11). The first round starts at `from`; the rest start where `a`'s loads
+    // are 32-byte aligned, so that only `b`'s cross cache lines, re-testing under 32 starts, and
+    // the answer is the same wherever that is. The last starts, fewer than 128 and their loads
+    // near the end, go 64 at a time.
     fn find_pair(
         &self,
         hay: &[u8],
@@ -4538,12 +6341,44 @@ impl Lits {
         b0: u8,
         o1: usize,
         b1: u8,
-    ) -> Option<(usize, usize)> {
+    ) -> Option<(usize, usize)> with Isa {
+        let n = hay.len();
         let i = from;
+        if o0 < n && o1 < n {
+            let a = &hay[o0..n];
+            let b = &hay[o1..n];
+            let m = if a.len() < b.len() { a.len() } else { b.len() };
+            let v0 = Simd::<u8, 32>::splat(b0);
+            let v1 = Simd::<u8, 32>::splat(b1);
+            if 128 <= m && i <= m - 128 {
+                let aligned = a.align_offset(32);
+                loop {
+                    // The round at `i` holds a candidate, or is the search's first.
+                    let x0 = pair_window(a, b, i, v0, v1);
+                    let x1 = pair_window(a, b, i + 32, v0, v1);
+                    let x2 = pair_window(a, b, i + 64, v0, v1);
+                    let x3 = pair_window(a, b, i + 96, v0, v1);
+                    let h: usize = 0;
+                    while h < 2 {
+                        let mask = if h == 0 { zeros64(x0, x1) } else { zeros64(x2, x3) };
+                        while mask != 0 {
+                            let c = i +% h *% 64 +% mask.trailing_zeros().wrap::<usize>();
+                            if c > last { return None };
+                            if let Some(e) = self.at(hay, c) { return Some((c, e)) };
+                            mask &= mask -% 1;
+                        }
+                        h +%= 1;
+                    }
+                    // Back to the last aligned start, under 32 behind, after the first round.
+                    i += 128;
+                    i -%= (i -% aligned) & 31;
+                    while i <= m - 128 && !pair_round(a, b, i, v0, v1) { i += 128 }
+                    if i > m - 128 { break };
+                }
+            };
+        };
         while i <= last {
-            // A lane is zero where both bytes are there: one compare and one mask a block. The
-            // loads are proved inside `hay` but near its end.
-            let n = hay.len();
+            // The loads are proved inside `hay` but near its end.
             let j0 = i +% o0;
             let j1 = i +% o1;
             let x = if 64 <= n && j0 <= n - 64 {
@@ -4571,19 +6406,160 @@ impl Lits {
     }
 }
 
-// The 64 bytes of `hay` from `at` (0 past its end), each zero where it is one of the first `m`
-// bytes of `set`, and not zero elsewhere.
-fn place(hay: &[u8], at: usize, set: &[u8; 8], m: usize) -> Simd<u8, 64> {
-    let n = hay.len();
-    let v = if 64 <= n && at <= n - 64 {
-        Block::load(hay, at).v
-    } else {
-        Block::load_tail(hay, at, 0).v
-    };
-    let zero = Simd::<u8, 64>::splat(0);
-    let acc = v ^ Simd::splat(set[0]);
-    for q in 1..8usize { if q < m { acc = v.simd_eq(Simd::splat(set[q])).select(zero, acc) } }
+// The 32 candidate starts from `i` of `find_pair`'s streams, each lane zero where both bytes are.
+fn pair_window(
+    a: &[u8],
+    b: &[u8],
+    i: usize,
+    v0: Simd<u8, 32>,
+    v1: Simd<u8, 32>,
+) -> Simd<u8, 32> with Isa requires i + 32 <= a.len() && i + 32 <= b.len() {
+    (Simd::<u8, 32>::load(a, i) ^ v0) | (Simd::<u8, 32>::load(b, i) ^ v1)
+}
+
+// Whether one of the 128 candidate starts from `i` of `find_pair`'s streams holds both bytes: the
+// four windows' lane-wise minimum, tested by one compare and one mask.
+fn pair_round(a: &[u8], b: &[u8], i: usize, v0: Simd<u8, 32>, v1: Simd<u8, 32>) -> Bool with
+    Isa requires i + 128 <= a.len() && i + 128 <= b.len() {
+    let x0 = pair_window(a, b, i, v0, v1);
+    let x1 = pair_window(a, b, i + 32, v0, v1);
+    let x2 = pair_window(a, b, i + 64, v0, v1);
+    let x3 = pair_window(a, b, i + 96, v0, v1);
+    umin(umin(x0, x1), umin(x2, x3)).simd_eq(Simd::splat(0)).any()
+}
+
+// The lane-wise unsigned minimum, which LLVM selects as `pminub`/`umin`.
+fn umin(x: Simd<u8, 32>, y: Simd<u8, 32>) -> Simd<u8, 32> with Isa {
+    x.simd_lt(y).select(x, y)
+}
+
+// The zero lanes of `x` then `y`, bit `k` lane `k` of `x` and bit `32 + k` lane `k` of `y`.
+fn zeros64(x: Simd<u8, 32>, y: Simd<u8, 32>) -> u64 with Isa {
+    let z = Simd::<u8, 32>::splat(0);
+    x.simd_eq(z).to_bits() | (y.simd_eq(z).to_bits() << 32)
+}
+
+// A place of `find_places`: each lane 0 where it holds one of the place's bytes once ORed with
+// its fold, not 0 elsewhere. Lane values, not masks: places and windows then combine by OR and
+// minimum, and a mask comes only of the one compare with 0, which leaves LLVM no vector of
+// `i1` to keep (the x86-64 baseline holds one a lane a byte).
+trait Member {
+    // The lanes of a window of 32.
+    fn miss32(&self, x: Simd<u8, 32>) -> Simd<u8, 32> with Isa;
+    // The lanes of the 64 bytes of `hay` from `at`, 0 past its end.
+    fn miss64(&self, hay: &[u8], at: usize) -> Simd<u8, 64> with Isa;
+}
+
+// A place the probe has not: every lane, and no load.
+struct Every: copy forget {}
+
+// A place of up to two, four or eight bytes, `s` its bytes padded with the first.
+struct Set2: copy forget {
+    s: [u8; 8],
+}
+
+struct Set4: copy forget {
+    s: [u8; 8],
+}
+
+struct Set8: copy forget {
+    s: [u8; 8],
+}
+
+// A place of up to eight bytes that a byte ORed with `f` must be one of.
+struct Fold8: copy forget {
+    f: u8,
+    s: [u8; 8],
+}
+
+impl Member for Every {
+    fn miss32(&self, _x: Simd<u8, 32>) -> Simd<u8, 32> with Isa {
+        Simd::splat(0)
+    }
+
+    fn miss64(&self, _hay: &[u8], _at: usize) -> Simd<u8, 64> with Isa {
+        Simd::splat(0)
+    }
+}
+
+impl Member for Set2 {
+    fn miss32(&self, x: Simd<u8, 32>) -> Simd<u8, 32> with Isa {
+        among32(x, &self.s, 2)
+    }
+
+    fn miss64(&self, hay: &[u8], at: usize) -> Simd<u8, 64> with Isa {
+        among64(block_at(hay, at), &self.s, 2)
+    }
+}
+
+impl Member for Set4 {
+    fn miss32(&self, x: Simd<u8, 32>) -> Simd<u8, 32> with Isa {
+        among32(x, &self.s, 4)
+    }
+
+    fn miss64(&self, hay: &[u8], at: usize) -> Simd<u8, 64> with Isa {
+        among64(block_at(hay, at), &self.s, 4)
+    }
+}
+
+impl Member for Set8 {
+    fn miss32(&self, x: Simd<u8, 32>) -> Simd<u8, 32> with Isa {
+        among32(x, &self.s, 8)
+    }
+
+    fn miss64(&self, hay: &[u8], at: usize) -> Simd<u8, 64> with Isa {
+        among64(block_at(hay, at), &self.s, 8)
+    }
+}
+
+impl Member for Fold8 {
+    fn miss32(&self, x: Simd<u8, 32>) -> Simd<u8, 32> with Isa {
+        among32(x | Simd::splat(self.f), &self.s, 8)
+    }
+
+    fn miss64(&self, hay: &[u8], at: usize) -> Simd<u8, 64> with Isa {
+        among64(block_at(hay, at) | Simd::splat(self.f), &self.s, 8)
+    }
+}
+
+// `x` with each lane that is one of the first `k` bytes of `s` 0, and no other: an XOR with the
+// first, then a compare and an and-not for each other.
+fn among32(x: Simd<u8, 32>, s: &[u8; 8], k: usize) -> Simd<u8, 32> with Isa {
+    let acc = x ^ Simd::splat(s[0]);
+    for q in 1..8usize {
+        if q < k { acc = x.simd_eq(Simd::splat(s[q])).select(Simd::splat(0), acc) }
+    }
     acc
+}
+
+fn among64(x: Simd<u8, 64>, s: &[u8; 8], k: usize) -> Simd<u8, 64> with Isa {
+    let acc = x ^ Simd::splat(s[0]);
+    for q in 1..8usize {
+        if q < k { acc = x.simd_eq(Simd::splat(s[q])).select(Simd::splat(0), acc) }
+    }
+    acc
+}
+
+// The 64 bytes of `hay` from `at`, 0 past its end.
+fn block_at(hay: &[u8], at: usize) -> Simd<u8, 64> with Isa {
+    let n = hay.len();
+    if 64 <= n && at <= n - 64 { Block::load(hay, at).v } else { Block::load_tail(hay, at, 0).v }
+}
+
+impl Teddy {
+    // The 32 starts from `i` of `hay`: lane `k` the buckets whose fingerprint the four bytes
+    // from `i + k` pass.
+    fn starts32(&self, hay: &[u8], i: usize) -> Simd<u8, 32> with Isa requires i + 35 <= hay.len() {
+        let x0 = Simd::<u8, 32>::load(hay, i);
+        let x1 = Simd::<u8, 32>::load(hay, i + 1);
+        let x2 = Simd::<u8, 32>::load(hay, i + 2);
+        let x3 = Simd::<u8, 32>::load(hay, i + 3);
+        let a = x0.lookup16(self.lo0) & (x0 >> 4).lookup16(self.hi0);
+        let b = x1.lookup16(self.lo1) & (x1 >> 4).lookup16(self.hi1);
+        let c = x2.lookup16(self.lo2) & (x2 >> 4).lookup16(self.hi2);
+        let d = x3.lookup16(self.lo3) & (x3 >> 4).lookup16(self.hi3);
+        a & b & c & d
+    }
 }
 
 impl<r> Builder in r {
@@ -4949,6 +6925,8 @@ fn new_comp<r>(reverse: Bool) -> Comp in r with Alloc in r {
         pending: Buf::new(),
         keys: Buf::new(),
         vals: Buf::new(),
+        copies: Buf::new(),
+        copy_of: Buf::new(),
     }
 }
 
@@ -4967,8 +6945,67 @@ fn compile_nfa<r>(b: &Builder in r, h: u32, reverse: Bool) -> Result<Nfa in r, U
     let m = c.state(S_MATCH, 0, 0)?;
     c.patch(f.exit, m);
     c.nfa.start = f.start;
-    let Comp { nfa, reverse: _, size: _, seqs: _, nodes: _, pending: _, keys: _, vals: _ } = c;
+    let Comp { nfa, reverse: _, size: _, seqs: _, nodes: _, pending: _, keys: _, vals: _, copies: _, copy_of: _ } = c;
+    skip_empties(&mut nfa);
     Ok(nfa)
+}
+
+// Points every way on past the empty states, as regex-automata's NFA builder drops them: no
+// closure visits one (they stay, unreached, so no id moves). Each empty state's own way on is
+// first taken past the empties after it, so every other way is one look.
+fn skip_empties<r>(nfa: &mut Nfa in r) {
+    let n = nfa.states.len();
+    for i in 0..n {
+        let s = nfa.states[i];
+        if s.kind == S_EMPTY {
+            nfa.states[i] = State { kind: S_EMPTY, a: s.a, b: past_empties(&nfa.states, s.b) }
+        }
+    }
+    for i in 0..n {
+        let s = nfa.states[i];
+        let a = if s.kind == S_SPLIT || s.kind == S_RSPLIT {
+            through(&nfa.states, s.a)
+        } else {
+            s.a
+        };
+        let b = if s.kind == S_SPARSE
+            || s.kind == S_UNION
+            || s.kind == S_MATCH
+            || s.kind == S_FAIL
+        {
+            s.b
+        } else {
+            through(&nfa.states, s.b)
+        };
+        nfa.states[i] = State { kind: s.kind, a, b };
+    }
+    for i in 0..nfa.trans.len() {
+        let t = nfa.trans[i];
+        let next = through(&nfa.states, tr_next(t));
+        if next != tr_next(t) {
+            nfa.trans[i] = tr_pack(u32::from(tr_lo(t)), u32::from(tr_hi(t)), next)
+        }
+    }
+    for i in 0..nfa.alts.len() { nfa.alts[i] = through(&nfa.states, nfa.alts[i]) }
+    nfa.start = through(&nfa.states, nfa.start);
+}
+
+// The first state from `id` on that is not empty; a cycle of empty states (which no pattern
+// makes) is left as it is.
+fn past_empties(states: &Buf<State>, id: u32) -> u32 {
+    let x = id;
+    for _ in 0..states.len() {
+        let s = state_at(states, x);
+        if s.kind != S_EMPTY { return x };
+        x = s.b;
+    }
+    id
+}
+
+// `id`, or where an empty state `id` goes once `skip_empties` took it past the others.
+fn through(states: &Buf<State>, id: u32) -> u32 {
+    let s = state_at(states, id);
+    if s.kind == S_EMPTY { s.b } else { id }
 }
 
 // The position of byte `at` of `pat` (UTF-8 before it).
@@ -4991,6 +7028,18 @@ fn position_of(pat: &[u8], at: usize) -> Position {
 
 // ── The API ─────────────────────────────────────────────────────────────────────────────────
 
+/// The engines that answer capture groups, fastest first (regex-automata's `dfa::onepass` and
+/// `nfa::thompson::pikevm`): a regex uses the first it can build, and each answers the same
+/// groups. [`Regex::with_engine`] starts the choice further down.
+pub enum CaptureEngine: copy {
+    /// The one-pass DFA: a table read a byte, for a pattern whose anchored search never has
+    /// two ways to go on over one byte (`(\w+)=(\d+)`; not `(a*)(a*)`), with at most 16
+    /// groups beside the whole match and no `\b{start}` or its kin.
+    OnePassDfa,
+    /// The Pike VM: every pattern, every haystack.
+    PikeVm,
+}
+
 /// A compiled regular expression with its search caches: the regex crate's
 /// `regex::bytes::Regex`. Searches take `&mut self`, as the lazy DFAs fill their caches as
 /// haystacks need them, and allocate nothing; `clone` gives another thread its own.
@@ -5003,6 +7052,8 @@ pub struct Regex {
     rev: Dfa,
     // The reverse DFA of the part before the inner literals (empty when `prog.inner` is).
     inner: Dfa,
+    // The one-pass DFA, for a one-pass pattern with groups or a Unicode word boundary.
+    onepass: Option<OnePass>,
     pike: Pike,
 }
 
@@ -5050,11 +7101,20 @@ impl Clone for Nfa = DeriveClone;
 impl Clone for Dfa = DeriveClone;
 impl Clone for Pike = DeriveClone;
 impl Clone for Threads = DeriveClone;
+impl Clone for FirstBytes = CopyClone;
+impl Clone for Looks = CopyClone;
 impl Clone for SparseSet = DeriveClone;
 impl Clone for Stack = DeriveClone;
+impl Clone for OnePass = DeriveClone;
+impl Clone for PairOfByte = CopyClone;
 impl Clone for State = CopyClone;
 impl Clone for Lits = DeriveClone;
 impl Clone for Probe = CopyClone;
+impl Clone for Teddy = CopyClone;
+impl Clone for Index = CopyClone;
+impl Clone for ByteClasses = CopyClone;
+impl Clone for ByteFlags = CopyClone;
+impl Clone for Columns = CopyClone;
 
 impl Eq for Match {
     fn eq(&self, other: &Match) -> Bool {
@@ -5114,6 +7174,16 @@ impl<r> Regex in r {
     /// crate's, word for word; a pattern that is not UTF-8 is a syntax error at its first bad
     /// byte. The caches the searches use are made here, sized by the program.
     pub fn new(pattern: &[u8]) -> Result<Regex in r, Error in r> with Alloc in r {
+        Regex::with_engine(pattern, OnePassDfa)
+    }
+
+    /// [`Regex::new`] with the capture groups answered by `first` or an engine after it in
+    /// [`CaptureEngine`]'s order, as regex-automata's `meta::Config::onepass` turns the one-pass
+    /// DFA off. Every choice answers the same matches and groups: this is for measuring an
+    /// engine and for testing one against another.
+    pub fn with_engine(pattern: &[u8], first: CaptureEngine) -> Result<Regex in r, Error in r> with
+        Alloc in r,
+    {
         let ok = valid_up_to(pattern);
         if ok < pattern.len() {
             let p = position_of(pattern, ok);
@@ -5144,6 +7214,9 @@ impl<r> Regex in r {
             hkids: Buf::new(),
             ranges: Buf::new(),
             classes: Buf::new(),
+            perl: [0; 16],
+            folded: [0; 128],
+            multiplied: false,
         };
         let h = match b.tr(&p, root) {
             Ok(x) => x,
@@ -5151,15 +7224,19 @@ impl<r> Regex in r {
         };
         let h = b.add(Cap(0, h));
         // What each class costs compiled, at least, to refuse a program far over the limit
-        // before building it: a class of scalars past ASCII takes a state a range or more.
-        let costs: Buf<usize> in r = Buf::with_capacity(b.classes.len());
-        for c in 0..b.classes.len() {
-            let d = class_at(&b.classes, c.wrap::<u32>());
-            let n = usize::from(d.len);
-            costs.push(if n < 2 { STATE_BYTES } else { STATE_BYTES *| 2 +| TRANS_BYTES *| n });
-        }
-        let probe: Comp in r = new_comp(false);
-        if probe.cost(&b, &costs, h) > SIZE_LIMIT { return Err(too_big()) };
+        // before building it: a class of scalars past ASCII takes a state a range or more. Only
+        // a repetition that compiles its part more than once can take a program far past the
+        // limit; else compiling stops at it.
+        if b.multiplied {
+            let costs: Buf<usize> in r = Buf::with_capacity(b.classes.len());
+            for c in 0..b.classes.len() {
+                let d = class_at(&b.classes, c.wrap::<u32>());
+                let n = usize::from(d.len);
+                costs.push(if n < 2 { STATE_BYTES } else { STATE_BYTES *| 2 +| TRANS_BYTES *| n });
+            }
+            let probe: Comp in r = new_comp(false);
+            if probe.cost(&b, &costs, h) > SIZE_LIMIT { return Err(too_big()) };
+        };
         let Ok(fwd) = compile_nfa(&b, h, false) else { return Err(too_big()) };
         let Ok(rev) = compile_nfa(&b, h, true) else { return Err(too_big()) };
         let groups = usize::from(p.capture_index) +% 1;
@@ -5202,11 +7279,21 @@ impl<r> Regex in r {
             mark_range(&mut bound, 0x61, 0x7A);
             mark_range(&mut bound, 0x80, 0xFF);
         };
-        let byte_class: Buf<u32> in r = Buf::with_capacity(256);
-        let id: u32 = 0;
+        if looks & UNICODE_WORD_LOOKS != 0 {
+            // A DFA that decodes characters (`Dfa::compute`) holds their bytes as the
+            // first of each class it read, so a class keeps apart the bytes a character's
+            // word-ness or form tells apart: each continuation byte and each lead of three or
+            // four bytes; the two-byte leads of WORD_BITS rows that differ (row `w` is lead
+            // 0xC0 + w's); C0 and C1, and F5 to FF, which start no character.
+            for c in 0x7F..0xC2 { bound[c] = true }
+            for c in 0xDF..0xF5 { bound[c] = true }
+            for w in 2..31 { if WORD_BITS[w] != WORD_BITS[w + 1] { bound[0xC0 + w] = true } }
+        };
+        let map = [0u8; 256];
+        let count: usize = 0;
         for i in 0..256 {
-            byte_class.push(id);
-            if bound[i] { id +%= 1 }
+            map[i] = count.wrap::<u8>();
+            if bound[i] { count +%= 1 }
         }
         let tag_start = pre.kind != L_NONE;
         let names: Buf<(u32, u32)> in r = filled_pairs(groups);
@@ -5218,8 +7305,7 @@ impl<r> Regex in r {
         let prog = Prog {
             fwd,
             rev,
-            byte_class,
-            nclasses: usize::from(id),
+            classes: ByteClasses { map, count },
             anchored,
             uword: looks & UNICODE_WORD_LOOKS != 0,
             groups,
@@ -5231,13 +7317,36 @@ impl<r> Regex in r {
         // An exact search runs no automaton: its caches are left empty.
         let none: Nfa in r = empty_nfa();
         let (f, rv) = if exact { (&none, &none) } else { (&prog.fwd, &prog.rev) };
-        let fwd_dfa: Dfa in r = dfa_for(f, prog.nclasses, NFA_FWD, tag_start);
-        let rev_dfa: Dfa in r = dfa_for(rv, prog.nclasses, NFA_REV, false);
-        let inner_dfa: Dfa in r = dfa_for(&prog.inner_rev, prog.nclasses, NFA_INNER, false);
-        let pike: Pike in r = pike_for(f, groups);
+        let fwd_dfa: Dfa in r = dfa_for(f, &prog.classes, NFA_FWD, tag_start);
+        let rev_dfa: Dfa in r = dfa_for(rv, &prog.classes, NFA_REV, false);
+        let inner_dfa: Dfa in r = dfa_for(&prog.inner_rev, &prog.classes, NFA_INNER, false);
+        // regex-automata's `OnePassEngine::new`: without a group or a Unicode word boundary
+        // the lazy DFA answers everything the one-pass DFA would.
+        let onepass: Option<OnePass in r> = match first {
+            OnePassDfa => {
+                if !exact && (groups > 1 || prog.uword) {
+                    onepass_for(&prog.fwd, &prog.classes, groups)
+                } else {
+                    None
+                }
+            },
+            PikeVm => None,
+        };
+        // With a one-pass DFA the Pike VM answers no groups: its threads carry the match's
+        // two slots.
+        let pike: Pike in r = pike_for(f, if onepass.is_some() { 1 } else { groups });
         let pat: Buf<u8> in r = Buf::with_capacity(pattern.len());
         pat.extend_from_bytes(pattern);
-        Ok(Regex { pattern: pat, prog, names, fwd: fwd_dfa, rev: rev_dfa, inner: inner_dfa, pike })
+        Ok(Regex {
+            pattern: pat,
+            prog,
+            names,
+            fwd: fwd_dfa,
+            rev: rev_dfa,
+            inner: inner_dfa,
+            onepass,
+            pike,
+        })
     }
 
     /// An empty set of capture locations for this regex, for [`Regex::captures_read`].
@@ -5270,6 +7379,12 @@ impl Regex {
     /// The pattern this regex was compiled from (Rust's `as_str`).
     pub fn as_bytes(&self) -> &[u8] {
         self.pattern.as_bytes()
+    }
+
+    /// The engine that answers this regex's capture groups: the first of [`CaptureEngine`]'s
+    /// that it could build.
+    pub fn capture_engine(&self) -> CaptureEngine {
+        if self.onepass.is_some() { OnePassDfa } else { PikeVm }
     }
 
     /// The number of capture groups, the whole match (group 0) included (Rust's
@@ -5320,6 +7435,12 @@ impl Regex {
 
     /// [`Regex::shortest_match`] from byte `start`, look-around seeing the bytes before it.
     pub fn shortest_match_at(&mut self, hay: &[u8], start: usize) -> Option<usize> {
+        with Widest { self.shortest_match_in(hay, start) }
+    }
+
+    // `shortest_match_at` at the caller's level: every search below holds `Isa`, so the
+    // literal and DFA loops are compiled per level and `Widest` is installed once a search.
+    fn shortest_match_in(&mut self, hay: &[u8], start: usize) -> Option<usize> with Isa {
         if start > hay.len() { return None };
         if self.prog.exact {
             return match self.prog.pre.find(hay, start) {
@@ -5365,6 +7486,11 @@ impl Regex {
     /// (skipping to each candidate of the prefix literals, if any) and the reverse DFA where it
     /// starts, or the inner literals are found first and the match grown around them.
     pub fn find_at(&mut self, hay: &[u8], start: usize) -> Option<Match> {
+        with Widest { self.find_in(hay, start) }
+    }
+
+    // `find_at` at the caller's level, as `shortest_match_in`.
+    fn find_in(&mut self, hay: &[u8], start: usize) -> Option<Match> with Isa {
         if start > hay.len() { return None };
         if self.prog.exact {
             let (s, e) = self.prog.pre.find(hay, start)?;
@@ -5376,11 +7502,29 @@ impl Regex {
         let end = match self.fwd.find_fwd(&self.prog, hay, start, false, self.prog.anchored) {
             At(e) => e,
             Nothing => return None,
-            _ => return self.pike_find(hay, start),
+            _ => return self.find_nofail(hay, start),
         };
         match self.rev.find_rev(&self.prog, hay, start, end, false, 0) {
             At(s) => Some(Match { start: s, end }),
-            _ => self.pike_find(hay, start),
+            _ => self.find_nofail(hay, start),
+        }
+    }
+
+    // Where the leftmost-first match from `start` ends, found as `find_at` finds it with no
+    // search for where it starts (regex-automata's `search_half`): the forward DFA alone.
+    fn end_at(&mut self, hay: &[u8], start: usize) -> Option<usize> with Isa {
+        if start > hay.len() { return None };
+        if self.prog.exact {
+            let (_, e) = self.prog.pre.find(hay, start)?;
+            return Some(e)
+        };
+        if self.prog.inner.kind != L_NONE {
+            if let Ok(m) = self.inner_find(hay, start) { return Some(m?.end) }
+        };
+        match self.fwd.find_fwd(&self.prog, hay, start, false, self.prog.anchored) {
+            At(e) => Some(e),
+            Nothing => None,
+            _ => Some(self.find_nofail(hay, start)?.end),
         }
     }
 
@@ -5389,7 +7533,7 @@ impl Regex {
     // where a match starts, and the forward DFA, anchored there, for where it ends. `Err` when
     // the core search must answer: a DFA gave up, or a search would read again what an earlier
     // candidate's did, which could go quadratic.
-    fn inner_find(&mut self, hay: &[u8], start: usize) -> Result<Option<Match>, Unit> {
+    fn inner_find(&mut self, hay: &[u8], start: usize) -> Result<Option<Match>, Unit> with Isa {
         let from = start;
         let min_match_start: usize = 0;
         let min_pre_start: usize = 0;
@@ -5410,7 +7554,15 @@ impl Regex {
         Ok(None)
     }
 
-    fn pike_find(&mut self, hay: &[u8], start: usize) -> Option<Match> {
+    // The match a DFA gave up on (regex-automata's `Core::search_nofail`): an anchored
+    // pattern's by its one-pass DFA when it has one, else by the Pike VM.
+    fn find_nofail(&mut self, hay: &[u8], start: usize) -> Option<Match> {
+        if self.prog.anchored {
+            if let Some(op) = &mut self.onepass {
+                let end = op.search(&mut self.pike.out, hay, start)?;
+                return Some(Match { start, end })
+            }
+        };
         let n = hay.len();
         let end = pike_search(
             &self.prog.fwd,
@@ -5436,7 +7588,10 @@ impl Regex {
         self.captures_read_at(locs, hay, 0)
     }
 
-    /// [`Regex::captures_read`] from byte `start`, look-around seeing the bytes before it.
+    /// [`Regex::captures_read`] from byte `start`, look-around seeing the bytes before it. An
+    /// anchored pattern with a one-pass DFA is searched by it alone; else the match is found
+    /// as [`Regex::find_at`] finds it, and its groups by the first [`CaptureEngine`] that can
+    /// run over it.
     pub fn captures_read_at<s>(
         &mut self,
         locs: &mut CaptureLocations in s,
@@ -5444,34 +7599,66 @@ impl Regex {
         start: usize,
     ) -> Option<Match> {
         locs.clear();
-        let m = self.find_at(hay, start)?;
-        let active = if locs.slots.len() < self.pike.per {
-            locs.slots.len()
-        } else {
-            self.pike.per
-        };
-        if active > 2 {
-            let _ = pike_search(
-                &self.prog.fwd,
-                &mut self.pike,
-                hay,
-                m.start,
-                m.end,
-                true,
-                false,
-                active,
-            );
-            for i in 0..active {
-                if i < locs.slots.len() && i < self.pike.out.len() {
-                    locs.slots[i] = self.pike.out[i]
-                }
-            }
+        if start > hay.len() { return None };
+        let m = match self.onepass_search(locs, hay, start) {
+            Some(found) => found?,
+            None => {
+                let m = self.find_at(hay, start)?;
+                if self.prog.groups > 1 && locs.slots.len() > 2 { self.groups(locs, hay, m) };
+                m
+            },
         };
         if locs.slots.len() >= 2 {
             locs.slots[0] = m.start +% 1;
             locs.slots[1] = m.end +% 1;
         };
         Some(m)
+    }
+
+    // The search of an anchored pattern by its one-pass DFA, groups and all (regex-automata's
+    // `Core::search_slots` skips the lazy DFA for it); `None` when that is not this regex.
+    fn onepass_search<s>(
+        &mut self,
+        locs: &mut CaptureLocations in s,
+        hay: &[u8],
+        start: usize,
+    ) -> Option<Option<Match>> {
+        if !self.prog.anchored { return None };
+        let Some(op) = &mut self.onepass else { return None };
+        Some(match op.search(&mut locs.slots, hay, start) {
+            Some(end) => Some(Match { start, end }),
+            None => {
+                // The thread wrote its slots there on its way to no match.
+                locs.clear();
+                None
+            },
+        })
+    }
+
+    // Writes the explicit groups of the match `m` of `hay`, which a search found, to `locs`.
+    fn groups<s>(&mut self, locs: &mut CaptureLocations in s, hay: &[u8], m: Match) {
+        if let Some(op) = &mut self.onepass {
+            op.resolve(&mut locs.slots, hay, m.start, m.end);
+            return
+        };
+        let active = if locs.slots.len() < self.pike.per {
+            locs.slots.len()
+        } else {
+            self.pike.per
+        };
+        let _ = pike_search(
+            &self.prog.fwd,
+            &mut self.pike,
+            hay,
+            m.start,
+            m.end,
+            true,
+            false,
+            active,
+        );
+        for i in 2..active {
+            if i < locs.slots.len() && i < self.pike.out.len() { locs.slots[i] = self.pike.out[i] }
+        }
     }
 }
 
@@ -5651,6 +7838,34 @@ impl Matches {
         self.at = m.end;
         self.last_end = m.end +% 1;
         Some(m)
+    }
+
+    /// How many matches the walk has left (Rust's `find_iter(..).count()`): each found as
+    /// [`Matches::next`] finds it, but only as far as where it ends, so the search back for
+    /// where it starts never runs. The walk is over after it.
+    pub fn count(&mut self, re: &mut Regex, hay: &[u8]) -> usize {
+        with Widest { self.count_in(re, hay) }
+    }
+
+    // `count` at the caller's level, `Widest` installed once for the whole walk.
+    fn count_in(&mut self, re: &mut Regex, hay: &[u8]) -> usize with Isa {
+        let c: usize = 0;
+        while self.at <= hay.len() {
+            let Some(e) = re.end_at(hay, self.at) else { break };
+            // A match ending where the last one did is empty and starts there.
+            if e +% 1 == self.last_end {
+                let again = e +% 1;
+                self.at = again;
+                if again > hay.len() { break };
+                let Some(e2) = re.end_at(hay, again) else { break };
+                e = e2;
+            };
+            self.at = e;
+            self.last_end = e +% 1;
+            c +%= 1;
+        }
+        self.at = hay.len() +% 1;
+        c
     }
 
     /// The next match of `re` in `hay` with its capture groups written to `locs`, or `None`

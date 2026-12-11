@@ -502,6 +502,23 @@ impl<'p> Checker<'p> {
                     format!("only the prelude's `{}` implements `{f}`{which}: its installation asks the root's `Cpu`, and a capability of `{f}` is the proof that the CPU has it", f.handler()),
                 );
             }
+            // An `Isa` capability selects its holder's instructions, and only the prelude
+            // knows what each of its handlers proved: `Widest`'s level, a feature handler's
+            // feature (W-Root clause 9).
+            if feature.is_none()
+                && h.span.file != FileId::Prelude
+                && self.idx.includes(&h.effect, prelude::ISA)
+            {
+                let which = match h.effect == prelude::ISA {
+                    true => String::new(),
+                    false => format!(", which `{}` includes", h.effect),
+                };
+                self.err(
+                    Rule::Root,
+                    h.span,
+                    format!("only the prelude's `Widest` and `Has…` handlers implement `Isa`{which}: a capability of `Isa` names the instruction set its holder is compiled for"),
+                );
+            }
             for p in &h.fields {
                 self.check_ty_wf(&p.ty, p.ty_span);
             }

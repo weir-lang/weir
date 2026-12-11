@@ -1,0 +1,226 @@
+// std::regex's literal searches over scalar values' encodings (decision 14170: a one-literal
+// pattern whose second byte is rare, `я`, was not found): each scalar as a one-literal pattern
+// `\x{…}`, and with two others as a set, plain and under `(?i)`, placed at several offsets of
+// mixed text and searched, against a search a byte at a time for the leftmost of the literals'
+// encodings. UTF-8 is prefix-free, so the leftmost byte match is the leftmost match; under
+// `(?i)` the text around is caseless (digits, punctuation, `中`, `€`), so no other case of a
+// literal is in it. tests/native.rs `regex_scalars_native` runs it with `full k` for each `k`
+// below 32: every 32nd scalar of one, two, three and four bytes from `k`; as the suite runs it,
+// a few of each length.
+use std::buf::{Buf};
+use std::bytes::{parse_usize, range};
+use std::env::{arg};
+use std::regex::{Regex};
+use std::string::{println};
+use std::test::{assert_eq};
+
+// With `full k`, the part `k` of 32; else `None`.
+fn part() -> Option<u32> with Env, Alloc {
+    let Some(a) = arg(0) else { return None };
+    if a.as_bytes() != b"full" { return None };
+    let Some(k) = arg(1) else { return Some(0) };
+    match parse_usize(k.as_bytes()) {
+        Ok(v) => Some((v % 32).wrap::<u32>()),
+        Err(_e) => Some(0),
+    }
+}
+
+// `u`'s UTF-8, empty for a surrogate or past the last scalar.
+fn encode(u: u32) -> Buf<u8> with Alloc {
+    let out: Buf<u8> = Buf::new();
+    if let Some(c) = char::from_u32(u) {
+        let b = [0u8; 4];
+        let n = c.encode_utf8(&mut b);
+        out.extend_from_bytes(&b[..n]);
+    };
+    out
+}
+
+fn hex_digit(d: u32) -> u8 {
+    if d < 10 { b'0' +% d.wrap::<u8>() } else { b'a' +% (d -% 10).wrap::<u8>() }
+}
+
+// `\x{…}` of `u` onto `p`.
+fn push_escape(p: &mut Buf<u8>, u: u32) with Alloc {
+    p.extend_from_bytes(b"\\x{");
+    let digits = [0u8; 8];
+    let k: usize = 0;
+    let v = u;
+    loop {
+        digits[k & 7] = hex_digit(v % 16);
+        k +%= 1;
+        v = v / 16;
+        if v == 0 || k >= 8 { break };
+    }
+    while k > 0 {
+        k -= 1;
+        p.push(digits[k & 7]);
+    }
+    p.push(b'}');
+}
+
+// The bytes a character starting with `b0` takes.
+fn char_len(b0: u8) -> usize {
+    if b0 < 0x80 { 1 } else if b0 < 0xe0 { 2 } else if b0 < 0xf0 { 3 } else { 4 }
+}
+
+// Whole characters of `fill`, cycled, to at least `at` bytes, then `x`, then more to `len`.
+fn haystack(fill: &[u8], x: &[u8], at: usize, len: usize) -> Buf<u8> with Alloc {
+    let h: Buf<u8> = Buf::new();
+    let f: usize = 0;
+    let placed = false;
+    while h.len() < len || !placed {
+        if !placed && h.len() >= at {
+            h.extend_from_bytes(x);
+            placed = true;
+        } else {
+            let b0 = if f < fill.len() { fill[f] } else { b'.' };
+            let n = char_len(b0);
+            match range(fill, f, f +% n) {
+                Some(w) => h.extend_from_bytes(w),
+                None => h.push(b'.'),
+            }
+            f +%= n;
+            if f >= fill.len() { f = 0 };
+        }
+    }
+    h
+}
+
+// The leftmost start of one of `lits` in `hay` and the end of that literal, a byte at a time.
+fn naive(hay: &[u8], lits: &Buf<Buf<u8>>) -> Option<(usize, usize)> {
+    for i in 0..hay.len() {
+        for k in 0..lits.len() {
+            let l = lits[k].as_bytes();
+            if let Some(w) = range(hay, i, i +% l.len()) {
+                if w == l { return Some((i, i +% l.len())) }
+            };
+        }
+    }
+    None
+}
+
+// The searches of `lits` as one pattern (`(?i)` first when `fold`) over `x` at each of `offs`
+// in `fill`, and how many differ from `naive`.
+fn searches(
+    lits: &Buf<Buf<u8>>,
+    us: &Buf<u32>,
+    fold: Bool,
+    x: &[u8],
+    fill: &[u8],
+    offs: &[usize],
+) -> (usize, usize) with Alloc, Panic {
+    let p: Buf<u8> = Buf::new();
+    if fold { p.extend_from_bytes(b"(?i)") };
+    for k in 0..us.len() {
+        if k > 0 { p.push(b'|') };
+        push_escape(&mut p, us[k]);
+    }
+    let Ok(re) = Regex::new(p.as_bytes()) else { return (1, 1) };
+    let bad: usize = 0;
+    for j in 0..offs.len() {
+        let h = haystack(fill, x, offs[j], 160);
+        let got = match re.find(h.as_bytes()) {
+            Some(m) => Some((m.start(), m.end())),
+            None => None,
+        };
+        if got != naive(h.as_bytes(), lits) { bad +%= 1 };
+    }
+    (offs.len(), bad)
+}
+
+// Scalar `u` alone and in a set, plain and folded: how many searches, how many differ.
+fn scalar(u: u32, offs: &[usize]) -> (usize, usize) with Alloc, Panic {
+    let mixed = b"The fox, \xd1\x91\xd0\xbb\xd0\xba\xd0\xb0 \xd0\xb8 \xd0\x81\xd0\xb6; caf\xc3\xa9 \xe4\xb8\xad\xe6\x96\x87 \xe2\x82\xac \xf0\x9f\x98\x80 0123456789\n";
+    let caseless = b"0123456789 -.,;\xe4\xb8\xad\xe6\x96\x87\xe2\x82\xac\n";
+    let x = encode(u);
+    if x.len() == 0 { return (0, 0) };
+    let total: usize = 0;
+    let bad: usize = 0;
+    let one: Buf<Buf<u8>> = Buf::new();
+    one.push(encode(u));
+    let ou: Buf<u32> = Buf::new();
+    ou.push(u);
+    // A set: `u`, its neighbour, and a scalar of another length; `u` placed.
+    let set: Buf<Buf<u8>> = Buf::new();
+    let su: Buf<u32> = Buf::new();
+    let others: [u32; 2] = [u ^ 1, (u *% 40503 +% 12345) % 0x110000];
+    for k in 0..2usize {
+        let o = others[k];
+        let e = encode(o);
+        if e.len() > 0 && o != u {
+            set.push(e);
+            su.push(o);
+        };
+    }
+    set.push(encode(u));
+    su.push(u);
+    for f in 0..2usize {
+        let fold = f == 1;
+        let fill: &[u8] = if fold { caseless } else { mixed };
+        let (s, b) = searches(&one, &ou, fold, x.as_bytes(), fill, offs);
+        total +%= s;
+        bad +%= b;
+        let (s, b) = searches(&set, &su, fold, x.as_bytes(), fill, offs);
+        total +%= s;
+        bad +%= b;
+    }
+    (total, bad)
+}
+
+// Every scalar from `lo` to below `hi`, each `step`th.
+fn span(lo: u32, hi: u32, step: u32, offs: &[usize]) -> (usize, usize) with Alloc, Panic {
+    let total: usize = 0;
+    let bad: usize = 0;
+    let u = lo;
+    while u < hi {
+        let (s, b) = scalar(u, offs);
+        total +%= s;
+        bad +%= b;
+        u +%= step;
+    }
+    (total, bad)
+}
+
+// Part `k` of every scalar with `full k`; else a two-byte one with a rare second byte, `я`.
+fn main() with Alloc, Panic, Stdout, Env {
+    let (total, bad) = match part() {
+        Some(k) => {
+            let offs: [usize; 6] = [0, 1, 31, 63, 64, 129];
+            span(k, 0x110000, 32, &offs)
+        },
+        None => {
+            let offs: [usize; 1] = [64];
+            scalar(0x44f, &offs)
+        },
+    };
+    println(&f"{total} searches, {bad} differ");
+}
+
+#[test]
+fn one_byte_scalars() with Alloc, Panic {
+    let offs: [usize; 1] = [63];
+    assert_eq(scalar(0x7a, &offs).1, 0);
+}
+
+#[test]
+fn a_two_byte_scalar_whose_second_byte_is_rare() with Alloc, Panic {
+    let offs: [usize; 1] = [1];
+    assert_eq(scalar(0x42f, &offs).1, 0);
+}
+
+#[test]
+fn a_three_byte_scalar() with Alloc, Panic {
+    let offs: [usize; 1] = [129];
+    assert_eq(scalar(0x2c8f, &offs).1, 0);
+}
+
+#[test]
+fn a_four_byte_scalar() with Alloc, Panic {
+    let offs: [usize; 1] = [31];
+    assert_eq(scalar(0x1d58f, &offs).1, 0);
+}
+
+//> 4 searches, 0 differ
+//> outcome: value ()
+//> trace:

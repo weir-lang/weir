@@ -78,7 +78,7 @@ num() { # fails on anything but a number
 counter() { # EVENT NAME CPU WALK LEN CRLF ROUNDS: the event's user count of one run
     local e=$1
     shift
-    num "$(bin "$@" perf stat -x, -e "$e:u" 2>&1 >/dev/null | awk -F, -v e="$e:u" '$3 == e { print $1 }')" "$e $*"
+    num "$(bin "$@" perf stat -x, -e "$e:u" 2>&1 >/dev/null | "$ROOT/bench/perf_counted.sh" "$e:u")" "$e $*"
 }
 # unit LEN CRLF WALK: what a figure is per, read from the program's own count of lines.
 unit() {
@@ -200,7 +200,7 @@ printf '|'
 for n in "${names[@]}"; do
     vals=()
     for k in $(seq "$RUNS"); do
-        vals+=("$(num "$(taskset -c "$PIN" perf stat -x, -e instructions:u "${weir[$n]}" check "$HERE/lines.weir" 2>&1 >/dev/null | awk -F, '$3 == "instructions:u" { print $1 }')" "check $n")")
+        vals+=("$(num "$(taskset -c "$PIN" perf stat -x, -e instructions:u "${weir[$n]}" check "$HERE/lines.weir" 2>&1 >/dev/null | "$ROOT/bench/perf_counted.sh" instructions:u)" "check $n")")
     done
     a=$(median "${vals[@]}")
     a=$(num "$a" "check $n")

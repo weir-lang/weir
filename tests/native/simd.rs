@@ -209,12 +209,13 @@ fn lookup16_by_target_differential() {
 }
 
 /// Decision 7490: each `simd_lookup16` of `simd_lookup.w`, emitted as `weir build` emits it for
-/// the target, is one byte shuffle per instruction width: none at the x86-64 baseline (generic
-/// IR, byte loads); one `pshufb` per 16 lanes at x86-64-v2; one `vpshufb` per 32 at x86-64-v3,
-/// variable indices into a table per 16 lanes included (no generic shape was selected so,
-/// decision 7481), `chunk32` being the index mask and one `vpshufb ymm`; one `vpshufb zmm` per
-/// 64 at x86-64-v4 (assembly only: the host need not run AVX-512); one `tbl` per 16 on AArch64
-/// (cross-compiled, its features given). Each function is measured whole: made external.
+/// the target, is one byte shuffle per instruction width: none at the x86-64 baseline (the
+/// select tree, decision 14165); one `pshufb` per 16 lanes at x86-64-v2; one `vpshufb` per 32
+/// at x86-64-v3, variable indices into a table per 16 lanes included (no generic shape was
+/// selected so, decision 7481), `chunk32` being the index mask and one `vpshufb ymm`; one
+/// `vpshufb zmm` per 64 at x86-64-v4 (assembly only: the host need not run AVX-512); one `tbl`
+/// per 16 on AArch64 (cross-compiled, its features given). Each function is measured whole:
+/// made external.
 #[test]
 fn lookup16_selects_one_instruction_per_target() {
     use super::common::Scratch;

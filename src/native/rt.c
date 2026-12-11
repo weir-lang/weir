@@ -7304,20 +7304,22 @@ static void rt_flag(const char *flag, const char *arg) {
 // not answer by itself (llvm.rs `Rvalue::CpuHas`).
 uint64_t weir_rt_cpu = 0;
 
-// The features this CPU has and its OS saves the registers of: `cpuid` leaf 1's ECX (SSSE3 9,
-// SSE4.1 19, SSE4.2 20, OSXSAVE 27, AVX 28), leaf 7's EBX (BMI1 3, AVX2 5, BMI2 8, AVX-512 F 16,
-// DQ 17, CD 28, BW 30, VL 31) and `xgetbv`'s XCR0 (bits 1-2 for the YMM state, 5-7 too for the
-// ZMM state). A feature includes what its effect does (`Avx2 : Sse42`, `Avx512 : Avx2`). None
-// on a target without `cpuid`.
+// The features this CPU has and its OS saves the registers of, each its x86-64 level's whole
+// set: `cpuid` leaf 1's ECX (SSE3 0, SSSE3 9, FMA 12, SSE4.1 19, SSE4.2 20, MOVBE 22, POPCNT 23,
+// OSXSAVE 27, AVX 28, F16C 29), leaf 7's EBX (BMI1 3, AVX2 5, BMI2 8, AVX-512 F 16, DQ 17, CD 28,
+// BW 30, VL 31), leaf 0x80000001's ECX (LZCNT 5) and `xgetbv`'s XCR0 (bits 1-2 for the YMM
+// state, 5-7 too for the ZMM state). A feature includes what its effect does (`Avx2 : Sse42`,
+// `Avx512 : Avx2`). None on a target without `cpuid`.
 static uint64_t cpu_detect(void) {
 #if defined(__x86_64__) || defined(__i386__)
     unsigned a, b, c, d;
     if (!__get_cpuid(1, &a, &b, &c, &d)) return 0;
-    unsigned ecx1 = c, ebx7 = 0;
+    unsigned ecx1 = c, ebx7 = 0, ecx81 = 0;
     if (__get_cpuid_max(0, NULL) >= 7) {
         __cpuid_count(7, 0, a, b, c, d);
         ebx7 = b;
     }
+    if (__get_cpuid(0x80000001, &a, &b, &c, &d)) ecx81 = c;
     uint64_t xcr0 = 0;
     if (ecx1 & (1u << 27)) {
         unsigned lo, hi;
@@ -7325,14 +7327,15 @@ static uint64_t cpu_detect(void) {
         xcr0 = ((uint64_t)hi << 32) | lo;
     }
     uint64_t set = 0;
-    unsigned sse42_bits = (1u << 9) | (1u << 19) | (1u << 20);
-    int sse42 = (ecx1 & sse42_bits) == sse42_bits;
-    int avx2 = sse42 && (ecx1 & (1u << 28)) && (xcr0 & 0x6) == 0x6 && (ebx7 & (1u << 5));
+    unsigned v2_bits = (1u << 0) | (1u << 9) | (1u << 19) | (1u << 20) | (1u << 23);
+    unsigned avx_bits = (1u << 12) | (1u << 22) | (1u << 28) | (1u << 29);
+    int sse42 = (ecx1 & v2_bits) == v2_bits;
+    int avx2 = sse42 && (ecx1 & avx_bits) == avx_bits && (xcr0 & 0x6) == 0x6 && (ebx7 & (1u << 5));
     unsigned bmi_bits = (1u << 3) | (1u << 8);
     unsigned v4_bits = (1u << 16) | (1u << 17) | (1u << 28) | (1u << 30) | (1u << 31);
     if (sse42) set |= 1;
     if (avx2) set |= 2;
-    if ((ebx7 & bmi_bits) == bmi_bits) set |= 4;
+    if ((ebx7 & bmi_bits) == bmi_bits && (ecx81 & (1u << 5))) set |= 4;
     if (avx2 && (ebx7 & v4_bits) == v4_bits && (xcr0 & 0xe6) == 0xe6) set |= 8;
     return set;
 #else

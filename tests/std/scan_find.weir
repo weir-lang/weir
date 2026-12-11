@@ -1,0 +1,111 @@
+// `std::scan`'s `find`, `find2`, `find3`, `rfind` and `find_all` where hits are far apart,
+// against searches a byte at a time: tests/std/scan.weir's alphabet puts a needle in nearly every
+// block, so its views end in the first block a search tests, and never reach the 128-byte
+// rounds, the block left after them or the view's last 64 bytes. Here a view of `a`s holds one
+// needle at `pos` and a second 40 bytes on, and each search starts from before, at and after
+// them, at the block boundaries and at the end; `rfind` ends there. The needle is one of three
+// bytes by `pos`, so `find2` and `find3` meet a hit of each of theirs; 0 is searched in views
+// that hold none (the fill of a tail block). The view of length `l` starts `l % 32` bytes into
+// its buffer, so the rounds' 32-byte alignment falls at each offset of it. tests/native.rs
+// `regex_long_native` runs it with `full`: every length to 330 and every position; as the suite
+// runs it, a few.
+use std::buf::{Buf};
+use std::env::{arg};
+use std::scan::{find, find2, find3, find_all, rfind};
+use std::string::{println};
+
+fn full() -> Bool with Env, Alloc {
+    match arg(0) {
+        Some(b) => b.as_bytes() == b"full",
+        None => false,
+    }
+}
+
+// Whether `x` is one of the first `k` bytes of `set`.
+fn among(x: u8, set: &[u8; 3], k: usize) -> Bool {
+    (k > 0 && x == set[0]) || (k > 1 && x == set[1]) || (k > 2 && x == set[2])
+}
+
+// The first byte of `b` at or after `from` among the first `k` of `set`, or `b.len()`.
+fn naive(b: &[u8], from: usize, set: &[u8; 3], k: usize) -> usize {
+    let i = from;
+    while i < b.len() && !among(b[i], set, k) { i +%= 1 }
+    if i < b.len() { i } else { b.len() }
+}
+
+// The last `c` of `b` before `end`.
+fn naive_back(b: &[u8], end: usize, c: u8) -> Option<usize> {
+    let i = if end < b.len() { end } else { b.len() };
+    while 0 < i {
+        i -= 1;
+        if b[i] == c { return Some(i) }
+    }
+    None
+}
+
+// How many of the five searches of `b` from `from` (`rfind` to it) differ from the naive ones.
+fn differ(b: &[u8], from: usize, set: &[u8; 3]) -> usize {
+    let bad: usize = 0;
+    if find(b, from, set[0]) != naive(b, from, set, 1) { bad +%= 1 };
+    if find2(b, from, set[0], set[1]) != naive(b, from, set, 2) { bad +%= 1 };
+    if find3(b, from, set[0], set[1], set[2]) != naive(b, from, set, 3) { bad +%= 1 };
+    if rfind(b, from, set[0]) != naive_back(b, from, set[0]) { bad +%= 1 };
+    let all = find_all(b, from, set[0]);
+    let got = match all.next() {
+        Some(i) => i,
+        None => b.len(),
+    };
+    if got != naive(b, from, set, 1) { bad +%= 1 };
+    bad
+}
+
+fn main() with Alloc, Panic, Stdout, Env {
+    let big = full();
+    let set: [u8; 3] = [b'x', b'y', b'z'];
+    let none: [u8; 3] = [0, 1, 2];
+    let small: [usize; 9] = [0, 1, 63, 64, 65, 191, 192, 257, 330];
+    let searches: usize = 0;
+    let bad: usize = 0;
+    let lens: usize = if big { 331 } else { 9 };
+    for l in 0..lens {
+        let len = if big { l } else { small[l] };
+        let s = l % 32;
+        let buf: Buf<u8> = Buf::new();
+        for _ in 0..(s +% len) { buf.push(b'a') }
+        let whole = buf.as_bytes_mut();
+        let h = &mut whole[s..];
+        bad +%= differ(h, 0, &none) +% differ(h, len, &none);
+        searches +%= 10;
+        // The needle at every place (`full`), or at the start, the middle and the end.
+        let k: usize = 0;
+        while k < len {
+            let pos = if big {
+                k
+            } else if k == 0 {
+                0
+            } else if k == 1 {
+                len / 2
+            } else {
+                len - 1
+            };
+            let c = set[pos % 3];
+            h[pos] = c;
+            if pos +% 40 < len { h[pos +% 40] = c };
+            let froms: [usize; 8] = [0, pos +% 1, len, pos, pos +% 41, 63, 64, 193];
+            let tried: usize = if big { 8 } else { 3 };
+            for f in 0..tried {
+                bad +%= differ(h, froms[f], &set);
+                searches +%= 5;
+            }
+            h[pos] = b'a';
+            if pos +% 40 < len { h[pos +% 40] = b'a' };
+            k +%= 1;
+            if !big && k >= 3 { break };
+        }
+    }
+    println(&f"{searches} searches, {bad} differ");
+}
+
+//> 420 searches, 0 differ
+//> outcome: value ()
+//> trace:

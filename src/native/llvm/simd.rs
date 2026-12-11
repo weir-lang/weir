@@ -293,7 +293,10 @@ impl<'a> Emitter<'a> {
     /// bit and `tbl`'s zero past 15 never apply), then the target's byte shuffle where `isa`
     /// has one (decision 7490): one per 64 lanes with AVX-512BW, per 32 with AVX2, per 16 with
     /// SSSE3 or AArch64's `tbl`, a 16-lane table repeated to the instruction's width and an
-    /// `n`-lane one cut to it, the parts joined by `shufflevector`s. Without one, generic IR
+    /// `n`-lane one cut to it, the parts joined by `shufflevector`s. Without one, at an x86
+    /// level with SSE2 (the x86-64 baseline) the select tree of `emit_lookup16_select`, but for
+    /// indices the optimiser makes constant (`llvm.is.constant`), where LLVM folds the chain to
+    /// one shuffle and the tree's staged splats to more; elsewhere generic IR
     /// (`emit_lookup16_chain`).
     fn emit_lookup16(
         &mut self,
@@ -315,6 +318,15 @@ impl<'a> Emitter<'a> {
             (Intrinsic::Pshufb { n: 16 }, 16)
         } else if isa.neon {
             (Intrinsic::Tbl1, 16)
+        } else if isa.sse2 {
+            let chain = Self::emit_lookup16_chain(b, n, tn, idx, t);
+            let tree = Self::emit_lookup16_select(b, n, tn, idx, t);
+            let known = Intrinsic::IsConstant { n };
+            self.intrinsics.insert(known);
+            let (k, r) = (b.tmp(), b.tmp());
+            ir!(b, "  {k} = call i1 @{known}({vt} {idx})");
+            ir!(b, "  {r} = select i1 {k}, {vt} {chain}, {vt} {tree}");
+            return r;
         } else {
             return Self::emit_lookup16_chain(b, n, tn, idx, t);
         };
@@ -341,11 +353,73 @@ impl<'a> Emitter<'a> {
         Self::joined(b, parts, wt)
     }
 
+    /// `simd_lookup16` of the masked indices `idx` at an x86 level without `pshufb` (decision
+    /// 14165): a select tree, branch free, over the sixteen splats of the table's lanes, by the
+    /// indices' bits from the lowest, each select `lo ^ (m & (lo ^ hi))` with `m` the lanes
+    /// whose bit is set: per 16 lanes fifteen selects and four masks, and per 16-lane chunk of
+    /// the table 22 shuffles making its splats. With an `n`-lane table, a lane's splat is of
+    /// its own chunk's lane.
+    fn emit_lookup16_select(b: &mut Body<'a>, n: u32, tn: u32, idx: Tmp, t: &Val<'a>) -> Tmp {
+        let vt = Shaped { n, t: "i8" };
+        // Chunk `c`'s splats: its bytes doubled into words (two `punpck*bw`), the words into
+        // dwords (four `punpck*wd`), each dword spread (sixteen `pshufd`). The bitcasts keep
+        // LLVM from merging the steps into a shuffle a splat, which it selects as two shuffles
+        // each (34 a chunk; alternate-casei-ru under `WEIR_CPU=none`, its Teddy round making
+        // the splats every call, 72.4 instructions and 18.6 cycles a byte against 62.9 and
+        // 15.8 so, and the chain's 62.0 and 22.5).
+        let (words, dwords) = (Shaped { n: 8, t: "i16" }, Shaped { n: 4, t: "i32" });
+        let splats = |b: &mut Body<'a>, c: u32| {
+            let mut out = Vec::with_capacity(16);
+            for half in 0..2 {
+                let x = Self::byte_lanes(b, t, tn, (0..16).map(|k| 16 * c + 8 * half + k / 2));
+                let w = b.tmp();
+                ir!(b, "  {w} = bitcast <16 x i8> {x} to {words}");
+                for quarter in 0..2 {
+                    let y = Self::lanes_of(b, w, words, (0..8).map(|k| 4 * quarter + k / 2));
+                    let d = b.tmp();
+                    ir!(b, "  {d} = bitcast {words} {y} to {dwords}");
+                    for lane in 0..4 {
+                        let z = Self::lanes_of(b, d, dwords, (0..4).map(|_| lane));
+                        let s = b.tmp();
+                        ir!(b, "  {s} = bitcast {dwords} {z} to <16 x i8>");
+                        out.push(s);
+                    }
+                }
+            }
+            out
+        };
+        let chunks: Vec<Vec<Tmp>> = (0..tn / 16).map(|c| splats(b, c)).collect();
+        let ct = Shaped { n: 16, t: "i8" };
+        let mut level: Vec<Tmp> = (0..16)
+            .map(|j| {
+                let parts = (0..n / 16).map(|c| chunks[c as usize % chunks.len()][j]);
+                Self::joined(b, parts.collect(), ct)
+            })
+            .collect();
+        for bit in 0..4 {
+            let (on, set, m) = (b.tmp(), b.tmp(), b.tmp());
+            ir!(b, "  {on} = and {vt} {idx}, {}", vt.k(1 << bit));
+            ir!(b, "  {set} = icmp ne {vt} {on}, zeroinitializer");
+            ir!(b, "  {m} = sext <{n} x i1> {set} to {vt}");
+            level = (level.chunks(2))
+                .map(|p| {
+                    let (d, s, r) = (b.tmp(), b.tmp(), b.tmp());
+                    ir!(b, "  {d} = xor {vt} {}, {}", p[0], p[1]);
+                    ir!(b, "  {s} = and {vt} {m}, {d}");
+                    ir!(b, "  {r} = xor {vt} {}, {s}", p[0]);
+                    r
+                })
+                .collect();
+        }
+        level[0]
+    }
+
     /// `simd_lookup16` of the masked indices `idx` as generic IR: per chunk of at most 32
     /// lanes the chain of `extractelement` from a 16-lane table and `insertelement`, which
     /// LLVM's x86 backend selects as `pshufb` per 16 lanes at SSSE3 and as one `vpshufb ymm`
     /// per 32 at AVX2 only with one 16-lane table or constant indices (research/simd-codecs.md
-    /// §3), and as sixteen byte loads per 16 lanes without SSSE3. With an `n`-lane table, lane
+    /// §3), and as sixteen byte loads per 16 lanes without SSSE3 (the x86-64 baseline takes it
+    /// only for constant indices, `emit_lookup16`). With an `n`-lane table, lane
     /// `k` reads the 16-lane slice of `t` its 16-lane chunk is (decision 7481).
     fn emit_lookup16_chain(b: &mut Body<'a>, n: u32, tn: u32, idx: Tmp, t: &Val<'a>) -> Tmp {
         let vt = Shaped { n, t: "i8" };

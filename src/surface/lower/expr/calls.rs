@@ -311,7 +311,7 @@ fn float_method(method: &str) -> Option<FloatOp> {
 
 /// The byte built-ins a method of a `Str` (`true`) or a byte view (`false`) spells, with the
 /// receiver first.
-const VIEW_METHODS: [(&str, bool, BytesOp); 9] = [
+const VIEW_METHODS: [(&str, bool, BytesOp); 10] = [
     ("len", true, BytesOp::StrLen),
     ("byte", true, BytesOp::StrByte),
     ("as_bytes", true, BytesOp::StrBytes),
@@ -321,6 +321,7 @@ const VIEW_METHODS: [(&str, bool, BytesOp); 9] = [
     ("put_str", false, BytesOp::PutStr),
     ("put_bytes", false, BytesOp::PutBytes),
     ("copy_from_slice", false, BytesOp::Copy),
+    ("align_offset", false, BytesOp::AlignOffset),
 ];
 
 /// The method of an `Atomic` (or a borrow of one) for atomic op `op`, with `&x` first

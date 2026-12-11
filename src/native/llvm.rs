@@ -556,6 +556,11 @@ enum Intrinsic {
     },
     /// AArch64's `tbl` of one 16-byte table: the table first and the indices second.
     Tbl1,
+    /// `llvm.is.constant` of `n` byte lanes: whether the optimiser has made them a constant,
+    /// answered `false` where it has not by code generation.
+    IsConstant {
+        n: u32,
+    },
 }
 
 impl Display for Intrinsic {
@@ -593,6 +598,7 @@ impl Display for Intrinsic {
                 _ => f.write_str("llvm.x86.avx512.pmaddw.d.512"),
             },
             Intrinsic::Tbl1 => f.write_str("llvm.aarch64.neon.tbl1.v16i8"),
+            Intrinsic::IsConstant { n } => write!(f, "llvm.is.constant.v{n}i8"),
         }
     }
 }
@@ -670,6 +676,7 @@ impl Intrinsic {
                 format!("declare {r} @{self}({t}, {t})")
             }
             Intrinsic::Tbl1 => format!("declare <16 x i8> @{self}(<16 x i8>, <16 x i8>)"),
+            Intrinsic::IsConstant { n } => format!("declare i1 @{self}(<{n} x i8>)"),
         }
     }
 }
@@ -1012,7 +1019,9 @@ impl<'a> Emitter<'a> {
     /// `f`'s function attributes: the module's, and `"target-features"` naming each feature it
     /// is compiled with beyond the target, after the build's own `--target-feature`s, which the
     /// attribute replaces for the function (LLVM reads a function's attribute instead of the
-    /// target's feature string).
+    /// target's feature string). A feature is its x86-64 level's whole set, what the runtime
+    /// tests before it answers yes (rt.c `cpu_detect`), so an instance given the tokens of a
+    /// level is compiled as `--target-cpu` at that level compiles it.
     fn attrs_of(&self, f: &MirFn) -> std::borrow::Cow<'static, str> {
         let extra = self.extra_features(f);
         if extra == 0 {
@@ -1021,9 +1030,9 @@ impl<'a> Emitter<'a> {
         let mut list: Vec<&str> = self.target_features.iter().map(String::as_str).collect();
         for c in CpuFeature::ALL.into_iter().filter(|c| extra & c.bit() != 0) {
             list.push(match c {
-                CpuFeature::Sse42 => "+sse4.2",
-                CpuFeature::Avx2 => "+avx2",
-                CpuFeature::Bmi2 => "+bmi,+bmi2",
+                CpuFeature::Sse42 => "+sse4.2,+popcnt",
+                CpuFeature::Avx2 => "+avx2,+fma,+f16c,+movbe",
+                CpuFeature::Bmi2 => "+bmi,+bmi2,+lzcnt",
                 CpuFeature::Avx512 => "+avx512f,+avx512cd,+avx512bw,+avx512dq,+avx512vl",
             });
         }
@@ -1174,6 +1183,7 @@ impl<'a> Emitter<'a> {
         }
         let inline = match f.inline {
             Inline::Always => " alwaysinline",
+            Inline::Never => " noinline",
             Inline::Auto => "",
         };
         let entry_loc = self.meta.as_mut().map(|meta| {
@@ -2412,9 +2422,10 @@ impl<'a> Emitter<'a> {
                 ir!(b, "  {r} = inttoptr i64 {av} to ptr");
                 Self::store(b, "ptr", r, &dst_addr);
             }
-            Rvalue::CpuHas(f) if self.isa.cpu_features() & f.bit() != 0 => {
+            Rvalue::CpuHas(f) if self.fn_isa.cpu_features() & f.bit() != 0 => {
                 // The build's target has it, so the binary requires it anyway (systems.md
-                // §18.4 "Builds for a target with the feature").
+                // §18.4 "Builds for a target with the feature"), or the function is compiled
+                // with it, so it runs only past a test that answered yes.
                 Self::store(b, "i8", 1, &dst_addr);
             }
             Rvalue::CpuHas(f) => {

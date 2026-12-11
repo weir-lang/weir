@@ -1,0 +1,269 @@
+// std::regex's capture engines against each other: each generated pattern is compiled twice,
+// as `Regex::new` compiles it (the fastest engine its groups allow) and with the Pike VM alone,
+// and both must answer the same match and the same groups from every start of each generated
+// haystack, and the same walk of `Matches::next_captures`. Two families of patterns: random
+// ones over literals, classes, groups, repetitions, alternations and look-arounds, few of them
+// one-pass; and fields between separators (`^([ab]+);(\w*)$`), most of them one-pass, anchored
+// or not, so the one-pass DFA is run as a search of its own and over a match the lazy DFAs
+// found. tests/native.rs `regex_long_native` runs it with `full`: 10000 patterns, half with
+// Unicode classes and haystacks that hold bytes past ASCII; as the suite runs it, one ASCII
+// pattern, and the `#[test]`s each engine's paths on chosen ones.
+use std::buf::{Buf};
+use std::env::{arg};
+use std::regex::{CaptureEngine, CaptureLocations, Match, Matches, Regex};
+use std::string::{String, println};
+use std::test::{assert};
+
+fn full() -> Bool with Env, Alloc {
+    match arg(0) {
+        Some(b) => b.as_bytes() == b"full",
+        None => false,
+    }
+}
+
+// xorshift64.
+struct Rng {
+    x: u64,
+}
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.x ^= self.x << 13;
+        self.x ^= self.x >> 7;
+        self.x ^= self.x << 17;
+        self.x
+    }
+
+    // A number below `n`, which is not 0.
+    fn below(&mut self, n: u64) -> usize {
+        if n == 0 { 0 } else { (self.next() % n).wrap::<usize>() }
+    }
+
+    fn one_in(&mut self, n: u64) -> Bool {
+        self.below(n) == 0
+    }
+}
+
+// One atom of a random pattern; whether a repetition may follow it.
+fn atom(g: &mut Rng, out: &mut Buf<u8>, depth: u32) -> Bool with Alloc, Panic {
+    let lits: [&[u8]; 5] = [b"a", b"b", b"c", b";", b" "];
+    let classes: [&[u8]; 8] = [b"[ab]", b"[^;]", b"[a-c]", b"\\w", b"\\s", b".", b"[^ ]", b"[b;]"];
+    let looks: [&[u8]; 6] = [b"^", b"$", b"\\b", b"\\B", b"(?m:^)", b"(?m:$)"];
+    let k = g.below(10);
+    if k < 4 {
+        out.extend_from_bytes(lits[g.below(5)]);
+        true
+    } else if k < 7 {
+        out.extend_from_bytes(classes[g.below(8)]);
+        true
+    } else if k < 9 && depth > 0 {
+        out.extend_from_bytes(if g.one_in(3) { b"(?:" } else { b"(" });
+        alternation(g, out, depth - 1);
+        out.push(b')');
+        true
+    } else {
+        out.extend_from_bytes(looks[g.below(6)]);
+        false
+    }
+}
+
+fn piece(g: &mut Rng, out: &mut Buf<u8>, depth: u32) with Alloc, Panic {
+    let reps: [&[u8]; 6] = [b"*", b"+", b"?", b"{2}", b"{1,3}", b"{0,2}"];
+    if !atom(g, out, depth) { return };
+    let q = g.below(12);
+    if q < 6 {
+        out.extend_from_bytes(reps[q]);
+        if g.one_in(4) { out.push(b'?') };
+    }
+}
+
+fn alternation(g: &mut Rng, out: &mut Buf<u8>, depth: u32) with Alloc, Panic {
+    let branches = if g.one_in(4) { 2 } else { 1 };
+    for i in 0..branches {
+        if i > 0 { out.push(b'|') };
+        for _ in 0..1 + g.below(3) { piece(g, out, depth) }
+    }
+}
+
+// Fields between separators, each a group, a nested group or bare.
+fn fields(g: &mut Rng, out: &mut Buf<u8>) with Alloc, Panic {
+    let kinds: [&[u8]; 7] = [
+        b"[ab]+",
+        b"[^;]*",
+        b"[a-c]{1,3}",
+        b"\\w+",
+        b"(?:a|b)*",
+        b"c?",
+        b"[^; ]+",
+    ];
+    let seps: [&[u8]; 3] = [b";", b" ", b";;"];
+    if g.one_in(2) { out.push(b'^') };
+    for i in 0..1 + g.below(4) {
+        if i > 0 { out.extend_from_bytes(seps[g.below(3)]) };
+        let shape = g.below(4);
+        if shape > 0 { out.push(b'(') };
+        if shape == 3 {
+            out.push(b'(');
+            out.extend_from_bytes(kinds[g.below(7)]);
+            out.push(b')');
+        };
+        out.extend_from_bytes(kinds[g.below(7)]);
+        if shape > 0 { out.push(b')') };
+        if shape == 2 && g.one_in(3) { out.push(b'?') };
+    }
+    if g.one_in(2) { out.push(b'$') };
+}
+
+// A haystack over the patterns' alphabet; `wide` adds `é`, a lone 0xFF and a line break.
+fn haystack(g: &mut Rng, out: &mut Buf<u8>, wide: Bool) with Alloc, Panic {
+    let common: [u8; 8] = [b'a', b'a', b'b', b'b', b'c', b';', b';', b' '];
+    for _ in 0..g.below(18) {
+        let k = g.below(if wide { 11 } else { 8 });
+        if k < 8 {
+            out.push(common[k])
+        } else if k == 8 {
+            out.extend_from_bytes(b"\xc3\xa9")
+        } else if k == 9 {
+            out.push(0xFF)
+        } else {
+            out.push(b'\n')
+        };
+    }
+}
+
+fn same_span(a: Option<Match>, b: Option<Match>) -> Bool {
+    match (a, b) {
+        (Some(x), Some(y)) => x.start() == y.start() && x.end() == y.end(),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+fn same_groups(a: &CaptureLocations, b: &CaptureLocations) -> Bool {
+    if a.len() != b.len() { return false };
+    for i in 0..a.len() { if !same_span(a.get_match(i), b.get_match(i)) { return false } }
+    true
+}
+
+// How many searches of `hay` the two regexes were asked, or `None` when one differed: the
+// match and groups from every start, `find_at` beside them, then the walk over every match.
+fn searches(fast: &mut Regex, pike: &mut Regex, hay: &[u8]) -> Option<usize> with Alloc {
+    let lf: CaptureLocations = fast.capture_locations();
+    let lp: CaptureLocations = pike.capture_locations();
+    let n: usize = 0;
+    for start in 0..hay.len() +% 1 {
+        let want = pike.captures_read_at(&mut lp, hay, start);
+        let got = fast.captures_read_at(&mut lf, hay, start);
+        if !same_span(got, want) || !same_groups(&lf, &lp) { return None };
+        if !same_span(fast.find_at(hay, start), want) { return None };
+        n +%= 1;
+    }
+    let wf = Matches::new();
+    let wp = Matches::new();
+    loop {
+        let want = wp.next_captures(pike, hay, &mut lp);
+        let got = wf.next_captures(fast, hay, &mut lf);
+        if !same_span(got, want) || !same_groups(&lf, &lp) { return None };
+        n +%= 1;
+        if want.is_none() { break };
+    }
+    Some(n)
+}
+
+fn report(pattern: &[u8], hay: &[u8]) with Alloc, Stdout {
+    let s: String = String::new();
+    s.push_str("differ: ");
+    s.push_utf8_lossy(pattern);
+    s.push_str("\n  on ");
+    s.push_utf8_lossy(hay);
+    println(&s);
+}
+
+// Both regexes of `pattern`, as `Regex::new` compiles it and with the Pike VM alone.
+fn both(pattern: &[u8]) -> (Regex, Regex) with Alloc, Panic {
+    let Ok(fast) = Regex::new(pattern) else { Panic.panic("does not compile") };
+    let Ok(pike) = Regex::with_engine(pattern, PikeVm) else { Panic.panic("does not compile") };
+    (fast, pike)
+}
+
+// Whether `pattern` is answered by `engine` and agrees with the Pike VM on each of `hays`.
+fn agrees(pattern: &[u8], engine: CaptureEngine, hays: &[&[u8]]) -> Bool with Alloc, Panic {
+    let (fast, pike) = both(pattern);
+    let same_engine = match (fast.capture_engine(), engine) {
+        (OnePassDfa, OnePassDfa) | (PikeVm, PikeVm) => true,
+        _ => false,
+    };
+    if !same_engine { return false };
+    for i in 0..hays.len() { if searches(&mut fast, &mut pike, hays[i]).is_none() { return false } }
+    true
+}
+
+#[test]
+fn anchored_fields_search_by_the_onepass_dfa_alone() with Alloc, Panic {
+    assert(
+        agrees(b"(?-u)^([A-Z0-9]+);([^;]*);([0-9]*)$", OnePassDfa, &[b"0A;LA;12", b"0;;", b"a;b"]),
+        "fields",
+    );
+}
+
+#[test]
+fn unanchored_groups_resolve_a_match_the_dfa_found() with Alloc, Panic {
+    assert(agrees(b"(?-u)(\\w+)=(\\d+)", OnePassDfa, &[b"x a=1 b=", b"=2"]), "pairs");
+}
+
+#[test]
+fn a_match_passed_by_is_kept_until_a_longer_one() with Alloc, Panic {
+    // Leftmost-first: `(b)?` and `(?:cd)?` prefer to go on, and a `cd` may stop half way.
+    let hays: [&[u8]; 5] = [b"abcd", b"abce", b"ac", b"ab", b"a"];
+    assert(agrees(b"(?-u)^(a)(b)?(?:cd)?", OnePassDfa, &hays), "kept");
+    // A group in a loop holds its last iteration.
+    assert(agrees(b"(?-u)^(?:(a)|b)*c", OnePassDfa, &[b"abac", b"bbc", b"ab"]), "loop");
+}
+
+#[test]
+fn look_arounds_on_transitions_and_matches() with Alloc, Panic {
+    assert(agrees(b"(?-u)^(\\w+)\\b(\\s*)$", OnePassDfa, &[b"ab  ", b"ab c", b"a"]), "looks");
+}
+
+#[test]
+fn two_threads_over_one_byte_take_the_pike_vm() with Alloc, Panic {
+    assert(agrees(b"(?-u)(a*)(a*)", PikeVm, &[b"aa"]), "not one-pass");
+}
+
+fn main() with Alloc, Panic, Stdout, Env {
+    let big = full();
+    let g = Rng { x: 88172645463325252 };
+    let patterns: usize = 0;
+    let onepass: usize = 0;
+    let asked: usize = 0;
+    let bad: usize = 0;
+    for k in 0..if big { 10000usize } else { 1 } {
+        let p: Buf<u8> = Buf::new();
+        // The interpreter is slow to compile Unicode's classes: bytes there.
+        let wide = big && k % 2 == 0;
+        if !wide { p.extend_from_bytes(b"(?-u)") };
+        if k % 4 < 2 { fields(&mut g, &mut p) } else { alternation(&mut g, &mut p, 2) };
+        let (fast, pike) = both(p.as_bytes());
+        patterns +%= 1;
+        match fast.capture_engine() {
+            OnePassDfa => onepass +%= 1,
+            PikeVm => (),
+        };
+        for _ in 0..if big { 8 } else { 1 } {
+            let h: Buf<u8> = Buf::new();
+            haystack(&mut g, &mut h, wide);
+            match searches(&mut fast, &mut pike, h.as_bytes()) {
+                Some(n) => asked +%= n,
+                None => {
+                    bad +%= 1;
+                    if bad <= 5 { report(p.as_bytes(), h.as_bytes()) };
+                },
+            };
+        }
+    }
+    println(&f"{patterns} patterns, {onepass} one-pass, {asked} searches, {bad} differ");
+}
+
+//> 1 patterns, 0 one-pass, 17 searches, 0 differ
+//> outcome: value ()
+//> trace:

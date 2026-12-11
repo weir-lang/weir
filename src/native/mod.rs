@@ -232,11 +232,15 @@ pub struct Isa {
     pub ssse3: bool,
     /// x86's SSE4.1 (`__SSE4_1__`): `ptest` on 16 bytes.
     pub sse41: bool,
-    /// x86's SSE4.2 (`__SSE4_2__`): the prelude's `Sse42`.
+    /// x86's SSE4.2 and POPCNT (`__SSE4_2__`, `__POPCNT__`), x86-64-v2's sets past SSE4.1: the
+    /// prelude's `Sse42`.
     pub sse42: bool,
-    /// x86's AVX2 (`__AVX2__`): `vpshufb` on 32 bytes; the prelude's `Avx2`.
+    /// x86's AVX2 (`__AVX2__`): `vpshufb` on 32 bytes.
     pub avx2: bool,
-    /// x86's BMI1 and BMI2 (`__BMI__`, `__BMI2__`): the prelude's `Bmi2`.
+    /// x86's FMA, F16C and MOVBE (`__FMA__`, `__F16C__`, `__MOVBE__`), x86-64-v3's sets beside
+    /// AVX2 and the bit manipulation: with `avx2`, the prelude's `Avx2`.
+    pub fma: bool,
+    /// x86's BMI1, BMI2 and LZCNT (`__BMI__`, `__BMI2__`, `__LZCNT__`): the prelude's `Bmi2`.
     pub bmi2: bool,
     /// x86's AVX-512BW (`__AVX512BW__`): `vpshufb` on 64 bytes.
     pub avx512bw: bool,
@@ -259,9 +263,10 @@ impl Isa {
             sse2: has("__SSE2__"),
             ssse3: has("__SSSE3__"),
             sse41: has("__SSE4_1__"),
-            sse42: has("__SSE4_2__"),
+            sse42: has("__SSE4_2__") && has("__POPCNT__"),
             avx2: has("__AVX2__"),
-            bmi2: has("__BMI__") && has("__BMI2__"),
+            fma: has("__FMA__") && has("__F16C__") && has("__MOVBE__"),
+            bmi2: has("__BMI__") && has("__BMI2__") && has("__LZCNT__"),
             avx512bw: has("__AVX512BW__"),
             avx512: (avx512.iter()).all(|x| has(&format!("__AVX512{x}__"))),
             neon: has("__aarch64__") && has("__ARM_NEON"),
@@ -271,27 +276,33 @@ impl Isa {
     /// The prelude's CPU features the target has (`Feature::bit`s): code built for it requires
     /// them, so a `Cpu` query of one folds to `true` (systems.md §18.4).
     pub fn cpu_features(self) -> u8 {
+        let avx2 = self.avx2 && self.fma && self.sse42;
         let has = [
             (CpuFeature::Sse42, self.sse42),
-            (CpuFeature::Avx2, self.avx2 && self.sse42),
+            (CpuFeature::Avx2, avx2),
             (CpuFeature::Bmi2, self.bmi2),
-            (CpuFeature::Avx512, self.avx512 && self.avx2 && self.sse42),
+            (CpuFeature::Avx512, self.avx512 && avx2),
         ];
         (has.into_iter()).fold(0, |acc, (f, on)| if on { acc | f.bit() } else { acc })
     }
 
     /// The ISA of a function compiled with the prelude's CPU features `bits` (`Feature::bit`s,
-    /// inclusions taken, `MirFn::features`): the target's, with the instruction sets the emitter
-    /// chooses by that those features bring, so such a function's instructions are chosen as
-    /// for a target with them (systems.md §18.4).
+    /// inclusions taken, `MirFn::features`): the target's with those features and the
+    /// instruction sets they bring, so such a function's instructions are chosen, and its `Cpu`
+    /// queries folded, as for a target with them (systems.md §18.4).
     pub fn with_cpu_features(self, bits: u8) -> Isa {
         let has = |f: CpuFeature| bits & f.bit() != 0;
         let sse42 = has(CpuFeature::Sse42);
+        let avx512 = has(CpuFeature::Avx512);
         Isa {
             ssse3: self.ssse3 || sse42,
             sse41: self.sse41 || sse42,
+            sse42: self.sse42 || sse42,
             avx2: self.avx2 || has(CpuFeature::Avx2),
-            avx512bw: self.avx512bw || has(CpuFeature::Avx512),
+            fma: self.fma || has(CpuFeature::Avx2),
+            bmi2: self.bmi2 || has(CpuFeature::Bmi2),
+            avx512bw: self.avx512bw || avx512,
+            avx512: self.avx512 || avx512,
             ..self
         }
     }
@@ -917,23 +928,28 @@ mod tests {
             "__AVX512BW__",
         ];
         assert_eq!(isa(&v4_macros), v4);
-        // The prelude's CPU features (systems.md §18.4): `Bmi2` needs BMI1 too, `Avx512` all
-        // five of x86-64-v4's sets, and a feature counts only with those its effect includes.
-        let v3 = ["__SSE4_2__", "__AVX2__", "__BMI__", "__BMI2__"];
+        // The prelude's CPU features (systems.md §18.4): each is its x86-64 level's whole set
+        // (`Sse42` with POPCNT, `Avx2` with FMA, F16C and MOVBE, `Bmi2` with BMI1 and LZCNT,
+        // `Avx512` all five of x86-64-v4's), and counts only with those its effect includes.
+        let v2 = ["__SSE4_2__", "__POPCNT__"];
+        let avx2 = ["__AVX2__", "__FMA__", "__F16C__", "__MOVBE__"];
+        let bmi = ["__BMI__", "__BMI2__", "__LZCNT__"];
+        let v3 = [&v2[..], &avx2, &bmi].concat();
         assert_eq!(isa(&v3).cpu_features(), 0b0111);
-        assert_eq!(isa(&["__SSE4_2__", "__BMI2__"]).cpu_features(), 0b0001);
-        assert_eq!(isa(&["__AVX2__"]).cpu_features(), 0);
-        let v4 = [
-            "__SSE4_2__",
-            "__AVX2__",
-            "__BMI__",
-            "__BMI2__",
+        assert_eq!(isa(&v2).cpu_features(), 0b0001);
+        assert_eq!(isa(&v2[..1]).cpu_features(), 0);
+        assert_eq!(isa(&[&v2[..], &bmi[1..]].concat()).cpu_features(), 0b0001);
+        assert_eq!(isa(&[&v2[..], &bmi[..2]].concat()).cpu_features(), 0b0001);
+        assert_eq!(isa(&avx2).cpu_features(), 0);
+        assert_eq!(isa(&[&v2[..], &avx2[..3]].concat()).cpu_features(), 0b0001);
+        let wide = [
             "__AVX512F__",
             "__AVX512CD__",
             "__AVX512BW__",
             "__AVX512DQ__",
             "__AVX512VL__",
         ];
+        let v4 = [&v3[..], &wide].concat();
         assert_eq!(isa(&v4).cpu_features(), 0b1111);
         assert_eq!(isa(&v4[..v4.len() - 1]).cpu_features(), 0b0111);
         let neon = Isa {

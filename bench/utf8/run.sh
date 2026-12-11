@@ -24,7 +24,7 @@ export RUSTFLAGS="-C target-cpu=native"
 "$WEIR" build -O --target-cpu native -o "$OUT/utf8" utf8.weir
 RUST="$OUT/rust-target/release/utf8_bench"
 
-count() { perf stat -x, -e instructions:u "$@" 2>&1 >/dev/null | awk -F, '/instructions/{print $1}'; }
+count() { perf stat -x, -e instructions:u "$@" 2>&1 >/dev/null | "$ROOT/bench/perf_counted.sh" instructions:u; }
 # The sum both sides print for `rounds` rounds, checked once per cell.
 same() {
     local w r

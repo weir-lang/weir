@@ -1,0 +1,476 @@
+// std::regex's Unicode word boundaries (`word_before_unicode` and `word_after_unicode`, which
+// read an ASCII byte or a two-byte sequence in a bitmap and search the tables past that), the
+// Pike VM's unanchored search (`sparse_target`, by halving; the seed only before a byte the start
+// can read, `FirstBytes`; each look-around once a position, `Looks`) and the lazy DFA's decoding
+// of characters beside them (`Dfa::compute`). Four parts: `\b` before
+// and after each scalar's encoding, which holds exactly when `is_word_char` says it is a word
+// character, for every scalar below U+0800 and a sample past it; the patterns `L C{m,n} L` (each
+// kind of Unicode word boundary or none on either side, classes whose UTF-8 automata have states
+// of many ranges) from every start of haystacks of ASCII, two-, three- and four-byte characters,
+// word ones and not, and ill-formed sequences, against a search a character at a time; random
+// patterns of literals, classes, groups, alternations, repetitions and boundaries, spelt with
+// Unicode boundaries against ASCII ones over haystacks where the two agree; and random patterns
+// of every kind of Unicode boundary, searched by the lazy DFA, against the same pattern with an
+// alternative that never matches and holds an ASCII boundary, which keeps the lazy DFA to ASCII
+// and so searches by the Pike VM past it. tests/native.rs `regex_long_native` runs it with
+// `full`: every scalar below U+0800 and every pattern; as the suite runs it, a sample of the
+// first two, the second of which takes the lazy DFA through characters past ASCII.
+use std::buf::{Buf};
+use std::env::{arg};
+use std::regex::{Regex};
+use std::string::{String, println};
+use std::ucd::{Class, class, is_word_char};
+use std::utf8::{char_at};
+
+fn compile(p: &[u8]) -> Regex with Alloc, Panic {
+    match Regex::new(p) {
+        Ok(re) => re,
+        Err(_e) => Panic.panic("does not compile"),
+    }
+}
+
+fn full() -> Bool with Env, Alloc {
+    match arg(0) {
+        Some(b) => b.as_bytes() == b"full",
+        None => false,
+    }
+}
+
+// xorshift64.
+struct Rng {
+    x: u64,
+}
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.x ^= self.x << 13;
+        self.x ^= self.x >> 7;
+        self.x ^= self.x << 17;
+        self.x
+    }
+
+    // A number below `n`, which is not 0.
+    fn below(&mut self, n: u64) -> usize {
+        if n == 0 { 0 } else { (self.next() % n).wrap::<usize>() }
+    }
+}
+
+// regex-automata's `utf8::decode_last` over `hay[..at]`: back over at most three continuation
+// bytes, then the character decoded from there, which may end before `at`.
+fn char_before(hay: &[u8], at: usize) -> Option<char> {
+    if at == 0 || at > hay.len() { return None };
+    let start = at - 1;
+    while start > 0 && at - start < 4 && hay[start] & 0xC0 == 0x80 { start -= 1 }
+    match char_at(&hay[..at], start) {
+        Some((c, _)) => Some(c),
+        None => None,
+    }
+}
+
+fn word_before(hay: &[u8], at: usize) -> Bool {
+    match char_before(hay, at) {
+        Some(c) => is_word_char(c),
+        None => false,
+    }
+}
+
+fn word_after(hay: &[u8], at: usize) -> Bool {
+    match char_at(hay, at) {
+        Some((c, _)) => is_word_char(c),
+        None => false,
+    }
+}
+
+const LOOKS: [&[u8]; 7] = [
+    b"",
+    b"\\b",
+    b"\\B",
+    b"\\b{start}",
+    b"\\b{end}",
+    b"\\b{start-half}",
+    b"\\b{end-half}",
+];
+
+// Whether look `k` of LOOKS holds at `at` (regex-automata's `LookMatcher`): `\B` and the half
+// boundaries also need the sides they read to be well formed.
+fn holds(k: usize, hay: &[u8], at: usize) -> Bool {
+    let before = word_before(hay, at);
+    let after = word_after(hay, at);
+    let bad_before = at > 0 && char_before(hay, at).is_none();
+    let bad_after = at < hay.len() && char_at(hay, at).is_none();
+    match k {
+        0 => true,
+        1 => before != after,
+        2 => !bad_before && !bad_after && before == after,
+        3 => !before && after,
+        4 => before && !after,
+        5 => !bad_before && !before,
+        _ => !bad_after && !after,
+    }
+}
+
+const CLASSES: [&[u8]; 6] = [
+    b"\\w",
+    b"\\pL",
+    b"[\xD0\xB0-\xD1\x8F\xD1\x91]",
+    b"\\W",
+    b".",
+    b"[^ ]",
+];
+
+fn member(k: usize, letters: Class, c: char) -> Bool {
+    match k {
+        0 => is_word_char(c),
+        1 => letters.contains(c),
+        2 => 'а' <= c && c <= 'я' || c == 'ё',
+        3 => !is_word_char(c),
+        4 => c != '\n',
+        _ => c != ' ',
+    }
+}
+
+// A repetition's text and its bounds (`NO_MAX` for none).
+const REPS: [&[u8]; 5] = [b"+", b"*", b"{1,3}", b"{2}", b"?"];
+const MINS: [usize; 5] = [1, 0, 1, 2, 0];
+const NO_MAX: usize = 1000;
+const MAXS: [usize; 5] = [NO_MAX, NO_MAX, 3, 2, 1];
+
+// One pattern `LOOKS[l1] CLASSES[c] REPS[q] LOOKS[l2]`.
+struct Shape: copy {
+    l1: usize,
+    c: usize,
+    q: usize,
+    l2: usize,
+}
+
+fn text(s: Shape) -> Buf<u8> with Alloc, Panic {
+    let p: Buf<u8> = Buf::new();
+    p.extend_from_bytes(LOOKS[s.l1]);
+    p.extend_from_bytes(CLASSES[s.c]);
+    p.extend_from_bytes(REPS[s.q]);
+    p.extend_from_bytes(LOOKS[s.l2]);
+    p
+}
+
+// The leftmost-first match of `s` starting at or after `from`, a character at a time: at each
+// start where the first look holds, as many members as the repetition takes, then back from the
+// most to the fewest until the second look holds.
+fn naive(s: Shape, letters: Class, hay: &[u8], from: usize) -> Option<(usize, usize)> with
+    Alloc,
+    Panic,
+{
+    let start = from;
+    while start <= hay.len() {
+        if holds(s.l1, hay, start) {
+            let ends: Buf<usize> = Buf::new();
+            ends.push(start);
+            let p = start;
+            while ends.len() <= MAXS[s.q] {
+                let Some((c, w)) = char_at(hay, p) else { break };
+                if !member(s.c, letters, c) { break };
+                p += w;
+                ends.push(p);
+            }
+            let k = ends.len();
+            while k > MINS[s.q] {
+                k -= 1;
+                if holds(s.l2, hay, ends[k]) { return Some((start, ends[k])) };
+            }
+        };
+        start += 1;
+    }
+    None
+}
+
+// The pieces a haystack is made of: ASCII word and not, Cyrillic letters, a Latin letter and a
+// sign of two bytes, a combining mark (a word character, not a letter), a CJK ideograph and
+// comma, an emoji and a mathematical letter of four bytes; a stray continuation byte, a lone
+// lead, a byte no sequence has, an overlong pair, a three-byte sequence cut short.
+const PIECES: [&[u8]; 20] = [
+    b"a",
+    b"Z",
+    b"_",
+    b"7",
+    b" ",
+    b"\n",
+    b"\xD1\x8F",
+    b"\xD0\x81",
+    b"\xC3\xA9",
+    b"\xC3\x97",
+    b"\xCC\x81",
+    b"\xE4\xB8\xAD",
+    b"\xE3\x80\x81",
+    b"\xF0\x9F\x98\x80",
+    b"\xF0\x9D\x90\x80",
+    b"\x80",
+    b"\xD0",
+    b"\xFF",
+    b"\xC0\x80",
+    b"\xE4\xB8",
+];
+
+fn report(pattern: &[u8], hay: &[u8], from: usize) with Alloc, Stdout {
+    let s: String = String::new();
+    s.push_str("differ: ");
+    s.push_utf8_lossy(pattern);
+    s.push_str(" from ");
+    s.push_fmt(&from);
+    s.push_str(" in");
+    for i in 0..hay.len() {
+        let b = hay[i];
+        s.push_fmt(&f" {b:02x}");
+    }
+    println(&s);
+}
+
+// Whether `re`, `\b`, finds the boundary before the encoding of `c` and the one after it
+// exactly when `c` is a word character.
+fn scalar_agrees(re: &mut Regex, c: char) -> Bool {
+    let b = [0u8; 4];
+    let n = c.encode_utf8(&mut b);
+    let hay = &b[..n];
+    let word = is_word_char(c);
+    let first = re.find_at(hay, 0).map(|m| m.start());
+    let last = re.find_at(hay, 1).map(|m| m.start());
+    first == (if word { Some(0) } else { None }) && last == (if word { Some(n) } else { None })
+}
+
+fn main() with Alloc, Panic, Stdout, Env {
+    let big = full();
+    let searches: usize = 0;
+    let bad: usize = 0;
+    let re = compile(b"\\b");
+    let u: u32 = 0;
+    while u < 0x110000 {
+        if let Some(c) = char::from_u32(u) {
+            if !scalar_agrees(&mut re, c) {
+                bad += 1;
+                if bad <= 5 { println(&f"differ: \\b at {u:x}") };
+            };
+            searches += 2;
+        };
+        // The suite's sample: each new character past ASCII adds states to the lazy DFA.
+        u += if u < 0x800 { if big { 1 } else { 255 } } else if big { 251 } else { 0x20003 };
+    }
+    let letters = class(b"L").expect("the class of letters");
+    let g = Rng { x: 88172645463325252 };
+    for l1 in 0..7usize {
+        for c in 0..6usize {
+            // The interpreter is slow to compile Unicode's large classes: the Cyrillic one there.
+            if !big && c != 2 { continue };
+            for q in 0..5usize {
+                for l2 in 0..7usize {
+                    if !big && (q > 0 || l1 != 1 || l2 == 0 || l2 > 2) { continue };
+                    let s = Shape { l1, c, q, l2 };
+                    let p = text(s);
+                    let re = compile(p.as_bytes());
+                    for _ in 0..if big { 32 } else { 1 } {
+                        let h: Buf<u8> = Buf::new();
+                        for _ in 0..g.below(if big { 14 } else { 6 }) {
+                            h.extend_from_bytes(PIECES[g.below(20)])
+                        }
+                        let hay = h.as_bytes();
+                        for from in 0..hay.len() + 1 {
+                            let got = re.find_at(hay, from).map(|m| (m.start(), m.end()));
+                            searches += 1;
+                            if got != naive(s, letters, hay, from) {
+                                bad += 1;
+                                if bad <= 5 { report(p.as_bytes(), hay, from) };
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Random patterns, their Unicode spelling on the Pike VM past ASCII against their ASCII one
+    // on the lazy DFA.
+    for _ in 0..if big { 3000 } else { 0 } {
+        let u: Buf<u8> = Buf::new();
+        let a: Buf<u8> = Buf::new();
+        alternation(&mut g, &mut u, &mut a, 2);
+        let ru = compile(u.as_bytes());
+        let ra = compile(a.as_bytes());
+        for _ in 0..8 {
+            let h: Buf<u8> = Buf::new();
+            for _ in 0..g.below(16) { h.extend_from_bytes(NO_WORD_PIECES[g.below(11)]) }
+            let hay = h.as_bytes();
+            for from in 0..hay.len() + 1 {
+                let got = ru.find_at(hay, from).map(|m| (m.start(), m.end()));
+                searches += 1;
+                if got != ra.find_at(hay, from).map(|m| (m.start(), m.end())) {
+                    bad += 1;
+                    if bad <= 5 { report(u.as_bytes(), hay, from) };
+                }
+            }
+        }
+    }
+    // Random patterns of Unicode boundaries on the lazy DFA, over haystacks mostly of
+    // well-formed characters, against the Pike VM.
+    for i in 0..if big { 2000 } else { 0 } {
+        let p: Buf<u8> = Buf::new();
+        wide_alternation(&mut g, &mut p, 2);
+        let r: Buf<u8> = Buf::new();
+        r.extend_from_bytes(b"(?:");
+        r.extend_from_bytes(p.as_bytes());
+        r.extend_from_bytes(b")|(?-u:\\b{start}\\b{end})");
+        let rd = compile(p.as_bytes());
+        let rp = compile(r.as_bytes());
+        for _ in 0..8 {
+            let h: Buf<u8> = Buf::new();
+            for _ in 0..g.below(24) {
+                // Every other pattern's haystacks: a piece in eight of any kind, else a
+                // well-formed one; the rest's only well-formed ones (on which the lazy DFA gives
+                // up only from inside a character).
+                let k = if i % 2 == 0 && g.below(8) == 0 { g.below(20) } else { g.below(15) };
+                h.extend_from_bytes(PIECES[k])
+            }
+            let hay = h.as_bytes();
+            for from in 0..hay.len() + 1 {
+                let got = rd.find_at(hay, from).map(|m| (m.start(), m.end()));
+                let want = rp.find_at(hay, from).map(|m| (m.start(), m.end()));
+                // The earliest end the DFA sees is the Pike VM's, or the leftmost-first match's
+                // under a literal strategy.
+                let first = rd.shortest_match_at(hay, from);
+                let shortest = first == rp.shortest_match_at(hay, from)
+                    || first == got.map(|m| m.1);
+                searches += 1;
+                if got != want || !shortest {
+                    bad += 1;
+                    if bad <= 5 { report(p.as_bytes(), hay, from) };
+                }
+            }
+        }
+    }
+    println(&f"{searches} searches, {bad} differ");
+}
+
+// Pieces whose characters past ASCII are no word characters, and ill-formed bytes none of
+// which is a continuation byte (which `\b` reads as the character an ASCII byte before it
+// starts): over them a Unicode word boundary and an ASCII one agree.
+const NO_WORD_PIECES: [&[u8]; 11] = [
+    b"a",
+    b"b",
+    b"c",
+    b" ",
+    b"\n",
+    b"\xC3\x97",
+    b"\xE3\x80\x81",
+    b"\xF0\x9F\x98\x80",
+    b"\xFF",
+    b"\xD0",
+    b"\xC3\x97 ",
+];
+
+// One atom of a random pattern, spelt twice: `u` with Unicode word boundaries, `a` with ASCII
+// ones; whether a repetition may follow it.
+fn atom(g: &mut Rng, u: &mut Buf<u8>, a: &mut Buf<u8>, depth: u32) -> Bool with Alloc, Panic {
+    let lits: [&[u8]; 4] = [b"a", b"b", b" ", b"\xC3\x97"];
+    let classes: [&[u8]; 7] = [b"[ab]", b"[^ ]", b".", b"\\w", b"\\W", b"\\s", b"[a-c\xC3\x97]"];
+    let unicode: [&[u8]; 5] = [b"\\b", b"\\b{start}", b"\\b{end}", b"^", b"$"];
+    let ascii: [&[u8]; 5] = [b"(?-u:\\b)", b"(?-u:\\b{start})", b"(?-u:\\b{end})", b"^", b"$"];
+    let k = g.below(10);
+    if k < 3 {
+        let l = lits[g.below(4)];
+        u.extend_from_bytes(l);
+        a.extend_from_bytes(l);
+        true
+    } else if k < 6 {
+        let c = classes[g.below(7)];
+        u.extend_from_bytes(c);
+        a.extend_from_bytes(c);
+        true
+    } else if k < 8 && depth > 0 {
+        let open: &[u8] = if g.below(3) == 0 { b"(?:" } else { b"(" };
+        u.extend_from_bytes(open);
+        a.extend_from_bytes(open);
+        alternation(g, u, a, depth - 1);
+        u.push(b')');
+        a.push(b')');
+        true
+    } else {
+        let j = g.below(5);
+        u.extend_from_bytes(unicode[j]);
+        a.extend_from_bytes(ascii[j]);
+        false
+    }
+}
+
+fn alternation(g: &mut Rng, u: &mut Buf<u8>, a: &mut Buf<u8>, depth: u32) with Alloc, Panic {
+    let reps: [&[u8]; 6] = [b"*", b"+", b"?", b"{2}", b"{1,3}", b"*?"];
+    for k in 0..1 + g.below(3) {
+        if k > 0 {
+            u.push(b'|');
+            a.push(b'|');
+        };
+        for _ in 0..1 + g.below(4) {
+            if atom(g, u, a, depth) && g.below(2) == 0 {
+                let r = reps[g.below(6)];
+                u.extend_from_bytes(r);
+                a.extend_from_bytes(r);
+            }
+        }
+    }
+}
+
+const WIDE_ATOMS: [&[u8]; 14] = [
+    b"a",
+    b" ",
+    b"\xD1\x8F",
+    b"\xC3\xA9",
+    b"\xC3\x97",
+    b"\xE4\xB8\xAD",
+    b"\\w",
+    b"\\W",
+    b".",
+    b"[^ ]",
+    b"[\xD0\xB0-\xD1\x8F]",
+    b"\\s",
+    b"[a-c\xC3\xA9\xC3\x97]",
+    b"\\pL",
+];
+
+const WIDE_LOOKS: [&[u8]; 10] = [
+    b"\\b",
+    b"\\B",
+    b"\\b{start}",
+    b"\\b{end}",
+    b"\\b{start-half}",
+    b"\\b{end-half}",
+    b"^",
+    b"$",
+    b"(?m:^)",
+    b"(?m:$)",
+];
+
+// One atom of a random pattern of Unicode boundaries; whether a repetition may follow it.
+fn wide_atom(g: &mut Rng, p: &mut Buf<u8>, depth: u32) -> Bool with Alloc, Panic {
+    let k = g.below(10);
+    if k < 5 {
+        let j = g.below(14);
+        p.extend_from_bytes(WIDE_ATOMS[j]);
+        true
+    } else if k < 7 && depth > 0 {
+        p.extend_from_bytes(if g.below(3) == 0 { b"(?:" } else { b"(" });
+        wide_alternation(g, p, depth - 1);
+        p.push(b')');
+        true
+    } else {
+        p.extend_from_bytes(WIDE_LOOKS[g.below(10)]);
+        false
+    }
+}
+
+fn wide_alternation(g: &mut Rng, p: &mut Buf<u8>, depth: u32) with Alloc, Panic {
+    let reps: [&[u8]; 6] = [b"*", b"+", b"?", b"{2}", b"{1,3}", b"*?"];
+    for k in 0..1 + g.below(3) {
+        if k > 0 { p.push(b'|') };
+        for _ in 0..1 + g.below(4) {
+            if wide_atom(g, p, depth) && g.below(2) == 0 { p.extend_from_bytes(reps[g.below(6)]) }
+        }
+    }
+}
+
+//> 47 searches, 0 differ
+//> outcome: value ()
+//> trace:

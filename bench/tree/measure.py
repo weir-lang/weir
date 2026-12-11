@@ -6,10 +6,11 @@ minimum over RUNS runs; every binary must print the same checksum. A class's cou
 its mode's count less the mode before it (bulk load less key generation, per key; the others less
 bulk load, per operation). Prints one markdown table per counter.
 """
-import subprocess, sys
+import os, subprocess, sys
 out, cpu, sizes, ops, runs = sys.argv[1], sys.argv[2], sys.argv[3].split(), int(sys.argv[4]), int(sys.argv[5])
 dists, bins = [int(d) for d in sys.argv[6].split()], sys.argv[7:]
 EVENTS = ["instructions:u", "cycles:u", "L1-dcache-load-misses:u", "branch-misses:u"]
+COUNTED = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "perf_counted.sh")
 MODES = {0: "keys", 1: "load", 2: "get", 3: "insert", 4: "scan100", 5: "zipf mix"}
 DISTS = {0: "seq", 1: "uniform"}
 
@@ -20,11 +21,9 @@ def measure(b, lg, dist, mode):
                             f"{out}/{b}", str(lg), str(dist), str(mode), str(ops)],
                            capture_output=True, text=True, check=True)
         outcome = next(l for l in p.stdout.splitlines() if l.startswith("outcome:"))
-        c = {}
-        for line in p.stderr.splitlines():
-            f = line.split(",")
-            if len(f) > 2 and f[2] in EVENTS:
-                c[f[2]] = float(f[0])
+        # Each event summed over its counted lines (a hybrid CPU prints one per PMU).
+        r = subprocess.run([COUNTED] + EVENTS, input=p.stderr, capture_output=True, text=True, check=True)
+        c = dict(zip(EVENTS, map(float, r.stdout.split())))
         best = c if best is None else {e: min(best[e], c[e]) for e in EVENTS}
     return best, outcome
 

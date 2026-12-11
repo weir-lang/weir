@@ -195,6 +195,8 @@ OUT = {'spn': ('let out = atomic(0);', 'NurseryOn', 'spawn', lambda u: f'out.sto
 # `port_spn.py`): the corpus ports' minimal executor in surface syntax, `n.yield_now()` after the
 # spawn so the hazard runs beside the task (guarded where it consumes, since `yield_now` is
 # `once`; none for an exclusive handler-state source, whose body would migrate under it, R-Migrate).
+# The built-ins TEXEC calls, declared in std::sched since the built-ins moved to their home modules.
+SCHED_USE = 'use std::sched::{slot_done, slot_drop, slot_next, slot_push_ready, slot_take, task};'
 TEXEC = '''
 effect Tasks {
     once fn yield_now();
@@ -243,7 +245,7 @@ def task_port(row, t):
     k = 0
     while k < len(lines) and lines[k].startswith('use '):
         k += 1
-    return '\n'.join(lines[:k]) + '\n' + TEXEC + '\n'.join(lines[k:])
+    return '\n'.join(lines[:k] + [SCHED_USE]) + '\n' + TEXEC + '\n'.join(lines[k:])
 
 
 def use(item, e, elem):

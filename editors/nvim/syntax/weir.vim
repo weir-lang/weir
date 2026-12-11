@@ -71,7 +71,7 @@ let s:builtins = [
       \ 'op_statat', 'op_fstat', 'op_readlinkat', 'op_symlinkat', 'op_shutdown', 'op_sockname', 'op_park_timeout',
       \ 'bytes_new', 'bytes_len', 'byte_at', 'byte_set', 'byte_get', 'byte_put', 'slice', 'slice_mut',
       \ 'str_len', 'str_byte', 'str_bytes', 'put_str', 'put_bytes', 'copy_bytes', 'load_be', 'load_le', 'store_be', 'store_le',
-      \ 'str_load_be', 'str_load_le',
+      \ 'str_load_be', 'str_load_le', 'bytes_align_offset',
       \ 'atomic', 'atomic_load', 'atomic_store', 'atomic_swap', 'fetch_add', 'fetch_sub',
       \ 'fetch_and', 'fetch_or', 'fetch_xor', 'fetch_max', 'fetch_min', 'compare_exchange',
       \ 'compare_exchange_weak', 'atomic_into_inner', 'fence', 'compiler_fence', 'mutex',

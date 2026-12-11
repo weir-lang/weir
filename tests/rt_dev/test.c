@@ -357,6 +357,64 @@ static void list_kind_checks(int dfd) {
   CHECK(unlinkat(dfd, "kd", AT_REMOVEDIR) == 0, "rmdir kd: errno %d", errno);
 }
 
+/* LIST of one descriptor from several threads at once (decision 14136): a listing rewinds the
+ * descriptor and reads it to its end under that descriptor's lock, so each listing holds every
+ * entry once, in order. Without the lock a rewind in the middle of another thread's read hands
+ * that read the entries again. */
+enum { SHARED_NAMES = 300, SHARED_THREADS = 4, SHARED_ROUNDS = 200, SHARED_BUF = 16384 };
+
+typedef struct {
+  int64_t fd;
+  int short_lists;
+} ListJob;
+
+static void *list_again(void *arg) {
+  ListJob *j = arg;
+  char *buf = malloc(SHARED_BUF);
+  for (int r = 0; r < SHARED_ROUNDS; r++) {
+    WeirDevOp ls = op_of(WEIR_DEV_LIST);
+    ls.fd = j->fd;
+    ls.buf = buf;
+    ls.len = SHARED_BUF;
+    int64_t v;
+    if (weir_dev_run(&ls, &v) != 1 || v != SHARED_NAMES || memcmp(buf, "\x08" "n000", 6) != 0 ||
+        memcmp(buf + 6 * (SHARED_NAMES - 1), "\x08" "n299", 6) != 0)
+      j->short_lists++;
+  }
+  free(buf);
+  return NULL;
+}
+
+static void list_shared_checks(int dfd) {
+  CHECK(mkdirat(dfd, "many", 0755) == 0, "mkdir many: errno %d", errno);
+  int m = openat(dfd, "many", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  CHECK(m >= 0, "open many: errno %d", errno);
+  char name[8];
+  for (int i = 0; i < SHARED_NAMES; i++) {
+    snprintf(name, sizeof name, "n%03d", i);
+    int f = openat(m, name, O_CREAT | O_WRONLY | O_CLOEXEC, 0644);
+    CHECK(f >= 0, "create %s: errno %d", name, errno);
+    close(f);
+  }
+  ListJob jobs[SHARED_THREADS];
+  pthread_t t[SHARED_THREADS];
+  for (int i = 0; i < SHARED_THREADS; i++) {
+    jobs[i] = (ListJob){m, 0};
+    CHECK(pthread_create(&t[i], NULL, list_again, &jobs[i]) == 0, "pthread_create");
+  }
+  for (int i = 0; i < SHARED_THREADS; i++) {
+    pthread_join(t[i], NULL);
+    CHECK(jobs[i].short_lists == 0, "thread %d: %d of %d listings not whole", i,
+          jobs[i].short_lists, SHARED_ROUNDS);
+  }
+  for (int i = 0; i < SHARED_NAMES; i++) {
+    snprintf(name, sizeof name, "n%03d", i);
+    CHECK(unlinkat(m, name, 0) == 0, "unlink %s: errno %d", name, errno);
+  }
+  close(m);
+  CHECK(unlinkat(dfd, "many", AT_REMOVEDIR) == 0, "rmdir many: errno %d", errno);
+}
+
 /* GETRANDOM (decision 4336): weir_dev_getrandom fills a buffer past getrandom(2)'s 256-byte
  * single-call guarantee and two draws differ; the simulated stream is SplitMix64's from counter 0,
  * least significant byte first, whatever the split, as the interpreter's `sim_entropy` gives it. */
@@ -812,6 +870,7 @@ int main(void) {
   CHECK(c.ok == 0 && c.val == EBADF, "poll closed fd: ok=%ld val=%ld", (long)c.ok, (long)c.val);
   fs_checks(dfd, ffd, cfd);
   list_kind_checks(dfd);
+  list_shared_checks(dfd);
   WeirDevOp cl = op_of(WEIR_DEV_CLOSE);
   cl.fd = ffd;
   cl.y = 1;

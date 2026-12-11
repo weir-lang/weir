@@ -49,7 +49,7 @@ wall() {
 # The mean user-space instructions of RUNS runs of a binary.
 instructions() {
     taskset -c "$CPUS" perf stat -x, -e instructions:u -r "$RUNS" "$1" 2>&1 >/dev/null \
-        | awk -F, '/instructions/ { print $1 }'
+        | bench/perf_counted.sh instructions:u
 }
 
 N=$((20000 * 256))

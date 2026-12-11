@@ -577,6 +577,7 @@ fn every_builtin_has_a_home_or_a_form() {
         "byte_get",
         "byte_put",
         "byte_set",
+        "bytes_align_offset",
         "bytes_len",
         "carryless_mul",
         "char_from_u32_unchecked",

@@ -1,0 +1,89 @@
+// `Dir::list` into a `Listing` answers what `Dir::read_dir` answers, name for name and kind for
+// kind: an empty directory, a directory of a file, a subdirectory and a file, and one of 100
+// names of 184 bytes (about 18 KiB, so the buffer doubles from 4 KiB to 32 KiB), then the small
+// one again into the grown listing, which keeps none of the 100. `split_off` moves the entries
+// from one on into a listing of their own: inside, at the end, and at the start.
+use std::buf::{Buf};
+use std::bytes::{starts_with};
+use std::fs::{Dir, DirEntry, Fs, Listing};
+use std::memfs::{MemFs, MemTree, root};
+use std::test::{assert, assert_eq, assert_ok};
+
+const PAD: [u8; 180] = [b'x'; 180];
+
+// `b` and `i` in three digits, padded to 184 bytes.
+fn name(i: usize) -> Buf<u8> with Alloc portable {
+    let b: Buf<u8> = Buf::new();
+    b.push(b'b');
+    b.push(b'0' +% (i / 100).wrap::<u8>());
+    b.push(b'0' +% (i / 10 % 10).wrap::<u8>());
+    b.push(b'0' +% (i % 10).wrap::<u8>());
+    b.extend_from_bytes(&PAD);
+    b
+}
+
+fn same(a: &[u8], b: &[u8]) -> Bool {
+    a.len() == b.len() && starts_with(a, b)
+}
+
+// Whether `l` holds what `read_dir` answers for `d`: as many entries, each with its name and
+// kind, and none past them.
+fn as_read_dir(d: &Dir, l: &Listing) -> Bool with Fs, Alloc portable, Panic {
+    let es: Buf<DirEntry> = assert_ok(d.read_dir());
+    if es.len() != l.len() { return false };
+    for i in 0..es.len() {
+        let Some((n, k)) = l.get(i) else { return false };
+        let e = &es[i];
+        if !same(n, e.file_name()) || k != e.file_type() { return false }
+    };
+    l.get(l.len()).is_none()
+}
+
+// Whether the `i`th entry of `l` is `name(k)`.
+fn holds(l: &Listing, i: usize, k: usize) -> Bool with Alloc portable {
+    match l.get(i) {
+        Some((n, _)) => same(n, name(k).as_bytes()),
+        None => false,
+    }
+}
+
+fn on_memfs() with MemTree, Alloc portable, Panic {
+    let top = root().expect("the tree's root");
+    assert_ok(top.mkdir(b"empty"));
+    assert_ok(top.mkdir(b"few"));
+    let few = assert_ok(top.open_dir(b"few"));
+    assert_ok(few.write_all(b"c", b""));
+    assert_ok(few.mkdir(b"a"));
+    assert_ok(few.write_all(b"b", b""));
+    assert_ok(top.mkdir(b"many"));
+    let many = assert_ok(top.open_dir(b"many"));
+    for i in 0..100 { assert_ok(many.write_all(name(i).as_bytes(), b"")) };
+    let l = Listing::new();
+    let empty = assert_ok(top.open_dir(b"empty"));
+    assert_eq(assert_ok(empty.list(&mut l)), 0);
+    assert(as_read_dir(&empty, &l), "the empty directory");
+    assert_eq(assert_ok(few.list(&mut l)), 3);
+    assert(as_read_dir(&few, &l), "three entries");
+    assert_eq(assert_ok(many.list(&mut l)), 100);
+    assert(as_read_dir(&many, &l), "100 long names");
+    assert_eq(assert_ok(few.list(&mut l)), 3);
+    assert(as_read_dir(&few, &l), "three entries after 100");
+    assert_eq(assert_ok(many.list(&mut l)), 100);
+    let tail = l.split_off(60);
+    assert_eq((l.len(), tail.len()), (60, 40));
+    assert(holds(&l, 59, 59) && holds(&tail, 0, 60) && holds(&tail, 39, 99), "split at 60");
+    assert(l.get(60).is_none() && tail.get(40).is_none(), "nothing past either part");
+    let none = l.split_off(60);
+    assert_eq((l.len(), none.len()), (60, 0));
+    let all = l.split_off(0);
+    assert_eq((l.len(), all.len()), (0, 60));
+    assert(holds(&all, 0, 0) && holds(&all, 59, 59), "split at 0");
+}
+
+fn main() -> Int with Alloc, Loopback, Panic {
+    with MemFs(slots()) { on_memfs() };
+    0
+}
+
+//> outcome: value 0
+//> trace:

@@ -1106,6 +1106,9 @@ named_enum! {
         /// `copy_bytes[p](dst, src)`: every byte of `src` over every byte of `dst`, of equal
         /// lengths (Rust's `copy_from_slice`, decision 4501).
         Copy => "copy_bytes",
+        /// `bytes_align_offset(b, n)`: the bytes from `b`'s first byte to the next address
+        /// that is a multiple of `n`, below `n`; it reads no byte (R-Bytes *Alignment*).
+        AlignOffset => "bytes_align_offset",
     }
 }
 
@@ -1134,6 +1137,7 @@ impl BytesOp {
             BytesOp::PutStr => (vec![view(Mut), usize_t(), Ty::Str], usize_t()),
             BytesOp::PutBytes => (vec![view(Mut), usize_t(), view(Shared)], usize_t()),
             BytesOp::Copy => (vec![view(Mut), view(Shared)], Ty::Unit),
+            BytesOp::AlignOffset => (vec![view(Shared), usize_t()], usize_t()),
         }
     }
 
@@ -1149,9 +1153,12 @@ impl BytesOp {
             | BytesOp::PutStr
             | BytesOp::PutBytes
             | BytesOp::Copy => true,
-            BytesOp::Len | BytesOp::Get | BytesOp::Put | BytesOp::StrLen | BytesOp::StrBytes => {
-                false
-            }
+            BytesOp::Len
+            | BytesOp::Get
+            | BytesOp::Put
+            | BytesOp::StrLen
+            | BytesOp::StrBytes
+            | BytesOp::AlignOffset => false,
         }
     }
 
@@ -1176,7 +1183,8 @@ impl BytesOp {
             | BytesOp::Get
             | BytesOp::Put
             | BytesOp::StrLen
-            | BytesOp::StrBytes => None,
+            | BytesOp::StrBytes
+            | BytesOp::AlignOffset => None,
         }
     }
 }
@@ -1889,7 +1897,11 @@ impl Builtin {
             Builtin::Bytes(op) => {
                 let arity = match op {
                     BytesOp::Len | BytesOp::StrLen | BytesOp::StrBytes => 1,
-                    BytesOp::At | BytesOp::Get | BytesOp::StrByte | BytesOp::Copy => 2,
+                    BytesOp::At
+                    | BytesOp::Get
+                    | BytesOp::StrByte
+                    | BytesOp::Copy
+                    | BytesOp::AlignOffset => 2,
                     BytesOp::Set
                     | BytesOp::Put
                     | BytesOp::Slice

@@ -139,6 +139,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             site: None,
             // A canonical clause is `tail` (R-Canon): it suspends through no row capability.
             shielded: Vec::new(),
+            isa: 0,
         };
         let ptr = Operand::local(frame_ptr, MirTy::Ptr);
         Ok((CapId::User(self.cx.intern(inst)), ptr))

@@ -44,7 +44,7 @@ done
 counts() {
     local stat allocs calls libs
     stat=$(taskset -c "$CPUS" perf stat -x, -r "$RUNS" -e page-faults,instructions:u,instructions:k \
-        "./$1" </dev/null 2>&1 >/dev/null | cut -d, -f1 | paste -sd' ')
+        "./$1" </dev/null 2>&1 >/dev/null | "$ROOT/bench/perf_counted.sh" page-faults instructions:u instructions:k)
     allocs=$(LD_PRELOAD=./alloccount.so "./$1" </dev/null 2>&1 >/dev/null | sed -n 's/^allocs: //p')
     calls=$(strace -f -c -o "$1.strace" "./$1" </dev/null >/dev/null 2>&1; awk '/^100.00/ {print $4}' "$1.strace")
     libs=$(readelf -d "$1" | sed -n 's/.*Shared library: \[\(.*\)\]/\1/p' | paste -sd' ')

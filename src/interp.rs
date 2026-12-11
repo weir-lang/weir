@@ -137,10 +137,11 @@ use walk::{Crossing, Site, Sites};
 pub const MAX_PAR_BRANCHES: i64 = 256;
 
 /// What a run may hold live, in the interpreter's own count (`Limit::Memory`): a `Bytes[n]`
-/// counts `n`, and an object, each of its fields and each raw slot `SLOT_BYTES`. Storage that
-/// ends (a dropped value, a destroyed object, a released region, `free_raw`) gives its count
-/// back, so only what is live counts. The count is fixed by the interpreter, never the host's
-/// memory, so whether a run exhausts it is a function of the program (R-Comptime clause 5).
+/// counts `n`, an object and each of its fields `SLOT_BYTES`, and a raw allocation its slots'
+/// bytes, its element's size each, as natively. Storage that ends (a dropped value, a destroyed
+/// object, a released region, `free_raw`) gives its count back, so only what is live counts.
+/// The count is fixed by the interpreter, never the host's memory, so whether a run exhausts it
+/// is a function of the program (R-Comptime clause 5).
 pub const MAX_MEMORY: usize = 1 << 28;
 
 /// What one value slot counts against `MAX_MEMORY`.

@@ -726,16 +726,28 @@ fn impl_caps<'m>(
     for w in methods.iter().filter_map(|m| m.limit.as_ref()) {
         refuse_within(env, w, RowSite::TraitImpl);
     }
-    for ra in methods.iter().flat_map(|m| &m.row) {
-        let is_dup_bare = ra.name.is_none()
-            && combined_row.iter().any(|existing| {
-                existing.name.is_none()
-                    && existing.atom.name == ra.atom.name
-                    && existing.targs == ra.targs
-                    && existing.region == ra.region
+    // A bare atom an earlier method already wrote is the impl's one capability: atoms compare
+    // by what they name, their spans being each method's own. Within one method a repeat
+    // stays for `lower_row` to refuse.
+    let bare_key = |ra: &ast::RowAtom| {
+        let bare = ra.name.is_none()
+            && ra.targs.is_empty()
+            && ra.region.is_none()
+            && ra.bound.is_empty()
+            && !ra.reserve;
+        bare.then(|| ra.atom.to_string())
+    };
+    for m in &methods {
+        let earlier = combined_row.len();
+        for ra in &m.row {
+            let dup = bare_key(ra).is_some_and(|k| {
+                combined_row[..earlier]
+                    .iter()
+                    .any(|e| bare_key(e).as_ref() == Some(&k))
             });
-        if !is_dup_bare {
-            combined_row.push(ra.clone());
+            if !dup {
+                combined_row.push(ra.clone());
+            }
         }
     }
     lower_item_caps(

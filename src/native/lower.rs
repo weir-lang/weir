@@ -19,7 +19,7 @@ use crate::native::mir::{
     ParVerdict, Place, PlaceElem, RetShape, RtFn, Rvalue, SaturatingOp, Shape, SimdRv,
     Stmt as MirStmt, TagRead, Terminator, VariantField, VariantLayout,
 };
-use crate::prelude::{CpuSet, Feature};
+use crate::prelude::{CpuSet, Feature, Level};
 use crate::syntax::RootEffect;
 use crate::syntax::{
     AMBIENT, ArithOp, ArrayOp, AtomicOp, AtomicOrd, BinOp, BitsOp, Block, Builtin, BytesOp, CapArg,
@@ -259,6 +259,9 @@ struct HandlerInst {
     /// The suspending capabilities of `caps` supplied inside a `shield` (their index): its
     /// clauses and `finally` run at the `with`, inside that `shield` (`bind_frame_caps`).
     shielded: Vec<usize>,
+    /// The CPU features its installation proved beyond its handler's own (`Feature::bit`s): the
+    /// level of a `Widest` arm, which makes each arm its own instance; else none.
+    isa: u8,
 }
 
 /// `caps` as an error names them, `[a, b]`, each `depth` levels deep (`CapId::sketch`).
@@ -751,6 +754,11 @@ fn feature_bits(f: Feature) -> u8 {
         .fold(0, |acc, g| acc | g.bit())
 }
 
+/// The bits of every feature a CPU at `level` has (`feature_bits`).
+fn level_bits(level: Level) -> u8 {
+    (level.features().iter()).fold(0, |acc, &f| acc | feature_bits(f))
+}
+
 /// Every `Bytes[n]` call argument that is not a whole local is first moved into one: a `Bytes`
 /// parameter is `byval` at `llvm.rs`'s `BYTES_ALIGN`, which the caller's source must have too,
 /// and a whole `Bytes` local has it wherever it is stored (decision 3872).
@@ -1161,15 +1169,15 @@ impl<'a, 'p> LowerCtx<'a, 'p> {
     }
 
     /// The CPU features a capability proves (systems.md §18.4, "An instance holds what its
-    /// capabilities hold"): a feature handler's instance its feature and those it includes, any
-    /// other handler instance those of the capabilities its Δ_inst holds, transitively. Such a
-    /// token exists only past an installation whose test passed.
+    /// capabilities hold"): a feature handler's instance its feature and those it includes, a
+    /// `Widest` arm's its level, any other handler instance those of the capabilities its Δ_inst
+    /// holds, transitively. Such a token exists only past an installation whose test passed.
     fn cap_features(&self, c: &CapId) -> u8 {
         match c {
             CapId::User(inst) => {
                 let own = (self.idx.handler(&inst.handler))
                     .and_then(Feature::of_handler)
-                    .map_or(0, feature_bits);
+                    .map_or(inst.isa, |f| inst.isa | feature_bits(f));
                 (inst.caps.iter()).fold(own, |acc, c| acc | self.cap_features(c))
             }
             CapId::Root(_)
@@ -1177,6 +1185,16 @@ impl<'a, 'p> LowerCtx<'a, 'p> {
             | CapId::ArenaAlloc(_)
             | CapId::PoolAlloc(_)
             | CapId::ArenaFree(_) => 0,
+        }
+    }
+
+    /// The features a `with` body is compiled with for installing `c`: those `c` proves
+    /// (`cap_features`), but none for a `Widest` arm, whose level is for what the body calls
+    /// with `c`.
+    fn body_features(&self, c: &CapId) -> u8 {
+        match c {
+            CapId::User(inst) if inst.isa != 0 => 0,
+            c => self.cap_features(c),
         }
     }
 
@@ -2055,6 +2073,7 @@ impl<'a, 'p> LowerCtx<'a, 'p> {
                 args: Vec::new(),
                 site: None,
                 shielded: Vec::new(),
+                isa: 0,
             }),
         ))
     }

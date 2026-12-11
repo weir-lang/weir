@@ -1,6 +1,6 @@
 //! `std::utf8` natively (systems.md §18.8, decisions 7450–7459): its `tests/std/utf8*.weir`
-//! programs print their footers built at -O0 and -O2 for the x86-64 baseline (sixteen byte loads
-//! per lookup), x86-64-v2 (SSSE3's `pshufb`) and x86-64-v3 (AVX2's), and `valid_up_to`'s block
+//! programs print their footers built at -O0 and -O2 for the x86-64 baseline (a select tree per
+//! lookup), x86-64-v2 (SSSE3's `pshufb`) and x86-64-v3 (AVX2's), and `valid_up_to`'s block
 //! loop is `vpshufb` with no call at x86-64-v3.
 
 use std::collections::BTreeMap;

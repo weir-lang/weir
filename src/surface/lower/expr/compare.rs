@@ -55,11 +55,17 @@ impl BodyLowerer<'_> {
     ) -> (Expr, ITy) {
         let r_ty = self.infer.resolve(self.ity(r.id));
         let compared = self.compared(op_ty);
-        // Operands of two types: Core W reports a number against anything else, the surface a
-        // value it compares through `std::cmp`.
-        if let Compared::Trait { .. } = compared
-            && !self.infer.unify(op_ty, &r_ty)
-        {
+        // Operands of two types: Core W reports a number against anything else and a `Bool` it
+        // tests for equality, the surface a value it compares through `std::cmp` (a `Bool` it
+        // orders among them), before naming the trait: a literal operand makes the comparison
+        // one std's reach (`materialise::builtin_comparison`) took no `std::cmp` for.
+        let through_std = match compared {
+            Compared::Trait { .. } => true,
+            Compared::Bool(_) => !matches!(op, ast::BinOp::Eq | ast::BinOp::Ne),
+            Compared::Number(_) | Compared::Open => false,
+        };
+        if through_std && !self.infer.unify(op_ty, &r_ty) {
+            let r_ty = self.infer.literal_default(&r_ty).unwrap_or(r_ty);
             let msg = format!(
                 "`{}` compares two values of one type: the left is `{}`, the right `{}`",
                 op_text(op),

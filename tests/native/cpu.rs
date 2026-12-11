@@ -8,28 +8,34 @@ use std::path::Path;
 use std::process::{Command, Output};
 
 use super::common::{OutputWithin, RUN_LIMIT, Scratch, TOOL_LIMIT};
-use super::{Bin, RtFlags, analysis, emit_ir, file_analysis, in_slice, typed};
+use super::{Bin, RtFlags, analysis, emit_ir, emit_ir_for, file_analysis, in_slice, typed};
 use weir::interp::Limits;
-use weir::native::{self, BuildOpts, EmitOpts, OptLevel, Target};
+use weir::native::{self, BuildOpts, EmitOpts, Isa, OptLevel, Target};
 use weir::prelude::{CpuSet, Feature};
+
+/// The `"target-features"` of an instance given an `Avx2` token on the x86-64 baseline: the
+/// sets of x86-64-v3 but the bit manipulation (`Bmi2`'s), SSE4.2 and POPCNT included.
+const AVX2: &str = "\"target-features\"=\"+sse4.2,+popcnt,+avx2,+fma,+f16c,+movbe\"";
 
 /// The features this host has, as `WEIR_CPU` names them (`none` for none): what the runtime's
 /// `cpuid` and `xgetbv` detection finds, by `std`'s detection of the same instruction sets and
-/// register state.
+/// register state, each feature its x86-64 level's whole set.
 pub(super) fn host_names() -> String {
     let mut names: Vec<&str> = Vec::new();
     #[cfg(target_arch = "x86_64")]
     {
         use std::arch::is_x86_feature_detected as has;
-        let sse42 = has!("ssse3") && has!("sse4.1") && has!("sse4.2");
-        let avx2 = sse42 && has!("avx") && has!("avx2");
+        let sse42 =
+            has!("sse3") && has!("ssse3") && has!("sse4.1") && has!("sse4.2") && has!("popcnt");
+        let avx2 =
+            sse42 && has!("avx") && has!("avx2") && has!("fma") && has!("f16c") && has!("movbe");
         let avx512 = avx2
             && has!("avx512f")
             && has!("avx512cd")
             && has!("avx512bw")
             && has!("avx512dq")
             && has!("avx512vl");
-        let bmi2 = has!("bmi1") && has!("bmi2");
+        let bmi2 = has!("bmi1") && has!("bmi2") && has!("lzcnt");
         for (on, name) in [
             (sse42, "sse42"),
             (avx2, "avx2"),
@@ -99,8 +105,7 @@ fn vectors_cross_feature_boundaries() {
         .find(|l| l.starts_with("define") && l.contains("@w.fn_wide."))
         .expect("`wide` is defined");
     assert!(
-        wide.contains("\"target-features\"=\"+sse4.2,+avx2\"")
-            && wide.contains("ptr byval(<8 x i64>)"),
+        wide.contains(AVX2) && wide.contains("ptr byval(<8 x i64>)"),
         "{wide}"
     );
 }
@@ -142,7 +147,6 @@ fn vectors_and_only_vectors_cross_in_memory() {
             "`{ty}` crossing as `{crossing}`: {wide}"
         );
     }
-    let avx2 = "\"target-features\"=\"+sse4.2,+avx2\"";
     for name in [
         "fn_wide",
         "fn_two",
@@ -153,7 +157,7 @@ fn vectors_and_only_vectors_cross_in_memory() {
         "with_body_HasAvx2",
     ] {
         for l in defines(name) {
-            assert!(l.contains(avx2), "{l}");
+            assert!(l.contains(AVX2), "{l}");
         }
     }
     for l in defines("with_body_HasSse42") {
@@ -224,10 +228,7 @@ fn instances(ir: &str, name: &str) -> Vec<(String, bool)> {
             let at = l.find(&format!("@w.fn_{name}."))?;
             let sym = &l[at + 1..];
             let sym = &sym[..sym.find('(')?];
-            Some((
-                sym.to_string(),
-                l.contains("\"target-features\"=\"+sse4.2,+avx2\""),
-            ))
+            Some((sym.to_string(), l.contains(AVX2)))
         })
         .collect()
 }
@@ -357,4 +358,90 @@ fn dispatch_runs_both_branches() {
     assert_eq!(outcome(&got, &out), "outcome: value 21");
     let (got, out) = run(&Bin::of(&avx2, v3), Some("none"));
     assert_eq!(outcome(&got, &out), "outcome: value 1");
+}
+
+/// systems.md §18.4 "Dispatch without a `Cpu`": `cpu_widest.w`'s `count` installs `Widest`
+/// with an empty row, so `below`, which takes `Isa`, has an instance compiled for x86-64-v3, one
+/// for x86-64-v2 and one for the build's baseline. The installation asks the runtime's word for
+/// AVX2 and BMI2 (x86-64-v3) and for SSE4.2 (x86-64-v2), and nothing else: one load and test a
+/// feature. The run matches the interpreter, and gives its value with each level forced by
+/// `WEIR_CPU` at -O0 and -O2. For a target at x86-64-v3 the tests fold, and no load is left.
+#[test]
+fn widest_has_an_instance_per_level() {
+    let src = include_str!("cpu_widest.w");
+    let ir = in_slice("cpu_widest.w", src).ir;
+    let mut levels: Vec<&str> = (ir.lines())
+        .filter(|l| l.starts_with("define") && l.contains("@w.fn_below."))
+        .map(|l| match l.split_once("\"target-features\"=\"") {
+            Some((_, fs)) => &fs[..fs.find('"').unwrap_or(fs.len())],
+            None => "",
+        })
+        .collect();
+    levels.sort_unstable();
+    let v3 = "+sse4.2,+popcnt,+avx2,+fma,+f16c,+movbe,+bmi,+bmi2,+lzcnt";
+    assert_eq!(levels, ["", "+sse4.2,+popcnt", v3], "{ir}");
+    // The masks of the runtime's word `count` tests: `Feature::bit`s.
+    let masks = |ir: &str| -> Vec<String> {
+        let count = (ir.split("\ndefine "))
+            .find(|f| f.contains("@w.fn_count."))
+            .unwrap_or_else(|| panic!("no `count` in:\n{ir}"));
+        let loads: Vec<&str> = (count.lines())
+            .filter_map(|l| l.split_once(" = load i64, ptr @weir_rt_cpu"))
+            .map(|(t, _)| t.trim())
+            .collect();
+        (loads.iter())
+            .filter_map(|t| {
+                let and = format!(" = and i64 {t}, ");
+                let l = count.lines().find(|l| l.contains(&and))?;
+                Some(l.rsplit(' ').next()?.to_string())
+            })
+            .collect::<Vec<_>>()
+    };
+    let bit = |f: Feature| f.bit().to_string();
+    let mut tested = masks(&ir);
+    tested.sort_unstable();
+    let want = [bit(Feature::Sse42), bit(Feature::Avx2), bit(Feature::Bmi2)];
+    assert_eq!(tested, want, "{ir}");
+    let v3_isa = Isa {
+        sse2: true,
+        ssse3: true,
+        sse41: true,
+        sse42: true,
+        avx2: true,
+        fma: true,
+        bmi2: true,
+        ..Isa::default()
+    };
+    assert!(masks(&emit_ir_for(src, v3_isa)).is_empty());
+    let widest = analysis(src);
+    for opts in [BuildOpts::O0, O2] {
+        let bin = Bin::of(&widest, opts);
+        let forced = ["none", "sse42", "sse42,bmi2", "avx2", "avx2,bmi2"];
+        for cpu in forced.into_iter().map(Some).chain([None]) {
+            let (got, out) = run(&bin, cpu);
+            assert_eq!(outcome(&got, &out), "outcome: value 24", "{opts:?} {cpu:?}");
+        }
+    }
+}
+
+/// Decision 14165: `simd_lookup16` under each level `Widest` installs (`cpu_lookup.w`: 16, 32
+/// and 64 lanes, one table and one per 16 lanes, all 256 index bytes, generated tables) gives
+/// every lane the built-in's answer, checked in the program against the table read lane by
+/// lane, matching the interpreter; and the same value with the baseline (the select tree) and
+/// x86-64-v2 (`pshufb`) forced by `WEIR_CPU`, at -O0 and -O2.
+#[test]
+fn lookup16_at_every_level() {
+    let src = include_str!("cpu_lookup.w");
+    in_slice("cpu_lookup.w", src);
+    let an = analysis(src);
+    for opts in [BuildOpts::O0, O2] {
+        let bin = Bin::of(&an, opts);
+        let (got, out) = run(&bin, None);
+        let want = outcome(&got, &out);
+        assert_ne!(want, "outcome: value -1", "{opts:?}: a lane differs");
+        for cpu in ["none", "sse42"] {
+            let (got, out) = run(&bin, Some(cpu));
+            assert_eq!(outcome(&got, &out), want, "{opts:?} {cpu}");
+        }
+    }
 }

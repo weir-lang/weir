@@ -2,6 +2,86 @@
 
 What the bench is and how it measures: README.md. Instructions are user space, per haystack byte (thousands per compile for `compile`): a run of `n` rounds less a run of one, over `n − 1`, each program pinned to one cpu.
 
+## 2026-12-11, one literal searched 128 bytes a round, against its base 66b8033a2
+
+`Lits::find_pair`, the search for a pattern that is one literal (and the prefilter of one whose matches all start with it), now reads its two probed bytes as two streams of one length and tests 128 candidate starts a round with no bounds test inside the round: four 32-byte windows a stream, `(x ^ b0) | (y ^ b1)` zero where both bytes are, the four combined by a lane-wise unsigned minimum and tested by one compare and one mask; the exact masks are taken only on a hit, and the last starts, fewer than 128, go 64 at a time as before. The loop it replaces tested, for each of its two 64-byte loads, whether the load ran past the haystack (`Block::load` or `Block::load_tail`), and the call left in the loop body made LLVM keep both needle vectors and a loop counter on the stack: about 35 instructions a 64-byte block where the work is about 12. Its answers are tested by tests/std/regex_literal.weir (every length to 300, every position, decoys; tests/native.rs `regex_long_native` runs it whole).
+
+`run.sh` before this summed one line of `perf stat` output; a hybrid Intel CPU prints one per core type, the one the pinned program does not run on `<not counted>`, and the script failed. It now sums the counted lines (`counted`).
+
+- Host: Intel Core Ultra X7 358H (4 P-cores at 4.7–4.8 GHz, 8 E-cores, 4 LP E-cores; AVX2, no AVX-512; 48 KiB L1d and 3 MiB L2 a P-core), Linux 7.3.8-1-cachyos, `performance` profile; the programs on cpu 0, a P-core. Load 4.05 at the base run's start, so its wall time was not measured, and 2.92 at the new run's.
+- weir: release builds of 66b8033a2 (scratch worktree) and of 66b8033a2 with this change. Rust, crates, perf and hyperfine as the run below prints.
+
+Instructions per byte at the host CPU, base then new; the other twelve rows moved by 1.4% at most (`alternate-en` 2.220 to 2.252, `literal-casei-ru` 2.900 to 2.932, both through `Lits::find_sets`, which did not change: [INFERENCE] code placement in `Lits::find`, into which LLVM inlines both searches):
+
+| benchmark | weir base | weir new | rust | weir/rust base | weir/rust new | weir MB/s new | rust MB/s |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| literal-en | 0.780 | 0.324 | 0.493 | 1.58 | 0.66 | 43235 | 31003 |
+| no-match | 0.657 | 0.188 | 0.313 | 2.10 | 0.60 | 63235 | 46976 |
+
+At the baseline build (SSE2, where the crate still detects AVX2 at run time) `literal-en` went from 1.007 to 0.654 instructions a byte (1.69× to 1.10× the crate's) and `no-match` from 0.875 to 0.493 (2.80× to 1.58×); in time `literal-en` takes 1.08× the crate's and `no-match` 0.95×.
+
+### The ceiling, and what is left of it
+
+The haystacks (899 KB and 595 KB) stay in a P-core's L2 across rounds, so a round is bounded by what the core issues and by the L2. Measured on cpu 0 with C kernels compiled by gcc 16.2.1 `-O3 -mavx2` (a probe under the session's scratch, not committed), in bytes a core cycle at 4.65 GHz:
+
+| bound | B/cycle | GB/s |
+|---|---:|---:|
+| reading the haystack once, aligned (L2 to L1) | 28.9 | 135 |
+| the pair's loads alone: each byte read twice, at two offsets, half the 32-byte loads crossing a line | 15.4 | 72 |
+| the 128-byte round in C, its first stream's loads aligned | 14.0–14.4 | 65–67 |
+| the same round in C, unaligned, at every haystack shift 0–28 | 11.7–12.1 | 54–56 |
+| the round in a single mask domain (each byte loaded once, both bytes compared, the second mask shifted): four masks a 64-byte block, at about 1.5 masks a cycle | 13.0 | 60 |
+| std's new search, `no-match` (no candidate) | 14.0 | 65 |
+| std's new search, `literal-en` with its 513 matches; the same haystack with a literal that never matches (517 candidates) | 10.2; 12.2 | 47; 57 |
+| the crate, `literal-en`; `no-match` | 7.5; 10.2 | 35; 47 |
+
+Per cycle the P-core issued 2.0 `vpcmpeqb`, about 1.5 `vpmovmskb`, 4.0 `vpand` and about 3 32-byte loads (register-only loops of each, timed by the TSC and scaled by `perf`'s cycle count). The pair needs two compares a 32-byte window where a one-byte search needs one; the round moves that work to XORs, ORs and minimums and leaves one compare and one mask a 128 bytes. With no candidate the search runs at 91% of what the pair's loads allow. What `literal-en` loses beyond that is per candidate, about 19 cycles each (the mispredicted branch and the verification), and per match about 27 more (`Matches::next`, `Regex::find_at` and `Lits::find` set up again from the match's end). Reading each byte once at the pair's speed needs a mask register to shift (AVX-512's `vpcmpeqb` into `k`), which this host lacks; aligning the first stream, worth 15% to 18% to the C round, needs a byte view's address, which safe Weir does not give.
+
+### CPU=baseline
+
+| benchmark | model | bytes | n | weir instr | rust instr | weir/rust | weir spread | rust spread | weir MB/s | rust MB/s | count |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| literal-en | count | 899232 | 500 | 0.654 | 0.596 | 1.10 | 0.0% | 0.0% | 33850 | 36535 | 513 both |
+| literal-casei-ru | count | 1570556 | 100 | 5.885 | 1.685 | 3.49 | 0.0% | 0.0% | 3762 | 8409 | 746 both |
+| alternate-en | count | 899232 | 200 | 6.604 | 1.323 | 4.99 | 0.0% | 0.0% | 4300 | 11356 | 714 both |
+| alternate-casei-ru | count | 1570556 | 20 | 277.060 | 5.729 | 48.36 | 0.0% | 0.0% | 96 | 1381 | 971 both |
+| date-ascii | count-spans | 268796 | 10 | 354.454 | 115.197 | 3.08 | 0.0% | 0.0% | 51 | 132 | 111817 both |
+| date-compile-unicode | compile | 18 | 10 | 136648.635 k | 77118.346 k | 1.77 | 0.0% | 0.0% | 112 | 165 | 5 both |
+| url | count-spans | 7384531 | 2 | 2431.931 | 197.583 | 12.31 | 0.0% | 0.0% | 9 | 95 | 234965 both |
+| ucd-parse-line | grep-captures | 1913704 | 3 | 2066.004 | 54.412 | 37.97 | 0.0% | 0.0% | 14 | 352 | 558784 both |
+| ucd-compile | compile | 80 | 400 | 172.831 k | 502.485 k | 0.34 | 0.0% | 0.3% | 92674 | 28875 | 1 both |
+| words-all-russian | count-spans | 123942 | 5 | 1859.803 | 898.920 | 2.07 | 0.0% | 0.0% | 15 | 22 | 107391 both |
+| words-long-english | count-spans | 76401 | 300 | 25.834 | 8.292 | 3.12 | 0.0% | 0.0% | 450 | 883 | 839 both |
+| letters-ru | count | 248919 | 10 | 8842.743 | 12.862 | 687.51 | 0.0% | 0.0% | 2 | 661 | 3475 both |
+| context | count | 7384531 | 3 | 1279.043 | 164.447 | 7.78 | 0.0% | 0.0% | 19 | 96 | 53 both |
+| no-match | count-spans | 594933 | 1000 | 0.493 | 0.313 | 1.58 | 0.0% | 0.0% | 47497 | 45343 | 0 both |
+
+### CPU=native
+
+| benchmark | model | bytes | n | weir instr | rust instr | weir/rust | weir spread | rust spread | weir MB/s | rust MB/s | count |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| literal-en | count | 899232 | 500 | 0.324 | 0.493 | 0.66 | 0.0% | 0.0% | 43235 | 31003 | 513 both |
+| literal-casei-ru | count | 1570556 | 100 | 2.932 | 1.685 | 1.74 | 0.0% | 0.0% | 6085 | 8847 | 746 both |
+| alternate-en | count | 899232 | 200 | 2.252 | 1.323 | 1.70 | 0.0% | 0.0% | 9869 | 11846 | 714 both |
+| alternate-casei-ru | count | 1570556 | 20 | 273.602 | 5.735 | 47.71 | 0.0% | 0.0% | 94 | 1428 | 971 both |
+| date-ascii | count-spans | 268796 | 10 | 357.364 | 113.978 | 3.14 | 0.0% | 0.0% | 54 | 133 | 111817 both |
+| date-compile-unicode | compile | 18 | 10 | 136348.372 k | 76631.665 k | 1.78 | 0.0% | 0.0% | 110 | 174 | 5 both |
+| url | count-spans | 7384531 | 2 | 2448.286 | 197.183 | 12.42 | 0.0% | 0.0% | 9 | 96 | 234965 both |
+| ucd-parse-line | grep-captures | 1913704 | 3 | 2005.419 | 60.596 | 33.09 | 0.0% | 0.0% | 14 | 337 | 558784 both |
+| ucd-compile | compile | 80 | 400 | 173.506 k | 486.990 k | 0.36 | 0.0% | 0.1% | 104069 | 29898 | 1 both |
+| words-all-russian | count-spans | 123942 | 5 | 1879.655 | 892.260 | 2.11 | 0.0% | 0.0% | 16 | 22 | 107391 both |
+| words-long-english | count-spans | 76401 | 300 | 25.839 | 8.286 | 3.12 | 0.0% | 0.0% | 445 | 882 | 839 both |
+| letters-ru | count | 248919 | 10 | 8900.133 | 12.806 | 695.00 | 0.0% | 0.0% | 2 | 684 | 3475 both |
+| context | count | 7384531 | 3 | 1296.784 | 164.127 | 7.90 | 0.0% | 0.0% | 20 | 94 | 53 both |
+| no-match | count-spans | 594933 | 1000 | 0.188 | 0.313 | 0.60 | 0.0% | 0.0% | 63235 | 46976 | 0 both |
+
+Instructions are per haystack byte, and thousands per compile (`k`) for `compile`, whose wall-time cells are compiles per second.
+
+| program | weir bytes | rust bytes |
+|---|---:|---:|
+| baseline | 512512 | 2792408 |
+| native | 512512 | 2802200 |
+
 ## 2026-12-01, master 3e6c8fcf0, instructions and wall time
 
 `bench/regex/run.sh` (as fixed in 542ad604c) with `WEIR` a release build of 3e6c8fcf0, the programs on cpu 0. Its output follows as it printed it.

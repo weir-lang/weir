@@ -270,6 +270,16 @@ impl<'p> FnBuilder<'_, '_, 'p> {
                 });
                 Ok(Lowered::of(Some(Operand::Unit), Ty::Unit))
             }
+            BytesOp::AlignOffset => {
+                let Some((ptr, _)) = self.bytes_arg(&args[0])? else {
+                    return Ok(Lowered::of(None, Ty::Never));
+                };
+                let Some(n) = self.lower_expr(&args[1], Some(&usize_ty))? else {
+                    return Ok(Lowered::of(None, Ty::Never));
+                };
+                let pad = self.temp(MirTy::Fixed(IntTy::Usize), Rvalue::PtrAlignOffset(ptr, n));
+                Ok(Lowered::of(Some(pad), usize_ty))
+            }
         }
     }
 

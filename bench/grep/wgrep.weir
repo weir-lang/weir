@@ -1,0 +1,1521 @@
+// wgrep: prints the lines of files that a regular expression matches, as ripgrep prints them.
+//
+//   wgrep [-c] [-l] [-n] [-i] [-F] [-j N] [--no-ignore] [--hidden] PATTERN [PATH…]
+//   wgrep --files [-j N] [--no-ignore] [--hidden] [PATH…]
+//
+// A PATH that is a directory is searched with everything beneath it (links not followed, as
+// ripgrep leaves them), and no PATH is the working directory. A matching line is printed as
+// `path:line`, `-n` puts its number between the two, `-c` prints `path:count` for each file with
+// a match and `-l` its path alone; one PATH that is a file is printed without its path. `-i`
+// ignores case, `-F` takes PATTERN as text, `-j N` searches on N threads (1 unless given).
+// `--files` takes no PATTERN and prints the path of every file it would search, opening none.
+// Beneath a directory, an entry an ignore file names (`.gitignore`, `.ignore`, `.rgignore`, read
+// as ripgrep reads them) is left out, and so is a hidden one (its name starts with `.`) unless
+// an ignore file's `!` rule names it; `--no-ignore` reads no ignore file, `--hidden` keeps hidden
+// entries. The status is 0 when a line matched (a file was found), 1 when none did and 2 for a
+// pattern or an option it cannot take. What it prints for the flags it has is what
+// `rg --no-require-git --no-ignore-global --no-ignore-parent` prints with the same flags, in
+// another order: bench/grep/README.md says where the two differ.
+//
+// A file is read as blocks of whole lines (`std::fs::LineBlocks`) and each block is searched
+// whole, the line around a match found only then, so a block with no match costs one search and
+// no line is cut out of it. A file with a NUL byte is binary, as it is to ripgrep: its lines
+// before the byte are still searched, `-c` and `-l` leave it out, and a match before the byte
+// is followed by ripgrep's warning. The threads share one stack of directories still to list,
+// each held as its name in a directory left open, so every file and directory is opened by its
+// name alone; each thread has its own compiled pattern, block buffer and output, written whole
+// files at a time.
+//
+//   weir build -O bench/grep/wgrep.weir -o wgrep && ./wgrep -n 'fn main' examples
+//   weir test bench/grep/wgrep.weir       the searches against files made in memory
+//
+// A program reaches only the files beneath the directory it runs in (`std::fs`), so a PATH is
+// relative and stays beneath it.
+use std::args::{Arg, Error, Long, Parser, Value};
+use std::buf::{Buf};
+use std::bytes::{contains, ends_with, is_ascii_alphanumeric, put_uint, rfind_byte, starts_with};
+use std::debug::{debug_str};
+use std::error::{ErrorKind};
+use std::fs::{Blocking, Dir, FileType, Fs, LineBlocks, Listing, Reader, cwd};
+use std::memfs::{MemFs, root};
+use std::regex::{Regex, escape};
+use std::scan::{count, find};
+use std::string::{Display, Fmt, eprintln, put_str};
+use std::sync::{Notify};
+use std::task::{Pool, Tasks};
+use std::test::{assert_eq};
+
+// What is printed for a file with a matching line.
+enum Show: copy {
+    // Each matching line.
+    Lines,
+    // Each matching line after its number.
+    Numbered,
+    // How many lines matched.
+    Count,
+    // The file's path.
+    Path,
+    // The path of every file, searched or not.
+    Files,
+}
+
+// Whether a file's path goes before what is printed for it: not for one PATH that is a file.
+enum Naming: copy {
+    Named,
+    Bare,
+}
+
+// How a block is searched: whole, where no match can hold a `\n`, else a line at a time.
+enum Reach: copy {
+    Blocks,
+    EachLine,
+}
+
+// Whether the ignore files beneath a searched directory are read (`--no-ignore` reads none).
+enum Ignores: copy {
+    Read,
+    Unread,
+}
+
+// Whether an entry whose name starts with `.` is searched (`--hidden`) when no rule names it.
+enum Hidden: copy {
+    Skipped,
+    Searched,
+}
+
+struct Config {
+    show: Show,
+    naming: Naming,
+    reach: Reach,
+    // The pattern as it is compiled: PATTERN after the flags' prefix, escaped for `-F`.
+    pattern: Buf<u8>,
+    jobs: usize,
+    ignores: Ignores,
+    hidden: Hidden,
+    paths: Buf<Buf<u8>>,
+}
+
+// Why a command line is refused.
+enum Refusal: copy {
+    Arguments(Error),
+    NoPattern,
+}
+
+impl Display for Refusal {
+    fn fmt(&self) with Fmt {
+        match self {
+            Arguments(e) => e.fmt(),
+            NoPattern => put_str("no pattern given"),
+        }
+    }
+}
+
+const USAGE: Str = "usage: wgrep [-c] [-l] [-n] [-i] [-F] [-j N] [--no-ignore] [--hidden] PATTERN [PATH...]\n       wgrep --files [-j N] [--no-ignore] [--hidden] [PATH...]";
+
+// The output a thread holds before it writes: whole files' worth, so no two threads' lines mix.
+const FLUSH: usize = 65536;
+
+// Whether a match of `pattern` can hold a `\n`, judged by its text: `false` only for a pattern
+// made of literals, `.`, classes that list their members, groups, repeats, anchors and the
+// escapes `\w \d \b \B \S` or of a punctuation mark. A negated class, `\s`, `\W`, `\D`, `\p`, a
+// numbered escape, a control byte or the `s` flag may each reach a line's end.
+fn crosses_lines(pattern: &[u8]) -> Bool {
+    let n = pattern.len();
+    let i = 0usize;
+    while i < n {
+        let b = pattern[i];
+        let j = i +% 1;
+        let next = if j < n { pattern[j] } else { 0 };
+        if b < b' ' { return true };
+        if b == b'\\' {
+            let plain = !is_ascii_alphanumeric(next) && b' ' <= next;
+            if !(plain
+                || next == b'w'
+                || next == b'd'
+                || next == b'b'
+                || next == b'B'
+                || next == b'S') {
+                return true
+            };
+            i = j +% 1;
+            continue
+        };
+        if b == b'[' && (next == b'^' || next == b':') { return true };
+        if b == b'(' && next == b'?' {
+            let k = j +% 1;
+            while k < n && pattern[k] != b')' && pattern[k] != b':' && pattern[k] != b'<' {
+                if pattern[k] == b's' { return true };
+                k +%= 1
+            }
+        };
+        i = j
+    };
+    false
+}
+
+// Whether `arg` is the long option `--name`, which has no short form.
+fn is_long<B>(arg: &Arg<B>, name: Str) -> Bool {
+    match arg {
+        Long(n) => n.is(name),
+        _ => false,
+    }
+}
+
+// The options and arguments of a command line.
+fn config(p: &mut Parser) -> Result<Config, Refusal> with Alloc {
+    let (show, insensitive, fixed, jobs) = (Lines, false, false, 1usize);
+    let (ignores, hidden) = (Read, Skipped);
+    let pattern: Option<Buf<u8>> = None;
+    let paths: Buf<Buf<u8>> = Buf::new();
+    loop {
+        let arg = match p.next() {
+            Ok(Some(arg)) => arg,
+            Ok(None) => break,
+            Err(e) => return Err(Arguments(e)),
+        };
+        if is_long(&arg, "files") {
+            show = Files
+        } else if is_long(&arg, "no-ignore") {
+            ignores = Unread
+        } else if arg.is('.', "hidden") {
+            hidden = Searched
+        } else if arg.is('c', "count") {
+            show = Count
+        } else if arg.is('l', "files-with-matches") {
+            show = Path
+        } else if arg.is('n', "line-number") {
+            show = Numbered
+        } else if arg.is('i', "ignore-case") {
+            insensitive = true
+        } else if arg.is('F', "fixed-strings") {
+            fixed = true
+        } else if arg.is('j', "threads") {
+            match p.value_usize() {
+                Ok(n) => jobs = if n == 0 { 1 } else { n },
+                Err(e) => return Err(Arguments(e)),
+            }
+        } else {
+            match arg {
+                Value(v) => if pattern.is_none() { pattern = Some(v) } else { paths.push(v) },
+                other => return Err(Arguments(other.unexpected())),
+            }
+        }
+    }
+    let given = match (show, pattern) {
+        (Files, Some(p)) => {
+            paths.insert(0, p);
+            Buf::new()
+        },
+        (Files, None) => Buf::new(),
+        (_, Some(p)) => p,
+        (_, None) => return Err(NoPattern),
+    };
+    let source: Buf<u8> = Buf::new();
+    // `^` and `$` are a line's, since a block holds many.
+    if insensitive {
+        source.extend_from_bytes(b"(?mi)")
+    } else {
+        source.extend_from_bytes(b"(?m)")
+    };
+    if fixed { escape(&given[..], &mut source) } else { source.extend_from_bytes(&given[..]) };
+    let reach = if !fixed && crosses_lines(&given[..]) { EachLine } else { Blocks };
+    Ok(Config { show, naming: Named, reach, pattern: source, jobs, ignores, hidden, paths })
+}
+
+// Appends `path:` (unless `Bare`), the line's number for `Numbered`, and the line.
+fn put_line(out: &mut Buf<u8>, c: &Config, path: &[u8], number: usize, line: &[u8]) with Alloc {
+    if let Named = c.naming {
+        out.extend_from_bytes(path);
+        out.push(b':')
+    };
+    if let Numbered = c.show {
+        put_uint(out, number.wrap::<u64>());
+        out.push(b':')
+    };
+    out.extend_from_bytes(line);
+    out.push(b'\n')
+}
+
+// Searches `text`, whole lines of the file `path` whose last may lack its `\n`: appends to `out`
+// what `c.show` prints for a line, and answers how many lines matched. `first` is the number of
+// `text`'s first line. `Path` stops at the first match.
+fn search(
+    re: &mut Regex,
+    out: &mut Buf<u8>,
+    c: &Config,
+    path: &[u8],
+    text: &[u8],
+    first: usize,
+) -> usize with Alloc {
+    let n = text.len();
+    // A match at the end of text that ends in `\n` is on no line.
+    let lines_end = if 0 < n { if text[n - 1] == b'\n' { n } else { n +% 1 } } else { 0 };
+    let (matched, pos, number, numbered_to) = (0usize, 0usize, first, 0usize);
+    while pos < n {
+        // `pos` is a line's start. The matching line is `text[start..end]`.
+        let (start, end) = match c.reach {
+            Blocks => {
+                // Where the first match the search sees ends is enough: no match holds a `\n`,
+                // so its line is the one around that end, the first line with a match, and the
+                // search need not run back for where the match starts.
+                let Some(at) = re.shortest_match_at(text, pos) else { break };
+                if lines_end <= at || at < pos || n < at { break };
+                let start = match rfind_byte(&text[pos..at], b'\n') {
+                    Some(i) => pos +% i +% 1,
+                    None => pos,
+                };
+                (start, find(text, at, b'\n'))
+            },
+            EachLine => {
+                let end = find(text, pos, b'\n');
+                if end < pos || n < end { break };
+                if !re.is_match(&text[pos..end]) {
+                    pos = end +% 1;
+                    continue
+                };
+                (pos, end)
+            },
+        };
+        if end < start || n < end || start < numbered_to { break };
+        matched +%= 1;
+        match c.show {
+            Lines => put_line(out, c, path, 0, &text[start..end]),
+            Numbered => {
+                number +%= count(&text[numbered_to..start], 0, b'\n');
+                numbered_to = start;
+                put_line(out, c, path, number, &text[start..end])
+            },
+            Count => {},
+            Path | Files => break,
+        };
+        pos = end +% 1
+    };
+    matched
+}
+
+// What a search of one file found: how many lines matched, and where its first NUL byte is.
+struct Found: copy {
+    lines: usize,
+    binary: Option<usize>,
+}
+
+// What a thread searches with: its own copy of the compiled pattern, whose caches a search
+// writes, its block buffer, the output it has not written yet, and the listings it is not using,
+// one for each directory it is in kept for the next.
+struct Searcher {
+    re: Regex,
+    blocks: LineBlocks,
+    out: Buf<u8>,
+    lists: Buf<Listing>,
+}
+
+impl Searcher {
+    // Searches the open file `f` for `path` to its end, to its first NUL byte, or for `Path`
+    // to its first match.
+    fn search_open(&mut self, c: &Config, path: &[u8], f: &Reader) -> Result<Found, ErrorKind> with
+        Fs,
+        Alloc,
+    {
+        self.blocks.restart();
+        let (lines, read, first) = (0usize, 0usize, 1usize);
+        loop {
+            let Some(block) = self.blocks.next(f)? else {
+                return Ok(Found { lines, binary: None })
+            };
+            // What the loop needs of the block is read before the search, which writes `self`.
+            let size = block.len();
+            let nul = find(block, 0, 0);
+            let text = if nul < size { &block[..nul] } else { block };
+            let newlines = if let Numbered = c.show { count(block, 0, b'\n') } else { 0 };
+            let n = search(&mut self.re, &mut self.out, c, path, text, first);
+            lines +%= n;
+            if nul < size { return Ok(Found { lines, binary: Some(read +% nul) }) };
+            if let Path = c.show { if 0 < n { return Ok(Found { lines, binary: None }) } };
+            first +%= newlines;
+            read +%= size
+        }
+    }
+
+    // Searches the file `name` of `dir`, printed as `path`: what `c.show` prints for it goes to
+    // the output held, a binary file's as ripgrep has it. Whether a line matched; for `Files`,
+    // the path is printed and the file is not opened.
+    fn search_file(
+        &mut self,
+        c: &Config,
+        dir: &Dir,
+        name: &[u8],
+        path: &[u8],
+    ) -> Result<Bool, ErrorKind> with Fs, Alloc {
+        if let Files = c.show {
+            self.out.extend_from_bytes(path);
+            self.out.push(b'\n');
+            return Ok(true)
+        };
+        let f = dir.open(name)?;
+        let found = self.search_open(c, path, &f)?;
+        if found.lines == 0 { return Ok(false) };
+        match (c.show, found.binary) {
+            (Count, None) => {
+                if let Named = c.naming {
+                    self.out.extend_from_bytes(path);
+                    self.out.push(b':')
+                };
+                put_uint(&mut self.out, found.lines.wrap::<u64>());
+                self.out.push(b'\n')
+            },
+            (Path, None) => {
+                self.out.extend_from_bytes(path);
+                self.out.push(b'\n')
+            },
+            (Count, Some(_)) | (Path, Some(_)) | (Files, _) => return Ok(false),
+            (_, None) => {},
+            (_, Some(at)) => {
+                if let Named = c.naming {
+                    self.out.extend_from_bytes(path);
+                    self.out.extend_from_bytes(b": ")
+                };
+                self.out.extend_from_bytes(
+                    b"WARNING: stopped searching binary file after match (found \"\\0\" byte around offset ",
+                );
+                put_uint(&mut self.out, at.wrap::<u64>());
+                self.out.extend_from_bytes(b")\n")
+            },
+        };
+        Ok(true)
+    }
+
+    // Writes the output held once it is `least` bytes.
+    fn flush(&mut self, least: usize) with Stdout, Free {
+        if least <= self.out.len() && 0 < self.out.len() {
+            Stdout.write_bytes(&self.out[..]);
+            self.out.clear()
+        }
+    }
+}
+
+// ---- Ignore files, read as ripgrep's `ignore` crate reads them ----
+
+// Which ignore file a rule came from. A rule of a `.rgignore` anywhere above an entry decides
+// before one of a `.ignore`, which decides before one of a `.gitignore`; within one kind the
+// nearest directory's file decides, and within one file its last rule that matches.
+enum Source: copy {
+    Rg,
+    Dot,
+    Git,
+}
+
+// What a rule says of what it matches: a `!` rule keeps it.
+enum Verdict: copy {
+    Ignored,
+    Kept,
+}
+
+// What a rule may match: one ending in `/` only a directory.
+enum Applies: copy {
+    Any,
+    Dirs,
+}
+
+// What a rule's pattern is matched against: a pattern with no `/` (but a last one) matches an
+// entry's name at any depth, any other the entry's path beneath the ignore file's directory.
+enum Scope: copy {
+    Base,
+    Whole,
+}
+
+// How a rule is tested: the text equal to its literal, the text ending in it (a name rule that
+// is `*` then a literal), or the whole pattern by `glob`.
+enum Shape: copy {
+    Exact,
+    Suffix,
+    General,
+}
+
+// The bytes a `[…]` class matches.
+struct ByteSet: copy {
+    words: [u64; 4],
+}
+
+impl ByteSet {
+    fn add(&mut self, b: u8) {
+        self.words[usize::from(b >> 6)] |= 1u64 << u64::from(b & 63)
+    }
+
+    fn has(&self, b: u8) -> Bool {
+        (self.words[usize::from(b >> 6)] >> u64::from(b & 63)) & 1 == 1
+    }
+}
+
+// A piece of a compiled pattern.
+enum Tok: copy {
+    // This byte.
+    Byte(u8),
+    // Any one character but `/`.
+    One,
+    // Any run of characters but `/`, the empty one included.
+    Star,
+    // A whole `**` component: any run of whole components, none included.
+    Deep,
+    // One byte of the set, never `/`.
+    Class(ByteSet),
+}
+
+// One line of an ignore file, compiled.
+struct Rule {
+    toks: Buf<Tok>,
+    // The literal bytes after the pattern's last wildcard: all of it for `Exact`.
+    tail: Buf<u8>,
+    // For `General`: the literal bytes the pattern starts with, and its longest literal run
+    // after them, which every text it matches starts with and holds.
+    head: Buf<u8>,
+    need: Buf<u8>,
+    // For `Whole`: how many components each path it matches has, 0 for any (a `**`).
+    parts: usize,
+    shape: Shape,
+    scope: Scope,
+    applies: Applies,
+    verdict: Verdict,
+}
+
+impl Rule {
+    // Whether the rule matches an entry of kind `kind` whose name (`Base`) or path (`Whole`) is
+    // `text`.
+    fn hit(&self, text: &[u8], kind: FileType) -> Bool {
+        if let Dirs = self.applies { if !kind.is_dir() { return false } };
+        match self.shape {
+            Exact => text.len() == self.tail.len() && ends_with(text, &self.tail[..]),
+            Suffix => ends_with(text, &self.tail[..]),
+            General => starts_with(text, &self.head[..])
+                && (self.need.len() == 0 || contains(text, &self.need[..]))
+                && glob(&self.toks[..], 0, text, 0),
+        }
+    }
+}
+
+// The end of the character that starts at `j` of `t`: its UTF-8 continuation bytes with it.
+fn char_end(t: &[u8], j: usize) -> usize requires j < t.len() {
+    let k = j +% 1;
+    if t[j] < 0xC0 { return k };
+    while k < t.len() && 0x80 <= t[k] && t[k] < 0xC0 { k +%= 1 };
+    k
+}
+
+// Whether `p` from its token `i` matches all of `t` from its byte `j`.
+fn glob(p: &[Tok], i: usize, t: &[u8], j: usize) -> Bool {
+    let (i, j) = (i, j);
+    while i < p.len() {
+        match p[i] {
+            Byte(b) => if j < t.len() && t[j] == b { j +%= 1 } else { return false },
+            One => if j < t.len() && t[j] != b'/' { j = char_end(t, j) } else { return false },
+            Class(set) => if j < t.len() && set.has(t[j]) { j +%= 1 } else { return false },
+            Star => {
+                let end = find(t, j, b'/');
+                let k = j;
+                loop {
+                    if glob(p, i +% 1, t, k) { return true };
+                    if end <= k { return false };
+                    k +%= 1
+                }
+            },
+            Deep => {
+                // A `**` is the last token or a `/` follows it: the rest starts a component.
+                let rest = i +% 2;
+                if p.len() < rest { return true };
+                let k = j;
+                loop {
+                    if glob(p, rest, t, k) { return true };
+                    let s = find(t, k, b'/');
+                    if t.len() <= s { return false };
+                    k = s +% 1
+                }
+            },
+        };
+        i +%= 1
+    };
+    j == t.len()
+}
+
+// The class whose members start at `j` of `p`, just after its `[`, and where `p` goes on after
+// its `]`, as globset reads one: `!` or `^` first negates, a `]` first is a member, `a-z` a
+// range. `None` when it is not closed or a range runs backwards.
+fn class_of(p: &[u8], j: usize) -> Option<(ByteSet, usize)> with Panic {
+    let set = ByteSet { words: [0; 4] };
+    let (k, negated, first) = (j, false, true);
+    if k < p.len() && (p[k] == b'!' || p[k] == b'^') {
+        negated = true;
+        k += 1
+    };
+    loop {
+        if p.len() <= k { return None };
+        let c = p[k];
+        if c == b']' && !first {
+            k += 1;
+            break
+        };
+        first = false;
+        if k + 2 < p.len() && p[k + 1] == b'-' && p[k + 2] != b']' {
+            let hi = p[k + 2];
+            if hi < c { return None };
+            for b in c..=hi { set.add(b) };
+            k += 3
+        } else {
+            set.add(c);
+            k += 1
+        }
+    };
+    if negated { for w in 0..4 { set.words[w] = set.words[w] ^ u64::MAX } };
+    // A class never matches `/`, `literal_separator`'s rule.
+    set.words[0] = set.words[0] & (u64::MAX ^ (1u64 << 47));
+    Some((set, k))
+}
+
+// Whether `b` is white space Rust's `trim_end` removes.
+fn is_white(b: u8) -> Bool {
+    b == b' ' || (b'\t' <= b && b <= b'\r')
+}
+
+// The rule of one line of an ignore file, as `GitignoreBuilder::add_line` reads it (ignore
+// 0.4): `None` for a blank line, a comment and a pattern globset refuses. A leading `!` keeps,
+// a leading `/` anchors to the file's directory, a trailing `/` matches only directories, and a
+// pattern with no other `/` matches a name at any depth (the crate's `**/` prefix).
+fn rule_of(line: &[u8]) -> Option<Rule> with Alloc, Panic {
+    let n = line.len();
+    if 0 < n && line[n - 1] == b'\r' { n -= 1 };
+    if n == 0 || line[0] == b'#' { return None };
+    if !(2 <= n && line[n - 2] == b'\\' && line[n - 1] == b' ') {
+        while 0 < n && is_white(line[n - 1]) { n -= 1 }
+    };
+    if n == 0 { return None };
+    let (i, verdict, anchored) = (0usize, Ignored, false);
+    if 2 <= n && line[0] == b'\\' && (line[1] == b'!' || line[1] == b'#') {
+        i = 1
+    } else {
+        if line[0] == b'!' {
+            verdict = Kept;
+            i = 1
+        };
+        if i < n && line[i] == b'/' {
+            anchored = true;
+            i += 1
+        }
+    };
+    let (end, applies) = (n, Any);
+    if i < end && line[end - 1] == b'/' {
+        applies = Dirs;
+        end -= 1;
+        if i < end && line[end - 1] == b'\\' { end -= 1 }
+    };
+    if end <= i { return None };
+    let body = &line[i..end];
+    let scope = if anchored || find(body, 0, b'/') < body.len() { Whole } else { Base };
+    let toks: Buf<Tok> = Buf::new();
+    let j = 0usize;
+    while j < body.len() {
+        let c = body[j];
+        if c == b'\\' {
+            if body.len() <= j + 1 { return None };
+            toks.push(Byte(body[j + 1]));
+            j += 2
+        } else if c == b'?' {
+            toks.push(One);
+            j += 1
+        } else if c == b'*' {
+            let k = j;
+            while k < body.len() && body[k] == b'*' { k += 1 };
+            let whole = (j == 0 || body[j - 1] == b'/') && (k == body.len() || body[k] == b'/');
+            match scope {
+                Whole if 2 <= k - j && whole => toks.push(Deep),
+                _ => toks.push(Star),
+            };
+            j = k
+        } else if c == b'[' {
+            let Some((set, k)) = class_of(body, j + 1) else { return None };
+            toks.push(Class(set));
+            j = k
+        } else {
+            toks.push(Byte(c));
+            j += 1
+        }
+    };
+    // `dir/**` matches what is beneath `dir`, not `dir` itself: the crate adds `/*`.
+    if let Whole = scope {
+        if 3 <= body.len() && ends_with(body, b"/**") {
+            toks.push(Byte(b'/'));
+            toks.push(Star)
+        }
+    };
+    let t = toks.len();
+    while 0 < t {
+        let Byte(_) = toks[t - 1] else { break };
+        t -= 1
+    };
+    let tail = literal(&toks[..], t, toks.len());
+    let shape = match (t, scope) {
+        (0, _) => Exact,
+        (1, Base) => if let Star = toks[0] { Suffix } else { General },
+        _ => General,
+    };
+    let h = 0usize;
+    while h < toks.len() {
+        let Byte(_) = toks[h] else { break };
+        h += 1
+    };
+    let (at, len, k) = (h, 0usize, h);
+    while k < toks.len() {
+        let run = k;
+        while k < toks.len() {
+            let Byte(_) = toks[k] else { break };
+            k += 1
+        };
+        if len < k - run {
+            at = run;
+            len = k - run
+        };
+        k += 1
+    };
+    let (head, need) = (literal(&toks[..], 0, h), literal(&toks[..], at, at + len));
+    let (parts, deep) = (1usize, false);
+    for k in 0..toks.len() {
+        match toks[k] {
+            Byte(b) => if b == b'/' { parts += 1 },
+            Deep => deep = true,
+            _ => {},
+        }
+    };
+    if deep { parts = 0 };
+    Some(Rule { toks, tail, head, need, parts, shape, scope, applies, verdict })
+}
+
+// The bytes of the `Byte` tokens of `toks[from..to]`.
+fn literal(toks: &[Tok], from: usize, to: usize) -> Buf<u8> with Alloc, Panic {
+    let out: Buf<u8> = Buf::new();
+    for k in from..to { if let Byte(b) = toks[k] { out.push(b) } };
+    out
+}
+
+// The rules of one ignore file, indexed so that a name is tried against few of them.
+struct Rules {
+    rules: Buf<Rule>,
+    // The name rules with a tail, by its last byte: those ending in byte `b` are
+    // `by_end[from[b]..from[b + 1]]`, ascending.
+    by_end: Buf<usize>,
+    from: Buf<usize>,
+    // The other name rules, ascending.
+    open: Buf<usize>,
+    // The path rules by how many components the paths they match have (`Rule::parts`): those
+    // of `n` are `paths[n]`, those of any number `paths[0]`, each ascending.
+    paths: Buf<Buf<usize>>,
+}
+
+impl Rules {
+    // The rules of an ignore file's text, its lines that are no rule left out.
+    fn parse(text: &[u8]) -> Rules with Alloc, Panic {
+        let rules: Buf<Rule> = Buf::new();
+        let s = if starts_with(text, b"\xEF\xBB\xBF") { 3 } else { 0 };
+        while s < text.len() {
+            let e = find(text, s, b'\n');
+            if let Some(r) = rule_of(&text[s..e]) { rules.push(r) };
+            s = e + 1
+        };
+        let from: Buf<usize> = Buf::new();
+        if rules.len() == 0 {
+            return Rules { rules, by_end: Buf::new(), from, open: Buf::new(), paths: Buf::new() }
+        };
+        for _ in 0..257 { from.push(0) };
+        let (open, paths): (Buf<usize>, Buf<Buf<usize>>) = (Buf::new(), Buf::new());
+        for i in 0..rules.len() {
+            let r = &rules[i];
+            match (r.scope, last_byte(&r.tail[..])) {
+                (Whole, _) => {
+                    while paths.len() <= r.parts { paths.push(Buf::new()) };
+                    paths[r.parts].push(i)
+                },
+                (Base, Some(b)) => from[usize::from(b) + 1] += 1,
+                (Base, None) => open.push(i),
+            }
+        };
+        for b in 0..256 { from[b + 1] += from[b] };
+        let (by_end, fill): (Buf<usize>, Buf<usize>) = (Buf::new(), Buf::new());
+        for b in 0..256 { fill.push(from[b]) };
+        for _ in 0..from[256] { by_end.push(0) };
+        for i in 0..rules.len() {
+            let r = &rules[i];
+            if let (Base, Some(b)) = (r.scope, last_byte(&r.tail[..])) {
+                let at = fill[usize::from(b)];
+                by_end[at] = i;
+                fill[usize::from(b)] = at + 1
+            }
+        };
+        Rules { rules, by_end, from, open, paths }
+    }
+
+    // What the last rule that matches an entry says: `name` its name, `path` its path beneath
+    // the file's directory. `None` when none matches.
+    fn decide(&self, name: &[u8], path: &[u8], kind: FileType) -> Option<Verdict> with Panic {
+        let best = 0usize;
+        if self.rules.len() == 0 { return None };
+        if let Some(b) = last_byte(name) {
+            let at = usize::from(b);
+            best = last_hit(
+                &self.rules[..],
+                &self.by_end[self.from[at]..self.from[at + 1]],
+                name,
+                kind,
+                best,
+            )
+        };
+        best = last_hit(&self.rules[..], &self.open[..], name, kind, best);
+        if 0 < self.paths.len() {
+            let n = count(path, 0, b'/') + 1;
+            if n < self.paths.len() {
+                let exact = &self.paths[n];
+                best = last_hit(&self.rules[..], &exact[..], path, kind, best)
+            };
+            let any = &self.paths[0];
+            best = last_hit(&self.rules[..], &any[..], path, kind, best)
+        };
+        if best == 0 { None } else { Some(self.rules[best - 1].verdict) }
+    }
+}
+
+fn last_byte(b: &[u8]) -> Option<u8> {
+    let n = b.len();
+    if 0 < n { Some(b[n - 1]) } else { None }
+}
+
+// The larger of `best` and one more than the last index of `order` whose rule matches `text`:
+// rules are tried from the last, and none at or below `best` is.
+fn last_hit(rules: &[Rule], order: &[usize], text: &[u8], kind: FileType, best: usize) -> usize with
+    Panic,
+{
+    let k = order.len();
+    while 0 < k {
+        k -= 1;
+        let i = order[k];
+        if i < best { return best };
+        if rules[i].hit(text, kind) { return i + 1 }
+    };
+    best
+}
+
+// The text of one directory's ignore files, which each thread compiles for itself.
+struct Text {
+    rg: Buf<u8>,
+    dot: Buf<u8>,
+    git: Buf<u8>,
+    // Where an entry's path beneath the directory starts in its path from the working
+    // directory: the directory's path and its `/`.
+    prefix: usize,
+}
+
+// The ignore files of one directory that has one, compiled.
+struct Level {
+    rg: Rules,
+    dot: Rules,
+    git: Rules,
+    prefix: usize,
+}
+
+impl Level {
+    fn of(t: &Text) -> Level with Alloc, Panic {
+        Level {
+            rg: Rules::parse(&t.rg[..]),
+            dot: Rules::parse(&t.dot[..]),
+            git: Rules::parse(&t.git[..]),
+            prefix: t.prefix,
+        }
+    }
+
+    fn rules(&self, s: Source) -> &Rules {
+        match s {
+            Rg => &self.rg,
+            Dot => &self.dot,
+            Git => &self.git,
+        }
+    }
+}
+
+// A thread's ignore rules: the levels it has compiled, by their number in `Shared::texts`, and
+// the numbers of those over the directory it searches, the working directory's first.
+struct Ignore {
+    known: Buf<Option<Level>>,
+    chain: Buf<usize>,
+}
+
+impl Ignore {
+    // What the files of kind `s` say of the entry `name` at `path`: the nearest with a rule
+    // that matches it decides. A `.git` stops no `.gitignore` above it, as under ripgrep's
+    // `--no-require-git`, where the `ignore` crate never looks for one.
+    fn judge(&self, s: Source, name: &[u8], path: &[u8], kind: FileType) -> Option<Verdict> with
+        Panic,
+    {
+        let k = self.chain.len();
+        while 0 < k {
+            k -= 1;
+            let Some(l) = &self.known[self.chain[k]] else { continue };
+            if let Some(v) = l.rules(s).decide(name, &path[l.prefix..], kind) { return Some(v) };
+        };
+        None
+    }
+
+    // Whether the entry `name` at `path` is searched: what the ignore files over it say, else
+    // whether it is hidden.
+    fn wanted(&self, hidden: Hidden, name: &[u8], path: &[u8], kind: FileType) -> Bool with Panic {
+        let verdict = match self.judge(Rg, name, path, kind) {
+            Some(v) => Some(v),
+            None => match self.judge(Dot, name, path, kind) {
+                Some(v) => Some(v),
+                None => self.judge(Git, name, path, kind),
+            },
+        };
+        match (verdict, hidden) {
+            (Some(Ignored), _) => false,
+            (Some(Kept), _) | (None, Searched) => true,
+            (None, Skipped) => !starts_with(name, b"."),
+        }
+    }
+
+    // The chain, for a job handed to another thread.
+    fn chain_copy(&self) -> Buf<usize> with Alloc {
+        let out: Buf<usize> = Buf::with_capacity(self.chain.len());
+        for id in &self.chain { out.push(*id) };
+        out
+    }
+
+    fn learn(&mut self, id: usize, level: Level) with Alloc, Panic {
+        while self.known.len() <= id { self.known.push(None) };
+        self.known[id] = Some(level)
+    }
+
+    // Takes `ids` as the chain, compiling from `sh.texts` each level this thread has not met.
+    fn adopt(&mut self, sh: &Shared, ids: &[usize]) with Lock, Alloc, Panic {
+        self.chain.clear();
+        for k in 0..ids.len() {
+            let id = ids[k];
+            if self.known.len() <= id || self.known[id].is_none() {
+                let level = sh.texts.with_lock(|t| Level::of(&t[id]));
+                self.learn(id, level)
+            };
+            self.chain.push(id)
+        }
+    }
+
+    // Reads the ignore files of the directory `dir` at `path`, listed as `entries`; when it has
+    // one, shares their text, compiles them and puts them on the chain. Whether it did.
+    fn enter(&mut self, sh: &Shared, dir: &Dir, entries: &Listing, path: &[u8]) -> Bool with
+        Fs,
+        Lock,
+        Alloc,
+        Panic,
+    {
+        let t = Text { rg: Buf::new(), dot: Buf::new(), git: Buf::new(), prefix: 0 };
+        let own = false;
+        for k in 0..entries.len() {
+            let Some((name, _)) = entries.get(k) else { continue };
+            if same(name, b".gitignore") {
+                replace(&mut t.git, read_text(dir, name));
+                own = true
+            } else if same(name, b".ignore") {
+                replace(&mut t.dot, read_text(dir, name));
+                own = true
+            } else if same(name, b".rgignore") {
+                replace(&mut t.rg, read_text(dir, name));
+                own = true
+            }
+        };
+        if !own { return false };
+        t.prefix = if path.len() == 0 { 0 } else { path.len() + 1 };
+        let level = Level::of(&t);
+        let one: Buf<Text> = Buf::new();
+        one.push(t);
+        let id = sh.texts.with_lock(|all| {
+            all.append(&mut one);
+            all.len() - 1
+        });
+        self.learn(id, level);
+        self.chain.push(id);
+        true
+    }
+}
+
+fn same(a: &[u8], b: &[u8]) -> Bool {
+    a.len() == b.len() && starts_with(a, b)
+}
+
+// The ignore file `name` of `dir`; empty when it cannot be read, as ripgrep goes on.
+fn read_text(dir: &Dir, name: &[u8]) -> Buf<u8> with Fs, Alloc {
+    dir.read_all(name).unwrap_or_else(|_| Buf::new())
+}
+
+// ---- The walk ----
+
+// What a job is: a directory to search whole, a file named on the command line, or entries of a
+// directory another thread listed and handed over, the rest of what it was searching there.
+enum Kind {
+    Tree,
+    File,
+    Part(Listing),
+}
+
+// A path for any thread to search, and the ignore levels over it (`Ignore::chain`): for a
+// `Part`, over the directory's entries, its own included.
+struct Job {
+    path: Buf<u8>,
+    kind: Kind,
+    chain: Buf<usize>,
+}
+
+// The paths still to search, and how many are being searched now: a directory being searched
+// may still hand over its subdirectories, so the work is done once both are zero.
+struct Pending {
+    jobs: Buf<Job>,
+    running: usize,
+}
+
+// What a thread that asks for work gets.
+enum Take {
+    Work(Job),
+    Wait,
+    Done,
+}
+
+// The work the threads share. `idle` is where a thread with nothing to take waits; `waiting`
+// counts those threads and `queued` the jobs no thread has taken; `texts` are the ignore files
+// met so far, by number; `matched` counts the files a line matched in.
+struct Shared {
+    pending: Mutex<Pending>,
+    idle: Notify,
+    waiting: Atomic<usize>,
+    queued: Atomic<usize>,
+    texts: Mutex<Buf<Text>>,
+    matched: Atomic<usize>,
+    failed: Atomic<usize>,
+}
+
+impl Shared {
+    // Whether a thread waits with no job queued for it.
+    fn hungry(&self) -> Bool {
+        self.queued.load(SeqCst) < self.waiting.load(SeqCst)
+    }
+
+    // Queues `job` for a waiting thread.
+    fn hand(&self, job: Job) with Tasks, Lock, Alloc {
+        let one: Buf<Job> = Buf::new();
+        one.push(job);
+        self.pending.with_lock(|p| p.jobs.append(&mut one));
+        let _ = self.queued.fetch_add(1, SeqCst);
+        self.idle.notify_one()
+    }
+}
+
+// How deep a thread searches directories it opened itself before it hands the next one over,
+// so that its stack holds at most this many listings.
+const DEEPEST: usize = 64;
+
+// How many entries of a directory a thread has left before it hands the latter half of them
+// over to a thread waiting for work.
+const SPLIT: usize = 8;
+
+// Whether `path` names the working directory itself: the empty path, or `.`, whose files are
+// printed `./name` as ripgrep prints them.
+fn is_top(path: &[u8]) -> Bool {
+    path.len() == 0 || same(path, b".")
+}
+
+fn copied(b: &[u8]) -> Buf<u8> with Alloc {
+    let out: Buf<u8> = Buf::new();
+    out.extend_from_bytes(b);
+    out
+}
+
+// `dir` then `name`, a `/` between them unless `dir` is empty or ends in one.
+fn join(out: &mut Buf<u8>, dir: &[u8], name: &[u8]) with Alloc {
+    out.clear();
+    out.extend_from_bytes(dir);
+    let n = dir.len();
+    if 0 < n { if dir[n - 1] != b'/' { out.push(b'/') } };
+    out.extend_from_bytes(name)
+}
+
+// Reports that `path` could not be searched.
+fn complain(sh: &Shared, path: &[u8], e: ErrorKind) with Stderr {
+    let _ = sh.failed.fetch_add(1, SeqCst);
+    eprintln(&f"wgrep: {path}: {e}")
+}
+
+// Searches the directory `dir` at `tree`, `depth` below the job's, and what is beneath it that
+// the ignore rules leave (`search_entries`). The working directory is the empty path, and its
+// files are printed bare.
+fn search_tree(
+    s: &mut Searcher,
+    ig: &mut Ignore,
+    c: &Config,
+    sh: &Shared,
+    dir: &Dir,
+    tree: &[u8],
+    depth: usize,
+) with Fs, Tasks, Lock, Alloc, Panic, Stdout, Stderr {
+    let entries = match s.lists.pop() {
+        Some(l) => l,
+        None => Listing::new(),
+    };
+    if let Err(e) = dir.list(&mut entries) {
+        s.lists.push(entries);
+        return complain(sh, tree, e)
+    };
+    let own = match c.ignores {
+        Read => ig.enter(sh, dir, &entries, tree),
+        Unread => false,
+    };
+    search_entries(s, ig, c, sh, dir, tree, &mut entries, depth);
+    if own {
+        let _ = ig.chain.pop();
+    };
+    s.lists.push(entries)
+}
+
+// Searches `entries` of the directory `dir` at `tree` that the ignore rules leave: each file,
+// and each subdirectory opened by its name in `dir` and searched in turn. While another thread
+// waits for work, a subdirectory is handed over by its path instead, and so is the latter half
+// of the entries left when they are `SPLIT` or more.
+fn search_entries(
+    s: &mut Searcher,
+    ig: &mut Ignore,
+    c: &Config,
+    sh: &Shared,
+    dir: &Dir,
+    tree: &[u8],
+    entries: &mut Listing,
+    depth: usize,
+) with Fs, Tasks, Lock, Alloc, Panic, Stdout, Stderr {
+    let path: Buf<u8> = Buf::new();
+    let i = 0usize;
+    while i < entries.len() {
+        let left = entries.len() - i;
+        if SPLIT <= left && sh.hungry() {
+            let rest = entries.split_off(i + left / 2);
+            sh.hand(Job { path: copied(tree), kind: Part(rest), chain: ig.chain_copy() })
+        };
+        let Some((name, kind)) = entries.get(i) else { break };
+        i += 1;
+        if !kind.is_dir() && !kind.is_file() { continue };
+        join(&mut path, tree, name);
+        if !ig.wanted(c.hidden, name, &path[..], kind) { continue };
+        if kind.is_dir() {
+            if DEEPEST <= depth || sh.hungry() {
+                sh.hand(Job { path: copied(&path[..]), kind: Tree, chain: ig.chain_copy() })
+            } else {
+                match dir.open_dir(name) {
+                    Ok(sub) => search_tree(s, ig, c, sh, &sub, &path[..], depth + 1),
+                    Err(err) => complain(sh, &path[..], err),
+                }
+            };
+            continue
+        };
+        match s.search_file(c, dir, name, &path[..]) {
+            Ok(true) => {
+                let _ = sh.matched.fetch_add(1, SeqCst);
+            },
+            Ok(false) => {},
+            Err(err) => complain(sh, &path[..], err),
+        };
+        s.flush(FLUSH)
+    }
+}
+
+// One thread's work beneath the working directory `top`: takes paths until none is left and
+// none is being searched.
+fn work(c: &Config, sh: &Shared, top: &Dir) with Fs, Tasks, Lock, Alloc, Panic, Stdout, Stderr {
+    let Ok(re) = Regex::new(&c.pattern[..]) else { return };
+    let s = Searcher { re, blocks: LineBlocks::new(), out: Buf::new(), lists: Buf::new() };
+    let ig = Ignore { known: Buf::new(), chain: Buf::new() };
+    loop {
+        let take = sh.pending.with_lock(
+            |p| match p.jobs.pop() {
+                Some(j) => {
+                    p.running +%= 1;
+                    Work(j)
+                },
+                None => if p.running == 0 { Done } else { Wait },
+            },
+        );
+        let job = match take {
+            Work(j) => j,
+            Wait => {
+                let _ = sh.waiting.fetch_add(1, SeqCst);
+                sh.idle.notified();
+                let _ = sh.waiting.fetch_sub(1, SeqCst);
+                continue
+            },
+            Done => break,
+        };
+        let _ = sh.queued.fetch_sub(1, SeqCst);
+        let Job { path, kind, chain } = job;
+        let at = path.as_bytes();
+        match kind {
+            Tree => {
+                ig.adopt(sh, &chain[..]);
+                if is_top(at) {
+                    search_tree(&mut s, &mut ig, c, sh, top, at, 0)
+                } else {
+                    match top.open_dir(at) {
+                        Ok(d) => search_tree(&mut s, &mut ig, c, sh, &d, at, 0),
+                        Err(e) => complain(sh, at, e),
+                    }
+                }
+            },
+            Part(entries) => {
+                ig.adopt(sh, &chain[..]);
+                if is_top(at) {
+                    search_entries(&mut s, &mut ig, c, sh, top, at, &mut entries, 0)
+                } else {
+                    match top.open_dir(at) {
+                        Ok(d) => search_entries(&mut s, &mut ig, c, sh, &d, at, &mut entries, 0),
+                        Err(e) => complain(sh, at, e),
+                    }
+                }
+            },
+            File => {
+                match s.search_file(c, top, at, at) {
+                    Ok(true) => {
+                        let _ = sh.matched.fetch_add(1, SeqCst);
+                    },
+                    Ok(false) => {},
+                    Err(e) => complain(sh, at, e),
+                };
+                s.flush(FLUSH)
+            },
+        };
+        sh.pending.with_lock(|p| { p.running -%= 1 });
+        // One thread looks again: at the paths handed over, or at the end of the work.
+        sh.idle.notify_one()
+    };
+    s.flush(0);
+    // The end is passed on, so every waiting thread sees it.
+    sh.idle.notify_one()
+}
+
+// A thread of the search: it opens the working directory for itself, under the file system it
+// installs, so its file operations are its own system calls.
+fn thread(c: &Config, sh: &Shared) with Sys, Tasks, Lock, Alloc, Panic, Stdout, Stderr {
+    with Blocking {
+        match cwd() {
+            Ok(top) => work(c, sh, &top),
+            Err(e) => complain(sh, b".", e),
+        }
+    }
+}
+
+// The paths of the command line as the first jobs: a directory is a tree, and the working
+// directory, the empty path, stands for no path at all.
+fn first_jobs(c: &mut Config, top: &Dir) -> Buf<Job> with Fs, Alloc {
+    let jobs: Buf<Job> = Buf::new();
+    if c.paths.len() == 0 {
+        jobs.push(Job { path: Buf::new(), kind: Tree, chain: Buf::new() });
+        return jobs
+    };
+    let one = c.paths.len() == 1;
+    while let Some(path) = c.paths.pop() {
+        let tree = is_top(&path[..])
+            || match top.metadata(&path[..]) {
+                Ok(m) => m.is_dir(),
+                Err(_) => false,
+            };
+        if one && !tree { c.naming = Bare };
+        jobs.push(Job { path, kind: if tree { Tree } else { File }, chain: Buf::new() })
+    };
+    jobs
+}
+
+// The command line as a search to run, or the status to end with once the refusal is printed.
+fn setup() -> Result<Config, ExitCode> with Env, Alloc, Stderr {
+    let parser = Parser::from_env();
+    let c = match config(&mut parser) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln(&f"wgrep: {e}\n{USAGE}");
+            return Err(ExitCode { code: 2 })
+        },
+    };
+    if let Err(e) = Regex::new(&c.pattern[..]) {
+        eprintln(&f"wgrep: {e}");
+        return Err(ExitCode { code: 2 })
+    };
+    Ok(c)
+}
+
+fn main() -> ExitCode with Sys, Env, Alloc, Lock, Reactor, Threads, Panic, Stdout, Stderr {
+    match setup() {
+        Err(status) => status,
+        Ok(c) => {
+            let jobs: Buf<Job> = Buf::new();
+            with Blocking { if let Ok(top) = cwd() { jobs = first_jobs(&mut c, &top) } };
+            let queued = jobs.len();
+            let sh = Shared {
+                pending: mutex(Pending { jobs, running: 0 }),
+                idle: Notify::new(),
+                waiting: atomic(0),
+                queued: atomic(queued),
+                texts: mutex(Buf::new()),
+                matched: atomic(0),
+                failed: atomic(0),
+            };
+            with Pool(slots(), c.jobs, atomic(false)) {
+                for _ in 0..c.jobs { spawn(|| thread(&c, &sh)) };
+            };
+            if 0 < sh.failed.load(SeqCst) {
+                ExitCode { code: 2 }
+            } else if 0 < sh.matched.load(SeqCst) {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        },
+    }
+}
+
+// Checks what `search` appends for `pattern` and `show` over `text`, as one file named `f`; a
+// count is the text checked.
+fn expect_search(pattern: &[u8], show: Show, text: &[u8], want: &[u8]) with Alloc, Panic, Free {
+    let source: Buf<u8> = Buf::new();
+    source.extend_from_bytes(b"(?m)");
+    source.extend_from_bytes(pattern);
+    let reach = if crosses_lines(pattern) { EachLine } else { Blocks };
+    let c = Config {
+        show,
+        naming: Named,
+        reach,
+        pattern: source,
+        jobs: 1,
+        ignores: Read,
+        hidden: Skipped,
+        paths: Buf::new(),
+    };
+    let Ok(re) = Regex::new(&c.pattern[..]) else { panic("the pattern does not compile") };
+    let out: Buf<u8> = Buf::new();
+    let n = search(&mut re, &mut out, &c, b"f", text, 1);
+    if let Count = show { put_uint(&mut out, n.wrap::<u64>()) };
+    assert_eq(debug_str(&out[..]), debug_str(want))
+}
+
+// The paths `words` parse to, each followed by a `,`, and whether they ask for `Files`.
+fn parsed(words: &[Str]) -> (Buf<u8>, Bool) with Alloc, Panic {
+    let args: Buf<Buf<u8>> = Buf::new();
+    for w in words {
+        let a: Buf<u8> = Buf::new();
+        a.extend_from_bytes(w.as_bytes());
+        args.push(a)
+    };
+    let p = Parser::new(args);
+    let Ok(c) = config(&mut p) else { panic("the arguments do not parse") };
+    let out: Buf<u8> = Buf::new();
+    for path in &c.paths {
+        out.extend_from_bytes(&path[..]);
+        out.push(b',')
+    };
+    (out, if let Files = c.show { true } else { false })
+}
+
+#[test]
+fn files_takes_every_value_as_a_path() with Alloc, Panic {
+    let (paths, files) = parsed(&["--files", "a", "b"]);
+    assert_eq(debug_str(&paths[..]), debug_str(b"a,b,"));
+    assert_eq(files, true);
+    let (paths, files) = parsed(&["a", "--files"]);
+    assert_eq(debug_str(&paths[..]), debug_str(b"a,"));
+    assert_eq(files, true);
+    let (paths, files) = parsed(&["-c", "fn", "a"]);
+    assert_eq(debug_str(&paths[..]), debug_str(b"a,"));
+    assert_eq(files, false)
+}
+
+#[test]
+fn prints_each_matching_line_once() with Alloc, Panic, Free {
+    let text = b"fn a()\nlet x\nfn b() fn c()\n\nlast fn";
+    expect_search(b"fn ", Lines, text, b"f:fn a()\nf:fn b() fn c()\n");
+    expect_search(b"fn", Numbered, text, b"f:1:fn a()\nf:3:fn b() fn c()\nf:5:last fn\n");
+    expect_search(b"fn", Count, text, b"3");
+    expect_search(b"^$", Numbered, text, b"f:4:\n");
+    expect_search(b"x$", Lines, text, b"f:let x\n");
+    expect_search(b"$", Count, b"a\nb\n", b"2");
+    expect_search(b"$", Count, b"a\nb", b"2")
+}
+
+// The line of a match is found from where the search first sees a match end.
+#[test]
+fn a_match_is_printed_by_its_line() with Alloc, Panic, Free {
+    expect_search(b"[a-z]+\\(", Lines, b"x\nf(a) g(b)\n(\nh (\nk(", b"f:f(a) g(b)\nf:k(\n");
+    expect_search(b"b*", Count, b"a\n\nbb\n", b"3");
+    expect_search(b"^b", Numbered, b"ab\nba\nb", b"f:2:ba\nf:3:b\n")
+}
+
+#[test]
+fn a_pattern_that_reaches_a_line_end_is_searched_by_the_line() with Alloc, Panic, Free {
+    let text = b"a\nb\n";
+    assert_eq(crosses_lines(b"a\\sb"), true);
+    assert_eq(crosses_lines(b"a[^x]b"), true);
+    assert_eq(crosses_lines(b"(?s)a.b"), true);
+    assert_eq(crosses_lines(b"\\w+\\("), false);
+    expect_search(b"a\\sb", Lines, text, b"");
+    expect_search(b"[^x]", Count, text, b"2")
+}
+
+// A file with a NUL byte: the lines before it are searched, a count leaves the file out and a
+// printed match is followed by the warning.
+#[test]
+fn a_binary_file_is_cut_at_its_first_nul() with Alloc, Loopback, Panic, Free {
+    with MemFs(slots()) {
+        let d = root().expect("no root");
+        d.write_all(b"bin", b"one\ntwo\n\x00two\n").expect("cannot write bin");
+        d.write_all(b"txt", b"one\ntwo\n").expect("cannot write txt");
+        let source: Buf<u8> = Buf::new();
+        source.extend_from_bytes(b"(?m)two");
+        let c = Config {
+            show: Lines,
+            naming: Named,
+            reach: Blocks,
+            pattern: source,
+            jobs: 1,
+            ignores: Read,
+            hidden: Skipped,
+            paths: Buf::new(),
+        };
+        let Ok(re) = Regex::new(&c.pattern[..]) else { panic("the pattern does not compile") };
+        let s = Searcher {
+            re,
+            blocks: LineBlocks::with_block(4),
+            out: Buf::new(),
+            lists: Buf::new(),
+        };
+        assert_eq(s.search_file(&c, &d, b"bin", b"bin").expect("cannot search bin"), true);
+        assert_eq(s.search_file(&c, &d, b"txt", b"txt").expect("cannot search txt"), true);
+        assert_eq(
+            debug_str(&s.out[..]),
+            debug_str(
+                b"bin:two\nbin: WARNING: stopped searching binary file after match (found \"\\0\" byte around offset 8)\ntxt:two\n",
+            ),
+        );
+        c.show = Count;
+        s.out.clear();
+        assert_eq(s.search_file(&c, &d, b"bin", b"bin").expect("cannot count bin"), false);
+        assert_eq(s.search_file(&c, &d, b"txt", b"txt").expect("cannot count txt"), true);
+        assert_eq(debug_str(&s.out[..]), debug_str(b"txt:1\n"))
+    }
+}
+
+// The name at the end of `path`.
+fn base(path: &[u8]) -> &[u8] with Panic {
+    match rfind_byte(path, b'/') {
+        Some(i) => &path[i + 1..],
+        None => path,
+    }
+}
+
+// What the rules of `text` say of each path, a byte each: `i` ignored, `k` kept, `-` no rule
+// matches it. A path ending in `/` is a directory's.
+fn verdicts(text: &[u8], paths: &[Str]) -> Buf<u8> with Alloc, Panic {
+    let r = Rules::parse(text);
+    let out: Buf<u8> = Buf::new();
+    for p in paths {
+        let b = p.as_bytes();
+        let (path, kind) = if ends_with(b, b"/") {
+            (&b[..b.len() - 1], FileType::Directory)
+        } else {
+            (b, FileType::File)
+        };
+        out.push(match r.decide(base(path), path, kind) {
+            Some(Ignored) => b'i',
+            Some(Kept) => b'k',
+            None => b'-',
+        })
+    };
+    out
+}
+
+// Each verdict is ripgrep 16's (`rg --no-require-git --files` over these paths).
+#[test]
+fn an_ignore_file_is_read_as_ripgrep_reads_it() with Alloc, Panic {
+    let text = b"\xEF\xBB\xBF*.o\n!keep.o\n/build/\ndocs/**/*.tmp\nlogs/**\n\\#weird\nsp/trail\\ \ncls/[a-b][0-9]\ncls/[!a-c]?\n# comment\n\n   \n*.o2\r\n";
+    let paths = [
+        "a/b/x.o",
+        "a/keep.o",
+        "build/",
+        "build",
+        "a/build/",
+        "docs/a.tmp",
+        "docs/x/y/b.tmp",
+        "logs/",
+        "logs/a/b",
+        "#weird",
+        "sp/trail ",
+        "sp/trail",
+        "cls/a1",
+        "cls/c3",
+        "cls/x-",
+        "cls/a-",
+        "x.o2",
+        "comment",
+    ];
+    let got = verdicts(text, &paths);
+    assert_eq(debug_str(&got[..]), debug_str(b"iki--ii-iii-i-i-i-"))
+}
+
+// Whether `ig` leaves each of the files `paths` to search, `y` or `n`, hidden names skipped;
+// then whether it leaves `.other` with hidden names searched.
+fn left(ig: &Ignore, paths: &[Str]) -> Buf<u8> with Alloc, Panic {
+    let got: Buf<u8> = Buf::new();
+    for p in paths {
+        let path = p.as_bytes();
+        got.push(if ig.wanted(Skipped, base(path), path, FileType::File) { b'y' } else { b'n' })
+    };
+    got.push(if ig.wanted(Searched, b".other", b".other", FileType::File) { b'y' } else { b'n' });
+    got
+}
+
+// One thread walks down to `logs`, another takes the walk over there: a `.rgignore` decides
+// before a `.ignore`, which decides before a `.gitignore`, a nearer file before a farther one,
+// and a `!` rule keeps a hidden name.
+#[test]
+fn the_nearest_and_strongest_ignore_file_decides() with Alloc, Loopback, Lock, Panic, Free {
+    with MemFs(slots()) {
+        let d = root().expect("no root");
+        d.write_all(b".gitignore", b"*.log\n!.keep\n").expect("cannot write .gitignore");
+        d.mkdir(b"logs").expect("cannot make logs");
+        d.write_all(b"logs/.gitignore", b"!a.log\n!c.log\n").expect("cannot write logs/.gitignore");
+        d.write_all(b"logs/.ignore", b"b.log\nc.log\n").expect("cannot write logs/.ignore");
+        d.write_all(b"logs/.rgignore", b"!b.log\n").expect("cannot write logs/.rgignore");
+        let sh = Shared {
+            pending: mutex(Pending { jobs: Buf::new(), running: 0 }),
+            idle: Notify::new(),
+            waiting: atomic(0),
+            queued: atomic(0),
+            texts: mutex(Buf::new()),
+            matched: atomic(0),
+            failed: atomic(0),
+        };
+        let ig = Ignore { known: Buf::new(), chain: Buf::new() };
+        let top = Listing::new();
+        d.list(&mut top).expect("cannot list the root");
+        assert_eq(ig.enter(&sh, &d, &top, b""), true);
+        let logs = d.open_dir(b"logs").expect("cannot open logs");
+        let below = Listing::new();
+        logs.list(&mut below).expect("cannot list logs");
+        assert_eq(ig.enter(&sh, &logs, &below, b"logs"), true);
+        let paths = [
+            "x.log",
+            "logs/x.log",
+            "logs/a.log",
+            "logs/b.log",
+            "logs/c.log",
+            ".keep",
+            ".other",
+            "plain",
+        ];
+        let other = Ignore { known: Buf::new(), chain: Buf::new() };
+        other.adopt(&sh, &ig.chain[..]);
+        let mine = left(&ig, &paths);
+        assert_eq(debug_str(&mine[..]), debug_str(b"nnyynynyy"));
+        let theirs = left(&other, &paths);
+        assert_eq(debug_str(&theirs[..]), debug_str(b"nnyynynyy"))
+    }
+}

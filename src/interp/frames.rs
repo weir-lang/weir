@@ -403,9 +403,8 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             } => {
                 self.live_region(region, "an allocation into a released region")?;
                 let st = self.place_on(&v, at)?;
-                let alloc = self.new_raw(region, len)?;
+                let alloc = self.new_raw(region, len, elem)?;
                 self.raw[alloc].storage = Some(st);
-                self.raw[alloc].elem = elem;
                 self.raw[alloc].align = align.max(1);
                 Mode::Ret(Value::Ptr {
                     alloc,

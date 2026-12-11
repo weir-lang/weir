@@ -166,10 +166,13 @@ impl<'p> Checker<'p> {
         if trait_bound(p) || in_trait_row {
             return true;
         }
-        // A feature capability selects the instructions its holder is compiled with, whether
-        // or not its code names it: a function's own instances, and every instance given a
-        // handler instance holding it in its Δ_inst (R-UnusedCap clause 3, systems.md §18.4).
-        if (prelude::Feature::ALL.iter()).any(|f| self.idx.includes(&p.effect, f.effect())) {
+        // A feature capability, or one of `Isa`, selects the instructions its holder is
+        // compiled with, whether or not its code names it: a function's own instances, and
+        // every instance given a handler instance holding it in its Δ_inst (R-UnusedCap clause
+        // 3, systems.md §18.4).
+        if (prelude::Feature::ALL.iter()).any(|f| self.idx.includes(&p.effect, f.effect()))
+            || self.idx.includes(&p.effect, prelude::ISA)
+        {
             return true;
         }
         match owner {
