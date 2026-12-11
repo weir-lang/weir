@@ -296,6 +296,38 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
         Ok(Lowered::of(Some(Operand::local(dst, ret_mty)), ret_ty))
     }
 
+    /// `Isa.level()` of capability `c` (systems.md §18.4 "A kernel chosen by level"): the level
+    /// of the features `c` proves with the build's target's, which the emitter answers as a
+    /// constant, so of the chain of tests below one variant is written and the rest fold away.
+    fn lower_isa_level(&mut self, c: &CapId) -> Res<(Option<Operand>, Ty)> {
+        use crate::prelude::IsaLevel;
+        let features = self.cx.cap_features(c);
+        let name = "IsaLevel";
+        let (e, _) = self
+            .cx
+            .prelude_variant(name, &[], IsaLevel::Baseline.variant())?;
+        let dst = self.new_local(MirTy::Struct(e));
+        let join = self.new_block();
+        for level in IsaLevel::ALL.into_iter().rev() {
+            let (_, v) = self.cx.prelude_variant(name, &[], level.variant())?;
+            if level == IsaLevel::Baseline {
+                self.write_variant(dst, e, &v, Vec::new());
+                break;
+            }
+            let is = self.temp(MirTy::Bool, Rvalue::IsaLevelIs { features, level });
+            let (yes, no) = (self.new_block(), self.new_block());
+            self.branch(is, yes, no);
+            self.cur = Some(yes);
+            self.write_variant(dst, e, &v, Vec::new());
+            self.terminate(Terminator::Goto(join));
+            self.cur = Some(no);
+        }
+        self.terminate(Terminator::Goto(join));
+        self.cur = Some(join);
+        let ty = Ty::Named(name.into(), None, Vec::new());
+        Ok((Some(Operand::local(dst, MirTy::Struct(e))), ty))
+    }
+
     pub(super) fn lower_perform(
         &mut self,
         cap_name: &str,
@@ -313,6 +345,12 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
                 return Err(Outside::at("`Lock` has one op, `with_lock(&m, f)`,", span));
             }
             return self.lower_with_lock(&args[0], &args[1], span);
+        }
+        if let CapId::User(inst) = &cb.id
+            && (self.cx.idx.handler(&inst.handler))
+                .is_some_and(|h| crate::prelude::answers_isa_level(h, op_name))
+        {
+            return self.lower_isa_level(&cb.id);
         }
         let (eff_base, eff_args) = match &cb.id {
             CapId::Root(eff) => (eff.name(), Vec::new()),

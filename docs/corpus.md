@@ -13829,6 +13829,8 @@ The prelude's lock-free map core (`lfm_new`, `lfm_pin`, `lfm_get`, `lfm_insert`,
 
 **R-cpu-isa-handler** ❌ W-Root: a program's own handler of `Isa`, and of an effect including it
 
+**A-cpu-isa-level** ✅ `level()` of an `Isa` capability answers the level its holder is compiled for: a kernel takes a vector form at x86-64-v2 and up and a lane-by-lane one at the baseline, to the same value at every level
+
 **R-cpu-root-only** ❌ W-Root: a program's own handler of `Cpu`, which would answer a feature test for a CPU it is not
 
 **A-cpu-widest-dispatch** ✅ `Widest` supplies `Isa` with no `Cpu`: a function taking `i: Isa` runs under it, and under an `Avx2` token, which includes `Isa`, to the same value

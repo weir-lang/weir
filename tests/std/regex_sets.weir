@@ -1,5 +1,6 @@
 // std::regex's search for a pattern that is a set of literals (`Lits::find_places`, its table of
-// first bytes, `Lits::at`): every match `Matches` walks, against a search a byte at a time that
+// first bytes, `Lits::at`): every match `Matches::next` walks, and the number `Matches::count`
+// counts (`Lits::count`), against a search a byte at a time that
 // tries the literals in order at each start, over haystack lengths on both sides of its 128-byte
 // round and its 64-byte tail, a literal at the start, the middle and the end, among decoys that
 // pass its places but are no literal. The sets: two of three bytes; five names of `alternate-en`;
@@ -7,11 +8,13 @@
 // only folded (`Fold8`); nine Cyrillic pairs of letters, folded; four single bytes (one place, a
 // one-byte key); three of two bytes, two places of three bytes; `alternate-casei-ru`'s
 // two-letter prefixes in both cases with `ᲁе` and a preferred `Шер`, whose places leave a start
-// in six a candidate, so Teddy searches them (`Lits::find_teddy`); and nine of four bytes from
+// in six a candidate, so Teddy searches them (`Lits::find_teddy`); nine of four bytes from
 // nine bytes no two of which one bit tells apart, so no place folds to eight, with a preferred
-// longer one: Teddy with no places. tests/native.rs `regex_long_native` runs it with `full`:
-// every length to 200 and every position; as the suite runs it, a few, but not the Cyrillic
-// set, whose compile alone passes the suite's million steps.
+// longer one: Teddy with no places; and eighteen of those bytes, ten sharing the prefix `03`, so
+// that one Teddy bucket holds ten literals and two that share a key, `0356X` preferred over
+// `0356`. tests/native.rs `search_kernels_every_level_native` runs it with `full` at each level
+// (`WEIR_CPU`): every length to 200 and every position; as the suite runs it, a few, but not the
+// Cyrillic set, whose compile alone passes the suite's million steps.
 use std::buf::{Buf};
 use std::bytes::{range};
 use std::env::{arg};
@@ -78,18 +81,21 @@ fn haystack(lit: &[u8], decoy: &[u8], len: usize, pos: usize) -> Buf<u8> with Al
     h
 }
 
-// How many of the matches `Matches` walks in `hay` differ from the byte-at-a-time search's.
+// How many of the matches `Matches` walks in `hay` differ from the byte-at-a-time search's, and
+// whether `Matches::count` counts as many.
 fn differ(re: &mut Regex, lits: &Buf<Buf<u8>>, hay: &[u8]) -> usize {
     let it = Matches::new();
     let from: usize = 0;
+    let walked: usize = 0;
     loop {
         let want = naive(hay, lits, from);
         match (it.next(re, hay), want) {
             (Some(m), Some((s, e))) => {
                 if m.start() != s || m.end() != e { return 1 };
                 from = m.end();
+                walked +%= 1;
             },
-            (None, None) => return 0,
+            (None, None) => return if Matches::new().count(re, hay) == walked { 0 } else { 1 },
             _ => return 1,
         }
     }
@@ -98,7 +104,7 @@ fn differ(re: &mut Regex, lits: &Buf<Buf<u8>>, hay: &[u8]) -> usize {
 // Set `c`'s searches and how many differ: every length to 200 and every start when `big`, else
 // the first `few` of four lengths and three starts.
 fn run(c: usize, big: Bool, few: usize) -> (usize, usize) with Alloc, Panic {
-    let pats: [&[u8]; 9] = [
+    let pats: [&[u8]; 10] = [
         b"zqj|xvk",
         b"Sherlock Holmes|John Watson|Irene Adler|Inspector Lestrade|Professor Moriarty",
         b"abcdX|abcdYY|abcd",
@@ -108,9 +114,10 @@ fn run(c: usize, big: Bool, few: usize) -> (usize, usize) with Alloc, Panic {
         b"a1b|c2d|e3f",
         b"\xd0\xa8\xd0\xb5\xd1\x80|\xd0\xa8\xd0\x95|\xd0\xa8\xd0\xb5|\xd1\x88\xd0\x95|\xd1\x88\xd0\xb5|\xd0\x94\xd0\x96|\xd0\x94\xd0\xb6|\xd0\xb4\xd0\x96|\xd0\xb4\xd0\xb6|\xd0\x98\xd0\xa0|\xd0\x98\xd1\x80|\xd0\xb8\xd0\xa0|\xd0\xb8\xd1\x80|\xd0\x98\xd0\x9d|\xd0\x98\xd0\xbd|\xd0\xb8\xd0\x9d|\xd0\xb8\xd0\xbd|\xd0\x9f\xd0\xa0|\xd0\x9f\xd1\x80|\xd0\xbf\xd0\xa0|\xd0\xbf\xd1\x80|\xe1\xb2\x81\xd0\xb5",
         b"0356X|0356|3569|569A|69AB|9ABD|ABDG|BDG0|DG03|G035",
+        b"0356X|0369|039A|03AB|03BD|03DG|03G0|0305|0333|0356|3600|5900|6A00|9B00|AD00|BG00|D500|G000",
     ];
     // Each set's decoys: its places' bytes in a row that spells no literal.
-    let decoys: [&[u8]; 9] = [
+    let decoys: [&[u8]; 10] = [
         b"zqk",
         b"Sohn Hatson",
         b"abcdZ",
@@ -120,11 +127,12 @@ fn run(c: usize, big: Bool, few: usize) -> (usize, usize) with Alloc, Panic {
         b"a2d",
         b"\xd0\x98\xd0\x95",
         b"036A",
+        b"0366",
     ];
     let small: [usize; 4] = [15, 70, 129, 143];
     let searches: usize = 0;
     let bad: usize = 0;
-    let c = c % 9;
+    let c = c % 10;
     let re = compile(pats[c]);
     let lits = literals(pats[c]);
     let lens: usize = if big { 201 } else if few < 4 { few } else { 4 };
@@ -161,7 +169,7 @@ fn main() with Alloc, Panic, Stdout, Env {
     let big = full();
     let searches: usize = 0;
     let bad: usize = 0;
-    let sets: usize = if big { 9 } else { 1 };
+    let sets: usize = if big { 10 } else { 1 };
     for c in 0..sets {
         let (s, b) = run(c, big, 4);
         searches +%= s;
@@ -204,6 +212,11 @@ fn three_places_of_three() with Alloc, Panic {
 #[test]
 fn teddy_with_no_places() with Alloc, Panic {
     assert_eq(run(8, false, 1).1, 0);
+}
+
+#[test]
+fn teddy_bucket_of_two_chunks() with Alloc, Panic {
+    assert_eq(run(9, false, 1).1, 0);
 }
 
 //> 12 searches, 0 differ

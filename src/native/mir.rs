@@ -913,6 +913,13 @@ pub enum Rvalue {
     /// has it, else its bit of the word the runtime filled at start-up (`weir_rt_cpu`), as a
     /// `Bool`.
     CpuHas(crate::prelude::Feature),
+    /// Whether code holding the CPU features `features` (`Feature::bit`s) with the build's
+    /// target's is at `level`, as a `Bool`: a constant of the build, `Isa.level()`'s answer
+    /// (systems.md §18.4 "A kernel chosen by level").
+    IsaLevelIs {
+        features: u8,
+        level: crate::prelude::IsaLevel,
+    },
     /// A frame of step function `func`'s layout from the root heap (a recursive suspending call).
     HeapAllocFrame(String),
     /// The same as a frame chunk (`layout::FRAME_CHUNK`) through a capability's backing pair

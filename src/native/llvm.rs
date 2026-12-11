@@ -2437,6 +2437,11 @@ impl<'a> Emitter<'a> {
                 ir!(b, "  {r} = zext i1 {c} to i8");
                 Self::store(b, "i8", r, &dst_addr);
             }
+            Rvalue::IsaLevelIs { features, level } => {
+                let bits = self.isa.cpu_features() | features;
+                let at = crate::prelude::IsaLevel::of(|f| bits & f.bit() != 0) == *level;
+                Self::store(b, "i8", u8::from(at), &dst_addr);
+            }
             Rvalue::PtrIsNull(p, align) => {
                 let pv = self.emit_operand(b, p);
                 let mask = !((*align as u64).max(1) - 1) as i64;

@@ -119,6 +119,7 @@ pub fn visit_stmt(s: &Stmt, v: &mut impl Visit) {
                 | Rvalue::HeapAlloc { .. }
                 | Rvalue::HeapAllocFrame(_)
                 | Rvalue::CpuHas(_)
+                | Rvalue::IsaLevelIs { .. }
                 | Rvalue::FrameSize(_)
                 | Rvalue::FrameAlign(_)
                 | Rvalue::Noted { .. } => {}
@@ -328,6 +329,7 @@ pub fn stmt_locals_mut(s: &mut Stmt, f: &mut impl FnMut(&mut LocalId)) {
                 | Rvalue::HeapAlloc { .. }
                 | Rvalue::HeapAllocFrame(_)
                 | Rvalue::CpuHas(_)
+                | Rvalue::IsaLevelIs { .. }
                 | Rvalue::FrameSize(_)
                 | Rvalue::FrameAlign(_)
                 | Rvalue::Noted { .. } => {}

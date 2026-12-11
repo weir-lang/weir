@@ -1,7 +1,7 @@
 // wgrep: prints the lines of files that a regular expression matches, as ripgrep prints them.
 //
-//   wgrep [-c] [-l] [-n] [-i] [-F] [-j N] [--no-ignore] [--hidden] PATTERN [PATH…]
-//   wgrep --files [-j N] [--no-ignore] [--hidden] [PATH…]
+//   wgrep [-c] [-l] [-n] [-i] [-F] [-j N] [--no-ignore] [--hidden] [--stats] PATTERN [PATH…]
+//   wgrep --files [-j N] [--no-ignore] [--hidden] [--stats] [PATH…]
 //
 // A PATH that is a directory is searched with everything beneath it (links not followed, as
 // ripgrep leaves them), and no PATH is the working directory. A matching line is printed as
@@ -9,11 +9,13 @@
 // a match and `-l` its path alone; one PATH that is a file is printed without its path. `-i`
 // ignores case, `-F` takes PATTERN as text, `-j N` searches on N threads (1 unless given).
 // `--files` takes no PATTERN and prints the path of every file it would search, opening none.
-// Beneath a directory, an entry an ignore file names (`.gitignore`, `.ignore`, `.rgignore`, read
-// as ripgrep reads them) is left out, and so is a hidden one (its name starts with `.`) unless
-// an ignore file's `!` rule names it; `--no-ignore` reads no ignore file, `--hidden` keeps hidden
-// entries. The status is 0 when a line matched (a file was found), 1 when none did and 2 for a
-// pattern or an option it cannot take. What it prints for the flags it has is what
+// Beneath a directory, an entry an ignore file names (`.gitignore`, `.ignore`, `.rgignore`,
+// `.git/info/exclude`, read as ripgrep reads them) is left out, and so is a hidden one (its
+// name starts with `.`) unless an ignore file's `!` rule names it; `--no-ignore` reads no ignore
+// file, `--hidden` keeps hidden entries, `--stats` ends by printing to stderr how often a thread
+// waited for work and how many jobs were handed over. The status is 0 when a line matched (a
+// file was found), 1 when none did and 2 for a pattern or an option it cannot take. What it
+// prints for the flags it has is what
 // `rg --no-require-git --no-ignore-global --no-ignore-parent` prints with the same flags, in
 // another order: bench/grep/README.md says where the two differ.
 //
@@ -21,10 +23,11 @@
 // whole, the line around a match found only then, so a block with no match costs one search and
 // no line is cut out of it. A file with a NUL byte is binary, as it is to ripgrep: its lines
 // before the byte are still searched, `-c` and `-l` leave it out, and a match before the byte
-// is followed by ripgrep's warning. The threads share one stack of directories still to list,
-// each held as its name in a directory left open, so every file and directory is opened by its
-// name alone; each thread has its own compiled pattern, block buffer and output, written whole
-// files at a time.
+// is followed by ripgrep's warning. Each thread searches the directories it opened, each by its
+// name in the one above, held open on a stack of its own; a thread waiting for work is handed
+// the latter half of what is left in the shallowest of another's, the directory with it, so
+// every file and directory is opened by its name alone. Each thread has its own compiled
+// pattern, block buffer and output, written whole files at a time.
 //
 //   weir build -O bench/grep/wgrep.weir -o wgrep && ./wgrep -n 'fn main' examples
 //   weir test bench/grep/wgrep.weir       the searches against files made in memory
@@ -83,6 +86,13 @@ enum Hidden: copy {
     Searched,
 }
 
+// Whether the end of a search prints to stderr how often a thread waited for work and how many
+// jobs were handed over (`--stats`).
+enum Stats: copy {
+    Quiet,
+    Shown,
+}
+
 struct Config {
     show: Show,
     naming: Naming,
@@ -92,6 +102,7 @@ struct Config {
     jobs: usize,
     ignores: Ignores,
     hidden: Hidden,
+    stats: Stats,
     paths: Buf<Buf<u8>>,
 }
 
@@ -110,7 +121,7 @@ impl Display for Refusal {
     }
 }
 
-const USAGE: Str = "usage: wgrep [-c] [-l] [-n] [-i] [-F] [-j N] [--no-ignore] [--hidden] PATTERN [PATH...]\n       wgrep --files [-j N] [--no-ignore] [--hidden] [PATH...]";
+const USAGE: Str = "usage: wgrep [-c] [-l] [-n] [-i] [-F] [-j N] [--no-ignore] [--hidden] [--stats] PATTERN [PATH...]\n       wgrep --files [-j N] [--no-ignore] [--hidden] [--stats] [PATH...]";
 
 // The output a thread holds before it writes: whole files' worth, so no two threads' lines mix.
 const FLUSH: usize = 65536;
@@ -164,7 +175,7 @@ fn is_long<B>(arg: &Arg<B>, name: Str) -> Bool {
 // The options and arguments of a command line.
 fn config(p: &mut Parser) -> Result<Config, Refusal> with Alloc {
     let (show, insensitive, fixed, jobs) = (Lines, false, false, 1usize);
-    let (ignores, hidden) = (Read, Skipped);
+    let (ignores, hidden, stats) = (Read, Skipped, Quiet);
     let pattern: Option<Buf<u8>> = None;
     let paths: Buf<Buf<u8>> = Buf::new();
     loop {
@@ -177,6 +188,8 @@ fn config(p: &mut Parser) -> Result<Config, Refusal> with Alloc {
             show = Files
         } else if is_long(&arg, "no-ignore") {
             ignores = Unread
+        } else if is_long(&arg, "stats") {
+            stats = Shown
         } else if arg.is('.', "hidden") {
             hidden = Searched
         } else if arg.is('c', "count") {
@@ -219,7 +232,7 @@ fn config(p: &mut Parser) -> Result<Config, Refusal> with Alloc {
     };
     if fixed { escape(&given[..], &mut source) } else { source.extend_from_bytes(&given[..]) };
     let reach = if !fixed && crosses_lines(&given[..]) { EachLine } else { Blocks };
-    Ok(Config { show, naming: Named, reach, pattern: source, jobs, ignores, hidden, paths })
+    Ok(Config { show, naming: Named, reach, pattern: source, jobs, ignores, hidden, stats, paths })
 }
 
 // Appends `path:` (unless `Bare`), the line's number for `Numbered`, and the line.
@@ -396,12 +409,14 @@ impl Searcher {
 // ---- Ignore files, read as ripgrep's `ignore` crate reads them ----
 
 // Which ignore file a rule came from. A rule of a `.rgignore` anywhere above an entry decides
-// before one of a `.ignore`, which decides before one of a `.gitignore`; within one kind the
-// nearest directory's file decides, and within one file its last rule that matches.
+// before one of a `.ignore`, which decides before one of a `.gitignore`, which decides before one
+// of a `.git/info/exclude`; within one kind the nearest directory's file decides, and within one
+// file its last rule that matches.
 enum Source: copy {
     Rg,
     Dot,
     Git,
+    Exclude,
 }
 
 // What a rule says of what it matches: a `!` rule keeps it.
@@ -492,21 +507,13 @@ impl Rule {
     }
 }
 
-// The end of the character that starts at `j` of `t`: its UTF-8 continuation bytes with it.
-fn char_end(t: &[u8], j: usize) -> usize requires j < t.len() {
-    let k = j +% 1;
-    if t[j] < 0xC0 { return k };
-    while k < t.len() && 0x80 <= t[k] && t[k] < 0xC0 { k +%= 1 };
-    k
-}
-
 // Whether `p` from its token `i` matches all of `t` from its byte `j`.
 fn glob(p: &[Tok], i: usize, t: &[u8], j: usize) -> Bool {
     let (i, j) = (i, j);
     while i < p.len() {
         match p[i] {
             Byte(b) => if j < t.len() && t[j] == b { j +%= 1 } else { return false },
-            One => if j < t.len() && t[j] != b'/' { j = char_end(t, j) } else { return false },
+            One => if j < t.len() && t[j] != b'/' { j +%= 1 } else { return false },
             Class(set) => if j < t.len() && set.has(t[j]) { j +%= 1 } else { return false },
             Star => {
                 let end = find(t, j, b'/');
@@ -574,18 +581,19 @@ fn is_white(b: u8) -> Bool {
     b == b' ' || (b'\t' <= b && b <= b'\r')
 }
 
-// The rule of one line of an ignore file, as `GitignoreBuilder::add_line` reads it (ignore
-// 0.4): `None` for a blank line, a comment and a pattern globset refuses. A leading `!` keeps,
-// a leading `/` anchors to the file's directory, a trailing `/` matches only directories, and a
-// pattern with no other `/` matches a name at any depth (the crate's `**/` prefix).
-fn rule_of(line: &[u8]) -> Option<Rule> with Alloc, Panic {
+// The rules of one line of an ignore file, as `GitignoreBuilder::add_line` reads it (ignore
+// 0.4), appended to `out`: none for a blank line, a comment and a pattern globset refuses, else
+// one for each text its `{…}` groups stand for (`alternatives`). A leading `!` keeps, a leading
+// `/` anchors to the file's directory, a trailing `/` matches only directories, and a pattern
+// with no other `/` matches a name at any depth (the crate's `**/` prefix).
+fn rules_of(line: &[u8], out: &mut Buf<Rule>) with Alloc, Panic {
     let n = line.len();
     if 0 < n && line[n - 1] == b'\r' { n -= 1 };
-    if n == 0 || line[0] == b'#' { return None };
+    if n == 0 || line[0] == b'#' { return };
     if !(2 <= n && line[n - 2] == b'\\' && line[n - 1] == b' ') {
         while 0 < n && is_white(line[n - 1]) { n -= 1 }
     };
-    if n == 0 { return None };
+    if n == 0 { return };
     let (i, verdict, anchored) = (0usize, Ignored, false);
     if 2 <= n && line[0] == b'\\' && (line[1] == b'!' || line[1] == b'#') {
         i = 1
@@ -605,43 +613,128 @@ fn rule_of(line: &[u8]) -> Option<Rule> with Alloc, Panic {
         end -= 1;
         if i < end && line[end - 1] == b'\\' { end -= 1 }
     };
-    if end <= i { return None };
+    if end <= i { return };
     let body = &line[i..end];
     let scope = if anchored || find(body, 0, b'/') < body.len() { Whole } else { Base };
+    let text = copied(body);
+    // `dir/**` matches what is beneath `dir`, not `dir` itself: the crate adds `/*`.
+    if let Whole = scope {
+        if 3 <= body.len() && ends_with(body, b"/**") { text.extend_from_bytes(b"/*") }
+    };
+    let alts: Buf<Buf<u8>> = Buf::new();
+    if !alternatives(&text[..], &mut alts) { return };
+    let first = out.len();
+    for a in &alts {
+        match compile(&a[..], scope, applies, verdict) {
+            Some(r) => out.push(r),
+            None => return out.truncate(first),
+        }
+    }
+}
+
+// Where the `[…]` class that starts at `j` of `p` ends, just past its `]`, as `class_of` reads
+// it (a `]` first is a member); `p.len()` when it is not closed.
+fn class_end(p: &[u8], j: usize) -> usize {
+    let k = j +% 1;
+    if k < p.len() && (p[k] == b'!' || p[k] == b'^') { k +%= 1 };
+    if k < p.len() && p[k] == b']' { k +%= 1 };
+    let e = find(p, k, b']');
+    if e < p.len() { e +% 1 } else { p.len() }
+}
+
+// The texts `p` stands for, appended to `out`: each `{…}` group, nested ones included, replaced
+// by one of its comma-separated alternatives, as globset reads alternation, where an empty
+// alternative is left out unless all of its group's are; a `\` escape and a `[…]` class hold no
+// group. `false` when a `{` is not closed or a `}` closes none, which globset refuses.
+fn alternatives(p: &[u8], out: &mut Buf<Buf<u8>>) -> Bool with Alloc, Panic {
+    // Where the first group opens, and the commas between its alternatives then its `}`.
+    let (open, depth, j) = (p.len(), 0usize, 0usize);
+    let cuts: Buf<usize> = Buf::new();
+    while j < p.len() {
+        let c = p[j];
+        if c == b'\\' {
+            j +%= 2;
+            continue
+        };
+        if c == b'[' {
+            j = class_end(p, j);
+            continue
+        };
+        if c == b'{' {
+            if depth == 0 { open = j };
+            depth += 1
+        } else if c == b'}' {
+            if depth == 0 { return false };
+            depth -= 1;
+            if depth == 0 {
+                cuts.push(j);
+                break
+            }
+        } else if c == b',' && depth == 1 {
+            cuts.push(j)
+        };
+        j +%= 1
+    };
+    if 0 < depth { return false };
+    if open == p.len() {
+        out.push(copied(p));
+        return true
+    };
+    let (from, filled) = (open + 1, false);
+    for k in 0..cuts.len() {
+        if from < cuts[k] { filled = true };
+        from = cuts[k] + 1
+    };
+    let (from, one) = (open + 1, copied(&p[..open]));
+    for k in 0..cuts.len() {
+        let to = cuts[k];
+        if from < to || !filled {
+            one.truncate(open);
+            one.extend_from_bytes(&p[from..to]);
+            one.extend_from_bytes(&p[cuts[cuts.len() - 1] + 1..]);
+            if !alternatives(&one[..], out) { return false };
+            if !filled { return true }
+        };
+        from = to + 1
+    };
+    true
+}
+
+// One text of a rule's pattern (`alternatives`), compiled; `None` when globset refuses it (a
+// `\` last, a class not closed or one whose range runs backwards).
+fn compile(text: &[u8], scope: Scope, applies: Applies, verdict: Verdict) -> Option<Rule> with
+    Alloc,
+    Panic,
+{
     let toks: Buf<Tok> = Buf::new();
     let j = 0usize;
-    while j < body.len() {
-        let c = body[j];
+    while j < text.len() {
+        let c = text[j];
         if c == b'\\' {
-            if body.len() <= j + 1 { return None };
-            toks.push(Byte(body[j + 1]));
+            if text.len() <= j + 1 { return None };
+            toks.push(Byte(text[j + 1]));
             j += 2
         } else if c == b'?' {
             toks.push(One);
             j += 1
         } else if c == b'*' {
+            // `**` is whole components only as a component of its own; any other run of stars
+            // is one `*`.
             let k = j;
-            while k < body.len() && body[k] == b'*' { k += 1 };
-            let whole = (j == 0 || body[j - 1] == b'/') && (k == body.len() || body[k] == b'/');
+            while k < text.len() && text[k] == b'*' { k += 1 };
+            let whole = (j == 0 || text[j - 1] == b'/') && (k == text.len() || text[k] == b'/');
             match scope {
-                Whole if 2 <= k - j && whole => toks.push(Deep),
+                Whole if k - j == 2 && whole => toks.push(Deep),
                 _ => toks.push(Star),
             };
             j = k
         } else if c == b'[' {
-            let Some((set, k)) = class_of(body, j + 1) else { return None };
+            let Some((set, k)) = class_of(text, j + 1) else { return None };
             toks.push(Class(set));
             j = k
         } else {
             toks.push(Byte(c));
             j += 1
-        }
-    };
-    // `dir/**` matches what is beneath `dir`, not `dir` itself: the crate adds `/*`.
-    if let Whole = scope {
-        if 3 <= body.len() && ends_with(body, b"/**") {
-            toks.push(Byte(b'/'));
-            toks.push(Star)
         }
     };
     let t = toks.len();
@@ -671,6 +764,9 @@ fn rule_of(line: &[u8]) -> Option<Rule> with Alloc, Panic {
             at = run;
             len = k - run
         };
+        // The `/` after a `**` is matched by it when it stands for no component (`glob`), so a
+        // text it matches need not hold that `/`.
+        if k + 1 < toks.len() { if let (Deep, Byte(b'/')) = (toks[k], toks[k + 1]) { k += 1 } };
         k += 1
     };
     let (head, need) = (literal(&toks[..], 0, h), literal(&toks[..], at, at + len));
@@ -714,7 +810,7 @@ impl Rules {
         let s = if starts_with(text, b"\xEF\xBB\xBF") { 3 } else { 0 };
         while s < text.len() {
             let e = find(text, s, b'\n');
-            if let Some(r) = rule_of(&text[s..e]) { rules.push(r) };
+            rules_of(&text[s..e], &mut rules);
             s = e + 1
         };
         let from: Buf<usize> = Buf::new();
@@ -803,6 +899,7 @@ struct Text {
     rg: Buf<u8>,
     dot: Buf<u8>,
     git: Buf<u8>,
+    exclude: Buf<u8>,
     // Where an entry's path beneath the directory starts in its path from the working
     // directory: the directory's path and its `/`.
     prefix: usize,
@@ -813,6 +910,7 @@ struct Level {
     rg: Rules,
     dot: Rules,
     git: Rules,
+    exclude: Rules,
     prefix: usize,
 }
 
@@ -822,6 +920,7 @@ impl Level {
             rg: Rules::parse(&t.rg[..]),
             dot: Rules::parse(&t.dot[..]),
             git: Rules::parse(&t.git[..]),
+            exclude: Rules::parse(&t.exclude[..]),
             prefix: t.prefix,
         }
     }
@@ -831,6 +930,7 @@ impl Level {
             Rg => &self.rg,
             Dot => &self.dot,
             Git => &self.git,
+            Exclude => &self.exclude,
         }
     }
 }
@@ -865,7 +965,10 @@ impl Ignore {
             Some(v) => Some(v),
             None => match self.judge(Dot, name, path, kind) {
                 Some(v) => Some(v),
-                None => self.judge(Git, name, path, kind),
+                None => match self.judge(Git, name, path, kind) {
+                    Some(v) => Some(v),
+                    None => self.judge(Exclude, name, path, kind),
+                },
             },
         };
         match (verdict, hidden) {
@@ -887,28 +990,36 @@ impl Ignore {
         self.known[id] = Some(level)
     }
 
-    // Takes `ids` as the chain, compiling from `sh.texts` each level this thread has not met.
-    fn adopt(&mut self, sh: &Shared, ids: &[usize]) with Lock, Alloc, Panic {
+    // Takes `ids` as the chain, compiling from `texts` each level this thread has not met.
+    fn adopt(&mut self, texts: &Mutex<Buf<Text>>, ids: &[usize]) with Lock, Alloc, Panic {
         self.chain.clear();
         for k in 0..ids.len() {
             let id = ids[k];
             if self.known.len() <= id || self.known[id].is_none() {
-                let level = sh.texts.with_lock(|t| Level::of(&t[id]));
+                let level = texts.with_lock(|t| Level::of(&t[id]));
                 self.learn(id, level)
             };
             self.chain.push(id)
         }
     }
 
-    // Reads the ignore files of the directory `dir` at `path`, listed as `entries`; when it has
-    // one, shares their text, compiles them and puts them on the chain. Whether it did.
-    fn enter(&mut self, sh: &Shared, dir: &Dir, entries: &Listing, path: &[u8]) -> Bool with
-        Fs,
-        Lock,
-        Alloc,
-        Panic,
-    {
-        let t = Text { rg: Buf::new(), dot: Buf::new(), git: Buf::new(), prefix: 0 };
+    // Reads the ignore files of the directory `dir` at `path`, listed as `entries`, and its
+    // `.git/info/exclude` when it has a `.git`; when it has one, adds their text to `texts`,
+    // compiles them and puts them on the chain. Whether it did.
+    fn enter(
+        &mut self,
+        texts: &Mutex<Buf<Text>>,
+        dir: &Dir,
+        entries: &Listing,
+        path: &[u8],
+    ) -> Bool with Fs, Lock, Alloc, Panic {
+        let t = Text {
+            rg: Buf::new(),
+            dot: Buf::new(),
+            git: Buf::new(),
+            exclude: Buf::new(),
+            prefix: 0,
+        };
         let own = false;
         for k in 0..entries.len() {
             let Some((name, _)) = entries.get(k) else { continue };
@@ -921,6 +1032,9 @@ impl Ignore {
             } else if same(name, b".rgignore") {
                 replace(&mut t.rg, read_text(dir, name));
                 own = true
+            } else if same(name, b".git") {
+                replace(&mut t.exclude, read_text(dir, b".git/info/exclude"));
+                own = true
             }
         };
         if !own { return false };
@@ -928,7 +1042,7 @@ impl Ignore {
         let level = Level::of(&t);
         let one: Buf<Text> = Buf::new();
         one.push(t);
-        let id = sh.texts.with_lock(|all| {
+        let id = texts.with_lock(|all| {
             all.append(&mut one);
             all.len() - 1
         });
@@ -949,47 +1063,61 @@ fn read_text(dir: &Dir, name: &[u8]) -> Buf<u8> with Fs, Alloc {
 
 // ---- The walk ----
 
-// What a job is: a directory to search whole, a file named on the command line, or entries of a
-// directory another thread listed and handed over, the rest of what it was searching there.
-enum Kind {
-    Tree,
+// What a job is: the directory or the file at the job's path beneath the working directory,
+// opened by that path (a PATH of the command line, or a directory deeper than `DEEPEST`), or
+// entries of a directory another thread listed, handed over with the directory itself.
+enum Work {
+    Beneath,
     File,
-    Part(Listing),
+    Part(Arc<Dir>, Listing),
 }
 
-// A path for any thread to search, and the ignore levels over it (`Ignore::chain`): for a
-// `Part`, over the directory's entries, its own included.
+// A job, the ignore levels over its entries (`Ignore::chain`; for a `Part`, its directory's own
+// level included), and the job queued before it.
 struct Job {
+    work: Work,
     path: Buf<u8>,
-    kind: Kind,
     chain: Buf<usize>,
+    below: Option<Box<Job>>,
 }
 
-// The paths still to search, and how many are being searched now: a directory being searched
-// may still hand over its subdirectories, so the work is done once both are zero.
+// The jobs no thread has taken, the last queued on top, and how many are being searched now: a
+// job being searched may still hand work over, so the search is done once both are none.
 struct Pending {
-    jobs: Buf<Job>,
+    jobs: Option<Box<Job>>,
     running: usize,
 }
 
-// What a thread that asks for work gets.
+// What a thread that asks for work gets: a job, and whether others are queued behind it.
 enum Take {
-    Work(Job),
+    Got(Box<Job>, Behind),
     Wait,
     Done,
 }
 
-// The work the threads share. `idle` is where a thread with nothing to take waits; `waiting`
-// counts those threads and `queued` the jobs no thread has taken; `texts` are the ignore files
-// met so far, by number; `matched` counts the files a line matched in.
+enum Behind: copy {
+    Nothing,
+    More,
+}
+
+// The work the threads share. `top` is the working directory; `started` counts the threads
+// started, one at first and more while work is found (`walk`); `idle` is where a thread with
+// nothing to take waits; `waiting` counts those threads and `queued` the jobs no thread has
+// taken; `texts` are the ignore files met so far, by number; `matched` counts the files a line
+// matched in; `waits` and `handed` count the waits for work and the jobs handed to a waiting
+// thread (`--stats`).
 struct Shared {
+    top: Arc<Dir>,
     pending: Mutex<Pending>,
+    started: Atomic<usize>,
     idle: Notify,
     waiting: Atomic<usize>,
     queued: Atomic<usize>,
     texts: Mutex<Buf<Text>>,
     matched: Atomic<usize>,
     failed: Atomic<usize>,
+    waits: Atomic<usize>,
+    handed: Atomic<usize>,
 }
 
 impl Shared {
@@ -998,23 +1126,76 @@ impl Shared {
         self.queued.load(SeqCst) < self.waiting.load(SeqCst)
     }
 
-    // Queues `job` for a waiting thread.
-    fn hand(&self, job: Job) with Tasks, Lock, Alloc {
-        let one: Buf<Job> = Buf::new();
-        one.push(job);
-        self.pending.with_lock(|p| p.jobs.append(&mut one));
+    // Counts one more thread started, unless `limit` are.
+    fn claim(&self, limit: usize) -> Bool {
+        let n = self.started.load(SeqCst);
+        n < limit && self.started.compare_exchange(n, n +% 1, SeqCst, SeqCst).is_ok()
+    }
+
+    // Queues `job` on top of the jobs pending.
+    fn queue(&self, job: Job) with Fs, Lock, Alloc {
+        let mine = Some(Box::new(job));
+        // The lock puts `job` on top and the old top below it; what `job` had below, nothing,
+        // comes back out to be dropped here, where the `Fs` a `Dir`'s drop needs is.
+        let _ = self.pending.with_lock(|p| {
+            let rest = replace(&mut p.jobs, replace(&mut mine, None));
+            match &mut p.jobs {
+                Some(b) => replace(&mut b.below, rest),
+                None => rest,
+            }
+        });
         let _ = self.queued.fetch_add(1, SeqCst);
+    }
+
+    // Queues `job` for a thread waiting for work, and wakes it.
+    fn hand(&self, job: Job) with Fs, Tasks, Lock, Alloc {
+        self.queue(job);
+        let _ = self.handed.fetch_add(1, SeqCst);
         self.idle.notify_one()
+    }
+
+    // The job on top, counted as running; else whether to wait for one or stop.
+    fn take(&self) -> Take with Lock {
+        self.pending.with_lock(|p| {
+            let below = match &mut p.jobs {
+                Some(b) => replace(&mut b.below, None),
+                None => None,
+            };
+            match replace(&mut p.jobs, below) {
+                Some(j) => {
+                    p.running +%= 1;
+                    Got(j, if p.jobs.is_some() { More } else { Nothing })
+                },
+                None => if p.running == 0 { Done } else { Wait },
+            }
+        })
     }
 }
 
-// How deep a thread searches directories it opened itself before it hands the next one over,
-// so that its stack holds at most this many listings.
+// How deep below its job a thread opens directories by name before it hands the next one over by
+// its path, so that it holds at most this many open.
 const DEEPEST: usize = 64;
 
-// How many entries of a directory a thread has left before it hands the latter half of them
-// over to a thread waiting for work.
+// How many files a directory with no subdirectory left must have left before half of them are
+// worth handing over, when files are searched.
 const SPLIT: usize = 8;
+
+// What a file costs the walk: a search (its bytes read), or only its name (`--files`).
+enum FileWork: copy {
+    Reads,
+    Lists,
+}
+
+fn file_work(c: &Config) -> FileWork {
+    if let Files = c.show { Lists } else { Reads }
+}
+
+// How many of the entries of `l` are directories.
+fn dirs_in(l: &Listing) -> usize {
+    let n = 0usize;
+    for i in 0..l.len() { if let Some((_, kind)) = l.get(i) { if kind.is_dir() { n +%= 1 } } };
+    n
+}
 
 // Whether `path` names the working directory itself: the empty path, or `.`, whose files are
 // printed `./name` as ripgrep prints them.
@@ -1028,121 +1209,292 @@ fn copied(b: &[u8]) -> Buf<u8> with Alloc {
     out
 }
 
-// `dir` then `name`, a `/` between them unless `dir` is empty or ends in one.
-fn join(out: &mut Buf<u8>, dir: &[u8], name: &[u8]) with Alloc {
-    out.clear();
-    out.extend_from_bytes(dir);
-    let n = dir.len();
-    if 0 < n { if dir[n - 1] != b'/' { out.push(b'/') } };
-    out.extend_from_bytes(name)
-}
-
 // Reports that `path` could not be searched.
 fn complain(sh: &Shared, path: &[u8], e: ErrorKind) with Stderr {
     let _ = sh.failed.fetch_add(1, SeqCst);
     eprintln(&f"wgrep: {path}: {e}")
 }
 
-// Searches the directory `dir` at `tree`, `depth` below the job's, and what is beneath it that
-// the ignore rules leave (`search_entries`). The working directory is the empty path, and its
-// files are printed bare.
-fn search_tree(
+// A directory a thread is searching: the directory, shared with any thread its entries were
+// handed to; its entries, the next to search and how many directories are among those left; the
+// length of its path in the thread's path and of the ignore chain over its entries; how deep
+// below the job it is; and the directory it is in.
+struct Frame {
+    dir: Arc<Dir>,
+    entries: Listing,
+    next: usize,
+    dirs: usize,
+    path_len: usize,
+    chain_len: usize,
+    depth: usize,
+    below: Option<Box<Frame>>,
+}
+
+impl Frame {
+    // Whether it holds work worth handing over and keeping some of (`cut` leaves this thread the
+    // next entry): two directories left, one that is not the next entry, or `SPLIT` files when
+    // files are searched. Were the one directory left the next entry, its whole remainder would
+    // go, and the thread taking it could hand it back whole while this one waited.
+    fn splits(&self, work: FileWork) -> Bool {
+        if 2 <= self.dirs { return true };
+        if self.dirs == 1 {
+            return match self.entries.get(self.next) {
+                Some((_, kind)) => !kind.is_dir(),
+                None => false,
+            }
+        };
+        match work {
+            Reads => SPLIT <= self.entries.len() -% self.next,
+            Lists => false,
+        }
+    }
+
+    // What is left past the latter half of its directories left (from the first of them; past
+    // half of the entries left when there is none), handed over as a job with the directory, from
+    // the thread whose path and ignore chain go through this directory.
+    fn cut(&mut self, path: &[u8], chain: &[usize]) -> Job with Fs, Alloc, Panic {
+        let at = self.next + (self.entries.len() - self.next) / 2;
+        if 0 < self.dirs {
+            // The directory after the first `keep` left.
+            let (keep, seen) = (self.dirs / 2, 0usize);
+            at = self.next;
+            while at < self.entries.len() {
+                let Some((_, kind)) = self.entries.get(at) else { break };
+                if kind.is_dir() {
+                    if seen == keep { break };
+                    seen += 1
+                };
+                at += 1
+            };
+            self.dirs = keep
+        };
+        let rest = self.entries.split_off(at);
+        Job {
+            work: Part(arc_clone(&self.dir), rest),
+            path: copied(&path[..self.path_len]),
+            chain: Buf::from_slice(&chain[..self.chain_len]),
+            below: None,
+        }
+    }
+}
+
+// How many frames below `f` (`d` below the top) the deepest one that `splits` is, the
+// shallowest directory with work to hand over.
+fn shallowest(f: &Frame, d: usize, work: FileWork) -> Option<usize> {
+    let deeper = match &f.below {
+        Some(b) => shallowest(b, d +% 1, work),
+        None => None,
+    };
+    if deeper.is_some() { deeper } else if f.splits(work) { Some(d) } else { None }
+}
+
+// `Frame::cut` of the frame `k` below `f`.
+fn cut_at(f: &mut Frame, k: usize, path: &[u8], chain: &[usize]) -> Option<Job> with
+    Fs,
+    Alloc,
+    Panic,
+{
+    if k == 0 { return Some(f.cut(path, chain)) };
+    match &mut f.below {
+        Some(b) => cut_at(b, k - 1, path, chain),
+        None => None,
+    }
+}
+
+// What searching one entry of the top frame came to.
+enum Step {
+    // The entry was searched, or left out.
+    Passed,
+    // The frame has no entry left.
+    Exhausted,
+    // The entry is this subdirectory, opened, `depth` below the job; the path is its path.
+    Opened(Dir, usize),
+}
+
+// The directories a thread is in, the deepest on top.
+struct Stack {
+    top: Option<Box<Frame>>,
+}
+
+impl Stack {
+    // Pushes the listed directory `dir`, `depth` below its job, whose path is the first
+    // `path_len` bytes of the thread's path and whose entries the first `chain_len` levels of its
+    // ignore chain are over.
+    fn push(
+        &mut self,
+        dir: Arc<Dir>,
+        entries: Listing,
+        path_len: usize,
+        chain_len: usize,
+        depth: usize,
+    ) with Fs, Alloc {
+        let below = replace(&mut self.top, None);
+        let dirs = dirs_in(&entries);
+        let frame = Frame { dir, entries, next: 0, dirs, path_len, chain_len, depth, below };
+        let _ = replace(&mut self.top, Some(Box::new(frame)));
+    }
+
+    // Pops the top frame; its listing, for the next directory.
+    fn pop(&mut self) -> Option<Listing> with Fs, Alloc {
+        let top = replace(&mut self.top, None)?;
+        let Frame { dir: _dir, entries, next: _, dirs: _, path_len: _, chain_len: _, depth: _, below } = Box::into_inner(
+            top,
+        );
+        let _ = replace(&mut self.top, below);
+        Some(entries)
+    }
+
+    // The job cut from the shallowest directory with work to hand over (`Frame::splits`), if
+    // any; `path` and `chain` are the thread's path and ignore chain, which go through every
+    // directory on the stack.
+    fn cut(&mut self, work: FileWork, path: &[u8], chain: &[usize]) -> Option<Job> with
+        Fs,
+        Alloc,
+        Panic,
+    {
+        let Some(top) = &mut self.top else { return None };
+        let k = shallowest(top, 0, work)?;
+        cut_at(top, k, path, chain)
+    }
+}
+
+// Lists `dir` at `path`, `depth` below its job, reads its ignore files and pushes it.
+fn enter(
+    stack: &mut Stack,
     s: &mut Searcher,
     ig: &mut Ignore,
+    path: &[u8],
     c: &Config,
     sh: &Shared,
-    dir: &Dir,
-    tree: &[u8],
+    dir: Arc<Dir>,
     depth: usize,
-) with Fs, Tasks, Lock, Alloc, Panic, Stdout, Stderr {
+) with Fs, Lock, Alloc, Panic, Stderr {
     let entries = match s.lists.pop() {
         Some(l) => l,
         None => Listing::new(),
     };
     if let Err(e) = dir.list(&mut entries) {
         s.lists.push(entries);
-        return complain(sh, tree, e)
+        return complain(sh, path, e)
     };
-    let own = match c.ignores {
-        Read => ig.enter(sh, dir, &entries, tree),
-        Unread => false,
+    if let Read = c.ignores {
+        let _ = ig.enter(&sh.texts, &*dir, &entries, path);
     };
-    search_entries(s, ig, c, sh, dir, tree, &mut entries, depth);
-    if own {
-        let _ = ig.chain.pop();
-    };
-    s.lists.push(entries)
+    stack.push(dir, entries, path.len(), ig.chain.len(), depth)
 }
 
-// Searches `entries` of the directory `dir` at `tree` that the ignore rules leave: each file,
-// and each subdirectory opened by its name in `dir` and searched in turn. While another thread
-// waits for work, a subdirectory is handed over by its path instead, and so is the latter half
-// of the entries left when they are `SPLIT` or more.
-fn search_entries(
+// Searches the next entry of the top frame `f`: a file now; a subdirectory opened by its name in
+// `f`'s directory, to be pushed, or past `DEEPEST` handed over by its path. The path is the
+// entry's.
+fn step(
     s: &mut Searcher,
     ig: &mut Ignore,
+    path: &mut Buf<u8>,
+    f: &mut Frame,
     c: &Config,
     sh: &Shared,
-    dir: &Dir,
-    tree: &[u8],
-    entries: &mut Listing,
-    depth: usize,
-) with Fs, Tasks, Lock, Alloc, Panic, Stdout, Stderr {
-    let path: Buf<u8> = Buf::new();
-    let i = 0usize;
-    while i < entries.len() {
-        let left = entries.len() - i;
-        if SPLIT <= left && sh.hungry() {
-            let rest = entries.split_off(i + left / 2);
-            sh.hand(Job { path: copied(tree), kind: Part(rest), chain: ig.chain_copy() })
+) -> Step with Fs, Tasks, Lock, Alloc, Panic, Stdout, Stderr {
+    let i = f.next;
+    let Some((name, kind)) = f.entries.get(i) else { return Exhausted };
+    f.next = i +% 1;
+    if kind.is_dir() { f.dirs -%= 1 };
+    if !kind.is_dir() && !kind.is_file() { return Passed };
+    path.truncate(f.path_len);
+    if 0 < f.path_len && path[f.path_len - 1] != b'/' { path.push(b'/') };
+    path.extend_from_bytes(name);
+    ig.chain.truncate(f.chain_len);
+    if !ig.wanted(c.hidden, name, &path[..], kind) { return Passed };
+    if kind.is_dir() {
+        if DEEPEST <= f.depth {
+            sh.hand(Job {
+                work: Beneath,
+                path: copied(&path[..]),
+                chain: ig.chain_copy(),
+                below: None,
+            });
+            return Passed
         };
-        let Some((name, kind)) = entries.get(i) else { break };
-        i += 1;
-        if !kind.is_dir() && !kind.is_file() { continue };
-        join(&mut path, tree, name);
-        if !ig.wanted(c.hidden, name, &path[..], kind) { continue };
-        if kind.is_dir() {
-            if DEEPEST <= depth || sh.hungry() {
-                sh.hand(Job { path: copied(&path[..]), kind: Tree, chain: ig.chain_copy() })
-            } else {
-                match dir.open_dir(name) {
-                    Ok(sub) => search_tree(s, ig, c, sh, &sub, &path[..], depth + 1),
-                    Err(err) => complain(sh, &path[..], err),
-                }
-            };
-            continue
-        };
-        match s.search_file(c, dir, name, &path[..]) {
-            Ok(true) => {
-                let _ = sh.matched.fetch_add(1, SeqCst);
+        return match f.dir.open_dir(name) {
+            Ok(sub) => Opened(sub, f.depth +% 1),
+            Err(e) => {
+                complain(sh, &path[..], e);
+                Passed
             },
-            Ok(false) => {},
-            Err(err) => complain(sh, &path[..], err),
+        }
+    };
+    match s.search_file(c, &*f.dir, name, &path[..]) {
+        Ok(true) => {
+            let _ = sh.matched.fetch_add(1, SeqCst);
+        },
+        Ok(false) => {},
+        Err(e) => complain(sh, &path[..], e),
+    };
+    s.flush(FLUSH);
+    Passed
+}
+
+// Searches the frames on `stack`, the top's entries first, until none is left. While another
+// thread waits for work, the shallowest directory's work is handed over to it; while fewer
+// threads than `-j` have started and none waits, a thread is started for it, or for a job
+// queued and not taken, so a search starts as many threads as it finds work for.
+fn walk(
+    stack: &mut Stack,
+    s: &mut Searcher,
+    ig: &mut Ignore,
+    path: &mut Buf<u8>,
+    c: &Config,
+    sh: &Shared,
+) with Sys, Fs, Tasks, Lock, Alloc, Panic, Stdout, Stderr {
+    let work = file_work(c);
+    loop {
+        if sh.hungry() {
+            if let Some(job) = stack.cut(work, &path[..], &ig.chain[..]) { sh.hand(job) }
+        } else if sh.started.load(SeqCst) < c.jobs {
+            if 0 < sh.queued.load(SeqCst) {
+                if sh.claim(c.jobs) { spawn(|| thread(c, sh)) }
+            } else if let Some(top) = &stack.top {
+                if shallowest(top, 0, work).is_some() && sh.claim(c.jobs) {
+                    if let Some(job) = stack.cut(work, &path[..], &ig.chain[..]) { sh.queue(job) };
+                    spawn(|| thread(c, sh))
+                }
+            }
         };
-        s.flush(FLUSH)
+        let next = match &mut stack.top {
+            Some(f) => step(s, ig, path, f, c, sh),
+            None => break,
+        };
+        match next {
+            Passed => {},
+            Exhausted => if let Some(l) = stack.pop() { s.lists.push(l) },
+            Opened(sub, depth) => enter(stack, s, ig, &path[..], c, sh, arc(sub), depth),
+        }
     }
 }
 
-// One thread's work beneath the working directory `top`: takes paths until none is left and
-// none is being searched.
-fn work(c: &Config, sh: &Shared, top: &Dir) with Fs, Tasks, Lock, Alloc, Panic, Stdout, Stderr {
+// One thread's work: takes jobs until none is left and none is being searched.
+fn work(c: &Config, sh: &Shared) with Sys, Fs, Tasks, Lock, Alloc, Panic, Stdout, Stderr {
     let Ok(re) = Regex::new(&c.pattern[..]) else { return };
-    let s = Searcher { re, blocks: LineBlocks::new(), out: Buf::new(), lists: Buf::new() };
+    // A thread that only lists names reads no file, so it does not zero a block buffer.
+    let blocks = match file_work(c) {
+        Reads => LineBlocks::new(),
+        Lists => LineBlocks::with_block(2),
+    };
+    let s = Searcher { re, blocks, out: Buf::new(), lists: Buf::new() };
     let ig = Ignore { known: Buf::new(), chain: Buf::new() };
+    let path: Buf<u8> = Buf::new();
+    let stack = Stack { top: None };
     loop {
-        let take = sh.pending.with_lock(
-            |p| match p.jobs.pop() {
-                Some(j) => {
-                    p.running +%= 1;
-                    Work(j)
-                },
-                None => if p.running == 0 { Done } else { Wait },
+        let job = match sh.take() {
+            Got(j, behind) => {
+                // `Notify` keeps one wake-up when no thread waits yet, so two jobs handed over at
+                // once may wake one thread: each that takes a job passes a wake-up on while more
+                // are queued.
+                if let More = behind { sh.idle.notify_one() };
+                Box::into_inner(j)
             },
-        );
-        let job = match take {
-            Work(j) => j,
             Wait => {
                 let _ = sh.waiting.fetch_add(1, SeqCst);
+                let _ = sh.waits.fetch_add(1, SeqCst);
                 sh.idle.notified();
                 let _ = sh.waiting.fetch_sub(1, SeqCst);
                 continue
@@ -1150,81 +1502,74 @@ fn work(c: &Config, sh: &Shared, top: &Dir) with Fs, Tasks, Lock, Alloc, Panic, 
             Done => break,
         };
         let _ = sh.queued.fetch_sub(1, SeqCst);
-        let Job { path, kind, chain } = job;
-        let at = path.as_bytes();
-        match kind {
-            Tree => {
-                ig.adopt(sh, &chain[..]);
-                if is_top(at) {
-                    search_tree(&mut s, &mut ig, c, sh, top, at, 0)
+        let Job { work, path: at, chain, below: _below } = job;
+        ig.adopt(&sh.texts, &chain[..]);
+        path.clear();
+        path.extend_from_bytes(&at[..]);
+        match work {
+            Beneath => {
+                if is_top(&at[..]) {
+                    enter(&mut stack, &mut s, &mut ig, &at[..], c, sh, arc_clone(&sh.top), 0)
                 } else {
-                    match top.open_dir(at) {
-                        Ok(d) => search_tree(&mut s, &mut ig, c, sh, &d, at, 0),
-                        Err(e) => complain(sh, at, e),
+                    match sh.top.open_dir(&at[..]) {
+                        Ok(d) => enter(&mut stack, &mut s, &mut ig, &at[..], c, sh, arc(d), 0),
+                        Err(e) => complain(sh, &at[..], e),
                     }
                 }
             },
-            Part(entries) => {
-                ig.adopt(sh, &chain[..]);
-                if is_top(at) {
-                    search_entries(&mut s, &mut ig, c, sh, top, at, &mut entries, 0)
-                } else {
-                    match top.open_dir(at) {
-                        Ok(d) => search_entries(&mut s, &mut ig, c, sh, &d, at, &mut entries, 0),
-                        Err(e) => complain(sh, at, e),
-                    }
-                }
-            },
+            Part(dir, entries) => stack.push(dir, entries, at.len(), ig.chain.len(), 0),
             File => {
-                match s.search_file(c, top, at, at) {
+                match s.search_file(c, &*sh.top, &at[..], &at[..]) {
                     Ok(true) => {
                         let _ = sh.matched.fetch_add(1, SeqCst);
                     },
                     Ok(false) => {},
-                    Err(e) => complain(sh, at, e),
+                    Err(e) => complain(sh, &at[..], e),
                 };
                 s.flush(FLUSH)
             },
         };
-        sh.pending.with_lock(|p| { p.running -%= 1 });
-        // One thread looks again: at the paths handed over, or at the end of the work.
-        sh.idle.notify_one()
+        walk(&mut stack, &mut s, &mut ig, &mut path, c, sh);
+        let ended = sh.pending.with_lock(|p| {
+            p.running -%= 1;
+            p.running == 0 && p.jobs.is_none()
+        });
+        // The end wakes one waiting thread, which passes it on; a job handed over wakes one
+        // itself, so no other end of a job wakes a thread to find nothing.
+        if ended { sh.idle.notify_one() }
     };
     s.flush(0);
     // The end is passed on, so every waiting thread sees it.
     sh.idle.notify_one()
 }
 
-// A thread of the search: it opens the working directory for itself, under the file system it
-// installs, so its file operations are its own system calls.
+// A thread of the search, under a file system of its own, so its file operations are its own
+// system calls.
 fn thread(c: &Config, sh: &Shared) with Sys, Tasks, Lock, Alloc, Panic, Stdout, Stderr {
-    with Blocking {
-        match cwd() {
-            Ok(top) => work(c, sh, &top),
-            Err(e) => complain(sh, b".", e),
-        }
-    }
+    with Blocking { work(c, sh) }
 }
 
-// The paths of the command line as the first jobs: a directory is a tree, and the working
-// directory, the empty path, stands for no path at all.
-fn first_jobs(c: &mut Config, top: &Dir) -> Buf<Job> with Fs, Alloc {
-    let jobs: Buf<Job> = Buf::new();
+// The paths of the command line as the first jobs: a directory is searched whole, and the
+// working directory, the empty path, stands for no path at all.
+fn first_jobs(c: &mut Config, sh: &Shared) with Fs, Lock, Alloc {
     if c.paths.len() == 0 {
-        jobs.push(Job { path: Buf::new(), kind: Tree, chain: Buf::new() });
-        return jobs
+        return sh.queue(Job { work: Beneath, path: Buf::new(), chain: Buf::new(), below: None })
     };
     let one = c.paths.len() == 1;
     while let Some(path) = c.paths.pop() {
         let tree = is_top(&path[..])
-            || match top.metadata(&path[..]) {
+            || match sh.top.metadata(&path[..]) {
                 Ok(m) => m.is_dir(),
                 Err(_) => false,
             };
         if one && !tree { c.naming = Bare };
-        jobs.push(Job { path, kind: if tree { Tree } else { File }, chain: Buf::new() })
-    };
-    jobs
+        sh.queue(Job {
+            work: if tree { Beneath } else { File },
+            path,
+            chain: Buf::new(),
+            below: None,
+        })
+    }
 }
 
 // The command line as a search to run, or the status to end with once the refusal is printed.
@@ -1244,33 +1589,59 @@ fn setup() -> Result<Config, ExitCode> with Env, Alloc, Stderr {
     Ok(c)
 }
 
+// Searches beneath the working directory `top` on `c.jobs` threads.
+fn search_all(c: Config, top: Dir) -> ExitCode with
+    Fs,
+    Sys,
+    Alloc,
+    Lock,
+    Reactor,
+    Threads,
+    Panic,
+    Stdout,
+    Stderr,
+{
+    let sh = Shared {
+        top: arc(top),
+        pending: mutex(Pending { jobs: None, running: 0 }),
+        started: atomic(1),
+        idle: Notify::new(),
+        waiting: atomic(0),
+        queued: atomic(0),
+        texts: mutex(Buf::new()),
+        matched: atomic(0),
+        failed: atomic(0),
+        waits: atomic(0),
+        handed: atomic(0),
+    };
+    first_jobs(&mut c, &sh);
+    with Pool(slots(), c.jobs, atomic(false)) { spawn(|| thread(&c, &sh)) };
+    if let Shown = c.stats {
+        let (waits, handed) = (sh.waits.load(SeqCst), sh.handed.load(SeqCst));
+        eprintln(&f"wgrep: {waits} waits for work, {handed} jobs handed over")
+    };
+    if 0 < sh.failed.load(SeqCst) {
+        ExitCode { code: 2 }
+    } else if 0 < sh.matched.load(SeqCst) {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
 fn main() -> ExitCode with Sys, Env, Alloc, Lock, Reactor, Threads, Panic, Stdout, Stderr {
-    match setup() {
-        Err(status) => status,
-        Ok(c) => {
-            let jobs: Buf<Job> = Buf::new();
-            with Blocking { if let Ok(top) = cwd() { jobs = first_jobs(&mut c, &top) } };
-            let queued = jobs.len();
-            let sh = Shared {
-                pending: mutex(Pending { jobs, running: 0 }),
-                idle: Notify::new(),
-                waiting: atomic(0),
-                queued: atomic(queued),
-                texts: mutex(Buf::new()),
-                matched: atomic(0),
-                failed: atomic(0),
-            };
-            with Pool(slots(), c.jobs, atomic(false)) {
-                for _ in 0..c.jobs { spawn(|| thread(&c, &sh)) };
-            };
-            if 0 < sh.failed.load(SeqCst) {
+    let c = match setup() {
+        Ok(c) => c,
+        Err(status) => return status,
+    };
+    with Blocking {
+        match cwd() {
+            Ok(top) => search_all(c, top),
+            Err(e) => {
+                eprintln(&f"wgrep: .: {e}");
                 ExitCode { code: 2 }
-            } else if 0 < sh.matched.load(SeqCst) {
-                ExitCode::SUCCESS
-            } else {
-                ExitCode::FAILURE
-            }
-        },
+            },
+        }
     }
 }
 
@@ -1289,6 +1660,7 @@ fn expect_search(pattern: &[u8], show: Show, text: &[u8], want: &[u8]) with Allo
         jobs: 1,
         ignores: Read,
         hidden: Skipped,
+        stats: Quiet,
         paths: Buf::new(),
     };
     let Ok(re) = Regex::new(&c.pattern[..]) else { panic("the pattern does not compile") };
@@ -1378,6 +1750,7 @@ fn a_binary_file_is_cut_at_its_first_nul() with Alloc, Loopback, Panic, Free {
             jobs: 1,
             ignores: Read,
             hidden: Skipped,
+            stats: Quiet,
             paths: Buf::new(),
         };
         let Ok(re) = Regex::new(&c.pattern[..]) else { panic("the pattern does not compile") };
@@ -1460,6 +1833,36 @@ fn an_ignore_file_is_read_as_ripgrep_reads_it() with Alloc, Panic {
     assert_eq(debug_str(&got[..]), debug_str(b"iki--ii-iii-i-i-i-"))
 }
 
+// Alternation, `?`, runs of stars and lines globset refuses: each verdict is ripgrep 16's on the
+// tree `globs` of bench/grep/parity.sh.
+#[test]
+fn braces_and_stars_are_read_as_globset_reads_them() with Alloc, Panic {
+    let text = b"*.{c,h}\n{a,{b,c}}d\n{,pre}fix\n{,}x\ntrip/***/b\n**/{deep,er}/**\n?1\nq{1,\\,}\n{unclosed\nstray}\n[{]y\n";
+    let paths = [
+        "x.c",
+        "x.o",
+        "ad",
+        "cd",
+        "bcd",
+        "prefix",
+        "fix",
+        "x",
+        "trip/m/b",
+        "trip/b",
+        "trip/m/n/b",
+        "er/z.t",
+        "q/deep/k",
+        "é1",
+        "Z1",
+        "q,",
+        "{unclosed",
+        "stray}",
+        "{y",
+    ];
+    let got = verdicts(text, &paths);
+    assert_eq(debug_str(&got[..]), debug_str(b"i-ii-i-ii--ii-ii--i"))
+}
+
 // Whether `ig` leaves each of the files `paths` to search, `y` or `n`, hidden names skipped;
 // then whether it leaves `.other` with hidden names searched.
 fn left(ig: &Ignore, paths: &[Str]) -> Buf<u8> with Alloc, Panic {
@@ -1473,34 +1876,28 @@ fn left(ig: &Ignore, paths: &[Str]) -> Buf<u8> with Alloc, Panic {
 }
 
 // One thread walks down to `logs`, another takes the walk over there: a `.rgignore` decides
-// before a `.ignore`, which decides before a `.gitignore`, a nearer file before a farther one,
-// and a `!` rule keeps a hidden name.
+// before a `.ignore`, which decides before a `.gitignore`, which decides before
+// `.git/info/exclude`; a nearer file before a farther one, and a `!` rule keeps a hidden name.
 #[test]
 fn the_nearest_and_strongest_ignore_file_decides() with Alloc, Loopback, Lock, Panic, Free {
     with MemFs(slots()) {
         let d = root().expect("no root");
         d.write_all(b".gitignore", b"*.log\n!.keep\n").expect("cannot write .gitignore");
+        d.create_dir_all(b".git/info").expect("cannot make .git/info");
+        d.write_all(b".git/info/exclude", b"plain\n!x.log\n").expect("cannot write the exclude");
         d.mkdir(b"logs").expect("cannot make logs");
         d.write_all(b"logs/.gitignore", b"!a.log\n!c.log\n").expect("cannot write logs/.gitignore");
         d.write_all(b"logs/.ignore", b"b.log\nc.log\n").expect("cannot write logs/.ignore");
         d.write_all(b"logs/.rgignore", b"!b.log\n").expect("cannot write logs/.rgignore");
-        let sh = Shared {
-            pending: mutex(Pending { jobs: Buf::new(), running: 0 }),
-            idle: Notify::new(),
-            waiting: atomic(0),
-            queued: atomic(0),
-            texts: mutex(Buf::new()),
-            matched: atomic(0),
-            failed: atomic(0),
-        };
+        let texts: Mutex<Buf<Text>> = mutex(Buf::new());
         let ig = Ignore { known: Buf::new(), chain: Buf::new() };
         let top = Listing::new();
         d.list(&mut top).expect("cannot list the root");
-        assert_eq(ig.enter(&sh, &d, &top, b""), true);
+        assert_eq(ig.enter(&texts, &d, &top, b""), true);
         let logs = d.open_dir(b"logs").expect("cannot open logs");
         let below = Listing::new();
         logs.list(&mut below).expect("cannot list logs");
-        assert_eq(ig.enter(&sh, &logs, &below, b"logs"), true);
+        assert_eq(ig.enter(&texts, &logs, &below, b"logs"), true);
         let paths = [
             "x.log",
             "logs/x.log",
@@ -1512,10 +1909,10 @@ fn the_nearest_and_strongest_ignore_file_decides() with Alloc, Loopback, Lock, P
             "plain",
         ];
         let other = Ignore { known: Buf::new(), chain: Buf::new() };
-        other.adopt(&sh, &ig.chain[..]);
+        other.adopt(&texts, &ig.chain[..]);
         let mine = left(&ig, &paths);
-        assert_eq(debug_str(&mine[..]), debug_str(b"nnyynynyy"));
+        assert_eq(debug_str(&mine[..]), debug_str(b"nnyynynny"));
         let theirs = left(&other, &paths);
-        assert_eq(debug_str(&theirs[..]), debug_str(b"nnyynynyy"))
+        assert_eq(debug_str(&theirs[..]), debug_str(b"nnyynynny"))
     }
 }

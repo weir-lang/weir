@@ -676,15 +676,53 @@ _Static_assert(offsetof(FsDirent, name) == 19, "linux_dirent64's layout");
  * getdents64 call takes a directory of a few hundred names. */
 #define LIST_CHUNK 32768
 
+/* The longest entry LIST writes: its kind byte, a name of NAME_MAX bytes and a NUL. A caller
+ * whose buffer has less room than this left after the entries cannot tell the listing whole, and
+ * calls again with a larger one (std/fs.weir `whole`). */
+#define LIST_ENTRY_MAX (NAME_MAX + 2)
+
+/* A directory read and sorted (`fs_snapshot`): its getdents64 records, and the names in bytewise
+ * order, each just after its kind byte. */
+typedef struct {
+  char *ents;
+  char **names;
+  size_t nn;
+} FsSnapshot;
+
+/* The snapshot a LIST answered only in part, kept under its descriptor's lock for the call that
+ * comes for the rest, with a larger buffer or from a later `at`: so a directory of `n` names that
+ * passes the caller's buffer is read and sorted once, not once a doubling. It answers only the
+ * descriptor it was read through, at the close generation it was read at (`fdgen_at`: every
+ * close bumps it, so a number closed and opened again is a new directory), and while the program
+ * has changed no entry anywhere since (`g_list_changes`), so every change the program makes is in
+ * the next listing, as the interpreter's; another process's change between the two calls is one
+ * the first call's read could as well have preceded. */
+typedef struct {
+  FsSnapshot snap;
+  int fd;
+  uint32_t gen;
+  uint64_t changes;
+} FsKept;
+static FsKept g_list_kept[LIST_LOCKS];
+
+/* Bumped by every op that may make, remove or rename an entry (`fs_run`): OPENAT with CREATE,
+ * MKDIRAT, REMOVEAT, RENAMEAT, SYMLINKAT. */
+static uint64_t g_list_changes;
+
+static void fs_snapshot_free(FsSnapshot *s) {
+  free(s->names);
+  free(s->ents);
+  *s = (FsSnapshot){0};
+}
+
 /* Directory `fd` from its first entry to its end, as getdents64's records: `*out` (the caller
  * frees it, an error or not), `*len` bytes. 0 or the errno; a descriptor that is not a
- * directory ENOTDIR (getdents64's, after the rewind a socket refuses). */
+ * directory ENOTDIR (getdents64's, after the rewind a socket refuses). The caller holds the
+ * descriptor's list lock. */
 static int fs_dirents(int fd, char **out, size_t *len) {
-  pthread_mutex_t *m = &g_list_locks[(unsigned)fd % LIST_LOCKS];
   size_t cap = LIST_CHUNK, used = 0;
   char *b = xrealloc(NULL, cap);
   int err = 0;
-  pthread_mutex_lock(m);
   if (lseek(fd, 0, SEEK_SET) < 0 && errno != ESPIPE) err = errno;
   while (!err) {
     if (cap - used < 4096) {
@@ -696,25 +734,22 @@ static int fs_dirents(int fd, char **out, size_t *len) {
     else if (r == 0) break;
     else if (errno != EINTR) err = errno;
   }
-  pthread_mutex_unlock(m);
   *out = b;
   *len = used;
   return err;
 }
 
-/* LIST: the whole directory read through `fd` from its start (`fs_dirents`), sorted bytewise,
- * `.` and `..` left out; from the `at`th entry, as many whole entries as fit in `buf`, each its
- * kind byte (`weir_dev_list_kind`), its name and a NUL (systems.md §27.4); ERANGE when the first
- * does not. An entry removed between the read and its `fstatat` is left out, as one removed
- * before the read would be. */
-static int fs_list(int fd, uint8_t *buf, uint64_t cap, uint64_t at, int64_t *val) {
-  char *ents;
+/* The whole directory read through `fd` from its start (`fs_dirents`), `.` and `..` left out,
+ * each entry's kind written over its `d_type` byte (`weir_dev_list_kind`), sorted bytewise into
+ * `s`; 0 or the errno, `s` freed on an error. An entry removed between the read and its
+ * `fstatat` is left out, as one removed before the read would be. */
+static int fs_snapshot(int fd, FsSnapshot *s) {
   size_t len;
-  int err = fs_dirents(fd, &ents, &len);
-  char **names = NULL;
-  size_t nn = 0, cn = 0;
+  *s = (FsSnapshot){0};
+  int err = fs_dirents(fd, &s->ents, &len);
+  size_t cn = 0;
   for (size_t i = 0; !err && i < len;) {
-    FsDirent *de = (FsDirent *)(ents + i);
+    FsDirent *de = (FsDirent *)(s->ents + i);
     i += de->reclen;
     char *nm = de->name;
     if (nm[0] == '.' && (nm[1] == '\0' || (nm[1] == '.' && nm[2] == '\0'))) continue;
@@ -725,27 +760,55 @@ static int fs_list(int fd, uint8_t *buf, uint64_t cap, uint64_t at, int64_t *val
       break;
     }
     de->type = (unsigned char)kind;
-    if (nn == cn) {
+    if (s->nn == cn) {
       cn = cn ? 2 * cn : 64;
-      names = xrealloc(names, cn * sizeof *names);
+      s->names = xrealloc(s->names, cn * sizeof *s->names);
     }
-    names[nn++] = nm;
+    s->names[s->nn++] = nm;
+  }
+  if (err) fs_snapshot_free(s);
+  else qsort(s->names, s->nn, sizeof *s->names, fs_name_cmp);
+  return err;
+}
+
+/* LIST: the entries of directory `fd` (`fs_snapshot`) from the `at`th, as many whole entries as
+ * fit in `buf`, each its kind byte, its name and a NUL (systems.md §27.4); ERANGE when the first
+ * does not. A call that leaves the caller unable to tell the listing whole (entries left, or less
+ * than LIST_ENTRY_MAX of `buf` left) keeps its snapshot for the next call on `fd` (`FsKept`),
+ * which answers from it rather than reading the directory again. */
+static int fs_list(int fd, uint8_t *buf, uint64_t cap, uint64_t at, int64_t *val) {
+  unsigned slot = (unsigned)fd % LIST_LOCKS;
+  FsKept *kept = &g_list_kept[slot];
+  uint32_t gen = __atomic_load_n(fdgen_at(fd), __ATOMIC_ACQUIRE);
+  uint64_t changes = __atomic_load_n(&g_list_changes, __ATOMIC_ACQUIRE);
+  pthread_mutex_lock(&g_list_locks[slot]);
+  FsSnapshot s;
+  int err = 0;
+  if (kept->snap.ents && kept->fd == fd && kept->gen == gen && kept->changes == changes) {
+    s = kept->snap;
+    kept->snap = (FsSnapshot){0};
+  } else {
+    fs_snapshot_free(&kept->snap);
+    err = fs_snapshot(fd, &s);
   }
   if (!err) {
-    qsort(names, nn, sizeof *names, fs_name_cmp);
     uint64_t used = 0, count = 0;
-    for (uint64_t i = at; i < nn; i++) {
-      size_t k = strlen(names[i]) + 2;
+    for (uint64_t i = at; i < s.nn; i++) {
+      size_t k = strlen(s.names[i]) + 2;
       if (used + k > cap) break;
-      memcpy(buf + used, names[i] - 1, k);
+      memcpy(buf + used, s.names[i] - 1, k);
       used += k;
       count++;
     }
-    if (count == 0 && at < nn) err = ERANGE;
+    if (count == 0 && at < s.nn) err = ERANGE;
     else *val = (int64_t)count;
+    if (at + count < s.nn || cap - used < LIST_ENTRY_MAX) {
+      *kept = (FsKept){s, fd, gen, changes};
+      s = (FsSnapshot){0};
+    }
+    fs_snapshot_free(&s);
   }
-  free(names);
-  free(ents);
+  pthread_mutex_unlock(&g_list_locks[slot]);
   return err;
 }
 
@@ -958,6 +1021,10 @@ static int fs_run(const WeirDevOp *op, int64_t *val) {
   default:
     fatal("fs_run: not a file op", 0);
   }
+  /* After the op, so that a listing read before its change never passes for one read after. */
+  if ((op->op == WEIR_DEV_OPENAT && (op->x & WEIR_DEV_O_CREATE)) || op->op == WEIR_DEV_MKDIRAT ||
+      op->op == WEIR_DEV_REMOVEAT || op->op == WEIR_DEV_RENAMEAT || op->op == WEIR_DEV_SYMLINKAT)
+    __atomic_add_fetch(&g_list_changes, 1, __ATOMIC_ACQ_REL);
   if (err) {
     *val = err;
     return -1;

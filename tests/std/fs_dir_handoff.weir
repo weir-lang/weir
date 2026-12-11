@@ -1,0 +1,73 @@
+// A `Dir` handed from one thread to another: a directory handle moves between threads, and its
+// drop needs the `Fs` it closes through, so it sits in owners destroyed where an `Fs` is (a
+// `Box`, an `Option`, a `Mutex`, an `Arc`), never in a `Buf`, whose storage `Free` alone
+// reclaims (R-TypeBound). `main` makes four directories, each holding a file of as many bytes as
+// its number, opens them under its `Blocking`, queues them as boxes in a mutex and shares the
+// working directory through an `Arc`. Two workers, each under a `Blocking` of its own, take the
+// directories, read each one's file by its name and drop the directory there, then read the
+// shared directory's file of two bytes: 0 + 1 + 2 + 3 + 2 + 2.
+use std::fs::{Blocking, Dir, Fs, cwd};
+use std::task::{Pool};
+
+struct Job {
+    dir: Dir,
+    below: Option<Box<Job>>,
+}
+
+fn take(jobs: &Mutex<Option<Box<Job>>>) -> Option<Box<Job>> with Lock {
+    jobs.with_lock(|top| {
+        let below = match top {
+            Some(b) => replace(&mut b.below, None),
+            None => None,
+        };
+        replace(top, below)
+    })
+}
+
+fn work(jobs: &Mutex<Option<Box<Job>>>, top: &Arc<Dir>, sum: &Atomic<usize>) with Fs, Lock, Alloc {
+    while let Some(b) = take(jobs) {
+        let Job { dir, below: _below } = Box::into_inner(b);
+        if let Ok(bytes) = dir.read_all(b"n") {
+            let _ = sum.fetch_add(bytes.len(), SeqCst);
+        }
+    };
+    if let Ok(bytes) = top.read_all(b"shared") {
+        let _ = sum.fetch_add(bytes.len(), SeqCst);
+    }
+}
+
+fn worker(jobs: &Mutex<Option<Box<Job>>>, top: &Arc<Dir>, sum: &Atomic<usize>) with
+    Sys,
+    Lock,
+    Alloc,
+{
+    with Blocking { work(jobs, top, sum) }
+}
+
+fn main() -> usize with Sys, Alloc, Lock, Reactor, Threads, Panic {
+    with Blocking {
+        let top = cwd().expect("the working directory");
+        top.write_all(b"shared", b"xx").expect("cannot write shared");
+        let jobs: Option<Box<Job>> = None;
+        let names = [b"d0", b"d1", b"d2", b"d3"];
+        let fill = b"xxx";
+        for i in 0..4 {
+            top.mkdir(names[i]).expect("cannot make a directory");
+            let dir = top.open_dir(names[i]).expect("cannot open a directory");
+            dir.write_all(b"n", &fill[..i]).expect("cannot write n");
+            let below = replace(&mut jobs, None);
+            let _ = replace(&mut jobs, Some(Box::new(Job { dir, below })));
+        };
+        let queue = mutex(jobs);
+        let shared = arc(top);
+        let sum = atomic(0usize);
+        with Pool(slots(), 2, atomic(false)) {
+            spawn(|| worker(&queue, &shared, &sum));
+            spawn(|| worker(&queue, &shared, &sum))
+        };
+        sum.load(SeqCst)
+    }
+}
+
+//> outcome: value 10
+//> trace:

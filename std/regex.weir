@@ -3319,9 +3319,27 @@ struct Prog {
     // is their search alone and no automaton runs.
     exact: Bool,
     // The reverse inner strategy: literals every match holds after a part of fixed position in
-    // the pattern, and the reverse NFA of that part (both empty when not used).
+    // the pattern, and the reverse NFA of that part (both empty when not used); and where a
+    // match it confirms ends.
     inner: Lits,
     inner_rev: Nfa,
+    inner_end: InnerEnd,
+}
+
+// Where a match the reverse inner search confirms ends (`Builder::ends_at_literal`).
+enum InnerEnd: copy {
+    // Where the forward DFA, anchored at the match's start, finds it.
+    Forward,
+    // Where the inner literal's occurrence does: no forward search runs, and a search for the
+    // end alone takes the first start the reverse search sees.
+    AtLiteral,
+}
+
+// What a search answers: the whole match, or only where it ends (`shortest_match`,
+// `Matches::count`), which can spare finding the least start.
+enum Want: copy {
+    Both,
+    End,
 }
 
 impl Prog {
@@ -3506,6 +3524,18 @@ enum Found: copy {
     Nothing,
     GaveUp,
     Quadratic,
+}
+
+// How a reverse search runs back from `end` (`Dfa::find_rev`). A limited search
+// (regex-automata's `limited::hybrid_try_search_half_rev`) answers Quadratic rather than read
+// a byte before `min_start`, or when it reaches `min` alive with a match only after it.
+enum Back: copy {
+    // To `min`, for the least start.
+    Least,
+    // Limited, for the least start.
+    Limited,
+    // Limited, answering the first start it sees: a search for the end alone.
+    First,
 }
 
 // What a decoding DFA does with a byte (`Dfa::decode`): hold it, the next state's flags given;
@@ -4438,22 +4468,20 @@ impl Dfa {
     }
 
     // Run backwards from `end` to `min`, anchored at `end`: the least position a match of the
-    // reverse program reaches, the start of the leftmost-first match ending at `end`. A
-    // `limited` search (regex-automata's `limited::hybrid_try_search_half_rev`) answers
-    // Quadratic rather than read a byte before `min_start`, or when it reaches `min` alive
-    // with a match only after it.
+    // reverse program reaches, the start of the leftmost-first match ending at `end`, or as
+    // `back` says.
     fn find_rev(
         &mut self,
         prog: &Prog,
         hay: &[u8],
         min: usize,
         end: usize,
-        limited: Bool,
+        back: Back,
         min_start: usize,
     ) -> Found {
         self.cache.begin(end);
         self.stop = end;
-        let found = self.run_rev(prog, hay, min, end, limited, min_start);
+        let found = self.run_rev(prog, hay, min, end, back, min_start);
         self.cache.end(self.stop);
         found
     }
@@ -4465,7 +4493,7 @@ impl Dfa {
         hay: &[u8],
         min: usize,
         end: usize,
-        limited: Bool,
+        back: Back,
         min_start: usize,
     ) -> Found {
         let n = hay.len();
@@ -4493,7 +4521,10 @@ impl Dfa {
         let s = s0;
         let last = Nothing;
         let i = end;
-        let lo = if limited && min_start > min { min_start } else { min };
+        let lo = match back {
+            Least => min,
+            Limited | First => if min_start > min { min_start } else { min },
+        };
         loop {
             let (s1, i1) = scan_rev(self.cache.store.as_bytes(), &self.cols, hay, s, i, lo);
             s = s1;
@@ -4512,9 +4543,11 @@ impl Dfa {
                 if t & T_BACK != 0 {
                     if t == T_QUIT { return GaveUp };
                     last = At(i +% usize::from(t >> T_BACK_SHIFT & 3));
+                    if let First = back { return last }
                 };
                 if t & T_MATCH != 0 {
                     last = At(i);
+                    if let First = back { return last };
                     if t & T_KIND == T_MATCH_ONLY {
                         let (s2, i2) = scan_matches_rev(
                             self.cache.store.as_bytes(),
@@ -4555,8 +4588,10 @@ impl Dfa {
         if t == T_QUIT { return GaveUp };
         if t & T_MATCH != 0 { return At(min) };
         if t & T_BACK != 0 { last = At(min +% usize::from(t >> T_BACK_SHIFT & 3)) };
-        if limited && end > min { if let At(_) = last { return Quadratic } };
-        last
+        match (back, last) {
+            (Limited, At(_)) => if end > min { Quadratic } else { last },
+            _ => last,
+        }
     }
 }
 
@@ -5688,7 +5723,8 @@ struct Lits {
 // holds the buckets with a literal whose byte `j` has low (high) nibble `x`, each table twice
 // over its 32 lanes. A start is a candidate when some bucket passes all eight nibbles: per
 // byte two `lookup16`s, a `vpshufb` per 32 lanes at x86-64-v3 and a `pshufb` per 16 at v2,
-// but a select tree over 16 splats of each table at the baseline, so it is for `Widest`'s levels.
+// but a select tree over 16 splats of each table at the baseline, where `teddy_here` leaves
+// the search to the places.
 struct Teddy: copy forget {
     lo0: Simd<u8, 32>,
     lo1: Simd<u8, 32>,
@@ -5977,6 +6013,17 @@ fn lits_of<r>(s: &Seq in r) -> Lits in r with Alloc in r {
 const TEDDY_ABOVE: u64 = 1 << 18;
 const TEDDY_GAIN: u64 = 4;
 
+// Whether Teddy searches at the caller's level, a constant of each instance: from x86-64-v2 a
+// `lookup16` is a `pshufb`, at the baseline a select tree over sixteen splats of the table,
+// where alternate-casei-ru ran 62 instructions a byte under Teddy and 10.5 by its places, so
+// the places search there, but where the literals have none.
+fn teddy_here(npos: usize) -> Bool with Isa {
+    match Isa.level() {
+        IsaLevel::Baseline => npos == 0,
+        _ => true,
+    }
+}
+
 fn teddy_none() -> Teddy {
     let z = Simd::<u8, 32>::splat(0);
     Teddy { lo0: z, lo1: z, lo2: z, lo3: z, hi0: z, hi1: z, hi2: z, hi3: z }
@@ -6079,7 +6126,9 @@ impl Lits {
         None
     }
 
-    // `at` by the table: only the literals whose key is the haystack's at `p`.
+    // `at` by the table: only the literals whose key is the haystack's at `p`. A literal no
+    // longer than the key is the key, which the haystack has in range, so it needs no compare
+    // (alternate-casei-ru's 21 literals of four bytes, 11,400 of Teddy's 16,571 candidates).
     fn at_key(&self, hay: &[u8], p: usize) -> Option<usize> with Isa {
         let x = &self.index;
         let n = hay.len();
@@ -6094,6 +6143,7 @@ impl Lits {
                 loop {
                     let l = self.lit(i);
                     let end = p +% l.len();
+                    if l.len() == x.klen { return Some(end) };
                     if let Some(w) = range(hay, p, end) { if w == l { return Some(end) } };
                     let nx = x.next[i & 63];
                     if nx == 0 { return None };
@@ -6126,18 +6176,52 @@ impl Lits {
     // L_SETS: two places of one byte each by `find_pair`, which inlines into `find`; else
     // `find_wide`, which holds a search for each shape of place and stays out of line (inlined,
     // it leaves `find` too large to take `find_pair`, whose loop then loses its registers).
-    // L_TEDDY: `find_teddy`.
+    // L_TEDDY: `find_teddy` where `teddy_here`, else as L_SETS.
     fn find_sets(&self, hay: &[u8], from: usize) -> Option<(usize, usize)> with Isa {
         let n = hay.len();
         let m = self.minlen;
         if m > n { return None };
         let last = n -% m;
-        if self.kind == L_TEDDY { return self.find_teddy(hay, from, last) };
-        let p = self.probe;
-        if p.npos == 2 && p.nset[0] == 1 && p.nset[1] == 1 {
-            return self.find_pair(hay, from, last, p.pos[0], p.set0[0], p.pos[1], p.set1[0])
+        if self.kind == L_TEDDY && teddy_here(self.probe.npos) {
+            return self.find_teddy(hay, from, last)
+        };
+        if let Some((o0, b0, o1, b1)) = self.pair() {
+            let stop = Stop {};
+            return self.find_pair(hay, from, last, o0, b0, o1, b1, &mut stop)
         };
         self.find_wide(hay, from, last)
+    }
+
+    // The places of L_SETS when they are two of one byte each, `find_pair`'s: each one's offset
+    // in a candidate and its byte.
+    fn pair(&self) -> Option<(usize, u8, usize, u8)> {
+        let p = self.probe;
+        if p.npos == 2 && p.nset[0] == 1 && p.nset[1] == 1 {
+            Some((p.pos[0], p.set0[0], p.pos[1], p.set1[0]))
+        } else {
+            None
+        }
+    }
+
+    // How many places from `from` on a literal occurs at, each searched for from the end of
+    // the one before (`Matches::count` of a pattern that is its literals). The pair counts
+    // inside `find_pair`'s loop, so its set-up is paid once a walk rather than once a match.
+    fn count(&self, hay: &[u8], from: usize) -> usize with Isa {
+        let n = hay.len();
+        if self.kind == L_SETS && self.minlen <= n && from < n {
+            if let Some((o0, b0, o1, b1)) = self.pair() {
+                let tally = Tally { n: 0, after: from };
+                let _ = self.find_pair(hay, from, n -% self.minlen, o0, b0, o1, b1, &mut tally);
+                return tally.n
+            }
+        };
+        let c: usize = 0;
+        let at = from;
+        while let Some((_, e)) = self.find(hay, at) {
+            c +%= 1;
+            at = e;
+        }
+        c
     }
 
     // The leftmost candidate from `from` to `last` where a literal occurs, by `Teddy`: 64
@@ -6331,8 +6415,10 @@ impl Lits {
     // results.md, 2026-12-11). The first round starts at `from`; the rest start where `a`'s loads
     // are 32-byte aligned, so that only `b`'s cross cache lines, re-testing under 32 starts, and
     // the answer is the same wherever that is. The last starts, fewer than 128 and their loads
-    // near the end, go 64 at a time.
-    fn find_pair(
+    // near the end, go 64 at a time. Each occurrence goes to `hits`, which stops the search
+    // there, answering it, or counts it and moves its floor past it: no candidate before the
+    // floor is taken, and a round starts at the floor when it is further.
+    fn find_pair<H: Hits>(
         &self,
         hay: &[u8],
         from: usize,
@@ -6341,6 +6427,7 @@ impl Lits {
         b0: u8,
         o1: usize,
         b1: u8,
+        hits: &mut H,
     ) -> Option<(usize, usize)> with Isa {
         let n = hay.len();
         let i = from;
@@ -6358,25 +6445,43 @@ impl Lits {
                     let x1 = pair_window(a, b, i + 32, v0, v1);
                     let x2 = pair_window(a, b, i + 64, v0, v1);
                     let x3 = pair_window(a, b, i + 96, v0, v1);
-                    let h: usize = 0;
-                    while h < 2 {
-                        let mask = if h == 0 { zeros64(x0, x1) } else { zeros64(x2, x3) };
+                    // A mask of 32 lanes a window: in `Tally`'s instance two joined into a `u64`
+                    // became one of 64 lanes, which x86 took apart and rebuilt a lane at a time.
+                    let mask = zeros32(x0);
+                    let k: usize = 0;
+                    loop {
                         while mask != 0 {
-                            let c = i +% h *% 64 +% mask.trailing_zeros().wrap::<usize>();
+                            let c = i +% k *% 32 +% mask.trailing_zeros().wrap::<usize>();
                             if c > last { return None };
-                            if let Some(e) = self.at(hay, c) { return Some((c, e)) };
+                            if c >= hits.floor() {
+                                if let Some(e) = self.at(hay, c) {
+                                    if hits.stops(c, e) { return Some((c, e)) }
+                                }
+                            };
                             mask &= mask -% 1;
                         }
-                        h +%= 1;
+                        k +%= 1;
+                        if k == 4 { break };
+                        mask = if k == 1 {
+                            zeros32(x1)
+                        } else if k == 2 {
+                            zeros32(x2)
+                        } else {
+                            zeros32(x3)
+                        };
                     }
                     // Back to the last aligned start, under 32 behind, after the first round.
                     i += 128;
+                    let f = hits.floor();
+                    if f > i { i = f };
                     i -%= (i -% aligned) & 31;
                     while i <= m - 128 && !pair_round(a, b, i, v0, v1) { i += 128 }
                     if i > m - 128 { break };
                 }
             };
         };
+        let f = hits.floor();
+        if f > i { i = f };
         while i <= last {
             // The loads are proved inside `hay` but near its end.
             let j0 = i +% o0;
@@ -6397,12 +6502,54 @@ impl Lits {
             while mask != 0 {
                 let c = i +% mask.trailing_zeros().wrap::<usize>();
                 if c > last { return None };
-                if let Some(e) = self.at(hay, c) { return Some((c, e)) };
+                if c >= hits.floor() {
+                    if let Some(e) = self.at(hay, c) { if hits.stops(c, e) { return Some((c, e)) } }
+                };
                 mask &= mask -% 1;
             }
             i +%= 64;
         }
         None
+    }
+}
+
+// What a literal search does with each occurrence it finds (`Lits::find_pair`): stop there, or
+// count it and go on past it.
+trait Hits {
+    // Whether the search stops at the occurrence `s..e`.
+    fn stops(&mut self, s: usize, e: usize) -> Bool;
+    // Where the next occurrence may start.
+    fn floor(&self) -> usize;
+}
+
+// `Lits::find`'s: the first occurrence.
+struct Stop: copy forget {}
+
+// `Lits::count`'s: the occurrences that do not overlap, each from the end of the one before.
+struct Tally: copy forget {
+    n: usize,
+    after: usize,
+}
+
+impl Hits for Stop {
+    fn stops(&mut self, _s: usize, _e: usize) -> Bool {
+        true
+    }
+
+    fn floor(&self) -> usize {
+        0
+    }
+}
+
+impl Hits for Tally {
+    fn stops(&mut self, _s: usize, e: usize) -> Bool {
+        self.n +%= 1;
+        self.after = e;
+        false
+    }
+
+    fn floor(&self) -> usize {
+        self.after
     }
 }
 
@@ -6431,6 +6578,11 @@ fn pair_round(a: &[u8], b: &[u8], i: usize, v0: Simd<u8, 32>, v1: Simd<u8, 32>) 
 // The lane-wise unsigned minimum, which LLVM selects as `pminub`/`umin`.
 fn umin(x: Simd<u8, 32>, y: Simd<u8, 32>) -> Simd<u8, 32> with Isa {
     x.simd_lt(y).select(x, y)
+}
+
+// The zero lanes of `x`, bit `k` lane `k`.
+fn zeros32(x: Simd<u8, 32>) -> u64 with Isa {
+    x.simd_eq(Simd::<u8, 32>::splat(0)).to_bits()
 }
 
 // The zero lanes of `x` then `y`, bit `k` lane `k` of `x` and bit `32 + k` lane `k` of `y`.
@@ -6833,9 +6985,10 @@ impl<r> Builder in r {
     // regex-automata's `reverse_inner::InnerPrefilter::new`: in the top-level concatenation, the
     // first part after the first whose literals have a fast search (a run of literal characters
     // one part, as regex-syntax merges it), those of the rest of the concatenation from there
-    // when they are fast too; and the part before, whose reverse finds where a match starts.
-    // `None` when there is no such part or `no_earlier_match` cannot vouch for it.
-    fn inner_split(&mut self, h: u32) -> Option<(Lits in r, u32)> with Alloc in r {
+    // when they are fast too; the part before, whose reverse finds where a match starts; and
+    // where a match ends. `None` when there is no such part or `no_earlier_match` cannot vouch
+    // for it.
+    fn inner_split(&mut self, h: u32) -> Option<(Lits in r, u32, InnerEnd)> with Alloc in r {
         let root = self.uncap(h);
         let Cat(_, _) = hir_at(&self.hir, root) else { return None };
         let kids: Buf<u32> in r = Buf::new();
@@ -6864,11 +7017,42 @@ impl<r> Builder in r {
                     self.no_earlier_match(&kids, i, prefix, &lits)
                 };
                 if !ok { return None };
-                return Some((if pre2.fast() { pre2 } else { pre }, prefix))
+                let lits = if pre2.fast() { pre2 } else { pre };
+                let end = if j == n && lead && self.ends_at_literal(&kids, i, prefix, &lits) {
+                    AtLiteral
+                } else {
+                    Forward
+                };
+                return Some((lits, prefix, end))
             };
             i = j;
         }
         None
+    }
+
+    // Whether every match the reverse inner search confirms at an occurrence of `lits` ends where
+    // that occurrence does: the part from `kids[i]` on is their one literal, whole, and `prefix`
+    // cannot match its first byte. A match from a start the reverse search found then holds no
+    // such byte before the occurrence, so it reaches the occurrence and ends with it.
+    fn ends_at_literal(
+        &self,
+        kids: &Buf<u32> in r,
+        i: usize,
+        prefix: u32,
+        lits: &Lits in r,
+    ) -> Bool {
+        if lits.count != 1 { return false };
+        let l = lits.lit(0);
+        let at: usize = 0;
+        for k in i..kids.len() {
+            let Set(c) = hir_at(&self.hir, at32(kids, k)) else { return false };
+            let Some((buf, w)) = self.char_of(c) else { return false };
+            for b in 0..w {
+                if b >= 4 || at >= l.len() || l[at] != buf[b] { return false };
+                at +%= 1;
+            }
+        }
+        0 < at && at == l.len() && !self.can_consume(prefix, l[0])
     }
 }
 
@@ -7115,6 +7299,7 @@ impl Clone for Index = CopyClone;
 impl Clone for ByteClasses = CopyClone;
 impl Clone for ByteFlags = CopyClone;
 impl Clone for Columns = CopyClone;
+impl Clone for InnerEnd = CopyClone;
 
 impl Eq for Match {
     fn eq(&self, other: &Match) -> Bool {
@@ -7254,11 +7439,13 @@ impl<r> Regex in r {
         };
         let inner: Lits in r = lits_none();
         let inner_rev: Nfa in r = empty_nfa();
+        let inner_end = Forward;
         if !anchored && !exact && !pre.fast() {
-            if let Some((lits, prefix)) = b.inner_split(h) {
+            if let Some((lits, prefix, end)) = b.inner_split(h) {
                 if let Ok(nfa) = compile_nfa(&b, prefix, true) {
                     inner = lits;
                     inner_rev = nfa;
+                    inner_end = end;
                 }
             }
         };
@@ -7313,6 +7500,7 @@ impl<r> Regex in r {
             exact,
             inner,
             inner_rev,
+            inner_end,
         };
         // An exact search runs no automaton: its caches are left empty.
         let none: Nfa in r = empty_nfa();
@@ -7449,7 +7637,7 @@ impl Regex {
             }
         };
         if self.prog.inner.kind != L_NONE {
-            if let Ok(m) = self.inner_find(hay, start) {
+            if let Ok(m) = self.inner_find(hay, start, End) {
                 return match m {
                     Some(m) => Some(m.end),
                     None => None,
@@ -7497,14 +7685,14 @@ impl Regex {
             return Some(Match { start: s, end: e })
         };
         if self.prog.inner.kind != L_NONE {
-            if let Ok(m) = self.inner_find(hay, start) { return m }
+            if let Ok(m) = self.inner_find(hay, start, Both) { return m }
         };
         let end = match self.fwd.find_fwd(&self.prog, hay, start, false, self.prog.anchored) {
             At(e) => e,
             Nothing => return None,
             _ => return self.find_nofail(hay, start),
         };
-        match self.rev.find_rev(&self.prog, hay, start, end, false, 0) {
+        match self.rev.find_rev(&self.prog, hay, start, end, Least, 0) {
             At(s) => Some(Match { start: s, end }),
             _ => self.find_nofail(hay, start),
         }
@@ -7519,7 +7707,7 @@ impl Regex {
             return Some(e)
         };
         if self.prog.inner.kind != L_NONE {
-            if let Ok(m) = self.inner_find(hay, start) { return Some(m?.end) }
+            if let Ok(m) = self.inner_find(hay, start, End) { return Some(m?.end) }
         };
         match self.fwd.find_fwd(&self.prog, hay, start, false, self.prog.anchored) {
             At(e) => Some(e),
@@ -7530,20 +7718,40 @@ impl Regex {
 
     // The reverse inner search (regex-automata's `ReverseInner::try_search_full`): at each
     // occurrence of the inner literals, the reverse DFA of the part before them runs back for
-    // where a match starts, and the forward DFA, anchored there, for where it ends. `Err` when
-    // the core search must answer: a DFA gave up, or a search would read again what an earlier
-    // candidate's did, which could go quadratic.
-    fn inner_find(&mut self, hay: &[u8], start: usize) -> Result<Option<Match>, Unit> with Isa {
+    // where a match starts, and the forward DFA, anchored there, for where it ends, unless it
+    // ends with the occurrence (`AtLiteral`); then a search that wants only the end
+    // takes the first start the reverse DFA sees, and the match it answers starts there. `Err`
+    // when the core search must answer: a DFA gave up, or a search would read again what an
+    // earlier candidate's did, which could go quadratic.
+    fn inner_find(
+        &mut self,
+        hay: &[u8],
+        start: usize,
+        want: Want,
+    ) -> Result<Option<Match>, Unit> with Isa {
         let from = start;
         let min_match_start: usize = 0;
         let min_pre_start: usize = 0;
+        let literal = match self.prog.inner_end {
+            AtLiteral => true,
+            Forward => false,
+        };
+        let any = literal
+            && match want {
+                End => true,
+                Both => false,
+            };
         while let Some((ls, le)) = self.prog.inner.find(hay, from) {
             if ls < min_pre_start { return Err(()) };
-            match self.inner.find_rev(&self.prog, hay, start, ls, true, min_match_start) {
-                At(s) => match self.fwd.find_fwd(&self.prog, hay, s, false, true) {
-                    At(e) => return Ok(Some(Match { start: s, end: e })),
-                    Nothing => min_pre_start = self.fwd.stop,
-                    _ => return Err(()),
+            let back = if any { First } else { Limited };
+            match self.inner.find_rev(&self.prog, hay, start, ls, back, min_match_start) {
+                At(s) => {
+                    if literal { return Ok(Some(Match { start: s, end: le })) };
+                    match self.fwd.find_fwd(&self.prog, hay, s, false, true) {
+                        At(e) => return Ok(Some(Match { start: s, end: e })),
+                        Nothing => min_pre_start = self.fwd.stop,
+                        _ => return Err(()),
+                    }
                 },
                 Nothing => (),
                 _ => return Err(()),
@@ -7849,6 +8057,12 @@ impl Matches {
 
     // `count` at the caller's level, `Widest` installed once for the whole walk.
     fn count_in(&mut self, re: &mut Regex, hay: &[u8]) -> usize with Isa {
+        // A pattern that is its literals has no empty match: their search counts them.
+        if re.prog.exact {
+            let c = re.prog.pre.count(hay, self.at);
+            self.at = hay.len() +% 1;
+            return c
+        };
         let c: usize = 0;
         while self.at <= hay.len() {
             let Some(e) = re.end_at(hay, self.at) else { break };

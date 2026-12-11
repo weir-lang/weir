@@ -2101,6 +2101,11 @@ impl<'p> Checker<'p> {
         }
         for op in &effect.ops {
             match clauses.get(op.name.as_str()) {
+                // The prelude's handlers of `Isa` answer its `level` with no clause (W-Root
+                // clause 9): a constant of the instance, which no code could compute.
+                None if crate::prelude::answers_isa_level(h, &op.name) => {
+                    kinds.insert(op.name.clone(), op.kind);
+                }
                 None => self.err(
                     Rule::Conform,
                     h.span,

@@ -11,7 +11,7 @@ use super::common::{OutputWithin, RUN_LIMIT, Scratch, TOOL_LIMIT};
 use super::{Bin, RtFlags, analysis, emit_ir, emit_ir_for, file_analysis, in_slice, typed};
 use weir::interp::Limits;
 use weir::native::{self, BuildOpts, EmitOpts, Isa, OptLevel, Target};
-use weir::prelude::{CpuSet, Feature};
+use weir::prelude::{CpuSet, Feature, IsaLevel};
 
 /// The `"target-features"` of an instance given an `Avx2` token on the x86-64 baseline: the
 /// sets of x86-64-v3 but the bit manipulation (`Bmi2`'s), SSE4.2 and POPCNT included.
@@ -220,6 +220,27 @@ fn a_feature_instance_chooses_its_instructions() {
     }
 }
 
+/// An instance compiled with `Avx512` folds a `Cpu` query of it to `true`
+/// (`Isa::with_cpu_features`, then `Isa::cpu_features`): on the x86-64 baseline, `q`'s
+/// `cpu.avx512()` reads no runtime word, while `main`'s, compiled without it, does.
+#[test]
+fn an_avx512_instance_folds_its_own_query() {
+    let ir = emit_ir(
+        "fn q[w: Avx512, cpu: Cpu]() -> Bool { cpu.avx512() }\n\
+         fn main[cpu: Cpu]() -> Int {\n\
+         if cpu.avx512() { with w = HasAvx512[cpu]() { if q[w, cpu]() { 1 } else { 2 } } } else { 0 }\n\
+         }\n",
+    );
+    let body = |name: &str| -> &str {
+        let at = format!("@w.fn_{name}.");
+        (ir.split("\ndefine ").skip(1))
+            .find(|f| f.lines().next().is_some_and(|l| l.contains(&at)))
+            .unwrap_or_else(|| panic!("no `{name}` in:\n{ir}"))
+    };
+    assert!(!body("q").contains("@weir_rt_cpu"), "{ir}");
+    assert!(body("main").contains("@weir_rt_cpu"), "{ir}");
+}
+
 /// The `define` lines of `ir`'s instances of `name`: (symbol, compiled with AVX2).
 fn instances(ir: &str, name: &str) -> Vec<(String, bool)> {
     (ir.lines())
@@ -421,6 +442,141 @@ fn widest_has_an_instance_per_level() {
             let (got, out) = run(&bin, cpu);
             assert_eq!(outcome(&got, &out), "outcome: value 24", "{opts:?} {cpu:?}");
         }
+    }
+}
+
+/// Decision 14185: `Isa.level()` under `Widest` answers the level of the arm it runs under, a
+/// constant of each instance (no instance of `rank` reads the runtime's word), matching the
+/// interpreter on the host's set; with each set forced by `WEIR_CPU`, at -O0 and -O2, the
+/// level of what the set and the host have in common among `Widest`'s levels. Built for
+/// x86-64-v3 it is 3 under every set: the binary requires the level, so its arms' tests fold
+/// and the level is that of the target's features with the arm's.
+#[test]
+fn isa_level_is_each_instances_own() {
+    let src = include_str!("cpu_level.w");
+    let ir = in_slice("cpu_level.w", src).ir;
+    let ranks: Vec<&str> = (ir.split("\ndefine "))
+        .filter(|f| {
+            f.split('(')
+                .next()
+                .is_some_and(|h| h.contains("@w.fn_rank."))
+        })
+        .collect();
+    assert_eq!(ranks.len(), 3, "an instance per arm: {ir}");
+    assert!(ranks.iter().all(|f| !f.contains("@weir_rt_cpu")), "{ir}");
+    let (an, host) = (analysis(src), host_set());
+    for opts in [BuildOpts::O0, O2] {
+        let bin = Bin::of(&an, opts);
+        for cpu in ["none", "sse42", "sse42,bmi2", "avx2", "avx2,bmi2"] {
+            let set = CpuSet::parse(cpu).expect("a set");
+            let level = IsaLevel::of(|f| f != Feature::Avx512 && set.has(f) && host.has(f));
+            let want = [0, 2, 3, 4][level as usize];
+            let (got, out) = run(&bin, Some(cpu));
+            let line = format!("outcome: value {want}");
+            assert_eq!(outcome(&got, &out), line, "{opts:?} {cpu}");
+        }
+    }
+    let v3 = BuildOpts {
+        target: Target {
+            cpu: Some("x86-64-v3"),
+            features: &[],
+        },
+        ..O2
+    };
+    let bin = Bin::of(&an, v3);
+    for cpu in ["none", "sse42", "avx2,bmi2"] {
+        let (got, out) = run(&bin, Some(cpu));
+        assert_eq!(outcome(&got, &out), "outcome: value 3", "x86-64-v3 {cpu}");
+    }
+}
+
+/// systems.md §18.4 "Dispatch without a `Cpu`": `cpu_widest_nested.w`'s `mid` holds `Isa` and
+/// installs `Widest` again. At -O2 an installer is `noinline` (a caller would take the baseline's
+/// arm whole); an arm's `with` body keeps its installer's features, never the level it proves;
+/// and an instance compiled for a level folds the tests of what the level has
+/// (`Isa::with_cpu_features`): x86-64-v3's `mid` tests nothing, x86-64-v2's AVX2 and BMI2, the
+/// baseline's all three.
+#[test]
+fn widest_folds_what_its_level_holds() {
+    let an = analysis(include_str!("cpu_widest_nested.w"));
+    let emit = EmitOpts {
+        opt: OptLevel::O2,
+        ..EmitOpts::new(an.sources())
+    };
+    let ir = (native::emit_llvm(&typed(&an), emit).expect("inside the slice")).ir;
+    let features = |head: &str| match head.split_once("\"target-features\"=\"") {
+        Some((_, fs)) => fs[..fs.find('"').unwrap_or(fs.len())].to_string(),
+        None => String::new(),
+    };
+    // Each function named `name…`: its `define` line and its body.
+    let defines = |name: &str| -> Vec<(&str, &str)> {
+        (ir.split("\ndefine ").skip(1))
+            .filter_map(|f| Some((f.lines().next()?, f)))
+            .filter(|(head, _)| head.contains(name))
+            .collect()
+    };
+    let (v2, v3) = (
+        "+sse4.2,+popcnt",
+        "+sse4.2,+popcnt,+avx2,+fma,+f16c,+movbe,+bmi,+bmi2,+lzcnt",
+    );
+    // The masks of the runtime's word each instance of `mid` tests (`Feature::bit`s), by level.
+    let mut tested: Vec<(String, Vec<u8>)> = (defines("@w.fn_mid.").into_iter())
+        .map(|(head, f)| {
+            assert!(
+                head.contains(" noinline"),
+                "an installer not `noinline`: {head}"
+            );
+            let mut masks: Vec<u8> = (f.lines())
+                .filter_map(|l| l.split_once(" = load i64, ptr @weir_rt_cpu"))
+                .filter_map(|(t, _)| {
+                    let and = format!(" = and i64 {}, ", t.trim());
+                    f.lines()
+                        .find(|l| l.contains(&and))?
+                        .rsplit(' ')
+                        .next()?
+                        .parse()
+                        .ok()
+                })
+                .collect();
+            masks.sort_unstable();
+            (features(head), masks)
+        })
+        .collect();
+    tested.sort();
+    let (sse42, avx2, bmi2) = (
+        Feature::Sse42.bit(),
+        Feature::Avx2.bit(),
+        Feature::Bmi2.bit(),
+    );
+    let mut all = vec![sse42, avx2, bmi2];
+    let mut wide = vec![avx2, bmi2];
+    all.sort_unstable();
+    wide.sort_unstable();
+    let want = vec![
+        (String::new(), all),
+        (v2.to_string(), wide),
+        (v3.to_string(), vec![]),
+    ];
+    assert_eq!(tested, want, "{ir}");
+    // `main`'s three bodies and the baseline `mid`'s with no features, v2's `mid`'s at v2,
+    // v3's at v3.
+    let mut bodies: Vec<String> = (defines("@w.with_body_Widest.").into_iter())
+        .map(|(head, _)| features(head))
+        .collect();
+    bodies.sort();
+    let mut want: Vec<String> = [""; 6]
+        .into_iter()
+        .chain([v2; 3])
+        .chain([v3; 3])
+        .map(String::from)
+        .collect();
+    want.sort();
+    assert_eq!(bodies, want, "{ir}");
+    for (head, _) in defines("@w.fn_main.") {
+        assert!(
+            head.contains(" noinline"),
+            "an installer not `noinline`: {head}"
+        );
     }
 }
 

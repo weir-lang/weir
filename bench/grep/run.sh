@@ -16,7 +16,9 @@
 #   CPUSET=the cpus the tools may use, whole cores (default every cpu this script may use)
 #   PIN=the cpu of the one-thread runs (default CPUSET's first); PIPE=the cpu their output is
 #     counted on (default CPUSET's first that is neither PIN nor its sibling)
-#   JOBS=wgrep's threads in the many-thread runs (default CPUSET's count, what rg and bgrep take)
+#   JOBS=wgrep's threads in the parity runs (default CPUSET's count, what rg and bgrep take)
+#   THREADS="2 4 8" the thread counts of the many-thread table (default 2, 4 and 8 below CPUSET's
+#     count, and JOBS); a count k runs on CPUSET's first k cpus, every tool with `-j k`
 #   ROUNDS=5 interleaved rounds of RUNS=3 hyperfine runs; PERF_RUNS=3 perf stat runs
 #   ONLY="case …", CORPORA="linux weir big rust-src" to run some of them
 set -euo pipefail
@@ -145,8 +147,14 @@ echo "- corpora: Linux $(make -s -C "$LINUX" kernelversion 2>/dev/null || echo '
 echo "- the cases but \`ignoring\` search every file: rg and bgrep with \`--no-ignore --hidden\`, wgrep the same; the \`ignoring\` cases leave out what ignore files name and hidden names: rg and bgrep with \`--no-require-git --no-ignore-global --no-ignore-parent\`, wgrep with no flag; output piped to \`wc -c\`; warm page cache"
 echo
 
-export OUT PIN PIPE CPUSET JOBS ROUNDS RUNS PERF_RUNS RG GREP BGREP LINUX REPO FILES
+# Ignore files: wgrep against ripgrep on fixture trees of gitignore's syntax.
 status=0
+echo "### Ignore files on fixture trees (parity.sh)"
+echo
+"$HERE/parity.sh" "$OUT/native/wgrep" "$RG" "$OUT/parity" || status=1
+echo
+
+export OUT PIN PIPE CPUSET JOBS THREADS ROUNDS RUNS PERF_RUNS RG GREP BGREP LINUX REPO FILES
 python3 "$HERE/measure.py" "$OUT" "$ROOT" || status=$?
 
 echo "### Binaries"

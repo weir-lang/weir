@@ -1309,7 +1309,9 @@ static SUBSTITUTED: AtomicUsize = AtomicUsize::new(0);
 /// installation to canonical nor lets its clauses take their trait capabilities as canonical
 /// installations (decision 4097). Nor is a `link` or `model` handler: its declaration is its
 /// effect's one linked handler or model (W-Root clause 7), so a copy is a second one, which the
-/// rule rejects whichever `with` names it.
+/// rule rejects whichever `with` names it. Nor is the prelude's `Widest`, which the checker and
+/// lowering know by its name (`prelude::is_widest`): it answers `Isa.level` with no clause
+/// (W-Root clause 9), so a copy is an `Isa` handler missing that clause (decision 14237).
 fn handler_substitution_keeps_diagnostics(c: &Case) -> Result<(), String> {
     let prog = c.prog();
     let want = &c.report().diags;
@@ -1323,7 +1325,7 @@ fn handler_substitution_keeps_diagnostics(c: &Case) -> Result<(), String> {
         let Some([h]) = named.get(from).map(Vec::as_slice) else {
             continue;
         };
-        if canonical.contains(from) || h.foreign.is_some() {
+        if canonical.contains(from) || h.foreign.is_some() || weir::prelude::is_widest(h) {
             continue;
         }
         let to = (0..)

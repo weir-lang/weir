@@ -73,21 +73,25 @@ effect Stdin {
 }
 
 // CPU features as capabilities (systems.md §18.4, decision 9460). The root's `Cpu` answers
-// whether the CPU running the program has a feature, an answer fixed for the run. A feature
-// effect has no op: a capability of one is the proof that the CPU has the feature, and a
-// function taking one is compiled with it. Only the prelude's `Has…` handlers implement a
-// feature effect (W-Root clause 1); installing one asks the `Cpu` it is given and halts where
-// the CPU lacks the feature. `Avx2` includes `Sse42` and `Avx512` includes `Avx2`, as the
-// instruction sets do. `Isa`, which each vector feature includes, is the instruction set a
-// function is compiled for, whichever it is: a function taking one has an instance per level it
-// is called at, and `Widest` (below) supplies the widest level the CPU has with no `Cpu`.
+// whether the CPU running the program has a feature, an answer fixed for the run. A capability
+// of a feature effect is the proof that the CPU has the feature, and a function taking one is
+// compiled with it. Only the prelude's `Has…` handlers implement a feature effect (W-Root
+// clause 1); installing one asks the `Cpu` it is given and halts where the CPU lacks the
+// feature. `Avx2` includes `Sse42` and `Avx512` includes `Avx2`, as the instruction sets do.
+// `Isa`, which each vector feature includes, is the instruction set a function is compiled for,
+// whichever it is: a function taking one has an instance per level it is called at, and
+// `Widest` (below) supplies the widest level the CPU has with no `Cpu`. Its one op, `level`,
+// answers which level that is, a constant of each instance that no handler writes a clause for
+// (natively the instance's, under the interpreter the widest `Widest` tries that `WEIR_CPU`
+// names), so a kernel chooses its algorithm by level with no test in its loop.
 effect Cpu {
     tail op sse42() -> Bool;
     tail op avx2() -> Bool;
     tail op bmi2() -> Bool;
     tail op avx512() -> Bool;
 }
-effect Isa {}
+enum IsaLevel: forget copy { Baseline, X86V2, X86V3, X86V4 }
+effect Isa { tail op level() -> IsaLevel; }
 effect Sse42 : Isa {}
 effect Avx2 : Sse42 {}
 effect Bmi2 {}
@@ -245,8 +249,8 @@ impl std::fmt::Display for Feature {
 }
 
 /// The prelude effect of the instruction set a function is compiled for (systems.md §18.4
-/// "Dispatch without a `Cpu`"): no op, included by every vector feature, so a feature's token
-/// serves it.
+/// "Dispatch without a `Cpu`"): included by every vector feature, so a feature's token serves
+/// it; its one op answers the level ([`IsaLevel`]).
 pub const ISA: &str = "Isa";
 
 /// Whether `h` is the prelude's `Widest`, the handler of `Isa` whose body runs at the widest
@@ -254,6 +258,64 @@ pub const ISA: &str = "Isa";
 /// no `Cpu`: natively its body has an instance per level, under the interpreter one.
 pub fn is_widest(h: &HandlerDecl) -> bool {
     h.span.file == FileId::Prelude && h.name == "Widest"
+}
+
+/// Whether `op` of a capability of prelude handler `h` is `Isa.level`, which `h` answers with
+/// no clause: `Widest` and every `Has…` handler of an effect including `Isa` (W-Root clause 9).
+pub fn answers_isa_level(h: &HandlerDecl, op: &str) -> bool {
+    op == IsaLevel::OP
+        && (is_widest(h) || Feature::of_handler(h).is_some_and(|f| f != Feature::Bmi2))
+}
+
+/// The prelude's `enum IsaLevel`, what `Isa.level()` answers: the x86-64 psABI level a
+/// capability's holder is compiled for, by the features it holds (systems.md §18.4 "A kernel
+/// chosen by level"). Another target's code is `Baseline`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum IsaLevel {
+    Baseline,
+    X86V2,
+    X86V3,
+    X86V4,
+}
+
+impl IsaLevel {
+    /// The op of `Isa` answering it.
+    pub const OP: &str = "level";
+    /// Every level, the narrowest first.
+    pub const ALL: [IsaLevel; 4] = [
+        IsaLevel::Baseline,
+        IsaLevel::X86V2,
+        IsaLevel::X86V3,
+        IsaLevel::X86V4,
+    ];
+
+    /// Its variant's name in the prelude.
+    pub const fn variant(self) -> &'static str {
+        match self {
+            IsaLevel::Baseline => "Baseline",
+            IsaLevel::X86V2 => "X86V2",
+            IsaLevel::X86V3 => "X86V3",
+            IsaLevel::X86V4 => "X86V4",
+        }
+    }
+
+    /// The level of code holding the features `has` answers present: x86-64-v3 is `Avx2` with
+    /// `Bmi2` ([`Level::V3`]), v4 that with `Avx512`, v2 `Sse42`.
+    pub fn of(has: impl Fn(Feature) -> bool) -> IsaLevel {
+        let v3 = Level::V3.features().iter().all(|&f| has(f));
+        match (v3 && has(Feature::Avx512), v3, has(Feature::Sse42)) {
+            (true, _, _) => IsaLevel::X86V4,
+            (_, true, _) => IsaLevel::X86V3,
+            (_, _, true) => IsaLevel::X86V2,
+            _ => IsaLevel::Baseline,
+        }
+    }
+
+    /// The interpreter's one level, every capability's: the widest of [`Level::WIDEST`] that
+    /// the run's `cpu` has, else the baseline, as `Widest` chooses natively.
+    pub fn interpreted(cpu: CpuSet) -> IsaLevel {
+        IsaLevel::of(|f| f != Feature::Avx512 && cpu.has(f))
+    }
 }
 
 /// An x86-64 psABI level above the baseline, by the features that prove it: what a `Widest`

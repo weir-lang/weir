@@ -14937,8 +14937,12 @@ fn weir_cpu_sets_the_interpreters_features() {
     std::fs::write(dir.join("ask.w"), src).expect("write");
     let wide = "fn main[cpu: Cpu]() -> Int { with t = HasAvx512[cpu]() { 1 } }\n";
     std::fs::write(dir.join("wide.w"), wide).expect("write");
-    let (ask, wide) = (dir.join("ask.w"), dir.join("wide.w"));
-    let cases: [(Option<&str>, &Path, &str, &str); 8] = [
+    // The interpreter's one level, `Isa.level()`'s answer for every capability: the widest of
+    // `Widest`'s that the set names (systems.md §18.4 "A kernel chosen by level").
+    let level = "fn rank[i: Isa]() -> Int { match i.level() { Baseline => 0, X86V2 => 2, X86V3 => 3, X86V4 => 4 } }\nfn main() -> Int { with i = Widest() { rank[i]() } }\n";
+    std::fs::write(dir.join("level.w"), level).expect("write");
+    let (ask, wide, level) = (dir.join("ask.w"), dir.join("wide.w"), dir.join("level.w"));
+    let cases: [(Option<&str>, &Path, &str, &str); 13] = [
         (None, &ask, "run", "outcome: value 1111"),
         (Some("all"), &ask, "run", "outcome: value 1111"),
         (Some("none"), &ask, "run", "outcome: value 0"),
@@ -14957,6 +14961,11 @@ fn weir_cpu_sets_the_interpreters_features() {
             "run",
             "outcome: halt \"the CPU lacks `Avx512`\"",
         ),
+        (None, &level, "run", "outcome: value 3"),
+        (Some("none"), &level, "run", "outcome: value 0"),
+        (Some("avx2"), &level, "run", "outcome: value 2"),
+        (Some("sse42,bmi2"), &level, "run", "outcome: value 2"),
+        (Some("avx512,bmi2"), &level, "run", "outcome: value 3"),
     ];
     for (set, file, cmd, want) in cases {
         let mut c = Command::new(env!("CARGO_BIN_EXE_weir"));

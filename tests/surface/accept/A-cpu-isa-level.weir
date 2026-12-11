@@ -1,0 +1,36 @@
+// surface-only A-cpu-isa-level ✅ `Isa.level()` in a function declaring `Isa` chooses its kernel by the level it is compiled for, to the same value at every level
+//~ OUTCOME value 24
+// The transcription of the Core W case of the same name: `below` matches `Isa.level()`, an `IsaLevel` fixed per instance natively (no test in the code a level runs) and the widest of `Widest`'s levels `WEIR_CPU` names under the interpreter; the lane loop and the mask count agree, so the value is `2·10 + 4` whatever the level (systems.md §18.4 "A kernel chosen by level").
+fn lanes() -> Simd<i64, 4> {
+    Simd::<i64, 4>::splat(1).with_lane(1, 5).with_lane(2, 9).with_lane(3, 3)
+}
+
+fn by_mask(v: Simd<i64, 4>, k: i64) -> Int {
+    let ones = v.simd_lt(Simd::splat(k)).select(Simd::splat(1), Simd::splat(0));
+    Int::from(ones.reduce_wrapping_add())
+}
+
+fn by_lanes(v: Simd<i64, 4>, k: i64) -> Int {
+    let n: Int = 0;
+    for j in 0..4usize { if v.lane(j) < k { n +%= 1 } }
+    n
+}
+
+fn below(v: Simd<i64, 4>, k: i64) -> Int with Isa {
+    match Isa.level() {
+        IsaLevel::Baseline => by_lanes(v, k),
+        _ => by_mask(v, k),
+    }
+}
+
+fn count(k: i64) -> Int {
+    with Widest { below(lanes(), k) }
+}
+
+fn again(k: i64) -> Int with Cpu {
+    if Cpu.avx2() { with HasAvx2 { below(lanes(), k) } } else { count(k) }
+}
+
+fn main() -> Int with Cpu {
+    count(4) *% 10 +% again(10)
+}

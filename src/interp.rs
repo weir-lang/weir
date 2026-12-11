@@ -3872,6 +3872,20 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                     _ => Ok(Mode::Ret(Value::Unit)),
                 }
             }
+            // `Isa.level`, which the prelude's handlers answer with no clause: the run's one
+            // level (systems.md §18.4 "A kernel chosen by level").
+            &InstKind::User { decl, .. } if crate::prelude::answers_isa_level(decl, op) => {
+                let level = crate::prelude::IsaLevel::interpreted(self.left.cpu);
+                let Some((e, v)) = self.idx.variant(level.variant()) else {
+                    return ill(format!("no prelude `{}`", level.variant()));
+                };
+                Ok(Mode::Ret(Value::Obj(self.variant_obj(
+                    e,
+                    v,
+                    Vec::new(),
+                    Vec::new(),
+                ))))
+            }
             &InstKind::User { decl, .. } => {
                 let Some(cl) = decl.clauses.iter().find(|c| c.op == op) else {
                     return ill(format!("handler `{}` has no clause `{op}`", decl.name));

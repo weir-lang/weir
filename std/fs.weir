@@ -700,7 +700,10 @@ impl<r> Listing in r {
 
 /// A directory, opened: every path a method takes is resolved beneath it. Made by [`cwd`],
 /// [`preopen`], [`Dir::open_dir`] (and `std::memfs::root`); closed when dropped, which needs
-/// the `Fs` it was opened under in scope.
+/// an `Fs` in scope. It moves to another thread as any portable value does [as Rust's `OwnedFd`
+/// is `Send`], there to be used and dropped under that thread's `Fs`; since its drop needs one,
+/// it is held by owners destroyed where an `Fs` is (a `Box`, an `Option`, a `Mutex`, an `Arc`
+/// to share it), not in a `Buf`, whose storage `Free` alone reclaims (`R-TypeBound`).
 pub struct Dir {
     fd: Fd,
 } drop with Fs portable {
@@ -1017,11 +1020,14 @@ impl Dir {
     /// Lists the directory into `into`, what it held replaced, and answers how many entries
     /// there are: those [`Dir::read_dir`] answers, from one call of the device, so a snapshot
     /// as `read_dir`'s. The buffer is doubled until one call holds the listing with room for
-    /// one more name of `NAME_MAX` (255) bytes, and keeps its size for the next.
+    /// one more name of `NAME_MAX` (255) bytes, and keeps its size for the next; one made by
+    /// [`Listing::split_off`], which holds only its entries, is first grown to the size of a new
+    /// listing's.
     pub fn list<r>(&self, into: &mut Listing in r) -> Result<usize, ErrorKind> with
         Fs,
         Alloc in r portable,
     {
+        into.grow(LIST_FIRST);
         loop {
             let n = kinded(list_errno(&self.fd, into.bytes.as_bytes_mut(), 0))?;
             if into.index(n)? { return Ok(n) };

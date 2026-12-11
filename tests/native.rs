@@ -10635,19 +10635,15 @@ fn nested_with_bodies_pass_only_reached_capabilities() {
 /// tests/std/regex_literal.weir, a one-literal search at every length to 300 and every position,
 /// against a search a byte at a time; tests/std/regex_engines.weir, the groups of 10000
 /// generated patterns by the engine `Regex::new` chose against the Pike VM's;
-/// tests/std/regex_sets.weir, sets of literals (folded, a shared key, one to three places) at
-/// every length to 200 and every position, against a search a byte at a time;
 /// tests/std/regex_dfa.weir, the lazy DFAs' `find_at`, `shortest_match_at`, `is_match_at` and
-/// `Matches` walk for seven patterns over 20000 haystacks each, against searches a character
+/// `Matches` walk for nine patterns over 20000 haystacks each, against searches a character
 /// at a time; tests/std/regex_walk.weir, `Matches::next` and `Matches::count` over one literal
 /// every 2 to 140 bytes at lengths to 700, against a walk a byte at a time;
 /// tests/std/regex_words.weir, Unicode word boundaries before and after every scalar below
 /// U+0800 and patterns of them around large classes, against a search a character at a time,
 /// 3000 random patterns on the Pike VM against their ASCII spelling on the lazy DFA, and 2000
 /// random patterns of every Unicode word boundary on the lazy DFA, which decodes characters,
-/// against the Pike VM;
-/// tests/std/scan_find.weir, `std::scan`'s `find`, `find2`, `find3` and `rfind` at every length
-/// to 330 and every position, against a search a byte at a time.
+/// against the Pike VM.
 #[test]
 fn regex_long_native() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -10658,11 +10654,9 @@ fn regex_long_native() {
             "1 match, ending at 2998\n286 lines with an address, 286 with bob",
         ),
         ("regex_literal", "85610 searches, 0 differ"),
-        ("regex_sets", "174678 searches, 0 differ"),
-        ("regex_dfa", "7254391 searches, 0 differ"),
+        ("regex_dfa", "9212969 searches, 0 differ"),
         ("regex_walk", "42117 walks, 0 differ"),
         ("regex_words", "1344272 searches, 0 differ"),
-        ("scan_find", "2187910 searches, 0 differ"),
         (
             "regex_engines",
             "10000 patterns, 2369 one-pass, 973170 searches, 0 differ",
@@ -10678,6 +10672,43 @@ fn regex_long_native() {
         let got = String::from_utf8_lossy(&out.stdout);
         let want = format!("{last}\noutcome: value ()\ntrace: \n");
         assert!(got.ends_with(&want), "{name} full: got\n{got}");
+    });
+}
+
+/// std's searches whose kernels differ by level, each program built with -O2 and run with
+/// `full` at each level `Widest` installs, one run a part: the host's, x86-64-v2
+/// (`WEIR_CPU=sse42`) and the baseline (`none`), where Teddy gives way to the places (decision
+/// 14185), so every level gives the same count and no difference. tests/std/regex_sets.weir,
+/// sets of literals (folded, a shared key, one to three places, Teddy with and without places,
+/// a bucket of ten) at every length to 200 and every position, against a search a byte at a
+/// time; tests/std/scan_find.weir, `std::scan`'s `find`, `find2`, `find3` and `rfind` at every
+/// length to 330 and every position, against a search a byte at a time.
+#[test]
+fn search_kernels_every_level_native() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let progs: &[(&str, &str)] = &[
+        ("regex_sets", "194174 searches, 0 differ"),
+        ("scan_find", "2187910 searches, 0 differ"),
+    ];
+    let bins = common::par_map(progs, |(name, _)| {
+        let path = root.join(format!("tests/std/{name}.weir"));
+        let src = std::fs::read_to_string(&path).expect("read a search program");
+        Bin::of(&file_analysis(&path, &src), O2)
+    });
+    let runs: Vec<(usize, Option<&str>)> = (0..progs.len())
+        .flat_map(|p| [None, Some("sse42"), Some("none")].map(|cpu| (p, cpu)))
+        .collect();
+    common::par_map(&runs, |&(p, cpu)| {
+        let (name, last) = progs[p];
+        let mut c = bins[p].command(Device::Sim, None);
+        c.env_remove("WEIR_CPU");
+        if let Some(set) = cpu {
+            c.env("WEIR_CPU", set);
+        }
+        let out = (c.arg("full")).output_within(RUN_LIMIT).expect("run");
+        let got = String::from_utf8_lossy(&out.stdout);
+        let want = format!("{last}\noutcome: value ()\ntrace: \n");
+        assert!(got.ends_with(&want), "{name} full at {cpu:?}: got\n{got}");
     });
 }
 
@@ -10759,3 +10790,36 @@ fn toml_corpus_native() {
     let want = "178 cases, 0 differ\noutcome: value ()\ntrace: \n";
     assert!(got.ends_with(want), "toml corpus full: got\n{got}");
 }
+
+/// A `with` whose value is its enclosing clause's abstract answer (`resume k(())` in a clause
+/// body, where the checker records no type for it) lowers with the answer's type from the body:
+/// the handler it installs has no fallible clause and makes no task, as every such handler's
+/// clauses fix its answer type, so none installs where the answer is abstract (`W-Type`).
+#[test]
+fn with_valued_by_a_clause_answer() {
+    in_slice("with in a clause", WITH_IN_A_CLAUSE);
+}
+
+const WITH_IN_A_CLAUSE: &str = r#"
+effect P { once op a() -> Unit; }
+effect Q { tail op q() -> Int; }
+handler Plain for Q { tail q() { 1 } }
+handler Outer[al: Alloc] for P { once a() cont k { with g = Plain { resume k(()) } } }
+fn main[al: Alloc]() -> Int { with h = Outer[al] { h.a(); 5 } }
+"#;
+
+/// A `with` checked `!` whose body lowers to another type, a `!` operand having ended its path
+/// inside a larger expression (R-Escape clause 12: `id(return …)`), lowers as `!`, matching the
+/// interpreter, never as the body's `Int` against its checked type.
+#[test]
+fn with_checked_never_inside_a_larger_expression() {
+    in_slice("with ended by an operand", WITH_ENDED_BY_AN_OPERAND);
+}
+
+const WITH_ENDED_BY_AN_OPERAND: &str = r#"
+effect Q { tail op q() -> Int; }
+handler Plain for Q { tail q() { 1 } }
+fn id(x: Int) -> Int { x }
+fn seven() -> Int { 7 }
+fn main() -> Int { let v: Int = with g = Plain { id(return seven()) }; v +% 1 }
+"#;

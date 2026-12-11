@@ -1,16 +1,18 @@
-// std::regex's lazy DFAs against searches a character at a time: for seven patterns, each
+// std::regex's lazy DFAs against searches a character at a time: for nine patterns, each
 // `find_at`, `shortest_match_at` and `is_match_at` from every start of generated haystacks, and
 // the walk of `Matches::next`, must answer what a hand-written search of that pattern answers,
 // and `Matches::count` as many matches as the walk, for these and four patterns with empty
 // matches.
 // The patterns take the DFAs' paths a search can take: a bounded repetition whose match runs on
 // after its shortest end, forward and back (`[ab]{2,4}`, `\p{L}{2,4}`); a prefilter that the
-// forward DFA restarts at (`[ab]+c`); the reverse inner search (`\w+\(`); start states for the
-// byte before the search (`(?-u:\b)`, `(?m)^`); and the Unicode word boundary, where a DFA
-// gives up at a byte past ASCII and the Pike VM answers. One regex per pattern serves every
-// haystack, so its caches carry over from one search to the next. tests/native.rs
-// `regex_long_native` runs it with `full`: 20000 haystacks a pattern, up to 96 characters long;
-// as the suite runs it, one haystack for two patterns and two with empty matches.
+// forward DFA restarts at (`[ab]+c`); the reverse inner search, its match ending with the inner
+// literal of one byte or three (`\w+\(`, `\w+\(д`) or found by the forward DFA (`\w+\([ab]`);
+// start states for the byte before the search (`(?-u:\b)`, `(?m)^`); and the
+// Unicode word boundary, where a DFA gives up at a byte past ASCII and the Pike VM answers. One
+// regex per pattern serves every haystack, so its caches carry over from one search to the
+// next. tests/native.rs `regex_long_native` runs it with `full`: 20000 haystacks a pattern, up
+// to 96 characters long; as the suite runs it, one haystack for two patterns and two with empty
+// matches.
 use std::buf::{Buf};
 use std::env::{arg};
 use std::regex::{Matches, Regex};
@@ -121,7 +123,7 @@ fn ab_run(hay: &[u8], i: usize) -> usize {
 }
 
 // The patterns, in the order `want` numbers them.
-const PATTERNS: [&[u8]; 7] = [
+const PATTERNS: [&[u8]; 9] = [
     b"[ab]{2,4}",
     b"[ab]+c",
     b"\\w+\\(",
@@ -129,11 +131,13 @@ const PATTERNS: [&[u8]; 7] = [
     b"\\p{L}{2,4}",
     b"(?m)^[ab]+",
     b"\\b[ab]+\\b",
+    b"\\w+\\(\xD0\xB4",
+    b"\\w+\\([ab]",
 ];
 
 // Whether pattern `p` is searched from character boundaries only (its classes are Unicode).
 fn by_chars(p: usize) -> Bool {
-    p == 2 || p == 4 || p == 6
+    p == 2 || p == 4 || p >= 6
 }
 
 // The match of pattern `p` that starts at `s`, if one does, leftmost-first.
@@ -178,6 +182,28 @@ fn match_at(p: usize, hay: &[u8], s: usize) -> Option<usize> {
     if p == 5 {
         if !is_ab(u) || s > 0 && hay[s - 1] != b'\n' { return None };
         return Some(ab_run(hay, s))
+    };
+    if p == 7 || p == 8 {
+        let e = s;
+        loop {
+            let (v, l) = unit_at(hay, e);
+            if e >= n || !is_letter(v) { break };
+            e +%= l;
+        }
+        if e == s || e >= n || hay[e] != b'(' { return None };
+        let rest = &hay[e..];
+        if p == 7 {
+            return if rest.len() >= 3 && rest[1] == 0xD0 && rest[2] == 0xB4 {
+                Some(e +% 3)
+            } else {
+                None
+            }
+        };
+        return if rest.len() >= 2 && (rest[1] == b'a' || rest[1] == b'b') {
+            Some(e +% 2)
+        } else {
+            None
+        }
     };
     if !is_ab(u) || word_before(hay, s) { return None };
     let e = ab_run(hay, s);

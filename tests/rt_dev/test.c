@@ -415,6 +415,71 @@ static void list_shared_checks(int dfd) {
   CHECK(unlinkat(dfd, "many", AT_REMOVEDIR) == 0, "rmdir many: errno %d", errno);
 }
 
+/* LIST of a directory past the caller's buffer (fs_list's `g_list_kept`): the call that comes for
+ * the rest answers from the snapshot the first call read, so a name another process makes between
+ * the two is not in it, and the call after the whole listing reads the directory again. A name
+ * the program makes through the device between the two is in the rest, as the interpreter has it.
+ * A descriptor closed after a partial listing and a new directory opened under its number list
+ * the new one. */
+static int64_t list_into(int64_t fd, char *buf, uint64_t len, int64_t at) {
+  WeirDevOp ls = op_of(WEIR_DEV_LIST);
+  ls.fd = fd;
+  ls.buf = buf;
+  ls.len = len;
+  ls.x = at;
+  int64_t v;
+  CHECK(weir_dev_run(&ls, &v) == 1, "list from %ld: errno %ld", (long)at, (long)v);
+  return v;
+}
+
+static void list_kept_checks(int dfd) {
+  CHECK(mkdirat(dfd, "kept", 0755) == 0, "mkdir kept: errno %d", errno);
+  int m = openat(dfd, "kept", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  CHECK(m >= 0, "open kept: errno %d", errno);
+  char name[16];
+  for (int i = 0; i < SHARED_NAMES; i++) {
+    snprintf(name, sizeof name, "n%03d", i);
+    int f = openat(m, name, O_CREAT | O_WRONLY | O_CLOEXEC, 0644);
+    CHECK(f >= 0, "create %s: errno %d", name, errno);
+    close(f);
+  }
+  char *buf = malloc(SHARED_BUF);
+  CHECK(list_into(m, buf, 64, 0) == 10 && memcmp(buf + 54, "\x08" "n009", 6) == 0,
+        "the first ten names into 64 bytes");
+  int f = openat(m, "n300", O_CREAT | O_WRONLY | O_CLOEXEC, 0644);
+  CHECK(f >= 0, "create n300: errno %d", errno);
+  close(f);
+  CHECK(list_into(m, buf, SHARED_BUF, 10) == SHARED_NAMES - 10 &&
+            memcmp(buf, "\x08" "n010", 6) == 0,
+        "the rest from the first call's snapshot, n300 not in it");
+  CHECK(list_into(m, buf, SHARED_BUF, 0) == SHARED_NAMES + 1, "the next listing reads n300");
+  CHECK(list_into(m, buf, 64, 0) == 10, "a partial listing kept again");
+  WeirDevOp mk = op_of(WEIR_DEV_MKDIRAT);
+  mk.fd = m;
+  mk.buf = "n301";
+  mk.len = 4;
+  int64_t v = 0;
+  CHECK(weir_dev_run(&mk, &v) == 1, "mkdirat n301: errno %ld", (long)v);
+  CHECK(list_into(m, buf, SHARED_BUF, 10) == SHARED_NAMES - 8 &&
+            memcmp(buf + 6 * (SHARED_NAMES - 9), "\x04" "n301", 6) == 0,
+        "the rest read again after the program made n301");
+  CHECK(list_into(m, buf, 64, 0) == 10, "a partial listing kept once more");
+  dev_close_fd(m);
+  CHECK(mkdirat(dfd, "kept2", 0755) == 0, "mkdir kept2: errno %d", errno);
+  int o = openat(dfd, "kept2", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  CHECK(o == m, "kept2 opened under kept's number %d, not %d", m, o);
+  CHECK(list_into(o, buf, SHARED_BUF, 0) == 0, "the new directory's listing, empty");
+  close(o);
+  free(buf);
+  CHECK(unlinkat(dfd, "kept2", AT_REMOVEDIR) == 0, "rmdir kept2: errno %d", errno);
+  CHECK(unlinkat(dfd, "kept/n301", AT_REMOVEDIR) == 0, "rmdir kept/n301: errno %d", errno);
+  for (int i = 0; i <= SHARED_NAMES; i++) {
+    snprintf(name, sizeof name, "kept/n%03d", i);
+    CHECK(unlinkat(dfd, name, 0) == 0, "unlink %s: errno %d", name, errno);
+  }
+  CHECK(unlinkat(dfd, "kept", AT_REMOVEDIR) == 0, "rmdir kept: errno %d", errno);
+}
+
 /* GETRANDOM (decision 4336): weir_dev_getrandom fills a buffer past getrandom(2)'s 256-byte
  * single-call guarantee and two draws differ; the simulated stream is SplitMix64's from counter 0,
  * least significant byte first, whatever the split, as the interpreter's `sim_entropy` gives it. */
@@ -871,6 +936,7 @@ int main(void) {
   fs_checks(dfd, ffd, cfd);
   list_kind_checks(dfd);
   list_shared_checks(dfd);
+  list_kept_checks(dfd);
   WeirDevOp cl = op_of(WEIR_DEV_CLOSE);
   cl.fd = ffd;
   cl.y = 1;

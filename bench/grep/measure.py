@@ -8,11 +8,13 @@ First what one open costs by each of the two calls (`opens`, on the Linux tree's
 directories, at one thread and at JOBS): `openat`, the other tools' call and std::fs's for a
 single name beneath a directory it holds, and `openat2(RESOLVE_BENEATH)`, std::fs's for a longer
 path; the difference times the `openat2` calls a wgrep run makes (counted by `strace -f`) is its
-*open penalty*, stated in each wgrep row. Then, for every corpus and case: at one thread each
-tool's user instructions and cycles, kernel cycles and context switches (`perf stat`), its peak
-resident set and its wall time; at JOBS threads the same wall time (hyperfine, the tools of a
-case interleaved round by round); and each tool's sorted-output hash against ripgrep's. Exits 1
-when wgrep's output differs from ripgrep's.
+*open penalty*, stated in each one-thread wgrep row. Then, for every corpus and case: at one
+thread each tool's user instructions and cycles, kernel cycles and context switches (`perf
+stat`), its peak resident set and its wall time; at each count of THREADS the same wall time
+(hyperfine, the tools of a case interleaved round by round), every tool given `-j` that count on
+that many cpus of CPUSET, with wgrep-native's `openat2` calls and its waits for work and jobs
+handed over (`--stats`); and each tool's sorted-output hash against ripgrep's. Exits 1 when
+wgrep's output differs from ripgrep's.
 """
 import hashlib
 import json
@@ -30,6 +32,27 @@ PIN = ENV["PIN"]
 PIPE = ENV["PIPE"]
 CPUSET = ENV["CPUSET"]
 JOBS = int(ENV["JOBS"])
+
+
+def cpu_list(spec):
+    out = []
+    for part in spec.split(","):
+        lo, _, hi = part.partition("-")
+        out += range(int(lo), int(hi or lo) + 1)
+    return sorted(out)
+
+
+CPUS = cpu_list(CPUSET)
+# The thread counts of the many-thread table: THREADS, else 2, 4 and 8 below the cpu count, and
+# JOBS. A run of `k` threads gets CPUSET's first `k` cpus, whole cores when CPUSET lists them first.
+THREADS = sorted({int(k) for k in ENV.get("THREADS", "").split()}
+                 or {k for k in (2, 4, 8) if k < len(CPUS)} | {JOBS})
+
+
+def cpus_for(jobs):
+    return ",".join(str(c) for c in CPUS[:jobs]) if jobs < len(CPUS) else CPUSET
+
+
 ROUNDS = int(ENV["ROUNDS"])
 RUNS = int(ENV["RUNS"])
 PERF_RUNS = int(ENV["PERF_RUNS"])
@@ -82,7 +105,7 @@ CORPORA = [
 
 def ripgrep(binary):
     def argv(flags, pattern, path, jobs, walk):
-        a = [binary] + FILTERS[walk]["rg"] + (["-j1"] if jobs == 1 else []) + flags
+        a = [binary] + FILTERS[walk]["rg"] + ["-j", str(jobs)] + flags
         return a + ([pattern, path] if pattern is not None else [path])
     return argv
 
@@ -127,7 +150,7 @@ def pipeline(argv, jobs):
     """The shell command hyperfine times: the tool on its cpus, its output counted on others."""
     if jobs == 1:
         return "taskset -c %s %s | taskset -c %s wc -c" % (PIN, shlex.join(argv), PIPE)
-    return "taskset -c %s %s | taskset -c %s wc -c" % (CPUSET, shlex.join(argv), CPUSET)
+    return "taskset -c %s %s | taskset -c %s wc -c" % (cpus_for(jobs), shlex.join(argv), CPUSET)
 
 
 def hyperfine(command, cwd, warmup):
@@ -263,12 +286,23 @@ def penalty_cells(calls, per_open, wall_ms):
     return "%d | %.1f | %.1f" % (calls, pen, wall_ms - pen)
 
 
+def waits(argv, cpus, cwd):
+    """wgrep's `--stats` for one run of `argv` on `cpus`: its threads' waits for work and the jobs
+    they handed over."""
+    r = subprocess.run(["taskset", "-c", cpus] + argv[:1] + ["--stats"] + argv[1:], cwd=cwd,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    words = r.stderr.split()
+    if "waits" not in words:
+        return "n/a | n/a"
+    return "%s | %s" % (words[words.index("waits") - 1], words[words.index("jobs") - 1])
+
+
 status = 0
 for corpus in CORPORA:
     name, cwd, path = corpus
     if ONLY_CORPUS and name not in ONLY_CORPUS:
         continue
-    threads = [1, JOBS] if path == "." else [1]
+    threads = [1] + [k for k in THREADS if k != 1] if path == "." else [1]
     ones, manys, parities = [], [], []
     for case in CASES:
         if (ONLY and case[0] not in ONLY) or name not in case[3]:
@@ -321,15 +355,15 @@ for corpus in CORPORA:
                 tail = "— | — | —"
             ones.append("| %s | %s | %.1f | %.1f | %.1f | %d | %s | %s | %s |" % (
                 case[0], tool[0], med[0] / 1e6, med[1] / 1e6, med[2] / 1e6, med[3], rss, cell(wall), tail))
-        if JOBS in walls and JOBS != 1:
-            t = walls[JOBS]
+        for jobs in threads[1:]:
+            t = walls[jobs]
             best = min(statistics.median(t[x]) for x in ("rg", "bgrep"))
             native = statistics.median(t["wgrep-native"])
-            calls = openat2_calls(argv_of(TOOLS[-1], case, corpus, JOBS), CPUSET, cwd)
-            pen = calls * penalty[JOBS] if calls is not None else 0.0
-            manys.append("| %s | %s | %s | %s | %s | %s | %.2f | %.2f |" % (
-                case[0], cell(t["rg"]), cell(t["bgrep"]), cell(t["wgrep"]), cell(t["wgrep-native"]),
-                penalty_cells(calls, penalty[JOBS], native * 1e3), native / best, (native - pen / 1e3) / best))
+            argv = argv_of(TOOLS[-1], case, corpus, jobs)
+            calls = openat2_calls(argv, cpus_for(jobs), cwd)
+            manys.append("| %s | %d | %s | %s | %s | %s | %s | %s | %.2f |" % (
+                case[0], jobs, cell(t["rg"]), cell(t["bgrep"]), cell(t["wgrep"]), cell(t["wgrep-native"]),
+                "n/a" if calls is None else calls, waits(argv, cpus_for(jobs), cwd), native / best))
     if not ones:
         continue
     print("### %s (`%s` in `%s`)\n" % (name, path, cwd))
@@ -342,12 +376,12 @@ for corpus in CORPORA:
     print("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
     print("\n".join(ones))
     if manys:
-        print("\n%d threads (rg and bgrep by default, wgrep `-j %d`) on cpus %s: wall ms as above; "
-              "wgrep-native's `openat2` calls in one run (the directories its threads handed over), their "
-              "penalty and its wall time less it; `ratio` is wgrep-native over the faster of rg and bgrep, "
-              "as measured and less the penalty.\n" % (JOBS, JOBS, CPUSET))
-        print("| case | rg | bgrep | wgrep | wgrep-native | openat2 calls | open penalty ms | wgrep-native less penalty ms "
-              "| ratio | ratio less penalty |")
+        print("\n%s threads, each count `k` on the first `k` cpus of %s, every tool with `-j k`: wall ms as "
+              "above; wgrep-native's `openat2` calls in one run (a directory is handed between threads "
+              "open, so only a PATH or a directory past 64 levels is opened by its path), and its "
+              "threads' waits for work and jobs handed over (`--stats`, one run); `ratio` is "
+              "wgrep-native over the faster of rg and bgrep.\n" % (", ".join(str(k) for k in threads[1:]), CPUSET))
+        print("| case | threads | rg | bgrep | wgrep | wgrep-native | openat2 calls | waits | handed | ratio |")
         print("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
         print("\n".join(manys))
     print("\nOutput, sorted, against ripgrep's (sha256, first 12 digits; lines), at %d threads.\n" % JOBS)

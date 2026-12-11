@@ -406,6 +406,11 @@ fn search<N: Needle>(b: &[u8], from: usize, nd: &N) -> usize with Isa {
 pub fn find(b: &[u8], from: usize, c: u8) -> usize {
     let n = b.len();
     let i = from;
+    if 16 <= n && i <= n - 16 {
+        let m = Simd::<u8, 16>::load(b, i).simd_eq(Simd::splat(c)).to_bits();
+        if m != 0 { return near(i, m) };
+        i += 16;
+    };
     let k: usize = 0;
     while k < NEAR && 64 <= n && i <= n - 64 {
         let m = Block::load(b, i).eq(c);
@@ -416,11 +421,16 @@ pub fn find(b: &[u8], from: usize, c: u8) -> usize {
     find_far(b, i, c)
 }
 
-// The first hit of `m`, a mask of the block at `at`. The searches test their `NEAR` blocks at
+// The first hit of `m`, a mask of the window at `at`. The searches test their `NEAR` blocks at
 // the build's level, small enough to inline into their callers, and only past them call the
 // function that installs `Widest`, which is never inlined: a dense search (a text's line ends
 // or spaces) then costs no call a hit, where the call into a level's instance cost a search
-// for `\n` in English text about 48 instructions a hit.
+// for `\n` in English text about 48 instructions a hit. `find` and `rfind` test a 16-byte
+// window first, a third of a block's instructions, which answers the hits within 16 bytes (a
+// blank line, a short one): `\n` in English text went from 1.51 to 2.02 bytes a cycle. Where
+// hits are denser, as `find3` of `\n`, `.` and `,` (one in 22 bytes), whether the window holds
+// one is a coin's toss the branch predictor loses, 0.80 to 0.61 bytes a cycle, so `find2` and
+// `find3` go by blocks alone.
 fn near(at: usize, m: u64) -> usize {
     at +% m.trailing_zeros().wrap::<usize>()
 }
@@ -440,6 +450,15 @@ pub fn find_in(b: &[u8], from: usize, c: u8) -> usize with Isa {
 pub fn rfind(b: &[u8], end: usize, c: u8) -> Option<usize> ensures Some(i) => i < b.len {
     let n = b.len();
     let e = if end < n { end } else { n };
+    if 16 <= e {
+        let m = Simd::<u8, 16>::load(b, e - 16).simd_eq(Simd::splat(c)).to_bits();
+        if m != 0 {
+            let i = e - 16 +% (63 -% m.leading_zeros().wrap::<usize>());
+            if i < n { return Some(i) };
+            return None
+        };
+        e -= 16;
+    };
     let k: usize = 0;
     while k < NEAR && 64 <= e {
         let m = Block::load(b, e - 64).eq(c);
@@ -475,6 +494,12 @@ pub fn rfind_in(b: &[u8], end: usize, c: u8) -> Option<usize> with
         e -= 64;
         k +%= 1;
     }
+    // As `search`, the rounds end at a 32-byte aligned address, at most 31 bytes into those the
+    // blocks passed.
+    if k == NEAR {
+        let up = e +% ((b.align_offset(32) -% e) & 31);
+        if up <= n { e = up };
+    };
     while 128 <= e {
         if round(b, e - 128, &nd) { break };
         e -= 128;
