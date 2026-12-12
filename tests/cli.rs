@@ -39,6 +39,8 @@
 //! in trace steps, fuel, `weir run`'s input, environment and host files, and explanations.
 //! `cost` (`tests/cli/cost.rs`): checking array literals costs instructions linear in their length,
 //! and the front end's passes (parse, diagnostics, kernel export, printing) linear in the items.
+//! `host_map` (`tests/cli/host_map.rs`): `weir run`'s `Dir::map` of host files, its refusals
+//! under an address-space and a cgroup limit, its fuel and its lease's length.
 
 mod common;
 
@@ -2206,6 +2208,9 @@ mod cost;
 
 #[path = "cli/kept_check.rs"]
 mod kept_check;
+
+#[path = "cli/host_map.rs"]
+mod host_map;
 
 const LOST_UPDATE: &str = "tests/std/search_lost_update.weir";
 

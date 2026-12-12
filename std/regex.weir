@@ -5031,20 +5031,16 @@ struct OnePassBuilder {
 }
 
 impl<r> OnePassBuilder in r {
-    // The row of the state NFA state `id` starts, made with every byte dead and queued when
-    // new; `Err` past ONEPASS_CELLS.
-    fn row(&mut self, id: u32) -> Result<usize, Unit> with Alloc in r {
+    // The row of the state NFA state `id` starts, made as a copy of `blank` (every byte dead)
+    // and queued when new; `Err` past ONEPASS_CELLS.
+    fn row(&mut self, id: u32, blank: &[u64]) -> Result<usize, Unit> with Alloc in r {
         let k = usize::from(id);
         if k >= self.rows.len() { return Err(()) };
         let known = self.rows[k];
         if known != 0 { return Ok(usize::from(known)) };
         let row = self.table.len();
         if row +| self.stride > ONEPASS_CELLS { return Err(()) };
-        self.table.reserve(self.stride);
-        for _ in 0..self.stride / 2 {
-            if self.table.len() < self.table.cap { self.table.push_within_capacity(0) };
-            if self.table.len() < self.table.cap { self.table.push_within_capacity(OP_DEAD) };
-        }
+        self.table.extend_from_slice(blank);
         if k < self.rows.len() { self.rows[k] = row.wrap::<u32>() };
         self.todo.push(id);
         Ok(row)
@@ -5063,13 +5059,14 @@ impl<r> OnePassBuilder in r {
     fn transition(
         &mut self,
         classes: &ByteClasses,
+        blank: &[u64],
         row: usize,
         lo: u32,
         hi: u32,
         next: u32,
         eps: u64,
     ) -> Result<Unit, Unit> with Alloc in r {
-        let to = self.row(next)?.wrap::<u64>();
+        let to = self.row(next, blank)?.wrap::<u64>();
         let first = classes.of(lo.wrap::<u8>());
         let last = classes.of(hi.wrap::<u8>());
         for c in first..last +% 1 {
@@ -5087,10 +5084,15 @@ impl<r> OnePassBuilder in r {
     }
 
     // Fills the row of NFA state `id`: follows its empty ways in priority order, each byte
-    // state a transition, the match state the row's last pair; `Err` when not one-pass.
-    fn fill(&mut self, nfa: &Nfa, classes: &ByteClasses, id: u32) -> Result<Unit, Unit> with
-        Alloc in r,
-    {
+    // state a transition, the match state the row's last pair; `Err` when not one-pass. A row it
+    // starts is a copy of `blank`.
+    fn fill(
+        &mut self,
+        nfa: &Nfa,
+        classes: &ByteClasses,
+        blank: &[u64],
+        id: u32,
+    ) -> Result<Unit, Unit> with Alloc in r {
         let row = usize::from(at32(&self.rows, usize::from(id)));
         // OP_MATCH_WINS once the match is passed: what follows ranks below it.
         let wins: u64 = 0;
@@ -5099,12 +5101,21 @@ impl<r> OnePassBuilder in r {
         while let Some((x, eps)) = self.stack.pop() {
             let st = state_at(&nfa.states, x);
             if st.kind == S_RANGE {
-                self.transition(classes, row, st.a & 0xFF, st.a >> 8 & 0xFF, st.b, eps | wins)?
+                self.transition(
+                    classes,
+                    blank,
+                    row,
+                    st.a & 0xFF,
+                    st.a >> 8 & 0xFF,
+                    st.b,
+                    eps | wins,
+                )?
             } else if st.kind == S_SPARSE {
                 for j in 0..usize::from(st.b) {
                     let t = at64(&nfa.trans, usize::from(st.a) +% j);
                     self.transition(
                         classes,
+                        blank,
                         row,
                         u32::from(tr_lo(t)),
                         u32::from(tr_hi(t)),
@@ -5162,6 +5173,16 @@ fn onepass_for<r>(nfa: &Nfa, classes: &ByteClasses, groups: usize) -> Option<One
     if groups > ONEPASS_GROUPS || nfa.looks & !ONEPASS_LOOKS != 0 { return None };
     let n = nfa.states.len();
     let stride = classes.count *| 2 +| 2;
+    // Every byte's pair (0, OP_DEAD): a new row is a copy of it, where a push a cell made a wide
+    // row's table a quarter of compiling `(\w+)@(\w+)\.com`. A stride is at most 256 classes'.
+    let blank = [0u64; 514];
+    let i: usize = 1;
+    while i < 514 {
+        blank[i] = OP_DEAD;
+        i +%= 2;
+    }
+    let len: usize = if stride < 514 { stride } else { 514 };
+    let blank = &blank[..len];
     // Row 0, every byte dead, is no state's: a transition's next row 0 says none.
     let b: OnePassBuilder in r = OnePassBuilder {
         table: filled_u64(stride, OP_DEAD),
@@ -5171,9 +5192,9 @@ fn onepass_for<r>(nfa: &Nfa, classes: &ByteClasses, groups: usize) -> Option<One
         stack: Buf::new(),
         seen: sparse_set(n),
     };
-    let Ok(start) = b.row(nfa.start) else { return None };
+    let Ok(start) = b.row(nfa.start, blank) else { return None };
     while let Some(id) = b.todo.pop() {
-        let Ok(_) = b.fill(nfa, classes, id) else { return None };
+        let Ok(_) = b.fill(nfa, classes, blank, id) else { return None };
     }
     let OnePassBuilder { table, stride: _, rows: _, todo: _, stack: _, seen: _ } = b;
     let pairs = [0u16; 256];
@@ -5690,16 +5711,20 @@ const L_BYTE2: u8 = 2;
 const L_BYTE3: u8 = 3;
 const L_SETS: u8 = 4;
 const L_TEDDY: u8 = 5;
+const L_PAIRS: u8 = 6;
 
 // A search for a set of literals, made by `new` (regex-automata's prefilter `Choice`, its
 // searchers taken apart): one, two or three single bytes by `std::scan`'s vector searches;
-// else up to three places of a candidate, each with the bytes the literals have there, and
-// each candidate that passes them all looked up by its first bytes among the literals. One
-// literal is two places, its two rarest bytes (memchr's packed pair); several are the places
-// whose bytes are rarest, a compare a byte, 128 candidates a round as the pair
-// (`find_places`). Where no places leave candidates rare (the two-letter prefixes of `(?i)`
-// Cyrillic names, whose lead bytes are a third of the text), literals of four bytes or more
-// are Teddy's (L_TEDDY, `Teddy`).
+// else the cheapest by `Cost` of three kernels, each candidate it passes verified against the
+// literals. Places (L_SETS): up to three places of a candidate, each with the bytes the
+// literals have there, a compare a byte, 128 candidates a round, each candidate looked up by
+// its first bytes among the literals; one literal is two places, its two rarest bytes
+// (memchr's packed pair). Pairs (L_PAIRS): one or two groups of literals that are the same
+// at two places once ASCII case is folded (the case variants of `(?i)` literals, `ſ` and the
+// Kelvin sign apart), a candidate holding both of a group's (`Pairs`). Teddy (L_TEDDY): a
+// fingerprint of the literals' first one to four bytes, each candidate verified against the
+// literals of the buckets it passes (`Teddy`), for short literals that make every place common
+// (`fn |struct |enum `) and the two-letter prefixes of `(?i)` Cyrillic names.
 struct Lits {
     kind: u8,
     // The bytes of L_BYTE1..L_BYTE3.
@@ -5711,21 +5736,37 @@ struct Lits {
     count: usize,
     probe: Probe,
     teddy: Teddy,
+    pairs: Pairs,
     // The literals in preference order, as in `Seq`.
     bytes: Buf<u8>,
     ends: Buf<u32>,
+    words: Words,
     // A hash table of the literals' first bytes.
     index: Index,
 }
 
-// Teddy's fingerprint of the literals' first four bytes [from aho-corasick's `packed::teddy`,
-// its slim form]: each literal is in one of eight buckets, and lane `x` of `lo[j]` (`hi[j]`)
-// holds the buckets with a literal whose byte `j` has low (high) nibble `x`, each table twice
-// over its 32 lanes. A start is a candidate when some bucket passes all eight nibbles: per
-// byte two `lookup16`s, a `vpshufb` per 32 lanes at x86-64-v3 and a `pshufb` per 16 at v2,
-// but a select tree over 16 splats of each table at the baseline, where `teddy_here` leaves
-// the search to the places.
+// Teddy's fingerprint of the literals' first `masks` bytes, one to four [from aho-corasick's
+// `packed::teddy`, its slim form]: each literal is in one of eight buckets, and the `nib`
+// tables say which buckets pass each byte. Bucket `b`'s literals are
+// `order[first[b]..first[b + 1]]` in preference order; literals with the same first two bytes
+// share a bucket, so the literals that can occur at one start are in one bucket, and the first
+// of it that does is the one preferred. `keyed` where a bucket holds more than one literal:
+// a start is then looked up by `at_key`.
 struct Teddy: copy forget {
+    masks: usize,
+    nib: Nibbles,
+    first: [u8; 16],
+    keyed: Bool,
+    order: [u8; 64],
+}
+
+// Teddy's tables: lane `x` of `lo[j]` (`hi[j]`) holds the buckets with a literal whose byte `j`
+// has low (high) nibble `x`, each table twice over its 32 lanes. A start is a candidate for
+// the buckets that pass all its nibbles: per byte two `lookup16`s, a `vpshufb` per 32 lanes
+// at x86-64-v3 and a `pshufb` per 16 at v2, but a select tree over 16 splats of each table at
+// the baseline, where `teddy_here` leaves the search to the places. A search copies them out
+// of the `Lits`, so that its stores leave them in registers.
+struct Nibbles: copy forget {
     lo0: Simd<u8, 32>,
     lo1: Simd<u8, 32>,
     lo2: Simd<u8, 32>,
@@ -5747,6 +5788,21 @@ struct Probe: copy {
     set0: [u8; 8],
     set1: [u8; 8],
     set2: [u8; 8],
+}
+
+// The groups L_PAIRS tests, one or two: group `g`'s places are `2g` and `2g + 1`, place `k` at
+// `pos[k]` of a candidate, where a byte of the haystack ORed with 0x20 is `byte[k]`.
+struct Pairs: copy {
+    groups: usize,
+    pos: [usize; 4],
+    byte: [u8; 4],
+}
+
+// Each literal's first eight bytes as a little-endian word, `word[i]`, and the mask of the
+// bytes it has, `mask[i]`: `at_lit`'s compare, one load where eight bytes are left.
+struct Words: copy {
+    word: [u64; 64],
+    mask: [u64; 64],
 }
 
 // `Lits`' table of its literals' first `klen` bytes (`key_of`): `table` holds at `slot_of(key)`,
@@ -5779,8 +5835,10 @@ fn lits_none<r>() -> Lits in r with Alloc in r {
             set2: z,
         },
         teddy: teddy_none(),
+        pairs: Pairs { groups: 0, pos: [0; 4], byte: [0; 4] },
         bytes: Buf::new(),
         ends: Buf::new(),
+        words: Words { word: [0; 64], mask: [0; 64] },
         index: Index { klen: 0, table: [0; 256], keys: [0; 64], next: [0; 64] },
     }
 }
@@ -5960,10 +6018,26 @@ fn lits_of<r>(s: &Seq in r) -> Lits in r with Alloc in r {
         rate = (rate *% w) >> 22;
         if rate < 1 << 10 && n > 1 { break };
     }
-    let teddy = n > 1 && minlen >= 4;
-    if p.npos == 0 && !teddy { return t };
+    let ted = n > 1 && minlen >= 2;
+    // Pairs need the four-byte Teddy that confirms their windows, and are for `(?i)` letters.
+    let grouped = if n > 1 && minlen >= 4 { pairs_of(s) } else { None };
+    if p.npos == 0 && !ted && grouped.is_none() { return t };
     t.probe = p;
     t.kind = L_SETS;
+    let ws = t.words;
+    for i in 0..n {
+        let l = s.lit(i);
+        let w: u64 = 0;
+        let m: u64 = 0;
+        for q in 0..8usize {
+            let j = 7 -% q;
+            w = w *% 256 +% u64::from(at8(l, j));
+            m = m *% 256 +% (if j < l.len() { 255 } else { 0 });
+        }
+        ws.word[i & 63] = w;
+        ws.mask[i & 63] = m;
+    }
+    t.words = ws;
     // Every set has its table, one literal too: `find_places` looks each candidate up in it.
     let x = t.index;
     x.klen = if minlen < 4 { minlen } else { 4 };
@@ -5987,31 +6061,194 @@ fn lits_of<r>(s: &Seq in r) -> Lits in r with Alloc in r {
         }
     }
     t.index = x;
-    if teddy {
-        // Teddy where the places leave candidates common and its fingerprint makes them
-        // rarer by `TEDDY_GAIN`, each estimate a start's chance of passing, times 2^22.
-        let (td, fingerprint) = teddy_of(s);
-        let placed: u64 = 1 << 22;
-        for k in 0..3usize {
-            if k < p.npos {
-                let w = weights[p.pos[k] & 15];
-                placed = (placed *% (if w < 1 << 22 { w } else { 1 << 22 })) >> 22;
-            }
+    // The cheapest kernel by `cost`, each estimate a start's chance of passing, times 2^22.
+    let placed: u64 = 1 << 22;
+    let widest: usize = 0;
+    let folded = false;
+    for k in 0..3usize {
+        if k < p.npos {
+            let w = weights[p.pos[k] & 15];
+            placed = (placed *% (if w < 1 << 22 { w } else { 1 << 22 })) >> 22;
+            if p.nset[k] > widest { widest = p.nset[k] };
+            if p.fold[k] != 0 { folded = true };
         }
-        if p.npos == 0 || placed > TEDDY_ABOVE && fingerprint *% TEDDY_GAIN < placed {
-            t.teddy = td;
+    }
+    let best = if p.npos == 0 {
+        u64::MAX
+    } else {
+        let per = if p.npos == 2 && widest == 1 {
+            PAIR_PLACE
+        } else if folded {
+            FOLD8_PLACE
+        } else if widest <= 2 {
+            SET2_PLACE
+        } else if widest <= 4 {
+            SET4_PLACE
+        } else {
+            SET8_PLACE
+        };
+        cost(p.npos.wrap::<u64>() *% per, placed)
+    };
+    if ted {
+        let masks = if minlen < 4 { minlen } else { 4 };
+        let (td, fingerprint) = teddy_of(s, masks);
+        t.teddy = td;
+        if cost(masks.wrap::<u64>() *% TEDDY_MASK, fingerprint) < best {
+            best = cost(masks.wrap::<u64>() *% TEDDY_MASK, fingerprint);
             t.kind = L_TEDDY;
-        }
+        };
+        if let Some((g, rate)) = grouped {
+            let c = cost(g.groups.wrap::<u64>() *% GROUP_ROUND, fingerprint) +% rate *% HIT;
+            if c < best {
+                t.pairs = g;
+                t.kind = L_PAIRS;
+            }
+        };
     };
     t
 }
 
-// Teddy's round costs about 1.4 instructions a byte at x86-64-v3, the places' 0.3 to 1: it
-// pays where the places' estimate passes one start in sixteen (alternate-casei-ru's place
-// estimates a sixth, Teddy a three-hundredth: 7.98 to 4.83 instructions a byte; alternate-en's
-// places a 44th, where Teddy ran 1.58 to the places' 1.20).
-const TEDDY_ABOVE: u64 = 1 << 18;
-const TEDDY_GAIN: u64 = 4;
+// What a kernel costs a start, in 2^-22 of an instruction: its round's instructions over the
+// 32 starts of a window, and `VERIFY` for each candidate it passes, `rate` of 2^22 starts; the
+// pairs' Teddy pass over a window that holds a candidate, `HIT` a candidate start. A round's
+// instructions at x86-64-v3 [`INFERENCE` from the instructions each emits]: a load and the
+// compares of each place, or each mask's load, shift, two `vpshufb` and the ANDs; `VERIFY` and
+// `HIT` fitted to bench/regex's rows and the Linux sources' `fn |struct |enum ` and `(?i)`
+// literals (results-Alt.md).
+fn cost(round: u64, rate: u64) -> u64 {
+    (round << 22) / 32 +% rate *% VERIFY
+}
+
+const VERIFY: u64 = 12;
+const HIT: u64 = 3;
+
+const PAIR_PLACE: u64 = 3;
+const SET2_PLACE: u64 = 5;
+const SET4_PLACE: u64 = 9;
+const SET8_PLACE: u64 = 17;
+const FOLD8_PLACE: u64 = 18;
+const GROUP_ROUND: u64 = 8;
+const TEDDY_MASK: u64 = 8;
+
+// The literals' groups for L_PAIRS, and the chance (times 2^22) that a start passes one: at
+// most two groups, literals in one when their first four bytes (all of a shorter one) are the
+// same once ASCII letters are folded to lower case, and each group's two places where its
+// literals' bytes are one byte, or one letter in either case. `None` past two groups, or where
+// no place holds a letter in both cases (exact literals are the places' and Teddy's). A `(?i)`
+// literal's case variants are one group, and those with `ſ` or the Kelvin sign for `s` or `k`
+// in its first bytes another. The first group takes its two lightest places. The second takes
+// the first's where it can, so that a window loads each byte once for both (`(?i)spinlock_t`:
+// 0.180 cycles a byte with four loads a window, 0.159 with two), else its two lightest that
+// need no fold, else its two lightest.
+fn pairs_of<r>(s: &Seq in r) -> Option<(Pairs, u64)> {
+    let n = s.len();
+    let keys = [0u32; 2];
+    let reps = [0usize; 2];
+    let groups: usize = 0;
+    let of = [0u8; 64];
+    for i in 0..n {
+        let l = s.lit(i);
+        if l.len() < 2 { return None };
+        let key: u32 = 0;
+        for q in 0..4usize {
+            let j = 3 -% q;
+            key = key *% 256 +% u32::from(if j < l.len() { lower(at8(l, j)) } else { 0 });
+        }
+        let g: usize = 0;
+        while g < groups && keys[g & 1] != key { g +%= 1 }
+        if g == groups {
+            if groups == 2 { return None };
+            keys[g & 1] = key;
+            reps[g & 1] = i;
+            groups +%= 1;
+        };
+        of[i & 63] = g.wrap::<u8>();
+    }
+    let out = Pairs { groups, pos: [0; 4], byte: [0; 4] };
+    let rate: u64 = 0;
+    let folded = false;
+    for g in 0..groups {
+        let first = s.lit(reps[g & 1]);
+        let width: usize = 16;
+        for i in 0..n {
+            if usize::from(of[i & 63]) == g && s.lit(i).len() < width { width = s.lit(i).len() }
+        }
+        // Each place's weight, 0 where the group's bytes there are not one (folded), and its
+        // fold.
+        let ws = [0u64; 16];
+        let folds = [0u8; 16];
+        for j in 0..16usize {
+            if j >= width { break };
+            let c = at8(first, j);
+            let f: u8 = 0;
+            let one = true;
+            for i in 0..n {
+                if usize::from(of[i & 63]) != g { continue };
+                let d = at8(s.lit(i), j);
+                if d == c { continue };
+                if is_letter(c) && lower(d) == lower(c) { f = 0x20 } else { one = false };
+            }
+            if !one { continue };
+            folds[j] = f;
+            // The search ORs every byte with 0x20, so the place passes the byte one bit apart.
+            let w = weight(c) +% weight(c ^ 0x20);
+            ws[j] = if w == 0 { 1 } else { w };
+        }
+        let (a, b) = if g == 1 && ws[out.pos[0] & 15] != 0 && ws[out.pos[1] & 15] != 0 {
+            (out.pos[0], out.pos[1])
+        } else {
+            let (ea, eb) = lightest_two(&ws, &folds, true);
+            if g == 1 && eb < 16 { (ea, eb) } else { lightest_two(&ws, &folds, false) }
+        };
+        if b >= 16 { return None };
+        for k in 0..2usize {
+            let j = if k == 0 { a } else { b };
+            let q = (2 *% g +% k) & 3;
+            out.pos[q] = j;
+            out.byte[q] = at8(first, j) | 0x20;
+            if folds[j & 15] != 0 { folded = true };
+        }
+        let wa = ws[a & 15];
+        let wb = ws[b & 15];
+        let wa = if wa < 1 << 22 { wa } else { 1 << 22 };
+        let wb = if wb < 1 << 22 { wb } else { 1 << 22 };
+        rate +%= (wa *% wb) >> 22;
+    }
+    if !folded { return None };
+    if groups == 1 {
+        out.pos[2] = out.pos[0];
+        out.pos[3] = out.pos[1];
+    };
+    Some((out, rate))
+}
+
+// The two lightest places of `ws` (0 for none), only those with no fold where `exact`; 16 for
+// none.
+fn lightest_two(ws: &[u64; 16], folds: &[u8; 16], exact: Bool) -> (usize, usize) {
+    let (a, b) = (16usize, 16usize);
+    for j in 0..16usize {
+        let w = ws[j];
+        if w == 0 || exact && folds[j] != 0 { continue };
+        if a == 16 || w < ws[a & 15] {
+            b = a;
+            a = j;
+        } else if b == 16 || w < ws[b & 15] {
+            b = j;
+        };
+    }
+    (a, b)
+}
+
+// Whether `c` is an ASCII letter.
+fn is_letter(c: u8) -> Bool {
+    let l = c | 0x20;
+    b'a' <= l && l <= b'z'
+}
+
+// `c` in lower case where it is an ASCII letter.
+fn lower(c: u8) -> u8 {
+    if is_letter(c) { c | 0x20 } else { c }
+}
 
 // Whether Teddy searches at the caller's level, a constant of each instance: from x86-64-v2 a
 // `lookup16` is a `pshufb`, at the baseline a select tree over sixteen splats of the table,
@@ -6026,17 +6263,24 @@ fn teddy_here(npos: usize) -> Bool with Isa {
 
 fn teddy_none() -> Teddy {
     let z = Simd::<u8, 32>::splat(0);
-    Teddy { lo0: z, lo1: z, lo2: z, lo3: z, hi0: z, hi1: z, hi2: z, hi3: z }
+    Teddy {
+        masks: 0,
+        nib: Nibbles { lo0: z, lo1: z, lo2: z, lo3: z, hi0: z, hi1: z, hi2: z, hi3: z },
+        first: [0; 16],
+        keyed: false,
+        order: [0; 64],
+    }
 }
 
-// The literals' Teddy, each two-byte prefix in its own bucket while there are eight, then in
-// turn (aho-corasick groups its patterns the same way), and the chance (times 2^22) that a
-// start passes it, by `weight`: over the buckets, the product over the four bytes of the
-// weight of the bytes passing there.
-fn teddy_of<r>(s: &Seq in r) -> (Teddy, u64) {
+// The literals' Teddy of their first `masks` bytes, each two-byte prefix in its own bucket
+// while there are eight, then in turn (aho-corasick groups its patterns the same way), and the
+// chance (times 2^22) that a start passes it, by `weight`: over the buckets, the product over
+// the bytes of the weight of the bytes passing there.
+fn teddy_of<r>(s: &Seq in r, masks: usize) -> (Teddy, u64) {
     let lo = [0u8; 64];
     let hi = [0u8; 64];
     let keys = [0u32; 64];
+    let bucket = [0u8; 64];
     let nkeys: usize = 0;
     for i in 0..s.len() {
         let l = s.lit(i);
@@ -6047,18 +6291,22 @@ fn teddy_of<r>(s: &Seq in r) -> (Teddy, u64) {
             keys[q & 63] = key;
             nkeys +%= 1;
         };
+        bucket[i & 63] = (q & 7).wrap::<u8>();
         let bit = BUCKET[q & 7];
         for j in 0..4usize {
-            let c = at8(l, j);
-            lo[(j *% 16 +% usize::from(c & 15)) & 63] |= bit;
-            hi[(j *% 16 +% usize::from(c >> 4)) & 63] |= bit;
+            if j < masks {
+                let c = at8(l, j);
+                lo[(j *% 16 +% usize::from(c & 15)) & 63] |= bit;
+                hi[(j *% 16 +% usize::from(c >> 4)) & 63] |= bit;
+            }
         }
     }
-    // Each bucket's weight at each of the four bytes, from the nibble pairs both tables set:
-    // a few pairs a byte, where testing every byte for every bucket took 8192 rounds (300,000
-    // interpreter steps, a third of the test suite's budget for a program).
+    // Each bucket's weight at each byte, from the nibble pairs both tables set: a few pairs a
+    // byte, where testing every byte for every bucket took 8192 rounds (300,000 interpreter
+    // steps, a third of the test suite's budget for a program).
     let ws = [0u64; 32];
     for j in 0..4usize {
+        if j >= masks { break };
         for a in 0..16usize {
             let l = lo[(j *% 16 +% a) & 63];
             if l == 0 { continue };
@@ -6074,8 +6322,10 @@ fn teddy_of<r>(s: &Seq in r) -> (Teddy, u64) {
     for b in 0..8usize {
         let r: u64 = 1 << 22;
         for j in 0..4usize {
-            let w = ws[(b *% 4 +% j) & 31];
-            r = (r *% (if w < 1 << 22 { w } else { 1 << 22 })) >> 22;
+            if j < masks {
+                let w = ws[(b *% 4 +% j) & 31];
+                r = (r *% (if w < 1 << 22 { w } else { 1 << 22 })) >> 22;
+            }
         }
         chance +%= r;
     }
@@ -6089,15 +6339,35 @@ fn teddy_of<r>(s: &Seq in r) -> (Teddy, u64) {
         hi2[k] = hi[at];
     }
     let t = Teddy {
-        lo0: Simd::<u8, 32>::load(&lo2, 0),
-        lo1: Simd::<u8, 32>::load(&lo2, 32),
-        lo2: Simd::<u8, 32>::load(&lo2, 64),
-        lo3: Simd::<u8, 32>::load(&lo2, 96),
-        hi0: Simd::<u8, 32>::load(&hi2, 0),
-        hi1: Simd::<u8, 32>::load(&hi2, 32),
-        hi2: Simd::<u8, 32>::load(&hi2, 64),
-        hi3: Simd::<u8, 32>::load(&hi2, 96),
+        masks,
+        nib: Nibbles {
+            lo0: Simd::<u8, 32>::load(&lo2, 0),
+            lo1: Simd::<u8, 32>::load(&lo2, 32),
+            lo2: Simd::<u8, 32>::load(&lo2, 64),
+            lo3: Simd::<u8, 32>::load(&lo2, 96),
+            hi0: Simd::<u8, 32>::load(&hi2, 0),
+            hi1: Simd::<u8, 32>::load(&hi2, 32),
+            hi2: Simd::<u8, 32>::load(&hi2, 64),
+            hi3: Simd::<u8, 32>::load(&hi2, 96),
+        },
+        first: [0; 16],
+        keyed: false,
+        order: [0; 64],
     };
+    // The buckets' literals in bucket order, each bucket's in preference order.
+    let k: usize = 0;
+    for b in 0..8usize {
+        t.first[b] = k.wrap::<u8>();
+        let start = k;
+        for i in 0..s.len() {
+            if usize::from(bucket[i & 63]) == b {
+                t.order[k & 63] = i.wrap::<u8>();
+                k +%= 1;
+            }
+        }
+        if k > start +% 1 { t.keyed = true };
+    }
+    t.first[8] = k.wrap::<u8>();
     (t, chance)
 }
 
@@ -6109,9 +6379,42 @@ impl Lits {
     }
 
     // Whether regex-automata counts the search fast (`Prefilter::is_fast`): memchr and memmem
-    // are, Teddy only with literals of three bytes or more.
+    // are, Teddy only with literals of three bytes or more. A property of the literals, not of
+    // the kernel `lits_of` chose, so a regex's strategy is the same whichever searches them.
     fn fast(&self) -> Bool {
-        self.kind != L_NONE && (self.kind != L_SETS || self.count == 1 || self.minlen >= 3)
+        self.kind != L_NONE && (self.kind < L_SETS || self.count == 1 || self.minlen >= 3)
+    }
+
+    // The end of literal `i` where it occurs at `p`: its first eight bytes one compare of a
+    // word where eight bytes are left, the rest of a longer one by bytes.
+    fn at_lit(&self, hay: &[u8], p: usize, i: usize) -> Option<usize> {
+        let n = hay.len();
+        let l = self.lit(i);
+        let e = p +% l.len();
+        if 8 <= n && p <= n - 8 {
+            let ws = &self.words;
+            if load_le::<u64>(hay, p) & ws.mask[i & 63] != ws.word[i & 63] { return None };
+            if l.len() <= 8 { return Some(e) };
+        };
+        match range(hay, p, e) {
+            Some(w) => if w == l { Some(e) } else { None },
+            None => None,
+        }
+    }
+
+    // The end of the literal of the buckets `bits` that occurs at `p`, each bucket holding one
+    // (Teddy's verification where it is not `keyed`): the literals that can occur at one start
+    // share a bucket, so at most one of them does.
+    fn in_buckets(&self, hay: &[u8], p: usize, bits: u8) -> Option<usize> {
+        let t = &self.teddy;
+        let left = bits;
+        while left != 0 {
+            let b = usize::from(left.trailing_zeros()) & 7;
+            let i = usize::from(t.order[usize::from(t.first[b]) & 63]);
+            if let Some(e) = self.at_lit(hay, p, i) { return Some(e) };
+            left &= left -% 1;
+        }
+        None
     }
 
     // The end of the first literal, in preference order, that occurs at `p`, each compared in
@@ -6165,7 +6468,7 @@ impl Lits {
             scan::find2_in(hay, from, self.c0, self.c1)
         } else if self.kind == L_BYTE3 {
             scan::find3_in(hay, from, self.c0, self.c1, self.c2)
-        } else if self.kind == L_SETS || self.kind == L_TEDDY {
+        } else if self.kind >= L_SETS {
             return self.find_sets(hay, from)
         } else {
             n
@@ -6173,21 +6476,25 @@ impl Lits {
         if i < n { Some((i, i +% 1)) } else { None }
     }
 
-    // L_SETS: two places of one byte each by `find_pair`, which inlines into `find`; else
-    // `find_wide`, which holds a search for each shape of place and stays out of line (inlined,
-    // it leaves `find` too large to take `find_pair`, whose loop then loses its registers).
-    // L_TEDDY: `find_teddy` where `teddy_here`, else as L_SETS.
+    // Two places of one byte each by `find_pair`, which inlines into `find`, where the places
+    // search; else `find_wide`, which holds a search for each other kernel and shape of place
+    // and stays out of line (inlined, it leaves `find` too large to take `find_pair`, whose
+    // loop then loses its registers: no-match ran 0.196 instructions a byte, 0.204 with Teddy's
+    // and the pairs' instances inlined here).
     fn find_sets(&self, hay: &[u8], from: usize) -> Option<(usize, usize)> with Isa {
         let n = hay.len();
         let m = self.minlen;
         if m > n { return None };
         let last = n -% m;
-        if self.kind == L_TEDDY && teddy_here(self.probe.npos) {
-            return self.find_teddy(hay, from, last)
+        let teddy = self.kind == L_TEDDY && teddy_here(self.probe.npos);
+        if teddy && self.teddy.keyed && self.teddy.masks == 4 {
+            return self.find_teddy(Mask4 {}, ByKey {}, hay, from, last)
         };
-        if let Some((o0, b0, o1, b1)) = self.pair() {
-            let stop = Stop {};
-            return self.find_pair(hay, from, last, o0, b0, o1, b1, &mut stop)
+        if self.kind == L_SETS || self.kind == L_TEDDY && !teddy {
+            if let Some((o0, b0, o1, b1)) = self.pair() {
+                let stop = Stop {};
+                return self.find_pair(hay, from, last, o0, b0, o1, b1, &mut stop)
+            }
         };
         self.find_wide(hay, from, last)
     }
@@ -6224,25 +6531,43 @@ impl Lits {
         c
     }
 
-    // The leftmost candidate from `from` to `last` where a literal occurs, by `Teddy`: 64
-    // starts a round, two windows of 32 ORed and tested once, each start a window's lane holds
-    // a bucket in looked up by `at_key`. The last starts, whose loads would pass the end, go 64
-    // at a time over a copy of their bytes, zeros past the end.
-    fn find_teddy(&self, hay: &[u8], from: usize, last: usize) -> Option<(usize, usize)> with Isa {
+    // The leftmost candidate from `from` to `last` where a literal occurs, by `Teddy` of `K`'s
+    // masks: 64 starts a round, two windows of 32 ORed and tested once, each start a window's
+    // lane holds verified by `V`. The last starts, whose loads would pass the end, go 64 at a
+    // time over a copy of their bytes, zeros past the end.
+    fn find_teddy<K: Masks + copy, V: Verify + copy>(
+        &self,
+        k: K,
+        v: V,
+        hay: &[u8],
+        from: usize,
+        last: usize,
+    ) -> Option<(usize, usize)> with Isa {
         let n = hay.len();
-        let t = self.teddy;
+        let t = self.teddy.nib;
+        let lanes = [0u8; 64];
         let i = from;
         if 67 <= n {
             while i <= n - 67 {
-                let a = t.starts32(hay, i);
-                let b = t.starts32(hay, i + 32);
-                let none = (a | b).simd_eq(Simd::splat(0)).all();
-                if !none {
+                let a = t.starts32(k, hay, i);
+                let b = t.starts32(k, hay, i + 32);
+                if !(a | b).simd_eq(Simd::splat(0)).all() {
+                    let w = &mut lanes[..];
+                    if !v.keyed() && 64 <= w.len() {
+                        Simd::store(w, 0, a);
+                        Simd::store(w, 32, b);
+                    };
                     let mask = !zeros64(a, b);
                     while mask != 0 {
-                        let c = i +% mask.trailing_zeros().wrap::<usize>();
+                        let z = mask.trailing_zeros().wrap::<usize>();
+                        let c = i +% z;
                         if c > last { return None };
-                        if let Some(e) = self.at_key(hay, c) { return Some((c, e)) };
+                        let e = if v.keyed() {
+                            self.at_key(hay, c)
+                        } else {
+                            self.in_buckets(hay, c, lanes[z & 63])
+                        };
+                        if let Some(e) = e { return Some((c, e)) };
                         mask &= mask -% 1;
                     }
                 };
@@ -6258,12 +6583,130 @@ impl Lits {
                 Simd::store(w, 64, hi);
             };
             let rest = &buf[..];
-            let mask: u64 = 0;
-            if 67 <= rest.len() { mask = !zeros64(t.starts32(rest, 0), t.starts32(rest, 32)) };
+            if 67 <= rest.len() {
+                let a = t.starts32(k, rest, 0);
+                let b = t.starts32(k, rest, 32);
+                let w = &mut lanes[..];
+                if !v.keyed() && 64 <= w.len() {
+                    Simd::store(w, 0, a);
+                    Simd::store(w, 32, b);
+                };
+                let mask = !zeros64(a, b);
+                while mask != 0 {
+                    let z = mask.trailing_zeros().wrap::<usize>();
+                    let c = i +% z;
+                    if c > last { return None };
+                    let e = if v.keyed() {
+                        self.at_key(hay, c)
+                    } else {
+                        self.in_buckets(hay, c, lanes[z & 63])
+                    };
+                    if let Some(e) = e { return Some((c, e)) };
+                    mask &= mask -% 1;
+                }
+            };
+            i +%= 64;
+        }
+        None
+    }
+
+    // The leftmost candidate from `from` to `last` where a literal occurs, by L_PAIRS' groups:
+    // group one's places `a` and `b`, group two's `c` and `d` (`Never` where there is one), a
+    // start a candidate where both places of either group hold, the second group's loads the
+    // first's where `L` shares them. As `find_pair`: 128 starts a round, the four windows'
+    // lanes joined by minimum and tested once by `group_round`, the windows of a round that
+    // holds a candidate made again, so that no round keeps them; the last starts 64 at a time.
+    // A window's candidates pass the literals' four-byte Teddy where `lookup16` is a shuffle,
+    // each start it passes verified against its buckets' literals (`in_buckets`), else each
+    // candidate is looked up by `at_key`: a pair of `(?i)` letters leaves a start in hundreds,
+    // most of them no literal, and the fingerprint costs a window what a candidate's scalar
+    // look-up does.
+    fn find_groups<A: Member + copy, B: Member + copy, C: Member + copy, D: Member + copy, L: Loads + copy>(
+        &self,
+        hay: &[u8],
+        from: usize,
+        last: usize,
+        a: A,
+        b: B,
+        c: C,
+        d: D,
+        l: L,
+    ) -> Option<(usize, usize)> with Isa {
+        let n = hay.len();
+        let deep = teddy_here(1);
+        let lanes = [0u8; 32];
+        let g = self.pairs;
+        let (o0, o1, o2, o3) = (g.pos[0], g.pos[1], g.pos[2], g.pos[3]);
+        let i = from;
+        if o0 < n && o1 < n && o2 < n && o3 < n {
+            let s0 = &hay[o0..n];
+            let s1 = &hay[o1..n];
+            let s2 = if l.shared() { s0 } else { &hay[o2..n] };
+            let s3 = if l.shared() { s1 } else { &hay[o3..n] };
+            let m = if s0.len() < s1.len() { s0.len() } else { s1.len() };
+            let m = if s2.len() < m { s2.len() } else { m };
+            let m = if s3.len() < m { s3.len() } else { m };
+            if 128 <= m && i <= m - 128 {
+                loop {
+                    // The round at `i` holds a candidate, or is the search's first.
+                    let x0 = group_window(a, b, c, d, s0, s1, s2, s3, i);
+                    let x1 = group_window(a, b, c, d, s0, s1, s2, s3, i + 32);
+                    let x2 = group_window(a, b, c, d, s0, s1, s2, s3, i + 64);
+                    let x3 = group_window(a, b, c, d, s0, s1, s2, s3, i + 96);
+                    let mask = zeros32(x0);
+                    let k: usize = 0;
+                    loop {
+                        let at0 = i +% k *% 32;
+                        if mask != 0 && deep && 35 <= n && at0 <= n - 35 {
+                            let v = self.teddy.nib.starts32(Mask4 {}, hay, at0);
+                            let w = &mut lanes[..];
+                            if 32 <= w.len() { Simd::store(w, 0, v) };
+                            mask &= !zeros32(v);
+                            while mask != 0 {
+                                let z = mask.trailing_zeros().wrap::<usize>();
+                                let at = at0 +% z;
+                                if at > last { return None };
+                                let e = if self.teddy.keyed {
+                                    self.at_key(hay, at)
+                                } else {
+                                    self.in_buckets(hay, at, lanes[z & 31])
+                                };
+                                if let Some(e) = e { return Some((at, e)) };
+                                mask &= mask -% 1;
+                            }
+                        };
+                        while mask != 0 {
+                            let at = at0 +% mask.trailing_zeros().wrap::<usize>();
+                            if at > last { return None };
+                            if let Some(e) = self.at_key(hay, at) { return Some((at, e)) };
+                            mask &= mask -% 1;
+                        }
+                        k +%= 1;
+                        if k == 4 { break };
+                        mask = if k == 1 {
+                            zeros32(x1)
+                        } else if k == 2 {
+                            zeros32(x2)
+                        } else {
+                            zeros32(x3)
+                        };
+                    }
+                    i += 128;
+                    while i <= m - 128 && !group_round(a, b, c, d, s0, s1, s2, s3, i) { i += 128 }
+                    if i > m - 128 { break };
+                }
+            };
+        };
+        while i <= last {
+            let x = umin64(
+                a.miss64(hay, i +% o0) | b.miss64(hay, i +% o1),
+                c.miss64(hay, i +% o2) | d.miss64(hay, i +% o3),
+            );
+            let mask = x.simd_eq(Simd::splat(0)).to_bits();
             while mask != 0 {
-                let c = i +% mask.trailing_zeros().wrap::<usize>();
-                if c > last { return None };
-                if let Some(e) = self.at_key(hay, c) { return Some((c, e)) };
+                let at = i +% mask.trailing_zeros().wrap::<usize>();
+                if at > last { return None };
+                if let Some(e) = self.at_key(hay, at) { return Some((at, e)) };
                 mask &= mask -% 1;
             }
             i +%= 64;
@@ -6271,9 +6714,43 @@ impl Lits {
         None
     }
 
-    // L_SETS but the pair: `find_places`, every place's bytes padded to as many as the widest
-    // one's, two, four or eight.
+    // Every kernel but the pair and the keyed four-mask Teddy, which `find_sets` searches inline
+    // (alternate-casei-ru's, a call a candidate the DFA confirms: called from a second site here
+    // it stayed out of line, 3.99 instructions a byte, 3.83 inline). L_TEDDY: `find_teddy` of its
+    // mask count and verification where `teddy_here`, else the places. L_PAIRS: `find_groups`,
+    // its second group's places none where it has one. L_SETS: `find_places`, every place's
+    // bytes padded to as many as the widest one's, two, four or eight.
     fn find_wide(&self, hay: &[u8], from: usize, last: usize) -> Option<(usize, usize)> with Isa {
+        if self.kind == L_TEDDY && teddy_here(self.probe.npos) {
+            let k = self.teddy.masks;
+            return if self.teddy.keyed {
+                if k == 2 {
+                    self.find_teddy(Mask2 {}, ByKey {}, hay, from, last)
+                } else {
+                    self.find_teddy(Mask3 {}, ByKey {}, hay, from, last)
+                }
+            } else if k == 2 {
+                self.find_teddy(Mask2 {}, ByBucket {}, hay, from, last)
+            } else if k == 3 {
+                self.find_teddy(Mask3 {}, ByBucket {}, hay, from, last)
+            } else {
+                self.find_teddy(Mask4 {}, ByBucket {}, hay, from, last)
+            }
+        };
+        if self.kind == L_PAIRS {
+            let g = self.pairs;
+            let b = g.byte;
+            let (p, q) = (Lower1 { s: b[0] }, Lower1 { s: b[1] });
+            if g.groups == 1 {
+                return self.find_groups(hay, from, last, p, q, Never {}, Never {}, OwnLoads {})
+            };
+            let (u, v) = (Lower1 { s: b[2] }, Lower1 { s: b[3] });
+            return if g.pos[2] == g.pos[0] && g.pos[3] == g.pos[1] {
+                self.find_groups(hay, from, last, p, q, u, v, SharedLoads {})
+            } else {
+                self.find_groups(hay, from, last, p, q, u, v, OwnLoads {})
+            }
+        };
         let p = self.probe;
         let w: usize = 0;
         let folded = false;
@@ -6575,8 +7052,74 @@ fn pair_round(a: &[u8], b: &[u8], i: usize, v0: Simd<u8, 32>, v1: Simd<u8, 32>) 
     umin(umin(x0, x1), umin(x2, x3)).simd_eq(Simd::splat(0)).any()
 }
 
+// The 32 candidate starts from `i` of `find_groups`' streams, each lane zero where both places
+// of a group hold.
+fn group_window<A: Member + copy, B: Member + copy, C: Member + copy, D: Member + copy>(
+    a: A,
+    b: B,
+    c: C,
+    d: D,
+    s0: &[u8],
+    s1: &[u8],
+    s2: &[u8],
+    s3: &[u8],
+    i: usize,
+) -> Simd<u8, 32> with
+    Isa requires i + 32 <= s0.len() && i + 32 <= s1.len() && i + 32 <= s2.len() && i + 32 <= s3.len() {
+    let x = a.miss32(Simd::<u8, 32>::load(s0, i)) | b.miss32(Simd::<u8, 32>::load(s1, i));
+    let y = c.miss32(Simd::<u8, 32>::load(s2, i)) | d.miss32(Simd::<u8, 32>::load(s3, i));
+    umin(x, y)
+}
+
+// Whether one of the 128 candidate starts from `i` of `find_groups`' streams holds a group's
+// places: as `pair_round`.
+fn group_round<A: Member + copy, B: Member + copy, C: Member + copy, D: Member + copy>(
+    a: A,
+    b: B,
+    c: C,
+    d: D,
+    s0: &[u8],
+    s1: &[u8],
+    s2: &[u8],
+    s3: &[u8],
+    i: usize,
+) -> Bool with
+    Isa requires i + 128 <= s0.len() && i + 128 <= s1.len() && i + 128 <= s2.len() && i + 128 <= s3.len() {
+    let x0 = group_window(a, b, c, d, s0, s1, s2, s3, i);
+    let x1 = group_window(a, b, c, d, s0, s1, s2, s3, i + 32);
+    let x2 = group_window(a, b, c, d, s0, s1, s2, s3, i + 64);
+    let x3 = group_window(a, b, c, d, s0, s1, s2, s3, i + 96);
+    umin(umin(x0, x1), umin(x2, x3)).simd_eq(Simd::splat(0)).any()
+}
+
+// Whether `find_groups`' second group reads the first's streams, its places at the same
+// offsets: a constant of each type, so that its instance loads each window once for both.
+trait Loads {
+    fn shared(&self) -> Bool;
+}
+
+struct SharedLoads: copy forget {}
+
+struct OwnLoads: copy forget {}
+
+impl Loads for SharedLoads {
+    fn shared(&self) -> Bool {
+        true
+    }
+}
+
+impl Loads for OwnLoads {
+    fn shared(&self) -> Bool {
+        false
+    }
+}
+
 // The lane-wise unsigned minimum, which LLVM selects as `pminub`/`umin`.
 fn umin(x: Simd<u8, 32>, y: Simd<u8, 32>) -> Simd<u8, 32> with Isa {
+    x.simd_lt(y).select(x, y)
+}
+
+fn umin64(x: Simd<u8, 64>, y: Simd<u8, 64>) -> Simd<u8, 64> with Isa {
     x.simd_lt(y).select(x, y)
 }
 
@@ -6623,6 +7166,15 @@ struct Fold8: copy forget {
     f: u8,
     s: [u8; 8],
 }
+
+// A place of one byte `s` once ORed with 0x20: an ASCII letter in either case, `s` in lower
+// case, for `(?i)`.
+struct Lower1: copy forget {
+    s: u8,
+}
+
+// A place no start holds: `find_groups`' second group where there is one.
+struct Never: copy forget {}
 
 impl Member for Every {
     fn miss32(&self, _x: Simd<u8, 32>) -> Simd<u8, 32> with Isa {
@@ -6674,6 +7226,26 @@ impl Member for Fold8 {
     }
 }
 
+impl Member for Lower1 {
+    fn miss32(&self, x: Simd<u8, 32>) -> Simd<u8, 32> with Isa {
+        (x | Simd::splat(0x20)) ^ Simd::splat(self.s)
+    }
+
+    fn miss64(&self, hay: &[u8], at: usize) -> Simd<u8, 64> with Isa {
+        (block_at(hay, at) | Simd::splat(0x20)) ^ Simd::splat(self.s)
+    }
+}
+
+impl Member for Never {
+    fn miss32(&self, _x: Simd<u8, 32>) -> Simd<u8, 32> with Isa {
+        Simd::splat(255)
+    }
+
+    fn miss64(&self, _hay: &[u8], _at: usize) -> Simd<u8, 64> with Isa {
+        Simd::splat(255)
+    }
+}
+
 // `x` with each lane that is one of the first `k` bytes of `s` 0, and no other: an XOR with the
 // first, then a compare and an and-not for each other.
 fn among32(x: Simd<u8, 32>, s: &[u8; 8], k: usize) -> Simd<u8, 32> with Isa {
@@ -6698,19 +7270,80 @@ fn block_at(hay: &[u8], at: usize) -> Simd<u8, 64> with Isa {
     if 64 <= n && at <= n - 64 { Block::load(hay, at).v } else { Block::load_tail(hay, at, 0).v }
 }
 
-impl Teddy {
-    // The 32 starts from `i` of `hay`: lane `k` the buckets whose fingerprint the four bytes
-    // from `i + k` pass.
-    fn starts32(&self, hay: &[u8], i: usize) -> Simd<u8, 32> with Isa requires i + 35 <= hay.len() {
+// How many of Teddy's masks a search tests, a constant of each type, so that `find_teddy`'s
+// instance for it holds only their loads and lookups.
+trait Masks {
+    fn count(&self) -> usize;
+}
+
+struct Mask2: copy forget {}
+
+struct Mask3: copy forget {}
+
+struct Mask4: copy forget {}
+
+impl Masks for Mask2 {
+    fn count(&self) -> usize {
+        2
+    }
+}
+
+impl Masks for Mask3 {
+    fn count(&self) -> usize {
+        3
+    }
+}
+
+impl Masks for Mask4 {
+    fn count(&self) -> usize {
+        4
+    }
+}
+
+// How `find_teddy` verifies a start: each bucket's one literal compared (`in_buckets`), or,
+// where a bucket holds more, the start looked up among all the literals by its key (`keyed`,
+// `at_key`). A constant of each type, so that one instance holds no test and no lanes it does
+// not read (alternate-casei-ru's buckets of two-letter Cyrillic prefixes in both cases ran 5.28
+// instructions a byte compared literal by literal, 3.79 by the key).
+trait Verify {
+    fn keyed(&self) -> Bool;
+}
+
+struct ByBucket: copy forget {}
+
+struct ByKey: copy forget {}
+
+impl Verify for ByBucket {
+    fn keyed(&self) -> Bool {
+        false
+    }
+}
+
+impl Verify for ByKey {
+    fn keyed(&self) -> Bool {
+        true
+    }
+}
+
+impl Nibbles {
+    // The 32 starts from `i` of `hay`: lane `k` the buckets whose fingerprint the first
+    // `k.count()` bytes from `i + k` pass.
+    fn starts32<K: Masks>(&self, k: K, hay: &[u8], i: usize) -> Simd<u8, 32> with
+        Isa requires i + 35 <= hay.len() {
+        let m = k.count();
         let x0 = Simd::<u8, 32>::load(hay, i);
         let x1 = Simd::<u8, 32>::load(hay, i + 1);
-        let x2 = Simd::<u8, 32>::load(hay, i + 2);
-        let x3 = Simd::<u8, 32>::load(hay, i + 3);
-        let a = x0.lookup16(self.lo0) & (x0 >> 4).lookup16(self.hi0);
-        let b = x1.lookup16(self.lo1) & (x1 >> 4).lookup16(self.hi1);
-        let c = x2.lookup16(self.lo2) & (x2 >> 4).lookup16(self.hi2);
-        let d = x3.lookup16(self.lo3) & (x3 >> 4).lookup16(self.hi3);
-        a & b & c & d
+        let r = x0.lookup16(self.lo0) & (x0 >> 4).lookup16(self.hi0);
+        let r = r & x1.lookup16(self.lo1) & (x1 >> 4).lookup16(self.hi1);
+        if m > 2 {
+            let x2 = Simd::<u8, 32>::load(hay, i + 2);
+            r = r & x2.lookup16(self.lo2) & (x2 >> 4).lookup16(self.hi2);
+        };
+        if m > 3 {
+            let x3 = Simd::<u8, 32>::load(hay, i + 3);
+            r = r & x3.lookup16(self.lo3) & (x3 >> 4).lookup16(self.hi3);
+        };
+        r
     }
 }
 
@@ -7294,7 +7927,10 @@ impl Clone for PairOfByte = CopyClone;
 impl Clone for State = CopyClone;
 impl Clone for Lits = DeriveClone;
 impl Clone for Probe = CopyClone;
+impl Clone for Pairs = CopyClone;
+impl Clone for Words = CopyClone;
 impl Clone for Teddy = CopyClone;
+impl Clone for Nibbles = CopyClone;
 impl Clone for Index = CopyClone;
 impl Clone for ByteClasses = CopyClone;
 impl Clone for ByteFlags = CopyClone;
@@ -7502,9 +8138,11 @@ impl<r> Regex in r {
             inner_rev,
             inner_end,
         };
-        // An exact search runs no automaton: its caches are left empty.
+        // An exact search runs no automaton: its caches are left empty. Nor does an anchored
+        // pattern's reverse DFA: its match starts where the search does (`find_in`).
         let none: Nfa in r = empty_nfa();
-        let (f, rv) = if exact { (&none, &none) } else { (&prog.fwd, &prog.rev) };
+        let f = if exact { &none } else { &prog.fwd };
+        let rv = if exact || anchored { &none } else { &prog.rev };
         let fwd_dfa: Dfa in r = dfa_for(f, &prog.classes, NFA_FWD, tag_start);
         let rev_dfa: Dfa in r = dfa_for(rv, &prog.classes, NFA_REV, false);
         let inner_dfa: Dfa in r = dfa_for(&prog.inner_rev, &prog.classes, NFA_INNER, false);
@@ -7692,6 +8330,7 @@ impl Regex {
             Nothing => return None,
             _ => return self.find_nofail(hay, start),
         };
+        if self.prog.anchored { return Some(Match { start, end }) };
         match self.rev.find_rev(&self.prog, hay, start, end, Least, 0) {
             At(s) => Some(Match { start: s, end }),
             _ => self.find_nofail(hay, start),

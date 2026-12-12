@@ -28,7 +28,7 @@ Every number on this page is in this block, computed by `python3 scripts/guarant
 | 8.7 | `terminal-return` | 13 | 6 | yes | `w2_sound`, `kw_check_sound`, `w3_sound`, `kw_check_sound_W3`, `w4_sound` |
 | 8.8 | `foreign-unwind` | 15 | 0 | no | none |
 | 8.9 | `receiver-loan` | 167 | 75 | yes | `w2_sound`, `kw_check_sound`, `w3_sound`, `kw_check_sound_W3`, `wf_step_loan`, `w4_sound` |
-| 8.10 | `borrow-liveness` | 233 | 113 | yes | `w2_sound`, `kw_check_sound`, `w3_sound`, `kw_check_sound_W3`, `w4_sound` |
+| 8.10 | `borrow-liveness` | 234 | 113 | yes | `w2_sound`, `kw_check_sound`, `w3_sound`, `kw_check_sound_W3`, `w4_sound` |
 | 8.11 | `cont-capture` | 35 | 6 | yes | `w3_sound`, `kw_check_sound_W3`, `w4_sound` |
 | 8.12 | `migration` | 200 | 0 | no | none |
 | 8.14 | `ambient` | 152 | 35 | yes | `w2_sound`, `kw_check_sound`, `w3_sound`, `kw_check_sound_W3`, `w4_sound` |
@@ -43,7 +43,7 @@ Every number on this page is in this block, computed by `python3 scripts/guarant
 | 8.24 | `noalias` | 65 | 7 | yes | `w4_sound` |
 | 8.25 | `region-identity` | 70 | 9 | no | none |
 
-Corpus: 6786 cases, 4212 of them reject cases; 2844 reject cases carry an `UNCHECKED violation` line. Kernel W (model/inside.txt): 1547 cases, 1003 of them reject cases, 736 with an `UNCHECKED violation` line; 339 surface programs, model-diffed through their Core W elaboration. Monitors of core.md §8: 23; in the Lean machine: 15.
+Corpus: 6789 cases, 4213 of them reject cases; 2845 reject cases carry an `UNCHECKED violation` line. Kernel W (model/inside.txt): 1547 cases, 1003 of them reject cases, 736 with an `UNCHECKED violation` line; 339 surface programs, model-diffed through their Core W elaboration. Monitors of core.md §8: 23; in the Lean machine: 15.
 
 <!-- guarantees.py: end generated block -->
 

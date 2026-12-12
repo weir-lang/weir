@@ -2383,7 +2383,7 @@ impl<'a> Emitter<'a> {
             }
             Rvalue::HeapAlloc { size, align } => {
                 let r = b.tmp();
-                self.call_rt(b, Some(r), RtFn::HeapAlloc, &[&(*size).max(8), align]);
+                self.call_rt(b, Some(r), RtFn::HeapAlloc, &[size, align]);
                 Self::store(b, "ptr", r, &dst_addr);
             }
             Rvalue::PoolAlloc { pool, size, align } => {

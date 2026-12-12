@@ -8,6 +8,7 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -15,6 +16,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -242,7 +244,7 @@ static void fs_checks(int dfd, int64_t ffd, int64_t sock) {
   FS_ERR(fs_op(40, WEIR_DEV_OPENAT, dfd, "", NULL, rd), ENOENT, "openat empty");
   FS_ERR(fs_op(40, WEIR_DEV_OPENAT, dfd, "..", NULL, rd), EXDEV, "openat ..");
   FS_ERR(fs_op(40, WEIR_DEV_OPENAT, dfd, "f", NULL, 0), EINVAL, "openat no access");
-  FS_ERR(fs_op(40, WEIR_DEV_OPENAT, dfd, "f", NULL, 64), EINVAL, "openat unknown flag");
+  FS_ERR(fs_op(40, WEIR_DEV_OPENAT, dfd, "f", NULL, 128), EINVAL, "openat unknown flag");
   FS_ERR(fs_op(40, WEIR_DEV_OPENAT, dfd, "f", NULL, dirf), ENOTDIR, "openat DIR of a file");
   FS_ERR(fs_op(40, WEIR_DEV_OPENAT, dfd, "f/", NULL, rd), ENOTDIR, "openat f/");
   FS_ERR(fs_op(40, WEIR_DEV_OPENAT, dfd, "missing", NULL, rd), ENOENT, "openat missing");
@@ -335,6 +337,217 @@ static void fs_checks(int dfd, int64_t ffd, int64_t sock) {
   rm.len = 1;
   CHECK(weir_dev_run(&rm, &v) == 1, "run removeat r: errno %ld", (long)v);
   CHECK(weir_dev_run(&rm, &v) == 0 && v == ENOENT, "run removeat r again: errno %ld", (long)v);
+}
+
+/* A SIGBUS past the end of a file truncated under a mapping whose lease was released by hand:
+ * the device's backstop gives the page zeros (`weir_dev_map_fault`); any other takes the default
+ * action when its instruction runs again. */
+static void on_bus(int sig, siginfo_t *si, void *ctx) {
+  (void)ctx;
+  if (!weir_dev_map_fault(si->si_addr)) signal(sig, SIG_DFL);
+}
+
+/* A MAP descriptor's close: its result, or its errno negated. */
+static int64_t map_close(int64_t fd) {
+  WeirDevOp o = op_of(WEIR_DEV_CLOSE);
+  o.fd = fd;
+  int64_t v = 0;
+  return weir_dev_run(&o, &v) == 1 ? 0 : -v;
+}
+
+/* MAP (R-Path clause 6): a mapping descriptor's view is its file at the open. A writer in another
+ * process truncates and rewrites the file; its open waits on the lease, whose break the device's
+ * handler answers by copying the mapping aside, so the view keeps the old bytes. A mapping whose
+ * lease is released by hand (an expired lease's stand-in) and whose file is then truncated reads
+ * zeros past the new end and its close answers EIO. MAP with WRITE is EINVAL, on a directory
+ * EISDIR; the view of a descriptor opened without MAP is empty. */
+static void map_checks(int dfd) {
+  const char old[] = "old bytes, kept\n";
+  int f = openat(dfd, "m", O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0644);
+  CHECK(f >= 0 && write(f, old, sizeof old - 1) == (ssize_t)(sizeof old - 1), "write m: errno %d",
+        errno);
+  close(f);
+  const int64_t map = WEIR_DEV_O_READ | WEIR_DEV_O_MAP;
+  WeirDevCqe c = fs_op(60, WEIR_DEV_OPENAT, dfd, "m", NULL, map);
+  CHECK(c.ok == 1, "map m: errno %ld", (long)c.val);
+  uint64_t n = 0;
+  const volatile uint8_t *b = weir_dev_map_bytes(c.val, &n);
+  CHECK(n == sizeof old - 1 && memcmp((const void *)b, old, n) == 0, "m's view: %lu bytes",
+        (unsigned long)n);
+  pid_t child = fork();
+  if (child == 0) {
+    int w = openat(dfd, "m", O_WRONLY | O_TRUNC | O_CLOEXEC);
+    _exit(w >= 0 && write(w, "new\n", 4) == 4 ? 0 : 1);
+  }
+  int st = 0;
+  while (waitpid(child, &st, 0) < 0 && errno == EINTR) {
+  }
+  CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0, "the writer: status %d", st);
+  CHECK(memcmp((const void *)b, old, n) == 0, "m's view after the rewrite");
+  CHECK(map_close(c.val) == 0, "close m");
+
+  char page[4096];
+  memset(page, 'x', sizeof page);
+  f = openat(dfd, "t", O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0644);
+  for (int i = 0; i < 3; i++) CHECK(write(f, page, sizeof page) == sizeof page, "write t");
+  close(f);
+  c = fs_op(61, WEIR_DEV_OPENAT, dfd, "t", NULL, map);
+  CHECK(c.ok == 1, "map t: errno %ld", (long)c.val);
+  b = weir_dev_map_bytes(c.val, &n);
+  CHECK(n == 3 * sizeof page, "t's view: %lu bytes", (unsigned long)n);
+  struct sigaction sa, was;
+  memset(&sa, 0, sizeof sa);
+  sa.sa_sigaction = on_bus;
+  sa.sa_flags = SA_SIGINFO;
+  sigemptyset(&sa.sa_mask);
+  sigaction(SIGBUS, &sa, &was);
+  CHECK(fcntl((int)c.val, F_SETLEASE, F_UNLCK) == 0, "release t's lease: errno %d", errno);
+  f = openat(dfd, "t", O_WRONLY | O_CLOEXEC);
+  CHECK(f >= 0 && ftruncate(f, 100) == 0, "truncate t: errno %d", errno);
+  close(f);
+  CHECK(b[0] == 'x' && b[2 * sizeof page] == 0, "t's view past its new end: %d", b[2 * sizeof page]);
+  CHECK(map_close(c.val) == -EIO, "close a torn mapping: EIO");
+  sigaction(SIGBUS, &was, NULL);
+
+  FS_ERR(fs_op(62, WEIR_DEV_OPENAT, dfd, "m", NULL, map | WEIR_DEV_O_WRITE), EINVAL, "map with write");
+  FS_ERR(fs_op(62, WEIR_DEV_OPENAT, dfd, ".", NULL, map), EISDIR, "map a directory");
+  CHECK(mkfifoat(dfd, "q", 0644) == 0, "mkfifo q: errno %d", errno);
+  FS_ERR(fs_op(62, WEIR_DEV_OPENAT, dfd, "q", NULL, map), EOPNOTSUPP, "map a FIFO, not waiting");
+  unlinkat(dfd, "q", 0);
+  c = fs_op(63, WEIR_DEV_OPENAT, dfd, "m", NULL, WEIR_DEV_O_READ);
+  CHECK(c.ok == 1 && weir_dev_map_bytes(c.val, &n) != NULL && n == 0, "a plain descriptor's view");
+  dev_close_fd(c.val);
+  unlinkat(dfd, "m", 0);
+  unlinkat(dfd, "t", 0);
+}
+
+/* A MAP open through `weir_dev_run`, as a thread with no worker makes it: the descriptor, or the
+ * errno negated. */
+static int64_t map_open_run(int dfd, const char *path) {
+  WeirDevOp o = op_of(WEIR_DEV_OPENAT);
+  o.fd = dfd;
+  o.buf = (void *)path;
+  o.len = strlen(path);
+  o.x = WEIR_DEV_O_READ | WEIR_DEV_O_MAP;
+  int64_t v = 0;
+  return weir_dev_run(&o, &v) == 1 ? v : -v;
+}
+
+/* The process's address space in bytes (`VmSize`). */
+static uint64_t vm_bytes(void) {
+  char b[4096];
+  int f = open("/proc/self/status", O_RDONLY | O_CLOEXEC);
+  ssize_t n = f >= 0 ? read(f, b, sizeof b - 1) : -1;
+  if (f >= 0) close(f);
+  if (n <= 0) return 0;
+  b[n] = '\0';
+  const char *at = strstr(b, "VmSize:");
+  return at ? strtoull(at + 7, NULL, 10) * 1024 : 0;
+}
+
+/* Sets the soft `RLIMIT_AS` to `bytes`. */
+static void cap_as(uint64_t bytes) {
+  struct rlimit rl;
+  getrlimit(RLIMIT_AS, &rl);
+  rl.rlim_cur = bytes;
+  CHECK(setrlimit(RLIMIT_AS, &rl) == 0, "setrlimit RLIMIT_AS: errno %d", errno);
+}
+
+enum { HELD_BYTES = 1 << 20 };
+
+/* A MAP open must be able to pay for the copy a writer's break makes (rt_dev.c `map_affordable`):
+ * below an `RLIMIT_AS` with room for the mapping but not for its copy it is ENOMEM, and with room
+ * for both it maps. */
+static void map_unaffordable(int dfd) {
+  cap_as(vm_bytes() + HELD_BYTES + HELD_BYTES / 2);
+  int64_t fd = map_open_run(dfd, "h");
+  CHECK(fd == -ENOMEM, "map h under a tight RLIMIT_AS: %ld, want -ENOMEM", (long)fd);
+  if (fd >= 0) map_close(fd);
+  cap_as(vm_bytes() + 4 * HELD_BYTES);
+  fd = map_open_run(dfd, "h");
+  CHECK(fd >= 0, "map h with room for its copy: errno %ld", (long)-fd);
+  if (fd >= 0) CHECK(map_close(fd) == 0, "close h");
+}
+
+/* A copy that finds no memory keeps the lease (decision 14231): the address space taken away
+ * after the map, a writer's non-blocking open breaks the lease and is refused, and still is a
+ * while after the break's handler ran, the view unchanged; once the mapping closes it opens. */
+static void map_held(int dfd) {
+  int64_t fd = map_open_run(dfd, "h");
+  CHECK(fd >= 0, "map h: errno %ld", (long)-fd);
+  if (fd < 0) return;
+  uint64_t n = 0;
+  const volatile uint8_t *b = weir_dev_map_bytes(fd, &n);
+  cap_as(vm_bytes());
+  int w = openat(dfd, "h", O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+  CHECK(w < 0 && errno == EWOULDBLOCK, "a writer while mapped: %d errno %d", w, errno);
+  struct timespec ts = {.tv_nsec = 100 * 1000 * 1000};
+  nanosleep(&ts, NULL);
+  w = openat(dfd, "h", O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+  CHECK(w < 0 && errno == EWOULDBLOCK, "a writer after a copy found no memory: %d errno %d", w,
+        errno);
+  CHECK(n == HELD_BYTES && b[0] == 'x' && b[n - 1] == 'x', "h's view while held");
+  CHECK(map_close(fd) == 0, "close a held mapping");
+  w = openat(dfd, "h", O_WRONLY | O_CLOEXEC);
+  CHECK(w >= 0, "a writer after the close: errno %d", errno);
+  if (w >= 0) close(w);
+}
+
+/* When the lease's realtime signal cannot be queued (RLIMIT_SIGPENDING 0) the kernel sends SIGIO,
+ * with no descriptor; the runtime breaks every slot on it, so a writer in another process goes on
+ * once the mapping is copied, and the view keeps its bytes (decision 14233). */
+static void map_sigio(int dfd) {
+  struct rlimit none = {0, 0};
+  CHECK(setrlimit(RLIMIT_SIGPENDING, &none) == 0, "setrlimit RLIMIT_SIGPENDING: errno %d", errno);
+  int64_t fd = map_open_run(dfd, "h");
+  CHECK(fd >= 0, "map h: errno %ld", (long)-fd);
+  if (fd < 0) return;
+  uint64_t n = 0;
+  const volatile uint8_t *b = weir_dev_map_bytes(fd, &n);
+  pid_t writer = fork();
+  if (writer == 0) {
+    int w = openat(dfd, "h", O_WRONLY | O_TRUNC | O_CLOEXEC);
+    _exit(w >= 0 && write(w, "new\n", 4) == 4 ? 0 : 1);
+  }
+  int st = 0;
+  while (waitpid(writer, &st, 0) < 0 && errno == EINTR) {
+  }
+  CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0, "the writer: status %d", st);
+  CHECK(n == HELD_BYTES && b[0] == 'x' && b[n - 1] == 'x', "h's view after a SIGIO break");
+  CHECK(map_close(fd) == 0, "close h");
+}
+
+/* Runs `check` in a child process, whose limits are its own; it passes when the child's checks
+ * held. */
+static void in_child(const char *what, void (*check)(int), int dfd) {
+  fflush(stderr);
+  pid_t p = fork();
+  if (p == 0) {
+    failures = 0;
+    check(dfd);
+    _exit(failures ? 1 : 0);
+  }
+  int st = 0;
+  while (waitpid(p, &st, 0) < 0 && errno == EINTR) {
+  }
+  CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0, "%s: status %d", what, st);
+}
+
+/* The checks of a mapping's limits, each in a child: a file `h` of HELD_BYTES `x`s, written
+ * afresh for each. */
+static void map_limit_checks(int dfd) {
+  static char page[4096];
+  memset(page, 'x', sizeof page);
+  void (*checks[])(int) = {map_unaffordable, map_held, map_sigio};
+  const char *names[] = {"map_unaffordable", "map_held", "map_sigio"};
+  for (int i = 0; i < 3; i++) {
+    int f = openat(dfd, "h", O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0644);
+    for (int k = 0; k < HELD_BYTES / (int)sizeof page; k++)
+      CHECK(write(f, page, sizeof page) == sizeof page, "write h");
+    close(f);
+    in_child(names[i], checks[i], dfd);
+  }
+  unlinkat(dfd, "h", 0);
 }
 
 /* LIST's kind byte where the file system gives DT_UNKNOWN, which this host's do not: forced here,
@@ -937,6 +1150,8 @@ int main(void) {
   list_kind_checks(dfd);
   list_shared_checks(dfd);
   list_kept_checks(dfd);
+  map_checks(dfd);
+  map_limit_checks(dfd);
   WeirDevOp cl = op_of(WEIR_DEV_CLOSE);
   cl.fd = ffd;
   cl.y = 1;

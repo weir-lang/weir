@@ -16,6 +16,7 @@ use super::verdict::{Kind, Listing};
 use super::*;
 use crate::syntax::FileKind;
 
+mod lease;
 mod meta;
 pub(super) use meta::{FIRST_INO, Stat};
 use meta::{Meta, host_stat};
@@ -23,6 +24,7 @@ use meta::{Meta, host_stat};
 pub(super) const ENOENT: i64 = 2;
 pub(super) const EBADF: i64 = 9;
 const EEXIST: i64 = 17;
+const EOPNOTSUPP: i64 = 95;
 const EXDEV: i64 = 18;
 const ENOTDIR: i64 = 20;
 const EISDIR: i64 = 21;
@@ -45,6 +47,11 @@ const CREATE: i64 = 4;
 const TRUNC: i64 = 8;
 const EXCL: i64 = 16;
 const DIR: i64 = 32;
+const MAP: i64 = 64;
+
+/// Linux's `O_NONBLOCK`, which a `MAP` open of a host file adds (`host_file`).
+#[cfg(unix)]
+const O_NONBLOCK: i32 = 0o4000;
 
 /// What an `op_openat`'s flags ask for, within their domain (R-Path clause 2).
 #[derive(Clone, Copy)]
@@ -55,10 +62,12 @@ struct Open {
     trunc: bool,
     excl: bool,
     dir: bool,
+    map: bool,
 }
 
 /// `flags` read as an open, or `EINVAL` outside the domain: an unknown bit, no access, `DIR`
-/// with a write, `CREATE` or `TRUNC` without `WRITE`, `EXCL` without `CREATE`.
+/// with a write or `MAP`, `CREATE` or `TRUNC` without `WRITE`, `EXCL` without `CREATE`, `MAP`
+/// with `WRITE`.
 fn open_flags(flags: i64) -> Result<Open, i64> {
     let has = |b: i64| flags & b != 0;
     let o = Open {
@@ -68,12 +77,16 @@ fn open_flags(flags: i64) -> Result<Open, i64> {
         trunc: has(TRUNC),
         excl: has(EXCL),
         dir: has(DIR),
+        map: has(MAP),
     };
-    let bad = flags & !(READ | WRITE | CREATE | TRUNC | EXCL | DIR) != 0
+    let bad = flags & !(READ | WRITE | CREATE | TRUNC | EXCL | DIR | MAP) != 0
         || if o.dir {
-            o.write || o.create || o.trunc || o.excl
+            o.write || o.create || o.trunc || o.excl || o.map
         } else {
-            !(o.read || o.write) || ((o.create || o.trunc) && !o.write) || (o.excl && !o.create)
+            !(o.read || o.write)
+                || ((o.create || o.trunc) && !o.write)
+                || (o.excl && !o.create)
+                || (o.map && o.write)
         };
     if bad { Err(EINVAL) } else { Ok(o) }
 }
@@ -864,7 +877,59 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             Ok(DirRef::Sim(d)) => self.sim_open(d, &s, o),
             Ok(DirRef::Host(root)) => host_open(&root, &s, o),
         };
+        let desc = match desc {
+            Ok(Desc::File(of)) if o.map => self.mapped(of)?,
+            d => d,
+        };
         Ok(desc.map(|d| Value::Fd(self.fds.push(d))))
+    }
+
+    /// A `MAP` open's descriptor `of` with its snapshot (R-Path clause 6): a simulated file's
+    /// bytes, or a host file's read under a read lease (`lease::take`), which it may refuse.
+    /// A refused open closes what it opened.
+    fn mapped(&mut self, mut of: OpenFile) -> R<Result<Desc, i64>> {
+        let live = (self.fds.iter())
+            .filter(|d| {
+                matches!(
+                    d,
+                    Desc::File(OpenFile {
+                        file: FileRef::Host(_),
+                        snapshot: Some(_),
+                        ..
+                    })
+                )
+            })
+            .count();
+        let bytes = match &of.file {
+            FileRef::Sim(n) => match &self.files[*n] {
+                FsNode::File { bytes, .. } => {
+                    let b = bytes.clone();
+                    self.pay_bytes(b.len())?;
+                    Ok(b)
+                }
+                FsNode::Dir { .. } | FsNode::Link { .. } => Err(EISDIR),
+            },
+            FileRef::Host(h) => match lease::take(h, live) {
+                Ok(held) => {
+                    if self.mem.saturating_add(held.len()) > MAX_MEMORY {
+                        return Err(Stop::Limit(Limit::Memory));
+                    }
+                    self.pay_bytes(held.len())?;
+                    held.read()
+                }
+                Err(e) => Err(e),
+            },
+        };
+        match bytes {
+            Ok(b) => {
+                of.snapshot = Some(self.new_snapshot(b));
+                Ok(Ok(Desc::File(of)))
+            }
+            Err(e) => {
+                let _ = self.close_file(of);
+                Ok(Err(e))
+            }
+        }
     }
 
     fn sim_open(&mut self, dir: usize, s: &Split<'_>, o: Open) -> Result<Desc, i64> {
@@ -901,6 +966,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                     write: o.write,
                     dirty: false,
                     failed: false,
+                    snapshot: None,
                 }));
             }
         };
@@ -908,7 +974,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             return Err(EEXIST);
         }
         match &self.files[n] {
-            FsNode::Dir { .. } if o.write => return Err(EISDIR),
+            FsNode::Dir { .. } if o.write || o.map => return Err(EISDIR),
             FsNode::Dir { .. } => return Ok(self.dir_desc(n)),
             FsNode::File { .. } if o.dir => return Err(ENOTDIR),
             FsNode::File { .. } => {}
@@ -940,6 +1006,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             write: o.write,
             dirty: false,
             failed: self.unseen(n),
+            snapshot: None,
         }))
     }
 
@@ -1269,6 +1336,9 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
     /// no unsynced name change could link again gives its bytes back. `op_close` answers the
     /// error a host file's data met on its way to the device (decisions 4137, 4155).
     pub(super) fn close_file(&mut self, of: OpenFile) -> Result<(), i64> {
+        if let Some(o) = of.snapshot {
+            self.end_storage(o, Monitor::BorrowLiveness);
+        }
         match of.file {
             FileRef::Sim(n) => {
                 let mut freed = 0;
@@ -1846,7 +1916,7 @@ fn host_open(root: &Path, s: &Split<'_>, o: Open) -> Result<Desc, i64> {
     let p = with_slash(base.clone(), s.slash);
     match std::fs::metadata(&p) {
         Ok(_) if o.create && o.excl => Err(EEXIST),
-        Ok(m) if m.is_dir() && o.write => Err(EISDIR),
+        Ok(m) if m.is_dir() && (o.write || o.map) => Err(EISDIR),
         Ok(m) if m.is_dir() => Ok(Desc::HostDir(base)),
         Ok(_) if o.dir => Err(ENOTDIR),
         Ok(_) => host_file(&p, o),
@@ -1867,6 +1937,11 @@ fn host_file(p: &Path, o: Open) -> Result<Desc, i64> {
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o644);
+        // A FIFO with no writer blocks an open, as natively (rt_dev.c `fs_open`); a regular file
+        // ignores `O_NONBLOCK`.
+        if o.map {
+            opts.custom_flags(O_NONBLOCK);
+        }
     }
     let file = opts.open(p).map_err(|e| errno(&e))?;
     // A truncation counts as a write: its close syncs it, as natively.
@@ -1876,6 +1951,7 @@ fn host_file(p: &Path, o: Open) -> Result<Desc, i64> {
         write: o.write,
         dirty: o.trunc,
         failed: false,
+        snapshot: None,
     }))
 }
 

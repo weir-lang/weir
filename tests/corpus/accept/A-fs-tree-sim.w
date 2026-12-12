@@ -60,7 +60,7 @@ fn main[sy: Sys, p: Panic]() -> Int {
                 Err(e) => e
             };
             check(gone, 2, "open a removed file: ENOENT");
-            let bad = match sys_run[sy](op_openat(&d, &f, 64)) {
+            let bad = match sys_run[sy](op_openat(&d, &f, 128)) {
                 Ok(fd) => { sys_run[sy](op_close(fd)); 0 },
                 Err(e) => e
             };
@@ -154,7 +154,7 @@ fn main[sy: Sys, p: Panic]() -> Int {
 //|                 Err(e) => e,
 //|             };
 //|             check(gone, 2, "open a removed file: ENOENT");
-//|             let bad = match sys_run(op_openat(&d, &f, 64)) {
+//|             let bad = match sys_run(op_openat(&d, &f, 128)) {
 //|                 Ok(fd) => {
 //|                     sys_run(op_close(fd));
 //|                     0

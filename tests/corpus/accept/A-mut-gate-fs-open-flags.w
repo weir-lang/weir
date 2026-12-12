@@ -22,7 +22,7 @@ fn main[sy: Sys, p: Panic]() -> Int {
             check(opened[sy](sys_run[sy](op_openat(&d, &f, 5))), 22, "create without write: EINVAL");
             check(opened[sy](sys_run[sy](op_openat(&d, &f, 9))), 22, "trunc without write: EINVAL");
             check(opened[sy](sys_run[sy](op_openat(&d, &f, 19))), 22, "excl without create: EINVAL");
-            check(opened[sy](sys_run[sy](op_openat(&d, &f, 65))), 22, "unknown bit: EINVAL");
+            check(opened[sy](sys_run[sy](op_openat(&d, &f, 129))), 22, "unknown bit: EINVAL");
             check(opened[sy](sys_run[sy](op_openat(&d, &f, 34))), 22, "dir write: EINVAL");
             check(opened[sy](sys_run[sy](op_openat(&d, &f, 36))), 22, "dir create: EINVAL");
             check(opened[sy](sys_run[sy](op_openat(&d, &f, 40))), 22, "dir trunc: EINVAL");

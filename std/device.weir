@@ -164,12 +164,14 @@ pub fn op_connect(ip: u32, port: u16) -> Result<Fd, Int>;
 /// Opens the file or directory `path` names beneath directory `dir` with `flags`: `Ok` of its
 /// descriptor, or `Err` of an errno.
 ///
-/// `flags` are `READ` 1, `WRITE` 2, `CREATE` 4, `TRUNC` 8, `EXCL` 16 and `DIR` 32; another bit,
-/// no access, `DIR` with a write or creation flag, `CREATE` or `TRUNC` without `WRITE`, or
-/// `EXCL` without `CREATE` is `EINVAL`. A created file has mode `0644` under the umask. The path
-/// resolves component by component beneath `dir` and never leaves it: an absolute path, a `..`
-/// above `dir` or a link whose target leaves it is `EXDEV`, its last link followed (R-Path
-/// clause 2). Runners: `sys_run`, `slot_submit` (R-Device clause 9). `openat2(2)` with
+/// `flags` are `READ` 1, `WRITE` 2, `CREATE` 4, `TRUNC` 8, `EXCL` 16, `DIR` 32 and `MAP` 64;
+/// another bit, no access, `DIR` with a write, creation or `MAP` flag, `CREATE` or `TRUNC`
+/// without `WRITE`, `EXCL` without `CREATE`, or `MAP` with `WRITE` is `EINVAL`. A created file
+/// has mode `0644` under the umask. The path resolves component by component beneath `dir` and
+/// never leaves it: an absolute path, a `..` above `dir` or a link whose target leaves it is
+/// `EXDEV`, its last link followed (R-Path clause 2). `MAP` makes the descriptor also hold a
+/// snapshot of the file's bytes as they are at the open, which [`map_bytes`] views (R-Path
+/// clause 6). Runners: `sys_run`, `slot_submit` (R-Device clause 9). `openat2(2)` with
 /// `RESOLVE_BENEATH`, Rust's `OpenOptions::open`.
 #[builtin]
 pub fn op_openat(dir: &Fd, path: &[u8], flags: Int) -> Result<Fd, Int>;
@@ -321,6 +323,19 @@ pub fn op_statat(dir: &Fd, path: &[u8], follow: Int, b: &mut [u8]) -> Result<usi
 /// `fstat(2)`, Rust's `File::metadata`.
 #[builtin]
 pub fn op_fstat(fd: &Fd, b: &mut [u8]) -> Result<usize, Int>;
+
+/// The snapshot descriptor `f` holds when it was opened with `MAP`: the file's bytes as they were
+/// at the open, which no write to the file, by this process or another, a truncation included,
+/// changes while `f` lives, and whose reads never fault; the empty view for any other
+/// descriptor. Safe and quiet: it performs nothing, and the view borrows `f`, so the descriptor
+/// outlives every read of it (R-Path clause 6, R-Loan).
+///
+/// The interpreter copies the file at the open; a native real backend maps it read-only under a
+/// read lease that holds every writer back until the mapping is copied aside, so it copies
+/// nothing unless the file is written while mapped. Rust's `memmap2::Mmap::map`, which is
+/// `unsafe` because another process may change or truncate the file under the mapping.
+#[builtin]
+pub fn map_bytes(f: &Fd) -> &[u8];
 
 /// Copies the target of the link `path` names beneath `dir` into `b`: `Ok` of its length, or
 /// `Err` of an errno.

@@ -39,7 +39,7 @@ use std::buf::{Buf};
 use std::bytes::{contains, ends_with, is_ascii_alphanumeric, put_uint, rfind_byte, starts_with};
 use std::debug::{debug_str};
 use std::error::{ErrorKind};
-use std::fs::{Blocking, Dir, FileType, Fs, LineBlocks, Listing, Reader, cwd};
+use std::fs::{BLOCK_BYTES, Blocking, Dir, FileType, Fs, LineBlocks, Listing, Reader, cwd};
 use std::memfs::{MemFs, root};
 use std::regex::{Regex, escape};
 use std::scan::{count, find};
@@ -312,12 +312,83 @@ struct Found: copy {
     binary: Option<usize>,
 }
 
+// How far a search of one file has got: the lines matched, the bytes searched, and the number of
+// the next line.
+struct Scan: copy {
+    lines: usize,
+    read: usize,
+    first: usize,
+}
+
+// How a file's bytes are reached: read a block at a time, or mapped whole (`Dir::map`), which
+// copies nothing out of the page cache but costs a mapping's set-up and its page tables. A file
+// named on the command line of `MAP_LEAST` bytes or more is mapped, as ripgrep maps one; a file
+// a walk finds never is.
+enum Reading: copy {
+    Streamed,
+    Mapping,
+}
+
+// The least size of a file named on the command line that is mapped rather than read.
+const MAP_LEAST: u64 = 1048576;
+
+// Searches `block`, the file's next bytes of whole lines (but at its end), after `at`: what the
+// search of the file found when it ends here (at a NUL byte, or `Path`'s first match), else
+// `None`, `at` moved past the block.
+fn scan(
+    re: &mut Regex,
+    out: &mut Buf<u8>,
+    c: &Config,
+    path: &[u8],
+    block: &[u8],
+    at: &mut Scan,
+    reading: Reading,
+) -> Option<Found> with Alloc {
+    let size = block.len();
+    let (n, nul) = match reading {
+        // A block read is in the cache: the NUL check comes first, so a binary file's block is
+        // searched only up to it.
+        Streamed => {
+            let nul = find(block, 0, 0);
+            let text = if nul < size { &block[..nul] } else { block };
+            (search(re, out, c, path, text, at.first), nul)
+        },
+        // A mapped block comes from memory in whichever pass reads it first: the search, so the
+        // check reads it from the cache; one holding a NUL byte (once a file) is searched again
+        // up to it, what the first search printed taken back.
+        Mapping => {
+            let mark = out.len();
+            let n = search(re, out, c, path, block, at.first);
+            let nul = find(block, 0, 0);
+            if nul < size {
+                out.truncate(mark);
+                (search(re, out, c, path, &block[..nul], at.first), nul)
+            } else {
+                (n, nul)
+            }
+        },
+    };
+    at.lines +%= n;
+    if nul < size { return Some(Found { lines: at.lines, binary: Some(at.read +% nul) }) };
+    if let Path = c.show { if 0 < n { return Some(Found { lines: at.lines, binary: None }) } };
+    if let Numbered = c.show { at.first +%= count(block, 0, b'\n') };
+    at.read +%= size;
+    None
+}
+
+// `b[lo..hi]` where it is a part of `b`.
+fn piece(b: &[u8], lo: usize, hi: usize) -> &[u8] {
+    if lo <= hi && hi <= b.len() { &b[lo..hi] } else { &b[0..0] }
+}
+
 // What a thread searches with: its own copy of the compiled pattern, whose caches a search
-// writes, its block buffer, the output it has not written yet, and the listings it is not using,
-// one for each directory it is in kept for the next.
+// writes, its block buffer, the size of the blocks a mapped file is searched in, the output it
+// has not written yet, and the listings it is not using, one for each directory it is in kept for
+// the next.
 struct Searcher {
     re: Regex,
     blocks: LineBlocks,
+    chunk: usize,
     out: Buf<u8>,
     lists: Buf<Listing>,
 }
@@ -330,23 +401,72 @@ impl Searcher {
         Alloc,
     {
         self.blocks.restart();
-        let (lines, read, first) = (0usize, 0usize, 1usize);
+        let at = Scan { lines: 0, read: 0, first: 1 };
         loop {
             let Some(block) = self.blocks.next(f)? else {
-                return Ok(Found { lines, binary: None })
+                return Ok(Found { lines: at.lines, binary: None })
             };
-            // What the loop needs of the block is read before the search, which writes `self`.
-            let size = block.len();
-            let nul = find(block, 0, 0);
-            let text = if nul < size { &block[..nul] } else { block };
-            let newlines = if let Numbered = c.show { count(block, 0, b'\n') } else { 0 };
-            let n = search(&mut self.re, &mut self.out, c, path, text, first);
-            lines +%= n;
-            if nul < size { return Ok(Found { lines, binary: Some(read +% nul) }) };
-            if let Path = c.show { if 0 < n { return Ok(Found { lines, binary: None }) } };
-            first +%= newlines;
-            read +%= size
+            if let Some(found) = scan(
+                &mut self.re,
+                &mut self.out,
+                c,
+                path,
+                block,
+                &mut at,
+                Streamed,
+            ) {
+                return Ok(found)
+            }
         }
+    }
+
+    // Searches `all`, a whole file's bytes, as `search_open` searches a file it reads: in blocks
+    // of about `self.chunk` bytes, each cut after a `\n`, so the search and the NUL check of a
+    // block read it while it is in the cache.
+    fn search_bytes(&mut self, c: &Config, path: &[u8], all: &[u8]) -> Found with Alloc {
+        let at = Scan { lines: 0, read: 0, first: 1 };
+        let n = all.len();
+        let lo = 0usize;
+        while lo < n {
+            let end = lo +| self.chunk;
+            let stop = if n <= end {
+                n
+            } else {
+                match rfind_byte(piece(all, lo, end), b'\n') {
+                    Some(i) => lo +% i +% 1,
+                    None => {
+                        let j = find(all, end, b'\n');
+                        if j < n { j +% 1 } else { n }
+                    },
+                }
+            };
+            let block = piece(all, lo, stop);
+            if let Some(found) = scan(
+                &mut self.re,
+                &mut self.out,
+                c,
+                path,
+                block,
+                &mut at,
+                Mapping,
+            ) {
+                return found
+            };
+            lo = stop
+        };
+        Found { lines: at.lines, binary: None }
+    }
+
+    // Searches the file `name` of `dir`, printed as `path`, read a block at a time.
+    fn search_read(
+        &mut self,
+        c: &Config,
+        dir: &Dir,
+        name: &[u8],
+        path: &[u8],
+    ) -> Result<Found, ErrorKind> with Fs, Alloc {
+        let f = dir.open(name)?;
+        self.search_open(c, path, &f)
     }
 
     // Searches the file `name` of `dir`, printed as `path`: what `c.show` prints for it goes to
@@ -358,14 +478,21 @@ impl Searcher {
         dir: &Dir,
         name: &[u8],
         path: &[u8],
+        reading: Reading,
     ) -> Result<Bool, ErrorKind> with Fs, Alloc {
         if let Files = c.show {
             self.out.extend_from_bytes(path);
             self.out.push(b'\n');
             return Ok(true)
         };
-        let f = dir.open(name)?;
-        let found = self.search_open(c, path, &f)?;
+        let found = match reading {
+            Streamed => self.search_read(c, dir, name, path)?,
+            Mapping => match dir.map(name) {
+                Ok(m) => self.search_bytes(c, path, m.bytes()),
+                // A file the device will not map (`Dir::map`'s refusals) is read instead.
+                Err(_) => self.search_read(c, dir, name, path)?,
+            },
+        };
         if found.lines == 0 { return Ok(false) };
         match (c.show, found.binary) {
             (Count, None) => {
@@ -1068,7 +1195,7 @@ fn read_text(dir: &Dir, name: &[u8]) -> Buf<u8> with Fs, Alloc {
 // entries of a directory another thread listed, handed over with the directory itself.
 enum Work {
     Beneath,
-    File,
+    File(Reading),
     Part(Arc<Dir>, Listing),
 }
 
@@ -1422,7 +1549,7 @@ fn step(
             },
         }
     };
-    match s.search_file(c, &*f.dir, name, &path[..]) {
+    match s.search_file(c, &*f.dir, name, &path[..], Streamed) {
         Ok(true) => {
             let _ = sh.matched.fetch_add(1, SeqCst);
         },
@@ -1479,7 +1606,7 @@ fn work(c: &Config, sh: &Shared) with Sys, Fs, Tasks, Lock, Alloc, Panic, Stdout
         Reads => LineBlocks::new(),
         Lists => LineBlocks::with_block(2),
     };
-    let s = Searcher { re, blocks, out: Buf::new(), lists: Buf::new() };
+    let s = Searcher { re, blocks, chunk: BLOCK_BYTES, out: Buf::new(), lists: Buf::new() };
     let ig = Ignore { known: Buf::new(), chain: Buf::new() };
     let path: Buf<u8> = Buf::new();
     let stack = Stack { top: None };
@@ -1518,8 +1645,8 @@ fn work(c: &Config, sh: &Shared) with Sys, Fs, Tasks, Lock, Alloc, Panic, Stdout
                 }
             },
             Part(dir, entries) => stack.push(dir, entries, at.len(), ig.chain.len(), 0),
-            File => {
-                match s.search_file(c, &*sh.top, &at[..], &at[..]) {
+            File(reading) => {
+                match s.search_file(c, &*sh.top, &at[..], &at[..], reading) {
                     Ok(true) => {
                         let _ = sh.matched.fetch_add(1, SeqCst);
                     },
@@ -1557,14 +1684,18 @@ fn first_jobs(c: &mut Config, sh: &Shared) with Fs, Lock, Alloc {
     };
     let one = c.paths.len() == 1;
     while let Some(path) = c.paths.pop() {
-        let tree = is_top(&path[..])
-            || match sh.top.metadata(&path[..]) {
-                Ok(m) => m.is_dir(),
-                Err(_) => false,
-            };
+        let (tree, reading) = if is_top(&path[..]) {
+            (true, Streamed)
+        } else {
+            match sh.top.metadata(&path[..]) {
+                Ok(m) if m.is_dir() => (true, Streamed),
+                Ok(m) if MAP_LEAST <= m.len() => (false, Mapping),
+                Ok(_) | Err(_) => (false, Streamed),
+            }
+        };
         if one && !tree { c.naming = Bare };
         sh.queue(Job {
-            work: if tree { Beneath } else { File },
+            work: if tree { Beneath } else { File(reading) },
             path,
             chain: Buf::new(),
             below: None,
@@ -1732,10 +1863,10 @@ fn a_pattern_that_reaches_a_line_end_is_searched_by_the_line() with Alloc, Panic
     expect_search(b"[^x]", Count, text, b"2")
 }
 
-// A file with a NUL byte: the lines before it are searched, a count leaves the file out and a
-// printed match is followed by the warning.
-#[test]
-fn a_binary_file_is_cut_at_its_first_nul() with Alloc, Loopback, Panic, Free {
+// A file with a NUL byte, read in blocks of 4 bytes or mapped and searched in blocks of about
+// 4: the lines before it are searched, a count leaves the file out and a printed match is
+// followed by the warning.
+fn expect_binary_cut(reading: Reading) with Alloc, Loopback, Panic, Free {
     with MemFs(slots()) {
         let d = root().expect("no root");
         d.write_all(b"bin", b"one\ntwo\n\x00two\n").expect("cannot write bin");
@@ -1757,11 +1888,15 @@ fn a_binary_file_is_cut_at_its_first_nul() with Alloc, Loopback, Panic, Free {
         let s = Searcher {
             re,
             blocks: LineBlocks::with_block(4),
+            chunk: 4,
             out: Buf::new(),
             lists: Buf::new(),
         };
-        assert_eq(s.search_file(&c, &d, b"bin", b"bin").expect("cannot search bin"), true);
-        assert_eq(s.search_file(&c, &d, b"txt", b"txt").expect("cannot search txt"), true);
+        let searched = |s: &mut Searcher, c: &Config, name: &[u8]| -> Bool {
+            s.search_file(c, &d, name, name, reading).expect("cannot search")
+        };
+        assert_eq(searched(&mut s, &c, b"bin"), true);
+        assert_eq(searched(&mut s, &c, b"txt"), true);
         assert_eq(
             debug_str(&s.out[..]),
             debug_str(
@@ -1770,10 +1905,20 @@ fn a_binary_file_is_cut_at_its_first_nul() with Alloc, Loopback, Panic, Free {
         );
         c.show = Count;
         s.out.clear();
-        assert_eq(s.search_file(&c, &d, b"bin", b"bin").expect("cannot count bin"), false);
-        assert_eq(s.search_file(&c, &d, b"txt", b"txt").expect("cannot count txt"), true);
+        assert_eq(searched(&mut s, &c, b"bin"), false);
+        assert_eq(searched(&mut s, &c, b"txt"), true);
         assert_eq(debug_str(&s.out[..]), debug_str(b"txt:1\n"))
     }
+}
+
+#[test]
+fn a_binary_file_is_cut_at_its_first_nul() with Alloc, Loopback, Panic, Free {
+    expect_binary_cut(Streamed)
+}
+
+#[test]
+fn a_mapped_binary_file_is_cut_at_its_first_nul() with Alloc, Loopback, Panic, Free {
+    expect_binary_cut(Mapping)
 }
 
 // The name at the end of `path`.

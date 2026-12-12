@@ -108,7 +108,8 @@ static inline void weir_dev_put_le(uint8_t *b, int at, int w, uint64_t v) {
  *   CWD                 (none)                the working directory, opened as a directory
  *   PREOPEN             buf/len=name          a new descriptor of the directory handed under
  *                                             `name` (`weir_dev_preopen`); ENOENT for another
- *   OPENAT              fd=dir, buf/len=path, x=flags (WEIR_DEV_O_*)  fd (cloexec)
+ *   OPENAT              fd=dir, buf/len=path, x=flags (WEIR_DEV_O_*)  fd (cloexec); with
+ *                                             WEIR_DEV_O_MAP a mapping descriptor (`fs_map`)
  *   MKDIRAT, REMOVEAT   fd=dir, buf/len=path  0
  *   RENAMEAT            fd=dir, buf/len=from, buf2/len2=to  0
  *   SIZE                fd                    the file's length
@@ -163,21 +164,42 @@ enum {
   WEIR_DEV_O_TRUNC = 8,
   WEIR_DEV_O_EXCL = 16,
   WEIR_DEV_O_DIR = 32,
+  /* A snapshot of the file's bytes the descriptor holds, which `weir_dev_map_bytes` views
+   * (R-Path clause 6); with READ alone. */
+  WEIR_DEV_O_MAP = 64,
 };
 
 /* Whether OPENAT's flags `f` lie in their domain (R-Path clause 2): no unknown bit, an access,
- * DIR with no write, CREATE or TRUNC only with WRITE, EXCL only with CREATE; else EINVAL. */
+ * DIR with no write or MAP, CREATE or TRUNC only with WRITE, EXCL only with CREATE, MAP never
+ * with WRITE; else EINVAL. */
 static inline int weir_dev_open_flags_ok(int64_t f) {
   int64_t all = WEIR_DEV_O_READ | WEIR_DEV_O_WRITE | WEIR_DEV_O_CREATE | WEIR_DEV_O_TRUNC |
-                WEIR_DEV_O_EXCL | WEIR_DEV_O_DIR;
+                WEIR_DEV_O_EXCL | WEIR_DEV_O_DIR | WEIR_DEV_O_MAP;
   if (f & ~all) return 0;
   if (f & WEIR_DEV_O_DIR) {
-    return !(f & (WEIR_DEV_O_WRITE | WEIR_DEV_O_CREATE | WEIR_DEV_O_TRUNC | WEIR_DEV_O_EXCL));
+    return !(f & (WEIR_DEV_O_WRITE | WEIR_DEV_O_CREATE | WEIR_DEV_O_TRUNC | WEIR_DEV_O_EXCL |
+                  WEIR_DEV_O_MAP));
   }
   if (!(f & (WEIR_DEV_O_READ | WEIR_DEV_O_WRITE))) return 0;
   if ((f & (WEIR_DEV_O_CREATE | WEIR_DEV_O_TRUNC)) && !(f & WEIR_DEV_O_WRITE)) return 0;
+  if ((f & WEIR_DEV_O_MAP) && (f & WEIR_DEV_O_WRITE)) return 0;
   return !(f & WEIR_DEV_O_EXCL) || (f & WEIR_DEV_O_CREATE);
 }
+
+/* The file systems whose files a MAP open takes, by `statfs`'s `f_type`: ext2/3/4, btrfs, XFS,
+ * tmpfs, F2FS and bcachefs, local ones whose every writer opens the file through the kernel that
+ * breaks the lease (`fs_map`); any other is EOPNOTSUPP. The interpreter's `files::lease::LOCAL_FS`
+ * lists the same (`local_file_systems_match_rt_dev`). */
+#define WEIR_DEV_MAP_FS(F) F(0xEF53) F(0x9123683E) F(0x58465342) F(0x01021994) F(0xF2F52010) F(0xCA451A4E)
+
+/* The mappings alive at once (`fs_map`'s slots); the next MAP open is EMFILE. The interpreter
+ * counts its host snapshots against the same (`files::lease::MAP_SLOTS`). */
+#define WEIR_DEV_MAP_SLOTS 256
+
+/* A MAP open needs the address space of its mapping and of the copy a writer's break makes, this
+ * many times its length, below `RLIMIT_AS` (`map_affordable`; the interpreter's
+ * `files::lease::AS_COPIES`). */
+#define WEIR_DEV_MAP_AS_COPIES 2
 
 /* The file system's ops, which the real backends run on their file pool (decision 4134) and a
  * thread with no worker runs as a blocking call. A CLOSE joins them when it brings a file's data
@@ -360,6 +382,14 @@ const char *weir_dev_backend(void);
  * 3): opens it now, so PREOPEN answers a new descriptor of it whatever the working directory
  * becomes. Before the first op; 0, EEXIST for a name already handed, or the open's errno. */
 int weir_dev_preopen(const char *name, size_t n, const char *path);
+
+/* The snapshot a real backend's MAP descriptor `fd` holds (R-Path clause 6): its address, its
+ * length in `*len`; an empty one for any other descriptor. */
+const uint8_t *weir_dev_map_bytes(int64_t fd, uint64_t *len);
+
+/* A SIGBUS at `addr`: 1 when it lies in a mapping, whose pages from there on now read zeros and
+ * whose close answers EIO (the residual of `fs_map`'s lease), else 0. Async-signal-safe. */
+int weir_dev_map_fault(void *addr);
 
 /* `weir build --confine` (docs/systems.md §26): pins the real backend to epoll, then
  * PR_SET_NO_NEW_PRIVS, the Landlock domain and the seccomp filter for the root authority `held`

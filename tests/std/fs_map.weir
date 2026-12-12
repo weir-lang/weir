@@ -1,0 +1,49 @@
+// `Dir::map` (R-Path clause 6): a mapped file's bytes are the file's at the map, and stay so
+// through a rewrite, a truncation and a removal of the file, while a read of the file sees each;
+// an empty file maps to an empty view, a directory is `IsADirectory` and a missing file
+// `NotFound`. Two maps of one file are two snapshots.
+use std::bytes::{starts_with};
+use std::error::{ErrorKind};
+use std::fs::{Dir, Fs};
+use std::memfs::{MemFs, MemTree, root};
+use std::test::{assert_eq, assert_ok};
+
+// The kind `map` fails with for `path`, or `None` when it maps.
+fn refused(d: &Dir, path: &[u8]) -> Option<ErrorKind> with Fs {
+    match d.map(path) {
+        Ok(_) => None,
+        Err(e) => Some(e),
+    }
+}
+
+fn on_memfs() with MemTree, Alloc portable, Panic {
+    let d = root().expect("the tree's root");
+    assert_ok(d.write_all(b"f", b"first\nsecond\n"));
+    let m = assert_ok(d.map(b"f"));
+    assert_ok(d.write_all(b"f", b"third\n"));
+    let n = assert_ok(d.map(b"f"));
+    assert_eq(m.bytes().len(), 13);
+    assert_eq(starts_with(m.bytes(), b"first\nsecond\n"), true);
+    assert_eq(starts_with(n.bytes(), b"third\n"), true);
+    match d.truncate(b"f") {
+        Ok(w) => assert_ok(w.close()),
+        Err(_) => panic("cannot truncate f"),
+    };
+    assert_eq(assert_ok(assert_ok(d.open(b"f")).size()), 0);
+    assert_ok(d.remove(b"f"));
+    assert_eq(starts_with(m.bytes(), b"first\nsecond\n"), true);
+    assert_eq(n.bytes().len(), 6);
+    assert_ok(d.write_all(b"empty", b""));
+    assert_eq(assert_ok(d.map(b"empty")).bytes().len(), 0);
+    assert_ok(d.mkdir(b"sub"));
+    assert_eq(refused(&d, b"sub"), Some(IsADirectory));
+    assert_eq(refused(&d, b"missing"), Some(NotFound));
+}
+
+fn main() -> Int with Alloc, Loopback, Panic {
+    with MemFs(slots()) { on_memfs() };
+    0
+}
+
+//> outcome: value 0
+//> trace:

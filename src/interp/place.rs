@@ -1320,6 +1320,15 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         Ok(o)
     }
 
+    /// A `Bytes` object holding `b`, a `MAP` open's snapshot (R-Path clause 6), which counts its
+    /// length against `MAX_MEMORY`; its maker paid for the copy.
+    pub(super) fn new_snapshot(&mut self, b: Vec<u8>) -> Id {
+        let o = self.new_obj(ObjKind::Bytes, Vec::new(), Vec::new(), None);
+        self.mem += b.len();
+        self.objs[o].filled(b);
+        o
+    }
+
     /// `o`'s destructor ran or a consumer took its contents (`match`, an unwrap, `gen_free`):
     /// it is destroyed, and what is left of its contents is freed.
     pub(super) fn consumed(&mut self, o: Id) {

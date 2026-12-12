@@ -6,6 +6,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <signal.h>
+#include <malloc.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -695,8 +696,30 @@ static void *rt_malloc(size_t n) {
     return p;
 }
 
+// glibc starts with blocks of 128 KiB and up mapped and a free top of the heap over 128 KiB given
+// back, and raises both only after freeing a mapped block, to that block's size, never past
+// 32 MiB: a program that makes and frees blocks of one size (a `Regex`'s 2 MiB lazy DFA caches)
+// maps and unmaps them every time, and faults their pages in again. Starting at glibc's own
+// ceiling keeps such blocks in the heap (decision 14221).
+#define RT_MMAP_THRESHOLD ((int)32 << 20)
+#define RT_TRIM_THRESHOLD ((int)64 << 20)
+
+__attribute__((constructor)) static void rt_malloc_thresholds(void) {
+    mallopt(M_MMAP_THRESHOLD, RT_MMAP_THRESHOLD);
+    mallopt(M_TRIM_THRESHOLD, RT_TRIM_THRESHOLD);
+}
+
 // What `malloc` aligns every block to: glibc's `MALLOC_ALIGNMENT` on x86-64 (2 * sizeof(size_t)).
 #define MALLOC_ALIGN 16
+
+// A root block of no bytes at alignment `align` (at most 4096, W-Align): the address
+// `max(align, MALLOC_ALIGN)`, non-null, aligned as a block of that layout is and no more, where
+// the interpreter puts a root block's base (decision 3871), and below the lowest address Linux
+// maps (`vm.mmap_min_addr`, 64 KiB), so no heap block is there. Nothing is read or written
+// through it: it holds no byte.
+#define ZERO_BLOCK_MAX 4096
+#define ZERO_BLOCK(align) ((void *)(uintptr_t)((align) > MALLOC_ALIGN ? (align) : MALLOC_ALIGN))
+#define IS_ZERO_BLOCK(p) ((uintptr_t)(p) <= ZERO_BLOCK_MAX)
 
 // `n` bytes aligned to `align` past `MALLOC_ALIGN` (a power of two) by `posix_memalign`, as
 // Rust's `System` allocator does (it prefers it to `aligned_alloc`, whose supported alignments and
@@ -1075,7 +1098,9 @@ static inline int chunk_keep(void *p, int cls, uint64_t size);
 // never wrapping to a small block. A frame chunk's size is first served from the chunk cache,
 // which `weir_rt_heap_free` fills: a frame chunk through a user `Alloc` forwarding to the root
 // is one per suspending recursive call, and `malloc(2048)` is past glibc's per-thread cache.
-// A request below a chunk's size tests nothing more than it did before the cache.
+// A request below a chunk's size tests nothing more than it did before the cache. A block of no
+// bytes (an empty `Buf`'s) is no heap block but the address `ZERO_BLOCK` names, still counted as
+// an allocation (decision 14224).
 void *weir_rt_heap_alloc(uint64_t size, uint64_t align) {
     void *p;
     if (__builtin_expect(size >= ((uint64_t)1 << FRAME_CHUNK_LOG), 0)) {
@@ -1084,7 +1109,12 @@ void *weir_rt_heap_alloc(uint64_t size, uint64_t align) {
             goto counted;
         }
     }
-    p = rt_alloc_aligned(size ? (size_t)size : 8, (size_t)align);
+    if (size == 0) {
+        p = ZERO_BLOCK(align);
+        alloc_count++;
+        goto counted;
+    }
+    p = rt_alloc_aligned((size_t)size, (size_t)align);
 counted:
     if (alloc_count_path) heap_live++;
     return p;
@@ -1102,6 +1132,7 @@ void weir_rt_heap_free(void *p) {
         && chunk_keep(p, 0, (uint64_t)1 << FRAME_CHUNK_LOG)) {
         return;
     }
+    if (IS_ZERO_BLOCK(p)) return;
     free(p);
 }
 
@@ -1114,8 +1145,13 @@ void weir_rt_heap_free(void *p) {
 // `MALLOC_ALIGN` (`realloc_raw`'s alignment operand, decision 9560) is `realloc`ed too and moved
 // to a fresh aligned block, a second copy, only where `realloc` left it misaligned; Rust's
 // `System::realloc` always takes the fresh block, a full copy where `mremap` copies nothing. A
-// count past `PTRDIFF_MAX` fails as in `rt_malloc`.
+// count past `PTRDIFF_MAX` fails as in `rt_malloc`. A block of no bytes is no heap block: its
+// growth is a fresh one.
 void *weir_rt_heap_realloc(void *p, uint64_t old, uint64_t size, uint64_t align) {
+    if (old == 0) {
+        if (size > PTRDIFF_MAX) weir_rt_halt("out of memory");
+        return rt_alloc_aligned((size_t)size, (size_t)align);
+    }
     void *q = size <= PTRDIFF_MAX ? realloc(p, size ? (size_t)size : 8) : NULL;
     if (!q) weir_rt_halt("out of memory");
     if (align > MALLOC_ALIGN && ((uintptr_t)q & (uintptr_t)(align - 1)) != 0) {
@@ -3878,6 +3914,7 @@ typedef struct WeirDesc {
     // A socket's label: the label of the `Loopback` completion that made it (R-Device clause 14),
     // -1 when none did; a server half takes its listener's until an accept hands it out.
     int64_t label;
+    WeirBytes snap;        // a MAP open's snapshot of its file (R-Path clause 6)
 } WeirDesc;
 
 static WeirDesc *descs = NULL;
@@ -3922,9 +3959,14 @@ static int64_t desc_new(int64_t kind) {
     return 3 + ndescs++;
 }
 
+// A MAP descriptor of the simulated device carries this bit, so `weir_rt_map_bytes` on a real
+// backend tells a `Loopback` one from the kernel's descriptor of the same number (no Weir code
+// reads a descriptor's number).
+#define SIM_MAP_TAG (INT64_C(1) << 40)
+
 // The open descriptor `fd` names, or null for a closed or unknown one.
 static WeirDesc *desc_open(int64_t fd) {
-    int64_t i = fd - 3;
+    int64_t i = (fd & ~SIM_MAP_TAG) - 3;
     if (i < 0 || i >= ndescs || descs[i].kind == DESC_CLOSED) return NULL;
     return &descs[i];
 }
@@ -4772,7 +4814,7 @@ static int sim_open(const WeirPending *p, int64_t *val) {
     if ((f & WEIR_DEV_O_CREATE) && (f & WEIR_DEV_O_EXCL)) return EEXIST;
     SimNode *x = &fs_nodes[n];
     if (x->kind == SIM_DIR) {
-        if (f & WEIR_DEV_O_WRITE) return EISDIR;
+        if (f & (WEIR_DEV_O_WRITE | WEIR_DEV_O_MAP)) return EISDIR;
         *val = desc_dir(n);
         return 0;
     }
@@ -4785,6 +4827,11 @@ static int sim_open(const WeirPending *p, int64_t *val) {
         fs_stamp(n);
     }
     *val = desc_file(n, f);
+    if (f & WEIR_DEV_O_MAP) {
+        // The snapshot is the file's bytes now, whatever later writes do (R-Path clause 6).
+        if (x->data.len) bytes_append(&desc_of(*val)->snap, x->data.p, x->data.len);
+        *val |= SIM_MAP_TAG;
+    }
     return 0;
 }
 
@@ -5057,8 +5104,29 @@ static void close_desc(int64_t fd) {
         // A close of a file written through since its last sync syncs it first (decision 4508).
         if (d->dirty) fs_synced(x);
         x->opens--;
+        bytes_free(&d->snap);
         fs_reclaim(d->node);
     }
+}
+
+// `map_bytes(f)` (R-Path clause 6): the snapshot MAP descriptor `*f` holds, its length in
+// `*len`; the empty view for any other descriptor. A simulated one carries SIM_MAP_TAG; its
+// snapshot stays where it is until its close, which no view outlives (R-Loan), so only the
+// lookup takes the lock.
+const uint8_t *weir_rt_map_bytes(const int64_t *f, uint64_t *len) {
+    static const uint8_t none[1];
+    int64_t fd = *f;
+    if (fd & SIM_MAP_TAG) {
+        rt_enter();
+        const WeirDesc *d = desc_open(fd);
+        const uint8_t *p = d && d->snap.len ? d->snap.p : none;
+        *len = d ? (uint64_t)d->snap.len : 0;
+        rt_leave();
+        return p;
+    }
+    if (dev_real) return weir_dev_map_bytes(fd, len);
+    *len = 0;
+    return none;
 }
 
 // Whether `p` completes now (the interpreter's `enabled_on`): an accept needs a queued server
@@ -6712,6 +6780,8 @@ static void on_fault(int sig, siginfo_t *si, void *ctx) {
     (void)ctx;
     uintptr_t at = (uintptr_t)si->si_addr;
     // `si_addr` is an address only in a fault the kernel raised (`si_code > 0`).
+    // A truncated file's page under a mapping whose lease the kernel broke (rt_dev.c `fs_map`).
+    if (sig == SIGBUS && si->si_code > 0 && weir_dev_map_fault(si->si_addr)) return;
     if (si->si_code > 0 && guard_main && guard_lo == guard_hi) guard_read_main();
     // A thread overflowing while another halts (or overflows) pauses until that one's `_exit`.
     if (si->si_code > 0 && at >= guard_lo && at < guard_hi) halt_now("stack overflow");

@@ -475,6 +475,21 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 let n = usize::try_from(int_arg(&n)?).map_or(1, |n| n.max(1));
                 usize_val((n - addr % n) % n)
             }
+            BytesOp::MapBytes => {
+                let [f] = arr(vals)?;
+                let f = self.fd_of(&f)?;
+                match &self.fds[f] {
+                    Desc::File(OpenFile {
+                        snapshot: Some(o), ..
+                    }) => {
+                        let o = *o;
+                        let len = self.objs[o].bytes.len();
+                        let a = Access::unstamped(false);
+                        Value::Ref(Rc::new(Place::at(Root::Span(o, 0, len))), a)
+                    }
+                    _ => self.static_bytes(&[]),
+                }
+            }
         };
         Ok(Mode::Ret(v))
     }

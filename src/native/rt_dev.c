@@ -32,11 +32,13 @@
 #include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/sysmacros.h>
+#include <sys/vfs.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -572,6 +574,327 @@ static int fs_parent(int dir, FsPath *p, int *out, int *owned) {
   return 0;
 }
 
+/* ---- MAP (R-Path clause 6, systems.md §11.14) ----
+ * A MAP open's descriptor holds a snapshot of its file's bytes: the file mapped read-only, under
+ * a read lease the descriptor takes first. While the lease is held no process opens the file for
+ * writing or truncates it: one that tries makes the kernel signal the holder (MAP_SIGNAL, its
+ * `si_fd` the descriptor; SIGIO, with none, when the signal cannot be queued) and wait, and
+ * `map_break_slot` copies the mapping into private memory at the same address before it releases
+ * the lease, so the bytes stay those of the open whatever the writer then does, and no read of
+ * them faults. A copy that finds no memory keeps the lease, so the writer waits for the close.
+ * The open refuses a file whose copy the process could not pay for then (`map_affordable`). The
+ * residual is a writer the kernel lets through once `fs.lease-break-time` (45 s by default) has
+ * passed with no release, which takes a process that ran no handler, or held a mapping it could
+ * not copy, that long: a page the writer truncated then reads zeros (`weir_dev_map_fault`) and the
+ * close answers EIO.
+ *
+ * A slot's `state` moves SETUP → LEASED → (COPYING → COPIED or HELD) → CLOSING under its owner and
+ * the handlers: a break during SETUP makes it BROKEN, which fails the open with EAGAIN; a handler
+ * touches a slot only from SETUP or LEASED, and the close waits out a COPYING one, so the copy
+ * never reads an unmapped range and no stale signal releases a reused descriptor's lease. */
+enum { MAP_SLOTS = WEIR_DEV_MAP_SLOTS };
+
+/* A ThreadSanitizer build defers a signal until its thread leaves the interceptor it is in, so
+ * a writer the program itself starts waits out `lease-break-time` on its own lease: no MAP there. */
+#if defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define MAP_UNDER_TSAN 1
+#endif
+#endif
+#ifndef MAP_UNDER_TSAN
+#define MAP_UNDER_TSAN 0
+#endif
+enum {
+  MAP_FREE,
+  MAP_SETUP,
+  MAP_LEASED,
+  MAP_COPYING,
+  MAP_COPIED,
+  MAP_HELD, /* the copy found no memory: the lease stays until the close */
+  MAP_BROKEN,
+  MAP_CLOSING,
+};
+
+/* The page size, read at the first MAP open, so the signal handlers make no call for it. */
+static size_t g_map_page;
+
+typedef struct {
+  int key;      /* the descriptor plus one; 0 for a free slot */
+  int state;    /* MAP_* */
+  int torn;     /* a SIGBUS gave a page of it zeros (`weir_dev_map_fault`) */
+  uint8_t *base; /* the mapping, null for an empty file */
+  size_t len;   /* the file's length at the open */
+} MapSlot;
+
+static MapSlot g_maps[MAP_SLOTS];
+static const uint8_t g_map_none[1];
+/* The slots in use: none, the common case, lets every close skip the slots (`map_close`). */
+static int g_map_live;
+
+#define MAP_SIGNAL (SIGRTMIN + 4)
+
+/* `len` rounded up to whole pages: what a mapping of `len` bytes spans. */
+static size_t map_span(size_t len) {
+  size_t page = __atomic_load_n(&g_map_page, __ATOMIC_RELAXED);
+  return (len + page - 1) & ~(page - 1);
+}
+
+/* The slot of mapping descriptor `fd`, or null. Async-signal-safe. */
+static MapSlot *map_slot_of(int64_t fd) {
+  if (fd < 0 || fd >= INT_MAX || !__atomic_load_n(&g_map_live, __ATOMIC_ACQUIRE)) return NULL;
+  for (int i = 0; i < MAP_SLOTS; i++) {
+    if (__atomic_load_n(&g_maps[i].key, __ATOMIC_ACQUIRE) == (int)fd + 1) return &g_maps[i];
+  }
+  return NULL;
+}
+
+/* The copy that keeps a snapshot when a writer breaks the lease: private pages holding the
+ * mapping's bytes, moved over it in one `mremap`, so a read beside it sees the bytes before or
+ * after and never a hole. 0, or -1 when no memory was found. */
+static int map_copy(MapSlot *s) {
+  if (!s->base) return 0;
+  size_t span = map_span(s->len);
+  void *copy = mmap(NULL, span, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (copy == MAP_FAILED) return -1;
+  memcpy(copy, s->base, s->len);
+  if (mprotect(copy, span, PROT_READ) != 0 ||
+      mremap(copy, span, span, MREMAP_MAYMOVE | MREMAP_FIXED, s->base) == MAP_FAILED) {
+    munmap(copy, span);
+    return -1;
+  }
+  return 0;
+}
+
+/* A writer waits on slot `s`'s lease, of descriptor `fd`. A slot still in SETUP is BROKEN (its
+ * open fails) and its lease released; a LEASED one is copied, then its lease released, or HELD,
+ * its lease kept, when the copy found no memory. Any other is left alone. Async-signal-safe. */
+static void map_break_slot(MapSlot *s, int fd) {
+  int st = MAP_SETUP;
+  if (__atomic_compare_exchange_n(&s->state, &st, MAP_BROKEN, 0, __ATOMIC_ACQ_REL,
+                                  __ATOMIC_ACQUIRE)) {
+    fcntl(fd, F_SETLEASE, F_UNLCK);
+  } else if (st == MAP_LEASED && __atomic_compare_exchange_n(&s->state, &st, MAP_COPYING, 0,
+                                                            __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+    if (map_copy(s) == 0) {
+      __atomic_store_n(&s->state, MAP_COPIED, __ATOMIC_RELEASE);
+      fcntl(fd, F_SETLEASE, F_UNLCK);
+    } else {
+      __atomic_store_n(&s->state, MAP_HELD, __ATOMIC_RELEASE);
+    }
+  }
+}
+
+/* MAP_SIGNAL: a writer waits on the lease of `si_fd`. */
+static void map_break(int sig, siginfo_t *si, void *ctx) {
+  (void)sig;
+  (void)ctx;
+  int saved = errno;
+  MapSlot *s = map_slot_of(si->si_fd);
+  if (s) map_break_slot(s, si->si_fd);
+  errno = saved;
+}
+
+/* SIGIO: what the kernel sends instead of MAP_SIGNAL when that cannot be queued (the user's
+ * RLIMIT_SIGPENDING reached), naming no descriptor, so every slot is broken. */
+static void map_break_all(int sig) {
+  (void)sig;
+  int saved = errno;
+  for (int i = 0; i < MAP_SLOTS; i++) {
+    int key = __atomic_load_n(&g_maps[i].key, __ATOMIC_ACQUIRE);
+    if (key) map_break_slot(&g_maps[i], key - 1);
+  }
+  errno = saved;
+}
+
+static pthread_once_t g_map_once = PTHREAD_ONCE_INIT;
+
+static void map_signal_init(void) {
+  struct sigaction sa;
+  memset(&sa, 0, sizeof sa);
+  sa.sa_sigaction = map_break;
+  sa.sa_flags = SA_SIGINFO | SA_RESTART;
+  sigemptyset(&sa.sa_mask);
+  sigaction(MAP_SIGNAL, &sa, NULL);
+  memset(&sa, 0, sizeof sa);
+  sa.sa_handler = map_break_all;
+  sa.sa_flags = SA_RESTART;
+  sigemptyset(&sa.sa_mask);
+  sigaction(SIGIO, &sa, NULL);
+}
+
+/* Whether `statfs`'s `f_type` names a file system MAP takes (WEIR_DEV_MAP_FS). */
+static int map_local(int64_t type) {
+#define MAP_FS_IS(t) || type == (t)
+  return 0 WEIR_DEV_MAP_FS(MAP_FS_IS);
+#undef MAP_FS_IS
+}
+
+/* The text of the small file `path` (a /proc or cgroup file) in `b`, NUL-terminated; 0, or -1. */
+static int map_text(const char *path, char *b, size_t cap) {
+  int fd = open(path, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return -1;
+  ssize_t n = read(fd, b, cap - 1);
+  close(fd);
+  if (n < 0) return -1;
+  b[n] = '\0';
+  return 0;
+}
+
+/* The number after `key` in the text `b` (`/proc/meminfo`, `/proc/self/status`), or -1. */
+static int64_t map_field(const char *b, const char *key) {
+  const char *at = strstr(b, key);
+  return at ? strtoll(at + strlen(key), NULL, 10) : -1;
+}
+
+/* Whether the process can pay now for a copy of a mapping of `len` bytes (WEIR_DEV_MAP_AS_COPIES):
+ * the copy's pages fit below the memory limit of each cgroup v2 above the process (`memory.max`
+ * less `memory.current`), its address space with the mapping and the copy fits `RLIMIT_AS`, and
+ * under `vm.overcommit_memory` 2 the copy fits `CommitLimit` less `Committed_AS`. */
+static int map_affordable(size_t len) {
+  static _Thread_local char b[4096];
+  static _Thread_local char path[PATH_MAX];
+  uint64_t span = map_span(len);
+  struct rlimit rl;
+  if (getrlimit(RLIMIT_AS, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY &&
+      map_text("/proc/self/status", b, sizeof b) == 0) {
+    int64_t vm = map_field(b, "VmSize:");
+    if (vm < 0 || (uint64_t)vm * 1024 + WEIR_DEV_MAP_AS_COPIES * span > rl.rlim_cur) return 0;
+  }
+  if (map_text("/proc/sys/vm/overcommit_memory", b, sizeof b) == 0 && b[0] == '2' &&
+      map_text("/proc/meminfo", b, sizeof b) == 0) {
+    int64_t limit = map_field(b, "CommitLimit:"), used = map_field(b, "Committed_AS:");
+    if (limit < 0 || used < 0 || used > limit || (uint64_t)(limit - used) * 1024 < span) return 0;
+  }
+  if (map_text("/proc/self/cgroup", b, sizeof b) != 0 || strncmp(b, "0::", 3) != 0) return 1;
+  size_t n = strcspn(b + 3, "\n");
+  if (snprintf(path, sizeof path, "/sys/fs/cgroup%.*s", (int)n, b + 3) >= (int)sizeof path) return 1;
+  for (size_t end = strlen(path); end > strlen("/sys/fs/cgroup");) {
+    char max[64], cur[64];
+    path[end] = '\0';
+    size_t room = sizeof path - end;
+    snprintf(path + end, room, "/memory.max");
+    int known = map_text(path, max, sizeof max) == 0 && strncmp(max, "max", 3) != 0;
+    snprintf(path + end, room, "/memory.current");
+    if (known && map_text(path, cur, sizeof cur) == 0) {
+      uint64_t m = strtoull(max, NULL, 10), c = strtoull(cur, NULL, 10);
+      if (c > m || m - c < span) return 0;
+    }
+    path[end] = '\0';
+    char *slash = strrchr(path, '/');
+    end = slash ? (size_t)(slash - path) : 0;
+  }
+  return 1;
+}
+
+/* Frees slot `s`, unmapping what it maps. */
+static void map_free(MapSlot *s) {
+  if (s->base) munmap(s->base, map_span(s->len));
+  s->base = NULL;
+  s->len = 0;
+  s->torn = 0;
+  __atomic_store_n(&s->state, MAP_FREE, __ATOMIC_RELAXED);
+  __atomic_store_n(&s->key, 0, __ATOMIC_RELEASE);
+  __atomic_sub_fetch(&g_map_live, 1, __ATOMIC_RELEASE);
+}
+
+/* Makes `fd`, just opened for reading, a mapping descriptor: EOPNOTSUPP for a file that is no
+ * regular file or is on a file system off WEIR_DEV_MAP_FS (EISDIR for a directory), and in a
+ * ThreadSanitizer build, which defers the lease's signal past the writer's wait; EMFILE when
+ * MAP_SLOTS mappings are live; the lease's errno (EACCES for a file the process neither owns nor
+ * may lease, EAGAIN for one open for writing); ENOMEM for a file whose copy the process could not
+ * pay for (`map_affordable`); EAGAIN for a writer that broke the lease before the mapping stood;
+ * else the mapping's errno; 0 once the slot is LEASED. */
+static int fs_map(int fd) {
+  struct stat st;
+  struct statfs sf;
+  if (fstat(fd, &st) < 0) return errno;
+  if (!g_map_page) __atomic_store_n(&g_map_page, (size_t)sysconf(_SC_PAGESIZE), __ATOMIC_RELAXED);
+  if (S_ISDIR(st.st_mode)) return EISDIR;
+  if (!S_ISREG(st.st_mode)) return EOPNOTSUPP;
+  if (fstatfs(fd, &sf) < 0) return errno;
+  if (!map_local((int64_t)sf.f_type)) return EOPNOTSUPP;
+  if (MAP_UNDER_TSAN) return EOPNOTSUPP;
+  MapSlot *s = NULL;
+  for (int i = 0; i < MAP_SLOTS && !s; i++) {
+    int free_key = 0;
+    if (__atomic_compare_exchange_n(&g_maps[i].key, &free_key, fd + 1, 0, __ATOMIC_ACQ_REL,
+                                    __ATOMIC_RELAXED)) {
+      s = &g_maps[i];
+    }
+  }
+  if (!s) return EMFILE;
+  __atomic_add_fetch(&g_map_live, 1, __ATOMIC_ACQ_REL);
+  __atomic_store_n(&s->state, MAP_SETUP, __ATOMIC_RELEASE);
+  pthread_once(&g_map_once, map_signal_init);
+  int err = 0;
+  if (fcntl(fd, F_SETSIG, MAP_SIGNAL) < 0 || fcntl(fd, F_SETLEASE, F_RDLCK) < 0) {
+    err = errno;
+  } else if (fstat(fd, &st) < 0) {
+    err = errno;
+  } else if (!map_affordable((size_t)st.st_size)) {
+    err = ENOMEM;
+  } else if (st.st_size > 0) {
+    void *b = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_SHARED, fd, 0);
+    if (b == MAP_FAILED) err = errno;
+    else s->base = b;
+  }
+  if (!err) {
+    s->len = (size_t)st.st_size;
+    int setup = MAP_SETUP;
+    if (!__atomic_compare_exchange_n(&s->state, &setup, MAP_LEASED, 0, __ATOMIC_ACQ_REL,
+                                     __ATOMIC_ACQUIRE)) {
+      err = EAGAIN;
+    }
+  }
+  if (err) map_free(s);
+  return err;
+}
+
+/* A mapping descriptor's close, before the descriptor's: the mapping goes (its lease with the
+ * descriptor), once no copy is running. EIO for a torn one, else 0; 0 for any other descriptor. */
+static int map_close(int fd) {
+  MapSlot *s = map_slot_of(fd);
+  if (!s) return 0;
+  for (;;) {
+    int st = __atomic_load_n(&s->state, __ATOMIC_ACQUIRE);
+    if (st == MAP_COPYING) {
+      sched_yield();
+      continue;
+    }
+    if (__atomic_compare_exchange_n(&s->state, &st, MAP_CLOSING, 0, __ATOMIC_ACQ_REL,
+                                    __ATOMIC_ACQUIRE)) {
+      break;
+    }
+  }
+  int err = __atomic_load_n(&s->torn, __ATOMIC_ACQUIRE) ? EIO : 0;
+  map_free(s);
+  return err;
+}
+
+const uint8_t *weir_dev_map_bytes(int64_t fd, uint64_t *len) {
+  MapSlot *s = map_slot_of(fd);
+  *len = s && s->base ? (uint64_t)s->len : 0;
+  return s && s->base ? s->base : g_map_none;
+}
+
+int weir_dev_map_fault(void *addr) {
+  uint8_t *a = (uint8_t *)addr;
+  if (!__atomic_load_n(&g_map_live, __ATOMIC_ACQUIRE)) return 0;
+  for (int i = 0; i < MAP_SLOTS; i++) {
+    MapSlot *s = &g_maps[i];
+    if (!__atomic_load_n(&s->key, __ATOMIC_ACQUIRE) || !s->base) continue;
+    size_t span = map_span(s->len);
+    if (a < s->base || a >= s->base + span) continue;
+    uint8_t *page = s->base + ((size_t)(a - s->base) & ~(map_span(1) - 1));
+    size_t rest = (size_t)(s->base + span - page);
+    if (mmap(page, rest, PROT_READ, MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) == MAP_FAILED)
+      return 0;
+    __atomic_store_n(&s->torn, 1, __ATOMIC_RELEASE);
+    return 1;
+  }
+  return 0;
+}
+
 static int fs_open(int dir, char *s, size_t n, int64_t flags, int64_t *val) {
   if (!weir_dev_open_flags_ok(flags)) return EINVAL;
   FsPath p;
@@ -586,10 +909,19 @@ static int fs_open(int dir, char *s, size_t n, int64_t flags, int64_t *val) {
     if (flags & WEIR_DEV_O_CREATE) fl |= O_CREAT;
     if (flags & WEIR_DEV_O_TRUNC) fl |= O_TRUNC;
     if (flags & WEIR_DEV_O_EXCL) fl |= O_EXCL;
+    /* A FIFO with no writer blocks an open; a regular file ignores O_NONBLOCK. */
+    if (flags & WEIR_DEV_O_MAP) fl |= O_NONBLOCK;
   }
   uint64_t mode = (fl & O_CREAT) ? 0644 : 0;
   int fd = fs_one_name(&p) ? fs_open_name(dir, s, fl, mode) : fs_beneath(dir, s, fl, mode);
   if (fd < 0) return errno;
+  if (flags & WEIR_DEV_O_MAP) {
+    err = fs_map(fd);
+    if (err) {
+      dev_close(fd);
+      return err;
+    }
+  }
   *val = fd;
   return 0;
 }
@@ -817,8 +1149,8 @@ static int fs_list(int fd, uint8_t *buf, uint64_t cap, uint64_t at, int64_t *val
  * is closed; the first error of the two. A close interrupted by a signal has still closed on
  * Linux, so EINTR is no error. */
 static int fs_close(int fd, int sync) {
-  int err = 0;
-  if (sync && fdatasync(fd) < 0) err = errno;
+  int err = map_close(fd);
+  if (sync && fdatasync(fd) < 0 && !err) err = errno;
   if (dev_close(fd) < 0 && errno != EINTR && !err) err = errno;
   return err;
 }

@@ -32,7 +32,7 @@
 //! //> trace: saved, read back 6 bytes
 //! ```
 //!
-//! Four handles, by what their close has to say:
+//! Five handles, by what their close has to say:
 //! - [`Dir`], a directory: opens files and directories beneath it ([`Dir::open`],
 //!   [`Dir::create`], [`Dir::open_dir`], …), makes, removes, renames and lists names
 //!   ([`Dir::names`], or [`Dir::read_dir`] with each entry's [`FileType`]), makes and reads
@@ -41,6 +41,8 @@
 //!   reads or writes a whole file at once ([`Dir::read_all`], [`Dir::write_all`]).
 //! - [`Reader`], a file opened only to read: [`Reader::read_at`], [`Reader::size`],
 //!   [`Reader::read_to_end`], [`Reader::metadata`].
+//! - [`Mapped`], a file's bytes as they were when [`Dir::map`] opened it: [`Mapped::bytes`],
+//!   one view of the whole file that no later write to it changes, copying nothing natively.
 //! - [`Writer`], a file opened to write (and read): [`Writer::write_all`] at its cursor,
 //!   [`Writer::write_at`]/[`Writer::write_all_at`] at an offset, [`Writer::read_at`],
 //!   [`Writer::size`], [`Writer::metadata`], [`Writer::sync`], and [`Writer::close`].
@@ -48,11 +50,11 @@
 //!   bytes at a time ([`Writer::buffered`]): [`BufferedWriter::write_all`],
 //!   [`BufferedWriter::flush`], [`BufferedWriter::sync`], and [`BufferedWriter::close`].
 //!
-//! A `Dir` and a `Reader` close themselves when dropped: their close has nothing to report. A
-//! `Writer` and a `BufferedWriter` are `linear`: `close` consumes one on the normal path and
-//! answers whether what was written reached the device, so that error cannot be dropped by a
-//! scope's end (one still live there is `R-Linear`). On an abort (a `?`, a throw, a cancel) it is
-//! abandoned automatically (its type's `#[on_abort]`): closed, its answer dropped, and a
+//! A `Dir`, a `Reader` and a `Mapped` close themselves when dropped: their close has nothing to
+//! report. A `Writer` and a `BufferedWriter` are `linear`: `close` consumes one on the normal
+//! path and answers whether what was written reached the device, so that error cannot be dropped
+//! by a scope's end (one still live there is `R-Linear`). On an abort (a `?`, a throw, a cancel)
+//! it is abandoned automatically (its type's `#[on_abort]`): closed, its answer dropped, and a
 //! `BufferedWriter`'s held bytes never written.
 //!
 //! Opening says what the handle may do, never with flags, so no combination the device rejects
@@ -62,6 +64,7 @@
 //! | method of `Dir` | handle | the file |
 //! |---|---|---|
 //! | `open(path)` | `Reader` | must exist |
+//! | `map(path)` | `Mapped` | must exist; its bytes as they are now |
 //! | `open_rw(path)` | `Writer` | must exist; its bytes stay |
 //! | `truncate(path)` | `Writer` | must exist; emptied |
 //! | `open_or_create(path)` | `Writer` | created if missing; its bytes stay |
@@ -85,24 +88,26 @@ use result::{};
 use scan::{find};
 use string::{Display, fit, render};
 use raw::{ptr_align_offset, slice_ptr};
-use device::{op_close, op_cwd, op_fstat, op_list, op_mkdirat, op_openat, op_preopen, op_read_at, op_readlinkat, op_removeat, op_renameat, op_size, op_statat, op_symlinkat, op_sync, op_write_at, sys_run};
+use device::{map_bytes, op_close, op_cwd, op_fstat, op_list, op_mkdirat, op_openat, op_preopen, op_read_at, op_readlinkat, op_removeat, op_renameat, op_size, op_statat, op_symlinkat, op_sync, op_write_at, sys_run};
 use sched::{slot_done, slot_drop, slot_inflight, slot_new, slot_next, slot_reap, slot_submit, slot_take};
 
 // `open_errno`'s flags, the device's: a file is opened with `READ`, `WRITE` or both; `CREATE` and
 // `TRUNC` need `WRITE`, `EXCL` needs `CREATE`; `DIR` opens a directory, with nothing else but
-// `READ`. Any other combination is `InvalidInput`. Only the methods of `Dir` combine them.
+// `READ`; `MAP` takes a snapshot of a file opened with `READ` alone. Any other combination is
+// `InvalidInput`. Only the methods of `Dir` combine them.
 const READ: Int = 1;
 const WRITE: Int = 2;
 const CREATE: Int = 4;
 const TRUNC: Int = 8;
 const EXCL: Int = 16;
 const DIR: Int = 32;
+const MAP: Int = 64;
 
 /// The file operations a handler implements, each over a raw descriptor and answering the
 /// kernel's errno on failure (the methods of [`Dir`], [`Reader`] and [`Writer`] answer an
 /// [`ErrorKind`]); an executor may park the task while the op runs. Every path is resolved
 /// beneath its `dir`. `open_errno`'s `flags` combine read 1, write 2, create 4, truncate 8,
-/// exclusive 16 and directory 32, as the methods of `Dir` that open do.
+/// exclusive 16, directory 32 and map 64, as the methods of `Dir` that open do.
 pub effect Fs default portable migrates cross {
     /// [`Dir::open`] and the other methods that open.
     once fn open_errno(dir: &Fd, path: &[u8], flags: Int) -> Result<Fd, Int>;
@@ -718,6 +723,41 @@ pub struct Reader {
     let _ = close_errno(self.fd);
 }
 
+/// A file's bytes as they were when [`Dir::map`] opened it, viewed whole by [`Mapped::bytes`]: a
+/// write to the file afterwards, a truncation included, by this program or another, changes
+/// nothing the view shows, and no read of it faults (R-Path clause 6). Closed when dropped; the
+/// view borrows it, so it outlives every read (R-Loan).
+///
+/// The file rewritten while mapped; the body answers what the view still holds:
+///
+/// ```weir
+/// use std::bytes::{starts_with};
+/// use std::error::{ErrorKind};
+/// use std::fs::{Dir, Fs};
+/// use std::memfs::{MemFs, root};
+///
+/// fn kept(dir: &Dir) -> Result<Bool, ErrorKind> with Fs {
+///     dir.write_all(b"log", b"one\ntwo\n")?;
+///     let m = dir.map(b"log")?;
+///     dir.write_all(b"log", b"three\n")?;
+///     Ok(m.bytes().len() == 8 && starts_with(m.bytes(), b"one\n"))
+/// }
+///
+/// fn main() -> Bool with Alloc, Loopback {
+///     let k = false;
+///     with MemFs(slots()) { if let Ok(dir) = root() { k = kept(&dir).unwrap_or(false) } };
+///     k
+/// }
+///
+/// //> outcome: value true
+/// //> trace:
+/// ```
+pub struct Mapped {
+    fd: Fd,
+} drop with Fs portable {
+    let _ = close_errno(self.fd);
+}
+
 /// A file opened to write, and read. [`Writer::write_all`] writes at its cursor, which starts at
 /// 0 and moves past each write it makes; the positional methods leave it where it is. `linear`:
 /// [`Writer::close`] consumes it and answers whether what was written reached the device. An
@@ -844,6 +884,27 @@ impl Dir {
     /// ```
     pub fn open(&self, path: &[u8]) -> Result<Reader, ErrorKind> with Fs {
         Ok(Reader { fd: beneath(open_errno(&self.fd, path, READ))? })
+    }
+
+    /// The file `path`, which must exist, mapped: its bytes as they are now, which
+    /// [`Mapped::bytes`] views whatever is written to the file afterwards (R-Path clause 6)
+    /// [from ripgrep's search of a large file through a memory map; against Rust's
+    /// `memmap2::Mmap::map`, `unsafe` since the file may change under the map]. Natively the
+    /// file is mapped, not read: a search of a large file reads its bytes where the kernel
+    /// caches them, without the copy a read makes, so open with [`Dir::open`] a small file or
+    /// one read once in pieces. A mapping costs no memory until a writer arrives, when keeping
+    /// the snapshot costs a copy of the file's size; when that memory is gone a writer waits
+    /// until the mapping is dropped (or the kernel's lease-break time, 45 s by default, passes).
+    /// Some files are refused, for a caller to read instead: a directory (`IsADirectory`); one
+    /// that is no regular file, or is on a file system whose files may change with no open the
+    /// kernel sees, a network or FUSE one, and every file of a ThreadSanitizer build
+    /// (`OperationNotSupported`); one the program neither owns nor may lease
+    /// (`PermissionDenied`); one a process holds open for writing (`WouldBlock`);
+    /// one past 256 mapped at once (`TooManyOpenFiles`); one whose copy the program could not
+    /// pay for now, by its cgroup's memory limit, its address-space limit or the system's commit
+    /// limit (`OutOfMemory`).
+    pub fn map(&self, path: &[u8]) -> Result<Mapped, ErrorKind> with Fs {
+        Ok(Mapped { fd: beneath(open_errno(&self.fd, path, READ | MAP))? })
     }
 
     /// The file `path`, which must exist, to write and read; its bytes stay.
@@ -1498,6 +1559,13 @@ impl Reader {
     pub fn metadata(&self) -> Result<Metadata, ErrorKind> with Fs {
         let b = [0u8; STAT_LEN];
         decode(kinded(fd_metadata_errno(&self.fd, &mut b)), &b)
+    }
+}
+
+impl Mapped {
+    /// The file's bytes, all of them, as they were when it was mapped.
+    pub fn bytes(&self) -> &[u8] {
+        map_bytes(&self.fd)
     }
 }
 

@@ -8743,6 +8743,10 @@ The cases of systems.md §8.7 and §5.7, the verdict changes R-SharedState force
 
 **A-fs-list-kinds-sim** ✅ R-Path: `op_list` writes each entry as its kind byte (`st_mode >> 12`: 4 a directory, 8 a file, 10 a link), its name and a NUL, in name order, so a listing tells a directory from a file and a link without opening either; a page from the 2nd entry holds only the link, and a buffer one byte short of an entry is `ERANGE`
 
+**A-fs-map-snapshot-sim** ✅ R-Path clause 6: a file opened with `MAP` (64) holds a snapshot of its bytes, which `map_bytes` views; a truncation and a rewrite of the file afterwards change nothing the view shows, while a plain read sees them
+
+**R-fs-map-view-outlives** ❌ R-Escape: the view `map_bytes(&m)` borrows the mapping descriptor `m`, so a read of the view after `m` is closed depends on a destroyed value
+
 **A-fs-metadata-sim** ✅ R-Path: `op_statat` and `op_fstat` write the 128-byte metadata record of systems.md §27.3 on the simulated tree: a file, a directory and a link (not followed, and followed to the file), with the inode numbers made in order, modes, link counts, sizes and blocks. `ERANGE` on 127 bytes, `EINVAL` for a `follow` other than 0 or 1, and a write after `op_timeout(5)` moves the file's modification time 5 ns past the epoch but not its birth
 
 **R-fs-path-op-short** ❌ R-Path: `op_openat(&d, &f)` gives the directory and the path but leaves out the flags; a path op written with fewer operands than it takes is R-Path whichever it left out, as R-Path clause 1 states since decision 4392 (it read "without its directory operand", which the checker never tested)
@@ -13922,6 +13926,8 @@ The prelude's lock-free map core (`lfm_new`, `lfm_pin`, `lfm_get`, `lfm_insert`,
 **R-alloc-raw-align-not-pow2** ❌ W-Align: a raw block's alignment operand is a literal or `usize` `const` power of two up to the page: 48 is no power of two, `a` is a local, not a constant, and 8192 is past the page (4096)
 
 **A-alloc-raw-aligned** ✅ W-Align: `alloc_raw<T>[a](n, A)` allocates its block at `A` when `A` is above `T`'s alignment, and `realloc_raw[a](p, n, m, A)` and `resize_raw[a](p, n, m, A)` keep it: the offset from an `A` boundary is 0 for blocks of the root heap (moved by copy, and past a page by `realloc`), at the page, of an arena (after a 3-byte allocation, and past its 128-byte chunk cap), of a pool, of a user `Alloc` over a buffer, and in a generic function; each first slot reads back 7 after its move (value 35)
+
+**A-alloc-raw-zero-block** ✅ W-Align: an `alloc_raw` of no slots on the root is a block of no bytes at an address aligned to `max(A, 16)` and to no larger power of two, in both runtimes; growing it past a page or by copy gives a block that holds what is written, and freeing it is allowed (value 4209)
 
 **R-realloc-raw-align-dropped** ❌ R-Linear: `k` is never consumed; unchecked, `realloc_raw` of a block allocated at 64 bytes, written without its alignment, fires the `raw` monitor
 

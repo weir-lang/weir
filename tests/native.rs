@@ -25,6 +25,8 @@ mod groups;
 mod halt;
 #[path = "native/link.rs"]
 mod link;
+#[path = "native/map.rs"]
+mod map;
 #[path = "native/scan.rs"]
 mod scan;
 #[path = "native/simd.rs"]
@@ -10679,15 +10681,16 @@ fn regex_long_native() {
 /// `full` at each level `Widest` installs, one run a part: the host's, x86-64-v2
 /// (`WEIR_CPU=sse42`) and the baseline (`none`), where Teddy gives way to the places (decision
 /// 14185), so every level gives the same count and no difference. tests/std/regex_sets.weir,
-/// sets of literals (folded, a shared key, one to three places, Teddy with and without places,
-/// a bucket of ten) at every length to 200 and every position, against a search a byte at a
-/// time; tests/std/scan_find.weir, `std::scan`'s `find`, `find2`, `find3` and `rfind` at every
-/// length to 330 and every position, against a search a byte at a time.
+/// sets of literals (folded, a shared key, one to three places, Teddy of two to four masks
+/// verified by bucket and by key, with and without places, a bucket of ten, `(?i)` case variants
+/// in one and two groups of pairs) at every length to 200 and every position, against a search a
+/// byte at a time; tests/std/scan_find.weir, `std::scan`'s `find`, `find2`, `find3` and `rfind`
+/// at every length to 330 and every position, against a search a byte at a time.
 #[test]
 fn search_kernels_every_level_native() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let progs: &[(&str, &str)] = &[
-        ("regex_sets", "194174 searches, 0 differ"),
+        ("regex_sets", "311612 searches, 0 differ"),
         ("scan_find", "2187910 searches, 0 differ"),
     ];
     let bins = common::par_map(progs, |(name, _)| {

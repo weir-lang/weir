@@ -280,6 +280,17 @@ impl<'p> FnBuilder<'_, '_, 'p> {
                 let pad = self.temp(MirTy::Fixed(IntTy::Usize), Rvalue::PtrAlignOffset(ptr, n));
                 Ok(Lowered::of(Some(pad), usize_ty))
             }
+            // The `&Fd` operand is the descriptor's address, as a device op's (`FdRef`).
+            BytesOp::MapBytes => {
+                let Some(f) = self.lower_expr(&args[0], None)? else {
+                    return Ok(Lowered::of(None, Ty::Never));
+                };
+                let len_ty = MirTy::Fixed(IntTy::Usize);
+                let n = self.new_local(len_ty);
+                let out = self.addr_of_place(Place::local(n, len_ty));
+                let p = self.rt_value(MirTy::Ptr, RtFn::MapBytes, vec![f, out]);
+                Ok(self.shared_view(p, Operand::local(n, len_ty)))
+            }
         }
     }
 

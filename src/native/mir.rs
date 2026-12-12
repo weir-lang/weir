@@ -1486,6 +1486,9 @@ rt_fns! {
     DiskUnsynced = "weir_rt_disk_unsynced" (I64) -> I64;
     DiskSettle = "weir_rt_disk_settle" (I64, I64) -> I64;
     DiskLose = "weir_rt_disk_lose" (Ptr, I64) -> I64;
+    /// `map_bytes(f)` (`f` the descriptor's address, R-Path clause 6): the snapshot's address,
+    /// its length written through the second operand.
+    MapBytes = "weir_rt_map_bytes" (Ptr, Ptr) -> Ptr;
     HeapFree = "weir_rt_heap_free" (Ptr) -> Void;
     /// A root-heap frame back to the freeing thread's frame magazine (decision 1742).
     FrameFree = "weir_rt_frame_free" (Ptr, I64) -> Void;

@@ -296,6 +296,12 @@ impl<'p> Obj<'p> {
         self.charged += n;
     }
 
+    /// A `Bytes` object's bytes `b`, charged against `MAX_MEMORY`.
+    pub(super) fn filled(&mut self, b: Vec<u8>) {
+        self.charged += b.len();
+        self.bytes = b;
+    }
+
     /// Its contents are freed: its fields, whose values die with it, taken out, and what they
     /// counted against `MAX_MEMORY`, given back.
     pub(super) fn take_contents(&mut self) -> (Vec<Option<Value<'p>>>, usize) {

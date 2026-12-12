@@ -1109,6 +1109,9 @@ named_enum! {
         /// `bytes_align_offset(b, n)`: the bytes from `b`'s first byte to the next address
         /// that is a multiple of `n`, below `n`; it reads no byte (R-Bytes *Alignment*).
         AlignOffset => "bytes_align_offset",
+        /// `map_bytes(f)`: the snapshot a descriptor opened with `MAP` holds, the empty view for
+        /// any other (R-Path clause 6).
+        MapBytes => "map_bytes",
     }
 }
 
@@ -1138,6 +1141,10 @@ impl BytesOp {
             BytesOp::PutBytes => (vec![view(Mut), usize_t(), view(Shared)], usize_t()),
             BytesOp::Copy => (vec![view(Mut), view(Shared)], Ty::Unit),
             BytesOp::AlignOffset => (vec![view(Shared), usize_t()], usize_t()),
+            BytesOp::MapBytes => (
+                vec![Ty::Borrow(Shared, Box::new(Ty::Fd), None)],
+                view(Shared),
+            ),
         }
     }
 
@@ -1158,7 +1165,8 @@ impl BytesOp {
             | BytesOp::Put
             | BytesOp::StrLen
             | BytesOp::StrBytes
-            | BytesOp::AlignOffset => false,
+            | BytesOp::AlignOffset
+            | BytesOp::MapBytes => false,
         }
     }
 
@@ -1184,7 +1192,8 @@ impl BytesOp {
             | BytesOp::Put
             | BytesOp::StrLen
             | BytesOp::StrBytes
-            | BytesOp::AlignOffset => None,
+            | BytesOp::AlignOffset
+            | BytesOp::MapBytes => None,
         }
     }
 }
@@ -1896,7 +1905,7 @@ impl Builtin {
             }
             Builtin::Bytes(op) => {
                 let arity = match op {
-                    BytesOp::Len | BytesOp::StrLen | BytesOp::StrBytes => 1,
+                    BytesOp::Len | BytesOp::StrLen | BytesOp::StrBytes | BytesOp::MapBytes => 1,
                     BytesOp::At
                     | BytesOp::Get
                     | BytesOp::StrByte
