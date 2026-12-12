@@ -2,6 +2,112 @@
 
 What the bench is and how it measures: README.md. Instructions are user space, per haystack byte (thousands per compile for `compile`): a run of `n` rounds less a run of one, over `n − 1`, each program pinned to one cpu.
 
+## 2026-12-12, round r14010's close: master at 408eeb36b's std::regex against its base 66b8033a2
+
+The round's work on `std::regex`, each step in the repository's history: a lazy DFA with one 2 MiB cache cleared by regex-automata's policy, stepping four bytes a round over plain next states, its start states read through a table of the byte before, and a run of match transitions walked in a loop of its own; a decoding DFA beside a Unicode word boundary, where the crate's DFA quits and hands the search to its Pike VM; a one-pass DFA for capture groups; literal sets searched by up to three places a round, by Teddy where the places leave candidates common, and case-insensitive literals by pairs of case-folded places; `Matches::count` counting where matches end, with no reverse search; and every search installed once under `with Widest`, so a default build runs at the widest of x86-64-v3, x86-64-v2 and the baseline the CPU has.
+
+- Instructions: `bench/regex/run.sh` at 408eeb36b, the merge of the round's last wave before its formatting and test-only commits (std/ is the same at master `df8acea4d`), AMD Ryzen 9 5950X, Linux 7.3.7-2-cachyos, pinned to cpu 12; one-minute load 5.72 at the start, so the script measured no wall time. Rust, crates, perf and workloads as in the run of 2026-12-01. Every benchmark printed rebar's count on both sides in both configurations; spreads are 0.0% but `ucd-compile`'s (0.2% and 0.1% on the crate's side) and `context` native's (0.1%, the crate's).
+- The base's ratio: instructions at 66b8033a2 as the quiet host below counted them (the same, to the hundredth, as the run of 2026-12-01's ratios).
+- Wall time: a quiet Intel Core Ultra X7 358H (4 P-cores, 8 E-cores, 4 LP E-cores; AVX2, no AVX-512), Linux 7.3.8-1-cachyos, `performance` governor, the programs on cpu 2, a P-core, with no other work on the host (its non-idle time under 6% over 5 s before each table, 0–1% at every gate); `run.sh` from each commit's own tree, at the base, at grep-perf `45b455c78` (the round's waves 1 and 2) and at r14010-permatch `b33a920c4` (wave 3's dense-regex work); MB/s, compiles a second for `compile`; the crate's column as the grep-perf run measured it (it moves 1–3% between runs). The round's last wave (cheaper compiles, Teddy groups for case-insensitive sets, an anchored find from the forward DFA alone) came after this host's run.
+
+Instructions per haystack byte (thousands per compile for `compile`), then wall time:
+
+### CPU=baseline
+
+| benchmark | model | weir instr | rust instr | weir/rust | weir/rust at 66b8033a2 | weir MB/s at 66b8033a2 | grep-perf | permatch | rust MB/s |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| literal-en | count | 0.279 | 0.596 | 0.47 | 1.69 | 26745 | 48758 | 52119 | 39668 |
+| literal-casei-ru | count | 1.096 | 1.685 | 0.65 | 3.51 | 4240 | 14864 | 15065 | 8935 |
+| alternate-en | count | 1.180 | 1.323 | 0.89 | 5.02 | 5116 | 14762 | 15263 | 11511 |
+| alternate-casei-ru | count | 3.836 | 5.729 | 0.67 | 48.31 | 109 | 2451 | 2507 | 1448 |
+| date-ascii | count-spans | 88.887 | 115.195 | 0.77 | 3.08 | 57 | 181 | 176 | 145 |
+| date-compile-unicode | compile | 16155.296 k | 77442.106 k | 0.21 | 1.77 | 113 | 287 | 275 | 180 |
+| url | count-spans | 66.454 | 197.578 | 0.34 | 12.31 | 9 | 261 | 269 | 98 |
+| ucd-parse-line | grep-captures | 43.717 | 54.412 | 0.80 | 37.97 | 14 | 507 | 516 | 395 |
+| ucd-compile | compile | 171.718 k | 502.786 k | 0.34 | 0.34 | 106623 | 52833 | 49948 | 30723 |
+| words-all-russian | count-spans | 51.829 | 933.381 | 0.06 | 2.07 | 16 | 265 | 259 | 23 |
+| words-long-english | count-spans | 7.651 | 8.292 | 0.92 | 3.12 | 450 | 866 | 859 | 899 |
+| letters-ru | count | 11.446 | 12.862 | 0.89 | 687.51 | 2 | 687 | 668 | 668 |
+| context | count | 72.281 | 164.456 | 0.44 | 7.78 | 20 | 242 | 239 | 99 |
+| no-match | count-spans | 0.196 | 0.313 | 0.63 | 2.80 | 34638 | 65010 | 63400 | 47128 |
+
+### CPU=native
+
+| benchmark | model | weir instr | rust instr | weir/rust | weir/rust at 66b8033a2 | weir MB/s at 66b8033a2 | grep-perf | permatch | rust MB/s |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| literal-en | count | 0.277 | 0.491 | 0.56 | 1.58 | 27646 | 48957 | 51535 | 32002 |
+| literal-casei-ru | count | 1.083 | 1.678 | 0.65 | 1.72 | 6565 | 14791 | 14946 | 9301 |
+| alternate-en | count | 1.167 | 1.321 | 0.88 | 1.68 | 10230 | 14701 | 14106 | 12507 |
+| alternate-casei-ru | count | 3.826 | 5.649 | 0.68 | 47.70 | 98 | 2386 | 2429 | 1449 |
+| date-ascii | count-spans | 85.036 | 113.819 | 0.75 | 3.14 | 55 | 177 | 172 | 142 |
+| date-compile-unicode | compile | 15753.748 k | 76991.737 k | 0.20 | 1.78 | 118 | 288 | 279 | 172 |
+| url | count-spans | 65.442 | 196.531 | 0.33 | 12.42 | 9 | 262 | 253 | 95 |
+| ucd-parse-line | grep-captures | 41.783 | 59.490 | 0.70 | 33.09 | 14 | 511 | 522 | 342 |
+| ucd-compile | compile | 168.521 k | 486.677 k | 0.35 | 0.36 | 106514 | 54010 | 50033 | 30008 |
+| words-all-russian | count-spans | 49.753 | 926.541 | 0.05 | 2.11 | 16 | 274 | 270 | 22 |
+| words-long-english | count-spans | 7.631 | 8.285 | 0.92 | 3.12 | 450 | 867 | 858 | 899 |
+| letters-ru | count | 11.432 | 12.792 | 0.89 | 695.00 | 2 | 682 | 644 | 679 |
+| context | count | 72.425 | 163.639 | 0.44 | 7.90 | 20 | 237 | 240 | 92 |
+| no-match | count-spans | 0.196 | 0.313 | 0.63 | 2.10 | 35785 | 65119 | 77355 | 46997 |
+
+| program | weir bytes | rust bytes |
+|---|---:|---:|
+| baseline | 807200 | 2745480 |
+| native | 600712 | 2758184 |
+
+`std::regex` now executes fewer instructions than the crate on all fourteen workloads at both builds, from 0.05 (`words-all-russian`, where the crate's DFA quits on every byte past ASCII and its Pike VM runs, 881 instructions a byte alone) to 0.92 (`words-long-english`). In time on the quiet host it was faster on twelve at grep-perf and permatch: `words-long-english` ran at 0.96 of the crate's speed at both builds (7.6 against 8.3 instructions a byte at a lower IPC), and `letters-ru` level (687 against 668 MB/s at the baseline, 682 against 679 native). `ucd-compile` took 0.50 of the base's compiles a second there (106,623 to 52,833 at the baseline) while executing about as many instructions: glibc's malloc mapped and unmapped each compile's large blocks once a round; the native runtime now starts malloc at its adaptive ceiling (`M_MMAP_THRESHOLD` 32 MiB), after this host's run.
+
+### Against bgrep and ripgrep: bench/grep's `wgrep`
+
+`bench/grep/wgrep.weir` is a grep written in Weir over `std::regex` and `std::fs` (bench/grep/README.md). Its output is the same as ripgrep's on every case below, sorted and hashed. bgrep is Blood's grep, its x86-64-v3 release.
+
+On the quiet Intel host, the Linux 6.12 tree (86,618 files, 1.48 GB, warm cache), ripgrep 16.0.0 and bgrep 0.1.6: wall ms, the median of 15 with the tools interleaved and output piped to `wc -c` on another core; "÷" is wgrep over the better of the other two. wgrep is the `--target-cpu native` build of r14010-permatch for `regex-dense` and of grep-perf otherwise (the builds differ by under 1% elsewhere).
+
+| case | one thread: rg | bgrep 0.1.6 | wgrep | ÷ | 4 P-cores: rg | bgrep 0.1.6 | wgrep | ÷ |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| literal | 327.4 | 295.0 | 262.0 | 0.89 | 100.0 | 83.9 | 77.8 | 0.93 |
+| no-match | 330.5 | 277.1 | 258.5 | 0.93 | 99.2 | 79.8 | 77.7 | 0.97 |
+| count | 330.2 | 289.0 | 260.8 | 0.90 | 101.9 | 84.1 | 76.8 | 0.91 |
+| alternation | 371.2 | 345.8 | 304.8 | 0.88 | 114.4 | 106.5 | 90.4 | 0.85 |
+| case-insensitive | 418.6 | 309.0 | 323.2 | 1.05 | 123.7 | 92.0 | 98.0 | 1.07 |
+| regex | 341.1 | 288.5 | 265.1 | 0.92 | 115.1 | 84.6 | 80.7 | 0.95 |
+| regex-dense | 1153.5 | 762.1 | 523.5 | 0.69 | 403.9 | 224.8 | 157.0 | 0.70 |
+| files | 50.4 | 36.9 | 29.2 | 0.79 | 24.4 | 10.8 | 10.7 | 0.99 |
+
+Every tool spends most of its cycles in the kernel on a source tree (wgrep 937 M of 1,213 M on the literal search at one thread); wgrep has the fewest user and kernel cycles of the three. The two losses there, `-i spinlock_t` and the bgrep page's `fn |struct |enum `, were closed by the round's last wave and measured against bgrep 0.1.7 on the Ryzen host, shared with other work (hyperfine medians, ms; wgrep at e906c7394 `--target-cpu native`):
+
+| case | rg | bgrep 0.1.7 | wgrep | ÷ bgrep |
+|---|---:|---:|---:|---:|
+| linux/fs (2,480 files) `fn \|struct \|enum `, one thread | 36.1 | 26.1 | 22.5 | 0.86 |
+| Linux tree `fn \|struct \|enum `, one thread | 804 | 635 | 541 | 0.85 |
+| Linux tree `fn \|struct \|enum `, 4 cores | 242 | 200 | 167 | 0.84 |
+| linux/fs `-i spinlock_t`, one thread | 20.2 | 13.95 | 14.41 | 1.03 |
+| Linux tree `-i spinlock_t`, one thread | 538 | 439 | 415 | 0.95 |
+| Linux tree `-i spinlock_t`, 4 cores | 158 | 131 | 127 | 0.97 |
+
+linux/fs `-i spinlock_t` at one thread is the one row not won: in four interleaved runs at the wave's tip, 12.61–13.74 ms against bgrep's 12.32–13.53, parity.
+
+A single 1.32 GB file (every `.c` and `.h` of the Linux tree), one thread: wgrep maps a named file of 1 MiB or more since the last wave, as ripgrep does, where bgrep reads it. On the Ryzen host (load 8.6–13, so spreads are wide), hyperfine medians in ms, wgrep at 2433e3c0c `--target-cpu native`:
+
+| case | rg | bgrep 0.1.7 | wgrep |
+|---|---:|---:|---:|
+| literal `fn ` | 80.0 | 105.1 | 88.9 |
+| no-match | 71.8 | 91.3 | 77.0 |
+| `-c fn ` | 66.8 | 85.0 | 77.8 |
+| `TODO\|FIXME\|XXX` | 89.9 | 159.4 | 108.4 |
+| `-i spinlock_t` | 118.3 | 120.0 | 117.9 |
+| `\w+_probe\(` | 80.3 | 101.7 | 82.5 |
+| `-c \w+\(` | 958.7 | 616.1 | 321.7 |
+
+wgrep is faster than bgrep 0.1.7 on every case of the file, and ripgrep stays ahead on the literal cases (its search, not the copy, bounds it there). On the quiet Intel host before the map, wgrep read the file and was bound by the page-cache copy (77 ms of its 106.7 ms literal search; 37 ms for a populated map and one `memchr`).
+
+### Why the crate's rows are what they are
+
+- `words-all-russian`: regex-automata 0.4.19's lazy DFA quits on every byte past ASCII when the pattern has a Unicode word boundary (its look-behind is one bit a byte, `is_from_word`), `Core::search` hands the rest to `search_nofail`, and the bounded backtracker takes a span only within 256 KB of visited bits, so the crate runs its Pike VM (881 instructions a byte alone). The haystack's 51 three-byte characters (€ 26, — 15) among 53,438 of two cost std's decoding DFA 4% of the row.
+- `context`: the crate's Pike VM alone (no lazy DFA, no prefilter) runs 632 instructions a byte; its lazy DFA is what keeps it at 164.
+- `letters-ru` and every `count` row: the crate's `find_iter(..).count()` never computes a match's start (`meta::FindMatches::count` iterates half matches), and `Matches::count` does the same.
+- On the Ryzen 9 5950X a 32-byte aligned and unaligned load of the same aligned data run at the same rate in the pair search's round (0.0461 and 0.0476 cycles a byte), while an unaligned load that splits cache lines costs 10–17%; the pair search's rounds start where the first stream's loads are aligned.
+
 ## 2026-12-11, one literal searched 128 bytes a round, against its base 66b8033a2
 
 `Lits::find_pair`, the search for a pattern that is one literal (and the prefilter of one whose matches all start with it), now reads its two probed bytes as two streams of one length and tests 128 candidate starts a round with no bounds test inside the round: four 32-byte windows a stream, `(x ^ b0) | (y ^ b1)` zero where both bytes are, the four combined by a lane-wise unsigned minimum and tested by one compare and one mask; the exact masks are taken only on a hit, and the last starts, fewer than 128, go 64 at a time as before. The loop it replaces tested, for each of its two 64-byte loads, whether the load ran past the haystack (`Block::load` or `Block::load_tail`), and the call left in the loop body made LLVM keep both needle vectors and a loop counter on the stack: about 35 instructions a 64-byte block where the work is about 12. Its answers are tested by tests/std/regex_literal.weir (every length to 300, every position, decoys; tests/native.rs `regex_long_native` runs it whole).

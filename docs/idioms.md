@@ -518,6 +518,8 @@ fn main() -> Int {
 
 A function with no capabilities that a feature-holding instance and a baseline one both call is compiled once, at the baseline, and LLVM inlines it into neither past its size threshold: bench/tree's `split` copies 256 bytes through a libc call where AVX2 code stores `ymm` registers (decision 9479). Declare `Isa`, or the dispatch's effect, on every function the hot path calls, helpers included.
 
+A call's `ensures` does not reach past the `with Widest { … }` around it: `match with Widest { rfind_in(b, e, c) } { Some(i) => … }` knows nothing of `i`, so restate the bound the code needs by a guard (`if i < b.len()`), as `std::scan::rfind_far` does.
+
 ## 10. Shared owned data changes behind a `Mutex`
 
 What storage reached through an `&`, an `Rc`, an `Arc`, a `Ref` or a `shared` receiver's state owns (a `Box`, a `Vec`, an inner `Rc`, a `dyn` closure) is never written in place there: another copy of the handle, or another clause, may hold a borrow into it that the write would free (W-Type clause 21, decision 7750; reference.md §2.5). Pick the form by what changes. An owner that is replaced while it is shared sits in a `Mutex` and changes in `with_lock`, as `refresh` does below: readers go through `with_lock` too, so none holds a borrow across the change. A value that needs no owner of its own stays inline and is written in place, as `hits` is through the `Rc` copy `d`. An owner only one holder changes is reached exclusively: a `&mut self` method (`Slot::set`), or a handler whose state changes declared without `shared`. Borrowing into a shared owner without changing it (`fn peek(&self) -> &Int` over a `Box<Int>` field) stays allowed; it is the replace that moves to one of these forms.
@@ -1393,6 +1395,8 @@ perf annotate --stdio w.fn_paths.1
 ```
 
 The `jb` under `right + up` is the overflow check `Panic` asks for, its panic path out of line. `weir test --native` builds at `-O0`: time a hot path in a `weir build -O` binary, not in a native test (§6).
+
+Three shapes cost a vector kernel at `-O` whatever its source says: an `i1` vector (a compare's result) live across blocks or joined by a shuffle is taken apart a lane at a time at the x86-64 baseline (thousands of `movzbl`/`pinsrb`), so keep lane values and compare once; a call anywhere in a hot loop's hit path can make LLVM spill and reload the loop's vectors every iteration, even when the path never runs, so move the hit's work out of the loop; and two 32-lane `to_bits` joined into a `u64` (`lo | hi << 32`) can become a `<64 x i1>`, which x86 without AVX-512 builds a lane at a time, so test each half. Where instructions, not cycles, are the question, `valgrind --tool=callgrind --dump-instr=yes --dump-line=yes` of a build with `-g` at two round counts gives, by their difference, each Weir line's instructions per round.
 
 ## 26. Compile-time checks are `const _`; a fieldless variant from its binder
 
