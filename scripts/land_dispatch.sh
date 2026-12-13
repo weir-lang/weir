@@ -17,14 +17,12 @@ mapfile -t cpus < <(for c in "${cpus[@]}"; do t=/sys/devices/system/cpu/cpu$c/to
 for i in "${!cpus[@]}"; do read -r p k c <<<"${cpus[$i]}"; cpus[$i]=$c rank[$c]=$i core[$c]=$p:$k; done
 percore=$(( ${#cpus[@]} / $(printf '%s\n' "${core[@]}" | sort -u | wc -l) ))
 all=$(IFS=,; echo "${cpus[*]}") free=("${cpus[@]}")
-pool=$all
-# `take <k>`: the first k free cpus, a `taskset -c` list in `got`; `give <list>` frees them.
-take() { got=$(IFS=,; echo "${free[*]:0:$1}"); free=("${free[@]:$1}"); }
+# `give <list>`: those cpus, free again.
 give() { local c; for c in ${1//,/ }; do free+=("$c"); done; free=($(for c in "${free[@]}"; do echo "${rank[$c]} $c"; done | sort -n | cut -d' ' -f2)); }
 # `claim <list>`: those free cpus, now held.
 claim() { local c; declare -A t=(); for c in ${1//,/ }; do t[$c]=1; done; free=($(for c in "${free[@]}"; do [ -n "${t[$c]:-}" ] || echo "$c"; done)); }
-# The cpus of a step that holds none: those no step holds, else every one the pass does not.
-loose() { if [ ${#free[@]} -gt 0 ]; then (IFS=,; echo "${free[*]}"); else echo "$pool"; fi; }
+# The cpus of a step that holds none: those no step holds, else every one.
+loose() { if [ ${#free[@]} -gt 0 ]; then (IFS=,; echo "${free[*]}"); else echo "$all"; fi; }
 
 # What each job that holds cpus spent at the last landing, in CPU-seconds (`costs_read <file>`).
 declare -A cost=()
@@ -34,12 +32,12 @@ costs_write() { { for k in "${!spent[@]}"; do cost[$k]=${spent[$k]}; done; for k
 
 # `launch <id> <cpus> <dir> <log> <command…>`: the job in <dir> on those cpus, in its own process
 # group (each job is one, so a signal reaches all of it), its output in <log>; a job holding cpus
-# (but the mutation pass) leaves what its process tree spent, its children's line of `times`.
+# leaves what its process tree spent, its children's line of `times`.
 declare -A running=() pid_of=() id_of=() held=() rc=() began=() spent=() workers=() used=() since=() capdir=() planned=()
 launch() {
     local id=$1 cpus=$2 dir=$3 log=$4
     shift 4
-    [ -z "${held[$id]:-}" ] || [ "$id" = pass ] || set -- bash -c '"${@:2}"; c=$?; times >"$1"; exit $c' times "$logs/cpu/$id" "$@"
+    [ -z "${held[$id]:-}" ] || set -- bash -c '"${@:2}"; c=$?; times >"$1"; exit $c' times "$logs/cpu/$id" "$@"
     (cd "$dir" && exec taskset -c "$cpus" setsid "$@") >"$log" 2>&1 &
     pid_of[$id]=$! id_of[$!]=$id running[$!]=1 began[$id]=$SECONDS
 }
@@ -93,8 +91,6 @@ reap() {
     rc[$ended]=$c; unset "running[$p]" "planned[$ended]"
     [ -n "${held[$ended]:-}" ] || return 0
     give "${held[$ended]}"
-    if [ "$ended" = pass ]; then pool=$all; return 0; fi
-    holding=$((holding - 1))
     { read -r _; read -r u s; } 2>/dev/null <"$logs/cpu/$ended" &&
         spent[$ended]=$(awk -v u="$u" -v s="$s" 'function t(x) { split(x, a, "m"); return a[1] * 60 + a[2] } BEGIN { printf "%d", t(u) + t(s) + 1 }')
 }
@@ -120,7 +116,7 @@ hand_out() {
         claim "$c"
         if [ "$k" = start ]; then
             queue=($(for p in "${queue[@]}"; do [ "$p" = "$id" ] || echo "$p"; done))
-            held[$id]=$c workers[$id]=$w used[$id]=0 since[$id]=$SECONDS planned[$id]=1 holding=$((holding + 1))
+            held[$id]=$c workers[$id]=$w used[$id]=0 since[$id]=$SECONDS planned[$id]=1
             start "$id" "$c"
         else
             used[$id]=$(( used[$id] + (SECONDS - since[$id]) * ($(tr -cd , <<<"${held[$id]}" | wc -c) + 1) )) since[$id]=$SECONDS
@@ -135,7 +131,7 @@ if [ "${BASH_SOURCE[0]}" = "$0" ]; then
     set -uo pipefail
     tree=$(cd "$1" && pwd) logs=$(mkdir -p "$2" && cd "$2" && pwd) costs=${3:-$2/costs}
     cap=$logs/tests tlog=$logs/tests.log
-    queue=() holding=0 tfail=() pending=0
+    queue=() tfail=() pending=0
     mkdir -p "$logs/cpu" "$cap/run"
     runner "$logs/runner"
     costs_read "$costs"

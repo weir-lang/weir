@@ -35,7 +35,7 @@ The tools are in docs/commands.md; a finding becomes a decision and a corpus cas
   Calibrate on a mutant the pass caught (its killing case must fail under that number) before reading a survivor's probe as "no difference".
   To see which deleted cases a survivor lost, extract them from the base (`git show <base>:<path>`) into a scratch directory and compare `weir check` under `WEIR_SCHEMA_MUTANT=0` and `=<n>` on the pass's build: minutes, against an hour for a pass.
   Copy it aside before another run rebuilds it.
-  A survivor of a landing's pass is probed the same way on that landing's own build (`target/weir-mutants/gate/weir` in the landing's tree), numbered by `--list` run in that tree (decision 11350).
+  A survivor of a background run's pass is probed the same way on that run's own build (`target/weir-mutants/gate/weir` in `<repository>-background`), numbered by `--list` run in that tree (decision 11350).
   A probe of a fact-source line needs a program whose only route to the fact is that line: `at(pick(9), m)` stays accepted under `meet_ghosts`' `delete !`, its argument being a ghost bounded another way, while `at(add_proved(pick(9), 1))` does not (decision 9998).
   In the owed pass of decisions 6211–6395, two hand probes edited a different operator on the same line and column (6224, 6313) and a third was caught before it became a decision.
   A `standalone` mutant is not in it: apply cargo-mutants' exact replacement in a copy (rule 37) and check line, column and operator against the name.

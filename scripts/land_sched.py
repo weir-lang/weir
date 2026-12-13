@@ -17,8 +17,8 @@ A job's CPU-s is what it spent at the last landing (`-` when unknown: taken as t
 known). A `grow` job (a test binary) runs `workers` workers and takes cpus up to that many.
 
 `replay` reads `<job> <CPU-s> [<its longest case, s>]` lines and prints, for the hand-out before
-this one and this one, the makespan and idle cpu-seconds of those jobs on 12 and 24 cpus and on 24
-of which the mutation pass holds 12 until it ends; it exits 1 when this one misses its bound.
+this one and this one, the makespan and idle cpu-seconds of those jobs on 12 and 24 cpus and on 24 of which
+other steps hold 8 for the first 300 s; it exits 1 when this one misses its bound.
 """
 
 import math
@@ -53,8 +53,8 @@ class State:
 
 def plan(s: State) -> list[tuple]:
     """Each job's width is its share of the mask in proportion to its CPU-s among all the work
-    left, whole cores up: jobs started together end together, and a job started while the
-    mutation pass holds half its width takes the pass's cpus once they are freed. Running test
+    left, whole cores up: jobs started together end together, and a job started while other
+    steps hold part of its width takes their cpus once they are freed. Running test
     binaries short of their width are topped up first (the most work left a cpu first); then queued
     jobs start, costliest first, each once half its width is free, and behind one that cannot,
     only on its whole width, so no cpu idles while a job waits and none runs two workers for
@@ -206,14 +206,12 @@ def bound(total: float, longest: float, mask: int, holds=()) -> float:
     raise AssertionError("unreachable")
 
 
-# Where the binaries are replayed: all cpus free; and as at a landing, the mutation pass holding
-# half until it ends while the native differential and the matrices, started before the
-# binaries were built, hold most of the rest a few minutes more.
+# Where the binaries are replayed: all cpus free; and as at a landing, the native differential
+# and the matrices, started before the binaries were built, holding a third a few minutes more.
 SCENARIOS = (
     (12, (), "12 cpus"),
     (24, (), "24 cpus"),
-    (24, ((8, 300.0), (12, 1500.0)), "24 cpus, 12 held by the pass until 1,500 s, 8 by other steps until 300 s"),
-    (24, ((8, 300.0), (12, math.inf)), "24 cpus, 12 held by the pass throughout, 8 by other steps until 300 s"),
+    (24, ((8, 300.0),), "24 cpus, 8 held by other steps until 300 s"),
 )
 
 

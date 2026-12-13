@@ -858,11 +858,12 @@ exit 9 4211.
 | Recipe | What it does |
 |---|---|
 | `just quick [pat…]` | edit loop ([below](#just-quick)) |
-| `just handoff [base] [jobs]` | a stream's hand-off gate from one command ([below](#just-handoff)) |
+| `just handoff [base]` | a stream's hand-off gate from one command, no mutation pass ([below](#just-handoff)) |
 | `just check` | merge-batch gate ([below](#just-check)) |
-| `just land <branch> [jobs]` | the integrator's merge of one branch (docs/agent/rules.md 10, decision 7600; [below](#just-land)) |
+| `just land <branch>` | the integrator's merge of one branch, no mutation pass or fuzzer (docs/agent/rules.md 10, decision 7600; [below](#just-land)) |
+| `just background [jobs]`, `just background-report` | the mutation pass and the long sweeps and fuzzers on master, at idle priority in a worktree of their own, written to a report; no landing waits for it ([below](#just-background)) |
 | `just linearize [--dry-run] [upstream]` | in the checkout on master, before a push: rewrites master since `upstream` (default `origin/master`) as one plain commit per commit of its first-parent line, a landing's merge replaced by a commit with exactly its files and its branch's message and author (several commits' messages oldest first), so nothing is gated again; refuses off master, with uncommitted changes, an `upstream` not an ancestor, or an octopus merge; moves `refs/weir/mutated` along (decision 14003; scripts/linearize_test.sh) |
-| `just deep <base> [seed]` | round gate, once at its end ([below](#just-deep)) |
+| `just deep <base> [seed]` | the long gate `just background` runs on master, off the critical path ([below](#just-deep)) |
 | `just mutants-owed [base] [jobs] [flags]` | the mutants src/ has that it did not have, or excluded, at `refs/weir/mutated` (the last pass's HEAD, shared by worktrees) or `base` if newer, through `just weir-mutants --since` (by key, so moved code owes nothing; [below](#just-weir-mutants)); moves the ref to HEAD unless the driver failed to run (exit 1, 4); survivors, timeouts and deferred mutants to mutants.land/<from>-<to>.txt, marked `(rerun after a timeout)`, `(missed on a sample)` or `(deferred behind a survivor of its function)`, and exit 1; first refuses a `TMPDIR` on tmpfs |
 | `just mutants-diff [base] [jobs] [--iterate]` | the mutants the working tree's src/ has that base did not, through `just weir-mutants --since` (timeouts rerun once at a quarter of the jobs, [below](#just-weir-mutants)); `--iterate` reruns only what the last run did not catch, by key, so an edit above a mutant does not rerun it; `--re <regex>` (repeatable) narrows to mutants whose names match; first refuses a `TMPDIR` on tmpfs. It reads no `model/` file: the model's pass is `just model-mutants` |
 | `just mutants [jobs]` | every mutant (~20000 by `cargo mutants --list`; put TMPDIR on disk, or it is refused first; `just weir-mutants --iterate` resumes) |
@@ -889,6 +890,7 @@ It runs:
 - corpus (or cases matching pat), spec, examples, cli, laws, std_demand (demand-driven lowering over every tests/std program, example and surface accept case), 600-program sweep, 1000-mutant fuzzer smoke;
 - then the harness lint and `scripts/harness_test.sh` (its line budget, above, and the planted refusals of `host`, `cores` and the rule markers), and `scripts/guarantees_test.sh` (docs/guarantees.md's check, above);
 - `scripts/land_test.sh` (below);
+- `scripts/background_test.sh` ([`just background`](#just-background));
 - `scripts/metrics_test.sh` (`scripts/metrics.py`'s command-line forms);
 - `scripts/weir_mutants_test.sh` (below);
 - `scripts/handoff_test.sh` (below);
@@ -910,6 +912,7 @@ It runs:
 - markers;
 - harness lint, `scripts/harness_test.sh` and `scripts/guarantees_test.sh`;
 - `scripts/land_test.sh`;
+- `scripts/background_test.sh`;
 - `scripts/metrics_test.sh`;
 - `scripts/weir_mutants_test.sh`;
 - `scripts/rule30_test.sh`;
@@ -938,12 +941,12 @@ The gate a stream owes before it hands its branch off (docs/agent/rules.md 38, 4
 In order, each step run whatever an earlier one found: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, every test binary (`cargo test --profile gate --no-fail-fast`), `just quick`;
 with `base`, when model/ changed since it, `just model` then `MODEL_DIFF_PIN=1 just model-diff` (model-diff builds only `kw`, so a proof broken by a changed function shows only here; decision 10030), else `handoff: model/ unchanged since <base>, no model build`;
 with `base`, when src/check/, scripts/matrices.py or tests/matrices/ changed since it, `just matrices` over the justfile's `check_matrices`, the list `just land` runs for a src/check/ change (step `matrices`, failing as `handoff: FAILED (matrices)`; decision 10056), else `handoff: src/check/ and the matrices unchanged since <base>, no matrices`;
-with `base`, when src/, std/, `Cargo.toml`, `Cargo.lock` or playground/ changed since it, `cargo check --release --manifest-path playground/Cargo.toml --target wasm32-unknown-unknown` (the wasm crate builds the CLI's types; step `playground`, failing as `handoff: FAILED (playground)`; decision 10057), else one `no playground check` line;
-with `base`, when a src/ line changed since it, `just mutants-diff <base> [jobs]` (so `TMPDIR` is on disk, as that recipe asks), whose survivors are the stream's to triage.
-Without `base` one line says neither the mutation pass, the model build nor the matrices ran: a branch that changes src/ or model/ owes `just handoff <base>`.
+with `base`, when src/, std/, `Cargo.toml`, `Cargo.lock` or playground/ changed since it, `cargo check --release --manifest-path playground/Cargo.toml --target wasm32-unknown-unknown` (the wasm crate builds the CLI's types; step `playground`, failing as `handoff: FAILED (playground)`; decision 10057), else one `no playground check` line.
+No mutation pass, with a base or without: survivors are found by [`just background`](#just-background) on master, after the landing.
+Without `base` one line says neither the model build, the matrices nor the playground check ran: a branch that changes src/ or model/ owes `just handoff <base>`.
 First line `handoff: gating <sha>` (`with uncommitted changes` when the tree is dirty: the result then describes no commit); one `handoff: <step> exit=<n> (log target/handoff/<step>.log)` per step;
 last line `handoff: ok`, or `handoff: FAILED (<steps>)` with exit 1.
-`scripts/handoff_test.sh` (in `quick` and `check`) runs the recipe in a scratch repository with a stubbed `cargo`: last line `handoff_test: ok`.
+`scripts/handoff_test.sh` (in `quick` and `check`) runs the recipe in a scratch repository with a stubbed `cargo` (no mutation recipe is called, a src/ change or none): last line `handoff_test: ok`.
 
 #### just records
 
@@ -968,7 +971,7 @@ The side files a past fold read are kept in `spikes/r<N>-records/` (r8900's, r92
 
 #### just land
 
-First refuses a `TMPDIR` on tmpfs ([`just weir-mutants`](#just-weir-mutants)), before it takes the lock or touches the landing tree, since the mutation pass runs in it.
+No mutation pass, no fixed mutation set and no fuzzer runs in a landing: they are [`just background`](#just-background)'s, on master, and never block or fail a landing; a landing leaves `refs/weir/mutated` where it was.
 Refuses a checkout with uncommitted changes (rule 19) and a second landing while one holds `.git/weir-land.lock`.
 The merge is made and gated in the landing tree, a detached worktree beside the repository (`<repository>-landing`, made on first use with the checkout's `model/.lake` copied in, then reset at every landing;
 only the recipe writes it;
@@ -976,8 +979,8 @@ its `target/` serves every landing, and each step's log is `target/land/<n>.log`
 a branch that does not merge cleanly is refused.
 Its steps, each in its own process group, numbered (logs, failures) in this order whatever order they end in:
 
-- `cargo fmt --check` and `python3 scripts/harness.py lint`, one after the other (a failure of either stops here, before the build and the mutation pass);
-- release build (a failure stops here, and stops the mutation pass);
+- `cargo fmt --check` and `python3 scripts/harness.py lint`, one after the other (a failure of either stops here, before the build);
+- release build (a failure stops here);
 - re-bless every std interface, corpus.md and rule-examples.md (`WEIR_BLESS=1 cargo test --test spec`);
 - when it touches `src/`, `std/`, `Cargo.toml`, `Cargo.lock` or `playground/`, `cargo check --release --manifest-path playground/Cargo.toml --target wasm32-unknown-unknown` (the wasm crate builds the CLI's types and no other step compiles it; decision 10057);
 - when the merge touches `model/`, `just model` (every proof, `--wfail`, no `sorry`: rule 29, since two proof branches each built alone merge unbuilt and `model-diff` builds only `kw`;
@@ -994,61 +997,71 @@ Its steps, each in its own process group, numbered (logs, failures) in this orde
 - when it touches `src/`, `std/` or `tests/`, every test binary (the suites no stream's own gate named, `--test metamorphic` among them; decision 10611): `cargo test --profile gate --no-fail-fast` builds them and runs the doc tests, its runner recording how cargo runs each binary (directory, environment, arguments) and running none;
   then each binary runs as recorded, on cpus of its own (below), every one whatever another did, and the step fails when its build or any binary failed, ``(exit 101; log <n>.log; failed: <n>/<binary>.log …)``;
   `bash scripts/land_dispatch.sh <tree> <logs dir>` runs the binaries of a built tree the same way, alone;
-  `<n>.log` ends with a line a binary: its exit status, seconds, CPU-seconds, cpus and log;
-- when it changes what the fixed mutation set reads (`src/`, `std/`, `Cargo.toml`, `Cargo.lock`, the seeds in `tests/corpus`, `tests/std`, `docs/core-examples.md`, `examples/core` and `tests/examples-extra`, and the fuzzer: `tests/mutate.rs`, `tests/mutator`, `tests/generator/judge.rs`, `tests/common`), `just mutate-set` on the merge (rule 47: each added case moves the set's sample, so a branch's own clean run says nothing of the merge),
-  whose finding adds ``land: FAILED: the fixed mutation set on the merge (rule 47): FINDING … mutant <i> …; replay one in <landing tree> with `WEIR_MUT_SEED=1 WEIR_MUT_REPLAY=<mutant> just mutate` ``.
+  `<n>.log` ends with a line a binary: its exit status, seconds, CPU-seconds, cpus and log.
 
-The order they start in (decision 10610): the two checks; the release build, the mutation pass beside it; once the build passed, the blessing beside `just model` and model-diff;
+The order they start in (decision 10610): the two checks; the release build; once the build passed, the blessing beside `just model` and model-diff;
 once the blessing ended, what it moved is read (the pin, in model/, once model-diff ended: no other step writes there) and every other step starts, `model-matrices-diff` once model-diff ended, each test binary once built.
-The cpus are the caller's affinity mask, a core's two threads together (decision 10613): a mutation pass with mutants to run holds half its cores until it ends;
+The cpus are the caller's affinity mask, a core's two threads together (decision 10613):
 each test binary, the matrices, `model-matrices-diff` and the native differential holds whole cores of its own, as `scripts/land_sched.py plan` decides (decision 12350): its width is its share of the mask in proportion to the CPU-seconds it spent at the last landing among all the work left, the binaries still building and what the running jobs have left counted;
 the costs are in `.git/weir-land-costs` (read from `times`, so a new landing tree plans with the old one's; a job never recorded is taken as the costliest), and no job is planned to end the work in under a minute;
 the costliest queued job starts once half its width is free, and behind one that cannot, a job starts only on its whole width;
-a test binary runs as many workers as its width (`WEIR_TEST_JOBS`, `RUST_TEST_THREADS`) and takes the cpus freed later up to that many, its processes re-pinned, before any queued job starts: one started beside the pass widens once the pass ends;
-the builds and the model's steps run on the cpus no step holds; `mutate-set` starts last (its test binary built once the blessing ended, in `<n>.build.log`), once no other job is queued or can be, with one worker a cpu of the mask (as many as free memory holds at 1.5 GiB each, `WEIR_MUT_JOBS`) on at least a third that many cpus, and takes every cpu freed after that no test binary takes (its processes re-pinned), up to one a worker:
-its verdict is the same at any worker count and speed while each worker gets a third of a cpu, but a filler at nice 19 under the other steps starved workers past `tests/mutate.rs`'s tenfold grace into timeout findings (decision 10613).
+a test binary runs as many workers as its width (`WEIR_TEST_JOBS`, `RUST_TEST_THREADS`) and takes the cpus freed later up to that many, its processes re-pinned, before any queued job starts;
+the builds and the model's steps run on the cpus no step holds.
 A landing runs the checkout's recipe and scripts, not the merged tree's: a change to `land`, `scripts/land_sched.py` or `scripts/land_dispatch.sh` takes effect at the landing after its own.
 
 Any failure exits 1 with the checkout untouched (its commit, clean), one `land: FAILED: <step> (exit N; log <path>)` line per failed step, last, in the steps' order;
-every gating step runs to its end, while the mutation pass is stopped at the first failure and nothing of it is recorded (`refs/weir/mutated`, mutants.land/ and the checkout's mutants.out stay as they were).
-Only then is the checkout fast-forwarded to the gated merge (refused if it moved meanwhile), `land: <branch> merged as <sha>`, and the mutation pass, once it ends, is recorded in the checkout (decision 10612).
-The pass is `mutants-owed`'s two halves apart: `just _mutants-pass` (the driver, `just weir-mutants --since <refs/weir/mutated>`, `jobs` passed on, default the driver's) runs in the landing tree on the merge from the start, its mutants.out seeded from the checkout's (the killers it reads first);
-`just _mutants-record` then runs in the checkout: the pass's mutants.out replaces the checkout's (the one before it to mutants.out.old), the ref moves to the merge, survivors and timeouts go to mutants.land/<from>-<to>.txt, and the pass's log, the last, is printed:
-its survivors fail it with the merge in, a test gap rather than a red master;
+every step runs to its end.
+Only then is the checkout fast-forwarded to the gated merge (refused if it moved meanwhile), `land: <branch> merged as <sha>`;
 a branch that moved while it was gated is merged as it was when gating began, and the landing fails with ``land: FAILED: <branch> is merged as it was when gating began (<sha>), but it moved to <sha> meanwhile; land it again for the commits after``;
 last line `land: ok`.
-A SIGTERM or SIGINT stops every running step's process group, waits up to ten seconds for its processes to end (`weir explore` ends the path it is on, holding the lock meanwhile), kills what remains, and exits 143 with `land: interrupted; the checkout stays at <sha>` (or, once the merge is in, that the branch is merged and the next `just land` or `just mutants-owed` runs the pass: `refs/weir/mutated` moves only after a pass);
+A SIGTERM or SIGINT stops every running step's process group, waits up to ten seconds for its processes to end (`weir explore` ends the path it is on, holding the lock meanwhile), kills what remains, and exits 143 with `land: interrupted; the checkout stays at <sha>`;
 the next `just land` reports the interrupted landing from `.git/weir-land.state` and resets the landing tree.
 
-`scripts/land_test.sh` (in `quick` and `check`) runs this recipe over a scratch repository with a stubbed `cargo` (two test binaries), `model`, `model-diff`, `model-matrices-diff`, `matrices`, `mutate-set` and `weir-mutants`:
+`scripts/land_test.sh` (in `quick` and `check`) runs this recipe over a scratch repository with a stubbed `cargo` (two test binaries), `model`, `model-diff`, `model-matrices-diff` and `matrices`, and `mutants-owed`, `mutate-set` and `weir-mutants` stubs that leave a marker when called:
 
-- a failing case, a format error, a stale blessing, a failing matrix the branch adds, a mutation-set finding (named, with its replay), a failing proof, a failing `model-matrices-diff`, a dirty checkout, a conflict and a SIGTERM mid-gate each leave the checkout at its commit;
+- a failing case, a format error, a stale blessing, a failing matrix the branch adds, a failing proof, a failing `model-matrices-diff`, a dirty checkout, a conflict and a SIGTERM mid-gate each leave the checkout at its commit;
 - a checker change runs the 14 matrices with `WEIR` unset;
-- a branch changing `src/` runs `mutate-set` and one changing only `docs/` or `tests/matrices` does not;
+- a branch changing `src/` lands calling no mutation recipe, `refs/weir/mutated` where it was;
 - a branch changing `model/` runs `just model` and one changing only `docs/` does not;
 - a branch changing `model/` or `src/check/` runs `model-matrices-diff` whole and one adding a matrix runs it over that matrix, while one changing only `docs/`, or `src/` outside the checker, does not;
 - a branch that gains a commit mid-gate lands as it was, and the last line names the move;
 - each test binary runs from the landing tree with cargo's environment, and one failing while the other runs leaves the other to run to its end, the last line naming the failed one's log;
-- a SIGTERM while the playground check, `mutate-set` and the mutation pass run stops all three, the landing exiting only once `mutate-set`, which ends a second after its SIGTERM, has; nothing is recorded;
-- a mutation pass that ended before the gate failed, and one the failure stopped, leave the ref, mutants.land/ and the checkout's mutants.out as they were;
-- a SIGTERM in the pass once the merge is in leaves the ref, and the next landing reports it and covers its lines; that landing's survivor is listed in the checkout's mutants.land/ and mutants.out and the ref moves to the merge;
-- a good branch lands, its pass run in the landing tree;
-- `mutate-set` starts once nothing else is queued, its workers no more than the cpus, and takes the pass's cpus once the pass ends;
+- a SIGTERM while the playground check and a test binary run stops both, and no landing calls a mutation recipe;
+- a good branch lands;
+- `scripts/land_sched.py replay` over a real landing's binaries meets its bound;
 - last line `land_test: ok`.
 
 #### just deep
 
+Off the critical path: what [`just background`](#just-background) runs on master, and what a person may run in a worktree; no landing waits for it.
 First refuses a `TMPDIR` on tmpfs ([`just weir-mutants`](#just-weir-mutants)), before anything else, since `mutants-owed` runs hours in.
-Refuses the main checkout (rule 34; `WEIR_GATE_HERE=1` overrides), then check (stops there if it fails), then every step whatever an earlier one found, failures listed at the end:
+Refuses the main checkout (rule 34; `WEIR_GATE_HERE=1` overrides), then check (stops there if it fails), then every step whatever an earlier one found (the private recipe `_deep-steps`, which `background` runs too), one `deep: <step>: exit <n>, <s> s` line each, failures listed at the end:
 
 - every route matrix whole (`just matrices` on check's release build, whose cache holds the samples check ran: a HOLE row not in `tests/matrices/known-holes.txt` fails it;
   at 21e13b48c 172,686 programs, 2,934 CPU-s past the samples' 268, 1,592 s on 2 hyperthreads; decision 7902);
-- `mutants-owed` (what no landing covered, from base on), with `--no-defer`: every mutant judged;
+- `mutants-owed` (what no earlier pass covered, from base on), with `--no-defer`: every mutant judged;
 - 100000-program sweep;
 - 10-minute fuzzer on seed (fresh from /dev/urandom unless given, printed);
 - AFL smoke;
 - playground smoke (wasm engine = CLI);
 - native and model differentials.
+
+#### just background
+
+The mutation pass and the long sweeps and fuzzers, off the critical path: run on master, on an idle host or overnight; a landing never waits for it, and it never waits for a landing.
+`just background [jobs]` resets `<repository>-background`, a worktree beside the checkout made on first use (the checkout's `model/.lake` copied in), detached at master's commit, and runs there at idle priority (`nice -n 19`, `ionice -c 3` where it works, and a user systemd scope with `MemoryMax` three quarters of the memory where `systemd-run --user --scope` works):
+`just check`, then `deep`'s other steps from `refs/weir/mutated` as the base, every one whatever an earlier one found (a failed `check` stops nothing here, as it stops `deep`), on a fresh seed; the steps are master's recipes, the tree's justfile.
+`TMPDIR` unset or on tmpfs becomes `target/tmp` in the background tree; the main checkout's refusal does not apply (the tree is a worktree).
+The report is one file outside every worktree, `<git common dir>/weir-background/<commit>.md`, with `last.md` linking to the last, and the logs beside it in `<commit>/` (`<nn>.log` a step, `steps.tsv`):
+the commit, the base, the seed, whether `refs/weir/mutated` moved, a table of each step's exit status, wall seconds and log, every mutation survivor as `weir-mutants` names it (`mutants.land/<from>-<to>.txt`), every finding with its replay (a fuzzer `FINDING` as `WEIR_MUT_SEED=<seed> WEIR_MUT_REPLAY=<i> just mutate 600`, `check`'s fixed set with seed 1, any other failed step as its command at the commit, with its `FINDING`, `HOLE`, `FAILED` and `panicked` lines), and the logs' paths.
+It exits 0 once it ran to its end, whatever it found: findings are the report's, filed as test gaps and backlog items at the next session's start.
+It exits 1 when it cannot run, writing no report: `refs/weir/mutated` unset (`git update-ref refs/weir/mutated <commit>` sets the base), a background tree it cannot make or reset, or another run holding its own lock, `<git common dir>/weir-background/lock` (not the landing's).
+Its `mutants-owed` moves `refs/weir/mutated` to the commit it covered once the pass ran to its end, survivors or not, so they are not run again; the survivors are in the report.
+`mutants-owed` is the only recipe that marks a commit covered (`linearize` carries the ref along; no landing moves it): the background job, or a person running it.
+Started detached: `systemd-run --user --unit=weir-background --collect just background` (`journalctl --user -u weir-background` follows it), or, with no user manager, `setsid just background >"$(git rev-parse --git-common-dir)/weir-background.log" 2>&1 < /dev/null &`; no timer is installed.
+`just background-report` prints `last.md`, or says no run has ended and exits 1.
+`scripts/background_test.sh` (in `quick` and `check`) runs both over a scratch repository with stubbed steps and driver:
+the ref unset and the lock held each exit 1 with no report; a run with a failing `check`, a surviving mutant and a fuzzer finding runs every step in the background tree at nice 19 and exits 0, its report naming the survivor and the finding with its replay; the ref moves to master; the checkout it started from keeps its HEAD, index and files; last line `background_test: ok`.
 
 #### just weir-mutants
 
@@ -1122,10 +1135,10 @@ It runs the driver's `run::tests` (the stage order and a sample), `defer_*` (a s
 It also runs the driver's `cap_*` tests over a stub test binary under a 64M cap: a mutant under which one test reads /dev/zero into memory is listed `caught m (…) by t::grows (killed at the memory cap)` within seconds and the pass exits 0, the same test growing unmutated fails the baseline naming the test and `WEIR_MUTANT_MEM`, the timeout kills a test's children inside its scope, and with no `systemd-run` on `PATH` the cap is off, said on stderr (a host with no user systemd skips the capped half, saying so).
 The driver is outside the root crate's clippy gate: `cargo clippy --all-targets` run inside mutants/ picks up the root clippy.toml's disallowed methods (`std::process::id`, `std::env::temp_dir`) and fails on the driver's own code (22 errors in its bin target in round r9800).
 
-Every recipe that reaches the driver (`weir-mutants`, `land`, `deep`, `mutants-owed`, `mutants-diff`, `mutants`) depends on the private recipe `_tmpdir-on-disk`, so it refuses a `TMPDIR` on tmpfs, and an unset one when `/tmp` is tmpfs, before it does anything else:
+Every recipe that reaches the driver (`weir-mutants`, `deep`, `mutants-owed`, `mutants-diff`, `mutants`) depends on the private recipe `_tmpdir-on-disk`, so it refuses a `TMPDIR` on tmpfs, and an unset one when `/tmp` is tmpfs, before it does anything else:
 exit 1, with a line naming docs/agent/rules.md 21 and the fix, `TMPDIR=/var/tmp/<round>/<name>` (parallel agents' scratch trees filled `/tmp`'s inodes and failed gates mid-run).
 `scripts/weir_mutants_test.sh` (in `quick` and `check`) runs those recipes in a scratch directory with a stubbed `cargo` and driver:
-with a `TMPDIR` on a tmpfs mount each of them exits 1 with that line and nothing else (no build, no landing tree), one on disk lets `weir-mutants` reach the driver with its arguments as given, and an unset one is refused exactly when `/tmp` is tmpfs;
+with a `TMPDIR` on a tmpfs mount each of them exits 1 with that line and nothing else (no build), one on disk lets `weir-mutants` reach the driver with its arguments as given, and an unset one is refused exactly when `/tmp` is tmpfs;
 last line `weir_mutants_test: ok`.
 
 `land`, `deep` and `model` also depend on the private recipe `_host-room` (`python3 scripts/harness.py host --gate`): above 95 percent of btrfs metadata, where a full build fails with ENOSPC whatever `df` shows (round r9200 at 36.1 of 37.5 GiB), they exit 1 naming docs/agent/rules.md 25 and the commands to free it.

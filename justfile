@@ -1,5 +1,6 @@
 # Developer entry points; docs/commands.md explains each. Three tiers (docs/process.md §8):
-# `quick` while editing, `check` before a merge batch lands, `deep` once at a round's end.
+# `quick` while editing, `check` before a merge batch lands, `deep` off the critical path, on
+# master in the background (`just background`); no landing waits for it.
 
 # The per-user cache the suites' processes use (`XDG_CACHE_HOME`): the tree's own, so a gate
 # neither reads nor fills the user's (kept checks, runtime objects; docs/commands.md).
@@ -7,7 +8,7 @@ test_cache := justfile_directory() / "target" / "test-cache"
 
 # Tier 1, the edit loop: the corpus, spec, examples, CLI, formatter, law tests, a 600-program
 # generator sweep, a 1000-mutant fuzzer smoke, the harness lint and its line budget's test
-# (scripts/harness_test.sh) and its guarantees check's (scripts/guarantees_test.sh, seconds), the landing recipe's test (scripts/land_test.sh, seconds), `linearize`'s (scripts/linearize_test.sh, a second),
+# (scripts/harness_test.sh) and its guarantees check's (scripts/guarantees_test.sh, seconds), the landing recipe's test (scripts/land_test.sh, seconds), the background job's (scripts/background_test.sh, seconds), `linearize`'s (scripts/linearize_test.sh, a second),
 # scripts/metrics.py's (scripts/metrics_test.sh, a second) and `weir-mutants`' refusal of a tmpfs
 # `TMPDIR` (scripts/weir_mutants_test.sh, a second), the hand-off gate's
 # (scripts/handoff_test.sh, a second), the records fold's (scripts/records_test.sh, seconds) and
@@ -72,6 +73,7 @@ quick *pats:
         scripts/harness_test.sh
         scripts/guarantees_test.sh
         scripts/land_test.sh
+        scripts/background_test.sh
         scripts/linearize_test.sh
         scripts/metrics_test.sh
         scripts/weir_mutants_test.sh
@@ -89,10 +91,11 @@ quick *pats:
 check_matrices := "depth handle-copy state-handle op-result op-result-field loan-lent loan-hunt loan-handle-field holder-write entry-identity entry-hunt entry-child entry-exit product"
 
 # A stream's hand-off gate from one command (docs/agent/rules.md 38, 46): format, lints, every
-# test binary, `quick`, and, given the stream's base, the mutation pass over the src/ lines
-# changed since it. Every step runs whatever an earlier one found; the first line names the
-# commit gated, the last the result and the failed steps. Logs: target/handoff/<step>.log.
-handoff base="" jobs="":
+# test binary, `quick`, and, given the stream's base, the model build, the route matrices and the
+# playground check when what they read changed since it; no mutation pass (`just background`'s).
+# Every step runs whatever an earlier one found; the first line names the commit gated, the last
+# the result and the failed steps. Logs: target/handoff/<step>.log.
+handoff base="":
     #!/usr/bin/env bash
     set -uo pipefail
     trap 'exit 143' TERM; trap 'exit 130' INT
@@ -112,7 +115,7 @@ handoff base="" jobs="":
     step tests cargo test --profile gate --no-fail-fast
     step quick just quick
     if [ -z "{{base}}" ]; then
-        echo "handoff: no base given, so no mutation pass, no model build and no matrices: a branch that changes src/ or model/ owes \`just handoff <base>\`"
+        echo "handoff: no base given, so no model build, no matrices and no playground check: a branch that changes src/ or model/ owes \`just handoff <base>\`"
     elif git diff --quiet "{{base}}" -- model; then
         echo "handoff: model/ unchanged since {{base}}, no model build"
     else
@@ -136,17 +139,10 @@ handoff base="" jobs="":
     else
         step playground cargo check -q --release --manifest-path playground/Cargo.toml --target wasm32-unknown-unknown
     fi
-    if [ -z "{{base}}" ]; then
-        :
-    elif git diff --quiet "{{base}}" -- src; then
-        echo "handoff: no src/ line changed since {{base}}: no mutation pass"
-    else
-        step mutants just mutants-diff "{{base}}" {{jobs}}
-    fi
     if [ ${#failed[@]} = 0 ]; then echo "handoff: ok"; else echo "handoff: FAILED (${failed[*]})" >&2; exit 1; fi
 
 # Tier 2, before every commit (docs/process.md): no merge markers, the harness lint and its line
-# budget's test, the guarantees check's test, the landing recipe's test, scripts/metrics.py's and `weir-mutants`' tmpfs
+# budget's test, the guarantees check's test, the landing recipe's and the background job's tests, scripts/metrics.py's and `weir-mutants`' tmpfs
 # refusal's, rule 30's build refusal's (scripts/rule30_test.sh), the benches' `perf stat` reading's (scripts/perf_counted_test.sh), rules 19's and 33's checks at the call (`rule19-test`), the playground's page-state tests (node), format, lints, every
 # suite, the stable build, the release
 # generator sweep, the route matrices' samples (`matrices --gate`: 281 CPU-s at the base, decision
@@ -162,6 +158,7 @@ check:
     scripts/harness_test.sh
     scripts/guarantees_test.sh
     scripts/land_test.sh
+    scripts/background_test.sh
     scripts/metrics_test.sh
     scripts/weir_mutants_test.sh
     scripts/handoff_test.sh
@@ -193,23 +190,18 @@ check:
 # (`model-matrices-diff`) when the merge changes the model, the checker or a matrix, the native
 # accept differential when accept cases changed, the
 # route matrices the merge adds or changes (and the loan, entry and product ones when src/check/ changed),
-# every test binary when src/, std/ or tests/ changed, and `mutate-set` when the merge changes
-# what the fixed mutation set reads (rule 47). A blessing that moves a file fails the
+# and every test binary when src/, std/ or tests/ changed. A blessing that moves a file fails the
 # landing: the branch merges master and blesses in its own worktree, where the moved interface is
-# reviewed. Only a merge that passes every step is fast-forwarded onto the checkout. The mutation
-# pass owed (`mutants-owed`), whose survivors are test gaps, not a red master, runs on the merge in
-# the landing tree while it is gated and is recorded in the checkout after the fast-forward; a
-# failed gate stops it, and nothing of it is recorded (decision 10612).
+# reviewed. Only a merge that passes every step is fast-forwarded onto the checkout. No mutation
+# pass and no fuzzer runs here: they are `just background`'s, on master, and never block a landing.
 # A step starts once what it reads is written, not once the step before it ended (decision 10610):
-# after the format and the lint, the release build beside the mutation pass; after the build, the
-# blessing beside the model's steps; after the blessing (its moved files read first), every other
-# step, each test binary on its own (decision 10611). The cpus are the caller's affinity mask
-# (decision 10613), and no step's tests share theirs: a mutation pass with mutants to run holds
-# half of them; each test binary, matrix run, `model-matrices-diff` and the native differential
-# holds cpus of the rest, as scripts/land_sched.py plans (decision 12350); the builds and the
-# model's steps share the cpus no step holds; `mutate-set` starts last, once nothing else is
-# queued, and takes every cpu freed after.
-land branch jobs="": _tmpdir-on-disk _host-room
+# after the format and the lint, the release build; after the build, the blessing beside the
+# model's steps; after the blessing (its moved files read first), every other step, each test
+# binary on its own (decision 10611). The cpus are the caller's affinity mask (decision 10613),
+# and no step's tests share theirs: each test binary, matrix run, `model-matrices-diff` and the
+# native differential holds cpus of its own, as scripts/land_sched.py plans (decision 12350); the
+# builds and the model's steps share the cpus no step holds.
+land branch: _host-room
     #!/usr/bin/env bash
     set -uo pipefail
     # An edit given a relative path from another worktree lands here (rule 19); merge only a clean tree.
@@ -226,15 +218,10 @@ land branch jobs="": _tmpdir-on-disk _host-room
     # The cpus and the jobs: started, reaped, handed cpus (`running` holds them by process group).
     source "{{justfile_directory()}}/scripts/land_dispatch.sh"
     if [ -s "$state" ]; then
-        read -r pb ps pm <"$state"
-        if [ -n "${pm:-}" ] && git merge-base --is-ancestor "$pm" HEAD; then
-            echo "land: the landing of $pb was interrupted in its mutation pass; it is merged (${pm:0:8}), and this landing's pass covers its lines (refs/weir/mutated did not move)" >&2
-        else
-            echo "land: the landing of $pb onto ${ps:0:8} was interrupted before its merge reached the checkout; nothing of it was committed here, and its landing tree is reset now" >&2
-        fi
+        read -r pb ps <"$state"
+        echo "land: the landing of $pb onto ${ps:0:8} was interrupted before its merge reached the checkout; nothing of it was committed here, and its landing tree is reset now" >&2
     fi
     start=$(git rev-parse HEAD) cur=$(git symbolic-ref --short -q HEAD || true)
-    m=""
     halt() { local p; for p; do kill -TERM -- "-$p" 2>/dev/null || kill -TERM "$p" 2>/dev/null; done; }
     interrupted() {
         # With `jobs -p`, a step forked as the signal came, before `running` names it.
@@ -245,11 +232,7 @@ land branch jobs="": _tmpdir-on-disk _host-room
         # so the next landing can start once this one has exited.
         for _ in $(seq 100); do pgrep -g "$(IFS=,; echo "${g[*]}")" >/dev/null || break; sleep 0.1; done
         for p in "${g[@]}"; do kill -KILL -- "-$p" 2>/dev/null; done
-        if [ -n "$m" ] && git merge-base --is-ancestor "$m" HEAD; then
-            echo "land: interrupted in the mutation pass; {{branch}} is merged (${m:0:8}), and the next \`just land\` or \`just mutants-owed\` runs the pass" >&2
-        else
-            echo "land: interrupted; the checkout stays at ${start:0:8}, {{branch}} is not merged into it" >&2
-        fi
+        echo "land: interrupted; the checkout stays at ${start:0:8}, {{branch}} is not merged into it" >&2
         exit 143
     }
     trap interrupted TERM INT
@@ -267,7 +250,6 @@ land branch jobs="": _tmpdir-on-disk _host-room
     case $cur in master|main|"") ;; *) msg="$msg into $cur" ;; esac
     git -C "$tree" merge -q --no-ff -m "$msg" "{{branch}}" >"$logs/merge.log" 2>&1 || { git -C "$tree" merge --abort 2>/dev/null; rm -f "$state"; echo "land: {{branch}} does not merge cleanly here; merge master into the branch in its own worktree, gate it there, then land" >&2; exit 1; }
     m=$(git -C "$tree" rev-parse HEAD)
-    echo "{{branch}} $start $m" >"$state"
     # Which steps run, from what the merge changes. Each is numbered here, in the order its log
     # (target/land/<n>.log) and its failure are listed whatever order the steps end in.
     changed() { ! git -C "$tree" diff --quiet HEAD^1 HEAD -- "$@"; }
@@ -308,13 +290,6 @@ land branch jobs="": _tmpdir-on-disk _host-room
     # Every suite, not the ones a stream chose to run: a landing that skips one lands what only
     # `--test metamorphic` or another unrun binary sees (decision 7327).
     ! changed src std tests || plan tests "cargo test --profile gate --no-fail-fast"
-    # The fixed mutation set on the merge (rule 47): each added case moves its sample, so a
-    # branch's clean run says nothing of the merge (round r7820: master red on `check` from
-    # c068a9f1d to 67ebfcac, decision 8060). It runs when the merge changes what the set reads:
-    # the crate and its std, the seeds (tests/mutator's `load_seeds`: the corpus, tests/std,
-    # docs/core-examples.md, `common::example_files("w")`) and the fuzzer and its oracle.
-    ! changed src std Cargo.toml Cargo.lock tests/mutate.rs tests/mutator tests/generator/judge.rs tests/common tests/corpus tests/std docs/core-examples.md examples/core tests/examples-extra || plan mutset "just mutate-set"
-    plan pass "just mutants-owed"
 
     # What each job that holds cpus spent at the last landing, kept beside the lock so a new
     # landing tree plans with the old one's; the binaries' share is planned before they are built.
@@ -341,54 +316,20 @@ land branch jobs="": _tmpdir-on-disk _host-room
             mats) set -- env -u WEIR just matrices $mats ;;
             # Builds the binaries and records how cargo runs each (the runner), running none.
             tests) set -- env RUSTC_WRAPPER= CARGO_INCREMENTAL=0 XDG_CACHE_HOME="$tree/target/test-cache" WEIR_LAND_CAPTURE="$cap/run" cargo test -q --profile gate --no-fail-fast --config "target.$host.runner = ['$logs/runner']" ;;
-            # `mutate-set`'s test binary built while it waits for cpus; no verdict (its own build
-            # repeats a failure), its log beside its step's.
-            mutbuild) log=$logs/${num[mutset]}.build.log; set -- env RUSTC_WRAPPER= CARGO_INCREMENTAL=0 cargo test -q --release --no-run --test mutate ;;
-            # Its workers fixed now (`WEIR_MUT_JOBS`), while its cpus grow (`dispatch`).
-            mutset) set -- env RUSTC_WRAPPER= CARGO_INCREMENTAL=0 WEIR_MUT_JOBS="$mjobs" just mutate-set ;;
-            pass) set -- just -q _mutants-pass "$from" "$m" "{{jobs}}" ;;
             t:*) start_bin "$id" "$cpus"; return ;;
         esac
         launch "$id" "$cpus" "$tree" "$log" "$@"
     }
     # The jobs that hold cpus, as `plan` decides (`pending`: the binaries' cost while they are
-    # built). Then `mutate-set` (decision 10613), once no job is queued or can still be: its
-    # 130,000 mutants are judged alike at any worker count and speed while each worker gets a third
-    # of a cpu (tests/mutate.rs gives a starved one ten times its 30 s), so it starts with
-    # `mjobs` workers, one a cpu of the mask as many as free memory holds at 1.5 GiB each
-    # (tests/mutate.rs `default_jobs`), on a third of that many cpus at least, and takes every cpu
-    # freed after, up to one a worker, its processes re-pinned.
+    # built).
     dispatch() {
-        local p k mem cg
         pending=0
         [ -z "${num[tests]:-}" ] || [ -n "${rc[tests]+x}" ] || pending=$tcost
         hand_out
-        [ ${#queue[@]} = 0 ] && [ ${#free[@]} -gt 0 ] && [ -n "${rc[bless]+x}" ] || return 0
-        { [ -z "${num[tests]:-}" ] || [ -n "${rc[tests]+x}" ]; } && { [ -z "${num[mmd]:-}" ] || [ -n "${rc[mdiff]+x}" ]; } || return 0
-        if [ -n "${mwait:-}" ]; then
-            mem=$(( $(awk '/^MemAvailable:/ { print $2 }' /proc/meminfo) * 1024 ))
-            cg=/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup)
-            if [ -r "$cg/memory.max" ] && [ "$(cat "$cg/memory.max")" != max ]; then
-                k=$(( $(cat "$cg/memory.max") - $(cat "$cg/memory.current") + $(awk '/^inactive_file / { print $2 }' "$cg/memory.stat") ))
-                [ "$k" -ge "$mem" ] || mem=$k
-            fi
-            mjobs=$(( mem / (3 << 29) )); [ "$mjobs" -ge 1 ] || mjobs=1; [ "$mjobs" -le ${#cpus[@]} ] || mjobs=${#cpus[@]}
-            [ ${#free[@]} -ge $(( (mjobs + 2) / 3 )) ] || [ "$holding" = 0 ] || return 0
-            k=${#free[@]}; [ "$k" -le "$mjobs" ] || k=$mjobs
-            take "$k"; held[mutset]=$got holding=$((holding + 1)) mwait=""
-            start mutset "$got"
-        elif [ -n "${pid_of[mutset]:-}" ] && [ -z "${rc[mutset]+x}" ]; then
-            k=$(( mjobs - $(tr -cd , <<<"${held[mutset]}" | wc -c) - 1 ))
-            [ "$k" -gt 0 ] || return 0
-            [ "$k" -le ${#free[@]} ] || k=${#free[@]}
-            take "$k"; held[mutset]+=",$got"
-            for p in $(pgrep -g "${pid_of[mutset]}"); do taskset -apc "${held[mutset]}" "$p" >/dev/null 2>&1; done
-        fi
     }
-    # More than the mutation pass still running or queued.
-    gating() { local p; [ ${#queue[@]} = 0 ] && [ -z "${mwait:-}" ] || return 0; for p in "${!running[@]}"; do [ "${id_of[$p]}" = pass ] || return 0; done; return 1; }
-    passing() { [ -n "${pid_of[pass]:-}" ] && [ -z "${rc[pass]+x}" ]; }
-    fail=() queue=() holding=0 tfail=() tleft=0
+    # A step still running or queued.
+    gating() { [ ${#queue[@]} != 0 ] || [ ${#running[@]} != 0 ]; }
+    fail=() queue=() tfail=() tleft=0
     # `failed <key> <text>`: a failure, listed in its key's order (a step's number, tenfold).
     failed() { fail+=("$(printf '%05d' "$1") $2"); }
     judged() { [ "${rc[$ended]}" = 0 ] || failed $((num[$ended] * 10)) "${what[$ended]} (exit ${rc[$ended]}; log $logs/${num[$ended]}.log)"; }
@@ -399,24 +340,9 @@ land branch jobs="": _tmpdir-on-disk _host-room
         [ "$r" = 0 ] || failed $((num[tests] * 10)) "${what[tests]} (exit $r; log $logs/${num[tests]}.log${tfail[*]:+; failed: ${tfail[*]}})"
     }
 
-    # The seconds-long checks first; a failure there stops before the build and the mutation pass.
+    # The seconds-long checks first; a failure there stops before the build.
     for id in fmt lint; do start "$id" "$all"; reap; judged; done
-    from=""
     if [ ${#fail[@]} = 0 ]; then
-        # The mutation pass (decision 10612), from the merge's start: its driver writes mutants.out
-        # here, seeded with the checkout's (the killers it reads first), and nothing of it is
-        # recorded until the merge lands. With mutants to run it holds half the cpus.
-        from=$(git rev-parse -q --verify refs/weir/mutated)
-        if [ -n "$from" ]; then
-            rm -rf "$tree/mutants.out" "$tree/mutants.out.old"
-            [ ! -d "$top/mutants.out" ] || cp -a --reflink=auto "$top/mutants.out" "$tree/"
-            touch "$logs/pass.stamp"
-            if git -C "$tree" diff --quiet "$from" "$m" -- src mutants/exclude.toml || [ $(( ${#cpus[@]} / percore )) -lt 2 ]; then
-                start pass "$all"
-            else
-                take $(( ${#cpus[@]} / percore / 2 * percore )); held[pass]=$got pool=$(loose); start pass "$got"
-            fi
-        fi
         start build "$(loose)"
         until [ -n "${rc[build]+x}" ]; do reap; done
         ended=build; judged
@@ -432,7 +358,7 @@ land branch jobs="": _tmpdir-on-disk _host-room
         while gating; do
             reap
             case $ended in
-                "" | pass | mutbuild) ;;
+                "") ;;
                 tests)
                     # Every binary cargo would have run, run as cargo would have, each on cpus of
                     # its own; the doc tests ran in the step itself.
@@ -452,16 +378,9 @@ land branch jobs="": _tmpdir-on-disk _host-room
                     moved=$(git -C "$tree" status --short)
                     [ -z "${num[play]:-}" ] || start play "$(loose)"
                     [ -z "${num[tests]:-}" ] || start tests "$(loose)"
-                    [ -z "${num[mutset]:-}" ] || { mwait=1; start mutbuild "$(loose)"; }
                     queue+=(${num[native]:+native} ${num[mats]:+mats})
                     ;;
                 mdiff) queue+=(${num[mmd]:+mmd}) ;;
-                mutset)
-                    if [ "${rc[mutset]}" != 0 ]; then
-                        found=$(grep '^FINDING ' "$logs/${num[mutset]}.log" | sed 's/ -> .*//' | paste -sd';' -)
-                        failed $((num[mutset] * 10 + 1)) "the fixed mutation set on the merge (rule 47): ${found:-no FINDING line; see the log}; replay one in $tree with \`WEIR_MUT_SEED=1 WEIR_MUT_REPLAY=<mutant> just mutate\`"
-                    fi
-                    ;;
             esac
             # Once the blessing and model-diff have both ended: what they moved, the blessing's
             # as read when it ended, the pin's in model/, where no other step writes.
@@ -470,15 +389,12 @@ land branch jobs="": _tmpdir-on-disk _host-room
                 moved=$(git -C "$tree" status --short | while IFS= read -r l; do case ${l:3} in model/*) echo "$l" ;; *) ! grep -qxF -- "$l" <<<"$moved" || echo "$l" ;; esac; done)
                 [ -z "$moved" ] || failed $((num[mdiff] * 10 + 5)) "the blessing or the model's pin moved files (a branch blessed against an older master; merge master and bless in its worktree): $(echo $moved)"
             fi
-            # A merge that does not land owes no pass: stop it, and its cpus go to the gate.
-            [ ${#fail[@]} = 0 ] || ! passing || halt "${pid_of[pass]}"
             dispatch
         done
         # What each job that held cpus spent, its share at the next landing.
         costs_write "$costs"
     fi
     if [ ${#fail[@]} != 0 ]; then
-        if passing; then halt "${pid_of[pass]}"; until [ -n "${rc[pass]+x}" ]; do reap; done; fi
         rm -f "$state"
         echo "land: {{branch}} is not merged: the checkout stays at ${start:0:8}; the merge gated is ${m:0:8} in $tree. Fix the branch in its own worktree (merge master into it, gate it there), then land again." >&2
         printf '%s\n' "${fail[@]}" | sort | cut -d' ' -f2- | sed 's/^/land: FAILED: /' >&2
@@ -486,34 +402,18 @@ land branch jobs="": _tmpdir-on-disk _host-room
     fi
     # The checkout is what it was when the gating began, or nothing lands.
     if ! { [ "$(git rev-parse HEAD)" = "$start" ] && git diff --quiet && git diff --cached --quiet && git merge -q --ff-only "$m"; }; then
-        if passing; then halt "${pid_of[pass]}"; until [ -n "${rc[pass]+x}" ]; do reap; done; fi
         rm -f "$state"; echo "land: FAILED: the checkout moved or changed while {{branch}} was gated; it stays as it is, land again" >&2; exit 1
     fi
-    echo "land: {{branch}} merged as ${m:0:8}"
-    # The pass, recorded here once it ends as if it had run here: its mutants.out (the one before
-    # it to mutants.out.old), then `mutants-owed`'s bookkeeping, its summary closing its log.
-    plog=$logs/${num[pass]}.log
-    if [ -z "$from" ]; then
-        echo "mutants-owed: refs/weir/mutated is unset; give a base" >"$plog"; c=1
-    else
-        until [ -n "${rc[pass]+x}" ]; do reap; done
-        if [ -e "$tree/mutants.out.old" ] || { [ -e "$tree/mutants.out" ] && [ ! -e "$top/mutants.out" ]; }; then
-            rm -rf "$top/mutants.out.old"
-            [ ! -e "$tree/mutants.out.old" ] || mv "$top/mutants.out" "$top/mutants.out.old"
-            rm -rf "$tree/mutants.out.old" && mv "$tree/mutants.out" "$top/"
-        fi
-        (cd "$top" && just -q _mutants-record "$from" "$m" "${rc[pass]}" "$logs/pass.stamp") >>"$plog" 2>&1; c=$?
-    fi
-    cat "$plog"
     rm -f "$state"
-    [ "$c" = 0 ] || { echo "land: FAILED: {{branch}} is merged; its mutation pass is owed triage (above)" >&2; exit 1; }
+    echo "land: {{branch}} merged as ${m:0:8}"
     # The merge is of the tip the gating began from; a commit made on the branch meanwhile is not
     # in it (round r10072: a docs commit stayed out, found only when `git branch -d` refused).
     gated=$(git rev-parse "$m^2") now=$(git rev-parse "{{branch}}")
     [ "$gated" = "$now" ] || { echo "land: FAILED: {{branch}} is merged as it was when gating began (${gated:0:8}), but it moved to ${now:0:8} meanwhile; land it again for the commits after (a branch under \`just land\` takes no commits)" >&2; exit 1; }
     echo "land: ok"
 
-# Tier 3, before a work package or a batch of fixes lands (minutes to an hour): `check`, every
+# Tier 3, off the critical path (hours): what `just background` runs on master, and what a person
+# may run in a worktree; no landing waits for it. `check`, every
 # route matrix whole (`check` ran their samples), mutants
 # on everything changed since `base`, and the long sweeps and fuzzer runs. The sweeps start
 # after the seeds `check` ran (generator 0..6599, native 0..999); the fuzzer's 10 minutes are
@@ -521,10 +421,10 @@ land branch jobs="": _tmpdir-on-disk _host-room
 # `seed`, fresh from /dev/urandom unless given, printed at the start and beside the fuzzer's
 # result (`just deep <base> <seed>` reruns it); it reaches that step only (the sweeps are fixed
 # ranges, disjoint from `check`'s). `fuzz-smoke` keeps the AFL targets building and running on
-# the pinned toolchain. Its mutation step is `mutants-owed`: only what no landing's pass covered
-# (decision 4573), every mutant judged (`--no-defer`: a round's last pass defers nothing to a next
-# one). `flags` go to it: `just deep <base> <seed> "" --iterate` resumes a stopped
-# round gate without retesting what it caught.
+# the pinned toolchain. Its mutation step is `mutants-owed`: only what no earlier pass covered
+# (decision 4573; `refs/weir/mutated`, which only `mutants-owed` moves), every mutant judged
+# (`--no-defer`: a pass defers nothing to a next one). `flags` go to it: `just deep <base> <seed>
+# "" --iterate` resumes a stopped round gate without retesting what it caught.
 deep base seed="" jobs="" *flags: _tmpdir-on-disk _host-room
     #!/usr/bin/env bash
     set -uo pipefail
@@ -538,14 +438,30 @@ deep base seed="" jobs="" *flags: _tmpdir-on-disk _host-room
     [ -n "$seed" ] || seed=$(od -An -N4 -tu4 /dev/urandom | tr -d ' ')
     echo "deep: fuzzer seed $seed (\`just deep {{base}} $seed\` reruns it)"
     just check || { echo "deep: \`just check\` failed; nothing after it ran" >&2; exit 1; }
-    # Every step after `check` runs whatever an earlier one found, so one run reports every finding.
-    failed=()
-    step() { local name="$1"; shift; "$@"; local c=$?; [ "$c" = 0 ] || { failed+=("$name (exit $c)"); echo "deep: $name failed (exit $c)" >&2; }; }
+    just -q _deep-steps "" "{{base}}" "$seed" "{{jobs}}" {{flags}}
+
+# `deep`'s steps after `check`, and `background`'s: each runs whatever an earlier one found, so one
+# run reports every finding; one line a step (`deep: <name>: exit <n>, <s> s`), the failures last.
+# With `logs` (a directory), each step's output goes to <logs>/<nn>.log and its name, exit status,
+# seconds, log and command to a line of <logs>/steps.tsv, which `background`'s report reads.
+_deep-steps logs base seed jobs="" *flags:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    logs="{{logs}}" seed="{{seed}}"
+    failed=() n=0
+    step() {
+        local name=$1 c=0 t=$SECONDS log=""; shift
+        n=$((n + 1))
+        if [ -n "$logs" ]; then log=$logs/$(printf %02d "$n").log; "$@" >"$log" 2>&1 || c=$?; else "$@" || c=$?; fi
+        echo "deep: $name: exit $c, $((SECONDS - t)) s${log:+ (log $log)}"
+        [ -z "$logs" ] || printf '%s\t%s\t%s\t%s\t%s\n' "$name" "$c" "$((SECONDS - t))" "$log" "$*" >>"$logs/steps.tsv"
+        [ "$c" = 0 ] || { failed+=("$name (exit $c)"); echo "deep: $name failed (exit $c)" >&2; }
+    }
     # Every program of every route matrix, where `check` ran list.txt's samples, on check's release
     # build, whose cached results the samples left (decision 7902): at 21e13b48c 172,686 programs,
     # 2,934 CPU-s past the samples' 268 (1,592 s on 2 hyperthreads of a loaded host).
     step "matrices (every program of tests/matrices/list.txt; a HOLE row not in known-holes.txt fails)" env WEIR= CARGO_INCREMENTAL=0 just matrices
-    step "mutants-owed" just mutants-owed {{base}} "{{jobs}}" --no-defer {{flags}}
+    step "mutants-owed" just mutants-owed "{{base}}" "{{jobs}}" --no-defer {{flags}}
     step "gen 100000 6600" just gen 100000 6600
     step "mutate 600 WEIR_MUT_SEED=$seed (replay: WEIR_MUT_SEED=$seed WEIR_MUT_REPLAY=<i> just mutate 600)" env WEIR_MUT_SEED=$seed just mutate 600
     step "fuzz-smoke" just fuzz-smoke
@@ -561,6 +477,110 @@ deep base seed="" jobs="" *flags: _tmpdir-on-disk _host-room
     if [ ${#failed[@]} = 0 ]; then echo "deep: clean (WEIR_MUT_SEED=$seed)"; exit 0; fi
     printf 'deep: FAILED: %s\n' "${failed[@]}" >&2
     exit 1
+
+# The background job: mutation testing and the long sweeps and fuzzers, off every landing's path.
+# In `<repository>-background`, a worktree beside the checkout made once and reset at each run to
+# master's commit, detached, at idle priority (nice 19, `ionice -c 3` where it works, a user
+# systemd scope capped at three quarters of the memory where a user manager answers), it runs
+# `deep`'s steps from `refs/weir/mutated`: `check`, then every other step of `deep` whatever
+# `check` found. It writes one report outside every worktree, `<git common dir>/weir-background/
+# <commit>.md` (`last.md` links to the last), its logs beside it in `<commit>/`: the commit, the
+# base, the seed, each step's exit status and wall time, every mutation survivor by name, every
+# finding with its replay. It exits 0 once it ran to its end whatever it found (findings are the
+# report's), 1 when it cannot run: `refs/weir/mutated` unset, a tree it cannot make or reset,
+# another run holding its lock (`weir-background/lock`, not the landing's: neither waits for the
+# other). Its `mutants-owed` moves the ref to the commit it covered once its pass ran to its end,
+# survivors or not. `TMPDIR` unset or on tmpfs: `target/tmp` in the background tree.
+# Detached: `systemd-run --user --unit=weir-background --collect just background`.
+background jobs="": _host-room
+    #!/usr/bin/env bash
+    set -uo pipefail
+    trap 'exit 143' TERM; trap 'exit 130' INT
+    common=$(cd "$(git rev-parse --git-common-dir)" && pwd)
+    tree="${common%/.git}-background" dir="$common/weir-background"
+    mkdir -p "$dir"
+    exec 9>"$dir/lock"
+    flock -n 9 || { echo "background: another run holds $dir/lock (\`fuser -v\` on it names its processes)" >&2; exit 1; }
+    from=$(git rev-parse -q --verify refs/weir/mutated) || { echo "background: refs/weir/mutated is unset, so no pass has a base; set it to the last commit a pass covered (\`git update-ref refs/weir/mutated <commit>\`), then run again" >&2; exit 1; }
+    head=$(git rev-parse -q --verify refs/heads/master || git rev-parse -q --verify refs/heads/main) || { echo "background: no master or main branch to run on" >&2; exit 1; }
+    short=$(git rev-parse --short=9 "$head")
+    if [ -e "$tree" ]; then
+        [ "$(cd "$(git -C "$tree" rev-parse --git-common-dir 2>/dev/null || echo /nonexistent)" 2>/dev/null && pwd)" = "$common" ] || { echo "background: $tree is not this repository's background tree; move it away" >&2; exit 1; }
+        git -C "$tree" reset -q --hard && git -C "$tree" clean -fdq && git -C "$tree" checkout -q --detach "$head" || { echo "background: cannot reset the background tree $tree" >&2; exit 1; }
+    else
+        git worktree prune && git worktree add -q --detach "$tree" "$head" || { echo "background: cannot create the background tree $tree" >&2; exit 1; }
+    fi
+    [ -e "$tree/model/.lake" ] || [ ! -d "${common%/.git}/model/.lake" ] || cp -a --reflink=auto "${common%/.git}/model/.lake" "$tree/model/"
+    if [ -z "${TMPDIR:-}" ] || [ "$(stat -f -c %T "$TMPDIR" 2>/dev/null)" = tmpfs ]; then export TMPDIR=$tree/target/tmp; fi
+    mkdir -p "$TMPDIR"
+    run=(nice -n 19)
+    ! ionice -c 3 true 2>/dev/null || run+=(ionice -c 3)
+    if systemd-run --user --scope -q -p MemoryMax=64M -- true 2>/dev/null; then
+        run=(systemd-run --user --scope -q -p MemoryMax=$(awk '/^MemTotal:/ { print $2 * 768 }' /proc/meminfo) -p MemorySwapMax=0 -- "${run[@]}")
+    fi
+    seed=$(od -An -N4 -tu4 /dev/urandom | tr -d ' ')
+    logs=$dir/$short began=$(date -Is)
+    rm -rf "$logs" && mkdir -p "$logs"
+    echo "background: ${short} (master) from ${from:0:9}, seed $seed, in $tree; logs $logs"
+    t=$SECONDS c=0
+    (cd "$tree" && exec "${run[@]}" just check) >"$logs/00.log" 2>&1 || c=$?
+    echo "background: check: exit $c, $((SECONDS - t)) s (log $logs/00.log)"
+    printf '%s\t%s\t%s\t%s\t%s\n' check "$c" "$((SECONDS - t))" "$logs/00.log" "just check" >"$logs/steps.tsv"
+    (cd "$tree" && exec "${run[@]}" just -q _deep-steps "$logs" "$from" "$seed" "{{jobs}}")
+    # The report, written whole, then linked as the last.
+    now=$(git rev-parse -q --verify refs/weir/mutated)
+    owed=$tree/mutants.land/${from:0:8}-${head:0:8}.txt
+    {
+        echo "# Background run at $short"
+        echo
+        echo "- commit: $head (master)"
+        echo "- base: $from (\`refs/weir/mutated\` at the start)"
+        echo "- seed: $seed (\`just deep $from $seed\` in a worktree at the commit reruns the sweeps)"
+        echo "- began $began, ended $(date -Is)"
+        if [ "$now" = "$head" ]; then echo "- \`refs/weir/mutated\`: moved to $short"; else echo "- \`refs/weir/mutated\`: stays at ${now:0:9} (the pass did not run to its end; see its log)"; fi
+        echo
+        echo "## Steps"
+        echo
+        echo "| step | exit | wall s | log |"
+        echo "|---|---|---|---|"
+        while IFS=$'\t' read -r name c secs log _; do echo "| $name | $c | $secs | $log |"; done <"$logs/steps.tsv"
+        echo
+        echo "## Mutation survivors"
+        echo
+        if [ "$now" = "$head" ] && [ -s "$owed" ]; then sed 's/^/- /' "$owed"; else echo "none."; fi
+        echo
+        echo "## Findings"
+        echo
+        found=0
+        while IFS=$'\t' read -r name c secs log cmd; do
+            [ "$c" != 0 ] && [ "$name" != mutants-owed ] || continue
+            found=1
+            case $name in check) mseed=1 mt="" ;; mutate*) mseed=$seed mt=" 600" ;; *) mseed="" ;; esac
+            if [ -n "$mseed" ] && grep -q '^FINDING ' "$log"; then
+                grep '^FINDING ' "$log" | while IFS= read -r l; do
+                    i=$(sed -n 's/.*: mutant \([0-9]*\) .*/\1/p' <<<"$l")
+                    echo "- $name: \`$l\`; replay: \`WEIR_MUT_SEED=$mseed WEIR_MUT_REPLAY=$i just mutate$mt\`"
+                done
+            else
+                echo "- $name (exit $c): replay: \`$cmd\` in a worktree at $short; log $log"
+                grep -E '^FINDING |HOLE|FAILED|panicked' "$log" | head -n 10 | sed 's/^/    /'
+            fi
+        done <"$logs/steps.tsv"
+        [ "$found" = 1 ] || echo "none."
+        echo
+        echo "## Logs"
+        echo
+        echo "- $logs (each step's \`<nn>.log\`; \`steps.tsv\`)"
+        [ ! -s "$owed" ] || echo "- $owed (the pass's survivors as \`mutants-owed\` listed them)"
+    } >"$dir/$short.md.new" && mv "$dir/$short.md.new" "$dir/$short.md" && ln -sfn "$short.md" "$dir/last.md" || { echo "background: cannot write the report $dir/$short.md" >&2; exit 1; }
+    echo "background: report $dir/$short.md"
+
+# The last background run's report, or a line saying no run has ended (exit 1).
+background-report:
+    #!/usr/bin/env bash
+    f=$(cd "$(git rev-parse --git-common-dir)" && pwd)/weir-background/last.md
+    [ -e "$f" ] || { echo "background: no run has ended ($f does not exist)" >&2; exit 1; }
+    cat "$f"
 
 # The crate builds on stable: nightly (rust-toolchain.toml) is only for the mutants runs' libtest
 # flags.
@@ -671,8 +691,8 @@ linearize *args:
 # at `refs/weir/mutated`, the last commit a pass covered (shared by every worktree), or at `base`
 # when that is newer or the ref unset; the ref then moves to HEAD. A mutant is what it replaces in
 # its function and the line it is on, not where (`weir-mutants --since`), so moved code owes
-# nothing. `just land` runs it beside each merge's gate, `deep` for what no
-# landing covered. Survivors, timeouts and deferred mutants go to mutants.land/<from>-<to>.txt and
+# nothing. `deep` runs it, and so `just background` on master; no landing does, and nothing else
+# moves the ref. Survivors, timeouts and deferred mutants go to mutants.land/<from>-<to>.txt and
 # fail the recipe until triaged (process.md §8); a pass that did not run (weir-mutants exit 1 or 4)
 # moves nothing. The driver has already rerun every timeout once at a quarter of the jobs
 # (decision 9910): one listed after that rerun carries "(rerun after a timeout)"; a survivor whose
@@ -680,10 +700,6 @@ linearize *args:
 # behind its function's survivor "(deferred behind a survivor of its function)".
 # `jobs` is how many mutants run at once (default a quarter of the cores, each test process on
 # cores/jobs threads). Flags reach the driver as given, so a `--re` regex may hold spaces.
-# Its two halves are recipes of their own because `land` runs them apart (decision 10612): the
-# driver in the landing tree while the merge is gated, the bookkeeping in the checkout once the
-# merge has reached it; each run with `just -q`, which drops just's own `error: recipe … failed`
-# line (not the recipe's output), so a failed pass prints what it printed before the split.
 [positional-arguments]
 mutants-owed base="" jobs="" *flags: _tmpdir-on-disk
     #!/usr/bin/env bash
@@ -695,40 +711,24 @@ mutants-owed base="" jobs="" *flags: _tmpdir-on-disk
         { [ -z "$from" ] || ! git merge-base --is-ancestor "$b" "$from"; } && from=$b
     fi
     [ -n "$from" ] || { echo "mutants-owed: refs/weir/mutated is unset; give a base" >&2; exit 1; }
-    stamp=$(mktemp)
-    just -q _mutants-pass "$from" "$head" "$2" "${@:3}"
-    just -q _mutants-record "$from" "$head" "$?" "$stamp"
-
-# `mutants-owed`'s driver, over the mutants src/ at `head` (this tree's HEAD) has that it did not
-# have at `from`; nothing when src/ and mutants/exclude.toml are as they were at `from`.
-[positional-arguments]
-_mutants-pass from head jobs="" *flags:
-    #!/usr/bin/env bash
-    git diff --quiet "$1" "$2" -- src mutants/exclude.toml && exit 0
-    just weir-mutants --since "$1" ${3:+-j "$3"} "${@:4}"
-
-# `mutants-owed`'s bookkeeping for the pass from `from` to `head` whose driver exited `c`, in the
-# checkout holding that pass's mutants.out (written after the file `stamp`, which it removes).
-_mutants-record from head c stamp:
-    #!/usr/bin/env bash
-    set -uo pipefail
-    from="{{from}}" head="{{head}}" c="{{c}}"
     if git diff --quiet "$from" "$head" -- src mutants/exclude.toml; then
-        rm -f "{{stamp}}"
         git update-ref refs/weir/mutated "$head"
         echo "mutants-owed: nothing in src/ or mutants/exclude.toml since ${from:0:8}"
         exit 0
     fi
+    # mutants.out is read below only if written after this file.
+    stamp=$(mktemp)
+    c=0; just weir-mutants --since "$from" ${2:+-j "$2"} "${@:3}" || c=$?
     case $c in
         0|2|3) ;;
-        *) rm -f "{{stamp}}"; echo "mutants-owed: weir-mutants exited $c; refs/weir/mutated stays at ${from:0:8}" >&2; exit "$c" ;;
+        *) rm -f "$stamp"; echo "mutants-owed: weir-mutants exited $c; refs/weir/mutated stays at ${from:0:8}" >&2; exit "$c" ;;
     esac
     git update-ref refs/weir/mutated "$head"
     mkdir -p mutants.land
     out="mutants.land/${from:0:8}-${head:0:8}.txt"
     # A diff with no mutants writes no mutants.out: read only what this run wrote.
     : >"$out"
-    if [ mutants.out/outcomes.json -nt "{{stamp}}" ]; then
+    if [ mutants.out/outcomes.json -nt "$stamp" ]; then
         lists=()
         for f in rerun sampled missed timeout deferred; do
             [ ! -e "mutants.out/$f.txt" ] || lists+=("mutants.out/$f.txt")
@@ -738,7 +738,7 @@ _mutants-record from head c stamp:
             { print $0 (($0 in r) ? "  (rerun after a timeout)" : "") (($0 in s) ? "  (missed on a sample)" : "") }' \
             "${lists[@]}" >"$out"
     fi
-    rm -f "{{stamp}}"
+    rm -f "$stamp"
     if [ -s "$out" ]; then
         echo "mutants-owed: $(wc -l <"$out") survivors, timeouts or deferred mutants in ${from:0:8}..${head:0:8}, listed in $out; triage them (docs/process.md §8)" >&2
         exit 1
@@ -767,9 +767,9 @@ weir-mutants *args: _tmpdir-on-disk
     mutants/target/release/weir-mutants "$@"
 
 # The driver's scratch tree goes under `TMPDIR` (else /tmp), which must be on disk
-# (docs/agent/rules.md 21): every recipe that reaches `weir-mutants` (`land`, `deep`, `mutants-owed`,
+# (docs/agent/rules.md 21): every recipe that reaches `weir-mutants` (`deep`, `mutants-owed`,
 # `mutants-diff`, `mutants`) depends on this, so a tmpfs one is refused before anything else runs
-# (scripts/weir_mutants_test.sh).
+# (scripts/weir_mutants_test.sh); `background` puts its own `TMPDIR` on disk instead.
 _tmpdir-on-disk:
     #!/usr/bin/env bash
     set -euo pipefail

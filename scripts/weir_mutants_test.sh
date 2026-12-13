@@ -31,9 +31,9 @@
 #
 # The refusal of a `TMPDIR` on tmpfs (docs/agent/rules.md 21; a second): the justfile's own recipes
 # in a scratch directory (no git repository) whose `cargo` and driver are stubs. With a `TMPDIR` on a
-# tmpfs mount, every recipe that reaches `weir-mutants` (`weir-mutants`, `land`, `deep`,
-# `mutants-owed`, `mutants-diff`, `mutants`) exits 1 naming rule 21 and the fix, and does nothing
-# else: no other output, no build, no landing tree. One on disk (the checkout's own `target/`) lets
+# tmpfs mount, every recipe that reaches `weir-mutants` (`weir-mutants`, `deep`, `mutants-owed`,
+# `mutants-diff`, `mutants`) exits 1 naming rule 21 and the fix, and does nothing else: no other
+# output, no build. One on disk (the checkout's own `target/`) lets
 # `weir-mutants` reach the driver with its arguments as given; an unset one is refused exactly when
 # /tmp is tmpfs.
 set -euo pipefail
@@ -118,11 +118,9 @@ refused() {
     ! grep -vE '^TMPDIR .* is on tmpfs|^error: recipe `_tmpdir-on-disk` failed' "$work/out" >/dev/null \
         || fail "$2: something ran before the refusal"
     [ ! -e "$work/built" ] || fail "$2: built before refusing"
-    [ ! -e "$work/repo-landing" ] || fail "$2: made the landing tree before refusing"
 }
 
 refused "$(run TMPDIR="$tmpfs" weir-mutants --since x --re 'a b')" "weir-mutants, TMPDIR=$tmpfs"
-refused "$(run TMPDIR="$tmpfs" land x)" "land, TMPDIR=$tmpfs"
 refused "$(run TMPDIR="$tmpfs" deep x)" "deep, TMPDIR=$tmpfs"
 refused "$(run TMPDIR="$tmpfs" mutants-owed x)" "mutants-owed, TMPDIR=$tmpfs"
 refused "$(run TMPDIR="$tmpfs" mutants-diff x)" "mutants-diff, TMPDIR=$tmpfs"

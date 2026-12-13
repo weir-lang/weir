@@ -1,0 +1,125 @@
+#!/usr/bin/env bash
+# `just background`'s test (seconds): the justfile's own `background` and `background-report` over
+# a scratch repository whose `check`, sweeps, fuzzers, differentials and mutation driver are stubs
+# (the real `_deep-steps` and `mutants-owed` run). With `refs/weir/mutated` unset, or another run
+# holding its lock, it exits 1 and writes no report. A run started from a checkout on another
+# branch, with staged, unstaged and untracked changes, runs every step in `<repo>-background` at
+# master's commit at nice 19 with `TMPDIR` under that tree's target/ (the caller's unset), though
+# `check` failed; it exits 0 with a surviving mutant and a fuzzer finding, its report naming the
+# survivor and the finding with its replay, `last.md` linking to it and `background-report`
+# printing it; it moves `refs/weir/mutated` to master; and the checkout's HEAD, index and files
+# are as they were.
+set -euo pipefail
+here=$(cd "$(dirname "$0")/.." && pwd)
+mkdir -p "$here/target"
+work=$(mktemp -d "$here/target/background-test.XXXXXX")
+repo=$work/repo
+trap 'git -C "$repo" worktree remove --force "$repo-background" >/dev/null 2>&1; rm -rf "$work" "$repo-background"' EXIT
+touch "$work/out"
+fail() { echo "background_test: $*" >&2; echo "--- output:" >&2; cat "$work/out" >&2; exit 1; }
+
+mkdir -p "$work/bin" "$repo"
+# cargo: the native differential's step; records where and how it ran.
+printf '#!/bin/sh\necho "cargo $(pwd) $*" >>"$BG_TEST_RAN"\n' >"$work/bin/cargo"
+chmod +x "$work/bin/cargo"
+export PATH="$work/bin:$PATH" BG_TEST_RAN="$work/ran"
+
+cd "$repo"
+git init -q -b master
+git config user.email bg@test && git config user.name bg-test
+mkdir -p scripts src
+cp "$here/justfile" justfile
+# The stubs override the real recipes, each recording its name and directory: `check` also its
+# niceness and `TMPDIR`, and fails; `mutate` reports a finding; the driver a survivor (exit 2).
+cat >>justfile <<'EOF'
+
+set allow-duplicate-recipes
+check:
+    #!/usr/bin/env bash
+    echo "check $(pwd) nice=$(nice) tmp=$TMPDIR" >>"$BG_TEST_RAN"
+    echo "check: FAILED"; exit 1
+mutate secs="30":
+    #!/usr/bin/env bash
+    echo "mutate $(pwd) seed=$WEIR_MUT_SEED" >>"$BG_TEST_RAN"
+    echo "FINDING race on a: mutant 42 by swap (1 like it) -> target/mutate-failures/a-42.w"; exit 1
+weir-mutants *args:
+    #!/usr/bin/env bash
+    echo "weir-mutants $(pwd) {{args}}" >>"$BG_TEST_RAN"
+    rm -rf mutants.out && mkdir mutants.out && echo '{}' >mutants.out/outcomes.json
+    : >mutants.out/rerun.txt; : >mutants.out/timeout.txt
+    echo "src/lib.rs:1:1: replace f with ()" >mutants.out/missed.txt
+    exit 2
+matrices *args:
+    @echo "matrices $(pwd)" >>"$BG_TEST_RAN"
+gen n="6000" start="0":
+    @echo "gen $(pwd)" >>"$BG_TEST_RAN"
+fuzz-smoke secs="60":
+    @echo "fuzz-smoke $(pwd)" >>"$BG_TEST_RAN"
+playground-smoke:
+    @echo "playground-smoke $(pwd)" >>"$BG_TEST_RAN"
+model-gen-diff n="100000" start="0":
+    @echo "model-gen-diff $(pwd)" >>"$BG_TEST_RAN"
+model-frag-diff n="20000" start="0":
+    @echo "model-frag-diff $(pwd)" >>"$BG_TEST_RAN"
+model-matrices-diff *names:
+    @echo "model-matrices-diff $(pwd)" >>"$BG_TEST_RAN"
+EOF
+echo 'raise SystemExit(0)' >scripts/harness.py
+printf '%s\n' /target /mutants.out /mutants.out.old /mutants.land >.gitignore
+echo 'fn f() {}' >src/lib.rs
+git add -A && git commit -qm base
+base=$(git rev-parse HEAD)
+dir=$repo/.git/weir-background
+bg() { local c=0; just background "$@" >"$work/out" 2>&1 || c=$?; echo "$c"; }
+noreport() { [ -z "$(find "$dir" -name '*.md' 2>/dev/null)" ] || fail "$1: a report was written"; }
+
+c=0; just background-report >"$work/out" 2>&1 || c=$?
+[ "$c" = 1 ] && grep -qF 'no run has ended' "$work/out" || fail "background-report before a run: exit $c"
+c=$(bg)
+[ "$c" != 0 ] && grep -qF 'refs/weir/mutated is unset' "$work/out" || fail "ref unset: exit $c"
+noreport "ref unset"
+[ ! -e "$BG_TEST_RAN" ] || fail "ref unset: a step ran"
+
+git update-ref refs/weir/mutated "$base"
+echo 'fn g() {}' >>src/lib.rs && git commit -qam master-moves
+master=$(git rev-parse master) short=$(git rev-parse --short=9 master)
+mkdir -p "$dir"
+exec 8>"$dir/lock"
+flock 8
+c=$(bg)
+[ "$c" != 0 ] && grep -qF 'another run holds' "$work/out" || fail "lock held: exit $c"
+exec 8>&-
+noreport "lock held"
+[ ! -e "$BG_TEST_RAN" ] || fail "lock held: a step ran"
+[ "$(git rev-parse refs/weir/mutated)" = "$base" ] || fail "lock held: the ref moved"
+
+# The checkout on a branch of its own, with staged, unstaged and untracked changes.
+git checkout -q -b work
+echo 'fn w() {}' >>src/lib.rs && git commit -qam work
+echo staged >src/staged.rs && git add src/staged.rs
+echo unstaged >>src/lib.rs
+echo untracked >notes
+state() { git rev-parse HEAD; git status --porcelain; git diff; git diff --cached; cat src/lib.rs src/staged.rs notes; }
+before=$(state)
+c=0; env -u TMPDIR just background >"$work/out" 2>&1 || c=$?
+[ "$c" = 0 ] || fail "a run with findings: exit $c"
+[ "$(state)" = "$before" ] || fail "the checkout's HEAD, index or files changed"
+[ "$(git rev-parse refs/weir/mutated)" = "$master" ] || fail "the ref did not move to master after the pass"
+for s in check matrices weir-mutants gen mutate fuzz-smoke playground-smoke cargo model-gen-diff model-frag-diff model-matrices-diff; do
+    grep -q "^$s $repo-background\( \|$\)" "$BG_TEST_RAN" || fail "step $s did not run in $repo-background: $(cat "$BG_TEST_RAN")"
+done
+grep -qF "check $repo-background nice=19 tmp=$repo-background/target/tmp" "$BG_TEST_RAN" || fail "check ran as: $(grep '^check' "$BG_TEST_RAN")"
+grep -qF -- "weir-mutants $repo-background --since $base --no-defer" "$BG_TEST_RAN" || fail "the driver ran as: $(grep '^weir-mutants' "$BG_TEST_RAN")"
+[ "$(git -C "$repo-background" rev-parse HEAD)" = "$master" ] || fail "the background tree is not at master"
+report=$dir/$short.md
+[ -s "$report" ] && [ "$(readlink "$dir/last.md")" = "$short.md" ] || fail "no report $report, or last.md does not link to it"
+seed=$(sed -n 's/^- seed: \([0-9]*\) .*/\1/p' "$report")
+[ -n "$seed" ] && grep -q "^mutate $repo-background seed=$seed$" "$BG_TEST_RAN" || fail "the report's seed is not the fuzzer's"
+grep -qxF -- "- src/lib.rs:1:1: replace f with ()" "$report" || fail "the survivor is not named"
+grep -qF -- "FINDING race on a: mutant 42 by swap (1 like it)" "$report" && grep -qF "replay: \`WEIR_MUT_SEED=$seed WEIR_MUT_REPLAY=42 just mutate 600\`" "$report" \
+    || fail "the fuzzer finding or its replay is not named"
+grep -qF -- "- check (exit 1): replay: \`just check\`" "$report" || fail "the failed check is not listed"
+grep -qF "| check | 1 | " "$report" && grep -qF "| model-matrices-diff | 0 | " "$report" || fail "the steps' table lacks a step"
+grep -qF -- "- \`refs/weir/mutated\`: moved to $short" "$report" || fail "the report does not say the ref moved"
+just background-report >"$work/report" 2>&1 && cmp -s "$work/report" "$report" || fail "background-report does not print the report"
+echo "background_test: ok"
