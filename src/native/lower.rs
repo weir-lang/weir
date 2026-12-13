@@ -14,9 +14,9 @@ use crate::native::Outside;
 use crate::native::manifest::Reached;
 use crate::native::mir::{
     self, AtomicRmwOp, BasicBlock, BitOp, BlockId, BranchHint, CPass, Callee, CasStrength, Claimed,
-    ConvertKind, FnRoles, FnShape, ForeignDecl, Inline, IrFn, LayoutId, LayoutKey, LayoutKind,
-    Layouts, LocalId, MainOut, MirFn, MirParam, MirProgram, MirTy, NumTy, Operand, OverflowOp,
-    ParVerdict, Place, PlaceElem, RetShape, RtFn, Rvalue, SaturatingOp, Shape, SimdRv,
+    ConvertKind, FnRoles, FnShape, ForeignDecl, Inline, InstanceCount, IrFn, LayoutId, LayoutKey,
+    LayoutKind, Layouts, LocalId, MainOut, MirFn, MirParam, MirProgram, MirTy, NumTy, Operand,
+    OverflowOp, ParVerdict, Place, PlaceElem, RetShape, RtFn, Rvalue, SaturatingOp, Shape, SimdRv,
     Stmt as MirStmt, TagRead, Terminator, VariantField, VariantLayout,
 };
 use crate::prelude::{CpuSet, Feature, Level};
@@ -821,23 +821,30 @@ fn reached_items<'k>(keys: impl Iterator<Item = &'k UnitKey>) -> Reached {
 /// capabilities and specialised closure arguments, a clause or `finally` per handler instance,
 /// a handler instance's backing trampoline (`{handler} backing`, its `alloc` and `free` clauses
 /// as an owner's backing), a type's drop glue per instantiation.
-fn instance_counts<'k>(keys: impl Iterator<Item = &'k UnitKey>) -> Vec<(String, usize)> {
-    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+fn instance_counts<'k>(keys: impl Iterator<Item = &'k UnitKey>) -> Vec<InstanceCount> {
+    let mut counts: BTreeMap<String, HashMap<&'k [Ty], usize>> = BTreeMap::new();
     for k in keys {
-        let item = match k {
-            UnitKey::Fn { name, .. } => name.clone(),
-            UnitKey::Clause { inst, op, .. } => format!("{}.{op}", inst.handler),
-            UnitKey::Finally { inst, .. } => format!("{} finally", inst.handler),
-            UnitKey::Backing { inst } => format!("{} backing", inst.handler),
-            UnitKey::Glue { name, .. } => format!("drop {name}"),
+        let (item, targs) = match k {
+            UnitKey::Fn { name, targs, .. } => (name.clone(), &targs[..]),
+            UnitKey::Clause { inst, op, .. } => (format!("{}.{op}", inst.handler), &inst.targs[..]),
+            UnitKey::Finally { inst, .. } => (format!("{} finally", inst.handler), &inst.targs[..]),
+            UnitKey::Backing { inst } => (format!("{} backing", inst.handler), &inst.targs[..]),
+            UnitKey::Glue { name, targs, .. } => (format!("drop {name}"), &targs[..]),
             UnitKey::Extern { .. } | UnitKey::PoolDrop { .. } | UnitKey::GlueDispatch { .. } => {
                 continue;
             }
         };
-        *counts.entry(item).or_default() += 1;
+        *counts.entry(item).or_default().entry(targs).or_default() += 1;
     }
-    let mut out: Vec<(String, usize)> = counts.into_iter().collect();
-    out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let mut out: Vec<InstanceCount> = counts
+        .into_iter()
+        .map(|(item, by_types)| InstanceCount {
+            item,
+            total: by_types.values().sum(),
+            per_types: by_types.values().copied().max().unwrap_or(0),
+        })
+        .collect();
+    out.sort_by(|a, b| b.total.cmp(&a.total).then_with(|| a.item.cmp(&b.item)));
     out
 }
 

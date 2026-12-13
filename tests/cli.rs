@@ -6992,15 +6992,16 @@ fn build_lowers_a_borrowed_owner_let_at_its_brand() {
     assert_eq!(code, 0, "{err}");
 }
 
+/// A handler whose clause holds its continuation in a queue, so a callback performing `yld`
+/// suspends (a clause that only resumes in tail position runs in place, decision 11020).
+const QUEUED_SUM: &str = "use std::sched::{drop_empty, pop, push, queue};\neffect Ys { linear fn yld(x: Int); }\nhandler Sum(mut acc: Int, mut q: Queue<Unit, linear>) for Ys { fn yld(x: Int) cont k { self.acc +%= x; push(self.q, k); let j = pop(self.q); resume j(()) } finally { drop_empty(self.q) } }\n";
+
 /// `weir build` names an item specialised past `INSTANCE_NOTE` and suggests `dyn` (advrev2
 /// CostModel finding 5: wrapping a callback that may suspend doubles the instances per level);
-/// `--instances` prints every item's count. `Sum` holds its continuation in a queue, so the
-/// callback suspends (a clause that only resumes in tail position runs in place, decision 11020).
+/// `--instances` prints every item's count.
 #[test]
 fn build_reports_instance_blowup() {
-    let mut src = String::from(
-        "use std::sched::{drop_empty, pop, push, queue};\neffect Ys { linear fn yld(x: Int); }\nhandler Sum(mut acc: Int, mut q: Queue<Unit, linear>) for Ys { fn yld(x: Int) cont k { self.acc +%= x; push(self.q, k); let j = pop(self.q); resume j(()) } finally { drop_empty(self.q) } }\n",
-    );
+    let mut src = String::from(QUEUED_SUM);
     for i in 0..7 {
         let j = i + 1;
         src += &format!(
@@ -7018,6 +7019,47 @@ fn build_reports_instance_blowup() {
     let (code, _, err) = run("blowup.weir", &src, &[&ll[..], &["--instances"]].concat());
     assert_eq!(code, 0, "{err}");
     assert!(err.contains("instances: `a0` 1\n"), "{err}");
+}
+
+/// The note counts what a `dyn` parameter folds: a generic instantiated at 125 choices of type
+/// arguments, each under one handler tuple, gets none, and `--instances` prints all 125; the
+/// same generic taking a callback gets the note once one of its type choices passes the line.
+#[test]
+fn build_instance_note_leaves_type_arguments_out() {
+    let mut src = String::from("trait T { fn v(&self) -> Int; }\n");
+    for i in 0..5 {
+        src += &format!("struct S{i} {{}}\nimpl T for S{i} {{ fn v(&self) -> Int {{ {i} }} }}\n");
+    }
+    src += "fn g<A: T, B: T, C: T>(a: &A, b: &B, c: &C) -> Int { a.v() +% b.v() +% c.v() }\n";
+    src += "fn main() -> Int {\n    let n = 0;\n";
+    for (a, b, c) in (0..125).map(|i| (i / 25, i / 5 % 5, i % 5)) {
+        src += &format!("    n = n +% g(&S{a} {{}}, &S{b} {{}}, &S{c} {{}});\n");
+    }
+    src += "    n\n}\n";
+    let ll = ["build", "--emit-llvm", "-o", "out.ll"];
+    let (code, _, err) = run("types.weir", &src, &ll);
+    assert_eq!(code, 0, "{err}");
+    assert!(!err.contains("native instances"), "{err}");
+    let (code, _, err) = run("types.weir", &src, &[&ll[..], &["--instances"]].concat());
+    assert_eq!(code, 0, "{err}");
+    assert!(err.contains("instances: `g` 125\n"), "{err}");
+
+    let mut src = String::from(QUEUED_SUM);
+    for i in 0..7 {
+        let j = i + 1;
+        src += &format!(
+            "fn a{i}<X: copy>(f: fn(Int), n: Int, x: X) {{ a{j}(f, n, x); a{j}(|y: Int| f(y +% {i}), n +% 1, x) }}\n"
+        );
+    }
+    src += "fn a7<X: copy>(f: fn(Int), n: Int, _x: X) { f(n); f(n +% 1) }\nfn main() -> Int { with g = Sum(0, queue()) { a0(|x: Int| g.yld(x), 0, 1); a0(|x: Int| g.yld(x), 0, true); 0 } }\n";
+    let (code, _, err) = run("both.weir", &src, &ll);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        err.contains(
+            "note: `a7` has 128 native instances under one choice of its type arguments (256 over all)"
+        ),
+        "{err}"
+    );
 }
 
 /// `weir build` refuses compiler options it would not run (decisions 3857, 3858): `--remarks`

@@ -800,7 +800,7 @@ fn wgrep_tests_pass() {
         let out = std::process::Command::new(env!("CARGO_BIN_EXE_weir"))
             .current_dir(root)
             .args(runner)
-            .output_within(common::RUN_LIMIT)
+            .output_within(common::TOOL_LIMIT)
             .expect("run weir test");
         let got = String::from_utf8_lossy(&out.stdout).into_owned()
             + &String::from_utf8_lossy(&out.stderr);

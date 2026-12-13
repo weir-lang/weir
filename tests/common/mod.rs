@@ -8,8 +8,8 @@ use std::io::{self, Read};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::Once;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Condvar, LazyLock, Mutex, Once};
 use std::time::{Duration, Instant};
 
 use weir::conform::Walk;
@@ -309,11 +309,52 @@ pub fn jobs() -> usize {
     }
 }
 
+/// The items every `par_map` of the process may run at once: `jobs()`. libtest runs a binary's
+/// tests on as many threads, so pools of their own ran `jobs()` squared (64 compiles and runs
+/// on a landing's 8 cpus, where a 22 s `weir test --native` passed `TOOL_LIMIT`).
+struct Slots {
+    free: Mutex<usize>,
+    freed: Condvar,
+}
+
+static SLOTS: LazyLock<Slots> = LazyLock::new(|| Slots {
+    free: Mutex::new(jobs()),
+    freed: Condvar::new(),
+});
+
+/// One of `SLOTS`, held while an item runs and given back when it ends or panics.
+struct Slot;
+
+impl Slot {
+    fn take() -> Slot {
+        let mut free = SLOTS.free.lock().unwrap_or_else(|p| p.into_inner());
+        while *free == 0 {
+            free = SLOTS.freed.wait(free).unwrap_or_else(|p| p.into_inner());
+        }
+        *free -= 1;
+        Slot
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        *SLOTS.free.lock().unwrap_or_else(|p| p.into_inner()) += 1;
+        SLOTS.freed.notify_one();
+    }
+}
+
+thread_local! {
+    /// This thread is a `par_map` worker: a `par_map` its item calls runs under that item's
+    /// slot, since taking more while every slot waits on such a call would never end.
+    static WORKER: Cell<bool> = const { Cell::new(false) };
+}
+
 /// `f` over `items` on `jobs()` workers, each on a `STACK` stack; results in `items`' order.
 /// A panic in `f` propagates once the workers have stopped.
 pub fn par_map<I: Sync, R: Send>(items: &[I], f: impl Fn(&I) -> R + Sync) -> Vec<R> {
     let next = AtomicUsize::new(0);
     let workers = jobs().min(items.len().max(1));
+    let nested = WORKER.get();
     let mut out: Vec<Option<R>> = std::iter::repeat_with(|| None).take(items.len()).collect();
     let done: Vec<Vec<(usize, R)>> = std::thread::scope(|s| {
         let handles: Vec<_> = (0..workers)
@@ -321,10 +362,12 @@ pub fn par_map<I: Sync, R: Send>(items: &[I], f: impl Fn(&I) -> R + Sync) -> Vec
                 std::thread::Builder::new()
                     .stack_size(STACK)
                     .spawn_scoped(s, || {
+                        WORKER.set(true);
                         let mut mine = Vec::new();
                         loop {
                             let i = next.fetch_add(1, Ordering::Relaxed);
                             let Some(item) = items.get(i) else { break mine };
+                            let _slot = (!nested).then(Slot::take);
                             mine.push((i, f(item)));
                         }
                     })

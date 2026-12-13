@@ -525,17 +525,19 @@ impl<'a> EmitOpts<'a> {
 pub struct Emitted {
     pub ir: String,
     pub pars: Vec<mir::ParVerdict>,
-    pub instances: Vec<(String, usize)>,
+    pub instances: Vec<mir::InstanceCount>,
     pub reached: manifest::Reached,
     pub authority: confine::Authority,
     pub demoted: Vec<budget::Demoted>,
     pub always: Vec<(String, String)>,
 }
 
-/// An item with more native instances than this gets a note from `weir build`: each closure
-/// literal and handler tuple an item is called with specialises it, and wrapping a callback
-/// that may suspend doubles that per level (advrev2 CostModel finding 5); 64 is past the
-/// review's realistic middleware depths, and a `Box<dyn Fn …>` parameter makes the item one.
+/// An item with more native instances than this under one choice of its type arguments gets a
+/// note from `weir build`: each closure literal and handler tuple an item is called with
+/// specialises it, and wrapping a callback that may suspend doubles that per level (advrev2
+/// CostModel finding 5); 64 is past the review's realistic middleware depths, and a
+/// `Box<dyn Fn …>` parameter makes the item one. Instances its type arguments make are the
+/// generic's own, which no `dyn` parameter folds, and are not counted towards it.
 pub const INSTANCE_NOTE: usize = 64;
 
 /// Lowers an accepted program (`Analysis::accepted`) to textual LLVM IR.
@@ -595,7 +597,7 @@ pub fn emit_llvm(prog: &Index<'_>, opts: EmitOpts<'_>) -> Result<Emitted, Outsid
 #[derive(Debug)]
 pub struct Built {
     pub pars: Vec<mir::ParVerdict>,
-    pub instances: Vec<(String, usize)>,
+    pub instances: Vec<mir::InstanceCount>,
     pub reached: manifest::Reached,
     pub authority: confine::Authority,
     pub demoted: Vec<budget::Demoted>,

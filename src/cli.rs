@@ -13,6 +13,7 @@ use crate::diagnostics::{self, Code, Diagnostic, Layout, PackageRule, Scope};
 use crate::exit::Exit;
 use crate::interp::{self, Exploration, ExploreBudget, Forced, Limits, Step, StopOn};
 use crate::native::manifest::{About, Origin};
+use crate::native::mir::InstanceCount;
 use crate::native::{BuildError, BuildOpts, DebugInfo, EmitOpts, Feature, OptLevel, Remarks};
 use crate::native::{ClaimMode, Sanitizer, Target};
 use crate::package::Packages;
@@ -1743,16 +1744,27 @@ fn report_confine(
     }
 }
 
-/// Monomorphisation cost (design §10.2): an item specialised past `INSTANCE_NOTE` gets a note
-/// naming its count and the escape, a `dyn` parameter (R-Dyn); `all` prints every item's count.
-fn report_instances(instances: &[(String, usize)], all: bool, err: &mut dyn Write) {
-    for (item, n) in instances {
+/// Monomorphisation cost (design §10.2): an item specialised past `INSTANCE_NOTE` under one
+/// choice of its type arguments gets a note naming that count and the escape, a `dyn` parameter
+/// (R-Dyn); `all` prints every item's whole count.
+fn report_instances(instances: &[InstanceCount], all: bool, err: &mut dyn Write) {
+    for InstanceCount {
+        item,
+        total,
+        per_types,
+    } in instances
+    {
         if all {
-            let _ = writeln!(err, "instances: `{item}` {n}");
-        } else if *n > crate::native::INSTANCE_NOTE {
+            let _ = writeln!(err, "instances: `{item}` {total}");
+        } else if *per_types > crate::native::INSTANCE_NOTE {
+            let of = if per_types == total {
+                String::new()
+            } else {
+                format!(" under one choice of its type arguments ({total} over all)")
+            };
             let _ = writeln!(
                 err,
-                "note: `{item}` has {n} native instances, one per closure literal and handler tuple it is specialised to: a `Box<dyn Fn …>` parameter (`Box[r] dyn fn …`) makes it one"
+                "note: `{item}` has {per_types} native instances{of}, one per closure literal and handler tuple it is specialised to: a `Box<dyn Fn …>` parameter (`Box[r] dyn fn …`) makes it one"
             );
         }
     }

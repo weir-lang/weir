@@ -1841,7 +1841,7 @@ pub struct MirProgram {
     pub pars: Vec<ParVerdict>,
     /// Native instances per source item (a `fn`, a handler's clause or `finally`, a type's drop
     /// glue), most first: what `weir build` reports past `INSTANCE_NOTE`.
-    pub instances: Vec<(String, usize)>,
+    pub instances: Vec<InstanceCount>,
     /// The source items the lowered units instantiate: `weir build --manifest`'s reached code.
     pub reached: super::manifest::Reached,
     /// The C symbols linked externs call (W-Link), declared in the module.
@@ -1850,6 +1850,16 @@ pub struct MirProgram {
     pub authority: super::confine::Authority,
     /// Every unit lowered from a function or clause, in the order lowered.
     pub origins: Vec<Origin>,
+}
+
+/// A source item's native instances: all of them, and the most sharing one choice of type
+/// arguments. Only closure literals and handler tuples multiply the second, so it is the count
+/// a `dyn` parameter folds into one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstanceCount {
+    pub item: String,
+    pub total: usize,
+    pub per_types: usize,
 }
 
 /// A C function a linked extern calls: its symbol, result and parameters.
