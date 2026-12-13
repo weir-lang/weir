@@ -6555,6 +6555,432 @@ fn build_inlines_only_when_optimising() {
     }
 }
 
+/// A program with a hint on each place one can stand: a plain function of each form, a `tail`
+/// clause marked `never` (lowering's own mark is `always`) and a `fallible` one marked `always`
+/// (its own is none), a generic marked `never` at two instances, a provided method's `Tr__m`
+/// (as the surface elaborates a trait's provided method, surface.md §10), and a `Widest`
+/// installer marked `always` (lowering's own mark is `never`), beside an unhinted twin of each
+/// clause and of the installer.
+const HINTED: &str = "\
+effect Ask { tail op get(x: Int) -> Int; fallible op half(x: Int) -> Int; }
+handler H for Ask {
+    #[inline(never)]
+    tail get(x: Int) { x +% 1 }
+    #[inline(always)]
+    fallible half(x: Int) { x +% x }
+}
+handler Plain for Ask {
+    tail get(x: Int) { x +% 2 }
+    fallible half(x: Int) { x +% 3 }
+}
+effect Tr<Self_> { tail op k(__self: &Self_) -> Int row {}; }
+#[inline(never)]
+fn Tr__m<Self_>[Tr: Tr<Self_> row {diverge}](__self: &Self_) -> Int { Tr.k(__self) +% 1 }
+struct S: destruct { v: Int, }
+handler Tr__S for Tr<S> shared { tail k(__self: &S) { __self.v } }
+canon Tr<S> = Tr__S;
+#[inline]
+fn hinted(x: Int) -> Int { x +% 2 }
+#[inline(always)]
+fn always(x: Int) -> Int { x +% 3 }
+#[inline(never)]
+fn never(x: Int) -> Int { x +% 4 }
+#[inline(never)]
+fn id<T>(x: T) -> T { x }
+fn below[i: Isa](v: Simd[4] i64, k: i64) -> Int {
+    let m = simd_lt(v, simd_splat<Simd[4] i64>(k));
+    from<i64, Int>(simd_reduce_add(simd_select(m, v, simd_splat<Simd[4] i64>(0i64))))
+}
+#[inline(always)]
+fn count(k: i64) -> Int { with i = Widest() { below[i](simd_splat<Simd[4] i64>(1i64), k) } }
+fn count_plain(k: i64) -> Int { with i = Widest() { below[i](simd_splat<Simd[4] i64>(2i64), k) } }
+fn main() -> Int {
+    let s = S { v: 3 };
+    let m = with t = canon Tr<S> { Tr__m<S>[t](&s) };
+    let g = with a = H { a.half(a.get(1)) };
+    let p = with a = Plain { a.half(a.get(1)) };
+    let b = if id<Bool>(true) { 1 } else { 0 };
+    hinted(1) +% always(2) +% never(3) +% id<Int>(m) +% g +% p +% b +% count(4i64) +% count_plain(4i64)
+}
+";
+
+/// `weir build -O --emit-llvm` writes each hint on the `define` line of every instance of its
+/// function or clause (`inlinehint`, `alwaysinline`, `noinline`), the user's hint replacing
+/// lowering's own mark both ways; at `-O0` no unit of the program carries any of the three, the
+/// hints dropped with lowering's own marks (decision 10619). Only the IR shows a hint: the
+/// outputs are equal by design, so each pin is what catches a hint lost or swapped.
+#[test]
+fn build_honours_inline_hints() {
+    let marks = [" inlinehint {", " alwaysinline {", " noinline {"];
+    let (code, out, err) = run("hinted.w", HINTED, &["build", "-O", "--emit-llvm"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        !err.contains("note:"),
+        "no `always` here is past the budget: {err}"
+    );
+    let defines = |unit: &str| -> Vec<&str> {
+        let found: Vec<&str> = (out.lines())
+            .filter(|l| l.starts_with("define") && l.contains(&format!("@w.{unit}")))
+            .collect();
+        assert!(!found.is_empty(), "no `@w.{unit}` in:\n{out}");
+        found
+    };
+    for (unit, mark, count) in [
+        ("fn_hinted.", marks[0], 1),
+        ("fn_always.", marks[1], 1),
+        ("fn_never.", marks[2], 1),
+        ("cl_H_get.", marks[2], 1),
+        ("cl_H_half.", marks[1], 1),
+        ("cl_Plain_get.", marks[1], 1),
+        ("fn_id_", marks[2], 2),
+        ("fn_Tr__m_", marks[2], 1),
+        ("fn_count.", marks[1], 1),
+        ("fn_count_plain.", marks[2], 1),
+    ] {
+        let found = defines(unit);
+        assert_eq!(found.len(), count, "{unit}: {found:?}");
+        for l in found {
+            assert!(l.ends_with(mark), "{unit} wants `{mark}`: {l}");
+        }
+    }
+    for l in defines("cl_Plain_half.") {
+        assert!(!marks.iter().any(|m| l.ends_with(m)), "{l}");
+    }
+    let (code, out, err) = run("hinted.w", HINTED, &["build", "--emit-llvm"]);
+    assert_eq!(code, 0, "{err}");
+    for l in out
+        .lines()
+        .filter(|l| l.starts_with("define") && l.contains("@w."))
+    {
+        assert!(!marks.iter().any(|m| l.ends_with(m)), "-O0: {l}");
+    }
+}
+
+/// `weir build -O --remarks` lists a call LLVM kept of an `#[inline(always)]` function by its
+/// Weir name, and no other remark of LLVM's inliners: a mutual recursion of unhinted functions
+/// draws `inline-cost` remarks naming IR functions (`w.fn_b.2 has uninlinable pattern
+/// (recursive)`), which the missed-remark pattern took while it was unanchored (round r14255).
+#[test]
+fn remarks_list_only_kept_always_calls() {
+    let src = "\
+#[inline(always)]
+fn s(x: u64, n: Int) -> u64 {
+    if n <= 0 { return x } else { () };
+    s(x *% 3u64, n -% 1)
+}
+fn a(x: u64, n: Int) -> u64 {
+    if n <= 0 { return x } else { () };
+    let y = b(x +% 1u64, n -% 1);
+    b(y, n -% 2)
+}
+fn b(x: u64, n: Int) -> u64 {
+    if n <= 0 { return x } else { () };
+    let y = a(x *% 3u64, n -% 1);
+    a(y, n -% 2)
+}
+fn main() -> Int {
+    wrap<u64, Int>(rem_proved(s(5u64, 12) +% a(5u64, 12), 1000u64))
+}
+";
+    let (code, _, err) = run("rec.w", src, &["build", "-O", "--remarks", "-o", "rec"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        err.lines().any(|l| l
+            == "rec.w:4:5: remark: `s` is #[inline(always)] and is not inlined (recursive call)"),
+        "{err}"
+    );
+    assert!(
+        !err.contains("inline-cost") && !err.contains("w.fn_"),
+        "{err}"
+    );
+}
+
+/// `rings` recursions of two `#[inline(always)]` functions, `a<i>` and `b<i>` calling each other,
+/// each demoted by the `always` budget's first rule, with `main` marked `main_hint` when given.
+fn always_rings(rings: usize, main_hint: &str) -> String {
+    let mut s = String::new();
+    for i in 0..rings {
+        for (f, g) in [("a", "b"), ("b", "a")] {
+            s += &format!(
+                "#[inline(always)]\nfn {f}{i}(x: u64, n: Int) -> u64 {{\n    if n <= 0 {{ return x }} else {{ () }};\n    {g}{i}(x +% 1u64, n -% 1)\n}}\n"
+            );
+        }
+    }
+    let calls: Vec<String> = (0..rings).map(|i| format!("a{i}(5u64, 9)")).collect();
+    format!(
+        "{s}{main_hint}fn main() -> Int {{\n    wrap<u64, Int>(rem_proved({}, 1000u64))\n}}\n",
+        calls.join(" +% ")
+    )
+}
+
+/// The `always` budget's notes (`native::budget`, docs/commands.md "Inline hints"), from
+/// `weir build -O --emit-llvm`, which runs no clang: ten notes, then how many more, and none
+/// such line at exactly ten; a program whose every function is `always`, `main` included, is
+/// still held to it; a recursion through a `with` body, which lowering inlines itself, is one;
+/// and a generic demoted at two instances is one note, naming the larger addition whichever
+/// instance was demoted first (`g<Bool>` in `a_small`, taken first, adds less than `g<Int>` in
+/// `b_big`), and the first where the two add alike.
+#[test]
+fn the_always_budget_notes_what_it_demotes() {
+    let notes = |src: &str| -> Vec<String> {
+        let (code, _, err) = run("budget.w", src, &["build", "-O", "--emit-llvm"]);
+        assert_eq!(code, 0, "{err}");
+        (err.lines())
+            .filter(|l| l.starts_with("note: "))
+            .map(str::to_string)
+            .collect()
+    };
+    let ten = notes(&always_rings(5, ""));
+    assert_eq!(ten.len(), 10, "{ten:?}");
+    assert!(!ten.iter().any(|n| n.contains("more functions")), "{ten:?}");
+    let twelve = notes(&always_rings(6, ""));
+    assert_eq!(twelve.len(), 11, "{twelve:?}");
+    assert_eq!(
+        twelve[10],
+        "note: and 2 more functions are inlined as #[inline], not #[inline(always)]"
+    );
+    let whole = notes(&always_rings(1, "#[inline(always)]\n"));
+    assert_eq!(whole.len(), 2, "{whole:?}");
+
+    let through_with = "effect Ask { tail op get(x: u64, n: Int) -> u64; }
+handler H for Ask {
+    tail get(x: u64, n: Int) { f(x *% 3u64, n -% 1) }
+}
+#[inline(always)]
+fn f(x: u64, n: Int) -> u64 {
+    if n <= 0 { return x } else { () };
+    let y = with a = H { a.get(x +% 1u64, n) };
+    with a = H { a.get(y, n -% 1) }
+}
+fn main() -> Int {
+    wrap<u64, Int>(rem_proved(f(5u64, 10), 1000u64))
+}
+";
+    assert_eq!(
+        notes(through_with),
+        [
+            "note: `f` at budget.w:6 is inlined as #[inline], not #[inline(always)]: it calls a `with` body, which reaches it again, and LLVM inlines a recursion of `always` functions around without end"
+        ]
+    );
+
+    let mut generic =
+        String::from("#[inline(always)]\nfn g<T: copy>(x: u64, t: T) -> u64 {\n    let a = x;\n");
+    for t in 0..60u64 {
+        generic += &format!(
+            "    a = bit_xor(a, shr_proved(a, {}u32)) *% {}u64;\n",
+            t % 31 + 1,
+            11400714819323198485u64 - t
+        );
+    }
+    generic += "    a\n}\nfn a_small(x: u64) -> u64 {\n    let a = x;\n";
+    for i in 0..11 {
+        generic += &format!("    a = g<Bool>(a +% {i}u64, true);\n");
+    }
+    for (big, into) in [(20, "b_big"), (11, "a_small")] {
+        let mut src = generic.clone() + "    a\n}\nfn b_big(x: u64) -> u64 {\n    let a = x;\n";
+        for i in 0..big {
+            src += &format!("    a = g<Int>(a +% {i}u64, 1);\n");
+        }
+        src += "    a\n}\nfn main() -> Int {\n    wrap<u64, Int>(rem_proved(a_small(1u64) +% b_big(2u64), 1000u64))\n}\n";
+        let one = notes(&src);
+        assert_eq!(one.len(), 1, "{one:?}");
+        assert!(
+            one[0].starts_with("note: `g` at budget.w:2 is inlined as #[inline], not #[inline(always)]: inlined at every call it would add ")
+                && one[0].contains(&format!(" lowered statements to `{into}` ")),
+            "{one:?}"
+        );
+    }
+}
+
+/// `weir build -O --remarks` names a kept call of a function still `always`, also where every
+/// function is `always` (`main` too), and none of a function the budget demoted: a recursion's
+/// `a` and `b`, which LLVM keeps as calls, are `#[inline]` by then (round r14255's merge).
+#[test]
+fn remarks_name_only_kept_always_marks() {
+    let selfrec = "#[inline(always)]
+fn s(x: u64, n: Int) -> u64 {
+    if n <= 0 { return x } else { () };
+    s(x *% 3u64, n -% 1)
+}
+#[inline(always)]
+fn main() -> Int {
+    wrap<u64, Int>(rem_proved(s(5u64, 12), 1000u64))
+}
+";
+    let (code, _, err) = run(
+        "selfrec.w",
+        selfrec,
+        &["build", "-O", "--remarks", "-o", "s"],
+    );
+    assert_eq!(code, 0, "{err}");
+    let kept =
+        "selfrec.w:4:5: remark: `s` is #[inline(always)] and is not inlined (recursive call)";
+    assert!(err.lines().any(|l| l == kept), "{err}");
+    let (code, _, err) = run(
+        "rings.w",
+        &always_rings(1, ""),
+        &["build", "-O", "--remarks", "-o", "r"],
+    );
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(err.matches("note: `").count(), 2, "{err}");
+    assert!(
+        !err.contains("is #[inline(always)] and is not inlined"),
+        "{err}"
+    );
+}
+
+/// Each place S-Inline refuses a hint says why (surface.md §3), one reject case each: the
+/// reason is the user's, so each is pinned beside the rule and line the case pins.
+#[test]
+fn s_inline_says_why_at_each_place() {
+    let cases = [
+        (
+            "S-inline-assoc-type",
+            "on an associated type, which is no call",
+        ),
+        (
+            "S-inline-builtin",
+            "on a `#[builtin]` declaration: the compiler implements it",
+        ),
+        ("S-inline-const", "on a `const`, which is no call"),
+        ("S-inline-effect", "on an effect, which is no call"),
+        ("S-inline-effect", "on an effect's op, which is no call"),
+        ("S-inline-enum", "on an enum, which is no call"),
+        (
+            "S-inline-extern",
+            "on an `extern` function: its body stands for foreign code: where the program links it the body is not compiled at all",
+        ),
+        ("S-inline-form", "`#[inline(sometimes)]` is no inline hint"),
+        ("S-inline-handler", "on a handler, which is no call"),
+        ("S-inline-handler", "on a `finally` block, which is no call"),
+        (
+            "S-inline-impl-block",
+            "on an `impl` block, which is no call",
+        ),
+        ("S-inline-limit", "on a limit, which is no call"),
+        (
+            "S-inline-required-method",
+            "on a trait method with no body: there is nothing to inline",
+        ),
+        ("S-inline-struct", "on a struct, which is no call"),
+        ("S-inline-trait", "on a trait, which is no call"),
+        (
+            "S-inline-twice",
+            "`#[inline(never)]` after `#[inline]`: a function, method or clause takes one inline hint",
+        ),
+        ("S-inline-use", "on a `use`, which is no call"),
+    ];
+    for (case, why) in cases {
+        let path = format!("tests/surface/reject/{case}.weir");
+        let (code, _, err) = weir_in(Path::new(ROOT), &["check", "--format", "short", &path]);
+        assert_eq!(code, 1, "{case}: {err}");
+        assert!(
+            err.lines()
+                .any(|l| l.contains(": error[S-Inline]: ") && l.contains(why)),
+            "{case}: {err}"
+        );
+    }
+}
+
+/// An attribute the parser cannot take says what stands there: an unknown name before an item
+/// and before a method, an empty one, `#[test]` before a method, and a kind written twice.
+#[test]
+fn attribute_parse_errors_say_what_stands_there() {
+    let item = "an item takes `#[test]`, `#[inline]`, `#[inline(always)]`, `#[inline(never)]` or `#[on_abort = f]`";
+    let member =
+        "a method or a clause takes `#[inline]`, `#[inline(always)]` or `#[inline(never)]`";
+    let main = "\nfn main() -> Int {\n    0\n}\n";
+    let method = |attr: &str| {
+        format!(
+            "struct S {{\n    v: Int,\n}}\n\nimpl S {{\n    {attr}\n    fn g(&self) -> Int {{\n        2\n    }}\n}}\n{main}"
+        )
+    };
+    let cases = [
+        (
+            format!("#[foo]\nfn f() {{}}\n{main}"),
+            format!("a.weir:1:3: error[S-Parse]: unknown attribute `foo`: {item}"),
+        ),
+        (
+            format!("#[]\nfn f() {{}}\n{main}"),
+            "a.weir:1:3: error[S-Parse]: expected an attribute name, found `]`".to_string(),
+        ),
+        (
+            format!("#[test]\n#[test]\nfn f() {{}}\n{main}"),
+            "a.weir:2:1: error[S-Parse]: `#[test]` is written twice: an item takes each attribute once"
+                .to_string(),
+        ),
+        (
+            method("#[test]"),
+            format!("a.weir:6:7: error[S-Parse]: `#[test]` is not written here: {member}"),
+        ),
+        (
+            method("#[foo]"),
+            format!("a.weir:6:7: error[S-Parse]: unknown attribute `foo`: {member}"),
+        ),
+    ];
+    for (src, want) in cases {
+        let (code, _, err) = run("a.weir", &src, &["check", "--format", "short"]);
+        assert_eq!(code, 1, "{src}");
+        assert_eq!(err.lines().next(), Some(want.as_str()), "{src}");
+    }
+}
+
+/// A `use` is read as one after any attributes (each hint on it S-Inline, any other attribute
+/// refused), and only then: two hints before a `use` are two S-Inline errors and the `use` is
+/// read, and text that is no attribute before an index is no `use`.
+#[test]
+fn a_use_is_read_after_its_attributes() {
+    let main = "\nfn main() -> Int {\n    0\n}\n";
+    let check = |head: &str| -> Vec<String> {
+        let src = format!("{head}use std::buf::{{Buf}};\n{main}");
+        let (code, _, err) = run("u.weir", &src, &["check", "--format", "short"]);
+        assert_eq!(code, 1, "{src}");
+        err.lines().map(str::to_string).collect()
+    };
+    let use_hint = "error[S-Inline]: `#[inline]` on a `use`, which is no call";
+    let two = check("#[inline]\n#[inline]\n");
+    assert_eq!(two.len(), 2, "{two:?}");
+    assert!(
+        two[0].starts_with(&format!("u.weir:1:1: {use_hint}"))
+            && two[1].starts_with(&format!("u.weir:2:1: {use_hint}")),
+        "{two:?}"
+    );
+    assert_eq!(
+        check("#[inline]\n#[test]\n"),
+        ["u.weir:1:1: error[S-Parse]: a `use` takes no attribute"]
+    );
+    let index = check("a[0]\n");
+    assert!(
+        index[0].starts_with("u.weir:1:1: error[S-Parse]: expected an item (")
+            && index[0].ends_with("found `a`"),
+        "{index:?}"
+    );
+}
+
+/// `weir fmt` leaves a comment inside an attribute's brackets where it is: only one before an
+/// attribute, or after the run, is the member's doc comment it moves first. A comment after the
+/// run's last attribute keeps the run as written; one after the member's first token does not.
+#[test]
+fn fmt_keeps_a_doc_line_inside_an_attribute() {
+    let main = "\nfn main() -> Int {\n    0\n}\n";
+    for (src, want) in [
+        (
+            "#[inline(always)\n/// Inside.\n]\nfn f() -> Int {\n    1\n}\n",
+            None,
+        ),
+        ("#[inline]\n#[test] // keep\nfn t() {}\n", None),
+        (
+            "#[inline]\n#[test]\nfn // c\nt() {}\n",
+            Some("#[test]\n#[inline]\nfn // c\nt() {}\n"),
+        ),
+    ] {
+        let src = format!("{src}{main}");
+        let want = want.map_or(src.clone(), |w| format!("{w}{main}"));
+        let (code, out, err) = run("inside.weir", &src, &["fmt"]);
+        assert_eq!((code, out), (0, want), "{err}");
+    }
+}
+
 /// `weir build` lowers a `let` of a borrowed owner (`let m = &mut a`) at the region its checked
 /// type's brand names, which the check records per memo entry (`Literals::let_ty`, decision
 /// 3934); without that record `*m` names no region and the program is outside the native slice
@@ -6934,6 +7360,222 @@ fn elaborate_and_check_surface_parse_error() {
         err.contains("bad.weir:") && err.contains(": error[S-Parse]: "),
         "{err}"
     );
+}
+
+/// `main` and a `#[test]` take an inline hint as any function does (Weir code may call both), the
+/// hint written before or after `#[test]`: the program is accepted, elaborates with the hint on
+/// each, and runs under `weir run` and `weir test`.
+#[test]
+fn a_hinted_main_and_hinted_tests_run() {
+    let src = "#[inline(never)]\nfn main() -> Int {\n    helper()\n}\n\nfn helper() -> Int {\n    7\n}\n\n\
+               #[test]\n#[inline]\nfn first() {}\n\n#[inline(always)]\n#[test]\nfn second() {\n    let _x = main();\n}\n";
+    let (code, out, err) = run("hinted.weir", src, &["check"]);
+    assert_eq!((code, out.as_str()), (0, "ok\n"), "{err}");
+    let (code, out, err) = run("hinted.weir", src, &["elaborate"]);
+    assert_eq!(code, 0, "{err}");
+    for want in [
+        "#[inline(never)]\nfn main",
+        "#[test]\n#[inline]\nfn first",
+        "#[test]\n#[inline(always)]\nfn second",
+    ] {
+        assert!(out.contains(want), "{want} in {out}");
+    }
+    let (code, out, err) = run("hinted.weir", src, &["run"]);
+    assert_eq!(
+        (code, out.as_str()),
+        (0, "outcome: value 7\ntrace: \n"),
+        "{err}"
+    );
+    let (code, out, err) = run("hinted.weir", src, &["test"]);
+    assert_eq!(
+        (code, out.as_str()),
+        (
+            0,
+            "test first: ok\ntest second: ok\n2 tests: 2 passed, 0 failed\n"
+        ),
+        "{err}"
+    );
+}
+
+/// One surface program with each inline hint on a clause, a trait impl's method, a provided
+/// method, an inherent method, a generic, a function, `main` and a test, through every layer
+/// (design decision 95): it checks, runs, tests and is `weir fmt`'s own text; `weir elaborate`
+/// keeps every hint; `weir build -O --emit-llvm` writes each on its units' `define`s; the `-O`
+/// binary prints `weir run`'s outcome; and `weir doc` and the blessed `.iface` are byte-equal
+/// to those of the program with every hint removed.
+const EVERY_LAYER: &str = "//! Every inline hint through every layer.
+
+use std::test::{assert};
+
+effect Ask {
+    fn get() -> Int;
+    fallible fn maybe() -> Int;
+}
+
+handler Fixed for Ask {
+    #[inline(always)]
+    fn get() {
+        5
+    }
+    #[inline(never)]
+    fallible fn maybe() {
+        6
+    }
+}
+
+pub trait Gauge {
+    fn level(&self) -> Int;
+    /// Twice the level.
+    #[inline]
+    fn doubled(&self) -> Int {
+        self.level() *% 2
+    }
+}
+
+pub struct Tank {
+    v: Int,
+}
+
+impl Gauge for Tank {
+    #[inline(never)]
+    fn level(&self) -> Int {
+        self.v
+    }
+}
+
+impl Tank {
+    /// Half the volume.
+    #[inline(always)]
+    pub fn half(&self) -> Int {
+        self.v / 2
+    }
+}
+
+/// The first of two.
+#[inline(never)]
+pub fn first<T: copy>(a: T, _b: T) -> T {
+    a
+}
+
+/// Doubles `x`.
+#[inline]
+pub fn double(x: Int) -> Int {
+    x *% 2
+}
+
+#[inline(always)]
+fn ask() -> Int with Ask {
+    get() +% maybe()
+}
+
+#[inline(never)]
+fn main() -> Int {
+    let t = Tank { v: 10 };
+    let one = if first(true, false) { 1 } else { 0 };
+    double(first(3, 4)) +% one +% t.doubled() +% t.half() +% with Fixed { ask() }
+}
+
+#[test]
+#[inline(always)]
+fn sums() with Panic {
+    assert(main() == 43, \"sum\");
+}
+";
+
+#[test]
+fn an_inline_hinted_program_through_every_layer() {
+    let dir = Scratch::new("cli-inline-layers");
+    let (hinted, plain) = (dir.join("hinted"), dir.join("plain"));
+    let stripped: String = (EVERY_LAYER.lines())
+        .filter(|l| !l.trim_start().starts_with("#[inline"))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    for (at, src) in [(&hinted, EVERY_LAYER), (&plain, stripped.as_str())] {
+        std::fs::create_dir_all(at).expect("mkdir");
+        std::fs::write(at.join("weir.pkg"), "package layers\n").expect("write weir.pkg");
+        std::fs::write(at.join("layers.weir"), src).expect("write program");
+    }
+    let file = "layers.weir";
+    // A package's module is checked against its `.iface`, so each is blessed first.
+    for at in [&hinted, &plain] {
+        let (code, _, err) = weir_in(at, &["interface", "--bless", file]);
+        assert_eq!(code, 0, "{err}");
+    }
+    let iface = |at: &Path| std::fs::read_to_string(at.join("layers.iface")).expect("blessed");
+    assert_eq!(iface(&hinted), iface(&plain));
+    let ok = |args: &[&str], want: &str| {
+        let (code, out, err) = weir_in(&hinted, &[args, &[file]].concat());
+        assert_eq!((code, out.as_str()), (0, want), "{args:?}: {err}");
+    };
+    ok(&["check"], "ok\n");
+    let outcome = "outcome: value 43\ntrace: \n";
+    ok(&["run"], outcome);
+    ok(&["test"], "test sums: ok\n1 tests: 1 passed, 0 failed\n");
+    ok(&["fmt", "--check"], "");
+
+    let (code, out, err) = weir_in(&hinted, &["elaborate", file]);
+    assert_eq!(code, 0, "{err}");
+    let count = |hint: &str| out.lines().filter(|l| l.trim() == hint).count();
+    let forms = (
+        count("#[inline]"),
+        count("#[inline(always)]"),
+        count("#[inline(never)]"),
+    );
+    assert_eq!(forms, (2, 4, 4), "{out}");
+
+    let (code, ir, err) = weir_in(&hinted, &["build", "-O", "--emit-llvm", file]);
+    assert_eq!(code, 0, "{err}");
+    for (unit, mark, n) in [
+        ("cl_Fixed__layers__layers_get.", " alwaysinline {", 1),
+        ("cl_Fixed__layers__layers_maybe.", " noinline {", 1),
+        ("fn_Gauge__layers__layers__doubled_", " inlinehint {", 1),
+        ("cl_Gauge__layers__layers__Tank__", " noinline {", 1),
+        ("fn_Tank__layers__layers__half.", " alwaysinline {", 1),
+        ("fn_first__layers__layers_", " noinline {", 2),
+        ("fn_double__layers__layers.", " inlinehint {", 1),
+        ("fn_ask__layers__layers.", " alwaysinline {", 1),
+        ("fn_main.", " noinline {", 1),
+    ] {
+        let defines: Vec<&str> = (ir.lines())
+            .filter(|l| l.starts_with("define") && l.contains(&format!("@w.{unit}")))
+            .collect();
+        assert_eq!(defines.len(), n, "{unit}: {defines:?}");
+        assert!(
+            defines.iter().all(|l| l.ends_with(mark)),
+            "{unit}: {defines:?}"
+        );
+    }
+
+    let (code, _, err) = weir_in(&hinted, &["build", "-O", "-o", "layers", file]);
+    assert_eq!(code, 0, "{err}");
+    let ran = Command::new(hinted.join("layers"))
+        .env("WEIR_RT", "--report")
+        .output_within(common::RUN_LIMIT)
+        .expect("run the binary");
+    assert_eq!(String::from_utf8_lossy(&ran.stdout), outcome);
+
+    let (doc, plain_doc) = (
+        weir_in(&hinted, &["doc", file]),
+        weir_in(&plain, &["doc", file]),
+    );
+    assert_eq!(doc.0, 0, "{}", doc.2);
+    assert!(!doc.1.contains("#[inline"), "{}", doc.1);
+    assert_eq!(doc, plain_doc);
+}
+
+/// Each inline hint of `tests/surface/accept/A-inline-hints.weir` reaches the Core W `fn` or
+/// clause its declaration lowers to (surface.md §3): a function's and a generic's one `fn`, an
+/// inherent method's `T__m`, a provided method's `Tr__m`, a trait impl's method's clause of the
+/// impl's handler and every kind of handler clause, each form; nothing else is hinted.
+/// `weir elaborate` prints exactly `tests/cli/inline-hints.elab`.
+#[test]
+fn elaborate_carries_each_inline_hint_to_its_unit() {
+    let path = "tests/surface/accept/A-inline-hints.weir";
+    let (code, out, err) = weir_in(Path::new(ROOT), &["elaborate", path]);
+    assert_eq!(code, 0, "{err}");
+    let want =
+        std::fs::read_to_string(format!("{ROOT}/tests/cli/inline-hints.elab")).expect("fixture");
+    assert_eq!(out, want);
 }
 
 /// A closure literal's row takes `Free` only for a value its body destroys that may free
@@ -11660,6 +12302,157 @@ fn kernel_refuses_an_unused_capability_parameter() {
     assert!(out.starts_with('{'), "{out}");
 }
 
+/// An inline hint is native code's alone: `weir kernel` and `weir interface` of a program with
+/// hints on a function, a generic one, a `pub` one and a clause of each kind print what they
+/// print of the program without them (written on the same lines, so every line number agrees).
+#[test]
+fn kernel_and_interface_drop_inline_hints() {
+    let hinted = "effect Ask { tail op get(x: Int) -> Int; fallible op half(x: Int) -> Int; once op hop() -> Unit; linear op step() -> Unit; }\n\
+                  handler H for Ask {\n\
+                  #[inline(always)] tail get(x: Int) { x +% 1 }\n\
+                  #[inline(never)] fallible half(x: Int) { x +% x }\n\
+                  #[inline] once hop() cont k { resume k(()) }\n\
+                  #[inline(never)] linear step() cont k { resume k(()) }\n\
+                  }\n\
+                  handler Catch for Throw { #[inline] raise throw(m: Str) { () } }\n\
+                  #[inline] fn id<T>(x: T) -> T { x }\n\
+                  #[inline(always)] pub fn twice(x: Int) -> Int { x +% x }\n\
+                  #[inline(never)] fn ask[a: Ask](x: Int) -> Int { a.hop(); a.step(); a.half(a.get(x)) }\n\
+                  fn quit[t: Throw]() -> Unit { t.throw(\"done\") }\n\
+                  fn main() -> Int { with c = Catch { quit[c]() }; twice(with h = H { ask[h](id<Int>(5)) }) }\n";
+    let plain = ["#[inline] ", "#[inline(always)] ", "#[inline(never)] "]
+        .iter()
+        .fold(hinted.to_string(), |s, h| s.replace(h, ""));
+    assert!(!plain.contains("#["), "{plain}");
+    for args in [&["kernel"][..], &["interface"]] {
+        let (code, out, err) = run("hinted.w", hinted, args);
+        assert_eq!(code, 0, "{args:?}: {err}");
+        assert_eq!((code, out, err), run("hinted.w", &plain, args), "{args:?}");
+    }
+}
+
+/// `weir interface --since` classes an inline hint added to a function `body`: its text
+/// changed, and nothing a caller is checked against did.
+#[test]
+fn interface_since_classes_a_hint_edit_body() {
+    let dir = Scratch::new("cli-since-hint");
+    let (repo, home) = (dir.join("repo"), dir.join("cache"));
+    std::fs::create_dir_all(&repo).expect("mkdir");
+    let file = repo.join("hint.w");
+    let base = "fn helper(x: Int) -> Int { x +% 1 }\npub fn g(x: Int) -> Int { helper(x) }\nfn main() -> Int { g(1) }\n";
+    std::fs::write(&file, base).expect("write");
+    let first = commit_all(&repo, "no hints");
+    let hinted = (base.replace("fn helper", "#[inline(always)]\nfn helper"))
+        .replace("pub fn g", "#[inline(never)]\npub fn g");
+    std::fs::write(&file, hinted).expect("write");
+    let (code, out, err) = weir_home(&repo, &home, &["interface", "--since", &first, "hint.w"]);
+    let want = format!(
+        "body      fn helper(x: Int) -> Int\nbody      pub fn g(x: Int) -> Int\n2 items differ from {first}\n"
+    );
+    assert_eq!((code, out.as_str()), (0, want.as_str()), "{err}");
+}
+
+/// Each misplaced inline hint's W-Parse says what is wrong and what to write, at the line its
+/// corpus case pins.
+#[test]
+fn misplaced_inline_hints_say_why() {
+    let item = |what: &str, attr: &str| {
+        format!(
+            "error[W-Parse]: an inline hint marks a function or a handler clause, not {what} item: remove `{attr}`"
+        )
+    };
+    let cases = [
+        (include_str!("corpus/reject/R-inline-hint-on-struct.w"), "5:1", item("a `struct`", "#[inline]")),
+        (include_str!("corpus/reject/R-inline-hint-on-enum.w"), "5:1", item("an `enum`", "#[inline(always)]")),
+        (include_str!("corpus/reject/R-inline-hint-on-const.w"), "5:1", item("a `const`", "#[inline]")),
+        (include_str!("corpus/reject/R-inline-hint-on-effect.w"), "5:1", item("an `effect`", "#[inline(never)]")),
+        (include_str!("corpus/reject/R-inline-hint-on-limit.w"), "5:1", item("a `limit`", "#[inline]")),
+        (include_str!("corpus/reject/R-inline-hint-on-handler.w"), "6:1", item("a `handler`", "#[inline]")),
+        (include_str!("corpus/reject/R-inline-hint-on-canon.w"), "7:1", item("a `canon`", "#[inline]")),
+        (
+            include_str!("corpus/reject/R-inline-hint-on-extern.w"),
+            "5:1",
+            "error[W-Parse]: an `extern` function takes no inline hint: its body is the interpreter's model, which a linked build replaces with the foreign function, so a hint would hold in one build and not in another; remove `#[inline(never)]`".to_string(),
+        ),
+        (
+            include_str!("corpus/reject/R-inline-hint-before-brace.w"),
+            "8:5",
+            "error[W-Parse]: an inline hint marks the clause after it, and none follows: remove `#[inline]`".to_string(),
+        ),
+        (
+            include_str!("corpus/reject/R-inline-hint-after-pub.w"),
+            "5:5",
+            "error[W-Parse]: an attribute comes before `pub`, not after it: move it before `pub`".to_string(),
+        ),
+        (
+            include_str!("corpus/reject/R-inline-hint-at-end.w"),
+            "6:1",
+            "error[W-Parse]: an inline hint marks the function after it, and none follows: remove `#[inline(never)]`".to_string(),
+        ),
+        (
+            include_str!("corpus/reject/R-inline-hint-bad-argument.w"),
+            "5:10",
+            "error[W-Parse]: `inline` takes `always` or `never` in parentheses: write `#[inline]`, `#[inline(always)]` or `#[inline(never)]`".to_string(),
+        ),
+        (
+            include_str!("corpus/reject/R-inline-hint-twice.w"),
+            "6:1",
+            "error[W-Parse]: a second inline hint: an item or clause takes one of `#[inline]`, `#[inline(always)]` and `#[inline(never)]`; keep the one you mean".to_string(),
+        ),
+        (
+            include_str!("corpus/reject/R-inline-hint-twice-on-clause.w"),
+            "8:5",
+            "error[W-Parse]: a second inline hint: an item or clause takes one of `#[inline]`, `#[inline(always)]` and `#[inline(never)]`; keep the one you mean".to_string(),
+        ),
+        (
+            include_str!("corpus/reject/R-inline-hint-clause-test.w"),
+            "7:5",
+            "error[W-Parse]: a handler clause takes no attribute but an inline hint: `#[inline]`, `#[inline(always)]` or `#[inline(never)]`".to_string(),
+        ),
+        (
+            include_str!("corpus/reject/R-inline-hint-on-finally.w"),
+            "8:5",
+            "error[W-Parse]: an inline hint marks a handler clause, not a `finally` block: remove `#[inline]`".to_string(),
+        ),
+    ];
+    for (src, at, want) in cases {
+        let (code, _, err) = run("hint.w", src, &["check", "--format", "short"]);
+        assert_eq!(
+            (code, err.as_str()),
+            (1, format!("hint.w:{at}: {want}\n").as_str()),
+            "{src}"
+        );
+    }
+}
+
+/// `main` and a `#[test]` function take a hint like any function (ruling 6 as amended): a
+/// hinted test, the hint on either side of `#[test]`, runs under `weir test`.
+#[test]
+fn a_hinted_test_runs() {
+    let src = "#[inline]\n#[test]\nfn a() -> Unit { () }\n#[test]\n#[inline(never)]\nfn b() -> Unit { () }\n";
+    let (code, out) = weir("hinted-test.w", src, &["test", "--format", "short"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(
+        out.contains("test a: ok") && out.contains("test b: ok"),
+        "{out}"
+    );
+}
+
+/// An attribute's word and a hint's argument name no imported item: `use … as never` and
+/// `use … as test` leave `#[inline(never)]` and `#[test]` alone, while the alias still names
+/// the item elsewhere.
+#[test]
+fn an_import_alias_leaves_attribute_words_alone() {
+    for src in [
+        "use std::buf::{Buf as never};\n#[inline(never)]\nfn f(b: &never<Int>) -> Int { 0 }\nfn main() -> Int { 0 }\n",
+        "use std::buf::{Buf as test};\n#[test]\nfn t() -> Unit { () }\nfn f(b: &test<Int>) -> Int { 0 }\nfn main() -> Int { 0 }\n",
+        "use std::buf::{Buf as inline};\n#[inline]\nfn f(b: &inline<Int>) -> Int { 0 }\nfn main() -> Int { 0 }\n",
+    ] {
+        let (code, _, err) = run("alias.w", src, &["check", "--format", "short"]);
+        assert_eq!((code, err.as_str()), (0, ""), "{src}");
+    }
+}
+
 /// `weir kernel --coverage` reports per function whether it is inside the fragment: every
 /// function of a program `weir kernel` exports is; one outside lists each construct its own
 /// declaration holds, each one an item it reaches holds (`via`), and what no item holds
@@ -15800,6 +16593,31 @@ fn shared_variant_beside_a_method_of_its_name_across_modules() {
             "warning[S-UnusedItem]: method `Sq` is never used\n --> main.weir:6:8\n  |\n6 |     fn Sq(x: Int) -> Shape {\n  |        ^^\n  = no `pub` item, `main`, test, `const _` or `canon` declaration reaches it\n\n"
         )
     );
+}
+
+/// `weir doc` shows no inline hint, which is no part of an interface (surface.md §15), and keeps
+/// a doc comment written on either side of an attribute: `weir fmt` moves one written after it
+/// before it, and one a plain comment holds after it is still the item's.
+#[test]
+fn doc_shows_no_hint_and_keeps_a_doc_after_an_attribute() {
+    let src = "//! Hints.\n\n#[inline(always)]\n/// Doubles.\npub fn double(x: Int) -> Int {\n    x *% 2\n}\n\n\
+               #[inline(never)]\n// Kept out of line.\n/// Halves.\npub fn half(x: Int) -> Int {\n    x / 2\n}\n\n\
+               /// Itself.\n#[inline]\npub fn same(x: Int) -> Int {\n    x\n}\n\n\
+               /// Levels.\npub trait Tr {\n    fn g(&self) -> Int;\n    #[inline(never)]\n    fn p(&self) -> Int {\n        self.g()\n    }\n}\n";
+    let (code, out, err) = run("lib.weir", src, &["doc"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(!out.contains("inline"), "{out}");
+    for want in [
+        "pub fn double(x: Int) -> Int\n",
+        "Doubles.",
+        "pub fn half(x: Int) -> Int\n",
+        "Halves.",
+        "pub fn same(x: Int) -> Int\n",
+        "Itself.",
+        "pub trait Tr {\n    fn g(&self) -> Int;\n    fn p(&self) -> Int {\n",
+    ] {
+        assert!(out.contains(want), "{want} in {out}");
+    }
 }
 
 /// `weir doc` lists the variants two enums share a name of under each enum, each with its own

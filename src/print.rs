@@ -6,9 +6,9 @@ use std::fmt::{self, Write};
 use crate::syntax::{
     Align, BinOp, Block, BoundDecl, CanonDecl, CapArg, CapParam, Clause, ConstDecl, ConstValue,
     Destr, Dispatch, EffectDecl, Ensure, EnumDecl, Expr, ExprKind, ExternDecl, FieldClause,
-    FieldInit, FileId, FnDecl, Frozen, Guard, HandlerDecl, ItemRef, LimitItem, LoopDomain,
-    MatchMode, Mutability, NewInit, OpDecl, Param, ParamSort, Policy, Program, Recv, ReflectQuery,
-    Require, Span, Stmt, StructDecl, Ty, TypeBoundDecl, TypeParam,
+    FieldInit, FileId, FnDecl, Frozen, Guard, HandlerDecl, InlineHint, ItemRef, LimitItem,
+    LoopDomain, MatchMode, Mutability, NewInit, OpDecl, Param, ParamSort, Policy, Program, Recv,
+    ReflectQuery, Require, Span, Stmt, StructDecl, Ty, TypeBoundDecl, TypeParam,
 };
 
 const INDENT: &str = "    ";
@@ -175,6 +175,25 @@ pub fn item_text(i: ItemRef) -> String {
     let mut out = String::new();
     item(&mut out, i);
     out
+}
+
+/// `item_text` without its inline hints: what the checker and the interpreter read of it. A
+/// hint prints as a line of its own, and no other line is one (a string literal's newline
+/// prints as `\n`).
+pub fn item_text_unhinted(i: ItemRef) -> String {
+    let text = item_text(i);
+    let hint = |l: &str| {
+        let l = l.trim();
+        InlineHint::ALL.iter().any(|h| {
+            l.strip_prefix("#[")
+                .and_then(|l| l.strip_suffix(']'))
+                .is_some_and(|n| n == h.name())
+        })
+    };
+    if !text.lines().any(hint) {
+        return text;
+    }
+    text.split_inclusive('\n').filter(|l| !hint(l)).collect()
 }
 
 /// An entry fact as `requires` writes it (`i + 1 <= v.len`).
@@ -355,10 +374,19 @@ fn align_attr(out: &mut String, a: Option<Align>) {
     }
 }
 
+/// An inline hint's attribute on its own line, then `indent`, where the item or clause it marks
+/// begins; nothing when there is none.
+pub fn inline_hint(out: &mut String, hint: Option<InlineHint>, indent: &str) {
+    if let Some(h) = hint {
+        _ = write!(out, "#[{}]\n{indent}", h.name());
+    }
+}
+
 fn fn_decl(out: &mut String, f: &FnDecl) {
     if f.test {
         out.push_str("#[test]\n");
     }
+    inline_hint(out, f.inline, "");
     let public = if f.public { "pub " } else { "" };
     _ = write!(out, "{public}{}fn {}", f.evaluable.prefix(), f.name);
     type_params(out, &f.tparams);
@@ -581,6 +609,7 @@ fn close_brace(out: &mut String, members: bool) {
 }
 
 fn clause(out: &mut String, c: &Clause) {
+    inline_hint(out, c.inline, INDENT);
     _ = write!(out, "{} {}", c.kind, c.op);
     params(out, &c.params);
     if let Some(k) = &c.cont {

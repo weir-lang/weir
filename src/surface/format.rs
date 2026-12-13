@@ -1,9 +1,11 @@
 //! `weir fmt`: the one canonical layout of a surface file (surface.md §14), computed from its
 //! lossless tree. Comments are kept in order at the token they precede (or, on the same line,
-//! after the token they follow); only whitespace and the trailing commas of lists change.
+//! after the token they follow); only whitespace, the trailing commas of lists, and the order of
+//! a member's attributes and its doc comment among them change.
 
 use std::fmt;
 
+use super::ast::ItemAttr;
 use super::cst::{Child, Node, SyntaxKind as K};
 use super::lex::{SYM_TEXTS, Sym, Token, TokenKind};
 use super::{SurfaceError, parse};
@@ -842,6 +844,7 @@ fn sep<'a>(src: &str, (a, ak): At<'_>, (b, bk): At<'_>) -> Doc<'a> {
                 | K::OriginTerm
                 | K::UnsafePortable
                 | K::AlignAttr
+                | K::ItemAttr
                 | K::OpParam
         ),
         _ => false,
@@ -1110,9 +1113,20 @@ impl<'a> Fmt<'a> {
                         }
                         self.row(n, end)
                     }
-                    K::OnAbortAttr | K::TestAttr | K::BuiltinAttr => {
+                    K::ItemAttr => {
                         after = Some(Doc::Hard(false));
-                        self.node(n)
+                        let run = i
+                            + (els[i..].iter())
+                                .take_while(|e| matches!(e, El::Node(m) if m.kind == K::ItemAttr))
+                                .count();
+                        match self.attr_run(&els[i..run], els.get(run).copied(), parent) {
+                            // `after` lays out what follows, so no `last` is read here.
+                            Some(d) => {
+                                i = run - 1;
+                                d
+                            }
+                            None => self.node(n),
+                        }
                     }
                     K::ExprBinary if chain_op(n).is_some() => match els.get(i + 1) {
                         // `while a && b { … }`: one group, as an `if` chain is, so a broken
@@ -1140,6 +1154,60 @@ impl<'a> Fmt<'a> {
             i += 1;
         }
         Doc::Cat(out)
+    }
+
+    /// The attributes `run` of a member, `next` the element after them, as `weir fmt` writes
+    /// them (surface.md §14): the member's doc comment first, wherever among them it was
+    /// written, then the attributes in `ItemAttr`'s order, one a line. `None`, leaving them as
+    /// written, when a comment other than a doc comment lies among them or after them before
+    /// `next`: no such comment moves.
+    fn attr_run(&mut self, run: &[El<'a>], next: Option<El<'a>>, parent: K) -> Option<Doc<'a>> {
+        let (first, _) = el_first(run[0], parent)?;
+        let (end, _) = el_last(run[run.len() - 1], parent)?;
+        let (lo, hi) = (self.index(first), self.index(end));
+        let to = match next.and_then(|e| el_first(e, parent)) {
+            Some((t, _)) => self.index(t),
+            None => hi,
+        };
+        // Where each attribute opens: a doc comment may stand only before one (or after the
+        // run); one inside an attribute's brackets is no doc of the member, so it stays.
+        let opens: Vec<usize> = (run.iter())
+            .filter_map(|&e| el_first(e, parent))
+            .map(|(t, _)| self.index(t))
+            .collect();
+        let doc = |c: &Comment<'_>| c.text.starts_with("///") && !c.text.starts_with("////");
+        let clean = |k: usize, info: &Info<'_>| {
+            let docs = k > hi || opens.contains(&k);
+            (k == lo || (docs && info.leading.iter().all(doc)) || info.leading.is_empty())
+                && (k > hi || (info.inline.is_empty() && info.trailing.is_none()))
+        };
+        if !(lo..=to).all(|k| clean(k, &self.infos[k])) {
+            return None;
+        }
+        let lead = self.leading(first);
+        let mut out = vec![lead];
+        for info in &mut self.infos[lo + 1..=to] {
+            for c in std::mem::take(&mut info.leading) {
+                out.extend([Doc::Text(c.text), Doc::Hard(false)]);
+            }
+        }
+        let mut attrs: Vec<(Option<ItemAttr>, Doc<'a>)> = (run.iter())
+            .map(|&e| {
+                let El::Node(n) = e else {
+                    unreachable!("a run of attribute nodes")
+                };
+                let kind = (n.tokens().nth(2)).and_then(|t| ItemAttr::from_name(t.text(self.src)));
+                (kind, self.node(n))
+            })
+            .collect();
+        attrs.sort_by_key(|(k, _)| *k);
+        for (k, (_, d)) in attrs.into_iter().enumerate() {
+            if k > 0 {
+                out.push(Doc::Hard(false));
+            }
+            out.push(d);
+        }
+        Some(Doc::Cat(out))
     }
 
     fn list(

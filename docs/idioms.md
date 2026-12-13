@@ -70,6 +70,7 @@ It grows with the language. When a review rewrites code that checked into a bett
 | `[v] { [f]: f::blank() }` over a trait nothing implements, `[f]: loop { }` or `[f]: Panic.panic(…)`, to build a variant with no fields from its binder | `[v] {}`, over a concrete enum none of whose variants has a payload field | 26 |
 | a `Pool` installed per fork-join, or a `Join` per task only to wait for it | `with Scope(open()) { fork(\|\| …); … }` under the executor in scope, its tasks borrowing what is bound outside the `with`; a helper that forks into its caller's scope has `Fork inside(x)` in its row | 27 |
 | a doc comment's code fragment, or an example under every `pub fn` | a whole program (`use`, `fn main() -> T with …`, `//> ` lines) where a run says more than the doc's sentence, run by `weir test` | 28 |
+| `#[inline]` or `#[inline(always)]` written by habit on small functions, `always` on every helper of a kernel | no hint where LLVM already inlines; `#[inline]` on a hot helper a profile shows as a call of its own, kept when `perf stat` says it pays; `always` only where `#[inline]` is not enough | 30 |
 
 ## 1. One case: `let … else`, `if let`, `?`, a method
 
@@ -481,7 +482,7 @@ fn main() -> usize with Alloc {
 
 Finding, counting or skipping bytes is a call of `std::scan` (`find`, `find2`, `find3`, `find_lt`, `skip_while`, `count`), not an index loop: the call is vector code at every length, at the widest level the CPU has, and needs no `Panic`; a kernel of your own that declares `Isa` and runs many searches calls their `_in` forms (`find_in`, …) under its one `Widest`. A scan that keeps state from byte to byte (a quoted field, an escape) is `for blk in blocks(b, from, fill)` over 64-byte blocks, each test a `u64` mask (`blk.eq(b',')`, byte `k` at bit `k`), with `Quotes` and `Escapes` carrying the state across blocks; `examples/wc.weir` and the tutorial's lesson on scanning are written this way. Line-oriented input is `for l in b.lines()` (`std::bytes`), not a `rest.split_once(b'\n')` loop or a block loop of your own: the cursor keeps each block's `\n` mask from line to line, so a block of short lines is loaded once; the offsets of another byte, one at a time, are `for i in find_all(b, from, c)`. A `Simd` of your own is for a kernel std lacks, and then in the forms that need no `Panic` and no memory: `Simd::<u8, 32>::load(b, i)` straight from the byte view under the loop's bound, `v >> 4` for a nibble, a table as a `const` byte array through `Simd::from_array`, `v.lookup16(t)` for the lookup, `v.bitcast::<Simd<u16, 16>>()` to read the same bytes at another lane width (`std/base64.weir` is the worked example). A search for a string rather than a byte is a method of the byte view (`b.find(p)`, `b.rfind(p)`, `b.count(p)`, `b.find_any(set)`, `b.split_str(sep)`, `b.strip_prefix(p)`), `std::bytes`' functions built on `std::scan::find`, and on text the same names are methods of `Str` and `String`; whether `p` occurs at all is the function `std::bytes::contains(b, p)`, since `b.contains(&x)` is Rust's element test. Their index comes inside an `Option`, which an `ensures` cannot bound yet, so take the piece you want from the method that answers it (`b.split_once_str(sep)`, `b.strip_prefix(p)`, `b.rsplit_once(c)`) rather than slicing by the index, or bind the index under a match guard, `Some(i) if i <= b.len() => &b[..i]`.
 
-A block loop that reads whole blocks guards `Block::load` with `if 64 <= n && j <= n - 64` and calls `Block::load_tail` only past it, as `std::scan`'s own kernels do: `load_tail` is not inlined at `-O`, so calling it for every block costs a call and a 64-byte copy each time.
+A block loop that reads whole blocks guards `Block::load` with `if 64 <= n && j <= n - 64` and calls `Block::load_tail` only past it, as `std::scan`'s own kernels do: `load_tail` is not inlined at `-O`, so calling it for every block costs a call and a 64-byte copy each time. An inline hint (§30) does not change this: std's `load_tail` carries none, since `#[inline(always)]` on it, which made the unguarded loop as fast as the guarded one, saved 4.9% instructions a match on bench/regex literal-en `count` and cost 1.7% on `count-spans`; and a hint on a function of yours that calls it inlines yours, not `load_tail`.
 
 ```weir
 use std::scan::{count, find};
@@ -516,7 +517,7 @@ fn main() -> Int {
 //> trace:
 ```
 
-A function with no capabilities that a feature-holding instance and a baseline one both call is compiled once, at the baseline, and LLVM inlines it into neither past its size threshold: bench/tree's `split` copies 256 bytes through a libc call where AVX2 code stores `ymm` registers (decision 9479). Declare `Isa`, or the dispatch's effect, on every function the hot path calls, helpers included.
+A function with no capabilities that a feature-holding instance and a baseline one both call is compiled once, at the baseline, and LLVM inlines it into neither past its size threshold: bench/tree's `split` copies 256 bytes through a libc call where AVX2 code stores `ymm` registers (decision 9479). Declare `Isa`, or the dispatch's effect, on every function the hot path calls, helpers included. An inline hint on the helper is not the fix: `#[inline(always)]` on `split` inlined it into the AVX2 `insert`, whose copy became `ymm` stores, and saved 4.8% instructions an insert but cost 6–18% more cycles at 2^24 keys.
 
 A call's `ensures` does not reach past the `with Widest { … }` around it: `match with Widest { rfind_in(b, e, c) } { Some(i) => … }` knows nothing of `i`, so restate the bound the code needs by a guard (`if i < b.len()`), as `std::scan::rfind_far` does.
 
@@ -1676,3 +1677,51 @@ fn main() with Panic, Stdout {
 //> outcome: value ()
 //> trace:
 ```
+
+## 30. An inline hint is kept with a measurement
+
+LLVM inlines a call where its cost model finds it cheap enough, and `weir build` compiles a program, std and its packages as one module, so every body can be inlined anywhere: most programs need no hint. Write one where a measurement shows a hot helper left a call of its own, as a profile shows it: `perf report` of a `weir build -O -g` binary names it (`w.fn_Board__beside.2` for the program below) where an inlined helper has no symbol (§25), and the `WEIR_CLANG` wrapper of docs/debugging.md ("Why a call was or was not inlined") prints LLVM's cost for each call against its threshold (`cost=240, threshold=225`). `#[inline]` raises the threshold for that function's calls, which is enough for a helper just past it; then compare the two builds with `perf stat -e instructions:u,cycles:u`, interleaved, and keep the hint only if the program gains. In Advent of Code 2026, day 9's `Board::beside` (cost 240), written so, took 5% of a solve's cycles for 3% more instructions, and day 12's `BinaryHeap::push` (cost 310), std's one hint, took 4.4% of its instructions and 2.5% of its cycles. A hint can lose as well as gain, even on one function (§9's `load_tail` and `split`), which is why each one needs its row.
+
+```weir
+// A board of `width` columns, a border of walls around it.
+struct Board {
+    width: usize,
+    walls: [Bool; 16],
+}
+
+impl Board {
+    // The tile beside tile `i` on side `k`: called at every step of a walk, and just past what
+    // LLVM inlines unasked.
+    #[inline]
+    fn beside(&self, i: usize, k: u8) -> usize with Panic {
+        let stride = self.width + 2;
+        match k {
+            0 => i - stride,
+            1 => i + 1,
+            2 => i + stride,
+            _ => i - 1,
+        }
+    }
+
+    // The open tiles beside tile `i`.
+    fn open(&self, i: usize) -> Int with Panic {
+        let n = 0;
+        for k in 0..4 { if !self.walls[self.beside(i, k)] { n += 1 } };
+        n
+    }
+}
+
+fn main() -> Int with Panic {
+    let w = true;
+    let o = false;
+    let b = Board { width: 2, walls: [w, w, w, w, w, o, o, w, w, o, w, w, w, w, w, w] };
+    b.open(5) + b.open(6)
+}
+
+//> outcome: value 3
+//> trace:
+```
+
+`#[inline(always)]` is for a helper past even the raised threshold, where the measurement says inlining it everywhere pays; it is still a hint. LLVM keeps a call to a function compiled with CPU features its caller lacks, and a recursive call, and `weir build -O --remarks` lists each such call at its line; an `always` mark that would grow one function or the whole program past the build's budget, or that sits in a recursion through other code inlined at every call, is inlined as `#[inline]` instead, with a note on stderr naming it (docs/commands.md "Inline hints"). `#[inline(never)]` keeps a heavy, rarely taken path (a report, a slow fallback) out of a hot caller, when a measurement shows the caller paying for it. A hint is no interface: it changes nothing `weir check`, `weir run` or `weir test` reports, and `weir build` without `-O` (and `weir test --native`) drops it, so measure a `weir build -O` binary.
+
+Do not hint by habit: LLVM inlines small functions unasked, and Rust's reason to write `#[inline]` on a small `pub fn`, making it available to other crates, does not exist here. Do not put `always` on every helper of a kernel: inlined chains multiply what the build compiles, and a copy at every call can cost more cycles than the call did. And a hint on a function of yours does not inline the functions it calls: a caller cannot ask for a call to std's or a package's function to be inlined, and an `always` wrapper around the call inlines the wrapper only.

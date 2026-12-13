@@ -834,21 +834,48 @@ fn printed_types_reparse_to_themselves(tc: TestCase) {
 
 /// An item's limit and its return type, which may end in a `fn` type whose own limit slot is
 /// open: the printer parenthesises such a return type when the item has a limit, so the `within`
-/// it writes after it is the item's (owner answer 1).
+/// it writes after it is the item's (owner answer 1). An inline hint, any or none, prints on
+/// its own line before the item and reads back.
 #[hegel::test(test_cases = 500)]
 fn printed_fn_items_reparse_to_themselves(tc: TestCase) {
     let mut prog = parse(FileId::USER, "item.w", "fn f() -> Unit {}\n").expect("parses");
     let mut f = prog.fns.pop().expect("one fn");
     f.ret = tc.draw(gen_ty(3));
     f.limit = tc.draw(gs::booleans()).then(|| gen_bound(&tc));
+    f.inline = tc
+        .draw(gs::booleans())
+        .then(|| pick(&tc, weir::syntax::InlineHint::ALL));
     let src = print::item_text(weir::syntax::ItemRef::Fn(&f));
     let back = parse(FileId::USER, "item.w", &src).unwrap_or_else(|err| panic!("{err}\n{src}"));
     let g = &back.fns[0];
     assert_eq!(
-        (erased(&g.ret), erased(&g.limit)),
-        (erased(&f.ret), erased(&f.limit)),
+        (erased(&g.ret), erased(&g.limit), g.inline),
+        (erased(&f.ret), erased(&f.limit), f.inline),
         "printed: {src}"
     );
+}
+
+/// A clause's inline hint, any or none on each clause of a handler, prints on its own line
+/// before the clause and reads back on the same clause.
+#[hegel::test(test_cases = 200)]
+fn printed_clause_hints_reparse_to_themselves(tc: TestCase) {
+    let src = "effect E { tail op a() -> Int; fallible op b() -> Int; once op c() -> Unit; }\n\
+               handler H for E { tail a() { 1 } fallible b() { 2 } once c() cont k { resume k(()) } }\n";
+    let mut prog = parse(FileId::USER, "h.w", src).expect("parses");
+    let mut h = prog.handlers.pop().expect("one handler");
+    for c in &mut h.clauses {
+        c.inline = tc
+            .draw(gs::booleans())
+            .then(|| pick(&tc, weir::syntax::InlineHint::ALL));
+    }
+    let text = print::item_text(weir::syntax::ItemRef::Handler(&h));
+    let effect = src.lines().next().expect("the effect line");
+    let printed = format!("{effect}\n{text}\n");
+    let back =
+        parse(FileId::USER, "h.w", &printed).unwrap_or_else(|err| panic!("{err}\n{printed}"));
+    let hints =
+        |h: &weir::syntax::HandlerDecl| h.clauses.iter().map(|c| c.inline).collect::<Vec<_>>();
+    assert_eq!(hints(&back.handlers[0]), hints(&h), "printed: {printed}");
 }
 
 /// A `dyn` type's `fn` takes no `within` and no `portable` (R-Dyn), so those ending a `fn` type

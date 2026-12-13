@@ -50,6 +50,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
         // The installer is never inlined: the baseline's arm inlines its callee whole, so a
         // caller would take it all to save a call (a `find` with a near-hit test before its
         // installer, called a hit every 45 bytes, ran 1.6 instructions a byte for its 0.85).
+        // A size mark, not a correctness one: the user's hint on the installer wins.
         if self.inline == Inline::Auto {
             self.inline = Inline::Never;
         }

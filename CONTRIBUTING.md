@@ -6,7 +6,7 @@ Thank you for looking. Weir is young: 0.x releases change syntax, rules and the 
 
 - **Linux.** Only Linux runs the test suites, and native binaries are Linux-only.
 - **Rust through [rustup](https://rustup.rs)**, which reads `rust-toolchain.toml` and fetches the pinned nightly on the first build.
-- **clang 23 or newer**, for the tests that build native binaries (`WEIR_CLANG` names another clang; README.md "Install").
+- **clang 23.1 or newer**, for the tests that build native binaries (`WEIR_CLANG` names another clang; README.md "Install").
 - **[just](https://github.com/casey/just)** and **python3**, for the recipes and the doc lint.
 
 A first pull request needs no clang: the corpus, its surface transcriptions and the spec checks run on the checker and the interpreter alone.

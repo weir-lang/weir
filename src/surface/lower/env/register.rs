@@ -55,6 +55,10 @@ impl Env {
         }
         self.scope.find_shared_variants(files);
         for file in files {
+            // S-Inline: each hint the build found where it takes none.
+            for e in &file.refused {
+                self.report.push(e.clone());
+            }
             for item in &file.items {
                 self.register_item_name(file.file, item);
             }

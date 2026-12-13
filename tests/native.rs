@@ -25,6 +25,8 @@ mod generator;
 mod groups;
 #[path = "native/halt.rs"]
 mod halt;
+#[path = "native/inline.rs"]
+mod inline;
 #[path = "native/link.rs"]
 mod link;
 #[path = "native/map.rs"]
@@ -10549,7 +10551,7 @@ fn remarks_name_weir_lines() {
     let all = {
         let opts = BuildOpts {
             opt: OptLevel::O2,
-            remarks: Remarks::LoopVectorize { std: true },
+            remarks: Remarks::On { std: true },
             ..BuildOpts::O0
         };
         native::build_executable(&t, an.sources(), &dir.join("bin"), opts)
@@ -10560,7 +10562,7 @@ fn remarks_name_weir_lines() {
     let remarks = |cpu: Option<&str>| {
         let opts = BuildOpts {
             opt: OptLevel::O2,
-            remarks: Remarks::LoopVectorize { std: false },
+            remarks: Remarks::On { std: false },
             target: Target { cpu, features: &[] },
             ..BuildOpts::O0
         };
@@ -10582,6 +10584,23 @@ fn remarks_name_weir_lines() {
             "{v3}"
         );
     }
+    // A loop the vectorizer did not take is reported too: clang keeps only the last
+    // `-Rpass-missed=` flag, so the inliner's (`--remarks` lists kept `always` calls) shares one
+    // pattern with the vectorizer's (round r14255's review, P1-2).
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/std/bytes_search.weir");
+    let src = std::fs::read_to_string(&path).expect("read tests/std/bytes_search.weir");
+    let an = file_analysis(&path, &src);
+    let opts = BuildOpts {
+        opt: OptLevel::O2,
+        remarks: Remarks::On { std: false },
+        ..BuildOpts::O0
+    };
+    let missed = native::build_executable(&typed(&an), an.sources(), &dir.join("bin"), opts)
+        .expect("builds")
+        .clang;
+    let line =
+        "bytes_search.weir:42:18: remark: loop not vectorized [-Rpass-missed=loop-vectorize]";
+    assert!(missed.lines().any(|l| l.ends_with(line)), "{missed}");
 }
 
 /// `n` handlers of `G`, each forwarding to the one below, nested in `main`, whose innermost body

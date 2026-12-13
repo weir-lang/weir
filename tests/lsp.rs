@@ -4298,6 +4298,174 @@ fn completion_names_imports_by_their_aliases() {
     assert_eq!(labels("P::"), ["origin"]);
 }
 
+/// After `#[` completion offers the attributes that may stand there (surface.md §3): before an
+/// item `test`, the three inline hints and `on_abort = `, narrowed by the item keyword written
+/// after it; before a method of an `impl` or a trait or a handler's clause the hints alone; none
+/// in a body, before an op or before a member no attribute is for.
+#[test]
+fn completion_after_an_attribute_opener_offers_what_stands_there() {
+    use lsp::completion::complete;
+    let labels = |src: &str| -> Vec<String> {
+        let at = src.find("#[\n").expect("an opener") as u32 + 2;
+        (complete(None, src, at).into_iter())
+            .map(|i| i.label.to_string())
+            .collect()
+    };
+    let hints = ["inline", "inline(always)", "inline(never)"];
+    let item = [
+        "test",
+        "inline",
+        "inline(always)",
+        "inline(never)",
+        "on_abort = ",
+    ];
+    assert_eq!(labels("#[\n"), item);
+    assert_eq!(labels("#[\nfn f() {}\n"), item[..4]);
+    assert_eq!(labels("#[\npub fn f() {}\n"), item[..4]);
+    assert_eq!(labels("#[\nconst fn f() {}\n"), item[..4]);
+    // A word of no item, the rest of a half-written line, says nothing of what follows.
+    assert_eq!(labels("#[\nfoo fn f() {}\n"), item);
+    assert_eq!(labels("#[\nstruct S: linear { x: Int }\n"), ["on_abort = "]);
+    assert!(labels("#[\nenum E { A }\n").is_empty());
+    assert_eq!(labels("impl S {\n    #[\n    fn f(&self) {}\n}\n"), hints);
+    assert!(labels("impl S {\n    #[\n    type X = Int;\n}\n").is_empty());
+    assert_eq!(labels("trait T {\n    #[\n}\n"), hints);
+    assert_eq!(
+        labels("trait T {\n    #[\n    fn p(&self) -> Int { 1 }\n}\n"),
+        hints
+    );
+    // A required method takes no hint, and a kind is written once an item.
+    assert!(labels("trait T {\n    #[\n    fn r(&self) -> Int;\n}\n").is_empty());
+    assert_eq!(labels("#[test]\n#[\nfn t() {}\n"), hints);
+    assert_eq!(labels("#[\n#[inline]\nfn t() {}\n"), ["test"]);
+    let arg = "#[inline(\nfn f() {}\n";
+    let at = arg.find('(').expect("an argument") as u32 + 1;
+    let names: Vec<&str> = complete(None, arg, at).iter().map(|i| i.label).collect();
+    assert_eq!(names, ["always", "never"]);
+    assert_eq!(
+        labels("handler H for E {\n    #[\n    fallible fn op() { 1 }\n}\n"),
+        hints
+    );
+    assert!(labels("handler H for E {\n    #[\n    finally {}\n}\n").is_empty());
+    assert!(labels("effect E {\n    #[\n    fn op();\n}\n").is_empty());
+    assert!(labels("fn f() {\n    #[\n}\n").is_empty());
+    // A closed block is no member's: an attribute after an `impl` stands before an item. A `;`
+    // ends the item a keyword began: a block after a derived impl is no impl's.
+    assert_eq!(
+        labels("impl S {\n    fn f(&self) {}\n}\n#[\nfn g() {}\n"),
+        item[..4]
+    );
+    assert!(labels("impl Tr for S = H;\n{\n    #[\n}\n").is_empty());
+    // A name begun after the opener completes too.
+    let begun = "#[inl\nfn f() {}\n";
+    let at = begun.find("inl").expect("begun") as u32 + 3;
+    let names: Vec<&str> = complete(None, begun, at).iter().map(|i| i.label).collect();
+    assert_eq!(names, item[..4]);
+    // A name begun after an attribute already written: that kind is not offered again.
+    let begun = "#[test]\n#[inl\nfn f() {}\n";
+    let at = begun.find("inl").expect("begun") as u32 + 3;
+    let names: Vec<&str> = complete(None, begun, at).iter().map(|i| i.label).collect();
+    assert_eq!(names, hints);
+}
+
+/// In a file of the checkout's std (a package named `std`, as rename judges it), completion
+/// after `#[` offers `builtin` beside what a user's file gets; in a user's file it does not.
+#[test]
+fn completion_offers_builtin_in_a_file_of_std() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/std/sched.weir");
+    let src = std::fs::read_to_string(path).expect("std/sched.weir");
+    let text = src.replacen("#[builtin]", "#[", 1);
+    let at = needle_pos(&text, "#[\n", 0, 2);
+    let mut client = LspClient::start(&[("textDocumentSync", Json::Int(1))]);
+    let std_uri = format!("file://{path}");
+    client.open(&std_uri, &text);
+    let user_uri = "file:///tmp/not-std/sched.weir";
+    client.open(user_uri, &text);
+    let labels = |items: Vec<(String, i64, String)>| -> Vec<String> {
+        items.into_iter().map(|(l, ..)| l).collect()
+    };
+    let in_std = labels(completions(&mut client, &std_uri, at));
+    let outside = labels(completions(&mut client, user_uri, at));
+    assert!(in_std.iter().any(|l| l == "builtin"), "{in_std:?}");
+    assert!(outside.iter().all(|l| l != "builtin"), "{outside:?}");
+    // Before a method of an inherent `impl` of std, `builtin` beside the hints.
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/std/option.weir");
+    let src = std::fs::read_to_string(path).expect("std/option.weir");
+    let text = src.replacen("    #[builtin]", "    #[", 1);
+    let at = needle_pos(&text, "    #[\n", 0, 6);
+    let option_uri = format!("file://{path}");
+    client.open(&option_uri, &text);
+    let method = labels(completions(&mut client, &option_uri, at));
+    assert_eq!(
+        method,
+        ["inline", "inline(always)", "inline(never)", "builtin"],
+        "{method:?}"
+    );
+    assert_eq!(client.shutdown_and_exit(), 0);
+}
+
+/// Hover on a hinted function shows its attribute line above its signature, as `weir fmt` lays
+/// it out; and an edit that adds, changes or removes only an inline hint publishes the
+/// diagnostics the text before it did and, for a function, rechecks nothing (the check memo
+/// leaves the hint out, `memo::same_fn`): a clause's hint rechecks its handler alone, whose
+/// spans it moves.
+#[test]
+fn an_inline_hint_is_shown_on_hover_and_its_edit_rechecks_nothing() {
+    let uri = "file:///tmp/inline-hint-edit.weir";
+    let src = "fn noisy() -> Int {\n    let unused = 1;\n    2\n}\n\nfn twice(x: Int) -> Int {\n    x *% 2\n}\n\neffect Ask {\n    fn get() -> Int;\n}\n\nhandler One for Ask {\n    fn get() {\n        1\n    }\n}\n\nfn main() -> Int {\n    noisy() +% twice(with One { get() })\n}\n";
+    let always = src.replace("fn twice", "#[inline(always)]\nfn twice");
+    let never = always.replace("inline(always)", "inline(never)");
+    let clause = src.replace("    fn get() {", "    #[inline]\n    fn get() {");
+    let versions = [
+        src.to_string(),
+        always.clone(),
+        never,
+        src.to_string(),
+        clause.clone(),
+    ];
+    let mut client = LspClient::start(&[("textDocumentSync", Json::Int(1))]);
+    client.open(uri, &versions[0]);
+    let first = publish_of(&mut client, uri, 1);
+    assert!(
+        first.iter().any(|d| code_of(d) == Some("S-UnusedVar")),
+        "{first:?}"
+    );
+    for (k, text) in versions.iter().enumerate().skip(1) {
+        let version = k as i64 + 1;
+        client.change(uri, version, text);
+        assert_eq!(publish_of(&mut client, uri, version), first, "{text}");
+    }
+    client.change(uri, 6, &always);
+    publish_of(&mut client, uri, 6);
+    let (line, col) = needle_pos(&always, "twice", 0, 0);
+    let hover = client.request("textDocument/hover", doc_pos(uri, line, col));
+    assert!(
+        hover_value(&hover).contains("#[inline(always)]\nfn twice(x: Int) -> Int"),
+        "{hover:?}"
+    );
+    assert_eq!(client.shutdown_and_exit(), 0);
+
+    let path = "/tmp/inline-hint-edit.weir";
+    let load = |text: &str| Analysis::load_watched(path, text, &FsLoader, server_load(), None);
+    let edited = |from: &str, to: &str| {
+        let an = load(from).unwrap_or_else(|_| panic!("uncancelled"));
+        assert!(an.report().is_ok());
+        let next = an.reanalyse(path, to, &FsLoader, server_load(), None);
+        let next = next.unwrap_or_else(|_| panic!("uncancelled"));
+        let r = next.report().expect("elaborated");
+        (r.rechecked.clone(), r.reused)
+    };
+    for (from, to) in [(src, &always), (&always, &src.to_string())] {
+        let (rechecked, reused) = edited(from, to);
+        assert!(rechecked.is_empty() && reused > 0, "{rechecked:?}\n{to}");
+    }
+    let (rechecked, _) = edited(src, &clause);
+    assert!(
+        !rechecked.is_empty() && rechecked.iter().all(|u| format!("{u:?}").contains("One")),
+        "{rechecked:?}"
+    );
+}
+
 /// Each keyword completion offers is one `editors/nvim/syntax/weir.vim` highlights, so the two
 /// lists follow the grammar together.
 #[test]

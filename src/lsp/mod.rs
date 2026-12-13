@@ -897,8 +897,13 @@ fn completion_on(
     let dir = Path::new(&doc.path).parent().unwrap_or(Path::new(""));
     let listed = package_modules(shared, dir);
     let package = (listed.as_deref()).map(|m| modules::Package::new(m, doc, docs));
-    let (items, cut) =
-        completion::complete_in(checked.as_ref(), package.as_ref(), &doc.text, offset);
+    let (items, cut) = completion::complete_in(
+        checked.as_ref(),
+        package.as_ref(),
+        rename::in_std(&doc.path),
+        &doc.text,
+        offset,
+    );
     let json = |(rank, item): (usize, completion::CompletionItem<'_>)| {
         let import = item.import.map(|import| {
             let edit = Json::obj([

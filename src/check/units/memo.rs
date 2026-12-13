@@ -400,7 +400,7 @@ fn reusable(old: &Program, new: &Program) -> FxSet<UnitName> {
     let paired = &changed.paired;
     out.extend(
         (paired.fns.iter())
-            .filter(|(x, y)| x == y && same_bodies(&x.span))
+            .filter(|(x, y)| same_fn_unit(x, y) && same_bodies(&x.span))
             .filter_map(|(x, _)| kept(UnitName::Fn(x.name.clone()))),
     );
     out.extend(
@@ -543,6 +543,7 @@ fn head(f: &FnDecl) -> FnDecl {
         public,
         evaluable,
         test,
+        inline: _,
         name,
         caps,
         params,
@@ -560,6 +561,7 @@ fn head(f: &FnDecl) -> FnDecl {
         public: *public,
         evaluable: *evaluable,
         test: *test,
+        inline: None,
         name: name.clone(),
         caps: caps.clone(),
         params: params.clone(),
@@ -1061,6 +1063,7 @@ fn same_fn(a: &FnDecl, b: &FnDecl) -> bool {
         public,
         evaluable,
         test,
+        inline: _,
         name,
         caps,
         params,
@@ -1085,6 +1088,14 @@ fn same_fn(a: &FnDecl, b: &FnDecl) -> bool {
             &b.ret,
         )
         && (bound, tparams, requires, ensures) == (&b.limit, &b.tparams, &b.requires, &b.ensures)
+}
+
+/// Whether two functions are the same unit: alike as declarations and in what `same_fn` leaves
+/// out, but for an inline hint, which no check reads.
+fn same_fn_unit(a: &FnDecl, b: &FnDecl) -> bool {
+    same_fn(a, b)
+        && (a.ret_span, a.limit_span, &a.body, a.span)
+            == (b.ret_span, b.limit_span, &b.body, b.span)
 }
 
 fn same_extern(a: &ExternDecl, b: &ExternDecl) -> bool {
@@ -1128,6 +1139,7 @@ fn same_handler(a: &HandlerDecl, b: &HandlerDecl) -> bool {
     let clauses = |a: &Clause, b: &Clause| {
         let Clause {
             kind,
+            inline: _,
             op,
             params,
             cont,

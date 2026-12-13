@@ -4,14 +4,14 @@
 
 const words = (s) => new Set(s.split(/\s+/));
 const KEYWORD = words(
-  "effect limit struct enum fn extern link handler trait impl type use as op drop finally cont for pub in const canon comptime dyn test builtin " +
+  "effect limit struct enum fn extern link handler trait impl type use as op drop finally cont for pub in const canon comptime dyn test builtin inline " +
   "if else match loop while let with requires ensures where uninit return break continue resume cancel destroy discard forget new " +
   "shield within unsafe par on_abort wrapping move self Self",
 );
 const KIND = words("tail fallible raise terminal linear once");
 const MODIFIER = words(
   "destruct copy fix affine shared strict cross region portable drops held keep names only except ground edges mut row reflect reserve any unpinned quiet " +
-  "local terminates movable migrates invariant out inside captures default align owned from model heap home caller ct",
+  "local terminates movable migrates invariant out inside captures default align owned from model always never heap home caller ct",
 );
 const TYPE = words(
   "Unit Int Bool Str Bytes Cont Queue Box Ref Ptr Mem Slice Gen Rc Arc Arena Tracked Pool Waker Fd Group Atomic Mutex Slots Simd Mask Array Fn FnMut " +

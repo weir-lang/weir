@@ -7003,6 +7003,42 @@ A line-coverage run (cargo-tarpaulin, llvm engine) of §5 A-L, the spec check, t
 
 A parse rejection is written `❌ PARSE (<rule>)`, naming the W- rule (or the grammar or a parser limit) the parser enforces; its file carries `//~ PARSE @<line>` and passes when the parse (`weir::Analysis::new`) fails with its primary span on that line.
 
+**R-inline-hint-after-pub** ❌ PARSE (grammar) An attribute between `pub` and `fn` is refused: attributes come before `pub`
+
+**R-inline-hint-at-end** ❌ PARSE (grammar) An inline hint at the end of the file is refused at the hint: it marks the function after it, and none follows
+
+**R-inline-hint-bad-argument** ❌ PARSE (grammar) An inline hint's argument is `always` or `never`; any other is refused, with the three forms in the message
+
+**R-inline-hint-before-brace** ❌ PARSE (grammar) An inline hint with no clause after it, before a handler's closing `}`, is refused at the hint: it marks the clause after it
+
+**R-inline-hint-clause-test** ❌ PARSE (grammar) A handler clause takes no attribute but an inline hint: `#[test]` before one is refused
+
+**R-inline-hint-on-canon** ❌ PARSE (grammar) An inline hint before a `canon` declaration is refused: a hint marks a function or a handler clause, the units native code calls
+
+**R-inline-hint-on-const** ❌ PARSE (grammar) An inline hint before a `const` is refused: a hint marks a function or a handler clause, the units native code calls
+
+**R-inline-hint-on-effect** ❌ PARSE (grammar) An inline hint before an `effect` is refused: a hint marks a function or a handler clause, the units native code calls
+
+**R-inline-hint-on-enum** ❌ PARSE (grammar) An inline hint before an `enum` is refused: a hint marks a function or a handler clause, the units native code calls
+
+**R-inline-hint-on-extern** ❌ PARSE (grammar) An inline hint before an `extern` function is refused: its body is the interpreter's model, which a linked build replaces with the foreign function, so a hint would hold in one build and not in another
+
+**R-inline-hint-on-finally** ❌ PARSE (grammar) An inline hint before a handler's `finally` block is refused: a hint marks a clause
+
+**R-inline-hint-on-handler** ❌ PARSE (grammar) An inline hint before a `handler` item (a hint goes on each clause) is refused: a hint marks a function or a handler clause, the units native code calls
+
+**R-inline-hint-on-limit** ❌ PARSE (grammar) An inline hint before a `limit` is refused: a hint marks a function or a handler clause, the units native code calls
+
+**R-inline-hint-on-struct** ❌ PARSE (grammar) An inline hint before a `struct` is refused: a hint marks a function or a handler clause, the units native code calls
+
+**R-inline-hint-twice** ❌ PARSE (grammar) A second inline hint on one function is refused, the same form or another: an item takes several attributes, each kind once
+
+**R-inline-hint-twice-on-clause** ❌ PARSE (grammar) A second inline hint on one handler clause is refused, as on a function
+
+**A-inline-hints** ✅ (grammar) An inline hint before a function, a generic one, a `pub` one, `main` and a handler clause of each kind (`tail`, `fallible`, `once`, `linear`, `raise`, `terminal`), on its own line, on the item's or with a comment between: native code's alone, so the verdict and the run are the unhinted program's
+
+**A-inline-hints-const** ✅ (grammar) An inline hint before a `const fn` and a `pub const fn`, which a `const` initialiser runs: the evaluation reads no hint, so the `const`'s value is the unhinted program's
+
 **R-limit-item-leftover-within** ❌ PARSE (grammar) A `within` after a result type ending in a `fn` type is that type's; one left over once the type has its limit is refused, with the fix that parenthesises the result type to give the function the limit
 
 **R-old-bound-item** ❌ PARSE (grammar) A limit is declared `limit L = …;`: the old keyword `bound` is refused, with the machine-applicable fix that writes `limit`

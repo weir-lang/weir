@@ -40,7 +40,8 @@ struct   = [ "#[" "on_abort" "=" fn_name "]" ]
 enum     = "enum" Name shown? tparams? ":" destr struct_attr* "{" variant,* "}" ;
 variant  = Name shown? [ "(" ty,* ")" ] ;
 shown    = "as" name ;   (* the name the program wrote, which reflection yields (`type_name<T>()`, `v.name`); display only *)
-fn       = [ "#[" "test" "]" | [ "pub" ] [ "const" ] ] "fn" name tparams? cap_params? params "->" ty [ "within" bexpr ] [ requires ] [ ensures ] block ;    (* `#[test]`: a root function (W-Root); `const`: another package's `const` may call it (R-Comptime clause 8) *)
+fn       = [ "#[" "test" "]" ] [ hint ] [ "pub" ] [ "const" ] "fn" name tparams? cap_params? params "->" ty [ "within" bexpr ] [ requires ] [ ensures ] block ;    (* `#[test]`: a root function (W-Root); `const`: another package's `const` may call it (R-Comptime clause 8); attributes come before `pub` *)
+hint     = "#[" "inline" [ "(" ( "always" | "never" ) ")" ] "]" ;    (* native code's alone: no rule reads it; `inline`, `always` and `never` are contextual words *)
 const    = [ "pub" ] "const" NAME ":" ty "=" expr ";" ;    (* a compile-time value (systems.md §12.3; R-Comptime, W-Const) *)
 requires = "requires" fact ( "," fact )* ;    (* R-EntryFact *)
 ensures  = "ensures" efact ( "," efact )* ;    (* R-EnsureFact; the last clause before the body's `{`; each fact names `result`, or its guard's binder *)
@@ -53,7 +54,7 @@ extern   = "extern" ( "\"C\"" | "\"C-unwind\"" ) "fn" name params "->" ty
            [ "with" "{" atom,* "}" ] [ "link" string ] ( block | ";" ) ;   (* `link` names the C symbol native code calls, and the block is its model; `;` only after `link`, on an extern with authority, whose model is its effect's `model` handler (W-Link) *)
 handler  = "handler" Name tparams? cap_params? [ "(" ( [ "mut" ] name ":" ty ),* ")" ] "for" Effect targs? handler_attr* "{" clause* [ finally ] "}" ;   (* `mut`: a field the clauses and `finally` may write plainly (R-SharedState) *)
 finally  = "finally" [ "[" name "]" ] block ;    (* the name binds the handler's own capability *)
-clause   = kind op_name params [ "cont" k ] block ;
+clause   = [ hint ] kind op_name params [ "cont" k ] block ;
 
 kind        = "tail" | "fallible" | "raise" | "terminal" | "linear" | "once" ;
 destr       = "forget" | "destruct" | "linear" ;
@@ -98,6 +99,7 @@ Notes:
 - Every capability parameter of a `fn` or handler is used by its code or needed by its signature (R-UnusedCap): an unused one is rejected, with a fix deleting it. A `pub fn` may keep one it does not use yet as `reserve c: E`, which its `.iface` header prints, with the facts a use of `E` could add (R-UnusedCap clauses 5–6); `reserve` on any other item is R-UnusedCap. A parameter named `reserve` is still `reserve: E`: the word is the keyword only before a name and `:`.
 - `#[on_abort = g]` designates the canonical abort consumer of a `linear` struct (R-Canonical).
 - `#[test] fn t[c̄]() -> Unit { … }` is a test: a root function like `main`, checked under the root's signatures, and an entry of `weir test` (W-Root clauses 2–3). It is never `pub`.
+- An inline hint before a `fn` (`main` and a `#[test]` included) or a handler clause of any kind, on its own line or on the item's, asks native code to inline its calls (`#[inline]`, LLVM's `inlinehint`), always (`#[inline(always)]`, which `weir build` demotes to `#[inline]` past a budget and says so) or never (`#[inline(never)]`). It is a hint: the checker, the interpreter, `weir kernel`, the check memo, `const` evaluation and an `.iface` never read it, so it changes no verdict and no run. W-Parse refuses one on any other item, an `extern` (its body is the interpreter's model, which a linked build replaces), with an argument other than `always` or `never`, twice on one item, after `pub`, or with no clause after it.
 - `drop[caps] { … }` is the user destructor; inside it `self` is the value being destroyed. It must consume every linear field it owns.
 - Type and region parameters (`<T: …, r: region>` after the item name on `effect`, `struct`, `enum`, `fn`, `handler`) take space-separated bounds in any order, each at most once: a destruction upper bound (`forget` | `destruct` | `linear`; default `destruct`), `copy` (admits copied types that reach no `&mut`, `Ref` or `Gen`, whose copies would write the same storage; as in Rust, `&mut T` is not `Copy`), `portable`, `fix` (admits `fix` types; default admits only movable types), `owned` (admits only types that hold no borrow anywhere inside them, so `T` counts as holding none; Rust's `T: 'static`, decision 4280), and, on `fn`/`handler`, `drops {c, …}` (destroying `T` uses at most the listed capability parameter names); a `struct` or `enum` type parameter takes no `drops` bound, an instance's kinds and drop row coming from its type arguments (R-TypeBound); `r: region` binds a region parameter on `fn` and `handler`, inferred from arguments and capabilities at calls. Only effect type parameters may declare a default (`effect Throw<E = Str>`); a default names only the parameters before it, which a use substitutes (`E<A, B = A>` used as `E<Int>` is `E<Int, Int>`). A type parameter of a `fn`, `handler` or `struct` is not named like a struct or enum (W-Name). An `Alloc`/`Free` capability parameter may index the region it serves (`a: Alloc[r]`, `f: Free[heap]`).
 

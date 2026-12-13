@@ -1,0 +1,119 @@
+// surface-only A-inline-hints ✅ an inline hint (`#[inline]`, `#[inline(always)]`, `#[inline(never)]`) before a function, a generic (and each of its row instances), an inherent method, a provided method, a trait impl's method, a handler clause of any kind or `main` is carried to the Core W `fn` or clause it lowers to, and nothing else reads it (surface.md §3, S-Inline)
+//~ OUTCOME value 94
+effect Ask {
+    fn get() -> Int;
+    fallible fn maybe() -> Int;
+    raise fn fail(m: Str);
+    terminal fn stop() -> !;
+}
+
+effect Feed {
+    linear fn emit(v: Int);
+    once fn last(v: Int);
+}
+
+handler Fixed for Ask with Panic {
+    #[inline(always)]
+    fn get() {
+        5
+    }
+    #[inline(never)]
+    fallible fn maybe() {
+        6
+    }
+    #[inline]
+    raise fn fail(_m: Str) {
+        0
+    }
+    #[inline(never)]
+    terminal fn stop() {
+        panic("stop")
+    }
+}
+
+struct Acc: forget {
+    n: Int,
+}
+
+handler Sum(mut a: &mut Acc) for Feed {
+    #[inline(always)]
+    linear fn emit(v: Int) cont k {
+        self.a.n +%= v;
+        resume k(())
+    }
+    #[inline(never)]
+    once fn last(v: Int) cont k {
+        self.a.n +%= v;
+        resume k(())
+    }
+}
+
+/// Doubles `x`.
+#[inline(always)]
+fn double(x: Int) -> Int {
+    x *% 2
+}
+
+#[inline(never)]
+fn first<T: copy>(a: T, _b: T) -> T {
+    a
+}
+
+#[inline(always)]
+fn apply<P: Fn(Int) -> Int>(f: P) -> Int with P::E {
+    f(1)
+}
+
+trait Gauge {
+    fn level(&self) -> Int;
+    #[inline]
+    fn doubled(&self) -> Int {
+        self.level() *% 2
+    }
+}
+
+struct Tank {
+    v: Int,
+}
+
+impl Gauge for Tank {
+    #[inline(never)]
+    fn level(&self) -> Int {
+        self.v
+    }
+}
+
+impl Tank {
+    #[inline(always)]
+    fn half(&self) -> Int {
+        self.v / 2
+    }
+}
+
+fn gen() with Feed {
+    emit(1);
+    last(2);
+}
+
+fn ask() -> Int with Ask {
+    get() +% maybe()
+}
+
+#[inline]
+fn main() -> Int with Alloc, Panic {
+    let t = Tank { v: 10 };
+    let a = arena();
+    let s = with a {
+        let b = new Acc { n: 0 };
+        with Sum(&mut *b) { gen() };
+        let r = (*b).n;
+        destroy b;
+        r
+    };
+    let one = if first(true, false) { 1 } else { 0 };
+    let pure = apply(|x: Int| x +% 1);
+    let asked = with Fixed { apply(|x: Int| x +% get()) };
+    double(first(3, 4)) +% one +% t.doubled() +% t.half() +% with Fixed {
+        ask()
+    } +% s +% 40 +% pure +% asked
+}

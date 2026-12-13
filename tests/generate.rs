@@ -81,6 +81,7 @@ const FEATURES: &[(&str, &str)] = &[
     ("closure", "| -> "),
     ("fn-param-call", "apply"),
     ("helper", "fn h#"),
+    ("inline-hint", "[inline] | [inline("),
     ("simd-window", "let wb#: Bytes["),
     ("arena", "arena["),
     ("tracked", "tracked_arena["),

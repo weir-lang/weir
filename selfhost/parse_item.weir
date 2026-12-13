@@ -6,7 +6,7 @@ use ast::{Program, Item, Use, UseItem, Destr, Abi, Block};
 use ast::{StructDecl, DropDecl, EnumDecl, VariantDecl, HandlerDecl, HandlerAttrs, Clause};
 use ast::{EffectDecl, OpDecl, CanonDecl, LimitItem, FnDecl, ExternDecl, ConstDecl, Require};
 use ast::{ends_in_fn};
-use ast::{Recv, Policy, Dispatch, Foreign};
+use ast::{Recv, Policy, Dispatch, Foreign, InlineHint};
 use parse::{Parser, ParseError, Bind};
 use parse_ty::{kind, ty, type_args, type_params, field_param, fn_param, param, param_held};
 use parse_ty::{item_cap_param, cap_param, bound_expr, requires_clause, fact_list};
@@ -314,13 +314,26 @@ fn handler_decl(p: &mut Parser) -> Result<HandlerDecl, ParseError> with Alloc, P
             };
             continue
         };
+        let inline: Option<InlineHint> = None;
+        while p.eat_sym(Sym::Hash) {
+            p.expect_sym(Sym::LBracket)?;
+            if !p.eat_kw(b"inline") {
+                return Err(p.err_str("a handler clause takes no attribute but an inline hint"))
+            };
+            if inline.is_some() { return Err(p.err_str("a second inline hint")) };
+            inline = Some(inline_arg(p)?);
+            p.expect_sym(Sym::RBracket)?
+        };
+        if inline.is_some() && p.is_kw(b"finally") {
+            return Err(p.err_str("an inline hint marks a handler clause, not a `finally` block"))
+        };
         if !p.is_ident_at(0) { return Err(p.expected("a clause, `finally` or `}`")) };
         let kind = kind(p)?;
         let op = p.ident()?;
         let params = comma_list(p, Sym::LParen, Sym::RParen, param)?;
         let cont = if p.eat_kw(b"cont") { Some(p.ident()?) } else { None };
         let body = block(p)?;
-        clauses.push(Clause { kind, op, params, cont, body })
+        clauses.push(Clause { kind, inline, op, params, cont, body })
     };
     Ok(HandlerDecl {
         name,
@@ -439,27 +452,43 @@ pub fn program(p: &mut Parser) -> Result<Program, ParseError> with Alloc, Panic 
     while !at_eof(p) {
         let on_abort: Option<String> = None;
         let test = false;
-        if p.eat_sym(Sym::Hash) {
+        let inline: Option<InlineHint> = None;
+        // Several attributes, each kind once (`Parser::attrs`).
+        while p.eat_sym(Sym::Hash) {
             p.expect_sym(Sym::LBracket)?;
             if p.eat_kw(b"test") {
-                p.expect_sym(Sym::RBracket)?;
-                if !p.is_kw(b"fn") {
-                    return Err(p.err_str("`#[test]` applies only to non-`pub` functions"))
-                };
+                if test { return Err(p.err_str("`#[test]` is written twice: remove one")) };
                 test = true
-            } else {
-                p.expect_kw(b"on_abort")?;
+            } else if p.eat_kw(b"inline") {
+                if inline.is_some() { return Err(p.err_str("a second inline hint")) };
+                inline = Some(inline_arg(p)?)
+            } else if p.eat_kw(b"on_abort") {
+                if on_abort.is_some() {
+                    return Err(p.err_str("`#[on_abort = …]` is written twice: remove one"))
+                };
                 p.expect_sym(Sym::Assign)?;
-                on_abort = Some(p.ident()?);
-                p.expect_sym(Sym::RBracket)?;
-                if !p.is_kw(b"struct") {
-                    return Err(p.err_str("`#[on_abort = …]` applies only to struct declarations"))
-                }
-            }
+                on_abort = Some(p.ident()?)
+            } else {
+                return Err(
+                    p.expected(
+                        "an attribute: `test`, `inline`, `inline(always)`, `inline(never)` or `on_abort = f`",
+                    ),
+                )
+            };
+            p.expect_sym(Sym::RBracket)?
+        };
+        if test && !p.is_kw(b"fn") {
+            return Err(p.err_str("`#[test]` applies only to non-`pub` functions"))
+        };
+        if on_abort.is_some() && !p.is_kw(b"struct") {
+            return Err(p.err_str("`#[on_abort = …]` applies only to struct declarations"))
         };
         let public = p.eat_kw(b"pub");
         if public && !p.is_kw(b"fn") && !p.is_kw(b"const") {
             return Err(p.err_str("`pub` applies only to functions and `const`s"))
+        };
+        if inline.is_some() && !p.is_kw(b"fn") {
+            return Err(p.err_str("an inline hint marks a function or a clause"))
         };
         let w = p.word();
         let item = if w == b"effect" {
@@ -500,7 +529,7 @@ pub fn program(p: &mut Parser) -> Result<Program, ParseError> with Alloc, Panic 
             KwLimit => Item::ItLimit(limit_item(p)?),
             KwStruct => Item::ItStruct(struct_decl(p, on_abort)?),
             KwEnum => Item::ItEnum(enum_decl(p)?),
-            KwFn => Item::ItFn(fn_decl(p, public, test)?),
+            KwFn => Item::ItFn(fn_decl(p, public, test, inline)?),
             KwExtern => Item::ItExtern(extern_decl(p)?),
             KwHandler => Item::ItHandler(handler_decl(p)?),
             KwCanon => Item::ItCanon(canon_decl(p)?),
@@ -626,10 +655,26 @@ fn after_paren(p: &Parser) -> Bool with Panic {
     }
 }
 
-fn fn_decl(p: &mut Parser, public: Bool, test: Bool) -> Result<FnDecl, ParseError> with
-    Alloc,
-    Panic,
-{
+// What follows `inline` in a hint: nothing, `(always)` or `(never)` (`Parser::inline_arg`).
+fn inline_arg(p: &mut Parser) -> Result<InlineHint, ParseError> with Alloc, Panic {
+    if !p.eat_sym(Sym::LParen) { return Ok(InlineHint::HintInline) };
+    let hint = if p.eat_kw(b"always") {
+        InlineHint::HintAlways
+    } else if p.eat_kw(b"never") {
+        InlineHint::HintNever
+    } else {
+        return Err(p.err_str("`inline` takes `always` or `never` in parentheses"))
+    };
+    p.expect_sym(Sym::RParen)?;
+    Ok(hint)
+}
+
+fn fn_decl(
+    p: &mut Parser,
+    public: Bool,
+    test: Bool,
+    inline: Option<InlineHint>,
+) -> Result<FnDecl, ParseError> with Alloc, Panic {
     let name = p.ident()?;
     let tparams = type_params(p, false)?;
     let caps = opt_list(p, Sym::LBracket, Sym::RBracket, item_cap_param)?;
@@ -644,7 +689,7 @@ fn fn_decl(p: &mut Parser, public: Bool, test: Bool) -> Result<FnDecl, ParseErro
     let limit = if p.eat_kw(b"within") { Some(bound_expr(p)?) } else { None };
     let requires = requires_clause(p)?;
     let body = block(p)?;
-    Ok(FnDecl { public, test, name, caps, params, ret, limit, requires, body, tparams })
+    Ok(FnDecl { public, test, inline, name, caps, params, ret, limit, requires, body, tparams })
 }
 
 fn extern_decl(p: &mut Parser) -> Result<ExternDecl, ParseError> with Alloc, Panic {

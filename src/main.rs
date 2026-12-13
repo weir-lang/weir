@@ -1048,8 +1048,8 @@ fn parse_args(args: &[String]) -> Result<Invocation, String> {
                     args.claims = mode;
                 }
                 "-g" => args.debug = DebugInfo::LineTables,
-                "--remarks" => args.remarks = Remarks::LoopVectorize { std: false },
-                "--remarks=all" => args.remarks = Remarks::LoopVectorize { std: true },
+                "--remarks" => args.remarks = Remarks::On { std: false },
+                "--remarks=all" => args.remarks = Remarks::On { std: true },
                 "--target-cpu" => {
                     let v = value(a)?;
                     if v.is_empty() {
@@ -1158,7 +1158,8 @@ fn parse_args(args: &[String]) -> Result<Invocation, String> {
             if args.remarks != Remarks::Off && args.opt == OptLevel::O0 =>
         {
             return Err(
-                "`--remarks` reports LLVM's loop vectorizer, which runs only under `-O`".into(),
+                "`--remarks` reports LLVM's loop vectorizer and inliner, which run only under `-O`"
+                    .into(),
             );
         }
         (

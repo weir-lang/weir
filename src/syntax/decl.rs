@@ -363,6 +363,22 @@ impl Evaluable {
     }
 }
 
+named_enum! {
+    /// An inlining hint (`#[inline]`, `#[inline(always)]`, `#[inline(never)]`) on a function or
+    /// a handler clause: native lowering's alone. The checker, the interpreter, the memo's
+    /// identity of a unit and the Kernel W export never read it, so a hint changes no verdict
+    /// and no run. Its name is the attribute's text between `#[` and `]`.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum InlineHint {
+        /// `#[inline]`: LLVM's `inlinehint`.
+        Hint => "inline",
+        /// `#[inline(always)]`: `alwaysinline`, demoted to `Hint` past lowering's budget.
+        Always => "inline(always)",
+        /// `#[inline(never)]`: `noinline`.
+        Never => "inline(never)",
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct FnDecl {
     pub public: bool,
@@ -370,6 +386,8 @@ pub struct FnDecl {
     /// `#[test]`: a root, checked under the root's signatures as `main` is (W-Root), and an
     /// entry of `weir test`.
     pub test: bool,
+    /// `#[inline]`, `#[inline(always)]` or `#[inline(never)]`, when written.
+    pub inline: Option<InlineHint>,
     pub name: String,
     pub caps: Vec<CapParam>,
     pub params: Vec<Param>,
@@ -509,6 +527,8 @@ pub enum ConstRole {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Clause {
     pub kind: Kind,
+    /// `#[inline]`, `#[inline(always)]` or `#[inline(never)]`, when written.
+    pub inline: Option<InlineHint>,
     pub op: String,
     pub params: Vec<Param>,
     /// The continuation binder of a suspending clause.
@@ -1138,6 +1158,7 @@ impl SpansMut for FnDecl {
             public: _,
             evaluable: _,
             test: _,
+            inline: _,
             name: _,
             caps,
             params,
@@ -1228,6 +1249,7 @@ impl SpansMut for HandlerDecl {
         for c in clauses {
             let Clause {
                 kind: _,
+                inline: _,
                 op: _,
                 params,
                 cont: _,

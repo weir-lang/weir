@@ -11,7 +11,7 @@ mod item;
 mod tests;
 mod ty;
 
-use super::ast::{Attr, Bodies, POLICY_ATTRS};
+use super::ast::{Attr, Bodies, ItemAttr, POLICY_ATTRS};
 use super::cst::{Child, Node, SyntaxKind};
 use super::lex::{DocKind, Piece, Sym, Token, TokenKind};
 use super::{SRule, SurfaceError};

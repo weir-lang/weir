@@ -205,6 +205,12 @@ impl Parser {
         self.anchor = self.toks[self.pos].1.lo;
         self.anchors.push(self.anchor);
     }
+    /// Moves the current item's start to the current token, before any span of it is taken:
+    /// what came before (an inline hint) is outside its text.
+    fn reanchor(&mut self) {
+        self.anchor = self.toks[self.pos].1.lo;
+        *self.anchors.last_mut().expect("an item begun") = self.anchor;
+    }
     fn bump(&mut self) {
         self.prev_hi = self.toks[self.pos].1.hi;
         if self.pos + 1 < self.toks.len() {

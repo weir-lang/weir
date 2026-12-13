@@ -227,6 +227,7 @@ fn lower_and_print(items: Vec<ast::Item>) -> (Lowered, String) {
         file: FILE,
         uses: Vec::new(),
         bodies: ast::Bodies::Parse,
+        refused: Vec::new(),
         items,
     };
     let lowered = (lower(
@@ -305,6 +306,7 @@ fn reference_elaboration_1() {
     let work_fn = item(
         20,
         ast::ItemKind::Fn(ast::Fn {
+            inline: None,
             evaluable: crate::syntax::Evaluable::Implied,
             name: id("work"),
             tparams: Vec::new(),
@@ -327,6 +329,7 @@ fn reference_elaboration_1() {
     let main_fn = item(
         40,
         ast::ItemKind::Fn(ast::Fn {
+            inline: None,
             evaluable: crate::syntax::Evaluable::Implied,
             name: id("main"),
             tparams: Vec::new(),
@@ -457,6 +460,7 @@ fn reference_elaboration_2() {
             attr_at: ast::AttrAt::BeforeFor(sp(1, 1)),
             clauses: vec![ast::Clause {
                 kind: Some((Kind::Raise, sp(1, 2))),
+                inline: None,
                 op: id("panic"),
                 tparams: Vec::new(),
                 params: vec![param("m", ty(ast::TyKind::Str))],
@@ -491,6 +495,7 @@ fn reference_elaboration_2() {
     let step_fn = item(
         60,
         ast::ItemKind::Fn(ast::Fn {
+            inline: None,
             evaluable: crate::syntax::Evaluable::Implied,
             name: id("step_digit"),
             tparams: Vec::new(),
@@ -513,6 +518,7 @@ fn reference_elaboration_2() {
     let parse_num_fn = item(
         80,
         ast::ItemKind::Fn(ast::Fn {
+            inline: None,
             evaluable: crate::syntax::Evaluable::Implied,
             name: id("parse_num"),
             tparams: Vec::new(),
@@ -626,6 +632,7 @@ fn capability_resolution_and_regions() {
     let main_fn = item(
         20,
         ast::ItemKind::Fn(ast::Fn {
+            inline: None,
             evaluable: crate::syntax::Evaluable::Implied,
             name: id("main"),
             tparams: Vec::new(),
@@ -714,9 +721,11 @@ fn capability_errors() {
         file: FILE,
         uses: Vec::new(),
         bodies: ast::Bodies::Parse,
+        refused: Vec::new(),
         items: vec![item(
             1,
             ast::ItemKind::Fn(ast::Fn {
+                inline: None,
                 evaluable: crate::syntax::Evaluable::Implied,
                 name: id("main"),
                 tparams: Vec::new(),
@@ -787,6 +796,7 @@ fn capability_errors() {
     let fn_ambig = item(
         40,
         ast::ItemKind::Fn(ast::Fn {
+            inline: None,
             evaluable: crate::syntax::Evaluable::Implied,
             name: id("f"),
             tparams: Vec::new(),
@@ -809,6 +819,7 @@ fn capability_errors() {
         file: FILE,
         uses: Vec::new(),
         bodies: ast::Bodies::Parse,
+        refused: Vec::new(),
         items: vec![eff_a, eff_b, fn_ambig],
     };
     let errs2 = (lower(
@@ -835,6 +846,7 @@ fn type_inference_generics_and_variants() {
     let id_fn = item(
         1,
         ast::ItemKind::Fn(ast::Fn {
+            inline: None,
             evaluable: crate::syntax::Evaluable::Implied,
             name: id("ident"),
             tparams: vec![ast::TParam {
@@ -859,6 +871,7 @@ fn type_inference_generics_and_variants() {
     let mk_res = item(
         20,
         ast::ItemKind::Fn(ast::Fn {
+            inline: None,
             evaluable: crate::syntax::Evaluable::Implied,
             name: id("mk_res"),
             tparams: Vec::new(),
@@ -890,6 +903,7 @@ fn type_inference_generics_and_variants() {
     let main_fn = item(
         40,
         ast::ItemKind::Fn(ast::Fn {
+            inline: None,
             evaluable: crate::syntax::Evaluable::Implied,
             name: id("main"),
             tparams: Vec::new(),
@@ -955,9 +969,11 @@ fn unsolved_type_variable_error() {
         file: FILE,
         uses: Vec::new(),
         bodies: ast::Bodies::Parse,
+        refused: Vec::new(),
         items: vec![item(
             1,
             ast::ItemKind::Fn(ast::Fn {
+                inline: None,
                 evaluable: crate::syntax::Evaluable::Implied,
                 name: id("main"),
                 tparams: Vec::new(),
@@ -1002,6 +1018,7 @@ fn arithmetic_and_loop_desugaring() {
     let main_fn = item(
         1,
         ast::ItemKind::Fn(ast::Fn {
+            inline: None,
             evaluable: crate::syntax::Evaluable::Implied,
             name: id("main"),
             tparams: Vec::new(),
@@ -1102,6 +1119,7 @@ fn try_operator_and_innermost_cap() {
             attr_at: ast::AttrAt::BeforeFor(sp(1, 1)),
             clauses: vec![ast::Clause {
                 kind: Some((Kind::Raise, sp(1, 2))),
+                inline: None,
                 op: id("throw"),
                 tparams: Vec::new(),
                 params: vec![param("e", ty(ast::TyKind::Int))],
@@ -1117,6 +1135,7 @@ fn try_operator_and_innermost_cap() {
     let helper_fn = item(
         20,
         ast::ItemKind::Fn(ast::Fn {
+            inline: None,
             evaluable: crate::syntax::Evaluable::Implied,
             name: id("helper"),
             tparams: Vec::new(),
@@ -1160,6 +1179,7 @@ fn try_operator_and_innermost_cap() {
     let main_fn = item(
         40,
         ast::ItemKind::Fn(ast::Fn {
+            inline: None,
             evaluable: crate::syntax::Evaluable::Implied,
             name: id("main"),
             tparams: Vec::new(),

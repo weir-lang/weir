@@ -1,4 +1,4 @@
-//! `weir build` asks its compiler's version before it compiles anything: LLVM's clang 23 or
+//! `weir build` asks its compiler's version before it compiles anything: LLVM's clang 23.1 or
 //! newer builds, and anything else is refused in one line with the toolchain's exit status.
 
 use std::path::Path;
@@ -32,15 +32,16 @@ fn build_with(version: &str) -> (Option<i32>, String) {
     )
 }
 
-/// An LLVM clang older than 23, Apple's clang (numbered by Xcode's releases) and a compiler
-/// that names no clang version are each refused with exit status 7 and one line, the fake
-/// compiler never asked to compile; clang 23 passes the gate, so the fake's failing compile is
-/// what ends that build.
+/// An LLVM clang older than 23.1 (a 23.0 trunk build, which may predate the inliner's check of
+/// CPU features under `alwaysinline`, among them), Apple's clang (numbered by Xcode's releases)
+/// and a compiler that names no clang version are each refused with exit status 7 and one line
+/// naming what was found and what is needed, the fake compiler never asked to compile; clang
+/// 23.1.0 passes the gate (`MIN_CLANG`), so the fake's failing compile is what ends that build.
 #[test]
 fn clang_version_gate() {
     let older = |found: &str| {
         format!(
-            "weir: weir build needs clang 23 or newer; found clang {found} (`FAKE`); set \
+            "weir: weir build needs clang 23.1 or newer; found clang {found} (`FAKE`); set \
              WEIR_CLANG to a newer one\n"
         )
     };
@@ -48,24 +49,28 @@ fn clang_version_gate() {
         ("Ubuntu clang version 18.1.3 (1ubuntu1)", older("18.1.3")),
         ("clang version 22.1.8", older("22.1.8")),
         (
+            "clang version 23.0.0git (https://github.com/llvm/llvm-project 0a1b2c3)",
+            older("23.0.0git"),
+        ),
+        (
             "Apple clang version 17.0.0 (clang-1700.0.13.3)",
-            "weir: weir build needs LLVM's clang 23 or newer; found Apple clang 17.0.0 (`FAKE`), \
-             which Apple numbers by its own releases; set WEIR_CLANG to an LLVM clang\n"
+            "weir: weir build needs LLVM's clang 23.1 or newer; found Apple clang 17.0.0 \
+             (`FAKE`), which Apple numbers by its own releases; set WEIR_CLANG to an LLVM clang\n"
                 .to_string(),
         ),
         (
             "cc (GCC) 15.2.1 20260103",
-            "weir: weir build needs clang 23 or newer; `FAKE --version` names no clang version; \
-             set WEIR_CLANG to a clang\n"
+            "weir: weir build needs clang 23.1 or newer; `FAKE --version` names no clang \
+             version; set WEIR_CLANG to a clang\n"
                 .to_string(),
         ),
     ];
     for (version, want) in refused {
         assert_eq!(build_with(version), (Some(7), want), "{version}");
     }
-    let (status, stderr) = build_with("clang version 23.1.4");
+    let (status, stderr) = build_with("clang version 23.1.0");
     assert!(
         status == Some(7) && stderr.contains("fake clang asked to compile"),
-        "clang 23 did not pass the gate: {stderr}"
+        "clang 23.1.0 did not pass the gate: {stderr}"
     );
 }

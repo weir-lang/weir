@@ -41,9 +41,17 @@ impl From<ItemRef<'_>> for Decl {
             ItemRef::Limit(d) => Decl::Bound(d.clone()),
             ItemRef::Struct(d) => Decl::Struct(d.clone()),
             ItemRef::Enum(d) => Decl::Enum(d.clone()),
-            ItemRef::Fn(d) => Decl::Fn(d.clone()),
+            // An inline hint is native code's alone: no evaluation reads it.
+            ItemRef::Fn(d) => Decl::Fn(FnDecl {
+                inline: None,
+                ..d.clone()
+            }),
             ItemRef::Extern(d) => Decl::Extern(d.clone()),
-            ItemRef::Handler(d) => Decl::Handler(d.clone()),
+            ItemRef::Handler(d) => {
+                let mut h = d.clone();
+                h.clauses.iter_mut().for_each(|c| c.inline = None);
+                Decl::Handler(h)
+            }
             ItemRef::Const(d) => Decl::Const(d.clone()),
             ItemRef::Canon(d) => Decl::Canon(d.clone()),
         }

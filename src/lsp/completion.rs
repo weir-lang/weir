@@ -121,7 +121,7 @@ pub fn complete<'a>(
     source: &'a str,
     offset: u32,
 ) -> Vec<CompletionItem<'a>> {
-    complete_in(checked, None, source, offset).0
+    complete_in(checked, None, false, source, offset).0
 }
 
 /// How many items that need a `use` a completion offers at most; past it the answer is marked
@@ -138,16 +138,27 @@ pub const IMPORTABLE_LIMIT: usize = 100;
 /// aliases and `std`; elsewhere the locals in scope, the buffer's items, its imports, the
 /// prelude, the built-in functions, the keywords and, once a name is begun, the `pub` items of
 /// the modules it does not import, each with the `use` it needs, at most `IMPORTABLE_LIMIT` of
-/// them; whether that cut any. None inside a comment or a string.
+/// them; whether that cut any. After `#[` the attributes that may stand there (`attributes`),
+/// `#[builtin]` among them in a file of std (`std`). None inside a comment or a string.
 pub(super) fn complete_in<'a>(
     checked: Option<&Checked<'a>>,
     package: Option<&'a Package<'a>>,
+    std: bool,
     source: &'a str,
     offset: u32,
 ) -> (Vec<CompletionItem<'a>>, bool) {
     let (tokens, errors) = lex::lex(FileId::ENTRY, source);
     let cx = match context(source, &tokens, offset) {
         Context::Nothing => return (Vec::new(), false),
+        Context::Attr(at) => return (attributes(source, &tokens, at, std), false),
+        Context::HintArg => {
+            let args = [
+                ("always", "hint: inline every call"),
+                ("never", "hint: inline no call"),
+            ];
+            let items = args.into_iter().map(|(l, d)| item(l, Kind::Keyword, d));
+            return (items.collect(), false);
+        }
         Context::Name => use_context(source, offset).unwrap_or(Context::Name),
         cx => cx,
     };
@@ -160,7 +171,7 @@ pub(super) fn complete_in<'a>(
     let typer = Typer::new(program, &units, &uses, &scope);
     let mut cut = false;
     let mut items = match cx {
-        Context::Nothing => Vec::new(),
+        Context::Nothing | Context::Attr(_) | Context::HintArg => Vec::new(),
         Context::Member(lo, hi) => members_at(&typer, checked, source, lo, hi),
         Context::Path(segments) => {
             let segments = units::unaliased(&uses, segments);
@@ -202,7 +213,152 @@ enum Context<'s> {
     Path(Vec<&'s str>),
     /// In a `use` before its first `::`: a package's name.
     Package,
+    /// After `#[`: an attribute's name, begun at this byte.
+    Attr(u32),
+    /// After `#[inline(`: the hint's argument.
+    HintArg,
     Name,
+}
+
+/// What an attribute is written before, as far as the text says (`attributes`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AttrSite {
+    Item,
+    ImplMember,
+    TraitMember,
+    Clause,
+    /// An effect's op, a body, a struct's fields: no attribute stands there.
+    None,
+}
+
+/// The attributes, each with what it asks, that may be written at byte `at` of `source` (its
+/// tokens `tokens`), after `#[` (surface.md §3): before an item `#[test]`, the inline hints and
+/// `#[on_abort = f]`, and in std `#[builtin]`; before a method or a clause the inline hints
+/// (and in std `#[builtin]` before an inherent one). Where the item keyword after the attribute
+/// is written, only those that keyword takes: `#[on_abort = f]` before a `struct`, `#[test]` and
+/// the hints before a `fn`.
+fn attributes(source: &str, tokens: &[Token], at: u32, std: bool) -> Vec<CompletionItem<'static>> {
+    const OWNERS: &[&str] = &[
+        "effect", "limit", "struct", "enum", "fn", "extern", "handler", "trait", "impl", "const",
+    ];
+    let words = |t: &Token| matches!(t.kind, TokenKind::Ident | TokenKind::Kw);
+    // The item keyword owning each open `{`, outermost first.
+    let mut open: Vec<Option<&str>> = Vec::new();
+    let mut owner = None;
+    for t in tokens.iter().filter(|t| !t.is_trivia() && t.hi <= at) {
+        match t.kind {
+            TokenKind::Sym(Sym::LBrace) => open.push(owner.take()),
+            TokenKind::Sym(Sym::RBrace) => {
+                open.pop();
+                owner = None;
+            }
+            TokenKind::Sym(Sym::Semi) => owner = None,
+            _ if words(t) && OWNERS.contains(&t.text(source)) => owner = Some(t.text(source)),
+            _ => {}
+        }
+    }
+    let site = match open.last() {
+        None => AttrSite::Item,
+        Some(Some("impl")) => AttrSite::ImplMember,
+        Some(Some("trait")) => AttrSite::TraitMember,
+        Some(Some("handler")) => AttrSite::Clause,
+        Some(_) => AttrSite::None,
+    };
+    // The attributes written in the run around this one (a kind is written once), read from
+    // `#[name` pairs: those before the opener and those after it.
+    let code: Vec<&Token> = tokens.iter().filter(|t| !t.is_trivia()).collect();
+    let here = code.partition_point(|t| t.lo < at);
+    let mut written: Vec<&str> = Vec::new();
+    let mut k = here.saturating_sub(2);
+    while k >= 1 && code[k - 1].kind == TokenKind::Sym(Sym::RBracket) {
+        let Some(open) = (code[..k].iter()).rposition(|t| t.kind == TokenKind::Sym(Sym::Hash))
+        else {
+            break;
+        };
+        written.extend(code.get(open + 2).map(|t| t.text(source)));
+        k = open;
+    }
+    // The first word after the name begun at `at`: past the rest of this attribute and any
+    // after it, `pub`, `const fn`'s `const` and a clause's kind.
+    let mut after = (code[here..].iter())
+        .copied()
+        .skip_while(|t| t.lo == at)
+        .peekable();
+    let next = loop {
+        let Some(t) = after.next() else { break None };
+        match t.kind {
+            TokenKind::Sym(Sym::Hash) => {
+                if let Some(n) = after.nth(1) {
+                    written.push(n.text(source));
+                }
+            }
+            TokenKind::Sym(Sym::LParen | Sym::RParen | Sym::RBracket | Sym::LBracket) => {}
+            // Any other token ends the search; one that is no word is no item's keyword.
+            _ => {
+                let w = t.text(source);
+                let skip = matches!(w, "pub" | "always" | "never")
+                    || crate::syntax::Kind::from_name(w).is_some()
+                    || (w == "const" && after.peek().is_some_and(|n| n.text(source) == "fn"));
+                if !skip {
+                    break Some(w);
+                }
+            }
+        }
+    };
+    // A trait's method with no body, which no hint goes before: its signature ends at `;`.
+    let required = site == AttrSite::TraitMember
+        && next == Some("fn")
+        && (after.find(|t| matches!(t.kind, TokenKind::Sym(Sym::LBrace | Sym::Semi))))
+            .is_some_and(|t| t.kind == TokenKind::Sym(Sym::Semi));
+    // A word no attribute is for (`type`, `use`, `finally`) takes none; one of no item (the
+    // rest of a half-written line) says nothing.
+    let known = |w: &str| OWNERS.contains(&w) || matches!(w, "type" | "row" | "use" | "finally");
+    let any = next.is_none_or(|w| !known(w));
+    const HINTS: [(&str, &str); 3] = [
+        (
+            "inline",
+            "hint: inline its calls where the optimiser finds it worth it",
+        ),
+        ("inline(always)", "hint: inline every call"),
+        ("inline(never)", "hint: inline no call"),
+    ];
+    let builtin = ("builtin", "a compiler built-in's declaration (std)");
+    let mut out: Vec<(&'static str, &'static str)> = Vec::new();
+    let hints: &[(&str, &str)] = match written.contains(&"inline") || required {
+        true => &[],
+        false => &HINTS,
+    };
+    match site {
+        AttrSite::Item => {
+            if any || next == Some("fn") {
+                out.push(("test", "a test, which `weir test` runs"));
+                out.extend(hints);
+            }
+            if any || next == Some("struct") {
+                out.push(("on_abort = ", "a linear struct's abort consumer"));
+            }
+            if std && (any || matches!(next, Some("fn" | "type" | "effect" | "handler"))) {
+                out.push(builtin);
+            }
+        }
+        AttrSite::ImplMember | AttrSite::TraitMember | AttrSite::Clause => {
+            if any || next == Some("fn") {
+                out.extend(hints);
+                if std && site == AttrSite::ImplMember {
+                    out.push(builtin);
+                }
+            }
+        }
+        AttrSite::None => {}
+    }
+    // A kind is written once an item.
+    out.retain(|(label, _)| {
+        let kind = label.split(['(', ' ']).next().unwrap_or(label);
+        !written.contains(&kind)
+    });
+    (out.into_iter())
+        .map(|(label, detail)| item(label, Kind::Keyword, detail))
+        .collect()
 }
 
 /// The context of a name in a `use` on the position's line: its package before any `::`, its
@@ -256,6 +412,12 @@ fn context<'s>(source: &'s str, tokens: &[Token], offset: u32) -> Context<'s> {
         return Context::Nothing;
     }
     let start = ident_start(b, end);
+    if start >= 2 && &b[start - 2..start] == b"#[" {
+        return Context::Attr(start as u32);
+    }
+    if b[..start].ends_with(b"#[inline(") {
+        return Context::HintArg;
+    }
     if start >= 2 && &b[start - 2..start] == b"::" {
         let mut segments = Vec::new();
         let mut at = start;

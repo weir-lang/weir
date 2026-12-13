@@ -1616,6 +1616,7 @@ fn emit(
     let emit = EmitOpts::for_build(opts, sources, crate::native::Isa::default(), locations);
     let ir = match crate::native::emit_llvm(prog, emit) {
         Ok(e) => {
+            report_demoted(&e.demoted, sources, err);
             report_instances(&e.instances, all_instances, err);
             report_confine(opts, e.authority, err);
             e.ir
@@ -1660,6 +1661,7 @@ fn build(
                     );
                 }
             }
+            report_demoted(&built.demoted, sources, err);
             report_instances(&built.instances, all_instances, err);
             report_confine(opts, built.authority, err);
             let Some((at, about)) = manifest else {
@@ -1675,6 +1677,57 @@ fn build(
             }
         }
         Err(e) => toolchain(e, sources, err),
+    }
+}
+
+/// How many demotion notes a build prints before it counts the rest.
+const DEMOTED_NOTES: usize = 10;
+
+/// The `#[inline(always)]` budget's notes (`native::budget`), one a demoted function or clause
+/// for the first `DEMOTED_NOTES`, then how many more: where it is declared and why, with the
+/// function past the budget and both numbers. A build demoting nothing says nothing.
+fn report_demoted(
+    demoted: &[crate::native::budget::Demoted],
+    sources: &SourceMap,
+    err: &mut dyn Write,
+) {
+    use crate::native::budget::{BUDGET, Named, Reason};
+    let site = |at: crate::syntax::Span| {
+        let (file, loc, _) = sources.range(at);
+        format!("{}:{}", sources.name(file), loc.line)
+    };
+    let name = |n: &Named| match n.at {
+        Some(at) => format!("`{}` ({})", n.item, site(at)),
+        None => n.item.clone(),
+    };
+    for d in demoted.iter().take(DEMOTED_NOTES) {
+        let why = match &d.why {
+            Reason::Recursion { through } => format!(
+                "it calls {}, which reaches it again, and LLVM inlines a recursion of `always` functions around without end",
+                name(through)
+            ),
+            Reason::Function { into, adds, total } => format!(
+                "inlined at every call it would add {adds} lowered statements to {}, whose `always` callees add {total}, past the budget of {}",
+                name(into),
+                BUDGET.function
+            ),
+            Reason::Program { adds, total } => format!(
+                "inlined at every call it would add {adds} lowered statements over the program, whose `always` functions add {total}, past the program's budget of {}",
+                BUDGET.program
+            ),
+        };
+        let _ = writeln!(
+            err,
+            "note: `{}` at {} is inlined as #[inline], not #[inline(always)]: {why}",
+            d.item,
+            site(d.at)
+        );
+    }
+    if let Some(more) = demoted.len().checked_sub(DEMOTED_NOTES).filter(|&n| n > 0) {
+        let _ = writeln!(
+            err,
+            "note: and {more} more functions are inlined as #[inline], not #[inline(always)]"
+        );
     }
 }
 

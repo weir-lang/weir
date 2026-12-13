@@ -2635,6 +2635,7 @@ impl Collector<'_> {
                             renumber(&mut body, out);
                             Clause {
                                 kind: cl.kind,
+                                inline: cl.inline,
                                 op: cl.op.clone(),
                                 params,
                                 cont: cl.cont.clone(),
@@ -2681,6 +2682,7 @@ impl Collector<'_> {
                         public: decl.public,
                         evaluable: decl.evaluable,
                         test: decl.test,
+                        inline: decl.inline,
                         name: inst,
                         tparams: region_params(&decl.tparams),
                         caps,
@@ -3501,6 +3503,206 @@ fn annotated_files() -> Vec<PathBuf> {
     files
 }
 
+// ---------------------------------------------------------------- inline hints
+
+/// Functions and clauses `inline_hints_change_nothing_but_themselves` hinted, each once a form.
+static HINTED: AtomicUsize = AtomicUsize::new(0);
+
+/// How many tests/surface accept programs `inline_hints_change_nothing_but_themselves` runs
+/// over, a sample `HINT_SEED` draws: four analyses each, sized to the property's CPU budget in
+/// the gate.
+const HINT_PROGRAMS: usize = 400;
+const HINT_SEED: u64 = 14390;
+
+/// `HINT_PROGRAMS` of tests/surface/accept's programs, drawn by `HINT_SEED`.
+fn hinted_files() -> Vec<PathBuf> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut files = common::case_files_ext(&root.join("tests/surface"), "accept", "weir");
+    files.sort();
+    let mut rng = common::Rng::new(HINT_SEED);
+    for i in 0..files.len() {
+        let j = i + rng.below(files.len() - i);
+        files.swap(i, j);
+    }
+    files.truncate(HINT_PROGRAMS);
+    files
+}
+
+/// Where surface program `src` takes an inline hint it lacks (surface.md §3): the first byte of
+/// each top-level function but a built-in (`main` and a test included), each method of an `impl`
+/// but a built-in, each provided method of a trait and each clause of a handler.
+fn hint_sites(src: &str) -> Vec<usize> {
+    use weir::surface::ast::ItemAttr;
+    use weir::surface::cst::{Node, SyntaxKind as K};
+    let (root, errors) = weir::surface::parse::parse(FileId::ENTRY, src);
+    if !errors.is_empty() {
+        return Vec::new();
+    }
+    let takes = |n: &Node| {
+        ![ItemAttr::Builtin, ItemAttr::Inline]
+            .iter()
+            .any(|&a| n.has_attr(src, a))
+    };
+    let mut at = Vec::new();
+    for item in root.child_nodes() {
+        let members = match item.kind {
+            K::Fn => {
+                if takes(item) {
+                    at.push(item.lo as usize);
+                }
+                continue;
+            }
+            K::Impl | K::Trait => K::ImplMethod,
+            K::Handler => K::Clause,
+            _ => continue,
+        };
+        at.extend(
+            (item.child_nodes_of(members))
+                .filter(|m| takes(m))
+                .map(|m| m.lo as usize),
+        );
+    }
+    at
+}
+
+/// What a hint may change of a surface program: its elaborated Core W as `weir elaborate`
+/// prints it, a `const _`'s name (`check__k`, `k` the byte of its `_`) written `check__`; and
+/// the (rule, line) set of what `weir check` reports, warnings included.
+fn hint_view(name: &str, src: &str) -> (Option<String>, BTreeSet<(&'static str, u32)>) {
+    let an = Analysis::new_surface(name, src, &weir::package::FsLoader);
+    let core = an.program().ok().map(|p| {
+        let printed = weir::print::program(p);
+        let mut out = String::with_capacity(printed.len());
+        let mut rest = printed.as_str();
+        while let Some(i) = rest.find("check__") {
+            out.push_str(&rest[..i + 7]);
+            rest = rest[i + 7..].trim_start_matches(|c: char| c.is_ascii_digit());
+        }
+        out.push_str(rest);
+        out
+    });
+    let pairs = (weir::diagnostics::collect(&an, weir::diagnostics::Scope::Check).iter())
+        .map(|d| (d.code.name(), d.primary.line))
+        .collect();
+    (core, pairs)
+}
+
+/// Design decision 95: an inline hint is native code's alone. Every function and clause of a
+/// surface accept program that takes one, hinted `#[inline]`, then `#[inline(always)]`, then
+/// `#[inline(never)]` (each before its first token, so no line moves), elaborates to the
+/// program's Core W with a hint line before each of them (and each row instance of a hinted
+/// generic), nothing else changed, and gets the same verdict and (rule, line) set.
+fn inline_hints_change_nothing_but_themselves(f: &Path) -> Result<(), String> {
+    let name = f.to_string_lossy();
+    let src = std::fs::read_to_string(f).expect("read surface case");
+    let sites = hint_sites(&src);
+    if sites.is_empty() {
+        return Ok(());
+    }
+    let (core, pairs) = hint_view(&name, &src);
+    let core = core.ok_or("an accept program elaborates")?;
+    for form in ["inline", "inline(always)", "inline(never)"] {
+        let mut hinted = src.clone();
+        for &at in sites.iter().rev() {
+            hinted.insert_str(at, &format!("#[{form}] "));
+        }
+        let (got, got_pairs) = hint_view(&name, &hinted);
+        let got = got.ok_or_else(|| format!("`#[{form}]` everywhere: does not elaborate"))?;
+        if got_pairs != pairs {
+            return Err(format!(
+                "`#[{form}]` everywhere reports {got_pairs:?}, unhinted {pairs:?}"
+            ));
+        }
+        // The program's own hints of the form, written before, aside.
+        let line = format!("#[{form}]");
+        let split = |c: &str| -> (usize, Vec<String>) {
+            let (marks, rest): (Vec<&str>, Vec<&str>) = c.lines().partition(|l| l.trim() == line);
+            (marks.len(), rest.into_iter().map(str::to_string).collect())
+        };
+        let ((had, want), (_, rest)) = (split(&core), split(&got));
+        // Each site marks its own unit, and a generic function's row instances (`f__row_k`,
+        // `rows::instantiate`) are copies of it, its hint included: every `fn f__row_k` of a
+        // marked `fn f` is marked too. A row instance of a handler (its trait impl's) copies
+        // its clauses' marks under the clauses' own names, so the marks on no function's row
+        // instance are at least one a site.
+        let (marked, fns) = marked_units(&got, &line);
+        let own = marked.iter().filter(|u| !u.contains("__row_")).count();
+        if own < had_units(&core, &line) + sites.len() {
+            return Err(format!(
+                "`#[{form}]` on {} functions and clauses marks {} units of the Core W (beside {had} written):\n{got}",
+                sites.len(),
+                own.saturating_sub(had_units(&core, &line)),
+            ));
+        }
+        let m = &marked;
+        let unmarked_copy = (marked.iter())
+            .filter(|u| !u.contains("__row_"))
+            .flat_map(|u| {
+                let copy = format!("{u}__row_");
+                (fns.iter()).filter(move |f| f.starts_with(&copy) && !m.contains(f))
+            })
+            .next();
+        if let Some(f) = unmarked_copy {
+            return Err(format!(
+                "`#[{form}]` everywhere leaves the row instance `{f}` of a hinted function unmarked:\n{got}"
+            ));
+        }
+        if rest != want {
+            return Err(format!(
+                "`#[{form}]` everywhere elaborates to other Core W:\n{got}\nunhinted:\n{core}"
+            ));
+        }
+    }
+    HINTED.fetch_add(sites.len(), Ordering::Relaxed);
+    Ok(())
+}
+
+/// The name a printed Core W declaration line declares: a function's after `fn`, a clause's
+/// op; `None` for any other line.
+fn unit_name(decl: &str) -> Option<String> {
+    let t = decl.trim_start();
+    let t = t.strip_prefix("pub ").unwrap_or(t);
+    let t = t.strip_prefix("const ").unwrap_or(t);
+    let rest = t
+        .strip_prefix("fn ")
+        .or_else(|| t.split_once(' ').map(|(_, r)| r))?;
+    let name: String = rest
+        .chars()
+        .take_while(|c| c.is_alphanumeric() || *c == '_')
+        .collect();
+    (!name.is_empty()).then_some(name)
+}
+
+/// The units of printed Core W `core` a `mark` line stands before, each once a mark (a function
+/// by its name, a clause by its op's, indented), and the name of every top-level function.
+fn marked_units(core: &str, mark: &str) -> (Vec<String>, Vec<String>) {
+    let lines: Vec<&str> = core.lines().collect();
+    let mut marked = Vec::new();
+    for (i, l) in lines.iter().enumerate() {
+        if l.trim() == mark
+            && let Some(name) = lines.get(i + 1).and_then(|d| unit_name(d))
+        {
+            let indent = &l[..l.len() - l.trim_start().len()];
+            marked.push(format!("{indent}{name}"));
+        }
+    }
+    let fns = (lines.iter())
+        .filter(|l| !l.starts_with(' ') && (l.contains("fn ")))
+        .filter_map(|l| {
+            let t = l.strip_prefix("pub ").unwrap_or(l);
+            let t = t.strip_prefix("const ").unwrap_or(t);
+            t.starts_with("fn ").then(|| unit_name(t)).flatten()
+        })
+        .collect();
+    (marked, fns)
+}
+
+/// How many units of printed Core W `core` carry `mark` but no row instance.
+fn had_units(core: &str, mark: &str) -> usize {
+    let (marked, _) = marked_units(core, mark);
+    marked.iter().filter(|u| !u.contains("__row_")).count()
+}
+
 // ---------------------------------------------------------------- bound monotonicity
 
 static WIDENED: AtomicUsize = AtomicUsize::new(0);
@@ -4179,7 +4381,13 @@ const CORPUS_PROPS: [(&str, CorpusProp); 11] = [
 
 /// A property's count of what it transformed, judged once every case of the property ran:
 /// (property, count, least, what it counts).
-static COUNTS: [(&str, &AtomicUsize, usize, &str); 5] = [
+static COUNTS: [(&str, &AtomicUsize, usize, &str); 6] = [
+    (
+        "inline_hints_change_nothing_but_themselves",
+        &HINTED,
+        200,
+        "functions and clauses hinted",
+    ),
     (
         "handler_substitution_keeps_diagnostics",
         &SUBSTITUTED,
@@ -4220,6 +4428,8 @@ enum Job {
     SurfaceOrder(PathBuf, bool),
     /// `annotating_inferred_let_types_keeps_verdict` of a surface program.
     Annotate(PathBuf),
+    /// `inline_hints_change_nothing_but_themselves` of a surface program.
+    Hinted(PathBuf),
     /// `hand_instantiation_keeps_accepted_verdict` of a generated program.
     Instantiate(u64),
     /// `widening_a_bound_keeps_acceptance` of a generated program.
@@ -4295,6 +4505,14 @@ fn main() -> ExitCode {
             Job::Annotate(path),
         );
     }
+    for path in hinted_files() {
+        let subject = rel(&path);
+        push(
+            "inline_hints_change_nothing_but_themselves",
+            &subject,
+            Job::Hinted(path),
+        );
+    }
     for seed in 0..GENERATED {
         let subject = format!("generated/{seed}");
         push(
@@ -4334,6 +4552,7 @@ fn main() -> ExitCode {
         &Job::Corpus(prop, i) => prop(&corpus[i]),
         Job::SurfaceOrder(path, lib) => item_order_keeps_surface_interfaces(path, *lib),
         Job::Annotate(path) => annotating_inferred_let_types_keeps_verdict_surface(path),
+        Job::Hinted(path) => inline_hints_change_nothing_but_themselves(path),
         &Job::Instantiate(seed) => {
             hand_instantiation_keeps_accepted_verdict_generated(generated(seed))
         }

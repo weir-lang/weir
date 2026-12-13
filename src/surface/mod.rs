@@ -145,6 +145,7 @@ named_enum! {
         Unsafe => "S-Unsafe",
         Builtin => "S-Builtin",
         EffectGeneric => "S-EffectGeneric",
+        Inline => "S-Inline",
         UnusedVar => "S-UnusedVar",
         UnusedImport => "S-UnusedImport",
         UnusedMut => "S-UnusedMut",
@@ -192,7 +193,8 @@ impl SRule {
             | SRule::Test
             | SRule::Unsafe
             | SRule::Builtin
-            | SRule::EffectGeneric => true,
+            | SRule::EffectGeneric
+            | SRule::Inline => true,
         }
     }
 }

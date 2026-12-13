@@ -225,6 +225,7 @@ pub(super) fn lower_trait_impl_item(
 
         clauses.push(Clause {
             kind: op.map_or(Kind::Tail, |o| o.kind),
+            inline: m.inline.map(|(h, _)| h),
             op: m.name.name.clone(),
             params: core_params,
             cont: None,
@@ -305,6 +306,7 @@ pub(super) fn lower_handler_item(
 
         clauses.push(Clause {
             kind,
+            inline: cl.inline.map(|(h, _)| h),
             op: cl.op.name.clone(),
             params: core_params,
             cont,
@@ -579,6 +581,8 @@ pub(super) fn opaque_fn(env: &Env, prog: &mut Program, t: &FnTask) -> FnDecl {
         public: fsig.public,
         evaluable: t.ast.evaluable,
         test: false,
+        // Its body is empty and nothing runs it.
+        inline: None,
         name: fsig.name,
         caps: fsig.caps,
         params: fsig.params,

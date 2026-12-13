@@ -18,8 +18,13 @@ const HANDLER_ATTRS: &[&str] = &[
 impl<'s> Parser<'s> {
     pub(super) fn file(&mut self) -> Node {
         let lo = self.all_toks.first().map_or(0, |t| t.lo);
-        while self.is_kw("use") {
+        while self.at_use() {
             self.member(Self::recover_top, |p| {
+                // A hint is the typed view's to refuse (S-Inline), so the rest is judged.
+                let at = p.span();
+                if p.attrs(false)?.iter().any(|&a| a != ItemAttr::Inline) {
+                    return p.err(at, "a `use` takes no attribute");
+                }
                 p.use_decl()?;
                 Ok(SyntaxKind::Use)
             });
@@ -68,36 +73,95 @@ impl<'s> Parser<'s> {
         })
     }
 
-    pub(super) fn item(&mut self) -> PResult<SyntaxKind> {
-        let mut has_on_abort = false;
-        let builtin = self.at_builtin_attr();
-        if builtin {
-            self.builtin_attr()?;
-        } else if self.is_sym(Sym::Hash) && self.word_at(2) == "test" {
-            // On any item: S-Test, not S-Parse, names a misplaced one (systems.md §13.1).
-            self.sub(SyntaxKind::TestAttr, |p| {
+    /// The attributes before an item or a member, `#[…]` each, every one an `ItemAttr` node; the
+    /// kinds written. An item takes any kind; a member (`member`) only an inline hint, and an
+    /// inherent method `#[builtin]` too. A name of no kind, or not taken here, is `S-Parse`
+    /// naming what is; a second `#[test]`, `#[builtin]` or `#[on_abort = …]` is `S-Parse`. A
+    /// misplaced `#[test]` is S-Test's (systems.md §13.1) and every inline hint's place, form
+    /// and number is S-Inline's, both reported after the parse.
+    fn attrs(&mut self, member: bool) -> PResult<Vec<ItemAttr>> {
+        let mut seen = Vec::new();
+        while self.is_sym(Sym::Hash) && self.is_sym_at(1, Sym::LBracket) {
+            let name = self.word_at(2);
+            let taken = ItemAttr::from_name(name)
+                .filter(|a| !member || matches!(a, ItemAttr::Inline | ItemAttr::Builtin));
+            let Some(a) = taken else {
+                self.bump();
+                self.bump();
+                let takes = match member {
+                    false => {
+                        "an item takes `#[test]`, `#[inline]`, `#[inline(always)]`, `#[inline(never)]` or `#[on_abort = f]`"
+                    }
+                    true => {
+                        "a method or a clause takes `#[inline]`, `#[inline(always)]` or `#[inline(never)]`"
+                    }
+                };
+                return match ItemAttr::from_name(name) {
+                    Some(_) => self.err_here(format!("`#[{name}]` is not written here: {takes}")),
+                    None if name.is_empty() => self.expected("an attribute name"),
+                    None => self.err_here(format!("unknown attribute `{name}`: {takes}")),
+                };
+            };
+            if a != ItemAttr::Inline && seen.contains(&a) {
+                let at = self.span();
+                self.bump();
+                self.bump();
+                return self.err(
+                    Span {
+                        lo: at.lo,
+                        ..self.span()
+                    },
+                    format!("`#[{name}]` is written twice: an item takes each attribute once"),
+                );
+            }
+            self.sub(SyntaxKind::ItemAttr, |p| {
                 p.bump();
                 p.expect_sym(Sym::LBracket)?;
-                p.expect_kw("test")?;
+                p.bump_kw();
+                match a {
+                    ItemAttr::OnAbort => {
+                        p.expect_sym(Sym::Assign)?;
+                        p.ident()?;
+                    }
+                    // Any word: the hint's form is S-Inline's (`#[inline(sometimes)]`).
+                    ItemAttr::Inline if p.eat_sym(Sym::LParen) => {
+                        p.ident()?;
+                        p.expect_sym(Sym::RParen)?;
+                    }
+                    _ => {}
+                }
                 p.expect_sym(Sym::RBracket)
             })?;
-        } else if self.is_sym(Sym::Hash) {
-            self.sub(SyntaxKind::OnAbortAttr, |p| {
-                p.bump();
-                p.expect_sym(Sym::LBracket)?;
-                p.expect_kw("on_abort")?;
-                p.expect_sym(Sym::Assign)?;
-                p.ident()?;
-                p.expect_sym(Sym::RBracket)
-            })?;
-            has_on_abort = true;
+            seen.push(a);
         }
+        Ok(seen)
+    }
+
+    /// Whether a `use` starts here, after any attributes.
+    fn at_use(&self) -> bool {
+        let mut n = 0;
+        while self.is_sym_at(n, Sym::Hash) && self.is_sym_at(n + 1, Sym::LBracket) {
+            n += 2;
+            while !self.is_sym_at(n, Sym::RBracket) {
+                if matches!(self.peek_at(n).kind, TokenKind::Eof) {
+                    return false;
+                }
+                n += 1;
+            }
+            n += 1;
+        }
+        self.word_at(n) == "use"
+    }
+
+    pub(super) fn item(&mut self) -> PResult<SyntaxKind> {
+        let attrs = self.attrs(false)?;
+        let builtin = attrs.contains(&ItemAttr::Builtin);
         let public = self.eat_kw("pub");
         // `const fn` (R-Comptime clause 8): the `const` stays in the item's node.
         if self.is_kw("const") && self.word_at(1) == "fn" {
             self.bump_kw();
         }
-        if has_on_abort && !self.is_kw("struct") {
+        if attrs.contains(&ItemAttr::OnAbort) && !self.is_kw("struct") {
             return self.err_here("`#[on_abort = …]` applies only to struct declarations");
         }
         if builtin {
@@ -173,21 +237,6 @@ impl<'s> Parser<'s> {
         Ok(kind)
     }
 
-    /// Whether `#[builtin]` starts here.
-    fn at_builtin_attr(&self) -> bool {
-        self.is_sym(Sym::Hash) && self.is_sym_at(1, Sym::LBracket) && self.word_at(2) == "builtin"
-    }
-
-    /// `#[builtin]`, as an attribute node.
-    fn builtin_attr(&mut self) -> PResult<()> {
-        self.sub(SyntaxKind::BuiltinAttr, |p| {
-            p.bump();
-            p.expect_sym(Sym::LBracket)?;
-            p.expect_kw("builtin")?;
-            p.expect_sym(Sym::RBracket)
-        })
-    }
-
     /// A built-in's declaration after its `fn`: its name, type parameters, parameters (a
     /// receiver when `method`), result and row, and `;` where a body would be.
     fn builtin_fn_decl(&mut self, method: bool) -> PResult<()> {
@@ -232,10 +281,25 @@ impl<'s> Parser<'s> {
         }
         self.members(|p| {
             p.doc_member(Self::recover_stmt, |p| {
+                p.member_attrs(false)?;
                 p.op_decl()?;
                 Ok(SyntaxKind::Op)
             })
         })
+    }
+
+    /// `attrs` before a member that is no inherent method: `#[builtin]` is no attribute of it.
+    fn member_attrs(&mut self, builtin: bool) -> PResult<bool> {
+        let at = self.span();
+        let attrs = self.attrs(true)?;
+        let has = attrs.contains(&ItemAttr::Builtin);
+        if has && !builtin {
+            return self.err(
+                at,
+                "`#[builtin]` declares an item or an inherent method, never this member",
+            );
+        }
+        Ok(has)
     }
 
     /// `default battr+` of an effect, before its body: each one of the six policy attributes,
@@ -634,6 +698,7 @@ impl<'s> Parser<'s> {
         self.opt_row()?;
         self.members(|p| {
             p.doc_member(Self::recover_stmt, |p| {
+                p.member_attrs(false)?;
                 if p.is_kw("finally") {
                     p.finally_decl()?;
                     Ok(SyntaxKind::Finally)
@@ -695,6 +760,7 @@ impl<'s> Parser<'s> {
         self.opt_tparams(TpSite::Plain)?;
         self.members(|p| {
             p.doc_member(Self::recover_stmt, |p| {
+                p.member_attrs(false)?;
                 if p.eat_kw("type") {
                     p.decl_name("associated type")?;
                     p.expect_sym(Sym::Semi)?;
@@ -783,25 +849,23 @@ impl<'s> Parser<'s> {
         }
         self.members(|p| {
             p.doc_member(Self::recover_stmt, |p| {
-                if p.eat_kw("type") {
-                    p.decl_name("associated type")?;
-                    p.expect_sym(Sym::Assign)?;
-                    p.ty()?;
-                    p.expect_sym(Sym::Semi)?;
-                    return Ok(SyntaxKind::AssocType);
-                }
-                let builtin = p.at_builtin_attr();
-                if builtin {
-                    if trait_impl {
-                        return p.err_here("`#[builtin]` declares an inherent method, never a trait impl's");
-                    }
-                    p.builtin_attr()?;
+                let at = p.span();
+                let builtin = p.member_attrs(true)?;
+                if builtin && trait_impl {
+                    return p.err(at, "`#[builtin]` declares an inherent method, never a trait impl's");
                 }
                 if builtin {
                     p.expect_kw("pub")?;
                     p.expect_kw("fn")?;
                     p.builtin_fn_decl(true)?;
                     return Ok(SyntaxKind::ImplMethod);
+                }
+                if p.eat_kw("type") {
+                    p.decl_name("associated type")?;
+                    p.expect_sym(Sym::Assign)?;
+                    p.ty()?;
+                    p.expect_sym(Sym::Semi)?;
+                    return Ok(SyntaxKind::AssocType);
                 }
                 p.eat_kw("pub");
                 if p.is_kw("const") && p.word_at(1) == "fn" {

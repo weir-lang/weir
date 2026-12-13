@@ -295,6 +295,8 @@ module.exports = grammar({
     // ---------------------------------------------------------------- items
 
     use_declaration: $ => seq(
+      // Refused by weir (S-Inline), parsed so its case parses here.
+      repeat($.attribute_item),
       'use',
       choice(
         seq(
@@ -332,6 +334,9 @@ module.exports = grammar({
       $.builtin_function_item,
     ),
 
+    // `#[test]`, `#[builtin]`, `#[on_abort = f]`, `#[inline]`, `#[inline(always)]`,
+    // `#[inline(never)]`, several an item or member (surface.md §3); weir's S-Inline judges a
+    // hint's place and argument, so any word parses here.
     attribute_item: $ => seq(
       '#',
       '[',
@@ -339,6 +344,10 @@ module.exports = grammar({
         alias('test', $.identifier),
         alias('builtin', $.identifier),
         seq(alias('on_abort', $.identifier), '=', field('value', $.identifier)),
+        seq(
+          alias('inline', $.identifier),
+          optional(seq('(', field('argument', $.identifier), ')')),
+        ),
       ),
       ']',
     ),
@@ -346,7 +355,7 @@ module.exports = grammar({
     // `#[builtin] pub type Rc<T>;`: a built-in or prelude type's declaration in std (surface.md
     // §3 "Built-in declarations").
     builtin_type_item: $ => seq(
-      $.attribute_item,
+      repeat1($.attribute_item),
       $.visibility_modifier,
       'type',
       field('name', alias($.identifier, $.type_identifier)),
@@ -357,7 +366,7 @@ module.exports = grammar({
     visibility_modifier: _ => 'pub',
 
     effect_item: $ => seq(
-      optional($.attribute_item),
+      repeat($.attribute_item),
       optional($.visibility_modifier),
       'effect',
       field('name', alias($.identifier, $.type_identifier)),
@@ -374,6 +383,7 @@ module.exports = grammar({
     control_kind: _ => choice(...CONTROL_KINDS),
 
     op_declaration: $ => seq(
+      repeat($.attribute_item),
       optional(field('kind', $.control_kind)),
       'fn',
       field('name', $.identifier),
@@ -397,7 +407,7 @@ module.exports = grammar({
     ),
 
     limit_item: $ => seq(
-      optional($.attribute_item),
+      repeat($.attribute_item),
       optional($.visibility_modifier),
       'limit',
       field('name', $.identifier),
@@ -436,7 +446,7 @@ module.exports = grammar({
     effect_list: $ => seq('{', commaSep($._path), '}'),
 
     const_item: $ => seq(
-      optional($.attribute_item),
+      repeat($.attribute_item),
       optional($.visibility_modifier),
       'const',
       field('name', $.identifier),
@@ -447,7 +457,7 @@ module.exports = grammar({
     ),
 
     struct_item: $ => seq(
-      optional($.attribute_item),
+      repeat($.attribute_item),
       optional($.visibility_modifier),
       'struct',
       field('name', alias($.identifier, $.type_identifier)),
@@ -486,7 +496,7 @@ module.exports = grammar({
     drop_glue: $ => seq('drop', optional($.within_clause), optional($.row), field('body', $.block)),
 
     enum_item: $ => seq(
-      optional($.attribute_item),
+      repeat($.attribute_item),
       optional($.visibility_modifier),
       'enum',
       field('name', alias($.identifier, $.type_identifier)),
@@ -505,7 +515,7 @@ module.exports = grammar({
     ),
 
     function_item: $ => seq(
-      optional($.attribute_item),
+      repeat($.attribute_item),
       optional($.visibility_modifier),
       // `const fn`: another package's `const` may call it (core.md R-Comptime clause 8).
       optional('const'),
@@ -516,7 +526,7 @@ module.exports = grammar({
     // `#[builtin] pub fn …;`: a built-in function's or method's declaration in std, bodiless
     // (surface.md §3 "Built-in declarations").
     builtin_function_item: $ => seq(
-      $.attribute_item,
+      repeat1($.attribute_item),
       $.visibility_modifier,
       $._function_head,
       ';',
@@ -524,6 +534,7 @@ module.exports = grammar({
 
     // A required trait method (surface.md §3 `titem`).
     function_signature_item: $ => seq(
+      repeat($.attribute_item),
       $._function_head,
       ';',
     ),
@@ -609,7 +620,7 @@ module.exports = grammar({
     ),
 
     extern_item: $ => seq(
-      optional($.attribute_item),
+      repeat($.attribute_item),
       optional($.visibility_modifier),
       'extern',
       field('abi', $.string_literal),
@@ -634,7 +645,7 @@ module.exports = grammar({
     extern_link: $ => seq('link', field('symbol', $.string_literal)),
 
     handler_item: $ => seq(
-      optional($.attribute_item),
+      repeat($.attribute_item),
       optional($.visibility_modifier),
       'handler',
       field('name', alias($.identifier, $.type_identifier)),
@@ -664,6 +675,7 @@ module.exports = grammar({
 
     // `[kind] fn op(x, y: T) [cont k] { … }`, or the generic clause `fn _<A, R>(op: Op, args: A) -> R`.
     clause: $ => seq(
+      repeat($.attribute_item),
       optional(field('kind', $.control_kind)),
       'fn',
       field('name', $.identifier),
@@ -682,13 +694,14 @@ module.exports = grammar({
     ),
 
     finally_clause: $ => seq(
+      repeat($.attribute_item),
       'finally',
       optional(seq('[', $.identifier, ']')),
       field('body', $.block),
     ),
 
     trait_item: $ => seq(
-      optional($.attribute_item),
+      repeat($.attribute_item),
       optional($.visibility_modifier),
       'trait',
       field('name', alias($.identifier, $.type_identifier)),
@@ -705,6 +718,7 @@ module.exports = grammar({
     )), '}'),
 
     associated_type: $ => seq(
+      repeat($.attribute_item),
       'type',
       field('name', alias($.identifier, $.type_identifier)),
       optional(seq('=', field('type', $._type))),
@@ -712,11 +726,16 @@ module.exports = grammar({
     ),
 
     // `row E;`: an associated row, which an implementing type fixes (design decision 74).
-    associated_row: $ => seq('row', field('name', alias($.identifier, $.type_identifier)), ';'),
+    associated_row: $ => seq(
+      repeat($.attribute_item),
+      'row',
+      field('name', alias($.identifier, $.type_identifier)),
+      ';',
+    ),
 
     // `impl [<…>] [Name<…>] [Trait<…> for] T { … }` or `… for T = H;` (surface.md §3 `impl`).
     impl_item: $ => seq(
-      optional($.attribute_item),
+      repeat($.attribute_item),
       optional($.visibility_modifier),
       'impl',
       optional(field('type_parameters', $.type_parameters)),

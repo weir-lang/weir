@@ -1289,6 +1289,29 @@ error[S-EffectGeneric]: effect-generic handler `Trace` is no `link` handler
   = the root supplies a foreign effect one handler of that effect
 ```
 
+## S-Inline
+
+From tests/surface/reject/S-inline-const.weir.
+
+```weir
+#[inline(never)]
+const N: Int = 3;
+
+fn main() -> Int {
+    N
+}
+```
+
+```text
+error[S-Inline]: `#[inline(never)]` on a `const`, which is no call
+ --> example.weir:1:1
+  |
+1 | #[inline(never)]
+  | ^^^^^^^^^^^^^^^^
+  = an inline hint goes before a function, a method or a handler clause, each compiled as a call of
+    its own
+```
+
 ## S-Match
 
 From tests/surface/reject/S-match-fact-guard-bound-twice.weir.

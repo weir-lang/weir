@@ -399,6 +399,8 @@ pub fn emit(
         attrs: HandlerAttrs::default(),
         clauses: vec![Clause {
             kind: op_kind,
+            // A closure has no attribute: native code marks every one `alwaysinline`.
+            inline: None,
             op: "call".to_string(),
             params,
             cont: None,

@@ -10,6 +10,7 @@ use crate::common::unused::drop_unused_caps;
 mod align;
 mod float;
 mod holes;
+mod inline;
 
 pub use holes::HOLES;
 pub mod io;
@@ -4447,12 +4448,17 @@ impl<S: Source> Gen<S> {
         // `align(N)` on some of the struct and enum declarations (`align.rs`): their verdicts
         // stay, their values move.
         let p = self.rng.pick(&[0.0, 0.0, 0.3, 0.7]);
-        let mut src = self.aligned_items(&decls, p);
+        let src = self.aligned_items(&decls, p);
+        // Inline hints on some of its functions and clauses (`inline.rs`): their verdicts and
+        // runs stay, their native code's inlining moves.
+        let p = self.rng.pick(&[0.0, 0.0, 0.25, 0.6]);
+        let mut src = self.hinted_items(&src, p);
         let caps: Vec<String> = (ROOT_CAPS.iter())
             .filter(|&&(_, _, exec)| !exec || self.exec_root)
             .map(|&(n, k, _)| format!("{n}: {}", cap_effect(k)))
             .collect();
-        src.push_str(&format!("fn main[{}]() -> Int ", caps.join(", ")));
+        let hint = self.hint(p);
+        src.push_str(&format!("{hint}fn main[{}]() -> Int ", caps.join(", ")));
         if let Some(b) = self.main_bound {
             src.push_str(&format!("within {b} "));
         }

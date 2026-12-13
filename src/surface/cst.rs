@@ -1,6 +1,7 @@
 //! The lossless concrete syntax tree of a surface file: nodes of a kind over tokens (spans of
 //! the source), trivia included.
 
+use super::ast::ItemAttr;
 use super::lex::{DocKind, Token, TokenKind};
 use crate::syntax::{FileId, ItemId, Span};
 
@@ -12,10 +13,9 @@ pub enum SyntaxKind {
     /// `as name` after an imported item or module.
     UseAlias,
     Item,
-    OnAbortAttr,
-    TestAttr,
-    /// `#[builtin]` before a `fn`, a `type` or an inherent method: a built-in's declaration.
-    BuiltinAttr,
+    /// An attribute before an item or a member (`ast::ItemAttr`): `#[test]`, `#[builtin]`,
+    /// `#[on_abort = f]`, `#[inline]`, `#[inline(always)]` or `#[inline(never)]`.
+    ItemAttr,
     /// `#[builtin] type Name<…>;`: a built-in type's declaration.
     BuiltinType,
     Effect,
@@ -284,15 +284,30 @@ impl Node {
         })
     }
 
-    /// The `///` lines the parser placed before this member's first token (surface.md §15), in
-    /// order: its doc comment's tokens.
+    /// The `///` lines the parser placed before this member's first token other than its
+    /// attributes' (surface.md §15), in order: its doc comment's tokens, written before its
+    /// attributes, between them or after them.
     pub fn doc_tokens(&self) -> impl Iterator<Item = &Token> {
         (self.children.iter())
             .map_while(|c| match c {
-                Child::Token(t) if t.is_trivia() => Some(t),
+                Child::Token(t) if t.is_trivia() => Some(Some(t)),
+                Child::Node(n) if n.kind == SyntaxKind::ItemAttr => Some(None),
                 _ => None,
             })
+            .flatten()
             .filter(|t| t.kind == TokenKind::Doc(DocKind::Outer))
+    }
+
+    /// The attributes this member is written with (`SyntaxKind::ItemAttr` children), each with
+    /// its kind as `src` names it; one the parser took for no kind is left out.
+    pub fn attrs<'n>(&'n self, src: &'n str) -> impl Iterator<Item = (ItemAttr, &'n Node)> {
+        (self.child_nodes_of(SyntaxKind::ItemAttr))
+            .filter_map(move |a| Some((ItemAttr::from_name(a.tokens().nth(2)?.text(src))?, a)))
+    }
+
+    /// Whether this member is written with attribute `a`.
+    pub fn has_attr(&self, src: &str, a: ItemAttr) -> bool {
+        self.attrs(src).any(|(k, _)| k == a)
     }
 
     /// The `//!` lines of a file's tree before its first `use` or item: its module doc's tokens.

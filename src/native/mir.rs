@@ -1258,14 +1258,39 @@ impl FnShape {
     }
 }
 
-/// Whether a function is inlined at every call, at none, or as LLVM decides.
+/// Whether a function is inlined at every call, at none, or as LLVM decides, with or without a
+/// hint. Lowering marks its own units by size and speed, never for correctness; a user's
+/// `#[inline…]` replaces that mark both ways (`From<InlineHint>`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Inline {
     Auto,
+    /// LLVM `inlinehint`: its threshold raised (225 to 325 at `-O2`), no more.
+    Hint,
     /// LLVM `alwaysinline`.
     Always,
     /// LLVM `noinline`.
     Never,
+}
+
+impl From<crate::syntax::InlineHint> for Inline {
+    fn from(h: crate::syntax::InlineHint) -> Self {
+        use crate::syntax::InlineHint;
+        match h {
+            InlineHint::Hint => Inline::Hint,
+            InlineHint::Always => Inline::Always,
+            InlineHint::Never => Inline::Never,
+        }
+    }
+}
+
+/// A unit lowered from a function or clause: its symbol, the function or clause (`f`, `H.op`,
+/// named as the program writes it) and where it is declared, and its hint if any.
+#[derive(Clone, Debug)]
+pub struct Origin {
+    pub sym: String,
+    pub item: String,
+    pub at: Span,
+    pub hint: Option<crate::syntax::InlineHint>,
 }
 
 /// What the lowering made a function for, as the frame pass needs it (`frame::lay_out_frames`):
@@ -1823,6 +1848,8 @@ pub struct MirProgram {
     pub foreign: Vec<ForeignDecl>,
     /// The root authority the lowered device ops add up to (systems.md §26.2).
     pub authority: super::confine::Authority,
+    /// Every unit lowered from a function or clause, in the order lowered.
+    pub origins: Vec<Origin>,
 }
 
 /// A C function a linked extern calls: its symbol, result and parameters.

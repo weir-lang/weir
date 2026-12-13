@@ -79,8 +79,14 @@ fn first_error(an: &Analysis) -> String {
     })
 }
 
+/// Whether the file at `path` is std's: an embedded one, its read-only copy, or a file of a
+/// package named `std` (the checkout's `std/`).
+pub(super) fn in_std(path: &str) -> bool {
+    stdlib::is_std(Path::new(path)) || package_of(path).is_some_and(|p| p.1 == stdlib::NAME)
+}
+
 /// The root, canonical, and the name of the package the file at `path` is in.
-fn package_of(path: &str) -> Option<(PathBuf, String)> {
+pub(super) fn package_of(path: &str) -> Option<(PathBuf, String)> {
     let dir = Path::new(path).parent().unwrap_or(Path::new(""));
     let site = package::site(dir).ok()??;
     Some((site.canon, site.package.name))
@@ -130,7 +136,7 @@ fn subject(prog: &Program, doc: &DocEntry, line0: u32, col0: u32) -> Result<Subj
     };
     let path = sm.name(declared.file);
     let package = package_of(path);
-    if stdlib::is_std(Path::new(path)) || package.as_ref().is_some_and(|p| p.1 == stdlib::NAME) {
+    if in_std(path) {
         return Err(format!("`{old}` is declared in std, which is read-only"));
     }
     if package.map(|p| p.0) != package_of(&doc.path).map(|p| p.0) {

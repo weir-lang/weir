@@ -4,7 +4,124 @@
 
 use super::*;
 
+/// An attribute `#[…]` before an item or a handler clause; where each may stand is its caller's
+/// check.
+enum Attr {
+    Test,
+    OnAbort(String),
+    Inline(InlineHint),
+}
+
+impl Attr {
+    /// The attribute as written up to `]`, which a message names.
+    fn kind(&self) -> &'static str {
+        match self {
+            Attr::Test => "#[test]",
+            Attr::OnAbort(_) => "#[on_abort = …]",
+            Attr::Inline(_) => "an inline hint",
+        }
+    }
+}
+
 impl Parser {
+    /// The `#[…]` attributes before an item or a clause, each with its span: several, each kind
+    /// at most once (decision 3964's loop).
+    fn attrs(&mut self) -> PResult<Vec<(Attr, Span)>> {
+        let mut out: Vec<(Attr, Span)> = Vec::new();
+        while self.is_sym(Sym::Hash) {
+            let at = self.span();
+            self.bump();
+            self.expect_sym(Sym::LBracket)?;
+            let a = match self.word() {
+                "test" => {
+                    self.bump();
+                    Attr::Test
+                }
+                "on_abort" => {
+                    self.bump();
+                    self.expect_sym(Sym::Assign)?;
+                    Attr::OnAbort(self.named(NameRole::Ref)?)
+                }
+                "inline" => {
+                    self.bump();
+                    Attr::Inline(self.inline_arg()?)
+                }
+                _ => {
+                    return self.expected(
+                        "an attribute: `test`, `inline`, `inline(always)`, `inline(never)` or `on_abort = f`",
+                    );
+                }
+            };
+            self.expect_sym(Sym::RBracket)?;
+            let span = self.close(at);
+            if out.iter().any(|(b, _)| b.kind() == a.kind()) {
+                let msg = match a {
+                    Attr::Inline(_) => "a second inline hint: an item or clause takes one of \
+                                        `#[inline]`, `#[inline(always)]` and `#[inline(never)]`; \
+                                        keep the one you mean"
+                        .to_string(),
+                    _ => format!("`{}` is written twice: remove one", a.kind()),
+                };
+                return fail(span, msg);
+            }
+            out.push((a, span));
+        }
+        Ok(out)
+    }
+
+    /// Why hint `h`, before the item at the current token, is in the wrong place, if it is: a
+    /// hint marks a function native code compiles, or a clause.
+    fn misplaced_hint(&self, h: InlineHint) -> Option<String> {
+        let attr = format!("#[{}]", h.name());
+        let mut at = usize::from(self.is_kw("pub"));
+        let word = |n: usize| match self.peek_at(n) {
+            Tok::Ident(w) => w.as_str(),
+            _ => "",
+        };
+        if word(at) == "const" && word(at + 1) == "fn" {
+            at += 1;
+        }
+        Some(match word(at) {
+            _ if *self.peek_at(at) == Tok::Eof => format!(
+                "an inline hint marks the function after it, and none follows: remove `{attr}`"
+            ),
+            "extern" => format!(
+                "an `extern` function takes no inline hint: its body is the interpreter's model, \
+                 which a linked build replaces with the foreign function, so a hint would hold \
+                 in one build and not in another; remove `{attr}`"
+            ),
+            w @ ("effect" | "limit" | "struct" | "enum" | "handler" | "const" | "canon") => {
+                let article = if w.starts_with('e') { "an" } else { "a" };
+                format!(
+                    "an inline hint marks a function or a handler clause, not {article} `{w}` \
+                     item: remove `{attr}`"
+                )
+            }
+            // A function; or no item, whose own error says what is expected.
+            _ => return None,
+        })
+    }
+
+    /// What follows `inline` in a hint: nothing, `(always)` or `(never)`.
+    fn inline_arg(&mut self) -> PResult<InlineHint> {
+        if !self.eat_sym(Sym::LParen) {
+            return Ok(InlineHint::Hint);
+        }
+        let hint = match self.word() {
+            "always" => InlineHint::Always,
+            "never" => InlineHint::Never,
+            _ => {
+                return self.err(
+                    "`inline` takes `always` or `never` in parentheses: write `#[inline]`, \
+                     `#[inline(always)]` or `#[inline(never)]`",
+                );
+            }
+        };
+        self.bump();
+        self.expect_sym(Sym::RParen)?;
+        Ok(hint)
+    }
+
     fn struct_decl(&mut self, on_abort: Option<String>, start: Span) -> PResult<StructDecl> {
         let name = self.decl_name("struct", NameRole::Decl)?;
         let shown = self.shown_name()?;
@@ -193,6 +310,33 @@ impl Parser {
                 }
                 continue;
             }
+            let mut inline = None;
+            for (a, span) in self.attrs()? {
+                let Attr::Inline(h) = a else {
+                    let msg = "a handler clause takes no attribute but an inline hint: \
+                               `#[inline]`, `#[inline(always)]` or `#[inline(never)]`";
+                    return fail(span, msg);
+                };
+                if self.is_kw("finally") {
+                    let msg = format!(
+                        "an inline hint marks a handler clause, not a `finally` block: remove \
+                         `#[{}]`",
+                        h.name()
+                    );
+                    return fail(span, msg);
+                }
+                inline = Some((h, span));
+            }
+            if let Some((h, span)) = inline
+                && self.is_sym(Sym::RBrace)
+            {
+                let msg = format!(
+                    "an inline hint marks the clause after it, and none follows: remove `#[{}]`",
+                    h.name()
+                );
+                return fail(span, msg);
+            }
+            let inline = inline.map(|(h, _)| h);
             if !matches!(self.peek(), Tok::Ident(_)) {
                 return self.expected("a clause, `finally` or `}`");
             }
@@ -207,6 +351,7 @@ impl Parser {
             let body = self.block()?;
             clauses.push(Clause {
                 kind,
+                inline,
                 op,
                 params,
                 cont,
@@ -301,8 +446,22 @@ impl Parser {
         let bound: HashMap<&str, &str> = (prog.uses.iter().flat_map(|u| &u.items))
             .map(|i| (i.name.as_str(), i.core.as_str()))
             .collect();
-        for (t, _) in &mut self.toks[self.pos..] {
-            if let Tok::Ident(s) = t
+        let toks = &mut self.toks[self.pos..];
+        let is = |t: &Tok, s: Sym| *t == Tok::Sym(s);
+        for i in 0..toks.len() {
+            // An attribute's word and a hint's argument name no item (`#[test]`,
+            // `#[inline(never)]`); `#[on_abort = f]`'s `f` does.
+            let attr_word =
+                i >= 2 && is(&toks[i - 1].0, Sym::LBracket) && is(&toks[i - 2].0, Sym::Hash);
+            let hint_arg = i >= 4
+                && is(&toks[i - 1].0, Sym::LParen)
+                && matches!(&toks[i - 2].0, Tok::Ident(w) if w == "inline")
+                && is(&toks[i - 3].0, Sym::LBracket)
+                && is(&toks[i - 4].0, Sym::Hash);
+            if attr_word || hint_arg {
+                continue;
+            }
+            if let Tok::Ident(s) = &mut toks[i].0
                 && let Some(core) = bound.get(s.as_str())
             {
                 *s = (*core).to_string();
@@ -320,28 +479,37 @@ impl Parser {
         }
         while *self.peek() != Tok::Eof {
             self.begin_item();
-            let start = self.span();
+            let mut start = self.span();
             let mut on_abort = None;
             let mut test = false;
-            if self.eat_sym(Sym::Hash) {
-                self.expect_sym(Sym::LBracket)?;
-                if self.eat_kw("test") {
-                    self.expect_sym(Sym::RBracket)?;
-                    if !self.is_kw("fn") {
+            let mut inline = None;
+            for (a, span) in self.attrs()? {
+                match a {
+                    Attr::Test if !self.is_kw("fn") => {
                         return self.err("`#[test]` applies only to non-`pub` functions");
                     }
-                    test = true;
-                } else {
-                    self.expect_kw("on_abort")?;
-                    self.expect_sym(Sym::Assign)?;
-                    on_abort = Some(self.named(NameRole::Ref)?);
-                    self.expect_sym(Sym::RBracket)?;
-                    if !self.is_kw("struct") {
+                    Attr::Test => test = true,
+                    Attr::OnAbort(_) if !self.is_kw("struct") => {
                         return self.err("`#[on_abort = …]` applies only to struct declarations");
                     }
+                    Attr::OnAbort(g) => on_abort = Some(g),
+                    Attr::Inline(h) => inline = Some((h, span)),
                 }
             }
+            if let Some((h, span)) = inline {
+                if let Some(msg) = self.misplaced_hint(h) {
+                    return fail(span, msg);
+                }
+                // The hint is no part of the item's text: adding or removing one moves none of
+                // its spans, so the check memo reuses every check across the edit.
+                self.reanchor();
+                start = self.span();
+            }
             let public = self.eat_kw("pub");
+            if public && self.is_sym(Sym::Hash) {
+                return self
+                    .err("an attribute comes before `pub`, not after it: move it before `pub`");
+            }
             let marked =
                 self.is_kw("const") && matches!(self.peek_at(1), Tok::Ident(w) if w == "fn");
             let evaluable = match self.eat(marked) {
@@ -418,9 +586,11 @@ impl Parser {
                 ItemKw::Limit => prog.limits.push(self.limit_item(start)?),
                 ItemKw::Struct => prog.structs.push(self.struct_decl(on_abort, start)?),
                 ItemKw::Enum => prog.enums.push(self.enum_decl(start)?),
-                ItemKw::Fn => prog
-                    .fns
-                    .push(self.fn_decl((public, evaluable), test, start)?),
+                ItemKw::Fn => {
+                    let mut f = self.fn_decl((public, evaluable), test, start)?;
+                    f.inline = inline.map(|(h, _)| h);
+                    prog.fns.push(f)
+                }
                 ItemKw::Extern => prog.externs.push(self.extern_decl(start)?),
                 ItemKw::Handler => prog.handlers.push(self.handler_decl(start)?),
                 ItemKw::Canon => prog.canons.push(self.canon_decl(start)?),
@@ -624,6 +794,7 @@ impl Parser {
             public,
             evaluable,
             test,
+            inline: None,
             name,
             caps,
             params,

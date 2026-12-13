@@ -1,6 +1,7 @@
 //! `weir fmt`'s invariants (surface.md §14), shared by `tests/fmt.rs`, `tests/fmt_widths.rs`
-//! and the AFL text target: idempotent, no token changed but a list's trailing comma, every
-//! comment kept in order, and the meaning (the elaborated Core W, the verdict and the rules
+//! and the AFL text target: idempotent, no token changed but a list's trailing comma and the
+//! order of a member's attributes, every comment kept in order, and the meaning (the elaborated
+//! Core W, the verdict and the rules
 //! reported) preserved; and the repository's `.weir` files they hold over.
 
 use std::collections::BTreeMap;
@@ -13,17 +14,29 @@ use weir::surface::format::{diff, format, format_width};
 use weir::surface::lex::{Sym, TokenKind, lex};
 use weir::syntax::FileId;
 
+/// Whether trivia `text` is a comment other than a doc comment, which `weir fmt` never moves
+/// past a token.
+fn plain_comment(text: &str) -> bool {
+    (text.starts_with("//") || text.starts_with("/*"))
+        && !(text.starts_with("///") && !text.starts_with("////"))
+}
+
 /// The non-trivia tokens, without the commas a list may drop or add before its closer (or, in a
-/// row, before the body's `{`), and the comments, each with trailing whitespace removed.
+/// row, before the body's `{`) and with each run of attributes holding no plain comment in one
+/// order (`weir fmt` sorts a member's), and the comments, each with trailing whitespace removed.
 fn tokens_and_comments(src: &str) -> (Vec<String>, Vec<String>) {
     let (toks, _) = lex(FileId::ENTRY, src);
     let mut out: Vec<String> = Vec::new();
+    // Whether a plain comment comes before each token of `out`.
+    let mut after_comment: Vec<bool> = Vec::new();
     let mut comments = Vec::new();
+    let mut pending = false;
     for t in &toks {
         if t.is_trivia() {
             if t.text(src).starts_with("//") {
                 comments.push(t.text(src).trim_end().to_string());
             }
+            pending |= plain_comment(t.text(src));
             continue;
         }
         if matches!(
@@ -42,8 +55,89 @@ fn tokens_and_comments(src: &str) -> (Vec<String>, Vec<String>) {
             out.pop();
         }
         out.push(t.text(src).to_string());
+        after_comment.push(std::mem::take(&mut pending));
     }
-    (out, comments)
+    let mut sorted = Vec::with_capacity(out.len());
+    for (run, plain) in attribute_runs(&out, &after_comment) {
+        match run {
+            Run::Token(t) => sorted.push(t.clone()),
+            Run::Attrs(mut attrs) => {
+                // A plain comment inside the run (or before what follows it) keeps it as written.
+                if !plain {
+                    attrs.sort();
+                }
+                sorted.extend(attrs.concat());
+            }
+        }
+    }
+    (sorted, comments)
+}
+
+/// A token, or a run of adjacent attributes (`#` `[` … `]`), each its tokens.
+enum Run<'a> {
+    Token(&'a String),
+    Attrs(Vec<&'a [String]>),
+}
+
+/// `toks` as tokens and attribute runs, each with whether a plain comment lies inside the run or
+/// before the token after it (`after_comment[i]`: one comes before token `i`).
+fn attribute_runs<'a>(toks: &'a [String], after_comment: &[bool]) -> Vec<(Run<'a>, bool)> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < toks.len() {
+        let start = i;
+        let mut run: Vec<&[String]> = Vec::new();
+        while toks.get(i).is_some_and(|t| t == "#") && toks.get(i + 1).is_some_and(|t| t == "[") {
+            let len = toks[i..]
+                .iter()
+                .position(|t| t == "]")
+                .map_or(toks.len() - i, |p| p + 1);
+            run.push(&toks[i..i + len]);
+            i += len;
+        }
+        if run.is_empty() {
+            out.push((Run::Token(&toks[i]), false));
+            i += 1;
+            continue;
+        }
+        let end = (i + 1).min(toks.len());
+        let plain = after_comment[start + 1..end].iter().any(|&c| c);
+        out.push((Run::Attrs(run), plain));
+    }
+    out
+}
+
+/// Why formatted text `out` writes a run of attributes holding no plain comment out of `weir
+/// fmt`'s order (`ItemAttr`'s: `test`, `builtin`, `on_abort`, then the inline hint).
+fn attribute_order(out: &str) -> Result<(), String> {
+    let (toks, _) = lex(FileId::ENTRY, out);
+    let mut texts = Vec::new();
+    let mut after_comment = Vec::new();
+    let mut pending = false;
+    for t in &toks {
+        if t.is_trivia() {
+            pending |= plain_comment(t.text(out));
+        } else {
+            texts.push(t.text(out).to_string());
+            after_comment.push(std::mem::take(&mut pending));
+        }
+    }
+    let rank = |a: &[String]| {
+        let name = a.get(2).map_or("", String::as_str);
+        weir::surface::ast::ItemAttr::from_name(name)
+    };
+    for (run, plain) in attribute_runs(&texts, &after_comment) {
+        if let Run::Attrs(attrs) = run
+            && !plain
+            && !attrs.is_sorted_by_key(|a| rank(a))
+        {
+            return Err(format!(
+                "attributes out of order: {}",
+                attrs.concat().join("")
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// What `weir elaborate` prints of an analysis (positions are not printed), or its surface
@@ -128,6 +222,7 @@ pub fn breaks(path: &str, src: &str, loader: &dyn Loader) -> Result<Option<bool>
     if let Some(d) = diff("formatted", "reformatted", &out, &again) {
         return Err(format!("not idempotent:\n{d}"));
     }
+    attribute_order(&out)?;
     if out == src {
         return Ok(Some(true));
     }

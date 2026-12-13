@@ -560,6 +560,7 @@ pub fn lower<'a>(idx: &'a Index<'_>, sources: &'a SourceMap, entry: &str) -> Res
         with_names: HashMap::new(),
         with_jumps: HashMap::new(),
         authority: Default::default(),
+        origins: Vec::new(),
     };
     let main_decl = idx
         .fn_decl(entry)
@@ -702,6 +703,7 @@ pub fn lower<'a>(idx: &'a Index<'_>, sources: &'a SourceMap, entry: &str) -> Res
         instances,
         reached,
         authority: cx.authority,
+        origins: cx.origins,
     })
 }
 
@@ -726,6 +728,11 @@ impl LowerCtx<'_, '_> {
             }
         }
         out
+    }
+
+    /// An item's name as its program writes it: a surface path for an elaborated item.
+    fn shown<'n>(&'n self, core: &'n str) -> &'n str {
+        self.sources.surface_name(core).unwrap_or(core)
     }
 
     /// How a refusal names the function or clause instance `sym`; one the lowering made for no
@@ -1021,6 +1028,8 @@ struct LowerCtx<'a, 'p> {
     /// The classes of the device ops lowered so far (`FnBuilder::device_operands`): the root
     /// authority `weir build --confine` has the kernel enforce (systems.md §26.2).
     authority: crate::native::confine::Authority,
+    /// The units lowered from functions and clauses (`MirProgram::origins`).
+    origins: Vec<mir::Origin>,
 }
 
 /// The functions whose `MAY_STEP` is not settled yet: each calls (fallibly) a function still
@@ -1578,10 +1587,18 @@ impl<'a, 'p> LowerCtx<'a, 'p> {
         let tsub = subst_for(&f.tparams, &key_targs);
         let ret_sub = f.ret.subst_ty(&tsub);
         let ret_mty = self.mir_ty(&ret_sub, f.ret_span)?;
+        // Every instance takes the declaration's hint: no syntax names one instance.
+        self.origins.push(mir::Origin {
+            sym: sym.clone(),
+            item: self.shown(&f.name).to_string(),
+            at: f.span,
+            hint: f.inline,
+        });
         let env = UnitEnv {
             at: f.span,
             tmpl_scope: Some(scope),
             features: self.caps_features(caps),
+            inline: f.inline.map_or(Inline::Auto, Inline::from),
             ty_subst: subst_for(&f.tparams, targs),
             reg_subst: spec.reg_args.into_iter().collect(),
             frame_cap: frame_at.map(|i| caps[i].clone()),
@@ -1698,10 +1715,17 @@ impl<'a, 'p> LowerCtx<'a, 'p> {
         let prelude_terminal =
             cl.kind == Kind::Terminal && cl.span.file == crate::syntax::FileId::Prelude;
         let in_place = self.kinds.in_place(cl);
-        let inline = if self.kinds.kind(cl) == Kind::Tail || prelude_terminal {
-            Inline::Always
-        } else {
-            Inline::Auto
+        self.origins.push(mir::Origin {
+            sym: sym.clone(),
+            item: format!("{}.{}", self.shown(&decl.name), cl.op),
+            at: cl.span,
+            hint: cl.inline,
+        });
+        // A user's hint replaces that default both ways: `never` keeps a `tail` clause a call.
+        let inline = match cl.inline {
+            Some(hint) => Inline::from(hint),
+            None if self.kinds.kind(cl) == Kind::Tail || prelude_terminal => Inline::Always,
+            None => Inline::Auto,
         };
         let env = UnitEnv {
             at: cl.span,

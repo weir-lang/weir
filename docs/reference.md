@@ -53,6 +53,7 @@ No word is reserved by the lexer: the parser recognises each word below where it
 | reserved names | `self` (a method's receiver, a handler's state), `Self` (the type of an `impl` or trait), `abort` and `event` (built-in forms written as calls), `_` |
 | declarations | `const` `effect` `enum` `extern` `fn` `handler` `impl` `limit` `pub` `struct` `trait` `type` `use` |
 | inside declarations | `cont` `default` `drop` `else` `ensures` `finally` `from` `in` `invariant` `link` `mut` `on_abort` `out` `requires` `reserve` `where` |
+| attributes (§5.10) | `test` `builtin` `on_abort` `inline` `always` `never` |
 | control kinds (§6.2) | `tail` `fallible` `raise` `terminal` `linear` `once` |
 | type attributes and bounds (§5.2, §5.9) | `copy` `forget` `destruct` `linear` `fix` `affine` `align` `owned` `portable` `drops` `reflect` |
 | handler and capability attributes (§6.6) | `shared` `strict` `cross` `link` `model` `portable` `any` `migrates` `local` `quiet` `unpinned` `movable` `terminates` `inside` `captures` `held` `keep` `row` |
@@ -1376,7 +1377,9 @@ fn main() -> Int with Alloc {
 
 ```ebnf
 file = use* item* ;
-item = [ "#[" "test" "]" ] [ "pub" ] ( fn | struct | enum | impl | trait | const | effect | handler | limit | extern ) ;
+item = attr* [ "pub" ] ( fn | struct | enum | impl | trait | const | effect | handler | limit | extern ) ;
+attr = "#[" ( "test" | "on_abort" "=" name ) "]" | hint ;   (* §5.10; each kind once *)
+hint = "#[" "inline" [ "(" ( "always" | "never" ) ")" ] "]" ;   (* before a `fn`, a method or a clause (§5.10) *)
 ```
 
 Items may appear in any order and refer to each other freely. `pub` makes an item visible to other modules (§8). `effect`, `handler` and `bound` are §6; `use` is §8; `extern "C" fn` declares a C function and is taught in the tutorial's lesson 19. `extern "C" fn f(…) -> T link "sym" { model }` is a **linked extern**: `weir build` calls the C symbol `sym` (libc and libm are linked; another library by `weir build --link-lib <name>`), and `weir check`, `weir run`, `weir explore` and the playground judge and run the block as its model. It is pure: `link` declares its row `{}`, a trust assertion (so `unsafe` in a package module, S-Unsafe), and it takes integers, floats, `Bool`, `Str` (`const char *`), `&`/`&mut`/`Ptr<T>` of integers, floats, `[u8; N]`, arrays of those or such pointers, an `Option` of such a pointer (C's null for `None`), and views `&[u8]`/`&[T]` of numbers, which C receives as two arguments, the address then the length; it returns an integer, a float, `Bool`, `()`, a `Ptr<T> in foreign` or an `Option` of one (`None` for null) (W-Link). `weir bind` writes such externs from C headers and checks committed ones against them (docs/commands.md).
@@ -1767,7 +1770,7 @@ A drop block's capabilities are resolved by effect, not position: each takes the
 
 ```ebnf
 impl   = "impl" [ tparams ] ty "{" ( [ "pub" ] ( method | const ) )* "}" ;
-method = "fn" name [ tparams ] "(" [ recv [ "," ] ] param,* ")" [ "->" ty ] [ "within" bexpr ] [ row ] [ requires ] [ ensures ] [ where ] block ;
+method = [ hint ] "fn" name [ tparams ] "(" [ recv [ "," ] ] param,* ")" [ "->" ty ] [ "within" bexpr ] [ row ] [ requires ] [ ensures ] [ where ] block ;
 recv   = "self" | "&" "self" | "&" "mut" "self" ;
 ```
 
@@ -1834,7 +1837,8 @@ fn main() -> Int {
 
 ```ebnf
 trait = "trait" Name [ tparams ] "{" titem* "}" ;
-titem = "fn" name [ tparams ] "(" [ recv [ "," ] ] param,* ")" [ "->" ty ] [ "within" bexpr ] [ row ] ( [ ensures ] ";" | block )
+titem = "fn" name [ tparams ] "(" [ recv [ "," ] ] param,* ")" [ "->" ty ] [ "within" bexpr ] [ row ] [ ensures ] ";"
+      | [ hint ] "fn" name [ tparams ] "(" [ recv [ "," ] ] param,* ")" [ "->" ty ] [ "within" bexpr ] [ row ] block    (* a provided method *)
       | "type" Name ";" | "row" Name ";" | "const" NAME ":" ty [ "=" expr ] ";" ;    (* at most one `row` *)
 trait_impl = "impl" [ tparams ] qname [ targs ] "for" ty "{" ( method | "type" Name "=" ty ";" | const )* "}"
            | "impl" Name [ tparams ] qname [ targs ] "for" ty "{" method* "}"   (* a named impl: a derive *)
@@ -1956,7 +1960,7 @@ Within a package, a `const` may call any of the package's functions whose row th
 
 A `const` named `_` is a compile-time check [from Rust: `const _: () = assert!(…);`]: `const _: Unit = examples();` evaluates `examples()` as every `const` is evaluated, under `weir check` (`--lib` too), `weir run`, `weir test` (in a package, of every module) and `weir build`, so an initialiser that panics stops the program with `error[R-Comptime]` (idioms.md §26). Nothing can name it: a module declares any number of them, `_` in an expression is `S-Name` (`` `_` is not in scope ``), and `pub const _` and a `const _` in an `impl` or a trait are `S-Name`. It is a root of `S-UnusedItem`'s reach (§11), so what it calls is used. A named `const` nothing reads is evaluated all the same, and `S-UnusedItem` reports it with a help line to name it `_` when it is such a check.
 
-Weir has two attributes. `#[test]` before a private `fn` with no parameters and no result marks a test: `weir test file.weir` runs each one as a program of its own, and a test passes when it returns. Like `main`, a test's row may name only what the root supplies (§9.4). `std::test` has `assert`, `assert_eq`, `assert_ne`, `expect_panic` and the forms §12 lists; a failing `assert_eq(a, b)` halts `"assert_eq failed: left <a>, right <b>"`, each value as `std::debug::Debug` shows it (Rust's `{:?}`), and its row is `Panic, Free`. `#[on_abort = f]` before a `linear` struct names the function that consumes a value when an abort unwinds past it (§3.12). The lines closing this program are what `weir test` prints.
+An attribute, `#[…]` on its own line, goes before an item, each kind at most once; std's own `#[builtin]` declares what the compiler implements (§10), and the others are these. `#[test]` before a private `fn` with no parameters and no result marks a test: `weir test file.weir` runs each one as a program of its own, and a test passes when it returns. Like `main`, a test's row may name only what the root supplies (§9.4). `std::test` has `assert`, `assert_eq`, `assert_ne`, `expect_panic` and the forms §12 lists; a failing `assert_eq(a, b)` halts `"assert_eq failed: left <a>, right <b>"`, each value as `std::debug::Debug` shows it (Rust's `{:?}`), and its row is `Panic, Free`. `#[on_abort = f]` before a `linear` struct names the function that consumes a value when an abort unwinds past it (§3.12). The lines closing this program are what `weir test` prints.
 
 ```weir
 use std::test::{assert, assert_eq};
@@ -1987,6 +1991,38 @@ fn fails() with Panic {
 //>   outcome: halt "square(1) is not 2" at 21:5
 //>   trace: fatal:square(1) is not 2
 //> 2 tests: 1 passed, 1 failed
+```
+
+An *inline hint* before a function, a method or a handler's clause asks `weir build` to inline its calls [from Rust]: `#[inline]` where the optimiser finds it worth it, a little more readily than unhinted, `#[inline(always)]` at every call and `#[inline(never)]` at none. It is a hint, never a requirement, and nothing but native code reads it: the program checks, runs, explores and tests alike with it or without it, and it is no part of an interface (`weir doc` does not show it). A generic function's hint holds for every instance, and a trait's provided method's for every type's call of it. A hint anywhere else is `error[S-Inline]`, whose message says why: on a struct, an enum, a `const`, an effect, a handler, a trait, an `impl` block or a `use`, which are no calls; on an `extern` function, whose body stands for C code a build may link in its place; on a trait method with no body; twice; or with another argument than `always` or `never`. Measure before keeping one: a hint that makes one caller faster can make another slower.
+
+```weir
+effect Ask {
+    fn get() -> Int;
+}
+
+handler Seven for Ask {
+    #[inline(always)]
+    fn get() {
+        7
+    }
+}
+
+#[inline]
+fn square(x: Int) -> Int with Panic {
+    x * x
+}
+
+#[inline(never)]
+fn cold(x: Int) -> Int {
+    x +% 1
+}
+
+fn main() -> Int with Panic {
+    square(with Seven { get() }) + cold(1)
+}
+
+//> outcome: value 51
+//> trace:
 ```
 
 ### 5.11 Reflection: `comptime for`
@@ -2153,8 +2189,8 @@ The four runs give 8087 (every clause returned or resumed), -1 (`get` aborted), 
 handler = "handler" Name [ tparams ] [ "(" ( [ "mut" ] name ":" ty ),* ")" ] [ ":" hattr+ ]
           "for" qname [ targs ] [ "in" name ] [ "->" ty ] [ "within" bexpr ] [ row ] "{" clause* [ finally ] "}" ;
 hattr   = "shared" | "strict" | "cross" | "fix" | "destruct" | "link" | "model" ;
-clause  = [ kind ] "fn" name "(" ( name [ ":" ty ] ),* ")" [ "cont" name ] block
-        | "fn" "_" tparams "(" name ":" "Op" "," name ":" ty ")" "->" ty block ;    (* §6.8 *)
+clause  = [ hint ] [ kind ] "fn" name "(" ( name [ ":" ty ] ),* ")" [ "cont" name ] block
+        | [ hint ] "fn" "_" tparams "(" name ":" "Op" "," name ":" ty ")" "->" ty block ;    (* §6.8 *)
 finally = "finally" [ "[" name "]" ] block ;
 ```
 
@@ -2340,7 +2376,7 @@ A function type limits the closures it takes the same way, after its result type
 
 ```ebnf
 handler = "handler" Name "<" Name ":" "effect" ">" [ ":" hattr+ ] "for" Name [ row ] "{" clause "}" ;
-clause  = "fn" "_" "<" tparam,* ">" "(" name ":" "Op" "," name ":" A ")" "->" R block ;
+clause  = [ hint ] "fn" "_" "<" tparam,* ">" "(" name ":" "Op" "," name ":" A ")" "->" R block ;
 with    = "with" [ name "=" ] Name "::" "<" qname [ targs ] ">" block ;
 ```
 
@@ -2755,6 +2791,7 @@ A warning (`warning[S-…]`) reports code that does nothing and changes nothing 
 | `S-Module` | a `use`d module cannot be found, or a dependency is not declared or fetched | surface.md §11 |
 | `S-Unsafe` | `unsafe` appears in a module its package's `weir.pkg` does not permit | surface.md §11 |
 | `S-Test` | `#[test]` is on something that is not a private, parameterless, `Unit` function | surface.md §3 |
+| `S-Inline` | an inline hint is on something native code compiles no call of its own for (a struct, a trait method with no body), on an `extern`, whose body stands for foreign code a build may link in its place, so a hint could mean something in one build and nothing in another, is written twice, or has another argument than `always` or `never` (§5.10) | surface.md §3 |
 | `S-EffectGeneric` | an effect-generic handler has state, `finally`, `-> T` or a clause other than one `_`, or `with H::<X>` names no effect or one with an operation the clause cannot handle (§6.8) | surface.md §3 |
 | `S-UnusedVar` | a warning: a binder nothing reads, or code only assigns (`let x = 1;` never read); write `_x` when that is meant | surface.md §12 |
 | `S-UnusedImport` | a warning: a `use` binds a name its file never names | surface.md §12 |

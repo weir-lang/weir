@@ -476,6 +476,22 @@ with Scope(open()) {
 
 ``error[R-Spawn]: the child may start on another thread, and it captures non-portable `shared: Rc<Int> in heap```. With `arc` and `arc_clone` the program runs.
 
+## Inline hints
+
+**`#[inline]`, `#[inline(always)]` and `#[inline(never)]` are spelled as in Rust, and each is a hint.** They go before a function, a method (inherent, a trait's provided one, an impl's) or a handler's clause, and native code alone reads them: the program checks, runs and tests alike with or without them, and a hint is no part of an interface (design decision 95; idioms §30 says when to write one).
+
+**Bare `#[inline]` means only "inline this more readily".** In Rust it also makes the body available to other crates; Weir compiles a program, std and its packages as one LLVM module, so every body is available everywhere and the attribute is LLVM's `inlinehint` alone. There is no `#[inline]` to add on a small `pub fn` for a dependent's sake.
+
+**A misplaced hint is always an error, never a lint.** Rust refuses `#[inline]` on a struct but only warns of a second `#[inline]` or of one on a trait method with no body ("ignored on function prototypes"); Weir reports `error[S-Inline]` at the attribute, with the reason (`` `#[inline]` on a struct, which is no call ``), on an item that is no function, method or clause, on an `extern` or a `#[builtin]`, on a trait method with no body, or written twice. The rest of the program is still checked.
+
+**No hint on a closure.** Rust accepts one only through attributes on expressions; Weir has none, and every closure is marked for inlining already.
+
+**`#[inline(always)]` is bounded, and `-O0` drops every hint.** LLVM keeps a call to a function compiled with CPU features its caller lacks, or a recursive one (`weir build -O --remarks` lists them), and an `always` mark that would grow one function or the program past the build's budget, or that sits in a recursion through other code inlined at every call, is inlined as `#[inline]`, with a note on stderr; it is never a build error. rustc inlines an `#[inline(always)]` function even at `opt-level=0`; `weir build` without `-O` (and `weir test --native`) ignores every hint.
+
+**An impl cannot override a provided method, so the trait's hint is the only one.** A trait's provided method is the code every type's call runs (an impl writing a method of that name is `error[S-Name]`), so a hint written on it holds for every type, where in Rust an overriding impl writes its own.
+
+**No call-site form.** As in Rust, a hint is written on the function, never on a call: a caller cannot ask for one call of std's or a package's function to be inlined, and an `#[inline(always)]` wrapper of yours around the call inlines the wrapper, not the function it calls.
+
 ## Time
 
 **The clock is a capability, and its unit is the nanosecond.** Rust's `Instant::now()` and `thread::sleep` reach the OS clock from anywhere; Weir's `Instant::now()` and `sleep(d)` (`std::time`) need `Clock` in the row, which an executor supplies (the device's monotonic clock) or a test (`std::sim::SimClock`, `world`'s virtual time), so a test of a timeout runs in no real time and the same way each run. An `Instant` means something only against the clock that made it, as in Rust; the type cannot say which (a capability is no type).

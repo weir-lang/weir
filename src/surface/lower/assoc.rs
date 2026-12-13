@@ -191,6 +191,7 @@ fn const_clause(name: &ast::Ident, ty: &ast::Ty, value: &ast::Expr) -> ast::Fn {
                 ..value.span
             },
         },
+        inline: None,
     }
 }
 

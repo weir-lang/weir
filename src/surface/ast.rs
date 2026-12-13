@@ -4,8 +4,28 @@
 
 use crate::syntax::{
     Abi, BoundDecl, Builtin, CapArg, Count, Destr, Edges, FactOp, FactTerm, FileId, FloatTy,
-    GroundSpec, IntTy, Kind, Sign, Span,
+    GroundSpec, InlineHint, IntTy, Kind, Sign, Span,
 };
+
+named_enum! {
+    /// An attribute, `#[name …]`, before an item or a member (surface.md §3), each kind at most
+    /// once; `weir fmt` writes several in this order.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    pub enum ItemAttr {
+        /// `#[test]`: a root of `weir test` (S-Test).
+        Test => "test",
+        /// `#[builtin]`: a compiler built-in's declaration in std.
+        Builtin => "builtin",
+        /// `#[on_abort = f]`: a linear struct's canonical abort consumer.
+        OnAbort => "on_abort",
+        /// `#[inline]`, `#[inline(always)]` or `#[inline(never)]`: a hint native code alone reads
+        /// (S-Inline).
+        Inline => "inline",
+    }
+}
+
+/// An inline hint as written: its form and the attribute's span.
+pub type Hint = Option<(InlineHint, Span)>;
 
 /// A name as written, with its span.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -79,6 +99,9 @@ pub struct File {
     /// what it reaches (§11 "What a program declares of std"), whose items hold their
     /// declarations, each body empty, until the reach builds the ones it takes.
     pub bodies: Bodies,
+    /// The `S-Inline` errors of its inline hints, each at its attribute: a hint where native
+    /// code compiles no call, a second one, an unknown form. Lowering reports them.
+    pub refused: Vec<super::SurfaceError>,
 }
 
 /// How a parse reads the bodies of its items (a function's, a method's, a clause's, a
@@ -168,7 +191,8 @@ pub struct Item {
     /// `#[test]` before the item (systems.md §13.1, S-Test): where it is written.
     pub test: Option<Span>,
     pub kind: ItemKind,
-    /// From `pub` (or the item keyword, or `#[`) to the closing `}` or `;`.
+    /// From `pub` (or the item keyword, or an attribute's `#[`) to the closing `}` or `;`; a
+    /// leading inline hint is outside it, as Core W's is.
     pub span: Span,
 }
 
@@ -441,6 +465,8 @@ pub struct Fn {
     /// (surface.md §10).
     pub wheres: Vec<WherePred>,
     pub body: Block,
+    /// Its inline hint, carried to the Core W `fn` or clause it lowers to.
+    pub inline: Hint,
 }
 
 /// `owner::name: bounds` of a `where`: `owner` is `Self` or a type parameter; `owner: bounds`
@@ -552,6 +578,9 @@ pub enum AttrAt {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Clause {
     pub kind: Option<(Kind, Span)>,
+    /// Its inline hint, carried to the Core W clause (or, for the generic clause `_`, the
+    /// function it elaborates to).
+    pub inline: Hint,
     pub op: Ident,
     pub tparams: Vec<TParam>,
     pub params: Vec<Param>,

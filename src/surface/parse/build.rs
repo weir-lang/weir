@@ -13,8 +13,8 @@ use super::super::{SRule, SurfaceError};
 use super::starts_upper;
 use crate::syntax::{
     Abi, BoundAttr, BoundDecl, BoundOptIn, BoundRowAtom, CapArg, CapArgKind, Count, Destr, Edges,
-    FactOp, FactTerm, FileId, FloatTy, GroundSpec, HERE, Inside, IntTy, Kind, RegionCap, Sign,
-    Span, TYPE_KEYWORDS,
+    FactOp, FactTerm, FileId, FloatTy, GroundSpec, HERE, InlineHint, Inside, IntTy, Kind,
+    RegionCap, Sign, Span, TYPE_KEYWORDS,
 };
 
 /// The typed view of `root`, the tree of `src`, or an `S-Name` per identifier containing `__`,
@@ -75,6 +75,8 @@ struct Builder<'s> {
     /// The `const` items expressions written in place elaborate to, in the order met
     /// (`lift_const`).
     lifted: std::cell::RefCell<Vec<Item>>,
+    /// The `S-Inline` errors of the hints met (`hint`).
+    refused: std::cell::RefCell<Vec<SurfaceError>>,
 }
 
 /// What the roots of a clause's fact terms may name (surface.md §2); any other root starts the
@@ -144,7 +146,42 @@ impl<'s> Builder<'s> {
             file,
             src,
             lifted: Default::default(),
+            refused: Default::default(),
         }
+    }
+
+    /// The inline hint member `n` is written with (surface.md §3), when it takes one: `refusal`
+    /// is why it takes none, the end of an `S-Inline` message naming what it is and why native
+    /// code compiles no call of it. Each hint refused, each after the first and each of no
+    /// known form is an `S-Inline` error at its attribute.
+    fn hint(&self, n: &Node, refusal: Option<&str>) -> Hint {
+        let mut taken: Hint = None;
+        for (_, a) in n.attrs(self.src).filter(|(k, _)| *k == ItemAttr::Inline) {
+            let at = a.span(self.file);
+            let written = a.text(self.src);
+            let written = written.trim();
+            let form = (a.tokens().skip(2))
+                .take_while(|t| t.kind != TokenKind::Sym(Sym::RBracket))
+                .map(|t| self.text(t))
+                .collect::<String>();
+            let err = |msg: String| SurfaceError::new(SRule::Inline, at, msg);
+            let e = match (InlineHint::from_name(&form), taken, refusal) {
+                (None, ..) => err(format!(
+                    "`{written}` is no inline hint: write `#[inline]` (a hint to inline its calls), `#[inline(always)]` (inline every call) or `#[inline(never)]` (inline none)"
+                )),
+                (Some(_), Some((first, _)), _) => err(format!(
+                    "`{written}` after `#[{}]`: a function, method or clause takes one inline hint",
+                    first.name()
+                )),
+                (Some(_), None, Some(why)) => err(format!("`{written}` on {why}")),
+                (Some(h), None, None) => {
+                    taken = Some((h, at));
+                    continue;
+                }
+            };
+            self.refused.borrow_mut().push(e);
+        }
+        taken
     }
 
     fn text(&self, t: &Token) -> &'s str {

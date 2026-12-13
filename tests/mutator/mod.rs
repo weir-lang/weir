@@ -3323,6 +3323,7 @@ fn store_to_helper(p: &mut Program, cx: &Cx, m: &mut Mut<'_>) -> Option<String> 
                 public: false,
                 evaluable: weir::syntax::Evaluable::Implied,
                 test: false,
+                inline: None,
                 name: name.clone(),
                 caps: vec![],
                 params: vec![param("h", holder_ty), param("x", st.value_ty.unbranded())],
@@ -3506,6 +3507,7 @@ fn owner_swap(p: &mut Program, cx: &Cx, m: &mut Mut<'_>) -> Option<String> {
                         public: false,
                         evaluable: weir::syntax::Evaluable::Implied,
                         test: false,
+                        inline: None,
                         name: name.clone(),
                         caps: vec![],
                         params: vec![

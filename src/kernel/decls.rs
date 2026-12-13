@@ -642,6 +642,7 @@ impl<'p> W<'p> {
         self.key("clauses").list(clauses, |w, c| {
             let Clause {
                 kind,
+                inline: _,
                 op,
                 params,
                 cont,
@@ -702,6 +703,7 @@ impl<'p> W<'p> {
             public,
             evaluable,
             test,
+            inline: _,
             name,
             caps,
             params,

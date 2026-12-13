@@ -189,6 +189,7 @@ pub(super) fn derive_canon_bounds(prog: &mut Program) {
                 let diverge = syn.expr(ExprKind::Loop(None, forever));
                 Clause {
                     kind: o.kind,
+                    inline: None,
                     op: o.name.clone(),
                     params: o.params.clone(),
                     cont: None,

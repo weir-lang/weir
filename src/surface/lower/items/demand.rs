@@ -490,6 +490,7 @@ impl<'n> Demand<'n> {
             public: _,
             evaluable: _,
             test: _,
+            inline: _,
             name: _,
             caps,
             params,
@@ -541,6 +542,7 @@ impl<'n> Demand<'n> {
         for c in clauses {
             let Clause {
                 kind: _,
+                inline: _,
                 op: _,
                 params,
                 cont: _,

@@ -4,7 +4,7 @@ The first half is for people using `weir`: one section per command. The second h
 
 ## Using weir
 
-Install: README.md "Install" (rustup, then `cargo install --path .`; clang 23 or newer for `weir build`, Linux for native binaries).
+Install: README.md "Install" (rustup, then `cargo install --path .`; clang 23.1 or newer for `weir build`, Linux for native binaries).
 
 ```sh
 weir check file.weir              # check: `ok` or diagnostics
@@ -318,7 +318,7 @@ Checks the program and compiles it, inside the native slice, to a native binary 
 |---|---|
 | `-O` | clang's `-O2`, the program's loops aligned to 64 bytes |
 | `-g` | DWARF 4 line tables in Weir lines (the runtime's C at DWARF 5), code `-O` inlines keeping its own lines: C `main` is an artificial function at the first line of the entry it calls (`tests/native/debug.rs`). `addr2line`, `llvm-symbolizer` and `perf report --sort srcline` read them; where perf's default line lookup names no line, `--addr2line-style addr2line` does |
-| `--remarks[=all]` | with `-O` only: each loop of the program's own files the vectorizer met, at its Weir line; `=all` adds std's loops |
+| `--remarks[=all]` | with `-O` only: each loop of the program's own files the vectorizer met, at its Weir line, and each direct call of an `#[inline(always)]` function LLVM kept as a call (its callee compiled with CPU features the caller lacks, or a recursion), at the call's Weir line with the reason; `=all` adds std's. A call through a function value or `dyn` is never listed |
 | `--target-cpu <cpu>`, `--target-feature +<f>\|-<f>,..` | clang's `-march`/`-mcpu` and target features, for program and runtime; `--target-cpu` once, `--target-feature` repeatable. (below) |
 | `--tsan` | build with ThreadSanitizer |
 | `--confine` | the binary has the kernel refuse what the program's root authority lacks (below); Linux on x86_64 and aarch64, not with `--tsan` (exit 2) |
@@ -331,6 +331,19 @@ Checks the program and compiles it, inside the native slice, to a native binary 
 
 **`--target-cpu` and `--target-feature`.** Before emitting, `weir build` asks the same clang which instructions the target has, from its predefined macros under these flags (`clang <flags> -E -dM -x c /dev/null`: `__SSE2__`, `__SSSE3__`, `__SSE4_1__`, `__SSE4_2__`, `__AVX2__`, `__BMI__`, `__BMI2__`, `__AVX512F__` and its kin, `__aarch64__` with `__ARM_NEON`), once per process, and emits `simd_lookup16`, `simd_madd`, `simd_saturating_madd` and `mask_all` as those instructions (core.md §1.3, decisions 7490, 7515, 7516): the result is the same on every target, only the instructions differ.
 Without the flags the target is clang's default, on x86-64 the baseline, which has no `pshufb`, `pmaddubsw` or `ptest`.
+
+**Inline hints** (docs/syntax.md). Under `-O`, `#[inline]`, `#[inline(always)]` and `#[inline(never)]` mark every instance of their function or clause `inlinehint`, `alwaysinline` and `noinline`, replacing the build's own choice for that unit; without `-O` the build drops them. A hint never fails a build: LLVM keeps a call it cannot inline, and `--remarks` lists the kept calls of an `always` function.
+`always` is held to three rules, and a mark they remove is inlined as `#[inline]` instead (LLVM's own threshold then decides), which every `-O` build says on stderr, one note a function (the first ten, then how many more), with or without `--remarks`; none when nothing is demoted:
+1. *a recursion*: every `always` function that calls itself through other code inlined at every call (`a` calls `b`, `b` calls `a`, both `always`, or through a `tail` clause or a `with` body) loses its mark, since LLVM inlines such a recursion around until each function calls itself; one calling only itself, or reaching itself through a function with no `always`, keeps it;
+2. *one function*: the `always` functions inlined into one function may add at most 4,096 lowered statements to it (a chain of `always` helpers each calling the next at two sites doubles at every level); past it, the `always` function whose demotion removes the most from that function loses its mark, until it is within, functions taken callees first;
+3. *the program*: over every function not inlined, they may add at most 16,384; past it, the one whose demotion removes the most from the total loses its mark, until it is within.
+Ties go by the functions' names, then where they are declared, never by the order the build met them, so reordering two calls moves no demotion.
+
+```text
+note: `h9` at cliff.w:56 is inlined as #[inline], not #[inline(always)]: inlined at every call it would add 4830 lowered statements to `h8` (cliff.w:50), whose `always` callees add 4830, past the budget of 4096
+note: `m0` at ring.w:2 is inlined as #[inline], not #[inline(always)]: it calls `m1` (ring.w:19), which reaches it again, and LLVM inlines a recursion of `always` functions around without end
+note: `big` at callers.w:2 is inlined as #[inline], not #[inline(always)]: inlined at every call it would add 24240 lowered statements over the program, whose `always` functions add 24240, past the program's budget of 16384
+```
 
 **`--manifest`** (systems.md §26.7). The binary's assumption ledger: what its safety rests on beyond the checker, as this build computed it. Text, one fact a line (a section header at column 0, then `  <key> <value>` lines, a key repeated per entry, `none` when it has none), in a fixed order, so two builds' manifests diff line by line.
 `program`: the entry file, its package, the compiler (`weir --version`), the SHA-256 of each source file that is not std's or the prelude's, and the build's options (`profile`, `debug-info`, `sanitizer`, `claims`, `cpu`, `target-features`, `cpu-features-assumed`: the prelude's CPU features the target has, which the binary requires; `link-libs`).
@@ -381,7 +394,7 @@ Exit: 0, 1 diagnostics, 2 outside the native slice, 7 clang or I/O (an unusable 
 Exit 2 prints one line on stderr, `outside the native slice: <what> at <file>:<line>:<col>`, then `, in <unit> at <file>:<line>:<col>` for each function instance, handler clause or drop glue being lowered, innermost first down to `main`: a drop glue's place is the destruction that runs it, a function's its declaration (the first eight and the outermost; a longer chain names how many it skips). A refusal met after lowering (a frame's or callback's) names no place, but for one: `main` as a function that would suspend, which nothing resumes.
 That one says what it would suspend at, a `with` that passes on a suspension of its body because a closure in scope may suspend (as one calling a recursion still being compiled may), and what to write instead: define the closure after the `with`. Then `, in <unit> at <file>:<line>:<col>` for each function, clause or `with` body from that place down to `main`, each place the one on the way: the `with` or the call of the next function.
 A program needing infinitely many native instances is outside the slice: a recursion that calls itself under a suspending handler it installs (an instance per installation; a handler whose clauses all run in place, core.md §1.3, is not one), or a forwarding one (`with down: E`, whose instance names the one below it), makes a new instance per level, and `weir build` stops at the 129th instance of one function or clause nested in its own, naming it and the latest instance, exit 2 (the checker refuses growing type arguments, W-Type clause 13).
-7 also, with one line on stderr and nothing compiled, when the compiler is not LLVM's clang 23 or newer (Apple's clang is refused by name) or the host is not Linux.
+7 also, with one line on stderr and nothing compiled, when the compiler is not LLVM's clang 23.1 or newer (a `23.0.0git` trunk build is refused, as is Apple's clang by name) or the host is not Linux.
 
 Every function is emitted with stack probes, and the runtime turns a fault in a thread's stack guard into `halt "stack overflow"` on stderr and exit 9.
 Unlike other halts it prints no outcome line under `WEIR_RT=--report` and loses what stdout still buffers; a `--tsan` build installs no such handler.

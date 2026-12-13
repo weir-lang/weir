@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 
 use crate::Analysis;
 use crate::diagnostics::{self, Layout};
+use crate::surface::ast::ItemAttr;
 use crate::surface::cst::{Child, Node, SyntaxKind as K};
 use crate::surface::lex::{Sym, Token, TokenKind};
 use crate::surface::{ItemPath, LoadOptions, Loader, StdLoad, format};
@@ -534,9 +535,9 @@ impl Builder<'_> {
         let mut e = self.entry(n, kind, &name, format!("{}.{name}", kind.word()), true);
         match n.kind {
             K::Fn | K::Extern => {
-                e.facts = match n.child_node(K::BuiltinAttr) {
-                    Some(_) => Facts::Builtin,
-                    None => (self.facts)(std::slice::from_ref(&name)),
+                e.facts = match n.has_attr(self.src, ItemAttr::Builtin) {
+                    true => Facts::Builtin,
+                    false => (self.facts)(std::slice::from_ref(&name)),
                 };
                 e.sig = Some(self.sig(n, None, None, &[]));
             }
@@ -556,7 +557,7 @@ impl Builder<'_> {
         }
         // A built-in type, or a prelude effect or handler std documents: no `.iface` entry.
         if matches!(n.kind, K::BuiltinType | K::Effect | K::Handler)
-            && n.child_node(K::BuiltinAttr).is_some()
+            && n.has_attr(self.src, ItemAttr::Builtin)
         {
             e.facts = Facts::Builtin;
         }
@@ -756,9 +757,9 @@ impl Builder<'_> {
                 let name = self.name(m);
                 let anchor = format!("method.{}.{name}", head.ty);
                 let mut e = self.entry(m, Kind::Method, &name, anchor, true);
-                e.facts = match m.child_node(K::BuiltinAttr) {
-                    Some(_) => Facts::Builtin,
-                    None => (self.facts)(&[head.ty.clone(), name]),
+                e.facts = match m.has_attr(self.src, ItemAttr::Builtin) {
+                    true => Facts::Builtin,
+                    false => (self.facts)(&[head.ty.clone(), name]),
                 };
                 e.sig = Some(self.sig(m, Some(&head.ty), n.child_node(K::Ty), &outer));
                 e
@@ -785,18 +786,32 @@ fn is_comment(t: &Token, src: &str) -> bool {
 }
 
 /// The text of `n` in formatted `src` from its first token up to `cut` (else its end), without
-/// comments, lines left blank or trailing whitespace, dedented by its first line's indentation.
+/// comments, inline hints (no part of an interface: surface.md §15), lines left blank or
+/// trailing whitespace, dedented by its first line's indentation.
 fn decl_text(n: &Node, src: &str, cut: Option<u32>) -> String {
     let (lo, hi) = (n.lo as usize, cut.unwrap_or(n.hi) as usize);
-    let mut text = String::new();
-    let mut at = lo;
+    // Its own hints and its members' (a trait's provided methods).
+    let attrs = n
+        .attrs(src)
+        .chain(n.child_nodes().flat_map(|m| m.attrs(src)));
+    let mut cuts: Vec<(usize, usize)> = attrs
+        .filter(|(k, _)| *k == ItemAttr::Inline)
+        .map(|(_, a)| (a.lo as usize, a.hi as usize))
+        .collect();
     n.each_token(&mut |t| {
-        let (tlo, thi) = (t.lo as usize, t.hi as usize);
-        if tlo >= at && thi <= hi && is_comment(t, src) {
-            text.push_str(&src[at..tlo]);
-            at = thi;
+        if is_comment(t, src) {
+            cuts.push((t.lo as usize, t.hi as usize));
         }
     });
+    cuts.sort_unstable();
+    let mut text = String::new();
+    let mut at = lo;
+    for (clo, chi) in cuts {
+        if clo >= at && chi <= hi {
+            text.push_str(&src[at..clo]);
+            at = chi;
+        }
+    }
     text.push_str(&src[at.min(hi)..hi]);
     let indent = lo - src[..lo].rfind('\n').map_or(0, |i| i + 1);
     let mut out = String::new();

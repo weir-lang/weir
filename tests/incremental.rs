@@ -808,3 +808,44 @@ fn a_const_fn_mark_toggled_in_place_is_checked_as_cold() {
     let run = edit_cold("m.w", &marked, src).expect("same as cold");
     assert!(run.cold_diags().is_empty(), "{src}");
 }
+
+/// An inline hint is native code's alone: no check reads it, and it is outside its function's
+/// text (its spans count from `fn`), so adding, changing or removing one on a function rechecks
+/// nothing (`memo::same_fn_unit`). One on a clause moves the spans of the handler around it, as
+/// any edit inside the handler does, so it rechecks the handler alone (`memo::same_handler`
+/// leaves the hint out). A `const` whose evaluation reaches a hinted function, or a handler
+/// whose clause's hint changes with no span moving, keeps its evaluation, so the readers of the
+/// `const` are not checked again (`comptime`'s `Decl` drops the hints).
+#[test]
+fn an_inline_hint_edit_rechecks_nothing_it_does_not_move() {
+    let src = "effect E { tail op get() -> Int; }\nhandler H for E {\n    tail get() { 1 }\n}\nfn leaf<T>(x: T) -> T { x }\nfn mid[e: E]() -> Int { leaf<Int>(e.get()) }\nfn main() -> Int { with h = H { mid[h]() } }\n";
+    let always = src.replace("fn leaf", "#[inline(always)]\nfn leaf");
+    let never = always.replace("inline(always)", "inline(never)");
+    let mid = src.replace("fn mid", "#[inline]\nfn mid");
+    for (from, to) in [
+        (src, &always),
+        (&always, &never),
+        (&never, &src.to_string()),
+        (src, &mid),
+    ] {
+        let run = edit_cold("hint.w", from, to).expect("same as cold");
+        assert_eq!(run.rechecked, BTreeSet::new(), "{from}\n->\n{to}");
+        assert!(run.reused > 0, "{to}");
+    }
+    let clause = src.replace("    tail get", "    #[inline(never)]\n    tail get");
+    let run = edit_cold("hint.w", src, &clause).expect("same as cold");
+    assert_eq!(
+        run.rechecked,
+        BTreeSet::from([UnitName::Handler("H".into())]),
+        "{clause}"
+    );
+    let consts = "effect E { tail op get() -> Int; }\nhandler H for E {\n    #[inline(always)]\n    tail get() { 1 }\n}\nfn leaf<T>(x: T) -> T { x }\nconst N: Int = leaf<Int>(2);\nconst M: Int = with h = H { h.get() };\nfn n() -> Int { N }\nfn m() -> Int { M }\nfn main() -> Int { n() +% m() }\n";
+    let hinted = consts.replace("fn leaf", "#[inline]\nfn leaf");
+    let run = edit_cold("const.w", consts, &hinted).expect("same as cold");
+    assert_eq!(run.rechecked, BTreeSet::new(), "{hinted}");
+    // The same length, so no span of the handler moves: `M` keeps its evaluation, and `H`,
+    // installed only by `M`'s initialiser, has no check of its own to rerun.
+    let never = consts.replace("#[inline(always)]", "#[inline(never)] ");
+    let run = edit_cold("const.w", consts, &never).expect("same as cold");
+    assert_eq!(run.rechecked, BTreeSet::new(), "{never}");
+}

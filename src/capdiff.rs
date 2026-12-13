@@ -553,12 +553,12 @@ impl<'a> Version<'a> {
 
     /// The keys of the items Core W cannot mark `pub` (all but functions and `const`s) that
     /// code outside the package reaches: written `pub` in the surface, named by a `pub` item's
-    /// interface, or named by the text of an item so reached; a `canon` is reached as
-    /// `canon_reached` says.
+    /// interface, or named by the text of an item so reached (a clause's inline hint names
+    /// nothing); a `canon` is reached as `canon_reached` says.
     fn reach(&self) -> Result<BTreeSet<Key<'a>>, &'a Failure> {
         let unmarked: Vec<(&Key<'a>, ItemRef<'a>, String)> = (self.items.iter())
             .filter(|(k, _)| !matches!(k.0, "fn" | "const"))
-            .map(|(k, &i)| (k, i, print::item_text(i)))
+            .map(|(k, &i)| (k, i, print::item_text_unhinted(i)))
             .collect();
         let mut seen: BTreeSet<&str> = (self.exposure.iter())
             .flat_map(|e| e.items.iter().map(String::as_str))
@@ -775,14 +775,14 @@ impl<'a> Pair<'a> {
     /// versions, and each `canon` declaration, handler but a `canon`'s and struct with drop glue
     /// code outside the package uses, whose interface is the same (`moved` holds each item whose
     /// interface moved, with its class) and whose run reaches an item whose text differs from
-    /// the base's, `pub` aside. The run's reach is the check's (`ConstGraph::run_reach`: callees,
-    /// `const`s, the `canon` declarations of each trait named, a struct's drop glue). The
-    /// unmarked ones are named since R-Comptime clause 10 lets another package's `const` run
-    /// them.
+    /// the base's, `pub` and inline hints aside (a hint changes no run). The run's reach is the
+    /// check's (`ConstGraph::run_reach`: callees, `const`s, the `canon` declarations of each
+    /// trait named, a struct's drop glue). The unmarked ones are named since R-Comptime clause
+    /// 10 lets another package's `const` run them.
     fn evaluated(&self, moved: &BTreeMap<Key, Class>) -> Vec<String> {
         let text = |v: &Version<'a>, key: &Key| {
             let i = *v.items.get(key)?;
-            let text = print::item_text(i);
+            let text = print::item_text_unhinted(i);
             Some(
                 text.strip_prefix("pub ")
                     .map_or(text.clone(), str::to_string),
@@ -1046,6 +1046,54 @@ mod tests {
             "{}",
             shown(&change(&items))
         );
+    }
+
+    /// An inline hint edit is a `body` move (the item's text changed, what a caller checks
+    /// against did not), and no `const` reaching a hinted function, itself or a callee, runs a
+    /// new body for it (`evaluated` reads the text without hints), while a body edit of the
+    /// same callee does.
+    #[test]
+    fn a_hint_edit_is_a_body_move_no_const_runs_anew() {
+        let base = "fn helper(x: Int) -> Int { x +% 1 }\npub const fn f(x: Int) -> Int { helper(x) }\nfn main() -> Int { f(1) }\n";
+        let hinted = (base.replace("fn helper", "#[inline(always)]\nfn helper"))
+            .replace("pub const fn f", "#[inline]\npub const fn f");
+        let edited = hinted.replace("x +% 1", "x +% 2");
+        let diffed = |cur: &str| {
+            let (was, now) = (
+                crate::Analysis::new("x.w", base),
+                crate::Analysis::new("x.w", cur),
+            );
+            let Ok(c) = diff(&was, &now) else {
+                panic!("both versions check")
+            };
+            let moved: Vec<(Class, String)> = (c.moved.iter())
+                .map(|m| (m.class, m.name.clone()))
+                .collect();
+            (moved, c.evaluated)
+        };
+        let body = |names: &[&str]| -> Vec<(Class, String)> {
+            names.iter().map(|n| (Class::Body, n.to_string())).collect()
+        };
+        assert_eq!(diffed(&hinted), (body(&["helper", "f"]), Vec::new()));
+        assert_eq!(
+            diffed(&edited),
+            (body(&["helper", "f"]), vec!["f".to_string()])
+        );
+    }
+
+    /// A reached handler's clause hint names no item: the `struct inline` the program declares
+    /// stays unreached while the handler a `pub fn`'s effect reaches (through its `canon`) is
+    /// reached.
+    #[test]
+    fn a_clause_hint_reaches_no_item() {
+        let src = "effect Show<T> { tail op show(x: T) -> Int; }\nhandler ShowInt for Show<Int> {\n    #[inline]\n    tail show(x: Int) { x }\n}\ncanon Show<Int> = ShowInt;\nstruct inline: forget { x: Int }\npub fn f[s: Show<Int>](x: Int) -> Int { s.show(x) }\nfn main() -> Int { with s = ShowInt { f[s](1) } }\n";
+        let an = crate::Analysis::new("x.w", src);
+        let Ok(v) = Version::new(&an) else {
+            panic!("the program checks")
+        };
+        let reached: Vec<&str> = v.reach.iter().map(|k| k.1.as_ref()).collect();
+        assert!(reached.contains(&"ShowInt"), "{reached:?}");
+        assert!(!reached.contains(&"inline"), "{reached:?}");
     }
 
     /// A first `unsafe` grant is breaking; another grant, a removed one or another line is

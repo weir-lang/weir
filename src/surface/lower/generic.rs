@@ -62,6 +62,7 @@ pub fn each_fn(h: &ast::Handler) -> Option<ast::Fn> {
         ensures: Vec::new(),
         wheres: Vec::new(),
         body: cl.body.clone(),
+        inline: cl.inline,
     })
 }
 
@@ -748,6 +749,8 @@ fn clause(
     };
     ast::Clause {
         kind: Some((kind, at)),
+        // The clause calls the generic clause's function, which holds its hint (`each_fn`).
+        inline: None,
         op: ident(op, at),
         tparams: Vec::new(),
         params,

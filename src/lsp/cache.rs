@@ -16,7 +16,7 @@ use super::text::Edit;
 use super::{DocEntry, OverlayLoader, doc_file, open_at};
 use crate::check::Watch;
 use crate::package;
-use crate::surface::ast::Bodies;
+use crate::surface::ast::{Bodies, ItemAttr};
 use crate::surface::cst::SyntaxKind;
 use crate::surface::nav::Nav;
 use crate::surface::{LoadOptions, MANIFEST, StdLoad, lex, parse};
@@ -108,7 +108,7 @@ impl Role {
         let (toks, errors) = lex::lex(FileId::ENTRY, text);
         let (root, _) = parse::parse_tokens(FileId::ENTRY, text, toks, errors, Bodies::Skip);
         let items = || root.child_nodes().filter(|n| n.kind != SyntaxKind::Use);
-        if items().any(|n| n.child_node(SyntaxKind::TestAttr).is_some()) {
+        if items().any(|n| n.has_attr(text, ItemAttr::Test)) {
             Role::Tests
         } else if items().any(|n| n.tokens().any(|t| t.text(text) == "pub")) {
             Role::Library

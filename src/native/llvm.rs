@@ -1182,6 +1182,7 @@ impl<'a> Emitter<'a> {
             }
         }
         let inline = match f.inline {
+            Inline::Hint => " inlinehint",
             Inline::Always => " alwaysinline",
             Inline::Never => " noinline",
             Inline::Auto => "",

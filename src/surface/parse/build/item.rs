@@ -4,13 +4,25 @@
 
 use super::*;
 
+/// Why an inline hint is refused on a `#[builtin]` declaration (S-Inline).
+const BUILTIN: &str = "a `#[builtin]` declaration: the compiler implements it, so native code has no Weir body of it to inline or keep out of line";
+/// On an `extern` function, linked or not (ruling 6 of round r14255).
+const EXTERN: &str = "an `extern` function: its body stands for foreign code: where the program links it the body is not compiled at all, and whether a build links it is the build's choice, so a hint there could mean something in one build and nothing in another";
+/// On a `const`, a module's or an associated one.
+const CONST: &str = "a `const`, which is no call: an inline hint goes before a function, a method or a handler clause, each compiled as a call of its own";
+/// On an associated type.
+const ASSOC_TYPE: &str = "an associated type, which is no call: an inline hint goes before a function, a method or a handler clause, each compiled as a call of its own";
+
 impl<'s> Builder<'s> {
     pub(super) fn file(&self, n: &Node, bodies: Bodies) -> File {
         let mut uses = Vec::new();
         let mut items = Vec::new();
         for ch in n.child_nodes() {
             match ch.kind {
-                SyntaxKind::Use => uses.push(self.use_decl(ch)),
+                SyntaxKind::Use => {
+                    self.hint(ch, Some("a `use`, which is no call: an inline hint goes before a function, a method or a handler clause, each compiled as a call of its own"));
+                    uses.push(self.use_decl(ch));
+                }
                 SyntaxKind::Effect
                 | SyntaxKind::LimitItem
                 | SyntaxKind::Struct
@@ -31,6 +43,7 @@ impl<'s> Builder<'s> {
             uses,
             items,
             bodies,
+            refused: self.refused.take(),
         }
     }
 
@@ -76,10 +89,39 @@ impl<'s> Builder<'s> {
 
     pub(super) fn item(&self, n: &Node) -> Item {
         let public = self.has_kw(n, "pub");
+        let builtin = n.has_attr(self.src, ItemAttr::Builtin);
+        let refusal = match n.kind {
+            _ if builtin => Some(BUILTIN),
+            SyntaxKind::Fn => None,
+            SyntaxKind::Extern => Some(EXTERN),
+            SyntaxKind::Effect => Some(
+                "an effect, which is no call: an inline hint goes before a function, a method or a handler clause, each compiled as a call of its own; write it before the clause of the handler it is for",
+            ),
+            SyntaxKind::LimitItem => Some(
+                "a limit, which is no call: an inline hint goes before a function, a method or a handler clause, each compiled as a call of its own",
+            ),
+            SyntaxKind::Struct => Some(
+                "a struct, which is no call: an inline hint goes before a function, a method or a handler clause, each compiled as a call of its own",
+            ),
+            SyntaxKind::Enum => Some(
+                "an enum, which is no call: an inline hint goes before a function, a method or a handler clause, each compiled as a call of its own",
+            ),
+            SyntaxKind::Handler => Some(
+                "a handler, which is no call: an inline hint goes before a function, a method or a handler clause, each compiled as a call of its own; write it before the clause it is for",
+            ),
+            SyntaxKind::Trait => Some(
+                "a trait, which is no call: an inline hint goes before a function, a method or a handler clause, each compiled as a call of its own; write it before the provided method it is for",
+            ),
+            SyntaxKind::Impl => Some(
+                "an `impl` block, which is no call: an inline hint goes before a function, a method or a handler clause, each compiled as a call of its own; write it before the method it is for",
+            ),
+            _ => Some(CONST),
+        };
+        if let Some(why) = refusal {
+            self.hint(n, Some(why));
+        }
         let kind = match n.kind {
-            _ if n.child_node(SyntaxKind::BuiltinAttr).is_some() => {
-                ItemKind::Builtin(self.builtin_decl(n))
-            }
+            _ if builtin => ItemKind::Builtin(self.builtin_decl(n)),
             SyntaxKind::Effect => ItemKind::Effect(self.effect_decl(n)),
             SyntaxKind::LimitItem => ItemKind::Limit(self.limit_item(n)),
             SyntaxKind::Struct => ItemKind::Struct(self.struct_decl(n)),
@@ -92,19 +134,35 @@ impl<'s> Builder<'s> {
             SyntaxKind::Const => ItemKind::Const(self.const_decl(n)),
             _ => unreachable!("unexpected item kind {:?}", n.kind),
         };
-        let test = (n.child_node(SyntaxKind::TestAttr)).map(|a| a.span(self.file));
+        let test = (n.attrs(self.src))
+            .find(|(k, _)| *k == ItemAttr::Test)
+            .map(|(_, a)| a.span(self.file));
+        // A leading inline hint is outside the item's text, as Core W's is (syntax.md): its
+        // spans count from the token after it, so a hint edit moves none of them and the check
+        // memo reuses its check.
+        let mut span = n.span(self.file);
+        let after_hints = (n.children.iter()).find_map(|c| match c {
+            Child::Token(t) if t.is_trivia() => None,
+            Child::Token(t) => Some(t.lo),
+            Child::Node(a) if a.kind == SyntaxKind::ItemAttr => {
+                let inline = a.tokens().nth(2).map(|t| self.text(t)) == Some("inline");
+                (!inline).then_some(a.lo)
+            }
+            Child::Node(m) => Some(m.lo),
+        });
+        span.lo = after_hints.unwrap_or(span.lo);
         Item {
             public,
             test,
             kind,
-            span: n.span(self.file),
+            span,
         }
     }
 
-    /// A `#[builtin]` function, method, type, effect or handler: `n` holds a `BuiltinAttr`.
+    /// A `#[builtin]` function, method, type, effect or handler: `n` holds its attribute.
     fn builtin_decl(&self, n: &Node) -> BuiltinDecl {
-        let attr = n
-            .child_node(SyntaxKind::BuiltinAttr)
+        let (_, attr) = (n.attrs(self.src))
+            .find(|(k, _)| *k == ItemAttr::Builtin)
             .expect("a #[builtin] node");
         let form = match n.kind {
             SyntaxKind::BuiltinType => BuiltinForm::Type,
@@ -129,7 +187,10 @@ impl<'s> Builder<'s> {
         let default = (n.child_node(SyntaxKind::EffectDefault)).map(|d| self.bound_decl(d));
         let ops = n
             .child_nodes_of(SyntaxKind::Op)
-            .map(|op| self.op_decl(op, &tparams))
+            .map(|op| {
+                self.hint(op, Some("an effect's op, which is no call: an inline hint goes before a function, a method or a handler clause, each compiled as a call of its own; write it before the clause of the handler it is for"));
+                self.op_decl(op, &tparams)
+            })
             .collect();
         Effect {
             name,
@@ -194,7 +255,9 @@ impl<'s> Builder<'s> {
             }
         });
         let ty = Some(self.ty(n.child_node(SyntaxKind::Ty).unwrap()));
-        let init_node = n.child_nodes().find(|c| c.kind != SyntaxKind::Ty).unwrap();
+        let init_node = (n.child_nodes())
+            .find(|c| !matches!(c.kind, SyntaxKind::Ty | SyntaxKind::ItemAttr))
+            .unwrap();
         Const {
             name,
             ty,
@@ -228,9 +291,9 @@ impl<'s> Builder<'s> {
     }
 
     fn struct_decl(&self, n: &Node) -> Struct {
-        let on_abort = n
-            .child_node(SyntaxKind::OnAbortAttr)
-            .map(|a| self.first_ident(a));
+        let on_abort = (n.attrs(self.src))
+            .find(|(k, _)| *k == ItemAttr::OnAbort)
+            .map(|(_, a)| self.first_ident(a));
         let name = self.first_ident(n);
         let tparams = self.tparams_in(n);
         let attrs = self.attrs_in(n);
@@ -294,8 +357,10 @@ impl<'s> Builder<'s> {
         }
     }
 
+    /// A function, an inherent or impl method, or a trait's provided method.
     fn fn_decl(&self, n: &Node) -> Fn {
         let name = self.first_ident(n);
+        let inline = self.hint(n, None);
         let mut tparams = self.tparams_in(n);
         let recv = n.child_node(SyntaxKind::Recv).map(|r| self.recv(r));
         let params: Vec<Param> = n
@@ -363,6 +428,7 @@ impl<'s> Builder<'s> {
             ensures,
             wheres,
             body,
+            inline,
         }
     }
 
@@ -440,6 +506,7 @@ impl<'s> Builder<'s> {
             .map(|c| self.clause(c))
             .collect();
         let finally = n.child_node(SyntaxKind::Finally).map(|f| {
+            self.hint(f, Some("a `finally` block, which is no call: it runs where its handler's `with` ends; an inline hint goes before a function, a method or a handler clause, each compiled as a call of its own"));
             let cap = f
                 .tokens()
                 .find(|t| t.kind == TokenKind::Ident)
@@ -492,6 +559,7 @@ impl<'s> Builder<'s> {
         let body = self.block_in(n);
         Clause {
             kind,
+            inline: self.hint(n, None),
             op: op.unwrap(),
             tparams: self.tparams_in(n),
             params,
@@ -517,6 +585,18 @@ impl<'s> Builder<'s> {
     fn trait_decl(&self, n: &Node) -> Trait {
         let name = self.first_ident(n);
         let tparams = self.tparams_in(n);
+        for m in n.child_nodes_of(SyntaxKind::TraitMethod) {
+            self.hint(m, Some("a trait method with no body: there is nothing to inline; write the hint before each impl's method, or give this one a body to make it a provided method"));
+        }
+        for t in n.child_nodes_of(SyntaxKind::AssocType) {
+            self.hint(t, Some(ASSOC_TYPE));
+        }
+        for r in n.child_nodes_of(SyntaxKind::AssocRow) {
+            self.hint(r, Some("an associated row, which is no call: an inline hint goes before a function, a method or a handler clause, each compiled as a call of its own"));
+        }
+        for c in n.child_nodes_of(SyntaxKind::Const) {
+            self.hint(c, Some(CONST));
+        }
         let methods = n
             .child_nodes_of(SyntaxKind::TraitMethod)
             .map(|m| {
@@ -562,7 +642,8 @@ impl<'s> Builder<'s> {
             .map(|c| TraitConst {
                 name: self.first_ident(c),
                 ty: self.ty(c.child_node(SyntaxKind::Ty).unwrap()),
-                default: (c.child_nodes().find(|ch| ch.kind != SyntaxKind::Ty))
+                default: (c.child_nodes())
+                    .find(|ch| !matches!(ch.kind, SyntaxKind::Ty | SyntaxKind::ItemAttr))
                     .map(|e| self.expr(e)),
                 span: c.span(self.file),
             })
@@ -593,7 +674,16 @@ impl<'s> Builder<'s> {
         let ty = self.ty(n.child_node(SyntaxKind::Ty).unwrap());
         let alias = (n.child_node(SyntaxKind::ImplAlias)).map(|a| self.first_qual_name(a));
         let (builtin, plain): (Vec<&Node>, Vec<&Node>) = (n.child_nodes_of(SyntaxKind::ImplMethod))
-            .partition(|m| m.child_node(SyntaxKind::BuiltinAttr).is_some());
+            .partition(|m| m.has_attr(self.src, ItemAttr::Builtin));
+        for m in &builtin {
+            self.hint(m, Some(BUILTIN));
+        }
+        for t in n.child_nodes_of(SyntaxKind::AssocType) {
+            self.hint(t, Some(ASSOC_TYPE));
+        }
+        for c in n.child_nodes_of(SyntaxKind::Const) {
+            self.hint(c, Some(CONST));
+        }
         let methods = (plain.into_iter())
             .map(|m| {
                 let pub_m = self.has_kw(m, "pub");

@@ -97,10 +97,16 @@ impl Poison {
         files: &[ast::File],
         errors: impl IntoIterator<Item = &'e SurfaceError>,
     ) -> bool {
-        self.add_at(
-            files,
-            errors.into_iter().map(|e| (e.span, e.rule == SRule::Cap)),
-        )
+        let at: Vec<(Span, bool)> = (errors.into_iter())
+            .filter(|e| e.rule != SRule::Inline)
+            .map(|e| (e.span, e.rule == SRule::Cap))
+            .collect();
+        // An `S-Inline` error poisons nothing: the next round lowers each item without the hint
+        // its file refused, so a program whose only errors are hints' is judged whole.
+        if at.is_empty() {
+            return self.applied.is_none();
+        }
+        self.add_at(files, at)
     }
 
     /// `add` for errors at each span, each with whether it poisons the declaration wherever it
@@ -155,6 +161,8 @@ impl Poison {
                 uses: f.uses.clone(),
                 items: f.items.iter().filter(kept).map(item).collect(),
                 bodies: f.bodies,
+                // Reported by the first round, whose poison removed the item holding each.
+                refused: Vec::new(),
             })
             .collect();
         (kept_files, &self.left_out)

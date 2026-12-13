@@ -1507,6 +1507,7 @@ fn lower_fn_item(env: &mut Env, out: &mut Output, t: &FnTask) -> FnDecl {
         public: fsig.public,
         evaluable: t.ast.evaluable,
         test,
+        inline: f.inline.map(|(h, _)| h),
         name: fsig.name,
         caps: fsig.caps,
         params: fsig.params,
