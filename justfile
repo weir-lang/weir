@@ -491,7 +491,7 @@ _deep-steps logs base seed jobs="" *flags:
 # another run holding its lock (`weir-background/lock`, not the landing's: neither waits for the
 # other). Its `mutants-owed` moves the ref to the commit it covered once its pass ran to its end,
 # survivors or not. `TMPDIR` unset or on tmpfs: `target/tmp` in the background tree.
-# Detached: `systemd-run --user --unit=weir-background --collect just background`.
+# Detached, from the checkout: `systemd-run --user --unit=weir-background --collect --same-dir -E PATH="$PATH" just background`.
 background jobs="": _host-room
     #!/usr/bin/env bash
     set -uo pipefail
