@@ -2,6 +2,16 @@
 
 What `run.sh` printed, newest run first, and what explains each row: README.md says what is measured and how. The newest run: `OUT=/var/tmp/r14010/Threads/grep LINUX=… RG=… BGREP=… CPUSET=10,11,26,27 PIN=10 THREADS="2 4" JOBS=4 CORPORA="linux weir" bench/grep/run.sh` at 20fa82961 (the tools and the kernel tree those of the runs below). The run before it: `OUT=/var/tmp/r14010/Walk/grep LINUX=… RG=… BGREP=… CPUSET=9-11,25-27 PIN=9 PIPE=10 CORPORA="linux weir" bench/grep/run.sh` at cc881090a. The one before that: `OUT=/var/tmp/… LINUX=… BGREP=… RG=… taskset -c 14-15,30-31 bench/grep/run.sh` (the tools and the kernel tree fetched by an earlier run, the same files), then `ONLY=regex-dense` again at 6e4d9fc6b.
 
+## Round r14255 (2026-12-12, commit 32cf436e1): counted on the build host; `run.sh`'s wall rows are owed
+
+No `run.sh` table for this commit: the plain host went offline during the round, and what follows was counted on the build host (5950X, one pinned cpu, `perf stat`, medians of 5 to 11 interleaved runs) or timed on the plain host before it left. wgrep is now the package `wgrep/`; every case's output equals ripgrep 16's as before (`parity.sh`, 17 trees and the `binary` tree).
+
+- **One pass over a mapped block.** linux-c.txt (1.32 GB), one thread: `fn ` 418.0 → 369.7 M instructions; on the plain host 73 → 66 ms (ripgrep 71, bgrep 114). A pattern that is not its literals (`-i`, a regex, one byte) still reads a block twice.
+- **A case-insensitive literal.** `-i spinlock_t`: linux/fs's 2,069 files as pieces, 13.60 → 9.20 M user cycles (bgrep 10.17), branch misses 98,900 → 35,100; the Linux tree −8.5% instructions, linux-c.txt −12.3%. Every other tree and linux-c.txt row within 0.15%.
+- **Maps.** A named file is mapped from 16 MiB, where it was 1 MiB: on the plain host mapping lost 4–12% of the wall up to 8 MiB and won 23–27% at 47 MB and 1.32 GB. A walk reads; under `--mmap` a tree with large files took 6% less at one thread and 14–17% less at four, large files alone 25% less.
+- **Sixteen threads.** `-j16 --files` over the Linux tree: 69% of runs over 10 ms → 0%, median 15.2 → 7.0 ms (the kernel grew a shared descriptor table under an RCU grace period; the runtime now grows it before the threads start). Below 14 threads nothing changed.
+- **Ignore files.** Rules are matched by a lazily built automaton: `a*a*a*a*a*a*a*a*bc` over 10,000 names 16 ms, where every earlier build took over 60 s and ripgrep takes 83 s; the bench trees' `--files` and `fn ` within 0.25% instructions of the round's base.
+
 ## Directories handed over open (run of 2026-12-11, commit 20fa82961)
 
 Inside an agent session on a shared host (one-minute load 17–53 that hour), in the sandbox where an `openat2` costs 3.52 µs more than an `openat` at one thread. The integration tree's gate held cpus 12-15 and 28-31 the whole time, so the many-thread rows stop at 4 threads, and 4 threads ran on two cores with their SMT siblings (cpus 10, 11, 26, 27): no row here is at 8 threads. What changed since the run below (proposed decisions 14195–14201 of round r14010's stream Threads):
