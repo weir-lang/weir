@@ -900,9 +900,12 @@ impl Dir {
     /// kernel sees, a network or FUSE one, and every file of a ThreadSanitizer build
     /// (`OperationNotSupported`); one the program neither owns nor may lease
     /// (`PermissionDenied`); one a process holds open for writing (`WouldBlock`);
-    /// one past 256 mapped at once (`TooManyOpenFiles`); one whose copy the program could not
-    /// pay for now, by its cgroup's memory limit, its address-space limit or the system's commit
-    /// limit (`OutOfMemory`).
+    /// one past 256 mapped at once (`TooManyOpenFiles`); one whose copy, with those the files it
+    /// holds mapped may still need, the program could not pay for now, by its cgroup's memory
+    /// limits (`memory.max`, `memory.high`), its address-space limit, the memory the system has
+    /// available or its commit limit (`OutOfMemory`). A writer opening a mapped file waits while
+    /// it is copied (about a millisecond a MiB), and one that opens it non-blocking fails
+    /// (`WouldBlock`) until then.
     pub fn map(&self, path: &[u8]) -> Result<Mapped, ErrorKind> with Fs {
         Ok(Mapped { fd: beneath(open_errno(&self.fd, path, READ | MAP))? })
     }
@@ -1566,6 +1569,14 @@ impl Mapped {
     /// The file's bytes, all of them, as they were when it was mapped.
     pub fn bytes(&self) -> &[u8] {
         map_bytes(&self.fd)
+    }
+
+    /// What the mapped file is now (Rust's `File::metadata`): its device and inode number tell
+    /// whether it is the file another descriptor is open on, as when a program reading a file
+    /// maps the rest of it by its name.
+    pub fn metadata(&self) -> Result<Metadata, ErrorKind> with Fs {
+        let b = [0u8; STAT_LEN];
+        decode(kinded(fd_metadata_errno(&self.fd, &mut b)), &b)
     }
 }
 

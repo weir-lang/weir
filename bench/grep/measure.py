@@ -61,15 +61,19 @@ ONLY_CORPUS = ENV.get("CORPORA", "").split()
 COUNTED = os.path.join(ROOT, "bench", "perf_counted.sh")
 EVENTS = ["instructions:u", "cycles:u", "cycles:k", "context-switches"]
 
-# Which entries of a tree a case searches: every one (`--no-ignore --hidden`), or what the ignore
-# files leave and no hidden name (ripgrep's defaults, its ignore files read whether or not the
-# tree is a repository and none from outside the tree; wgrep's defaults; GNU grep has no such
-# mode and sits these out).
+# Which entries of a tree a case searches: every one (`--no-ignore --hidden`); what the ignore
+# files leave and no hidden name, `.gitignore` read whether or not the tree is a repository
+# (`--no-require-git`, since the `linux` and `weir` corpora are none); or what they leave in a
+# git checkout, `.gitignore` read because it is one (both tools' defaults). None from outside
+# the tree; GNU grep has no such mode and sits the last two out.
 EVERYTHING = "everything"
 IGNORING = "ignoring"
+IN_REPOSITORY = "in-repository"
 FILTERS = {
     EVERYTHING: {"rg": ["--no-ignore", "--hidden"], "wgrep": ["--no-ignore", "--hidden"]},
-    IGNORING: {"rg": ["--no-require-git", "--no-ignore-global", "--no-ignore-parent"], "wgrep": []},
+    IGNORING: {"rg": ["--no-require-git", "--no-ignore-global", "--no-ignore-parent"],
+               "wgrep": ["--no-require-git"]},
+    IN_REPOSITORY: {"rg": ["--no-ignore-global", "--no-ignore-parent"], "wgrep": []},
 }
 
 # A case: its name, the flags every tool takes, the flag GNU grep needs besides, its pattern in
@@ -91,6 +95,7 @@ CASES = [
     ("files", ["--files"], [], {"linux": None, "weir": None}, EVERYTHING),
     ("ignoring", [], [], {"linux": "fn ", "weir": "fn "}, IGNORING),
     ("ignoring-files", ["--files"], [], {"linux": None, "weir": None}, IGNORING),
+    ("ignoring-git", [], [], {"weir-git": "fn "}, IN_REPOSITORY),
 ]
 
 # A corpus: its name, the directory the tools run in, and the path they are given (`.` for a
@@ -98,6 +103,7 @@ CASES = [
 CORPORA = [
     ("linux", ENV["LINUX"], "."),
     ("weir", ENV["REPO"], "."),
+    ("weir-git", ENV["REPO_GIT"], "."),
     ("big", ENV["FILES"], "linux-c.txt"),
     ("rust-src", ENV["FILES"], "rust-src.txt"),
 ]

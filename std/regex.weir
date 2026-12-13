@@ -3315,9 +3315,10 @@ struct Prog {
     groups: usize,
     // The prefix literals: every match starts with one (none when the pattern gives none).
     pre: Lits,
-    // The prefix literals are exactly the pattern's matches, in its preference order: a search
-    // is their search alone and no automaton runs.
-    exact: Bool,
+    // How a search runs: by the automata, or by the literals alone.
+    plan: Plan,
+    // Under `Plan::Folded`, the literal under case folding its search walks (else empty).
+    fold: Fold,
     // The reverse inner strategy: literals every match holds after a part of fixed position in
     // the pattern, and the reverse NFA of that part (both empty when not used); and where a
     // match it confirms ends.
@@ -3340,6 +3341,48 @@ enum InnerEnd: copy {
 enum Want: copy {
     Both,
     End,
+}
+
+// How a search runs, chosen by `new` (regex-automata's `meta::strategy::new`, and one plan of
+// its own).
+enum Plan: copy {
+    // The lazy DFAs, from each candidate of the prefix literals where there are any, or the
+    // reverse inner search; the Pike VM where they give up.
+    Automata,
+    // The prefix literals are exactly the pattern's matches, in its preference order: their
+    // search alone, and no automaton runs.
+    Literals,
+    // The pattern is a literal under case folding (`(?i)spinlock_t`), more case variants than
+    // the prefix literals spell out: the pairs (`pre.pairs`), their places taken from the whole
+    // literal, find candidates, each confirmed by a walk of the pattern's classes (`fold`); the
+    // forward DFA searches only where the candidates are too dense for the walk
+    // (`Regex::folded_in`), with no prefilter (`pre.kind` is L_NONE).
+    Folded,
+}
+
+// A literal under case folding (`Plan::Folded`) of `count` classes, sixteen at most, each of
+// four members at most, which `fold_at` walks. Class `j` is `class[j]`: a byte ORed with its
+// bits 8 to 15 that is its low byte is a member (a letter in either case ORed with 0x20, a
+// single byte with 0; for none 0 ORed with 0xFF, which no byte gives), and so are the others,
+// `word[k]` for `k` from its bits 16 to 23 up to its bits 24 to 31, sixteen in all at most,
+// each `word[k] >> 32` bytes read little-endian (`key_of`) from its low half. Held inline in
+// the `Prog`, words only: an owned buffer there, a payload of `Plan`, or byte arrays had
+// `Regex::new` copy its result in more pieces (ucd-compile, which takes no such plan, 0.75%
+// to 0.9% more instructions).
+struct Fold: copy forget {
+    count: usize,
+    class: [u64; 16],
+    word: [u64; 16],
+}
+
+// What the walk of a folded literal found from a start (`Regex::folded_in`): the leftmost
+// match there; none; or that its candidates cost more than the forward DFA would
+// (`ByFold::spend`), no match starting between the start and `Dense`'s position, from which
+// `Regex::folded_dense` searches on.
+enum Walked: copy {
+    Hit(usize, usize),
+    Miss,
+    Dense(usize),
 }
 
 impl Prog {
@@ -3906,6 +3949,50 @@ fn dfa_for<r>(nfa: &Nfa, classes: &ByteClasses, which: u8, tag_start: Bool) -> D
     }
 }
 
+// `dfa_for`'s DFA with its storage made and nothing in it, which `Dfa::fill` readies with no
+// allocation: a folded literal's forward DFA (`Plan::Folded`) is filled at the first dense
+// stretch its walk gives up on (`Regex::folded_dense`), so that a regex whose walk never does
+// pays only the allocations (the columns and the scratch's words were 1.7% of `Regex::new` for
+// `(?i)spinlock_t` at the baseline level). Its own function, not `dfa_for`'s first half: the
+// copy of the DFA that returning it twice made cost every `Regex::new` 0.7% to 1.4%.
+fn dfa_room<r>(nfa: &Nfa, classes: &ByteClasses, which: u8, tag_start: Bool) -> Dfa in r with
+    Alloc in r,
+{
+    let n = nfa.states.len();
+    let uword = nfa.looks & UNICODE_WORD_LOOKS != 0;
+    let wide = uword && nfa.looks & ASCII_WORD_LOOKS == 0;
+    Dfa {
+        which,
+        reverse: which != NFA_FWD,
+        tag_start,
+        look_mask: look_flags(nfa.looks),
+        flags: ByteFlags { of: [0u8; 256] },
+        cols: Columns { col: [0u16; 256] },
+        stop: 0,
+        cache: cache_for((classes.count +| 1) *| 4, n > 0),
+        wide,
+        quit: uword && !wide,
+        // Each state is expanded once, pushing at most its ways on.
+        stack: Buf::with_capacity(n *| 2 +| nfa.alts.len() +| 2),
+        mark: Buf::with_capacity(n),
+        stamp: 0,
+        next: Buf::with_capacity(n),
+        hold: Buf::with_capacity(if wide { n } else { 0 }),
+    }
+}
+
+// A copy of `b` with the capacity `b` has, its words or none (`Dfa`'s clone).
+fn room_like<r>(b: &Buf<u32>) -> Buf<u32> in r with Alloc in r {
+    let out: Buf<u32> in r = Buf::with_capacity(b.cap);
+    for i in 0..b.len() { if out.len() < out.cap { out.push_within_capacity(b[i]) } }
+    out
+}
+
+// Fills `b` with zeros to its capacity.
+fn zero_to_cap(b: &mut Buf<u32>) {
+    while b.len() < b.cap { b.push_within_capacity(0) }
+}
+
 fn push(stack: &mut Buf<u32>, sp: usize, x: u32) -> usize {
     if sp >= stack.len() { return sp };
     stack[sp] = x;
@@ -4036,6 +4123,31 @@ fn start_slot(anchored: Bool, f: u8) -> usize ensures result < 32 {
 }
 
 impl Dfa {
+    // Readies a DFA that `dfa_room` made as `dfa_for` makes it: each byte's flags and column,
+    // and the scratch's words (`mark`'s capacity is its program's states).
+    fn fill(&mut self, classes: &ByteClasses) {
+        let uword = self.wide || self.quit;
+        let look_mask = self.look_mask;
+        for b in 0..256usize {
+            let c = b.wrap::<u8>();
+            self.flags.of[b & 255] = if uword && c >= 0x80 {
+                NO_START
+            } else {
+                byte_flags(c) & look_mask
+            };
+            self.cols.col[b & 255] = (classes.of(c) *% 4).wrap::<u16>();
+        }
+        zero_to_cap(&mut self.stack);
+        zero_to_cap(&mut self.mark);
+        zero_to_cap(&mut self.next);
+        zero_to_cap(&mut self.hold);
+    }
+
+    // Whether `fill` has readied it: only a folded literal's forward DFA waits for it.
+    fn filled(&self) -> Bool {
+        self.mark.len() > 0
+    }
+
     // The start state if interned since the cache was last cleared, else 0: the anchored start
     // in the kernel, or the unanchored start to add to every closure until a match; `f` the
     // flags of the byte before the search (`edge` for none). Each caller interns a missing one
@@ -5743,6 +5855,71 @@ struct Lits {
     words: Words,
     // A hash table of the literals' first bytes.
     index: Index,
+    // No literal holds a NUL byte, so no match can hold the first one a search reads
+    // (`find_cut`); set by `Regex::new` for its prefix literals, false elsewhere.
+    clean: Bool,
+}
+
+// No classes: the `Fold` of no search but `Plan::Folded`'s.
+const EMPTY_FOLD: Fold = Fold { count: 0, class: [0; 16], word: [0; 16] };
+
+// The end of the match of `f` at `p`, each class's members tried where the one before left
+// off: at most one matches there, being distinct bytes, or distinct scalars none of whose
+// encodings starts another's.
+fn fold_at(f: &Fold, hay: &[u8], p: usize) -> Option<usize> {
+    let n = hay.len();
+    let at = p;
+    for j in 0..16usize {
+        if j >= f.count { break };
+        if at >= n { return None };
+        let c = f.class[j];
+        if u64::from(hay[at]) | c >> 8 & 0xFF == c & 0xFF {
+            at +%= 1;
+            continue;
+        };
+        let k = (c >> 16 & 0xFF).wrap::<usize>();
+        let end = (c >> 24 & 0xFF).wrap::<usize>();
+        loop {
+            if k >= end || k >= 16 { return None };
+            let w = f.word[k];
+            let l = (w >> 32).wrap::<usize>();
+            if l <= n - at && u64::from(key_of(hay, at, l)) == w & 0xFFFF_FFFF { break };
+            k +%= 1;
+        }
+        at +%= (f.word[k & 15] >> 32).wrap::<usize>();
+    }
+    Some(at)
+}
+
+// The longest match of `f`, in bytes: each class's widest member.
+fn fold_most(f: &Fold) -> usize {
+    let most: usize = 0;
+    for j in 0..16usize {
+        if j >= f.count { break };
+        let c = f.class[j];
+        let w: usize = if c >> 8 & 0xFF != 0xFF { 1 } else { 0 };
+        let end = (c >> 24 & 0xFF).wrap::<usize>();
+        for k in (c >> 16 & 0xFF).wrap::<usize>()..end {
+            let l = (f.word[k & 15] >> 32).wrap::<usize>();
+            if l > w { w = l };
+        }
+        most +%= w;
+    }
+    most
+}
+
+// The start of the match of `f` that ends at `e`, none starting before `p`: the first start
+// whose walk ends there. The forward DFA found that end, and a later start ends later
+// (`Builder::folded`), so this start is the leftmost match's, and no further back than the
+// longest match.
+fn fold_start(f: &Fold, hay: &[u8], p: usize, e: usize) -> usize {
+    let most = fold_most(f);
+    let s = if e -| p > most { e -% most } else { p };
+    while s < e {
+        if let Some(x) = fold_at(f, hay, s) { if x == e { return s } };
+        s +%= 1;
+    }
+    e
 }
 
 // Teddy's fingerprint of the literals' first `masks` bytes, one to four [from aho-corasick's
@@ -5840,6 +6017,7 @@ fn lits_none<r>() -> Lits in r with Alloc in r {
         ends: Buf::new(),
         words: Words { word: [0; 64], mask: [0; 64] },
         index: Index { klen: 0, table: [0; 256], keys: [0; 64], next: [0; 64] },
+        clean: false,
     }
 }
 
@@ -6222,6 +6400,80 @@ fn pairs_of<r>(s: &Seq in r) -> Option<(Pairs, u64)> {
     Some((out, rate))
 }
 
+// The forms of a literal under case folding (`Plan::Folded`) for `pairs_of`: its classes'
+// members spelled out in turn while the forms stay sixteen bytes or shorter and 32 or fewer,
+// ASCII letters in lower case, and the first again in upper, which gives `pairs_of` a place a
+// fold tells apart. The pairs then take
+// their places from the whole literal, not only from the prefix literals' first bytes:
+// `(?i)spinlock_t`'s `p` and `c` (`ſ`'s group at the same offsets, `bf` and `o`), a candidate
+// every 2,044 bytes of linux-6.12's `fs`, where `s` and `p` of `spin` left one every 936.
+fn folded_seq<r>(f: &Fold) -> Seq in r with Alloc in r {
+    // The forms so far, `form[i][..size[i]]`, `forms` of them; each class's members are
+    // appended to each while they fit.
+    let form = [[0u8; 16]; 32];
+    let size = [0usize; 32];
+    let forms: usize = 1;
+    for j in 0..16usize {
+        if j >= f.count { break };
+        let c = f.class[j];
+        let (lo, hi) = ((c >> 16 & 0xFF).wrap::<usize>(), (c >> 24 & 0xFF).wrap::<usize>());
+        let one = c >> 8 & 0xFF != 0xFF;
+        let ways = (if one { 1 } else { 0 }) +% (hi -| lo);
+        if ways == 0 || forms *% ways > 32 { break };
+        let next = [[0u8; 16]; 32];
+        let nsize = [0usize; 32];
+        let k: usize = 0;
+        let fits = true;
+        for i in 0..32usize {
+            if i >= forms { break };
+            for v in 0..5usize {
+                if v >= ways { break };
+                // Way 0 is the one byte where there is one, the others after it.
+                let (bits, w) = if one && v == 0 {
+                    (c & 0xFF, 1)
+                } else {
+                    let x = f.word[(lo +% v -% (if one { 1 } else { 0 })) & 15];
+                    (x & 0xFFFF_FFFF, (x >> 32).wrap::<usize>())
+                };
+                let s = size[i];
+                if s +% w > 16 || w > 4 {
+                    fits = false;
+                    break;
+                };
+                let t = form[i];
+                let x = bits;
+                for q in 0..4usize {
+                    if q < w { t[(s +% q) & 15] = x.wrap::<u8>() };
+                    x = x >> 8;
+                }
+                next[k & 31] = t;
+                nsize[k & 31] = s +% w;
+                k +%= 1;
+            }
+        }
+        if !fits { break };
+        form = next;
+        size = nsize;
+        forms = k;
+    }
+    // Each form, and the first again with its ASCII letters in upper case: the pairs take a
+    // place a fold tells apart.
+    let out: Seq in r = seq_new(true);
+    for i in 0..32usize {
+        if i >= forms { break };
+        let n = size[i];
+        let t = form[i];
+        if n <= 16 {
+            out.push(&t[..n], b"", false);
+            if i == 0 {
+                for q in 0..16usize { if is_letter(t[q]) { t[q] = t[q] & 0xDF } }
+                out.push(&t[..n], b"", false);
+            };
+        };
+    }
+    out
+}
+
 // The two lightest places of `ws` (0 for none), only those with no fold where `exact`; 16 for
 // none.
 fn lightest_two(ws: &[u64; 16], folds: &[u8; 16], exact: Bool) -> (usize, usize) {
@@ -6457,6 +6709,43 @@ impl Lits {
         }
     }
 
+    // The leftmost match at or after `from` of the folded literal `f` (`Plan::Folded`), these
+    // its prefix literals: `f`'s pairs, the literals' four-byte Teddy confirming their windows,
+    // and each start both keep walked by `fold_at`, as long as `by`'s credit pays for the walks
+    // (`None` with `by.gave` once it does not).
+    fn find_folded(&self, hay: &[u8], from: usize, f: &Fold, by: &mut ByFold) -> Option<(
+        usize,
+        usize,
+    )> with Isa {
+        let n = hay.len();
+        if from >= n || self.minlen > n { return None };
+        self.by_pairs(hay, from, n - self.minlen, by, f)
+    }
+
+    // L_PAIRS' search from `from` to `last`, each candidate confirmed by `v` (by `f`'s walk
+    // where it folds): one group, or two whose places the windows' loads share or not.
+    fn by_pairs<V: Confirm>(
+        &self,
+        hay: &[u8],
+        from: usize,
+        last: usize,
+        v: &mut V,
+        f: &Fold,
+    ) -> Option<(usize, usize)> with Isa {
+        let g = self.pairs;
+        let b = g.byte;
+        let (p, q) = (Lower1 { s: b[0] }, Lower1 { s: b[1] });
+        if g.groups == 1 {
+            return self.find_groups(hay, from, last, p, q, Never {}, Never {}, OwnLoads {}, v, f)
+        };
+        let (s, t) = (Lower1 { s: b[2] }, Lower1 { s: b[3] });
+        if g.pos[2] == g.pos[0] && g.pos[3] == g.pos[1] {
+            self.find_groups(hay, from, last, p, q, s, t, SharedLoads {}, v, f)
+        } else {
+            self.find_groups(hay, from, last, p, q, s, t, OwnLoads {}, v, f)
+        }
+    }
+
     // The leftmost place at or after `from` where a literal occurs, and the end of the first
     // literal there in preference order.
     fn find(&self, hay: &[u8], from: usize) -> Option<(usize, usize)> with Isa {
@@ -6469,11 +6758,57 @@ impl Lits {
         } else if self.kind == L_BYTE3 {
             scan::find3_in(hay, from, self.c0, self.c1, self.c2)
         } else if self.kind >= L_SETS {
-            return self.find_sets(hay, from)
+            return self.find_sets(hay, from, &mut Blind {})
         } else {
             n
         };
         if i < n { Some((i, i +% 1)) } else { None }
+    }
+
+    // `find` over `hay` cut at its first NUL byte from `from` (`NulCut::shortest_match_at`,
+    // decision 14320): the first occurrence, which ends at or before that NUL, else `None` with
+    // the NUL's offset in `w.nul` (`hay.len()` where there is none). One pass: the watched
+    // instances of the pair, the places and Teddy test each round's bytes for a 0 beside their
+    // candidates, so no byte is read twice but the few their loads do not reach. Only where
+    // `watches`.
+    fn find_cut(&self, hay: &[u8], from: usize, w: &mut NulWatch) -> Option<(usize, usize)> with
+        Isa,
+    {
+        let n = hay.len();
+        if from >= n {
+            w.nul = n;
+            return None
+        };
+        // The bytes before each start's byte that the pair's and the places' loads of their
+        // first place read, at `probe.pos[0]`, under the shortest literal's length: a NUL there
+        // comes before the end of any match. (Teddy reads them, and they are a few.)
+        let e = from +% self.probe.pos[0];
+        let e = if e <= n { e } else { n };
+        let q = scan::find_in(&hay[..e], from, 0);
+        if q < e {
+            w.nul = q;
+            return None
+        };
+        let r = self.find_sets(hay, from, w);
+        if r.is_none() && w.nul >= n {
+            // The kernel read each candidate start's byte at its offset (the pair's and the
+            // places' first place, Teddy's first byte) up to the last start: the bytes after
+            // it are left.
+            let m = self.minlen;
+            let tail = if m <= n && n - m >= from { n - m +% 1 } else { from };
+            w.nul = scan::find_in(hay, tail, 0);
+        };
+        r
+    }
+
+    // Whether `find_cut` reads every byte for a NUL: no literal holds one, and `find` runs
+    // Teddy, the pair or the places. Not the pairs of `(?i)` letters, nor one to three single
+    // bytes: their searches (`std::scan`'s `find2_in`, `find3_in`), called from here too, were
+    // no longer inlined into `find`, and wgrep's tree rows, which never cut, took 1.6% more
+    // instructions (decision 14320).
+    fn watches(&self) -> Bool {
+        let k = self.kind;
+        self.clean && (k == L_SETS || k == L_TEDDY)
     }
 
     // Two places of one byte each by `find_pair`, which inlines into `find`, where the places
@@ -6481,22 +6816,25 @@ impl Lits {
     // and stays out of line (inlined, it leaves `find` too large to take `find_pair`, whose
     // loop then loses its registers: no-match ran 0.196 instructions a byte, 0.204 with Teddy's
     // and the pairs' instances inlined here).
-    fn find_sets(&self, hay: &[u8], from: usize) -> Option<(usize, usize)> with Isa {
+    fn find_sets<W: Nuls + owned>(&self, hay: &[u8], from: usize, w: &mut W) -> Option<(
+        usize,
+        usize,
+    )> with Isa {
         let n = hay.len();
         let m = self.minlen;
         if m > n { return None };
         let last = n -% m;
         let teddy = self.kind == L_TEDDY && teddy_here(self.probe.npos);
         if teddy && self.teddy.keyed && self.teddy.masks == 4 {
-            return self.find_teddy(Mask4 {}, ByKey {}, hay, from, last)
+            return self.find_teddy(Mask4 {}, ByKey {}, hay, from, last, w)
         };
         if self.kind == L_SETS || self.kind == L_TEDDY && !teddy {
             if let Some((o0, b0, o1, b1)) = self.pair() {
                 let stop = Stop {};
-                return self.find_pair(hay, from, last, o0, b0, o1, b1, &mut stop)
+                return self.find_pair(hay, from, last, o0, b0, o1, b1, &mut stop, w)
             }
         };
-        self.find_wide(hay, from, last)
+        self.find_wide(hay, from, last, w)
     }
 
     // The places of L_SETS when they are two of one byte each, `find_pair`'s: each one's offset
@@ -6518,7 +6856,17 @@ impl Lits {
         if self.kind == L_SETS && self.minlen <= n && from < n {
             if let Some((o0, b0, o1, b1)) = self.pair() {
                 let tally = Tally { n: 0, after: from };
-                let _ = self.find_pair(hay, from, n -% self.minlen, o0, b0, o1, b1, &mut tally);
+                let _ = self.find_pair(
+                    hay,
+                    from,
+                    n -% self.minlen,
+                    o0,
+                    b0,
+                    o1,
+                    b1,
+                    &mut tally,
+                    &mut Blind {},
+                );
                 return tally.n
             }
         };
@@ -6534,14 +6882,17 @@ impl Lits {
     // The leftmost candidate from `from` to `last` where a literal occurs, by `Teddy` of `K`'s
     // masks: 64 starts a round, two windows of 32 ORed and tested once, each start a window's
     // lane holds verified by `V`. The last starts, whose loads would pass the end, go 64 at a
-    // time over a copy of their bytes, zeros past the end.
-    fn find_teddy<K: Masks + copy, V: Verify + copy>(
+    // time over a copy of their bytes, zeros past the end. Where `W` watches, a round's 64 bytes
+    // from its first start are tested for a 0 too, in its one test, a minimum and a select more;
+    // the first 0 is `W`'s, and no start from it on is taken.
+    fn find_teddy<K: Masks + copy, V: Verify + copy, W: Nuls + owned>(
         &self,
         k: K,
         v: V,
         hay: &[u8],
         from: usize,
         last: usize,
+        nw: &mut W,
     ) -> Option<(usize, usize)> with Isa {
         let n = hay.len();
         let t = self.teddy.nib;
@@ -6551,7 +6902,24 @@ impl Lits {
             while i <= n - 67 {
                 let a = t.starts32(k, hay, i);
                 let b = t.starts32(k, hay, i + 32);
-                if !(a | b).simd_eq(Simd::splat(0)).all() {
+                let any = a | b;
+                let any = if nw.watched() {
+                    let z = umin(Simd::<u8, 32>::load(hay, i), Simd::<u8, 32>::load(hay, i + 32));
+                    z.simd_eq(Simd::splat(0)).select(Simd::splat(255), any)
+                } else {
+                    any
+                };
+                if !any.simd_eq(Simd::splat(0)).all() {
+                    let cut = if nw.watched() {
+                        let zm = zeros64(
+                            Simd::<u8, 32>::load(hay, i),
+                            Simd::<u8, 32>::load(hay, i + 32),
+                        );
+                        if zm != 0 { i +% zm.trailing_zeros().wrap::<usize>() } else { n }
+                    } else {
+                        n
+                    };
+                    if cut != n { nw.saw(cut) };
                     let w = &mut lanes[..];
                     if !v.keyed() && 64 <= w.len() {
                         Simd::store(w, 0, a);
@@ -6562,6 +6930,7 @@ impl Lits {
                         let z = mask.trailing_zeros().wrap::<usize>();
                         let c = i +% z;
                         if c > last { return None };
+                        if nw.watched() && c >= cut { return None };
                         let e = if v.keyed() {
                             self.at_key(hay, c)
                         } else {
@@ -6570,11 +6939,19 @@ impl Lits {
                         if let Some(e) = e { return Some((c, e)) };
                         mask &= mask -% 1;
                     }
+                    if cut != n { return None };
                 };
                 i += 64;
             }
         };
         while i <= last {
+            let cut = if nw.watched() {
+                let zm = Block::load_tail(hay, i, 0).eq(0);
+                if zm != 0 { i +% zm.trailing_zeros().wrap::<usize>() } else { n }
+            } else {
+                n
+            };
+            if cut != n { nw.saw(cut) };
             let (lo, hi) = (block_at(hay, i), block_at(hay, i +% 64));
             let buf = [0u8; 128];
             let w = &mut buf[..];
@@ -6596,6 +6973,7 @@ impl Lits {
                     let z = mask.trailing_zeros().wrap::<usize>();
                     let c = i +% z;
                     if c > last { return None };
+                    if nw.watched() && c >= cut { return None };
                     let e = if v.keyed() {
                         self.at_key(hay, c)
                     } else {
@@ -6605,6 +6983,7 @@ impl Lits {
                     mask &= mask -% 1;
                 }
             };
+            if cut != n { return None };
             i +%= 64;
         }
         None
@@ -6617,11 +6996,11 @@ impl Lits {
     // lanes joined by minimum and tested once by `group_round`, the windows of a round that
     // holds a candidate made again, so that no round keeps them; the last starts 64 at a time.
     // A window's candidates pass the literals' four-byte Teddy where `lookup16` is a shuffle,
-    // each start it passes verified against its buckets' literals (`in_buckets`), else each
-    // candidate is looked up by `at_key`: a pair of `(?i)` letters leaves a start in hundreds,
-    // most of them no literal, and the fingerprint costs a window what a candidate's scalar
-    // look-up does.
-    fn find_groups<A: Member + copy, B: Member + copy, C: Member + copy, D: Member + copy, L: Loads + copy>(
+    // each start it passes confirmed by `by`, else each candidate is: a pair of `(?i)` letters
+    // leaves a start in hundreds, most of them no literal, and the fingerprint costs a window
+    // what a candidate's scalar look-up does. A walk `by` cannot pay for ends the search, `None`
+    // with where it stopped in `by` (`ByFold::spend`).
+    fn find_groups<A: Member + copy, B: Member + copy, C: Member + copy, D: Member + copy, L: Loads + copy, V: Confirm>(
         &self,
         hay: &[u8],
         from: usize,
@@ -6631,6 +7010,8 @@ impl Lits {
         c: C,
         d: D,
         l: L,
+        by: &mut V,
+        f: &Fold,
     ) -> Option<(usize, usize)> with Isa {
         let n = hay.len();
         let deep = teddy_here(1);
@@ -6653,6 +7034,44 @@ impl Lits {
                     let x1 = group_window(a, b, c, d, s0, s1, s2, s3, i + 32);
                     let x2 = group_window(a, b, c, d, s0, s1, s2, s3, i + 64);
                     let x3 = group_window(a, b, c, d, s0, s1, s2, s3, i + 96);
+                    // `ByFold`: the four windows' Teddy passes made whatever their candidates,
+                    // and the starts both keep tested once, in two words, rather than a window
+                    // at a time, each test a branch the round's few candidates mispredict.
+                    if by.folds() && deep && 131 <= n && i <= n - 131 {
+                        let t = self.teddy.nib;
+                        let lo = zeros64(
+                            both_keep(x0, t.starts32(Mask4 {}, hay, i)),
+                            both_keep(x1, t.starts32(Mask4 {}, hay, i + 32)),
+                        );
+                        let hi = zeros64(
+                            both_keep(x2, t.starts32(Mask4 {}, hay, i + 64)),
+                            both_keep(x3, t.starts32(Mask4 {}, hay, i + 96)),
+                        );
+                        let half: usize = 0;
+                        while half < 2 {
+                            let mask = if half == 0 { lo } else { hi };
+                            while mask != 0 {
+                                let at = i +% half *% 64 +% mask.trailing_zeros().wrap::<usize>();
+                                if at > last { return None };
+                                if let Some(e) = fold_at(f, hay, at) { return Some((at, e)) };
+                                mask &= mask -% 1;
+                            }
+                            half +%= 1;
+                        }
+                        // The round's candidates walked and none matched: the guard pays for
+                        // them at once, after the round. Paid for a candidate or a half round at
+                        // a time, in the loop, the optimiser rebuilt the round's masks from
+                        // their bits, and a search of a haystack of matches ran up to twice its
+                        // instructions; tested before the walks, some 70 more a match.
+                        let walks = (lo.count_ones() +% hi.count_ones()).wrap::<usize>();
+                        if walks != 0 && by.spend(i +% 128, walks) { return None };
+                        i += 128;
+                        while i <= m - 128 && !group_round(a, b, c, d, s0, s1, s2, s3, i) {
+                            i += 128
+                        }
+                        if i > m - 128 { break };
+                        continue;
+                    };
                     let mask = zeros32(x0);
                     let k: usize = 0;
                     loop {
@@ -6666,19 +7085,28 @@ impl Lits {
                                 let z = mask.trailing_zeros().wrap::<usize>();
                                 let at = at0 +% z;
                                 if at > last { return None };
-                                let e = if self.teddy.keyed {
+                                let e = if by.folds() {
+                                    fold_at(f, hay, at)
+                                } else if self.teddy.keyed {
                                     self.at_key(hay, at)
                                 } else {
                                     self.in_buckets(hay, at, lanes[z & 31])
                                 };
                                 if let Some(e) = e { return Some((at, e)) };
+                                if by.spend(at +% 1, 1) { return None };
                                 mask &= mask -% 1;
                             }
                         };
                         while mask != 0 {
                             let at = at0 +% mask.trailing_zeros().wrap::<usize>();
                             if at > last { return None };
-                            if let Some(e) = self.at_key(hay, at) { return Some((at, e)) };
+                            let e = if by.folds() {
+                                fold_at(f, hay, at)
+                            } else {
+                                self.at_key(hay, at)
+                            };
+                            if let Some(e) = e { return Some((at, e)) };
+                            if by.spend(at +% 1, 1) { return None };
                             mask &= mask -% 1;
                         }
                         k +%= 1;
@@ -6706,7 +7134,9 @@ impl Lits {
             while mask != 0 {
                 let at = i +% mask.trailing_zeros().wrap::<usize>();
                 if at > last { return None };
-                if let Some(e) = self.at_key(hay, at) { return Some((at, e)) };
+                let e = if by.folds() { fold_at(f, hay, at) } else { self.at_key(hay, at) };
+                if let Some(e) = e { return Some((at, e)) };
+                if by.spend(at +% 1, 1) { return None };
                 mask &= mask -% 1;
             }
             i +%= 64;
@@ -6720,36 +7150,35 @@ impl Lits {
     // mask count and verification where `teddy_here`, else the places. L_PAIRS: `find_groups`,
     // its second group's places none where it has one. L_SETS: `find_places`, every place's
     // bytes padded to as many as the widest one's, two, four or eight.
-    fn find_wide(&self, hay: &[u8], from: usize, last: usize) -> Option<(usize, usize)> with Isa {
+    // Where `W` watches, Teddy and the places watch with it.
+    fn find_wide<W: Nuls + owned>(
+        &self,
+        hay: &[u8],
+        from: usize,
+        last: usize,
+        nw: &mut W,
+    ) -> Option<(usize, usize)> with Isa {
         if self.kind == L_TEDDY && teddy_here(self.probe.npos) {
             let k = self.teddy.masks;
             return if self.teddy.keyed {
                 if k == 2 {
-                    self.find_teddy(Mask2 {}, ByKey {}, hay, from, last)
+                    self.find_teddy(Mask2 {}, ByKey {}, hay, from, last, nw)
                 } else {
-                    self.find_teddy(Mask3 {}, ByKey {}, hay, from, last)
+                    self.find_teddy(Mask3 {}, ByKey {}, hay, from, last, nw)
                 }
             } else if k == 2 {
-                self.find_teddy(Mask2 {}, ByBucket {}, hay, from, last)
+                self.find_teddy(Mask2 {}, ByBucket {}, hay, from, last, nw)
             } else if k == 3 {
-                self.find_teddy(Mask3 {}, ByBucket {}, hay, from, last)
+                self.find_teddy(Mask3 {}, ByBucket {}, hay, from, last, nw)
             } else {
-                self.find_teddy(Mask4 {}, ByBucket {}, hay, from, last)
+                self.find_teddy(Mask4 {}, ByBucket {}, hay, from, last, nw)
             }
         };
         if self.kind == L_PAIRS {
-            let g = self.pairs;
-            let b = g.byte;
-            let (p, q) = (Lower1 { s: b[0] }, Lower1 { s: b[1] });
-            if g.groups == 1 {
-                return self.find_groups(hay, from, last, p, q, Never {}, Never {}, OwnLoads {})
-            };
-            let (u, v) = (Lower1 { s: b[2] }, Lower1 { s: b[3] });
-            return if g.pos[2] == g.pos[0] && g.pos[3] == g.pos[1] {
-                self.find_groups(hay, from, last, p, q, u, v, SharedLoads {})
-            } else {
-                self.find_groups(hay, from, last, p, q, u, v, OwnLoads {})
-            }
+            // Never watched (`watches`): the watched instance holds no search of the pairs, so
+            // that each of `find_groups`' instances keeps its one caller, which inlines it.
+            if nw.watched() { return None };
+            return self.by_pairs(hay, from, last, &mut ByIndex {}, &EMPTY_FOLD)
         };
         let p = self.probe;
         let w: usize = 0;
@@ -6763,24 +7192,42 @@ impl Lits {
             let a = Fold8 { f: f[0], s: p.set0 };
             let b = Fold8 { f: f[1], s: p.set1 };
             let c = Fold8 { f: f[2], s: p.set2 };
-            self.by_places(hay, from, last, a, b, c)
+            self.by_places(hay, from, last, a, b, c, nw)
         } else if w <= 2 {
-            self.by_places(hay, from, last, Set2 { s: p.set0 }, Set2 { s: p.set1 }, Set2 {
-                s: p.set2,
-            })
+            self.by_places(
+                hay,
+                from,
+                last,
+                Set2 { s: p.set0 },
+                Set2 { s: p.set1 },
+                Set2 { s: p.set2 },
+                nw,
+            )
         } else if w <= 4 {
-            self.by_places(hay, from, last, Set4 { s: p.set0 }, Set4 { s: p.set1 }, Set4 {
-                s: p.set2,
-            })
+            self.by_places(
+                hay,
+                from,
+                last,
+                Set4 { s: p.set0 },
+                Set4 { s: p.set1 },
+                Set4 { s: p.set2 },
+                nw,
+            )
         } else {
-            self.by_places(hay, from, last, Set8 { s: p.set0 }, Set8 { s: p.set1 }, Set8 {
-                s: p.set2,
-            })
+            self.by_places(
+                hay,
+                from,
+                last,
+                Set8 { s: p.set0 },
+                Set8 { s: p.set1 },
+                Set8 { s: p.set2 },
+                nw,
+            )
         }
     }
 
     // `find_places` with the probe's places, `Every` for those it has not.
-    fn by_places<M: Member + copy>(
+    fn by_places<M: Member + copy, W: Nuls + owned>(
         &self,
         hay: &[u8],
         from: usize,
@@ -6788,14 +7235,15 @@ impl Lits {
         a: M,
         b: M,
         c: M,
+        w: &mut W,
     ) -> Option<(usize, usize)> with Isa {
         let k = self.probe.npos;
         if k >= 3 {
-            self.find_places(hay, from, last, a, b, c)
+            self.find_places(hay, from, last, a, b, c, w)
         } else if k == 2 {
-            self.find_places(hay, from, last, a, b, Every {})
+            self.find_places(hay, from, last, a, b, Every {}, w)
         } else {
-            self.find_places(hay, from, last, a, Every {}, Every {})
+            self.find_places(hay, from, last, a, Every {}, Every {}, w)
         }
     }
 
@@ -6803,8 +7251,10 @@ impl Lits {
     // and `c` at the probe's offsets. As `find_pair`: the candidates are three streams of one
     // length, searched 128 a round with no bounds test inside it, each place's compares ORed
     // and the places ANDed in each of four 32-byte windows, the windows ORed and tested once,
-    // and the exact masks taken only on a hit. The last candidates go 64 at a time.
-    fn find_places<A: Member + copy, B: Member + copy, C: Member + copy>(
+    // and the exact masks taken only on a hit. The last candidates go 64 at a time. Where `W`
+    // watches, as `find_pair`: the first place's bytes are tested for a 0 too, joined to the
+    // round's one test.
+    fn find_places<A: Member + copy, B: Member + copy, C: Member + copy, W: Nuls + owned>(
         &self,
         hay: &[u8],
         from: usize,
@@ -6812,6 +7262,7 @@ impl Lits {
         a: A,
         b: B,
         c: C,
+        w: &mut W,
     ) -> Option<(usize, usize)> with Isa {
         let n = hay.len();
         let p = self.probe;
@@ -6841,7 +7292,32 @@ impl Lits {
                     let x1 = x1 | c.miss32(Simd::<u8, 32>::load(s2, i + 32));
                     let x2 = x2 | c.miss32(Simd::<u8, 32>::load(s2, i + 64));
                     let x3 = x3 | c.miss32(Simd::<u8, 32>::load(s2, i + 96));
-                    if umin(umin(x0, x1), umin(x2, x3)).simd_eq(Simd::splat(0)).any() {
+                    let r = umin(umin(x0, x1), umin(x2, x3));
+                    let r = if w.watched() {
+                        let y0 = umin(
+                            Simd::<u8, 32>::load(s0, i),
+                            Simd::<u8, 32>::load(s0, i + 32),
+                        );
+                        let y1 = umin(
+                            Simd::<u8, 32>::load(s0, i + 64),
+                            Simd::<u8, 32>::load(s0, i + 96),
+                        );
+                        umin(r, umin(y0, y1))
+                    } else {
+                        r
+                    };
+                    if r.simd_eq(Simd::splat(0)).any() {
+                        let cut = if w.watched() {
+                            match nul_round(s0, i) {
+                                Some(j) => {
+                                    w.saw(j +% o0);
+                                    j
+                                },
+                                None => n,
+                            }
+                        } else {
+                            n
+                        };
                         // A window's mask at a time: two windows' masks joined into one are a
                         // shuffle of `i1`s, which the x86-64 baseline takes byte by byte.
                         let h: usize = 0;
@@ -6859,25 +7335,36 @@ impl Lits {
                             while mask != 0 {
                                 let at = i +% h *% 32 +% mask.trailing_zeros().wrap::<usize>();
                                 if at > last { return None };
+                                if w.watched() && at >= cut { return None };
                                 if let Some(e) = self.at_key(hay, at) { return Some((at, e)) };
                                 mask &= mask -% 1;
                             }
                             h +%= 1;
                         }
+                        if cut != n { return None };
                     };
                     i += 128;
                 }
             };
         };
         while i <= last {
+            let cut = if w.watched() {
+                let zm = Block::load_tail(hay, i +% o0, 0).eq(0);
+                if zm != 0 { i +% zm.trailing_zeros().wrap::<usize>() } else { n }
+            } else {
+                n
+            };
+            if cut != n { w.saw(cut +% o0) };
             let x = a.miss64(hay, i +% o0) | b.miss64(hay, i +% o1) | c.miss64(hay, i +% o2);
             let mask = x.simd_eq(Simd::splat(0)).to_bits();
             while mask != 0 {
                 let at = i +% mask.trailing_zeros().wrap::<usize>();
                 if at > last { return None };
+                if w.watched() && at >= cut { return None };
                 if let Some(e) = self.at_key(hay, at) { return Some((at, e)) };
                 mask &= mask -% 1;
             }
+            if cut != n { return None };
             i +%= 64;
         }
         None
@@ -6894,8 +7381,11 @@ impl Lits {
     // the answer is the same wherever that is. The last starts, fewer than 128 and their loads
     // near the end, go 64 at a time. Each occurrence goes to `hits`, which stops the search
     // there, answering it, or counts it and moves its floor past it: no candidate before the
-    // floor is taken, and a round starts at the floor when it is further.
-    fn find_pair<H: Hits>(
+    // floor is taken, and a round starts at the floor when it is further. Where `W` watches,
+    // each round tests the bytes of `a`'s loads for a 0 too (`pair_round`, `nul_round`), the
+    // first 0 is `W`'s, and no start whose byte at `o0` is at or past it is taken: such a
+    // candidate holds the NUL, which no literal does (`find_cut`), or starts past it.
+    fn find_pair<H: Hits, W: Nuls + owned>(
         &self,
         hay: &[u8],
         from: usize,
@@ -6905,6 +7395,7 @@ impl Lits {
         o1: usize,
         b1: u8,
         hits: &mut H,
+        w: &mut W,
     ) -> Option<(usize, usize)> with Isa {
         let n = hay.len();
         let i = from;
@@ -6922,6 +7413,17 @@ impl Lits {
                     let x1 = pair_window(a, b, i + 32, v0, v1);
                     let x2 = pair_window(a, b, i + 64, v0, v1);
                     let x3 = pair_window(a, b, i + 96, v0, v1);
+                    let cut = if w.watched() {
+                        match nul_round(a, i) {
+                            Some(j) => {
+                                w.saw(j +% o0);
+                                j
+                            },
+                            None => n,
+                        }
+                    } else {
+                        n
+                    };
                     // A mask of 32 lanes a window: in `Tally`'s instance two joined into a `u64`
                     // became one of 64 lanes, which x86 took apart and rebuilt a lane at a time.
                     let mask = zeros32(x0);
@@ -6930,6 +7432,7 @@ impl Lits {
                         while mask != 0 {
                             let c = i +% k *% 32 +% mask.trailing_zeros().wrap::<usize>();
                             if c > last { return None };
+                            if w.watched() && c >= cut { return None };
                             if c >= hits.floor() {
                                 if let Some(e) = self.at(hay, c) {
                                     if hits.stops(c, e) { return Some((c, e)) }
@@ -6947,12 +7450,13 @@ impl Lits {
                             zeros32(x3)
                         };
                     }
+                    if cut != n { return None };
                     // Back to the last aligned start, under 32 behind, after the first round.
                     i += 128;
                     let f = hits.floor();
                     if f > i { i = f };
                     i -%= (i -% aligned) & 31;
-                    while i <= m - 128 && !pair_round(a, b, i, v0, v1) { i += 128 }
+                    while i <= m - 128 && !pair_round(a, b, i, v0, v1, w) { i += 128 }
                     if i > m - 128 { break };
                 }
             };
@@ -6963,11 +7467,19 @@ impl Lits {
             // The loads are proved inside `hay` but near its end.
             let j0 = i +% o0;
             let j1 = i +% o1;
-            let x = if 64 <= n && j0 <= n - 64 {
-                Block::load(hay, j0).v
+            let xb = if 64 <= n && j0 <= n - 64 {
+                Block::load(hay, j0)
             } else {
-                Block::load_tail(hay, j0, 0).v
+                Block::load_tail(hay, j0, 0)
             };
+            let cut = if w.watched() {
+                let zm = xb.eq(0);
+                if zm != 0 { i +% zm.trailing_zeros().wrap::<usize>() } else { n }
+            } else {
+                n
+            };
+            if cut != n { w.saw(cut +% o0) };
+            let x = xb.v;
             let y = if 64 <= n && j1 <= n - 64 {
                 Block::load(hay, j1).v
             } else {
@@ -6979,15 +7491,66 @@ impl Lits {
             while mask != 0 {
                 let c = i +% mask.trailing_zeros().wrap::<usize>();
                 if c > last { return None };
+                if w.watched() && c >= cut { return None };
                 if c >= hits.floor() {
                     if let Some(e) = self.at(hay, c) { if hits.stops(c, e) { return Some((c, e)) } }
                 };
                 mask &= mask -% 1;
             }
+            if cut != n { return None };
             i +%= 64;
         }
         None
     }
+}
+
+// What a literal search does with the NUL bytes it reads (decision 14320): nothing, or test
+// each round's bytes for one and stop at the first (`NulWatch`, `NulCut::shortest_match_at`).
+// `watched` is a constant of each type, so `Blind`'s instance of a kernel holds no test.
+trait Nuls {
+    // Whether the search tests the bytes it reads for a 0.
+    fn watched(&self) -> Bool;
+    // Takes the offset of the first NUL byte from the search's start, where the search met it.
+    fn saw(&mut self, q: usize);
+}
+
+// Every search's but `find_cut`'s: no test.
+struct Blind: copy forget {}
+
+// `find_cut`'s: the first NUL byte from the start, the haystack's length until one is met.
+struct NulWatch: copy forget {
+    nul: usize,
+}
+
+impl Nuls for Blind {
+    fn watched(&self) -> Bool {
+        false
+    }
+
+    fn saw(&mut self, _q: usize) {}
+}
+
+impl Nuls for NulWatch {
+    fn watched(&self) -> Bool {
+        true
+    }
+
+    fn saw(&mut self, q: usize) {
+        self.nul = q
+    }
+}
+
+// The offset in `s` of the first 0 of the 128 bytes from `i`: `pair_round`'s loads of `a`
+// tested once by their minimum, the exact lane taken only on a hit.
+fn nul_round(s: &[u8], i: usize) -> Option<usize> with Isa requires i + 128 <= s.len() {
+    let x0 = Simd::<u8, 32>::load(s, i);
+    let x1 = Simd::<u8, 32>::load(s, i + 32);
+    let x2 = Simd::<u8, 32>::load(s, i + 64);
+    let x3 = Simd::<u8, 32>::load(s, i + 96);
+    if !umin(umin(x0, x1), umin(x2, x3)).simd_eq(Simd::splat(0)).any() { return None };
+    let lo = zeros64(x0, x1);
+    if lo != 0 { return Some(i +% lo.trailing_zeros().wrap::<usize>()) };
+    Some(i +% 64 +% zeros64(x2, x3).trailing_zeros().wrap::<usize>())
 }
 
 // What a literal search does with each occurrence it finds (`Lits::find_pair`): stop there, or
@@ -7042,14 +7605,29 @@ fn pair_window(
 }
 
 // Whether one of the 128 candidate starts from `i` of `find_pair`'s streams holds both bytes: the
-// four windows' lane-wise minimum, tested by one compare and one mask.
-fn pair_round(a: &[u8], b: &[u8], i: usize, v0: Simd<u8, 32>, v1: Simd<u8, 32>) -> Bool with
-    Isa requires i + 128 <= a.len() && i + 128 <= b.len() {
+// four windows' lane-wise minimum, tested by one compare and one mask. Where `W` watches, a 0
+// among `a`'s 128 bytes counts too: their minimum joins the windows', four minimums more.
+fn pair_round<W: Nuls>(
+    a: &[u8],
+    b: &[u8],
+    i: usize,
+    v0: Simd<u8, 32>,
+    v1: Simd<u8, 32>,
+    w: &W,
+) -> Bool with Isa requires i + 128 <= a.len() && i + 128 <= b.len() {
     let x0 = pair_window(a, b, i, v0, v1);
     let x1 = pair_window(a, b, i + 32, v0, v1);
     let x2 = pair_window(a, b, i + 64, v0, v1);
     let x3 = pair_window(a, b, i + 96, v0, v1);
-    umin(umin(x0, x1), umin(x2, x3)).simd_eq(Simd::splat(0)).any()
+    let r = umin(umin(x0, x1), umin(x2, x3));
+    let r = if w.watched() {
+        let y0 = umin(Simd::<u8, 32>::load(a, i), Simd::<u8, 32>::load(a, i + 32));
+        let y1 = umin(Simd::<u8, 32>::load(a, i + 64), Simd::<u8, 32>::load(a, i + 96));
+        umin(r, umin(y0, y1))
+    } else {
+        r
+    };
+    r.simd_eq(Simd::splat(0)).any()
 }
 
 // The 32 candidate starts from `i` of `find_groups`' streams, each lane zero where both places
@@ -7121,6 +7699,12 @@ fn umin(x: Simd<u8, 32>, y: Simd<u8, 32>) -> Simd<u8, 32> with Isa {
 
 fn umin64(x: Simd<u8, 64>, y: Simd<u8, 64>) -> Simd<u8, 64> with Isa {
     x.simd_lt(y).select(x, y)
+}
+
+// `x`, the pairs' window, with a lane Teddy's `t` passes no bucket at made non-zero: zero where
+// both keep a start.
+fn both_keep(x: Simd<u8, 32>, t: Simd<u8, 32>) -> Simd<u8, 32> with Isa {
+    t.simd_eq(Simd::splat(0)).select(Simd::splat(0xFF), x)
 }
 
 // The zero lanes of `x`, bit `k` lane `k`.
@@ -7297,6 +7881,79 @@ impl Masks for Mask3 {
 impl Masks for Mask4 {
     fn count(&self) -> usize {
         4
+    }
+}
+
+// How `find_groups` confirms a start that holds a group's places: by the prefix literals
+// (`ByIndex`: once the Teddy pass, by the buckets it passed, `in_buckets`, or by the key where a
+// bucket holds more, `at_key`; else by the key), or by the whole folded literal (`ByFold`,
+// `Plan::Folded`, its walk `fold_at`), which no automaton follows while the walks are paid for.
+// `folds` is a constant of each type, as `Verify::keyed`, so that an instance holds the one
+// confirmation and no test to choose it.
+trait Confirm {
+    fn folds(&self) -> Bool;
+    // `walks` walks failed, every start before `end` ruled out: true when that ends the search.
+    fn spend(&mut self, end: usize, walks: usize) -> Bool;
+}
+
+struct ByIndex: copy forget {}
+
+// The walk and its cost guard (memchr's `memmem` `PrefilterState`, counted in classes rather
+// than in candidates): `credit` gains two a byte the search passes (from `prev`, where it
+// started or last paid), up to `cap`, and each failed walk spends `cost`, the literal's classes
+// plus three: a walk costs some 13 cycles and 4.5 a class, the forward DFA 6 a byte, so the
+// walks it pays for cost at most about 1.5 times the DFA. Walks it cannot pay for end the
+// search (`gave`), `stop` where it stopped: every start before it is ruled out
+// (`Regex::folded_in`).
+struct ByFold: copy forget {
+    credit: usize,
+    prev: usize,
+    cap: usize,
+    cost: usize,
+    gave: Bool,
+    stop: usize,
+}
+
+// The guard's bound: some thirty walks of sixteen classes in a row, a few dozen bytes of a
+// dense region before the DFA takes over.
+const CREDIT_MAX: usize = 512;
+
+// The guard of a walk the forward DFA left to itself, having given up: as good as none.
+const UNBOUNDED: usize = 0xFFFF_FFFF;
+
+// The forward DFA's stretch where the walk gave up (`Regex::folded_in`), and the most it
+// doubles to.
+const STRETCH: usize = 4096;
+const STRETCH_MAX: usize = 65536;
+
+impl Confirm for ByIndex {
+    fn folds(&self) -> Bool {
+        false
+    }
+
+    fn spend(&mut self, _end: usize, _walks: usize) -> Bool {
+        false
+    }
+}
+
+impl Confirm for ByFold {
+    fn folds(&self) -> Bool {
+        true
+    }
+
+    fn spend(&mut self, end: usize, walks: usize) -> Bool {
+        let c = self.credit +| (end -| self.prev) *| 2;
+        let c = if c > self.cap { self.cap } else { c };
+        self.prev = end;
+        let cost = walks *| self.cost;
+        if cost > c {
+            self.credit = c;
+            self.gave = true;
+            self.stop = end;
+            return true
+        };
+        self.credit = c -% cost;
+        false
     }
 }
 
@@ -7607,6 +8264,85 @@ impl<r> Builder in r {
         }
     }
 
+    // The pairs and walk of `Plan::Folded` when `h`, whose prefix literals `pre` search with a
+    // four-byte Teddy, is a literal under case folding whose forms give the pairs places.
+    fn fold_plan(&self, h: u32, pre: &Lits in r) -> Option<(Pairs, Fold)> with Alloc in r {
+        if pre.teddy.masks != 4 { return None };
+        let f = self.folded(h)?;
+        let forms: Seq in r = folded_seq(&f);
+        let (g, _) = pairs_of(&forms)?;
+        Some((g, f))
+    }
+
+    // `h` as a literal under case folding (`Plan::Folded`): a concatenation of one to sixteen
+    // classes of four members at most, sixteen past one byte in all, with no byte past ASCII
+    // of a class of bytes beside a scalar past ASCII. A match from a start is then one walk,
+    // and a match from a later start ends later (where both pass a place, each takes the one
+    // member there, whose length its first byte fixes), so the leftmost match's end is the
+    // earliest. `None` otherwise.
+    fn folded(&self, h: u32) -> Option<Fold> with Alloc in r {
+        let parts: Buf<u32> in r = Buf::new();
+        self.flatten(self.uncap(h), &mut parts);
+        if parts.len() == 0 || parts.len() > 16 { return None };
+        let f = EMPTY_FOLD;
+        let others: usize = 0;
+        let (high, wide) = (false, false);
+        for i in 0..parts.len() {
+            let Set(c) = hir_at(&self.hir, parts[i]) else { return None };
+            let d = class_at(&self.classes, c);
+            let j = i & 15;
+            let first = others;
+            let ones = [0u8; 4];
+            let k1: usize = 0;
+            let members: usize = 0;
+            for k in 0..usize::from(d.len) {
+                let x = at64(&self.ranges, usize::from(d.at) +% k);
+                let u = lo_of(x);
+                while u <= hi_of(x) {
+                    if members >= 4 { return None };
+                    members +%= 1;
+                    let buf = [0u8; 4];
+                    let w = if d.bytes {
+                        buf[0] = u.wrap::<u8>();
+                        1
+                    } else {
+                        encode_scalar(u, &mut buf)
+                    };
+                    if u >= 0x80 { if d.bytes { high = true } else { wide = true } };
+                    if high && wide { return None };
+                    if w == 1 {
+                        ones[k1 & 3] = buf[0];
+                        k1 +%= 1;
+                    } else {
+                        if others >= 16 { return None };
+                        f.word[others & 15] = u64::from(key_of(&buf, 0, w)) | w.wrap::<u64>() << 32;
+                        others +%= 1;
+                    };
+                    u +%= 1;
+                }
+            }
+            // One byte in both cases is the one byte, folded; a single byte is; else the bytes
+            // are tried as the others are.
+            let one: u64 = if k1 == 2 && is_letter(ones[0]) && ones[0] ^ 0x20 == ones[1] {
+                u64::from(ones[1] | 0x20) | 0x20 << 8
+            } else if k1 == 1 {
+                u64::from(ones[0])
+            } else {
+                for q in 0..4usize {
+                    if q < k1 {
+                        if others >= 16 { return None };
+                        f.word[others & 15] = u64::from(ones[q]) | 1 << 32;
+                        others +%= 1;
+                    }
+                }
+                0xFF << 8
+            };
+            f.class[j] = one | first.wrap::<u64>() << 16 | others.wrap::<u64>() << 24;
+        }
+        f.count = parts.len();
+        Some(f)
+    }
+
     // The concatenation of `kids[lo..hi]`.
     fn cat_of(&mut self, kids: &Buf<u32> in r, lo: usize, hi: usize) -> u32 with Alloc in r {
         let xs: Buf<u32> in r = Buf::new();
@@ -7872,6 +8608,8 @@ pub struct Regex {
     // The one-pass DFA, for a one-pass pattern with groups or a Unicode word boundary.
     onepass: Option<OnePass>,
     pike: Pike,
+    // A folded literal's walk's credit between searches (`ByFold`).
+    credit: usize,
 }
 
 /// Where a match is: `start..end` in bytes of the haystack searched (the regex crate's
@@ -7915,7 +8653,31 @@ impl Match {
 impl Clone for Regex = DeriveClone;
 impl Clone for Prog = DeriveClone;
 impl Clone for Nfa = DeriveClone;
-impl Clone for Dfa = DeriveClone;
+
+// A clone keeps each buffer's capacity, so that one `dfa_room` made and `fill` has not readied
+// can be filled; its cache starts empty.
+impl Clone for Dfa {
+    fn clone(&self) -> Dfa with Alloc {
+        Dfa {
+            which: self.which,
+            reverse: self.reverse,
+            tag_start: self.tag_start,
+            look_mask: self.look_mask,
+            flags: self.flags,
+            cols: self.cols,
+            stop: self.stop,
+            cache: self.cache.clone(),
+            wide: self.wide,
+            quit: self.quit,
+            stack: room_like(&self.stack),
+            mark: room_like(&self.mark),
+            stamp: self.stamp,
+            next: room_like(&self.next),
+            hold: room_like(&self.hold),
+        }
+    }
+}
+
 impl Clone for Pike = DeriveClone;
 impl Clone for Threads = DeriveClone;
 impl Clone for FirstBytes = CopyClone;
@@ -7936,6 +8698,8 @@ impl Clone for ByteClasses = CopyClone;
 impl Clone for ByteFlags = CopyClone;
 impl Clone for Columns = CopyClone;
 impl Clone for InnerEnd = CopyClone;
+impl Clone for Plan = CopyClone;
+impl Clone for Fold = CopyClone;
 
 impl Eq for Match {
     fn eq(&self, other: &Match) -> Bool {
@@ -8064,19 +8828,41 @@ impl<r> Regex in r {
         let anchored = b.anchored(h);
         // What a search looks for first (regex-automata's `meta::strategy::new`): nothing for a
         // pattern anchored at the start; the prefix literals, a whole search of their own when
-        // they are exact, with no group and no look-around; and when they are no fast search,
-        // the literals of an inner part and the reverse of the part before it.
+        // they are exact, with no group and no look-around, or when the pattern is a literal
+        // under case folding whose forms give the pairs places (`Plan::Folded`, the prefix
+        // literals' four-byte Teddy confirming the pairs' windows, and no prefilter for the
+        // forward DFA, which searches only where the walk gave up); and when they are no fast
+        // search, the literals of an inner part and the reverse of the part before it.
         let pre: Lits in r = lits_none();
-        let exact = false;
+        let plan = Automata;
+        let fold = EMPTY_FOLD;
         if !anchored {
             let seq: Seq in r = optimize(&b.prefixes(h));
             pre = lits_of(&seq);
-            exact = pre.kind != L_NONE && seq.all_exact() && groups == 1 && fwd.looks == 0;
+            pre.clean = scan::find(pre.bytes.as_bytes(), 0, 0) == pre.bytes.len();
+            if pre.kind != L_NONE && groups == 1 && fwd.looks == 0 {
+                if seq.all_exact() {
+                    plan = Literals
+                } else if let Some((g, f)) = b.fold_plan(h, &pre) {
+                    pre.kind = L_NONE;
+                    pre.pairs = g;
+                    plan = Folded;
+                    fold = f;
+                }
+            }
+        };
+        // Whether the plan runs the automata: the reverse DFA, the inner search, the one-pass
+        // DFA and the Pike VM, and the forward DFA, which a folded literal's walk keeps unfilled
+        // for where it gives up.
+        let automata = match plan {
+            Automata => true,
+            Literals => false,
+            Folded => false,
         };
         let inner: Lits in r = lits_none();
         let inner_rev: Nfa in r = empty_nfa();
         let inner_end = Forward;
-        if !anchored && !exact && !pre.fast() {
+        if !anchored && automata && !pre.fast() {
             if let Some((lits, prefix, end)) = b.inner_split(h) {
                 if let Ok(nfa) = compile_nfa(&b, prefix, true) {
                     inner = lits;
@@ -8133,24 +8919,29 @@ impl<r> Regex in r {
             uword: looks & UNICODE_WORD_LOOKS != 0,
             groups,
             pre,
-            exact,
+            plan,
+            fold,
             inner,
             inner_rev,
             inner_end,
         };
-        // An exact search runs no automaton: its caches are left empty. Nor does an anchored
-        // pattern's reverse DFA: its match starts where the search does (`find_in`).
+        // A search by the literals alone runs no automaton: its caches are left empty. Nor does
+        // an anchored pattern's reverse DFA: its match starts where the search does (`find_in`).
         let none: Nfa in r = empty_nfa();
-        let f = if exact { &none } else { &prog.fwd };
-        let rv = if exact || anchored { &none } else { &prog.rev };
-        let fwd_dfa: Dfa in r = dfa_for(f, &prog.classes, NFA_FWD, tag_start);
+        let f = if automata { &prog.fwd } else { &none };
+        let rv = if !automata || anchored { &none } else { &prog.rev };
+        let fwd_dfa: Dfa in r = match plan {
+            Folded => dfa_room(&prog.fwd, &prog.classes, NFA_FWD, tag_start),
+            Automata => dfa_for(f, &prog.classes, NFA_FWD, tag_start),
+            Literals => dfa_for(f, &prog.classes, NFA_FWD, tag_start),
+        };
         let rev_dfa: Dfa in r = dfa_for(rv, &prog.classes, NFA_REV, false);
         let inner_dfa: Dfa in r = dfa_for(&prog.inner_rev, &prog.classes, NFA_INNER, false);
         // regex-automata's `OnePassEngine::new`: without a group or a Unicode word boundary
         // the lazy DFA answers everything the one-pass DFA would.
         let onepass: Option<OnePass in r> = match first {
             OnePassDfa => {
-                if !exact && (groups > 1 || prog.uword) {
+                if automata && (groups > 1 || prog.uword) {
                     onepass_for(&prog.fwd, &prog.classes, groups)
                 } else {
                     None
@@ -8172,6 +8963,7 @@ impl<r> Regex in r {
             inner: inner_dfa,
             onepass,
             pike,
+            credit: CREDIT_MAX,
         })
     }
 
@@ -8268,11 +9060,19 @@ impl Regex {
     // literal and DFA loops are compiled per level and `Widest` is installed once a search.
     fn shortest_match_in(&mut self, hay: &[u8], start: usize) -> Option<usize> with Isa {
         if start > hay.len() { return None };
-        if self.prog.exact {
-            return match self.prog.pre.find(hay, start) {
-                Some((_, e)) => Some(e),
-                None => None,
-            }
+        match self.prog.plan {
+            Automata => (),
+            Literals => {
+                let (_, e) = self.prog.pre.find(hay, start)?;
+                return Some(e)
+            },
+            Folded => {
+                return match self.folded_in(hay, start) {
+                    Hit(_, e) => Some(e),
+                    Miss => None,
+                    Dense(p) => Some(self.folded_dense(hay, start, p, End)?.1),
+                }
+            },
         };
         if self.prog.inner.kind != L_NONE {
             if let Ok(m) = self.inner_find(hay, start, End) {
@@ -8301,6 +9101,119 @@ impl Regex {
         }
     }
 
+    // Whether `NulCut` searches this regex in one pass: it is its literals, and `find_cut`
+    // reads every byte for a NUL. A folded literal (`Plan::Folded`) is searched by the pairs,
+    // which never watch: its pulls take the two passes.
+    fn cut_watched(&self) -> Bool {
+        match self.prog.plan {
+            Literals => self.prog.pre.watches(),
+            Automata => false,
+            Folded => false,
+        }
+    }
+
+    // `Plan::Folded`'s search from `start`: the walk (`Lits::find_folded`) while it pays for its
+    // candidates (`ByFold`, its credit kept in `self.credit` between searches); where they are
+    // too dense (`Walked::Dense`), the forward lazy DFA, unanchored, from where the walk stopped
+    // over a stretch (`folded_dense`). The earliest end it finds is the leftmost match's, a
+    // folded literal's matches ending later as they start later; its start, for `find`, is the
+    // first whose walk ends there (`fold_start`). Where the stretch holds no end,
+    // no match starts before its end less the longest match's length plus one, and the walk
+    // goes on from there. A stretch is STRETCH bytes, twice the last (to STRETCH_MAX) where the
+    // walk gave up again within STRETCH / 8 bytes; where the DFA gives up, the walk alone goes
+    // on, unguarded. This is the walk, which is the whole search unless it gives up; each of the
+    // three searches goes on with `folded_dense` where it does, so that this stays small enough
+    // to inline in them and the walk keeps its own code, out of line, as it had before the DFA
+    // joined it (with the rest inlined here, a search on a haystack of matches close together
+    // ran some 80 instructions more a match).
+    fn folded_in(&mut self, hay: &[u8], start: usize) -> Walked with Isa {
+        let cost = self.prog.fold.count +% 3;
+        let by = ByFold {
+            credit: self.credit,
+            prev: start,
+            cap: CREDIT_MAX,
+            cost,
+            gave: false,
+            stop: 0,
+        };
+        let found = self.prog.pre.find_folded(hay, start, &self.prog.fold, &mut by);
+        self.credit = by.credit;
+        match found {
+            Some((s, e)) => Hit(s, e),
+            None => if by.gave { Dense(by.stop) } else { Miss },
+        }
+    }
+
+    // `folded_in`'s search from where the walk from `start` gave up, `p`: the match, its start
+    // where `want` is `Both`, else its end twice.
+    fn folded_dense(&mut self, hay: &[u8], start: usize, p: usize, want: Want) -> Option<(
+        usize,
+        usize,
+    )> with Isa {
+        let n = hay.len();
+        let cost = self.prog.fold.count +% 3;
+        let by = ByFold {
+            credit: self.credit,
+            prev: p,
+            cap: CREDIT_MAX,
+            cost,
+            gave: false,
+            stop: 0,
+        };
+        let from = start;
+        let stretch: usize = 0;
+        let found = loop {
+            stretch = if stretch == 0 || p -% from >= STRETCH / 8 {
+                STRETCH
+            } else if stretch < STRETCH_MAX {
+                stretch *% 2
+            } else {
+                stretch
+            };
+            if !self.fwd.filled() { self.fwd.fill(&self.prog.classes) };
+            let cut = if n -% p > stretch { p +% stretch } else { n };
+            let part = if cut <= n { &hay[..cut] } else { hay };
+            match self.fwd.find_fwd(&self.prog, part, p, true, false) {
+                At(e) => {
+                    let s = match want {
+                        Both => fold_start(&self.prog.fold, hay, p, e),
+                        End => e,
+                    };
+                    break Some((s, e))
+                },
+                Nothing => {
+                    if cut >= n { break None };
+                    from = cut -% fold_most(&self.prog.fold) +% 1;
+                    by.prev = from;
+                },
+                _ => {
+                    from = p;
+                    by.prev = p;
+                    by.cap = UNBOUNDED;
+                    by.credit = UNBOUNDED;
+                },
+            };
+            by.gave = false;
+            if let Some(m) = self.prog.pre.find_folded(hay, from, &self.prog.fold, &mut by) {
+                break Some(m)
+            };
+            if !by.gave { break None };
+            p = by.stop;
+        };
+        self.credit = if by.credit < CREDIT_MAX { by.credit } else { CREDIT_MAX };
+        found
+    }
+
+    // `Lits::find_cut` of the literals the regex is, at the widest level, as `shortest_match_at`.
+    fn cut_find(&self, hay: &[u8], start: usize, w: &mut NulWatch) -> Option<usize> {
+        with Widest {
+            match self.prog.pre.find_cut(hay, start, w) {
+                Some((_, e)) => Some(e),
+                None => None,
+            }
+        }
+    }
+
     /// The leftmost-first match in `hay`.
     pub fn find(&mut self, hay: &[u8]) -> Option<Match> {
         self.find_at(hay, 0)
@@ -8318,9 +9231,20 @@ impl Regex {
     // `find_at` at the caller's level, as `shortest_match_in`.
     fn find_in(&mut self, hay: &[u8], start: usize) -> Option<Match> with Isa {
         if start > hay.len() { return None };
-        if self.prog.exact {
-            let (s, e) = self.prog.pre.find(hay, start)?;
-            return Some(Match { start: s, end: e })
+        match self.prog.plan {
+            Automata => (),
+            Literals => {
+                let (s, e) = self.prog.pre.find(hay, start)?;
+                return Some(Match { start: s, end: e })
+            },
+            Folded => {
+                let (s, e) = match self.folded_in(hay, start) {
+                    Hit(s, e) => (s, e),
+                    Miss => return None,
+                    Dense(p) => self.folded_dense(hay, start, p, Both)?,
+                };
+                return Some(Match { start: s, end: e })
+            },
         };
         if self.prog.inner.kind != L_NONE {
             if let Ok(m) = self.inner_find(hay, start, Both) { return m }
@@ -8341,9 +9265,19 @@ impl Regex {
     // search for where it starts (regex-automata's `search_half`): the forward DFA alone.
     fn end_at(&mut self, hay: &[u8], start: usize) -> Option<usize> with Isa {
         if start > hay.len() { return None };
-        if self.prog.exact {
-            let (_, e) = self.prog.pre.find(hay, start)?;
-            return Some(e)
+        match self.prog.plan {
+            Automata => (),
+            Literals => {
+                let (_, e) = self.prog.pre.find(hay, start)?;
+                return Some(e)
+            },
+            Folded => {
+                return match self.folded_in(hay, start) {
+                    Hit(_, e) => Some(e),
+                    Miss => None,
+                    Dense(p) => Some(self.folded_dense(hay, start, p, End)?.1),
+                }
+            },
         };
         if self.prog.inner.kind != L_NONE {
             if let Ok(m) = self.inner_find(hay, start, End) { return Some(m?.end) }
@@ -8696,11 +9630,16 @@ impl Matches {
 
     // `count` at the caller's level, `Widest` installed once for the whole walk.
     fn count_in(&mut self, re: &mut Regex, hay: &[u8]) -> usize with Isa {
-        // A pattern that is its literals has no empty match: their search counts them.
-        if re.prog.exact {
-            let c = re.prog.pre.count(hay, self.at);
-            self.at = hay.len() +% 1;
-            return c
+        // A pattern that is its literals has no empty match: their search counts them (a
+        // folded literal's is counted by `end_at` below, its own search).
+        match re.prog.plan {
+            Literals => {
+                let c = re.prog.pre.count(hay, self.at);
+                self.at = hay.len() +% 1;
+                return c
+            },
+            Automata => (),
+            Folded => (),
         };
         let c: usize = 0;
         while self.at <= hay.len() {
@@ -8743,6 +9682,84 @@ impl Matches {
         self.at = m.end;
         self.last_end = m.end +% 1;
         Some(m)
+    }
+}
+
+/// A walk over a haystack cut at its first NUL byte at or after the first pull's start: a text
+/// that ends there, as a grep's binary-file rule reads a file. Each pull searches from a start
+/// the caller gives, as [`Regex::shortest_match_at`] searches the cut haystack, a pull after a
+/// `None` included, and [`NulCut::first_nul`] answers where the cut is. Where the regex is
+/// searched as a set of literals whose search can watch for the NUL, each search tests the bytes
+/// it reads for a 0 beside its candidates, so the haystack is read once; else the first pull
+/// finds the NUL (`std::scan::find`) and every pull searches the haystack up to it, look-around
+/// seeing its end there (decision 14320). Every pull takes the same haystack, from a start at or
+/// after the last one's, the bytes between them holding no NUL (a grep starts each search after
+/// the line of the last match, whose end it found). It holds no borrow, as [`Matches`] holds
+/// none, so the regex stays free between pulls.
+pub struct NulCut: copy {
+    // Where the haystack is cut, once `known`: its first NUL byte from the walk's start, or its
+    // length.
+    nul: usize,
+    // The start of the pull that found the cut: no NUL lies between it and `nul`.
+    lo: usize,
+    known: Bool,
+}
+
+impl NulCut {
+    /// A walk that has read nothing.
+    pub fn new() -> NulCut {
+        NulCut { nul: 0, lo: 0, known: false }
+    }
+
+    // The cut text, where a pull has found the cut and `from` lies in it.
+    fn cut_of(&self, hay: &[u8], from: usize) -> Option<&{hay} [u8]> {
+        let n = self.nul;
+        if self.known && self.lo <= from && from <= n && n <= hay.len() {
+            Some(&hay[..n])
+        } else {
+            None
+        }
+    }
+
+    /// The end of the first match of `re` the search sees at or after `start` in `hay` cut at
+    /// its first NUL byte, as [`Regex::shortest_match_at`] answers it over the cut haystack;
+    /// `None` when there is none before the cut.
+    pub fn shortest_match_at(&mut self, re: &mut Regex, hay: &[u8], start: usize) -> Option<usize> {
+        if !self.known {
+            if re.cut_watched() {
+                let w = NulWatch { nul: hay.len() };
+                let e = re.cut_find(hay, start, &mut w);
+                if e.is_none() {
+                    self.nul = w.nul;
+                    self.lo = start;
+                    self.known = true;
+                };
+                return e
+            };
+            self.nul = scan::find(hay, start, 0);
+            self.lo = start;
+            self.known = true;
+        };
+        let n = self.nul;
+        let cut = if n <= hay.len() { &hay[..n] } else { hay };
+        re.shortest_match_at(cut, start)
+    }
+
+    /// The offset of the first NUL byte of `hay` at or after `from`, `hay.len()` where there is
+    /// none, before a pull or after one: the walk's cut where a pull has found it and `from` is
+    /// in the cut text, else found from `from`. It moves no cut.
+    pub fn first_nul(&self, hay: &[u8], from: usize) -> usize {
+        match self.cut_of(hay, from) {
+            Some(cut) => cut.len(),
+            None => scan::find(hay, from, 0),
+        }
+    }
+
+    /// Where the walk cuts the haystack once a pull has found it: its first NUL byte at or after
+    /// that pull's start, or its length. From there on a pull is the plain search of the cut
+    /// text, which a caller may make itself.
+    pub fn cut(&self) -> Option<usize> {
+        if self.known { Some(self.nul) } else { None }
     }
 }
 

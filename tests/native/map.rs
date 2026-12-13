@@ -2,13 +2,15 @@
 //! the bytes of the map while another process truncates and rewrites the file and while the
 //! program itself does, on io_uring and epoll natively and under `weir run` alike; and a map of a
 //! file open for writing, of a directory, of a FIFO, past the live mappings' limit and of a file
-//! whose copy the process could not pay for is refused alike.
+//! whose copy, with those the live mappings still owe, the process could not pay for is refused
+//! alike; a writer's break whose copy no longer fits keeps the lease rather than get the program
+//! killed.
 
 use std::io::Write;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use super::common::{OutputWithin, RUN_LIMIT, Scratch};
+use super::common::{self, OutputWithin, RUN_LIMIT, Scratch};
 use super::{Bin, Device, O0, O2_TSAN, REAL_BACKENDS, file_analysis, refused, tsan_skipped};
 
 const PROGRAM: &str = r#"use std::buf::{Buf};
@@ -202,28 +204,34 @@ enum Confined {
     Not,
     /// `RLIMIT_AS` of `AS_KIB`, set by the shell that runs it.
     AddressSpace,
-    /// A systemd scope of the user's manager with `memory.max` of `CGROUP_MAX`, and no swap.
-    Cgroup,
+    /// A systemd scope of the user's manager with this memory property, and no swap.
+    Cgroup(&'static str),
 }
 
 const AS_KIB: u64 = 8 << 20;
-const CGROUP_MAX: &str = "512M";
 
 /// `cmd` run in `dir` as `how` confines it: its stdout.
 fn stdout_in(cmd: &Command, dir: &Scratch, how: Confined) -> String {
     let mut sh = match how {
         Confined::Not | Confined::AddressSpace => Command::new("sh"),
-        Confined::Cgroup => {
+        Confined::Cgroup(limit) => {
             let mut c = Command::new("systemd-run");
-            c.args(["--user", "--scope", "-q", "-p", "MemorySwapMax=0", "-p"])
-                .arg(format!("MemoryMax={CGROUP_MAX}"))
-                .arg("sh");
+            c.args([
+                "--user",
+                "--scope",
+                "-q",
+                "-p",
+                "MemorySwapMax=0",
+                "-p",
+                limit,
+                "sh",
+            ]);
             c
         }
     };
     let limit = match how {
         Confined::AddressSpace => format!("ulimit -v {AS_KIB} && "),
-        Confined::Not | Confined::Cgroup => String::new(),
+        Confined::Not | Confined::Cgroup(_) => String::new(),
     };
     sh.arg("-c")
         .arg(format!("{limit}exec \"$0\" \"$@\""))
@@ -245,20 +253,29 @@ fn stdout_in(cmd: &Command, dir: &Scratch, how: Confined) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
-/// Whether the user's systemd manager makes a memory-limited scope here; a host without one
-/// (a container, no user session) cannot run the cgroup half.
+/// Whether the user's systemd manager makes a memory-limited scope here. A host without one (a
+/// container, no user session, no `XDG_RUNTIME_DIR`) cannot run the cgroup tests: a skip
+/// allowed by `WEIR_ALLOW_NO_USER_SCOPES=1`, else a failure.
 fn user_scopes() -> bool {
-    (Command::new("systemd-run"))
+    let scopes = (Command::new("systemd-run"))
         .args(["--user", "--scope", "-q", "-p", "MemoryMax=512M", "true"])
         .output_within(RUN_LIMIT)
-        .is_ok_and(|o| o.status.success())
+        .is_ok_and(|o| o.status.success());
+    if !scopes {
+        common::skip_or_fail(
+            common::ALLOW_NO_USER_SCOPES,
+            "systemd-run --user makes no memory-limited scope here",
+        );
+    }
+    scopes
 }
 
 /// Decisions 14232, 14234, 14250 and 14251: past `MAP_SLOTS` live mappings the next map is
 /// `EMFILE`, a FIFO is refused without waiting for a writer, and a file whose copy would not fit
-/// the process's `RLIMIT_AS`, or its cgroup's `memory.max`, is `ENOMEM` while one whose copy fits
-/// maps, alike under `weir run` and natively on every real backend; built with ThreadSanitizer no
-/// file maps (`EOPNOTSUPP`).
+/// the process's `RLIMIT_AS`, its cgroup's `memory.max` or its cgroup's `memory.high` (decision
+/// 14302: past it the copy is throttled beyond `lease-break-time`) is `ENOMEM` while one whose
+/// copy fits maps, alike under `weir run` and natively on every real backend; built with
+/// ThreadSanitizer no file maps (`EOPNOTSUPP`).
 #[test]
 fn map_limits_real_backends() {
     let dir = Scratch::new("native-map-limits");
@@ -278,11 +295,12 @@ fn map_limits_real_backends() {
     let an = file_analysis(&path, LIMITS);
     let bin = Bin::of(&an, O0);
     let scopes = user_scopes();
-    if !scopes {
-        eprintln!("skipped the cgroup half: systemd-run --user makes no memory-limited scope here");
-    }
-    for how in [Confined::AddressSpace, Confined::Cgroup] {
-        if matches!(how, Confined::Cgroup) && !scopes {
+    for how in [
+        Confined::AddressSpace,
+        Confined::Cgroup("MemoryMax=512M"),
+        Confined::Cgroup("MemoryHigh=512M"),
+    ] {
+        if matches!(how, Confined::Cgroup(_)) && !scopes {
             continue;
         }
         let interpreted = stdout_in(&run, &dir, how);
@@ -309,4 +327,212 @@ fn map_limits_real_backends() {
         out.starts_with("refused at depth 300: Operation not supported\nmapped 0\n"),
         "{out}"
     );
+}
+
+/// Maps `a`, then `b` with `a`'s mapping held, saying what each map answered.
+const TWO: &str = r#"use std::fs::{Blocking, Dir, Fs, cwd};
+use std::string::{print};
+
+// Maps `b` while `a` is mapped.
+fn two(dir: &Dir) with Fs, Stdout {
+    match dir.map(b"a") {
+        Ok(_held) => match dir.map(b"b") {
+            Ok(_) => print(&f"a: mapped\nb: mapped\n"),
+            Err(e) => print(&f"a: mapped\nb: {e}\n"),
+        },
+        Err(e) => print(&f"a: {e}\n"),
+    }
+}
+
+fn main() -> Int with Sys, Stdout {
+    with Blocking {
+        match cwd() {
+            Ok(dir) => {
+                two(&dir);
+                0
+            },
+            Err(_) => 1,
+        }
+    }
+}
+"#;
+
+/// Decision 14232 for two mappings (a defect, found by review MapReview): each map leaves room
+/// for the copies the live mappings still owe, so of two 150 MiB files in a 300 MiB scope the
+/// second is `ENOMEM`, natively (the copies owed, `map_owe`) and under `weir run` (the first's copy
+/// made and charged) alike. Before, natively both mapped and two writers got the program killed.
+#[test]
+fn two_maps_leave_room_for_two_copies_real_backends() {
+    if !user_scopes() {
+        return;
+    }
+    let dir = Scratch::new("native-map-two");
+    let path = dir.join("two.weir");
+    std::fs::write(&path, TWO).expect("write two.weir");
+    for name in ["a", "b"] {
+        (std::fs::File::create(dir.join(name)).and_then(|f| f.set_len(150 << 20)))
+            .expect("sparse file");
+    }
+    let want = "a: mapped\nb: Cannot allocate memory\noutcome: value 0\ntrace: \n";
+    let mut run = Command::new(env!("CARGO_BIN_EXE_weir"));
+    run.arg("run").arg(&path);
+    assert_eq!(
+        stdout_in(&run, &dir, Confined::Cgroup("MemoryMax=300M")),
+        want
+    );
+    let bin = Bin::of(&file_analysis(&path, TWO), O0);
+    for device in REAL_BACKENDS {
+        if refused(device) {
+            continue;
+        }
+        let native = stdout_in(
+            &bin.command(device, None),
+            &dir,
+            Confined::Cgroup("MemoryMax=300M"),
+        );
+        assert_eq!(native, want, "{}", device.name());
+    }
+}
+
+/// Maps `a`, whose copy fits the room at the open, fills 200 MiB of its own, makes `ready` and
+/// waits for a line while a writer tries `a`; then prints the view's length and first byte.
+const FILLS: &str = r#"use std::buf::{Buf};
+use std::error::{ErrorKind};
+use std::fs::{Blocking, Dir, Fs, cwd};
+use std::io::{read_line};
+use std::string::{print};
+
+fn fills(dir: &Dir) -> Result<Unit, ErrorKind> with Fs, Stdin, Stdout, Alloc {
+    let a = dir.map(b"a")?;
+    let big: Buf<u8> = Buf::new();
+    let page = [1u8; 4096];
+    for _ in 0..51200 { big.extend_from_bytes(&page) };
+    dir.write_all(b"ready", b"")?;
+    let line: Buf<u8> = Buf::new();
+    let _ = read_line(&mut line);
+    let x = a.bytes();
+    if 0 < x.len() {
+        let first = x[0];
+        print(&f"{x.len()} {first} {big.len()}\n")
+    };
+    Ok(())
+}
+
+fn main() -> Int with Sys, Stdin, Stdout, Alloc {
+    with Blocking {
+        match cwd() {
+            Ok(dir) => {
+                if let Err(e) = fills(&dir) { print(&f"refused: {e}\n") };
+                0
+            },
+            Err(_) => 1,
+        }
+    }
+}
+"#;
+
+/// A writer's break whose copy the room no longer holds keeps the lease (`map_room` in the
+/// handler; a defect, found by review MapReview): a 150 MiB file mapped in a 300 MiB scope, then
+/// 200 MiB of the program's own, and a writer's non-blocking open is `EWOULDBLOCK` at once and
+/// again 100 ms later, the view unchanged, and opens once the program has ended. Before, the
+/// break's copy got the program OOM-killed. Natively only: the interpreter's snapshot is a copy
+/// made at the open. In a 372 MiB scope the program's use at the break, about 218 MiB on this
+/// build host, leaves room for the 150 MiB copy but not for its margin (`map_margin`, 8.6 MiB
+/// here): the lease is kept (review MapReview3 P1-1; without the margin the copy was made from
+/// 370 MiB on, with it held up to 374 MiB and made at 378 MiB).
+#[test]
+fn a_copy_the_room_cannot_hold_keeps_the_lease_real_backends() {
+    if !user_scopes() {
+        return;
+    }
+    let dir = Scratch::new("native-map-fills");
+    let path = dir.join("fills.weir");
+    std::fs::write(&path, FILLS).expect("write fills.weir");
+    let bin = Bin::of(&file_analysis(&path, FILLS), O0);
+    for (device, limit) in REAL_BACKENDS
+        .into_iter()
+        .flat_map(|d| ["MemoryMax=300M", "MemoryMax=372M"].map(|l| (d, l)))
+    {
+        if refused(device) {
+            continue;
+        }
+        (std::fs::File::create(dir.join("a")).and_then(|f| f.set_len(150 << 20)))
+            .expect("sparse file");
+        let _ = std::fs::remove_file(dir.join("ready"));
+        let cmd = bin.command(device, None);
+        let mut scoped = Command::new("systemd-run");
+        scoped
+            .args([
+                "--user",
+                "--scope",
+                "-q",
+                "-p",
+                "MemorySwapMax=0",
+                "-p",
+                limit,
+            ])
+            .arg(cmd.get_program())
+            .args(cmd.get_args())
+            .current_dir(dir.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for (k, v) in cmd.get_envs() {
+            match v {
+                Some(v) => scoped.env(k, v),
+                None => scoped.env_remove(k),
+            };
+        }
+        let mut child = scoped.spawn().expect("spawn");
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        let started = Instant::now();
+        while !dir.join("ready").exists() {
+            assert!(
+                started.elapsed() < Duration::from_secs(20)
+                    && child.try_wait().ok().flatten().is_none(),
+                "{}: no `ready`",
+                device.name()
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let try_write = || {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(0o4000)
+                .open(dir.join("a"))
+                .map(|_| ())
+                .map_err(|e| e.kind())
+        };
+        let held = Err(std::io::ErrorKind::WouldBlock);
+        assert_eq!(
+            try_write(),
+            held,
+            "{}: a writer while mapped",
+            device.name()
+        );
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(
+            try_write(),
+            held,
+            "{}: a writer after the break",
+            device.name()
+        );
+        let _ = stdin.write_all(b"go\n");
+        drop(stdin);
+        let out = child.wait_with_output().expect("wait");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.starts_with("157286400 0 209715200\n"),
+            "{}: {:?} {stdout}",
+            device.name(),
+            out.status
+        );
+        assert_eq!(
+            try_write(),
+            Ok(()),
+            "{}: a writer after the end",
+            device.name()
+        );
+    }
 }

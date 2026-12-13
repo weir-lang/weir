@@ -419,6 +419,8 @@ static void map_checks(int dfd) {
   dev_close_fd(c.val);
   unlinkat(dfd, "m", 0);
   unlinkat(dfd, "t", 0);
+  CHECK(weir_dev_map_owed() == 0, "copies owed after every mapping closed: %zu",
+        weir_dev_map_owed());
 }
 
 /* A MAP open through `weir_dev_run`, as a thread with no worker makes it: the descriptor, or the
@@ -467,6 +469,50 @@ static void map_unaffordable(int dfd) {
   fd = map_open_run(dfd, "h");
   CHECK(fd >= 0, "map h with room for its copy: errno %ld", (long)-fd);
   if (fd >= 0) CHECK(map_close(fd) == 0, "close h");
+  CHECK(weir_dev_map_owed() == 0, "copies owed after a refusal and a close: %zu",
+        weir_dev_map_owed());
+}
+
+/* Two mappings owe two copies (rt_dev.c `map_owe`): with the address space above the first
+ * mapping holding 2.5 times a file, the second map needs three (its mapping, its copy and the
+ * first's) and is ENOMEM, until a writer's break has copied the first, when it needs two and
+ * maps. The sum owed follows each step. */
+static void map_owed(int dfd) {
+  int f = openat(dfd, "g", O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0644);
+  static char page[4096];
+  memset(page, 'y', sizeof page);
+  for (int k = 0; k < HELD_BYTES / (int)sizeof page; k++)
+    CHECK(write(f, page, sizeof page) == sizeof page, "write g");
+  close(f);
+  int64_t a = map_open_run(dfd, "h");
+  CHECK(a >= 0, "map h: errno %ld", (long)-a);
+  if (a < 0) return;
+  CHECK(weir_dev_map_owed() == HELD_BYTES, "owed after one map: %zu", weir_dev_map_owed());
+  cap_as(vm_bytes() + 2 * HELD_BYTES + HELD_BYTES / 2);
+  int64_t b = map_open_run(dfd, "g");
+  CHECK(b == -ENOMEM, "map g while h's copy is owed: %ld, want -ENOMEM", (long)b);
+  if (b >= 0) map_close(b);
+  CHECK(weir_dev_map_owed() == HELD_BYTES, "owed after a refused map: %zu", weir_dev_map_owed());
+  pid_t writer = fork();
+  if (writer == 0) {
+    int w = openat(dfd, "h", O_WRONLY | O_TRUNC | O_CLOEXEC);
+    _exit(w >= 0 && write(w, "new\n", 4) == 4 ? 0 : 1);
+  }
+  int st = 0;
+  while (waitpid(writer, &st, 0) < 0 && errno == EINTR) {
+  }
+  CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0, "the writer: status %d", st);
+  CHECK(weir_dev_map_owed() == 0, "owed after h's copy: %zu", weir_dev_map_owed());
+  b = map_open_run(dfd, "g");
+  CHECK(b >= 0, "map g once h is copied: errno %ld", (long)-b);
+  CHECK(weir_dev_map_owed() == HELD_BYTES, "owed after g's map: %zu", weir_dev_map_owed());
+  uint64_t n = 0;
+  const volatile uint8_t *v = weir_dev_map_bytes(a, &n);
+  CHECK(n == HELD_BYTES && v[0] == 'x' && v[n - 1] == 'x', "h's view after its copy");
+  CHECK(map_close(a) == 0, "close h");
+  if (b >= 0) CHECK(map_close(b) == 0, "close g");
+  CHECK(weir_dev_map_owed() == 0, "owed after both closed: %zu", weir_dev_map_owed());
+  unlinkat(dfd, "g", 0);
 }
 
 /* A copy that finds no memory keeps the lease (decision 14231): the address space taken away
@@ -487,7 +533,10 @@ static void map_held(int dfd) {
   CHECK(w < 0 && errno == EWOULDBLOCK, "a writer after a copy found no memory: %d errno %d", w,
         errno);
   CHECK(n == HELD_BYTES && b[0] == 'x' && b[n - 1] == 'x', "h's view while held");
+  CHECK(weir_dev_map_owed() == HELD_BYTES, "a held mapping still owes its copy: %zu",
+        weir_dev_map_owed());
   CHECK(map_close(fd) == 0, "close a held mapping");
+  CHECK(weir_dev_map_owed() == 0, "owed after a held mapping's close: %zu", weir_dev_map_owed());
   w = openat(dfd, "h", O_WRONLY | O_CLOEXEC);
   CHECK(w >= 0, "a writer after the close: errno %d", errno);
   if (w >= 0) close(w);
@@ -514,7 +563,54 @@ static void map_sigio(int dfd) {
   }
   CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0, "the writer: status %d", st);
   CHECK(n == HELD_BYTES && b[0] == 'x' && b[n - 1] == 'x', "h's view after a SIGIO break");
+  CHECK(weir_dev_map_owed() == 0, "owed after a SIGIO break's copy: %zu", weir_dev_map_owed());
   CHECK(map_close(fd) == 0, "close h");
+}
+
+/* A room that cannot be read is no room (rt_dev.c `map_room`): with one descriptor left, which
+ * the open takes, the room's reads find none and the map is ENOMEM; with none left, a mapping
+ * made before keeps its lease when a writer arrives, its handler unable to read the room, and
+ * still owes its copy until the close. */
+static void map_unread(int dfd) {
+  int64_t fd = map_open_run(dfd, "h");
+  CHECK(fd >= 0, "map h: errno %ld", (long)-fd);
+  if (fd < 0) return;
+  struct rlimit was, low;
+  getrlimit(RLIMIT_NOFILE, &was);
+  low = was;
+  int free_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+  CHECK(free_fd >= 0, "open /dev/null: errno %d", errno);
+  close(free_fd);
+  low.rlim_cur = (rlim_t)free_fd + 1;
+  CHECK(setrlimit(RLIMIT_NOFILE, &low) == 0, "setrlimit RLIMIT_NOFILE: errno %d", errno);
+  int64_t again = map_open_run(dfd, "h");
+  CHECK(again == -ENOMEM, "map h with no descriptor for the room: %ld, want -ENOMEM", (long)again);
+  if (again >= 0) map_close(again);
+  low.rlim_cur = (rlim_t)free_fd;
+  CHECK(setrlimit(RLIMIT_NOFILE, &low) == 0, "setrlimit RLIMIT_NOFILE: errno %d", errno);
+  pid_t writer = fork();
+  if (writer == 0) {
+    setrlimit(RLIMIT_NOFILE, &was);
+    int w = openat(dfd, "h", O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+    if (w >= 0 || errno != EWOULDBLOCK) _exit(1);
+    struct timespec ts = {.tv_nsec = 100 * 1000 * 1000};
+    nanosleep(&ts, NULL);
+    w = openat(dfd, "h", O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+    _exit(w < 0 && errno == EWOULDBLOCK ? 0 : 2);
+  }
+  int st = 0;
+  while (waitpid(writer, &st, 0) < 0 && errno == EINTR) {
+  }
+  CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0, "a writer while the room cannot be read: status %d",
+        st);
+  CHECK(setrlimit(RLIMIT_NOFILE, &was) == 0, "setrlimit RLIMIT_NOFILE back: errno %d", errno);
+  uint64_t n = 0;
+  const volatile uint8_t *b = weir_dev_map_bytes(fd, &n);
+  CHECK(n == HELD_BYTES && b[0] == 'x' && b[n - 1] == 'x', "h's view while held");
+  CHECK(weir_dev_map_owed() == HELD_BYTES, "a held mapping still owes its copy: %zu",
+        weir_dev_map_owed());
+  CHECK(map_close(fd) == 0, "close a held mapping");
+  CHECK(weir_dev_map_owed() == 0, "owed after the close: %zu", weir_dev_map_owed());
 }
 
 /* Runs `check` in a child process, whose limits are its own; it passes when the child's checks
@@ -538,9 +634,9 @@ static void in_child(const char *what, void (*check)(int), int dfd) {
 static void map_limit_checks(int dfd) {
   static char page[4096];
   memset(page, 'x', sizeof page);
-  void (*checks[])(int) = {map_unaffordable, map_held, map_sigio};
-  const char *names[] = {"map_unaffordable", "map_held", "map_sigio"};
-  for (int i = 0; i < 3; i++) {
+  void (*checks[])(int) = {map_unaffordable, map_held, map_sigio, map_owed, map_unread};
+  const char *names[] = {"map_unaffordable", "map_held", "map_sigio", "map_owed", "map_unread"};
+  for (int i = 0; i < 5; i++) {
     int f = openat(dfd, "h", O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0644);
     for (int k = 0; k < HELD_BYTES / (int)sizeof page; k++)
       CHECK(write(f, page, sizeof page) == sizeof page, "write h");

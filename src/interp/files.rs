@@ -28,6 +28,7 @@ const EOPNOTSUPP: i64 = 95;
 const EXDEV: i64 = 18;
 const ENOTDIR: i64 = 20;
 const EISDIR: i64 = 21;
+const ENOMEM: i64 = 12;
 pub(super) const ERANGE: i64 = 34;
 const ENAMETOOLONG: i64 = 36;
 const ENOTEMPTY: i64 = 39;
@@ -910,10 +911,11 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 FsNode::Dir { .. } | FsNode::Link { .. } => Err(EISDIR),
             },
             FileRef::Host(h) => match lease::take(h, live) {
+                // A copy past the interpreter's memory is one the process cannot pay for
+                // (R-Path clause 8): the open is refused, for the program to read the file, as
+                // natively a copy past the cgroup's room is, and the run goes on.
+                Ok(held) if self.mem.saturating_add(held.len()) > MAX_MEMORY => Err(ENOMEM),
                 Ok(held) => {
-                    if self.mem.saturating_add(held.len()) > MAX_MEMORY {
-                        return Err(Stop::Limit(Limit::Memory));
-                    }
                     self.pay_bytes(held.len())?;
                     held.read()
                 }

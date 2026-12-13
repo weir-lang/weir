@@ -163,6 +163,46 @@ fn main() -> Int with Sys, Stdout {
 }
 "#;
 
+/// A host map whose copy would pass the interpreter's memory limit (`MAX_MEMORY`, 256 MiB) is
+/// refused `ENOMEM`, R-Path clause 8's refusal, for the program to read the file instead, and the
+/// run goes on (decision 14303; it ended `inconclusive (memory limit exhausted)` before, where a
+/// native binary maps the file and finishes).
+#[test]
+fn host_map_past_the_interpreters_memory_is_refused() {
+    let dir = Scratch::new("cli-host-map-memory");
+    std::fs::write(dir.join("one.weir"), ONE).expect("write one.weir");
+    (std::fs::File::create(dir.join("g")).and_then(|f| f.set_len(300 << 20))).expect("sparse g");
+    let (_, out, _) = super::weir_in(dir.path(), &["run", "one.weir"]);
+    assert_eq!(
+        out,
+        "refused: Cannot allocate memory\noutcome: value 0\ntrace: \n"
+    );
+}
+
+/// The refusal is of a copy past the interpreter's memory, not at it: `ONE` has 48 bytes charged
+/// when it maps, so a file of `MAX_MEMORY` (256 MiB) less 48 bytes brings the run to the limit
+/// exactly and is copied (the run then ends as its view's object passes the limit), and one byte
+/// more is `ENOMEM`.
+#[test]
+fn host_map_is_refused_only_past_the_interpreters_memory() {
+    let dir = Scratch::new("cli-host-map-at-memory");
+    std::fs::write(dir.join("one.weir"), ONE).expect("write one.weir");
+    let at = |len: u64| {
+        (std::fs::File::create(dir.join("g")).and_then(|f| f.set_len(len))).expect("sparse g");
+        super::weir_in(dir.path(), &["run", "one.weir"]).1
+    };
+    let limit: u64 = 256 << 20;
+    let out = at(limit - 48);
+    assert!(
+        out.starts_with("outcome: inconclusive (memory limit exhausted"),
+        "{out}"
+    );
+    assert_eq!(
+        at(limit - 47),
+        "refused: Cannot allocate memory\noutcome: value 0\ntrace: \n"
+    );
+}
+
 /// A host map pays fuel for its copy as a read of the file does (`pay_bytes`): under 10000
 /// fuel a 3-byte file maps and a 128 MiB one, 16384 fuel's worth, exhausts it.
 #[test]
@@ -182,6 +222,72 @@ fn host_map_pays_fuel_for_its_copy() {
         .and_then(|f| f.set_len(128 << 20)))
     .expect("grow g");
     assert!(run().starts_with("outcome: inconclusive (fuel limit exhausted"));
+}
+
+/// Makes `ready`, waits for a line, then maps `g` and says what the map answered.
+const LATER: &str = r#"use std::buf::{Buf};
+use std::fs::{Blocking, cwd};
+use std::io::{read_line};
+use std::string::{print};
+
+fn main() -> Int with Sys, Stdin, Stdout, Alloc {
+    with Blocking {
+        match cwd() {
+            Ok(dir) => {
+                let _ = dir.write_all(b"ready", b"");
+                let line: Buf<u8> = Buf::new();
+                let _ = read_line(&mut line);
+                match dir.map(b"g") {
+                    Ok(m) => print(&f"mapped {m.bytes().len()}\n"),
+                    Err(e) => print(&f"refused: {e}\n"),
+                };
+                0
+            },
+            Err(_) => 1,
+        }
+    }
+}
+"#;
+
+/// Decision 14232 for `weir run` under an address-space limit set once the interpreter runs
+/// (`prlimit` on its pid at `ready`): its own size and 64 MiB, so a 100 MiB file, under
+/// `MAX_MEMORY` and below every other limit, is `ENOMEM` for its mapping and copy. Without the
+/// limit read (the room taken as no limit) the copy is made and its allocation fails.
+#[test]
+fn host_map_refused_by_the_address_space_left() {
+    let dir = Scratch::new("cli-host-map-later");
+    std::fs::write(dir.join("later.weir"), LATER).expect("write later.weir");
+    (std::fs::File::create(dir.join("g")).and_then(|f| f.set_len(100 << 20))).expect("sparse g");
+    let mut child = (Command::new(env!("CARGO_BIN_EXE_weir")).args(["run", "later.weir"]))
+        .current_dir(dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn weir");
+    let started = Instant::now();
+    while !dir.join("ready").exists() {
+        assert!(started.elapsed() < Duration::from_secs(30), "no ready");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let status = std::fs::read_to_string(format!("/proc/{}/status", child.id())).expect("status");
+    let kib: u64 = (status.lines())
+        .find_map(|l| l.strip_prefix("VmSize:"))
+        .and_then(|v| v.trim().trim_end_matches("kB").trim().parse().ok())
+        .expect("VmSize");
+    let limit = (kib << 10) + (64 << 20);
+    let set = (Command::new("prlimit"))
+        .args([format!("--pid={}", child.id()), format!("--as={limit}")])
+        .output_within(RUN_LIMIT)
+        .expect("prlimit");
+    assert!(set.status.success(), "prlimit: {set:?}");
+    let mut stdin = child.stdin.take().expect("piped stdin");
+    stdin.write_all(b"go\n").expect("write go");
+    drop(stdin);
+    let out = child.wait_with_output().expect("wait");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "refused: Cannot allocate memory\noutcome: value 0\ntrace: \n"
+    );
 }
 
 /// Maps `f.txt`, makes `ready` and waits for a line; then prints the view.

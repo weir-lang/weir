@@ -5,7 +5,8 @@
 //! the `weir run` output of the program before it, ` ```text unchecked ` its `--unchecked` run,
 //! ` ```text interface ` its `weir interface` and ` ```text query <kind> <target> ` its `weir
 //! query`. The programs in `examples/` print the `//> ` lines that close each file, and
-//! `examples/pkg/README.md`'s ceiling error is the one its edit gives.
+//! `examples/pkg/README.md`'s ceiling error is the one its edit gives. The package `wgrep/` passes
+//! its tests under `weir test` and `weir test --native`.
 //!
 //! Each output is what `weir::cli` prints for the command; trailing whitespace on each line is
 //! ignored because the docs cannot show the `trace: ` of an empty trace.
@@ -768,6 +769,49 @@ fn pkg_example_runs_and_its_readme_ceiling_error_is_exact() {
     );
 }
 
+/// The package `wgrep/` is accepted as the program it builds (`weir check wgrep/main.weir`, which
+/// holds `main` to the `app` ceiling as `weir test` does not), and passes every `#[test]` of its
+/// modules under `weir test`, interpreted and built natively (`--native`): `weir test <dir>` runs
+/// those of every module of the package.
+fn wgrep_tests_pass() {
+    use common::OutputWithin;
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let tests: usize = (common::case_files_ext(root, "wgrep", "weir").iter())
+        .map(|f| {
+            (std::fs::read_to_string(f).expect("read a module"))
+                .matches("#[test]")
+                .count()
+        })
+        .sum();
+    assert!(tests > 0, "wgrep/ holds no `#[test]`");
+    let checked = std::process::Command::new(env!("CARGO_BIN_EXE_weir"))
+        .current_dir(root)
+        .args(["check", "wgrep/main.weir"])
+        .output_within(common::RUN_LIMIT)
+        .expect("run weir check");
+    assert!(
+        checked.status.success() && checked.stdout == b"ok\n",
+        "weir check wgrep/main.weir: expected `ok`, got\n{}{}",
+        String::from_utf8_lossy(&checked.stdout),
+        String::from_utf8_lossy(&checked.stderr)
+    );
+    let want = format!("{tests} tests: {tests} passed, 0 failed");
+    for runner in [&["test", "wgrep"][..], &["test", "--native", "wgrep"]] {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_weir"))
+            .current_dir(root)
+            .args(runner)
+            .output_within(common::RUN_LIMIT)
+            .expect("run weir test");
+        let got = String::from_utf8_lossy(&out.stdout).into_owned()
+            + &String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success() && got.lines().any(|l| l == want),
+            "weir {}: expected `{want}`, got\n{got}",
+            runner.join(" ")
+        );
+    }
+}
+
 /// What `weir check` warns of in `an` (design decision 91), each as it prints it.
 fn warnings_of(an: &Analysis) -> Vec<String> {
     (weir::diagnostics::collect(an, weir::diagnostics::Scope::Check).iter())
@@ -852,21 +896,22 @@ const MEANT_UNUSED: &[(&str, &[&str])] = &[
     ),
 ];
 
-/// std, the programs of `examples/`, tests/std and selfhost/, and the documents' programs
+/// std, the programs of `examples/`, tests/std, selfhost/ and wgrep/, and the documents' programs
 /// write nothing that does nothing (`S-UnusedVar`, `S-UnusedImport`, `S-UnusedMut`,
 /// `S-UnusedItem`, `S-Match`'s unreached arm; design decision 91, v3.58), so the next unused
 /// import fails the edit loop here: each std module checked alone as a library, each example,
-/// tests/std and selfhost/ file, and each program of docs/tutorial.md, docs/reference.md and
-/// docs/idioms.md, as `weir run` loads it, or as a library without a `main`. A program whose
-/// shown output prints a warning (an example's footer, a tutorial block) pins it there on
-/// purpose, and `MEANT_UNUSED` pins the tests/std warnings kept on purpose.
+/// tests/std and selfhost/ file, wgrep/main.weir with the modules it loads, and each program of
+/// docs/tutorial.md, docs/reference.md and docs/idioms.md, as `weir run` loads it, or as a
+/// library without a `main`. A program whose shown output prints a warning (an example's footer,
+/// a tutorial block) pins it there on purpose, and `MEANT_UNUSED` pins the tests/std warnings
+/// kept on purpose.
 #[derive(Clone, Copy)]
 enum Quiet {
     /// A std module, checked alone as a library.
     Module,
     /// An example, unless its footer pins a warning.
     Example,
-    /// A tests/std or selfhost/ program, warning of exactly what `MEANT_UNUSED` pins.
+    /// A tests/std, selfhost/ or wgrep/ program, warning of exactly what `MEANT_UNUSED` pins.
     Program,
 }
 
@@ -935,11 +980,15 @@ fn doc_warns_of_nothing(d: &DocProgram) -> Result<(), String> {
     none(warnings_of(&an))
 }
 
-/// The `.weir` files of `dirs`, by their path from the repository root, sorted, with their text.
-fn sources(dirs: &[&str]) -> Vec<Source> {
+/// The `.weir` files of `paths`, each a directory or one file, by their path from the repository
+/// root, sorted, with their text.
+fn sources(paths: &[&str]) -> Vec<Source> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut files: Vec<PathBuf> = (dirs.iter())
-        .flat_map(|d| common::case_files_ext(root, d, "weir"))
+    let mut files: Vec<PathBuf> = (paths.iter())
+        .flat_map(|p| match root.join(p) {
+            f if f.is_file() => vec![f],
+            _ => common::case_files_ext(root, p, "weir"),
+        })
         .collect();
     files.sort();
     (files.into_iter())
@@ -970,7 +1019,7 @@ struct Case<'p> {
 }
 
 /// The checks over the whole, by name.
-const WHOLE: [(&str, fn()); 9] = [
+const WHOLE: [(&str, fn()); 10] = [
     (
         "examples_md_outputs_are_exact",
         examples_md_outputs_are_exact,
@@ -1001,6 +1050,7 @@ const WHOLE: [(&str, fn()); 9] = [
         "pkg_example_runs_and_its_readme_ceiling_error_is_exact",
         pkg_example_runs_and_its_readme_ceiling_error_is_exact,
     ),
+    ("wgrep_tests_pass", wgrep_tests_pass),
 ];
 
 /// What the cases read, loaded once.
@@ -1085,7 +1135,7 @@ fn main() -> ExitCode {
             .collect(),
         tutorial: &tutorial,
         modules: sources(&["std"]),
-        programs: sources(&["tests/std", "selfhost"]),
+        programs: sources(&["tests/std", "selfhost", "wgrep/main.weir"]),
         docs,
     };
     let mut cases = cases(&inputs);

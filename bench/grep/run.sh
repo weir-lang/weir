@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Runs bench/grep: wgrep.weir against ripgrep, bgrep and GNU grep (README.md). Fetches and
-# checks bgrep and the Linux source tree, snapshots this repository, builds one large file,
-# builds wgrep at the x86-64 baseline and for the host CPU, then measures every case of
+# Runs bench/grep: wgrep (the package wgrep/) against ripgrep, bgrep and GNU grep (README.md).
+# Fetches and checks bgrep and the Linux source tree, snapshots this repository, builds one large
+# file, builds wgrep at the x86-64 baseline and for the host CPU, then measures every case of
 # measure.py on every corpus and prints markdown. Exits 1 when wgrep's output differs from
 # ripgrep's. Run from anywhere after `cargo build --release`, from a plain shell: a sandbox that
 # intercepts `openat2` slows each open std::fs makes by a path of more than one name (the first
@@ -20,7 +20,7 @@
 #   THREADS="2 4 8" the thread counts of the many-thread table (default 2, 4 and 8 below CPUSET's
 #     count, and JOBS); a count k runs on CPUSET's first k cpus, every tool with `-j k`
 #   ROUNDS=5 interleaved rounds of RUNS=3 hyperfine runs; PERF_RUNS=3 perf stat runs
-#   ONLY="case …", CORPORA="linux weir big rust-src" to run some of them
+#   ONLY="case …", CORPORA="linux weir weir-git big rust-src" to run some of them
 set -euo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -116,6 +116,16 @@ if [ "$(cat "$REPO.commit" 2>/dev/null)" != "$REPO_COMMIT" ]; then
     git -C "$ROOT" archive "$REPO_COMMIT" | tar -x -C "$REPO"
     echo "$REPO_COMMIT" >"$REPO.commit"
 fi
+# The same snapshot as a git checkout, a `.git` directory at its root (`git init` with no
+# template: no hook, no exclude), where every tool reads `.gitignore` by default.
+REPO_GIT=$OUT/corpora/weir-git
+if [ "$(cat "$REPO_GIT.commit" 2>/dev/null)" != "$REPO_COMMIT" ]; then
+    rm -rf "$REPO_GIT"
+    mkdir -p "$REPO_GIT"
+    git -C "$ROOT" archive "$REPO_COMMIT" | tar -x -C "$REPO_GIT"
+    git init -q --template= "$REPO_GIT"
+    echo "$REPO_COMMIT" >"$REPO_GIT.commit"
+fi
 
 # One file past the last-level cache, every C source and header of the tree in path order, and
 # rebar's Rust source haystack.
@@ -129,8 +139,8 @@ fi
 cp -u "$ROOT/bench/regex/data/haystacks/rust-src-tools-3b0d4813.txt" "$FILES/rust-src.txt"
 
 mkdir -p "$OUT/baseline" "$OUT/native"
-"$WEIR" build -O -o "$OUT/baseline/wgrep" "$HERE/wgrep.weir"
-"$WEIR" build -O --target-cpu native -o "$OUT/native/wgrep" "$HERE/wgrep.weir"
+"$WEIR" build -O -o "$OUT/baseline/wgrep" "$ROOT/wgrep/main.weir"
+"$WEIR" build -O --target-cpu native -o "$OUT/native/wgrep" "$ROOT/wgrep/main.weir"
 cc -O2 -pthread -o "$OUT/opens" "$HERE/opens.c"
 
 load=$(cut -d ' ' -f 1 /proc/loadavg)
@@ -144,7 +154,7 @@ echo "- bgrep: \`$BGREP\`, $("$BGREP" --version | head -n 1), sha256 $(sha256sum
 echo "- GNU grep: \`$GREP\`, $("$GREP" --version | head -n 1), locale \`${LC_ALL:-${LANG:-C}}\`"
 echo "- $(hyperfine --version); $(perf --version); $(cc --version | head -n 1)"
 echo "- corpora: Linux $(make -s -C "$LINUX" kernelversion 2>/dev/null || echo '?') ($(find "$LINUX" -type f | wc -l) files, $(du -sb "$LINUX" | cut -f1) bytes); this repository at $(git -C "$ROOT" rev-parse --short "$REPO_COMMIT") ($(find "$REPO" -type f | wc -l) files, $(du -sb "$REPO" | cut -f1) bytes); \`linux-c.txt\` $(stat -c %s "$FILES/linux-c.txt") bytes; \`rust-src.txt\` $(stat -c %s "$FILES/rust-src.txt") bytes"
-echo "- the cases but \`ignoring\` search every file: rg and bgrep with \`--no-ignore --hidden\`, wgrep the same; the \`ignoring\` cases leave out what ignore files name and hidden names: rg and bgrep with \`--no-require-git --no-ignore-global --no-ignore-parent\`, wgrep with no flag; output piped to \`wc -c\`; warm page cache"
+echo "- the cases but \`ignoring\` search every file: rg and bgrep with \`--no-ignore --hidden\`, wgrep the same; the \`ignoring\` cases leave out what ignore files name and hidden names: rg and bgrep with \`--no-require-git --no-ignore-global --no-ignore-parent\`, wgrep with \`--no-require-git\`; \`ignoring-git\` the same in a git checkout (\`weir-git\`), rg and bgrep with \`--no-ignore-global --no-ignore-parent\`, wgrep with no flag; output piped to \`wc -c\`; warm page cache"
 echo
 
 # Ignore files: wgrep against ripgrep on fixture trees of gitignore's syntax.
@@ -154,7 +164,7 @@ echo
 "$HERE/parity.sh" "$OUT/native/wgrep" "$RG" "$OUT/parity" || status=1
 echo
 
-export OUT PIN PIPE CPUSET JOBS THREADS ROUNDS RUNS PERF_RUNS RG GREP BGREP LINUX REPO FILES
+export OUT PIN PIPE CPUSET JOBS THREADS ROUNDS RUNS PERF_RUNS RG GREP BGREP LINUX REPO REPO_GIT FILES
 python3 "$HERE/measure.py" "$OUT" "$ROOT" || status=$?
 
 echo "### Binaries"

@@ -1,0 +1,1635 @@
+// The rules of one ignore file, read as ripgrep's `ignore` crate reads them: each line parsed as
+// globset parses a glob and matched as one automaton, a byte of the text at a time, and the rules
+// indexed so that a name is tried against few of them.
+use bytes::{base};
+use std::buf::{Buf};
+use std::bytes::{contains, ends_with, starts_with, to_buf};
+use std::debug::{debug_str};
+use std::fs::{FileType};
+use std::scan::{count, find};
+use std::test::{assert_eq};
+use std::utf8::{char_at, valid_up_to};
+
+// What a rule says of what it matches: a `!` rule keeps it.
+pub enum Verdict: copy {
+    Ignored,
+    Kept,
+}
+
+// What a rule may match: one ending in `/` only a directory.
+enum Applies: copy {
+    Any,
+    Dirs,
+}
+
+// What a rule's pattern is matched against: a pattern with no `/` (but a last one) matches an
+// entry's name at any depth, any other the entry's path beneath the ignore file's directory.
+enum Scope: copy {
+    Base,
+    Whole,
+}
+
+// How a rule is tested: the text equal to its literal, the text ending in it (a name rule that
+// is `*` then a literal), or the whole pattern by `glob`.
+enum Shape: copy {
+    Exact,
+    Suffix,
+    General,
+}
+
+// The bytes a `[…]` class matches.
+struct ByteSet: copy {
+    words: [u64; 4],
+}
+
+impl ByteSet {
+    // Every byte.
+    const ALL: ByteSet = ByteSet { words: [u64::MAX; 4] };
+    // Every byte but `/`: what `?` and `*` match (`literal_separator`).
+    const PART: ByteSet = ByteSet {
+        words: [u64::MAX ^ (1u64 << 47), u64::MAX, u64::MAX, u64::MAX],
+    };
+
+    fn of(b: u8) -> ByteSet {
+        let s = ByteSet { words: [0; 4] };
+        s.add(b);
+        s
+    }
+
+    fn add(&mut self, b: u8) {
+        self.words[usize::from(b >> 6)] |= 1u64 << u64::from(b & 63)
+    }
+
+    fn has(&self, b: u8) -> Bool {
+        (self.words[usize::from(b >> 6)] >> u64::from(b & 63)) & 1 == 1
+    }
+}
+
+// A piece of a parsed pattern, as globset's `Token`s compile to a regular expression over bytes
+// (`(?-u)`, where `.` is any byte, `\n` too: globset builds it with `dot_matches_new_line`).
+enum Tok: copy {
+    // This byte.
+    Byte(u8),
+    // Any one byte but `/` (`?`).
+    One,
+    // Any run of bytes but `/`, the empty one included (`*`).
+    Star,
+    // One byte of the set, never `/` (`[…]`).
+    Class(ByteSet),
+    // `RecursivePrefix`, `(?:/?|.*/)`: nothing, a `/`, or a run that ends in `/`.
+    Lead,
+    // `RecursiveSuffix`, `/.*`: a `/` and any run after it.
+    Trail,
+    // `RecursiveZeroOrMore`, `(?:/|/.*/)`: a `/`, or a run that starts and ends in `/`.
+    Span,
+}
+
+// A position of a rule's automaton (`Rule::prog`), as Thompson's construction makes them, but
+// that every move consuming no byte goes forward, to a later position.
+enum Op: copy {
+    // One byte of the set, then the next position.
+    Eat(ByteSet),
+    // Any run of bytes of the set, the empty one included, then the next position.
+    Run(ByteSet),
+    // The next position and the one given, alike.
+    Fork(usize),
+    // The position given.
+    Jump(usize),
+    // The end: a text that ends here is matched.
+    Done,
+}
+
+// One line of an ignore file, compiled.
+struct Rule {
+    // For `General`: the pattern's automaton, its literal head first, and what this thread's runs
+    // of it have learned.
+    prog: Buf<Op>,
+    dfa: Dfa,
+    // The literal bytes after the pattern's last wildcard or group: all of it for `Exact`.
+    tail: Buf<u8>,
+    // For `General`: the literal bytes the pattern starts with, and its longest literal run
+    // after them, which every text it matches starts with and holds.
+    head: Buf<u8>,
+    need: Buf<u8>,
+    // For `Whole`: how many components each path it matches has, 0 for any (a `**`).
+    parts: usize,
+    shape: Shape,
+    scope: Scope,
+    applies: Applies,
+    verdict: Verdict,
+}
+
+impl Rule {
+    // Whether the rule matches an entry of kind `kind` whose name (`Base`) or path (`Whole`) is
+    // `text`.
+    fn hit(&mut self, text: &[u8], kind: FileType) -> Bool with Alloc, Panic {
+        if let Dirs = self.applies { if !kind.is_dir() { return false } };
+        match self.shape {
+            Exact => text.len() == self.tail.len() && ends_with(text, &self.tail[..]),
+            Suffix => ends_with(text, &self.tail[..]),
+            General => starts_with(text, &self.head[..])
+                && (self.need.len() == 0 || contains(text, &self.need[..]))
+                && self.dfa.accepts(&self.prog, self.head.len(), text),
+        }
+    }
+}
+
+// What a rule's automaton has learned on one thread, which compiles rules of its own: each set of
+// positions a run has reached is a state of a deterministic automaton, and each move found from
+// one on a byte is kept, so a run takes a move it knows in one lookup and works another out by
+// `step`. A byte costs no more than the automaton's simulation, and once its move is known one
+// lookup; the sets kept take at most `KEPT` words, the moves `MOVES`, past which it starts over
+// from the state it is in.
+struct Dfa {
+    // The words of a set of positions: 0 before the first run.
+    w: usize,
+    // State `s`'s positions are `sets[s * w..(s + 1) * w]`: state 0 is the empty set, where a run
+    // fails, and state 1 the start.
+    sets: Buf<u64>,
+    // The states by a hash of their sets, and the moves found by state and byte: slots of
+    // `key << 32 | state`, 0 free, probed from the key's `spread`, a power of two long and at most
+    // half full. A move's key is its state's number times 256 plus its byte plus 1, under 2^32 as
+    // `KEPT` keeps the states under 2^17; `found` counts the moves.
+    index: Buf<u64>,
+    moves: Buf<u64>,
+    found: usize,
+    // The set being worked out, and `step`'s scratch.
+    live: Buf<u64>,
+    next: Buf<u64>,
+}
+
+// The words of sets (1 MiB) and the moves a rule's automaton keeps on a thread.
+const KEPT: usize = 131072;
+const MOVES: usize = 65536;
+
+impl Dfa {
+    fn new() -> Dfa with Alloc {
+        Dfa {
+            w: 0,
+            sets: Buf::new(),
+            index: Buf::new(),
+            moves: Buf::new(),
+            found: 0,
+            live: Buf::new(),
+            next: Buf::new(),
+        }
+    }
+
+    // Whether `prog` matches all of `t`, its first `at` positions being the literal head `t`
+    // starts with: the run from position `at` over `t` from byte `at`.
+    fn accepts(&mut self, prog: &Buf<Op>, at: usize, t: &[u8]) -> Bool with Alloc, Panic {
+        let s = if self.w == 0 { self.work_out(prog, at, None) } else { 1 };
+        for j in at..t.len() {
+            s = match self.moved(s, t[j]) {
+                Some(n) => n,
+                None => self.work_out(prog, at, Some((s, t[j]))),
+            };
+            if s == 0 { return false }
+        };
+        has(&self.sets, s * self.w, prog.len() - 1)
+    }
+
+    // Works out a state a run does not know: for `None` the first states, the empty set and the
+    // start (position `at` and what it reaches); for `Some((s, c))` the move of state `s` on byte
+    // `c`. One function called from both places stays out of the walk's loop that tries the rules
+    // (`last_hit`): inlined into it, the automaton cost 1.5% of a `--files --no-require-git` walk
+    // of the Linux tree in spilled registers.
+    fn work_out(&mut self, prog: &Buf<Op>, at: usize, from: Option<(usize, u8)>) -> usize with
+        Alloc,
+        Panic,
+    {
+        let Some((s, c)) = from else {
+            let w = prog.len() / 64 + 1;
+            self.w = w;
+            self.live.resize(w, 0);
+            self.next.resize(w, 0);
+            set(&mut self.live, at);
+            close(prog, &mut self.live);
+            self.sets.resize(w, 0);
+            self.index.resize(16, 0);
+            self.moves.resize(16, 0);
+            return self.add()
+        };
+        self.learn(prog, s, c)
+    }
+
+    // The state `s` moves to on byte `b`, when that move is known.
+    fn moved(&self, s: usize, b: u8) -> Option<usize> with Panic {
+        let key = s * 256 + usize::from(b) + 1;
+        let (mask, i) = (self.moves.len() - 1, spread(key));
+        loop {
+            let e = self.moves[i & mask];
+            if e == 0 { return None };
+            if (e >> 32).wrap::<usize>() == key { return Some((e & 0xFFFFFFFF).wrap::<usize>()) };
+            i += 1
+        }
+    }
+
+    // Works the move of state `s` on byte `c` out by `step` and answers the state it reaches,
+    // keeping both. When the states or the moves kept are full, it starts over with `s`'s set
+    // the one state but the empty set and the start, and works the move out from there.
+    fn learn(&mut self, prog: &Buf<Op>, s: usize, c: u8) -> usize with Alloc, Panic {
+        let w = self.w;
+        for i in 0..w { self.live[i] = self.sets[s * w + i] };
+        if KEPT < self.sets.len() + w || MOVES <= self.found {
+            self.restart();
+            let s = self.add();
+            return self.learn(prog, s, c)
+        };
+        let n = if step(prog, &mut self.live, c, &mut self.next) {
+            match self.find() {
+                Some(n) => n,
+                None => self.add(),
+            }
+        } else {
+            0
+        };
+        if self.moves.len() <= 2 * (self.found + 1) {
+            let more = grown(&self.moves);
+            let _ = replace(&mut self.moves, more);
+        };
+        let key = (s * 256 + usize::from(c) + 1).wrap::<u64>();
+        put(&mut self.moves, (key << 32) | n.wrap::<u64>());
+        self.found += 1;
+        n
+    }
+
+    // Adds the set `live` as a state: its number.
+    fn add(&mut self) -> usize with Alloc, Panic {
+        let w = self.w;
+        let n = self.sets.len() / w;
+        for i in 0..w { self.sets.push(self.live[i]) };
+        self.enter(n);
+        n
+    }
+
+    // The state whose set is `live`, if there is one.
+    fn find(&self) -> Option<usize> with Panic {
+        let (w, h) = (self.w, hash(&self.live, 0, self.w));
+        let (mask, i) = (self.index.len() - 1, spread(h));
+        loop {
+            let e = self.index[i & mask];
+            if e == 0 { return None };
+            let n = (e & 0xFFFFFFFF).wrap::<usize>();
+            if (e >> 32).wrap::<usize>() == h && same_words(&self.sets, n * w, &self.live) {
+                return Some(n)
+            };
+            i += 1
+        }
+    }
+
+    // Indexes state `n`, the last, by its set.
+    fn enter(&mut self, n: usize) with Alloc, Panic {
+        if self.index.len() <= 2 * n {
+            let more = grown(&self.index);
+            let _ = replace(&mut self.index, more);
+        };
+        let h = hash(&self.sets, n * self.w, self.w);
+        put(&mut self.index, (h.wrap::<u64>() << 32) | n.wrap::<u64>())
+    }
+
+    // Forgets every move and every state but the empty set and the start.
+    fn restart(&mut self) with Alloc, Panic {
+        self.sets.truncate(2 * self.w);
+        self.index.fill(0);
+        self.moves.fill(0);
+        self.found = 0;
+        self.enter(1)
+    }
+}
+
+// Where a probe for `key` starts in a table of slots.
+fn spread(key: usize) -> usize {
+    ((key.wrap::<u64>() *% 0x9E3779B97F4A7C15) >> 32).wrap::<usize>()
+}
+
+// A hash of the set of `w` words at word `from` of `s`, 32 bits.
+fn hash(s: &Buf<u64>, from: usize, w: usize) -> usize with Panic {
+    let h: u64 = 0xCBF29CE484222325;
+    for i in from..from + w { h = (h ^ s[i]) *% 0x100000001B3 };
+    ((h >> 32) ^ (h & 0xFFFFFFFF)).wrap::<usize>()
+}
+
+// Whether the set at word `from` of `sets` is `s`.
+fn same_words(sets: &Buf<u64>, from: usize, s: &Buf<u64>) -> Bool with Panic {
+    for i in 0..s.len() { if sets[from + i] != s[i] { return false } };
+    true
+}
+
+// Puts the slot `e` (`key << 32 | state`) in the first free slot of `slots` from its key's.
+fn put(slots: &mut Buf<u64>, e: u64) with Panic {
+    let (mask, i) = (slots.len() - 1, spread((e >> 32).wrap::<usize>()));
+    while slots[i & mask] != 0 { i += 1 };
+    slots[i & mask] = e
+}
+
+// `slots` twice as long, its slots put again.
+fn grown(slots: &Buf<u64>) -> Buf<u64> with Alloc, Panic {
+    let out: Buf<u64> = Buf::new();
+    out.resize(2 * slots.len(), 0);
+    for e in slots { if *e != 0 { put(&mut out, *e) } };
+    out
+}
+
+// Moves `live` past the byte `c`, `next` its scratch: each live position that takes `c` gives
+// the next (itself for a `Run`), and those are closed. Whether any position is left.
+fn step(prog: &Buf<Op>, live: &mut Buf<u64>, c: u8, next: &mut Buf<u64>) -> Bool with Panic {
+    for w in 0..next.len() { next[w] = 0 };
+    for w in 0..live.len() {
+        let bits = live[w];
+        while bits != 0 {
+            let p = w * 64 + bits.trailing_zeros().wrap::<usize>();
+            bits &= bits -% 1;
+            match prog[p] {
+                Eat(s) => if s.has(c) { set(next, p + 1) },
+                Run(s) => if s.has(c) { set(next, p) },
+                _ => {},
+            }
+        }
+    };
+    close(prog, next);
+    let any = false;
+    for w in 0..live.len() {
+        live[w] = next[w];
+        any = any || next[w] != 0
+    };
+    any
+}
+
+// Adds to the positions `s` every one they reach consuming no byte. Each such move goes to a later
+// position, so one sweep up the bits, which takes in the bits it sets, reaches them all.
+fn close(prog: &Buf<Op>, s: &mut Buf<u64>) with Panic {
+    for w in 0..s.len() {
+        let seen = 0u64;
+        loop {
+            let left = s[w] & (seen ^ u64::MAX);
+            if left == 0 { break };
+            seen |= left & (0 -% left);
+            let p = w * 64 + left.trailing_zeros().wrap::<usize>();
+            match prog[p] {
+                Fork(to) => {
+                    set(s, p + 1);
+                    set(s, to)
+                },
+                Jump(to) => set(s, to),
+                Run(_) => set(s, p + 1),
+                _ => {},
+            }
+        }
+    }
+}
+
+fn set(s: &mut Buf<u64>, p: usize) with Panic {
+    s[p / 64] |= 1u64 << (p % 64).wrap::<u64>()
+}
+
+// Whether the set at word `from` of `s` holds position `p`.
+fn has(s: &Buf<u64>, from: usize, p: usize) -> Bool with Panic {
+    (s[from + p / 64] >> (p % 64).wrap::<u64>()) & 1 == 1
+}
+
+// What a `[` starts, as globset's `parse_class` reads it.
+enum ClassRead: copy {
+    // A class: its bytes, and where the pattern goes on past its `]`.
+    Closed(ByteSet, usize),
+    // No `]` closes it: the `[` is a literal (`allow_unclosed_class`).
+    Open,
+    // A range runs backwards: globset refuses the pattern.
+    Backwards,
+}
+
+// The class whose members start at `j` of `p`, just after its `[`, as globset reads one, a
+// character at a time: `!` or `^` first negates, a `]` first is a member, `a-z` a range of
+// characters (`a-b-c` stretches it to `a-c`, a POSIX class's last range too), a `-` last a
+// member, `[:name:]` a POSIX class (an unknown name is a `[` and the rest is skipped). Its bytes
+// are those of globset's regular expression over bytes (`byte_set`). A class never matches `/`
+// (`literal_separator`).
+fn class_of(p: &[u8], j: usize) -> ClassRead with Alloc, Panic {
+    let ranges: Buf<(char, char)> = Buf::new();
+    let (k, negated, first, ranging) = (j, false, true, false);
+    if k < p.len() && (p[k] == b'!' || p[k] == b'^') {
+        negated = true;
+        k += 1
+    };
+    loop {
+        // The line is UTF-8 (`Rules::parse`), so a character starts at `k` until its end.
+        let Some((c, w)) = char_at(p, k) else { return Open };
+        k += w;
+        if c == ']' && !first { break };
+        if c == '-' && !first && !ranging {
+            ranging = true
+        } else if ranging {
+            let last = ranges.len() - 1;
+            let (low, _) = ranges[last];
+            if c < low { return Backwards };
+            ranges[last] = (low, c);
+            ranging = false
+        } else if c == '[' && k < p.len() && p[k] == b':' {
+            match posix_end(p, k + 1) {
+                Some(e) => {
+                    if !posix(&p[k + 1..e], &mut ranges) { ranges.push((c, c)) };
+                    k = e + 2
+                },
+                None => ranges.push((c, c)),
+            }
+        } else {
+            ranges.push((c, c))
+        };
+        first = false
+    };
+    if ranging { ranges.push(('-', '-')) };
+    let set = byte_set(&ranges[..]);
+    if negated { for w in 0..4 { set.words[w] = set.words[w] ^ u64::MAX } };
+    set.words[0] = set.words[0] & (u64::MAX ^ (1u64 << 47));
+    Closed(set, k)
+}
+
+// The bytes the class of `ranges` matches, as globset writes it for a regular expression over
+// bytes: a character's bytes each a member (`é` is `\xc3\xa9`), and a range from the low end's
+// last byte to the high end's first, beside their other bytes (`é-ü` is `\xc3\xa9-\xc3\xbc`: the
+// bytes `c3`, `a9` to `c3` and `bc`).
+fn byte_set(ranges: &[(char, char)]) -> ByteSet with Panic {
+    let set = ByteSet { words: [0; 4] };
+    for r in ranges {
+        let (low, high) = *r;
+        let (a, b) = ([0u8; 4], [0u8; 4]);
+        let (n, m) = (low.encode_utf8(&mut a), high.encode_utf8(&mut b));
+        if low == high {
+            for i in 0..n { set.add(a[i]) }
+        } else {
+            for i in 0..n - 1 { set.add(a[i]) };
+            for x in a[n - 1]..=b[0] { set.add(x) };
+            for i in 1..m { set.add(b[i]) }
+        }
+    };
+    set
+}
+
+// Where the name of a `[:name:]` that starts at `i` of `p` ends, at its `:]`, as globset's
+// `try_parse_posix_class` reads one: at most eight lowercase ASCII letters; `None` when it is
+// none.
+fn posix_end(p: &[u8], i: usize) -> Option<usize> with Panic {
+    let k = i;
+    loop {
+        if p.len() <= k { return None };
+        let c = p[k];
+        if c == b':' && k + 1 < p.len() && p[k + 1] == b']' { return Some(k) };
+        if !(b'a' <= c && c <= b'z') || 8 <= k - i { return None };
+        k += 1
+    }
+}
+
+// Appends to `ranges` the ranges of the POSIX class `name`; `false` when there is no such class.
+fn posix(name: &[u8], ranges: &mut Buf<(char, char)>) -> Bool with Alloc, Panic {
+    let r: &[u8] = match name {
+        b"alnum" => b"09AZaz",
+        b"alpha" => b"AZaz",
+        b"blank" => b"\t\t  ",
+        b"cntrl" => b"\x00\x1f\x7f\x7f",
+        b"digit" => b"09",
+        b"graph" => b"!~",
+        b"lower" => b"az",
+        b"print" => b" ~",
+        b"punct" => b"!/:@[`{~",
+        b"space" => b"\t\r  ",
+        b"upper" => b"AZ",
+        b"xdigit" => b"09AFaf",
+        _ => return false,
+    };
+    let k = 0usize;
+    while k + 1 < r.len() {
+        ranges.push((char::from(r[k]), char::from(r[k + 1])));
+        k += 2
+    };
+    true
+}
+
+// The length of `line` without its trailing spaces, as the crate's
+// `trim_trailing_unescaped_spaces` has it: an escaped space stays, and so does every space when
+// the line ends in a lone `\`.
+fn trimmed(line: &[u8]) -> usize with Panic {
+    let (i, space) = (0usize, line.len());
+    while i < line.len() {
+        let b = line[i];
+        if b == b'\\' {
+            if line.len() <= i + 1 { return line.len() };
+            i += 2;
+            space = line.len()
+        } else if b == b' ' {
+            if space == line.len() { space = i };
+            i += 1
+        } else {
+            space = line.len();
+            i += 1
+        }
+    };
+    space
+}
+
+// The rule of one line of an ignore file, as `GitignoreBuilder::add_line` reads it (ripgrep 16),
+// appended to `out`: none for a comment, a blank line and a pattern globset refuses. A leading
+// `!` keeps, a leading `/` anchors to the file's directory, a trailing `/` matches only
+// directories, and a pattern with no other `/` matches a name at any depth (the crate's `**/`
+// prefix).
+fn rules_of(line: &[u8], out: &mut Buf<Rule>) with Alloc, Panic {
+    if line.len() == 0 || line[0] == b'#' { return };
+    let n = trimmed(line);
+    if n == 0 { return };
+    let (i, verdict, anchored) = (0usize, Ignored, false);
+    if 2 <= n && line[0] == b'\\' && (line[1] == b'!' || line[1] == b'#') {
+        i = 1
+    } else {
+        if line[0] == b'!' {
+            verdict = Kept;
+            i = 1
+        };
+        if i < n && line[i] == b'/' {
+            anchored = true;
+            i += 1
+        }
+    };
+    // A `!` or a `/` with nothing after it is no rule.
+    if n <= i { return };
+    let (end, applies) = (n, Any);
+    if i < end && line[end - 1] == b'/' {
+        applies = Dirs;
+        end -= 1;
+        if i < end && line[end - 1] == b'\\' { end -= 1 }
+    };
+    let body = &line[i..end];
+    let scope = if anchored || find(body, 0, b'/') < body.len() { Whole } else { Base };
+    // `\/` leaves the empty glob, which the crate's `**/` makes every directory; anchored, it
+    // matches only the empty path.
+    if body.len() == 0 {
+        if let Base = scope {
+            if let Some(ps) = parse(b"**/") { out.push(compile(&ps, scope, applies, verdict)) }
+        };
+        return
+    };
+    // `dir/**` matches what is beneath `dir`, not `dir` itself: the crate adds `/*`.
+    let beneath = match scope {
+        Whole => 3 <= body.len() && ends_with(body, b"/**"),
+        Base => false,
+    };
+    let parsed = if beneath {
+        let text = to_buf(body);
+        text.extend_from_bytes(b"/*");
+        parse(&text[..])
+    } else {
+        parse(body)
+    };
+    let Some(ps) = parsed else { return };
+    out.push(compile(&ps, scope, applies, verdict))
+}
+
+// A piece of a parsed pattern: a token, or a `{…}` group by its number.
+enum Piece: copy {
+    Plain(Tok),
+    Group(usize),
+}
+
+// A pattern read as globset's `Parser` reads one, a tree: its branches, each a run of pieces,
+// the first the pattern's own; its groups, each its branches' numbers, a group nested in another
+// numbered after it; the groups still open, the innermost last; the branch being written;
+// whether a `[` found no `]`, after which globset takes every `[` as a literal; and whether a
+// token matches a `/` (`Lead`, `Trail`, `Span`).
+struct Parser {
+    branches: Buf<Buf<Piece>>,
+    groups: Buf<Buf<usize>>,
+    open: Buf<usize>,
+    at: usize,
+    unclosed: Bool,
+    deep: Bool,
+}
+
+impl Parser {
+    // Appends `t` to the branch being written; a `*` after a `*` is the same pattern.
+    fn push(&mut self, t: Tok) with Alloc, Panic {
+        match t {
+            Star => if let Some(x) = self.branches[self.at].last() {
+                if let Plain(Star) = *x { return }
+            },
+            Lead | Trail | Span => self.deep = true,
+            _ => {},
+        };
+        self.branches[self.at].push(Plain(t))
+    }
+
+    // Whether the pattern is the glob `**` alone: its one piece a `Lead`.
+    fn every(&self) -> Bool with Panic {
+        let top = &self.branches[0];
+        top.len() == 1 && if let Plain(Lead) = top[0] { true } else { false }
+    }
+
+    // Starts a branch and writes into it.
+    fn start(&mut self) -> usize with Alloc {
+        let b = self.branches.len();
+        self.branches.push(Buf::new());
+        self.at = b;
+        b
+    }
+
+    // A `{`: a group of one empty branch, written into.
+    fn open_group(&mut self) with Alloc {
+        let b = self.start();
+        let g = self.groups.len();
+        let one: Buf<usize> = Buf::new();
+        one.push(b);
+        self.groups.push(one);
+        self.open.push(g)
+    }
+
+    // A `,` within a group: its next branch.
+    fn next_branch(&mut self) with Alloc, Panic {
+        let g = self.open[self.open.len() - 1];
+        let b = self.start();
+        self.groups[g].push(b)
+    }
+
+    // A `}`: the innermost open group closes, a piece of the branch it opened in.
+    fn close_group(&mut self) with Alloc, Panic {
+        let Some(g) = self.open.pop() else { return };
+        self.at = match self.open.last() {
+            Some(o) => {
+                let bs = &self.groups[*o];
+                bs[bs.len() - 1]
+            },
+            None => 0,
+        };
+        self.branches[self.at].push(Group(g))
+    }
+
+    // Reads a `*` whose next byte is at `i` of `p`, `prev` the byte before it (0 at the start),
+    // as globset's `parse_star`: a `**` is whole components (`Lead`, `Span`, `Trail`) next to a
+    // `/`, the start or a group's `{` or `,`, else two `*`s. Where the pattern goes on.
+    fn star(&mut self, p: &[u8], i: usize, prev: u8) -> usize with Alloc, Panic {
+        if p.len() <= i || p[i] != b'*' {
+            self.push(Star);
+            return i
+        };
+        let i = i + 1;
+        if self.branches[self.at].len() == 0 {
+            if i < p.len() && p[i] != b'/' {
+                self.push(Star);
+                self.push(Star);
+                return i
+            };
+            self.push(Lead);
+            return if i < p.len() { i + 1 } else { i }
+        };
+        let grouped = 0 < self.open.len();
+        if prev != b'/' && (!grouped || (prev != b',' && prev != b'{')) {
+            self.push(Star);
+            self.push(Star);
+            return i
+        };
+        let (suffix, next) = if p.len() <= i {
+            (true, i)
+        } else if grouped && (p[i] == b',' || p[i] == b'}') {
+            (true, i)
+        } else if p[i] == b'/' {
+            (false, i + 1)
+        } else {
+            self.push(Star);
+            self.push(Star);
+            return i
+        };
+        let t = match self.branches[self.at].pop() {
+            Some(Plain(Lead)) => Lead,
+            Some(Plain(Trail)) => Trail,
+            _ => if suffix { Trail } else { Span },
+        };
+        self.push(t);
+        next
+    }
+
+    // The automaton of the pattern: `.*` for the glob `**` alone; else behind a `Lead` when
+    // `lead`, its first branch's pieces, a group a choice among those of its branches that stand
+    // for something (`empties`). Its last position is `Done`.
+    fn program(&self, lead: Bool) -> Buf<Op> with Alloc, Panic {
+        let ops: Buf<Op> = Buf::new();
+        if self.every() {
+            ops.push(Run(ByteSet::ALL))
+        } else {
+            if lead { emit(Lead, &mut ops) };
+            let empty = self.empties();
+            self.emit_branch(0, &empty[..], &mut ops)
+        };
+        ops.push(Done);
+        ops
+    }
+
+    // Whether each group stands for nothing, by its number: globset leaves out an alternative
+    // whose expression is empty, and a group all of whose are, so a group stands for nothing when
+    // each of its branches holds only groups that do. A group nested in another is numbered after
+    // it, so the last is decided first.
+    fn empties(&self) -> Buf<Bool> with Alloc, Panic {
+        let empty: Buf<Bool> = Buf::new();
+        empty.resize(self.groups.len(), false);
+        let g = self.groups.len();
+        while 0 < g {
+            g -= 1;
+            let all = true;
+            for b in &self.groups[g] {
+                if !self.stands_for_nothing(*b, &empty[..]) { all = false }
+            };
+            empty[g] = all
+        };
+        empty
+    }
+
+    // Whether branch `b` holds only groups that stand for nothing.
+    fn stands_for_nothing(&self, b: usize, empty: &[Bool]) -> Bool with Panic {
+        for x in &self.branches[b] {
+            match *x {
+                Plain(_) => return false,
+                Group(g) => if !empty[g] { return false },
+            }
+        };
+        true
+    }
+
+    // Appends the positions of branch `b` to `ops`. It recurses only into a nested group, which
+    // `parse` refuses past 100 deep, as globset does.
+    fn emit_branch(&self, b: usize, empty: &[Bool], ops: &mut Buf<Op>) with Alloc, Panic {
+        for x in &self.branches[b] {
+            match *x {
+                Plain(t) => emit(t, ops),
+                Group(g) => if !empty[g] { self.emit_group(g, empty, ops) },
+            }
+        }
+    }
+
+    // Appends the positions of group `g`, one that stands for something: a `Fork` to the next
+    // alternative before each but the last, a `Jump` past the last after each.
+    fn emit_group(&self, g: usize, empty: &[Bool], ops: &mut Buf<Op>) with Alloc, Panic {
+        let alts = &self.groups[g];
+        let last = alts.len();
+        for k in 0..alts.len() { if !self.stands_for_nothing(alts[k], empty) { last = k } };
+        let jumps: Buf<usize> = Buf::new();
+        for k in 0..alts.len() {
+            if k == last {
+                self.emit_branch(alts[k], empty, ops)
+            } else if !self.stands_for_nothing(alts[k], empty) {
+                let fork = ops.len();
+                ops.push(Fork(0));
+                self.emit_branch(alts[k], empty, ops);
+                jumps.push(ops.len());
+                ops.push(Jump(0));
+                let next = ops.len();
+                ops[fork] = Fork(next)
+            }
+        };
+        let end = ops.len();
+        for j in &jumps { ops[*j] = Jump(end) }
+    }
+}
+
+// Appends the positions of the token `t` to `ops`: `Lead` is `(?:.*/)?`, `Span` `/(?:.*/)?`.
+fn emit(t: Tok, ops: &mut Buf<Op>) with Alloc, Panic {
+    match t {
+        Byte(b) => ops.push(Eat(ByteSet::of(b))),
+        One => ops.push(Eat(ByteSet::PART)),
+        Star => ops.push(Run(ByteSet::PART)),
+        Class(s) => ops.push(Eat(s)),
+        Lead => maybe_dirs(ops),
+        Trail => {
+            ops.push(Eat(ByteSet::of(b'/')));
+            ops.push(Run(ByteSet::ALL))
+        },
+        Span => {
+            ops.push(Eat(ByteSet::of(b'/')));
+            maybe_dirs(ops)
+        },
+    }
+}
+
+// Appends `(?:.*/)?`: any run that ends in `/`, or nothing.
+fn maybe_dirs(ops: &mut Buf<Op>) with Alloc, Panic {
+    let at = ops.len();
+    ops.push(Fork(at + 3));
+    ops.push(Run(ByteSet::ALL));
+    ops.push(Eat(ByteSet::of(b'/')))
+}
+
+// The pieces of `p` as globset parses a glob with the `ignore` crate's options
+// (`literal_separator`, `backslash_escape`, `allow_unclosed_class`); `None` where it refuses one:
+// a `\` last, a class range that runs backwards, a `{` not closed, a `}` that closes none, groups
+// nested past 100.
+fn parse(p: &[u8]) -> Option<Parser> with Alloc, Panic {
+    let ps = Parser {
+        branches: Buf::new(),
+        groups: Buf::new(),
+        open: Buf::new(),
+        at: 0,
+        unclosed: false,
+        deep: false,
+    };
+    // No branch holds more pieces than the pattern has bytes.
+    ps.branches.push(Buf::with_capacity(p.len()));
+    let i = 0usize;
+    while i < p.len() {
+        let c = p[i];
+        let prev = if 0 < i { p[i - 1] } else { 0 };
+        i += 1;
+        if c == b'?' {
+            ps.push(One)
+        } else if c == b'*' {
+            i = ps.star(p, i, prev)
+        } else if c == b'[' && !ps.unclosed {
+            match class_of(p, i) {
+                Closed(set, k) => {
+                    ps.push(Class(set));
+                    i = k
+                },
+                Open => {
+                    ps.push(Byte(c));
+                    ps.unclosed = true
+                },
+                Backwards => return None,
+            }
+        } else if c == b'{' {
+            if 100 <= ps.open.len() { return None };
+            ps.open_group()
+        } else if c == b'}' {
+            if ps.open.len() == 0 { return None };
+            ps.close_group()
+        } else if c == b',' && 0 < ps.open.len() {
+            ps.next_branch()
+        } else if c == b'\\' {
+            if p.len() <= i { return None };
+            ps.push(Byte(p[i]));
+            i += 1
+        } else {
+            ps.push(Byte(c))
+        }
+    };
+    if 0 < ps.open.len() { return None };
+    Some(ps)
+}
+
+// The rule of a parsed line: a literal (`Exact`), a `*` then a literal (`Suffix`), or else the
+// pattern's automaton behind the literal bytes every text it matches starts with, holds and ends
+// with, read off its first branch. A name rule whose tokens can match a `/` (a `**` in a group) is
+// a path rule behind the crate's `**/`, but for the glob `**` alone, which is `.*`.
+fn compile(ps: &Parser, scope: Scope, applies: Applies, verdict: Verdict) -> Rule with
+    Alloc,
+    Panic,
+{
+    let top = &ps.branches[0];
+    let lead = match scope {
+        Base => ps.deep && !ps.every(),
+        Whole => false,
+    };
+    let scope = if lead { Whole } else { scope };
+    let n = top.len();
+    let t = n;
+    while 0 < t {
+        let Plain(Byte(_)) = top[t - 1] else { break };
+        t -= 1
+    };
+    let tail = literal(&top[..], t, n);
+    let shape = match (t, scope) {
+        (0, _) => Exact,
+        (1, Base) => if let Plain(Star) = top[0] { Suffix } else { General },
+        _ => General,
+    };
+    let h = 0usize;
+    while h < n && !lead {
+        let Plain(Byte(_)) = top[h] else { break };
+        h += 1
+    };
+    let (at, len, k) = (h, 0usize, h);
+    while k < n {
+        let run = k;
+        while k < n {
+            let Plain(Byte(_)) = top[k] else { break };
+            k += 1
+        };
+        if len < k - run {
+            at = run;
+            len = k - run
+        };
+        k += 1
+    };
+    let (head, need) = (literal(&top[..], 0, h), literal(&top[..], at, at + len));
+    let parts = 0usize;
+    if !ps.deep && ps.groups.len() == 0 {
+        parts = 1;
+        for x in top { if let Plain(Byte(b)) = *x { if b == b'/' { parts += 1 } } }
+    };
+    let prog = match shape {
+        General => ps.program(lead),
+        Exact | Suffix => Buf::new(),
+    };
+    Rule { prog, dfa: Dfa::new(), tail, head, need, parts, shape, scope, applies, verdict }
+}
+
+// The bytes of the `Byte` tokens of `pieces[from..to]`.
+fn literal(pieces: &[Piece], from: usize, to: usize) -> Buf<u8> with Alloc, Panic {
+    let out: Buf<u8> = Buf::new();
+    for k in from..to { if let Plain(Byte(b)) = pieces[k] { out.push(b) } };
+    out
+}
+
+// The rules of one ignore file, indexed so that a name is tried against few of them: the index
+// apart, so that a rule's automaton learns while the index is read.
+pub struct Rules {
+    rules: Buf<Rule>,
+    index: Index,
+}
+
+struct Index {
+    // The name rules with a tail, by its last byte: those ending in byte `b` are
+    // `by_end[from[b]..from[b + 1]]`, ascending.
+    by_end: Buf<usize>,
+    from: Buf<usize>,
+    // The other name rules, ascending.
+    open: Buf<usize>,
+    // The path rules by how many components the paths they match have (`Rule::parts`): those
+    // of `n` are `paths[n]`, those of any number `paths[0]`, each ascending.
+    paths: Buf<Buf<usize>>,
+}
+
+impl Rules {
+    // The rules of an ignore file's text, its lines that are no rule left out.
+    pub fn parse(text: &[u8]) -> Rules with Alloc, Panic {
+        let rules: Buf<Rule> = Buf::new();
+        let s = 0usize;
+        while s < text.len() {
+            // A line as `BufRead::lines` reads it: its `\n` taken off and a `\r` before that, a
+            // last line's lone `\r` kept; one that is not UTF-8 left out, as the crate goes on past
+            // it; byte-order marks before the first.
+            let e = find(text, s, b'\n');
+            let end = if e < text.len() && s < e && text[e - 1] == b'\r' { e - 1 } else { e };
+            let line = &text[s..end];
+            if valid_up_to(line) == line.len() {
+                let from = 0usize;
+                if s == 0 { while starts_with(&line[from..], b"\xEF\xBB\xBF") { from += 3 } };
+                rules_of(&line[from..], &mut rules)
+            };
+            s = e + 1
+        };
+        let from: Buf<usize> = Buf::new();
+        if rules.len() == 0 {
+            let index = Index { by_end: Buf::new(), from, open: Buf::new(), paths: Buf::new() };
+            return Rules { rules, index }
+        };
+        for _ in 0..257 { from.push(0) };
+        let (open, paths): (Buf<usize>, Buf<Buf<usize>>) = (Buf::new(), Buf::new());
+        for i in 0..rules.len() {
+            let r = &rules[i];
+            match (r.scope, last_byte(&r.tail[..])) {
+                (Whole, _) => {
+                    while paths.len() <= r.parts { paths.push(Buf::new()) };
+                    paths[r.parts].push(i)
+                },
+                (Base, Some(b)) => from[usize::from(b) + 1] += 1,
+                (Base, None) => open.push(i),
+            }
+        };
+        for b in 0..256 { from[b + 1] += from[b] };
+        let (by_end, fill): (Buf<usize>, Buf<usize>) = (Buf::new(), Buf::new());
+        for b in 0..256 { fill.push(from[b]) };
+        for _ in 0..from[256] { by_end.push(0) };
+        for i in 0..rules.len() {
+            let r = &rules[i];
+            if let (Base, Some(b)) = (r.scope, last_byte(&r.tail[..])) {
+                let at = fill[usize::from(b)];
+                by_end[at] = i;
+                fill[usize::from(b)] = at + 1
+            }
+        };
+        Rules { rules, index: Index { by_end, from, open, paths } }
+    }
+
+    // What the last rule that matches an entry says: `name` its name, `path` its path beneath
+    // the file's directory. `None` when none matches. A rule's automaton learns as it runs.
+    pub fn decide(&mut self, name: &[u8], path: &[u8], kind: FileType) -> Option<Verdict> with
+        Alloc,
+        Panic,
+    {
+        if self.rules.len() == 0 { return None };
+        let best = self.index.best(&mut self.rules, name, path, kind);
+        if best == 0 { None } else { Some(self.rules[best - 1].verdict) }
+    }
+}
+
+impl Index {
+    // One more than the index of the last of `rules` that matches an entry, 0 when none does.
+    fn best(&self, rules: &mut Buf<Rule>, name: &[u8], path: &[u8], kind: FileType) -> usize with
+        Alloc,
+        Panic,
+    {
+        let best = 0usize;
+        if let Some(b) = last_byte(name) {
+            let at = usize::from(b);
+            best = last_hit(
+                &mut rules[..],
+                &self.by_end[self.from[at]..self.from[at + 1]],
+                name,
+                kind,
+                best,
+            )
+        };
+        best = last_hit(&mut rules[..], &self.open[..], name, kind, best);
+        if 0 < self.paths.len() {
+            let n = count(path, 0, b'/') + 1;
+            if n < self.paths.len() {
+                let exact = &self.paths[n];
+                best = last_hit(&mut rules[..], &exact[..], path, kind, best)
+            };
+            let any = &self.paths[0];
+            best = last_hit(&mut rules[..], &any[..], path, kind, best)
+        };
+        best
+    }
+}
+
+fn last_byte(b: &[u8]) -> Option<u8> {
+    let n = b.len();
+    if 0 < n { Some(b[n - 1]) } else { None }
+}
+
+// The larger of `best` and one more than the last index of `order` whose rule matches `text`:
+// rules are tried from the last, and none at or below `best` is.
+fn last_hit(
+    rules: &mut [Rule],
+    order: &[usize],
+    text: &[u8],
+    kind: FileType,
+    best: usize,
+) -> usize with Alloc, Panic {
+    let k = order.len();
+    while 0 < k {
+        k -= 1;
+        let i = order[k];
+        if i < best { return best };
+        if rules[i].hit(text, kind) { return i + 1 }
+    };
+    best
+}
+
+// What the rules of `text` say of each path, a byte each: `i` ignored, `k` kept, `-` no rule
+// matches it. A path ending in `/` is a directory's.
+fn verdicts(text: &[u8], paths: &[Str]) -> Buf<u8> with Alloc, Panic {
+    let r = Rules::parse(text);
+    let out: Buf<u8> = Buf::new();
+    for p in paths {
+        let b = p.as_bytes();
+        let (path, kind) = if ends_with(b, b"/") {
+            (&b[..b.len() - 1], FileType::Directory)
+        } else {
+            (b, FileType::File)
+        };
+        out.push(match r.decide(base(path), path, kind) {
+            Some(Ignored) => b'i',
+            Some(Kept) => b'k',
+            None => b'-',
+        })
+    };
+    out
+}
+
+// Each verdict is ripgrep 16's (`rg --no-require-git --files` over these paths).
+#[test]
+fn an_ignore_file_is_read_as_ripgrep_reads_it() with Alloc, Panic {
+    let text = b"\xEF\xBB\xBF*.o\n!keep.o\n/build/\ndocs/**/*.tmp\nlogs/**\n\\#weird\nsp/trail\\ \ncls/[a-b][0-9]\ncls/[!a-c]?\n# comment\n\n   \n*.o2\r\n";
+    let paths = [
+        "a/b/x.o",
+        "a/keep.o",
+        "build/",
+        "build",
+        "a/build/",
+        "docs/a.tmp",
+        "docs/x/y/b.tmp",
+        "logs/",
+        "logs/a/b",
+        "#weird",
+        "sp/trail ",
+        "sp/trail",
+        "cls/a1",
+        "cls/c3",
+        "cls/x-",
+        "cls/a-",
+        "x.o2",
+        "comment",
+    ];
+    let got = verdicts(text, &paths);
+    assert_eq(debug_str(&got[..]), debug_str(b"iki--ii-iii-i-i-i-"))
+}
+
+// Alternation, `?`, runs of stars and lines globset refuses: each verdict is ripgrep 16's on the
+// tree `globs` of bench/grep/parity.sh.
+#[test]
+fn braces_and_stars_are_read_as_globset_reads_them() with Alloc, Panic {
+    let text = b"*.{c,h}\n{a,{b,c}}d\n{,pre}fix\n{,}x\ntrip/***/b\n**/{deep,er}/**\n?1\nq{1,\\,}\n{unclosed\nstray}\n[{]y\n";
+    let paths = [
+        "x.c",
+        "x.o",
+        "ad",
+        "cd",
+        "bcd",
+        "prefix",
+        "fix",
+        "x",
+        "trip/m/b",
+        "trip/b",
+        "trip/m/n/b",
+        "er/z.t",
+        "q/deep/k",
+        "é1",
+        "Z1",
+        "q,",
+        "{unclosed",
+        "stray}",
+        "{y",
+    ];
+    let got = verdicts(text, &paths);
+    assert_eq(debug_str(&got[..]), debug_str(b"i-ii-i-ii--ii-ii--i"))
+}
+
+// Braces beside the other parts of a line: after a `!`, before a trailing `/`, after an anchoring
+// `/`, around a `**`, a `/`, an empty alternative nested or not, a class holding `}` or `[`, an
+// escaped `{`, a `\!` and a `#`: each verdict is ripgrep 16's on the tree `braces` of
+// bench/grep/parity.sh.
+#[test]
+fn braces_beside_bangs_slashes_and_classes_are_read_as_globset_reads_them() with Alloc, Panic {
+    let text = b"*.b\n!{keep,save}.b\n{bd,cd}/\n/{an,am}chored\n{ka,kb}/**\n{**/z1,w1}\n{a/b,c}\n{e1,{,f}g}\n{[}]m,n}\n{\\{o,p1}\n\\!{bang,xx}\n{#h,i}\nt/{u/*,}.tt\nnest/{1,2}.n{e,}\n";
+    let paths = [
+        "a.b",
+        "keep.b",
+        "save.b",
+        "bd/",
+        "x/cd",
+        "anchored",
+        "sub/anchored",
+        "ka/1",
+        "q/z1",
+        "w1",
+        "q/w1",
+        "a/b",
+        "c",
+        "q/c",
+        "q/a/b",
+        "e1",
+        "fg",
+        "g",
+        "}m",
+        "m",
+        "{o",
+        "o1",
+        "!bang",
+        "bang",
+        "#h",
+        "t/u/v.tt",
+        "t/v.tt",
+        "nest/1.ne",
+        "nest/2.nf",
+    ];
+    let got = verdicts(text, &paths);
+    assert_eq(debug_str(&got[..]), debug_str(b"ikki-i-iii-ii--ii-i-i-i-ii-i-"))
+}
+
+// What the rules of `text` say of the file `path` (a directory's when it ends in `/`), a byte:
+// `i` ignored, `k` kept, `-` no rule matches it.
+fn said(text: &[u8], path: &[u8]) -> u8 with Alloc, Panic {
+    let r = Rules::parse(text);
+    let (p, kind) = if ends_with(path, b"/") {
+        (&path[..path.len() - 1], FileType::Directory)
+    } else {
+        (path, FileType::File)
+    };
+    match r.decide(base(p), p, kind) {
+        Some(Ignored) => b'i',
+        Some(Kept) => b'k',
+        None => b'-',
+    }
+}
+
+// Each verdict of the next three tests is ripgrep 16's on the tree `lines` of
+// bench/grep/parity.sh. An unclosed `[` is a literal, and so is every `[` after it.
+#[test]
+fn an_unclosed_class_is_a_literal() with Alloc, Panic {
+    let got: Buf<u8> = Buf::new();
+    got.push(said(b"[c\n", b"[c/"));
+    got.push(said(b"[c\n", b"c"));
+    got.push(said(b"a{[b,c}\n", b"a[b"));
+    got.push(said(b"a{[b,c}\n", b"ac"));
+    got.push(said(b"a{[b,c}\n", b"ad"));
+    got.push(said(b"x[\n", b"x["));
+    got.push(said(b"[c/\n", b"[c/"));
+    got.push(said(b"{#n,[c}\n", b"#n"));
+    got.push(said(b"{#n,[c}\n", b"[c"));
+    assert_eq(debug_str(&got[..]), debug_str(b"i-ii-iiii"))
+}
+
+// A line that is not UTF-8 is left out and those after it read; a `\r\n` ends a line and a last
+// line's lone `\r` is part of it; only spaces trail, an escaped one stays; every byte-order mark
+// before the first line goes.
+#[test]
+fn lines_are_read_as_bufread_lines_reads_them() with Alloc, Panic {
+    let got: Buf<u8> = Buf::new();
+    got.push(said(b"g\n\xff\nf\n", b"\xff"));
+    got.push(said(b"g\n\xff\nf\n", b"f"));
+    got.push(said(b".*\r", b".k"));
+    got.push(said(b".*\r", b".k\r"));
+    got.push(said(b"k\r\n.*\r\n", b"k"));
+    got.push(said(b"k\r\n.*\r\n", b".k"));
+    got.push(said(b"a\t\n", b"a"));
+    got.push(said(b"a\t\n", b"a\t"));
+    got.push(said(b"a\\  \n", b"a "));
+    got.push(said(b"a\\  \n", b"a"));
+    got.push(said(b"\xEF\xBB\xBF\xEF\xBB\xBFa\nb\n", b"a"));
+    assert_eq(debug_str(&got[..]), debug_str(b"-i-iii-ii-i"))
+}
+
+// POSIX classes, an unknown one a `[`; a `**` after a group's `{` reaches into a name
+// (`(?:/?|.*/)`); `a-b-c` stretches a range; `**/**` is `**`.
+#[test]
+fn globs_are_parsed_as_globset_parses_them() with Alloc, Panic {
+    let got: Buf<u8> = Buf::new();
+    got.push(said(b"[[:digit:]]*\n", b"1a"));
+    got.push(said(b"[[:digit:]]*\n", b"a1"));
+    got.push(said(b"[[:foo:]]\n", b"["));
+    got.push(said(b"c[[:punct:]]\n", b"c_"));
+    got.push(said(b"c[[:punct:]]\n", b"d:"));
+    got.push(said(b"a{**/b,c}\n", b"ab"));
+    got.push(said(b"a{**/b,c}\n", b"a/x/b"));
+    got.push(said(b"a{**/b,c}\n", b"c"));
+    got.push(said(b"[a-b-c]\n", b"c"));
+    got.push(said(b"[a-b-c]\n", b"-"));
+    got.push(said(b"**/**\n!g\n", b"d/f"));
+    got.push(said(b"**/**\n!g\n", b"g"));
+    assert_eq(debug_str(&got[..]), debug_str(b"i-ii-ii-i-ik"))
+}
+
+// What the rule of `line` says of the file `path`, a directory's when it ends in `/`, as
+// `Rules::decide` reaches it (`one_says`): `i`, `k` or `-`.
+fn one(line: &[u8], path: &[u8]) -> u8 with Alloc, Panic {
+    let rules: Buf<Rule> = Buf::new();
+    rules_of(line, &mut rules);
+    if ends_with(path, b"/") {
+        one_says(&mut rules, &path[..path.len() - 1], FileType::Directory)
+    } else {
+        one_says(&mut rules, path, FileType::File)
+    }
+}
+
+// Lines the port read apart from globset, each verdict ripgrep 16's on the tree `apart` of
+// bench/grep/parity.sh: `\/` leaves the empty glob, which the crate's `**/` makes every
+// directory, kept by `!\/`, while `/\/`, `!` and `/` are no rule; a `**` after an escaped `,` in a
+// group reaches past a `/` (`{a\,**}` is `a/.*`), so the line is a path rule; a range's ends are
+// characters, so `[ü-é]` and `[é-à]` run backwards and are no rule, and `[à-é]` is the bytes of
+// its expression (`a0` to `c3`); `.` matches a `\n`.
+#[test]
+fn lines_globset_reads_apart_are_read_as_it_reads_them() with Alloc, Panic {
+    let got: Buf<u8> = Buf::new();
+    got.push(one(b"\\/", b"d/"));
+    got.push(one(b"\\/", b"d/e/"));
+    got.push(one(b"\\/", b"f"));
+    got.push(one(b"!\\/", b"d/"));
+    got.push(one(b"/\\/", b"d/"));
+    got.push(one(b"!", b"d/"));
+    got.push(one(b"/", b"d/"));
+    got.push(one(b"{a\\,**}", b"a/f"));
+    got.push(one(b"{a\\,**}", b"x/a/g"));
+    got.push(one(b"{a\\,**}", b"a"));
+    got.push(one(b"[\xc3\xbc-\xc3\xa9]", b"\xc0"));
+    got.push(one(b"[\xc3\xa9-\xc3\xa0]", b"\xb0"));
+    got.push(one(b"[\xc3\xa0-\xc3\xa9]", b"\xb0"));
+    got.push(one(b"[\xc3\xa0-\xc3\xa9]", b"b"));
+    got.push(one(b"a/**/b", b"a/x\ny/b"));
+    got.push(one(b"q*/**/t", b"q\nr/s/t"));
+    assert_eq(debug_str(&got[..]), debug_str(b"ii-k---ii---i-ii"))
+}
+
+// Lines the expanding port dropped or crashed on, each verdict ripgrep 16's on the tree
+// `hostile` of bench/grep/parity.sh: thirteen groups stand for 8,192 runs and are a rule; groups
+// nested 100 deep are read and 101 refused, as globset refuses them; a group before 100 bytes is
+// a rule (a 30,000-byte one, which the parity tree holds, is past this test's fuel).
+#[test]
+fn lines_of_many_alternatives_are_rules() with Alloc, Panic {
+    let got: Buf<u8> = Buf::new();
+    let thirteen = b"{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}";
+    got.push(one(thirteen, b"aaaaaaaaaaaaa"));
+    got.push(one(thirteen, b"abababababbab"));
+    got.push(one(thirteen, b"aaaaaaaaaaaa"));
+    let nested: Buf<u8> = Buf::new();
+    for _ in 0..100 { nested.push(b'{') };
+    nested.push(b'a');
+    for _ in 0..100 { nested.push(b'}') };
+    got.push(one(&nested[..], b"a"));
+    nested.insert(0, b'{');
+    nested.push(b'}');
+    got.push(one(&nested[..], b"a"));
+    let (long, path) = (to_buf(b"{a,b}"), to_buf(b"a"));
+    for _ in 0..100 {
+        long.push(b'x');
+        path.push(b'x')
+    };
+    got.push(one(&long[..], &path[..]));
+    path[0] = b'c';
+    got.push(one(&long[..], &path[..]));
+    got.push(one(&long[..], b"k"));
+    assert_eq(debug_str(&got[..]), debug_str(b"ii-i-i--"))
+}
+
+// Lines the backtracking port took time polynomial or exponential in, each verdict ripgrep 16's
+// on the tree `hostile` of bench/grep/parity.sh: six groups holding a `**` before a path 30
+// directories deep (60 in the tree), and eight stars before a name that ends wrong, are matched in
+// time bounded by the path's length times the line's.
+#[test]
+fn stars_and_deep_groups_take_time_bounded_by_their_size() with Alloc, Panic {
+    let got: Buf<u8> = Buf::new();
+    let (deep, groups) = (to_buf(b""), b"{x/**,y}{x/**,y}{x/**,y}{x/**,y}{x/**,y}{x/**,y}b");
+    for _ in 0..30 { deep.extend_from_bytes(b"x/") };
+    deep.push(b'b');
+    got.push(one(groups, &deep[..]));
+    deep[deep.len() - 1] = b'f';
+    got.push(one(groups, &deep[..]));
+    let name = to_buf(b"abc");
+    for _ in 0..40 { name.push(b'a') };
+    name.push(b'c');
+    got.push(one(b"a*a*a*a*a*a*a*a*bc", &name[..]));
+    got.push(one(b"a*a*a*a*a*a*a*a*bc", b"aaaaaaaabc"));
+    assert_eq(debug_str(&got[..]), debug_str(b"i--i"))
+}
+
+// The reference the automaton is held to, a line read as plainly as the crate reads it: the
+// tests' alone, since it takes time exponential in the line. `runs` are the token runs the glob's
+// groups stand for (`expand`), each matched against the whole path by backtracking (`slow`);
+// `every` is the glob `**` alone, `.*`.
+struct Slow {
+    runs: Buf<Buf<Tok>>,
+    every: Bool,
+    said: u8,
+    dirs: Bool,
+}
+
+impl Slow {
+    // `line` as `GitignoreBuilder::add_line` reads it, step by step; `None` for no rule.
+    fn of(line: &[u8]) -> Option<Slow> with Alloc, Panic {
+        if line.len() == 0 || line[0] == b'#' { return None };
+        let l = &line[..trimmed(line)];
+        if l.len() == 0 { return None };
+        let (said, absolute, dirs) = (b'i', false, false);
+        if starts_with(l, b"\\!") || starts_with(l, b"\\#") {
+            l = &l[1..]
+        } else {
+            if starts_with(l, b"!") {
+                said = b'k';
+                l = &l[1..]
+            };
+            if starts_with(l, b"/") {
+                l = &l[1..];
+                absolute = true
+            }
+        };
+        if l.len() == 0 { return None };
+        if ends_with(l, b"/") {
+            dirs = true;
+            l = &l[..l.len() - 1];
+            if ends_with(l, b"\\") { l = &l[..l.len() - 1] }
+        };
+        let actual: Buf<u8> = Buf::new();
+        if !absolute && find(l, 0, b'/') == l.len() && !starts_with(l, b"**/") && l != b"**" {
+            actual.extend_from_bytes(b"**/")
+        };
+        actual.extend_from_bytes(l);
+        if ends_with(&actual[..], b"/**") { actual.extend_from_bytes(b"/*") };
+        let ps = parse(&actual[..])?;
+        let (runs, head): (Buf<Buf<Tok>>, Buf<Tok>) = (Buf::new(), Buf::new());
+        expand(&ps, 0, 0, &mut head, &mut runs);
+        Some(Slow { runs, every: ps.every(), said, dirs })
+    }
+
+    // What the line says of the entry `path` of kind `kind`: `i`, `k`, or `-` when it does not
+    // match.
+    fn says(&self, path: &[u8], kind: FileType) -> u8 with Panic {
+        if self.dirs && !kind.is_dir() { return b'-' };
+        if self.every { return self.said };
+        for run in &self.runs { if slow(&run[..], 0, path, 0) { return self.said } };
+        b'-'
+    }
+}
+
+// Appends to `out` the token runs branch `b` of `ps` from its piece `k` stands for, each after
+// `head`: a group stands for each run of each of its branches but those that stand for nothing,
+// and for nothing when all do (globset leaves an empty alternative out).
+fn expand(ps: &Parser, b: usize, k: usize, head: &mut Buf<Tok>, out: &mut Buf<Buf<Tok>>) with
+    Alloc,
+    Panic,
+{
+    let pieces = &ps.branches[b];
+    if pieces.len() <= k {
+        let run: Buf<Tok> = Buf::new();
+        for t in head { run.push(*t) };
+        return out.push(run)
+    };
+    match pieces[k] {
+        Plain(t) => {
+            head.push(t);
+            expand(ps, b, k + 1, head, out);
+            let _ = head.pop();
+        },
+        Group(g) => {
+            let (n, any) = (head.len(), false);
+            for alt in &ps.groups[g] {
+                let (runs, none): (Buf<Buf<Tok>>, Buf<Tok>) = (Buf::new(), Buf::new());
+                expand(ps, *alt, 0, &mut none, &mut runs);
+                if runs.len() == 1 && runs[0].len() == 0 { continue };
+                for run in &runs {
+                    head.truncate(n);
+                    for t in run { head.push(*t) };
+                    any = true;
+                    expand(ps, b, k + 1, head, out)
+                }
+            };
+            head.truncate(n);
+            if !any { expand(ps, b, k + 1, head, out) }
+        },
+    }
+}
+
+// Whether `p` from its token `i` matches all of `t` from its byte `j`, each token read as its
+// regular expression reads (`Tok`), by backtracking.
+fn slow(p: &[Tok], i: usize, t: &[u8], j: usize) -> Bool with Panic {
+    if p.len() <= i { return j == t.len() };
+    match p[i] {
+        Byte(b) => j < t.len() && t[j] == b && slow(p, i + 1, t, j + 1),
+        One => j < t.len() && t[j] != b'/' && slow(p, i + 1, t, j + 1),
+        Class(s) => j < t.len() && s.has(t[j]) && slow(p, i + 1, t, j + 1),
+        Star => {
+            let k = j;
+            loop {
+                if slow(p, i + 1, t, k) { return true };
+                if t.len() <= k || t[k] == b'/' { return false };
+                k += 1
+            }
+        },
+        Lead => slow(p, i + 1, t, j) || past_a_slash(p, i + 1, t, j),
+        Trail => j < t.len() && t[j] == b'/' && any_from(p, i + 1, t, j + 1),
+        Span => j < t.len()
+            && t[j] == b'/'
+            && (slow(p, i + 1, t, j + 1) || past_a_slash(p, i + 1, t, j + 1)),
+    }
+}
+
+// Whether `p` from its token `i` matches `t` from just past a `/` at or after its byte `j`.
+fn past_a_slash(p: &[Tok], i: usize, t: &[u8], j: usize) -> Bool with Panic {
+    for k in j..t.len() { if t[k] == b'/' && slow(p, i, t, k + 1) { return true } };
+    false
+}
+
+// Whether `p` from its token `i` matches `t` from a byte at or after its byte `j`.
+fn any_from(p: &[Tok], i: usize, t: &[u8], j: usize) -> Bool with Panic {
+    for k in j..t.len() + 1 { if slow(p, i, t, k) { return true } };
+    false
+}
+
+// What the rule of a line (`rules`, none or one) says of the entry `path` of kind `kind`, as
+// `Rules::decide` reaches it: only past the index's test, a name rule's tail ending the name and
+// a path rule's count of components the path's.
+fn one_says(rules: &mut Buf<Rule>, path: &[u8], kind: FileType) -> u8 with Alloc, Panic {
+    let Some(r) = rules.first_mut() else { return b'-' };
+    let name = base(path);
+    let (indexed, text) = match r.scope {
+        Base => (r.tail.len() == 0 || last_byte(name) == last_byte(&r.tail[..]), name),
+        Whole => {
+            let parts = 1usize;
+            for k in 0..path.len() { if path[k] == b'/' { parts += 1 } };
+            (r.parts == 0 || r.parts == parts, path)
+        },
+    };
+    if !(indexed && r.hit(text, kind)) { return b'-' };
+    match r.verdict {
+        Ignored => b'i',
+        Kept => b'k',
+    }
+}
+
+// Appends to `out` the line, the path and both verdicts when the rule of `line` (`rules`) says
+// another thing of the entry `path` of kind `kind` than the reference (`slow`).
+fn compare(
+    rules: &mut Buf<Rule>,
+    slow: &Option<Slow>,
+    line: &[u8],
+    path: &[u8],
+    kind: FileType,
+    out: &mut Buf<u8>,
+) with Alloc, Panic {
+    let want = match slow {
+        Some(s) => s.says(path, kind),
+        None => b'-',
+    };
+    let got = one_says(rules, path, kind);
+    if got != want {
+        out.extend_from_bytes(line);
+        out.extend_from_bytes(b" | ");
+        out.extend_from_bytes(path);
+        out.push(b' ');
+        out.push(got);
+        out.push(want);
+        out.push(b'\n')
+    }
+}
+
+// The pieces the generated lines are made of: literals over `a`, `b` and `/` (first it anchors,
+// last it means directories) and the escaped `/` the crate reads apart; `*`, `**`, `?` and a
+// class; groups, one with an empty alternative, one with a `/`, a `**` after a `{` and after an
+// escaped `,`.
+const ATOMS: [Str; 12] = [
+    "a",
+    "/",
+    "\\/",
+    "?",
+    "*",
+    "**",
+    "[!a]",
+    "{,a}",
+    "{a,b}",
+    "{a/,*}",
+    "{**/a,b}",
+    "{a\\,**}",
+];
+
+// Paths of up to eight bytes over `a`, `b`, `\n` and `/`.
+const PATHS: [Str; 12] = [
+    "a",
+    "ab",
+    "a/b",
+    "b/a",
+    "a\nb",
+    "a/a/b",
+    "ba/ab",
+    "a/b/a/b",
+    "b/\n/a",
+    "aa/b\nb",
+    "a/b/b/ab",
+    "b",
+];
+
+// The `i`th entry of `PATHS` (round), a file when `i` is even, a directory when odd, judged by
+// the rules of `line` and by the reference; what differs, appended to `out`.
+fn compare_line(line: &[u8], i: usize, out: &mut Buf<u8>) with Alloc, Panic {
+    let kind = if i % 2 == 0 { FileType::File } else { FileType::Directory };
+    let rules: Buf<Rule> = Buf::new();
+    rules_of(line, &mut rules);
+    compare(&mut rules, &Slow::of(line), line, PATHS[i % PATHS.len()].as_bytes(), kind, out)
+}
+
+// What differs from the reference among the lines that start with the atoms `from` to `to`,
+// alone and before each atom, each against one path; empty when nothing does. The interpreter's
+// fuel holds about fifty lines a test (decision 14430 says the margin), so the lines of up to two
+// atoms are three tests; every one against every path of up to eight bytes is a native probe.
+fn short_lines(from: usize, to: usize) -> Buf<u8> with Alloc, Panic {
+    let (line, bad): (Buf<u8>, Buf<u8>) = (Buf::new(), Buf::new());
+    for a in from..to {
+        line.clear();
+        line.extend_from_bytes(ATOMS[a].as_bytes());
+        compare_line(&line[..], a, &mut bad);
+        for b in 0..ATOMS.len() {
+            line.truncate(ATOMS[a].len());
+            line.extend_from_bytes(ATOMS[b].as_bytes());
+            compare_line(&line[..], a + b + 1, &mut bad)
+        }
+    };
+    bad
+}
+
+#[test]
+fn lines_that_start_with_a_literal_say_what_the_reference_says() with Alloc, Panic {
+    let bad = short_lines(0, 4);
+    assert_eq(debug_str(&bad[..]), debug_str(b""))
+}
+
+#[test]
+fn lines_that_start_with_a_wildcard_say_what_the_reference_says() with Alloc, Panic {
+    let bad = short_lines(4, 8);
+    assert_eq(debug_str(&bad[..]), debug_str(b""))
+}
+
+#[test]
+fn lines_that_start_with_a_group_say_what_the_reference_says() with Alloc, Panic {
+    let bad = short_lines(8, 12);
+    assert_eq(debug_str(&bad[..]), debug_str(b""))
+}
+
+// Lines of three to five atoms drawn from a fixed seed, each against one path: what the automaton
+// says is what the reference says.
+#[test]
+fn longer_lines_say_what_the_reference_says() with Alloc, Panic {
+    let (line, bad): (Buf<u8>, Buf<u8>) = (Buf::new(), Buf::new());
+    let seed: u64 = 14430;
+    for i in 0..30 {
+        line.clear();
+        seed = seed *% 6364136223846793005 +% 1442695040888963407;
+        for _ in 0..3 + (seed >> 61) % 3 {
+            seed = seed *% 6364136223846793005 +% 1442695040888963407;
+            line.extend_from_bytes(ATOMS[((seed >> 33) % 12).wrap::<usize>()].as_bytes())
+        };
+        compare_line(&line[..], i, &mut bad)
+    };
+    assert_eq(debug_str(&bad[..]), debug_str(b""))
+}

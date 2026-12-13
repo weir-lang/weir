@@ -8,7 +8,7 @@
 which a census build of the checker (the spike branch `r8900-rulecensus-spike`, its diff in
 spikes/r8900-rule-census/census.patch) fills with the units it checked and the rules each met;
 `weir` without the counters writes nothing and every rule reads unmet. The sets:
-  real      examples/**/*.weir, tests/std/*.weir, bench/**/*.weir (scripts/kernel_census.py's)
+  real      examples/**/*.weir, tests/std/*.weir, bench/**/*.weir, wgrep/*.weir (scripts/kernel_census.py's)
   selfhost  selfhost/*.weir (the self-hosted front end; its modules counted once)
   agent     spikes/agent-bench/results/*/trials/*/main.weir (outside authors' final programs)
   oracle    tests/rust-oracle/**/*.weir (Rust's tests, translated: outside-authored)
@@ -113,7 +113,7 @@ USAGE_SETS = ("real", "selfhost", "agent")
 def files_of(kind, rest):
     g = lambda p: sorted(ROOT.glob(p))  # noqa: E731
     if kind == "real":
-        fs = g("examples/**/*.weir") + g("tests/std/*.weir") + g("bench/**/*.weir")
+        fs = g("examples/**/*.weir") + g("tests/std/*.weir") + g("bench/**/*.weir") + g("wgrep/*.weir")
     elif kind == "selfhost":
         fs = g("selfhost/*.weir")
     elif kind == "agent":

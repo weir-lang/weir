@@ -15,6 +15,8 @@ mod confine;
 mod cpu;
 #[path = "native/debug.rs"]
 mod debug;
+#[path = "native/fd_table.rs"]
+mod fd_table;
 #[path = "native/floats.rs"]
 mod floats;
 #[allow(dead_code)] // generate.rs lints the generator
@@ -10685,13 +10687,18 @@ fn regex_long_native() {
 /// verified by bucket and by key, with and without places, a bucket of ten, `(?i)` case variants
 /// in one and two groups of pairs) at every length to 200 and every position, against a search a
 /// byte at a time; tests/std/scan_find.weir, `std::scan`'s `find`, `find2`, `find3` and `rfind`
-/// at every length to 330 and every position, against a search a byte at a time.
+/// at every length to 330 and every position, against a search a byte at a time;
+/// tests/std/regex_folded.weir, literals under case folding (`ſ`, the Kelvin sign, final sigma)
+/// in every form at every length to 200 and every position, and in runs of a letter where the
+/// walk gives up for the forward DFA, across the DFA's stretch, against a search a character at
+/// a time and the same pattern in a group, which the lazy DFAs search.
 #[test]
 fn search_kernels_every_level_native() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let progs: &[(&str, &str)] = &[
         ("regex_sets", "311612 searches, 0 differ"),
         ("scan_find", "2187910 searches, 0 differ"),
+        ("regex_folded", "728917 searches, 0 differ"),
     ];
     let bins = common::par_map(progs, |(name, _)| {
         let path = root.join(format!("tests/std/{name}.weir"));
@@ -10718,7 +10725,8 @@ fn search_kernels_every_level_native() {
 /// `std::regex` over every scalar value's encoding (decision 14170): tests/std/regex_scalars.weir
 /// built with -O2 and run as 32 parts (`full k`, every 32nd scalar from `k`, a few CPU-seconds
 /// each, so a loaded host stays inside RUN_LIMIT), each scalar a one-literal pattern and one of a
-/// set, plain and `(?i)`, at six offsets of mixed text, against a search a byte at a time.
+/// set, plain and `(?i)`, at six offsets of mixed text, against a search a byte at a time; and
+/// each search twice more cut at a NUL byte placed about the match (decision 14320).
 #[test]
 fn regex_scalars_native() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/std/regex_scalars.weir");
@@ -10741,7 +10749,7 @@ fn regex_scalars_native() {
         );
         n.and_then(|n| n.parse::<usize>().ok()).expect("a count")
     });
-    assert_eq!(counts.iter().sum::<usize>(), 26_689_536);
+    assert_eq!(counts.iter().sum::<usize>(), 80_068_608);
 }
 
 /// std::ucd's lookup code over every scalar value and every class: tests/std/ucd_tables.weir

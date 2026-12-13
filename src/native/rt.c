@@ -13,6 +13,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <sys/auxv.h>
+#include <sys/eventfd.h>
 #include <sys/resource.h>
 #if defined(__x86_64__) || defined(__i386__)
 #include <cpuid.h>
@@ -6908,6 +6909,48 @@ static void *branch_thread(void *arg) {
     return NULL;
 }
 
+// The descriptor table (decision 14280). A process starts with the table its parent's highest open
+// descriptor sized (fs/file.c `dup_fd`: 64 slots from most launchers, 256 under bash), and Linux
+// grows a table another thread shares only after an RCU grace period (`expand_fdtable`'s
+// `synchronize_rcu()` under `files->count > 1`, Linux 6.12 and 7.4-rc6), milliseconds in which
+// every thread that opens waits. Grown while no other thread shares it, it waits for nothing; but a
+// table past the 64 slots `files_struct` embeds costs threads that open and close at a high rate
+// about 1-4% CPU, so it is grown only where it is likely to be crossed. The assumption: a thread
+// of a short-lived I/O program holds about 5 descriptors at its peak (measured on wgrep's walk of
+// the Linux tree: below 14 threads `--files` rarely crossed 64, and where `fn ` did, the grown
+// table cost more CPU than the stalls), so a `par` of FDS_THREADS threads or more grows it,
+// FDS_PER_THREAD slots a thread.
+enum { FDS_THREADS = 14, FDS_PER_THREAD = 8, FDS_MOST = 1024 };
+
+// The slots grown to so far (64: none). Read and written only by a thread that no other shares the
+// table with, so only one at a time.
+static uint64_t fds_reserved = 64;
+
+// Before a `par` of `n` threads starts them, when FDS_THREADS or more and no other thread shares the
+// table: the table grown to the power of two covering FDS_PER_THREAD * n slots, at most min(soft
+// RLIMIT_NOFILE, FDS_MOST), unless it was grown that far already, by a close-on-exec duplicate of
+// an eventfd made for it, past the last slot wanted; both are closed before the threads start, and
+// a call that fails leaves the table as it was. A table another thread shares is left as it is:
+// growing it now would wait the grace period the growth is there to avoid.
+static void fds_reserve(int64_t n) {
+    if (n < FDS_THREADS || weir_dev_table_shared()) return;
+    uint64_t want = 64;
+    while (want < (uint64_t)n * FDS_PER_THREAD && want < FDS_MOST) want *= 2;
+    if (want <= fds_reserved) return;
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_NOFILE, &rl) != 0) return;
+    if (rl.rlim_cur < want) want = rl.rlim_cur;
+    if (want <= fds_reserved) return;
+    int src = eventfd(0, EFD_CLOEXEC);
+    if (src < 0) return;
+    int high = fcntl(src, F_DUPFD_CLOEXEC, (int)(want - 1));
+    if (high >= 0) {
+        close(high);
+        fds_reserved = want;
+    }
+    close(src);
+}
+
 // `n` blocks of `size` bytes of harness memory (plain `malloc`, uncounted, as `comm` copies are),
 // for state a `par` keeps per branch. Not the stack: `n` step frames each holding a megabyte would
 // overflow it (decision 555). Not counted: the frames are locals in the interpreter, so
@@ -6950,6 +6993,9 @@ static void *par_threaded(int64_t n, WeirBranchFn branch, void *env, unsigned ch
         }
     }
     rt_leave();
+    // The descriptor table grown while no thread shares it (decision 14280): a `par` inside a branch
+    // runs beside its siblings.
+    if (dev_real && !outer) fds_reserve(n);
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     // Deep step chains: a resumed task runs on the branch's own stack.

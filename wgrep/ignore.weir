@@ -1,0 +1,804 @@
+// The ignore files over an entry, read as ripgrep's `ignore` crate reads them: which of them
+// decides whether the entry is searched.
+use bytes::{base};
+use config::{Hidden, Ignores};
+use glob::{Rules, Verdict};
+use std::buf::{Buf};
+use std::bytes::{ends_with, put_uint, starts_with, to_buf};
+use std::debug::{debug_str};
+use std::error::{ErrorKind};
+use std::fs::{Dir, FileType, Fs, Listing};
+use std::memfs::{MemFs, root};
+use std::test::{assert_eq};
+
+// Which ignore file a rule came from. A rule of a `.rgignore` anywhere above an entry decides
+// before one of a `.ignore`, which decides before one of a `.gitignore`, which decides before one
+// of a `.git/info/exclude`; within one kind the nearest directory's file decides, and within one
+// file its last rule that matches. In a repository (`InRepository`) the last two count only in
+// one and never above its top: the nearest directory with a `.git` or a `.jj`.
+enum Source: copy {
+    Rg,
+    Dot,
+    Git,
+    Exclude,
+}
+
+// Where a directory stands to the repositories over it, when `.gitignore` counts only in one.
+enum Place: copy {
+    // No directory from it up holds a `.git` or a `.jj`.
+    Outside,
+    // One above it does.
+    Inside,
+    // It does: a repository's top.
+    Top,
+}
+
+// The text of one directory's ignore files, which each thread compiles for itself.
+pub struct Text {
+    rg: Buf<u8>,
+    dot: Buf<u8>,
+    git: Buf<u8>,
+    exclude: Buf<u8>,
+    // Where an entry's path beneath the directory starts in its path from the working
+    // directory: the directory's path and its `/`.
+    prefix: usize,
+    place: Place,
+}
+
+// The ignore files of one directory that has one or is a repository's top, compiled.
+struct Level {
+    rg: Rules,
+    dot: Rules,
+    git: Rules,
+    exclude: Rules,
+    prefix: usize,
+    place: Place,
+}
+
+impl Level {
+    fn of(t: &Text) -> Level with Alloc, Panic {
+        Level {
+            rg: Rules::parse(&t.rg[..]),
+            dot: Rules::parse(&t.dot[..]),
+            git: Rules::parse(&t.git[..]),
+            exclude: Rules::parse(&t.exclude[..]),
+            prefix: t.prefix,
+            place: t.place,
+        }
+    }
+
+    // This level's file of kind `s`. Both loops of `Ignore` read a level through it, each against
+    // the entry's path beneath the level (`prefix`); a function that did both would be called
+    // once a level and a kind, and costs 3% of a `--files` walk of the Linux tree.
+    fn rules(&mut self, s: Source) -> &mut Rules {
+        match s {
+            Rg => &mut self.rg,
+            Dot => &mut self.dot,
+            Git => &mut self.git,
+            Exclude => &mut self.exclude,
+        }
+    }
+}
+
+// A thread's ignore rules: which files it reads, the levels it has compiled, by their number in
+// `Shared::texts`, and the numbers of those over the directory it searches, the working
+// directory's first.
+pub struct Ignore {
+    mode: Ignores,
+    known: Buf<Option<Level>>,
+    chain: Buf<usize>,
+}
+
+impl Ignore {
+    // A thread's rules before it has met any.
+    pub fn new(mode: Ignores) -> Ignore with Alloc {
+        Ignore { mode, known: Buf::new(), chain: Buf::new() }
+    }
+
+    // What the files of kind `s` say of the entry `name` at `path`: the nearest with a rule
+    // that matches it decides. A rule's automaton learns as it runs.
+    fn judge(&mut self, s: Source, name: &[u8], path: &[u8], kind: FileType) -> Option<Verdict> with
+        Alloc,
+        Panic,
+    {
+        let k = self.chain.len();
+        while 0 < k {
+            k -= 1;
+            let id = self.chain[k];
+            let Some(l) = &mut self.known[id] else { continue };
+            let at = l.prefix;
+            if let Some(v) = l.rules(s).decide(name, &path[at..], kind) { return Some(v) };
+        };
+        None
+    }
+
+    // `judge` for a `.gitignore` or `.git/info/exclude` in a repository: only a level at or
+    // below the nearest repository's top decides, as the `ignore` crate's `saw_git` has it;
+    // outside a repository (its `any_git`) none was read (`enter`). Where no level is a top the
+    // two loops answer alike, which is what lets `--no-require-git` keep the plain one.
+    fn judge_fenced(
+        &mut self,
+        s: Source,
+        name: &[u8],
+        path: &[u8],
+        kind: FileType,
+    ) -> Option<Verdict> with Alloc, Panic {
+        let k = self.chain.len();
+        while 0 < k {
+            k -= 1;
+            let id = self.chain[k];
+            let Some(l) = &mut self.known[id] else { continue };
+            let at = l.prefix;
+            if let Some(v) = l.rules(s).decide(name, &path[at..], kind) { return Some(v) };
+            if let Top = l.place { return None }
+        };
+        None
+    }
+
+    // Whether the directory the chain ends at is in a repository.
+    fn inside(&self) -> Bool with Panic {
+        match self.chain.last() {
+            Some(id) => match &self.known[*id] {
+                Some(l) => match l.place {
+                    Outside => false,
+                    Inside | Top => true,
+                },
+                None => false,
+            },
+            None => false,
+        }
+    }
+
+    // Whether the entry `name` at `path` is searched: what the ignore files over it say, else
+    // whether it is hidden.
+    pub fn wanted(&mut self, hidden: Hidden, name: &[u8], path: &[u8], kind: FileType) -> Bool with
+        Alloc,
+        Panic,
+    {
+        if self.chain.len() == 0 { return hidden_kept(hidden, name) };
+        let verdict = match self.judge(Rg, name, path, kind) {
+            Some(v) => Some(v),
+            None => match self.judge(Dot, name, path, kind) {
+                Some(v) => Some(v),
+                None => match self.mode {
+                    InRepository => match self.judge_fenced(Git, name, path, kind) {
+                        Some(v) => Some(v),
+                        None => self.judge_fenced(Exclude, name, path, kind),
+                    },
+                    Everywhere | Unread => match self.judge(Git, name, path, kind) {
+                        Some(v) => Some(v),
+                        None => self.judge(Exclude, name, path, kind),
+                    },
+                },
+            },
+        };
+        match verdict {
+            Some(Ignored) => false,
+            Some(Kept) => true,
+            None => hidden_kept(hidden, name),
+        }
+    }
+
+    // The levels over the directory searched, the working directory's first: their count is the
+    // depth `leave` goes back to.
+    pub fn chain(&self) -> &[usize] {
+        &self.chain[..]
+    }
+
+    // Leaves the directories entered since the chain was `depth` levels deep.
+    pub fn leave(&mut self, depth: usize) with Free {
+        self.chain.truncate(depth)
+    }
+
+    fn learn(&mut self, id: usize, level: Level) with Alloc, Panic {
+        while self.known.len() <= id { self.known.push(None) };
+        self.known[id] = Some(level)
+    }
+
+    // Takes `ids` as the chain, compiling from `texts` each level this thread has not met.
+    pub fn adopt(&mut self, texts: &Mutex<Buf<Text>>, ids: &[usize]) with Lock, Alloc, Panic quiet {
+        self.chain.clear();
+        for k in 0..ids.len() {
+            let id = ids[k];
+            if self.known.len() <= id || self.known[id].is_none() {
+                let level = texts.with_lock(|t| Level::of(&t[id]));
+                self.learn(id, level)
+            };
+            self.chain.push(id)
+        }
+    }
+
+    // Reads the ignore files of the directory `dir` at `path`, listed as `entries`: those the
+    // mode reads, `.git/info/exclude` when `.git` is no file, and in a repository no
+    // `.gitignore` or exclude outside one. When it read one, or the directory is a repository's
+    // top and that matters, adds their text to `texts`, compiles them and puts them on the
+    // chain. Whether it did. Under `--no-ignore` it reads nothing. A link that climbs out of
+    // `dir` is followed from `top`, the working directory, as ripgrep follows it.
+    pub fn enter(
+        &mut self,
+        texts: &Mutex<Buf<Text>>,
+        top: &Dir,
+        dir: &Dir,
+        entries: &Listing,
+        path: &[u8],
+    ) -> Bool with Fs, Lock portable, Alloc portable, Panic portable quiet {
+        let fenced = match self.mode {
+            InRepository => true,
+            Everywhere => false,
+            Unread => return false,
+        };
+        // What the listing holds, as the `ignore` crate's `IgnoreFilesFound`: no file is
+        // opened to learn whether it is there.
+        let (rg, dot, git, git_dir, marked) = (false, false, false, false, false);
+        for k in 0..entries.len() {
+            let Some((name, kind)) = entries.get(k) else { continue };
+            if name.len() < 3 || name[0] != b'.' { continue };
+            match name {
+                b".gitignore" => git = true,
+                b".ignore" => dot = true,
+                b".rgignore" => rg = true,
+                b".git" => {
+                    // A `.git` file names a repository elsewhere (a linked worktree's, a
+                    // submodule's): its exclude is not beneath this directory.
+                    git_dir = !kind.is_file();
+                    marked = marked || (fenced && marks(top, dir, path, name, kind))
+                },
+                b".jj" => marked = marked || (fenced && marks(top, dir, path, name, kind)),
+                _ => {},
+            }
+        };
+        let place = if marked { Top } else if self.inside() { Inside } else { Outside };
+        // Outside a repository a `.gitignore` decides nothing, nor will once beneath one.
+        let gits = match (fenced, place) {
+            (true, Outside) => false,
+            _ => true,
+        };
+        if !(rg || dot || (gits && (git || git_dir)) || marked) { return false };
+        let t = Text {
+            rg: if rg { read_text(top, dir, path, b".rgignore") } else { Buf::new() },
+            dot: if dot { read_text(top, dir, path, b".ignore") } else { Buf::new() },
+            git: if gits && git { read_text(top, dir, path, b".gitignore") } else { Buf::new() },
+            exclude: if gits && git_dir {
+                read_text(top, dir, path, b".git/info/exclude")
+            } else {
+                Buf::new()
+            },
+            // The walk puts no `/` after a PATH that ends in one (`sub/`).
+            prefix: if path.len() == 0 || ends_with(path, b"/") {
+                path.len()
+            } else {
+                path.len() + 1
+            },
+            place,
+        };
+        self.push(texts, t);
+        true
+    }
+
+    // Adds `t` to `texts`, compiles it and puts it on the chain.
+    fn push(&mut self, texts: &Mutex<Buf<Text>>, t: Text) with Lock, Alloc, Panic quiet {
+        let level = Level::of(&t);
+        let id = add(texts, t);
+        self.learn(id, level);
+        self.chain.push(id)
+    }
+}
+
+// Adds `t` to `texts`: its number there.
+fn add(texts: &Mutex<Buf<Text>>, t: Text) -> usize with Lock, Alloc, Panic quiet {
+    let one: Buf<Text> = Buf::new();
+    one.push(t);
+    texts.with_lock(|all| {
+        all.append(&mut one);
+        all.len() - 1
+    })
+}
+
+// The link at which a PATH's resolution gives up: the reference ripgrep is a static musl build,
+// whose `realpath` fails at the 40th (`++cnt == SYMLOOP_MAX`), so 39 resolve and 40 do not,
+// though the kernel follows 40 to open the PATH.
+const HOPS: usize = 40;
+
+// The chain a search of the directory `path`, a PATH of the command line, starts with: in a
+// repository, a level that says so when the working directory or a directory between it and
+// `path` has a `.git` or a `.jj`, as ripgrep's parents of a PATH say it; else none. The
+// directories are those of `path` resolved as `canonicalize` resolves it: each link followed
+// (its target in place of its name), each `..` taking off the name before it. No rule of theirs
+// is read (`--no-ignore-parent`). What is out of reach gives none: a link to an absolute path, a
+// `..` above the working directory, a repository whose top is above it; so does a path that does
+// not resolve, as ripgrep's `canonicalize` fails on it.
+pub fn above(texts: &Mutex<Buf<Text>>, top: &Dir, path: &[u8], mode: Ignores) -> Buf<usize> with
+    Fs,
+    Lock portable,
+    Alloc portable,
+    Panic portable quiet,
+{
+    let chain: Buf<usize> = Buf::new();
+    match mode {
+        InRepository => {},
+        Everywhere | Unread => return chain,
+    };
+    // `at` is the path resolved so far, `ends` where each of its names ends in it; `todo` holds
+    // what is left to resolve from `s`, `hops` the links followed.
+    let (at, ends, todo): (Buf<u8>, Buf<usize>, Buf<u8>) = (Buf::new(), Buf::new(), to_buf(path));
+    let (s, hops) = (0usize, 0usize);
+    loop {
+        while s < todo.len() && todo[s] == b'/' { s += 1 };
+        if todo.len() <= s { break };
+        let e = s;
+        while e < todo.len() && todo[e] != b'/' { e += 1 };
+        let (from, to) = (s, e);
+        s = e;
+        let part: &[u8] = &todo[from..to];
+        if part == b"." { continue };
+        if part == b".." {
+            if ends.pop().is_none() { return chain };
+            at.truncate(match ends.last() {
+                Some(n) => *n,
+                None => 0,
+            });
+            continue
+        };
+        let n = at.len();
+        if 0 < n { at.push(b'/') };
+        at.extend_from_bytes(&todo[from..to]);
+        let link = match top.symlink_metadata(&at[..]) {
+            Ok(m) => m.is_symlink(),
+            Err(_) => return chain,
+        };
+        if !link {
+            ends.push(at.len());
+            continue
+        };
+        hops += 1;
+        if HOPS <= hops { return chain };
+        let target: Buf<u8> = match top.read_link(&at[..]) {
+            Ok(t) => t,
+            Err(_) => return chain,
+        };
+        if starts_with(&target[..], b"/") { return chain };
+        at.truncate(n);
+        target.push(b'/');
+        target.extend_from_bytes(&todo[s..]);
+        replace(&mut todo, target);
+        s = 0
+    };
+    // The directories over `path`: the working directory, then each resolved name but the last.
+    for k in 0..ends.len() {
+        let end = if k == 0 { 0 } else { ends[k - 1] };
+        if holds(top, &at[..end], b".git") || holds(top, &at[..end], b".jj") {
+            chain.push(
+                add(texts, Text {
+                    rg: Buf::new(),
+                    dot: Buf::new(),
+                    git: Buf::new(),
+                    exclude: Buf::new(),
+                    prefix: 0,
+                    place: Top,
+                }),
+            );
+            return chain
+        }
+    };
+    chain
+}
+
+// `name` beneath the directory `path` from the working directory.
+fn joined(path: &[u8], name: &[u8]) -> Buf<u8> with Alloc {
+    let out: Buf<u8> = to_buf(path);
+    if 0 < path.len() && !ends_with(path, b"/") { out.push(b'/') };
+    out.extend_from_bytes(name);
+    out
+}
+
+// Whether the directory `path` from the working directory `top` holds `name`, its last link
+// followed.
+fn holds(top: &Dir, path: &[u8], name: &[u8]) -> Bool with Fs, Alloc {
+    let at = joined(path, name);
+    there(top, &at[..])
+}
+
+// Whether `name` of `dir` at `path`, a `.git` or `.jj` of kind `kind` in its listing, marks a
+// repository's top as ripgrep's do (`metadata`, `exists`): anything but a link that leads
+// nowhere. A link that climbs out of `dir` is followed from the working directory `top`.
+fn marks(top: &Dir, dir: &Dir, path: &[u8], name: &[u8], kind: FileType) -> Bool with Fs, Alloc {
+    if !kind.is_symlink() { return true };
+    match dir.metadata(name) {
+        Ok(_) => true,
+        Err(LeavesDirectory) => holds(top, path, name),
+        Err(_) => false,
+    }
+}
+
+// Whether `path` from the working directory `top` is there, its last link followed; a link out
+// of the working directory, which `std::fs` does not follow, is taken to lead somewhere.
+fn there(top: &Dir, path: &[u8]) -> Bool with Fs {
+    match top.metadata(path) {
+        Ok(_) => true,
+        Err(LeavesDirectory) => true,
+        Err(_) => false,
+    }
+}
+
+// Whether an entry no ignore file names is searched: one whose name starts with `.` only with
+// `--hidden`.
+fn hidden_kept(hidden: Hidden, name: &[u8]) -> Bool {
+    match hidden {
+        Searched => true,
+        Skipped => !starts_with(name, b"."),
+    }
+}
+
+// The ignore file `name` of `dir` at `path`, through the working directory `top` when a link
+// climbs out of `dir`; empty when it cannot be read, as ripgrep goes on.
+fn read_text(top: &Dir, dir: &Dir, path: &[u8], name: &[u8]) -> Buf<u8> with Fs, Alloc {
+    match dir.read_all(name) {
+        Ok(text) => text,
+        Err(LeavesDirectory) => {
+            let at = joined(path, name);
+            top.read_all(&at[..]).unwrap_or_else(|_| Buf::new())
+        },
+        Err(_) => Buf::new(),
+    }
+}
+
+// Whether `ig` leaves each of the files `paths` to search, `y` or `n`, hidden names skipped;
+// then whether it leaves `.other` with hidden names searched.
+fn left(ig: &mut Ignore, paths: &[Str]) -> Buf<u8> with Alloc, Panic {
+    let got: Buf<u8> = Buf::new();
+    for p in paths {
+        let path = p.as_bytes();
+        got.push(if ig.wanted(Skipped, base(path), path, FileType::File) { b'y' } else { b'n' })
+    };
+    got.push(if ig.wanted(Searched, b".other", b".other", FileType::File) { b'y' } else { b'n' });
+    got
+}
+
+// One thread walks down to `logs`, another takes the walk over there: a `.rgignore` decides
+// before a `.ignore`, which decides before a `.gitignore`, which decides before
+// `.git/info/exclude`; a nearer file before a farther one, and a `!` rule keeps a hidden name.
+#[test]
+fn the_nearest_and_strongest_ignore_file_decides() with Alloc, Loopback, Lock, Panic, Free {
+    with MemFs(slots()) {
+        let d = root().expect("no root");
+        d.write_all(b".gitignore", b"*.log\n!.keep\n").expect("cannot write .gitignore");
+        d.create_dir_all(b".git/info").expect("cannot make .git/info");
+        d.write_all(b".git/info/exclude", b"plain\n!x.log\n").expect("cannot write the exclude");
+        d.mkdir(b"logs").expect("cannot make logs");
+        d.write_all(b"logs/.gitignore", b"!a.log\n!c.log\n").expect("cannot write logs/.gitignore");
+        d.write_all(b"logs/.ignore", b"b.log\nc.log\n").expect("cannot write logs/.ignore");
+        d.write_all(b"logs/.rgignore", b"!b.log\n").expect("cannot write logs/.rgignore");
+        let texts: Mutex<Buf<Text>> = mutex(Buf::new());
+        let ig = Ignore::new(InRepository);
+        let top = Listing::new();
+        d.list(&mut top).expect("cannot list the root");
+        assert_eq(ig.enter(&texts, &d, &d, &top, b""), true);
+        let logs = d.open_dir(b"logs").expect("cannot open logs");
+        let below = Listing::new();
+        logs.list(&mut below).expect("cannot list logs");
+        assert_eq(ig.enter(&texts, &d, &logs, &below, b"logs"), true);
+        let paths = [
+            "x.log",
+            "logs/x.log",
+            "logs/a.log",
+            "logs/b.log",
+            "logs/c.log",
+            ".keep",
+            ".other",
+            "plain",
+        ];
+        let other = Ignore::new(InRepository);
+        other.adopt(&texts, &ig.chain[..]);
+        let mine = left(&mut ig, &paths);
+        assert_eq(debug_str(&mine[..]), debug_str(b"nnyynynny"));
+        let theirs = left(&mut other, &paths);
+        assert_eq(debug_str(&theirs[..]), debug_str(b"nnyynynny"))
+    }
+}
+
+// Enters the directory `path` of `d`, the working directory when it is empty, as the walk does
+// once it has listed it: whether it put a level on the chain.
+fn enter_at(ig: &mut Ignore, texts: &Mutex<Buf<Text>>, d: &Dir, path: Str) -> Bool with
+    Fs,
+    Lock,
+    Alloc,
+    Panic,
+{
+    let p = path.as_bytes();
+    let entries = Listing::new();
+    if p.len() == 0 {
+        d.list(&mut entries).expect("cannot list the root");
+        return ig.enter(texts, d, d, &entries, p)
+    };
+    let sub = d.open_dir(p).expect("cannot open a directory");
+    sub.list(&mut entries).expect("cannot list a directory");
+    ig.enter(texts, d, &sub, &entries, p)
+}
+
+// The tree `inner` of bench/grep/parity.sh, walked: the root is no repository, `a` is one with
+// `a/in` nested in it (a `.jj` file marks it), `b` is none. In a repository a `.gitignore` and
+// an exclude count from their directory down to the nearest repository's top, outside one not
+// at all; `.ignore` counts everywhere. Each verdict is ripgrep 16's, with `--no-require-git` and
+// without (`rg --files --no-ignore-global --no-ignore-parent`).
+#[test]
+fn a_gitignore_counts_only_in_its_repository() with Alloc, Loopback, Lock, Panic, Free {
+    with MemFs(slots()) {
+        let d = root().expect("no root");
+        d.write_all(b".gitignore", b"g*\n").expect("cannot write .gitignore");
+        d.write_all(b".ignore", b"i*\n").expect("cannot write .ignore");
+        d.create_dir_all(b"a/.git/info").expect("cannot make a/.git/info");
+        d.write_all(b"a/.git/info/exclude", b"x*\n").expect("cannot write the exclude");
+        d.write_all(b"a/.gitignore", b"h*\n").expect("cannot write a/.gitignore");
+        d.create_dir_all(b"a/in").expect("cannot make a/in");
+        d.write_all(b"a/in/.jj", b"").expect("cannot write a/in/.jj");
+        d.write_all(b"a/in/.gitignore", b"k*\n").expect("cannot write a/in/.gitignore");
+        d.mkdir(b"b").expect("cannot make b");
+        d.write_all(b"b/.gitignore", b"h*\n").expect("cannot write b/.gitignore");
+        let modes = [(InRepository, b"yny ynn yyn yyn"), (Everywhere, b"nny nnn nnn nnn")];
+        for (mode, want) in modes.iter().copied() {
+            let texts: Mutex<Buf<Text>> = mutex(Buf::new());
+            let ig = Ignore::new(mode);
+            let got: Buf<u8> = Buf::new();
+            let _ = enter_at(&mut ig, &texts, &d, "");
+            kept(&mut ig, &["g0", "i0", "h0"], &mut got);
+            let _ = enter_at(&mut ig, &texts, &d, "a");
+            kept(&mut ig, &["a/g1", "a/h1", "a/x1"], &mut got);
+            let _ = enter_at(&mut ig, &texts, &d, "a/in");
+            kept(&mut ig, &["a/in/h2", "a/in/x2", "a/in/k2"], &mut got);
+            ig.chain.truncate(1);
+            let _ = enter_at(&mut ig, &texts, &d, "b");
+            kept(&mut ig, &["b/h3", "b/g3", "b/i3"], &mut got);
+            assert_eq(debug_str(&got[..trim(&got[..])]), debug_str(want))
+        }
+    }
+}
+
+// Appends to `out` whether `ig` leaves each of the files `paths` to search, `y` or `n`, then a
+// space.
+fn kept(ig: &mut Ignore, paths: &[Str], out: &mut Buf<u8>) with Alloc, Panic {
+    for p in paths {
+        let path = p.as_bytes();
+        out.push(if ig.wanted(Skipped, base(path), path, FileType::File) { b'y' } else { b'n' })
+    };
+    out.push(b' ')
+}
+
+// The length of `b` without its last byte.
+fn trim(b: &[u8]) -> usize {
+    if 0 < b.len() { b.len() - 1 } else { 0 }
+}
+
+// What marks a repository's top, each verdict ripgrep 16's: a `.git` file (a linked worktree's),
+// an empty `.git` directory and a `.jj` do, a `.git` link that leads nowhere does not; and a
+// PATH beneath the working directory is in the repository of a `.git` or `.jj` in a directory
+// between them (`above`), which no `--no-require-git` search asks.
+#[test]
+fn what_marks_a_repository() with Alloc, Loopback, Lock, Panic, Free {
+    with MemFs(slots()) {
+        let d = root().expect("no root");
+        for dir in ["f", "e/.git", "j/.jj", "l", "p/q/r"].iter().copied() {
+            d.create_dir_all(dir.as_bytes()).expect("cannot make a directory")
+        };
+        d.write_all(b"f/.git", b"gitdir: /elsewhere\n").expect("cannot write f/.git");
+        d.symlink(b"nowhere", b"l/.git").expect("cannot link l/.git");
+        d.write_all(b"p/.jj", b"").expect("cannot write p/.jj");
+        let ignores = [
+            "f/.gitignore",
+            "e/.gitignore",
+            "j/.gitignore",
+            "l/.gitignore",
+            "p/q/r/.gitignore",
+        ];
+        for g in ignores.iter().copied() {
+            d.write_all(g.as_bytes(), b"g*\n").expect("cannot write a .gitignore")
+        };
+        let texts: Mutex<Buf<Text>> = mutex(Buf::new());
+        let ig = Ignore::new(InRepository);
+        let got: Buf<u8> = Buf::new();
+        for dir in ["f", "e", "j", "l"].iter().copied() {
+            ig.chain.truncate(0);
+            let _ = enter_at(&mut ig, &texts, &d, dir);
+            let path: Buf<u8> = Buf::new();
+            path.extend_from_bytes(dir.as_bytes());
+            path.extend_from_bytes(b"/g1");
+            got.push(if ig.wanted(Skipped, b"g1", &path[..], FileType::File) { b'y' } else { b'n' })
+        };
+        let starts = [
+            ("p/q/r", InRepository),
+            ("./p//q/./r/", InRepository),
+            ("p/q/r", Everywhere),
+            ("q", InRepository),
+        ];
+        for (at, mode) in starts.iter().copied() {
+            ig.mode = mode;
+            let chain = above(&texts, &d, at.as_bytes(), mode);
+            ig.adopt(&texts, &chain[..]);
+            let _ = enter_at(&mut ig, &texts, &d, "p/q/r");
+            got.push(
+                if ig.wanted(Skipped, b"g1", b"p/q/r/g1", FileType::File) { b'y' } else { b'n' },
+            )
+        };
+        assert_eq(debug_str(&got[..]), debug_str(b"nnnynnny"))
+    }
+}
+
+// Links that climb out of their directory, followed from the working directory as ripgrep
+// follows them (the tree `climb` of bench/grep/parity.sh): a `.git` that leads nowhere is no
+// top, so `a`'s `.gitignore` is not read and `s`'s reaches into `s/r`; one that leads to a
+// directory is, and its exclude is read through it (`b`); so is a `.gitignore` reached through
+// one (`b/c`).
+#[test]
+fn a_link_that_climbs_is_followed_from_the_working_directory() with
+    Alloc,
+    Loopback,
+    Lock,
+    Panic,
+    Free,
+{
+    with MemFs(slots()) {
+        let d = root().expect("no root");
+        for dir in ["a", "b/c", "real/info", "s/.git", "s/r"].iter().copied() {
+            d.create_dir_all(dir.as_bytes()).expect("cannot make a directory")
+        };
+        d.symlink(b"../nowhere", b"a/.git").expect("cannot link a/.git");
+        d.symlink(b"../real", b"b/.git").expect("cannot link b/.git");
+        d.symlink(b"../../rules", b"b/c/.gitignore").expect("cannot link b/c/.gitignore");
+        d.symlink(b"../nowhere", b"s/r/.git").expect("cannot link s/r/.git");
+        d.write_all(b"a/.gitignore", b"g*\n").expect("cannot write a/.gitignore");
+        d.write_all(b"b/.gitignore", b"g*\n").expect("cannot write b/.gitignore");
+        d.write_all(b"real/info/exclude", b"x*\n").expect("cannot write the exclude");
+        d.write_all(b"rules", b"k3\n").expect("cannot write rules");
+        d.write_all(b"s/.gitignore", b"a\n").expect("cannot write s/.gitignore");
+        let texts: Mutex<Buf<Text>> = mutex(Buf::new());
+        let ig = Ignore::new(InRepository);
+        let got: Buf<u8> = Buf::new();
+        let _ = enter_at(&mut ig, &texts, &d, "a");
+        kept(&mut ig, &["a/g1"], &mut got);
+        ig.chain.truncate(0);
+        let _ = enter_at(&mut ig, &texts, &d, "b");
+        kept(&mut ig, &["b/g2", "b/x2", "b/k2"], &mut got);
+        let _ = enter_at(&mut ig, &texts, &d, "b/c");
+        kept(&mut ig, &["b/c/k3"], &mut got);
+        ig.chain.truncate(0);
+        let _ = enter_at(&mut ig, &texts, &d, "s");
+        let _ = enter_at(&mut ig, &texts, &d, "s/r");
+        kept(&mut ig, &["s/r/a"], &mut got);
+        assert_eq(debug_str(&got[..trim(&got[..])]), debug_str(b"y nny n n"))
+    }
+}
+
+// A PATH's directories are those `canonicalize` gives (the tree `paths` of bench/grep/parity.sh):
+// `a/..` is the working directory, whose `.git`-less self reads no `.gitignore` though `a` has a
+// `.git`; `lnk`, a link to `repo/sub`, is in `repo`; `r/lnk`, a link to `plain`, is not in `r`;
+// `a/../b` is `b`, in no repository, though `a/b` is in `a`'s.
+#[test]
+fn a_path_resolves_as_canonicalize_resolves_it() with Alloc, Loopback, Lock, Panic, Free {
+    with MemFs(slots()) {
+        let d = root().expect("no root");
+        for dir in [
+            "a/.git",
+            "a/b",
+            "b",
+            "repo/.git",
+            "repo/sub",
+            "plain",
+            "r/.git",
+        ].iter().copied() { d.create_dir_all(dir.as_bytes()).expect("cannot make a directory") };
+        let ignores = [".gitignore", "repo/sub/.gitignore", "plain/.gitignore", "b/.gitignore"];
+        for g in ignores.iter().copied() {
+            d.write_all(g.as_bytes(), b"g\n").expect("cannot write a .gitignore")
+        };
+        d.symlink(b"repo/sub", b"lnk").expect("cannot link lnk");
+        d.symlink(b"../plain", b"r/lnk").expect("cannot link r/lnk");
+        let texts: Mutex<Buf<Text>> = mutex(Buf::new());
+        let ig = Ignore::new(InRepository);
+        let got: Buf<u8> = Buf::new();
+        for (at, file) in [
+            ("a/..", "a/../g"),
+            ("lnk", "lnk/g"),
+            ("r/lnk", "r/lnk/g"),
+            ("a/../b", "a/../b/g"),
+        ].iter().copied() {
+            let chain = above(&texts, &d, at.as_bytes(), InRepository);
+            ig.adopt(&texts, &chain[..]);
+            let _ = enter_at(&mut ig, &texts, &d, at);
+            kept(&mut ig, &[file], &mut got)
+        };
+        assert_eq(debug_str(&got[..trim(&got[..])]), debug_str(b"y n y y"))
+    }
+}
+
+// A PATH through a chain of links (the tree `hops` of bench/grep/parity.sh): the reference
+// ripgrep, a static musl build, resolves 39 links and gives up at the 40th (`HOPS`), so beneath
+// `c/l38` the repository `c` counts and beneath `c/l39` none does, though both are searched.
+#[test]
+fn a_path_resolves_through_39_links_and_not_40() with Alloc, Loopback, Lock, Panic, Free {
+    with MemFs(slots()) {
+        let d = root().expect("no root");
+        d.create_dir_all(b"c/.git").expect("cannot make c/.git");
+        d.create_dir_all(b"c/d").expect("cannot make c/d");
+        d.write_all(b"c/d/.gitignore", b"g\n").expect("cannot write c/d/.gitignore");
+        for i in 0..40 {
+            let (target, link): (Buf<u8>, Buf<u8>) = (Buf::new(), to_buf(b"c/l"));
+            if i == 0 {
+                target.push(b'd')
+            } else {
+                target.push(b'l');
+                put_uint(&mut target, (i - 1).wrap::<u64>())
+            };
+            put_uint(&mut link, i.wrap::<u64>());
+            d.symlink(&target[..], &link[..]).expect("cannot link")
+        };
+        let texts: Mutex<Buf<Text>> = mutex(Buf::new());
+        let ig = Ignore::new(InRepository);
+        let got: Buf<u8> = Buf::new();
+        for (at, file) in [("c/l38", "c/l38/g"), ("c/l39", "c/l39/g")].iter().copied() {
+            let chain = above(&texts, &d, at.as_bytes(), InRepository);
+            ig.adopt(&texts, &chain[..]);
+            let _ = enter_at(&mut ig, &texts, &d, at);
+            kept(&mut ig, &[file], &mut got)
+        };
+        assert_eq(debug_str(&got[..trim(&got[..])]), debug_str(b"n y"))
+    }
+}
+
+// What `ig`'s files of kind `s` say of each of `paths`, by `judge` or by `judge_fenced`, a byte
+// each: `i` ignored, `k` kept, `-` neither.
+fn judged(ig: &mut Ignore, s: Source, fenced: Bool, paths: &[Str]) -> Buf<u8> with Alloc, Panic {
+    let out: Buf<u8> = Buf::new();
+    for p in paths {
+        let path = p.as_bytes();
+        let v = if fenced {
+            ig.judge_fenced(s, base(path), path, FileType::File)
+        } else {
+            ig.judge(s, base(path), path, FileType::File)
+        };
+        out.push(match v {
+            Some(Ignored) => b'i',
+            Some(Kept) => b'k',
+            None => b'-',
+        })
+    };
+    out
+}
+
+// The fenced loop reads each level's rules against the path beneath that level, as the plain
+// loop does: an anchored `/x` in `sub/.gitignore` of a repository holds for `sub/x` alone; and
+// on a tree with no repository's top the two loops answer alike, which is what lets
+// `--no-require-git` keep the plain one.
+#[test]
+fn the_two_loops_read_each_level_alike() with Alloc, Loopback, Lock, Panic, Free {
+    with MemFs(slots()) {
+        let d = root().expect("no root");
+        d.create_dir_all(b"repo/.git").expect("cannot make repo/.git");
+        d.create_dir_all(b"repo/sub/d").expect("cannot make repo/sub/d");
+        d.write_all(b"repo/sub/.gitignore", b"/x\n").expect("cannot write repo/sub/.gitignore");
+        d.create_dir_all(b"t/a/b").expect("cannot make t/a/b");
+        d.write_all(b"t/.gitignore", b"*.o\n/top\n").expect("cannot write t/.gitignore");
+        d.write_all(b"t/a/.gitignore", b"!keep.o\n/x\nb/*.t\n").expect(
+            "cannot write t/a/.gitignore",
+        );
+        d.write_all(b"t/a/b/.gitignore", b"y\n").expect("cannot write t/a/b/.gitignore");
+        let texts: Mutex<Buf<Text>> = mutex(Buf::new());
+        let ig = Ignore::new(InRepository);
+        let got: Buf<u8> = Buf::new();
+        let _ = enter_at(&mut ig, &texts, &d, "repo");
+        let _ = enter_at(&mut ig, &texts, &d, "repo/sub");
+        kept(&mut ig, &["repo/sub/x", "repo/sub/y", "repo/sub/d/x"], &mut got);
+        assert_eq(debug_str(&got[..trim(&got[..])]), debug_str(b"nyy"));
+        let plain = Ignore::new(Everywhere);
+        let (fenced, unfenced): (Buf<u8>, Buf<u8>) = (Buf::new(), Buf::new());
+        let levels = [
+            ("t", ["t/x.o", "t/top", "t/y"]),
+            ("t/a", ["t/a/top", "t/a/keep.o", "t/a/x"]),
+            ("t/a/b", ["t/a/b/x", "t/a/b/c.t", "t/a/b/y"]),
+        ];
+        for (dir, paths) in levels.iter().copied() {
+            let _ = enter_at(&mut plain, &texts, &d, dir);
+            fenced.append(&mut judged(&mut plain, Git, true, &paths));
+            unfenced.append(&mut judged(&mut plain, Git, false, &paths))
+        };
+        assert_eq(debug_str(&fenced[..]), debug_str(&unfenced[..]));
+        assert_eq(debug_str(&fenced[..]), debug_str(b"ii--ki-ii"))
+    }
+}

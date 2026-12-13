@@ -59,7 +59,7 @@ Instructions per haystack byte (thousands per compile for `compile`), then wall 
 
 ### Against bgrep and ripgrep: bench/grep's `wgrep`
 
-`bench/grep/wgrep.weir` is a grep written in Weir over `std::regex` and `std::fs` (bench/grep/README.md). Its output is the same as ripgrep's on every case below, sorted and hashed. bgrep is Blood's grep, its x86-64-v3 release.
+wgrep (the package `wgrep/`) is a grep written in Weir over `std::regex` and `std::fs` (bench/grep/README.md). Its output is the same as ripgrep's on every case below, sorted and hashed. bgrep is Blood's grep, its x86-64-v3 release.
 
 On the quiet Intel host, the Linux 6.12 tree (86,618 files, 1.48 GB, warm cache), ripgrep 16.0.0 and bgrep 0.1.6: wall ms, the median of 15 with the tools interleaved and output piped to `wc -c` on another core; "÷" is wgrep over the better of the other two. wgrep is the `--target-cpu native` build of r14010-permatch for `regex-dense` and of grep-perf otherwise (the builds differ by under 1% elsewhere).
 

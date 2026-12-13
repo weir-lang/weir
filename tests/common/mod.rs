@@ -86,6 +86,9 @@ impl Rng {
 pub const ALLOW_NO_URING: &str = "WEIR_ALLOW_NO_URING";
 /// The opt-out for a clang that cannot link `-fsanitize=thread`: the TSan tests then skip.
 pub const ALLOW_NO_TSAN: &str = "WEIR_ALLOW_NO_TSAN";
+/// The opt-out for a host whose user systemd manager makes no memory-limited scope
+/// (`systemd-run --user --scope`): the native map tests run in one then skip.
+pub const ALLOW_NO_USER_SCOPES: &str = "WEIR_ALLOW_NO_USER_SCOPES";
 
 /// A test this host cannot run because `missing`: a skip, noted on stderr, when opt-out `var` is
 /// `1`; otherwise the test fails saying so, so a skip is never silent.

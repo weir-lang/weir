@@ -1,0 +1,347 @@
+// wgrep's command line: the options and arguments a search runs with, and the refusal of one it
+// cannot take.
+use std::args::{Arg, Error, Long, Parser, Value};
+use std::buf::{Buf};
+use std::bytes::{is_ascii_alphanumeric};
+use std::debug::{debug_str};
+use std::regex::{escape};
+use std::scan::{find};
+use std::string::{Display, Fmt, put_str};
+use std::test::{assert_eq};
+
+// What is printed for a file with a matching line.
+pub enum Show: copy {
+    // Each matching line.
+    Lines,
+    // Each matching line after its number.
+    Numbered,
+    // How many lines matched.
+    Count,
+    // The file's path.
+    Path,
+    // The path of every file, searched or not.
+    Files,
+}
+
+// Whether a file's path goes before what is printed for it: not for one PATH that is a file.
+pub enum Naming: copy {
+    Named,
+    Bare,
+}
+
+// How a block is searched: whole, where no match can hold a `\n`, else a line at a time.
+pub enum Reach: copy {
+    Blocks,
+    EachLine,
+}
+
+// Which ignore files beneath a searched directory are read. `.ignore` and `.rgignore` are read
+// wherever they are, `.gitignore` and `.git/info/exclude` as ripgrep reads them by default: only
+// in a repository, a directory with a `.git` or a `.jj` and what is beneath it, each from its
+// file's directory down to the nearest repository's top.
+pub enum Ignores: copy {
+    InRepository,
+    // `--no-require-git`: `.gitignore` and `.git/info/exclude` wherever they are.
+    Everywhere,
+    // `--no-ignore`, with `--no-require-git` or without: none.
+    Unread,
+}
+
+// Whether an entry whose name starts with `.` is searched (`--hidden`) when no rule names it.
+pub enum Hidden: copy {
+    Skipped,
+    Searched,
+}
+
+// Which files are mapped (`std::fs::Dir::map`) rather than read, from `MAP_LEAST` (16 MiB) on, as
+// ripgrep's `--mmap` and `--no-mmap` choose: a mapping copies nothing out of the page cache, but
+// holds a read lease on the file, so a process opening it for writing waits while it is copied.
+pub enum Maps: copy {
+    // A file given on the command line whose size is `MAP_LEAST` or more; a walk's files are read.
+    Given,
+    // `--mmap`: those, and the rest of a file a walk finds once `MAP_LEAST` bytes of it are read.
+    Walked,
+    // `--no-mmap`: none.
+    Never,
+}
+
+// Whether the end of a search prints to stderr how often a thread waited for work and how many
+// jobs were handed over (`--stats`).
+pub enum Stats: copy {
+    Quiet,
+    Shown,
+}
+
+pub struct Config {
+    pub show: Show,
+    pub naming: Naming,
+    pub reach: Reach,
+    // The pattern as it is compiled: PATTERN after the flags' prefix, escaped for `-F`.
+    pub pattern: Buf<u8>,
+    pub jobs: usize,
+    pub ignores: Ignores,
+    pub hidden: Hidden,
+    pub stats: Stats,
+    pub maps: Maps,
+    pub paths: Buf<Buf<u8>>,
+}
+
+// Why a command line is refused.
+pub enum Refusal: copy {
+    Arguments(Error),
+    NoPattern,
+    // A pattern holding a `\n`, with `-F` or not: no match is on a line (ripgrep's words and
+    // status 2, which asks for `--multiline` there).
+    LineEnd,
+}
+
+impl Display for Refusal {
+    fn fmt(&self) with Fmt {
+        match self {
+            Arguments(e) => e.fmt(),
+            NoPattern => put_str("no pattern given"),
+            LineEnd => put_str("the literal \"\\n\" is not allowed in a regex"),
+        }
+    }
+}
+
+// Whether a match of `pattern` can hold a `\n`, judged by its text: `false` only for a pattern
+// made of literals, `.`, classes that list their members, groups, repeats, anchors and the
+// escapes `\w \d \b \B \S` or of a punctuation mark. A negated class, `\s`, `\W`, `\D`, `\p`, a
+// numbered escape, a control byte or the `s` flag may each reach a line's end.
+pub fn crosses_lines(pattern: &[u8]) -> Bool {
+    let n = pattern.len();
+    let i = 0usize;
+    while i < n {
+        let b = pattern[i];
+        let j = i +% 1;
+        let next = if j < n { pattern[j] } else { 0 };
+        if b < b' ' { return true };
+        if b == b'\\' {
+            let plain = !is_ascii_alphanumeric(next) && b' ' <= next;
+            if !(plain
+                || next == b'w'
+                || next == b'd'
+                || next == b'b'
+                || next == b'B'
+                || next == b'S') {
+                return true
+            };
+            i = j +% 1;
+            continue
+        };
+        if b == b'[' && (next == b'^' || next == b':') { return true };
+        if b == b'(' && next == b'?' {
+            let k = j +% 1;
+            while k < n && pattern[k] != b')' && pattern[k] != b':' && pattern[k] != b'<' {
+                if pattern[k] == b's' { return true };
+                k +%= 1
+            }
+        };
+        i = j
+    };
+    false
+}
+
+// Whether `arg` is the long option `--name`, which has no short form.
+fn is_long<B>(arg: &Arg<B>, name: Str) -> Bool {
+    match arg {
+        Long(n) => n.is(name),
+        _ => false,
+    }
+}
+
+// The options and arguments of a command line.
+pub fn config(p: &mut Parser) -> Result<Config, Refusal> with Alloc {
+    let (show, insensitive, fixed, jobs) = (Lines, false, false, 1usize);
+    let (ignores, hidden, stats, maps) = (InRepository, Skipped, Quiet, Given);
+    let pattern: Option<Buf<u8>> = None;
+    let paths: Buf<Buf<u8>> = Buf::new();
+    loop {
+        let arg = match p.next() {
+            Ok(Some(arg)) => arg,
+            Ok(None) => break,
+            Err(e) => return Err(Arguments(e)),
+        };
+        if is_long(&arg, "files") {
+            show = Files
+        } else if is_long(&arg, "no-ignore") {
+            ignores = Unread
+        } else if is_long(&arg, "no-require-git") {
+            if let InRepository = ignores { ignores = Everywhere }
+        } else if is_long(&arg, "stats") {
+            stats = Shown
+        } else if is_long(&arg, "mmap") {
+            maps = Walked
+        } else if is_long(&arg, "no-mmap") {
+            maps = Never
+        } else if arg.is('.', "hidden") {
+            hidden = Searched
+        } else if arg.is('c', "count") {
+            show = Count
+        } else if arg.is('l', "files-with-matches") {
+            show = Path
+        } else if arg.is('n', "line-number") {
+            show = Numbered
+        } else if arg.is('i', "ignore-case") {
+            insensitive = true
+        } else if arg.is('F', "fixed-strings") {
+            fixed = true
+        } else if arg.is('j', "threads") {
+            match p.value_usize() {
+                Ok(n) => jobs = if n == 0 { 1 } else { n },
+                Err(e) => return Err(Arguments(e)),
+            }
+        } else {
+            match arg {
+                Value(v) => if pattern.is_none() { pattern = Some(v) } else { paths.push(v) },
+                other => return Err(Arguments(other.unexpected())),
+            }
+        }
+    }
+    let given = match (show, pattern) {
+        (Files, Some(p)) => {
+            paths.insert(0, p);
+            Buf::new()
+        },
+        (Files, None) => Buf::new(),
+        (_, Some(p)) => p,
+        (_, None) => return Err(NoPattern),
+    };
+    if find(&given[..], 0, b'\n') < given.len() { return Err(LineEnd) };
+    let source: Buf<u8> = Buf::new();
+    // `^` and `$` are a line's, since a block holds many.
+    if insensitive {
+        source.extend_from_bytes(b"(?mi)")
+    } else {
+        source.extend_from_bytes(b"(?m)")
+    };
+    if fixed { escape(&given[..], &mut source) } else { source.extend_from_bytes(&given[..]) };
+    let reach = if !fixed && crosses_lines(&given[..]) { EachLine } else { Blocks };
+    Ok(Config {
+        show,
+        naming: Named,
+        reach,
+        pattern: source,
+        jobs,
+        ignores,
+        hidden,
+        stats,
+        maps,
+        paths,
+    })
+}
+
+// The paths `words` parse to, each followed by a `,`, and whether they ask for `Files`.
+fn parsed(words: &[Str]) -> (Buf<u8>, Bool) with Alloc, Panic {
+    let args: Buf<Buf<u8>> = Buf::new();
+    for w in words {
+        let a: Buf<u8> = Buf::new();
+        a.extend_from_bytes(w.as_bytes());
+        args.push(a)
+    };
+    let p = Parser::new(args);
+    let Ok(c) = config(&mut p) else { panic("the arguments do not parse") };
+    let out: Buf<u8> = Buf::new();
+    for path in &c.paths {
+        out.extend_from_bytes(&path[..]);
+        out.push(b',')
+    };
+    (out, if let Files = c.show { true } else { false })
+}
+
+// Appends which ignore files the flags `words` read, a byte: `r` in a repository, `e`
+// everywhere, `u` none.
+fn ignores_of(words: &[Str], out: &mut Buf<u8>) with Alloc, Panic {
+    let args: Buf<Buf<u8>> = Buf::new();
+    for w in words {
+        let a: Buf<u8> = Buf::new();
+        a.extend_from_bytes(w.as_bytes());
+        args.push(a)
+    };
+    let p = Parser::new(args);
+    let Ok(c) = config(&mut p) else { panic("the arguments do not parse") };
+    out.push(match c.ignores {
+        InRepository => b'r',
+        Everywhere => b'e',
+        Unread => b'u',
+    })
+}
+
+// `--no-ignore` reads no ignore file whichever side of `--no-require-git` it is on, as ripgrep's.
+#[test]
+fn no_ignore_wins_over_no_require_git() with Alloc, Panic {
+    let got: Buf<u8> = Buf::new();
+    ignores_of(&["fn"], &mut got);
+    ignores_of(&["--no-require-git", "fn"], &mut got);
+    ignores_of(&["--no-ignore", "--no-require-git", "fn"], &mut got);
+    ignores_of(&["--no-require-git", "--no-ignore", "fn"], &mut got);
+    ignores_of(&["--files", "--no-require-git", "--no-require-git"], &mut got);
+    assert_eq(debug_str(&got[..]), debug_str(b"reuue"))
+}
+
+// Appends which files the flags `words` map, a byte: `g` given ones, `w` walked ones too, `-`
+// none.
+fn maps_of(words: &[Str], out: &mut Buf<u8>) with Alloc, Panic {
+    let args: Buf<Buf<u8>> = Buf::new();
+    for w in words {
+        let a: Buf<u8> = Buf::new();
+        a.extend_from_bytes(w.as_bytes());
+        args.push(a)
+    };
+    let p = Parser::new(args);
+    let Ok(c) = config(&mut p) else { panic("the arguments do not parse") };
+    out.push(match c.maps {
+        Given => b'g',
+        Walked => b'w',
+        Never => b'-',
+    })
+}
+
+// `--mmap` and `--no-mmap`, the last of them deciding, as ripgrep's.
+#[test]
+fn the_last_of_mmap_and_no_mmap_decides() with Alloc, Panic {
+    let got: Buf<u8> = Buf::new();
+    maps_of(&["fn"], &mut got);
+    maps_of(&["--mmap", "fn"], &mut got);
+    maps_of(&["--no-mmap", "fn"], &mut got);
+    maps_of(&["--no-mmap", "--mmap", "fn"], &mut got);
+    maps_of(&["--mmap", "--no-mmap", "fn"], &mut got);
+    assert_eq(debug_str(&got[..]), debug_str(b"gw-w-"))
+}
+
+// Whether the arguments `words` are refused for a `\n` in the pattern.
+fn refused_for_a_line_end(words: &[Str]) -> Bool with Alloc, Panic {
+    let args: Buf<Buf<u8>> = Buf::new();
+    for w in words {
+        let a: Buf<u8> = Buf::new();
+        a.extend_from_bytes(w.as_bytes());
+        args.push(a)
+    };
+    let p = Parser::new(args);
+    match config(&mut p) {
+        Err(LineEnd) => true,
+        _ => false,
+    }
+}
+
+#[test]
+fn a_pattern_holding_a_line_end_is_refused() with Alloc, Panic {
+    assert_eq(refused_for_a_line_end(&["-F", "fn\n"]), true);
+    assert_eq(refused_for_a_line_end(&["-c", "a\nb", "f"]), true);
+    assert_eq(refused_for_a_line_end(&["-F", "fn\\n"]), false);
+    assert_eq(refused_for_a_line_end(&["--files", "a\nb"]), false)
+}
+
+#[test]
+fn files_takes_every_value_as_a_path() with Alloc, Panic {
+    let (paths, files) = parsed(&["--files", "a", "b"]);
+    assert_eq(debug_str(&paths[..]), debug_str(b"a,b,"));
+    assert_eq(files, true);
+    let (paths, files) = parsed(&["a", "--files"]);
+    assert_eq(debug_str(&paths[..]), debug_str(b"a,"));
+    assert_eq(files, true);
+    let (paths, files) = parsed(&["-c", "fn", "a"]);
+    assert_eq(debug_str(&paths[..]), debug_str(b"a,"));
+    assert_eq(files, false)
+}

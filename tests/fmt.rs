@@ -86,6 +86,7 @@ const CANONICAL: &[&str] = &[
     "tests/rust-oracle",
     "tests/std",
     "tests/taste",
+    "wgrep",
 ];
 
 /// The directories holding `.weir` files that are not canonical, each with its reason.

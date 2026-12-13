@@ -1,0 +1,537 @@
+// std::regex's search for a pattern that is a literal under case folding (`Plan::Folded`:
+// the pairs' candidates walked through the pattern's classes, and the forward DFA where they
+// are too dense): `find`, `shortest_match`, `Matches::count` and every match `Matches::next`
+// walks, against a search that tries each start a character at a time, and with `full` against
+// the same pattern inside a group too, which the lazy DFAs search. Each case is a pattern and
+// the forms of each of its characters under simple case folding (`s`, `S` and `ſ`; `k`, `K`
+// and the Kelvin sign; Greek `σ`, `Σ` and final `ς`; Cyrillic `о` with `ᲂ`; Georgian `ა` with
+// Mtavruli `Ა`), with near misses after a `!` (`İ` and `ı` beside `i`, which fold to no `i`).
+// Every case's pattern takes the plan (a prefix of four ASCII letters gives the Greek, Cyrillic
+// and Georgian words the pairs' places), as a build with an accessor for the plan showed (the
+// language has no item only a test sees). A haystack holds one spelling of the pattern, each
+// character in one of its forms, near misses included (every form of each turns up across the
+// spellings), among the pattern's prefixes cut short; in a haystack of odd length a NUL byte
+// two thirds in, where `NulCut`'s two pulls (the search from the start and from the end of its
+// match) must answer what the search of the haystack cut there answers. A dense case's
+// haystack is a run of a letter both pairs' places hold, where every start is a candidate and
+// the walk gives up for the forward DFA (`Regex::folded_in`), the match at each position of
+// the run, of a run after dots that refill the walk's credit, and across the end of the DFA's
+// first stretch and of the run. tests/native.rs `search_kernels_every_level_native` runs it
+// with `full` at each level (`WEIR_CPU`): every length to 200 and every position, so a match
+// crosses each vector width's boundary and sits at the first and the last byte; as the suite
+// runs it, a few, a compile of a `(?i)` pattern taking most of a test's million steps.
+use std::buf::{Buf};
+use std::env::{arg};
+use std::regex::{CaptureEngine, Match, Matches, NulCut, Regex};
+use std::string::{println};
+use std::test::{assert_eq};
+
+// Each case: the pattern, the same pattern in a group, and its characters' forms, `|` between
+// characters and `!` before a near miss.
+const CASES: [(Str, Str, Str); 10] = [
+    ("(?i)spinlock_t", "(?i)(spinlock_t)", "Ssſ|Pp|Ii!İ!ı|Nn|Ll|Oo|Cc|Kk\u{212A}|_|Tt"),
+    ("(?i-u)spinlock_t", "(?i-u)(spinlock_t)", "Ss!ſ|Pp|Ii|Nn|Ll|Oo|Cc|Kk!\u{212A}|_|Tt"),
+    ("(?i)handler_v2", "(?i)(handler_v2)", "Hh|Aa|Nn|Dd|Ll|Ee|Rr|_|Vv|2"),
+    ("(?i)ab_kelvin_\u{212A}\u{212A}", "(?i)(ab_kelvin_\u{212A}\u{212A})", "Aa|Bb|_|Kk\u{212A}|Ee|Ll|Vv|Ii!İ!ı|Nn|_|Kk\u{212A}|Kk\u{212A}"),
+    ("(?i)abcσοφός", "(?i)(abcσοφός)", "Aa|Bb|Cc|Σςσ|Οο|Φφϕ|Όό|Σςσ"),
+    ("(?i)abcdшерлок", "(?i)(abcdшерлок)", "Aa|Bb|Cc|Dd|Шш|Ее|Рр|Лл|Ооᲂ|Кк"),
+    ("(?i)error_σφάλμα", "(?i)(error_σφάλμα)", "Ee|Rr|Rr|Oo|Rr|_|Σςσ|Φφϕ|Άά|Λλ|µΜμ|Αα"),
+    ("(?i)xyzks", "(?i)(xyzks)", "Xx|Yy|Zz|Kk\u{212A}|Ssſ"),
+    ("(?i)xxxxσσσσσ", "(?i)(xxxxσσσσσ)", "Xx|Xx|Xx|Xx|Σςσ|Σςσ|Σςσ|Σςσ|Σςσ"),
+    ("(?i)abcdᲐᲑ", "(?i)(abcdᲐᲑ)", "Aa|Bb|Cc|Dd|აᲐ|ბᲑ"),
+];
+
+// Each dense case: a case as above, and the forms of the letter its haystacks run (the review's
+// three, whose walk took up to thirteen times the parent's cycles before the walk gave up).
+const DENSE: [(Str, Str, Str, Str); 3] = [
+    ("(?i)xxxxxxk", "(?i)(xxxxxxk)", "Xx|Xx|Xx|Xx|Xx|Xx|Kk\u{212A}", "Xx"),
+    ("(?i)ffffffffs", "(?i)(ffffffffs)", "Ff|Ff|Ff|Ff|Ff|Ff|Ff|Ff|Ssſ", "fF"),
+    ("(?i)zzzzzzzzzzzzzzzk", "(?i)(zzzzzzzzzzzzzzzk)", "Zz|Zz|Zz|Zz|Zz|Zz|Zz|Zz|Zz|Zz|Zz|Zz|Zz|Zz|Zz|Kk\u{212A}", "Zz"),
+];
+
+fn compile(p: &[u8]) -> Regex with Alloc, Panic {
+    match Regex::new(p) {
+        Ok(re) => re,
+        Err(_e) => Panic.panic("does not compile"),
+    }
+}
+
+fn full() -> Bool with Env, Alloc {
+    match arg(0) {
+        Some(b) => b.as_bytes() == b"full",
+        None => false,
+    }
+}
+
+// The length of the UTF-8 sequence `b` leads.
+fn width(b: u8) -> usize {
+    if b < 0x80 { 1 } else if b < 0xE0 { 2 } else if b < 0xF0 { 3 } else { 4 }
+}
+
+// The forms of each character of `spec`, the near misses only with `misses`: `forms[c]` the
+// encodings of character `c`'s forms.
+fn forms_of(spec: &[u8], misses: Bool) -> Buf<Buf<Buf<u8>>> with Alloc {
+    let out: Buf<Buf<Buf<u8>>> = Buf::new();
+    let cur: Buf<Buf<u8>> = Buf::new();
+    let miss = false;
+    let i: usize = 0;
+    while i < spec.len() {
+        if spec[i] == b'|' {
+            out.push(cur);
+            cur = Buf::new();
+            i +%= 1;
+            continue;
+        };
+        if spec[i] == b'!' {
+            miss = true;
+            i +%= 1;
+            continue;
+        };
+        let w = width(spec[i]);
+        let f: Buf<u8> = Buf::new();
+        for k in 0..w {
+            let ix = i +% k;
+            if ix < spec.len() { f.push(spec[ix]) }
+        }
+        if misses || !miss { cur.push(f) };
+        miss = false;
+        i +%= w;
+    }
+    out.push(cur);
+    out
+}
+
+// Spelling `v` of the pattern: character `c` in its form `(v + c) % forms`, so that every form
+// of each character is in one of the first four; with `cut`, only the first `cut` characters
+// and a `#` (a near miss).
+fn spelling(forms: &Buf<Buf<Buf<u8>>>, v: usize, cut: usize) -> Buf<u8> with Alloc, Panic {
+    let out: Buf<u8> = Buf::new();
+    let n = if cut == 0 { forms.len() } else { cut };
+    for c in 0..n {
+        if c < forms.len() {
+            let fs = &forms[c];
+            let f = &fs[(v +% c) % fs.len()];
+            out.extend_from_bytes(f.as_bytes());
+        }
+    }
+    if cut != 0 { out.push(b'#') };
+    out
+}
+
+// `len` bytes of `.`, a near miss every 23 bytes from 3 (the pattern cut after one character
+// more each time, in another spelling), and `lit` at `pos` when it fits.
+fn haystack(forms: &Buf<Buf<Buf<u8>>>, lit: &[u8], len: usize, pos: usize) -> Buf<u8> with
+    Alloc,
+    Panic,
+{
+    let h: Buf<u8> = Buf::new();
+    for _ in 0..len { h.push(b'.') }
+    let d: usize = 3;
+    let k: usize = 1;
+    loop {
+        let miss = spelling(forms, k, k % forms.len() +% 1);
+        if d +% miss.len() > len { break };
+        for q in 0..miss.len() { h[d +% q] = miss[q] }
+        d +%= 23;
+        k +%= 1;
+    }
+    if pos +% lit.len() <= len { for q in 0..lit.len() { h[pos +% q] = lit[q] } };
+    let nul = len / 3 *% 2;
+    if len % 2 == 1 && nul < h.len() { h[nul] = 0 };
+    h
+}
+
+// The leftmost match at or after `from`, each start tried a character at a time: at each, the
+// one form of the character that the bytes there begin with, if any.
+fn naive(hay: &[u8], forms: &Buf<Buf<Buf<u8>>>, from: usize) -> Option<(usize, usize)> {
+    let s = from;
+    while s < hay.len() {
+        let at = s;
+        let ok = true;
+        for c in 0..forms.len() {
+            let fs = &forms[c];
+            let took = false;
+            for k in 0..fs.len() {
+                let f = fs[k].as_bytes();
+                let e = at +% f.len();
+                if !took && e <= hay.len() && at <= e && &hay[at..e] == f {
+                    at = e;
+                    took = true;
+                }
+            }
+            if !took {
+                ok = false;
+                break;
+            };
+        }
+        if ok { return Some((s, at)) };
+        s +%= 1;
+    }
+    None
+}
+
+// How many of the four answers of `re` differ from `naive`'s over the true forms `truth`.
+fn differ_naive(re: &mut Regex, truth: &Buf<Buf<Buf<u8>>>, hay: &[u8]) -> usize {
+    let bad: usize = 0;
+    let want = naive(hay, truth, 0);
+    match (re.find(hay), want) {
+        (Some(x), Some((s, e))) => if x.start() != s || x.end() != e { bad +%= 1 },
+        (None, None) => (),
+        _ => bad +%= 1,
+    };
+    let end = match want {
+        Some((_, e)) => Some(e),
+        None => None,
+    };
+    if re.shortest_match(hay) != end { bad +%= 1 };
+    let it = Matches::new();
+    let from: usize = 0;
+    let walked: usize = 0;
+    loop {
+        match (it.next(re, hay), naive(hay, truth, from)) {
+            (Some(x), Some((s, e))) => {
+                if x.start() != s || x.end() != e { return bad +% 1 };
+                from = e;
+                walked +%= 1;
+            },
+            (None, None) => break,
+            _ => return bad +% 1,
+        }
+    }
+    if Matches::new().count(re, hay) != walked { bad +%= 1 };
+    // `NulCut`'s pulls against the search of the haystack cut at its first NUL.
+    let nul: usize = 0;
+    while nul < hay.len() && hay[nul] != 0 { nul +%= 1 }
+    let cut = if nul <= hay.len() { &hay[..nul] } else { hay };
+    let w = NulCut::new();
+    let first = w.shortest_match_at(re, hay, 0);
+    let want = match naive(cut, truth, 0) {
+        Some((_, e)) => Some(e),
+        None => None,
+    };
+    if first != want { bad +%= 1 };
+    if first != re.shortest_match_at(cut, 0) { bad +%= 1 };
+    if let Some(e) = first {
+        let again = match naive(cut, truth, e) {
+            Some((_, e2)) => Some(e2),
+            None => None,
+        };
+        if w.shortest_match_at(re, hay, e) != again { bad +%= 1 };
+    };
+    bad
+}
+
+// How many of the four answers differ between `re` and `want` (the pattern in a group).
+fn differ(re: &mut Regex, want: &mut Regex, hay: &[u8]) -> usize {
+    let bad: usize = 0;
+    match (re.find(hay), want.find(hay)) {
+        (Some(x), Some(y)) => if x.start() != y.start() || x.end() != y.end() { bad +%= 1 },
+        (None, None) => (),
+        _ => bad +%= 1,
+    };
+    if re.shortest_match(hay) != want.shortest_match(hay) { bad +%= 1 };
+    let (i, j) = (Matches::new(), Matches::new());
+    if i.count(re, hay) != j.count(want, hay) { bad +%= 1 };
+    let (i, j) = (Matches::new(), Matches::new());
+    loop {
+        match (i.next(re, hay), j.next(want, hay)) {
+            (Some(x), Some(y)) => {
+                if x.start() != y.start() || x.end() != y.end() { return bad +% 1 }
+            },
+            (None, None) => return bad,
+            _ => return bad +% 1,
+        }
+    }
+}
+
+// Case `c`'s searches and how many differ: with `big` every length to 200, every position and
+// the four spellings, each against the group's DFAs as well; else the lengths of `lens`, the
+// first, the middle and the last position, and one spelling a length.
+fn run(c: usize, big: Bool, lens: &[usize]) -> (usize, usize) with Alloc, Panic {
+    let (p, g, spec) = CASES[c % 10];
+    let re = compile(p.as_bytes());
+    let want: Option<Regex> = if big {
+        match Regex::with_engine(g.as_bytes(), PikeVm) {
+            Ok(w) => Some(w),
+            Err(_e) => Panic.panic("does not compile"),
+        }
+    } else {
+        None
+    };
+    let forms = forms_of(spec.as_bytes(), true);
+    let truth = forms_of(spec.as_bytes(), false);
+    let searches: usize = 0;
+    let bad: usize = 0;
+    let count = if big { 201 } else { lens.len() };
+    for l in 0..count {
+        let len = if big { l } else { lens[l] };
+        let spells: usize = if big { 4 } else { 1 };
+        for s in 0..spells {
+            let lit = spelling(&forms, if big { s } else { l }, 0);
+            let m = lit.len();
+            let ends = if len >= m { len -% m +% 1 } else { 1 };
+            let k: usize = 0;
+            while k < ends {
+                let pos = if big || len < m {
+                    k
+                } else if k == 0 {
+                    0
+                } else if k == 1 {
+                    (len -% m) / 2
+                } else {
+                    len -% m
+                };
+                let h = haystack(&forms, lit.as_bytes(), len, pos);
+                bad +%= differ_naive(&mut re, &truth, h.as_bytes());
+                if let Some(w) = &mut want { bad +%= differ(&mut re, w, h.as_bytes()) };
+                searches +%= 1;
+                k +%= 1;
+                if !big && len >= m && k >= 3 { break };
+            }
+        }
+    }
+    (searches, bad)
+}
+
+// `len` bytes: dots, the letter of `fill` in its forms in turn from `lead` to `stop`, `lit` at
+// `pos` when it fits, and in a haystack of odd length a NUL byte two thirds in.
+fn dense_haystack(
+    fill: &Buf<Buf<u8>>,
+    lit: &[u8],
+    lead: usize,
+    stop: usize,
+    len: usize,
+    pos: usize,
+) -> Buf<u8> with Alloc, Panic {
+    let h: Buf<u8> = Buf::new();
+    let k: usize = 0;
+    while h.len() < len {
+        if h.len() < lead || h.len() >= stop {
+            h.push(b'.')
+        } else {
+            let f = fill[k % fill.len()].as_bytes();
+            for q in 0..f.len() { if h.len() < len { h.push(f[q]) } }
+            k +%= 1;
+        };
+    }
+    if pos +% lit.len() <= len { for q in 0..lit.len() { h[pos +% q] = lit[q] } };
+    let nul = len / 3 *% 2;
+    if len % 2 == 1 && nul < h.len() { h[nul] = 0 };
+    h
+}
+
+// Dense case `c`'s searches and how many differ, each haystack one of `(lead, stop, len, from,
+// to)`: `len` bytes, a run from `lead` to `stop` among dots, the match at each position from
+// `from` to `to`; in three spellings with `big`, so that the last character takes each of its
+// forms (the Kelvin sign, `ſ`), each against the group's DFAs as well, else in the third.
+fn run_dense(c: usize, big: Bool, shapes: &[(usize, usize, usize, usize, usize)]) -> (
+    usize,
+    usize,
+) with Alloc, Panic {
+    let (p, g, spec, letter) = DENSE[c % 3];
+    let re = compile(p.as_bytes());
+    let want: Option<Regex> = if big {
+        match Regex::with_engine(g.as_bytes(), PikeVm) {
+            Ok(w) => Some(w),
+            Err(_e) => Panic.panic("does not compile"),
+        }
+    } else {
+        None
+    };
+    let forms = forms_of(spec.as_bytes(), true);
+    let truth = forms_of(spec.as_bytes(), false);
+    let fill = forms_of(letter.as_bytes(), true);
+    let fill = &fill[0];
+    let searches: usize = 0;
+    let bad: usize = 0;
+    let spells: usize = if big { 3 } else { 1 };
+    for i in 0..shapes.len() {
+        let (lead, stop, len, from, to) = shapes[i];
+        for s in 0..spells {
+            let lit = spelling(&forms, s +% 2, 0);
+            let pos = from;
+            while pos <= to {
+                let h = dense_haystack(fill, lit.as_bytes(), lead, stop, len, pos);
+                bad +%= differ_naive(&mut re, &truth, h.as_bytes());
+                if let Some(w) = &mut want { bad +%= differ(&mut re, w, h.as_bytes()) };
+                searches +%= 1;
+                pos +%= 1;
+            }
+        }
+    }
+    (searches, bad)
+}
+
+// The dense shapes `full` runs: a run from the start, and after 600 dots (more than the walk's
+// credit), the match at each position of the run and past it; a run of 4,400 bytes after 600
+// dots, then dots, the match at each position across where the DFA's first stretch of 4,096
+// bytes ends (the walk gives up within 170 bytes of the run's start), there in the run, and
+// across the run's end, which the second stretch, twice as long, covers; and a run of 3,400
+// bytes, the match across the first stretch's end among the dots, where the walk takes over.
+const DENSE_SHAPES: [(usize, usize, usize, usize, usize); 7] = [
+    (0, 199, 199, 0, 199),
+    (0, 200, 200, 0, 200),
+    (600, 799, 799, 590, 799),
+    (600, 800, 800, 590, 800),
+    (600, 5000, 5301, 4600, 4860),
+    (600, 5000, 5301, 4940, 5080),
+    (600, 4000, 5300, 4660, 4860),
+];
+
+// Every case with `full`; else the first, the others being the `#[test]`s below.
+fn main() with Alloc, Panic, Stdout, Env {
+    let big = full();
+    let searches: usize = 0;
+    let bad: usize = 0;
+    let cases: usize = if big { 10 } else { 1 };
+    for c in 0..cases {
+        let (s, b) = run(c, big, &[13, 40]);
+        searches +%= s;
+        bad +%= b;
+    }
+    if big {
+        for c in 0..3usize {
+            let (s, b) = run_dense(c, true, &DENSE_SHAPES);
+            searches +%= s;
+            bad +%= b;
+        }
+    };
+    println(&f"{searches} searches, {bad} differ");
+}
+
+// A match's span.
+fn span(m: Option<Match>) -> Option<(usize, usize)> {
+    match m {
+        Some(x) => Some((x.start(), x.end())),
+        None => None,
+    }
+}
+
+#[test]
+fn ascii_bytes_folded() with Alloc, Panic {
+    assert_eq(run(1, false, &[40]).1, 0);
+}
+
+#[test]
+fn letters_digits_and_an_underscore() with Alloc, Panic {
+    assert_eq(run(2, false, &[40]).1, 0);
+}
+
+#[test]
+fn kelvin_sign() with Alloc, Panic {
+    assert_eq(run(3, false, &[40]).1, 0);
+}
+
+#[test]
+fn greek_with_final_sigma() with Alloc, Panic {
+    assert_eq(run(4, false, &[40]).1, 0);
+}
+
+#[test]
+fn cyrillic() with Alloc, Panic {
+    assert_eq(run(5, false, &[40]).1, 0);
+}
+
+#[test]
+fn latin_and_greek() with Alloc, Panic {
+    assert_eq(run(6, false, &[40]).1, 0);
+}
+
+#[test]
+fn long_s_and_kelvin_last() with Alloc, Panic {
+    assert_eq(run(7, false, &[40]).1, 0);
+}
+
+// The long s and the Kelvin sign as the last two characters of a match.
+#[test]
+fn long_s_and_kelvin_matched() with Alloc, Panic {
+    let re = compile(b"(?i)xyzks");
+    assert_eq(span(re.find("..XYZ\u{212A}\u{17F}".as_bytes())), Some((2, 10)));
+    assert_eq(span(re.find("xyzk\u{17F}".as_bytes())), Some((0, 6)));
+    assert_eq(span(re.find("xyz\u{212A}\u{17E}".as_bytes())), None);
+}
+
+#[test]
+fn fifteen_words() with Alloc, Panic {
+    assert_eq(run(8, false, &[40]).1, 0);
+}
+
+#[test]
+fn georgian_mtavruli() with Alloc, Panic {
+    assert_eq(run(9, false, &[40]).1, 0);
+}
+
+// The micro sign's class (`µ`, `Μ`, `μ`) against `Ν`, whose encoding starts as `Μ`'s does.
+#[test]
+fn micro_sign_against_nu() with Alloc, Panic {
+    let re = compile("(?i)abcµ".as_bytes());
+    assert_eq(span(re.find("abcΝ".as_bytes())), None);
+    assert_eq(span(re.find("xabcΜ".as_bytes())), Some((1, 6)));
+    assert_eq(span(re.find("abcμ".as_bytes())), Some((0, 5)));
+}
+
+// Sixteen classes, the most the plan takes.
+#[test]
+fn sixteen_classes() with Alloc, Panic {
+    let re = compile(b"(?i)abcdefghijklmnop");
+    assert_eq(span(re.find(b"xABCDEFGHIJKLMNOP")), Some((1, 17)));
+    assert_eq(span(re.find(b"abcdefghijklmnoq")), None);
+}
+
+// Seventeen classes, which the automata search.
+#[test]
+fn seventeen_classes() with Alloc, Panic {
+    let re = compile(b"(?i)abcdefghijklmnopq");
+    assert_eq(span(re.find(b"abcdefghijklmnopq")), Some((0, 17)));
+    assert_eq(span(re.find(b"qbcdefghijklmnop")), None);
+}
+
+// A class of bytes past ASCII among folded ASCII letters.
+#[test]
+fn byte_past_ascii() with Alloc, Panic {
+    let re = compile(b"(?i-u)spin\\xFFlock");
+    assert_eq(span(re.find(b"spin\xfflock")), Some((0, 9)));
+    assert_eq(span(re.find(b"..SPIN\xffLOCK")), Some((2, 11)));
+    assert_eq(span(re.find(b"spin\xfelock")), None);
+}
+
+// The walk gives up in a run of `X` and `x` (each start a candidate, a walk of seven classes)
+// some 64 bytes in, its credit spent (a haystack this short is searched 64 starts at a time,
+// the guard paying a walk at a time), and the forward DFA finds the match at 70, which ends
+// with the Kelvin sign: its end, and its start the first whose walk ends there. The next
+// search, its credit still spent, gives up at once.
+#[test]
+fn dense_run_gives_up() with Alloc, Panic {
+    let (p, _g, spec, letter) = DENSE[0];
+    let re = compile(p.as_bytes());
+    let fill = forms_of(letter.as_bytes(), true);
+    let lit = spelling(&forms_of(spec.as_bytes(), true), 2, 0);
+    let h = dense_haystack(&fill[0], lit.as_bytes(), 0, 100, 100, 70);
+    assert_eq(span(re.find(h.as_bytes())), Some((70, 79)));
+    assert_eq(re.shortest_match(h.as_bytes()), Some(79));
+    assert_eq(Matches::new().count(&mut re, h.as_bytes()), 1);
+}
+
+// In a run to 4,100 the walks of the walk's first round, 128 starts, cost more than its credit
+// (the guard pays a round at a time), and it gives up at 128. The forward DFA's stretch of
+// 4,096 bytes from there holds no match's end, and the walk goes on from the stretch's end less
+// the longest match but one, 4,216: the match at 4,217, which ends past the stretch.
+#[test]
+fn dense_run_hands_back() with Alloc, Panic {
+    let (p, _g, spec, _letter) = DENSE[0];
+    let re = compile(p.as_bytes());
+    let lit = spelling(&forms_of(spec.as_bytes(), true), 2, 0);
+    let h: Buf<u8> = Buf::new();
+    let run = b"xXxXxXxXxXxXxXxXxXxXxXxXxXxXxXxXxXxXxXxXxXxXxXxXxX";
+    for _ in 0..82 { h.extend_from_bytes(run) }
+    for _ in 0..117 { h.push(b'.') }
+    let at = h.len();
+    h.extend_from_bytes(lit.as_bytes());
+    for _ in 0..38 { h.push(b'.') }
+    assert_eq((run.len(), at), (50, 4217));
+    assert_eq(span(re.find(h.as_bytes())), Some((4217, 4226)));
+}
+
+//> 6 searches, 0 differ
+//> outcome: value ()
+//> trace:

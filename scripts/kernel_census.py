@@ -7,7 +7,7 @@
 
 `run` runs `<weir> kernel --coverage` and `<weir> kernel` on every file of a set and writes what
 they print, parsed, to `out.json`. The sets:
-  real    examples/**/*.weir, tests/std/*.weir, bench/**/*.weir (the programs users write)
+  real    examples/**/*.weir, tests/std/*.weir, bench/**/*.weir, wgrep/*.weir (the programs users write)
   std     std/*.weir, each read as a program of its own
   corpus  tests/corpus/{accept,reject}/*.w
   files   the files named after the set
@@ -109,7 +109,7 @@ def klass(what):
 def files_of(kind, rest):
     if kind == "real":
         fs = sorted(ROOT.glob("examples/**/*.weir")) + sorted(ROOT.glob("tests/std/*.weir"))
-        fs += sorted(ROOT.glob("bench/**/*.weir"))
+        fs += sorted(ROOT.glob("bench/**/*.weir")) + sorted(ROOT.glob("wgrep/*.weir"))
         return [str(f.relative_to(ROOT)) for f in fs]
     if kind == "std":
         return [str(f.relative_to(ROOT)) for f in sorted(ROOT.glob("std/*.weir"))]

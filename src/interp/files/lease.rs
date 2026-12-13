@@ -22,6 +22,15 @@ pub(in crate::interp) const MAP_SLOTS: usize = 256;
 #[cfg(target_os = "linux")]
 pub(in crate::interp) const AS_COPIES: u64 = 2;
 
+/// What a copy of `span` bytes costs below a cgroup's limit, as rt_dev.c's `map_margin`: the
+/// bytes, a 256th for its page tables and to spare, and 8 MiB for the source pages the copy
+/// evicts from the inactive cache before it has read them. With the bytes alone, `weir run` was
+/// OOM-killed mapping a second cold-read file whose copy just fit (review MapReview3 P1-1).
+#[cfg(target_os = "linux")]
+fn with_margin(span: u64) -> u64 {
+    span.saturating_add(span / 256).saturating_add(8 << 20)
+}
+
 /// The file systems whose files a `MAP` open takes, by `statfs`'s `f_type`: ext2/3/4, btrfs,
 /// XFS, tmpfs, F2FS and bcachefs, local ones, whose every writer opens the file through the
 /// kernel that breaks a lease (rt_dev.h `WEIR_DEV_MAP_FS`, which
@@ -137,11 +146,12 @@ pub(super) fn take(_: &File, _: usize) -> Result<Held<'_>, i64> {
     Err(EOPNOTSUPP)
 }
 
-/// The number after `key` in `text` (`/proc/meminfo`, `/proc/self/status`).
+/// The number after `key` at the start of a line of `text` (`/proc/meminfo`,
+/// `/proc/self/status`, a cgroup's `memory.stat`), as rt_dev.c's `map_field` reads it.
 #[cfg(target_os = "linux")]
 fn field(text: &str, key: &str) -> Option<u64> {
-    let at = text.find(key)? + key.len();
-    let rest = text[at..].trim_start();
+    let rest = text.split('\n').find_map(|l| l.strip_prefix(key))?;
+    let rest = rest.trim_start_matches([' ', '\t']);
     let end = rest
         .find(|c: char| !c.is_ascii_digit())
         .unwrap_or(rest.len());
@@ -155,9 +165,10 @@ fn field(text: &str, key: &str) -> Option<u64> {
 struct Headroom {
     /// `RLIMIT_AS` and `VmSize`, when the limit is set.
     address_space: Option<(u64, u64)>,
-    /// `CommitLimit` and `Committed_AS`, under `vm.overcommit_memory` 2.
-    commit: Option<(u64, u64)>,
-    /// `memory.max` and `memory.current` of each cgroup v2 above the process that sets a limit.
+    /// `CommitLimit` and `Committed_AS` under `vm.overcommit_memory` 2, else `MemAvailable`.
+    system: Option<(u64, u64)>,
+    /// The lower of `memory.max` and `memory.high`, and the use (`cgroup_use`), of each cgroup v2
+    /// above the process that sets a limit.
     cgroups: Vec<(u64, u64)>,
 }
 
@@ -169,69 +180,124 @@ impl Headroom {
         (limit, used)
     }
 
-    /// The commit limit and its use from `/proc/meminfo` (`meminfo`), when
-    /// `/proc/sys/vm/overcommit_memory` (`mode`) is 2, the only mode that refuses a commit.
-    fn commit(mode: &str, meminfo: &str) -> Option<(u64, u64)> {
+    /// The system's room for anonymous memory from `/proc/meminfo` (`meminfo`): the commit limit
+    /// and its use when `/proc/sys/vm/overcommit_memory` (`mode`) is 2, the only mode that
+    /// refuses a commit; else `MemAvailable`, all of it unused, past which a copy finds its pages
+    /// only through the OOM killer; none, a room that cannot be read, without it.
+    fn system(mode: &str, meminfo: &str) -> Option<(u64, u64)> {
         let bytes = |key| field(meminfo, key).map(|kib| kib.saturating_mul(1024));
-        (mode.starts_with('2')).then(|| {
+        if mode.starts_with('2') {
             let limit = bytes("CommitLimit:").unwrap_or(0);
-            (limit, bytes("Committed_AS:").unwrap_or(u64::MAX))
-        })
+            Some((limit, bytes("Committed_AS:").unwrap_or(u64::MAX)))
+        } else {
+            bytes("MemAvailable:").map(|available| (available, 0))
+        }
     }
 
-    /// The limit a cgroup's `memory.max` (`max`) sets: none for `max`.
-    fn cgroup_limit(max: &str) -> Option<u64> {
-        (!max.starts_with("max")).then(|| field(max, "").unwrap_or(0))
+    /// The limit a cgroup sets: the lower of its `memory.max` (`max`), past which the kernel
+    /// kills, and its `memory.high` (`high`), past which it throttles; none for `max` or a file
+    /// that is not there.
+    fn cgroup_limit(max: Option<&str>, high: Option<&str>) -> Option<u64> {
+        let limit = |text: Option<&str>| {
+            text.filter(|t| !t.starts_with("max"))
+                .map(|t| field(t, "").unwrap_or(0))
+        };
+        match (limit(max), limit(high)) {
+            (Some(m), Some(h)) => Some(m.min(h)),
+            (m, h) => m.or(h),
+        }
+    }
+
+    /// The directories of the cgroups v2 above the process, deepest first, from
+    /// `/proc/self/cgroup` (`own`): none, a room that cannot be read, unless it opens with the
+    /// unified hierarchy's `0::` line (cgroup v1 or a hybrid one). In a cgroup namespace the
+    /// process's own is `/`, the container's, whose `/sys/fs/cgroup/` is read as rt_dev.c reads
+    /// it; the root of the hierarchy, which sets no limit, is not.
+    fn cgroup_levels(own: &str) -> Option<Vec<String>> {
+        let mut path = own.strip_prefix("0::")?.split('\n').next()?;
+        let mut levels = Vec::new();
+        while !path.is_empty() {
+            levels.push(format!("/sys/fs/cgroup{path}"));
+            path = &path[..path.rfind('/').unwrap_or(0)];
+        }
+        Some(levels)
+    }
+
+    /// A cgroup's use, from its `memory.current` (`current`) and `memory.stat` (`stat`): the
+    /// current charge less `inactive_file`, the clean page cache the kernel reclaims before a
+    /// copy's faults would kill or stall the process (a mapping's own pages once read among it);
+    /// none where either cannot be read.
+    fn cgroup_use(current: &str, stat: &str) -> Option<u64> {
+        Some(field(current, "")?.saturating_sub(field(stat, "inactive_file ")?))
+    }
+
+    /// A cgroup file's text as a read of it answered (`read`): none where the file is not there,
+    /// which sets no limit; `None`, a room that cannot be read, for any other failure.
+    fn present(read: std::io::Result<String>) -> Option<Option<String>> {
+        match read {
+            Ok(text) => Some(Some(text)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(None),
+            Err(_) => None,
+        }
     }
 
     /// Whether a copy of `span` bytes fits below every limit: the address space holds the
-    /// mapping and the copy, `AS_COPIES` times `span`.
+    /// mapping and the copy, `AS_COPIES` times `span`, and a cgroup the copy `with_margin`.
     fn fits(&self, span: u64) -> bool {
         let below = |(limit, used): (u64, u64), need: u64| used <= limit && need <= limit - used;
         (self.address_space).is_none_or(|l| below(l, AS_COPIES.saturating_mul(span)))
-            && self.commit.is_none_or(|l| below(l, span))
-            && self.cgroups.iter().all(|&l| below(l, span))
+            && self.system.is_none_or(|l| below(l, span))
+            && self.cgroups.iter().all(|&l| below(l, with_margin(span)))
     }
 }
 
 /// Whether the process can pay now for the copy a writer's break makes of a mapping of `len`
 /// bytes, as rt_dev.c's `map_affordable` judges it natively (`Headroom::fits`): the copy's pages
-/// fit below the memory limit of each cgroup v2 above the process (`memory.max` less
-/// `memory.current`), its address space with `AS_COPIES` times the pages fits `RLIMIT_AS`, and
-/// under `vm.overcommit_memory` 2 the copy fits `CommitLimit` less `Committed_AS`. The
-/// interpreter's own copy is the one it pays.
+/// fit below the limit of each cgroup v2 above the process (the lower of `memory.max` and
+/// `memory.high`, less its use, `Headroom::cgroup_use`), its address space with `AS_COPIES` times
+/// the pages fits `RLIMIT_AS`, and the copy fits `MemAvailable` under `vm.overcommit_memory` 0 or
+/// 1, or `CommitLimit` less `Committed_AS` under 2; and not when any of these cannot be read
+/// (`room`). The interpreter's own copy is the one it pays, and its earlier ones are made
+/// already, so the copies the native runtime counts as owed are in its use here.
 #[cfg(target_os = "linux")]
 fn affordable(len: usize) -> bool {
-    let read = |p: &str| std::fs::read_to_string(p).ok();
     let page = u64::try_from(sys::sysconf(sys::SC_PAGESIZE))
         .unwrap_or(4096)
         .max(1);
     let span = (len as u64).div_ceil(page).saturating_mul(page);
+    room().is_some_and(|room| room.fits(span))
+}
+
+/// The limits a copy must fit below now, as rt_dev.c's `map_room` reads them; none when one
+/// cannot be read (the descriptor limit reached, no `/proc`, no cgroup2 hierarchy at
+/// `/sys/fs/cgroup`, cgroup v1). A cgroup file a level does not have is no limit there.
+#[cfg(target_os = "linux")]
+fn room() -> Option<Headroom> {
+    let read = |p: &str| std::fs::read_to_string(p).ok();
+    let present = |p: &str| Headroom::present(std::fs::read_to_string(p));
     let mut room = Headroom::default();
     let mut rl = [0u64; 2];
     // SAFETY: `rl` outlives the call and is Linux's `struct rlimit` of two 64-bit words.
     if unsafe { sys::getrlimit(sys::RLIMIT_AS, &mut rl) } == 0 && rl[0] != u64::MAX {
-        let status = read("/proc/self/status").unwrap_or_default();
+        let status = read("/proc/self/status")?;
         room.address_space = Some(Headroom::address_space(rl[0], &status));
     }
-    room.commit = read("/proc/sys/vm/overcommit_memory")
-        .and_then(|mode| Headroom::commit(&mode, &read("/proc/meminfo").unwrap_or_default()));
-    let own = read("/proc/self/cgroup").unwrap_or_default();
-    if let Some(path) = own.lines().find_map(|l| l.strip_prefix("0::")) {
-        let mut dir = std::path::PathBuf::from(format!("/sys/fs/cgroup{path}"));
-        while dir != std::path::Path::new("/sys/fs/cgroup") {
-            let max = read(&dir.join("memory.max").to_string_lossy());
-            if let Some(limit) = max.and_then(|m| Headroom::cgroup_limit(&m))
-                && let Some(cur) = read(&dir.join("memory.current").to_string_lossy())
-            {
-                room.cgroups.push((limit, field(&cur, "").unwrap_or(0)));
-            }
-            if !dir.pop() {
-                break;
-            }
+    let mode = read("/proc/sys/vm/overcommit_memory")?;
+    room.system = Some(Headroom::system(&mode, &read("/proc/meminfo")?)?);
+    let levels = Headroom::cgroup_levels(&read("/proc/self/cgroup")?)?;
+    let deepest = levels.first().map_or("/sys/fs/cgroup", String::as_str);
+    read(&format!("{deepest}/cgroup.controllers"))?;
+    for dir in levels {
+        let max = present(&format!("{dir}/memory.max"))?;
+        let high = present(&format!("{dir}/memory.high"))?;
+        if let Some(limit) = Headroom::cgroup_limit(max.as_deref(), high.as_deref()) {
+            let current = read(&format!("{dir}/memory.current"))?;
+            let stat = read(&format!("{dir}/memory.stat"))?;
+            room.cgroups
+                .push((limit, Headroom::cgroup_use(&current, &stat)?));
         }
     }
-    room.fits(span)
+    Some(room)
 }
 
 impl Drop for Held<'_> {
@@ -287,7 +353,8 @@ mod tests {
     }
 
     /// Each limit a map's copy must fit below, read from its file and judged at its boundary:
-    /// the copy fits exactly at the room left, and a use over its limit fits nothing.
+    /// the copy (below a cgroup, `with_margin`) fits exactly at the room left, and a use over its
+    /// limit fits nothing.
     #[test]
     fn headroom_bounds_a_copy_at_each_limit() {
         use super::Headroom;
@@ -295,15 +362,24 @@ mod tests {
         let status = "VmSize:\t40 kB\n";
         assert_eq!(Headroom::address_space(100 * P, status), (100 * P, 10 * P));
         assert_eq!(Headroom::address_space(100 * P, "").1, u64::MAX);
-        let meminfo = "CommitLimit:   400 kB\nCommitted_AS:   240 kB\n";
-        assert_eq!(Headroom::commit("0\n", meminfo), None);
-        assert_eq!(Headroom::commit("2\n", meminfo), Some((100 * P, 60 * P)));
+        let meminfo = "MemAvailable:   80 kB\nCommitLimit:   400 kB\nCommitted_AS:   240 kB\n";
+        assert_eq!(Headroom::system("0\n", meminfo), Some((20 * P, 0)));
+        assert_eq!(Headroom::system("1\n", "CommitLimit: 4 kB\n"), None);
+        assert_eq!(Headroom::system("2\n", meminfo), Some((100 * P, 60 * P)));
         assert_eq!(
-            Headroom::commit("2\n", "CommitLimit: 4 kB\n"),
+            Headroom::system("2\n", "CommitLimit: 4 kB\n"),
             Some((P, u64::MAX))
         );
-        assert_eq!(Headroom::cgroup_limit("max\n"), None);
-        assert_eq!(Headroom::cgroup_limit("8192\n"), Some(2 * P));
+        assert_eq!(Headroom::cgroup_limit(Some("max\n"), Some("max\n")), None);
+        assert_eq!(Headroom::cgroup_limit(Some("8192\n"), None), Some(2 * P));
+        assert_eq!(
+            Headroom::cgroup_limit(Some("max\n"), Some("4096\n")),
+            Some(P)
+        );
+        assert_eq!(
+            Headroom::cgroup_limit(Some("8192\n"), Some("16384\n")),
+            Some(2 * P)
+        );
         let only = |room: Headroom, fits: u64| {
             assert!(
                 room.fits(fits * P) && !room.fits((fits + 1) * P),
@@ -319,18 +395,19 @@ mod tests {
         );
         only(
             Headroom {
-                commit: Some((100 * P, 60 * P)),
+                system: Some((100 * P, 60 * P)),
                 ..Headroom::default()
             },
             40,
         );
-        let cgroups = vec![(100 * P, 10 * P), (50 * P, 20 * P)];
+        // The lower room, 27,748 pages, holds 25,600 pages with their 100 and 8 MiB's 2,048.
+        let cgroups = vec![(40_000 * P, 10_000 * P), (30_000 * P, 2_252 * P)];
         only(
             Headroom {
                 cgroups,
                 ..Headroom::default()
             },
-            30,
+            25_600,
         );
         for over in [
             Headroom {
@@ -338,7 +415,7 @@ mod tests {
                 ..Headroom::default()
             },
             Headroom {
-                commit: Some((P, 2 * P)),
+                system: Some((P, 2 * P)),
                 ..Headroom::default()
             },
             Headroom {
@@ -349,5 +426,61 @@ mod tests {
             assert!(!over.fits(0));
         }
         assert!(Headroom::default().fits(u64::MAX));
+    }
+
+    /// The cgroups whose limits a copy is judged below, as rt_dev.c's `map_room` walks them: in a
+    /// cgroup namespace the process's own is `/`, whose `memory.max` is the container's limit
+    /// (before, `Path` equality ignored the trailing slash of `/sys/fs/cgroup/` and read no
+    /// level, so `weir run` was OOM-killed where a native binary refused the map); under cgroup
+    /// v1 or a hybrid hierarchy the room cannot be read.
+    #[test]
+    fn cgroup_levels_read_a_namespaces_own_cgroup() {
+        use super::Headroom;
+        assert_eq!(
+            Headroom::cgroup_levels("0::/\n"),
+            Some(vec!["/sys/fs/cgroup/".to_owned()])
+        );
+        assert_eq!(
+            Headroom::cgroup_levels("0::/a.slice/b.scope\n"),
+            Some(vec![
+                "/sys/fs/cgroup/a.slice/b.scope".to_owned(),
+                "/sys/fs/cgroup/a.slice".to_owned()
+            ])
+        );
+        assert_eq!(Headroom::cgroup_levels("12:memory:/a\n0::/a\n"), None);
+        assert_eq!(Headroom::cgroup_levels(""), None);
+    }
+
+    /// A cgroup's use leaves out its reclaimable page cache, `memory.stat`'s `inactive_file`
+    /// read at the start of a line, so a mapping's own pages once read leave its copy room.
+    #[test]
+    fn cgroup_use_leaves_out_inactive_file() {
+        use super::Headroom;
+        let stat = "anon 5\nfile 400\nx_inactive_file 7\ninactive_file 300\nactive_file 2\n";
+        assert_eq!(Headroom::cgroup_use("1000\n", stat), Some(700));
+        assert_eq!(Headroom::cgroup_use("100\n", stat), Some(0));
+        assert_eq!(Headroom::cgroup_use("1000\n", "anon 5\n"), None);
+        assert_eq!(Headroom::cgroup_use("max\n", stat), None);
+    }
+
+    /// A cgroup file that is not there sets no limit; one that cannot be read for another reason
+    /// (its permission refused, the descriptors run out) is a room that cannot be read.
+    #[test]
+    fn a_cgroup_file_not_read_is_no_room_unless_it_is_not_there() {
+        use super::Headroom;
+        use std::io::{Error, ErrorKind};
+        let read = |text: &str| Ok(text.to_string());
+        assert_eq!(
+            Headroom::present(read("max\n")),
+            Some(Some("max\n".to_string()))
+        );
+        assert_eq!(
+            Headroom::present(Err(Error::from(ErrorKind::NotFound))),
+            Some(None)
+        );
+        assert_eq!(
+            Headroom::present(Err(Error::from(ErrorKind::PermissionDenied))),
+            None
+        );
     }
 }

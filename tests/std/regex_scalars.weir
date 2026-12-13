@@ -6,11 +6,16 @@
 // `(?i)` the text around is caseless (digits, punctuation, `中`, `€`), so no other case of a
 // literal is in it. tests/native.rs `regex_scalars_native` runs it with `full k` for each `k`
 // below 32: every 32nd scalar of one, two, three and four bytes from `k`; as the suite runs it,
-// a few of each length.
+// a few of each length. Each search is also made cut at a NUL byte (`NulCut`,
+// decision 14320), the NUL put at two of `nul_place`'s places in a longer haystack, against the
+// leftmost literal's end and then `std::scan::find` of the first NUL; a literal holding no NUL
+// is never cut inside it, so the places inside the match test that the search sees the NUL
+// rather than the match.
 use std::buf::{Buf};
 use std::bytes::{parse_usize, range};
 use std::env::{arg};
-use std::regex::{Regex};
+use std::regex::{NulCut, Regex};
+use std::scan::{find};
 use std::string::{println};
 use std::test::{assert_eq};
 
@@ -89,7 +94,12 @@ fn haystack(fill: &[u8], x: &[u8], at: usize, len: usize) -> Buf<u8> with Alloc 
 
 // The leftmost start of one of `lits` in `hay` and the end of that literal, a byte at a time.
 fn naive(hay: &[u8], lits: &Buf<Buf<u8>>) -> Option<(usize, usize)> {
-    for i in 0..hay.len() {
+    naive_from(hay, 0, lits)
+}
+
+// `naive` from `from`.
+fn naive_from(hay: &[u8], from: usize, lits: &Buf<Buf<u8>>) -> Option<(usize, usize)> {
+    for i in from..hay.len() {
         for k in 0..lits.len() {
             let l = lits[k].as_bytes();
             if let Some(w) = range(hay, i, i +% l.len()) {
@@ -100,8 +110,94 @@ fn naive(hay: &[u8], lits: &Buf<Buf<u8>>) -> Option<(usize, usize)> {
     None
 }
 
+// The length of the haystacks of the cut searches: more than two of the pair's 128-byte rounds.
+const CUT_LEN: usize = 320;
+
+// A cut walk's first pull over `hay` from `from`, and where the walk says the cut is.
+fn cut(re: &mut Regex, hay: &[u8], from: usize) -> (Option<usize>, usize) {
+    let w = NulCut::new();
+    let e = w.shortest_match_at(re, hay, from);
+    (e, w.first_nul(hay, from))
+}
+
+// Whether the cut walk of the pattern of `lits` answers, from `from`, the end of the leftmost
+// literal of `hay` cut at its first NUL byte from there (`find`), and that NUL.
+fn cut_right(re: &mut Regex, hay: &[u8], from: usize, lits: &Buf<Buf<u8>>) -> Bool {
+    let q = find(hay, from, 0);
+    let text = if q <= hay.len() { &hay[..q] } else { hay };
+    let want = match naive_from(text, from, lits) {
+        Some((_, e)) => Some(e),
+        None => None,
+    };
+    cut(re, hay, from) == (want, q)
+}
+
+// Where the cut searches put a NUL byte in `n` bytes whose match is `s..e`, place `k` of
+// twelve: none, just before the match and further back, inside it, at its first byte, just
+// after it and further on, at an edge of the 16-, 32-, 64- and 128-byte loads, at `k`'s own
+// offset, at either end.
+fn nul_place(s: usize, e: usize, n: usize, k: usize) -> usize {
+    let edges: [usize; 16] = [
+        15,
+        16,
+        31,
+        32,
+        63,
+        64,
+        65,
+        127,
+        128,
+        129,
+        191,
+        192,
+        255,
+        256,
+        257,
+        319,
+    ];
+    let w = k % 12;
+    if w == 0 {
+        n
+    } else if w == 1 {
+        s -% 1
+    } else if w == 2 {
+        s -% 9
+    } else if w == 3 {
+        s +% (e -% s) / 2
+    } else if w == 4 {
+        s
+    } else if w == 5 {
+        e
+    } else if w == 6 {
+        e +% 40
+    } else if w == 7 {
+        edges[(k / 12) & 15]
+    } else if w == 8 {
+        if n > 0 { (k *% 37) % n } else { 0 }
+    } else if w == 9 {
+        0
+    } else if w == 10 {
+        n -% 1
+    } else {
+        e +% 1
+    }
+}
+
+// `h` with its byte at `p` a NUL, where it has one.
+fn with_nul(h: &[u8], p: usize) -> Buf<u8> with Alloc {
+    let out: Buf<u8> = Buf::new();
+    if p < h.len() {
+        out.extend_from_bytes(&h[..p]);
+        out.push(0);
+        out.extend_from_bytes(&h[p + 1..]);
+    } else {
+        out.extend_from_bytes(h);
+    };
+    out
+}
+
 // The searches of `lits` as one pattern (`(?i)` first when `fold`) over `x` at each of `offs`
-// in `fill`, and how many differ from `naive`.
+// in `fill`, and how many differ from `naive`; each also cut at a NUL byte `cuts` times.
 fn searches(
     lits: &Buf<Buf<u8>>,
     us: &Buf<u32>,
@@ -109,6 +205,7 @@ fn searches(
     x: &[u8],
     fill: &[u8],
     offs: &[usize],
+    cuts: usize,
 ) -> (usize, usize) with Alloc, Panic {
     let p: Buf<u8> = Buf::new();
     if fold { p.extend_from_bytes(b"(?i)") };
@@ -125,12 +222,24 @@ fn searches(
             None => None,
         };
         if got != naive(h.as_bytes(), lits) { bad +%= 1 };
+        let long = haystack(fill, x, offs[j], CUT_LEN);
+        let (s, e) = match naive(long.as_bytes(), lits) {
+            Some(m) => m,
+            None => (0, 0),
+        };
+        let u = if us.len() > 0 { usize::from(us[0]) } else { 0 };
+        for t in 0..cuts {
+            let k = (u ^ (u >> 5)) *% 7 +% j *% 5 +% t *% 6;
+            let h2 = with_nul(long.as_bytes(), nul_place(s, e, long.len(), k));
+            let from = if t == 1 && s >= 3 { s - 3 } else { 0 };
+            if !cut_right(&mut re, h2.as_bytes(), from, lits) { bad +%= 1 };
+        }
     }
-    (offs.len(), bad)
+    (offs.len() *% (1 +% cuts), bad)
 }
 
 // Scalar `u` alone and in a set, plain and folded: how many searches, how many differ.
-fn scalar(u: u32, offs: &[usize]) -> (usize, usize) with Alloc, Panic {
+fn scalar(u: u32, offs: &[usize], cuts: usize) -> (usize, usize) with Alloc, Panic {
     let mixed = b"The fox, \xd1\x91\xd0\xbb\xd0\xba\xd0\xb0 \xd0\xb8 \xd0\x81\xd0\xb6; caf\xc3\xa9 \xe4\xb8\xad\xe6\x96\x87 \xe2\x82\xac \xf0\x9f\x98\x80 0123456789\n";
     let caseless = b"0123456789 -.,;\xe4\xb8\xad\xe6\x96\x87\xe2\x82\xac\n";
     let x = encode(u);
@@ -158,10 +267,10 @@ fn scalar(u: u32, offs: &[usize]) -> (usize, usize) with Alloc, Panic {
     for f in 0..2usize {
         let fold = f == 1;
         let fill: &[u8] = if fold { caseless } else { mixed };
-        let (s, b) = searches(&one, &ou, fold, x.as_bytes(), fill, offs);
+        let (s, b) = searches(&one, &ou, fold, x.as_bytes(), fill, offs, cuts);
         total +%= s;
         bad +%= b;
-        let (s, b) = searches(&set, &su, fold, x.as_bytes(), fill, offs);
+        let (s, b) = searches(&set, &su, fold, x.as_bytes(), fill, offs, cuts);
         total +%= s;
         bad +%= b;
     }
@@ -169,12 +278,15 @@ fn scalar(u: u32, offs: &[usize]) -> (usize, usize) with Alloc, Panic {
 }
 
 // Every scalar from `lo` to below `hi`, each `step`th.
-fn span(lo: u32, hi: u32, step: u32, offs: &[usize]) -> (usize, usize) with Alloc, Panic {
+fn span(lo: u32, hi: u32, step: u32, offs: &[usize], cuts: usize) -> (usize, usize) with
+    Alloc,
+    Panic,
+{
     let total: usize = 0;
     let bad: usize = 0;
     let u = lo;
     while u < hi {
-        let (s, b) = scalar(u, offs);
+        let (s, b) = scalar(u, offs, cuts);
         total +%= s;
         bad +%= b;
         u +%= step;
@@ -187,40 +299,181 @@ fn main() with Alloc, Panic, Stdout, Env {
     let (total, bad) = match part() {
         Some(k) => {
             let offs: [usize; 6] = [0, 1, 31, 63, 64, 129];
-            span(k, 0x110000, 32, &offs)
+            span(k, 0x110000, 32, &offs, 2)
         },
         None => {
             let offs: [usize; 1] = [64];
-            scalar(0x44f, &offs)
+            scalar(0x44f, &offs, 2)
         },
     };
     println(&f"{total} searches, {bad} differ");
 }
 
+// `n` dots, `lit` at `at` and a NUL at `nul`, where they fit.
+fn dots(n: usize, lit: &[u8], at: usize, nul: usize) -> Buf<u8> with Alloc {
+    let h: Buf<u8> = Buf::new();
+    while h.len() < n {
+        if h.len() == at && lit.len() > 0 {
+            h.extend_from_bytes(lit)
+        } else if h.len() == nul {
+            h.push(0)
+        } else {
+            h.push(b'.')
+        }
+    }
+    h
+}
+
+#[test]
+fn a_cut_search_ends_at_the_first_nul() with Alloc, Panic {
+    let Ok(re) = Regex::new(b"PM_SUSPEND_MAX") else { Panic.panic("does not compile") };
+    let lit = b"PM_SUSPEND_MAX";
+    assert_eq(cut(&mut re, dots(300, lit, 200, 150).as_bytes(), 0), (None, 150));
+    assert_eq(cut(&mut re, dots(300, lit, 200, 214).as_bytes(), 0), (Some(214), 214));
+    assert_eq(cut(&mut re, dots(300, lit, 200, 3).as_bytes(), 4), (Some(214), 300));
+    assert_eq(cut(&mut re, dots(300, b"", 0, 299).as_bytes(), 0), (None, 299));
+    assert_eq(cut(&mut re, dots(300, b"", 0, 300).as_bytes(), 0), (None, 300));
+    let Ok(one) = Regex::new(b"x") else { Panic.panic("does not compile") };
+    assert_eq(cut(&mut one, dots(80, b"x", 70, 69).as_bytes(), 0), (None, 69));
+    assert_eq(cut(&mut one, dots(80, b"x", 70, 71).as_bytes(), 0), (Some(71), 71));
+}
+
+// A search the lazy DFA confirms reads the haystack cut: no match past the NUL, `$` at it.
+#[test]
+fn a_search_by_the_dfa_reads_the_cut_text() with Alloc, Panic {
+    let Ok(re) = Regex::new(b"\\bPM_[A-Z]+") else { Panic.panic("does not compile") };
+    assert_eq(cut(&mut re, dots(300, b"PM_SUSPEND_MAX", 200, 150).as_bytes(), 0), (None, 150));
+    let Ok(end) = Regex::new(b"(?m)b$") else { Panic.panic("does not compile") };
+    assert_eq(cut(&mut end, b"ab\x00b\n", 0), (Some(2), 2));
+    let Ok(nul) = Regex::new(b"a\\x00b") else { Panic.panic("does not compile") };
+    assert_eq(cut(&mut nul, b"..a\x00b..", 0), (None, 3));
+}
+
+// A walk of the literal `lit` at 390 of 400 dots, with a NUL at each `q` of `qs` and a second
+// 5 bytes after it, before the literal: the first NUL is the cut, in any round of the kernel's
+// and its tail (a NUL that a round's last byte holds, or two in one round).
+fn first_nul_everywhere(pattern: &[u8], lit: &[u8], qs: &[(usize, usize)]) with Alloc, Panic {
+    let Ok(re) = Regex::new(pattern) else { Panic.panic("does not compile") };
+    let h = dots(400, lit, 390, 400);
+    for r in qs {
+        for q in r.0..r.1 {
+            h[q] = 0;
+            if q + 5 < 390 { h[q + 5] = 0 };
+            assert_eq(cut(&mut re, h.as_bytes(), 0), (None, q));
+            h[q] = b'.';
+            if q + 5 < 390 { h[q + 5] = b'.' };
+        }
+    }
+    assert_eq(cut(&mut re, h.as_bytes(), 0), (Some(390 + lit.len()), 400));
+}
+
+// The pair: every offset of its second and third rounds and its tail.
+#[test]
+fn the_pair_meets_the_first_nul_in_any_round() with Alloc, Panic {
+    let qs: [(usize, usize); 1] = [(120, 390)];
+    first_nul_everywhere(b"xy", b"xy", &qs)
+}
+
+// The edges of 64- and 128-byte rounds and the tail: the whole sweep of the places takes about
+// as many steps as the suite gives a test, and Teddy's (places where the CPU has no `pshufb`)
+// more under `WEIR_CPU=none`.
+const EDGES: [(usize, usize); 5] = [(120, 136), (188, 196), (248, 264), (316, 324), (376, 390)];
+
+#[test]
+fn the_places_meet_the_first_nul_in_any_round() with Alloc, Panic {
+    first_nul_everywhere(b"TODO|FIXME|XXX", b"XXX", &EDGES)
+}
+
+#[test]
+fn teddy_meets_the_first_nul_in_any_round() with Alloc, Panic {
+    first_nul_everywhere(b"foo|bar|baz|qux", b"qux", &EDGES)
+}
+
+// A walk of `pattern`, whose literal is `lit`, over three of them, a NUL, one more, a NUL and one
+// more: each pull from the last match's end finds the next before the cut, then none;
+// `first_nul` answers the first NUL from any offset, before a pull and after the walk, and moves
+// no cut, so a pull after it still stops at the first NUL.
+fn walk_keeps_its_cut(pattern: &[u8], lit: &[u8]) with Alloc, Panic {
+    let Ok(re) = Regex::new(pattern) else { Panic.panic("does not compile") };
+    let k = lit.len();
+    let h: Buf<u8> = Buf::new();
+    let parts: [&[u8]; 9] = [lit, b".", lit, b".", lit, b"\x00", lit, b".\x00", lit];
+    for part in &parts { h.extend_from_bytes(*part) };
+    let hay = h.as_bytes();
+    let (cut, second) = (3 * k +% 2, 4 * k +% 4);
+    let w = NulCut::new();
+    assert_eq(w.first_nul(hay, cut +% 1), second);
+    let (pulled, at) = (0usize, 0usize);
+    while let Some(e) = w.shortest_match_at(&mut re, hay, at) {
+        pulled +%= 1;
+        assert_eq(e, pulled * k +% pulled -% 1);
+        at = e
+    };
+    assert_eq(pulled, 3);
+    assert_eq(w.first_nul(hay, cut +% 1), second);
+    assert_eq(w.first_nul(hay, 0), cut);
+    assert_eq(w.first_nul(hay, k), cut);
+    assert_eq(w.shortest_match_at(&mut re, hay, cut), None);
+    let past = NulCut::new();
+    assert_eq(past.shortest_match_at(&mut re, hay, cut +% 1), Some(cut +% 1 +% k));
+    assert_eq(past.first_nul(hay, 0), cut)
+}
+
+#[test]
+fn a_walk_of_many_pulls_keeps_its_cut() with Alloc, Panic {
+    walk_keeps_its_cut(b"xy", b"xy");
+    walk_keeps_its_cut(b"x", b"x")
+}
+
+// How many pulls a walk of `re` over `hay` makes from 0, each from the last match's end.
+fn pulls(re: &mut Regex, hay: &[u8]) -> usize {
+    let w = NulCut::new();
+    let (n, at) = (0usize, 0usize);
+    while let Some(e) = w.shortest_match_at(re, hay, at) {
+        n +%= 1;
+        at = e
+    };
+    n
+}
+
+// A walk is linear in its matches: 1,000 and 2,000 of `x`, one every second byte, take about
+// 0.21 M and 0.41 M steps, within the suite's million; a walk that found the NUL again on each
+// pull takes 1.07 M and 3.57 M.
+#[test]
+fn a_walk_finds_the_cut_once() with Alloc, Panic {
+    let Ok(re) = Regex::new(b"x") else { Panic.panic("does not compile") };
+    let sizes: [usize; 2] = [1000, 2000];
+    for n in &sizes {
+        let h: Buf<u8> = Buf::new();
+        for _ in 0..*n { h.extend_from_bytes(b".x") };
+        assert_eq(pulls(&mut re, h.as_bytes()), *n)
+    }
+}
+
 #[test]
 fn one_byte_scalars() with Alloc, Panic {
     let offs: [usize; 1] = [63];
-    assert_eq(scalar(0x7a, &offs).1, 0);
+    assert_eq(scalar(0x7a, &offs, 1).1, 0);
 }
 
 #[test]
 fn a_two_byte_scalar_whose_second_byte_is_rare() with Alloc, Panic {
     let offs: [usize; 1] = [1];
-    assert_eq(scalar(0x42f, &offs).1, 0);
+    assert_eq(scalar(0x42f, &offs, 1).1, 0);
 }
 
 #[test]
 fn a_three_byte_scalar() with Alloc, Panic {
     let offs: [usize; 1] = [129];
-    assert_eq(scalar(0x2c8f, &offs).1, 0);
+    assert_eq(scalar(0x2c8f, &offs, 0).1, 0);
 }
 
 #[test]
 fn a_four_byte_scalar() with Alloc, Panic {
     let offs: [usize; 1] = [31];
-    assert_eq(scalar(0x1d58f, &offs).1, 0);
+    assert_eq(scalar(0x1d58f, &offs, 1).1, 0);
 }
 
-//> 4 searches, 0 differ
+//> 12 searches, 0 differ
 //> outcome: value ()
 //> trace:

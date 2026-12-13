@@ -197,8 +197,9 @@ static inline int weir_dev_open_flags_ok(int64_t f) {
 #define WEIR_DEV_MAP_SLOTS 256
 
 /* A MAP open needs the address space of its mapping and of the copy a writer's break makes, this
- * many times its length, below `RLIMIT_AS` (`map_affordable`; the interpreter's
- * `files::lease::AS_COPIES`). */
+ * many times its length, below `RLIMIT_AS`, besides the copies the live mappings still owe
+ * (`map_affordable`; the interpreter's `files::lease::AS_COPIES`, whose earlier copies are made
+ * and so in its address space already). */
 #define WEIR_DEV_MAP_AS_COPIES 2
 
 /* The file system's ops, which the real backends run on their file pool (decision 4134) and a
@@ -390,6 +391,16 @@ const uint8_t *weir_dev_map_bytes(int64_t fd, uint64_t *len);
 /* A SIGBUS at `addr`: 1 when it lies in a mapping, whose pages from there on now read zeros and
  * whose close answers EIO (the residual of `fs_map`'s lease), else 0. Async-signal-safe. */
 int weir_dev_map_fault(void *addr);
+
+/* The bytes of copies the live MAP descriptors still owe: what the next MAP open must leave room
+ * for besides its own (tests/rt_dev's view of `map_owe`; 0 once every mapping is copied or
+ * closed). */
+size_t weir_dev_map_owed(void);
+
+/* Whether a thread outside the program's `par`s may share the descriptor table: a file-pool
+ * thread has started, or a worker kept an io_uring, whose async workers share it (decision 14280).
+ * Any thread may call it. */
+int weir_dev_table_shared(void);
 
 /* `weir build --confine` (docs/systems.md §26): pins the real backend to epoll, then
  * PR_SET_NO_NEW_PRIVS, the Landlock domain and the seccomp filter for the root authority `held`

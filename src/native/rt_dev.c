@@ -581,12 +581,14 @@ static int fs_parent(int dir, FsPath *p, int *out, int *owned) {
  * `si_fd` the descriptor; SIGIO, with none, when the signal cannot be queued) and wait, and
  * `map_break_slot` copies the mapping into private memory at the same address before it releases
  * the lease, so the bytes stay those of the open whatever the writer then does, and no read of
- * them faults. A copy that finds no memory keeps the lease, so the writer waits for the close.
- * The open refuses a file whose copy the process could not pay for then (`map_affordable`). The
- * residual is a writer the kernel lets through once `fs.lease-break-time` (45 s by default) has
- * passed with no release, which takes a process that ran no handler, or held a mapping it could
- * not copy, that long: a page the writer truncated then reads zeros (`weir_dev_map_fault`) and the
- * close answers EIO.
+ * them faults. A copy that finds no memory, or that the room left below the process's memory
+ * limits would not hold now or that cannot be read now (`map_room`, checked by the handler before
+ * it copies), keeps the lease, so the writer waits for the close. The open refuses a file whose
+ * copy, with the copies every live mapping still owes (`g_map_owed`), the process could not pay
+ * for then, or whose room it cannot read (`map_affordable`). The residual is a writer the kernel
+ * lets through once `fs.lease-break-time` (45 s by default) has passed with no release, which
+ * takes a process that ran no handler, or held a mapping it could not copy, that long: a page the
+ * writer truncated then reads zeros (`weir_dev_map_fault`) and the close answers EIO.
  *
  * A slot's `state` moves SETUP → LEASED → (COPYING → COPIED or HELD) → CLOSING under its owner and
  * the handlers: a break during SETUP makes it BROKEN, which fails the open with EAGAIN; a handler
@@ -624,12 +626,42 @@ typedef struct {
   int torn;     /* a SIGBUS gave a page of it zeros (`weir_dev_map_fault`) */
   uint8_t *base; /* the mapping, null for an empty file */
   size_t len;   /* the file's length at the open */
+  size_t owed;  /* the span its copy would take, until the copy is made or the slot freed */
 } MapSlot;
 
 static MapSlot g_maps[MAP_SLOTS];
 static const uint8_t g_map_none[1];
 /* The slots in use: none, the common case, lets every close skip the slots (`map_close`). */
 static int g_map_live;
+/* The sum of the slots' `owed`: the copies the live mappings may yet have to make, which the
+ * next open must leave room for (`map_affordable`). Added and taken modulo 2^64, so it is exact
+ * once every slot has settled: wrapping it takes a span past any address space, whose `mmap`
+ * fails and whose slot settles. */
+static size_t g_map_owed;
+
+/* Slot `s` owes no copy now: its `owed`, taken once whichever path gets there first, leaves the
+ * sum. Async-signal-safe. */
+static void map_settle(MapSlot *s) {
+  size_t o = __atomic_exchange_n(&s->owed, 0, __ATOMIC_ACQ_REL);
+  if (o) __atomic_sub_fetch(&g_map_owed, o, __ATOMIC_ACQ_REL);
+}
+
+/* What the handlers read the room with, one handler at a time (`g_map_room_lock`): a handler's
+ * stack is no place for them, and `map_affordable`'s are the interrupted thread's. */
+static char g_map_room_text[4096];
+static char g_map_room_path[PATH_MAX];
+static int g_map_room_lock;
+
+static int map_room(uint64_t need, char *b, char *path);
+
+/* What a copy of `need` bytes costs below a cgroup's limit: the bytes, its page tables (a 512th)
+ * with a 512th to spare, and 8 MiB for the source pages the copy evicts from the inactive cache
+ * before it has read them and faults back in. With the bytes alone, a cold-read mapping whose
+ * copy just fit got the program OOM-killed (review MapReview3 P1-1). Saturating. */
+static uint64_t map_margin(uint64_t need) {
+  uint64_t m = need / 256 + ((uint64_t)8 << 20);
+  return need > UINT64_MAX - m ? UINT64_MAX : need + m;
+}
 
 #define MAP_SIGNAL (SIGRTMIN + 4)
 
@@ -666,8 +698,15 @@ static int map_copy(MapSlot *s) {
 }
 
 /* A writer waits on slot `s`'s lease, of descriptor `fd`. A slot still in SETUP is BROKEN (its
- * open fails) and its lease released; a LEASED one is copied, then its lease released, or HELD,
- * its lease kept, when the copy found no memory. Any other is left alone. Async-signal-safe. */
+ * open fails) and its lease released; a LEASED one is copied, if the room left below the memory
+ * limits holds the copy now, then its lease released, or else HELD, its lease kept: a copy past
+ * a cgroup's `memory.max` would get the process killed, one past `memory.high` throttled past
+ * `lease-break-time`. A room the handler cannot read (the open read it, so the descriptors ran
+ * out since) holds the lease too: the writer waits for the close rather than risk the kill.
+ * Copies are checked and made one at a time across threads, so two never count the same room.
+ * The lease is released before the slot is COPIED, so a close, which waits out COPYING, never
+ * frees the descriptor under the release. Any other state is left alone.
+ * Async-signal-safe. */
 static void map_break_slot(MapSlot *s, int fd) {
   int st = MAP_SETUP;
   if (__atomic_compare_exchange_n(&s->state, &st, MAP_BROKEN, 0, __ATOMIC_ACQ_REL,
@@ -675,9 +714,17 @@ static void map_break_slot(MapSlot *s, int fd) {
     fcntl(fd, F_SETLEASE, F_UNLCK);
   } else if (st == MAP_LEASED && __atomic_compare_exchange_n(&s->state, &st, MAP_COPYING, 0,
                                                             __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-    if (map_copy(s) == 0) {
-      __atomic_store_n(&s->state, MAP_COPIED, __ATOMIC_RELEASE);
+    /* Another thread's handler holds the lock for its copy: wait 1 ms at a time (`poll`, on
+     * signal-safety(7)'s list, where `sched_yield` is not). */
+    while (__atomic_exchange_n(&g_map_room_lock, 1, __ATOMIC_ACQUIRE)) poll(NULL, 0, 1);
+    int copied = map_room(map_span(s->len), g_map_room_text, g_map_room_path) && map_copy(s) == 0;
+    __atomic_store_n(&g_map_room_lock, 0, __ATOMIC_RELEASE);
+    if (copied) {
       fcntl(fd, F_SETLEASE, F_UNLCK);
+      map_settle(s);
+      /* COPIED last: a close seeing it frees the slot and the descriptor, whose number a new MAP
+       * open may then lease, and an `F_UNLCK` after that would release the new lease. */
+      __atomic_store_n(&s->state, MAP_COPIED, __ATOMIC_RELEASE);
     } else {
       __atomic_store_n(&s->state, MAP_HELD, __ATOMIC_RELEASE);
     }
@@ -708,17 +755,20 @@ static void map_break_all(int sig) {
 
 static pthread_once_t g_map_once = PTHREAD_ONCE_INIT;
 
+/* Each break handler blocks the other while it runs, so no thread enters `g_map_room_lock` twice. */
 static void map_signal_init(void) {
   struct sigaction sa;
   memset(&sa, 0, sizeof sa);
   sa.sa_sigaction = map_break;
   sa.sa_flags = SA_SIGINFO | SA_RESTART;
   sigemptyset(&sa.sa_mask);
+  sigaddset(&sa.sa_mask, SIGIO);
   sigaction(MAP_SIGNAL, &sa, NULL);
   memset(&sa, 0, sizeof sa);
   sa.sa_handler = map_break_all;
   sa.sa_flags = SA_RESTART;
   sigemptyset(&sa.sa_mask);
+  sigaddset(&sa.sa_mask, MAP_SIGNAL);
   sigaction(SIGIO, &sa, NULL);
 }
 
@@ -729,65 +779,162 @@ static int map_local(int64_t type) {
 #undef MAP_FS_IS
 }
 
-/* The text of the small file `path` (a /proc or cgroup file) in `b`, NUL-terminated; 0, or -1. */
+/* The text of the small file `path` (a /proc or cgroup file) in `b`, NUL-terminated: 0, or the
+ * errno of the `open` or `read` that failed. Async-signal-safe. */
 static int map_text(const char *path, char *b, size_t cap) {
   int fd = open(path, O_RDONLY | O_CLOEXEC);
-  if (fd < 0) return -1;
+  if (fd < 0) return errno;
   ssize_t n = read(fd, b, cap - 1);
+  int err = errno;
   close(fd);
-  if (n < 0) return -1;
+  if (n < 0) return err;
   b[n] = '\0';
   return 0;
 }
 
-/* The number after `key` in the text `b` (`/proc/meminfo`, `/proc/self/status`), or -1. */
-static int64_t map_field(const char *b, const char *key) {
-  const char *at = strstr(b, key);
-  return at ? strtoll(at + strlen(key), NULL, 10) : -1;
+/* `a + b`, or UINT64_MAX past it. */
+static uint64_t map_sat(uint64_t a, uint64_t b) {
+  return a > UINT64_MAX - b ? UINT64_MAX : a + b;
 }
 
-/* Whether the process can pay now for a copy of a mapping of `len` bytes (WEIR_DEV_MAP_AS_COPIES):
- * the copy's pages fit below the memory limit of each cgroup v2 above the process (`memory.max`
- * less `memory.current`), its address space with the mapping and the copy fits `RLIMIT_AS`, and
- * under `vm.overcommit_memory` 2 the copy fits `CommitLimit` less `Committed_AS`. */
-static int map_affordable(size_t len) {
-  static _Thread_local char b[4096];
-  static _Thread_local char path[PATH_MAX];
-  uint64_t span = map_span(len);
-  struct rlimit rl;
-  if (getrlimit(RLIMIT_AS, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY &&
-      map_text("/proc/self/status", b, sizeof b) == 0) {
-    int64_t vm = map_field(b, "VmSize:");
-    if (vm < 0 || (uint64_t)vm * 1024 + WEIR_DEV_MAP_AS_COPIES * span > rl.rlim_cur) return 0;
-  }
-  if (map_text("/proc/sys/vm/overcommit_memory", b, sizeof b) == 0 && b[0] == '2' &&
-      map_text("/proc/meminfo", b, sizeof b) == 0) {
-    int64_t limit = map_field(b, "CommitLimit:"), used = map_field(b, "Committed_AS:");
-    if (limit < 0 || used < 0 || used > limit || (uint64_t)(limit - used) * 1024 < span) return 0;
-  }
-  if (map_text("/proc/self/cgroup", b, sizeof b) != 0 || strncmp(b, "0::", 3) != 0) return 1;
-  size_t n = strcspn(b + 3, "\n");
-  if (snprintf(path, sizeof path, "/sys/fs/cgroup%.*s", (int)n, b + 3) >= (int)sizeof path) return 1;
-  for (size_t end = strlen(path); end > strlen("/sys/fs/cgroup");) {
-    char max[64], cur[64];
-    path[end] = '\0';
-    size_t room = sizeof path - end;
-    snprintf(path + end, room, "/memory.max");
-    int known = map_text(path, max, sizeof max) == 0 && strncmp(max, "max", 3) != 0;
-    snprintf(path + end, room, "/memory.current");
-    if (known && map_text(path, cur, sizeof cur) == 0) {
-      uint64_t m = strtoull(max, NULL, 10), c = strtoull(cur, NULL, 10);
-      if (c > m || m - c < span) return 0;
+/* The decimal number at `s` after spaces, saturating, or -1 where there is none (a cgroup's
+ * `max`). Async-signal-safe. */
+static int64_t map_num(const char *s) {
+  while (*s == ' ' || *s == '\t') s++;
+  if (*s < '0' || *s > '9') return -1;
+  uint64_t v = 0;
+  for (; *s >= '0' && *s <= '9'; s++) v = v > (UINT64_MAX - 9) / 10 ? UINT64_MAX : v * 10 + (uint64_t)(*s - '0');
+  return v > INT64_MAX ? INT64_MAX : (int64_t)v;
+}
+
+/* Whether the text at `s` starts with `key`. Async-signal-safe. */
+static int map_starts(const char *s, const char *key) {
+  for (; *key; s++, key++)
+    if (*s != *key) return 0;
+  return 1;
+}
+
+/* The number after `key` at the start of a line of the text `b` (`/proc/meminfo`,
+ * `/proc/self/status`, a cgroup's `memory.stat`), or -1. Async-signal-safe. */
+static int64_t map_field(const char *b, const char *key) {
+  while (*b) {
+    if (map_starts(b, key)) {
+      while (*key) key++, b++;
+      return map_num(b);
     }
-    path[end] = '\0';
-    char *slash = strrchr(path, '/');
-    end = slash ? (size_t)(slash - path) : 0;
+    while (*b && *b != '\n') b++;
+    if (*b) b++;
+  }
+  return -1;
+}
+
+/* `path[at..]` replaced by `s`: the new end, or 0 when it does not fit. Async-signal-safe. */
+static size_t map_put(char *path, size_t at, const char *s) {
+  for (; *s; s++, at++) {
+    if (at + 1 >= PATH_MAX) return 0;
+    path[at] = *s;
+  }
+  path[at] = '\0';
+  return at;
+}
+
+enum { MAP_NONE = -1, MAP_UNREAD = -2 };
+
+/* The `memory.*` value `name` of the cgroup directory `path[..end]`: MAP_NONE for `max` or a
+ * file the level does not have (no memory controller there), MAP_UNREAD for one that could not
+ * be read (EMFILE at the descriptor limit). Async-signal-safe. */
+static int64_t map_cgroup_value(char *path, size_t end, const char *name) {
+  char v[64];
+  if (!map_put(path, end, name)) return MAP_UNREAD;
+  int err = map_text(path, v, sizeof v);
+  if (err) return err == ENOENT ? MAP_NONE : MAP_UNREAD;
+  return map_num(v);
+}
+
+/* Whether `need` bytes of anonymous memory fit now below the limits that would kill or stall the
+ * process rather than fail an allocation: below `MemAvailable` under `vm.overcommit_memory` 0 or
+ * 1, or `CommitLimit` less `Committed_AS` under 2, and below the lower of `memory.max` and
+ * `memory.high` of each cgroup v2 above the process less its use: `memory.current` less
+ * `memory.stat`'s `inactive_file`, the clean page cache the kernel reclaims before the copy's
+ * faults kill or stall (a mapping's own pages once read among it). No when any of these cannot be
+ * read: the descriptor limit reached, no /proc or no cgroup2 hierarchy mounted at
+ * /sys/fs/cgroup, cgroup v1 or a hybrid one (`/proc/self/cgroup` not opening with its `0::`
+ * line). Below a cgroup's limit `need` is charged with `map_margin`. `b` (4096 bytes) and `path`
+ * (PATH_MAX) are scratch. Async-signal-safe. */
+static int map_room(uint64_t need, char *b, char *path) {
+  if (map_text("/proc/sys/vm/overcommit_memory", b, 4096) != 0) return 0;
+  int strict = b[0] == '2';
+  if (map_text("/proc/meminfo", b, 4096) != 0) return 0;
+  if (strict) {
+    int64_t limit = map_field(b, "CommitLimit:"), used = map_field(b, "Committed_AS:");
+    if (limit < 0 || used < 0 || used > limit || (uint64_t)(limit - used) * 1024 < need) return 0;
+  } else {
+    int64_t avail = map_field(b, "MemAvailable:");
+    if (avail < 0 || (uint64_t)avail * 1024 < need) return 0;
+  }
+  if (map_text("/proc/self/cgroup", b, 4096) != 0 || !map_starts(b, "0::")) return 0;
+  const char *const root = "/sys/fs/cgroup";
+  size_t top = map_put(path, 0, root), end = top;
+  for (const char *c = b + 3; *c && *c != '\n'; c++) {
+    if (end + 1 >= PATH_MAX) return 0;
+    path[end++] = *c;
+  }
+  /* The hierarchy is there: every cgroup v2 directory has `cgroup.controllers`. */
+  if (!map_put(path, end, "/cgroup.controllers") || map_text(path, b, 4096) != 0) return 0;
+  while (end > top) {
+    int64_t max = map_cgroup_value(path, end, "/memory.max");
+    int64_t high = map_cgroup_value(path, end, "/memory.high");
+    if (max == MAP_UNREAD || high == MAP_UNREAD) return 0;
+    int64_t limit = max < 0 ? high : high < 0 ? max : (high < max ? high : max);
+    if (limit >= 0) {
+      int64_t cur = map_cgroup_value(path, end, "/memory.current");
+      if (cur < 0 || !map_put(path, end, "/memory.stat") || map_text(path, b, 4096) != 0) return 0;
+      int64_t inactive = map_field(b, "inactive_file ");
+      if (inactive < 0) return 0;
+      cur = cur > inactive ? cur - inactive : 0;
+      if (cur > limit || (uint64_t)(limit - cur) < map_margin(need)) return 0;
+    }
+    while (end > top && path[end - 1] != '/') end--;
+    if (end > top) end--;
   }
   return 1;
 }
 
+/* Whether the process can pay now for its copies when it maps `own` more bytes (a span), owing
+ * `owed` in copies with them (this one's included): the copies fit `map_room`, and the address
+ * space with this mapping and every owed copy fits `RLIMIT_AS` (one mapping alone needs
+ * WEIR_DEV_MAP_AS_COPIES times its span). No when a limit's use cannot be read, so the handler,
+ * which holds the lease then, meets an unreadable room only where the descriptors ran out since. */
+static int map_affordable(uint64_t own, uint64_t owed) {
+  static _Thread_local char b[4096];
+  static _Thread_local char path[PATH_MAX];
+  struct rlimit rl;
+  if (getrlimit(RLIMIT_AS, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY) {
+    if (map_text("/proc/self/status", b, sizeof b) != 0) return 0;
+    int64_t vm = map_field(b, "VmSize:");
+    if (vm < 0) return 0;
+    uint64_t mapped = map_sat((uint64_t)vm * 1024, (WEIR_DEV_MAP_AS_COPIES - 1) * own);
+    if (map_sat(mapped, owed) > rl.rlim_cur) return 0;
+  }
+  return map_room(owed, b, path);
+}
+
+/* Slot `s`, in SETUP, owes the copy of a mapping of `len` bytes from now: whether the process can
+ * pay for it with every other copy owed (`map_affordable`). Added before it is judged, so two
+ * opens at once each count the other's; taken back when the slot is freed. */
+static int map_owe(MapSlot *s, size_t len) {
+  size_t span = map_span(len);
+  __atomic_store_n(&s->owed, span, __ATOMIC_RELEASE);
+  return map_affordable(span, __atomic_add_fetch(&g_map_owed, span, __ATOMIC_ACQ_REL));
+}
+
+size_t weir_dev_map_owed(void) {
+  return __atomic_load_n(&g_map_owed, __ATOMIC_ACQUIRE);
+}
+
 /* Frees slot `s`, unmapping what it maps. */
 static void map_free(MapSlot *s) {
+  map_settle(s);
   if (s->base) munmap(s->base, map_span(s->len));
   s->base = NULL;
   s->len = 0;
@@ -801,8 +948,9 @@ static void map_free(MapSlot *s) {
  * regular file or is on a file system off WEIR_DEV_MAP_FS (EISDIR for a directory), and in a
  * ThreadSanitizer build, which defers the lease's signal past the writer's wait; EMFILE when
  * MAP_SLOTS mappings are live; the lease's errno (EACCES for a file the process neither owns nor
- * may lease, EAGAIN for one open for writing); ENOMEM for a file whose copy the process could not
- * pay for (`map_affordable`); EAGAIN for a writer that broke the lease before the mapping stood;
+ * may lease, EAGAIN for one open for writing); ENOMEM for a file whose copy, with those the live
+ * mappings owe, the process could not pay for (`map_owe`); EAGAIN for a writer that broke the
+ * lease before the mapping stood;
  * else the mapping's errno; 0 once the slot is LEASED. */
 static int fs_map(int fd) {
   struct stat st;
@@ -831,7 +979,7 @@ static int fs_map(int fd) {
     err = errno;
   } else if (fstat(fd, &st) < 0) {
     err = errno;
-  } else if (!map_affordable((size_t)st.st_size)) {
+  } else if (!map_owe(s, (size_t)st.st_size)) {
     err = ENOMEM;
   } else if (st.st_size > 0) {
     void *b = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_SHARED, fd, 0);
@@ -1395,7 +1543,9 @@ struct Job {
 static pthread_mutex_t g_pool_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_pool_cond = PTHREAD_COND_INITIALIZER;
 static Job *g_jobs, *g_jobs_tail; /* waiting jobs, oldest first, under g_pool_lock */
-static int g_pool_threads;        /* threads started, under g_pool_lock */
+static int g_pool_threads;        /* threads started, written under g_pool_lock (atomic store) */
+/* 1 once a worker kept an io_uring, whose async workers may share the descriptor table (atomic). */
+static int g_ring_made;
 
 static void *pool_main(void *arg) {
   (void)arg;
@@ -1440,7 +1590,7 @@ static int pool_start(void) {
     err = pthread_create(&t, &at, pool_main, NULL);
     pthread_attr_destroy(&at);
     if (err) break;
-    g_pool_threads++;
+    __atomic_store_n(&g_pool_threads, g_pool_threads + 1, __ATOMIC_RELEASE);
   }
   pthread_sigmask(SIG_SETMASK, &old, NULL);
   return g_pool_threads > 0 ? 0 : err;
@@ -2329,6 +2479,8 @@ static int ensure(Worker *w) {
       uring_close(&w->u);
     } else if (!ring && b == BACKEND_URING) {
       return ensure_failed(w, ENOSYS); /* another worker got a ring this kernel refused this one */
+    } else if (ring) {
+      __atomic_store_n(&g_ring_made, 1, __ATOMIC_RELEASE);
     }
   }
   if (b == BACKEND_EPOLL) {
@@ -2347,6 +2499,10 @@ static int ensure(Worker *w) {
   }
   w->ready = 1;
   return 0;
+}
+
+int weir_dev_table_shared(void) {
+  return __atomic_load_n(&g_pool_threads, __ATOMIC_ACQUIRE) > 0 || __atomic_load_n(&g_ring_made, __ATOMIC_ACQUIRE);
 }
 
 /* Starts the table: no slot is touched until its first use (`ensure`). */

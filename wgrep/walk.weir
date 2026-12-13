@@ -1,0 +1,722 @@
+// The walk: the trees beneath the PATHs searched on `-j` threads. Each thread searches the
+// directories it opened, each by its name in the one above, held open on a stack of its own; a
+// thread waiting for work is handed the latter half of what is left in the shallowest of
+// another's, the directory with it, so every file and directory is opened by its name alone.
+use config::{Config, Ignores, Naming, Show, Stats, config};
+use ignore::{Ignore, Text, above};
+use search::{Hold, MAP_LEAST, Met, Reading, Searcher};
+use std::buf::{Buf};
+use std::bytes::{to_buf};
+use std::error::{ErrorKind};
+use std::args::{Parser};
+use std::fs::{Blocking, Dir, Fs, LineBlocks, Listing, cwd};
+use std::memfs::{MemFs, root};
+use std::regex::{Regex};
+use std::string::{eprintln};
+use std::sync::{Notify};
+use std::task::{Pool, Tasks};
+use std::test::{assert_eq};
+
+// The output a thread holds before it writes: whole files' worth, so no two threads' lines mix
+// (but a file whose output passes its `hold`, written in parts).
+const FLUSH: usize = 65536;
+
+// The output a search holds of one file before it writes part of it: a file with many matching
+// lines holds no more than this, so a mapped file's copy, made when a writer arrives, and that
+// output fit together.
+const PART: usize = 1048576;
+
+// How much of a file's output a thread's search holds (`Hold`). Alone, `PART` of any file: its
+// parts come out in the order one write would give them. Beside other threads, a read file's
+// whole, so no other file's lines come between its lines, and a mapped file's `PART`, so its
+// output stays bounded beside its copy: another thread's files may then be written between two
+// of its parts, each of whole lines.
+fn hold(jobs: usize) -> Hold {
+    if jobs == 1 {
+        Hold { read: PART, mapped: PART }
+    } else {
+        Hold { read: usize::MAX, mapped: PART }
+    }
+}
+
+// What a job is: the directory or the file at the job's path beneath the working directory,
+// opened by that path (a PATH of the command line, or a directory deeper than `DEEPEST`), or
+// entries of a directory another thread listed, handed over with the directory itself.
+enum Work {
+    Beneath,
+    File(Reading),
+    Part(Arc<Dir>, Listing),
+}
+
+// A job, the ignore levels over its entries (`Ignore::chain`; for a `Part`, its directory's own
+// level included), and the job queued before it.
+struct Job {
+    work: Work,
+    path: Buf<u8>,
+    chain: Buf<usize>,
+    below: Option<Box<Job>>,
+}
+
+// The jobs no thread has taken, the last queued on top, and how many are being searched now: a
+// job being searched may still hand work over, so the search is done once both are none.
+struct Pending {
+    jobs: Option<Box<Job>>,
+    running: usize,
+}
+
+// What a thread that asks for work gets: a job, and whether others are queued behind it.
+enum Take {
+    Got(Box<Job>, Behind),
+    Wait,
+    Done,
+}
+
+enum Behind: copy {
+    Nothing,
+    More,
+}
+
+// The work the threads share. `top` is the working directory; `started` counts the threads
+// started, one at first and more while work is found (`walk`); `idle` is where a thread with
+// nothing to take waits; `waiting` counts those threads and `queued` the jobs no thread has
+// taken; `texts` are the ignore files met so far, by number; `matched` counts the files a line
+// matched in; `searched` is 1 once a file a walk found was searched, or failed to be, and did not
+// match (a directory that cannot be listed is no file searched, as ripgrep counts it); `waits`
+// and `handed` count the waits for work and the jobs handed to a waiting thread (`--stats`).
+struct Shared {
+    top: Arc<Dir>,
+    pending: Mutex<Pending>,
+    started: Atomic<usize>,
+    idle: Notify,
+    waiting: Atomic<usize>,
+    queued: Atomic<usize>,
+    texts: Mutex<Buf<Text>>,
+    matched: Atomic<usize>,
+    searched: Atomic<usize>,
+    failed: Atomic<usize>,
+    waits: Atomic<usize>,
+    handed: Atomic<usize>,
+}
+
+impl Shared {
+    // Whether a thread waits with no job queued for it.
+    fn hungry(&self) -> Bool {
+        self.queued.load(SeqCst) < self.waiting.load(SeqCst)
+    }
+
+    // Counts one more thread started, unless `limit` are.
+    fn claim(&self, limit: usize) -> Bool {
+        let n = self.started.load(SeqCst);
+        n < limit && self.started.compare_exchange(n, n +% 1, SeqCst, SeqCst).is_ok()
+    }
+
+    // Queues `job` on top of the jobs pending.
+    fn queue(&self, job: Job) with Fs, Lock, Alloc {
+        let mine = Some(Box::new(job));
+        // The lock puts `job` on top and the old top below it; what `job` had below, nothing,
+        // comes back out to be dropped here, where the `Fs` a `Dir`'s drop needs is.
+        let _ = self.pending.with_lock(|p| {
+            let rest = replace(&mut p.jobs, replace(&mut mine, None));
+            match &mut p.jobs {
+                Some(b) => replace(&mut b.below, rest),
+                None => rest,
+            }
+        });
+        let _ = self.queued.fetch_add(1, SeqCst);
+    }
+
+    // Queues `job` for a thread waiting for work, and wakes it.
+    fn hand(&self, job: Job) with Fs, Tasks, Lock, Alloc {
+        self.queue(job);
+        let _ = self.handed.fetch_add(1, SeqCst);
+        self.idle.notify_one()
+    }
+
+    // The job on top, counted as running; else whether to wait for one or stop.
+    fn take(&self) -> Take with Lock {
+        self.pending.with_lock(|p| {
+            let below = match &mut p.jobs {
+                Some(b) => replace(&mut b.below, None),
+                None => None,
+            };
+            match replace(&mut p.jobs, below) {
+                Some(j) => {
+                    p.running +%= 1;
+                    Got(j, if p.jobs.is_some() { More } else { Nothing })
+                },
+                None => if p.running == 0 { Done } else { Wait },
+            }
+        })
+    }
+}
+
+// How deep below its job a thread opens directories by name before it hands the next one over by
+// its path, so that it holds at most this many open.
+const DEEPEST: usize = 64;
+
+// How many files a directory with no subdirectory left must have left before half of them are
+// worth handing over, when files are searched.
+const SPLIT: usize = 8;
+
+// What a file costs the walk: a search (its bytes read), or only its name (`--files`).
+enum FileWork: copy {
+    Reads,
+    Lists,
+}
+
+fn file_work(c: &Config) -> FileWork {
+    if let Files = c.show { Lists } else { Reads }
+}
+
+// How many of the entries of `l` are directories.
+fn dirs_in(l: &Listing) -> usize {
+    let n = 0usize;
+    for i in 0..l.len() { if let Some((_, kind)) = l.get(i) { if kind.is_dir() { n +%= 1 } } };
+    n
+}
+
+// Whether `path` names the working directory itself: the empty path, or `.`, whose files are
+// printed `./name` as ripgrep prints them.
+fn is_top(path: &[u8]) -> Bool {
+    path.len() == 0 || path == b"."
+}
+
+// Reports that `path` could not be searched.
+fn complain(sh: &Shared, path: &[u8], e: ErrorKind) with Stderr {
+    let _ = sh.failed.fetch_add(1, SeqCst);
+    eprintln(&f"wgrep: {path}: {e}")
+}
+
+// A directory a thread is searching: the directory, shared with any thread its entries were
+// handed to; its entries, the next to search and how many directories are among those left; the
+// length of its path in the thread's path and of the ignore chain over its entries; how deep
+// below the job it is; and the directory it is in.
+struct Frame {
+    dir: Arc<Dir>,
+    entries: Listing,
+    next: usize,
+    dirs: usize,
+    path_len: usize,
+    chain_len: usize,
+    depth: usize,
+    below: Option<Box<Frame>>,
+}
+
+impl Frame {
+    // Whether it holds work worth handing over and keeping some of (`cut` leaves this thread the
+    // next entry): two directories left, one that is not the next entry, or `SPLIT` files when
+    // files are searched. Were the one directory left the next entry, its whole remainder would
+    // go, and the thread taking it could hand it back whole while this one waited.
+    fn splits(&self, work: FileWork) -> Bool {
+        if 2 <= self.dirs { return true };
+        if self.dirs == 1 {
+            return match self.entries.get(self.next) {
+                Some((_, kind)) => !kind.is_dir(),
+                None => false,
+            }
+        };
+        match work {
+            Reads => SPLIT <= self.entries.len() -% self.next,
+            Lists => false,
+        }
+    }
+
+    // What is left past the latter half of its directories left (from the first of them; past
+    // half of the entries left when there is none), handed over as a job with the directory, from
+    // the thread whose path and ignore chain go through this directory.
+    fn cut(&mut self, path: &[u8], chain: &[usize]) -> Job with Fs, Alloc, Panic {
+        let at = self.next + (self.entries.len() - self.next) / 2;
+        if 0 < self.dirs {
+            // The directory after the first `keep` left.
+            let (keep, seen) = (self.dirs / 2, 0usize);
+            at = self.next;
+            while at < self.entries.len() {
+                let Some((_, kind)) = self.entries.get(at) else { break };
+                if kind.is_dir() {
+                    if seen == keep { break };
+                    seen += 1
+                };
+                at += 1
+            };
+            self.dirs = keep
+        };
+        let rest = self.entries.split_off(at);
+        Job {
+            work: Part(arc_clone(&self.dir), rest),
+            path: to_buf(&path[..self.path_len]),
+            chain: Buf::from_slice(&chain[..self.chain_len]),
+            below: None,
+        }
+    }
+}
+
+// How many frames below `f` (`d` below the top) the deepest one that `splits` is, the
+// shallowest directory with work to hand over.
+fn shallowest(f: &Frame, d: usize, work: FileWork) -> Option<usize> {
+    let deeper = match &f.below {
+        Some(b) => shallowest(b, d +% 1, work),
+        None => None,
+    };
+    if deeper.is_some() { deeper } else if f.splits(work) { Some(d) } else { None }
+}
+
+// `Frame::cut` of the frame `k` below `f`.
+fn cut_at(f: &mut Frame, k: usize, path: &[u8], chain: &[usize]) -> Option<Job> with
+    Fs,
+    Alloc,
+    Panic,
+{
+    if k == 0 { return Some(f.cut(path, chain)) };
+    match &mut f.below {
+        Some(b) => cut_at(b, k - 1, path, chain),
+        None => None,
+    }
+}
+
+// What searching one entry of the top frame came to.
+enum Step {
+    // The entry was searched, or left out.
+    Passed,
+    // The frame has no entry left.
+    Exhausted,
+    // The entry is this subdirectory, opened, `depth` below the job; the path is its path.
+    Opened(Dir, usize),
+}
+
+// The directories a thread is in, the deepest on top, and the listings of those it left, kept
+// for the next it enters.
+struct Stack {
+    top: Option<Box<Frame>>,
+    spare: Buf<Listing>,
+}
+
+impl Stack {
+    // Pushes the listed directory `dir`, `depth` below its job, whose path is the first
+    // `path_len` bytes of the thread's path and whose entries the first `chain_len` levels of its
+    // ignore chain are over.
+    fn push(
+        &mut self,
+        dir: Arc<Dir>,
+        entries: Listing,
+        path_len: usize,
+        chain_len: usize,
+        depth: usize,
+    ) with Fs, Alloc {
+        let below = replace(&mut self.top, None);
+        let dirs = dirs_in(&entries);
+        let frame = Frame { dir, entries, next: 0, dirs, path_len, chain_len, depth, below };
+        let _ = replace(&mut self.top, Some(Box::new(frame)));
+    }
+
+    // Pops the top frame, keeping its listing for the next directory.
+    fn pop(&mut self) with Fs, Alloc {
+        let Some(top) = replace(&mut self.top, None) else { return };
+        let Frame { dir: _dir, entries, next: _, dirs: _, path_len: _, chain_len: _, depth: _, below } = Box::into_inner(
+            top,
+        );
+        let _ = replace(&mut self.top, below);
+        self.spare.push(entries)
+    }
+
+    // The job cut from the shallowest directory with work to hand over (`Frame::splits`), if
+    // any; `path` and `chain` are the thread's path and ignore chain, which go through every
+    // directory on the stack.
+    fn cut(&mut self, work: FileWork, path: &[u8], chain: &[usize]) -> Option<Job> with
+        Fs,
+        Alloc,
+        Panic,
+    {
+        let Some(top) = &mut self.top else { return None };
+        let k = shallowest(top, 0, work)?;
+        cut_at(top, k, path, chain)
+    }
+}
+
+// Lists `dir` at `path`, `depth` below its job, reads its ignore files and pushes it.
+fn enter(
+    stack: &mut Stack,
+    ig: &mut Ignore,
+    path: &[u8],
+    sh: &Shared,
+    dir: Arc<Dir>,
+    depth: usize,
+) with Fs, Lock, Alloc, Panic, Stderr {
+    let entries = match stack.spare.pop() {
+        Some(l) => l,
+        None => Listing::new(),
+    };
+    if let Err(e) = dir.list(&mut entries) {
+        stack.spare.push(entries);
+        return complain(sh, path, e)
+    };
+    let _ = ig.enter(&sh.texts, &*sh.top, &*dir, &entries, path);
+    let levels = ig.chain();
+    stack.push(dir, entries, path.len(), levels.len(), depth)
+}
+
+// Searches the next entry of the top frame `f`: a file now; a subdirectory opened by its name in
+// `f`'s directory, to be pushed, or past `DEEPEST` handed over by its path. The path is the
+// entry's.
+fn step(
+    s: &mut Searcher,
+    ig: &mut Ignore,
+    path: &mut Buf<u8>,
+    f: &mut Frame,
+    c: &Config,
+    sh: &Shared,
+) -> Step with Fs, Tasks, Lock, Alloc, Panic, Stdout, Stderr {
+    let i = f.next;
+    let Some((name, kind)) = f.entries.get(i) else { return Exhausted };
+    f.next = i +% 1;
+    if kind.is_dir() { f.dirs -%= 1 };
+    if !kind.is_dir() && !kind.is_file() { return Passed };
+    path.truncate(f.path_len);
+    if 0 < f.path_len && path[f.path_len - 1] != b'/' { path.push(b'/') };
+    path.extend_from_bytes(name);
+    ig.leave(f.chain_len);
+    if !ig.wanted(c.hidden, name, &path[..], kind) { return Passed };
+    if kind.is_dir() {
+        if DEEPEST <= f.depth {
+            sh.hand(Job {
+                work: Beneath,
+                path: to_buf(&path[..]),
+                chain: Buf::from_slice(ig.chain()),
+                below: None,
+            });
+            return Passed
+        };
+        return match f.dir.open_dir(name) {
+            Ok(sub) => Opened(sub, f.depth +% 1),
+            Err(e) => {
+                complain(sh, &path[..], e);
+                Passed
+            },
+        }
+    };
+    match s.search_file(c, &*f.dir, name, &path[..], Walk) {
+        Ok(true) => {
+            let _ = sh.matched.fetch_add(1, SeqCst);
+        },
+        // A match says a file was searched; this says it of one with none, set once and then
+        // only read, no write to the shared line.
+        Ok(false) => if sh.searched.load(SeqCst) == 0 { sh.searched.store(1, SeqCst) },
+        Err(e) => {
+            if sh.searched.load(SeqCst) == 0 { sh.searched.store(1, SeqCst) };
+            complain(sh, &path[..], e)
+        },
+    };
+    s.flush(FLUSH);
+    Passed
+}
+
+// Searches the frames on `stack`, the top's entries first, until none is left. While another
+// thread waits for work, the shallowest directory's work is handed over to it; while fewer
+// threads than `-j` have started and none waits, a thread is started for it, or for a job
+// queued and not taken, so a search starts as many threads as it finds work for.
+fn walk(
+    stack: &mut Stack,
+    s: &mut Searcher,
+    ig: &mut Ignore,
+    path: &mut Buf<u8>,
+    c: &Config,
+    sh: &Shared,
+) with Sys, Fs, Tasks, Lock, Alloc, Panic, Stdout, Stderr {
+    let work = file_work(c);
+    loop {
+        if sh.hungry() {
+            if let Some(job) = stack.cut(work, &path[..], ig.chain()) { sh.hand(job) }
+        } else if sh.started.load(SeqCst) < c.jobs {
+            if 0 < sh.queued.load(SeqCst) {
+                if sh.claim(c.jobs) { spawn(|| thread(c, sh)) }
+            } else if let Some(top) = &stack.top {
+                if shallowest(top, 0, work).is_some() && sh.claim(c.jobs) {
+                    if let Some(job) = stack.cut(work, &path[..], ig.chain()) { sh.queue(job) };
+                    spawn(|| thread(c, sh))
+                }
+            }
+        };
+        let next = match &mut stack.top {
+            Some(f) => step(s, ig, path, f, c, sh),
+            None => break,
+        };
+        match next {
+            Passed => {},
+            Exhausted => stack.pop(),
+            Opened(sub, depth) => enter(stack, ig, &path[..], sh, arc(sub), depth),
+        }
+    }
+}
+
+// One thread's work: takes jobs until none is left and none is being searched.
+fn work(c: &Config, sh: &Shared) with Sys, Fs, Tasks, Lock, Alloc, Panic, Stdout, Stderr {
+    let Ok(re) = Regex::new(&c.pattern[..]) else { return };
+    // A thread that only lists names reads no file, so it does not zero a block buffer.
+    let blocks = match file_work(c) {
+        Reads => LineBlocks::new(),
+        Lists => LineBlocks::with_block(2),
+    };
+    let s = Searcher::new(re, blocks, hold(c.jobs));
+    let ig = Ignore::new(c.ignores);
+    let path: Buf<u8> = Buf::new();
+    let stack = Stack { top: None, spare: Buf::new() };
+    loop {
+        let job = match sh.take() {
+            Got(j, behind) => {
+                // `Notify` keeps one wake-up when no thread waits yet, so two jobs handed over at
+                // once may wake one thread: each that takes a job passes a wake-up on while more
+                // are queued.
+                if let More = behind { sh.idle.notify_one() };
+                Box::into_inner(j)
+            },
+            Wait => {
+                let _ = sh.waiting.fetch_add(1, SeqCst);
+                let _ = sh.waits.fetch_add(1, SeqCst);
+                sh.idle.notified();
+                let _ = sh.waiting.fetch_sub(1, SeqCst);
+                continue
+            },
+            Done => break,
+        };
+        let _ = sh.queued.fetch_sub(1, SeqCst);
+        let Job { work, path: at, chain, below: _below } = job;
+        ig.adopt(&sh.texts, &chain[..]);
+        path.clear();
+        path.extend_from_bytes(&at[..]);
+        match work {
+            Beneath => {
+                if is_top(&at[..]) {
+                    enter(&mut stack, &mut ig, &at[..], sh, arc_clone(&sh.top), 0)
+                } else {
+                    match sh.top.open_dir(&at[..]) {
+                        Ok(d) => enter(&mut stack, &mut ig, &at[..], sh, arc(d), 0),
+                        Err(e) => complain(sh, &at[..], e),
+                    }
+                }
+            },
+            Part(dir, entries) => {
+                let levels = ig.chain();
+                stack.push(dir, entries, at.len(), levels.len(), 0)
+            },
+            File(reading) => {
+                match s.search_file(c, &*sh.top, &at[..], &at[..], Argument(reading)) {
+                    Ok(true) => {
+                        let _ = sh.matched.fetch_add(1, SeqCst);
+                    },
+                    Ok(false) => {},
+                    Err(e) => complain(sh, &at[..], e),
+                };
+                s.flush(FLUSH)
+            },
+        };
+        walk(&mut stack, &mut s, &mut ig, &mut path, c, sh);
+        let ended = sh.pending.with_lock(|p| {
+            p.running -%= 1;
+            p.running == 0 && p.jobs.is_none()
+        });
+        // The end wakes one waiting thread, which passes it on; a job handed over wakes one
+        // itself, so no other end of a job wakes a thread to find nothing.
+        if ended { sh.idle.notify_one() }
+    };
+    s.flush(0);
+    // The end is passed on, so every waiting thread sees it.
+    sh.idle.notify_one()
+}
+
+// A thread of the search, under a file system of its own, so its file operations are its own
+// system calls.
+fn thread(c: &Config, sh: &Shared) with Sys, Tasks, Lock, Alloc, Panic, Stdout, Stderr {
+    with Blocking { work(c, sh) }
+}
+
+// The paths of the command line as the first jobs: a directory is searched whole, and the
+// working directory, the empty path, stands for no path at all. A PATH that is not there (a link
+// that leads nowhere among them) is reported, as ripgrep reports it, `--files` or not, in the
+// order of the command line; the jobs, made in that order, the last on top, are queued last
+// first, so the first is taken first.
+fn first_jobs(c: &mut Config, sh: &Shared) with Fs, Lock, Alloc, Panic, Stderr {
+    if c.paths.len() == 0 {
+        return sh.queue(Job { work: Beneath, path: Buf::new(), chain: Buf::new(), below: None })
+    };
+    let (one, made): (Bool, Option<Box<Job>>) = (c.paths.len() == 1, None);
+    for path in replace(&mut c.paths, Buf::new()).into_iter() {
+        match job_of(&sh.texts, &*sh.top, &path[..], c.ignores) {
+            Ok((work, chain)) => {
+                if one { if let File(_) = &work { c.naming = Bare } };
+                made = Some(Box::new(Job { work, path, chain, below: replace(&mut made, None) }))
+            },
+            Err(e) => complain(sh, &path[..], e),
+        }
+    };
+    while let Some(b) = replace(&mut made, None) {
+        let job = Box::into_inner(b);
+        made = replace(&mut job.below, None);
+        sh.queue(job)
+    }
+}
+
+// What the PATH `path` beneath the working directory `top` is searched as, and the ignore
+// levels over it: a directory whole, with the chain `above` gives it (the working directory's
+// own `.git` is in its listing, what is above it out of reach), or a file, read or mapped by its
+// size; the error of a PATH that is not there.
+fn job_of(texts: &Mutex<Buf<Text>>, top: &Dir, path: &[u8], ignores: Ignores) -> Result<(
+    Work,
+    Buf<usize>,
+), ErrorKind> with Fs, Lock, Alloc, Panic {
+    if is_top(path) { return Ok((Beneath, Buf::new())) };
+    match top.metadata(path) {
+        Ok(m) if m.is_dir() => Ok((Beneath, above(texts, top, path, ignores))),
+        Ok(m) if MAP_LEAST <= m.len() => Ok((File(Mapping), Buf::new())),
+        Ok(_) => Ok((File(Streamed), Buf::new())),
+        Err(e) => Err(e),
+    }
+}
+
+// Searches beneath the working directory `top` on `c.jobs` threads.
+pub fn search_all(c: Config, top: Dir) -> ExitCode with
+    Fs,
+    Sys portable,
+    Alloc {alloc: tail} portable,
+    Lock portable,
+    Reactor portable,
+    Threads portable,
+    Panic portable quiet,
+    Stdout portable,
+    Stderr portable,
+{
+    let sh = Shared {
+        top: arc(top),
+        pending: mutex(Pending { jobs: None, running: 0 }),
+        started: atomic(1),
+        idle: Notify::new(),
+        waiting: atomic(0),
+        queued: atomic(0),
+        texts: mutex(Buf::new()),
+        matched: atomic(0),
+        searched: atomic(0),
+        failed: atomic(0),
+        waits: atomic(0),
+        handed: atomic(0),
+    };
+    // ripgrep's heuristic: a search of the working directory, no PATH given, that searched no
+    // file says so and ends with status 2; one given a PATH, or `--files`, does not.
+    let unsearched = match c.show {
+        Files => false,
+        _ => c.paths.len() == 0,
+    };
+    first_jobs(&mut c, &sh);
+    with Pool(slots(), c.jobs, atomic(false)) { spawn(|| thread(&c, &sh)) };
+    if let Shown = c.stats {
+        let (waits, handed) = (sh.waits.load(SeqCst), sh.handed.load(SeqCst));
+        eprintln(&f"wgrep: {waits} waits for work, {handed} jobs handed over")
+    };
+    let none = sh.searched.load(SeqCst) == 0 && sh.matched.load(SeqCst) == 0;
+    if unsearched && none {
+        eprintln(
+            &"wgrep: No files were searched, which means wgrep probably applied a filter you didn't expect.",
+        );
+        ExitCode { code: 2 }
+    } else if 0 < sh.failed.load(SeqCst) {
+        ExitCode { code: 2 }
+    } else if 0 < sh.matched.load(SeqCst) {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+// How many of the files right beneath PATH `wgrep --files PATH` lists, the working directory
+// `top`: the job `first_jobs` makes of PATH (`job_of`), entered as `work` and `step` enter one
+// (its chain adopted, the directory listed and entered, each file's path built and judged).
+// A `Shared` and the rest of the walk stay out: under `MemFs` their drop, of a queue of jobs,
+// is a recursive suspending call the native build has no frame for.
+fn listed(top: Dir, path: Str) -> usize with Fs, Alloc, Lock, Panic {
+    let texts: Mutex<Buf<Text>> = mutex(Buf::new());
+    let Ok((_work, chain)) = job_of(&texts, &top, path.as_bytes(), InRepository) else {
+        panic("no job")
+    };
+    let ig = Ignore::new(InRepository);
+    ig.adopt(&texts, &chain[..]);
+    let at = path.as_bytes();
+    let dir = top.open_dir(at).expect("cannot open the PATH");
+    let entries = Listing::new();
+    dir.list(&mut entries).expect("cannot list the PATH");
+    let _ = ig.enter(&texts, &top, &dir, &entries, at);
+    let n = 0usize;
+    for k in 0..entries.len() {
+        let Some((name, kind)) = entries.get(k) else { continue };
+        if !kind.is_file() { continue };
+        let entry = to_buf(at);
+        if 0 < entry.len() && entry[entry.len() - 1] != b'/' { entry.push(b'/') };
+        entry.extend_from_bytes(name);
+        if ig.wanted(Skipped, name, &entry[..], kind) { n += 1 }
+    };
+    n
+}
+
+// A PATH that is not there ends the search with status 2, as ripgrep's does, `--files` or not: a
+// search of the files beneath the directory `weir test` runs in, where no such name is.
+#[test]
+fn a_path_that_is_not_there_ends_with_status_2() with
+    Sys,
+    Alloc,
+    Lock,
+    Reactor,
+    Threads,
+    Panic,
+    Stdout,
+    Stderr,
+{
+    let args: Buf<Buf<u8>> = Buf::new();
+    args.push(to_buf(b"--files"));
+    args.push(to_buf(b"wgrep-test-no-such-path"));
+    let p = Parser::new(args);
+    let Ok(c) = config(&mut p) else { panic("the arguments do not parse") };
+    let status = with Blocking {
+        let Ok(top) = cwd() else { panic("no working directory") };
+        search_all(c, top)
+    };
+    assert_eq(status.code, 2)
+}
+
+// A PATH that is not there, or a link that leads nowhere, is an error `first_jobs` reports, as
+// ripgrep reports it (status 2), `--files` or not; one that is there is a job.
+#[test]
+fn a_path_that_is_not_there_is_reported() with Alloc, Loopback, Lock, Panic, Free {
+    with MemFs(slots()) {
+        let d = root().expect("no root");
+        d.write_all(b"k", b"").expect("cannot write k");
+        d.symlink(b"nowhere", b"dl").expect("cannot link dl");
+        let texts: Mutex<Buf<Text>> = mutex(Buf::new());
+        let got: Buf<u8> = Buf::new();
+        for path in ["nope", "dl", "k"].iter().copied() {
+            got.push(match job_of(&texts, &d, path.as_bytes(), InRepository) {
+                Ok((File(_), _)) => b'f',
+                Ok(_) => b'd',
+                Err(_) => b'e',
+            })
+        };
+        assert_eq(got[0] == b'e' && got[1] == b'e' && got[2] == b'f', true)
+    }
+}
+
+// A PATH beneath a repository's top that is not the working directory: its `.gitignore` counts
+// (`first_jobs` hands the walk the chain `above` makes), from the PATH's own directory whatever
+// its form (`sub`, `./sub/`, `sub/`), so `/x` holds for `r/sub/x`: of `g`, `k` and `x` only `k`
+// is listed.
+#[test]
+fn a_path_beneath_a_repository_reads_its_gitignore() with Alloc, Loopback, Lock, Panic, Free {
+    with MemFs(slots()) {
+        let d = root().expect("no root");
+        d.create_dir_all(b"r/.git").expect("cannot make r/.git");
+        d.create_dir_all(b"r/sub/d").expect("cannot make r/sub/d");
+        d.write_all(b"r/sub/.gitignore", b"g\n/x\n").expect("cannot write r/sub/.gitignore");
+        for f in ["r/sub/g", "r/sub/k", "r/sub/x", "r/sub/d/x"].iter().copied() {
+            d.write_all(f.as_bytes(), b"").expect("cannot write a file")
+        };
+        let n = 0usize;
+        for path in ["r/sub", "./r/sub/", "r/sub/"].iter().copied() {
+            n = n * 10 + listed(root().expect("no root"), path)
+        };
+        assert_eq(n, 111)
+    }
+}

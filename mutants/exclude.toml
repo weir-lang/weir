@@ -4435,16 +4435,6 @@ at = "let which = match h.effect == prelude::ISA {"
 [[exclude]]
 what = "^delete ! in FnBuilder<'c, 'a, 'p>::lower_with_at$"
 at = "if let Some(r) = state_region.filter(|_| !allocator) {"
-# Decision 14232, equivalent. `mapped`'s check of a host snapshot against `MAX_MEMORY` before
-# its copy saves reading a file the run cannot hold: without it (`>` to `==`, or `>=`, which
-# differs only at an exact total) the file is read and the step's own memory check stops the run
-# the same way, `outcome: inconclusive (memory limit exhausted)`. Probe: `WEIR_SCHEMA_MUTANT=1`
-# and `=3` on the build of `just weir-mutants --re 'src/interp/files/lease\.rs' --re
-# '::mapped$'` at 996dc6c9a, `weir run` of tests/cli/host_map.rs's `ONE` over a 300 MiB and a
-# 256 MiB sparse `g`: the outcome of `=0` (0.12 s against 0.23 s), and `=2` (`<`) calibrates.
-[[exclude]]
-what = "^replace > with (==|>=) in M<'a, 'p, 't>::mapped$"
-at = "if self.mem.saturating_add(held.len()) > MAX_MEMORY {"
 
 # Decisions 14227, 14232, equivalent. `fstatfs` on the descriptor just opened and `F_SETSIG`
 # with a valid signal answer 0 (a negative only for a bad descriptor or signal, which these are
@@ -4461,8 +4451,19 @@ at = "if unsafe { sys::fstatfs(fd, &mut st) } < 0 {"
 what = "^replace < with > in take$"
 at = "if sys::fcntl(fd, sys::F_SETSIG, sys::SIGURG) < 0"
 
+# Decisions 14232, 14302, equivalent. `room` reads the address space only under a finite
+# `RLIMIT_AS`; `getrlimit` answers 0, so `&&` to `||` reads it under no limit too, as
+# `(u64::MAX, VmSize)`, where any copy fits: only an unreadable `/proc/self/status` with no limit,
+# which `room` needs readable beside `/proc/meminfo` and `/proc/self/cgroup`, would answer
+# otherwise. Probe at fa84a3257 (round r14255, stream WgMerge): the mutant built by `weir-mutants
+# --re … --only-test` in a scratch checkout without this entry, `WEIR_SCHEMA_MUTANT=2` (its
+# pass.json arm): tests/cli/host_map.rs's six tests under it, each limit binding alone (the
+# address space: `ulimit -v 8388608` and `prlimit` on the running interpreter; a cgroup: the
+# 512 MiB ancestor scope with no address-space limit) and none, all pass; `weir run` of two cold
+# 120 MiB maps in 250M, 300M and 400M scopes, and of one 64 MiB and one 200 MiB map under no
+# limit, `ulimit -v 8388608` and `1300000`: the outputs of `=0`.
 [[exclude]]
-what = "^replace && with \\|\\| in affordable$"
+what = "^replace && with \\|\\| in room$"
 at = "if unsafe { sys::getrlimit(sys::RLIMIT_AS, &mut rl) } == 0 && rl[0] != u64::MAX {"
 
 # Decision 14238, unreachable here. `take`'s form for a host other than Linux is compiled out on
