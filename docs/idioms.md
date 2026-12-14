@@ -275,6 +275,10 @@ fn main() -> u64 with Alloc, Panic {
 //> trace:
 ```
 
+A range with no end needs a place as its base: `&mut buf.as_bytes_mut()[a..]` and `&buf.as_bytes()[a..]` are `S-Type` ("a byte range without an end needs a place base"), so bind the view first, `let v = buf.as_bytes(); &v[a..]`.
+
+Every halt with a message is a perform of `Panic` (a checked form without it in scope is `S-Cap`), a `requires` is a fact the caller proves before the call, never a run-time test, and `loop {}` is the only stop that needs no capability.
+
 ## 5. A type's common values and operations live on the type
 
 A value written at several sites, such as a zero, is an inherent `const`; an operation over all of a struct's fields is a method. Callers then read `Counts::ZERO` and `total.add(&c)`. A table is a `const` too, an array of numbers, `Str`s, tuples or `forget` structs (`const NAMES: [Str; 4] = […]`), read as `NAMES[i]` or `for n in &NAMES`, never a function whose `match` returns each entry: native code reads it in place. A `const` calls its own package's functions with no mark; a library writes `pub const fn` on what its users' constants are meant to call (a constructor of a `forget` value, an arithmetic helper), since dropping the mark later breaks them (reference.md §5.10). std's integer methods and `Option`'s are marked, so a table's entry is `u8::try_from(k).unwrap_or(0)`, not a `match` of its own.
@@ -305,6 +309,8 @@ fn main() -> usize {
 //> outcome: value 8
 //> trace:
 ```
+
+A `copy` struct holding a reference (a view) gives its methods `self`, not `&self`: a `&self` method's answer borrows the receiver local, so a function cannot return it (R-Escape), while a `self` method's answer borrows what the field borrows.
 
 ## 6. Tests: `expect` for steps, `std::test` for checks
 
@@ -428,6 +434,8 @@ fn main() with Alloc, Stdout {
 //> trace:
 ```
 
+A `tail` clause performs its op itself and passes the answer on: a call of a function whose row names an effect, even one whose ops are all `tail` (`Journal.key()`), fails R-Conform in the clause ("edges {S} escape").
+
 ## 8. Bytes are literals
 
 A path, a message or a file's contents is a byte string literal, `b"ping"`, which is a `&[u8]`, and one byte is a byte literal, `b'0'`, not its code `48u8`. A word the code dispatches on is matched by its literal, `match cmd { b"scan" => …, b"loop" | b"spin" => …, _ => … }` (a `Buf<u8>` or `String` as `cmd.as_bytes()`), never a chain of `if cmd == b"scan" { return … }`; a prefix it strips is an arm of the same `match`, `[b'*', n @ ..] => …`, never a `strip_prefix` before it, and the literals and the slice patterns are one `match`, whose coverage sees both. A buffer that must be owned or written to is an array literal, `[b'p', b'o', b'n', b'g']` or `[b'k'; 1]`, not a zeroed array filled one index at a time, and it is annotated (`let reply: [u8; 4] = …`) where `&reply` is passed as a `&[u8]`: one bound by a `let` without a type is an `[Int; N]` of its numbers, and `&r` of it is ``W-Type: expected `&[u8]`, found `&[Int; 2]` ``. A literal written at the call takes the parameter's element type, `f(&[1, 2])` for an `&[u32]` and `f(&["-n"])` for an `&[Str]`, and holds variants of literals as they are, `run(&init, &[Push(1)])`, `&[Push(-1)]`; one whose payload reads a local or calls a function after another borrowed argument (`run(&init, &[Push(k)])`) is ``W-Type: only places can be borrowed``: bind it first, `let ops = [Push(k)];`. A binary frame is appended to a `Buf<u8>` with `std::wire`'s `put_u32_le`, `put_varint`, `put_bytes`, and read back field by field with a `wire::Cursor`, never a hand-written `put_u64` over `store_le` or a `get_u64(b, &mut at)` that tests the length itself; `store_le` into a zeroed array stays for a header filled in after its body (`examples/raft/wal.weir`'s `finish`).
@@ -520,6 +528,8 @@ fn main() -> Int {
 ```
 
 A function with no capabilities that a feature-holding instance and a baseline one both call is compiled once, at the baseline, and LLVM inlines it into neither past its size threshold: bench/tree's `split` copies 256 bytes through a libc call where AVX2 code stores `ymm` registers (decision 9479). Declare `Isa`, or the dispatch's effect, on every function the hot path calls, helpers included. An inline hint on the helper is not the fix: `#[inline(always)]` on `split` inlined it into the AVX2 `insert`, whose copy became `ymm` stores, and saved 4.8% instructions an insert but cost 6–18% more cycles at 2^24 keys.
+
+Under `weir run` and `weir test` the interpreter's fuel is not the machine's steps (`weir test` gives each test a million): `std::scan::find` over a run of one to ten bytes costs more fuel than the scalar loop, so a short header is scanned by the loop (decision 14573).
 
 A call's `ensures` does not reach past the `with Widest { … }` around it: `match with Widest { rfind_in(b, e, c) } { Some(i) => … }` knows nothing of `i`, so restate the bound the code needs by a guard (`if i < b.len()`), as `std::scan::rfind_far` does.
 
@@ -744,6 +754,8 @@ fn main() -> Int with Alloc {
 //> outcome: value 4
 //> trace:
 ```
+
+A method's unannotated reference parameters share its receiver's region (R-Home: "argument 1 fixes the ambient region of this call"), so an API that takes a scratch value from another region than the receiver's writes `in s` on that parameter.
 
 ## 15. Destruction a limited section cannot run waits in a `Reclaimer`
 

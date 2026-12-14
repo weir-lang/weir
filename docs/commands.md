@@ -265,6 +265,8 @@ Exit: as `weir run`; 4 when a budget ran out; 8 when every path ended but a step
 weir explore --stop-on-failure examples/bank/search.weir
 ```
 
+One `#[test]` is explored by `weir test --explore --filter <name>`, which takes none of `--reduction`, `--preemptions`, `--io-faults` or `--stop-on-failure`: for those, explore a copy of the program whose `main` calls the test's function.
+
 **Budgets.** A path that spends its own fuel is counted inconclusive, and the summary says so: ``outcome: inconclusive (<k> of <n> paths exhausted fuel, depth or memory, or deadlocked; <j> out of fuel: per-path limit n; raise it with `--max-fuel <n>`)`` (the part after `;` when some ran out of their own fuel).
 The default total is a thousand paths at the default per-path fuel, sized for `Draws::Search(2)` over a `net_world` program the size of tutorial lesson 25's, whose 8288 paths it runs whole.
 The total is checked between paths, so the last path may overrun it by its own fuel; raising `--max-fuel` alone does not raise the total.
@@ -421,7 +423,7 @@ Every function is emitted with stack probes, and the runtime turns a fault in a 
 Unlike other halts it prints no outcome line under `WEIR_RT=--report` and loses what stdout still buffers; a `--tsan` build installs no such handler.
 The main thread's guard is found at its first fault, from `/proc/self/maps`, else (no free descriptor, no `/proc`) from its stack's end and `ulimit -s`: with an unlimited stack and no `/proc` that fault is a plain SIGSEGV.
 A recursion's frames are on the machine stack unless it may suspend: one whose only performs are of ops whose clauses resume in tail position (core.md §1.3) is a plain recursion, so its `-O0` binary halts `stack overflow` some 100,000 calls deep, as a recursion with no perform does (the interpreter ends one that deep `inconclusive (depth limit exhausted)`); `-O` often makes it a loop, and a larger `ulimit -s` gives it room.
-A native binary writes what it printed before it waits (for a connection, a timer, a lock another thread holds, a line of standard input) and when it ends, so `./server | tee log` shows `listening` at once and a prompt is seen before its answer is read; between two waits stdout is buffered as C's is, so a loop that only computes and prints is written a buffer at a time.
+A native binary writes what it printed before it waits (for a connection, a timer, a lock another thread holds, a line of standard input) and when it ends, so `./server | tee log` shows `listening` at once and a prompt is seen before its answer is read; between two waits stdout is buffered as C's is (glibc stdio's blocks, 4096-byte writes into a pipe), so a loop that only computes and prints is written a buffer at a time.
 
 ```sh
 weir build -O examples/wc.weir -o wc && ./wc README.md
