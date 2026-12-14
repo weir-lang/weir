@@ -401,8 +401,8 @@ effect Fatal   { terminal op fatal(m: Str) -> !; }
 effect Process { terminal op abort() -> !; }
 effect Throw<E: linear = Str> { raise op throw(e: E) -> !; }
 effect Signal  { tail op store(m: Str) -> Unit; }
-effect Stderr  { tail op write(m: Str) -> Unit; tail op write_bytes(b: &Bytes) -> Unit; }
-effect Stdout  { tail op write(s: Str) -> Unit; tail op write_bytes(b: &Bytes) -> Unit; }
+effect Stderr  { tail op write(m: Str) -> Unit; tail op write_bytes(b: &Bytes) -> Unit; tail op try_write(b: &Bytes) -> Result<Unit, Int>; }
+effect Stdout  { tail op write(s: Str) -> Unit; tail op write_bytes(b: &Bytes) -> Unit; tail op try_write(b: &Bytes) -> Result<Unit, Int>; }
 effect Stdin   { tail op read(b: &mut Bytes) -> Result<usize, Int>; tail op read_line(b: &mut Bytes) -> Result<usize, Int>; }
 struct Layout: forget { size: usize, align: usize }
 effect Free    { tail op free(m: Mem[_]) -> Unit; }
@@ -518,7 +518,7 @@ The map's glue, under `&own self`, destroys and frees every node, linked, marked
 | `Throw` (`Throw<Str>`) | raise | {} | reaching it ends the run as `outcome: unwind "m"`; `main[t: Throw<E>]` for `E ≠ Str` is W-Root |
 | `Signal` | tail | {} | |
 | `Stderr` | tail | {io, block} | the run's diagnostics: each op is a `stderr:` event of the trace (a panic's message is one), a final `\n` left to the trace's separator (decision 4212); `write` the `Str`, `write_bytes` the view's bytes, each byte outside well-formed UTF-8 and each NUL as U+FFFD, alike interpreted and native with `--report` (in `WEIR_RT`; decision 4185); a native binary without `--report` writes the bytes to fd 2 as they are (decision 4210) |
-| `Stdout` | tail | {io, block} | the process's standard output (decision 4030): `write` the `Str`'s bytes, `write_bytes` the view's, in order; `weir run` prints what was written before its result, ending an unterminated last line with a newline, and the native runtime writes it to stdout, the only bytes there unless `WEIR_RT=--report` adds the outcome line after them the same way (decision 4210) |
+| `Stdout` | tail | {io, block} | the process's standard output (decision 4030): `write` the `Str`'s bytes, `write_bytes` the view's, in order; `weir run` prints what was written before its result, ending an unterminated last line with a newline, and the native runtime writes it to stdout, the only bytes there unless `WEIR_RT=--report` adds the outcome line after them the same way (decision 4210). `try_write(b)` writes `b` after what the root holds, pushes it all and answers the errno of the first write that failed since the last `try_write` (`b` unwritten after an earlier one), and `Ok` under the interpreter (`weir run`, `weir test`, `weir explore`, the playground), whose captured streams never fail, while a native binary writes fd 1 under every device, `WEIR_DEVICE=sim` included; `Stderr`'s alike, `b` a `stderr:` event unless empty. Natively a `write` or `write_bytes` that meets a pipe nobody reads ends the process by SIGPIPE unless it started with SIGPIPE ignored (decision 14697), and a failure no `try_write` answered fails a run that would end 0 (decision 14690) |
 | `Stdin` | tail | {io, block} | the process's standard input (decision 4502): `read` copies the next bytes there are into `b`, `read_line` those up to and including the next `\n` (as many as `b` holds), each answering the count, 0 at the end of the input, or an errno; root-buffered (natively 64 KiB). `weir run` and a native binary on a real backend read the process's stdin; the simulated world (`weir explore`, `weir test`, the playground, `WEIR_DEVICE=sim`) has an input at its end. Not root-only: `std::sim::SimStdin(input, at)` scripts one |
 | `Alloc` | tail | {heap, block, halt} | heap; infallible (process-abort default) |
 | `Free` | tail | {heap, block, halt} | heap |

@@ -505,13 +505,15 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         Ok(trace_text(&bytes))
     }
 
-    /// The root `Stdout`'s ops (decision 4030): `write` of a `Str` and `write_bytes` of a byte
-    /// borrow append their bytes to the run's output, each byte read as `byte_at` reads it.
-    pub(super) fn stdout_op(&mut self, op: &str, vals: Vec<Value<'p>>) -> R<()> {
+    /// The root `Stdout`'s ops (decision 4030): `write` of a `Str` and `write_bytes` and
+    /// `try_write` of a byte borrow append their bytes to the run's output, each byte read as
+    /// `byte_at` reads it. The output is captured, so no write fails: `try_write` answers `Ok`
+    /// (decision 14690).
+    pub(super) fn stdout_op(&mut self, op: &str, vals: Vec<Value<'p>>) -> R<Value<'p>> {
         let [v] = arr(vals)?;
         let bytes = match op {
             "write" => Self::str_arg(v)?.as_bytes().to_vec(),
-            "write_bytes" => {
+            "write_bytes" | "try_write" => {
                 let (_, src, off, len) = self.span_arg(&v)?;
                 self.read_span(src, off, len)?
             }
@@ -519,7 +521,16 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         };
         self.pay_bytes(bytes.len())?;
         self.stdout.extend_from_slice(&bytes);
-        Ok(())
+        Ok(self.unit_or_ok(op))
+    }
+
+    /// What a root stream's op `op` answers: `Ok(())` for `try_write`, which a captured stream
+    /// never fails, else `()`.
+    pub(super) fn unit_or_ok(&mut self, op: &str) -> Value<'p> {
+        match op {
+            "try_write" => self.result_val([Ty::Unit, Ty::Int], Ok(Value::Unit)),
+            _ => Value::Unit,
+        }
     }
 
     /// `load_be<T>[p](b, at)` and the other word built-ins: the `size_of(T)` bytes at `at`,

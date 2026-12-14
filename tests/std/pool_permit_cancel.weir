@@ -1,0 +1,51 @@
+// `std::sync::Permit` released by its canonical abort consumer when the wait it is held across
+// is cancelled, on `std::task::Pool`'s two workers, explored. In the first pool a task holds the
+// permit and parks under a key no task wakes, while another waits for the permit: the pool
+// cancels the parked holder once every task waits, the cancellation releases the permit, which
+// goes to the waiter, and the waiter runs. In the second, `stop()` cancels a holder parked the
+// same way while another task waits behind it, racing the waiter's own cleanup: the permit is
+// released once, whichever comes first, and a third pool's task then takes it. 10 for the first
+// pool's waiter and 10 for the third pool's task, each run past its wait, plus the free permits
+// of each semaphore at the end, 1 each, so 22: a release lost leaves a task waiting and a
+// permit missing, one made twice two free permits.
+use std::task::{Pool, Tasks};
+use std::sync::{Semaphore};
+
+// Takes a permit, then parks under `w` holding it: only a cancellation ends the wait.
+fn hold_forever(s: &Semaphore, w: Waker) with Tasks, Lock portable, Alloc portable {
+    let p = s.acquire_permit();
+    park(w);
+    p.release()
+}
+
+fn take(s: &Semaphore, ran: &Atomic<Int>) with Tasks, Lock portable, Alloc portable {
+    let p = s.acquire_permit();
+    let _ = ran.fetch_add(1, SeqCst);
+    p.release()
+}
+
+fn main() -> Int with Alloc, Lock, Reactor, Sys, Threads {
+    let a: Semaphore = Semaphore::new(1);
+    let b: Semaphore = Semaphore::new(1);
+    let ran = atomic(0);
+    with Pool(slots(), 2, atomic(false)) {
+        let w = waker();
+        spawn(|| hold_forever(&a, w));
+        spawn(|| take(&a, &ran))
+    };
+    let raced = atomic(0);
+    with Pool(slots(), 2, atomic(false)) {
+        let w = waker();
+        spawn(|| hold_forever(&b, w));
+        spawn(|| take(&b, &raced));
+        yield_now();
+        stop()
+    };
+    let after = atomic(0);
+    with Pool(slots(), 2, atomic(false)) { spawn(|| take(&b, &after)) };
+    let free = a.available_permits() +% b.available_permits();
+    (ran.load(SeqCst) +% after.load(SeqCst)) *% 10 +% free.wrap::<Int>()
+}
+
+//> outcome: value 22
+//> trace:

@@ -1,0 +1,300 @@
+// `HashMap`'s inserts at the load limit (decision 14550): a key the map holds is updated with no
+// allocation by `insert`, `get_or_insert`, `get_or_insert_with` and `get_or_insert_from`, and
+// `HashSet::insert` of a held key answers `false` with none, under `Quota(0)`, which refuses every
+// allocation and counts each `alloc` and `resize` asked of it. A key the map lacks grows the
+// table: refused by `Quota(k)`, at each `k` until the growth goes through, it leaves the map as it
+// was and runs no `make`; granted, it doubles the capacity. Each method does the same on an empty
+// map, which has no table, and on keys that all hash alike, whose one probe run crosses a group.
+// `main` updates every key of a full map ten times under `Quota(0)`, asking for no allocation,
+// then inserts a thirteenth key, which asks and grows the table from 12 entries to 24.
+use std::cmp::{Eq, Hash, Hasher};
+use std::map::{HashMap};
+use std::set::{HashSet};
+use std::string::{String};
+use std::test::{assert, assert_eq};
+
+// Grants `left` allocations and aborts the next one with 0; counts in `asked` each `alloc` and
+// `resize` asked of it, granted or not.
+handler Quota(mut left: Int, mut asked: &mut Int) for Alloc in up with up: Alloc {
+    fallible fn alloc(l: Layout) {
+        *self.asked +%= 1;
+        if self.left == 0 {
+            abort(0u64)
+        } else {
+            self.left -%= 1;
+            up.alloc(l)
+        }
+    }
+    fn free(p: Mem) {
+        up.free(p)
+    }
+    fn resize(p: &mut Mem, l: Layout) {
+        *self.asked +%= 1;
+        up.resize(p, l)
+    }
+}
+
+// Grants `left` allocations and declines every `resize`, so a buffer that grows asks `alloc`.
+handler NoResize(mut left: Int) for Alloc in up with up: Alloc {
+    fallible fn alloc(l: Layout) {
+        if self.left == 0 {
+            abort(0u64)
+        } else {
+            self.left -%= 1;
+            up.alloc(l)
+        }
+    }
+    fn free(p: Mem) {
+        up.free(p)
+    }
+    fn resize(_p: &mut Mem, _l: Layout) {}
+}
+
+// The keys `0..n`, each mapped to ten times itself: twelve fill a new map to its limit.
+fn tens(n: u64) -> HashMap<u64, u64> with Alloc {
+    let m: HashMap<u64, u64> = HashMap::new();
+    for k in 0..n {
+        let _ = m.insert(k, k *% 10);
+    };
+    m
+}
+
+// The sum of the values of the keys `0..n`, which the map holds, and no other key.
+fn sum(m: &HashMap<u64, u64>, n: u64) -> u64 with Panic, Free {
+    assert_eq(m.len(), n.wrap::<usize>());
+    let s = 0u64;
+    for k in 0..n { s += m.get(&k).copied().expect("a held key") };
+    s
+}
+
+// Key 12, which a map of `tens(12)` lacks, by method `which`, mapped to 120: the value it
+// answers, or 0 when an allocation was refused. `make` counts its runs in `made`.
+fn miss(m: &mut HashMap<u64, u64>, which: Int, made: &mut Int) -> u64 with Alloc {
+    if which == 0 {
+        if m.insert(12, 120).is_none() { 120 } else { 1 }
+    } else if which == 1 {
+        *m.get_or_insert(12, 120)
+    } else if which == 2 {
+        *m.get_or_insert_with(12, || {
+            *made +%= 1;
+            120
+        })
+    } else {
+        *m.get_or_insert_from(&12, |k| {
+            *made +%= 1;
+            (*k, 120)
+        })
+    }
+}
+
+#[test]
+fn held_keys_at_the_limit_allocate_nothing() with Alloc, Panic {
+    let m = tens(12);
+    assert_eq(m.capacity(), 12);
+    let asked = 0;
+    let made = 0;
+    let got = with Quota(0, &mut asked) {
+        let old = m.insert(3, 31).unwrap_or(0);
+        let a = m.get_or_insert(4, 0);
+        *a += 1;
+        let b = m.get_or_insert_with(5, || {
+            made += 1;
+            0
+        });
+        *b += 2;
+        let c = m.get_or_insert_from(&6, |k| {
+            made += 1;
+            (*k, 0)
+        });
+        *c += 3;
+        old
+    };
+    assert_eq(got, 30);
+    assert_eq(asked, 0);
+    assert_eq(made, 0);
+    assert_eq(m.capacity(), 12);
+    assert_eq(sum(&m, 12), 667);
+}
+
+// The value replaced comes back and the value handed to a hit is destroyed, neither allocating.
+#[test]
+fn held_keys_keep_their_value_semantics() with Alloc, Panic {
+    let m: HashMap<u64, String> = HashMap::new();
+    for k in 0u64..12 {
+        let _ = m.insert(k, String::from_str("v"));
+    };
+    let fresh = String::from_str("new");
+    let spare = String::from_str("spare");
+    let asked = 0;
+    let old = with Quota(0, &mut asked) {
+        match m.insert(1, fresh) {
+            Some(s) => s.byte_len().wrap::<u64>(),
+            None => 9,
+        }
+    };
+    let hit = with Quota(0, &mut asked) { m.get_or_insert(2, spare).byte_len().wrap::<u64>() };
+    assert_eq(old, 1);
+    assert_eq(hit, 1);
+    assert_eq(asked, 0);
+    assert_eq(m.get(&1).map(|s| s.byte_len()), Some(3));
+    assert_eq(m.get(&2).map(|s| s.byte_len()), Some(1));
+}
+
+#[test]
+fn a_miss_at_the_limit_grows_or_is_refused_whole() with Alloc, Panic {
+    for which in 0..4 {
+        let m = tens(12);
+        let k = 0;
+        loop {
+            let asked = 0;
+            let made = 0;
+            let got = with Quota(k, &mut asked) { miss(&mut m, which, &mut made) };
+            if got != 0 {
+                assert_eq(got, 120);
+                assert_eq(made, if which >= 2 { 1 } else { 0 });
+                break
+            };
+            assert(asked > k, "the refused allocation was asked for");
+            assert_eq(made, 0);
+            assert_eq(m.capacity(), 12);
+            assert_eq(sum(&m, 12), 660);
+            k += 1;
+        };
+        assert(k >= 2, "the tags and the slots refused in turn");
+        assert_eq(m.capacity(), 24);
+        assert_eq(sum(&m, 13), 780);
+    }
+}
+
+// A map presized to twelve has an entry buffer of exactly twelve, so its thirteenth key needs
+// the table's two buffers and then the entry buffer: refused at each in turn, no `make` runs.
+#[test]
+fn a_refused_entry_runs_no_make() with Alloc, Panic {
+    for which in 2..4 {
+        let m: HashMap<u64, u64> = HashMap::with_capacity(12);
+        for k in 0..12 {
+            let _ = m.insert(k, k *% 10);
+        };
+        let k = 0;
+        loop {
+            let made = 0;
+            let got = with NoResize(k) { miss(&mut m, which, &mut made) };
+            if got != 0 {
+                assert_eq(got, 120);
+                assert_eq(made, 1);
+                break
+            };
+            assert_eq(made, 0);
+            assert_eq(sum(&m, 12), 660);
+            k += 1;
+        };
+        assert(k >= 3, "the tags, the slots and the entries refused in turn");
+        assert_eq(sum(&m, 13), 780);
+    }
+}
+
+#[test]
+fn an_empty_map_grows_on_its_first_key() with Alloc, Panic {
+    for which in 0..4 {
+        let m: HashMap<u64, u64> = HashMap::new();
+        let asked = 0;
+        let made = 0;
+        let got = with Quota(0, &mut asked) { miss(&mut m, which, &mut made) };
+        assert_eq(got, 0);
+        assert(asked > 0, "the table was asked for");
+        assert_eq(made, 0);
+        assert_eq(m.len(), 0);
+        assert_eq(m.capacity(), 0);
+        assert_eq(miss(&mut m, which, &mut made), 120);
+        assert_eq(m.capacity(), 12);
+        assert_eq(m.get(&12).copied(), Some(120));
+    }
+}
+
+// Keys that all hash alike: one tag, one home group, so every probe compares each key on its run.
+struct Same: copy {
+    k: u64,
+}
+
+impl Eq for Same {
+    fn eq(&self, o: &Same) -> Bool {
+        self.k == o.k
+    }
+}
+
+impl Hash for Same {
+    fn hash(&self, h: &mut Hasher) {
+        h.write_u64(7)
+    }
+}
+
+// 24 keys fill a 32-slot table, their run over both groups; hits in either group allocate
+// nothing, and a miss at the end of the run grows the table, its run then in a 64-slot table.
+#[test]
+fn colliding_keys_at_the_limit() with Alloc, Panic {
+    let m: HashMap<Same, u64> = HashMap::new();
+    for k in 0u64..24 {
+        let _ = m.insert(Same { k }, k);
+    };
+    assert_eq(m.capacity(), 24);
+    let asked = 0;
+    let got = with Quota(0, &mut asked) {
+        let a = m.insert(Same { k: 20 }, 200).unwrap_or(0);
+        let b = *m.get_or_insert(Same { k: 2 }, 0);
+        let c = *m.get_or_insert_with(Same { k: 23 }, || 0);
+        let d = *m.get_or_insert_from(&Same { k: 17 }, |x| (*x, 0));
+        a + b + c + d
+    };
+    assert_eq(got, 62);
+    assert_eq(asked, 0);
+    assert_eq(m.capacity(), 24);
+    assert_eq(*m.get_or_insert_with(Same { k: 24 }, || 240), 240);
+    assert_eq(m.capacity(), 48);
+    assert_eq(m.len(), 25);
+    for k in 0u64..25 {
+        let want = if k == 20 { 200 } else if k == 24 { 240 } else { k };
+        assert_eq(m.get(&Same { k }).copied(), Some(want));
+    };
+    for k in 0u64..25 { if k % 3 == 0 { assert(m.remove(&Same { k }).is_some(), "removed") } };
+    for k in 0u64..25 { assert_eq(m.contains_key(&Same { k }), k % 3 != 0) };
+}
+
+#[test]
+fn a_set_at_the_limit() with Alloc, Panic {
+    let s: HashSet<u64> = HashSet::new();
+    for k in 0u64..12 {
+        let _ = s.insert(k);
+    };
+    assert_eq(s.capacity(), 12);
+    let asked = 0;
+    let held = with Quota(0, &mut asked) { if s.insert(5) { 1u64 } else { 2u64 } };
+    assert_eq(held, 2);
+    assert_eq(asked, 0);
+    let refused = with Quota(0, &mut asked) { if s.insert(12) { 1u64 } else { 2u64 } };
+    assert_eq(refused, 0);
+    assert_eq(s.len(), 12);
+    assert(s.insert(12), "a new key");
+    assert_eq(s.capacity(), 24);
+}
+
+fn main() -> u64 with Alloc, Panic {
+    let m = tens(12);
+    let asked = 0;
+    let done = with Quota(0, &mut asked) {
+        for round in 0u64..10 {
+            for k in 0u64..12 {
+                let _ = m.insert(k, k *% 10 +% round);
+            }
+        };
+        1u64
+    };
+    let hits = asked.wrap::<u64>();
+    let before = m.capacity().wrap::<u64>();
+    let _ = m.insert(12, 120);
+    let after = m.capacity().wrap::<u64>();
+    assert_eq(sum(&m, 13), 660 + 12 * 9 + 120);
+    done * 1000000 + hits * 10000 + before * 100 + after
+}
+
+//> outcome: value 1001224
+//> trace:

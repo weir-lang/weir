@@ -283,7 +283,58 @@ pub fn conclude(status: Exit, analysis: Analysis, out: &mut dyn Write, err: &mut
     // A stream that cannot take the rest stays as a normal exit would leave it.
     let _ = (out.flush(), err.flush());
     let _unfreed = analysis;
+    if status == Exit::BrokenPipe {
+        die_by_sigpipe();
+    }
     std::process::exit(i32::from(status.code()))
+}
+
+/// Ends the process by SIGPIPE, its default action given back (Rust's runtime ignores it), as a
+/// C program writing to a pipe nobody reads ends; 141 if the signal returns.
+fn die_by_sigpipe() {
+    #[cfg(unix)]
+    {
+        unsafe extern "C" {
+            // C's `signal(2)` and `raise(3)`.
+            fn signal(signum: i32, handler: usize) -> usize;
+            fn raise(signum: i32) -> i32;
+        }
+        const SIGPIPE: i32 = 13;
+        const SIG_DFL: usize = 0;
+        // SAFETY: both are glibc's, take integers and touch no Rust state; the process ends.
+        unsafe {
+            signal(SIGPIPE, SIG_DFL);
+            raise(SIGPIPE);
+        }
+    }
+}
+
+/// Whether the process started with SIGPIPE ignored (`trap '' PIPE`, a supervisor), which
+/// `weir`'s `main` records before Rust's runtime ignores the signal itself: a pipe nobody reads
+/// is then an ordinary failure, as a C tool's `EPIPE` is (decision 14697).
+static SIGPIPE_IGNORED_AT_START: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Records that the process started with SIGPIPE ignored (`main`, before any command runs).
+pub fn sigpipe_ignored_at_start() {
+    SIGPIPE_IGNORED_AT_START.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The status of a run that ended `exit` once writing its output failed with `e` (decision
+/// 14690): a run that would end 0 fails, by SIGPIPE for a pipe nobody reads (`conclude`) unless
+/// the process started with SIGPIPE ignored, else as a halt naming the error on stderr, as a
+/// native binary's root does; any other status stands.
+fn lost_output(e: &std::io::Error, exit: Exit, err: &mut dyn Write) -> Exit {
+    if exit.code() != 0 {
+        return exit;
+    }
+    if e.kind() == std::io::ErrorKind::BrokenPipe
+        && !SIGPIPE_IGNORED_AT_START.load(std::sync::atomic::Ordering::Relaxed)
+    {
+        return Exit::BrokenPipe;
+    }
+    let _ = writeln!(err, "weir: standard output: {e}");
+    Exit::Failed
 }
 
 /// What a command printed, stdout and stderr in the order it wrote them, as a terminal shows
@@ -527,8 +578,11 @@ fn command(
                 Gate::Checked => Some("weir build -O"),
                 Gate::Unchecked => None,
             };
-            let _ = writeln!(out, "{}", sources.show(&interp::Compiled(&r, compiled)));
-            r.exit_code()
+            let shown = writeln!(out, "{}", sources.show(&interp::Compiled(&r, compiled)));
+            match shown.and_then(|()| out.flush()) {
+                Ok(()) => r.exit_code(),
+                Err(e) => lost_output(&e, r.exit_code(), err),
+            }
         }
         Command::Explore {
             gate,

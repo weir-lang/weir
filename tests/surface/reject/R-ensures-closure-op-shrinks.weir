@@ -1,0 +1,46 @@
+// surface-only R-ensures-closure-op-shrinks ❌ R-EnsureFact clause 3 × R-OverflowFact clause 12: a closure literal performing `cut`, and a function named as the argument doing so, run `Cutter`'s clause, which truncates the buffer its state borrows; `below`'s `result < n` holds, but nothing ties `n` to `v.len` past the `with`, so `v[i]` is refused; run unchecked, it fires `fact`
+//~ ERROR R-EntryFact @30
+//~ ERROR R-EntryFact @37
+//~ UNCHECKED violation fact
+use std::buf::{Buf};
+
+effect Cut {
+    fn cut();
+}
+
+handler Cutter(b: &mut Buf<Int>) for Cut with Free {
+    fn cut() {
+        self.b.truncate(0)
+    }
+}
+
+fn below(n: usize, f: fn() -> Unit) -> usize requires 0 < n ensures result < n {
+    f();
+    n - 1
+}
+
+fn shrink() with Cut {
+    cut()
+}
+
+fn lit(v: &mut Buf<Int>) -> Int with Free {
+    let n = v.len();
+    if n == 0 { return 0 };
+    let i = with Cutter(&mut *v) { below(n, || cut()) };
+    v[i]
+}
+
+fn named(v: &mut Buf<Int>) -> Int with Free {
+    let n = v.len();
+    if n == 0 { return 0 };
+    let i = with Cutter(&mut *v) { below(n, shrink) };
+    v[i]
+}
+
+fn main() -> Int with Alloc, Free {
+    let v: Buf<Int> = Buf::new();
+    v.push(10);
+    let a = lit(&mut v);
+    v.push(10);
+    a +% named(&mut v)
+}

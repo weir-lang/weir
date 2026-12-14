@@ -39,6 +39,8 @@ mod simd;
 mod stack;
 #[path = "native/startup.rs"]
 mod startup;
+#[path = "native/stdout.rs"]
+mod stdout;
 #[path = "native/toolchain.rs"]
 mod toolchain;
 #[allow(dead_code)] // tests/unicode.rs uses the rest
@@ -931,6 +933,30 @@ fn homed_literal_drop_differential() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/native/homed_literal_drop.weir");
     let src = std::fs::read_to_string(&path).expect("read case");
     inside("homed_literal_drop.weir", &file_analysis(&path, &src));
+}
+
+/// Owning iteration under a user `Alloc` handler (`tests/native/alloc_handler_owning_iter.weir`):
+/// the canonical `Iterator` of a `Buf`'s, a `HashMap`'s and a `Deque`'s owning iterator, bare,
+/// through `filter`, `map`, `fold` and `extend`, dropped partly consumed and left by `break`,
+/// takes the handler as its row's `Free` (`Alloc : Free`) under a tracing, an aborting and a
+/// `resize`-declining handler. Lowering found that `Free` only in the root's or an arena's
+/// `Alloc` and refused the program, "`canon …` without `Free`" (docs/research/selfhost.md
+/// gap 34).
+#[test]
+fn alloc_handler_owning_iter_differential() {
+    let path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/native/alloc_handler_owning_iter.weir");
+    let src = std::fs::read_to_string(&path).expect("read case");
+    let inside = inside(
+        "alloc_handler_owning_iter.weir",
+        &file_analysis(&path, &src),
+    );
+    let out = Bin::compile(&inside.ir, BuildOpts::O0).run(Device::Sim, &[]);
+    let got = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        got.starts_with("outcome: value 1891007579\n"),
+        "as `weir run`: {got}"
+    );
 }
 
 /// Derived impls (comptime C2, systems.md §12.8, §12.13): `canon` installations as static
@@ -7147,6 +7173,67 @@ fn closure_cap_handed_on_by_recursion() {
     }
 }
 
+/// A generic function whose callback's row names declared effects (a `raise` and a `tail`
+/// one), handed a fresh callback by code its own callback calls, one to four deep, as a literal,
+/// a function item and a let-bound closure, and through recursion in the generic
+/// (`tests/native/callback_declared_row_nested.weir`): every call is specialised to its literal.
+/// `LowerCtx::specialises` refused once the generic was on the lowering stack twice and the
+/// literal new since its last entry, so from the third level the literal's value, a stub, was
+/// called indirectly and the binary halted where `weir run` answers (docs/research/selfhost.md
+/// gap 32).
+#[test]
+fn callback_declared_row_nested_differential() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/native/callback_declared_row_nested.weir");
+    let src = std::fs::read_to_string(&path).expect("read case");
+    let inside = inside(
+        "callback_declared_row_nested.weir",
+        &file_analysis(&path, &src),
+    );
+    let out = Bin::compile(&inside.ir, BuildOpts::O0).run(Device::Sim, &[]);
+    let got = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(got, "outcome: value -95436667\ntrace: \n", "as `weir run`");
+}
+
+/// Decision 1780's growth still ends the build: literals capturing the callback their generic
+/// was handed, through recursion in it (`tests/native/callback_capturing_grows.weir`), leave
+/// one instance unspecialised, and its indirect call of a literal with a declared effect's
+/// capability parameter is refused as the IR is emitted, before any optimisation level applies.
+/// The call passed a root `Panic` as its site, a `Str` where the literal's function takes a
+/// `Ptr`, so the refusal's signature test missed it and the binary halted where `weir run`
+/// answers.
+#[test]
+fn callback_capturing_grows_refused() {
+    let path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/native/callback_capturing_grows.weir");
+    let src = std::fs::read_to_string(&path).expect("read case");
+    match differential("callback_capturing_grows.weir", &file_analysis(&path, &src)) {
+        Ok(Diff::Outside(o)) => assert_eq!(
+            o.what,
+            "an indirect call of a closure with capability parameters"
+        ),
+        d => panic!("expected outside the slice: {d:?}"),
+    }
+}
+
+/// Callbacks of three types differing only in their row's effect (`Panic`, `Fatal`, an arena's
+/// `Alloc`), each reaching an unspecialised instance's indirect call through literals capturing
+/// it (`tests/native/callback_effects_distinct.weir`): the calls share one signature, every
+/// capability a `Ptr`, and the refusal of a call supplying what a literal's function does not
+/// run as took each to reach the others' literals and refused the program (the `Panic` and
+/// `Fatal` pair only once a root `Panic` passed as a `Ptr` there). A call reaches only literals
+/// of its own callback type, effects included.
+#[test]
+fn callback_effects_distinct_differential() {
+    let path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/native/callback_effects_distinct.weir");
+    let src = std::fs::read_to_string(&path).expect("read case");
+    inside(
+        "callback_effects_distinct.weir",
+        &file_analysis(&path, &src),
+    );
+}
+
 const RECURSIVE_GUARD: &str = r#"
 handler CatchPanic<T: linear> for Panic { raise panic(m: Str) { event(m); Err<T, Str>(m) } }
 fn guard(f: fn[p: Panic]() -> Int, n: Int) -> Int {
@@ -8446,7 +8533,7 @@ fn durable_demo_resumes_natively_and_replays_the_explored_failure() {
             "crash run on {device:?}"
         );
         assert!(
-            home.join("checkout.journal").exists(),
+            home.join("journal-00000000000000000017").exists(),
             "{device:?}: no journal left"
         );
         assert_eq!(
@@ -8455,7 +8542,7 @@ fn durable_demo_resumes_natively_and_replays_the_explored_failure() {
             "resumed run on {device:?}"
         );
         assert!(
-            !home.join("checkout.journal").exists(),
+            !home.join("journal-00000000000000000017").exists(),
             "{device:?}: journal kept"
         );
     }
@@ -8484,11 +8571,12 @@ fn durable_record_limit_real_backends() {
     let src = std::fs::read_to_string(&path).expect("read durable_record_limit.weir");
     let bin = Bin::of(&file_analysis(&path, &src), O2);
     let halt = "durable: a record over MAX_RECORD (16 MiB) cannot be journaled";
-    let want = format!("outcome: halt \"{halt}\" at 21:13\ntrace: 16 MiB replays, fatal:{halt}\n");
+    let want = format!("outcome: halt \"{halt}\" at 20:13\ntrace: 16 MiB replays, fatal:{halt}\n");
     let after = |dir: &Path| {
-        let over = std::fs::metadata(dir.join("over")).expect("the journal `over` was created");
+        let over = std::fs::metadata(dir.join("journal-18446744073709551615"))
+            .expect("the journal for u64::MAX was created");
         assert_eq!(over.len(), 0, "the record over the limit was written");
-        assert!(!dir.join("at").exists(), "the journal `at` was not removed");
+        assert!(!dir.join("journal-00000000000000000000").exists());
     };
     run_real_backends_in(&bin, &[], &[], |_| {}, &want, after);
 }
@@ -9981,6 +10069,22 @@ fn wc_example_real_backends() {
     let src = std::fs::read_to_string(&path).expect("read wc.weir");
     let bin = Bin::of(&file_analysis(&path, &src), O0);
     let dir = Scratch::new("native-wc");
+    // A single word spans several reads, with a non-UTF8 byte in its last chunk.
+    let mut input = vec![b'x'; 65536];
+    input.extend_from_slice(b"\xff y\nz");
+    for device in REAL_BACKENDS {
+        if refused(device) {
+            continue;
+        }
+        let out = output_fed(
+            Command::new(&bin.path)
+                .current_dir(dir.path())
+                .env("WEIR_DEVICE", device.name()),
+            &input,
+        );
+        assert!(out.status.success(), "{device:?}: {out:?}");
+        assert_eq!(out.stdout, b"      1       3   65541\n", "{device:?}");
+    }
     std::fs::write(dir.join("a.txt"), "one\ntwo\n").expect("write a.txt");
     std::fs::write(dir.join("b.txt"), "three  four\tfive\n").expect("write b.txt");
     std::fs::create_dir(dir.join("sub")).expect("mkdir sub");
@@ -10390,17 +10494,29 @@ fn main() -> Int with Sys, Alloc, Panic {
     }
 }
 
-/// Decision 556: an outcome printed to a closed pipe ends the process normally, where
-/// SIGPIPE killed it (`std::process::Command` starts the child with the default disposition).
+/// Decisions 556 and 14690: an outcome report lost to a closed pipe ends the process by SIGPIPE,
+/// never as a success, though the runtime ignores SIGPIPE for its devices' pipes and sockets; a
+/// run printing nothing ends normally (`std::process::Command` starts the child with the default
+/// disposition).
 #[test]
-fn closed_stdout_ends_without_signal() {
-    let bin = Bin::build("fn main() -> Int { 7 }", O0);
-    let mut child = (bin.command(Device::Sim, None).stdout(Stdio::piped()))
-        .spawn()
-        .expect("spawn");
-    drop(child.stdout.take());
-    let status = child.wait().expect("wait");
-    assert!(status.success(), "{status}");
+fn closed_stdout_ends_by_sigpipe_only_when_output_is_lost() {
+    use std::os::unix::process::ExitStatusExt;
+    let ended = |src: &str, report: bool| {
+        let bin = Bin::build(src, O0);
+        let mut cmd = Command::new(&bin.path);
+        cmd.env("WEIR_DEVICE", "sim");
+        if report {
+            cmd.rt(&["--report"]);
+        }
+        // The reader is gone before the process starts.
+        let (reader, writer) = std::io::pipe().expect("pipe");
+        drop(reader);
+        let mut child = cmd.stdout(writer).spawn().expect("spawn");
+        child.wait().expect("wait")
+    };
+    assert_eq!(ended("fn main() -> Int { 7 }", true).signal(), Some(13));
+    let quiet = ended("fn main() -> Int { 7 }", false);
+    assert!(quiet.success(), "{quiet}");
 }
 
 /// `axpy` over two views (decision 3856).

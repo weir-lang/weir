@@ -665,6 +665,67 @@ impl<'p> Checker<'p> {
             .may_write_through(&erase_params_but(declared, named))
     }
 
+    /// Whether callee `f` may hand back what it is given for its parameter `i` (R-Footprint
+    /// clause 10): a parameter not declared as a shared borrow, which hands on no `&mut`
+    /// (W-Type clause 15), whose declared type names a type parameter and is one the callee
+    /// sees only at its own type parameters (`opaque`), when its result's declared type names
+    /// one of those type parameters or holds code (`holds_code`: a continuation or queue may
+    /// hold the value), or another parameter's declared type names one where the callee may
+    /// store a value of it (`has_mut_borrow`, through fields, payloads and boxes). One declared
+    /// as a borrow or handle (`&`, `&mut`, `Ref`, `Rc`, `Gen`) is read with parameter `i`'s
+    /// type parameters holding borrows and the others `copy`; one passed by value, a `Box`
+    /// included, with every type parameter `copy`, so it counts only through an `&mut`, or an
+    /// `&` reaching a `Mutex` payload, that it holds of its own: what it holds by value dies
+    /// in the callee or leaves in its result, and nothing stores a value that may hold a
+    /// borrow through a handle it holds (R-Store clause 2 refuses an `&mut` into `Ref` or `Rc`
+    /// storage that can hold one, clause 3 a store into a node of a region whose owner the
+    /// callee does not bind). The callee writes through no such value, but whatever `&mut`
+    /// the caller instantiates it with then leaves the call in a value the caller holds, so
+    /// the call hands it on as a copy of it is (clause 2). The cheap tests run first: a
+    /// monomorphic callee's parameter names no type parameter.
+    pub(super) fn hands_back(&self, f: &Callee<'_>, named: &[String], i: usize) -> bool {
+        // An `&mut` parameter is never `opaque`: it may be written through.
+        let Some(p) = (f.params.get(i)).filter(|p| !matches!(p.ty, Ty::Borrow(..))) else {
+            return false;
+        };
+        let mut own = Vec::new();
+        super::tywalk::ty_params(&p.ty, &mut own);
+        if own.is_empty() {
+            return false;
+        }
+        let names = |t: &Ty| super::tywalk::names_ty_param(t, &own);
+        let ret = names(f.ret) || self.idx.holds_code(f.ret);
+        let mut stores = (f.params.iter().enumerate())
+            .filter(|&(j, q)| j != i && names(&q.ty))
+            .peekable();
+        if (!ret && stores.peek().is_none()) || !self.opaque(&p.ty, named) {
+            return false;
+        }
+        if ret {
+            return true;
+        }
+        let bounds = |held: bool| -> Vec<TypeParam> {
+            (f.tparams.iter())
+                .map(|tp| {
+                    let mut tp = tp.clone();
+                    tp.bound.copy |= !held || !own.contains(&tp.name);
+                    tp.bound.kept = false;
+                    tp
+                })
+                .collect()
+        };
+        let (mut behind, mut by_value) = (None, None);
+        stores.any(|(_, q)| {
+            let tps = match q.ty {
+                Ty::Borrow(..) | Ty::RRef(..) | Ty::Rc(..) | Ty::Gen(..) => {
+                    behind.get_or_insert_with(|| bounds(true))
+                }
+                _ => by_value.get_or_insert_with(|| bounds(false)),
+            };
+            self.idx.has_mut_borrow_with(&q.ty, (&tps[..]).into())
+        })
+    }
+
     /// An assignment to place `place` of `rhs`: forgets the terms it may change, then records
     /// the field it writes, when that is a term. (An integer local is `bind_fact`'s.)
     pub(super) fn assign_place_fact(&self, ctx: &Ctx, flow: &mut Flow, place: &Expr, rhs: &Expr) {
@@ -2457,6 +2518,26 @@ impl<'p> Checker<'p> {
         Some(p.ghosts.clone())
     }
 
+    /// R-EnsureFact clause 4 at `with` `site` of handler `handler` and body `body`: where every
+    /// op of its effect is `tail`, no clause value, `abort` or `raise` clause reaches the `with`,
+    /// whose value is its body's tail, so it carries the subjects of that tail (a call, a `?`
+    /// `match` or such a `with`, through block tails); else none. The atoms name ghosts alone,
+    /// which nothing run since writes.
+    pub(super) fn with_subjects(&self, ctx: &mut Ctx, site: ExprId, handler: &str, body: &Block) {
+        let tail_only = (self.idx.handler(handler))
+            .and_then(|h| self.idx.effect_decl(&h.effect))
+            .is_some_and(|e| e.ops.iter().all(|o| o.kind == Kind::Tail));
+        let mut tail = body.tail.as_deref();
+        while let Some(ExprKind::Block(b)) = tail.map(|t| &t.kind) {
+            tail = b.tail.as_deref();
+        }
+        let carried = (tail.filter(|_| tail_only)).and_then(|t| ctx.subjects.get(&t.id).cloned());
+        match carried {
+            Some(ss) => ctx.subjects.insert(site, ss),
+            None => ctx.subjects.remove(&site),
+        };
+    }
+
     /// The subject of variant `variant` (`None`: the result) a value `e` carries (R-EnsureFact
     /// clauses 4, 5): that of `e`'s own call, or, for a local a `let` bound to such a call, that
     /// of that call while each of its terms in the local still equals its ghost, so nothing
@@ -2927,7 +3008,9 @@ impl<'p> Checker<'p> {
     }
 
     /// The length of the view `e` makes of an array, `array_view(a)` or `array_view_mut(a)`: the
-    /// array's (R-Array). `None` for any other value.
+    /// array's (R-Array); of a byte range `slice(b, c, hi)` or `slice_mut(b, c, hi)` from a
+    /// constant `c` whose operands write nothing, `hi − c` (`&a[..]`, R-Bytes: a `lo` naming a
+    /// term would make it three terms). `None` for any other value.
     pub(super) fn view_len(&self, ctx: &Ctx, flow: &Flow, e: &Expr) -> Option<Affine> {
         let e = match &e.kind {
             ExprKind::Block(b) => transparent_tail(b)?,
@@ -2938,6 +3021,12 @@ impl<'p> Checker<'p> {
         };
         match (Builtin::from_name(callee)?, &args[..]) {
             (Builtin::Array(ArrayOp::View | ArrayOp::ViewMut), [a]) => self.len_term(ctx, flow, a),
+            (Builtin::Bytes(BytesOp::Slice | BytesOp::SliceMut), [b, lo, hi])
+                if self.inert(ctx, b) && self.inert(ctx, lo) && self.inert(ctx, hi) =>
+            {
+                let lo = self.affine_of(ctx, flow, lo).filter(|a| a.term.is_none())?;
+                Some(self.affine_of(ctx, flow, hi)?.plus(-lo.offset))
+            }
             _ => None,
         }
     }
@@ -2963,7 +3052,8 @@ impl<'p> Checker<'p> {
     }
 
     /// Whether evaluating `e` writes nothing: it runs no code but built-ins that leave fields
-    /// and calls that change no term (`call_writes_nothing`).
+    /// and calls that change no term (`call_writes_nothing`), and makes no closure that lends
+    /// a place.
     pub(super) fn inert(&self, ctx: &Ctx, e: &Expr) -> bool {
         match &e.kind {
             _ if e.is_literal() => true,
@@ -2978,6 +3068,9 @@ impl<'p> Checker<'p> {
             ExprKind::StructLit(_, _, fields) => fields.iter().all(|f| self.inert(ctx, &f.value)),
             ExprKind::ArrayLit(es) => es.iter().all(|e| self.inert(ctx, e)),
             ExprKind::Block(b) => self.inert_block(ctx, b),
+            // Making a closure runs nothing: it writes what it lends where it is made, the
+            // outer places its body assigns or borrows mutably (R-OverflowFact clause 11).
+            ExprKind::Closure { .. } => free_writes_of(e).is_empty(),
             // The surface's `!`, `!=`, `&&` and `||`.
             ExprKind::If(c, t, e) => {
                 self.inert(ctx, c) && self.inert_block(ctx, t) && self.inert_block(ctx, e)
@@ -3613,8 +3706,13 @@ impl Ctx {
             e = b;
         }
         fields.reverse();
-        // A `match` that stands for a payload binds one (`Checker::check_match`, the `?`).
-        let (ExprKind::Call { .. } | ExprKind::Perform { .. } | ExprKind::Match { .. }) = e.kind
+        // A `match` that stands for a payload binds one (`Checker::check_match`, the `?`), and
+        // a `with` evaluating to such a value carries it (`Checker::with_subjects`).
+        let (ExprKind::Call { .. }
+        | ExprKind::Perform { .. }
+        | ExprKind::Match { .. }
+        | ExprKind::With { .. }
+        | ExprKind::WithCanon { .. }) = e.kind
         else {
             return None;
         };

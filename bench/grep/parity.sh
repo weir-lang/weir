@@ -387,5 +387,49 @@ for files in n1 n2 n0 d "n2 d" "n1 n2 n0" "n1 n2 n0 d"; do
     done
 done
 
+# A standard output that fails (decision 14690), as ripgrep 16.0.0 has it: matches into a pipe
+# whose reader has gone stop each tool quietly, the one file's output unfinished, so status 1;
+# into `/dev/full` each says so and exits 2, ripgrep's words adding the file's path and the
+# errno, which wgrep's leave out. RG must be ripgrep itself: a shell's `rg` may be a builtin.
+python3 -c "open('$DIR/binary/many', 'w').write('a line fn here\n' * 200000)"
+failed() {
+    local rc
+    # The tool's own status in `tool | head -1`, written by the group rather than the pipeline.
+    (cd "$DIR/binary" && { "$@" many </dev/null && rc=0 || rc=$?; echo "$rc" >"$DIR/pipe.rc"; } | head -1 >/dev/null)
+    echo "pipe status $(cat "$DIR/pipe.rc")"
+    (cd "$DIR/binary" && "$@" many >/dev/full 2>"$DIR/full.err" </dev/null) && rc=0 || rc=$?
+    echo "full status $rc: $(sed -E 's/^(rg|wgrep): //; s/^many: //; s/ \(os error [0-9]+\)$//' "$DIR/full.err")"
+}
+want=$(failed "$RG" "${RGFLAGS[@]}" 'fn ')
+got=$(failed "$WGREP" 'fn ')
+if [ "$want" != "$got" ]; then
+    echo "parity: a failed standard output: wgrep differs from rg"
+    diff <(echo "$want") <(echo "$got") || true
+    status=1
+fi
+
+# Into a pipe whose reader has gone, what counts as matched (decision 14698): ripgrep's parallel
+# search, on more than one thread and not of one PATH that is a file, counts a file whose output
+# was lost, its single-threaded search does not; a message printed (a PATH not there) makes the
+# status 2 whatever matched (decision 14699). `d2` is a directory holding a copy of `many`.
+mkdir -p "$DIR/binary/d2"
+cp "$DIR/binary/many" "$DIR/binary/d2/many"
+piped() {
+    local rc
+    (cd "$DIR/binary" && { "$@" </dev/null 2>/dev/null && rc=0 || rc=$?; echo "$rc" >"$DIR/pipe.rc"; } | head -1 >/dev/null)
+    cat "$DIR/pipe.rc"
+}
+for args in "-j2 d2" "-j1 d2" "-j2 many" "-j2 many d2" "-j1 many d2" "-j2 no-such-path d2" \
+    "-j1 no-such-path many"; do
+    # shellcheck disable=SC2086
+    want=$(piped "$RG" "${RGFLAGS[@]}" 'fn ' $args)
+    # shellcheck disable=SC2086
+    got=$(piped "$WGREP" 'fn ' $args)
+    if [ "$want" != "$got" ]; then
+        echo "parity: a closed pipe, $args: wgrep's status $got, rg's $want"
+        status=1
+    fi
+done
+
 [ "$status" = 0 ] && echo "parity: wgrep prints what rg prints on every tree, start and mode"
 exit "$status"

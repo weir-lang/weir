@@ -685,12 +685,15 @@ struct Permits {
 }
 
 /// A count of permits bounding how many tasks do something at once, as tokio's `Semaphore`:
-/// [`Semaphore::acquire`] takes a permit, waiting while none is free, [`Semaphore::release`]
-/// gives it back, and [`Semaphore::with_permit`] runs a function holding one. Waiting tasks are
-/// served oldest first: a release hands its permit straight to the oldest, so a task that comes
-/// later cannot take it first. A task cancelled while it waits takes no permit with it: its
-/// cleanup leaves the queue, or passes on the permit a release handed it. Built over the
-/// executor's keys, as `Notify` is; it lives in a region `r`, where its wait queue grows.
+/// [`Semaphore::acquire_permit`] takes a permit, waiting while none is free, and answers it as a
+/// [`Permit`], which the checker makes every path give back; [`Semaphore::with_permit`] runs a
+/// function holding one. [`Semaphore::acquire`] and [`Semaphore::release`] are the same two
+/// steps with nothing held between them, for a permit that one task takes and another gives
+/// back. Waiting tasks are served oldest first: a release hands its permit straight to the
+/// oldest, so a task that comes later cannot take it first. A task cancelled while it waits
+/// takes no permit with it: its cleanup leaves the queue, or passes on the permit a release
+/// handed it. Built over the executor's keys, as `Notify` is; it lives in a region `r`, where
+/// its wait queue grows.
 pub struct Semaphore {
     state: Mutex<Permits>,
 }
@@ -735,6 +738,57 @@ impl<r> Semaphore in r {
         }
     }
 
+    /// Takes a permit as [`Semaphore::acquire`] does, waiting while none is free, and answers it
+    /// as a [`Permit`] borrowing the semaphore, which [`Permit::release`] gives back. The permit
+    /// may be held across waits; an abort past it releases it.
+    ///
+    /// Three tasks on one worker, one permit: `a` holds it across a yield while `b` and `c` wait
+    /// for it, each handed it in turn as the one before gives it back; `c` fails while it holds
+    /// it, and its error exit gives it back:
+    ///
+    /// ```weir
+    /// use std::sync::{Semaphore};
+    /// use std::task::{Pool, Tasks};
+    ///
+    /// fn hold(s: &Semaphore, name: Str) with Tasks, Lock portable, Alloc portable {
+    ///     let p = s.acquire_permit();
+    ///     yield_now();
+    ///     event(name);
+    ///     p.release()
+    /// }
+    ///
+    /// fn fail(s: &Semaphore) -> Result<Int, Str> with Tasks, Lock portable, Alloc portable {
+    ///     let p = s.acquire_permit();
+    ///     let n: Result<Int, Str> = Err("c fails");
+    ///     let v = n?;
+    ///     p.release();
+    ///     Ok(v)
+    /// }
+    ///
+    /// fn main() -> usize with Alloc, Lock, Reactor, Sys, Threads {
+    ///     let s: Semaphore = Semaphore::new(1);
+    ///     with Pool(slots(), 1, atomic(false)) {
+    ///         spawn(|| hold(&s, "a"));
+    ///         spawn(|| hold(&s, "b"));
+    ///         spawn(|| { if let Err(m) = fail(&s) { event(m) } })
+    ///     };
+    ///     s.available_permits()
+    /// }
+    ///
+    /// //> outcome: value 1
+    /// //> trace: a, b, c fails
+    /// ```
+    pub fn acquire_permit(&self) -> Permit in r with Tasks, Lock portable, Alloc in r portable {
+        self.acquire();
+        Permit { sem: self }
+    }
+
+    /// Takes a permit as [`Semaphore::try_acquire`] does, if one is free now, and answers it as
+    /// a [`Permit`]; `None` when none is. Never waits.
+    pub fn try_acquire_permit(&self) -> Option<Permit in r> with Lock {
+        if self.try_acquire() { Some(Permit { sem: self }) } else { None }
+    }
+
     /// Takes a permit if one is free now: whether it did. Never waits.
     pub fn try_acquire(&self) -> Bool with Lock {
         self.state.with_lock(|s| {
@@ -769,8 +823,8 @@ impl<r> Semaphore in r {
     }
 
     /// Runs `f` holding a permit, and answers what it answered: takes one as
-    /// [`Semaphore::acquire`] does, runs `f`, and releases it, on an abort out of `f` too (a
-    /// panic, a cancelled wait), so no permit is lost. `f` and what it performs (`F::E`) are
+    /// [`Semaphore::acquire_permit`] does, runs `f`, and releases it, on an abort out of `f` too
+    /// (a panic, a cancelled wait), so no permit is lost. `f` and what it performs (`F::E`) are
     /// held across the wait, so they may move between threads (`portable`).
     pub fn with_permit<R: portable, F: Fn() -> R + portable>(&self, f: F) -> R with
         Tasks,
@@ -778,9 +832,9 @@ impl<r> Semaphore in r {
         Alloc in r portable,
         F::E portable,
     {
-        self.acquire();
-        let v = f() on_abort { self.release() };
-        self.release();
+        let p = self.acquire_permit();
+        let v = f();
+        p.release();
         v
     }
 
@@ -802,4 +856,53 @@ impl<r> Semaphore in r {
         });
         if !queued { self.release() }
     }
+}
+
+/// A permit taken from a [`Semaphore`], which goes back to it: [`Semaphore::acquire_permit`]
+/// and [`Semaphore::try_acquire_permit`] answer one, [`Permit::release`] gives it back. It is
+/// `linear`, so `weir check` refuses a path that ends normally with the permit neither released
+/// nor given to a callee that consumes it (R-Linear), and an abort past a live permit (a panic,
+/// a wait the executor cancels) or an error exit by `?` releases it, once, with the `Tasks` and
+/// `Lock` in scope there. It may be held across waits, which may move it to another thread. It
+/// borrows the semaphore, so the semaphore outlives it. [`Permit::forget`] gives the permit up
+/// for good, as tokio's `forget`: the semaphore has one fewer.
+///
+/// A path that returns early without releasing, refused:
+///
+/// ```weir error R-Linear
+/// use std::sync::{Semaphore};
+/// use std::task::{Tasks};
+///
+/// fn first(s: &Semaphore, skip: Bool) -> Int with Tasks, Lock portable, Alloc portable {
+///     let p = s.acquire_permit();
+///     if skip { return 0 };
+///     p.release();
+///     1
+/// }
+///
+/// fn main() {}
+/// ```
+#[on_abort = release_permit]
+pub struct Permit: linear {
+    sem: &Semaphore,
+}
+
+impl<r> Permit in r {
+    /// Gives the permit back to its semaphore, as [`Semaphore::release`] does: to the oldest
+    /// waiting task, which it wakes, or else to the free count. Never waits.
+    pub fn release(self) with Tasks, Lock portable {
+        let Permit { sem } = self;
+        sem.release()
+    }
+
+    /// Gives the permit up for good: it never goes back, so the semaphore has one fewer
+    /// (tokio's `SemaphorePermit::forget`). Performs nothing.
+    pub fn forget(self) {
+        discard self
+    }
+}
+
+// `Permit`'s canonical abort consumer: an abort past a live permit gives it back.
+fn release_permit<r>(p: Permit in r) with Tasks, Lock portable {
+    p.release()
 }

@@ -1,0 +1,116 @@
+// A generic function taking a callback whose row names declared effects, a `raise` one and a
+// `tail` one, handed a fresh callback by code its own callback calls, one to four deep: a
+// literal, a function item, a let-bound closure, and recursion through the generic. Native
+// lowering specialised the innermost call to its literal only while the generic was on the
+// lowering stack once, so from the third level the literal's value, a stub, was called
+// indirectly and the binary halted "a closure with capability parameters called indirectly".
+use std::buf::{Buf};
+
+effect Diag {
+    raise fn stop() -> !;
+}
+
+effect Note {
+    tail fn note(i: usize) -> usize;
+}
+
+handler Report for Diag -> Int {
+    fn stop() {
+        -1
+    }
+}
+
+handler Scale(k: usize) for Note {
+    tail fn note(i: usize) {
+        i *% self.k
+    }
+}
+
+fn list<T: owned + drops {Alloc}>(
+    n: usize,
+    f: (fn(usize) -> T with Alloc, Panic {panic: terminal}, Diag any, Note),
+) -> Buf<T> with Alloc, Panic, Diag, Note {
+    let v: Buf<T> = Buf::new();
+    for i in 0..n { v.push(f(i)) };
+    v
+}
+
+fn leaf(i: usize) -> usize with Panic, Diag, Note {
+    if i == 99 { stop() };
+    note(i) + 1
+}
+
+fn l2(i: usize) -> usize with Alloc, Panic, Diag, Note {
+    list(2, |j| leaf(j)).len() + note(i)
+}
+
+fn l3(i: usize) -> usize with Alloc, Panic, Diag, Note {
+    list(2, |j| l2(j)).len() + note(i)
+}
+
+fn l4(i: usize) -> usize with Alloc, Panic, Diag, Note {
+    list(2, |j| l3(j)).len() + note(i)
+}
+
+// Three deep, the innermost callback stopping at the second element of the outermost.
+fn stops(i: usize) -> usize with Alloc, Panic, Diag, Note {
+    list(2, |j| leaf(j + i * 99)).len() + i
+}
+
+fn item2(i: usize) -> usize with Alloc, Panic, Diag, Note {
+    list(2, leaf).len() + note(i)
+}
+
+fn item3(i: usize) -> usize with Alloc, Panic, Diag, Note {
+    list(2, item2).len() + i
+}
+
+fn bound2(i: usize) -> usize with Alloc, Panic, Diag, Note {
+    let g: (fn(usize) -> usize with Alloc, Panic {panic: terminal}, Diag any, Note) = |j| leaf(j);
+    list(2, g).len() + note(i)
+}
+
+fn bound3(i: usize) -> usize with Alloc, Panic, Diag, Note {
+    let g: (fn(usize) -> usize with Alloc, Panic {panic: terminal}, Diag any, Note) = |j| bound2(j);
+    list(2, g).len() + i
+}
+
+// Recursion through the generic: a literal not capturing the callback, the callback passed on,
+// and the generic handed a literal calling the recursion.
+fn walk(
+    n: usize,
+    f: (fn(usize) -> usize with Alloc, Panic {panic: terminal}, Diag any, Note),
+) -> usize with Alloc, Panic, Diag, Note {
+    if n == 0 { return f(0) };
+    let a = walk(n - 1, |j| leaf(j + 1));
+    let b = walk(n - 1, f);
+    let v = list(2, |j| walk(n - 1, |k| leaf(k + j)));
+    a + b + v.len()
+}
+
+fn ping(n: usize) -> usize with Alloc, Panic, Diag, Note {
+    if n == 0 { return leaf(1) };
+    list(2, |j| pong(n - 1 + j)).len() + note(n)
+}
+
+fn pong(n: usize) -> usize with Alloc, Panic, Diag, Note {
+    if n == 0 { return leaf(2) };
+    list(1, |j| ping(n - 1 + j)).len() + n
+}
+
+fn depths() -> usize with Alloc, Panic, Diag, Note {
+    let one = list(3, |j| leaf(j)).len();
+    let two = list(3, |j| l2(j)).len();
+    let three = list(3, |j| l3(j)).len();
+    let four = list(3, |j| l4(j)).len();
+    let forms = list(3, item3).len() + list(3, |j| bound3(j)).len();
+    let mutual = list(2, |j| ping(j + 4)).len();
+    let rec = walk(3, |j| leaf(j)) + mutual;
+    one + two * 10 + three * 100 + four * 1000 + forms * 10000 + rec * 100000
+}
+
+fn main() -> Int with Alloc, Panic {
+    let stopped = with Report { with Scale(3) { list(3, |j| stops(j)).len().wrap::<Int>() } };
+    let ran = with Report { with Scale(3) { depths().wrap::<Int>() } };
+    stopped * 100000000 + ran
+}

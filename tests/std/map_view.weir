@@ -1,0 +1,439 @@
+// `HashMap` and `HashSet` looked up by a key's `std::cmp::KeyView`: `String` keys by a `&[u8]`, a
+// `Str`'s bytes and a `Utf8View`'s, `Buf<u8>` keys by a `&[u8]`, and a struct key by a
+// `(u32, &[u8])` view of its own, on hits and misses, among keys that all hash alike and after
+// the table grew. Each std impl's `hash_view` feeds the words its `hash` does (the finished hashes
+// equal under one seed, over empty, one-byte, word-edge, long and non-ASCII bytes); a user impl
+// that breaks that contract only misses. Under `Quota(0)`, which refuses every allocation, a
+// lookup, an update and a `get_or_insert_view` hit by view allocate nothing, and a miss refused
+// at the load limit runs no `make` and leaves the map as it was.
+use std::buf::{Buf};
+use std::cmp::{Eq, Hash, Hasher, KeyView};
+use std::map::{HashMap};
+use std::set::{HashSet};
+use std::string::{String, Utf8View};
+use std::test::{assert, assert_eq};
+
+// Grants `left` allocations and declines every `resize`, so a buffer that grows asks `alloc`.
+handler NoResize(mut left: Int) for Alloc in up with up: Alloc {
+    fallible fn alloc(l: Layout) {
+        if self.left == 0 {
+            abort(0u64)
+        } else {
+            self.left -%= 1;
+            up.alloc(l)
+        }
+    }
+    fn free(p: Mem) {
+        up.free(p)
+    }
+    fn resize(_p: &mut Mem, _l: Layout) {}
+}
+
+// Grants `left` allocations and aborts the next one with 0; counts in `asked` each `alloc` and
+// `resize` asked of it, granted or not.
+handler Quota(mut left: Int, mut asked: &mut Int) for Alloc in up with up: Alloc {
+    fallible fn alloc(l: Layout) {
+        *self.asked +%= 1;
+        if self.left == 0 {
+            abort(0u64)
+        } else {
+            self.left -%= 1;
+            up.alloc(l)
+        }
+    }
+    fn free(p: Mem) {
+        up.free(p)
+    }
+    fn resize(p: &mut Mem, l: Layout) {
+        *self.asked +%= 1;
+        up.resize(p, l)
+    }
+}
+
+// A key of a bank and an owner, hashed by the words its view writes.
+struct Account {
+    bank: u32,
+    owner: String,
+}
+
+impl Eq for Account {
+    fn eq(&self, o: &Account) -> Bool {
+        self.bank == o.bank && self.owner == o.owner
+    }
+}
+
+impl Hash for Account {
+    fn hash(&self, h: &mut Hasher) {
+        h.write_u32(self.bank);
+        h.write_bytes(self.owner.as_bytes())
+    }
+}
+
+impl KeyView for Account {
+    type View = (u32, &[u8]);
+
+    fn hash_view(v: &(u32, &[u8]), h: &mut Hasher) {
+        h.write_u32(v.0);
+        h.write_bytes(v.1)
+    }
+
+    fn eq_view(&self, v: &(u32, &[u8])) -> Bool {
+        self.bank == v.0 && self.owner.as_bytes() == v.1
+    }
+}
+
+// Keys that all hash alike, view and key: one tag and one home group, so a probe compares every
+// key on its run with `eq_view`.
+struct Same {
+    name: String,
+}
+
+impl Eq for Same {
+    fn eq(&self, o: &Same) -> Bool {
+        self.name == o.name
+    }
+}
+
+impl Hash for Same {
+    fn hash(&self, h: &mut Hasher) {
+        h.write_u64(7)
+    }
+}
+
+impl KeyView for Same {
+    type View = &[u8];
+
+    fn hash_view(_v: & &[u8], h: &mut Hasher) {
+        h.write_u64(7)
+    }
+
+    fn eq_view(&self, v: & &[u8]) -> Bool {
+        self.name.as_bytes() == *v
+    }
+}
+
+// A view whose hash is not the key's: it breaks `KeyView`'s contract, so lookups by it miss.
+struct Skewed: copy {
+    n: u64,
+}
+
+impl Eq for Skewed {
+    fn eq(&self, o: &Skewed) -> Bool {
+        self.n == o.n
+    }
+}
+
+impl Hash for Skewed {
+    fn hash(&self, h: &mut Hasher) {
+        h.write_u64(self.n)
+    }
+}
+
+impl KeyView for Skewed {
+    type View = u64;
+
+    fn hash_view(v: &u64, h: &mut Hasher) {
+        h.write_u64(*v +% 1)
+    }
+
+    fn eq_view(&self, v: &u64) -> Bool {
+        self.n == *v
+    }
+}
+
+// `k`'s hash and `v`'s under one seeded hasher.
+fn hashes<K: Hash + KeyView>(k: &K, v: &K::View) -> (u64, u64) {
+    let a = Hasher::with_seed(41);
+    k.hash(&mut a);
+    let b = Hasher::with_seed(41);
+    K::hash_view(v, &mut b);
+    (a.finish(), b.finish())
+}
+
+// "k" and `i`'s digits, as a `String`.
+fn name(i: Int) -> String with Alloc {
+    let s = String::from_str("k");
+    s.push_fmt(&i);
+    s
+}
+
+// `b` in a byte buffer of its own.
+fn bytes(b: &[u8]) -> Buf<u8> with Alloc {
+    let v: Buf<u8> = Buf::new();
+    v.extend_from_bytes(b);
+    v
+}
+
+#[test]
+fn std_views_hash_as_their_keys() with Alloc, Panic {
+    let inputs: [Str; 9] = [
+        "",
+        "a",
+        "1234567",
+        "12345678",
+        "123456789",
+        "0123456789abcdef!",
+        "the quick brown fox jumps over the lazy dog",
+        "é",
+        "naïve café, 東京 ✓",
+    ];
+    for t in &inputs {
+        let b = t.as_bytes();
+        let s = String::from_str(*t);
+        let (k, v) = hashes(&s, &b);
+        assert_eq(k, v);
+        let u = bytes(b);
+        let (k2, v2) = hashes(&u, &b);
+        assert_eq(k2, v2);
+    };
+}
+
+#[test]
+fn string_keys_by_bytes_str_and_utf8view() with Alloc, Panic {
+    let m: HashMap<String, Int> = HashMap::new();
+    m.insert(String::from_str("ada"), 36);
+    m.insert(String::from_str("café"), 7);
+    m.insert(String::from_str(""), 1);
+    let s: Str = "ada";
+    assert_eq(m.get_view(b"ada").copied(), Some(36));
+    assert_eq(m.get_view(s.as_bytes()).copied(), Some(36));
+    assert_eq(m.get_view(Utf8View::of_str("café").bytes()).copied(), Some(7));
+    assert_eq(m.get_view(b"").copied(), Some(1));
+    assert_eq(m.get_view(b"ad").copied(), None);
+    assert_eq(m.get_view(b"adam").copied(), None);
+    assert_eq(m.get_view(b"caf\xc3").copied(), None);
+    assert(m.contains_view(b"caf\xc3\xa9"), "the bytes of café");
+    assert(!m.contains_view(b"bob"), "no bob");
+    if let Some(n) = m.get_mut_view(b"ada") { *n += 1 };
+    assert_eq(m.get(&String::from_str("ada")).copied(), Some(37));
+    match m.get_key_value_view(b"caf\xc3\xa9") {
+        Some((k, v)) => {
+            assert_eq(k.byte_len(), 5);
+            assert_eq(*v, 7);
+        },
+        None => assert(false, "café is held"),
+    };
+    assert_eq(m.remove_view(b"ada"), Some(37));
+    assert_eq(m.remove_view(b"ada"), None);
+    match m.remove_entry_view(b"") {
+        Some((k, v)) => {
+            assert_eq(k.byte_len(), 0);
+            assert_eq(v, 1);
+        },
+        None => assert(false, "the empty key is held"),
+    };
+    assert_eq(m.len(), 1);
+}
+
+#[test]
+fn byte_buffer_keys_by_bytes() with Alloc, Panic {
+    let m: HashMap<Buf<u8>, Int> = HashMap::new();
+    m.insert(bytes(b"x"), 1);
+    m.insert(bytes(b"\xff\x00"), 2);
+    m.insert(bytes(b""), 3);
+    assert_eq(m.get_view(b"x").copied(), Some(1));
+    assert_eq(m.get_view(b"\xff\x00").copied(), Some(2));
+    assert_eq(m.get_view(b"").copied(), Some(3));
+    assert_eq(m.get_view(b"\xff").copied(), None);
+    assert_eq(m.get_view(b"xx").copied(), None);
+    let n = m.get_or_insert_view(b"y", |b| (bytes(b), 0));
+    *n += 4;
+    assert_eq(m.get(&bytes(b"y")).copied(), Some(4));
+    assert_eq(m.len(), 4);
+}
+
+#[test]
+fn a_struct_key_by_its_pair_view() with Alloc, Panic {
+    let m: HashMap<Account, Int> = HashMap::new();
+    m.insert(Account { bank: 7, owner: String::from_str("ada") }, 120);
+    m.insert(Account { bank: 8, owner: String::from_str("ada") }, 5);
+    let ada: &[u8] = b"ada";
+    assert_eq(m.get_view((7, ada)).copied(), Some(120));
+    assert_eq(m.get_view((8, ada)).copied(), Some(5));
+    assert_eq(m.get_view((9, ada)).copied(), None);
+    assert_eq(m.get_view((7, b"bob")).copied(), None);
+    let (k, v) = hashes(&Account { bank: 7, owner: String::from_str("ada") }, &(7u32, ada));
+    assert_eq(k, v);
+    let made = 0;
+    let n = m.get_or_insert_view((9, ada), |v| {
+        made += 1;
+        (Account { bank: v.0, owner: String::from_str("ada") }, 0)
+    });
+    *n += 3;
+    let again = m.get_or_insert_view((9, ada), |v| {
+        made += 1;
+        (Account { bank: v.0, owner: String::from_str("ada") }, 0)
+    });
+    assert_eq(*again, 3);
+    assert_eq(made, 1);
+    assert_eq(m.len(), 3);
+}
+
+// 40 keys on one probe run: every view finds its own key, and misses walk the whole run.
+#[test]
+fn colliding_keys_by_view() with Alloc, Panic {
+    let m: HashMap<Same, Int> = HashMap::new();
+    for i in 0..40 {
+        m.insert(Same { name: name(i) }, i);
+    };
+    for i in 0..40 {
+        let k = name(i);
+        assert_eq(m.get_view(k.as_bytes()).copied(), Some(i));
+    };
+    assert_eq(m.get_view(b"k40").copied(), None);
+    assert_eq(m.get_view(b"k").copied(), None);
+    for i in 0..40 {
+        if i % 3 == 0 {
+            let k = name(i);
+            assert_eq(m.remove_view(k.as_bytes()), Some(i));
+        }
+    };
+    for i in 0..40 {
+        let k = name(i);
+        assert_eq(m.contains_view(k.as_bytes()), i % 3 != 0);
+    };
+}
+
+// 200 keys grow the table from none to 512 slots; each is found by its bytes afterwards, from a
+// `String` of its own, and the keys removed by view are gone.
+#[test]
+fn views_after_growth() with Alloc, Panic {
+    let m: HashMap<String, Int> = HashMap::new();
+    for i in 0..200 {
+        m.insert(name(i), i);
+    };
+    assert_eq(m.capacity(), 384);
+    for i in 0..200 {
+        let k = name(i);
+        assert_eq(m.get_view(k.as_bytes()).copied(), Some(i));
+    };
+    for i in 0..100 {
+        let k = name(i *% 2);
+        assert(m.remove_view(k.as_bytes()).is_some(), "an even key");
+    };
+    for i in 0..200 {
+        let k = name(i);
+        assert_eq(m.get_view(k.as_bytes()).copied(), if i % 2 == 0 { None } else { Some(i) });
+    };
+}
+
+// A view hashing apart from its key finds no key, or only its own: never another one.
+#[test]
+fn a_skewed_view_only_misses() with Alloc, Panic {
+    let m: HashMap<Skewed, u64> = HashMap::new();
+    for n in 0u64..200 {
+        let _ = m.insert(Skewed { n }, n);
+    };
+    let misses = 0;
+    for n in 0u64..200 {
+        match m.get_view(n) {
+            Some(v) => assert_eq(*v, n),
+            None => misses += 1,
+        }
+    };
+    assert(misses > 190, "lookups by a skewed view miss");
+    assert_eq(m.get(&Skewed { n: 5 }).copied(), Some(5));
+}
+
+#[test]
+fn a_set_by_view() with Alloc, Panic {
+    let s: HashSet<String> = HashSet::new();
+    s.insert(String::from_str("fn"));
+    s.insert(String::from_str("let"));
+    assert(s.contains_view(b"fn"), "fn");
+    assert(!s.contains_view(b"f"), "f");
+    assert_eq(s.get_view(b"let").map(|k| k.byte_len()), Some(3));
+    assert_eq(s.take_view(b"let").map(|k| k.byte_len()), Some(3));
+    assert(s.remove_view(b"fn"), "fn removed");
+    assert(!s.remove_view(b"fn"), "fn gone");
+    assert_eq(s.len(), 0);
+}
+
+// Twelve keys fill a new map to its limit; lookups, an update and a hit by view ask for nothing.
+#[test]
+fn view_hits_allocate_nothing() with Alloc, Panic {
+    let m: HashMap<String, Int> = HashMap::new();
+    let s: HashSet<String> = HashSet::new();
+    for i in 0..12 {
+        m.insert(name(i), i);
+        s.insert(name(i));
+    };
+    assert_eq(m.capacity(), 12);
+    let probe = name(5);
+    let q = probe.as_bytes();
+    let asked = 0;
+    let got = with Quota(0, &mut asked) {
+        let a = m.get_view(q).copied().unwrap_or(0);
+        if let Some(n) = m.get_mut_view(q) { *n += 100 };
+        let c = if m.contains_view(q) && s.contains_view(q) { 1 } else { 0 };
+        let d = if s.get_view(q).is_some() { 1 } else { 0 };
+        (a + c + d).wrap::<u64>()
+    };
+    assert_eq(got, 7);
+    assert_eq(asked, 0);
+    // A `make` that allocates captures the `Alloc` in scope, which `Quota`'s borrow of `asked`
+    // keeps from going beside it (R-Loan): `NoResize(0)` refuses every allocation, holding no
+    // borrow.
+    let made = 0;
+    let hit = with NoResize(0) {
+        let b = m.get_or_insert_view(q, |_| {
+            made += 1;
+            (String::new(), 0)
+        });
+        *b += 1000;
+        (*b).wrap::<u64>()
+    };
+    assert_eq(hit, 1105);
+    assert_eq(made, 0);
+    assert_eq(m.get_view(q).copied(), Some(1105));
+    assert_eq(m.capacity(), 12);
+}
+
+// A key the full map lacks needs the table to grow: refused at either of its two buffers, no
+// `make` runs and the map keeps its table and its twelve entries; once both are granted `make`
+// runs, and a refusal inside it (the key's own `String`) still leaves twelve entries.
+#[test]
+fn a_refused_view_miss_runs_no_make() with Alloc, Panic {
+    let m: HashMap<String, Int> = HashMap::new();
+    for i in 0..12 {
+        m.insert(name(i), i);
+    };
+    let fresh = name(12);
+    let k = 0;
+    loop {
+        let made = 0;
+        let got = with NoResize(k) {
+            let v = *m.get_or_insert_view(fresh.as_bytes(), |b| {
+                let key = name(12);
+                made += 1;
+                (key, b.len().wrap::<Int>() *% 40)
+            });
+            v.wrap::<u64>()
+        };
+        if got != 0 {
+            assert_eq(got, 120);
+            assert_eq(made, 1);
+            break
+        };
+        assert_eq(made, 0);
+        assert_eq(m.len(), 12);
+        if k < 2 { assert_eq(m.capacity(), 12) };
+        k += 1;
+    };
+    assert(k >= 2, "the tags and the slots refused in turn");
+    assert_eq(m.capacity(), 24);
+    assert_eq(m.get_view(b"k12").copied(), Some(120));
+}
+
+fn main() -> Int with Alloc {
+    let m: HashMap<String, Int> = HashMap::new();
+    let words = ["red", "blue", "red", "green", "red"];
+    for w in &words {
+        let n = m.get_or_insert_view(w.as_bytes(), |_| (String::from_str(*w), 0));
+        *n +%= 1;
+    };
+    m.get_view(b"red").copied().unwrap_or(0) *% 10 +% m.len().wrap::<Int>()
+}
+
+//> outcome: value 33
+//> trace:

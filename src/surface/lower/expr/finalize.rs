@@ -225,6 +225,12 @@ impl BodyLowerer<'_> {
                 }
                 return;
             }
+            ExprKind::Discard(_) => {
+                if let Some((t, name)) = self.per.discards.remove(&id) {
+                    let t = self.infer.zonk_lossy(&t);
+                    self.check_discard_scope(&t, &name, span);
+                }
+            }
             ExprKind::Hole(_, ty) => {
                 *ty = (self.infer.zonk(self.ity(id)).ok())
                     .filter(|t| !matches!(t, Ty::Never | Ty::Error))

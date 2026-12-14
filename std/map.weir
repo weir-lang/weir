@@ -2,6 +2,8 @@
 //! that may allocate ask for `Alloc` in the map's region (the constructors, `insert`, the three
 //! `get_or_insert` methods, `extend`, `reserve`, `shrink_to_fit`); those that destroy entries
 //! ask for `Free` there (`remove`, `retain`, `clear`, `into_iter`'s pulls); lookups need none.
+//! An insert allocates only for a key the map does not hold: one that finds its key, at any
+//! load, allocates nothing.
 //!
 //! A count of words: `get_or_insert` makes each entry on its first sight, `for (k, v) in &m`
 //! visits them (a word seen more than once is traced), and `get` answers `"red"`'s count:
@@ -24,7 +26,8 @@
 //! //> trace: red
 //! ```
 //!
-//! Rust's `entry` API is three methods here, each answering `&mut V` after one hash and one probe:
+//! Rust's `entry` API is three methods here, each answering `&mut V` after one hash and one probe
+//! (a miss that grows the table finds its slot again in the grown one, comparing no keys):
 //! [`HashMap::get_or_insert`] (`or_insert(v)`), [`HashMap::get_or_insert_with`]
 //! (`m.get_or_insert_with(k, || Buf::new()).push(x)`) and [`HashMap::get_or_insert_from`], which
 //! takes the key by reference and makes the owned key only on a miss: hashbrown's `entry_ref`,
@@ -32,25 +35,33 @@
 //! map is not offered: its vacant arm's `insert` would answer a borrow into an enum payload
 //! (R-ShapeStable). Bind the answer before a compound assignment (`let n = m.get_or_insert(k, 0);
 //! *n += 1;`): `*m.get_or_insert(k, 0) += 1` evaluates the place twice, which is R-Loan.
+//!
+//! A key type with a borrowed form, its `std::cmp::KeyView` (`&[u8]` for `String` and `Buf<u8>`
+//! keys, one of your own for a struct key), is looked up by it with one hash and no key made:
+//! [`HashMap::get_view`], `get_mut_view`, `get_key_value_view`, `contains_view`, `remove_view`,
+//! `remove_entry_view`, and [`HashMap::get_or_insert_view`], which makes the owned key from the
+//! view only on a miss. Rust writes these `m.get(k)` with `K: Borrow<Q>`.
 // A hash map: its entries dense in one buffer (`remove` moves the last entry into the one it
 // takes out), indexed by an open-addressing table of groups of sixteen slots, a power of two of
-// them, grown at 3/4 load (decisions 1800, 3866). The table is two buffers of one length: in
-// `tags` a slot's tag byte, `0` when the slot is empty, else `0x80` with the top seven bits of
-// its key's hash; in `slots` the position in `entries` of the entry it holds, a `u32` (half the
-// bytes of a `usize`: 13% fewer cycles growing, 17% presized), so a table has at most 2^32
-// slots and 3 · 2^30 entries (a larger one fails as an allocation does). A probe runs over
-// groups from the key's home group (the hash's low bits) and tests a whole group at once, its
-// sixteen tags loaded as one `Simd<u8, 16>` and compared with the key's tag in every lane
-// (`pcmpeqb`, `pmovmskb`, as SwissTable does): it compares the keys whose tag matches, and
-// stops at the first group with an empty slot. Groups are aligned, so a load never wraps.
-// `remove` shifts the rest of the probe run back by group, so there are no tombstones. Growing
-// re-indexes the entries and moves none of them. Each map hashes with its own seeded
-// `std::cmp::Hasher` (rapidhash): `new` fixes the seed, `with_seed` and `new_randomized` key it
-// (research/stdlib.md §3.1). Impl blocks are grouped by capability: a block's `drops {Alloc}`
-// names the `Alloc` of each of its methods (research/stdlib.md G4); each names the map's region
-// `r`, so a map in an arena or in `heap` grows and shrinks there (decision 10450).
+// them, grown at 3/4 load (decisions 1800, 3866) by a key the probe missed: the inserts probe
+// first and grow only on a miss, so updating a present key at the limit allocates nothing
+// (decision 14550). The table is two buffers of one length: in `tags` a slot's tag byte, `0`
+// when the slot is empty, else `0x80` with the top seven bits of its key's hash; in `slots` the
+// position in `entries` of the entry it holds, a `u32` (half the bytes of a `usize`: 13% fewer
+// cycles growing, 17% presized), so a table has at most 2^32 slots and 3 · 2^30 entries (a
+// larger one fails as an allocation does). A probe runs over groups from the key's home group
+// (the hash's low bits) and tests a whole group at once, its sixteen tags loaded as one
+// `Simd<u8, 16>` and compared with the key's tag in every lane (`pcmpeqb`, `pmovmskb`, as
+// SwissTable does): it compares the keys whose tag matches, and stops at the first group with
+// an empty slot. Groups are aligned, so a load never wraps. `remove` shifts the rest of the
+// probe run back by group, so there are no tombstones. Growing re-indexes the entries and moves
+// none of them. Each map hashes with its own seeded `std::cmp::Hasher` (rapidhash): `new` fixes
+// the seed, `with_seed` and `new_randomized` key it (research/stdlib.md §3.1). Impl blocks are
+// grouped by capability: a block's `drops {Alloc}` names the `Alloc` of each of its methods
+// (research/stdlib.md G4); each names the map's region `r`, so a map in an arena or in `heap`
+// grows and shrinks there (decision 10450).
 use clone::{Clone};
-use cmp::{Eq, Hash, Hasher};
+use cmp::{Eq, Hash, Hasher, KeyView};
 use codec::{Encode, Decode, Encoder, Decoder};
 use debug::{Debug};
 use default::{Default};
@@ -73,12 +84,13 @@ struct Entry<K, V> {
 // the seeded state every key's hash starts from.
 /// A hash map from `K` to `V`: SwissTable-style open addressing over groups of sixteen slots,
 /// with the entries stored densely in one buffer. Lookup, insert and remove are expected O(1)
-/// (insert amortised: the table doubles at 3/4 load, moving no entry). Iteration visits entries
-/// in insertion order until a [`HashMap::remove`], which moves the last entry into the hole, and
-/// costs O(len), not O(capacity). Keys are hashed with a [`std::cmp::Hasher`]: fixed secrets for
-/// [`HashMap::new`] (the same layout on every run), a secret seed for
-/// [`HashMap::new_randomized`] and [`HashMap::with_seed`] (for keys an attacker chooses). At most
-/// 3 · 2^30 entries; a larger map fails as an allocation does.
+/// (insert amortised: a new key at 3/4 load doubles the table, moving no entry; a key already
+/// present never grows it). Iteration visits entries in insertion order until a
+/// [`HashMap::remove`], which moves the last entry into the hole, and costs O(len), not
+/// O(capacity). Keys are hashed with a [`std::cmp::Hasher`]: fixed secrets for [`HashMap::new`]
+/// (the same layout on every run), a secret seed for [`HashMap::new_randomized`] and
+/// [`HashMap::with_seed`] (for keys an attacker chooses). At most 3 · 2^30 entries; a larger map
+/// fails as an allocation does.
 pub struct HashMap<K, V> {
     tags: Buf<u8>,
     slots: Buf<u32>,
@@ -187,6 +199,59 @@ fn index_of<K: Hash + Eq, V>(m: &HashMap<K, V>, k: &K) -> usize ensures result <
     if i < m.entries.len() { i } else { m.entries.len() }
 }
 
+// The hash of a key `q` views, with the map's seeded hasher `hs`: equal to that key's own
+// `hash_of` when the `KeyView` impl keeps its contract.
+fn view_hash<K: KeyView>(hs: Hasher, q: &K::View) -> u64 {
+    let h = hs;
+    K::hash_view(q, &mut h);
+    h.finish()
+}
+
+// `find` for the key `q` views, whose hash is `h`: the same walk, each tag match tested by
+// `eq_view` (`find` and `hit` by `Eq`, as `BTreeMap`'s `find` and `find_by` are two: a matcher
+// shared by both is R-Canon, spikes/r14500-maplookup/).
+fn find_view<K: KeyView, V>(m: &HashMap<K, V>, q: &K::View, h: u64) -> Probe {
+    let tags = &m.tags[..];
+    let t = Simd::<u8, 16>::splat(tag_of(h));
+    if 16usize <= tags.len() {
+        let last = tags.len() - 16usize;
+        let b = home_of(h, last);
+        for _step in 0..tags.len() >> 4 {
+            if b > tags.len() - 16usize { break };
+            let w = Simd::<u8, 16>::load(tags, b);
+            let bits = w.simd_eq(t).to_bits();
+            for _c in 0..16usize {
+                if bits == 0u64 { break };
+                let j = bits.trailing_zeros().wrap::<usize>();
+                bits &= (bits -% 1u64);
+                let s = b +% j;
+                if s < m.slots.len() {
+                    let i = m.slots[s].wrap::<usize>();
+                    if i < m.entries.len() {
+                        if (&m.entries[i].key).eq_view(q) { return Hit(s, i) }
+                    };
+                };
+            };
+            if let Some(j) = w.simd_eq(Simd::splat(0u8)).first_set() { return Vacant(b +% j) };
+            b +%= 16;
+            b &= last;
+        };
+    };
+    Vacant(tags.len())
+}
+
+// The entry the key `q` views names, or `entries.len()`, as `index_of` answers for a key.
+fn index_of_view<K: KeyView, V>(
+    m: &HashMap<K, V>,
+    q: &K::View,
+) -> usize ensures result <= m.entries.len {
+    let i = match find_view(m, q, view_hash::<K>(m.hasher, q)) {
+        Hit(_, i) => i,
+        Vacant(_) => m.entries.len(),
+    };
+    if i < m.entries.len() { i } else { m.entries.len() }
+}
+
 // The first empty slot on the probe path from `h`'s home group: re-placing a key the table
 // cannot already hold compares no keys.
 fn vacant(tags: &Slice<u8>, h: u64) -> usize {
@@ -243,7 +308,7 @@ impl<K, V> HashMap<K, V> {
         self.entries.len() == 0
     }
 
-    /// How many entries the map holds before an insert grows its table.
+    /// How many entries the map holds before inserting a new key grows its table.
     pub fn capacity(&self) -> usize {
         self.limit
     }
@@ -496,6 +561,72 @@ impl<K: Hash + Eq, V> HashMap<K, V> {
     }
 }
 
+// The lookups by a key's view, each a block of its own for the `KeyView` bound (an inherent
+// method adds no bound to its impl's parameter).
+impl<K: Hash + Eq + KeyView, V> HashMap<K, V> {
+    /// The value for the key `q` views, or `None`: [`HashMap::get`] with the key's borrowed
+    /// form (`std::cmp::KeyView`), so a `HashMap<String, V>` is looked up by a `&[u8]`, a
+    /// `Str`'s `as_bytes()` or a `Utf8View`'s `bytes()` with no `String` made. One hash with the
+    /// map's hasher, no allocation. Expected O(1).
+    ///
+    /// Ports by service name, looked up by the words of a request line:
+    ///
+    /// ```weir
+    /// use std::map::{HashMap};
+    /// use std::string::{String};
+    ///
+    /// fn main() -> Int with Alloc {
+    ///     let ports: HashMap<String, Int> = HashMap::new();
+    ///     ports.insert(String::from_str("http"), 80);
+    ///     ports.insert(String::from_str("ssh"), 22);
+    ///     let total = 0;
+    ///     for w in "ssh ftp http".split(" ") {
+    ///         match ports.get_view(w) {
+    ///             Some(p) => total +%= *p,
+    ///             None => event("unknown service"),
+    ///         }
+    ///     };
+    ///     total
+    /// }
+    ///
+    /// //> outcome: value 102
+    /// //> trace: unknown service
+    /// ```
+    pub fn get_view(&self, q: K::View) -> Option<&{self} V> {
+        let i = index_of_view(self, &q);
+        // Ended before the answer borrows `self`: its drop at the end of the body would be
+        // R-Escape, the view's type being unknown here (spikes/r14500-maplookup/).
+        destroy q;
+        if i < self.entries.len() { Some(&self.entries[i].value) } else { None }
+    }
+
+    /// A mutable borrow of the value for the key `q` views, or `None`: [`HashMap::get_mut`] by
+    /// the key's borrowed form. No allocation.
+    pub fn get_mut_view(&mut self, q: K::View) -> Option<&{self} mut V> {
+        let i = index_of_view(self, &q);
+        destroy q;
+        if i < self.entries.len() { Some(&mut self.entries[i].value) } else { None }
+    }
+
+    /// The stored key `q` views and its value, or `None`: [`HashMap::get_key_value`] by the
+    /// key's borrowed form.
+    pub fn get_key_value_view(&self, q: K::View) -> Option<(&{self} K, &V)> {
+        let i = index_of_view(self, &q);
+        destroy q;
+        if i < self.entries.len() {
+            let e = &self.entries[i];
+            Some((&e.key, &e.value))
+        } else {
+            None
+        }
+    }
+
+    /// `true` when the map has an entry for the key `q` views.
+    pub fn contains_view(&self, q: K::View) -> Bool {
+        index_of_view(self, &q) < self.entries.len()
+    }
+}
+
 // Empties the full slot `s`: backward-shift deletion by group, where an entry of a later group
 // of the probe run whose home group lies outside (the hole's group, its own group] moves into
 // the hole, so there are no tombstones.
@@ -655,6 +786,31 @@ impl<K: Hash + Eq + drops {Free}, V: drops {Free}, r> HashMap<K, V> in r {
     }
 }
 
+impl<K: Hash + Eq + KeyView + drops {Free}, V: drops {Free}, r> HashMap<K, V> in r {
+    /// Removes the entry of the key `q` views and returns its value, or `None`:
+    /// [`HashMap::remove`] by the key's borrowed form (`std::cmp::KeyView`). The stored key is
+    /// destroyed, hence `with Free`. Expected O(1).
+    pub fn remove_view(&mut self, q: K::View) -> Option<V> with Free in r {
+        match find_view(self, &q, view_hash::<K>(self.hasher, &q)) {
+            Vacant(_s) => None,
+            Hit(s, i) => {
+                let (k0, v0) = take_at(self, s, i)?;
+                destroy k0;
+                Some(v0)
+            },
+        }
+    }
+
+    /// Removes the entry of the key `q` views and returns the stored key with its value, or
+    /// `None`: [`HashMap::remove_entry`] by the key's borrowed form; it destroys nothing.
+    pub fn remove_entry_view(&mut self, q: K::View) -> Option<(K, V)> {
+        match find_view(self, &q, view_hash::<K>(self.hasher, &q)) {
+            Vacant(_s) => None,
+            Hit(s, i) => take_at(self, s, i),
+        }
+    }
+}
+
 impl<K: drops {Free}, V: drops {Free}, r> HashMap<K, V> in r {
     /// Takes every entry out into an iterator of `(key, value)` pairs, in the order of
     /// [`HashMap::iter`], leaving the map empty with its table's memory. The entries an early
@@ -803,8 +959,9 @@ impl<K: Hash + Eq + drops {Alloc}, V: drops {Alloc}, r> HashMap<K, V> in r {
     }
 
     /// Maps `k` to `v`. Returns the old value when `k` was present, else `None`; the stored key
-    /// stays, as Rust's does, and `k` is destroyed. Expected O(1), amortised: `with Alloc`, as it
-    /// may grow the table and the entry buffer.
+    /// stays, as Rust's does, and `k` is destroyed. Expected O(1), amortised: `with Alloc`, as a
+    /// new key may grow the table and the entry buffer; replacing a present key's value allocates
+    /// nothing, even at the load limit.
     ///
     /// The first insert of a key answers `None`, printed; the second answers the value it
     /// replaced:
@@ -848,7 +1005,6 @@ impl<K: Hash + Eq + drops {Alloc}, V: drops {Alloc}, r> HashMap<K, V> in r {
     /// //> trace: inserted, inserted, inserted, inserted, inserted, inserted, inserted
     /// ```
     pub fn insert(&mut self, k: K, v: V) -> Option<V> with Alloc in r {
-        if self.entries.len() >= self.limit { grow(self) };
         let h = hash_of(self.hasher, &k);
         match find(self, &k, h) {
             Hit(_s, i) => {
@@ -859,7 +1015,8 @@ impl<K: Hash + Eq + drops {Alloc}, V: drops {Alloc}, r> HashMap<K, V> in r {
                     Some(v)
                 }
             },
-            Vacant(s) => {
+            Vacant(s0) => {
+                let s = if self.entries.len() < self.limit { s0 } else { grow_for(self, h) };
                 let i = self.entries.len();
                 self.entries.push(Entry { key: k, value: v });
                 link(self, s, h, i);
@@ -870,8 +1027,8 @@ impl<K: Hash + Eq + drops {Alloc}, V: drops {Alloc}, r> HashMap<K, V> in r {
 
     /// The value for `k`, or `v` inserted with `k` when there is none: Rust's
     /// `entry(k).or_insert(v)`, for a value already in hand (a `fn` closure cannot move a
-    /// captured value into the map). One hash, one probe; on a hit `k` and `v` are destroyed.
-    /// Expected O(1), amortised.
+    /// captured value into the map). One hash, one probe; on a hit `k` and `v` are destroyed and
+    /// nothing is allocated. Expected O(1), amortised.
     ///
     /// A compound assignment reads and writes its place, so `*m.get_or_insert(k, 0) +%= 1` calls
     /// `get_or_insert` twice, and the second call ends the first answer's loan (`R-Loan`); bind
@@ -887,9 +1044,8 @@ impl<K: Hash + Eq + drops {Alloc}, V: drops {Alloc}, r> HashMap<K, V> in r {
     /// }
     /// ```
     pub fn get_or_insert(&mut self, k: K, v: V) -> &mut V with Alloc in r {
-        if self.entries.len() >= self.limit { grow(self) };
         let h = hash_of(self.hasher, &k);
-        let s = match find(self, &k, h) {
+        let s0 = match find(self, &k, h) {
             Hit(s, i) => {
                 if i < self.entries.len() {
                     destroy k;
@@ -899,6 +1055,14 @@ impl<K: Hash + Eq + drops {Alloc}, V: drops {Alloc}, r> HashMap<K, V> in r {
                 s
             },
             Vacant(s) => s,
+        };
+        let s = if self.entries.len() < self.limit {
+            s0
+        } else {
+            grow_for(self, h) on_abort {
+                destroy k;
+                destroy v
+            }
         };
         let i = self.entries.len();
         // Room first, so the push cannot fail after `link` names its slot.
@@ -913,7 +1077,9 @@ impl<K: Hash + Eq + drops {Alloc}, V: drops {Alloc}, r> HashMap<K, V> in r {
     /// The value for `k`, made by `make()` and inserted with `k` when there is none: Rust's
     /// `entry(k).or_insert_with(make)`, so `m.get_or_insert_with(k, || Buf::new()).push(x)`
     /// groups (to count, bind the answer first: see the module). One hash, one probe; on a hit
-    /// `k` is destroyed and `make` does not run. Expected O(1), amortised.
+    /// `k` is destroyed, `make` does not run and nothing is allocated. On a miss the table's
+    /// growth and the entry's room are taken before `make` runs, so a refused allocation runs
+    /// no `make`. Expected O(1), amortised.
     ///
     /// Words grouped by length, three of them four letters long:
     ///
@@ -932,9 +1098,8 @@ impl<K: Hash + Eq + drops {Alloc}, V: drops {Alloc}, r> HashMap<K, V> in r {
     /// //> trace:
     /// ```
     pub fn get_or_insert_with(&mut self, k: K, make: fn() -> V) -> &mut V with Alloc in r {
-        if self.entries.len() >= self.limit { grow(self) };
         let h = hash_of(self.hasher, &k);
-        let s = match find(self, &k, h) {
+        let s0 = match find(self, &k, h) {
             Hit(s, i) => {
                 if i < self.entries.len() {
                     destroy k;
@@ -945,12 +1110,14 @@ impl<K: Hash + Eq + drops {Alloc}, V: drops {Alloc}, r> HashMap<K, V> in r {
             },
             Vacant(s) => s,
         };
+        let s = if self.entries.len() < self.limit {
+            s0
+        } else {
+            grow_for(self, h) on_abort { destroy k }
+        };
+        self.entries.reserve(1usize) on_abort { destroy k };
         let v = make() on_abort { destroy k };
         let i = self.entries.len();
-        self.entries.reserve(1usize) on_abort {
-            destroy k;
-            destroy v
-        };
         link(self, s, h, i);
         &mut self.entries.push_mut(Entry { key: k, value: v }).value
     }
@@ -958,7 +1125,8 @@ impl<K: Hash + Eq + drops {Alloc}, V: drops {Alloc}, r> HashMap<K, V> in r {
     /// The value for the key equal to `k`, or, when there is none, the entry `make(k)` answers
     /// (an owned key equal to `k` and its value) inserted: hashbrown's `entry_ref`, which makes
     /// the owned key only on a miss, so `m.get_or_insert_from(&name, |n| (n.clone(), 0))` clones
-    /// no key on a hit. One hash, one probe. `make` must answer a key equal to `k`; one that
+    /// no key on a hit. One hash, one probe; a hit allocates nothing, and on a miss the map
+    /// takes its room before `make` runs. `make` must answer a key equal to `k`; one that
     /// differs is stored where `k`'s probe ended, so a later lookup or removal of it may miss and
     /// the map may come to hold two equal keys (never unsafe). Expected O(1), amortised.
     ///
@@ -984,22 +1152,78 @@ impl<K: Hash + Eq + drops {Alloc}, V: drops {Alloc}, r> HashMap<K, V> in r {
     /// //> outcome: value 3
     /// //> trace: key made
     /// ```
-    pub fn get_or_insert_from(&mut self, k: &K, make: fn(&K) -> (K, V)) -> &mut V with Alloc in r {
-        if self.entries.len() >= self.limit { grow(self) };
+    pub fn get_or_insert_from(&mut self, k: &K, make: fn(&K) -> (K, V)) -> &{self} mut V with
+        Alloc in r,
+    {
         let h = hash_of(self.hasher, k);
-        let s = match find(self, k, h) {
+        let s0 = match find(self, k, h) {
             Hit(s, i) => {
                 if i < self.entries.len() { return &mut self.entries[i].value };
                 s
             },
             Vacant(s) => s,
         };
+        let s = if self.entries.len() < self.limit { s0 } else { grow_for(self, h) };
+        self.entries.reserve(1usize);
         let (k2, v) = make(k);
         let i = self.entries.len();
-        self.entries.reserve(1usize) on_abort {
-            destroy k2;
-            destroy v
+        link(self, s, h, i);
+        &mut self.entries.push_mut(Entry { key: k2, value: v }).value
+    }
+}
+
+impl<K: Hash + Eq + KeyView + drops {Alloc}, V: drops {Alloc}, r> HashMap<K, V> in r {
+    /// The value for the key `q` views, or, when there is none, the entry `make(q)` answers (an
+    /// owned key `q` views, and its value) inserted: [`HashMap::get_or_insert_from`] by the
+    /// key's borrowed form (`std::cmp::KeyView`), so a count by words read as bytes makes each
+    /// owned key once, on its first miss. One hash, one probe; a hit allocates nothing and runs
+    /// no `make`, and on a miss the map takes its room before `make` runs, so a refused
+    /// allocation runs no `make`. `make` must answer a key `q` views; one that `q` does not view
+    /// is stored where `q`'s probe ended, so a later lookup or removal of it may miss, the map
+    /// may come to hold two equal keys, and entries may become unreachable to lookup (never
+    /// unsafe). Expected O(1), amortised.
+    ///
+    /// Words counted into a map of `String`s, each key made on the word's first sight:
+    ///
+    /// ```weir
+    /// use std::map::{HashMap};
+    /// use std::string::{String};
+    ///
+    /// fn main() -> Int with Alloc {
+    ///     let counts: HashMap<String, Int> = HashMap::new();
+    ///     let words = ["red", "blue", "red", "red"];
+    ///     for w in &words {
+    ///         let n = counts.get_or_insert_view(w.as_bytes(), |_| {
+    ///             event(*w);
+    ///             (String::from_str(*w), 0)
+    ///         });
+    ///         *n +%= 1;
+    ///     };
+    ///     counts.get_view(b"red").copied().unwrap_or(0)
+    /// }
+    ///
+    /// //> outcome: value 3
+    /// //> trace: red, blue
+    /// ```
+    pub fn get_or_insert_view(
+        &mut self,
+        q: K::View,
+        make: fn(K::View) -> (K, V),
+    ) -> &{self} mut V with Alloc in r {
+        let h = view_hash::<K>(self.hasher, &q);
+        let s0 = match find_view(self, &q, h) {
+            Hit(s, i) => {
+                if i < self.entries.len() { return &mut self.entries[i].value };
+                s
+            },
+            Vacant(s) => s,
         };
+        let s = if self.entries.len() < self.limit { s0 } else { grow_for(self, h) };
+        // Room first, so a refused allocation runs no `make` and the push cannot fail after
+        // `link` names its slot.
+        self.entries.reserve(1usize);
+        let (k2, v) = make(q);
+        let i = self.entries.len();
         link(self, s, h, i);
         &mut self.entries.push_mut(Entry { key: k2, value: v }).value
     }
@@ -1105,10 +1329,14 @@ fn resize<K: Hash, V, r>(m: &mut HashMap<K, V> in r, n: usize) with Alloc in r {
     m.limit = n -% n / 4usize;
 }
 
-// Doubles the table (one group at first).
-fn grow<K: Hash, V, r>(m: &mut HashMap<K, V> in r) with Alloc in r {
+// Doubles the table (one group at first) and answers the empty slot a new key whose hash is `h`
+// takes in it: an insert at the limit grows only once its probe missed, and the growth moves the
+// slot that probe found. Re-placing compares no keys, as `resize` does; a refused growth leaves
+// the table as it was.
+fn grow_for<K: Hash, V, r>(m: &mut HashMap<K, V> in r, h: u64) -> usize with Alloc in r {
     let doubled = if m.tags.len() == 0 { 16usize } else { m.tags.len().saturating_mul(2usize) };
-    resize(m, table_len(doubled))
+    resize(m, table_len(doubled));
+    vacant(&m.tags[..], h)
 }
 
 // The key cloned first; a failing value clone drops the key's clone (R-DropRow, the impl's

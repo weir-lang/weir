@@ -7,8 +7,9 @@ use std::bytes::{contains, ends_with, starts_with, to_buf};
 use std::debug::{debug_str};
 use std::fs::{FileType};
 use std::scan::{count, find};
+use std::string::{Utf8View};
 use std::test::{assert_eq};
-use std::utf8::{char_at, valid_up_to};
+use std::utf8::{char_at};
 
 // What a rule says of what it matches: a `!` rule keeps it.
 pub enum Verdict: copy {
@@ -955,20 +956,18 @@ impl Rules {
     // The rules of an ignore file's text, its lines that are no rule left out.
     pub fn parse(text: &[u8]) -> Rules with Alloc, Panic {
         let rules: Buf<Rule> = Buf::new();
-        let s = 0usize;
-        while s < text.len() {
-            // A line as `BufRead::lines` reads it: its `\n` taken off and a `\r` before that, a
-            // last line's lone `\r` kept; one that is not UTF-8 left out, as the crate goes on past
-            // it; byte-order marks before the first.
-            let e = find(text, s, b'\n');
-            let end = if e < text.len() && s < e && text[e - 1] == b'\r' { e - 1 } else { e };
-            let line = &text[s..end];
-            if valid_up_to(line) == line.len() {
-                let from = 0usize;
-                if s == 0 { while starts_with(&line[from..], b"\xEF\xBB\xBF") { from += 3 } };
-                rules_of(&line[from..], &mut rules)
+        let first = true;
+        // A line as `BufRead::lines` reads it: its `\n` taken off and a `\r` before that, a last
+        // line's lone `\r` kept; one that is not UTF-8 left out, as the crate goes on past it;
+        // byte-order marks before the first.
+        for l in text.lines() {
+            if let Ok(line) = Utf8View::new(l) {
+                let rule = line;
+                let bom = "\u{FEFF}".as_view();
+                if first { while let Some(rest) = rule.strip_prefix(bom) { rule = rest } };
+                rules_of(rule.bytes(), &mut rules)
             };
-            s = e + 1
+            first = false
         };
         let from: Buf<usize> = Buf::new();
         if rules.len() == 0 {

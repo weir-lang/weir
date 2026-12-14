@@ -18,10 +18,11 @@ effect Throw<E: linear = Str> { raise op throw(e: E) -> !; }
 effect Signal  { tail op store(m: Str) -> Unit; }
 // Standard error (decision 4185): each op's text is a `stderr:` event of the run's trace, as a
 // panic's message is; `write_bytes` writes bytes the program assembled (a path, a number), each
-// byte outside well-formed UTF-8, and each NUL, as U+FFFD.
+// byte outside well-formed UTF-8, and each NUL, as U+FFFD. `try_write` is `Stdout`'s.
 effect Stderr {
     tail op write(m: Str) -> Unit;
     tail op write_bytes(b: &Bytes) -> Unit;
+    tail op try_write(b: &Bytes) -> Result<Unit, Int>;
 }
 // Storage (design §4.2, decision 52): `alloc` hands out a block of at least `l.size` bytes of the
 // instance's region aligned to `l.align`, `free` takes back a block an `alloc` returned, `resize`
@@ -57,10 +58,16 @@ effect Env {
 effect Exit    { raise op exit(code: u8) -> !; }
 
 // Standard output (decision 4030): the root writes each op's bytes to the process's stdout,
-// which `weir run` prints before the outcome.
+// which `weir run` prints before the outcome. `write` and `write_bytes` answer nothing: a
+// failure they meet natively is kept for the next `try_write`, a closed pipe ends the process
+// by SIGPIPE, and a failure no `try_write` answered fails the run (decision 14690).
+// `try_write` writes `b` after what the root holds and pushes it all to the stream, answering
+// the errno of the first write that failed since the last `try_write`, `b`'s included (`b` is
+// not written after an earlier one); it never ends the process. A captured stream never fails.
 effect Stdout {
     tail op write(s: Str) -> Unit;
     tail op write_bytes(b: &Bytes) -> Unit;
+    tail op try_write(b: &Bytes) -> Result<Unit, Int>;
 }
 
 // Standard input (decision 4502): the root reads the process's stdin through a buffer of its
@@ -459,8 +466,9 @@ const ROOT: &[RootHandler] = &[
     // An abort to the root Throw handler unwinds all of `main`: the `unwind` outcome.
     handler(RootEffect::Throw, &[("throw", Kind::Raise)], (NONE, &[])),
     handler(RootEffect::Signal, &[("store", Kind::Tail)], (NONE, &[])),
-    handler(RootEffect::Stderr, &[("write", Kind::Tail), ("write_bytes", Kind::Tail)], (IO, &[])),
-    handler(RootEffect::Stdout, &[("write", Kind::Tail), ("write_bytes", Kind::Tail)], (IO, &[])),
+    // A closed pipe ends the process by SIGPIPE, the reader's doing, not a halt the row holds.
+    handler(RootEffect::Stderr, &[("write", Kind::Tail), ("write_bytes", Kind::Tail), ("try_write", Kind::Tail)], (IO, &[])),
+    handler(RootEffect::Stdout, &[("write", Kind::Tail), ("write_bytes", Kind::Tail), ("try_write", Kind::Tail)], (IO, &[])),
     // A read waits for the input on the calling thread.
     handler(RootEffect::Stdin, &[("read", Kind::Tail), ("read_line", Kind::Tail)], (IO, &[])),
     // The heap with the process-abort default declares `alloc` at kind `fn` (design §4.8).

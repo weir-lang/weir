@@ -14,7 +14,7 @@ impl<'a> BodyLowerer<'a> {
         expected: Option<&ITy>,
     ) -> (Expr, ITy) {
         if id.name == "self" {
-            if self.in_method
+            if self.local_key(id) == SELF_PARAM
                 && let Some(ty) = self.lookup_local(SELF_PARAM)
             {
                 self.caps.mark_moved(SELF_PARAM);

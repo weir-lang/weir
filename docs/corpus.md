@@ -10449,6 +10449,26 @@ Each `R-loan-shared-ends-mut-*` case is one route of the round's LoanAudit holes
 
 **R-loan-match-shared-of-copied-holder** ❌ R-Loan: `match &e` of a `copy` enum `e` holding `A(&mut o)`, beside its copy `c`, whose reborrow `&mut *e` is taken through the `&mut` that `e` holds: the shared loan of the scrutinee lends what that `&mut` points to, so it ends `c`'s loan and the later `match c` uses an ended loan (decision 13872)
 
+**A-loan-mut-generic-boxed-by-value** ✅ value 43: R-loan-mut-generic-store-boxed's neighbour, `keep<&mut Pt>(new Slot { v: &mut d }, &mut o)` beside `p = &o.x`: the box holds its `T` by value, not behind an `&mut`, so it is no store target, the `&mut o` writes nothing and `p` lives (decision 14536)
+
+**A-loan-mut-generic-by-value-pair** ✅ value 42: R-loan-mut-generic-store-handed's neighbour, `both<&mut Pt>(&mut o, None)` with `both<T>(a: T, b: Option<T>) -> Bool`: an `Option<T>` passed by value holds no `&mut` of its own, so it is no store target, the `&mut o` writes nothing and `p = &o.x` lives (decision 14536)
+
+**R-loan-mut-generic-code-result** ❌ R-Loan: `mk<&mut Pt>(&mut o)` beside `p = &o.x`, `mk<T>(x: T) -> Queue[Int, once]`: the result names no `T` but holds code, and a continuation in it may hold the `&mut`, so the call writes everything through it and ends `p`'s loan (decision 14534)
+
+**A-loan-mut-generic-id-apart** ✅ value 46: R-loan-mut-generic-id-handed's neighbour, `id<&mut Int>(&mut o.y)` beside `p = &o.x`: the call writes everything through the `&mut` it may hand back, which is `o.y` alone, so `p` lives (decision 13705)
+
+**R-loan-mut-generic-id-handed** ❌ R-Loan: `id<&mut Pt>(&mut o)` beside `p = &o.x`, `id` a generic identity: a parameter the callee sees only at its type parameter `T` writes nothing, but `id` hands the `&mut` back in its result, so the call writes everything through it and ends `p`'s loan; the literal's use of `p` is R-Loan (decision 13705)
+
+**A-loan-mut-generic-not-kept** ✅ value 44: R-loan-mut-generic-id-handed's neighbour, `second<A, B>(&mut o, 3)` returns its `B` only: nothing it may hand back names `A`, so the `&mut o` it is given writes nothing and `p = &o.x` lives (decision 13705)
+
+**R-loan-mut-generic-pool-store** ❌ R-Loan: `put<&mut Pt>(&mut pl, &mut o)` beside `p = &o.x`, `put<T>(q: &mut Pool[r; T], x: T)`: a pool's release list names `T`, and the callee may store its `x` in the pool behind the `&mut`, so the call writes everything through `&mut o` and ends `p`'s loan (decision 14535)
+
+**R-loan-mut-generic-store-boxed** ❌ R-Loan: `put<&mut Pt>(new (&mut s), &mut o)` beside `p = &o.x`, `put<T>` storing its `T` through the `&mut Slot<T>` a by-value `Box` holds: the store test looks through the box, so the call writes everything through `&mut o` and ends `p`'s loan (decision 14536)
+
+**R-loan-mut-generic-store-handed** ❌ R-Loan: `put<&mut Pt>(&mut s, &mut o)` beside `p = &o.x`, `put<T>` storing its `T` through `s: &mut Slot<T>`: the callee may hand the `&mut` back in storage the caller holds, so the call writes everything through it and ends `p`'s loan (decision 13705)
+
+**R-loan-mut-generic-wrapper** ❌ R-Loan: `g(x: &mut Pt) -> &mut Pt { id<&mut Pt>(x) }` hands its `&mut` parameter to a generic identity, which may hand it back, so `g`'s footprint on `x` is everything and `g(&mut o)` ends `p = &o.x` (decision 13705)
+
 **A-loan-mut-in-loop-ends-outer-view** ✅ value 1: an `&mut v` a `for` body takes ends the view `x` taken before the loop, which is not used again (decision 7319)
 
 **A-loan-mut-of-holder-borrow-after** ✅ value 6: R-loan-mut-of-holder-handed's rewrite, the borrow through `w` taken after the call that `&mut w` was handed to (decision 13710)

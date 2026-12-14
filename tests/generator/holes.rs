@@ -192,7 +192,8 @@
 //! And decision 13430's: a local holding an `&mut` and a borrow stored into it through that
 //! `&mut`, handed whole or returned (`self_reborrow_escape`). And decision 13710's: an `&mut` of a
 //! place holding an `&mut` beside a borrow taken through it, in one struct handed whole, a closure's
-//! lowering (`mut_of_holder`).
+//! lowering (`mut_of_holder`). And decision 13705's: an `&mut` handed at a type parameter to a
+//! callee that may hand it back, beside a borrow of its place (`generic_hand_back`).
 //! And decisions 10900 and 10901's: handler state reaching an arena below two borrows or a
 //! borrowed struct's borrow field, its clause allocating through it inside a bounded extent
 //! (`state_deep_owner`), and a bounded function handing its `Alloc` parameter to a stricter
@@ -445,6 +446,7 @@ holes! { |o, d|
     self_loan_escape 30 [Escape, Loan] (o);
     self_reborrow_escape 30 [Loan, Escape] (o);
     mut_of_holder 30 [Loan] (o);
+    generic_hand_back 30 [Loan] (o);
     glue_write_beside 40 [Spawn] (o);
     with_beside_ref_write 30 [Spawn, Escape] (o);
     variant_view_loan 30 [Loan] (o);
@@ -2047,7 +2049,8 @@ impl<S: Source> Gen<S> {
         ));
     }
 
-    /// A program effect including the prelude's `Stdout`, a quiet handler of it supplied to a
+    /// A program effect including the prelude's `Stdout`, a quiet handler of it (every op
+    /// answered, `try_write` included, or R-Conform refuses it) supplied to a
     /// function bounded by an alias naming the effect or by `{ Signal }`, which writes through
     /// it (decision 5424): the write is charged `Stdout`, the effect declaring it, which an
     /// alias naming the program effect admits by inclusion and `{ Signal }` does not.
@@ -2061,7 +2064,7 @@ impl<S: Source> Gen<S> {
         };
         self.items.push(format!("effect {e} : Stdout {{ }}"));
         self.items.push(format!(
-            "handler {h} for {e} {{ tail write(s: Str) {{ () }} tail write_bytes(b: &Bytes) {{ () }} }}"
+            "handler {h} for {e} {{ tail write(s: Str) {{ () }} tail write_bytes(b: &Bytes) {{ () }} tail try_write(b: &Bytes) {{ Ok<Unit, Int>(()) }} }}"
         ));
         self.items.push(format!("limit {s} = {row};"));
         self.items.push(format!(
@@ -13320,6 +13323,129 @@ impl<S: Source> Gen<S> {
         };
         self.items.push(format!(
             "fn {name}() -> Int {{\n    let x0 = 0;\n    let x = &x0;\n    let o = {value};\n    {body}\n}}"
+        ));
+        let call = Val::int(format!("{name}()")).calling(true);
+        self.let_val(out, Ty::Int, call, 0.0);
+    }
+
+    /// Decision 13705: `&mut o` handed for a parameter a generic callee sees only at its type
+    /// parameter, beside `p = &o.x`, the callee handing the `&mut` back: `id<T>` returning it,
+    /// `wrap<T>` returning it in a generic struct, `fwd<U>` forwarding to `id<U>`, `put<T>`
+    /// storing it through an `&mut Slot<T>`, or a monomorphic wrapper of `id` (whose footprint
+    /// it publishes). The result, or the slot, put in one struct literal beside `p` (in either
+    /// order) and handed to code that writes through the one and reads the other. R-Loan where
+    /// the literal uses the ended borrow; unchecked, frozen-referent reports the read. The base
+    /// accepted every form. The neighbours, one draw in three: the borrow taken after the
+    /// call, a callee returning only another parameter (`snd<A, B> -> B`), or the `&mut` of a
+    /// field apart from the borrowed one: accepted (A-loan-mut-generic-*).
+    fn generic_hand_back(&mut self, out: &mut Vec<String>) {
+        let [pt, k, gs, slot, take, id, wrap, fwd, put, wr, snd, name] = [
+            "GbP",
+            "GbK",
+            "GbG",
+            "GbSlot",
+            "gb_take",
+            "gb_id",
+            "gb_wrap",
+            "gb_fwd",
+            "gb_put",
+            "gb_g",
+            "gb_snd",
+            "generic_hand_back",
+        ]
+        .map(|n| self.fresh(n));
+        self.items
+            .push(format!("struct {pt}: forget copy {{ x: Int, y: Int }}"));
+        self.items.push(format!("fn {id}<T>(x: T) -> T {{ x }}"));
+        let m = format!("&mut {pt}");
+        // What hands the `&mut` back: statements before the literal, the value put in it, its
+        // type, and the write through the literal's field `k.w`.
+        let (pre, value, wty, write) = match self.rng.below(5) {
+            0 => (
+                String::new(),
+                format!("{id}<{m}>(&mut o)"),
+                m.clone(),
+                "(*k.w).x = 5",
+            ),
+            1 => {
+                self.items
+                    .push(format!("struct {gs}<T>: forget {{ v: T }}"));
+                self.items.push(format!(
+                    "fn {wrap}<T>(x: T) -> {gs}<T> {{ {gs}<T> {{ v: x }} }}"
+                ));
+                (
+                    String::new(),
+                    format!("{wrap}<{m}>(&mut o)"),
+                    format!("{gs}<{m}>"),
+                    "(*k.w.v).x = 5",
+                )
+            }
+            2 => {
+                self.items
+                    .push(format!("fn {fwd}<U>(x: U) -> U {{ {id}<U>(x) }}"));
+                (
+                    String::new(),
+                    format!("{fwd}<{m}>(&mut o)"),
+                    m.clone(),
+                    "(*k.w).x = 5",
+                )
+            }
+            3 => {
+                self.items
+                    .push(format!("struct {slot}<T: forget>: forget {{ v: T }}"));
+                self.items.push(format!(
+                    "fn {put}<T: forget>(s: &mut {slot}<T>, x: T) -> Unit {{ let old = replace(&mut (*s).v, x); forget old }}"
+                ));
+                (
+                    format!(
+                        "let d = {pt} {{ x: 0, y: 0 }};\n    let s = {slot}<{m}> {{ v: &mut d }};\n    {put}<{m}>(&mut s, &mut o);\n    "
+                    ),
+                    "s".to_string(),
+                    format!("{slot}<{m}>"),
+                    "(*k.w.v).x = 5",
+                )
+            }
+            _ => {
+                self.items
+                    .push(format!("fn {wr}(x: {m}) -> {m} {{ {id}<{m}>(x) }}"));
+                (
+                    String::new(),
+                    format!("{wr}(&mut o)"),
+                    m.clone(),
+                    "(*k.w).x = 5",
+                )
+            }
+        };
+        self.items
+            .push(format!("struct {k}: forget {{ w: {wty}, p: &Int }}"));
+        self.items
+            .push(format!("fn {take}(k: {k}) -> Int {{ {write}; *k.p }}"));
+        let body = match (self.rng.below(3) == 0, self.rng.below(3)) {
+            // The borrow taken after the call.
+            (true, 0) => format!(
+                "{pre}let a = {take}({k} {{ w: {value}, p: x }});\n    let p = &o.x;\n    a +% *p"
+            ),
+            // A callee returning only its other parameter writes nothing through the first.
+            (true, 1) => {
+                self.items.push(format!(
+                    "fn {snd}<A: forget, B>(a: A, b: B) -> B {{ forget a; b }}"
+                ));
+                format!("let p = &o.x;\n    let n = {snd}<{m}, Int>(&mut o, 3);\n    *p +% n")
+            }
+            // The `&mut` handed back lends a field apart from the borrowed one.
+            (true, _) => format!(
+                "let p = &o.x;\n    let w = {id}<&mut Int>(&mut o.y);\n    *w = 5;\n    *p +% o.y"
+            ),
+            (false, order) => {
+                let lit = match order {
+                    0 => format!("{k} {{ w: {value}, p: p }}"),
+                    _ => format!("{k} {{ p: p, w: {value} }}"),
+                };
+                format!("let p = &o.x;\n    {pre}{take}({lit})")
+            }
+        };
+        self.items.push(format!(
+            "fn {name}() -> Int {{\n    let x0 = 0;\n    let x = &x0;\n    let o = {pt} {{ x: 41, y: 1 }};\n    {body}\n}}"
         ));
         let call = Val::int(format!("{name}()")).calling(true);
         self.let_val(out, Ty::Int, call, 0.0);

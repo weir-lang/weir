@@ -1,7 +1,7 @@
 //! Equality, ordering and hashing: [`Eq`], [`Ord`] and [`Hash`], the traits `std::map` and the
 //! sorted collections bound their keys by, with impls for the integers, `Bool`, `char`, `Unit`,
 //! `Box`, `Option`, `Result`, `Buf`, `Str`, `&[u8]` and [`Order`] itself, and named derives
-//! (`impl Eq for Key = DeriveEq;`) for your own types.
+//! (`impl Eq for Key = DeriveEq;`) for your own types; [`KeyView`] names a key's borrowed form.
 //!
 //! [`min`], [`max`], [`clamp`], [`min_by`] and [`max_by`] pick between values of a `forget` type
 //! (a scalar, a `Str`, a byte view, a `copy` struct): picking between two values that own memory
@@ -104,6 +104,87 @@ pub trait Ord {
 pub trait Hash {
     /// Feeds `self` into `h`.
     fn hash(&self, h: &mut Hasher);
+}
+
+// Rust's `K: Borrow<Q>` names one key type's many borrowed forms (`String: Borrow<str>` and
+// `Borrow<String>`), and hashbrown's `Equivalent<K>` is implemented by the borrowed form. Neither
+// shape checks here: a trait's arguments after `Self` are determined by `Self` (R-Canon clause 1,
+// `S-Coherence` at the second impl), so `&[u8]` could not serve both `String` and `Buf<u8>` keys;
+// the key names its one view instead (spikes/r14500-maplookup/).
+/// A key type's one borrowed form, its `View`, by which `std::map::HashMap` and
+/// `std::set::HashSet` look keys up with no key made (`get_view`, `contains_view`,
+/// `remove_view`, `get_or_insert_view`): Rust's `K: Borrow<Q>`, with one `Q` a key type. `String`
+/// and `Buf<u8>` are viewed as `&[u8]`, so a `Str` (`s.as_bytes()`) and a
+/// `std::string::Utf8View` (`v.bytes()`) look a `String` key up as well, for free.
+///
+/// The contract: for a key `k` with `k.eq_view(&v)`, `hash_view(&v, h)` feeds `h` the words
+/// [`Hash::hash`] feeds it for `k`, and `eq_view` holds of `v` exactly for the keys [`Eq`]
+/// finds equal to one another. Text hashes through [`Hasher::write_bytes`], whatever holds it;
+/// a `Buf<u8>` hashes as every `Buf` does, its length and then one word a byte. An impl that
+/// breaks the contract makes a lookup by view miss, or answer another key `eq_view` accepts;
+/// it is never unsafe, as the map checks every index it reads.
+///
+/// An account keyed by its bank and owner, looked up by the number and the bytes a request
+/// carries, with no `String` made:
+///
+/// ```weir
+/// use std::cmp::{Eq, Hash, Hasher, KeyView};
+/// use std::map::{HashMap};
+/// use std::string::{String};
+///
+/// struct Account {
+///     bank: u32,
+///     owner: String,
+/// }
+///
+/// impl Eq for Account {
+///     fn eq(&self, o: &Account) -> Bool {
+///         self.bank == o.bank && self.owner == o.owner
+///     }
+/// }
+///
+/// impl Hash for Account {
+///     fn hash(&self, h: &mut Hasher) {
+///         h.write_u32(self.bank);
+///         h.write_bytes(self.owner.as_bytes())
+///     }
+/// }
+///
+/// // The words `hash` writes, from the view's two parts.
+/// impl KeyView for Account {
+///     type View = (u32, &[u8]);
+///
+///     fn hash_view(v: &(u32, &[u8]), h: &mut Hasher) {
+///         h.write_u32(v.0);
+///         h.write_bytes(v.1)
+///     }
+///
+///     fn eq_view(&self, v: &(u32, &[u8])) -> Bool {
+///         self.bank == v.0 && self.owner.as_bytes() == v.1
+///     }
+/// }
+///
+/// fn main() -> Int with Alloc {
+///     let balances: HashMap<Account, Int> = HashMap::new();
+///     balances.insert(Account { bank: 7, owner: String::from_str("ada") }, 120);
+///     let request: &[u8] = b"ada";
+///     if let Some(b) = balances.get_mut_view((7, request)) { *b -%= 20 };
+///     if !balances.contains_view((8, request)) { event("no account at bank 8") };
+///     balances.get_view((7, request)).copied().unwrap_or(0)
+/// }
+///
+/// //> outcome: value 100
+/// //> trace: no account at bank 8
+/// ```
+pub trait KeyView {
+    /// The borrowed form a key is looked up by.
+    type View;
+
+    /// Feeds `v` into `h`: the words [`Hash::hash`] feeds for a key `v` views.
+    fn hash_view(v: &Self::View, h: &mut Hasher);
+
+    /// `true` when `v` is a view of `self`.
+    fn eq_view(&self, v: &Self::View) -> Bool;
 }
 
 /// The lesser of `a` and `b` by [`Ord`], `a` when they are equal (Rust's `std::cmp::min`). For
@@ -839,6 +920,22 @@ impl<T: Hash> Hash for Buf<T> {
     fn hash(&self, h: &mut Hasher) {
         h.write_u64(self.len().wrap::<u64>());
         for i in 0..self.len() { (&self[i]).hash(h) }
+    }
+}
+
+// A byte buffer viewed as its bytes, hashed as `Hash for Buf<T>` hashes it at `u8`: its length,
+// then one word a byte (not `write_bytes`'s word per eight).
+impl KeyView for Buf<u8> {
+    type View = &[u8];
+
+    fn hash_view(v: & &[u8], h: &mut Hasher) {
+        let b = *v;
+        h.write_u64(b.len().wrap::<u64>());
+        for i in 0..b.len() { h.write_u8(b[i]) }
+    }
+
+    fn eq_view(&self, v: & &[u8]) -> Bool {
+        self.as_bytes() == *v
     }
 }
 

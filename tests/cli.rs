@@ -1659,7 +1659,7 @@ fn simdisk_demo_explore_finds_and_replays_the_lost_record() {
 /// The durable-functions demo (`examples/durable`, systems.md §24): `weir explore
 /// --stop-on-failure` finds the history in which the card is charged twice, the crash before the
 /// charge's journal record is synced (its 40 bytes lost), so the next boot charges again, and `weir run --coins`
-/// replays it; with services that honour `Position::key` as an idempotency key, every history of
+/// replays it; with services that honour `Journal.key()` as an idempotency key, every history of
 /// the same budget charges once and ships once.
 #[test]
 fn durable_demo_explore_finds_the_double_charge_and_keys_fix_it() {
@@ -1681,7 +1681,7 @@ fn durable_demo_explore_finds_the_double_charge_and_keys_fix_it() {
         [
             "rare arms: 1",
             "  #8 crash: the machine crashed before sync",
-            "    lost: 40 bytes written at 32 to disk0/journal",
+            "    lost: 40 bytes written at 32 to disk0/journal-00000000000000000017",
             "outcome: halt \"the card was charged twice\" at 14:38",
             "trace: boot, boot, fatal:the card was charged twice",
         ]
@@ -1694,6 +1694,12 @@ fn durable_demo_explore_finds_the_double_charge_and_keys_fix_it() {
     assert_eq!(
         out,
         "paths: 157 (all), inconclusive: 0\noutcome: every path ends in an outcome\n  value 1001: 157 paths\n"
+    );
+    let (code, out, err) = weir_in(&dir, &["test", "--explore", "world.weir"]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert_eq!(
+        out,
+        "test two_orders_share_one_ledger: ok, 28 paths\n1 tests: 1 passed, 0 failed\n"
     );
 }
 
@@ -4872,6 +4878,38 @@ fn ensures_on_a_picked_view_suggests_the_count_first() {
     assert_eq!(code, 1, "{err}");
     assert!(
         err.contains("compute the count first and slice by it"),
+        "{err}"
+    );
+}
+
+/// A linear type's obligation is its module's (R-Linear clause 3, surface.md §11 "Linear
+/// types"): a user file's `discard` of a `std::fs` `Writer`, and its `..` taking one apart, each
+/// name the module and the consuming method; a type parameter's tells generic code what to do.
+#[test]
+fn discard_linear_outside_module_names_module_and_consumer() {
+    let case = |n: &str| format!("{ROOT}/tests/surface/reject/{n}.weir");
+    let path = case("R-discard-linear-std-writer");
+    let (code, _, err) = weir_in(Path::new(ROOT), &["check", "--format", "short", &path]);
+    assert_eq!(code, 1, "{err}");
+    assert!(
+        err.contains(
+            "`discard` abandons `w: Writer`, which only module `std::fs`, declaring it, may \
+             discard (R-Linear clause 3); consume it with one of its methods `buffered`, `close`"
+        ),
+        "{err}"
+    );
+    assert!(
+        err.contains(
+            "pattern `Writer { … }` takes apart a linear `Writer` outside module `std::fs`, and \
+             drops its private fields `fd`, `at`"
+        ),
+        "{err}"
+    );
+    let path = case("R-discard-linear-generic");
+    let (code, _, err) = weir_in(Path::new(ROOT), &["check", "--format", "short", &path]);
+    assert_eq!(code, 1, "{err}");
+    assert!(
+        err.contains("take a consumer `fn(T)` from the caller"),
         "{err}"
     );
 }
@@ -14560,8 +14598,8 @@ fn where_on_a_non_parameter_says_what_it_names() {
 /// a total, right-aligned to the width of the files' combined size (7 with a directory among
 /// them). Status 0 when every file is read; a diagnostic per file it cannot open or read and
 /// status 1 otherwise, a path outside the directory (`EXDEV`, worded as what it means) among
-/// them; with no file, standard input's counts (empty here). `weir test` runs its `#[test]` over
-/// `std::memfs`.
+/// them; with no file, standard input's counts (empty here). `weir test` also exercises short
+/// reads and partial counts on failure.
 #[test]
 fn wc_counts_files_and_exits_with_their_status() {
     let wc = Path::new(ROOT).join("examples/wc.weir");
@@ -14607,9 +14645,98 @@ fn wc_counts_files_and_exits_with_their_status() {
         (code, out.as_str()),
         (
             0,
-            "test counts_files_made_in_memory: ok\n1 tests: 1 passed, 0 failed\n"
+            "test counts_files_made_in_memory: ok\ntest counts_short_reads_before_error: ok\n\
+             2 tests: 2 passed, 0 failed\n"
         ),
         "{err}"
+    );
+}
+
+/// Decision 14690: `weir run` captures the program's standard output, so its `try_write`
+/// (`StdoutWrite`) answers `Ok`, and prints it with the report after the run. When that print
+/// fails, a run that would exit 0 ends by SIGPIPE for a pipe nobody reads, else exits 9 naming the
+/// error on stderr; a run ending `exit 3` keeps its status. `examples/wc.weir` is such a run.
+#[test]
+fn run_stdout_failures_fail_a_run_ending_0() {
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::Stdio;
+    let dir = Scratch::new("cli-stdout");
+    let ok = "use std::io::{StdoutWrite, write_all};\n\nfn main() -> Bool with Stdout {\n    with StdoutWrite { write_all(b\"hello\\n\") }.is_ok()\n}\n";
+    std::fs::write(dir.join("ok.weir"), ok).expect("write ok.weir");
+    let three = "use std::string::{println};\n\nfn main() -> ExitCode with Stdout {\n    println(&\"hello\");\n    ExitCode { code: 3 }\n}\n";
+    std::fs::write(dir.join("three.weir"), three).expect("write three.weir");
+    let (code, out, err) = weir_in(dir.path(), &["run", "ok.weir"]);
+    assert_eq!(
+        (code, out.as_str()),
+        (0, "hello\noutcome: value true\ntrace: \n"),
+        "{err}"
+    );
+    let wc = Path::new(ROOT).join("examples/wc.weir");
+    let weir = |args: &[&str]| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_weir"));
+        c.current_dir(dir.path()).args(args).stdin(Stdio::null());
+        c
+    };
+    for prog in ["ok.weir", wc.to_str().expect("utf-8 path")] {
+        let mut child = (weir(&["run", prog]).stdout(Stdio::piped()))
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn");
+        // Gone before the run prints its report.
+        drop(child.stdout.take());
+        let out = child.wait_with_output().expect("wait");
+        assert_eq!(
+            (
+                out.status.signal(),
+                String::from_utf8_lossy(&out.stderr).as_ref()
+            ),
+            (Some(13), ""),
+            "{prog}"
+        );
+    }
+    let full = |prog: &str| {
+        let full = (std::fs::File::options().write(true))
+            .open("/dev/full")
+            .expect("open /dev/full");
+        let child = (weir(&["run", prog]).stdout(full))
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn");
+        let out = child.wait_with_output().expect("wait");
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    assert_eq!(
+        full("ok.weir"),
+        (
+            Some(9),
+            "weir: standard output: No space left on device (os error 28)\n".to_string()
+        )
+    );
+    assert_eq!(full("three.weir"), (Some(3), String::new()));
+    // Started with SIGPIPE ignored, `weir run` meets a pipe nobody reads as any other failure
+    // (decision 14697).
+    let (reader, writer) = std::io::pipe().expect("pipe");
+    drop(reader);
+    let ignored = (Command::new("sh"))
+        .args(["-c", "trap '' PIPE; exec \"$0\" run ok.weir"])
+        .arg(env!("CARGO_BIN_EXE_weir"))
+        .current_dir(dir.path())
+        .stdin(Stdio::null())
+        .stdout(writer)
+        .output()
+        .expect("run");
+    assert_eq!(
+        (
+            ignored.status.code(),
+            String::from_utf8_lossy(&ignored.stderr).as_ref()
+        ),
+        (
+            Some(9),
+            "weir: standard output: Broken pipe (os error 32)\n"
+        )
     );
 }
 
@@ -18149,4 +18276,27 @@ fn holder_pair_refusal_names_no_closure() {
         "{err}"
     );
     assert!(!err.contains("beside"), "{err}");
+}
+
+/// A generic callee that writes nothing through an `&mut` it may hand back is named as handing
+/// it back, not as writing through it; a monomorphic wrapper of it writes through it
+/// (decision 13705).
+#[test]
+fn handed_back_refusal_names_the_hand_back() {
+    let src = include_str!("corpus/reject/R-loan-mut-generic-id-handed.w");
+    let (code, _, err) = run("id.w", src, &["check", "--format", "short"]);
+    assert_eq!(code, 1, "{err}");
+    assert!(
+        err.contains(
+            "ended by the call of `id`, which may hand back argument 1 to be written through"
+        ),
+        "{err}"
+    );
+    let src = include_str!("corpus/reject/R-loan-mut-generic-wrapper.w");
+    let (code, _, err) = run("wrapper.w", src, &["check", "--format", "short"]);
+    assert_eq!(code, 1, "{err}");
+    assert!(
+        err.contains("ended by the call of `g`, which writes through argument 1"),
+        "{err}"
+    );
 }

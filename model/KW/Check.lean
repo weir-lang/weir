@@ -699,7 +699,9 @@ where
 /-- The type parameters `t` names, at any depth (`ty_params`). -/
 def tyParamNames : Ty → List String
   | .param tp => [tp.name]
-  | .ref t | .refMut t | .cont t _ | .queue t _ | .box t | .rref _ t | .rbox _ t => tyParamNames t
+  | .ref t | .refMut t | .cont t _ | .queue t _ | .box t | .rref _ t | .rbox _ t | .gen _ t
+  | .tracked _ t | .pool _ t => tyParamNames t
+  | .cons h t => tyParamNames h ++ tyParamNames t
   | _ => []
 
 /-- A value of `t` holds a borrow other than through a type parameter (`borrows_concretely`). -/
@@ -906,6 +908,21 @@ where
   | _, .rref .. | _, .gen .. => true
   | k + 1, .ref u | k + 1, .box u | k + 1, .rbox _ u => go k u
   | k + 1, .struct n | k + 1, .enum n | k + 1, .hstruct n _ =>
+    ((namedParts p n).getD []).any (go k ∘ CTy.of)
+  | _, _ => false
+
+/-- Whether a value of type `t` holds code (`holds_code`): a continuation or a queue, or such a
+type behind a borrow, a box or a handle, in a region owner's release list, or held by value. -/
+def holdsCode (t : CTy) : Bool :=
+  go (walkFuel p t) t
+where
+  go : Nat → CTy → Bool
+  | 0, _ => true
+  | _, .cont .. | _, .queue .. => true
+  | k + 1, .ref u | k + 1, .refMut u | k + 1, .box u | k + 1, .rbox _ u | k + 1, .rref _ u
+  | k + 1, .gen _ u | k + 1, .tracked _ u | k + 1, .pool _ u => go k u
+  | k + 1, .cons h u => go k h || go k u
+  | k + 1, .struct n | k + 1, .enum n | k + 1, .hstruct n _ | k + 1, .henum n _ =>
     ((namedParts p n).getD []).any (go k ∘ CTy.of)
   | _, _ => false
 
@@ -5899,9 +5916,38 @@ def opsChecked (args : List Expr) (oss : List (List Nat)) : M Unit := do
   let own := oss.flatten
   modifyCtx fun c => { c with twoPhase := c.twoPhase.filter (!own.contains ·) }
 
+/-- Whether callee `fd` may hand back what it is given for its parameter `i` (`hands_back`,
+R-Footprint clause 10): a parameter not declared as a shared borrow, which hands on no `&mut`,
+whose declared type names a type parameter and, its type parameters read as `Unit`, holds nothing
+to write through (`opaque`; no code other than its own sees a type parameter inside the fragment,
+which has no effect arguments, `canon` bounds or code-holding parameters), when the result's
+declared type names one of those type parameters or holds code (`holdsCode`: a continuation or a
+queue may hold the value), or another parameter's declared type names one where the callee may
+store a value of it (`hasMutBorrow`). One declared as a borrow or handle is read with parameter
+`i`'s type parameters holding borrows and the others `copy`; one passed by value, a box included,
+with every type parameter `copy`, so it counts only through an `&mut` it holds of its own (a
+handle it holds stores no value that may hold a borrow: R-Store clauses 2 and 3). Whatever `&mut`
+the caller instantiates it with then leaves the call in a value the caller holds, so the call
+writes everything through it (R-Footprint clause 2). -/
+def handsBack (p : Program) (fd : FnDecl) (i : Nat) : Bool :=
+  match fd.params[i]? with
+  | none | some ⟨_, .ref _⟩ => false
+  | some q =>
+    let own := tyParamNames q.ty
+    let names := fun (t : Ty) => (tyParamNames t).any own.contains
+    let bounds := fun (held : Bool) => fd.tparams.map fun tp =>
+      (tp.name, CTy.param { tp with copy := tp.copy || !held || !own.contains tp.name })
+    let stores := fun (t : Ty) => match t with
+      | .ref _ | .refMut _ | .rref .. | .gen .. => hasMutBorrow p ((CTy.of t).subst (bounds true))
+      | _ => hasMutBorrow p ((CTy.of t).subst (bounds false))
+    !own.isEmpty && !mayWriteThrough p (CTy.of q.ty).eraseParams &&
+      (names fd.ret || holdsCode p (CTy.of fd.ret) ||
+        fd.params.zipIdx.any fun (r, j) => j != i && names r.ty && stores r.ty)
+
 /-- A call's `&mut` operands (`mutOperands`) with what the callee `fname` writes through each
 argument and whether it keeps the shapes behind it (R-Footprint, its last published summary: a
-parameter it leaves out writes nothing), and, under a footprint, what each argument hands over
+parameter it leaves out writes nothing, unless the callee may hand it back, `handsBack`, which
+writes everything), and, under a footprint, what each argument hands over
 (`note_handed`). The call has then taken its operands: the loans its footed `&mut` operands
 reserved are two-phase no longer (`call_args`'s entries go, `two_phase_loans`, decision 7344),
 an outer call's in progress staying (decision 7386). A program without `&mut` has none
@@ -5911,7 +5957,11 @@ def callOperands (p : Program) (fname : String) (args : List Expr) (tys pts exps
   if !usesMut p then return
   endArgs args
   let known := ((← get).known.lookup (.body fname)).getD {}
-  let foots := (List.range pts.length).map fun i => (known.writes.lookup i).getD .none
+  let back := fun i => match fnDecl p fname with
+    | some fd => handsBack p fd i
+    | none => false
+  let foots := (List.range pts.length).map fun i =>
+    (known.writes.lookup i).getD (if back i then .all else .none)
   let keeps := (List.range pts.length).map fun i => !known.moves.contains i
   let _ ← mutOperands args tys (some pts) exps oss (got.filterMap (·.node)) foots keeps true l
   if !(← getCtx).foots.isEmpty then

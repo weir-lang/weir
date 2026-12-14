@@ -1,8 +1,9 @@
-// RESP2, the Redis protocol: the commands a client sends, parsed incrementally from a
-// connection's bytes, and the replies encoded back; and the client side, for the simulated
-// clients of `search.weir` and the tests.
+// RESP2, the Redis protocol: the commands a client sends, decoded incrementally from a
+// connection's bytes as they arrive (`Decoder`), and the replies encoded back; and the client
+// side, for the simulated clients of `search.weir` and the tests.
 use std::buf::{Buf};
 use std::bytes::{range, decimal_tail};
+use std::scan::{find, find3};
 use std::test::{assert, assert_eq};
 use types;
 use types::{ClientOp, Reply, Query, Session, Fault, copy_bytes};
@@ -13,6 +14,9 @@ const BULK_MAX: Int = 536870912;
 const COUNT_MAX: Int = 1048576;
 // The longest decimal a header may hold before its `\r\n`: a sign and 20 digits.
 const DIGITS_MAX: usize = 21;
+// The most a bulk string's buffer is allocated ahead of its bytes: a header alone claims no
+// more memory than this, however long a string it announces.
+const AHEAD: usize = 65536;
 
 /// What the bytes at the start of a buffer hold.
 pub enum Parsed {
@@ -89,77 +93,289 @@ fn bounded(v: Int, max: Int) -> Option<usize> {
     if v > max { None } else { usize::try_from(v) }
 }
 
-/// Parses one command, a RESP array of bulk strings or an inline line, at the start of `b`.
+/// Parses one command, a RESP array of bulk strings or an inline line, at the start of `b`: what
+/// a new [`Decoder`] makes of `b`.
 pub fn parse_command(b: &[u8]) -> Parsed with Alloc {
-    match b.get(0) {
-        None => Partial,
-        Some(c) => if c == b'*' { parse_array(b) } else { parse_inline(b) },
-    }
+    let d = Decoder::new();
+    d.decode(b)
 }
 
-// `*<n>\r\n` then `n` bulk strings; an `n` of 0 or below is a command of no arguments, which
-// Redis ignores.
-fn parse_array(b: &[u8]) -> Parsed with Alloc {
-    let (n, at) = match header(b, 0) {
-        Cut => return Partial,
-        Malformed => return Bad,
-        Num(v, next) => (v, next),
-    };
-    let args: Buf<Buf<u8>> = Buf::new();
-    if n > COUNT_MAX {
-        return Bad;
-    }
-    let k = 0;
-    while k < n {
-        let Some(c) = b.get(at) else { return Partial };
-        if c != b'$' {
-            return Bad;
-        }
-        let (len, from) = match header(b, at) {
-            Cut => return Partial,
-            Malformed => return Bad,
-            Num(v, next) => (v, next),
-        };
-        let Some(l) = bounded(len, BULK_MAX) else {
-            return Bad;
-        };
-        let end = from +% l;
-        let Some(arg) = range(b, from, end) else {
-            return Partial;
-        };
-        let Some(whole) = crlf_at(b, end) else { return Partial };
-        if !whole {
-            return Bad;
-        }
-        args.push(copy_bytes(arg));
-        at = end +% 2;
-        k +%= 1;
-    }
-    Command(at, args)
+/// A connection's commands, decoded from its bytes as they arrive, in pieces cut anywhere. What
+/// a command has shown so far is kept here between pieces: the arguments it has, the one being
+/// filled and the header digits seen. So no byte is read again once a later piece comes, each
+/// is copied once, into the argument it belongs to, however finely the command is cut, and a
+/// piece is the caller's again as soon as `decode` answers: nothing here points into it.
+///
+/// A command is a RESP array of bulk strings, `*<n>\r\n` then `n` times `$<len>\r\n<bytes>\r\n`
+/// (an `n` of 0 or below is a command of no arguments, which Redis ignores), or an inline line,
+/// its arguments separated by spaces or tabs, ended by `\n` or `\r\n`.
+pub struct Decoder {
+    stage: Stage,
+    // The command's arguments so far; the last is still filling in `Body`, and in `Inline` while
+    // `open`.
+    args: Buf<Buf<u8>>,
+    // The bulk strings an array has still to come.
+    left: Int,
+    // The bytes a bulk string's body has still to come.
+    need: usize,
+    // A header's bytes from just past its type byte to its `\r`: the first `nd`.
+    digits: [u8; DIGITS_MAX],
+    nd: usize,
+    // An inline line's bytes in the pieces before this one.
+    line: usize,
+    // Whether the inline line's last word reached the end of its piece, so may go on.
+    open: Bool,
 }
 
-// A line of arguments separated by spaces or tabs, ended by `\n` or `\r\n`.
-fn parse_inline(b: &[u8]) -> Parsed with Alloc {
-    let Some(nl) = b.find_byte(b'\n') else {
-        return if b.len() > INLINE_MAX { Bad } else { Partial };
-    };
-    let Some(line) = range(b, 0, nl) else {
-        return Bad;
-    };
-    let args: Buf<Buf<u8>> = Buf::new();
-    let i = 0usize;
-    let n = line.len();
-    while i < n {
-        while i < n && is_blank(line[i]) {
-            i +%= 1;
+// Where a decoder is in the command it has begun.
+enum Stage: copy {
+    // At a command's first byte.
+    Start,
+    // In the `*<n>\r\n` header, past its `*`; `true` once past its `\r`.
+    Count(Bool),
+    // At the `$` of the next bulk string.
+    Dollar,
+    // In a `$<len>\r\n` header, past its `$`; `true` once past its `\r`.
+    Length(Bool),
+    // In a bulk string's body.
+    Body,
+    // Past a body: before its first trailing byte (`None`), or past it and whether it was `\r`.
+    Tail(Option<Bool>),
+    // In an inline line.
+    Inline,
+    // Past a protocol error.
+    Dead,
+}
+
+impl Decoder {
+    /// A decoder at the start of a connection.
+    pub fn new() -> Decoder with Alloc {
+        Decoder {
+            stage: Start,
+            args: Buf::new(),
+            left: 0,
+            need: 0,
+            digits: [0u8; DIGITS_MAX],
+            nd: 0,
+            line: 0,
+            open: false,
         }
-        let start = i;
-        while i < n && !is_blank(line[i]) {
-            i +%= 1;
-        }
-        if start < i { if let Some(w) = range(line, start, i) { args.push(copy_bytes(w)) } }
     }
-    Command(nl +% 1, args)
+
+    /// Takes bytes from the start of `b`, which follow those of the calls before:
+    /// `Command(n, args)` when a command ends with `b[n - 1]`, the bytes after it not yet taken;
+    /// `Partial` when every byte is taken and the command goes on; `Bad` at a protocol error, and
+    /// at every call after one. Its work is linear in the bytes it takes, and what it holds is
+    /// the command's arguments so far: a string announced and not yet received takes at most
+    /// `AHEAD` (64 KiB) of room, and one that grows past that takes its buffer's doubling, at
+    /// most twice the bytes received.
+    ///
+    /// Its verdicts are those of the whole command parsed at once, whatever the cut: the two
+    /// bytes after a body are judged together, as they are when both are there; and an inline
+    /// line without its end is `Bad` once its bytes so far pass `INLINE_MAX` (Redis's rule, so a
+    /// longer line whose `\n` comes in the same piece is taken).
+    pub fn decode(&mut self, b: &[u8]) -> Parsed with Alloc {
+        let i = 0usize;
+        while i < b.len() {
+            let c = b[i];
+            match self.stage {
+                // What the piece holds whole, a header or a bulk string, is read at once; what it
+                // cuts, a byte at a time.
+                Start => if c == b'*' {
+                    match header(b, i) {
+                        Cut => {
+                            self.nd = 0;
+                            self.stage = Count(false);
+                            i +%= 1
+                        },
+                        Malformed => return self.dead(),
+                        Num(n, next) => {
+                            i = next;
+                            if let Some(p) = self.count(n, i) { return p }
+                        },
+                    }
+                } else {
+                    self.line = 0;
+                    self.stage = Inline
+                },
+                Count(false) => {
+                    i +%= 1;
+                    if c == b'\r' {
+                        self.stage = Count(true)
+                    } else if !self.digit(c) {
+                        return self.dead()
+                    }
+                },
+                Count(true) => {
+                    i +%= 1;
+                    let Some(n) = self.number(c) else { return self.dead() };
+                    if let Some(p) = self.count(n, i) { return p }
+                },
+                Dollar => {
+                    if c != b'$' { return self.dead() };
+                    match header(b, i) {
+                        Cut => {
+                            self.nd = 0;
+                            self.stage = Length(false);
+                            i +%= 1
+                        },
+                        Malformed => return self.dead(),
+                        Num(len, next) => {
+                            let Some(l) = bounded(len, BULK_MAX) else { return self.dead() };
+                            let end = next +% l;
+                            match (range(b, next, end), crlf_at(b, end)) {
+                                (Some(arg), Some(crlf)) => {
+                                    if !crlf { return self.dead() };
+                                    self.args.push(copy_bytes(arg));
+                                    i = end +% 2;
+                                    if let Some(p) = self.ended(i) { return p }
+                                },
+                                _ => {
+                                    i = next;
+                                    self.string(l)
+                                },
+                            }
+                        },
+                    }
+                },
+                Length(false) => {
+                    i +%= 1;
+                    if c == b'\r' {
+                        self.stage = Length(true)
+                    } else if !self.digit(c) {
+                        return self.dead()
+                    }
+                },
+                Length(true) => {
+                    i +%= 1;
+                    let Some(len) = self.number(c) else { return self.dead() };
+                    let Some(l) = bounded(len, BULK_MAX) else { return self.dead() };
+                    self.string(l)
+                },
+                Body => {
+                    let room = b.len() -% i;
+                    let end = if self.need < room { i +% self.need } else { b.len() };
+                    let Some(part) = range(b, i, end) else { return self.dead() };
+                    if let Some(a) = self.args.last_mut() { a.extend_from_bytes(part) };
+                    self.need -%= part.len();
+                    i = end;
+                    if self.need == 0 { self.stage = Tail(None) }
+                },
+                Tail(None) => {
+                    i +%= 1;
+                    self.stage = Tail(Some(c == b'\r'))
+                },
+                Tail(Some(cr)) => {
+                    i +%= 1;
+                    if !cr || c != b'\n' { return self.dead() };
+                    if let Some(p) = self.ended(i) { return p }
+                },
+                Inline => {
+                    let nl = find(b, i, b'\n');
+                    if nl < b.len() {
+                        self.words(b, i, nl);
+                        return self.finish(nl +% 1)
+                    };
+                    // `line` is at most `INLINE_MAX`, so the sum does not wrap.
+                    let more = b.len() -% i;
+                    if self.line +% more > INLINE_MAX { return self.dead() };
+                    self.words(b, i, b.len());
+                    self.line +%= more;
+                    i = b.len()
+                },
+                Dead => return Bad,
+            }
+        }
+        match self.stage {
+            Dead => Bad,
+            _ => Partial,
+        }
+    }
+
+    // Keeps header byte `c`, one before its `\r`: false past the most a header holds.
+    fn digit(&mut self, c: u8) -> Bool {
+        let k = self.nd;
+        if k >= DIGITS_MAX { return false };
+        self.digits[k] = c;
+        self.nd = k +% 1;
+        true
+    }
+
+    // Begins an array of `n` bulk strings, its header ending `i` bytes into the piece: `Bad`
+    // past the most an array holds, the command when it holds none; `None` when its strings
+    // follow.
+    fn count(&mut self, n: Int, i: usize) -> Option<Parsed> with Alloc {
+        if n > COUNT_MAX { return Some(self.dead()) };
+        if n < 1 { return Some(self.finish(i)) };
+        self.left = n;
+        self.stage = Dollar;
+        None
+    }
+
+    // Begins a bulk string of `l` bytes the piece cuts, with room for at most `AHEAD` of them.
+    fn string(&mut self, l: usize) with Alloc {
+        self.args.push(Buf::with_capacity(if l < AHEAD { l } else { AHEAD }));
+        self.need = l;
+        self.stage = if l == 0 { Tail(None) } else { Body };
+    }
+
+    // A bulk string ended `i` bytes into the piece: the command when it was the last; `None`
+    // while strings are still to come.
+    fn ended(&mut self, i: usize) -> Option<Parsed> with Alloc {
+        self.left -%= 1;
+        if self.left < 1 { return Some(self.finish(i)) };
+        self.stage = Dollar;
+        None
+    }
+
+    // The header's number, given the byte after its `\r`: `None` unless that is `\n` and the
+    // header is a decimal.
+    fn number(&self, lf: u8) -> Option<Int> {
+        if lf != b'\n' { return None };
+        range(&self.digits, 0, self.nd)?.parse_int().ok()
+    }
+
+    // Appends the words of `b[lo..hi]`, a piece of an inline line, to the arguments: the runs of
+    // bytes that are not blanks, the first going on with the line's last word when that one
+    // reached the end of its piece.
+    fn words(&mut self, b: &[u8], lo: usize, hi: usize) with Alloc {
+        let Some(part) = range(b, lo, hi) else { return };
+        let n = part.len();
+        let i = 0usize;
+        while i < n {
+            if is_blank(part[i]) {
+                self.open = false;
+                i +%= 1
+            } else {
+                let end = find3(part, i, b' ', b'\t', b'\r');
+                if let Some(w) = range(part, i, end) { self.word(w) };
+                self.open = end >= n;
+                i = end
+            }
+        }
+    }
+
+    // Appends `w` to the line's last word while it is open, else as a word of its own.
+    fn word(&mut self, w: &[u8]) with Alloc {
+        if self.open {
+            if let Some(a) = self.args.last_mut() { a.extend_from_bytes(w) }
+        } else {
+            self.args.push(copy_bytes(w))
+        }
+    }
+
+    // The command just ended, `n` bytes into the piece, with the arguments it has.
+    fn finish(&mut self, n: usize) -> Parsed with Alloc {
+        self.stage = Start;
+        self.open = false;
+        Command(n, replace(&mut self.args, Buf::new()))
+    }
+
+    // A protocol error, which ends the connection: every later call answers `Bad` too.
+    fn dead(&mut self) -> Parsed {
+        self.stage = Dead;
+        Bad
+    }
 }
 
 fn is_blank(c: u8) -> Bool {
@@ -652,6 +868,197 @@ fn bad_input() with Panic, Alloc {
         long.extend_from_bytes(&chunk);
     }
     let Bad = parse_command(long.as_bytes()) else { Panic.panic("an endless inline line") };
+}
+
+// Pipelined commands of every shape: an array with a CRLF and an empty string inside, an inline
+// line, `*0` and `*-1` (no arguments), an array of one, an empty inline line.
+fn piped() -> Buf<u8> with Alloc {
+    let b: Buf<u8> = Buf::new();
+    put_command(&words(&["SET", "k", "v\r\nw", ""]), &mut b);
+    b.extend_from_str("  get \t key  \r\n*0\r\n*-1\r\n");
+    put_command(&words(&["PING"]), &mut b);
+    b.extend_from_str("\n");
+    b
+}
+
+// The arguments of each command of `piped`.
+fn piped_args() -> Buf<Buf<Buf<u8>>> with Alloc {
+    let c: Buf<Buf<Buf<u8>>> = Buf::new();
+    c.push(words(&["SET", "k", "v\r\nw", ""]));
+    c.push(words(&["get", "key"]));
+    c.push(Buf::new());
+    c.push(Buf::new());
+    c.push(words(&["PING"]));
+    c.push(Buf::new());
+    c
+}
+
+fn same_commands(a: &Buf<Buf<Buf<u8>>>, b: &Buf<Buf<Buf<u8>>>) -> Bool {
+    if a.len != b.len {
+        return false;
+    }
+    for i in 0..a.len {
+        if i < b.len && !same_args(a.get_ref(i), b.get_ref(i)) {
+            return false;
+        }
+    }
+    true
+}
+
+// Gives `d` all of `b`, pushing each command it decodes: false at a protocol error.
+fn feed(d: &mut Decoder, b: &[u8], got: &mut Buf<Buf<Buf<u8>>>) -> Bool with Alloc {
+    let at = 0usize;
+    loop {
+        let Some(rest) = range(b, at, b.len()) else { return true };
+        match d.decode(rest) {
+            Partial => return true,
+            Bad => return false,
+            Command(n, args) => {
+                got.push(args);
+                at +%= n
+            },
+        }
+    }
+}
+
+#[test]
+fn one_byte_at_a_time() with Panic, Alloc {
+    let b = piped();
+    let all = b.as_bytes();
+    let d = Decoder::new();
+    let got: Buf<Buf<Buf<u8>>> = Buf::new();
+    for i in 0..all.len() {
+        match d.decode(&all[i..i + 1]) {
+            Partial => (),
+            Bad => Panic.panic("a byte of a command is a protocol error"),
+            Command(n, args) => {
+                assert_eq(n, 1);
+                got.push(args)
+            },
+        }
+    }
+    assert(same_commands(&got, &piped_args()), "the commands, a byte at a time");
+    let Partial = d.decode(b"") else { Panic.panic("nothing left over") };
+}
+
+#[test]
+fn every_cut_in_two() with Panic, Alloc {
+    let b = piped();
+    let all = b.as_bytes();
+    let want = piped_args();
+    for cut in 0..all.len() {
+        let d = Decoder::new();
+        let got: Buf<Buf<Buf<u8>>> = Buf::new();
+        assert(feed(&mut d, &all[..cut], &mut got), "the first piece");
+        assert(feed(&mut d, &all[cut..], &mut got), "the second piece");
+        assert(same_commands(&got, &want), "the commands, cut in two");
+    }
+}
+
+#[test]
+fn bad_input_a_byte_at_a_time() with Panic, Alloc {
+    // Each malformed command and the byte that decides it: a header is judged at its `\n`, the
+    // two bytes after a body together, a header past 21 bytes at its 22nd.
+    let bad: [(&[u8], usize); 7] = [
+        (b"*1\r\n+GET\r\n", 4),
+        (b"*x\r\n", 3),
+        (b"*1\r\n$3\r\nGETxx", 12),
+        (b"*1\r\n$-1\r\n", 8),
+        (b"*1\r\n$600000000\r\n", 15),
+        (b"*2000000\r\n", 9),
+        (b"*1\r\n$0000000000000000000003\r\n", 26),
+    ];
+    for c in &bad {
+        let b = c.0;
+        let d = Decoder::new();
+        for i in 0..b.len() {
+            match d.decode(&b[i..i + 1]) {
+                Partial => assert(i < c.1, "partial past the deciding byte"),
+                Bad => assert(i >= c.1, "bad before the deciding byte"),
+                Command(_, _) => Panic.panic("a malformed command decoded"),
+            }
+        }
+        let Bad = d.decode(b"PING\r\n") else { Panic.panic("decoding goes on past an error") };
+    }
+}
+
+#[test]
+fn limits() with Panic, Alloc {
+    let Command(n, got) = parse_command(b"*1\r\n$000000000000000000003\r\nabc\r\n") else {
+        Panic.panic("a header of 21 bytes")
+    };
+    assert_eq(n, 33);
+    assert(same_args(&got, &words(&["abc"])), "a header of 21 bytes");
+    let Partial = parse_command(b"*1048576\r\n") else { Panic.panic("the largest count") };
+    let Bad = parse_command(b"*1048577\r\n") else { Panic.panic("a count past the largest") };
+    let Bad = parse_command(b"*1\r\n$536870913\r\n") else {
+        Panic.panic("a length past the largest")
+    };
+    // The longest string announced takes room for `AHEAD` bytes, not for itself.
+    let d = Decoder::new();
+    let Partial = d.decode(b"*1\r\n$536870912\r\nabc") else { Panic.panic("the longest length") };
+    assert_eq(d.args.len, 1);
+    assert_eq(d.args.get_ref_checked(0).cap, AHEAD);
+}
+
+#[test]
+fn inline_limit_in_pieces() with Panic, Alloc {
+    // An inline line without its end may reach `INLINE_MAX` bytes, in any pieces.
+    let kb = [b'a'; 1024];
+    let d = Decoder::new();
+    for _i in 0..64 {
+        let Partial = d.decode(&kb) else { Panic.panic("a long inline line") };
+    }
+    let e = Decoder::new();
+    for _i in 0..64 {
+        let Partial = e.decode(&kb) else { Panic.panic("a long inline line") };
+    }
+    let Command(1, got) = d.decode(b"\n") else { Panic.panic("the longest inline line") };
+    assert_eq(got.len, 1);
+    assert_eq(got.get_ref_checked(0).len, INLINE_MAX);
+    let Bad = e.decode(b"a") else { Panic.panic("an inline line past the longest") };
+}
+
+#[test]
+fn long_inline_line_in_one_piece() with Panic, Alloc {
+    // Past `INLINE_MAX`, a line is taken when its end comes in the same piece (Redis's rule).
+    let kb = [b'a'; 1024];
+    let long: Buf<u8> = Buf::new();
+    for _i in 0..70 {
+        long.extend_from_bytes(&kb);
+    }
+    long.extend_from_str(" b\r\n");
+    let Command(n, got) = parse_command(long.as_bytes()) else {
+        Panic.panic("a line in one piece")
+    };
+    assert_eq(n, long.len);
+    assert_eq(got.len, 2);
+}
+
+#[test]
+fn many_arguments_a_byte_at_a_time() with Panic, Alloc {
+    // No byte is read again, so a command of 400 arguments given a byte at a time fits the
+    // test's fuel; parsing it again from its start at each byte would take 400 times as much.
+    let a: Buf<Buf<u8>> = Buf::new();
+    for _i in 0..400 {
+        a.push(copy_bytes(b"x"));
+    }
+    let b: Buf<u8> = Buf::new();
+    put_command(&a, &mut b);
+    let all = b.as_bytes();
+    let d = Decoder::new();
+    let whole = 0;
+    for i in 0..all.len() {
+        match d.decode(&all[i..i + 1]) {
+            Partial => (),
+            Bad => Panic.panic("a byte of a command is a protocol error"),
+            Command(_, args) => {
+                assert(same_args(&args, &a), "the arguments");
+                whole +%= 1
+            },
+        }
+    }
+    assert_eq(whole, 1);
 }
 
 #[test]

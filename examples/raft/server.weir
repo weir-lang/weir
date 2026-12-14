@@ -15,15 +15,16 @@ use std::map::{HashMap};
 use std::sync::{Notify};
 use std::fs::{Dir};
 use std::error::{ErrorKind};
-use std::net::{Addr, Net, Socket, listen, accept, connect, recv, close};
-use std::sim::{Crash, crash_point};
+use std::net::{Addr, Net, Shutdown, Socket, listen, accept, connect, recv, close};
+use std::sim::{Crash, crash_point, net_world, node, disk_root, Network, Draws};
 use std::rand::{Draw};
 use std::time::{Duration};
-use types::{Input, Outbox, Answer, Reply, ClientOp, Session, copy_bytes};
+use std::test::{assert_eq};
+use types::{Input, Outbox, Answer, Reply, ClientOp, Session, NodeId, copy_bytes};
 use raft::{Config, Node, Observer};
 use wal::{Wal, WalConfig, Opened, open};
 use wire::{put_msg, frame_len, get_msg};
-use resp::{Parsed, Request, parse_command, to_request, put_reply};
+use resp::{Parsed, Request, Decoder, to_request, put_reply};
 use bugs::{Bug};
 
 // A crash point fires this many times in a hundred under a seeded search.
@@ -340,7 +341,9 @@ enum Slot {
 }
 
 // Serves one client: each read's whole commands are a batch, posted together (pipelining), and
-// their replies sent in order once all are answered.
+// their replies sent in order once all are answered. A command a read leaves unfinished waits in
+// `dec`, which reads no byte again in a later read however the client's bytes are cut; at the
+// end of the stream it is dropped unanswered.
 fn client_conn(s: Socket, conn: u64, client: u64, inbox: &Arc<Inbox>, base: u16) with
     Net,
     Lock portable,
@@ -348,7 +351,7 @@ fn client_conn(s: Socket, conn: u64, client: u64, inbox: &Arc<Inbox>, base: u16)
 {
     let mb = arc(Mailbox { answers: mutex(Deque::new()), bell: Notify::new() });
     post(inbox, Event::Open(conn, arc_clone(&mb)));
-    let buf: Buf<u8> = Buf::new();
+    let dec = Decoder::new();
     let chunk = [0u8; CHUNK];
     let seq = 0u64;
     let open = true;
@@ -357,8 +360,7 @@ fn client_conn(s: Socket, conn: u64, client: u64, inbox: &Arc<Inbox>, base: u16)
             Ok(n) => if n == 0 {
                 open = false
             } else {
-                buf.extend_from_bytes(&chunk[..n]);
-                open = batch(&s, &mut buf, &mut seq, conn, client, &mb, inbox, base)
+                open = batch(&s, &mut dec, &chunk[..n], &mut seq, conn, client, &mb, inbox, base)
             },
             Err(_) => open = false,
         }
@@ -378,11 +380,13 @@ fn stamp(op: ClientOp, client: u64, seq: u64) -> ClientOp {
     }
 }
 
-// Runs the whole commands at the front of `buf` and sends their replies: false when the
-// connection is done (a protocol error, or a failed send).
+// Runs each command that ends in `input`, a read's bytes (the first may have begun in an earlier
+// read), and sends their replies: false when the connection is done (a protocol error, or a
+// failed send).
 fn batch(
     s: &Socket,
-    buf: &mut Buf<u8>,
+    dec: &mut Decoder,
+    input: &[u8],
     seq: &mut u64,
     conn: u64,
     client: u64,
@@ -397,8 +401,8 @@ fn batch(
     let ok = true;
     let more = true;
     while more {
-        let Some(rest) = range(buf.as_bytes(), at, buf.len) else { break };
-        match parse_command(rest) {
+        let Some(rest) = range(input, at, input.len()) else { break };
+        match dec.decode(rest) {
             Partial => more = false,
             Bad => {
                 let e: Buf<u8> = Buf::new();
@@ -422,7 +426,6 @@ fn batch(
             },
         }
     };
-    consume(buf, at);
     let replies: Buf<Option<Reply>> = Buf::with_capacity(runs);
     for _i in 0..runs { replies.push(None) };
     let got = 0usize;
@@ -591,4 +594,79 @@ pub handler NoCrash: shared for Crash -> Bool {
 /// A production node checks nothing.
 pub handler Unobserved: shared for Observer {
     fn observe(_node, _out) {}
+}
+
+// The only node of a cluster of one, on directory `n` of `std::sim`'s disk, its clients on port
+// 7800.
+fn boot_alone() with Net, Lock, Alloc, Draw, Crash, Loopback {
+    let cfg = Config {
+        id: NodeId { v: 0 },
+        size: 1,
+        election: 10,
+        heartbeat: 3,
+        snapshot_every: 4,
+        seed: 1,
+        bug: Bug::Clean,
+    };
+    let opened = match disk_root() {
+        Ok(root) => {
+            let _made = root.mkdir(b"n");
+            root.open_dir(b"n")
+        },
+        Err(e) => Err(e),
+    };
+    if let Ok(dir) = opened {
+        with Unobserved { serve(cfg, Ports { client: 7800, peer: 7900 }, dir, 1) }
+    }
+}
+
+// What a node alone answers `req`, sent a byte at a time on a connection of its own (until the
+// node closes it) once the node has won its election, then the sending side ended and the
+// replies read to the end of the stream. Every `recv` of more than a byte comes up short, so
+// the node meets most commands over several reads, each answered with the batch of the read
+// that ends it, and a read may end one command and hold the next.
+fn answer_in_pieces(req: &[u8]) -> Buf<u8> with Alloc, Loopback, Panic, Lock {
+    net_world(0, Draws::Seed(1), Network { fail: 0, short: 100, latency: 0, cut: 0 }, || {
+        spawn(|| -> Unit {
+            let _ = node(|| boot_alone());
+        });
+        sleep(100);
+        let got: Buf<u8> = Buf::new();
+        if let Ok(fd) = connect(Addr::loopback(7800)) {
+            let s = Socket { fd: fd };
+            for i in 0..req.len() {
+                let Some(one) = range(req, i, i +% 1) else { break };
+                if s.send_all(one).is_err() { break };
+            }
+            let _shut = s.shutdown(Shutdown::Write);
+            let chunk = [0u8; 64];
+            loop {
+                match recv(&s.fd, &mut chunk) {
+                    Ok(n) => if n == 0 { break } else { got.extend_from_bytes(&chunk[..n]) },
+                    Err(_) => break,
+                }
+            }
+        };
+        stop();
+        got
+    })
+}
+
+#[test]
+fn pipelined_commands_in_pieces() with Alloc, Loopback, Panic, Lock {
+    let req = b"PING\r\n*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$2\r\nv1\r\n get  k\r\n*2\r\n$4\r\nINCR\r\n$1\r\nk\r\n*1\r\n$4\r\nECHO\r\n*0\r\n\r\n";
+    let want = b"+PONG\r\n+OK\r\n$2\r\nv1\r\n-ERR value is not an integer or out of range\r\n-ERR unknown command 'ECHO', with args beginning with: \r\n";
+    assert_eq(answer_in_pieces(req).as_bytes(), want);
+}
+
+#[test]
+fn a_protocol_error_in_pieces_closes() with Alloc, Loopback, Panic, Lock {
+    let got = answer_in_pieces(b"PING\r\n*1\r\n+x\r\nPING\r\n");
+    assert_eq(got.as_bytes(), b"+PONG\r\n-ERR Protocol error\r\n");
+}
+
+#[test]
+fn a_command_cut_by_the_end_is_dropped() with Alloc, Loopback, Panic, Lock {
+    let got = answer_in_pieces(b"PING\r\n*2\r\n$3\r\nGET\r\n$1\r\n");
+    assert_eq(got.as_bytes(), b"+PONG\r\n");
 }

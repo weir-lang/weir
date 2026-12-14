@@ -658,8 +658,9 @@ pub fn lower<'a>(idx: &'a Index<'_>, sources: &'a SourceMap, entry: &str) -> Res
         f.roles = cx.roles_of(&f.name);
     }
     // A closure's function under the root's handlers reaches no indirect call supplying what
-    // it does not run as: indirect calls of its signature (types are monomorphic).
-    for (func, bound) in cx.rooted_closures.values() {
+    // it does not run as: indirect calls of its type (types are monomorphic), its signature
+    // and its capabilities' effects, since every capability passes as a `Ptr`.
+    for (&t, (func, bound)) in &cx.rooted_closures {
         let Some(f) =
             (cx.fn_index.get(func).map(|&i| &fns[i])).filter(|f| f.roles.has(FnRoles::ESCAPED))
         else {
@@ -668,8 +669,13 @@ pub fn lower<'a>(idx: &'a Index<'_>, sources: &'a SourceMap, entry: &str) -> Res
         let params = (f.params[1..].iter())
             .map(|p| f.locals[p.local.0 as usize])
             .collect::<Vec<_>>();
-        if (cx.indirect_caps.iter()).any(|((args, ret), caps)| {
-            *args == params && *ret == f.ret && !closures::runs_as_supplied(bound, caps)
+        let ClosureTemplate { site, shape, .. } = &cx.closure_templates[t];
+        let effects = closures::effect_names(cx.idx, shape.clos_caps, &site.ty_subst);
+        if (cx.indirect_caps.iter()).any(|((args, ret), names, caps)| {
+            *args == params
+                && *ret == f.ret
+                && *names == effects
+                && !closures::runs_as_supplied(bound, caps)
         }) {
             return Err(
                 "an indirect call supplying a closure's capability another handler"
@@ -958,9 +964,10 @@ struct LowerCtx<'a, 'p> {
     /// `shield`, each with its literal in `closure_templates`, from which a call under a
     /// `shield` builds the function for the captures it covers.
     closure_sources: HashMap<String, usize>,
-    /// Each indirect call's signature and the capabilities it supplies: none may reach a
-    /// `rooted_closures` function that does not run as they are.
-    indirect_caps: HashSet<(CallSig, Vec<CapId>)>,
+    /// Each indirect call's signature, its callback's capability effects by name (sorted) and
+    /// the capabilities it supplies: none may reach a `rooted_closures` function that does not
+    /// run as they are.
+    indirect_caps: HashSet<(CallSig, Vec<String>, Vec<CapId>)>,
     /// The functions (by name) and clauses (`handler.op`) whose instance is being lowered, each
     /// with the epoch its lowering began at: a call of one already on the stack twice is not
     /// specialised to a literal whose template this instance made (`specialises`), so that
@@ -1264,16 +1271,26 @@ impl<'a, 'p> LowerCtx<'a, 'p> {
     }
 
     /// Whether a call of `unit` is specialised to the templated literal `t` it is handed: not
-    /// once `unit` is on the lowering stack twice and the literal's template was made since
-    /// its last entry, which recursion handing a literal that captures the callback it was
-    /// handed would repeat without end; a template made before that entry is finite in number,
-    /// so the recursion reaches an instance already made (decision 1780).
+    /// once `unit` is on the lowering stack twice, the literal's template was made since its
+    /// last entry and another template of the same literal was made since its first: recursion
+    /// handing a literal that captures the callback it was handed makes a template of that
+    /// literal per level without end. A template made before the last entry is finite in
+    /// number, so the recursion reaches an instance already made (decision 1780); a literal's
+    /// first template since the first entry is one per literal, so distinct literals nest
+    /// `unit` finitely (a callback calling a function that hands `unit` a literal of its own).
     fn specialises(&self, unit: &str, t: usize) -> bool {
-        let mut on = self.lowering.iter().rev().filter(|(u, _)| u == unit);
-        let Some((_, last)) = on.next() else {
+        let mut on = (self.lowering.iter())
+            .filter(|(u, _)| u == unit)
+            .map(|&(_, e)| e);
+        let (Some(first), Some(second)) = (on.next(), on.next()) else {
             return true;
         };
-        on.next().is_none() || self.closure_templates[t].epoch < *last
+        let last = on.next_back().unwrap_or(second);
+        let tmpl = &self.closure_templates[t];
+        tmpl.epoch < last
+            || !(self.closure_templates.iter().enumerate().rev())
+                .take_while(|(_, o)| o.epoch >= first)
+                .any(|(k, o)| k != t && o.expr.is_some() && o.expr == tmpl.expr)
     }
 
     /// Whether blocks through `cid` come from an arena by its static identity: an arena's own

@@ -1452,7 +1452,10 @@ fn join_programs_explore_one_outcome() {
 /// carrying values that own memory, each destroyed exactly once, queued ones by the channel
 /// (`pool_channel_owned`, `pool_join_owned`); the channel's tries (`pool_channel_try`);
 /// `Semaphore` handing its permit in turn, and keeping it from a task cancelled while it waits
-/// (`pool_semaphore`, `pool_semaphore_stop`); `OnceCell::get_or_init` running one initializer,
+/// (`pool_semaphore`, `pool_semaphore_stop`); its `Permit` released once on each path, by hand,
+/// by an error exit, by a cancelled wait it is held across and by a panic that ends its task
+/// (`pool_permit`, `pool_permit_cancel`, `pool_permit_panic`); `OnceCell::get_or_init` running
+/// one initializer,
 /// and another after one aborts (`pool_once_init`, `pool_once_init_panic`); `join_any` and
 /// `join_all` (`pool_join_any`). The least path count says the race was explored.
 fn task_primitive_programs_explore_one_outcome() {
@@ -1462,6 +1465,9 @@ fn task_primitive_programs_explore_one_outcome() {
         ("tests/std/pool_channel_try.weir", 500),
         ("tests/std/pool_semaphore.weir", 200),
         ("tests/std/pool_semaphore_stop.weir", 80),
+        ("tests/std/pool_permit.weir", 200),
+        ("tests/std/pool_permit_cancel.weir", 250),
+        ("tests/std/pool_permit_panic.weir", 100),
         ("tests/std/pool_once_init.weir", 40),
         ("tests/std/pool_once_init_panic.weir", 25),
         ("tests/std/pool_join_any.weir", 150),

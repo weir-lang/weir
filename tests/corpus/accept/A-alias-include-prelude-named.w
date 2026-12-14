@@ -2,7 +2,7 @@
 // `write` is charged as `Stdout`, the effect declaring it, which `Out` includes, so an alias naming `Out` admits it (`bound::Bound::admits`, by inclusion) in the checker and in `effect-row` alike (decision 5424).
 //~ OUTCOME value 1
 effect Out : Stdout { }
-handler H for Out { tail write(s: Str) { () } tail write_bytes(b: &Bytes) { () } }
+handler H for Out { tail write(s: Str) { () } tail write_bytes(b: &Bytes) { () } tail try_write(b: &Bytes) { Ok<Unit, Int>(()) } }
 limit out = names only {Out} ground {};
 fn g[x: Out]() -> Int within out { x.write("hi"); 1 }
 fn main() -> Int { with x = H { g[x]() } }

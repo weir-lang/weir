@@ -3922,15 +3922,20 @@ impl<'p> Checker<'p> {
         // leaves out writes nothing, but one declared at a type parameter that code typed at
         // the instantiation sees (`seen_tparams`) is handed to that code, which may write
         // through it and change a shape behind it however this call instantiates it.
+        // One the callee may hand back (`hands_back`) writes everything: what it is given
+        // leaves the call in a value this code holds, as a copy of an `&mut` does.
         let unseen = |i: usize| {
             (f.params.get(i)).is_some_and(|p| {
                 matches!(p.ty, Ty::Borrow(Mutability::Mut, ..)) || self.opaque(&p.ty, &named)
             })
         };
+        let back: Vec<bool> = (0..pts.len())
+            .map(|i| !summary.writes.contains_key(&i) && self.hands_back(&f, &named, i))
+            .collect();
         let foots: Vec<&Footprint> = (0..pts.len())
             .map(|i| match summary.writes.get(&i) {
                 Some(w) => w,
-                None if unseen(i) => Footprint::NONE,
+                None if !back[i] && unseen(i) => Footprint::NONE,
                 None => &Footprint::All,
             })
             .collect();
@@ -3941,7 +3946,7 @@ impl<'p> Checker<'p> {
             .transient_mut_arg((f.params, &pts), (&ret_sub, f.ret, &named), args)
             .map(|a| a.id);
         let outs = self.out_args(ctx, &f, args);
-        for a in args {
+        for (i, a) in args.iter().enumerate() {
             // `note_handed` below judges an argument by the parameter it is passed as.
             let footed = matches!(
                 a.kind,
@@ -3957,6 +3962,7 @@ impl<'p> Checker<'p> {
                 u.footed |= footed;
                 u.out |= out;
                 u.transient |= transient == Some(a.id);
+                u.handed_back |= footed && back.get(i).is_some_and(|&b| b);
             }
         }
         // A method's receiver is named as such in reports (`arg_name`).

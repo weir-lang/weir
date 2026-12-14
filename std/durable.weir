@@ -7,15 +7,14 @@
 //! files, `world.weir` on a simulated disk):
 //!
 //! ```text
-//! with JournalFile(&log, &pos) { with Stripe(&pos) { with Durable::<Shop> { checkout(17) } } }
+//! with JournalFile(&log) { with Stripe { with Durable::<Shop> { checkout(17) } } }
 //! ```
 //!
-//! What makes the replay exact is the workflow's row: Weir code reaches no clock, random number,
-//! file or network except through a capability, so a function whose row names `E` alone (beside
-//! `Alloc`, `Panic` and `Throw`) sees nothing between two ops of `E` that a replay could see
-//! differently. An op in flight at a crash, performed but not yet journaled, is performed again
-//! on the next run, with the same [`Position::key`]: an op's handler that passes the key on as an
-//! idempotency key makes it exactly once (docs/research/durable.md).
+//! Run one sequential workflow per journal. Restart it with the same inputs and code. A row
+//! naming only `E` rules out direct access to the clock, randomness, files and network, but
+//! the workflow must also avoid other sources of variation such as shared mutable inputs.
+//! An op performed but not yet journaled at a crash runs again with the same [`Journal::key`].
+//! Its service must remember the answer under the whole key, not just the step number.
 //!
 //! The journal is a file of records, each `[len: u32][checksum: u32][body]`, little-endian, the
 //! checksum FNV-1a over the body, the body `[op: u32][args len: u32][args][answer]` with the op
@@ -24,44 +23,82 @@
 //! torn record, the last, which reads as absent and the next record overwrites.
 use buf::{Buf};
 use codec::{Encode, Decode, to_bytes, from_bytes};
+use cmp::{Eq, Hash, DeriveEq, DeriveHash};
 use fs::{Fs, Dir, Writer};
 use error::{ErrorKind};
 use effect::{Op};
 use option::{};
 use result::{};
 
-/// Where a journal is: the offset of its next record and how many records precede it. Made by
-/// the caller, lent to the [`JournalFile`] and to any handler that wants [`Position::key`].
-pub struct Position {
+/// The application's stable identity for one workflow. Use the same one on every restart and
+/// never reuse it for another workflow reaching the same services, even in another directory.
+pub struct Workflow: copy {
+    pub id: u64,
+}
+
+impl Eq for Workflow = DeriveEq;
+
+impl Hash for Workflow = DeriveHash;
+
+impl Workflow {
+    /// The journal's file name: `journal-` and the workflow ID as twenty decimal digits.
+    pub fn name(self) -> [u8; 28] {
+        let name = [0u8; 28];
+        let prefix = b"journal-";
+        for i in 0..prefix.len() { name.set(i, prefix[i]) };
+        let v = self.id;
+        for i in 0usize..20usize {
+            name.set(27 - i, b'0' +% (v % 10).wrap::<u8>());
+            v /= 10
+        };
+        name
+    }
+}
+
+/// One logical operation. A retry has the same key; the first steps of two workflows do not.
+pub struct Key: copy {
+    pub workflow: Workflow,
+    pub step: Int,
+}
+
+impl Eq for Key = DeriveEq;
+
+impl Hash for Key = DeriveHash;
+
+/// The journal of one workflow, positioned at the next operation to replay or record.
+#[on_abort = abandon]
+pub struct Log: linear {
+    file: Writer,
+    workflow: Workflow,
     at: Atomic<Int>,
     n: Atomic<Int>,
 }
 
-impl Position {
-    /// The start of a journal.
-    pub fn new() -> Position {
-        Position { at: atomic(0), n: atomic(0) }
-    }
+fn abandon(log: Log) with Fs {
+    let _ = log.close();
+}
 
-    /// The index of the op being performed among the workflow's ops: the same on every run of
-    /// the workflow, so an op's handler can pass it on as an idempotency key.
-    pub fn key(&self) -> Int {
-        self.n.load(SeqCst)
+impl Log {
+    /// Closes the journal. Reopen it to replay from the beginning.
+    pub fn close(self) -> Result<Unit, ErrorKind> with Fs {
+        let Log { file, workflow: _workflow, at: _at, n: _n } = self;
+        file.close()
     }
 }
 
-/// Opens the journal `name` beneath `dir` for a [`JournalFile`], creating it the first time and
-/// syncing `dir`, so the file's name is durable before any record is: a journal whose creation a
-/// crash could take back would forget every op it recorded. Close it with `Writer::close` once
-/// the workflow is done.
-pub fn open_journal(dir: &Dir, name: &[u8]) -> Result<Writer, ErrorKind> with Fs {
-    let f = dir.open_or_create(name)?;
+/// Opens [`Workflow::name`] beneath `dir` at the start for a [`JournalFile`]. Syncs `dir`
+/// before the first operation: losing the file's name would lose every record in it.
+pub fn open_journal(dir: &Dir, workflow: Workflow) -> Result<Log, ErrorKind> with Fs {
+    let name = workflow.name();
+    let file = dir.open_or_create(&name)?;
     dir.sync()?;
-    Ok(f)
+    Ok(Log { file, workflow, at: atomic(0), n: atomic(0) })
 }
 
 /// A journal of op answers, in the order the ops ran.
 pub effect Journal default portable migrates cross {
+    /// The stable idempotency key of the operation being performed, for the service to use.
+    fn key() -> Key;
     /// The answer journaled for the next op, if the journal holds one, and the position moves past
     /// it. Halts when the journal's next record is of another op or other arguments: the
     /// workflow's code changed under its journal.
@@ -70,24 +107,27 @@ pub effect Journal default portable migrates cross {
     once fn record(op: Op, args: &[u8], answer: &[u8]);
 }
 
-/// A journal in the file `f` ([`open_journal`]), from `pos`: its records are written at `pos`,
-/// not at `f`'s cursor.
+/// The file journal returned by [`open_journal`]. Install it around the service and [`Durable`]
+/// so both see the same workflow and step.
 /// A file op that fails halts: a journal that cannot be read or made durable cannot promise
 /// anything, and the next run starts from what reached the disk. So does a record whose body
 /// would pass 16 MiB, which the journal could not read back.
-pub handler JournalFile(f: &Writer, pos: &Position): shared strict cross for Journal with
+pub handler JournalFile(log: &Log): shared strict cross for Journal with
     Fs portable,
     Alloc portable,
     Panic portable,
 {
+    tail fn key() {
+        Key { workflow: self.log.workflow, step: self.log.n.load(SeqCst) }
+    }
     once fn replay(op: Op, args: &[u8]) cont k {
-        let r = next_answer(self.f, self.pos, op, args) on_abort {
+        let r = next_answer(self.log, op, args) on_abort {
             cancel k;
         };
         resume k(r)
     }
     once fn record(op: Op, args: &[u8], answer: &[u8]) cont k {
-        let r = append(self.f, self.pos, op, args, answer) on_abort {
+        let r = append(self.log, op, args, answer) on_abort {
             cancel k;
         };
         resume k(r)
@@ -192,14 +232,10 @@ fn read_record(f: &Writer, off: usize) -> Result<Option<Buf<u8>>, ErrorKind> wit
     Ok(Some(body))
 }
 
-// The answer of the record at `pos`, checked to be `op`'s over `args`, and `pos` moved past it.
-fn next_answer(f: &Writer, pos: &Position, op: Op, args: &[u8]) -> Option<Buf<u8>> with
-    Fs,
-    Alloc portable,
-    Panic,
-{
-    let off = pos.at.load(SeqCst).wrap::<usize>();
-    let Ok(read) = read_record(f, off) else {
+// Advance only after checking the operation and its arguments.
+fn next_answer(log: &Log, op: Op, args: &[u8]) -> Option<Buf<u8>> with Fs, Alloc portable, Panic {
+    let off = log.at.load(SeqCst).wrap::<usize>();
+    let Ok(read) = read_record(&log.file, off) else {
         Panic.panic("durable: the journal could not be read")
     };
     let body = read?;
@@ -219,17 +255,13 @@ fn next_answer(f: &Writer, pos: &Position, op: Op, args: &[u8]) -> Option<Buf<u8
     };
     let answer: Buf<u8> = Buf::new();
     answer.extend_from_bytes(&b[(p +% alen)..]);
-    pos.at.store(off.wrap::<Int>() +% 8 +% b.len().wrap::<Int>(), SeqCst);
-    let _ = pos.n.fetch_add(1, SeqCst);
+    log.at.store(off.wrap::<Int>() +% 8 +% b.len().wrap::<Int>(), SeqCst);
+    let _ = log.n.fetch_add(1, SeqCst);
     Some(answer)
 }
 
-// Appends `op`'s record at `pos`, syncs it, and moves `pos` past it.
-fn append(f: &Writer, pos: &Position, op: Op, args: &[u8], answer: &[u8]) with
-    Fs,
-    Alloc portable,
-    Panic,
-{
+// Keep the same key until the answer is durable.
+fn append(log: &Log, op: Op, args: &[u8], answer: &[u8]) with Fs, Alloc portable, Panic {
     if 8 +% args.len() +% answer.len() > MAX_RECORD.wrap::<usize>() {
         Panic.panic("durable: a record over MAX_RECORD (16 MiB) cannot be journaled")
     };
@@ -242,11 +274,11 @@ fn append(f: &Writer, pos: &Position, op: Op, args: &[u8], answer: &[u8]) with
     put_u32(&mut rec, body.len().wrap::<u32>());
     put_u32(&mut rec, fnv(FNV_BASIS, body.as_bytes()));
     rec.extend_from_bytes(body.as_bytes());
-    let off = pos.at.load(SeqCst).wrap::<usize>();
-    if let Err(_) = f.write_all_at(rec.as_bytes(), off) {
+    let off = log.at.load(SeqCst).wrap::<usize>();
+    if let Err(_) = log.file.write_all_at(rec.as_bytes(), off) {
         Panic.panic("durable: the journal could not be written")
     };
-    if let Err(_) = f.sync() { Panic.panic("durable: the journal could not be synced") };
-    pos.at.store(off.wrap::<Int>() +% rec.len().wrap::<Int>(), SeqCst);
-    let _ = pos.n.fetch_add(1, SeqCst);
+    if let Err(_) = log.file.sync() { Panic.panic("durable: the journal could not be synced") };
+    log.at.store(off.wrap::<Int>() +% rec.len().wrap::<Int>(), SeqCst);
+    let _ = log.n.fetch_add(1, SeqCst);
 }

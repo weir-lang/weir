@@ -1245,6 +1245,9 @@ pub(super) struct ArgUse {
     pub(super) reserved: bool,
     /// A method's receiver (the callee's first parameter is `self`), as reports name it.
     pub(super) receiver: bool,
+    /// An argument the callee writes through nowhere but may hand back (`hands_back`), as
+    /// reports name it.
+    pub(super) handed_back: bool,
 }
 
 /// A closure body run where it is called by name (`Ctx::layers`): the scopes from `from` on

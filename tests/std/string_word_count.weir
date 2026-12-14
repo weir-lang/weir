@@ -1,4 +1,5 @@
 // `std::string` and `std::bytes`: a word count into a `HashMap<String, Int>` over a string's bytes,
+// each word looked up by its bytes and its `String` made only on its first sight,
 // formatted integers and a padded field, printed through the root's `Stdout`. Natively it needs the
 // canonical `Hash for &[u8]` that `Hash for String` installs and `Display for Int`'s callee lowered
 // (decision 4038): `weir build` refused it before.
@@ -16,23 +17,19 @@ fn main() -> Int with Alloc, Stdout {
     while i < n {
         let j = i;
         while j < n && !is_ascii_whitespace(b[j]) { j += 1 };
-        if i < j && j <= b.len() {
-            if let Ok(w) = String::from_utf8_bytes(&b[i..j]) {
-                match counts.get_mut(&w) {
-                    Some(c) => {
-                        *c +%= 1;
-                        destroy w
-                    },
-                    None => {
-                        counts.insert(w, 1);
-                    },
-                }
+        if let Some(w) = text.as_view().get(i, j) {
+            if i < j {
+                let c = counts.get_or_insert_view(w.bytes(), |_| {
+                    let k = String::with_capacity(w.len());
+                    let _ = k.push_view(w, 0, w.len());
+                    (k, 0)
+                });
+                *c +%= 1;
             }
         };
         i = j +% 1;
     };
-    let the = String::from_str("the");
-    let c = counts.get(&the).copied().unwrap_or(0);
+    let c = counts.get_view(b"the").copied().unwrap_or(0);
     let out = String::from_str("the: ");
     out.push_fmt(&c);
     out.push_str(", words: ");
@@ -43,7 +40,6 @@ fn main() -> Int with Alloc, Stdout {
     println(&true);
     let r = counts.len().wrap::<Int>();
     destroy out;
-    destroy the;
     destroy counts;
     destroy text;
     r

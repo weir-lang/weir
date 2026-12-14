@@ -72,7 +72,13 @@ impl Kv {
         let r = match &e.cmd {
             Noop => return Reply::Done,
             Set(k, v) => {
-                let _old = self.map.insert(copy_bytes(k.as_bytes()), copy_bytes(v.as_bytes()));
+                // The key copied only when it is new, the value written over the old one's bytes.
+                let slot = self.map.get_or_insert_from(
+                    k,
+                    |k| (copy_bytes(k.as_bytes()), Buf::new()),
+                );
+                slot.clear();
+                slot.extend_from_bytes(v.as_bytes());
                 Short::Done
             },
             Del(ks) => {
@@ -92,22 +98,24 @@ impl Kv {
         r.reply()
     }
 
-    // INCR as Redis: a missing key counts from 0; the value must be a decimal `i64`.
+    // INCR as Redis: a missing key counts from 0; the value must be a decimal `i64`. A held
+    // key's value is rewritten in its own buffer; only a new key is copied.
     fn incr(&mut self, k: &Buf<u8>) -> Short with Alloc {
-        let cur = match self.map.get(k) {
-            Some(v) => match parse_i64(v.as_bytes()) {
-                Some(n) => n,
-                None => return Short::NotInteger,
-            },
-            None => 0,
-        };
-        let Some(n) = cur.checked_add(1) else {
-            return Short::Overflow;
+        if let Some(v) = self.map.get_mut(k) {
+            let Some(cur) = parse_i64(v.as_bytes()) else {
+                return Short::NotInteger;
+            };
+            let Some(n) = cur.checked_add(1) else {
+                return Short::Overflow;
+            };
+            v.clear();
+            put_i64(v, n);
+            return Short::Integer(n);
         };
         let text: Buf<u8> = Buf::new();
-        put_i64(&mut text, n);
+        put_i64(&mut text, 1);
         let _old = self.map.insert(copy_bytes(k.as_bytes()), text);
-        Short::Integer(n)
+        Short::Integer(1)
     }
 
     /// Answers `q` from the current state.

@@ -35,7 +35,7 @@
 use buf::{Buf};
 use bytes::{ascii_lower, ascii_upper, decimal_tail, digit_pair_byte, eq_ignore_ascii_case, find, rfind};
 use clone::{Clone};
-use cmp::{Eq, Ord, Hash, Hasher};
+use cmp::{Eq, Ord, Hash, Hasher, KeyView};
 use default::{Default};
 use iter::{Iterator, FromIterator};
 use option::{};
@@ -92,9 +92,44 @@ impl Display for Utf8Error {
     }
 }
 
-/// Bytes known to be UTF-8: a borrowed byte view that only a validation makes
-/// ([`Utf8View::new`], [`Utf8View::prefix`]), so a run of it between two character boundaries
-/// is appended to a [`String`] without a second check ([`String::push_view`]).
+/// Bytes known to be UTF-8, borrowed: Rust's `&str`. Only a validation makes one of any bytes
+/// ([`Utf8View::new`], [`Utf8View::prefix`]); a literal ([`Utf8View::of_str`], `Str::as_view`)
+/// and a [`String`] ([`String::as_view`]) are one with no check. Its searches, splits and trims
+/// answer views again, cut only at character boundaries, so the text stays known UTF-8 through
+/// them with no second check and no copy, and none of them allocates. A view is `copy` and its
+/// methods take it by value, so what they answer borrows what the view borrows, not the view: a
+/// function may answer a part of its parameter. A pattern searched for or split at is a view
+/// too, UTF-8, so a match starts and ends at character boundaries and the text around it is
+/// UTF-8; a literal pattern is `"=".as_view()`. A [`String`] appends a view, or a run of one,
+/// unchecked ([`String::push_utf8`], [`String::push_view`]).
+///
+/// Bytes validated once are read line by line, trimmed and split, each piece a view:
+///
+/// ```weir
+/// use std::string::{String, Utf8View, println};
+///
+/// fn main() -> usize with Alloc, Panic, Stdout {
+///     let raw = b"name = caf\xc3\xa9\r\n# note\n\n  port= 80 \n";
+///     let text = Utf8View::new(raw).expect("UTF-8");
+///     let keys = String::new();
+///     for line in text.lines() {
+///         let entry = line.trim();
+///         if entry.is_empty() || entry.starts_with("#".as_view()) { continue };
+///         let Some((k, v)) = entry.split_once("=".as_view()) else { continue };
+///         keys.push_utf8(k.trim());
+///         keys.push_str(";");
+///         println(&v.trim());
+///     };
+///     keys.println();
+///     keys.byte_len()
+/// }
+///
+/// //> café
+/// //> 80
+/// //> name;port;
+/// //> outcome: value 10
+/// //> trace:
+/// ```
 pub struct Utf8View: copy {
     b: &[u8],
 }
@@ -118,21 +153,170 @@ impl Utf8View {
         Utf8View { b: s.as_bytes() }
     }
 
-    /// Its bytes, which are UTF-8.
-    pub fn bytes(&self) -> &[u8] {
+    /// Its bytes, which are UTF-8, borrowing what the view borrows.
+    pub fn bytes(self) -> &[u8] {
         self.b
     }
 
     /// Its length in bytes.
-    pub fn len(&self) -> usize {
+    pub fn len(self) -> usize {
         self.b.len()
+    }
+
+    /// `true` when it has no bytes.
+    pub fn is_empty(self) -> Bool {
+        self.b.len() == 0
     }
 
     /// The run `lo..hi` as a view, or `None` unless `lo <= hi <= len()` and both are character
     /// boundaries (Rust's `str::get(lo..hi)`): a run of UTF-8 between two boundaries is UTF-8,
     /// so no check is made. O(1).
-    pub fn get(&self, lo: usize, hi: usize) -> Option<Utf8View> {
+    pub fn get(self, lo: usize, hi: usize) -> Option<Utf8View> {
         Some(Utf8View { b: self.run(lo, hi)? })
+    }
+
+    /// Whether byte offset `i` is between two characters (`0` and `len()` included).
+    pub fn is_char_boundary(self, i: usize) -> Bool {
+        let b = self.b;
+        if i == b.len() { return true };
+        i < b.len() && !is_cont(b[i])
+    }
+
+    /// The largest character boundary at most `i`, `len()` for an `i` past the end (Rust's
+    /// `floor_char_boundary`). O(1).
+    pub fn floor_char_boundary(self, i: usize) -> usize {
+        floor_char_boundary(self.b, i)
+    }
+
+    /// The smallest character boundary at least `i`, `len()` for an `i` past the end (Rust's
+    /// `ceil_char_boundary`). O(1).
+    pub fn ceil_char_boundary(self, i: usize) -> usize {
+        ceil_char_boundary(self.b, i)
+    }
+
+    /// The text before byte `i` and the text from it, or `None` unless `i` is a character
+    /// boundary at most `len()` (Rust's `str::split_at_checked`). O(1).
+    pub fn split_at(self, i: usize) -> Option<(Utf8View, Utf8View)> {
+        let b = self.b;
+        if i <= b.len() && self.is_char_boundary(i) {
+            Some((Utf8View { b: &b[..i] }, Utf8View { b: &b[i..] }))
+        } else {
+            None
+        }
+    }
+
+    /// Its `char`s, first to last, decoded with no check.
+    pub fn chars(self) -> Chars {
+        Chars { b: self.b, i: 0 }
+    }
+
+    /// Its `char`s with the byte offset each starts at.
+    pub fn char_indices(self) -> CharIndices {
+        CharIndices { b: self.b, i: 0 }
+    }
+
+    /// The number of characters (O(n): counts the bytes that start one).
+    pub fn char_count(self) -> usize {
+        let b = self.b;
+        let c = 0usize;
+        for i in 0..b.len() { if !is_cont(b[i]) { c = c +% 1 } };
+        c
+    }
+
+    /// The byte offset where `p` first occurs, a character boundary, or `None`; `Some(0)` for
+    /// an empty `p` (Rust's `str::find`).
+    pub fn find(self, p: Utf8View) -> Option<usize> {
+        find(self.b, p.b)
+    }
+
+    /// The byte offset where `p` last occurs, or `None`; `Some(len())` for an empty `p`.
+    pub fn rfind(self, p: Utf8View) -> Option<usize> {
+        rfind(self.b, p.b)
+    }
+
+    /// Whether `p` occurs in it (an empty `p` always does).
+    pub fn contains(self, p: Utf8View) -> Bool {
+        find(self.b, p.b).is_some()
+    }
+
+    /// Whether it begins with `p`.
+    pub fn starts_with(self, p: Utf8View) -> Bool {
+        self.strip_prefix(p).is_some()
+    }
+
+    /// Whether it ends with `p`.
+    pub fn ends_with(self, p: Utf8View) -> Bool {
+        self.strip_suffix(p).is_some()
+    }
+
+    /// The text after `p` when it begins with `p`, else `None` (Rust's `str::strip_prefix`).
+    pub fn strip_prefix(self, p: Utf8View) -> Option<Utf8View> {
+        let b = self.b;
+        let q = p.b;
+        let m = q.len();
+        if m <= b.len() && &b[..m] == q { Some(Utf8View { b: &b[m..] }) } else { None }
+    }
+
+    /// The text before `p` when it ends with `p`, else `None` (Rust's `str::strip_suffix`).
+    pub fn strip_suffix(self, p: Utf8View) -> Option<Utf8View> {
+        let b = self.b;
+        let q = p.b;
+        let n = b.len();
+        let m = q.len();
+        if m <= n && &b[n - m..] == q { Some(Utf8View { b: &b[..n - m] }) } else { None }
+    }
+
+    /// The text before the first `sep` and after it, or `None` (Rust's `str::split_once`).
+    pub fn split_once(self, sep: Utf8View) -> Option<(Utf8View, Utf8View)> {
+        self.around(find(self.b, sep.b)?, sep.b.len())
+    }
+
+    /// The text before the last `sep` and after it, or `None` (Rust's `str::rsplit_once`).
+    pub fn rsplit_once(self, sep: Utf8View) -> Option<(Utf8View, Utf8View)> {
+        self.around(rfind(self.b, sep.b)?, sep.b.len())
+    }
+
+    // The text before `i` and after `i + m`, a match of a UTF-8 pattern of `m` bytes at `i`.
+    fn around(self, i: usize, m: usize) -> Option<(Utf8View, Utf8View)> {
+        let b = self.b;
+        let j = i +% m;
+        if i <= j && j <= b.len() {
+            Some((Utf8View { b: &b[..i] }, Utf8View { b: &b[j..] }))
+        } else {
+            None
+        }
+    }
+
+    /// The pieces between occurrences of `sep`, empty pieces included (Rust's `str::split`;
+    /// `std::str::split_text` says how an empty `sep` splits), each a view.
+    pub fn split(self, sep: Utf8View) -> Utf8Split {
+        Utf8Split { pieces: split_text(self.b, usize::MAX, sep.b) }
+    }
+
+    /// At most `n` pieces between occurrences of `sep`, the last all of what remains (Rust's
+    /// `str::splitn`).
+    pub fn splitn(self, n: usize, sep: Utf8View) -> Utf8Split {
+        Utf8Split { pieces: split_text(self.b, n, sep.b) }
+    }
+
+    /// Its lines ([`Utf8Lines`]), each a view.
+    pub fn lines(self) -> Utf8Lines {
+        Utf8Lines { lines: lines_text(self.b) }
+    }
+
+    /// It without leading and trailing Unicode white space (Rust's `str::trim`).
+    pub fn trim(self) -> Utf8View {
+        Utf8View { b: trim_text(self.b) }
+    }
+
+    /// It without leading Unicode white space (Rust's `str::trim_start`).
+    pub fn trim_start(self) -> Utf8View {
+        Utf8View { b: trim_text_start(self.b) }
+    }
+
+    /// It without trailing Unicode white space (Rust's `str::trim_end`).
+    pub fn trim_end(self) -> Utf8View {
+        Utf8View { b: trim_text_end(self.b) }
     }
 
     // The bytes `lo..hi` when `lo <= hi <= len()` and both are character boundaries: a byte
@@ -141,17 +325,52 @@ impl Utf8View {
     // # Safety
     //
     // A run of a valid text between two character boundaries is valid text. The view's bytes
-    // are UTF-8 (its field is private; `new` and `prefix` make one only of bytes `utf8_prefix`
-    // passed, `of_str` and `String::as_view` of text UTF-8 by invariant, and `get` of a run this
-    // answers), so the run this answers is too, and `push_view` and `try_push_view` append it
-    // to a `String` unchecked.
-    fn run(&self, lo: usize, hi: usize) -> Option<&[u8]> {
+    // are UTF-8: its field is private, and this module makes one only of bytes `utf8_prefix`
+    // passed (`new`, `prefix`), of text UTF-8 by invariant (`of_str`, `String::as_view`), or of
+    // part of a view cut at character boundaries: a run this answers (`get`), a cut at a
+    // boundary it tests (`split_at`), the text around or beside a match of a pattern view, which
+    // starts and ends at boundaries (`strip_prefix`, `strip_suffix`, `around`, `Utf8Split`),
+    // around an ASCII `\n` or `\r` (`Utf8Lines`), or without whole white-space characters
+    // (`trim`); the `Fmt` writers make views of their own encodings and ASCII buffers. So the
+    // run this answers is UTF-8 too, and `push_view` and `try_push_view` append it to a
+    // `String` unchecked, as `push_utf8` does a whole view.
+    fn run(self, lo: usize, hi: usize) -> Option<&[u8]> {
         let b = self.b;
         let n = b.len();
         if hi < lo || n < hi { return None };
         let hb = if hi < n { !is_cont(b[hi]) } else { true };
         let lb = if lo < n { !is_cont(b[lo]) } else { true };
         if hb && lb { Some(&b[lo..hi]) } else { None }
+    }
+}
+
+/// The lines of a [`Utf8View`], from [`Utf8View::lines`]: each run up to a `\n`, without it and
+/// a `\r` before it, then what follows the last `\n` unless that is empty (Rust's `str::lines`);
+/// a `\r` with no `\n` after it stays in its line. Each line is a view borrowing what the text
+/// borrows, not the iterator.
+pub struct Utf8Lines: copy {
+    lines: Lines,
+}
+
+impl Iterator for Utf8Lines {
+    type Item = Utf8View;
+
+    fn next(&mut self) -> Option<Utf8View> {
+        Some(Utf8View { b: self.lines.next()? })
+    }
+}
+
+/// The pieces of a [`Utf8View`] between occurrences of a separator, from [`Utf8View::split`] or
+/// [`Utf8View::splitn`]: each a view borrowing what the text borrows, not the iterator.
+pub struct Utf8Split: copy {
+    pieces: Split,
+}
+
+impl Iterator for Utf8Split {
+    type Item = Utf8View;
+
+    fn next(&mut self) -> Option<Utf8View> {
+        Some(Utf8View { b: self.pieces.next()? })
     }
 }
 
@@ -182,8 +401,9 @@ fn cont_bits(b: &[u8], j: usize) -> u32 {
 }
 
 // The `char` whose sequence starts at `i` and its length, `None` at the end. Only this module
-// calls it, on a `String`'s bytes, which are UTF-8, so the value is a scalar value (`unsafe
-// string`; not shared with std::str: a shared one would need a public constructor on a promise).
+// calls it, on a `String`'s or a `Utf8View`'s bytes, which are UTF-8, so the value is a scalar
+// value (`unsafe string`). std::str keeps a decoder of its own for a `Str`'s bytes: calling this
+// one through a view would make `"…".chars()` load this module (src/surface/lazy.rs).
 fn decode_at(b: &[u8], i: usize) -> Option<(char, usize)> {
     if i >= b.len() { return None };
     let b0 = u32::from(b[i]);
@@ -331,11 +551,7 @@ impl<r> String in r {
 
     /// The number of code points (O(n): counts the bytes that start one).
     pub fn char_count(&self) -> usize {
-        let b = self.as_bytes();
-        let c = 0usize;
-        let n = b.len();
-        for i in 0..n { if !is_cont(b[i]) { c = c +% 1 } };
-        c
+        self.as_view().char_count()
     }
 
     /// `true` when the string has no bytes.
@@ -343,8 +559,39 @@ impl<r> String in r {
         self.bytes.len() == 0
     }
 
-    /// Its bytes as a [`Utf8View`], with no check: a `String` is UTF-8. A sink of [`Fmt`] takes
-    /// a run of it ([`Utf8View::get`]) without a second validation.
+    /// Its bytes as a [`Utf8View`], with no check: a `String` is UTF-8. Its lines, pieces and
+    /// trims are views of the string ([`Utf8View::lines`]), and a sink of [`Fmt`] takes a run of
+    /// it ([`Utf8View::get`]) without a second validation.
+    ///
+    /// Every view cut from it borrows the string, so a change to the string while one is used is
+    /// refused (`R-Loan`):
+    ///
+    /// ```weir error R-Loan
+    /// use std::string::{String};
+    ///
+    /// fn main() -> usize with Alloc {
+    ///     let s = String::from_str(" key = 1");
+    ///     let key = s.as_view().trim();
+    ///     s.push_str("!");
+    ///     key.len()
+    /// }
+    /// ```
+    ///
+    /// and so is answering a view of a string that ends with the function (`R-Escape`):
+    ///
+    /// ```weir error R-Escape
+    /// use std::string::{String, Utf8View};
+    ///
+    /// fn key() -> Option<Utf8View> with Alloc {
+    ///     let s = String::from_str("k = 1");
+    ///     let (k, _) = s.as_view().split_once("=".as_view())?;
+    ///     Some(k)
+    /// }
+    ///
+    /// fn main() -> usize with Alloc {
+    ///     key().map(|k| k.len()).unwrap_or(0)
+    /// }
+    /// ```
     pub fn as_view(&self) -> Utf8View {
         Utf8View { b: self.as_bytes() }
     }
@@ -376,9 +623,7 @@ impl<r> String in r {
 
     /// Whether byte offset `i` is between two code points (`0` and `byte_len()` included).
     pub fn is_char_boundary(&self, i: usize) -> Bool {
-        let n = self.bytes.len();
-        if i == n { return true };
-        i < n && !is_cont(self.bytes[i])
+        self.as_view().is_char_boundary(i)
     }
 
     /// The largest character boundary at most `i`, `byte_len()` for an `i` past the end (Rust's
@@ -413,12 +658,7 @@ impl<r> String in r {
     /// //> trace:
     /// ```
     pub fn get(&self, lo: usize, hi: usize) -> Option<&[u8]> {
-        let b = self.as_bytes();
-        if lo <= hi && hi <= b.len() && self.is_char_boundary(lo) && self.is_char_boundary(hi) {
-            Some(&b[lo..hi])
-        } else {
-            None
-        }
+        self.as_view().run(lo, hi)
     }
 
     /// Makes room for at least `extra` more bytes, so appends that fit do not reallocate.
@@ -439,6 +679,11 @@ impl<r> String in r {
     /// Appends a copy of `s`'s text; `s` may live in any region.
     pub fn push_string(&mut self, s: &String) with Alloc in r {
         self.push_valid(s.as_bytes())
+    }
+
+    /// Appends `v`'s text with no check, a view being UTF-8 (Rust's `push_str` of a `&str`).
+    pub fn push_utf8(&mut self, v: Utf8View) with Alloc in r {
+        self.push_valid(v.b)
     }
 
     // Appends `b`, whose bytes the caller proved UTF-8.
@@ -1906,6 +2151,13 @@ impl Default for String {
 impl Display for String {
     fn fmt(&self) with Fmt {
         Fmt.put(Utf8View { b: self.as_bytes() })
+    }
+}
+
+/// A view as its characters, one `put`.
+impl Display for Utf8View {
+    fn fmt(&self) with Fmt {
+        Fmt.put(*self)
     }
 }
 
@@ -3404,6 +3656,20 @@ impl Ord for String {
 impl Hash for String {
     fn hash(&self, h: &mut Hasher) {
         self.as_bytes().hash(h)
+    }
+}
+
+// Viewed as its bytes, hashed as `Hash for String` hashes them: a map of `String`s is looked up
+// by a `&[u8]`, a `Str`'s `as_bytes()` or a `Utf8View`'s `bytes()`, with no key made.
+impl KeyView for String {
+    type View = &[u8];
+
+    fn hash_view(v: & &[u8], h: &mut Hasher) {
+        h.write_bytes(*v)
+    }
+
+    fn eq_view(&self, v: & &[u8]) -> Bool {
+        self.as_bytes() == *v
     }
 }
 

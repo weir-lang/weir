@@ -31,6 +31,9 @@ pub enum Exit {
     /// `weir explore`: a SIGINT or SIGTERM stopped it between two paths; 128 plus the signal,
     /// as a shell reports a process the signal ended (130, 143).
     Interrupted(u8) = 10,
+    /// `weir run`: the run's output went to a pipe nobody reads; the process ends by SIGPIPE, as a
+    /// C program does, which a shell reports as 141 (decision 14690).
+    BrokenPipe = 11,
     /// weir panicked: its own bug, reported by the CLI's panic hook. Rust's code for a panic
     /// that ends a process, which a panic of `weir lsp`'s request loop does.
     Internal = 101,
@@ -54,6 +57,7 @@ impl Exit {
             Exit::Unconformed => 8,
             Exit::Failed => 9,
             Exit::Interrupted(c) => c,
+            Exit::BrokenPipe => 141,
             Exit::Internal => 101,
         }
     }

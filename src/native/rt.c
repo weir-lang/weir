@@ -9,6 +9,7 @@
 #include <malloc.h>
 #include <math.h>
 #include <stdio.h>
+#include <stdio_ext.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -145,11 +146,66 @@ static void rt_leave(void) {
 // the lock.
 static int out_dirty = 0;
 
-// Under the runtime lock: writes what the root `Stdout` buffered.
+// The errno of the first write of the root `Stdout` (`out_failed`) and `Stderr` (`err_failed`)
+// that failed since the last `try_write` answered, 0 for none; under the lock (decision 14690).
+// While one is kept, the stream's `write` and `write_bytes` write nothing: the bytes are lost.
+static int out_failed = 0, err_failed = 0;
+
+// Whether the process started with SIGPIPE ignored (`trap '' PIPE`, a supervisor), read once by
+// `weir_rt_init` (decision 14697). A pipe nobody reads is then an ordinary failure of the stream,
+// kept as any other is, as C tools meet `EPIPE` and Go's runtime does when it finds the signal
+// ignored at start.
+static int sigpipe_ignored = 0;
+
+// Whether a kept failure `e` ends the process by SIGPIPE.
+static int pipe_fatal(int e) { return e == EPIPE && !sigpipe_ignored; }
+
+// Ends the process as a C program whose stdout or stderr is a pipe nobody reads ends: by SIGPIPE,
+// its default action given back (the runtime ignores it, so that a device's pipe or socket
+// answers `EPIPE`, decision 556), called only when `pipe_fatal`. Nothing is flushed and no lock
+// is taken after the decision: another thread may hold either (halt_now's discipline).
+__attribute__((noreturn)) static void die_by_sigpipe(void) {
+    signal(SIGPIPE, SIG_DFL);
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, SIGPIPE);
+    pthread_sigmask(SIG_UNBLOCK, &set, NULL);
+    raise(SIGPIPE);
+    _exit(128 + SIGPIPE);
+}
+
+// Under the lock, after a stdio call on `f` that set `errno` as `e`: a failure is kept in
+// `*failed` unless one is, and what stdio still holds of `f` is dropped, so it is not written
+// after bytes written later. A pipe nobody reads ends the process when `fatal`.
+static void stream_check(FILE *f, int *failed, int e, int fatal) {
+    if (!ferror(f)) return;
+    if (!*failed) *failed = e ? e : EIO;
+    clearerr(f);
+    __fpurge(f);
+    if (fatal && pipe_fatal(*failed)) die_by_sigpipe();
+}
+
+// Under the runtime lock: writes what the root `Stdout` buffered. A failure is kept for the
+// next write or `try_write`, which a closed pipe ends.
 static void out_flush_locked(void) {
     if (!__atomic_load_n(&out_dirty, __ATOMIC_RELAXED)) return;
     __atomic_store_n(&out_dirty, 0, __ATOMIC_RELAXED);
+    int saved = errno;
+    errno = 0;
     fflush(stdout);
+    stream_check(stdout, &out_failed, errno, 0);
+    errno = saved;
+}
+
+// Under the lock: the `n` bytes at `p` to `f` by an infallible op of the root `Stdout` or
+// `Stderr`, whose kept failure is `*failed`: nothing while one is kept, and a pipe nobody reads,
+// met now or before, ends the process.
+static void stream_put(FILE *f, int *failed, const void *p, size_t n) {
+    if (pipe_fatal(*failed)) die_by_sigpipe();
+    if (*failed || n == 0) return;
+    errno = 0;
+    fwrite(p, 1, n, f);
+    stream_check(f, failed, errno, 1);
 }
 
 // `out_flush_locked` for a thread without the lock. Every thread flushes before it waits for
@@ -452,7 +508,7 @@ void weir_rt_stderr(const char *s) {
         if (n > 0 && e[7 + n - 1] == '\n') e[7 + n - 1] = 0;
         push_trace(e);
     } else {
-        fputs(s, stderr);
+        stream_put(stderr, &err_failed, s, strlen(s));
     }
     rt_leave();
 }
@@ -505,7 +561,7 @@ void weir_rt_stderr_bytes(const char *b, int64_t n) {
     const unsigned char *p = (const unsigned char *)b;
     size_t len = n > 0 ? (size_t)n : 0;
     if (!report) {
-        fwrite(p, 1, len, stderr);
+        stream_put(stderr, &err_failed, p, len);
         rt_leave();
         return;
     }
@@ -535,14 +591,15 @@ void weir_rt_event_bytes(const char *b, int64_t n) {
 // The last byte the root `Stdout` wrote, -1 before the first.
 static int out_last = -1;
 
-// The root `Stdout`'s ops (decision 4030): the bytes go to stdout, ahead of the outcome.
+// The root `Stdout`'s `write` and `write_bytes` (decision 4030): the bytes go to stdout, ahead
+// of the outcome; a failure is kept for `try_write`, and a closed pipe ends the process.
 void weir_rt_stdout(const char *p, int64_t n) {
     rt_enter();
     if (n > 0) {
-        fwrite(p, 1, (size_t)n, stdout);
         out_last = (unsigned char)p[n - 1];
         __atomic_store_n(&out_dirty, 1, __ATOMIC_RELAXED);
     }
+    stream_put(stdout, &out_failed, p, n > 0 ? (size_t)n : 0);
     rt_leave();
 }
 
@@ -629,6 +686,23 @@ __attribute__((noreturn)) static void halt_now(const char *s) {
     ssize_t w = write(2, line, o);
     (void)w;
     _exit(STATUS_FAILED);
+}
+
+// At the run's end, under the lock, with the status `status` it ends with: writes what the root
+// `Stdout` holds, then a failure of the root `Stdout` or `Stderr` that no `try_write` answered
+// fails a run that would end 0 (decision 14690): by SIGPIPE for a pipe nobody reads, else as a
+// halt naming the stream and the error. A run ending with another status keeps it.
+static void streams_end(int status) {
+    errno = 0;
+    fflush(stdout);
+    stream_check(stdout, &out_failed, errno, 0);
+    int e = out_failed ? out_failed : err_failed;
+    if (status != 0 || e == 0) return;
+    if (pipe_fatal(e)) die_by_sigpipe();
+    char msg[128];
+    snprintf(msg, sizeof msg, "%s: %s", out_failed ? "standard output" : "standard error",
+             strerror(e));
+    halt_now(msg);
 }
 
 // Ends the run with outcome `what` (`halt`, `unwind`, `inconclusive (deadlock)`, …), message `s`
@@ -802,7 +876,9 @@ void weir_rt_unwind(const char *s) {
 // the trace; false without, when a value prints nothing and the process exits 0.
 static int out_begin(void) {
     if (!report) {
-        fflush(stdout);
+        rt_enter();
+        streams_end(0);
+        rt_leave();
         return 0;
     }
     rt_enter();
@@ -814,7 +890,7 @@ static int out_begin(void) {
 static void out_end(void) {
     fputc('\n', stdout);
     print_trace();
-    fflush(stdout);
+    streams_end(0);
     rt_leave();
 }
 
@@ -7336,8 +7412,40 @@ void weir_rt_exit(uint8_t code) {
         fprintf(stdout, "outcome: exit %u\n", (unsigned)code);
         print_trace();
     }
-    fflush(stdout);
+    streams_end(code);
     exit(code);
+}
+
+// The root `Stdout.try_write(b)` (`err` 0) or `Stderr.try_write(b)` (`err` 1): `b` after what
+// the root holds, all pushed to the stream, and the errno of the first write that failed since
+// the last `try_write` answered, which clears it (decision 14690); `b` is not written while one
+// is kept. It never ends the process. With `--report` stderr is the trace: `b` is a `stderr:`
+// event unless empty, and `Ok`.
+void weir_rt_stream_try(const char *b, int64_t n, int8_t err, WeirResult *out) {
+    size_t len = n > 0 ? (size_t)n : 0;
+    if (err && report) {
+        if (len > 0) weir_rt_stderr_bytes(b, n);
+        *out = (WeirResult){0, 0};
+        return;
+    }
+    FILE *f = err ? stderr : stdout;
+    int *failed = err ? &err_failed : &out_failed;
+    rt_enter();
+    if (!err && len > 0) out_last = (unsigned char)b[len - 1];
+    if (!*failed && len > 0) {
+        errno = 0;
+        fwrite(b, 1, len, f);
+        stream_check(f, failed, errno, 0);
+    }
+    if (!*failed) {
+        if (!err) __atomic_store_n(&out_dirty, 0, __ATOMIC_RELAXED);
+        errno = 0;
+        fflush(f);
+        stream_check(f, failed, errno, 0);
+    }
+    *out = *failed ? (WeirResult){1, *failed} : (WeirResult){0, 0};
+    *failed = 0;
+    rt_leave();
 }
 
 // Hands the program the directory a `--dir <path>[:<name>]` operand names (R-Path clause 3): the
@@ -7513,7 +7621,7 @@ void weir_rt_init(int argc, char **argv) {
     weir_rt_cpu = cpu_detect() & cpu_env_mask();
     // A write to a socket or pipe whose reader has gone is an `Err(EPIPE)` result, as the
     // simulator gives it, never a signal ending the process with no outcome (decision 556).
-    signal(SIGPIPE, SIG_IGN);
+    sigpipe_ignored = signal(SIGPIPE, SIG_IGN) == SIG_IGN;
     stack_guard_init();
     // `WEIR_DEVICE=sim` selects the simulator, the test oracle. Any other setting, or none, runs the
     // real backend (decision 390): io_uring, falling back to epoll; `uring` or `epoll` forces one.

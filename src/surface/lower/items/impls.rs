@@ -141,6 +141,7 @@ pub(super) fn lower_impls<'a>(
                 }
                 for (((pub_m, m), &item_id), &taken) in imp.methods.iter().zip(&i.ids).zip(&i.taken)
                 {
+                    (env.decls).file_consumer(&head, m, *pub_m);
                     if !taken {
                         (env.decls).leave_out_member(&head, m, *pub_m);
                         continue;
@@ -440,6 +441,7 @@ fn leave_out_members(env: &mut Env, i: &ImplDecl) {
         return;
     };
     for (public, m) in &imp.methods {
+        (env.decls).file_consumer(&head, m, *public);
         (env.decls).leave_out_member(&head, m, *public);
     }
     if imp.tparams.is_empty() {

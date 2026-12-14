@@ -1,5 +1,5 @@
-use std::durable::{Durable, JournalFile, Position, open_journal};
-use std::fs::{Fs, Dir, Writer};
+use std::durable::{Durable, JournalFile, Workflow, open_journal};
+use std::fs::{Fs, Dir};
 use std::memfs::{MemFs, root};
 
 effect Shop {
@@ -9,7 +9,7 @@ effect Shop {
 }
 
 // `checkout` reaches `Shop` and nothing else: no clock, no file.
-// Same answers in, same path taken: its row is the proof.
+// Same inputs and service answers, same path through this code.
 fn checkout(order: Int) -> Int with Shop {
     let held = reserve(order);
     let receipt = charge(4242, 1999);
@@ -19,11 +19,13 @@ fn checkout(order: Int) -> Int with Shop {
 
 // One boot of the machine. `Durable` answers each operation from
 // the journal, or asks `Services` and journals the answer, synced.
-fn boot(journal: &Writer, power: Bool) -> Int with Fs, Alloc portable, Panic portable {
-    let pos = Position::new();
-    with JournalFile(journal, &pos) {
+fn boot(d: &Dir, power: Bool) -> Int with Fs, Alloc portable, Panic portable {
+    let Ok(journal) = open_journal(d, Workflow { id: 17 }) else { return -1 };
+    let result = with JournalFile(&journal) {
         with Services(power) { with Durable::<Shop> { checkout(17) } }
-    }
+    };
+    let _ = journal.close();
+    result
 }
 
 // ---
@@ -52,11 +54,8 @@ handler Services(power: Bool): shared for Shop -> Int {
 
 // Two boots over one journal: the first loses power, the second finishes the order.
 fn boots(d: &Dir) -> Int with Fs, Alloc portable, Panic portable {
-    let Ok(f) = open_journal(d, b"checkout.journal") else { return -1 };
-    let _first = boot(&f, false);
-    let second = boot(&f, true);
-    let _ = f.close();
-    second
+    let _first = boot(d, false);
+    boot(d, true)
 }
 
 fn main() -> Int with Alloc, Loopback, Panic {

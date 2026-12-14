@@ -187,8 +187,12 @@ impl Checker<'_> {
                 None | Some(Footprint::All) => vec![&[]],
                 Some(Footprint::Paths(ps)) => ps.iter().map(Vec::as_slice).collect(),
             };
+            let (does, then) = match ctx.call_args.get(&a.id).is_some_and(|u| u.handed_back) {
+                true => ("may hand back", " to be written through"),
+                false => ("writes through", ""),
+            };
             let cause = format!(
-                "the call of {}, which writes through {}",
+                "the call of {}, which {does} {}{then}",
                 crate::syntax::call_name(span, callee),
                 ctx.arg_name(a, i + 1, span)
             );

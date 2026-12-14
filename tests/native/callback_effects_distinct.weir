@@ -1,0 +1,35 @@
+// Generic functions recursing with literals that capture the callback they were handed, so each
+// leaves an instance unspecialised whose indirect call reaches the literals, at three callback
+// types differing only in their row's effect: `Panic`, `Fatal` and an arena's `Alloc`. Every
+// capability passes as a `Ptr` at an indirect call, so all three calls have one signature; the
+// build refused the program, "an indirect call supplying a closure's capability another
+// handler", taking a call of one type to reach a literal of another, which no value can.
+
+fn grow(n: usize, f: (fn(usize) -> usize with Panic {panic: terminal})) -> usize with Panic {
+    if n == 0 { return f(0) };
+    grow(n - 1, |j| f(j) + 1) + grow(n - 1, |j| f(j + 1))
+}
+
+fn guard(n: usize, f: (fn(usize) -> usize with Fatal {fatal: terminal})) -> usize with Fatal {
+    if n == 0 { return f(0) };
+    guard(n - 1, |j| f(j) +% 1) +% guard(n - 1, |j| f(j +% 1))
+}
+
+fn boxed(n: usize, f: (fn(usize) -> usize with Alloc)) -> usize with Alloc {
+    if n == 0 { return f(0) };
+    boxed(n - 1, |j| f(j) +% 1) +% boxed(n - 1, |j| f(j +% 1))
+}
+
+fn inner() -> usize with Alloc {
+    boxed(3, |j| {
+        let b = Box::new(j +% 3);
+        *b
+    })
+}
+
+fn main() -> usize with Alloc, Panic, Fatal {
+    let a = arena();
+    let m = with a { inner() };
+    let k = guard(3, |j| j +% 2);
+    grow(3, |j| j + 1) * 10000 + k * 100 + m
+}

@@ -242,11 +242,10 @@ fn check_clause(env: &mut Env, cl: &ast::Clause) {
     }
 }
 
-/// What a `with H::<X>` installs (`plan`): an instance the program has already (`None`: one
-/// that cannot be generated, reported where it was first installed), or a new one, which
-/// `register` adds once the `with` has checked each op's `bounds`.
+/// What a `with H::<X>` installs (`plan`): an instance the program has already, or a new one,
+/// which `register` adds once the `with` has checked each op's `bounds`.
 pub enum Plan {
-    Known(Option<String>),
+    Known(String),
     New(NewInstance),
 }
 
@@ -358,7 +357,7 @@ pub fn plan(
     let args = env.decls.effect_args(&effect, written);
     let key = (h.to_string(), effect.clone(), args.clone());
     if let Some(name) = env.decls.instance(&key) {
-        return Some(Plan::Known(name.clone()));
+        return Some(Plan::Known(name.to_string()));
     }
     let ed = env.decls.effect(&effect)?.clone();
     let sub = subst_for(&ed.tparams, &args);
@@ -377,9 +376,10 @@ pub fn plan(
             ok = false;
         }
     }
+    // A refusal is reported at each `with`, never remembered: a lowering that is undone (a
+    // `match` peeking its scrutinee) undoes its reports, and the next must make them again.
     if !ok {
-        env.decls.declare_instance_name(key, None);
-        return Some(Plan::Known(None));
+        return None;
     }
     let bounds = match env.decls.fn_sig(&t.each) {
         Some(sig) => op_bounds(env, sig, &ed.ops, &sub),
@@ -453,7 +453,7 @@ fn op_bounds(env: &Env, sig: &FnSig, ops: &[OpDecl], sub: &[(String, Ty)]) -> Ve
 /// Generates instance `n` when `ok` (its bounds hold at the `with`): its handler of `X` and a
 /// forwarding handler per op, their signatures registered now and their clauses lowered once
 /// every body is (`emit_instances`, from `pending`). Its handler's Core W name; `None` when
-/// not `ok`.
+/// not `ok`, which `plan`'s refusals are not remembered for either.
 pub fn register(
     env: &mut Env,
     n: NewInstance,
@@ -461,7 +461,6 @@ pub fn register(
     pending: &mut Vec<Instance>,
 ) -> Option<String> {
     if !ok {
-        env.decls.declare_instance_name(n.key, None);
         return None;
     }
     let NewInstance {
@@ -548,7 +547,7 @@ pub fn register(
         forwards,
         at,
     });
-    env.decls.declare_instance_name(key, Some(name.clone()));
+    env.decls.declare_instance_name(key, name.clone());
     Some(name)
 }
 

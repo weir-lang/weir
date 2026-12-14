@@ -4184,7 +4184,10 @@ fn completion_is_a_function_of_the_buffer_and_an_analysis() {
     let chained = editing("    P::origin().");
     assert_eq!(labels(None, &chained, "origin()."), ["x", "y", "sum"]);
     let ops = editing("    Stdout.");
-    assert_eq!(labels(None, &ops, "Stdout."), ["write", "write_bytes"]);
+    assert_eq!(
+        labels(None, &ops, "Stdout."),
+        ["write", "write_bytes", "try_write"]
+    );
 
     let an = Analysis::load("editor.weir", EDITOR_SRC, &FsLoader, Default::default());
     assert!(an.program().is_ok());

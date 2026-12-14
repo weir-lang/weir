@@ -8,7 +8,7 @@ use config::{Config, Maps, Naming, Reach, Show, crosses_lines};
 use std::buf::{Buf};
 use std::bytes::{put_uint, rfind_byte};
 use std::debug::{debug_str};
-use std::error::{ErrorKind};
+use std::error::{ErrorKind, kinded};
 use std::fs::{BLOCK_BYTES, Dir, Fs, LineBlocks, Mapped, Reader};
 use std::memfs::{MemFs, root};
 use std::regex::{NulCut, Regex};
@@ -455,6 +455,7 @@ pub struct Searcher {
     map_least: usize,
     hold: Hold,
     out: Buf<u8>,
+    lost: Option<ErrorKind>,
 }
 
 impl Searcher {
@@ -469,7 +470,13 @@ impl Searcher {
             map_least: MAP_LEAST.wrap::<usize>(),
             hold,
             out: Buf::new(),
+            lost: None,
         }
+    }
+
+    // The error standard output failed with, once it did: no output is written after it.
+    pub fn lost(&self) -> Option<ErrorKind> {
+        self.lost
     }
 
     // Searches the file `name` of `dir`, met as `met` and printed as `path`, to its end, to where
@@ -504,6 +511,7 @@ impl Searcher {
                 return Ok(found)
             };
             if self.hold.read <= self.out.len() { self.flush(0) };
+            if self.lost.is_some() { return Ok(at.found()) };
             if least <= at.read {
                 least = usize::MAX;
                 // A file with less than a block left is read to its end: not worth a lease.
@@ -554,6 +562,7 @@ impl Searcher {
                 return found
             };
             if self.hold.mapped <= self.out.len() { self.flush(0) };
+            if self.lost.is_some() { return at.found() };
             lo = stop
         };
         at.found()
@@ -642,10 +651,13 @@ impl Searcher {
         }
     }
 
-    // Writes the output held once it is `least` bytes.
+    // Writes the output held once it is `least` bytes. A failure (`BrokenPipe` once the reader
+    // of a pipe has gone) is kept in `lost`, after which the output held is dropped.
     pub fn flush(&mut self, least: usize) with Stdout, Free {
         if least <= self.out.len() && 0 < self.out.len() {
-            Stdout.write_bytes(&self.out[..]);
+            if self.lost.is_none() {
+                if let Err(e) = kinded(Stdout.try_write(&self.out[..])) { self.lost = Some(e) }
+            };
             self.out.clear()
         }
     }
@@ -735,6 +747,7 @@ fn tiny(pattern: &[u8], map_least: usize) -> (Config, Searcher) with Alloc, Pani
         map_least,
         hold: Hold { read: usize::MAX, mapped: usize::MAX },
         out: Buf::new(),
+        lost: None,
     };
     (c, s)
 }

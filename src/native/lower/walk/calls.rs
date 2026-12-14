@@ -79,11 +79,21 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             return Ok((Some(Operand::local(dst, rmty)), rty, Some(unw)));
         }
         let clos_place = self.var_place(&vb)?;
-        let mut full_args = cap_ops;
+        // Each capability as the `Ptr` every closure function declares for it (a root `Panic`
+        // the user's code passes is its site, a `Str`): the call's signature is then the one
+        // the checks of an escaped closure's function compare it with (`frame::lay_out_frames`
+        // for a stub, `lower`'s for a function under the root's handlers).
+        let mut full_args: Vec<Operand> = (cap_ops.into_iter())
+            .map(|op| match op.ty() {
+                MirTy::Ptr => op,
+                _ => self.temp(MirTy::Ptr, Rvalue::Use(op)),
+            })
+            .collect();
         full_args.extend(arg_ops);
         if !cap_ids.is_empty() {
             let sig = (full_args.iter().map(Operand::ty).collect(), rmty);
-            self.cx.indirect_caps.insert((sig, cap_ids));
+            let names = closures::effect_names(self.cx.idx, cb_caps, &self.ty_subst);
+            self.cx.indirect_caps.insert((sig, names, cap_ids));
         }
         let callee = Callee::Closure(Operand::Place(clos_place));
         let (dst, unw) = self.call_fallible(rmty, callee, full_args);
@@ -473,6 +483,17 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
                         .unwrap_or(Operand::Str(String::new()));
                     self.rt(None, RtFn::Signal, vec![msg]);
                     Ok((Some(Operand::Unit), Ty::Unit))
+                }
+                RootEffect::Stdout | RootEffect::Stderr if op_name == "try_write" => {
+                    let [b] = <[Operand; 1]>::try_from(arg_ops)
+                        .map_err(|_| Outside::at("`try_write` takes one operand", span))?;
+                    let rm = self.cx.mir_ty(&op_ret, span)?;
+                    let dst = self.new_local(rm);
+                    let out = self.addr_of_place(Place::local(dst, rm));
+                    let (ptr, len) = self.view_parts(b);
+                    let err = Operand::Fixed(IntTy::I8, i128::from(*eff == RootEffect::Stderr));
+                    self.rt(None, RtFn::StreamTry, vec![ptr, len, err, out]);
+                    Ok((Some(Operand::local(dst, rm)), op_ret))
                 }
                 RootEffect::Stderr if op_name == "write_bytes" => {
                     let Some(arg) = arg_ops.into_iter().next() else {

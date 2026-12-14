@@ -92,9 +92,23 @@ pub(super) fn names_destroyed(t: &Ty, destroys: &BTreeSet<String>) -> bool {
 
 /// The type parameters `t` names, at any depth.
 pub(super) fn ty_params(t: &Ty, out: &mut Vec<String>) {
+    any_ty_param(t, &mut |n| {
+        out.push(n.to_owned());
+        false
+    });
+}
+
+/// Whether `t` names a type parameter among `names`, at any depth, without collecting them.
+pub(super) fn names_ty_param(t: &Ty, names: &[String]) -> bool {
+    any_ty_param(t, &mut |n| names.iter().any(|m| m == n))
+}
+
+/// Whether `hit` holds of a type parameter `t` names, at any depth: the one walk `ty_params`
+/// and `names_ty_param` share, stopping at the first hit.
+fn any_ty_param(t: &Ty, hit: &mut impl FnMut(&str) -> bool) -> bool {
     match t {
-        Ty::Param(p) => out.push(p.clone()),
-        Ty::Named(_, _, args) => args.iter().for_each(|a| ty_params(a, out)),
+        Ty::Param(p) => hit(p),
+        Ty::Named(_, _, args) => args.iter().any(|a| any_ty_param(a, hit)),
         Ty::Boxed(_, i)
         | Ty::Borrow(_, i, _)
         | Ty::RRef(_, i)
@@ -107,13 +121,12 @@ pub(super) fn ty_params(t: &Ty, out: &mut Vec<String>) {
         | Ty::Cont(i, _)
         | Ty::Queue(i, _)
         | Ty::Slots(i, _)
-        | Ty::Array(_, i) => ty_params(i, out),
+        | Ty::Array(_, i) => any_ty_param(i, hit),
         Ty::Fn(f) | Ty::Dyn(_, _, _, f) => {
-            f.params.iter().for_each(|p| ty_params(p, out));
-            ty_params(&f.ret, out);
+            f.params.iter().any(|p| any_ty_param(p, hit)) || any_ty_param(&f.ret, hit)
         }
-        Ty::Owner(_, _, ts) => ts.iter().for_each(|x| ty_params(x, out)),
-        scalar_ty!() | Ty::Mem(_) => {}
+        Ty::Owner(_, _, ts) => ts.iter().any(|x| any_ty_param(x, hit)),
+        scalar_ty!() | Ty::Mem(_) => false,
     }
 }
 

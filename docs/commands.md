@@ -131,6 +131,7 @@ Checks the program, then interprets it on its default path and prints the run's 
 | `-- args..` | the program's arguments |
 
 Exit: 0 a value, 1 diagnostics, 2 a usage error, 3 a violation, 4 inconclusive, 5 ill-formed, 9 a halt or an unwind, `n` for `exit n`.
+The program's standard output is captured and printed with the report after the run, so the program's `try_write` never fails; when printing the report fails, a run that would exit 0 ends by SIGPIPE for a pipe nobody reads (a shell's 141), else exits 9 after `weir: standard output: <error>` on stderr, and any other status stands (decision 14690).
 
 ```sh
 weir run examples/wc.weir -- README.md
@@ -411,6 +412,10 @@ Runtime objects are cached in `$XDG_CACHE_HOME/weir` (else `~/.cache/weir`, else
 **The binary** is a plain program.
 It reads stdin through the root's `Stdin`, writes to stdout only what the program writes to `Stdout`, and writes the root `Stderr` to fd 2.
 It exits 0 for a value, `n` for `exit <n>`, 9 for a halt or an unwind (naming it on stderr: `halt "message"`, a panic's with ` at line:col` after it, in every build, `-g` or not) and 4 when the machine ended the run (a deadlock, a memory or threads limit).
+A failed write to stdout or stderr is kept until the program's next `try_write` (`std::io`'s `StdoutWrite` and `StderrWrite`) answers it, the stream writing nothing meanwhile; a `print` that meets or finds a pipe nobody reads ends the process by SIGPIPE, a shell reporting 141, while device pipes and sockets answer `EPIPE` (decision 556).
+A process started with SIGPIPE ignored (`trap '' PIPE`, a supervisor) is not ended so: a pipe nobody reads is then a failure like any other, as C's tools and Go's runtime treat it, and `weir run` alike (decision 14697).
+A failure no `try_write` answered ends a run that would exit 0 by SIGPIPE for a closed pipe, else as `halt "standard output: <error>"` (`standard error`), exit 9; a run ending otherwise keeps its status, and the runtime's own lines on a failing stderr are dropped (decision 14690).
+Two limits: a print loop into a device that keeps failing (a full disk, a closed pipe with SIGPIPE ignored) keeps running with its writes dropped until it ends, then exits 9; and a program started with fd 1 or 2 closed may have that descriptor taken by the next file it opens.
 A halt (the root `Process.abort`, a dynamic check's halt, out of memory) waits for no other thread: it writes what stdout buffers only when no other thread is printing, then its line in one write to fd 2, then `_exit`s, running no `atexit` handler; so it ends even while another thread is blocked writing, whose buffered output is lost as C's `abort` loses it (the root `Process`'s row is `{halt}`, which `realtime` admits; decision 5720).
 On a real backend `op_getrandom` calls getrandom(2).
 

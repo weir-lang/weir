@@ -95,15 +95,18 @@ pub struct Decls {
     homed: Homes,
     /// Each effect-generic handler by Core W name (surface.md §3), what `with H::<X>` instantiates.
     templates: Table<Arc<Template>>,
-    /// Each `H::<X>` the program installs: the Core W name of its generated handler, or `None`
-    /// when it cannot be generated.
-    instance_names: Layered<InstanceKey, Option<String>>,
+    /// Each `H::<X>` the program installs: the Core W name of its generated handler.
+    instance_names: Layered<InstanceKey, String>,
     /// The Core W names of the std items the declaration passes do not take (surface.md §11,
     /// `items::materialise`): a lookup that misses one is an internal error, never an unknown
     /// name.
     left_out: crate::fxhash::FxSet<String>,
     /// Per type head, the public inherent methods with a receiver left out.
     left_out_public: crate::fxhash::FxMap<String, Vec<LeftOutMethod>>,
+    /// Per type head, its `pub` inherent methods taking `self` by value, in declaration
+    /// order, whether the declaration passes took them or not: what R-Linear clause 3's
+    /// message offers as consumers.
+    consumers: Table<Vec<String>>,
 }
 
 impl Default for Decls {
@@ -139,6 +142,7 @@ impl Default for Decls {
             instance_names: Layered::default(),
             left_out: Default::default(),
             left_out_public: Default::default(),
+            consumers: Layered::default(),
         }
     }
 }
@@ -178,6 +182,7 @@ impl Decls {
             instance_names: self.instance_names.freeze(),
             left_out: self.left_out,
             left_out_public: self.left_out_public,
+            consumers: self.consumers.freeze(),
         }
     }
 }
@@ -305,6 +310,14 @@ impl Decls {
         self.inherent_methods.or_default(head).insert(name, m);
     }
 
+    /// Files inherent method `m` of type `head` as a consumer when it is `pub` and takes
+    /// `self` by value; called for every method in declaration order, taken or left out.
+    pub fn file_consumer(&mut self, head: &str, m: &ast::Fn, public: bool) {
+        if public && m.recv.is_some_and(|r| r.kind == ast::RecvKind::Value) {
+            (self.consumers.or_default(head.to_string())).push(m.name.name.clone());
+        }
+    }
+
     pub fn declare_inherent_const(&mut self, head: String, name: String, c: InherentConst) {
         self.inherent_consts.or_default(head).insert(name, c);
     }
@@ -377,8 +390,8 @@ impl Decls {
         }
     }
 
-    /// `H::<X>` installed as `name`, or `None` when it cannot be generated.
-    pub fn declare_instance_name(&mut self, key: InstanceKey, name: Option<String>) {
+    /// `H::<X>` installed as `name`.
+    pub fn declare_instance_name(&mut self, key: InstanceKey, name: String) {
         self.instance_names.insert(key, name);
     }
 
@@ -651,6 +664,11 @@ impl Decls {
         self.inherent_methods.get(head)
     }
 
+    /// Type `head`'s declared consumers (`file_consumer`), in declaration order.
+    pub fn consumers(&self, head: &str) -> &[String] {
+        self.consumers.get(head).map_or(&[], Vec::as_slice)
+    }
+
     /// Type `head`'s inherent consts, by name.
     #[inline]
     pub fn inherent_consts(&self, head: &str) -> Option<&HashMap<String, InherentConst>> {
@@ -735,8 +753,8 @@ impl Decls {
 
     /// What `H::<X>` was installed as, when it was.
     #[inline]
-    pub fn instance(&self, key: &InstanceKey) -> Option<&Option<String>> {
-        self.instance_names.get(key)
+    pub fn instance(&self, key: &InstanceKey) -> Option<&str> {
+        self.instance_names.get(key).map(String::as_str)
     }
 }
 
@@ -799,8 +817,8 @@ mod tests {
         let mut decls = Decls::default();
         let key: InstanceKey = ("H".into(), "E".into(), Vec::new());
         assert_eq!(decls.instance(&key), None);
-        decls.declare_instance_name(key.clone(), Some("H__E".into()));
-        assert_eq!(decls.instance(&key), Some(&Some("H__E".to_string())));
+        decls.declare_instance_name(key.clone(), "H__E".into());
+        assert_eq!(decls.instance(&key), Some("H__E"));
         assert!(decls.traits_declaring_static("m").is_none());
         decls.file_trait_static("m".into(), "Tr".into());
         assert_eq!(

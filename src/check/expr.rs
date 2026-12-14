@@ -354,17 +354,23 @@ impl<'p> Checker<'p> {
                 targs,
                 caps,
                 body,
-            } => self.check_with_canon(
-                ctx,
-                flow,
-                cap,
-                (effect, *effect_span),
-                targs,
-                caps,
-                body,
-                span,
-                exp,
-            ),
+            } => {
+                let info = self.check_with_canon(
+                    ctx,
+                    flow,
+                    cap,
+                    (effect, *effect_span),
+                    targs,
+                    caps,
+                    body,
+                    span,
+                    exp,
+                );
+                if let Some(b) = self.idx.canon_bound(effect) {
+                    self.with_subjects(ctx, e.id, &b.name, body);
+                }
+                info
+            }
             ExprKind::FieldLoop {
                 var,
                 var_span,
@@ -910,6 +916,7 @@ impl<'p> Checker<'p> {
                 let info = self.check_with(ctx, flow, cap, h, targs, caps, args, body, span, exp);
                 // `finally` and the clauses ran handler code.
                 self.forget_unknown_writes(ctx, flow);
+                self.with_subjects(ctx, e.id, handler, body);
                 info
             }
             ExprKind::Activate { region, body } => {

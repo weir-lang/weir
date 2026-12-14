@@ -3824,19 +3824,19 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 }
                 RootEffect::Stderr => {
                     let text = match op {
-                        "write_bytes" => self.bytes_text(args)?,
+                        "write_bytes" | "try_write" => self.bytes_text(args)?,
                         _ => msg(&args),
                     };
                     // One entry per write, its line's own `\n` left to the trace's separator
-                    // (decision 4212): a program writes whole lines, as on a real stderr.
-                    let line = text.strip_suffix('\n').unwrap_or(&text);
-                    self.trace_entry(format!("stderr:{line}"));
-                    Ok(Mode::Ret(Value::Unit))
+                    // (decision 4212): a program writes whole lines, as on a real stderr. A
+                    // `try_write` of nothing (`StderrWrite`'s flush) is no entry.
+                    if !(op == "try_write" && text.is_empty()) {
+                        let line = text.strip_suffix('\n').unwrap_or(&text);
+                        self.trace_entry(format!("stderr:{line}"));
+                    }
+                    Ok(Mode::Ret(self.unit_or_ok(op)))
                 }
-                RootEffect::Stdout => {
-                    self.stdout_op(op, args)?;
-                    Ok(Mode::Ret(Value::Unit))
-                }
+                RootEffect::Stdout => Ok(Mode::Ret(self.stdout_op(op, args)?)),
                 RootEffect::Alloc | RootEffect::Free => {
                     let region = self.inst_region(i)?;
                     Ok(Mode::Ret(self.root_storage_op(region, op, &args)?))

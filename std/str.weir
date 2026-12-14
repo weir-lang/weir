@@ -7,60 +7,34 @@
 //! searches run on bytes, and a match of valid UTF-8 in valid UTF-8 starts and ends on
 //! character boundaries, so every offset and view here is one of whole characters.
 //! [`split_text`], [`lines_text`] and [`trim_text`] are the same over any UTF-8 bytes, which
-//! `String`'s methods call. Nothing here panics; only `repeat`, `replace` and the case
-//! mappings allocate, into a `String` of the region the caller names (`with Alloc in r`).
+//! `String`'s and `std::string::Utf8View`'s methods call. [`Str::as_view`] is the text as a
+//! `Utf8View`, whose own searches, splits and trims answer views that stay known UTF-8. Nothing
+//! here panics; only `repeat`, `replace` and the case mappings allocate, into a `String` of the
+//! region the caller names (`with Alloc in r`).
 //!
 //! Three methods are built in rather than written here: `s.len()`, the length in bytes;
 //! `s.byte(i)`, the `u8` at byte `i`; and `s.as_bytes()`, the text as a `&[u8]` byte view, which
 //! `std::bytes`'s functions and every byte-view parameter take.
-// An `unsafe` module (std's manifest, systems.md §3.8): `step` builds each `char` with
-// `char::from_u32_unchecked`, sound because a `Str`'s bytes are UTF-8 (decision 4036) and a
-// `Chars`'s offset stays on a character boundary.
+// An `unsafe` module (std's manifest, systems.md §3.8): `Chars` and `CharIndices` build each
+// `char` of an ASCII byte or of `decode_multi`'s scalar value with `char::from_u32_unchecked`,
+// sound because a `Str`'s bytes are UTF-8 (decision 4036) and their offset stays on a character
+// boundary.
 use iter::{Iterator};
 use string::{String, Utf8View};
 use tuple::{};
 use unicode::{to_lowercase, to_uppercase};
 
-/// The character starting at byte `i` of `s` and the offset past it, or `None` at the end. A
-/// lead byte tells the width; the continuation bytes are only masked, never tested.
-fn step(s: Str, i: usize) -> Option<(char, usize)> {
-    let n = s.len();
-    if i >= n { return None };
-    let b = s.byte(i);
-    if b < 0x80u8 { return Some((char::from(b), i + 1usize)) };
-    let lead = u32::from(b);
-    let j = i + 1usize;
-    if j >= n { return None };
-    let c = u32::from(s.byte(j)) & 0x3Fu32;
-    if lead < 0xE0u32 {
-        return Some(
-            (unsafe { char::from_u32_unchecked(((lead & 0x1Fu32) << 6u32) | c) }, j + 1usize),
-        )
-    };
-    let k = j + 1usize;
-    if k >= n { return None };
-    let c = (c << 6u32) | (u32::from(s.byte(k)) & 0x3Fu32);
-    if lead < 0xF0u32 {
-        return Some(
-            (unsafe { char::from_u32_unchecked(((lead & 0x0Fu32) << 12u32) | c) }, k + 1usize),
-        )
-    };
-    let l = k + 1usize;
-    if l >= n { return None };
-    let c = (c << 6u32) | (u32::from(s.byte(l)) & 0x3Fu32);
-    Some((unsafe { char::from_u32_unchecked(((lead & 0x07u32) << 18u32) | c) }, l + 1usize))
-}
-
 /// The characters of a `Str`, front to back: what [`Str::chars`] returns.
 pub struct Chars: copy {
-    s: Str,
+    // A `Str`'s bytes.
+    b: &[u8],
     i: usize,
 }
 
 /// The characters of a `Str` with the byte offset each starts at: what [`Str::char_indices`]
 /// returns.
 pub struct CharIndices: copy {
-    s: Str,
+    b: &[u8],
     i: usize,
 }
 
@@ -129,17 +103,24 @@ fn white_at(b: &[u8], i: usize) -> usize {
 // The scalar value whose UTF-8 sequence starts at `i` of `b` and its width, `(0, 0)` at the
 // end; the continuation bytes are masked, not tested.
 fn decode(b: &[u8], i: usize) -> (u32, usize) {
+    if i >= b.len() { return (0, 0) };
+    let b0 = b[i];
+    if b0 < 0x80 { (u32::from(b0), 1) } else { decode_multi(b, i, u32::from(b0)) }
+}
+
+// `decode` of the sequence at `i` of `b` whose lead byte, `b0`, is not ASCII: what `Chars` calls
+// past its own test for ASCII.
+fn decode_multi(b: &[u8], i: usize, b0: u32) -> (u32, usize) {
     let n = b.len();
-    if i >= n { return (0, 0) };
-    let b0 = u32::from(b[i]);
-    if b0 < 0x80 { return (b0, 1) };
-    let w = if b0 < 0xE0 { 2usize } else if b0 < 0xF0 { 3usize } else { 4usize };
-    let c = if w == 2 { b0 & 0x1F } else if w == 3 { b0 & 0x0F } else { b0 & 0x07 };
-    for k in 1..w {
-        let j = i +% k;
-        c = c << 6 | (if j < n { u32::from(b[j]) & 0x3F } else { 0 })
-    };
-    (c, w)
+    let j = i +% 1;
+    let c = if j < n { u32::from(b[j]) & 0x3F } else { 0 };
+    if b0 < 0xE0 { return ((b0 & 0x1F) << 6 | c, 2) };
+    let k = i +% 2;
+    let c = c << 6 | (if k < n { u32::from(b[k]) & 0x3F } else { 0 });
+    if b0 < 0xF0 { return ((b0 & 0x0F) << 12 | c, 3) };
+    let l = i +% 3;
+    let c = c << 6 | (if l < n { u32::from(b[l]) & 0x3F } else { 0 });
+    ((b0 & 0x07) << 18 | c, 4)
 }
 
 // The width of the white-space character that ends at `e` of `b`, 0 if none does.
@@ -301,14 +282,21 @@ impl Str {
     #[builtin]
     pub fn as_bytes(self) -> &[u8];
 
+    /// It as a `std::string::Utf8View`, with no check: a `Str` is UTF-8. The view's lines,
+    /// pieces and trims are views again, known UTF-8 ([`Utf8View::lines`]), where `Str`'s own
+    /// answer byte views.
+    pub fn as_view(self) -> Utf8View {
+        Utf8View::of_str(self)
+    }
+
     /// Its characters (Unicode scalar values), front to back. No allocation.
     pub fn chars(self) -> Chars {
-        Chars { s: self, i: 0usize }
+        Chars { b: self.as_bytes(), i: 0usize }
     }
 
     /// Its characters, each with the byte offset it starts at.
     pub fn char_indices(self) -> CharIndices {
-        CharIndices { s: self, i: 0usize }
+        CharIndices { b: self.as_bytes(), i: 0usize }
     }
 
     /// The largest character boundary at most `i`, `len()` for an `i` past the end (Rust's
@@ -501,9 +489,17 @@ impl Iterator for Chars {
     type Item = char;
 
     fn next(&mut self) -> Option<char> {
-        let (c, j) = step(self.s, self.i)?;
-        self.i = j;
-        Some(c)
+        let b = self.b;
+        let i = self.i;
+        if i >= b.len() { return None };
+        let b0 = b[i];
+        if b0 < 0x80 {
+            self.i = i +% 1;
+            return Some(char::from(b0))
+        };
+        let (c, w) = decode_multi(b, i, u32::from(b0));
+        self.i = i +% w;
+        Some(unsafe { char::from_u32_unchecked(c) })
     }
 }
 
@@ -511,9 +507,16 @@ impl Iterator for CharIndices {
     type Item = (usize, char);
 
     fn next(&mut self) -> Option<(usize, char)> {
+        let b = self.b;
         let at = self.i;
-        let (c, j) = step(self.s, at)?;
-        self.i = j;
-        Some((at, c))
+        if at >= b.len() { return None };
+        let b0 = b[at];
+        if b0 < 0x80 {
+            self.i = at +% 1;
+            return Some((at, char::from(b0)))
+        };
+        let (c, w) = decode_multi(b, at, u32::from(b0));
+        self.i = at +% w;
+        Some((at, unsafe { char::from_u32_unchecked(c) }))
     }
 }

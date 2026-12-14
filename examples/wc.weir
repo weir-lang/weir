@@ -6,18 +6,21 @@
 //
 //   weir run examples/wc.weir -- examples/hello.weir examples/wc.weir
 //   weir build -O examples/wc.weir -o wc && ./wc README.md && ./wc < README.md
-//   weir test examples/wc.weir       `count` against files made in memory (`std::memfs`)
+//   weir test examples/wc.weir       short reads, a failed read and files made in memory
 //
 // A program reaches only the files beneath the directory it runs in, the one directory the root
 // hands it (`cwd()`): `./wc /etc/hostname` is refused, and the diagnostic says so. The paths are
 // the arguments' bytes, never text: `std::env::arg(i)` answers a `Buf<u8>`. A file it cannot open
 // or read is a diagnostic on the root's `Stderr`, `wc: <path>: <error>`, and the others are still
-// counted; `main` then returns status 1.
+// counted; `main` then returns status 1. Output that standard output did not take (a full disk,
+// a closed descriptor) is `wc: write error: <error>` and status 1, as coreutils has it; a pipe
+// whose reader has gone is left to the root's `Stdout`, which ends the process by SIGPIPE as
+// coreutils' ends, or, when the process started with SIGPIPE ignored, as a halt naming the error
+// (status 9, where coreutils prints its `write error` and exits 1).
 use std::buf::{Buf};
 use std::env::{arg, args_len};
-use std::fs::{Fs, Dir, Reader, Blocking, cwd};
-use std::error::{ErrorKind};
-use std::io::{read_to_end};
+use std::fs::{Fs, Dir, Blocking, cwd};
+use std::error::{ErrorKind, kinded};
 use std::memfs::{MemFs, root};
 use std::scan::{blocks};
 use std::string::{String, eprintln};
@@ -67,17 +70,18 @@ fn tally(b: &[u8], c: &mut Counts, word: &mut Bool) {
     c.bytes +%= b.len()
 }
 
-// Adds the bytes of the open file `f` to `c`.
-fn count_open(f: &Reader, c: &mut Counts) -> Result<Unit, ErrorKind> with Fs {
+// Keep the counts of every successful read, even when the next one fails.
+fn count_stream(
+    c: &mut Counts,
+    fill: fn(&mut [u8], usize) -> Result<usize, ErrorKind>,
+) -> Result<Unit, ErrorKind> {
     let chunk = [0u8; 16384];
-    let at = 0usize;
     let word = false;
     loop {
-        let n = f.read_at(&mut chunk, at)?;
-        // `read_at` answers at most `chunk.len()`; the test is the fact `&chunk[..n]` needs.
-        if n == 0 || chunk.len() < n { return Ok(()) };
-        tally(&chunk[..n], c, &mut word);
-        at +%= n
+        let n = fill(&mut chunk[..], c.bytes)?;
+        if n == 0 { return Ok(()) };
+        if n > chunk.len() { return Err(InputOutputError) };
+        tally(&chunk[..n], c, &mut word)
     }
 }
 
@@ -86,7 +90,7 @@ fn count(dir: &Dir, path: &[u8]) -> Result<Counted, ErrorKind> with Fs {
     let f = dir.open(path)?;
     let c = Counts::ZERO;
     let size = f.size().ok();
-    let err = count_open(&f, &mut c).err();
+    let err = count_stream(&mut c, |b, at| f.read_at(b, at)).err();
     Ok(Counted { counts: c, size, err })
 }
 
@@ -125,20 +129,34 @@ fn print_counts(c: &Counts, width: usize) with Alloc, Stdout {
     s.print()
 }
 
+// `status`, once what was printed reached standard output; else coreutils' `write error` and 1.
+// A pipe whose reader has gone is not answered here: a byte written after it, which the root
+// buffers, fails again at the run's end, where the root ends the process as above.
+fn written(status: ExitCode) -> ExitCode with Stdout, Stderr {
+    match kinded(Stdout.try_write(b"")) {
+        Ok(()) => status,
+        Err(BrokenPipe) => {
+            Stdout.write("\n");
+            status
+        },
+        Err(e) => {
+            eprintln(&f"wc: write error: {e}");
+            ExitCode::FAILURE
+        },
+    }
+}
+
 // Counts standard input to its end, as `wc` does when no file is named.
 fn count_stdin() -> ExitCode with Alloc, Stdin, Stdout, Stderr {
-    let input: Buf<u8> = Buf::with_capacity(0);
-    let read = read_to_end(&mut input);
     let c = Counts::ZERO;
-    let word = false;
-    tally(&input[..], &mut c, &mut word);
+    let read = count_stream(&mut c, |b, _at| kinded(Stdin.read(b)));
     print_counts(&c, 7);
     Stdout.write("\n");
     if let Err(e) = read {
         diagnose(b"-", e);
-        return ExitCode::FAILURE
+        return written(ExitCode::FAILURE)
     };
-    ExitCode::SUCCESS
+    written(ExitCode::SUCCESS)
 }
 
 fn main() -> ExitCode with Sys, Env, Alloc, Stdin, Stdout, Stderr {
@@ -193,7 +211,7 @@ fn main() -> ExitCode with Sys, Env, Alloc, Stdin, Stdout, Stderr {
         print_counts(&total, width);
         Stdout.write(" total\n")
     };
-    if failed { ExitCode::FAILURE } else { ExitCode::SUCCESS }
+    written(if failed { ExitCode::FAILURE } else { ExitCode::SUCCESS })
 }
 
 // `count` against a file made in the simulated tree, a directory and a missing file.
@@ -214,6 +232,21 @@ fn counts_files_made_in_memory() with Alloc, Loopback, Panic {
         assert_eq(f.err, Some(IsADirectory));
         let Err(NotFound) = count(&d, b"b.txt") else { Panic.panic("b.txt is not missing") };
     }
+}
+
+#[test]
+fn counts_short_reads_before_error() with Panic, Free {
+    let input = b"one two\nthree";
+    let c = Counts::ZERO;
+    let read = count_stream(&mut c, |b, at| {
+        if at >= input.len() { return Err(InputOutputError) };
+        b[0] = input[at];
+        Ok(1usize)
+    });
+    assert_eq(read.err(), Some(InputOutputError));
+    assert_eq(c.lines, 1);
+    assert_eq(c.words, 3);
+    assert_eq(c.bytes, input.len())
 }
 
 // `weir run examples/wc.weir` with no file named and standard input empty prints:

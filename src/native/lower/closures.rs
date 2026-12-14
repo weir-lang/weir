@@ -11,6 +11,8 @@ pub(super) struct ClosureTemplate<'p> {
     pub(super) shape: ClosureShape<'p>,
     pub(super) func: String,
     pub(super) epoch: usize,
+    /// The literal, for a template built per direct call (`LowerCtx::specialises`).
+    pub(super) expr: Option<ExprId>,
 }
 
 /// What decides a templated literal's function and environment layout besides the
@@ -149,6 +151,21 @@ fn capture_shields(site: &ClosureSite<'_>, cx: &LowerCtx<'_, '_>) -> Vec<(usize,
         .collect()
 }
 
+/// The effects of capability parameters `cps` under the type substitution `sub`, by name and
+/// sorted: equal for a callback type and every closure a value of it may hold, since a
+/// function type's row is part of its type.
+pub(super) fn effect_names(
+    idx: &Index<'_>,
+    cps: &[crate::syntax::CapParam],
+    sub: &[(String, Ty)],
+) -> Vec<String> {
+    let mut names: Vec<String> = (cps.iter())
+        .map(|cp| EffectKey::param(idx, cp, sub).name().to_string())
+        .collect();
+    names.sort_unstable();
+    names
+}
+
 /// Whether a closure function that bound its capability parameters to `bound` runs as `caps`,
 /// supplied at a call, would: a root effect's is the root's handler, an allocator's the root's,
 /// an arena's or a pool's (through the pointer passed) as bound, and a user handler is bound
@@ -238,6 +255,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
                         shape: shape.clone(),
                         func: func.clone(),
                         epoch,
+                        expr: Some(id),
                     });
                     self.cx.closure_lits.insert(func.clone(), t);
                     if !declared {
@@ -436,6 +454,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             shape,
             func: fn_sym.clone(),
             epoch: self.cx.lowering_epoch,
+            expr: None,
         });
         self.cx.closure_sources.insert(fn_sym.clone(), t);
         if moves.iter().any(|m| m.guard.is_some()) {

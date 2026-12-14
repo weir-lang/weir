@@ -235,6 +235,11 @@ impl BodyLowerer<'_> {
         let covered = (perrs.is_empty() && resolved)
             .then(|| pattern::coverage(self.env, &enums, &pats, &guarded));
         let by_value = borrow.is_none();
+        if by_value {
+            for p in &pats {
+                self.check_pattern_scope(p, Some(&scrut_ty));
+            }
+        }
         // Every arm is compiled first, so a pattern of the wrong kind is reported even in an
         // arm no value reaches; with none, the unreached arms are left out (decision 10083).
         let all = vec![true; arms.len()];

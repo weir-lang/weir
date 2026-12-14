@@ -79,7 +79,8 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
                 CanonCap::Row(e, _) => {
                     let exact = (row.iter()).find(|(cid, _)| cid.effect().name() == e);
                     // An `Alloc` serves a row's `Free` through its `free` (`Alloc : Free`), as a
-                    // call's allocator argument does (`build_closure_fn`).
+                    // call's allocator argument does (`build_closure_fn`); a user handler's is
+                    // itself, whose `free` clause a perform runs (`emit_free_cap`).
                     let as_free = || {
                         (self.cx.idx.role(&e) == Role::Free)
                             .then(|| {
@@ -89,6 +90,9 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
                                     }
                                     CapId::ArenaAlloc(r) => {
                                         Some((CapId::ArenaFree(r.clone()), ptr.clone()))
+                                    }
+                                    CapId::User(_) if cid.serves_free() => {
+                                        Some((cid.clone(), ptr.clone()))
                                     }
                                     _ => None,
                                 })

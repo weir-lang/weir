@@ -1301,8 +1301,39 @@ fn give_host(
     Ok(())
 }
 
+/// SIGPIPE's disposition as the process inherited it, read by a constructor glibc runs before
+/// Rust's runtime replaces it with `SIG_IGN` (decision 14697): whether it was ignored.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+static SIGPIPE_IGNORED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[used]
+#[unsafe(link_section = ".init_array")]
+static READ_SIGPIPE: extern "C" fn() = {
+    extern "C" fn read_sigpipe() {
+        unsafe extern "C" {
+            // C's `signal(2)`.
+            fn signal(signum: i32, handler: usize) -> usize;
+        }
+        const SIGPIPE: i32 = 13;
+        const SIG_IGN: usize = 1;
+        // SAFETY: one thread runs constructors; the disposition is put back as it was.
+        let old = unsafe {
+            let old = signal(SIGPIPE, SIG_IGN);
+            signal(SIGPIPE, old);
+            old
+        };
+        SIGPIPE_IGNORED.store(old == SIG_IGN, Ordering::Relaxed);
+    }
+    read_sigpipe
+};
+
 fn main() -> ExitCode {
     std::panic::set_hook(Box::new(report_internal_error));
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    if SIGPIPE_IGNORED.load(Ordering::Relaxed) {
+        cli::sigpipe_ignored_at_start();
+    }
     // Weir's own arguments are text; what follows `--` is the program's, as bytes.
     let mut all: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     let program = match all.iter().position(|a| a == "--") {

@@ -2368,7 +2368,7 @@ Try it: in `consume`, after the `fetch_add`, add `let r = rc(v); yield_now(); de
 
 To wait for a new value, as a task that streams each change of a shared counter does, use `std::sync::Watch` rather than a check followed by `Notify::notified()`. `notify_all()` keeps no notification, so a change that lands between the check and the wait is missed, and the task sleeps until the next change. A `Watch<T>` holds the value and a version. `send(v)` stores the next version and wakes every task waiting. `read(&mut seen)` answers the value and records its version in the caller's `seen`. `changed(&mut seen)` waits until the version differs from `seen`, and it queues the task before it compares, so no change is lost: `let seen = 0usize; loop { let v = w.read(&mut seen); …; w.changed(&mut seen) }`. Its wake takes only the tasks waiting when the value changed. A hand-made "wake everyone queued" loop that pops until the queue is empty also pops tasks that were woken and queued again. On a many-threaded executor such as `std::net::Blocking`, that wakes them over and over.
 
-A channel's values may own memory: a `Channel<Buf<u8>>` carries messages, each destroyed exactly once, by the task that receives it or, still queued, with the channel. `try_send(v)` and `try_recv()` never wait: `Err(TrySendError::Full(v))` hands the value back when the channel is full, `Err(TryRecvError::Empty)` says nothing is buffered, and both answer `Closed` once the channel is closed and drained. `len()`, `capacity()`, `is_empty()` and `is_closed()` read it without waiting. To bound how many tasks do something at once, use `std::sync::Semaphore`: `Semaphore::new(4)` holds four permits, `acquire()` takes one, parking while none is free, `release()` gives it back to the oldest waiting task, and `with_permit(|| …)` runs a closure holding one and releases it however the closure ends. A closure taken that way cannot wait itself, so a permit held across a `recv` or a `sleep` is an `acquire()` … `release()` pair.
+A channel's values may own memory: a `Channel<Buf<u8>>` carries messages, each destroyed exactly once, by the task that receives it or, still queued, with the channel. `try_send(v)` and `try_recv()` never wait: `Err(TrySendError::Full(v))` hands the value back when the channel is full, `Err(TryRecvError::Empty)` says nothing is buffered, and both answer `Closed` once the channel is closed and drained. `len()`, `capacity()`, `is_empty()` and `is_closed()` read it without waiting. To bound how many tasks do something at once, use `std::sync::Semaphore`: `Semaphore::new(4)` holds four permits, `acquire_permit()` takes one, parking while none is free, and answers it as a `Permit`, whose `release()` gives it back to the oldest waiting task, and `with_permit(|| …)` runs a closure holding one and releases it however the closure ends. A closure taken that way cannot wait itself, so a permit held across a `recv` or a `sleep` is a `Permit`: it is `linear`, so `weir check` refuses a path that forgets to release it, and an abort past it (a panic, a wait the executor cancels) or `?`'s error exit releases it for you.
 
 ### A task's result
 
@@ -6394,7 +6394,7 @@ The store never names the simulation, so the same `store.weir` runs on the real 
 
 A checkout reserves the goods, charges the card and ships the order. If the machine dies after the charge and before the shipment, the next run must ship without charging again. Durable-execution engines (Temporal, Restate, DBOS) do this by journaling the result of each side effect and, after a crash, replaying the workflow from its start, answering each side effect from the journal. It is correct only if the code between two side effects takes the same path again, so those engines ask their users never to read the clock, draw a random number or touch a file outside a side effect, and catch a broken promise at run time, if at all.
 
-In Weir that promise is a row. `checkout` below says `with Shop`, and nothing in Weir is reachable without a capability (lesson 1): everything `checkout` sees between two `Shop` operations is a `Shop` answer. Give it the same answers and it takes the same path.
+`checkout` below says `with Shop`. It cannot read the clock, draw randomness or touch files directly. Give this function the same order and the same answers and it takes the same path. The row rules out those sources of variation, not all of them: a workflow should not, for example, branch on an atomic another task can change.
 
 ```weir checkout.weir
 // A checkout workflow (tutorial lesson 27): reserve the item, charge the card, ship the order.
@@ -6464,16 +6464,13 @@ The clause is checked once, as a generic function, for every effect it will ever
 
 ### `std::durable`
 
-`std::durable::Durable<E>` is such a handler. Its clause encodes the arguments (`std::codec`), asks its `Journal` for the next record, and answers from it when it holds one; otherwise it forwards the operation, records the answer and returns it. `JournalFile(&f, &pos)` keeps the journal in a file, a `Writer` (`open_journal` creates it and syncs its directory: the first version of this lesson's journal did not, and the search found the crash that took the whole journal back with the file's creation), each record written whole and synced before the answer reaches `checkout`, so a crash leaves at most one torn record, the last, which the next run reads as absent. A record of another operation, or of the same one with other arguments, halts the run: the code changed under its journal.
+`std::durable::Durable<E>` is such a handler. Its clause encodes the arguments (`std::codec`), asks its `Journal` for the next record, and answers from it when it holds one; otherwise it forwards the operation, records the answer and returns it. `open_journal` opens the file named by a `Workflow` and syncs its directory: the first version of this lesson's journal did not, and the search found the crash that took the whole journal back with the file's creation. `JournalFile(&f)` writes and syncs each record before the answer reaches `checkout`, so a crash leaves at most one torn record, the last, which the next run reads as absent. A record of another operation, or of the same one with other arguments, halts the run: the code or input changed under its journal.
 
 The test runs the workflow on lesson 26's disk, which crashes after any operation that changed it. The payment service lives outside the machine, as a real one does, and counts what it did in atomics that `main` reads after the world ends:
 
 ```weir world.weir
-// `checkout` on a simulated disk that crashes (`std::sim::disk_world`), for `search.weir` and
-// `keyed.weir`. The payment service lives outside the machine that crashes, as a real one does:
-// what it charged and shipped is counted in atomics the test reads after the world ends.
 use std::memfs::{MemTree, root};
-use std::durable::{Durable, JournalFile, Position, open_journal};
+use std::durable::{Durable, Journal, JournalFile, Key, Workflow, open_journal};
 use checkout::{Shop, checkout};
 
 // What the outside world saw: charges made, orders shipped, and the keys already served.
@@ -6487,32 +6484,34 @@ pub fn ledger() -> Ledger {
     Ledger { charges: atomic(0), shipped: atomic(0), seen: atomic(0) }
 }
 
-// The shop's services. Each op's idempotency key is the journal's position (`Position::key`),
-// the same on every run of the workflow. `keyed` services remember the keys they served and
-// answer a repeated one without acting again, as a payment API's idempotency keys do.
-handler Services(pos: &Position, l: &Ledger, keyed: Bool): shared for Shop {
-    tail fn reserve(_) {
-        500 +% self.pos.key()
+// The service asks the same journal as Durable, including on a retry after a crash.
+handler Services(l: &Ledger, keyed: Bool): shared for Shop with Journal {
+    tail fn reserve(order) {
+        500 +% order
     }
     tail fn charge(_card, _cents) {
-        let k = self.pos.key();
+        let k = Journal.key();
         if !served(self.l, k, self.keyed) {
             let _ = self.l.charges.fetch_add(1, SeqCst);
         };
-        1000 +% k
+        1000 +% slot(k)
     }
     tail fn ship(_reservation, _receipt) {
-        let k = self.pos.key();
+        let k = Journal.key();
         if !served(self.l, k, self.keyed) {
             let _ = self.l.shipped.fetch_add(1, SeqCst);
         };
     }
 }
 
-// Whether key `k` was served before, when keys are honoured; marks it served.
-fn served(l: &Ledger, k: Int, keyed: Bool) -> Bool {
+// Three operations per order, enough bits for the demo's two orders, 17 and 18.
+fn slot(k: Key) -> Int {
+    (k.workflow.id.wrap::<Int>() -% 17) *% 3 +% k.step
+}
+
+fn served(l: &Ledger, k: Key, keyed: Bool) -> Bool {
     let bit = 1;
-    for _ in 0..k { bit = bit *% 2 };
+    for _ in 0..slot(k) { bit *%= 2 };
     let before = l.seen.fetch_or(bit, SeqCst);
     keyed && before & bit != 0
 }
@@ -6524,11 +6523,18 @@ pub fn boot(l: &Ledger, keyed: Bool) -> Int with
     Panic portable,
 {
     event("boot");
+    run_order(17, l, keyed)
+}
+
+fn run_order(order: Int, l: &Ledger, keyed: Bool) -> Int with
+    MemTree,
+    Alloc {alloc: tail} portable,
+    Panic portable,
+{
     let Ok(d) = root() else { return -1 };
-    let Ok(f) = open_journal(&d, b"journal") else { return -1 };
-    let pos = Position::new();
-    let r = with JournalFile(&f, &pos) {
-        with Services(&pos, l, keyed) { with Durable::<Shop> { checkout(17) } }
+    let Ok(f) = open_journal(&d, Workflow { id: order.wrap::<u64>() }) else { return -1 };
+    let r = with JournalFile(&f) {
+        with Services(l, keyed) { with Durable::<Shop> { checkout(order) } }
     };
     // Each record was synced as it was written: the close has nothing to add.
     let _ = f.close();
@@ -6568,7 +6574,7 @@ paths: 10 (stopped at failure), inconclusive: 0
 coin: 8
 rare arms: 1
   #8 crash: the machine crashed before sync
-    lost: 40 bytes written at 32 to disk0/journal
+    lost: 40 bytes written at 32 to disk0/journal-00000000000000000017
 outcome: halt "the card was charged twice" at 14:38
 trace: boot, boot, fatal:the card was charged twice
 ```
@@ -6578,7 +6584,9 @@ outcome: halt "the card was charged twice" at 14:38
 trace: boot, boot, fatal:the card was charged twice
 ```
 
-One rare arm: the machine crashed after the charge, before the charge's record was synced, and the crash lost the record's 40 bytes (the first record, the reservation's, took the 32 bytes before them). The next boot replayed the reservation from the journal, found no record for the charge, and charged again. No journal can prevent this: the operation in flight at a crash was performed and its answer never reached the disk, so the next run cannot know whether it happened. What a journal can give is a name for it. `Position::key` is the index of the operation being performed, the same on every run of the workflow, and a service that remembers the keys it served, as a payment API's idempotency keys do, answers a repeated one without acting again. `keyed.weir` is the same test with services that honour their keys:
+One rare arm: the machine crashed after the charge, before the charge's record was synced, and the crash lost the record's 40 bytes (the first record, the reservation's, took the 32 bytes before them). The next boot replayed the reservation from the journal, found no record for the charge, and charged again. No journal can prevent this: the next run cannot know whether the operation in flight at the crash happened.
+
+What a journal can give is a name for it. `Journal.key()` pairs the workflow ID with the operation's zero-based step. The charge is step 1 for **every** order, so a service must use both parts. Pick an ID unique among workflows using the service and keep it through restarts. Here each order is one workflow. A payment service remembers the result under the key and answers a repeated key without acting again. `keyed.weir` is the same test with services that honour their keys:
 
 ```weir
 // `search.weir` with services that honour their idempotency keys: `weir explore` runs every
@@ -6606,7 +6614,7 @@ outcome: every path ends in an outcome
 
 `examples/durable/threads.weir` runs the same `checkout` on real files: `weir build examples/durable/threads.weir -o checkout`, then `./checkout crash` (the process dies as the order ships) and `./checkout` (it ships, and the card is charged once). Kill it with `kill -9` anywhere instead and the same holds for every operation whose record reached the disk.
 
-**What it does not do yet** (docs/research/durable.md §4): an operation's parameters must be owned values, so `Fs` and `Net`, whose operations take borrows, cannot be journaled directly; nothing checks that a `with Durable::<E>` body reaches no effect but `E` (the workflow function's own row is the guarantee); and a workflow whose code changes under a live journal halts rather than migrating.
+**Limits** (docs/research/durable.md §4): an operation's parameters must be owned values, so `Fs` and `Net`, whose operations take borrows, cannot be journaled directly. Nothing checks that a `with Durable::<E>` body reaches no effect but `E`. There is no journal migration: run the same code and inputs, one run at a time, against the same directory.
 
 ## 28. Writing a library
 

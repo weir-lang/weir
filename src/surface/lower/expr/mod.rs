@@ -8,6 +8,7 @@ mod calls;
 mod compare;
 mod construct;
 mod control;
+mod discard;
 mod finalize;
 mod interp;
 mod matches;
@@ -512,6 +513,8 @@ struct PerExpr {
     pending_allocs: HashMap<ExprId, PendingAlloc>,
     /// The `return`s a `?` on a `Result` makes (`lower_try`): error exits (surface.md §9.3).
     try_exits: HashSet<ExprId>,
+    /// Each `discard x`'s local type and written name, judged once settled (`discard_scope`).
+    discards: HashMap<ExprId, (ITy, String)>,
 }
 
 impl PerExpr {
@@ -525,6 +528,7 @@ impl PerExpr {
             self.deferred.remove(&id);
             self.pending_allocs.remove(&id);
             self.try_exits.remove(&id);
+            self.discards.remove(&id);
         }
     }
 }
@@ -1996,9 +2000,14 @@ impl<'a> BodyLowerer<'a> {
                 self.typed(ExprKind::Forget(vname), span, ITy::Unit)
             }
             ast::ExprKind::Discard(var) => {
+                let local_ty = self.lookup_local(self.local_key(var));
                 let vname = self.var_name(var);
                 self.caps.mark_moved(&vname);
-                self.typed(ExprKind::Discard(vname), span, ITy::Unit)
+                let out = self.typed(ExprKind::Discard(vname), span, ITy::Unit);
+                if let Some(t) = local_ty {
+                    self.per.discards.insert(out.0.id, (t, var.name.clone()));
+                }
+                out
             }
             ast::ExprKind::Resume(k, val) => {
                 let kname = self.var_name(k);
@@ -2652,10 +2661,19 @@ impl<'a> BodyLowerer<'a> {
     /// methods; a local it names is recorded as a use of its binder.
     fn var_name(&mut self, id: &ast::Ident) -> String {
         let local = self.use_local(id);
-        if id.name == "self" && self.in_method {
+        if self.local_key(id) == SELF_PARAM {
             return SELF_PARAM.to_string();
         }
         local.map_or_else(|| id.name.clone(), |l| l.core)
+    }
+
+    /// The name `id` is bound under: a method's receiver `self` is `SELF_PARAM`.
+    fn local_key<'n>(&self, id: &'n ast::Ident) -> &'n str {
+        if id.name == "self" && self.in_method {
+            SELF_PARAM
+        } else {
+            &id.name
+        }
     }
 
     fn deref_ty(&self, ty: &ITy) -> ITy {

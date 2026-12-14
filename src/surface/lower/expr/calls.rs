@@ -597,7 +597,7 @@ impl BodyLowerer<'_> {
     ) -> Option<String> {
         use super::super::generic::{Plan, plan, register};
         let new = match plan(self.env, h, targs, tparams, at)? {
-            Plan::Known(name) => return name,
+            Plan::Known(name) => return Some(name),
             Plan::New(new) => new,
         };
         let mut ok = true;

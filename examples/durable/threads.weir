@@ -1,4 +1,4 @@
-// `checkout` made durable on real files (`std::fs::Blocking`), its journal `checkout.journal` in
+// `checkout` made durable on real files (`std::fs::Blocking`), the journal of order 17 in
 // the directory the program runs in, removed when the workflow ends. Given any argument, the
 // process dies as the order ships, after the charge is journaled, with no cleanup
 // (`Process.abort`, as a power cut or `kill -9` would); run it again and it ships the order
@@ -10,18 +10,18 @@
 // `kill -9` it anywhere instead and the same holds for every op whose answer reached the journal.
 use std::env::{args_len};
 use std::fs::{Fs, Dir, Blocking, cwd};
-use std::durable::{Durable, JournalFile, Position, open_journal};
+use std::durable::{Durable, Journal, JournalFile, Workflow, open_journal};
 use checkout::{Shop, checkout};
 
 // The shop's real services: each prints what it does.
-handler Store(pos: &Position, crash: Bool): shared for Shop with Alloc, Stdout, Process {
+handler Store(crash: Bool): shared for Shop with Journal, Alloc, Stdout, Process {
     tail fn reserve(order) {
-        let r = 500 +% self.pos.key();
+        let r = 500 +% Journal.key().step;
         f"reserved order {order}: reservation {r}".println();
         r
     }
     tail fn charge(card, cents) {
-        let r = 1000 +% self.pos.key();
+        let r = 1000 +% Journal.key().step;
         f"charged card {card} {cents} cents: receipt {r}".println();
         r
     }
@@ -36,14 +36,12 @@ handler Store(pos: &Position, crash: Bool): shared for Shop with Alloc, Stdout, 
 
 // The workflow, resumed from the journal in `d`, which is removed once it ends.
 fn run(d: &Dir, crash: Bool) -> Int with Fs, Alloc portable, Stdout, Process, Panic {
-    let Ok(f) = open_journal(d, b"checkout.journal") else { return -1 };
-    let pos = Position::new();
-    let r = with JournalFile(&f, &pos) {
-        with Store(&pos, crash) { with Durable::<Shop> { checkout(17) } }
-    };
+    let workflow = Workflow { id: 17 };
+    let Ok(f) = open_journal(d, workflow) else { return -1 };
+    let r = with JournalFile(&f) { with Store(crash) { with Durable::<Shop> { checkout(17) } } };
     // The workflow ended: what the journal holds is not needed any more.
     let _ = f.close();
-    let _gone = d.remove(b"checkout.journal");
+    let _gone = d.remove(&workflow.name());
     r
 }
 

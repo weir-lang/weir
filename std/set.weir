@@ -4,11 +4,13 @@
 //! destroy keys ask for `Free` there (`remove`, `retain`, `clear`), and lookups, iteration and
 //! the set operations need no capability. `union`, `intersection`, `difference` and
 //! `symmetric_difference` are lazy iterators over borrowed keys, as Rust's are: collect them
-//! into a set with `extend` and a clone of each key where one is wanted.
+//! into a set with `extend` and a clone of each key where one is wanted. A key type with a
+//! `std::cmp::KeyView` (`&[u8]` for `String` and `Buf<u8>`) is looked up by its view with no key
+//! made: [`HashSet::contains_view`], `get_view`, `remove_view` and `take_view`.
 // A `HashMap<K, Unit>`: the map's table and probe code, one instance per key type shared with
 // the maps of that key (decision 4850).
 use clone::{Clone};
-use cmp::{Eq, Hash};
+use cmp::{Eq, Hash, KeyView};
 use debug::{Debug};
 use default::{Default};
 use option::{};
@@ -38,7 +40,7 @@ impl<K> HashSet<K> {
         self.map.is_empty()
     }
 
-    /// How many keys the set holds before an insert grows its table.
+    /// How many keys the set holds before inserting a new key grows its table.
     pub fn capacity(&self) -> usize {
         self.map.capacity()
     }
@@ -121,6 +123,41 @@ impl<K: Hash + Eq> HashSet<K> {
     /// that `self` lacks. Lazy: one lookup a pull.
     pub fn symmetric_difference(&self, o: &HashSet<K>) -> SymmetricDifference<K> {
         SymmetricDifference { a: self.map.keys(), b: o.map.keys(), sa: self, sb: o, in_a: true }
+    }
+}
+
+impl<K: Hash + Eq + KeyView> HashSet<K> {
+    /// `true` when the set holds the key `q` views: [`HashSet::contains`] by the key's borrowed
+    /// form (`std::cmp::KeyView`), one hash and no allocation. Expected O(1).
+    ///
+    /// Reserved words, tested on the bytes of each token with no `String` made:
+    ///
+    /// ```weir
+    /// use std::set::{HashSet};
+    /// use std::string::{String};
+    ///
+    /// fn main() -> usize with Alloc {
+    ///     let reserved: HashSet<String> = HashSet::new();
+    ///     reserved.insert(String::from_str("fn"));
+    ///     reserved.insert(String::from_str("let"));
+    ///     let hits = 0usize;
+    ///     for t in "let x = fn y".split(" ") { if reserved.contains_view(t) { hits +%= 1 } };
+    ///     hits
+    /// }
+    ///
+    /// //> outcome: value 2
+    /// //> trace:
+    /// ```
+    pub fn contains_view(&self, q: K::View) -> Bool {
+        self.map.contains_view(q)
+    }
+
+    /// The stored key `q` views, or `None`: [`HashSet::get`] by the key's borrowed form.
+    pub fn get_view(&self, q: K::View) -> Option<&{self} K> {
+        match self.map.get_key_value_view(q) {
+            Some(p) => Some(p.0),
+            None => None,
+        }
     }
 }
 
@@ -233,6 +270,21 @@ impl<K: Hash + Eq + drops {Free}, r> HashSet<K> in r {
     }
 }
 
+impl<K: Hash + Eq + KeyView + drops {Free}, r> HashSet<K> in r {
+    /// Removes the key `q` views and answers whether there was one: [`HashSet::remove`] by the
+    /// key's borrowed form. The stored key is destroyed, hence `with Free`.
+    pub fn remove_view(&mut self, q: K::View) -> Bool with Free in r {
+        self.map.remove_view(q).is_some()
+    }
+
+    /// Removes the key `q` views and answers it, or `None`: [`HashSet::take`] by the key's
+    /// borrowed form; it destroys nothing.
+    pub fn take_view(&mut self, q: K::View) -> Option<K> {
+        let (key, _u) = self.map.remove_entry_view(q)?;
+        Some(key)
+    }
+}
+
 impl<K: drops {Free}, r> HashSet<K> in r {
     /// Takes every key out into an iterator of keys by value, in the order of
     /// [`HashSet::iter`], leaving the set empty with its memory. Keys an early `break` leaves
@@ -312,8 +364,9 @@ impl<K: Hash + Eq + drops {Alloc}, r> HashSet<K> in r {
     }
 
     /// Adds `k` and answers whether it was new: `false` when the set held an equal key, which
-    /// stays, as Rust's does, while `k` is destroyed. `with Alloc`: it may grow the table and
-    /// the key buffer. Expected O(1), amortised.
+    /// stays, as Rust's does, while `k` is destroyed. `with Alloc`: a new key may grow the table
+    /// and the key buffer, while a key the set holds allocates nothing, even at the load limit.
+    /// Expected O(1), amortised.
     pub fn insert(&mut self, k: K) -> Bool with Alloc in r {
         self.map.insert(k, ()).is_none()
     }

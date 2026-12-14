@@ -1,0 +1,182 @@
+// Owning iteration under a user `Alloc` handler: a `for` over `into_iter()` installs the canonical
+// `Iterator` instance of the owning iterator, whose `next` is `with Free`, and the `Free` it takes
+// is the handler's own `free` (`Alloc : Free`). Native lowering found a row `Free` only in the
+// root's or an arena's `Alloc`, so each workload below was refused "`canon …` without `Free`".
+use std::buf::{Buf};
+use std::deque::{Deque};
+use std::map::{HashMap};
+use std::string::{String};
+
+// Traces each allocation and free it forwards.
+handler Counted for Alloc in up with up: Alloc {
+    tail fn alloc(l: Layout) {
+        event("alloc");
+        up.alloc(l)
+    }
+    fn free(p: Mem) {
+        event("free");
+        up.free(p)
+    }
+    fn resize(p: &mut Mem, l: Layout) {
+        up.resize(p, l)
+    }
+}
+
+// Grants `left` allocations and aborts the next with 0.
+handler Quota(mut left: Int) for Alloc in up with up: Alloc {
+    fallible fn alloc(l: Layout) {
+        if self.left == 0 {
+            abort(0usize)
+        } else {
+            self.left -%= 1;
+            up.alloc(l)
+        }
+    }
+    fn free(p: Mem) {
+        up.free(p)
+    }
+    fn resize(p: &mut Mem, l: Layout) {
+        up.resize(p, l)
+    }
+}
+
+// Forwards `alloc` and `free`, and declines every `resize`, leaving the block as it is.
+handler Fixed for Alloc in up with up: Alloc {
+    tail fn alloc(l: Layout) {
+        up.alloc(l)
+    }
+    fn free(p: Mem) {
+        up.free(p)
+    }
+    fn resize(_p: &mut Mem, _l: Layout) {
+        ()
+    }
+}
+
+fn names() -> Buf<String> with Alloc {
+    let v: Buf<String> = Buf::new();
+    v.push(String::from_str("ab"));
+    v.push(String::from_str("cde"));
+    v.push(String::from_str("fghi"));
+    v
+}
+
+fn byte_bufs() -> Buf<Buf<u8>> with Alloc {
+    let v: Buf<Buf<u8>> = Buf::new();
+    for i in 0..4 {
+        let b: Buf<u8> = Buf::new();
+        for j in 0..i { b.push(j.wrap::<u8>()) };
+        v.push(b)
+    };
+    v
+}
+
+fn strings(v: Buf<String>) -> usize with Alloc {
+    let n = 0usize;
+    for s in v.into_iter() { n = n *% 10 +% s.byte_len() };
+    n
+}
+
+fn bytes(v: Buf<Buf<u8>>) -> usize with Alloc {
+    let n = 0usize;
+    for b in v.into_iter() { n = n *% 10 +% b.len() };
+    n
+}
+
+fn map(m: HashMap<Int, String>) -> usize with Alloc {
+    let n = 0usize;
+    for (k, s) in m.into_iter() { n +%= s.byte_len() +% k.wrap::<usize>() };
+    n
+}
+
+fn deque(q: Deque<String>) -> usize with Alloc {
+    let n = 0usize;
+    for s in q.into_iter() { n = n *% 10 +% s.byte_len() };
+    n
+}
+
+fn adapted(v: Buf<String>) -> usize with Alloc {
+    let n = 0usize;
+    for k in v.into_iter().filter(|s| s.byte_len() != 3).map(|s| s.byte_len()) { n = n *% 10 +% k };
+    n
+}
+
+fn folded(v: Buf<Buf<u8>>) -> usize with Alloc {
+    v.into_iter().map(|b| b.len()).fold(0usize, |a, k| { *a = *a *% 10 +% k })
+}
+
+fn joined(v: Buf<String>) -> usize with Alloc {
+    let w: Buf<String> = Buf::new();
+    w.push(String::from_str("z"));
+    w.extend(v.into_iter());
+    let n = 0usize;
+    for s in w.iter() { n = n *% 10 +% s.byte_len() };
+    n
+}
+
+// Two pulls, then the iterator is dropped holding the two buffers left.
+fn partial(v: Buf<Buf<u8>>) -> usize with Alloc {
+    let it = v.into_iter();
+    let n = match it.next() {
+        Some(b) => b.len(),
+        None => 9,
+    };
+    let m = match it.next() {
+        Some(b) => b.len(),
+        None => 9,
+    };
+    n *% 10 +% m
+}
+
+fn upto(v: Buf<String>) -> usize with Alloc {
+    let n = 0usize;
+    for s in v.into_iter() {
+        if s.byte_len() == 3 { break };
+        n +%= s.byte_len()
+    };
+    n
+}
+
+// Each pulled name copied into a `String` of its own, which allocates and grows.
+fn copied(v: Buf<String>) -> usize with Alloc {
+    let n = 0usize;
+    for s in v.into_iter() {
+        let t: String = String::from_str("x");
+        t.push_string(&s);
+        t.push_string(&s);
+        n = n *% 10 +% t.byte_len()
+    };
+    n
+}
+
+fn counted() -> usize with Alloc {
+    with Counted {
+        let m: HashMap<Int, String> = HashMap::new();
+        m.insert(1, String::from_str("ab"));
+        m.insert(20, String::from_str("cde"));
+        let q: Deque<String> = Deque::new();
+        q.push_back(String::from_str("ab"));
+        q.push_front(String::from_str("c"));
+        q.push_back(String::from_str("defg"));
+        let owned = strings(names()) +% bytes(byte_bufs()) +% map(m) +% deque(q);
+        let adapters = adapted(names()) +% folded(byte_bufs()) +% joined(names());
+        owned +% adapters +% partial(byte_bufs()) +% upto(names())
+    }
+}
+
+// Which quotas let `copied` finish, one bit each, and how many allocations it takes.
+fn quotas() -> usize with Alloc {
+    let r = 0usize;
+    for k in 0..18 {
+        let got = with Counted { with Quota(k) { copied(names()) } };
+        r = r *% 2 +% (if got == 0 { 0 } else { 1 })
+    };
+    r
+}
+
+fn main() -> usize with Alloc {
+    let c = counted();
+    let q = quotas();
+    let f = with Fixed { copied(names()) };
+    c *% 1000000 +% q *% 1000 +% f
+}

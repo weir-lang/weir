@@ -1504,6 +1504,9 @@ rt_fns! {
     EventBytes = "weir_rt_event_bytes" (Ptr, I64) -> Void;
     /// The root `Stdout`'s ops: `(bytes, length)` to the process's standard output.
     Stdout = "weir_rt_stdout" (Ptr, I64) -> Void;
+    /// The root `Stdout.try_write(b)` (0) or `Stderr.try_write(b)` (1): the bytes, their length,
+    /// which stream, the result's (tag, value).
+    StreamTry = "weir_rt_stream_try" (Ptr, I64, I8, Ptr) -> Void;
     Coin = "weir_rt_coin" () -> I8;
     Choice = "weir_rt_choice" (I64) -> I64;
     /// `disk_unsynced[lb](who)`, `disk_settle[lb](who, how)` and `disk_lose[lb](f, how)` (`f`

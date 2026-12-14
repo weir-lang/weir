@@ -1,0 +1,39 @@
+// `std::sync::Permit` past a panic, on `std::task::Pool`'s two workers, explored: a task that
+// panics while it holds the permit, under a handler that ends that task alone (`raise`), gives
+// the permit back as it unwinds, held as a `Permit` and through `with_permit` alike. On every
+// interleaving all three tasks get the permit in turn and it is free at the end.
+use std::task::{Pool};
+use std::sync::{Semaphore};
+
+// One task's fault isolation: its panic unwinds it alone.
+handler TaskPanic: shared for Panic {
+    raise fn panic(_m) {}
+}
+
+fn main() -> Int with Alloc, Lock, Reactor, Sys, Threads {
+    let s: Semaphore = Semaphore::new(1);
+    let ran = atomic(0);
+    with Pool(slots(), 2, atomic(false)) {
+        spawn(|| {
+            with TaskPanic {
+                let p = s.acquire_permit();
+                if ran.fetch_add(1, SeqCst) >= 0 { panic("held") };
+                p.release()
+            }
+        });
+        spawn(|| {
+            with TaskPanic {
+                s.with_permit(|| { if ran.fetch_add(1, SeqCst) >= 0 { panic("inside") } })
+            }
+        });
+        spawn(|| {
+            let p = s.acquire_permit();
+            let _ = ran.fetch_add(1, SeqCst);
+            p.release()
+        })
+    };
+    ran.load(SeqCst) *% 10 +% s.available_permits().wrap::<Int>()
+}
+
+//> outcome: value 31
+//> trace:

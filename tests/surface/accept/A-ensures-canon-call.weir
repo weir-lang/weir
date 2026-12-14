@@ -1,0 +1,65 @@
+// surface-only A-ensures-canon-call ✅ R-EnsureFact through a `with`: a call of a function bounded by a trait (`binary_search`'s `T: Ord`) elaborates inside the `with` of a `canon` installation, and a `with` whose handler's ops are all `tail` evaluates to its body's tail, so it carries the call's result and payload facts: `Ok(i) => v[i]`, a `let` of it, `?`, and a result `ensures` bound by `let` need no test; a `finally` writing another buffer leaves them (R-EnsureFact clause 4)
+//~ OUTCOME value 118
+use std::buf::{Buf};
+use std::cmp::{Ord};
+
+// How many elements of the sorted `v` are below `x`.
+fn below<T: Ord>(v: &Buf<T>, x: &T) -> usize ensures result <= v.len {
+    match v.binary_search(x) {
+        Ok(i) => i,
+        Err(i) => i,
+    }
+}
+
+fn hit(v: &Buf<u64>, x: u64) -> u64 {
+    match v.binary_search(&x) {
+        Ok(i) => v[i],
+        Err(_) => 0,
+    }
+}
+
+fn kept(v: &Buf<u64>, x: u64) -> u64 {
+    let r = v.binary_search(&x);
+    match r {
+        Ok(i) => v[i],
+        Err(i) => if i < v.len() { v[i] } else { 0 },
+    }
+}
+
+fn sum_below(v: &Buf<u64>, x: u64) -> u64 {
+    let n = below(v, &x);
+    let s = &v[..n];
+    let total = 0u64;
+    for e in s {
+        total +%= *e
+    };
+    total
+}
+
+effect Note {
+    fn note();
+}
+
+handler Clear(b: &mut Buf<u64>) for Note with Free {
+    fn note() {}
+    finally {
+        self.b.truncate(0)
+    }
+}
+
+fn noted(v: &Buf<u64>, w: &mut Buf<u64>, x: u64) -> u64 with Free {
+    match with Clear(&mut *w) { note(); v.binary_search(&x) } {
+        Ok(i) => v[i],
+        Err(_) => 0,
+    }
+}
+
+fn main() -> u64 with Alloc, Free {
+    let v: Buf<u64> = Buf::new();
+    v.push(10);
+    v.push(20);
+    v.push(30);
+    let w: Buf<u64> = Buf::new();
+    w.push(1);
+    hit(&v, 20) +% kept(&v, 25) +% sum_below(&v, 25) +% noted(&v, &mut w, 30) +% w.len().wrap::<u64>() +% 8
+}

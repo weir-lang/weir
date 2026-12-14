@@ -1,0 +1,62 @@
+// `std::sync::Permit` on `std::task::Pool`'s two workers, explored: three tasks share one
+// permit, each holding it as a `Permit`. One holds it across a yield and releases it by hand;
+// one returns early on its error path, where the error exit releases it (`#[on_abort]`); one
+// runs through `with_permit`. On every interleaving at most one task is inside at once, every
+// task runs, a task waiting behind a holder is handed the permit in turn, and the permit is free
+// again at the end, released once on each path.
+use std::task::{Pool, Tasks};
+use std::sync::{Semaphore};
+
+fn enter(inside: &Atomic<Int>, over: &Atomic<Int>) {
+    if inside.fetch_add(1, SeqCst) > 0 { over.store(1, SeqCst) }
+}
+
+fn leave(inside: &Atomic<Int>, ran: &Atomic<Int>) {
+    let _ = inside.fetch_add(-1, SeqCst);
+    let _ = ran.fetch_add(1, SeqCst);
+}
+
+// Fails while it holds the permit: `?`'s error exit releases it.
+fn fail_inside(
+    s: &Semaphore,
+    inside: &Atomic<Int>,
+    over: &Atomic<Int>,
+    ran: &Atomic<Int>,
+) -> Result<Int, Str> with Tasks, Lock portable, Alloc portable {
+    let p = s.acquire_permit();
+    enter(inside, over);
+    leave(inside, ran);
+    let r: Result<Int, Str> = Err("no");
+    let v = r?;
+    p.release();
+    Ok(v)
+}
+
+fn main() -> Int with Alloc, Lock, Reactor, Sys, Threads {
+    let s: Semaphore = Semaphore::new(1);
+    let inside = atomic(0);
+    let over = atomic(0);
+    let ran = atomic(0);
+    with Pool(slots(), 2, atomic(false)) {
+        spawn(|| {
+            let p = s.acquire_permit();
+            enter(&inside, &over);
+            yield_now();
+            leave(&inside, &ran);
+            p.release()
+        });
+        spawn(|| {
+            let _ = fail_inside(&s, &inside, &over, &ran);
+        });
+        spawn(
+            || s.with_permit(|| {
+                enter(&inside, &over);
+                leave(&inside, &ran)
+            }),
+        )
+    };
+    ran.load(SeqCst) *% 100 +% over.load(SeqCst) *% 10 +% s.available_permits().wrap::<Int>()
+}
+
+//> outcome: value 301
+//> trace:

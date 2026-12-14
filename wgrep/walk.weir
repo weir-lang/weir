@@ -96,9 +96,35 @@ struct Shared {
     failed: Atomic<usize>,
     waits: Atomic<usize>,
     handed: Atomic<usize>,
+    // The errno standard output failed with, 0 until a thread's write fails: every thread then
+    // stops searching.
+    lost: Atomic<Int>,
+    // 1 when the search is ripgrep's parallel one, on more than one thread and not of one PATH
+    // that is a file: a file whose output was lost still counts as matched, as ripgrep's parallel
+    // search stores a match before printing it, while its single-threaded search does not.
+    parallel: Atomic<usize>,
 }
 
 impl Shared {
+    // Counts a file `s` found a match in, unless its output was lost on a search that is not
+    // parallel, which then only says a file was searched.
+    fn found(&self, s: &Searcher) {
+        if s.lost().is_none() || self.parallel.load(SeqCst) == 1 {
+            let _ = self.matched.fetch_add(1, SeqCst);
+        } else if self.searched.load(SeqCst) == 0 {
+            self.searched.store(1, SeqCst)
+        }
+    }
+
+    // Whether standard output failed, once `s`'s failure is passed on to every thread.
+    fn stopped(&self, s: &Searcher) -> Bool {
+        if let Some(e) = s.lost() {
+            // A kind with no errno, which a root stream never answers, is kept as EIO's.
+            let _ = self.lost.compare_exchange(0, e.errno().unwrap_or(5), SeqCst, SeqCst);
+        };
+        self.lost.load(SeqCst) != 0
+    }
+
     // Whether a thread waits with no job queued for it.
     fn hungry(&self) -> Bool {
         self.queued.load(SeqCst) < self.waiting.load(SeqCst)
@@ -393,10 +419,10 @@ fn step(
             },
         }
     };
-    match s.search_file(c, &*f.dir, name, &path[..], Walk) {
-        Ok(true) => {
-            let _ = sh.matched.fetch_add(1, SeqCst);
-        },
+    let found = s.search_file(c, &*f.dir, name, &path[..], Walk);
+    s.flush(FLUSH);
+    match found {
+        Ok(true) => sh.found(s),
         // A match says a file was searched; this says it of one with none, set once and then
         // only read, no write to the shared line.
         Ok(false) => if sh.searched.load(SeqCst) == 0 { sh.searched.store(1, SeqCst) },
@@ -405,7 +431,6 @@ fn step(
             complain(sh, &path[..], e)
         },
     };
-    s.flush(FLUSH);
     Passed
 }
 
@@ -423,6 +448,7 @@ fn walk(
 ) with Sys, Fs, Tasks, Lock, Alloc, Panic, Stdout, Stderr {
     let work = file_work(c);
     loop {
+        if sh.stopped(s) { break };
         if sh.hungry() {
             if let Some(job) = stack.cut(work, &path[..], ig.chain()) { sh.hand(job) }
         } else if sh.started.load(SeqCst) < c.jobs {
@@ -498,14 +524,13 @@ fn work(c: &Config, sh: &Shared) with Sys, Fs, Tasks, Lock, Alloc, Panic, Stdout
                 stack.push(dir, entries, at.len(), levels.len(), 0)
             },
             File(reading) => {
-                match s.search_file(c, &*sh.top, &at[..], &at[..], Argument(reading)) {
-                    Ok(true) => {
-                        let _ = sh.matched.fetch_add(1, SeqCst);
-                    },
+                let found = s.search_file(c, &*sh.top, &at[..], &at[..], Argument(reading));
+                s.flush(FLUSH);
+                match found {
+                    Ok(true) => sh.found(&s),
                     Ok(false) => {},
                     Err(e) => complain(sh, &at[..], e),
-                };
-                s.flush(FLUSH)
+                }
             },
         };
         walk(&mut stack, &mut s, &mut ig, &mut path, c, sh);
@@ -518,6 +543,7 @@ fn work(c: &Config, sh: &Shared) with Sys, Fs, Tasks, Lock, Alloc, Panic, Stdout
         if ended { sh.idle.notify_one() }
     };
     s.flush(0);
+    let _ = sh.stopped(&s);
     // The end is passed on, so every waiting thread sees it.
     sh.idle.notify_one()
 }
@@ -533,7 +559,9 @@ fn thread(c: &Config, sh: &Shared) with Sys, Tasks, Lock, Alloc, Panic, Stdout, 
 // that leads nowhere among them) is reported, as ripgrep reports it, `--files` or not, in the
 // order of the command line; the jobs, made in that order, the last on top, are queued last
 // first, so the first is taken first.
+// Whether the search is ripgrep's parallel one is kept in `sh.parallel`.
 fn first_jobs(c: &mut Config, sh: &Shared) with Fs, Lock, Alloc, Panic, Stderr {
+    if 1 < c.jobs { sh.parallel.store(1, SeqCst) };
     if c.paths.len() == 0 {
         return sh.queue(Job { work: Beneath, path: Buf::new(), chain: Buf::new(), below: None })
     };
@@ -541,7 +569,12 @@ fn first_jobs(c: &mut Config, sh: &Shared) with Fs, Lock, Alloc, Panic, Stderr {
     for path in replace(&mut c.paths, Buf::new()).into_iter() {
         match job_of(&sh.texts, &*sh.top, &path[..], c.ignores) {
             Ok((work, chain)) => {
-                if one { if let File(_) = &work { c.naming = Bare } };
+                if one {
+                    if let File(_) = &work {
+                        c.naming = Bare;
+                        sh.parallel.store(0, SeqCst)
+                    }
+                };
                 made = Some(Box::new(Job { work, path, chain, below: replace(&mut made, None) }))
             },
             Err(e) => complain(sh, &path[..], e),
@@ -596,6 +629,8 @@ pub fn search_all(c: Config, top: Dir) -> ExitCode with
         failed: atomic(0),
         waits: atomic(0),
         handed: atomic(0),
+        lost: atomic(0),
+        parallel: atomic(0),
     };
     // ripgrep's heuristic: a search of the working directory, no PATH given, that searched no
     // file says so and ends with status 2; one given a PATH, or `--files`, does not.
@@ -610,7 +645,15 @@ pub fn search_all(c: Config, top: Dir) -> ExitCode with
         eprintln(&f"wgrep: {waits} waits for work, {handed} jobs handed over")
     };
     let none = sh.searched.load(SeqCst) == 0 && sh.matched.load(SeqCst) == 0;
-    if unsearched && none {
+    let lost = sh.lost.load(SeqCst);
+    // A pipe whose reader has gone ends the search quietly, its status as ripgrep's `run` orders
+    // it: 2 once a message was printed, else by the files counted as matched (`Shared::found`);
+    // any other failure is ripgrep's status 2 with one message, where ripgrep names each file it
+    // searched on and the errno.
+    if lost != 0 && lost != 32 {
+        eprintln(&f"wgrep: {ErrorKind::from_errno(lost)}");
+        ExitCode { code: 2 }
+    } else if unsearched && none {
         eprintln(
             &"wgrep: No files were searched, which means wgrep probably applied a filter you didn't expect.",
         );
