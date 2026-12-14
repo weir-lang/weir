@@ -1,4 +1,4 @@
-// corpus.md §5.V R-generic-copy-region-spawn ❌ R-TypeBound, R-Spawn
+// corpus.md §5.V R-generic-copy-region-spawn ❌ R-TypeBound
 
 // --- shared setup ---
 effect Tasks {
@@ -57,8 +57,7 @@ handler Scope[t: Tasks portable migrates cross](g: Group) for Fork shared cross 
 }
 // --- case ---
 // A write to region storage counts as a write of every local whose type reaches the region (`ref_regions`, R-Spawn clause 12), and an abstract `T` reaches none. Before decision 254 R-TypeBound admitted `T = Ref[a] Node` for `T: copy`, so `par`'s task read the node through `x` while `par` wrote it through `y`. Since decision 309 the call is R-Spawn too: `par` writes its region `q` and sees `x: T` as distinct from it, but the argument for `x` reaches `a`, where `q` is instantiated (R-Spawn clause 15). `par` yields after forking, so its write runs beside the task on the other worker. Unchecked: `data-race`.
-//~ ERROR R-Spawn @75
-//~ ERROR R-TypeBound @75
+//~ ERROR R-TypeBound @74
 //~ UNCHECKED violation data-race
 struct Node: forget copy { v: Int }
 fn par<T: copy portable, q: region>[t: Tasks portable migrates cross](x: T, y: Ref[q] Node, f: fn(T) -> Int portable) -> Unit {

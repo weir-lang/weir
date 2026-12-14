@@ -1,0 +1,54 @@
+// A scope's cancel under `std::net::Blocking`, whose `sleep` and I/O operations are `tail` ops
+// and no cancel point: a task parked under fresh keys is cancelled where it parks again, wherever
+// the cancel lands; a task started after the cancel finds its minute's `sleep` skipped and
+// `connect` answering `Err(Cancelled)` before any system call, and is cancelled at its
+// `yield_now`. Run natively on each real backend too (tests/native.rs
+// `std_net_programs_real_backends`). 1111: one cleanup each, the sleep skipped, the connect
+// refused.
+use std::net::{Addr, Blocking, Socket};
+use std::task::{Scope};
+use std::time::{Clock, Duration, sleep};
+
+const PORT: u16 = 18611;
+
+fn main() -> Int with Alloc, Reactor, Sys, Threads {
+    let parked = atomic(0);
+    let skipped = atomic(0);
+    let refused = atomic(0);
+    let yielded = atomic(0);
+    with Blocking(slots(), atomic(false)) {
+        with Scope(open()) {
+            fork(|| {
+                { loop { park(waker()) } } on_abort {
+                    let _ = parked.fetch_add(1, SeqCst);
+                }
+            });
+            cancel_scope();
+            fork(|| {
+                {
+                    let t0 = Clock.now();
+                    sleep(Duration::from_secs(60));
+                    if Clock.now() -| t0 < 1_000_000_000 {
+                        let _ = skipped.fetch_add(1, SeqCst);
+                    };
+                    match Socket::connect(Addr::loopback(PORT)) {
+                        Ok(_s) => (),
+                        Err(Cancelled) => {
+                            let _ = refused.fetch_add(1, SeqCst);
+                        },
+                        Err(_) => (),
+                    };
+                    yield_now();
+                    let _ = refused.fetch_add(100, SeqCst);
+                } on_abort {
+                    let _ = yielded.fetch_add(1, SeqCst);
+                }
+            })
+        }
+    };
+    let a = parked.load(SeqCst) *% 1000 +% skipped.load(SeqCst) *% 100;
+    a +% refused.load(SeqCst) *% 10 +% yielded.load(SeqCst)
+}
+
+//> outcome: value 1111
+//> trace:

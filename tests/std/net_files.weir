@@ -5,18 +5,18 @@
 // the simulated tree under `weir run`'s library default and `WEIR_DEVICE=sim`, the real one on
 // io_uring and epoll (tests/native.rs runs it there in a scratch directory). The file is removed
 // before the end, so the directory is left as it was.
-use std::net::{Addr, Net, Evented, Blocking, Socket, accept, connect, listen, recv, send, close};
+use std::net::{Addr, Net, Evented, Blocking, Socket, Listener};
 use std::fs::{cwd};
 use std::buf::{Buf};
 
 const PORT: u16 = 18581;
 
 // Fills `b` from the connection: the count read, short only at end of stream or on a failure.
-fn recv_all(fd: &Fd, b: &mut [u8]) -> usize with Net {
+fn recv_all(s: &Socket, b: &mut [u8]) -> usize with Net {
     let got = 0;
     let open = true;
     while open && got < b.len() {
-        match recv(fd, &mut b[got..]) {
+        match s.recv(&mut b[got..]) {
             Ok(k) => { if k == 0 || k > b.len() - got { open = false } else { got = got +% k } },
             Err(_) => open = false,
         }
@@ -26,20 +26,14 @@ fn recv_all(fd: &Fd, b: &mut [u8]) -> usize with Net {
 
 // Keeps the four bytes the connection on `l` sends in `got.txt` beneath the working directory,
 // reads them back with `Dir::read_all` and removes the file: socket ops and file ops on one executor.
-fn server(l: Fd) with Net, Sys, Alloc portable, Panic {
-    {
-        match accept(&l) {
-            Ok(c) => {
-                let s = Socket { fd: c };
-                let b = [0u8; 4];
-                if recv_all(&s.fd, &mut b) == 4 { keep(&b) } else { event("short") }
-            },
-            Err(_) => event("accept failed"),
-        }
-    } on_abort {
-        close(l);
-    };
-    close(l);
+fn server(l: Listener) with Net, Sys, Alloc portable, Panic {
+    match l.accept() {
+        Ok(s) => {
+            let b = [0u8; 4];
+            if recv_all(&s, &mut b) == 4 { keep(&b) } else { event("short") }
+        },
+        Err(_) => event("accept failed"),
+    }
 }
 
 // Writes `b` to `got.txt`, reads it back, compares, and removes it.
@@ -68,12 +62,11 @@ fn keep(b: &[u8]) with Net, Sys, Alloc portable, Panic {
 
 // Connects and sends `ping`.
 fn client(port: u16) with Net, Panic {
-    match connect(Addr::loopback(port)) {
-        Ok(fd) => {
-            let s = Socket { fd: fd };
+    match Socket::connect(Addr::loopback(port)) {
+        Ok(s) => {
             let out = [0u8; 4];
             out.put_str(0, "ping");
-            if send(&s.fd, &out).is_err() { event("send failed") }
+            if s.send(&out).is_err() { event("send failed") }
         },
         Err(_) => event("connect failed"),
     }
@@ -81,12 +74,10 @@ fn client(port: u16) with Net, Panic {
 
 // Opens the listener, starts the client, then the server, which the listener moves into.
 fn start(port: u16) with Net, Sys, Alloc portable, Panic {
-    match listen(Addr::loopback(port), 8) {
+    match Listener::bind(Addr::loopback(port), 8) {
         Ok(l) => {
             spawn(|| -> Unit { client(port) });
-            spawn(move(l on_abort {
-                close(l);
-            }) || -> Unit { server(l) })
+            spawn(move(l) || server(l))
         },
         Err(_) => event("listen failed"),
     }

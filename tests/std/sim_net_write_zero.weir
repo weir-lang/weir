@@ -1,12 +1,12 @@
-// `std::net::send_all`'s `WriteZero`: a send that writes nothing would make the loop spin, so
+// `Socket::send_all`'s `WriteZero`: a send that writes nothing would make the loop spin, so
 // it answers `Err(WriteZero)`, the kind no errno has (`errno()` is `None`). No simulated network
 // answers a send with 0, so `ZeroSend` forwards every op of `Net` to the world's but answers
 // each send so; an empty view sends nothing and is `Ok` under it all the same. One path.
 use std::error::{WriteZero};
-use std::net::{Addr, Net, Shutdown, Socket, listen, connect};
+use std::net::{Addr, Net, Shutdown, Socket, Listener};
 use std::sim::{net_world, Network, Draws};
 use std::time::{Duration};
-use std::sched::{slot_drop, slot_group, slot_group_close, slot_group_join, slot_new, slot_park, slot_parked, slot_take_parked, task, task_in};
+use std::sched::{slot_drop, slot_group, slot_group_cancel, slot_group_close, slot_group_join, slot_new, slot_park, slot_parked, slot_take_parked, task, task_in};
 
 const PORT: u16 = 18481;
 
@@ -73,6 +73,9 @@ handler ZeroSend(s: Slots<Unit, once>): shared strict cross for Net with Net por
     }
     fn close(g: Group) {
         slot_group_close(self.s, g)
+    }
+    fn cancel(g: &Group) {
+        slot_group_cancel(self.s, g)
     }
     once fn listen_errno(addr: Addr, backlog: Int) cont k {
         let r = listen_errno(addr, backlog) on_abort {
@@ -217,10 +220,8 @@ handler ZeroSend(s: Slots<Unit, once>): shared strict cross for Net with Net por
 
 fn main() -> Int with Alloc, Loopback, Panic {
     net_world(0, Draws::Seed(1), Network { fail: 0, short: 0, latency: 0, cut: 0 }, || {
-        let Ok(l) = listen(Addr::loopback(PORT), 8) else { return -1 };
-        let _l = Socket { fd: l };
-        let Ok(c) = connect(Addr::loopback(PORT)) else { return -2 };
-        let s = Socket { fd: c };
+        let Ok(_l) = Listener::bind(Addr::loopback(PORT), 8) else { return -1 };
+        let Ok(s) = Socket::connect(Addr::loopback(PORT)) else { return -2 };
         let r = Ok(());
         with ZeroSend(slots()) { r = s.send_all(b"ping") };
         let e = Err(WriteZero);

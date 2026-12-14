@@ -2,19 +2,32 @@
 // `keyed.weir`. The payment service lives outside the machine that crashes, as a real one does:
 // what it charged and shipped is counted in atomics the test reads after the world ends.
 use std::sim::{disk_world, Draws, Disk};
+use std::test::{assert_eq};
 use std::memfs::{MemTree, root};
-use std::durable::{Durable, Journal, JournalFile, Key, Workflow, open_journal};
-use checkout::{Shop, checkout};
+use std::durable::{Durable, Journal, JournalFile, Key, Retry, Workflow, open_journal};
+use std::error::{ConnectionRefused};
+use std::rand::{Draw};
+use checkout::{Backoff, Shop, checkout};
 
-// What the outside world saw: charges made, orders shipped, and the keys already served.
+// What the outside world saw: charges made, orders shipped, the keys already served, how many
+// more tries at a charge the payment service refuses, unreached, and the simulated nanoseconds
+// the machine has waited between tries.
 pub struct Ledger {
     pub charges: Atomic<Int>,
     pub shipped: Atomic<Int>,
     pub seen: Atomic<Int>,
+    pub refusals: Atomic<Int>,
+    pub waited: Atomic<Int>,
 }
 
 pub fn ledger() -> Ledger {
-    Ledger { charges: atomic(0), shipped: atomic(0), seen: atomic(0) }
+    Ledger {
+        charges: atomic(0),
+        shipped: atomic(0),
+        seen: atomic(0),
+        refusals: atomic(0),
+        waited: atomic(0),
+    }
 }
 
 // The service asks the same journal as Durable, including on a retry after a crash.
@@ -24,10 +37,16 @@ handler Services(l: &Ledger, keyed: Bool): shared for Shop with Journal {
     }
     tail fn charge(_card, _cents) {
         let k = Journal.key();
-        if !served(self.l, k, self.keyed) {
-            let _ = self.l.charges.fetch_add(1, SeqCst);
-        };
-        1000 +% slot(k)
+        if self.l.refusals.load(SeqCst) > 0 {
+            // Unreached: nothing charged, and an answer that settles no step.
+            let _ = self.l.refusals.fetch_sub(1, SeqCst);
+            Err(Retry { error: ConnectionRefused })
+        } else {
+            if !served(self.l, k, self.keyed) {
+                let _ = self.l.charges.fetch_add(1, SeqCst);
+            };
+            Ok(1000 +% slot(k))
+        }
     }
     tail fn ship(_reservation, _receipt) {
         let k = Journal.key();
@@ -49,25 +68,58 @@ fn served(l: &Ledger, k: Key, keyed: Bool) -> Bool {
     keyed && before & bit != 0
 }
 
-// One boot of the machine: the workflow from its start, resumed from its journal.
+// What a boot answers when the power was cut.
+const CUT: Int = -2;
+
+// The waits between tries, in simulated time: a wait moves `waited` on and returns. The power
+// may be cut as a wait begins or as it ends, each a rare arm of the search: the cut loses the
+// boot and the refused answers no record holds yet, and the next boot's tries are its own.
+handler Waits(l: &Ledger): shared for Backoff -> Int with Draw {
+    fn wait(d) cont k {
+        if Draw.fault(1) {
+            cancel k;
+            CUT
+        } else {
+            let _ = self.l.waited.fetch_add(d, SeqCst);
+            if Draw.fault(1) {
+                cancel k;
+                CUT
+            } else {
+                resume k(())
+            }
+        }
+    }
+}
+
+// The machine, booted until a boot is not cut: the workflow from its start, resumed from its
+// journal.
 pub fn boot(l: &Ledger, keyed: Bool) -> Int with
     MemTree,
+    Draw portable,
     Alloc {alloc: tail} portable,
     Panic portable,
 {
     event("boot");
-    run_order(17, l, keyed)
+    let r = run_order(17, l, keyed);
+    while r == CUT {
+        event("boot");
+        r = run_order(17, l, keyed)
+    };
+    r
 }
 
 fn run_order(order: Int, l: &Ledger, keyed: Bool) -> Int with
     MemTree,
+    Draw portable,
     Alloc {alloc: tail} portable,
     Panic portable,
 {
     let Ok(d) = root() else { return -1 };
     let Ok(f) = open_journal(&d, Workflow { id: order.wrap::<u64>() }) else { return -1 };
-    let r = with JournalFile(&f) {
-        with Services(l, keyed) { with Durable::<Shop> { checkout(order) } }
+    let r = with Waits(l) {
+        with JournalFile(&f) {
+            with Services(l, keyed) { with Durable::<Shop> { checkout(order) } }
+        }
     };
     // Each record was synced as it was written: the close has nothing to add.
     let _ = f.close();
@@ -82,7 +134,23 @@ fn two_orders_share_one_ledger() with Alloc, Loopback, Panic {
         let b = run_order(18, &l, true);
         if a == 1001 && b == 1004 { 1 } else { 0 }
     });
-    if result != 1 { Panic.panic("wrong receipts") };
-    if l.charges.load(SeqCst) != 2 { Panic.panic("expected one charge per order") };
-    if l.shipped.load(SeqCst) != 2 { Panic.panic("expected one shipment per order") }
+    assert_eq(result, 1);
+    assert_eq(l.charges.load(SeqCst), 2);
+    assert_eq(l.shipped.load(SeqCst), 2)
+}
+
+// The payment service refuses the first two tries at the charge and takes the third. On every
+// history with a power cut as a wait begins or ends, or a crash after a change to the disk, the
+// card is charged once and the order shipped once.
+#[test]
+fn refused_twice_then_charged_once() with Alloc, Loopback, Panic {
+    let l = ledger();
+    l.refusals.store(2, SeqCst);
+    let receipt = disk_world(Draws::Search(1), Disk { fail: 0, short: 0, full: 0, crash: 1 }, || {
+        boot(&l, true)
+    });
+    assert_eq(receipt, 1001);
+    assert_eq(l.refusals.load(SeqCst), 0);
+    assert_eq(l.charges.load(SeqCst), 1);
+    assert_eq(l.shipped.load(SeqCst), 1)
 }

@@ -28,7 +28,9 @@
 //
 // The package's modules: `config` reads the command line, `search` searches one file, `glob`
 // compiles and matches the rules of one ignore file, `ignore` decides by the ignore files over
-// an entry, and `walk` searches the trees on the threads; `bytes` holds what several share.
+// an entry, and `walk` searches the trees on the threads; `bytes` holds what several share. The
+// pattern is compiled once, here, and every thread searches with that one `Regex` and a cache
+// of its own.
 //
 //   weir build -O wgrep/main.weir -o wgrep && ./wgrep -n 'fn main' examples
 //   weir test wgrep/main.weir       the searches against files made in memory
@@ -44,8 +46,9 @@ use walk::{search_all};
 
 const USAGE: Str = "usage: wgrep [-c] [-l] [-n] [-i] [-F] [-j N] [--no-ignore] [--no-require-git] [--hidden] [--stats] [--mmap | --no-mmap] PATTERN [PATH...]\n       wgrep --files [-j N] [--no-ignore] [--no-require-git] [--hidden] [--stats] [PATH...]";
 
-// The command line as a search to run, or the status to end with once the refusal is printed.
-fn setup() -> Result<Config, ExitCode> with Env, Alloc, Stderr {
+// The command line as a search to run and its compiled pattern, or the status to end with once
+// the refusal is printed.
+fn setup() -> Result<(Config, Regex), ExitCode> with Env, Alloc, Stderr {
     let parser = Parser::from_env();
     let c = match config(&mut parser) {
         Ok(c) => c,
@@ -54,21 +57,23 @@ fn setup() -> Result<Config, ExitCode> with Env, Alloc, Stderr {
             return Err(ExitCode { code: 2 })
         },
     };
-    if let Err(e) = Regex::new(&c.pattern[..]) {
-        eprintln(&f"wgrep: {e}");
-        return Err(ExitCode { code: 2 })
-    };
-    Ok(c)
+    match Regex::new(&c.pattern[..]) {
+        Ok(re) => Ok((c, re)),
+        Err(e) => {
+            eprintln(&f"wgrep: {e}");
+            Err(ExitCode { code: 2 })
+        },
+    }
 }
 
 fn main() -> ExitCode with Sys, Env, Alloc, Lock, Reactor, Threads, Panic, Stdout, Stderr {
-    let c = match setup() {
-        Ok(c) => c,
+    let (c, re) = match setup() {
+        Ok(search) => search,
         Err(status) => return status,
     };
     with Blocking {
         match cwd() {
-            Ok(top) => search_all(c, top),
+            Ok(top) => search_all(c, &re, top),
             Err(e) => {
                 eprintln(&f"wgrep: .: {e}");
                 ExitCode { code: 2 }

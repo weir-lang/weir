@@ -1,0 +1,86 @@
+// Which answers `std::durable` journals (std/durable.weir "What is journaled"): an `Ok` and a
+// `None` of answer types that can hold a `Retry` are journaled; a `Retry` as an `Err`, inside a
+// `Some` and inside a tuple is not. Each of three workflows performs the two settled ops, then
+// one answering a `Retry`, and ends: an unsettled answer may end a run. A second run of each, on
+// its journal reopened, replays the two and reaches the service again only for the third.
+use std::durable::{Durable, JournalFile, Retry, Workflow, open_journal};
+use std::fs::{Fs, Dir};
+use std::memfs::{MemFs, root};
+
+effect Probe {
+    once fn ok() -> Result<Int, Retry<Int>>;
+    once fn none() -> Option<Retry<Int>>;
+    once fn refused() -> Result<Int, Retry<Int>>;
+    once fn some() -> Option<Retry<Int>>;
+    once fn pair() -> (Int, Retry<Int>);
+}
+
+// Names each call in the trace.
+handler Service: shared for Probe {
+    tail fn ok() {
+        event("ok");
+        Ok(1)
+    }
+    tail fn none() {
+        event("none");
+        None
+    }
+    tail fn refused() {
+        event("refused");
+        Err(Retry { error: 2 })
+    }
+    tail fn some() {
+        event("some");
+        Some(Retry { error: 3 })
+    }
+    tail fn pair() {
+        event("pair");
+        (4, Retry { error: 5 })
+    }
+}
+
+// The two settled ops, then the unsettled one `last` names.
+fn probe(last: Int) -> Int with Probe {
+    let a = ok().unwrap_or(0);
+    let b = if none().is_none() { 10 } else { 0 };
+    let c = match last {
+        0 => match refused() {
+            Ok(_) => 0,
+            Err(r) => r.error,
+        },
+        1 => match some() {
+            Some(r) => r.error,
+            None => 0,
+        },
+        _ => {
+            let (x, r) = pair();
+            x +% r.error
+        },
+    };
+    a +% b +% c *% 100
+}
+
+fn run(d: &Dir, last: Int) -> Int with Fs, Alloc {alloc: tail} portable, Panic portable {
+    let Ok(f) = open_journal(d, Workflow { id: last.wrap::<u64>() }) else { return -1 };
+    let r = with JournalFile(&f) { with Service { with Durable::<Probe> { probe(last) } } };
+    let _ = f.close();
+    r
+}
+
+fn main() -> Int with Alloc, Loopback, Panic {
+    let sum = 0;
+    with MemFs(slots()) {
+        if let Ok(d) = root() {
+            for last in 0..3 {
+                let first = run(&d, last);
+                event("again");
+                let second = run(&d, last);
+                sum = sum *% 10000 +% if first == second { first } else { -1 }
+            }
+        }
+    };
+    sum
+}
+
+//> outcome: value 21103110911
+//> trace: ok, none, refused, again, refused, ok, none, some, again, some, ok, none, pair, again, pair

@@ -96,6 +96,8 @@ pub enum Command {
         emit_llvm: bool,
         /// Report every item's native instance count, not only those past `INSTANCE_NOTE`.
         instances: bool,
+        /// `--cost-report[=json]`: what each function instance costs, on stdout.
+        cost: Option<CostFormat>,
         out: Option<String>,
         /// `--manifest <path>`: the build's assumption ledger (systems.md §26.7).
         manifest: Option<String>,
@@ -166,8 +168,16 @@ impl BuildArgs {
             libs: &self.libs,
             confine: self.confine,
             claims: self.claims,
+            cost: false,
         }
     }
+}
+
+/// The form of `weir build --cost-report`'s report (`native::cost::Report`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CostFormat {
+    Text,
+    Json,
 }
 
 /// How `weir test` runs each test.
@@ -707,16 +717,24 @@ fn command(
             args,
             emit_llvm,
             instances,
+            cost,
             out: path,
             manifest,
         } => {
             let idx = index(Gate::Checked, err)?;
-            let opts = args.opts();
+            let opts = BuildOpts {
+                cost: cost.is_some(),
+                ..args.opts()
+            };
+            let reports = Reports {
+                instances: *instances,
+                cost: *cost,
+            };
             if *emit_llvm {
                 return Ok(emit(
                     &idx,
                     opts,
-                    *instances,
+                    reports,
                     path.as_deref(),
                     sources,
                     out,
@@ -744,11 +762,11 @@ fn command(
             build(
                 &idx,
                 opts,
-                *instances,
+                reports,
                 path.as_deref(),
                 manifest,
                 sources,
-                err,
+                (out, err),
             )
         }
         Command::Query(q) => match pkg.is_empty().then(|| query::answer(an, q)) {
@@ -1657,11 +1675,20 @@ fn interface_blame(
     Exit::Ok
 }
 
-/// `weir build --emit-llvm`: the program's LLVM IR, to `path` or `out`.
+/// What `weir build` reports beside what it builds: every item's instance count
+/// (`--instances`) and what each instance costs (`--cost-report`).
+#[derive(Clone, Copy)]
+struct Reports {
+    instances: bool,
+    cost: Option<CostFormat>,
+}
+
+/// `weir build --emit-llvm`: the program's LLVM IR, to `path` or `out`; the cost report, when
+/// asked, to `out`, which then holds no IR (an `-o` is required for both, `main.rs`).
 fn emit(
     prog: &Index<'_>,
     opts: BuildOpts<'_>,
-    all_instances: bool,
+    reports: Reports,
     path: Option<&str>,
     sources: &SourceMap,
     out: &mut dyn Write,
@@ -1669,12 +1696,12 @@ fn emit(
 ) -> Exit {
     let locations = opts.locations(sources);
     let emit = EmitOpts::for_build(opts, sources, crate::native::Isa::default(), locations);
-    let ir = match crate::native::emit_llvm(prog, emit) {
+    let (ir, cost) = match crate::native::emit_llvm(prog, emit) {
         Ok(e) => {
             report_demoted(&e.demoted, sources, err);
-            report_instances(&e.instances, all_instances, err);
+            report_instances(&e.instances, reports.instances, err);
             report_confine(opts, e.authority, err);
-            e.ir
+            (e.ir, e.cost)
         }
         Err(reason) => return toolchain(BuildError::OutsideSlice(reason), sources, err),
     };
@@ -1687,19 +1714,33 @@ fn emit(
         }
         None => drop(write!(out, "{ir}")),
     }
+    report_cost(cost.as_ref(), reports.cost, out);
     Exit::Ok
 }
 
-/// `weir build`: the native binary at `path`, `a.out` by default, and its manifest at the path
-/// `manifest` names (`--manifest`, systems.md §26.7).
+/// `--cost-report`'s report on `out`, as text or JSON.
+fn report_cost(
+    report: Option<&crate::native::cost::Report>,
+    form: Option<CostFormat>,
+    out: &mut dyn Write,
+) {
+    match (report, form) {
+        (Some(r), Some(CostFormat::Text)) => drop(write!(out, "{}", r.text())),
+        (Some(r), Some(CostFormat::Json)) => drop(writeln!(out, "{}", r.json())),
+        _ => {}
+    }
+}
+
+/// `weir build`: the native binary at `path`, `a.out` by default, its manifest at the path
+/// `manifest` names (`--manifest`, systems.md §26.7) and its cost report on `out`.
 fn build(
     prog: &Index<'_>,
     opts: BuildOpts<'_>,
-    all_instances: bool,
+    reports: Reports,
     path: Option<&str>,
     manifest: Option<(&str, &About<'_>)>,
     sources: &SourceMap,
-    err: &mut dyn Write,
+    (out, err): (&mut dyn Write, &mut dyn Write),
 ) -> Exit {
     let path = std::path::Path::new(path.unwrap_or("a.out"));
     match crate::native::build_executable(prog, sources, path, opts) {
@@ -1717,8 +1758,9 @@ fn build(
                 }
             }
             report_demoted(&built.demoted, sources, err);
-            report_instances(&built.instances, all_instances, err);
+            report_instances(&built.instances, reports.instances, err);
             report_confine(opts, built.authority, err);
+            report_cost(built.cost.as_ref(), reports.cost, out);
             let Some((at, about)) = manifest else {
                 return Exit::Ok;
             };

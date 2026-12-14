@@ -2406,9 +2406,9 @@ trace:
 
 - A `Join` is a cell in the frame that declares it: nothing is allocated for it. The eight here live in a `Buf`, which is why the row has `Alloc`; two would be two locals. A task borrows its cell like anything else it captures, so the cell is declared before the `with`.
 - `join()` waits as `recv` does: if the value is not there yet, the task parks under a key that `set` wakes, holding no thread. It needs `Tasks` and the root's `Lock`, which guards the cell.
-- `join()` answers an `Int`, not a `Result`. Nothing but `stop()` cancels a task (and, once every task waits, the executor's sweep of one parked under a key no task wakes), and `stop()` cancels every task of the executor at its next wait, the joiner's included, so no `join` sees a task that never finished. A task that can fail sets a `Result<T, E>`.
+- `join()` answers an `Int`, not a `Result`. A spawned task is cancelled only by `stop()` (and, once every task waits, the executor's sweep of one parked under a key no task wakes), which cancels every task of the executor at its next wait, the joiner's included, so no `join` sees a task that never finished; a scope's tasks can also be cancelled by their scope (below), and are joined through `race`, which waits for the first value only. A task that can fail sets a `Result<T, E>`.
 - A `Join` set and never joined destroys its value where the `Join` goes out of scope, after the `with`. The value must be `owned` and `portable`, since it crosses from the task's thread to the joiner's. It may own memory, a `String` or a `Buf<u8>`, whose destructor frees (`drops {Free}`): `set` replaces a value set and not joined, and destroys it, so its row has `Free`, which `main`'s `Alloc` supplies. It is not `linear`: no cell of std can hold a value that must be consumed explicitly.
-- `join_any(&parts[..])` waits for whichever `Join` is set first and answers `Some((i, v))`: the first result of a race. The other tasks run on, since nothing but `stop()` cancels a running task, and their values wait in their `Join`s for a later `join_any`, a `join`, or their destructor.
+- `join_any(&parts[..])` waits for whichever `Join` is set first and answers `Some((i, v))`: the first result of a race. The other tasks run on, and their values wait in their `Join`s for a later `join_any`, a `join`, or their destructor. Inside a scope (below), `race(&js[..])` takes the first and cancels the rest, and `race_within(d, &js[..])` answers `None` once `d` has passed first.
 
 `par` (lesson 14's tool inside a handler) runs a fixed number of branches on threads and joins them; tasks with a `Join` are how a program's own code fans work out and collects the results, under any executor.
 
@@ -2454,7 +2454,7 @@ trace: joined
 - `open()` is an operation of `Tasks`: it makes a group of the executor's tasks, which `Scope` holds and waits for in its `finally`. The program never holds the group itself.
 - The two views are disjoint ranges of `v`, so each task writes its own; two tasks writing one view, or the body writing `lo` before the `with` ends, are errors (R-Spawn), and a task may read nothing bound inside the body, which ends before the tasks do (R-Escape).
 - `square_in` forks into whichever scope its caller is in: `Fork` in its row, and `inside(q)` says its task may borrow `q`'s referent, which its caller's scope outlives. A private function's bound is inferred, so it may leave `inside(q)` out; a `pub` one must write it (`Fork inside(q)`). `Fork`'s default is `cross`, so a `pub` row admits a `Pool`'s scope, whose tasks may start on another thread (R-Bound).
-- Every exit of the `with` waits, an abort's too: a `throw` crossing it waits for the tasks, then goes on, and what it carries must be portable, since the wait may move the task to another thread. Nothing cancels a task but `stop()` and the executor's sweep of a task parked under a key no task wakes, which cancels a task of a scope whose wait is parked first.
+- Every exit of the `with` waits, an abort's too: a `throw` crossing it waits for the tasks, then goes on, and what it carries must be portable, since the wait may move the task to another thread. The exit cancels nothing. `cancel_scope()`, from the body or one of the tasks, cancels the scope's tasks, each at its next suspension, and the tasks of every scope they wait at the exit of; the `with` still waits for them. `stop()` cancels every task of the executor, and the executor's sweep of a task parked under a key no task wakes cancels a task of a scope whose wait is parked first. A task cancelled while parked under a key is readied as by a wake and cancelled where it next suspends, so a wait written on `park` looks again at what it waits for, as `std::sync`'s waits do.
 - A task may log through a capability it captures, `with Tasks, Log portable` in a `pub` function's row: a `tail` op suspends nothing. A task waits only through the executor's own operations (`Tasks`, and `std::sync`, built on them): one that waits through another capability's `once` op is refused wherever that capability is installed (R-Escape, R-Bound), and a task catches its own `throw` (`fork(|| { let r = with Catch { work() }; … })`), since no abort leaves a task.
 
 `weir explore` runs every interleaving of the two workers, and each ends in 140. A scope's tasks are the executor's, so a fork-join nested in another, or written in a library, starts no thread.
@@ -4271,28 +4271,28 @@ A server is one program with two runtimes underneath it. This lesson runs one HT
 
 The library, `http.weir`, serves a connection with `serve(s)` and accepts connections with `acceptor(l, left)`: while an admission is left in the counter `left`, it takes the next connection on the listener `l` and moves it into a task of its own, which serves it. A failed accept does not stop the acceptor: `accept_retrying` tries again, at once when the queued connection itself failed (`ConnectionAborted`), and otherwise after a wait that doubles from 5 ms to 1 s. `TooManyOpenFiles` (`EMFILE`) is the usual case, when a flood of idle connections has used up the process's descriptors, and the server takes the next connection once some close. Neither knows about threads or event loops: they perform std's `Net` and nothing else.
 
-| function (op) | kind | what it does |
+| method (op) | kind | what it does |
 |---|---|---|
-| `listen(addr: Addr, backlog: Int) -> Result<Fd, ErrorKind>` (`listen_errno`) | `once` | opens a listener (the demo's `main` opens its own with `sys_run`, before any executor runs) |
-| `accept(l: &Fd) -> Result<Fd, ErrorKind>` (`accept_errno`) | `once` | takes the next connection on `l` |
-| `recv(fd: &Fd, b: &mut [u8]) -> Result<usize, ErrorKind>` (`recv_errno`) | `once` | reads into `b` |
-| `send(fd: &Fd, b: &[u8]) -> Result<usize, ErrorKind>` (`send_errno`) | `once` | writes from `b` |
-| `send_all(fd: &Fd, b: &[u8]) -> Result<Unit, ErrorKind>`, `s.send_all(b)` on a `Socket` | (over `send`) | sends until all of `b` is gone: `WriteZero` when a send moves nothing |
-| `recv_exact(fd: &Fd, b: &mut [u8]) -> Result<Unit, ErrorKind>`, `s.recv_exact(b)` | (over `recv`) | reads until `b` is full: `UnexpectedEof` when the peer closes first |
-| `close(fd: Fd) -> Result<Unit, ErrorKind>` (`close_errno`) | `linear` | consumes the descriptor and answers what closing it reported (`Net` includes `std::fs::Fs`, whose `close_errno` closes every descriptor, so `close` asks only `Fs`) |
-| `connect(addr: Addr) -> Result<Fd, ErrorKind>` (`connect_errno`) | `once` | opens a connection (the demo's clients) |
+| `Listener::bind(addr: Addr, backlog: Int) -> Result<Listener, ErrorKind>` (`listen_errno`) | `once` | opens a listener (the demo's `main` opens it inside the executor's `with`) |
+| `l.accept() -> Result<Socket, ErrorKind>` (`accept_errno`) | `once` | takes the next connection on the listener `l` |
+| `s.recv(b: &mut [u8]) -> Result<usize, ErrorKind>` (`recv_errno`) | `once` | reads into `b` |
+| `s.send(b: &[u8]) -> Result<usize, ErrorKind>` (`send_errno`) | `once` | writes from `b` |
+| `s.send_all(b: &[u8]) -> Result<Unit, ErrorKind>` | (over `send`) | sends until all of `b` is gone: `WriteZero` when a send moves nothing |
+| `s.recv_exact(b: &mut [u8]) -> Result<Unit, ErrorKind>` | (over `recv`) | reads until `b` is full: `UnexpectedEof` when the peer closes first |
+| a `Listener`'s or `Socket`'s drop, or `s.close()` (`close_errno`) | `linear` | closes the descriptor, its answer dropped by the drop and answered by `close` (`Net` includes `std::fs::Fs`, whose `close_errno` closes every descriptor, so each asks only `Fs`) |
+| `Socket::connect(addr: Addr) -> Result<Socket, ErrorKind>` (`connect_errno`) | `once` | opens a connection (the demo's clients) |
 | `spawn(f: held fn())` | `tail` | starts a task (`Net` includes `std::task::Tasks`) |
 | `sleep(d: Int)` | `once` | waits `d` nanoseconds (`Tasks` includes `std::time::Clock`; the acceptor's back-off) |
 | `now() -> Int` | `tail` | the monotonic clock in nanoseconds (`Clock`; both executors read it with `sys_run(op_now())`) |
 | `Dir`, `Reader` and `Writer`'s methods (`open_errno`, `read_at_errno`, `write_at_errno`, `sync_errno`, `size_errno`, `mkdir_errno`, `remove_errno`, `rename_errno`, `list_errno`) | `once` | lesson 24's file handles (`Net` includes `std::fs::Fs`): a server reads and writes files on the executor that serves its sockets |
 
-Each of the first eight rows is a function of std, six over the op named beside it and `send_all` and `recv_exact` over `send` and `recv`, looping while a count comes back short (lesson 25's server writes the loop out). The op answers the kernel's errno, an `Int`, as the device does; the function turns it into a `std::error::ErrorKind`, so a failed `send` is `Err(ConnectionReset)`, not `Err(104)`, and `e.errno()` gives the number back, `Some(104)` (`None` for the two kinds no system call answers, `WriteZero` and `UnexpectedEof`). A handler implements the `_errno` ops; a program calls the functions, naming each in a `use` line (`use std::net::{accept, recv, send};`), and the type, where it writes it, with `use std::error::{ErrorKind};`. A variant is written bare: in `Err(ConnectionReset)` the `Result`'s type says which enum it is.
+A socket is one of two types, each owning its descriptor: a `Listener`, which accepts, and a `Socket`, a connection, which sends and receives. Each of the first eight rows is a method of std, six over the op named beside it and `send_all` and `recv_exact` over `send` and `recv`, looping while a count comes back short (lesson 25's server writes the loop out). The op answers the kernel's errno, an `Int`, as the device does; the method turns it into a `std::error::ErrorKind`, so a failed `send` is `Err(ConnectionReset)`, not `Err(104)`, and `e.errno()` gives the number back, `Some(104)` (`None` for the two kinds no system call answers, `WriteZero` and `UnexpectedEof`). A handler implements the `_errno` ops; a program calls the methods, naming the types in a `use` line (`use std::net::{Listener, Socket};`), and the error type, where it writes it, with `use std::error::{ErrorKind};`. A variant is written bare: in `Err(ConnectionReset)` the `Result`'s type says which enum it is.
 
-`recv` and `send` are `once`, so a connection's reads and writes can be cancelled; `close` is `linear`, so cleanup can run it. `serve` takes its descriptor as std's `Socket`, whose drop glue closes it through `Net`: when a connection ends, panics or is cancelled in `recv` or `send`, the glue closes the descriptor as the connection unwinds, suspending on the same executor whose cancellation started the unwind (lesson 7's destructor, run while unwinding). The glue asks only `close` of `Net`, and only at `linear`, so the ops it does not perform stay cancellable.
+`recv` and `send` are `once`, so a connection's reads and writes can be cancelled; `close` is `linear`, so cleanup can run it. `serve` takes its connection as a `Socket`, whose drop glue closes it through `Fs`: when a connection ends, panics or is cancelled in `recv` or `send`, the glue closes the descriptor as the connection unwinds, suspending on the same executor whose cancellation started the unwind (lesson 7's destructor, run while unwinding). The glue asks only `close` of `Fs`, and only at `linear`, so the ops it does not perform stay cancellable.
 
 `serve` and `acceptor` are `pub`, so they declare their bounds (lesson 17), yet their rows say only `with Net`. Std declares `Net` with a default, `pub effect Net : Tasks + Fs default portable migrates cross { … }`, and a bare `Net` atom takes it: the capability is a portable token, an op may move the task to another thread (`migrates`), and a spawned task may start on another thread (`cross`). That is what both executors do, so the bound admits both, where a `pub fn`'s own default, a task that never migrates and children on the spawning thread, would admit neither. An atom that writes any of the six policy attributes (`shared`, `portable`, `any`, `migrates`, `local`, `cross`) takes exactly what it writes instead: `with Net any` admits only an executor that never moves its tasks, and neither of these does. A function that is not `pub` reads a bare atom the same way, as the declared bound its inferred one starts from.
 
-The listener is an argument of `accept`, not part of the executor, so one executor serves any number of listeners. `acceptor` borrows it, and a task it spawned could not borrow it in turn: the task may run after `acceptor` returns, and nothing says the listener outlives that (R-Escape). So `main` spawns the acceptor where the listener is its own local, and the acceptor hands each connection's task the connection itself: `move(c on_abort { close(c); })` moves `c` into the task, and closes it should the task be cancelled before it starts (lesson 8's `on_abort`).
+The listener is a value the program holds, not part of the executor, so one executor serves any number of listeners. `acceptor` borrows it, and a task it spawned could not borrow it in turn: the task may run after `acceptor` returns, and nothing says the listener outlives that (R-Escape). So `main` moves the listener into the acceptor's own task, `spawn(move(l) || acceptor(&l, &left))`, and the acceptor hands each connection's task the connection itself: `move(s)` moves `s` into the task, and since a `Socket` has drop glue, the move is guarded with its destruction, so the connection is closed should the task be cancelled before it starts (lesson 8's `on_abort`, written for you).
 
 `clients.weir` holds the demo's clients: six tasks, each sending one request (routes, a malformed request, HTTP/1.0, a `Connection` list) and reading its reply to end of stream. Both files are folded here; save them beside `main.weir` (in the playground, **Open in editor** on either program opens them as tabs).
 
@@ -4307,7 +4307,7 @@ The listener is an argument of `accept`, not part of the executor, so one execut
 // 400); GET /len/<n> answers n bytes of `x` for n <= BODY_MAX and 404 above
 // that; any method is routed by path.
 
-use std::net::{Net, Socket, accept, close, recv};
+use std::net::{Listener, Net, Socket};
 use std::scan;
 
 pub const HEAD_MAX: usize = 1024;
@@ -4529,7 +4529,7 @@ fn respond(req: Option<Request>, out: &mut [u8]) -> usize with Panic {
 // Serves requests on s until the client closes, a read or write fails, or a
 // reply closes the connection. Bytes after a request's header block are kept
 // for the next request. `Socket` is std's: its drop glue closes the fd through
-// the executor's own Net, so a connection that ends, panics or is cancelled in
+// the executor's own Fs, so a connection that ends, panics or is cancelled in
 // recv or send closes it as it unwinds.
 pub fn serve(s: Socket) with Net, Panic {panic: raise} portable {
     let buf = [0u8; HEAD_MAX];
@@ -4540,7 +4540,7 @@ pub fn serve(s: Socket) with Net, Panic {panic: raise} portable {
         let end = header_end(&buf, have);
         let eof = false;
         while end == 0 && have < HEAD_MAX && !eof {
-            match recv(&s.fd, &mut buf[have..]) {
+            match s.recv(&mut buf[have..]) {
                 Ok(n) => if n == 0 { eof = true } else { have += n },
                 Err(_) => eof = true,
             };
@@ -4575,10 +4575,10 @@ handler ConnPanic: shared for Panic {
 // any number of them: at once when the queued connection failed, and otherwise
 // (out of descriptors, `TooManyOpenFiles` or `ENFILE`, or `OutOfMemory`) after
 // a back-off, so the acceptor neither spins nor stops while connections close.
-fn accept_retrying(l: &Fd) -> Fd with Net {
+fn accept_retrying(l: &Listener) -> Socket with Net {
     let wait = 0;
     loop {
-        match accept(l) {
+        match l.accept() {
             Ok(c) => break c,
             // The queued connection's own failure: it was aborted or reset before
             // it was taken (or `EPROTO`, 71, which has no kind of its own), so the
@@ -4600,15 +4600,13 @@ fn accept_retrying(l: &Fd) -> Fd with Net {
 
 // The acceptor: while an admission is left in `left`, accepts a connection on
 // l and moves it into a task of its own, which serves it under ConnPanic (if
-// that task is cancelled before it starts, it closes the connection). The
-// caller spawns the acceptor where the listener is a local: a task the
-// acceptor spawned could not borrow `l` itself.
-pub fn acceptor(l: &Fd, left: &Atomic<Int>) with Net {
+// that task is cancelled before it starts, its `Socket` closes as the `move`
+// entry is destroyed). The caller moves the listener into the acceptor's own
+// task: a task the acceptor spawned could not borrow `l` itself.
+pub fn acceptor(l: &Listener, left: &Atomic<Int>) with Net {
     while left.fetch_sub(1, AcqRel) > 0 {
-        let c = accept_retrying(l);
-        spawn(move(c on_abort {
-            close(c);
-        }) || { with ConnPanic { serve(Socket { fd: c }) } })
+        let s = accept_retrying(l);
+        spawn(move(s) || { with ConnPanic { serve(s) } })
     }
 }
 ```
@@ -4620,19 +4618,18 @@ pub fn acceptor(l: &Fd, left: &Atomic<Int>) with Net {
 // here must make the server close, or its client never finishes.
 
 use std::bytes::{contains};
-use std::net::{Addr, Net, Socket, connect, recv};
+use std::net::{Addr, Net, Socket};
 use http::REPLY_MAX;
 
 // One request on a new connection: sends req, reads the reply to end of
 // stream into reply, and returns whether the reply contains want (false when
 // the connection fails). The Socket's drop glue closes the connection.
 fn fetch(port: u16, req: &[u8], reply: &mut [u8], want: Str) -> Bool with Net, Panic portable {
-    let Ok(fd) = connect(Addr::loopback(port)) else { return false };
-    let s = Socket { fd };
+    let Ok(s) = Socket::connect(Addr::loopback(port)) else { return false };
     if s.send_all(req).is_err() { return false };
     let got = 0;
     while got < reply.len() {
-        match recv(&s.fd, &mut reply[got..]) {
+        match s.recv(&mut reply[got..]) {
             Ok(k) if k > 0 => got += k,
             _ => break,
         }
@@ -4699,7 +4696,7 @@ pub fn spawn_clients(port: u16) with Net {
 
 ### Blocking
 
-`std::net::Blocking` answers each `Net` op with one blocking system call: its clause for `recv_errno` is `tail fn recv_errno(fd: &Fd, b: &mut [u8]) { match sys_run_in(self.s, op_recv(fd, b)) { Some(r) => r, None => Err(125) } }`, a call that waits as an entry of the executor's table `self.s`, so `stop()` can end the wait (`None`, answered as `ECANCELED`, which `recv` hands its caller as `Err(Cancelled)`). `spawn` queues the task, and a pool of 256 OS threads in its `finally` runs each queued task to its end, so a keep-alive connection holds its thread until the client closes it. The main opens the listener, puts the admissions in an `Atomic<Int>` the acceptor counts down, and installs the executor around the tasks:
+`std::net::Blocking` answers each `Net` op with one blocking system call: its clause for `recv_errno` is `tail fn recv_errno(fd: &Fd, b: &mut [u8]) { match sys_run_in(self.s, op_recv(fd, b)) { Some(r) => r, None => Err(125) } }`, a call that waits as an entry of the executor's table `self.s`, so `stop()` can end the wait (`None`, answered as `ECANCELED`, which `recv` hands its caller as `Err(Cancelled)`). `spawn` queues the task, and a pool of 256 OS threads in its `finally` runs each queued task to its end, so a keep-alive connection holds its thread until the client closes it. The main puts the admissions in an `Atomic<Int>` the acceptor counts down and installs the executor; inside it, it opens the listener and moves it into the acceptor's task, which closes it as it ends:
 
 ```weir
 // `http.weir`'s server and six clients in one process, on the blocking runtime: the server is
@@ -4708,26 +4705,25 @@ pub fn spawn_clients(port: u16) with Net {
 //
 //   weir run examples/http/blocking_selftest.weir
 //   weir explore --max-paths 200 examples/http/blocking_selftest.weir  200 other schedules
-use std::net::Blocking;
+use std::net::{Addr, Blocking, Listener};
 use http::acceptor;
 use clients::{admissions, spawn_clients};
-use std::device::{op_listen, sys_run, op_close};
 
 const PORT: u16 = 18080;
 
 fn main() -> Int with Alloc, Reactor, Sys, Threads {
-    match sys_run(op_listen(0x7f000001, PORT, 128)) {
-        Ok(l) => {
-            let left = atomic(admissions());
-            with Blocking(slots(), atomic(false)) {
-                spawn(|| acceptor(&l, &left));
+    let left = atomic(admissions());
+    let failed = atomic(false);
+    with Blocking(slots(), atomic(false)) {
+        match Listener::bind(Addr::loopback(PORT), 128) {
+            Ok(l) => {
+                spawn(move(l) || acceptor(&l, &left));
                 spawn_clients(PORT)
-            };
-            sys_run(op_close(l));
-            0
-        },
-        Err(e) => e,
-    }
+            },
+            Err(_) => failed.store(true, SeqCst),
+        }
+    };
+    if failed.load(SeqCst) { 1 } else { 0 }
 }
 
 //> outcome: value 0
@@ -4749,26 +4745,25 @@ trace: GET / ok, GET /len/16 ok, GET /nope ok, malformed: 400, HTTP/1.0: closed,
 //
 //   weir run examples/http/evented_selftest.weir
 //   weir explore --max-paths 200 examples/http/evented_selftest.weir   200 other schedules
-use std::net::Evented;
+use std::net::{Addr, Evented, Listener};
 use http::acceptor;
 use clients::{admissions, spawn_clients};
-use std::device::{op_listen, sys_run, op_close};
 
 const PORT: u16 = 18080;
 
 fn main() -> Int with Alloc, Reactor, Sys, Threads {
-    match sys_run(op_listen(0x7f000001, PORT, 128)) {
-        Ok(l) => {
-            let left = atomic(admissions());
-            with Evented(slots(), 2, atomic(false)) {
-                spawn(|| acceptor(&l, &left));
+    let left = atomic(admissions());
+    let failed = atomic(false);
+    with Evented(slots(), 2, atomic(false)) {
+        match Listener::bind(Addr::loopback(PORT), 128) {
+            Ok(l) => {
+                spawn(move(l) || acceptor(&l, &left));
                 spawn_clients(PORT)
-            };
-            sys_run(op_close(l));
-            0
-        },
-        Err(e) => e,
-    }
+            },
+            Err(_) => failed.store(true, SeqCst),
+        }
+    };
+    if failed.load(SeqCst) { 1 } else { 0 }
 }
 
 //> outcome: value 0
@@ -4797,7 +4792,7 @@ Both handlers are ordinary Weir in `std/net.weir`, written without `unsafe`: the
 
 A handler may implement an op at a stricter kind (lesson 6), and a `once` or `linear` op may be answered at `tail`: the clause returns the op's result, so the caller never suspends. Under `Blocking` no op of `serve` suspends, and `serve` is a plain function; under `Evented` each one may, and `serve` becomes a state machine. The two traces agree here, but nothing in the program orders the connections, so another schedule may interleave them differently.
 
-Compare the lowered code with `weir build -O --emit-llvm`. In the blocking self-test's build `serve` is an ordinary function, `define internal { ptr, i8 } @w.fn_serve__http.15(ptr %arg.0, ptr %arg.1, %s.Socket__std__net %arg.2)`. In the evented one the same function is a step function over a frame, `define internal { i8, { ptr, i8 } } @w.fn_serve__http.13(ptr %frame, i8 %cancel)`, which the reactor calls again each time one of its operations completes.
+Compare the lowered code with `weir build -O --emit-llvm`. In the blocking self-test's build `serve` is an ordinary function, `define internal { ptr, i8 } @w.fn_serve__http.18(ptr %arg.0, ptr %arg.1, %s.Socket__std__net %arg.2)`. In the evented one the same function is a step function over a frame, `define internal { i8, { ptr, i8 } } @w.fn_serve__http.15(ptr %frame, i8 %cancel)`, which the reactor calls again each time one of its operations completes.
 
 `examples/http/blocking.weir` and `examples/http/evented.weir` are the same server without the clients, serving forever: `weir build -O examples/http/evented.weir -o server && ./server` listens on port 8080 (or the port its first argument names), and `curl -s localhost:8080/len/16` reads the same routes from both builds. The native tests build them so, on a free port.
 
@@ -5100,22 +5095,21 @@ test large_sum: FAILED
 
 ### A simulated network
 
-`net_world(start, Draws::Seed(seed), net, body)` is `world` serving lesson 20's `Net` too: `listen`, `accept`, `connect`, `recv`, `send` and `close` go to an in-memory network inside the process, not to the operating system. The authority to use that network is the root effect `Loopback`, beside lesson 20's `Sys` and `Reactor`, so `main` names it. `stop()` is the op of `Tasks` lesson 20's `Blocking` and `Evented` answer too: once the body or a task calls it, every op in flight is cancelled and the tasks still waiting are cleaned up. The module below has an echo server, `serve`, which accepts one connection and sends back the four bytes it reads, a client, `ping`, which sends `ping` and answers how many bytes came back, and `exchange`, which runs both in a world: the body opens the listener and is the client, the server is a task. The body runs first and its tasks start only when it waits, so the server's task owns the listener (`move(l on_abort { close(l); })`, as lesson 20's acceptor hands a task its connection) and closes it when it is done. Being `pub`, the three declare their bounds (lesson 17). `serve` and `ping` write `Net portable cross`, which replaces lesson 20's default whole: their tasks may run on another thread, but no op moves them, as none of `net_world`'s does (a bare `Net` would also admit lesson 20's executors, which do). `exchange` declares the bounds `net_world` itself declares.
+`net_world(start, Draws::Seed(seed), net, body)` is `world` serving lesson 20's `Net` too: `Listener::bind`, `accept`, `Socket::connect`, `recv`, `send` and every close go to an in-memory network inside the process, not to the operating system. The authority to use that network is the root effect `Loopback`, beside lesson 20's `Sys` and `Reactor`, so `main` names it. `stop()` is the op of `Tasks` lesson 20's `Blocking` and `Evented` answer too: once the body or a task calls it, every op in flight is cancelled and the tasks still waiting are cleaned up. The module below has an echo server, `serve`, which accepts one connection and sends back the four bytes it reads, a client, `ping`, which sends `ping` and answers how many bytes came back, and `exchange`, which runs both in a world: the body opens the listener and is the client, the server is a task. The body runs first and its tasks start only when it waits, so the server's task owns the listener (`spawn(move(l) || serve(l))`, as lesson 20's acceptor hands a task its connection) and closes it when it is done. Being `pub`, the three declare their bounds (lesson 17). `serve` and `ping` write `Net portable cross`, which replaces lesson 20's default whole: their tasks may run on another thread, but no op moves them, as none of `net_world`'s does (a bare `Net` would also admit lesson 20's executors, which do). `exchange` declares the bounds `net_world` itself declares.
 
 ```weir echo.weir
-use std::net::{Addr, Net, Socket, accept, close, connect, listen, recv, send};
+use std::net::{Addr, Net, Socket, Listener};
 use std::sim::{net_world, Network, Draws};
 
 // Accepts one connection on `l`, which it owns, and sends back the four bytes it reads.
-pub fn serve(l: Fd) with Net portable cross {
+pub fn serve(l: Listener) with Net portable cross {
     {
-        match accept(&l) {
-            Ok(c) => {
-                let s = Socket { fd: c };
+        match l.accept() {
+            Ok(s) => {
                 let b = [0u8; 4];
-                match recv(&s.fd, &mut b) {
+                match s.recv(&mut b) {
                     Ok(4) => {
-                        match send(&s.fd, &b) {
+                        match s.send(&b) {
                             Ok(_) => event("echoed"),
                             Err(ConnectionReset) => event("send reset"),
                             Err(_) => event("send failed"),
@@ -5126,20 +5120,15 @@ pub fn serve(l: Fd) with Net portable cross {
             },
             Err(_) => event("accept failed"),
         }
-    } on_abort {
-        event("server cancelled");
-        close(l);
-    };
-    close(l);
+    } on_abort { event("server cancelled") }
 }
 
 // Connects to `port`, sends `ping` and answers how many bytes came back, -1 on a failure.
 pub fn ping(port: u16) -> Int with Net portable cross {
-    let Ok(fd) = connect(Addr::loopback(port)) else { return -1 };
-    let s = Socket { fd };
+    let Ok(s) = Socket::connect(Addr::loopback(port)) else { return -1 };
     let b = [b'p', b'i', b'n', b'g'];
-    let Ok(4) = send(&s.fd, &b) else { return -1 };
-    match recv(&s.fd, &mut b) {
+    let Ok(4) = s.send(&b) else { return -1 };
+    match s.recv(&mut b) {
         Ok(n) => n.wrap::<Int>(),
         Err(_) => -1,
     }
@@ -5152,10 +5141,8 @@ pub fn exchange(port: u16, seed: Int, net: Network) -> Int with
     Panic,
 {
     net_world(0, Draws::Seed(seed), net, || {
-        let Ok(l) = listen(Addr::loopback(port), 8) else { return -1 };
-        spawn(move(l on_abort {
-            close(l);
-        }) || -> Unit { serve(l) });
+        let Ok(l) = Listener::bind(Addr::loopback(port), 8) else { return -1 };
+        spawn(move(l) || serve(l));
         ping(port)
     })
 }
@@ -5220,7 +5207,7 @@ Under seed 9 the server's `send` is reset. Its error path runs and its `Socket`'
 With `latency`, the network takes virtual time, and `Clock` is the world's clock: `Net` includes `Tasks`, so `Clock.now()` reads the time the completions moved and `Clock.sleep(d)` parks a task on it. The world runs whichever is due first, a sleeper or the next completion, the sleeper on a tie. Here a watchdog task sleeps 30 ticks while the body echoes:
 
 ```weir
-use std::net::{Addr, close, listen};
+use std::net::{Addr, Listener};
 use std::time::{Clock};
 use std::sim::{net_world, Network, Draws};
 use echo::{serve, ping};
@@ -5228,11 +5215,9 @@ use echo::{serve, ping};
 // The ticks one echo takes, beside a watchdog that wakes 30 ticks after it starts.
 fn race(seed: Int) -> Int with Alloc, Loopback, Panic {
     net_world(0, Draws::Seed(seed), Network { fail: 0, short: 0, latency: 10, cut: 0 }, || {
-        let Ok(l) = listen(Addr::loopback(7000), 8) else { return -1 };
+        let Ok(l) = Listener::bind(Addr::loopback(7000), 8) else { return -1 };
         let start = Clock.now();
-        spawn(move(l on_abort {
-            close(l);
-        }) || -> Unit { serve(l) });
+        spawn(move(l) || serve(l));
         spawn(|| -> Unit {
             Clock.sleep(30);
             event("deadline")
@@ -5257,25 +5242,22 @@ trace: echoed, pong, deadline, |, echoed, deadline, pong
 
 Under seed 4 the echo takes 17 ticks and `pong` beats the deadline; under seed 5 it takes 45 and the deadline passes first. Neither run takes real time, and seed 5 loses the race on every run.
 
-A world in which every task waits on the network, with no sleeper and no op that can complete, can never move again. Below, the client reads before it sends, while the server waits to read. `net_world` then cancels every op in flight and runs each cancelled task's cleanup: its `on_abort` blocks, and the `Socket` glue and listener guard that close its descriptors. Then it panics with its message, which the root's `Panic` makes a halt:
+A world in which every task waits on the network, with no sleeper and no op that can complete, can never move again. Below, the client reads before it sends, while the server waits to read. `net_world` then cancels every op in flight and runs each cancelled task's cleanup: its `on_abort` blocks, and the `Socket` and `Listener` glue that close its descriptors. Then it panics with its message, which the root's `Panic` makes a halt:
 
 ```weir
-use std::net::{Addr, Socket, close, connect, listen, recv};
+use std::net::{Addr, Listener, Socket};
 use std::sim::{net_world, Network, Draws};
 use echo::{serve};
 
 fn main() -> Int with Alloc, Loopback, Panic {
     net_world(0, Draws::Seed(1), Network { fail: 0, short: 0, latency: 0, cut: 0 }, || {
-        let Ok(l) = listen(Addr::loopback(7000), 8) else { return -1 };
-        spawn(move(l on_abort {
-            close(l);
-        }) || -> Unit { serve(l) });
-        let Ok(c) = connect(Addr::loopback(7000)) else { return -1 };
-        let s = Socket { fd: c };
+        let Ok(l) = Listener::bind(Addr::loopback(7000), 8) else { return -1 };
+        spawn(move(l) || serve(l));
+        let Ok(s) = Socket::connect(Addr::loopback(7000)) else { return -1 };
         let b = [0u8; 4];
         // Reads before it sends: the server is waiting to read too.
         {
-            match recv(&s.fd, &mut b) {
+            match s.recv(&mut b) {
                 Ok(n) => n.wrap::<Int>(),
                 Err(_) => -1,
             }
@@ -5874,7 +5856,7 @@ trace:
 
 `echo` is written `with Stdin` and never names the simulation: drop the `with SimStdin` and put `Stdin` in `main`'s row, and `printf 'a\nb\n' | weir run echo.weir` echoes the two lines and ends `outcome: value 2`.
 
-The root buffers standard input, so a line costs no system call (natively one `read` fills 64 KiB). A socket has no such buffer, and a `recv` answers whatever bytes have arrived, half a line or three. `std::io`'s `LineReader` is that buffer for any source: `let r = LineReader::new();`, then `r.read_line(&mut line, |b| recv(&conn.fd, b))` means what `read_line` means above, the closure reading the source whenever the reader's 4096 bytes run out. A whole file is simpler still: `read_all` it and loop over `std::bytes`'s `lines`.
+The root buffers standard input, so a line costs no system call (natively one `read` fills 64 KiB). A socket has no such buffer, and a `recv` answers whatever bytes have arrived, half a line or three. `std::io`'s `LineReader` is that buffer for any source: `let r = LineReader::new();`, then `r.read_line(&mut line, |b| conn.recv(b))` means what `read_line` means above, the closure reading the source whenever the reader's 4096 bytes run out. A whole file is simpler still: `read_all` it and loop over `std::bytes`'s `lines`.
 
 
 ## 25. Searching for bugs
@@ -5884,14 +5866,14 @@ Lesson 21's worlds draw their schedule and their faults from a seed: one seed is
 The module below is a deposit service and its client, as `examples/bank/bank.weir` has them. The server remembers the id of the last deposit it applied, so a client that lost a reply can send the deposit again and have it answered rather than applied twice. A request that arrives in pieces takes a second path, which reads the rest first; that path forgot the check.
 
 ```weir bank.weir
-use std::net::{Addr, Net, Socket, accept, close, connect, recv, send};
+use std::net::{Addr, Listener, Net, Socket};
 
 // Sends all of `b`: false when the connection fails first.
-pub fn send_all(fd: &Fd, b: &[u8]) -> Bool with Net {
+pub fn send_all(s: &Socket, b: &[u8]) -> Bool with Net {
     let sent = 0;
     let ok = true;
     while ok && sent < b.len() {
-        match send(fd, &b[sent..]) {
+        match s.send(&b[sent..]) {
             Ok(k) => { if k == 0 || k > b.len() - sent { ok = false } else { sent = sent +% k } },
             Err(_) => ok = false,
         }
@@ -5900,11 +5882,11 @@ pub fn send_all(fd: &Fd, b: &[u8]) -> Bool with Net {
 }
 
 // Fills `b` from its byte `got` on: false at end of stream or on a failure.
-pub fn recv_from(fd: &Fd, b: &mut [u8], got: usize) -> Bool with Net {
+pub fn recv_from(s: &Socket, b: &mut [u8], got: usize) -> Bool with Net {
     let n = got;
     let ok = true;
     while ok && n < b.len() {
-        match recv(fd, &mut b[n..]) {
+        match s.recv(&mut b[n..]) {
             Ok(k) => { if k == 0 || k > b.len() - n { ok = false } else { n = n +% k } },
             Err(_) => ok = false,
         }
@@ -5915,67 +5897,56 @@ pub fn recv_from(fd: &Fd, b: &mut [u8], got: usize) -> Bool with Net {
 // Serves deposits on `l`, which it owns, one connection at a time, until it is stopped. It
 // remembers the id of the last deposit it applied, so a client that lost a reply may send the
 // deposit again: a retry is answered, not applied twice.
-pub fn serve(l: Fd) with Net {
+pub fn serve(l: Listener) with Net {
     let balance = 0;
     let last = 0u8;
     let serving = true;
-    {
-        while serving {
-            match accept(&l) {
-                Ok(c) => {
-                    let s = Socket { fd: c };
-                    let open = true;
-                    while open {
-                        let req = [0u8; 4];
-                        match recv(&s.fd, &mut req) {
-                            Ok(4) => {
-                                // The whole request in one read.
-                                if req[0] == b'+' && req[1] != last {
-                                    balance +%= req[2].wrap::<Int>();
-                                    last = req[1]
-                                }
-                            },
-                            Ok(n) => {
-                                if n == 0 || !recv_from(&s.fd, &mut req, n) {
-                                    open = false
-                                } else if req[0] == b'+' {
-                                    // The rest of a request that came in pieces.
-                                    balance +%= req[2].wrap::<Int>();
-                                    last = req[1]
-                                }
-                            },
-                            Err(_) => open = false,
-                        };
-                        if open {
-                            let reply = [0u8; 2];
-                            reply[0] = if req[0] == b'+' { b'k' } else { b'=' };
-                            reply[1] = balance.wrap::<u8>();
-                            open = send_all(&s.fd, &reply)
-                        }
+    while serving {
+        match l.accept() {
+            Ok(s) => {
+                let open = true;
+                while open {
+                    let req = [0u8; 4];
+                    match s.recv(&mut req) {
+                        Ok(4) => {
+                            // The whole request in one read.
+                            if req[0] == b'+' && req[1] != last {
+                                balance +%= req[2].wrap::<Int>();
+                                last = req[1]
+                            }
+                        },
+                        Ok(n) => {
+                            if n == 0 || !recv_from(&s, &mut req, n) {
+                                open = false
+                            } else if req[0] == b'+' {
+                                // The rest of a request that came in pieces.
+                                balance +%= req[2].wrap::<Int>();
+                                last = req[1]
+                            }
+                        },
+                        Err(_) => open = false,
+                    };
+                    if open {
+                        let reply = [0u8; 2];
+                        reply[0] = if req[0] == b'+' { b'k' } else { b'=' };
+                        reply[1] = balance.wrap::<u8>();
+                        open = send_all(&s, &reply)
                     }
-                },
-                // `Cancelled`: the blocking runtime is stopping.
-                Err(Cancelled) => serving = false,
-                Err(_) => (),
-            }
+                }
+            },
+            // `Cancelled`: the blocking runtime is stopping.
+            Err(Cancelled) => serving = false,
+            Err(_) => (),
         }
-    } on_abort {
-        close(l);
-    };
-    close(l);
+    }
 }
 
 // Sends `req` on a new connection and reads the reply: the balance it reports, or -1 when the
 // connection fails first.
 fn call(port: u16, req: &[u8]) -> Int with Net {
-    let Ok(fd) = connect(Addr::loopback(port)) else { return -1 };
-    let s = Socket { fd };
+    let Ok(s) = Socket::connect(Addr::loopback(port)) else { return -1 };
     let reply = [0u8; 2];
-    if send_all(&s.fd, req) && recv_from(&s.fd, &mut reply, 0) {
-        reply[1].wrap::<Int>()
-    } else {
-        -1
-    }
+    if send_all(&s, req) && recv_from(&s, &mut reply, 0) { reply[1].wrap::<Int>() } else { -1 }
 }
 
 // Sends `req` until a reply comes back, at most three times: the balance, or -1. Each retry is
@@ -6012,21 +5983,19 @@ pub fn client(port: u16) -> Int with Net {
 }
 ```
 
-`send_all` and `recv_from` are written out because the bug lives in how a request that came in pieces is read. A program that only needs every byte through uses std's loops: `std::net::send_all(fd, b)` and `recv_exact(fd, b)`, or `s.send_all(b)` and `s.recv_exact(b)` on a `Socket`, which answer `Ok(())` once all of `b` has moved, the op's own error when one fails, `WriteZero` for a send that moved nothing and `UnexpectedEof` when the peer closed mid-message (lesson 20's table).
+`send_all` and `recv_from` are written out because the bug lives in how a request that came in pieces is read. A program that only needs every byte through uses std's loops: `s.send_all(b)` and `s.recv_exact(b)` on a `std::net::Socket`, which answer `Ok(())` once all of `b` has moved, the op's own error when one fails, `WriteZero` for a send that moved nothing and `UnexpectedEof` when the peer closed mid-message (lesson 20's table).
 
 `session` runs one client session against the server in a simulated network where one completion in a hundred fails and one in a hundred comes up short; `main` searches every history with at most two rare arms:
 
 ```weir
-use std::net::{Addr, close, listen};
+use std::net::{Addr, Listener};
 use std::sim::{net_world, Network, Draws};
 use bank::{serve, client};
 
 pub fn session(draws: Draws) -> Int with Alloc {alloc: tail} portable, Loopback portable, Panic {
     net_world(0, draws, Network { fail: 1, short: 1, latency: 0, cut: 0 }, || {
-        let Ok(l) = listen(Addr::loopback(7100), 8) else { return -1 };
-        spawn(move(l on_abort {
-            close(l);
-        }) || -> Unit { serve(l) });
+        let Ok(l) = Listener::bind(Addr::loopback(7100), 8) else { return -1 };
+        spawn(move(l) || serve(l));
         let b = client(7100);
         stop();
         b
@@ -6053,9 +6022,9 @@ trace:
 paths: 341 (stopped at failure), inconclusive: 0
 coin: 7,13
 rare arms: 2
-  #7 fault: send failed (ECONNRESET) at bank.weir:8:15 in bank::send_all ← bank::serve (bank.weir:67:36) ← task (main.weir:10:25)
-  #13 fault: send short: 1 of 4 bytes at bank.weir:8:15 in bank::send_all ← bank::call (bank.weir:88:8) ← bank::retry (bank.weir:102:15) ← bank::deposit (bank.weir:111:5) ← bank::client (bank.weir:123:13) ← closure (main.weir:11:17)
-outcome: halt "the balance is wrong: a deposit was lost or applied twice" at 20:9
+  #7 fault: send failed (ECONNRESET) at bank.weir:8:15 in bank::send_all ← bank::serve (bank.weir:65:32) ← task (main.weir:8:26)
+  #13 fault: send short: 1 of 4 bytes at bank.weir:8:15 in bank::send_all ← bank::call (bank.weir:81:8) ← bank::retry (bank.weir:91:15) ← bank::deposit (bank.weir:100:5) ← bank::client (bank.weir:112:13) ← closure (main.weir:9:17)
+outcome: halt "the balance is wrong: a deposit was lost or applied twice" at 18:9
 trace: retry, fatal:the balance is wrong: a deposit was lost or applied twice
 ```
 
@@ -6065,9 +6034,9 @@ The `coin:` line names the path by its `true` answers: their indices in the run'
 
 ```text explain 7,13
 rare arms: 2
-  #7 fault: send failed (ECONNRESET) at bank.weir:8:15 in bank::send_all ← bank::serve (bank.weir:67:36) ← task (main.weir:10:25)
-  #13 fault: send short: 1 of 4 bytes at bank.weir:8:15 in bank::send_all ← bank::call (bank.weir:88:8) ← bank::retry (bank.weir:102:15) ← bank::deposit (bank.weir:111:5) ← bank::client (bank.weir:123:13) ← closure (main.weir:11:17)
-outcome: halt "the balance is wrong: a deposit was lost or applied twice" at 20:9
+  #7 fault: send failed (ECONNRESET) at bank.weir:8:15 in bank::send_all ← bank::serve (bank.weir:65:32) ← task (main.weir:8:26)
+  #13 fault: send short: 1 of 4 bytes at bank.weir:8:15 in bank::send_all ← bank::call (bank.weir:81:8) ← bank::retry (bank.weir:91:15) ← bank::deposit (bank.weir:100:5) ← bank::client (bank.weir:112:13) ← closure (main.weir:9:17)
+outcome: halt "the balance is wrong: a deposit was lost or applied twice" at 18:9
 trace: retry, fatal:the balance is wrong: a deposit was lost or applied twice
 ```
 
@@ -6076,16 +6045,14 @@ trace: retry, fatal:the balance is wrong: a deposit was lost or applied twice
 Under `Search(1)` the same exploration ends after 43 paths with every one at 5: no single rare arm breaks the service. With the second path checking the id too (`} else if req[0] == b'+' && req[1] != last {`), `Search(2)` runs all 1060 histories with at most two rare arms, and every one ends at 5. A program that needs more paths or fuel than `weir explore` spends by default (below) is told which budget ran out, with the flag that raises it (`--max-paths`, `--total-fuel`), and gets the outcomes of the paths it ran, marked `partial`. A seed sweep is no substitute: each seed samples one history, and the two faults this bug needs are each one in a hundred. Twenty-five seeds, which the interpreter runs in under a fifth of a second, find nothing:
 
 ```weir
-use std::net::{Addr, close, listen};
+use std::net::{Addr, Listener};
 use std::sim::{net_world, Network, Draws};
 use bank::{serve, client};
 
 fn session(draws: Draws) -> Int with Alloc {alloc: tail} portable, Loopback portable, Panic {
     net_world(0, draws, Network { fail: 1, short: 1, latency: 0, cut: 0 }, || {
-        let Ok(l) = listen(Addr::loopback(7100), 8) else { return -1 };
-        spawn(move(l on_abort {
-            close(l);
-        }) || -> Unit { serve(l) });
+        let Ok(l) = Listener::bind(Addr::loopback(7100), 8) else { return -1 };
+        spawn(move(l) || serve(l));
         let b = client(7100);
         stop();
         b
@@ -6115,16 +6082,14 @@ The server and the client never name the simulation. Their rows say `Net`, so th
 **Telling the search where to look.** `Search(f)` makes every draw a choice point: which completion lands first, a delay, a fault, a short count's size, a preemption. When you know which kind of thing breaks a program, `Draws::Scope(f, kinds)` searches only those: `kinds` adds up `ORDER` (another order than the oldest first), `DELAY` (a full latency), `FAULT` (a failed op or sync, a short count, a crash point, a cut), `SHORT` (a short count's size beyond its common one byte) and `PAUSE` (a preemption), and every draw of another kind takes its common answer and is no choice point. `Search(f)` is `Scope(f, EVERY)`. The bank's bug is two faults:
 
 ```weir
-use std::net::{Addr, close, listen};
+use std::net::{Addr, Listener};
 use std::sim::{net_world, Network, Draws, FAULT};
 use bank::{serve, client};
 
 fn session(draws: Draws) -> Int with Alloc {alloc: tail} portable, Loopback portable, Panic {
     net_world(0, draws, Network { fail: 1, short: 1, latency: 0, cut: 0 }, || {
-        let Ok(l) = listen(Addr::loopback(7100), 8) else { return -1 };
-        spawn(move(l on_abort {
-            close(l);
-        }) || -> Unit { serve(l) });
+        let Ok(l) = Listener::bind(Addr::loopback(7100), 8) else { return -1 };
+        spawn(move(l) || serve(l));
         let b = client(7100);
         stop();
         b
@@ -6144,9 +6109,9 @@ fn main() -> Int with Alloc, Loopback, Panic {
 paths: 233 (stopped at failure), inconclusive: 0
 coin: 6,11
 rare arms: 2
-  #6 fault: send failed (ECONNRESET) at bank.weir:8:15 in bank::send_all ← bank::serve (bank.weir:67:36) ← task (main.weir:10:25)
-  #11 fault: send short: 1 of 4 bytes at bank.weir:8:15 in bank::send_all ← bank::call (bank.weir:88:8) ← bank::retry (bank.weir:102:15) ← bank::deposit (bank.weir:111:5) ← bank::client (bank.weir:123:13) ← closure (main.weir:11:17)
-outcome: halt "the balance is wrong: a deposit was lost or applied twice" at 20:9
+  #6 fault: send failed (ECONNRESET) at bank.weir:8:15 in bank::send_all ← bank::serve (bank.weir:65:32) ← task (main.weir:8:26)
+  #11 fault: send short: 1 of 4 bytes at bank.weir:8:15 in bank::send_all ← bank::call (bank.weir:81:8) ← bank::retry (bank.weir:91:15) ← bank::deposit (bank.weir:100:5) ← bank::client (bank.weir:112:13) ← closure (main.weir:9:17)
+outcome: halt "the balance is wrong: a deposit was lost or applied twice" at 18:9
 trace: retry, fatal:the balance is wrong: a deposit was lost or applied twice
 ```
 
@@ -6394,32 +6359,60 @@ The store never names the simulation, so the same `store.weir` runs on the real 
 
 A checkout reserves the goods, charges the card and ships the order. If the machine dies after the charge and before the shipment, the next run must ship without charging again. Durable-execution engines (Temporal, Restate, DBOS) do this by journaling the result of each side effect and, after a crash, replaying the workflow from its start, answering each side effect from the journal. It is correct only if the code between two side effects takes the same path again, so those engines ask their users never to read the clock, draw a random number or touch a file outside a side effect, and catch a broken promise at run time, if at all.
 
-`checkout` below says `with Shop`. It cannot read the clock, draw randomness or touch files directly. Give this function the same order and the same answers and it takes the same path. The row rules out those sources of variation, not all of them: a workflow should not, for example, branch on an atomic another task can change.
+`checkout` below says `with Shop, Backoff`. It cannot read the clock, draw randomness or touch files directly, and `Backoff`'s one operation waits and answers nothing, so the workflow learns nothing from waiting. Give this function the same order and the same answers and it takes the same path. The row rules out those sources of variation, not all of them: a workflow should not, for example, branch on an atomic another task can change.
+
+A payment service may also fail for a reason that passes: it could not be reached. `charge` says so in its answer type, `Result<Int, Retry<ErrorKind>>` (`std::durable::Retry`), and `checkout` tries it up to three times, waiting 100 ns and then 200 ns between tries.
 
 ```weir checkout.weir
 // A checkout workflow (tutorial lesson 27): reserve the item, charge the card, ship the order.
-// `checkout`'s row names `Shop` and nothing else, so everything it sees between two ops is a
-// `Shop` answer: no clock, no random number, no file. That is what lets `std::durable::Durable`
-// replay it after a crash from the answers its journal holds (`threads.weir` on real files,
-// `search.weir` and `keyed.weir` on a simulated disk that crashes).
+// `checkout`'s row names `Shop` and `Backoff` and nothing else, so everything it sees between two
+// ops is a `Shop` answer: no clock, no random number, no file. That is what lets
+// `std::durable::Durable` replay it after a crash from the answers its journal holds
+// (`threads.weir` on real files, `search.weir` and `keyed.weir` on a simulated disk that crashes,
+// `world.weir`'s test with a payment service that refuses twice and a power cut between tries).
+use std::durable::{Retry};
+use std::error::{ErrorKind};
 
 // The shop's side effects. Each is `once`: its handler may suspend on I/O, and a journaled op's
 // answer comes from the disk.
 pub effect Shop default portable migrates cross {
     // Holds the goods of `order`: a reservation number.
     once fn reserve(order: Int) -> Int;
-    // Charges `cents` to `card`: a receipt number.
-    once fn charge(card: Int, cents: Int) -> Int;
+    // Charges `cents` to `card`: a receipt number, or a `Retry` when the payment service could not
+    // be reached, which settles no step: the charge runs again, and a replay answers it again.
+    once fn charge(card: Int, cents: Int) -> Result<Int, Retry<ErrorKind>>;
     // Ships what `reservation` holds, paid by `receipt`.
     once fn ship(reservation: Int, receipt: Int);
 }
 
-// The workflow: its receipt.
-pub fn checkout(order: Int) -> Int with Shop {
+// Waits `d` nanoseconds before the workflow tries again. It answers nothing, so the workflow
+// learns nothing from waiting, and it is no op of `Shop`: nothing journals it.
+pub effect Backoff default portable migrates cross {
+    once fn wait(d: Int);
+}
+
+// The workflow: its receipt, or -1 when three tries could not reach the payment service. Run
+// it again later and it charges where it stopped: refused tries alone settle no step.
+pub fn checkout(order: Int) -> Int with Shop, Backoff {
     let held = reserve(order);
-    let receipt = charge(4242, 1999);
+    let Some(receipt) = charged(4242, 1999) else { return -1 };
     ship(held, receipt);
     receipt
+}
+
+// The card charged in at most three tries, 100 ns and then 200 ns apart. A refused try is the
+// journal's same step, so the service sees each try under one key; once one is refused, nothing
+// but the same charge may follow it, which the loop keeps to.
+fn charged(card: Int, cents: Int) -> Option<Int> with Shop, Backoff {
+    let pause = 100;
+    for tries in 1..4 {
+        if let Ok(receipt) = charge(card, cents) { return Some(receipt) };
+        if tries < 3 {
+            wait(pause);
+            pause *%= 2
+        }
+    };
+    None
 }
 ```
 
@@ -6429,7 +6422,7 @@ Journaling `Shop` by hand is a handler with one clause per operation, each doing
 
 ```weir
 use std::effect::{Op};
-use checkout::{Shop, checkout};
+use checkout::{Backoff, Shop, checkout};
 
 handler Traced<E: effect>: shared for E with E {
     fn _<A, R>(op: Op, args: A) -> R {
@@ -6443,15 +6436,19 @@ handler Fixed: shared for Shop {
         500
     }
     tail fn charge(_card, _cents) {
-        1000
+        Ok(1000)
     }
     tail fn ship(_reservation, _receipt) {
         event("shipped")
     }
 }
 
+handler NoWait: shared for Backoff {
+    tail fn wait(_d) {}
+}
+
 fn main() -> Int {
-    with Fixed { with Traced::<Shop> { checkout(17) } }
+    with NoWait { with Fixed { with Traced::<Shop> { checkout(17) } } }
 }
 ```
 
@@ -6464,24 +6461,38 @@ The clause is checked once, as a generic function, for every effect it will ever
 
 ### `std::durable`
 
-`std::durable::Durable<E>` is such a handler. Its clause encodes the arguments (`std::codec`), asks its `Journal` for the next record, and answers from it when it holds one; otherwise it forwards the operation, records the answer and returns it. `open_journal` opens the file named by a `Workflow` and syncs its directory: the first version of this lesson's journal did not, and the search found the crash that took the whole journal back with the file's creation. `JournalFile(&f)` writes and syncs each record before the answer reaches `checkout`, so a crash leaves at most one torn record, the last, which the next run reads as absent. A record of another operation, or of the same one with other arguments, halts the run: the code or input changed under its journal.
+`std::durable::Durable<E>` is such a handler. Its clause encodes the arguments (`std::codec`), asks its `Journal` for the next record, and answers from it when it holds one; otherwise it forwards the operation and returns the answer, journaling it first unless it holds a `Retry`, which it keeps for the step's record instead. `open_journal` opens the file named by a `Workflow`, writes its header when the file is new (the format, its version and the workflow's ID, so that a journal renamed to another workflow's name is refused), reads every record back once to check it, and syncs the directory: the first version of this lesson's journal did not, and the search found the crash that took the whole journal back with the file's creation. `JournalFile(&f)` writes and syncs each record, its step and a CRC-32C in it, before the answer reaches `checkout`, so a crash damages at most the last record, which the next run reads as absent and overwrites; a damaged record with whole records after it is an error `open_journal` answers, never a silent loss of the steps after it. A record of another operation, or of the same one with other arguments, halts the run: the code or input changed under its journal.
 
-The test runs the workflow on lesson 26's disk, which crashes after any operation that changed it. The payment service lives outside the machine, as a real one does, and counts what it did in atomics that `main` reads after the world ends:
+A refused charge settles nothing: the journal stays at the charge's step, and the next try is that step again, under the same key, whether it comes after a wait in this run or in the next run, after a crash. When the charge is taken, its record holds the refused answers ahead of the receipt, written and synced once, and a replay answers them in order, one per try, then the receipt: a workflow that counts its tries, or reads the error, takes the same path as the run that journaled the charge, and a later operation carrying that count matches its record. One rule keeps the journal a replay: after an unsettled answer the next operation must be the same one with the same arguments, or the run must end, and `JournalFile` halts any other before it runs. A crash between tries loses the refusals no record holds yet, so the next run's tries are its own; the rule is why that is safe, since no operation after them was journaled and nothing in the journal depends on them. The refused answers of one step count toward its record's 16 MiB, past which `JournalFile` halts, so a retry loop must be bounded. A workflow that turns to another payment service after a failure needs that failure settled, an ordinary `Err`, so that the journal holds the choice.
+
+The test runs the workflow on lesson 26's disk, which crashes after any operation that changed it. The payment service lives outside the machine, as a real one does, and counts what it did in atomics that `main` reads after the world ends. `Waits` answers `Backoff` in simulated time, and gives the search two more places to cut the power, as a wait begins and as it ends; `boot` boots the machine again after a cut:
 
 ```weir world.weir
 use std::memfs::{MemTree, root};
-use std::durable::{Durable, Journal, JournalFile, Key, Workflow, open_journal};
-use checkout::{Shop, checkout};
+use std::durable::{Durable, Journal, JournalFile, Key, Retry, Workflow, open_journal};
+use std::error::{ConnectionRefused};
+use std::rand::{Draw};
+use checkout::{Backoff, Shop, checkout};
 
-// What the outside world saw: charges made, orders shipped, and the keys already served.
+// What the outside world saw: charges made, orders shipped, the keys already served, how many
+// more tries at a charge the payment service refuses, unreached, and the simulated nanoseconds
+// the machine has waited between tries.
 pub struct Ledger {
     pub charges: Atomic<Int>,
     pub shipped: Atomic<Int>,
     pub seen: Atomic<Int>,
+    pub refusals: Atomic<Int>,
+    pub waited: Atomic<Int>,
 }
 
 pub fn ledger() -> Ledger {
-    Ledger { charges: atomic(0), shipped: atomic(0), seen: atomic(0) }
+    Ledger {
+        charges: atomic(0),
+        shipped: atomic(0),
+        seen: atomic(0),
+        refusals: atomic(0),
+        waited: atomic(0),
+    }
 }
 
 // The service asks the same journal as Durable, including on a retry after a crash.
@@ -6491,10 +6502,16 @@ handler Services(l: &Ledger, keyed: Bool): shared for Shop with Journal {
     }
     tail fn charge(_card, _cents) {
         let k = Journal.key();
-        if !served(self.l, k, self.keyed) {
-            let _ = self.l.charges.fetch_add(1, SeqCst);
-        };
-        1000 +% slot(k)
+        if self.l.refusals.load(SeqCst) > 0 {
+            // Unreached: nothing charged, and an answer that settles no step.
+            let _ = self.l.refusals.fetch_sub(1, SeqCst);
+            Err(Retry { error: ConnectionRefused })
+        } else {
+            if !served(self.l, k, self.keyed) {
+                let _ = self.l.charges.fetch_add(1, SeqCst);
+            };
+            Ok(1000 +% slot(k))
+        }
     }
     tail fn ship(_reservation, _receipt) {
         let k = Journal.key();
@@ -6516,25 +6533,58 @@ fn served(l: &Ledger, k: Key, keyed: Bool) -> Bool {
     keyed && before & bit != 0
 }
 
-// One boot of the machine: the workflow from its start, resumed from its journal.
+// What a boot answers when the power was cut.
+const CUT: Int = -2;
+
+// The waits between tries, in simulated time: a wait moves `waited` on and returns. The power
+// may be cut as a wait begins or as it ends, each a rare arm of the search: the cut loses the
+// boot and the refused answers no record holds yet, and the next boot's tries are its own.
+handler Waits(l: &Ledger): shared for Backoff -> Int with Draw {
+    fn wait(d) cont k {
+        if Draw.fault(1) {
+            cancel k;
+            CUT
+        } else {
+            let _ = self.l.waited.fetch_add(d, SeqCst);
+            if Draw.fault(1) {
+                cancel k;
+                CUT
+            } else {
+                resume k(())
+            }
+        }
+    }
+}
+
+// The machine, booted until a boot is not cut: the workflow from its start, resumed from its
+// journal.
 pub fn boot(l: &Ledger, keyed: Bool) -> Int with
     MemTree,
+    Draw portable,
     Alloc {alloc: tail} portable,
     Panic portable,
 {
     event("boot");
-    run_order(17, l, keyed)
+    let r = run_order(17, l, keyed);
+    while r == CUT {
+        event("boot");
+        r = run_order(17, l, keyed)
+    };
+    r
 }
 
 fn run_order(order: Int, l: &Ledger, keyed: Bool) -> Int with
     MemTree,
+    Draw portable,
     Alloc {alloc: tail} portable,
     Panic portable,
 {
     let Ok(d) = root() else { return -1 };
     let Ok(f) = open_journal(&d, Workflow { id: order.wrap::<u64>() }) else { return -1 };
-    let r = with JournalFile(&f) {
-        with Services(l, keyed) { with Durable::<Shop> { checkout(order) } }
+    let r = with Waits(l) {
+        with JournalFile(&f) {
+            with Services(l, keyed) { with Durable::<Shop> { checkout(order) } }
+        }
     };
     // Each record was synced as it was written: the close has nothing to add.
     let _ = f.close();
@@ -6573,8 +6623,7 @@ trace: boot
 paths: 10 (stopped at failure), inconclusive: 0
 coin: 8
 rare arms: 1
-  #8 crash: the machine crashed before sync
-    lost: 40 bytes written at 32 to disk0/journal-00000000000000000017
+  #8 crash: the machine crashed before write_at
 outcome: halt "the card was charged twice" at 14:38
 trace: boot, boot, fatal:the card was charged twice
 ```
@@ -6584,7 +6633,7 @@ outcome: halt "the card was charged twice" at 14:38
 trace: boot, boot, fatal:the card was charged twice
 ```
 
-One rare arm: the machine crashed after the charge, before the charge's record was synced, and the crash lost the record's 40 bytes (the first record, the reservation's, took the 32 bytes before them). The next boot replayed the reservation from the journal, found no record for the charge, and charged again. No journal can prevent this: the next run cannot know whether the operation in flight at the crash happened.
+One rare arm: the machine crashed after the charge, before the charge's record was written (the journal held its header and the reservation's record, both synced). The next boot replayed the reservation from the journal, found no record for the charge, and charged again. No journal can prevent this: the next run cannot know whether the operation in flight at the crash happened.
 
 What a journal can give is a name for it. `Journal.key()` pairs the workflow ID with the operation's zero-based step. The charge is step 1 for **every** order, so a service must use both parts. Pick an ID unique among workflows using the service and keep it through restarts. Here each order is one workflow. A payment service remembers the result under the key and answers a repeated key without acting again. `keyed.weir` is the same test with services that honour their keys:
 
@@ -6607,14 +6656,41 @@ fn main() -> Int with Alloc, Loopback, Panic {
 ```
 
 ```text explore
-paths: 157 (all), inconclusive: 0
+paths: 193 (all), inconclusive: 0
 outcome: every path ends in an outcome
-  value 1001: 157 paths
+  value 1001: 193 paths
+```
+
+With a payment service that refuses the first two tries, the search also cuts the power as a wait begins or ends. The refusals are the outside world's, kept in the ledger across boots, so a boot after a cut meets the second refusal, waits again and is charged on its third try overall, under the charge's key:
+
+```weir
+// `keyed.weir` with a payment service that refuses the first two tries at the charge. Each
+// history may also cut the power as a wait between tries begins or ends: in each the card is
+// charged once and the order shipped once.
+use std::sim::{disk_world, Disk, Draws};
+use world::{ledger, boot};
+
+fn main() -> Int with Alloc, Loopback, Panic {
+    let l = ledger();
+    l.refusals.store(2, SeqCst);
+    let r = disk_world(Draws::Search(2), Disk { fail: 0, short: 0, full: 0, crash: 1 }, || {
+        boot(&l, true)
+    });
+    if l.charges.load(SeqCst) != 1 { Panic.panic("the card was charged twice, or never") };
+    if l.shipped.load(SeqCst) != 1 { Panic.panic("the order was shipped twice, or never") };
+    r
+}
+```
+
+```text explore
+paths: 177 (all), inconclusive: 0
+outcome: every path ends in an outcome
+  value 1001: 177 paths
 ```
 
 `examples/durable/threads.weir` runs the same `checkout` on real files: `weir build examples/durable/threads.weir -o checkout`, then `./checkout crash` (the process dies as the order ships) and `./checkout` (it ships, and the card is charged once). Kill it with `kill -9` anywhere instead and the same holds for every operation whose record reached the disk.
 
-**Limits** (docs/research/durable.md §4): an operation's parameters must be owned values, so `Fs` and `Net`, whose operations take borrows, cannot be journaled directly. Nothing checks that a `with Durable::<E>` body reaches no effect but `E`. There is no journal migration: run the same code and inputs, one run at a time, against the same directory.
+**Limits** (docs/research/durable.md §4): an operation's parameters must be owned values, so `Fs` and `Net`, whose operations take borrows, cannot be journaled directly. Nothing checks that a `with Durable::<E>` body reaches no effect but `E`. There is no journal migration, and a journal of an older format is refused: run the same code and inputs, one run at a time, against the same directory. A journal cut exactly at a record boundary cannot be told from a shorter one, and the steps after the cut run again.
 
 ## 28. Writing a library
 

@@ -1,7 +1,8 @@
-// corpus.md §5.V R-generic-tracked-peer ❌ R-Home, R-RegionRef
+// corpus.md §5.V R-generic-tracked-peer ❌ R-Home, R-RegionRef, R-Spawn
 // A tracked `alloc_ref(t, v: T)` cannot show `get⟨t⟩ ∉ droprow(T)` for an abstract `T` (`dr.params` is non-empty), so it is rejected (R-RegionRef). Unchecked, `Node`'s drop glue reads a peer already destroyed during tracked release (object-liveness monitor). Since decision 377 `build(c)` is also R-Home: `c` is in the local `t`, while `build`'s `_` is `reg`'s ambient region at entry.
-//~ ERROR R-Home @13
-//~ ERROR R-RegionRef @13
+//~ ERROR R-Home @14
+//~ ERROR R-RegionRef @14
+//~ ERROR R-Spawn @20
 //~ UNCHECKED violation region-identity
 struct Leaf: destruct { name: Str } drop { event("leaf") }
 struct PeerCell: forget { peer: Ref[home] Leaf }

@@ -437,8 +437,8 @@ fn deadlock_explanation_lists_the_waiting_tasks() {
         [
             "rare arms: 0",
             "waiting at the deadlock: 2",
-            "  recv in recv at sim_net_deadlock.weir:48:35 in closure",
-            "  recv in recv at sim_net_deadlock.weir:21:27 in server ← task (sim_net_deadlock.weir:41:33)",
+            "  recv in Socket::recv at sim_net_deadlock.weir:39:35 in closure",
+            "  recv in Socket::recv at sim_net_deadlock.weir:19:23 in server ← task (sim_net_deadlock.weir:33:44)",
         ],
         "{out}"
     );

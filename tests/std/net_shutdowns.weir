@@ -1,4 +1,4 @@
-// What `std::net::shutdown` leaves a connection and a listener answering, as Linux's TCP does
+// What `std::net`'s `shutdown` leaves a connection and a listener answering, as Linux's TCP does
 // (systems.md §27.7), under both executors, each step in one task so the order is fixed:
 // - `Read` is no way to discard input: what the peer sends after it is still read, then the
 //   stream's end while nothing comes;
@@ -6,27 +6,23 @@
 //   `ConnectionReset` once, then the end of the stream, the sender's next send is `BrokenPipe`,
 //   and `peer_addr` and `shutdown` are `NotConnected` while `local_addr` still answers;
 // - once neither end writes (each shut its writing), `peer_addr` is `NotConnected` too;
-// - on a listener, `Write` changes nothing and `Read` stops it: an `accept` is `InvalidInput`, a
-//   connect `ConnectionRefused`, its port is free to a new listener, its own address still
-//   answers, and a second shutdown is `NotConnected`.
+// - `Listener::shutdown` stops a listener: an `accept` is `InvalidInput`, a connect
+//   `ConnectionRefused`, its port is free to a new listener, its own address still answers, and
+//   a second shutdown is `NotConnected`.
 use std::error::{ErrorKind};
-use std::net::{Addr, Blocking, Evented, Net, Shutdown, Socket, accept, connect, listen, local_addr, recv, send, shutdown};
+use std::net::{Addr, Blocking, Evented, Net, Shutdown, Socket, Listener};
 
 // A connection to the listener `l` and its accepted end, or `None`.
-fn pair(l: &Fd, port: u16) -> Option<(Socket, Socket)> with Net {
-    let Ok(c) = connect(Addr::loopback(port)) else { return None };
-    let c = Socket { fd: c };
-    let Ok(a) = accept(l) else { return None };
-    Some((c, Socket { fd: a }))
+fn pair(l: &Listener, port: u16) -> Option<(Socket, Socket)> with Net {
+    let Ok(c) = Socket::connect(Addr::loopback(port)) else { return None };
+    let Ok(a) = l.accept() else { return None };
+    Some((c, a))
 }
 
-// The error `r` answers; a descriptor it opened instead is closed.
-fn failed(r: Result<Fd, ErrorKind>) -> Option<ErrorKind> with Net {
+// The error `r` answers; a connection it opened instead is closed.
+fn failed(r: Result<Socket, ErrorKind>) -> Option<ErrorKind> with Net {
     match r {
-        Ok(fd) => {
-            let _s = Socket { fd: fd };
-            None
-        },
+        Ok(_s) => None,
         Err(e) => Some(e),
     }
 }
@@ -34,11 +30,11 @@ fn failed(r: Result<Fd, ErrorKind>) -> Option<ErrorKind> with Net {
 // Receives into an 8-byte buffer: the count, or the error.
 fn take(s: &Socket) -> Result<usize, ErrorKind> with Net {
     let b = [0u8; 8];
-    recv(&s.fd, &mut b)
+    s.recv(&mut b)
 }
 
 // Each pair is dropped, so closed, at the end of its block.
-fn connections(l: &Fd, port: u16) with Net {
+fn connections(l: &Listener, port: u16) with Net {
     {
         let Some((c, a)) = pair(l, port) else { return event("no first pair") };
         if c.shutdown(Shutdown::Read).is_ok() && a.send_all(b"late").is_ok() {
@@ -47,9 +43,9 @@ fn connections(l: &Fd, port: u16) with Net {
     };
     {
         let Some((c, a)) = pair(l, port) else { return event("no second pair") };
-        if c.shutdown(Shutdown::Both).is_ok() && send(&a.fd, b"x") == Ok(1) {
+        if c.shutdown(Shutdown::Both).is_ok() && a.send(b"x") == Ok(1) {
             if take(&c) == Err(ConnectionReset) && take(&c) == Ok(0) { event("reset once") };
-            if send(&a.fd, b"y") == Err(BrokenPipe) { event("then a broken pipe") };
+            if a.send(b"y") == Err(BrokenPipe) { event("then a broken pipe") };
             let mine = c.local_addr();
             let peer = c.peer_addr();
             if peer == Err(NotConnected) && c.shutdown(Shutdown::Write) == Err(NotConnected) {
@@ -65,32 +61,25 @@ fn connections(l: &Fd, port: u16) with Net {
     }
 }
 
-fn listener(l: &Fd, port: u16) with Net {
-    if shutdown(l, Shutdown::Write).is_ok() {
-        if let Some(_) = pair(l, port) { event("a write shutdown leaves it listening") }
-    };
-    if shutdown(l, Shutdown::Read).is_ok() {
-        if failed(accept(l)) == Some(InvalidInput) { event("a stopped listener accepts nothing") };
-        if failed(connect(Addr::loopback(port))) == Some(ConnectionRefused) {
+fn listener(l: &Listener, port: u16) with Net {
+    if l.shutdown().is_ok() {
+        if failed(l.accept()) == Some(InvalidInput) { event("a stopped listener accepts nothing") };
+        if failed(Socket::connect(Addr::loopback(port))) == Some(ConnectionRefused) {
             event("and refuses")
         };
-        if local_addr(l).is_ok() && shutdown(l, Shutdown::Read) == Err(NotConnected) {
+        if l.local_addr().is_ok() && l.shutdown() == Err(NotConnected) {
             event("its address stays, a second shutdown does not")
         };
-        if let Ok(again) = listen(Addr::loopback(port), 8) {
-            let _again = Socket { fd: again };
-            event("its port is free")
-        }
+        if let Ok(_again) = Listener::bind(Addr::loopback(port), 8) { event("its port is free") }
     }
 }
 
-// The listener is a `Socket` too, so it is closed however the task ends.
+// The listener closes however the task ends.
 fn start() with Net {
-    let Ok(l) = listen(Addr::loopback(0), 8) else { return event("listen failed") };
-    let l = Socket { fd: l };
-    let Ok(a) = local_addr(&l.fd) else { return event("no local address") };
-    connections(&l.fd, a.port);
-    listener(&l.fd, a.port)
+    let Ok(l) = Listener::bind(Addr::loopback(0), 8) else { return event("listen failed") };
+    let Ok(a) = l.local_addr() else { return event("no local address") };
+    connections(&l, a.port);
+    listener(&l, a.port)
 }
 
 fn main() -> Int with Alloc, Reactor, Sys, Threads {
@@ -102,4 +91,4 @@ fn main() -> Int with Alloc, Reactor, Sys, Threads {
 }
 
 //> outcome: value 0
-//> trace: read shutdown keeps later bytes, reset once, then a broken pipe, a reset end has no peer, no writer, no peer, a write shutdown leaves it listening, a stopped listener accepts nothing, and refuses, its address stays, a second shutdown does not, its port is free, evented done, read shutdown keeps later bytes, reset once, then a broken pipe, a reset end has no peer, no writer, no peer, a write shutdown leaves it listening, a stopped listener accepts nothing, and refuses, its address stays, a second shutdown does not, its port is free, blocking done
+//> trace: read shutdown keeps later bytes, reset once, then a broken pipe, a reset end has no peer, no writer, no peer, a stopped listener accepts nothing, and refuses, its address stays, a second shutdown does not, its port is free, evented done, read shutdown keeps later bytes, reset once, then a broken pipe, a reset end has no peer, no writer, no peer, a stopped listener accepts nothing, and refuses, its address stays, a second shutdown does not, its port is free, blocking done

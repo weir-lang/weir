@@ -164,6 +164,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
         align: Operand,
         span: Span,
     ) -> Res<Option<Operand>> {
+        self.note_alloc("alloc", cid, span);
         let rv = match (cid, &size, &align) {
             (CapId::Root(RootEffect::Alloc), Operand::Fixed(_, n), Operand::Fixed(_, a)) => {
                 Rvalue::HeapAlloc {
@@ -220,9 +221,11 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
         match fcid {
             CapId::ArenaFree(_) | CapId::ArenaAlloc(_) | CapId::PoolAlloc(_) => {}
             CapId::Root(_) => {
+                self.note_alloc("free", fcid, span);
                 self.rt(None, RtFn::HeapFree, vec![ptr]);
             }
             CapId::User(inst) => {
+                self.note_alloc("free", fcid, span);
                 let m = self.mem_value(ptr, size)?;
                 self.invoke_user_op(inst, FREE_OP, fptr, vec![m], span)?;
             }
@@ -250,6 +253,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
                 Ok(Some(Operand::Unit))
             }
             CapId::User(inst) => {
+                self.note_alloc("resize", cid, span);
                 let l = self.layout_value(n, align)?;
                 self.invoke_user_op(inst, RESIZE_OP, cptr, vec![block, l], span)
             }
@@ -275,6 +279,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
         span: Span,
     ) -> Res<Option<Operand>> {
         if let CapId::ArenaAlloc(_) = cid {
+            self.note_alloc("resize", cid, span);
             let ok = self.new_local(MirTy::Bool);
             self.rt(
                 Some(Place::local(ok, MirTy::Bool)),
@@ -344,6 +349,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
         self.branch(cond, kept_bb, moved_bb);
         self.cur = Some(kept_bb);
         let kept = if root {
+            self.note_alloc("resize", cid, span);
             let a = Operand::Fixed(IntTy::Usize, align as i128);
             let args = vec![ptr.clone(), old.clone(), n.clone(), a];
             self.rt_value(MirTy::Ptr, RtFn::HeapRealloc, args)
@@ -470,6 +476,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
         self.rt(None, init, vec![Operand::Addr(place.clone()), func, env]);
         if cls == RegionClass::Pool {
             self.pool_places.insert(rid.clone(), place.clone());
+            self.pool_temps.insert(dst);
             self.cx.pool_backings.insert(rid.clone(), cid);
         } else {
             self.arena_places.insert(rid.clone(), place.clone());

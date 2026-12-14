@@ -11,9 +11,9 @@
 use std::env::{args_len};
 use std::fs::{Fs, Dir, Blocking, cwd};
 use std::durable::{Durable, Journal, JournalFile, Workflow, open_journal};
-use checkout::{Shop, checkout};
+use checkout::{Backoff, Shop, checkout};
 
-// The shop's real services: each prints what it does.
+// The shop's real services: each prints what it does. This store is never out of reach.
 handler Store(crash: Bool): shared for Shop with Journal, Alloc, Stdout, Process {
     tail fn reserve(order) {
         let r = 500 +% Journal.key().step;
@@ -23,7 +23,7 @@ handler Store(crash: Bool): shared for Shop with Journal, Alloc, Stdout, Process
     tail fn charge(card, cents) {
         let r = 1000 +% Journal.key().step;
         f"charged card {card} {cents} cents: receipt {r}".println();
-        r
+        Ok(r)
     }
     tail fn ship(reservation, receipt) {
         if self.crash {
@@ -34,11 +34,19 @@ handler Store(crash: Bool): shared for Shop with Journal, Alloc, Stdout, Process
     }
 }
 
+// The workflow's waits between tries, which this store never makes it take: one that can be out
+// of reach would sleep on an executor's clock (`std::task`).
+handler Unhurried: shared for Backoff {
+    tail fn wait(_d) {}
+}
+
 // The workflow, resumed from the journal in `d`, which is removed once it ends.
 fn run(d: &Dir, crash: Bool) -> Int with Fs, Alloc portable, Stdout, Process, Panic {
     let workflow = Workflow { id: 17 };
     let Ok(f) = open_journal(d, workflow) else { return -1 };
-    let r = with JournalFile(&f) { with Store(crash) { with Durable::<Shop> { checkout(17) } } };
+    let r = with Unhurried {
+        with JournalFile(&f) { with Store(crash) { with Durable::<Shop> { checkout(17) } } }
+    };
     // The workflow ended: what the journal holds is not needed any more.
     let _ = f.close();
     let _gone = d.remove(&workflow.name());

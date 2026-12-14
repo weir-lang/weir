@@ -1,0 +1,52 @@
+// After an unsettled answer only the same op may run (std/durable.weir "Only the same op may
+// follow an unsettled answer"): this workflow, refused at the charge, ships anyway. Journaled at
+// the charge's step, the shipment would make the next run, whose charge may be taken, replay a
+// shipment where it charges. `JournalFile` halts at the shipment before it is performed: no
+// `shipped` in the trace, and the journal still ends at the reservation.
+use std::durable::{Durable, JournalFile, Retry, Workflow, open_journal};
+use std::fs::{Fs, Dir};
+use std::memfs::{MemFs, root};
+
+effect Shop {
+    once fn reserve(order: Int) -> Int;
+    once fn charge(cents: Int) -> Result<Int, Retry<Int>>;
+    once fn ship(reservation: Int);
+}
+
+handler Stripe: shared for Shop {
+    tail fn reserve(order) {
+        event("reserved");
+        order
+    }
+    tail fn charge(_cents) {
+        event("refused");
+        Err(Retry { error: 111 })
+    }
+    tail fn ship(_reservation) {
+        event("shipped")
+    }
+}
+
+// Ships whether or not the charge was taken: what only a settled failure allows.
+fn careless(order: Int) -> Int with Shop {
+    let held = reserve(order);
+    let _ = charge(1999);
+    ship(held);
+    held
+}
+
+fn run(d: &Dir) -> Int with Fs, Alloc {alloc: tail} portable, Panic portable {
+    let Ok(f) = open_journal(d, Workflow { id: 2 }) else { return -1 };
+    let r = with JournalFile(&f) { with Stripe { with Durable::<Shop> { careless(17) } } };
+    let _ = f.close();
+    r
+}
+
+fn main() -> Int with Alloc, Loopback, Panic {
+    let out = -1;
+    with MemFs(slots()) { if let Ok(d) = root() { out = run(&d) } };
+    out
+}
+
+//> outcome: halt "durable: after an unsettled answer only the same op with the same arguments may run" at 40:13
+//> trace: reserved, refused, fatal:durable: after an unsettled answer only the same op with the same arguments may run

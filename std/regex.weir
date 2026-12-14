@@ -22,17 +22,23 @@
 //! the forward DFA from one occurrence of them to the next; and one with a literal inside
 //! (`\w+@\w+\.com`) finds it first, then runs back from it for where the match starts. The
 //! literals are found by vector compares, 64 bytes at a time, and a single literal by two of its
-//! bytes 128 at a time. The caches are made by `new` and live in the `Regex`, so a search takes
-//! `&mut self` and allocates nothing: a loop matching line after line allocates only in `new`.
+//! bytes 128 at a time. Nothing writes the compiled [`Regex`] after `new`, so tasks and threads
+//! share one by `&`; what a search writes, the lazy DFAs' states and the Pike VM's threads, is a
+//! [`Cache`] that [`Regex::cache`] makes in a region of its caller's, one for each search under
+//! way at once, and a search allocates nothing: a loop matching line after line allocates only
+//! in `new` and `cache`.
 //!
-//! What differs from the crate: searches take `&mut self` (the crate hides its cache behind
-//! `&self` in a pool); iteration is a cursor holding positions only, pulled with the regex and
-//! the haystack (`while let Some(m) = it.next(&mut re, hay)`), since a cursor holding a borrow
-//! is taken to keep the regex it is handed; [`CaptureLocations`] holds offsets, and the
-//! haystack and group names are passed where needed; `shortest_match` answers the earliest end
-//! the search sees, where the crate's depends on which of its engines runs; the DFA caches have
-//! a fixed size, so a pattern whose DFA needs more states than they hold runs on the Pike VM.
-//! A pattern is bytes and must be UTF-8; replacements append to a buffer the caller hands in.
+//! What differs from the crate: a search is handed its cache, `re.find(&mut cache, hay)`, as
+//! regex-automata's `meta::Regex::search_with` is, where `regex::bytes::Regex` hides one behind
+//! `&self` in a pool; a search handed a cache another regex made finds nothing, as no search may
+//! halt (its row holds no `Panic`), where the crate's may panic or answer wrongly; iteration is a
+//! cursor holding positions only, pulled with the regex, the cache and the haystack
+//! (`while let Some(m) = it.next(&re, &mut cache, hay)`), since a cursor holding a borrow is
+//! taken to keep what it is handed; [`CaptureLocations`] holds offsets, and the haystack and
+//! group names are passed where needed; `shortest_match` answers the earliest end the search
+//! sees, where the crate's depends on which of its engines runs; the DFA caches have a fixed
+//! size, so a pattern whose DFA needs more states than they hold runs on the Pike VM. A pattern
+//! is bytes and must be UTF-8; replacements append to a buffer the caller hands in.
 use buf::{Buf};
 use bytes::{ends_with, find, find_byte, is_ascii_alphanumeric, range, starts_with};
 use char::{};
@@ -3416,6 +3422,23 @@ fn mark_range(bound: &mut [Bool; 256], lo: u32, hi: u32) {
     bound[usize::from(hi & 0xFF)] = true;
 }
 
+// Whether a transition of `nfa` reads byte `b`.
+fn reads(nfa: &Nfa, b: u8) -> Bool {
+    let x = u32::from(b);
+    for i in 0..nfa.states.len() {
+        let s = nfa.states[i];
+        if s.kind == S_RANGE {
+            if s.a & 0xFF <= x && x <= s.a >> 8 & 0xFF { return true }
+        } else if s.kind == S_SPARSE {
+            for j in 0..usize::from(s.b) {
+                let t = at64(&nfa.trans, usize::from(s.a) +% j);
+                if tr_lo(t) <= b && b <= tr_hi(t) { return true }
+            }
+        }
+    }
+    false
+}
+
 // ── Sparse sets and stacks of fixed capacity ────────────────────────────────────────────────
 
 // A set of NFA states with constant-time insert and clear (Briggs and Torczon), its insertion
@@ -3498,7 +3521,7 @@ fn stack_for<r>(nfa: &Nfa) -> Stack in r with Alloc in r {
 // ── The lazy DFA ────────────────────────────────────────────────────────────────────────────
 
 // A transition, one word of a DFA's cache. Below T_TAGGED it is the next state and nothing else
-// (a state is named by where its row starts in `Cache::store`), so a search steps through such
+// (a state is named by where its row starts in `States::store`), so a search steps through such
 // words on one test a byte. A tagged one keeps the next state in T_NEXT under what the search
 // must act on: T_MATCH when a match ends before the byte; in T_BACK, when one ends before the
 // character the byte ends, how many bytes further back in the search's direction that is
@@ -3608,7 +3631,7 @@ const HEADER: usize = 12;
 // one add and one read of the store, which the CPU addresses unscaled, a cycle sooner than a
 // word index scaled by four. `index` finds a kernel's state: open addressing over rows, 0
 // empty, at most half full, doubled in place.
-struct Cache {
+struct States {
     // A row's bytes: four a transition.
     stride: usize,
     store: Buf<u8>,
@@ -3625,14 +3648,14 @@ struct Cache {
     origin: usize,
 }
 
-fn cache_for<r>(stride: usize, live: Bool) -> Cache in r with Alloc in r {
+fn cache_for<r>(stride: usize, live: Bool) -> States in r with Alloc in r {
     let total = if live { CACHE_BYTES / 4 } else { 0 };
     // Slots for twice the states the store holds when a kernel is a few words, at most a
     // quarter of its words.
     let record = (stride +| HEADER) / 4 +| 4;
     let slots = if live && record > 0 { pow2_at_least(total / record *| 2) } else { 0 };
     let slots = if slots > total / 4 { total / 4 } else { slots };
-    Cache {
+    States {
         stride,
         store: Buf::with_capacity((total -| slots) *| 4),
         top: 0,
@@ -3642,23 +3665,6 @@ fn cache_for<r>(stride: usize, live: Bool) -> Cache in r with Alloc in r {
         clears: 0,
         searched: 0,
         origin: 0,
-    }
-}
-
-// A clone starts empty with the capacity `new` gave it: its own searches fill it.
-impl Clone for Cache {
-    fn clone(&self) -> Cache with Alloc {
-        Cache {
-            stride: self.stride,
-            store: Buf::with_capacity(self.store.cap),
-            top: 0,
-            states: 0,
-            index: Buf::with_capacity(self.index.cap),
-            starts: [0; 32],
-            clears: 0,
-            searched: 0,
-            origin: 0,
-        }
     }
 }
 
@@ -3672,7 +3678,7 @@ fn gap(a: usize, b: usize) -> usize {
     if a <= b { b -% a } else { a -% b }
 }
 
-impl Cache {
+impl States {
     fn clear(&mut self) {
         self.top = 0;
         self.states = 0;
@@ -3839,7 +3845,7 @@ impl Cache {
 // and so every look-around is known. Leftmost-first: the closure stops at a match, dropping the
 // threads that rank below it (the unanchored start among them); the reverse DFA keeps them all.
 // Its cache is cleared when a state does not fit, and a search whose cache does not earn its
-// refills gives way to the Pike VM (`Cache::make_room`).
+// refills gives way to the Pike VM (`States::make_room`).
 struct Dfa {
     // Which program it runs: NFA_FWD, NFA_REV or NFA_INNER (the reverse of the part before
     // the inner literal); every one but the first runs backwards.
@@ -3856,7 +3862,7 @@ struct Dfa {
     cols: Columns,
     // Where the last search stopped reading.
     stop: usize,
-    cache: Cache,
+    cache: States,
     // A Unicode word boundary and no ASCII one: the DFA decodes characters (`compute`).
     // Both: it gives up at a byte past ASCII, where the two disagree.
     wide: Bool,
@@ -3979,13 +3985,6 @@ fn dfa_room<r>(nfa: &Nfa, classes: &ByteClasses, which: u8, tag_start: Bool) -> 
         next: Buf::with_capacity(n),
         hold: Buf::with_capacity(if wide { n } else { 0 }),
     }
-}
-
-// A copy of `b` with the capacity `b` has, its words or none (`Dfa`'s clone).
-fn room_like<r>(b: &Buf<u32>) -> Buf<u32> in r with Alloc in r {
-    let out: Buf<u32> in r = Buf::with_capacity(b.cap);
-    for i in 0..b.len() { if out.len() < out.cap { out.push_within_capacity(b[i]) } }
-    out
 }
 
 // Fills `b` with zeros to its capacity.
@@ -4117,7 +4116,7 @@ fn scan_matches_rev(w: &[u8], cols: &Columns, hay: &[u8], s: u32, i: usize, lo: 
     (s, i)
 }
 
-// A start state's place in `Cache::starts`: one for each anchoring and flags of the byte before.
+// A start state's place in `States::starts`: one for each anchoring and flags of the byte before.
 fn start_slot(anchored: Bool, f: u8) -> usize ensures result < 32 {
     (usize::from(f) +% if anchored { 16 } else { 0 }) & 31
 }
@@ -4162,7 +4161,7 @@ impl Dfa {
     }
 
     // The start state `known_start` lacks, interned and kept.
-    fn new_start(&mut self, prog: &Prog, anchored: Bool, f: u8, at: usize) -> Option<u32> {
+    fn new_start<t>(&mut self, prog: &Prog in t, anchored: Bool, f: u8, at: usize) -> Option<u32> {
         let n: usize = 0;
         if anchored && self.next.len() > 0 {
             self.next[0] = prog.nfa(self.which).start;
@@ -4197,9 +4196,9 @@ impl Dfa {
     // when `eoi`): whether it holds a match, and how many states `b` leads to, which it leaves
     // in `next`. The kernel is the first `kn` states of state `row`'s, or of `hold` when `row`
     // is 0; `mid` is a position inside a character, where no Unicode word look-around holds.
-    fn closure(
+    fn closure<t>(
         &mut self,
-        nfa: &Nfa,
+        nfa: &Nfa in t,
         row: usize,
         kn: usize,
         active: Bool,
@@ -4296,7 +4295,7 @@ impl Dfa {
     // each two; a match before the character is tagged T_BACK, k - 1 bytes back. A match
     // inside a character, which a pattern of characters never has, quits unless it is before
     // the last byte read.
-    fn compute(&mut self, prog: &Prog, s: u32, b: u8, eoi: Bool, at: usize) -> Option<u32> {
+    fn compute<t>(&mut self, prog: &Prog in t, s: u32, b: u8, eoi: Bool, at: usize) -> Option<u32> {
         let row = usize::from(s);
         let cell = row +% if eoi { self.cache.stride -% 4 } else { self.cols.of(b) };
         let sflags = self.cache.get(row -% HEADER);
@@ -4447,14 +4446,14 @@ impl Dfa {
     }
 
     // The transition of `s` at the end of the input: cached, or computed now.
-    fn eoi(&mut self, prog: &Prog, s: u32, at: usize) -> Option<u32> {
+    fn eoi<t>(&mut self, prog: &Prog in t, s: u32, at: usize) -> Option<u32> {
         let t = self.cache.get(usize::from(s) +% self.cache.stride -% 4);
         if t != T_UNKNOWN { return Some(t) };
         self.compute(prog, s, 0, true, at)
     }
 
     // The transition of `s` on byte `b`: cached, or computed now.
-    fn step(&mut self, prog: &Prog, s: u32, b: u8, at: usize) -> Option<u32> {
+    fn step<t>(&mut self, prog: &Prog in t, s: u32, b: u8, at: usize) -> Option<u32> {
         let t = self.cache.get(usize::from(s) +% self.cols.of(b));
         if t != T_UNKNOWN { return Some(t) };
         self.compute(prog, s, b, false, at)
@@ -4463,7 +4462,13 @@ impl Dfa {
     // The state at `at` holding no thread but the start (the anchored start, or the unanchored
     // one to add at every byte), its flags those of the character before `at`; `None` to give
     // up, at a byte past ASCII it quits on, or decodes and cannot.
-    fn restart(&mut self, prog: &Prog, hay: &[u8], at: usize, anchored: Bool) -> Option<u32> {
+    fn restart<t>(
+        &mut self,
+        prog: &Prog in t,
+        hay: &[u8],
+        at: usize,
+        anchored: Bool,
+    ) -> Option<u32> {
         let before = at -% 1;
         let f = if before < hay.len() { self.flags.at(hay[before]) } else { self.edge() };
         let f = if f != NO_START {
@@ -4481,9 +4486,9 @@ impl Dfa {
     // Unanchored with a prefilter (regex-automata's `hybrid::search::find_fwd`), the search
     // starts at the prefilter's first candidate, and whenever no thread but the unanchored start
     // is left it skips to the next candidate: no match can start before it.
-    fn find_fwd(
+    fn find_fwd<t>(
         &mut self,
-        prog: &Prog,
+        prog: &Prog in t,
         hay: &[u8],
         start: usize,
         earliest: Bool,
@@ -4497,9 +4502,9 @@ impl Dfa {
     }
 
     // `find_fwd`'s search, which leaves in `stop` how far it read.
-    fn run_fwd(
+    fn run_fwd<t>(
         &mut self,
-        prog: &Prog,
+        prog: &Prog in t,
         hay: &[u8],
         start: usize,
         earliest: Bool,
@@ -4582,9 +4587,9 @@ impl Dfa {
     // Run backwards from `end` to `min`, anchored at `end`: the least position a match of the
     // reverse program reaches, the start of the leftmost-first match ending at `end`, or as
     // `back` says.
-    fn find_rev(
+    fn find_rev<t>(
         &mut self,
-        prog: &Prog,
+        prog: &Prog in t,
         hay: &[u8],
         min: usize,
         end: usize,
@@ -4599,9 +4604,9 @@ impl Dfa {
     }
 
     // `find_rev`'s search, which leaves in `stop` how far it read.
-    fn run_rev(
+    fn run_rev<t>(
         &mut self,
-        prog: &Prog,
+        prog: &Prog in t,
         hay: &[u8],
         min: usize,
         end: usize,
@@ -4847,8 +4852,8 @@ enum Step: copy {
 // in priority order, to `list`, each with the slots `scratch` holds as it gets there; a capture
 // state sets its slot on the way and the stack restores it after (regex-automata's
 // `epsilon_closure`). `active` slots are kept. `sid` is explored first, with no stack frame.
-fn closure(
-    nfa: &Nfa,
+fn closure<t>(
+    nfa: &Nfa in t,
     list: &mut Threads,
     stack: &mut Stack,
     scratch: &mut Buf<usize>,
@@ -4918,8 +4923,8 @@ fn closure(
 // One position of the Pike VM: seeds the start (when no match is known and the search may
 // start here), then steps every thread of `cur` over the byte at `at` into `nxt`, in priority
 // order, stopping at the first that matches (leftmost-first).
-fn pike_step(
-    nfa: &Nfa,
+fn pike_step<t>(
+    nfa: &Nfa in t,
     cur: &mut Threads,
     nxt: &mut Threads,
     scratch: &mut Buf<usize>,
@@ -5011,8 +5016,8 @@ fn sparse_target(nfa: &Nfa, st: State, b: u8) -> u32 {
 // The leftmost-first match of the forward NFA in `hay[start..end]` (look-around seeing all of
 // `hay`): where it ends, its first `active` slots in `p.out`. Anchored: only from `start`.
 // Earliest: the first match end seen.
-fn pike_search(
-    nfa: &Nfa,
+fn pike_search<t>(
+    nfa: &Nfa in t,
     p: &mut Pike,
     hay: &[u8],
     start: usize,
@@ -5119,8 +5124,6 @@ struct OnePass {
     stride: usize,
     pairs: PairOfByte,
     start: usize,
-    // The slots of a match the search went on past, to answer if nothing better follows.
-    saved: Buf<usize>,
 }
 
 // Where each byte's pair is in a row: twice its class in `Prog::classes`, in an array a byte
@@ -5311,13 +5314,7 @@ fn onepass_for<r>(nfa: &Nfa, classes: &ByteClasses, groups: usize) -> Option<One
     let OnePassBuilder { table, stride: _, rows: _, todo: _, stack: _, seen: _ } = b;
     let pairs = [0u16; 256];
     for i in 0..256 { pairs[i] = (usize::from(classes.map[i]) *% 2).wrap::<u16>() }
-    Some(OnePass {
-        table,
-        stride,
-        pairs: PairOfByte { of: pairs },
-        start,
-        saved: filled_usize(groups *| 2, NONE),
-    })
+    Some(OnePass { table, stride, pairs: PairOfByte { of: pairs }, start })
 }
 
 // Sets the slots of work `w` to position `at`, those `slots` holds.
@@ -5342,22 +5339,37 @@ fn looks_hold(w: u64, hay: &[u8], at: usize) -> Bool {
 
 impl OnePass {
     // The anchored leftmost-first match of `hay[start..]`: where it ends, and its explicit
-    // slots set in `out`, which comes with them none.
-    fn search<s>(&mut self, out: &mut Buf<usize> in s, hay: &[u8], start: usize) -> Option<usize> {
-        self.run(out, hay, start, hay.len(), !0)
+    // slots set in `out`, which comes with them none. `saved` holds the slots of a match the
+    // thread went on past (`Cache::saved`).
+    fn search<s, t>(
+        &self,
+        saved: &mut Buf<usize> in t,
+        out: &mut Buf<usize> in s,
+        hay: &[u8],
+        start: usize,
+    ) -> Option<usize> {
+        self.run(saved, out, hay, start, hay.len(), !0)
     }
 
     // Sets in `out` the explicit slots of the leftmost-first match `hay[start..end]`, which
     // another engine found: the thread cannot end before `end`, so the matches on its way are
     // passed by.
-    fn resolve<s>(&mut self, out: &mut Buf<usize> in s, hay: &[u8], start: usize, end: usize) {
-        let _ = self.run(out, hay, start, end, !(OP_MATCH | OP_MATCH_WINS));
+    fn resolve<s, t>(
+        &self,
+        saved: &mut Buf<usize> in t,
+        out: &mut Buf<usize> in s,
+        hay: &[u8],
+        start: usize,
+        end: usize,
+    ) {
+        let _ = self.run(saved, out, hay, start, end, !(OP_MATCH | OP_MATCH_WINS));
     }
 
     // Runs the thread over `hay[start..end]`, look-around seeing all of `hay`, its slots kept
     // in `out`; `heed` is what of a transition's work is done.
-    fn run<s>(
-        &mut self,
+    fn run<s, t>(
+        &self,
+        saved: &mut Buf<usize> in t,
         out: &mut Buf<usize> in s,
         hay: &[u8],
         start: usize,
@@ -5373,7 +5385,7 @@ impl OnePass {
             let cell = row +% usize::from(self.pairs.of[usize::from(b)]);
             let work = cell +% 1;
             if cell >= self.table.len() || work >= self.table.len() {
-                return self.saved_match(out, found)
+                return saved_match(saved, out, found)
             };
             let next = self.table[cell].wrap::<usize>();
             let w = self.table[work] & heed;
@@ -5385,12 +5397,12 @@ impl OnePass {
                                 set_slots(out, m, at);
                                 return Some(at)
                             };
-                            self.save(out, m, at);
+                            save(saved, out, m, at);
                             found = Some(at);
                         }
                     };
                     if w & OP_DEAD != 0 || !looks_hold(w, hay, at) {
-                        return self.saved_match(out, found)
+                        return saved_match(saved, out, found)
                     };
                 };
                 set_slots(out, w, at);
@@ -5403,7 +5415,7 @@ impl OnePass {
                 set_slots(out, m, at);
                 Some(at)
             },
-            None => self.saved_match(out, found),
+            None => saved_match(saved, out, found),
         }
     }
 
@@ -5413,20 +5425,23 @@ impl OnePass {
         let m = if cell < self.table.len() { self.table[cell] } else { 0 };
         if m & OP_MATCH != 0 && looks_hold(m, hay, at) { Some(m) } else { None }
     }
+}
 
-    // Keeps the match at `at` with work `m`, the thread going on in `out`.
-    fn save<s>(&mut self, out: &Buf<usize> in s, m: u64, at: usize) {
-        for i in 2..self.saved.len() { self.saved[i] = if i < out.len() { out[i] } else { NONE } }
-        set_slots(&mut self.saved, m, at);
-    }
+// Keeps in `saved` the match at `at` with work `m`, the one-pass DFA's thread going on in `out`.
+fn save<s, t>(saved: &mut Buf<usize> in t, out: &Buf<usize> in s, m: u64, at: usize) {
+    for i in 2..saved.len() { saved[i] = if i < out.len() { out[i] } else { NONE } }
+    set_slots(saved, m, at);
+}
 
-    // The thread ended with no match: the one kept, if any, is the answer and its slots `out`'s.
-    fn saved_match<s>(&self, out: &mut Buf<usize> in s, found: Option<usize>) -> Option<usize> {
-        if found.is_some() {
-            for i in 2..self.saved.len() { if i < out.len() { out[i] = self.saved[i] } }
-        };
-        found
-    }
+// The one-pass DFA's thread ended with no match: the one kept in `saved`, if any, is the answer
+// and its slots `out`'s.
+fn saved_match<s, t>(
+    saved: &Buf<usize> in t,
+    out: &mut Buf<usize> in s,
+    found: Option<usize>,
+) -> Option<usize> {
+    if found.is_some() { for i in 2..saved.len() { if i < out.len() { out[i] = saved[i] } } };
+    found
 }
 
 // ── Literals and prefilters ─────────────────────────────────────────────────────────────────
@@ -8593,23 +8608,44 @@ pub enum CaptureEngine: copy {
     PikeVm,
 }
 
-/// A compiled regular expression with its search caches: the regex crate's
-/// `regex::bytes::Regex`. Searches take `&mut self`, as the lazy DFAs fill their caches as
-/// haystacks need them, and allocate nothing; `clone` gives another thread its own.
+/// A compiled regular expression: the regex crate's `regex::bytes::Regex`, its program alone
+/// (regex-automata's `meta::Regex`). Nothing writes it after [`Regex::new`], so tasks and
+/// threads share one by `&`: a search writes only the [`Cache`] it is handed, made by
+/// [`Regex::cache`], one for each search under way at once. `clone` copies the whole program,
+/// every buffer of it; a `&Regex` is the cheap way to share one.
 pub struct Regex {
-    pattern: Buf<u8>,
+    // First, so that a search's `&self.prog` is `self` (a register fewer in `find_in`).
     prog: Prog,
+    pattern: Buf<u8>,
     // Each group's name as `(start, end)` in `pattern`; `(0, 0)` for none.
     names: Buf<(u32, u32)>,
+    // The one-pass DFA, for a one-pass pattern with groups or a Unicode word boundary.
+    onepass: Option<OnePass>,
+    // Which program this is, as `Cache::id` says which made a cache: the hash of the pattern and
+    // of the engine asked for first, which compile to one program.
+    id: u64,
+}
+
+/// What the searches of one [`Regex`] write (regex-automata's `meta::Cache`): its lazy DFAs'
+/// states, added as haystacks need them, and its Pike VM's and one-pass DFA's scratch, made by
+/// [`Regex::cache`] in a region its caller chooses and sized by that regex's program, so a search
+/// allocates nothing. A search takes it `&mut`, so each search under way at once has its own: a
+/// task or a thread searching one shared regex makes a cache for itself. A search handed a cache
+/// another regex made (one of another pattern, or of another engine) finds nothing, writing
+/// nothing; every regex compiled from one pattern and engine is one program, and shares caches.
+pub struct Cache {
     fwd: Dfa,
     rev: Dfa,
     // The reverse DFA of the part before the inner literals (empty when `prog.inner` is).
     inner: Dfa,
-    // The one-pass DFA, for a one-pass pattern with groups or a Unicode word boundary.
-    onepass: Option<OnePass>,
     pike: Pike,
+    // The slots of a match the one-pass DFA's thread went on past, to answer if nothing better
+    // follows (none without a one-pass DFA).
+    saved: Buf<usize>,
     // A folded literal's walk's credit between searches (`ByFold`).
     credit: usize,
+    // The `Regex::id` of the regex that made it.
+    id: u64,
 }
 
 /// Where a match is: `start..end` in bytes of the haystack searched (the regex crate's
@@ -8653,37 +8689,6 @@ impl Match {
 impl Clone for Regex = DeriveClone;
 impl Clone for Prog = DeriveClone;
 impl Clone for Nfa = DeriveClone;
-
-// A clone keeps each buffer's capacity, so that one `dfa_room` made and `fill` has not readied
-// can be filled; its cache starts empty.
-impl Clone for Dfa {
-    fn clone(&self) -> Dfa with Alloc {
-        Dfa {
-            which: self.which,
-            reverse: self.reverse,
-            tag_start: self.tag_start,
-            look_mask: self.look_mask,
-            flags: self.flags,
-            cols: self.cols,
-            stop: self.stop,
-            cache: self.cache.clone(),
-            wide: self.wide,
-            quit: self.quit,
-            stack: room_like(&self.stack),
-            mark: room_like(&self.mark),
-            stamp: self.stamp,
-            next: room_like(&self.next),
-            hold: room_like(&self.hold),
-        }
-    }
-}
-
-impl Clone for Pike = DeriveClone;
-impl Clone for Threads = DeriveClone;
-impl Clone for FirstBytes = CopyClone;
-impl Clone for Looks = CopyClone;
-impl Clone for SparseSet = DeriveClone;
-impl Clone for Stack = DeriveClone;
 impl Clone for OnePass = DeriveClone;
 impl Clone for PairOfByte = CopyClone;
 impl Clone for State = CopyClone;
@@ -8747,6 +8752,9 @@ impl CaptureLocations {
         self.slots.len() / 2
     }
 
+    // Out of line: inlined, its `memset` held one value too many of `Regex::captures_read_at`'s
+    // across the call, which LLVM then moved register to register, 19 instructions a search.
+    #[inline(never)]
     fn clear(&mut self) {
         self.slots.fill(NONE)
     }
@@ -8757,7 +8765,7 @@ impl<r> Regex in r {
     /// `regex::bytes::Regex::new` does: the regex crate's syntax and default options (Unicode on,
     /// size limit [`SIZE_LIMIT`], nest limit [`NEST_LIMIT`]). The error's message is the regex
     /// crate's, word for word; a pattern that is not UTF-8 is a syntax error at its first bad
-    /// byte. The caches the searches use are made here, sized by the program.
+    /// byte. A search needs a [`Cache`] of the regex's besides ([`Regex::cache`]).
     pub fn new(pattern: &[u8]) -> Result<Regex in r, Error in r> with Alloc in r {
         Regex::with_engine(pattern, OnePassDfa)
     }
@@ -8904,7 +8912,6 @@ impl<r> Regex in r {
             map[i] = count.wrap::<u8>();
             if bound[i] { count +%= 1 }
         }
-        let tag_start = pre.kind != L_NONE;
         let names: Buf<(u32, u32)> in r = filled_pairs(groups);
         for i in 0..p.names.len() {
             let n = p.names[i];
@@ -8925,18 +8932,6 @@ impl<r> Regex in r {
             inner_rev,
             inner_end,
         };
-        // A search by the literals alone runs no automaton: its caches are left empty. Nor does
-        // an anchored pattern's reverse DFA: its match starts where the search does (`find_in`).
-        let none: Nfa in r = empty_nfa();
-        let f = if automata { &prog.fwd } else { &none };
-        let rv = if !automata || anchored { &none } else { &prog.rev };
-        let fwd_dfa: Dfa in r = match plan {
-            Folded => dfa_room(&prog.fwd, &prog.classes, NFA_FWD, tag_start),
-            Automata => dfa_for(f, &prog.classes, NFA_FWD, tag_start),
-            Literals => dfa_for(f, &prog.classes, NFA_FWD, tag_start),
-        };
-        let rev_dfa: Dfa in r = dfa_for(rv, &prog.classes, NFA_REV, false);
-        let inner_dfa: Dfa in r = dfa_for(&prog.inner_rev, &prog.classes, NFA_INNER, false);
         // regex-automata's `OnePassEngine::new`: without a group or a Unicode word boundary
         // the lazy DFA answers everything the one-pass DFA would.
         let onepass: Option<OnePass in r> = match first {
@@ -8949,22 +8944,16 @@ impl<r> Regex in r {
             },
             PikeVm => None,
         };
-        // With a one-pass DFA the Pike VM answers no groups: its threads carry the match's
-        // two slots.
-        let pike: Pike in r = pike_for(f, if onepass.is_some() { 1 } else { groups });
         let pat: Buf<u8> in r = Buf::with_capacity(pattern.len());
         pat.extend_from_bytes(pattern);
-        Ok(Regex {
-            pattern: pat,
-            prog,
-            names,
-            fwd: fwd_dfa,
-            rev: rev_dfa,
-            inner: inner_dfa,
-            onepass,
-            pike,
-            credit: CREDIT_MAX,
-        })
+        // FNV-1a over the pattern, then the engine.
+        let id: u64 = 14695981039346656037;
+        for i in 0..pattern.len() { id = (id ^ u64::from(pattern[i])) *% 1099511628211 }
+        id = (id ^ match first {
+            OnePassDfa => 0x100,
+            PikeVm => 0x101,
+        }) *% 1099511628211;
+        Ok(Regex { pattern: pat, prog, names, onepass, id })
     }
 
     /// An empty set of capture locations for this regex, for [`Regex::captures_read`].
@@ -8973,13 +8962,61 @@ impl<r> Regex in r {
     }
 
     /// The capture groups of the leftmost-first match in `hay`, in a new
-    /// [`CaptureLocations`] (Rust's `captures`); `None` when there is no match.
-    pub fn captures<s>(&mut self, hay: &[u8]) -> Option<CaptureLocations in s> with Alloc in s {
+    /// [`CaptureLocations`] (Rust's `captures`); `None` when there is no match, or `cache` is
+    /// another regex's.
+    pub fn captures<s, t>(
+        &self,
+        cache: &mut Cache in t,
+        hay: &[u8],
+    ) -> Option<CaptureLocations in s> with Alloc in s {
         let locs: CaptureLocations in s = CaptureLocations {
             slots: filled_usize(self.prog.groups *| 2, NONE),
         };
-        let _ = self.captures_read(&mut locs, hay)?;
+        let _ = self.captures_read(cache, &mut locs, hay)?;
         Some(locs)
+    }
+
+    /// A cache for this regex's searches, made in the caller's region: a store for each lazy
+    /// DFA the program runs (2 MiB reserved, written only as far as searches add states) and the
+    /// Pike VM's threads, sized by the program. A search writes only its cache, and allocates
+    /// nothing.
+    pub fn cache<s>(&self) -> Cache in s with Alloc in s {
+        let prog = &self.prog;
+        let tag_start = prog.pre.kind != L_NONE;
+        // A search by the literals alone runs no automaton: its caches are left empty. Nor does
+        // an anchored pattern's reverse DFA: its match starts where the search does (`find_in`).
+        // A folded literal's forward DFA is readied at the walk's first dense stretch
+        // (`folded_dense`).
+        let none: Nfa in s = empty_nfa();
+        let (fwd, pike): (Dfa in s, Pike in s) = match prog.plan {
+            Automata => (dfa_for(&prog.fwd, &prog.classes, NFA_FWD, tag_start), pike_for(
+                &prog.fwd,
+                self.pike_groups(),
+            )),
+            Literals => (dfa_for(&none, &prog.classes, NFA_FWD, tag_start), pike_for(&none, 1)),
+            Folded => (dfa_room(&prog.fwd, &prog.classes, NFA_FWD, tag_start), pike_for(&none, 1)),
+        };
+        let rev: Dfa in s = match prog.plan {
+            Automata => if prog.anchored {
+                dfa_for(&none, &prog.classes, NFA_REV, false)
+            } else {
+                dfa_for(&prog.rev, &prog.classes, NFA_REV, false)
+            },
+            Literals => dfa_for(&none, &prog.classes, NFA_REV, false),
+            Folded => dfa_for(&none, &prog.classes, NFA_REV, false),
+        };
+        let inner: Dfa in s = dfa_for(&prog.inner_rev, &prog.classes, NFA_INNER, false);
+        let saved: Buf<usize> in s = filled_usize(
+            if self.onepass.is_some() { prog.groups *| 2 } else { 0 },
+            NONE,
+        );
+        Cache { id: self.id, fwd, rev, inner, pike, saved, credit: CREDIT_MAX }
+    }
+
+    // The groups the Pike VM answers: with a one-pass DFA none, its threads carrying the
+    // match's two slots.
+    fn pike_groups(&self) -> usize {
+        if self.onepass.is_some() { 1 } else { self.prog.groups }
     }
 }
 
@@ -9030,35 +9067,63 @@ impl Regex {
         None
     }
 
+    /// Whether some match may hold the byte `b`: false when no transition of the program reads
+    /// it, so cutting a haystack at each `b` loses no match, as a grep cuts its text into lines
+    /// at `\n` (grep-regex's `non_matching_bytes`, as a question). `[^a]`, `\s` and `(?s).` may
+    /// hold a `\n`; `.`, `\w+` and `\p{Greek}` may not. It reads the program's transitions, as
+    /// many as `new` made, rather than keep an answer `new` would pay for: ask it once, not at
+    /// each search.
+    pub fn may_contain(&self, b: u8) -> Bool {
+        reads(&self.prog.fwd, b)
+    }
+
+    /// Whether the pattern asserts the haystack's own start or end (`\A`, `\z`, `^` and `$`
+    /// outside `(?m)`): such a pattern answers differently for a haystack cut into pieces than
+    /// for the whole, so a grep that means each line searches each line.
+    pub fn sees_edges(&self) -> Bool {
+        self.prog.fwd.looks & (1u32 << u32::from(LOOK_START) | 1u32 << u32::from(LOOK_END)) != 0
+    }
+
     /// Whether the pattern matches anywhere in `hay`. It stops at the first match it sees,
-    /// so it can answer sooner than [`Regex::find`].
-    pub fn is_match(&mut self, hay: &[u8]) -> Bool {
-        self.is_match_at(hay, 0)
+    /// so it can answer sooner than [`Regex::find`]. False with another regex's `cache`.
+    pub fn is_match<s>(&self, cache: &mut Cache in s, hay: &[u8]) -> Bool {
+        self.is_match_at(cache, hay, 0)
     }
 
     /// Whether the pattern matches at or after byte `start` of `hay`, look-around seeing the
-    /// bytes before `start`; false past the end.
-    pub fn is_match_at(&mut self, hay: &[u8], start: usize) -> Bool {
-        self.shortest_match_at(hay, start).is_some()
+    /// bytes before `start`; false past the end, and with another regex's `cache`.
+    pub fn is_match_at<s>(&self, cache: &mut Cache in s, hay: &[u8], start: usize) -> Bool {
+        self.shortest_match_at(cache, hay, start).is_some()
     }
 
     /// The end of the first match the search sees in `hay` (Rust's `shortest_match`): where
     /// [`Regex::is_match`] stops, which may come before the end of the match [`Regex::find`]
     /// reports. A pattern searched as its literals, or by the reverse inner search, answers
     /// the end of the leftmost-first match, as the regex crate's literal and reverse inner
-    /// strategies do.
-    pub fn shortest_match(&mut self, hay: &[u8]) -> Option<usize> {
-        self.shortest_match_at(hay, 0)
+    /// strategies do. `None` with another regex's `cache`.
+    pub fn shortest_match<s>(&self, cache: &mut Cache in s, hay: &[u8]) -> Option<usize> {
+        self.shortest_match_at(cache, hay, 0)
     }
 
     /// [`Regex::shortest_match`] from byte `start`, look-around seeing the bytes before it.
-    pub fn shortest_match_at(&mut self, hay: &[u8], start: usize) -> Option<usize> {
-        with Widest { self.shortest_match_in(hay, start) }
+    pub fn shortest_match_at<s>(
+        &self,
+        cache: &mut Cache in s,
+        hay: &[u8],
+        start: usize,
+    ) -> Option<usize> {
+        if cache.id != self.id { return None };
+        with Widest { self.shortest_match_in(cache, hay, start) }
     }
 
     // `shortest_match_at` at the caller's level: every search below holds `Isa`, so the
     // literal and DFA loops are compiled per level and `Widest` is installed once a search.
-    fn shortest_match_in(&mut self, hay: &[u8], start: usize) -> Option<usize> with Isa {
+    fn shortest_match_in<s>(
+        &self,
+        cache: &mut Cache in s,
+        hay: &[u8],
+        start: usize,
+    ) -> Option<usize> with Isa {
         if start > hay.len() { return None };
         match self.prog.plan {
             Automata => (),
@@ -9067,29 +9132,29 @@ impl Regex {
                 return Some(e)
             },
             Folded => {
-                return match self.folded_in(hay, start) {
+                return match self.folded_in(cache, hay, start) {
                     Hit(_, e) => Some(e),
                     Miss => None,
-                    Dense(p) => Some(self.folded_dense(hay, start, p, End)?.1),
+                    Dense(p) => Some(self.folded_dense(cache, hay, start, p, End)?.1),
                 }
             },
         };
         if self.prog.inner.kind != L_NONE {
-            if let Ok(m) = self.inner_find(hay, start, End) {
+            if let Ok(m) = self.inner_find(cache, hay, start, End) {
                 return match m {
                     Some(m) => Some(m.end),
                     None => None,
                 }
             }
         };
-        match self.fwd.find_fwd(&self.prog, hay, start, true, self.prog.anchored) {
+        match cache.fwd.find_fwd(&self.prog, hay, start, true, self.prog.anchored) {
             At(e) => Some(e),
             Nothing => None,
             _ => {
                 let n = hay.len();
                 pike_search(
                     &self.prog.fwd,
-                    &mut self.pike,
+                    &mut cache.pike,
                     hay,
                     start,
                     n,
@@ -9126,10 +9191,10 @@ impl Regex {
     // to inline in them and the walk keeps its own code, out of line, as it had before the DFA
     // joined it (with the rest inlined here, a search on a haystack of matches close together
     // ran some 80 instructions more a match).
-    fn folded_in(&mut self, hay: &[u8], start: usize) -> Walked with Isa {
+    fn folded_in<s>(&self, cache: &mut Cache in s, hay: &[u8], start: usize) -> Walked with Isa {
         let cost = self.prog.fold.count +% 3;
         let by = ByFold {
-            credit: self.credit,
+            credit: cache.credit,
             prev: start,
             cap: CREDIT_MAX,
             cost,
@@ -9137,7 +9202,7 @@ impl Regex {
             stop: 0,
         };
         let found = self.prog.pre.find_folded(hay, start, &self.prog.fold, &mut by);
-        self.credit = by.credit;
+        cache.credit = by.credit;
         match found {
             Some((s, e)) => Hit(s, e),
             None => if by.gave { Dense(by.stop) } else { Miss },
@@ -9146,14 +9211,18 @@ impl Regex {
 
     // `folded_in`'s search from where the walk from `start` gave up, `p`: the match, its start
     // where `want` is `Both`, else its end twice.
-    fn folded_dense(&mut self, hay: &[u8], start: usize, p: usize, want: Want) -> Option<(
-        usize,
-        usize,
-    )> with Isa {
+    fn folded_dense<s>(
+        &self,
+        cache: &mut Cache in s,
+        hay: &[u8],
+        start: usize,
+        p: usize,
+        want: Want,
+    ) -> Option<(usize, usize)> with Isa {
         let n = hay.len();
         let cost = self.prog.fold.count +% 3;
         let by = ByFold {
-            credit: self.credit,
+            credit: cache.credit,
             prev: p,
             cap: CREDIT_MAX,
             cost,
@@ -9170,10 +9239,10 @@ impl Regex {
             } else {
                 stretch
             };
-            if !self.fwd.filled() { self.fwd.fill(&self.prog.classes) };
+            if !cache.fwd.filled() { cache.fwd.fill(&self.prog.classes) };
             let cut = if n -% p > stretch { p +% stretch } else { n };
             let part = if cut <= n { &hay[..cut] } else { hay };
-            match self.fwd.find_fwd(&self.prog, part, p, true, false) {
+            match cache.fwd.find_fwd(&self.prog, part, p, true, false) {
                 At(e) => {
                     let s = match want {
                         Both => fold_start(&self.prog.fold, hay, p, e),
@@ -9200,7 +9269,7 @@ impl Regex {
             if !by.gave { break None };
             p = by.stop;
         };
-        self.credit = if by.credit < CREDIT_MAX { by.credit } else { CREDIT_MAX };
+        cache.credit = if by.credit < CREDIT_MAX { by.credit } else { CREDIT_MAX };
         found
     }
 
@@ -9214,22 +9283,26 @@ impl Regex {
         }
     }
 
-    /// The leftmost-first match in `hay`.
-    pub fn find(&mut self, hay: &[u8]) -> Option<Match> {
-        self.find_at(hay, 0)
+    /// The leftmost-first match in `hay`; `None` with another regex's `cache`.
+    pub fn find<s>(&self, cache: &mut Cache in s, hay: &[u8]) -> Option<Match> {
+        self.find_at(cache, hay, 0)
     }
 
     /// The leftmost-first match starting at or after byte `start` of `hay`, look-around seeing
-    /// the bytes before `start` (Rust's `find_at`); `None` past the end. A pattern that is a
-    /// set of literals is their search alone; else the forward DFA finds where the match ends
-    /// (skipping to each candidate of the prefix literals, if any) and the reverse DFA where it
-    /// starts, or the inner literals are found first and the match grown around them.
-    pub fn find_at(&mut self, hay: &[u8], start: usize) -> Option<Match> {
-        with Widest { self.find_in(hay, start) }
+    /// the bytes before `start` (Rust's `find_at`); `None` past the end, and with another
+    /// regex's `cache`. A pattern that is a set of literals is their search alone; else the
+    /// forward DFA finds where the match ends (skipping to each candidate of the prefix
+    /// literals, if any) and the reverse DFA where it starts, or the inner literals are found
+    /// first and the match grown around them.
+    pub fn find_at<s>(&self, cache: &mut Cache in s, hay: &[u8], start: usize) -> Option<Match> {
+        if cache.id != self.id { return None };
+        with Widest { self.find_in(cache, hay, start) }
     }
 
     // `find_at` at the caller's level, as `shortest_match_in`.
-    fn find_in(&mut self, hay: &[u8], start: usize) -> Option<Match> with Isa {
+    fn find_in<s>(&self, cache: &mut Cache in s, hay: &[u8], start: usize) -> Option<Match> with
+        Isa,
+    {
         if start > hay.len() { return None };
         match self.prog.plan {
             Automata => (),
@@ -9238,32 +9311,34 @@ impl Regex {
                 return Some(Match { start: s, end: e })
             },
             Folded => {
-                let (s, e) = match self.folded_in(hay, start) {
+                let (s, e) = match self.folded_in(cache, hay, start) {
                     Hit(s, e) => (s, e),
                     Miss => return None,
-                    Dense(p) => self.folded_dense(hay, start, p, Both)?,
+                    Dense(p) => self.folded_dense(cache, hay, start, p, Both)?,
                 };
                 return Some(Match { start: s, end: e })
             },
         };
         if self.prog.inner.kind != L_NONE {
-            if let Ok(m) = self.inner_find(hay, start, Both) { return m }
+            if let Ok(m) = self.inner_find(cache, hay, start, Both) { return m }
         };
-        let end = match self.fwd.find_fwd(&self.prog, hay, start, false, self.prog.anchored) {
+        let end = match cache.fwd.find_fwd(&self.prog, hay, start, false, self.prog.anchored) {
             At(e) => e,
             Nothing => return None,
-            _ => return self.find_nofail(hay, start),
+            _ => return self.find_nofail(cache, hay, start),
         };
         if self.prog.anchored { return Some(Match { start, end }) };
-        match self.rev.find_rev(&self.prog, hay, start, end, Least, 0) {
+        match cache.rev.find_rev(&self.prog, hay, start, end, Least, 0) {
             At(s) => Some(Match { start: s, end }),
-            _ => self.find_nofail(hay, start),
+            _ => self.find_nofail(cache, hay, start),
         }
     }
 
     // Where the leftmost-first match from `start` ends, found as `find_at` finds it with no
     // search for where it starts (regex-automata's `search_half`): the forward DFA alone.
-    fn end_at(&mut self, hay: &[u8], start: usize) -> Option<usize> with Isa {
+    fn end_at<s>(&self, cache: &mut Cache in s, hay: &[u8], start: usize) -> Option<usize> with
+        Isa,
+    {
         if start > hay.len() { return None };
         match self.prog.plan {
             Automata => (),
@@ -9272,20 +9347,20 @@ impl Regex {
                 return Some(e)
             },
             Folded => {
-                return match self.folded_in(hay, start) {
+                return match self.folded_in(cache, hay, start) {
                     Hit(_, e) => Some(e),
                     Miss => None,
-                    Dense(p) => Some(self.folded_dense(hay, start, p, End)?.1),
+                    Dense(p) => Some(self.folded_dense(cache, hay, start, p, End)?.1),
                 }
             },
         };
         if self.prog.inner.kind != L_NONE {
-            if let Ok(m) = self.inner_find(hay, start, End) { return Some(m?.end) }
+            if let Ok(m) = self.inner_find(cache, hay, start, End) { return Some(m?.end) }
         };
-        match self.fwd.find_fwd(&self.prog, hay, start, false, self.prog.anchored) {
+        match cache.fwd.find_fwd(&self.prog, hay, start, false, self.prog.anchored) {
             At(e) => Some(e),
             Nothing => None,
-            _ => Some(self.find_nofail(hay, start)?.end),
+            _ => Some(self.find_nofail(cache, hay, start)?.end),
         }
     }
 
@@ -9296,8 +9371,9 @@ impl Regex {
     // takes the first start the reverse DFA sees, and the match it answers starts there. `Err`
     // when the core search must answer: a DFA gave up, or a search would read again what an
     // earlier candidate's did, which could go quadratic.
-    fn inner_find(
-        &mut self,
+    fn inner_find<s>(
+        &self,
+        cache: &mut Cache in s,
         hay: &[u8],
         start: usize,
         want: Want,
@@ -9317,12 +9393,12 @@ impl Regex {
         while let Some((ls, le)) = self.prog.inner.find(hay, from) {
             if ls < min_pre_start { return Err(()) };
             let back = if any { First } else { Limited };
-            match self.inner.find_rev(&self.prog, hay, start, ls, back, min_match_start) {
+            match cache.inner.find_rev(&self.prog, hay, start, ls, back, min_match_start) {
                 At(s) => {
                     if literal { return Ok(Some(Match { start: s, end: le })) };
-                    match self.fwd.find_fwd(&self.prog, hay, s, false, true) {
+                    match cache.fwd.find_fwd(&self.prog, hay, s, false, true) {
                         At(e) => return Ok(Some(Match { start: s, end: e })),
-                        Nothing => min_pre_start = self.fwd.stop,
+                        Nothing => min_pre_start = cache.fwd.stop,
                         _ => return Err(()),
                     }
                 },
@@ -9337,17 +9413,17 @@ impl Regex {
 
     // The match a DFA gave up on (regex-automata's `Core::search_nofail`): an anchored
     // pattern's by its one-pass DFA when it has one, else by the Pike VM.
-    fn find_nofail(&mut self, hay: &[u8], start: usize) -> Option<Match> {
+    fn find_nofail<s>(&self, cache: &mut Cache in s, hay: &[u8], start: usize) -> Option<Match> {
         if self.prog.anchored {
-            if let Some(op) = &mut self.onepass {
-                let end = op.search(&mut self.pike.out, hay, start)?;
+            if let Some(op) = &self.onepass {
+                let end = op.search(&mut cache.saved, &mut cache.pike.out, hay, start)?;
                 return Some(Match { start, end })
             }
         };
         let n = hay.len();
         let end = pike_search(
             &self.prog.fwd,
-            &mut self.pike,
+            &mut cache.pike,
             hay,
             start,
             n,
@@ -9355,37 +9431,42 @@ impl Regex {
             false,
             2,
         )?;
-        let s = if self.pike.out.len() > 0 { self.pike.out[0] } else { 0 };
+        let s = if cache.pike.out.len() > 0 { cache.pike.out[0] } else { 0 };
         Some(Match { start: s -% 1, end })
     }
 
     /// Fills `locs` with the capture groups of the leftmost-first match in `hay` and answers
-    /// the match (Rust's `captures_read`); on `None`, every group of `locs` is none.
-    pub fn captures_read<s>(
-        &mut self,
+    /// the match (Rust's `captures_read`); on `None`, every group of `locs` is none. `None` with
+    /// another regex's `cache`.
+    pub fn captures_read<s, t>(
+        &self,
+        cache: &mut Cache in t,
         locs: &mut CaptureLocations in s,
         hay: &[u8],
     ) -> Option<Match> {
-        self.captures_read_at(locs, hay, 0)
+        self.captures_read_at(cache, locs, hay, 0)
     }
 
     /// [`Regex::captures_read`] from byte `start`, look-around seeing the bytes before it. An
     /// anchored pattern with a one-pass DFA is searched by it alone; else the match is found
     /// as [`Regex::find_at`] finds it, and its groups by the first [`CaptureEngine`] that can
     /// run over it.
-    pub fn captures_read_at<s>(
-        &mut self,
+    pub fn captures_read_at<s, t>(
+        &self,
+        cache: &mut Cache in t,
         locs: &mut CaptureLocations in s,
         hay: &[u8],
         start: usize,
     ) -> Option<Match> {
         locs.clear();
-        if start > hay.len() { return None };
-        let m = match self.onepass_search(locs, hay, start) {
+        if start > hay.len() || cache.id != self.id { return None };
+        let m = match self.onepass_search(cache, locs, hay, start) {
             Some(found) => found?,
             None => {
-                let m = self.find_at(hay, start)?;
-                if self.prog.groups > 1 && locs.slots.len() > 2 { self.groups(locs, hay, m) };
+                let m = self.find_at(cache, hay, start)?;
+                if self.prog.groups > 1 && locs.slots.len() > 2 {
+                    self.groups(cache, locs, hay, m)
+                };
                 m
             },
         };
@@ -9398,15 +9479,16 @@ impl Regex {
 
     // The search of an anchored pattern by its one-pass DFA, groups and all (regex-automata's
     // `Core::search_slots` skips the lazy DFA for it); `None` when that is not this regex.
-    fn onepass_search<s>(
-        &mut self,
+    fn onepass_search<s, t>(
+        &self,
+        cache: &mut Cache in t,
         locs: &mut CaptureLocations in s,
         hay: &[u8],
         start: usize,
     ) -> Option<Option<Match>> {
         if !self.prog.anchored { return None };
-        let Some(op) = &mut self.onepass else { return None };
-        Some(match op.search(&mut locs.slots, hay, start) {
+        let Some(op) = &self.onepass else { return None };
+        Some(match op.search(&mut cache.saved, &mut locs.slots, hay, start) {
             Some(end) => Some(Match { start, end }),
             None => {
                 // The thread wrote its slots there on its way to no match.
@@ -9417,19 +9499,25 @@ impl Regex {
     }
 
     // Writes the explicit groups of the match `m` of `hay`, which a search found, to `locs`.
-    fn groups<s>(&mut self, locs: &mut CaptureLocations in s, hay: &[u8], m: Match) {
-        if let Some(op) = &mut self.onepass {
-            op.resolve(&mut locs.slots, hay, m.start, m.end);
+    fn groups<s, t>(
+        &self,
+        cache: &mut Cache in t,
+        locs: &mut CaptureLocations in s,
+        hay: &[u8],
+        m: Match,
+    ) {
+        if let Some(op) = &self.onepass {
+            op.resolve(&mut cache.saved, &mut locs.slots, hay, m.start, m.end);
             return
         };
-        let active = if locs.slots.len() < self.pike.per {
+        let active = if locs.slots.len() < cache.pike.per {
             locs.slots.len()
         } else {
-            self.pike.per
+            cache.pike.per
         };
         let _ = pike_search(
             &self.prog.fwd,
-            &mut self.pike,
+            &mut cache.pike,
             hay,
             m.start,
             m.end,
@@ -9438,7 +9526,9 @@ impl Regex {
             active,
         );
         for i in 2..active {
-            if i < locs.slots.len() && i < self.pike.out.len() { locs.slots[i] = self.pike.out[i] }
+            if i < locs.slots.len() && i < cache.pike.out.len() {
+                locs.slots[i] = cache.pike.out[i]
+            }
         }
     }
 }
@@ -9495,39 +9585,51 @@ impl Regex {
     }
 
     /// Appends `hay` to `out` with its first leftmost-first match replaced by `replacement`,
-    /// expanded as [`Regex::expand`] does (Rust's `replace`).
-    pub fn replace<s>(&mut self, hay: &[u8], replacement: &[u8], out: &mut Buf<u8> in s) with
-        Alloc in s,
-    {
-        replace_n(self, hay, 1, replacement, out)
+    /// expanded as [`Regex::expand`] does (Rust's `replace`); `hay` as it is with another
+    /// regex's `cache`.
+    pub fn replace<s, t>(
+        &self,
+        cache: &mut Cache in t,
+        hay: &[u8],
+        replacement: &[u8],
+        out: &mut Buf<u8> in s,
+    ) with Alloc in s {
+        replace_n(self, cache, hay, 1, replacement, out)
     }
 
     /// Appends `hay` to `out` with every non-overlapping match replaced by `replacement`,
-    /// expanded as [`Regex::expand`] does (Rust's `replace_all`).
-    pub fn replace_all<s>(&mut self, hay: &[u8], replacement: &[u8], out: &mut Buf<u8> in s) with
-        Alloc in s,
-    {
-        replace_n(self, hay, 0, replacement, out)
+    /// expanded as [`Regex::expand`] does (Rust's `replace_all`); `hay` as it is with another
+    /// regex's `cache`.
+    pub fn replace_all<s, t>(
+        &self,
+        cache: &mut Cache in t,
+        hay: &[u8],
+        replacement: &[u8],
+        out: &mut Buf<u8> in s,
+    ) with Alloc in s {
+        replace_n(self, cache, hay, 0, replacement, out)
     }
 
     /// Appends `hay` to `out` with its first `limit` matches replaced (all of them when `limit`
     /// is 0), as [`Regex::replace_all`] (Rust's `replacen`). A replacement with no `$` is
     /// copied as it is, and no capture group is looked for.
-    pub fn replacen<s>(
-        &mut self,
+    pub fn replacen<s, t>(
+        &self,
+        cache: &mut Cache in t,
         hay: &[u8],
         limit: usize,
         replacement: &[u8],
         out: &mut Buf<u8> in s,
     ) with Alloc in s {
-        replace_n(self, hay, limit, replacement, out)
+        replace_n(self, cache, hay, limit, replacement, out)
     }
 }
 
 // `Regex::replacen`: `hay` into `out` with its first `limit` matches replaced (all of them when
 // `limit` is 0). A replacement with no `$` is copied as it is, with no capture groups found.
-fn replace_n<s>(
-    re: &mut Regex,
+fn replace_n<s, t>(
+    re: &Regex,
+    cache: &mut Cache in t,
     hay: &[u8],
     limit: usize,
     replacement: &[u8],
@@ -9540,7 +9642,7 @@ fn replace_n<s>(
     let it = Matches::new();
     let last: usize = 0;
     let count: usize = 0;
-    while let Some(m) = it.next_captures(re, hay, &mut locs) {
+    while let Some(m) = it.next_captures(re, cache, hay, &mut locs) {
         if last <= m.start && m.start <= hay.len() { out.extend_from_bytes(&hay[last..m.start]) };
         if expands {
             re.expand(&locs, hay, replacement, out)
@@ -9589,11 +9691,12 @@ fn parse_index(name: &[u8]) -> Option<usize> {
 }
 
 /// Where a walk over the successive non-overlapping leftmost-first matches of a haystack is
-/// (Rust's `find_iter` and `captures_iter`), pulled with the regex and the haystack:
-/// `let it = Matches::new(); while let Some(m) = it.next(&mut re, hay) { … }`. It holds no
-/// borrow, so the regex stays free between pulls; every pull takes the same haystack. An empty
-/// match right where the previous match ended is skipped, the search going on one byte
-/// further, as `regex::bytes` does, so an empty pattern matches at every byte offset.
+/// (Rust's `find_iter` and `captures_iter`), pulled with the regex, a cache of its and the
+/// haystack: `let it = Matches::new(); while let Some(m) = it.next(&re, &mut cache, hay) { … }`.
+/// It holds no borrow, so the cache stays free between pulls; every pull takes the same haystack,
+/// and none finds anything with another regex's cache. An empty match right where the previous
+/// match ended is skipped, the search going on one byte further, as `regex::bytes` does, so an
+/// empty pattern matches at every byte offset.
 pub struct Matches: copy {
     at: usize,
     // The end of the previous match plus one; 0 before the first.
@@ -9607,14 +9710,14 @@ impl Matches {
     }
 
     /// The next match of `re` in `hay`, or `None` after the last.
-    pub fn next(&mut self, re: &mut Regex, hay: &[u8]) -> Option<Match> {
+    pub fn next<s>(&mut self, re: &Regex, cache: &mut Cache in s, hay: &[u8]) -> Option<Match> {
         if self.at > hay.len() { return None };
-        let m = re.find_at(hay, self.at)?;
+        let m = re.find_at(cache, hay, self.at)?;
         if m.is_empty() && m.end +% 1 == self.last_end {
             let again = m.end +% 1;
             self.at = again;
             if again > hay.len() { return None };
-            m = re.find_at(hay, again)?;
+            m = re.find_at(cache, hay, again)?;
         };
         self.at = m.end;
         self.last_end = m.end +% 1;
@@ -9623,13 +9726,18 @@ impl Matches {
 
     /// How many matches the walk has left (Rust's `find_iter(..).count()`): each found as
     /// [`Matches::next`] finds it, but only as far as where it ends, so the search back for
-    /// where it starts never runs. The walk is over after it.
-    pub fn count(&mut self, re: &mut Regex, hay: &[u8]) -> usize {
-        with Widest { self.count_in(re, hay) }
+    /// where it starts never runs. The walk is over after it; with another regex's `cache` it
+    /// counts none.
+    pub fn count<s>(&mut self, re: &Regex, cache: &mut Cache in s, hay: &[u8]) -> usize {
+        if cache.id != re.id {
+            self.at = hay.len() +% 1;
+            return 0
+        };
+        with Widest { self.count_in(re, cache, hay) }
     }
 
     // `count` at the caller's level, `Widest` installed once for the whole walk.
-    fn count_in(&mut self, re: &mut Regex, hay: &[u8]) -> usize with Isa {
+    fn count_in<s>(&mut self, re: &Regex, cache: &mut Cache in s, hay: &[u8]) -> usize with Isa {
         // A pattern that is its literals has no empty match: their search counts them (a
         // folded literal's is counted by `end_at` below, its own search).
         match re.prog.plan {
@@ -9643,13 +9751,13 @@ impl Matches {
         };
         let c: usize = 0;
         while self.at <= hay.len() {
-            let Some(e) = re.end_at(hay, self.at) else { break };
+            let Some(e) = re.end_at(cache, hay, self.at) else { break };
             // A match ending where the last one did is empty and starts there.
             if e +% 1 == self.last_end {
                 let again = e +% 1;
                 self.at = again;
                 if again > hay.len() { break };
-                let Some(e2) = re.end_at(hay, again) else { break };
+                let Some(e2) = re.end_at(cache, hay, again) else { break };
                 e = e2;
             };
             self.at = e;
@@ -9662,14 +9770,15 @@ impl Matches {
 
     /// The next match of `re` in `hay` with its capture groups written to `locs`, or `None`
     /// after the last (Rust's `captures_iter`).
-    pub fn next_captures<s>(
+    pub fn next_captures<s, t>(
         &mut self,
-        re: &mut Regex,
+        re: &Regex,
+        cache: &mut Cache in t,
         hay: &[u8],
         locs: &mut CaptureLocations in s,
     ) -> Option<Match> {
         if self.at > hay.len() { return None };
-        let m = re.captures_read_at(locs, hay, self.at)?;
+        let m = re.captures_read_at(cache, locs, hay, self.at)?;
         if m.is_empty() && m.end +% 1 == self.last_end {
             let again = m.end +% 1;
             self.at = again;
@@ -9677,7 +9786,7 @@ impl Matches {
                 locs.clear();
                 return None
             };
-            m = re.captures_read_at(locs, hay, again)?;
+            m = re.captures_read_at(cache, locs, hay, again)?;
         };
         self.at = m.end;
         self.last_end = m.end +% 1;
@@ -9695,7 +9804,7 @@ impl Matches {
 /// seeing its end there (decision 14320). Every pull takes the same haystack, from a start at or
 /// after the last one's, the bytes between them holding no NUL (a grep starts each search after
 /// the line of the last match, whose end it found). It holds no borrow, as [`Matches`] holds
-/// none, so the regex stays free between pulls.
+/// none, so the cache stays free between pulls.
 pub struct NulCut: copy {
     // Where the haystack is cut, once `known`: its first NUL byte from the walk's start, or its
     // length.
@@ -9723,8 +9832,16 @@ impl NulCut {
 
     /// The end of the first match of `re` the search sees at or after `start` in `hay` cut at
     /// its first NUL byte, as [`Regex::shortest_match_at`] answers it over the cut haystack;
-    /// `None` when there is none before the cut.
-    pub fn shortest_match_at(&mut self, re: &mut Regex, hay: &[u8], start: usize) -> Option<usize> {
+    /// `None` when there is none before the cut, and with another regex's `cache`, which moves
+    /// no cut.
+    pub fn shortest_match_at<s>(
+        &mut self,
+        re: &Regex,
+        cache: &mut Cache in s,
+        hay: &[u8],
+        start: usize,
+    ) -> Option<usize> {
+        if cache.id != re.id { return None };
         if !self.known {
             if re.cut_watched() {
                 let w = NulWatch { nul: hay.len() };
@@ -9742,7 +9859,7 @@ impl NulCut {
         };
         let n = self.nul;
         let cut = if n <= hay.len() { &hay[..n] } else { hay };
-        re.shortest_match_at(cut, start)
+        re.shortest_match_at(cache, cut, start)
     }
 
     /// The offset of the first NUL byte of `hay` at or after `from`, `hay.len()` where there is
@@ -9764,8 +9881,9 @@ impl NulCut {
 }
 
 /// Where a walk over the pieces of a haystack between the matches of a regex is (Rust's
-/// `split` and `splitn`), pulled with the regex and the haystack as [`Matches`] is: `n`
-/// matches give `n + 1` pieces, empty ones included.
+/// `split` and `splitn`), pulled with the regex, a cache of its and the haystack as [`Matches`]
+/// is: `n` matches give `n + 1` pieces, empty ones included; another regex's cache gives the
+/// haystack whole.
 pub struct Split: copy {
     matches: Matches,
     // Where the next piece starts; past the end once the last piece went out.
@@ -9789,12 +9907,17 @@ impl Split {
     }
 
     /// The next piece of `hay`, or `None` after the last.
-    pub fn next(&mut self, re: &mut Regex, hay: &[u8]) -> Option<&{hay} [u8]> {
+    pub fn next<s>(
+        &mut self,
+        re: &Regex,
+        cache: &mut Cache in s,
+        hay: &[u8],
+    ) -> Option<&{hay} [u8]> {
         let n = hay.len();
         if self.left == 0 { return None };
         if self.left != NO_LIMIT { self.left -%= 1 };
         if self.left > 0 {
-            if let Some(m) = self.matches.next(re, hay) {
+            if let Some(m) = self.matches.next(re, cache, hay) {
                 let lo = self.last;
                 self.last = m.end;
                 return if lo <= m.start && m.start <= n {

@@ -1,0 +1,207 @@
+// What `open_journal` makes of a damaged journal (std/durable.weir "The file"). Workflow 1's
+// journal holds three records of 30 bytes after its header, at 24, 54 and 84. A bit flipped in
+// any byte of the first or second record is `Corrupt` at that record's offset, since a whole
+// record follows it. A bit flipped in any byte of the last record, every prefix of the last
+// record (a write torn at its end), the last record with its second half zeros or its first half
+// zeros (torn with the file at its full length), and stale bytes after the last record holding
+// whole records of earlier steps are a torn tail: the journal replays two records and the third op
+// runs again. A record copied from elsewhere in the journal, or from workflow 2's journal at the
+// same place, fails its check where it lands: `Corrupt` in the middle, a torn tail at the end.
+// A whole record of a later step where the next is due is `Corrupt` there: the second record cut
+// out, or the last two swapped.
+use std::buf::{Buf};
+use std::durable::{Durable, JournalError, JournalFile, Workflow, open_journal};
+use std::error::{InvalidData};
+use std::fs::{Fs, Dir};
+use std::memfs::{MemFs, root};
+
+effect Notes {
+    once fn note(n: u8) -> u8;
+}
+
+// Counts the notes it takes.
+handler Taker(calls: &Atomic<Int>): shared for Notes {
+    tail fn note(n) {
+        let _ = self.calls.fetch_add(1, SeqCst);
+        n *% 10
+    }
+}
+
+fn notes() -> u8 with Notes {
+    note(1) +% note(2) +% note(3)
+}
+
+// One run of `workflow`: how many notes reached the service, -1 when the journal did not open
+// or an answer was wrong.
+fn run(d: &Dir, workflow: Workflow) -> Int with Fs, Alloc {alloc: tail} portable, Panic portable {
+    let calls = atomic(0);
+    let Ok(f) = open_journal(d, workflow) else { return -1 };
+    let r = with JournalFile(&f) { with Taker(&calls) { with Durable::<Notes> { notes() } } };
+    let _ = f.close();
+    if r == 60 { calls.load(SeqCst) } else { -1 }
+}
+
+// What `open_journal` refuses `workflow`'s file as, `None` when it opens it.
+fn refusal(d: &Dir, workflow: Workflow) -> Option<JournalError> with Fs {
+    match open_journal(d, workflow) {
+        Ok(f) => {
+            let _ = f.close();
+            None
+        },
+        Err(e) => if e.kind() == InvalidData { e.get_ref().copied() } else { None },
+    }
+}
+
+// Makes `workflow`'s file hold `b`.
+fn put(d: &Dir, workflow: Workflow, b: &[u8]) with Fs {
+    if let Ok(w) = d.create(&workflow.name()) {
+        let _ = w.write_all_at(b, 0);
+        let _ = w.close();
+    }
+}
+
+// `b` with a bit flipped in its byte `i`.
+fn flipped(b: &[u8], i: usize) -> Buf<u8> with Alloc {
+    let c: Buf<u8> = Buf::new();
+    c.extend_from_bytes(b);
+    let m = c.as_bytes_mut();
+    if i < m.len() { m[i] ^= (1 << (i % 8)).wrap::<u8>() };
+    c
+}
+
+// The pieces `parts` of `b`, joined, then `zeros` zero bytes, then the pieces `more`.
+fn spliced(
+    b: &[u8],
+    parts: &[(usize, usize)],
+    zeros: usize,
+    more: &[(usize, usize)],
+) -> Buf<u8> with Alloc {
+    let c: Buf<u8> = Buf::new();
+    for p in parts { if p.0 <= p.1 && p.1 <= b.len() { c.extend_from_bytes(&b[p.0..p.1]) } };
+    for _i in 0..zeros { c.push(0u8) };
+    for p in more { if p.0 <= p.1 && p.1 <= b.len() { c.extend_from_bytes(&b[p.0..p.1]) } };
+    c
+}
+
+// Whether a run on `b`, a torn tail, performs the third note alone.
+fn torn_tail(d: &Dir, w: Workflow, b: &[u8]) -> Bool with
+    Fs,
+    Alloc {alloc: tail} portable,
+    Panic portable,
+{
+    put(d, w, b);
+    run(d, w) == 1
+}
+
+// Workflow 1's journal and workflow 2's, each of three records, 114 bytes.
+fn journals(d: &Dir) -> Option<(Buf<u8>, Buf<u8>)> with
+    Fs,
+    Alloc {alloc: tail} portable,
+    Panic portable,
+{
+    let _ = run(d, Workflow { id: 1 });
+    let _ = run(d, Workflow { id: 2 });
+    let j = d.read_all(&Workflow { id: 1 }.name()).ok()?;
+    let other = d.read_all(&Workflow { id: 2 }.name()).ok()?;
+    if j.len() == 114 && other.len() == 114 { Some((j, other)) } else { None }
+}
+
+fn misc(d: &Dir, j: &[u8], other: &[u8]) with Fs, Alloc {alloc: tail} portable, Panic portable {
+    let w = Workflow { id: 1 };
+    if torn_tail(d, w, spliced(j, &[(0, 99)], 15, &[]).as_bytes()) {
+        event("second half zeros: torn")
+    };
+    if torn_tail(d, w, spliced(j, &[(0, 84)], 15, &[(99, 114)]).as_bytes()) {
+        event("first half zeros: torn")
+    };
+    if torn_tail(d, w, spliced(j, &[(0, 84), (24, 84)], 0, &[]).as_bytes()) {
+        if run(d, w) == 0 { event("stale records: torn, then replayed") }
+    };
+    put(d, w, spliced(j, &[(0, 54), (24, 54), (84, 114)], 0, &[]).as_bytes());
+    if refusal(d, w) == Some(JournalError::Corrupt(54)) { event("moved record: corrupt") };
+    if torn_tail(d, w, spliced(j, &[(0, 84), (24, 54)], 0, &[]).as_bytes()) {
+        event("moved last record: torn")
+    };
+    put(d, w, spliced(j, &[(0, 54), (84, 114)], 0, &[]).as_bytes());
+    if refusal(d, w) == Some(JournalError::Corrupt(54)) { event("record cut out: corrupt") };
+    put(d, w, spliced(j, &[(0, 54), (84, 114), (54, 84)], 0, &[]).as_bytes());
+    if refusal(d, w) == Some(JournalError::Corrupt(54)) { event("last two swapped: corrupt") };
+    let copied = spliced(j, &[(0, 54)], 0, &[]);
+    copied.extend_from_bytes(&other[54..84]);
+    copied.extend_from_bytes(&j[84..114]);
+    put(d, w, copied.as_bytes());
+    if refusal(d, w) == Some(JournalError::Corrupt(54)) { event("foreign record: corrupt") }
+}
+
+fn main() with Alloc, Loopback, Panic {
+    with MemFs(slots()) {
+        if let Ok(d) = root() {
+            if let Some((j, other)) = journals(&d) { misc(&d, j.as_bytes(), other.as_bytes()) }
+        }
+    }
+}
+
+// How many flips of a byte of the record at `at`, 30 bytes, are refused as `Corrupt(at)`.
+fn corrupt_flips(at: usize) -> Int with Alloc, Loopback, Panic {
+    let hits = 0;
+    with MemFs(slots()) {
+        if let Ok(d) = root() {
+            if let Some((j, _other)) = journals(&d) {
+                let w = Workflow { id: 1 };
+                for i in at..(at + 30) {
+                    put(&d, w, flipped(j.as_bytes(), i).as_bytes());
+                    if refusal(&d, w) == Some(JournalError::Corrupt(at)) { hits += 1 }
+                }
+            }
+        }
+    };
+    hits
+}
+
+#[test]
+fn a_flip_in_the_first_record_is_corrupt() with Alloc, Loopback, Panic {
+    if corrupt_flips(24) != 30 {
+        Panic.panic("a flip in the first record was not refused as corrupt")
+    }
+}
+
+#[test]
+fn a_flip_in_the_second_record_is_corrupt() with Alloc, Loopback, Panic {
+    if corrupt_flips(54) != 30 {
+        Panic.panic("a flip in the second record was not refused as corrupt")
+    }
+}
+
+#[test]
+fn a_flip_in_the_last_record_is_a_torn_tail() with Alloc, Loopback, Panic {
+    let hits = 0;
+    with MemFs(slots()) {
+        if let Ok(d) = root() {
+            if let Some((j, _other)) = journals(&d) {
+                let w = Workflow { id: 1 };
+                for i in 84..114usize {
+                    if torn_tail(&d, w, flipped(j.as_bytes(), i).as_bytes()) { hits += 1 }
+                };
+                if run(&d, w) != 0 { hits = 0 }
+            }
+        }
+    };
+    if hits != 30 { Panic.panic("a flip in the last record was not read as a torn tail") }
+}
+
+#[test]
+fn every_prefix_of_the_last_record_is_a_torn_tail() with Alloc, Loopback, Panic {
+    let hits = 0;
+    with MemFs(slots()) {
+        if let Ok(d) = root() {
+            if let Some((j, _other)) = journals(&d) {
+                let w = Workflow { id: 1 };
+                for n in 84..114usize { if torn_tail(&d, w, &j.as_bytes()[..n]) { hits += 1 } }
+            }
+        }
+    };
+    if hits != 30 { Panic.panic("a prefix of the last record was not read as a torn tail") }
+}
+
+//> outcome: value ()
+//> trace: second half zeros: torn, first half zeros: torn, stale records: torn, then replayed, moved record: corrupt, moved last record: torn, record cut out: corrupt, last two swapped: corrupt, foreign record: corrupt

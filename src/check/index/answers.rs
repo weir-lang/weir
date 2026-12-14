@@ -207,6 +207,9 @@ fn ty_args(ty: &Ty) -> &[Ty] {
 /// name contains a space, so no program names it.
 const FN_BOUND: &str = "fn bound";
 
+/// What completes a position's storage in `Index::unnamed` (a field binder's reflected type's).
+type Expand<'a> = &'a dyn Fn(&mut BTreeSet<Storage>);
+
 /// Which raw region types and owners a region walk (`Index::regions`) counts as reaching
 /// their region.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -655,6 +658,101 @@ impl<'p> Index<'p> {
             out.insert(s);
         };
         self.regions(ty, (Some(tps), Raw::No, true, false), &mut add);
+    }
+    /// `named_storage`, and an owner's region (`Raw::Writers`): the storage a position of type
+    /// `ty` shows the code given it (R-Spawn clause 15). An owner's region is storage its
+    /// holder allocates in and reaches through the handles it hands out, so it is shown, not
+    /// hidden behind a borrow.
+    pub(in crate::check) fn position_storage(
+        &self,
+        ty: &Ty,
+        tps: TParams<'_>,
+        out: &mut BTreeSet<Storage>,
+    ) {
+        let mut add = |s| {
+            out.insert(s);
+        };
+        self.regions(ty, (Some(tps), Raw::Writers, true, false), &mut add);
+    }
+    /// The positions of a parameter of declared type `ty`, under its unit's `tps`, that do not
+    /// name the storage `w` its code writes (R-Spawn clause 15): each outermost part whose own
+    /// type's `position_storage`, as `expand` completes them, lack `w`, with its type and that
+    /// storage. A position naming `w` is `w`'s own; its parts are judged at their own positions.
+    /// A callback is never descended: it hands what its signature names other than `w` (what
+    /// its result brings back, what its parameters' callbacks are given), wherever it sits.
+    pub(in crate::check) fn unnamed(
+        &self,
+        ty: &Ty,
+        tps: TParams<'_>,
+        w: &Storage,
+        expand: Expand<'_>,
+        out: &mut Vec<(Ty, BTreeSet<Storage>)>,
+    ) {
+        self.unnamed_in(ty, (tps, expand), w, out, &mut Vec::new());
+    }
+    fn unnamed_in(
+        &self,
+        ty: &Ty,
+        how: (TParams<'_>, Expand<'_>),
+        w: &Storage,
+        out: &mut Vec<(Ty, BTreeSet<Storage>)>,
+        seen: &mut Vec<Ty>,
+    ) {
+        let (tps, expand) = how;
+        let mut named = BTreeSet::new();
+        self.position_storage(ty, tps, &mut named);
+        expand(&mut named);
+        if !named.contains(w) {
+            out.push((ty.clone(), named));
+            return;
+        }
+        match ty {
+            Ty::Fn(_) => {
+                named.remove(w);
+                out.push((ty.clone(), named));
+            }
+            Ty::RRef(_, t)
+            | Ty::Gen(_, t)
+            | Ty::Rc(_, _, t)
+            | Ty::Ptr(_, t)
+            | Ty::Slice(_, t)
+            | Ty::Boxed(_, t)
+            | Ty::Borrow(_, t, _)
+            | Ty::Mutex(t)
+            | Ty::Array(_, t) => self.unnamed_in(t, how, w, out, seen),
+            Ty::Named(n, home, args) => {
+                if seen.contains(ty) {
+                    return;
+                }
+                seen.push(ty.clone());
+                let (tparams, fields): (&[TypeParam], Vec<&Ty>) =
+                    if let Some(s) = self.struct_decl(n) {
+                        (&s.tparams, s.fields.iter().map(|f| &f.ty).collect())
+                    } else if let Some(e) = self.enum_decl(n) {
+                        let payloads = e.variants.iter().flat_map(|v| &v.fields);
+                        (&e.tparams, payloads.map(|(t, _)| t).collect())
+                    } else {
+                        return;
+                    };
+                let inst = Instance::new(tparams, args);
+                for t in fields {
+                    let t = inst.field(t);
+                    match home {
+                        Some(h) => self.unnamed_in(&t.subst_region(HOME, h), how, w, out, seen),
+                        None => self.unnamed_in(&t, how, w, out, seen),
+                    }
+                }
+            }
+            scalar_ty!()
+            | Ty::Param(_)
+            | Ty::Mem(_)
+            | Ty::Cont(..)
+            | Ty::Queue(..)
+            | Ty::Atomic(_)
+            | Ty::Slots(..)
+            | Ty::Owner(..)
+            | Ty::Dyn(..) => {}
+        }
     }
     /// The regions a value of type `ty` reaches through the `Ref` and `Gen` handles it holds
     /// (`Raw::Copies`), whatever type parameters it names.

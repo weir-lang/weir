@@ -4592,7 +4592,7 @@ A `finally` that resumes a `held` task suspending past its `with` is a schedulin
 
 **R-borrow-into-same-rc** ❌ R-Escape: as A-borrow-into-other-count with both `W<Rc[_] Int>`: `f` stores `q` through `&mut p` (decision 775)
 
-**R-call-store-through-rc** ❌ R-Escape, W-Type: a callee may store a borrow through the `&mut` an `Rc` behind `&` holds (decision 775)
+**R-call-store-through-rc** ❌ R-Escape, W-Type, R-Spawn: a callee may store a borrow through the `&mut` an `Rc` behind `&` holds (decision 775)
 
 **A-glue-cap-home-ptr-first** ✅ R-DropRow: a glue's `Alloc[home]` serves the struct's home, not the region of a `Ptr[heap]` field before the home-typed one (decision 775)
 
@@ -4602,7 +4602,7 @@ A `finally` that resumes a `held` task suspending past its `with` is a schedulin
 
 **A-rc-destroy-glue-home** ✅ R-DropRow clause 9: `destroy[fr]` of an arena `Rc` gives its payload's `Free[home]` the arena owner's `free`, not the heap `fr`
 
-**R-shape-write-via-rc-arg** ❌ R-Escape, R-ShapeStable, W-Type: a callee handed `&Rc[_] &mut W` may replace `w.o`'s variant through the cell while `p` borrows the payload (decision 775)
+**R-shape-write-via-rc-arg** ❌ R-Escape, R-ShapeStable, W-Type, R-Spawn: a callee handed `&Rc[_] &mut W` may replace `w.o`'s variant through the cell while `p` borrows the payload (decision 775)
 
 #### K.100 Allocation through an owner writes its allocator state (decision 774)
 
@@ -5687,9 +5687,9 @@ The fact fragment's (R-OverflowFact, R-EntryFact; decisions 4431, 4432, 4550): w
 
 `just model-mutants` (`model/mutants.py`) made each `viol` of `model/KW/Semantics.lean` a no-op and reran `kw` over the pinned fragment. A survivor is a stuck state no case inside Kernel W reaches, so the soundness theorems' meaning there rested on nothing `model-diff` compares. Each case below is inside the fragment and reaches one such state, unchecked, in the model and in the interpreter alike. The two `R-model-frozen-*` cases (decision 6812) pin a stuck state that is no `viol`, so the mutation pass cannot see it: frozen-referent through the stamp a handle zone carries (decision 6701), which `model-diff`'s unchecked comparison alone ties to the interpreter.
 
-**R-handle-mut-loan-handle-ref-callee-poke-read-holder** ❌ W-Type: R-model-frozen-ref-callee-poke-read's former neighbour, the caller reads through the cell `b` itself after `poke(&b)`, which nothing observes: rejected all the same
+**R-handle-mut-loan-handle-ref-callee-poke-read-holder** ❌ W-Type, R-Spawn: R-model-frozen-ref-callee-poke-read's former neighbour, the caller reads through the cell `b` itself after `poke(&b)`, which nothing observes: rejected all the same
 
-**R-handle-mut-loan-handle-ref-callee-read-before** ❌ W-Type: R-model-frozen-ref-callee-holder-write's former neighbour, the read through `h` before the write, which nothing observes: rejected all the same
+**R-handle-mut-loan-handle-ref-callee-read-before** ❌ W-Type, R-Spawn: R-model-frozen-ref-callee-holder-write's former neighbour, the read through `h` before the write, which nothing observes: rejected all the same
 
 **R-handle-mut-loan-handle-ref-holder-free-mut-write** ❌ W-Type: R-model-frozen-ref-holder-write's former neighbour, the cell's `&mut` made past another cell's handle, written and read through `w = &q`, which nothing observes: rejected all the same
 
@@ -5711,11 +5711,11 @@ The fact fragment's (R-OverflowFact, R-EntryFact; decisions 4431, 4432, 4550): w
 
 **R-model-frozen-gen-holder-write** ❌ W-Type: R-model-frozen-gen-holder with the write made through `w = &b` itself, `*(*[pa] *w).r = 5`, then read through `w` (mutation triage of decision 6723: survivor loans.rs:1019 `handle_holder`)
 
-**R-model-frozen-ref-callee-callee-holder-write** ❌ W-Type: a callee hands its parameter `h: &Ref[_] S2` on to a callee that writes through the cell's `&mut n`, then reads through `h` (hole 6724)
+**R-model-frozen-ref-callee-callee-holder-write** ❌ W-Type, R-Spawn: a callee hands its parameter `h: &Ref[_] S2` on to a callee that writes through the cell's `&mut n`, then reads through `h` (hole 6724)
 
-**R-model-frozen-ref-callee-holder-write** ❌ W-Type: R-loan-handle-rc-callee-holder-write with an `alloc_ref` cell's handle, inside Kernel W (hole 6724)
+**R-model-frozen-ref-callee-holder-write** ❌ W-Type, R-Spawn: R-loan-handle-rc-callee-holder-write with an `alloc_ref` cell's handle, inside Kernel W (hole 6724)
 
-**R-model-frozen-ref-callee-poke-read** ❌ W-Type: a caller reads through `w = &b` after handing it to a callee that writes through the cell's `&mut n` (hole 6724)
+**R-model-frozen-ref-callee-poke-read** ❌ W-Type, R-Spawn: a caller reads through `w = &b` after handing it to a callee that writes through the cell's `&mut n` (hole 6724)
 
 **R-model-frozen-ref-holder** ❌ W-Type: a write through the `&mut n` an `alloc_ref` cell holds, under a shared borrow of the local holding the `Ref`, then a read through that borrow; unchecked, the frozen-referent monitor fires at the read, in Kernel W (`enterZone` carrying the borrow's stamp into the cell, `Zone.through` resuming it at the `&mut`) as in the interpreter
 
@@ -6311,7 +6311,7 @@ A fourth review (two code reviews, an interpreter review and an adversarial pass
 
 **R-raise-param-read** ❌ R-Escape
 
-**R-rc-store-through-borrow** ❌ R-Store: a callee stores a borrow parameter into an `Rc` cell it is handed behind `&`
+**R-rc-store-through-borrow** ❌ R-Store, R-Spawn: a callee stores a borrow parameter into an `Rc` cell it is handed behind `&`
 
 **A-ref-holds-borrow-initialised** ✅ R-Escape: a `Ref` target initialised with a borrow is read through a copy of the handle
 
@@ -6319,7 +6319,7 @@ A fourth review (two code reviews, an interpreter review and an adversarial pass
 
 **R-ref-store-copied-handle** ❌ R-Escape: a block-local borrow stored through a copy of a `Ref` handle is read through the original
 
-**R-ref-store-through-borrow** ❌ R-Store: a callee stores a borrow parameter into a `Ref` target it is handed behind `&`
+**R-ref-store-through-borrow** ❌ R-Store, R-Spawn: a callee stores a borrow parameter into a `Ref` target it is handed behind `&`
 
 **A-region-annotation-simultaneous** ✅ W-Type
 
@@ -8829,6 +8829,8 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **A-group-cancel-inflight-op** ✅ R-Device clause 15: `slot_group_cancel` asks the device to cancel the operations in flight of the group's tasks and of no other group's: the other group's sleeping task always wakes and adds 10, and the cancelled group's adds 1 only where its sleep completes before the device takes the cancel
 
+**A-group-cancel-nested-join** ✅ R-Device clause 15: `slot_group_cancel` of an outer group reaches the inner group whose join a task of it has parked, and a join a task of a cancelled group parks later cancels its group, so the inner task parked on keys no one wakes ends whichever comes first and both joins return, where a `finally` with no sweep would otherwise drop a table holding it
+
 **A-group-cancel-other-group** ✅ R-Device clause 15: a group cancelled and closed before a second group of the same table is opened; `slot_group_cancelled` in the `park` clause answers for the parking task's own group, so the second group's parked task is woken and writes, one value on every path at two workers
 
 **A-group-cancel-running** ✅ R-Device clause 15: `slot_group_cancelled` read in the executor's `park` clause sees the group of the task whose continuation the clause captured; a task of a cancelled group parking is cancelled there, so the second task's wake readies nothing, one value on every path at two workers
@@ -9033,6 +9035,14 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **R-spawn-borrow-plain-written-state** ❌ R-Spawn, R-SharedState
 
+**A-spawn-callback-quiet-view** ✅ R-Spawn: a non-portable callback capturing a view, handed beside the handle a callee writes (value 9)
+
+**R-spawn-callback-result-region** ❌ R-Spawn: a callback's result brings back a handle into the region the callee writes
+
+**A-spawn-callback-signature-other-region** ✅ R-Spawn: a callback whose result lies in another arena hands the writer nothing it writes (value 11)
+
+**R-spawn-callback-signature-region** ❌ R-Spawn: a region named only in a callback's signature is the region the callee writes
+
 **R-spawn-callee-aliased-mut** ❌ R-Loan
 
 **A-spawn-callee-callback-other** ✅ R-spawn-callee-callback-writes's neighbour
@@ -9067,6 +9077,12 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **A-spawn-field-deref-write-other** ✅ R-spawn-field-deref-write-beside's neighbour: `s.r` borrows `c`, which the task does not read
 
+**R-spawn-forwarded-instantiation** ❌ R-Spawn: a generic forwarder is accepted, and its call instantiating a view into the written region is refused
+
+**A-spawn-forwarded-instantiation-other-arena** ✅ R-Spawn: a generic forwarder instantiated with a view into another arena hands the writer nothing it writes (value 9)
+
+**A-spawn-forwarded-type-param-value** ✅ R-Spawn: a generic caller forwarding a received value of its type parameter beside the writer is judged where the parameter is instantiated (value 9)
+
 **R-spawn-glue-buf-element-ref** ❌ R-Spawn
 
 **R-spawn-glue-callee-destroys-lent** ❌ R-Spawn
@@ -9091,6 +9107,10 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **R-spawn-glue-tracked-release-mut** ❌ R-Spawn
 
+**R-spawn-handle-pair-tuple** ❌ R-Spawn: one handle handed at two region parameters of one tuple
+
+**R-spawn-made-type-param-value** ❌ R-Spawn: a generic caller makes a value of its own type parameter from a view into the written region and hands it beside the writer
+
 **A-spawn-mut-arg-behind-other** ✅ R-spawn-mut-arg-writes-behind's neighbour: what the handed borrow writes behind is not what the task reads
 
 **R-spawn-mut-arg-writes-behind** ❌ R-Spawn
@@ -9112,6 +9132,8 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 **R-spawn-state-mut-entered** ❌ R-Spawn
 
 **A-spawn-state-mut-other** ✅ R-spawn-state-mut-entered's neighbour
+
+**R-spawn-write-back-view** ❌ R-Spawn: a borrow redirected into the written region by a write-back, handed beside its handle
 
 **A-task-read-parent-writes** ✅ a task reads through a reference the parent never re-points, while the parent writes an unrelated `Int`
 
@@ -9389,7 +9411,7 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **A-handle-mut-closure-assign-payload-in-place** ✅ value 5: R-handle-mut-closure-assign-then-write with the `Int` in the payload, written in place, `(*x.h).v = 5`
 
-**R-handle-mut-closure-assign-then-write** ❌ W-Type: `f(x: S)` runs a closure assigning `x.h = x.h`, then writes through the `&mut` the `Rc` payload `x.h` reaches holds and reads it (mutant 14442)
+**R-handle-mut-closure-assign-then-write** ❌ W-Type, R-Spawn: `f(x: S)` runs a closure assigning `x.h = x.h`, then writes through the `&mut` the `Rc` payload `x.h` reaches holds and reads it (mutant 14442)
 
 **R-handle-mut-closure-copies-state-mut** ❌ W-Type: a closure handed on in a clause copies the `&mut` out of the payload of the `Rc` its state holds, `q = (*self.h).r`, and writes through the copy; the clause reads through `self.h` after (WriteHunt finding 3)
 
@@ -9453,7 +9475,7 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **R-handle-mut-generic-callback-writes-payload** ❌ W-Type: generic `g<T>(x: &T, f, rd)` hands `x` to a callback that, at `T = Rc[heap] S2`, writes through the `&mut` the payload holds; `rd(x)` reads it after (WriteHunt finding 1)
 
-**R-handle-mut-loan-glue-handed-writer-read-first** ❌ W-Type: R-loan-glue-handed-writer's former neighbour, the borrow read before the callee writes (decision 7374), which nothing observes: rejected all the same
+**R-handle-mut-loan-glue-handed-writer-read-first** ❌ W-Type, R-Spawn: R-loan-glue-handed-writer's former neighbour, the borrow read before the callee writes (decision 7374), which nothing observes: rejected all the same
 
 **R-handle-mut-loan-handle-copy-reborrow-write-local** ❌ R-Loan, W-Type: an `&mut` copied out of an `Rc` payload through a local shared borrow `x = &b` is reborrowed `&mut *q` and written through; `x` is not read after (precision regained, decision 7336), which nothing observes: rejected all the same
 
@@ -9467,9 +9489,9 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **R-handle-mut-loan-handle-rc-callee-getrandom-read-before** ❌ W-Type: R-loan-handle-rc-callee-getrandom's former neighbour, the bytes read through `h` before `op_getrandom` writes them (decision 7195), which nothing observes: rejected all the same
 
-**R-handle-mut-loan-handle-rc-callee-poke-read-holder** ❌ W-Type: R-model-frozen-ref-callee-poke-read's former neighbour, the caller reads through the holder `b` itself after `poke(&b)`, which nothing observes: rejected all the same
+**R-handle-mut-loan-handle-rc-callee-poke-read-holder** ❌ W-Type, R-Spawn: R-model-frozen-ref-callee-poke-read's former neighbour, the caller reads through the holder `b` itself after `poke(&b)`, which nothing observes: rejected all the same
 
-**R-handle-mut-loan-handle-rc-callee-read-before** ❌ W-Type: R-loan-handle-rc-callee's former neighbour, a shared reborrow of `n` through the `Rc`'s `&mut`, read before the call given `&b`, which nothing observes: rejected all the same
+**R-handle-mut-loan-handle-rc-callee-read-before** ❌ W-Type, R-Spawn: R-loan-handle-rc-callee's former neighbour, a shared reborrow of `n` through the `Rc`'s `&mut`, read before the call given `&b`, which nothing observes: rejected all the same
 
 **R-handle-mut-loan-handle-rc-closure-by-value-param** ❌ W-Type: a closure taking an `Rc` by value, whose payload holds `&mut n`, writes through it and reads it again (mutation triage of decision 6724: survivor calls.rs:2071 `check_closure`), which nothing observes: rejected all the same
 
@@ -9481,19 +9503,19 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **R-handle-mut-loan-handle-rc-read-before** ❌ W-Type: R-loan-handle-rc-write's former neighbour, a shared reborrow through the `&mut n` stored in the `Rc`, last used before the write through it, which nothing observes: rejected all the same
 
-**R-handle-mut-loan-received-closure-param-shared** ❌ W-Type: R-loan-received-closure-param-exit's former neighbour with `x: & &Rc[heap] S2` and no read after (decision 7263), which nothing observes: rejected all the same
+**R-handle-mut-loan-received-closure-param-shared** ❌ W-Type, R-Spawn: R-loan-received-closure-param-exit's former neighbour with `x: & &Rc[heap] S2` and no read after (decision 7263), which nothing observes: rejected all the same
 
 **R-handle-mut-loan-received-dyn-byval-rc-write-only** ❌ W-Type: R-loan-received-dyn-byval-rc's former neighbour, no read through `x.h` after the write (decision 7130), which nothing observes: rejected all the same
 
 **R-handle-mut-loan-received-finally-state-rc-read-first** ❌ W-Type: R-loan-received-finally-state-rc's former neighbour, the read through `self.h` made before the write (decision 7130), which nothing observes: rejected all the same
 
-**R-handle-mut-loan-received-fn-byval-rc-read-first** ❌ W-Type: R-loan-received-fn-byval-rc's former neighbour, the read through `x.h` made before the write (decision 7130), which nothing observes: rejected all the same
+**R-handle-mut-loan-received-fn-byval-rc-read-first** ❌ W-Type, R-Spawn: R-loan-received-fn-byval-rc's former neighbour, the read through `x.h` made before the write (decision 7130), which nothing observes: rejected all the same
 
 **R-handle-mut-loan-received-glue-field-read-first** ❌ W-Type: R-loan-received-glue-field-copy's former neighbour, the copy read before the write (decision 7264), which nothing observes: rejected all the same
 
 **R-handle-mut-loan-received-glue-rc-read-first** ❌ W-Type: R-loan-received-glue-rc's former neighbour, the read through `self.h` made before the write (decision 7130), which nothing observes: rejected all the same
 
-**R-handle-mut-loan-received-handle-child-made-inside** ❌ W-Type: R-loan-received-handle-child-write's former neighbour, the write goes through an `Rc` `f` makes, not through `h` (decision 7250), which nothing observes: rejected all the same
+**R-handle-mut-loan-received-handle-child-made-inside** ❌ W-Type, R-Spawn: R-loan-received-handle-child-write's former neighbour, the write goes through an `Rc` `f` makes, not through `h` (decision 7250), which nothing observes: rejected all the same
 
 **R-handle-mut-loan-received-handle-copy-byval-unobserved** ❌ W-Type: a function receiving by value a holder `SH { h: &Rc[heap] S2 }` writes through a copy of the `&mut` its handle's payload holds, and nothing reads through the holder after (decision 7299), which nothing observes: rejected all the same
 
@@ -9523,9 +9545,9 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **R-handle-mut-loan-state-frozen-field-handle-callee-read-first** ❌ W-Type: R-loan-state-frozen-field-handle-callee's former neighbour, the payload's target read before the callee writes it (decision 7369), which nothing observes: rejected all the same
 
-**R-handle-mut-loan-state-handed-writer-read-first** ❌ W-Type: R-loan-state-handed-writer's former neighbour, the borrow read before the callee writes (decision 7374), which nothing observes: rejected all the same
+**R-handle-mut-loan-state-handed-writer-read-first** ❌ W-Type, R-Spawn: R-loan-state-handed-writer's former neighbour, the borrow read before the callee writes (decision 7374), which nothing observes: rejected all the same
 
-**R-handle-mut-loan-state-handed-writer-ref-read-first** ❌ W-Type: R-loan-state-handed-writer-ref's former neighbour, the borrow read before the callee writes (decision 7374), which nothing observes: rejected all the same
+**R-handle-mut-loan-state-handed-writer-ref-read-first** ❌ W-Type, R-Spawn: R-loan-state-handed-writer-ref's former neighbour, the borrow read before the callee writes (decision 7374), which nothing observes: rejected all the same
 
 **R-handle-mut-loan-state-handle-deep-read-first** ❌ W-Type: R-loan-state-handle-deep's former neighbour: `p` read before `w` is made, which nothing observes: rejected all the same
 
@@ -9557,7 +9579,7 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **R-handle-mut-shared-recv-struct-writer** ❌ W-Type, R-Loan, R-SharedState: R-handle-mut-shared-recv-callee-writer with the state a struct holding the `&mut`, `w3(&mut self.h)` (hunt b14)
 
-**R-handle-mut-type-walk-backedge-ref-arg-read-before** ❌ W-Type: R-type-walk-backedge-ref-arg's former neighbour, `n` read in place before `wr(w)` writes it through the `Ref` back edge, which nothing observes: rejected all the same
+**R-handle-mut-type-walk-backedge-ref-arg-read-before** ❌ W-Type, R-Spawn: R-type-walk-backedge-ref-arg's former neighbour, `n` read in place before `wr(w)` writes it through the `Ref` back edge, which nothing observes: rejected all the same
 
 **R-loan-assign-borrows-overwritten** ❌ R-Loan: `s = S { a: 1, b: &s.a }` stores a value borrowing the old `s.a`, which the store overwrites, then reads `*s.b` (decision 10791)
 
@@ -9671,7 +9693,7 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **R-loan-glue-field-result** ❌ R-Loan: a function's result borrows `*p` through a `with` whose exit destroys a state field whose glue writes `*p` (hole 6580)
 
-**R-loan-glue-handed-writer** ❌ W-Type: R-loan-state-handed-writer in drop glue: `SG`'s field `h: &Rc[heap] S2` handed to a writer while `&*(*self.h).r` is live (hole 7374)
+**R-loan-glue-handed-writer** ❌ W-Type, R-Spawn: R-loan-state-handed-writer in drop glue: `SG`'s field `h: &Rc[heap] S2` handed to a writer while `&*(*self.h).r` is live (hole 7374)
 
 **R-loan-glue-mut-field-writer** ❌ R-Loan: R-loan-state-mut-field-writer in drop glue: `SG`'s field `m: &mut Int` handed to a writer, by `&mut self.m` and in a holder struct, while `&*self.m` is live (hole 7690)
 
@@ -9711,7 +9733,7 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **R-loan-handle-field-borrow-rc-call** ❌ W-Type: R-loan-handle-field-borrow-rc through a call result lending the borrow, `y = idr(&(*q).r)` (decision 7210)
 
-**R-loan-handle-field-borrow-rc-callee** ❌ W-Type: R-loan-handle-field-borrow-rc's write made by a callee handed `&q` (decision 7210)
+**R-loan-handle-field-borrow-rc-callee** ❌ W-Type, R-Spawn: R-loan-handle-field-borrow-rc's write made by a callee handed `&q` (decision 7210)
 
 **R-loan-handle-field-borrow-rc-clause** ❌ W-Type: R-loan-handle-field-borrow-rc's write made by a clause of an instance whose state borrows the handle (decision 7210)
 
@@ -9747,17 +9769,17 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **R-loan-handle-rc-box-write** ❌ R-Loan: `w = &n`, taken while the `Rc`'s payload holds `&mut n`, ends that `&mut`, so the write into the box beside it, through `h`, uses an ended loan (decisions 6721, 6722, 7184)
 
-**R-loan-handle-rc-callback-holder-write** ❌ W-Type: a callback given `h: &Rc[heap] S2` writes through the payload's `&mut n`, then reads through `h` (hole 6724)
+**R-loan-handle-rc-callback-holder-write** ❌ W-Type, R-Spawn: a callback given `h: &Rc[heap] S2` writes through the payload's `&mut n`, then reads through `h` (hole 6724)
 
-**R-loan-handle-rc-callee** ❌ R-Loan, W-Type: a call given a shared borrow of an `Rc` whose payload holds `&mut n` writes `n`, ending a shared loan of `n` live across it (hole 6581)
+**R-loan-handle-rc-callee** ❌ R-Loan, W-Type, R-Spawn: a call given a shared borrow of an `Rc` whose payload holds `&mut n` writes `n`, ending a shared loan of `n` live across it (hole 6581)
 
 **R-loan-handle-rc-callee-getrandom** ❌ W-Type: a callee given `h: &Rc[heap] S2` hands the payload's `&mut n` to `op_getrandom`, which writes the bytes, then borrows them again through `h` (R-Loan clause 15 at a device op's `&mut Bytes` operand, decision 7195)
 
-**R-loan-handle-rc-callee-holder-write** ❌ W-Type: a callee given `h: &Rc[heap] S2` writes through the `&mut n` the payload holds, then reads through `h` (hole 6724, found by review)
+**R-loan-handle-rc-callee-holder-write** ❌ W-Type, R-Spawn: a callee given `h: &Rc[heap] S2` writes through the `&mut n` the payload holds, then reads through `h` (hole 6724, found by review)
 
-**R-loan-handle-rc-callee-store-then-write** ❌ W-Type: a callee stores `h: &Rc[heap] S2` through an `&mut` parameter, then writes through the payload's `&mut n` (hole 6724)
+**R-loan-handle-rc-callee-store-then-write** ❌ W-Type, R-Spawn: a callee stores `h: &Rc[heap] S2` through an `&mut` parameter, then writes through the payload's `&mut n` (hole 6724)
 
-**R-loan-handle-rc-clause-holder-write** ❌ W-Type: a clause given `h: &Rc[heap] S2` writes through the payload's `&mut n`, then reads through `h` (hole 6724)
+**R-loan-handle-rc-clause-holder-write** ❌ W-Type, R-Spawn: a clause given `h: &Rc[heap] S2` writes through the payload's `&mut n`, then reads through `h` (hole 6724)
 
 **R-loan-handle-rc-clone-holder-write** ❌ W-Type: a write through the `&mut n` an `Rc` clone made through `w = &b` holds, then a read through `w` (hole 6723)
 
@@ -9901,21 +9923,21 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **A-loan-received-clause-mm-read-first** ✅ value 0: R-loan-received-clause-mm's neighbour, `**v` read before the write (decision 7130)
 
-**A-loan-received-clause-mut-rc-untouched** ✅ value 2: A-loan-received-fn-mut-rc-untouched as a clause, whose exit now judges every stand-in below `x` as a function's does: the entry loan of `**x` it holds is the perform site's own (decision 7147)
+**R-loan-received-clause-mut-rc-untouched** ❌ R-Spawn: A-loan-received-fn-mut-rc-untouched as a clause, accepted until R-Spawn clause 15 judged each position: `poke`'s view writes `heap` through the `Rc`, and `S2.r: &mut Int` is a position not naming `heap` holding a borrow, so `&mut rb`'s origins, which reach `b: Rc[heap] S2`, are handed apart from `heap` (a precision loss, race-free; decision 14623)
 
 **R-loan-received-clause-mut-struct** ❌ R-Loan: a clause receiving `&mut S2` (`S2 { r: &mut Int }`) borrows `(*x).r` shared, writes through it, then reads through the borrow (hole 7133: G2)
 
 **A-loan-received-clause-mut-struct-read-first** ✅ value 0: R-loan-received-clause-mut-struct's neighbour, `**y` read before the write (decision 7130)
 
-**R-loan-received-clause-shared-rc** ❌ W-Type: a clause receiving `& &Rc[heap] S2` writes through the `&mut` the `Rc` holds, then reads it through `**x` (hole 7133: G5)
+**R-loan-received-clause-shared-rc** ❌ W-Type, R-Spawn: a clause receiving `& &Rc[heap] S2` writes through the `&mut` the `Rc` holds, then reads it through `**x` (hole 7133: G5)
 
-**A-loan-received-clause-shared-rc-read-only** ✅ value 4: R-loan-received-clause-shared-rc's neighbour, the handle's `&mut` only read (decision 7130)
+**R-loan-received-clause-shared-rc-read-only** ❌ R-Spawn: R-loan-received-clause-shared-rc's neighbour, the handle's `&mut` only read, accepted until R-Spawn clause 15 judged each position: the op's `S2.r: &mut Int` position holds a borrow and does not name the `heap` its view writes, so `&rb`'s origins, which reach `b: Rc[heap] S2`, are handed apart from it (a precision loss, race-free; decision 14623)
 
 **A-loan-received-clause-stand-in-read** ✅ value 5: R-loan-received-clause-stand-in-stored's neighbour, the borrow of what `(*x).a` points to held in a clause local and stored nowhere (decision 7148)
 
 **R-loan-received-clause-stand-in-stored** ❌ R-Loan: a clause stores in `(*x).b` a borrow of what `(*x).a` points to, a stand-in below its `&mut` parameter's referent; the perform site then writes through `s.a` and reads `s.b` (hole, decision 7148)
 
-**R-loan-received-closure-cb-byval-rc** ❌ W-Type: a closure handed to `app` receives by value an `S { h: &Rc[heap] S2 }`, writes through the `&mut` the `Rc` holds, then reads it through `x.h` (hole 7132: G4)
+**R-loan-received-closure-cb-byval-rc** ❌ W-Type, R-Spawn: a closure handed to `app` receives by value an `S { h: &Rc[heap] S2 }`, writes through the `&mut` the `Rc` holds, then reads it through `x.h` (hole 7132: G4)
 
 **A-loan-received-closure-cb-byval-rc-read-first** ✅ value 0: R-loan-received-closure-cb-byval-rc's neighbour, the closure reads the `Int` the `Rc`'s payload holds through `x.h`, then writes it in place
 
@@ -9927,11 +9949,11 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **A-loan-received-closure-handed-shared-reader** ✅ value 0: a closure handed to `run0` hands `x: &Rc[heap] S2` on to `rdx`, which only reads through the `&mut` the payload holds; `f` reads through `x` after (decision 7340)
 
-**R-loan-received-closure-handed-shared-writer** ❌ W-Type: A-loan-received-closure-handed-shared-reader with `rdx` writing through the `&mut` the payload holds; `f` reads through `x` after the closure ran (decision 7340)
+**R-loan-received-closure-handed-shared-writer** ❌ W-Type, R-Spawn: A-loan-received-closure-handed-shared-reader with `rdx` writing through the `&mut` the payload holds; `f` reads through `x` after the closure ran (decision 7340)
 
-**R-loan-received-closure-param-exit** ❌ W-Type: a closure literal handed to `app` takes `x: &mut &Rc[heap] S2` and writes through the `&mut` the `Rc` holds; `main` reads through `rb` after (decision 7263)
+**R-loan-received-closure-param-exit** ❌ W-Type, R-Spawn: a closure literal handed to `app` takes `x: &mut &Rc[heap] S2` and writes through the `&mut` the `Rc` holds; `main` reads through `rb` after (decision 7263)
 
-**R-loan-received-closure-param-exit-body-read** ❌ W-Type: R-loan-received-closure-param-exit's closure reads through `x` after its write; its body's report was the one R-Loan report of that loan, which its exit added no second report to (decisions 7269, 7339)
+**R-loan-received-closure-param-exit-body-read** ❌ W-Type, R-Spawn: R-loan-received-closure-param-exit's closure reads through `x` after its write; its body's report was the one R-Loan report of that loan, which its exit added no second report to (decisions 7269, 7339)
 
 **R-loan-received-dyn-byval-rc** ❌ W-Type: a `dyn` literal receiving by value an `S { h: &Rc[heap] S2 }` writes through the `&mut` the `Rc` holds, then reads it through `x.h` (hole 7132: G4)
 
@@ -9951,7 +9973,7 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **A-loan-received-fn-byval-mm-read-first** ✅ value 0: R-loan-received-fn-byval-mm's neighbour, `**v` read before the write (decision 7130)
 
-**R-loan-received-fn-byval-rc** ❌ W-Type: a function receiving by value an `S { h: &Rc[heap] S2 }` writes through the `&mut` the `Rc` holds, then reads it through the same shared `h` (hole 7132: G3)
+**R-loan-received-fn-byval-rc** ❌ W-Type, R-Spawn: a function receiving by value an `S { h: &Rc[heap] S2 }` writes through the `&mut` the `Rc` holds, then reads it through the same shared `h` (hole 7132: G3)
 
 **R-loan-received-fn-byval-struct** ❌ R-Loan: a function receiving by value an `S { h: &mut S2 }` borrows `(*x.h).r` shared, writes through it, then reads through the borrow (hole 7132: G3)
 
@@ -9965,15 +9987,15 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **A-loan-received-fn-mmm-read-only** ✅ value 4: R-loan-received-fn-mmm's neighbour, the `&mut` chain only read (decision 7130)
 
-**R-loan-received-fn-mut-rc** ❌ W-Type: a function receiving `&mut &Rc[heap] S2` writes through the `&mut` the `Rc` holds, then reads it through the same `*x` (hole 7132: G3)
+**R-loan-received-fn-mut-rc** ❌ W-Type, R-Spawn: a function receiving `&mut &Rc[heap] S2` writes through the `&mut` the `Rc` holds, then reads it through the same `*x` (hole 7132: G3)
 
 **A-loan-received-fn-mut-rc-read-only** ✅ value 4: R-loan-received-fn-mut-rc's neighbour, the handle's `&mut` only read (decision 7147)
 
 **A-loan-received-fn-mut-rc-untouched** ✅ value 0: a function that only declares `x: &mut &Rc[heap] S2` stores nothing through `x`; its entry took a loan of the shared position below it, the caller's own borrow `&b`, until decision 7770 deleted entry loans of shared positions (decision 7147)
 
-**R-loan-received-fn-mut-rc-written** ❌ W-Type: A-loan-received-fn-mut-rc-untouched whose `f` writes through the `&mut` the `Rc` holds and reads nothing after; `main` reads through `rb` after the call (decision 7147)
+**R-loan-received-fn-mut-rc-written** ❌ W-Type, R-Spawn: A-loan-received-fn-mut-rc-untouched whose `f` writes through the `&mut` the `Rc` holds and reads nothing after; `main` reads through `rb` after the call (decision 7147)
 
-**R-loan-received-fn-shared-rc** ❌ W-Type: a function receiving `& &Rc[heap] S2` writes through the `&mut` the `Rc` holds, then reads it through `**x` (hole 7132: G3)
+**R-loan-received-fn-shared-rc** ❌ W-Type, R-Spawn: a function receiving `& &Rc[heap] S2` writes through the `&mut` the `Rc` holds, then reads it through `**x` (hole 7132: G3)
 
 **A-loan-received-fn-shared-rc-handed-untouched** ✅ value 0: a function receiving `x: & &Rc[heap] S2` hands it on to a callee of the same signature that does nothing; the hand-on ended the entry loan of `**x` (R-Loan clause 15), which `f`'s caller ended itself as it handed `&rb` on (decision 7147), until decision 7770 deleted entry loans of shared positions
 
@@ -10009,19 +10031,19 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **R-loan-received-glue-rc** ❌ W-Type: drop glue writes through the `&mut` an `Rc` reached by its field `h: &Rc[heap] S2` holds, then reads it through `self.h` (hole 7134: G7)
 
-**R-loan-received-handle-byname-caller** ❌ W-Type: a closure handed on receives `&mut &Rc[heap] S2` and calls by name a closure writing through it, reading nothing after; its caller reads through `rb` after (hole 7250)
+**R-loan-received-handle-byname-caller** ❌ W-Type, R-Spawn: a closure handed on receives `&mut &Rc[heap] S2` and calls by name a closure writing through it, reading nothing after; its caller reads through `rb` after (hole 7250)
 
-**R-loan-received-handle-capture-reborrow-write** ❌ W-Type: in a closure, a shared reborrow `&*q` of a captured copy of the `&mut` an `&Rc[heap] S2` parameter's payload holds, read after a write spelled through the handle (found by mutation: `handle_reach`'s filter, decision 7335)
+**R-loan-received-handle-capture-reborrow-write** ❌ W-Type, R-Spawn: in a closure, a shared reborrow `&*q` of a captured copy of the `&mut` an `&Rc[heap] S2` parameter's payload holds, read after a write spelled through the handle (found by mutation: `handle_reach`'s filter, decision 7335)
 
-**R-loan-received-handle-child-caller** ❌ W-Type: a function receiving `&mut &Rc[heap] S2` calls a closure writing through it and reads nothing after; its caller reads through its own `rb` after the call (hole 7250)
+**R-loan-received-handle-child-caller** ❌ W-Type, R-Spawn: a function receiving `&mut &Rc[heap] S2` calls a closure writing through it and reads nothing after; its caller reads through its own `rb` after the call (hole 7250)
 
-**R-loan-received-handle-child-local-ref** ❌ W-Type: R-loan-received-handle-child-write with the closure and a `&Ref[r] S2` parameter (hole 7250)
+**R-loan-received-handle-child-local-ref** ❌ W-Type, R-Spawn: R-loan-received-handle-child-write with the closure and a `&Ref[r] S2` parameter (hole 7250)
 
-**R-loan-received-handle-child-nested** ❌ W-Type: a closure handed on receives `& &Rc[heap] S2` and calls a closure whose own closure writes through it, then reads it after the call (hole 7250)
+**R-loan-received-handle-child-nested** ❌ W-Type, R-Spawn: a closure handed on receives `& &Rc[heap] S2` and calls a closure whose own closure writes through it, then reads it after the call (hole 7250)
 
-**R-loan-received-handle-child-write** ❌ W-Type: a closure `f` calls writes through the `&mut` a function's `&Rc[heap] S2` parameter reaches, and the function reads it after the call (hole 7250, found by mutation: mutant 61180)
+**R-loan-received-handle-child-write** ❌ W-Type, R-Spawn: a closure `f` calls writes through the `&mut` a function's `&Rc[heap] S2` parameter reaches, and the function reads it after the call (hole 7250, found by mutation: mutant 61180)
 
-**R-loan-received-handle-child-write-only** ❌ W-Type: R-loan-received-handle-child-write with the read before the closure's call, where R-Loan's report was the child holding the loan its own start ended (precision boundary of decision 7250)
+**R-loan-received-handle-child-write-only** ❌ W-Type, R-Spawn: R-loan-received-handle-child-write with the read before the closure's call, where R-Loan's report was the child holding the loan its own start ended (precision boundary of decision 7250)
 
 **R-loan-received-handle-copy-array-replace** ❌ W-Type: a closure `f` calls copies the `&mut` an `&Rc[heap] S2` parameter's payload holds, to an `Array[1] Int`, and writes an element through the copy with `array_replace(&mut *q, 0usize, 5)`; the function reads the element through the parameter after the call (hole 7330)
 
@@ -10031,7 +10053,7 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **R-loan-received-handle-copy-child-holder** ❌ W-Type: a closure `f` calls hands a struct holding the `&mut` an `&Rc[heap] S2` parameter's payload holds, by value, to a callee that writes through it; the function reads through the parameter after the call (hole 7299)
 
-**R-loan-received-handle-copy-clause** ❌ W-Type: a clause copies the `&mut` its `&Rc[heap] S2` parameter's payload holds and writes through the copy, then reads through the parameter (hole 7299)
+**R-loan-received-handle-copy-clause** ❌ W-Type, R-Spawn: a clause copies the `&mut` its `&Rc[heap] S2` parameter's payload holds and writes through the copy, then reads through the parameter (hole 7299)
 
 **R-loan-received-handle-copy-dyn** ❌ W-Type: a `dyn` literal copies the `&mut` its `&Rc[heap] S2` parameter's payload holds and writes through the copy, then reads through the parameter (hole 7299)
 
@@ -10069,9 +10091,9 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **R-loan-received-handle-copy-write** ❌ W-Type: an `&mut` copied out of the payload of an `Rc` a function receives as `&Rc[heap] S2` is written, then read through the parameter (hole 7299, finding 7293)
 
-**R-loan-received-handle-handed-gen** ❌ W-Type: a closure writing through a `&Gen[r] S2` parameter's `&mut` is handed to a callee that calls it, then the function reads through the parameter (hole 7250)
+**R-loan-received-handle-handed-gen** ❌ W-Type, R-Spawn: a closure writing through a `&Gen[r] S2` parameter's `&mut` is handed to a callee that calls it, then the function reads through the parameter (hole 7250)
 
-**R-loan-received-handle-op-callback** ❌ W-Type: a clause receiving a by-value `SR { h: &Rc[heap] S2 }` hands an op a callback writing through `(*x.h).r`, then reads it (hole 7250)
+**R-loan-received-handle-op-callback** ❌ W-Type, R-Spawn: a clause receiving a by-value `SR { h: &Rc[heap] S2 }` hands an op a callback writing through `(*x.h).r`, then reads it (hole 7250)
 
 **R-loan-received-handle-store-le** ❌ W-Type: `store_le` writes through the `&mut Bytes` an `&Rc[heap] V` parameter's payload holds, spelled through the handle (`(*w).v`), and the function loads through the parameter after (found by mutation: `write_through_operand` → `()` survived, decision 7333)
 
@@ -10107,7 +10129,7 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **A-loan-received-recursive-generic-ref** ✅ value 1: a generic nested 24 deep in a parameter, each level holding a `Ref` to a borrow of its own instance (decision 7266)
 
-**R-loan-received-shared-mut-handle** ❌ W-Type: a function receives `& &mut Rc[heap] S2`, writes through the `&mut` the handle's payload holds, then reads it through the parameter (hole 7317, found by the depth matrix spikes/r7100-loan/depth/)
+**R-loan-received-shared-mut-handle** ❌ W-Type, R-Spawn: a function receives `& &mut Rc[heap] S2`, writes through the `&mut` the handle's payload holds, then reads it through the parameter (hole 7317, found by the depth matrix spikes/r7100-loan/depth/)
 
 **A-loan-received-shared-mut-handle-read** ✅ value 0: R-loan-received-shared-mut-handle's neighbour, the `&mut` the handle's payload holds reborrowed `&*` and only read, then read through the parameter
 
@@ -10165,7 +10187,7 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **A-loan-state-closure-handed-callee-reader** ✅ value 0: R-loan-state-closure-handed-callee-writer with `r1`, which only reads through the payload's `&mut`; the clause reads through `self.h` after (hole 7379)
 
-**R-loan-state-closure-handed-callee-writer** ❌ W-Type: a tail clause copies its state field `h: &Rc[heap] S2` and hands `run0` a closure handing the copy to `w1`, which writes through the payload's `&mut`; the clause reads through `self.h` after (hole 7379)
+**R-loan-state-closure-handed-callee-writer** ❌ W-Type, R-Spawn: a tail clause copies its state field `h: &Rc[heap] S2` and hands `run0` a closure handing the copy to `w1`, which writes through the payload's `&mut`; the clause reads through `self.h` after (hole 7379)
 
 **R-loan-state-closure-handed-field-deep-writer** ❌ W-Type: R-loan-state-closure-handed-callee-writer with the closure naming `self.h` itself and the write two calls down, `w2v` handing it to `w1v`, which hands the payload's `&mut` to `mzs1` (hole 7379)
 
@@ -10187,11 +10209,11 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **R-loan-state-frozen-field-ref-callee** ❌ W-Type: R-loan-state-frozen-field-handle-callee with a `Ref` handle, `h: &Ref[r] S2` (hole, decision 7369)
 
-**R-loan-state-handed-writer** ❌ W-Type: a tail clause borrows `&*(*self.h).r`, the target of the `&mut` an `Rc` payload reached through its state field `mut h: &Rc[heap] S2` holds, hands `self.h` to a callee that writes through it, then reads the borrow (hole 7374, a regression of the round: the pre-round base refused it)
+**R-loan-state-handed-writer** ❌ W-Type, R-Spawn: a tail clause borrows `&*(*self.h).r`, the target of the `&mut` an `Rc` payload reached through its state field `mut h: &Rc[heap] S2` holds, hands `self.h` to a callee that writes through it, then reads the borrow (hole 7374, a regression of the round: the pre-round base refused it)
 
-**R-loan-state-handed-writer-borrow** ❌ W-Type: R-loan-state-handed-writer handing `&self.h`, a borrow of the field, to a callee taking `& &Rc[heap] S2` (hole 7374)
+**R-loan-state-handed-writer-borrow** ❌ W-Type, R-Spawn: R-loan-state-handed-writer handing `&self.h`, a borrow of the field, to a callee taking `& &Rc[heap] S2` (hole 7374)
 
-**R-loan-state-handed-writer-ref** ❌ W-Type: R-loan-state-handed-writer over a `Ref` cell, `h: &Ref[r] S2` not declared `mut` (hole 7374)
+**R-loan-state-handed-writer-ref** ❌ W-Type, R-Spawn: R-loan-state-handed-writer over a `Ref` cell, `h: &Ref[r] S2` not declared `mut` (hole 7374)
 
 **R-loan-state-handle-deep** ❌ W-Type: two handles deep, `Rc[heap] Rc[heap] &mut &mut Int` in the handler's state, the `&mut x` two levels below the inner payload: `w = &mut ****self.m`, `p = &**self.m`, `*w = 5`, then `***p` (hole, decision 7359)
 
@@ -10375,9 +10397,9 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **R-type-frozen-mut-write** ❌ W-Type `**r = 5` with `r: &&mut Int`: an `&mut` reached through `&` is frozen
 
-**R-type-walk-backedge-rc-callee** ❌ W-Type: R-type-walk-backedge-ref-arg through an `Rc`, inside the callee: `rd(h: &X)` borrows `n` through `h` and the `Rc`, hands `h` to `wr`, which writes `n`, then reads (hole 7283)
+**R-type-walk-backedge-rc-callee** ❌ W-Type, R-Spawn: R-type-walk-backedge-ref-arg through an `Rc`, inside the callee: `rd(h: &X)` borrows `n` through `h` and the `Rc`, hands `h` to `wr`, which writes `n`, then reads (hole 7283)
 
-**R-type-walk-backedge-ref-arg** ❌ R-Loan, W-Type: a callee handed `w = &x1` writes `n` through the `&mut` of the `X` that `x1`'s `Ref` back edge leads to, under `p = &n`, read after (hole 7283, found by spike)
+**R-type-walk-backedge-ref-arg** ❌ R-Loan, W-Type, R-Spawn: a callee handed `w = &x1` writes `n` through the `&mut` of the `X` that `x1`'s `Ref` back edge leads to, under `p = &n`, read after (hole 7283, found by spike)
 
 **R-type-walk-backedge-ref-box** ❌ W-Type: R-type-walk-backedge-ref-arg two declarations around the cycle, the `&mut` in the second, pointing at a box the callee replaces: `p`, made through `w` into the old box, is read after it is destroyed (hole 7283)
 
@@ -10425,7 +10447,7 @@ Each `R-loan-shared-ends-mut-*` case is one route of the round's LoanAudit holes
 
 **R-handle-mut-loan-shared-after-mut-ref-in-ref** ❌ W-Type: R-loan-shared-ends-mut-ref-in-ref's former neighbour, the shared borrow taken after the `&mut`'s last use (decision 7200), which nothing observes: rejected all the same
 
-**R-handle-mut-loan-shared-reborrow-rc-in-rc-callee** ❌ W-Type: R-loan-shared-ends-mut-rc-in-rc-callee's former neighbour, the shared borrow a reborrow through the `&mut`, read before the write (decision 7200), which nothing observes: rejected all the same
+**R-handle-mut-loan-shared-reborrow-rc-in-rc-callee** ❌ W-Type, R-Spawn: R-loan-shared-ends-mut-rc-in-rc-callee's former neighbour, the shared borrow a reborrow through the `&mut`, read before the write (decision 7200), which nothing observes: rejected all the same
 
 **R-handle-mut-loan-shared-reborrow-rc-in-rc-replace** ❌ W-Type: R-loan-shared-ends-mut-rc-in-rc-replace's former neighbour, the shared borrow a reborrow through the `&mut`, read before the write (decision 7200), which nothing observes: rejected all the same
 
@@ -10617,7 +10639,7 @@ Each `R-loan-shared-ends-mut-*` case is one route of the round's LoanAudit holes
 
 **R-loan-shared-ends-mut-rc-in-rc** ❌ W-Type: `w = &b` of an `Rc` whose payload holds an `Rc` holding `&mut n`, `*(*(*w).c).r = 5`, then read through `w`: W-Type rejects the write through the `&mut n` held past two handles, read-only there (W-Type clause 15), and `w` is used after (hole H4, decision 7193; decisions 7180, 7200)
 
-**R-loan-shared-ends-mut-rc-in-rc-callee** ❌ W-Type: `peek(&b)` writing `*(*(*h).c).r` and reading it back, an `Rc` in an `Rc`: W-Type rejects the write through the `&mut n` held past two handles, read-only there (W-Type clause 15), and `peek` reads through `h` after (hole H4, decision 7193; decisions 7180, 7200)
+**R-loan-shared-ends-mut-rc-in-rc-callee** ❌ W-Type, R-Spawn: `peek(&b)` writing `*(*(*h).c).r` and reading it back, an `Rc` in an `Rc`: W-Type rejects the write through the `&mut n` held past two handles, read-only there (W-Type clause 15), and `peek` reads through `h` after (hole H4, decision 7193; decisions 7180, 7200)
 
 **R-loan-shared-ends-mut-rc-in-rc-read-n** ❌ R-Loan, W-Type: `s = &n` beside the `&mut n` an `Rc` in an `Rc` holds, written through `w = &b`: `s = &n`, taken while `b`'s payload chain holds `&mut n`, ends that `&mut` (clause 14), so every later use of `b` uses an ended loan (hole H4, decision 7193; decisions 7180, 7200)
 
@@ -11349,7 +11371,11 @@ Enums, variant construction, by-value and by-borrow `match` (W-Match), R-ShapeSt
 
 **A-take-apart-box-int** ✅ W-Match clause 3: a by-value `match` on a struct takes it apart, moving each field into its binder, so a non-copy field (a box) leaves an owned struct, which W-Move clause 3 refuses for `e.b`
 
-**R-take-apart-drop-glue** ❌ W-Move: a struct that declares `drop` is not taken apart, since its glue must run on the whole value (W-Move clause 3, as Rust's E0509)
+**A-take-apart-drop-glue** ✅ W-Move clause 3: taking apart a struct that declares `drop` runs no glue for it, each binder owning its field: here two `Int`s (value 3, trace `end` with no `drop`)
+
+**A-take-apart-drop-glue-fields** ✅ W-Move clause 3: a struct declaring `drop` taken apart hands each field's obligation to its binder, so a field with glue runs it where its binder is destroyed, and the struct's own glue never runs (value 5, trace `given, in`)
+
+**R-take-apart-drop-glue-wild** ❌ W-ExplicitDrop: taking apart a struct that declares `drop` skips only its own glue: a `_` over a field with glue still drops it, which `_` does not (W-ExplicitDrop clause 4)
 
 **A-take-apart-generic-box** ✅ W-Match clause 3: taking apart an instance of a generic struct binds each field at its type with the struct's type arguments substituted, as a variant's payloads are
 
@@ -11358,6 +11384,10 @@ Enums, variant construction, by-value and by-borrow `match` (W-Match), R-ShapeSt
 **A-take-apart-in-loop** ✅ W-Match clause 3 with W-Exit clause 8: a struct made in a loop body and taken apart there is consumed in the iteration that made it, so the back edge owes nothing
 
 **A-take-apart-linear** ✅ W-Match clause 3: taking apart a `linear` struct consumes it (R-Linear), leaving its fields to their binders: here two `Int`s, which owe nothing
+
+**R-take-apart-raw-glue** ❌ W-Move clause 3: outside `unsafe`, a struct that holds a raw pointer and declares `drop` is not taken apart: its glue alone destroys what its storage holds, which no binder owns
+
+**A-take-apart-raw-glue-unsafe** ✅ W-Move clause 3: inside `unsafe`, a struct that holds a raw pointer and declares `drop` is taken apart, and destroying what its storage holds is that code's obligation, met here by hand as `Buf`'s glue would (value 3)
 
 **R-take-apart-two-arms** ❌ W-Match: a `match` taking a struct apart has exactly one arm with one pattern (W-Match clause 3)
 
@@ -11649,7 +11679,7 @@ Type parameters `<T: bounds, …>` on `fn`, `struct`, `enum`, `effect` and `hand
 
 **R-generic-copy-per-instance** ❌ W-Move: a `copy` generic struct holding a non-bitcopy argument in a bare field is not bitcopy (R-Kinds clause 5), so `d = c` moves `c` and reading `c` afterwards uses a moved value
 
-**R-generic-copy-region-spawn** ❌ R-TypeBound, R-Spawn
+**R-generic-copy-region-spawn** ❌ R-TypeBound
 
 **A-generic-copy-shared-spawn** ✅ R-TypeBound
 
@@ -11741,9 +11771,9 @@ Type parameters `<T: bounds, …>` on `fn`, `struct`, `enum`, `effect` and `hand
 
 **R-generic-tracked-join-mismatch** ❌ W-Type
 
-**R-generic-tracked-peer** ❌ R-Home, R-RegionRef
+**R-generic-tracked-peer** ❌ R-Home, R-RegionRef, R-Spawn
 
-**R-generic-tracked-peer-own-region** ❌ R-RegionRef: R-generic-tracked-peer with every type naming the tracked arena: `main` makes it and lends it, so the callback's parameter is `Ref[t] PeerCell` and `T` is `Node[t]`, and `reg`'s generic `alloc_ref` still cannot show its glue reads no released peer
+**R-generic-tracked-peer-own-region** ❌ R-RegionRef, R-Spawn: R-generic-tracked-peer with every type naming the tracked arena: `main` makes it and lends it, so the callback's parameter is `Ref[t] PeerCell` and `T` is `Node[t]`, and `reg`'s generic `alloc_ref` still cannot show its glue reads no released peer
 
 **R-generic-ty-wf** ❌ W-Name, W-TypeArity, R-Kinds, R-TypeBound
 

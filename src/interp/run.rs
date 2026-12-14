@@ -637,6 +637,34 @@ fn main() -> Int {
         }
     }
 
+    /// A box a live raw allocation's slots still own when the run ends is the `unsafe` code's
+    /// obligation (decision 65): `Buf` taken apart inside `unsafe`, its storage left with two
+    /// boxes, is accepted. Taken apart outside `unsafe` it is W-Move (R-take-apart-raw-glue), and
+    /// a box no raw slot holds stays the checker's.
+    #[test]
+    fn a_box_left_in_raw_storage_is_the_unsafe_codes() {
+        let owes = |src: &str, checked: bool| {
+            let an = crate::Analysis::new("owes.w", src);
+            let idx = match checked {
+                true => an.accepted().expect("the program is accepted"),
+                false => an.unchecked_index().expect("the program parses"),
+            };
+            let prep = Prepared::new(&idx, "main");
+            let run = run_with(&idx, &prep, Limits::DEFAULT, Setup::of(Forced::Made(&[])));
+            let Ran::Path(RunResult::Violation(v)) = run.ran else {
+                panic!("the run ends in a violation");
+            };
+            assert_eq!(v.monitor, Monitor::ExplicitDrop);
+            v.owes
+        };
+        let apart = "    match v { Buf(d, l, c) => () };\n";
+        let src = include_str!("../../tests/corpus/reject/R-take-apart-raw-glue.w");
+        let inside = src.replace(apart, "    unsafe { match v { Buf(d, l, c) => () } };\n");
+        assert_eq!(owes(&inside, true), Obligation::Unsafe);
+        let lost = "struct P: forget { x: Int }\nfn main[a: Alloc]() -> Int { let b = new[a] P { x: 1 }; 0 }\n";
+        assert_eq!(owes(lost, false), Obligation::Checker);
+    }
+
     /// A run holds as many cells and objects as it ever has live at once, not one per local or
     /// copy it made (`Arena`): a loop of 20 000 iterations, each binding its counter, copying two
     /// arrays and a struct and calling a function that borrows one, ends with a handful of slots

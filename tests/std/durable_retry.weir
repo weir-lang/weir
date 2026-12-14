@@ -1,0 +1,83 @@
+// `std::durable`'s unsettled answers (std/durable.weir "What is journaled"): an answer holding a
+// `Retry` settles no step, and the op runs again at the same step. The payment service refuses
+// the charge twice and takes the third try; every try reaches it at step 1, the charge's, and
+// the journal ends as three records after its header, 184 bytes, the charge's holding its two
+// refused answers, 12 bytes each, ahead of its receipt. A second run, on the journal reopened,
+// replays the three, the refusals included, and reaches the service with nothing.
+use std::durable::{Durable, Journal, JournalFile, Retry, Workflow, open_journal};
+use std::error::{ErrorKind, ConnectionRefused};
+use std::fs::{Fs, Dir};
+use std::memfs::{MemFs, root};
+
+effect Shop {
+    once fn reserve(order: Int) -> Int;
+    once fn charge(cents: Int) -> Result<Int, Retry<ErrorKind>>;
+    once fn ship(reservation: Int, receipt: Int);
+}
+
+// A payment service outside the machine: it refuses as many more tries at the charge as
+// `refusals` says, and names each call and its step in the trace.
+handler Stripe(refusals: &Atomic<Int>): shared for Shop with Journal {
+    tail fn reserve(order) {
+        event(if Journal.key().step == 0 { "reserve at step 0" } else { "reserve elsewhere" });
+        500 +% order
+    }
+    tail fn charge(cents) {
+        let one = Journal.key().step == 1;
+        if self.refusals.fetch_sub(1, SeqCst) > 0 {
+            event(if one { "refused at step 1" } else { "refused elsewhere" });
+            Err(Retry { error: ConnectionRefused })
+        } else {
+            event(if one { "charged at step 1" } else { "charged elsewhere" });
+            Ok(1000 +% cents)
+        }
+    }
+    tail fn ship(_reservation, _receipt) {
+        event(if Journal.key().step == 2 { "ship at step 2" } else { "ship elsewhere" })
+    }
+}
+
+// The card charged in at most three tries.
+fn charged(cents: Int) -> Option<Int> with Shop {
+    for _try in 0..3 { if let Ok(receipt) = charge(cents) { return Some(receipt) } };
+    None
+}
+
+fn checkout(order: Int) -> Int with Shop {
+    let held = reserve(order);
+    let Some(receipt) = charged(1999) else { return -1 };
+    ship(held, receipt);
+    receipt
+}
+
+// One run of the workflow on the journal beneath `d`.
+fn run(d: &Dir, refusals: &Atomic<Int>) -> Int with
+    Fs,
+    Alloc {alloc: tail} portable,
+    Panic portable,
+{
+    let Ok(f) = open_journal(d, Workflow { id: 7 }) else { return -1 };
+    let r = with JournalFile(&f) {
+        with Stripe(refusals) { with Durable::<Shop> { checkout(17) } }
+    };
+    let _ = f.close();
+    r
+}
+
+fn main() -> Int with Alloc, Loopback, Panic {
+    let refusals = atomic(2);
+    let out = -1;
+    with MemFs(slots()) {
+        if let Ok(d) = root() {
+            let first = run(&d, &refusals);
+            event("again");
+            let second = run(&d, &refusals);
+            let size = d.metadata(&Workflow { id: 7 }.name()).map(|m| m.len()).unwrap_or(0);
+            if first == second && size == 184 { out = first }
+        }
+    };
+    out
+}
+
+//> outcome: value 2999
+//> trace: reserve at step 0, refused at step 1, refused at step 1, charged at step 1, ship at step 2, again

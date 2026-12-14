@@ -2,6 +2,7 @@
 
 pub mod budget;
 pub mod confine;
+pub mod cost;
 pub mod frame;
 pub mod llvm;
 pub mod lower;
@@ -348,6 +349,9 @@ pub struct BuildOpts<'a> {
     pub confine: bool,
     /// `--check-claims`: each claim tested where it would be stated (`ClaimMode`).
     pub claims: ClaimMode,
+    /// `--cost-report`: lowering notes what each instance costs (`cost::Report`); the IR is the
+    /// same.
+    pub cost: bool,
 }
 
 impl<'a> BuildOpts<'a> {
@@ -361,6 +365,7 @@ impl<'a> BuildOpts<'a> {
         libs: &[],
         confine: false,
         claims: ClaimMode::Stated,
+        cost: false,
     };
 
     /// The source positions the program's IR must carry for these options, if any.
@@ -424,6 +429,8 @@ pub struct EmitOpts<'a> {
     /// Hints on lowered units as if their user had written them (`HintAll`); `None` in every
     /// build.
     pub hint_all: Option<HintAll>,
+    /// Report what each instance costs (`Emitted::cost`), which changes no IR.
+    pub cost: bool,
 }
 
 /// Hints the native differentials put on a lowered program's units as if the user had written
@@ -490,6 +497,7 @@ impl<'a> EmitOpts<'a> {
             opt: OptLevel::O2,
             claims: ClaimMode::Stated,
             hint_all: None,
+            cost: false,
         }
     }
 
@@ -512,6 +520,7 @@ impl<'a> EmitOpts<'a> {
             opt: opts.opt,
             claims: opts.claims,
             hint_all: None,
+            cost: opts.cost,
         }
     }
 }
@@ -530,6 +539,8 @@ pub struct Emitted {
     pub authority: confine::Authority,
     pub demoted: Vec<budget::Demoted>,
     pub always: Vec<(String, String)>,
+    /// What each instance costs, when `EmitOpts::cost` asked.
+    pub cost: Option<cost::Report>,
 }
 
 /// An item with more native instances than this under one choice of its type arguments gets a
@@ -542,7 +553,7 @@ pub const INSTANCE_NOTE: usize = 64;
 
 /// Lowers an accepted program (`Analysis::accepted`) to textual LLVM IR.
 pub fn emit_llvm(prog: &Index<'_>, opts: EmitOpts<'_>) -> Result<Emitted, Outside> {
-    let mut mir = lower::lower(prog, opts.sources, opts.entry.unwrap_or("main"))?;
+    let mut mir = lower::lower(prog, opts.sources, opts.entry.unwrap_or("main"), opts.cost)?;
     if let Some(all) = opts.hint_all {
         all.mark(&mut mir);
     }
@@ -569,6 +580,10 @@ pub fn emit_llvm(prog: &Index<'_>, opts: EmitOpts<'_>) -> Result<Emitted, Outsid
             .map(|o| (o.sym.clone(), o.item.clone()))
             .collect();
     }
+    let cost = (mir.cost.take()).map(|c| {
+        let file = opts.sources.name(FileId::ENTRY);
+        cost::report(&mir, &c, (opts.sources, opts.isa.cpu_features()), file)
+    });
     let pars = std::mem::take(&mut mir.pars);
     let instances = std::mem::take(&mut mir.instances);
     let reached = std::mem::take(&mut mir.reached);
@@ -588,6 +603,7 @@ pub fn emit_llvm(prog: &Index<'_>, opts: EmitOpts<'_>) -> Result<Emitted, Outsid
         authority: mir.authority,
         demoted,
         always,
+        cost,
     })
 }
 
@@ -603,6 +619,7 @@ pub struct Built {
     pub demoted: Vec<budget::Demoted>,
     pub isa: Isa,
     pub clang: String,
+    pub cost: Option<cost::Report>,
 }
 
 /// Compiles `prog`, whose source map is `sources`, to a native executable at `out_path` using
@@ -629,6 +646,7 @@ pub fn build_executable(
         demoted: emitted.demoted,
         isa,
         clang,
+        cost: emitted.cost,
     })
 }
 

@@ -275,6 +275,7 @@ impl<'p> FnBuilder<'_, '_, 'p> {
                 };
                 let (n, lane) = vector_shape(&ty)
                     .ok_or_else(|| outside(format_args!("`{}` of a `{ty}`", op.name()), span))?;
+                self.note_bounds(cap.is_some(), span);
                 if let Some(cap) = &cap {
                     self.vector_bounds(cap, i.clone(), len, n, span)?;
                 }

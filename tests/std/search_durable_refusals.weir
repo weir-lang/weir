@@ -1,0 +1,158 @@
+// `std::durable` replays a step's refused answers (std/durable.weir "Refused answers are
+// replayed"; tests/std.rs `SEARCHED_WORLDS`): a workflow that counts its tries at the charge and
+// ships with that count takes the same path on every run. The payment service refuses the first
+// two tries and takes the third; under `Search(2)` the machine crashes after any change to its
+// disk, losing, keeping or tearing what was not synced, or loses power as a wait between tries
+// begins or ends, and each boot runs the workflow over from its journal. On every history no run
+// halts, each side effect is made once, every shipment the service sees carries one count, the
+// count of the run whose charge was journaled (`seen` counts each run's tries), and the
+// workflow's answer, replayed or not, is that count: 3 when the record of the charge kept its
+// two refusals, fewer only when a crash lost them before the record existed, where the next run's
+// tries are its own.
+use std::sim::{disk_world, Disk, Draws};
+use std::memfs::{MemTree, root};
+use std::durable::{Durable, Journal, JournalFile, Key, Retry, Workflow, open_journal};
+use std::error::{ErrorKind, TimedOut};
+use std::rand::{Draw};
+
+effect Shop default portable migrates cross {
+    once fn reserve(order: Int) -> Int;
+    once fn charge(cents: Int) -> Result<Int, Retry<ErrorKind>>;
+    once fn ship(reservation: Int, tries: Int);
+}
+
+effect Backoff default portable migrates cross {
+    once fn wait(d: Int);
+}
+
+// What the service saw: the refusals still to come, a bit for each step whose side effect it
+// made, the charge tries of this run, the tries of the run whose charge it took last, the count
+// the shipments carried (0 before the first) and how many ops came at another key, at a step
+// the workflow had gone past or, for a shipment, with another count.
+struct Ledger {
+    high: Atomic<Int>,
+    refusals: Atomic<Int>,
+    made: Atomic<Int>,
+    seen: Atomic<Int>,
+    took: Atomic<Int>,
+    shipped: Atomic<Int>,
+    wrong: Atomic<Int>,
+}
+
+fn serve(l: &Ledger, k: Key, step: Int, refused: Bool) {
+    if k.workflow.id != 9 || k.step != step || k.step < l.high.load(SeqCst) {
+        let _ = l.wrong.fetch_add(1, SeqCst);
+    };
+    l.high.store(k.step, SeqCst);
+    if !refused {
+        let bit = 1;
+        for _ in 0..step { bit *%= 2 };
+        let _ = l.made.fetch_or(bit, SeqCst);
+    }
+}
+
+handler Services(l: &Ledger): shared for Shop with Journal {
+    tail fn reserve(order) {
+        serve(self.l, Journal.key(), 0, false);
+        500 +% order
+    }
+    tail fn charge(cents) {
+        let tries = self.l.seen.fetch_add(1, SeqCst) +% 1;
+        let refused = self.l.refusals.fetch_sub(1, SeqCst) > 0;
+        serve(self.l, Journal.key(), 1, refused);
+        if refused {
+            Err(Retry { error: TimedOut })
+        } else {
+            self.l.took.store(tries, SeqCst);
+            Ok(1000 +% cents)
+        }
+    }
+    tail fn ship(_reservation, tries) {
+        serve(self.l, Journal.key(), 2, false);
+        let before = self.l.shipped.swap(tries, SeqCst);
+        if before != 0 && before != tries {
+            let _ = self.l.wrong.fetch_add(1, SeqCst);
+        }
+    }
+}
+
+const CUT: Int = -2;
+
+// The waits between tries; the power may be cut as a wait begins or as it ends.
+handler Waits: shared for Backoff -> Int with Draw {
+    fn wait(_d) cont k {
+        if Draw.fault(1) {
+            cancel k;
+            CUT
+        } else if Draw.fault(1) {
+            cancel k;
+            CUT
+        } else {
+            resume k(())
+        }
+    }
+}
+
+// The review's workflow: the count of tries at the charge reaches a journaled op.
+fn checkout(order: Int) -> Int with Shop, Backoff {
+    let held = reserve(order);
+    let tries = 1;
+    let pause = 100;
+    while let Err(_) = charge(1999) {
+        wait(pause);
+        pause *%= 2;
+        tries +%= 1
+    };
+    ship(held, tries);
+    tries
+}
+
+fn run(l: &Ledger) -> Int with
+    MemTree,
+    Draw portable,
+    Alloc {alloc: tail} portable,
+    Panic portable,
+{
+    l.seen.store(0, SeqCst);
+    let Ok(d) = root() else { return -1 };
+    let Ok(f) = open_journal(&d, Workflow { id: 9 }) else { return -1 };
+    let r = with Waits {
+        with JournalFile(&f) { with Services(l) { with Durable::<Shop> { checkout(17) } } }
+    };
+    let _ = f.close();
+    r
+}
+
+// The machine, booted again after each power cut.
+fn boot(l: &Ledger) -> Int with
+    MemTree,
+    Draw portable,
+    Alloc {alloc: tail} portable,
+    Panic portable,
+{
+    let r = run(l);
+    while r == CUT { r = run(l) };
+    r
+}
+
+fn main() -> Int with Alloc, Loopback, Panic {
+    let l = Ledger {
+        high: atomic(0),
+        refusals: atomic(2),
+        made: atomic(0),
+        seen: atomic(0),
+        took: atomic(0),
+        shipped: atomic(0),
+        wrong: atomic(0),
+    };
+    let r = disk_world(
+        Draws::Search(2),
+        Disk { fail: 0, short: 0, full: 0, crash: 1 },
+        || boot(&l),
+    );
+    let right = l.wrong.load(SeqCst) == 0 && l.made.load(SeqCst) == 7;
+    if right && r == l.shipped.load(SeqCst) && r == l.took.load(SeqCst) { r } else { -1 }
+}
+
+//> outcome: value 3
+//> trace:

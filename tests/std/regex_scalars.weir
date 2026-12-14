@@ -14,7 +14,7 @@
 use std::buf::{Buf};
 use std::bytes::{parse_usize, range};
 use std::env::{arg};
-use std::regex::{NulCut, Regex};
+use std::regex::{Cache, NulCut, Regex};
 use std::scan::{find};
 use std::string::{println};
 use std::test::{assert_eq};
@@ -114,22 +114,22 @@ fn naive_from(hay: &[u8], from: usize, lits: &Buf<Buf<u8>>) -> Option<(usize, us
 const CUT_LEN: usize = 320;
 
 // A cut walk's first pull over `hay` from `from`, and where the walk says the cut is.
-fn cut(re: &mut Regex, hay: &[u8], from: usize) -> (Option<usize>, usize) {
+fn cut(re: &Regex, cache: &mut Cache, hay: &[u8], from: usize) -> (Option<usize>, usize) {
     let w = NulCut::new();
-    let e = w.shortest_match_at(re, hay, from);
+    let e = w.shortest_match_at(re, cache, hay, from);
     (e, w.first_nul(hay, from))
 }
 
 // Whether the cut walk of the pattern of `lits` answers, from `from`, the end of the leftmost
 // literal of `hay` cut at its first NUL byte from there (`find`), and that NUL.
-fn cut_right(re: &mut Regex, hay: &[u8], from: usize, lits: &Buf<Buf<u8>>) -> Bool {
+fn cut_right(re: &Regex, cache: &mut Cache, hay: &[u8], from: usize, lits: &Buf<Buf<u8>>) -> Bool {
     let q = find(hay, from, 0);
     let text = if q <= hay.len() { &hay[..q] } else { hay };
     let want = match naive_from(text, from, lits) {
         Some((_, e)) => Some(e),
         None => None,
     };
-    cut(re, hay, from) == (want, q)
+    cut(re, cache, hay, from) == (want, q)
 }
 
 // Where the cut searches put a NUL byte in `n` bytes whose match is `s..e`, place `k` of
@@ -214,10 +214,11 @@ fn searches(
         push_escape(&mut p, us[k]);
     }
     let Ok(re) = Regex::new(p.as_bytes()) else { return (1, 1) };
+    let cache = re.cache();
     let bad: usize = 0;
     for j in 0..offs.len() {
         let h = haystack(fill, x, offs[j], 160);
-        let got = match re.find(h.as_bytes()) {
+        let got = match re.find(&mut cache, h.as_bytes()) {
             Some(m) => Some((m.start(), m.end())),
             None => None,
         };
@@ -232,7 +233,7 @@ fn searches(
             let k = (u ^ (u >> 5)) *% 7 +% j *% 5 +% t *% 6;
             let h2 = with_nul(long.as_bytes(), nul_place(s, e, long.len(), k));
             let from = if t == 1 && s >= 3 { s - 3 } else { 0 };
-            if !cut_right(&mut re, h2.as_bytes(), from, lits) { bad +%= 1 };
+            if !cut_right(&re, &mut cache, h2.as_bytes(), from, lits) { bad +%= 1 };
         }
     }
     (offs.len() *% (1 +% cuts), bad)
@@ -327,26 +328,29 @@ fn dots(n: usize, lit: &[u8], at: usize, nul: usize) -> Buf<u8> with Alloc {
 #[test]
 fn a_cut_search_ends_at_the_first_nul() with Alloc, Panic {
     let Ok(re) = Regex::new(b"PM_SUSPEND_MAX") else { Panic.panic("does not compile") };
+    let c = re.cache();
     let lit = b"PM_SUSPEND_MAX";
-    assert_eq(cut(&mut re, dots(300, lit, 200, 150).as_bytes(), 0), (None, 150));
-    assert_eq(cut(&mut re, dots(300, lit, 200, 214).as_bytes(), 0), (Some(214), 214));
-    assert_eq(cut(&mut re, dots(300, lit, 200, 3).as_bytes(), 4), (Some(214), 300));
-    assert_eq(cut(&mut re, dots(300, b"", 0, 299).as_bytes(), 0), (None, 299));
-    assert_eq(cut(&mut re, dots(300, b"", 0, 300).as_bytes(), 0), (None, 300));
+    assert_eq(cut(&re, &mut c, dots(300, lit, 200, 150).as_bytes(), 0), (None, 150));
+    assert_eq(cut(&re, &mut c, dots(300, lit, 200, 214).as_bytes(), 0), (Some(214), 214));
+    assert_eq(cut(&re, &mut c, dots(300, lit, 200, 3).as_bytes(), 4), (Some(214), 300));
+    assert_eq(cut(&re, &mut c, dots(300, b"", 0, 299).as_bytes(), 0), (None, 299));
+    assert_eq(cut(&re, &mut c, dots(300, b"", 0, 300).as_bytes(), 0), (None, 300));
     let Ok(one) = Regex::new(b"x") else { Panic.panic("does not compile") };
-    assert_eq(cut(&mut one, dots(80, b"x", 70, 69).as_bytes(), 0), (None, 69));
-    assert_eq(cut(&mut one, dots(80, b"x", 70, 71).as_bytes(), 0), (Some(71), 71));
+    let c1 = one.cache();
+    assert_eq(cut(&one, &mut c1, dots(80, b"x", 70, 69).as_bytes(), 0), (None, 69));
+    assert_eq(cut(&one, &mut c1, dots(80, b"x", 70, 71).as_bytes(), 0), (Some(71), 71));
 }
 
 // A search the lazy DFA confirms reads the haystack cut: no match past the NUL, `$` at it.
 #[test]
 fn a_search_by_the_dfa_reads_the_cut_text() with Alloc, Panic {
     let Ok(re) = Regex::new(b"\\bPM_[A-Z]+") else { Panic.panic("does not compile") };
-    assert_eq(cut(&mut re, dots(300, b"PM_SUSPEND_MAX", 200, 150).as_bytes(), 0), (None, 150));
+    let hay = dots(300, b"PM_SUSPEND_MAX", 200, 150);
+    assert_eq(cut(&re, &mut re.cache(), hay.as_bytes(), 0), (None, 150));
     let Ok(end) = Regex::new(b"(?m)b$") else { Panic.panic("does not compile") };
-    assert_eq(cut(&mut end, b"ab\x00b\n", 0), (Some(2), 2));
+    assert_eq(cut(&end, &mut end.cache(), b"ab\x00b\n", 0), (Some(2), 2));
     let Ok(nul) = Regex::new(b"a\\x00b") else { Panic.panic("does not compile") };
-    assert_eq(cut(&mut nul, b"..a\x00b..", 0), (None, 3));
+    assert_eq(cut(&nul, &mut nul.cache(), b"..a\x00b..", 0), (None, 3));
 }
 
 // A walk of the literal `lit` at 390 of 400 dots, with a NUL at each `q` of `qs` and a second
@@ -354,17 +358,18 @@ fn a_search_by_the_dfa_reads_the_cut_text() with Alloc, Panic {
 // and its tail (a NUL that a round's last byte holds, or two in one round).
 fn first_nul_everywhere(pattern: &[u8], lit: &[u8], qs: &[(usize, usize)]) with Alloc, Panic {
     let Ok(re) = Regex::new(pattern) else { Panic.panic("does not compile") };
+    let c = re.cache();
     let h = dots(400, lit, 390, 400);
     for r in qs {
         for q in r.0..r.1 {
             h[q] = 0;
             if q + 5 < 390 { h[q + 5] = 0 };
-            assert_eq(cut(&mut re, h.as_bytes(), 0), (None, q));
+            assert_eq(cut(&re, &mut c, h.as_bytes(), 0), (None, q));
             h[q] = b'.';
             if q + 5 < 390 { h[q + 5] = b'.' };
         }
     }
-    assert_eq(cut(&mut re, h.as_bytes(), 0), (Some(390 + lit.len()), 400));
+    assert_eq(cut(&re, &mut c, h.as_bytes(), 0), (Some(390 + lit.len()), 400));
 }
 
 // The pair: every offset of its second and third rounds and its tail.
@@ -395,6 +400,7 @@ fn teddy_meets_the_first_nul_in_any_round() with Alloc, Panic {
 // no cut, so a pull after it still stops at the first NUL.
 fn walk_keeps_its_cut(pattern: &[u8], lit: &[u8]) with Alloc, Panic {
     let Ok(re) = Regex::new(pattern) else { Panic.panic("does not compile") };
+    let c = re.cache();
     let k = lit.len();
     let h: Buf<u8> = Buf::new();
     let parts: [&[u8]; 9] = [lit, b".", lit, b".", lit, b"\x00", lit, b".\x00", lit];
@@ -404,7 +410,7 @@ fn walk_keeps_its_cut(pattern: &[u8], lit: &[u8]) with Alloc, Panic {
     let w = NulCut::new();
     assert_eq(w.first_nul(hay, cut +% 1), second);
     let (pulled, at) = (0usize, 0usize);
-    while let Some(e) = w.shortest_match_at(&mut re, hay, at) {
+    while let Some(e) = w.shortest_match_at(&re, &mut c, hay, at) {
         pulled +%= 1;
         assert_eq(e, pulled * k +% pulled -% 1);
         at = e
@@ -413,9 +419,9 @@ fn walk_keeps_its_cut(pattern: &[u8], lit: &[u8]) with Alloc, Panic {
     assert_eq(w.first_nul(hay, cut +% 1), second);
     assert_eq(w.first_nul(hay, 0), cut);
     assert_eq(w.first_nul(hay, k), cut);
-    assert_eq(w.shortest_match_at(&mut re, hay, cut), None);
+    assert_eq(w.shortest_match_at(&re, &mut c, hay, cut), None);
     let past = NulCut::new();
-    assert_eq(past.shortest_match_at(&mut re, hay, cut +% 1), Some(cut +% 1 +% k));
+    assert_eq(past.shortest_match_at(&re, &mut c, hay, cut +% 1), Some(cut +% 1 +% k));
     assert_eq(past.first_nul(hay, 0), cut)
 }
 
@@ -426,10 +432,10 @@ fn a_walk_of_many_pulls_keeps_its_cut() with Alloc, Panic {
 }
 
 // How many pulls a walk of `re` over `hay` makes from 0, each from the last match's end.
-fn pulls(re: &mut Regex, hay: &[u8]) -> usize {
+fn pulls(re: &Regex, cache: &mut Cache, hay: &[u8]) -> usize {
     let w = NulCut::new();
     let (n, at) = (0usize, 0usize);
-    while let Some(e) = w.shortest_match_at(re, hay, at) {
+    while let Some(e) = w.shortest_match_at(re, cache, hay, at) {
         n +%= 1;
         at = e
     };
@@ -442,11 +448,12 @@ fn pulls(re: &mut Regex, hay: &[u8]) -> usize {
 #[test]
 fn a_walk_finds_the_cut_once() with Alloc, Panic {
     let Ok(re) = Regex::new(b"x") else { Panic.panic("does not compile") };
+    let c = re.cache();
     let sizes: [usize; 2] = [1000, 2000];
     for n in &sizes {
         let h: Buf<u8> = Buf::new();
         for _ in 0..*n { h.extend_from_bytes(b".x") };
-        assert_eq(pulls(&mut re, h.as_bytes()), *n)
+        assert_eq(pulls(&re, &mut c, h.as_bytes()), *n)
     }
 }
 

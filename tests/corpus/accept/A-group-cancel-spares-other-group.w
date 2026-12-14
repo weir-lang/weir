@@ -62,9 +62,9 @@ handler Scope[t: Tasks portable migrates cross](g: Group) for Fork shared cross 
     finally { t.join(&self.g); t.close(self.g) }
 }
 // --- case ---
-// The fourth reading's kill program for `slot_group_cancel`'s parked sweep. The second group's `stop` op cancels its own group from one of its tasks; the outcomes are 1, or 0 where the cancel ran before the first task parked.
+// The fourth reading's kill program for `slot_group_cancel`'s parked sweep. The second group's `stop` op cancels its own group from one of its tasks; the outcome is 1 on every path: where the cancel runs before the first task parks, the clause's park readies that task at once (decision 14671), and it sees the flag.
 //~ OUTCOME value 1
-//~ OUTCOMES value 0 | value 1
+//~ OUTCOMES value 1
 fn main[th: Threads, al: Alloc]() -> Int {
     let out = atomic(0);
     with t = Exec[th](slots[al]()) {

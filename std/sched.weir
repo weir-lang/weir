@@ -98,7 +98,11 @@ pub fn slot_new<T>(s: &mut Slots<T, once>) -> Waker;
 /// (R-ContCapture clause 3), the clause's `cont k` or one the table handed out. Halts when `w`
 /// is already used (parked under, or spent by an earlier park) or names another table. A
 /// parked continuation is seen by [`slot_parked`] and [`slot_take_parked`], which an executor's
-/// `finally` uses to cancel what no wake will reach.
+/// `finally` uses to cancel what no wake will reach. A task of a group [`slot_group_cancel`]
+/// cancelled that a clause parks is readied at once, as the cancel readies one parked before
+/// it, so a cancel that lands between the clause's [`slot_group_cancelled`] test and its park
+/// is not lost; one a `finally` parks, taken from the table, is parked as any other (R-Device
+/// clause 15).
 #[builtin]
 pub fn slot_park<T>(s: &mut Slots<T, once>, w: Waker, k: Cont<T, once>);
 
@@ -320,6 +324,10 @@ pub fn slot_group<T>(s: &mut Slots<T, once>) -> Group;
 /// Parks the clause's own continuation `k` until the group `g` counts no task, then readies it,
 /// acquiring what the tasks' ends released: a fork-join's wait (`Tasks`' `join`).
 ///
+/// When `k` is a task of a cancelled group and the join parks (a task of `g` is still
+/// running), `g` is cancelled as by [`slot_group_cancel`]; a join readied at once cancels
+/// nothing.
+///
 /// In a `linear` or `once` clause (not `finally`) of a `cross` handler with one `Slots` field;
 /// `k` is the clause's `cont k` binder (a `linear` one fits a `once` table). Halts when `g` is
 /// of another table and when the parked join is cancelled; a second parked join of `g`, or a
@@ -338,7 +346,9 @@ pub fn slot_group_close<T>(s: &mut Slots<T, once>, g: Group);
 
 /// Kills the tasks of group `g` as [`slot_kill`] does a label's: readies those parked,
 /// requests the cancellation of their in-flight entries, and marks the group cancelled for
-/// [`slot_group_cancelled`].
+/// [`slot_group_cancelled`]. So too, transitively, each group whose join is parked by a task of
+/// a group it cancels, and each group a task of a cancelled group parks a join of later
+/// ([`slot_group_join`]): a cancel of a scope reaches the scopes its tasks wait at the exit of.
 ///
 /// In a clause or `finally` of a `cross` handler with one `Slots` field (R-Device clause 15).
 #[builtin]
@@ -410,7 +420,9 @@ pub fn drop_empty<T>(q: Queue<T, once>);
 /// device, or `Loopback`, the simulated network on every backend. The perform site's buffers
 /// are lent to the device until the completion, and the clause may not touch them after the
 /// submit (R-Device clauses 3, 4). While in flight, `slot_wake(w)` answers `false` and
-/// [`slot_take_parked`] skips `k`, except under `op_park_timeout` (R-Device clause 6). Halts
+/// [`slot_take_parked`] skips `k`, except under `op_park_timeout` (R-Device clause 6). The op of
+/// a task of a group [`slot_group_cancel`] cancelled is asked to cancel at once, as
+/// [`slot_cancel`] asks (R-Device clause 15). Halts
 /// when `w` is used or parked; a notified `w` drops its notification. `op_now`,
 /// `op_realtime` and `op_getrandom` are not submitted (R-Device clause 9).
 #[builtin]

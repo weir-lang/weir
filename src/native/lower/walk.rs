@@ -35,6 +35,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             terminal: false,
         });
         let res = self.lower_block(body, Some(&ret))?;
+        self.refuse_outer_move(body.span, "a binding")?;
         let ret_reach = self.ret_exit.as_ref().is_some_and(|r| r.reach);
         match res {
             Some(op) => {
@@ -540,26 +541,44 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
                 let else_bb = self.new_block();
                 let join_bb = self.new_block();
                 self.branch(cop, then_bb, else_bb);
+                let owners = self.owners_mark();
                 self.cur = Some(then_bb);
                 let Lowered {
-                    op: top, ty: tty, ..
+                    op: top,
+                    ty: tty,
+                    region_id: trid,
+                    ..
                 } = self.lower_block_typed(then_b, expected)?;
                 let then_end = self.cur;
+                self.restore_moved_owners(&owners);
 
                 self.cur = Some(else_bb);
                 let Lowered {
-                    op: eop, ty: ety, ..
+                    op: eop,
+                    ty: ety,
+                    region_id: erid,
+                    ..
                 } = self.lower_block_typed(else_b, expected)?;
                 let else_end = self.cur;
+                self.restore_moved_owners(&owners);
 
                 let res_ty = match (&tty, &ety) {
                     (Ty::Never, o) | (o, Ty::Never) => o.clone(),
                     (_, Ty::Fixed(it)) => Ty::Fixed(*it),
                     (a, _) => a.clone(),
                 };
+                // An owner either branch gives is in the region both give (R-Owner clause 1).
+                let region_id = match (then_end, else_end) {
+                    (Some(_), Some(_)) => trid.filter(|t| erid.as_ref() == Some(t)),
+                    (Some(_), None) => trid,
+                    (None, _) => erid,
+                };
                 let arms = vec![(then_end, top), (else_end, eop)];
                 let res = self.join_arms(arms, &res_ty, join_bb, span)?;
-                Ok(Lowered::of(res, res_ty))
+                Ok(Lowered {
+                    region_id: region_id.filter(|_| res.is_some()),
+                    ..Lowered::of(res, res_ty)
+                })
             }
             ExprKind::Loop(label, body) => {
                 let hdr_bb = self.new_block();
@@ -1008,12 +1027,13 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
                     };
                     let var_ty = exp_ty.unwrap_or(inferred_ty);
                     let mty = self.cx.mir_ty(&var_ty, init.span)?;
-                    let lid = self.temp_local(mty, Rvalue::Use(op));
-                    // A new owner binds a fresh region; a borrow of an owner, through any number
-                    // of borrows (`let m = &mut a`, `let m = &mut p` with `p: &Tracked`), names
+                    // A moved owner keeps its region, whose owner is now this binding; a new
+                    // owner binds a fresh region; a borrow of an owner, through any number of
+                    // borrows (`let m = &mut a`, `let m = &mut p` with `p: &Tracked`), names
                     // the region its checked type's brand names (R-Home clause 6).
                     let rid = r_id.or_else(|| match &var_ty {
-                        Ty::Owner(..) => Some(self.fresh_region(name)),
+                        Ty::Owner(..) => (self.moved_owner_region(init, &var_ty))
+                            .or_else(|| Some(self.fresh_region(name))),
                         Ty::Borrow(..) if matches!(under_borrows(&var_ty), Ty::Owner(..)) => {
                             let checked = self.cx.idx.let_ty(init)?;
                             self.checker_ty(checked).owner_brand().map(str::to_string)
@@ -1025,7 +1045,13 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
                     {
                         self.checker_regions.insert(c.to_string(), r.clone());
                     }
+                    if let Some(cell) = self.moved_pool_cell(init, &var_ty, rid.as_deref()) {
+                        self.bind_in_cell(name, cell, op, var_ty, rid);
+                        continue;
+                    }
+                    let lid = self.temp_local(mty, Rvalue::Use(op));
                     self.bind_var(name, lid, var_ty, rid, clos);
+                    self.refuse_outer_move(init.span, &format!("`{name}`"))?;
                 }
                 Stmt::Expr(e) => {
                     let Lowered { op, ty, .. } = self.lower_expr_full(e, None)?;
@@ -1036,20 +1062,24 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
                 }
             }
         }
-        let (res, ty, closure) = if self.cur.is_none() {
-            (None, Ty::Never, None)
+        let (res, ty, region_id, closure) = if self.cur.is_none() {
+            (None, Ty::Never, None, None)
         } else if let Some(tail) = &b.tail {
             let Lowered {
-                op, ty, closure, ..
+                op,
+                ty,
+                region_id,
+                closure,
             } = self.lower_expr_full(tail, expected)?;
-            (op, ty, closure)
+            (op, ty, region_id, closure)
         } else {
-            (Some(Operand::Unit), Ty::Unit, None)
+            (Some(Operand::Unit), Ty::Unit, None, None)
         };
+        // An owner the block gives keeps its region (R-Owner clause 1).
         Ok(Lowered {
             op: self.end_scope(res)?,
             ty,
-            region_id: None,
+            region_id,
             closure,
         })
     }
@@ -1633,7 +1663,9 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
 
         let mut arm_results: Vec<(Option<BlockId>, Option<Operand>, Ty)> =
             Vec::with_capacity(arms.len());
+        let owners = self.owners_mark();
         for (a, bb) in arm_bbs {
+            self.restore_moved_owners(&owners);
             self.cur = Some(bb);
             self.scopes.push(Vec::new());
             // An arm with several variants binds only `_`.
@@ -1696,8 +1728,15 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
                         }
                         MatchMode::Value => {
                             let blid = self.temp_local(fmty, Rvalue::Use(Operand::Place(place)));
-                            let rid = matches!(ft, Ty::Owner(..)).then(|| self.fresh_region(bname));
+                            // An owned struct's owner field, taken out, owns the struct's home
+                            // still (R-Home clause 15, R-Owner clause 1).
+                            let rid = matches!(ft, Ty::Owner(..)).then(|| {
+                                (home.as_deref().map(str::to_string))
+                                    .filter(|h| strukt.is_some() && self.owner_bound(&ft, h))
+                                    .unwrap_or_else(|| self.fresh_region(bname))
+                            });
                             self.bind_var(bname, blid, ft, rid, None);
+                            self.refuse_outer_move(a.body.span, &format!("`{bname}`"))?;
                         }
                     }
                 }
@@ -1708,6 +1747,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             let aop = self.end_scope(aop)?;
             arm_results.push((self.cur, aop, aty));
         }
+        self.restore_moved_owners(&owners);
 
         let mut res_ty = Ty::Never;
         for (_, _, aty) in &arm_results {
@@ -1736,7 +1776,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
 
 /// Payload `i` of variant `(decl, layout)` of the enum value at `scrut`, and its type under the
 /// enum's type arguments `sub` in `home`.
-fn payload_place(
+pub(super) fn payload_place(
     scrut: &Place,
     (decl, layout): (&VariantDecl, &VariantLayout),
     sub: &[(String, Ty)],

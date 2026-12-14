@@ -47,18 +47,98 @@ fn std_interfaces_only(prog: &Program) -> bool {
 /// R-Spawn clause 15 (region handing) is what keeps a parameter native code marks `noalias` (a
 /// borrow) off the region storage its unit writes through another parameter naming the region:
 /// `KW.check` does not transcribe the clause, and Kernel W's `noalias` stuck state fires on a
-/// program that needs it (decision 8171's `region-handing-unmodelled` rows). A function or op
-/// with a parameter naming a region beside a borrow parameter stays outside.
-fn region_beside_borrow(params: &[Param]) -> bool {
+/// program that needs it (decision 8171's `region-handing-unmodelled` rows). The clause judges
+/// each position of a parameter's type not naming the storage the unit writes, a position that
+/// holds a borrow handing on all its argument reaches; so a function or op with a parameter
+/// naming a region stays outside beside a borrow parameter, and where a parameter whose region
+/// the unit may write holds a borrow under its outer borrows (`&Ref[_] S`, `S` with a borrow
+/// field) or another parameter's value may hold one (`holds_borrow`). A function may write any
+/// region its parameters name (its body's writes); an op only what its parameter types name
+/// through `Ref` and `Gen` handles or a type parameter (`Checker::declared_puts`).
+fn region_beside_borrow(prog: &Program, params: &[Param], op: bool) -> bool {
     let names = |t: &Ty| {
         let mut rs = Vec::new();
         t.regions(&mut rs);
         !rs.is_empty()
     };
+    let writes = |t: &Ty| match op {
+        true => names_handle(prog, t, &mut Vec::new()),
+        false => names(t),
+    };
+    // A bare type parameter's position names the storage behind its values, which is what a
+    // write through it writes: no part of it is apart from that.
+    let under_borrows = |mut t: &Ty| {
+        while let Ty::Borrow(_, u, _) = t {
+            t = u;
+        }
+        !matches!(t, Ty::Param(_)) && holds_borrow(prog, t, &mut Vec::new())
+    };
+    let others = |i: usize, test: &dyn Fn(&Ty) -> bool| {
+        (params.iter().enumerate()).any(|(j, q)| j != i && test(&q.ty))
+    };
     (params.iter().enumerate()).any(|(i, p)| {
-        names(&p.ty)
-            && (params.iter().enumerate()).any(|(j, q)| j != i && matches!(q.ty, Ty::Borrow(..)))
+        (names(&p.ty) && others(i, &|t| matches!(t, Ty::Borrow(..))))
+            || (writes(&p.ty)
+                && (under_borrows(&p.ty) || others(i, &|t| holds_borrow(prog, t, &mut Vec::new()))))
     })
+}
+
+/// The struct or enum `n`'s field and payload types, if it is one.
+fn members<'a>(prog: &'a Program, n: &str) -> Option<Vec<&'a Ty>> {
+    if let Some(s) = prog.structs.iter().find(|s| s.name == n) {
+        Some(s.fields.iter().map(|f| &f.ty).collect())
+    } else {
+        let e = prog.enums.iter().find(|e| e.name == n)?;
+        let payloads = e.variants.iter().flat_map(|v| &v.fields);
+        Some(payloads.map(|(t, _)| t).collect())
+    }
+}
+
+/// Whether a value of type `t` reaches a `Ref` or `Gen` handle or a type parameter's value,
+/// through the borrows, boxes, fields and payloads the fragment has: the storage an op's
+/// parameter types hand its clause to write (`Index::handle_storage`).
+fn names_handle<'a>(prog: &'a Program, t: &'a Ty, seen: &mut Vec<&'a str>) -> bool {
+    match t {
+        Ty::RRef(..) | Ty::Gen(..) | Ty::Param(_) => true,
+        Ty::Borrow(_, u, _) | Ty::Boxed(_, u) => names_handle(prog, u, seen),
+        Ty::Named(n, _, args) => {
+            if args.iter().any(|u| names_handle(prog, u, seen)) {
+                return true;
+            }
+            if seen.contains(&n.as_str()) {
+                return false;
+            }
+            seen.push(n.as_str());
+            let fields = members(prog, n.as_str()).unwrap_or_default();
+            fields.into_iter().any(|u| names_handle(prog, u, seen))
+        }
+        _ => false,
+    }
+}
+
+/// Whether a value of type `t` may hold a borrow, over the types the fragment has: a borrow, a
+/// type parameter's value, or a handle, continuation, queue, owner, struct or enum whose
+/// contents, fields or payloads may (`seen` the structs and enums being read).
+fn holds_borrow<'a>(prog: &'a Program, t: &'a Ty, seen: &mut Vec<&'a str>) -> bool {
+    match t {
+        Ty::Borrow(..) | Ty::Param(_) => true,
+        Ty::Boxed(_, u) | Ty::RRef(_, u) | Ty::Gen(_, u) | Ty::Cont(u, _) | Ty::Queue(u, _) => {
+            holds_borrow(prog, u, seen)
+        }
+        Ty::Owner(_, _, ts) => ts.iter().any(|u| holds_borrow(prog, u, seen)),
+        Ty::Named(n, _, args) => {
+            if args.iter().any(|u| holds_borrow(prog, u, seen)) {
+                return true;
+            }
+            if seen.contains(&n.as_str()) {
+                return false;
+            }
+            seen.push(n.as_str());
+            let fields = members(prog, n.as_str()).unwrap_or_default();
+            fields.into_iter().any(|u| holds_borrow(prog, u, seen))
+        }
+        _ => false,
+    }
 }
 
 impl<'p> W<'p> {
@@ -280,7 +360,7 @@ impl<'p> W<'p> {
             if regions.iter().any(|r| r == crate::prelude::HEAP) {
                 w.reject("`heap` in an op parameter", *op_span)?;
             }
-            if region_beside_borrow(params) {
+            if region_beside_borrow(w.prog, params, true) {
                 w.reject(
                     "an op parameter naming a region beside a borrow (R-Spawn clause 15)",
                     *op_span,
@@ -791,7 +871,7 @@ impl<'p> W<'p> {
         {
             self.reject("a home at an owner parameter's region", *span)?;
         }
-        if region_beside_borrow(params) {
+        if region_beside_borrow(self.prog, params, false) {
             self.reject(
                 "a parameter naming a region beside a borrow (R-Spawn clause 15)",
                 *span,

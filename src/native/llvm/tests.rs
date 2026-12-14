@@ -72,7 +72,8 @@ fn aligned() -> i64 {
 fn layouts_and_field_alignments_are_llvms() {
     let an = crate::Analysis::new("align.w", SRC);
     let idx = an.accepted().expect("checks");
-    let prog = crate::native::lower::lower(&idx, an.sources(), "main").expect("inside the slice");
+    let prog =
+        crate::native::lower::lower(&idx, an.sources(), "main", false).expect("inside the slice");
     let l = &prog.layouts;
     let id = |name: &str| {
         (l.ids().find(|&i| l[i].name == name)).unwrap_or_else(|| panic!("`{name}` laid out"))

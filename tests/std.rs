@@ -760,8 +760,16 @@ fn world_programs_explore_one_outcome() {
 /// systems.md §27.7): every order of a port-0 server's and its client's completions ends with
 /// the server's answer to a request whose end the client's `Shutdown::Write` marked. A rename to
 /// a name above its directory under `disk_world`'s faults (`search_rename_escape.weir`, decision
-/// 12460) is `LeavesDirectory` on every history, never `CrossesDevices`.
-const SEARCHED_WORLDS: [Searched; 12] = [
+/// 12460) is `LeavesDirectory` on every history, never `CrossesDevices`. `std::durable` loses no
+/// settled step: with a charge refused twice, a crash after any change to the disk or a power cut
+/// between tries runs no step again that the workflow went past, and makes each side effect once
+/// (`search_durable_retry.weir`); on a disk that also fails, fills and comes up short, every
+/// history ends in the receipt, in `open_journal`'s error or in `JournalFile`'s halt before the
+/// answer is returned, never with a settled step run again (`search_durable_disk.weir`). A
+/// workflow shipping with its count of tries at the charge never halts and ships with one count,
+/// that of the run whose charge was journaled, which every replay answers: 3 when the charge's
+/// record kept its two refusals (`search_durable_refusals.weir`).
+const SEARCHED_WORLDS: [Searched; 15] = [
     Searched {
         path: "tests/std/search_schedule.weir",
         paths: 6,
@@ -825,6 +833,27 @@ const SEARCHED_WORLDS: [Searched; 12] = [
         path: "tests/std/search_scope.weir",
         paths: 5,
         want: &["value 112"],
+    },
+    Searched {
+        path: "tests/std/search_durable_retry.weir",
+        paths: 177,
+        want: &["value 2999"],
+    },
+    Searched {
+        path: "tests/std/search_durable_refusals.weir",
+        paths: 177,
+        want: &["value 3", "value 1", "value 2"],
+    },
+    Searched {
+        path: "tests/std/search_durable_disk.weir",
+        paths: 366,
+        want: &[
+            "value 2999",
+            "halt \"durable: the journal could not be synced\"",
+            "halt \"durable: the journal could not be written\"",
+            "halt \"durable: the journal could not be read\"",
+            "value -1",
+        ],
     },
 ];
 
@@ -1320,7 +1349,8 @@ struct Timed {
 /// (`tests/std/pool_timed_race.weir`, 11 on every path, as its native runs print), and where
 /// (`tests/std/timed_race_paths.weir`, the paths of each outcome counted, since on some the
 /// value comes between the wait leaving the queue and `recv_timeout`'s last look, which alone
-/// takes it there: without the last look, 11 of the 230 paths that answer 11 answer 110); a
+/// takes it there: without the last look, 11 of the 230 paths that answered 11 at round r14500's
+/// base answer 110; `Pool`'s clauses testing a scope's cancel left 229); a
 /// `stop()` landing anywhere among a timed receive, a timed notification wait, the send, the
 /// notify and the wakes loses neither, and a channel closed under a timed receive answers
 /// `Closed`, or `Timeout` where the device ran the timer out first, never a value and never a
@@ -1337,9 +1367,9 @@ const TIMED_WAITS: [Timed; 4] = [
         path: "tests/std/timed_race_paths.weir",
         counted: true,
         want: &[
-            "value 1100: 324 paths",
-            "value 110: 362 paths",
-            "value 11: 230 paths",
+            "value 1100: 323 paths",
+            "value 110: 361 paths",
+            "value 11: 229 paths",
         ],
     },
     Timed {
@@ -1561,6 +1591,154 @@ fn notify_cancel_tests_explore_to_a_pass() {
     assert!(fails.is_empty(), "{}", fails.join("\n\n"));
 }
 
+/// A scope's cancel (`Fork::cancel_scope`, `race`, `race_within`; round r14500): each `#[test]`
+/// of `tests/std/pool_scope_cancel.weir` (`Pool`'s two workers), `sim_scope_cancel.weir`
+/// (`world`, whose deadlock panic fails a test the cancel did not end),
+/// `sim_net_scope_cancel.weir` (`net_world`, a socket `recv`), and `net_scope_cancel.weir`'s
+/// `main` (`Evented`, a `recv` in flight), passes on every path `weir explore` runs, all of
+/// them: wherever the cancel lands, every task ends, no value, notification or
+/// permit is lost or taken twice, and no second holder enters a one-permit semaphore. The least
+/// path count says the race was explored (a `Search(1)` world runs few).
+fn scope_cancel_tests_explore_to_a_pass() {
+    let cases = [
+        (
+            "pool_scope_cancel",
+            "a_task_parked_on_a_key_is_cancelled",
+            150,
+        ),
+        ("pool_scope_cancel", "a_sleeping_task_is_cancelled", 35),
+        (
+            "pool_scope_cancel",
+            "a_task_in_recv_is_cancelled_and_the_value_kept",
+            100,
+        ),
+        (
+            "pool_scope_cancel",
+            "a_cancelled_semaphore_waiter_admits_no_second_holder",
+            250,
+        ),
+        (
+            "pool_scope_cancel",
+            "a_task_finishing_as_it_is_cancelled_ends",
+            25,
+        ),
+        ("pool_scope_cancel", "a_sibling_cancels_the_scope", 120),
+        (
+            "pool_scope_cancel",
+            "a_nested_scope_waiting_in_its_body_is_cancelled",
+            400,
+        ),
+        (
+            "pool_scope_cancel",
+            "a_nested_scope_waiting_at_its_exit_is_cancelled",
+            300,
+        ),
+        (
+            "pool_scope_cancel",
+            "race_takes_the_first_and_cancels_the_rest",
+            240,
+        ),
+        (
+            "pool_scope_cancel",
+            "race_within_takes_a_value_set_in_time",
+            120,
+        ),
+        (
+            "pool_scope_cancel",
+            "race_within_answers_none_past_its_deadline",
+            200,
+        ),
+        (
+            "pool_scope_cancel",
+            "a_task_stopped_then_cancelled_is_cancelled",
+            150,
+        ),
+        (
+            "pool_scope_cancel",
+            "a_task_cancelled_then_stopped_is_cancelled",
+            150,
+        ),
+        (
+            "pool_scope_cancel",
+            "a_cancelled_notify_waiter_leaves_the_next_notification_to_the_other",
+            700,
+        ),
+        ("sim_scope_cancel", "a_task_parked_on_a_key_is_cancelled", 1),
+        (
+            "sim_scope_cancel",
+            "a_sleeping_task_is_cancelled_before_its_time",
+            1,
+        ),
+        ("sim_scope_cancel", "a_sibling_cancels_the_scope", 1),
+        (
+            "sim_scope_cancel",
+            "a_nested_scope_waiting_in_its_body_is_cancelled",
+            1,
+        ),
+        (
+            "sim_scope_cancel",
+            "a_nested_scope_waiting_at_its_exit_is_cancelled",
+            1,
+        ),
+        (
+            "sim_scope_cancel",
+            "race_takes_the_first_and_cancels_the_rest",
+            1,
+        ),
+        (
+            "sim_scope_cancel",
+            "a_task_stopped_then_cancelled_is_cancelled",
+            0,
+        ),
+        (
+            "sim_scope_cancel",
+            "a_task_cancelled_then_stopped_is_cancelled",
+            0,
+        ),
+        (
+            "sim_scope_cancel",
+            "race_within_answers_within_one_slice",
+            1,
+        ),
+        (
+            "sim_scope_cancel",
+            "race_within_answers_none_at_its_deadline",
+            0,
+        ),
+        ("sim_net_scope_cancel", "a_task_in_recv_is_cancelled", 1),
+        (
+            "sim_net_scope_cancel",
+            "a_recv_completing_as_it_is_cancelled_keeps_its_bytes",
+            1,
+        ),
+        ("net_scope_cancel", "main", 1000),
+    ];
+    let fails: Vec<String> = common::par_map(&cases, |&(file, test, least)| {
+        let path = format!("tests/std/{file}.weir");
+        let src = std::fs::read_to_string(Path::new(ROOT).join(&path)).expect("read program");
+        let an = Analysis::load(&path, &src, &FsLoader, Default::default());
+        let Some(idx) = an.accepted() else {
+            return Some(format!("{path}: rejected"));
+        };
+        let ex = interp::explore(
+            &idx,
+            test,
+            Limits::default(),
+            ExploreBudget::paths(4096),
+            Reduction::None,
+            None,
+        );
+        let got: Vec<String> = (ex.outcomes.iter()).map(|(o, ..)| o.to_string()).collect();
+        let pass = got.len() == 1 && got[0].starts_with("value");
+        (!(ex.exhaustive() && ex.inconclusive == 0 && pass && ex.paths > least))
+            .then(|| format!("{file} {test}: {} paths, outcomes {got:?}", ex.paths))
+    })
+    .into_iter()
+    .flatten()
+    .collect();
+    assert!(fails.is_empty(), "{}", fails.join("\n\n"));
+}
+
 /// What one case checks: one of the suite's checks over std or its programs as a whole, or one
 /// module or program under one check.
 enum Check<'p> {
@@ -1581,7 +1759,7 @@ struct Case<'p> {
 }
 
 /// The checks over the whole, by name.
-const WHOLE: [(&str, fn()); 25] = [
+const WHOLE: [(&str, fn()); 26] = [
     ("std_items_have_doc_comments", std_items_have_doc_comments),
     (
         "std_search_index_lands_on_its_pages",
@@ -1663,6 +1841,10 @@ const WHOLE: [(&str, fn()); 25] = [
     (
         "notify_cancel_tests_explore_to_a_pass",
         notify_cancel_tests_explore_to_a_pass,
+    ),
+    (
+        "scope_cancel_tests_explore_to_a_pass",
+        scope_cancel_tests_explore_to_a_pass,
     ),
 ];
 

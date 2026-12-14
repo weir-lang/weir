@@ -225,7 +225,7 @@ impl TableParts<'_> {
     /// A cancel request on each in-flight entry `which` picks: recorded on a `once` op, a no-op
     /// on any other (R-Device clause 7). `slot_cancel`, `slot_cancel_all` and `slot_kill` make it.
     /// A timed park's request is its key's (`SlotState::Stopping`), which a wake then drops.
-    fn request_cancel(&mut self, which: impl Fn(&InFlight<'_>) -> bool) {
+    pub(super) fn request_cancel(&mut self, which: impl Fn(&InFlight<'_>) -> bool) {
         let picked = self.inflight.get_mut().iter_mut();
         for e in picked.filter(|e| which(e) && e.once) {
             match e.op.kind() {
@@ -495,6 +495,11 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 };
                 if p.slots[i].state == SlotState::Used {
                     self.slot_unuse(t);
+                } else if self.in_clause_of(t) && self.cancelled_task(t, c) {
+                    // A task of a cancelled group parks in a clause: readied at once, as the
+                    // cancel readies one parked before it (R-Device clause 15). A `finally`
+                    // parks what it took from the table, after any cancel: parked plainly.
+                    self.ready_parked(t, i, c);
                 }
                 Value::Unit
             }
@@ -663,6 +668,15 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                     }
                     _ => gs.joiner = Some(c),
                 }
+                // A task of a cancelled group parks in this join: the group is cancelled too, as
+                // a cancel coming after the join would cancel it (R-Device clause 15).
+                let groups = self.tables[t].view().groups.get();
+                let doomed = groups[g].joiner == Some(c)
+                    && !groups[g].cancelled
+                    && self.group_of(t, c).is_some_and(|h| groups[h].cancelled);
+                if doomed {
+                    self.group_cancel(t, g);
+                }
                 Value::Unit
             }
             SlotOp::GroupClose => {
@@ -680,25 +694,11 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 self.slot_unuse(t);
                 Value::Unit
             }
-            // What `slot_kill` does to a label's tasks, to the group's (R-Device clause 15).
+            // What `slot_kill` does to a label's tasks, to the group's and, transitively, to each
+            // group whose parked join is a task of a group cancelled here (R-Device clause 15).
             SlotOp::GroupCancel => {
                 let g = self.group_in(t, &vals.pop().expect("g"))?;
-                let parked: Vec<(usize, Id)> = (self.tables[t].view().slots.iter().enumerate())
-                    .filter_map(|(i, s)| match s.state {
-                        SlotState::Parked(c) if self.group_of(t, c) == Some(g) => Some((i, c)),
-                        _ => None,
-                    })
-                    .collect();
-                for (i, c) in parked {
-                    self.ready_parked(t, i, c);
-                }
-                let ours: Vec<Id> = (self.tables[t].view().inflight.get().iter())
-                    .filter(|e| self.group_of(t, e.k) == Some(g))
-                    .map(|e| e.k)
-                    .collect();
-                let p = self.tables.parts_mut(t);
-                p.request_cancel(|e| ours.contains(&e.k));
-                p.groups.get_mut()[g].cancelled = true;
+                self.group_cancel(t, g);
                 Value::Unit
             }
             SlotOp::GroupCancelled => {
@@ -867,6 +867,73 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             } if self.table_of(*inst) == Some(t) => Some(group.map(|g| g as usize)),
             _ => None,
         })?
+    }
+
+    /// `slot_group_cancel` of group `g` of table `t`: readies each parked task of the groups
+    /// `cancelled_groups` answers, requests the cancel of each of their ops in flight, and marks
+    /// them cancelled for `slot_group_cancelled`.
+    fn group_cancel(&mut self, t: Id, g: usize) {
+        let gs = self.cancelled_groups(t, g);
+        let parked: Vec<(usize, Id)> = (self.tables[t].view().slots.iter().enumerate())
+            .filter_map(|(i, s)| match s.state {
+                SlotState::Parked(c) if self.group_of(t, c).is_some_and(|h| gs.contains(&h)) => {
+                    Some((i, c))
+                }
+                _ => None,
+            })
+            .collect();
+        for (i, c) in parked {
+            self.ready_parked(t, i, c);
+        }
+        let ours: Vec<Id> = (self.tables[t].view().inflight.get().iter())
+            .filter(|e| self.group_of(t, e.k).is_some_and(|h| gs.contains(&h)))
+            .map(|e| e.k)
+            .collect();
+        let p = self.tables.parts_mut(t);
+        p.request_cancel(|e| ours.contains(&e.k));
+        let groups = p.groups.get_mut();
+        for h in gs {
+            groups[h].cancelled = true;
+        }
+    }
+
+    /// Whether the running code is a clause of table `t`'s handler rather than its `finally`:
+    /// the innermost of the two frames naming `t`.
+    fn in_clause_of(&self, t: Id) -> bool {
+        (self.k.iter().rev())
+            .find_map(|f| match f {
+                K::Clause { inst, .. } if self.table_of(*inst) == Some(t) => Some(true),
+                K::Finally { inst, .. } if self.table_of(*inst) == Some(t) => Some(false),
+                _ => None,
+            })
+            .unwrap_or(false)
+    }
+
+    /// Whether continuation `c` continues a task of a cancelled group of table `t`.
+    pub(super) fn cancelled_task(&self, t: Id, c: Id) -> bool {
+        (self.group_of(t, c)).is_some_and(|g| self.tables[t].view().groups.get()[g].cancelled)
+    }
+
+    /// What `slot_group_cancel` of group `g` of table `t` cancels: `g`, and each group not yet
+    /// cancelled whose parked join is a task of one in the set, transitively. A join parks only
+    /// once its task's body has left the scope, so the groups form a forest by join-parking and
+    /// the walk visits each at most once (R-Device clause 15).
+    fn cancelled_groups(&self, t: Id, g: usize) -> Vec<usize> {
+        let groups = self.tables[t].view().groups.get();
+        let mut out = vec![g];
+        let mut i = 0;
+        while let Some(&p) = out.get(i) {
+            i += 1;
+            for (h, gs) in groups.iter().enumerate() {
+                let child = !gs.cancelled
+                    && !out.contains(&h)
+                    && gs.joiner.is_some_and(|c| self.group_of(t, c) == Some(p));
+                if child {
+                    out.push(h);
+                }
+            }
+        }
+        out
     }
 
     /// The group of table `t` of the innermost task of it the running code runs in: in a

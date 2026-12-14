@@ -14,7 +14,7 @@ use std::bytes::{parse_int, range};
 use std::env::{arg, args_len, var};
 use std::fs::{Fs, Dir, cwd};
 use std::error::{ErrorKind};
-use std::net::{Addr, Net, Blocking, Socket, connect, recv};
+use std::net::{Addr, Net, Blocking, Socket};
 use std::rand::{Calm};
 use types::{NodeId};
 use raft::{Config};
@@ -80,8 +80,7 @@ pub fn run_node(id: u8, size: u8, ports: Ports, dir: Dir, failed: &Atomic<Bool>)
 // One request to the node on `port` on a new connection: its reply, `None` when the connection
 // failed or the reply was malformed.
 fn request(port: u16, cmd: &Buf<u8>) -> Option<Value> with Net, Alloc portable {
-    let Ok(fd) = connect(Addr::loopback(port)) else { return None };
-    let s = Socket { fd: fd };
+    let Ok(s) = Socket::connect(Addr::loopback(port)) else { return None };
     if s.send_all(cmd.as_bytes()).is_err() { return None };
     let buf: Buf<u8> = Buf::new();
     let chunk = [0u8; 4096];
@@ -89,7 +88,7 @@ fn request(port: u16, cmd: &Buf<u8>) -> Option<Value> with Net, Alloc portable {
         match parse_reply(buf.as_bytes()) {
             Got(_, v) => break Some(v),
             Broken => break None,
-            More => match recv(&s.fd, &mut chunk) {
+            More => match s.recv(&mut chunk) {
                 Ok(n) => if n == 0 { break None } else { buf.extend_from_bytes(&chunk[..n]) },
                 Err(_) => break None,
             },

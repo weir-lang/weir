@@ -1657,10 +1657,11 @@ fn simdisk_demo_explore_finds_and_replays_the_lost_record() {
 }
 
 /// The durable-functions demo (`examples/durable`, systems.md §24): `weir explore
-/// --stop-on-failure` finds the history in which the card is charged twice, the crash before the
-/// charge's journal record is synced (its 40 bytes lost), so the next boot charges again, and `weir run --coins`
-/// replays it; with services that honour `Journal.key()` as an idempotency key, every history of
-/// the same budget charges once and ships once.
+/// --stop-on-failure` finds the history in which the card is charged twice, the crash after the
+/// charge and before its journal record is written, so the next boot charges again, and `weir
+/// run --coins` replays it; with services that honour `Journal.key()` as an idempotency key, every
+/// history of the same budget charges once and ships once, and `world.weir`'s tests pass on every
+/// history, a charge refused twice with power cuts between the tries among them.
 #[test]
 fn durable_demo_explore_finds_the_double_charge_and_keys_fix_it() {
     let dir = Path::new(ROOT).join("examples/durable");
@@ -1680,26 +1681,27 @@ fn durable_demo_explore_finds_the_double_charge_and_keys_fix_it() {
         found,
         [
             "rare arms: 1",
-            "  #8 crash: the machine crashed before sync",
-            "    lost: 40 bytes written at 32 to disk0/journal-00000000000000000017",
+            "  #8 crash: the machine crashed before write_at",
             "outcome: halt \"the card was charged twice\" at 14:38",
             "trace: boot, boot, fatal:the card was charged twice",
         ]
     );
     let (code, replay, err) = weir_in(&dir, &["run", "--coins", coins, "search.weir"]);
     assert_eq!(code, 9, "{err}");
-    assert_eq!(replay.lines().collect::<Vec<_>>(), found[3..]);
+    assert_eq!(replay.lines().collect::<Vec<_>>(), found[2..]);
     let (code, out, err) = weir_in(&dir, &["explore", "keyed.weir"]);
     assert_eq!(code, 0, "{out}{err}");
     assert_eq!(
         out,
-        "paths: 157 (all), inconclusive: 0\noutcome: every path ends in an outcome\n  value 1001: 157 paths\n"
+        "paths: 193 (all), inconclusive: 0\noutcome: every path ends in an outcome\n  value 1001: 193 paths\n"
     );
     let (code, out, err) = weir_in(&dir, &["test", "--explore", "world.weir"]);
     assert_eq!(code, 0, "{out}{err}");
     assert_eq!(
         out,
-        "test two_orders_share_one_ledger: ok, 28 paths\n1 tests: 1 passed, 0 failed\n"
+        "test two_orders_share_one_ledger: ok, 30 paths\n\
+         test refused_twice_then_charged_once: ok, 16 paths\n\
+         2 tests: 2 passed, 0 failed\n"
     );
 }
 
@@ -1865,7 +1867,7 @@ fn explain_path_names_world_draws_and_waiters() {
             "1",
             &[
                 "rare arms: 1",
-                "  #1 fault: the fault point fired at search_fault_point.weir:22:28 in server ← task (search_fault_point.weir:88:33)",
+                "  #1 fault: the fault point fired at search_fault_point.weir:20:24 in server ← task (search_fault_point.weir:77:44)",
             ],
         ),
         (
@@ -1873,7 +1875,7 @@ fn explain_path_names_world_draws_and_waiters() {
             "2",
             &[
                 "rare arms: 1",
-                "  #2 pick: close completed ahead of 1 older op(s) at search_fault_point.weir:30:13 in server ← task (search_fault_point.weir:88:33)",
+                "  #2 pick: close completed ahead of 1 older op(s) at search_fault_point.weir:28:9 in server ← task (search_fault_point.weir:77:44)",
             ],
         ),
         (
@@ -1881,7 +1883,7 @@ fn explain_path_names_world_draws_and_waiters() {
             "0",
             &[
                 "rare arms: 1",
-                "  #0 crash: the node crashed and restarts at search_node_tasks.weir:34:9 in server ← closure (search_node_tasks.weir:62:29) ← task (search_node_tasks.weir:62:21)",
+                "  #0 crash: the node crashed and restarts at search_node_tasks.weir:28:5 in server ← closure (search_node_tasks.weir:51:29) ← task (search_node_tasks.weir:51:21)",
             ],
         ),
         (
@@ -1889,8 +1891,8 @@ fn explain_path_names_world_draws_and_waiters() {
             "0,2",
             &[
                 "rare arms: 2",
-                "  #0 pick: connect completed ahead of 1 older op(s) at search_net_disk.weir:82:17 in client ← task (search_net_disk.weir:97:26)",
-                "  #2 pick: accept completed ahead of 1 older op(s) at search_net_disk.weir:63:19 in server ← closure (search_net_disk.weir:101:29)",
+                "  #0 pick: connect completed ahead of 1 older op(s) at search_net_disk.weir:79:17 in client ← task (search_net_disk.weir:93:26)",
+                "  #2 pick: accept completed ahead of 1 older op(s) at search_net_disk.weir:63:19 in server ← closure (search_net_disk.weir:96:25)",
             ],
         ),
     ];
@@ -1963,7 +1965,7 @@ fn explain_path_places_a_sync_draw_by_its_handler() {
     let failed = [
         "rare arms: 1",
         "  #6 fault: sync failed (EIO) at nsync.weir:23:12 in sync_log ← store (nsync.weir:32:23) \
-         ← serve (nsync.weir:47:20) ← server (nsync.weir:65:21) ← closure (nsync.weir:101:29)",
+         ← serve (nsync.weir:47:20) ← server (nsync.weir:65:21) ← closure (nsync.weir:96:25)",
         "    not durable: 1 byte written at 0 to log",
     ];
     assert_eq!(out.lines().take(3).collect::<Vec<_>>(), failed, "{out}");
@@ -2141,8 +2143,8 @@ fn explore_explains_the_failing_path() {
     assert_eq!(code, 9, "{out}{err}");
     let rare = [
         "rare arms: 2",
-        "  #7 fault: send failed (ECONNRESET) at bank.weir:15:15 in bank::send_all ← bank::serve (bank.weir:74:36) ← task (search.weir:17:25)",
-        "  #13 fault: send short: 1 of 4 bytes at bank.weir:15:15 in bank::send_all ← bank::call (bank.weir:95:8) ← bank::retry (bank.weir:109:15) ← bank::deposit (bank.weir:118:5) ← bank::client (bank.weir:130:13) ← closure (search.weir:18:17)",
+        "  #7 fault: send failed (ECONNRESET) at bank.weir:15:15 in bank::send_all ← bank::serve (bank.weir:72:32) ← task (search.weir:15:26)",
+        "  #13 fault: send short: 1 of 4 bytes at bank.weir:15:15 in bank::send_all ← bank::call (bank.weir:88:8) ← bank::retry (bank.weir:98:15) ← bank::deposit (bank.weir:107:5) ← bank::client (bank.weir:119:13) ← closure (search.weir:16:17)",
     ];
     let lines: Vec<&str> = out.lines().collect();
     assert_eq!(lines[2..5], rare, "{out}");
@@ -2177,7 +2179,7 @@ fn sim_demo_explore_finds_and_replays_the_double_deposit() {
     assert_eq!(
         found,
         [
-            "outcome: halt \"the balance is wrong: a deposit was lost or applied twice\" at 29:9",
+            "outcome: halt \"the balance is wrong: a deposit was lost or applied twice\" at 27:9",
             "trace: retry, fatal:the balance is wrong: a deposit was lost or applied twice",
         ]
     );
@@ -2211,6 +2213,9 @@ mod mut_gate;
 
 #[path = "cli/cost.rs"]
 mod cost;
+
+#[path = "cli/cost_report.rs"]
+mod cost_report;
 
 #[path = "cli/kept_check.rs"]
 mod kept_check;
@@ -2437,7 +2442,8 @@ fn a_path_mixing_coins_and_pauses_replays_as_explained() {
 /// world's body is no task, so its last point takes one (2, not 1); `Search(0)` and a seed world
 /// offer none (1). A clause of std's handler the task installed itself has no point (2: its
 /// seed's load and store would add 2). A world in a `par` branch makes a scheduler's choice
-/// after each store, so the point before it takes a child though the task then ends (131 paths;
+/// after each store, so the point before it takes a child though the task then ends (132 paths
+/// since std's half of a scope's cancel, decision 14672, 131 at f32577a64 and 132 at 0701dbd34;
 /// 127 before the world's `spawn` set its table's label, decision 12899, a store of its own each;
 /// 125 before the `par`'s start was a choice, decision 6620, and 85 then if the store's choice
 /// were not counted).
@@ -2455,7 +2461,7 @@ fn pause_points_are_where_the_task_alone_runs() {
         ("unsearched", 1, "value 2: 1 paths\n"),
         ("seeded", 1, "value 2: 1 paths\n"),
         ("in_std_clause", 2, "value 6: 2 paths\n"),
-        ("in_par", 131, "value 2: 85 paths\n  value 1: 46 paths\n"),
+        ("in_par", 132, "value 2: 86 paths\n  value 1: 46 paths\n"),
     ];
     for (entry, paths, outcomes) in cases {
         // `main` takes what its entry uses, no more (R-UnusedCap).
@@ -2524,7 +2530,7 @@ fn a_cancelled_pause_runs_its_task_on() {
         (
             0,
             "rare arms: 1\n  #p0 preempt: the other ready tasks ran after this load at \
-             paused.weir:102:18 in watch ← task (paused.weir:116:36)\noutcome: value 3\ntrace: \
+             paused.weir:95:18 in watch ← task (paused.weir:107:36)\noutcome: value 3\ntrace: \
              ran on\n"
         )
     );
@@ -2819,21 +2825,17 @@ fn oversized_raw_allocation_is_inconclusive() {
 }
 
 /// A raw allocation counts its element's bytes against the memory limit, not a 16-byte value
-/// slot each (decision 14041): 48 live regexes, each reserving its two lazy DFAs' 2 MiB caches
-/// of `u32`s, stay under the limit, where counting 16 bytes a slot ended the run before 20.
+/// slot each (decision 14041): 48 live regex caches, each reserving its two lazy DFAs' 2 MiB
+/// stores of `u32`s, stay under the limit, where counting 16 bytes a slot ended the run before 20.
 #[test]
 fn many_live_regexes_fit_the_memory_limit() {
-    let src = "use std::buf::{Buf};\nuse std::regex::{Regex};\n\n\
+    let src = "use std::buf::{Buf};\nuse std::regex::{Cache, Regex};\n\n\
                fn main() -> usize with Alloc, Panic {\n    \
-               let all: Buf<Regex> = Buf::new();\n    \
-               for _ in 0..48 {\n        \
-               match Regex::new(b\"[a-z]+[0-9]\") {\n            \
-               Ok(re) => all.push(re),\n            \
-               Err(_e) => Panic.panic(\"does not compile\"),\n        \
-               }\n    \
-               }\n    \
+               let Ok(re) = Regex::new(b\"[a-z]+[0-9]\") else { Panic.panic(\"does not compile\") };\n    \
+               let all: Buf<Cache> = Buf::new();\n    \
+               for _ in 0..48 { all.push(re.cache()) }\n    \
                let c: usize = 0;\n    \
-               for i in 0..all.len() { if all[i].is_match(b\"abc1\") { c += 1 } }\n    \
+               for i in 0..all.len() { if re.is_match(&mut all[i], b\"abc1\") { c += 1 } }\n    \
                c\n}\n";
     let (code, out) = weir("regexes.weir", src, &["run"]);
     assert_eq!(code, 0, "{out}");
@@ -15190,7 +15192,7 @@ fn quoted_types_speak_surface() {
             "R-shape-ref-argument-non-unique.weir",
             "R-shape-ref-argument-non-unique.weir:16:7: error[W-Type]: this `&mut` points into storage a `Ref` or `Rc` reaches, which every copy of the handle reaches: write it in place by assignment or a built-in, or hand the handle instead\n\
              R-shape-ref-argument-non-unique.weir:16:7: error[R-ShapeStable]: argument 1 borrows into an enum through a non-unique path (a `Ref<T>`, or `shared` handler state): code given it could borrow into a payload that another alias replaces\n\
-             R-shape-ref-argument-non-unique.weir:16:5: error[R-Spawn]: `f` writes the storage of its region `r`, which another of its parameters reaches here as region `a`: the callee sees them as distinct, and may share one with a cross-thread child while writing the other\n",
+             R-shape-ref-argument-non-unique.weir:16:5: error[R-Spawn]: `f` writes the storage of its region `r`, and an argument hands it region `a` at a position whose type does not name that storage: the callee sees them as distinct, and may share one with a cross-thread child while writing the other\n",
         ),
         // A shadowed region keeps its identity and the message says what it is; a destroyed
         // value's type is quoted as a type (round r9800).

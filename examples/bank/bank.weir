@@ -5,14 +5,14 @@
 //
 // A request is four bytes: `+`, a request id, an amount, 0 (a deposit), or `?`, 0, 0, 0 (the
 // balance). A reply is two: `k` (deposited) or `=`, then the balance.
-use std::net::{Addr, Net, Socket, accept, close, connect, recv, send};
+use std::net::{Addr, Listener, Net, Socket};
 
 // Sends all of `b`: false when the connection fails first.
-pub fn send_all(fd: &Fd, b: &[u8]) -> Bool with Net {
+pub fn send_all(s: &Socket, b: &[u8]) -> Bool with Net {
     let sent = 0;
     let ok = true;
     while ok && sent < b.len() {
-        match send(fd, &b[sent..]) {
+        match s.send(&b[sent..]) {
             Ok(k) => { if k == 0 || k > b.len() - sent { ok = false } else { sent = sent +% k } },
             Err(_) => ok = false,
         }
@@ -21,11 +21,11 @@ pub fn send_all(fd: &Fd, b: &[u8]) -> Bool with Net {
 }
 
 // Fills `b` from its byte `got` on: false at end of stream or on a failure.
-pub fn recv_from(fd: &Fd, b: &mut [u8], got: usize) -> Bool with Net {
+pub fn recv_from(s: &Socket, b: &mut [u8], got: usize) -> Bool with Net {
     let n = got;
     let ok = true;
     while ok && n < b.len() {
-        match recv(fd, &mut b[n..]) {
+        match s.recv(&mut b[n..]) {
             Ok(k) => { if k == 0 || k > b.len() - n { ok = false } else { n = n +% k } },
             Err(_) => ok = false,
         }
@@ -36,67 +36,56 @@ pub fn recv_from(fd: &Fd, b: &mut [u8], got: usize) -> Bool with Net {
 // Serves deposits on `l`, which it owns, one connection at a time, until it is stopped. It
 // remembers the id of the last deposit it applied, so a client that lost a reply may send the
 // deposit again: a retry is answered, not applied twice.
-pub fn serve(l: Fd) with Net {
+pub fn serve(l: Listener) with Net {
     let balance = 0;
     let last = 0u8;
     let serving = true;
-    {
-        while serving {
-            match accept(&l) {
-                Ok(c) => {
-                    let s = Socket { fd: c };
-                    let open = true;
-                    while open {
-                        let req = [0u8; 4];
-                        match recv(&s.fd, &mut req) {
-                            Ok(4) => {
-                                // The whole request in one read.
-                                if req[0] == b'+' && req[1] != last {
-                                    balance +%= req[2].wrap::<Int>();
-                                    last = req[1]
-                                }
-                            },
-                            Ok(n) => {
-                                if n == 0 || !recv_from(&s.fd, &mut req, n) {
-                                    open = false
-                                } else if req[0] == b'+' {
-                                    // The rest of a request that came in pieces.
-                                    balance +%= req[2].wrap::<Int>();
-                                    last = req[1]
-                                }
-                            },
-                            Err(_) => open = false,
-                        };
-                        if open {
-                            let reply = [0u8; 2];
-                            reply[0] = if req[0] == b'+' { b'k' } else { b'=' };
-                            reply[1] = balance.wrap::<u8>();
-                            open = send_all(&s.fd, &reply)
-                        }
+    while serving {
+        match l.accept() {
+            Ok(s) => {
+                let open = true;
+                while open {
+                    let req = [0u8; 4];
+                    match s.recv(&mut req) {
+                        Ok(4) => {
+                            // The whole request in one read.
+                            if req[0] == b'+' && req[1] != last {
+                                balance +%= req[2].wrap::<Int>();
+                                last = req[1]
+                            }
+                        },
+                        Ok(n) => {
+                            if n == 0 || !recv_from(&s, &mut req, n) {
+                                open = false
+                            } else if req[0] == b'+' {
+                                // The rest of a request that came in pieces.
+                                balance +%= req[2].wrap::<Int>();
+                                last = req[1]
+                            }
+                        },
+                        Err(_) => open = false,
+                    };
+                    if open {
+                        let reply = [0u8; 2];
+                        reply[0] = if req[0] == b'+' { b'k' } else { b'=' };
+                        reply[1] = balance.wrap::<u8>();
+                        open = send_all(&s, &reply)
                     }
-                },
-                // `Cancelled`: the blocking runtime is stopping.
-                Err(Cancelled) => serving = false,
-                Err(_) => (),
-            }
+                }
+            },
+            // `Cancelled`: the blocking runtime is stopping.
+            Err(Cancelled) => serving = false,
+            Err(_) => (),
         }
-    } on_abort {
-        close(l);
-    };
-    close(l);
+    }
 }
 
 // Sends `req` on a new connection and reads the reply: the balance it reports, or -1 when the
 // connection fails first.
 fn call(port: u16, req: &[u8]) -> Int with Net {
-    let Ok(fd) = connect(Addr::loopback(port)) else { return -1 };
-    let s = Socket { fd };
+    let Ok(s) = Socket::connect(Addr::loopback(port)) else { return -1 };
     let reply = [0u8; 2];
-    if send_all(&s.fd, req) && recv_from(&s.fd, &mut reply, 0) {
-        reply[1].wrap::<Int>()
-    } else {
-        -1
-    }
+    if send_all(&s, req) && recv_from(&s, &mut reply, 0) { reply[1].wrap::<Int>() } else { -1 }
 }
 
 // Sends `req` until a reply comes back, at most three times: the balance, or -1. Each retry is

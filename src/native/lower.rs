@@ -11,6 +11,7 @@ use crate::SourceMap;
 use crate::check::{Alias, Index, Role, TParams};
 use crate::layout::Tag;
 use crate::native::Outside;
+use crate::native::cost;
 use crate::native::manifest::Reached;
 use crate::native::mir::{
     self, AtomicRmwOp, BasicBlock, BitOp, BlockId, BranchHint, CPass, Callee, CasStrength, Claimed,
@@ -300,6 +301,23 @@ impl HandlerInst {
     }
 }
 
+impl UnitKey {
+    /// The item a unit is an instance of, by its Core W name, and the type arguments it is
+    /// instantiated at, as `instance_counts` counts them; `None` for a unit it does not count.
+    fn counted(&self) -> Option<(String, &[Ty])> {
+        Some(match self {
+            UnitKey::Fn { name, targs, .. } => (name.clone(), &targs[..]),
+            UnitKey::Clause { inst, op, .. } => (format!("{}.{op}", inst.handler), &inst.targs[..]),
+            UnitKey::Finally { inst, .. } => (format!("{} finally", inst.handler), &inst.targs[..]),
+            UnitKey::Backing { inst } => (format!("{} backing", inst.handler), &inst.targs[..]),
+            UnitKey::Glue { name, targs, .. } => (format!("drop {name}"), &targs[..]),
+            UnitKey::Extern { .. } | UnitKey::PoolDrop { .. } | UnitKey::GlueDispatch { .. } => {
+                return None;
+            }
+        })
+    }
+}
+
 /// A user handler instance, hash-consed (`LowerCtx::intern`): one per distinct `HandlerInst`,
 /// numbered in the order lowering first made it. An instance's capabilities name the instances
 /// below it, so a chain of `n` nested installations has instances of size `1…n`; interned,
@@ -510,7 +528,14 @@ enum UnitKey {
 /// Lowers the accepted program `idx` (`Analysis::accepted`), whose source map is `sources`, from
 /// its root function `entry`: `main`, or a `#[test]` (`weir test --native`), which the binary
 /// runs as it runs `main`.
-pub fn lower<'a>(idx: &'a Index<'_>, sources: &'a SourceMap, entry: &str) -> Res<MirProgram> {
+///
+/// With `cost` it notes what each unit costs, which `MirProgram::cost` holds.
+pub fn lower<'a>(
+    idx: &'a Index<'_>,
+    sources: &'a SourceMap,
+    entry: &str,
+    cost: bool,
+) -> Res<MirProgram> {
     let groups = Groups::of(idx);
     let mut cx = LowerCtx {
         idx,
@@ -561,6 +586,7 @@ pub fn lower<'a>(idx: &'a Index<'_>, sources: &'a SourceMap, entry: &str) -> Res
         with_jumps: HashMap::new(),
         authority: Default::default(),
         origins: Vec::new(),
+        cost: cost.then(CostNotes::default),
     };
     let main_decl = idx
         .fn_decl(entry)
@@ -694,6 +720,7 @@ pub fn lower<'a>(idx: &'a Index<'_>, sources: &'a SourceMap, entry: &str) -> Res
     cx.fns = fns;
     let instances = instance_counts(cx.instances.keys());
     let reached = reached_items(cx.instances.keys());
+    let cost = (cx.cost.take()).map(|notes| cx.cost_lowered(notes));
 
     Ok(MirProgram {
         layouts: cx.layouts,
@@ -710,6 +737,7 @@ pub fn lower<'a>(idx: &'a Index<'_>, sources: &'a SourceMap, entry: &str) -> Res
         reached,
         authority: cx.authority,
         origins: cx.origins,
+        cost,
     })
 }
 
@@ -734,6 +762,173 @@ impl LowerCtx<'_, '_> {
             }
         }
         out
+    }
+
+    /// An instance as the cost report names it: `name<targs>[caps]`, with the program's names
+    /// for items and handlers, capabilities `depth` levels deep and an owner's by its class
+    /// (`Alloc@arena`), not by its region's minted name.
+    fn shown_inst(&self, name: &str, targs: &[Ty], caps: &[CapId], depth: usize, out: &mut String) {
+        out.push_str(self.shown(name));
+        if !targs.is_empty() {
+            let targs: Vec<String> = targs.iter().map(Ty::to_string).collect();
+            _ = write!(out, "<{}>", targs.join(", "));
+        }
+        if caps.is_empty() {
+            return;
+        }
+        if depth == 0 {
+            out.push_str("[…]");
+            return;
+        }
+        out.push('[');
+        for (i, c) in caps.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            match c {
+                CapId::User(inst) => {
+                    self.shown_inst(&inst.handler, &inst.targs, &inst.caps, depth - 1, out);
+                }
+                CapId::ArenaAlloc(_) | CapId::ArenaFree(_) => {
+                    _ = write!(out, "{}@arena", c.effect())
+                }
+                CapId::PoolAlloc(_) => _ = write!(out, "{}@pool", c.effect()),
+                CapId::Root(_) | CapId::Opaque(_) => _ = write!(out, "{}", c.effect()),
+            }
+        }
+        out.push(']');
+    }
+
+    /// The allocator `cid` is, as the cost report names one.
+    fn allocator(&self, cid: &CapId) -> String {
+        match cid {
+            CapId::Root(_) => "the root heap".into(),
+            CapId::ArenaAlloc(_) | CapId::ArenaFree(_) => "an arena".into(),
+            CapId::PoolAlloc(_) => "a pool".into(),
+            CapId::User(inst) => {
+                let mut s = String::new();
+                self.shown_inst(&inst.handler, &inst.targs, &inst.caps, 3, &mut s);
+                format!("handler `{s}`")
+            }
+            CapId::Opaque(key) => format!("`{key}`"),
+        }
+    }
+
+    /// Each unit made for an item of the program (`instances`), described for the cost
+    /// report: its item, kind, specialisation and declaration. A clause says the kind it is
+    /// written at and the one it is lowered at: run in place where its op is performed
+    /// (`tail`, `fallible`, `terminal`, a tail-resumptive `linear` or `once`, `ClauseKinds`) or
+    /// by its handler's drive.
+    fn cost_units(&self) -> HashMap<String, cost::Unit> {
+        let at: HashMap<&str, Span> = (self.origins.iter())
+            .map(|o| (o.sym.as_str(), o.at))
+            .collect();
+        let spec = |name: &str, targs: &[Ty], caps: &[CapId]| {
+            let mut s = String::new();
+            self.shown_inst(name, targs, caps, 3, &mut s);
+            s
+        };
+        let literals = |n: usize| match n {
+            0 => String::new(),
+            1 => ", specialised to 1 closure literal".into(),
+            n => format!(", specialised to {n} closure literals"),
+        };
+        let mut out = HashMap::new();
+        for (key, sym) in &self.instances {
+            let (item, kind, spec) = match key {
+                UnitKey::Fn {
+                    name,
+                    targs,
+                    caps,
+                    spec: s,
+                } => {
+                    let shown = self.shown(name);
+                    let sp = spec(shown, targs, caps) + &literals(s.closures.len());
+                    (shown.to_string(), "fn".to_string(), sp)
+                }
+                UnitKey::Clause { inst, op, closures } => {
+                    let handler = self.shown(&inst.handler);
+                    let cl = (self.idx.handler(&inst.handler)).and_then(|h| self.clause_of(h, op));
+                    let kind = match cl {
+                        Some(cl) => {
+                            let lowered = self.kinds.kind(cl);
+                            let runs = match lowered.suspends() {
+                                true => "run by its drive",
+                                false => "run in place",
+                            };
+                            match lowered == cl.kind {
+                                true => format!("clause `{}`, {runs}", cl.kind),
+                                false => {
+                                    format!("clause `{}` lowered as `{lowered}`, {runs}", cl.kind)
+                                }
+                            }
+                        }
+                        None => "clause".into(),
+                    };
+                    let sp = spec(handler, &inst.targs, &inst.caps) + &literals(closures.len());
+                    (format!("{handler}.{op}"), kind, sp)
+                }
+                UnitKey::Finally { inst } => {
+                    let handler = self.shown(&inst.handler);
+                    let sp = spec(handler, &inst.targs, &inst.caps);
+                    (format!("{handler} finally"), "finally".into(), sp)
+                }
+                UnitKey::Backing { inst } => {
+                    let handler = self.shown(&inst.handler);
+                    let sp = spec(handler, &inst.targs, &inst.caps);
+                    (format!("{handler} backing"), "backing".into(), sp)
+                }
+                UnitKey::Glue {
+                    name, targs, caps, ..
+                } => {
+                    let shown = self.shown(name);
+                    let sp = spec(shown, targs, caps);
+                    (format!("drop {shown}"), "glue".into(), sp)
+                }
+                UnitKey::Extern { name } => {
+                    (self.shown(name).to_string(), "extern".into(), String::new())
+                }
+                UnitKey::PoolDrop { ty, .. } => {
+                    (format!("pool drop {ty}"), "glue".into(), String::new())
+                }
+                UnitKey::GlueDispatch { .. } => continue,
+            };
+            let unit = cost::Unit {
+                item,
+                counted: key.counted().map(|(core, _)| core),
+                kind,
+                spec,
+                at: at.get(sym.as_str()).copied(),
+            };
+            out.insert(sym.clone(), unit);
+        }
+        out
+    }
+
+    /// What the cost report reads of lowering: the notes, each suspending perform's naming the
+    /// clause instance its handler's drive runs for it (made with no closure literals,
+    /// `instantiate_clause`), or none where lowering made none, and the units.
+    fn cost_lowered(&self, c: CostNotes) -> cost::Lowered {
+        let CostNotes {
+            mut notes,
+            performs,
+        } = c;
+        for (sym, i, inst, op) in performs {
+            let key = UnitKey::Clause {
+                inst,
+                op,
+                closures: Vec::new(),
+            };
+            if let Some(cost::Note::Perform { clause, .. }) =
+                notes.get_mut(&sym).and_then(|n| n.get_mut(i))
+            {
+                *clause = self.instances.get(&key).cloned();
+            }
+        }
+        cost::Lowered {
+            notes,
+            units: self.cost_units(),
+        }
     }
 
     /// An item's name as its program writes it: a surface path for an elaborated item.
@@ -829,17 +1024,7 @@ fn reached_items<'k>(keys: impl Iterator<Item = &'k UnitKey>) -> Reached {
 /// as an owner's backing), a type's drop glue per instantiation.
 fn instance_counts<'k>(keys: impl Iterator<Item = &'k UnitKey>) -> Vec<InstanceCount> {
     let mut counts: BTreeMap<String, HashMap<&'k [Ty], usize>> = BTreeMap::new();
-    for k in keys {
-        let (item, targs) = match k {
-            UnitKey::Fn { name, targs, .. } => (name.clone(), &targs[..]),
-            UnitKey::Clause { inst, op, .. } => (format!("{}.{op}", inst.handler), &inst.targs[..]),
-            UnitKey::Finally { inst, .. } => (format!("{} finally", inst.handler), &inst.targs[..]),
-            UnitKey::Backing { inst } => (format!("{} backing", inst.handler), &inst.targs[..]),
-            UnitKey::Glue { name, targs, .. } => (format!("drop {name}"), &targs[..]),
-            UnitKey::Extern { .. } | UnitKey::PoolDrop { .. } | UnitKey::GlueDispatch { .. } => {
-                continue;
-            }
-        };
+    for (item, targs) in keys.filter_map(UnitKey::counted) {
         *counts.entry(item).or_default().entry(targs).or_default() += 1;
     }
     let mut out: Vec<InstanceCount> = counts
@@ -1044,6 +1229,18 @@ struct LowerCtx<'a, 'p> {
     authority: crate::native::confine::Authority,
     /// The units lowered from functions and clauses (`MirProgram::origins`).
     origins: Vec<mir::Origin>,
+    /// What each unit's code costs, noted as it is lowered (`FnBuilder::note_cost`): only for
+    /// `weir build --cost-report`.
+    cost: Option<CostNotes>,
+}
+
+/// What lowering notes for the cost report: each unit's notes by symbol, and each suspending
+/// perform's note with the handler instance and op whose clause the drive runs for it, which
+/// may be lowered later (`LowerCtx::cost_lowered` names the clause once every unit is made).
+#[derive(Default)]
+struct CostNotes {
+    notes: HashMap<String, Vec<cost::Note>>,
+    performs: Vec<(String, usize, Inst, String)>,
 }
 
 /// The functions whose `MAY_STEP` is not settled yet: each calls (fallibly) a function still
@@ -1528,12 +1725,14 @@ impl<'a, 'p> LowerCtx<'a, 'p> {
             let pmty = sub.cx.mir_ty(&pty, *ty_span)?;
             let lid = sub.add_param(pmty);
             // A parameter borrowing an owner names its argument's region (`with_lock`'s
-            // `|p: &mut Pool|`), here by its name (R-Home clause 15).
+            // `|p: &mut Pool|`), here a fresh one the body's types reach by the parameter's
+            // name (R-Home clause 15): the parameter's bare name may be a region the closure's
+            // environment holds a pool of.
             let owner = match &pty {
                 Ty::Borrow(_, t, _) => &**t,
                 t => t,
             };
-            let rid = matches!(owner, Ty::Owner(..)).then(|| name.clone());
+            let rid = matches!(owner, Ty::Owner(..)).then(|| sub.fresh_region(name));
             sub.bind_var(name, lid, pty, rid, None);
         }
 
@@ -1648,8 +1847,25 @@ impl<'a, 'p> LowerCtx<'a, 'p> {
             let mty = fb.cx.mir_ty(&pty, p.ty_span)?;
             let alias = fb.cx.param_alias(&pty, &mty);
             let lid = fb.add_param_with(mty, alias);
+            // A pool passed by value whose region the caller has a pool of stays in the
+            // caller's cell for it (its pointer among `pool_regs`, which the caller stored the
+            // value into, `pass_moved_pools`): the parameter is bound there, so every address
+            // taken of the pool before the call still reads it (R-Owner clause 1).
+            if matches!(pty, Ty::Owner(RegionClass::Pool, ..))
+                && let Some(r) = fb.reg_subst.get(&p.name).cloned()
+                && let Some(cell) = fb.pool_places.get(&r).cloned()
+            {
+                fb.bind_at(&p.name, cell, pty, Some(r));
+                continue;
+            }
+            // An arena passed by value is this parameter now: the region the caller passed for
+            // it, which the parameter's brand and the callee's types name, is the parameter's.
+            // An owner with no such region has a fresh one: its bare name may be a region the
+            // caller passed a pool of (`pool_regs`).
             let r_id = if matches!(pty, Ty::Owner(..)) {
-                Some(p.name.clone())
+                (fb.reg_subst.get(&p.name).cloned())
+                    .filter(|r| fb.owner_bound(&pty, r))
+                    .or_else(|| Some(fb.fresh_region(&p.name)))
             } else {
                 fb.reg_subst.get(&p.name).cloned()
             };
@@ -1780,7 +1996,7 @@ impl<'a, 'p> LowerCtx<'a, 'p> {
                 Alias::May
             };
             let lid = fb.add_param_with(mty, alias);
-            let r_id = matches!(pty, Ty::Owner(..)).then(|| p.name.clone());
+            let r_id = matches!(pty, Ty::Owner(..)).then(|| fb.fresh_region(&p.name));
             let clos = (closures.iter().find(|(j, ..)| *j == i))
                 .map(|(_, func, sh)| fb.cx.closure_info(func.clone(), sh));
             fb.bind_var(&p.name, lid, pty, r_id, clos);
@@ -2552,6 +2768,9 @@ impl Lowered {
 
 type ExprRes = Res<Lowered>;
 
+/// The places of the pool and arena owners in scope, by region (`FnBuilder::owners_mark`).
+type OwnerMark = (HashMap<String, Place>, HashMap<String, Place>);
+
 /// What an unwind leaving the function runs: a written `on_abort` guard, or the destruction
 /// of the value a `new` or `rc` allocates for, if the allocation aborts (R-Edge clause 11).
 #[derive(Clone)]
@@ -2667,6 +2886,19 @@ struct FnBuilder<'c, 'a, 'p> {
     cap_scopes: Vec<Vec<(Rc<str>, CapBinding)>>,
     arena_places: HashMap<String, Place>,
     pool_places: HashMap<String, Place>,
+    /// Each closure environment word made here that holds a pool's address, by region: a
+    /// pool that moves into other storage afterwards (a `with`'s state, a struct's field) is
+    /// stored there again, so the closure reads the pool where it now is (`relocate_pool`).
+    pool_envs: Vec<(String, Place)>,
+    /// In a `with` body, the regions whose pools a closure made by an enclosing unit reads
+    /// (their `pool_envs`), which this body cannot store again.
+    outer_pool_envs: HashSet<String>,
+    /// Whether `relocate_pool` copied a pool of `outer_pool_envs`' regions, refused where the
+    /// copy is lowered (`refuse_outer_move`).
+    outer_move: bool,
+    /// The locals a `pool[c]()` made its pool in, which nothing names once it moves on: a copy
+    /// out of one leaves no header to poison (`relocate_pool`).
+    pool_temps: HashSet<LocalId>,
     /// The generation checks of the `*[pa] g` nodes on a store's place, deferred until the
     /// stored value is evaluated (`Some` while lowering an assignment's left side).
     gen_checks: Option<Vec<GenCheck>>,

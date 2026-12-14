@@ -14,20 +14,19 @@
 // failure, and no send moves no byte (natively, a completion an executor parked again once read
 // as `Ok(0)`). The body returns at once, and a task of its stops the world later. Every path
 // ends with the world stopped.
-use std::net::{Addr, Net, Socket, listen, accept, connect, recv, send, close};
+use std::net::{Addr, Net, Socket, Listener};
 use std::sim::{net_world, node, Network, Draws, FAULT};
 use std::test::{assert_eq};
 
 const PORT: u16 = 7460;
 const CUT: Int = 10;
 
-// Reads from `c` until it fails or ends.
-fn drain(c: Fd) with Net {
-    let s = Socket { fd: c };
+// Reads from `s` until it fails or ends.
+fn drain(s: Socket) with Net {
     let b = [0u8; 4];
     let reading = true;
     while reading {
-        match recv(&s.fd, &mut b) {
+        match s.recv(&mut b) {
             Ok(n) => if n == 0 { reading = false },
             Err(_) => reading = false,
         }
@@ -36,36 +35,26 @@ fn drain(c: Fd) with Net {
 
 // Node 1: reads from the first two connections, each in a task of its own.
 fn server() with Net {
-    let Ok(l) = listen(Addr::loopback(PORT), 4) else { return };
-    {
-        let i = 0;
-        while i < 2 {
-            if let Ok(c) = accept(&l) {
-                spawn(move(c on_abort {
-                    close(c);
-                }) || -> Unit { drain(c) })
-            };
-            i += 1
-        };
-        sleep(100)
-    } on_abort {
-        close(l);
+    let Ok(l) = Listener::bind(Addr::loopback(PORT), 4) else { return };
+    let i = 0;
+    while i < 2 {
+        if let Ok(s) = l.accept() { spawn(move(s) || drain(s)) };
+        i += 1
     };
-    close(l);
+    sleep(100)
 }
 
 // Sends one byte to node 1, then waits for an answer that never comes; counts in `none` a send
 // that moved no byte, and stops the world on a failed send when `stopping`.
 fn talk(stopping: Bool, none: &Atomic<Int>) with Net {
-    let Ok(fd) = connect(Addr::loopback(PORT)) else { return };
-    let s = Socket { fd: fd };
+    let Ok(s) = Socket::connect(Addr::loopback(PORT)) else { return };
     let b = [1u8; 1];
-    match send(&s.fd, &b) {
+    match s.send(&b) {
         Ok(n) => {
             if n == 0 {
                 let _ = none.fetch_add(1, SeqCst);
             };
-            let _ = recv(&s.fd, &mut b);
+            let _ = s.recv(&mut b);
         },
         Err(_) => if stopping { stop() },
     }

@@ -1681,19 +1681,14 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
     }
 
     /// The arm and pattern of the `match` taking struct object `o` of `s` apart (W-Match
-    /// clause 3): its one arm, whose one pattern names `s` and binds each field.
+    /// clause 3): its one arm, whose one pattern names `s` and binds each field. No glue of
+    /// `s` runs (W-Move clause 3): the binders own the fields.
     fn take_apart(
         &self,
         o: Id,
         s: &'p StructDecl,
         arms: &'p [MatchArm],
     ) -> R<(&'p MatchArm, &'p VariantPat)> {
-        if s.drop.is_some() {
-            return ill(format!(
-                "`match` takes apart `{}`, whose drop glue must run",
-                s.name
-            ));
-        }
         let one = || {
             ill(format!(
                 "`match` taking `{}` apart has one arm with one pattern",

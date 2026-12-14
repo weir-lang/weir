@@ -1,0 +1,59 @@
+// A struct of a program's own named `Retry` is no `std::durable::Retry` (std/durable.weir "What
+// is journaled"): its derived encoding begins a struct named `Retry`, not
+// `std::durable::Retry`, so an answer holding it is journaled as any other. The second run, on
+// the journal reopened, replays it: the service is called once.
+use std::codec::{Encode, Decode, DeriveEncode, DeriveDecode};
+use std::durable::{Durable, JournalFile, Workflow, open_journal};
+use std::fs::{Fs, Dir};
+use std::memfs::{MemFs, root};
+
+// Why a try failed, as this program names it.
+struct Retry: copy {
+    after: Int,
+}
+
+impl Encode for Retry = DeriveEncode;
+
+impl Decode for Retry = DeriveDecode;
+
+effect Probe {
+    once fn ask() -> Result<Int, Retry>;
+}
+
+handler Service: shared for Probe {
+    tail fn ask() {
+        event("asked");
+        Err(Retry { after: 30 })
+    }
+}
+
+fn run(d: &Dir) -> Int with Fs, Alloc {alloc: tail} portable, Panic portable {
+    let Ok(f) = open_journal(d, Workflow { id: 1 }) else { return -1 };
+    let r = with JournalFile(&f) {
+        with Service {
+            with Durable::<Probe> {
+                match ask() {
+                    Ok(v) => v,
+                    Err(r) => r.after,
+                }
+            }
+        }
+    };
+    let _ = f.close();
+    r
+}
+
+fn main() -> Int with Alloc, Loopback, Panic {
+    let out = -1;
+    with MemFs(slots()) {
+        if let Ok(d) = root() {
+            let first = run(&d);
+            event("again");
+            out = first +% run(&d)
+        }
+    };
+    out
+}
+
+//> outcome: value 60
+//> trace: asked, again

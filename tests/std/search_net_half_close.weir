@@ -5,7 +5,7 @@
 // `Draws::Search(1)` `weir explore` runs every order of the network's completions and every
 // preemption with one rare arm, and each ends with the whole answer: the half-close is seen
 // after the bytes sent before it, never in their place.
-use std::net::{Addr, Net, Shutdown, Socket, accept, close, connect, listen, local_addr, recv};
+use std::net::{Addr, Net, Shutdown, Socket, Listener};
 use std::sim::{Draws, Network, net_world};
 
 // Reads `s` to the end of its stream into `b`: the count, or -1 on an error or a full `b`.
@@ -13,7 +13,7 @@ fn read_to_end(s: &Socket, b: &mut [u8]) -> Int with Net portable {
     let n = 0usize;
     loop {
         if b.len() <= n { return -1 };
-        match recv(&s.fd, &mut b[n..]) {
+        match s.recv(&mut b[n..]) {
             Ok(0) => return n.wrap::<Int>(),
             Ok(k) => n +%= k,
             Err(_) => return -1,
@@ -23,28 +23,21 @@ fn read_to_end(s: &Socket, b: &mut [u8]) -> Int with Net portable {
 
 // Accepts one connection on `l`, which it owns, reads the request to its end and answers its
 // length as one digit, then closes both.
-fn server(l: Fd) with Net portable {
-    {
-        if let Ok(c) = accept(&l) {
-            let s = Socket { fd: c };
-            let b = [0u8; 16];
-            let n = read_to_end(&s, &mut b);
-            let digit: [u8; 1] = [b'0' +% n.wrap::<u8>()];
-            if 0 <= n {
-                let _ = s.send_all(&digit);
-            }
+fn server(l: Listener) with Net portable {
+    if let Ok(s) = l.accept() {
+        let b = [0u8; 16];
+        let n = read_to_end(&s, &mut b);
+        let digit: [u8; 1] = [b'0' +% n.wrap::<u8>()];
+        if 0 <= n {
+            let _ = s.send_all(&digit);
         }
-    } on_abort {
-        close(l);
-    };
-    close(l);
+    }
 }
 
 // Connects to `port`, sends `ping`, half-closes and answers the digit the server sent back, -1
 // for anything else.
 fn client(port: u16) -> Int with Net portable {
-    let Ok(fd) = connect(Addr::loopback(port)) else { return -2 };
-    let s = Socket { fd: fd };
+    let Ok(s) = Socket::connect(Addr::loopback(port)) else { return -2 };
     if s.send_all(b"ping").is_err() || s.shutdown(Shutdown::Write).is_err() { return -3 };
     let b = [0u8; 4];
     if read_to_end(&s, &mut b) == 1 { Int::from(b[0] -% b'0') } else { -1 }
@@ -52,17 +45,9 @@ fn client(port: u16) -> Int with Net portable {
 
 fn main() -> Int with Alloc, Loopback, Panic {
     net_world(0, Draws::Search(1), Network { fail: 0, short: 0, latency: 0, cut: 0 }, || {
-        let Ok(l) = listen(Addr::loopback(0), 8) else { return -4 };
-        let got = local_addr(&l) on_abort {
-            close(l);
-        };
-        let Ok(a) = got else {
-            close(l);
-            return -5
-        };
-        spawn(move(l on_abort {
-            close(l);
-        }) || -> Unit { server(l) });
+        let Ok(l) = Listener::bind(Addr::loopback(0), 8) else { return -4 };
+        let Ok(a) = l.local_addr() else { return -5 };
+        spawn(move(l) || server(l));
         client(a.port)
     })
 }

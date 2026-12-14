@@ -22,7 +22,7 @@
 // runs it, a few, a compile of a `(?i)` pattern taking most of a test's million steps.
 use std::buf::{Buf};
 use std::env::{arg};
-use std::regex::{CaptureEngine, Match, Matches, NulCut, Regex};
+use std::regex::{Cache, CaptureEngine, Match, Matches, NulCut, Regex};
 use std::string::{println};
 use std::test::{assert_eq};
 
@@ -171,10 +171,10 @@ fn naive(hay: &[u8], forms: &Buf<Buf<Buf<u8>>>, from: usize) -> Option<(usize, u
 }
 
 // How many of the four answers of `re` differ from `naive`'s over the true forms `truth`.
-fn differ_naive(re: &mut Regex, truth: &Buf<Buf<Buf<u8>>>, hay: &[u8]) -> usize {
+fn differ_naive(re: &Regex, cache: &mut Cache, truth: &Buf<Buf<Buf<u8>>>, hay: &[u8]) -> usize {
     let bad: usize = 0;
     let want = naive(hay, truth, 0);
-    match (re.find(hay), want) {
+    match (re.find(cache, hay), want) {
         (Some(x), Some((s, e))) => if x.start() != s || x.end() != e { bad +%= 1 },
         (None, None) => (),
         _ => bad +%= 1,
@@ -183,12 +183,12 @@ fn differ_naive(re: &mut Regex, truth: &Buf<Buf<Buf<u8>>>, hay: &[u8]) -> usize 
         Some((_, e)) => Some(e),
         None => None,
     };
-    if re.shortest_match(hay) != end { bad +%= 1 };
+    if re.shortest_match(cache, hay) != end { bad +%= 1 };
     let it = Matches::new();
     let from: usize = 0;
     let walked: usize = 0;
     loop {
-        match (it.next(re, hay), naive(hay, truth, from)) {
+        match (it.next(re, cache, hay), naive(hay, truth, from)) {
             (Some(x), Some((s, e))) => {
                 if x.start() != s || x.end() != e { return bad +% 1 };
                 from = e;
@@ -198,43 +198,43 @@ fn differ_naive(re: &mut Regex, truth: &Buf<Buf<Buf<u8>>>, hay: &[u8]) -> usize 
             _ => return bad +% 1,
         }
     }
-    if Matches::new().count(re, hay) != walked { bad +%= 1 };
+    if Matches::new().count(re, cache, hay) != walked { bad +%= 1 };
     // `NulCut`'s pulls against the search of the haystack cut at its first NUL.
     let nul: usize = 0;
     while nul < hay.len() && hay[nul] != 0 { nul +%= 1 }
     let cut = if nul <= hay.len() { &hay[..nul] } else { hay };
     let w = NulCut::new();
-    let first = w.shortest_match_at(re, hay, 0);
+    let first = w.shortest_match_at(re, cache, hay, 0);
     let want = match naive(cut, truth, 0) {
         Some((_, e)) => Some(e),
         None => None,
     };
     if first != want { bad +%= 1 };
-    if first != re.shortest_match_at(cut, 0) { bad +%= 1 };
+    if first != re.shortest_match_at(cache, cut, 0) { bad +%= 1 };
     if let Some(e) = first {
         let again = match naive(cut, truth, e) {
             Some((_, e2)) => Some(e2),
             None => None,
         };
-        if w.shortest_match_at(re, hay, e) != again { bad +%= 1 };
+        if w.shortest_match_at(re, cache, hay, e) != again { bad +%= 1 };
     };
     bad
 }
 
 // How many of the four answers differ between `re` and `want` (the pattern in a group).
-fn differ(re: &mut Regex, want: &mut Regex, hay: &[u8]) -> usize {
+fn differ(re: &Regex, rc: &mut Cache, want: &Regex, wc: &mut Cache, hay: &[u8]) -> usize {
     let bad: usize = 0;
-    match (re.find(hay), want.find(hay)) {
+    match (re.find(rc, hay), want.find(wc, hay)) {
         (Some(x), Some(y)) => if x.start() != y.start() || x.end() != y.end() { bad +%= 1 },
         (None, None) => (),
         _ => bad +%= 1,
     };
-    if re.shortest_match(hay) != want.shortest_match(hay) { bad +%= 1 };
+    if re.shortest_match(rc, hay) != want.shortest_match(wc, hay) { bad +%= 1 };
     let (i, j) = (Matches::new(), Matches::new());
-    if i.count(re, hay) != j.count(want, hay) { bad +%= 1 };
+    if i.count(re, rc, hay) != j.count(want, wc, hay) { bad +%= 1 };
     let (i, j) = (Matches::new(), Matches::new());
     loop {
-        match (i.next(re, hay), j.next(want, hay)) {
+        match (i.next(re, rc, hay), j.next(want, wc, hay)) {
             (Some(x), Some(y)) => {
                 if x.start() != y.start() || x.end() != y.end() { return bad +% 1 }
             },
@@ -244,20 +244,22 @@ fn differ(re: &mut Regex, want: &mut Regex, hay: &[u8]) -> usize {
     }
 }
 
+// With `big`, the pattern in a group, `g`, on the Pike VM, and a cache of its.
+fn grouped(g: &[u8], big: Bool) -> (Option<Regex>, Option<Cache>) with Alloc, Panic {
+    if !big { return (None, None) };
+    let Ok(w) = Regex::with_engine(g, PikeVm) else { Panic.panic("does not compile") };
+    let wc = w.cache();
+    (Some(w), Some(wc))
+}
+
 // Case `c`'s searches and how many differ: with `big` every length to 200, every position and
 // the four spellings, each against the group's DFAs as well; else the lengths of `lens`, the
 // first, the middle and the last position, and one spelling a length.
 fn run(c: usize, big: Bool, lens: &[usize]) -> (usize, usize) with Alloc, Panic {
     let (p, g, spec) = CASES[c % 10];
     let re = compile(p.as_bytes());
-    let want: Option<Regex> = if big {
-        match Regex::with_engine(g.as_bytes(), PikeVm) {
-            Ok(w) => Some(w),
-            Err(_e) => Panic.panic("does not compile"),
-        }
-    } else {
-        None
-    };
+    let rc = re.cache();
+    let (want, wc) = grouped(g.as_bytes(), big);
     let forms = forms_of(spec.as_bytes(), true);
     let truth = forms_of(spec.as_bytes(), false);
     let searches: usize = 0;
@@ -282,8 +284,10 @@ fn run(c: usize, big: Bool, lens: &[usize]) -> (usize, usize) with Alloc, Panic 
                     len -% m
                 };
                 let h = haystack(&forms, lit.as_bytes(), len, pos);
-                bad +%= differ_naive(&mut re, &truth, h.as_bytes());
-                if let Some(w) = &mut want { bad +%= differ(&mut re, w, h.as_bytes()) };
+                bad +%= differ_naive(&re, &mut rc, &truth, h.as_bytes());
+                if let Some(w) = &want {
+                    if let Some(c) = &mut wc { bad +%= differ(&re, &mut rc, w, c, h.as_bytes()) }
+                };
                 searches +%= 1;
                 k +%= 1;
                 if !big && len >= m && k >= 3 { break };
@@ -330,14 +334,8 @@ fn run_dense(c: usize, big: Bool, shapes: &[(usize, usize, usize, usize, usize)]
 ) with Alloc, Panic {
     let (p, g, spec, letter) = DENSE[c % 3];
     let re = compile(p.as_bytes());
-    let want: Option<Regex> = if big {
-        match Regex::with_engine(g.as_bytes(), PikeVm) {
-            Ok(w) => Some(w),
-            Err(_e) => Panic.panic("does not compile"),
-        }
-    } else {
-        None
-    };
+    let rc = re.cache();
+    let (want, wc) = grouped(g.as_bytes(), big);
     let forms = forms_of(spec.as_bytes(), true);
     let truth = forms_of(spec.as_bytes(), false);
     let fill = forms_of(letter.as_bytes(), true);
@@ -352,8 +350,10 @@ fn run_dense(c: usize, big: Bool, shapes: &[(usize, usize, usize, usize, usize)]
             let pos = from;
             while pos <= to {
                 let h = dense_haystack(fill, lit.as_bytes(), lead, stop, len, pos);
-                bad +%= differ_naive(&mut re, &truth, h.as_bytes());
-                if let Some(w) = &mut want { bad +%= differ(&mut re, w, h.as_bytes()) };
+                bad +%= differ_naive(&re, &mut rc, &truth, h.as_bytes());
+                if let Some(w) = &want {
+                    if let Some(c) = &mut wc { bad +%= differ(&re, &mut rc, w, c, h.as_bytes()) }
+                };
                 searches +%= 1;
                 pos +%= 1;
             }
@@ -446,9 +446,10 @@ fn long_s_and_kelvin_last() with Alloc, Panic {
 #[test]
 fn long_s_and_kelvin_matched() with Alloc, Panic {
     let re = compile(b"(?i)xyzks");
-    assert_eq(span(re.find("..XYZ\u{212A}\u{17F}".as_bytes())), Some((2, 10)));
-    assert_eq(span(re.find("xyzk\u{17F}".as_bytes())), Some((0, 6)));
-    assert_eq(span(re.find("xyz\u{212A}\u{17E}".as_bytes())), None);
+    let cache = re.cache();
+    assert_eq(span(re.find(&mut cache, "..XYZ\u{212A}\u{17F}".as_bytes())), Some((2, 10)));
+    assert_eq(span(re.find(&mut cache, "xyzk\u{17F}".as_bytes())), Some((0, 6)));
+    assert_eq(span(re.find(&mut cache, "xyz\u{212A}\u{17E}".as_bytes())), None);
 }
 
 #[test]
@@ -465,34 +466,38 @@ fn georgian_mtavruli() with Alloc, Panic {
 #[test]
 fn micro_sign_against_nu() with Alloc, Panic {
     let re = compile("(?i)abcµ".as_bytes());
-    assert_eq(span(re.find("abcΝ".as_bytes())), None);
-    assert_eq(span(re.find("xabcΜ".as_bytes())), Some((1, 6)));
-    assert_eq(span(re.find("abcμ".as_bytes())), Some((0, 5)));
+    let cache = re.cache();
+    assert_eq(span(re.find(&mut cache, "abcΝ".as_bytes())), None);
+    assert_eq(span(re.find(&mut cache, "xabcΜ".as_bytes())), Some((1, 6)));
+    assert_eq(span(re.find(&mut cache, "abcμ".as_bytes())), Some((0, 5)));
 }
 
 // Sixteen classes, the most the plan takes.
 #[test]
 fn sixteen_classes() with Alloc, Panic {
     let re = compile(b"(?i)abcdefghijklmnop");
-    assert_eq(span(re.find(b"xABCDEFGHIJKLMNOP")), Some((1, 17)));
-    assert_eq(span(re.find(b"abcdefghijklmnoq")), None);
+    let cache = re.cache();
+    assert_eq(span(re.find(&mut cache, b"xABCDEFGHIJKLMNOP")), Some((1, 17)));
+    assert_eq(span(re.find(&mut cache, b"abcdefghijklmnoq")), None);
 }
 
 // Seventeen classes, which the automata search.
 #[test]
 fn seventeen_classes() with Alloc, Panic {
     let re = compile(b"(?i)abcdefghijklmnopq");
-    assert_eq(span(re.find(b"abcdefghijklmnopq")), Some((0, 17)));
-    assert_eq(span(re.find(b"qbcdefghijklmnop")), None);
+    let cache = re.cache();
+    assert_eq(span(re.find(&mut cache, b"abcdefghijklmnopq")), Some((0, 17)));
+    assert_eq(span(re.find(&mut cache, b"qbcdefghijklmnop")), None);
 }
 
 // A class of bytes past ASCII among folded ASCII letters.
 #[test]
 fn byte_past_ascii() with Alloc, Panic {
     let re = compile(b"(?i-u)spin\\xFFlock");
-    assert_eq(span(re.find(b"spin\xfflock")), Some((0, 9)));
-    assert_eq(span(re.find(b"..SPIN\xffLOCK")), Some((2, 11)));
-    assert_eq(span(re.find(b"spin\xfelock")), None);
+    let cache = re.cache();
+    assert_eq(span(re.find(&mut cache, b"spin\xfflock")), Some((0, 9)));
+    assert_eq(span(re.find(&mut cache, b"..SPIN\xffLOCK")), Some((2, 11)));
+    assert_eq(span(re.find(&mut cache, b"spin\xfelock")), None);
 }
 
 // The walk gives up in a run of `X` and `x` (each start a candidate, a walk of seven classes)
@@ -507,9 +512,10 @@ fn dense_run_gives_up() with Alloc, Panic {
     let fill = forms_of(letter.as_bytes(), true);
     let lit = spelling(&forms_of(spec.as_bytes(), true), 2, 0);
     let h = dense_haystack(&fill[0], lit.as_bytes(), 0, 100, 100, 70);
-    assert_eq(span(re.find(h.as_bytes())), Some((70, 79)));
-    assert_eq(re.shortest_match(h.as_bytes()), Some(79));
-    assert_eq(Matches::new().count(&mut re, h.as_bytes()), 1);
+    let cache = re.cache();
+    assert_eq(span(re.find(&mut cache, h.as_bytes())), Some((70, 79)));
+    assert_eq(re.shortest_match(&mut cache, h.as_bytes()), Some(79));
+    assert_eq(Matches::new().count(&re, &mut cache, h.as_bytes()), 1);
 }
 
 // In a run to 4,100 the walks of the walk's first round, 128 starts, cost more than its credit
@@ -529,7 +535,7 @@ fn dense_run_hands_back() with Alloc, Panic {
     h.extend_from_bytes(lit.as_bytes());
     for _ in 0..38 { h.push(b'.') }
     assert_eq((run.len(), at), (50, 4217));
-    assert_eq(span(re.find(h.as_bytes())), Some((4217, 4226)));
+    assert_eq(span(re.find(&mut re.cache(), h.as_bytes())), Some((4217, 4226)));
 }
 
 //> 6 searches, 0 differ

@@ -221,6 +221,11 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
                 }
                 let vmty = self.cx.mir_ty(&vty, args[1].span)?;
                 let (vsize, valign) = self.value_layout(&vty, &vmty);
+                self.note_cost(|| crate::native::cost::Note::Alloc {
+                    op: ALLOC_OP,
+                    by: "an arena".into(),
+                    at: span,
+                });
                 let ref_ptr = self.temp_local(
                     MirTy::Ptr,
                     Rvalue::ArenaAlloc {
@@ -281,6 +286,8 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
                 }
                 let [i, n] = <[Operand; 2]>::try_from(ops)
                     .map_err(|_| outside("`panic_bounds` without its two operands", span))?;
+                // The failing arm of a bound its caller tests (std's checked accessors).
+                self.note_bounds(true, span);
                 self.emit_bounds_panic(&cap, (i, n), span)?;
                 self.emit_unreachable();
                 Ok(Lowered::of(None, Ty::Never))
@@ -407,6 +414,11 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
                 }
                 let vmty = self.cx.mir_ty(&vty, args[1].span)?;
                 let (size, align) = self.value_layout(&vty, &vmty);
+                self.note_cost(|| crate::native::cost::Note::Alloc {
+                    op: ALLOC_OP,
+                    by: "a pool".into(),
+                    at: span,
+                });
                 let h_loc = self.temp_local(
                     MirTy::Int,
                     Rvalue::PoolAlloc {

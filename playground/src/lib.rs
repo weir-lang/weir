@@ -128,6 +128,7 @@ impl Request {
                 args: BuildArgs::O0,
                 emit_llvm: true,
                 instances: false,
+                cost: None,
                 out: None,
                 manifest: None,
             },

@@ -175,6 +175,7 @@ impl<'p> FnBuilder<'_, '_, 'p> {
         };
         // Read now: a later write of `i`'s variable must not move the checked index.
         let i = self.temp(USIZE, Rvalue::Use(coerce_to(&Ty::Fixed(IntTy::Usize), i)));
+        self.note_bounds(cap.is_some(), span);
         if let Some(cap) = &cap {
             self.trap_bounds(cap, (i.clone(), usize_op(n)), span)?;
         }

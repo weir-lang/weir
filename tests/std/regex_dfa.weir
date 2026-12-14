@@ -15,7 +15,7 @@
 // matches.
 use std::buf::{Buf};
 use std::env::{arg};
-use std::regex::{Matches, Regex};
+use std::regex::{Cache, Matches, Regex};
 use std::string::{println};
 
 fn compile(p: &[u8]) -> Regex with Alloc, Panic {
@@ -271,12 +271,12 @@ fn haystack(g: &mut Rng, len: usize) -> Buf<u8> with Alloc {
 
 // How many of the searches of `re` (pattern `p`) in `hay` differ from `want`'s: every start
 // (every character's for a Unicode pattern), then the walk of `Matches`.
-fn differ(re: &mut Regex, p: usize, hay: &[u8], searches: &mut usize) -> usize {
+fn differ(re: &Regex, cache: &mut Cache, p: usize, hay: &[u8], searches: &mut usize) -> usize {
     let bad: usize = 0;
     let from: usize = 0;
     while from <= hay.len() {
         let w = want(p, hay, from);
-        let got = match re.find_at(hay, from) {
+        let got = match re.find_at(cache, hay, from) {
             Some(m) => Some((m.start(), m.end())),
             None => None,
         };
@@ -285,8 +285,8 @@ fn differ(re: &mut Regex, p: usize, hay: &[u8], searches: &mut usize) -> usize {
             None => (None, None),
         };
         if got != wm
-            || re.shortest_match_at(hay, from) != we
-            || re.is_match_at(hay, from) != w.is_some()
+            || re.shortest_match_at(cache, hay, from) != we
+            || re.is_match_at(cache, hay, from) != w.is_some()
         {
             bad +%= 1
         };
@@ -298,7 +298,7 @@ fn differ(re: &mut Regex, p: usize, hay: &[u8], searches: &mut usize) -> usize {
     let walked: usize = 0;
     loop {
         let w = want(p, hay, at);
-        match (it.next(re, hay), w) {
+        match (it.next(re, cache, hay), w) {
             (Some(m), Some((s, e, _))) => {
                 if m.start() != s || m.end() != e { return bad +% 1 };
                 at = e;
@@ -308,17 +308,17 @@ fn differ(re: &mut Regex, p: usize, hay: &[u8], searches: &mut usize) -> usize {
             _ => return bad +% 1,
         }
     }
-    if Matches::new().count(re, hay) != walked { bad +%= 1 };
+    if Matches::new().count(re, cache, hay) != walked { bad +%= 1 };
     bad
 }
 
 // Whether `Matches::count` counts other than the walk of `Matches::next` does, for a pattern
 // with empty matches, which the walk skips where the last match ended.
-fn count_differs(re: &mut Regex, hay: &[u8]) -> usize {
+fn count_differs(re: &Regex, cache: &mut Cache, hay: &[u8]) -> usize {
     let it = Matches::new();
     let walked: usize = 0;
-    while let Some(_) = it.next(re, hay) { walked +%= 1 }
-    if Matches::new().count(re, hay) != walked { 1 } else { 0 }
+    while let Some(_) = it.next(re, cache, hay) { walked +%= 1 }
+    if Matches::new().count(re, cache, hay) != walked { 1 } else { 0 }
 }
 
 fn main() with Alloc, Panic, Stdout, Env {
@@ -331,20 +331,22 @@ fn main() with Alloc, Panic, Stdout, Env {
         // part of it: the suite runs two.
         if !big && p != 0 && p != 3 { continue };
         let re = compile(PATTERNS[p]);
+        let cache = re.cache();
         let g = Rng { x: 88172645463325252 +% p.wrap::<u64>() };
         for k in 0..rounds {
             let h = haystack(&mut g, if big { k % 97 } else { 6 });
-            bad +%= differ(&mut re, p, h.as_bytes(), &mut searches);
+            bad +%= differ(&re, &mut cache, p, h.as_bytes(), &mut searches);
         }
     }
     let empties: [&[u8]; 4] = [b"", b"[ab]*", b"\\b", b"(?m)$"];
     for p in 0..empties.len() {
         if !big && p >= 2 { continue };
         let re = compile(empties[p]);
+        let cache = re.cache();
         let g = Rng { x: 2463534242 +% p.wrap::<u64>() };
         for k in 0..rounds {
             let h = haystack(&mut g, if big { k % 97 } else { 6 });
-            bad +%= count_differs(&mut re, h.as_bytes());
+            bad +%= count_differs(&re, &mut cache, h.as_bytes());
             searches +%= 1;
         }
     }

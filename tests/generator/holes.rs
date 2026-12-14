@@ -223,6 +223,9 @@
 //! callee naming it by such a brand (`owner_brand_lent`).
 //! And decision 13230's: a `held` task holding a copy of a handle into a region parameter beside
 //! a write of the region (`task_region_handle`).
+//! And decision 14631's: one parameter handing a function the handle it writes beside what its
+//! task reads, at a part whose type does not name that region, directly or through a generic
+//! forwarder (`region_handing`).
 
 use super::*;
 use weir::check::Rule;
@@ -461,6 +464,7 @@ holes! { |o, d|
     owner_arg_region 30 [Home] (o);
     owner_brand_lent 30 [Name, Home] (o);
     task_region_handle 40 [Spawn, Escape] (o);
+    region_handing 40 [Spawn] (o);
 }
 
 impl<S: Source> Gen<S> {
@@ -18996,4 +19000,78 @@ struct TaskCtx {
     /// A `Mig` capability declared outside the executor's `with`: its `hop` clause suspends on
     /// `main`'s executor, which moves every frame up to `main`'s `with` (decision 13640).
     mig: Option<String>,
+}
+
+impl<S: Source> Gen<S> {
+    /// Decision 14631 (R-Spawn clause 15): one parameter `x: Rht<A, B>` hands a function both
+    /// the handle into region `q` it writes after its executor's task starts and the value the
+    /// task reads, at a part whose type does not name `q`: a handle into region `r`
+    /// (`<r: region, q: region>`) or a type parameter `V` read through a `portable` reader,
+    /// called directly or through a generic forwarder `rhm` (accepted: it hands its own `type V`
+    /// or `r`). The base exempted a parameter whose type names `q`, so every form was accepted
+    /// and the sloppy one raced (data-race unchecked): it hands `y` at both parts, or a view of
+    /// `y`'s node as `V`. The neighbours hand `z`, in arena `b`: accepted.
+    fn region_handing(&mut self, out: &mut Vec<String>) {
+        let (Some(rx), Some(th), Some(al)) = (
+            self.root_cap(CapK::Reactor),
+            self.root_cap(CapK::Threads),
+            self.root_cap(CapK::Alloc),
+        ) else {
+            return;
+        };
+        self.need("Workers1");
+        self.need("Exec");
+        self.need("N");
+        let ill = self.chance(self.sloppy);
+        let v = self.simple_int().code;
+        let [two, f, mid, a, b, y, z] =
+            ["Rht", "rhf", "rhm", "arh", "brh", "yrh", "zrh"].map(|s| self.fresh(s));
+        self.items
+            .push(format!("struct {two}<A, B>: forget copy {{ a: A, b: B }}"));
+        let (other, oa) = if ill { (&y, &a) } else { (&z, &b) };
+        let caps = "[al: Alloc, rx: Reactor, th: Threads]";
+        let (params, xty, extra, read, targs, arg) = if self.rng.below(2) == 0 {
+            (
+                "<r: region, q: region>".to_string(),
+                format!("{two}<Ref[r] N, Ref[q] N>"),
+                String::new(),
+                "c.x".to_string(),
+                String::new(),
+                format!("{two}<Ref[{a}] N, Ref[{oa}] N> {{ a: {y}, b: {other} }}"),
+            )
+        } else {
+            (
+                "<q: region, V: forget copy portable>".to_string(),
+                format!("{two}<Ref[q] N, V>"),
+                ", g: fn(V) -> Int portable".to_string(),
+                "g(c)".to_string(),
+                "<&N>".to_string(),
+                format!(
+                    "{two}<Ref[{a}] N, &N> {{ a: {y}, b: &*{other} }}, |s: &N| -> Int {{ (*s).x }}"
+                ),
+            )
+        };
+        // The pair form's `x.a` is the read part, the view form's `x.b`.
+        let (rd, wr, wv, targ) = if extra.is_empty() {
+            ("a", "b", "x", "")
+        } else {
+            ("b", "a", "x, g", "<V>")
+        };
+        self.items.push(format!(
+            "fn {f}{params}{caps}(x: {xty}{extra}) -> Int {{\n    let c = x.{rd};\n    let h = x.{wr};\n    with ex = Workers1[rx, th](slots[al]()) {{ ex.spawn(|| -> Unit {{ let w = {read}; event(\"task\") }}); ex.readable(1); h.x = 2; () }};\n    h.x\n}}"
+        ));
+        let callee = if self.rng.below(2) == 0 {
+            self.items.push(format!(
+                "fn {mid}{params}{caps}(x: {xty}{extra}) -> Int {{ {f}{targ}[al, rx, th]({wv}) }}"
+            ));
+            mid
+        } else {
+            f
+        };
+        let make = format!(
+            "let {a} = arena[{al}](); let {y} = alloc_ref({a}, N {{ x: {v} }}); let {b} = arena[{al}](); let {z} = alloc_ref({b}, N {{ x: 4 }});"
+        );
+        let code = format!("{{ {make} {callee}{targs}[{al}, {rx}, {th}]({arg}) }}");
+        self.let_val(out, Ty::Int, Val::int(code), 0.0);
+    }
 }

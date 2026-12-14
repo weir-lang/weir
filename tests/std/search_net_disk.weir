@@ -11,7 +11,7 @@
 // only a crash shows it lost; a crash of a node in such a world settles the disk where it
 // happens (`std::sim::lose_unsynced`; `search_node_disk.weir`).
 use std::fs::{Fs, Dir, Writer};
-use std::net::{Addr, Net, Socket, listen, accept, connect, recv, send, close};
+use std::net::{Addr, Net, Socket, Listener};
 use std::sim::{net_world, Network, Draws, Disk, disk_faults, disk_root};
 
 // Syncs `f`, trying up to three times: the bug, since a failure left what a retry would sync off
@@ -36,19 +36,19 @@ fn store(log: &Writer, b: &[u8], at: usize) -> Bool with Fs {
 
 // Serves one connection: each byte stored in `log` and acknowledged (`k`) once durable, `e`
 // when the disk failed it. How many it acknowledged.
-fn serve(c: &Fd, log: &Writer) -> Int with Net, disk: Fs {
+fn serve(s: &Socket, log: &Writer) -> Int with Net, disk: Fs {
     let acked = 0;
     let open = true;
     while open {
         let b = [0u8; 1];
-        match recv(c, &mut b) {
+        match s.recv(&mut b) {
             Ok(1) => {
                 let reply = [b'e'; 1];
                 if store(log, &b, acked.wrap::<usize>()) {
                     acked +%= 1;
                     reply[0] = b'k'
                 };
-                open = send(c, &reply) == Ok(1)
+                open = s.send(&reply) == Ok(1)
             },
             _ => open = false,
         }
@@ -58,14 +58,11 @@ fn serve(c: &Fd, log: &Writer) -> Int with Net, disk: Fs {
 
 // The server, its log in the directory `d`: serves one client, then checks the log holds every
 // byte it acknowledged: how many, or -2.
-fn server(l: &Fd, d: &Dir) -> Int with net: Net, disk: Fs {
+fn server(l: &Listener, d: &Dir) -> Int with net: Net, disk: Fs {
     let Ok(log) = d.open_or_create(b"log") else { return -1 };
-    let r = match accept(l) {
-        Ok(c) => {
-            let n = serve(&c, &log) on_abort {
-                net.close_errno(c);
-            };
-            net.close_errno(c);
+    let r = match l.accept() {
+        Ok(s) => {
+            let n = serve(&s, &log);
             match log.size() {
                 Ok(k) => if k.wrap::<Int>() < n { -2 } else { n },
                 Err(_) => -1,
@@ -79,34 +76,27 @@ fn server(l: &Fd, d: &Dir) -> Int with net: Net, disk: Fs {
 
 // The client: sends three bytes, one at a time, each waiting for its reply.
 fn client(port: u16) with Net {
-    let Ok(c) = connect(Addr::loopback(port)) else { return };
-    let s = Socket { fd: c };
+    let Ok(s) = Socket::connect(Addr::loopback(port)) else { return };
     let i = 0;
     let up = true;
     while up && i < 3 {
         let b = [b'a'; 1];
-        up = send(&s.fd, &b) == Ok(1) && recv(&s.fd, &mut b) == Ok(1);
+        up = s.send(&b) == Ok(1) && s.recv(&mut b) == Ok(1);
         i += 1
     };
 }
 
 fn main() -> Int with Alloc, Loopback, Panic {
     net_world(0, Draws::Search(2), Network { fail: 0, short: 0, latency: 0, cut: 0 }, || {
-        match listen(Addr::loopback(7300), 8) {
+        match Listener::bind(Addr::loopback(7300), 8) {
             Ok(l) => {
                 spawn(|| client(7300));
-                let r = {
-                    match disk_root() {
-                        Ok(d) => disk_faults(Disk { fail: 1, short: 0, full: 0, crash: 0 }, || {
-                            server(&l, &d)
-                        }),
-                        Err(_) => -1,
-                    }
-                } on_abort {
-                    close(l);
-                };
-                close(l);
-                r
+                match disk_root() {
+                    Ok(d) => disk_faults(Disk { fail: 1, short: 0, full: 0, crash: 0 }, || {
+                        server(&l, &d)
+                    }),
+                    Err(_) => -1,
+                }
             },
             Err(_) => -1,
         }

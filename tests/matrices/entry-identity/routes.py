@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The identity matrix of round r7100's EntryFix (docs/agent/rules.md rule 42).
 
-Subject rules: R-BoundSupply R-Dyn R-Envelope R-Escape R-HandOut R-Loan R-Residual W-ClosureBorrow W-Type
+Subject rules: R-BoundSupply R-Dyn R-Envelope R-Escape R-HandOut R-Loan R-Residual R-Spawn W-ClosureBorrow W-Type
 
 usage: routes.py --emit DIR (writes `DIR/entry-identity-<row>.w`). `just matrices entry-identity` checks every
 program and runs the monitors over the accepted ones (scripts/matrices.py, tests/matrices/list.txt); the results

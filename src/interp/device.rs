@@ -128,6 +128,11 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             loopback,
             due,
         });
+        // A task of a cancelled group submits: its op is asked to cancel, as the cancel asks
+        // of one in flight before it (R-Device clause 15).
+        if self.cancelled_task(t, k) {
+            self.tables.parts_mut(t).request_cancel(|e| e.k == k);
+        }
         self.yield_point(Mode::Ret(Value::Unit))
     }
 

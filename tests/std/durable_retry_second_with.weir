@@ -1,0 +1,60 @@
+// What may follow an unsettled answer across runs in one process (std/durable.weir "Only the
+// same op may follow an unsettled answer"). The first run, refused at the charge, gives up and
+// returns -1: a run may end on an unsettled answer. The journal reopened, the second run replays
+// the reservation and is refused again at the same step, and gives up. A third run on that
+// second `Log` without reopening it starts the workflow over at its position: its reservation
+// would be journaled at the charge's step, so `JournalFile` halts it before it is performed.
+use std::durable::{Durable, JournalFile, Log, Retry, Workflow, open_journal};
+use std::fs::{Fs, Dir};
+use std::memfs::{MemFs, root};
+
+effect Shop {
+    once fn reserve(order: Int) -> Int;
+    once fn charge(cents: Int) -> Result<Int, Retry<Int>>;
+}
+
+handler Stripe: shared for Shop {
+    tail fn reserve(order) {
+        event("reserved");
+        order
+    }
+    tail fn charge(_cents) {
+        event("refused");
+        Err(Retry { error: 111 })
+    }
+}
+
+fn checkout(order: Int) -> Int with Shop {
+    let held = reserve(order);
+    match charge(1999) {
+        Ok(r) => r +% held,
+        Err(_) => -1,
+    }
+}
+
+// One run on `f`.
+fn run(f: &Log) -> Int with Fs, Alloc {alloc: tail} portable, Panic portable {
+    with JournalFile(f) { with Stripe { with Durable::<Shop> { checkout(17) } } }
+}
+
+fn runs(d: &Dir) -> Int with Fs, Alloc {alloc: tail} portable, Panic portable {
+    let Ok(f) = open_journal(d, Workflow { id: 4 }) else { return -2 };
+    let first = run(&f);
+    let _ = f.close();
+    event("reopened");
+    let Ok(g) = open_journal(d, Workflow { id: 4 }) else { return -2 };
+    let second = run(&g);
+    event("same log");
+    let third = run(&g);
+    let _ = g.close();
+    first +% second +% third
+}
+
+fn main() -> Int with Alloc, Loopback, Panic {
+    let out = -1;
+    with MemFs(slots()) { if let Ok(d) = root() { out = runs(&d) } };
+    out
+}
+
+//> outcome: halt "durable: after an unsettled answer only the same op with the same arguments may run" at 37:5
+//> trace: reserved, refused, reopened, refused, same log, fatal:durable: after an unsettled answer only the same op with the same arguments may run

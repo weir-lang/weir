@@ -1,0 +1,64 @@
+// A `Socket` and a `Listener` hand their descriptor on with `into_fd`, under `Evented`: taking
+// either apart runs no drop, so the taker alone closes the descriptor, once. The client hands
+// its connection's descriptor to a new `Socket` and closes that, whose answer is `Ok` (a second
+// close would answer an error), and the server, reading to end of stream, sees that one close.
+// The listener's descriptor goes the same way once its connection is served.
+use std::net::{Addr, Net, Evented, Socket, Listener};
+
+const PORT: u16 = 18331;
+
+// Reads until end of stream: the count read.
+fn drain(s: &Socket) -> Int with Net {
+    let b = [0u8; 8];
+    let total = 0;
+    let open = true;
+    while open {
+        match s.recv(&mut b) {
+            Ok(n) => { if n == 0 { open = false } else { total = total +% n.wrap::<Int>() } },
+            Err(_) => open = false,
+        }
+    };
+    total
+}
+
+// Serves one connection to end of stream, then hands the listener's descriptor on and closes it.
+fn serve(l: Listener) with Net {
+    match l.accept() {
+        Ok(s) => { if drain(&s) == 1 { event("server read one byte, then end of stream") } },
+        Err(_) => event("accept failed"),
+    };
+    match Listener::from_fd(l.into_fd()).close() {
+        Ok(()) => event("listener closed once"),
+        Err(_) => event("listener close failed"),
+    }
+}
+
+// Sends one byte, hands the descriptor to a new `Socket` and closes that.
+fn client() with Net {
+    match Socket::connect(Addr::loopback(PORT)) {
+        Ok(s) => {
+            let _r = s.send(b"x");
+            let fd = s.into_fd();
+            match Socket::from_fd(fd).close() {
+                Ok(()) => event("socket closed once"),
+                Err(_) => event("socket close failed"),
+            }
+        },
+        Err(_) => event("connect failed"),
+    }
+}
+
+fn main() with Alloc, Reactor, Sys, Threads {
+    with Evented(slots(), 1, atomic(false)) {
+        match Listener::bind(Addr::loopback(PORT), 8) {
+            Ok(l) => {
+                spawn(move(l) || serve(l));
+                spawn(|| client())
+            },
+            Err(_) => event("bind failed"),
+        }
+    }
+}
+
+//> outcome: value ()
+//> trace: socket closed once, server read one byte, then end of stream, listener closed once

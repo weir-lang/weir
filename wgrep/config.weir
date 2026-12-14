@@ -2,7 +2,6 @@
 // cannot take.
 use std::args::{Arg, Error, Long, Parser, Value};
 use std::buf::{Buf};
-use std::bytes::{is_ascii_alphanumeric};
 use std::debug::{debug_str};
 use std::regex::{escape};
 use std::scan::{find};
@@ -27,12 +26,6 @@ pub enum Show: copy {
 pub enum Naming: copy {
     Named,
     Bare,
-}
-
-// How a block is searched: whole, where no match can hold a `\n`, else a line at a time.
-pub enum Reach: copy {
-    Blocks,
-    EachLine,
 }
 
 // Which ignore files beneath a searched directory are read. `.ignore` and `.rgignore` are read
@@ -75,7 +68,6 @@ pub enum Stats: copy {
 pub struct Config {
     pub show: Show,
     pub naming: Naming,
-    pub reach: Reach,
     // The pattern as it is compiled: PATTERN after the flags' prefix, escaped for `-F`.
     pub pattern: Buf<u8>,
     pub jobs: usize,
@@ -103,44 +95,6 @@ impl Display for Refusal {
             LineEnd => put_str("the literal \"\\n\" is not allowed in a regex"),
         }
     }
-}
-
-// Whether a match of `pattern` can hold a `\n`, judged by its text: `false` only for a pattern
-// made of literals, `.`, classes that list their members, groups, repeats, anchors and the
-// escapes `\w \d \b \B \S` or of a punctuation mark. A negated class, `\s`, `\W`, `\D`, `\p`, a
-// numbered escape, a control byte or the `s` flag may each reach a line's end.
-pub fn crosses_lines(pattern: &[u8]) -> Bool {
-    let n = pattern.len();
-    let i = 0usize;
-    while i < n {
-        let b = pattern[i];
-        let j = i +% 1;
-        let next = if j < n { pattern[j] } else { 0 };
-        if b < b' ' { return true };
-        if b == b'\\' {
-            let plain = !is_ascii_alphanumeric(next) && b' ' <= next;
-            if !(plain
-                || next == b'w'
-                || next == b'd'
-                || next == b'b'
-                || next == b'B'
-                || next == b'S') {
-                return true
-            };
-            i = j +% 1;
-            continue
-        };
-        if b == b'[' && (next == b'^' || next == b':') { return true };
-        if b == b'(' && next == b'?' {
-            let k = j +% 1;
-            while k < n && pattern[k] != b')' && pattern[k] != b':' && pattern[k] != b'<' {
-                if pattern[k] == b's' { return true };
-                k +%= 1
-            }
-        };
-        i = j
-    };
-    false
 }
 
 // Whether `arg` is the long option `--name`, which has no short form.
@@ -217,19 +171,7 @@ pub fn config(p: &mut Parser) -> Result<Config, Refusal> with Alloc {
         source.extend_from_bytes(b"(?m)")
     };
     if fixed { escape(&given[..], &mut source) } else { source.extend_from_bytes(&given[..]) };
-    let reach = if !fixed && crosses_lines(&given[..]) { EachLine } else { Blocks };
-    Ok(Config {
-        show,
-        naming: Named,
-        reach,
-        pattern: source,
-        jobs,
-        ignores,
-        hidden,
-        stats,
-        maps,
-        paths,
-    })
+    Ok(Config { show, naming: Named, pattern: source, jobs, ignores, hidden, stats, maps, paths })
 }
 
 // The paths `words` parse to, each followed by a `,`, and whether they ask for `Files`.

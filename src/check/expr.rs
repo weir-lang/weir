@@ -2616,19 +2616,21 @@ impl<'p> Checker<'p> {
     ) -> BTreeSet<Storage> {
         let mut out = BTreeSet::new();
         self.storage_regions(ty, &mut out);
-        self.origin_regions(ctx, flow, (ty, origins), &|_| false, &mut out);
+        self.origin_regions(ctx, flow, (ty, origins), false, &mut out);
         out
     }
 
     /// `reached_regions` through the value's origins alone: the region storage its borrows
-    /// and captures reach, not what its type names, each node `skip` names left out (what it
-    /// holds is not).
+    /// and captures reach, not what its type names. `hidden` (R-Spawn clause 15) leaves out
+    /// an `Element` node's own type, its callee's with regions uninstantiated (what it lends
+    /// from is reached), and counts a received node other than `*self` by its borrow
+    /// positions alone: its by-value parts are what its type shows, which the caller judged.
     pub(super) fn origin_regions(
         &self,
         ctx: &Ctx,
         flow: &Flow,
         (ty, origins): (&Ty, &BTreeSet<usize>),
-        skip: &dyn Fn(usize) -> bool,
+        hidden: bool,
         out: &mut BTreeSet<Storage>,
     ) {
         let place = (ctx.clause.is_some() && super::index::lends_its_place(ty))
@@ -2638,17 +2640,25 @@ impl<'p> Checker<'p> {
             .as_ref()
             .and_then(|p| self.content_place(ctx, flow, p));
         for x in flow.reach(origins) {
-            if skip(x) {
+            let node = &ctx.locals[x];
+            if hidden && node.kind == LocalKind::Element {
                 continue;
             }
-            let node = &ctx.locals[x];
             let at = (place.iter().chain(&content))
                 .find(|p| p.base.contains(&x))
                 .and_then(|p| match (&node.kind, node.ty()) {
                     (LocalKind::Referent, Ty::Borrow(_, t, _)) => self.ty_at_path(t, &p.path),
                     _ => self.ty_at_path(node.ty(), &p.path),
                 });
-            self.storage_regions(at.as_ref().unwrap_or(node.ty()), out);
+            match at {
+                Some(at) => self.storage_regions(&at, out),
+                None if hidden && node.kind == LocalKind::Referent && Some(x) != ctx.self_deps => {
+                    let mut positions = Vec::new();
+                    self.borrow_positions(node.ty(), &mut FxSet::default(), &mut positions);
+                    positions.iter().for_each(|p| self.storage_regions(p, out));
+                }
+                None => self.storage_regions(node.ty(), out),
+            }
             if Some(x) == ctx.self_deps {
                 self.self_regions(ctx, out);
             }
@@ -3566,10 +3576,14 @@ impl<'p> Checker<'p> {
                 }
             }
         }
-        // Taking apart a struct with drop glue would skip the glue (W-Move clause 3).
-        if let Some(s) = strukt.filter(|s| s.drop.is_some()) {
+        // Taking apart a raw-holding struct with drop glue skips the glue that destroys what its
+        // raw storage holds, which no binder owns: only `unsafe` code may (W-Move clause 3).
+        if let Some(s) = strukt.filter(|s| s.drop.is_some())
+            && ctx.unsafe_depth == 0
+            && self.idx.raw_holding(&s.name)
+        {
             let msg = format!(
-                "cannot take `{sty}` apart: `{}` declares `drop`, and its drop glue must run on the whole value; borrow its fields instead",
+                "cannot take `{sty}` apart outside `unsafe`: `{}` holds a raw pointer and declares `drop`, whose glue alone destroys what its storage holds; consume it through its functions",
                 s.name
             );
             self.err(Rule::Move, scrutinee.span, msg);
@@ -3825,7 +3839,7 @@ impl<'p> Checker<'p> {
 
     /// The W-Move hint for moving field `e` out of a struct local: take the struct apart
     /// (W-Match clause 3), as a surface program writes it. Empty where the base is no owned
-    /// struct local whose glue allows that.
+    /// struct local, or one with glue, which only its module takes apart (surface.md §5).
     fn take_apart_hint(&self, ctx: &Ctx, e: &Expr) -> String {
         let ExprKind::Field(base, f) = &e.kind else {
             return String::new();

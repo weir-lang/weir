@@ -1,7 +1,8 @@
 // `std::durable` over a journal whose reads fail. The first boot charges 5 and journals the
-// answer; the second boot runs the same workflow with every `read_at` failing with `EIO`. A failed
-// read is no end of the journal: `JournalFile` halts there, so the charge the journal holds is not
-// made again (one `charged` in the trace).
+// answer. In the second every `read_at` fails with `EIO` from the start: `open_journal`, which
+// reads the whole journal to check it, answers the error and the boot ends. In the third they
+// fail once the journal is open: a failed read is no end of the journal, `JournalFile` halts at
+// the replay, and so the charge the journal holds is not made again (one `charged` in the trace).
 use std::fs::{Fs, Dir};
 use std::memfs::{MemFs, root};
 use std::durable::{Durable, JournalFile, Workflow, open_journal};
@@ -114,9 +115,18 @@ handler Reads(fail: &Atomic<Bool>): shared strict cross for Fs with Fs portable,
     }
 }
 
-// One boot: the workflow, one charge of 5, resumed from the journal beneath `d`.
-fn boot(d: &Dir, total: &Atomic<Int>) -> Int with Fs, Alloc {alloc: tail} portable, Panic portable {
-    let Ok(f) = open_journal(d, Workflow { id: 1 }) else { return -1 };
+// One boot: the workflow, one charge of 5, resumed from the journal beneath `d`; reads fail
+// from the open on when `fail` is set, and from the replay on when `then` is.
+fn boot(d: &Dir, total: &Atomic<Int>, fail: &Atomic<Bool>, then: Bool) -> Int with
+    Fs,
+    Alloc {alloc: tail} portable,
+    Panic portable,
+{
+    let Ok(f) = open_journal(d, Workflow { id: 1 }) else {
+        event("not opened");
+        return -1
+    };
+    if then { fail.store(true, SeqCst) };
     let r = with JournalFile(&f) { with Stripe(total) { with Durable::<Shop> { charge(5) } } };
     let _ = f.close();
     r
@@ -127,13 +137,15 @@ fn main() -> Int with Alloc, Loopback, Panic {
     let fail = atomic(false);
     with MemFs(slots()) {
         if let Ok(d) = root() {
-            let _first = with Reads(&fail) { boot(&d, &total) };
+            let _first = with Reads(&fail) { boot(&d, &total, &fail, false) };
             fail.store(true, SeqCst);
-            let _again = with Reads(&fail) { boot(&d, &total) };
+            let _second = with Reads(&fail) { boot(&d, &total, &fail, false) };
+            fail.store(false, SeqCst);
+            let _third = with Reads(&fail) { boot(&d, &total, &fail, true) };
         }
     };
     total.load(SeqCst)
 }
 
-//> outcome: halt "durable: the journal could not be read" at 120:13
-//> trace: charged, fatal:durable: the journal could not be read
+//> outcome: halt "durable: the journal could not be read" at 130:13
+//> trace: charged, not opened, fatal:durable: the journal could not be read

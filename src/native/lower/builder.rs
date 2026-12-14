@@ -29,6 +29,10 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             cap_scopes: vec![Vec::new()],
             arena_places: HashMap::new(),
             pool_places: HashMap::new(),
+            pool_envs: Vec::new(),
+            outer_pool_envs: HashSet::new(),
+            outer_move: false,
+            pool_temps: HashSet::new(),
             gen_checks: None,
             extra_free_caps: BTreeMap::new(),
             glue_free_caps: BTreeMap::new(),
@@ -139,6 +143,51 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
         home: Option<String>,
     ) {
         self.drop_self = Some((self_lid, decl, targs, home));
+    }
+
+    /// Notes what the code being lowered at `self.cur` costs, for `weir build --cost-report`:
+    /// nothing unless the report was asked for, and nothing where no block is current (the code
+    /// is unreachable and emits nothing).
+    pub(super) fn note_cost(&mut self, note: impl FnOnce() -> crate::native::cost::Note) {
+        if self.cur.is_none() {
+            return;
+        }
+        if let Some(c) = &mut self.cx.cost {
+            c.notes.entry(self.name.clone()).or_default().push(note());
+        }
+    }
+
+    /// `note_cost` of a suspending perform of `op` (`E.op` as the program names it) handled by
+    /// handler instance `inst`: the clause its drive runs is named once lowering is done
+    /// (`LowerCtx::cost_lowered`).
+    pub(super) fn note_perform(&mut self, inst: &Inst, op: &str, shown: impl FnOnce() -> String) {
+        if self.cur.is_none() {
+            return;
+        }
+        let Some(c) = &mut self.cx.cost else {
+            return;
+        };
+        let notes = c.notes.entry(self.name.clone()).or_default();
+        let at = notes.len();
+        notes.push(crate::native::cost::Note::Perform {
+            op: shown(),
+            clause: None,
+        });
+        (c.performs).push((self.name.clone(), at, inst.clone(), op.to_string()));
+    }
+
+    /// `note_cost` of an index or slice bound at `at`, tested at run time if `retained`.
+    pub(super) fn note_bounds(&mut self, retained: bool, at: Span) {
+        self.note_cost(|| crate::native::cost::Note::Bounds { retained, at });
+    }
+
+    /// `note_cost` of `Alloc` op `op` through allocator `cid` at `at`.
+    pub(super) fn note_alloc(&mut self, op: &'static str, cid: &CapId, at: Span) {
+        if self.cx.cost.is_none() {
+            return;
+        }
+        let by = self.cx.allocator(cid);
+        self.note_cost(|| crate::native::cost::Note::Alloc { op, by, at });
     }
 
     pub(super) fn finish(self) -> MirFn {
@@ -323,6 +372,8 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             self.emit_unreachable();
         }
         if let Some(r) = &region_id {
+            // A `pool[c]()` temporary bound to a name is named from here.
+            self.pool_temps.remove(&local);
             // The owner `ty` is or borrows, one pointer per borrow (`&mut &Tracked[r; …]`); an
             // owner a pointer local reaches is one.
             let mut derefs = 0;
@@ -335,6 +386,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             if derefs == 0 && lty == MirTy::Ptr {
                 derefs = 1;
             }
+            let pool = matches!(owner, Ty::Owner(RegionClass::Pool, ..));
             let (places, mty) = self.owner_places(owner);
             let mut place = Place::local(local, if derefs == 0 { mty } else { lty });
             for i in 1..=derefs {
@@ -342,7 +394,13 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
                 place.proj.push(PlaceElem::Deref(t));
                 place.ty = t;
             }
-            places.insert(r.clone(), place);
+            // A pool bound by value where its region's pool already is elsewhere was copied
+            // here (an owned struct's owner field taken out); a borrow only names it.
+            if pool && derefs == 0 {
+                self.relocate_pool(r.clone(), place, true);
+            } else {
+                places.insert(r.clone(), place);
+            }
         }
         self.note_held_owners(&ty, local);
         let vb = VarBinding {
@@ -385,6 +443,92 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
         }
     }
 
+    /// Whether region `reg` has a place for an owner of `owner`'s class here (a pool's, or an
+    /// arena's): an owner of `reg` is bound, so a value of `owner`'s type in `reg` is that
+    /// owner moved (R-Owner clause 1: a move hands its region on), not a new one.
+    pub(super) fn owner_bound(&self, owner: &Ty, reg: &str) -> bool {
+        match under_borrows(owner) {
+            Ty::Owner(RegionClass::Pool, ..) => self.pool_places.contains_key(reg),
+            Ty::Owner(..) => self.arena_places.contains_key(reg),
+            _ => false,
+        }
+    }
+
+    /// Records that region `r`'s pool is at `place` from here, which every closure
+    /// environment made here holding its old address learns (`pool_envs`). `copied`: its
+    /// header was copied to `place` (a struct's field, a `with`'s state, a parameter), so the
+    /// header left behind is poisoned (`weir_rt_pool_moved`): a handle any other route still
+    /// checks through it halts "stale pool handle", and its release frees nothing. A copy of a
+    /// pool a closure made outside this `with` body reads is noted in `outer_move`, which the
+    /// body refuses (`refuse_outer_move`): that closure's environment is its maker's.
+    pub(super) fn relocate_pool(&mut self, r: String, place: Place, copied: bool) {
+        let Some(old) = self.pool_places.insert(r.clone(), place.clone()) else {
+            return;
+        };
+        if old == place {
+            return;
+        }
+        self.repoint_pool_envs(&r, place);
+        if copied {
+            self.outer_move |= self.outer_pool_envs.contains(&r);
+            // A `pool[c]()` temporary is named by nothing but the value it moves into.
+            if old.proj.is_empty() && self.pool_temps.contains(&old.local) {
+                return;
+            }
+            let at = self.addr_of_place(old);
+            self.rt(None, RtFn::PoolMoved, vec![at]);
+        }
+    }
+
+    /// Stores `place`'s address into every closure environment word made here that holds
+    /// region `r`'s pool.
+    fn repoint_pool_envs(&mut self, r: &str, place: Place) {
+        let words: Vec<Place> = (self.pool_envs.iter())
+            .filter(|(er, _)| er == r)
+            .map(|(_, w)| w.clone())
+            .collect();
+        if words.is_empty() {
+            return;
+        }
+        let addr = self.addr_of_place(place);
+        for w in words {
+            self.assign(w, Rvalue::Use(addr.clone()));
+        }
+    }
+
+    /// Refuses, at `span`, the copy `relocate_pool` noted of a pool a closure made outside
+    /// this `with` body reads, into what `into` names: the closure would read the header left
+    /// behind (rule: one cell per region per function, decision 14514).
+    pub(super) fn refuse_outer_move(&mut self, span: Span, into: &str) -> Res<()> {
+        if !std::mem::take(&mut self.outer_move) {
+            return Ok(());
+        }
+        Err(Outside::at(
+            format!(
+                "a `with` body moving into {into} a pool that a closure made outside the body \
+                 reads"
+            ),
+            span,
+        ))
+    }
+
+    /// The owner places before a branch, for `restore_moved_owners`.
+    pub(super) fn owners_mark(&self) -> OwnerMark {
+        (self.pool_places.clone(), self.arena_places.clone())
+    }
+
+    /// Puts back every region a branch re-pointed at a place of its own (an owner it moved
+    /// there, a borrow of the value holding it): a later branch, and the code past the join,
+    /// run on paths where the owner did not move, or where it moved and is no longer used
+    /// (R-Escape), so each finds the owner where it was before the branch, which is its live
+    /// place while every copy of a value holding it relocates it (`note_held_owner_fields`).
+    /// Regions the branch bound afresh stay.
+    pub(super) fn restore_moved_owners(&mut self, mark: &OwnerMark) {
+        let (pools, arenas) = mark;
+        (self.pool_places).extend(pools.iter().map(|(r, p)| (r.clone(), p.clone())));
+        (self.arena_places).extend(arenas.iter().map(|(r, p)| (r.clone(), p.clone())));
+    }
+
     /// Binds `name` to the outer binding `vb`, which this function (a closure's or a `with`
     /// body's) reaches through the pointer in `local`.
     pub(super) fn bind_by_ref(&mut self, name: String, vb: VarBinding, local: LocalId) {
@@ -395,7 +539,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
         if self.holds_home_owner(&vb.ty)
             && let Ok(mty) = self.cx.mir_ty(&vb.ty, Span::default())
         {
-            self.note_held_owner_fields(&vb.ty, Place::deref(local, mty));
+            self.note_held_owner_fields(&vb.ty, Place::deref(local, mty), false);
         }
         let closure = vb.closure.and_then(|c| {
             if c.suspends || c.template.is_some() {
@@ -417,6 +561,92 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
         self.push_var(name, vb);
     }
 
+    /// The region an owner of type `ty` that the `let` initialised by `init` binds already
+    /// has here: the owner moved into the binding (from a call's result, a block's or a
+    /// branch's value, a handler's field in `finally`), so its region's owner is now this
+    /// binding. The checker's binder region keeps the moved owner's (R-Owner clause 1), read
+    /// as this function bound it, else as the region the value's type names when that is the
+    /// checker's region; `None` for a new owner.
+    pub(super) fn moved_owner_region(&self, init: &Expr, ty: &Ty) -> Option<String> {
+        if !matches!(ty, Ty::Owner(..)) {
+            return None;
+        }
+        let c = self.cx.idx.binder_region(init)?;
+        if let Some(r) = self.checker_regions.get(c)
+            && self.owner_bound(ty, r)
+        {
+            return Some(r.clone());
+        }
+        let b = ty.owner_brand()?;
+        let named = b == c || self.region_of(c) == b;
+        (named && self.owner_bound(ty, b)).then(|| b.to_string())
+    }
+
+    /// Where a `let` initialised by `init` keeps the moved pool it binds, of type `ty` and
+    /// region `rid`: the cell its region's pool already has here, or, for a value holding
+    /// its home's pool moved out of a variable, that variable's storage. The pool stays where
+    /// every address taken of it before the move (a closure's environment, a callee's pool
+    /// pointer, a frame) points, so no copy of it goes stale when the moved one grows; `None`
+    /// for a new owner.
+    pub(super) fn moved_pool_cell(
+        &mut self,
+        init: &Expr,
+        ty: &Ty,
+        rid: Option<&str>,
+    ) -> Option<Place> {
+        if matches!(ty, Ty::Owner(RegionClass::Pool, ..)) {
+            return self.pool_places.get(rid?).cloned();
+        }
+        let ExprKind::Var(x) = &init.kind else {
+            return None;
+        };
+        if !self.holds_home_owner(ty) || self.cx.has_arena_owner(ty) {
+            return None;
+        }
+        let vb = self.lookup_var(x)?.clone();
+        self.var_place(&vb).ok()
+    }
+
+    /// Binds `name`, of type `ty` and region `rid`, to `cell`, where value `op` is stored
+    /// unless `op` reads it (`moved_pool_cell`). A pool stored back into its cell is read
+    /// there again by every closure made here, wherever it went meanwhile (a `with`'s state
+    /// that its `finally` gave back).
+    pub(super) fn bind_in_cell(
+        &mut self,
+        name: &str,
+        cell: Place,
+        op: Operand,
+        ty: Ty,
+        rid: Option<String>,
+    ) {
+        if !matches!(&op, Operand::Place(p) if *p == cell) {
+            self.assign(cell.clone(), Rvalue::Use(op));
+            if let Some(r) = rid.as_deref()
+                && matches!(ty, Ty::Owner(RegionClass::Pool, ..))
+            {
+                self.repoint_pool_envs(r, cell.clone());
+            }
+        }
+        self.bind_at(name, cell, ty, rid);
+    }
+
+    /// Binds `name`, of type `ty` and region `rid`, to the value at `cell`.
+    pub(super) fn bind_at(&mut self, name: &str, cell: Place, ty: Ty, rid: Option<String>) {
+        if cell.proj.is_empty() {
+            self.bind_var(name, cell.local, ty, rid, None);
+        } else {
+            let ptr = self.temp_local(MirTy::Ptr, Rvalue::AddrOf(cell));
+            let vb = VarBinding {
+                local: ptr,
+                ty,
+                region_id: rid,
+                closure: None,
+                by_ref: true,
+            };
+            self.bind_by_ref(name.to_string(), vb, ptr);
+        }
+    }
+
     /// Records where the owners a local `local` of type `ty` holds live (R-Home clause 15): a
     /// struct, or a borrow of one, whose fields hold its home's owner.
     fn note_held_owners(&mut self, ty: &Ty, local: LocalId) {
@@ -431,27 +661,127 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
         } else {
             Place::local(local, mty)
         };
-        self.note_held_owner_fields(ty, place);
+        // A value bound here (not a borrow) holds a copy of the owners it holds.
+        let copied = !matches!(ty, Ty::Borrow(..));
+        self.note_held_owner_fields(ty, place, copied);
     }
 
-    /// Whether `ty`, through borrows, is a homed struct a field of which may hold its home's
-    /// owner: an owner, or a struct in the same home.
+    /// Whether `ty`, through borrows and arrays, is a homed struct a field of which, or a
+    /// homed enum a variant's payload of which, may hold its home's owner: an owner, or a
+    /// struct, enum or array of them in the same home.
     pub(super) fn holds_home_owner(&self, mut ty: &Ty) -> bool {
-        while let Ty::Borrow(_, t, _) = ty {
+        while let Ty::Borrow(_, t, _) | Ty::Array(_, t) = ty {
             ty = t;
         }
         let Ty::Named(sname, Some(_), _) = ty else {
             return false;
         };
-        self.cx
-            .idx
-            .struct_decl(sname)
-            .is_some_and(|s| s.fields.iter().any(|f| home_owner_field(&f.ty)))
+        let idx = self.cx.idx;
+        match idx.struct_decl(sname) {
+            Some(s) => s.fields.iter().any(|f| home_owner_field(&f.ty)),
+            None => (idx.enum_decl(sname)).is_some_and(|e| {
+                (e.variants.iter()).any(|v| v.fields.iter().any(|(t, _)| home_owner_field(t)))
+            }),
+        }
+    }
+
+    /// Whether a value of type `t` (one `holds_home_owner` accepts, or a field's declared
+    /// type) may hold its home's owner where only the value says: in an enum's payload, or in
+    /// an array's element.
+    fn home_owner_unfixed(&self, t: &Ty) -> bool {
+        let idx = self.cx.idx;
+        match t {
+            Ty::Array(..) => true,
+            Ty::Named(n, Some(_), _) => match idx.enum_decl(n) {
+                Some(e) => {
+                    (e.variants.iter()).any(|v| v.fields.iter().any(|(t, _)| home_owner_field(t)))
+                }
+                None => (idx.struct_decl(n)).is_some_and(|s| {
+                    (s.fields.iter())
+                        .any(|f| home_owner_field(&f.ty) && self.home_owner_unfixed(&f.ty))
+                }),
+            },
+            _ => false,
+        }
+    }
+
+    /// The address of region `home`'s pool in the value of type `ty` at `place`, or
+    /// `fallback` where the value does not hold it: a pool owner's own; a struct's, its
+    /// fields' in order; an array's, its elements' in order; an enum's, that of the variant
+    /// it is in, chosen by its tag, so an enum in a variant holding no pool leaves `fallback`.
+    fn held_pool_addr(&mut self, ty: &Ty, place: Place, home: &str, fallback: Operand) -> Operand {
+        let idx = self.cx.idx;
+        let (name, h, targs) = match ty {
+            Ty::Owner(RegionClass::Pool, ..) => return self.addr_of_place(place),
+            Ty::Array(n, t) => {
+                let Ok(emty) = self.cx.mir_ty(t, Span::default()) else {
+                    return fallback;
+                };
+                let base = self.addr_of_place(place);
+                let mut acc = fallback;
+                for i in 0..n.known() {
+                    let index = Operand::Int(i as i64);
+                    let at = Rvalue::PtrIndex {
+                        ty: emty,
+                        ptr: base.clone(),
+                        index,
+                    };
+                    let elem = self.temp_local(MirTy::Ptr, at);
+                    acc = self.held_pool_addr(t, Place::deref(elem, emty), home, acc);
+                }
+                return acc;
+            }
+            Ty::Named(name, Some(h), targs) if h == home => (name, h, targs),
+            _ => return fallback,
+        };
+        if let Some(s) = idx.struct_decl(name) {
+            let mut acc = fallback;
+            for f in s.fields.iter().filter(|f| home_owner_field(&f.ty)) {
+                let Ok((_, i, fty)) = self.field_of(name, Some(h), targs, &f.name) else {
+                    continue;
+                };
+                let Ok(fmty) = self.cx.mir_ty(&fty, Span::default()) else {
+                    continue;
+                };
+                let fplace = place.clone().project(PlaceElem::Field(i, fmty));
+                acc = self.held_pool_addr(&fty, fplace, home, acc);
+            }
+            return acc;
+        }
+        let Some(e) = idx.enum_decl(name) else {
+            return fallback;
+        };
+        let Ok(mname) = self.cx.ensure_enum_layout(e, targs) else {
+            return fallback;
+        };
+        let sub = subst_for(&e.tparams, targs);
+        let tag = self.read_tag(place.clone(), mname);
+        let mut acc = fallback;
+        for v in &e.variants {
+            if !v.fields.iter().any(|(t, _)| home_owner_field(t)) {
+                continue;
+            }
+            let Some(vl) = self.cx.variant_layout(mname, &v.name).cloned() else {
+                continue;
+            };
+            let mut addr = acc.clone();
+            for (i, (t, _)) in v.fields.iter().enumerate() {
+                if home_owner_field(t) {
+                    let (fp, ft) = super::walk::payload_place(&place, (v, &vl), &sub, Some(h), i);
+                    addr = self.held_pool_addr(&ft, fp, home, addr);
+                }
+            }
+            let case = self.cx.layouts[mname].tag_operand(&vl);
+            let is = self.temp(MirTy::Bool, Rvalue::Binary(BinOp::Eq, tag.clone(), case));
+            acc = self.temp(MirTy::Ptr, Rvalue::SelectUnpredictable(is, addr, acc));
+        }
+        acc
     }
 
     /// `note_held_owners` for a value of type `ty` at `place`: each field holding the home's
-    /// owner, directly or through an owned struct in the same home, is that region's owner.
-    pub(super) fn note_held_owner_fields(&mut self, ty: &Ty, mut place: Place) {
+    /// owner, directly or through an owned struct in the same home, is that region's owner;
+    /// `copied`: the value at `place` is a copy (`relocate_pool`).
+    pub(super) fn note_held_owner_fields(&mut self, ty: &Ty, mut place: Place, copied: bool) {
         let mut ty = ty;
         while let Ty::Borrow(_, t, _) = ty {
             let Ok(mty) = self.cx.mir_ty(t, Span::default()) else {
@@ -460,6 +790,28 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             place.proj.push(PlaceElem::Deref(mty));
             place.ty = mty;
             ty = t;
+        }
+        // An owner in an enum's payload or an array's element is where the value puts it:
+        // found through a pointer chosen by tag and element, the place before kept for a value
+        // without it. The header left behind is not poisoned: for a value without the pool,
+        // the place before is the pool's live one.
+        if self.home_owner_unfixed(ty) {
+            let mut elem = ty;
+            while let Ty::Array(_, t) = elem {
+                elem = t;
+            }
+            let Ty::Named(_, Some(home), _) = elem else {
+                return;
+            };
+            let Some(old) = self.pool_places.get(home.as_str()).cloned() else {
+                return;
+            };
+            let before = self.addr_of_place(old);
+            let at = self.held_pool_addr(ty, place, home, before);
+            let ptr = self.temp_local(MirTy::Ptr, Rvalue::Use(at));
+            self.outer_move |= copied && self.outer_pool_envs.contains(home.as_str());
+            self.relocate_pool(home.to_string(), Place::deref(ptr, MirTy::Pool), false);
+            return;
         }
         let Ty::Named(sname, Some(home), stargs) = ty else {
             return;
@@ -481,11 +833,13 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             let mut fplace = place.clone();
             fplace.proj.push(PlaceElem::Field(idx, fmty));
             fplace.ty = fmty;
-            if matches!(fty, Ty::Owner(..)) {
+            if matches!(fty, Ty::Owner(RegionClass::Pool, ..)) {
+                self.relocate_pool(home.to_string(), fplace, copied);
+            } else if matches!(fty, Ty::Owner(..)) {
                 let (places, _) = self.owner_places(&fty);
                 places.insert(home.to_string(), fplace);
             } else if matches!(&fty, Ty::Named(_, Some(h), _) if h == home) {
-                self.note_held_owner_fields(&fty, fplace);
+                self.note_held_owner_fields(&fty, fplace, copied);
             }
         }
     }
@@ -1126,6 +1480,7 @@ fn home_owner_field(t: &Ty) -> bool {
     match t {
         Ty::Owner(..) => true,
         Ty::Named(_, Some(h), _) => h == crate::syntax::HOME,
+        Ty::Array(_, t) => home_owner_field(t),
         _ => false,
     }
 }

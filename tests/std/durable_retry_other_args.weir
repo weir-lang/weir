@@ -1,0 +1,46 @@
+// After an unsettled answer only the same op with the same arguments may run (std/durable.weir
+// "Only the same op may follow an unsettled answer"): this workflow, refused at a charge of 1999
+// cents, tries 2000 next. A replay whose first try is taken would charge 1999 where the journal
+// holds the answer to 2000. `JournalFile` halts at the second charge before it is performed: one
+// `refused` in the trace.
+use std::durable::{Durable, JournalFile, Retry, Workflow, open_journal};
+use std::fs::{Fs, Dir};
+use std::memfs::{MemFs, root};
+
+effect Shop {
+    once fn charge(cents: Int) -> Result<Int, Retry<Int>>;
+}
+
+handler Stripe: shared for Shop {
+    tail fn charge(cents) {
+        event("refused");
+        Err(Retry { error: cents })
+    }
+}
+
+// A second try at another amount.
+fn haggle() -> Int with Shop {
+    match charge(1999) {
+        Ok(r) => r,
+        Err(_) => match charge(2000) {
+            Ok(r) => r,
+            Err(_) => -1,
+        },
+    }
+}
+
+fn run(d: &Dir) -> Int with Fs, Alloc {alloc: tail} portable, Panic portable {
+    let Ok(f) = open_journal(d, Workflow { id: 3 }) else { return -1 };
+    let r = with JournalFile(&f) { with Stripe { with Durable::<Shop> { haggle() } } };
+    let _ = f.close();
+    r
+}
+
+fn main() -> Int with Alloc, Loopback, Panic {
+    let out = -1;
+    with MemFs(slots()) { if let Ok(d) = root() { out = run(&d) } };
+    out
+}
+
+//> outcome: halt "durable: after an unsettled answer only the same op with the same arguments may run" at 34:13
+//> trace: refused, fatal:durable: after an unsettled answer only the same op with the same arguments may run

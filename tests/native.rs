@@ -31,6 +31,8 @@ mod inline;
 mod link;
 #[path = "native/map.rs"]
 mod map;
+#[path = "native/pool_moves.rs"]
+mod pool_moves;
 #[path = "native/scan.rs"]
 mod scan;
 #[path = "native/simd.rs"]
@@ -4626,6 +4628,46 @@ fn queued_cancel_dies_with_its_key_real_backends() {
     }
 }
 
+/// Decisions 14670 and 14671 (round r14500): a scope's cancel against its tasks' parks and joins
+/// on `Pool`'s four workers (`tests/native/scope_cancel_stress.weir`), 3000 rounds of each mode,
+/// with a task always ready so the pool's sweep never ends a task the cancel missed: `park`, the
+/// cancel racing two tasks' starts and parks (a key in a re-check loop, `Notify::notified`); `walk`,
+/// the cancel's walk meeting inner scopes joined, closed and reopened while two tasks churn scopes
+/// of their own, whose tasks a walk acting on a reused group slot would cancel (the review of
+/// f32577a64: before the group's close took the runtime lock). On the simulator and each real
+/// backend every round ends and no churned task is cancelled; built `--tsan`, once a mode on
+/// each, no race is reported.
+#[test]
+fn scope_cancel_stress_real_backends() {
+    let src = include_str!("native/scope_cancel_stress.weir");
+    let at = "fn mode() -> Int {\n    0\n}";
+    assert!(src.contains(at), "the program names its mode");
+    let want = "outcome: value 3000\n";
+    let tsan = !tsan_skipped();
+    for mode in [0, 1] {
+        let an =
+            surface_analysis(&src.replace(at, &format!("fn mode() -> Int {{\n    {mode}\n}}")));
+        let bin = Bin::of(&an, O2);
+        let out = bin.run(Device::Sim, &[]);
+        assert!(
+            String::from_utf8_lossy(&out.stdout).starts_with(want),
+            "mode {mode} on Sim: {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        run_real_backends(&bin, None, &[], 2, want);
+        if tsan {
+            run_real_backends(
+                &Bin::of(&an, O2_TSAN),
+                Some(Sanitizer::Thread),
+                &[],
+                1,
+                want,
+            );
+        }
+    }
+}
+
 /// `src` with its `fn mode() -> Int { 0 }` answering `mode`.
 fn with_mode(src: &str, mode: u32) -> String {
     let at = "fn mode() -> Int { 0 }";
@@ -8115,6 +8157,26 @@ fn main() -> Int with Alloc, Reactor, Sys, Threads {
     );
 }
 
+/// One `std::regex::Regex` shared by `&` between two tasks on `Pool`'s two workers, each searching
+/// with a cache of its own (tests/std/regex_shared.weir), built `--tsan`: no data race reported in
+/// 5 runs on each real backend.
+#[test]
+fn regex_shared_tsan() {
+    if tsan_skipped() {
+        return;
+    }
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/std/regex_shared.weir");
+    let src = std::fs::read_to_string(&path).expect("read tests/std/regex_shared.weir");
+    let tsan = Bin::of(&file_analysis(&path, &src), O2_TSAN);
+    run_real_backends(
+        &tsan,
+        Some(Sanitizer::Thread),
+        &[],
+        5,
+        "outcome: value 32\n",
+    );
+}
+
 /// Whether a TSan test is skipped: clang cannot link `-fsanitize=thread` here, and
 /// `WEIR_ALLOW_NO_TSAN=1` allows the skip (without it the test fails).
 fn tsan_skipped() -> bool {
@@ -8382,7 +8444,7 @@ fn sim_demo_runs_natively_and_replays_the_explored_failure() {
     let replay = run(&build("search.weir"), Device::Sim, &["--coins", &coins]);
     assert_eq!(
         replay,
-        "outcome: halt \"the balance is wrong: a deposit was lost or applied twice\" at 29:9\n\
+        "outcome: halt \"the balance is wrong: a deposit was lost or applied twice\" at 27:9\n\
          trace: retry, fatal:the balance is wrong: a deposit was lost or applied twice\n"
     );
 }
@@ -8563,8 +8625,8 @@ fn durable_demo_resumes_natively_and_replays_the_explored_failure() {
 /// `std::durable` refuses a record over `MAX_RECORD` as it journals it, which the interpreter's
 /// step budget and the simulator's 16 MiB file cannot reach: tests/native/durable_record_limit.weir
 /// on each real backend replays a record of exactly 16 MiB, then halts at the record a byte longer
-/// before writing any of it. It was written whole and read back as the journal's end, losing the
-/// record after it.
+/// before writing any of it, its journal holding its 24-byte header alone. It was written whole
+/// and read back as the journal's end, losing the record after it.
 #[test]
 fn durable_record_limit_real_backends() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/native/durable_record_limit.weir");
@@ -8575,7 +8637,7 @@ fn durable_record_limit_real_backends() {
     let after = |dir: &Path| {
         let over = std::fs::metadata(dir.join("journal-18446744073709551615"))
             .expect("the journal for u64::MAX was created");
-        assert_eq!(over.len(), 0, "the record over the limit was written");
+        assert_eq!(over.len(), 24, "the record over the limit was written");
         assert!(!dir.join("journal-00000000000000000000").exists());
     };
     run_real_backends_in(&bin, &[], &[], |_| {}, &want, after);
@@ -8813,8 +8875,8 @@ fn std_net_programs_real_backends() {
             .collect();
         // A program that opens sockets holds its ports, or listens on port 0 alone, where the
         // system picks a free one (`net_half_close.weir`); `net_now.weir` opens none.
-        let opens = (src.contains("listen(") || src.contains("connect("))
-            && !src.contains("listen(Addr::loopback(0)");
+        let opens = (src.contains("Listener::bind(") || src.contains("Socket::connect("))
+            && !src.contains("Listener::bind(Addr::loopback(0)");
         assert!(
             !opens || !held.is_empty(),
             "{name}: no `const …: u16 = <port>;`"
@@ -9226,6 +9288,69 @@ fn http_evented_serves_after_emfile_real_backends() {
 #[test]
 fn http_blocking_serves_after_emfile_real_backends() {
     serves_after_emfile("blocking.weir");
+}
+
+/// The descriptors of the server `pid` a connection could leave open: all of them but each device
+/// worker's own two, its epoll instance or io_uring ring and the wake eventfd made before it
+/// (`ensure` in src/native/rt_dev.c). A worker makes them at its first device use (`dev_me` in
+/// src/native/rt.c), which can come after `http_checks`: a worker the load kept off its cpu while
+/// they ran takes its first connection later and keeps the two for the server's life. 0 once the
+/// process is gone.
+fn connection_descriptors(pid: u32) -> usize {
+    let Ok(dir) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
+        return 0;
+    };
+    let (mut all, mut instances) = (0usize, 0);
+    for entry in dir.flatten() {
+        all += 1;
+        let target = std::fs::read_link(entry.path()).unwrap_or_default();
+        let device = ["anon_inode:[eventpoll]", "anon_inode:[io_uring]"];
+        instances += usize::from(device.iter().any(|d| target == Path::new(d)));
+    }
+    // Saturating: a worker attaching during the scan can show its instance and not its eventfd.
+    all.saturating_sub(2 * instances)
+}
+
+/// `std::net::Socket` closes the connection a handler task ends with, through its drop: once the
+/// server has served `http_checks`, its descriptors are counted (`connection_descriptors`), twenty
+/// requests that close and twenty connections that send nothing are served, the count comes back
+/// to no more than it was, and the server still answers, on each real backend. No more, not equal:
+/// the keep-alive connection `http_checks` ends with may still be open when the start is read, and
+/// a leak of one descriptor a connection would leave forty over. The last request fails a server
+/// that died, whose count is 0.
+fn closes_every_connection(main: &str) {
+    serve_http_main(main, None, None, |port, pid| {
+        http_checks(port)?;
+        let count = || connection_descriptors(pid);
+        let start = count();
+        for i in 0..20 {
+            raw_request(port, b"GET / HTTP/1.0\r\n\r\n")
+                .map_err(|e| format!("request {i}: {e}"))?;
+            drop(TcpStream::connect(("127.0.0.1", port)).map_err(|e| format!("connect {i}: {e}"))?);
+        }
+        poll("descriptors back to their start", || {
+            (count() <= start).then_some(Ok(()))
+        })
+        .map_err(|e| format!("{e}: {} open, {start} before", count()))?;
+        let hello =
+            "HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\nhello, weir\n";
+        let got = raw_request(port, b"GET / HTTP/1.0\r\n\r\n")
+            .map_err(|e| format!("GET / after the connections closed: {e}"))?;
+        if got != hello {
+            return Err(format!("GET / after the connections closed: got {got:?}"));
+        }
+        Ok(())
+    });
+}
+
+#[test]
+fn http_evented_closes_every_connection_real_backends() {
+    closes_every_connection("evented.weir");
+}
+
+#[test]
+fn http_blocking_closes_every_connection_real_backends() {
+    closes_every_connection("blocking.weir");
 }
 
 /// The threads of the server `pid`: its main thread and one per `par` branch past the first.
@@ -10316,33 +10441,23 @@ fn stdout_is_written_before_a_wait_real_backends() {
     let port = reserve_port();
     let server = |executor: &str, row: &str| {
         format!(
-            "use std::net::{{Addr, Net, Blocking, Evented, Socket, listen, accept, close}};
+            "use std::net::{{Addr, Net, Blocking, Evented, Listener}};
 
-fn serve(l: Fd, got: &Atomic<Int>) with Net {{
-    {{
-        match accept(&l) {{
-            Ok(c) => {{
-                let s = Socket {{ fd: c }};
-                got.store(1, SeqCst)
-            }},
-            Err(_) => (),
-        }}
-    }} on_abort {{
-        close(l);
+fn serve(l: Listener, got: &Atomic<Int>) with Net {{
+    match l.accept() {{
+        Ok(_s) => got.store(1, SeqCst),
+        Err(_) => (),
     }};
-    close(l);
     stop()
 }}
 
 fn main() -> Int with {row} {{
     let got = atomic(0);
     with {executor} {{
-        match listen(Addr::loopback({}), 8) {{
+        match Listener::bind(Addr::loopback({}), 8) {{
             Ok(l) => {{
                 Stdout.write(\"ready\\n\");
-                spawn(move(l on_abort {{
-                    close(l);
-                }}) || -> Unit {{ serve(l, &got) }})
+                spawn(move(l) || serve(l, &got))
             }},
             Err(_) => (),
         }}
@@ -10782,7 +10897,8 @@ fn nested_with_bodies_pass_only_reached_capabilities() {
 /// U+0800 and patterns of them around large classes, against a search a character at a time,
 /// 3000 random patterns on the Pike VM against their ASCII spelling on the lazy DFA, and 2000
 /// random patterns of every Unicode word boundary on the lazy DFA, which decodes characters,
-/// against the Pike VM.
+/// against the Pike VM; tests/std/regex_cache.weir, a `Cache` shared by 200 haystacks a pattern,
+/// one of them a DFA's thrash, against a cache fresh for each.
 #[test]
 fn regex_long_native() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -10800,6 +10916,7 @@ fn regex_long_native() {
             "regex_engines",
             "10000 patterns, 2369 one-pass, 973170 searches, 0 differ",
         ),
+        ("regex_cache", "229544 searches, 0 differ"),
     ];
     common::par_map(cases, |(name, last)| {
         let path = root.join(format!("tests/std/{name}.weir"));
@@ -10969,3 +11086,82 @@ fn id(x: Int) -> Int { x }
 fn seven() -> Int { 7 }
 fn main() -> Int { let v: Int = with g = Plain { id(return seven()) }; v +% 1 }
 "#;
+
+/// `weir build --cost-report`'s frame sizes and alignments are LLVM's: for each suspending unit
+/// of an evented server and of a program with frames past a chunk, the size and alignment of
+/// its `%s.sframe.<symbol>` type in the build's own IR, folded by clang.
+#[test]
+fn cost_report_frames_are_the_ir_frames() {
+    use std::fmt::Write as _;
+    use weir::json::Json;
+    // `llvm.rs`'s `Ident`: every byte that is not alphanumeric, `_` or `.` spelled `_XX`.
+    let ident = |name: &str| {
+        let mut out = String::from("%s.sframe.");
+        for b in name.bytes() {
+            match b.is_ascii_alphanumeric() || b == b'_' || b == b'.' {
+                true => out.push(char::from(b)),
+                false => _ = write!(out, "_{b:02x}"),
+            }
+        }
+        out
+    };
+    let dir = Scratch::new("cost-frames");
+    for program in [
+        "examples/http/evented.weir",
+        "tests/native/par_big_frames.w",
+    ] {
+        let ll = dir.join("p.ll");
+        let out = Command::new(env!("CARGO_BIN_EXE_weir"))
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .args(["build", "--emit-llvm", "-o"])
+            .arg(&ll)
+            .args(["--cost-report=json", program])
+            .output_within(TOOL_LIMIT)
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "{program}: {stderr}");
+        let report = Json::parse(&String::from_utf8_lossy(&out.stdout)).expect("the JSON report");
+        let int = |j: &Json, k: &str| j.get(k).and_then(Json::as_i64).expect("an integer");
+        let frames: Vec<(String, i64, i64)> = (report.get("functions").and_then(Json::as_arr))
+            .expect("functions")
+            .iter()
+            .filter_map(|f| {
+                let fr = f.get("frame").filter(|fr| **fr != Json::Null)?;
+                let sym = f.get("symbol").and_then(Json::as_str).expect("a symbol");
+                Some((ident(sym), int(fr, "bytes"), int(fr, "align")))
+            })
+            .collect();
+        assert!(!frames.is_empty(), "{program}: no frame");
+        let mut ir = std::fs::read_to_string(&ll).expect("the IR");
+        for (i, (t, _, _)) in frames.iter().enumerate() {
+            assert!(
+                ir.contains(&format!("\n{t} = type ")),
+                "{program}: no `{t}`"
+            );
+            _ = writeln!(
+                ir,
+                "define i64 @cost.size{i}() {{ ret i64 ptrtoint (ptr getelementptr ({t}, ptr null, i32 1) to i64) }}"
+            );
+            _ = writeln!(
+                ir,
+                "define i64 @cost.align{i}() {{ ret i64 ptrtoint (ptr getelementptr ({{ i8, {t} }}, ptr null, i32 0, i32 1) to i64) }}"
+            );
+        }
+        let opt = native::optimise_llvm(&ir).expect("clang -O2");
+        let folded = |f: &str| -> i64 {
+            let at = opt
+                .find(&format!("@{f}()"))
+                .unwrap_or_else(|| panic!("no `{f}`"));
+            let ret = opt[at..].find("ret i64 ").expect("a return") + at + "ret i64 ".len();
+            let n = &opt[ret..][..opt[ret..].find('\n').expect("a line")];
+            n.parse().unwrap_or_else(|_| panic!("`{f}` folds to `{n}`"))
+        };
+        for (i, (t, bytes, align)) in frames.iter().enumerate() {
+            let got = (
+                folded(&format!("cost.size{i}")),
+                folded(&format!("cost.align{i}")),
+            );
+            assert_eq!(got, (*bytes, *align), "{program}: `{t}`");
+        }
+    }
+}

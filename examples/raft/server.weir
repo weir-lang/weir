@@ -15,7 +15,7 @@ use std::map::{HashMap};
 use std::sync::{Notify};
 use std::fs::{Dir};
 use std::error::{ErrorKind};
-use std::net::{Addr, Net, Shutdown, Socket, listen, accept, connect, recv, close};
+use std::net::{Addr, Listener, Net, Shutdown, Socket};
 use std::sim::{Crash, crash_point, net_world, node, disk_root, Network, Draws};
 use std::rand::{Draw};
 use std::time::{Duration};
@@ -178,21 +178,14 @@ fn start_listener(port: u16, inbox: &Arc<Inbox>, nonce: u64, base: u16, tick: In
     Lock portable,
     Alloc portable,
 {
-    let Ok(l) = listen(Addr::loopback(port), 128) else { return false };
+    let Ok(l) = Listener::bind(Addr::loopback(port), 128) else { return false };
     let ib = arc_clone(inbox);
-    spawn(move(l on_abort {
-        close(l);
-    }, ib) || -> Unit {
-        acceptor(&l, &ib, nonce, base, tick) on_abort {
-            close(l);
-        };
-        close(l);
-    });
+    spawn(move(l, ib) || acceptor(&l, &ib, nonce, base, tick));
     true
 }
 
 // Takes connections on `l` until the runtime stops, each into a task of its own.
-fn acceptor(l: &Fd, inbox: &Arc<Inbox>, nonce: u64, base: u16, tick: Int) with
+fn acceptor(l: &Listener, inbox: &Arc<Inbox>, nonce: u64, base: u16, tick: Int) with
     Net,
     Lock portable,
     Alloc portable,
@@ -200,20 +193,16 @@ fn acceptor(l: &Fd, inbox: &Arc<Inbox>, nonce: u64, base: u16, tick: Int) with
     let count = 0u64;
     let serving = true;
     while serving {
-        match accept(l) {
-            Ok(c) => {
+        match l.accept() {
+            Ok(s) => {
                 let ib = arc_clone(inbox);
                 count +%= 1;
                 let conn = count & LOW;
                 let client = nonce | (count & 16777215);
                 if base == 0 {
-                    spawn(move(c on_abort {
-                        close(c);
-                    }, ib) || -> Unit { peer_reader(Socket { fd: c }, &ib) })
+                    spawn(move(s, ib) || peer_reader(s, &ib))
                 } else {
-                    spawn(move(c on_abort {
-                        close(c);
-                    }, ib) || -> Unit { client_conn(Socket { fd: c }, conn, client, &ib, base) })
+                    spawn(move(s, ib) || client_conn(s, conn, client, &ib, base))
                 }
             },
             Err(Cancelled) => serving = false,
@@ -266,7 +255,7 @@ fn peer_reader(s: Socket, inbox: &Arc<Inbox>) with Net, Lock portable, Alloc por
     let chunk = [0u8; CHUNK];
     let open = true;
     while open {
-        match recv(&s.fd, &mut chunk) {
+        match s.recv(&mut chunk) {
             Ok(n) => if n == 0 {
                 open = false
             } else {
@@ -317,8 +306,8 @@ fn sender(q: &Arc<Outq>, port: u16) with Net, Lock portable, Alloc portable {
         let b = q.bytes.with_lock(|x| replace(x, Buf::new()));
         if b.len > 0 {
             if conn.is_none() {
-                if let Ok(fd) = connect(Addr::loopback(port)) {
-                    let _old = replace(&mut conn, Some(Socket { fd: fd }));
+                if let Ok(s) = Socket::connect(Addr::loopback(port)) {
+                    let _old = replace(&mut conn, Some(s));
                 }
             };
             let ok = match &conn {
@@ -356,7 +345,7 @@ fn client_conn(s: Socket, conn: u64, client: u64, inbox: &Arc<Inbox>, base: u16)
     let seq = 0u64;
     let open = true;
     while open {
-        match recv(&s.fd, &mut chunk) {
+        match s.recv(&mut chunk) {
             Ok(n) => if n == 0 {
                 open = false
             } else {
@@ -632,8 +621,7 @@ fn answer_in_pieces(req: &[u8]) -> Buf<u8> with Alloc, Loopback, Panic, Lock {
         });
         sleep(100);
         let got: Buf<u8> = Buf::new();
-        if let Ok(fd) = connect(Addr::loopback(7800)) {
-            let s = Socket { fd: fd };
+        if let Ok(s) = Socket::connect(Addr::loopback(7800)) {
             for i in 0..req.len() {
                 let Some(one) = range(req, i, i +% 1) else { break };
                 if s.send_all(one).is_err() { break };
@@ -641,7 +629,7 @@ fn answer_in_pieces(req: &[u8]) -> Buf<u8> with Alloc, Loopback, Panic, Lock {
             let _shut = s.shutdown(Shutdown::Write);
             let chunk = [0u8; 64];
             loop {
-                match recv(&s.fd, &mut chunk) {
+                match s.recv(&mut chunk) {
                     Ok(n) => if n == 0 { break } else { got.extend_from_bytes(&chunk[..n]) },
                     Err(_) => break,
                 }

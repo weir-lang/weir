@@ -12,25 +12,20 @@
 // world, and cancelling a paused task runs it on to its next suspension, so its `park` is readied
 // while the `accept` is in flight. Every path of each ends with every task of the world, or of the
 // node, cancelled once, before it starts if it had not, and the live task woken.
-use std::net::{Addr, Net, listen, accept, close};
+use std::net::{Addr, Net, Listener};
 use std::sim::{net_world, node, Network, Draws};
 use std::test::{assert_eq};
 
 const PORT: u16 = 18473;
 
 // Accepts on `l`, which it owns, until it is cancelled.
-fn server(l: Fd) with Net portable {
-    {
-        match accept(&l) {
-            Ok(c) => {
-                let _ = close(c);
-            },
-            Err(_) => event("accept failed"),
-        }
-    } on_abort {
-        close(l);
-    };
-    close(l);
+fn server(l: Listener) with Net portable {
+    match l.accept() {
+        Ok(s) => {
+            let _ = s.close();
+        },
+        Err(_) => event("accept failed"),
+    }
 }
 
 // Sleeps until it is cancelled; its cleanup spawns a task.
@@ -44,11 +39,9 @@ fn idle_spawning() with Net portable {
 // The body sleeps once, so the server and the sleeper run first, then stops the world.
 fn spawned() -> Int with Alloc, Loopback, Panic {
     net_world(0, Draws::Search(1), Network { fail: 0, short: 0, latency: 0, cut: 0 }, || {
-        match listen(Addr::loopback(PORT), 8) {
+        match Listener::bind(Addr::loopback(PORT), 8) {
             Ok(l) => {
-                spawn(move(l on_abort {
-                    close(l);
-                }) || -> Unit { server(l) });
+                spawn(move(l) || server(l));
                 spawn(|| -> Unit { idle_spawning() });
                 sleep(1);
                 stop();
@@ -108,11 +101,9 @@ fn watch(flag: &Atomic<Int>) with Net portable {
 fn paused() -> Int with Alloc, Loopback, Panic {
     let flag = atomic(1);
     net_world(0, Draws::Search(1), Network { fail: 0, short: 0, latency: 0, cut: 0 }, || {
-        match listen(Addr::loopback(PORT), 8) {
+        match Listener::bind(Addr::loopback(PORT), 8) {
             Ok(l) => {
-                spawn(move(l on_abort {
-                    close(l);
-                }) || -> Unit { server(l) });
+                spawn(move(l) || server(l));
                 spawn(|| -> Unit { watch(&flag) });
                 yield_now();
                 yield_now();

@@ -606,6 +606,35 @@ pub(super) fn region_pairs(param: &Ty, arg: &Ty, cx: PairCx<'_>, out: &mut Vec<(
     }
 }
 
+/// Whether a parameter of declared type `t` is a callback the code receiving it may run only on
+/// its own thread: not `portable` (R-Spawn clause 7) nor `held`. What its captures read never
+/// runs beside that code's writes, since a child it starts writes no storage it shares (clause
+/// 14), so they are not handed on for R-Spawn clause 15.
+fn quiet_callback(t: &Ty, held: bool) -> bool {
+    matches!(t, Ty::Fn(cb) if !cb.portable && !held)
+}
+
+/// `Checker::unnamed_reach`'s reading of a position: the storage one of its type's storage is
+/// at the call, and what a position (parameter index, its type) hides.
+type PositionTests<'a> = (
+    &'a dyn Fn(&Storage) -> BTreeSet<Storage>,
+    &'a dyn Fn(usize, &Ty) -> Hides,
+);
+
+/// What a position of a parameter's type hides of what its argument reaches (R-Spawn clause
+/// 15), ordered by how much of the argument's reach counts.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Hides {
+    /// Nothing: its type shows every reference it may hold.
+    Nothing,
+    /// A value of an unbounded type parameter of the calling code: the region storage the
+    /// argument reaches, but not the storage behind the caller's own type parameters' values,
+    /// which the caller's caller judges where it instantiates them.
+    Regions,
+    /// A reference its type does not show: everything the argument reaches.
+    All,
+}
+
 /// `t` with each home of a homed type in it where a literal reads its expected type (`t` itself,
 /// a type argument, a box's or an array's contents) replaced by `home` of it, and every other
 /// region by `other` of it (a `fn` or `dyn` type's own binders kept, `Ty::map_regions`).
@@ -4037,7 +4066,7 @@ impl<'p> Checker<'p> {
         let handed = if summary.puts.is_empty() {
             Vec::new()
         } else {
-            self.handed_regions(ctx, flow, &a)
+            self.hidden_regions(ctx, flow, &a)
         };
         // What the result may hold of what the arguments reach is read before the callee's
         // stores through them land, at the call (R-Escape clause 1): a store hands an `&mut`
@@ -4489,15 +4518,66 @@ impl<'p> Checker<'p> {
             .collect();
         puts.extend(self.lent_glue_puts(&lent, (&summary.destroys, &sub)));
         if !puts.is_empty() {
-            let named: Vec<BTreeSet<Storage>> = (f.params.iter())
-                .map(|p| {
-                    let mut named = BTreeSet::new();
-                    self.idx.named_storage(&p.ty, f.tparams.into(), &mut named);
-                    named
+            // A position's storage as the arguments hand it here: a type parameter's is what
+            // its type argument reaches.
+            let tps = self.scope.tparams.tps();
+            let here_of = |s: &Storage| match s {
+                Storage::Param(t) => {
+                    (sub.iter().find(|(n, _)| n == t)).map_or_else(BTreeSet::new, |(_, a)| {
+                        let mut out = BTreeSet::new();
+                        self.idx.storage_regions(a, tps, &mut out);
+                        out
+                    })
+                }
+                Storage::Region(_) | Storage::Allocator(_) => {
+                    BTreeSet::from([s.map_region(|r| inst_region(&inst, r))])
+                }
+            };
+            // A position holds a reference its type does not show where its type, instantiated
+            // here, has a concrete borrow position. A caller's type parameter not `owned` hides
+            // the region storage its argument reaches (a value the caller made from a view): the
+            // storage behind the caller's own type parameters is the caller's caller's to judge,
+            // where it is instantiated.
+            let hides = |i: usize, p: &Ty| {
+                if quiet_callback(&f.params[i].ty, false) {
+                    return Hides::Nothing;
+                }
+                if self.concrete_borrow(p) {
+                    return Hides::All;
+                }
+                let mut named = Vec::new();
+                super::tywalk::ty_params(p, &mut named);
+                let args = sub.iter().filter(|(n, _)| named.contains(n));
+                let mut hides = Hides::Nothing;
+                for (_, a) in args {
+                    if self.concrete_borrow(a) {
+                        return Hides::All;
+                    }
+                    if self.opens_tparam(a) {
+                        hides = Hides::Regions;
+                    }
+                }
+                hides
+            };
+            // An unbranded owner parameter's region is its own binder, as the callee's body
+            // and summary name it (R-Home clause 6).
+            let branded: Vec<Cow<'_, Ty>> = (f.params.iter())
+                .map(
+                    |p| match binds_region(&p.ty) && p.ty.owner_brand().is_none() {
+                        true => Cow::Owned(p.ty.branded(&p.name)),
+                        false => Cow::Borrowed(&p.ty),
+                    },
+                )
+                .collect();
+            let pts: Vec<&Ty> = branded.iter().map(|t| t.as_ref()).collect();
+            let declared = (&pts[..], f.tparams.into(), false);
+            let puts: Vec<_> = (puts.iter())
+                .map(|(g, here)| {
+                    let unnamed = self.unnamed_reach(g, declared, (&here_of, &hides), &handed);
+                    (g, here, unnamed)
                 })
                 .collect();
-            let puts = puts.iter().map(|(g, here)| (g, here));
-            self.write_puts(ctx, flow, puts, &named, &handed, callee, span);
+            self.write_puts(ctx, flow, puts, callee, span);
         }
         let held = (summary.holds_params.iter())
             .map(|(i, why)| (*i, supplied(why, &got)))
@@ -5236,24 +5316,29 @@ impl<'p> Checker<'p> {
     pub(super) fn declared_puts(&self, pts: &[Ty], tps: TParams<'_>) -> BTreeSet<Storage> {
         let mut out = BTreeSet::new();
         for t in pts {
-            out.extend(self.declared_storage(t, tps, true));
+            out.extend(self.declared_storage(t, tps));
         }
         out
     }
 
-    /// The storage a parameter of type `t` names under `tps`: through handles only (`handles`,
-    /// `handle_storage`) or through raw storage too (`named_storage`). A field binder's
-    /// storage is its reflected type's.
-    fn declared_storage(&self, t: &Ty, tps: TParams<'_>, handles: bool) -> BTreeSet<Storage> {
-        let walk = |t: &Ty, out: &mut BTreeSet<Storage>| {
-            if handles {
-                self.idx.handle_storage(t, tps, out);
-            } else {
-                self.idx.named_storage(t, tps, out);
-            }
-        };
-        let (mut named, mut expanded) = (BTreeSet::new(), BTreeSet::new());
+    /// The storage a parameter of type `t` names under `tps` through handles
+    /// (`handle_storage`). A field binder's storage is its reflected type's.
+    fn declared_storage(&self, t: &Ty, tps: TParams<'_>) -> BTreeSet<Storage> {
+        let walk = |t: &Ty, out: &mut BTreeSet<Storage>| self.idx.handle_storage(t, tps, out);
+        let mut named = BTreeSet::new();
         walk(t, &mut named);
+        self.expand_binders(&mut named, &walk);
+        named
+    }
+
+    /// `named` with each field binder's storage replaced by its reflected type's, as `walk`
+    /// reads that type.
+    fn expand_binders(
+        &self,
+        named: &mut BTreeSet<Storage>,
+        walk: &dyn Fn(&Ty, &mut BTreeSet<Storage>),
+    ) {
+        let mut expanded = BTreeSet::new();
         // Each binder once: a reflected type may name its own binder again.
         while let Some((f, of)) = (named.iter()).find_map(|g| match g {
             Storage::Param(f) if !expanded.contains(f) => {
@@ -5263,9 +5348,8 @@ impl<'p> Checker<'p> {
         }) {
             named.remove(&Storage::Param(f.clone()));
             expanded.insert(f);
-            walk(&of, &mut named);
+            walk(&of, named);
         }
-        named
     }
 
     /// The storage behind type parameter `t` of a callee instantiated by `sub`: what the
@@ -5281,36 +5365,99 @@ impl<'p> Checker<'p> {
         out
     }
 
-    /// The regions each argument of `a` reaches as it is handed on (`reached_regions`).
-    fn handed_regions(&self, ctx: &Ctx, flow: &Flow, a: &Args) -> Vec<BTreeSet<Storage>> {
+    /// What each argument of `a` reaches as it is handed on through references its type does
+    /// not show (R-Spawn clause 15): the region storage of every node its origins reach (a
+    /// borrow's referent, a closure's captures, `*self` all its fields' types name, since no
+    /// handing check reads a `with`'s arguments, decision 8266), whichever borrow position
+    /// points there (`origin_regions`, `hidden`).
+    fn hidden_regions(&self, ctx: &Ctx, flow: &Flow, a: &Args) -> Vec<BTreeSet<Storage>> {
         (a.tys.iter().zip(&a.origins))
-            .map(|(t, o)| self.reached_regions(ctx, flow, t, o))
+            .map(|(t, o)| {
+                let mut out = BTreeSet::new();
+                self.origin_regions(ctx, flow, (t, o), true, &mut out);
+                out
+            })
             .collect()
     }
 
+    /// The storage the arguments hand code writing `g` at the positions of their parameters'
+    /// declared types (under their unit's type parameters) that do not name `g`
+    /// (`Index::unnamed`): what each such position's type names, as `here_of` reads it here,
+    /// and, for an argument with a position `hides` says holds a reference its type does not
+    /// show (parameter index, position type), what that argument reaches so (`hidden`,
+    /// `hidden_regions`). R-Spawn clause 15.
+    fn unnamed_reach(
+        &self,
+        g: &Storage,
+        (pts, tps, binders): (&[&Ty], TParams<'_>, bool),
+        (here_of, hides): PositionTests<'_>,
+        hidden: &[BTreeSet<Storage>],
+    ) -> BTreeSet<Storage> {
+        let mut out = BTreeSet::new();
+        let mut positions = Vec::new();
+        // In this code's own types (`binders`) a field binder's storage is its reflected
+        // type's, as `declared_puts` reads the writes.
+        let walk = |t: &Ty, out: &mut BTreeSet<Storage>| self.idx.position_storage(t, tps, out);
+        let expand = |named: &mut BTreeSet<Storage>| {
+            if binders {
+                self.expand_binders(named, &walk);
+            }
+        };
+        for (i, (t, h)) in pts.iter().zip(hidden).enumerate() {
+            positions.clear();
+            self.idx.unnamed(t, tps, g, &expand, &mut positions);
+            let mut hidden = Hides::Nothing;
+            for (p, named) in &positions {
+                named.iter().for_each(|s| out.extend(here_of(s)));
+                hidden = hidden.max(hides(i, p));
+            }
+            match hidden {
+                Hides::Nothing => {}
+                Hides::Regions => out.extend(
+                    (h.iter())
+                        .filter(|s| !matches!(s, Storage::Param(_)))
+                        .cloned(),
+                ),
+                Hides::All => out.extend(h.iter().cloned()),
+            }
+        }
+        out
+    }
+
+    /// Whether `t` names a type parameter of the code being checked that is not bounded
+    /// `owned`, whose values may hold a borrow its type does not show.
+    fn opens_tparam(&self, t: &Ty) -> bool {
+        let mut named = Vec::new();
+        super::tywalk::ty_params(t, &mut named);
+        (self.scope.tparams.iter()).any(|tp| !tp.bound.owned && named.contains(&tp.name))
+    }
+
+    /// Whether a value of type `t` holds a borrow of its own, one its type shows rather than a
+    /// type parameter's value: a borrow, a view, a `fn` or marked `dyn` value or a `Slots`
+    /// table (`borrow_positions`). An owner's region is what its type shows
+    /// (`Index::position_storage`).
+    fn concrete_borrow(&self, t: &Ty) -> bool {
+        let mut positions = Vec::new();
+        self.borrow_positions(t, &mut FxSet::default(), &mut positions);
+        positions.iter().any(|p| !matches!(p, Ty::Owner(..)))
+    }
+
     /// Code run here writes the storage `puts` names in its own terms, each with the storage it
-    /// is here, and sees its parameters as distinct storage: an argument whose parameter
-    /// (naming the storage `named` holds) names no handle into a region written may not reach
-    /// that region as it was handed on (`reached`; R-Spawn clause 15). The writes are this
-    /// code's (R-Spawn clause 13).
-    #[allow(clippy::too_many_arguments)]
+    /// is here and what the arguments hand it at positions not naming it (`unnamed_reach`):
+    /// the code sees that as storage apart from what it writes, so the two may not meet
+    /// (R-Spawn clause 15). The writes are this code's (R-Spawn clause 13).
     fn write_puts<'a, H>(
         &mut self,
         ctx: &mut Ctx,
         flow: &Flow,
-        puts: impl IntoIterator<Item = (&'a Storage, H)>,
-        named: &[BTreeSet<Storage>],
-        reached: &[BTreeSet<Storage>],
+        puts: impl IntoIterator<Item = (&'a Storage, H, BTreeSet<Storage>)>,
         callee: &str,
         span: Span,
     ) where
         H: IntoIterator<Item = &'a Storage> + Clone,
     {
-        for (g, here) in puts {
-            let aliased = here.clone().into_iter().find(|r| {
-                (named.iter().zip(reached))
-                    .any(|(n, reached)| !n.contains(g) && reached.contains(*r))
-            });
+        for (g, here, unnamed) in puts {
+            let aliased = here.clone().into_iter().find(|r| unnamed.contains(*r));
             if let Some(r) = aliased {
                 let what = match g {
                     Storage::Param(t) => format!("the storage behind its `{t}`'s values"),
@@ -5318,7 +5465,7 @@ impl<'p> Checker<'p> {
                     Storage::Allocator(r) => format!("the allocator of its region `{r}`"),
                 };
                 let msg = format!(
-                    "`{callee}` writes {what}, which another of its parameters reaches here as region `{r}`: the callee sees them as distinct, and may share one with a cross-thread child while writing the other"
+                    "`{callee}` writes {what}, and an argument hands it region `{r}` at a position whose type does not name that storage: the callee sees them as distinct, and may share one with a cross-thread child while writing the other"
                 );
                 self.err(Rule::Spawn, span, msg);
             }
@@ -5458,20 +5605,37 @@ impl<'p> Checker<'p> {
         let handed = if puts.is_empty() {
             Vec::new()
         } else {
-            self.handed_regions(ctx, flow, &a)
+            self.hidden_regions(ctx, flow, &a)
         };
         if crosses {
             self.cross_args(ctx, flow, &a, span);
         }
-        let tps = self.scope.tparams.tps();
-        let named: Vec<BTreeSet<Storage>> = (pts.iter())
-            .map(|t| self.declared_storage(t, tps, false))
-            .collect();
         let writes = !puts.is_empty();
         let call = ((held, writes), (args, &a.tys[..]));
         self.forget_call(ctx, flow, call, (&a.closures, &a.origins), (&[], &[]));
-        let puts = puts.iter().map(|g| (g, std::slice::from_ref(g)));
-        self.write_puts(ctx, flow, puts, &named, &handed, op, span);
+        // The op's parameter types are this code's: each position's storage is its own, and a
+        // type parameter in it this code's own.
+        let declared: Vec<&Ty> = pts.iter().collect();
+        let declared = (&declared[..], self.scope.tparams.tps(), true);
+        let same = |s: &Storage| BTreeSet::from([s.clone()]);
+        let hides = |i: usize, p: &Ty| {
+            if quiet_callback(&decl.params[i].ty, decl.params[i].held) {
+                Hides::Nothing
+            } else if self.concrete_borrow(p) {
+                Hides::All
+            } else if self.opens_tparam(p) {
+                Hides::Regions
+            } else {
+                Hides::Nothing
+            }
+        };
+        let puts: Vec<_> = (puts.iter())
+            .map(|g| {
+                let unnamed = self.unnamed_reach(g, declared, (&same, &hides), &handed);
+                (g, std::slice::from_ref(g), unnamed)
+            })
+            .collect();
+        self.write_puts(ctx, flow, puts, op, span);
         if !decl.ensures.is_empty() {
             self.assume_ensured(ctx, flow, (site, &decl.ret), ensured);
         }

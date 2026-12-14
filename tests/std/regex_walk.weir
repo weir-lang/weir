@@ -10,7 +10,7 @@
 use std::buf::{Buf};
 use std::bytes::{range};
 use std::env::{arg};
-use std::regex::{Matches, Regex};
+use std::regex::{Cache, Matches, Regex};
 use std::string::{println};
 
 fn compile(p: &[u8]) -> Regex with Alloc, Panic {
@@ -59,13 +59,13 @@ fn haystack(needle: &[u8], decoy: &[u8], skip: usize, len: usize, gap: usize) ->
 }
 
 // Whether the walk of `Matches::next` or `Matches::count` differs from the byte-at-a-time walk.
-fn differ(re: &mut Regex, needle: &[u8], hay: &[u8]) -> usize {
+fn differ(re: &Regex, cache: &mut Cache, needle: &[u8], hay: &[u8]) -> usize {
     let it = Matches::new();
     let from: usize = 0;
     let walked: usize = 0;
     loop {
         let want = naive(hay, needle, from);
-        match (it.next(re, hay), want) {
+        match (it.next(re, cache, hay), want) {
             (Some(m), Some(w)) => {
                 if m.start() != w || m.end() != w +% needle.len() { return 1 };
                 from = m.end();
@@ -75,7 +75,7 @@ fn differ(re: &mut Regex, needle: &[u8], hay: &[u8]) -> usize {
             _ => return 1,
         }
     }
-    if Matches::new().count(re, hay) != walked { 1 } else { 0 }
+    if Matches::new().count(re, cache, hay) != walked { 1 } else { 0 }
 }
 
 fn main() with Alloc, Panic, Stdout, Env {
@@ -90,6 +90,7 @@ fn main() with Alloc, Panic, Stdout, Env {
         if !big && c != 2 { continue };
         let needle = needles[c];
         let re = compile(needle);
+        let cache = re.cache();
         let gaps: usize = if big { 141 } else { 2 };
         for g in 0..gaps {
             // The literal's length or less overlaps the one before (`qzq` alone keeps both).
@@ -101,7 +102,7 @@ fn main() with Alloc, Panic, Stdout, Env {
                 let skip = walks % 32;
                 let h = haystack(needle, decoys[c], skip, len, gap);
                 let all = h.as_bytes();
-                bad +%= differ(&mut re, needle, &all[skip..all.len()]);
+                bad +%= differ(&re, &mut cache, needle, &all[skip..all.len()]);
                 walks +%= 1;
             }
         }

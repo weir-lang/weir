@@ -35,7 +35,8 @@ It grows with the language. When a review rewrites code that checked into a bett
 | `loop { if c { … } else { break } }`, `if c {} else { x }` | `while c { … }`, `if !c { x }` | 1 |
 | `48u8`, `c -% 55u8` | `b'0'`, `c -% b'A' +% 10` | 8 |
 | `fn put_u64(out, v) { let b = [0u8; 8]; store_le(&mut b, 0, v); … }`, `get_u64(b, &mut at)` testing the length | `std::wire`'s `put_u64_le(&mut out, v)` and `let c = Cursor::new(b); c.get_u64_le()?` | 8 |
-| a `while sent < b.len() { match send(fd, &b[sent..]) { … } }` loop, its `recv` twin | `s.send_all(b)?`, `s.recv_exact(&mut b)?` (`std::net`) | 8 |
+| a `while sent < b.len() { match s.send(&b[sent..]) { … } }` loop, its `recv` twin | `s.send_all(b)?`, `s.recv_exact(&mut b)?` (`std::net`'s `Socket`) | 8 |
+| a bare `Fd` from the device ops, `spawn(move(c on_abort { close(c) }) …)` | `Listener::bind(addr, n)?`, `l.accept()?`, `Socket::connect(addr)?`, `spawn(move(s) \|\| serve(s))`: the handle closes itself, a task cancelled before it starts included (`std::net`) | 8 |
 | a `while i < b.len() { if b[i] == b'\n' { … } }` loop to find, count or skip bytes | `find(b, i, b'\n')`, `count`, `skip_while`, or `for blk in blocks(b, i, fill)` with `blk.eq(c)` masks (`std::scan`) | 9 |
 | a hand-written `contains`, `rfind`, `starts_at`, `repeat` or decimal append over bytes or text | `b.rfind(p)`, `b.find_any(set)`, `b.strip_prefix(p)`, `b.repeat(n)` on bytes, `std::bytes::contains(b, p)` for a subsequence, `put_uint(&mut out, n)`; `s.find(p)`, `s.split(",")`, `s.trim()` on a `Str` or `String`, `out.push_fmt(&n)` into a `String in heap` | 9 |
 | `trim(b)`, `find(b, p)`, `parse_u64(w)`: `std::bytes`' functions called as functions | `b.trim()`, `b.find(p)`, `w.parse_u64()`, on a `&[u8]`, a `[u8; N]` or a `Buf<u8>` | 8 |

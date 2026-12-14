@@ -1,0 +1,89 @@
+// `Fork::cancel_scope` under `std::sim::net_world`: a task of the scope waiting in a socket's `recv`
+// has its op asked to cancel, and is cancelled, its cleanup running. `quiet`: no byte comes, so
+// the cancel alone ends the wait. `raced`: the peer's two bytes are sent as the body cancels, so
+// the recv completes first or is cancelled, as the draws say: a completed recv delivers its bytes
+// to the task, which is cancelled at its next suspension, and a cancelled one leaves them in the
+// socket, where the body reads them; none is lost. Each `#[test]` ends in one outcome on every
+// path `weir explore` runs of its `Search` world (tests/std.rs `scope_cancel_tests_explore_to_a_pass`).
+use std::net::{Addr, Net, Socket, Listener};
+use std::sim::{net_world, Network, Draws};
+use std::task::{Scope};
+use std::test::{assert_eq};
+
+const QUIET: u16 = 18601;
+const RACED: u16 = 18602;
+
+// A connection to the world's own listener: the client's end and the accepted one.
+fn pair(port: u16) -> Option<(Socket, Socket)> with Net {
+    let Ok(l) = Listener::bind(Addr::loopback(port), 8) else { return None };
+    let Ok(c) = Socket::connect(Addr::loopback(port)) else { return None };
+    let Ok(a) = l.accept() else { return None };
+    Some((c, a))
+}
+
+// A task receives on a connection no byte comes on, and the body cancels its scope: 1, the task's
+// cleanup having run.
+fn quiet(draws: Draws) -> Int with Alloc, Loopback, Panic {
+    let cleaned = atomic(0);
+    let got = net_world(0, draws, Network { fail: 0, short: 0, latency: 0, cut: 0 }, || {
+        let Some((_c, a)) = pair(QUIET) else { return -1 };
+        with Scope(open()) {
+            fork(|| {
+                let b = [0u8; 4];
+                {
+                    let _ = a.recv(&mut b);
+                } on_abort {
+                    let _ = cleaned.fetch_add(1, SeqCst);
+                }
+            });
+            yield_now();
+            cancel_scope()
+        };
+        0
+    });
+    got +% cleaned.load(SeqCst)
+}
+
+// A task receives on a connection as the peer sends two bytes and the body cancels its scope:
+// what the task received and what the body reads after, 2 on every path.
+fn raced(draws: Draws) -> Int with Alloc, Loopback, Panic {
+    let taken = atomic(0);
+    net_world(0, draws, Network { fail: 0, short: 0, latency: 0, cut: 0 }, || {
+        let Some((c, a)) = pair(RACED) else { return -1 };
+        with Scope(open()) {
+            fork(|| {
+                let b = [0u8; 4];
+                if let Ok(n) = a.recv(&mut b) {
+                    let _ = taken.fetch_add(n.wrap::<Int>(), SeqCst);
+                };
+                yield_now()
+            });
+            yield_now();
+            let _ = c.send(b"hi");
+            cancel_scope()
+        };
+        let t = taken.load(SeqCst);
+        if t < 2 {
+            let b = [0u8; 4];
+            if let Ok(n) = a.recv(&mut b) { return t +% n.wrap::<Int>() }
+        };
+        t
+    })
+}
+
+fn main() -> Int with Alloc, Loopback, Panic {
+    quiet(Draws::Seed(1)) *% 10 +% raced(Draws::Seed(1))
+}
+
+#[test]
+fn a_task_in_recv_is_cancelled() with Alloc, Loopback, Panic {
+    assert_eq(quiet(Draws::Search(1)), 1)
+}
+
+#[test]
+fn a_recv_completing_as_it_is_cancelled_keeps_its_bytes() with Alloc, Loopback, Panic {
+    assert_eq(raced(Draws::Search(1)), 2)
+}
+
+//> outcome: value 12
+//> trace:

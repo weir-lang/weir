@@ -297,15 +297,16 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
         let saved = (self.pool_places.clone(), self.arena_places.clone());
         for (r, p) in moved_pools {
             let fplace = self.frame_field_place(frame_ptr, frame_sname, HField::State(&p.name))?;
-            self.pool_places.insert(r, fplace);
+            self.relocate_pool(r, fplace, true);
         }
         for (p, t) in hdecl.fields.iter().zip(&field_tys) {
             if self.holds_home_owner(t) {
                 let f = HField::State(&p.name);
                 let fplace = self.frame_field_place(frame_ptr, frame_sname, f)?;
-                self.note_held_owner_fields(t, fplace);
+                self.note_held_owner_fields(t, fplace, true);
             }
         }
+        self.refuse_outer_move(span, &format!("the state of `{}`", hdecl.name))?;
         let built = self.build_with_body_fn(
             body_fn_sym.clone(),
             cap_binder,
@@ -653,6 +654,8 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             ..self.child_env()
         };
         let mut sub = FnBuilder::for_unit(self.cx, sym, ret_mty, FnShape::WithBody, env);
+        (sub.outer_pool_envs).extend(self.outer_pool_envs.iter().cloned());
+        (sub.outer_pool_envs).extend(self.pool_envs.iter().map(|(r, _)| r.clone()));
         let cap_lid = sub.add_param(MirTy::Ptr);
         for (n, vb) in vis.vars {
             let lid = sub.add_param(MirTy::Ptr);
@@ -705,14 +708,22 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             closure,
             ..
         } = sub.lower_block_typed(body, with_ty)?;
+        sub.refuse_outer_move(body.span, "a binding")?;
         // A literal the body made as its value has its environment in the body's frame, which
         // ends with the body: the body copies it into a slot of this function's, which the value
         // then names (decision 154: a `with` may yield a closure naming none of its own).
         let mut env_out = None;
+        // Its pool words, which this function stores again where it moves a pool afterwards
+        // (`relocate_pool`), as it does its own literals'.
+        let mut env_words = Vec::new();
         if res.is_some()
             && let Some(c) = &closure
             && let Some(l) = c.env_local
         {
+            env_words = (sub.pool_envs.iter())
+                .filter(|(_, w)| w.local == l)
+                .map(|(r, w)| (r.clone(), w.proj.clone(), w.ty))
+                .collect();
             let env_mty = sub.locals[l.0 as usize];
             let out = sub.add_param(MirTy::Ptr);
             sub.assign(
@@ -744,6 +755,10 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             (Some(c), Some(env_mty)) => {
                 let slot = self.temp_local(env_mty, Rvalue::ZeroInit(env_mty));
                 call_args.push(self.addr_of_place(Place::local(slot, env_mty)));
+                for (r, proj, ty) in env_words {
+                    let local = slot;
+                    self.pool_envs.push((r, Place { local, proj, ty }));
+                }
                 Some(ClosureInfo {
                     env_local: Some(slot),
                     ..c

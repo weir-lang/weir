@@ -6,7 +6,7 @@
 // 400); GET /len/<n> answers n bytes of `x` for n <= BODY_MAX and 404 above
 // that; any method is routed by path.
 
-use std::net::{Net, Socket, accept, close, recv};
+use std::net::{Listener, Net, Socket};
 use std::scan;
 
 pub const HEAD_MAX: usize = 1024;
@@ -228,7 +228,7 @@ fn respond(req: Option<Request>, out: &mut [u8]) -> usize with Panic {
 // Serves requests on s until the client closes, a read or write fails, or a
 // reply closes the connection. Bytes after a request's header block are kept
 // for the next request. `Socket` is std's: its drop glue closes the fd through
-// the executor's own Net, so a connection that ends, panics or is cancelled in
+// the executor's own Fs, so a connection that ends, panics or is cancelled in
 // recv or send closes it as it unwinds.
 pub fn serve(s: Socket) with Net, Panic {panic: raise} portable {
     let buf = [0u8; HEAD_MAX];
@@ -239,7 +239,7 @@ pub fn serve(s: Socket) with Net, Panic {panic: raise} portable {
         let end = header_end(&buf, have);
         let eof = false;
         while end == 0 && have < HEAD_MAX && !eof {
-            match recv(&s.fd, &mut buf[have..]) {
+            match s.recv(&mut buf[have..]) {
                 Ok(n) => if n == 0 { eof = true } else { have += n },
                 Err(_) => eof = true,
             };
@@ -274,10 +274,10 @@ handler ConnPanic: shared for Panic {
 // any number of them: at once when the queued connection failed, and otherwise
 // (out of descriptors, `TooManyOpenFiles` or `ENFILE`, or `OutOfMemory`) after
 // a back-off, so the acceptor neither spins nor stops while connections close.
-fn accept_retrying(l: &Fd) -> Fd with Net {
+fn accept_retrying(l: &Listener) -> Socket with Net {
     let wait = 0;
     loop {
-        match accept(l) {
+        match l.accept() {
             Ok(c) => break c,
             // The queued connection's own failure: it was aborted or reset before
             // it was taken (or `EPROTO`, 71, which has no kind of its own), so the
@@ -299,14 +299,12 @@ fn accept_retrying(l: &Fd) -> Fd with Net {
 
 // The acceptor: while an admission is left in `left`, accepts a connection on
 // l and moves it into a task of its own, which serves it under ConnPanic (if
-// that task is cancelled before it starts, it closes the connection). The
-// caller spawns the acceptor where the listener is a local: a task the
-// acceptor spawned could not borrow `l` itself.
-pub fn acceptor(l: &Fd, left: &Atomic<Int>) with Net {
+// that task is cancelled before it starts, its `Socket` closes as the `move`
+// entry is destroyed). The caller moves the listener into the acceptor's own
+// task: a task the acceptor spawned could not borrow `l` itself.
+pub fn acceptor(l: &Listener, left: &Atomic<Int>) with Net {
     while left.fetch_sub(1, AcqRel) > 0 {
-        let c = accept_retrying(l);
-        spawn(move(c on_abort {
-            close(c);
-        }) || { with ConnPanic { serve(Socket { fd: c }) } })
+        let s = accept_retrying(l);
+        spawn(move(s) || { with ConnPanic { serve(s) } })
     }
 }

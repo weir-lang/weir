@@ -5,34 +5,25 @@
 // `net_world` cancels the task (its guard closes the listener) and panics. The others close the
 // listener and answer 1. (`s % 3` would not do in the body: under `catch_panic` its `Panic`
 // raises, an abort edge outside the body's envelope.)
-use std::net::{Addr, Net, listen, accept, close};
+use std::net::{Addr, Net, Listener};
 use std::panic::{catch_panic};
 use std::sim::{net_world, Network, Draws};
 
 const PORT: u16 = 18431;
 
 // Waits in `accept` on `l`, which it owns, for a connection no task makes.
-fn waiter(l: Fd) with Net portable {
-    {
-        if let Ok(c) = accept(&l) {
-            close(c);
-        }
-    } on_abort {
-        close(l);
-    };
-    close(l);
+fn waiter(l: Listener) with Net portable {
+    let _ = l.accept();
 }
 
 // One session: 1, leaving a task that waits forever when `stuck`.
 fn session(stuck: Bool) -> Int with Net portable {
-    match listen(Addr::loopback(PORT), 8) {
+    match Listener::bind(Addr::loopback(PORT), 8) {
         Ok(l) => {
             if stuck {
-                spawn(move(l on_abort {
-                    close(l);
-                }) || -> Unit { waiter(l) });
+                spawn(move(l) || waiter(l))
             } else {
-                close(l);
+                let _ = l.close();
             };
             1
         },

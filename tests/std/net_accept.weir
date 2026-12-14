@@ -1,31 +1,28 @@
 // The server shape `std::net` serves without a listener in executor state: one acceptor task,
-// spawned where the listener is a local, accepts a fixed number of connections and moves each
-// into a task of its own (`move(c on_abort { close(c) })`), which owns it as a `Socket` and
-// reads what its client sent. A function handed the listener cannot spawn the acceptor itself
-// (R-Escape, std gap G15). Three clients each send one byte and close; the same code runs under
-// each executor in turn. The clients start first and every send completes into the socket's
-// buffer.
-use std::net::{Addr, Net, Evented, Blocking, Socket, accept, connect, recv, send, close};
-use std::device::{op_listen, sys_run, op_close};
+// which owns the listener (`move(l)`), accepts a fixed number of connections and moves each
+// into a task of its own (`move(s)`), which owns the `Socket` and reads what its client sent. A
+// function handed the listener cannot spawn the acceptor itself (R-Escape, std gap G15). Three
+// clients each send one byte and close; the same code runs under each executor in turn, each
+// binding the port anew, since the first acceptor's end closed its listener. The clients start
+// first and every send completes into the socket's buffer.
+use std::net::{Addr, Net, Evented, Blocking, Socket, Listener};
 
 const PORT: u16 = 18311;
 
 // Reads the one byte the client sent on `s`, which its drop closes.
 fn serve_conn(s: Socket) with Net {
     let b = [0u8; 1];
-    match recv(&s.fd, &mut b) {
+    match s.recv(&mut b) {
         Ok(1) => { if b[0] == b'x' { event("received") } else { event("wrong byte") } },
         _ => event("server recv failed"),
     }
 }
 
 // Accepts `n` connections on `l`, each served by a task that owns it.
-fn acceptor(l: &Fd, n: Int) with Net {
+fn acceptor(l: &Listener, n: Int) with Net {
     for _i in 0..n {
-        match accept(l) {
-            Ok(c) => spawn(move(c on_abort {
-                close(c);
-            }) || -> Unit { serve_conn(Socket { fd: c }) }),
+        match l.accept() {
+            Ok(s) => spawn(move(s) || serve_conn(s)),
             Err(_) => event("accept failed"),
         }
     }
@@ -33,37 +30,31 @@ fn acceptor(l: &Fd, n: Int) with Net {
 
 // Sends one byte and closes, through the `Socket`'s drop.
 fn client(port: u16) with Net {
-    match connect(Addr::loopback(port)) {
-        Ok(fd) => {
-            let s = Socket { fd: fd };
-            if send(&s.fd, b"x") != Ok(1) { event("client send failed") }
-        },
+    match Socket::connect(Addr::loopback(port)) {
+        Ok(s) => { if s.send(b"x") != Ok(1) { event("client send failed") } },
         Err(_) => event("connect failed"),
     }
 }
 
-fn main() -> Int with Alloc, Reactor, Sys, Threads {
-    match sys_run(op_listen(0x7f000001, PORT, 8)) {
+// Binds the port, then starts three clients and the acceptor, which owns the listener.
+fn serve_three() with Net {
+    match Listener::bind(Addr::loopback(PORT), 8) {
         Ok(l) => {
-            with Evented(slots(), 2, atomic(false)) {
-                spawn(|| -> Unit { client(PORT) });
-                spawn(|| -> Unit { client(PORT) });
-                spawn(|| -> Unit { client(PORT) });
-                spawn(|| -> Unit { acceptor(&l, 3) })
-            };
-            event("evented done");
-            with Blocking(slots(), atomic(false)) {
-                spawn(|| -> Unit { client(PORT) });
-                spawn(|| -> Unit { client(PORT) });
-                spawn(|| -> Unit { client(PORT) });
-                spawn(|| -> Unit { acceptor(&l, 3) })
-            };
-            event("blocking done");
-            sys_run(op_close(l));
-            0
+            spawn(|| -> Unit { client(PORT) });
+            spawn(|| -> Unit { client(PORT) });
+            spawn(|| -> Unit { client(PORT) });
+            spawn(move(l) || acceptor(&l, 3))
         },
-        Err(e) => e,
+        Err(_) => event("bind failed"),
     }
+}
+
+fn main() -> Int with Alloc, Reactor, Sys, Threads {
+    with Evented(slots(), 2, atomic(false)) { serve_three() };
+    event("evented done");
+    with Blocking(slots(), atomic(false)) { serve_three() };
+    event("blocking done");
+    0
 }
 
 //> outcome: value 0

@@ -10,7 +10,7 @@
 // `weir run examples/echo.weir` has no arguments to read a port from, and prints the usage.
 use std::test::{assert};
 use std::env::{arg};
-use std::net::{Addr, Net, Blocking, Socket, listen, accept, connect, recv, close};
+use std::net::{Addr, Net, Blocking, Listener, Socket};
 use std::string::{println};
 
 // One connection: sends back what it receives until the client closes or a call fails. The
@@ -18,25 +18,18 @@ use std::string::{println};
 fn echo(s: Socket) with Net {
     let b = [0u8; 4096];
     loop {
-        let Ok(n) = recv(&s.fd, &mut b) else { break };
+        let Ok(n) = s.recv(&mut b) else { break };
         if n == 0 || s.send_all(&b[..n]).is_err() { break }
     }
 }
 
-// Accepts connections on `l`, which it owns, each into a task of its own, until the runtime
+// Accepts connections on `l` each into a task of its own, which owns it, until the runtime
 // stops (`accept` then answers an error).
-fn serve(l: Fd) with Net {
-    {
-        loop {
-            let Ok(c) = accept(&l) else { break };
-            spawn(move(c on_abort {
-                close(c);
-            }) || -> Unit { echo(Socket { fd: c }) })
-        }
-    } on_abort {
-        close(l);
-    };
-    close(l);
+fn serve(l: &Listener) with Net {
+    loop {
+        let Ok(s) = l.accept() else { break };
+        spawn(move(s) || echo(s))
+    }
 }
 
 // The port named by the first argument, if it is one.
@@ -54,12 +47,10 @@ fn main() -> ExitCode with Alloc, Env, Stderr, Stdout, Reactor, Sys, Threads {
     };
     let failed = atomic(false);
     with Blocking(slots(), atomic(false)) {
-        match listen(Addr::loopback(port), 128) {
+        match Listener::bind(Addr::loopback(port), 128) {
             Ok(l) => {
                 println(&f"listening on 127.0.0.1:{port}");
-                spawn(move(l on_abort {
-                    close(l);
-                }) || -> Unit { serve(l) })
+                spawn(move(l) || serve(&l))
             },
             Err(_) => failed.store(true, SeqCst),
         }
@@ -74,8 +65,7 @@ fn main() -> ExitCode with Alloc, Env, Stderr, Stdout, Reactor, Sys, Threads {
 
 // Connects, sends `hello\n`, and reads it back: whether the six bytes came back.
 fn client(port: u16) -> Bool with Net {
-    let Ok(fd) = connect(Addr::loopback(port)) else { return false };
-    let s = Socket { fd };
+    let Ok(s) = Socket::connect(Addr::loopback(port)) else { return false };
     let b = [0u8; 6];
     if s.send_all(b"hello\n").is_err() || s.recv_exact(&mut b).is_err() { return false };
     &b[..] == b"hello\n"
@@ -86,10 +76,8 @@ fn client(port: u16) -> Bool with Net {
 fn echoes_a_line() with Alloc, Panic, Reactor, Sys, Threads {
     let echoed = atomic(false);
     with Blocking(slots(), atomic(false)) {
-        if let Ok(l) = listen(Addr::loopback(7007), 8) {
-            spawn(move(l on_abort {
-                close(l);
-            }) || -> Unit { serve(l) });
+        if let Ok(l) = Listener::bind(Addr::loopback(7007), 8) {
+            spawn(move(l) || serve(&l));
             spawn(|| -> Unit {
                 echoed.store(client(7007), SeqCst);
                 stop()

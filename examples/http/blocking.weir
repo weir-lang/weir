@@ -8,12 +8,10 @@
 //
 // The interpreter's network is simulated, so under `weir run` nobody can reach this server and
 // the run ends as the footer shows; `blocking_selftest.weir` is the server with clients to answer.
-use std::error::{ErrorKind};
-use std::net::Blocking;
+use std::net::{Addr, Blocking, Listener};
 use http::acceptor;
 use port::port_arg;
 use std::string::{eprintln, println};
-use std::device::{op_listen, sys_run, op_close};
 
 fn main() -> ExitCode with Alloc, Env, Stderr, Stdout, Reactor, Sys, Threads {
     // 0: the port is the first argument, 8080 without one. A build for one fixed port names it here.
@@ -27,20 +25,22 @@ fn main() -> ExitCode with Alloc, Env, Stderr, Stdout, Reactor, Sys, Threads {
     } else {
         serve_port
     };
-    match sys_run(op_listen(0x7f000001, port, 128)) {
-        Ok(l) => {
-            println(&f"listening on 127.0.0.1:{port}");
-            // The admissions left: more than any run of the server makes.
-            let left = atomic(1000000000000);
-            with Blocking(slots(), atomic(false)) { spawn(|| acceptor(&l, &left)) };
-            sys_run(op_close(l));
-            ExitCode::SUCCESS
-        },
-        Err(e) => {
-            eprintln(&f"server: cannot listen on port {port}: {ErrorKind::from_errno(e)}");
-            ExitCode::FAILURE
-        },
-    }
+    // The admissions left: more than any run of the server makes.
+    let left = atomic(1000000000000);
+    let failed = atomic(false);
+    with Blocking(slots(), atomic(false)) {
+        match Listener::bind(Addr::loopback(port), 128) {
+            Ok(l) => {
+                println(&f"listening on 127.0.0.1:{port}");
+                spawn(move(l) || acceptor(&l, &left))
+            },
+            Err(e) => {
+                eprintln(&f"server: cannot listen on port {port}: {e}");
+                failed.store(true, SeqCst)
+            },
+        }
+    };
+    if failed.load(SeqCst) { ExitCode::FAILURE } else { ExitCode::SUCCESS }
 }
 
 // `weir run examples/http/blocking.weir` prints:

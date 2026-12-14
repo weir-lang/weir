@@ -234,7 +234,7 @@ impl BodyLowerer<'_> {
 
 /// How a message names the consumers of struct or enum `core`: its `pub` methods taking
 /// `self`, in declaration order, whether this program uses them or not.
-fn consumers(env: &Env, core: &str) -> String {
+pub(super) fn consumers(env: &Env, core: &str) -> String {
     let shown = env.scope.declared_name(core);
     match env.decls.consumers(core) {
         [] => format!(

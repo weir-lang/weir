@@ -643,7 +643,7 @@ impl Layouts {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PlaceElem {
     /// Dereference a pointer local/field to the pointee of the given type. Every pointer names
     /// storage aligned to its pointee's type, which its accesses claim (decision 3873).
@@ -657,7 +657,7 @@ pub enum PlaceElem {
     EnumPayload(usize, MirTy),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Place {
     pub local: LocalId,
     pub proj: Vec<PlaceElem>,
@@ -1483,6 +1483,9 @@ rt_fns! {
     /// Starts an owner over its backing `(fn, env)` pair (research/alloc-storage.md §2.4).
     ArenaInit = "weir_rt_arena_init" (Ptr, Ptr, Ptr) -> Void;
     PoolInit = "weir_rt_pool_init" (Ptr, Ptr, Ptr) -> Void;
+    /// Poisons the header a move left behind (`FnBuilder::relocate_pool`): every handle is
+    /// stale through it, its release frees nothing and an allocation through it halts.
+    PoolMoved = "weir_rt_pool_moved" (Ptr) -> Void;
     /// The root's, an arena's and a pool's `alloc` backing functions, whose addresses an owner
     /// holds.
     RootBacking = "weir_rt_root_backing" (Ptr, Ptr, I64, I64) -> Ptr;
@@ -1562,6 +1565,9 @@ rt_fns! {
     SlotsInit = "weir_rt_slots_init" (Ptr) -> Void;
     SlotNew = "weir_rt_slot_new" (Ptr, Ptr) -> Void;
     SlotPark = "weir_rt_slot_park" (Ptr, Ptr, Ptr) -> Void;
+    /// A clause's park in a program with groups: table, key, continuation, the `with` body's
+    /// frame and the task header's group offset, as `SlotMark`'s.
+    SlotParkGroup = "weir_rt_slot_park_group" (Ptr, Ptr, Ptr, Ptr, I64) -> Void;
     SlotWake = "weir_rt_slot_wake" (Ptr, Ptr) -> I8;
     SlotPushReady = "weir_rt_slot_push_ready" (Ptr, Ptr) -> Void;
     SlotNext = "weir_rt_slot_next" (Ptr) -> I64;
@@ -1585,7 +1591,8 @@ rt_fns! {
     GroupEnter = "weir_rt_group_enter" (Ptr, Ptr) -> I64;
     /// A task whose header names a group ended: table, group word.
     GroupLeave = "weir_rt_group_leave" (Ptr, I64) -> Void;
-    SlotGroupJoin = "weir_rt_slot_group_join" (Ptr, Ptr, Ptr) -> Void;
+    /// Table, group, continuation, and `SlotMark`'s body frame and group offset.
+    SlotGroupJoin = "weir_rt_slot_group_join" (Ptr, Ptr, Ptr, Ptr, I64) -> Void;
     SlotGroupClose = "weir_rt_slot_group_close" (Ptr, Ptr) -> Void;
     SlotGroupCancel = "weir_rt_slot_group_cancel" (Ptr, Ptr) -> Void;
     /// Table, the task this thread steps innermost (`HField::Running`), the group word's offset.
@@ -1853,6 +1860,8 @@ pub struct MirProgram {
     pub authority: super::confine::Authority,
     /// Every unit lowered from a function or clause, in the order lowered.
     pub origins: Vec<Origin>,
+    /// What lowering noted for `weir build --cost-report`, when asked.
+    pub cost: Option<super::cost::Lowered>,
 }
 
 /// A source item's native instances: all of them, and the most sharing one choice of type

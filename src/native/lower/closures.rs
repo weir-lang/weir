@@ -569,6 +569,12 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
         let env_mty = MirTy::Struct(env_sname);
         let env_local = self.temp_local(env_mty, Rvalue::Aggregate(env_ops));
         let env_ptr = self.addr_of_place(Place::local(env_local, env_mty));
+        let first_pool = vis.vars.len() + vis.caps.len() + vis.frees.len();
+        for (i, (r, _)) in vis.pools.iter().enumerate() {
+            let word = Place::local(env_local, env_mty)
+                .project(PlaceElem::Field(first_pool + i, MirTy::Ptr));
+            self.pool_envs.push((r.clone(), word));
+        }
         let site = ClosureSite {
             env_sname,
             vis,

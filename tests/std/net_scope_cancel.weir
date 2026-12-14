@@ -1,0 +1,42 @@
+// `Fork::cancel_scope` under `std::net::Evented`: a task of the scope waits in `recv` on a
+// connection no byte comes on, and the body cancels the scope. The `recv` in flight keeps the
+// executor from ever finding every task waiting with nothing in flight, so no sweep ends the task:
+// the cancel's request reaches the op (or the task's clause, or its submit, sees the cancel
+// first), the task unwinds, its cleanup counted, and the scope's `with` ends. Run natively on each
+// real backend too (tests/native.rs `std_net_programs_real_backends`). 11: the scope ended, one
+// cleanup.
+use std::net::{Addr, Evented, Listener, Socket};
+use std::task::{Scope};
+
+const PORT: u16 = 18603;
+
+fn main() -> Int with Alloc, Reactor, Sys, Threads {
+    let cleaned = atomic(0);
+    let ended = 0;
+    with Evented(slots(), 2, atomic(false)) {
+        match (Listener::bind(Addr::loopback(PORT), 8), Socket::connect(Addr::loopback(PORT))) {
+            (Ok(l), Ok(_c)) => {
+                if let Ok(a) = l.accept() {
+                    with Scope(open()) {
+                        fork(|| {
+                            let b = [0u8; 4];
+                            {
+                                let _ = a.recv(&mut b);
+                            } on_abort {
+                                let _ = cleaned.fetch_add(1, SeqCst);
+                            }
+                        });
+                        yield_now();
+                        cancel_scope()
+                    };
+                    ended = 1
+                }
+            },
+            _ => event("bind or connect failed"),
+        }
+    };
+    ended *% 10 +% cleaned.load(SeqCst)
+}
+
+//> outcome: value 11
+//> trace:

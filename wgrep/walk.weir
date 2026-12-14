@@ -389,6 +389,7 @@ fn step(
     path: &mut Buf<u8>,
     f: &mut Frame,
     c: &Config,
+    re: &Regex,
     sh: &Shared,
 ) -> Step with Fs, Tasks, Lock, Alloc, Panic, Stdout, Stderr {
     let i = f.next;
@@ -419,7 +420,7 @@ fn step(
             },
         }
     };
-    let found = s.search_file(c, &*f.dir, name, &path[..], Walk);
+    let found = s.search_file(c, re, &*f.dir, name, &path[..], Walk);
     s.flush(FLUSH);
     match found {
         Ok(true) => sh.found(s),
@@ -444,6 +445,7 @@ fn walk(
     ig: &mut Ignore,
     path: &mut Buf<u8>,
     c: &Config,
+    re: &Regex,
     sh: &Shared,
 ) with Sys, Fs, Tasks, Lock, Alloc, Panic, Stdout, Stderr {
     let work = file_work(c);
@@ -453,16 +455,16 @@ fn walk(
             if let Some(job) = stack.cut(work, &path[..], ig.chain()) { sh.hand(job) }
         } else if sh.started.load(SeqCst) < c.jobs {
             if 0 < sh.queued.load(SeqCst) {
-                if sh.claim(c.jobs) { spawn(|| thread(c, sh)) }
+                if sh.claim(c.jobs) { spawn(|| thread(c, re, sh)) }
             } else if let Some(top) = &stack.top {
                 if shallowest(top, 0, work).is_some() && sh.claim(c.jobs) {
                     if let Some(job) = stack.cut(work, &path[..], ig.chain()) { sh.queue(job) };
-                    spawn(|| thread(c, sh))
+                    spawn(|| thread(c, re, sh))
                 }
             }
         };
         let next = match &mut stack.top {
-            Some(f) => step(s, ig, path, f, c, sh),
+            Some(f) => step(s, ig, path, f, c, re, sh),
             None => break,
         };
         match next {
@@ -473,9 +475,18 @@ fn walk(
     }
 }
 
-// One thread's work: takes jobs until none is left and none is being searched.
-fn work(c: &Config, sh: &Shared) with Sys, Fs, Tasks, Lock, Alloc, Panic, Stdout, Stderr {
-    let Ok(re) = Regex::new(&c.pattern[..]) else { return };
+// One thread's work: takes jobs until none is left and none is being searched, with a cache of
+// its own for the pattern every thread shares.
+fn work(c: &Config, re: &Regex, sh: &Shared) with
+    Sys,
+    Fs,
+    Tasks,
+    Lock,
+    Alloc,
+    Panic,
+    Stdout,
+    Stderr,
+{
     // A thread that only lists names reads no file, so it does not zero a block buffer.
     let blocks = match file_work(c) {
         Reads => LineBlocks::new(),
@@ -524,7 +535,7 @@ fn work(c: &Config, sh: &Shared) with Sys, Fs, Tasks, Lock, Alloc, Panic, Stdout
                 stack.push(dir, entries, at.len(), levels.len(), 0)
             },
             File(reading) => {
-                let found = s.search_file(c, &*sh.top, &at[..], &at[..], Argument(reading));
+                let found = s.search_file(c, re, &*sh.top, &at[..], &at[..], Argument(reading));
                 s.flush(FLUSH);
                 match found {
                     Ok(true) => sh.found(&s),
@@ -533,7 +544,7 @@ fn work(c: &Config, sh: &Shared) with Sys, Fs, Tasks, Lock, Alloc, Panic, Stdout
                 }
             },
         };
-        walk(&mut stack, &mut s, &mut ig, &mut path, c, sh);
+        walk(&mut stack, &mut s, &mut ig, &mut path, c, re, sh);
         let ended = sh.pending.with_lock(|p| {
             p.running -%= 1;
             p.running == 0 && p.jobs.is_none()
@@ -550,8 +561,8 @@ fn work(c: &Config, sh: &Shared) with Sys, Fs, Tasks, Lock, Alloc, Panic, Stdout
 
 // A thread of the search, under a file system of its own, so its file operations are its own
 // system calls.
-fn thread(c: &Config, sh: &Shared) with Sys, Tasks, Lock, Alloc, Panic, Stdout, Stderr {
-    with Blocking { work(c, sh) }
+fn thread(c: &Config, re: &Regex, sh: &Shared) with Sys, Tasks, Lock, Alloc, Panic, Stdout, Stderr {
+    with Blocking { work(c, re, sh) }
 }
 
 // The paths of the command line as the first jobs: a directory is searched whole, and the
@@ -604,8 +615,9 @@ fn job_of(texts: &Mutex<Buf<Text>>, top: &Dir, path: &[u8], ignores: Ignores) ->
     }
 }
 
-// Searches beneath the working directory `top` on `c.jobs` threads.
-pub fn search_all(c: Config, top: Dir) -> ExitCode with
+// Searches beneath the working directory `top` for `re`, the pattern `c` compiled, on `c.jobs`
+// threads.
+pub fn search_all(c: Config, re: &Regex, top: Dir) -> ExitCode with
     Fs,
     Sys portable,
     Alloc {alloc: tail} portable,
@@ -639,7 +651,7 @@ pub fn search_all(c: Config, top: Dir) -> ExitCode with
         _ => c.paths.len() == 0,
     };
     first_jobs(&mut c, &sh);
-    with Pool(slots(), c.jobs, atomic(false)) { spawn(|| thread(&c, &sh)) };
+    with Pool(slots(), c.jobs, atomic(false)) { spawn(|| thread(&c, re, &sh)) };
     if let Shown = c.stats {
         let (waits, handed) = (sh.waits.load(SeqCst), sh.handed.load(SeqCst));
         eprintln(&f"wgrep: {waits} waits for work, {handed} jobs handed over")
@@ -714,9 +726,10 @@ fn a_path_that_is_not_there_ends_with_status_2() with
     args.push(to_buf(b"wgrep-test-no-such-path"));
     let p = Parser::new(args);
     let Ok(c) = config(&mut p) else { panic("the arguments do not parse") };
+    let Ok(re) = Regex::new(&c.pattern[..]) else { panic("the pattern does not compile") };
     let status = with Blocking {
         let Ok(top) = cwd() else { panic("no working directory") };
-        search_all(c, top)
+        search_all(c, &re, top)
     };
     assert_eq(status.code, 2)
 }

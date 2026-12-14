@@ -1,24 +1,50 @@
 // A checkout workflow (tutorial lesson 27): reserve the item, charge the card, ship the order.
-// `checkout`'s row names `Shop` and nothing else, so everything it sees between two ops is a
-// `Shop` answer: no clock, no random number, no file. That is what lets `std::durable::Durable`
-// replay it after a crash from the answers its journal holds (`threads.weir` on real files,
-// `search.weir` and `keyed.weir` on a simulated disk that crashes).
+// `checkout`'s row names `Shop` and `Backoff` and nothing else, so everything it sees between two
+// ops is a `Shop` answer: no clock, no random number, no file. That is what lets
+// `std::durable::Durable` replay it after a crash from the answers its journal holds
+// (`threads.weir` on real files, `search.weir` and `keyed.weir` on a simulated disk that crashes,
+// `world.weir`'s test with a payment service that refuses twice and a power cut between tries).
+use std::durable::{Retry};
+use std::error::{ErrorKind};
 
 // The shop's side effects. Each is `once`: its handler may suspend on I/O, and a journaled op's
 // answer comes from the disk.
 pub effect Shop default portable migrates cross {
     // Holds the goods of `order`: a reservation number.
     once fn reserve(order: Int) -> Int;
-    // Charges `cents` to `card`: a receipt number.
-    once fn charge(card: Int, cents: Int) -> Int;
+    // Charges `cents` to `card`: a receipt number, or a `Retry` when the payment service could not
+    // be reached, which settles no step: the charge runs again, and a replay answers it again.
+    once fn charge(card: Int, cents: Int) -> Result<Int, Retry<ErrorKind>>;
     // Ships what `reservation` holds, paid by `receipt`.
     once fn ship(reservation: Int, receipt: Int);
 }
 
-// The workflow: its receipt.
-pub fn checkout(order: Int) -> Int with Shop {
+// Waits `d` nanoseconds before the workflow tries again. It answers nothing, so the workflow
+// learns nothing from waiting, and it is no op of `Shop`: nothing journals it.
+pub effect Backoff default portable migrates cross {
+    once fn wait(d: Int);
+}
+
+// The workflow: its receipt, or -1 when three tries could not reach the payment service. Run
+// it again later and it charges where it stopped: refused tries alone settle no step.
+pub fn checkout(order: Int) -> Int with Shop, Backoff {
     let held = reserve(order);
-    let receipt = charge(4242, 1999);
+    let Some(receipt) = charged(4242, 1999) else { return -1 };
     ship(held, receipt);
     receipt
+}
+
+// The card charged in at most three tries, 100 ns and then 200 ns apart. A refused try is the
+// journal's same step, so the service sees each try under one key; once one is refused, nothing
+// but the same charge may follow it, which the loop keeps to.
+fn charged(card: Int, cents: Int) -> Option<Int> with Shop, Backoff {
+    let pause = 100;
+    for tries in 1..4 {
+        if let Ok(receipt) = charge(card, cents) { return Some(receipt) };
+        if tries < 3 {
+            wait(pause);
+            pause *%= 2
+        }
+    };
+    None
 }

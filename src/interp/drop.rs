@@ -76,8 +76,11 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             obj.boxed && obj.live() && !handed.contains(&o) && !cyc.contains(&o)
         });
         match owned {
-            Some(&o) => viol(
+            // A box a live raw allocation's slots own is storage only `unsafe` code reaches:
+            // destroying it before the run ends is that code's obligation (decision 65).
+            Some(&o) => viol_on(
                 Monitor::ExplicitDrop,
+                self.raw_owned().contains(&o),
                 format!(
                     "a `Box {}` in {what} is neither destroyed nor leaked when the run ends",
                     self.ty(o)
@@ -91,6 +94,15 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             ),
             None => Ok(()),
         }
+    }
+
+    /// The objects the slots of every raw allocation not freed own.
+    fn raw_owned(&self) -> HashSet<Id> {
+        let held = (self.raw.iter())
+            .filter(|a| !a.freed)
+            .flat_map(|a| a.slots.values().cloned())
+            .collect();
+        self.owned(held, true).0
     }
 
     /// The allocations of region `r` not freed: raw allocations and storage blocks. A box is

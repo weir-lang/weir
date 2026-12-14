@@ -1,17 +1,18 @@
 // The search of one file. A file is read as blocks of whole lines (`std::fs::LineBlocks`) and
 // each block is searched whole, the line around a match found only then, so a block with no match
 // costs one search and no line is cut out of it. A file with a NUL byte is binary, as it is to
-// ripgrep, which treats it by how the file was met (`Met`, ripgrep's GUIDE.md "Binary data"). Each
-// thread has its own compiled pattern, block buffer and output, written whole files at a time, or
-// a file's in parts of whole lines past what the walk lets a search hold (`Hold`).
-use config::{Config, Maps, Naming, Reach, Show, crosses_lines};
+// ripgrep, which treats it by how the file was met (`Met`, ripgrep's GUIDE.md "Binary data"). Every
+// thread searches with the one compiled pattern, and has its own cache of it, block buffer and
+// output, written whole files at a time, or a file's in parts of whole lines past what the walk
+// lets a search hold (`Hold`).
+use config::{Config, Maps, Naming, Show};
 use std::buf::{Buf};
 use std::bytes::{put_uint, rfind_byte};
 use std::debug::{debug_str};
 use std::error::{ErrorKind, kinded};
 use std::fs::{BLOCK_BYTES, Dir, Fs, LineBlocks, Mapped, Reader};
 use std::memfs::{MemFs, root};
-use std::regex::{NulCut, Regex};
+use std::regex::{Cache, NulCut, Regex};
 use std::scan::{count, find, find2};
 use std::test::{assert_eq};
 
@@ -29,11 +30,27 @@ fn put_line(out: &mut Buf<u8>, c: &Config, path: &[u8], number: usize, line: &[u
     out.push(b'\n')
 }
 
+// How a block is searched: whole, where no match can hold a `\n`, else a line at a time.
+enum Reach: copy {
+    Blocks,
+    EachLine,
+}
+
+// How `re` is searched: a line at a time where a match may hold a `\n` (a negated class, `\s`,
+// `(?s)`, …) or the pattern asserts its haystack's start or end (`\A`, `\z`: each line is one,
+// as ripgrep has it), which the program says (`Regex::may_contain`, `Regex::sees_edges`, asked
+// once a searcher).
+fn reach_of(re: &Regex) -> Reach {
+    if re.may_contain(b'\n') || re.sees_edges() { EachLine } else { Blocks }
+}
+
 // Searches `text`, whole lines of the file `path` whose last may lack its `\n`: appends to `out`
 // what `c.show` prints for a line, and answers how many lines matched. `first` is the number of
 // `text`'s first line. `Path` stops at the first match.
 fn search(
-    re: &mut Regex,
+    re: &Regex,
+    cache: &mut Cache,
+    reach: Reach,
     out: &mut Buf<u8>,
     c: &Config,
     path: &[u8],
@@ -46,12 +63,12 @@ fn search(
     let (matched, pos, number, numbered_to) = (0usize, 0usize, first, 0usize);
     while pos < n {
         // `pos` is a line's start. The matching line is `text[start..end]`.
-        let (start, end) = match c.reach {
+        let (start, end) = match reach {
             Blocks => {
                 // Where the first match the search sees ends is enough: no match holds a `\n`,
                 // so its line is the one around that end, the first line with a match, and the
                 // search need not run back for where the match starts.
-                let Some(at) = re.shortest_match_at(text, pos) else { break };
+                let Some(at) = re.shortest_match_at(cache, text, pos) else { break };
                 if lines_end <= at || at < pos || n < at { break };
                 let start = match rfind_byte(&text[pos..at], b'\n') {
                     Some(i) => pos +% i +% 1,
@@ -62,7 +79,7 @@ fn search(
             EachLine => {
                 let end = find(text, pos, b'\n');
                 if end < pos || n < end { break };
-                if !re.is_match(&text[pos..end]) {
+                if !re.is_match(cache, &text[pos..end]) {
                     pos = end +% 1;
                     continue
                 };
@@ -89,8 +106,8 @@ fn search(
 // 1 where `line`, a line of a named file that its first NUL byte ends, matches: counted, never
 // printed (ripgrep's binary mode, which reads the NUL as a line end and prints no line of a file
 // once it has seen one).
-fn nul_line(re: &mut Regex, line: &[u8]) -> usize {
-    if re.is_match(line) { 1 } else { 0 }
+fn nul_line(re: &Regex, cache: &mut Cache, line: &[u8]) -> usize {
+    if re.is_match(cache, line) { 1 } else { 0 }
 }
 
 // Where the line that ends at `end` starts, at or after `from`.
@@ -104,7 +121,9 @@ fn line_start(b: &[u8], from: usize, end: usize) -> usize {
 // `search` of `text` up to `nul`, its first NUL byte (`text.len()` where there is none), from
 // `first`: for a named file (`Convert`) the line the NUL ends is only counted (`nul_line`).
 fn search_to(
-    re: &mut Regex,
+    re: &Regex,
+    cache: &mut Cache,
+    reach: Reach,
     out: &mut Buf<u8>,
     c: &Config,
     path: &[u8],
@@ -113,10 +132,14 @@ fn search_to(
     first: usize,
     mode: Binary,
 ) -> usize with Alloc {
-    if text.len() <= nul { return search(re, out, c, path, text, first) };
-    if let Quit = mode { return search(re, out, c, path, &text[..nul], first) };
+    if text.len() <= nul { return search(re, cache, reach, out, c, path, text, first) };
+    if let Quit = mode { return search(re, cache, reach, out, c, path, &text[..nul], first) };
     let ls = line_start(text, 0, nul);
-    search(re, out, c, path, piece(text, 0, ls), first) +% nul_line(re, piece(text, ls, nul))
+    search(re, cache, reach, out, c, path, piece(text, 0, ls), first) +% nul_line(
+        re,
+        cache,
+        piece(text, ls, nul),
+    )
 }
 
 // Where a stretch of a named file past its first NUL byte ends: at a NUL, which ends its last
@@ -136,7 +159,14 @@ enum Want: copy {
 
 // How many lines of `text` match without printing any, `text` ending as `ends` says, counted as
 // `want` says.
-fn matching_lines(re: &mut Regex, reach: Reach, text: &[u8], ends: End, want: Want) -> usize {
+fn matching_lines(
+    re: &Regex,
+    cache: &mut Cache,
+    reach: Reach,
+    text: &[u8],
+    ends: End,
+    want: Want,
+) -> usize {
     let n = text.len();
     let lines_end = match ends {
         AtNul => n +% 1,
@@ -146,14 +176,14 @@ fn matching_lines(re: &mut Regex, reach: Reach, text: &[u8], ends: End, want: Wa
     while pos < lines_end {
         let end = match reach {
             Blocks => {
-                let Some(at) = re.shortest_match_at(text, pos) else { break };
+                let Some(at) = re.shortest_match_at(cache, text, pos) else { break };
                 if lines_end <= at || at < pos || n < at { break };
                 find(text, at, b'\n')
             },
             EachLine => {
                 let end = find(text, pos, b'\n');
                 if end < pos || n < end { break };
-                if !re.is_match(&text[pos..end]) {
+                if !re.is_match(cache, &text[pos..end]) {
                     pos = end +% 1;
                     continue
                 };
@@ -178,14 +208,14 @@ fn wanted(c: &Config) -> Want {
 // How many lines of `text`, bytes of a named file past its first NUL byte, match, each NUL
 // ending a line as a `\n` does (ripgrep's binary mode): every one for a count, else up to the
 // first.
-fn after_nul(re: &mut Regex, c: &Config, text: &[u8]) -> usize {
+fn after_nul(re: &Regex, cache: &mut Cache, reach: Reach, c: &Config, text: &[u8]) -> usize {
     let want = wanted(c);
     let n = text.len();
     let (k, s) = (0usize, 0usize);
     loop {
         let e = find(text, s, 0);
         let ends = if e < n { AtNul } else { AtBlockEnd };
-        k +%= matching_lines(re, c.reach, piece(text, s, e), ends, want);
+        k +%= matching_lines(re, cache, reach, piece(text, s, e), ends, want);
         if n <= e { return k };
         if let First = want { if 0 < k { return k } };
         s = e +% 1
@@ -201,7 +231,9 @@ fn after_nul(re: &mut Regex, c: &Config, text: &[u8]) -> usize {
 // walk's cut, or found from where the loop stopped, the bytes before it holding none. For a
 // named file (`Convert`) the line the NUL ends, an empty one too, is only counted (`nul_line`).
 fn search_cut(
-    re: &mut Regex,
+    re: &Regex,
+    cache: &mut Cache,
+    reach: Reach,
     out: &mut Buf<u8>,
     c: &Config,
     path: &[u8],
@@ -215,7 +247,7 @@ fn search_cut(
     let (matched, pos, number, numbered_to) = (0usize, 0usize, first, 0usize);
     while pos < n {
         // `pos` is a line's start. The matching line is `block[start..end]`.
-        let (start, end) = match c.reach {
+        let (start, end) = match reach {
             Blocks => {
                 if let Some(nul) = cut.cut() {
                     let line = if let Numbered = c.show {
@@ -224,10 +256,10 @@ fn search_cut(
                         number
                     };
                     let rest = piece(block, pos, n);
-                    let k = search_to(re, out, c, path, rest, nul -% pos, line, mode);
+                    let k = search_to(re, cache, reach, out, c, path, rest, nul -% pos, line, mode);
                     return (matched +% k, nul)
                 };
-                let Some(at) = cut.shortest_match_at(re, block, pos) else { break };
+                let Some(at) = cut.shortest_match_at(re, cache, block, pos) else { break };
                 if at < pos || n < at { break };
                 // A match at the cut text's end after its last `\n` is on no line (`search`'s
                 // `lines_end`), but where a named file's NUL ends that empty line.
@@ -252,14 +284,14 @@ fn search_cut(
                 let end = find2(block, pos, b'\n', 0);
                 if end < pos || n < end { break };
                 if named && end < n && block[end] == 0 {
-                    matched +%= nul_line(re, &block[pos..end]);
+                    matched +%= nul_line(re, cache, &block[pos..end]);
                     pos = end;
                     break
                 };
                 // The cut text's end right after its last `\n` (or at the block's start) is on no
                 // line (`search`'s `lines_end`).
                 if end == pos && end < n && block[end] == 0 { break };
-                if !re.is_match(&block[pos..end]) {
+                if !re.is_match(cache, &block[pos..end]) {
                     if end < n && block[end] == 0 {
                         pos = end;
                         break
@@ -379,7 +411,9 @@ pub const MAP_LEAST: u64 = 16777216;
 // search of the file found when it ends here (at a NUL byte, or `Path`'s first match), else
 // `None`, `at` moved past the block.
 fn scan(
-    re: &mut Regex,
+    re: &Regex,
+    cache: &mut Cache,
+    reach: Reach,
     out: &mut Buf<u8>,
     c: &Config,
     path: &[u8],
@@ -389,7 +423,7 @@ fn scan(
 ) -> Option<Found> with Alloc {
     let size = block.len();
     if let Some(_) = at.nul {
-        at.lines +%= after_nul(re, c, block);
+        at.lines +%= after_nul(re, cache, reach, c, block);
         return at.past(c, size)
     };
     let (n, nul) = match reading {
@@ -398,14 +432,14 @@ fn scan(
         Streamed => {
             let nul = find(block, 0, 0);
             if size <= nul {
-                (search(re, out, c, path, block, at.first), nul)
+                (search(re, cache, reach, out, c, path, block, at.first), nul)
             } else {
-                (search_to(re, out, c, path, block, nul, at.first, at.mode), nul)
+                (search_to(re, cache, reach, out, c, path, block, nul, at.first, at.mode), nul)
             }
         },
         // A mapped block comes from memory in whichever pass reads it first: its search and its
         // NUL check are one pass where they can be (`search_cut`).
-        Mapping => search_cut(re, out, c, path, block, at.first, at.mode),
+        Mapping => search_cut(re, cache, reach, out, c, path, block, at.first, at.mode),
     };
     at.lines +%= n;
     if nul < size {
@@ -413,7 +447,7 @@ fn scan(
         if let Quit = at.mode { return Some(at.found()) };
         // A named file's search goes on past its NUL only for a count or while nothing matched.
         if let First = wanted(c) { if 0 < at.lines { return Some(at.found()) } };
-        at.lines +%= after_nul(re, c, piece(block, nul +% 1, size));
+        at.lines +%= after_nul(re, cache, reach, c, piece(block, nul +% 1, size));
         return at.past(c, size)
     };
     if let Path = c.show { if 0 < n { return Some(at.found()) } };
@@ -444,12 +478,14 @@ pub struct Hold: copy {
     pub mapped: usize,
 }
 
-// What a thread searches with: its own copy of the compiled pattern, whose caches a search
-// writes, its block buffer, the size of the blocks a mapped file is searched in, how many bytes
-// of a file it reads before it maps the rest, how much output it holds before it writes part of a
-// file's, and the output it has not written yet.
+// What a thread searches with: its own cache of the compiled pattern every thread shares, which a
+// search writes, and how the pattern reaches over a block; its block buffer, the size of the
+// blocks a mapped file is searched in, how many bytes of a file it reads before it maps the rest,
+// how much output it holds before it writes part of a file's, and the output it has not written
+// yet.
 pub struct Searcher {
-    re: Regex,
+    cache: Cache,
+    reach: Reach,
     blocks: LineBlocks,
     chunk: usize,
     map_least: usize,
@@ -459,12 +495,13 @@ pub struct Searcher {
 }
 
 impl Searcher {
-    // A searcher of `re`, reading files with `blocks`, a mapped file searched in blocks of
-    // `BLOCK_BYTES`, the rest of a file mapped once `MAP_LEAST` bytes are read, a file's output
-    // written in parts past `hold`.
-    pub fn new(re: Regex, blocks: LineBlocks, hold: Hold) -> Searcher with Alloc {
+    // A searcher of `re`, the pattern its searches are handed, reading files with `blocks`, a
+    // mapped file searched in blocks of `BLOCK_BYTES`, the rest of a file mapped once `MAP_LEAST`
+    // bytes are read, a file's output written in parts past `hold`.
+    pub fn new(re: &Regex, blocks: LineBlocks, hold: Hold) -> Searcher with Alloc {
         Searcher {
-            re,
+            cache: re.cache(),
+            reach: reach_of(re),
             blocks,
             chunk: BLOCK_BYTES,
             map_least: MAP_LEAST.wrap::<usize>(),
@@ -487,6 +524,7 @@ impl Searcher {
     fn search_read(
         &mut self,
         c: &Config,
+        re: &Regex,
         dir: &Dir,
         name: &[u8],
         path: &[u8],
@@ -500,7 +538,9 @@ impl Searcher {
         loop {
             let Some(block) = self.blocks.next(&f)? else { return Ok(at.found()) };
             if let Some(found) = scan(
-                &mut self.re,
+                re,
+                &mut self.cache,
+                self.reach,
                 &mut self.out,
                 c,
                 path,
@@ -518,7 +558,7 @@ impl Searcher {
                 let rest = f.size().unwrap_or(0) -| at.read;
                 if self.chunk <= rest {
                     if let Some(m) = map_same(dir, name, &f) {
-                        return Ok(self.search_bytes(c, path, m.bytes(), at))
+                        return Ok(self.search_bytes(c, re, path, m.bytes(), at))
                     }
                 }
             }
@@ -529,11 +569,14 @@ impl Searcher {
     // on as `search_read` reads: in blocks of about `self.chunk` bytes, each cut after a `\n`, so
     // the search and the NUL check of a block read it while it is in the cache. A file now
     // shorter than `at.read` has nothing left, as a read at its end finds nothing.
-    fn search_bytes(&mut self, c: &Config, path: &[u8], all: &[u8], at: Scan) -> Found with
-        Alloc,
-        Stdout,
-        Free,
-    {
+    fn search_bytes(
+        &mut self,
+        c: &Config,
+        re: &Regex,
+        path: &[u8],
+        all: &[u8],
+        at: Scan,
+    ) -> Found with Alloc, Stdout, Free {
         let n = all.len();
         let lo = at.read;
         while lo < n {
@@ -551,7 +594,9 @@ impl Searcher {
             };
             let block = piece(all, lo, stop);
             if let Some(found) = scan(
-                &mut self.re,
+                re,
+                &mut self.cache,
+                self.reach,
                 &mut self.out,
                 c,
                 path,
@@ -587,6 +632,7 @@ impl Searcher {
     pub fn search_file(
         &mut self,
         c: &Config,
+        re: &Regex,
         dir: &Dir,
         name: &[u8],
         path: &[u8],
@@ -599,16 +645,16 @@ impl Searcher {
         };
         let found = match (met, c.maps) {
             (Walk, Walked) | (Argument(Streamed), Walked) => {
-                self.search_read(c, dir, name, path, met, self.map_least)?
+                self.search_read(c, re, dir, name, path, met, self.map_least)?
             },
             (Walk, _) | (Argument(Streamed), _) | (Argument(Mapping), Never) => {
-                self.search_read(c, dir, name, path, met, usize::MAX)?
+                self.search_read(c, re, dir, name, path, met, usize::MAX)?
             },
             (Argument(Mapping), _) => match dir.map(name) {
-                Ok(m) => self.search_bytes(c, path, m.bytes(), Scan::start(met)),
+                Ok(m) => self.search_bytes(c, re, path, m.bytes(), Scan::start(met)),
                 // A file the device will not map (`Dir::map`'s refusals) is read instead, and
                 // not offered to it again.
-                Err(_) => self.search_read(c, dir, name, path, met, usize::MAX)?,
+                Err(_) => self.search_read(c, re, dir, name, path, met, usize::MAX)?,
             },
         };
         // A walked binary file is left out of a count and a listing (ripgrep's quit mode); a
@@ -669,11 +715,9 @@ fn expect_search(pattern: &[u8], show: Show, text: &[u8], want: &[u8]) with Allo
     let source: Buf<u8> = Buf::new();
     source.extend_from_bytes(b"(?m)");
     source.extend_from_bytes(pattern);
-    let reach = if crosses_lines(pattern) { EachLine } else { Blocks };
     let c = Config {
         show,
         naming: Named,
-        reach,
         pattern: source,
         jobs: 1,
         ignores: InRepository,
@@ -684,7 +728,7 @@ fn expect_search(pattern: &[u8], show: Show, text: &[u8], want: &[u8]) with Allo
     };
     let Ok(re) = Regex::new(&c.pattern[..]) else { panic("the pattern does not compile") };
     let out: Buf<u8> = Buf::new();
-    let n = search(&mut re, &mut out, &c, b"f", text, 1);
+    let n = search(&re, &mut re.cache(), reach_of(&re), &mut out, &c, b"f", text, 1);
     if let Count = show { put_uint(&mut out, n.wrap::<u64>()) };
     assert_eq(debug_str(&out[..]), debug_str(want))
 }
@@ -709,28 +753,49 @@ fn a_match_is_printed_by_its_line() with Alloc, Panic, Free {
     expect_search(b"^b", Numbered, b"ab\nba\nb", b"f:2:ba\nf:3:b\n")
 }
 
+// Whether `pattern`, as wgrep compiles it, is searched a line at a time.
+fn each_line(pattern: &[u8]) -> Bool with Alloc, Panic {
+    let source: Buf<u8> = Buf::new();
+    source.extend_from_bytes(b"(?m)");
+    source.extend_from_bytes(pattern);
+    let Ok(re) = Regex::new(&source[..]) else { panic("the pattern does not compile") };
+    if let EachLine = reach_of(&re) { true } else { false }
+}
+
+// A pattern a match of which may hold a `\n` is searched a line at a time, as its program says,
+// not its text: an escape such as `\x41` holds none.
 #[test]
 fn a_pattern_that_reaches_a_line_end_is_searched_by_the_line() with Alloc, Panic, Free {
     let text = b"a\nb\n";
-    assert_eq(crosses_lines(b"a\\sb"), true);
-    assert_eq(crosses_lines(b"a[^x]b"), true);
-    assert_eq(crosses_lines(b"(?s)a.b"), true);
-    assert_eq(crosses_lines(b"\\w+\\("), false);
+    assert_eq(each_line(b"(?s-u)a.b"), true);
+    assert_eq(each_line(b"(?-u:[\\x00-\\x7F])"), true);
+    assert_eq(each_line(b"[a-z]+\\("), false);
+    assert_eq(each_line(b"(?-u)a.b|\\x41"), false);
     expect_search(b"a\\sb", Lines, text, b"");
     expect_search(b"[^x]", Count, text, b"2")
 }
 
+// `\A` and `\z` are each line's start and end, as ripgrep's are: searched whole, a block would
+// match them at its own two ends only, wherever the reads cut the file.
+#[test]
+fn a_pattern_that_asserts_the_haystack_edge_is_searched_by_the_line() with Alloc, Panic, Free {
+    assert_eq(each_line(b"\\Atwo"), true);
+    assert_eq(each_line(b"o\\z"), true);
+    assert_eq(each_line(b"^two$"), false);
+    expect_search(b"\\Atwo", Lines, b"one\ntwo\n", b"f:two\n");
+    expect_search(b"e\\z", Count, b"one\ntwo\nthree\n", b"2")
+}
+
 // A searcher of `pattern` for `Lines` under `--mmap` that reads in blocks of 4 bytes and searches
 // a mapped file in blocks of about 4, mapping the rest of a file it reads once `map_least` bytes
-// are searched.
-fn tiny(pattern: &[u8], map_least: usize) -> (Config, Searcher) with Alloc, Panic {
+// are searched, and the pattern it searches for, compiled.
+fn tiny(pattern: &[u8], map_least: usize) -> (Config, Regex, Searcher) with Alloc, Panic {
     let source: Buf<u8> = Buf::new();
     source.extend_from_bytes(b"(?m)");
     source.extend_from_bytes(pattern);
     let c = Config {
         show: Lines,
         naming: Named,
-        reach: Blocks,
         pattern: source,
         jobs: 1,
         ignores: InRepository,
@@ -741,7 +806,8 @@ fn tiny(pattern: &[u8], map_least: usize) -> (Config, Searcher) with Alloc, Pani
     };
     let Ok(re) = Regex::new(&c.pattern[..]) else { panic("the pattern does not compile") };
     let s = Searcher {
-        re,
+        cache: re.cache(),
+        reach: reach_of(&re),
         blocks: LineBlocks::with_block(4),
         chunk: 4,
         map_least,
@@ -749,7 +815,7 @@ fn tiny(pattern: &[u8], map_least: usize) -> (Config, Searcher) with Alloc, Pani
         out: Buf::new(),
         lost: None,
     };
-    (c, s)
+    (c, re, s)
 }
 
 // Checks that searching the file `bin` holding `text` for `pattern` prints `want` for `show`,
@@ -765,10 +831,9 @@ fn expect_output(
     with MemFs(slots()) {
         let d = root().expect("no root");
         d.write_all(b"bin", text).expect("cannot write bin");
-        let (c, s) = tiny(pattern, map_least);
+        let (c, re, s) = tiny(pattern, map_least);
         c.show = show;
-        if crosses_lines(pattern) { c.reach = EachLine };
-        let _ = s.search_file(&c, &d, b"bin", b"bin", met).expect("cannot search");
+        let _ = s.search_file(&c, &re, &d, b"bin", b"bin", met).expect("cannot search");
         assert_eq(debug_str(&s.out[..]), debug_str(want))
     }
 }
@@ -887,9 +952,9 @@ fn expect_binary_cut(met: Met, map_least: usize) with Alloc, Loopback, Panic, Fr
         let d = top.open_dir(b"sub").expect("cannot open sub");
         d.write_all(b"bin", b"one\ntwo\n\x00two\n").expect("cannot write bin");
         d.write_all(b"txt", b"one\ntwo\n").expect("cannot write txt");
-        let (c, s) = tiny(b"two", map_least);
+        let (c, re, s) = tiny(b"two", map_least);
         let searched = |s: &mut Searcher, c: &Config, name: &[u8]| -> Bool {
-            s.search_file(c, &d, name, name, met).expect("cannot search")
+            s.search_file(c, &re, &d, name, name, met).expect("cannot search")
         };
         let (lines, count, counted): (&[u8], &[u8], Bool) = match met {
             Walk => (b"bin:two\nbin: WARNING: stopped searching binary file after match (found \"\\0\" byte around offset 8)\ntxt:two\n", b"txt:1\n", false),
@@ -975,12 +1040,12 @@ fn walked(text: &[u8], show: Show, least: usize, out: &mut Buf<u8>) with
     Free,
     Stdout,
 {
-    let (c, s) = tiny(b"a", least);
+    let (c, re, s) = tiny(b"a", least);
     c.show = show;
     with MemFs(slots()) {
         let d = root().expect("no root");
         d.write_all(b"f", text).expect("cannot write f");
-        s.search_file(&c, &d, b"f", b"f", Walk).expect("cannot search");
+        s.search_file(&c, &re, &d, b"f", b"f", Walk).expect("cannot search");
     };
     out.extend_from_bytes(&s.out[..])
 }
@@ -1148,7 +1213,7 @@ fn expect_changed_at_map(
     least: usize,
     want: &[u8],
 ) with Alloc, Loopback, Panic, Free, Stdout {
-    let (c, s) = tiny(b"[ad]", least);
+    let (c, re, s) = tiny(b"[ad]", least);
     c.maps = maps;
     with MemFs(slots()) {
         let d = root().expect("no root");
@@ -1158,7 +1223,7 @@ fn expect_changed_at_map(
         d.write_all(at, now).expect("cannot write the changed file");
         let maps = atomic(0usize);
         with ChangedAtMap(change, &maps) {
-            s.search_file(&c, &d, b"f", b"f", Argument(reading)).expect("cannot search")
+            s.search_file(&c, &re, &d, b"f", b"f", Argument(reading)).expect("cannot search")
         };
     };
     assert_eq(debug_str(&s.out[..]), debug_str(want))

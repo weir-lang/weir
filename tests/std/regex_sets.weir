@@ -24,7 +24,7 @@
 use std::buf::{Buf};
 use std::bytes::{range};
 use std::env::{arg};
-use std::regex::{Matches, Regex};
+use std::regex::{Cache, Matches, Regex};
 use std::string::{println};
 use std::test::{assert_eq};
 
@@ -89,19 +89,23 @@ fn haystack(lit: &[u8], decoy: &[u8], len: usize, pos: usize) -> Buf<u8> with Al
 
 // How many of the matches `Matches` walks in `hay` differ from the byte-at-a-time search's, and
 // whether `Matches::count` counts as many.
-fn differ(re: &mut Regex, lits: &Buf<Buf<u8>>, hay: &[u8]) -> usize {
+fn differ(re: &Regex, cache: &mut Cache, lits: &Buf<Buf<u8>>, hay: &[u8]) -> usize {
     let it = Matches::new();
     let from: usize = 0;
     let walked: usize = 0;
     loop {
         let want = naive(hay, lits, from);
-        match (it.next(re, hay), want) {
+        match (it.next(re, cache, hay), want) {
             (Some(m), Some((s, e))) => {
                 if m.start() != s || m.end() != e { return 1 };
                 from = m.end();
                 walked +%= 1;
             },
-            (None, None) => return if Matches::new().count(re, hay) == walked { 0 } else { 1 },
+            (None, None) => return if Matches::new().count(re, cache, hay) == walked {
+                0
+            } else {
+                1
+            },
             _ => return 1,
         }
     }
@@ -152,6 +156,7 @@ fn run(c: usize, big: Bool, few: usize) -> (usize, usize) with Alloc, Panic {
     let bad: usize = 0;
     let c = c % 16;
     let re = compile(pats[c]);
+    let cache = re.cache();
     let lits = literals(pats[c]);
     let lens: usize = if big { 201 } else if few < 4 { few } else { 4 };
     for l in 0..lens {
@@ -173,7 +178,7 @@ fn run(c: usize, big: Bool, few: usize) -> (usize, usize) with Alloc, Panic {
                 len -% m
             };
             let h = haystack(lit, decoys[c], len, pos);
-            bad +%= differ(&mut re, &lits, h.as_bytes());
+            bad +%= differ(&re, &mut cache, &lits, h.as_bytes());
             searches +%= 1;
             k +%= 1;
             if !big && len >= m && k >= 3 { break };

@@ -1,0 +1,43 @@
+// One `std::regex::Regex` shared by `&` between the tasks of a `Scope` on `std::task::Pool`'s two
+// workers, each searching with a `Cache` of its own: nothing writes the compiled program after
+// `Regex::new`, so the tasks share it as they share any `&` of plain data, and each task's `&mut`
+// is to its own cache. One task walks the matches of its haystack, the other reads the groups of
+// each; the body reads both counts once the scope has ended. tests/native.rs
+// `regex_shared_tsan` runs it built `--tsan`.
+use std::regex::{CaptureLocations, Matches, Regex};
+use std::task::{Pool, Scope};
+
+fn main() -> usize with Alloc, Reactor, Sys, Threads {
+    let Ok(re) = Regex::new(b"([a-z]+)@([a-z]+)\\.com") else { return 0 };
+    let c1 = re.cache();
+    let c2 = re.cache();
+    let locs: CaptureLocations = re.capture_locations();
+    let walked = atomic(0);
+    let grouped = atomic(0);
+    with Pool(slots(), 2, atomic(false)) {
+        let r = &re;
+        let m1 = &mut c1;
+        let m2 = &mut c2;
+        let l = &mut locs;
+        with Scope(open()) {
+            fork(|| {
+                let it = Matches::new();
+                let n: usize = 0;
+                while let Some(_) = it.next(r, m1, b"ab@cd.com, x@y.com and q@rs.com") { n +%= 1 }
+                walked.store(n, SeqCst)
+            });
+            fork(|| {
+                let it = Matches::new();
+                let n: usize = 0;
+                while let Some(_) = it.next_captures(r, m2, b"no address, then bob@ex.com", l) {
+                    if let Some((s, e)) = l.get(2) { n +%= e -% s }
+                }
+                grouped.store(n, SeqCst)
+            })
+        }
+    };
+    walked.load(SeqCst) *% 10 +% grouped.load(SeqCst)
+}
+
+//> outcome: value 32
+//> trace:

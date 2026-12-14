@@ -1,0 +1,268 @@
+// A scope's cancel (`Fork::cancel_scope`) under `std::sim::world`, where a task left waiting on a
+// key no task can wake is a deadlock the world cancels and then panics on: each test's tasks wait
+// forever but for the cancel, so only the cancel ends the scope without a panic. A task the cancel
+// readies from a park, a sleep included, is parked again by the world due at once, runs from
+// where it waited, and is cancelled at its next suspension. Each `#[test]` ends in one outcome on
+// every path `weir explore` runs of its `Search(1)` world (tests/std.rs
+// `scope_cancel_tests_explore_to_a_pass`).
+use std::sim::{Draws, world};
+use std::task::{Join, Scope, Tasks, race, race_within};
+use std::test::{assert_eq};
+use std::time::{Clock, Duration, sleep};
+
+// Parks under fresh keys until a cancel of its scope ends it: readied by the cancel, it parks
+// again and is cancelled there.
+fn wait_forever() with Tasks {
+    loop { park(waker()) }
+}
+
+// A task waits for a flag no one sets, parking under a fresh key each time it looks: readied by
+// the cancel, it parks again, where it is cancelled, its cleanup counted. 1.
+fn parked_on_a_key(draws: Draws) -> Int with Alloc, Panic {
+    let flag = atomic(false);
+    let cleaned = atomic(0);
+    world(0, draws, || {
+        with Scope(open()) {
+            fork(|| {
+                { while !flag.load(SeqCst) { park(waker()) } } on_abort {
+                    let _ = cleaned.fetch_add(1, SeqCst);
+                }
+            });
+            yield_now();
+            cancel_scope()
+        }
+    });
+    cleaned.load(SeqCst)
+}
+
+// A task sleeps a minute of world time, then counts: readied by the cancel before its time, it
+// is cancelled at the yield after its sleep, and the world's clock never reaches the minute. 0.
+fn sleeping(draws: Draws) -> Int with Alloc, Panic {
+    let done = atomic(0);
+    let at = world(0, draws, || {
+        with Scope(open()) {
+            fork(|| {
+                sleep(Duration::from_secs(60));
+                yield_now();
+                let _ = done.fetch_add(1, SeqCst);
+            });
+            yield_now();
+            cancel_scope()
+        };
+        Clock.now()
+    });
+    let late = if at < 60_000_000_000 { 0 } else { 10 };
+    done.load(SeqCst) +% late
+}
+
+// A task cancels its own scope: a sibling waiting forever is cancelled, its cleanup counted, and
+// the canceller, which does not suspend again, finishes. 11.
+fn from_a_sibling(draws: Draws) -> Int with Alloc, Panic {
+    let spun = atomic(0);
+    let done = atomic(0);
+    world(0, draws, || {
+        with Scope(open()) {
+            fork(|| {
+                { wait_forever() } on_abort {
+                    let _ = spun.fetch_add(1, SeqCst);
+                }
+            });
+            fork(|| {
+                yield_now();
+                cancel_scope();
+                let _ = done.fetch_add(1, SeqCst);
+            })
+        }
+    });
+    spun.load(SeqCst) *% 10 +% done.load(SeqCst)
+}
+
+// A task of the outer scope opens an inner one whose task waits forever, then waits in the inner
+// scope's body on a key no one wakes (`late` false) or at its exit (`late` true) when the body
+// cancels the outer scope: the cancel reaches the inner scope, and the outer task ends, by
+// returning or unwinding. 1.
+fn nested(draws: Draws, late: Bool) -> Int with Alloc, Panic {
+    let ended = atomic(0);
+    world(0, draws, || {
+        let go = waker();
+        with Scope(open()) {
+            fork(|| {
+                {
+                    with Scope(open()) {
+                        fork(|| wait_forever());
+                        wake(go);
+                        if !late { park(waker()) }
+                    }
+                } on_abort {
+                    let _ = ended.fetch_add(1, SeqCst);
+                };
+                let _ = ended.fetch_add(1, SeqCst);
+            });
+            park(go);
+            yield_now();
+            cancel_scope()
+        }
+    });
+    ended.load(SeqCst)
+}
+
+// A contender that sets its `Join` at once races one that waits forever: `race` takes the first
+// and cancels the other. 1.
+fn raced(draws: Draws) -> Int with Alloc, Lock, Panic {
+    let js: [Join<Int>; 2] = [Join::new(), Join::new()];
+    let (slow, fast) = (&js[0], &js[1]);
+    world(0, draws, || {
+        let got = 0;
+        with Scope(open()) {
+            fork(|| {
+                wait_forever();
+                slow.set(2)
+            });
+            fork(|| fast.set(1));
+            if let Some((_, v)) = race(&js[..]) { got = v }
+        };
+        got
+    })
+}
+
+// A task parks under fresh keys when the body stops the world and cancels the scope, in either
+// order: the cancel ends it where it parks again, its cleanup counted. The body waits until the
+// task has started, which the world's stop would otherwise cancel before its cleanup is in
+// scope. 1.
+fn stopped_and_cancelled(draws: Draws, cancel_first: Bool) -> Int with Alloc, Panic {
+    let cleaned = atomic(0);
+    world(0, draws, || {
+        let go = waker();
+        with Scope(open()) {
+            fork(|| {
+                {
+                    wake(go);
+                    wait_forever()
+                } on_abort {
+                    let _ = cleaned.fetch_add(1, SeqCst);
+                }
+            });
+            park(go);
+            if cancel_first {
+                cancel_scope();
+                stop()
+            } else {
+                stop();
+                cancel_scope()
+            }
+        }
+    });
+    cleaned.load(SeqCst)
+}
+
+// One contender sets `js[0]` after 50 ms of world time, another `js[1]` at once, within 1 s: the
+// world's timed park answers at once, so `race_within` sleeps in slices of 1 s / 32 = 31.25 ms
+// and answers `(1, 1)` at its first look after the set, within one slice, then cancels the slow
+// contender, readied from its sleep, at its yield, before its count. Answers the index, the
+// value, 10 when the answer came later than one slice, and the count: 1100.
+fn within_hit(draws: Draws) -> Int with Alloc, Lock, Panic {
+    let js: [Join<Int>; 2] = [Join::new(), Join::new()];
+    let ran = atomic(0);
+    let (slow, fast) = (&js[0], &js[1]);
+    let (i, v, at) = world(0, draws, || {
+        let got = (9, 9, 0);
+        with Scope(open()) {
+            fork(|| {
+                sleep(Duration::from_millis(50));
+                yield_now();
+                let _ = ran.fetch_add(1, SeqCst);
+                slow.set(0)
+            });
+            fork(|| fast.set(1));
+            if let Some((i, v)) = race_within(Duration::from_secs(1), &js[..]) {
+                got = (i.wrap::<Int>(), v, Clock.now())
+            }
+        };
+        got
+    });
+    let late = if at <= 31_250_000 { 0 } else { 10 };
+    i *% 1000 +% v *% 100 +% late +% ran.load(SeqCst)
+}
+
+// A contender waits forever and the deadline is 1 s: the world sleeps it out in 32 slices, and
+// `race_within` answers `None` at world time 1 s, then cancels the contender. 1.
+fn within_missed(draws: Draws) -> Int with Alloc, Lock, Panic {
+    let js: [Join<Int>; 1] = [Join::new()];
+    let j = &js[0];
+    world(0, draws, || {
+        let r = 0;
+        with Scope(open()) {
+            fork(|| {
+                wait_forever();
+                j.set(1)
+            });
+            r = match race_within(Duration::from_secs(1), &js[..]) {
+                Some(_) => 10,
+                None => if Clock.now() == 1_000_000_000 { 1 } else { 2 },
+            }
+        };
+        r
+    })
+}
+
+fn main() -> Int with Alloc, Lock, Panic {
+    let s = Draws::Seed(3);
+    let a = parked_on_a_key(s) *% 100 +% sleeping(s) *% 10 +% raced(s);
+    let b = from_a_sibling(s) *% 100 +% nested(s, false) *% 10 +% nested(s, true);
+    let c = stopped_and_cancelled(s, false) *% 10 +% stopped_and_cancelled(s, true);
+    let d = within_hit(s) +% within_missed(s);
+    ((a *% 10000 +% b) *% 100 +% c) *% 10000 +% d
+}
+
+#[test]
+fn a_task_parked_on_a_key_is_cancelled() with Alloc, Panic {
+    assert_eq(parked_on_a_key(Draws::Search(1)), 1)
+}
+
+#[test]
+fn a_sleeping_task_is_cancelled_before_its_time() with Alloc, Panic {
+    assert_eq(sleeping(Draws::Search(1)), 0)
+}
+
+#[test]
+fn a_sibling_cancels_the_scope() with Alloc, Panic {
+    assert_eq(from_a_sibling(Draws::Search(1)), 11)
+}
+
+#[test]
+fn a_nested_scope_waiting_in_its_body_is_cancelled() with Alloc, Panic {
+    assert_eq(nested(Draws::Search(1), false), 1)
+}
+
+#[test]
+fn a_nested_scope_waiting_at_its_exit_is_cancelled() with Alloc, Panic {
+    assert_eq(nested(Draws::Search(1), true), 1)
+}
+
+#[test]
+fn race_takes_the_first_and_cancels_the_rest() with Alloc, Lock, Panic {
+    assert_eq(raced(Draws::Search(1)), 1)
+}
+
+#[test]
+fn a_task_stopped_then_cancelled_is_cancelled() with Alloc, Panic {
+    assert_eq(stopped_and_cancelled(Draws::Search(1), false), 1)
+}
+
+#[test]
+fn a_task_cancelled_then_stopped_is_cancelled() with Alloc, Panic {
+    assert_eq(stopped_and_cancelled(Draws::Search(1), true), 1)
+}
+
+#[test]
+fn race_within_answers_within_one_slice() with Alloc, Lock, Panic {
+    assert_eq(within_hit(Draws::Search(1)), 1100)
+}
+
+#[test]
+fn race_within_answers_none_at_its_deadline() with Alloc, Lock, Panic {
+    assert_eq(within_missed(Draws::Search(1)), 1)
+}
+
+//> outcome: value 1011111111101
+//> trace:

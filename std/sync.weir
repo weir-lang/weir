@@ -34,44 +34,63 @@ struct Waiters {
 /// `notify_all()` woke and that is then cancelled may wake the next waiter, or leave one kept.
 pub struct Notify {
     state: Mutex<Waiters>,
+    // One past the last ticket a notification took out of the queue, stored under the lock:
+    // tickets ascend along the queue, so a waiter whose ticket is below it was woken by a
+    // notifier, and one whose ticket is not may still be queued (`notified`).
+    popped: Atomic<usize>,
 }
 
 impl Notify {
     /// A `Notify` with no task waiting and none kept; it allocates its empty wait queue.
     pub fn new() -> Notify with Alloc {
-        Notify { state: mutex(Waiters { permit: false, next: 0, queue: Deque::new() }) }
+        Notify {
+            state: mutex(Waiters { permit: false, next: 0, queue: Deque::new() }),
+            popped: atomic(0),
+        }
     }
 
     /// Waits for a notification: the kept one if there is one, else the next `notify_one()` or
     /// `notify_all()`. Parks the task (`Tasks`); `Lock` guards the queue, `Alloc` grows it. It
     /// begins with `Tasks.preempt()`, the point where another thread's `notify_all()` could land
     /// between the caller's check and its wait, so a searched world tries that (systems.md
-    /// §21.17). A stopped executor cancels the task at its wait, and the notification stays with
-    /// the `Notify`: the task's cleanup leaves the queue or passes on what woke it.
+    /// §21.17). A stopped executor cancels the task at its wait, and so does a cancel of the
+    /// task's scope, and the notification stays with the `Notify`: the task's cleanup leaves the
+    /// queue or passes on what woke it.
     pub fn notified(&self) with Tasks, Lock portable, Alloc portable {
         preempt();
-        if self.take_permit() { return };
-        // The key is made outside the lock, which no operation of the executor may meet.
-        let w = waker();
-        let ticket = self.state.with_lock(|s| {
-            if s.permit {
-                s.permit = false;
-                None
-            } else {
-                let t = s.next;
-                s.next +%= 1;
-                s.queue.push_back((t, w));
-                Some(t)
+        loop {
+            if self.take_permit() { return };
+            // The key is made outside the lock, which no operation of the executor may meet.
+            let w = waker();
+            let ticket = self.state.with_lock(|s| {
+                if s.permit {
+                    s.permit = false;
+                    None
+                } else {
+                    let t = s.next;
+                    s.next +%= 1;
+                    s.queue.push_back((t, w));
+                    Some(t)
+                }
+            });
+            match ticket {
+                // A notification kept since the first look, taken: the key is woken and parked
+                // at once, which gives it back to the executor; cancelled there, the task passes
+                // it on.
+                None => {
+                    wake(w);
+                    park(w) on_abort { self.notify_one() };
+                    return
+                },
+                Some(t) => {
+                    park(w) on_abort { self.abandon(t) };
+                    // Taken out of the queue, by a notifier that then woke the task: `popped` says
+                    // so without the lock. Else a cancel of the task's scope may have readied it
+                    // with no notification (`Tasks::park`): still queued, it leaves the queue and
+                    // waits again, cancelled there.
+                    if t < self.popped.load(Acquire) || !self.leave(t) { return }
+                },
             }
-        });
-        match ticket {
-            // A notification kept since the first look, taken: the key is woken and parked at
-            // once, which gives it back to the executor; cancelled there, the task passes it on.
-            None => {
-                wake(w);
-                park(w) on_abort { self.notify_one() }
-            },
-            Some(t) => park(w) on_abort { self.abandon(t) },
         }
     }
 
@@ -165,7 +184,10 @@ impl Notify {
     pub fn notify_one(&self) with Tasks, Lock portable {
         let next = self.state.with_lock(|s| {
             match s.queue.pop_front() {
-                Some((_, w)) => Some(w),
+                Some((t, w)) => {
+                    self.popped.store(t +% 1, Release);
+                    Some(w)
+                },
                 None => {
                     s.permit = true;
                     None
@@ -179,7 +201,11 @@ impl Notify {
     pub fn notify_all(&self) with Tasks, Lock portable {
         let n = self.state.with_lock(|s| s.queue.len());
         for _i in 0..n {
-            let Some((_, w)) = self.state.with_lock(|s| s.queue.pop_front()) else { break };
+            let Some(w) = self.state.with_lock(|s| -> Option<Waker> {
+                let (t, w) = s.queue.pop_front()?;
+                self.popped.store(t +% 1, Release);
+                Some(w)
+            }) else { break };
             wake(w)
         }
     }
@@ -708,33 +734,42 @@ impl<r> Semaphore in r {
     /// Takes a permit, waiting while none is free: at once if one is, else the task parks
     /// (`Tasks`) until a [`Semaphore::release`] hands it one, after every task waiting before it.
     /// `Alloc in r` grows the wait queue. It begins with `Tasks.preempt()`, as `std::sync`'s
-    /// waits do. A stopped executor cancels the task at its wait, and the permit stays with the
-    /// others.
+    /// waits do. A stopped executor cancels the task at its wait, and so does a cancel of the
+    /// task's scope, and the permit stays with the others.
     pub fn acquire(&self) with Tasks, Lock portable, Alloc in r portable {
         preempt();
-        if self.try_acquire() { return };
-        // The key is made outside the lock, which no operation of the executor may meet.
-        let w = waker();
-        let ticket = self.state.with_lock(|s| {
-            if s.free > 0 {
-                s.free -= 1;
-                None
-            } else {
-                let t = s.next;
-                s.next +%= 1;
-                s.queue.push_back((t, w));
-                Some(t)
+        loop {
+            if self.try_acquire() { return };
+            // The key is made outside the lock, which no operation of the executor may meet.
+            let w = waker();
+            let ticket = self.state.with_lock(|s| {
+                if s.free > 0 {
+                    s.free -= 1;
+                    None
+                } else {
+                    let t = s.next;
+                    s.next +%= 1;
+                    s.queue.push_back((t, w));
+                    Some(t)
+                }
+            });
+            match ticket {
+                // A permit freed since the first look, taken: the key is woken and parked at
+                // once, which gives it back to the executor; cancelled there, the task gives the
+                // permit back.
+                None => {
+                    wake(w);
+                    park(w) on_abort { self.release() };
+                    return
+                },
+                Some(t) => {
+                    park(w) on_abort { self.abandon(t) };
+                    // Gone from the queue, a release handed this task its permit. Still queued, a
+                    // cancel of the task's scope readied it with none (`Tasks::park`): it leaves
+                    // the queue and waits again, cancelled there.
+                    if !self.leave(t) { return }
+                },
             }
-        });
-        match ticket {
-            // A permit freed since the first look, taken: the key is woken and parked at once,
-            // which gives it back to the executor; cancelled there, the task gives the permit
-            // back.
-            None => {
-                wake(w);
-                park(w) on_abort { self.release() }
-            },
-            Some(t) => park(w) on_abort { self.abandon(t) },
         }
     }
 
@@ -841,7 +876,12 @@ impl<r> Semaphore in r {
     // The cleanup of a task cancelled while it waits under ticket `t`: still queued, it leaves
     // the queue; else a release has handed it a permit, which it passes on.
     fn abandon(&self, t: usize) with Tasks, Lock portable {
-        let queued = self.state.with_lock(|s| {
+        if !self.leave(t) { self.release() }
+    }
+
+    // Leaves the queue under ticket `t`: whether it was still there.
+    fn leave(&self, t: usize) -> Bool with Lock portable {
+        self.state.with_lock(|s| {
             let found = false;
             for i in 0..s.queue.len() {
                 if let Some(e) = s.queue.get(i) {
@@ -853,8 +893,7 @@ impl<r> Semaphore in r {
                 }
             };
             found
-        });
-        if !queued { self.release() }
+        })
     }
 }
 

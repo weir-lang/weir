@@ -2,7 +2,7 @@
 """The exit matrix of round r7100's EntryExit (docs/agent/rules.md rule 42): what a code unit
 leaves in the storage it received, judged at its exit (`entry.rs` `leave_unit`).
 
-Subject rules: R-Dyn R-Escape R-Loan R-Migrate R-Par R-Store W-ClosureBorrow W-Type
+Subject rules: R-Dyn R-Escape R-Loan R-Migrate R-Par R-Spawn R-Store W-ClosureBorrow W-Type
 
 usage: routes.py --emit DIR (writes `DIR/entry-exit-<row>.w`). `just matrices entry-exit` checks every program
 and runs the monitors over the accepted ones (scripts/matrices.py, tests/matrices/list.txt); the results history

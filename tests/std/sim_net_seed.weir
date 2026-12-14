@@ -5,7 +5,7 @@
 // through the network itself: each server, once it has read its client's byte, connects to the
 // body's collector listener and sends its id, and the body accepts the two reports in the order
 // they arrived (a task may not capture the body's locals, std gap G15).
-use std::net::{Addr, Net, Socket, listen, accept, connect, recv, send, close};
+use std::net::{Addr, Net, Socket, Listener};
 use std::sim::{net_world, Network, Draws};
 use std::test::{assert_eq};
 
@@ -15,34 +15,27 @@ const COLLECT: u16 = 18413;
 
 // Sends one byte, `id`, to `port`.
 fn report(port: u16, id: u8) with Net portable {
-    match connect(Addr::loopback(port)) {
-        Ok(fd) => {
-            let s = Socket { fd: fd };
+    match Socket::connect(Addr::loopback(port)) {
+        Ok(s) => {
             let out = [id; 1];
-            if send(&s.fd, &out).is_err() { event("report failed") }
+            if s.send(&out).is_err() { event("report failed") }
         },
         Err(_) => event("report refused"),
     }
 }
 
 // Accepts one connection on `l`, which it owns, reads one byte, reports `id`, closes both.
-fn server(l: Fd, id: u8) with Net portable {
-    {
-        match accept(&l) {
-            Ok(c) => {
-                let s = Socket { fd: c };
-                let b = [0u8; 1];
-                match recv(&s.fd, &mut b) {
-                    Ok(n) => { if n == 1 { report(COLLECT, id) } else { event("short") } },
-                    Err(_) => event("recv failed"),
-                }
-            },
-            Err(_) => event("accept failed"),
-        }
-    } on_abort {
-        close(l);
-    };
-    close(l);
+fn server(l: Listener, id: u8) with Net portable {
+    match l.accept() {
+        Ok(s) => {
+            let b = [0u8; 1];
+            match s.recv(&mut b) {
+                Ok(n) => { if n == 1 { report(COLLECT, id) } else { event("short") } },
+                Err(_) => event("recv failed"),
+            }
+        },
+        Err(_) => event("accept failed"),
+    }
 }
 
 // Connects to `port` and sends one byte.
@@ -51,12 +44,11 @@ fn client(port: u16) with Net portable {
 }
 
 // The byte the next connection on `l` carries, as an `Int`; a failure is 0.
-fn collect(l: &Fd) -> Int with Net portable {
-    match accept(l) {
-        Ok(c) => {
-            let s = Socket { fd: c };
+fn collect(l: &Listener) -> Int with Net portable {
+    match l.accept() {
+        Ok(s) => {
             let b = [0u8; 1];
-            match recv(&s.fd, &mut b) {
+            match s.recv(&mut b) {
                 Ok(n) => { if n == 1 { b[0].wrap::<Int>() } else { 0 } },
                 Err(_) => 0,
             }
@@ -69,25 +61,20 @@ fn collect(l: &Fd) -> Int with Net portable {
 fn race(seed: Int) -> Int with Alloc, Loopback, Panic {
     net_world(0, Draws::Seed(seed), Network { fail: 0, short: 0, latency: 0, cut: 0 }, || {
         let got = 0;
-        match listen(Addr::loopback(COLLECT), 8) {
+        match Listener::bind(Addr::loopback(COLLECT), 8) {
             Ok(lc) => {
-                let sc = Socket { fd: lc };
-                match listen(Addr::loopback(PORT_A), 8) {
-                    Ok(la) => spawn(move(la on_abort {
-                        close(la);
-                    }) || -> Unit { server(la, 1) }),
+                match Listener::bind(Addr::loopback(PORT_A), 8) {
+                    Ok(la) => spawn(move(la) || server(la, 1)),
                     Err(_) => event("listen failed"),
                 };
-                match listen(Addr::loopback(PORT_B), 8) {
-                    Ok(lb) => spawn(move(lb on_abort {
-                        close(lb);
-                    }) || -> Unit { server(lb, 2) }),
+                match Listener::bind(Addr::loopback(PORT_B), 8) {
+                    Ok(lb) => spawn(move(lb) || server(lb, 2)),
                     Err(_) => event("listen failed"),
                 };
                 spawn(|| -> Unit { client(PORT_A) });
                 spawn(|| -> Unit { client(PORT_B) });
-                let first = collect(&sc.fd);
-                let second = collect(&sc.fd);
+                let first = collect(&lc);
+                let second = collect(&lc);
                 got = first *% 10 +% second
             },
             Err(_) => event("listen failed"),

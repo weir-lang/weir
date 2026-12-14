@@ -1,0 +1,84 @@
+// A scope's cancel against its tasks' parks and joins, natively, on `Pool`'s four workers
+// (tests/native.rs `scope_cancel_stress_real_backends`). A task spawned outside every scope yields
+// until the rounds end, so the pool never finds every task waiting and its sweep never ends a
+// task the cancel missed: a missed cancel hangs its round, and the run's time limit fails it.
+// `mode` 0, park: each round's scope forks a task that parks under fresh keys until a flag no one
+// sets is set and one waiting on a `Notify` no one notifies, and the body cancels the scope at
+// once, racing the forked tasks' starts and parks on other threads. `mode` 1, walk: each round's
+// scope forks a task that opens inner scopes in a loop, each forking a task that yields once, so
+// the cancel's walk meets inner groups being joined, closed and opened (the task yields between
+// them: a join is never cancelled, so a loop of scopes alone would run on); meanwhile two churning
+// tasks open and close scopes of their own on other threads, each forking a task that yields and
+// counts, so a group slot the walk queued and a churned scope reopens on is caught as a churned
+// task cancelled. Each mode answers its rounds, plus a million per churned task cancelled.
+use std::sync::{Notify};
+use std::task::{Pool, Scope, Tasks};
+
+fn rounds() -> Int {
+    3000
+}
+
+fn mode() -> Int {
+    0
+}
+
+// Yields until `done` is set: the pool always has a task to run.
+fn busy(done: &Atomic<Bool>) with Tasks {
+    while !done.load(SeqCst) { yield_now() }
+}
+
+// Opens and closes scopes until `done` is set, each forking a task that yields once and counts in
+// `ran`; counts the scopes in `opened`.
+fn churn(done: &Atomic<Bool>, opened: &Atomic<Int>, ran: &Atomic<Int>) with Tasks {
+    while !done.load(SeqCst) {
+        with Scope(open()) {
+            fork(|| {
+                yield_now();
+                let _ = ran.fetch_add(1, SeqCst);
+            })
+        };
+        let _ = opened.fetch_add(1, SeqCst);
+    }
+}
+
+fn main() -> Int with Alloc, Lock, Reactor, Sys, Threads {
+    let done = atomic(false);
+    let flag = atomic(false);
+    let n = Notify::new();
+    let finished = atomic(0);
+    let opened = atomic(0);
+    let ran = atomic(0);
+    let walk = mode() == 1;
+    with Pool(slots(), 4, atomic(false)) {
+        spawn(|| busy(&done));
+        if walk {
+            spawn(|| churn(&done, &opened, &ran));
+            spawn(|| churn(&done, &opened, &ran))
+        };
+        for r in 0..rounds() {
+            with Scope(open()) {
+                if walk {
+                    fork(|| {
+                        loop {
+                            with Scope(open()) { fork(|| yield_now()) };
+                            yield_now()
+                        }
+                    })
+                } else {
+                    fork(|| { while !flag.load(SeqCst) { park(waker()) } });
+                    fork(|| n.notified())
+                };
+                // The cancel lands a varying number of turns in, before the tasks start or after.
+                for _ in 0..r % 4 { yield_now() };
+                cancel_scope()
+            };
+            let _ = finished.fetch_add(1, SeqCst);
+        };
+        done.store(true, SeqCst)
+    };
+    let lost = opened.load(SeqCst) -% ran.load(SeqCst);
+    finished.load(SeqCst) +% lost *% 1000000
+}
+
+//> outcome: value 3000
+//> trace:

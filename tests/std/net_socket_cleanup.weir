@@ -1,0 +1,168 @@
+// What closes a `std::net` socket when its task never runs or is cancelled, under `Evented` with
+// no workers, so the order is fixed. The peer of each socket is a bare descriptor `main` opened
+// with the device's ops before the executor ran and reads after it ended, outside every task, so
+// what it reads is what the executor left: end of stream once its peer closed, and a connect to
+// a closed listener refused (`ECONNREFUSED`, 111).
+// - A connection moved into a task spawned after `stop()` (`spawn(move(s) || …)`, no guard
+//   written) is closed as the task is cancelled before it starts: its `move` entry is destroyed.
+// - A listener whose owning task is cancelled while parked in `accept` closes as the task
+//   unwinds, so a later connect is refused.
+// - `Listener::shutdown` from a sibling task of a `Scope` wakes an accept parked on the same
+//   listener with `InvalidInput`; the listener's owner then drops it. Dropping it while the
+//   accept is parked cannot be written: the parked task borrows it, so a drop or `close` before
+//   the task's end is R-Escape, and stopping it is how another task ends an accept.
+// - A connection whose handler task panics closes as the task unwinds.
+use std::net::{Evented, Listener, Net, Socket};
+use std::task::{Scope};
+use std::device::{op_close, op_connect, op_listen, op_recv, sys_run};
+
+const PORT: u16 = 18611;
+const IP: u32 = 0x7f000001;
+
+// What `fd`'s next read answers: 0 at end of stream, 1 for a byte, else its errno.
+fn read_one(fd: &Fd) -> Int with Sys {
+    let b = [0u8; 1];
+    match sys_run(op_recv(fd, &mut b)) {
+        Ok(n) => n.wrap::<Int>(),
+        Err(e) => e,
+    }
+}
+
+// What a connect to `PORT` answers: 0 when it connects (the connection closed at once), else
+// its errno.
+fn connect_answer() -> Int with Sys {
+    match sys_run(op_connect(IP, PORT)) {
+        Ok(fd) => {
+            let _ = sys_run(op_close(fd));
+            0
+        },
+        Err(e) => e,
+    }
+}
+
+// Serves `s`: reads a byte, which the peer never sends.
+fn serve(s: Socket) with Net {
+    event("serve ran");
+    let b = [0u8; 1];
+    let _ = s.recv(&mut b);
+}
+
+// A handler's own `Panic`: unwinds the task.
+handler ConnPanic: shared for Panic {
+    raise fn panic(m) {
+        event(m)
+    }
+}
+
+// Reads nothing and panics.
+fn serve_then_panic(_s: Socket) with Net, p: Panic {panic: raise} portable {
+    p.panic("handler panicked")
+}
+
+// The listener `l`, opened by `main`, takes one connection; then the executor stops, and the
+// connection is moved into a task spawned after the stop, which never starts: the peer reads
+// end of stream, and the acceptor's own end closed the listener.
+fn never_started(l: Fd, c: &Fd) -> Int with Alloc, Reactor, Sys, Threads {
+    with Evented(slots(), 0, atomic(false)) {
+        let l = Listener::from_fd(l);
+        spawn(move(l) || -> Unit {
+            match l.accept() {
+                Ok(s) => {
+                    stop();
+                    spawn(move(s) || serve(s))
+                },
+                Err(_) => event("accept failed"),
+            }
+        })
+    };
+    read_one(c) *% 1000 +% connect_answer()
+}
+
+// The acceptor owns the listener and parks in `accept`, which nobody connects to; `stop()`
+// cancels it there, and its unwinding closes the listener.
+fn cancelled_in_accept(l: Fd) -> Int with Alloc, Reactor, Sys, Threads {
+    with Evented(slots(), 0, atomic(false)) {
+        let l = Listener::from_fd(l);
+        spawn(move(l) || -> Unit {
+            {
+                let _ = l.accept();
+            } on_abort { event("accept cancelled") }
+        });
+        spawn(|| -> Unit {
+            yield_now();
+            stop()
+        })
+    };
+    connect_answer()
+}
+
+// One task of a scope parks in `accept`, its sibling stops the listener, which wakes it with
+// `InvalidInput`; the listener closes where its owner drops it, after the scope.
+fn stopped_in_accept(l: Fd) -> Int with Alloc, Reactor, Sys, Threads {
+    let woke = atomic(0);
+    with Evented(slots(), 0, atomic(false)) {
+        let l = Listener::from_fd(l);
+        spawn(move(l) || -> Unit {
+            with Scope(open()) {
+                fork(|| {
+                    match l.accept() {
+                        Err(InvalidInput) => woke.store(1, SeqCst),
+                        Err(_) => woke.store(2, SeqCst),
+                        Ok(_s) => woke.store(3, SeqCst),
+                    }
+                });
+                fork(|| {
+                    yield_now();
+                    if l.shutdown().is_err() { event("shutdown failed") }
+                })
+            }
+        })
+    };
+    woke.load(SeqCst) *% 1000 +% connect_answer()
+}
+
+// The handler task panics holding its connection: the peer reads end of stream.
+fn panicked(l: Fd, c: &Fd) -> Int with Alloc, Reactor, Sys, Threads {
+    with Evented(slots(), 0, atomic(false)) {
+        let l = Listener::from_fd(l);
+        spawn(move(l) || -> Unit {
+            match l.accept() {
+                Ok(s) => spawn(move(s) || -> Unit { with ConnPanic { serve_then_panic(s) } }),
+                Err(_) => event("accept failed"),
+            }
+        })
+    };
+    read_one(c)
+}
+
+fn main() -> Int with Alloc, Reactor, Sys, Threads {
+    let Ok(l) = sys_run(op_listen(IP, PORT, 8)) else { return -1 };
+    let Ok(c) = sys_run(op_connect(IP, PORT)) else {
+        let _ = sys_run(op_close(l));
+        return -2
+    };
+    let a = never_started(l, &c);
+    let _ = sys_run(op_close(c));
+    event("|");
+    let b = match sys_run(op_listen(IP, PORT, 8)) {
+        Ok(l) => cancelled_in_accept(l),
+        Err(e) => 0 -% e,
+    };
+    event("|");
+    let s = match sys_run(op_listen(IP, PORT, 8)) {
+        Ok(l) => stopped_in_accept(l),
+        Err(e) => 0 -% e,
+    };
+    event("|");
+    let Ok(l) = sys_run(op_listen(IP, PORT, 8)) else { return -3 };
+    let Ok(p) = sys_run(op_connect(IP, PORT)) else {
+        let _ = sys_run(op_close(l));
+        return -4
+    };
+    let d = panicked(l, &p);
+    let _ = sys_run(op_close(p));
+    ((a *% 1000 +% b) *% 10000 +% s) *% 10 +% d
+}
+
+//> outcome: value 11111111110
+//> trace: |, accept cancelled, |, |, handler panicked

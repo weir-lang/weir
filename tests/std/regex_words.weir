@@ -17,7 +17,7 @@
 // first two, the second of which takes the lazy DFA through characters past ASCII.
 use std::buf::{Buf};
 use std::env::{arg};
-use std::regex::{Regex};
+use std::regex::{Cache, Regex};
 use std::string::{String, println};
 use std::ucd::{Class, class, is_word_char};
 use std::utf8::{char_at};
@@ -225,13 +225,13 @@ fn report(pattern: &[u8], hay: &[u8], from: usize) with Alloc, Stdout {
 
 // Whether `re`, `\b`, finds the boundary before the encoding of `c` and the one after it
 // exactly when `c` is a word character.
-fn scalar_agrees(re: &mut Regex, c: char) -> Bool {
+fn scalar_agrees(re: &Regex, cache: &mut Cache, c: char) -> Bool {
     let b = [0u8; 4];
     let n = c.encode_utf8(&mut b);
     let hay = &b[..n];
     let word = is_word_char(c);
-    let first = re.find_at(hay, 0).map(|m| m.start());
-    let last = re.find_at(hay, 1).map(|m| m.start());
+    let first = re.find_at(cache, hay, 0).map(|m| m.start());
+    let last = re.find_at(cache, hay, 1).map(|m| m.start());
     first == (if word { Some(0) } else { None }) && last == (if word { Some(n) } else { None })
 }
 
@@ -240,10 +240,11 @@ fn main() with Alloc, Panic, Stdout, Env {
     let searches: usize = 0;
     let bad: usize = 0;
     let re = compile(b"\\b");
+    let cache = re.cache();
     let u: u32 = 0;
     while u < 0x110000 {
         if let Some(c) = char::from_u32(u) {
-            if !scalar_agrees(&mut re, c) {
+            if !scalar_agrees(&re, &mut cache, c) {
                 bad += 1;
                 if bad <= 5 { println(&f"differ: \\b at {u:x}") };
             };
@@ -264,6 +265,7 @@ fn main() with Alloc, Panic, Stdout, Env {
                     let s = Shape { l1, c, q, l2 };
                     let p = text(s);
                     let re = compile(p.as_bytes());
+                    let cache = re.cache();
                     for _ in 0..if big { 32 } else { 1 } {
                         let h: Buf<u8> = Buf::new();
                         for _ in 0..g.below(if big { 14 } else { 6 }) {
@@ -271,7 +273,9 @@ fn main() with Alloc, Panic, Stdout, Env {
                         }
                         let hay = h.as_bytes();
                         for from in 0..hay.len() + 1 {
-                            let got = re.find_at(hay, from).map(|m| (m.start(), m.end()));
+                            let got = re.find_at(&mut cache, hay, from).map(
+                                |m| (m.start(), m.end()),
+                            );
                             searches += 1;
                             if got != naive(s, letters, hay, from) {
                                 bad += 1;
@@ -291,14 +295,15 @@ fn main() with Alloc, Panic, Stdout, Env {
         alternation(&mut g, &mut u, &mut a, 2);
         let ru = compile(u.as_bytes());
         let ra = compile(a.as_bytes());
+        let (cu, ca) = (ru.cache(), ra.cache());
         for _ in 0..8 {
             let h: Buf<u8> = Buf::new();
             for _ in 0..g.below(16) { h.extend_from_bytes(NO_WORD_PIECES[g.below(11)]) }
             let hay = h.as_bytes();
             for from in 0..hay.len() + 1 {
-                let got = ru.find_at(hay, from).map(|m| (m.start(), m.end()));
+                let got = ru.find_at(&mut cu, hay, from).map(|m| (m.start(), m.end()));
                 searches += 1;
-                if got != ra.find_at(hay, from).map(|m| (m.start(), m.end())) {
+                if got != ra.find_at(&mut ca, hay, from).map(|m| (m.start(), m.end())) {
                     bad += 1;
                     if bad <= 5 { report(u.as_bytes(), hay, from) };
                 }
@@ -316,6 +321,7 @@ fn main() with Alloc, Panic, Stdout, Env {
         r.extend_from_bytes(b")|(?-u:\\b{start}\\b{end})");
         let rd = compile(p.as_bytes());
         let rp = compile(r.as_bytes());
+        let (cd, cp) = (rd.cache(), rp.cache());
         for _ in 0..8 {
             let h: Buf<u8> = Buf::new();
             for _ in 0..g.below(24) {
@@ -327,12 +333,12 @@ fn main() with Alloc, Panic, Stdout, Env {
             }
             let hay = h.as_bytes();
             for from in 0..hay.len() + 1 {
-                let got = rd.find_at(hay, from).map(|m| (m.start(), m.end()));
-                let want = rp.find_at(hay, from).map(|m| (m.start(), m.end()));
+                let got = rd.find_at(&mut cd, hay, from).map(|m| (m.start(), m.end()));
+                let want = rp.find_at(&mut cp, hay, from).map(|m| (m.start(), m.end()));
                 // The earliest end the DFA sees is the Pike VM's, or the leftmost-first match's
                 // under a literal strategy.
-                let first = rd.shortest_match_at(hay, from);
-                let shortest = first == rp.shortest_match_at(hay, from)
+                let first = rd.shortest_match_at(&mut cd, hay, from);
+                let shortest = first == rp.shortest_match_at(&mut cp, hay, from)
                     || first == got.map(|m| m.1);
                 searches += 1;
                 if got != want || !shortest {

@@ -262,9 +262,9 @@ $ weir explore --stop-on-failure examples/bank/search.weir
 paths: 341 (stopped at failure), inconclusive: 0
 coin: 7,13
 rare arms: 2
-  #7 fault: send failed (ECONNRESET) at examples/bank/bank.weir:15:15 in bank::send_all ← bank::serve (examples/bank/bank.weir:74:36) ← task (examples/bank/search.weir:17:25)
-  #13 fault: send short: 1 of 4 bytes at examples/bank/bank.weir:15:15 in bank::send_all ← bank::call (examples/bank/bank.weir:95:8) ← bank::retry (examples/bank/bank.weir:109:15) ← bank::deposit (examples/bank/bank.weir:118:5) ← bank::client (examples/bank/bank.weir:130:13) ← closure (examples/bank/search.weir:18:17)
-outcome: halt "the balance is wrong: a deposit was lost or applied twice" at 29:9
+  #7 fault: send failed (ECONNRESET) at examples/bank/bank.weir:15:15 in bank::send_all ← bank::serve (examples/bank/bank.weir:72:32) ← task (examples/bank/search.weir:15:26)
+  #13 fault: send short: 1 of 4 bytes at examples/bank/bank.weir:15:15 in bank::send_all ← bank::call (examples/bank/bank.weir:88:8) ← bank::retry (examples/bank/bank.weir:98:15) ← bank::deposit (examples/bank/bank.weir:107:5) ← bank::client (examples/bank/bank.weir:119:13) ← closure (examples/bank/search.weir:16:17)
+outcome: halt "the balance is wrong: a deposit was lost or applied twice" at 27:9
 trace: retry, fatal:the balance is wrong: a deposit was lost or applied twice
 ```
 
@@ -282,22 +282,30 @@ Tutorial lessons 25 and 26 walk through both, and [docs/systems.md](docs/systems
 pub effect Shop default portable migrates cross {
     // Holds the goods of `order`: a reservation number.
     once fn reserve(order: Int) -> Int;
-    // Charges `cents` to `card`: a receipt number.
-    once fn charge(card: Int, cents: Int) -> Int;
+    // Charges `cents` to `card`: a receipt number, or a `Retry` when the payment service could not
+    // be reached, which settles no step: the charge runs again, and a replay answers it again.
+    once fn charge(card: Int, cents: Int) -> Result<Int, Retry<ErrorKind>>;
     // Ships what `reservation` holds, paid by `receipt`.
     once fn ship(reservation: Int, receipt: Int);
 }
 
-// The workflow: its receipt.
-pub fn checkout(order: Int) -> Int with Shop {
+// Waits `d` nanoseconds before the workflow tries again. It answers nothing, so the workflow
+// learns nothing from waiting, and it is no op of `Shop`: nothing journals it.
+pub effect Backoff default portable migrates cross {
+    once fn wait(d: Int);
+}
+
+// The workflow: its receipt, or -1 when three tries could not reach the payment service. Run
+// it again later and it charges where it stopped: refused tries alone settle no step.
+pub fn checkout(order: Int) -> Int with Shop, Backoff {
     let held = reserve(order);
-    let receipt = charge(4242, 1999);
+    let Some(receipt) = charged(4242, 1999) else { return -1 };
     ship(held, receipt);
     receipt
 }
 ```
 
-`checkout`'s row says it reaches `Shop` and nothing else: no clock, no random number, no file. So everything it sees between two `Shop` operations is a `Shop` answer, and a run given the same order and the same answers takes the same path. Durable-execution engines (Temporal, Restate, DBOS) ask their users to keep that promise by discipline and catch a broken one at run time; here the row rules out the usual ways to break it, though not every one: a workflow must still not branch on state another task can change. That makes crash recovery a library handler, and `std::durable` writes it once for *every* effect:
+`checkout`'s row says it reaches `Shop` and `Backoff`, whose one operation answers nothing, and nothing else: no clock, no random number, no file. So everything it sees between two `Shop` operations is a `Shop` answer, and a run given the same order and the same answers takes the same path. Durable-execution engines (Temporal, Restate, DBOS) ask their users to keep that promise by discipline and catch a broken one at run time; here the row rules out the usual ways to break it, though not every one: a workflow must still not branch on state another task can change. That makes crash recovery a library handler, and `std::durable` writes it once for *every* effect:
 
 [`std/durable.weir`](std/durable.weir):
 
@@ -322,7 +330,11 @@ pub handler Durable<E: effect>: shared strict cross for E with
             None => {
                 let r = E.forward(args);
                 let out = to_bytes(&r);
-                record(op, a.as_bytes(), out.as_bytes());
+                if holds_retry(&r) {
+                    unsettled(op, a.as_bytes(), out.as_bytes())
+                } else {
+                    record(op, a.as_bytes(), out.as_bytes())
+                };
                 r
             },
         }
@@ -330,7 +342,7 @@ pub handler Durable<E: effect>: shared strict cross for E with
 }
 ```
 
-`handler Durable<E: effect>` is generic over the effect it handles: its one clause, `_`, stands for every operation of `E`, checked once, and `E.forward(args)` performs the operation at the next handler out. Installed as `with Durable::<Shop> { checkout(17) }` inside a journal, it answers each operation the journal holds from the journal and journals, synced, every answer it had to ask for. Kill the process anywhere and run it again: it reaches where it died with every journaled operation performed once.
+`handler Durable<E: effect>` is generic over the effect it handles: its one clause, `_`, stands for every operation of `E`, checked once, and `E.forward(args)` performs the operation at the next handler out. Installed as `with Durable::<Shop> { checkout(17) }` inside a journal, it answers each operation the journal holds from the journal and journals, synced, every answer it had to ask for. One holding a `Retry` settles nothing: the next try, in this run or the next, is the same step under the same key, and when the charge is taken its record holds the refused answers ahead of the receipt, so a replay answers each try as it was answered. Kill the process anywhere and run it again: it reaches where it died with every journaled operation performed once.
 
 ```console
 $ weir build -O examples/durable/threads.weir -o checkout
@@ -352,13 +364,12 @@ $ weir explore --stop-on-failure examples/durable/search.weir
 paths: 10 (stopped at failure), inconclusive: 0
 coin: 8
 rare arms: 1
-  #8 crash: the machine crashed before sync
-    lost: 40 bytes written at 32 to disk0/journal-00000000000000000017
+  #8 crash: the machine crashed before write_at
 outcome: halt "the card was charged twice" at 14:38
 trace: boot, boot, fatal:the card was charged twice
 ```
 
-The charge happened, then the crash took its record back, so the next boot charged again. No journal can know whether an operation in flight happened; it can name it. `Journal.key()` pairs the application's stable workflow ID with the operation's index, so step 1 of order 17 and step 1 of order 18 are distinct. A payment service that honours that idempotency key charges once: with that, all 157 histories pass ([`examples/durable/keyed.weir`](examples/durable/keyed.weir)). The search also caught the first version of the journal itself, which never synced the directory after creating its file, so one crash took the whole journal back. Tutorial lesson 27 walks through it, and [docs/systems.md](docs/systems.md) §24 has the design.
+The charge happened, then the machine crashed before writing its record, so the next boot charged again. No journal can know whether an operation in flight happened; it can name it. `Journal.key()` pairs the application's stable workflow ID with the operation's index, so step 1 of order 17 and step 1 of order 18 are distinct. A payment service that honours that idempotency key charges once: with that, all 193 histories pass ([`examples/durable/keyed.weir`](examples/durable/keyed.weir)). The search also caught the first version of the journal itself, which never synced the directory after creating its file, so one crash took the whole journal back. Tutorial lesson 27 walks through it, and [docs/systems.md](docs/systems.md) §24 has the design.
 
 ### Real-time code that cannot allocate
 
@@ -516,8 +527,8 @@ Measured on one host (AMD Ryzen 9 5950X, 16 cores, Linux 7.3.6, clang 23.1.5) at
 
 Weir is a research language at its first public release, 0.1.0. What holds today:
 
-- **Proved in Lean 4** (`model/`, no `sorry`, Lean's three axioms only), about *Kernel W*, a fragment of the core language: handlers, aborts and cleanup; one-shot continuations; borrows, assignment and handler state. Two things are proved. First, a checker written in the model is sound on all three: no reachable state of a program it accepts gets stuck on a monitor (`w4_sound`, `wf_step_loan`). The statement is about monitors only: the model's machine can also end ill-formed (a store lookup that finds nothing, an operand of the wrong shape) or inconclusive, neither counts as stuck, and no theorem excludes them. Second, on the first two, the model's transcription of `weir check` accepts only what that checker accepts (`kw_check_sound_W3`), under side conditions of which three exclude programs `weir check` accepts and the others are bounds of the model's total functions and facts the parser establishes; for borrows and handler state that step is in progress. Regions, pools and allocators are modelled, and their soundness is stated but not proved. What ties the transcription to the Rust checker is a differential test, not a proof: `just model-diff` holds the two to the same verdict on the corpus cases inside the fragment, <!-- n:model-diff-cases -->1,554<!-- /n --> of them. Of the repository's real programs, 54 of their 2,924 functions lay inside Kernel W when measured on 2026-11-28 (`python3 scripts/metrics.py --kernel-reach`); that counts what the model can state, its unproved parts included, not what is proved: by the proved checker alone, `just certify` certified 146 of the 3,535 programs `weir check` accepted in the repository's tests and examples (2026-11-22). [model/README.md](model/README.md) states each theorem and its hypotheses.
-- **Tested, not proved**: everything else, which is most of the language: regions, concurrency, the surface language's elaboration and the native compiler. The oracle is the corpus: <!-- n:accept -->2,582<!-- /n --> programs that must be accepted, each explored under the interpreter's monitors, and <!-- n:reject -->4,235<!-- /n --> that must be rejected, each naming the rules and lines it trips ([docs/corpus.md](docs/corpus.md)). A random program generator, a program-mutation fuzzer and AFL targets work beside it, and the maintainer mutation-tests every merge.
+- **Proved in Lean 4** (`model/`, no `sorry`, Lean's three axioms only), about *Kernel W*, a fragment of the core language: handlers, aborts and cleanup; one-shot continuations; borrows, assignment and handler state. Two things are proved. First, a checker written in the model is sound on all three: no reachable state of a program it accepts gets stuck on a monitor (`w4_sound`, `wf_step_loan`). The statement is about monitors only: the model's machine can also end ill-formed (a store lookup that finds nothing, an operand of the wrong shape) or inconclusive, neither counts as stuck, and no theorem excludes them. Second, on the first two, the model's transcription of `weir check` accepts only what that checker accepts (`kw_check_sound_W3`), under side conditions of which three exclude programs `weir check` accepts and the others are bounds of the model's total functions and facts the parser establishes; for borrows and handler state that step is in progress. Regions, pools and allocators are modelled, and their soundness is stated but not proved. What ties the transcription to the Rust checker is a differential test, not a proof: `just model-diff` holds the two to the same verdict on the corpus cases inside the fragment, <!-- n:model-diff-cases -->1,537<!-- /n --> of them. Of the repository's real programs, 54 of their 2,924 functions lay inside Kernel W when measured on 2026-11-28 (`python3 scripts/metrics.py --kernel-reach`); that counts what the model can state, its unproved parts included, not what is proved: by the proved checker alone, `just certify` certified 146 of the 3,535 programs `weir check` accepted in the repository's tests and examples (2026-11-22). [model/README.md](model/README.md) states each theorem and its hypotheses.
+- **Tested, not proved**: everything else, which is most of the language: regions, concurrency, the surface language's elaboration and the native compiler. The oracle is the corpus: <!-- n:accept -->2,588<!-- /n --> programs that must be accepted, each explored under the interpreter's monitors, and <!-- n:reject -->4,244<!-- /n --> that must be rejected, each naming the rules and lines it trips ([docs/corpus.md](docs/corpus.md)). A random program generator, a program-mutation fuzzer and AFL targets work beside it, and the maintainer mutation-tests every merge.
 - **Holes have been found, and more will be.** The maintainers' decision log records hundreds of fixes of a program the checker accepted and a monitor caught, found by the generators, the fuzzers, the proofs, review, scripted searches, outside test suites and outside authors. Six found in November 2026: by a scripted search that hands one handler to two capabilities, a struct's destructor that re-entered a handler's clause while it was busy; by an agent writing a program to a specification, a function returning a slice of its own local array; two found by a scripted hunt before release and closed in it, a limited function handed a capability by a caller that was itself limited, so the heap's allocator ran inside code whose limit excludes it, and a handler whose state reached an arena below two borrows, releasing it inside a limited block where its allocator ran; and two found in the last pass before the tag: by an outside review, `String` methods that left a string's bytes not UTF-8 when the caller's closure or an allocation aborted part-way, which safe code could then read as a character; and by the mutation fuzzer, a variant view (`match &e { [v](p) => … }`) that took no loan on what it borrowed, so a write could change the value under the view. Five more were found by review of the last round's branches at the release candidate `0604ababd` and closed before any tag: four where a limited function ran an allocator its limit excludes, or a value read out of a pool outlived the local it borrowed (decisions 11383, 11384, 11386, 11387), and a fact about a returned struct literal judged on a value a later field had overwritten (decision 11585). Six are known open as of 2026-12-06, each found by a review told to break a change or by the mutation fuzzer, each with a fix attempted or owed: [docs/roadmap.md](docs/roadmap.md#known-issues) "Soundness" says what a program must write to meet one. [docs/roadmap.md](docs/roadmap.md#soundness-holes-found-and-closed-before-01) lists the holes closed before 0.1 by what found each, a place to start looking for the next. If you find one, that is the most useful report there is ([CONTRIBUTING.md](CONTRIBUTING.md), "The soundness challenge").
 - **0.x churn.** Every 0.x release may change syntax, rules and the standard library without a deprecation period. Each release migrates every program in this repository (examples, tutorial, corpus) and says what changed in [CHANGELOG.md](CHANGELOG.md). Pin a version if you build on it. This is deliberate: Rust's editions must keep crates of every edition interoperating ([the edition guide](https://doc.rust-lang.org/edition-guide/editions/index.html)), so a regret that crosses crate boundaries, such as safe `mem::forget`, stays for good. 0.x is when Weir fixes its own regrets, before a 1.0 locks them in. [docs/roadmap.md](docs/roadmap.md) says what 1.0 waits for.
 

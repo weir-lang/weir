@@ -1,0 +1,382 @@
+// A scope's cancel (`Fork::cancel_scope`, `Tasks::cancel`) on `std::task::Pool`'s two workers:
+// each task of the scope is cancelled at its next suspension, wherever it waits, and the scope's
+// exit goes on, with nothing lost or taken twice wherever the cancel lands. Each `#[test]` ends in
+// one outcome on every path `weir explore` runs (tests/std.rs
+// `scope_cancel_tests_explore_to_a_pass`). A task waiting forever here would also be ended by the
+// pool's sweep once every task waits; tests/std/sim_scope_cancel.weir keeps a task yielding
+// beside it, so that only the cancel ends the scope.
+use std::sync::{Channel, Notify, Semaphore};
+use std::task::{Join, Pool, Scope, Tasks, race, race_within};
+use std::test::{assert_eq};
+use std::time::{Duration, sleep};
+
+// Parks under fresh keys until a cancel of its scope ends it: readied by the cancel, it parks
+// again and is cancelled there.
+fn wait_forever() with Tasks {
+    loop { park(waker()) }
+}
+
+// A task waits for a flag no one sets, parking under a fresh key each time it looks: the cancel
+// readies it and it parks again, where it is cancelled, its cleanup counted. 1.
+fn parked_on_a_key() -> Int with Alloc, Reactor, Sys, Threads {
+    let flag = atomic(false);
+    let cleaned = atomic(0);
+    with Pool(slots(), 2, atomic(false)) {
+        with Scope(open()) {
+            fork(|| {
+                { while !flag.load(SeqCst) { park(waker()) } } on_abort {
+                    let _ = cleaned.fetch_add(1, SeqCst);
+                }
+            });
+            yield_now();
+            cancel_scope()
+        }
+    };
+    cleaned.load(SeqCst)
+}
+
+// A task sleeps a minute, then yields and counts: a sleep the cancel's request reaches ends at
+// once, one the device completes first returns, and the yield after it is cancelled. 0.
+fn sleeping() -> Int with Alloc, Reactor, Sys, Threads {
+    let done = atomic(0);
+    with Pool(slots(), 2, atomic(false)) {
+        with Scope(open()) {
+            fork(|| {
+                sleep(Duration::from_secs(60));
+                yield_now();
+                let _ = done.fetch_add(1, SeqCst);
+            });
+            cancel_scope()
+        }
+    };
+    done.load(SeqCst)
+}
+
+// A receiver waits in `recv` on a channel no one closes; the body sends one value and cancels:
+// the value is taken by the receiver or left in the channel, never lost. 5.
+fn in_recv() -> Int with Alloc, Lock, Reactor, Sys, Threads {
+    let ch: Channel<Int> = Channel::new(4);
+    let got = atomic(0);
+    let left = 0;
+    with Pool(slots(), 2, atomic(false)) {
+        with Scope(open()) {
+            fork(|| {
+                while let Some(v) = ch.recv() {
+                    let _ = got.fetch_add(v, SeqCst);
+                }
+            });
+            let _ = ch.send(5);
+            cancel_scope()
+        };
+        left = ch.try_recv().unwrap_or(0)
+    };
+    got.load(SeqCst) +% left
+}
+
+// One permit, held by the body while a task of the scope waits for it; the body cancels the scope
+// and releases. The waiter, readied by the cancel with no permit, waits again and is cancelled,
+// or takes the permit the release hands it: at most one holder at a time on every path, and the
+// permit is free after. 1: no second holder, one permit free.
+fn semaphore() -> Int with Alloc, Lock, Reactor, Sys, Threads {
+    let sem: Semaphore = Semaphore::new(1);
+    let inside = atomic(0);
+    let over = atomic(false);
+    with Pool(slots(), 2, atomic(false)) {
+        sem.acquire();
+        let _ = inside.fetch_add(1, SeqCst);
+        with Scope(open()) {
+            fork(|| {
+                sem.with_permit(|| {
+                    if inside.fetch_add(1, SeqCst) > 0 { over.store(true, SeqCst) };
+                    let _ = inside.fetch_sub(1, SeqCst);
+                })
+            });
+            yield_now();
+            cancel_scope();
+            let _ = inside.fetch_sub(1, SeqCst);
+            sem.release()
+        };
+        sem.with_permit(|| {
+            if inside.fetch_add(1, SeqCst) > 0 { over.store(true, SeqCst) };
+            let _ = inside.fetch_sub(1, SeqCst);
+        })
+    };
+    let o = if over.load(SeqCst) { 10 } else { 0 };
+    o +% sem.available_permits().wrap::<Int>()
+}
+
+// A task that never suspends finishes whatever the cancel races with: one started after the cancel
+// runs to its first suspension, here its end. 1.
+fn finishes_as_cancelled() -> Int with Alloc, Reactor, Sys, Threads {
+    let done = atomic(0);
+    with Pool(slots(), 2, atomic(false)) {
+        with Scope(open()) {
+            fork(|| {
+                let _ = done.fetch_add(1, SeqCst);
+            });
+            cancel_scope()
+        }
+    };
+    done.load(SeqCst)
+}
+
+// A task cancels its own scope: a sibling waiting forever is cancelled, its cleanup counted, and
+// the canceller, which does not suspend again, finishes. 11.
+fn from_a_sibling() -> Int with Alloc, Reactor, Sys, Threads {
+    let spun = atomic(0);
+    let done = atomic(0);
+    with Pool(slots(), 2, atomic(false)) {
+        with Scope(open()) {
+            fork(|| {
+                { wait_forever() } on_abort {
+                    let _ = spun.fetch_add(1, SeqCst);
+                }
+            });
+            fork(|| {
+                cancel_scope();
+                let _ = done.fetch_add(1, SeqCst);
+            })
+        }
+    };
+    spun.load(SeqCst) *% 10 +% done.load(SeqCst)
+}
+
+// A task of the outer scope opens an inner one whose task waits forever, then waits in the inner
+// scope's body on a key no one wakes (`late` false) or at its exit (`late` true) when the body
+// cancels the outer scope, before the task gets there or after: the inner scope is cancelled
+// either way, and the outer task ends, by returning or unwinding. 1.
+fn nested(late: Bool) -> Int with Alloc, Reactor, Sys, Threads {
+    let ended = atomic(0);
+    with Pool(slots(), 2, atomic(false)) {
+        let go = waker();
+        with Scope(open()) {
+            fork(|| {
+                {
+                    with Scope(open()) {
+                        fork(|| wait_forever());
+                        wake(go);
+                        if !late { park(waker()) }
+                    }
+                } on_abort {
+                    let _ = ended.fetch_add(1, SeqCst);
+                };
+                let _ = ended.fetch_add(1, SeqCst);
+            });
+            park(go);
+            cancel_scope()
+        }
+    };
+    ended.load(SeqCst)
+}
+
+// A contender that sets its `Join` at once races one that waits forever: `race` takes the first
+// and cancels the other. 1.
+fn raced() -> Int with Alloc, Lock, Reactor, Sys, Threads {
+    let js: [Join<Int>; 2] = [Join::new(), Join::new()];
+    let got = 0;
+    with Pool(slots(), 2, atomic(false)) {
+        let (slow, fast) = (&js[0], &js[1]);
+        with Scope(open()) {
+            fork(|| {
+                wait_forever();
+                slow.set(2)
+            });
+            fork(|| fast.set(1));
+            if let Some((_, v)) = race(&js[..]) { got = v }
+        }
+    };
+    got
+}
+
+// A contender sets its `Join` well within a minute's deadline. Its value, taken by `race_within`
+// or, where the deadline passed first, left in the `Join`: 7.
+fn within_hit() -> Int with Alloc, Lock, Reactor, Sys, Threads {
+    let js: [Join<Int>; 1] = [Join::new()];
+    let got = 0;
+    with Pool(slots(), 2, atomic(false)) {
+        let j = &js[0];
+        with Scope(open()) {
+            fork(|| j.set(7));
+            got = match race_within(Duration::from_secs(60), &js[..]) {
+                Some((_, v)) => v,
+                None => 100,
+            }
+        };
+        if got == 100 { got = j.join() }
+    };
+    got
+}
+
+// A contender parks forever under fresh keys: the 10 ms deadline passes, `race_within` answers
+// `None`, and the contender, readied by the cancel, is cancelled where it parks again. -1.
+fn within_missed() -> Int with Alloc, Lock, Reactor, Sys, Threads {
+    let js: [Join<Int>; 1] = [Join::new()];
+    let got = 0;
+    with Pool(slots(), 2, atomic(false)) {
+        let j = &js[0];
+        with Scope(open()) {
+            fork(|| {
+                loop { park(waker()) };
+                j.set(1)
+            });
+            got = match race_within(Duration::from_millis(10), &js[..]) {
+                Some((_, v)) => v,
+                None => -1,
+            }
+        }
+    };
+    got
+}
+
+// A task parks under fresh keys when the body stops the pool and cancels the scope, in either
+// order: each clause tests the cancel before `stopped`, so the task is cancelled where it parks
+// again, its cleanup counted, rather than parked under a fresh key that its cancelled group's
+// park readies at once, forever. 1.
+fn stopped_and_cancelled(cancel_first: Bool) -> Int with Alloc, Reactor, Sys, Threads {
+    let cleaned = atomic(0);
+    with Pool(slots(), 2, atomic(false)) {
+        with Scope(open()) {
+            fork(|| {
+                { wait_forever() } on_abort {
+                    let _ = cleaned.fetch_add(1, SeqCst);
+                }
+            });
+            yield_now();
+            if cancel_first {
+                cancel_scope();
+                stop()
+            } else {
+                stop();
+                cancel_scope()
+            }
+        }
+    };
+    cleaned.load(SeqCst)
+}
+
+// Two tasks wait on one `Notify`, one of an inner scope the body cancels: the cancelled waiter
+// leaves the queue, readied with no notification or not, and never returns from `notified`; the
+// body's `notify_one` after the inner scope has ended reaches the other waiter. 11: one wake of
+// the waiter left, one cleanup.
+fn two_notify_waiters() -> Int with Alloc, Lock, Reactor, Sys, Threads {
+    let n = Notify::new();
+    let got = atomic(0);
+    let cleaned = atomic(0);
+    with Pool(slots(), 2, atomic(false)) {
+        with Scope(open()) {
+            fork(|| {
+                n.notified();
+                let _ = got.fetch_add(1, SeqCst);
+            });
+            with Scope(open()) {
+                fork(|| {
+                    { n.notified() } on_abort {
+                        let _ = cleaned.fetch_add(1, SeqCst);
+                    };
+                    let _ = got.fetch_add(10, SeqCst);
+                });
+                yield_now();
+                cancel_scope()
+            };
+            n.notify_one()
+        }
+    };
+    got.load(SeqCst) *% 10 +% cleaned.load(SeqCst)
+}
+
+fn main() -> Int with Alloc, Lock, Reactor, Sys, Threads {
+    let a = parked_on_a_key() *% 1000 +% sleeping() *% 100 +% in_recv() *% 10;
+    let b = semaphore() *% 10 +% finishes_as_cancelled();
+    let c = from_a_sibling() *% 100 +% nested(false) *% 10 +% nested(true);
+    let d = raced() *% 100 +% within_hit() *% 10;
+    let e = stopped_and_cancelled(false) *% 10 +% stopped_and_cancelled(true);
+    event(if within_missed() == -1 { "missed" } else { "hit" });
+    a +% b +% c +% d +% e *% 10000 +% two_notify_waiters() *% 1000000
+}
+
+#[test]
+fn a_task_parked_on_a_key_is_cancelled() with Alloc, Reactor, Sys, Threads, Panic {
+    assert_eq(parked_on_a_key(), 1)
+}
+
+#[test]
+fn a_sleeping_task_is_cancelled() with Alloc, Reactor, Sys, Threads, Panic {
+    assert_eq(sleeping(), 0)
+}
+
+#[test]
+fn a_task_in_recv_is_cancelled_and_the_value_kept() with Alloc, Lock, Reactor, Sys, Threads, Panic {
+    assert_eq(in_recv(), 5)
+}
+
+#[test]
+fn a_cancelled_semaphore_waiter_admits_no_second_holder() with
+    Alloc,
+    Lock,
+    Reactor,
+    Sys,
+    Threads,
+    Panic,
+{
+    assert_eq(semaphore(), 1)
+}
+
+#[test]
+fn a_task_finishing_as_it_is_cancelled_ends() with Alloc, Reactor, Sys, Threads, Panic {
+    assert_eq(finishes_as_cancelled(), 1)
+}
+
+#[test]
+fn a_sibling_cancels_the_scope() with Alloc, Reactor, Sys, Threads, Panic {
+    assert_eq(from_a_sibling(), 11)
+}
+
+#[test]
+fn a_nested_scope_waiting_in_its_body_is_cancelled() with Alloc, Reactor, Sys, Threads, Panic {
+    assert_eq(nested(false), 1)
+}
+
+#[test]
+fn a_nested_scope_waiting_at_its_exit_is_cancelled() with Alloc, Reactor, Sys, Threads, Panic {
+    assert_eq(nested(true), 1)
+}
+
+#[test]
+fn race_takes_the_first_and_cancels_the_rest() with Alloc, Lock, Reactor, Sys, Threads, Panic {
+    assert_eq(raced(), 1)
+}
+
+#[test]
+fn race_within_takes_a_value_set_in_time() with Alloc, Lock, Reactor, Sys, Threads, Panic {
+    assert_eq(within_hit(), 7)
+}
+
+#[test]
+fn race_within_answers_none_past_its_deadline() with Alloc, Lock, Reactor, Sys, Threads, Panic {
+    assert_eq(within_missed(), -1)
+}
+
+#[test]
+fn a_task_stopped_then_cancelled_is_cancelled() with Alloc, Reactor, Sys, Threads, Panic {
+    assert_eq(stopped_and_cancelled(false), 1)
+}
+
+#[test]
+fn a_task_cancelled_then_stopped_is_cancelled() with Alloc, Reactor, Sys, Threads, Panic {
+    assert_eq(stopped_and_cancelled(true), 1)
+}
+
+#[test]
+fn a_cancelled_notify_waiter_leaves_the_next_notification_to_the_other() with
+    Alloc,
+    Lock,
+    Reactor,
+    Sys,
+    Threads,
+    Panic,
+{
+    assert_eq(two_notify_waiters(), 11)
+}
+
+//> outcome: value 11112342
+//> trace: missed

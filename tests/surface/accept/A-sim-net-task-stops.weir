@@ -1,31 +1,25 @@
 // surface-only A-sim-net-task-stops ✅ a task stops `net_world`, not only its body: `stop` is an op of `Tasks` (decision 2560), which the task performs on the capability it captured, where a flag the caller owns could not be captured (std gap G15, was R-sim-net-task-captures-stop); the server waiting in `accept` is cancelled instead of the world deadlocking (value 0, trace `server cancelled`)
 //~ OUTCOME value 0
 //~ TRACE server cancelled
-use std::net::{Addr, Net, listen, accept, close};
+use std::net::{Addr, Net, Listener};
 use std::sim::{net_world, Network, Draws};
 
-fn serve(l: Fd) with Net portable {
+fn serve(l: Listener) with Net portable {
     {
-        match accept(&l) {
-            Ok(c) => {
-                close(c);
+        match l.accept() {
+            Ok(s) => {
+                let _ = s.close();
             },
             Err(_) => event("accept failed"),
         }
-    } on_abort {
-        event("server cancelled");
-        close(l);
-    };
-    close(l);
+    } on_abort { event("server cancelled") }
 }
 
 fn main() -> Int with Alloc, Loopback, Panic {
     net_world(0, Draws::Seed(1), Network { fail: 0, short: 0, latency: 0, cut: 0 }, || {
-        match listen(Addr::loopback(18497), 4) {
+        match Listener::bind(Addr::loopback(18497), 4) {
             Ok(l) => {
-                spawn(move(l on_abort {
-                    close(l);
-                }) || -> Unit { serve(l) });
+                spawn(move(l) || serve(l));
                 spawn(|| -> Unit {
                     sleep(1);
                     stop()

@@ -1,0 +1,151 @@
+// `std::durable`'s header (std/durable.weir "The file") binds a journal to its format and
+// workflow, and `open_journal` refuses a file it does not bind, as `InvalidData` carrying a
+// `JournalError`: workflow 1's journal renamed to workflow 2's name, or copied to workflow 3's,
+// is `Foreign(1)`; a file of the format before headers (a record `[len][FNV-1a][body]`) is
+// `NotAJournal`, as is a file shorter than a header that is not one torn; a header of version 1,
+// whose records held no refused answers, is `Version(1)`; a header damaged with a record after it
+// is `Corrupt(0)`. A header torn as it was first written, its first 12 bytes or 24 zeros with
+// nothing after them, is written again and the workflow runs.
+use std::buf::{Buf};
+use std::durable::{Durable, JournalError, JournalFile, Workflow, open_journal};
+use std::error::{InvalidData};
+use std::fs::{Fs, Dir};
+use std::hash::{crc32c};
+use std::memfs::{MemFs, root};
+
+effect Shop {
+    once fn charge(cents: Int) -> Int;
+}
+
+handler Stripe: shared for Shop {
+    tail fn charge(cents) {
+        event("charged");
+        cents
+    }
+}
+
+// One run of `workflow`, -1 when its journal does not open.
+fn run(d: &Dir, workflow: Workflow) -> Int with Fs, Alloc {alloc: tail} portable, Panic portable {
+    let Ok(f) = open_journal(d, workflow) else { return -1 };
+    let r = with JournalFile(&f) { with Stripe { with Durable::<Shop> { charge(5) } } };
+    let _ = f.close();
+    r
+}
+
+// What `open_journal` refuses `workflow`'s file as, `None` when it opens it.
+fn refusal(d: &Dir, workflow: Workflow) -> Option<JournalError> with Fs {
+    match open_journal(d, workflow) {
+        Ok(f) => {
+            let _ = f.close();
+            None
+        },
+        Err(e) => if e.kind() == InvalidData { e.get_ref().copied() } else { None },
+    }
+}
+
+// Makes `workflow`'s file hold `b`.
+fn put(d: &Dir, workflow: Workflow, b: &[u8]) with Fs {
+    if let Ok(w) = d.create(&workflow.name()) {
+        let _ = w.write_all_at(b, 0);
+        let _ = w.close();
+    }
+}
+
+// A header as std/durable.weir lays it out, of format `version`.
+fn header(version: u32, id: u64) -> Buf<u8> with Alloc {
+    let h: Buf<u8> = Buf::new();
+    h.extend_from_bytes(b"weir-jnl");
+    let v = version;
+    for _i in 0..4 {
+        h.push((v % 256).wrap::<u8>());
+        v /= 256
+    };
+    let x = id;
+    for _i in 0..8 {
+        h.push((x % 256).wrap::<u8>());
+        x /= 256
+    };
+    let c = crc32c(0, h.as_bytes());
+    for _i in 0..4 {
+        h.push((c % 256).wrap::<u8>());
+        c /= 256
+    };
+    h
+}
+
+// One event per check that holds.
+fn checks(d: &Dir) with Fs, Alloc {alloc: tail} portable, Panic portable {
+    let w1 = Workflow { id: 1 };
+    let w2 = Workflow { id: 2 };
+    let w3 = Workflow { id: 3 };
+    let _ = run(d, w1);
+    let _ = d.rename(&w1.name(), &w2.name());
+    if refusal(d, w2) == Some(JournalError::Foreign(w1)) { event("renamed: foreign") };
+    if let Ok(b) = d.read_all(&w2.name()) {
+        put(d, w3, b.as_bytes());
+        if refusal(d, w3) == Some(JournalError::Foreign(w1)) { event("copied: foreign") };
+        let damaged: Buf<u8> = Buf::new();
+        damaged.extend_from_bytes(b.as_bytes());
+        let m = damaged.as_bytes_mut();
+        if 13 < m.len() { m[13] ^= 4 };
+        put(d, w3, damaged.as_bytes());
+        if refusal(d, w3) == Some(JournalError::Corrupt(0)) { event("damaged: corrupt") }
+    };
+    let w4 = Workflow { id: 4 };
+    let old: [u8; 32] = [
+        24,
+        0,
+        0,
+        0,
+        7,
+        9,
+        3,
+        1,
+        4,
+        0,
+        0,
+        0,
+        8,
+        0,
+        0,
+        0,
+        5,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        5,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+    ];
+    put(d, w4, &old);
+    if refusal(d, w4) == Some(JournalError::NotAJournal) { event("old format: not a journal") };
+    put(d, w4, &old[..10]);
+    if refusal(d, w4) == Some(JournalError::NotAJournal) { event("short: not a journal") };
+    let w5 = Workflow { id: 5 };
+    put(d, w5, header(1, 5).as_bytes());
+    if refusal(d, w5) == Some(JournalError::Version(1)) { event("version 1: refused") };
+    let w6 = Workflow { id: 6 };
+    let h6 = header(2, 6);
+    put(d, w6, &h6.as_bytes()[..12]);
+    if run(d, w6) == 5 { event("torn header: rewritten") };
+    let w7 = Workflow { id: 7 };
+    put(d, w7, &[0u8; 24]);
+    if run(d, w7) == 5 { event("zeros: rewritten") };
+    if run(d, w7) == 5 { event("replayed") }
+}
+
+fn main() with Alloc, Loopback, Panic {
+    with MemFs(slots()) { if let Ok(d) = root() { checks(&d) } }
+}
+
+//> outcome: value ()
+//> trace: charged, renamed: foreign, copied: foreign, damaged: corrupt, old format: not a journal, short: not a journal, version 1: refused, charged, torn header: rewritten, charged, zeros: rewritten, replayed

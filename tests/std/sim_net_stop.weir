@@ -8,7 +8,7 @@
 // cancel request (R-Device clause 7), so the other reads end of stream unless the seed picks it
 // before the close. Seed 1 cancels both, seed 2 cancels the client and the server reads end of
 // stream; each is one path (`weir explore`). The server's listener closes through its guard.
-use std::net::{Addr, Net, Socket, listen, accept, connect, recv, close};
+use std::net::{Addr, Net, Socket, Listener};
 use std::sim::{net_world, Network, Draws};
 use std::test::{assert_eq};
 
@@ -18,7 +18,7 @@ const PORT: u16 = 18471;
 fn wait(s: Socket, who: Int) with Net portable {
     let b = [0u8; 1];
     {
-        match recv(&s.fd, &mut b) {
+        match s.recv(&mut b) {
             Ok(0) => {
                 if who == 1 {
                     event("server read end of stream")
@@ -33,16 +33,11 @@ fn wait(s: Socket, who: Int) with Net portable {
 }
 
 // Accepts one connection on `l`, which it owns, and waits on it.
-fn server(l: Fd) with Net portable {
-    {
-        match accept(&l) {
-            Ok(c) => wait(Socket { fd: c }, 1),
-            Err(_) => event("accept failed"),
-        }
-    } on_abort {
-        close(l);
-    };
-    close(l);
+fn server(l: Listener) with Net portable {
+    match l.accept() {
+        Ok(s) => wait(s, 1),
+        Err(_) => event("accept failed"),
+    }
 }
 
 // Sleeps until it is cancelled.
@@ -53,17 +48,13 @@ fn idle() with Net portable {
 // One world under `seed`: the clock when the body set `stop`, or a negative code.
 fn stopped(seed: Int) -> Int with Alloc, Loopback, Panic {
     net_world(0, Draws::Seed(seed), Network { fail: 0, short: 0, latency: 0, cut: 0 }, || {
-        match listen(Addr::loopback(PORT), 8) {
+        match Listener::bind(Addr::loopback(PORT), 8) {
             Ok(l) => {
-                spawn(move(l on_abort {
-                    close(l);
-                }) || -> Unit { server(l) });
+                spawn(move(l) || server(l));
                 spawn(|| -> Unit { idle() });
-                match connect(Addr::loopback(PORT)) {
-                    Ok(c) => {
-                        spawn(move(c on_abort {
-                            close(c);
-                        }) || -> Unit { wait(Socket { fd: c }, 2) });
+                match Socket::connect(Addr::loopback(PORT)) {
+                    Ok(s) => {
+                        spawn(move(s) || wait(s, 2));
                         sleep(12);
                         stop();
                         let n = 1;

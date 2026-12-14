@@ -6,7 +6,7 @@ use std::args::{parse_arg_or};
 use std::bytes::{lines, parse_usize};
 use std::env::{arg};
 use std::fs::{Blocking, cwd};
-use std::regex::{CaptureLocations, Matches, Regex};
+use std::regex::{Cache, CaptureLocations, Matches, Regex};
 use std::string::{eprintln, println};
 
 // What a round does, as rebar's models name it.
@@ -19,7 +19,7 @@ enum Model: copy {
     Grep,
     // The capture groups that took part in a match, over every match of every line.
     GrepCaptures,
-    // `Regex::new`, then the matches in the haystack (a few dozen bytes).
+    // `Regex::new` and `Regex::cache`, then the matches in the haystack (a few dozen bytes).
     Compile,
 }
 
@@ -39,28 +39,28 @@ fn model(b: &[u8]) -> Option<Model> {
     }
 }
 
-fn count(re: &mut Regex, hay: &[u8]) -> usize {
-    Matches::new().count(re, hay)
+fn count(re: &Regex, cache: &mut Cache, hay: &[u8]) -> usize {
+    Matches::new().count(re, cache, hay)
 }
 
-fn count_spans(re: &mut Regex, hay: &[u8]) -> usize {
+fn count_spans(re: &Regex, cache: &mut Cache, hay: &[u8]) -> usize {
     let it = Matches::new();
     let c: usize = 0;
-    while let Some(m) = it.next(re, hay) { c +%= m.len() }
+    while let Some(m) = it.next(re, cache, hay) { c +%= m.len() }
     c
 }
 
-fn grep(re: &mut Regex, hay: &[u8]) -> usize {
+fn grep(re: &Regex, cache: &mut Cache, hay: &[u8]) -> usize {
     let c: usize = 0;
-    for l in lines(hay) { if re.is_match(l) { c +%= 1 } }
+    for l in lines(hay) { if re.is_match(cache, l) { c +%= 1 } }
     c
 }
 
-fn grep_captures(re: &mut Regex, locs: &mut CaptureLocations, hay: &[u8]) -> usize {
+fn grep_captures(re: &Regex, cache: &mut Cache, locs: &mut CaptureLocations, hay: &[u8]) -> usize {
     let c: usize = 0;
     for l in lines(hay) {
         let it = Matches::new();
-        while let Some(_) = it.next_captures(re, l, locs) {
+        while let Some(_) = it.next_captures(re, cache, l, locs) {
             for i in 0..locs.len() { if locs.get(i).is_some() { c +%= 1 } }
         }
     }
@@ -90,19 +90,20 @@ fn main() -> ExitCode with Sys, Env, Alloc, Stdout, Stderr {
         let Ok(re) = Regex::new(pat.as_bytes()) else {
             return fail("the pattern does not compile")
         };
+        let cache = re.cache();
         let locs: CaptureLocations = re.capture_locations();
         let first: usize = 0;
         for k in 0..n {
             let c = match m {
-                Count => count(&mut re, hay.as_bytes()),
-                CountSpans => count_spans(&mut re, hay.as_bytes()),
-                Grep => grep(&mut re, hay.as_bytes()),
-                GrepCaptures => grep_captures(&mut re, &mut locs, hay.as_bytes()),
+                Count => count(&re, &mut cache, hay.as_bytes()),
+                CountSpans => count_spans(&re, &mut cache, hay.as_bytes()),
+                Grep => grep(&re, &mut cache, hay.as_bytes()),
+                GrepCaptures => grep_captures(&re, &mut cache, &mut locs, hay.as_bytes()),
                 Compile => {
                     let Ok(fresh) = Regex::new(pat.as_bytes()) else {
                         return fail("the pattern does not compile")
                     };
-                    count(&mut fresh, hay.as_bytes())
+                    count(&fresh, &mut fresh.cache(), hay.as_bytes())
                 },
             };
             if k == 0 {

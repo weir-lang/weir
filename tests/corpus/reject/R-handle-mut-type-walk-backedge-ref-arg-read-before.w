@@ -1,6 +1,7 @@
-// corpus.md §5.S.2 R-handle-mut-type-walk-backedge-ref-arg-read-before ❌ W-Type: R-type-walk-backedge-ref-arg's former neighbour, `n` read in place before `wr(w)` writes it through the `Ref` back edge, which nothing observes: rejected all the same
+// corpus.md §5.S.2 R-handle-mut-type-walk-backedge-ref-arg-read-before ❌ W-Type, R-Spawn: R-type-walk-backedge-ref-arg's former neighbour, `n` read in place before `wr(w)` writes it through the `Ref` back edge, which nothing observes: rejected all the same
 // Formerly A-type-walk-backedge-ref-arg-read-before, value 3, accepted by R-Loan's precision. Under decision 82 (decision 7711) a write through an `&mut` held past a handle or in a `shared` receiver's state is rejected there, where that `&mut` is a shared borrow (K1), whether or not anything uses the target afterwards.
-//~ ERROR W-Type @5
+//~ ERROR W-Type @6
+//~ ERROR R-Spawn @15
 struct X: forget { back: Option<Ref[home] X>, m: &mut Int }
 fn wr(h: &X) -> Int { match &(*h).back { Some(q) => { *(*q).m = 5; 0 }, None => 0 } }
 fn main[a: Alloc]() -> Int {

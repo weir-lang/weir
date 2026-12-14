@@ -250,6 +250,11 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             if let Some(was) = was {
                 self.set_running(d, h, Operand::local(was, MirTy::Ptr))?;
             }
+            let at = self.at;
+            self.note_cost(|| crate::native::cost::Note::Suspends {
+                what: "a `with` passing on a suspension of its body to a handler outside it".into(),
+                at,
+            });
             self.terminate(Terminator::Suspend { resume: re });
             self.cur = Some(re);
             self.running_was(d, h, &frame, was)?;
@@ -494,6 +499,21 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
         self.assign(req, Rvalue::Use(Operand::Int(n)));
         let sh = self.frame_field_place(hs, frame, HField::Shield)?;
         self.assign(sh, Rvalue::Use(Operand::Bool(shielded)));
+        let sources = self.cx.sources;
+        self.note_cost(|| crate::native::cost::Note::Suspends {
+            what: format!(
+                "perform `{}.{}`, a `{}` clause of `{}`",
+                sources.surface_name(&hdecl.effect).unwrap_or(&hdecl.effect),
+                cl.op,
+                cl.kind,
+                sources.surface_name(&hdecl.name).unwrap_or(&hdecl.name)
+            ),
+            at: span,
+        });
+        self.note_perform(inst, &cl.op, || {
+            let effect = sources.surface_name(&hdecl.effect).unwrap_or(&hdecl.effect);
+            format!("{effect}.{}", cl.op)
+        });
         let resume = self.new_block();
         self.terminate(Terminator::Suspend { resume });
         self.cur = Some(resume);

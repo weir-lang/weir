@@ -1761,6 +1761,20 @@ void weir_rt_pool_init(WeirPool *p, WeirBacking backing, void *env) {
     p->env = env;
 }
 
+// The backing of a header a move left behind: an allocation through it halts.
+static void *pool_moved_backing(void *env, void *p, uint64_t size, uint64_t align) {
+    (void)env, (void)p, (void)size, (void)align;
+    weir_rt_halt("stale pool handle");
+}
+
+// Poisons the header a move copied elsewhere (native lowering's `relocate_pool`): with no
+// slots every handle checked through it is stale (`len` 0, the inlined check and
+// `weir_rt_pool_free` alike), a release through it frees nothing, and an allocation halts.
+void weir_rt_pool_moved(WeirPool *p) {
+    memset(p, 0, sizeof *p);
+    p->backing = pool_moved_backing;
+}
+
 // A node of `size` bytes aligned to `align` from the pool's backing, in a free slot (the most
 // recently freed) or a fresh one, the slot table grown first when full: its handle.
 int64_t weir_rt_pool_alloc(WeirPool *p, uint64_t size, uint64_t align) {
@@ -3456,26 +3470,66 @@ uint8_t weir_rt_slot_killed(WeirSlots *t) {
     return dead;
 }
 
+// Whether the group whose word is `gw` (0: none, and then no fence) was cancelled, read after a
+// seq_cst fence that follows the park's or submit's publication: `group_cancel_locked` stores a
+// group's flag, then fences, then scans the slots, so of a park or submit racing a cancel of its
+// task's group either the scan sees the slot published, or this read sees the flag (R-Device
+// clause 15). The group's slot is live while its task is parked; a slot it reached since, freed
+// and reused, answers some other group's flag, and what the caller then does is guarded by the
+// waker's generation.
+static int group_cancel_seen(WeirSlotsRt *rt, int64_t gw) {
+    if (!gw) return 0;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    return __atomic_load_n(&slot_at(rt, gw - 1)->cancel, __ATOMIC_RELAXED) != 0;
+}
+
+void weir_rt_slot_cancel(WeirSlots *t, const WeirWaker *w);
+uint8_t weir_rt_slot_wake(WeirSlots *t, const WeirWaker *w);
+
+static int64_t group_word(const WeirFrame *k, const WeirFrame *body, int64_t goff);
+
 // Parking and waking move a slot's state by compare-and-swap with no runtime lock (decision
 // 626): of a park and a wake racing on an EMPTY slot, one swap wins and the other
 // retries against what it left (PARKED or NOTIFIED). The thread whose swap takes a slot out of
 // PARKED or NOTIFIED owns it, frees it to its own shard and readies the continuation; `parked`
 // moves after the swap, so it may lag a racing park or wake as a query made just before it would.
-void weir_rt_slot_park(WeirSlots *t, const WeirWaker *w, WeirFrame *k) {
+// `group` (`weir_rt_slot_park_group`, -1 for none) is the group word stored in the slot, which
+// the swap publishes, of a task a clause parks in a program with groups.
+static inline __attribute__((always_inline)) void slot_park_in(WeirSlots *t, const WeirWaker *w,
+                                                                 WeirFrame *k, int64_t group) {
     WeirSlotsRt *rt = rt_of(t);
     int64_t i = slot_key(rt, w);
     if (i < 0) weir_rt_halt("park with a stale waker");
     WeirSlot *s = slot_at(rt, i);
     label_in(rt, k);
     s->cont = k;
+    if (group >= 0) __atomic_store_n(&s->group, (int32_t)group, __ATOMIC_RELAXED);
     if (slot_cas(s, w->gen, SLOT_EMPTY, SLOT_PARKED)) {
         __atomic_add_fetch(&rt->parked, 1, __ATOMIC_SEQ_CST);
+        // A task of a cancelled group parks in a clause: readied at once, as the cancel readies
+        // one parked before it; a wake or the cancel's own that came first wins the slot instead.
+        if (group > 0 && group_cancel_seen(rt, group)) (void)weir_rt_slot_wake(t, w);
     } else if (slot_cas(s, w->gen, SLOT_NOTIFIED, SLOT_FREE)) {
         slot_free(rt, my_shard(rt), i);
         ready_push(rt, k, 0);
     } else {
         weir_rt_halt("park with a stale waker");
     }
+}
+
+// A park with no group test: a program with no group, or a `finally`'s park, which parks what it
+// took from the table after any cancel plainly (`weir_rt_slot_mark` first where groups are), as
+// `std::sim`'s worlds park every readied task, which a test would ready again forever.
+void weir_rt_slot_park(WeirSlots *t, const WeirWaker *w, WeirFrame *k) {
+    slot_park_in(t, w, k, -1);
+}
+
+// A clause's park in a program with groups: the slot keeps the group word of `k`'s task
+// (`weir_rt_slot_mark`'s, stored while the parker owns `k`), and a task of a cancelled group is
+// readied at once.
+void weir_rt_slot_park_group(WeirSlots *t, const WeirWaker *w, WeirFrame *k, WeirFrame *body,
+                             int64_t goff) {
+    slot_park_in(t, w, k, group_word(k, body, goff));
 }
 
 uint8_t weir_rt_slot_wake(WeirSlots *t, const WeirWaker *w) {
@@ -3762,6 +3816,10 @@ enum { GROUP_JOINED = 1, GROUP_ONE = 2 };
 // Whether the run made a group: only then does `slot_drop` look for one left open (atomic).
 static int groups_made = 0;
 
+// Cancel walks in flight (`group_cancel_locked`), of any table (atomic): a `slot_group_close`
+// that sees one waits for the runtime lock before it returns (`weir_rt_slot_group_close`).
+static int64_t group_walks = 0;
+
 // The group `g` names in `rt`'s table; one of another table halts, as would a closed one's, which
 // no checked program names (`slot_group_close` consumes it).
 static WeirSlot *group_at(WeirSlotsRt *rt, const WeirWaker *g) {
@@ -3823,25 +3881,47 @@ void weir_rt_group_leave(WeirSlots *t, int64_t gw) {
     ready_push(rt, k, 0);
 }
 
+static void group_cancel_locked(WeirSlots *t, WeirSlotsRt *rt, int64_t gw0);
+
 // `slot_group_join(self.s, &g, k)`: parks `k` until the group counts no task, or readies it now
 // when it counts none; a `cancel` of it then halts (`SLOT_JOINED`). Under the runtime lock, so a
-// second join finds the first's mark before it writes `cont`.
-void weir_rt_slot_group_join(WeirSlots *t, const WeirWaker *g, WeirFrame *k) {
+// second join finds the first's mark before it writes `cont`. The group's slot keeps the group
+// word of the joiner's task (`group_word` of `k`, as `weir_rt_slot_mark` would store), which a
+// cancel's walk reads to reach this group from the joiner's.
+void weir_rt_slot_group_join(WeirSlots *t, const WeirWaker *g, WeirFrame *k, WeirFrame *body,
+                             int64_t goff) {
     WeirSlotsRt *rt = rt_of(t);
     WeirSlot *s = group_at(rt, g);
+    int64_t pw = group_word(k, body, goff);
     label_in(rt, k);
     k->slot = SLOT_JOINED;
     rt_enter();
     int64_t old = __atomic_load_n(&s->group_live, __ATOMIC_ACQUIRE);
     if (old & GROUP_JOINED) weir_rt_halt("a join of a group closed or joined");
     s->cont = k;
+    __atomic_store_n(&s->group, (int32_t)pw, __ATOMIC_RELAXED);
+    // A task of a cancelled group parks in this join (its group word names a live group: the task
+    // counts in it): the group is cancelled too, as a cancel coming after the join would cancel
+    // it. Decided before the join is published and counted as a walk then, so the group's last
+    // task, which may end as soon as `GROUP_JOINED` is set, readies a join whose close sees the
+    // walk (`weir_rt_slot_group_close`). A cancel of the joiner's group stored after this read
+    // walks once this lock is left, and finds the join published.
+    int walk = old >= GROUP_ONE && pw && !__atomic_load_n(&s->cancel, __ATOMIC_ACQUIRE) &&
+               __atomic_load_n(&slot_at(rt, pw - 1)->cancel, __ATOMIC_ACQUIRE);
+    if (walk) __atomic_add_fetch(&group_walks, 1, __ATOMIC_SEQ_CST);
     while (old >= GROUP_ONE) {
         if (__atomic_compare_exchange_n(&s->group_live, &old, old | GROUP_JOINED, 0, __ATOMIC_ACQ_REL,
                                         __ATOMIC_ACQUIRE)) {
+            if (walk) {
+                __atomic_store_n(&s->cancel, 1, __ATOMIC_RELEASE);
+                group_cancel_locked(t, rt, g->slot + 1);
+                return;
+            }
             rt_leave();
             return;
         }
     }
+    if (walk) __atomic_sub_fetch(&group_walks, 1, __ATOMIC_RELEASE);
     s->cont = NULL;
     rt_leave();
     ready_push(rt, k, 0);
@@ -3855,7 +3935,23 @@ void weir_rt_slot_group_close(WeirSlots *t, const WeirWaker *g) {
     if (__atomic_load_n(&s->group_live, __ATOMIC_ACQUIRE) != 0) {
         weir_rt_halt("`slot_group_close` of a group with a task not ended");
     }
+    // A cancel's walk holds the runtime lock from its first slot read to its last, and a group
+    // slot it saw, or queued by its word, must stay that group's until it ends, or a scope opened
+    // on the reused slot would be readied or flagged by it. The slot goes to this thread's shard,
+    // whose next `slot_make` on this thread alone reuses it (a surplus handed to the table moves
+    // under the lock), then a fence and the count of walks in flight: a walk counts itself, then
+    // fences, before its first read (`group_cancel_locked`, the join's), so either it reads the
+    // slot freed, or this sees it counted and waits for the lock, which it holds to its end,
+    // before the thread may reuse the slot.
     slot_free(rt, my_shard(rt), g->slot);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    // Acquire, not relaxed: a value read after a walk's release decrement orders that walk's
+    // reads before this thread's reuse of the slot in the language's model too, not only on
+    // hardware that never makes a store visible ahead of the branch it depends on.
+    if (__atomic_load_n(&group_walks, __ATOMIC_ACQUIRE)) {
+        rt_enter();
+        rt_leave();
+    }
 }
 
 // `slot_group_cancelled(self.s)`: whether a cancel was requested of the group of `running`, the
@@ -5509,6 +5605,7 @@ void weir_rt_slot_submit(WeirSlots *t, const WeirWaker *w, WeirFrame *k, int64_t
     if (i < 0) weir_rt_halt("submit with a stale waker");
     WeirSlot *s = slot_at(rt, i);
     label_in(rt, k);
+    int64_t gw = __atomic_load_n(&s->group, __ATOMIC_RELAXED);
     int64_t tag = slot_tag(s), from = tag_state(tag);
     // A `Notified` slot's notification is dropped, but a timed park keeps it: it starts woken. A
     // parked or used slot is a stale waker.
@@ -5545,6 +5642,9 @@ void weir_rt_slot_submit(WeirSlots *t, const WeirWaker *w, WeirFrame *k, int64_t
             listed_wake(); // a reaper's `listed_ready` may hold now
         }
         rt_leave();
+        // A task of a cancelled group submits: its op is asked to cancel, as the cancel asks of
+        // one in flight before it (`group_cancel_seen`).
+        if (group_cancel_seen(rt, gw)) weir_rt_slot_cancel(t, w);
         return;
     }
     int64_t key = dev_key_new(rt, i, NULL);
@@ -5560,6 +5660,7 @@ void weir_rt_slot_submit(WeirSlots *t, const WeirWaker *w, WeirFrame *k, int64_t
         if (s->woken) dev_issue_cancel(dev_w, key);
         pthread_mutex_unlock(&dw->lock);
     }
+    if (group_cancel_seen(rt, gw)) weir_rt_slot_cancel(t, w);
 }
 
 // The interpreter's `ready_at`: a `once` op whose cancel was requested completes at once; any
@@ -6322,35 +6423,74 @@ void weir_rt_slot_kill(WeirSlots *t, int64_t l) {
     free(wake);
 }
 
-// `slot_group_cancel(self.s, &g)`: what `slot_kill` does to a label's tasks, to the group's: its
-// flag first, which `slot_group_cancelled` reads, so a task the cancel readies sees it; then a
-// cancel request on each `once` op in flight of one of its tasks, and each parked one readied,
-// oldest slot first, once the lock is left. Each slot's group word (`weir_rt_slot_mark`) is read
-// between two reads of its tag, so it is that of a continuation still there; no frame is read.
+// `slot_group_cancel(self.s, &g)`: what `slot_kill` does to a label's tasks, to the group's and,
+// transitively, to each group whose parked join is a task of a group cancelled here: each such
+// group's flag first, which `slot_group_cancelled` reads, so a task the cancel readies sees it;
+// then a cancel request on each `once` op in flight of one of their tasks, and each parked one
+// readied, oldest slot first, once the lock is left. The walk runs on the calling thread under
+// the runtime lock, which `slot_group_join` holds while it publishes a join (`GROUP_JOINED`) and
+// the joiner's group word (`weir_rt_slot_mark` on the group's slot): a group joins only once its
+// task left the scope, so the groups form a forest by join-parking, and a group is pushed only
+// while its flag is unset, which the walk sets as it pushes it, so each is visited once. Each
+// slot's group word, and a group slot's joined bit, is read between two reads of its tag, so it is
+// that of a continuation or join still there; no frame is read.
 void weir_rt_slot_group_cancel(WeirSlots *t, const WeirWaker *g) {
     WeirSlotsRt *rt = rt_of(t);
     __atomic_store_n(&group_at(rt, g)->cancel, 1, __ATOMIC_RELEASE);
-    int64_t gw = g->slot + 1, n = 0, cap = 0;
-    WeirWaker *wake = NULL;
     rt_enter();
-    for (int64_t i = 0; i < rt->len; i++) {
-        WeirSlot *s = slot_at(rt, i);
-        int64_t tag = slot_tag(s), state = tag_state(tag);
-        if (state != SLOT_INFLIGHT && state != SLOT_PARKED) continue;
-        if (__atomic_load_n(&s->group, __ATOMIC_RELAXED) != gw || slot_tag(s) != tag) continue;
-        if (state == SLOT_INFLIGHT) {
-            cancel_entry(s, tag_gen(tag));
-            continue;
+    __atomic_add_fetch(&group_walks, 1, __ATOMIC_SEQ_CST);
+    group_cancel_locked(t, rt, g->slot + 1);
+}
+
+// The walk of `weir_rt_slot_group_cancel` from the group whose word is `gw`, its flag set, entered
+// with the runtime lock held and counted in `group_walks`, both of which it leaves before it
+// readies what it found.
+static void group_cancel_locked(WeirSlots *t, WeirSlotsRt *rt, int64_t gw0) {
+    int64_t n = 0, cap = 0, todo_n = 1, todo_cap = 8;
+    WeirWaker *wake = NULL;
+    int64_t *todo = (int64_t *)malloc((size_t)todo_cap * sizeof(int64_t));
+    if (!todo) abort();
+    todo[0] = gw0;
+    while (todo_n > 0) {
+        int64_t gw = todo[--todo_n];
+        // The group's flag is stored: fenced before the scan, so a park or submit this scan
+        // misses sees it (`group_cancel_seen`).
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        for (int64_t i = 0; i < rt->len; i++) {
+            WeirSlot *s = slot_at(rt, i);
+            int64_t tag = slot_tag(s), state = tag_state(tag);
+            if (state == SLOT_GROUP) {
+                int64_t live = __atomic_load_n(&s->group_live, __ATOMIC_ACQUIRE);
+                if (!(live & GROUP_JOINED) || __atomic_load_n(&s->group, __ATOMIC_RELAXED) != gw) continue;
+                if (__atomic_load_n(&s->cancel, __ATOMIC_ACQUIRE) || slot_tag(s) != tag) continue;
+                __atomic_store_n(&s->cancel, 1, __ATOMIC_RELEASE);
+                if (todo_n == todo_cap) {
+                    todo_cap *= 2;
+                    todo = (int64_t *)realloc(todo, (size_t)todo_cap * sizeof(int64_t));
+                    if (!todo) abort();
+                }
+                todo[todo_n++] = i + 1;
+                continue;
+            }
+            if (state != SLOT_INFLIGHT && state != SLOT_PARKED) continue;
+            if (__atomic_load_n(&s->group, __ATOMIC_RELAXED) != gw || slot_tag(s) != tag) continue;
+            if (state == SLOT_INFLIGHT) {
+                cancel_entry(s, tag_gen(tag));
+                continue;
+            }
+            if (n == cap) {
+                cap = cap ? cap * 2 : 8;
+                wake = (WeirWaker *)realloc(wake, (size_t)cap * sizeof(WeirWaker));
+                if (!wake) abort();
+            }
+            wake[n++] = (WeirWaker){i, tag_gen(tag)};
         }
-        if (n == cap) {
-            cap = cap ? cap * 2 : 8;
-            wake = (WeirWaker *)realloc(wake, (size_t)cap * sizeof(WeirWaker));
-            if (!wake) abort();
-        }
-        wake[n++] = (WeirWaker){i, tag_gen(tag)};
     }
+    free(todo);
     if (n > 1) qsort(wake, (size_t)n, sizeof(WeirWaker), waker_older);
     rt_wake();
+    // Uncounted while the lock is held: a close that sees the count waits for the lock.
+    __atomic_sub_fetch(&group_walks, 1, __ATOMIC_RELEASE);
     rt_leave();
     for (int64_t j = 0; j < n; j++) weir_rt_slot_wake(t, &wake[j]);
     free(wake);

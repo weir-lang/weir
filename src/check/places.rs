@@ -473,7 +473,7 @@ impl<'p> Checker<'p> {
         (t, origins): (&Ty, &BTreeSet<usize>),
     ) -> Option<String> {
         let mut reached = BTreeSet::new();
-        self.origin_regions(ctx, flow, (t, origins), &|_| false, &mut reached);
+        self.origin_regions(ctx, flow, (t, origins), false, &mut reached);
         let own = (reached.iter().filter_map(Storage::region))
             .find(|r| ctx.region_binder(r) == Some(binder))?;
         let tracked = |c: RegionClass| c == RegionClass::Tracked;

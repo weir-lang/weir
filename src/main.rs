@@ -5,7 +5,7 @@ use std::str::FromStr;
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 
 use weir::Analysis;
-use weir::cli::{self, BuildArgs, Command, FmtMode, Gate, IfaceMode, TestRunner};
+use weir::cli::{self, BuildArgs, Command, CostFormat, FmtMode, Gate, IfaceMode, TestRunner};
 use weir::coins::CoinPath;
 use weir::diagnostics::{Layout, Scope};
 use weir::doc::Target as DocTarget;
@@ -347,7 +347,7 @@ const COMMANDS: &[Help] = &[
         usage: "usage: weir build [-O] [-g] [--remarks[=all]] [--target-cpu <cpu>]
                   [--target-feature +<f>|-<f>,..].. [--tsan] [--confine]
                   [--assume-claims | --check-claims] [--link-lib <name>].. [--emit-llvm]
-                  [--instances] [--manifest <path>] [-o <out>]
+                  [--instances] [--cost-report[=json]] [--manifest <path>] [-o <out>]
                   [--format human|short] <file.w|file.weir>",
         options: &[
             ("-O", "optimize (clang's -O2)"),
@@ -383,6 +383,10 @@ const COMMANDS: &[Help] = &[
                 "write the LLVM IR text instead of a binary (stdout without -o)",
             ),
             ("--instances", "print every item's native instance count"),
+            (
+                "--cost-report[=json]",
+                "print what each function instance costs: frames, allocations, bounds checks, copies",
+            ),
             (
                 "--manifest <path>",
                 "also write the build's manifest: its root authority, trusted code and options",
@@ -854,6 +858,7 @@ fn parse_args(args: &[String]) -> Result<Invocation, String> {
             args: BuildArgs::O0,
             emit_llvm: false,
             instances: false,
+            cost: None,
             out: None,
             manifest: None,
         }),
@@ -1026,12 +1031,14 @@ fn parse_args(args: &[String]) -> Result<Invocation, String> {
                     args,
                     emit_llvm,
                     instances,
+                    cost,
                     out,
                     manifest,
                 }),
                 flag @ ("-O" | "--tsan" | "--confine" | "--assume-claims" | "--check-claims" | "-g"
                 | "--remarks" | "--remarks=all" | "--target-cpu" | "--target-feature"
-                | "--link-lib" | "--emit-llvm" | "--instances" | "--manifest" | "-o"),
+                | "--link-lib" | "--emit-llvm" | "--instances" | "--cost-report"
+                | "--cost-report=json" | "--manifest" | "-o"),
             ) => match flag {
                 "-O" => args.opt = OptLevel::O2,
                 "--tsan" => args.sanitizer = Some(Sanitizer::Thread),
@@ -1069,6 +1076,16 @@ fn parse_args(args: &[String]) -> Result<Invocation, String> {
                 }
                 "--emit-llvm" => *emit_llvm = true,
                 "--instances" => *instances = true,
+                "--cost-report" | "--cost-report=json" => {
+                    let form = match flag {
+                        "--cost-report" => CostFormat::Text,
+                        _ => CostFormat::Json,
+                    };
+                    if cost.replace(form).is_some_and(|f| f != form) {
+                        excluded =
+                            Some("`--cost-report` and `--cost-report=json` exclude each other");
+                    }
+                }
                 "--manifest" => {
                     let v = value(a)?;
                     if manifest.replace(v.clone()).is_some() {
@@ -1182,6 +1199,20 @@ fn parse_args(args: &[String]) -> Result<Invocation, String> {
         ) => {
             return Err(
                 "`--manifest` describes a binary, which `--emit-llvm` does not build".into(),
+            );
+        }
+        (
+            _,
+            Some(Command::Build {
+                emit_llvm: true,
+                cost: Some(_),
+                out: None,
+                ..
+            }),
+        ) => {
+            return Err(
+                "`--cost-report` prints on stdout, where `--emit-llvm` without `-o` writes the IR"
+                    .into(),
             );
         }
         (_, Some(Command::Build { args, .. })) if args.confine && args.sanitizer.is_some() => {

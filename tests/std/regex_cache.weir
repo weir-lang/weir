@@ -1,0 +1,206 @@
+// std::regex's `Cache`: a search handed a cache another regex made finds nothing and writes
+// nothing, whichever search or cursor it is, and each regex's own cache answers on after it; a
+// regex compiled again from one pattern and engine is the same program and shares caches; no
+// search made after `cache()` allocates, under an allocator that refuses every request; and a
+// cache that every haystack shares, its DFA states carried from one to the next, answers as a
+// cache fresh for each does, from every start: the match, the earliest end, the groups and the
+// count of the walk. With `full` (tests/native.rs `regex_long_native`) the first haystack of the
+// last pattern is 3000 bytes of `a` and `b`, on which that pattern's DFA (2^12 states) clears its
+// cache over and over and gives way to the Pike VM, and the shared cache answers on after that.
+use std::buf::{Buf};
+use std::env::{arg};
+use std::regex::{Cache, CaptureEngine, CaptureLocations, Match, Matches, NulCut, Regex, Split};
+use std::string::{println};
+use std::test::{assert, assert_eq};
+
+fn compile(p: &[u8]) -> Regex with Alloc, Panic {
+    match Regex::new(p) {
+        Ok(re) => re,
+        Err(_e) => Panic.panic("does not compile"),
+    }
+}
+
+fn span(m: Option<Match>) -> Option<(usize, usize)> {
+    match m {
+        Some(m) => Some((m.start(), m.end())),
+        None => None,
+    }
+}
+
+fn full() -> Bool with Env, Alloc {
+    match arg(0) {
+        Some(b) => b.as_bytes() == b"full",
+        None => false,
+    }
+}
+
+#[test]
+fn another_regexs_cache_finds_nothing() with Alloc, Panic, Free {
+    let re = compile(b"(a+)(b?)");
+    let other = compile(b"c+");
+    let own = re.cache();
+    let theirs = other.cache();
+    let hay = b"xaab caa";
+    assert_eq(span(re.find(&mut theirs, hay)), None);
+    assert_eq(span(re.find_at(&mut theirs, hay, 1)), None);
+    assert(!re.is_match(&mut theirs, hay), "is_match with another regex's cache");
+    assert_eq(re.shortest_match(&mut theirs, hay), None);
+    let locs: CaptureLocations = re.capture_locations();
+    assert_eq(span(re.captures_read(&mut own, &mut locs, hay)), Some((1, 4)));
+    assert_eq(span(re.captures_read(&mut theirs, &mut locs, hay)), None);
+    assert_eq(locs.get(1), None);
+    assert_eq(Matches::new().count(&re, &mut theirs, hay), 0);
+    assert_eq(span(Matches::new().next(&re, &mut theirs, hay)), None);
+    let sp = Split::new();
+    assert_eq(sp.next(&re, &mut theirs, hay).map(|p| p.len()), Some(8));
+    assert_eq(sp.next(&re, &mut theirs, hay).map(|p| p.len()), None);
+    let out: Buf<u8> = Buf::new();
+    re.replace_all(&mut theirs, hay, b"<$1>", &mut out);
+    assert_eq(out.as_bytes(), hay);
+    assert_eq(NulCut::new().shortest_match_at(&re, &mut theirs, hay, 0), None);
+    // Each cache serves its own regex on after it.
+    assert_eq(span(other.find(&mut theirs, hay)), Some((5, 6)));
+    assert_eq(span(re.find(&mut own, hay)), Some((1, 4)));
+}
+
+#[test]
+fn one_pattern_and_engine_are_one_program() with Alloc, Panic, Free {
+    let p = b"([a-z])=([0-9])";
+    let re = compile(p);
+    let again = compile(p);
+    let Ok(pike) = Regex::with_engine(p, CaptureEngine::PikeVm) else {
+        Panic.panic("does not compile")
+    };
+    let cache = re.cache();
+    assert_eq(span(again.find(&mut cache, b"x k=7")), Some((2, 5)));
+    assert_eq(span(pike.find(&mut cache, b"x k=7")), None);
+    assert_eq(span(pike.find(&mut pike.cache(), b"x k=7")), Some((2, 5)));
+}
+
+// Grants nothing: every `alloc` and `resize` is counted in `asked`, and an `alloc` aborts.
+handler Refuse(mut asked: &mut Int) for Alloc in up with up: Alloc {
+    fallible fn alloc(_l: Layout) {
+        *self.asked +%= 1;
+        abort(0usize)
+    }
+    fn free(p: Mem) {
+        up.free(p)
+    }
+    fn resize(_p: &mut Mem, _l: Layout) {
+        *self.asked +%= 1
+    }
+}
+
+#[test]
+fn a_search_allocates_nothing() with Alloc, Panic, Free {
+    let re = compile(b"([a-z]+)@([a-z]+)\\.com");
+    let cache = re.cache();
+    let locs: CaptureLocations = re.capture_locations();
+    let asked = 0;
+    let hay = b"one bob@ex.com, two al@b.com";
+    let got = with Refuse(&mut asked) {
+        let it = Matches::new();
+        let n: usize = 0;
+        while let Some(_) = it.next_captures(&re, &mut cache, hay, &mut locs) { n +%= 1 }
+        n +% Matches::new().count(&re, &mut cache, hay)
+    };
+    assert_eq(got, 4);
+    assert_eq(asked, 0);
+}
+
+// The haystack pieces: each pattern's matches, near misses, and the bytes between.
+const PIECES: [&[u8]; 12] = [
+    b"ab@cd.com ",
+    b"x=1 ",
+    b"Sherlock ",
+    b"Holmes",
+    b"aab",
+    b"bba",
+    b" ",
+    b"q@r.co",
+    b"k=",
+    b"abab",
+    b"Watson. ",
+    b"zz=9",
+];
+
+struct Rng {
+    x: u64,
+}
+
+impl Rng {
+    fn below(&mut self, n: usize) -> usize {
+        self.x ^= self.x << 13;
+        self.x ^= self.x >> 7;
+        self.x ^= self.x << 17;
+        let m = n.wrap::<u64>();
+        if m == 0 { 0 } else { (self.x % m).wrap::<usize>() }
+    }
+}
+
+// How many of `re`'s answers over `hay` with `shared`, a cache every haystack shares, differ from
+// those with a cache made for this haystack: from every `step`th start, the match, the earliest
+// end and the groups, then the count of the walk; and how many searches that was.
+fn differ(re: &Regex, shared: &mut Cache, hay: &[u8], step: usize) -> (usize, usize) with Alloc {
+    let fresh = re.cache();
+    let ls: CaptureLocations = re.capture_locations();
+    let lf: CaptureLocations = re.capture_locations();
+    let (bad, asked, from) = (0usize, 0usize, 0usize);
+    while from <= hay.len() {
+        if span(re.find_at(shared, hay, from)) != span(re.find_at(&mut fresh, hay, from)) {
+            bad +%= 1
+        };
+        if re.shortest_match_at(shared, hay, from) != re.shortest_match_at(&mut fresh, hay, from) {
+            bad +%= 1
+        };
+        let a = re.captures_read_at(shared, &mut ls, hay, from);
+        let b = re.captures_read_at(&mut fresh, &mut lf, hay, from);
+        if span(a) != span(b) { bad +%= 1 };
+        for g in 0..ls.len() { if ls.get(g) != lf.get(g) { bad +%= 1 } };
+        asked +%= 3;
+        from +%= step;
+    }
+    let (i, j) = (Matches::new(), Matches::new());
+    if i.count(re, shared, hay) != j.count(re, &mut fresh, hay) { bad +%= 1 };
+    (bad, asked +% 1)
+}
+
+fn main() with Alloc, Panic, Stdout, Env {
+    let big = full();
+    let patterns: [&[u8]; 4] = [
+        b"Sherlock|Holmes|Watson",
+        b"[a-z]+@[a-z]+\\.com",
+        b"([a-z]+)=([0-9])",
+        if big {
+            b"(a|b)*a(a|b)(a|b)(a|b)(a|b)(a|b)(a|b)(a|b)(a|b)(a|b)(a|b)(a|b)"
+        } else {
+            b"(a|b)*a(a|b)(a|b)(a|b)"
+        },
+    ];
+    let g = Rng { x: 88172645463325252 };
+    let (searches, bad) = (0usize, 0usize);
+    for p in 0..patterns.len() {
+        if !big && p == 0 { continue };
+        let re = compile(patterns[p]);
+        let shared = re.cache();
+        for k in 0..if big { 200 } else { 2 } {
+            let h: Buf<u8> = Buf::new();
+            if big && k == 0 && p == 3 {
+                for i in 0..3000u32 { h.push(if (i *% 7919) % 13 < 6 { b'a' } else { b'b' }) }
+            } else {
+                for _ in 0..g.below(if big { 40 } else { 4 }) {
+                    h.extend_from_bytes(PIECES[g.below(12)])
+                }
+            };
+            let step = if h.len() > 400 { 97 } else if big { 1 } else { 5 };
+            let (b, n) = differ(&re, &mut shared, h.as_bytes(), step);
+            bad +%= b;
+            searches +%= n;
+        }
+    }
+    println(&f"{searches} searches, {bad} differ");
+}
+
+//> 45 searches, 0 differ
+//> outcome: value ()
+//> trace:

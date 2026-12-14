@@ -105,6 +105,14 @@ struct MatchEmit<'a> {
     lazy: HashMap<Occ, (ast::Expr, ast::Expr)>,
     /// The local an arm holds a `lazy` element's `get_mut` in, while it binds its fields.
     lazy_held: HashMap<Occ, String>,
+    /// The structs declaring `drop` taken apart on the current path, by occurrence and Core W
+    /// name, outermost first: an arm moving a part of one hands each of its fields on by name,
+    /// and an arm moving none drops it whole, glue and all (`emit_leaf`).
+    glue_apart: Vec<(Occ, String)>,
+    /// The (arm, field occurrence) pairs reported for leaving a field of a struct with drop glue,
+    /// which the arm takes apart, to `_` (`glue_fields_left`): once each, however many paths
+    /// reach the arm.
+    glue_left: HashSet<(usize, Occ)>,
     /// Whether a guard has been emitted: past one, the scrutinee's place may hold another value
     /// than the `match` took (`slice.rs`). Only the root slice node reads it, and no guard
     /// precedes that node unless a guard is the tree's root, every node then in its rest, so it
@@ -391,6 +399,8 @@ impl BodyLowerer<'_> {
             lazy: HashMap::new(),
             lazy_held: HashMap::new(),
             after_guard: false,
+            glue_apart: Vec::new(),
+            glue_left: HashSet::new(),
         };
         let root_switch =
             held.is_none() && matches!(&tree, pattern::Tree::Switch { occ, .. } if occ.is_empty());
@@ -927,13 +937,14 @@ impl BodyLowerer<'_> {
             .map(|f| member_ty(&f.ty, &sub, home.as_ref()))
             .collect();
         // By value, a struct an arm moves a field out of is taken apart (decision 4487): held in
-        // a local, with no drop glue to run, and not `copy` (a copy reads in place). A `linear`
-        // struct is taken apart whatever the arm binds: read in place, nothing would consume it.
+        // a local, with no drop glue to run unless the pattern is in the struct's own module, and
+        // not `copy` (a copy reads in place). A `linear` struct is taken apart whatever the arm
+        // binds: read in place, nothing would consume it.
         let st_state = &em.occs[occ];
         let apart = em.lent(occ).is_none()
             && st_state.field.is_none()
             && st_state.local.is_some()
-            && !self.env.decls.has_drop_caps(st)
+            && self.may_take_apart(st, span)
             && !self.ity_is_copy(&occ_ty)
             && (sd.destr == Destr::Linear || self.moves_field(occ, &field_tys, then));
         if apart {
@@ -1113,6 +1124,13 @@ impl BodyLowerer<'_> {
         self.typed(ExprKind::Block(block), span, ty)
     }
 
+    /// Whether a pattern at `span` may take struct `st` apart: one with no drop glue anywhere,
+    /// one declaring `drop` only in the file declaring it, since taking it apart runs no glue for
+    /// it (core.md W-Move clause 3; surface.md §5 "Patterns").
+    fn may_take_apart(&self, st: &str, span: Span) -> bool {
+        !self.env.decls.has_drop_caps(st) || self.env.scope.home_file(st) == Some(span.file)
+    }
+
     /// Whether `then` moves a field of the struct at `occ` out of it, by value: binds a
     /// non-`copy` field (`field_tys`), tests what a non-`copy` enum field holds and binds part of
     /// it, or moves a field out of a non-`copy` struct field the same way.
@@ -1161,12 +1179,18 @@ impl BodyLowerer<'_> {
                     || var.iter().any(|(_, t)| self.reads_moving(child, ty, t))
                     || default.iter().any(|t| self.reads_moving(child, ty, t))
             }
-            pattern::Tree::Struct { occ, st, then, .. } => {
+            pattern::Tree::Struct {
+                occ,
+                st,
+                span,
+                then,
+                ..
+            } => {
                 if occ == child
                     && let ITy::Named(n, h, a) = self.infer.resolve(ty)
                     && n == *st
                     && let Some(sd) = self.env.decls.struct_decl(st)
-                    && !self.env.decls.has_drop_caps(st.as_str())
+                    && self.may_take_apart(st, *span)
                 {
                     let sub = ISubst::new(subst_for(&sd.tparams, &a));
                     let tys: Vec<ITy> = (sd.fields.iter())
@@ -1227,7 +1251,14 @@ impl BodyLowerer<'_> {
             names: Some(names.to_vec()),
         };
         let before = (em.occs.get_mut(occ).expect("tested occurrence").rebuilt).replace(rebuilt);
+        let glue = self.env.decls.has_drop_caps(st);
+        if glue {
+            em.glue_apart.push((occ.clone(), st.to_string()));
+        }
         let (body, ty) = self.emit_tree(then, em);
+        if glue {
+            em.glue_apart.pop();
+        }
         em.occs.get_mut(occ).expect("tested occurrence").rebuilt = before;
         for c in &children {
             em.occs.remove(c);

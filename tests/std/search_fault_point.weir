@@ -3,7 +3,7 @@
 // that crashed there would. Under `std::rand::Calm`, production's handler, the point never fires
 // and the echo comes back whole on `std::net::Evented`; under `net_world`'s `Search(1)` it is a
 // choice point, so `weir explore` meets both the echo (4 bytes) and the dropped reply (0).
-use std::net::{Addr, Net, Socket, Evented, listen, accept, connect, recv, send, close};
+use std::net::{Addr, Net, Socket, Evented, Listener};
 use std::rand::{Draw, Calm};
 use std::sim::{net_world, Network, Draws};
 
@@ -11,43 +11,36 @@ const PORT: u16 = 18491;
 
 // Accepts one connection on `l`, which it owns, reads four bytes and sends them back, unless the
 // fault point drops the reply.
-fn server(l: Fd) with Net, Draw {
-    {
-        match accept(&l) {
-            Ok(c) => {
-                let s = Socket { fd: c };
-                let b = [0u8; 4];
-                match recv(&s.fd, &mut b) {
-                    Ok(4) => {
-                        if Draw.fault(5) {
-                            event("reply dropped")
-                        } else {
-                            if send(&s.fd, &b).is_err() { event("send failed") }
-                        }
-                    },
-                    _ => event("recv failed"),
-                }
-            },
-            Err(_) => event("accept failed"),
-        }
-    } on_abort {
-        close(l);
-    };
-    close(l);
+fn server(l: Listener) with Net, Draw {
+    match l.accept() {
+        Ok(s) => {
+            let b = [0u8; 4];
+            match s.recv(&mut b) {
+                Ok(4) => {
+                    if Draw.fault(5) {
+                        event("reply dropped")
+                    } else {
+                        if s.send(&b).is_err() { event("send failed") }
+                    }
+                },
+                _ => event("recv failed"),
+            }
+        },
+        Err(_) => event("accept failed"),
+    }
 }
 
 // Connects, sends `ping` and reads to end of stream: the bytes echoed, or -1.
 fn client(port: u16) -> Int with Net {
-    match connect(Addr::loopback(port)) {
-        Ok(fd) => {
-            let s = Socket { fd: fd };
-            match send(&s.fd, b"ping") {
+    match Socket::connect(Addr::loopback(port)) {
+        Ok(s) => {
+            match s.send(b"ping") {
                 Ok(4) => {
                     let got = 0usize;
                     let open = true;
                     while open {
                         let r = [0u8; 4];
-                        match recv(&s.fd, &mut r) {
+                        match s.recv(&mut r) {
                             Ok(k) => { if k == 0 { open = false } else { got = got +% k } },
                             Err(_) => open = false,
                         }
@@ -64,11 +57,9 @@ fn client(port: u16) -> Int with Net {
 // Opens the listener and starts the server, which owns it, and the client, which reports what
 // came back and stops the runtime.
 fn start(port: u16) with Net, Draw {
-    match listen(Addr::loopback(port), 8) {
+    match Listener::bind(Addr::loopback(port), 8) {
         Ok(l) => {
-            spawn(move(l on_abort {
-                close(l);
-            }) || -> Unit { server(l) });
+            spawn(move(l) || -> Unit { server(l) });
             spawn(|| -> Unit {
                 if client(port) == 4 { event("echoed") } else { event("no echo") };
                 stop()
@@ -81,11 +72,9 @@ fn start(port: u16) with Net, Draw {
 // One exchange in a simulated network under `draws`: the bytes echoed.
 fn exchange(draws: Draws) -> Int with Alloc, Loopback, Panic {
     net_world(0, draws, Network { fail: 0, short: 0, latency: 0, cut: 0 }, || {
-        match listen(Addr::loopback(PORT), 8) {
+        match Listener::bind(Addr::loopback(PORT), 8) {
             Ok(l) => {
-                spawn(move(l on_abort {
-                    close(l);
-                }) || -> Unit { server(l) });
+                spawn(move(l) || -> Unit { server(l) });
                 let r = client(PORT);
                 stop();
                 r

@@ -11,7 +11,7 @@
 use std::buf::{Buf};
 use std::bytes::{put_uint};
 use std::env::{arg};
-use std::regex::{CaptureLocations, Match, Matches, Regex, Split};
+use std::regex::{Cache, CaptureLocations, Match, Matches, Regex, Split};
 use std::string::{String, println};
 
 struct Tally {
@@ -31,13 +31,13 @@ fn put_span(out: &mut Buf<u8>, m: Option<Match>) with Alloc {
     }
 }
 
-fn describe(re: &mut Regex, hay: &[u8], out: &mut Buf<u8>) with Alloc {
+fn describe(re: &Regex, cache: &mut Cache, hay: &[u8], out: &mut Buf<u8>) with Alloc {
     out.extend_from_bytes(b"f:");
-    put_span(out, re.find(hay));
+    put_span(out, re.find(cache, hay));
     out.extend_from_bytes(b" i:");
     let it = Matches::new();
     let n: usize = 0;
-    while let Some(m) = it.next(re, hay) {
+    while let Some(m) = it.next(re, cache, hay) {
         if n == 20 { break };
         if n > 0 { out.push(b',') };
         put_span(out, Some(m));
@@ -45,7 +45,7 @@ fn describe(re: &mut Regex, hay: &[u8], out: &mut Buf<u8>) with Alloc {
     }
     out.extend_from_bytes(b" c:");
     let locs: CaptureLocations = re.capture_locations();
-    match re.captures_read(&mut locs, hay) {
+    match re.captures_read(cache, &mut locs, hay) {
         Some(_) => {
             for i in 0..locs.len() {
                 if i > 0 { out.push(b',') };
@@ -57,14 +57,14 @@ fn describe(re: &mut Regex, hay: &[u8], out: &mut Buf<u8>) with Alloc {
     out.extend_from_bytes(b" p:");
     let sp = Split::new();
     let n: usize = 0;
-    while let Some(piece) = sp.next(re, hay) {
+    while let Some(piece) = sp.next(re, cache, hay) {
         if n == 20 { break };
         if n > 0 { out.push(b',') };
         put_uint(out, piece.len().wrap::<u64>());
         n +%= 1;
     }
     out.extend_from_bytes(b" r:");
-    re.replace_all(hay, b"<$1>", out);
+    re.replace_all(cache, hay, b"<$1>", out);
 }
 
 fn c(t: &mut Tally, p: &[u8], h: &[u8], want: &[u8]) with Alloc, Stdout {
@@ -72,7 +72,10 @@ fn c(t: &mut Tally, p: &[u8], h: &[u8], want: &[u8]) with Alloc, Stdout {
     t.run +%= 1;
     let got: Buf<u8> = Buf::new();
     match Regex::new(p) {
-        Ok(re) => describe(&mut re, h, &mut got),
+        Ok(re) => {
+            let cache = re.cache();
+            describe(&re, &mut cache, h, &mut got)
+        },
         Err(e) => {
             got.extend_from_bytes(b"err:");
             got.extend_from_bytes(e.message());

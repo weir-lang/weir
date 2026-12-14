@@ -1,6 +1,7 @@
 //! An arm reached: the values its binders take (`materialize`), its body lowered (`emit_leaf`),
 //! and behind its guard (`emit_guard`), what the guard sees of each binder (`guard_view`).
 
+use super::super::discard::consumers;
 use super::*;
 
 impl BodyLowerer<'_> {
@@ -52,10 +53,19 @@ impl BodyLowerer<'_> {
                 }
                 None if self.ity_is_copy(&ty) => (place, ty),
                 None => {
-                    let msg = format!(
-                        "binding field `{f}` by value would move it out of its struct, whose \
-                         drop glue keeps it whole: match on a borrow (`match &e`) to bind it"
-                    );
+                    let msg = match self.glue_home(&occ[..occ.len() - 1], span, em) {
+                        Some((core, module)) => format!(
+                            "binding field `{f}` by value would take `{}` apart, which runs no \
+                             drop glue for it, and only module `{module}`, declaring it, may: \
+                             match on a borrow (`match &e`) to bind it, or {}",
+                            self.env.scope.declared_name(&core),
+                            consumers(self.env, &core)
+                        ),
+                        None => format!(
+                            "binding field `{f}` by value would move it out of its struct, whose \
+                             drop glue keeps it whole: match on a borrow (`match &e`) to bind it"
+                        ),
+                    };
                     self.err(SRule::Match, span, msg);
                     self.error_node(span)
                 }
@@ -118,6 +128,18 @@ impl BodyLowerer<'_> {
         }
     }
 
+    /// The struct at `occ`, by Core W name, and the module declaring it, when it declares `drop`
+    /// in another file than `span`'s, which therefore may not take it apart (W-Move clause 3,
+    /// surface.md §5 "Patterns").
+    fn glue_home(&self, occ: &[u32], span: Span, em: &MatchEmit<'_>) -> Option<(String, String)> {
+        let ITy::Named(st, ..) = self.infer.resolve(&em.occs.get(occ)?.ty) else {
+            return None;
+        };
+        let home = self.env.scope.home_file(&st)?;
+        (self.env.decls.has_drop_caps(&st) && home != span.file)
+            .then(|| (st, self.env.scope.module_display(home)))
+    }
+
     pub(super) fn emit_leaf(
         &mut self,
         arm: usize,
@@ -130,6 +152,9 @@ impl BodyLowerer<'_> {
         }
         self.push_scope();
         let mut stmts = Vec::new();
+        if em.borrow.is_none() {
+            self.glue_kept(arm, binds, &mut stmts, em);
+        }
         // A `&mut` slice's element whose fields the arm binds is borrowed once for them all.
         let mut held = Vec::new();
         for (_, occ) in binds {
@@ -210,6 +235,75 @@ impl BodyLowerer<'_> {
         }
         let block = self.mk_block(stmts, Some(Box::new(body)), a.span, a.span);
         self.typed(ExprKind::Block(block), a.span, bty)
+    }
+
+    /// What arm `arm`, binding `binds`, does with each struct declaring `drop` taken apart on its
+    /// path (`MatchEmit::glue_apart`), since taking it apart runs no glue for it (core.md W-Move
+    /// clause 3; surface.md §5 "Patterns"). An arm binding it or what holds it whole rebuilds it.
+    /// One moving none of its parts drops it whole: it is rebuilt into a local of the arm, dropped,
+    /// glue and all, where the arm ends. One moving a part binds each field that is not `copy`,
+    /// or a part of it, by name, else `S-Match`: such a field may own something, which `_` would
+    /// drop unseen while the struct's glue does not run. A `copy` field owns nothing.
+    fn glue_kept(
+        &mut self,
+        arm: usize,
+        binds: &[(ast::Ident, Occ)],
+        stmts: &mut Vec<Stmt>,
+        em: &mut MatchEmit<'_>,
+    ) {
+        let span = em.arms[arm].pattern.span();
+        let mut whole: Vec<Occ> = Vec::new();
+        for (occ, st) in em.glue_apart.clone() {
+            if binds.iter().any(|(_, o)| occ.starts_with(o))
+                || whole.iter().any(|w| occ.starts_with(w))
+            {
+                continue;
+            }
+            let moves = binds.iter().any(|(_, o)| {
+                o.len() > occ.len()
+                    && o.starts_with(&occ)
+                    && em.lent(o).is_none()
+                    && em.occs.get(o).is_some_and(|s| !self.ity_is_copy(&s.ty))
+            });
+            if !moves {
+                whole.push(occ);
+                continue;
+            }
+            let Some(sd) = self.env.decls.struct_decl(&st).cloned() else {
+                continue;
+            };
+            for (i, f) in sd.fields.iter().enumerate() {
+                let mut child = occ.clone();
+                child.push(i as u32);
+                let copy = em.occs.get(&child).is_some_and(|s| self.ity_is_copy(&s.ty));
+                if copy
+                    || binds.iter().any(|(_, o)| o.starts_with(&child))
+                    || !em.glue_left.insert((arm, child))
+                {
+                    continue;
+                }
+                let shown = self.env.scope.declared_name(&st);
+                let msg = format!(
+                    "pattern `{shown} {{ … }}` takes `{shown}` apart, which runs no drop glue for \
+                     it, and leaves its field `{0}` to `_`: bind each field that is not `copy` by \
+                     name (`{0}: _{0}` drops it where the scope ends)",
+                    f.name
+                );
+                self.err(SRule::Match, span, msg);
+            }
+        }
+        for occ in whole {
+            let (init, ty) = self.materialize(&occ, span, em);
+            let name = self.fresh_p();
+            let name = self.bind_local(&name, None, ty);
+            stmts.push(Stmt::Let {
+                name,
+                ty: None,
+                ty_span: Span::default(),
+                init,
+                span,
+            });
+        }
     }
 
     /// By value, `x @ p` binding the whole and a binder in `p` binding a non-`copy` part

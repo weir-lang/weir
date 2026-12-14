@@ -274,6 +274,8 @@ impl<'p> FnBuilder<'_, '_, 'p> {
             self.assign(ep, Rvalue::Use(env));
         }
         let ta = self.addr_of_place(Place::local(t, sty));
+        // The table's state comes through `c`'s backing, the root heap's for the root `Alloc`.
+        self.note_alloc("slots table", &cid, span);
         self.rt(None, RtFn::SlotsInit, vec![ta]);
         let ty = match expected.map(|t| self.subst_ty(t)) {
             Some(t @ Ty::Slots(..)) => t,
@@ -313,8 +315,16 @@ impl<'p> FnBuilder<'_, '_, 'p> {
                 let w = ops.next().expect("waker");
                 let k = ops.next().expect("continuation");
                 let wa = self.waker_addr(w);
-                self.slot_mark(&t, &wa, &k, span)?;
-                self.rt(None, RtFn::SlotPark, vec![t, wa, k]);
+                // In a program with groups, a clause's park marks the slot and readies a task of a
+                // cancelled group at once; a `finally`'s marks it and parks what it took from the
+                // table plainly (rt.c). With no group, the plain park.
+                if self.cx.groups.word && self.in_clause {
+                    let (body, goff) = self.mark_operands(span)?;
+                    self.rt(None, RtFn::SlotParkGroup, vec![t, wa, k, body, goff]);
+                } else {
+                    self.slot_mark(&t, &wa, &k, span)?;
+                    self.rt(None, RtFn::SlotPark, vec![t, wa, k]);
+                }
                 (Operand::Unit, Ty::Unit)
             }
             SlotOp::Wake => {
@@ -344,6 +354,11 @@ impl<'p> FnBuilder<'_, '_, 'p> {
                 if self.par_branch {
                     // The `par` driver steps the other branches, then this one asks again.
                     let again = self.new_block();
+                    let at = self.at;
+                    self.note_cost(|| crate::native::cost::Note::Suspends {
+                        what: "a `par` branch waiting for a slot".into(),
+                        at,
+                    });
                     self.terminate(Terminator::Suspend { resume: again });
                     self.cur = Some(again);
                     self.terminate(Terminator::Goto(retry));
@@ -447,7 +462,14 @@ impl<'p> FnBuilder<'_, '_, 'p> {
             SlotOp::GroupJoin => {
                 let g = ops.next().expect("group");
                 let k = ops.next().expect("continuation");
-                self.rt(None, RtFn::SlotGroupJoin, vec![t, g, k]);
+                // The group's slot keeps the joiner's group word, which a cancel of that group
+                // reads to cancel this one too (rt.c `weir_rt_slot_group_cancel`).
+                let (body, goff) = if self.cx.groups.word {
+                    self.mark_operands(span)?
+                } else {
+                    (Operand::NullPtr, Operand::Int(0))
+                };
+                self.rt(None, RtFn::SlotGroupJoin, vec![t, g, k, body, goff]);
                 (Operand::Unit, Ty::Unit)
             }
             SlotOp::GroupClose => {
@@ -501,18 +523,23 @@ impl<'p> FnBuilder<'_, '_, 'p> {
         if !self.cx.groups.word {
             return Ok(());
         }
+        let (body, goff) = self.mark_operands(span)?;
+        self.rt(
+            None,
+            RtFn::SlotMark,
+            vec![t.clone(), wa.clone(), k.clone(), body, goff],
+        );
+        Ok(())
+    }
+
+    /// What rt.c reads a continuation's group word with (`group_word`): the frame of the `with`
+    /// body of the handler whose clause or `finally` runs here, and the task header's group
+    /// offset.
+    fn mark_operands(&mut self, span: Span) -> Res<(Operand, Operand)> {
         let (h, frame, _, _) =
             (self.clause_self).ok_or_else(|| Outside::at("a park outside a clause", span))?;
         let body = self.frame_field_place(h, frame, HField::Body)?;
-        let args = vec![
-            t.clone(),
-            wa.clone(),
-            k.clone(),
-            Operand::Place(body),
-            self.cx.group_offset(),
-        ];
-        self.rt(None, RtFn::SlotMark, args);
-        Ok(())
+        Ok((Operand::Place(body), self.cx.group_offset()))
     }
 
     /// `task(f)` in a clause: the task's frame a chunk through the table's backing pair (the

@@ -227,6 +227,17 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
         for (slot, r) in cap_param_regions(&fdecl.caps, &cap_ids) {
             reg_map.entry(slot).or_insert(r);
         }
+        // An owner parameter's written brand (`o: Pool[r; N]`, `o: &mut Pool[_; N]`) is the
+        // region of the owner passed (R-Home clause 6), which the callee's handles typed by it
+        // and its result name.
+        for p in &fdecl.params {
+            if let Ty::Owner(_, Some(b), _) = under_borrows(&p.ty)
+                && b != crate::prelude::HEAP
+                && let Some(r) = reg_map.get(&p.name).cloned()
+            {
+                reg_map.entry(b.clone()).or_insert(r);
+            }
+        }
         for (p, aty) in fdecl.params.iter().zip(&arg_tys) {
             collect_region_pairs(&p.ty, aty, &mut reg_map);
         }
@@ -242,6 +253,18 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
         for (_, r) in &reg_args {
             if self.pool_places.contains_key(r) && !pool_regs.contains(r) {
                 pool_regs.push(r.clone());
+            }
+        }
+        // A pool passed by value in a region this code keeps a pool of is stored into that
+        // pool's cell, where the callee binds its parameter (`instantiate_fn`).
+        for (i, p) in fdecl.params.iter().enumerate() {
+            if matches!(p.ty.subst_ty(&fn_tsub), Ty::Owner(RegionClass::Pool, ..))
+                && let Some(cell) = (reg_map.get(&p.name)).and_then(|r| self.pool_places.get(r))
+                && !matches!(&call_args[caps.len() + i], Operand::Place(a) if a == cell)
+            {
+                let cell = cell.clone();
+                let op = call_args[caps.len() + i].clone();
+                self.assign(cell, Rvalue::Use(op));
             }
         }
         for (i, preg) in pool_regs.iter().enumerate() {
@@ -303,7 +326,16 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             self.emit_unreachable();
             return Ok(Lowered::of(None, Ty::Never));
         }
-        Ok(Lowered::of(Some(Operand::local(dst, ret_mty)), ret_ty))
+        // An owner the callee gives back in a region of the caller's owners is that owner,
+        // moved through the call (R-Owner clause 1).
+        let region_id = match &fdecl.ret {
+            Ty::Owner(_, Some(b), _) => reg_map.get(b).filter(|r| self.owner_bound(&ret_ty, r)),
+            _ => None,
+        };
+        Ok(Lowered {
+            region_id: region_id.cloned(),
+            ..Lowered::of(Some(Operand::local(dst, ret_mty)), ret_ty)
+        })
     }
 
     /// `Isa.level()` of capability `c` (systems.md §18.4 "A kernel chosen by level"): the level
@@ -590,6 +622,15 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
                     .iter()
                     .find(|c| c.op == op_name)
                     .ok_or_else(|| format!("handler `{handler}` has no clause `{op_name}`"))?;
+                // An explicit `alloc`, `free` or `resize` of a user allocator.
+                if let EffectKey::Root(RootEffect::Alloc | RootEffect::Free) = inst.effect
+                    && let Some(op) = [ALLOC_OP, FREE_OP, RESIZE_OP]
+                        .into_iter()
+                        .find(|o| *o == op_name)
+                {
+                    let cid = cb.id.clone();
+                    self.note_alloc(op, &cid, span);
+                }
                 let res = if self.cx.kinds.kind(cl).suspends() {
                     let inst = inst.clone();
                     self.lower_suspending_perform(

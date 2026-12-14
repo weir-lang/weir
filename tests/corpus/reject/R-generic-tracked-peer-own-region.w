@@ -1,6 +1,7 @@
-// corpus.md §5.V R-generic-tracked-peer-own-region ❌ R-RegionRef: R-generic-tracked-peer with every type naming the tracked arena: `main` makes it and lends it, so the callback's parameter is `Ref[t] PeerCell` and `T` is `Node[t]`, and `reg`'s generic `alloc_ref` still cannot show its glue reads no released peer
+// corpus.md §5.V R-generic-tracked-peer-own-region ❌ R-RegionRef, R-Spawn: R-generic-tracked-peer with every type naming the tracked arena: `main` makes it and lends it, so the callback's parameter is `Ref[t] PeerCell` and `T` is `Node[t]`, and `reg`'s generic `alloc_ref` still cannot show its glue reads no released peer
 // Decision 12871 (review of decision 12709, which moved R-generic-tracked-peer's pin to `region-identity`). No type here names a region its storage is not in, so `region-identity` stays silent, and unchecked the run reaches what R-RegionRef is for: `Node`'s drop glue reads a peer already destroyed during the tracked release (object-liveness monitor).
-//~ ERROR R-RegionRef @9
+//~ ERROR R-RegionRef @10
+//~ ERROR R-Spawn @17
 //~ UNCHECKED violation object-liveness
 struct Leaf: destruct { name: Str } drop { event("leaf") }
 struct PeerCell: forget { peer: Ref[home] Leaf }

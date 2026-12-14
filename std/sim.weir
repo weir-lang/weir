@@ -17,7 +17,7 @@ use buf::{Buf};
 // `clear`'s `Dir::names` needs `std::scan`, which `std::fs` loads only for a program naming it.
 use scan::{};
 use device::{disk_lose, disk_settle, disk_unsynced, op_accept, op_close, op_connect, op_fstat, op_list, op_listen, op_mkdirat, op_openat, op_park_timeout, op_read_at, op_readlinkat, op_recv, op_removeat, op_renameat, op_send, op_shutdown, op_size, op_sockname, op_statat, op_symlinkat, op_sync, op_write_at};
-use sched::{slot_bytes_at, slot_cancel_all, slot_done, slot_drop, slot_enabled, slot_fail_at, slot_group, slot_group_close, slot_group_join, slot_inflight, slot_joined_parked, slot_kill, slot_killed, slot_label, slot_label_at, slot_new, slot_next, slot_park, slot_parked, slot_push_ready, slot_reap, slot_reap_at, slot_short_at, slot_submit, slot_take, slot_take_joined_parked, slot_take_parked, slot_wake, task, task_in};
+use sched::{slot_bytes_at, slot_cancel_all, slot_done, slot_drop, slot_enabled, slot_fail_at, slot_group, slot_group_cancel, slot_group_cancelled, slot_group_close, slot_group_join, slot_inflight, slot_joined_parked, slot_kill, slot_killed, slot_label, slot_label_at, slot_new, slot_next, slot_park, slot_parked, slot_push_ready, slot_reap, slot_reap_at, slot_short_at, slot_submit, slot_take, slot_take_joined_parked, slot_take_parked, slot_wake, task, task_in};
 
 /// A clock stopped at `t` that runs no tasks: `sleep` moves it forward and returns at once.
 /// Install it as `with SimClock(0) { … }`.
@@ -378,10 +378,14 @@ handler World(
         self.now.load(SeqCst)
     }
     once fn sleep(d: Int) cont k {
-        let t = self.now.load(SeqCst);
-        let at = if d > 0 { t +% d } else { t };
-        self.wake.store(at, SeqCst);
-        slot_push_ready(self.s, k)
+        if slot_group_cancelled(self.s) {
+            cancel k
+        } else {
+            let t = self.now.load(SeqCst);
+            let at = if d > 0 { t +% d } else { t };
+            self.wake.store(at, SeqCst);
+            slot_push_ready(self.s, k)
+        }
     }
     // A task spawned between a join and its `close` takes the world's label, not `JOINING`.
     fn spawn(f: fn()) {
@@ -393,10 +397,12 @@ handler World(
         self.stopped.store(true, SeqCst)
     }
     once fn yield_now() cont k {
-        slot_push_ready(self.s, k)
+        if slot_group_cancelled(self.s) { cancel k } else { slot_push_ready(self.s, k) }
     }
     once fn preempt() cont k {
-        if preempts(self.others.load(SeqCst)) {
+        if slot_group_cancelled(self.s) {
+            cancel k
+        } else if preempts(self.others.load(SeqCst)) {
             self.wake.store(PREEMPTED, SeqCst);
             slot_push_ready(self.s, k)
         } else {
@@ -407,10 +413,10 @@ handler World(
         slot_new(self.s)
     }
     once fn park(w: Waker) cont k {
-        slot_park(self.s, w, k)
+        if slot_group_cancelled(self.s) { cancel k } else { slot_park(self.s, w, k) }
     }
     once fn park_timeout(_w: Waker, _d: Duration) cont k {
-        resume k(false)
+        if slot_group_cancelled(self.s) { cancel k } else { resume k(false) }
     }
     fn wake(w: Waker) {
         if slot_wake(self.s, w) {
@@ -437,6 +443,11 @@ handler World(
     fn close(g: Group) {
         let _ = slot_label(self.s, 0);
         slot_group_close(self.s, g)
+    }
+    // The group's parked tasks are readied, and `finally` parks them again due now: each runs
+    // from where it waited, a sleeper before its time, and is cancelled at its next suspension.
+    fn cancel(g: &Group) {
+        slot_group_cancel(self.s, g)
     }
     finally {
         let q: Buf<Sleeper> = Buf::new();
@@ -532,7 +543,8 @@ handler World(
 /// [`std::task::Scope`]'s tasks are the world's: when its wait is parked on a task that waits on
 /// a key no task can wake, that task is cancelled first, alone, so the scope's exit goes on, and
 /// the world panics as on any deadlock once the `with` has ended; a `stop()` cancels the tasks,
-/// never the wait.
+/// never the wait, and a scope's `cancel_scope()` cancels its tasks, each at its next suspension,
+/// a task waiting under a key, a sleeper included, running on from its wait first.
 ///
 /// Tasks interleave where one suspends (`sleep`, `yield_now`, `park`) and at a preemption point
 /// (`Tasks.preempt()`, where every `std::sync` wait begins): under `Search` a preemption is a rare
@@ -668,7 +680,7 @@ handler NetWorld(
         self.now.load(SeqCst)
     }
     once fn sleep(d: Int) cont k {
-        if slot_killed(self.s) {
+        if slot_killed(self.s) || slot_group_cancelled(self.s) {
             cancel k
         } else {
             let t = self.now.load(SeqCst);
@@ -699,10 +711,14 @@ handler NetWorld(
         p
     }
     once fn yield_now() cont k {
-        if slot_killed(self.s) { cancel k } else { slot_push_ready(self.s, k) }
+        if slot_killed(self.s) || slot_group_cancelled(self.s) {
+            cancel k
+        } else {
+            slot_push_ready(self.s, k)
+        }
     }
     once fn preempt() cont k {
-        if slot_killed(self.s) {
+        if slot_killed(self.s) || slot_group_cancelled(self.s) {
             cancel k
         } else if preempts(self.others.load(SeqCst)) {
             self.wake.store(PREEMPTED, SeqCst);
@@ -715,13 +731,17 @@ handler NetWorld(
         slot_new(self.s)
     }
     once fn park(w: Waker) cont k {
-        if slot_killed(self.s) { cancel k } else { slot_park(self.s, w, k) }
+        if slot_killed(self.s) || slot_group_cancelled(self.s) {
+            cancel k
+        } else {
+            slot_park(self.s, w, k)
+        }
     }
     // The device's timer under the task's own key, due at once: `true` when the key was or is
     // woken first, `false` else, the key spent either way, as the executors answer. It lets no
     // world time pass: `std::sync`'s timed waits sleep out the rest of their deadline.
     once fn park_timeout(w: Waker, _d: Duration) cont k {
-        if self.stopped.load(SeqCst) || slot_killed(self.s) {
+        if self.stopped.load(SeqCst) || slot_killed(self.s) || slot_group_cancelled(self.s) {
             cancel k
         } else {
             slot_submit(self.s, w, k, op_park_timeout(0))
@@ -756,8 +776,13 @@ handler NetWorld(
         let _ = slot_label(self.s, if l < 0 { JOINING -% l } else { l });
         slot_group_close(self.s, g)
     }
+    // As `World`'s: the group's parked tasks run again from where they waited, its ops in
+    // flight are asked to cancel, and each is cancelled at its next suspension.
+    fn cancel(g: &Group) {
+        slot_group_cancel(self.s, g)
+    }
     once fn listen_errno(addr: Addr, backlog: Int) cont k {
-        if self.stopped.load(SeqCst) || slot_killed(self.s) {
+        if self.stopped.load(SeqCst) || slot_killed(self.s) || slot_group_cancelled(self.s) {
             cancel k
         } else {
             let w = slot_new(self.s);
@@ -765,7 +790,7 @@ handler NetWorld(
         }
     }
     once fn accept_errno(l: &Fd) cont k {
-        if self.stopped.load(SeqCst) || slot_killed(self.s) {
+        if self.stopped.load(SeqCst) || slot_killed(self.s) || slot_group_cancelled(self.s) {
             cancel k
         } else {
             let w = slot_new(self.s);
@@ -773,7 +798,7 @@ handler NetWorld(
         }
     }
     once fn connect_errno(addr: Addr) cont k {
-        if self.stopped.load(SeqCst) || slot_killed(self.s) {
+        if self.stopped.load(SeqCst) || slot_killed(self.s) || slot_group_cancelled(self.s) {
             cancel k
         } else {
             let w = slot_new(self.s);
@@ -781,7 +806,7 @@ handler NetWorld(
         }
     }
     once fn recv_errno(fd: &Fd, b: &mut [u8]) cont k {
-        if self.stopped.load(SeqCst) || slot_killed(self.s) {
+        if self.stopped.load(SeqCst) || slot_killed(self.s) || slot_group_cancelled(self.s) {
             cancel k
         } else {
             let w = slot_new(self.s);
@@ -789,7 +814,7 @@ handler NetWorld(
         }
     }
     once fn send_errno(fd: &Fd, b: &[u8]) cont k {
-        if self.stopped.load(SeqCst) || slot_killed(self.s) {
+        if self.stopped.load(SeqCst) || slot_killed(self.s) || slot_group_cancelled(self.s) {
             cancel k
         } else {
             let w = slot_new(self.s);
@@ -797,7 +822,7 @@ handler NetWorld(
         }
     }
     once fn shutdown_errno(s: &Fd, how: Shutdown) cont k {
-        if self.stopped.load(SeqCst) || slot_killed(self.s) {
+        if self.stopped.load(SeqCst) || slot_killed(self.s) || slot_group_cancelled(self.s) {
             cancel k
         } else {
             let w = slot_new(self.s);
@@ -805,7 +830,7 @@ handler NetWorld(
         }
     }
     once fn local_addr_errno(s: &Fd, b: &mut [u8]) cont k {
-        if self.stopped.load(SeqCst) || slot_killed(self.s) {
+        if self.stopped.load(SeqCst) || slot_killed(self.s) || slot_group_cancelled(self.s) {
             cancel k
         } else {
             let w = slot_new(self.s);
@@ -813,7 +838,7 @@ handler NetWorld(
         }
     }
     once fn peer_addr_errno(s: &Fd, b: &mut [u8]) cont k {
-        if self.stopped.load(SeqCst) || slot_killed(self.s) {
+        if self.stopped.load(SeqCst) || slot_killed(self.s) || slot_group_cancelled(self.s) {
             cancel k
         } else {
             let w = slot_new(self.s);
@@ -821,7 +846,7 @@ handler NetWorld(
         }
     }
     once fn open_errno(dir: &Fd, path: &[u8], flags: Int) cont k {
-        if self.stopped.load(SeqCst) || slot_killed(self.s) {
+        if self.stopped.load(SeqCst) || slot_killed(self.s) || slot_group_cancelled(self.s) {
             cancel k
         } else {
             let w = slot_new(self.s);
@@ -829,7 +854,7 @@ handler NetWorld(
         }
     }
     once fn read_at_errno(f: &Fd, b: &mut [u8], off: usize) cont k {
-        if self.stopped.load(SeqCst) || slot_killed(self.s) {
+        if self.stopped.load(SeqCst) || slot_killed(self.s) || slot_group_cancelled(self.s) {
             cancel k
         } else {
             let w = slot_new(self.s);
@@ -837,7 +862,7 @@ handler NetWorld(
         }
     }
     once fn write_at_errno(f: &Fd, b: &[u8], off: usize) cont k {
-        if self.stopped.load(SeqCst) || slot_killed(self.s) {
+        if self.stopped.load(SeqCst) || slot_killed(self.s) || slot_group_cancelled(self.s) {
             cancel k
         } else {
             let w = slot_new(self.s);
@@ -845,7 +870,7 @@ handler NetWorld(
         }
     }
     once fn sync_errno(f: &Fd) cont k {
-        if self.stopped.load(SeqCst) || slot_killed(self.s) {
+        if self.stopped.load(SeqCst) || slot_killed(self.s) || slot_group_cancelled(self.s) {
             cancel k
         } else {
             // A sync that fails dooms what it was to make durable now, and the device answers
@@ -856,7 +881,7 @@ handler NetWorld(
         }
     }
     once fn size_errno(f: &Fd) cont k {
-        if self.stopped.load(SeqCst) || slot_killed(self.s) {
+        if self.stopped.load(SeqCst) || slot_killed(self.s) || slot_group_cancelled(self.s) {
             cancel k
         } else {
             let w = slot_new(self.s);
@@ -864,7 +889,7 @@ handler NetWorld(
         }
     }
     once fn mkdir_errno(dir: &Fd, path: &[u8]) cont k {
-        if self.stopped.load(SeqCst) || slot_killed(self.s) {
+        if self.stopped.load(SeqCst) || slot_killed(self.s) || slot_group_cancelled(self.s) {
             cancel k
         } else {
             let w = slot_new(self.s);
@@ -872,7 +897,7 @@ handler NetWorld(
         }
     }
     once fn remove_errno(dir: &Fd, path: &[u8]) cont k {
-        if self.stopped.load(SeqCst) || slot_killed(self.s) {
+        if self.stopped.load(SeqCst) || slot_killed(self.s) || slot_group_cancelled(self.s) {
             cancel k
         } else {
             let w = slot_new(self.s);
@@ -880,7 +905,7 @@ handler NetWorld(
         }
     }
     once fn rename_errno(dir: &Fd, from: &[u8], to: &[u8]) cont k {
-        if self.stopped.load(SeqCst) || slot_killed(self.s) {
+        if self.stopped.load(SeqCst) || slot_killed(self.s) || slot_group_cancelled(self.s) {
             cancel k
         } else {
             let w = slot_new(self.s);
@@ -888,7 +913,7 @@ handler NetWorld(
         }
     }
     once fn list_errno(dir: &Fd, b: &mut [u8], at: usize) cont k {
-        if self.stopped.load(SeqCst) || slot_killed(self.s) {
+        if self.stopped.load(SeqCst) || slot_killed(self.s) || slot_group_cancelled(self.s) {
             cancel k
         } else {
             let w = slot_new(self.s);
@@ -896,7 +921,7 @@ handler NetWorld(
         }
     }
     once fn metadata_errno(dir: &Fd, path: &[u8], b: &mut [u8]) cont k {
-        if self.stopped.load(SeqCst) || slot_killed(self.s) {
+        if self.stopped.load(SeqCst) || slot_killed(self.s) || slot_group_cancelled(self.s) {
             cancel k
         } else {
             let w = slot_new(self.s);
@@ -904,7 +929,7 @@ handler NetWorld(
         }
     }
     once fn symlink_metadata_errno(dir: &Fd, path: &[u8], b: &mut [u8]) cont k {
-        if self.stopped.load(SeqCst) || slot_killed(self.s) {
+        if self.stopped.load(SeqCst) || slot_killed(self.s) || slot_group_cancelled(self.s) {
             cancel k
         } else {
             let w = slot_new(self.s);
@@ -912,7 +937,7 @@ handler NetWorld(
         }
     }
     once fn fd_metadata_errno(f: &Fd, b: &mut [u8]) cont k {
-        if self.stopped.load(SeqCst) || slot_killed(self.s) {
+        if self.stopped.load(SeqCst) || slot_killed(self.s) || slot_group_cancelled(self.s) {
             cancel k
         } else {
             let w = slot_new(self.s);
@@ -920,7 +945,7 @@ handler NetWorld(
         }
     }
     once fn read_link_errno(dir: &Fd, path: &[u8], b: &mut [u8]) cont k {
-        if self.stopped.load(SeqCst) || slot_killed(self.s) {
+        if self.stopped.load(SeqCst) || slot_killed(self.s) || slot_group_cancelled(self.s) {
             cancel k
         } else {
             let w = slot_new(self.s);
@@ -928,7 +953,7 @@ handler NetWorld(
         }
     }
     once fn symlink_errno(dir: &Fd, original: &[u8], link: &[u8]) cont k {
-        if self.stopped.load(SeqCst) || slot_killed(self.s) {
+        if self.stopped.load(SeqCst) || slot_killed(self.s) || slot_group_cancelled(self.s) {
             cancel k
         } else {
             let w = slot_new(self.s);
@@ -1215,7 +1240,7 @@ handler NetWorld(
 /// each; a [`std::task::Scope`]'s task first, as under [`world`]), or when the body did not
 /// finish; the panic may be caught (`catch_panic`), so a sweep over seeds counts the failing ones.
 /// Call `stop()` when the body is done so that a server still waiting is cancelled and its cleanup
-/// runs. A task that serves owns its listener (`move(l on_abort { close(l) })`): the body runs
+/// runs. A task that serves owns its listener (`spawn(move(l) || serve(l))`): the body runs
 /// first and its tasks start when it suspends or returns, so a listener the body opened is moved
 /// into the acceptor task. A node's task waiting in a [`std::task::Scope`]'s wait when the node
 /// crashes runs to its next suspension once the scope's tasks have ended ([`Crash`]).

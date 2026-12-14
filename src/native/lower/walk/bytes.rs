@@ -44,6 +44,7 @@ impl<'p> FnBuilder<'_, '_, 'p> {
         msg: &str,
         span: Span,
     ) -> Res<()> {
+        self.note_bounds(cap.is_some(), span);
         let Some(cap) = cap else {
             return Ok(());
         };
@@ -59,6 +60,7 @@ impl<'p> FnBuilder<'_, '_, 'p> {
         (i, len): (Operand, Operand),
         span: Span,
     ) -> Res<()> {
+        self.note_bounds(cap.is_some(), span);
         match cap {
             Some(cap) => self.trap_bounds(cap, (i, len), span),
             None => Ok(()),
@@ -222,6 +224,7 @@ impl<'p> FnBuilder<'_, '_, 'p> {
                     };
                     (sptr, slen)
                 };
+                self.note_bounds(true, span);
                 let bad = self.bytes_cmp(BinOp::Gt, at.clone(), dlen.clone());
                 self.trap_if(&cap, bad, Operand::Str(PUT_OOB.into()), span)?;
                 let room = self.temp(
@@ -343,6 +346,7 @@ impl<'p> FnBuilder<'_, '_, 'p> {
             Ty::Simd(n, lane) => (*lane, Some(n.known() as u32)),
             _ => return Err(outside(format_args!("`{}` of a `{ty}`", op.name()), span)),
         };
+        self.note_bounds(cap.is_some(), span);
         if let Some(cap) = &cap {
             let bad = self.bytes_cmp(BinOp::Gt, at.clone(), len.clone());
             self.trap_if(cap, bad, Operand::Str(WINDOW_OOB.into()), span)?;

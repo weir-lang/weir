@@ -10,7 +10,7 @@
 // pattern, and the `#[test]`s each engine's paths on chosen ones.
 use std::buf::{Buf};
 use std::env::{arg};
-use std::regex::{CaptureEngine, CaptureLocations, Match, Matches, Regex};
+use std::regex::{Cache, CaptureEngine, CaptureLocations, Match, Matches, Regex};
 use std::string::{String, println};
 use std::test::{assert};
 
@@ -147,22 +147,28 @@ fn same_groups(a: &CaptureLocations, b: &CaptureLocations) -> Bool {
 
 // How many searches of `hay` the two regexes were asked, or `None` when one differed: the
 // match and groups from every start, `find_at` beside them, then the walk over every match.
-fn searches(fast: &mut Regex, pike: &mut Regex, hay: &[u8]) -> Option<usize> with Alloc {
+fn searches(
+    fast: &Regex,
+    cf: &mut Cache,
+    pike: &Regex,
+    cp: &mut Cache,
+    hay: &[u8],
+) -> Option<usize> with Alloc {
     let lf: CaptureLocations = fast.capture_locations();
     let lp: CaptureLocations = pike.capture_locations();
     let n: usize = 0;
     for start in 0..hay.len() +% 1 {
-        let want = pike.captures_read_at(&mut lp, hay, start);
-        let got = fast.captures_read_at(&mut lf, hay, start);
+        let want = pike.captures_read_at(cp, &mut lp, hay, start);
+        let got = fast.captures_read_at(cf, &mut lf, hay, start);
         if !same_span(got, want) || !same_groups(&lf, &lp) { return None };
-        if !same_span(fast.find_at(hay, start), want) { return None };
+        if !same_span(fast.find_at(cf, hay, start), want) { return None };
         n +%= 1;
     }
     let wf = Matches::new();
     let wp = Matches::new();
     loop {
-        let want = wp.next_captures(pike, hay, &mut lp);
-        let got = wf.next_captures(fast, hay, &mut lf);
+        let want = wp.next_captures(pike, cp, hay, &mut lp);
+        let got = wf.next_captures(fast, cf, hay, &mut lf);
         if !same_span(got, want) || !same_groups(&lf, &lp) { return None };
         n +%= 1;
         if want.is_none() { break };
@@ -194,7 +200,11 @@ fn agrees(pattern: &[u8], engine: CaptureEngine, hays: &[&[u8]]) -> Bool with Al
         _ => false,
     };
     if !same_engine { return false };
-    for i in 0..hays.len() { if searches(&mut fast, &mut pike, hays[i]).is_none() { return false } }
+    let cf = fast.cache();
+    let cp = pike.cache();
+    for i in 0..hays.len() {
+        if searches(&fast, &mut cf, &pike, &mut cp, hays[i]).is_none() { return false }
+    }
     true
 }
 
@@ -244,6 +254,8 @@ fn main() with Alloc, Panic, Stdout, Env {
         if !wide { p.extend_from_bytes(b"(?-u)") };
         if k % 4 < 2 { fields(&mut g, &mut p) } else { alternation(&mut g, &mut p, 2) };
         let (fast, pike) = both(p.as_bytes());
+        let cf = fast.cache();
+        let cp = pike.cache();
         patterns +%= 1;
         match fast.capture_engine() {
             OnePassDfa => onepass +%= 1,
@@ -252,7 +264,7 @@ fn main() with Alloc, Panic, Stdout, Env {
         for _ in 0..if big { 8 } else { 1 } {
             let h: Buf<u8> = Buf::new();
             haystack(&mut g, &mut h, wide);
-            match searches(&mut fast, &mut pike, h.as_bytes()) {
+            match searches(&fast, &mut cf, &pike, &mut cp, h.as_bytes()) {
                 Some(n) => asked +%= n,
                 None => {
                     bad +%= 1;
