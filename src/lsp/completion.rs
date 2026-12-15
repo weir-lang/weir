@@ -616,14 +616,23 @@ fn has_recv(m: &Node) -> bool {
     m.child_node(K::Recv).is_some()
 }
 
-/// The methods of trait node `n` that take `self`: its required and its provided ones.
+/// The methods of trait node `n` that `keep` keeps: its required and its provided ones.
 fn trait_methods<'u, 'a>(
     unit: &'u Unit<'a>,
     n: &'u Node,
+    keep: impl Fn(&Node) -> bool + 'u,
 ) -> impl Iterator<Item = CompletionItem<'a>> + 'u {
     (n.child_nodes())
-        .filter(|m| matches!(m.kind, K::TraitMethod | K::ImplMethod) && has_recv(m))
+        .filter(move |m| matches!(m.kind, K::TraitMethod | K::ImplMethod) && keep(m))
         .filter_map(|m| member(m, unit.src()))
+}
+
+/// The associated consts of trait node `n`.
+fn trait_consts<'u, 'a>(
+    unit: &'u Unit<'a>,
+    n: &'u Node,
+) -> impl Iterator<Item = CompletionItem<'a>> + 'u {
+    (n.child_nodes_of(K::Const)).filter_map(|c| member(c, unit.src()))
 }
 
 /// The fields of struct `n` that `unit`'s readers reach.
@@ -644,7 +653,7 @@ fn members<'u, 'a>(typer: &Typer<'u, 'a>, ty: &Ty<'u>) -> Vec<CompletionItem<'a>
         match s {
             Source::Fields(i, n) => out.extend(fields(&units[i], n)),
             Source::Impl(i, n) => out.extend(impl_methods(&units[i], n, has_recv)),
-            Source::Trait(i, n) => out.extend(trait_methods(&units[i], n)),
+            Source::Trait(i, n) => out.extend(trait_methods(&units[i], n, has_recv)),
         }
     }
     out
@@ -780,9 +789,16 @@ fn path_items<'a>(typer: &Typer<'_, 'a>, segments: &[&'a str]) -> Vec<Completion
         _ => {}
     }
     for s in typer.sources(&ty) {
-        if let Source::Impl(i, n) = s {
-            out.extend(impl_methods(&units[i], n, |m| !has_recv(m)));
-            out.extend(impl_consts(&units[i], n));
+        match s {
+            Source::Impl(i, n) => {
+                out.extend(impl_methods(&units[i], n, |m| !has_recv(m)));
+                out.extend(impl_consts(&units[i], n));
+            }
+            Source::Trait(i, n) => {
+                out.extend(trait_methods(&units[i], n, |m| !has_recv(m)));
+                out.extend(trait_consts(&units[i], n));
+            }
+            Source::Fields(..) => {}
         }
     }
     out

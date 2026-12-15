@@ -4812,6 +4812,238 @@ fn completion_types_receivers_by_their_declarations() {
     assert_eq!(id.detail, "fn id(&self) -> Int");
 }
 
+/// Derived trait impls (`impl Tr for T = H;`) and provided trait methods (both user-defined and
+/// std's `Iterator` / `LendBytes`) show up on values and type paths and type-check across chains.
+#[test]
+fn completion_offers_derived_and_provided_trait_methods() {
+    use lsp::completion::complete;
+    let labels = |buf: &str| -> Vec<String> {
+        let (src, at) = cursor(buf);
+        complete(None, &src, at)
+            .into_iter()
+            .map(|i| i.label.to_string())
+            .collect()
+    };
+
+    // Derived impls on a user struct (`Eq`, `Clone`) and chaining through `.clone()`.
+    let derived = "\
+use std::clone::{Clone, CopyClone};
+use std::cmp::{DeriveEq, Eq};
+
+struct Point: copy {
+    x: Int,
+    y: Int,
+}
+
+impl Eq for Point = DeriveEq;
+impl Clone for Point = CopyClone;
+
+fn f(p: Point) {
+    p.$0
+}
+";
+    assert_eq!(labels(derived), vec!["x", "y", "eq", "clone"]);
+    assert_eq!(
+        labels(&derived.replace("p.$0", "p.clone().$0")),
+        vec!["x", "y", "eq", "clone"]
+    );
+
+    // Derived impls in std modules (including qualified `impl debug::Debug for Level = DeriveDebug;`)
+    // and on built-in scalars (`impl Clone for Int = CopyClone;`).
+    let std_derived = "\
+use std::log::{Level};
+
+fn f(l: Level) {
+    l.$0
+}
+";
+    let lvl = labels(std_derived);
+    for m in ["as_str", "eq", "cmp", "debug"] {
+        assert!(lvl.iter().any(|l| l == m), "missing `{m}` in {lvl:?}");
+    }
+    let int_labels = labels("fn f(n: Int) {\n    n.$0\n}\n");
+    assert!(
+        int_labels.iter().any(|l| l == "clone"),
+        "missing `clone` in {int_labels:?}"
+    );
+
+    // Derived impl with a receiver-less method (`std::codec::Decode::decode` for `std::error::ErrorKind`).
+    let decode_path = "\
+use std::error::{ErrorKind};
+
+fn f() {
+    ErrorKind::$0
+}
+";
+    let ek = labels(decode_path);
+    assert!(
+        ek.iter().any(|l| l == "decode"),
+        "missing `decode` in {ek:?}"
+    );
+
+    // Provided methods (with and without receiver), default associated consts, and chaining
+    // through a static provided method (`Gauge::unit().`).
+    let provided = "\
+trait Metric {
+    const SCALE: Int = 10;
+    fn raw(&self) -> Int;
+    fn scaled(&self) -> Int {
+        self.raw()
+    }
+    fn zero() -> Self;
+    fn unit() -> Self {
+        Self::zero()
+    }
+}
+
+struct Gauge {
+    v: Int,
+}
+
+impl Metric for Gauge {
+    fn raw(&self) -> Int {
+        self.v
+    }
+    fn zero() -> Self {
+        Gauge { v: 0 }
+    }
+}
+
+fn f(g: Gauge) {
+    g.$0
+}
+";
+    assert_eq!(labels(provided), vec!["v", "raw", "scaled"]);
+    assert_eq!(
+        labels(&provided.replace("g.$0", "Gauge::$0")),
+        vec!["zero", "unit", "SCALE"]
+    );
+    assert_eq!(
+        labels(&provided.replace("g.$0", "Gauge::unit().$0")),
+        vec!["v", "raw", "scaled"]
+    );
+
+    // A named generic impl (`impl H<T> Tr for T`) is a template, not an impl for a struct `T`.
+    let named_template = "\
+trait Ping {
+    fn ping(&self) -> Int;
+}
+
+impl AutoPing<T> Ping for T {
+    fn ping(&self) -> Int {
+        0
+    }
+}
+
+struct T {
+    a: Int,
+}
+
+fn f(x: T) {
+    x.$0
+}
+";
+    assert_eq!(labels(named_template), vec!["a"]);
+
+    // `std::iter::Iterator` provided adapters and consumers, including chaining `.map(...)` and
+    // `.collect()` into `Buf`.
+    let iter_chain = "\
+use std::buf::{Buf};
+
+fn f(v: Buf<Int>) {
+    v.iter().$0
+}
+";
+    let it = labels(iter_chain);
+    for m in [
+        "next",
+        "next_back",
+        "len",
+        "map",
+        "filter",
+        "copied",
+        "fold",
+        "collect",
+        "sum",
+        "rev",
+    ] {
+        assert!(it.iter().any(|l| l == m), "missing `{m}` in {it:?}");
+    }
+    let mapped = labels(&iter_chain.replace("v.iter().$0", "v.iter().map(|x| x).$0"));
+    for m in ["next", "filter", "collect", "sum"] {
+        assert!(mapped.iter().any(|l| l == m), "missing `{m}` in {mapped:?}");
+    }
+    let collected = labels(&iter_chain.replace("v.iter().$0", "v.iter().collect().$0"));
+    for m in ["push", "pop", "iter"] {
+        assert!(
+            collected.iter().any(|l| l == m),
+            "missing `{m}` in {collected:?}"
+        );
+    }
+
+    // A private trait of another module (`std::bytes::Width` for `f64`) does not leak.
+    let f64_path = labels("fn f() {\n    f64::$0\n}\n");
+    assert!(
+        !f64_path.iter().any(|l| l == "format"),
+        "private trait method `format` leaked into {f64_path:?}"
+    );
+
+    // Across modules: a private trait in another module does not leak required or provided
+    // methods, while a derived impl naming its trait through a module alias (`use std::debug as
+    // dbg;`) does resolve.
+    let dir = Scratch::new("lsp-trait-vis-alias");
+    let write = |path: &str, text: &str| std::fs::write(dir.join(path), text).expect(path);
+    write("weir.pkg", "package demo\n");
+    write(
+        "kinds.weir",
+        "\
+use std::debug as dbg;
+use std::debug::{DeriveDebug};
+
+trait Hidden {
+    fn secret(&self) -> Int;
+    fn sneaky(&self) -> Int {
+        self.secret()
+    }
+}
+
+pub struct Item {
+    pub id: Int,
+}
+
+impl Hidden for Item {
+    fn secret(&self) -> Int {
+        self.id
+    }
+}
+
+impl dbg::Debug for Item = DeriveDebug;
+",
+    );
+    let main =
+        "use kinds::{Item};\n\nfn main() -> Int {\n    let x = Item { id: 1 };\n    x.id\n}\n";
+    let main_path = dir.join("main.weir");
+    write("main.weir", main);
+    let opts = weir::surface::LoadOptions {
+        headers: true,
+        library: false,
+        std: weir::surface::StdLoad::Whole,
+        partial: weir::surface::Partial::Kept,
+    };
+    let an = Analysis::load(main_path.to_str().expect("a path"), main, &FsLoader, opts);
+    let checked = lsp::completion::Checked {
+        an: &an,
+        file: an.entry_file(),
+        watch: None,
+    };
+    let (src, at) = cursor(&main.replace("x.id", "x.$0"));
+    let item_labels: Vec<String> = complete(Some(&checked), &src, at)
+        .into_iter()
+        .map(|i| i.label.to_string())
+        .collect();
+    assert_eq!(item_labels, vec!["id", "debug"]);
+}
+
 /// A chain of locals each initialized by the one before is followed a bounded number of links:
 /// a long one neither overflows the stack nor completes, a short one completes.
 #[test]
@@ -5514,8 +5746,11 @@ fn completion_over_example_prefixes_offers_one_type() {
         let tokens = n.tokens().filter(|t| t.kind == TokenKind::Ident);
         tokens.map(|t| t.text(src)).collect()
     }
-    // Each type's, effect's and trait's members as file `src` of module `module` declares them.
-    fn declared(module: &str, src: &str, into: &mut Members) {
+    // Each type's, effect's and trait's members as file `src` of module `module` declares them,
+    // and each `(type, trait)` edge from its trait impls so derived and provided trait methods
+    // count as members of the implementing type.
+    type ImplEdges = Vec<((String, String), (String, String))>;
+    fn declared(module: &str, src: &str, into: &mut Members, impls: &mut ImplEdges) {
         let (root, _) = weir::surface::parse::parse(weir::syntax::FileId::ENTRY, src);
         let own: HashSet<&str> = (root.child_nodes())
             .filter(|n| matches!(n.kind, K::Struct | K::Enum | K::Trait | K::Effect))
@@ -5560,15 +5795,52 @@ fn completion_over_example_prefixes_offers_one_type() {
             Some((m, item)) => (m.clone(), item.to_string()),
             None => (String::new(), name.to_string()),
         };
+        let path_key = |segs: &[&str]| -> Option<(String, String)> {
+            let (&last, head) = segs.split_last()?;
+            if head.is_empty() {
+                return Some(key(last));
+            }
+            let m = match imports.get(head[0]) {
+                Some((base, item)) => {
+                    let mut out = if base.is_empty() {
+                        item.to_string()
+                    } else {
+                        format!("{base}::{item}")
+                    };
+                    for seg in &head[1..] {
+                        out.push_str("::");
+                        out.push_str(seg);
+                    }
+                    out
+                }
+                None => {
+                    let mut m: Vec<&str> = head.to_vec();
+                    if module.starts_with("std::") && m.first() != Some(&"std") {
+                        m.insert(0, "std");
+                    }
+                    m.join("::")
+                }
+            };
+            Some((m, last.to_string()))
+        };
         for n in root.child_nodes() {
-            let (owner, kinds) = match n.kind {
-                K::Struct | K::Effect | K::Trait => {
+            let (owner, kinds): ((String, String), &[K]) = match n.kind {
+                K::Struct | K::Effect => {
                     let Some(name) = idents(n, src).first().copied() else {
                         continue;
                     };
-                    (key(name), [K::Param, K::Op, K::TraitMethod])
+                    (key(name), &[K::Param, K::Op])
+                }
+                K::Trait => {
+                    let Some(name) = idents(n, src).first().copied() else {
+                        continue;
+                    };
+                    (key(name), &[K::TraitMethod, K::ImplMethod])
                 }
                 K::Impl => {
+                    if n.child_node(K::ImplName).is_some() {
+                        continue;
+                    }
                     let Some(ty) = n.child_node(K::Ty) else {
                         continue;
                     };
@@ -5585,7 +5857,15 @@ fn completion_over_example_prefixes_offers_one_type() {
                     {
                         continue;
                     }
-                    (key(name), [K::ImplMethod; 3])
+                    let owner = key(name);
+                    if let Some(qn) = n
+                        .child_node(K::ImplTrait)
+                        .and_then(|t| t.child_node(K::QualName))
+                        && let Some(tr) = path_key(&idents(qn, src))
+                    {
+                        impls.push((owner.clone(), tr));
+                    }
+                    (owner, &[K::ImplMethod])
                 }
                 _ => continue,
             };
@@ -5596,9 +5876,10 @@ fn completion_over_example_prefixes_offers_one_type() {
         }
     }
     let mut std_members = Members::new();
+    let mut std_impls = ImplEdges::new();
     for (file, text) in weir::stdlib::FILES {
         if let Some(m) = file.strip_suffix(".weir") {
-            declared(&format!("std::{m}"), text, &mut std_members);
+            declared(&format!("std::{m}"), text, &mut std_members, &mut std_impls);
         }
     }
     let prelude = Analysis::new("prelude.w", "");
@@ -5620,7 +5901,13 @@ fn completion_over_example_prefixes_offers_one_type() {
     for path in &files {
         let src = std::fs::read_to_string(path).expect("an example");
         let mut members = std_members.clone();
-        declared("self", &src, &mut members);
+        let mut impls = std_impls.clone();
+        declared("self", &src, &mut members, &mut impls);
+        for (owner, tr) in &impls {
+            if let Some(ms) = members.get(tr).cloned() {
+                members.entry(owner.clone()).or_default().extend(ms);
+            }
+        }
         let b = src.as_bytes();
         let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
         let mut idents = 0;

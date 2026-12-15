@@ -418,14 +418,22 @@ impl<'u, 'a: 'u> Typer<'u, 'a> {
         typer
     }
 
-    /// The module unit `from` names `path` (through an alias of the buffer's `use`s).
+    /// The module unit `from` names `path` (through an alias of its `use`s).
     fn module(&self, from: usize, path: &[&str]) -> Option<usize> {
         match from {
             0 => {
                 let path = units::unaliased(self.uses, path.to_vec());
                 units::module_of(self.program, self.units, 0, &path)
             }
-            _ => units::module_of(self.program, self.units, from, path),
+            _ => {
+                let (&first, rest) = path.split_first()?;
+                let u = &self.units[from];
+                if let Some(mut base) = units::module_alias(u.root(), u.src(), first) {
+                    base.extend_from_slice(rest);
+                    return units::module_of(self.program, self.units, from, &base);
+                }
+                units::module_of(self.program, self.units, from, path)
+            }
         }
     }
 
@@ -555,8 +563,19 @@ impl<'u, 'a: 'u> Typer<'u, 'a> {
         self.resolve(i, &idents(ty, src))
     }
 
+    /// The trait that trait `impl` node `imp` of unit `i` implements, if it resolves to one.
+    fn impl_trait(&self, i: usize, imp: &Node) -> Option<(usize, &'u Node)> {
+        let qn = imp.child_node(K::ImplTrait)?.child_node(K::QualName)?;
+        let path = idents(qn, self.units[i].src());
+        match self.resolve(i, &path)? {
+            Decl::Item(ti, t) if t.kind == K::Trait => Some((ti, t)),
+            _ => None,
+        }
+    }
+
     /// Where the members of a value of type `ty` are declared: the struct's fields, then each
-    /// `impl` of the type its declaration's module holds, then those of the others; a trait's
+    /// `impl` of the type its declaration's module holds (and the traits its trait impls
+    /// implement, for derived impls and provided methods), then those of the others; a trait's
     /// methods for its implementor.
     pub(super) fn sources(&self, ty: &Ty<'u>) -> Vec<Source<'u>> {
         let units: &'u [Unit<'a>] = self.units;
@@ -577,12 +596,28 @@ impl<'u, 'a: 'u> Typer<'u, 'a> {
                     .into_iter()
                     .chain((0..units.len()).filter(|&i| Some(i) != home));
                 for i in order {
+                    let mut traits: Vec<(usize, &'u Node)> = Vec::new();
                     for imp in units[i].root().child_nodes_of(K::Impl) {
+                        // A named generic impl (`impl H<T> Tr for T`) is not canonical on its own.
+                        if imp.child_node(K::ImplName).is_some() {
+                            continue;
+                        }
                         let of = self.impl_for(i, imp, name);
                         if of.is_some_and(|d| same((d, name), (*decl, name))) {
+                            let tr = self.impl_trait(i, imp);
+                            // A private trait of another module cannot be called from the buffer.
+                            if tr.is_some_and(|(ti, t)| !units[ti].visible(t)) {
+                                continue;
+                            }
                             out.push(Source::Impl(i, imp));
+                            if let Some((ti, t)) = tr
+                                && !traits.iter().any(|(_, seen)| std::ptr::eq(*seen, t))
+                            {
+                                traits.push((ti, t));
+                            }
                         }
                     }
+                    out.extend(traits.into_iter().map(|(ti, tr)| Source::Trait(ti, tr)));
                 }
                 out
             }
@@ -874,7 +909,8 @@ impl<'u, 'a: 'u> Typer<'u, 'a> {
             && let Some(ty) = self.path_type(owner)
             && let Some((i, m, impl_)) = self.method(&ty, name, false)
         {
-            return self.call(i, m, Some(impl_), None, args, depth);
+            let self_ty = (impl_.kind == K::Trait).then_some(ty);
+            return self.call(i, m, Some(impl_), self_ty, args, depth);
         }
         self.variant(path)
     }
