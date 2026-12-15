@@ -1,0 +1,80 @@
+// `weir build --cost-report` over calls and results (tests/cli/cost_report.rs
+// `cost_report_goldens`): the first call a verdict cannot follow, met before or after a
+// suspending start; results returned in memory, from a plain function, a suspending one and an
+// exported extern, each at the line its block ends on; an argument a start passes in memory.
+extern "C" fn labs(x: i64) -> i64 with {} link "labs" {
+    if x < 0 { 0 -% x } else { x }
+}
+
+extern "C" fn llabs(x: i64) -> i64 with {} link "llabs" {
+    if x < 0 { 0 -% x } else { x }
+}
+
+extern "C" fn mk(x: u8) -> [u8; 128] with {} {
+    let y = x +% 1;
+    if y == 0 {
+        [1; 128]
+    } else {
+        [y; 128]
+    }
+}
+
+effect Note {
+    once fn note(x: i64);
+}
+
+handler Keep for Note with Alloc {
+    once fn note(_x) cont k {
+        let r = resume k(());
+        r
+    }
+}
+
+fn h0(x: i64) -> i64 {
+    x +% 1
+}
+
+fn h1(x: i64) -> i64 {
+    llabs(x)
+}
+
+fn hot(n: i64) with Note {
+    note(n)
+}
+
+fn make(n: u8) -> [u8; 128] {
+    let a: [u8; 128] = [n; 128];
+    if n == 3 {
+        return [1; 128]
+    };
+    a
+}
+
+fn early(n: u8) -> [u8; 128] with Note {
+    note(n.wrap::<i64>());
+    if n == 3 {
+        return [1; 128]
+    };
+    [n; 128]
+}
+
+fn first(big: [u8; 128], n: u8) with Note {
+    for i in 0..n {
+        note((big[0] +% i).wrap::<i64>())
+    }
+}
+
+fn main() -> i64 with Alloc {
+    let s = 0;
+    if s == 0 {
+        s = h0(s);
+        s = h1(s)
+    };
+    with Keep {
+        s = labs(s);
+        hot(s);
+        first(make(2), 2);
+        s = s +% early(4)[0].wrap::<i64>()
+    };
+    s +% mk(3)[0].wrap::<i64>()
+}

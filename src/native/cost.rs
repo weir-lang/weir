@@ -922,11 +922,11 @@ fn definitions(f: &MirFn) -> HashMap<u32, Vec<&Stmt>> {
     out
 }
 
-/// The allocator a frame chunk's backing pair names (R-FrameAlloc): the root's heap, an
-/// arena, a pool, a user handler's `alloc`, or a backing read at run time.
+/// The allocator a frame chunk's backing pair names (R-FrameAlloc): an arena, a pool, a user
+/// handler's `alloc`, or a backing read at run time. The root's frames are heap frames, never
+/// chunks, so no chunk names its backing.
 fn backing_of(backing: &Operand, units: &[Unit], index: &HashMap<&str, usize>) -> String {
     match backing {
-        Operand::RtAddr(RtFn::RootBacking) => "the root heap".into(),
         Operand::RtAddr(RtFn::ArenaBacking) => "an arena".into(),
         Operand::RtAddr(RtFn::PoolBacking) => "a pool".into(),
         Operand::FnAddr(sym) => match index.get(sym.as_str()).map(|&j| &units[j]) {
@@ -977,7 +977,6 @@ fn frame_backing(
     };
     let mut seen = HashSet::new();
     let mut cur = match frame {
-        Operand::Addr(p) => return local_place(p.local.0),
         Operand::Place(p) if p.proj.is_empty() => p.local.0,
         _ => return ("unknown".into(), None),
     };
@@ -993,7 +992,6 @@ fn frame_backing(
         for d in ds {
             let r = match d {
                 Stmt::Assign(_, Rvalue::AddrOf(p)) => local_place(p.local.0),
-                Stmt::Assign(_, Rvalue::Use(Operand::Addr(p))) => local_place(p.local.0),
                 Stmt::Assign(_, Rvalue::HeapAllocFrame(_)) => {
                     let (asked, by) = pool_asked(size);
                     (format!("{asked} of {by}, per call"), Some(true))
@@ -1063,7 +1061,6 @@ fn block_moves(prog: &MirProgram, f: &MirFn, sources: &SourceMap, vec_mem: bool)
             }
             Stmt::MemMove { len, .. } => {
                 let n = match len {
-                    Operand::Int(n) => usize::try_from(*n).ok(),
                     Operand::Fixed(_, n) => usize::try_from(*n).ok(),
                     _ => None,
                 };

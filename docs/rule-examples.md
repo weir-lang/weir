@@ -642,21 +642,21 @@ error[R-Kinds]: bitcopy `C` must be `forget` with no drop glue
 
 ## R-Linear
 
-From tests/surface/reject/R-project-temporary-linear.weir.
+From tests/surface/reject/R-discard-unbounded-param.weir.
 
 ```weir
-// Projecting `v` out of a linear temporary consumes it only in part
-struct L: linear { v: Int }
-fn make() -> L { L { v: 1 } }
-fn main() -> Int { make().v }
+fn f<T>(x: T) { discard x }
+
+fn main() { f(1) }
 ```
 
 ```text
-error[R-Linear]: projecting `v` out of a temporary `L` consumes it only in part
- --> example.weir:4:20
+error[R-Linear]: `discard` would abandon the continuations `x: T` may hold
+ --> example.weir:1:17
   |
-4 | fn main() -> Int { make().v }
-  |                    ^^^^^^^^
+1 | fn f<T>(x: T) { discard x }
+  |                 ^^^^^^^^^
+  = a `Cont` is consumed only by `resume`/`cancel`, a `Queue` only by `drop_empty`
 ```
 
 ## R-Loan

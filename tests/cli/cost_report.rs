@@ -1,7 +1,9 @@
 //! `weir build --cost-report[=json]` (docs/commands.md "weir build"): the own facts of the units
-//! the program's own files declare, against goldens over three programs (a blocking one with
-//! bounded buffers, an evented server whose units suspend in frames, a user `Alloc` handler);
-//! the IR unchanged by the flag; the JSON form carrying the text's numbers; the `allocates`
+//! the program's own files declare, against goldens over seven programs (a blocking one with
+//! bounded buffers, an evented server whose units suspend in frames, a user `Alloc` handler,
+//! frames the program's own code starts, calls and results in memory, nested handlers, vectors
+//! crossing calls), those units listed first; the IR unchanged by the flag; the JSON form
+//! carrying the text's numbers and totals that sum its units' facts; the `allocates`
 //! verdict of a function that allocates nothing until a `Buf::push` is added, of a performer
 //! whose drive-run clause allocates, and of a call of a linked extern; and the instance count
 //! of a std method. A module of tests/cli.rs.
@@ -13,17 +15,46 @@ use weir::json::Json;
 use super::common::{Scratch, blessing};
 use super::{ROOT, weir_in};
 
-/// The programs and their goldens: wc's one blocking loop over bounded buffers, the evented
-/// server's suspending frames, and allocation sites resolved to a user handler.
-const PROGRAMS: [(&str, &str); 3] = [
-    ("examples/wc.weir", "tests/cli/cost-report-wc.txt"),
+/// The programs, their goldens and the keys each golden keeps: wc's one blocking loop over
+/// bounded buffers, the evented server's suspending frames, allocation sites resolved to a user
+/// handler, the frames and block moves of a program with no std unit, calls an `allocates`
+/// verdict cannot follow and results in memory, handler tuples nested past the depth a name
+/// shows, and vectors that std's `Cpu`-specialised kernels make cross calls in memory.
+const PROGRAMS: [(&str, &str, &[&str]); 7] = [
+    (
+        "examples/wc.weir",
+        "tests/cli/cost-report-wc.txt",
+        &GOLDEN_KEYS,
+    ),
     (
         "examples/http/evented.weir",
         "tests/cli/cost-report-evented.txt",
+        &GOLDEN_KEYS,
     ),
     (
         "tests/cli/cost-report-alloc.weir",
         "tests/cli/cost-report-alloc.txt",
+        &GOLDEN_KEYS,
+    ),
+    (
+        "tests/cli/cost-report-frames.w",
+        "tests/cli/cost-report-frames.txt",
+        &OWN_KEYS,
+    ),
+    (
+        "tests/cli/cost-report-calls.weir",
+        "tests/cli/cost-report-calls.txt",
+        &OWN_KEYS,
+    ),
+    (
+        "tests/cli/cost-report-depth.weir",
+        "tests/cli/cost-report-depth.txt",
+        &GOLDEN_KEYS,
+    ),
+    (
+        "tests/cli/cost-report-vec.weir",
+        "tests/cli/cost-report-vec.txt",
+        &GOLDEN_KEYS,
     ),
 ];
 
@@ -48,6 +79,25 @@ const GOLDEN_KEYS: [&str; 8] = [
     "bounds-check:",
     "copies:",
     "copy:",
+];
+
+/// The keys of a golden over a program that reaches no std or prelude unit: beside its own
+/// facts, the facts that depend on the units it reaches and starts, which are its own too, so
+/// only a change to the compiler moves them (a frame's bytes show in its starts' blocks and
+/// chunks).
+const OWN_KEYS: [&str; 12] = [
+    "kind:",
+    "allocates:",
+    "suspends:",
+    "frame-start:",
+    "allocs:",
+    "alloc:",
+    "allocs-reached:",
+    "bounds:",
+    "bounds-check:",
+    "copies:",
+    "copy:",
+    "instances:",
 ];
 
 /// `weir build --emit-llvm -o <scratch>/<ll> <flags> <program>` run at the repository's root:
@@ -153,18 +203,25 @@ fn int(j: &Json, key: &str) -> i64 {
 }
 
 /// The own facts of the units each program's own files declare are its golden (`WEIR_BLESS=1`
-/// rewrites it): the header, then each unit's first line, kind, verdict, allocation sites,
-/// bounds checks and copies, std sites without their line numbers.
+/// rewrites it): the header, then each unit's first line and the lines of the program's keys,
+/// std sites without their line numbers. Those units come first: the program is named by a
+/// relative path, which sorts after `<std>`, so only the report's own-files-first order puts
+/// them there.
 #[test]
 fn cost_report_goldens() {
     let dir = Scratch::new("cost-report");
-    for (program, golden) in PROGRAMS {
+    for (program, golden, keys) in PROGRAMS {
         let report = json(dir.path(), program);
         let names: Vec<&str> = own_units(&report).into_iter().map(name).collect();
         let (_, text, _) = build(dir.path(), program, "t.ll", &["--cost-report"]);
+        let first = text.lines().nth(1).expect("a unit");
+        assert!(
+            names.iter().any(|n| first.starts_with(&format!("{n}: "))),
+            "{program}: the first unit is not the program's own: {first}"
+        );
         let header = text.lines().next().expect("a header");
         let got = std::iter::once(header)
-            .chain(lines_of(&text, &names, &GOLDEN_KEYS))
+            .chain(lines_of(&text, &names, keys))
             .map(|l| without_std_lines(l) + "\n")
             .collect::<String>();
         let at = Path::new(ROOT).join(golden);
@@ -194,17 +251,19 @@ fn cost_report_leaves_the_ir_alone() {
 }
 
 /// The JSON form carries the text's numbers: per unit its kind, frame bytes, allocation sites,
-/// retained and proved bounds and copies, and the totals.
+/// retained and proved bounds and copies, and the totals, each the sum of its units' facts.
 #[test]
 fn cost_report_json_matches_text() {
     let dir = Scratch::new("cost-report-json");
-    for (program, _) in PROGRAMS {
+    for (program, _, _) in PROGRAMS {
         let report = json(dir.path(), program);
         let (_, text, _) = build(dir.path(), program, "t.ll", &["--cost-report"]);
         let units = report
             .get("functions")
             .and_then(Json::as_arr)
             .expect("functions");
+        // Suspending units, allocation sites, retained and proved checks, block moves.
+        let mut sums = [0i64; 5];
         for f in units {
             let n = name(f);
             let kind = f.get("kind").and_then(Json::as_str).expect("a kind");
@@ -226,6 +285,17 @@ fn cost_report_json_matches_text() {
                 .and_then(Json::as_arr)
                 .expect("copies")
                 .len();
+            let proved = int(bounds, "proved");
+            let frame = f.get("frame").filter(|fr| **fr != Json::Null);
+            for (sum, n) in sums.iter_mut().zip([
+                i64::from(frame.is_some()),
+                allocs as i64,
+                retained,
+                proved,
+                copies as i64,
+            ]) {
+                *sum += n;
+            }
             let verdict = f.get("allocates").expect("a verdict");
             let allocates = match verdict.get("verdict").and_then(Json::as_str) {
                 Some("unknown") => {
@@ -239,13 +309,10 @@ fn cost_report_json_matches_text() {
                 format!("{n} kind: {kind}"),
                 format!("{n} allocates: {allocates}"),
                 format!("{n} allocs: {allocs}"),
-                format!(
-                    "{n} bounds: {retained} retained, {} proved",
-                    int(bounds, "proved")
-                ),
+                format!("{n} bounds: {retained} retained, {proved} proved"),
                 format!("{n} copies: {copies}"),
             ];
-            if let Some(fr) = f.get("frame").filter(|fr| **fr != Json::Null) {
+            if let Some(fr) = frame {
                 let (bytes, align) = (int(fr, "bytes"), int(fr, "align"));
                 want.push(format!("{n} frame: {bytes} bytes, align {align}"));
             }
@@ -269,6 +336,16 @@ fn cost_report_json_matches_text() {
         );
         assert_eq!(text.lines().last(), Some(&totals[..]), "{program}");
         assert_eq!(units.len() as i64, int(t, "instances"), "{program}");
+        let keys = [
+            "suspending",
+            "alloc_sites",
+            "retained_checks",
+            "proved_checks",
+            "copies",
+        ];
+        for (key, sum) in keys.into_iter().zip(sums) {
+            assert_eq!(int(t, key), sum, "{program}: `{key}` is not its units' sum");
+        }
     }
 }
 

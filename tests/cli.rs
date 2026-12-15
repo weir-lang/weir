@@ -4886,7 +4886,8 @@ fn ensures_on_a_picked_view_suggests_the_count_first() {
 
 /// A linear type's obligation is its module's (R-Linear clause 3, surface.md §11 "Linear
 /// types"): a user file's `discard` of a `std::fs` `Writer`, and its `..` taking one apart, each
-/// name the module and the consuming method; a type parameter's tells generic code what to do.
+/// name the module and the consuming method; a type parameter's tells generic code what to do,
+/// naming the parameter it discards, or the `T` an `Option<T>` may hold.
 #[test]
 fn discard_linear_outside_module_names_module_and_consumer() {
     let case = |n: &str| format!("{ROOT}/tests/surface/reject/{n}.weir");
@@ -4910,9 +4911,44 @@ fn discard_linear_outside_module_names_module_and_consumer() {
     let path = case("R-discard-linear-generic");
     let (code, _, err) = weir_in(Path::new(ROOT), &["check", "--format", "short", &path]);
     assert_eq!(code, 1, "{err}");
-    assert!(
-        err.contains("take a consumer `fn(T)` from the caller"),
-        "{err}"
+    let tail = "and `T` may be any linear type, which only the module declaring it may discard \
+                (R-Linear clause 3): hand the value on, or take a consumer `fn(T)` from the caller";
+    assert_eq!(
+        err,
+        format!(
+            "{path}:4:32: error[S-Name]: `discard` abandons `x: T`, {tail}\n\
+             {path}:7:41: error[S-Name]: `discard` abandons the `T` that `o: Option<T>` may \
+             hold, {tail}\n"
+        )
+    );
+}
+
+/// Outside the module declaring a struct with drop glue, binding its field by value names the
+/// struct, its module and its consuming method (W-Move clause 3, surface.md §5 "Patterns"); a
+/// field of a struct with no glue, read in place inside one whose glue keeps it whole, names
+/// that glue instead of the inner struct's module.
+#[test]
+fn take_apart_refusal_names_the_struct_with_glue() {
+    let case = |n: &str| format!("{ROOT}/tests/surface/reject/{n}.weir");
+    let path = case("R-take-apart-glue-foreign");
+    let (code, _, err) = weir_in(Path::new(ROOT), &["check", "--format", "short", &path]);
+    assert_eq!(code, 1, "{err}");
+    let msg = "error[S-Match]: binding field `part` by value would take `Sealed` apart, which runs \
+               no drop glue for it, and only module `vault::seal`, declaring it, may: match on a \
+               borrow (`match &e`) to bind it, or consume it with its method `open`";
+    assert_eq!(
+        err,
+        format!("{path}:5:18: {msg}\n{path}:12:18: {msg}\n{path}:19:23: {msg}\n")
+    );
+    let path = case("R-take-apart-glue-kept-nested");
+    let (code, _, err) = weir_in(Path::new(ROOT), &["check", "--format", "short", &path]);
+    assert_eq!(code, 1, "{err}");
+    assert_eq!(
+        err,
+        format!(
+            "{path}:6:32: error[S-Match]: binding field `t` by value would move it out of its \
+             struct, whose drop glue keeps it whole: match on a borrow (`match &e`) to bind it\n"
+        )
     );
 }
 
@@ -7059,6 +7095,29 @@ fn build_reports_instance_blowup() {
     let (code, _, err) = run("blowup.weir", &src, &[&ll[..], &["--instances"]].concat());
     assert_eq!(code, 0, "{err}");
     assert!(err.contains("instances: `a0` 1\n"), "{err}");
+}
+
+/// The note is for an item past `INSTANCE_NOTE` (64): one at exactly 64 gets none.
+#[test]
+fn build_instance_note_starts_past_64() {
+    let src = include_str!("cli/instances-at-note-line.weir");
+    let ll = ["build", "--emit-llvm", "-o", "out.ll"];
+    let (code, _, err) = run("at64.weir", src, &[&ll[..], &["--instances"]].concat());
+    assert_eq!(code, 0, "{err}");
+    assert!(err.contains("instances: `a6` 64\n"), "{err}");
+    let (code, _, err) = run("at64.weir", src, &ll);
+    assert_eq!((code, err.as_str()), (0, ""));
+}
+
+/// An arena moved through a by-value call keeps its region: `rda`, borrowing it before and
+/// after the move, is one native instance.
+#[test]
+fn build_instances_arena_moved_through_call_is_one_region() {
+    let src = include_str!("cli/instances-arena-moved-through-call.w");
+    let args = ["build", "--emit-llvm", "-o", "out.ll", "--instances"];
+    let (code, _, err) = run("moved.w", src, &args);
+    assert_eq!(code, 0, "{err}");
+    assert!(err.contains("instances: `rda` 1\n"), "{err}");
 }
 
 /// The note counts what a `dyn` parameter folds: a generic instantiated at 125 choices of type
@@ -18282,7 +18341,7 @@ fn holder_pair_refusal_names_no_closure() {
 
 /// A generic callee that writes nothing through an `&mut` it may hand back is named as handing
 /// it back, not as writing through it; a monomorphic wrapper of it writes through it
-/// (decision 13705).
+/// (decision 13705), and so does one handing its `T` to a function parameter of its own.
 #[test]
 fn handed_back_refusal_names_the_hand_back() {
     let src = include_str!("corpus/reject/R-loan-mut-generic-id-handed.w");
@@ -18299,6 +18358,13 @@ fn handed_back_refusal_names_the_hand_back() {
     assert_eq!(code, 1, "{err}");
     assert!(
         err.contains("ended by the call of `g`, which writes through argument 1"),
+        "{err}"
+    );
+    let src = include_str!("cli/handed-back-seen-param.w");
+    let (code, _, err) = run("seen.w", src, &["check", "--format", "short"]);
+    assert_eq!(code, 1, "{err}");
+    assert!(
+        err.contains("ended by the call of `via`, which writes through argument 1"),
         "{err}"
     );
 }

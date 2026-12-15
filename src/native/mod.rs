@@ -581,7 +581,7 @@ pub fn emit_llvm(prog: &Index<'_>, opts: EmitOpts<'_>) -> Result<Emitted, Outsid
             .collect();
     }
     let cost = (mir.cost.take()).map(|c| {
-        let file = opts.sources.name(FileId::ENTRY);
+        let file = opts.sources.name(FileId::USER);
         cost::report(&mir, &c, (opts.sources, opts.isa.cpu_features()), file)
     });
     let pars = std::mem::take(&mut mir.pars);

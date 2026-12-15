@@ -4523,3 +4523,141 @@ what = "^replace match guard a\\.kind == SyntaxKind::ItemAttr with true in Build
 [[exclude]]
 what = "^replace > with >= in Fmt<'a>::attr_run$"
 at = "if k > 0 {"
+
+# Decision 14845, equivalent. `frame_class_size`'s step is `1 << (ilog2(size - 1) - 3)` past 512
+# bytes; `ilog2(size + 1)` differs only at `size` = 2^k - 1, where the class is 2^k by either
+# step (both divide 2^k), and `ilog2(size / 1)` only at `size` = 2^k, a class of 2^k by either.
+# Probe: spikes/triage-2605d1f20/cost/fcs.pl, the function and both mutants over 1..16384
+# (`FRAME_MAX`): "diffs plus=0 div=0"; on the pass's build of 2605d1f20
+# (`WEIR_SCHEMA_MUTANT=186`, `=187`), `weir build --emit-llvm --cost-report` of every examples/,
+# tests/native, tests/cli and tests/corpus/accept program (2,819), report and IR byte-equal to
+# `=0`'s. `nth = 1`: the step's `size - 1`, not its `- 3`.
+[[exclude]]
+what = "^replace - with \\+ in frame_class_size$"
+at = "let step = 1 << ((size - 1).ilog2() - 3);"
+nth = 1
+
+[[exclude]]
+what = "^replace - with / in frame_class_size$"
+at = "let step = 1 << ((size - 1).ilog2() - 3);"
+nth = 1
+
+# Decision 14845, equivalent. Every `RtCall` destination lowering makes is a bare local
+# (`Place::local`: frame.rs's chunk calls, builder.rs's, suspend.rs's), so `definitions`'
+# `p.proj.is_empty()` guard on it to `true` admits no other statement. Probe on the pass's build
+# of 2605d1f20 (`WEIR_SCHEMA_MUTANT=314`): the cost reports and IR of the 2,819 programs above
+# byte-equal to `=0`'s.
+[[exclude]]
+what = "^replace match guard p\\.proj\\.is_empty\\(\\) with true in definitions$"
+at = "Stmt::RtCall { dst: Some(p), .. } if p.proj.is_empty() => p.local.0,"
+
+# Decision 14845, equivalent. Every `Callee::Fn` of a lowered program names an instance in
+# `prog.fns` (the arm above) or a linked extern in `foreign`, so `callees`' guard
+# `foreign.contains(..)` to `true` sends no third kind to the `Extern` arm; and an
+# `Operand::FnAddr` is made in five places (lower.rs `frame_src_of`, drops.rs's glue argument,
+# storage.rs `backing_pair`, slots.rs's two `Use`s), none an aggregate's field, so deleting the
+# `Aggregate` arm names no fewer callees. Probe on the pass's build of 2605d1f20
+# (`WEIR_SCHEMA_MUTANT=303`, `=300`): the cost reports and IR of the 2,819 programs above
+# byte-equal to `=0`'s.
+[[exclude]]
+what = "^replace match guard foreign\\.contains\\(n\\.as_str\\(\\)\\) with true in callees$"
+
+[[exclude]]
+what = "^delete match arm Stmt::Assign\\(_, Rvalue::Aggregate\\(ops\\)\\) in callees$"
+
+# Decision 14845, equivalent. A start's frame operand is always a bare local (frame.rs's two
+# `StepStart`s, slots.rs's two, with.rs's through `addr_of_place`), so `frame_backing`'s guard on
+# it to `true` takes no projected one; a frame-pointer local is assigned only by `ChunkFrame`,
+# `HeapAllocFrame`, `AddrOf`, a bare `Use(Place)` or a frame chunk call, so the `Use(Place)`
+# guard to `true` (the only projected `Use` near frames is the environment chain, never a frame
+# pointer's definition) changes no backing. Probe on the pass's build of 2605d1f20
+# (`WEIR_SCHEMA_MUTANT=331`, `=339`): the cost reports and IR of the 2,819 programs above
+# byte-equal to `=0`'s.
+[[exclude]]
+what = "^replace match guard p\\.proj\\.is_empty\\(\\) with true in frame_backing$"
+at = "Operand::Place(p) if p.proj.is_empty() => p.local.0,"
+
+[[exclude]]
+what = "^replace match guard p\\.proj\\.is_empty\\(\\) with true in frame_backing$"
+at = "Stmt::Assign(_, Rvalue::Use(Operand::Place(p))) if p.proj.is_empty() => {"
+
+# Decision 14845, equivalent. `pass_of` makes a struct `Mem` when any of its fields is, so an
+# aggregate whose destination is not in memory has no field in memory, and `block_moves`' guard
+# `in_mem(dst.ty)` on the `Aggregate` arm to `true` pushes no move. Probe on the pass's build of
+# 2605d1f20 (`WEIR_SCHEMA_MUTANT=357`): the cost reports and IR of the 2,819 programs above
+# byte-equal to `=0`'s.
+[[exclude]]
+what = "^replace match guard in_mem\\(dst\\.ty\\) with true in block_moves$"
+at = "Stmt::Assign(dst, Rvalue::Aggregate(fields)) if in_mem(dst.ty) => {"
+
+# Decision 14846, equivalent. In `moved_owner_region`, `b` is the owner's brand and `c` the
+# binder's region: lowering brands an owner only with `checker_regions[c]` (taken above) or
+# `region_of(c)`, so `b == c` implies `region_of(c) == b` (`== -> !=` on the first changes no
+# `named`), and `named && .. -> ||` differs only for a brand that is neither, which no owner has.
+# Probe on the pass's build of 2605d1f20 (`WEIR_SCHEMA_MUTANT=496`, `=498`): `weir build
+# --emit-llvm` of every examples/, tests/native, tests/cli, tests/corpus/accept and tests/std
+# program (3,220), IR and output byte-equal to `=0`'s.
+[[exclude]]
+what = "^replace == with != in FnBuilder<'c, 'a, 'p>::moved_owner_region$"
+at = "let named = b == c || self.region_of(c) == b;"
+nth = 1
+
+[[exclude]]
+what = "^replace && with \\|\\| in FnBuilder<'c, 'a, 'p>::moved_owner_region$"
+at = "(named && self.owner_bound(ty, b)).then(|| b.to_string())"
+
+# Decision 14846, equivalent. `held_pool_addr` recurses only into fields `home_owner_field`
+# accepts, a struct in the same home, with `HOME := h` substituted, so its guard `h == home`
+# holds whenever it is reached and `-> true` takes no other struct. Probe on the pass's build of
+# 2605d1f20 (`WEIR_SCHEMA_MUTANT=519`): the IR of the 3,220 programs above byte-equal to `=0`'s.
+[[exclude]]
+what = "^replace match guard h == home with true in FnBuilder<'c, 'a, 'p>::held_pool_addr$"
+
+# Decision 14846, equivalent. `lower_match`'s owner field taken out of a struct keeps the struct's
+# home where `strukt.is_some() && owner_bound`; `||` differs only for a struct value whose home is
+# unbound (every lowered struct value has it bound) or an enum payload that is an owner (R-Escape
+# and W-Type refuse it). Probe on the pass's build of 2605d1f20 (`WEIR_SCHEMA_MUTANT=608`): the IR
+# of the 3,220 programs above byte-equal to `=0`'s.
+[[exclude]]
+what = "^replace && with \\|\\| in FnBuilder<'c, 'a, 'p>::lower_match$"
+at = ".filter(|h| strukt.is_some() && self.owner_bound(&ft, h))"
+
+# Decision 14846, equivalent. `check_discard_scope`'s `held` is called only with the name
+# `abandoned` returned, and `abandoned` of a `Ty::Param(p)` returns only `p`, so the guard
+# `p == shown` holds whenever it runs. Probe on the pass's build of 2605d1f20
+# (`WEIR_SCHEMA_MUTANT=713`): `weir elaborate` and `weir check` of every tests/surface, examples/,
+# tests/std and tests/cli `.weir` program (2,755), output and exit byte-equal to `=0`'s.
+[[exclude]]
+what = "^replace match guard p == shown with true in BodyLowerer<'_>::check_discard_scope$"
+
+# Decision 14846, equivalent. In `glue_kept`, `o.len() == occ.len()` with `o.starts_with(occ)`
+# means `o == occ`, so `occ.starts_with(o)` and the first `continue` already skipped it: `>` to
+# `>=` adds no move. Probe on the pass's build of 2605d1f20 (`WEIR_SCHEMA_MUTANT=781`): as for
+# `check_discard_scope` above.
+[[exclude]]
+what = "^replace > with >= in BodyLowerer<'_>::glue_kept$"
+at = "o.len() > occ.len()"
+
+# Decision 14846, equivalent. `in_clause_of`'s `Finally` guard to `false` differs only where a
+# `finally` of table t's handler runs above a clause of a handler holding t, a stack no
+# continuation reaches. Probe on the pass's build of 2605d1f20 (`WEIR_SCHEMA_MUTANT=161`):
+# `weir run` of every tests/corpus/accept and tests/std program whose unmutated run is
+# deterministic and ends (2,981 of 2,989), output and exit byte-equal to `=0`'s.
+[[exclude]]
+what = "^replace match guard self\\.table_of\\(\\*inst\\) == Some\\(t\\) with false in M<'a, 'p, 't>::in_clause_of$"
+at = "K::Finally { inst, .. } if self.table_of(*inst) == Some(t) => Some(false),"
+
+# Decision 14847, a hang. `expand_binders`' guard `!expanded.contains(f)` to `true` expands a
+# reflected binder that names itself again forever. Probe on the pass's build of 2605d1f20
+# (`WEIR_SCHEMA_MUTANT=51`): `weir check` of R-reflect-field-binder-shadows-tparam still running
+# at a 30 s timeout (unmutated: 0.07 s); the pass's driver timed it out twice. No test can do
+# more than time out.
+[[exclude]]
+what = "^replace match guard !expanded\\.contains\\(f\\) with true in Checker<'p>::expand_binders$"
+
+# Decision 14847, a hang. `cancelled_groups`' `i += 1` to `*=` keeps `i` at 0, so the walk reads
+# its first group forever, on every `slot_group_cancel`. Probe on the pass's build of 2605d1f20
+# (`WEIR_SCHEMA_MUTANT=170`): `weir run` of A-group-cancel still running at a 30 s timeout
+# (unmutated: 0.1 s). No test can do more than time out.
+[[exclude]]
+what = "^replace \\+= with \\*= in M<'a, 'p, 't>::cancelled_groups$"

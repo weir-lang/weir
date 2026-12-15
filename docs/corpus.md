@@ -7091,6 +7091,8 @@ A parse rejection is written `❌ PARSE (<rule>)`, naming the W- rule (or the gr
 
 **A-stderr-root** ✅ The root supplies `Stderr`; its `write` is a trace event, a written line's final `\n` left to the trace's separator (value (), trace `stderr:hello, stderr:a line`; decision 4212)
 
+**A-stderr-try-write-root** ✅ The root's `Stderr.try_write` writes its bytes as a `stderr:` trace event and answers `Ok`, a `write` of the empty string is an empty event, and a `try_write` of no bytes (`StderrWrite`'s flush) is no event (decision 4212)
+
 **R-stdin-const** ❌ R-Bound: a `const` initialiser reading `Stdin`, which the compile-time root does not supply, as R-const-row's `Stderr` (decision 4502)
 
 **R-stdin-realtime** ❌ R-BoundSupply: a `realtime` function handed the root's `Stdin`, whose clause row `{io, block}` `realtime` excludes: a read waits for its input (decision 4502)
@@ -8833,9 +8835,13 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **A-group-cancel-other-group** ✅ R-Device clause 15: a group cancelled and closed before a second group of the same table is opened; `slot_group_cancelled` in the `park` clause answers for the parking task's own group, so the second group's parked task is woken and writes, one value on every path at two workers
 
+**A-group-cancel-park-nested-handlers** ✅ R-Device clause 16: whether a `slot_park` of a task of a cancelled group readies it at once is decided by the innermost frame of the table's own handler, its clause (readied) or its `finally` (parked plainly), past another handler's clause or `finally` that runs the park (decision 14675)
+
 **A-group-cancel-running** ✅ R-Device clause 15: `slot_group_cancelled` read in the executor's `park` clause sees the group of the task whose continuation the clause captured; a task of a cancelled group parking is cancelled there, so the second task's wake readies nothing, one value on every path at two workers
 
 **A-group-cancel-spares-other-group** ✅ R-Device clause 15: `slot_group_cancel` readies the parked tasks of the group cancelled and no other: a task of the cancelled group sees the flag and writes 1, a task of the other group stays parked until the sweep cancels it, so 100 is never added
+
+**A-group-cancel-submit-after** ✅ R-Device clause 16: a task of a cancelled group that submits after the cancel has its own op asked to cancel, and no other: the other group's sleep always completes and adds 10, the cancelled task's adds 1 only where its sleep completes before the device takes the cancel (decision 14671)
 
 **A-group-cancel-tail-clause** ✅ R-Device clause 15: `slot_group_cancelled` in a `tail` clause, which runs on the performing task's own stack, reads that task's group; a task of the cancelled group sees it and skips its write, one value on every path at two workers
 
@@ -10477,11 +10483,15 @@ Each `R-loan-shared-ends-mut-*` case is one route of the round's LoanAudit holes
 
 **R-loan-mut-generic-code-result** ❌ R-Loan: `mk<&mut Pt>(&mut o)` beside `p = &o.x`, `mk<T>(x: T) -> Queue[Int, once]`: the result names no `T` but holds code, and a continuation in it may hold the `&mut`, so the call writes everything through it and ends `p`'s loan (decision 14534)
 
+**R-loan-mut-generic-handle-store** ❌ R-Loan: `put<&mut Pt>(s, &mut o)` beside `p = &o.x`, `put<T>(s: Ref[r] T, x: T)`: a parameter declared as a handle is read with `x`'s type parameter holding borrows, so `s` counts as storage for `x`, the call writes everything through `&mut o` and ends `p`'s loan (decision 14536)
+
 **A-loan-mut-generic-id-apart** ✅ value 46: R-loan-mut-generic-id-handed's neighbour, `id<&mut Int>(&mut o.y)` beside `p = &o.x`: the call writes everything through the `&mut` it may hand back, which is `o.y` alone, so `p` lives (decision 13705)
 
 **R-loan-mut-generic-id-handed** ❌ R-Loan: `id<&mut Pt>(&mut o)` beside `p = &o.x`, `id` a generic identity: a parameter the callee sees only at its type parameter `T` writes nothing, but `id` hands the `&mut` back in its result, so the call writes everything through it and ends `p`'s loan; the literal's use of `p` is R-Loan (decision 13705)
 
 **A-loan-mut-generic-not-kept** ✅ value 44: R-loan-mut-generic-id-handed's neighbour, `second<A, B>(&mut o, 3)` returns its `B` only: nothing it may hand back names `A`, so the `&mut o` it is given writes nothing and `p = &o.x` lives (decision 13705)
+
+**A-loan-mut-generic-other-mut-param** ✅ value 42: R-loan-mut-generic-store-handed's neighbour, `two<&mut Pt>(&mut o, &mut n)` beside `p = &o.x`, `two<A>(a: A, v: &mut Int)`: the other parameter's type names no type parameter, so it cannot store the `A`, the callee hands nothing back, the `&mut o` writes nothing and `p` lives (decision 14530)
 
 **R-loan-mut-generic-pool-store** ❌ R-Loan: `put<&mut Pt>(&mut pl, &mut o)` beside `p = &o.x`, `put<T>(q: &mut Pool[r; T], x: T)`: a pool's release list names `T`, and the callee may store its `x` in the pool behind the `&mut`, so the call writes everything through `&mut o` and ends `p`'s loan (decision 14535)
 
