@@ -2194,6 +2194,15 @@ mod tests {
         }
     }
 
+    /// `ViewMethod` names exactly the methods the lowering takes before any routed lookup.
+    #[test]
+    fn view_methods_are_the_lowerings() {
+        assert_eq!(
+            ViewMethod::ALL.map(ViewMethod::name),
+            crate::surface::VIEW_METHODS
+        );
+    }
+
     /// A routed call types its later arguments only while a type parameter is open: the
     /// receiver fixes `T` of `binary_search_by_key` and `&k` fixes `K`, so `key`, however
     /// deep, is never typed.

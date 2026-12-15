@@ -624,10 +624,7 @@ impl BodyLowerer<'_> {
         span: Span,
         expected: Option<&ITy>,
     ) -> Option<(Expr, ITy)> {
-        if !matches!(
-            mname,
-            "len" | "iter" | "iter_mut" | "as_slice" | "as_mut_slice" | "copy_from_slice"
-        ) {
+        if !super::route::VIEW_METHODS.contains(&mname) {
             return self.lower_view_fn_method(recv, mname, targs, args, span, expected);
         }
         let view = self.view_of(recv);

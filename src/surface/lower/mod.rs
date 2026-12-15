@@ -25,6 +25,8 @@ pub(crate) use base::{StdBase, StdKey};
 pub use closure::{STRUCT as CLOSURE_STRUCT, literal_rows};
 pub(crate) use env::Made;
 pub use expr::builtin_methods;
+#[cfg(test)]
+pub(crate) use expr::route::VIEW_METHODS;
 pub(super) use expr::route::byte_method;
 pub(crate) use expr::route::{Kind as RouteKind, ROUTES, Route};
 pub(super) use infer::needs_homed_let_annotation;

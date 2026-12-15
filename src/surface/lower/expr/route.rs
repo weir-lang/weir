@@ -30,6 +30,17 @@ pub(crate) enum Kind {
     Iter,
 }
 
+/// The methods `lower_array_method` (array.rs) takes on a `Buf`, a slice view or an array before
+/// any row is tried.
+pub(crate) const VIEW_METHODS: [&str; 6] = [
+    "len",
+    "iter",
+    "iter_mut",
+    "as_slice",
+    "as_mut_slice",
+    "copy_from_slice",
+];
+
 /// A std module's functions as methods of a kind of receiver.
 pub(crate) struct Route {
     pub(crate) kind: Kind,

@@ -4925,6 +4925,31 @@ impl Tr for Item {
     assert_eq!(labels, ["id", "m"]);
 }
 
+/// An `impl Tr for T` whose trait does not resolve gives `T` no method, as the check refuses a
+/// call of one (`unknown method`), whatever the method's own `pub`.
+#[test]
+fn completion_offers_no_method_of_an_impl_of_an_unknown_trait() {
+    use lsp::completion::complete;
+    let src = "\
+struct Item {
+    id: Int,
+}
+
+impl Nope for Item {
+    pub fn a(&self) -> Int {
+        self.id
+    }
+}
+
+fn f(x: Item) {
+    x.$0
+}
+";
+    let (buf, at) = cursor(src);
+    let labels: Vec<&str> = (complete(None, &buf, at).iter()).map(|i| i.label).collect();
+    assert_eq!(labels, ["id"]);
+}
+
 /// Derived trait impls (`impl Tr for T = H;`) and provided trait methods (both user-defined and
 /// std's `Iterator` / `LendBytes`) show up on values and type paths and type-check across chains.
 #[test]

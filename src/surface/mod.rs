@@ -24,6 +24,8 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock};
 
 use self::ast::Bodies;
+#[cfg(test)]
+pub(crate) use self::lower::VIEW_METHODS;
 pub use self::lower::builtin_methods;
 pub(crate) use self::lower::{ROUTES, Route, RouteKind};
 use self::nav::Nav;
