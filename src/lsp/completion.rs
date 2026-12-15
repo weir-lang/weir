@@ -439,7 +439,7 @@ fn context<'s>(source: &'s str, tokens: &[Token], offset: u32) -> Context<'s> {
         while hi > 0 && b[hi - 1].is_ascii_whitespace() {
             hi -= 1;
         }
-        let lo = receiver_start(b, hi);
+        let lo = receiver_start(b, tokens, hi);
         let number = b[lo..hi].iter().all(u8::is_ascii_digit);
         return match lo < hi && !number {
             true => Context::Member(lo as u32, hi as u32),
@@ -453,8 +453,9 @@ fn context<'s>(source: &'s str, tokens: &[Token], offset: u32) -> Context<'s> {
 }
 
 /// Where the postfix chain ending at `end` starts: names joined by `.` and `::`, each with its
-/// calls, indexings and `?`s (`a.b(c)?.d`, `m::f(x)`, `(a + b)`).
-fn receiver_start(b: &[u8], end: usize) -> usize {
+/// calls, indexings and `?`s (`a.b(c)?.d`, `m::f(x)`, `(a + b)`), or a string or byte-string
+/// literal first (`b"hi".len()`); `tokens` are `b`'s.
+fn receiver_start(b: &[u8], tokens: &[Token], end: usize) -> usize {
     let (mut start, mut at) = (end, end);
     loop {
         let mut link = at;
@@ -466,6 +467,12 @@ fn receiver_start(b: &[u8], end: usize) -> usize {
                 Some(open) => link = open,
                 None => return start,
             }
+        }
+        let ending = tokens.partition_point(|t| (t.hi as usize) < link);
+        if let Some(t) = tokens.get(ending).filter(|t| t.hi as usize == link)
+            && matches!(t.kind, TokenKind::Str | TokenKind::ByteStr)
+        {
+            return t.lo as usize;
         }
         link = ident_start(b, link);
         if link == at {
