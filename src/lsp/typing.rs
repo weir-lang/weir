@@ -297,21 +297,31 @@ impl<'u> Ty<'u> {
     }
 
     /// Whether the innermost borrow around a `Bytes`/`Slice` view in `self` is shared (`&[u8]`,
-    /// `&mut &[T]`): the receivers the compiler looks borrowed-view impls up at
-    /// (`innermost_shared_unsized`).
+    /// `&mut &[T]`, `Rc<&[u8]>`): the receivers the compiler looks borrowed-view impls up at
+    /// (`innermost_shared_unsized`), a `Box`, `Rc` or `Arc` dereferenced as `method_on` does.
     fn is_shared_view(&self) -> bool {
         let mut at = self;
-        while let Ty::Ref { mutable, to } = at {
-            match &**to {
+        loop {
+            at = match at {
+                Ty::Ref { mutable, to } => match &**to {
+                    Ty::Named {
+                        decl: Decl::Builtin,
+                        name: "Bytes" | "Slice",
+                        ..
+                    } => return !mutable,
+                    inner => inner,
+                },
                 Ty::Named {
                     decl: Decl::Builtin,
-                    name: "Bytes" | "Slice",
-                    ..
-                } => return !mutable,
-                inner => at = inner,
-            }
+                    name: "Box" | "Rc" | "Arc",
+                    args,
+                } => match args.first() {
+                    Some(inner) => inner,
+                    None => return false,
+                },
+                _ => return false,
+            };
         }
-        false
     }
 
     /// Which borrowed-view `impl`s a value of this type has (`is_shared_view`).
@@ -1267,12 +1277,13 @@ impl<'u, 'a: 'u> Typer<'u, 'a> {
     }
 
     /// Where the associated items of the type a path names are declared (`T::`): its `impl`s and
-    /// the traits they implement, a trait's own for its implementor; no borrowed view's impl,
-    /// routed function or view method, which no path reaches (`Bytes::eq` does not resolve).
+    /// the traits they implement, a trait's own for its implementor; no routed function or view
+    /// method, which no path reaches. A borrowed view's impl only for `Self` inside one (`Self`
+    /// is `&[u8]` there): a path naming a type is no borrow (`Bytes::eq` does not resolve).
     pub(super) fn type_sources(&self, ty: &Ty<'u>) -> Vec<Source<'u>> {
         match ty.deref() {
             Ty::Implementor(i, t) => vec![Source::Trait(*i, t, None)],
-            t @ Ty::Named { .. } => self.impl_sources(t, RefViews::Excluded),
+            t @ Ty::Named { .. } => self.impl_sources(t, ty.views()),
             _ => Vec::new(),
         }
     }

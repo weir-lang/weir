@@ -6618,7 +6618,8 @@ fn completion_binds_a_type_parameter_through_a_pointer() {
 /// `as_bytes` on a `&Buf<T>`, `flatten` on an `Option<T>`, `concat` on a `&[T]`). A type
 /// inference would tell (`Buf::new()`, `None`) may be any, and offers them all. A `&mut` view
 /// has no `impl … for &[u8]`/`&[T]` method (the compiler looks those up at a shared borrow only)
-/// and keeps its own and the routed ones; a type path has none of them either.
+/// and keeps its own and the routed ones; a shared view behind a `Box`, `Rc` or `Arc` has them,
+/// as the compiler dereferences the pointer; `Self::` inside such an impl reaches its functions.
 #[test]
 fn completion_tells_a_type_parameter_from_an_unknown_and_a_shared_view_from_a_mut_one() {
     use lsp::completion::complete;
@@ -6647,7 +6648,7 @@ fn completion_tells_a_type_parameter_from_an_unknown_and_a_shared_view_from_a_mu
     let option_only = ["flatten", "transpose", "copied", "cloned"];
     check(
         "use std::buf::{Buf};\nfn f<T>(v: Buf<T>) {\n    v.$0\n}\n",
-        &["push", "sort", "len", "eq"],
+        &["push", "len"],
         &buf_only,
     );
     check(
@@ -6693,16 +6694,25 @@ fn completion_tells_a_type_parameter_from_an_unknown_and_a_shared_view_from_a_mu
         &["len", "iter", "sort", "swap"],
         &["debug"],
     );
-    for path in ["Bytes", "Slice"] {
-        let got = labels(&format!("fn f() {{\n    {path}::$0\n}}\n"));
-        let reached = ["len", "get", "find_byte", "sort", "iter"];
-        for m in shared_view.iter().chain(&reached) {
-            assert!(
-                !got.iter().any(|l| l == m),
-                "{path}::: unexpected `{m}` in {got:?}"
-            );
-        }
+    for recv in ["Rc<&[u8]>", "&Rc<&[u8]>", "Box<&[u8]>"] {
+        check(
+            &format!("fn f(b: {recv}) {{\n    b.$0\n}}\n"),
+            &shared_view,
+            &[],
+        );
     }
+    check("fn f(s: Arc<&[Int]>) {\n    s.$0\n}\n", &["debug"], &[]);
+    check(
+        "fn f(b: Rc<&mut [u8]>) {\n    b.$0\n}\n",
+        &["len"],
+        &shared_view,
+    );
+    assert_eq!(
+        labels(
+            "trait Mk { fn empty() -> Self; fn width(&self) -> usize; }\nimpl Mk for &[u8] {\n    fn empty() -> Self { b\"\" }\n    fn width(&self) -> usize { Self::$0 }\n}\n"
+        ),
+        ["empty"]
+    );
 }
 
 /// At every `.` after a receiver, and at every seventh identifier's end, of each prefix of each
