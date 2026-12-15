@@ -7993,3 +7993,178 @@ fn main() with Alloc {
         assert_eq!(type_of_span(&bad, &failed, text, 0), want, "{text}");
     }
 }
+
+/// The type `query::editor_type` gives a hover at the start of `text` (its `nth` occurrence in
+/// `src`) in `an`.
+fn type_at_text(an: &Analysis, src: &str, text: &str, nth: usize) -> Option<String> {
+    let lo = src.match_indices(text).nth(nth).expect(text).0 as u32;
+    weir::query::editor_type(an, an.entry_file(), lo, None, None).flatten()
+}
+
+/// A local bound by a pattern or a `for`, which declares no type, hovers as its first use; where
+/// that use is an f-string hole it is the hole's expression, never the `formatted` call the
+/// literal elaborates to at the hole's span.
+#[test]
+fn a_binder_first_used_in_an_f_string_hole_hovers_as_its_value_over_the_protocol() {
+    let src = "\
+use std::buf::{Buf};
+use std::string::{println};
+
+fn parse(n: Int) -> Result<Int, Int> {
+    if n > 3 { Ok(n) } else { Err(n) }
+}
+
+fn main() with Alloc, Stdout {
+    match parse(5) {
+        Ok(v) => println(&f\"value {v}\"),
+        Err(e) => println(&f\"error {e}\"),
+    }
+    let names: Buf<Int> = Buf::new();
+    names.push(4);
+    for x in names.iter() {
+        println(&f\"item {x}\");
+    }
+}
+";
+    let mut client = LspClient::start(&NAV_CAPS);
+    let uri = "file:///tmp/weir_lsp_hole_binders.weir";
+    client.open(uri, src);
+    let hover = |client: &mut LspClient, needle: &str| {
+        let (line, col) = needle_pos(src, needle, 0, 0);
+        let res = client.request("textDocument/hover", doc_pos(uri, line, col));
+        hover_value(&res).to_string()
+    };
+    for needle in ["v)", "e)", "x in", "x}"] {
+        let shown = hover(&mut client, needle);
+        assert!(!shown.contains("Formatted"), "{needle}: {shown}");
+        assert!(shown.contains("Int"), "{needle}: {shown}");
+    }
+    assert!(hover(&mut client, "x in").contains("x: &Int"));
+    assert_eq!(client.shutdown_and_exit(), 0);
+}
+
+/// What an editor shows at an expression the surface elaborates (an f-string's hole, the right
+/// operand of a comparison the lowering borrows, a range receiver the lowering auto-refs, an
+/// array literal's element) is the written expression's value, never the call, borrow, bound
+/// or store elaboration builds at its span; completion after a range receiver offers the view's
+/// members.
+#[test]
+fn editor_type_of_elaborated_sugar_is_the_written_expressions_value() {
+    use lsp::completion::{Checked, complete};
+    let src = "\
+use std::buf::{Buf};
+
+struct Node { items: Buf<u64> }
+
+fn tail(s: &[u64]) -> usize with Panic {
+    s[1..].len()
+}
+
+fn main() -> usize with Alloc, Panic {
+    let names: Buf<Int> = Buf::new();
+    let n = names.len();
+    let msg = f\"{n} items, {n +% 1} more\";
+    let name = \"abc\";
+    let same = name == \"abd\";
+    let b = [0u8; 6];
+    let eq = &b[..] == b\"hello\\n\";
+    let bytes = [1u8, 2u8];
+    let a = [1u64, 2, 3, 4];
+    let v: Buf<Node> = Buf::new();
+    v.push(Node { items: Buf::new() });
+    let m = a[1..].len();
+    let k = v[0].items[1..].len();
+    m +% k +% tail(&a[..]) +% msg.byte_len()
+}
+";
+    let an = Analysis::load("values_sugar.weir", src, &FsLoader, server_load());
+    assert!(an.report().is_ok(), "{:?}", an.program().err());
+    let hole = type_at_text(&an, src, "n} items", 0).expect("the hole is typed");
+    assert!(!hole.contains("Formatted"), "{hole}");
+    assert_eq!(
+        type_at_text(&an, src, "n +% 1}", 0).as_deref(),
+        Some("usize")
+    );
+    assert_eq!(type_of_span(&an, src, "\"abd\"", 0).as_deref(), Some("Str"));
+    assert_eq!(
+        type_of_span(&an, src, "b\"hello\\n\"", 0).as_deref(),
+        Some("&[u8]")
+    );
+    assert_eq!(type_at_text(&an, src, "1u8", 0).as_deref(), Some("u8"));
+    assert_eq!(type_at_text(&an, src, "2u8", 0).as_deref(), Some("u8"));
+    for (text, want) in [
+        ("s[1..]", "&{s[lo..hi]} Slice<u64>"),
+        ("a[1..]", "&{s[lo..hi]} Slice<u64> in heap"),
+        ("v[0].items[1..]", "&{self[lo..hi]} Slice<u64> in heap"),
+    ] {
+        assert_eq!(
+            type_of_span(&an, src, text, 0).as_deref(),
+            Some(want),
+            "{text}"
+        );
+    }
+    let checked = Checked {
+        an: &an,
+        file: an.entry_file(),
+        watch: None,
+    };
+    let (buf, at) = cursor(&src.replace("a[1..].len()", "a[1..].$0len()"));
+    let labels: Vec<String> = complete(Some(&checked), &buf, at)
+        .into_iter()
+        .map(|i| i.label.to_string())
+        .collect();
+    for m in ["len", "first", "iter"] {
+        assert!(labels.iter().any(|l| l == m), "missing `{m}` in {labels:?}");
+    }
+    assert!(!labels.iter().any(|l| l == "checked_add"), "{labels:?}");
+}
+
+/// At a span no written expression has a value at (a pattern, an assignment's target), nothing
+/// is marked, and the editor shows the first expression built there: the scrutinee's part the
+/// pattern tests, the place before its old value's drop, never the match compiler's test or
+/// continuation nor the drop.
+#[test]
+fn editor_type_at_patterns_and_assignment_targets_is_the_first_built() {
+    let src = "\
+struct Flags { a: Bool, b: Bool }
+
+struct Win { n: usize, w: &[u32] }
+
+fn classify(f: Flags) -> Int {
+    match f {
+        Flags { a: true, b: false } => 1,
+        _ => 0,
+    }
+}
+
+fn count(s: Win) -> usize {
+    match s {
+        Win { n, w: [_, _, ..] } => n,
+        Win { n: _, w: _ } => 0,
+    }
+}
+
+fn twice(f: Box<dyn Fn(Int) -> Int>) -> Box<dyn Fn(Int) -> Int> with Alloc {
+    |x| f(f(x))
+}
+
+fn main() -> Int with Alloc {
+    let step = dyn |x: Int| x +% 3;
+    step = twice(step);
+    let w = [1u32, 2];
+    let c = count(Win { n: 2, w: &w[..] });
+    classify(Flags { a: true, b: false }) +% step(1) +% c.wrap::<Int>()
+}
+";
+    let an = Analysis::load("values_patterns.weir", src, &FsLoader, server_load());
+    assert!(an.report().is_ok(), "{:?}", an.program().err());
+    assert_eq!(type_at_text(&an, src, "true", 0).as_deref(), Some("Bool"));
+    assert_eq!(
+        type_at_text(&an, src, "[_, _, ..]", 0).as_deref(),
+        Some("&Slice<u32>")
+    );
+    assert_eq!(
+        type_at_text(&an, src, "step = twice", 0).as_deref(),
+        Some("Box<dyn Fn(Int) -> Int> in heap")
+    );
+}
