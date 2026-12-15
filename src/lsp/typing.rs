@@ -319,11 +319,24 @@ impl fmt::Display for Ty<'_> {
     }
 }
 
-/// Where members of a type are declared: a struct's fields, an `impl`'s methods, a trait's.
+/// A compiler-wired method with no `impl` declaration (`len` on `Slice`/`[T; N]`,
+/// `as_slice`/`as_mut_slice` on `[T; N]`).
+#[derive(Clone, Copy, Debug)]
+pub(super) enum ViewMethod {
+    Len,
+    AsSlice,
+    AsMutSlice,
+}
+
+/// Where members of a type are declared: a struct's fields, an `impl`'s methods, a trait's,
+/// a routed std function (`std::slice`, `std::bytes`, `std::iter`), or a compiler-wired view
+/// method.
 pub(super) enum Source<'u> {
     Fields(usize, &'u Node),
     Impl(usize, &'u Node),
     Trait(usize, &'u Node),
+    RoutedFn(usize, &'u Node),
+    ViewMethod(ViewMethod),
 }
 
 /// The type parameters node `n` declares (regions too: no type names one).
@@ -352,6 +365,17 @@ fn idents<'s>(n: &Node, src: &'s str) -> Vec<&'s str> {
 
 fn has_recv(m: &Node) -> bool {
     m.child_node(K::Recv).is_some()
+}
+
+/// The method or associated function `name` of `impl` or trait node `owner` (`recv`: one taking
+/// `self`).
+fn owner_method<'u>(owner: &'u Node, src: &str, name: &str, recv: bool) -> Option<&'u Node> {
+    // Typing reads the program as written: a method it calls is the one it names.
+    owner.child_nodes().find(|m| {
+        matches!(m.kind, K::ImplMethod | K::TraitMethod)
+            && has_recv(m) == recv
+            && decl::name(m, src) == Some(name)
+    })
 }
 
 fn is_type(n: &Node) -> bool {
@@ -868,39 +892,191 @@ impl<'u, 'a: 'u> Typer<'u, 'a> {
         out
     }
 
+    /// Whether `(decl, name)` is `std::buf::Buf`.
+    fn is_std_buf(&self, decl: Decl<'_>, name: &str) -> bool {
+        name == "Buf"
+            && matches!(decl, Decl::Item(i, _) if self.units[i].origin == Origin::Std("buf"))
+    }
+
+    /// The element type of a slice-routed receiver (`Slice<T>`, `[T; N]` for `T != u8`, or
+    /// `std::buf::Buf<T>`).
+    fn slice_elem<'t>(&self, base: &'t Ty<'u>) -> Option<&'t Ty<'u>> {
+        match base {
+            Ty::Named {
+                decl: Decl::Builtin,
+                name: "Slice",
+                args,
+            } => Some(args.first().unwrap_or(&Ty::Unknown)),
+            Ty::Array(elem) if !elem.is_u8() => Some(elem),
+            Ty::Named { decl, name, args } if self.is_std_buf(*decl, name) => {
+                Some(args.first().unwrap_or(&Ty::Unknown))
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether `base` is a receiver for `std::bytes` routed methods (`&[u8]`, `[u8; N]`,
+    /// `Buf<u8>`, or `Slice<u8>`).
+    fn is_bytes_recv(&self, base: &Ty<'u>) -> bool {
+        match base {
+            Ty::Named {
+                decl: Decl::Builtin,
+                name: "Bytes",
+                ..
+            } => true,
+            Ty::Array(elem) => elem.is_u8(),
+            Ty::Named {
+                decl: Decl::Builtin,
+                name: "Slice",
+                args,
+            } => args.first().is_some_and(Ty::is_u8),
+            Ty::Named { decl, name, args } if self.is_std_buf(*decl, name) => {
+                args.first().is_some_and(Ty::is_u8)
+            }
+            _ => false,
+        }
+    }
+
+    /// Appends public functions of `Origin::Std(module)` that are not excluded from method routing
+    /// and whose first parameter `&inner` (or `&mut inner`) satisfies `matches_recv`.
+    fn push_routed_from(
+        &self,
+        module: &'static str,
+        out: &mut Vec<Source<'u>>,
+        matches_recv: impl Fn(usize, &'u Node, &Node, &Node) -> bool,
+    ) {
+        let units: &'u [Unit<'a>] = self.units;
+        let Some(i) = units.iter().position(|u| u.origin == Origin::Std(module)) else {
+            return;
+        };
+        let u = &units[i];
+        let src = u.src();
+        for f in u.root().child_nodes_of(K::Fn) {
+            if !u.visible(f) {
+                continue;
+            }
+            let Some(fname) = decl::name(f, src) else {
+                continue;
+            };
+            if crate::surface::routed_excluded(module, fname) {
+                continue;
+            }
+            let Some(p0) = f
+                .child_nodes_of(K::Param)
+                .next()
+                .and_then(|p| p.child_node(K::Ty))
+            else {
+                continue;
+            };
+            if p0.tokens().next().map(|t| t.kind) != Some(TokenKind::Sym(Sym::Amp)) {
+                continue;
+            }
+            let Some(inner) = p0.child_node(K::Ty) else {
+                continue;
+            };
+            if matches_recv(i, f, p0, inner) {
+                out.push(Source::RoutedFn(i, f));
+            }
+        }
+    }
+
+    /// Appends compiler-wired view methods (`len`, `as_slice`, `as_mut_slice`) and routed std
+    /// functions (`std::slice`, `std::bytes`, `std::iter`; `route.rs` `ROUTES`) for `base`.
+    fn push_routed(&self, base: &Ty<'u>, out: &mut Vec<Source<'u>>) {
+        let units: &'u [Unit<'a>] = self.units;
+        match base {
+            Ty::Named {
+                decl: Decl::Builtin,
+                name: "Slice",
+                ..
+            } => out.push(Source::ViewMethod(ViewMethod::Len)),
+            Ty::Array(elem) if !elem.is_u8() => {
+                out.push(Source::ViewMethod(ViewMethod::Len));
+                out.push(Source::ViewMethod(ViewMethod::AsSlice));
+                out.push(Source::ViewMethod(ViewMethod::AsMutSlice));
+            }
+            _ => {}
+        }
+        if let Some(elem) = self.slice_elem(base) {
+            self.push_routed_from("slice", out, |i, f, _, inner| {
+                let src = units[i].src();
+                let elem_pat = if idents(inner, src).as_slice() == ["Slice"] {
+                    inner
+                        .child_node(K::TArgs)
+                        .and_then(|a| a.child_nodes_of(K::Ty).next())
+                } else if inner.tokens().next().map(|t| t.kind)
+                    == Some(TokenKind::Sym(Sym::LBracket))
+                    && !inner.tokens().any(|t| t.kind == TokenKind::Sym(Sym::Semi))
+                {
+                    let inner_ty = inner.child_node(K::Ty);
+                    if inner_ty.is_some_and(|t| idents(t, src).as_slice() == ["u8"]) {
+                        return false;
+                    }
+                    inner_ty
+                } else {
+                    return false;
+                };
+                elem_pat.is_none_or(|pat| {
+                    let fn_tparams: Vec<&str> = tparams(f, src).collect();
+                    self.pattern_matches(i, pat, elem, &fn_tparams)
+                })
+            });
+        }
+        if self.is_bytes_recv(base) {
+            self.push_routed_from("bytes", out, |i, _, _, inner| {
+                let src = units[i].src();
+                inner.tokens().next().map(|t| t.kind) == Some(TokenKind::Sym(Sym::LBracket))
+                    && !inner.tokens().any(|t| t.kind == TokenKind::Sym(Sym::Semi))
+                    && inner
+                        .child_node(K::Ty)
+                        .is_some_and(|t| idents(t, src).as_slice() == ["u8"])
+            });
+        }
+        let is_iterator = out.iter().any(|s| {
+            matches!(
+                s,
+                Source::Trait(ti, t)
+                    if units[*ti].origin == Origin::Std("iter")
+                        && decl::name(t, units[*ti].src()) == Some("Iterator")
+            )
+        });
+        if is_iterator {
+            self.push_routed_from("iter", out, |i, f, p0, inner| {
+                let src = units[i].src();
+                p0.tokens().any(|t| t.text(src) == "mut")
+                    && matches!(idents(inner, src)[..], [p] if tparams(f, src).any(|q| q == p))
+            });
+        }
+    }
+
     /// Where the members of a value of type `ty` are declared: the struct's fields, then each
     /// `impl` of the type its declaration's module holds (and the traits its trait impls
-    /// implement, for derived impls and provided methods), then those of the others; a trait's
-    /// methods for its implementor.
+    /// implement, for derived impls and provided methods), then those of the others, then routed
+    /// std functions (`std::slice`, `std::bytes`, `std::iter`) and compiler-wired view methods; a
+    /// trait's methods for its implementor.
     pub(super) fn sources(&self, ty: &Ty<'u>) -> Vec<Source<'u>> {
-        match ty.deref() {
+        let base = ty.deref();
+        let mut out = match base {
             Ty::Implementor(i, t) => vec![Source::Trait(*i, t)],
             t @ Ty::Named { .. } => self.impl_sources(t, true),
             Ty::Array(elem) if elem.is_u8() => {
                 self.impl_sources(&Ty::builtin("Bytes", Vec::new()), false)
             }
             _ => Vec::new(),
-        }
+        };
+        self.push_routed(base, &mut out);
+        out
     }
 
-    /// The method or associated function `name` of type `ty` (`recv`: one taking `self`), with
-    /// its unit and the `impl` or trait holding it.
-    fn method(&self, ty: &Ty<'u>, name: &str, recv: bool) -> Option<(usize, &'u Node, &'u Node)> {
+    /// The associated function `name` (taking no `self`) of type `ty`, with its unit and the
+    /// `impl` or trait holding it.
+    fn assoc_fn(&self, ty: &Ty<'u>, name: &str) -> Option<(usize, &'u Node, &'u Node)> {
         let units: &'u [Unit<'a>] = self.units;
-        self.sources(ty).into_iter().find_map(|s| {
-            let (i, owner) = match s {
-                Source::Impl(i, imp) => (i, imp),
-                Source::Trait(i, t) => (i, t),
-                Source::Fields(..) => return None,
-            };
-            let u = &units[i];
-            // Typing reads the program as written: a method it calls is the one it names.
-            let m = (owner.child_nodes()).find(|m| {
-                matches!(m.kind, K::ImplMethod | K::TraitMethod)
-                    && has_recv(m) == recv
-                    && decl::name(m, u.src()) == Some(name)
-            })?;
-            Some((i, m, owner))
+        self.sources(ty).into_iter().find_map(|s| match s {
+            Source::Impl(i, owner) | Source::Trait(i, owner) => {
+                Some((i, owner_method(owner, units[i].src(), name, false)?, owner))
+            }
+            Source::Fields(..) | Source::RoutedFn(..) | Source::ViewMethod(..) => None,
         })
     }
 
@@ -975,6 +1151,101 @@ impl<'u, 'a: 'u> Typer<'u, 'a> {
             }
         }
         self.ty(i, result, &env).known()
+    }
+
+    /// What a call of routed std function `f` of unit `i` gives when invoked as `recv.f(args)`.
+    fn routed_call(
+        &self,
+        i: usize,
+        f: &'u Node,
+        recv: &Ty<'u>,
+        args: &[&Node],
+        depth: u32,
+    ) -> Option<Ty<'u>> {
+        let src: &'a str = self.units[i].src();
+        let result = f.child_node(K::Ty)?;
+        let mut env = Env {
+            params: tparams(f, src).map(|p| (p, Ty::Unknown)).collect(),
+            self_ty: None,
+        };
+        let mut params = f.child_nodes_of(K::Param);
+        if let Some(p0) = params.next().and_then(|p| p.child_node(K::Ty)) {
+            let adapted = match self.units[i].origin {
+                Origin::Std("slice") => {
+                    let elem = self
+                        .slice_elem(recv.deref())
+                        .cloned()
+                        .unwrap_or(Ty::Unknown);
+                    Ty::Ref {
+                        mutable: false,
+                        to: Box::new(Ty::builtin("Slice", vec![elem])),
+                    }
+                }
+                Origin::Std("bytes") => Ty::Ref {
+                    mutable: false,
+                    to: Box::new(Ty::builtin("Bytes", Vec::new())),
+                },
+                _ => Ty::Ref {
+                    mutable: true,
+                    to: Box::new(recv.deref().clone()),
+                },
+            };
+            self.bind(i, p0, &adapted, &mut env.params);
+        }
+        let open_tparam = env.params.iter().any(|(p, ty)| {
+            p.starts_with(|c: char| c.is_ascii_uppercase()) && matches!(ty, Ty::Unknown)
+        });
+        if open_tparam {
+            for (p, a) in params.zip(args) {
+                if let (Some(pattern), Some(actual)) = (p.child_node(K::Ty), self.typed(a, depth)) {
+                    self.bind(i, pattern, &actual, &mut env.params);
+                }
+            }
+        }
+        self.ty(i, result, &env).known()
+    }
+
+    /// What a method call `recv.name(args)` gives: an inherent or trait method, a routed std
+    /// function, or a compiler-wired view method.
+    fn method_call(&self, recv: &Ty<'u>, name: &str, args: &[&Node], depth: u32) -> Option<Ty<'u>> {
+        let units: &'u [Unit<'a>] = self.units;
+        for s in self.sources(recv) {
+            match s {
+                Source::Impl(i, owner) | Source::Trait(i, owner) => {
+                    if let Some(m) = owner_method(owner, units[i].src(), name, true) {
+                        return self.call(
+                            i,
+                            m,
+                            Some(owner),
+                            Some(recv.deref().clone()),
+                            args,
+                            depth,
+                        );
+                    }
+                }
+                Source::RoutedFn(i, f) if decl::name(f, units[i].src()) == Some(name) => {
+                    return self.routed_call(i, f, recv, args, depth);
+                }
+                Source::ViewMethod(ViewMethod::Len) if name == "len" => {
+                    return Some(Ty::builtin("usize", Vec::new()));
+                }
+                Source::ViewMethod(v @ (ViewMethod::AsSlice | ViewMethod::AsMutSlice))
+                    if (matches!(v, ViewMethod::AsSlice) && name == "as_slice")
+                        || (matches!(v, ViewMethod::AsMutSlice) && name == "as_mut_slice") =>
+                {
+                    let elem = self
+                        .slice_elem(recv.deref())
+                        .cloned()
+                        .unwrap_or(Ty::Unknown);
+                    return Some(Ty::Ref {
+                        mutable: matches!(v, ViewMethod::AsMutSlice),
+                        to: Box::new(Ty::builtin("Slice", vec![elem])),
+                    });
+                }
+                _ => {}
+            }
+        }
+        None
     }
 
     /// The function or `const` the buffer names by `path` that `keep` keeps: its own or one it
@@ -1187,15 +1458,7 @@ impl<'u, 'a: 'u> Typer<'u, 'a> {
             K::ExprMethodCall => {
                 let name = n.tokens().find(|t| t.kind == TokenKind::Ident)?.text(src);
                 let recv = self.typed(first()?, deeper)?;
-                let (i, m, owner) = self.method(&recv, name, true)?;
-                self.call(
-                    i,
-                    m,
-                    Some(owner),
-                    Some(recv.deref().clone()),
-                    &args(),
-                    deeper,
-                )
+                self.method_call(&recv, name, &args(), deeper)
             }
             K::ExprField => {
                 let name = n.tokens().find(|t| t.kind == TokenKind::Ident)?.text(src);
@@ -1254,10 +1517,6 @@ impl<'u, 'a: 'u> Typer<'u, 'a> {
 
     /// The type of indexing `base` by a range (`base[lo..hi]`) or an element (`base[i]`).
     fn index_type(&self, base: &Ty<'u>, range: bool) -> Option<Ty<'u>> {
-        let is_std_buf = |decl: Decl<'_>, name: &str| {
-            name == "Buf"
-                && matches!(decl, Decl::Item(i, _) if self.units[i].origin == Origin::Std("buf"))
-        };
         if range {
             match base.deref() {
                 Ty::Named {
@@ -1272,7 +1531,7 @@ impl<'u, 'a: 'u> Typer<'u, 'a> {
                     name: "Slice",
                     args,
                 } => Some(Ty::builtin("Slice", args.clone())),
-                Ty::Named { decl, name, args } if is_std_buf(*decl, name) => {
+                Ty::Named { decl, name, args } if self.is_std_buf(*decl, name) => {
                     Some(Ty::builtin("Slice", args.clone()))
                 }
                 _ => None,
@@ -1290,7 +1549,7 @@ impl<'u, 'a: 'u> Typer<'u, 'a> {
                     name: "Slice",
                     args,
                 } => args.first().cloned().and_then(Ty::known),
-                Ty::Named { decl, name, args } if is_std_buf(*decl, name) => {
+                Ty::Named { decl, name, args } if self.is_std_buf(*decl, name) => {
                     args.first().cloned().and_then(Ty::known)
                 }
                 _ => None,
@@ -1324,7 +1583,7 @@ impl<'u, 'a: 'u> Typer<'u, 'a> {
         if let [owner @ .., name] = path
             && !owner.is_empty()
             && let Some(ty) = self.path_type(owner)
-            && let Some((i, m, impl_)) = self.method(&ty, name, false)
+            && let Some((i, m, impl_)) = self.assoc_fn(&ty, name)
         {
             let self_ty = (impl_.kind == K::Trait).then_some(ty);
             return self.call(i, m, Some(impl_), self_ty, args, depth);

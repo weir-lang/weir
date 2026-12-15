@@ -25,6 +25,7 @@ use std::sync::{Arc, OnceLock};
 
 use self::ast::Bodies;
 pub use self::lower::builtin_methods;
+pub(crate) use self::lower::routed_excluded;
 use self::nav::Nav;
 pub use self::partial::PartialTypes;
 use crate::stdlib::{Embedded, FILES};

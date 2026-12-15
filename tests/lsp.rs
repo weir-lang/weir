@@ -5326,6 +5326,383 @@ fn main() -> Int with Alloc, Panic {
     assert_eq!(checked_r, vec!["x", "norm"]);
 }
 
+/// Routed std methods (`std::slice`, `std::bytes`, `std::iter`) and compiler-wired view methods
+/// (`len`, `as_slice`, `as_mut_slice`) appear on `Slice<T>`, `Buf<T>`, `[T; N]`, `&[u8]`,
+/// `[u8; N]`, and `Iterator`s, respect exclusions (`get`, `range`, `contains`, `*_checked`),
+/// narrow `concat`/`join` to `Buf` elements, and type-check across method chains.
+#[test]
+fn completion_offers_routed_slice_bytes_array_and_iter_methods() {
+    use lsp::completion::{Checked, Kind, complete};
+    let items_of = |checked: Option<&Checked<'_>>, buf: &str| {
+        let (src, at) = cursor(buf);
+        complete(checked, &src, at)
+            .into_iter()
+            .map(|i| (i.label.to_string(), i.kind))
+            .collect::<Vec<_>>()
+    };
+    let labels = |checked: Option<&Checked<'_>>, buf: &str| -> Vec<String> {
+        items_of(checked, buf).into_iter().map(|(l, _)| l).collect()
+    };
+    let has = |got: &[String], want: &[&str], ctx: &str| {
+        for m in want {
+            assert!(
+                got.iter().any(|l| l == m),
+                "{ctx}: missing `{m}` in {got:?}"
+            );
+        }
+    };
+    let lacks = |got: &[String], bad: &[&str], ctx: &str| {
+        for m in bad {
+            assert!(
+                !got.iter().any(|l| l == m),
+                "{ctx}: unexpected `{m}` in {got:?}"
+            );
+        }
+    };
+
+    // `&Slice<Int>` and `&[Int]`: `len` + `std::slice` routed methods, no excluded/`_checked`/bytes.
+    for (ctx, buf) in [
+        ("&Slice<Int>", "fn f(s: &Slice<Int>) {\n    s.$0\n}\n"),
+        ("&[Int]", "fn f(s: &[Int]) {\n    s.$0\n}\n"),
+    ] {
+        let got = items_of(None, buf);
+        let names: Vec<String> = got.iter().map(|(l, _)| l.clone()).collect();
+        has(
+            &names,
+            &[
+                "len",
+                "iter",
+                "iter_mut",
+                "first",
+                "last",
+                "split_at",
+                "sort",
+                "sort_by",
+                "chunks",
+                "windows",
+                "contains",
+                "binary_search",
+                "reverse",
+                "rotate_left",
+                "fill",
+                "copy_from_slice",
+                "debug",
+            ],
+            ctx,
+        );
+        lacks(
+            &names,
+            &[
+                "get",
+                "get_ref",
+                "get_mut",
+                "replace_at",
+                "range",
+                "range_mut",
+                "chunks_checked",
+                "split_at_checked",
+                "concat",
+                "join",
+                "lines",
+                "trim",
+                "parse_int",
+            ],
+            ctx,
+        );
+        // Routed functions are presented as `Kind::Method`.
+        assert!(
+            got.iter().any(|(l, k)| l == "sort" && *k == Kind::Method),
+            "{ctx}: `sort` should have Kind::Method"
+        );
+    }
+
+    // `&Slice<Buf<Int>>` includes `concat` and `join`.
+    let nested_slice = labels(
+        None,
+        "use std::buf::{Buf};\nfn f(s: &Slice<Buf<Int>>) {\n    s.$0\n}\n",
+    );
+    has(
+        &nested_slice,
+        &["concat", "join", "sort"],
+        "&Slice<Buf<Int>>",
+    );
+
+    // `&Slice<u8>` gets both `std::slice` and `std::bytes` routed methods.
+    let u8_slice = labels(None, "fn f(s: &Slice<u8>) {\n    s.$0\n}\n");
+    has(
+        &u8_slice,
+        &[
+            "len",
+            "sort",
+            "chunks",
+            "contains",
+            "find",
+            "trim",
+            "lines",
+            "parse_int",
+            "to_buf",
+        ],
+        "&Slice<u8>",
+    );
+    lacks(
+        &u8_slice,
+        &["range", "get", "digit_pair_byte"],
+        "&Slice<u8>",
+    );
+
+    // `Buf<Int>` inherits `std::slice` routed methods (`sort`, `chunks`, `windows`, `split_at`,
+    // `iter_mut`, etc.) but not `std::bytes` or `concat`/`join`.
+    let buf_int = labels(
+        None,
+        "use std::buf::{Buf};\nfn f(v: Buf<Int>) {\n    v.$0\n}\n",
+    );
+    has(
+        &buf_int,
+        &[
+            "push",
+            "pop",
+            "sort",
+            "sort_by",
+            "sort_unstable",
+            "chunks",
+            "chunks_exact",
+            "windows",
+            "split_at",
+            "split_first",
+            "iter_mut",
+            "copy_within",
+            "copy_from_slice",
+            "partition_point",
+            "select_nth_unstable",
+        ],
+        "Buf<Int>",
+    );
+    lacks(
+        &buf_int,
+        &[
+            "lines",
+            "trim",
+            "parse_int",
+            "concat",
+            "join",
+            "chunks_checked",
+        ],
+        "Buf<Int>",
+    );
+
+    // `Buf<u8>` gets `Buf` methods + `std::slice` + `std::bytes`.
+    let buf_u8 = labels(
+        None,
+        "use std::buf::{Buf};\nfn f(v: Buf<u8>) {\n    v.$0\n}\n",
+    );
+    has(
+        &buf_u8,
+        &[
+            "push",
+            "as_bytes",
+            "sort",
+            "chunks",
+            "contains",
+            "find",
+            "trim",
+            "lines",
+            "parse_int",
+        ],
+        "Buf<u8>",
+    );
+    lacks(&buf_u8, &["range", "digit_pair_byte", "put_int"], "Buf<u8>");
+
+    // Routed methods are dot-methods only, never `T::` associated functions.
+    let buf_path = labels(None, "use std::buf::{Buf};\nfn f() {\n    Buf::$0\n}\n");
+    lacks(&buf_path, &["sort", "chunks", "windows"], "Buf::");
+    let slice_path = labels(None, "fn f() {\n    Slice::$0\n}\n");
+    lacks(&slice_path, &["len", "sort", "chunks"], "Slice::");
+
+    // `[T; N]` gets `len`, `as_slice`, `as_mut_slice` + `std::slice` routed methods.
+    let arr_int = labels(None, "fn f(a: [Int; 4]) {\n    a.$0\n}\n");
+    has(
+        &arr_int,
+        &[
+            "len",
+            "as_slice",
+            "as_mut_slice",
+            "iter",
+            "iter_mut",
+            "sort",
+            "chunks",
+            "first",
+            "copy_from_slice",
+        ],
+        "[Int; 4]",
+    );
+    lacks(&arr_int, &["get", "range", "lines", "trim"], "[Int; 4]");
+
+    // `&[u8]` and `[u8; N]` get `std::bytes` routed methods (excluding `contains`, `range`, and
+    // functions not taking `&[u8]`/`&mut [u8]`).
+    let bytes_view = labels(None, "fn f(b: &[u8]) {\n    b.$0\n}\n");
+    has(
+        &bytes_view,
+        &[
+            "len",
+            "get",
+            "find",
+            "find_byte",
+            "trim",
+            "lines",
+            "split",
+            "starts_with",
+            "parse_int",
+            "to_buf",
+            "eq",
+            "cmp",
+        ],
+        "&[u8]",
+    );
+    lacks(
+        &bytes_view,
+        &[
+            "contains",
+            "range",
+            "digit_pair_byte",
+            "decimal_tail",
+            "put_int",
+            "iter",
+            "sort",
+        ],
+        "&[u8]",
+    );
+
+    let bytes_arr = labels(None, "fn f(a: [u8; 4]) {\n    a.$0\n}\n");
+    has(
+        &bytes_arr,
+        &["len", "get", "find", "trim", "lines", "parse_int"],
+        "[u8; 4]",
+    );
+    lacks(
+        &bytes_arr,
+        &["contains", "range", "eq", "iter", "as_slice", "sort"],
+        "[u8; 4]",
+    );
+
+    // `Iterator`s get `std::iter` routed methods (`rposition`, `unzip`, `try_collect`).
+    let it = labels(
+        None,
+        "use std::buf::{Buf};\nfn f(v: Buf<Int>) {\n    v.iter().$0\n}\n",
+    );
+    has(&it, &["rposition", "unzip", "try_collect"], "BufIter");
+    lacks(&it, &["range", "range_inclusive"], "BufIter");
+
+    // Chaining through routed and view methods mid-edit.
+    let chain = "\
+use std::buf::{Buf};
+struct Pt { x: Int }
+fn f(s: &[Pt], a: [Pt; 2], v: Buf<Pt>, b: &[u8], nested: &[Buf<Int>]) {
+    s.first()?.$0
+}
+";
+    assert_eq!(labels(None, chain), vec!["x"]);
+    assert_eq!(
+        labels(
+            None,
+            &chain.replace("s.first()?.$0", "a.as_slice().first()?.$0")
+        ),
+        vec!["x"]
+    );
+    has(
+        &labels(None, &chain.replace("s.first()?.$0", "s.iter().$0")),
+        &[
+            "next",
+            "map",
+            "collect",
+            "rposition",
+            "unzip",
+            "try_collect",
+        ],
+        "s.iter().",
+    );
+    has(
+        &labels(None, &chain.replace("s.first()?.$0", "s.iter_mut().$0")),
+        &["next", "filter", "take", "map", "for_each"],
+        "s.iter_mut().",
+    );
+    has(
+        &labels(None, &chain.replace("s.first()?.$0", "v.chunks(2).$0")),
+        &["next", "map", "collect"],
+        "v.chunks(2).",
+    );
+    has(
+        &labels(None, &chain.replace("s.first()?.$0", "a.iter().$0")),
+        &["next", "map", "collect"],
+        "a.iter().",
+    );
+    has(
+        &labels(None, &chain.replace("s.first()?.$0", "b.lines().$0")),
+        &["next", "filter", "take", "map", "for_each"],
+        "b.lines().",
+    );
+    has(
+        &labels(None, &chain.replace("s.first()?.$0", "b.to_buf().$0")),
+        &["push", "as_bytes", "sort", "trim"],
+        "b.to_buf().",
+    );
+    has(
+        &labels(None, &chain.replace("s.first()?.$0", "b.trim().$0")),
+        &["len", "find", "lines", "eq"],
+        "b.trim().",
+    );
+    let concat = labels(None, &chain.replace("s.first()?.$0", "nested.concat().$0"));
+    has(&concat, &["push", "sort"], "nested.concat().");
+    lacks(&concat, &["as_bytes"], "nested.concat().");
+
+    // Checked analysis on `&Slice<Int>` and `Buf<Int>`.
+    let checked_src = "\
+use std::buf::{Buf};
+
+fn take(s: &Slice<Int>) -> usize {
+    s.len()
+}
+
+fn main() -> usize with Alloc, Panic {
+    let v = Buf::from_slice(&[3, 1, 2]);
+    let s = &v[..];
+    take(s)
+}
+";
+    let an = Analysis::load(
+        "checked_slice.weir",
+        checked_src,
+        &FsLoader,
+        Default::default(),
+    );
+    assert!(
+        an.report().is_ok(),
+        "checked_slice must check: {:?}",
+        an.program().err()
+    );
+    let checked = Checked {
+        an: &an,
+        file: an.entry_file(),
+        watch: None,
+    };
+    let checked_s = labels(Some(&checked), &checked_src.replace("take(s)", "s.$0"));
+    has(
+        &checked_s,
+        &["len", "iter", "sort", "chunks", "windows", "first"],
+        "checked &Slice<Int>",
+    );
+    lacks(
+        &checked_s,
+        &["get", "range", "lines"],
+        "checked &Slice<Int>",
+    );
+    let checked_v = labels(Some(&checked), &checked_src.replace("take(s)", "v.$0"));
+    has(
+        &checked_v,
+        &["push", "sort", "chunks", "windows", "split_at", "iter_mut"],
+        "checked Buf<Int>",
+    );
+}
+
 /// A chain of locals each initialized by the one before is followed a bounded number of links:
 /// a long one neither overflows the stack nor completes, a short one completes.
 #[test]
@@ -6177,8 +6554,63 @@ fn completion_over_example_prefixes_offers_one_type() {
     for (file, text) in weir::stdlib::FILES {
         if let Some(m) = file.strip_suffix(".weir") {
             declared(&format!("std::{m}"), text, &mut std_members, &mut std_impls);
+            // Routed std functions (`src/surface/lower/expr/route.rs` `ROUTES`).
+            if matches!(m, "slice" | "bytes" | "iter") {
+                let (root, _) = weir::surface::parse::parse(weir::syntax::FileId::ENTRY, text);
+                let fns: Vec<String> = (root.child_nodes())
+                    .filter(|n| {
+                        n.kind == K::Fn && n.tokens().next().is_some_and(|t| t.text(text) == "pub")
+                    })
+                    .filter_map(|n| idents(n, text).first().map(|s| s.to_string()))
+                    .collect();
+                match m {
+                    "slice" => {
+                        for k in [
+                            (String::new(), "Slice".to_string()),
+                            (String::new(), "Array".to_string()),
+                            ("std::buf".to_string(), "Buf".to_string()),
+                        ] {
+                            std_members
+                                .entry(k)
+                                .or_default()
+                                .extend(fns.iter().cloned());
+                        }
+                    }
+                    "bytes" => {
+                        for k in [
+                            (String::new(), "Bytes".to_string()),
+                            (String::new(), "Slice".to_string()),
+                            ("std::buf".to_string(), "Buf".to_string()),
+                        ] {
+                            std_members
+                                .entry(k)
+                                .or_default()
+                                .extend(fns.iter().cloned());
+                        }
+                    }
+                    "iter" => {
+                        std_members
+                            .entry(("std::iter".to_string(), "Iterator".to_string()))
+                            .or_default()
+                            .extend(fns);
+                    }
+                    _ => {}
+                }
+            }
         }
     }
+    std_members
+        .entry((String::new(), "Slice".to_string()))
+        .or_default()
+        .insert("len".to_string());
+    std_members
+        .entry((String::new(), "Array".to_string()))
+        .or_default()
+        .extend(
+            ["len", "as_slice", "as_mut_slice"]
+                .into_iter()
+                .map(str::to_string),
+        );
     let prelude = Analysis::new("prelude.w", "");
     for e in &prelude.program().expect("the prelude parses").effects {
         let ops = e.ops.iter().map(|o| o.name.clone());

@@ -26,6 +26,7 @@ pub use closure::{STRUCT as CLOSURE_STRUCT, literal_rows};
 pub(crate) use env::Made;
 pub use expr::builtin_methods;
 pub(super) use expr::route::byte_method;
+pub(crate) use expr::route::routed_excluded;
 pub(super) use infer::needs_homed_let_annotation;
 pub(crate) use items::Lowering;
 pub(super) use items::trigger;

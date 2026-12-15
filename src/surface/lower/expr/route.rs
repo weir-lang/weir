@@ -111,6 +111,16 @@ pub(crate) fn byte_method(name: &str) -> bool {
     row.is_some_and(|r| !r.not_methods.iter().any(|(n, _)| *n == name))
 }
 
+/// Whether `name` is excluded from routed methods for std module `module` (`"slice"`, `"bytes"`,
+/// `"iter"`): `ROUTES`'s `not_methods` plus `*_checked` variants.
+pub(crate) fn routed_excluded(module: &str, name: &str) -> bool {
+    name.ends_with("_checked")
+        || ROUTES
+            .iter()
+            .find(|r| r.module == module)
+            .is_some_and(|r| r.not_methods.iter().any(|(n, _)| *n == name))
+}
+
 /// `p(arg)`, the byte view of a `&Slice<u8>` (`slice_bytes_mut` when `mutable`), as the program
 /// would write it.
 pub(super) fn slice_bytes(mutable: bool, arg: ast::Expr, span: Span) -> ast::Expr {

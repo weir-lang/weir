@@ -13,7 +13,7 @@ use std::sync::LazyLock;
 use super::decl::{self, Binder};
 use super::modules::Package;
 use super::text::Edit;
-use super::typing::{self, Decl, Local, Source, Ty, Typer};
+use super::typing::{self, Decl, Local, Source, Ty, Typer, ViewMethod};
 use super::units::{self, Unit, UsePath};
 use crate::check::Watch;
 use crate::fxhash::FxSet;
@@ -645,6 +645,19 @@ fn fields<'u, 'a>(
         .filter_map(|f| member(f, unit.src()))
 }
 
+/// A compiler-wired method of a view or array with no `impl` declaration.
+fn view_method(v: ViewMethod) -> CompletionItem<'static> {
+    match v {
+        ViewMethod::Len => item("len", Kind::Method, "fn len(&self) -> usize"),
+        ViewMethod::AsSlice => item("as_slice", Kind::Method, "fn as_slice(&self) -> &[T]"),
+        ViewMethod::AsMutSlice => item(
+            "as_mut_slice",
+            Kind::Method,
+            "fn as_mut_slice(&mut self) -> &mut [T]",
+        ),
+    }
+}
+
 /// The fields and methods of a value of type `ty`, from the declarations it resolves to.
 fn members<'u, 'a>(typer: &Typer<'u, 'a>, ty: &Ty<'u>) -> Vec<CompletionItem<'a>> {
     let units = typer.units;
@@ -654,6 +667,13 @@ fn members<'u, 'a>(typer: &Typer<'u, 'a>, ty: &Ty<'u>) -> Vec<CompletionItem<'a>
             Source::Fields(i, n) => out.extend(fields(&units[i], n)),
             Source::Impl(i, n) => out.extend(impl_methods(&units[i], n, has_recv)),
             Source::Trait(i, n) => out.extend(trait_methods(&units[i], n, has_recv)),
+            Source::RoutedFn(i, n) => {
+                if let Some(mut m) = member(n, units[i].src()) {
+                    m.kind = Kind::Method;
+                    out.push(m);
+                }
+            }
+            Source::ViewMethod(v) => out.push(view_method(v)),
         }
     }
     out
@@ -798,7 +818,7 @@ fn path_items<'a>(typer: &Typer<'_, 'a>, segments: &[&'a str]) -> Vec<Completion
                 out.extend(trait_methods(&units[i], n, |m| !has_recv(m)));
                 out.extend(trait_consts(&units[i], n));
             }
-            Source::Fields(..) => {}
+            Source::Fields(..) | Source::RoutedFn(..) | Source::ViewMethod(..) => {}
         }
     }
     out

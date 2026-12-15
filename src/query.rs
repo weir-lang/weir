@@ -314,7 +314,9 @@ pub fn spanning_type(
 }
 
 /// The widest expression of `ex` that starts at byte `lo` of `file` and ends by `hi`; `ex`
-/// explains `lo`'s line.
+/// explains `lo`'s line. Of several Core W expressions sharing the same widest span (such as
+/// synthesized range bounds `0`/`v.len` before the enclosing slice call, or a temporary block),
+/// the last built (`e.id`) is the enclosing expression whose value the span denotes.
 fn widest<'e>(
     ex: &'e Explanation,
     sm: &SourceMap,
@@ -328,7 +330,7 @@ fn widest<'e>(
             let (f, l, h) = sm.range(e.span);
             f == file && l == lo && h <= hi
         })
-        .max_by_key(|e| (sm.range(e.span).2, Reverse(e.id)))
+        .max_by_key(|e| (sm.range(e.span).2, e.id))
 }
 
 /// Every call of the function at `path` in the user's files, `path:line:col`, in file and
