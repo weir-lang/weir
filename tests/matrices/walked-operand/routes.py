@@ -8,7 +8,7 @@ shared borrow there, so the copy-out is W-Type; the twins of decision 7731 pin w
 keeps: the same chains on an exclusive path (`mb`, `ms`, `lmb`), the `&mut` reborrowed `&mut *E`
 or `&*E` and read, and the payload's own field written in place.
 
-Subject rules: R-Escape R-Loan R-SharedState R-Store W-Type
+Subject rules: R-Escape R-Loan R-SharedState R-Spawn R-Store W-Type
 
 usage: routes.py --emit DIR (writes DIR/walked-operand-<row>.w); `just matrices walked-operand`
 checks every program and runs the monitors over the accepted ones (scripts/matrices.py,
