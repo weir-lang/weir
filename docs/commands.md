@@ -1193,6 +1193,7 @@ one line per matrix (programs, accepted, unparsed, failing, known, audit, CPU-s)
 
 #### just matrices-diff
 
+Both binaries are run on the programs the checkout's generators emit, so a rewritten generator's rows are not compared with the rows it replaced.
 The programs by class (HOLE, closed, PRECISION, gained, output-only, ERROR, UNPARSED) on stdout, 20 a class, and whole in `target/matrices/diff.txt`;
 fails on a HOLE the known list does not hold, on every HOLE the base refused (decision 7376), on a check error and on a program the new binary does not parse;
 last line `matrices-diff: ok` or `matrices-diff: FAILED (…)`.
