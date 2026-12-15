@@ -652,17 +652,9 @@ fn fields<'u, 'a>(
         .filter_map(|f| member(f, unit.src()))
 }
 
-/// A compiler-wired method of a view or array with no `impl` declaration.
+/// A method of a view or array with no `impl` declaration.
 fn view_method(v: ViewMethod) -> CompletionItem<'static> {
-    match v {
-        ViewMethod::Len => item("len", Kind::Method, "fn len(&self) -> usize"),
-        ViewMethod::AsSlice => item("as_slice", Kind::Method, "fn as_slice(&self) -> &[T]"),
-        ViewMethod::AsMutSlice => item(
-            "as_mut_slice",
-            Kind::Method,
-            "fn as_mut_slice(&mut self) -> &mut [T]",
-        ),
-    }
+    item(v.name(), Kind::Method, v.signature())
 }
 
 /// The fields and methods of a value of type `ty`, from the declarations it resolves to.
@@ -673,8 +665,8 @@ fn members<'u, 'a>(typer: &Typer<'u, 'a>, ty: &Ty<'u>) -> Vec<CompletionItem<'a>
         match s {
             Source::Fields(i, n) => out.extend(fields(&units[i], n)),
             Source::Impl(i, n) => out.extend(impl_methods(&units[i], n, has_recv)),
-            Source::Trait(i, n) => out.extend(trait_methods(&units[i], n, has_recv)),
-            Source::RoutedFn(i, n) => {
+            Source::Trait(i, n, _) => out.extend(trait_methods(&units[i], n, has_recv)),
+            Source::RoutedFn(i, n, _) => {
                 if let Some(mut m) = member(n, units[i].src()) {
                     m.kind = Kind::Method;
                     out.push(m);
@@ -821,7 +813,7 @@ fn path_items<'a>(typer: &Typer<'_, 'a>, segments: &[&'a str]) -> Vec<Completion
                 out.extend(impl_methods(&units[i], n, |m| !has_recv(m)));
                 out.extend(impl_consts(&units[i], n));
             }
-            Source::Trait(i, n) => {
+            Source::Trait(i, n, _) => {
                 out.extend(trait_methods(&units[i], n, |m| !has_recv(m)));
                 out.extend(trait_consts(&units[i], n));
             }

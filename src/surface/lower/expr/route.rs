@@ -15,8 +15,8 @@ use crate::surface::{SRule, ast};
 use crate::syntax::{Builtin, Expr, IntTy, Mutability, RawOp, RootEffect, Span, Ty};
 
 /// A kind of receiver whose methods include a std module's functions.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Kind {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kind {
     /// A slice view `&[T]`, an array `[T; N]` or a `Buf<T>`, and a range of one (decision
     /// 10541): Rust's `[T]` methods, which reach `[T; N]` and `Vec<T>` alike.
     Slice,
@@ -31,10 +31,10 @@ enum Kind {
 }
 
 /// A std module's functions as methods of a kind of receiver.
-struct Route {
-    kind: Kind,
+pub(crate) struct Route {
+    pub(crate) kind: Kind,
     /// `std::<module>`, whose `pub fn m` is `m__std__<module>`.
-    module: &'static str,
+    pub(crate) module: &'static str,
     /// The module's functions that are no method of the kind: the index and range sugar's own,
     /// and a name whose Rust method means another thing; each with what the call says when no
     /// later row takes the receiver (`None`: nothing, the name is left to the receiver's type).
@@ -44,7 +44,7 @@ struct Route {
 /// The rows, tried in order: a slice (a `Buf<u8>` and a `&Slice<u8>` among them) takes
 /// `std::slice`'s function of a name both modules declare (`starts_with`), a byte view or byte
 /// array `std::bytes`'.
-const ROUTES: [Route; 3] = [
+pub(crate) const ROUTES: [Route; 3] = [
     Route {
         kind: Kind::Slice,
         module: "slice",
@@ -82,9 +82,22 @@ const ROUTES: [Route; 3] = [
     },
 ];
 
+impl Route {
+    /// Whether this row routes a method `name` its module declares: none of its exceptions,
+    /// and no `_checked` variant, which `Panic` picks in place of the plain one.
+    pub(crate) fn routes(&self, name: &str) -> bool {
+        !name.ends_with("_checked") && !self.not_methods.iter().any(|(n, _)| *n == name)
+    }
+
+    /// What a call of `name`, one of this row's exceptions, says when no later row takes it.
+    fn refusal(&self, name: &str) -> Option<&'static str> {
+        (self.not_methods.iter()).find_map(|(n, why)| (*n == name).then_some(*why).flatten())
+    }
+}
+
 impl Kind {
     /// Whether `ty`, a routed function's first parameter, takes this kind, and as what borrow.
-    fn takes(self, ty: &Ty) -> Option<bool> {
+    pub(crate) fn takes(self, ty: &Ty) -> Option<bool> {
         let Ty::Borrow(m, inner, _) = ty else {
             return None;
         };
@@ -109,16 +122,6 @@ pub(super) const BYTES_NOT_ITERATED: &str = "a byte view `&[u8]` or byte array i
 pub(crate) fn byte_method(name: &str) -> bool {
     let row = ROUTES.iter().find(|r| r.kind == Kind::Bytes);
     row.is_some_and(|r| !r.not_methods.iter().any(|(n, _)| *n == name))
-}
-
-/// Whether `name` is excluded from routed methods for std module `module` (`"slice"`, `"bytes"`,
-/// `"iter"`): `ROUTES`'s `not_methods` plus `*_checked` variants.
-pub(crate) fn routed_excluded(module: &str, name: &str) -> bool {
-    name.ends_with("_checked")
-        || ROUTES
-            .iter()
-            .find(|r| r.module == module)
-            .is_some_and(|r| r.not_methods.iter().any(|(n, _)| *n == name))
 }
 
 /// `p(arg)`, the byte view of a `&Slice<u8>` (`slice_bytes_mut` when `mutable`), as the program
@@ -177,7 +180,7 @@ impl BodyLowerer<'_> {
         span: Span,
         expected: Option<&ITy>,
     ) -> Option<(Expr, ITy)> {
-        if targs.is_some() || mname.ends_with("_checked") {
+        if targs.is_some() {
             return None;
         }
         // `b[lo..hi].m(…)` is the method of the view `&b[lo..hi]` (`&mut`).
@@ -195,8 +198,8 @@ impl BodyLowerer<'_> {
         let mut seen: Option<View> = None;
         let mut bytes: Option<bool> = None;
         for route in ROUTES.iter().filter(|r| r.kind != Kind::Iter) {
-            if let Some((_, why)) = route.not_methods.iter().find(|(n, _)| *n == mname) {
-                refused = refused.or(*why);
+            if !route.routes(mname) {
+                refused = refused.or(route.refusal(mname));
                 continue;
             }
             let plain = format!("{mname}__std__{}", route.module);
@@ -381,7 +384,7 @@ impl BodyLowerer<'_> {
             self.infer.shallow_resolve(base_ty),
             ITy::Error | ITy::Var(_)
         );
-        if targs.is_some() || unknown {
+        if targs.is_some() || unknown || !route.routes(mname) {
             return None;
         }
         let name = format!("{mname}__std__{}", route.module);

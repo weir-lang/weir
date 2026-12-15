@@ -5584,7 +5584,6 @@ fn completion_offers_routed_slice_bytes_array_and_iter_methods() {
             "split_first",
             "iter_mut",
             "copy_within",
-            "copy_from_slice",
             "partition_point",
             "select_nth_unstable",
         ],
@@ -5593,6 +5592,7 @@ fn completion_offers_routed_slice_bytes_array_and_iter_methods() {
     lacks(
         &buf_int,
         &[
+            "copy_from_slice",
             "lines",
             "trim",
             "parse_int",
@@ -5813,6 +5813,98 @@ fn main() -> usize with Alloc, Panic {
         &checked_v,
         &["push", "sort", "chunks", "windows", "split_at", "iter_mut"],
         "checked Buf<Int>",
+    );
+}
+
+/// The six methods the lowering takes before any routed function (`len`, `iter`, `iter_mut`,
+/// `as_slice`, `as_mut_slice`, `copy_from_slice`, each with its own receiver rule) are offered
+/// on each kind of receiver exactly where `weir check` accepts the call on a receiver of that
+/// kind that can be written through: a `Buf` has no `copy_from_slice` (its range has), a byte
+/// view or byte array no iterator or array view. `v.len()` on a `Buf` types as `usize`.
+#[test]
+fn completion_offers_a_view_method_where_the_check_accepts_it() {
+    use lsp::completion::complete;
+    let labels = |buf: &str| -> Vec<String> {
+        let (src, at) = cursor(buf);
+        (complete(None, &src, at).into_iter())
+            .map(|i| i.label.to_string())
+            .collect()
+    };
+    let names = [
+        "copy_from_slice",
+        "len",
+        "iter",
+        "iter_mut",
+        "as_slice",
+        "as_mut_slice",
+    ];
+    let accepted: [(&str, &[&str]); 5] = [
+        ("Buf<Int>", &["len", "iter", "iter_mut"]),
+        ("&[Int]", &["copy_from_slice", "len", "iter", "iter_mut"]),
+        ("[Int; 4]", &names),
+        ("&[u8]", &["copy_from_slice", "len"]),
+        ("[u8; 4]", &["copy_from_slice", "len"]),
+    ];
+    for (ty, want) in accepted {
+        let got = labels(&format!(
+            "use std::buf::{{Buf}};\nfn f(x: {ty}) {{\n    x.$0\n}}\n"
+        ));
+        let offered: Vec<&str> = (names.iter().copied())
+            .filter(|m| got.iter().any(|l| l == m))
+            .collect();
+        assert_eq!(offered, want, "{ty}: {got:?}");
+    }
+    let ranged = labels("use std::buf::{Buf};\nfn f(v: Buf<Int>) {\n    v[..].$0\n}\n");
+    assert!(ranged.iter().any(|l| l == "copy_from_slice"), "{ranged:?}");
+    let usize_members = labels("fn f(n: usize) {\n    n.$0\n}\n");
+    assert!(!usize_members.is_empty());
+    assert_eq!(
+        labels("use std::buf::{Buf};\nfn f(v: Buf<Int>) {\n    v.len().$0\n}\n"),
+        usize_members
+    );
+}
+
+/// A trait's method reached through an `impl` of it reads the trait's type parameters as that
+/// impl's arguments and `Self::Name` as its `type Name`: `Iterator::last` of a `BufIter<Pt>`
+/// gives `Option<&Pt>`, a user trait's default the type its impl names.
+#[test]
+fn completion_reads_a_trait_method_through_the_impl_it_reaches() {
+    use lsp::completion::complete;
+    let labels = |buf: &str| -> Vec<String> {
+        let (src, at) = cursor(buf);
+        (complete(None, &src, at).into_iter())
+            .map(|i| i.label.to_string())
+            .collect()
+    };
+    let iter = "use std::buf::{Buf};\nstruct Pt { x: Int }\nfn f(v: Buf<Pt>) {\n    v.iter().last()?.$0\n}\n";
+    assert_eq!(labels(iter), ["x"]);
+    let user = "\
+struct Pt { x: Int }
+struct W { p: Pt }
+trait Boxed<T> {
+    fn get(&self) -> T;
+    fn inner(&self) -> Option<T> { Some(self.get()) }
+}
+impl Boxed<Pt> for W {
+    fn get(&self) -> Pt { todo }
+}
+trait Out {
+    type Item;
+    fn one(&self) -> Self::Item;
+    fn again(&self) -> Self::Item { self.one() }
+}
+impl Out for W {
+    type Item = Pt;
+    fn one(&self) -> Pt { todo }
+}
+fn f(w: W) {
+    w.inner()?.$0
+}
+";
+    assert_eq!(labels(user), ["x"]);
+    assert_eq!(
+        labels(&user.replace("w.inner()?.$0", "w.again().$0")),
+        ["x"]
     );
 }
 
