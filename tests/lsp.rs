@@ -5044,6 +5044,288 @@ impl dbg::Debug for Item = DeriveDebug;
     assert_eq!(item_labels, vec!["id", "debug"]);
 }
 
+/// Completion recognizes bracket types (`&[u8]`, `[u8; N]`, `&[T]`, `[T; N]`), borrowed-view
+/// trait impls (`impl Eq for &[u8]`, `impl Debug for &[T]`), specialized impls (`Buf<u8>` vs
+/// `Buf<Int>`, `Option<&T>` vs `Option<Int>`), `Rc`/`Arc` auto-deref, checked types with generic
+/// arguments, and mid-edit CST expressions (`b"…"`, `&e`, `*e`, `[a, b]`, `v[i]`, `&v[lo..hi]`,
+/// `a..b`).
+#[test]
+fn completion_recognizes_views_arrays_smart_pointers_and_specialized_impls() {
+    use lsp::completion::{Checked, complete};
+    let labels = |checked: Option<&Checked<'_>>, buf: &str| -> Vec<String> {
+        let (src, at) = cursor(buf);
+        complete(checked, &src, at)
+            .into_iter()
+            .map(|i| i.label.to_string())
+            .collect()
+    };
+    let has = |got: &[String], want: &[&str], ctx: &str| {
+        for m in want {
+            assert!(
+                got.iter().any(|l| l == m),
+                "{ctx}: missing `{m}` in {got:?}"
+            );
+        }
+    };
+    let lacks = |got: &[String], bad: &[&str], ctx: &str| {
+        for m in bad {
+            assert!(
+                !got.iter().any(|l| l == m),
+                "{ctx}: unexpected `{m}` in {got:?}"
+            );
+        }
+    };
+
+    // `&[u8]` gets `impl Bytes` and `&[u8]` trait impls (`Eq`, `Ord`, `Hash`, `Display`, `Debug`, `Encode`).
+    let byte_view = labels(None, "fn f(b: &[u8]) {\n    b.$0\n}\n");
+    has(
+        &byte_view,
+        &[
+            "len",
+            "get",
+            "set",
+            "copy_from_slice",
+            "eq",
+            "cmp",
+            "hash",
+            "debug",
+            "fmt",
+            "encode",
+        ],
+        "&[u8]",
+    );
+
+    // `[u8; N]` gets `impl Bytes`, but NOT `&[u8]`-only trait impls (`Eq`, `Ord`, `Display`, `Encode`).
+    let byte_arr = labels(None, "fn f(a: [u8; 4]) {\n    a.$0\n}\n");
+    has(
+        &byte_arr,
+        &["len", "get", "set", "copy_from_slice"],
+        "[u8; 4]",
+    );
+    lacks(&byte_arr, &["eq", "cmp", "fmt", "encode"], "[u8; 4]");
+
+    let byte_repeat = labels(None, "fn f() {\n    let a = [0u8; 4];\n    a.$0\n}\n");
+    has(&byte_repeat, &["len", "get", "set"], "[0u8; 4]");
+    lacks(&byte_repeat, &["eq", "cmp"], "[0u8; 4]");
+
+    // `&[T]` and `&Slice<T>` match `impl<T: Debug> Debug for &[T]`.
+    has(
+        &labels(None, "fn f(s: &[Int]) {\n    s.$0\n}\n"),
+        &["debug"],
+        "&[Int]",
+    );
+    has(
+        &labels(None, "fn f(s: &Slice<Int>) {\n    s.$0\n}\n"),
+        &["debug"],
+        "&Slice<Int>",
+    );
+
+    // Specialized impls: `Buf<u8>` vs `Buf<Int>` vs `Buf<u32>`.
+    let buf_u8 = labels(
+        None,
+        "use std::buf::{Buf};\nfn f(v: Buf<u8>) {\n    v.$0\n}\n",
+    );
+    has(
+        &buf_u8,
+        &["push", "as_bytes", "as_bytes_mut", "extend_from_bytes"],
+        "Buf<u8>",
+    );
+    lacks(&buf_u8, &["extend_bits"], "Buf<u8>");
+
+    let buf_int = labels(
+        None,
+        "use std::buf::{Buf};\nfn f(v: Buf<Int>) {\n    v.$0\n}\n",
+    );
+    has(&buf_int, &["push", "pop"], "Buf<Int>");
+    lacks(
+        &buf_int,
+        &[
+            "as_bytes",
+            "as_bytes_mut",
+            "extend_from_bytes",
+            "extend_bits",
+        ],
+        "Buf<Int>",
+    );
+
+    let buf_u32 = labels(
+        None,
+        "use std::buf::{Buf};\nfn f(v: Buf<u32>) {\n    v.$0\n}\n",
+    );
+    has(&buf_u32, &["push", "extend_bits"], "Buf<u32>");
+    lacks(&buf_u32, &["as_bytes"], "Buf<u32>");
+
+    // Unchecked `Buf::from_slice(&[1, 2, 3])` binds `T = Int` through array unsizing.
+    let from_slice = labels(
+        None,
+        "use std::buf::{Buf};\nfn f() {\n    let v = Buf::from_slice(&[1, 2, 3]);\n    v.$0\n}\n",
+    );
+    has(
+        &from_slice,
+        &["push", "pop"],
+        "unchecked Buf::from_slice(&[1, 2, 3])",
+    );
+    lacks(
+        &from_slice,
+        &["as_bytes", "extend_bits"],
+        "unchecked Buf::from_slice(&[1, 2, 3])",
+    );
+
+    // Generic `&[T]` instantiated with `u8` stays `&Slice<u8>`, not `&Bytes`.
+    let generic_u8_slice = labels(
+        None,
+        "fn view<T>(x: T) -> &[T] {\n    todo\n}\nfn f() {\n    view(1u8).$0\n}\n",
+    );
+    has(&generic_u8_slice, &["debug"], "view(1u8)");
+    lacks(&generic_u8_slice, &["put_str", "align_offset"], "view(1u8)");
+
+    // Specialized `Option` impls: `Option<Int>` vs `Option<&Int>` vs `Option<Option<Int>>`.
+    let opt_int = labels(None, "fn f(o: Option<Int>) {\n    o.$0\n}\n");
+    has(&opt_int, &["is_some", "unwrap"], "Option<Int>");
+    lacks(&opt_int, &["flatten", "copied"], "Option<Int>");
+
+    let opt_ref = labels(None, "fn f(o: Option<&Int>) {\n    o.$0\n}\n");
+    has(&opt_ref, &["is_some", "copied"], "Option<&Int>");
+    lacks(&opt_ref, &["flatten"], "Option<&Int>");
+
+    let opt_opt = labels(None, "fn f(o: Option<Option<Int>>) {\n    o.$0\n}\n");
+    has(&opt_opt, &["is_some", "flatten"], "Option<Option<Int>>");
+    lacks(&opt_opt, &["copied"], "Option<Option<Int>>");
+
+    // `Rc<T>` and `Arc<T>` auto-deref, plus `&e` and `*e`.
+    let ptrs = "\
+struct Point { x: Int, y: Int }
+impl Point { fn norm(&self) -> Int { self.x } }
+fn f(r: Rc<Point>, a: Arc<Point>, p: Point) {
+    r.$0
+}
+";
+    assert_eq!(labels(None, ptrs), vec!["x", "y", "norm"]);
+    assert_eq!(
+        labels(None, &ptrs.replace("r.$0", "a.$0")),
+        vec!["x", "y", "norm"]
+    );
+    assert_eq!(
+        labels(None, &ptrs.replace("r.$0", "(*r).$0")),
+        vec!["x", "y", "norm"]
+    );
+    assert_eq!(
+        labels(None, &ptrs.replace("r.$0", "let q = &p;\n    q.$0")),
+        vec!["x", "y", "norm"]
+    );
+    assert_eq!(
+        labels(
+            None,
+            &ptrs.replace("r.$0", "let q = &p;\n    let v = *q;\n    v.$0")
+        ),
+        vec!["x", "y", "norm"]
+    );
+
+    // Mid-edit expressions: `b"…"`, `s.as_bytes()`, `[Point { … }]`, `v[0]`, `b[0]`, `&b[1..3]`, `&v[1..3]`, `0..10`.
+    let byte_lit = labels(None, "fn f() {\n    let b = b\"hello\";\n    b.$0\n}\n");
+    has(&byte_lit, &["len", "get", "eq", "cmp"], "b\"hello\"");
+
+    let str_bytes = labels(None, "fn f(s: Str) {\n    s.as_bytes().$0\n}\n");
+    has(&str_bytes, &["len", "get", "eq", "cmp"], "s.as_bytes()");
+
+    let arr_elem = labels(
+        None,
+        "struct Pt { x: Int }\nfn f() {\n    let a = [Pt { x: 1 }];\n    a[0].$0\n}\n",
+    );
+    assert_eq!(arr_elem, vec!["x"]);
+
+    let buf_elem = labels(
+        None,
+        "use std::buf::{Buf};\nstruct Pt { x: Int }\nfn f(v: Buf<Pt>) {\n    v[0].$0\n}\n",
+    );
+    assert_eq!(buf_elem, vec!["x"]);
+
+    let byte_elem = labels(None, "fn f(b: &[u8]) {\n    b[0].$0\n}\n");
+    has(&byte_elem, &["count_ones", "leading_zeros"], "b[0]");
+
+    let byte_sub = labels(
+        None,
+        "fn f(b: [u8; 8]) {\n    let s = &b[1..3];\n    s.$0\n}\n",
+    );
+    has(&byte_sub, &["len", "eq", "cmp"], "&b[1..3]");
+
+    let buf_sub = labels(
+        None,
+        "use std::buf::{Buf};\nfn f(v: Buf<Int>) {\n    let s = &v[1..3];\n    s.$0\n}\n",
+    );
+    has(&buf_sub, &["debug"], "&v[1..3]");
+
+    let range = labels(None, "fn f() {\n    (0..10).$0\n}\n");
+    has(&range, &["start", "end", "iter", "debug"], "(0..10).");
+    let range_iter = labels(None, "fn f() {\n    (0..=10).iter().$0\n}\n");
+    has(
+        &range_iter,
+        &["next", "map", "filter", "sum", "collect"],
+        "(0..=10).iter().",
+    );
+
+    // Checked analysis preserves `&[u8]`, `Buf<u8>` vs `Buf<Int>`, and `Rc<Point>` types.
+    let checked_src = "\
+use std::buf::{Buf};
+
+struct Point: copy { x: Int }
+impl Point { fn norm(&self) -> Int { self.x } }
+
+fn main() -> Int with Alloc, Panic {
+    let b = b\"hi\";
+    let vu = b.to_buf();
+    let vi = Buf::from_slice(&[1]);
+    let r = rc(Point { x: 1 });
+    let a = b.len();
+    let c = vu.len();
+    let d = vi.len();
+    r.norm() + (a + c + d).wrap::<Int>()
+}
+";
+    let an = Analysis::load(
+        "checked_views.weir",
+        checked_src,
+        &FsLoader,
+        Default::default(),
+    );
+    assert!(
+        an.report().is_ok(),
+        "checked_src must elaborate and check: {:?}",
+        an.program().err()
+    );
+    let checked = Checked {
+        an: &an,
+        file: an.entry_file(),
+        watch: None,
+    };
+    let checked_b = labels(
+        Some(&checked),
+        &checked_src.replace("let a = b.len();", "let a = b.$0"),
+    );
+    has(&checked_b, &["len", "get", "eq", "cmp"], "checked &[u8]");
+
+    let checked_vu = labels(
+        Some(&checked),
+        &checked_src.replace("let c = vu.len();", "let c = vu.$0"),
+    );
+    has(&checked_vu, &["push", "as_bytes"], "checked Buf<u8>");
+    lacks(&checked_vu, &["extend_bits"], "checked Buf<u8>");
+
+    let checked_vi = labels(
+        Some(&checked),
+        &checked_src.replace("let d = vi.len();", "let d = vi.$0"),
+    );
+    has(&checked_vi, &["push", "pop"], "checked Buf<Int>");
+    lacks(
+        &checked_vi,
+        &["as_bytes", "extend_bits"],
+        "checked Buf<Int>",
+    );
+
+    let checked_r = labels(Some(&checked), &checked_src.replace("r.norm()", "r.$0"));
+    assert_eq!(checked_r, vec!["x", "norm"]);
+}
+
 /// A chain of locals each initialized by the one before is followed a bounded number of links:
 /// a long one neither overflows the stack nor completes, a short one completes.
 #[test]
@@ -5844,20 +6126,35 @@ fn completion_over_example_prefixes_offers_one_type() {
                     let Some(ty) = n.child_node(K::Ty) else {
                         continue;
                     };
-                    let Some(name) = idents(ty, src).last().copied() else {
-                        continue;
+                    let owner = if ty.tokens().next().is_some_and(|t| t.text(src) == "&") {
+                        let Some(inner) = ty.child_node(K::Ty) else {
+                            continue;
+                        };
+                        if !inner.tokens().next().is_some_and(|t| t.text(src) == "[") {
+                            continue;
+                        }
+                        let name = match inner.child_node(K::Ty).map(|t| idents(t, src)) {
+                            Some(ids) if ids.as_slice() == ["u8"] => "Bytes",
+                            Some(_) => "Slice",
+                            None => continue,
+                        };
+                        (String::new(), name.to_string())
+                    } else {
+                        let Some(name) = idents(ty, src).last().copied() else {
+                            continue;
+                        };
+                        let tparams = n
+                            .child_node(K::TParams)
+                            .map(|t| t.text(src))
+                            .unwrap_or_default();
+                        if tparams
+                            .split(|c: char| !c.is_alphanumeric())
+                            .any(|p| p == name)
+                        {
+                            continue;
+                        }
+                        key(name)
                     };
-                    let tparams = n
-                        .child_node(K::TParams)
-                        .map(|t| t.text(src))
-                        .unwrap_or_default();
-                    if tparams
-                        .split(|c: char| !c.is_alphanumeric())
-                        .any(|p| p == name)
-                    {
-                        continue;
-                    }
-                    let owner = key(name);
                     if let Some(qn) = n
                         .child_node(K::ImplTrait)
                         .and_then(|t| t.child_node(K::QualName))

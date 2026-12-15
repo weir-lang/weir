@@ -526,14 +526,14 @@ fn members_at<'a>(
         Some(Binder::Typed(..) | Binder::Recv(..)) => None,
         Some(Binder::Unknown) | None => checked_type(checked, source, lo, hi),
     };
-    let ty = match exact.as_deref().map(typing::type_head) {
-        Some(head) => typer.checked_head(head),
-        None => match typing::node_at(typer.root, lo, hi) {
+    let ty = exact
+        .as_deref()
+        .and_then(|s| typer.checked_ty(s))
+        .or_else(|| match typing::node_at(typer.root, lo, hi) {
             Some(n) => typer.type_of(n),
             // A receiver a statement that did not parse holds as tokens: a local's name.
             None => typer.local_type(recv, lo),
-        },
-    };
+        });
     ty.map(|ty| members(typer, &ty)).unwrap_or_default()
 }
 

@@ -10,7 +10,7 @@ use std::fmt;
 
 use super::completion;
 use super::decl::{self, Binder};
-use super::units::{self, Unit, Use};
+use super::units::{self, Origin, Unit, Use};
 use crate::Analysis;
 use crate::stdlib;
 use crate::surface::cst::{Node, SyntaxKind as K};
@@ -231,23 +231,57 @@ pub(super) enum Ty<'u> {
         mutable: bool,
         to: Box<Ty<'u>>,
     },
+    /// Fixed-size array `[T; N]` (including `[u8; N]`).
+    Array(Box<Ty<'u>>),
     /// `Self` in a trait: whatever implements it (the trait's unit and node).
     Implementor(usize, &'u Node),
     /// What the declarations do not tell: a callee's type parameter nothing fixed.
     Unknown,
 }
 
-impl Ty<'_> {
-    /// The type of the value behind its references and boxes.
+impl<'u> Ty<'u> {
+    fn builtin(name: &'static str, args: Vec<Ty<'u>>) -> Self {
+        Ty::Named {
+            decl: Decl::Builtin,
+            name,
+            args,
+        }
+    }
+
+    fn is_u8(&self) -> bool {
+        matches!(
+            self,
+            Ty::Named {
+                decl: Decl::Builtin,
+                name: "u8",
+                ..
+            }
+        )
+    }
+
+    /// The type of the value behind its references and smart pointers (`Box`, `Rc`, `Arc`).
     fn deref(&self) -> &Self {
         match self {
             Ty::Ref { to, .. } => to.deref(),
             Ty::Named {
                 decl: Decl::Builtin,
-                name: "Box",
+                name: "Box" | "Rc" | "Arc",
                 args,
             } => args.first().map_or(self, Ty::deref),
             ty => ty,
+        }
+    }
+
+    /// One dereference (`*x`) through `&`, `Box`, `Rc`, or `Arc`.
+    fn peel_one(&self) -> Option<Self> {
+        match self {
+            Ty::Ref { to, .. } => (**to).clone().known(),
+            Ty::Named {
+                decl: Decl::Builtin,
+                name: "Box" | "Rc" | "Arc",
+                args,
+            } => args.first().cloned().and_then(Ty::known),
+            _ => None,
         }
     }
 
@@ -260,6 +294,11 @@ impl Ty<'_> {
 impl fmt::Display for Ty<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Ty::Named {
+                decl: Decl::Builtin,
+                name: "Bytes",
+                args,
+            } if args.is_empty() => f.write_str("[u8]"),
             Ty::Named { name, args, .. } => {
                 f.write_str(name)?;
                 for (k, a) in args.iter().enumerate() {
@@ -273,6 +312,7 @@ impl fmt::Display for Ty<'_> {
                 }
             }
             Ty::Ref { mutable, to } => write!(f, "&{}{to}", if *mutable { "mut " } else { "" }),
+            Ty::Array(elem) => write!(f, "[{elem}; _]"),
             Ty::Implementor(..) => f.write_str("Self"),
             Ty::Unknown => f.write_str("_"),
         }
@@ -320,6 +360,12 @@ fn is_type(n: &Node) -> bool {
 
 /// The type of literal token `t`, when its text alone decides it.
 fn literal_type(t: &Token) -> Option<Ty<'static>> {
+    if t.kind == TokenKind::ByteStr {
+        return Some(Ty::Ref {
+            mutable: false,
+            to: Box::new(Ty::builtin("Bytes", Vec::new())),
+        });
+    }
     let name = match t.kind {
         TokenKind::Int(_, Some(ty)) => ty.name(),
         TokenKind::Int(_, None) => "Int",
@@ -330,39 +376,63 @@ fn literal_type(t: &Token) -> Option<Ty<'static>> {
         TokenKind::Kw => "Bool",
         _ => return None,
     };
-    Some(Ty::Named {
-        decl: Decl::Builtin,
-        name,
-        args: Vec::new(),
-    })
+    Some(Ty::builtin(name, Vec::new()))
 }
 
-/// The name of the type whose members a value of type `ty`, as the check writes it, has: `ty`'s
-/// own path behind its borrows and boxes (`buf::Buf` of `&mut Box<buf::Buf<Int>> in r`).
-pub(super) fn type_head(ty: &str) -> &str {
-    let mut t = ty.trim();
-    loop {
-        let inner = (t.strip_prefix('&'))
-            .map(|o| {
-                let o = o.trim_start();
-                (o.strip_prefix("mut"))
-                    .filter(|m| m.starts_with(char::is_whitespace))
-                    .unwrap_or(o)
-            })
-            .or_else(|| t.strip_prefix("Box<"))
-            .or_else(|| {
-                t.strip_prefix('{')
-                    .and_then(|o| Some(&o[o.find('}')? + 1..]))
-            });
-        match inner {
-            Some(inner) => t = inner.trim_start(),
-            None => break,
+/// Updates bracket nesting depth across `<>`, `[]`, `()`, `{}` (ignoring `->`).
+fn step_depth(depth: &mut usize, b: &[u8], i: usize) {
+    match b[i] {
+        b'<' | b'[' | b'(' | b'{' => *depth += 1,
+        b'>' if i > 0 && b[i - 1] == b'-' => {}
+        b'>' | b']' | b')' | b'}' => *depth = depth.saturating_sub(1),
+        _ => {}
+    }
+}
+
+/// Byte index in `s` of the `close` matching an already-consumed opener.
+fn matching_delim(s: &str, close: u8) -> Option<usize> {
+    let b = s.as_bytes();
+    let mut depth = 1usize;
+    for i in 0..b.len() {
+        step_depth(&mut depth, b, i);
+        if depth == 0 && b[i] == close {
+            return Some(i);
         }
     }
-    let end = t
-        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == ':'))
-        .unwrap_or(t.len());
-    &t[..end]
+    None
+}
+
+/// First top-level byte `target` in `s`, outside nested brackets.
+fn find_top_level(s: &str, target: u8) -> Option<usize> {
+    let b = s.as_bytes();
+    let mut depth = 0usize;
+    for i in 0..b.len() {
+        if depth == 0 && b[i] == target {
+            return Some(i);
+        }
+        step_depth(&mut depth, b, i);
+    }
+    None
+}
+
+/// Top-level `sep`-separated slices of `s`, outside nested brackets.
+fn split_top_level(s: &str, sep: u8) -> Vec<&str> {
+    let b = s.as_bytes();
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for i in 0..b.len() {
+        if depth == 0 && b[i] == sep {
+            out.push(&s[start..i]);
+            start = i + 1;
+        } else {
+            step_depth(&mut depth, b, i);
+        }
+    }
+    if start < s.len() || !out.is_empty() {
+        out.push(&s[start..]);
+    }
+    out
 }
 
 /// What the names of a callee's types stand for: its type parameters, each `Unknown` until a
@@ -492,6 +562,19 @@ impl<'u, 'a: 'u> Typer<'u, 'a> {
                 None => Ty::Unknown,
             };
         }
+        if first.kind == TokenKind::Sym(Sym::LBracket) {
+            let inner = n.child_node(K::Ty);
+            let elem = inner.map_or(Ty::Unknown, |t| self.ty(i, t, env));
+            if n.tokens().any(|t| t.kind == TokenKind::Sym(Sym::Semi)) {
+                return Ty::Array(Box::new(elem));
+            }
+            // Only literal `[u8]` is `Bytes`; `[T]` with `T = u8` is `Slice<u8>`.
+            let literal_u8 = inner.is_some_and(|t| idents(t, src).as_slice() == ["u8"]);
+            return match literal_u8 {
+                true => Ty::builtin("Bytes", Vec::new()),
+                false => Ty::builtin("Slice", vec![elem]),
+            };
+        }
         if first.kind != TokenKind::Ident {
             return Ty::Unknown;
         }
@@ -534,7 +617,31 @@ impl<'u, 'a: 'u> Typer<'u, 'a> {
             }
             return;
         }
-        if let [p] = idents(pattern, src)[..]
+        if first.kind == TokenKind::Sym(Sym::LBracket) {
+            if let Some(inner) = pattern.child_node(K::Ty) {
+                match actual.deref() {
+                    Ty::Array(elem) => self.bind(i, inner, elem, params),
+                    Ty::Named {
+                        decl: Decl::Builtin,
+                        name: "Slice",
+                        args,
+                    } => {
+                        if let Some(elem) = args.first() {
+                            self.bind(i, inner, elem, params);
+                        }
+                    }
+                    Ty::Named {
+                        decl: Decl::Builtin,
+                        name: "Bytes",
+                        ..
+                    } => self.bind(i, inner, &Ty::builtin("u8", Vec::new()), params),
+                    _ => {}
+                }
+            }
+            return;
+        }
+        let path = idents(pattern, src);
+        if let [p] = path[..]
             && let Some((_, slot)) = params.iter_mut().find(|(q, _)| *q == p)
         {
             if matches!(slot, Ty::Unknown) {
@@ -542,25 +649,168 @@ impl<'u, 'a: 'u> Typer<'u, 'a> {
             }
             return;
         }
-        if let (Some(targs), Ty::Named { args, .. }) =
-            (pattern.child_node(K::TArgs), actual.deref())
-        {
-            for (p, a) in targs.child_nodes_of(K::Ty).zip(args) {
-                self.bind(i, p, a, params);
+        let Some(targs) = pattern.child_node(K::TArgs) else {
+            return;
+        };
+        let Some(pat_decl) = self.resolve(i, &path) else {
+            return;
+        };
+        let pat_name = path[path.len() - 1];
+        match actual.deref() {
+            // `&[T; N]` (`T != u8`) unsizes to `&Slice<T>` (e.g. `Buf::from_slice(&[1, 2, 3])`).
+            Ty::Array(elem)
+                if !elem.is_u8() && matches!((pat_decl, pat_name), (Decl::Builtin, "Slice")) =>
+            {
+                if let Some(p) = targs.child_nodes_of(K::Ty).next() {
+                    self.bind(i, p, elem, params);
+                }
             }
+            Ty::Named { decl, name, args } if same((pat_decl, pat_name), (*decl, name)) => {
+                for (p, a) in targs.child_nodes_of(K::Ty).zip(args) {
+                    self.bind(i, p, a, params);
+                }
+            }
+            _ => {}
         }
     }
 
-    /// What `impl` node `imp` of unit `i` is for, when that is a named type whose last segment
-    /// is `name`: so no type parameter is looked up, as no type the typer gives is one.
-    fn impl_for(&self, i: usize, imp: &Node, name: &str) -> Option<Decl<'u>> {
-        let src = self.units[i].src();
-        let ty = imp.child_node(K::Ty)?;
-        let last = ty.tokens().rfind(|t| t.kind == TokenKind::Ident)?;
-        if last.text(src) != name {
-            return None;
+    /// Whether type pattern node `pat` of unit `i` (with impl type parameters `imp_tparams`)
+    /// matches concrete or partially-known type `actual`.
+    fn pattern_matches(&self, i: usize, pat: &Node, actual: &Ty<'u>, imp_tparams: &[&str]) -> bool {
+        if matches!(actual, Ty::Unknown) {
+            return true;
         }
-        self.resolve(i, &idents(ty, src))
+        let src = self.units[i].src();
+        let Some(first) = pat.tokens().next() else {
+            return true;
+        };
+        if first.kind == TokenKind::Sym(Sym::Amp) {
+            let Ty::Ref { mutable, to } = actual else {
+                return false;
+            };
+            let pat_mut = pat.tokens().any(|t| t.text(src) == "mut");
+            if pat_mut != *mutable {
+                return false;
+            }
+            return pat
+                .child_node(K::Ty)
+                .is_none_or(|inner| self.pattern_matches(i, inner, to, imp_tparams));
+        }
+        if first.kind == TokenKind::Sym(Sym::LBracket) {
+            let inner = pat.child_node(K::Ty);
+            if pat.tokens().any(|t| t.kind == TokenKind::Sym(Sym::Semi)) {
+                let Ty::Array(elem) = actual else {
+                    return false;
+                };
+                return inner.is_none_or(|p| self.pattern_matches(i, p, elem, imp_tparams));
+            }
+            let is_bytes_pat = inner.is_some_and(|p| {
+                let ids = idents(p, src);
+                ids.as_slice() == ["u8"] && !imp_tparams.contains(&"u8")
+            });
+            if is_bytes_pat {
+                return matches!(
+                    actual,
+                    Ty::Named {
+                        decl: Decl::Builtin,
+                        name: "Bytes",
+                        ..
+                    }
+                );
+            }
+            let Ty::Named {
+                decl: Decl::Builtin,
+                name: "Slice",
+                args,
+            } = actual
+            else {
+                return false;
+            };
+            return match (inner, args.first()) {
+                (Some(p), Some(a)) => self.pattern_matches(i, p, a, imp_tparams),
+                _ => true,
+            };
+        }
+        if first.kind != TokenKind::Ident {
+            return true;
+        }
+        let path = idents(pat, src);
+        if let [p] = path[..]
+            && imp_tparams.contains(&p)
+        {
+            return true;
+        }
+        let Some(pat_decl) = self.resolve(i, &path) else {
+            return false;
+        };
+        let pat_name = path[path.len() - 1];
+        let Ty::Named { decl, name, args } = actual else {
+            return false;
+        };
+        if !same((pat_decl, pat_name), (*decl, name)) {
+            return false;
+        }
+        if let Some(targs) = pat.child_node(K::TArgs) {
+            for (p, a) in targs.child_nodes_of(K::Ty).zip(args) {
+                if !self.pattern_matches(i, p, a, imp_tparams) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Whether `impl` node `imp` of unit `i` applies to named type `target`, matching borrowed
+    /// unsized view targets (`&[u8]`, `&[T]`, `&Slice<T>`) when `allow_ref_view` is set.
+    fn impl_matches(&self, i: usize, imp: &Node, target: &Ty<'u>, allow_ref_view: bool) -> bool {
+        let Ty::Named { decl, name, args } = target else {
+            return false;
+        };
+        let src = self.units[i].src();
+        let Some(ty) = imp.child_node(K::Ty) else {
+            return false;
+        };
+        let Some(first) = ty.tokens().next() else {
+            return false;
+        };
+        // Borrowed unsized view impls: `impl Eq for &[u8]`, `impl<T: Debug> Debug for &[T]`.
+        if first.kind == TokenKind::Sym(Sym::Amp) {
+            if !allow_ref_view || !matches!((*decl, *name), (Decl::Builtin, "Bytes" | "Slice")) {
+                return false;
+            }
+            let Some(inner) = ty.child_node(K::Ty) else {
+                return false;
+            };
+            let imp_tparams: Vec<&str> = tparams(imp, src).collect();
+            return self.pattern_matches(i, inner, target, &imp_tparams);
+        }
+        let Some(last) = ty.tokens().rfind(|t| t.kind == TokenKind::Ident) else {
+            return false;
+        };
+        if last.text(src) != *name {
+            return false;
+        }
+        let imp_tparams: Vec<&str> = tparams(imp, src).collect();
+        let path = idents(ty, src);
+        if let [p] = path[..]
+            && imp_tparams.contains(&p)
+        {
+            return false;
+        }
+        let Some(of) = self.resolve(i, &path) else {
+            return false;
+        };
+        if !same((of, name), (*decl, name)) {
+            return false;
+        }
+        if let Some(targs) = ty.child_node(K::TArgs) {
+            for (p, a) in targs.child_nodes_of(K::Ty).zip(args) {
+                if !self.pattern_matches(i, p, a, &imp_tparams) {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     /// The trait that trait `impl` node `imp` of unit `i` implements, if it resolves to one.
@@ -573,53 +823,61 @@ impl<'u, 'a: 'u> Typer<'u, 'a> {
         }
     }
 
+    /// Fields, impls and implemented traits for named type `target`.
+    fn impl_sources(&self, target: &Ty<'u>, allow_ref_view: bool) -> Vec<Source<'u>> {
+        let Ty::Named { decl, .. } = target else {
+            return Vec::new();
+        };
+        let units: &'u [Unit<'a>] = self.units;
+        let mut out = Vec::new();
+        let home = match *decl {
+            Decl::Item(i, n) => {
+                if n.kind == K::Struct {
+                    out.push(Source::Fields(i, n));
+                }
+                Some(i)
+            }
+            Decl::Builtin => None,
+        };
+        let order = home
+            .into_iter()
+            .chain((0..units.len()).filter(|&i| Some(i) != home));
+        for i in order {
+            let mut traits: Vec<(usize, &'u Node)> = Vec::new();
+            for imp in units[i].root().child_nodes_of(K::Impl) {
+                // A named generic impl (`impl H<T> Tr for T`) is not canonical on its own.
+                if imp.child_node(K::ImplName).is_some() {
+                    continue;
+                }
+                if self.impl_matches(i, imp, target, allow_ref_view) {
+                    let tr = self.impl_trait(i, imp);
+                    // A private trait of another module cannot be called from the buffer.
+                    if tr.is_some_and(|(ti, t)| !units[ti].visible(t)) {
+                        continue;
+                    }
+                    out.push(Source::Impl(i, imp));
+                    if let Some((ti, t)) = tr
+                        && !traits.iter().any(|(_, seen)| std::ptr::eq(*seen, t))
+                    {
+                        traits.push((ti, t));
+                    }
+                }
+            }
+            out.extend(traits.into_iter().map(|(ti, tr)| Source::Trait(ti, tr)));
+        }
+        out
+    }
+
     /// Where the members of a value of type `ty` are declared: the struct's fields, then each
     /// `impl` of the type its declaration's module holds (and the traits its trait impls
     /// implement, for derived impls and provided methods), then those of the others; a trait's
     /// methods for its implementor.
     pub(super) fn sources(&self, ty: &Ty<'u>) -> Vec<Source<'u>> {
-        let units: &'u [Unit<'a>] = self.units;
         match ty.deref() {
             Ty::Implementor(i, t) => vec![Source::Trait(*i, t)],
-            Ty::Named { decl, name, .. } => {
-                let mut out = Vec::new();
-                let home = match *decl {
-                    Decl::Item(i, n) => {
-                        if n.kind == K::Struct {
-                            out.push(Source::Fields(i, n));
-                        }
-                        Some(i)
-                    }
-                    Decl::Builtin => None,
-                };
-                let order = home
-                    .into_iter()
-                    .chain((0..units.len()).filter(|&i| Some(i) != home));
-                for i in order {
-                    let mut traits: Vec<(usize, &'u Node)> = Vec::new();
-                    for imp in units[i].root().child_nodes_of(K::Impl) {
-                        // A named generic impl (`impl H<T> Tr for T`) is not canonical on its own.
-                        if imp.child_node(K::ImplName).is_some() {
-                            continue;
-                        }
-                        let of = self.impl_for(i, imp, name);
-                        if of.is_some_and(|d| same((d, name), (*decl, name))) {
-                            let tr = self.impl_trait(i, imp);
-                            // A private trait of another module cannot be called from the buffer.
-                            if tr.is_some_and(|(ti, t)| !units[ti].visible(t)) {
-                                continue;
-                            }
-                            out.push(Source::Impl(i, imp));
-                            if let Some((ti, t)) = tr
-                                && !traits.iter().any(|(_, seen)| std::ptr::eq(*seen, t))
-                            {
-                                traits.push((ti, t));
-                            }
-                        }
-                    }
-                    out.extend(traits.into_iter().map(|(ti, tr)| Source::Trait(ti, tr)));
-                }
-                out
+            t @ Ty::Named { .. } => self.impl_sources(t, true),
+            Ty::Array(elem) if elem.is_u8() => {
+                self.impl_sources(&Ty::builtin("Bytes", Vec::new()), false)
             }
             _ => Vec::new(),
         }
@@ -700,11 +958,20 @@ impl<'u, 'a: 'u> Typer<'u, 'a> {
             }
             None => {}
         }
-        if f.child_node(K::TParams).is_some() {
+        let open_tparam = env.params.iter().any(|(p, ty)| {
+            p.starts_with(|c: char| c.is_ascii_uppercase()) && matches!(ty, Ty::Unknown)
+        });
+        if open_tparam {
             for (p, a) in f.child_nodes_of(K::Param).zip(args) {
                 if let (Some(pattern), Some(actual)) = (p.child_node(K::Ty), self.typed(a, depth)) {
                     self.bind(i, pattern, &actual, &mut env.params);
                 }
+            }
+            if let Some(imp) = owner
+                && imp.kind == K::Impl
+                && let Some(of) = imp.child_node(K::Ty)
+            {
+                env.self_ty = self.ty(i, of, &env).known();
             }
         }
         self.ty(i, result, &env).known()
@@ -740,29 +1007,94 @@ impl<'u, 'a: 'u> Typer<'u, 'a> {
         }
     }
 
-    /// The type the check wrote as `head` (`type_head`): the declaration the buffer names by it,
-    /// else std's item of that name, else a built-in or prelude type.
-    pub(super) fn checked_head(&self, head: &str) -> Option<Ty<'u>> {
+    /// Parses a type string formatted by the checker (`SurfaceTy` / `SurfaceTyPartial`) into a
+    /// `Ty`, preserving references, arrays, slices, byte views, and generic type arguments.
+    pub(super) fn checked_ty(&self, ty: &str) -> Option<Ty<'u>> {
+        let parsed = self.parse_checked(ty);
+        (!matches!(parsed.deref(), Ty::Unknown)).then_some(parsed)
+    }
+
+    fn parse_checked(&self, ty: &str) -> Ty<'u> {
+        let t = ty.trim();
+        if let Some(rest) = t.strip_prefix('&') {
+            let mut r = rest.trim_start();
+            let mut mutable = false;
+            loop {
+                if let Some(after) = r.strip_prefix("mut")
+                    && after.starts_with(|c: char| c.is_whitespace() || c == '{')
+                {
+                    mutable = true;
+                    r = after.trim_start();
+                } else if let Some(after) = r.strip_prefix('{')
+                    && let Some(close) = matching_delim(after, b'}')
+                {
+                    r = after[close + 1..].trim_start();
+                } else {
+                    break;
+                }
+            }
+            return Ty::Ref {
+                mutable,
+                to: Box::new(self.parse_checked(r)),
+            };
+        }
+        if let Some(rest) = t.strip_prefix('[') {
+            let Some(close) = matching_delim(rest, b']') else {
+                return Ty::Unknown;
+            };
+            let inside = &rest[..close];
+            if let Some(semi) = find_top_level(inside, b';') {
+                return Ty::Array(Box::new(self.parse_checked(&inside[..semi])));
+            }
+            let elem = self.parse_checked(inside);
+            return match elem.is_u8() {
+                true => Ty::builtin("Bytes", Vec::new()),
+                false => Ty::builtin("Slice", vec![elem]),
+            };
+        }
+        let head_end = t
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == ':'))
+            .unwrap_or(t.len());
+        let head = &t[..head_end];
+        if head.is_empty() || matches!(head, "_" | "fn" | "dyn" | "for") {
+            return Ty::Unknown;
+        }
+        let tail = t[head_end..].trim_start();
+        let args = match tail.strip_prefix('<') {
+            Some(rest) => match matching_delim(rest, b'>') {
+                Some(close) => split_top_level(&rest[..close], b',')
+                    .into_iter()
+                    .map(|a| self.parse_checked(a))
+                    .collect(),
+                None => Vec::new(),
+            },
+            None => Vec::new(),
+        };
+        self.checked_named(head, args).unwrap_or(Ty::Unknown)
+    }
+
+    /// Resolves a named type `head` from a checked type string with type arguments `args`: the
+    /// declaration the buffer names by it, else std's item of that name, else a built-in or
+    /// prelude type.
+    fn checked_named(&self, head: &str, args: Vec<Ty<'u>>) -> Option<Ty<'u>> {
         let units: &'u [Unit<'a>] = self.units;
         let path: Vec<&str> = head.split("::").collect();
-        let named = |i: usize, n: &'u Node| {
+        let named = |i: usize, n: &'u Node, args: Vec<Ty<'u>>| {
             let name = decl::name(n, units[i].src())?;
-            Some(self.filled(Decl::Item(i, n), name, Vec::new()))
+            Some(self.filled(Decl::Item(i, n), name, args))
         };
         match self.resolve(0, &path)? {
-            Decl::Item(i, n) => named(i, n),
+            Decl::Item(i, n) => named(i, n, args),
             Decl::Builtin => {
                 let name = path[path.len() - 1];
                 let std = stdlib::module_of(name)
                     .and_then(|m| self.module(0, &[stdlib::NAME, m]))
                     .and_then(|i| Some((i, units[i].items(name).find(|n| is_type(n))?)));
                 match std {
-                    Some((i, n)) => named(i, n),
-                    None => Some(self.filled(
-                        Decl::Builtin,
-                        completion::static_type_name(name)?,
-                        Vec::new(),
-                    )),
+                    Some((i, n)) => named(i, n, args),
+                    None => {
+                        Some(self.filled(Decl::Builtin, completion::static_type_name(name)?, args))
+                    }
                 }
             }
         }
@@ -877,7 +1209,92 @@ impl<'u, 'a: 'u> Typer<'u, 'a> {
                 } => args.into_iter().next()?.known(),
                 _ => None,
             },
+            K::ExprBorrow => {
+                let mutable = n.tokens().any(|t| t.text(src) == "mut");
+                Some(Ty::Ref {
+                    mutable,
+                    to: Box::new(self.typed(first()?, deeper)?),
+                })
+            }
+            K::ExprUnary => {
+                let op = n.tokens().next()?.kind;
+                let inner = self.typed(first()?, deeper)?;
+                match op {
+                    TokenKind::Sym(Sym::Star) => inner.peel_one(),
+                    TokenKind::Sym(Sym::Minus | Sym::Bang) => Some(inner),
+                    _ => None,
+                }
+            }
+            K::ExprArray | K::ExprArrayList => {
+                let elem = first()
+                    .and_then(|e| self.typed(e, deeper))
+                    .unwrap_or(Ty::Unknown);
+                Some(Ty::Array(Box::new(elem)))
+            }
+            K::ExprIndex => {
+                let base = self.typed(first()?, deeper)?;
+                let arg = n.child_node(K::IndexArg)?;
+                let range = arg.tokens().any(|t| t.kind == TokenKind::Sym(Sym::DotDot));
+                self.index_type(&base, range)
+            }
+            K::ExprRange => {
+                let inclusive = n.tokens().any(|t| t.kind == TokenKind::Sym(Sym::DotDotEq));
+                let name = if inclusive { "RangeInclusive" } else { "Range" };
+                let elem = n
+                    .child_nodes()
+                    .find_map(|e| self.typed(e, deeper))
+                    .unwrap_or(Ty::Unknown);
+                let i = self.module(0, &[stdlib::NAME, "iter"])?;
+                let decl = self.units[i].items(name).find(|n| is_type(n))?;
+                Some(self.filled(Decl::Item(i, decl), name, vec![elem]))
+            }
             _ => None,
+        }
+    }
+
+    /// The type of indexing `base` by a range (`base[lo..hi]`) or an element (`base[i]`).
+    fn index_type(&self, base: &Ty<'u>, range: bool) -> Option<Ty<'u>> {
+        let is_std_buf = |decl: Decl<'_>, name: &str| {
+            name == "Buf"
+                && matches!(decl, Decl::Item(i, _) if self.units[i].origin == Origin::Std("buf"))
+        };
+        if range {
+            match base.deref() {
+                Ty::Named {
+                    decl: Decl::Builtin,
+                    name: "Bytes",
+                    ..
+                } => Some(Ty::builtin("Bytes", Vec::new())),
+                Ty::Array(elem) if elem.is_u8() => Some(Ty::builtin("Bytes", Vec::new())),
+                Ty::Array(elem) => Some(Ty::builtin("Slice", vec![(**elem).clone()])),
+                Ty::Named {
+                    decl: Decl::Builtin,
+                    name: "Slice",
+                    args,
+                } => Some(Ty::builtin("Slice", args.clone())),
+                Ty::Named { decl, name, args } if is_std_buf(*decl, name) => {
+                    Some(Ty::builtin("Slice", args.clone()))
+                }
+                _ => None,
+            }
+        } else {
+            match base.deref() {
+                Ty::Named {
+                    decl: Decl::Builtin,
+                    name: "Bytes",
+                    ..
+                } => Some(Ty::builtin("u8", Vec::new())),
+                Ty::Array(elem) => (**elem).clone().known(),
+                Ty::Named {
+                    decl: Decl::Builtin,
+                    name: "Slice",
+                    args,
+                } => args.first().cloned().and_then(Ty::known),
+                Ty::Named { decl, name, args } if is_std_buf(*decl, name) => {
+                    args.first().cloned().and_then(Ty::known)
+                }
+                _ => None,
+            }
         }
     }
 
