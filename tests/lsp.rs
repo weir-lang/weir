@@ -7721,3 +7721,148 @@ fn completion_falls_back_past_a_program_failing_after_lowering_over_the_protocol
     );
     assert_eq!(client.shutdown_and_exit(), 0);
 }
+
+/// The type `query::editor_type` gives the span `text` (its `nth` occurrence in `src`) in `an`.
+fn type_of_span(an: &Analysis, src: &str, text: &str, nth: usize) -> Option<String> {
+    let lo = src.match_indices(text).nth(nth).expect(text).0 as u32;
+    let hi = lo + text.len() as u32;
+    weir::query::editor_type(an, an.entry_file(), lo, Some(hi), None).flatten()
+}
+
+/// What an editor shows at a `let`'s initializer is the value of the expression written there
+/// (`surface::Values`), never another Core W expression elaboration made at its span: a `?`'s
+/// error arm (`!`), its conversion, a slice's synthesized bounds (`usize`).
+#[test]
+fn editor_type_of_a_span_is_the_written_expressions_value() {
+    let opt = "\
+use std::env::{arg};
+
+fn port() -> Option<Int> with Alloc, Env {
+    let a = arg(0)?;
+    let p = a.parse_int().ok()?;
+    Some(p)
+}
+
+fn main() with Alloc, Env { port(); }
+";
+    let an = Analysis::load("values_option.weir", opt, &FsLoader, server_load());
+    assert!(an.report().is_ok(), "{:?}", an.program().err());
+    assert_eq!(
+        type_of_span(&an, opt, "arg(0)?", 0).as_deref(),
+        Some("std::buf::Buf<u8>")
+    );
+    assert_eq!(
+        type_of_span(&an, opt, "a.parse_int().ok()?", 0).as_deref(),
+        Some("Int")
+    );
+
+    let res = "\
+struct E {}
+enum F { from Wrap(E) }
+
+fn g() -> Result<Int, E> { Ok(1) }
+fn h() -> Result<Bool, F> {
+    let x = g()?;
+    Ok(x > 0)
+}
+fn k() -> Result<Bool, E> {
+    let y = g()?;
+    Ok(y > 0)
+}
+
+fn main() { h(); k(); }
+";
+    let an = Analysis::load("values_result.weir", res, &FsLoader, server_load());
+    assert!(an.report().is_ok(), "{:?}", an.program().err());
+    assert_eq!(type_of_span(&an, res, "g()?", 0).as_deref(), Some("Int"));
+    assert_eq!(type_of_span(&an, res, "g()?", 1).as_deref(), Some("Int"));
+
+    let slice = "\
+use std::buf::{Buf};
+
+fn main() with Alloc {
+    let v: Buf<Int> = Buf::new();
+    v.push(1);
+    let s = &v[..];
+    let n = s.len();
+}
+";
+    let an = Analysis::load("values_slice.weir", slice, &FsLoader, server_load());
+    assert!(an.report().is_ok(), "{:?}", an.program().err());
+    assert_eq!(
+        type_of_span(&an, slice, "&v[..]", 0).as_deref(),
+        Some("&{self[lo..hi]} Slice<Int> in heap")
+    );
+}
+
+/// A discarded value's implicit drop (`Destroy`, `()`) and the adapter a method call wraps its
+/// receiver in (`&mut it`) share the span of the expression written there, whose type an
+/// editor shows and completes from.
+#[test]
+fn editor_type_skips_drops_and_receiver_adapters_at_a_span() {
+    use lsp::completion::{Checked, complete};
+    let src = "\
+use std::buf::{Buf};
+
+fn main() with Alloc {
+    let v: Buf<Int> = Buf::new();
+    v.push(1);
+    v.clone();
+    let n = v.iter().count();
+}
+";
+    let an = Analysis::load("values_drop.weir", src, &FsLoader, server_load());
+    assert!(an.report().is_ok(), "{:?}", an.program().err());
+    assert_eq!(
+        type_of_span(&an, src, "v.clone()", 0).as_deref(),
+        Some("Buf<Int> in heap")
+    );
+    assert_eq!(
+        type_of_span(&an, src, "v.iter()", 0).as_deref(),
+        Some("std::buf::BufIter<Int> in heap")
+    );
+    let checked = Checked {
+        an: &an,
+        file: an.entry_file(),
+        watch: None,
+    };
+    let (buf, at) = cursor(&src.replace("    v.clone();", "    v.clone().$0"));
+    let labels: Vec<String> = complete(Some(&checked), &buf, at)
+        .into_iter()
+        .map(|i| i.label.to_string())
+        .collect();
+    for m in ["push", "pop", "len"] {
+        assert!(labels.iter().any(|l| l == m), "missing `{m}` in {labels:?}");
+    }
+}
+
+/// A buffer whose lowering failed elsewhere answers at a span what the clean buffer answers,
+/// as far as inference settled it (`surface::PartialTypes`, regions unspelled): the slice, not
+/// its synthesized bounds; the cloned buffer, not its drop.
+#[test]
+fn editor_type_of_a_span_in_a_failed_buffer_is_the_clean_ones() {
+    let clean = "\
+use std::buf::{Buf};
+
+fn main() with Alloc {
+    let v: Buf<Int> = Buf::new();
+    v.push(1);
+    let s = &v[..];
+    v.clone();
+    let n = s.len();
+}
+";
+    let failed = clean.replace(
+        "    let n = s.len();\n",
+        "    let n = s.len();\n    let z = nosuch;\n",
+    );
+    let an = Analysis::load("values_clean.weir", clean, &FsLoader, server_load());
+    assert!(an.report().is_ok(), "{:?}", an.program().err());
+    let bad = Analysis::load("values_failed.weir", &failed, &FsLoader, server_load());
+    assert!(bad.program().is_err());
+    for text in ["&v[..]", "v.clone()"] {
+        let want = type_of_span(&an, clean, text, 0).map(|t| t.replace(" in heap", ""));
+        assert!(want.is_some(), "{text}");
+        assert_eq!(type_of_span(&bad, &failed, text, 0), want, "{text}");
+    }
+}

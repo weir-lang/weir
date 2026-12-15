@@ -35,7 +35,7 @@ use super::env::{Env, Instance, Made, builtin_type, is_expr_form, ty_head};
 use super::infer::{InferTable, Snapshot};
 use super::ity::{ICapParam, ITy};
 use super::ty::{TpNames, TyScope, lower_bound_expr, lower_ty};
-use super::unused::BinderId;
+use super::unused::{BinderId, Bits};
 use crate::syntax::{
     Block, BlockId, Builtin, CapArg, CapArgKind, CapParam, Child, Expr, ExprId, ExprKind, GenOp,
     Guard, ItemId, ItemNodes, MAX_NESTING, MatchMode, Mutability, Param, SELF_PARAM, Span, Stmt,
@@ -83,6 +83,20 @@ enum Seen {
     /// The use its method makes of it as a receiver (`recv_use`). A receiver is that of the one
     /// call that writes it, so one fact of each kind answers every look at it.
     Use(PlaceUse),
+}
+
+/// Whether `e` is an adapter the lowering wrapped an operand in (`&mut x` a method call passes,
+/// `x[..]` a routed call views): its first operand has its span, which no written operand has.
+fn wraps_own_span(e: &ast::Expr) -> bool {
+    let operand = match &e.kind {
+        ast::ExprKind::Borrow(_, x)
+        | ast::ExprKind::Unary(_, x)
+        | ast::ExprKind::Field(x, _)
+        | ast::ExprKind::Index { base: x, .. }
+        | ast::ExprKind::MethodCall { recv: x, .. } => x,
+        _ => return false,
+    };
+    operand.span == e.span
 }
 
 /// What identifies an expression to `seen`, with no tree compared or cloned: its span and kind,
@@ -624,6 +638,12 @@ pub struct BodyLowerer<'a> {
     evals: u32,
     /// The type `mk` gave each expression, by `ExprId::local`.
     expr_itys: Vec<ITy>,
+    /// The expressions that are surface expressions' values (`surface::Values`), by
+    /// `ExprId::local`, truncated with `expr_itys`.
+    values: Bits,
+    /// The span of the innermost surface expression being lowered that is not an adapter
+    /// (`nested`): an expression lowered at that span is the lowering's own, never its value.
+    claim: Option<Span>,
     per: PerExpr,
     /// Every `let` name `finalize_block_ast` has passed, in order.
     fin_lets: Vec<String>,
@@ -718,6 +738,8 @@ impl<'a> BodyLowerer<'a> {
             temps: Vec::new(),
             evals: 0,
             expr_itys: Vec::new(),
+            values: Bits::default(),
+            claim: None,
             per: PerExpr::default(),
             fin_lets: Vec::new(),
             literal_lets: HashSet::new(),
@@ -847,6 +869,7 @@ impl<'a> BodyLowerer<'a> {
         let closures = self.take_fn_closures();
         let failed = self.failed();
         let tys = self.expr_types();
+        let values = std::mem::take(&mut self.values);
         let try_exits = self.take_try_exits();
         // S-Cap's fix for `Panic`, which R-OverflowFact offers for a trap in this function.
         let panic_row = self.row_fix("Panic", &[], None);
@@ -878,9 +901,9 @@ impl<'a> BodyLowerer<'a> {
         out.try_exits.extend(try_exits);
         out.instances.extend(instances);
         for c in closures {
-            closure::emit(env, out, item_id, &tys, c);
+            closure::emit(env, out, item_id, (&tys, &values), c);
         }
-        out.types.set_item(item_id, tys);
+        out.types.set_item(item_id, tys, values);
         inferred
     }
 
@@ -1529,6 +1552,7 @@ impl<'a> BodyLowerer<'a> {
     fn rollback(&mut self, m: LowerMark) {
         self.infer.rollback_to(m.snap);
         self.expr_itys.truncate(m.nodes.exprs as usize);
+        self.values.truncate(m.nodes.exprs);
         (self.per).truncate(self.item_id, m.nodes.exprs..self.nodes.exprs);
         self.errors.truncate(m.errors.0);
         self.env.report.rollback(m.errors.1);
@@ -1648,9 +1672,18 @@ impl<'a> BodyLowerer<'a> {
         }
         #[cfg(test)]
         LOWERS.with(|n| n.set(n.get() + 1));
+        let adapter = wraps_own_span(e);
+        let enclosing = self.claim;
+        if !adapter {
+            self.claim = Some(e.span);
+        }
         self.depth += 1;
         let res = f(self);
         self.depth -= 1;
+        self.claim = enclosing;
+        if !adapter && enclosing != Some(e.span) && res.0.id.item == self.item_id {
+            self.values.insert(res.0.id.local);
+        }
         res
     }
 

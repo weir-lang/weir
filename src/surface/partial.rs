@@ -4,6 +4,7 @@
 use std::cmp::Reverse;
 
 use super::lower::{Failed, Lowered};
+use super::value_rank;
 use crate::syntax::{Child, ExprId, FileId, ItemId, Span, Ty};
 
 /// One expression of a file: its file-absolute bytes, its id and its type.
@@ -18,17 +19,25 @@ struct Typed {
 /// The types of a rejected program's expressions in its own files (every file not the embedded
 /// std's), each as its body's lowering left it (`lower::Failed`): a failed body's, `Error`
 /// where inference settled none; a clean body's placeholder `Error` (a handler's `self`) is left
-/// out. Per file, sorted by span, outermost first, one per span (the first lowered: the one
-/// written, of the expressions elaboration makes at one span). Empty for a program that
-/// elaborated, whose lowering did not run, or loaded with `Partial::Dropped`.
+/// out. Per file, sorted by span, outermost first, one per span: of the expressions elaboration
+/// makes at one span, the one `value_rank` puts last, the value of the surface expression
+/// written there where lowering marked one (`Values`), as a program that elaborated answers.
+/// Empty for a program that elaborated, whose lowering did not run, or loaded with
+/// `Partial::Dropped`.
 #[derive(Clone, Debug, Default)]
 pub struct PartialTypes {
     files: Vec<(FileId, Vec<Typed>)>,
 }
 
 impl PartialTypes {
-    /// The table of `failed`'s program over the files `own` holds of.
-    pub(super) fn of(failed: &Failed, own: impl Fn(FileId) -> bool) -> PartialTypes {
+    /// The table of `failed`'s program over the files `own` holds of, but the items
+    /// `relocated` holds of: a copy's expressions are its original's, all at the site
+    /// instantiating it, never the code written there.
+    pub(super) fn of(
+        failed: &Failed,
+        own: impl Fn(FileId) -> bool,
+        relocated: impl Fn(ItemId) -> bool,
+    ) -> PartialTypes {
         let Failed {
             lowered:
                 Lowered {
@@ -66,7 +75,7 @@ impl PartialTypes {
                 node.children(|c| stack.push(c));
                 let Child::Expr(e) = node else { continue };
                 let s = e.span;
-                if !own(s.file) {
+                if !own(s.file) || relocated(s.item) {
                     continue;
                 }
                 let (Some(base), Some(ty)) = (anchor(s.item), types.get(e.id)) else {
@@ -91,7 +100,10 @@ impl PartialTypes {
             }
         }
         for (_, typed) in &mut files {
-            typed.sort_unstable_by_key(|t| (t.lo, Reverse(t.hi), t.id));
+            typed.sort_unstable_by_key(|t| {
+                let rank = value_rank(types.is_value(t.id), t.id, &t.ty);
+                (t.lo, Reverse(t.hi), Reverse(rank))
+            });
             typed.dedup_by_key(|t| (t.lo, t.hi));
         }
         PartialTypes { files }

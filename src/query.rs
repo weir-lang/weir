@@ -9,7 +9,7 @@ use crate::check::{
     Diag, Explanation, InterfaceItem, InterfacePart, ItemInterface, TypedExpr, Watch,
 };
 use crate::surface::nav::Target as NavTarget;
-use crate::surface::{ItemPath, Loader};
+use crate::surface::{ItemPath, Loader, Values, value_rank};
 use crate::syntax::{
     self, FileId, ItemRef, LeftOut, Loc, SourceMap, Span, SurfaceTy, SurfaceTyPartial, Ty, rename,
 };
@@ -214,37 +214,47 @@ fn type_at(an: &Analysis, pos: Loc) -> Result<String, Refusal<'_>> {
 /// surface entry or module file, or the Core W file), among those starting on its line.
 pub fn type_in(an: &Analysis, file: FileId, offset: u32) -> Option<String> {
     let line = syntax::loc_at(an.sources().text(file)?, offset).line;
-    expr_type(&an.explain_in(file, line).ok()?, an.sources(), file, offset)
+    expr_type(an, &an.explain_in(file, line).ok()?, file, offset)
 }
 
 /// [`type_in`] from `ex`, the explanation of `offset`'s line; its item names read as the
 /// program's author writes them (`syntax::rename`).
-pub fn expr_type(ex: &Explanation, sm: &SourceMap, file: FileId, offset: u32) -> Option<String> {
-    innermost(ex, sm, file, offset).map(|e| rename(sm, e.span, &e.ty.to_string()).into_owned())
+pub fn expr_type(an: &Analysis, ex: &Explanation, file: FileId, offset: u32) -> Option<String> {
+    let sm = an.sources();
+    innermost(an, ex, file, offset).map(|e| rename(sm, e.span, &e.ty.to_string()).into_owned())
 }
 
-/// The innermost expression of `ex` containing byte `offset` of `file`.
+/// The surface values of `an`'s program (`surface::Values`): none for a Core W program.
+fn values(an: &Analysis) -> Option<&Values> {
+    an.elaboration().map(|e| &e.values)
+}
+
+/// `e`'s rank among the expressions sharing its span (`surface::value_rank`).
+fn rank(values: Option<&Values>, e: &TypedExpr) -> impl Ord + use<> {
+    value_rank(values.is_some_and(|v| v.of(e.id)), e.id, &e.ty)
+}
+
+/// The innermost expression of `ex` containing byte `offset` of `file`: of the Core W
+/// expressions sharing that span (`x` and the `&mut x` a method call passes), the one
+/// `surface::value_rank` puts last, the surface expression's value where lowering marked one.
 fn innermost<'e>(
+    an: &Analysis,
     ex: &'e Explanation,
-    sm: &SourceMap,
     file: FileId,
     offset: u32,
 ) -> Option<&'e TypedExpr> {
+    let sm = an.sources();
+    let values = values(an);
     let pos = syntax::loc_at(sm.text(file)?, offset);
-    let mut best = None;
-    for e in ex.expr_types() {
-        let (f, lo, hi) = sm.range(e.span);
-        if f != file || pos < lo || hi <= pos {
-            continue;
-        }
-        // Innermost first; of the Core W expressions one surface expression elaborates to (`x`
-        // and the `&mut x` a method call passes, at one span), the first built: the one written.
-        let key = (lo, Reverse(hi), Reverse(e.id));
-        if best.as_ref().is_none_or(|(k, _)| key > *k) {
-            best = Some((key, e));
-        }
-    }
-    best.map(|(_, e)| e)
+    (ex.expr_types().iter())
+        .filter(|e| {
+            let (f, lo, hi) = sm.range(e.span);
+            f == file && lo <= pos && pos < hi && sm.copy_note(e.span).is_none()
+        })
+        .max_by_key(|e| {
+            let (_, lo, hi) = sm.range(e.span);
+            (lo, Reverse(hi), rank(values, e))
+        })
 }
 
 /// `e`'s type as its program's source spells types: a surface program's as the surface writes
@@ -297,7 +307,7 @@ pub fn editor_type(
     };
     Some(match hi {
         Some(hi) => spanning_type(an, &ex, file, lo, hi),
-        None => innermost(&ex, an.sources(), file, lo).map(|e| written(an, e)),
+        None => innermost(an, &ex, file, lo).map(|e| written(an, e)),
     })
 }
 
@@ -310,27 +320,30 @@ pub fn spanning_type(
     lo: u32,
     hi: u32,
 ) -> Option<String> {
-    widest(ex, an.sources(), file, (lo, hi)).map(|e| written(an, e))
+    widest(an, ex, file, (lo, hi)).map(|e| written(an, e))
 }
 
 /// The widest expression of `ex` that starts at byte `lo` of `file` and ends by `hi`; `ex`
-/// explains `lo`'s line. Of several Core W expressions sharing the same widest span (such as
-/// synthesized range bounds `0`/`v.len` before the enclosing slice call, or a temporary block),
-/// the last built (`e.id`) is the enclosing expression whose value the span denotes.
+/// explains `lo`'s line. Of the Core W expressions sharing that span (synthesized range bounds
+/// `0`/`v.len` beside the slice they bound, the arms of a `?`, a discarded value's implicit
+/// drop), the one `surface::value_rank` puts last: the surface expression's value where lowering
+/// marked one.
 fn widest<'e>(
+    an: &Analysis,
     ex: &'e Explanation,
-    sm: &SourceMap,
     file: FileId,
     (lo, hi): (u32, u32),
 ) -> Option<&'e TypedExpr> {
+    let sm = an.sources();
+    let values = values(an);
     let text = sm.text(file)?;
     let (lo, hi) = (syntax::loc_at(text, lo), syntax::loc_at(text, hi));
     (ex.expr_types().iter())
         .filter(|e| {
             let (f, l, h) = sm.range(e.span);
-            f == file && l == lo && h <= hi
+            f == file && l == lo && h <= hi && sm.copy_note(e.span).is_none()
         })
-        .max_by_key(|e| (sm.range(e.span).2, e.id))
+        .max_by_key(|e| (sm.range(e.span).2, rank(values, e)))
 }
 
 /// Every call of the function at `path` in the user's files, `path:line:col`, in file and

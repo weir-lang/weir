@@ -33,7 +33,7 @@ impl Bits {
     }
 
     /// Clears every id from `n` on.
-    fn truncate(&mut self, n: u32) {
+    pub fn truncate(&mut self, n: u32) {
         // A word `n` starts is cleared whole here, then dropped by the truncation.
         if let Some(last) = self.0.get_mut((n / 64) as usize) {
             *last &= (1 << (n % 64)) - 1;

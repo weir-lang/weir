@@ -30,6 +30,7 @@ pub(crate) use expr::route::routed_excluded;
 pub(super) use infer::needs_homed_let_annotation;
 pub(crate) use items::Lowering;
 pub(super) use items::trigger;
+pub(crate) use unused::Bits;
 
 use std::collections::HashSet;
 

@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 
 use super::Output;
 use super::env::Env;
+use super::unused::Bits;
 use crate::syntax::{
     AMBIENT, Block, BlockId, CanonDecl, CapParam, ChildMut, Clause, Destr, Expr, ExprId, ExprKind,
     HOME, HandlerAttrs, HandlerDecl, ItemId, ItemNodes, Kind, MatchMode, Mutability, Param,
@@ -336,14 +337,14 @@ pub struct Items {
     pub canon: CanonDecl,
 }
 
-/// Emits `c`, written in item `enclosing` whose expression types are `enclosing_tys`: its
+/// Emits `c`, written in item `enclosing` whose expression types and values are `enclosing`'s: its
 /// clause body becomes item nodes of its own, each placeholder the capture's place under
 /// `__self`; the declarations wait in `out.closures` for their anchoring.
 pub fn emit(
     env: &mut Env,
     out: &mut Output,
     enclosing: ItemId,
-    enclosing_tys: &[Ty],
+    (enclosing_tys, enclosing_values): (&[Ty], &Bits),
     mut c: Closure,
 ) {
     let item = ItemId(out.prog.items.len() as u32);
@@ -352,7 +353,9 @@ pub fn emit(
     let mut r = Renumber {
         item,
         old: enclosing_tys,
+        old_values: enclosing_values,
         tys: Vec::new(),
+        values: Bits::default(),
         blocks: 0,
         captures: &c.captures,
         home: c.home.as_deref(),
@@ -364,7 +367,11 @@ pub fn emit(
         exprs: r.tys.len() as u32,
         blocks: r.blocks,
     };
-    out.types.set_item(item, std::mem::take(&mut r.tys));
+    out.types.set_item(
+        item,
+        std::mem::take(&mut r.tys),
+        std::mem::take(&mut r.values),
+    );
     env.records.inherit(item, enclosing);
 
     let strukt = Closure::struct_decl(&c.name, &c.tparams, &c.captures, c.span);
@@ -440,7 +447,9 @@ pub fn emit(
 struct Renumber<'a> {
     item: ItemId,
     old: &'a [Ty],
+    old_values: &'a Bits,
     tys: Vec<Ty>,
+    values: Bits,
     blocks: u32,
     captures: &'a [Capture],
     home: Option<&'a str>,
@@ -485,6 +494,9 @@ impl Renumber<'_> {
             None => old.clone(),
         };
         let was = std::mem::replace(&mut e.id, self.id(ty));
+        if self.old_values.contains(was.local) {
+            self.values.insert(e.id.local);
+        }
         if self.try_exits.remove(&was) {
             self.try_exits.insert(e.id);
         }

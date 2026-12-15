@@ -417,13 +417,55 @@ impl Render for [SurfaceError] {
 }
 
 /// The type of every expression `lower` emitted: per item, each of its expressions by its
-/// `ExprId::local`, which `lower` numbers densely and implicit drops continue. A program lowered
-/// over std's lowering reads std's items' from it (`base`), never writing them: an item it adds
-/// to (a copy's implicit drops) is copied first.
+/// `ExprId::local`, which `lower` numbers densely and implicit drops continue, and which of them
+/// are the values of surface expressions (`Values`). A program lowered over std's lowering
+/// reads std's items' from it (`base`), never writing them: an item it adds to (a copy's
+/// implicit drops) is copied first.
 #[derive(Default)]
 pub struct ExprTypes {
     base: Option<Arc<ExprTypes>>,
     own: Vec<Vec<Ty>>,
+    /// Per item of `own`, the expressions `Values` marks.
+    values: Vec<lower::Bits>,
+}
+
+/// Which Core W expressions are the values of the surface expressions lowered to them, by id:
+/// of the expressions sharing a surface expression's span (the operands, adapters, drops and
+/// arms elaboration makes there), the one lowering that expression gave as its result. An
+/// expression lowered from code the lowering synthesized is marked only at a span no enclosing
+/// lowering is under, and one whose first operand has its own span (`&x` the lowering wraps
+/// `x` in) is not marked at all: so the expression marked at a span is the one lowered from
+/// the program's own node there.
+#[derive(Clone, Default)]
+pub struct Values {
+    base: Option<Arc<ExprTypes>>,
+    /// Per item, its marks, or `None` where they are `base`'s.
+    own: Vec<Option<lower::Bits>>,
+}
+
+impl fmt::Debug for Values {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Values").finish_non_exhaustive()
+    }
+}
+
+impl Values {
+    /// Whether `id` is the value of the surface expression at its span.
+    pub fn of(&self, id: ExprId) -> bool {
+        match self.own.get(id.item.index()) {
+            Some(Some(own)) => own.contains(id.local),
+            _ => (self.base.as_ref()).is_some_and(|b| b.is_value(id)),
+        }
+    }
+}
+
+/// How an editor ranks the Core W expressions sharing one span, best last: the marked value
+/// (`Values`), then a type that is not `!` (a `?`'s error arm, a `return`), then the last
+/// built (`id`), which in a lowered body encloses the others; where no expression of the span
+/// is marked, a Core W program's or a span lowering never passed, the last two alone decide.
+/// `query::widest`, `query::innermost` and `PartialTypes` all rank by it.
+pub fn value_rank(marked: bool, id: ExprId, ty: &Ty) -> impl Ord + use<> {
+    (marked, *ty != Ty::Never, id)
 }
 
 impl ExprTypes {
@@ -433,6 +475,27 @@ impl ExprTypes {
         ExprTypes {
             base: Some(base),
             own: Vec::new(),
+            values: Vec::new(),
+        }
+    }
+
+    /// The marks of `Values`, the types dropped.
+    pub(crate) fn into_values(self) -> Values {
+        let own = (self.own.iter().zip(self.values))
+            .map(|(tys, v)| (!tys.is_empty()).then_some(v))
+            .collect();
+        Values {
+            base: self.base,
+            own,
+        }
+    }
+
+    /// Whether `id` is the value of the surface expression at its span (`Values`).
+    pub fn is_value(&self, id: ExprId) -> bool {
+        let i = id.item.index();
+        match self.own.get(i).filter(|t| !t.is_empty()) {
+            Some(_) => self.values[i].contains(id.local),
+            None => (self.base.as_ref()).is_some_and(|b| b.is_value(id)),
         }
     }
 
@@ -442,27 +505,31 @@ impl ExprTypes {
 
     fn item_mut(&mut self, item: ItemId) -> &mut Vec<Ty> {
         let i = item.index();
-        if self.own.len() <= i {
-            self.own.resize_with(i + 1, Vec::new);
-        }
+        self.grow(i);
         if self.own[i].is_empty() {
-            let base = (self.base.as_ref())
-                .and_then(|b| b.own.get(i))
-                .filter(|b| !b.is_empty());
+            let base = (self.base.as_ref()).filter(|b| b.own.get(i).is_some_and(|t| !t.is_empty()));
             if let Some(b) = base {
-                self.own[i] = b.clone();
+                self.own[i] = b.own[i].clone();
+                self.values[i] = b.values[i].clone();
             }
         }
         &mut self.own[i]
     }
 
-    /// Records `tys`, the types of item `item`'s expressions in order.
-    pub fn set_item(&mut self, item: ItemId, tys: Vec<Ty>) {
-        let i = item.index();
+    fn grow(&mut self, i: usize) {
         if self.own.len() <= i {
             self.own.resize_with(i + 1, Vec::new);
+            self.values.resize_with(i + 1, Default::default);
         }
+    }
+
+    /// Records `tys`, the types of item `item`'s expressions in order, and `values`, those of
+    /// them that are the values of surface expressions.
+    pub fn set_item(&mut self, item: ItemId, tys: Vec<Ty>, values: lower::Bits) {
+        let i = item.index();
+        self.grow(i);
         self.own[i] = tys;
+        self.values[i] = values;
     }
 
     /// Records `ty` for `id`, the next expression of its item.
@@ -771,6 +838,12 @@ impl Names {
         self.records.lifted.contains(core)
     }
 
+    /// Whether `item` is a copy relocated to the site instantiating it, every span of it that
+    /// site's (`SourceMap::copy_note`).
+    pub(crate) fn relocated(&self, item: ItemId) -> bool {
+        self.records.copy_notes.contains_key(&item)
+    }
+
     pub(crate) fn new(
         paths: ItemPaths,
         variants: BTreeMap<String, ItemPath>,
@@ -866,6 +939,9 @@ pub struct Elaboration {
     /// The types of the program's expressions when its lowering failed (§8 "Partial types"):
     /// what an editor shows until it elaborates again. Empty otherwise.
     pub partial: PartialTypes,
+    /// Which of the elaborated program's expressions are its surface expressions' values (§8
+    /// "Partial types"), which an editor's type at a span reads. Empty when it did not elaborate.
+    pub values: Values,
     /// The base of std's lowering the program was lowered over, which it keeps alive for the
     /// next analysis of its process (`lower::StdBase::cached`).
     pub(crate) base: Option<lower::KeptBase>,
@@ -1958,6 +2034,7 @@ fn elaborate_files(
                 nav,
                 warnings,
                 partial,
+                values: Values::default(),
                 base,
             };
             (elab, Err(errors), None)
@@ -2039,13 +2116,14 @@ fn elaborate_files(
         sources.set_names(names.renamed().chain([receiver()]), names.imports().clone());
     }
     let (mut errors, partial) = match lowered.map(|l| ready.program(l, &names, sources)) {
-        Ok(Ok(program)) => {
+        Ok(Ok((program, values))) => {
             let elab = Elaboration {
                 files,
                 names: Some(names),
                 nav,
                 warnings,
                 partial: PartialTypes::default(),
+                values,
                 base: kept,
             };
             return Ok((elab, Ok((program, committed)), None));
@@ -2059,7 +2137,7 @@ fn elaborate_files(
                         .filter(|f| !crate::stdlib::is_std(Path::new(&f.name)))
                         .map(|f| f.id)
                         .collect();
-                    PartialTypes::of(&failed, |f| own.contains(&f))
+                    PartialTypes::of(&failed, |f| own.contains(&f), |i| names.relocated(i))
                 }
             };
             (failed.errors, partial)
@@ -2237,7 +2315,7 @@ impl Ready<'_> {
         lowered: lower::Lowered,
         names: &Names,
         sources: &mut SourceMap,
-    ) -> Result<Program, Vec<SurfaceError>> {
+    ) -> Result<(Program, Values), Vec<SurfaceError>> {
         let lower::Lowered {
             mut program,
             mut types,
@@ -2268,7 +2346,7 @@ impl Ready<'_> {
             .collect();
         crate::syntax::derive_const_tables(&mut program);
         crate::syntax::fill_homes(&mut program);
-        Ok(program)
+        Ok((program, types.into_values()))
     }
 }
 
@@ -2324,7 +2402,7 @@ fn rest(
             },
         };
         let mut program = match ready.program(lowered, &names, sources) {
-            Ok(program) => program,
+            Ok((program, _)) => program,
             Err(drop_errors) => {
                 if !poison.add(ast_files, &drop_errors) {
                     return None;
