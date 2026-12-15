@@ -6389,6 +6389,40 @@ A fourth review (two code reviews, an interpreter review and an adversarial pass
 
 **A-store-keep-generic-owned** ✅ R-store-keep-generic-mutex-grow's `tie` with `T: owned`, the `keep` clause storing the element's value, not a borrow of it, into the other's `Mutex[Int]`: nothing behind `&T` can be handed a borrow, so `tie` leaves none in `*xs`
 
+**R-store-lock-buf-callee** ❌ R-Store: a callee storing through its `&Mutex` parameter is handed `&**q` of an `Rc` clone held in a `Buf` and a borrow of a block local; the original handle outlives the block
+
+**A-store-lock-generic-shared** ✅ value 3: a generic struct holding `Rc<Mutex<Buf<T>>>` is handed by `&mut`, with a borrow of a `Str`, to a method writing another field: no `T` is handed, so nothing it is handed can be stored under the lock
+
+**A-store-lock-handle-mut-reader** ✅ value 7: a callee handed an `&mut` of an `Rc` of an `Rc` whose payload holds an `&mut Int`, beside a borrow of another local, only reads through the handles: no `Mutex` lies in either cell, so nothing it is handed can be stored there
+
+**R-store-lock-rc-clone-callee** ❌ R-Store: a callee storing through its `&Mutex` parameter is handed `&*h` of an `Rc` clone and a borrow of a block local; the original handle outlives the block
+
+**R-store-lock-rc-clone-own** ❌ R-Store: a borrow stored under `with_lock` into the `Mutex` of an `Rc` cell, whose other copy outlives the borrowed value and whose glue reads it
+
+**A-store-lock-rc-plain-payload** ✅ value 11: a `Rc<Mutex<Int>>` clone locked by its own code and by a callee handed `&*h` and a borrow of a block local: a payload that holds no borrow keeps its use
+
+**A-store-lock-read-out-helper** ✅ value 5: R-store-lock-read-out-helper's safe neighbour, the borrowed local declared before the mutex
+
+**R-store-lock-read-out-helper** ❌ R-Escape: a `&Mutex` read out of a local through a helper (`get2f(&h)` returning `*s`) is locked and its payload handed a borrow of a block local; the mutex outlives the block
+
+**R-store-lock-read-out-mixed-holder** ❌ R-Escape: a helper reads the `&Mutex` field out of a holder that also holds a `Mutex` in place, and the program's own `with_lock` on it stores a borrow of a block local into the mutex it reaches, which outlives the block
+
+**A-store-lock-read-out-reader** ✅ value 0: a callee handed only `&h`, where `h` is the `&Mutex` of an `Rc` clone, locks it to read: what it is handed is what `h` already points at, so no store lands in the cell
+
+**A-store-lock-ref-copy-callee** ✅ value 5: R-store-lock-ref-copy-callee's safe neighbour, the borrowed local declared before the arena
+
+**R-store-lock-ref-copy-callee** ❌ R-Escape: a callee storing through its `&Mutex` parameter is handed `&*h` of a copied `Ref` handle and a borrow of a block local; the arena and the other copy outlive the block
+
+**R-store-lock-ref-shared-param** ❌ R-Store, R-Escape: a callee locks the `Mutex` behind its `&Ref[r]` parameter and stores a borrow there; its caller hands a copied handle and a borrow of a block local
+
+**R-store-lock-struct-handle-copy** ❌ R-Store: `mx = &*h.r` copies the `&Mutex` of an `Rc` clone held in a struct, and the program's own `with_lock` on it stores a borrow of a block local; the original handle outlives the block
+
+**A-store-lock-two-arenas** ✅ value 5: R-store-lock-two-arenas-p with the stored local declared before both arenas: every arena the payload may lie in outlives the borrow
+
+**R-store-lock-two-arenas-p** ❌ R-Escape: a holder holds `Ref`s into two arenas, the one locked through `mx = &*h.p` declared before the block and the other inside it; the callback stores a borrow of a block local
+
+**R-store-lock-two-arenas-q** ❌ R-Escape: R-store-lock-two-arenas-p with the holder's fields swapped, the handle locked through `mx = &*h.q` now the second field
+
 **R-store-param-through-helper** ❌ R-Store
 
 **R-store-param-through-helper-ref** ❌ R-Store
@@ -9079,6 +9113,18 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **R-spawn-callee-shared-write** ❌ W-Type
 
+**R-spawn-capability-callback-effect-param** ❌ R-Spawn: a supplied capability's op callback, typed through an effect type parameter, is handed a view into the region its callee writes
+
+**A-spawn-capability-callback-effect-param-other-arena** ✅ R-Spawn: a supplied capability whose op callback, typed through an effect type parameter, is handed a view of another arena (value 9)
+
+**R-spawn-capability-dyn-callback** ❌ R-Spawn: a supplied capability's op takes a `dyn` box, which its clause calls with a view into the region the callee writes
+
+**A-spawn-capability-dyn-callback-other-arena** ✅ R-Spawn: a supplied capability whose op's `dyn` box is called with a view of another arena (value 9)
+
+**R-spawn-capability-fixed-view** ❌ R-Spawn: a supplied capability fixes a generic callee's type parameter at a view into the region it writes
+
+**A-spawn-capability-fixed-view-other-arena** ✅ R-Spawn: a supplied capability's state viewing another arena than the one its callee writes (value 9)
+
 **R-spawn-child-reads-glue-self** ❌ R-Spawn
 
 **A-spawn-child-reads-portable-state** ✅ R-spawn-child-reads-excl-state's neighbour
@@ -9095,6 +9141,14 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **R-spawn-cross-writer-sibling** ❌ R-Spawn
 
+**R-spawn-delta-capability-ambient-region** ❌ R-Spawn: a handler's Δ_inst capability hands its clause a view into the instance's `_`, which a field fixes at the region the clause writes
+
+**A-spawn-delta-capability-ambient-region-other-arena** ✅ R-Spawn: a handler's Δ_inst capability viewing another arena than the instance's `_` its clause writes (value 9)
+
+**R-spawn-delta-capability-clause** ❌ R-Spawn: a handler's Δ_inst capability hands its clause a view into the region the handler is instantiated to write
+
+**A-spawn-delta-capability-clause-other-arena** ✅ R-Spawn: a handler's Δ_inst capability viewing another arena than the region its clause writes (value 9)
+
 **R-spawn-field-deref-write-beside** ❌ R-Spawn
 
 **A-spawn-field-deref-write-other** ✅ R-spawn-field-deref-write-beside's neighbour: `s.r` borrows `c`, which the task does not read
@@ -9104,6 +9158,14 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 **A-spawn-forwarded-instantiation-other-arena** ✅ R-Spawn: a generic forwarder instantiated with a view into another arena hands the writer nothing it writes (value 9)
 
 **A-spawn-forwarded-type-param-value** ✅ R-Spawn: a generic caller forwarding a received value of its type parameter beside the writer is judged where the parameter is instantiated (value 9)
+
+**R-spawn-generic-handler-callback** ❌ R-Spawn: a handler generic over `A`, whose op hands its clause a callback over `&A`, installed over a view into the region `A` is fixed to reach
+
+**A-spawn-generic-handler-callback-other-arena** ✅ R-Spawn: a handler generic over `A` with a callback over `&A`, its field viewing another arena than the one `A` reaches (value 9)
+
+**R-spawn-generic-handler-canon-other-param** ❌ R-Spawn: a handler generic over `A` whose other parameter's `canon(Apply<A>)` bound resolves a writer through `A`'s values, installed over a view into the region `A` is fixed to reach
+
+**A-spawn-generic-handler-canon-other-param-other-arena** ✅ R-Spawn: a handler generic over `A` with a canonical writer through `A`'s values, its field viewing another arena than the one `A` reaches (value 9)
 
 **R-spawn-glue-buf-element-ref** ❌ R-Spawn
 
@@ -9553,7 +9615,7 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **A-handle-mut-mutex-payload-with-lock** ✅ value 5: a `Mutex` payload holding `&mut n` written through inside `with_lock`'s callback, then reborrowed and read
 
-**R-handle-mut-op-result-capability-param** ❌ W-Type: `r = c.get()`, an `&Rc[heap] S2` op result of a capability parameter whose clauses `f` does not know, is written through its payload's `&mut` and read after (WriteHunt finding 4)
+**R-handle-mut-op-result-capability-param** ❌ W-Type, R-Spawn: `r = c.get()`, an `&Rc[heap] S2` op result of a capability parameter whose clauses `f` does not know, is written through its payload's `&mut` and read after (WriteHunt finding 4)
 
 **A-handle-mut-op-result-payload-in-place** ✅ value 5: R-handle-mut-op-result-capability-param with the `Int` in the payload, written in place through the op result, `(*r).v = 5`
 
@@ -11789,7 +11851,7 @@ Type parameters `<T: bounds, …>` on `fn`, `struct`, `enum`, `effect` and `hand
 
 **R-generic-unmet-tracked** ❌ W-ExplicitDrop
 
-**R-generic-with-home-and-cleanup** ❌ R-HandOut, W-Type, R-Home, R-Migrate, R-Loan, W-TypeArity, R-TypeBound, R-UnusedCap
+**R-generic-with-home-and-cleanup** ❌ R-HandOut, W-Type, R-Home, R-Migrate, R-Loan, W-TypeArity, R-TypeBound, R-UnusedCap, R-Spawn
 
 **A-generic-writer-uncopied** ✅ R-TypeBound
 

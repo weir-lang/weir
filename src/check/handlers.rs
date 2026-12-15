@@ -1070,6 +1070,10 @@ impl<'p> Checker<'p> {
         if let Some(r) = &own_region {
             regions.insert(SELF_REGION.to_string(), r.name().to_string());
         }
+        // What the arguments and Δ_inst hand the handler's code, generic in its parameters
+        // (R-Spawn clause 15).
+        let inst_of = (&sub[..], &regions);
+        self.install_handing((ctx, flow), h, inst_of, (&ctor_args, &inst), span);
         let before = WithSite {
             inst: &inst,
             own: (None, ctx.level),

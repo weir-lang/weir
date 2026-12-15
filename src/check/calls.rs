@@ -1887,6 +1887,8 @@ impl<'p> Checker<'p> {
                 let again: BTreeSet<usize> = (kept.iter().copied())
                     .filter(|&o| only_here(o) && own.iter().any(|&x| flow.origins(x).contains(&o)))
                     .collect();
+                let fresh: BTreeSet<usize> = kept.difference(&again).copied().collect();
+                self.store_past_handles(ctx, flow, h, &fresh, (tys, &handed, extra), span);
                 let again = (!again.is_empty()).then_some(super::expr::Again {
                     holders: &own,
                     origins: &again,
@@ -1894,6 +1896,181 @@ impl<'p> Checker<'p> {
                 self.add_origins(ctx, flow, h, &kept, (Some(into), again), span);
             }
         }
+    }
+
+    /// R-Store clauses 2 and 3 across a call: a callee handed storage that holds a handle in
+    /// place (`written_cells`) may store what it is handed into the interior-mutable storage of
+    /// the handle's payload (`with_lock` on `&**h`), which every copy of the handle reaches,
+    /// not only the storage the argument names: into an `Rc` or `Arc` cell, which takes no
+    /// borrow, or into a `Ref` target or `Gen` node, a store into its region's storage.
+    /// `stored` is what the call hands that store besides what the argument's own storage
+    /// already points at (`write_back_owned`'s `again`, decision 724); `sources` is, per
+    /// argument, its type and what it hands, and what the call hands besides.
+    fn store_past_handles(
+        &mut self,
+        ctx: &Ctx,
+        flow: &mut Flow,
+        holders: &BTreeSet<usize>,
+        stored: &BTreeSet<usize>,
+        sources: (&[Ty], &[BTreeSet<usize>], &BTreeSet<usize>),
+        span: Span,
+    ) {
+        if stored.is_empty() {
+            return;
+        }
+        let mut regions: Vec<(Result<usize, String>, Ty, BTreeSet<usize>)> = Vec::new();
+        // Whether a store lands in an `Rc` cell, with the type parameter whose `owned` bound
+        // would keep every such payload borrow-free, where one alone does.
+        let mut rc: Option<Option<(String, Span)>> = None;
+        for x in self.store_reach(ctx, flow, holders) {
+            let l = &ctx.locals[x];
+            let st = match (l.kind, l.ty()) {
+                (LocalKind::Var(_) | LocalKind::SelfField { .. }, t) => t,
+                (LocalKind::Referent, Ty::Borrow(_, t, _)) => &**t,
+                _ => continue,
+            };
+            let held: BTreeSet<usize> = (stored.iter().copied())
+                .filter(|&o| self.may_hold(ctx, x, o))
+                .collect();
+            if held.is_empty() {
+                continue;
+            }
+            for (cell, payload) in self.written_cells(st) {
+                let kept = self.payload_takes(&payload, &held, sources);
+                if kept.is_empty() {
+                    continue;
+                }
+                match cell {
+                    Ty::RRef(r, i) | Ty::Gen(r, i) => {
+                        let binder = ctx.region_binder(&r).ok_or(r);
+                        regions.push((binder, *i, kept));
+                    }
+                    _ => {
+                        let owned = self.borrow_only_in_param(&payload);
+                        rc = Some(match rc {
+                            None => owned,
+                            Some(o) => o.filter(|o| owned.as_ref() == Some(o)),
+                        });
+                    }
+                }
+            }
+        }
+        if let Some(owned) = rc {
+            let msg = "this call may store a borrow into a `Mutex` in an `Rc` or `Arc` cell its arguments reach, past the handle: every copy of the handle reaches it, outside local storage, where its origin cannot be confined";
+            let blame = (Vec::new(), Blame::new());
+            self.err_owned((Rule::Store, span), msg.to_string(), blame, owned);
+        }
+        for (binder, into, kept) in regions {
+            let binder = binder.as_ref().copied().map_err(String::as_str);
+            let at = RegionStore::Overwrite(Some(&into));
+            self.region_store(ctx, flow, binder, (&into, &kept), at, span);
+        }
+    }
+
+    /// What of `held` a store into a `Mutex` payload of type `payload` may keep: all of it
+    /// where the payload holds a borrow its type shows (`concrete_borrow`); else, where it
+    /// holds borrows only inside values of this code's type parameters not bound `owned`,
+    /// what an argument whose type names one of them hands, or the call hands besides (a
+    /// callee makes such a value only out of one it is handed: the parameter is opaque to it,
+    /// R-OverflowFact clause 7), as the same store into an `&mut` field of that type keeps
+    /// only what its holder's type may reach; else nothing.
+    fn payload_takes(
+        &self,
+        payload: &Ty,
+        held: &BTreeSet<usize>,
+        (tys, handed, extra): (&[Ty], &[BTreeSet<usize>], &BTreeSet<usize>),
+    ) -> BTreeSet<usize> {
+        if self.concrete_borrow(payload) {
+            return held.clone();
+        }
+        let mut opened = Vec::new();
+        super::tywalk::ty_params(payload, &mut opened);
+        opened.retain(|p| (self.scope.tparams.iter()).any(|tp| !tp.bound.owned && tp.name == *p));
+        if opened.is_empty() {
+            return BTreeSet::new();
+        }
+        let names_opened = |t: &Ty| {
+            let mut named = Vec::new();
+            super::tywalk::ty_params(t, &mut named);
+            named.iter().any(|n| opened.contains(n))
+        };
+        (held.iter().copied())
+            .filter(|o| {
+                extra.contains(o)
+                    || (handed.iter().enumerate())
+                        .any(|(j, s)| s.contains(o) && tys.get(j).is_none_or(names_opened))
+            })
+            .collect()
+    }
+
+    /// The handles (`Rc`, `Arc`, `Ref`, `Gen`) storage of type `t` holds in place, each with
+    /// the payload of a `Mutex` its payload holds in place that can hold a borrow, a store a
+    /// callee handed the storage may make under that lock (one pair a `Mutex`). In place is
+    /// through fields, variant payloads, boxes, arrays, slices, raw pointers (a `Buf`'s
+    /// elements) and mutexes, and through each handle's payload in turn; a borrow is another
+    /// node's storage (`store_reach` names its referent), and a handle's payload ends at the
+    /// next handle, which is a cell of its own. A type parameter's or an answer's value is not
+    /// walked: the code that holds it sees no `Mutex` inside it (R-OverflowFact clause 7),
+    /// though a trait method of its bound can hand one out (`fn lm(&self) -> &Mutex[…]`), which
+    /// R-Store's judgement of a generic callee does not follow (`interior_mut_borrow_in`
+    /// answers no for an unbound parameter: a finding older than this walk, decision 14888);
+    /// a closure's or `dyn` box's captures are written by its body, judged
+    /// where it is written; an erroneous type was reported; an owner, a `Slots` table, a
+    /// continuation and an atomic cell hold no handle in place.
+    fn written_cells(&self, t: &Ty) -> Vec<(Ty, Ty)> {
+        let mut out: Vec<(Ty, Ty)> = Vec::new();
+        let mut seen: FxSet<(Ty, Option<Ty>)> = FxSet::default();
+        let mut work: Vec<(Ty, Option<Ty>)> = vec![(t.clone(), None)];
+        while let Some((t, under)) = work.pop() {
+            match &t {
+                Ty::Boxed(_, i) | Ty::Ptr(_, i) | Ty::Array(_, i) | Ty::Slice(_, i) => {
+                    work.push(((**i).clone(), under));
+                }
+                Ty::Mutex(i) => {
+                    if let Some(h) = &under
+                        && self.carries_borrow(i)
+                        && !out.iter().any(|(c, p)| c == h && **i == *p)
+                    {
+                        out.push((h.clone(), (**i).clone()));
+                    }
+                    work.push(((**i).clone(), under));
+                }
+                Ty::Named(n, _, args) => {
+                    // By declaration where a use is expansive (W-Type): its instances are
+                    // unbounded.
+                    let key = match self.idx.finite() {
+                        true => t.clone(),
+                        false => Ty::Named(n.clone(), None, Vec::new()),
+                    };
+                    if seen.insert((key, under.clone())) {
+                        let fields = self.idx.fields_at(n, args).unwrap_or_default();
+                        work.extend(fields.into_iter().map(|f| (f, under.clone())));
+                    }
+                }
+                Ty::Rc(_, _, i) | Ty::RRef(_, i) | Ty::Gen(_, i) => {
+                    if seen.insert((t.clone(), Some(t.clone()))) {
+                        work.push(((**i).clone(), Some(t.clone())));
+                    }
+                }
+                Ty::Borrow(..)
+                | Ty::Param(_)
+                | Ty::Answer(_)
+                | Ty::Fn(_)
+                | Ty::Dyn(..)
+                | Ty::Owner(..)
+                | Ty::Slots(..)
+                | Ty::NewSlots
+                | Ty::Cont(..)
+                | Ty::Queue(..)
+                | Ty::NewQueue
+                | Ty::Atomic(_)
+                | Ty::Fd
+                | Ty::Group
+                | Ty::Mem(_)
+                | plain_ty!() => {}
+            }
+        }
+        out
     }
 
     /// What an argument of type `t` with origins `o` points at itself: the storage its place
@@ -3306,15 +3483,27 @@ impl<'p> Checker<'p> {
                 self.gain_origins(ctx, flow, x, &kept, span);
             }
             // Past a handle the payload is region storage: what the body stored there is stored
-            // into a value already in the region (R-Store clause 3, R-RegionRef clause 3).
-            if let Some(Landing::Region(binder, Some(into))) = landing {
-                let mut stored = gained.clone();
-                if self_loan {
-                    stored.extend(holder.iter().copied());
+            // into a value already in the region (R-Store clause 3, R-RegionRef clause 3); an
+            // `Rc` cell, which every copy of the handle reaches, takes no borrow (clause 2).
+            // Where the payload may lie past several handles, each is stored into.
+            let mut stored = gained.clone();
+            if self_loan {
+                stored.extend(holder.iter().copied());
+            }
+            for landing in landing {
+                match landing {
+                    Landing::Region(binder, Some(into)) => {
+                        let binder = binder.as_ref().copied().map_err(String::as_str);
+                        let at = RegionStore::Overwrite(Some(into));
+                        self.region_store(ctx, flow, binder, (into, &stored), at, span);
+                    }
+                    Landing::Region(_, None) | Landing::Rc => {}
                 }
-                let binder = binder.as_ref().copied().map_err(String::as_str);
-                let at = RegionStore::Overwrite(Some(into));
-                self.region_store(ctx, flow, binder, (into, &stored), at, span);
+            }
+            if !stored.is_empty() && landing.iter().any(|l| matches!(l, Landing::Rc)) {
+                let msg =
+                    "a borrow is stored outside local storage, where its origin cannot be confined";
+                self.err(Rule::Store, span, msg);
             }
             let m = ctx.marks_of(lent.iter().copied());
             if m.backed {
@@ -4101,7 +4290,9 @@ impl<'p> Checker<'p> {
             }
         }
         // The callee is handed what each argument reaches here, before what it may store
-        // through them (R-Spawn clause 15).
+        // through them, and what each supplied instance's state reaches at the parts of its
+        // effect instance it hands values through (R-Spawn clause 15).
+        let mut cap_pts: Vec<Ty> = Vec::new();
         let handed = if summary.puts.is_empty() {
             Vec::new()
         } else {
@@ -4116,6 +4307,16 @@ impl<'p> Checker<'p> {
                     .then(|| p.subst_ty(&sub))
             };
             self.pair_hidden(ctx, flow, &a, &at, &mut handed);
+            for (p, c) in f.caps.iter().zip(&got) {
+                let reach = self.cap_reach(ctx, flow, c);
+                if reach.is_empty() {
+                    continue;
+                }
+                let mut parts = Vec::new();
+                self.cap_positions(p, f.tparams.into(), &mut parts);
+                handed.extend(parts.iter().map(|_| reach.clone()));
+                cap_pts.extend(parts);
+            }
             handed
         };
         // What the result may hold of what the arguments reach is read before the callee's
@@ -4589,7 +4790,10 @@ impl<'p> Checker<'p> {
             // storage behind the caller's own type parameters is the caller's caller's to judge,
             // where it is instantiated.
             let hides = |i: usize, p: &Ty| {
-                if quiet_callback(&f.params[i].ty, false) {
+                if f.params
+                    .get(i)
+                    .is_some_and(|q| quiet_callback(&q.ty, false))
+                {
                     return Hides::Nothing;
                 }
                 if self.concrete_borrow(p) {
@@ -4619,7 +4823,9 @@ impl<'p> Checker<'p> {
                     },
                 )
                 .collect();
-            let pts: Vec<&Ty> = branded.iter().map(|t| t.as_ref()).collect();
+            let pts: Vec<&Ty> = (branded.iter().map(|t| t.as_ref()))
+                .chain(&cap_pts)
+                .collect();
             let declared = (&pts[..], f.tparams.into(), false);
             let puts: Vec<_> = (puts.iter())
                 .map(|(g, here)| {
@@ -5674,6 +5880,212 @@ impl<'p> Checker<'p> {
                 ),
                 Hides::All => out.extend(h.iter().cloned()),
             }
+        }
+        out
+    }
+
+    /// The parts of capability parameter `c`'s effect instance through which an instance
+    /// supplied for it hands the code receiving it values (R-Spawn clause 15): each op's
+    /// result, what the clause may store through an `&mut` (or interior-mutable storage) it is
+    /// handed, and what it may pass the code it is handed (`code_parts`), each op parameter's
+    /// type read under `c`'s effect arguments, in the terms of the code declaring `c` (`tps`).
+    pub(super) fn cap_positions(&self, c: &CapParam, tps: TParams<'_>, out: &mut Vec<Ty>) {
+        let Some(e) = self.idx.effect_decl(&c.effect) else {
+            return;
+        };
+        let args: Vec<Ty> = c.effect_args.iter().map(|(t, _)| t.clone()).collect();
+        let sub = subst_for(&e.tparams, &args);
+        for op in &e.ops {
+            out.push(op.ret.subst_ty(&sub));
+            for p in &op.params {
+                let t = p.ty.subst_ty(&sub);
+                match &t {
+                    Ty::Borrow(Mutability::Mut, u, _) => out.push((**u).clone()),
+                    t if self.idx.has_mut_borrow_with(t, tps) => out.push(t.clone()),
+                    _ => {}
+                }
+                self.code_parts(&t, out);
+            }
+        }
+    }
+
+    /// What a clause handed a value of type `t` may pass the code `t` holds, through borrows,
+    /// handles and payloads: the parameters of each callback and `dyn` box (R-Spawn clause 15).
+    /// A struct or enum holding code is walked under no instance, so the whole value is a part
+    /// (`concrete_borrow` reads its code). A type parameter or an answer is opaque to the code
+    /// receiving the capability, which calls nothing through it; a continuation, its queue or
+    /// table is foreign to the clause, which resumes none (R-ContCapture); a region owner's
+    /// values are reached only through handles.
+    fn code_parts(&self, t: &Ty, out: &mut Vec<Ty>) {
+        match t {
+            Ty::Fn(cb) | Ty::Dyn(_, _, _, cb) => out.extend(cb.params.iter().cloned()),
+            Ty::Borrow(_, u, _)
+            | Ty::Boxed(_, u)
+            | Ty::RRef(_, u)
+            | Ty::Ptr(_, u)
+            | Ty::Slice(_, u)
+            | Ty::Gen(_, u)
+            | Ty::Rc(_, _, u)
+            | Ty::Mutex(u)
+            | Ty::Array(_, u) => self.code_parts(u, out),
+            Ty::Named(..) => {
+                if self.idx.holds_code(t) {
+                    out.push(t.clone());
+                }
+            }
+            Ty::Error => out.push(t.clone()),
+            Ty::Param(_)
+            | Ty::Answer(_)
+            | Ty::Cont(..)
+            | Ty::Queue(..)
+            | Ty::Slots(..)
+            | Ty::NewQueue
+            | Ty::NewSlots
+            | Ty::Owner(..)
+            | Ty::Unit
+            | Ty::Int
+            | Ty::Bool
+            | Ty::Char
+            | Ty::Str
+            | Ty::Never
+            | Ty::Mem(_)
+            | Ty::Waker
+            | Ty::Fd
+            | Ty::Group
+            | Ty::Atomic(_)
+            | Ty::Fixed(_)
+            | Ty::Float(_)
+            | Ty::Bytes(_)
+            | Ty::Simd(..)
+            | Ty::Mask(..) => {}
+        }
+    }
+
+    /// R-Spawn clause 15 at a `with` of `h`, whose type parameters `sub` and region parameters
+    /// `regions` instantiate. Its code is checked once, generic in its type parameters, and
+    /// what its clauses write of the storage behind one is published nowhere, so it is taken to
+    /// write each (a callback an op hands it writes what its signature names, glue what the
+    /// values hold). Its fields (`args`) and Δ_inst capabilities (`inst`) are its positions: one
+    /// not naming that storage may not hand what the parameter is instantiated at. A Δ_inst
+    /// capability is judged so against its region parameters too, which a clause sees apart
+    /// from what a Δ_inst op hands it (R-Loan clause 27); its fields' regions are judged in its
+    /// body, where `*self` reaches them (`self_regions`).
+    pub(super) fn install_handing(
+        &mut self,
+        (ctx, flow): (&mut Ctx, &Flow),
+        h: &HandlerDecl,
+        (sub, regions): (&[(String, Ty)], &BTreeMap<String, String>),
+        (args, inst): (&Args, &[CapInfo]),
+        span: Span,
+    ) {
+        let own: TParams<'_> = (&h.tparams[..]).into();
+        let mut handed = self.hidden_regions(ctx, flow, args);
+        let mut pts: Vec<&Ty> = h.fields.iter().map(|p| &p.ty).collect();
+        let mut cap_pts = Vec::new();
+        let mut cap_handed = Vec::new();
+        for (p, c) in h.caps.iter().zip(inst) {
+            let reach = self.cap_reach(ctx, flow, c);
+            if reach.is_empty() {
+                continue;
+            }
+            let mut parts = Vec::new();
+            self.cap_positions(p, own, &mut parts);
+            cap_handed.extend(parts.iter().map(|_| reach.clone()));
+            cap_pts.extend(parts);
+        }
+        pts.extend(&cap_pts);
+        handed.extend(cap_handed.iter().cloned());
+        let tps = self.scope.tparams.tps();
+        let here_of = |s: &Storage| {
+            let mut out = BTreeSet::new();
+            match s {
+                Storage::Param(t) => {
+                    if let Some((_, a)) = sub.iter().find(|(n, _)| n == t) {
+                        self.idx.storage_regions(a, tps, &mut out);
+                    }
+                }
+                Storage::Region(_) | Storage::Allocator(_) => {
+                    out.insert(s.map_region(|r| regions.get(r).map_or(r, |r| r).to_string()));
+                }
+            }
+            out
+        };
+        // As at a call: a position hides what its type, instantiated here, may hold unseen.
+        let hides = |_: usize, p: &Ty| {
+            if self.concrete_borrow(p) {
+                return Hides::All;
+            }
+            let mut named = Vec::new();
+            super::tywalk::ty_params(p, &mut named);
+            let mut hides = Hides::Nothing;
+            for (_, a) in sub.iter().filter(|(n, _)| named.contains(n)) {
+                if self.concrete_borrow(a) {
+                    return Hides::All;
+                }
+                if self.opens_tparam(a) {
+                    hides = Hides::Regions;
+                }
+            }
+            hides
+        };
+        let mut errs = Vec::new();
+        // The instance's `_`, where an argument fixes it, is a region parameter as a declared
+        // one is: its clauses write it through the fields naming it.
+        let ambient = (regions.contains_key(AMBIENT)).then(|| Storage::Region(AMBIENT.into()));
+        let judged = (h.tparams.iter())
+            .map(|tp| match tp.bound.sort {
+                ParamSort::Region => Storage::Region(tp.name.clone()),
+                _ => Storage::Param(tp.name.clone()),
+            })
+            .chain(ambient);
+        for g in judged {
+            let here = here_of(&g);
+            if here.is_empty() {
+                continue;
+            }
+            let unnamed = match &g {
+                Storage::Region(_) => {
+                    let cap_pts: Vec<&Ty> = cap_pts.iter().collect();
+                    let declared = (&cap_pts[..], own, false);
+                    self.unnamed_reach(&g, declared, (&here_of, &hides), &cap_handed)
+                }
+                _ => self.unnamed_reach(&g, (&pts[..], own, false), (&here_of, &hides), &handed),
+            };
+            // No write lands here: the handler's code writes at each perform, call or `with`
+            // handed the instance (R-Spawn clause 13), as its published writes say.
+            if let Some(r) = here.iter().find(|r| unnamed.contains(*r)) {
+                let what = match &g {
+                    Storage::Param(t) => format!("the storage behind its `{t}`'s values"),
+                    Storage::Region(r) | Storage::Allocator(r) => {
+                        format!("the storage of its region `{r}`")
+                    }
+                };
+                let msg = format!(
+                    "`{}` may write {what} (its code is checked once, generic in it), and an argument hands it region `{r}` at a position whose type does not name that storage: the handler sees them as distinct, and may share one with a cross-thread child while writing the other",
+                    h.name
+                );
+                errs.push(msg);
+            }
+        }
+        for msg in errs {
+            self.err(Rule::Spawn, span, msg);
+        }
+    }
+
+    /// The region storage a supplied capability's instance state reaches here, which it may
+    /// hand at the parts `cap_positions` reads: what its instance node reaches now (the
+    /// arguments of its `with`, and what its fields gained wherever it was entered). A
+    /// capability this code received, or a Δ_inst capability in a clause, depends on what
+    /// installed it only for its lifetime (R-Loan clause 27): the code supplying it as an
+    /// instance is judged against the writes this code's summary publishes.
+    pub(super) fn cap_reach(&self, ctx: &Ctx, flow: &Flow, c: &CapInfo) -> BTreeSet<Storage> {
+        let mut out = BTreeSet::new();
+        if let Some(n) = c.node
+            && c.handler.is_some()
+            && !ctx.delta_nodes.contains(&n)
+        {
+            let origins = BTreeSet::from([n]);
+            self.origin_regions(ctx, flow, (&Ty::Unit, &origins), true, &mut out);
         }
         out
     }
@@ -7092,6 +7504,59 @@ impl<'p> Checker<'p> {
         eff.reenter.extend(passed.into_iter().map(|g| (g, uid)));
     }
 
+    /// The storage `with_lock`'s `&Mutex` argument (of type `ty`) may point to, its payload's
+    /// holders: the place its loan names (`lent`), else what it holds; and of those, the
+    /// holders that may be the mutex itself or hold it in place, which `check_with_lock` reads
+    /// its landing from. A lent place whose storage may hold a borrow of the mutex
+    /// (`may_borrow_into`), or that the `&Mutex` cannot point into (`may_write_into`,
+    /// `frontier`'s read-from rule: `h: &Mutex[T]` of `mx = get(&h)` returning `*s`), is a
+    /// place the borrow may have been read out of (`P { own: Mutex[T], r: &Mutex[T] }` read
+    /// out of by `p.r`): the storage its value reaches that may be the mutex, or that no type
+    /// says, holds the payload too (R-Escape clause 15), and is a holder the landing is read
+    /// from where no other lent place reaches it. `frontier` itself does not answer: it drops
+    /// what a frozen shared loan lends, which a `Mutex` payload is written through, and no loan
+    /// says which part of a place a helper's result was read out of.
+    fn lock_payload(
+        &self,
+        ctx: &Ctx,
+        flow: &Flow,
+        (lent, origins): (Option<&BTreeSet<usize>>, &BTreeSet<usize>),
+        ty: &Ty,
+    ) -> (BTreeSet<usize>, BTreeSet<usize>) {
+        let Some(lent) = lent else {
+            let reached = (origins.iter()).flat_map(|&x| flow.reach(flow.origins(x)));
+            let reached: BTreeSet<usize> = reached.collect();
+            return (origins.clone(), origins - &reached);
+        };
+        let Ty::Borrow(_, mutex, _) = ty else {
+            return (lent.clone(), lent.clone());
+        };
+        let read_out = |b: &usize| {
+            (ctx.storage_ty(*b)).is_some_and(|t| {
+                !self.idx.may_write_into(ty, t) || self.idx.may_borrow_into(t, mutex)
+            })
+        };
+        let (read, kept): (BTreeSet<usize>, BTreeSet<usize>) =
+            lent.iter().copied().partition(read_out);
+        let mut out = lent.clone();
+        for &b in &read {
+            out.extend(flow.reach(flow.origins(b)).into_iter().filter(|&x| {
+                !ctx.loan_marker(x)
+                    && ctx.locals[x].kind != LocalKind::Instance
+                    && ctx
+                        .storage_ty(x)
+                        .is_none_or(|t| self.idx.may_write_into(ty, t))
+            }));
+        }
+        // What a lent place that is not read out of reaches is storage behind the mutex's
+        // holder, not the holder: `&*o` and `mx = &*o` name `o`, `&m` the local `m`.
+        let behind: BTreeSet<usize> = (kept.iter())
+            .flat_map(|&x| flow.reach(flow.origins(x)))
+            .collect();
+        let holders = &out - &behind;
+        (out, holders)
+    }
+
     /// `l.with_lock(&m, f)` on a `Lock` capability: `m: &Mutex[T]` and `f: fn(&mut T) -> U`
     /// whose envelope is at most `{A}` (R-LockEnvelope, systems.md §5.3).
     #[allow(clippy::too_many_arguments)]
@@ -7141,7 +7606,9 @@ impl<'p> Checker<'p> {
         // points to: a closure literal's body runs on it under the lock, after the op's own
         // checks, so what it stores through its `&mut` parameter lands there (R-Escape clause
         // 15). A callback parameter's body is unknown here.
-        let payload = [a.lent[0].clone().unwrap_or_else(|| a.origins[0].clone())];
+        let (payload, holders) =
+            self.lock_payload(ctx, flow, (a.lent[0].as_ref(), &a.origins[0]), &a.tys[0]);
+        let payload = [payload];
         let site = a.closures[1].as_ref().map(|c| Rc::clone(&c.site));
         if a.closures[1].is_none() {
             self.cross_args(ctx, flow, &a, span);
@@ -7311,23 +7778,59 @@ impl<'p> Checker<'p> {
         if let (Some(site), Some(c)) = (&site, &closure) {
             // Where the payload lies: past a handle, a store into it is a store into region
             // storage (R-Store clause 3, R-RegionRef clause 3), as an assignment through the
-            // handle is (decision 12634). The handle is the storage the `&Mutex` borrows, not
-            // what that storage reaches: `&*o` and `mx = &*o` name `o`, `&m` the local `m`.
-            let reached: BTreeSet<usize> = (payload[0].iter())
-                .flat_map(|&x| flow.reach(flow.origins(x)))
-                .collect();
-            let landing = (payload[0].iter())
-                .filter(|x| !reached.contains(x))
-                .find_map(|&x| match ctx.locals[x].ty() {
-                    Ty::RRef(r, i) => Some(Landing::Region(
-                        ctx.region_binder(r).ok_or_else(|| r.to_string()),
-                        Some((**i).clone()),
-                    )),
-                    _ => None,
-                });
+            // handle is (decision 12634). Written `&p`, the payload lies where an assignment to
+            // `p` would land (`store_cell`): an `Rc` cell, which takes no borrow, or a region's
+            // storage. Else it lies past a handle a holder is (`mx = &*o` names `o`) or holds in
+            // place with a `Mutex` of the argument's type in its payload (`written_cells`:
+            // `mx = &*h.r` names `h`). Each such landing is judged: the `&Mutex` may be the
+            // mutex in any of them, which no field order decides.
+            let binder = |r: &str| ctx.region_binder(r).ok_or_else(|| r.to_string());
+            let cell = match &a.tys[0] {
+                Ty::Borrow(_, m, _) => (**m).clone(),
+                t => t.clone(),
+            };
+            let written = match &args[0].kind {
+                ExprKind::Borrow(_, p) => self.store_cell(ctx, p),
+                _ => None,
+            };
+            let mut landings: Vec<Landing> = match written {
+                Some(Landing::Region(b, None)) => vec![Landing::Region(b, Some(cell.clone()))],
+                Some(l) => vec![l],
+                None => {
+                    // A holder the read-out rule added, not lent, holds the payload past a
+                    // handle only where a `Mutex` that handle's payload holds in place may be
+                    // the mutex (`&b` of `b: Rc[_] S2` beside `mutex(&b)` holds none).
+                    let lent = a.lent[0].as_ref().unwrap_or(&a.origins[0]);
+                    let mut found: Vec<Landing> = Vec::new();
+                    for &x in &holders {
+                        match super::init::storage_ty(&ctx.locals[x]) {
+                            Ty::RRef(r, i) | Ty::Gen(r, i) if lent.contains(&x) => {
+                                found.push(Landing::Region(binder(r), Some((**i).clone())));
+                            }
+                            Ty::Rc(..) if lent.contains(&x) => found.push(Landing::Rc),
+                            t => {
+                                let cells = self.written_cells(t).into_iter().filter(|(_, p)| {
+                                    self.idx
+                                        .may_write_into(&a.tys[0], &Ty::Mutex(Box::new(p.clone())))
+                                });
+                                found.extend(cells.map(|(c, _)| match c {
+                                    Ty::RRef(r, i) | Ty::Gen(r, i) => {
+                                        Landing::Region(binder(&r), Some(*i))
+                                    }
+                                    _ => Landing::Rc,
+                                }));
+                            }
+                        }
+                    }
+                    found
+                }
+            };
+            if !self.carries_borrow(&cell) {
+                landings.retain(|l| !matches!(l, Landing::Rc));
+            }
             let same = |r: &str| r.to_string();
             let args = (
-                RunParams::Lent(&payload[0], landing.as_ref()),
+                RunParams::Lent(&payload[0], &landings),
                 (&same as &dyn Fn(&str) -> String, span),
             );
             let (ran, _) = self.run_closure_here(ctx, flow, site, &[], args);
@@ -7352,8 +7855,9 @@ pub(super) enum RunParams<'a> {
     Args(&'a [BTreeSet<usize>], &'a [Ty]),
     /// To storage the code running it lends and takes back (`with_lock`'s payload): borrows
     /// of it are the body's own parameters', and what it stores there that storage holds, a
-    /// store into region storage where the storage lies past a handle (`Landing`).
-    Lent(&'a BTreeSet<usize>, Option<&'a Landing>),
+    /// store into region storage, or into an `Rc` cell, where the storage lies past a handle:
+    /// one store for each place the payload may lie (`Landing`).
+    Lent(&'a BTreeSet<usize>, &'a [Landing]),
 }
 
 /// A closure body's run at a call: its parameters, and the call's instantiation of its region

@@ -1197,8 +1197,8 @@ impl<'p> Index<'p> {
         }
     }
     /// `has_mut_borrow` for storage behind a shared borrow, which is frozen: only what a handle
-    /// (`Ref`, `Rc`, `Gen`) reaches, or a `Mutex` payload, may still be written there; an
-    /// `Arc`'s payload is frozen too. The payload is written whole through the `&mut` its
+    /// (`Ref`, `Rc`, `Gen`) reaches (`handle_payload_in`), or a `Mutex` payload, may still be
+    /// written there; an `Arc`'s payload is frozen too. The payload is written whole through the `&mut` its
     /// `with_lock` callback is handed, so it counts as an `&mut` does: one that can hold a
     /// borrow can be handed one to keep. A type parameter is opaque to the code unit that holds
     /// it, which can write nothing of it, and a capability's clauses handed it keep no borrow
@@ -1222,7 +1222,7 @@ impl<'p> Index<'p> {
                 self.carries_borrow_in(t, tps, seen) || self.has_mut_borrow_in(t, tps, seen)
             }
             Ty::RRef(_, t) | Ty::Gen(_, t) | Ty::Rc(Count::Plain, _, t) => {
-                self.has_mut_borrow_in(t, tps, seen)
+                self.handle_payload_in(t, tps, seen)
             }
             Ty::Answer(k) => !k.copy,
             Ty::Named(..) => self.named_any(
@@ -1246,6 +1246,15 @@ impl<'p> Index<'p> {
             | Ty::Fn(_)
             | Ty::Dyn(..) => false,
         }
+    }
+    /// `interior_mut_borrow_in` for a handle's payload (`Ref`, `Rc`, `Gen`) behind an `&`,
+    /// storage every copy of the handle reaches: what an `&mut` there reaches, and what the
+    /// payload's interior-mutable storage can be handed to keep, a `Mutex` holding a borrow at
+    /// any depth below the handle (`& Rc<Mutex<Option<&Int>>>`) as much as one right behind
+    /// the `&`. A handle held by value is moved or copied whole: a callee storing past it is
+    /// judged where it stores, at the handle's cell (R-Store clauses 2, 3).
+    fn handle_payload_in(&self, ty: &Ty, tps: TParams<'_>, seen: Seen<'_>) -> bool {
+        self.has_mut_borrow_in(ty, tps, seen) || self.interior_mut_borrow_in(ty, tps, seen)
     }
     /// Whether a value of `ty` reaches an `&mut` on no shared-reached path (W-Type clause 15):
     /// through owned fields, `Box`es and `&mut`s only. Past an `&T`, an `Arc`, an `Rc`, a `Ref`

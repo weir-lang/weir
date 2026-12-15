@@ -1,0 +1,24 @@
+// surface-only R-spawn-generic-handler-callback-surface ❌ R-Spawn: a handler generic over `A` whose op hands its clause a writer over `&A`, installed over a view into the region `A` is fixed to reach
+// Decision 14634's F4: `H<A>(v: &[u32; 2])`'s `once` clause forks a reader of `self.v` and calls `w(&x)`; `H::<Ref<[u32; 2]> in ar>(&*y)` hands it a view of `y`'s storage, which `wr` writes through `x` (R-Spawn clause 25). The race the Core W form R-spawn-generic-handler-callback cannot show.
+//~ ERROR R-Spawn @19
+//~ UNCHECKED violation data-race
+use std::task::{Pool, Scope, Tasks};
+effect Go<A> { once fn go(x: A, w: fn(&A) within edges {S}); }
+fn rd(s: &[u32; 2]) -> u32 { s[0] }
+handler H<A: portable + owned>(v: &[u32; 2]): shared for Go<A> with Tasks, Alloc {
+    once fn go(x: A, w: fn(&A) within edges {S}) cont k {
+        let c = self.v;
+        with Scope(open()) { fork(|| { let _ = rd(c); }); w(&x); };
+        resume k(())
+    }
+}
+fn wr<r>(h: &Ref<[u32; 2]> in r) { let y = *h; (*y)[0] = 9; }
+fn body() -> u32 with Alloc, Tasks {
+    let ar = arena();
+    let y: Ref<[u32; 2]> in ar = alloc_ref(ar, [1, 2]);
+    with g = H::<Ref<[u32; 2]> in ar>(&*y) { g.go(y, wr) };
+    (*y)[1]
+}
+fn main() with Alloc, Reactor, Sys, Threads {
+    with Pool(slots(), 2, atomic(false)) { with Scope(open()) { fork(|| { let _ = body(); }) } }
+}

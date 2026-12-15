@@ -422,7 +422,7 @@ impl<'p> Checker<'p> {
     /// copies of the handle reach, wherever it borrows; an unbound region refuses that.
     pub(super) fn region_store(
         &mut self,
-        ctx: &mut Ctx,
+        ctx: &Ctx,
         flow: &mut Flow,
         binder: Result<usize, &str>,
         (t, origins): (&Ty, &BTreeSet<usize>),
