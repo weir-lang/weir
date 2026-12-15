@@ -676,6 +676,20 @@ fn owner_fields_as_operands_run_as_interpreted() {
     accept_cases_in_slice(&["A-pool-struct-field", "A-mutex-home-written"]);
 }
 
+/// A nested canonical handler whose row's `Free` is the clause's `Alloc` (`canon_instance`
+/// takes a user handler for the row's `Free` only when it serves `Free`, else the row's other
+/// user instance stood in and the box was never freed), and a `slot_park` in a `finally` of a
+/// program with groups (`lower_slot_builtin`: only a clause's park readies a task of a cancelled
+/// group at once, a `finally`'s parks it plainly, where `weir run` traces `woke` and not
+/// `ready`): native runs agree with the interpreter. Only these corpus cases reach them.
+#[test]
+fn canon_free_and_finally_park_run_as_interpreted() {
+    accept_cases_in_slice(&[
+        "A-canon-nested-alloc-free",
+        "A-group-cancel-park-nested-handlers",
+    ]);
+}
+
 /// Corpus accept cases `names`, each inside the slice and matching the interpreter.
 fn accept_cases_in_slice(names: &[&str]) {
     let cases: Vec<(&str, String)> = (names.iter())

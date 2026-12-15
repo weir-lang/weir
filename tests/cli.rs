@@ -7120,6 +7120,23 @@ fn build_instances_arena_moved_through_call_is_one_region() {
     assert!(err.contains("instances: `rda` 1\n"), "{err}");
 }
 
+/// A generic recursing with literals that capture its callback is specialised a fixed number of
+/// levels before its unspecialised instance takes over (`LowerCtx::specialises`): five
+/// instances each of tests/native/callback_effects_distinct.weir's `grow`, `guard` and `boxed`.
+#[test]
+fn build_instances_recursion_with_capturing_literals_is_bounded() {
+    let src = include_str!("native/callback_effects_distinct.weir");
+    let args = ["build", "--emit-llvm", "-o", "out.ll", "--instances"];
+    let (code, _, err) = run("distinct.weir", src, &args);
+    assert_eq!(code, 0, "{err}");
+    for item in ["boxed", "grow", "guard"] {
+        assert!(
+            err.contains(&format!("instances: `{item}` 5\n")),
+            "{item}: {err}"
+        );
+    }
+}
+
 /// The note counts what a `dyn` parameter folds: a generic instantiated at 125 choices of type
 /// arguments, each under one handler tuple, gets none, and `--instances` prints all 125; the
 /// same generic taking a callback gets the note once one of its type choices passes the line.
