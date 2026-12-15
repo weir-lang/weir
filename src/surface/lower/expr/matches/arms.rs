@@ -36,7 +36,7 @@ impl BodyLowerer<'_> {
     /// slice borrowed afresh (`MatchEmit::lazy`).
     fn materialize(&mut self, occ: &Occ, span: Span, em: &MatchEmit<'_>) -> (Expr, ITy) {
         if let Some((e, _)) = em.lazy.get(occ) {
-            return self.lower_expr(&e.clone(), None);
+            return self.lower_sugar(&e.clone(), None);
         }
         let st = &em.occs[occ];
         let ty = st.ty.clone();
@@ -165,7 +165,7 @@ impl BodyLowerer<'_> {
             if em.lazy_held.contains_key(&elem) {
                 continue;
             }
-            let (init, ity) = self.lower_expr(&em.lazy[&elem].0.clone(), None);
+            let (init, ity) = self.lower_sugar(&em.lazy[&elem].0.clone(), None);
             let name = self.fresh_p();
             let name = self.bind_local(&name, None, ity);
             stmts.push(Stmt::Let {
@@ -496,7 +496,7 @@ impl BodyLowerer<'_> {
     /// scrutinee's, in a borrowing `match`; of a `&mut` slice's part, its shared reading).
     fn guard_view(&mut self, occ: &Occ, span: Span, em: &MatchEmit<'_>) -> (Expr, ITy) {
         if let Some((_, shared)) = em.lazy.get(occ) {
-            return self.lower_expr(&shared.clone(), None);
+            return self.lower_sugar(&shared.clone(), None);
         }
         let st = &em.occs[occ];
         let ty = st.ty.clone();

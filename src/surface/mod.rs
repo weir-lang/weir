@@ -17,6 +17,7 @@ pub mod parse;
 mod partial;
 mod poison;
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -433,11 +434,14 @@ pub struct ExprTypes {
 
 /// Which Core W expressions are the values of the surface expressions lowered to them, by id:
 /// of the expressions sharing a surface expression's span (the operands, adapters, drops and
-/// arms elaboration makes there), the one lowering that expression gave as its result. An
-/// expression lowered from code the lowering synthesized is marked only at a span no enclosing
-/// lowering is under, and one whose first operand has its own span (`&x` the lowering wraps
-/// `x` in) is not marked at all: so the expression marked at a span is the one lowered from
-/// the program's own node there.
+/// arms elaboration makes there), the one lowering that expression gave as its result. Only an
+/// expression the program wrote is marked: a node the sugar builds (`ast::ExprKind::Prim`, such
+/// as an f-string's `formatted` call at its hole or an array literal's store, and `Lowered`,
+/// such as a comparison's pre-built borrow) and an adapter around an operand (`&mut x` of a
+/// receiver, whose operand is not strictly inside its span) neither claim their span nor are
+/// marked; what lowers under a claim of its own span (the sugar of a written expression, or
+/// what the sugar lowers at a span of its own, a slice pattern's length) is not marked either.
+/// A pattern, an assignment's target and a place under a borrow have no mark.
 #[derive(Clone, Default)]
 pub struct Values {
     base: Option<Arc<ExprTypes>>,
@@ -461,13 +465,27 @@ impl Values {
     }
 }
 
-/// How an editor ranks the Core W expressions sharing one span, best last: the marked value
-/// (`Values`), then a type that is not `!` (a `?`'s error arm, a `return`), then the last
-/// built (`id`), which in a lowered body encloses the others; where no expression of the span
-/// is marked, a Core W program's or a span lowering never passed, the last two alone decide.
+/// How an editor ranks the Core W expressions sharing one span, best last: a marked value
+/// (`Values`) over an unmarked expression, then a type that is not `!` (a `?`'s error arm, a
+/// `return`), then of marked ones the last built (a written operand the sugar evaluates again),
+/// of unmarked ones the first built. Where nothing is marked (a pattern, an assignment's
+/// target, a place under a borrow, every span of a Core W program) the first built is what the
+/// program's own code reads there (the scrutinee's part a pattern tests, the place before its
+/// old value's drop): the match compiler's tests, an arm's continuation and a drop come later.
 /// `query::widest`, `query::innermost` and `PartialTypes` all rank by it.
 pub fn value_rank(marked: bool, id: ExprId, ty: &Ty) -> impl Ord + use<> {
-    (marked, *ty != Ty::Never, id)
+    let built = match marked {
+        true => Built::Last(id),
+        false => Built::First(Reverse(id)),
+    };
+    (marked, *ty != Ty::Never, built)
+}
+
+/// `value_rank`'s order by build: the first built of unmarked expressions, the last of marked.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum Built {
+    First(Reverse<ExprId>),
+    Last(ExprId),
 }
 
 impl ExprTypes {

@@ -85,10 +85,26 @@ enum Seen {
     Use(PlaceUse),
 }
 
-/// Whether `e` is an adapter the lowering wrapped an operand in (`&mut x` a method call passes,
-/// `x[..]` a routed call views): its first operand has its span, which no written operand has.
-fn wraps_own_span(e: &ast::Expr) -> bool {
+/// Whether `e` stands for no expression the program wrote, so neither claims its span nor is
+/// marked (`nested`): a call the sugar builds (`Prim`), an operand lowered already (`Lowered`),
+/// or an adapter wrapping an operand (`&mut x` a method call passes, `x[..]` a routed call views,
+/// the `&view` at an f-string hole), whose first operand is not strictly inside its span, as
+/// every written operand is. The auto-ref of a range receiver (`&a[1..]` of `a[1..].len()`) is
+/// the written range's own lowering (`lower_index_borrow`), so it stands for it.
+fn synthesized(e: &ast::Expr) -> bool {
     let operand = match &e.kind {
+        ast::ExprKind::Prim(..) | ast::ExprKind::Lowered(_) => return true,
+        ast::ExprKind::Borrow(_, x)
+            if matches!(
+                &x.kind,
+                ast::ExprKind::Index {
+                    index: ast::IndexArg::Range { .. },
+                    ..
+                }
+            ) =>
+        {
+            return false;
+        }
         ast::ExprKind::Borrow(_, x)
         | ast::ExprKind::Unary(_, x)
         | ast::ExprKind::Field(x, _)
@@ -96,7 +112,9 @@ fn wraps_own_span(e: &ast::Expr) -> bool {
         | ast::ExprKind::MethodCall { recv: x, .. } => x,
         _ => return false,
     };
-    operand.span == e.span
+    let (o, s) = (operand.span, e.span);
+    let inside = (o.file, o.item) == (s.file, s.item) && s.lo <= o.lo && o.hi <= s.hi;
+    !inside || o == s
 }
 
 /// What identifies an expression to `seen`, with no tree compared or cloned: its span and kind,
@@ -1659,6 +1677,15 @@ impl<'a> BodyLowerer<'a> {
         self.nested(e, |bl| bl.lower_expr_inner(e, expected))
     }
 
+    /// `e`, built by the sugar at a span no written expression has (a slice pattern's length
+    /// and parts), lowered under a claim of that span: nothing there is marked a value.
+    fn lower_sugar(&mut self, e: &ast::Expr, expected: Option<&ITy>) -> (Expr, ITy) {
+        let enclosing = self.claim.replace(e.span);
+        let res = self.lower_expr(e, expected);
+        self.claim = enclosing;
+        res
+    }
+
     /// `f`, the lowering of `e`, one level deeper; `e` past `MAX_NESTING` levels is `S-Parse`.
     fn nested(&mut self, e: &ast::Expr, f: impl FnOnce(&mut Self) -> (Expr, ITy)) -> (Expr, ITy) {
         if self.depth >= MAX_NESTING {
@@ -1672,7 +1699,7 @@ impl<'a> BodyLowerer<'a> {
         }
         #[cfg(test)]
         LOWERS.with(|n| n.set(n.get() + 1));
-        let adapter = wraps_own_span(e);
+        let adapter = synthesized(e);
         let enclosing = self.claim;
         if !adapter {
             self.claim = Some(e.span);

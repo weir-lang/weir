@@ -141,7 +141,7 @@ impl BodyLowerer<'_> {
                 span,
             },
         };
-        let (len_e, _) = self.lower_expr(&len_ast, Some(&usize_ty));
+        let (len_e, _) = self.lower_sugar(&len_ast, Some(&usize_ty));
         bind(self, &sv.len, usize_ty, len_e);
         let mut branches: Vec<Branch<'_>> = Vec::new();
         if let Some((len, t)) = var {
@@ -163,7 +163,7 @@ impl BodyLowerer<'_> {
             };
             self.join_arm(&mut joined, ty);
             let cond = test.map(|(op, n)| {
-                let n_e = self.lower_expr(&sv.len(span), None).0;
+                let n_e = self.lower_sugar(&sv.len(span), None).0;
                 let lit = self.mk(ExprKind::Int(n as i64), span, ITy::Fixed(IntTy::Usize));
                 self.mk(
                     ExprKind::Binary(op, Box::new(n_e), Box::new(lit)),
@@ -377,7 +377,7 @@ impl BodyLowerer<'_> {
             };
             let local = match init {
                 Some(init) => {
-                    let (init, ity) = self.lower_expr(&init, None);
+                    let (init, ity) = self.lower_sugar(&init, None);
                     let name = self.fresh_p();
                     let name = self.bind_local(&name, None, ity.clone());
                     stmts.push(Stmt::Let {
