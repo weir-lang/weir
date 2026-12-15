@@ -4812,6 +4812,119 @@ fn completion_types_receivers_by_their_declarations() {
     assert_eq!(id.detail, "fn id(&self) -> Int");
 }
 
+/// A local the check typed with the buffer's type parameter (`let w = v;`, `v: Buf<T>`) has
+/// `Buf<T>`'s members, never those of an impl for `Buf<u8>`: the check's `T` is the parameter
+/// in scope, which matches no concrete type.
+#[test]
+fn completion_reads_a_checked_type_parameter_as_the_one_in_scope() {
+    use lsp::completion::{Checked, complete};
+    let src = "\
+use std::buf::{Buf};
+
+fn f<T>(v: Buf<T>) -> Int with Free {
+    let w = v;
+    w.len().wrap::<Int>()
+}
+
+fn main() -> Int with Alloc {
+    let b: Buf<Int> = Buf::new();
+    f(b)
+}
+";
+    let an = Analysis::load("checked_param.weir", src, &FsLoader, Default::default());
+    assert!(an.report().is_ok(), "{:?}", an.program().err());
+    let checked = Checked {
+        an: &an,
+        file: an.entry_file(),
+        watch: None,
+    };
+    let (buf, at) = cursor(&src.replace("w.len()", "w.$0"));
+    let labels: Vec<&str> = (complete(Some(&checked), &buf, at).iter())
+        .map(|i| i.label)
+        .collect();
+    assert!(labels.contains(&"push"), "{labels:?}");
+    assert!(!labels.contains(&"as_bytes"), "{labels:?}");
+}
+
+/// A string or byte-string literal starts a chain as a local bound to it does (`b"hi".` as
+/// `let b = b"hi"; b.`), and a `.` inside a literal or a comment completes nothing.
+#[test]
+fn completion_after_a_literal_is_its_type() {
+    use lsp::completion::complete;
+    let labels = |buf: &str| -> Vec<String> {
+        let (src, at) = cursor(buf);
+        (complete(None, &src, at).into_iter())
+            .map(|i| i.label.to_string())
+            .collect()
+    };
+    let in_main = |body: &str| format!("fn f() {{\n    {body}\n}}\n");
+    for (lit, bound) in [
+        ("b\"hello\".$0", "let b = b\"hello\";\n    b.$0"),
+        (
+            "b\"hello\".trim().$0",
+            "let b = b\"hello\";\n    b.trim().$0",
+        ),
+        ("\"hi\".$0", "let s = \"hi\";\n    s.$0"),
+    ] {
+        let got = labels(&in_main(lit));
+        assert!(!got.is_empty(), "{lit}");
+        assert_eq!(got, labels(&in_main(bound)), "{lit}");
+    }
+    for quiet in ["let s = \"a.$0b\";", "let b = b\"a.$0\";", "// b\"a\".$0"] {
+        assert_eq!(labels(&in_main(quiet)), Vec::<String>::new(), "{quiet}");
+    }
+}
+
+/// A method of `impl Tr for T` in another module is the buffer's to call when `Tr` is `pub`,
+/// whatever the method's own `pub` (as `weir check` accepts `x.m()` there).
+#[test]
+fn completion_offers_a_public_traits_methods_from_another_module() {
+    use lsp::completion::{Checked, complete};
+    let dir = Scratch::new("lsp-trait-impl-vis");
+    let write = |path: &str, text: &str| std::fs::write(dir.join(path), text).expect(path);
+    write("weir.pkg", "package demo\n");
+    write(
+        "kinds.weir",
+        "\
+pub trait Tr {
+    fn m(&self) -> Int;
+}
+
+pub struct Item {
+    pub id: Int,
+}
+
+impl Tr for Item {
+    fn m(&self) -> Int {
+        self.id
+    }
+}
+",
+    );
+    let main =
+        "use kinds::{Item};\n\nfn main() -> Int {\n    let x = Item { id: 1 };\n    x.m()\n}\n";
+    let main_path = dir.join("main.weir");
+    write("main.weir", main);
+    let opts = weir::surface::LoadOptions {
+        headers: true,
+        library: false,
+        std: weir::surface::StdLoad::Whole,
+        partial: weir::surface::Partial::Kept,
+    };
+    let an = Analysis::load(main_path.to_str().expect("a path"), main, &FsLoader, opts);
+    assert!(an.report().is_ok(), "{:?}", an.program().err());
+    let checked = Checked {
+        an: &an,
+        file: an.entry_file(),
+        watch: None,
+    };
+    let (src, at) = cursor(&main.replace("x.m()", "x.$0"));
+    let labels: Vec<&str> = (complete(Some(&checked), &src, at).iter())
+        .map(|i| i.label)
+        .collect();
+    assert_eq!(labels, ["id", "m"]);
+}
+
 /// Derived trait impls (`impl Tr for T = H;`) and provided trait methods (both user-defined and
 /// std's `Iterator` / `LendBytes`) show up on values and type paths and type-check across chains.
 #[test]
@@ -6665,14 +6778,60 @@ fn completion_over_example_prefixes_offers_one_type() {
     for (file, text) in weir::stdlib::FILES {
         if let Some(m) = file.strip_suffix(".weir") {
             declared(&format!("std::{m}"), text, &mut std_members, &mut std_impls);
-            // Routed std functions (`src/surface/lower/expr/route.rs` `ROUTES`).
+            // Routed std functions (surface.md §10 "A view's methods"), modelled here apart from
+            // `src/surface/lower/expr/route.rs`: a `pub fn` whose first parameter takes the
+            // row's receiver (`&Slice<T>`, `&[u8]`, `&mut I` for its own `I`), no `_checked`
+            // name and none of the row's exceptions.
             if matches!(m, "slice" | "bytes" | "iter") {
                 let (root, _) = weir::surface::parse::parse(weir::syntax::FileId::ENTRY, text);
+                let excepted: &[&str] = match m {
+                    "slice" => &[
+                        "get",
+                        "get_ref",
+                        "get_mut",
+                        "replace_at",
+                        "range",
+                        "range_mut",
+                    ],
+                    "bytes" => &["contains", "range"],
+                    _ => &[],
+                };
+                let takes = |f: &Node| {
+                    let Some(ty) =
+                        (f.child_nodes_of(K::Param).next()).and_then(|p| p.child_node(K::Ty))
+                    else {
+                        return false;
+                    };
+                    let written: String = ty.text(text).split_whitespace().collect();
+                    let (mutable, rest) = match written.strip_prefix("&mut") {
+                        Some(rest) => (true, rest),
+                        None => (false, written.strip_prefix('&').unwrap_or("")),
+                    };
+                    let rest = match rest.strip_prefix('{') {
+                        Some(r) => r.split_once('}').map_or("", |(_, r)| r),
+                        None => rest,
+                    };
+                    match m {
+                        "slice" => rest.starts_with("Slice<"),
+                        "bytes" => rest == "[u8]" || rest.starts_with("[u8]in"),
+                        _ => {
+                            let tparams = (f.child_node(K::TParams))
+                                .map(|t| t.text(text))
+                                .unwrap_or_default();
+                            mutable
+                                && (tparams.split(|c: char| !c.is_alphanumeric()))
+                                    .any(|p| !p.is_empty() && p == rest)
+                        }
+                    }
+                };
                 let fns: Vec<String> = (root.child_nodes())
                     .filter(|n| {
-                        n.kind == K::Fn && n.tokens().next().is_some_and(|t| t.text(text) == "pub")
+                        n.kind == K::Fn
+                            && n.tokens().next().is_some_and(|t| t.text(text) == "pub")
+                            && takes(n)
                     })
                     .filter_map(|n| idents(n, text).first().map(|s| s.to_string()))
+                    .filter(|f| !f.ends_with("_checked") && !excepted.contains(&f.as_str()))
                     .collect();
                 match m {
                     "slice" => {
