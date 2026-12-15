@@ -573,21 +573,14 @@ impl<'u, 'a: 'u> Typer<'u, 'a> {
 
     /// The module unit `from` names `path` (through an alias of its `use`s).
     fn module(&self, from: usize, path: &[&str]) -> Option<usize> {
-        match from {
-            0 => {
-                let path = units::unaliased(self.uses, path.to_vec());
-                units::module_of(self.program, self.units, 0, &path)
-            }
+        let path = match from {
+            0 => units::unaliased(self.uses, path.to_vec()),
             _ => {
-                let (&first, rest) = path.split_first()?;
                 let u = &self.units[from];
-                if let Some(mut base) = units::module_alias(u.root(), u.src(), first) {
-                    base.extend_from_slice(rest);
-                    return units::module_of(self.program, self.units, from, &base);
-                }
-                units::module_of(self.program, self.units, from, path)
+                units::unaliased(&units::uses(u.root(), u.src()), path.to_vec())
             }
-        }
+        };
+        units::module_of(self.program, self.units, from, &path)
     }
 
     /// The declaration the type path `path` names in unit `from`: its own type of that name, one
@@ -1437,10 +1430,13 @@ impl<'u, 'a: 'u> Typer<'u, 'a> {
     }
 
     /// Resolves a named type `head` from a checked type string with type arguments `args`: the
-    /// declaration the buffer names by it, else std's item of that name, else a built-in or
-    /// prelude type.
+    /// buffer's type parameter of that name in scope, else the declaration the buffer names by
+    /// it, else std's item of that name, else a built-in or prelude type.
     fn checked_named(&self, head: &str, args: Vec<Ty<'u>>) -> Option<Ty<'u>> {
         let units: &'u [Unit<'a>] = self.units;
+        if let Some((_, param)) = self.env.params.iter().find(|(p, _)| *p == head) {
+            return Some(param.clone());
+        }
         let path: Vec<&str> = head.split("::").collect();
         let named = |i: usize, n: &'u Node, args: Vec<Ty<'u>>| {
             let name = decl::name(n, units[i].src())?;
@@ -1728,6 +1724,197 @@ pub(super) fn init_type(
 mod tests {
     use super::*;
     use crate::syntax::FileId;
+
+    /// `checked_ty` reads each form `surface_fmt` writes for a user expression's type (the text
+    /// `query::editor_type` hands completion) as the type it is, or `None` where completion
+    /// falls back to the declarations: nothing else pins the string route against that format.
+    #[test]
+    fn checked_ty_reads_what_the_check_writes() {
+        use crate::syntax::{
+            self as sx, Count, DynHolds, FactTerm, FnTy, IntTy, Len, Mutability, OriginPath,
+            SurfaceTy, SurfaceTyPartial,
+        };
+        let src = "use std::buf::{Buf};\nstruct Point { x: Int }\nstruct Pair<A> { a: A }\nfn f<T>(v: Buf<T>) {\n    v\n}\n";
+        let (root, _) = crate::surface::parse::parse(FileId::ENTRY, src);
+        let units = units::units(None, root, src, None);
+        let uses = units::uses(units[0].root(), src);
+        let scope = scope(
+            units[0].root(),
+            src,
+            src.rfind("v\n").expect("the body") as u32,
+        );
+        let typer = Typer::new(None, &units, &uses, &scope);
+        let named = |n: &str, args: Vec<sx::Ty>| sx::Ty::Named(n.into(), None, args);
+        let int = || sx::Ty::Int;
+        let u8_ = || sx::Ty::Fixed(IntTy::U8);
+        let point = || named("Point", vec![]);
+        let term = |p: &str| FactTerm {
+            path: vec![p.to_string()],
+            offset: 0,
+            consts: vec![],
+        };
+        let window = OriginPath {
+            path: vec!["self".to_string()],
+            range: Some((term("lo"), term("hi"))),
+        };
+        let field = OriginPath {
+            path: vec!["v".to_string(), "data".to_string()],
+            range: None,
+        };
+        let borrow = |m: Mutability, t: sx::Ty, os: Option<Vec<OriginPath>>| {
+            sx::Ty::Borrow(m, Box::new(t), os)
+        };
+        let slice = |t: sx::Ty| sx::Ty::Slice("_".to_string(), Box::new(t));
+        let fn_ty = || FnTy {
+            rparams: vec![],
+            caps: vec![],
+            params: vec![int()],
+            ret: sx::Ty::Bool,
+            limit: None,
+            portable: false,
+        };
+        let two_params = || FnTy {
+            params: vec![int(), sx::Ty::Bool],
+            ..fn_ty()
+        };
+        let opt = |t: sx::Ty| named("Option", vec![t]);
+        let cases: Vec<(sx::Ty, Option<&str>)> = vec![
+            (point(), Some("Point")),
+            (named("Pair", vec![int()]), Some("Pair<Int>")),
+            (
+                sx::Ty::Named("Pair".into(), Some("r".into()), vec![point()]),
+                Some("Pair<Point>"),
+            ),
+            (named("Buf", vec![u8_()]), Some("Buf<u8>")),
+            (
+                sx::Ty::Boxed("r".to_string(), Box::new(point())),
+                Some("Box<Point>"),
+            ),
+            (borrow(Mutability::Shared, point(), None), Some("&Point")),
+            (borrow(Mutability::Mut, point(), None), Some("&mut Point")),
+            (
+                borrow(Mutability::Shared, slice(int()), Some(vec![window.clone()])),
+                Some("&Slice<Int>"),
+            ),
+            (
+                borrow(
+                    Mutability::Mut,
+                    slice(int()),
+                    Some(vec![window, field.clone()]),
+                ),
+                Some("&mut Slice<Int>"),
+            ),
+            (
+                borrow(
+                    Mutability::Mut,
+                    named("Buf", vec![u8_()]),
+                    Some(vec![field]),
+                ),
+                Some("&mut Buf<u8>"),
+            ),
+            (
+                sx::Ty::Slice("r".to_string(), Box::new(point())),
+                Some("Slice<Point>"),
+            ),
+            (
+                sx::Ty::Rc(Count::Plain, "_".to_string(), Box::new(point())),
+                Some("Rc<Point>"),
+            ),
+            (
+                sx::Ty::Rc(Count::Atomic, "r".to_string(), Box::new(point())),
+                Some("Arc<Point>"),
+            ),
+            (
+                borrow(Mutability::Shared, sx::Ty::Bytes(None), None),
+                Some("&[u8]"),
+            ),
+            (sx::Ty::Bytes(Some(Len::Lit(4))), Some("[u8; _]")),
+            (
+                sx::Ty::Array(Len::Lit(3), Box::new(int())),
+                Some("[Int; _]"),
+            ),
+            (
+                sx::Ty::Array(Len::Const("N".into(), Some(2)), Box::new(point())),
+                Some("[Point; _]"),
+            ),
+            (
+                opt(named("Result", vec![point(), sx::Ty::Str])),
+                Some("Option<Result<Point, Str>>"),
+            ),
+            (
+                opt(borrow(Mutability::Shared, point(), None)),
+                Some("Option<&Point>"),
+            ),
+            (sx::Ty::Fn(Box::new(fn_ty())), None),
+            (
+                sx::Ty::Dyn(
+                    "_".to_string(),
+                    Mutability::Shared,
+                    DynHolds::Owned,
+                    Box::new(fn_ty()),
+                ),
+                None,
+            ),
+            (sx::Ty::Param("T".to_string()), Some("T")),
+            (
+                named("Buf", vec![sx::Ty::Param("T".to_string())]),
+                Some("Buf<T>"),
+            ),
+            (
+                sx::Ty::Named("Pair".into(), Some("__r1".into()), vec![int()]),
+                Some("Pair<Int>"),
+            ),
+            (
+                named(
+                    "Result",
+                    vec![sx::Ty::Fn(Box::new(two_params())), sx::Ty::Str],
+                ),
+                Some("Result<_, Str>"),
+            ),
+            (
+                opt(sx::Ty::Dyn(
+                    "r".to_string(),
+                    Mutability::Mut,
+                    DynHolds::Borrows,
+                    Box::new(fn_ty()),
+                )),
+                Some("Option<Box<_>>"),
+            ),
+            (sx::Ty::Unit, Some("Unit")),
+            (sx::Ty::Never, None),
+        ];
+        let partial = [
+            (sx::Ty::Error, None),
+            (named("Buf", vec![sx::Ty::Error]), Some("Buf<_>")),
+            (
+                opt(named("Pair", vec![sx::Ty::Error])),
+                Some("Option<Pair<_>>"),
+            ),
+        ];
+        let texts = (cases.iter()).map(|(ty, want)| (SurfaceTy(ty).to_string(), *want));
+        let partial_texts =
+            (partial.iter()).map(|(ty, want)| (SurfaceTyPartial(ty).to_string(), *want));
+        let wrong: Vec<String> = (texts.chain(partial_texts))
+            .filter_map(|(text, want)| {
+                let got = typer.checked_ty(&text).map(|t| t.to_string());
+                (got.as_deref() != want).then(|| format!("{text}: {got:?}, want {want:?}"))
+            })
+            .collect();
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        // A buffer's type parameter is its `Param`, never a declaration's of that name.
+        assert!(matches!(typer.checked_ty("T"), Some(Ty::Param("T"))));
+        let buf = typer.checked_ty("Buf<u8>");
+        assert!(
+            matches!(
+                &buf,
+                Some(Ty::Named {
+                    decl: Decl::Item(..),
+                    ..
+                })
+            ),
+            "{buf:?}"
+        );
+    }
 
     /// The type hover shows a local no check typed: `_` for each type parameter nothing fixes,
     /// a borrow's `mut` kept. Hover's protocol tests run `weir lsp` as a child process, which

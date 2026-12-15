@@ -357,28 +357,6 @@ pub(super) fn imported<'n, 's: 'n>(
     None
 }
 
-/// The module path a non-list `use` of `root` (`use std::debug as d;`, `use std::debug;`)
-/// binds to `name`.
-pub(super) fn module_alias<'n, 's: 'n>(
-    root: &'n Node,
-    src: &'s str,
-    name: &str,
-) -> Option<Vec<&'s str>> {
-    let idents =
-        |n: &'n Node| (n.tokens().filter(|t| t.kind == TokenKind::Ident)).map(move |t| t.text(src));
-    let alias = |n: &'n Node| idents(n).next_back();
-    for u in (root.child_nodes_of(K::Use)).filter(|u| u.child_node(K::UseList).is_none()) {
-        let Some(item) = idents(u).next_back() else {
-            continue;
-        };
-        let bound = u.child_node(K::UseAlias).and_then(alias).unwrap_or(item);
-        if bound == name {
-            return Some(idents(u).collect());
-        }
-    }
-    None
-}
-
 /// `segments` with a first segment a `use` without a list binds (`b::` after
 /// `use std::buf as b;`, `heap::` after `use std::heap;`) written as the path it stands for;
 /// a name a list binds is a type's, which `typing` resolves.
