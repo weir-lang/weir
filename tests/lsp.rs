@@ -6389,6 +6389,117 @@ fn completion_offers_an_effects_parents_ops() {
     assert_eq!(labels(Some(&checked)), ["m1_ping", "e_op"]);
 }
 
+/// Completion with no analysis binds a generic function's parameter through the pointer its
+/// pattern writes: `Rc<T>`, `Arc<T>`, `Option<Rc<T>>`, `Box<T>` and `&T` each fix `T` from an
+/// actual of that shape, so the call's result has `Point`'s fields.
+#[test]
+fn completion_binds_a_type_parameter_through_a_pointer() {
+    use lsp::completion::complete;
+    for ptr in ["Rc<T>", "Arc<T>", "Option<Rc<T>>", "Box<T>", "&T"] {
+        let actual = ptr.replace('T', "Point");
+        let buf = format!(
+            "struct Point {{ x: Int, y: Int }}\nfn inner<T>(r: {ptr}) -> T {{ todo }}\nfn f(r: {actual}) {{\n    inner(r).$0\n}}\n"
+        );
+        let (src, at) = cursor(&buf);
+        let labels: Vec<String> = (complete(None, &src, at).into_iter())
+            .map(|i| i.label.to_string())
+            .collect();
+        assert_eq!(labels, ["x", "y"], "{ptr}");
+    }
+}
+
+/// A type parameter in scope is rigid: `Buf<T>`, `Option<T>` and `&[T]` offer their generic
+/// methods and none of an impl or routed function for one element type (`weir check` rejects
+/// `as_bytes` on a `&Buf<T>`, `flatten` on an `Option<T>`, `concat` on a `&[T]`). A type
+/// inference would tell (`Buf::new()`, `None`) may be any, and offers them all. A `&mut` view
+/// has no `impl … for &[u8]`/`&[T]` method (the compiler looks those up at a shared borrow only)
+/// and keeps its own and the routed ones; a type path has none of them either.
+#[test]
+fn completion_tells_a_type_parameter_from_an_unknown_and_a_shared_view_from_a_mut_one() {
+    use lsp::completion::complete;
+    let labels = |buf: &str| -> Vec<String> {
+        let (src, at) = cursor(buf);
+        (complete(None, &src, at).into_iter())
+            .map(|i| i.label.to_string())
+            .collect()
+    };
+    let check = |buf: &str, has: &[&str], lacks: &[&str]| {
+        let got = labels(buf);
+        for m in has {
+            assert!(
+                got.iter().any(|l| l == m),
+                "{buf}: missing `{m}` in {got:?}"
+            );
+        }
+        for m in lacks {
+            assert!(
+                !got.iter().any(|l| l == m),
+                "{buf}: unexpected `{m}` in {got:?}"
+            );
+        }
+    };
+    let buf_only = ["as_bytes", "extend_bits", "concat", "join"];
+    let option_only = ["flatten", "transpose", "copied", "cloned"];
+    check(
+        "use std::buf::{Buf};\nfn f<T>(v: Buf<T>) {\n    v.$0\n}\n",
+        &["push", "sort", "len", "eq"],
+        &buf_only,
+    );
+    check(
+        "fn f<T>(o: Option<T>) {\n    o.$0\n}\n",
+        &["is_some", "map", "unwrap"],
+        &option_only,
+    );
+    check(
+        "fn f<T>(s: &[T]) {\n    s.$0\n}\n",
+        &["sort", "iter", "len"],
+        &["concat", "join"],
+    );
+    check(
+        "use std::buf::{Buf};\nfn f() {\n    let v = Buf::new();\n    v.$0\n}\n",
+        &["push", "sort"],
+        &[],
+    );
+    check(
+        "use std::buf::{Buf};\nfn f() {\n    let v = Buf::new();\n    v.$0\n}\n",
+        &buf_only,
+        &[],
+    );
+    check(
+        "fn f() {\n    let o = None;\n    o.$0\n}\n",
+        &["is_some"],
+        &[],
+    );
+    check(
+        "fn f() {\n    let o = None;\n    o.$0\n}\n",
+        &option_only,
+        &[],
+    );
+    let shared_view = ["eq", "cmp", "hash", "encode", "debug", "fmt"];
+    check("fn f(b: &[u8]) {\n    b.$0\n}\n", &shared_view, &[]);
+    check(
+        "fn f(b: &mut [u8]) {\n    b.$0\n}\n",
+        &["len", "get", "set", "find_byte", "trim"],
+        &shared_view,
+    );
+    check("fn f(b: &mut &[u8]) {\n    b.$0\n}\n", &shared_view, &[]);
+    check(
+        "fn f(s: &mut [Int]) {\n    s.$0\n}\n",
+        &["len", "iter", "sort", "swap"],
+        &["debug"],
+    );
+    for path in ["Bytes", "Slice"] {
+        let got = labels(&format!("fn f() {{\n    {path}::$0\n}}\n"));
+        let reached = ["len", "get", "find_byte", "sort", "iter"];
+        for m in shared_view.iter().chain(&reached) {
+            assert!(
+                !got.iter().any(|l| l == m),
+                "{path}::: unexpected `{m}` in {got:?}"
+            );
+        }
+    }
+}
+
 /// At every `.` after a receiver, and at every seventh identifier's end, of each prefix of each
 /// `examples/*.weir`, completion with no analysis does not panic, and after `e.` it offers only
 /// the members of one type (fields, methods, an effect's or a trait's methods): the receiver's
