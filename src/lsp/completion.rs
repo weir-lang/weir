@@ -808,7 +808,7 @@ fn path_items<'a>(typer: &Typer<'_, 'a>, segments: &[&'a str]) -> Vec<Completion
         }
         _ => {}
     }
-    for s in typer.sources(&ty) {
+    for s in typer.type_sources(&ty) {
         match s {
             Source::Impl(i, n) => {
                 out.extend(impl_methods(&units[i], n, |m| !has_recv(m)));
