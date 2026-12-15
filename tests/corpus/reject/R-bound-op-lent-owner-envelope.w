@@ -1,6 +1,7 @@
-// corpus.md §5.J R-bound-op-lent-owner-envelope ❌ R-BoundSupply: a closure supplied for a callback typed `within soft` allocates through the `&mut Arena` its maker's `Gb` capability's op lends out of the handler's state, over a backing whose clauses call a row-less extern (decision 10330)
+// corpus.md §5.J R-bound-op-lent-owner-envelope ❌ R-HandOut, R-BoundSupply: a closure supplied for a callback typed `within soft` allocates through the `&mut Arena` its maker's `Gb` capability's op lends out of the handler's state, over a backing whose clauses call a row-less extern (decision 10330)
 // The closure runs the backing of an owner `mk` was handed and does not see (R-BoundSupply clause 4), which nothing holds within `soft` where `mk` is not itself within it. Before, `g`'s state lent nothing: its op's result holds no budget. Unchecked, the effect-row monitor fires inside the callback.
-//~ ERROR R-BoundSupply @13
+//~ ERROR R-HandOut @10
+//~ ERROR R-BoundSupply @14
 //~ UNCHECKED violation effect-row
 extern "C" fn poke(a: Int) -> Int { a }
 struct Q: forget copy { x: Int }

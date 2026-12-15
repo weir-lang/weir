@@ -1,10 +1,11 @@
-// corpus.md §5.K.155 R-loan-backing-param ❌ R-Loan: a function holds a borrow of its capability parameter `p`'s state where the backing of an owner it was handed runs (it destroys the arena, allocates through it, destroys its `T`, hands it to a perform or to a callback); called with an arena over `Tr`, whose clauses enter `p`
+// corpus.md §5.K.155 R-loan-backing-param ❌ R-HandOut, R-Loan: a function holds a borrow of its capability parameter `p`'s state where the backing of an owner it was handed runs (it destroys the arena, allocates through it, destroys its `T`, hands it to a perform or to a callback); called with an arena over `Tr`, whose clauses enter `p`
 // Decision 2961 (hole). The callee's summary said it enters the backing of its argument, not which loans it holds there, so the call never met `q` with `Tr`'s entry into `p`. Now the summary records `loan of p across the backing of x` (R-Loan clause 12) and the call checks it against the backings the argument brings. Receiver-loan monitor.
-//~ ERROR R-Loan @26
+//~ ERROR R-HandOut @11
 //~ ERROR R-Loan @27
-//~ ERROR R-Loan @29
-//~ ERROR R-Loan @31
-//~ ERROR R-Loan @33
+//~ ERROR R-Loan @28
+//~ ERROR R-Loan @30
+//~ ERROR R-Loan @32
+//~ ERROR R-Loan @34
 //~ UNCHECKED violation receiver-loan
 effect Peek { tail op peek() -> &Int; }
 handler P(mut n: Int) for Peek { tail peek() { &self.n } }

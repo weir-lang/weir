@@ -2,7 +2,7 @@
 // What `apply` hands its callback is pinned, so it must be portable only where the closure supplied may move the task (decision 2180): `al`'s inferred bound becomes `portable`, which the root's `Alloc` is; `before` migrates before `Tr` exists; `local`'s closure never moves the task. Value 10.
 //~ OUTCOME value 10
 effect Peek { tail op peek() -> &Int; }
-handler P(mut n: Int) for Peek { tail peek() { &self.n } }
+handler P(n: Int, mut b: Int) for Peek { tail peek() { &self.n } }
 handler Tr[up: Alloc] for Alloc region up {
     tail alloc(l: Layout) { up.alloc(l) }
     tail free(m: Mem[_]) { up.free(m) }
@@ -19,7 +19,7 @@ fn made[al: Alloc]() -> Int {
 }
 fn before[al: Alloc]() -> Int {
     with io = WorkStealing { io.readable() };
-    with p = P(1) {
+    with p = P(1, 0) {
         with t = Tr[al] {
             let a = arena[t]();
             apply(a, |b: Arena| -> Int { with b { let x = rc[b.alloc](5); destroy x; }; 3 })
@@ -27,7 +27,7 @@ fn before[al: Alloc]() -> Int {
     }
 }
 fn local[al: Alloc]() -> Int {
-    with p = P(1) {
+    with p = P(1, 0) {
         with t = Tr[al] {
             let a = arena[t]();
             apply(a, |b: Arena| -> Int { with b { let x = rc[b.alloc](5); destroy x; }; with io = LocalExecutor { io.readable() }; 4 })

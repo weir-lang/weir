@@ -1,8 +1,9 @@
-// corpus.md §5.K.155 R-loan-backing-answer-drop ❌ R-Loan: a `once` clause releases the `with`'s value, an arena over `Tr`, without `destroy` (a discarded `resume` value, one owned on only some paths at a throw, or one at the type `Arena` the clause fixes) while the code around the `with` borrows `p`'s state
+// corpus.md §5.K.155 R-loan-backing-answer-drop ❌ R-HandOut, R-Loan: a `once` clause releases the `with`'s value, an arena over `Tr`, without `destroy` (a discarded `resume` value, one owned on only some paths at a throw, or one at the type `Arena` the clause fixes) while the code around the `with` borrows `p`'s state
 // Decision 3141 (hole). A clause releases the body's value without a `destroy` under a `forget` answer bound (where it discards it, where a scope or an abort ends it), and in any way at an answer type a clause fixes. That release enters its backing as decision 2964's `destroy` does, at the `with`'s exit, which the code around the `with` now meets. Receiver-loan monitor.
-//~ ERROR R-Loan @34
-//~ ERROR R-Loan @46
-//~ ERROR R-Loan @57
+//~ ERROR R-HandOut @9
+//~ ERROR R-Loan @35
+//~ ERROR R-Loan @47
+//~ ERROR R-Loan @58
 //~ UNCHECKED violation receiver-loan
 effect Peek { tail op peek() -> &Int; }
 handler P(mut n: Int) for Peek { tail peek() { &self.n } }

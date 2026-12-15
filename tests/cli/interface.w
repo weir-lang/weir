@@ -2,8 +2,8 @@
 effect Lg { tail op log(m: Str) -> Unit; }
 effect St { tail op peek() -> &Int; once op step() -> Unit; tail op bump() -> Unit; }
 handler L for Lg { tail log(m: Str) { event(m) } }
-handler Counter[l: Lg, al: Alloc](mut n: Int) for St {
-    tail peek() { &self.n }
+handler Counter[l: Lg, al: Alloc](mut n: Int, z: Int) for St {
+    tail peek() { &self.z }
     tail bump() { self.n = self.n +% 1 }
     once step() cont k { l.log("s"); let r = resume k(()); l.log("t"); r }
     finally { let m = self.n; l.log("f") }
@@ -19,7 +19,7 @@ fn helper[l: Lg]() -> Unit { l.log("h") }
 pub fn nest[l: Lg inside(n)](n: &Int) -> Unit { l.log("n") }
 fn main[al: Alloc]() -> Unit {
     with l = L { twice[l](|| -> Unit { helper[l]() }) };
-    with l = L { with c = Counter[l, al](1) { c.step(); let p = c.peek(); event("v") } };
+    with l = L { with c = Counter[l, al](1, 0) { c.step(); let p = c.peek(); event("v") } };
     let n = 1;
     with l = L { nest[l](&n) }
 }

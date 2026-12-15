@@ -2,7 +2,7 @@
 // Decision 2905. `ended` reads `*r` before handing the arena to `poke`; `ints` keeps `r` across `poke<Int>` and `poke3<Int>`, whose `T` brings no backing (value 5).
 //~ OUTCOME value 5
 effect Peek { tail op peek() -> &Int; }
-handler P(mut n: Int) for Peek { tail peek() { &self.n } }
+handler P(n: Int, mut b: Int) for Peek { tail peek() { &self.n } }
 handler Tr[up: Alloc, p: Peek] for Alloc region up {
     tail alloc(l: Layout) { let r = p.peek(); up.alloc(l) }
     tail free(m: Mem[_]) { let r = p.peek(); up.free(m) }
@@ -16,7 +16,7 @@ canon Use<Int> = UI;
 fn poke<T: canon(Use)>(x: T) -> T { with h = canon Use<T> { h.use_(x) } }
 fn poke3<T>(x: T, g: fn(T) -> Int) -> Int { g(x) }
 fn ended[al: Alloc]() -> Int {
-    with p = P(1) { with t = Tr[al, p] {
+    with p = P(1, 0) { with t = Tr[al, p] {
         let a = arena[t]();
         let r = p.peek();
         let n = *r;
@@ -26,7 +26,7 @@ fn ended[al: Alloc]() -> Int {
     } }
 }
 fn ints[al: Alloc]() -> Int {
-    with p = P(1) { with t = Tr[al, p] {
+    with p = P(1, 0) { with t = Tr[al, p] {
         let r = p.peek();
         let m = poke<Int>(1);
         let z = poke3<Int>(m, |x: Int| -> Int { x +% 1 });

@@ -1,5 +1,6 @@
-// corpus.md §5.K.168 R-loan-backing-lock-payload-inner-borrow ❌ R-Loan: a `with_lock` callback takes a borrow of exclusive `p` and allocates through the mutex's arena payload, whose backing peeks `p`, while that borrow is held
-//~ ERROR R-Loan @15
+// corpus.md §5.K.168 R-loan-backing-lock-payload-inner-borrow ❌ R-HandOut, R-Loan: a `with_lock` callback takes a borrow of exclusive `p` and allocates through the mutex's arena payload, whose backing peeks `p`, while that borrow is held
+//~ ERROR R-HandOut @7
+//~ ERROR R-Loan @16
 // Decision 3625 (mutation pass, decision 3629). The loan the callback's body holds where the payload's backing runs reaches the mutex's referent (`Marks::backed_loans`), for the caller that supplies the arena.
 //~ UNCHECKED violation receiver-loan
 effect Peek { tail op peek() -> &Int; }

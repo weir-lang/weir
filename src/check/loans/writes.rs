@@ -167,16 +167,19 @@ impl Checker<'_> {
             // A loan another operand holds is the handing check's, not ended here. At the
             // place it writes, a loan only this operand's value holds ends as a direct write's
             // would (`t.a = &*t.m; set(t.m)`); behind its `&mut`s, every loan the operands hold
-            // is the handing check's, but one a local it points to holds through an `&mut` of
-            // its own (`s.p = &(*s.w).x`, that local depending on itself, R-Escape clause 4):
-            // the callee receives the two as distinct storage, so the write ends it.
+            // is the handing check's, but one a local the write reaches holds through an `&mut`
+            // of its own (`s.p = &(*s.w).x`, that local depending on itself, R-Escape clause 4),
+            // whether the operand points to it or to an `&mut` of it (`&mut &mut s`, a wrapper
+            // holding `&mut s`): the callee receives the two as distinct storage, so the write
+            // ends it.
             let others: Vec<BTreeSet<usize>> = (per_arg.iter().enumerate())
                 .filter(|&(j, _)| j != i)
                 .map(|(_, o)| o.clone())
                 .collect();
             let handed = ctx.handed_loans(flow, &others);
-            let selves: Vec<BTreeSet<usize>> = (target.base.iter())
-                .filter(|&&b| flow.origins(b).contains(&b))
+            let reached = self.behind_mut(ctx, flow, &target.base);
+            let selves: Vec<BTreeSet<usize>> = (target.base.iter().chain(&reached))
+                .filter(|&&b| flow.self_store(b).is_some())
                 .map(|&b| BTreeSet::from([b]))
                 .collect();
             let own = ctx.handed_loans(flow, &selves);

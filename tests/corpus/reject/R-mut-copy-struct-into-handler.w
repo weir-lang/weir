@@ -1,6 +1,8 @@
-// corpus.md §5.S.7 R-mut-copy-struct-into-handler ❌ R-Loan: the instance's state is the literal `S { m: r }` (hunt h02) (decision 7940)
+// corpus.md §5.S.7 R-mut-copy-struct-into-handler ❌ R-HandOut, R-Loan: the instance's state is the literal `S { m: r }` (hunt h02) (decision 7940)
 // As R-mut-copy-struct-literal-field with the literal handed whole to the constructor.
-//~ ERROR R-Loan @9
+//~ ERROR R-HandOut @8
+//~ ERROR R-HandOut @10
+//~ ERROR R-Loan @11
 //~ UNCHECKED violation frozen-referent
 effect Pk2 { tail op peek() -> &Int; }
 handler HS(mut h: &mut Int) for Pk2 shared { tail peek() { &*self.h } }

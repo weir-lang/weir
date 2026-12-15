@@ -1,9 +1,10 @@
-// corpus.md §5.K.155 R-loan-backing-mixed-owner ❌ R-Bound, R-Loan: code holding a borrow of its capability `p`'s state destroys a value holding both an owner it was handed (a parameter, a clause's argument, glue's field) and one it made over its own `Alloc`; the handed arena is over `Tr`, whose clauses enter `p`
+// corpus.md §5.K.155 R-loan-backing-mixed-owner ❌ R-HandOut, R-Bound, R-Loan: code holding a borrow of its capability `p`'s state destroys a value holding both an owner it was handed (a parameter, a clause's argument, glue's field) and one it made over its own `Alloc`; the handed arena is over `Tr`, whose clauses enter `p`
 // Decision 3080 (hole). The value uses a capability in scope (the made arena's backing), so the handed arena's backing was taken to be in view and the loan of `p` across it went unrecorded. Now each owner the value reaches is judged: one reaching a handed referent is unseen whatever else is in view, so `mixed` records `loan of p across the backing of x` (R-Loan at the call), glue records it on `self` (R-Loan at `destroy[p, al] w`), and the clause reports it, blamed on the receiver (R-Bound at the `with`; the perform's own R-Loan, decision 2963, rejected that shape already). Receiver-loan monitor.
-//~ ERROR R-Bound @27
-//~ ERROR R-Loan @26
+//~ ERROR R-HandOut @10
 //~ ERROR R-Loan @27
+//~ ERROR R-Bound @28
 //~ ERROR R-Loan @28
+//~ ERROR R-Loan @29
 //~ UNCHECKED violation receiver-loan
 effect Peek { tail op peek() -> &Int; }
 handler P(mut n: Int) for Peek { tail peek() { &self.n } }

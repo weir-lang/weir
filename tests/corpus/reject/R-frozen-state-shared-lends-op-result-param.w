@@ -1,6 +1,8 @@
-// corpus.md §5.S.2 R-frozen-state-shared-lends-op-result-param ❌ R-Loan: R-frozen-state-shared-lends-op-result with the `&mut` a parameter, written through the parameter
+// corpus.md §5.S.2 R-frozen-state-shared-lends-op-result-param ❌ R-HandOut, R-Loan: R-frozen-state-shared-lends-op-result with the `&mut` a parameter, written through the parameter
 // Decision 7968's parameter form: `f`'s `r` is the root of `gi`'s `&mut`, and the write through `r` lands on what `p2` freezes, seen at the read (base bb6308c2e too).
-//~ ERROR R-Loan @9
+//~ ERROR R-HandOut @8
+//~ ERROR R-HandOut @10
+//~ ERROR R-Loan @11
 //~ UNCHECKED violation frozen-referent
 effect Gm { tail op get() -> &mut Int; }
 handler HG(mut h: &mut Int) for Gm { tail get() { &mut *self.h } }

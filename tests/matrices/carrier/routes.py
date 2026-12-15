@@ -7,7 +7,8 @@ Subject rules: R-Bound R-BoundSupply R-Conform R-DropRow R-Envelope R-Residual R
 R-Bound is the `answer` run point's own verdict: `Done`'s linear clause destroys the `with`'s
 answer, so its R-DropRow assumption is checked against the body there (glue-local-answer-within-quiet).
 
-usage: routes.py --emit DIR (writes `DIR/carrier-<row>.w`, `.weir` for a surface row). `just matrices carrier` checks every program and runs
+usage: routes.py --refusals (the wrapped rows' refused combinations, by reason)
+       routes.py --emit DIR (writes `DIR/carrier-<row>.w`, `.weir` for a surface row). `just matrices carrier` checks every program and runs
 the monitors over the accepted ones (scripts/matrices.py, tests/matrices/list.txt); the results history lives in
 spikes/r7100-carrier/.
 
@@ -17,8 +18,8 @@ closure capturing the instance, the instance itself, a `dyn` box handed the inst
 `Slots` table over `Bk` (its storage and its tasks' frames come through it). Wrapped
 owners (`wrap-`, round r10817's hunt): an arena, tracked arena or pool in an `Option`, behind
 `&mut`, a struct field, an enum or `Option` payload, a `Buf` element, a `Mutex` payload or two of
-these, reaching a `within soft` block or a callee `within soft` through handler state, an op's lent
-result, a perform's argument, or two capability parameters naming one instance or two. std's
+these, reaching a `within soft` block or a callee `within soft` through handler state, a perform's
+argument or a callee (an op's result handing it out of handler state is refused: `wrap_skip`). std's
 `Reclaimer` (`reclaimer-`, surface): an arena over `Bk` or a `Box` freed through a user `Free`,
 retired into one, then reclaimed or the reclaimer destroyed in a bounded extent.
 Acts: `ext` a row-less extern (`foreign`, outside every bound here), `io` an extern declaring
@@ -647,13 +648,27 @@ WRAP_CHAINS = [[], ["refmut"], ["field"], ["enum"], ["opt"], ["buf"], ["mutex"],
 WRAP_ROUTES = ["within", "callee", "state", "statein", "fin", "oplent", "oparg", "one", "two", "cl1", "cl2"]
 
 
+# The routes taking the owner out of an op's handler state (`oplent`, `one`, `two`, `cl1`, `cl2`).
+OP_STATE_ROUTES = ("oplent", "one", "two", "cl1", "cl2")
+
+
 def wrap_skip(carrier, chain, route):
-    """Rows the matrix cannot hold: `cl1` over `Mutex[&mut _]`, whose quiet row is refused by
-    R-Loan alone (`K2[g, g]` hands one instance twice where its state lends an `&mut`, decision
-    9720), outside this matrix's rules. Handler state holding the owner below the field's
-    outermost borrow (`&mut &mut`, `Wf<&mut _>`, `Mutex[&mut _]`), parked in round r10817's hunt
-    (decision 10850), is drawn since decision 10900."""
-    return route == "cl1" and chain == ["mutex", "refmut"]
+    """The reason the matrix cannot hold a wrapped row, or None (`--refusals` counts them).
+    `op-owner`: an op cannot hand an owner out of its handler's state: lent, R-HandOut clause 8;
+    lent inward, a callback cannot move it out through its `&mut` parameter (W-ClosureBorrow
+    clause 5); by value, R-HandOut ("its result holds no borrow of a type the handler's fields
+    hold"), so `HB`'s routes below are written by no program. `cl1-mutex-refmut`: `cl1` over
+    `Mutex[&mut _]`, whose quiet row is refused by R-Loan alone (`K2[g, g]` hands one instance
+    twice where its state lends an `&mut`, decision 9720), outside this matrix's rules. Handler
+    state holding the owner below the field's outermost borrow (`&mut &mut`, `Wf<&mut _>`,
+    `Mutex[&mut _]`), parked in round r10817's hunt (decision 10850), is drawn since decision
+    10900."""
+    if route in OP_STATE_ROUTES:
+        return ("op-owner: an op cannot hand an owner out of its handler's state: R-HandOut clause 8, "
+                "and clause 5 by value")
+    if route == "cl1" and chain == ["mutex", "refmut"]:
+        return "cl1-mutex-refmut: its quiet row is R-Loan's alone (decision 9720)"
+    return None
 
 
 # ---- std's `Reclaimer` (surface, round r10817's hunt): an arena over `Bk` that has allocated, or a
@@ -753,7 +768,7 @@ def programs():
         if src:
             progs[f"terminal-{h}-{rp}.w"] = src
     for c, chain, route, act in itertools.product(WRAP_CARRIERS, WRAP_CHAINS, WRAP_ROUTES, ["ext", "quiet"]):
-        if not wrap_skip(c, chain, route):
+        if wrap_skip(c, chain, route) is None:
             progs[f"wrap-{c}-{'.'.join(chain) or 'none'}-{route}-{act}.w"] = wrap_program(c, chain, route, act)
     for kind, wrap, ext, act, back in itertools.product(["arena", "box"], ["none", "refmut", "refmut2", "field", "opt"],
                                                          ["within", "fn", "rt", "mk", "mkb"], ["reclaim", "drop"], ["ext", "quiet"]):
@@ -763,9 +778,27 @@ def programs():
     return progs
 
 
+def refusals():
+    """`(total, Counter)` of the wrapped rows' combinations by the reason refusing each."""
+    total, out = 0, {}
+    for c, chain, route, act in itertools.product(WRAP_CARRIERS, WRAP_CHAINS, WRAP_ROUTES, ["ext", "quiet"]):
+        total += 1
+        why = wrap_skip(c, chain, route)
+        if why:
+            key = why.split(":")[0]
+            out[key] = out.get(key, 0) + 1
+    return total, out
+
+
 def main():
+    if len(sys.argv) == 2 and sys.argv[1] == "--refusals":
+        total, out = refusals()
+        print(f"wrap: {total} combinations, {sum(out.values())} refused")
+        for k, n in sorted(out.items(), key=lambda kv: -kv[1]):
+            print(f"  {k} {n}")
+        return
     if len(sys.argv) != 3 or sys.argv[1] != "--emit":
-        sys.exit("usage: routes.py --emit DIR")
+        sys.exit("usage: routes.py --emit DIR | --refusals")
     os.makedirs(sys.argv[2], exist_ok=True)
     for n, s in programs().items():
         with open(os.path.join(sys.argv[2], f"carrier-{n}"), "w") as fh:

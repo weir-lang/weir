@@ -1,6 +1,7 @@
-// corpus.md §5.S.7 R-mut-copy-param-excl-instance-replace-box ❌ R-Loan: R-mut-copy-param-instance-replace-box under an exclusive receiver whose own clause could replace the box (decision 7940)
+// corpus.md §5.S.7 R-mut-copy-param-excl-instance-replace-box ❌ R-HandOut, R-Loan: R-mut-copy-param-instance-replace-box under an exclusive receiver whose own clause could replace the box (decision 7940)
 // The instance holds the reborrow `&mut *r` of the copy it was built on; `replace(r, …)` ends it while `p` lives.
-//~ ERROR R-Loan @7
+//~ ERROR R-HandOut @7
+//~ ERROR R-Loan @8
 //~ UNCHECKED violation object-liveness
 effect Pk2 { tail op peek() -> &Int; tail op poke() -> Unit; }
 handler HP[al: Alloc[heap]](mut h: &mut Box[heap] Int) for Pk2 { tail peek() { &**self.h } tail poke() { let o = replace(self.h, new[al] (7)); destroy[al] o; } }

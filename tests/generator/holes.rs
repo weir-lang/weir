@@ -190,7 +190,8 @@
 //! 10791's: a value whose borrow field points into a sibling field moved, returned or handed
 //! on, and a local written whole with a value borrowing its old storage (`self_loan_escape`).
 //! And decision 13430's: a local holding an `&mut` and a borrow stored into it through that
-//! `&mut`, handed whole or returned (`self_reborrow_escape`). And decision 13710's: an `&mut` of a
+//! `&mut`, handed whole or returned (`self_reborrow_escape`), or behind a second `&mut`
+//! (`self_reborrow_behind_mut`, decision 14890). And decision 13710's: an `&mut` of a
 //! place holding an `&mut` beside a borrow taken through it, in one struct handed whole, a closure's
 //! lowering (`mut_of_holder`). And decision 13705's: an `&mut` handed at a type parameter to a
 //! callee that may hand it back, beside a borrow of its place (`generic_hand_back`).
@@ -287,6 +288,7 @@ holes! { |o, d|
     resume_answer_store 30 [Store, HandOut, Escape] (o);
     clause_portable_callback 30 [Escape, HandOut, Spawn] (o);
     abort_value 30 [Escape, HandOut] (o, d);
+    handout_mut_field 30 [HandOut] (o);
     param_referent_dies 74 [Store, Escape] (o);
     stored_reassigned_param 44 [Store, Escape] (o);
     abort_path_copy 67 [Escape] (o, d);
@@ -448,6 +450,7 @@ holes! { |o, d|
     array_range_escape 30 [Escape, Loan] (o);
     self_loan_escape 30 [Escape, Loan] (o);
     self_reborrow_escape 30 [Loan, Escape] (o);
+    self_reborrow_behind_mut 30 [Loan] (o);
     mut_of_holder 30 [Loan] (o);
     generic_hand_back 30 [Loan] (o);
     glue_write_beside 40 [Spawn] (o);
@@ -4557,6 +4560,67 @@ impl<S: Source> Gen<S> {
             "let {q} = with {hn} = {h}{args}(&{y}) {{ let z = 5; {hn}.peek(&z); {s} {{ a: &{y}, b: 0 }} }};"
         ));
         self.bind_int(out, "x", format!("*{q}.a +% {q}.b"));
+    }
+
+    /// R-HandOut clause 8's third condition (decision 14955): a handler field, declared `mut` or
+    /// not, whose type reaches an `&mut` (`&mut &Int`, or `&mut S` with `S` holding `&Int`), handed
+    /// to a function whose result the clause returns or resumes with; a callee that sees only the
+    /// capability stores a block local's borrow through it, and a later op reads it after the
+    /// block (R-handout-state-lend-mut-field-call, -method, -resume). The neighbour lends the
+    /// field inward, to the perform site's callback (A-handout-state-lend-mut-field-inward).
+    fn handout_mut_field(&mut self, out: &mut Vec<String>) {
+        let (e, h, g, reb) = (
+            self.fresh("Hmf"),
+            self.fresh("HmfH"),
+            self.fresh("hmf"),
+            self.fresh("reb"),
+        );
+        let (hn, z, r) = (self.fresh("h"), self.fresh("z"), self.fresh("r"));
+        let mutf = if self.chance(0.2) { "mut " } else { "" };
+        let v = self.simple_int().code;
+        out.push(format!("let {z} = {v};"));
+        let (fty, read) = if self.chance(0.4) {
+            let s = self.fresh("Hms");
+            self.items
+                .push(format!("struct {s}: forget copy {{ p: &Int }}"));
+            self.items
+                .push(format!("fn {reb}(c: &mut {s}) -> &mut &Int {{ &mut c.p }}"));
+            out.push(format!("let {r} = {s} {{ p: &{z} }};"));
+            (format!("&mut {s}"), "*self.k.p")
+        } else {
+            self.items
+                .push(format!("fn {reb}(p: &mut &Int) -> &mut &Int {{ p }}"));
+            out.push(format!("let {r} = &{z};"));
+            ("&mut &Int".to_string(), "**self.k")
+        };
+        let use_site = if self.chance(0.25) {
+            self.items.push(format!(
+                "effect {e} {{ tail op peek(f: fn(&mut &Int) -> Int) -> Int; tail op rd() -> Int; }}"
+            ));
+            self.items.push(format!(
+                "handler {h}({mutf}k: {fty}) for {e} {{ tail peek(f: fn(&mut &Int) -> Int) {{ f({reb}(self.k)) }} tail rd() {{ {read} }} }}"
+            ));
+            "let a = e.peek(|p: &mut &Int| -> Int { **p +% 1 }); a +% e.rd()".to_string()
+        } else {
+            let (kind, clause) = match self.chance(0.3) {
+                true => ("once", format!("cont c {{ resume c({reb}(self.k)) }}")),
+                false => ("tail", format!("{{ {reb}(self.k) }}")),
+            };
+            self.items.push(format!(
+                "effect {e} {{ {kind} op get() -> &mut &Int; tail op rd() -> Int; }}"
+            ));
+            self.items.push(format!(
+                "handler {h}({mutf}k: {fty}) for {e} {{ {kind} get() {clause} tail rd() {{ {read} }} }}"
+            ));
+            "{ let x = 5; let q = e.get(); *q = &x; 0 }; let y = 9; e.rd()".to_string()
+        };
+        self.items
+            .push(format!("fn {g}[e: {e}]() -> Int {{ {use_site} }}"));
+        self.bind_int(
+            out,
+            "x",
+            format!("with {hn} = {h}(&mut {r}) {{ {g}[{hn}]() }}"),
+        );
     }
 
     /// A `resume`'s value, the answer (the `with` body's value), stored into what a field
@@ -13149,6 +13213,60 @@ impl<S: Source> Gen<S> {
         };
         self.items.push(format!(
             "fn {name}() -> Int {{\n    let x0 = 0;\n    let x = &x0;\n    let o = {value};\n    {body}\n}}"
+        ));
+        let call = Val::int(format!("{name}()")).calling(true);
+        self.let_val(out, Ty::Int, call, 0.0);
+    }
+
+    /// Decision 14890: a local holding an `&mut` and a borrow stored into it through that `&mut`
+    /// (`s.p = &(*s.w).x`, R-Escape clause 4) handed behind a second `&mut`, `&mut ss` of `ss =
+    /// &mut s`, of `s2 = &mut s1` with `s1 = &mut s`, or of a wrapper `W { s: &mut s }`, to code
+    /// that writes through the one and reads the other: R-Loan at the call (clause 15), as when
+    /// `s` itself is the operand. Unchecked, frozen-referent reports the read; the base accepted
+    /// every form. The neighbour, one draw in three: the borrow taken through another local's
+    /// `&mut` (`s.p = &(*r).x`), handed the same way: accepted, as is a `Ctx` of two sibling
+    /// fields' borrows that no store made depend on itself (A-loan-closure-ctx-*).
+    fn self_reborrow_behind_mut(&mut self, out: &mut Vec<String>) {
+        let [pt, s, wr, take, name] =
+            ["SbP", "SbS", "SbW", "sb_take", "self_behind"].map(|n| self.fresh(n));
+        self.items
+            .push(format!("struct {pt}: forget copy {{ x: Int, y: Int }}"));
+        self.items
+            .push(format!("struct {s}: forget {{ p: &Int, w: &mut {pt} }}"));
+        let recv = |v: &str| format!("(*{v}.w).x = 5; *{v}.p");
+        let store = match self.rng.below(3) {
+            0 => {
+                format!("let o2 = {pt} {{ x: 7, y: 0 }};\n    let r = &mut o2;\n    s.p = &(*r).x;")
+            }
+            _ => "s.p = &(*s.w).x;".to_string(),
+        };
+        let call = match self.rng.below(3) {
+            0 => {
+                self.items.push(format!(
+                    "fn {take}(v: &mut &mut {s}) -> Int {{ {} }}",
+                    recv("(**v)")
+                ));
+                format!("let ss = &mut s;\n    {take}(&mut ss)")
+            }
+            1 => {
+                self.items.push(format!(
+                    "fn {take}(v: &mut &mut &mut {s}) -> Int {{ {} }}",
+                    recv("(***v)")
+                ));
+                format!("let s1 = &mut s;\n    let s2 = &mut s1;\n    {take}(&mut s2)")
+            }
+            _ => {
+                self.items
+                    .push(format!("struct {wr}: forget {{ s: &mut {s} }}"));
+                self.items.push(format!(
+                    "fn {take}(v: &mut {wr}) -> Int {{ {} }}",
+                    recv("(*(*v).s)")
+                ));
+                format!("let wr = {wr} {{ s: &mut s }};\n    {take}(&mut wr)")
+            }
+        };
+        self.items.push(format!(
+            "fn {name}() -> Int {{\n    let z = 0;\n    let o = {pt} {{ x: 41, y: 0 }};\n    let s = {s} {{ p: &z, w: &mut o }};\n    {store}\n    {call}\n}}"
         ));
         let call = Val::int(format!("{name}()")).calling(true);
         self.let_val(out, Ty::Int, call, 0.0);

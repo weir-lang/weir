@@ -48,8 +48,10 @@ of zeroes under writer `bset`) at the end of the chain:
           docs/research/excl-kernel.md) and the write through the holder uses an ended loan.
   keep    where the shared borrow `&P` is taken and kept: `loc` a local; `fld` a struct field
           `W1 { r: &P }`; `st` an instance's state `HB(&P)`, read by its op; `ret` a call's
-          result `lend(&P)`; `opr` an op's result `a.peek()` of an exclusive instance
-          `HS(&mut P)` lending `&*self.h`; `clo` a closure capturing it, called after; `pend` a
+          result `lend(&P)`; `opr` the parameter `s` of the callback an exclusive instance
+          `HS(&mut P)` lends `&*self.h` to inward, `a.peek(|s| …)`, whose body holds the read
+          (and under `rd` the write: a borrow of the state leaves no clause, R-HandOut clause
+          8); `clo` a closure capturing it, called after; `pend` a
           pending operand, `rd2(&P, { <write> 0 })`; `susp` an instance `HY[al](&P)` whose
           `linear` clause reads it after `resume`, across the body's write.
   writer  what writes the storage through the route: `dir` `P = 5`; `mcp` a copy of the route's
@@ -79,7 +81,7 @@ found in. Chains as above at lengths 0 and 1 whole, 2 and 3 drawn `PDRAWS` per c
   seat    `loc`, `par`, `st`, `sst`, `cap` as above (the routes are made in that unit and the
           unit called there); `ins`/`inss` the storage is the state of an exclusive/`shared`
           instance `p` of `HI` and the unit is called in `main` inside its `with`, so the routes
-          reach it only through `p`'s ops `set`, `get`, `peek`, `peekm`.
+          reach it only through `p`'s ops `set` and `get`.
   wa, rb  the route: `m` `&mut P`; `s` `&P` (read only); `hm` `&mut` of the holder (the chain's
           root), walked along the chain; `hs` `&` of it (a write lands only past a handle);
           `hv` the holder by value (a copied borrow or `Ref`); `cw` a capability: `p`, or an
@@ -87,7 +89,9 @@ found in. Chains as above at lengths 0 and 1 whole, 2 and 3 drawn `PDRAWS` per c
           (reading) the place, or performing `p.set()` (`p.get()`); `bk` an `Arena` whose
           backing `Tr[al, w]` performs `w.set()` on a capability `w` writing it (`p`, or a
           `PW(&mut P)`), the write its `destroy` (an owner whose backing enters it: decision
-          8060's writer); `po` `p.peek()` (read only), `pm` `p.peekm()` (write only).
+          8060's writer); `po` `p.peek()` (read only), `pm` `p.peekm()` (write only), both
+          refused (`op-lend`): an op lends the state only inward (R-HandOut clause 8), so the
+          unit would run inside `p`'s clause and every other `ins` route performs on `p`.
   unit    `fn` a function's two parameters (a capability in its list); `ctor` a constructor's
           `with un = HU(a, b)` whose op reads its fields; `op` a perform `un.go(a, b)` (a
           capability given to the handler `HO`); `clo` a closure called by name with both
@@ -341,10 +345,8 @@ XFAM = {"opt": "variant", "enm": "variant", "orep": "variant", "mtx": "mutex", "
 PLACED = ("reb", "cal1", "cal2", "op", "fin", "glue", "rep", "arep", "bset", "rpt", "grp", "orep", "fab", "rse",
           "dyn")
 CATCH = "handler Catch for Throw { raise throw(m: Str) { () } }"
-PS = ("effect Ps { tail op set() -> Unit; tail op get() -> Int; tail op peek() -> &Int; "
-      "tail op peekm() -> &mut Int; }")
-PWH = ("handler PW(mut q: &mut Int) for Ps { tail set() { *self.q = 5 } tail get() { *self.q } "
-       "tail peek() { &*self.q } tail peekm() { &mut *self.q } }")
+PS = "effect Ps { tail op set() -> Unit; tail op get() -> Int; }"
+PWH = "handler PW(mut q: &mut Int) for Ps { tail set() { *self.q = 5 } tail get() { *self.q } }"
 RR = "effect Rr { tail op get() -> Int; }"
 PRH = "handler PR(h: &Int) for Rr { tail get() { *self.h } }"
 PQH = "handler PQ(mut q: &mut Int) for Rr { tail get() { *self.q } }"
@@ -678,11 +680,15 @@ def program(seat, chain, src, keep, writer, read):
         body = (f"{tk}let v = with b = HB({B}) {{ {wr} b.get() }};" if rd
                 else f"{tk}let v = with b = HB({B}) {{ b.get() }}; {wr}")
     elif keep == "opr":
-        decls.append(f"effect Pk {{ tail op peek() -> &{T}; }}")
-        decls.append(f"handler HS(mut h: &mut {T}) for Pk {{ tail peek() {{ &*self.h }} }}")
+        cb = f"f: fn(&{T}) -> {V}"
+        decls.append(f"effect Pk {{ tail op peek({cb}) -> {V}; }}")
+        decls.append(f"handler HS(mut h: &mut {T}) for Pk {{ tail peek({cb}) {{ f(&*self.h) }} }}")
         o = access(bchain, broot, "w", "d", at)
-        body = (f"{pre(o)}let v = with a = HS(&mut {o[1]}) {{ let s = a.peek(); {wr} {READ('s')} }};" if rd
-                else f"{pre(o)}let v = with a = HS(&mut {o[1]}) {{ let s = a.peek(); {READ('s')} }}; {wr}")
+
+        def peek(e):
+            return f"a.peek(|s: &{T}| -> {V} {{ {e} }})"
+        body = (f"{pre(o)}let v = with a = HS(&mut {o[1]}) {{ {peek(wr + ' ' + READ('s'))} }};" if rd
+                else f"{pre(o)}let v = with a = HS(&mut {o[1]}) {{ {peek(READ('s'))} }}; {wr}")
     elif keep == "pend":
         decls.append(f"fn rd2(a: &{T}, b: Int) -> {V} {{ {READ('a')} }}")
         body = (f"{tk}let v = rd2({B}, {{ {wr} 0 }});" if rd
@@ -797,7 +803,7 @@ def enclose(seat, chain, body, decls, byt=False, c2=False, alloc_u=False, free_u
         decls.append(PS)
         decls.append(f"handler HI{caps(hc)}(mut h: {mtys[0]}) for Ps{' shared' if seat == 'inss' else ''} "
                      f"{{ tail set() {{ {write5(wp, chain)} }} tail get() {{ {lead(rp)}{rp[1]} }} "
-                     f"tail peek() {{ {lead(rp)}&{rp[1]} }} tail peekm() {{ {lead(wp)}&mut {wp[1]} }}{fin} }}")
+                     f"{fin} }}")
         out = main(f"let r0 = with p = HI{args(hc)}({top}) {{ {body} v }};", "r0")
     seen, uniq = set(), []
     for d in decls:
@@ -922,10 +928,6 @@ def route(seat, chain, kind, role):
             wrap = f"with wk = PW(&mut {pp[1]}) {{ with t = Tr[al, wk] {{ {ARENA} INNER }} }}"
             decls = [PS, PWH, TR]
         r.update(ty="Arena", arg="y", wrap=wrap, decls=decls, alloc=True, write=lambda n: f"destroy {n};")
-    elif kind == "po":
-        r.update(ty="&Int", arg="p.peek()", read=lambda n: f"let v = *{n};")
-    elif kind == "pm":
-        r.update(ty="&mut Int", arg="p.peekm()", write=lambda n: f"*{n} = 5;")
     else:
         raise ValueError(kind)
     return r
@@ -1004,6 +1006,9 @@ def pair_refuse(seat, chain, wa, rb, unit):
                 "or code performing them (`clo`, `bk`)")
     if seat not in INSTS and (wa == "pm" or rb == "po"):
         return "op-route: an op result lending the storage is an instance seat's (`ins`, `inss`); elsewhere the product's `opr` keep"
+    if wa == "pm" or rb == "po":
+        return ("op-lend: an op lends the instance's state only inward (R-HandOut clause 8), so the unit would run "
+                "inside `p`'s clause, and every other `ins` route performs on `p` (R-NoReentry at both orders)")
     if not chain and any(k in ("hm", "hs", "hv") for k in ks):
         return "nil-holder: with no chain the holder is the storage, `m` or `s`"
     if "hv" in ks and not (copyable(chain) and any(s in ("S", "M", "ref") for s in chain)):

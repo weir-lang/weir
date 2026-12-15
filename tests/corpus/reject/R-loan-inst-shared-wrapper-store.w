@@ -1,7 +1,8 @@
-// corpus.md §5.O.7 R-loan-inst-shared-wrapper-store ❌ R-Loan
+// corpus.md §5.O.7 R-loan-inst-shared-wrapper-store ❌ R-HandOut, R-Loan
 
 // R-loan-inst-store-params with `V2` `shared` (mutation finding `reject-R-loan-inst-store-params-658487`): the borrow of `H`'s state that `V2`'s clause stores through `m` is a loan of the exclusive `h`, whatever `V2`'s receiver (decision 294). Receiver-loan monitor.
-//~ ERROR R-Loan @11
+//~ ERROR R-HandOut @8
+//~ ERROR R-Loan @12
 //~ UNCHECKED violation receiver-loan
 effect Rd { tail op peek() -> &Int; tail op bump() -> Unit; }
 handler H(mut n: Int) for Rd { tail peek() { &self.n } tail bump() { self.n = self.n +% 1 } }

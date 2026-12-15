@@ -1,15 +1,16 @@
-// corpus.md §5.K.155 R-loan-backing-carried-closure ❌ R-Bound, R-Loan: a closure that uses an arena its code was handed (over `Tr`, whose clauses enter `p`, or `Tr2[al, k]`, whose clauses perform on `k`) runs where code holding a loan runs it: a callee holding a borrow of `p` across its callback, the code's own borrow across a call or a perform handing it, a closure handing it on, drop glue, a clause and a `finally` with their arena field, a clause of `k` calling it under its receiver, and a function also handed an arena it destroys first
+// corpus.md §5.K.155 R-loan-backing-carried-closure ❌ R-HandOut, R-Bound, R-Loan: a closure that uses an arena its code was handed (over `Tr`, whose clauses enter `p`, or `Tr2[al, k]`, whose clauses perform on `k`) runs where code holding a loan runs it: a callee holding a borrow of `p` across its callback, the code's own borrow across a call or a perform handing it, a closure handing it on, drop glue, a clause and a `finally` with their arena field, a clause of `k` calling it under its receiver, and a function also handed an arena it destroys first
 // Decision 3351 (hole, found by review during the R-Loan × R-Owner × R-Unseen simplification attempt, decision 3350). The backing of an owner the code was handed had no instance a closure's effect could carry, so only the point naming the owner met it: the loans live where the closure runs were met by nobody. Now that backing is a stand-in instance among the backings the closure carries (`Eff::backs`), met where it runs: recorded `loan of p across the backing of x` for the caller (R-Loan at each call), or judged in place in handler code (R-Bound, `p: shared`, `k: shared`). Receiver-loan monitor.
-//~ ERROR R-Bound @48
-//~ ERROR R-Bound @49
-//~ ERROR R-Bound @55
-//~ ERROR R-Loan @44
+//~ ERROR R-HandOut @16
 //~ ERROR R-Loan @45
 //~ ERROR R-Loan @46
 //~ ERROR R-Loan @47
-//~ ERROR R-Loan @50
+//~ ERROR R-Loan @48
+//~ ERROR R-Bound @49
+//~ ERROR R-Bound @50
 //~ ERROR R-Loan @51
-//~ ERROR R-Loan @54
+//~ ERROR R-Loan @52
+//~ ERROR R-Loan @55
+//~ ERROR R-Bound @56
 //~ UNCHECKED violation receiver-loan
 effect Peek { tail op peek() -> &Int; }
 handler P(mut n: Int) for Peek { tail peek() { &self.n } }

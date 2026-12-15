@@ -986,7 +986,7 @@ impl<'p> Checker<'p> {
                     // frames and regions the abort ends; what the fields borrow it carries there.
                     let tied = BTreeSet::new();
                     let handed = (&iv.ty, &iv.origins, &tied);
-                    let none = OpResult::default();
+                    let none = (OpResult::default(), false);
                     let (got, bad) = self.handed_value(ctx, flow, handed, none, what, v.span);
                     if bad {
                         iv.ty = Ty::Error;
@@ -2633,6 +2633,22 @@ impl<'p> Checker<'p> {
         hidden: bool,
         out: &mut BTreeSet<Storage>,
     ) {
+        self.origin_types(ctx, flow, (ty, origins), hidden, &mut |t, _| {
+            self.storage_regions(t, out)
+        });
+    }
+
+    /// The types through which `origin_regions` reaches storage, each given to `out` with
+    /// whether its storage is a value's of that type (`false` for `*self`'s fields, which
+    /// stand for whatever its fields hold).
+    pub(super) fn origin_types(
+        &self,
+        ctx: &Ctx,
+        flow: &Flow,
+        (ty, origins): (&Ty, &BTreeSet<usize>),
+        hidden: bool,
+        out: &mut dyn FnMut(&Ty, bool),
+    ) {
         let place = (ctx.clause.is_some() && super::index::lends_its_place(ty))
             .then(|| ctx.handed_place(flow, ty, origins))
             .flatten();
@@ -2651,29 +2667,29 @@ impl<'p> Checker<'p> {
                     _ => self.ty_at_path(node.ty(), &p.path),
                 });
             match at {
-                Some(at) => self.storage_regions(&at, out),
+                Some(at) => out(&at, true),
                 None if hidden && node.kind == LocalKind::Referent && Some(x) != ctx.self_deps => {
                     let mut positions = Vec::new();
                     self.borrow_positions(node.ty(), &mut FxSet::default(), &mut positions);
-                    positions.iter().for_each(|p| self.storage_regions(p, out));
+                    positions.iter().for_each(|p| out(p, true));
                 }
-                None => self.storage_regions(node.ty(), out),
+                None => out(node.ty(), true),
             }
             if Some(x) == ctx.self_deps {
-                self.self_regions(ctx, out);
+                self.self_types(ctx, out);
             }
         }
     }
 
-    /// The regions `*self` reaches: those its fields' types name, the clause's state fields in
+    /// The types whose regions `*self` reaches: its fields' types, the clause's state fields in
     /// a clause, `finally` or a closure inside them, the struct's type in a `drop` body.
-    fn self_regions(&self, ctx: &Ctx, out: &mut BTreeSet<Storage>) {
+    fn self_types(&self, ctx: &Ctx, out: &mut dyn FnMut(&Ty, bool)) {
         if let Some(c) = &ctx.clause {
             for p in c.fields.iter() {
-                self.storage_regions(&p.ty, out);
+                out(&p.ty, false);
             }
         } else if let Some(t) = &ctx.self_ty {
-            self.storage_regions(t, out);
+            out(t, false);
         }
     }
 

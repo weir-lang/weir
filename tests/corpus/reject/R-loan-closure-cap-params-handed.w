@@ -1,6 +1,7 @@
-// corpus.md §5.O.4 R-loan-closure-cap-params-handed ❌ R-Loan: a closure with capability parameters that borrows one's state and enters the other is handed on as a callback
+// corpus.md §5.O.4 R-loan-closure-cap-params-handed ❌ R-HandOut, R-Loan: a closure with capability parameters that borrows one's state and enters the other is handed on as a callback
 // The callee calls `f[g, h]()` with `g = G[h]`; it sees only the callback's type, and the caller passing the closure cannot see what the callee supplies, so the loan is checkable only at a call by name: handing such a closure on is R-Loan, as handing on a summarised one is W-ClosureBorrow (decision 735). Before, accepted, and the receiver-loan monitor fired.
-//~ ERROR R-Loan @13
+//~ ERROR R-HandOut @7
+//~ ERROR R-Loan @14
 //~ UNCHECKED violation receiver-loan
 effect Rd { tail op peek() -> &Int; tail op bump() -> Unit; }
 handler H(mut n: Int) for Rd { tail peek() { &self.n } tail bump() { self.n = self.n +% 1 } }

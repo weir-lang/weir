@@ -629,14 +629,15 @@ fn corpus_accept_differential() {
 /// `task` is specialised to its literal, which may suspend (`LowerCtx::closure_info`;
 /// A-par-clause-strict-cancel); a finished task's frame goes back through its backing
 /// (`emit_task_free`, `free_task_frame`; A-framealloc-task-counted); a place an owner is moved
-/// out of is emptied only when its type holds one (`lower_expr_here`; A-bound-op-lent-owner-row);
+/// out of is emptied only when its type holds one (`lower_expr_here`: a `finally` moving its
+/// arena field out to a callee, freed twice unemptied; A-migrate-state-owner-finally-moved-out);
 /// a type whose destruction runs nothing is not destroyed (`needs_destroy_call`; A-pool-mutex).
 #[test]
 fn moved_lowering_lines_pinned_by_corpus_cases() {
     accept_cases_in_slice(&[
         "A-par-clause-strict-cancel",
         "A-framealloc-task-counted",
-        "A-bound-op-lent-owner-row",
+        "A-migrate-state-owner-finally-moved-out",
         "A-pool-mutex",
     ]);
 }
@@ -1793,7 +1794,7 @@ fn unbox_differential() {
 fn with_constructor_argument_never_returns() {
     const PRE: &str = r#"
 effect Peek { tail op peek() -> &Int; }
-handler P(mut n: Int) for Peek { tail peek() { &self.n } }
+handler P(n: Int) for Peek { tail peek() { &self.n } }
 handler Tr[up: Alloc, p: Peek] for Alloc region up {
     tail alloc(l: Layout) { let r = p.peek(); up.alloc(l) }
     tail free(m: Mem[_]) { let r = p.peek(); event("free"); up.free(m) }
@@ -5110,19 +5111,13 @@ effect MkOnce { once op mk() -> Box[_] V; }
 handler R[a1: Alloc] for MkOnce { once mk() cont k { let b = new[a1] V { x: 5 }; resume k(b) } }
 ",
     );
-    let targ = take(
-        "let b = new[a.alloc] V { x: 5 }; with h = Hold<Box[a] V>[a.alloc, pn](Some<Box[a] V>(b)) { h.take() }",
-    )
-    .replace("fn main[al: Alloc]", "fn main[al: Alloc, pn: Panic]")
-    .replace(
-        "effect Mk {",
-        "effect Take<S> { tail op take() -> S; }
-handler Hold<S: drops {f}>[f: Free, pn: Panic](mut v: Option<S>) for Take<S> {
-    tail take() { match replace(&mut self.v, None<S>) { Some(s) => s, None => pn.panic(\"empty\") } }
-    finally { match self.v { Some(s) => destroy[f] s, None => () } }
-}
+    let targ = take("let b = new[a.alloc] V { x: 5 }; with h = Pass<Box[a] V> { h.take(b) }")
+        .replace(
+            "effect Mk {",
+            "effect Take<S> { tail op take(v: S) -> S; }
+handler Pass<S> for Take<S> { tail take(v: S) { v } }
 effect Mk {",
-    );
+        );
     let pooled = take("with h = H[a.alloc] { h.mk() }").replace("arena[al]", "pool[al]");
     // An arena: its one chunk, the box bumped in it; a pool: its slot table and the box's node.
     let cases = [
@@ -5174,7 +5169,7 @@ fn main[al: Alloc]() -> Int {
 fn dropped_arena_goes_back_through_its_backing() {
     const PRE: &str = r#"
 effect Peek { tail op peek() -> &Int; }
-handler P(mut n: Int) for Peek { tail peek() { &self.n } }
+handler P(n: Int) for Peek { tail peek() { &self.n } }
 handler Tr[up: Alloc, p: Peek] for Alloc region up {
     tail alloc(l: Layout) { let r = p.peek(); up.alloc(l) }
     tail free(m: Mem[_]) { let r = p.peek(); event("free"); up.free(m) }

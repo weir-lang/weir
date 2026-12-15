@@ -1,7 +1,9 @@
-// corpus.md §5.S.2 R-frozen-state-four-instances ❌ R-Loan: R-frozen-state-three-instances through four instances' states (`d = S(c.get())`)
+// corpus.md §5.S.2 R-frozen-state-four-instances ❌ R-HandOut, R-Loan: R-frozen-state-three-instances through four instances' states (`d = S(c.get())`)
 // As R-frozen-state-three-instances: the borrows record all four instances (`Insts` interned), so receiver-loan reports `*w = 5` after `d.peek()`; before backlog L23 item 9 the run read the 5 (decision 7844).
-//~ ERROR R-Loan @17
+//~ ERROR R-HandOut @9
+//~ ERROR R-HandOut @11
 //~ ERROR R-Loan @19
+//~ ERROR R-Loan @21
 //~ UNCHECKED violation receiver-loan
 effect Get { tail op get() -> &mut Int; }
 handler H(mut m: &mut Int) for Get { tail get() { &mut *self.m } }

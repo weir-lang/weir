@@ -1,6 +1,7 @@
-// corpus.md §5.K.59 R-loan-guard-run-restores-live ❌ R-Bound: after an abort point inside a nested block of the guarded expression, a borrow used after that block is still live
+// corpus.md §5.K.59 R-loan-guard-run-restores-live ❌ R-HandOut, R-Bound: after an abort point inside a nested block of the guarded expression, a borrow used after that block is still live
 // The guard runs at `g[t](n)` in its own scope; checking resumes with the liveness of the code after the inner block, where `*p` reads the state `e.bump()` enters while `p` borrows it (R-Loan through `e`'s bound). Unchecked, `*p` reads after `bump` entered `H`. (kills `delete ctx.live = live; [stmt.delete_assign]`)
-//~ ERROR R-Bound @11
+//~ ERROR R-HandOut @7
+//~ ERROR R-Bound @12
 //~ UNCHECKED violation receiver-loan
 effect Rd { tail op peek() -> &Int; tail op bump() -> Unit; }
 handler H(mut n: Int) for Rd { tail peek() { &self.n } tail bump() { self.n = self.n +% 1 } }

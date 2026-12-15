@@ -1,9 +1,10 @@
-// corpus.md §5.S.1 R-spawn-borrow-plain-written-state ❌ R-Spawn, R-SharedState
+// corpus.md §5.S.1 R-spawn-borrow-plain-written-state ❌ R-HandOut, R-Spawn, R-SharedState
 
 // Decision 283: a task reads `*r`, a borrow of the state of `Cell`, a `shared` handler whose `set` writes it plainly, while a second task performs `c.set()` (data-race monitor).
-//~ ERROR R-SharedState @33
-//~ ERROR R-Spawn @38
+//~ ERROR R-HandOut @34
+//~ ERROR R-SharedState @34
 //~ ERROR R-Spawn @39
+//~ ERROR R-Spawn @40
 //~ UNCHECKED violation data-race
 // --- shared setup ---
 effect Tasks {

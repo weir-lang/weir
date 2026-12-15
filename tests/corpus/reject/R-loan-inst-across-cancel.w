@@ -1,7 +1,8 @@
-// corpus.md §5.S R-loan-inst-across-cancel ❌ R-Bound
+// corpus.md §5.S R-loan-inst-across-cancel ❌ R-HandOut, R-Bound
 
 // As R-loan-inst-across-resume with `cancel k`: the cancelled body's `on_abort` guard performs `e.bump()` while the clause holds `p` (decision 146). Unchecked, receiver-loan monitor.
-//~ ERROR R-Bound @10
+//~ ERROR R-HandOut @9
+//~ ERROR R-Bound @11
 //~ UNCHECKED violation receiver-loan
 effect P { once op park() -> Int; }
 effect Rd { tail op peek() -> &Int; tail op bump() -> Unit; }

@@ -1,6 +1,7 @@
-// corpus.md §5.S.7 R-mut-copy-two-instances-outer-replace-box ❌ R-Loan: R-mut-copy-two-instances-outer-write with a `Box` the outer clause replaces and destroys (decision 7940)
+// corpus.md §5.S.7 R-mut-copy-two-instances-outer-replace-box ❌ R-HandOut, R-Loan: R-mut-copy-two-instances-outer-write with a `Box` the outer clause replaces and destroys (decision 7940)
 // Unchecked, the inner borrow reads the destroyed box: object-liveness.
-//~ ERROR R-Loan @9
+//~ ERROR R-HandOut @7
+//~ ERROR R-Loan @10
 //~ UNCHECKED violation object-liveness
 effect Pk2 { tail op peek() -> &Int; }
 handler HB(mut h: &mut Box[heap] Int) for Pk2 shared { tail peek() { &**self.h } }

@@ -27,7 +27,9 @@ Program `<src>-<copy>-<write>-<obs>-<read>.w`:
          `cal` a callee handed `R`; `clo` a closure capturing `R`, called by name; `ins` the
          clause of an outer instance built on `R` before the copy, entered by `y.wait()`.
   obs    what observes through `q`: `shr` `&*q` (an `Int`); `own` `&**q` (a `Box`, freed by the
-         write); `opr` the op result `a.peek()` of a `shared` instance built on `q`.
+         write); `opr` the borrow `p` a `shared` instance built on `q` lends inward to the
+         callback of `a.peek(|p: &Int| -> Int { … })`, whose body is the observation (the
+         write too, under `rd`): a borrow of the state leaves no clause (R-HandOut clause 8).
   read   `rd` the observation read after the write; `nord` read before it (quiet by
          construction: the copy's last use comes before the write).
 Rows other rules refuse at every binary (a closure naming `self`) are kept: the matrix records
@@ -48,8 +50,9 @@ def program(src, copy, write, obs, read):
     R = "self.r" if src == "st" else "r"
     decls = []
     if obs == "opr":
-        decls.append("effect Pk2 { tail op peek() -> &Int; }")
-        decls.append("handler HS(mut h: &mut Int) for Pk2 shared { tail peek() { &*self.h } }")
+        decls.append("effect Pk2 { tail op peek(f: fn(&Int) -> Int) -> Int; }")
+        decls.append("handler HS(mut h: &mut Int) for Pk2 shared { "
+                     "tail peek(f: fn(&Int) -> Int) { f(&*self.h) } }")
     # The copy `q` of `R`; the statements making it, and any cleanup after the read.
     pre, post = [], []
     if copy in ("arg", "fld", "sto"):
@@ -107,15 +110,17 @@ def program(src, copy, write, obs, read):
     # The observation through `q` (through `R` itself for `ctor`), read after or before `wr`.
     if obs == "opr":
         on = R if copy == "ctor" else "q"
-        rd = "*p"
-        open_, close = f"with a = HS({on}) {{ let p = a.peek();", "}"
+        if read == "rd":
+            core = f"with a = HS({on}) {{ a.peek(|p: &Int| -> Int {{ {wr} let v = *p; v }}) }}"
+        else:
+            core = f"with a = HS({on}) {{ let v = a.peek(|p: &Int| -> Int {{ *p }}); {wr} v }}"
     else:
         rd = "*s"
-        open_, close = (f"let s = &**q;" if box else "let s = &*q;"), ""
-    if read == "rd":
-        core = f"{open_} {wr} let v = {rd}; v {close}"
-    else:
-        core = f"{open_} let v = {rd}; {wr} v {close}"
+        open_ = f"let s = &**q;" if box else "let s = &*q;"
+        if read == "rd":
+            core = f"{open_} {wr} let v = {rd}; v"
+        else:
+            core = f"{open_} let v = {rd}; {wr} v"
     body = " ".join(pre) + f" let w = {{ {core} }}; " + " ".join(post) + " w"
     if copy == "cap":
         body = f"let c = || -> Int {{ {body} }}; c()"

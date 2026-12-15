@@ -1,6 +1,7 @@
-// corpus.md §5.K.203 R-loan-backing-closure-calls-carried ❌ R-Loan clause 12 × R-Unseen clause 1: a closure that calls a closure carrying the stand-in for an arena's unseen backing, under a callee holding a borrow of `p` across its callback
+// corpus.md §5.K.203 R-loan-backing-closure-calls-carried ❌ R-HandOut, R-Loan clause 12 × R-Unseen clause 1: a closure that calls a closure carrying the stand-in for an arena's unseen backing, under a callee holding a borrow of `p` across its callback
 // `g` uses the arena `x` `outer` was handed, so it carries the stand-in for `x`'s backing (`Tr`'s clauses enter `p`). The second closure only names `g`, and hands it to `h`, which holds `p.peek()`'s borrow while `g` runs: inside that closure the captured `g` still reaches the stand-in (`NodeFacts::captured` carries the stand-ins in), so `outer` records the loan for its caller, R-Loan at `main`'s call. Receiver-loan monitor.
-//~ ERROR R-Loan @17
+//~ ERROR R-HandOut @7
+//~ ERROR R-Loan @18
 //~ UNCHECKED violation receiver-loan
 effect Peek { tail op peek() -> &Int; }
 handler P(mut n: Int) for Peek { tail peek() { &self.n } }

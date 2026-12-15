@@ -1,7 +1,6 @@
-// corpus.md §5.S.2 R-handle-mut-closure-assign-then-write ❌ W-Type, R-Spawn: `f(x: S)` runs a closure assigning `x.h = x.h`, then writes through the `&mut` the `Rc` payload `x.h` reaches holds and reads it (mutant 14442)
+// corpus.md §5.S.2 R-handle-mut-closure-assign-then-write ❌ W-Type: `f(x: S)` runs a closure assigning `x.h = x.h`, then writes through the `&mut` the `Rc` payload `x.h` reaches holds and reads it (mutant 14442)
 // The write dereferences an `&mut` past the handle: W-Type (decision 82, K1; decision 7713), however the closure re-pointed `x.h`. Unchecked, frozen-referent reports the read. Neighbour: A-handle-mut-closure-assign-payload-in-place.
-//~ ERROR W-Type @19
-//~ ERROR R-Spawn @26
+//~ ERROR W-Type @18
 //~ UNCHECKED violation frozen-referent
 struct S2: forget {
     r: &mut Int,

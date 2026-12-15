@@ -1,6 +1,7 @@
-// corpus.md §5.S.7 R-mut-copy-clause-param ❌ R-Loan: a clause's `&mut` parameter `x` is copied into an instance and written while `p` lives (hunt h26) (decision 7940)
+// corpus.md §5.S.7 R-mut-copy-clause-param ❌ R-HandOut, R-Loan: a clause's `&mut` parameter `x` is copied into an instance and written while `p` lives (hunt h26) (decision 7940)
 // A clause parameter is received storage (R-Loan clause 18): its copy is a reborrow as a function parameter's is.
-//~ ERROR R-Loan @8
+//~ ERROR R-HandOut @7
+//~ ERROR R-Loan @9
 //~ UNCHECKED violation frozen-referent
 effect Pk2 { tail op peek() -> &Int; }
 handler HS(mut h: &mut Int) for Pk2 shared { tail peek() { &*self.h } }

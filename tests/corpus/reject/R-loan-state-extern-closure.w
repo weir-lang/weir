@@ -1,7 +1,8 @@
-// corpus.md §5.O.4 R-loan-state-extern-closure ❌ R-Loan
+// corpus.md §5.O.4 R-loan-state-extern-closure ❌ R-HandOut, R-Loan
 
 // As R-loan-state-closure-arg, with the closure handed to an `extern "C"` that calls it. Receiver-loan monitor. A closure handed to an extern enters `h` while `p` borrows its state.
-//~ ERROR R-Loan @9
+//~ ERROR R-HandOut @8
+//~ ERROR R-Loan @10
 //~ UNCHECKED violation receiver-loan
 effect Rd { tail op peek() -> &Int; tail op bump() -> Unit; }
 handler H(mut n: Int) for Rd { tail peek() { &self.n } tail bump() { self.n = self.n +% 1 } }

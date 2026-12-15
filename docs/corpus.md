@@ -487,7 +487,7 @@ Region parameters `<r: region, …>` on `fn` and `handler` items, capability reg
 
 **R-loan-owner-handed-with-borrow** ❌ R-Loan, R-Migrate: a function is handed an arena whose backing writes `x` when the function destroys it, together with `&x`, which a task forked into its scope reads
 
-**R-loan-sig-origin-hides-state** ❌ R-Escape
+**R-loan-sig-origin-hides-state** ❌ R-HandOut, R-Escape
 
 **A-main-returns-heap-box** ✅ W-ExplicitDrop
 
@@ -973,8 +973,6 @@ Shared setup: `let mut budget = engine.reclaimer.reserve(4)?;` runs outside the 
 
 **R-spawn-child-pool-over-excl** ❌ R-Spawn: as R-spawn-child-arena-over-excl with a generational pool and `gen_new`: the pool's allocation enters its exclusive backing on the task's thread
 
-**A-spawn-child-reads-op-result-mut-of-excl** ✅ R-Spawn: as A-spawn-child-reads-op-result-of-excl with `H` owning its array in a `mut` field and the op result an `&mut` into it, held in an `Option` the task reads (value 3)
-
 **A-spawn-child-reads-op-result-of-excl** ✅ R-Spawn: a task reads through an op result that borrows the state of an exclusive handler `H`, obtained through `G`, whose Δ_inst is `H`: the task enters no instance, so its identity set is empty (value 3)
 
 **A-spawn-helper-executor-policy** ✅ A helper forking tasks that suspend states the executor's policy once (`t: Tasks portable migrates cross`); `Exec` meets it
@@ -1348,7 +1346,7 @@ Shared setup, unless stated otherwise:
 
 **R-bound-clock-sleep** ❌ R-Residual: a function within `realtime` sleeps on a `Clock`
 
-**R-bound-closure-cap-lent-owner** ❌ R-BoundSupply: a closure literal's own `Gb` capability parameter lends it the `&mut Option<Arena>` the handler's state holds, which it hands a function within `names only {Alloc, Free}`, over a backing whose clauses call a row-less extern (decision 10330)
+**R-bound-closure-cap-lent-owner** ❌ R-HandOut, R-BoundSupply: a closure literal's own `Gb` capability parameter lends it the `&mut Option<Arena>` the handler's state holds, which it hands a function within `names only {Alloc, Free}`, over a backing whose clauses call a row-less extern (decision 10330)
 
 **R-bound-edge-abort** ❌ R-Bound: a function within `edges {}` raises to the root `Throw`
 
@@ -1418,21 +1416,15 @@ Shared setup, unless stated otherwise:
 
 **A-bound-names-opless-included** ✅ `names only {Marker}` admits a capability of `Sub`, a program effect including the op-less `Marker`
 
-**A-bound-op-lent-int-beside-owner** ✅ R-BoundSupply: a handler holds an arena beside an `Int` its op lends by `&mut`; a function within `names only {Gb}` writes the `Int`, the arena's backing calling a row-less extern (decision 10330)
+**A-bound-op-lent-int-beside-owner** ✅ R-BoundSupply: a handler holds an arena beside an `Int`, a field not declared `mut`, its op lends by `&`; a function within `names only {Gb}` reads the `Int`, the arena's backing calling a row-less extern (decision 10330)
 
-**A-bound-op-lent-owner-bounded-maker** ✅ R-BoundSupply: R-bound-op-lent-owner-unseen's neighbour: the function handed `g` itself runs within `soft`, so its caller holds the lent arena's backing, whose clauses run nothing beyond `up` (decision 10330)
+**R-bound-op-lent-owner-caprow** ❌ R-HandOut, R-BoundSupply: a function within `names only {Alloc, Free, Gb}` allocates through the `&mut Arena` its `Gb` capability's op lends out of the handler's state, an arena over a backing whose clauses call a row-less extern (decision 10330)
 
-**R-bound-op-lent-owner-caprow** ❌ R-BoundSupply: a function within `names only {Alloc, Free, Gb}` allocates through the `&mut Arena` its `Gb` capability's op lends out of the handler's state, an arena over a backing whose clauses call a row-less extern (decision 10330)
+**R-bound-op-lent-owner-envelope** ❌ R-HandOut, R-BoundSupply: a closure supplied for a callback typed `within soft` allocates through the `&mut Arena` its maker's `Gb` capability's op lends out of the handler's state, over a backing whose clauses call a row-less extern (decision 10330)
 
-**A-bound-op-lent-owner-clause-uses** ✅ R-BoundSupply: R-bound-op-lent-owner-caprow's neighbour whose op's clause also allocates through the arena it lends: the field is used and lent at once, and its backing, which runs nothing beyond `up`, is entered once (decision 10330)
+**R-bound-op-lent-owner-generic** ❌ R-HandOut, R-BoundSupply: R-bound-op-lent-owner-caprow over a generic handler `HB<T>` whose op lends its `T` field, installed at `T = Option<Arena>`, the arena over a backing whose clauses call a row-less extern (decision 10330)
 
-**R-bound-op-lent-owner-envelope** ❌ R-BoundSupply: a closure supplied for a callback typed `within soft` allocates through the `&mut Arena` its maker's `Gb` capability's op lends out of the handler's state, over a backing whose clauses call a row-less extern (decision 10330)
-
-**R-bound-op-lent-owner-generic** ❌ R-BoundSupply: R-bound-op-lent-owner-caprow over a generic handler `HB<T>` whose op lends its `T` field, installed at `T = Option<Arena>`, the arena over a backing whose clauses call a row-less extern (decision 10330)
-
-**A-bound-op-lent-owner-row** ✅ R-BoundSupply: R-bound-op-lent-owner-caprow's neighbour: `Bk`'s clauses run nothing beyond `up`, so the lent arena's backing row is within `rt`'s limit (decision 10330)
-
-**R-bound-op-lent-owner-unseen** ❌ R-BoundSupply: an unlimited function hands a function within `names only {Alloc, Free}` the `&mut Arena` its `Gb` capability's op lends out of the handler's state, an arena over a backing whose clauses call a row-less extern (decision 10330)
+**R-bound-op-lent-owner-unseen** ❌ R-HandOut, R-BoundSupply: an unlimited function hands a function within `names only {Alloc, Free}` the `&mut Arena` its `Gb` capability's op lends out of the handler's state, an arena over a backing whose clauses call a row-less extern (decision 10330)
 
 **R-bound-root-main-alloc** ❌ R-BoundSupply: `main` within `realtime` allocates on the root `Alloc` the root supplies it
 
@@ -1678,6 +1670,34 @@ A `cargo mutants` run over `src/check.rs` and `src/interp.rs` against §5 A-J le
 
 **R-const-cycle-through-canon** ❌ W-Const: `N`'s initialiser calls `f`, whose limit names `Eq`, whose `canon` for `B` needs `N`
 
+**R-handout-state-lend-handle-target** ❌ R-HandOut, R-Loan: a field not declared `mut` that holds a `Ref` handle is not plain through shared borrows: `bump` writes the handle's target through a copy of the handle, so `peek`'s `&self.h.v` is not exempt (R-HandOut clause 8, decision 12629's gate; review of round r14852)
+
+**A-handout-state-lend-inward** ✅ R-handout-state-store-op-result's handler lends its `mut` field inward: `peek` hands `&self.r` to the perform site's callback, whose type keeps the borrow inside the clause (R-HandOut clause 8; decision 12679's form)
+
+**R-handout-state-lend-mut-field-call** ❌ R-HandOut: a field not declared `mut` whose type reaches an `&mut` is written through by what it is handed: `get` lends `*self.k` through `reb(self.k)`, and `g`, which sees only the capability, stores `&x` there (R-HandOut clause 8's third condition; review of round r14852)
+
+**A-handout-state-lend-mut-field-inward** ✅ R-handout-state-lend-mut-field-call's handler lends its `&mut` field inward: `peek` hands `reb(self.k)` to the perform site's callback, whose type keeps the borrow inside the clause (R-HandOut clause 8; decision 12679's form)
+
+**R-handout-state-lend-mut-field-method** ❌ R-HandOut: R-handout-state-lend-mut-field-call with the `&mut` reached through a struct, as a surface method on the field (`self.k.slot()`) is: `slot` hands back `&mut c.r` of the caller's `C`, which `g` repoints at its local (R-HandOut clause 8's third condition; review of round r14852)
+
+**R-handout-state-lend-mut-field-resume** ❌ R-HandOut: R-handout-state-lend-mut-field-call through a `once` clause's `resume` value, `reb(self.k)` handed to the resumed body (R-HandOut clause 8's third condition; review of round r14852)
+
+**A-handout-state-lend-unwritten** ✅ a field declared without `mut` and plain through shared borrows leaves its clause: no clause or `finally` writes `self.k` while the `with` body runs, so `p` outlives `bump`'s write of `self.n` (R-HandOut clause 8, R-SharedState clause 8)
+
+**A-handout-state-lend-unwritten-struct** ✅ a field not declared `mut` whose type reaches no `&mut` at any depth, a struct holding a shared borrow and an array, leaves its clause by `&`: no clause or `finally` writes `self.p` or what it reaches while the `with` body runs, so `q` outlives `bump`'s write of `self.n` (R-HandOut clause 8)
+
+**R-handout-state-store-frozen** ❌ R-HandOut: an op result `&mut self.r` lets a callee store `&n` into the state's struct field, and the perform site then writes `n` while the state still borrows it (R-HandOut clause 8)
+
+**R-handout-state-store-generic** ❌ R-HandOut: a generic handler's `&mut self.v` at `T = &Int`: the state's type is a parameter, so the clause may lend a written field of any type (R-HandOut clause 8)
+
+**R-handout-state-store-mut-of-mut** ❌ R-HandOut: A-frozen-state-op-results-mut-of-mut-written with `*q = &mut y` for a block-local `y`: the state's `&mut` field is re-pointed outside handler code (R-HandOut clause 8)
+
+**R-handout-state-store-op-result** ❌ R-HandOut: an op result `&mut self.r` into a `mut` field holding `&Int` lets the perform site store `&x` into the state, which outlives `x` (R-HandOut clause 8)
+
+**R-handout-state-store-relayed** ❌ R-HandOut: R-handout-state-store-op-result performed through `W`, a handler holding `H`'s capability and relaying its op result; `H`'s clause is the one refused, so a relay hands out only what its capability may (R-HandOut clause 8)
+
+**R-handout-state-store-resume** ❌ R-HandOut: R-handout-state-store-op-result through a `once` clause's `resume` value, `&mut self.r` handed to the resumed body, which stores `&x` into the state (R-HandOut clause 8)
+
 **A-shape-result-payload-two-hops** ✅ R-ShapeStable: a result with no declared origins may borrow into the payload of `**p`, two borrows down from parameter `p` (decision 5340): the caller ties it to its own variant node of `e`. Formerly R-ShapeStable at `get`.
 
 **R-shape-result-payload-two-hops-written** ❌ R-Loan: as A-shape-result-payload-two-hops, but the caller writes `*q = Empty` while the result is live. The result holds two top loans, `&mut q` and `&d`, so its own loan refines the exclusive one and covers `e`, which `q` points to (decision 7354's `result_sources`): the write ends it, and `*r` is R-Loan. Formerly R-Escape: the result depends on the variant node of `e` the call tied it to, which the write retires (decision 7363)
@@ -1822,7 +1842,7 @@ A `cargo mutants` run over `src/check.rs` and `src/interp.rs` against §5 A-J le
 
 **A-destroy-caps-free-first** ✅ R-DropRow clause 9: `destroy[fb] t` reclaims `t`'s heap box through `fb`, the first `Free` of `caps` serving `heap`, though `fa` is innermost
 
-**R-destroy-caps-free-first-loan** ❌ R-Loan: `destroy[fa] t` reclaims `t`'s heap box through `fa`, the first `Free` of `caps` serving `heap`, whose clause bumps `h` while `p` borrows its state
+**R-destroy-caps-free-first-loan** ❌ R-HandOut, R-Loan: `destroy[fa] t` reclaims `t`'s heap box through `fa`, the first `Free` of `caps` serving `heap`, whose clause bumps `h` while `p` borrows its state
 
 **R-destroy-cont** ❌ R-Linear
 
@@ -1934,7 +1954,7 @@ A `cargo mutants` run over `src/check.rs` and `src/interp.rs` against §5 A-J le
 
 **A-finally-own-op** ✅ R-Residual Ops `finally` performs on its own capability are handled there, not residual (R-Residual)
 
-**R-generic-destroy-backing-loan** ❌ R-Loan, R-Loan, R-Loan, R-Loan, R-Loan
+**R-generic-destroy-backing-loan** ❌ R-HandOut, R-Loan, R-Loan, R-Loan, R-Loan, R-Loan
 
 **A-generic-destroy-backing-loan-ended** ✅
 
@@ -1944,11 +1964,11 @@ A `cargo mutants` run over `src/check.rs` and `src/interp.rs` against §5 A-J le
 
 **R-handler-queue-empty-left** ❌ R-Linear
 
-**R-implicit-release-loan** ❌ R-Loan, R-Loan, R-Loan, R-Loan, R-Loan, R-Loan, R-Loan, R-Loan, R-Loan, R-Loan, R-Loan
+**R-implicit-release-loan** ❌ R-HandOut, R-Loan, R-Loan, R-Loan, R-Loan, R-Loan, R-Loan, R-Loan, R-Loan, R-Loan, R-Loan, R-Loan
 
 **A-implicit-release-loan-ended** ✅
 
-**R-implicit-release-loan-mutex** ❌ R-Loan: R-implicit-release-loan's `Mutex` local alone: assigning over `m` drops the live `Mutex[Arena]` it held, releasing the arena through `t`, whose `free` clause performs on `p` while `r` borrows `p`'s state
+**R-implicit-release-loan-mutex** ❌ R-HandOut, R-Loan: R-implicit-release-loan's `Mutex` local alone: assigning over `m` drops the live `Mutex[Arena]` it held, releasing the arena through `t`, whose `free` clause performs on `p` while `r` borrows `p`'s state
 
 **A-limit-after-dyn-result** ✅ R-Envelope A boxed closure's `fn` type takes no limit (R-Dyn), so a `within` after a `fn` type whose result is a `Box[_] dyn fn` is the enclosing type's
 
@@ -1966,13 +1986,13 @@ A `cargo mutants` run over `src/check.rs` and `src/interp.rs` against §5 A-J le
 
 **A-limit-words-are-names** ✅ W-Name `limit`, `within`, `bound` and `row` are keywords only where an item, a limit or a capability bound starts, so each may name a function, a parameter or a local
 
-**R-loan-abort-operand-release-backing** ❌ R-Loan, R-Loan: an op that aborts destroys its own operand there, and the release of the tracked arena that operand is or holds performs, through the arena's backing, on an instance whose state a live value borrows
+**R-loan-abort-operand-release-backing** ❌ R-HandOut, R-Loan, R-Loan: an op that aborts destroys its own operand there, and the release of the tracked arena that operand is or holds performs, through the arena's backing, on an instance whose state a live value borrows
 
-**R-loan-backing-through-block** ❌ R-Loan, R-Loan
+**R-loan-backing-through-block** ❌ R-HandOut, R-Loan, R-Loan
 
 **A-loan-backing-through-block-ended** ✅
 
-**R-loan-clause-after-resume-at-exit** ❌ R-Loan, R-Loan: a clause's code after its non-tail `resume` performs at the `with`'s exit, on its Δ_inst or through an arena's backing, while the `with`'s value borrows that instance's state
+**R-loan-clause-after-resume-at-exit** ❌ R-HandOut, R-Loan, R-Loan: a clause's code after its non-tail `resume` performs at the `with`'s exit, on its Δ_inst or through an arena's backing, while the `with`'s value borrows that instance's state
 
 **A-loan-inner-suspend** ✅ R-Loan An exclusive clause may suspend on a capability it installs itself; only outer S edges break the loan (R-Loan)
 
@@ -1984,11 +2004,11 @@ A `cargo mutants` run over `src/check.rs` and `src/interp.rs` against §5 A-J le
 
 **A-onabort-terminal-block** ✅ R-OnAbort An `on_abort` block may end in a terminal op
 
-**R-owner-maybe-release-loan** ❌ R-Loan, R-Loan
+**R-owner-maybe-release-loan** ❌ R-HandOut, R-Loan, R-Loan
 
 **A-owner-maybe-release-loan-ended** ✅
 
-**R-owner-param-backing-loan** ❌ R-Loan, R-Loan, R-Loan, R-Loan, R-Loan
+**R-owner-param-backing-loan** ❌ R-HandOut, R-Loan, R-Loan, R-Loan, R-Loan, R-Loan
 
 **A-owner-param-backing-loan-ended** ✅
 
@@ -2000,7 +2020,7 @@ A `cargo mutants` run over `src/check.rs` and `src/interp.rs` against §5 A-J le
 
 **R-spawn-captured-closure** ❌ R-Spawn The task calls `g`, which captured non-portable `c`; captures are transitive through captured closures (R-Spawn)
 
-**R-state-owner-backing-loan** ❌ R-Loan, R-Loan, R-Loan, R-Loan
+**R-state-owner-backing-loan** ❌ R-HandOut, R-Loan, R-Loan, R-Loan, R-Loan
 
 **A-state-owner-backing-loan-ended** ✅
 
@@ -2594,7 +2614,7 @@ A `cargo mutants` run over `src/check/*.rs` and `src/interp.rs` against the corp
 
 **A-live-next-unit-name** ✅ Liveness ranges are exclusive at their end
 
-**R-loan-closure-call** ❌ R-Loan
+**R-loan-closure-call** ❌ R-HandOut, R-Loan
 
 **A-loan-closure-call-no-cap** ✅ A closure call enters only the capabilities the closure uses, so `p` may borrow `h`'s state across a call of a closure that uses none (R-Loan)
 
@@ -2676,7 +2696,7 @@ A `cargo mutants` run over `src/check/*.rs` and `src/interp.rs` against the corp
 
 **A-shadowed-allocator-annotation** ✅ A user allocator's name in a type denotes its own region identity, so a shadowing allocator's `Box[p]` is the inner region
 
-**R-shared-recv-mut-op-result** ❌ R-Loan, R-SharedState
+**R-shared-recv-mut-op-result** ❌ R-HandOut, R-Loan, R-SharedState
 
 **A-shared-recv-shared-borrow** ✅ A shared borrow of a `shared` handler's state may be held while another of its clauses is entered; only an exclusive guard may not (R-Loan, Mode)
 
@@ -2728,13 +2748,13 @@ A `cargo mutants` run over `src/check/*.rs` and `src/interp.rs` against the corp
 
 **R-finally-resume-state-escape** ❌ R-Escape
 
-**R-loan-callback-cap-params-export** ❌ R-Loan
+**R-loan-callback-cap-params-export** ❌ R-HandOut, R-Loan
 
-**R-loan-inst-caps-alias** ❌ R-Loan
+**R-loan-inst-caps-alias** ❌ R-HandOut, R-Loan
 
-**R-loan-inst-caps-alias-finally** ❌ R-Loan
+**R-loan-inst-caps-alias-finally** ❌ R-HandOut, R-Loan
 
-**R-loan-inst-caps-alias-param** ❌ R-Loan
+**R-loan-inst-caps-alias-param** ❌ R-HandOut, R-Loan
 
 **A-loan-inst-caps-distinct** ✅ As R-loan-inst-caps-alias with distinct instances, through `go[h, k]` and directly as `Z[k, h]`
 
@@ -2742,9 +2762,9 @@ A `cargo mutants` run over `src/check/*.rs` and `src/interp.rs` against the corp
 
 **A-loan-inst-caps-resume-result** ✅ A `once` clause resumes with `e.peek()`, which borrows the state of `[caps]` capability `h`; that state outlives the clause like `*self`, so `handed_value` admits it
 
-**R-loan-shared-cap-params-excl** ❌ R-Loan, R-SharedState
+**R-loan-shared-cap-params-excl** ❌ R-HandOut, R-Loan, R-SharedState
 
-**R-loan-state-cap-param-self** ❌ R-Bound (decision 120: inference makes `e`'s bound `shared`, under which the body's R-Loan conflicts only with exclusive borrows and holds; the call supplying the exclusive `H` is R-Bound)
+**R-loan-state-cap-param-self** ❌ R-HandOut, R-Bound (decision 120: inference makes `e`'s bound `shared`, under which the body's R-Loan conflicts only with exclusive borrows and holds; the call supplying the exclusive `H` is R-Bound)
 
 **A-migrate-clause-field-unread** ✅ A `tail` clause migrates without moving the handler's state; later code reads only the portable field `self.n`, never the non-portable field `self.c`, so neither field is reported
 
@@ -3060,7 +3080,7 @@ A `cargo mutants` run over `src/check/*.rs` and `src/interp.rs` against the corp
 
 **A-loan-finally-self-across-transitive** ✅ A-loan-finally-self-across-inst with `h` a wrapper `W[a]`: `p` borrows `V`'s own `self.m`, which no op result of `c` lends, so `h.bump()` entering `a` through `h` meets no loan (decision 305; value 0)
 
-**R-loan-inst-wrapper-param-unseen** ❌ R-Bound
+**R-loan-inst-wrapper-param-unseen** ❌ R-HandOut, R-Bound
 
 **R-loan-shared-clause-handed-mut-s-edge-kernel** ❌ R-Loan, R-SharedState: as R-sched-point-shared-clause-handed-mut-kernel at an S edge: the call suspends on a handler the clause installs, handed `&mut self.n`
 
@@ -3788,8 +3808,6 @@ A `cargo mutants` run over `src/check/*.rs` and `src/interp.rs` against the corp
 
 **R-op-origin-self-path** ❌ W-Type, W-Name: an op's declared result origin `self` names the handler instance whole, never a path under it; any other root must be a parameter
 
-**A-op-result-generic-field-state** ✅ R-Escape: a generic handler's op may hand out a borrow of a field whose type is the handler's type parameter: such a field may be of any type the result's borrow points at
-
 **A-op-result-inner-cap-field-borrow** ✅ R-Escape: an op of a handler may hand out what its Δ_inst capability's op returns of what that handler's fields borrow (`effect_lends`)
 
 **A-op-result-inner-cap-outlives-with** ✅ R-Escape: a result that may borrow only an installed Δ_inst capability's state outlives the outer `with`, since that state outlives it
@@ -3798,7 +3816,7 @@ A `cargo mutants` run over `src/check/*.rs` and `src/interp.rs` against the corp
 
 **A-op-result-other-struct-no-state-loan** ✅ R-Loan: an op returning `&B` lends no state of a handler whose fields hold an `A` and an `&B`: the result borrows only what the fields borrow, so a perform that writes the state while it is held is no loan conflict
 
-**R-op-result-struct-field-lends-state** ❌ R-Loan: an op returning a struct whose field is `&A` may lend a handler state holding an `A`; the clause does, and a perform that writes the state while the result is held is R-Loan
+**R-op-result-struct-field-lends-state** ❌ R-HandOut, R-Loan: an op returning a struct whose field is `&A` may lend a handler state holding an `A`; the clause does, and a perform that writes the state while the result is held is R-Loan
 
 **R-shared-owner-field-writes** ❌ R-Spawn, R-Par: a `shared` handler holding a region owner by value allocates through it (`gen_new(self.p, …)`, `alloc_ref(self.a, …)`), its clauses run by two tasks of an executor or two `par` branches
 
@@ -3874,13 +3892,13 @@ A `cargo mutants` run over `src/check/*.rs` and `src/interp.rs` against the corp
 
 **A-op-ambient-instance-main-heap** ✅ R-Home: an instance whose `_` nothing fixes, installed in `main`, has `main`'s ambient region `heap`: its op takes a `Box[heap]` for `Box[_]` (value 3)
 
-**R-op-result-boxed-lends-state** ❌ R-Loan: an op returning a box of a struct whose field is `&A` may lend a handler state holding an `A`; the clause does, and a perform that writes the state while the result is held is R-Loan
+**R-op-result-boxed-lends-state** ❌ R-HandOut, R-Loan: an op returning a box of a struct whose field is `&A` may lend a handler state holding an `A`; the clause does, and a perform that writes the state while the result is held is R-Loan
 
 **R-op-result-bytes-lends-buf-state** ❌ R-Loan: an op returning `&Bytes` may lend a handler state holding a `Buf`, whose data is raw storage, so a perform that writes the state while the result is held is R-Loan
 
 **A-op-result-bytes-no-state-loan** ✅ R-Loan: an op returning `&Bytes` lends no state of a handler whose fields hold an `A` and the `&Bytes`: raw storage matches only raw storage, so a perform that writes the state while the result is held is no loan conflict (value 4)
 
-**R-op-result-generic-field-lends-state** ❌ R-Loan: an op of a generic handler returning `&Int` may lend its state when a field's type is the type parameter, so a perform that writes the state while the result is held is R-Loan
+**R-op-result-generic-field-lends-state** ❌ R-HandOut, R-Loan: an op of a generic handler returning `&Int` may lend its state when a field's type is the type parameter, so a perform that writes the state while the result is held is R-Loan
 
 **R-op-result-inner-cap-field-borrow-escapes** ❌ R-Escape: an op result that passes on what its Δ_inst capability's op returns of what that handler's fields borrow borrows `x`, which dies before it is read
 
@@ -4144,7 +4162,7 @@ Survivors of `cargo mutants` and cargo-gamma over `git diff c5ab1189 -- src` (de
 
 **A-guard-precheck-uninit-run-init** ✅ R-Init: a guard reading a local the guarded expression initialises before its only abort point
 
-**R-loan-guard-run-restores-live** ❌ R-Bound: after an abort point inside a nested block of the guarded expression, a borrow used after that block is still live
+**R-loan-guard-run-restores-live** ❌ R-HandOut, R-Bound: after an abort point inside a nested block of the guarded expression, a borrow used after that block is still live
 
 **R-migrate-canonical-run-stale-token** ❌ R-Migrate: a canonical guard written after a migration point resolves its consumer's capability to a token left behind Its vehicle suspends on a `WorkStealing` that `main` installs (decision 13640).
 
@@ -4214,13 +4232,13 @@ Cases the control-conformance oracle found (`weir::conform`): every path of an a
 
 Cases of the backing routes: code that does not see an owner's backing (a callee, a closure or callback, a handler's clauses and `finally`, generic code destroying a type parameter's values) says so in its summary, and the code that sees the backing enters it where that code runs. The control-conformance oracle holds every accepted program to a backing entry, wherever an owner's backing runs a clause, at the point of the activation that made the owner.
 
-**R-owner-backing-callback** ❌ R-Loan, R-Loan: code handed an owner by a callee or by `with_lock` allocates through it: `apply` calls its callback with its arena, and a `with_lock` callback allocates through the pool its mutex holds, each while `r` borrows `p`'s state, which `t`'s clauses enter
+**R-owner-backing-callback** ❌ R-HandOut, R-Loan, R-Loan: code handed an owner by a callee or by `with_lock` allocates through it: `apply` calls its callback with its arena, and a `with_lock` callback allocates through the pool its mutex holds, each while `r` borrows `p`'s state, which `t`'s clauses enter
 
-**R-owner-backing-raw-elements** ❌ R-Loan, R-Loan: pools held as a `Buf`'s elements, behind its raw pointer, are owners too: a generic callee that pops and destroys one, and a handler whose `finally` does, enter the backing the buffer's pools brought while `r` borrows `p`'s state
+**R-owner-backing-raw-elements** ❌ R-HandOut, R-Loan, R-Loan: pools held as a `Buf`'s elements, behind its raw pointer, are owners too: a generic callee that pops and destroys one, and a handler whose `finally` does, enter the backing the buffer's pools brought while `r` borrows `p`'s state
 
 **A-owner-backing-routes-loan-ended** ✅ R-Loan: as R-owner-backing-state-param and R-owner-backing-callback with `p`'s state read before each call: nothing borrows it where `t` is entered (value 4)
 
-**R-owner-backing-state-param** ❌ R-Loan: a `with` whose state takes a parameter's pool enters, for its clause and `finally`, the backing the caller's argument brings: `g`'s summary says so, and the call enters `t` while `r` borrows `p`'s state
+**R-owner-backing-state-param** ❌ R-HandOut, R-Loan: a `with` whose state takes a parameter's pool enters, for its clause and `finally`, the backing the caller's argument brings: `g`'s summary says so, and the call enters `t` while `r` borrows `p`'s state
 
 #### K.62 Handler code where it runs: escapes at the perform, summaries as projections (run-order S4; decision 724)
 
@@ -4296,11 +4314,11 @@ Mutation survivors of decision 735: what `ClosureSig::param_loans` keeps of a cl
 
 A closure called by name runs its body at the call, on the state there, as the code it is written as (W-ClosureBorrow clause 4); `with_lock` runs a callback literal on the payload it lends. Cases its gate runs found: the lender's backing, a pre-existing `&out` hole, and (mutation pass) the writes a closure hands on inside another.
 
-**R-closure-lock-callback-backing-loan** ❌ R-Loan: a `with_lock` callback allocates through the pool its `&mut` parameter lends, whose backing `t` enters `p` while `r` borrows `p`'s state
+**R-closure-lock-callback-backing-loan** ❌ R-HandOut, R-Loan: a `with_lock` callback allocates through the pool its `&mut` parameter lends, whose backing `t` enters `p` while `r` borrows `p`'s state
 
 **R-init-out-arg-partly-set-glue** ❌ W-ExplicitDrop: an `&out` argument whose storage already has a field set that needs destruction is overwritten by the callee without it
 
-**R-loan-lock-param-backing** ❌ R-Loan: a function hands its `&Mutex[Pool]` parameter to `with_lock` with a callback parameter, which may allocate through the pool, while its caller's `r` borrows the state of `p`, which the pool's backing `t` enters (decision 7169)
+**R-loan-lock-param-backing** ❌ R-HandOut, R-Loan: a function hands its `&Mutex[Pool]` parameter to `with_lock` with a callback parameter, which may allocate through the pool, while its caller's `r` borrows the state of `p`, which the pool's backing `t` enters (decision 7169)
 
 **A-loan-lock-param-backing-ended** ✅ R-Loan: R-loan-lock-param-backing's neighbour: the caller reads `r` before the call whose callback allocates through the pool, so no borrow of `p`'s state is live when `t` enters it (decision 7169)
 
@@ -4334,11 +4352,9 @@ A function's and a clause's `&mut` parameters are judged at every exit by one ch
 
 **R-store-through-maybe-reassigned-param-swap** ❌ R-Store: R-store-through-maybe-reassigned-param with the store by a callee swapping what two `&mut` arguments point to, one of them `&mut *p`
 
-**R-store-through-maybe-repointed-op-result** ❌ R-Escape: an op result borrowing the caller's `r` through the handler's field is re-pointed at a local on one path only, then `replace` stores a borrow of a body local through it
+**R-store-through-maybe-repointed-op-result** ❌ R-HandOut, R-Escape: an op result borrowing the caller's `r` through the handler's field is re-pointed at a local on one path only, then `replace` stores a borrow of a body local through it
 
-**R-store-through-maybe-repointed-op-result-call** ❌ R-Escape: R-store-through-maybe-repointed-op-result with the store by a callee, `put(&mut *q, &x)`
-
-**A-store-through-maybe-repointed-op-result-outer** ✅ R-store-through-maybe-repointed-op-result's neighbour: the borrow stored through `q` is of `z`, which outlives the `with`, wherever `q` points
+**R-store-through-maybe-repointed-op-result-call** ❌ R-HandOut, R-Escape: R-store-through-maybe-repointed-op-result with the store by a callee, `put(&mut *q, &x)`
 
 **R-store-through-reassigned-param** ❌ R-Store: a function stores a borrow of its local through `&mut` parameter `p`, then reassigns `p` to another parameter
 
@@ -4562,9 +4578,9 @@ The decisive survivors of `just mutants-diff e5cdf577` over decisions 757–767,
 
 **A-new-linear-shared-borrow-held** ✅ R-Loan: `new[t]` allocates for a linear value holding a shared borrow of `shared` handler `p`'s state while `t`'s `alloc` clause reads `p`: the value stays pending, a shared borrower, and a shared entry does not conflict with it (trace `alloc, eat`)
 
-**R-new-value-borrows-alloc-reach** ❌ R-Loan: `new[t]` allocates for a value borrowing `p`'s state, and `t`'s `alloc` clause bumps `p`: the allocation owns its non-linear operand, whose origins it hands to the entry check, so entering `t` (and `p` in its Δ_inst) while the borrow is held is R-Loan
+**R-new-value-borrows-alloc-reach** ❌ R-HandOut, R-Loan: `new[t]` allocates for a value borrowing `p`'s state, and `t`'s `alloc` clause bumps `p`: the allocation owns its non-linear operand, whose origins it hands to the entry check, so entering `t` (and `p` in its Δ_inst) while the borrow is held is R-Loan
 
-**R-shape-cap-state-result-payload** ❌ R-ShapeStable: a function's result may not borrow into a payload of a capability parameter's state
+**R-shape-cap-state-result-payload** ❌ R-HandOut, R-ShapeStable: a function's result may not borrow into a payload of a capability parameter's state
 
 **R-spawn-par-branch-shared-mut-repointed** ❌ R-Par, R-Escape: R-spawn-par-branch-shared-mut with the branch repointing the shared `&mut` at a branch local before its task captures it
 
@@ -4592,7 +4608,7 @@ A `finally` that resumes a `held` task suspending past its `with` is a schedulin
 
 **R-borrow-into-same-rc** ❌ R-Escape: as A-borrow-into-other-count with both `W<Rc[_] Int>`: `f` stores `q` through `&mut p` (decision 775)
 
-**R-call-store-through-rc** ❌ R-Escape, W-Type, R-Spawn: a callee may store a borrow through the `&mut` an `Rc` behind `&` holds (decision 775)
+**R-call-store-through-rc** ❌ R-Escape, W-Type: a callee may store a borrow through the `&mut` an `Rc` behind `&` holds (decision 775)
 
 **A-glue-cap-home-ptr-first** ✅ R-DropRow: a glue's `Alloc[home]` serves the struct's home, not the region of a `Ptr[heap]` field before the home-typed one (decision 775)
 
@@ -4602,7 +4618,7 @@ A `finally` that resumes a `held` task suspending past its `with` is a schedulin
 
 **A-rc-destroy-glue-home** ✅ R-DropRow clause 9: `destroy[fr]` of an arena `Rc` gives its payload's `Free[home]` the arena owner's `free`, not the heap `fr`
 
-**R-shape-write-via-rc-arg** ❌ R-Escape, R-ShapeStable, W-Type, R-Spawn: a callee handed `&Rc[_] &mut W` may replace `w.o`'s variant through the cell while `p` borrows the payload (decision 775)
+**R-shape-write-via-rc-arg** ❌ R-Escape, R-ShapeStable, W-Type: a callee handed `&Rc[_] &mut W` may replace `w.o`'s variant through the cell while `p` borrows the payload (decision 775)
 
 #### K.100 Allocation through an owner writes its allocator state (decision 774)
 
@@ -4976,43 +4992,43 @@ A glue instance checks the arguments its glue destroys against the capabilities 
 
 The callback's body runs on the payload, and a borrow of it depends on the backings the lent storage brought, as a borrow of that storage does: an allocation through the payload's owner enters them where it runs, in the body or in a child the body spawns; one whose backing is out of view at the lock is its caller's.
 
-**R-loan-backing-answer-drop** ❌ R-Loan: a `once` clause releases the `with`'s value, an arena over `Tr`, without `destroy` (a discarded `resume` value, one owned on only some paths at a throw, or one at the type `Arena` the clause fixes) while the code around the `with` borrows `p`'s state
+**R-loan-backing-answer-drop** ❌ R-HandOut, R-Loan: a `once` clause releases the `with`'s value, an arena over `Tr`, without `destroy` (a discarded `resume` value, one owned on only some paths at a throw, or one at the type `Arena` the clause fixes) while the code around the `with` borrows `p`'s state
 
 **A-loan-backing-answer-drop-ended** ✅ R-loan-backing-answer-drop's neighbour: the borrow ended before the `with`, or the arena is over the root's `Alloc`
 
-**R-loan-backing-answer-exit** ❌ R-Loan: a `once` clause destroys the `with`'s value, an arena over `Tr`, then throws to an outer `Catch` while `main` borrows `p`'s state
+**R-loan-backing-answer-exit** ❌ R-HandOut, R-Loan: a `once` clause destroys the `with`'s value, an arena over `Tr`, then throws to an outer `Catch` while `main` borrows `p`'s state
 
 **A-loan-backing-answer-exit-ended** ✅ R-loan-backing-answer-exit's neighbour: the borrow ended before the `with`, or the arena is over the root's `Alloc`
 
-**R-loan-backing-carried-closure** ❌ R-Bound, R-Loan: a closure that uses an arena its code was handed (over `Tr`, whose clauses enter `p`, or `Tr2[al, k]`, whose clauses perform on `k`) runs where code holding a loan runs it: a callee holding a borrow of `p` across its callback, the code's own borrow across a call or a perform handing it, a closure handing it on, drop glue, a clause and a `finally` with their arena field, a clause of `k` calling it under its receiver, and a function also handed an arena it destroys first
+**R-loan-backing-carried-closure** ❌ R-HandOut, R-Bound, R-Loan: a closure that uses an arena its code was handed (over `Tr`, whose clauses enter `p`, or `Tr2[al, k]`, whose clauses perform on `k`) runs where code holding a loan runs it: a callee holding a borrow of `p` across its callback, the code's own borrow across a call or a perform handing it, a closure handing it on, drop glue, a clause and a `finally` with their arena field, a clause of `k` calling it under its receiver, and a function also handed an arena it destroys first
 
 **A-loan-backing-carried-closure-ended** ✅ R-loan-backing-carried-closure's neighbour: the arenas are over the root's `Alloc` or over `Tr2[al, k2]`, another instance, the borrow is read before the callback runs, or `p` and `k` are `shared` instances for handler code; a clause hands a closure using its op argument to its Δ_inst's op (the perform met that backing); the arena the closure uses is over `al`
 
-**R-loan-backing-carried-instance** ❌ R-Loan: an instance carries an arena its code was handed (over `Tr`, whose clauses enter `p`): the arena's region capability given to a callee holding a borrow of `p` across its use, installed in a handler's Δ_inst entered later under a borrow, or beside `p` in one whose clause holds such a borrow across its use; or the arena as a handler's field its clause allocates through
+**R-loan-backing-carried-instance** ❌ R-HandOut, R-Loan: an instance carries an arena its code was handed (over `Tr`, whose clauses enter `p`): the arena's region capability given to a callee holding a borrow of `p` across its use, installed in a handler's Δ_inst entered later under a borrow, or beside `p` in one whose clause holds such a borrow across its use; or the arena as a handler's field its clause allocates through
 
 **A-loan-backing-carried-instance-ended** ✅ R-loan-backing-carried-instance's neighbour: every arena is over the root's `Alloc`
 
-**R-loan-backing-handed-borrow** ❌ R-Loan, R-SharedState: code hands an `&mut` borrow of the `shared` `p`'s state, together with an arena it was handed, to code that destroys the arena while it holds the borrow: a function's call, a clause's call, a callback's call, and a `with` whose `finally` destroys its arena field, the arena over `Tr[al, p]`, whose clauses read `p`
+**R-loan-backing-handed-borrow** ❌ R-HandOut, R-Loan, R-SharedState: code hands an `&mut` borrow of the `shared` `p`'s state, together with an arena it was handed, to code that destroys the arena while it holds the borrow: a function's call, a clause's call, a callback's call, and a `with` whose `finally` destroys its arena field, the arena over `Tr[al, p]`, whose clauses read `p`
 
 **A-loan-backing-handed-borrow-ended** ✅ R-loan-backing-handed-borrow's neighbour: the borrow handed is shared, or of a copy read before the call, or the arena is over the root's `Alloc`
 
-**R-loan-backing-handler-code** ❌ R-Bound, R-Loan: handler code or glue holds a borrow of its capability `p`'s state where the backing of an owner it was handed runs: a clause allocating through its arena argument, a `finally` destroying an arena field, drop glue destroying its arena field, a `linear` clause destroying the `with`'s value `r`
+**R-loan-backing-handler-code** ❌ R-HandOut, R-Bound, R-Loan: handler code or glue holds a borrow of its capability `p`'s state where the backing of an owner it was handed runs: a clause allocating through its arena argument, a `finally` destroying an arena field, drop glue destroying its arena field, a `linear` clause destroying the `with`'s value `r`
 
 **A-loan-backing-handler-code-ended** ✅ R-loan-backing-handler-code's neighbour: the borrow ends before the backing runs, the arena is over the root's `Alloc`, or `p` is a `shared` instance
 
 **A-loan-backing-in-view-nested-owner** ✅ R-loan-backing-mixed-owner's neighbour: a clause holding a borrow of its Δ_inst `p`'s state allocates through an arena over an arena it made itself, whose backings it sees
 
-**R-loan-backing-instance-pair** ❌ R-Loan: a callee, or a clause, holds a borrow of `p`'s state across a use of a capability supplied for another parameter, an instance whose clause allocates through its arena field over `Tr`, whose clauses enter `p`
+**R-loan-backing-instance-pair** ❌ R-HandOut, R-Loan: a callee, or a clause, holds a borrow of `p`'s state across a use of a capability supplied for another parameter, an instance whose clause allocates through its arena field over `Tr`, whose clauses enter `p`
 
 **A-loan-backing-instance-pair-other** ✅ R-loan-backing-instance-pair's neighbour: the arena field is over the root's `Alloc`
 
-**R-loan-backing-mixed-owner** ❌ R-Bound, R-Loan: code holding a borrow of its capability `p`'s state destroys a value holding both an owner it was handed (a parameter, a clause's argument, glue's field) and one it made over its own `Alloc`; the handed arena is over `Tr`, whose clauses enter `p`
+**R-loan-backing-mixed-owner** ❌ R-HandOut, R-Bound, R-Loan: code holding a borrow of its capability `p`'s state destroys a value holding both an owner it was handed (a parameter, a clause's argument, glue's field) and one it made over its own `Alloc`; the handed arena is over `Tr`, whose clauses enter `p`
 
 **A-loan-backing-mixed-owner-ended** ✅ R-loan-backing-mixed-owner's neighbour: the borrow of `p` ends before the value holding the handed and the made arena is destroyed, or the handed arena is over the root's `Alloc`
 
 **A-loan-backing-nested-over-handed** ✅ an arena made over the region of an arena the code was handed allocates, in a function, a clause and a closure: the handed arena's backing runs a clause for the code there
 
-**R-loan-backing-param** ❌ R-Loan: a function holds a borrow of its capability parameter `p`'s state where the backing of an owner it was handed runs (it destroys the arena, allocates through it, destroys its `T`, hands it to a perform or to a callback); called with an arena over `Tr`, whose clauses enter `p`
+**R-loan-backing-param** ❌ R-HandOut, R-Loan: a function holds a borrow of its capability parameter `p`'s state where the backing of an owner it was handed runs (it destroys the arena, allocates through it, destroys its `T`, hands it to a perform or to a callback); called with an arena over `Tr`, whose clauses enter `p`
 
 **A-loan-backing-param-ended** ✅ R-loan-backing-param's neighbour: the borrow ended before the backing runs, or the arena is over the root's `Alloc`, or `T = Int`
 
@@ -5030,21 +5046,21 @@ The callback's body runs on the payload, and a borrow of it depends on the backi
 
 **A-loan-backing-shared-own-borrow-other** ✅ R-loan-backing-shared-own-borrow's neighbour: the clause's borrow of `self.n` is shared, directly or handed to a function with the arena, or its writer of `self` ended before the release
 
-**R-loan-clause-callback-delta** ❌ R-Bound: a clause holds a borrow of its Δ_inst `p`'s state across a call of its callback op argument, which enters `p`
+**R-loan-clause-callback-delta** ❌ R-HandOut, R-Bound: a clause holds a borrow of its Δ_inst `p`'s state across a call of its callback op argument, which enters `p`
 
 **A-loan-clause-callback-delta-ended** ✅ R-loan-clause-callback-delta's neighbour: the borrow ends before the call, or `p` is a `shared` instance
 
-**R-loan-generic-hands-owner** ❌ R-Loan: a generic function hands its `T` to code it does not see (a `canon E<T>` clause, a capability parameter's clause, a callback); called at `T = Arena` over the exclusive `Tr` while `r` borrows `p`'s state
+**R-loan-generic-hands-owner** ❌ R-HandOut, R-Loan: a generic function hands its `T` to code it does not see (a `canon E<T>` clause, a capability parameter's clause, a callback); called at `T = Arena` over the exclusive `Tr` while `r` borrows `p`'s state
 
 **A-loan-generic-hands-owner-ended** ✅ R-loan-generic-hands-owner's neighbour: the borrow ended before the call, or the call at `T = Int`
 
-**R-loan-lock-callback-body-backing** ❌ R-Loan: a `with_lock` callback borrows `p`'s state, then allocates through the pool its parameter lends, whose backing `t` enters `p` while `r` is live
+**R-loan-lock-callback-body-backing** ❌ R-HandOut, R-Loan: a `with_lock` callback borrows `p`'s state, then allocates through the pool its parameter lends, whose backing `t` enters `p` while `r` is live
 
-**R-loan-lock-param-payload-backing** ❌ R-Loan: `grow`'s `with_lock` callback allocates through the pool in a mutex its parameter borrows, whose backing `grow` does not see: its summary says it enters the backing of `m`, so `main` enters `t` at `grow(&m)` while `r` borrows `p`'s state
+**R-loan-lock-param-payload-backing** ❌ R-HandOut, R-Loan: `grow`'s `with_lock` callback allocates through the pool in a mutex its parameter borrows, whose backing `grow` does not see: its summary says it enters the backing of `m`, so `main` enters `t` at `grow(&m)` while `r` borrows `p`'s state
 
 **A-pool-payload-owner-loan-ended** ✅ R-pool-payload-owner-release's neighbour: the borrow `r` of `p`'s state ends before `destroy q` enters `Tr`'s clause
 
-**R-pool-payload-owner-release** ❌ R-Escape, R-Loan, R-Bound, R-Store: a pool (`gen_new`) or tracked arena (`alloc_ref`) stores a payload holding an arena without glue (`Option<Arena>`, a plain struct with an `Arena` field), and its release releases that arena through a backing that has ended, is borrowed, or was left on another thread
+**R-pool-payload-owner-release** ❌ R-HandOut, R-Escape, R-Loan, R-Bound, R-Store: a pool (`gen_new`) or tracked arena (`alloc_ref`) stores a payload holding an arena without glue (`Option<Arena>`, a plain struct with an `Arena` field), and its release releases that arena through a backing that has ended, is borrowed, or was left on another thread
 
 **A-pool-payload-owner-release-inside** ✅ R-pool-payload-owner-release's neighbour: the pool holding `Some<Arena>(a)` is released inside the `with` of `a`'s backing
 
@@ -5252,9 +5268,9 @@ R-Spawn's simplification attempt after decisions 1390, 1600 and 1640. A child's 
 
 **A-identity-handler-row-own-region** ✅ R-canon-row-alloc-free-region installed by name: `with h = DecBox[a.alloc]` types `decode`'s result `Box[a] Res` through the handler's `_`, the region its `al` serves, and `region-identity` stays silent
 
-**R-loan-backing-lock-payload** ❌ R-Loan: a `with_lock` callback allocates through the mutex's arena payload, whose backing peeks exclusive `p`, while the function holds a borrow of `p`
+**R-loan-backing-lock-payload** ❌ R-HandOut, R-Loan: a `with_lock` callback allocates through the mutex's arena payload, whose backing peeks exclusive `p`, while the function holds a borrow of `p`
 
-**R-loan-backing-lock-payload-inner-borrow** ❌ R-Loan: a `with_lock` callback takes a borrow of exclusive `p` and allocates through the mutex's arena payload, whose backing peeks `p`, while that borrow is held
+**R-loan-backing-lock-payload-inner-borrow** ❌ R-HandOut, R-Loan: a `with_lock` callback takes a borrow of exclusive `p` and allocates through the mutex's arena payload, whose backing peeks `p`, while that borrow is held
 
 **A-loan-backing-lock-payload-other** ✅ R-loan-backing-lock-payload's neighbour: the arena's backing peeks another instance
 
@@ -5687,9 +5703,9 @@ The fact fragment's (R-OverflowFact, R-EntryFact; decisions 4431, 4432, 4550): w
 
 `just model-mutants` (`model/mutants.py`) made each `viol` of `model/KW/Semantics.lean` a no-op and reran `kw` over the pinned fragment. A survivor is a stuck state no case inside Kernel W reaches, so the soundness theorems' meaning there rested on nothing `model-diff` compares. Each case below is inside the fragment and reaches one such state, unchecked, in the model and in the interpreter alike. The two `R-model-frozen-*` cases (decision 6812) pin a stuck state that is no `viol`, so the mutation pass cannot see it: frozen-referent through the stamp a handle zone carries (decision 6701), which `model-diff`'s unchecked comparison alone ties to the interpreter.
 
-**R-handle-mut-loan-handle-ref-callee-poke-read-holder** ❌ W-Type, R-Spawn: R-model-frozen-ref-callee-poke-read's former neighbour, the caller reads through the cell `b` itself after `poke(&b)`, which nothing observes: rejected all the same
+**R-handle-mut-loan-handle-ref-callee-poke-read-holder** ❌ W-Type: R-model-frozen-ref-callee-poke-read's former neighbour, the caller reads through the cell `b` itself after `poke(&b)`, which nothing observes: rejected all the same
 
-**R-handle-mut-loan-handle-ref-callee-read-before** ❌ W-Type, R-Spawn: R-model-frozen-ref-callee-holder-write's former neighbour, the read through `h` before the write, which nothing observes: rejected all the same
+**R-handle-mut-loan-handle-ref-callee-read-before** ❌ W-Type: R-model-frozen-ref-callee-holder-write's former neighbour, the read through `h` before the write, which nothing observes: rejected all the same
 
 **R-handle-mut-loan-handle-ref-holder-free-mut-write** ❌ W-Type: R-model-frozen-ref-holder-write's former neighbour, the cell's `&mut` made past another cell's handle, written and read through `w = &q`, which nothing observes: rejected all the same
 
@@ -5711,11 +5727,11 @@ The fact fragment's (R-OverflowFact, R-EntryFact; decisions 4431, 4432, 4550): w
 
 **R-model-frozen-gen-holder-write** ❌ W-Type: R-model-frozen-gen-holder with the write made through `w = &b` itself, `*(*[pa] *w).r = 5`, then read through `w` (mutation triage of decision 6723: survivor loans.rs:1019 `handle_holder`)
 
-**R-model-frozen-ref-callee-callee-holder-write** ❌ W-Type, R-Spawn: a callee hands its parameter `h: &Ref[_] S2` on to a callee that writes through the cell's `&mut n`, then reads through `h` (hole 6724)
+**R-model-frozen-ref-callee-callee-holder-write** ❌ W-Type: a callee hands its parameter `h: &Ref[_] S2` on to a callee that writes through the cell's `&mut n`, then reads through `h` (hole 6724)
 
-**R-model-frozen-ref-callee-holder-write** ❌ W-Type, R-Spawn: R-loan-handle-rc-callee-holder-write with an `alloc_ref` cell's handle, inside Kernel W (hole 6724)
+**R-model-frozen-ref-callee-holder-write** ❌ W-Type: R-loan-handle-rc-callee-holder-write with an `alloc_ref` cell's handle, inside Kernel W (hole 6724)
 
-**R-model-frozen-ref-callee-poke-read** ❌ W-Type, R-Spawn: a caller reads through `w = &b` after handing it to a callee that writes through the cell's `&mut n` (hole 6724)
+**R-model-frozen-ref-callee-poke-read** ❌ W-Type: a caller reads through `w = &b` after handing it to a callee that writes through the cell's `&mut n` (hole 6724)
 
 **R-model-frozen-ref-holder** ❌ W-Type: a write through the `&mut n` an `alloc_ref` cell holds, under a shared borrow of the local holding the `Ref`, then a read through that borrow; unchecked, the frozen-referent monitor fires at the read, in Kernel W (`enterZone` carrying the borrow's stamp into the cell, `Zone.through` resuming it at the `&mut`) as in the interpreter
 
@@ -5843,7 +5859,7 @@ The survivors of the mutation pass every `src/` line since `refs/weir/mutated` s
 
 **R-link-authority-without-link-handler** ❌ W-Link clause 2: a linked extern with authority is called only in a `link` handler, also in a program that declares none
 
-**R-loan-backing-closure-calls-carried** ❌ R-Loan clause 12 × R-Unseen clause 1: a closure that calls a closure carrying the stand-in for an arena's unseen backing, under a callee holding a borrow of `p` across its callback
+**R-loan-backing-closure-calls-carried** ❌ R-HandOut, R-Loan clause 12 × R-Unseen clause 1: a closure that calls a closure carrying the stand-in for an arena's unseen backing, under a callee holding a borrow of `p` across its callback
 
 **R-loan-mut-param-element-range** ❌ R-Loan × R-Footprint clauses 6, 8: an element range lent from the referent of an `&mut` parameter, through no loan, takes a loan, so a write of the element storage ends it
 
@@ -6279,7 +6295,7 @@ A fourth review (two code reviews, an interpreter review and an adversarial pass
 
 **R-op-result-state-helper** ❌ R-Escape
 
-**R-op-result-state-loan** ❌ R-Loan
+**R-op-result-state-loan** ❌ R-HandOut, R-Loan
 
 **R-op-store-field-borrow** ❌ R-Escape
 
@@ -6311,7 +6327,7 @@ A fourth review (two code reviews, an interpreter review and an adversarial pass
 
 **R-raise-param-read** ❌ R-Escape
 
-**R-rc-store-through-borrow** ❌ R-Store, R-Spawn: a callee stores a borrow parameter into an `Rc` cell it is handed behind `&`
+**R-rc-store-through-borrow** ❌ R-Store: a callee stores a borrow parameter into an `Rc` cell it is handed behind `&`
 
 **A-ref-holds-borrow-initialised** ✅ R-Escape: a `Ref` target initialised with a borrow is read through a copy of the handle
 
@@ -6319,7 +6335,7 @@ A fourth review (two code reviews, an interpreter review and an adversarial pass
 
 **R-ref-store-copied-handle** ❌ R-Escape: a block-local borrow stored through a copy of a `Ref` handle is read through the original
 
-**R-ref-store-through-borrow** ❌ R-Store, R-Spawn: a callee stores a borrow parameter into a `Ref` target it is handed behind `&`
+**R-ref-store-through-borrow** ❌ R-Store: a callee stores a borrow parameter into a `Ref` target it is handed behind `&`
 
 **A-region-annotation-simultaneous** ✅ W-Type
 
@@ -6455,7 +6471,7 @@ A fourth review (two code reviews, an interpreter review and an adversarial pass
 
 **R-loan-callback-arg-suspends** ❌ R-Loan, R-NoReentry
 
-**R-loan-glue-pool-same-instance** ❌ R-Loan: a generic function destroys its `T`, a struct whose glue holds a borrow of `h`'s state across `g.ping()`, with one instance supplied for its `drops` bound
+**R-loan-glue-pool-same-instance** ❌ R-HandOut, R-Loan: a generic function destroys its `T`, a struct whose glue holds a borrow of `h`'s state across `g.ping()`, with one instance supplied for its `drops` bound
 
 **A-loan-shared-callback-suspends** ✅ R-Loan
 
@@ -7325,7 +7341,7 @@ Writing §8 found programs that `weir check` accepted and `weir explore` ran int
 
 **R-resume-value-state-loan** ❌ R-Loan
 
-**R-resume-value-state-shared** ❌ R-Loan, R-SharedState
+**R-resume-value-state-shared** ❌ R-HandOut, R-Loan, R-SharedState
 
 **R-store-param-referent-block-dies** ❌ R-Store: a borrow of a block's copy local is stored through a copy of an `&mut` parameter, read after the block, and the path then halts
 
@@ -7461,11 +7477,11 @@ Writing §8 found programs that `weir check` accepted and `weir explore` ran int
 
 **R-finally-self-borrow-shared** ❌ R-Loan
 
-**R-loan-callback-cap-param-inst-lent** ❌ R-Loan: A-loan-callback-cap-param-inst-unlent where the instance supplied hands out its Δ_inst's state (`peek` returns `d.tick()`), which the closure enters: the loan `f` holds across its call of `g` may be of `d`'s state (R-Loan clause 3; decision 5070)
+**R-loan-callback-cap-param-inst-lent** ❌ R-HandOut, R-Loan: A-loan-callback-cap-param-inst-unlent where the instance supplied hands out its Δ_inst's state (`peek` returns `d.tick()`), which the closure enters: the loan `f` holds across its call of `g` may be of `d`'s state (R-Loan clause 3; decision 5070)
 
 **A-loan-callback-cap-param-inst-unlent** ✅ R-Loan: a callee holds a loan of a capability parameter's state across a call of its callback parameter, and the closure supplied for it enters only the Δ_inst of the instance supplied, whose ops hand out no Δ_inst state: the loan is of that instance alone (R-Loan clause 3; decision 5070; formerly R-Loan)
 
-**R-loan-clause-param-callback-inst-state** ❌ R-Bound: a clause holds a borrow of its Δ_inst's state across a call of its `fn` parameter, and the `with` supplies an exclusive instance for it
+**R-loan-clause-param-callback-inst-state** ❌ R-HandOut, R-Bound: a clause holds a borrow of its Δ_inst's state across a call of its `fn` parameter, and the `with` supplies an exclusive instance for it
 
 **A-loan-clause-param-callback-inst-state-read** ✅ R-loan-clause-param-callback-inst-state's neighbour: the clause copies the borrowed value before calling `f` and borrows again after it
 
@@ -7473,23 +7489,23 @@ Writing §8 found programs that `weir check` accepted and `weir explore` ran int
 
 **A-loan-clause-param-local-inst-state** ✅ R-loan-clause-param-callback-inst-state's neighbour: the clause holds a borrow of an instance it installs itself across a call of its `fn` parameter
 
-**R-loan-closure-cap-param-captured** ❌ R-Loan: a closure borrows its capability parameter's state and enters a capability it captured; its call supplies the instance the captured one reaches
+**R-loan-closure-cap-param-captured** ❌ R-HandOut, R-Loan: a closure borrows its capability parameter's state and enters a capability it captured; its call supplies the instance the captured one reaches
 
-**R-loan-closure-cap-params-call** ❌ R-Loan: a closure with capability parameters borrows one's state and enters the other; its call by name supplies `g = G[h]` and `h`
+**R-loan-closure-cap-params-call** ❌ R-HandOut, R-Loan: a closure with capability parameters borrows one's state and enters the other; its call by name supplies `g = G[h]` and `h`
 
-**R-loan-closure-cap-params-handed** ❌ R-Loan: a closure with capability parameters that borrows one's state and enters the other is handed on as a callback
+**R-loan-closure-cap-params-handed** ❌ R-HandOut, R-Loan: a closure with capability parameters that borrows one's state and enters the other is handed on as a callback
 
 **R-loan-finally-self-borrow-inner-guard** ❌ R-Loan
 
 **A-loan-finally-self-borrow-outer-guard** ✅ R-Loan
 
-**R-loan-generic-forward-result-lent** ❌ R-Loan: A-loan-generic-forward-result-unlent's neighbour: the forwarding handler hands out a borrow of its Δ_inst's state, which the generic function's loan of its capability's state may be
+**R-loan-generic-forward-result-lent** ❌ R-HandOut, R-Loan: A-loan-generic-forward-result-unlent's neighbour: the forwarding handler hands out a borrow of its Δ_inst's state, which the generic function's loan of its capability's state may be
 
 **A-loan-generic-forward-result-unlent** ✅ R-Loan: a generic function's loan of a `Forward<A, R>` capability's state, through a result of type `R`, is of no instance where the forwarding handler supplied hands out an `Int`
 
-**R-loan-state-cap-params** ❌ R-Loan
+**R-loan-state-cap-params** ❌ R-HandOut, R-Loan
 
-**R-loan-state-cap-params-callback** ❌ R-Loan
+**R-loan-state-cap-params-callback** ❌ R-HandOut, R-Loan
 
 **A-loan-state-cap-params-distinct** ✅ R-Loan
 
@@ -7497,29 +7513,29 @@ Writing §8 found programs that `weir check` accepted and `weir explore` ran int
 
 **A-loan-state-cap-params-unlent** ✅ R-loan-state-cap-params' neighbour: the instance supplied for `e` hands out what its field borrows, never its state, so `f`'s loan of `e`'s state is of no instance at the call
 
-**R-loan-state-closure-arg** ❌ R-Loan
+**R-loan-state-closure-arg** ❌ R-HandOut, R-Loan
 
-**R-loan-state-extern-closure** ❌ R-Loan
+**R-loan-state-extern-closure** ❌ R-HandOut, R-Loan
 
-**R-loan-state-glue-cap-params** ❌ R-Loan
+**R-loan-state-glue-cap-params** ❌ R-HandOut, R-Loan
 
 **A-loan-state-glue-cap-params-distinct** ✅ R-Loan
 
-**R-loan-state-via-glue** ❌ R-Loan
+**R-loan-state-via-glue** ❌ R-HandOut, R-Loan
 
 **A-loan-state-via-glue-other** ✅ R-Loan
 
-**R-loan-state-via-inst** ❌ R-Loan
+**R-loan-state-via-inst** ❌ R-HandOut, R-Loan
 
-**R-loan-state-via-inst-closure** ❌ R-Loan
+**R-loan-state-via-inst-closure** ❌ R-HandOut, R-Loan
 
-**R-loan-state-via-inst-helper** ❌ R-Loan
+**R-loan-state-via-inst-helper** ❌ R-HandOut, R-Loan
 
 **A-loan-state-via-inst-other** ✅ R-Loan
 
-**R-loan-state-via-with** ❌ R-Loan
+**R-loan-state-via-with** ❌ R-HandOut, R-Loan
 
-**R-loan-with-field-borrow-entered** ❌ R-Loan: a `with` instance whose field borrows another instance's state, an op result, is met by that instance's entry in the body
+**R-loan-with-field-borrow-entered** ❌ R-HandOut, R-Loan: a `with` instance whose field borrows another instance's state, an op result, is met by that instance's entry in the body
 
 **A-loan-with-field-borrow-entered-outside** ✅ R-loan-with-field-borrow-entered's neighbour: `hh` is entered only before and after the `with` whose field borrows its state
 
@@ -7667,7 +7683,7 @@ Writing §8 found programs that `weir check` accepted and `weir explore` ran int
 
 **R-terminal-calls-extern-loop** ❌ R-Conform
 
-**R-terminal-op-lent-owner** ❌ R-Conform, R-Bound, R-Loan: a `terminal` clause allocates through the arena its Δ_inst capability's op lends out of that instance's state, an arena over a backing whose `alloc` loops (decision 10330)
+**R-terminal-op-lent-owner** ❌ R-HandOut, R-Conform, R-Bound, R-Loan: a `terminal` clause allocates through the arena its Δ_inst capability's op lends out of that instance's state, an arena over a backing whose `alloc` loops (decision 10330)
 
 **R-terminal-reclaim-delta-budget** ❌ R-Bound: a `terminal` clause installs a handler over its Δ_inst `Lp` whose state holds a `D`, destroyed by its `finally` with that `Lp`, and `main` supplies a handler whose clause loops (decision 6842)
 
@@ -7687,63 +7703,63 @@ Writing §8 found programs that `weir check` accepted and `weir explore` ran int
 
 **A-loan-closure-capture-enter-then-store** ✅ R-loan-closure-capture-store's neighbour: the closure enters `h` before `a.put` stores the loan into its capture (decision 470)
 
-**R-loan-closure-capture-store** ❌ R-Loan
+**R-loan-closure-capture-store** ❌ R-HandOut, R-Loan
 
-**R-loan-finally-own-inst-op-result** ❌ R-Bound
+**R-loan-finally-own-inst-op-result** ❌ R-HandOut, R-Bound
 
 **A-loan-finally-self-across-inst** ✅ R-loan-finally-own-inst-op-result's neighbour: `finally[c]` holds `&self.m`, a borrow of `V`'s own state, across `h.bump()`, which does not enter `V` (decision 294)
 
-**R-loan-inst-caps-wrapper** ❌ R-Loan
+**R-loan-inst-caps-wrapper** ❌ R-HandOut, R-Loan
 
 **A-loan-inst-caps-wrapper-distinct** ✅ R-loan-inst-caps-wrapper's neighbour: `U[w, h]` with `w = V[k]` over another instance `k`, so the loan of `a`'s state is of `w`'s or `k`'s, neither of which `b.bump()` enters (decision 294)
 
-**R-loan-inst-caps-wrapper-param** ❌ R-Loan
+**R-loan-inst-caps-wrapper-param** ❌ R-HandOut, R-Loan
 
-**R-loan-inst-op-result** ❌ R-Loan
+**R-loan-inst-op-result** ❌ R-HandOut, R-Loan
 
-**R-loan-inst-op-result-direct** ❌ R-Loan
+**R-loan-inst-op-result-direct** ❌ R-HandOut, R-Loan
 
 **A-loan-inst-op-result-ended** ✅ As R-loan-inst-op-result with the borrow's last use before `w.bump()`
 
-**R-loan-inst-op-result-helper** ❌ R-Loan
+**R-loan-inst-op-result-helper** ❌ R-HandOut, R-Loan
 
-**R-loan-inst-op-result-locals** ❌ R-Loan
+**R-loan-inst-op-result-locals** ❌ R-HandOut, R-Loan
 
-**R-loan-inst-op-result-nested** ❌ R-Loan
+**R-loan-inst-op-result-nested** ❌ R-HandOut, R-Loan
 
-**R-loan-inst-op-result-params** ❌ R-Loan
+**R-loan-inst-op-result-params** ❌ R-HandOut, R-Loan
 
-**R-loan-inst-resume-value** ❌ R-Loan
+**R-loan-inst-resume-value** ❌ R-HandOut, R-Loan
 
-**R-loan-inst-shared-wrapper-callback** ❌ R-Loan
+**R-loan-inst-shared-wrapper-callback** ❌ R-HandOut, R-Loan
 
-**R-loan-inst-shared-wrapper-params** ❌ R-Loan
+**R-loan-inst-shared-wrapper-params** ❌ R-HandOut, R-Loan
 
 **A-loan-inst-shared-wrapper-shared** ✅ R-loan-inst-shared-wrapper-params' neighbour: `V[s]` over the `shared` `S`, so every instance `f`'s loan of `a`'s state may borrow is `shared`, and the shared borrow `p` conflicts with neither (decision 294)
 
-**R-loan-inst-shared-wrapper-store** ❌ R-Loan
+**R-loan-inst-shared-wrapper-store** ❌ R-HandOut, R-Loan
 
-**R-loan-inst-store** ❌ R-Loan
+**R-loan-inst-store** ❌ R-HandOut, R-Loan
 
-**R-loan-inst-store-alias** ❌ R-Loan
+**R-loan-inst-store-alias** ❌ R-HandOut, R-Loan
 
-**R-loan-inst-store-params** ❌ R-Loan
+**R-loan-inst-store-params** ❌ R-HandOut, R-Loan
 
-**R-loan-inst-with-value** ❌ R-Loan
+**R-loan-inst-with-value** ❌ R-HandOut, R-Loan
 
 **A-loan-inst-wrapper-own-state** ✅ R-loan-inst-op-result's neighbour: `V`'s `peek` returns a borrow of its own state, so `p = w.peek()` is a loan of `w`'s state alone and `h.bump()` does not enter `w` (decision 294)
 
-**R-loan-inst-wrapper-param-callback** ❌ R-Loan
+**R-loan-inst-wrapper-param-callback** ❌ R-HandOut, R-Loan
 
-**R-loan-inst-wrapper-param-entered** ❌ R-Loan
+**R-loan-inst-wrapper-param-entered** ❌ R-HandOut, R-Loan
 
-**R-loan-inst-wrapper-param-lent** ❌ R-Loan
+**R-loan-inst-wrapper-param-lent** ❌ R-HandOut, R-Loan
 
 **A-loan-param-referent-enter-then-store** ✅ R-loan-param-referent-store-same's neighbour: `g` enters `b` before it stores the loan into `*q`, so no entry follows the loan (decision 470)
 
-**R-loan-param-referent-store** ❌ R-Loan
+**R-loan-param-referent-store** ❌ R-HandOut, R-Loan
 
-**R-loan-param-referent-store-same** ❌ R-Bound
+**R-loan-param-referent-store-same** ❌ R-HandOut, R-Bound
 
 **A-loan-param-referent-store-shared** ✅ R-loan-param-referent-store-same's neighbour: `S` is `shared`, so the shared loan `g` stores into `*q` conflicts with no use, including `b.get()` after it (Mode; decision 470)
 
@@ -7753,7 +7769,7 @@ Writing §8 found programs that `weir check` accepted and `weir explore` ran int
 
 **R-migrate-callback-handed-executor** ❌ R-Bound: decision 2180's shape in the executor form: the closure `apply` runs suspends on `main`'s `WorkStealing` while `apply` holds an arena over the exclusive `Tr` (review probe w2180.w)
 
-**R-migrate-callback-handed-owner** ❌ R-Bound: an arena over the exclusive `Tr` handed through a clause's callback parameter to a closure that allocates, waits on `main`'s `WorkStealing`, then ends: the clause's pin holds what it hands the callback (decision 13640's executor form)
+**R-migrate-callback-handed-owner** ❌ R-HandOut, R-Bound: an arena over the exclusive `Tr` handed through a clause's callback parameter to a closure that allocates, waits on `main`'s `WorkStealing`, then ends: the clause's pin holds what it hands the callback (decision 13640's executor form)
 
 **A-migrate-callback-handed-owner-portable** ✅ R-migrate-callback-handed-owner's neighbours: an arena over a portable backing handed to the migrating closure (the caller's or the callee's own), one over `Tr` made after the migration, and one over `Tr` handed to a closure that waits on `LocalExecutor`
 
@@ -7967,11 +7983,11 @@ Every function is checked once, reachable or not, under bounds on its capability
 
 **R-bound-free-region** ❌ R-Home
 
-**R-bound-loan-excl-supplied-for-shared** ❌ R-Bound
+**R-bound-loan-excl-supplied-for-shared** ❌ R-HandOut, R-Bound
 
 **A-bound-loan-shared** ✅ `pub fn f[e: Rd shared any]() -> Int { let p = e.peek(); e.bump(); *p }` declares `shared` for the loan of `e`'s state across `e.bump()`, and `any` because `S` writes its state plainly
 
-**R-bound-loan-through-inst** ❌ R-Loan
+**R-bound-loan-through-inst** ❌ R-HandOut, R-Loan
 
 **R-bound-migrates-through-clause** ❌ R-Bound
 
@@ -8435,7 +8451,7 @@ The cases of systems.md §8.7 and §5.7, the verdict changes R-SharedState force
 
 **R-shared-state-cell-array-ref** ❌ R-SharedState: `array_ref(&self.v, 0usize)` of a `mut` array field in a clause of a `shared` handler
 
-**R-shared-state-cell-borrow** ❌ R-SharedState: a `shared` clause lends `&self.n` of its `mut` field after writing it; handed beside an arena whose backing enters the instance, native code took the borrow for frozen (`noalias readonly`)
+**R-shared-state-cell-borrow** ❌ R-SharedState, R-HandOut: a `shared` clause lends `&self.n` of its `mut` field after writing it; handed beside an arena whose backing enters the instance, native code took the borrow for frozen (`noalias readonly`)
 
 **A-shared-state-cell-by-value** ✅ value 2125: a `shared` clause reads its `mut` fields by copy and writes them by assignment, `replace` and `array_replace`, reads an element by `array_get`, matches a copy, and borrows a field declared without `mut`
 
@@ -8965,9 +8981,9 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **R-loan-declared-result-state-kernel** ❌ R-Loan: `peek` returns its argument, but its declaration lets any handler with an `Int` field lend its state, so `bump` may not run while `p` is held
 
-**R-loan-inst-across-cancel** ❌ R-Bound
+**R-loan-inst-across-cancel** ❌ R-HandOut, R-Bound
 
-**R-loan-inst-across-resume** ❌ R-Bound
+**R-loan-inst-across-resume** ❌ R-HandOut, R-Bound
 
 **A-loan-inst-read-before-resume** ✅ R-loan-inst-across-resume's neighbour
 
@@ -9039,7 +9055,7 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **R-par-closure-written-before** ❌ R-Par
 
-**R-spawn-borrow-plain-written-state** ❌ R-Spawn, R-SharedState
+**R-spawn-borrow-plain-written-state** ❌ R-HandOut, R-Spawn, R-SharedState
 
 **A-spawn-callback-quiet-view** ✅ R-Spawn: a non-portable callback capturing a view, handed beside the handle a callee writes (value 9)
 
@@ -9124,6 +9140,10 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 **A-spawn-mut-handed-after** ✅ R-spawn-mut-handed-late's neighbour
 
 **R-spawn-mut-handed-late** ❌ R-Spawn
+
+**R-spawn-payload-borrow-into-written-region** ❌ R-Spawn: a borrow held in a handle's payload that points into the region the callee writes is refused
+
+**A-spawn-payload-borrow-of-local** ✅ R-Spawn: a borrow held in a handle's payload that points at a local is not handed at the written region (value 9)
 
 **R-spawn-repointed-struct-field** ❌ R-Spawn: a task installs a handler over the struct's `r` field; `main` re-points the field at `b` after the hand-over, so the handler's write lands on `b`, which a grandchild task reads
 
@@ -9259,9 +9279,9 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **R-frozen-shared-state-held-mut-reborrow** ❌ R-Loan, W-Type: R-frozen-state-held-mut-reborrow in a `shared` handler's clause
 
-**R-frozen-shared-state-reborrow** ❌ R-SharedState: R-frozen-shared-state-written-through-field with the op's result reborrowed before another clause writes `self.m`: `peek` borrows the `mut` field `self.m`, a cell no `shared` clause borrows
+**R-frozen-shared-state-reborrow** ❌ R-SharedState, R-HandOut: R-frozen-shared-state-written-through-field with the op's result reborrowed before another clause writes `self.m`: `peek` borrows the `mut` field `self.m`, a cell no `shared` clause borrows
 
-**R-frozen-shared-state-written-through-field** ❌ R-SharedState: a `shared` handler's op result `&self.m` read after another of its clauses wrote `self.m`: `peek` borrows the `mut` field `self.m`, a cell no `shared` clause borrows
+**R-frozen-shared-state-written-through-field** ❌ R-SharedState, R-HandOut: a `shared` handler's op result `&self.m` read after another of its clauses wrote `self.m`: `peek` borrows the `mut` field `self.m`, a cell no `shared` clause borrows
 
 **A-frozen-sibling-field-written** ✅ value 6: a write of `s.b` while `w = &s.a` is live meets no loan of `s.a`, and the frozen-referent monitor sees a write of another slot (decision 6500)
 
@@ -9269,15 +9289,15 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **R-frozen-span-store-under-borrow** ❌ R-Loan: a byte stored through a `slice_mut` span of `b` while a shared borrow of `b` is live; a store through a span writes the place holding its `Bytes`
 
-**R-frozen-state-borrow-ordered-against-entry** ❌ R-Par, W-Type, R-Loan: two `par` branches share a handler instance `h`; branch 0 takes `p = h.peek()`, `&*self.r` made in the clause, while branch 1 enters `tick` and then writes `x` through `w = h.get()`; after the join, `*p` reads
+**R-frozen-state-borrow-ordered-against-entry** ❌ R-HandOut, R-Par, W-Type, R-Loan: two `par` branches share a handler instance `h`; branch 0 takes `p = h.peek()`, `&*self.r` made in the clause, while branch 1 enters `tick` and then writes `x` through `w = h.get()`; after the join, `*p` reads
 
-**R-frozen-state-borrow-ordered-against-entry-outside-mut** ❌ R-Par, R-Loan: R-frozen-state-borrow-ordered-against-entry with `x` written through an `&mut x` taken before the `with` rather than through an op result of `h`
+**R-frozen-state-borrow-ordered-against-entry-outside-mut** ❌ R-HandOut, R-Par, R-Loan: R-frozen-state-borrow-ordered-against-entry with `x` written through an `&mut x` taken before the `with` rather than through an op result of `h`
 
 **R-frozen-state-excl-finally-own-field** ❌ R-Loan: R-frozen-state-shared-finally-own-field under an exclusive receiver
 
-**R-frozen-state-four-instances** ❌ R-Loan: R-frozen-state-three-instances through four instances' states (`d = S(c.get())`)
+**R-frozen-state-four-instances** ❌ R-HandOut, R-Loan: R-frozen-state-three-instances through four instances' states (`d = S(c.get())`)
 
-**R-frozen-state-fresh-reborrow-of-stale-borrow** ❌ R-Loan, W-Type, R-SharedState: `q = s.peek()` of a `shared` `s` holding `&*g`, `g` lent through a `shared` `e`'s state; after `s.noop()` and `w = e.get()`, `p = &**q`, then `*w = 5`, then `*p`
+**R-frozen-state-fresh-reborrow-of-stale-borrow** ❌ R-HandOut, R-Loan, W-Type, R-SharedState: `q = s.peek()` of a `shared` `s` holding `&*g`, `g` lent through a `shared` `e`'s state; after `s.noop()` and `w = e.get()`, `p = &**q`, then `*w = 5`, then `*p`
 
 **R-frozen-state-held-mut-reborrow** ❌ R-Loan: in one clause, a shared reborrow `s = &*self.r` through the `&mut n` a field of the handler's state holds, read after a write through `*self.r`
 
@@ -9289,59 +9309,35 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **R-frozen-state-held-shared-borrow** ❌ R-Loan: `g`'s state holds `&x`, made outside it; `p = g.peek()` lends `&*self.r`, a clause of `g` is entered, `x` is written, and `*p` reads it
 
-**A-frozen-state-inner-instance-other-clause** ✅ value 2: `h.bump(); let p = h.peek(); *p` with an exclusive `h` lending `&*self.m`, inside a `with` of a second instance `o` of the same handler: the result is taken after the other clause writes
+**R-frozen-state-inner-instance-other-clause** ❌ R-HandOut, R-Loan: the former A-frozen-state-inner-instance-other-clause, `p = h.peek(); h.bump(); *p` under an outer instance `o`
 
-**R-frozen-state-inner-instance-other-clause** ❌ R-Loan: the former A-frozen-state-inner-instance-other-clause, `p = h.peek(); h.bump(); *p` under an outer instance `o`
+**R-frozen-state-op-result-mut-in-rc** ❌ R-HandOut, W-Type: an op result `&mut self.x` of an exclusive instance stored in an `Rc`, written and read through `w = &b` (the loan audit's p42)
 
-**R-frozen-state-op-result-mut-in-rc** ❌ W-Type: an op result `&mut self.x` of an exclusive instance stored in an `Rc`, written and read through `w = &b` (the loan audit's p42)
+**R-frozen-state-op-results-callee** ❌ R-HandOut, R-Loan: R-frozen-state-op-results-written-between in a function given the capability, `f[h: Rd]()`: `w = h.get()`, `p = h.peek()`, `*w = 5`, then `**p`
 
-**A-frozen-state-op-results-after-last-use** ✅ value 5: R-frozen-state-op-results-unread's neighbour, the shared result taken after the `&mut` result's last use: `w = h.get()`, `*w = 5`, then `p = h.peek()` and `**p`
+**R-frozen-state-op-results-closure** ❌ R-HandOut, R-Loan: R-frozen-state-op-results-written-between in a closure capturing the capability `h`: `w = h.get()`, `p = h.peek()`, `*w = 5`, then `**p`
 
-**R-frozen-state-op-results-callee** ❌ R-Loan: R-frozen-state-op-results-written-between in a function given the capability, `f[h: Rd]()`: `w = h.get()`, `p = h.peek()`, `*w = 5`, then `**p`
+**R-frozen-state-op-results-inner-instance** ❌ R-HandOut, R-Loan: a second instance `g = S(h.get())` holds an `&mut` reborrowed from `h`'s state; `w = g.get()` and `p = h.peek()` both reach `x`, and `**p` is read after `*w = 5`
 
-**A-frozen-state-op-results-callee-read-first** ✅ value 1: R-frozen-state-op-results-callee's neighbour, `f[h: Rd]()` reading `p = h.peek()` before taking and writing `w = h.get()`
+**R-frozen-state-op-results-option** ❌ R-HandOut, R-Loan: R-frozen-state-op-results-written-between with the shared result in an `Option`: `p = h.peeko()` (`Some(&self.m)`, `-> Option<&&mut Int>`), read by a `match` after `*w = 5`
 
-**R-frozen-state-op-results-closure** ❌ R-Loan: R-frozen-state-op-results-written-between in a closure capturing the capability `h`: `w = h.get()`, `p = h.peek()`, `*w = 5`, then `**p`
+**R-frozen-state-op-results-rc-state** ❌ R-HandOut, R-Loan, W-Type: R-frozen-state-op-results-written-between with the `&mut x` held in an `Rc` in the state: `peek() { &self.m }` (`-> &Rc[heap] &mut Int`), `get() { &mut **self.m }`, `***p` read after `*w = 5`
 
-**A-frozen-state-op-results-closure-read-first** ✅ value 1: R-frozen-state-op-results-closure's neighbour, the closure reading `p = h.peek()` before taking and writing `w = h.get()`
+**R-frozen-state-op-results-same-op-twice** ❌ R-HandOut, R-Loan: one op performed twice: `w = h.get()`, then `w1 = h.get()` and `p = &*w1`, then `*w = 5` and `*p`
 
-**A-frozen-state-op-results-field-written-beside** ✅ value 1: an instance's state holds `&mut s.a`; `p = h.peek()` (`&self.m`) is live while `s.b`, beside the field it reborrows, is written, then `**p` read
+**R-frozen-state-op-results-shared-receiver** ❌ R-HandOut, R-Loan, W-Type, R-SharedState: R-frozen-state-op-results-written-between under a `shared` receiver: `p = h.peek()` ends nothing (R-Loan clause 4), but `**p` is read after `*w = 5`
 
-**R-frozen-state-op-results-inner-instance** ❌ R-Loan: a second instance `g = S(h.get())` holds an `&mut` reborrowed from `h`'s state; `w = g.get()` and `p = h.peek()` both reach `x`, and `**p` is read after `*w = 5`
+**R-frozen-state-op-results-three-fields** ❌ R-HandOut, R-Loan: R-frozen-state-op-results-two-fields with a third `&mut` field, `P3 { a: &mut x, b: &mut y, c: &mut z }`; `*p` is read after `*w = 5`
 
-**A-frozen-state-op-results-inner-instance-after** ✅ value 5: R-frozen-state-op-results-inner-instance's neighbour, `p = h.peek()` taken after the `with` of `g = S(h.get())` ends
+**R-frozen-state-op-results-two-fields** ❌ R-HandOut, R-Loan: an instance whose state holds two `&mut`s, `P2 { a: &mut x, b: &mut y }`; `w = h.get()` (`&mut *self.m.a`) and `p = h.peekd()` (`&*self.m.a`) both reach `x`, and `*p` is read after `*w = 5`
 
-**A-frozen-state-op-results-mut-of-mut-written** ✅ value 1: `p = h.peek()` (`&self.m`) read, then `q = h.pm()` (`&mut self.m`, an `&mut &mut Int`) taken and `**q = 5` written
+**R-frozen-state-op-results-unread** ❌ R-HandOut, R-Loan: R-frozen-state-op-results-written-between with `p` never read after the write: `w = h.get()`, `p = h.peek()`, `*w = 5`
 
-**R-frozen-state-op-results-option** ❌ R-Loan: R-frozen-state-op-results-written-between with the shared result in an `Option`: `p = h.peeko()` (`Some(&self.m)`, `-> Option<&&mut Int>`), read by a `match` after `*w = 5`
+**R-frozen-state-op-results-written-between** ❌ R-HandOut, R-Loan: R-frozen-state-reborrow-through-state-borrow with `s = &**p` taken after `*w = 5`: two results of one instance, `w = h.get()` (`&mut *self.m`) and `p = h.peek()` (`&self.m`), meet in the caller as two borrows of its state do (decision 7354)
 
-**A-frozen-state-op-results-option-after-last-use** ✅ value 5: R-frozen-state-op-results-option's neighbour, `p = h.peeko()` taken after the last use of `w = h.get()`
+**R-frozen-state-other-instance-entered** ❌ R-HandOut, R-Loan: `w = h.get()` and `p = h.peek()`, both lent through `h`'s state; a clause of a second instance `o` of the same handler is entered, then `*w = 5` writes `x` and `*p` reads it
 
-**R-frozen-state-op-results-rc-state** ❌ R-Loan, W-Type: R-frozen-state-op-results-written-between with the `&mut x` held in an `Rc` in the state: `peek() { &self.m }` (`-> &Rc[heap] &mut Int`), `get() { &mut **self.m }`, `***p` read after `*w = 5`
-
-**A-frozen-state-op-results-read-first** ✅ value 1: R-frozen-state-op-results-written-between's neighbour, the shared result read before the `&mut` result is taken: `p = h.peek()`, `v = **p`, then `w = h.get()` and `*w = 5`
-
-**R-frozen-state-op-results-same-op-twice** ❌ R-Loan: one op performed twice: `w = h.get()`, then `w1 = h.get()` and `p = &*w1`, then `*w = 5` and `*p`
-
-**A-frozen-state-op-results-same-op-twice-after** ✅ value 5: R-frozen-state-op-results-same-op-twice's neighbour, the second `h.get()` taken after the first result's last use
-
-**R-frozen-state-op-results-shared-receiver** ❌ R-Loan, W-Type, R-SharedState: R-frozen-state-op-results-written-between under a `shared` receiver: `p = h.peek()` ends nothing (R-Loan clause 4), but `**p` is read after `*w = 5`
-
-**R-frozen-state-op-results-three-fields** ❌ R-Loan: R-frozen-state-op-results-two-fields with a third `&mut` field, `P3 { a: &mut x, b: &mut y, c: &mut z }`; `*p` is read after `*w = 5`
-
-**A-frozen-state-op-results-three-fields-read-first** ✅ value 1: R-frozen-state-op-results-three-fields's neighbour, `p = h.peekd()` read before `w = h.get()` is taken and written
-
-**R-frozen-state-op-results-two-fields** ❌ R-Loan: an instance whose state holds two `&mut`s, `P2 { a: &mut x, b: &mut y }`; `w = h.get()` (`&mut *self.m.a`) and `p = h.peekd()` (`&*self.m.a`) both reach `x`, and `*p` is read after `*w = 5`
-
-**A-frozen-state-op-results-two-fields-read-first** ✅ value 1: R-frozen-state-op-results-two-fields's neighbour, `p = h.peekd()` read before `w = h.get()` is taken and written
-
-**R-frozen-state-op-results-unread** ❌ R-Loan: R-frozen-state-op-results-written-between with `p` never read after the write: `w = h.get()`, `p = h.peek()`, `*w = 5`
-
-**R-frozen-state-op-results-written-between** ❌ R-Loan: R-frozen-state-reborrow-through-state-borrow with `s = &**p` taken after `*w = 5`: two results of one instance, `w = h.get()` (`&mut *self.m`) and `p = h.peek()` (`&self.m`), meet in the caller as two borrows of its state do (decision 7354)
-
-**R-frozen-state-other-instance-entered** ❌ R-Loan: `w = h.get()` and `p = h.peek()`, both lent through `h`'s state; a clause of a second instance `o` of the same handler is entered, then `*w = 5` writes `x` and `*p` reads it
-
-**R-frozen-state-other-instance-entered-direct-write** ❌ R-Loan: R-frozen-state-other-instance-entered with `x` written directly rather than through an op result of `h`
+**R-frozen-state-other-instance-entered-direct-write** ❌ R-HandOut, R-Loan: R-frozen-state-other-instance-entered with `x` written directly rather than through an op result of `h`
 
 **R-frozen-state-own-field-shared-receiver** ❌ R-Loan, R-SharedState: R-frozen-state-own-field-written-in-clause under a `shared` receiver
 
@@ -9349,11 +9345,11 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **R-frozen-state-own-field-written-in-clause** ❌ R-Loan: in a clause of an exclusive handler, `p = &self.x`, then `self.x = 5`, then `*p`
 
-**R-frozen-state-reborrow-through-state-borrow** ❌ R-Loan: `p = h.peek()` lends `&self.m`, a borrow of `h`'s state, which holds the `&mut x`; `s = &**p` reborrows `x` through it, `*w = 5` writes `x` through `w = h.get()`, and `*s` reads it
+**R-frozen-state-reborrow-through-state-borrow** ❌ R-HandOut, R-Loan: `p = h.peek()` lends `&self.m`, a borrow of `h`'s state, which holds the `&mut x`; `s = &**p` reborrows `x` through it, `*w = 5` writes `x` through `w = h.get()`, and `*s` reads it
 
-**R-frozen-state-reborrow-through-state-borrow-direct-write** ❌ R-Loan: R-frozen-state-reborrow-through-state-borrow with `x` written directly rather than through `w = h.get()`
+**R-frozen-state-reborrow-through-state-borrow-direct-write** ❌ R-HandOut, R-Loan: R-frozen-state-reborrow-through-state-borrow with `x` written directly rather than through `w = h.get()`
 
-**R-frozen-state-reborrowed-mut-in-rc** ❌ W-Type: R-frozen-rc-reborrowed-mut-in-rc with the stored `&mut` an op result, reborrowed in the clause through the `&mut n` the handler's state holds
+**R-frozen-state-reborrowed-mut-in-rc** ❌ R-HandOut, W-Type: R-frozen-rc-reborrowed-mut-in-rc with the stored `&mut` an op result, reborrowed in the clause through the `&mut n` the handler's state holds
 
 **R-frozen-state-shared-clause-callee** ❌ R-Loan, R-SharedState: R-frozen-state-own-field-shared-receiver with the borrow lent back by a function
 
@@ -9363,31 +9359,23 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **R-frozen-state-shared-finally-own-field** ❌ R-Loan: a `shared` handler's `finally` borrows its `mut` field, writes it and reads the borrow
 
-**R-frozen-state-shared-holds-op-result** ❌ R-Loan: a `shared` instance's state holds an exclusive instance's op result `&mut self.x` and lends `&*self.h`; the op result is written under the lent borrow
+**R-frozen-state-shared-holds-op-result** ❌ R-HandOut, R-Loan: a `shared` instance's state holds an exclusive instance's op result `&mut self.x` and lends `&*self.h`; the op result is written under the lent borrow
 
-**R-frozen-state-shared-lends-op-result** ❌ R-Loan: decision 7968's witness: a `shared` instance holds an exclusive instance's op result `&mut *self.h` and lends `&*self.h`; the op result is written under the lent borrow
+**R-frozen-state-shared-lends-op-result** ❌ R-HandOut, R-Loan: decision 7968's witness: a `shared` instance holds an exclusive instance's op result `&mut *self.h` and lends `&*self.h`; the op result is written under the lent borrow
 
-**R-frozen-state-shared-lends-op-result-param** ❌ R-Loan: R-frozen-state-shared-lends-op-result with the `&mut` a parameter, written through the parameter
+**R-frozen-state-shared-lends-op-result-param** ❌ R-HandOut, R-Loan: R-frozen-state-shared-lends-op-result with the `&mut` a parameter, written through the parameter
 
-**R-frozen-state-shared-receiver-stale-write** ❌ W-Type: a `shared` `c` holding `&mut n` lends `p = c.peek()` (`&*self.h`), then `c.set()` writes `*self.h = 5`, then `*p`
+**R-frozen-state-shared-receiver-stale-write** ❌ W-Type, R-HandOut: a `shared` `c` holding `&mut n` lends `p = c.peek()` (`&*self.h`), then `c.set()` writes `*self.h = 5`, then `*p`
 
-**R-frozen-state-three-instances** ❌ R-Loan: `c = S(b.get())`, `b = H(a.get())`, `a = H(&mut x)`: `w = c.put()` and `p = c.peek()` reborrow `x` through three instances' states; `*w = 5`, then `*p`
+**R-frozen-state-three-instances** ❌ R-HandOut, R-Loan: `c = S(b.get())`, `b = H(a.get())`, `a = H(&mut x)`: `w = c.put()` and `p = c.peek()` reborrow `x` through three instances' states; `*w = 5`, then `*p`
 
-**R-frozen-state-three-instances-direct-write** ❌ R-Loan: `p = c.peek()` reborrows `x` through three instances' states (`c = S(b.get())`, `b = H(a.get())`, `a = H(&mut x)`); `x = 5`, then `*p`
+**R-frozen-state-three-instances-direct-write** ❌ R-HandOut, R-Loan: `p = c.peek()` reborrows `x` through three instances' states (`c = S(b.get())`, `b = H(a.get())`, `a = H(&mut x)`); `x = 5`, then `*p`
 
-**A-frozen-state-three-instances-read-first** ✅ value 1: R-frozen-state-three-instances-direct-write with `*p` read before `x = 5`
+**R-frozen-state-two-instances-first** ❌ R-HandOut, R-Loan: the former A-frozen-state-two-instances-first, `g = G(h.peek())`, `p = g.look(); h.bump(); *p`
 
-**A-frozen-state-three-instances-written-before** ✅ value 5: `*w = 5` through three instances' states, then `p = c.peek()` and `*p`
+**R-frozen-state-two-instances-through** ❌ R-HandOut, R-Loan: the former A-frozen-state-two-instances-through, `g = S(h.get())`, `p = g.peek(); g.bump(); *p`
 
-**A-frozen-state-two-instances-first** ✅ value 2: `h.bump()` before `g = G(h.peek())`, then `p = g.look(); *p`: `g`'s state holds the `&x` that `h.peek()` lent through `h`'s state
-
-**R-frozen-state-two-instances-first** ❌ R-Loan: the former A-frozen-state-two-instances-first, `g = G(h.peek())`, `p = g.look(); h.bump(); *p`
-
-**A-frozen-state-two-instances-through** ✅ value 2: `g`'s state holds the `&mut x` that `h.get()` lent through `h`'s state; `g.bump()` writes `*self.r`, then `p = g.peek()` lends `&*self.r` and `*p` reads it
-
-**R-frozen-state-two-instances-through** ❌ R-Loan: the former A-frozen-state-two-instances-through, `g = S(h.get())`, `p = g.peek(); g.bump(); *p`
-
-**R-frozen-state-two-instances-write-between** ❌ R-Loan: `g = S(h.get())` holds an `&mut x` lent through `h`'s state; `w = g.put()` and `p = g.peek()` reborrow `x` through both instances' states, `*w = 5` writes it and `*p` reads it
+**R-frozen-state-two-instances-write-between** ❌ R-HandOut, R-Loan: `g = S(h.get())` holds an `&mut x` lent through `h`'s state; `w = g.put()` and `p = g.peek()` reborrow `x` through both instances' states, `*w = 5` writes it and `*p` reads it
 
 **R-frozen-view-home-moved-read-whole** ❌ R-Escape: R-frozen-home-moved-read-whole with a vector stored through an array's mutable view: the store finds the view's home gone and stamps the objects that still hold the array in place
 
@@ -9417,7 +9405,7 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **A-handle-mut-closure-assign-payload-in-place** ✅ value 5: R-handle-mut-closure-assign-then-write with the `Int` in the payload, written in place, `(*x.h).v = 5`
 
-**R-handle-mut-closure-assign-then-write** ❌ W-Type, R-Spawn: `f(x: S)` runs a closure assigning `x.h = x.h`, then writes through the `&mut` the `Rc` payload `x.h` reaches holds and reads it (mutant 14442)
+**R-handle-mut-closure-assign-then-write** ❌ W-Type: `f(x: S)` runs a closure assigning `x.h = x.h`, then writes through the `&mut` the `Rc` payload `x.h` reaches holds and reads it (mutant 14442)
 
 **R-handle-mut-closure-copies-state-mut** ❌ W-Type: a closure handed on in a clause copies the `&mut` out of the payload of the `Rc` its state holds, `q = (*self.h).r`, and writes through the copy; the clause reads through `self.h` after (WriteHunt finding 3)
 
@@ -9463,15 +9451,15 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **R-handle-mut-frozen-rc-reborrowed-mut-written-before** ❌ W-Type: R-frozen-rc-reborrowed-mut-holder's former neighbour, `n` written through the stored reborrow before the shared borrow of its holder, which nothing observes: rejected all the same
 
-**R-handle-mut-frozen-shared-state-field-borrow-other-clause** ❌ W-Type, R-SharedState: a `shared` handler's op lends `&self.m`, a borrow of its state holding the `&mut x`; another clause writes `*self.m`, then `**p` reads through the lent borrow, which nothing observes: rejected all the same
+**R-handle-mut-frozen-shared-state-field-borrow-other-clause** ❌ W-Type, R-SharedState, R-HandOut: a `shared` handler's op lends `&self.m`, a borrow of its state holding the `&mut x`; another clause writes `*self.m`, then `**p` reads through the lent borrow, which nothing observes: rejected all the same
 
-**R-handle-mut-frozen-state-op-results-rc-state-read-first** ❌ W-Type: R-frozen-state-op-results-rc-state's former neighbour, `***p` read before `w = h.get()` is taken and written, which nothing observes: rejected all the same
+**R-handle-mut-frozen-state-op-results-rc-state-read-first** ❌ R-HandOut, W-Type: R-frozen-state-op-results-rc-state's former neighbour, `***p` read before `w = h.get()` is taken and written, which nothing observes: rejected all the same
 
-**R-handle-mut-frozen-state-op-results-shared-receiver-borrow-argument** ❌ W-Type, R-Loan, R-SharedState: A-frozen-state-op-results-shared-receiver-read with the shared result taken by an op borrowing an argument, `p = h.peeka(&z)`, while `w = h.get()` is live, which nothing observes: rejected all the same
+**R-handle-mut-frozen-state-op-results-shared-receiver-borrow-argument** ❌ R-HandOut, W-Type, R-Loan, R-SharedState: A-frozen-state-op-results-shared-receiver-read with the shared result taken by an op borrowing an argument, `p = h.peeka(&z)`, while `w = h.get()` is live, which nothing observes: rejected all the same
 
-**R-handle-mut-frozen-state-op-results-shared-receiver-int-field** ❌ W-Type, R-Loan, R-SharedState: under a `shared` receiver whose state `P { a: &mut x, n: 2 }` holds an `&mut` beside an `Int`, `p = h.peekn()` (`&self.m.n`) is live while `w = h.get()` (`&mut *self.m.a`) writes `x`, then `*p` read, which nothing observes: rejected all the same
+**R-handle-mut-frozen-state-op-results-shared-receiver-int-field** ❌ R-HandOut, W-Type, R-Loan, R-SharedState: under a `shared` receiver whose state `P { a: &mut x, n: 2 }` holds an `&mut` beside an `Int`, `p = h.peekn()` (`&self.m.n`) is live while `w = h.get()` (`&mut *self.m.a`) writes `x`, then `*p` read, which nothing observes: rejected all the same
 
-**R-handle-mut-frozen-state-op-results-shared-receiver-read** ❌ W-Type, R-Loan, R-SharedState: R-frozen-state-op-results-shared-receiver's former neighbour, `**p` read before `*w = 5`, with `w = h.get()` taken first, which nothing observes: rejected all the same
+**R-handle-mut-frozen-state-op-results-shared-receiver-read** ❌ R-HandOut, W-Type, R-Loan, R-SharedState: R-frozen-state-op-results-shared-receiver's former neighbour, `**p` read before `*w = 5`, with `w = h.get()` taken first, which nothing observes: rejected all the same
 
 **R-handle-mut-gen-get-copy-out** ❌ W-Type, R-Loan: `gen_get` copies a `C { r: &mut n }` out of a `Gen` node, twice: `s` reborrows the first copy's `&mut` and the second writes beside it (hunt d01)
 
@@ -9495,9 +9483,9 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **R-handle-mut-loan-handle-rc-callee-getrandom-read-before** ❌ W-Type: R-loan-handle-rc-callee-getrandom's former neighbour, the bytes read through `h` before `op_getrandom` writes them (decision 7195), which nothing observes: rejected all the same
 
-**R-handle-mut-loan-handle-rc-callee-poke-read-holder** ❌ W-Type, R-Spawn: R-model-frozen-ref-callee-poke-read's former neighbour, the caller reads through the holder `b` itself after `poke(&b)`, which nothing observes: rejected all the same
+**R-handle-mut-loan-handle-rc-callee-poke-read-holder** ❌ W-Type: R-model-frozen-ref-callee-poke-read's former neighbour, the caller reads through the holder `b` itself after `poke(&b)`, which nothing observes: rejected all the same
 
-**R-handle-mut-loan-handle-rc-callee-read-before** ❌ W-Type, R-Spawn: R-loan-handle-rc-callee's former neighbour, a shared reborrow of `n` through the `Rc`'s `&mut`, read before the call given `&b`, which nothing observes: rejected all the same
+**R-handle-mut-loan-handle-rc-callee-read-before** ❌ W-Type: R-loan-handle-rc-callee's former neighbour, a shared reborrow of `n` through the `Rc`'s `&mut`, read before the call given `&b`, which nothing observes: rejected all the same
 
 **R-handle-mut-loan-handle-rc-closure-by-value-param** ❌ W-Type: a closure taking an `Rc` by value, whose payload holds `&mut n`, writes through it and reads it again (mutation triage of decision 6724: survivor calls.rs:2071 `check_closure`), which nothing observes: rejected all the same
 
@@ -9509,19 +9497,19 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **R-handle-mut-loan-handle-rc-read-before** ❌ W-Type: R-loan-handle-rc-write's former neighbour, a shared reborrow through the `&mut n` stored in the `Rc`, last used before the write through it, which nothing observes: rejected all the same
 
-**R-handle-mut-loan-received-closure-param-shared** ❌ W-Type, R-Spawn: R-loan-received-closure-param-exit's former neighbour with `x: & &Rc[heap] S2` and no read after (decision 7263), which nothing observes: rejected all the same
+**R-handle-mut-loan-received-closure-param-shared** ❌ W-Type: R-loan-received-closure-param-exit's former neighbour with `x: & &Rc[heap] S2` and no read after (decision 7263), which nothing observes: rejected all the same
 
 **R-handle-mut-loan-received-dyn-byval-rc-write-only** ❌ W-Type: R-loan-received-dyn-byval-rc's former neighbour, no read through `x.h` after the write (decision 7130), which nothing observes: rejected all the same
 
 **R-handle-mut-loan-received-finally-state-rc-read-first** ❌ W-Type: R-loan-received-finally-state-rc's former neighbour, the read through `self.h` made before the write (decision 7130), which nothing observes: rejected all the same
 
-**R-handle-mut-loan-received-fn-byval-rc-read-first** ❌ W-Type, R-Spawn: R-loan-received-fn-byval-rc's former neighbour, the read through `x.h` made before the write (decision 7130), which nothing observes: rejected all the same
+**R-handle-mut-loan-received-fn-byval-rc-read-first** ❌ W-Type: R-loan-received-fn-byval-rc's former neighbour, the read through `x.h` made before the write (decision 7130), which nothing observes: rejected all the same
 
 **R-handle-mut-loan-received-glue-field-read-first** ❌ W-Type: R-loan-received-glue-field-copy's former neighbour, the copy read before the write (decision 7264), which nothing observes: rejected all the same
 
 **R-handle-mut-loan-received-glue-rc-read-first** ❌ W-Type: R-loan-received-glue-rc's former neighbour, the read through `self.h` made before the write (decision 7130), which nothing observes: rejected all the same
 
-**R-handle-mut-loan-received-handle-child-made-inside** ❌ W-Type, R-Spawn: R-loan-received-handle-child-write's former neighbour, the write goes through an `Rc` `f` makes, not through `h` (decision 7250), which nothing observes: rejected all the same
+**R-handle-mut-loan-received-handle-child-made-inside** ❌ W-Type: R-loan-received-handle-child-write's former neighbour, the write goes through an `Rc` `f` makes, not through `h` (decision 7250), which nothing observes: rejected all the same
 
 **R-handle-mut-loan-received-handle-copy-byval-unobserved** ❌ W-Type: a function receiving by value a holder `SH { h: &Rc[heap] S2 }` writes through a copy of the `&mut` its handle's payload holds, and nothing reads through the holder after (decision 7299), which nothing observes: rejected all the same
 
@@ -9609,7 +9597,7 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **A-loan-delta-call** ✅ value 3: a clause hands its state's `&mut` and its row's capability, whose clauses write another place, to one call (R-Loan clause 27)
 
-**R-loan-delta-cell-lend** ❌ R-Loan clause 27's obligation for a field borrowing the state of an instance in `G`'s row
+**R-loan-delta-cell-lend** ❌ R-HandOut, R-Loan clause 27's obligation for a field borrowing the state of an instance in `G`'s row
 
 **A-loan-delta-fb-header** ✅ value 2: A-loan-delta-grow-buf with the `Buf` itself in a block of the `FixedBuffer` the clause grows it through (R-Loan clause 27)
 
@@ -9739,7 +9727,7 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **R-loan-handle-field-borrow-rc-call** ❌ W-Type: R-loan-handle-field-borrow-rc through a call result lending the borrow, `y = idr(&(*q).r)` (decision 7210)
 
-**R-loan-handle-field-borrow-rc-callee** ❌ W-Type, R-Spawn: R-loan-handle-field-borrow-rc's write made by a callee handed `&q` (decision 7210)
+**R-loan-handle-field-borrow-rc-callee** ❌ W-Type: R-loan-handle-field-borrow-rc's write made by a callee handed `&q` (decision 7210)
 
 **R-loan-handle-field-borrow-rc-clause** ❌ W-Type: R-loan-handle-field-borrow-rc's write made by a clause of an instance whose state borrows the handle (decision 7210)
 
@@ -9775,17 +9763,17 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **R-loan-handle-rc-box-write** ❌ R-Loan: `w = &n`, taken while the `Rc`'s payload holds `&mut n`, ends that `&mut`, so the write into the box beside it, through `h`, uses an ended loan (decisions 6721, 6722, 7184)
 
-**R-loan-handle-rc-callback-holder-write** ❌ W-Type, R-Spawn: a callback given `h: &Rc[heap] S2` writes through the payload's `&mut n`, then reads through `h` (hole 6724)
+**R-loan-handle-rc-callback-holder-write** ❌ W-Type: a callback given `h: &Rc[heap] S2` writes through the payload's `&mut n`, then reads through `h` (hole 6724)
 
-**R-loan-handle-rc-callee** ❌ R-Loan, W-Type, R-Spawn: a call given a shared borrow of an `Rc` whose payload holds `&mut n` writes `n`, ending a shared loan of `n` live across it (hole 6581)
+**R-loan-handle-rc-callee** ❌ R-Loan, W-Type: a call given a shared borrow of an `Rc` whose payload holds `&mut n` writes `n`, ending a shared loan of `n` live across it (hole 6581)
 
 **R-loan-handle-rc-callee-getrandom** ❌ W-Type: a callee given `h: &Rc[heap] S2` hands the payload's `&mut n` to `op_getrandom`, which writes the bytes, then borrows them again through `h` (R-Loan clause 15 at a device op's `&mut Bytes` operand, decision 7195)
 
-**R-loan-handle-rc-callee-holder-write** ❌ W-Type, R-Spawn: a callee given `h: &Rc[heap] S2` writes through the `&mut n` the payload holds, then reads through `h` (hole 6724, found by review)
+**R-loan-handle-rc-callee-holder-write** ❌ W-Type: a callee given `h: &Rc[heap] S2` writes through the `&mut n` the payload holds, then reads through `h` (hole 6724, found by review)
 
-**R-loan-handle-rc-callee-store-then-write** ❌ W-Type, R-Spawn: a callee stores `h: &Rc[heap] S2` through an `&mut` parameter, then writes through the payload's `&mut n` (hole 6724)
+**R-loan-handle-rc-callee-store-then-write** ❌ W-Type: a callee stores `h: &Rc[heap] S2` through an `&mut` parameter, then writes through the payload's `&mut n` (hole 6724)
 
-**R-loan-handle-rc-clause-holder-write** ❌ W-Type, R-Spawn: a clause given `h: &Rc[heap] S2` writes through the payload's `&mut n`, then reads through `h` (hole 6724)
+**R-loan-handle-rc-clause-holder-write** ❌ W-Type: a clause given `h: &Rc[heap] S2` writes through the payload's `&mut n`, then reads through `h` (hole 6724)
 
 **R-loan-handle-rc-clone-holder-write** ❌ W-Type: a write through the `&mut n` an `Rc` clone made through `w = &b` holds, then a read through `w` (hole 6723)
 
@@ -9929,21 +9917,21 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **A-loan-received-clause-mm-read-first** ✅ value 0: R-loan-received-clause-mm's neighbour, `**v` read before the write (decision 7130)
 
-**R-loan-received-clause-mut-rc-untouched** ❌ R-Spawn: A-loan-received-fn-mut-rc-untouched as a clause, accepted until R-Spawn clause 15 judged each position: `poke`'s view writes `heap` through the `Rc`, and `S2.r: &mut Int` is a position not naming `heap` holding a borrow, so `&mut rb`'s origins, which reach `b: Rc[heap] S2`, are handed apart from `heap` (a precision loss, race-free; decision 14623)
+**A-loan-received-clause-mut-rc-untouched** ✅ value 2: A-loan-received-fn-mut-rc-untouched as a clause, whose exit judges every stand-in below `x` as a function's does (decision 7147); refused by R-Spawn clause 15 from decision 14623, accepted again since `S2.r: &mut Int` points at an `Int`, which `b`'s `Rc[heap] S2` payload holds nowhere in place, so `heap` is not handed there (decision 14860)
 
 **R-loan-received-clause-mut-struct** ❌ R-Loan: a clause receiving `&mut S2` (`S2 { r: &mut Int }`) borrows `(*x).r` shared, writes through it, then reads through the borrow (hole 7133: G2)
 
 **A-loan-received-clause-mut-struct-read-first** ✅ value 0: R-loan-received-clause-mut-struct's neighbour, `**y` read before the write (decision 7130)
 
-**R-loan-received-clause-shared-rc** ❌ W-Type, R-Spawn: a clause receiving `& &Rc[heap] S2` writes through the `&mut` the `Rc` holds, then reads it through `**x` (hole 7133: G5)
+**R-loan-received-clause-shared-rc** ❌ W-Type: a clause receiving `& &Rc[heap] S2` writes through the `&mut` the `Rc` holds, then reads it through `**x` (hole 7133: G5)
 
-**R-loan-received-clause-shared-rc-read-only** ❌ R-Spawn: R-loan-received-clause-shared-rc's neighbour, the handle's `&mut` only read, accepted until R-Spawn clause 15 judged each position: the op's `S2.r: &mut Int` position holds a borrow and does not name the `heap` its view writes, so `&rb`'s origins, which reach `b: Rc[heap] S2`, are handed apart from it (a precision loss, race-free; decision 14623)
+**A-loan-received-clause-shared-rc-read-only** ✅ value 4: R-loan-received-clause-shared-rc's neighbour, the handle's `&mut` only read (decision 7130); refused by R-Spawn clause 15 from decision 14623, accepted again since the op's `S2.r: &mut Int` points at an `Int`, which `b`'s `Rc[heap] S2` payload holds nowhere in place (decision 14860)
 
 **A-loan-received-clause-stand-in-read** ✅ value 5: R-loan-received-clause-stand-in-stored's neighbour, the borrow of what `(*x).a` points to held in a clause local and stored nowhere (decision 7148)
 
 **R-loan-received-clause-stand-in-stored** ❌ R-Loan: a clause stores in `(*x).b` a borrow of what `(*x).a` points to, a stand-in below its `&mut` parameter's referent; the perform site then writes through `s.a` and reads `s.b` (hole, decision 7148)
 
-**R-loan-received-closure-cb-byval-rc** ❌ W-Type, R-Spawn: a closure handed to `app` receives by value an `S { h: &Rc[heap] S2 }`, writes through the `&mut` the `Rc` holds, then reads it through `x.h` (hole 7132: G4)
+**R-loan-received-closure-cb-byval-rc** ❌ W-Type: a closure handed to `app` receives by value an `S { h: &Rc[heap] S2 }`, writes through the `&mut` the `Rc` holds, then reads it through `x.h` (hole 7132: G4)
 
 **A-loan-received-closure-cb-byval-rc-read-first** ✅ value 0: R-loan-received-closure-cb-byval-rc's neighbour, the closure reads the `Int` the `Rc`'s payload holds through `x.h`, then writes it in place
 
@@ -9955,11 +9943,11 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **A-loan-received-closure-handed-shared-reader** ✅ value 0: a closure handed to `run0` hands `x: &Rc[heap] S2` on to `rdx`, which only reads through the `&mut` the payload holds; `f` reads through `x` after (decision 7340)
 
-**R-loan-received-closure-handed-shared-writer** ❌ W-Type, R-Spawn: A-loan-received-closure-handed-shared-reader with `rdx` writing through the `&mut` the payload holds; `f` reads through `x` after the closure ran (decision 7340)
+**R-loan-received-closure-handed-shared-writer** ❌ W-Type: A-loan-received-closure-handed-shared-reader with `rdx` writing through the `&mut` the payload holds; `f` reads through `x` after the closure ran (decision 7340)
 
-**R-loan-received-closure-param-exit** ❌ W-Type, R-Spawn: a closure literal handed to `app` takes `x: &mut &Rc[heap] S2` and writes through the `&mut` the `Rc` holds; `main` reads through `rb` after (decision 7263)
+**R-loan-received-closure-param-exit** ❌ W-Type: a closure literal handed to `app` takes `x: &mut &Rc[heap] S2` and writes through the `&mut` the `Rc` holds; `main` reads through `rb` after (decision 7263)
 
-**R-loan-received-closure-param-exit-body-read** ❌ W-Type, R-Spawn: R-loan-received-closure-param-exit's closure reads through `x` after its write; its body's report was the one R-Loan report of that loan, which its exit added no second report to (decisions 7269, 7339)
+**R-loan-received-closure-param-exit-body-read** ❌ W-Type: R-loan-received-closure-param-exit's closure reads through `x` after its write; its body's report was the one R-Loan report of that loan, which its exit added no second report to (decisions 7269, 7339)
 
 **R-loan-received-dyn-byval-rc** ❌ W-Type: a `dyn` literal receiving by value an `S { h: &Rc[heap] S2 }` writes through the `&mut` the `Rc` holds, then reads it through `x.h` (hole 7132: G4)
 
@@ -9979,7 +9967,7 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **A-loan-received-fn-byval-mm-read-first** ✅ value 0: R-loan-received-fn-byval-mm's neighbour, `**v` read before the write (decision 7130)
 
-**R-loan-received-fn-byval-rc** ❌ W-Type, R-Spawn: a function receiving by value an `S { h: &Rc[heap] S2 }` writes through the `&mut` the `Rc` holds, then reads it through the same shared `h` (hole 7132: G3)
+**R-loan-received-fn-byval-rc** ❌ W-Type: a function receiving by value an `S { h: &Rc[heap] S2 }` writes through the `&mut` the `Rc` holds, then reads it through the same shared `h` (hole 7132: G3)
 
 **R-loan-received-fn-byval-struct** ❌ R-Loan: a function receiving by value an `S { h: &mut S2 }` borrows `(*x.h).r` shared, writes through it, then reads through the borrow (hole 7132: G3)
 
@@ -9993,15 +9981,15 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **A-loan-received-fn-mmm-read-only** ✅ value 4: R-loan-received-fn-mmm's neighbour, the `&mut` chain only read (decision 7130)
 
-**R-loan-received-fn-mut-rc** ❌ W-Type, R-Spawn: a function receiving `&mut &Rc[heap] S2` writes through the `&mut` the `Rc` holds, then reads it through the same `*x` (hole 7132: G3)
+**R-loan-received-fn-mut-rc** ❌ W-Type: a function receiving `&mut &Rc[heap] S2` writes through the `&mut` the `Rc` holds, then reads it through the same `*x` (hole 7132: G3)
 
 **A-loan-received-fn-mut-rc-read-only** ✅ value 4: R-loan-received-fn-mut-rc's neighbour, the handle's `&mut` only read (decision 7147)
 
 **A-loan-received-fn-mut-rc-untouched** ✅ value 0: a function that only declares `x: &mut &Rc[heap] S2` stores nothing through `x`; its entry took a loan of the shared position below it, the caller's own borrow `&b`, until decision 7770 deleted entry loans of shared positions (decision 7147)
 
-**R-loan-received-fn-mut-rc-written** ❌ W-Type, R-Spawn: A-loan-received-fn-mut-rc-untouched whose `f` writes through the `&mut` the `Rc` holds and reads nothing after; `main` reads through `rb` after the call (decision 7147)
+**R-loan-received-fn-mut-rc-written** ❌ W-Type: A-loan-received-fn-mut-rc-untouched whose `f` writes through the `&mut` the `Rc` holds and reads nothing after; `main` reads through `rb` after the call (decision 7147)
 
-**R-loan-received-fn-shared-rc** ❌ W-Type, R-Spawn: a function receiving `& &Rc[heap] S2` writes through the `&mut` the `Rc` holds, then reads it through `**x` (hole 7132: G3)
+**R-loan-received-fn-shared-rc** ❌ W-Type: a function receiving `& &Rc[heap] S2` writes through the `&mut` the `Rc` holds, then reads it through `**x` (hole 7132: G3)
 
 **A-loan-received-fn-shared-rc-handed-untouched** ✅ value 0: a function receiving `x: & &Rc[heap] S2` hands it on to a callee of the same signature that does nothing; the hand-on ended the entry loan of `**x` (R-Loan clause 15), which `f`'s caller ended itself as it handed `&rb` on (decision 7147), until decision 7770 deleted entry loans of shared positions
 
@@ -10037,19 +10025,19 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **R-loan-received-glue-rc** ❌ W-Type: drop glue writes through the `&mut` an `Rc` reached by its field `h: &Rc[heap] S2` holds, then reads it through `self.h` (hole 7134: G7)
 
-**R-loan-received-handle-byname-caller** ❌ W-Type, R-Spawn: a closure handed on receives `&mut &Rc[heap] S2` and calls by name a closure writing through it, reading nothing after; its caller reads through `rb` after (hole 7250)
+**R-loan-received-handle-byname-caller** ❌ W-Type: a closure handed on receives `&mut &Rc[heap] S2` and calls by name a closure writing through it, reading nothing after; its caller reads through `rb` after (hole 7250)
 
-**R-loan-received-handle-capture-reborrow-write** ❌ W-Type, R-Spawn: in a closure, a shared reborrow `&*q` of a captured copy of the `&mut` an `&Rc[heap] S2` parameter's payload holds, read after a write spelled through the handle (found by mutation: `handle_reach`'s filter, decision 7335)
+**R-loan-received-handle-capture-reborrow-write** ❌ W-Type: in a closure, a shared reborrow `&*q` of a captured copy of the `&mut` an `&Rc[heap] S2` parameter's payload holds, read after a write spelled through the handle (found by mutation: `handle_reach`'s filter, decision 7335)
 
-**R-loan-received-handle-child-caller** ❌ W-Type, R-Spawn: a function receiving `&mut &Rc[heap] S2` calls a closure writing through it and reads nothing after; its caller reads through its own `rb` after the call (hole 7250)
+**R-loan-received-handle-child-caller** ❌ W-Type: a function receiving `&mut &Rc[heap] S2` calls a closure writing through it and reads nothing after; its caller reads through its own `rb` after the call (hole 7250)
 
-**R-loan-received-handle-child-local-ref** ❌ W-Type, R-Spawn: R-loan-received-handle-child-write with the closure and a `&Ref[r] S2` parameter (hole 7250)
+**R-loan-received-handle-child-local-ref** ❌ W-Type: R-loan-received-handle-child-write with the closure and a `&Ref[r] S2` parameter (hole 7250)
 
-**R-loan-received-handle-child-nested** ❌ W-Type, R-Spawn: a closure handed on receives `& &Rc[heap] S2` and calls a closure whose own closure writes through it, then reads it after the call (hole 7250)
+**R-loan-received-handle-child-nested** ❌ W-Type: a closure handed on receives `& &Rc[heap] S2` and calls a closure whose own closure writes through it, then reads it after the call (hole 7250)
 
-**R-loan-received-handle-child-write** ❌ W-Type, R-Spawn: a closure `f` calls writes through the `&mut` a function's `&Rc[heap] S2` parameter reaches, and the function reads it after the call (hole 7250, found by mutation: mutant 61180)
+**R-loan-received-handle-child-write** ❌ W-Type: a closure `f` calls writes through the `&mut` a function's `&Rc[heap] S2` parameter reaches, and the function reads it after the call (hole 7250, found by mutation: mutant 61180)
 
-**R-loan-received-handle-child-write-only** ❌ W-Type, R-Spawn: R-loan-received-handle-child-write with the read before the closure's call, where R-Loan's report was the child holding the loan its own start ended (precision boundary of decision 7250)
+**R-loan-received-handle-child-write-only** ❌ W-Type: R-loan-received-handle-child-write with the read before the closure's call, where R-Loan's report was the child holding the loan its own start ended (precision boundary of decision 7250)
 
 **R-loan-received-handle-copy-array-replace** ❌ W-Type: a closure `f` calls copies the `&mut` an `&Rc[heap] S2` parameter's payload holds, to an `Array[1] Int`, and writes an element through the copy with `array_replace(&mut *q, 0usize, 5)`; the function reads the element through the parameter after the call (hole 7330)
 
@@ -10059,7 +10047,7 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **R-loan-received-handle-copy-child-holder** ❌ W-Type: a closure `f` calls hands a struct holding the `&mut` an `&Rc[heap] S2` parameter's payload holds, by value, to a callee that writes through it; the function reads through the parameter after the call (hole 7299)
 
-**R-loan-received-handle-copy-clause** ❌ W-Type, R-Spawn: a clause copies the `&mut` its `&Rc[heap] S2` parameter's payload holds and writes through the copy, then reads through the parameter (hole 7299)
+**R-loan-received-handle-copy-clause** ❌ W-Type: a clause copies the `&mut` its `&Rc[heap] S2` parameter's payload holds and writes through the copy, then reads through the parameter (hole 7299)
 
 **R-loan-received-handle-copy-dyn** ❌ W-Type: a `dyn` literal copies the `&mut` its `&Rc[heap] S2` parameter's payload holds and writes through the copy, then reads through the parameter (hole 7299)
 
@@ -10097,9 +10085,9 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **R-loan-received-handle-copy-write** ❌ W-Type: an `&mut` copied out of the payload of an `Rc` a function receives as `&Rc[heap] S2` is written, then read through the parameter (hole 7299, finding 7293)
 
-**R-loan-received-handle-handed-gen** ❌ W-Type, R-Spawn: a closure writing through a `&Gen[r] S2` parameter's `&mut` is handed to a callee that calls it, then the function reads through the parameter (hole 7250)
+**R-loan-received-handle-handed-gen** ❌ W-Type: a closure writing through a `&Gen[r] S2` parameter's `&mut` is handed to a callee that calls it, then the function reads through the parameter (hole 7250)
 
-**R-loan-received-handle-op-callback** ❌ W-Type, R-Spawn: a clause receiving a by-value `SR { h: &Rc[heap] S2 }` hands an op a callback writing through `(*x.h).r`, then reads it (hole 7250)
+**R-loan-received-handle-op-callback** ❌ W-Type: a clause receiving a by-value `SR { h: &Rc[heap] S2 }` hands an op a callback writing through `(*x.h).r`, then reads it (hole 7250)
 
 **R-loan-received-handle-store-le** ❌ W-Type: `store_le` writes through the `&mut Bytes` an `&Rc[heap] V` parameter's payload holds, spelled through the handle (`(*w).v`), and the function loads through the parameter after (found by mutation: `write_through_operand` → `()` survived, decision 7333)
 
@@ -10135,7 +10123,7 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **A-loan-received-recursive-generic-ref** ✅ value 1: a generic nested 24 deep in a parameter, each level holding a `Ref` to a borrow of its own instance (decision 7266)
 
-**R-loan-received-shared-mut-handle** ❌ W-Type, R-Spawn: a function receives `& &mut Rc[heap] S2`, writes through the `&mut` the handle's payload holds, then reads it through the parameter (hole 7317, found by the depth matrix spikes/r7100-loan/depth/)
+**R-loan-received-shared-mut-handle** ❌ W-Type: a function receives `& &mut Rc[heap] S2`, writes through the `&mut` the handle's payload holds, then reads it through the parameter (hole 7317, found by the depth matrix spikes/r7100-loan/depth/)
 
 **A-loan-received-shared-mut-handle-read** ✅ value 0: R-loan-received-shared-mut-handle's neighbour, the `&mut` the handle's payload holds reborrowed `&*` and only read, then read through the parameter
 
@@ -10303,7 +10291,7 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **R-loan-two-phase-store-le-view** ❌ R-Loan: `store_le[p](v, 0usize, { w = &*v; 7u32 })` with `v = slice_mut[p](&mut b, 0, 4)`, a `&mut Bytes` view: the reborrow `w = &*v` in the value operand comes after the use of `v`; the store writes through the view, which ends `w`'s loan, and `load_le[p](w, …)` uses it (R-Loan clause 15; decision 7776)
 
-**R-state-lend-across-suspension-box** ❌ R-Loan: the result of `c.peek()` is held across another handler's `y.wait()`, then `c.poke()` replaces the box, then the result is read
+**R-state-lend-across-suspension-box** ❌ R-HandOut, R-Loan: the result of `c.peek()` is held across another handler's `y.wait()`, then `c.poke()` replaces the box, then the result is read
 
 **R-state-lend-clause-across-resume-box** ❌ R-Loan: a `linear` clause holds `s = &**self.h` across `resume k(())`, during which the body's `c.poke()` replaces the box
 
@@ -10311,15 +10299,15 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **R-state-lend-declared-empty-box** ❌ R-HandOut: an op declared `-> &{} Int` whose clause hands out `&**self.h`, a borrow of the state
 
-**R-state-lend-declared-self-box** ❌ R-Loan: an op declared `-> &{self} Int` lending `&**self.h`; `c.poke()` replaces the box while the result lives
+**R-state-lend-declared-self-box** ❌ R-HandOut, R-Loan: an op declared `-> &{self} Int` lending `&**self.h`; `c.poke()` replaces the box while the result lives
 
-**R-state-lend-field-mut-write-under-result** ❌ R-Loan: the instance is built from a struct field `HI(s.m)`, then `*s.m = 5` writes under the result
+**R-state-lend-field-mut-write-under-result** ❌ R-HandOut, R-Loan: the instance is built from a struct field `HI(s.m)`, then `*s.m = 5` writes under the result
 
-**R-state-lend-finally-closure** ❌ R-Escape: the result leaves the `with`, and `finally` writes `*self.h` through a closure it calls
+**R-state-lend-finally-closure** ❌ R-HandOut, R-Escape: the result leaves the `with`, and `finally` writes `*self.h` through a closure it calls
 
-**R-state-lend-finally-writes-under-result** ❌ R-Escape: `peek` lends `&*self.h` over state `h: &mut Int`, the result leaves the `with`, and `finally` writes `*self.h = 5` under it
+**R-state-lend-finally-writes-under-result** ❌ R-HandOut, R-Escape: `peek` lends `&*self.h` over state `h: &mut Int`, the result leaves the `with`, and `finally` writes `*self.h = 5` under it
 
-**R-state-lend-four-instances-outer-entered** ❌ R-Loan: R-state-lend-three-instances-outer-entered through four instances' states (`d = S(c.get())`), the outermost `a` entered
+**R-state-lend-four-instances-outer-entered** ❌ R-HandOut, R-Loan: R-state-lend-three-instances-outer-entered through four instances' states (`d = S(c.get())`), the outermost `a` entered
 
 **R-state-lend-mut-handed-by-value-box** ❌ R-HandOut: a clause hands the state's `&mut` by value to `fn rb(x: &mut Box[heap] Int) -> &Int`, under an op declared `-> &{} Int`
 
@@ -10327,41 +10315,37 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **R-state-lend-mut-read-by-value-box** ❌ R-HandOut: a clause reads the state's `&mut` by value, `let r = self.h; &**r`, under an op declared `-> &{} Int`
 
-**R-state-lend-mut-result-box** ❌ R-Loan: `get` lends `&mut **self.h` over state `h: &mut Box[heap] Int`; `c.poke()` replaces the box while `m` lives
+**R-state-lend-mut-result-box** ❌ R-HandOut, R-Loan: `get` lends `&mut **self.h` over state `h: &mut Box[heap] Int`; `c.poke()` replaces the box while `m` lives
 
-**R-state-lend-nested-outer-box** ❌ R-Loan: an inner instance `c` built on the outer `a.get()` (`&mut *self.h`) lends `&**self.h`; `a.poke()` replaces the box while `c`'s result lives
+**R-state-lend-nested-outer-box** ❌ R-HandOut, R-Loan: an inner instance `c` built on the outer `a.get()` (`&mut *self.h`) lends `&**self.h`; `a.poke()` replaces the box while `c`'s result lives
 
 **R-state-lend-out-param-mut-read-by-value-box** ❌ R-Store: a clause stores `&**r`, `r = self.h`, through a `keep` out parameter `out: &mut &Int`
 
-**R-state-lend-outside-mut-replace-box** ❌ R-Loan: R-state-lend-outside-mut-write-under-result with a `Box`: `replace(r, …)` frees what `p` reads
+**R-state-lend-outside-mut-replace-box** ❌ R-HandOut, R-Loan: R-state-lend-outside-mut-write-under-result with a `Box`: `replace(r, …)` frees what `p` reads
 
-**R-state-lend-outside-mut-write-under-result** ❌ R-Loan: the instance is built from an existing `r = &mut n` (`HI(r)`), `p = a.peek()`, then `*r = 5` writes under `p`
+**R-state-lend-outside-mut-write-under-result** ❌ R-HandOut, R-Loan: the instance is built from an existing `r = &mut n` (`HI(r)`), `p = a.peek()`, then `*r = 5` writes under `p`
 
-**A-state-lend-outside-write-after-with** ✅ value 5: the instance built from `r = &mut n`; `*r = 5` after the `with` ends, then `n` read
+**R-state-lend-own-finally-call-result** ❌ R-HandOut, R-Loan: in `finally[c]`, `get2[c](&n)` (a callee handed the own capability and a local's borrow, returning either) kept across `self.x = 5`
 
-**R-state-lend-own-finally-call-result** ❌ R-Loan: in `finally[c]`, `get2[c](&n)` (a callee handed the own capability and a local's borrow, returning either) kept across `self.x = 5`
+**R-state-lend-own-finally-callee-write** ❌ R-HandOut, R-Loan: R-state-lend-own-finally-write with the write made by a callee handed `&mut self.x` (`bump`)
 
-**R-state-lend-own-finally-callee-write** ❌ R-Loan: R-state-lend-own-finally-write with the write made by a callee handed `&mut self.x` (`bump`)
+**R-state-lend-own-finally-closure-writer** ❌ R-HandOut, R-Loan: in `finally[c]`, `p = c.peek()`, a closure writing `self.x` called by name, then a closure reading `*p` called
 
-**R-state-lend-own-finally-closure-writer** ❌ R-Loan: in `finally[c]`, `p = c.peek()`, a closure writing `self.x` called by name, then a closure reading `*p` called
+**R-state-lend-own-finally-in-struct** ❌ R-HandOut, R-Loan: R-state-lend-own-finally-write with the result kept in a struct, `K { r: c.peek() }`, read as `*k.r`
 
-**R-state-lend-own-finally-in-struct** ❌ R-Loan: R-state-lend-own-finally-write with the result kept in a struct, `K { r: c.peek() }`, read as `*k.r`
+**R-state-lend-own-finally-inner-instance** ❌ R-HandOut, R-Loan: `finally[c]` installs `T[c]`, whose `go()` returns `r.peek()` through its Δ_inst; the body keeps `t.go()` across `self.x = 5`
 
-**R-state-lend-own-finally-inner-instance** ❌ R-Loan: `finally[c]` installs `T[c]`, whose `go()` returns `r.peek()` through its Δ_inst; the body keeps `t.go()` across `self.x = 5`
-
-**R-state-lend-own-finally-option-inner-writer** ❌ R-Loan: in `finally[c]`, `Some<&Int>(c.peek())` kept across an inner instance `HW(&mut self.x)` whose clause writes `*self.g = 5`
+**R-state-lend-own-finally-option-inner-writer** ❌ R-HandOut, R-Loan: in `finally[c]`, `Some<&Int>(c.peek())` kept across an inner instance `HW(&mut self.x)` whose clause writes `*self.g = 5`
 
 **A-state-lend-own-finally-outer-instance** ✅ value 1: a clause of `T[r]` takes `r.peek()` of the outer instance `S` and writes its own `self.y` before reading it
 
-**A-state-lend-own-finally-read-before-write** ✅ value 1: R-state-lend-own-finally-write with `*p` read before `self.x = 5`, and the result in a struct dead before it too
-
 **A-state-lend-own-finally-self-path-result** ✅ value 0: in `finally[c]`, `id(&self.y)` and `&self.y` live across `self.x = 5`, with a result of `c` read before it
 
-**R-state-lend-own-finally-shared-box** ❌ R-Loan, R-SharedState: a `shared` receiver's `finally[c]` takes `p = c.peek()` (`&*self.x` over `x: Box[heap] Int`), replaces and destroys the box, then reads `*p`
+**R-state-lend-own-finally-shared-box** ❌ R-HandOut, R-Loan, R-SharedState: a `shared` receiver's `finally[c]` takes `p = c.peek()` (`&*self.x` over `x: Box[heap] Int`), replaces and destroys the box, then reads `*p`
 
 **A-state-lend-own-finally-shared-uses** ✅ value 0: a `shared` receiver's `finally[c]` keeps `c.peek()` across a second `c.peek()` and reads both, writing `self.x` only after
 
-**R-state-lend-own-finally-write** ❌ R-Loan: in `finally[c]`, `p = c.peek()` (a result of the own capability, `&self.x`), then `self.x = 5`, then `*p`
+**R-state-lend-own-finally-write** ❌ R-HandOut, R-Loan: in `finally[c]`, `p = c.peek()` (a result of the own capability, `&self.x`), then `self.x = 5`, then `*p`
 
 **R-state-lend-raise-mut-read-by-value-box** ❌ R-HandOut: a `raise` clause's value `&**r` with `r = self.h`; `finally` replaces the box
 
@@ -10369,31 +10353,27 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **A-state-lend-result-across-other-suspension** ✅ value 1: an exclusive instance's result held across another handler's suspension and read, with no use of the instance between
 
-**R-state-lend-result-in-struct-box** ❌ R-Loan: R-state-lend-two-clauses-box with the result stored in a struct, `W { r: c.peek() }`, read after `c.poke()`
+**R-state-lend-result-in-struct-box** ❌ R-HandOut, R-Loan: R-state-lend-two-clauses-box with the result stored in a struct, `W { r: c.peek() }`, read after `c.poke()`
 
-**R-state-lend-result-through-fn-box** ❌ R-Loan: R-state-lend-two-clauses-box with the result passed through `fn id(x: &Int) -> &Int`
+**R-state-lend-result-through-fn-box** ❌ R-HandOut, R-Loan: R-state-lend-two-clauses-box with the result passed through `fn id(x: &Int) -> &Int`
 
-**R-state-lend-resume-value-escape-box** ❌ R-Escape: a `linear` clause resumes with `&**self.h`; the value leaves the `with` and `finally` replaces the box
+**R-state-lend-resume-value-escape-box** ❌ R-HandOut, R-Escape: a `linear` clause resumes with `&**self.h`; the value leaves the `with` and `finally` replaces the box
 
-**R-state-lend-resume-value-other-clause-box** ❌ R-Loan: a `linear` clause resumes with `&**self.h`; `c.poke()` replaces the box while the value lives
+**R-state-lend-resume-value-other-clause-box** ❌ R-HandOut, R-Loan: a `linear` clause resumes with `&**self.h`; `c.poke()` replaces the box while the value lives
 
 **A-state-lend-shared-deref-escapes** ✅ value 1: a handler holding `r: &Int` returns `&*self.r`, which leaves the `with` past another clause
 
-**R-state-lend-shared-receiver-escape** ❌ R-Escape: R-state-lend-finally-writes-under-result under a `shared` receiver
+**R-state-lend-shared-receiver-escape** ❌ R-HandOut, R-Escape: R-state-lend-finally-writes-under-result under a `shared` receiver
 
-**A-state-lend-shared-result-then-shared-use** ✅ value 2: a `shared` receiver's result `&**self.h` over `h: &mut Box[heap] Int`, a shared op between, then read
+**R-state-lend-three-instances-outer-entered** ❌ R-HandOut, R-Loan: `p = c.peek()` through three instances' states, then the outermost `a` enters `get`, whose result writes `x`, then `*p`
 
-**A-state-lend-shared-two-results** ✅ value 2: two results of a `shared` receiver's `peek` (`&*self.h` over `h: &mut Int`), a shared use between, both read inside the `with`
+**R-state-lend-three-instances-root-field** ❌ R-HandOut, R-Loan: `w = d.put()` reborrows `c.x`, a field of `c`'s own state, through the states of `d` and `e` (`e = H(c.getx())`, `d = S(e.get())`); `c.bump()` enters another clause of `c`, then `*w = 5`
 
-**R-state-lend-three-instances-outer-entered** ❌ R-Loan: `p = c.peek()` through three instances' states, then the outermost `a` enters `get`, whose result writes `x`, then `*p`
+**R-state-lend-three-instances-state-slot** ❌ R-HandOut, R-Loan: `p = d.peek()` through `d`'s state, a slot of `c`'s state (`c.slot()`, `&mut self.s`) and the `&mut` it holds from `e.get()`, then `e` enters `get`, whose result writes `x`, then `*p`
 
-**R-state-lend-three-instances-root-field** ❌ R-Loan: `w = d.put()` reborrows `c.x`, a field of `c`'s own state, through the states of `d` and `e` (`e = H(c.getx())`, `d = S(e.get())`); `c.bump()` enters another clause of `c`, then `*w = 5`
+**R-state-lend-two-clauses-box** ❌ R-HandOut, R-Loan: `peek` lends `&**self.h` over state `h: &mut Box[heap] Int`, `poke` replaces and destroys the box, and the body reads the result after `c.poke()`
 
-**R-state-lend-three-instances-state-slot** ❌ R-Loan: `p = d.peek()` through `d`'s state, a slot of `c`'s state (`c.slot()`, `&mut self.s`) and the `&mut` it holds from `e.get()`, then `e` enters `get`, whose result writes `x`, then `*p`
-
-**R-state-lend-two-clauses-box** ❌ R-Loan: `peek` lends `&**self.h` over state `h: &mut Box[heap] Int`, `poke` replaces and destroys the box, and the body reads the result after `c.poke()`
-
-**R-state-lend-two-clauses-int** ❌ R-Loan: R-state-lend-two-clauses-box with an `Int` behind the state's `&mut`: `peek` lends `&*self.m`, `bump` writes `*self.m`, and the body reads the result after `h.bump()`
+**R-state-lend-two-clauses-int** ❌ R-HandOut, R-Loan: R-state-lend-two-clauses-box with an `Int` behind the state's `&mut`: `peek` lends `&*self.m`, `bump` writes `*self.m`, and the body reads the result after `h.bump()`
 
 **A-store-borrow-homed-local** ✅ a borrow of an outer local stored into a field of a homed holder `S[heap]` lands in the local's storage (R-Store clause 1), not outside it (value 1)
 
@@ -10453,7 +10433,7 @@ Each `R-loan-shared-ends-mut-*` case is one route of the round's LoanAudit holes
 
 **R-handle-mut-loan-shared-after-mut-ref-in-ref** ❌ W-Type: R-loan-shared-ends-mut-ref-in-ref's former neighbour, the shared borrow taken after the `&mut`'s last use (decision 7200), which nothing observes: rejected all the same
 
-**R-handle-mut-loan-shared-reborrow-rc-in-rc-callee** ❌ W-Type, R-Spawn: R-loan-shared-ends-mut-rc-in-rc-callee's former neighbour, the shared borrow a reborrow through the `&mut`, read before the write (decision 7200), which nothing observes: rejected all the same
+**R-handle-mut-loan-shared-reborrow-rc-in-rc-callee** ❌ W-Type: R-loan-shared-ends-mut-rc-in-rc-callee's former neighbour, the shared borrow a reborrow through the `&mut`, read before the write (decision 7200), which nothing observes: rejected all the same
 
 **R-handle-mut-loan-shared-reborrow-rc-in-rc-replace** ❌ W-Type: R-loan-shared-ends-mut-rc-in-rc-replace's former neighbour, the shared borrow a reborrow through the `&mut`, read before the write (decision 7200), which nothing observes: rejected all the same
 
@@ -10461,7 +10441,17 @@ Each `R-loan-shared-ends-mut-*` case is one route of the round's LoanAudit holes
 
 **A-loan-behind-in-loop-held-outer** ✅ value 0: a `loop` body re-points `rb`, declared before it, at `&*b`, the payload of an `Rc` that holds an `&mut`; `rb` is read after the loop (decision 7338)
 
+**R-loan-closure-capture-self-reborrow** ❌ R-Loan: `s.p = &(*s.w).x` before a closure that hands `s` through a second `&mut` to a writer (`take(&mut ss)`, `ss = &mut s`): the capture depends on itself in the body as `s` does outside, so the write ends the loan `s` holds (R-Loan clause 15, R-Escape clause 4; decisions 14890, 14893)
+
+**A-loan-closure-ctx-main** ✅ R-Loan: a holder of a shared and an `&mut` borrow of two sibling fields handed through a second `&mut` at the top of `main` (`emit2(&mut cc)`): the write lands on `o.x`, never on `o.y`, so the shared borrow stays (R-Loan clause 15; decision 14893)
+
+**A-loan-closure-ctx-sibling-fields** ✅ R-Loan: a holder of a shared and an `&mut` borrow of two sibling fields (`Ctx { width: &o.y, out: &mut o.x }`) handed through a second `&mut` (`emit2(&mut cc)`, `cc = &mut c`) inside a closure: the write lands on `o.x`, never on `o.y`, so the shared borrow stays (R-Loan clause 15; decision 14893)
+
 **R-loan-handle-field-borrow-rc-in-rc** ❌ W-Type: R-loan-shared-ends-mut-rc-in-rc through `w = &(*b).c`, a shared borrow of the inner `Rc` an outer `Rc`'s payload holds, read through after `*(*(*b).c).r = 5` (hole, decision 7210; was A-loan-shared-past-handle-rc-in-rc, decision 7200, accepted until the MonitorHandles stream's monitor saw it)
+
+**A-loan-holder-call-result-other-mut** ✅ R-Loan: a holder of a call's `&mut` result (`pick(&mut m)`) beside a shared borrow taken through another `&mut` (`&*q`), handed whole to a writer: the write never lands on what `q` points to, so the shared borrow stays usable (R-Loan clause 15; decision 14891)
+
+**A-loan-holder-call-result-read-first** ✅ R-Loan: a holder of the `&mut` a call borrowing its local hands back (`pick(&mut m)`), a shared borrow `w = &*t.m` read before a writer is handed the holder: a loan ended after its last use ends nothing anyone sees (R-Loan clause 15; decision 14891)
 
 **A-loan-holder-distinct-fields** ✅ value 7: one holder `S { m: &mut p.x, a: &p.y }` of an `&mut` and a shared borrow of distinct fields of `p`: a write through `s.m` lands where its exclusive loan lends, `p.x`, never on `p.y`, which only the shared loan lends (R-Loan clauses 14, 15; decision 7205)
 
@@ -10470,6 +10460,8 @@ Each `R-loan-shared-ends-mut-*` case is one route of the round's LoanAudit holes
 **R-loan-holder-distinct-fields-whole** ❌ R-Loan: one holder of `&mut p.x` and a shared borrow of `p` whole: `p` covers `p.x`, so the shared borrow ends the `&mut` (R-Loan clause 14; decision 7205)
 
 **R-loan-holder-reborrow-callee-write** ❌ R-Loan: a reborrow `w = &*t.m` stored into `t.a` beside the `&mut` it is taken through, then `set(t.m)`: the call writes through its operand where `w` lends, so it ends `w`'s loan though only that operand's value holds it (R-Loan clause 15; decision 7204)
+
+**R-loan-holder-reborrow-mut-mut-holder** ❌ R-Loan: a holder of an `&mut` and a reborrow of it (`t.a = &*t.m`) handed through a second `&mut` (`fset2(&mut tt)`, `tt = &mut t`): the callee writes through the `&mut` the holder holds, so the loan the holder holds ends as when `t` itself is handed (R-Loan clause 15, R-Escape clause 4; decisions 13430, 14890)
 
 **A-loan-match-behind-in-loop-held-outer** ✅ value 5: in a clause, a `loop` body's `match &self.e` binds `k`, an `&mut` held in the handler's state, and stores `&**k` into `rk`, declared before the loop and read after it (decision 7338)
 
@@ -10649,7 +10641,7 @@ Each `R-loan-shared-ends-mut-*` case is one route of the round's LoanAudit holes
 
 **R-loan-shared-ends-mut-rc-in-rc** ❌ W-Type: `w = &b` of an `Rc` whose payload holds an `Rc` holding `&mut n`, `*(*(*w).c).r = 5`, then read through `w`: W-Type rejects the write through the `&mut n` held past two handles, read-only there (W-Type clause 15), and `w` is used after (hole H4, decision 7193; decisions 7180, 7200)
 
-**R-loan-shared-ends-mut-rc-in-rc-callee** ❌ W-Type, R-Spawn: `peek(&b)` writing `*(*(*h).c).r` and reading it back, an `Rc` in an `Rc`: W-Type rejects the write through the `&mut n` held past two handles, read-only there (W-Type clause 15), and `peek` reads through `h` after (hole H4, decision 7193; decisions 7180, 7200)
+**R-loan-shared-ends-mut-rc-in-rc-callee** ❌ W-Type: `peek(&b)` writing `*(*(*h).c).r` and reading it back, an `Rc` in an `Rc`: W-Type rejects the write through the `&mut n` held past two handles, read-only there (W-Type clause 15), and `peek` reads through `h` after (hole H4, decision 7193; decisions 7180, 7200)
 
 **R-loan-shared-ends-mut-rc-in-rc-read-n** ❌ R-Loan, W-Type: `s = &n` beside the `&mut n` an `Rc` in an `Rc` holds, written through `w = &b`: `s = &n`, taken while `b`'s payload chain holds `&mut n`, ends that `&mut` (clause 14), so every later use of `b` uses an ended loan (hole H4, decision 7193; decisions 7180, 7200)
 
@@ -10751,8 +10743,6 @@ What shared-reached storage owns is immutable through it: each `R-owned-cell-*` 
 
 **R-owned-cell-dyn-box-replace** ❌ W-Type, R-Store: `replace` of a `dyn` closure box in an `Rc` payload (decision 7750)
 
-**A-owned-cell-exclusive-receiver** ✅ value 3: an exclusive handler replaces its `Box` state field between two `peek` results read in turn (decision 7750)
-
 **A-owned-cell-gen-set-box** ✅ value 1: `gen_set` replaces a pool node holding a `Box` (decision 7750)
 
 **R-owned-cell-inner-rc-replace** ❌ W-Type: `replace` of an inner `Rc` holding the last copy of its cell, in an `Rc` payload, while `s` borrows into that cell (decision 7751)
@@ -10765,13 +10755,13 @@ What shared-reached storage owns is immutable through it: each `R-owned-cell-*` 
 
 **R-owned-cell-ref-box-replace** ❌ W-Type: `replace` of a `Box` field of a tracked-arena object through a copy of its `Ref` while `s` borrows into the box (decision 7751)
 
-**R-owned-cell-shared-state-callee** ❌ W-Type, R-SharedState: R-owned-cell-shared-state-replace with the `replace` in a callee handed `&mut self.bx` (OwnedCell hunt h28, decision 7752)
+**R-owned-cell-shared-state-callee** ❌ W-Type, R-SharedState, R-HandOut: R-owned-cell-shared-state-replace with the `replace` in a callee handed `&mut self.bx` (OwnedCell hunt h28, decision 7752)
 
 **R-owned-cell-shared-state-lend** ❌ W-Type, R-SharedState: a `shared` clause lends `&mut self.bx` of its `Box` state to a callee, which nothing then observes (decision 7750; Kernel W fragment)
 
 **R-owned-cell-shared-state-lend-int** ❌ R-SharedState: a `shared` clause lends `&mut` of an `Int` state field to a callee; the `mut` field is a cell no `shared` clause borrows (Kernel W fragment)
 
-**R-owned-cell-shared-state-replace** ❌ W-Type, R-SharedState: a `shared` handler's `swap` clause replaces its `Box` state field while the `peek` clause's result borrows into it (OwnedCell hunt h01, decision 7752)
+**R-owned-cell-shared-state-replace** ❌ W-Type, R-SharedState, R-HandOut: a `shared` handler's `swap` clause replaces its `Box` state field while the `peek` clause's result borrows into it (OwnedCell hunt h01, decision 7752)
 
 #### S.6 Handle holders (R-Loan clause 24; decisions 7820-7821)
 
@@ -10911,67 +10901,67 @@ A shared borrow into an `Rc` or `Arc` payload lends, shared, the place holding t
 
 A copy of an `&mut` read out of a place `p`, or of a `copy` value holding one, is the reborrow `&mut *p` (`&*p` where an `&T` is expected). Each `R-mut-copy-*` case copies an `&mut` (a function's or clause's parameter, a local, a state field, a struct field, a payload) into an instance, a callee, a struct literal, a block, a closure or a second instance, by a `let`, a call argument, a constructor argument, a field, a store, a return through `id`, or a `copy` holder, and writes through the other copy while a borrow taken through the first lives: the witnesses of decision 7810 and the routes of the hunt in spikes/r7820-mut-copy/. The `A-mut-copy-*` neighbours use the copy before the source is written, after the source's last use, or as a two-phase operand; `A-mut-read-under-live-mut` and `A-mut-two-phase-every-operand` are the two permissions Weir keeps where Rust refuses (decision 7941).
 
-**R-mut-copy-block** ❌ R-Loan: the instance is built on a block `{ r }` (hunt h07) (decision 7940)
+**R-mut-copy-block** ❌ R-HandOut, R-Loan: the instance is built on a block `{ r }` (hunt h07) (decision 7940)
 
-**R-mut-copy-box-replace-param** ❌ R-Loan: `let q = r` of a `&mut Box` parameter, the instance on `q`, then `replace(r, …)` and destroy while `p` borrows into the box (hunt h24) (decision 7940)
+**R-mut-copy-box-replace-param** ❌ R-HandOut, R-Loan: `let q = r` of a `&mut Box` parameter, the instance on `q`, then `replace(r, …)` and destroy while `p` borrows into the box (hunt h24) (decision 7940)
 
-**R-mut-copy-callee-writes** ❌ R-Loan: the parameter is handed to a callee `set(r)` that writes through it while `p` lives (hunt h14) (decision 7940)
+**R-mut-copy-callee-writes** ❌ R-HandOut, R-Loan: the parameter is handed to a callee `set(r)` that writes through it while `p` lives (hunt h14) (decision 7940)
 
-**R-mut-copy-clause-param** ❌ R-Loan: a clause's `&mut` parameter `x` is copied into an instance and written while `p` lives (hunt h26) (decision 7940)
+**R-mut-copy-clause-param** ❌ R-HandOut, R-Loan: a clause's `&mut` parameter `x` is copied into an instance and written while `p` lives (hunt h26) (decision 7940)
 
-**R-mut-copy-closure-before-with** ❌ R-Loan: R-mut-copy-closure-capture with the closure made before the instance (hunt i08) (decision 7940)
+**R-mut-copy-closure-before-with** ❌ R-HandOut, R-Loan: R-mut-copy-closure-capture with the closure made before the instance (hunt i08) (decision 7940)
 
-**R-mut-copy-closure-body** ❌ R-Loan: the instance is built on a captured `r` inside a closure body that writes `*r` while `p` lives (hunt k01) (decision 7940)
+**R-mut-copy-closure-body** ❌ R-HandOut, R-Loan: the instance is built on a captured `r` inside a closure body that writes `*r` while `p` lives (hunt k01) (decision 7940)
 
-**R-mut-copy-closure-body-two-instances** ❌ R-Loan: R-mut-copy-two-instances-outer-write inside a closure capturing `r` (hunt k02) (decision 7940)
+**R-mut-copy-closure-body-two-instances** ❌ R-HandOut, R-Loan: R-mut-copy-two-instances-outer-write inside a closure capturing `r` (hunt k02) (decision 7940)
 
-**R-mut-copy-closure-capture** ❌ R-Loan: a closure capturing `r` writes through it, called while `p` lives (hunt h13) (decision 7940)
+**R-mut-copy-closure-capture** ❌ R-HandOut, R-Loan: a closure capturing `r` writes through it, called while `p` lives (hunt h13) (decision 7940)
 
-**R-mut-copy-closure-param** ❌ R-Loan: a closure's `&mut` parameter `x` is copied into an instance and written while `p` lives (hunt h27) (decision 7940)
+**R-mut-copy-closure-param** ❌ R-HandOut, R-Loan: a closure's `&mut` parameter `x` is copied into an instance and written while `p` lives (hunt h27) (decision 7940)
 
-**R-mut-copy-deref-mutmut** ❌ R-Loan: the instance is built on `*rr` of `rr: &mut &mut Int`, written through `**rr` (hunt i13) (decision 7940)
+**R-mut-copy-deref-mutmut** ❌ R-HandOut, R-Loan: the instance is built on `*rr` of `rr: &mut &mut Int`, written through `**rr` (hunt i13) (decision 7940)
 
-**R-mut-copy-finally-handler-nested** ❌ R-Loan: R-mut-copy-state-nested in a handler with a `finally` (hunt i16) (decision 7940)
+**R-mut-copy-finally-handler-nested** ❌ R-HandOut, R-Loan: R-mut-copy-state-nested in a handler with a `finally` (hunt i16) (decision 7940)
 
-**R-mut-copy-generic-id** ❌ R-Loan: the instance is built on `id<&mut Int>(r)`, a copy returned through a generic identity (hunt h05) (decision 7940)
+**R-mut-copy-generic-id** ❌ R-HandOut, R-Loan: the instance is built on `id<&mut Int>(r)`, a copy returned through a generic identity (hunt h05) (decision 7940)
 
-**R-mut-copy-generic-id-let** ❌ R-Loan: `let q = id<&mut Int>(r)` then the instance on `q` (hunt i19) (decision 7940)
+**R-mut-copy-generic-id-let** ❌ R-HandOut, R-Loan: `let q = id<&mut Int>(r)` then the instance on `q` (hunt i19) (decision 7940)
 
 **A-mut-copy-holder-closure-capture-beside** ✅ value 3: inside a closure, a copy of a captured `Option<&mut Int>` reborrows `n`, where its loan points, not the capture `out` beside it that a shared borrow holds (decision 8041)
 
-**R-mut-copy-holder-copied** ❌ R-Loan: a `copy` struct `S { m: r }` is copied `s2 = s`, the instance built on `s2`, and `*s.m = 5` writes through the original (hunt k05) (decision 7940)
+**R-mut-copy-holder-copied** ❌ R-HandOut, R-Loan: a `copy` struct `S { m: r }` is copied `s2 = s`, the instance built on `s2`, and `*s.m = 5` writes through the original (hunt k05) (decision 7940)
 
 **R-mut-copy-holder-operand-reserved** ❌ R-Loan: a `copy` struct holding an `&mut` is handed to `g` beside a shared reborrow taken through it: one report, the call's handing check, as the holder's copy is reserved until the call activates it (clause 16) (decision 7950)
 
-**R-mut-copy-holder-param-whole** ❌ R-Loan: a by-value `copy` struct parameter `s` is handed whole to an instance and written through `s.m` (hunt k06) (decision 7940)
+**R-mut-copy-holder-param-whole** ❌ R-HandOut, R-Loan: a by-value `copy` struct parameter `s` is handed whole to an instance and written through `s.m` (hunt k06) (decision 7940)
 
-**R-mut-copy-holder-struct-copy-two** ❌ R-Loan: a `copy` struct copied `s2 = s`, the instance built on `s2.m`, and `*s.m = 5` (hunt i01) (decision 7940)
+**R-mut-copy-holder-struct-copy-two** ❌ R-HandOut, R-Loan: a `copy` struct copied `s2 = s`, the instance built on `s2.m`, and `*s.m = 5` (hunt i01) (decision 7940)
 
-**R-mut-copy-holder-two-callees** ❌ R-Loan: a `copy` holder handed to an instance and then by value to a callee writing through it while `p` lives (hunt m10) (decision 7940)
+**R-mut-copy-holder-two-callees** ❌ R-HandOut, R-Loan: a `copy` holder handed to an instance and then by value to a callee writing through it while `p` lives (hunt m10) (decision 7940)
 
-**R-mut-copy-holder-two-instances** ❌ R-Loan: one `copy` holder parameter handed whole to two instances, the outer one's clause writing through its copy (hunt k07) (decision 7940)
+**R-mut-copy-holder-two-instances** ❌ R-HandOut, R-Loan: one `copy` holder parameter handed whole to two instances, the outer one's clause writing through its copy (hunt k07) (decision 7940)
 
 **A-mut-copy-holder-used-after-source** ✅ value 7: a `copy` struct holding an `&mut` is copied and written through the copy, then the original is used after the copy's last use (decision 7940)
 
-**R-mut-copy-if** ❌ R-Loan: the instance is built on `if c { r } else { r }` (hunt h08) (decision 7940)
+**R-mut-copy-if** ❌ R-HandOut, R-Loan: the instance is built on `if c { r } else { r }` (hunt h08) (decision 7940)
 
 **A-mut-copy-instance-before-write** ✅ value 1: the instance built on the parameter `r` is done with before `*r = 5` writes through `r`: the reborrow its construction took is dead by then (hunt h30, decision 7940)
 
-**R-mut-copy-let-inside-body** ❌ R-Loan: `let q = r; *q = 5` inside the `with` body while `p` lives (hunt i10) (decision 7940)
+**R-mut-copy-let-inside-body** ❌ R-HandOut, R-Loan: `let q = r; *q = 5` inside the `with` body while `p` lives (hunt i10) (decision 7940)
 
-**R-mut-copy-let-then-arg** ❌ R-Loan: `let q = r` copies the parameter and the instance is built on `q`; `*r = 5` while `p` lives (hunt h09) (decision 7940)
+**R-mut-copy-let-then-arg** ❌ R-HandOut, R-Loan: `let q = r` copies the parameter and the instance is built on `q`; `*r = 5` while `p` lives (hunt h09) (decision 7940)
 
-**R-mut-copy-let-write-copy** ❌ R-Loan: the instance is built on the parameter `r` and the write goes through an earlier copy `q = r` (hunt h10) (decision 7940)
+**R-mut-copy-let-write-copy** ❌ R-HandOut, R-Loan: the instance is built on the parameter `r` and the write goes through an earlier copy `q = r` (hunt h10) (decision 7940)
 
 **A-mut-copy-loop-body-copy-carried** ✅ value 1: a loop body copies `r` into its own `q`, then `q` into `c`, declared before the loop; the copy's loan crosses the back edge (decision 8040)
 
-**R-mut-copy-loop-cursor** ❌ R-Loan: `let cur = r` before a loop; each pass builds the instance on `cur` and writes `*r` (hunt i07) (decision 7940)
+**R-mut-copy-loop-cursor** ❌ R-HandOut, R-Loan: `let cur = r` before a loop; each pass builds the instance on `cur` and writes `*r` (hunt i07) (decision 7940)
 
-**R-mut-copy-loop-instance** ❌ R-Loan: the instance is built and written through `r` on each pass of a counted loop (hunt h16) (decision 7940)
+**R-mut-copy-loop-instance** ❌ R-HandOut, R-Loan: the instance is built and written through `r` on each pass of a counted loop (hunt h16) (decision 7940)
 
-**R-mut-copy-match-binder** ❌ R-Loan: `Some(r)` is matched by value and the instance is built on the binder `m`; `*r = 5` while `p` lives (hunt i04) (decision 7940)
+**R-mut-copy-match-binder** ❌ R-HandOut, R-Loan: `Some(r)` is matched by value and the instance is built on the binder `m`; `*r = 5` while `p` lives (hunt i04) (decision 7940)
 
-**R-mut-copy-mono-id** ❌ R-Loan: the instance is built on `id(r)` with `fn id(x: &mut Int) -> &mut Int` (hunt h06) (decision 7940)
+**R-mut-copy-mono-id** ❌ R-HandOut, R-Loan: the instance is built on `id(r)` with `fn id(x: &mut Int) -> &mut Int` (hunt h06) (decision 7940)
 
 **A-mut-copy-operand-two-phase** ✅ value 1: a copy of `r` handed to a call stays reserved while a later operand reads `*s` through a shared reborrow of `r` (hunt m11, decisions 7940, 7941)
 
@@ -10981,13 +10971,13 @@ A copy of an `&mut` read out of a place `p`, or of a `copy` value holding one, i
 
 **R-mut-copy-option-param-whole** ❌ R-Loan: a by-value `Option<&mut Int>` parameter handed whole to an instance and written through a binder of it (hunt k08) (decision 7940)
 
-**R-mut-copy-param-excl-instance-replace-box** ❌ R-Loan: R-mut-copy-param-instance-replace-box under an exclusive receiver whose own clause could replace the box (decision 7940)
+**R-mut-copy-param-excl-instance-replace-box** ❌ R-HandOut, R-Loan: R-mut-copy-param-instance-replace-box under an exclusive receiver whose own clause could replace the box (decision 7940)
 
-**R-mut-copy-param-instance-replace-box** ❌ R-Loan: R-mut-copy-param-instance-write with a `Box` the parameter points to, replaced and destroyed while `p` borrows into it (decision 7940)
+**R-mut-copy-param-instance-replace-box** ❌ R-HandOut, R-Loan: R-mut-copy-param-instance-write with a `Box` the parameter points to, replaced and destroyed while `p` borrows into it (decision 7940)
 
-**R-mut-copy-param-instance-write** ❌ R-Loan: an instance built on the `&mut` parameter `r` lends `p = a.peek()`, and `*r = 5` writes through `r` while `p` lives (the first witness of decision 7810) (decision 7940)
+**R-mut-copy-param-instance-write** ❌ R-HandOut, R-Loan: an instance built on the `&mut` parameter `r` lends `p = a.peek()`, and `*r = 5` writes through `r` while `p` lives (the first witness of decision 7810) (decision 7940)
 
-**R-mut-copy-param-struct-field** ❌ R-Loan: the instance is built on `s.m` of `s: &mut S`, and `*s.m = 5` writes through it (hunt h18) (decision 7940)
+**R-mut-copy-param-struct-field** ❌ R-HandOut, R-Loan: the instance is built on `s.m` of `s: &mut S`, and `*s.m = 5` writes through it (hunt h18) (decision 7940)
 
 **A-mut-copy-perform-operand-reserved** ✅ value 1: a copy of `r` handed to a perform stays reserved while a later operand reads `*s` through a shared reborrow of `r` (decisions 7940, 7962)
 
@@ -10999,29 +10989,29 @@ A copy of an `&mut` read out of a place `p`, or of a `copy` value holding one, i
 
 **A-mut-copy-source-after-copy** ✅ value 4: `let b = a`, written through `b`, then `a` used again after `b`'s last use: the source outlives its reborrow, as in Rust (decision 7940)
 
-**R-mut-copy-state-nested** ❌ R-Loan: a clause builds an inner instance on its own state field `self.h` and writes `*self.h` while `p` lives (hunt h19) (decision 7940)
+**R-mut-copy-state-nested** ❌ R-HandOut, R-Loan: a clause builds an inner instance on its own state field `self.h` and writes `*self.h` while `p` lives (hunt h19) (decision 7940)
 
-**R-mut-copy-store-into-field** ❌ R-Loan: `s.m = r` stores a copy of the parameter into a field the instance is built on (hunt h28) (decision 7940)
+**R-mut-copy-store-into-field** ❌ R-HandOut, R-Loan: `s.m = r` stores a copy of the parameter into a field the instance is built on (hunt h28) (decision 7940)
 
-**R-mut-copy-struct-byval-param** ❌ R-Loan: as R-mut-copy-param-struct-field with `s: S` by value (hunt i02) (decision 7940)
+**R-mut-copy-struct-byval-param** ❌ R-HandOut, R-Loan: as R-mut-copy-param-struct-field with `s: S` by value (hunt i02) (decision 7940)
 
-**R-mut-copy-struct-into-handler** ❌ R-Loan: the instance's state is the literal `S { m: r }` (hunt h02) (decision 7940)
+**R-mut-copy-struct-into-handler** ❌ R-HandOut, R-Loan: the instance's state is the literal `S { m: r }` (hunt h02) (decision 7940)
 
-**R-mut-copy-struct-literal-field** ❌ R-Loan: `let s = S { m: r }` copies the parameter into a struct literal and the instance is built on `s.m` (hunt h01) (decision 7940)
+**R-mut-copy-struct-literal-field** ❌ R-HandOut, R-Loan: `let s = S { m: r }` copies the parameter into a struct literal and the instance is built on `s.m` (hunt h01) (decision 7940)
 
-**R-mut-copy-struct-returned** ❌ R-Loan: a callee returns `S { m: r }` built from its parameter; the instance is built on its field (hunt i06) (decision 7940)
+**R-mut-copy-struct-returned** ❌ R-HandOut, R-Loan: a callee returns `S { m: r }` built from its parameter; the instance is built on its field (hunt i06) (decision 7940)
 
-**R-mut-copy-two-fields** ❌ R-Loan: `P2 { a: r, b: r }`: the instance is built on `t.a` and `*t.b = 5` writes through the other copy (hunt k09) (decision 7940)
+**R-mut-copy-two-fields** ❌ R-HandOut, R-Loan: `P2 { a: r, b: r }`: the instance is built on `t.a` and `*t.b = 5` writes through the other copy (hunt k09) (decision 7940)
 
-**R-mut-copy-two-fields-callee** ❌ R-Loan: R-mut-copy-two-fields with the literal handed to a callee that builds the instance (hunt k10) (decision 7940)
+**R-mut-copy-two-fields-callee** ❌ R-HandOut, R-Loan: R-mut-copy-two-fields with the literal handed to a callee that builds the instance (hunt k10) (decision 7940)
 
-**R-mut-copy-two-instances-outer-replace-box** ❌ R-Loan: R-mut-copy-two-instances-outer-write with a `Box` the outer clause replaces and destroys (decision 7940)
+**R-mut-copy-two-instances-outer-replace-box** ❌ R-HandOut, R-Loan: R-mut-copy-two-instances-outer-write with a `Box` the outer clause replaces and destroys (decision 7940)
 
-**R-mut-copy-two-instances-outer-write** ❌ R-Loan: two instances built on copies of one `&mut r`; the outer one's clause writes through its copy while the inner one's `p = a.peek()` lives (the second witness of decision 7810) (decision 7940)
+**R-mut-copy-two-instances-outer-write** ❌ R-HandOut, R-Loan: two instances built on copies of one `&mut r`; the outer one's clause writes through its copy while the inner one's `p = a.peek()` lives (the second witness of decision 7810) (decision 7940)
 
-**R-mut-copy-two-instances-param** ❌ R-Loan: R-mut-copy-two-instances-outer-write on a function's `&mut` parameter (hunt h11) (decision 7940)
+**R-mut-copy-two-instances-param** ❌ R-HandOut, R-Loan: R-mut-copy-two-instances-outer-write on a function's `&mut` parameter (hunt h11) (decision 7940)
 
-**R-mut-copy-two-instances-struct** ❌ R-Loan: R-mut-copy-two-instances-outer-write on copies out of one struct field `s.m` (hunt h12) (decision 7940)
+**R-mut-copy-two-instances-struct** ❌ R-HandOut, R-Loan: R-mut-copy-two-instances-outer-write on copies out of one struct field `s.m` (hunt h12) (decision 7940)
 
 **A-mut-copy-used-after-source** ✅ value 3: `let b = a` copies an `&mut` that is not used again: writes and reads through the copy are the reborrow's own (decision 7940)
 
@@ -11317,7 +11307,7 @@ Enums, variant construction, by-value and by-borrow `match` (W-Match), R-ShapeSt
 
 **R-shape-ref-mut-payload-borrow** ❌ R-ShapeStable, W-Type
 
-**R-shape-ref-op-result** ❌ R-ShapeStable, W-Type
+**R-shape-ref-op-result** ❌ R-ShapeStable, W-Type, R-HandOut
 
 **R-shape-ref-payload-borrow** ❌ R-ShapeStable
 
@@ -11331,7 +11321,7 @@ Enums, variant construction, by-value and by-borrow `match` (W-Match), R-ShapeSt
 
 **A-shape-self-holder-write-other** ✅ R-shape-write-via-callee-self-holder's neighbour
 
-**R-shape-shared-handler-state** ❌ R-ShapeStable, R-SharedState
+**R-shape-shared-handler-state** ❌ R-ShapeStable, R-SharedState, R-HandOut
 
 **A-shape-write-after-payload-dead** ✅ The enum is replaced after the last use of its payload borrow, and re-matched in a loop
 
@@ -11799,7 +11789,7 @@ Type parameters `<T: bounds, …>` on `fn`, `struct`, `enum`, `effect` and `hand
 
 **R-generic-unmet-tracked** ❌ W-ExplicitDrop
 
-**R-generic-with-home-and-cleanup** ❌ W-Type, R-Home, R-Migrate, R-Loan, W-TypeArity, R-TypeBound, R-UnusedCap
+**R-generic-with-home-and-cleanup** ❌ R-HandOut, W-Type, R-Home, R-Migrate, R-Loan, W-TypeArity, R-TypeBound, R-UnusedCap
 
 **A-generic-writer-uncopied** ✅ R-TypeBound
 
@@ -11873,7 +11863,7 @@ Type parameters `<T: bounds, …>` on `fn`, `struct`, `enum`, `effect` and `hand
 
 **A-kinds-generic-field-joins** ✅ R-Kinds clauses 3 and 5: a generic declaration reads a non-bare field with each type parameter at `forget`, so `O<T: linear>` may hold an `Option<T>` and each instance joins its argument (decision 13090)
 
-**R-loan-generic-op-result** ❌ R-Loan
+**R-loan-generic-op-result** ❌ R-HandOut, R-Loan
 
 **A-local-like-builtin-call** ✅ A closure local spelled like the built-in `coin` and a parameter spelled like `add`: a call whose callee is a built-in's name is the built-in whatever binder is in scope, so `coin()` is the choice point (false on the default path), not the closure, in checker and interpreter alike (decision 3913)
 
@@ -13757,7 +13747,7 @@ A trait effect's `canon` table names the one handler serving it at a type, and `
 
 **R-dyn-call-reads-region** ❌ R-RegionRef: drop glue calls a `dyn` box with a `Ref[home]`, whose body reads a peer
 
-**R-dyn-cap-param-loan** ❌ R-Dyn: a `dyn` body borrows one capability parameter's state and enters the other
+**R-dyn-cap-param-loan** ❌ R-HandOut, R-Dyn: a `dyn` body borrows one capability parameter's state and enters the other
 
 **A-dyn-caps-per-call** ✅ R-Dyn: one literal called under two handlers: its capability is a parameter supplied at each call (value 26, trace `log, log`)
 

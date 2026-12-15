@@ -1,6 +1,7 @@
-// corpus.md §5.S.2 R-handle-mut-frozen-state-op-results-rc-state-read-first ❌ W-Type: R-frozen-state-op-results-rc-state's former neighbour, `***p` read before `w = h.get()` is taken and written, which nothing observes: rejected all the same
+// corpus.md §5.S.2 R-handle-mut-frozen-state-op-results-rc-state-read-first ❌ R-HandOut, W-Type: R-frozen-state-op-results-rc-state's former neighbour, `***p` read before `w = h.get()` is taken and written, which nothing observes: rejected all the same
 // Formerly A-frozen-state-op-results-rc-state-read-first, value 1, accepted by R-Loan's precision. Under decision 82 (decision 7711) a write through an `&mut` held past a handle or in a `shared` receiver's state is rejected there, where that `&mut` is a shared borrow (K1); no `&mut` is made into storage an `Rc` or `Ref` reaches (K2); that storage is written by assignment or a built-in, whether or not anything uses the target afterwards.
-//~ ERROR W-Type @10
+//~ ERROR R-HandOut @10
+//~ ERROR W-Type @11
 effect Rd {
     tail op peek() -> &Rc[heap] &mut Int;
     tail op get() -> &mut Int;

@@ -45,9 +45,9 @@ It grows with the language. When a review rewrites code that checked into a bett
 | a handler installed inside library code | the effect in the function's row; the handler in `main` or the test | 7 |
 | an `enum` of policies matched at every use in a hot loop, or a policy handed down as a parameter, where one choice holds for the whole run | an effect with one handler per policy, installed where the choice is made: `if dense { with Table(&mut t) { search() } } else { with Sparse(&mut m) { search() } }`; each handler gets its own instance, with no branch per operation | 29 |
 | `replace(&mut c.cur, b)` with `cur: Box<T>` behind an `Rc`, an `&` or a `shared` receiver | `cur: Mutex<Box<T>>` changed in `with_lock`, the value kept inline, or an exclusive receiver | 10 |
-| a handler holding `mut h: &mut T` that only reads it, its results kept past the `with` or across another op | `h: &T`; a handler that writes ends each result's use before its next op | 11 |
+| an op answering `&*self.h` or `&mut *self.h` with `h: &mut T`, `&self.n` of a `mut` field, `&self.v` with `v: T` a handler's type parameter | `h: &T` and `self.h` where the handler only reads; `peek(f: fn(&T) -> R)` answering `f(self.h)`, `poke(f: fn(&mut T) -> R)`, where it writes; `self.n` by copy where the value is small | 11 |
 | `f(b, g(b))` with `b: &mut T` and `g` writing through it (`put_raw(b, put8(b, i, n), v)`) | `let j = g(b); f(b, j)`: the inner call first, its result bound | 12 |
-| `&self.n`, `&mut self.n` of a `mut` field in a `shared` handler's clause | `self.n` read by copy; `let s = self.s; s.hi = …; self.s = s`; lend only fields not declared `mut`, or drop `shared` | 13 |
+| `&self.n`, `&mut self.n` of a `mut` field in a `shared` handler's clause | `self.n` read by copy; `let s = self.s; s.hi = …; self.s = s`; lend only fields not declared `mut`, or lend the field inward to a callback (§11) | 13 |
 | `eval(&**a)` with `a: &Box<Expr>`, `size(&*m)` with `m: &mut T`, at a call | `eval(a)`, `size(m)`: a call weakens the reference to the one it declares | 14 |
 | `destroy old` (or an implicit drop, or a discarded `Some(v)`) of a value that frees, inside code within `realtime` | `dead.retire_or_abort(old)` into a `std::retire::Reclaimer` made before the limited code; `dead.reclaim()` after it | 15 |
 | `r.unwrap()` or `r.expect("m")` on a `Result` inside code within `realtime` or in a `terminal` clause | `r.ok().unwrap()`, `r.ok().expect("m")` or a `match`: `Result`'s own run the error's `Debug` to show it, which may diverge (`R-Residual`, `R-Conform`) | 15 |
@@ -580,49 +580,99 @@ fn main() -> Int with Alloc, Lock {
 //> trace:
 ```
 
-## 11. A handler that only reads holds `&T`
+## 11. A handler lends the state it writes inward
 
-An operation's result made through the handler's `&mut` state (`&*self.h` over `h: &mut Int`, `&**self.b` over `b: &mut Box<Int>`) borrows the handler's state, as a reborrow through `&'a mut &'b mut T` lives for `'a` in Rust (R-Loan clauses 3 and 23, design decision 84): it does not outlive the `with`, and the next operation of that handler, unless it is `shared`, is `error[R-Loan]` while it is live. A handler that only reads takes `&T`: a reborrow past a shared `&` keeps what it points to, so its results outlive the `with`. A handler that writes reads each result before its next operation.
+No borrow of state that a clause or `finally` may write leaves its clause (R-HandOut clause 8). An operation's result, or a `resume` value, borrows the state only through an *unwritten* field: one not declared `mut`, plain through shared borrows (no `Mutex` payload, no handle's target, no `Atomic` of a `Ptr`), and of a type that reaches no `&mut` at any depth. A field `h: &mut Int` is written even without `mut`: its clauses write through it, another operation or `finally` may do so while a borrow is out, and an `&mut` handed out lets the code performing the operation store through it a borrow that dies before the handler does. `&*self.h` or `&mut *self.h` as a result is ``error[R-HandOut]`` at the clause. So an operation hands out one of three things: the borrow an unwritten field holds, a copy, or nothing, the state lent inward to a callback.
+
+A handler that only reads the caller's storage holds `&T` and returns the borrow its field holds. That borrow points at the caller's `n`, not into the handler's state, so nothing of the state is lent and the result outlives the `with`.
 
 ```weir
-effect Cursor {
-    fn peek() -> &Int;
-    fn bump();
-}
-
-handler Over(mut h: &mut Int) for Cursor {
-    fn peek() {
-        &*self.h
-    }
-    fn bump() {
-        *self.h +%= 1
-    }
-}
-
 effect Look {
     fn look() -> &Int;
 }
 
 handler Reader(r: &Int) for Look {
     fn look() {
-        &*self.r
+        self.r
+    }
+}
+
+fn main() -> Int {
+    let n = 4;
+    let p = with l = Reader(&n) { l.look() };
+    *p
+}
+
+//> outcome: value 4
+//> trace:
+```
+
+A field of the handler's own that nothing writes (`cap: Int`) is lent by `&self.cap` too, but that borrow is of the state: it ends with the `with`, and while it lives the handler's next operation is ``error[R-Loan]`` unless the handler is `shared` (§13's `limit`).
+
+Where the caller needs to see or change state the handler writes, the operation takes a callback and hands it the borrow: `peek(f: fn(&Int) -> Int)` reads, `poke(f: fn(&mut Int) -> Int)` changes in place, and the operation's result is the callback's. The callback's type keeps the borrow inside the clause. Rust's twin, a `&mut self` method returning `&mut` into `self`, is ordinary there; a handler lends as Rust's `LocalKey::with` does, or a `RefCell` borrow scoped to a closure.
+
+```weir
+effect Cursor {
+    fn peek(f: fn(&Int) -> Int) -> Int;
+    fn poke(f: fn(&mut Int) -> Int) -> Int;
+}
+
+handler Over(h: &mut Int) for Cursor {
+    fn peek(f) {
+        f(self.h)
+    }
+    fn poke(f) {
+        f(self.h)
     }
 }
 
 fn main() -> Int {
     let n = 1;
     let v = with c = Over(&mut n) {
-        let a = *c.peek();
-        c.bump();
-        a +% *c.peek()
+        let a = c.peek(|x: &Int| *x +% 1);
+        let b = c.poke(|x: &mut Int| {
+            *x +%= 10;
+            *x
+        });
+        a +% b
     };
-    let p = with l = Reader(&n) { l.look() };
-    v +% *p
+    v +% n
 }
 
-//> outcome: value 5
+//> outcome: value 24
 //> trace:
 ```
+
+Where the value is small, the operation returns a copy, as `Cell::get` does:
+
+```weir
+effect Tally {
+    fn get() -> Int;
+    fn bump();
+}
+
+handler Count(mut n: Int) for Tally {
+    fn get() {
+        self.n
+    }
+    fn bump() {
+        self.n +%= 1
+    }
+}
+
+fn main() -> Int {
+    with t = Count(1) {
+        let a = t.get();
+        t.bump();
+        a +% t.get()
+    }
+}
+
+//> outcome: value 3
+//> trace:
+```
+
+Two things have none of these forms. A region owner held in handler state (an arena, a pool) cannot be given to the code performing the operation: returned as a borrow or by value it is ``error[R-HandOut]``, and a callback handed `&mut` to it cannot take it out (``error[W-ClosureBorrow]``: a closure returning a borrow of what it is handed is called by name only). A callback changes what it is handed in place, and may `replace` a heap owner such as a `Buf`; a region owner stays where it is. So the caller owns the arena from the start (`let ar = arena(); with ar { … }` around the code that allocates in it), or the handler allocates in it itself and destroys it in its own clauses or `finally`. And a generic handler cannot lend a field whose type is its type parameter: `fn get() -> &T` answered by `&self.v` in `handler Hold<T>(v: T)` is ``error[R-HandOut]``, since `T` may reach an `&mut`. Return a copy under `T: copy` (`fn get() -> T`, its body `self.v`), or lend inward (`fn see(f: fn(&T) -> Int) -> Int`, its body `f(&self.v)`).
 
 A handler that writes the caller's storage holds `&mut T` and may use a capability of its own row on it: `Record` grows the caller's `Buf` in a clause through the `Alloc` its row names. That instance was made before the `with`, which hands `&mut seen` beside it as a call hands its arguments, so the two are distinct storage (R-Loan clause 27); an instance in the row whose state borrows `seen` is `error[R-Loan]` at the `with`.
 
@@ -683,7 +733,7 @@ fn main() -> Int {
 
 ## 13. A `shared` handler's `mut` field is a cell: copy out, change, store back
 
-Every operation of a `shared` handler may write its `mut` fields in place, so no clause borrows one (R-SharedState clause 8, design decision 87): `&self.n`, `&mut self.n` or `&self.v[0]` there is ``error[R-SharedState]``, as Rust gives no borrow into a `Cell<T>`. Read the field by copy and write it by assignment or `replace`; a `copy` struct field changes as a `Cell<Span>` does, copied out, changed and stored back, as `widen` does below. A field not declared `mut` is frozen, so an operation may lend it (`limit`) and its borrow outlives the operations that change the cells. A handler that must lend the state it changes drops `shared`: its next operation is then ``error[R-Loan]`` while the borrow lives (§11).
+Every operation of a `shared` handler may write its `mut` fields in place, so no clause borrows one (R-SharedState clause 8, design decision 87): `&self.n`, `&mut self.n` or `&self.v[0]` there is ``error[R-SharedState]``, as Rust gives no borrow into a `Cell<T>`. Read the field by copy and write it by assignment or `replace`; a `copy` struct field changes as a `Cell<Span>` does, copied out, changed and stored back, as `widen` does below. A field not declared `mut` is frozen, so an operation may lend it (`limit`) and its borrow outlives the operations that change the cells. A handler that must lend the state it changes, `shared` or not, lends it inward to a callback (§11).
 
 ```weir
 struct Span: copy {

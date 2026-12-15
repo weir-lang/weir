@@ -2,7 +2,7 @@
 // Decision 3351. A backing over `al` or another instance enters nothing the loans hold, a borrow read first is dead where the closure runs, and handler code's in-place report asks only that the receiver be `shared` (value 26).
 //~ OUTCOME value 26
 effect Peek { tail op peek() -> &Int; }
-handler P(mut n: Int) for Peek { tail peek() { &self.n } }
+handler P(n: Int, mut b: Int) for Peek { tail peek() { &self.n } }
 handler PS(n: Int) for Peek shared { tail peek() { &self.n } }
 handler Tr[up: Alloc, p: Peek] for Alloc region up {
     tail alloc(l: Layout) { let r = p.peek(); up.alloc(l) }
@@ -38,7 +38,7 @@ effect U2 { tail op u(x: Arena) -> Int; }
 handler KE[e: Run] for U2 { tail u(x: Arena) { let n = e.run(|| -> Int { let r = alloc_ref(x, V { x: 1 }); r.x }); destroy x; n } }
 fn two[p: Peek](x1: Arena, x2: Arena) -> Int { destroy x1; let n = h[p](|| -> Int { let r = alloc_ref(x2, V { x: 1 }); r.x }); destroy x2; n }
 fn main[al: Alloc]() -> Int {
-    let n = with p = P(1) { with t = Tr[al, p] {
+    let n = with p = P(1, 0) { with t = Tr[al, p] {
         let n1 = callee[p](arena[al]());
         let n2 = own[p](arena[al]());
         let n3 = nested[p](arena[al]());
@@ -55,6 +55,6 @@ fn main[al: Alloc]() -> Int {
     let m = with k = K(1) { with k2 = K(2) { with t2 = Tr2[al, k2] { perform[k](arena[t2]()) } } };
     let e = with k = KS(1) { with t2 = Tr2[al, k] { with h = HE[k](arena[t2]()) { h.go() } } };
     let o = with r = E { with k = KE[r] { k.u(arena[al]()) } };
-    let w = with p = P(1) { with t = Tr[al, p] { two[p](arena[t](), arena[al]()) } };
+    let w = with p = P(1, 0) { with t = Tr[al, p] { two[p](arena[t](), arena[al]()) } };
     n +% s +% m +% e +% o +% w
 }

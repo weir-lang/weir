@@ -296,7 +296,7 @@ theorem site_walk {p : Program} {C : W2.Cert} {m : Nat} {h : HandlerDecl} {ed : 
     refine site_wq_bind (fr_discard (fr_handedValue _ _ _ _))
       (site_qs_discard (qs_handedValue_ok hm6)) fun _ s7 _ k7 f7 => ?_
     refine hjp _ _ ⟨k7, fun q => ⟨(f7 q).1, fun _ ht x hx => ?_⟩⟩
-    have := (f7 q).2 x hx
+    have := HandOK.state_true ((f7 q).2 x hx)
     simpa [ht] using this
   intro _ s7 ⟨k7, q7⟩
   have hm7 : s7.mute = 0 := by rw [k7.mute, hm6]

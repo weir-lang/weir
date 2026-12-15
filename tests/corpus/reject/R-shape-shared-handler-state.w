@@ -1,6 +1,7 @@
-// corpus.md §5.T R-shape-shared-handler-state ❌ R-ShapeStable, R-SharedState
-//~ ERROR R-ShapeStable @8
-//~ ERROR R-SharedState @8
+// corpus.md §5.T R-shape-shared-handler-state ❌ R-ShapeStable, R-SharedState, R-HandOut
+//~ ERROR R-HandOut @9
+//~ ERROR R-ShapeStable @9
+//~ ERROR R-SharedState @9
 //~ UNCHECKED violation shape
 enum Opt: forget { Full(Int), Empty }
 effect E { tail op peek() -> &Int; tail op clear() -> Unit; }

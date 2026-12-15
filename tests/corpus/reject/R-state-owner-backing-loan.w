@@ -1,9 +1,10 @@
-// corpus.md §5.K.4 R-state-owner-backing-loan ❌ R-Loan, R-Loan, R-Loan, R-Loan
+// corpus.md §5.K.4 R-state-owner-backing-loan ❌ R-HandOut, R-Loan, R-Loan, R-Loan, R-Loan
 // A handler's state holds an owner over `t`, whose clauses perform on `p`, while `r` borrows `p`'s state: a clause allocates through the arena field (`alloc_ref(self.o, …)`), through the pool field (`gen_new(self.nodes, …)`) or hands it to a helper that does (`grow(&mut self.nodes)`), and a `finally` allocates through it at the `with`'s end (decision 708). The handler's facts say its clauses (or its `finally`) enter the backing of an owner in the state, and each `with` enters the backings its constructor arguments brought wherever the instance is entered (each perform) or at its exits. Receiver-loan monitor.
-//~ ERROR R-Loan @25
-//~ ERROR R-Loan @30
-//~ ERROR R-Loan @35
-//~ ERROR R-Loan @42
+//~ ERROR R-HandOut @10
+//~ ERROR R-Loan @26
+//~ ERROR R-Loan @31
+//~ ERROR R-Loan @36
+//~ ERROR R-Loan @43
 //~ UNCHECKED violation receiver-loan
 effect Peek { tail op peek() -> &Int; }
 handler P(mut n: Int) for Peek { tail peek() { &self.n } }

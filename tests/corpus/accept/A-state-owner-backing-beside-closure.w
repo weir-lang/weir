@@ -2,7 +2,7 @@
 // The backings a state owner brings are those of the constructor arguments whose type is, holds or borrows an owner (`hands_instance`, decision 708): the pool's `al`, not the closure's `t`, which no clause calls. Value 1. (kills `replace Index<'p>::hands_instance -> bool with true`)
 //~ OUTCOME value 1
 effect Peek { tail op peek() -> &Int; }
-handler P(mut n: Int) for Peek { tail peek() { &self.n } }
+handler P(n: Int, mut b: Int) for Peek { tail peek() { &self.n } }
 handler Tr[up: Alloc, p: Peek] for Alloc region up {
     tail alloc(l: Layout) { let r = p.peek(); up.alloc(l) }
     tail free(m: Mem[_]) { let r = p.peek(); up.free(m) }
@@ -11,7 +11,7 @@ handler Tr[up: Alloc, p: Peek] for Alloc region up {
 effect E { tail op e() -> Unit; }
 handler Kp(nodes: Pool, f: fn() -> Int) for E { tail e() { let g = gen_new(self.nodes, 5); () } finally { let n = self.nodes; destroy n } }
 fn main[al: Alloc]() -> Int {
-    with p = P(1) { with t = Tr[al, p] {
+    with p = P(1, 0) { with t = Tr[al, p] {
         with k = Kp(pool[al](), || -> Int { let q = arena[t](); forget q; 5 }) { let r = p.peek(); k.e(); *r }
     } }
 }

@@ -1,16 +1,17 @@
-// corpus.md §5.K.4 R-implicit-release-loan ❌ R-Loan, R-Loan, R-Loan, R-Loan, R-Loan, R-Loan, R-Loan, R-Loan, R-Loan, R-Loan, R-Loan
+// corpus.md §5.K.4 R-implicit-release-loan ❌ R-HandOut, R-Loan, R-Loan, R-Loan, R-Loan, R-Loan, R-Loan, R-Loan, R-Loan, R-Loan, R-Loan, R-Loan
 // Every point where code drops an arena over `t`, whose `free` clause performs on `p`, releases it through `t` while `r` borrows `p`'s state (decision 704): a statement's value (a block, a call's result), the old value of an assignment (a `Mutex` local, an owner field), the rest of a projected temporary, a payload a `_` drops, the handler state a `with` drops at its end (no `finally`, one that consumes the field on only some paths, one that destroys it), and a pending operand an abort or a `break` abandons. Each goes through the one implicit release, which enters `t` and its Δ_inst. Receiver-loan monitor.
-//~ ERROR R-Loan @38
-//~ ERROR R-Loan @48
-//~ ERROR R-Loan @58
-//~ ERROR R-Loan @68
-//~ ERROR R-Loan @78
-//~ ERROR R-Loan @88
-//~ ERROR R-Loan @98
-//~ ERROR R-Loan @108
-//~ ERROR R-Loan @118
-//~ ERROR R-Loan @128
-//~ ERROR R-Loan @138
+//~ ERROR R-HandOut @17
+//~ ERROR R-Loan @39
+//~ ERROR R-Loan @49
+//~ ERROR R-Loan @59
+//~ ERROR R-Loan @69
+//~ ERROR R-Loan @79
+//~ ERROR R-Loan @89
+//~ ERROR R-Loan @99
+//~ ERROR R-Loan @109
+//~ ERROR R-Loan @119
+//~ ERROR R-Loan @129
+//~ ERROR R-Loan @139
 //~ UNCHECKED violation receiver-loan
 effect Peek { tail op peek() -> &Int; }
 handler P(mut n: Int) for Peek { tail peek() { &self.n } }

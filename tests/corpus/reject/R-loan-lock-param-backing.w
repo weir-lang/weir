@@ -1,6 +1,7 @@
-// corpus.md §5.K.65 R-loan-lock-param-backing ❌ R-Loan: a function hands its `&Mutex[Pool]` parameter to `with_lock` with a callback parameter, which may allocate through the pool, while its caller's `r` borrows the state of `p`, which the pool's backing `t` enters (decision 7169)
+// corpus.md §5.K.65 R-loan-lock-param-backing ❌ R-HandOut, R-Loan: a function hands its `&Mutex[Pool]` parameter to `with_lock` with a callback parameter, which may allocate through the pool, while its caller's `r` borrows the state of `p`, which the pool's backing `t` enters (decision 7169)
 // A callback parameter's body is unknown, so `with_lock` enters the backings the payload brought as a call's argument does (R-Owner clause 9): `crit`'s summary says it enters its first argument's backings, so the call enters `t`, whose `alloc` clause enters `p` while `r` is live. Unchecked, `receiver-loan` fires where `r` is read after the callback allocated.
-//~ ERROR R-Loan @19
+//~ ERROR R-HandOut @7
+//~ ERROR R-Loan @20
 //~ UNCHECKED violation receiver-loan
 effect Peek { tail op peek() -> &Int; }
 handler P(mut n: Int) for Peek { tail peek() { &self.n } }

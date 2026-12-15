@@ -2,7 +2,7 @@
 // Decision 2962. `KEnded` and `HoldEnded` read `*q` before the arena's backing runs, `Done` reads it before destroying `r`, `K` runs over the `shared` `S`, and `WG`'s glue destroys an arena over `al`, whose backing enters no instance (halts "done").
 //~ OUTCOME halt "done"
 effect Peek { tail op peek() -> &Int; }
-handler P(mut n: Int) for Peek { tail peek() { &self.n } }
+handler P(n: Int, mut b: Int) for Peek { tail peek() { &self.n } }
 handler Tr[up: Alloc, p: Peek] for Alloc region up {
     tail alloc(l: Layout) { let r = p.peek(); up.alloc(l) }
     tail free(m: Mem[_]) { let r = p.peek(); up.free(m) }
@@ -24,7 +24,7 @@ handler Done[f: Fatal, al: Alloc, p: Peek] for Q { linear a() cont k {
     f.fatal("done")
 } }
 fn main[f: Fatal, al: Alloc]() -> Int {
-    with p = P(1) { with t = Tr[al, p] {
+    with p = P(1, 0) { with t = Tr[al, p] {
         let n1 = with k = KEnded[p] { k.u(arena[al]()) };
         let n2 = with s = S(1) { with ts = Tr[al, s] { with k = K[s] { k.u(arena[ts]()) } } };
         let a3 = arena[t](); with a3 { let b = rc[a3.alloc](5); destroy b };

@@ -665,18 +665,18 @@ From tests/surface/reject/R-resume-value-state-loan.weir.
 
 ```weir
 // `p` borrows the state through `peek`'s `resume` value and is live across `h.bump()`
-effect Rd { once fn peek() -> &Int; fn bump(); }
-handler H(mut n: Int) for Rd with Panic { once fn peek() cont k { resume k(&self.n) } fn bump() { self.n += 1 } }
-fn main() -> Int with Panic { with h = H(1) { let p = h.peek(); h.bump(); *p } }
+effect Rd { once fn peek() -> &Bool; fn bump(); }
+handler H(k: Bool, mut n: Int) for Rd with Panic { once fn peek() cont k { resume k(&self.k) } fn bump() { self.n += 1 } }
+fn main() -> Int with Panic { with h = H(true, 1) { let p = h.peek(); h.bump(); if *p { 1 } else { 0 } } }
 ```
 
 ```text
 error[R-Loan]: `p` borrows the state of `h`, which this use may enter a clause of while the borrow
                is held
- --> example.weir:4:65
+ --> example.weir:4:71
   |
-4 | fn main() -> Int with Panic { with h = H(1) { let p = h.peek(); h.bump(); *p } }
-  |                                                                 ^^^^^^^^
+4 | ...t p = h.peek(); h.bump(); if *p { 1 } else { 0 } } }
+  |                    ^^^^^^^^
 ```
 
 ## R-Migrate
@@ -1037,20 +1037,19 @@ error[R-ShapeStable]: cannot borrow into an enum payload through a non-unique pa
 
 ## R-SharedState
 
-From tests/surface/reject/R-shared-state-cell-peek.weir.
+From tests/surface/reject/R-shared-state-cell-borrow.weir.
 
 ```weir
-// R-SharedState clause 8 (decisions 8061, 8065): every clause of a `shared` handler may write a `mut` field in place, so none borrows it; `peek` reads it by copy, or lends a field declared without `mut` (A-shared-state-cell-peek-copy). As `Cell<T>` in Rust is read and replaced by value, never borrowed. A type rule: nothing writes `n` while `p` is held here, and no monitor fires.
-effect Counter { fn peek() -> &Int; fn bump(); }
+// R-SharedState clause 8 (decisions 8061, 8065): every clause of a `shared` handler may write a `mut` field in place, so none borrows it, even for a borrow that never leaves the clause; `get` reads it by copy (`self.n`) instead. As `Cell<T>` in Rust is read and replaced by value, never borrowed. A type rule: nothing writes `n` while `p` is held here, and no monitor fires.
+effect Counter { fn get() -> Int; fn bump(); }
 handler C(mut n: Int): shared for Counter {
-    fn peek() { &self.n }
+    fn get() { let p = &self.n; *p }
     fn bump() { self.n = self.n +% 1; }
 }
 fn main() -> Int {
     with c = C(1) {
         c.bump();
-        let p = c.peek();
-        *p
+        c.get()
     }
 }
 ```
@@ -1058,10 +1057,10 @@ fn main() -> Int {
 ```text
 error[R-SharedState]: this borrows `self.n`, a `mut` field of a `shared` receiver's state, which
                       every clause of the instance may write in place
- --> example.weir:4:17
+ --> example.weir:4:24
   |
-4 |     fn peek() { &self.n }
-  |                 ^^^^^^^
+4 |     fn get() { let p = &self.n; *p }
+  |                        ^^^^^^^
   = read it by copy and write it by assignment or `replace`, or declare it without `mut` or the
     receiver exclusive
 ```

@@ -25,12 +25,15 @@ Grid row `<route>-<copy>-<body>`. Routes (how the second copy `b` reaches the ca
   dyn    a `dyn` closure capturing it, by `&`         state  handler state, through a capability
   clause a `tail` clause's parameter beside state     rc     an `Rc` payload holding it
   gen    a generic `T` instantiated at a struct       gmut   a generic `T` at `&mut Int` twice
-  opres  an op result the callee asks for             mm     an `&mut &mut Int` to the first copy
+  opres  lent inward to a callback the callee hands   mm     an `&mut &mut Int` to the first copy
+         `gg.get(|q| …)`
   field  the first copy read out of a field the second route holds
   nest   the route handed on to an inner callee with `a`
 Copies: `copy` (`let b = a`), `rb`/`rb2` (a reborrow, either way round), `id` (through `fn idm`),
 `fld` (a struct field), `optc` (an `Option` match), `arrc` (an array element), `repl` (`replace`),
-`opr` (an op result), `clo2` (a closure returning it), `sep` (no copy: `b = &mut n2`, the control).
+`opr` (the callback parameter `HG(a)` lends inward, the rest of `main` its body), `clo2` (a closure
+returning it), `sep` (no copy: `b = &mut n2`, the control). `HG` lends its state only inward: a
+borrow of it leaves no clause (R-HandOut clause 8).
 Bodies: `wow` (write a, write route, read a),
 `wr` (write route, read a), `rwr` (read a, write route, read a), `war` (write a, read route), `cw`
 (route written by a callee handed it, then read a).
@@ -72,8 +75,8 @@ effect Y { tail op poke() -> Unit; tail op peek() -> Int; }
 handler HY(mut q: &mut Int) for Y { tail poke() { *self.q = 2 } tail peek() { *self.q } }
 effect Z { tail op set(x: &mut Int) -> Int; }
 handler HZ(mut q: &mut Int) for Z { tail set(x: &mut Int) { *x = 1; *self.q = 2; *x } }
-effect G { tail op get() -> &mut Int; }
-handler HG(mut q: &mut Int) for G { tail get() { self.q } }
+effect G { tail op get(f: fn(&mut Int) -> Int) -> Int; }
+handler HG(mut q: &mut Int) for G { tail get(f: fn(&mut Int) -> Int) { f(&mut *self.q) } }
 fn wr(x: &mut Int) -> Unit { *x = 2 }
 fn rd(x: &Int) -> Int { *x }
 fn idm(x: &mut Int) -> &mut Int { x }
@@ -99,8 +102,8 @@ ROUTES = {
            "destroy hh;"),
     "gen": None,
     "gmut": None,
-    "opres": ("", "[gg: G]", "", "let q = gg.get(); *q = 2", "{ let q = gg.get(); *q }", "",
-              "with gg = HG(b) { CALL }"),
+    "opres": ("", "[gg: G]", "", "gg.get(|q: &mut Int| -> Int { *q = 2; 0 })",
+              "gg.get(|q: &mut Int| -> Int { *q })", "", "with gg = HG(b) { CALL }"),
     "mm": ("aa: &mut &mut Int", "", "&mut b", "**aa = 2", "**aa", "", None),
     "field": ("s: &mut M", "", "&mut ss", "*(*s).r = 2", "*(*s).r", "let ss = M { r: b, k: 0 };",
               None),
@@ -124,7 +127,7 @@ COPIES = {
     "optc": "let a = &mut n; let o0 = Some<&mut Int>(a); let b = match o0 { Some(x) => x, None => a };",
     "arrc": "let a = &mut n; let ar0 = [a]; let b = array_get(&ar0, 0usize);",
     "repl": "let k0 = 0; let a = &mut n; let s0 = C2 { r: &mut k0 }; let old = replace(&mut s0.r, a); let b = s0.r;",
-    "opr": "let a = &mut n; with g0 = HG(a) { let b = g0.get(); {REST} }",
+    "opr": "let a = &mut n; with g0 = HG(a) { g0.get(|b: &mut Int| -> Int { {REST} }) }",
     "clo2": "let a = &mut n; let mk = |x: &mut Int| -> &mut Int { x }; let b = mk(a);",
     "sep": "let n2 = 0; let a = &mut n; let b = &mut n2;",
 }
@@ -204,7 +207,8 @@ def program(route, copy, body):
     else:
         cw = {"sval": "wrc(c)", "smut": "wr((*c).r)", "arr": "wr(array_get(&xs, 0usize))",
               "opt": "match o { Some(x) => wr(x), None => {} }", "clo": "f()", "dyn": "f()",
-              "state": "pk[y]()", "rc": "wr((*h).r)", "opres": "wr(gg.get())", "mm": "wr(*aa)",
+              "state": "pk[y]()", "rc": "wr((*h).r)",
+              "opres": "gg.get(|q: &mut Int| -> Int { wr(q); 0 })", "mm": "wr(*aa)",
               "field": "wr((*s).r)", "sref": None}[route]
         if "{CW}" in b and cw is None:
             return None

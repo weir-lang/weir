@@ -1,8 +1,9 @@
-// corpus.md §5.O.6 R-terminal-op-lent-owner ❌ R-Conform, R-Bound, R-Loan: a `terminal` clause allocates through the arena its Δ_inst capability's op lends out of that instance's state, an arena over a backing whose `alloc` loops (decision 10330)
+// corpus.md §5.O.6 R-terminal-op-lent-owner ❌ R-HandOut, R-Conform, R-Bound, R-Loan: a `terminal` clause allocates through the arena its Δ_inst capability's op lends out of that instance's state, an arena over a backing whose `alloc` loops (decision 10330)
 // `Fail` was handed `g`, so the arena `g.get()` lends is out of its view (R-BoundSupply clause 4): the clause cannot be shown to terminate (R-Conform), and that unseen backing may enter `g` while the argument borrows its state (R-Loan). The perform requires `g: terminates` of the capability `main` supplies, whose clause row carries the lent field's backing with `Spin`'s `diverge` (R-BoundSupply clause 2), so the supply is R-Bound. Unchecked, the run loops in the backing (fuel).
-//~ ERROR R-Conform @13
-//~ ERROR R-Loan @13
-//~ ERROR R-Bound @14
+//~ ERROR R-HandOut @12
+//~ ERROR R-Conform @14
+//~ ERROR R-Loan @14
+//~ ERROR R-Bound @15
 //~ UNCHECKED inconclusive fuel
 struct S: forget { v: Int }
 handler Spin[up: Alloc] for Alloc region up { tail alloc(l: Layout) { loop {} } tail free(m: Mem[_]) { up.free(m) } tail resize(m: &mut Mem[_], l: Layout) { up.resize(m, l) } }

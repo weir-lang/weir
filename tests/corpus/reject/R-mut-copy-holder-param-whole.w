@@ -1,6 +1,8 @@
-// corpus.md §5.S.7 R-mut-copy-holder-param-whole ❌ R-Loan: a by-value `copy` struct parameter `s` is handed whole to an instance and written through `s.m` (hunt k06) (decision 7940)
+// corpus.md §5.S.7 R-mut-copy-holder-param-whole ❌ R-HandOut, R-Loan: a by-value `copy` struct parameter `s` is handed whole to an instance and written through `s.m` (hunt k06) (decision 7940)
 // The holder's copy reborrows what `s.m` points to; the write through `s.m` ends it.
-//~ ERROR R-Loan @9
+//~ ERROR R-HandOut @8
+//~ ERROR R-HandOut @10
+//~ ERROR R-Loan @11
 //~ UNCHECKED violation frozen-referent
 effect Pk2 { tail op peek() -> &Int; }
 handler HS(mut h: &mut Int) for Pk2 shared { tail peek() { &*self.h } }

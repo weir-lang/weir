@@ -1,7 +1,6 @@
-// corpus.md §5.S.2 R-loan-handle-rc-callee-store-then-write ❌ W-Type, R-Spawn: a callee stores `h: &Rc[heap] S2` through an `&mut` parameter, then writes through the payload's `&mut n` (hole 6724)
+// corpus.md §5.S.2 R-loan-handle-rc-callee-store-then-write ❌ W-Type: a callee stores `h: &Rc[heap] S2` through an `&mut` parameter, then writes through the payload's `&mut n` (hole 6724)
 // W-Type rejects the write through the payload's `&mut n` (W-Type clause 15), the one report: R-Loan's at `sneak`'s exit, where the write ended `h`'s entry loan the copy stored in `*out` held, went with decision 7770. Unchecked, frozen-referent reports the caller's read.
-//~ ERROR W-Type @8
-//~ ERROR R-Spawn @13
+//~ ERROR W-Type @7
 //~ UNCHECKED violation frozen-referent
 struct Holder: forget { p: Option<&Rc[heap] S2> }
 struct S2: forget { r: &mut Int }

@@ -1,7 +1,8 @@
-// corpus.md §5.O.7 R-loan-inst-op-result-direct ❌ R-Loan
+// corpus.md §5.O.7 R-loan-inst-op-result-direct ❌ R-HandOut, R-Loan
 
 // As R-loan-inst-op-result with `h.bump()`. Receiver-loan monitor. As R-loan-inst-op-result, entering `h` directly.
-//~ ERROR R-Loan @9
+//~ ERROR R-HandOut @8
+//~ ERROR R-Loan @10
 //~ UNCHECKED violation receiver-loan
 effect Rd { tail op peek() -> &Int; tail op bump() -> Unit; }
 handler H(mut n: Int) for Rd { tail peek() { &self.n } tail bump() { self.n = self.n +% 1 } }

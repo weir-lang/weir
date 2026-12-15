@@ -3,7 +3,7 @@
 //~ OUTCOME value 3
 //~ TRACE free
 effect Peek { tail op peek() -> &Int; }
-handler P(mut n: Int) for Peek { tail peek() { &self.n } }
+handler P(n: Int, mut b: Int) for Peek { tail peek() { &self.n } }
 handler Tr[up: Alloc, p: Peek] for Alloc region up {
     tail alloc(l: Layout) { let r = p.peek(); up.alloc(l) }
     tail free(m: Mem[_]) { let r = p.peek(); event("free"); up.free(m) }
@@ -25,7 +25,7 @@ handler Fixes[al: Alloc] for Q { once a() cont k {
     arena[al]()
 } }
 fn ended[al: Alloc]() -> Int {
-    with p = P(1) { with t = Tr[al, p] {
+    with p = P(1, 0) { with t = Tr[al, p] {
         let a = arena[t](); with a { let b = rc[a.alloc](5); destroy b };
         let q = p.peek();
         let n = *q;
@@ -38,7 +38,7 @@ fn ended[al: Alloc]() -> Int {
     } }
 }
 fn plain[al: Alloc]() -> Int {
-    with p = P(1) {
+    with p = P(1, 0) {
         let a = arena[al](); with a { let b = rc[a.alloc](5); destroy b };
         let q = p.peek();
         let z = with c = Catch {
@@ -50,7 +50,7 @@ fn plain[al: Alloc]() -> Int {
     }
 }
 fn fixed[al: Alloc]() -> Int {
-    with p = P(1) {
+    with p = P(1, 0) {
         let a = arena[al](); with a { let b = rc[a.alloc](5); destroy b };
         let q = p.peek();
         let d = with h = Fixes[al] { h.a(); a };

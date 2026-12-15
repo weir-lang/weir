@@ -1,6 +1,7 @@
-// corpus.md §5.W.18 R-dyn-cap-param-loan ❌ R-Dyn: a `dyn` body borrows one capability parameter's state and enters the other
+// corpus.md §5.W.18 R-dyn-cap-param-loan ❌ R-HandOut, R-Dyn: a `dyn` body borrows one capability parameter's state and enters the other
 // A call of a box reads only its type, so the body's loans on its capability parameters cannot be checked against what a call supplies: R-Dyn clause 4 at the literal (decision 735). Before, accepted, and `f[g, h]()` with `g = G[h]` fired the receiver-loan monitor.
-//~ ERROR R-Dyn @10
+//~ ERROR R-HandOut @7
+//~ ERROR R-Dyn @11
 //~ UNCHECKED violation receiver-loan
 effect Rd { tail op peek() -> &Int; tail op bump() -> Unit; }
 handler H(mut n: Int) for Rd { tail peek() { &self.n } tail bump() { self.n = self.n +% 1 } }

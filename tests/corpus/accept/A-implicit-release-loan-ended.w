@@ -3,7 +3,7 @@
 //~ OUTCOME value 11
 //~ TRACE free, free, free, free, free, free, free, free, free, free, free
 effect Peek { tail op peek() -> &Int; }
-handler P(mut n: Int) for Peek { tail peek() { &self.n } }
+handler P(n: Int, mut b: Int) for Peek { tail peek() { &self.n } }
 handler Tr[up: Alloc, p: Peek] for Alloc region up {
     tail alloc(l: Layout) { let r = p.peek(); up.alloc(l) }
     tail free(m: Mem[_]) { let r = p.peek(); event("free"); up.free(m) }
@@ -20,7 +20,7 @@ fn mkh(o: Arena) -> Hold { Hold { o: o, n: 1 } }
 fn idt(a: Arena) -> Arena { a }
 fn take2(a: Arena, n: Int) -> Int { forget a; n }
 fn at_stmt[al: Alloc]() -> Int {
-    with p = P(1) { with t = Tr[al, p] {
+    with p = P(1, 0) { with t = Tr[al, p] {
         let a = arena[t]();
         with a { let x = rc[a.alloc](5); destroy x; };
         
@@ -30,7 +30,7 @@ fn at_stmt[al: Alloc]() -> Int {
     } }
 }
 fn at_call[al: Alloc]() -> Int {
-    with p = P(1) { with t = Tr[al, p] {
+    with p = P(1, 0) { with t = Tr[al, p] {
         let a = arena[t]();
         with a { let x = rc[a.alloc](5); destroy x; };
         
@@ -40,7 +40,7 @@ fn at_call[al: Alloc]() -> Int {
     } }
 }
 fn at_local[al: Alloc]() -> Int {
-    with p = P(1) { with t = Tr[al, p] {
+    with p = P(1, 0) { with t = Tr[al, p] {
         let a = arena[t]();
         with a { let x = rc[a.alloc](5); destroy x; };
         let m = mutex(a); let m2 = mutex(arena[al]());
@@ -50,7 +50,7 @@ fn at_local[al: Alloc]() -> Int {
     } }
 }
 fn at_field[al: Alloc]() -> Int {
-    with p = P(1) { with t = Tr[al, p] {
+    with p = P(1, 0) { with t = Tr[al, p] {
         let a = arena[t]();
         with a { let x = rc[a.alloc](5); destroy x; };
         let h = mkh(a); let a2 = arena[al]();
@@ -60,7 +60,7 @@ fn at_field[al: Alloc]() -> Int {
     } }
 }
 fn at_project[al: Alloc]() -> Int {
-    with p = P(1) { with t = Tr[al, p] {
+    with p = P(1, 0) { with t = Tr[al, p] {
         let a = arena[t]();
         with a { let x = rc[a.alloc](5); destroy x; };
         
@@ -70,7 +70,7 @@ fn at_project[al: Alloc]() -> Int {
     } }
 }
 fn at_wild[al: Alloc]() -> Int {
-    with p = P(1) { with t = Tr[al, p] {
+    with p = P(1, 0) { with t = Tr[al, p] {
         let a = arena[t]();
         with a { let x = rc[a.alloc](5); destroy x; };
         let o = Some<Arena>(a);
@@ -80,7 +80,7 @@ fn at_wild[al: Alloc]() -> Int {
     } }
 }
 fn at_state[al: Alloc]() -> Int {
-    with p = P(1) { with t = Tr[al, p] {
+    with p = P(1, 0) { with t = Tr[al, p] {
         let a = arena[t]();
         with a { let x = rc[a.alloc](5); destroy x; };
         
@@ -90,7 +90,7 @@ fn at_state[al: Alloc]() -> Int {
     } }
 }
 fn at_finally[al: Alloc]() -> Int {
-    with p = P(1) { with t = Tr[al, p] {
+    with p = P(1, 0) { with t = Tr[al, p] {
         let a = arena[t]();
         with a { let x = rc[a.alloc](5); destroy x; };
         
@@ -100,7 +100,7 @@ fn at_finally[al: Alloc]() -> Int {
     } }
 }
 fn at_destroyed[al: Alloc]() -> Int {
-    with p = P(1) { with t = Tr[al, p] {
+    with p = P(1, 0) { with t = Tr[al, p] {
         let a = arena[t]();
         with a { let x = rc[a.alloc](5); destroy x; };
         
@@ -110,7 +110,7 @@ fn at_destroyed[al: Alloc]() -> Int {
     } }
 }
 fn at_abort[al: Alloc]() -> Int {
-    with p = P(1) { with t = Tr[al, p] {
+    with p = P(1, 0) { with t = Tr[al, p] {
         let a = arena[t]();
         with a { let x = rc[a.alloc](5); destroy x; };
         
@@ -120,7 +120,7 @@ fn at_abort[al: Alloc]() -> Int {
     } }
 }
 fn at_exit[al: Alloc]() -> Int {
-    with p = P(1) { with t = Tr[al, p] {
+    with p = P(1, 0) { with t = Tr[al, p] {
         let a = arena[t]();
         with a { let x = rc[a.alloc](5); destroy x; };
         

@@ -1,6 +1,7 @@
-// corpus.md §5.K.155 R-loan-lock-param-payload-backing ❌ R-Loan: `grow`'s `with_lock` callback allocates through the pool in a mutex its parameter borrows, whose backing `grow` does not see: its summary says it enters the backing of `m`, so `main` enters `t` at `grow(&m)` while `r` borrows `p`'s state
+// corpus.md §5.K.155 R-loan-lock-param-payload-backing ❌ R-HandOut, R-Loan: `grow`'s `with_lock` callback allocates through the pool in a mutex its parameter borrows, whose backing `grow` does not see: its summary says it enters the backing of `m`, so `main` enters `t` at `grow(&m)` while `r` borrows `p`'s state
 // A lock's callback enters the payload's backings in view where it uses the payload's owners (decision 1580); one out of view there is the caller's, which the lock says by marking what the payload is reached through (`Marks::backed`). A mutant dropping that mark accepts this (`violation[receiver-loan]`). Receiver-loan monitor.
-//~ ERROR R-Loan @24
+//~ ERROR R-HandOut @7
+//~ ERROR R-Loan @25
 //~ UNCHECKED violation receiver-loan
 effect Peek { tail op peek() -> &Int; }
 handler P(mut n: Int) for Peek { tail peek() { &self.n } }

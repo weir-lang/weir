@@ -1,10 +1,11 @@
-// corpus.md §5.K.4 R-generic-destroy-backing-loan ❌ R-Loan, R-Loan, R-Loan, R-Loan, R-Loan
+// corpus.md §5.K.4 R-generic-destroy-backing-loan ❌ R-HandOut, R-Loan, R-Loan, R-Loan, R-Loan, R-Loan
 // A generic unit destroys a value of its type parameter `T`, which this code instantiates with a pool over `t`, whose `free` performs on `p`, while `r` borrows `p`'s state: `kill<Pool>` destroys its argument, `pass<Pool>` hands it to `kill<T>`, `kill_w<Pool>` destroys a `W<T>` holding it, and the `finally` of `K<Pool>` destroys its state's `T` or hands it to `kill<T>` (`Kp`). The callee's summary says it destroys values of `T` (`destroys`): a call enters the backings of each argument whose declared type names one; a handler's `finally` that destroys a value of a type parameter enters the backing of what its state holds (decision 715). Receiver-loan monitor.
-//~ ERROR R-Loan @23
+//~ ERROR R-HandOut @11
 //~ ERROR R-Loan @24
 //~ ERROR R-Loan @25
 //~ ERROR R-Loan @26
 //~ ERROR R-Loan @27
+//~ ERROR R-Loan @28
 //~ UNCHECKED violation receiver-loan
 effect Peek { tail op peek() -> &Int; }
 handler P(mut n: Int) for Peek { tail peek() { &self.n } }

@@ -1,6 +1,7 @@
-// corpus.md §5.K.4 R-implicit-release-loan-mutex ❌ R-Loan: R-implicit-release-loan's `Mutex` local alone: assigning over `m` drops the live `Mutex[Arena]` it held, releasing the arena through `t`, whose `free` clause performs on `p` while `r` borrows `p`'s state
+// corpus.md §5.K.4 R-implicit-release-loan-mutex ❌ R-HandOut, R-Loan: R-implicit-release-loan's `Mutex` local alone: assigning over `m` drops the live `Mutex[Arena]` it held, releasing the arena through `t`, whose `free` clause performs on `p` while `r` borrows `p`'s state
 // Decision 3990: dropping a live mutex drops its payload as the payload's own drop would (`M::dropped`), so the arena is released there; judged as owed by `owes` instead, an arena owes nothing, nothing was released, and the unchecked run ended `value 1`. Receiver-loan monitor.
-//~ ERROR R-Loan @18
+//~ ERROR R-HandOut @7
+//~ ERROR R-Loan @19
 //~ UNCHECKED violation receiver-loan
 effect Peek { tail op peek() -> &Int; }
 handler P(mut n: Int) for Peek { tail peek() { &self.n } }

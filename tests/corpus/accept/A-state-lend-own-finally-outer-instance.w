@@ -3,6 +3,6 @@
 //~ OUTCOME value 1
 effect Rd { tail op peek() -> &Int; }
 effect Go { tail op go() -> Int; }
-handler S(mut x: Int) for Rd { tail peek() { &self.x } }
+handler S(x: Int, mut b: Int) for Rd { tail peek() { &self.x } }
 handler T[r: Rd](mut y: Int) for Go { tail go() { let p = r.peek(); self.y = 5; *p } }
-fn main() -> Int { with h = S(1) { with t = T[h](0) { t.go() } } }
+fn main() -> Int { with h = S(1, 0) { with t = T[h](0) { t.go() } } }

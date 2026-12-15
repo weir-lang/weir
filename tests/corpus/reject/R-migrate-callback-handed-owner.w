@@ -1,6 +1,7 @@
-// corpus.md §5.O.7 R-migrate-callback-handed-owner ❌ R-Bound: an arena over the exclusive `Tr` handed through a clause's callback parameter to a closure that allocates, waits on `main`'s `WorkStealing`, then ends: the clause's pin holds what it hands the callback (decision 13640's executor form)
+// corpus.md §5.O.7 R-migrate-callback-handed-owner ❌ R-HandOut, R-Bound: an arena over the exclusive `Tr` handed through a clause's callback parameter to a closure that allocates, waits on `main`'s `WorkStealing`, then ends: the clause's pin holds what it hands the callback (decision 13640's executor form)
 // `R`'s clause `run(a, g) { g(a) }` keeps nothing across its call of `g`, but the closure supplied holds its parameter across its own migration, entering `Tr` on the thread it moved to. In the clause the closure's held parameters are unknown, so the clause's pin for `g` holds what the call hands (decision 2180): `clause` needs a portable `mv`, and `main`'s `WorkStealing` is not (R-Bound, R-Migrate). Migration monitor. (kills `src/check/handlers.rs:3731:28: replace || with && in Checker<'p>::check_clause`, decision 13674)
-//~ ERROR R-Bound @23
+//~ ERROR R-HandOut @7
+//~ ERROR R-Bound @24
 //~ UNCHECKED violation migration
 effect Peek { tail op peek() -> &Int; }
 handler P(mut n: Int) for Peek { tail peek() { &self.n } }

@@ -1,6 +1,7 @@
-// corpus.md §5.S.2 R-loan-delta-cell-lend ❌ R-Loan clause 27's obligation for a field borrowing the state of an instance in `G`'s row
+// corpus.md §5.S.2 R-loan-delta-cell-lend ❌ R-HandOut, R-Loan clause 27's obligation for a field borrowing the state of an instance in `G`'s row
 // `G`'s state borrows `c`'s, through `c.get()`; entering `g` enters `c` while that loan is held (clause 16; decision 9630). Unchecked, `c`'s clause runs while `G`'s borrow of its state is used: receiver-loan.
-//~ ERROR R-Loan @11
+//~ ERROR R-HandOut @8
+//~ ERROR R-Loan @12
 //~ UNCHECKED violation receiver-loan
 effect Cell { tail op get() -> &mut {self} Int; tail op set(v: Int) -> Unit; }
 effect Sink { tail op put(v: Int) -> Unit; }

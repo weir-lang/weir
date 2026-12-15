@@ -1,6 +1,7 @@
-// corpus.md §5.J R-bound-closure-cap-lent-owner ❌ R-BoundSupply: a closure literal's own `Gb` capability parameter lends it the `&mut Option<Arena>` the handler's state holds, which it hands a function within `names only {Alloc, Free}`, over a backing whose clauses call a row-less extern (decision 10330)
+// corpus.md §5.J R-bound-closure-cap-lent-owner ❌ R-HandOut, R-BoundSupply: a closure literal's own `Gb` capability parameter lends it the `&mut Option<Arena>` the handler's state holds, which it hands a function within `names only {Alloc, Free}`, over a backing whose clauses call a row-less extern (decision 10330)
 // The closure was handed `h`, so the arena its op lends is out of its view (R-BoundSupply clause 4), as R-bound-op-lent-owner-unseen's is in a function: `rt` enters its backing, and nothing holds the closure within `soft`. Before, `h`'s state lent only what may reach a budget. Unchecked, the effect-row monitor fires inside `rt`.
-//~ ERROR R-BoundSupply @19
+//~ ERROR R-HandOut @10
+//~ ERROR R-BoundSupply @20
 //~ UNCHECKED violation effect-row
 extern "C" fn poke(a: Int) -> Int { a }
 struct Q: forget copy { x: Int }

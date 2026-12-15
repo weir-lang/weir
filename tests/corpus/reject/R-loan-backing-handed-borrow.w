@@ -1,10 +1,11 @@
-// corpus.md §5.K.155 R-loan-backing-handed-borrow ❌ R-Loan, R-SharedState: code hands an `&mut` borrow of the `shared` `p`'s state, together with an arena it was handed, to code that destroys the arena while it holds the borrow: a function's call, a clause's call, a callback's call, and a `with` whose `finally` destroys its arena field, the arena over `Tr[al, p]`, whose clauses read `p`
+// corpus.md §5.K.155 R-loan-backing-handed-borrow ❌ R-HandOut, R-Loan, R-SharedState: code hands an `&mut` borrow of the `shared` `p`'s state, together with an arena it was handed, to code that destroys the arena while it holds the borrow: a function's call, a clause's call, a callback's call, and a `with` whose `finally` destroys its arena field, the arena over `Tr[al, p]`, whose clauses read `p`
 // Decision 3251 (hole, found while tracing decision 3250). The check of a unit's unseen backings met the borrows live around the use, never the arguments the use hands with the owner, which the code running the backing holds there; a backing in view met them already (`entry_check`). Receiver-loan monitor.
-//~ ERROR R-SharedState @10
-//~ ERROR R-Loan @19
-//~ ERROR R-Loan @27
-//~ ERROR R-Loan @31
-//~ ERROR R-Loan @33
+//~ ERROR R-HandOut @11
+//~ ERROR R-SharedState @11
+//~ ERROR R-Loan @20
+//~ ERROR R-Loan @28
+//~ ERROR R-Loan @32
+//~ ERROR R-Loan @34
 //~ UNCHECKED violation receiver-loan
 effect Pk { tail op peek() -> &Int; tail op pm() -> &mut Int; }
 handler P(mut n: Int) for Pk shared { tail peek() { &self.n } tail pm() { &mut self.n } }

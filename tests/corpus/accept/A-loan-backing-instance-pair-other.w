@@ -2,7 +2,7 @@
 // Decision 3352. Entering the instance runs a backing that enters no instance the borrow holds (value 12).
 //~ OUTCOME value 12
 effect Peek { tail op peek() -> &Int; }
-handler P(mut n: Int) for Peek { tail peek() { &self.n } }
+handler P(n: Int, mut b: Int) for Peek { tail peek() { &self.n } }
 handler Tr[up: Alloc, p: Peek] for Alloc region up {
     tail alloc(l: Layout) { let r = p.peek(); up.alloc(l) }
     tail free(m: Mem[_]) { let r = p.peek(); up.free(m) }
@@ -15,7 +15,7 @@ fn g[p: Peek, k: Go]() -> Int { let q = p.peek(); let m = k.go(); m +% *q }
 effect Use { tail op u() -> Int; }
 handler KU[p: Peek, k: Go] for Use { tail u() { let q = p.peek(); let m = k.go(); m +% *q } }
 fn main[al: Alloc]() -> Int {
-    with p = P(1) { with t = Tr[al, p] {
+    with p = P(1, 0) { with t = Tr[al, p] {
         let n1 = with h = HA(arena[al]()) { g[p, h]() };
         let n2 = with h = HA(arena[al]()) { with u = KU[p, h] { u.u() } };
         n1 +% n2

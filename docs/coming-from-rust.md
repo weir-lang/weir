@@ -405,13 +405,14 @@ An `&mut` reached through `&mut`, `Box` and owned locals, an exclusive handler's
 
 ```weir
 effect Counter {
-    fn peek() -> &Int;
+    fn twice() -> Int;
     fn bump();
 }
 
 handler Count(mut n: Int): shared for Counter {
-    fn peek() {
-        &self.n
+    fn twice() {
+        let r = &self.n;
+        *r +% *r
     }
     fn bump() {
         self.n +%= 1
@@ -419,9 +420,9 @@ handler Count(mut n: Int): shared for Counter {
 }
 ```
 
-is ``error[R-SharedState]: this borrows `self.n`, a `mut` field of a `shared` receiver's state, which every clause of the instance may write in place: read it by copy and write it by assignment or `replace`, or declare it without `mut` or the receiver exclusive`` at `&self.n`. Return the value, `fn peek() -> Int` with `self.n` as its clause's body, as `Cell::get` does; lend only fields not declared `mut`, which nothing writes; or drop `shared`, and the handler's next operation is `error[R-Loan]` while a borrow it lent lives, as a `&mut self` method's result is in Rust. A `struct` field changes as a `Cell<Span>` does: copy it out, change the copy, store it back (docs/idioms.md §13). `finally` borrows its `mut` fields freely: it is no operation.
+is ``error[R-SharedState]: this borrows `self.n`, a `mut` field of a `shared` receiver's state, which every clause of the instance may write in place: read it by copy and write it by assignment or `replace`, or declare it without `mut` or the receiver exclusive`` at `&self.n`. Read the value, `self.n +% self.n`, as `Cell::get` does; lend only fields not declared `mut`, which nothing writes; or lend the field inward to a callback, as the next paragraph says. A `struct` field changes as a `Cell<Span>` does: copy it out, change the copy, store it back (docs/idioms.md §13). `finally` borrows its `mut` fields freely: it is no operation.
 
-**A handler's operation that hands out a borrow of its `&mut` state is a `&mut self` method returning one.** `&*self.h` over a field `h: &mut Int` borrows the handler, as `&*self.h` returned from `fn peek(&mut self) -> &i32` borrows `self` in Rust: the result does not outlive the `with`, and the handler's next operation while it is live is `error[R-Loan]` (design decision 84). A handler that only reads holds `&T`, whose reborrows outlive it, or is `shared` (docs/idioms.md §11).
+**Where a Rust method returns a borrow into `self`, a handler's operation lends inward.** A `&mut self` method returning `&mut` or `&` into `self` is ordinary Rust; an operation answering `&*self.h` over a field `h: &mut Int`, or `&self.n` of a `mut` field, is ``error[R-HandOut]`` at its clause: the handler's state can be written by its other operations or its `finally` while the borrow is out, and through an `&mut` the code performing the operation could store a borrow that dies before the handler. The operation takes a callback instead and hands it the borrow, `peek(f: fn(&Int) -> Int)` answering `f(self.h)`, as Rust's `LocalKey::with` or a `RefCell` borrow scoped to a closure; or it returns a copy. A field nothing writes (not `mut`, no cell or `&mut` in its type) is lent by `&`, and a handler that only reads holds `&T`, whose borrow outlives the `with` (docs/idioms.md §11).
 
 **`&*rc` borrows `rc`, as in Rust.** While a borrow into an `Rc` or `Arc` payload lives, the place holding the handle it went through is not replaced, reassigned or handed `&mut`: ``error[R-Loan]: `s` holds the shared loan `&*c`, ended by `&mut c` `` (design decision 85). Borrow through a clone that stays (`let d = rc_clone(&c); let s = &*d;`). Unlike Rust, the payload stays writable in place beside the borrow (it is a `Cell` for what owns nothing), and a `Ref` or `Gen` copy lends nothing, its target living with its region.
 

@@ -1,7 +1,8 @@
-// corpus.md §5.K.61 R-owner-backing-callback ❌ R-Loan, R-Loan: code handed an owner by a callee or by `with_lock` allocates through it: `apply` calls its callback with its arena, and a `with_lock` callback allocates through the pool its mutex holds, each while `r` borrows `p`'s state, which `t`'s clauses enter
+// corpus.md §5.K.61 R-owner-backing-callback ❌ R-HandOut, R-Loan, R-Loan: code handed an owner by a callee or by `with_lock` allocates through it: `apply` calls its callback with its arena, and a `with_lock` callback allocates through the pool its mutex holds, each while `r` borrows `p`'s state, which `t`'s clauses enter
 // A callback's body is unknown to the code that calls it, so handing it an owner may run that owner's backing there: `apply`'s summary now says it enters the backing of `a`. A closure's summary says which of its parameters' owners it uses (`ClosureSig::enters_backings`), and `with_lock` hands its callback the payload. Both calls ran `t.alloc` with nothing entering `t` (accepted at d22c4ec2, `violation[receiver-loan]`); the control-conformance oracle found the `with_lock` one (A-pool-mutex: the backing ran at the `with_lock`, which no check entered a backing at; decision 722). The `with_lock` callback's body sees the payload's backings now and enters `t` at its `gen_new` (decision 1580). Receiver-loan monitor.
-//~ ERROR R-Loan @19
-//~ ERROR R-Loan @28
+//~ ERROR R-HandOut @8
+//~ ERROR R-Loan @20
+//~ ERROR R-Loan @29
 //~ UNCHECKED violation receiver-loan
 effect Peek { tail op peek() -> &Int; }
 handler P(mut n: Int) for Peek { tail peek() { &self.n } }

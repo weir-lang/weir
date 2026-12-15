@@ -3,8 +3,8 @@
 //~ OUTCOME value 0
 fn id(r: &Int) -> &Int { r }
 effect Rd { tail op peek() -> &Int; }
-handler S(mut x: Int, mut y: Int) for Rd {
-    tail peek() { &self.x }
+handler S(k: Int, mut x: Int, mut y: Int) for Rd {
+    tail peek() { &self.k }
     finally[c] { let t = c.peek(); let a = *t; let p = id(&self.y); let q = &self.y; self.x = 5; let v = *p +% *q +% a; () }
 }
-fn main() -> Int { with h = S(1, 2) { 0 } }
+fn main() -> Int { with h = S(1, 1, 2) { 0 } }

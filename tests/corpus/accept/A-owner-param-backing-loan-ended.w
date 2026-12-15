@@ -2,7 +2,7 @@
 // As R-owner-param-backing-loan's `pools` with `p`'s state read before the calls: nothing borrows it where `grow` enters `t` (decision 699). Value 1.
 //~ OUTCOME value 1
 effect Peek { tail op peek() -> &Int; }
-handler P(mut n: Int) for Peek { tail peek() { &self.n } }
+handler P(n: Int, mut b: Int) for Peek { tail peek() { &self.n } }
 handler Tr[up: Alloc, p: Peek] for Alloc region up {
     tail alloc(l: Layout) { let r = p.peek(); up.alloc(l) }
     tail free(m: Mem[_]) { let r = p.peek(); up.free(m) }
@@ -10,7 +10,7 @@ handler Tr[up: Alloc, p: Peek] for Alloc region up {
 }
 fn grow(q: &mut Pool) -> Unit { let g = gen_new(*q, 5); () }
 fn main[al: Alloc]() -> Int {
-    with p = P(1) { with t = Tr[al, p] {
+    with p = P(1, 0) { with t = Tr[al, p] {
         let a = pool[t]();
         let pr = p.peek();
         let v = *pr;

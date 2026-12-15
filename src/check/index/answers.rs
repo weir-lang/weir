@@ -34,6 +34,7 @@ pub(in crate::check) enum Query {
     HoldsCode,
     Synchronised,
     Unplain,
+    UnplainOrMut,
 }
 
 /// One type walk (`Index::walk`): the (query, type) pairs it has entered, finished or not.
@@ -1662,9 +1663,24 @@ impl<'p> Index<'p> {
         self.expansive.is_empty()
             && !self.asked_bool(Query::Unplain, ty, TParams::NONE, Self::unplain_in)
     }
-    /// `plain_through_shared`'s complement, one part at a time: every form of type is named,
-    /// so a new one is a build error here, not a silent pass.
+    /// Whether `ty` is plain through shared borrows and reaches no `&mut` at any depth: then
+    /// nothing handed a value of it, or a borrow of one, writes anything through it, so a
+    /// handler field of it not declared `mut` is read-only for every clause and `finally`
+    /// (R-HandOut clause 8). The same walk as `plain_through_shared` with an exclusive borrow
+    /// one more unplain form, so the two cannot disagree on any other part.
+    pub(in crate::check) fn plain_without_mut(&self, ty: &Ty) -> bool {
+        self.expansive.is_empty()
+            && !self.asked_bool(Query::UnplainOrMut, ty, TParams::NONE, |s, t, tps, seen| {
+                s.unplain_walk(Query::UnplainOrMut, t, tps, seen)
+            })
+    }
     fn unplain_in(&self, ty: &Ty, tps: TParams<'_>, seen: Seen<'_>) -> bool {
+        self.unplain_walk(Query::Unplain, ty, tps, seen)
+    }
+    /// `plain_through_shared`'s complement, one part at a time, and with `query`
+    /// `Query::UnplainOrMut` `plain_without_mut`'s: every form of type is named, so a new one
+    /// is a build error here, not a silent pass.
+    fn unplain_walk(&self, query: Query, ty: &Ty, tps: TParams<'_>, seen: Seen<'_>) -> bool {
         match ty {
             Ty::Unit
             | Ty::Int
@@ -1680,13 +1696,16 @@ impl<'p> Index<'p> {
             | Ty::Simd(..)
             | Ty::Mask(..)
             | Ty::Bytes(_) => false,
+            Ty::Borrow(Mutability::Mut, ..) if query == Query::UnplainOrMut => true,
             Ty::Borrow(_, t, _)
             | Ty::Boxed(_, t)
             | Ty::Slice(_, t)
             | Ty::Array(_, t)
-            | Ty::Atomic(t) => self.unplain_in(t, tps, seen),
+            | Ty::Atomic(t) => self.unplain_walk(query, t, tps, seen),
             Ty::Named(n, ..) if self.declares(n) => {
-                self.named_any(Query::Unplain, ty, tps, seen, Self::unplain_in)
+                self.named_any(query, ty, tps, seen, |s, t, tps, seen| {
+                    s.unplain_walk(query, t, tps, seen)
+                })
             }
             Ty::Named(..)
             | Ty::Error

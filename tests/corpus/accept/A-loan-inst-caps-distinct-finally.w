@@ -3,7 +3,7 @@
 //~ OUTCOME value 0
 //~ TRACE fin
 effect Rd { tail op peek() -> &Int; tail op bump() -> Unit; }
-handler H(mut n: Int) for Rd { tail peek() { &self.n } tail bump() { self.n = self.n +% 1 } }
+handler H(n: Int, mut b: Int) for Rd { tail peek() { &self.n } tail bump() { self.b = self.b +% 1 } }
 effect U { tail op u() -> Int; }
 handler Z[e: Rd, f: Rd] for U { tail u() { 0 } finally { let p = e.peek(); f.bump(); let v = *p; event("fin"); () } }
-fn main() -> Int { with h = H(1) { with k = H(2) { with z = Z[h, k] { z.u() } } } }
+fn main() -> Int { with h = H(1, 0) { with k = H(2, 0) { with z = Z[h, k] { z.u() } } } }

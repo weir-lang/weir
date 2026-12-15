@@ -4,6 +4,6 @@
 //~ OUTCOME value 1
 //~ TRACE f
 effect Rd { tail op peek() -> &Int; tail op bump() -> Unit; }
-handler H(mut n: Int) for Rd { tail peek() { &self.n } tail bump() { self.n = self.n +% 1 } }
-fn main() -> Int { with h = H(1) { let f = || -> Unit { event("f") }; let p = h.peek(); f(); *p } }
-//| fn main() -> Int { with h = H(1) { let f = || -> Unit { event("f") }; let p = h.peek(); f(); *p } }
+handler H(n: Int, mut b: Int) for Rd { tail peek() { &self.n } tail bump() { self.b = self.b +% 1 } }
+fn main() -> Int { with h = H(1, 0) { let f = || -> Unit { event("f") }; let p = h.peek(); f(); *p } }
+//| fn main() -> Int { with h = H(1, 0) { let f = || -> Unit { event("f") }; let p = h.peek(); f(); *p } }

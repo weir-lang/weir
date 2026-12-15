@@ -1,6 +1,7 @@
-// corpus.md §5.S.7 R-mut-copy-two-instances-param ❌ R-Loan: R-mut-copy-two-instances-outer-write on a function's `&mut` parameter (hunt h11) (decision 7940)
+// corpus.md §5.S.7 R-mut-copy-two-instances-param ❌ R-HandOut, R-Loan: R-mut-copy-two-instances-outer-write on a function's `&mut` parameter (hunt h11) (decision 7940)
 // Both constructor arguments are reborrows of the parameter's referent.
-//~ ERROR R-Loan @9
+//~ ERROR R-HandOut @7
+//~ ERROR R-Loan @10
 //~ UNCHECKED violation frozen-referent
 effect Pk2 { tail op peek() -> &Int; }
 handler HS(mut h: &mut Int) for Pk2 shared { tail peek() { &*self.h } }

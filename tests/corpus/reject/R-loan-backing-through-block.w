@@ -1,7 +1,8 @@
-// corpus.md §5.K.4 R-loan-backing-through-block ❌ R-Loan, R-Loan
+// corpus.md §5.K.4 R-loan-backing-through-block ❌ R-HandOut, R-Loan, R-Loan
 // An owner made by a block (`{ arena[t]() }`) or returned by a call allocates through `t`, whose `alloc` clause performs on `p`, while `r` borrows `p`'s state (decision 698): the owner's backing is the instance its value depends on, so the allocation enters `t` and its Δ_inst. Receiver-loan monitor.
-//~ ERROR R-Loan @18
-//~ ERROR R-Loan @26
+//~ ERROR R-HandOut @8
+//~ ERROR R-Loan @19
+//~ ERROR R-Loan @27
 //~ UNCHECKED violation receiver-loan
 effect Peek { tail op peek() -> &Int; }
 handler P(mut n: Int) for Peek { tail peek() { &self.n } }

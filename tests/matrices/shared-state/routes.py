@@ -8,7 +8,7 @@ during the call by another route. A `shared` receiver's clauses write its `mut` 
 compatible with the instance's shared entries. Since design decision 87 a `mut` field of a
 `shared` handler is a cell no clause borrows.
 
-Subject rules: R-Loan R-Migrate R-SharedState
+Subject rules: R-HandOut R-Loan R-Migrate R-SharedState
 
 usage: routes.py --emit DIR (writes DIR/shared-state-<row>.w); `just matrices shared-state` checks
 every program and runs the monitors over the accepted ones (scripts/matrices.py,

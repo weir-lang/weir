@@ -7,7 +7,10 @@ read through the borrow: the MonitorHandles stream's five holes and every route 
 Axes: handle kind (`KIND`) x how the shared borrow is taken (`FORM`) x what the borrowed field
 holds (`CONTENT`) x how the write happens (`ROUTES`) x order (`bwr`: borrow, write, read; `brw`:
 borrow, read, write; `wbr`: write, borrow, read). Combinations that cannot be spelled are not
-generated. A program is named `{kind}-{form}-{content}-{route}-{order}`.
+generated. A program is named `{kind}-{form}-{content}-{route}-{order}`. Form `op` borrows the
+field through an op that lends it inward: `peek(|y| …)` hands the callback `&` of the field, and
+the code the order puts under the borrow runs in the callback (a borrow of handler state leaves
+no clause, R-HandOut clause 8).
 
 Subject rules: R-Loan R-ShapeStable R-SharedState R-Spawn R-Store W-Type
 
@@ -68,7 +71,7 @@ FORM = {
     "call": ("let y = idr(&{F});", "y", None),
     "elem": ("let y = array_ref(&{F}, 0usize);", "elem", {"arr"}),
     "view": ("let y = array_view(&{F});", "view", {"arr"}),
-    "op": ("let y = {OP}.peek();", "y", None),
+    "op": (None, "y", None),  # lent inward: `op_body`
     "closure": ("let g = || -> Int {{ {RD} }};", "g", None),
 }
 READ_ELEM = "*(*y).r"
@@ -120,6 +123,18 @@ def order_body(order, borrow, write, read):
     if order == "brw":
         return wrap([f"let v = {read};", write], "v")
     return [write] + wrap([], read)
+
+
+def op_body(order, op, fty, write, read):
+    """`order_body` of form `op`: the borrow `y` is the parameter of `{op}.peek`'s callback, whose
+    body is the code under the borrow."""
+    def peek(e):
+        return f"{op}.peek(|y: &{fty}| -> Int {{ {e} }})"
+    if order == "bwr":
+        return [peek(f"{write} {read}")]
+    if order == "brw":
+        return [f"let v = {peek(read)};", write, "v"]
+    return [write, peek(read)]
 
 
 def block(parts):
@@ -202,7 +217,9 @@ def program(kind, form, c, route, order):
             its.append(f"handler HF(mut h: {pty}) for Pw {{ tail poke() {{ () }} finally {{ {through} }} }}")
             write = f"with cw = HF({hval}) {{ cw.poke() }};"
     # --- the borrow.
-    if isinstance(fborrow, tuple):
+    if form == "op":
+        borrow = None
+    elif isinstance(fborrow, tuple):
         borrow = tuple(x.replace("{F}", F) for x in fborrow)
     else:
         borrow = (fborrow.replace("{F}", F).replace("{P}", P)
@@ -211,12 +228,12 @@ def program(kind, form, c, route, order):
     head = "use std::slice::{get_ref as slice_ref};\n" if form == "view" else ""
     if state:
         shared = " shared" if kind == "state-shared" else ""
-        ops = ["tail op poke() -> Int;"] + (["tail op peek() -> &" + fty + ";"] if form == "op" else [])
+        ops = ["tail op poke() -> Int;"] + ([f"tail op peek(f: fn(&{fty}) -> Int) -> Int;"] if form == "op" else [])
         its.append(f"effect Poke {{ {' '.join(ops)} }}")
         hp, ha = ("mut h: &Rc[heap] S", "&q") if kind == "state-rc" else (hparams, hargs)
         if form == "op":
-            clauses = f"tail poke() {{ {write} 0 }} tail peek() {{ &{F} }}"
-            mainbody = block(order_body(order, borrow.replace("{OP}", "c"), "c.poke();", read))
+            clauses = f"tail poke() {{ {write} 0 }} tail peek(f: fn(&{fty}) -> Int) {{ f(&{F}) }}"
+            mainbody = block(op_body(order, "c", fty, "c.poke();", read))
         else:
             body = block(order_body(order, borrow, write, read))
             clauses = (f"tail poke() {{ 0 }} finally {{ let z = {body}; }}" if route == "finally"
@@ -240,9 +257,9 @@ def program(kind, form, c, route, order):
         setup = setup.replace("{V}", sval)
         if form == "op":
             hty = ALIAS[kind][3]
-            its.append(f"effect Pk {{ tail op peek() -> &{fty}; }}")
-            its.append(f"handler HK(h: {hty}) for Pk {{ tail peek() {{ &(**self.h).{fname} }} }}")
-            body = f"with ck = HK(&q) {block(order_body(order, borrow.replace('{OP}', 'ck'), write, read))}"
+            its.append(f"effect Pk {{ tail op peek(f: fn(&{fty}) -> Int) -> Int; }}")
+            its.append(f"handler HK(h: {hty}) for Pk {{ tail peek(f: fn(&{fty}) -> Int) {{ f(&(**self.h).{fname}) }} }}")
+            body = f"with ck = HK(&q) {block(op_body(order, 'ck', fty, write, read))}"
         else:
             body = block(order_body(order, borrow, write, read))
             if kind == "gen":

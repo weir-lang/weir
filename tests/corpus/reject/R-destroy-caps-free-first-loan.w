@@ -1,6 +1,7 @@
-// corpus.md §5.K.3 R-destroy-caps-free-first-loan ❌ R-Loan: `destroy[fa] t` reclaims `t`'s heap box through `fa`, the first `Free` of `caps` serving `heap`, whose clause bumps `h` while `p` borrows its state
+// corpus.md §5.K.3 R-destroy-caps-free-first-loan ❌ R-HandOut, R-Loan: `destroy[fa] t` reclaims `t`'s heap box through `fa`, the first `Free` of `caps` serving `heap`, whose clause bumps `h` while `p` borrows its state
 // The checker charged the reclaim to the innermost `Free` in scope, `fb`, while the run performed `fa`'s `free` (decision 2161); both now take `caps` first (R-DropRow clause 9).
-//~ ERROR R-Loan @13
+//~ ERROR R-HandOut @7
+//~ ERROR R-Loan @14
 //~ UNCHECKED violation receiver-loan
 effect Rd { tail op peek() -> &Int; tail op bump() -> Unit; }
 handler H(mut n: Int) for Rd { tail peek() { &self.n } tail bump() { self.n = self.n +% 1 } }

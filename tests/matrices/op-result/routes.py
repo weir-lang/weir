@@ -4,7 +4,7 @@ two results of one handler instance whose loans reach the same storage, an `&mut
 from an `&mut` the state holds and a shared borrow of the state (or through it), did not meet
 in the caller.
 
-Subject rules: R-Dyn R-Loan R-SharedState W-Type
+Subject rules: R-Dyn R-HandOut R-Loan R-SharedState W-Type
 
 usage: routes.py --emit DIR (writes `DIR/op-result-<row>.w`). `just matrices op-result` checks every
 program and runs the monitors over the accepted ones (scripts/matrices.py, tests/matrices/list.txt);

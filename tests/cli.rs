@@ -8307,9 +8307,9 @@ fn use_of_a_mut_borrow_ending_its_reborrow_names_both() {
 
 /// A call or op result's loan keeps the name of the one loan it refines as it is (`get(&mut m)`
 /// is reported as the `&mut m` borrow), and is named by the result where it refines several,
-/// the exclusive field loans of a two-`&mut` state (`h.get()`; `result_loan`, decision 7383).
-/// The op result reborrows through the state's `&mut`, so it borrows the state too, which the
-/// second `h.get()` meets while `w` is live (R-Loan clauses 1 and 23, design decision 84).
+/// the two `&mut` arguments of an op that hands out a borrow of what it was handed
+/// (`h.get(&mut q, &mut z)`; `result_loan`, decision 7383). The result covers the storage
+/// `q`'s `&mut`s point to, which the callee may reach, so a reborrow through `q.b` ends it.
 #[test]
 fn result_loan_named_by_its_one_source_or_by_the_result() {
     let one = "fn get(r: &mut &mut Int) -> &mut Int { &mut **r }\n\
@@ -8332,14 +8332,16 @@ fn result_loan_named_by_its_one_source_or_by_the_result() {
          one.w:6:13: note: the shared borrow `&*m` is taken here, which ends it\n"
     );
     let two = "struct P2: forget { a: &mut Int, b: &mut Int }\n\
-               effect Rd { tail op get() -> &mut Int; }\n\
-               handler S(mut m: P2) for Rd { tail get() { &mut *self.m.a } }\n\
+               effect Rd { tail op get(p: &mut P2, r: &mut Int) -> &mut Int; }\n\
+               handler S for Rd { tail get(p: &mut P2, r: &mut Int) { &mut *p.a } }\n\
                fn main() -> Int {\n    \
                    let x = 1;\n    \
                    let y = 2;\n    \
-                   with h = S(P2 { a: &mut x, b: &mut y }) {\n        \
-                       let w = h.get();\n        \
-                       let w2 = h.get();\n        \
+                   let z = 3;\n    \
+                   let q = P2 { a: &mut x, b: &mut y };\n    \
+                   with h = S {\n        \
+                       let w = h.get(&mut q, &mut z);\n        \
+                       let w2 = &mut *q.b;\n        \
                        *w2 = 1;\n        \
                        *w = 5;\n        \
                        0\n    \
@@ -8349,12 +8351,11 @@ fn result_loan_named_by_its_one_source_or_by_the_result() {
     assert_eq!(code, 1, "{err}");
     assert_eq!(
         err,
-        "two.w:9:18: error[R-Loan]: `w` borrows the state of `h`, which this use may enter a \
-         clause of while the borrow is held\n\
-         two.w:11:10: error[R-Loan]: `w` holds the exclusive loan `h.get()`, ended by the write \
-         to `*w2`: while a borrow is live, nothing else borrows its place `&mut` or writes it\n\
-         two.w:8:17: note: the loan is taken here\n\
-         two.w:10:9: note: and ended here\n"
+        "two.w:13:10: error[R-Loan]: `w` holds the exclusive loan `h.get(&mut q, &mut z)`, \
+         ended by `&mut *q.b`: while a borrow is live, nothing else borrows its place `&mut` or \
+         writes it\n\
+         two.w:10:17: note: the loan is taken here\n\
+         two.w:11:18: note: and ended here\n"
     );
 }
 

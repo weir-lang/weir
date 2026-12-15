@@ -1,7 +1,8 @@
-// corpus.md §5.O.7 R-loan-inst-resume-value ❌ R-Loan
+// corpus.md §5.O.7 R-loan-inst-resume-value ❌ R-HandOut, R-Loan
 
 // `handler V[h: Rd] for Pk { once peek() cont k { resume k(h.peek()) } }`: the `resume` value is the op result, and it borrows `H`'s state (`Handed::own`). Receiver-loan monitor.
-//~ ERROR R-Loan @10
+//~ ERROR R-HandOut @9
+//~ ERROR R-Loan @11
 //~ UNCHECKED violation receiver-loan
 effect Rd { tail op peek() -> &Int; tail op bump() -> Unit; }
 effect Pk { once op peek() -> &Int; }

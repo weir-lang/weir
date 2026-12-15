@@ -1,14 +1,15 @@
-// corpus.md §5.V R-generic-with-home-and-cleanup ❌ W-Type, R-Home, R-Migrate, R-Loan, W-TypeArity, R-TypeBound, R-UnusedCap
+// corpus.md §5.V R-generic-with-home-and-cleanup ❌ R-HandOut, W-Type, R-Home, R-Migrate, R-Loan, W-TypeArity, R-TypeBound, R-UnusedCap
 // Generic handler installation (`check_with`): bad type arity returns early (W-TypeArity), a handler field whose type does not mention `_` does not fix the instance's ambient region (R-Home when a second field conflicts with the capability's region, W-Type before decision 3020), `cleanup` substitutes the handler's type arguments into `self` fields read by `finally` so holding `H<Rc[_] P>` across a migration point is R-Migrate (migration monitor), and `clause_precheck` runs `finally` when a suspending op returns `T` (which may carry a borrow) so a loan from `finally`'s `resume` is caught by R-Loan (receiver-loan monitor). Since decision 254 `TwoRef<Ref[a1] P>` is also R-TypeBound: `T: copy` admits no region handle.
-//~ ERROR R-Home @50
+//~ ERROR R-UnusedCap @22
+//~ ERROR R-HandOut @34
+//~ ERROR W-TypeArity @44
 //~ ERROR R-Home @51
-//~ ERROR R-Loan @64
-//~ ERROR R-Migrate @57
-//~ ERROR R-TypeBound @51
-//~ ERROR R-TypeBound @56
-//~ ERROR R-UnusedCap @21
-//~ ERROR W-Type @52
-//~ ERROR W-TypeArity @43
+//~ ERROR R-Home @52
+//~ ERROR R-TypeBound @52
+//~ ERROR W-Type @53
+//~ ERROR R-TypeBound @57
+//~ ERROR R-Migrate @58
+//~ ERROR R-Loan @65
 // bad_mig: `H<Rc[_] P>` also fails H's bounds at the installation (R-TypeBound @55): `Rc` is destruct, not `forget`, and destroying it frees storage in `_`, which H's `T: forget` bound does not supply. The migration error (R-Migrate @56) still fires.
 //~ UNCHECKED violation migration
 struct P: forget { x: Int }

@@ -1,6 +1,7 @@
-// corpus.md §5.S.2 R-state-lend-own-finally-inner-instance ❌ R-Loan: `finally[c]` installs `T[c]`, whose `go()` returns `r.peek()` through its Δ_inst; the body keeps `t.go()` across `self.x = 5`
+// corpus.md §5.S.2 R-state-lend-own-finally-inner-instance ❌ R-HandOut, R-Loan: `finally[c]` installs `T[c]`, whose `go()` returns `r.peek()` through its Δ_inst; the body keeps `t.go()` across `self.x = 5`
 // Found by the hunt of decision 8050. The inner instance's result borrows its Δ_inst's state, here `c`'s, the own instance's (R-HandOut clause 5; R-Loan clause 6): it lends `self`'s storage (decision 8050), which the write ends.
-//~ ERROR R-Loan @10
+//~ ERROR R-HandOut @10
+//~ ERROR R-Loan @11
 //~ UNCHECKED violation frozen-referent
 effect Rd { tail op peek() -> &Int; }
 effect Go { tail op go() -> &Int; }

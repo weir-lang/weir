@@ -162,6 +162,21 @@ def HandOK (s : St) (st fr : Bool) (x : Nat) : Prop :=
     (fr && (some x == s.ctx.frame || s.ctx.clauseRefs.contains x)) = true ∨
     (Check.usesMut s.prog && (s.flow.reach s.ctx.selfDeps.toList).contains x) = true
 
+/-- `HandOK` only widens with its state flag: a judgement that allows the state on fewer values
+(R-HandOut clause 8) lets through a subset of what allowing it always does. -/
+theorem HandOK.state_true {s : St} {st fr : Bool} {x : Nat} (h : HandOK s st fr x) :
+    HandOK s true fr x := by
+  cases st
+  · unfold HandOK at h ⊢
+    rcases h with h | h | h | h | h | h
+    · exact Or.inl h
+    · exact Or.inr (Or.inl h)
+    · exact Or.inr (Or.inr (Or.inl h))
+    · simp at h
+    · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inl h))))
+    · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr h))))
+  · exact h
+
 /-- A quiet `handedValue` changes nothing, and every node the value reaches is one it may hand
 out (`HandOK`, decision 3661). -/
 theorem qs_handedValue_ok {t : Check.CTy} {os : List Nat} {allow : Check.OpRes} {l : Nat} {s : St}

@@ -1,6 +1,7 @@
-// corpus.md §5.S.2 R-state-lend-own-finally-in-struct ❌ R-Loan: R-state-lend-own-finally-write with the result kept in a struct, `K { r: c.peek() }`, read as `*k.r`
+// corpus.md §5.S.2 R-state-lend-own-finally-in-struct ❌ R-HandOut, R-Loan: R-state-lend-own-finally-write with the result kept in a struct, `K { r: c.peek() }`, read as `*k.r`
 // Found by proof (decision 8012's p5). The struct holds the result's loan of `self`'s state (decision 8050), which `self.x = 5` ends; the read through it is R-Loan.
-//~ ERROR R-Loan @9
+//~ ERROR R-HandOut @9
+//~ ERROR R-Loan @10
 //~ UNCHECKED violation frozen-referent
 struct K: forget { r: &Int }
 effect Rd { tail op peek() -> &Int; }

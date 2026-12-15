@@ -1,7 +1,8 @@
-// corpus.md §5.O.7 R-loan-param-referent-store ❌ R-Loan
+// corpus.md §5.O.7 R-loan-param-referent-store ❌ R-HandOut, R-Loan
 
 // `g` stores, through `a.put(q)`, a loan of `h`'s state (`V2`'s Δ_inst) into `*q`, the caller's storage, and then `b.bump()` enters `h`: the loan is held after `g` returns, so it meets the entry whatever `g` itself uses later (mutation finding on R-loan-inst-shared-wrapper-store, `stmt-closure > stmt-sink > stmt-guard`; decision 470). Receiver-loan monitor.
-//~ ERROR R-Loan @12
+//~ ERROR R-HandOut @8
+//~ ERROR R-Loan @13
 //~ UNCHECKED violation receiver-loan
 effect Rd { tail op peek() -> &Int; tail op bump() -> Unit; }
 handler H(mut n: Int) for Rd { tail peek() { &self.n } tail bump() { self.n = self.n +% 1 } }

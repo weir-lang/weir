@@ -1,6 +1,7 @@
-// corpus.md §5.K.155 R-loan-backing-answer-exit ❌ R-Loan: a `once` clause destroys the `with`'s value, an arena over `Tr`, then throws to an outer `Catch` while `main` borrows `p`'s state
+// corpus.md §5.K.155 R-loan-backing-answer-exit ❌ R-HandOut, R-Loan: a `once` clause destroys the `with`'s value, an arena over `Tr`, then throws to an outer `Catch` while `main` borrows `p`'s state
 // Decision 2964 (hole). A clause that may destroy an owner-holding `R` enters its backing at the `with`'s exit, which the code around the `with` now meets. Receiver-loan monitor.
-//~ ERROR R-Loan @24
+//~ ERROR R-HandOut @7
+//~ ERROR R-Loan @25
 //~ UNCHECKED violation receiver-loan
 effect Peek { tail op peek() -> &Int; }
 handler P(mut n: Int) for Peek { tail peek() { &self.n } }

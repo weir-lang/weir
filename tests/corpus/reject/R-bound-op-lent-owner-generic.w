@@ -1,6 +1,7 @@
-// corpus.md §5.J R-bound-op-lent-owner-generic ❌ R-BoundSupply: R-bound-op-lent-owner-caprow over a generic handler `HB<T>` whose op lends its `T` field, installed at `T = Option<Arena>`, the arena over a backing whose clauses call a row-less extern (decision 10330)
+// corpus.md §5.J R-bound-op-lent-owner-generic ❌ R-HandOut, R-BoundSupply: R-bound-op-lent-owner-caprow over a generic handler `HB<T>` whose op lends its `T` field, installed at `T = Option<Arena>`, the arena over a backing whose clauses call a row-less extern (decision 10330)
 // The `with` judges the fields and the op's result as it instantiates them: `Option<Arena>` reaches an owner, so the lent field's backing `Bk` is in the instance's clause row, `{foreign}`, which `soft` excludes where `main` supplies `g`. Unchecked, the effect-row monitor fires inside `rt`'s callee.
-//~ ERROR R-BoundSupply @13
+//~ ERROR R-HandOut @10
+//~ ERROR R-BoundSupply @14
 //~ UNCHECKED violation effect-row
 extern "C" fn poke(a: Int) -> Int { a }
 struct Q: forget copy { x: Int }

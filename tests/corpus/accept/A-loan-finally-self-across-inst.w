@@ -3,10 +3,10 @@
 // Value 0.
 //~ OUTCOME value 0
 effect Rd { tail op peek() -> &Int; tail op bump() -> Unit; }
-handler H(mut n: Int) for Rd { tail peek() { &self.n } tail bump() { self.n = self.n +% 1 } }
+handler H(n: Int, mut b: Int) for Rd { tail peek() { &self.n } tail bump() { self.b = self.b +% 1 } }
 handler V[h: Rd](m: Int) for Rd {
     tail peek() { h.peek() }
     tail bump() { h.bump() }
     finally[c] { let p = &self.m; h.bump(); let v = *p; () }
 }
-fn main() -> Int { with h = H(1) { with w = V[h](2) { 0 } } }
+fn main() -> Int { with h = H(1, 0) { with w = V[h](2) { 0 } } }

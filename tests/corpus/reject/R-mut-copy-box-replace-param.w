@@ -1,6 +1,7 @@
-// corpus.md §5.S.7 R-mut-copy-box-replace-param ❌ R-Loan: `let q = r` of a `&mut Box` parameter, the instance on `q`, then `replace(r, …)` and destroy while `p` borrows into the box (hunt h24) (decision 7940)
+// corpus.md §5.S.7 R-mut-copy-box-replace-param ❌ R-HandOut, R-Loan: `let q = r` of a `&mut Box` parameter, the instance on `q`, then `replace(r, …)` and destroy while `p` borrows into the box (hunt h24) (decision 7940)
 // The copy's reborrow is ended by `replace(r, …)`; unchecked, `*p` reads the destroyed box.
-//~ ERROR R-Loan @7
+//~ ERROR R-HandOut @7
+//~ ERROR R-Loan @8
 //~ UNCHECKED violation object-liveness
 effect Pk2 { tail op peek() -> &Int; }
 handler HB(mut h: &mut Box[heap] Int) for Pk2 shared { tail peek() { &**self.h } }

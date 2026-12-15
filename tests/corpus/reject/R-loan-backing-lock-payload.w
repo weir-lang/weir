@@ -1,5 +1,6 @@
-// corpus.md §5.K.168 R-loan-backing-lock-payload ❌ R-Loan: a `with_lock` callback allocates through the mutex's arena payload, whose backing peeks exclusive `p`, while the function holds a borrow of `p`
-//~ ERROR R-Loan @15
+// corpus.md §5.K.168 R-loan-backing-lock-payload ❌ R-HandOut, R-Loan: a `with_lock` callback allocates through the mutex's arena payload, whose backing peeks exclusive `p`, while the function holds a borrow of `p`
+//~ ERROR R-HandOut @7
+//~ ERROR R-Loan @16
 // Decision 3625 (hole, found by review during the R-Envelope simplification attempt, decision 3620). The payload's marks reached the mutex as `backed` but not `backed_loans`, and its stand-in named only the payload's locals. Accepted at 0a22b32b.
 //~ UNCHECKED violation receiver-loan
 effect Peek { tail op peek() -> &Int; }

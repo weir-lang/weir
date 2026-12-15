@@ -1,6 +1,7 @@
-// corpus.md §5.J R-bound-op-lent-owner-unseen ❌ R-BoundSupply: an unlimited function hands a function within `names only {Alloc, Free}` the `&mut Arena` its `Gb` capability's op lends out of the handler's state, an arena over a backing whose clauses call a row-less extern (decision 10330)
+// corpus.md §5.J R-bound-op-lent-owner-unseen ❌ R-HandOut, R-BoundSupply: an unlimited function hands a function within `names only {Alloc, Free}` the `&mut Arena` its `Gb` capability's op lends out of the handler's state, an arena over a backing whose clauses call a row-less extern (decision 10330)
 // `mk` was handed `g`, so the arena `g.get()` lends is out of its view (R-BoundSupply clause 4), as a parameter's referent is: `rt` enters its backing, so `mk` must itself be within `soft`. Before, only an op whose result may reach a *budget* lent its state (`LocalInfo::lent`), and `mk` saw nothing it brought. Unchecked, the effect-row monitor fires inside `rt`.
-//~ ERROR R-BoundSupply @12
+//~ ERROR R-HandOut @10
+//~ ERROR R-BoundSupply @13
 //~ UNCHECKED violation effect-row
 extern "C" fn poke(a: Int) -> Int { a }
 struct Q: forget copy { x: Int }

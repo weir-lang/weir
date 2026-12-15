@@ -4,5 +4,5 @@
 effect Y { linear op wait() -> Unit; }
 handler HY for Y { linear wait() cont k { resume k(()) } }
 effect Pk2 { tail op peek() -> &Int; tail op poke() -> Unit; }
-handler HP(mut h: &mut Int) for Pk2 { tail peek() { &*self.h } tail poke() { *self.h = 7 } }
-fn main() -> Int { let n = 1; with y = HY { with c = HP(&mut n) { let p = c.peek(); y.wait(); *p } } }
+handler HP(n: Int, mut b: Int) for Pk2 { tail peek() { &self.n } tail poke() { self.b = 7 } }
+fn main() -> Int { with y = HY { with c = HP(1, 0) { let p = c.peek(); y.wait(); *p } } }

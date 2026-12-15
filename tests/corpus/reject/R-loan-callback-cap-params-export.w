@@ -1,7 +1,8 @@
-// corpus.md §5.K.15 R-loan-callback-cap-params-export ❌ R-Loan
+// corpus.md §5.K.15 R-loan-callback-cap-params-export ❌ R-HandOut, R-Loan
 
 // `f` holds a loan of `e` across `g()`; `k` supplies a closure entering its other parameter `c`, so `k` exports the pair to its caller, and `main` supplies `c = G[h]`, `e = h`; unchecked, receiver-loan. (kills `src/check/calls.rs:1256:62: replace != with == in Checker<'p>::callback_loans`)
-//~ ERROR R-Loan @12
+//~ ERROR R-HandOut @8
+//~ ERROR R-Loan @13
 //~ UNCHECKED violation receiver-loan
 effect Rd { tail op peek() -> &Int; tail op bump() -> Unit; }
 handler H(mut n: Int) for Rd { tail peek() { &self.n } tail bump() { self.n = self.n +% 1 } }

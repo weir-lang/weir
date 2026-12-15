@@ -1,7 +1,8 @@
-// corpus.md §5.T R-shape-ref-op-result ❌ R-ShapeStable, W-Type
+// corpus.md §5.T R-shape-ref-op-result ❌ R-ShapeStable, W-Type, R-HandOut
 // A clause cannot hand out a borrow into an enum taken through a `Ref[r]` field.
-//~ ERROR R-ShapeStable @9
-//~ ERROR W-Type @9
+//~ ERROR R-HandOut @10
+//~ ERROR R-ShapeStable @10
+//~ ERROR W-Type @10
 //~ UNCHECKED violation shape
 enum Opt: forget copy { Full(Int), Empty }
 struct Cell: forget copy { slot: Opt }

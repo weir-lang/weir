@@ -1,7 +1,8 @@
-// corpus.md §5.O.7 R-loan-inst-caps-wrapper ❌ R-Loan
+// corpus.md §5.O.7 R-loan-inst-caps-wrapper ❌ R-HandOut, R-Loan
 
 // R-loan-inst-caps-alias with `U[w, h]` and `w = V[h]` (`shared`): in `U`'s clause the borrow of `a`'s state node is a loan of `w`'s state or of `h`'s, `V`'s `peek` being unknown there, and `b.bump()` enters `h`. The clause check compared only `a`'s own instance with what the use enters (decision 294). The loan is reported at the `with`, where `h` is in `w`'s Δ_inst (`site_loans`, decision 334). Receiver-loan monitor.
-//~ ERROR R-Loan @11
+//~ ERROR R-HandOut @9
+//~ ERROR R-Loan @12
 //~ UNCHECKED violation receiver-loan
 effect Rd { tail op peek() -> &Int; tail op bump() -> Unit; }
 effect X { tail op x() -> Int; }

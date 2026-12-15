@@ -673,17 +673,22 @@ impl<'p> Checker<'p> {
         let own = ctx.resume_site
             && matches!(ctx.lookup(k), Some(Binding::Local(id)) if flow.owner(*id) == Owner::OwnCont);
         if ctx.resume_site {
+            // R-HandOut clause 8, as for a clause's value.
+            let kept = (ctx.clause.as_ref()).is_none_or(|c| {
+                self.state_lends_written(&c.fields, &vt)
+                    && !self.lends_unwritten_only(ctx, flow, &c.fields, &origins)
+            });
             let allow = OpResult {
                 args: false,
-                state: true,
+                state: !kept,
                 deps: true,
                 frame: own,
                 inst: true,
             };
             let what = "the `resume` value, which the resumed body holds as its op result,";
             let none = BTreeSet::new();
-            let (got, _) =
-                self.handed_value(ctx, flow, (&vt, &origins, &none), allow, what, v.span);
+            let handed = (&vt, &origins, &none);
+            let (got, _) = self.handed_value(ctx, flow, handed, (allow, kept), what, v.span);
             if let Some(h) = self.handed.last_mut() {
                 let to = if own { &mut h.own } else { &mut h.other };
                 to.join(got);
@@ -766,15 +771,16 @@ impl<'p> Checker<'p> {
     /// `abort` value (the `with`'s). It may reach, by its origins and the binders of the regions
     /// its type names (R-Escape), only what outlives this code and what a `resume` value borrows
     /// (`Ctx::answer`, which outlives the state and the body's frames), and the handler's state
-    /// and the perform site's frame where `allow` says so (`left_behind`). Returns what it
-    /// borrows of those, and whether it names a region it may not. Nor, by R-ShapeStable, into an
-    /// enum payload or through a non-unique path (`shape_exit`).
+    /// and the perform site's frame where `allow` says so (`left_behind`); `kept` when R-HandOut
+    /// clause 8 is what cleared `allow.state`, which a refused borrow of the state then cites.
+    /// Returns what it borrows of those, and whether it names a region it may not. Nor, by
+    /// R-ShapeStable, into an enum payload or through a non-unique path (`shape_exit`).
     pub(super) fn handed_value(
         &mut self,
         ctx: &Ctx,
         flow: &Flow,
         (ty, origins, tied): (&Ty, &BTreeSet<usize>, &BTreeSet<usize>),
-        allow: OpResult,
+        (allow, kept): (OpResult, bool),
         what: &str,
         span: Span,
     ) -> (OpResult, bool) {
@@ -794,7 +800,10 @@ impl<'p> Checker<'p> {
                 Some(r) => format!("names region `{r}`, which `{}` owns", l.label()),
                 None => format!("borrows {}", ctx.storage_label(x)),
             };
-            let msg = format!("{what} outlives this code, and it {it}, which ends first");
+            let mut msg = format!("{what} outlives this code, and it {it}, which ends first");
+            if kept && Some(x) == ctx.self_state {
+                msg.push_str(": no borrow of state a clause may write leaves its clause (R-HandOut clause 8); hand out a copy, or lend inward by taking a callback `f: fn(&T) -> R within names only {}` and returning `f(&self.x)`");
+            }
             self.err(Rule::HandOut, span, msg);
         }
         (
@@ -2912,13 +2921,79 @@ impl<'p> Checker<'p> {
     /// type that some field holds as a place of the state, not behind a borrow (a borrow field's
     /// referent is what the fields borrow). A type parameter or answer type matches any type.
     fn state_lends(&self, h: &HandlerDecl, ret: &Ty) -> bool {
+        self.fields_lend(h.fields.iter(), ret)
+    }
+
+    /// Whether handler field `p` is unwritten state, which R-HandOut clause 8 lets a borrow of
+    /// leave its clause: not declared `mut`, and of a type plain through shared borrows that
+    /// reaches no `&mut` at any depth (`Index::plain_without_mut`). Plain rules out a `Mutex`
+    /// payload, a handle's target, raw storage, an `Atomic` of a `Ptr`, code, a type parameter
+    /// and an unknown type (decision 12629's walk; an `Atomic` of an integer or `Bool` is
+    /// plain); an `&mut` field not declared `mut` is still written through by whatever it is
+    /// handed (`reb(self.k)`, `self.k.set(9)`), the clause's own calls included. Both of clause
+    /// 8's gates read this one predicate.
+    fn unwritten_field(&self, p: &Param) -> bool {
+        !p.mutable && self.idx.plain_without_mut(&p.ty)
+    }
+
+    /// Whether a value of `ret` may borrow state some code may write while it lives, which
+    /// R-HandOut clause 8 keeps in its clause: a place of a field that is not unwritten
+    /// (`unwritten_field`). An unwritten one is read-only for every clause and `finally` while
+    /// the `with` body runs, so a borrow of it may leave.
+    pub(super) fn state_lends_written(&self, fields: &[Param], ret: &Ty) -> bool {
+        let written = (fields.iter()).filter(|f| !self.unwritten_field(f));
+        self.fields_lend(written, ret)
+    }
+
+    /// R-HandOut clause 8 by place: a value whose type may lend a written field leaves its
+    /// clause borrowing the state only if every loan of the state it reaches, and every loan
+    /// such a loan refines, names as its first step an unwritten field (`unwritten_field`), and
+    /// it reaches one. A state reached through no loan, or through a loan whose place starts
+    /// elsewhere (a dereference, an unknown step), keeps it.
+    pub(super) fn lends_unwritten_only(
+        &self,
+        ctx: &Ctx,
+        flow: &Flow,
+        fields: &[Param],
+        origins: &BTreeSet<usize>,
+    ) -> bool {
+        let Some(s) = ctx.self_state else {
+            return true;
+        };
+        let mut todo: Vec<usize> = flow.reach(origins).into_iter().collect();
+        let mut seen = BTreeSet::new();
+        let mut named = false;
+        while let Some(o) = todo.pop() {
+            let o = ctx.ended_loan(o).unwrap_or(o);
+            if !seen.insert(o) {
+                continue;
+            }
+            let Some(l) = ctx.nodes.loans.get(&o) else {
+                continue;
+            };
+            todo.extend(l.via.iter().copied());
+            if !l.base.contains(&s) {
+                continue;
+            }
+            let exempt =
+                |f: &str| (fields.iter()).any(|p| *p.name == *f && self.unwritten_field(p));
+            match l.path.first() {
+                Some(super::path::Step::Field(f)) if exempt(f) => named = true,
+                _ => return false,
+            }
+        }
+        named
+    }
+
+    /// `state_lends` over the fields `fields`.
+    fn fields_lend<'f>(&self, fields: impl Iterator<Item = &'f Param> + Clone, ret: &Ty) -> bool {
         let mut targets = Vec::new();
         if !self.borrow_targets(ret, &mut targets, &mut BTreeSet::new()) {
-            return !h.fields.is_empty();
+            return fields.clone().next().is_some();
         }
         let mut places = Vec::new();
         let mut seen = BTreeSet::new();
-        for f in &h.fields {
+        for f in fields {
             if !self.state_places(&f.ty, &mut places, &mut seen) {
                 return !targets.is_empty();
             }
@@ -3513,10 +3588,22 @@ impl<'p> Checker<'p> {
         // destination outlives them (`handed_value`).
         let tail_at = cl.body.tail.as_ref().map_or(cl.body.end, |t| t.span);
         let to_with = returns_to_with(cl.kind);
+        // R-HandOut clause 8: no borrow of state some code may write leaves the clause, judged
+        // by type first and then by the places the value's loans name.
+        let lends_written = self.state_lends_written(&h.fields, &op.ret);
         let allow = OpResult {
             state: !to_with,
             frame: !to_with,
             ..OpResult::default()
+        };
+        let allow_for = |s: &Self, cx: &Ctx, fl: &Flow, os: &BTreeSet<usize>| {
+            let kept =
+                allow.state && lends_written && !s.lends_unwritten_only(cx, fl, &h.fields, os);
+            let allow = OpResult {
+                state: allow.state && !kept,
+                ..allow
+            };
+            (allow, kept)
         };
         let value = match to_with {
             true => format!(
@@ -3555,6 +3642,7 @@ impl<'p> Checker<'p> {
             let o = before_body(&origins);
             let tied = inner.reach_shapes(&iflow, &lends_from);
             let handed = (&ty, &o, &tied);
+            let allow = allow_for(self, &inner, &iflow, &o);
             left = (self.handed_value(&inner, &iflow, handed, allow, &value, tail_at)).1;
         }
         if let Some((rf, vals)) = iflow.exits.remove(&(OUTER, false)) {
@@ -3562,6 +3650,7 @@ impl<'p> Checker<'p> {
             for v in &vals {
                 let o = before_body(&v.origins);
                 let handed = (&v.ty, &o, &tied);
+                let allow = allow_for(self, &inner, &rf, &o);
                 left |= (self.handed_value(&inner, &rf, handed, allow, &value, v.val_span)).1;
                 owner = owner.join(v.owner);
                 ty = join_ty(&ty, &v.ty).unwrap_or(ty);

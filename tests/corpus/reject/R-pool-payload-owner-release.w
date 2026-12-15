@@ -1,12 +1,13 @@
-// corpus.md §5.K.155 R-pool-payload-owner-release ❌ R-Escape, R-Loan, R-Bound, R-Store: a pool (`gen_new`) or tracked arena (`alloc_ref`) stores a payload holding an arena without glue (`Option<Arena>`, a plain struct with an `Arena` field), and its release releases that arena through a backing that has ended, is borrowed, or was left on another thread
+// corpus.md §5.K.155 R-pool-payload-owner-release ❌ R-HandOut, R-Escape, R-Loan, R-Bound, R-Store: a pool (`gen_new`) or tracked arena (`alloc_ref`) stores a payload holding an arena without glue (`Option<Arena>`, a plain struct with an `Arena` field), and its release releases that arena through a backing that has ended, is borrowed, or was left on another thread
 // Decision 2942 (hole). A pool's or tracked arena's release depended on its payloads' origins only when the payload needs drop or is a bare owner, so an arena inside an `Option` or a glue-less struct did not bring its backing into the owner; now a payload that may hold an owner does. Shapes: the backing's `with` ends before `destroy q` (pool and tracked, R-Escape), the backing's handler reads a state `r` borrows (R-Loan), a migration between the store and the release (R-Bound), a store into a pool whose owner is not bound here (R-Store). The base checker accepted every shape. Unchecked, the arena's release runs its backing's `free` after its `with` has ended (ambient monitor; alone, the loan shape trips receiver-loan and the migration shape trips migration).
-//~ ERROR R-Escape @31
-//~ ERROR R-Escape @34
-//~ ERROR R-Escape @39
+//~ ERROR R-HandOut @19
+//~ ERROR R-Escape @32
+//~ ERROR R-Escape @35
 //~ ERROR R-Escape @40
-//~ ERROR R-Loan @50
-//~ ERROR R-Bound @61
-//~ ERROR R-Store @65
+//~ ERROR R-Escape @41
+//~ ERROR R-Loan @51
+//~ ERROR R-Bound @62
+//~ ERROR R-Store @66
 //~ UNCHECKED violation ambient
 struct W: destruct { a: Arena, n: Int }
 handler Trace[up: Alloc] for Alloc region up {

@@ -1,7 +1,8 @@
-// corpus.md §5.O.4 R-loan-generic-forward-result-lent ❌ R-Loan: A-loan-generic-forward-result-unlent's neighbour: the forwarding handler hands out a borrow of its Δ_inst's state, which the generic function's loan of its capability's state may be
+// corpus.md §5.O.4 R-loan-generic-forward-result-lent ❌ R-HandOut, R-Loan: A-loan-generic-forward-result-unlent's neighbour: the forwarding handler hands out a borrow of its Δ_inst's state, which the generic function's loan of its capability's state may be
 
 // `each<R>` keeps `r = e.forward(x)` live across `j.rec()`, so its summary records the loan of `e`'s state where `j` is entered. Here `R = &Int` and `e = w`, `W[st]` for `Forward<Unit, &Int>`, whose `forward` hands out what `st.get()` answers, `&self.n`: its clauses may lend a Δ_inst's state (R-HandOut clause 5), so the loan may be of `st`'s, and `j = jf`, `JF[st]`, enters `st`, whose `bump` writes `n` while `r` borrows it. Receiver-loan monitor.
-//~ ERROR R-Loan @20
+//~ ERROR R-HandOut @15
+//~ ERROR R-Loan @21
 //~ UNCHECKED violation receiver-loan
 effect Forward<A: linear, R: linear> { once op forward(args: A) -> R; }
 effect J { tail op rec() -> Unit; }

@@ -1,7 +1,8 @@
-// corpus.md §5.K.155 R-loan-backing-instance-pair ❌ R-Loan: a callee, or a clause, holds a borrow of `p`'s state across a use of a capability supplied for another parameter, an instance whose clause allocates through its arena field over `Tr`, whose clauses enter `p`
+// corpus.md §5.K.155 R-loan-backing-instance-pair ❌ R-HandOut, R-Loan: a callee, or a clause, holds a borrow of `p`'s state across a use of a capability supplied for another parameter, an instance whose clause allocates through its arena field over `Tr`, whose clauses enter `p`
 // Decision 3352 (hole, found by review during the R-Loan × R-Owner × R-Unseen simplification attempt, decision 3350). A loan pair was checked against what the supplied instance and its Δ_inst enter, not the backings of the owners its state holds, which entering it runs (decision 708 keeps them out of Δ_inst). Receiver-loan monitor.
-//~ ERROR R-Loan @21
+//~ ERROR R-HandOut @8
 //~ ERROR R-Loan @22
+//~ ERROR R-Loan @23
 //~ UNCHECKED violation receiver-loan
 effect Peek { tail op peek() -> &Int; }
 handler P(mut n: Int) for Peek { tail peek() { &self.n } }

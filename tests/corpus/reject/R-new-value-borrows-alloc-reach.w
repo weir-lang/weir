@@ -1,6 +1,7 @@
-// corpus.md §5.K.80 R-new-value-borrows-alloc-reach ❌ R-Loan: `new[t]` allocates for a value borrowing `p`'s state, and `t`'s `alloc` clause bumps `p`: the allocation owns its non-linear operand, whose origins it hands to the entry check, so entering `t` (and `p` in its Δ_inst) while the borrow is held is R-Loan
+// corpus.md §5.K.80 R-new-value-borrows-alloc-reach ❌ R-HandOut, R-Loan: `new[t]` allocates for a value borrowing `p`'s state, and `t`'s `alloc` clause bumps `p`: the allocation owns its non-linear operand, whose origins it hands to the entry check, so entering `t` (and `p` in its Δ_inst) while the borrow is held is R-Loan
 // Kills `src/check/expr.rs:1371:30: replace < with <= in Checker<'p>::check_allocation` and `replace < with == …`. `W` is not linear, so `own_operand` holds nothing and `mark` is the pending length: the value is not pending and no local holds it yet, and only `handed` carries its origins to `entry_check`. With either mutant `handed` is empty and the program is accepted. Unchecked, `p.peek()`'s borrow is made before `alloc` runs `p.bump()`, then read through `b` (receiver-loan monitor).
-//~ ERROR R-Loan @15
+//~ ERROR R-HandOut @7
+//~ ERROR R-Loan @16
 //~ UNCHECKED violation receiver-loan
 effect Peek { tail op peek() -> &Int; tail op bump() -> Unit; }
 handler P(mut n: Int) for Peek { tail peek() { &self.n } tail bump() { self.n = self.n +% 1 } }

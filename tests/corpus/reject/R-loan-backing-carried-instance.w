@@ -1,9 +1,10 @@
-// corpus.md §5.K.155 R-loan-backing-carried-instance ❌ R-Loan: an instance carries an arena its code was handed (over `Tr`, whose clauses enter `p`): the arena's region capability given to a callee holding a borrow of `p` across its use, installed in a handler's Δ_inst entered later under a borrow, or beside `p` in one whose clause holds such a borrow across its use; or the arena as a handler's field its clause allocates through
+// corpus.md §5.K.155 R-loan-backing-carried-instance ❌ R-HandOut, R-Loan: an instance carries an arena its code was handed (over `Tr`, whose clauses enter `p`): the arena's region capability given to a callee holding a borrow of `p` across its use, installed in a handler's Δ_inst entered later under a borrow, or beside `p` in one whose clause holds such a borrow across its use; or the arena as a handler's field its clause allocates through
 // Decision 3351 (hole, found by review during the R-Loan × R-Owner × R-Unseen simplification attempt, decision 3350). The region capability of a handed owner, and an instance holding one, carried only the backings in view (`CapInfo::backs`), so a callee's or a clause's loan pair and every later entry of the instance missed the backing the owner's caller supplies. The stand-in for it is now among those backings. Receiver-loan monitor.
-//~ ERROR R-Loan @27
+//~ ERROR R-HandOut @10
 //~ ERROR R-Loan @28
 //~ ERROR R-Loan @29
 //~ ERROR R-Loan @30
+//~ ERROR R-Loan @31
 //~ UNCHECKED violation receiver-loan
 effect Peek { tail op peek() -> &Int; }
 handler P(mut n: Int) for Peek { tail peek() { &self.n } }

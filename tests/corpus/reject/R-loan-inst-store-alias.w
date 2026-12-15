@@ -1,7 +1,8 @@
-// corpus.md §5.O.7 R-loan-inst-store-alias ❌ R-Loan
+// corpus.md §5.O.7 R-loan-inst-store-alias ❌ R-HandOut, R-Loan
 
 // As R-loan-inst-store through `let a = m`: the clause stores a borrow of `h`'s state into `m`'s referent (decision 277). Receiver-loan monitor.
-//~ ERROR R-Loan @10
+//~ ERROR R-HandOut @8
+//~ ERROR R-Loan @11
 //~ UNCHECKED violation receiver-loan
 effect Rd { tail op peek() -> &Int; tail op bump() -> Unit; }
 handler H(mut n: Int) for Rd { tail peek() { &self.n } tail bump() { self.n = self.n +% 1 } }

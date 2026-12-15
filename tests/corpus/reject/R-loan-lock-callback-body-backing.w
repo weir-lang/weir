@@ -1,6 +1,7 @@
-// corpus.md §5.K.155 R-loan-lock-callback-body-backing ❌ R-Loan: a `with_lock` callback borrows `p`'s state, then allocates through the pool its parameter lends, whose backing `t` enters `p` while `r` is live
+// corpus.md §5.K.155 R-loan-lock-callback-body-backing ❌ R-HandOut, R-Loan: a `with_lock` callback borrows `p`'s state, then allocates through the pool its parameter lends, whose backing `t` enters `p` while `r` is live
 // The lock entered the payload's backings where the callback's body ended (decisions 722, 740), after `r` was dead, so this was accepted at 228c9201 and 2c86c39b and ran into `violation[receiver-loan]`. The backing is in the body's view now and entered at the `gen_new` (decision 1580). Receiver-loan monitor.
-//~ ERROR R-Loan @19
+//~ ERROR R-HandOut @7
+//~ ERROR R-Loan @20
 //~ UNCHECKED violation receiver-loan
 effect Peek { tail op peek() -> &Int; }
 handler P(mut n: Int) for Peek { tail peek() { &self.n } }

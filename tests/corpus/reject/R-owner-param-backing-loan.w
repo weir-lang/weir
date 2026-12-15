@@ -1,10 +1,11 @@
-// corpus.md §5.K.4 R-owner-param-backing-loan ❌ R-Loan, R-Loan, R-Loan, R-Loan, R-Loan
+// corpus.md §5.K.4 R-owner-param-backing-loan ❌ R-HandOut, R-Loan, R-Loan, R-Loan, R-Loan, R-Loan
 // A callee allocates through a borrowed pool (`grow`), through a holder's pool (`grow_h`) or releases an arena it is handed (`rel`), and a clause allocates through a tracked arena it is handed (`Gr.put`), each while `r` borrows `p`'s state, which `t`'s clauses enter (decision 699): the callee's summary says it enters the backing of that parameter (`enters_backings`), the op's parameter type that the clause may, and the call or perform enters the argument's backings. An implicit release at a block's end enters them too (`inner`). Receiver-loan monitor.
-//~ ERROR R-Loan @28
+//~ ERROR R-HandOut @11
 //~ ERROR R-Loan @29
-//~ ERROR R-Loan @39
+//~ ERROR R-Loan @30
 //~ ERROR R-Loan @40
-//~ ERROR R-Loan @51
+//~ ERROR R-Loan @41
+//~ ERROR R-Loan @52
 //~ UNCHECKED violation receiver-loan
 effect Peek { tail op peek() -> &Int; }
 handler P(mut n: Int) for Peek { tail peek() { &self.n } }

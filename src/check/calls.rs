@@ -621,6 +621,39 @@ type PositionTests<'a> = (
     &'a dyn Fn(usize, &Ty) -> Hides,
 );
 
+/// Whether a place of type `v` may be the referent of a borrow whose pointee is `u`: one
+/// constructor, recursively, regions and mutability aside; a type parameter, an erroneous or
+/// opaque type either side may be anything, as may a byte buffer or a vector, which views
+/// any plain storage of their size (R-Bytes, R-Array), and an atomic cell its integer; a
+/// name no struct or enum declares is a type parameter `fill_homes` has not marked
+/// (`Instance::field`).
+fn may_be(u: &Ty, v: &Ty, declared: &dyn Fn(&str) -> bool) -> bool {
+    let all = |a: &[Ty], b: &[Ty]| {
+        a.len() == b.len() && a.iter().zip(b).all(|(a, b)| may_be(a, b, declared))
+    };
+    match (u, v) {
+        (Ty::Param(_) | Ty::Error | Ty::Answer(_), _)
+        | (_, Ty::Param(_) | Ty::Error | Ty::Answer(_))
+        | (Ty::Bytes(_) | Ty::Simd(..) | Ty::Mask(..), _)
+        | (_, Ty::Bytes(_) | Ty::Simd(..) | Ty::Mask(..)) => true,
+        (Ty::Atomic(a), b) | (b, Ty::Atomic(a)) if may_be(a, b, declared) => true,
+        (Ty::Named(n, ..), _) if !declared(n) => true,
+        (_, Ty::Named(n, ..)) if !declared(n) => true,
+        (Ty::Named(n, _, a), Ty::Named(m, _, b)) => n == m && all(a, b),
+        (Ty::Borrow(_, a, _), Ty::Borrow(_, b, _))
+        | (Ty::Boxed(_, a), Ty::Boxed(_, b))
+        | (Ty::RRef(_, a), Ty::RRef(_, b))
+        | (Ty::Ptr(_, a), Ty::Ptr(_, b))
+        | (Ty::Slice(_, a), Ty::Slice(_, b))
+        | (Ty::Gen(_, a), Ty::Gen(_, b))
+        | (Ty::Rc(_, _, a), Ty::Rc(_, _, b))
+        | (Ty::Array(_, a), Ty::Array(_, b))
+        | (Ty::Mutex(a), Ty::Mutex(b))
+        | (Ty::Atomic(a), Ty::Atomic(b)) => may_be(a, b, declared),
+        _ => std::mem::discriminant(u) == std::mem::discriminant(v),
+    }
+}
+
 /// What a position of a parameter's type hides of what its argument reaches (R-Spawn clause
 /// 15), ordered by how much of the argument's reach counts.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -1470,16 +1503,15 @@ impl<'p> Checker<'p> {
     /// through its own `&mut` (R-Escape clause 4, decision 13430): diagnostic `d` gains a note
     /// at the store that made it so.
     fn self_reborrow_note(&mut self, ctx: &Ctx, flow: &Flow, o: &BTreeSet<usize>, d: usize) {
-        let selfish = (flow.reach(o).into_iter()).find(|&h| {
+        let selfish = (flow.reach(o).into_iter()).find_map(|h| {
             let l = &ctx.locals[h];
-            matches!(l.kind, LocalKind::Var(_))
-                && flow.origins(h).contains(&h)
-                && self.has_mut_borrow(l.ty())
+            let named = matches!(l.kind, LocalKind::Var(_)) && self.has_mut_borrow(l.ty());
+            named
+                .then(|| flow.self_store(h))
+                .flatten()
+                .map(|at| (h, at))
         });
-        let Some(h) = selfish else { return };
-        let Some(at) = flow.store_site(h, h) else {
-            return;
-        };
+        let Some((h, at)) = selfish else { return };
         let x = ctx.locals[h].label();
         let msg = format!(
             "this stores into `{x}` a borrow taken through `{x}`'s own `&mut`, so `{x}` cannot be handed on whole while it holds it: read the borrow before, or store a borrow of storage outside `{x}`"
@@ -2039,6 +2071,13 @@ impl<'p> Checker<'p> {
             );
             if let Some(set) = flow.uninit.get(&id) {
                 iflow.uninit.insert(nid, set.clone());
+            }
+            // And where a store made it borrow a capture, so one a store made depend on itself
+            // does in the body too (`Flow::self_store`), and the body's own mark below does not.
+            for (&(_, o), &s) in flow.stores.range((id, 0)..=(id, usize::MAX)) {
+                if let Some(o) = cap.inner(o) {
+                    iflow.stores.insert((nid, o), s);
+                }
             }
             // A capture is read by reference where the closure runs, after code here may have
             // stored a borrow into it (a callee given `&mut` to it): what a value holding borrows
@@ -4066,7 +4105,18 @@ impl<'p> Checker<'p> {
         let handed = if summary.puts.is_empty() {
             Vec::new()
         } else {
-            self.hidden_regions(ctx, flow, &a)
+            let mut handed = self.hidden_regions(ctx, flow, &a);
+            // A parameter's type as the call hands it: every type parameter it names fixed.
+            let at = |i: usize| {
+                let p = &f.params.get(i)?.ty;
+                let mut named = Vec::new();
+                super::tywalk::ty_params(p, &mut named);
+                (named.iter())
+                    .all(|n| sub.iter().any(|(m, _)| m == n))
+                    .then(|| p.subst_ty(&sub))
+            };
+            self.pair_hidden(ctx, flow, &a, &at, &mut handed);
+            handed
         };
         // What the result may hold of what the arguments reach is read before the callee's
         // stores through them land, at the call (R-Escape clause 1): a store hands an `&mut`
@@ -5369,7 +5419,7 @@ impl<'p> Checker<'p> {
     /// not show (R-Spawn clause 15): the region storage of every node its origins reach (a
     /// borrow's referent, a closure's captures, `*self` all its fields' types name, since no
     /// handing check reads a `with`'s arguments, decision 8266), whichever borrow position
-    /// points there (`origin_regions`, `hidden`).
+    /// points there (`origin_regions`, `hidden`); `pair_hidden` narrows it.
     fn hidden_regions(&self, ctx: &Ctx, flow: &Flow, a: &Args) -> Vec<BTreeSet<Storage>> {
         (a.tys.iter().zip(&a.origins))
             .map(|(t, o)| {
@@ -5378,6 +5428,210 @@ impl<'p> Checker<'p> {
                 out
             })
             .collect()
+    }
+
+    /// `hidden`, each argument's reach (`hidden_regions`), narrowed to what the references its
+    /// parameter's type `at(i)` holds, as the call hands it, may point at (R-Spawn clause 15):
+    /// every position of that type hiding a reference points only at places of its pointees
+    /// (`position_pointees`), so the argument hands there of each type its origins reach the
+    /// regions that type holds such a place in (`paired_storage`), and `*self`'s whole. An
+    /// argument whose type is unknown (`None`) or whose pointees are keeps its whole reach.
+    fn pair_hidden(
+        &self,
+        ctx: &Ctx,
+        flow: &Flow,
+        a: &Args,
+        at: &dyn Fn(usize) -> Option<Ty>,
+        hidden: &mut [BTreeSet<Storage>],
+    ) {
+        let args = a.tys.iter().zip(&a.origins).zip(hidden.iter_mut());
+        for (i, ((t, o), h)) in args.enumerate() {
+            if h.is_empty() {
+                continue;
+            }
+            let Some(pointees) = at(i).and_then(|p| self.position_pointees(&p)) else {
+                continue;
+            };
+            let mut paired = BTreeSet::new();
+            self.origin_types(ctx, flow, (t, o), true, &mut |t, valued| match valued {
+                true => self.paired_storage(t, &pointees, &mut FxSet::default(), &mut paired),
+                false => self.storage_regions(t, &mut paired),
+            });
+            *h = paired;
+        }
+    }
+
+    /// The types a position of type `p` may point at (R-Spawn clause 15): the pointee of every
+    /// borrow anywhere in it, through borrows and handles. `None` where its references are not
+    /// all borrows of sized types (a callback, a boxed closure, a `Slots` table, a borrow of a
+    /// slice or of bytes) or where it names a type parameter whose values may hold a borrow its
+    /// type does not show: only `owned` ones of the code being checked.
+    fn position_pointees(&self, p: &Ty) -> Option<Vec<Ty>> {
+        let mut named = Vec::new();
+        super::tywalk::ty_params(p, &mut named);
+        let owned =
+            |n: &String| (self.scope.tparams.iter()).any(|tp| tp.bound.owned && tp.name == *n);
+        if !named.iter().all(owned) {
+            return None;
+        }
+        let mut out = Vec::new();
+        self.pointees_in(p, &mut FxSet::default(), &mut out)
+            .then_some(out)
+    }
+
+    /// `position_pointees`' walk: false where a reference of `t` is not a borrow of a sized type.
+    fn pointees_in(&self, t: &Ty, seen: &mut FxSet<Ty>, out: &mut Vec<Ty>) -> bool {
+        match t {
+            Ty::Borrow(_, u, _) => {
+                if matches!(**u, Ty::Slice(..) | Ty::Bytes(None)) {
+                    return false;
+                }
+                if !out.contains(u) {
+                    out.push((**u).clone());
+                }
+                self.pointees_in(u, seen, out)
+            }
+            Ty::Fn(_) | Ty::Dyn(..) | Ty::Slots(..) | Ty::NewSlots => false,
+            Ty::Boxed(_, u)
+            | Ty::RRef(_, u)
+            | Ty::Ptr(_, u)
+            | Ty::Slice(_, u)
+            | Ty::Gen(_, u)
+            | Ty::Rc(_, _, u)
+            | Ty::Mutex(u)
+            | Ty::Atomic(u)
+            | Ty::Array(_, u)
+            | Ty::Cont(u, _)
+            | Ty::Queue(u, _) => self.pointees_in(u, seen, out),
+            Ty::Named(n, home, args) => {
+                if !seen.insert(self.walk_key(t)) {
+                    return true;
+                }
+                (self.idx.fields_homed(n, home.as_deref(), args))
+                    .unwrap_or_default()
+                    .iter()
+                    .all(|f| self.pointees_in(f, seen, out))
+            }
+            plain_ty!()
+            | Ty::NewQueue
+            | Ty::Fd
+            | Ty::Group
+            | Ty::Answer(_)
+            | Ty::Owner(..)
+            | Ty::Mem(_)
+            | Ty::Param(_) => true,
+        }
+    }
+
+    /// A named type's key in a walk's `seen`: by instance, by declaration where a use is
+    /// expansive (W-Type), whose instances are unbounded (`borrow_positions`).
+    fn walk_key(&self, t: &Ty) -> Ty {
+        match (t, self.idx.finite()) {
+            (Ty::Named(n, ..), false) => Ty::Named(n.clone(), None, Vec::new()),
+            _ => t.clone(),
+        }
+    }
+
+    /// The storage a value of type `t` reaches through handles whose payload holds a place
+    /// one of `pointees` may be (`holds_place`), and every storage it reaches otherwise
+    /// (`storage_regions`): raw storage, a region owner's, a type parameter's. A borrow into a
+    /// region's storage points at a part of an allocation there, which a handle's payload type
+    /// shows; a part behind a borrow or another handle in it is storage elsewhere.
+    fn paired_storage(
+        &self,
+        t: &Ty,
+        pointees: &[Ty],
+        seen: &mut FxSet<Ty>,
+        out: &mut BTreeSet<Storage>,
+    ) {
+        match t {
+            Ty::RRef(r, u) | Ty::Gen(r, u) | Ty::Rc(_, r, u) => {
+                if self.holds_place(u, pointees, &mut FxSet::default()) {
+                    out.insert(Storage::Region(r.clone()));
+                }
+                self.paired_storage(u, pointees, seen, out);
+            }
+            Ty::Boxed(_, u) | Ty::Borrow(_, u, _) | Ty::Mutex(u) | Ty::Array(_, u) => {
+                self.paired_storage(u, pointees, seen, out)
+            }
+            Ty::Named(n, home, args) => {
+                if !seen.insert(self.walk_key(t)) {
+                    return;
+                }
+                for f in (self.idx.fields_homed(n, home.as_deref(), args)).unwrap_or_default() {
+                    self.paired_storage(&f, pointees, seen, out);
+                }
+            }
+            scalar_ty!()
+            | Ty::Ptr(..)
+            | Ty::Slice(..)
+            | Ty::Mem(_)
+            | Ty::Owner(..)
+            | Ty::Param(_)
+            | Ty::Fn(_)
+            | Ty::Dyn(..)
+            | Ty::Cont(..)
+            | Ty::Queue(..)
+            | Ty::Atomic(_)
+            | Ty::Slots(..) => self.storage_regions(t, out),
+        }
+    }
+
+    /// Whether an allocation of type `v` holds a place one of `pointees` may be: `v` or a part
+    /// of it in place (a field, a variant's payload, an element, a box's or a `Mutex`'s
+    /// contents), never what a borrow or handle in it points at. A part whose contents its type
+    /// does not show (a type parameter's value, a callback, a boxed closure's captures, a
+    /// continuation, an owner) may hold any.
+    fn holds_place(&self, v: &Ty, pointees: &[Ty], seen: &mut FxSet<Ty>) -> bool {
+        let declared =
+            |n: &str| self.idx.struct_decl(n).is_some() || self.idx.enum_decl(n).is_some();
+        if pointees.iter().any(|u| may_be(u, v, &declared)) {
+            return true;
+        }
+        match v {
+            Ty::Named(n, home, args) => {
+                seen.insert(self.walk_key(v))
+                    && (self.idx.fields_homed(n, home.as_deref(), args))
+                        .unwrap_or_default()
+                        .iter()
+                        .any(|f| self.holds_place(f, pointees, seen))
+            }
+            Ty::Boxed(_, u) | Ty::Mutex(u) | Ty::Atomic(u) | Ty::Array(_, u) => {
+                self.holds_place(u, pointees, seen)
+            }
+            Ty::Param(_)
+            | Ty::Fn(_)
+            | Ty::Dyn(..)
+            | Ty::Cont(..)
+            | Ty::Queue(..)
+            | Ty::NewQueue
+            | Ty::Slots(..)
+            | Ty::NewSlots
+            | Ty::Owner(..)
+            | Ty::Answer(_)
+            | Ty::Error => true,
+            Ty::Unit
+            | Ty::Int
+            | Ty::Bool
+            | Ty::Char
+            | Ty::Str
+            | Ty::Never
+            | Ty::Fd
+            | Ty::Group
+            | Ty::Borrow(..)
+            | Ty::RRef(..)
+            | Ty::Ptr(..)
+            | Ty::Mem(_)
+            | Ty::Slice(..)
+            | Ty::Gen(..)
+            | Ty::Rc(..)
+            | Ty::Waker
+            | Ty::Fixed(_)
+            | Ty::Float(_)
+            | Ty::Bytes(_)
+            | Ty::Simd(..)
+            | Ty::Mask(..) => false,
+        }
     }
 
     /// The storage the arguments hand code writing `g` at the positions of their parameters'
@@ -5605,7 +5859,10 @@ impl<'p> Checker<'p> {
         let handed = if puts.is_empty() {
             Vec::new()
         } else {
-            self.hidden_regions(ctx, flow, &a)
+            let mut handed = self.hidden_regions(ctx, flow, &a);
+            // The op's parameter types, instantiated, are this code's.
+            self.pair_hidden(ctx, flow, &a, &|i| pts.get(i).cloned(), &mut handed);
+            handed
         };
         if crosses {
             self.cross_args(ctx, flow, &a, span);

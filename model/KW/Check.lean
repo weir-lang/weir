@@ -769,13 +769,10 @@ def namedParts (n : String) : Option (List Ty) :=
 def declParts : List Ty :=
   p.structs.flatMap (·.fields.map (·.ty)) ++ p.enums.flatMap (·.variants.flatMap (·.payload))
 
-/-- Whether every type a value of `t` reaches, through fields, payloads, borrows of either kind
-and boxes, at any depth, is plain data the code sees whole (`plain_through_shared`, R-Store
-clause 9): none is a handle, a region owner or its release list, raw storage, code, an answer, a
-type parameter, an error or undeclared. Then a shared borrow it holds reaches no storage anything
-writes. Each declaration is walked once, and each type pushed is a part of `t` or of a declared
-field or payload, which bounds the fuel; running out answers no. -/
-def plainThroughShared (t : CTy) : Bool :=
+/-- The walk of `plainThroughShared` (`noMut` false) and `plainWithoutMut` (`noMut` true). Each
+declaration is walked once, and each type pushed is a part of `t` or of a declared field or
+payload, which bounds the fuel; running out answers no. -/
+def plainWalk (noMut : Bool) (t : CTy) : Bool :=
   go (t.size + ((declParts p).map tySize).sum + 1) [t] []
 where
   go : Nat → List CTy → List String → Bool
@@ -784,13 +781,26 @@ where
   | k + 1, t :: rest, seen =>
     match t with
     | .unit | .int | .bool | .str | .never => go k rest seen
-    | .ref u | .refMut u | .box u | .rbox _ u => go k (rest ++ [u]) seen
+    | .refMut u => !noMut && go k (rest ++ [u]) seen
+    | .ref u | .box u | .rbox _ u => go k (rest ++ [u]) seen
     | .struct n | .enum n | .hstruct n _ | .henum n _ =>
       if seen.contains n then go k rest seen
       else match namedParts p n with
         | some ts => go k (rest ++ ts.map CTy.of) (n :: seen)
         | none => false
     | _ => false
+
+/-- Whether every type a value of `t` reaches, through fields, payloads, borrows of either kind
+and boxes, at any depth, is plain data the code sees whole (`plain_through_shared`, R-Store
+clause 9): none is a handle, a region owner or its release list, raw storage, code, an answer, a
+type parameter, an error or undeclared. Then a shared borrow it holds reaches no storage anything
+writes. -/
+def plainThroughShared (t : CTy) : Bool := plainWalk p false t
+
+/-- `plainThroughShared` with an `&mut` part failing instead of being looked through
+(`plain_without_mut`, R-HandOut clause 8): what a handler field of such a type reaches is written
+through no `&mut` the field holds. -/
+def plainWithoutMut (t : CTy) : Bool := plainWalk p true t
 
 /-- The types a value of `t` stores (`parts_in`): `t` and what it holds by value through boxes,
 fields and payloads, each declaration walked once (so `t`'s size and `declParts` bound the walk);
@@ -2308,6 +2318,13 @@ where
 def Flow.storeSite (f : Flow) (holder origin : Nat) : Option Nat :=
   (f.reach [holder]).findSome? fun h =>
     (f.stores.find? fun (h', o, _) => h' == h && o == origin).map (·.2.2)
+
+/-- Where a store into `h` made it depend on itself (R-Escape clause 4, `self_store`), if one did:
+a node that is its own origin by construction is not one. -/
+def Flow.selfStore (f : Flow) (h : Nat) : Option Nat :=
+  if (f.orig h).contains h then
+    (f.stores.find? fun (h', o, _) => h' == h && o == h).map (·.2.2)
+  else none
 
 /-- A moved-from local `id` gets a new value: what borrowed the old one holds generation `g`. -/
 def renameOrigin (id g : Nat) (f : Flow) : Flow :=
@@ -5511,18 +5528,22 @@ the operand goes through (`goneThrough`) and those another operand holds (the ha
 loan only this operand's value holds (a shared reborrow `t.a = &*t.m` stored beside `t.m`) ends as
 a direct write's (decision 7204). Below a path that may hold an `&mut` it may go on through those
 the storage holds (`writeBehind`), but every operand's loans, the handing check's, except what a
-local depending on itself there holds and no other operand does (`s.p = &(*s.w).x`). -/
+local a store made depend on itself (`Flow.selfStore`) holds and no other operand does
+(`s.p = &(*s.w).x`), the operand's target or reached through the `&mut`s held there
+(`&mut &mut s`). -/
 def activateOperands (args : List Expr) (tys : List CTy) (foots : List Footprint)
     (oss : List (List Nat)) (line : Nat) : M Unit := do
   if (← getCtx).loans.isEmpty then return
   for ((a, t), i) in (args.zip tys).zipIdx do
     let .refMut u := t | continue
     let some target ← operandTarget a (oss.getD i []) | continue
+    let p0 ← prog
     let c0 ← getCtx
     let f0 ← getFlow
     let others := (oss.zipIdx.filter (·.2 != i)).map (·.1)
     let handed := handedLoans c0 f0 others
-    let own := handedLoans c0 f0 ((target.base.filter fun b => (f0.orig b).contains b).map ([·]))
+    let reached := target.base ++ behindMut p0 c0 f0 target.base
+    let own := handedLoans c0 f0 ((reached.filter fun b => (f0.selfStore b).isSome).map ([·]))
     let handedAll := (handedLoans c0 f0 oss).filter fun l => handed.contains l || !own.contains l
     let paths := match foots[i]? with
       | some (.paths ps) => ps
@@ -9408,7 +9429,13 @@ def chkKind : Nat → Expr → M Info
       if c.resumeSite then
         let fl ← getFlow
         let own := (← lookupLocal k).any (fl.owner · == .ownCont)
-        let got ← handedValue i.ty i.origins ⟨true, true, own, true, false⟩ v.line
+        -- R-HandOut clause 8, as for a clause's value; with no clause the value may not borrow
+        -- the state (weir's `is_none_or`, true on none).
+        let written := match c.clause with
+          | none => true
+          | some cl => stateLendsWritten p cl.fields cl.mutFields i.ty &&
+              !lendsUnwrittenOnly p c fl cl.fields cl.mutFields i.origins
+        let got ← handedValue i.ty i.origins ⟨!written, true, own, true, false⟩ v.line
         addHanded fun h => if own then { h with own := h.own.join got } else { h with other := h.other.join got }
       let cont ← consumeCont k l
       -- When `resume` returns, the body has finished: its frames are gone.
@@ -9743,8 +9770,14 @@ def chkClause : Nat → HandlerDecl → Clause → OpDecl → List (String × Ca
     -- R-HandOut clause 2: the value leaves for the perform site (a tail-like clause's, which may
     -- borrow the state and the frame) or the `with` (any other's), judged by every node it may
     -- reach, owned or not (`handed_value`).
-    if !(← getFlow).dead then
-      let allow : OpRes := if toWith then {} else { state := true, frame := true }
+    let fl ← getFlow
+    if !fl.dead then
+      -- R-HandOut clause 8: no borrow of state some code may write leaves the clause, judged by
+      -- type first and then by the places the value's loans name.
+      let allow : OpRes := if toWith then {} else
+        { state := !stateLendsWritten p h.fields h.mutFields (CTy.of op.ret) ||
+            lendsUnwrittenOnly p c fl h.fields h.mutFields body.origins,
+          frame := true }
       discard <| handedValue body.ty body.origins allow (tailLine cl.body)
     let flags : OpRes := ⟨c.selfState.any r.contains, c.selfDeps.any r.contains, r.contains frame,
       r.any c.instStates.contains, false⟩
@@ -9851,9 +9884,9 @@ def chkFinally : Nat → HandlerDecl → Expr → CapInfo → List (String × Ca
     return (body.eff.withoutLevel my, handed.other)
 
 /-- The types of the places a value of `t` holds as its own storage, `t` included, through
-fields, payloads and owning pointers, and through `&mut`s, whose reborrows borrow the state
-holding them (K4), never behind a shared borrow (`state_places`); `none` when one may be of any
-type. -/
+fields, payloads and owning pointers, through a `Ref`'s or a `Gen`'s target, and through `&mut`s,
+whose reborrows borrow the state holding them (K4), never behind a shared borrow
+(`state_places`); `none` when one may be of any type (a type parameter, an answer, an error). -/
 def statePlaces (p : Program) (t : CTy) : Option (List CTy) :=
   go (p.structs.length + p.enums.length) t
 where
@@ -9861,7 +9894,9 @@ where
   | k, .box u => (go k u).map (.box u :: ·)
   | k, .rbox r u => (go k u).map (.rbox r u :: ·)
   | k, .refMut u => (go k u).map (.refMut u :: ·)
-  | _, .err | _, .answer _ => none
+  | k, .rref r u => (go k u).map (.rref r u :: ·)
+  | k, .gen r u => (go k u).map (.gen r u :: ·)
+  | _, .err | _, .answer _ | _, .param _ => none
   | k + 1, .enum n =>
     let ts := ((enumDecl p n).map fun e => e.variants.flatMap (·.payload)).getD []
     (ts.mapM fun t => go k (CTy.of t)).map (.enum n :: ·.flatten)
@@ -9887,15 +9922,66 @@ def sameShape (t q : CTy) : Bool :=
   | .struct a, .struct b | .enum a, .enum b | .struct a, .enum b | .enum a, .struct b => a == b
   | _, _ => shapeTag t == shapeTag q
 
+/-- `stateLends` over the fields `fields` (`fields_lend`): some borrow a value of `ret` may hold
+points at a type one of `fields` holds as a place of the state. -/
+def fieldsLend (p : Program) (fields : List Param) (ret : CTy) : Bool :=
+  match borrowTargets p ret with
+  | none => !fields.isEmpty
+  | some targets =>
+    match fields.mapM fun f => statePlaces p (CTy.of f.ty) with
+    | none => !targets.isEmpty
+    | some places => targets.any fun t => places.flatten.any (sameShape t)
+
 /-- Whether a value of `ret` may borrow `h`'s state (`state_lends`): some borrow it may hold
 points at a type some field holds as a place of the state. -/
 def stateLends (p : Program) (h : HandlerDecl) (ret : CTy) : Bool :=
-  match borrowTargets p ret with
-  | none => !h.fields.isEmpty
-  | some targets =>
-    match h.fields.mapM fun f => statePlaces p (CTy.of f.ty) with
-    | none => !targets.isEmpty
-    | some places => targets.any fun t => places.flatten.any (sameShape t)
+  fieldsLend p h.fields ret
+
+/-- Whether handler field `f` is unwritten (R-HandOut clause 8): not declared `mut` (in
+`mutFields`) and plain without `&mut` (`plainWithoutMut`: no handle's target, raw storage or `&mut`
+part; `Mutex`, `Atomic` and `Arc` types leave Kernel W at the export). No clause or `finally`
+writes what it reaches while the `with` body runs. -/
+def unwrittenField (p : Program) (mutFields : List String) (f : Param) : Bool :=
+  !mutFields.contains f.name && plainWithoutMut p (CTy.of f.ty)
+
+/-- Whether a value of `ret` may borrow state some code may write while it lives
+(`state_lends_written`, R-HandOut clause 8): a place of a field not unwritten (`unwrittenField`). -/
+def stateLendsWritten (p : Program) (fields : List Param) (mutFields : List String) (ret : CTy) :
+    Bool :=
+  fieldsLend p (fields.filter fun f => !unwrittenField p mutFields f) ret
+
+/-- R-HandOut clause 8 by place (`lends_unwritten_only`): a value holding `os` leaves its clause
+borrowing the state only if every loan of the state it reaches, and every loan such a loan refines
+(`Loan.via`, a dead generation read as its loan), names as its first step an unwritten field
+(`unwrittenField`), and it reaches one. A state reached through no loan, or through a loan whose place
+starts elsewhere (a box's `*`, a payload's `V.j`, an unknown `..`, none of which names a field),
+keeps it. Weir pops a stack; the answer does not depend on the order. Each pop is of `f.reach os`
+or of the `via` of a distinct loan visited, so the fuel never runs out; were it to, the value is
+refused. -/
+def lendsUnwrittenOnly (p : Program) (c : Ctx) (f : Flow) (fields : List Param)
+    (mutFields : List String) (os : List Nat) : Bool :=
+  match c.selfState with
+  | none => true
+  | some s =>
+    let todo := f.reach os
+    go s (todo.length + (c.loans.map (·.2.via.length)).sum + 1) todo [] false
+where
+  exempt (fld : String) : Bool :=
+    fields.any fun prm => prm.name == fld && unwrittenField p mutFields prm
+  go (s : Nat) : Nat → List Nat → List Nat → Bool → Bool
+  | _, [], _, named => named
+  | 0, _ :: _, _, _ => false
+  | k + 1, o :: todo, seen, named =>
+    let o := (c.endedLoan o).getD o
+    if seen.contains o then go s k todo seen named
+    else match c.loans.lookup o with
+      | none => go s k todo (o :: seen) named
+      | some l =>
+        let todo := l.via ++ todo
+        if !l.base.contains s then go s k todo (o :: seen) named
+        else match l.path.head? with
+          | some fld => if exempt fld then go s k todo (o :: seen) true else false
+          | none => false
 
 /-- Whether an op of `c`'s effect may hand out a borrow of its handler's instance (`effect_lends`, read at `OpProvider::Handler`). -/
 def capLends (p : Program) (c : CapInfo) : Bool :=

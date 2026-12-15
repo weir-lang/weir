@@ -1,6 +1,7 @@
-// corpus.md §5.S.2 R-state-lend-field-mut-write-under-result ❌ R-Loan: the instance is built from a struct field `HI(s.m)`, then `*s.m = 5` writes under the result
+// corpus.md §5.S.2 R-state-lend-field-mut-write-under-result ❌ R-HandOut, R-Loan: the instance is built from a struct field `HI(s.m)`, then `*s.m = 5` writes under the result
 // Found by the StateKernel hunt (c50): R-state-lend-outside-mut-write-under-result through a field.
-//~ ERROR R-Loan @8
+//~ ERROR R-HandOut @8
+//~ ERROR R-Loan @9
 //~ UNCHECKED violation frozen-referent
 effect Pk2 { tail op peek() -> &Int; }
 struct S: forget { m: &mut Int }

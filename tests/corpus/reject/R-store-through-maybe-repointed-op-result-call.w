@@ -1,6 +1,7 @@
-// corpus.md §5.K.67 R-store-through-maybe-repointed-op-result-call ❌ R-Escape: R-store-through-maybe-repointed-op-result with the store by a callee, `put(&mut *q, &x)`
+// corpus.md §5.K.67 R-store-through-maybe-repointed-op-result-call ❌ R-HandOut, R-Escape: R-store-through-maybe-repointed-op-result with the store by a callee, `put(&mut *q, &x)`
 // Decision 3893. The callee's write-back lands where `&mut *q` points, `r` or `y`; it took the loan of `y` alone. Inside Kernel W. Borrow-liveness monitor.
-//~ ERROR R-Escape @19
+//~ ERROR R-HandOut @9
+//~ ERROR R-Escape @20
 //~ UNCHECKED violation borrow-liveness
 fn put(d: &mut &Int, v: &Int) -> Unit { *d = v }
 effect E { tail op get() -> &mut &Int; }

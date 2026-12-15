@@ -1,10 +1,11 @@
-// corpus.md §5.K.155 R-loan-backing-handler-code ❌ R-Bound, R-Loan: handler code or glue holds a borrow of its capability `p`'s state where the backing of an owner it was handed runs: a clause allocating through its arena argument, a `finally` destroying an arena field, drop glue destroying its arena field, a `linear` clause destroying the `with`'s value `r`
+// corpus.md §5.K.155 R-loan-backing-handler-code ❌ R-HandOut, R-Bound, R-Loan: handler code or glue holds a borrow of its capability `p`'s state where the backing of an owner it was handed runs: a clause allocating through its arena argument, a `finally` destroying an arena field, drop glue destroying its arena field, a `linear` clause destroying the `with`'s value `r`
 // Decision 2962 (hole). A perform or a `with` hands handler code an owner without seeing what the code holds, so the code checks it where it runs: the loan is R-Loan blamed on the receiver, `p: shared` required. Drop glue records `loan of p across the backing of self`, which the destruction checks against the value it destroys (R-Loan at `destroy[p] w`). The perform also meets `k.u`'s hold on its Δ_inst (decision 2963). Receiver-loan monitor.
-//~ ERROR R-Bound @31
-//~ ERROR R-Bound @33
-//~ ERROR R-Bound @37
-//~ ERROR R-Loan @31
-//~ ERROR R-Loan @36
+//~ ERROR R-HandOut @11
+//~ ERROR R-Bound @32
+//~ ERROR R-Loan @32
+//~ ERROR R-Bound @34
+//~ ERROR R-Loan @37
+//~ ERROR R-Bound @38
 //~ UNCHECKED violation receiver-loan
 effect Peek { tail op peek() -> &Int; }
 handler P(mut n: Int) for Peek { tail peek() { &self.n } }

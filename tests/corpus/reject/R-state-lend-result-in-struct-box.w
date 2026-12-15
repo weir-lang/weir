@@ -1,6 +1,7 @@
-// corpus.md §5.S.2 R-state-lend-result-in-struct-box ❌ R-Loan: R-state-lend-two-clauses-box with the result stored in a struct, `W { r: c.peek() }`, read after `c.poke()`
+// corpus.md §5.S.2 R-state-lend-result-in-struct-box ❌ R-HandOut, R-Loan: R-state-lend-two-clauses-box with the result stored in a struct, `W { r: c.peek() }`, read after `c.poke()`
 // The struct holds what the result borrows, the instance's state (decision 7805): `c.poke()` conflicts with it while `s` lives.
-//~ ERROR R-Loan @8
+//~ ERROR R-HandOut @7
+//~ ERROR R-Loan @9
 //~ UNCHECKED violation receiver-loan
 effect Pk2 { tail op peek() -> &Int; tail op poke() -> Unit; }
 handler HP[al: Alloc[heap]](mut h: &mut Box[heap] Int) for Pk2 { tail peek() { &**self.h } tail poke() { let o = replace(self.h, new[al] (7)); destroy[al] o; } }

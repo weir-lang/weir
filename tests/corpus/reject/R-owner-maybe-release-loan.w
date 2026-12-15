@@ -1,7 +1,8 @@
-// corpus.md §5.K.4 R-owner-maybe-release-loan ❌ R-Loan, R-Loan
+// corpus.md §5.K.4 R-owner-maybe-release-loan ❌ R-HandOut, R-Loan, R-Loan
 // An arena over `t`, whose `free` clause performs on `p`, consumed on only some paths is released on the others while `r` borrows `p`'s state (decision 702): at the end of the block that binds it (`inner`), and at the end of a callee given it (`rel`, which `forget`s it on one path; its summary says it enters the backing of `a`). The release enters `t` and its Δ_inst wherever some path may own the owner. Receiver-loan monitor.
-//~ ERROR R-Loan @22
-//~ ERROR R-Loan @31
+//~ ERROR R-HandOut @8
+//~ ERROR R-Loan @23
+//~ ERROR R-Loan @32
 //~ UNCHECKED violation receiver-loan
 effect Peek { tail op peek() -> &Int; }
 handler P(mut n: Int) for Peek { tail peek() { &self.n } }

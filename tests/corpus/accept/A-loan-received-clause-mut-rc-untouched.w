@@ -1,5 +1,5 @@
-// corpus.md §5.S.2 R-loan-received-clause-mut-rc-untouched ❌ R-Spawn: A-loan-received-fn-mut-rc-untouched as a clause, accepted until R-Spawn clause 15 judged each position: `poke`'s view writes `heap` through the `Rc`, and `S2.r: &mut Int` is a position not naming `heap` holding a borrow, so `&mut rb`'s origins, which reach `b: Rc[heap] S2`, are handed apart from `heap` (a precision loss, race-free; decision 14623)
-//~ ERROR R-Spawn @13
+// corpus.md §5.S.2 A-loan-received-clause-mut-rc-untouched ✅ value 2: A-loan-received-fn-mut-rc-untouched as a clause, whose exit judges every stand-in below `x` as a function's does (decision 7147); refused by R-Spawn clause 15 from decision 14623, accepted again since `S2.r: &mut Int` points at an `Int`, which `b`'s `Rc[heap] S2` payload holds nowhere in place, so `heap` is not handed there (decision 14860)
+//~ OUTCOME value 2
 // The clause only reads through the handle's `&mut`; its exit judging every stand-in below `x` (decision 7147) is pinned by the fn form.
 struct S2: forget { r: &mut Int }
 effect Poke { tail op poke(x: &mut &Rc[heap] S2) -> Int; }

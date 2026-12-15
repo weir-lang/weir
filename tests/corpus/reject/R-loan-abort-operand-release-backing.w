@@ -1,7 +1,8 @@
-// corpus.md §5.K.4 R-loan-abort-operand-release-backing ❌ R-Loan, R-Loan: an op that aborts destroys its own operand there, and the release of the tracked arena that operand is or holds performs, through the arena's backing, on an instance whose state a live value borrows
+// corpus.md §5.K.4 R-loan-abort-operand-release-backing ❌ R-HandOut, R-Loan, R-Loan: an op that aborts destroys its own operand there, and the release of the tracked arena that operand is or holds performs, through the arena's backing, on an instance whose state a live value borrows
 // A stale `gen_set` (R-Edge clause 11) and an aborting `new` (clause 2) each destroy the value they own where they abort (decision 759); releasing it gives `t`'s chunk back through `tr`, whose `free` performs on `p` while `v` borrows `p`'s state. The check enters `t`'s backing at the op, as `destroy` does (decision 841). Receiver-loan monitor.
-//~ ERROR R-Loan @26
-//~ ERROR R-Loan @38
+//~ ERROR R-HandOut @8
+//~ ERROR R-Loan @27
+//~ ERROR R-Loan @39
 //~ UNCHECKED violation receiver-loan
 effect Peek { tail op peek() -> &Int; }
 handler P(mut n: Int) for Peek { tail peek() { &self.n } }

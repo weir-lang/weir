@@ -2,7 +2,7 @@
 // R-loan-backing-answer-drop's `fixed` with a clause that keeps the value: its answer bound is neither quiet nor `forget`, so no clause may release the value (R-Owner clauses 9, 10) and the exit enters no backing; the value is forgotten after, which enters none either. Value 1 (decision 10862; kills `&& -> ||` in `Checker::check_with`'s `released && self.idx.may_hold_owner(bty)`).
 //~ OUTCOME value 1
 effect Peek { tail op peek() -> &Int; }
-handler P(mut n: Int) for Peek { tail peek() { &self.n } }
+handler P(n: Int, mut b: Int) for Peek { tail peek() { &self.n } }
 handler Tr[up: Alloc, p: Peek] for Alloc region up {
     tail alloc(l: Layout) { let r = p.peek(); up.alloc(l) }
     tail free(m: Mem[_]) { let r = p.peek(); up.free(m) }
@@ -11,7 +11,7 @@ handler Tr[up: Alloc, p: Peek] for Alloc region up {
 effect Q { once op a() -> Unit; }
 handler Keep for Q { once a() cont k { resume k(()) } }
 fn main[al: Alloc]() -> Int {
-    with p = P(1) { with t = Tr[al, p] {
+    with p = P(1, 0) { with t = Tr[al, p] {
         let a = arena[t]();
         let q = p.peek();
         let d = with h = Keep { h.a(); a };
