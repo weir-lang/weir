@@ -4925,8 +4925,8 @@ impl Tr for Item {
     assert_eq!(labels, ["id", "m"]);
 }
 
-/// An `impl Tr for T` whose trait does not resolve gives `T` no method, as the check refuses a
-/// call of one (`unknown method`), whatever the method's own `pub`.
+/// An `impl Tr for T` whose trait does not resolve, or names a struct, gives `T` no method, as
+/// the check refuses a call of one (`unknown method`), whatever the method's own `pub`.
 #[test]
 fn completion_offers_no_method_of_an_impl_of_an_unknown_trait() {
     use lsp::completion::complete;
@@ -4945,9 +4945,46 @@ fn f(x: Item) {
     x.$0
 }
 ";
-    let (buf, at) = cursor(src);
-    let labels: Vec<&str> = (complete(None, &buf, at).iter()).map(|i| i.label).collect();
-    assert_eq!(labels, ["id"]);
+    for src in [
+        src.to_string(),
+        src.replace("impl Nope", "struct Nope {}\n\nimpl Nope"),
+    ] {
+        let (buf, at) = cursor(&src);
+        let labels: Vec<&str> = (complete(None, &buf, at).iter()).map(|i| i.label).collect();
+        assert_eq!(labels, ["id"], "{src}");
+    }
+}
+
+/// A local the check typed `&T`, `T` a type whose name begins with `mut` (`&mutt`), is a shared
+/// borrow of `T` and has `T`'s members: `mut` is the borrow's only as a whole word. The
+/// initializer is an `if`, which only the check types.
+#[test]
+fn completion_reads_a_checked_borrow_of_a_type_named_mut_something() {
+    use lsp::completion::{Checked, complete};
+    let src = "\
+struct mutt {
+    x: Int,
+}
+
+fn f(m: &mutt, c: Bool) -> Int {
+    let a = if c { m } else { m };
+    a.x
+}
+
+fn main() {}
+";
+    let an = Analysis::load("mutt.weir", src, &FsLoader, Default::default());
+    assert!(an.report().is_ok(), "{:?}", an.program().err());
+    let checked = Checked {
+        an: &an,
+        file: an.entry_file(),
+        watch: None,
+    };
+    let (buf, at) = cursor(&src.replace("a.x", "a.$0"));
+    let labels: Vec<&str> = (complete(Some(&checked), &buf, at).iter())
+        .map(|i| i.label)
+        .collect();
+    assert_eq!(labels, ["x"]);
 }
 
 /// Derived trait impls (`impl Tr for T = H;`) and provided trait methods (both user-defined and
@@ -5059,6 +5096,11 @@ fn f(g: Gauge) {
     assert_eq!(
         labels(&provided.replace("g.$0", "Gauge::unit().$0")),
         vec!["v", "raw", "scaled"]
+    );
+    // `Self::` inside the trait is its implementor: the trait's own associated items.
+    assert_eq!(
+        labels(&(provided.replace("g.$0", "g.raw()")).replace("Self::zero()", "Self::$0")),
+        vec!["zero", "unit", "SCALE"]
     );
 
     // A named generic impl (`impl H<T> Tr for T`) is a template, not an impl for a struct `T`.
@@ -5838,7 +5880,8 @@ fn main() -> usize with Alloc, Panic {
 /// `as_slice`, `as_mut_slice`, `copy_from_slice`, each with its own receiver rule) are offered
 /// on each kind of receiver exactly where `weir check` accepts the call on a receiver of that
 /// kind that can be written through: a `Buf` has no `copy_from_slice` (its range has).
-/// `v.len()` on a `Buf` types as `usize`.
+/// `v.len()` on a `Buf` types as `usize`. Each one's detail is its signature, taking `&mut self`
+/// exactly where it writes through the receiver.
 #[test]
 fn completion_offers_a_view_method_where_the_check_accepts_it() {
     use lsp::completion::complete;
@@ -5871,6 +5914,18 @@ fn completion_offers_a_view_method_where_the_check_accepts_it() {
             .filter(|m| got.iter().any(|l| l == m))
             .collect();
         assert_eq!(offered, want, "{ty}: {got:?}");
+    }
+    let (src, at) = cursor("fn f(x: [Int; 4]) {\n    x.$0\n}\n");
+    let items = complete(None, &src, at);
+    for name in names {
+        let item = (items.iter()).find(|i| i.label == name).expect(name);
+        let writes = matches!(name, "iter_mut" | "as_mut_slice" | "copy_from_slice");
+        let recv = if writes { "(&mut self" } else { "(&self)" };
+        assert!(
+            item.detail.starts_with(&format!("fn {name}{recv}")),
+            "{name}: {}",
+            item.detail
+        );
     }
     let ranged = labels("use std::buf::{Buf};\nfn f(v: Buf<Int>) {\n    v[..].$0\n}\n");
     assert!(ranged.iter().any(|l| l == "copy_from_slice"), "{ranged:?}");
@@ -6707,6 +6762,12 @@ fn completion_tells_a_type_parameter_from_an_unknown_and_a_shared_view_from_a_mu
         &shared_view,
     );
     check("fn f(b: &mut &[u8]) {\n    b.$0\n}\n", &shared_view, &[]);
+    // An `impl … for &mut [u8]` is none of a shared view's.
+    check(
+        "trait Tr { fn m(&self) -> Int; }\nimpl Tr for &mut [u8] {\n    fn m(&self) -> Int { 1 }\n}\nfn f(b: &[u8]) {\n    b.$0\n}\n",
+        &["len"],
+        &["m"],
+    );
     check(
         "fn f(s: &mut [Int]) {\n    s.$0\n}\n",
         &["len", "iter", "sort", "swap"],
@@ -7991,6 +8052,83 @@ fn main() with Alloc {
         assert!(want.is_some(), "{text}");
         assert_eq!(type_of_span(&bad, &failed, text, 0), want, "{text}");
     }
+}
+
+/// In a buffer that does not elaborate, a function that lowered whole answers at a
+/// comparison's operands their own types, never the borrows `t == *s` elaborates to at their
+/// spans (`Eq::eq(&t, &*s)`): what lowering marked a surface expression's value ranks first in
+/// the inference's types as in the check's (`surface::PartialTypes`).
+#[test]
+fn editor_type_of_a_compared_operand_in_a_failed_buffer_is_its_own() {
+    let src = "\
+use std::string::{String};
+
+fn show(n: Int, s: &String) -> Bool with Alloc {
+    let t = f\"{n}\";
+    t == *s
+}
+
+fn main() -> Bool with Alloc {
+    let z = nosuch;
+    show(1, &String::new())
+}
+";
+    let bad = Analysis::load("values_compare.weir", src, &FsLoader, server_load());
+    assert!(bad.program().is_err());
+    assert_eq!(type_of_span(&bad, src, "*s", 0).as_deref(), Some("String"));
+}
+
+/// A row-generic function's copy is relocated to the call instantiating it, every span of it
+/// that call's (`SourceMap::copy_note`), its expressions typed over the generic function's own
+/// parameters. In a buffer refused after the copies were made (a prelude name declared again),
+/// the call answers its own type, `Int`, never the copy's `R` (`surface::PartialTypes`).
+#[test]
+fn editor_type_at_a_row_copys_call_in_a_failed_buffer_is_the_calls() {
+    let src = "\
+struct Layout {
+    x: Int,
+}
+
+fn main() -> Int with Panic {
+    let n = call(|| Panic.panic(\"x\"));
+    n
+}
+
+fn call<R, F: Fn() -> R>(f: F) -> R with F::E {
+    f()
+}
+";
+    let bad = Analysis::load("values_copy.weir", src, &FsLoader, server_load());
+    assert!(bad.program().is_err());
+    assert_eq!(
+        type_of_span(&bad, src, "call(|| Panic.panic(\"x\"))", 0).as_deref(),
+        Some("Int")
+    );
+}
+
+/// A `return` that leaves a live buffer binds its value before the buffer's drop, at the
+/// `return`'s span: an editor shows that value's type there, never the `return`'s own `!`
+/// (`surface::value_rank`, a type that is not `!` first).
+#[test]
+fn editor_type_at_a_return_past_a_drop_is_the_returned_values() {
+    let src = "\
+use std::buf::{Buf};
+
+fn count(n: usize) -> usize with Alloc {
+    let v: Buf<Int> = Buf::new();
+    if n < 1 { return 0 };
+    v.push(1);
+    v.len()
+}
+
+fn main() -> usize with Alloc { count(2) }
+";
+    let an = Analysis::load("values_return.weir", src, &FsLoader, server_load());
+    assert!(an.report().is_ok(), "{:?}", an.program().err());
+    assert_eq!(
+        type_at_text(&an, src, "return 0", 0).as_deref(),
+        Some("usize")
+    );
 }
 
 /// The type `query::editor_type` gives a hover at the start of `text` (its `nth` occurrence in

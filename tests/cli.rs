@@ -128,6 +128,108 @@ fn main[al: Alloc, s: Stdout]() -> Int {
     );
 }
 
+/// A handed-out borrow of handler state names R-HandOut clause 8, and its rewrites (a copy, or
+/// lending inward through a callback), only where that clause refused it: a `resume` value
+/// handing on the state's `&mut` field, which a clause may write through, carries the hint; a
+/// `once` clause's value borrowing a field no clause writes outlives the handler anyway, and
+/// does not.
+#[test]
+fn state_handout_names_clause_8_only_where_it_refused() {
+    let clause8 = "no borrow of state a clause may write leaves its clause (R-HandOut clause 8)";
+    for (case, hinted) in [
+        ("R-handout-state-lend-mut-field-resume", true),
+        ("R-clause-value-borrows-state", false),
+    ] {
+        let src =
+            std::fs::read_to_string(format!("{ROOT}/tests/corpus/reject/{case}.w")).expect("case");
+        let (code, _, err) = run("main.w", &src, &["check", "--format", "short"]);
+        assert_eq!(code, 1, "{case}: {err}");
+        assert!(err.contains("error[R-HandOut]"), "{case}: {err}");
+        assert_eq!(err.contains(clause8), hinted, "{case}: {err}");
+    }
+}
+
+/// An array borrow where a byte view is expected (a `&Slice u8` or `&mut Slice u8` parameter,
+/// `event`'s operand) and a call of a retired byte built-in each say what to write and carry
+/// it as the fix (decision 14974); an `&` borrow where an `&mut` view is expected has no view to
+/// suggest. tests/fixes.rs applies these fixes; mutation passes see only this text.
+#[test]
+fn array_view_and_retired_byte_fixes_name_their_rewrite() {
+    let src = "fn len(s: &Slice u8) -> usize { bytes_len(s) }
+fn put(s: &mut Slice u8) -> Unit { () }
+fn via(r: &mut Array[4] u8) -> usize { len(r) }
+fn main() -> usize {
+    let b: Array[4] u8 = array_repeat(0u8, 4usize);
+    let n = len(&b);
+    let m = len(&mut b);
+    put(&mut b);
+    put(&b);
+    event(&b);
+    event(&mut b);
+    let c = bytes_new(4usize);
+    let d = slice_bytes(array_view(&c));
+    n +% m +% bytes_len(d) +% via(&mut b)
+}
+";
+    let (code, _, err) = run("views.w", src, &["check", "--format", "short"]);
+    assert_eq!(code, 1, "{err}");
+    let view = |at: &str, want: &str, found: &str, fix: &str| {
+        format!(
+            "views.w:{at}: error[W-Type]: expected `{want}`, found `{found}`; view its elements: \
+             `{fix}`\nviews.w:{at}: help: write `{fix}`\n"
+        )
+    };
+    let event = |at: &str, found: &str| {
+        format!(
+            "views.w:{at}: error[W-Type]: `event` takes a `Str` or a byte view, found `{found}`; \
+             view its elements: `array_view(&b)`\nviews.w:{at}: help: write `array_view(&b)`\n"
+        )
+    };
+    let retired = |at: &str, name: &str, fix: &str| {
+        format!(
+            "views.w:{at}: error[W-Name]: `{name}` is retired: Core W's bytes are `Array[n] u8` \
+             and `Slice u8`: write `{fix}`\nviews.w:{at}: help: write `{fix}`\n"
+        )
+    };
+    let want = [
+        view("3:44", "&Slice u8", "&mut Array[4] u8", "array_view(&*r)"),
+        view("6:17", "&Slice u8", "&Array[4] u8", "array_view(&b)"),
+        view("7:17", "&Slice u8", "&mut Array[4] u8", "array_view(&b)"),
+        view(
+            "8:9",
+            "&mut Slice u8",
+            "&mut Array[4] u8",
+            "array_view_mut(&mut b)",
+        ),
+        "views.w:9:9: error[W-Type]: expected `&mut Slice u8`, found `&Array[4] u8`\n".to_string(),
+        event("10:11", "&Array[4] u8"),
+        event("11:11", "&mut Array[4] u8"),
+        retired("12:13", "bytes_new", "array_repeat(0u8, 4usize)"),
+        retired("13:13", "slice_bytes", "array_view(&c)"),
+    ]
+    .concat();
+    assert_eq!(err, want);
+}
+
+/// A call that may store a borrow into a `Mutex` in two `Rc` cells past their handles, each
+/// payload holding borrows only inside values of one type parameter `T`, suggests the one
+/// bound that keeps both borrow-free: `T: owned`, with its fix, as for one cell.
+#[test]
+fn rc_cell_store_suggests_the_bound_every_cell_shares() {
+    let src = std::fs::read_to_string(format!(
+        "{ROOT}/tests/corpus/reject/R-store-lock-generic-two-cells.w"
+    ))
+    .expect("case");
+    let (code, _, err) = run("main.w", &src, &["check", "--format", "short"]);
+    assert_eq!(code, 1, "{err}");
+    assert!(
+        err.contains("main.w:11:5: error[R-Store]: this call may store a borrow into a `Mutex` in an `Rc` or `Arc` cell")
+            && err.contains("declare `T: owned` (no borrow inside it")
+            && err.contains("main.w:8:15: help: declare `T: copy owned`"),
+        "{err}"
+    );
+}
+
 /// `with_lock`'s call of a callback given by name names it as a call by name does (R-Envelope
 /// clause 8, `fn_value_call`): a `let`-bound closure's envelope entry and a callback
 /// parameter's are reported as `g`'s and `f`'s, not an anonymous callback's (decision 7270).
@@ -3715,6 +3817,53 @@ fn row_copy_method_call_arity_counts_no_receiver() {
     );
 }
 
+/// A byte view's excepted method says why it is none: `b.range(1, 2)` gets the byte row's
+/// refusal at the call, naming the view and the function `std::bytes::range`; `b.index(0)`,
+/// which the slice row excepts with nothing to say, is an unknown method of `[u8]` at its name
+/// (R-surface-byte-view-range-method; `Route::refusal`).
+#[test]
+fn byte_view_range_method_says_the_view_and_the_function() {
+    let dir = Path::new(ROOT).join("tests/surface/reject");
+    let f = "R-surface-byte-view-range-method.weir";
+    let (code, _, err) = weir_in(&dir, &["check", "--format", "short", f]);
+    assert_eq!(code, 1, "{err}");
+    assert_eq!(
+        err,
+        "R-surface-byte-view-range-method.weir:5:5: error[S-Name]: `range` is no method of a byte view: `&b[lo..hi]` is the view, and the function `std::bytes::range(b, lo, hi)` answers `None` where it does not fit (Rust's `b.get(lo..hi)`)\n\
+         R-surface-byte-view-range-method.weir:9:7: error[S-Name]: unknown method `index` on `[u8]`\n"
+    );
+}
+
+/// `&y[0]` of a base nothing has typed yet is one S-Type at the index asking for the indexed
+/// value's type, not an inference failure at the closure parameter
+/// (S-type-index-borrow-unknown-base; `lower_index_borrow`).
+#[test]
+fn index_borrow_of_an_untyped_base_asks_for_its_type() {
+    let dir = Path::new(ROOT).join("tests/surface/reject");
+    let f = "S-type-index-borrow-unknown-base.weir";
+    let (code, _, err) = weir_in(&dir, &["check", "--format", "short", f]);
+    assert_eq!(code, 1, "{err}");
+    assert_eq!(
+        err,
+        "S-type-index-borrow-unknown-base.weir:4:17: error[S-Type]: the type of the indexed value must be known here: annotate it\n"
+    );
+}
+
+/// `Simd::store` through a shared borrow of an array is one W-Type naming the `&[u16; 16]` the
+/// program wrote: only a borrowed slice view is passed as the view the store takes, so no
+/// `&mut` is made of the shared borrow (R-surface-simd-store-shared-array).
+#[test]
+fn simd_store_through_a_shared_array_names_the_written_borrow() {
+    let dir = Path::new(ROOT).join("tests/surface/reject");
+    let f = "R-surface-simd-store-shared-array.weir";
+    let (code, _, err) = weir_in(&dir, &["check", "--format", "short", f]);
+    assert_eq!(code, 1, "{err}");
+    assert_eq!(
+        err,
+        "R-surface-simd-store-shared-array.weir:6:17: error[W-Type]: `simd_store` takes an `&mut Slice` view, found `&[u16; 16]`\n"
+    );
+}
+
 /// An unknown type that is Rust's spelling or a case slip names the type meant: `bool` and
 /// `str` by case against the built-in keywords, `Vec` and `string` by name, a declared struct
 /// by case (R-surface-rust-type-spellings; `Checker::unknown_type`).
@@ -7139,6 +7288,17 @@ fn build_instances_arena_moved_through_call_is_one_region() {
     let src = include_str!("cli/instances-arena-moved-through-call.w");
     let args = ["build", "--emit-llvm", "-o", "out.ll", "--instances"];
     let (code, _, err) = run("moved.w", src, &args);
+    assert_eq!(code, 0, "{err}");
+    assert!(err.contains("instances: `rda` 1\n"), "{err}");
+}
+
+/// An arena passed by value takes the region its caller passed: `rda`, borrowing it in the
+/// caller and in the callee, is one native instance.
+#[test]
+fn build_instances_arena_param_borrowed_in_callee_is_one_region() {
+    let src = include_str!("cli/instances-arena-param-borrowed.w");
+    let args = ["build", "--emit-llvm", "-o", "out.ll", "--instances"];
+    let (code, _, err) = run("param.w", src, &args);
     assert_eq!(code, 0, "{err}");
     assert!(err.contains("instances: `rda` 1\n"), "{err}");
 }
@@ -15007,17 +15167,18 @@ fn sibling_package_names_its_dep_line() {
     assert_eq!((code, out.as_str()), (0, "ok\n"), "{err}");
 }
 
-/// The comparison and variant messages speak surface (decisions 4294–4296): the impl, bound or
-/// `use` to write, both operand types, `[u8]` and `[u8; N]` for Core W's byte types, and the
-/// enum a variant written without its `use` belongs to.
+/// The comparison and variant messages speak surface (decisions 4294–4296): the impl, bound,
+/// views or `use` to write, both operand types, `[u8]` and `[u8; N]` for Core W's byte types,
+/// and the enum a variant written without its `use` belongs to.
 #[test]
 fn comparison_messages_speak_surface() {
     let dir = Path::new(ROOT).join("tests/surface/reject");
     let cases = [
         (
             "S-type-cmp-no-eq-impl.weir",
-            "S-type-cmp-no-eq-impl.weir:9:5: error[S-Type]: `==` on `Token` needs an `Eq` impl: `impl Eq for Token = DeriveEq;` in its module, with `use std::cmp::{Eq, DeriveEq};`, or an impl of its own\n\
-             S-type-cmp-no-eq-impl.weir:13:5: error[S-Type]: `<` on `T` needs an `Ord` impl: bound `T: Ord`\n",
+            "S-type-cmp-no-eq-impl.weir:10:5: error[S-Type]: `==` on `Token` needs an `Eq` impl: `impl Eq for Token = DeriveEq;` in its module, with `use std::cmp::{Eq, DeriveEq};`, or an impl of its own\n\
+             S-type-cmp-no-eq-impl.weir:14:5: error[S-Type]: `<` on `T` needs an `Ord` impl: bound `T: Ord`\n\
+             S-type-cmp-no-eq-impl.weir:18:5: error[S-Type]: `==` on `[Int; 2]` compares views: write `&a[..] == &b[..]`\n",
         ),
         (
             "S-type-cmp-two-types.weir",

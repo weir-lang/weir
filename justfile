@@ -547,7 +547,13 @@ background jobs="": _host-room
         echo
         echo "## Mutation survivors"
         echo
-        if [ "$now" = "$head" ] && [ -s "$owed" ]; then sed 's/^/- /' "$owed"; else echo "none."; fi
+        if [ "$now" != "$head" ]; then
+            # A pass that stopped before judging (a stale exclusion, a failing baseline) tested
+            # nothing: "none." here hid two such runs (round r14976).
+            IFS=$'\t' read -r oc olog < <(awk -F'\t' '$1 == "mutants-owed" { print $2 "\t" $4 }' "$logs/steps.tsv") || true
+            echo "not judged: \`mutants-owed\` exited ${oc:-?} before its pass ended, so this run tested no mutant (log ${olog:-?}):"
+            [ ! -f "${olog:-}" ] || grep -E '^(weir-mutants|mutants-owed): |^  entry ' "$olog" | head -n 10 | sed 's/^/    /'
+        elif [ -s "$owed" ]; then sed 's/^/- /' "$owed"; else echo "none."; fi
         echo
         echo "## Findings"
         echo

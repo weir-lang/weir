@@ -581,7 +581,7 @@ const DECLS: &[Decl] = &[
     // and its `alloc` is `tail`, so an arena or pool can sit over it. Its clauses write the
     // fields they borrow `&mut`, so both are `mut` (R-SharedState); `buf` is lent to its region
     // and named nowhere else (R-UnsafeScope clause 10).
-    ("Fixed", &[], "handler Fixed(mut buf: Array[65536] u8, mut used: usize) for Alloc { tail alloc(l: Layout) { unsafe { mem_from_ptr(bump_alloc(bytes_storage(array_view_mut(&mut self.buf)), &mut self.used, &l), l.size) } } tail free(p: Mem[_]) { discard p } tail resize(p: &mut Mem[_], l: Layout) { () } }"),
+    ("Fixed", &[], "handler Fixed(mut buf: Array[65536] u8, mut used: usize) for Alloc { tail alloc(l: Layout) { unsafe { mem_from_ptr(bump_alloc(bytes_storage(&mut self.buf), &mut self.used, &l), l.size) } } tail free(p: Mem[_]) { discard p } tail resize(p: &mut Mem[_], l: Layout) { () } }"),
     ("rt_alloc", &["N", "Fixed"], "fn rt_alloc[a: Signal](x: Int) -> Int within realtime { with al = Fixed(array_repeat(0u8, 65536), 0usize) { let s = arena[al](); let p = alloc_ref(s, N { x: x }); a.store(\"s\"); p.x } }"),
     ("park_twice", &["Park"], "fn park_twice[p: Park]() -> Unit { p.park(); p.park() }"),
     ("Pin", &[], "struct Pin: forget fix { n: Int }"),
@@ -604,7 +604,7 @@ const DECLS: &[Decl] = &[
     ("Napper", &["LPark"], "handler Napper for LPark { linear lpark() cont k { resume k(()) } }"),
     // Frames a non-tail `resume` keeps, for clauses that need one in Δ_inst (R-FrameAlloc). Its
     // clauses borrow its own storage `&mut`, so its receiver is exclusive (R-SharedState clause 8).
-    ("FrameA", &[], "handler FrameA(mut buf: Array[65536] u8, mut used: usize) for Alloc { tail alloc(l: Layout) { unsafe { mem_from_ptr(bump_alloc(bytes_storage(array_view_mut(&mut self.buf)), &mut self.used, &l), l.size) } } tail free(p: Mem[_]) { discard p } tail resize(p: &mut Mem[_], l: Layout) { () } }"),
+    ("FrameA", &[], "handler FrameA(mut buf: Array[65536] u8, mut used: usize) for Alloc { tail alloc(l: Layout) { unsafe { mem_from_ptr(bump_alloc(bytes_storage(&mut self.buf), &mut self.used, &l), l.size) } } tail free(p: Mem[_]) { discard p } tail resize(p: &mut Mem[_], l: Layout) { () } }"),
     ("Kick", &[], "effect Kick { tail op kick() -> Unit; }"),
     ("DK", &["Kick"], "struct DK: destruct {} drop[p: Kick] { event(\"glue\"); p.kick() }"),
     ("Die", &[], "effect Die { terminal op die() -> !; }"),
@@ -621,11 +621,12 @@ const DECLS: &[Decl] = &[
     // Placed first (`need_first`): liveness numbers its loop from the program's first position.
     ("spin_ref", &[], "fn spin_ref[io: Io](r: &Int, n: Int) -> Int { loop { let v = *r; if n > 0 { return v } else { () }; io.readable(); n = n +% 1; } }"),
     ("swap_arena", &[], "fn swap_arena[al: Alloc](m: &mut Arena) -> Unit { *m = arena[al]() }"),
-    ("Rl", &[], "effect Rl { tail op peek() -> &Int; tail op poke() -> &mut Int; tail op bump() -> Unit; }"),
-    ("HRl", &["Rl"], "handler HRl(mut n: Int) for Rl { tail peek() { &self.n } tail poke() { &mut self.n } tail bump() { self.n = self.n +% 1 } }"),
-    // The `shared` twin lends a field it does not declare `mut` and no `&mut` (R-SharedState
-    // clause 8): its `poke` is never performed (holes.rs `rl_handler`'s callers draw `peek`).
-    ("HRls", &["Rl"], "handler HRls(k: Int) for Rl shared { tail peek() { &self.k } tail poke() { loop { () } } tail bump() { () } }"),
+    // `peek` lends `k`, which no clause writes (R-HandOut clause 8, R-SharedState clause 8),
+    // and `bump` writes `n`: a loan of `k` is still the instance's state, whose next operation
+    // `HRl` refuses while it lives (R-Loan clause 16) and its `shared` twin `HRls` admits.
+    ("Rl", &[], "effect Rl { tail op peek() -> &Int; tail op bump() -> Unit; }"),
+    ("HRl", &["Rl"], "handler HRl(k: Int, mut n: Int) for Rl { tail peek() { &self.k } tail bump() { self.n = self.n +% 1 } }"),
+    ("HRls", &["Rl"], "handler HRls(k: Int, mut n: Int) for Rl shared { tail peek() { &self.k } tail bump() { self.n = self.n +% 1 } }"),
     // Glue run where the destroyer sees it only at a type parameter (a generic function's or
     // handler's `T`) (holes.rs `unseen_glue`; decisions 2340, 2341); `DQg`'s glue neither
     // suspends nor migrates.

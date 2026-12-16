@@ -407,9 +407,7 @@ impl<'p> FnBuilder<'_, '_, 'p> {
             return Ok(None);
         };
         match ty {
-            Ty::Borrow(_, inner, _) if matches!(*inner, Ty::Slice(..)) => {
-                Ok(Some(self.view_parts(op)))
-            }
+            Ty::Borrow(..) => Ok(Some(self.view_parts(op))),
             other => Err(outside(format_args!("a `{other}` byte argument"), e.span)),
         }
     }

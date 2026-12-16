@@ -1859,15 +1859,16 @@ impl<'a, 'p> LowerCtx<'a, 'p> {
                 continue;
             }
             // An arena passed by value is this parameter now: the region the caller passed for
-            // it, which the parameter's brand and the callee's types name, is the parameter's.
-            // An owner with no such region has a fresh one: its bare name may be a region the
-            // caller passed a pool of (`pool_regs`).
-            let r_id = if matches!(pty, Ty::Owner(..)) {
-                (fb.reg_subst.get(&p.name).cloned())
-                    .filter(|r| fb.owner_bound(&pty, r))
-                    .or_else(|| Some(fb.fresh_region(&p.name)))
-            } else {
-                fb.reg_subst.get(&p.name).cloned()
+            // it, which the parameter's brand and the callee's types name, is the parameter's,
+            // so a callee borrowing it shares the caller's instance. A pool not in a caller's
+            // cell (above), or an owner with no such region, has a fresh one: its bare name may
+            // be a region the caller passed a pool of (`pool_regs`).
+            let r_id = match pty {
+                Ty::Owner(RegionClass::Pool, ..) => Some(fb.fresh_region(&p.name)),
+                Ty::Owner(..) => {
+                    (fb.reg_subst.get(&p.name).cloned()).or_else(|| Some(fb.fresh_region(&p.name)))
+                }
+                _ => fb.reg_subst.get(&p.name).cloned(),
             };
             let clos = (spec.closures.iter().find(|(j, ..)| *j == i))
                 .map(|(_, func, sh)| fb.cx.closure_info(func.clone(), sh));

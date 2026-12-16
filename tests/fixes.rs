@@ -1,7 +1,8 @@
 //! The fixes of `--format json` (surface.md §12): over the surface reject corpus and the
 //! surface accept cases that pin a warning, applying a machine-applicable fix removes its
 //! diagnostic (its rule at its line) and adds no `S-` error; over both reject corpora, every
-//! suggestion leaves the file parsing.
+//! suggestion leaves the file parsing. No mutation pass runs this file (mutants/src/compile.rs
+//! `TARGETS`): a fix's text a mutant should not change is pinned in tests/cli.rs.
 
 mod common;
 
@@ -437,6 +438,76 @@ fn core_w_old_form_fixes_remove_their_diagnostic() {
             .collect();
         assert_eq!(got, rules, "{}: {fixed}", path.display());
     }
+}
+
+/// A borrow of an array where a view of its elements is expected (a call's `&Slice u8` or
+/// `&mut Slice u8` parameter, `event`'s operand) and a call of a retired byte built-in
+/// (`bytes_new`, `slice_bytes`) are each one error with one machine-applicable Core W fix,
+/// `array_view`/`array_view_mut` of the borrow or the built-in's rewrite (decision 14974);
+/// applied, the program checks. An `&` borrow where an `&mut` view is expected has no view to
+/// suggest.
+#[test]
+fn array_view_and_retired_byte_fixes_make_the_program_check() {
+    let path = PathBuf::from("views.w");
+    let src = "fn len(s: &Slice u8) -> usize { bytes_len(s) }
+fn put(s: &mut Slice u8) -> Unit { () }
+fn via(r: &mut Array[4] u8) -> usize { len(r) }
+fn main() -> usize {
+    let b: Array[4] u8 = array_repeat(0u8, 4usize);
+    let n = len(&b);
+    let m = len(&mut b);
+    put(&mut b);
+    event(&b);
+    event(&mut b);
+    let c = bytes_new(4usize);
+    let d = slice_bytes(array_view(&c));
+    n +% m +% bytes_len(d) +% via(&mut b)
+}
+";
+    let want = [
+        (3, "W-Type", "array_view(&*r)"),
+        (6, "W-Type", "array_view(&b)"),
+        (7, "W-Type", "array_view(&b)"),
+        (8, "W-Type", "array_view_mut(&mut b)"),
+        (9, "W-Type", "array_view(&b)"),
+        (10, "W-Type", "array_view(&b)"),
+        (11, "W-Name", "array_repeat(0u8, 4usize)"),
+        (12, "W-Name", "array_view(&c)"),
+    ];
+    let ds = diagnostics::collect(&analyse(&path, src), Scope::Check);
+    let mut got: Vec<(u32, &str, &str)> = (ds.iter().filter(|d| d.is_error()))
+        .map(|d| {
+            let [fix] = &d.fixes[..] else {
+                panic!("not one fix: {d:?}")
+            };
+            assert_eq!(fix.class, FixClass::MachineApplicable, "{d:?}");
+            let [edit] = &fix.edits[..] else {
+                panic!("not one edit: {d:?}")
+            };
+            (d.primary.line, d.code.name(), edit.new_text.as_str())
+        })
+        .collect();
+    got.sort();
+    assert_eq!(got, want);
+    // Each fix edits its own line: applied last line first, none moves another.
+    let mut errors: Vec<&Diagnostic> = ds.iter().filter(|d| d.is_error()).collect();
+    errors.sort_by_key(|d| std::cmp::Reverse(d.primary.line));
+    let mut fixed = src.to_string();
+    for d in errors {
+        fixed = apply(&path, &fixed, &d.fixes[0]);
+    }
+    let after = diagnostics::collect(&analyse(&path, &fixed), Scope::Check);
+    assert!(after.iter().all(|a| !a.is_error()), "{after:?}\n{fixed}");
+
+    let shared = "fn put(s: &mut Slice u8) -> Unit { () }
+fn main() -> Unit { let b: Array[4] u8 = array_repeat(0u8, 4usize); put(&b) }
+";
+    let ds = diagnostics::collect(&analyse(&path, shared), Scope::Check);
+    let [d] = &ds[..] else {
+        panic!("not one diagnostic: {ds:?}")
+    };
+    assert_eq!(d.code.name(), "W-Type");
+    assert!(d.fixes.is_empty(), "{d:?}");
 }
 
 /// A surface fix writing `within` keeps what the program meant where the slot it writes into is

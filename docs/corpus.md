@@ -3320,6 +3320,8 @@ A `cargo mutants` run over `src/check/*.rs` and `src/interp.rs` against the corp
 
 **R-raw-heap-never-freed-held** ❌ W-Type
 
+**A-raw-ptr-slice-static-bytes** ✅ value 98: `ptr_slice` of a pointer into a `b"…"` literal's static bytes makes a shared view of them; only a writing view needs writable storage
+
 **R-raw-write-deref-field** ❌ R-UnsafeScope, W-Type
 
 **R-raw-write-deref-type** ❌ R-UnsafeScope
@@ -5557,6 +5559,8 @@ The survivors of `just deep c44e5395`'s mutants-diff that change a verdict: arra
 
 The fact fragment's (R-OverflowFact, R-EntryFact; decisions 4431, 4432, 4550): which side of a sum or difference each operand bound gives, the type's range an operation operand lies within and a call's result does not, a bound naming the local an assignment replaces, and the forms that keep a value or a length of the fragment (a block's tail, a `Str` `const`, an array literal argument, a view in a block).
 
+**A-bytes-local-view-ptr-aligned** ✅ value 13: a byte array local sits at a 16-aligned address, so byte 3 of its view is 13 bytes short of the next 16-byte boundary
+
 **A-mut-gate-array-borrow-access** ✅ R-Array: `array_mut(&mut a, i)` is a writing borrow of the element, which `byte_set` writes through, and `array_view_mut(&mut a)` a writing byte view, which `byte_set` writes through
 
 **A-mut-gate-array-lit-fresh-owner** ✅ R-ContCapture: A-handler-struct-fresh with the handler's field an `Array[1] S`: an array literal whose elements start empty starts empty (value 0)
@@ -6391,13 +6395,27 @@ A fourth review (two code reviews, an interpreter review and an adversarial pass
 
 **R-store-lock-buf-callee** ❌ R-Store: a callee storing through its `&Mutex` parameter is handed `&**q` of an `Rc` clone held in a `Buf` and a borrow of a block local; the original handle outlives the block
 
+**A-store-lock-generic-owned-arg** ✅ value 7: generic code hands a callee locking a `Mutex[Two<T, Option<U>>]` in its own `Rc` cell a borrow of a local of its `owned` type parameter `T`
+
+**R-store-lock-generic-pair-payloads** ❌ R-Store: generic code's `Rc` cell holds two `Mutex`es, of `Option<T>` and `Option<U>`; a callee locking the first is handed a borrow of a local of type `T`
+
 **A-store-lock-generic-shared** ✅ value 3: a generic struct holding `Rc<Mutex<Buf<T>>>` is handed by `&mut`, with a borrow of a `Str`, to a method writing another field: no `T` is handed, so nothing it is handed can be stored under the lock
 
+**R-store-lock-generic-two-cells** ❌ R-Store: generic code's local holds two `Rc` cells, each with a `Mutex[Option<T>]` in place; a callee locking one is handed a borrow of a local of type `T`
+
 **A-store-lock-handle-mut-reader** ✅ value 7: a callee handed an `&mut` of an `Rc` of an `Rc` whose payload holds an `&mut Int`, beside a borrow of another local, only reads through the handles: no `Mutex` lies in either cell, so nothing it is handed can be stored there
+
+**A-store-lock-lent-handle-other-arena** ✅ value 0: a target in an arena declared inside the block holds a `Mutex` and a `Ref` into an arena declared before it; the callback locked through `mx = &(*o).a` stores a borrow of a block local
+
+**A-store-lock-pair-field-other-arena** ✅ value 0: a local pair holds `Ref`s into an arena declared inside the block and one declared before it; the callback locked through `&(*w.a).m` stores a borrow of a block local
+
+**R-store-lock-param-referent-callee** ❌ R-Store, R-Escape: R-store-lock-rc-clone-callee one call down: `via` hands `put` its parameter `v` and `&**c`, the mutex in the `Rc` cell behind its `&Rc` parameter `c`
 
 **R-store-lock-rc-clone-callee** ❌ R-Store: a callee storing through its `&Mutex` parameter is handed `&*h` of an `Rc` clone and a borrow of a block local; the original handle outlives the block
 
 **R-store-lock-rc-clone-own** ❌ R-Store: a borrow stored under `with_lock` into the `Mutex` of an `Rc` cell, whose other copy outlives the borrowed value and whose glue reads it
+
+**R-store-lock-rc-lent-handle-other-arena** ❌ R-Store: an `Rc` cell holds a `Mutex` and a `Ref` into an arena declared before the block; the callback locked through `mx = &(*o).a` stores a borrow of a block local
 
 **A-store-lock-rc-plain-payload** ✅ value 11: a `Rc<Mutex<Int>>` clone locked by its own code and by a callee handed `&*h` and a borrow of a block local: a payload that holds no borrow keeps its use
 
@@ -6406,6 +6424,10 @@ A fourth review (two code reviews, an interpreter review and an adversarial pass
 **R-store-lock-read-out-helper** ❌ R-Escape: a `&Mutex` read out of a local through a helper (`get2f(&h)` returning `*s`) is locked and its payload handed a borrow of a block local; the mutex outlives the block
 
 **R-store-lock-read-out-mixed-holder** ❌ R-Escape: a helper reads the `&Mutex` field out of a holder that also holds a `Mutex` in place, and the program's own `with_lock` on it stores a borrow of a block local into the mutex it reaches, which outlives the block
+
+**R-store-lock-read-out-nested-handle** ❌ R-Escape: a `&Mutex` into an arena declared before the block, reached through a `Ref` an inner arena's target holds, is read out through a helper and locked; the callback stores a borrow of a block local
+
+**R-store-lock-read-out-rc-nested-handle** ❌ R-Store, R-Escape: R-store-lock-read-out-nested-handle with the holder an `Rc` cell: the `&Mutex` read out through a helper lies past the `Ref` the cell holds, in an arena declared before the block
 
 **A-store-lock-read-out-reader** ✅ value 0: a callee handed only `&h`, where `h` is the `&Mutex` of an `Rc` clone, locks it to read: what it is handed is what `h` already points at, so no store lands in the cell
 
@@ -9089,6 +9111,10 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **R-par-closure-written-before** ❌ R-Par
 
+**A-spawn-atomic-pointee-other-payload** ✅ R-Spawn: a writer is handed `&w.a` of type `&Atomic[Int]` out of a pair that also holds a handle to a `Flags` of two `Bool`s in the region written (value 3)
+
+**R-spawn-atomic-pointee-pair** ❌ R-Spawn: a writer is handed `&w.a` of type `&Atomic[Int]` out of a pair that also holds a handle to a `Node` in the region written
+
 **R-spawn-borrow-plain-written-state** ❌ R-HandOut, R-Spawn, R-SharedState
 
 **A-spawn-callback-quiet-view** ✅ R-Spawn: a non-portable callback capturing a view, handed beside the handle a callee writes (value 9)
@@ -9125,6 +9151,10 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **A-spawn-capability-fixed-view-other-arena** ✅ R-Spawn: a supplied capability's state viewing another arena than the one its callee writes (value 9)
 
+**R-spawn-capability-mut-field-position** ❌ R-Spawn: a supplied capability's op takes a struct holding an `&mut Option<&Node>`, through which its clause hands the callee a view into the region the callee writes
+
+**A-spawn-capability-shared-param-other** ✅ R-Spawn: a supplied capability's state views the node the callee writes, but its op only takes a `&Node` and returns an `Int`: it hands the callee nothing it writes (value 13)
+
 **R-spawn-child-reads-glue-self** ❌ R-Spawn
 
 **A-spawn-child-reads-portable-state** ✅ R-spawn-child-reads-excl-state's neighbour
@@ -9158,6 +9188,8 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 **A-spawn-forwarded-instantiation-other-arena** ✅ R-Spawn: a generic forwarder instantiated with a view into another arena hands the writer nothing it writes (value 9)
 
 **A-spawn-forwarded-type-param-value** ✅ R-Spawn: a generic caller forwarding a received value of its type parameter beside the writer is judged where the parameter is instantiated (value 9)
+
+**A-spawn-generic-caller-pair-narrowed** ✅ R-Spawn: A-spawn-handle-payload-other-instance from generic code: `&w.a` of type `&Two<T, Int>`, `T` an `owned` type parameter of the caller, out of a local also holding a handle to a `Two<Int, Bool>` in the arena written (value 12)
 
 **R-spawn-generic-handler-callback** ❌ R-Spawn: a handler generic over `A`, whose op hands its clause a callback over `&A`, installed over a view into the region `A` is fixed to reach
 
@@ -9193,6 +9225,8 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **R-spawn-handle-pair-tuple** ❌ R-Spawn: one handle handed at two region parameters of one tuple
 
+**A-spawn-handle-payload-other-instance** ✅ R-Spawn: an argument borrowing a `Two<Int, Int>` out of a local that also holds a handle to a `Two<Int, Bool>` in the arena the writer writes hands the child nothing it writes (value 12)
+
 **R-spawn-made-type-param-value** ❌ R-Spawn: a generic caller makes a value of its own type parameter from a view into the written region and hands it beside the writer
 
 **A-spawn-mut-arg-behind-other** ✅ R-spawn-mut-arg-writes-behind's neighbour: what the handed borrow writes behind is not what the task reads
@@ -9221,11 +9255,15 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **A-spawn-state-mut-other** ✅ R-spawn-state-mut-entered's neighbour
 
+**R-spawn-type-param-pointee-pair** ❌ R-Spawn: generic code hands a writer `&w.a` of type `&T` out of a pair that also holds a handle into the region written
+
 **R-spawn-write-back-view** ❌ R-Spawn: a borrow redirected into the written region by a write-back, handed beside its handle
 
 **A-task-read-parent-writes** ✅ a task reads through a reference the parent never re-points, while the parent writes an unrelated `Int`
 
 #### S.2 Exclusivity (`&mut` exclusive, `&` freezing; decision 644)
+
+**R-bytes-slice-of-mut-view-is-shared** ❌ W-Type, R-Loan: `slice[p]` handed a `&mut Slice u8` itself, its subview read after a `byte_set` through the writing view
 
 **R-closure-handed-received-rc-reb-precision** ❌ W-ClosureBorrow: a known over-refusal (decision 7774): `f` reborrows its `& &Rc[heap] S2` parameter, `hh = &*x`, and hands `run0` a closure calling `r1(hh)`, which only reads through the `&mut` the payload holds
 
@@ -9301,15 +9339,29 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **R-escape-self-reborrow-shape** ❌ R-Escape, R-Loan: `s.p` borrows into the payload of `*s.w` through `s.w`, and `take(s)` hands the pair to code that writes `Empty` through `s.w` and reads `*s.p` (decision 13430)
 
+**R-frozen-array-elem-relent-after-field-write** ❌ R-Loan: an element borrow of `a[1]` is read after a field of `a[0]` was written and `a` was lent again; the loan is of `a`, but the element read was never written
+
+**R-frozen-box-elem-reborrow-lends** ❌ R-Loan: a shared reborrow `&*e` of an element `&mut` into a boxed array, or into an array field of a boxed struct, is read after another element was written through a second `&mut`
+
 **R-frozen-box-field-written** ❌ R-Loan: a box's field written while a shared borrow of it is live; a box is no handle, so its contents are frozen
+
+**R-frozen-box-whole-written-field-borrow** ❌ R-Loan: R-frozen-box-field-written's neighbour, a box's contents replaced whole through `&mut *b` while a shared borrow of one of its fields is live
 
 **A-frozen-bytes-stored-before-borrow** ✅ value 14: a word stored through `&mut b`, then read through a reborrow of it and through `&b`, both taken after the store
 
 **R-frozen-bytes-written-under-borrow** ❌ R-Loan: a byte of a byte array local written through `&mut b` while a shared borrow of `b` is live; bytes are no handle, so they are frozen
 
+**R-frozen-device-tail-elem-borrow** ❌ R-Loan: a borrow of a buffer's last byte, read after `op_fstat` wrote its record at the buffer's start through `&mut`, far short of that byte
+
 **A-frozen-dyn-call-replaced-before-borrow** ✅ value 9: R-frozen-dyn-call-through-borrow with the borrow taken after `replace`; a call through it meets no write after its stamp
 
 **R-frozen-dyn-call-through-borrow** ❌ R-Loan: a `dyn` box called through a shared borrow after `replace` wrote the box; a call through a borrow is a use of it
+
+**R-frozen-held-mut-elem-box-lent-after-rewrite** ❌ R-Loan: R-frozen-held-mut-elem-box-rewritten-then-lent with no write after the lend: the array lent after its whole write, then read through `v`
+
+**R-frozen-held-mut-elem-box-rewritten** ❌ R-Loan: `v = &h`, `h` holding an element `&mut` into a boxed array, is read through after another element and then the array whole were written
+
+**R-frozen-held-mut-elem-box-rewritten-then-lent** ❌ R-Loan: R-frozen-held-mut-elem-box-rewritten's neighbour, the array lent to a shared element borrow after its whole write, then `a[0]` written again
 
 **R-frozen-home-moved-read-whole** ❌ R-Escape: a byte stored through a span of `h.s.b` after `h` moved to `g` under a shared borrow of `g`, then `(*w).s` copied whole; the store finds the span's home gone and stamps the objects that still hold the byte array in place
 
@@ -10832,6 +10884,8 @@ What shared-reached storage owns is immutable through it: each `R-owned-cell-*` 
 #### S.6 Handle holders (R-Loan clause 24; decisions 7820-7821)
 
 A shared borrow into an `Rc` or `Arc` payload lends, shared, the place holding the handle: each `R-rc-holder-*` case replaces that place (a local, an `Arc`, a struct field, an `&mut`'s target, a `Box` payload, an exclusive receiver's state field) directly, in a closure, in a callee handed `&mut` or in a loop while the borrow lives, then destroys the old handle's last copy, so the borrow's read is object-liveness unchecked. The `A-rc-holder-*` neighbours keep what the loan does not cover: a clone kept, a `Ref` copy, a holder behind a shared borrow, the payload written in place, another field, code writing through an `&mut` in the payload.
+
+**R-frozen-device-tail-raw-slot** ❌ W-Type: an unrelated `let`; unchecked, a shared `ptr_ref` of a raw block's last slot is read after `op_fstat` put its 128-byte record through a writing view of all 129 slots
 
 **A-loan-element-view-call-keeps-node** ✅ R-Loan: a callee writing through a range of a view of a pool element's field leaves the element's borrow live
 
@@ -14115,6 +14169,8 @@ Bit counts, byte swaps and rotations of fixed-width integers, scalar and lane-wi
 
 `Array[n] T`: the literal `[e1, …, en]`, `array_repeat`, the element built-ins in their `[p]` and proved forms, views as `&Slice[_] T`, kinds and destruction that follow the element, and the length and element bounds
 
+**R-array-byte-store-keeps-non-byte** ❌ W-Type, R-EntryFact: an `Int` stored into an `Array[2] u8`, and the element read back used as an index
+
 **A-array-copy-follows-element** ✅ W-Move: an array is `copy` exactly when its element is, as in Rust: a copy of `Array[3] Int` leaves the original usable, and an array of a `copy` struct copies too (decision 4351)
 
 **A-array-core-box-field** ✅ R-EntryFact: an `Array[n]` place's length is the constant `n` wherever the place is, so the proved element built-ins take an array field reached through a box (`&mut b.xs`), a `&mut S` (`&mut (*s).xs`) or a `&S` (`&(*s).xs`) at a literal index below `n`
@@ -14196,6 +14252,8 @@ Bit counts, byte swaps and rotations of fixed-width integers, scalar and lane-wi
 **R-array-view-then-write** ❌ R-Loan: a live view lends the whole array, so writing an element through `&mut a` ends the view's loan while it is still read (decision 4350)
 
 **A-array-views** ✅ R-Array: `array_view(&a)` and `array_view_mut(&mut a)` are `&Slice T` views of the elements, so `std::slice`'s functions and `simd_load` take them (decision 4350)
+
+**A-bytes-read-after-destroy-raw-elem** ✅ value 3: `destroy_raw` of a byte array's first element, through the pointer `slice_ptr` took from its view, leaves the others readable by the byte built-ins
 
 **R-droprow-held-glue-homed** ❌ R-DropRow: destroying a homed holder `S[heap]` runs the glue of its field `Calm`, which takes `Panic`, and none is in scope (R-DropRow clause 9)
 

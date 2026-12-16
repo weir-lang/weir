@@ -1228,4 +1228,17 @@ mod tests {
              p.w:2:5: remark: vectorized loop (vectorization width: 2, interleaved count: 2) [-Rpass=loop-vectorize]\n"
         );
     }
+
+    /// A remark is moved behind its position only when that is `file:line:col`: a position
+    /// missing its file or its column, or with a line that is no number, passes as written.
+    #[test]
+    fn report_positions_only_file_line_col() {
+        let unpositioned = ["remark: p.w:5: m", "remark: 3:5: m", "remark: p.w:x:5: m"];
+        let stderr = [&unpositioned[..], &["remark: p.w:3:5: m"]]
+            .concat()
+            .join("\n");
+        let got = super::report(&stderr, super::Remarks::On { std: true }, &[]);
+        let want = format!("{}\np.w:3:5: remark: m\n", unpositioned.join("\n"));
+        assert_eq!(got, want);
+    }
 }

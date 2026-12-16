@@ -295,7 +295,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
                     return Ok(Lowered::of(None, Ty::Unit));
                 };
                 match &l.ty {
-                    Ty::Borrow(_, b, _) if matches!(&**b, Ty::Slice(..)) => {
+                    Ty::Borrow(..) => {
                         let (ptr, len) = self.view_parts(op);
                         self.rt(None, RtFn::EventBytes, vec![ptr, len]);
                     }

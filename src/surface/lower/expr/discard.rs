@@ -61,9 +61,6 @@ impl BodyLowerer<'_> {
     fn abandoned(&self, ty: &Ty, from: FileId, open: &mut Vec<Ty>) -> Option<Abandoned> {
         match ty {
             Ty::Param(p) => self.linear_param(p).then(|| Abandoned::Param(p.clone())),
-            Ty::Named(n, None, args) if args.is_empty() && self.linear_param(n.as_str()) => {
-                Some(Abandoned::Param(n.as_str().to_string()))
-            }
             // Built-ins holding their payload by value, as the checker's `discard_loses` reads
             // them: a discarded array or mutex abandons what it holds.
             Ty::Array(_, t) | Ty::Mutex(t) => self.abandoned(t, from, open),

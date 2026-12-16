@@ -665,6 +665,29 @@ fn main() -> Int {
         assert_eq!(owes(lost, false), Obligation::Checker);
     }
 
+    /// A frozen-referent hit on storage safe code reaches is the checker's obligation, not the
+    /// `unsafe` code's (decision 65): through a view of an array (a raw view over the array's
+    /// elements, `frozen`) as through a box's field. The generated-program judge excuses only an
+    /// `Unsafe` hit, so one of these misattributed would hide a soundness bug.
+    #[test]
+    fn a_frozen_hit_on_safe_storage_is_the_checkers() {
+        let cases = [
+            include_str!("../../tests/corpus/reject/R-frozen-view-read-after-write.w"),
+            include_str!("../../tests/corpus/reject/R-frozen-box-field-written.w"),
+        ];
+        for (i, src) in cases.into_iter().enumerate() {
+            let an = crate::Analysis::new("owes.w", src);
+            let idx = an.unchecked_index().expect("the program parses");
+            let prep = Prepared::new(&idx, "main");
+            let run = run_with(&idx, &prep, Limits::DEFAULT, Setup::of(Forced::Made(&[])));
+            let Ran::Path(RunResult::Violation(v)) = run.ran else {
+                panic!("case {i}: the run ends in a violation");
+            };
+            assert_eq!(v.monitor, Monitor::FrozenReferent, "case {i}");
+            assert_eq!(v.owes, Obligation::Checker, "case {i}");
+        }
+    }
+
     /// A run holds as many cells and objects as it ever has live at once, not one per local or
     /// copy it made (`Arena`): a loop of 20 000 iterations, each binding its counter, copying two
     /// arrays and a struct and calling a function that borrows one, ends with a handful of slots

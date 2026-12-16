@@ -1783,6 +1783,17 @@ fn unbox_differential() {
     in_slice("unbox.w", include_str!("native/unbox.w"));
 }
 
+/// A call reaching two of the caller's pools passes their pointers after its capabilities, one
+/// after the other, and a pool passed by value as a second parameter goes into the caller's cell
+/// for it (`tests/native/pool_pointers_after_caps.w`).
+#[test]
+fn pool_pointers_after_caps_differential() {
+    in_slice(
+        "pool_pointers_after_caps.w",
+        include_str!("native/pool_pointers_after_caps.w"),
+    );
+}
+
 /// Decision 6761: a `with` whose constructor arguments never all return installs nothing: a
 /// `return`, a `break` or a `fallible` clause's abort in an argument leaves past the `with`, its
 /// handler's `finally` never runs, and an arena live across it, or moved into an earlier

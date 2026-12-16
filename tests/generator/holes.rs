@@ -146,12 +146,8 @@
 //! decisions 7315 and 7317's: the `&mut` an `Rc`'s payload holds, received by a function or a
 //! drop glue's field through a chain of one to four steps (`&`, `&mut`, a by-value struct field)
 //! ending at the handle, reborrowed, then copied out and written through, or written through
-//! its place, then read (`received_deep_chain`). And decision 7354's: two results of one
-//! handler instance whose loans reach the same storage, an `&mut` reborrowed from the `&mut` the
-//! state holds and a shared borrow of the state, taken in the `with` body, a closure, a function
-//! given the capability or beside a second instance over the first's `&mut` result, the shared
-//! one read after a write through the `&mut` one (`op_results_meet`). And decision 7630's: a
-//! closure handed on, given a copy of a borrow of such an `Rc` held by handler state, a
+//! its place, then read (`received_deep_chain`). And decision 7630's: a closure handed on,
+//! given a copy of a borrow of such an `Rc` held by handler state, a
 //! parameter or a local, whose callee (or `store_le` through a copy of the payload's `&mut`)
 //! writes, read through the holder after (`closure_record_write`). And decision 7610's: a
 //! child installing `NurseryOn` over an `Alloc` bound outside it and spawning there, in a
@@ -164,12 +160,13 @@
 //! shared-reached storage, an
 //! `Rc`'s payload or a `shared` receiver's state, replaced while a borrow into it is live
 //! (`owned_cell_replace`). And design decision 84's: an op result reborrowing through a
-//! state field's `&mut` or `Box`, read after another clause or `finally` writes what it points
-//! to (`state_lend_reborrow`). And design decision 85's: a shared borrow into an `Rc` or `Arc`
-//! payload kept while the place holding the handle is replaced and the old handle destroyed
-//! (`rc_holder_replace`). And design decision 86's: a copy of an `&mut` borrowed through while
-//! its source is written (`mut_copy_reborrow`). And decision 8050's: a result of `finally[c]`'s
-//! own capability kept while `finally` writes `self`'s field (`own_finally_result`). And design
+//! state field's `Box`, read after another clause is entered or past the `with`, whose
+//! `finally` destroys the box (`state_lend_reborrow`). And design decision 85's: a shared
+//! borrow into an `Rc` or `Arc` payload kept while the place holding the handle is replaced
+//! and the old handle destroyed (`rc_holder_replace`). And design decision 86's: a copy of an
+//! `&mut` borrowed through while its source is written (`mut_copy_reborrow`). And decision
+//! 8050's: a result of `finally[c]`'s own capability kept while `finally` enters another
+//! clause of the instance (`own_finally_result`). And design
 //! decision 87's: a borrow of a `shared` handler's `mut` field handed as `&Int` beside an arena
 //! whose backing writes the field (`shared_cell_borrow`). And decision 8080's: a call's,
 //! perform's or `replace`'s reserved `&mut` operand whose source a later operand re-points,
@@ -182,10 +179,9 @@
 //! array's view returned past the array's scope, or held while the array field is written whole
 //! (`array_range_escape`). And decision 10270's: drop glue writing, through an `&mut` field, a
 //! capability's clause or a tracked arena's stored value, what a pending cross-thread child
-//! reads, where its value is destroyed (`glue_write_beside`). And decisions 10330–10332's, the
-//! owner analogues of decisions 7020, 7258 and 7154: an arena a handler's op lends out of its
-//! state allocated through by bounded code (`op_lent_owner_caprow`), an arena behind two
-//! borrows handed to a clause inside a `within` block (`op_borrowed_owner`), and a clause
+//! reads, where its value is destroyed (`glue_write_beside`). And decisions 10331 and 10332's,
+//! the owner analogues of decisions 7258 and 7154: an arena behind two borrows handed to a
+//! clause inside a `within` block (`op_borrowed_owner`), and a clause
 //! destroying its answer, an arena, inside one (`answer_within_owner`). And decisions 10790 and
 //! 10791's: a value whose borrow field points into a sibling field moved, returned or handed
 //! on, and a local written whole with a value borrowing its old storage (`self_loan_escape`).
@@ -383,7 +379,6 @@ holes! { |o, d|
     alias_include_prelude 30 [Residual] (o);
     realtime_param_owner 30 [Owner, BoundSupply] (o);
     terminal_backing_handed 30 [Bound, Conform] (o);
-    op_lent_owner_caprow 30 [BoundSupply, Residual] (o);
     op_borrowed_owner 30 [BoundSupply, Residual] (o);
     answer_within_owner 30 [BoundSupply, Residual] (o);
     state_deep_owner 30 [BoundSupply, Residual] (o);
@@ -425,7 +420,6 @@ holes! { |o, d|
     type_walk_cycle 30 [Loan, ShapeStable, Type] (o);
     handle_copy_write 30 [Loan, Type] (o);
     received_deep_chain 30 [Loan, Type] (o);
-    op_results_meet 30 [Loan] (o);
     closure_record_write 30 [Loan, Type] (o);
     child_installs_over 30 [FrameAlloc, Spawn] (o);
     child_owner_backing 30 [Spawn] (o);
@@ -1265,7 +1259,7 @@ impl<S: Source> Gen<S> {
 
     /// A copyable struct `Q` and an arena backing `Bk` over `up: Alloc` whose `alloc` and
     /// `free` call an extern with no row, or whose `alloc` loops, or (the neighbour) run
-    /// nothing beyond `up`: what the owner-carried productions of decisions 10330–10332 run
+    /// nothing beyond `up`: what the owner-carried productions of decisions 10331 and 10332 run
     /// inside an extent that excludes `foreign` and `diverge`. Returns `(Q, Bk)`.
     fn owner_backing(&mut self) -> (String, String) {
         let (q, bk, x) = (self.fresh("Q"), self.fresh("Bk"), self.fresh("poke"));
@@ -1287,89 +1281,6 @@ impl<S: Source> Gen<S> {
             "handler {bk}[up: Alloc] for Alloc region up {{ tail alloc(l: Layout) {{ {alloc} }} tail free(m: Mem[_]) {{ {free} }} tail resize(m: &mut Mem[_], l: Layout) {{ up.resize(m, l) }} }}"
         ));
         (q, bk)
-    }
-
-    /// An `Arena` in a handler's state, which its op `get() -> &mut Arena[_]` lends to the
-    /// code performing it (decision 10330), allocated through under `B = names only {Alloc,
-    /// Free, G} ground {heap, block, halt}`: by a function bounded by `B` handed the
-    /// capability; by one handed the arena by an unbounded maker, or by a maker itself bounded
-    /// by `B`; in a `within B` block of an unbounded maker; by a closure the maker hands for a
-    /// callback typed `env B` passed on to a function bounded by `B`. The instance's clause
-    /// row carries the lent field's backing (R-BoundSupply clause 2), and a maker that does
-    /// not see it is bounded by `B` itself (clause 4). The hole variants' backing calls an
-    /// extern with no row or loops; the neighbour's runs nothing.
-    fn op_lent_owner_caprow(&mut self, out: &mut Vec<String>) {
-        let Some(al) = self.cap(CapK::Alloc) else {
-            return;
-        };
-        let (q, bk) = self.owner_backing();
-        let (gb, hb, bn, place) = (
-            self.fresh("Gb"),
-            self.fresh("HB"),
-            self.fresh("soft"),
-            self.fresh("place"),
-        );
-        let (rt, mk, b, a, g) = (
-            self.fresh("rt"),
-            self.fresh("mk"),
-            self.fresh("bk"),
-            self.fresh("a"),
-            self.fresh("g"),
-        );
-        self.items
-            .push(format!("effect {gb} {{ tail op get() -> &mut Arena[_]; }}"));
-        self.items.push(format!(
-            "handler {hb}(mut a: Arena) for {gb} {{ tail get() {{ &mut self.a }} finally {{ let x = self.a; destroy x }} }}"
-        ));
-        self.items.push(format!(
-            "limit {bn} = names only {{Alloc, Free, {gb}}} ground {{heap, block, halt}};"
-        ));
-        self.items.push(format!(
-            "fn {place}(q: &mut Arena) -> Unit {{ let y = alloc_ref(*q, {q} {{ x: 1 }}); () }}"
-        ));
-        let call = match self.rng.below(5) {
-            0 => {
-                self.items.push(format!(
-                    "fn {rt}[g: {gb}]() -> Unit within {bn} {{ {place}(g.get()) }}"
-                ));
-                format!("{rt}[{g}]()")
-            }
-            r @ (1 | 2) => {
-                self.items.push(format!(
-                    "fn {rt}(q: &mut Arena) -> Unit within {bn} {{ {place}(q) }}"
-                ));
-                let own = if r == 2 {
-                    format!(" within {bn}")
-                } else {
-                    String::new()
-                };
-                self.items.push(format!(
-                    "fn {mk}[g: {gb}]() -> Unit{own} {{ let q = g.get(); {rt}(q) }}"
-                ));
-                format!("{mk}[{g}]()")
-            }
-            3 => {
-                self.items.push(format!(
-                    "fn {mk}[g: {gb}]() -> Unit {{ let q = g.get(); within {bn} {{ {place}(q) }} }}"
-                ));
-                format!("{mk}[{g}]()")
-            }
-            _ => {
-                let (inner, run) = (self.fresh("inner"), self.fresh("run"));
-                let cb = format!("fn() -> Unit within {bn}");
-                self.items
-                    .push(format!("fn {inner}(f: {cb}) -> Unit within {bn} {{ f() }}"));
-                self.items
-                    .push(format!("fn {run}(f: {cb}) -> Unit {{ {inner}(f) }}"));
-                self.items.push(format!(
-                    "fn {mk}[g: {gb}]() -> Unit {{ let q = g.get(); {run}(|| -> Unit {{ {place}(q) }}) }}"
-                ));
-                format!("{mk}[{g}]()")
-            }
-        };
-        out.push(format!(
-            "with {b} = {bk}[{al}] {{ let {a} = arena[{b}](); with {g} = {hb}({a}) {{ {call} }} }};"
-        ));
     }
 
     /// Inside a `within` block bounded by `B`, a perform hands its clause an `Option<Arena>`
@@ -3238,7 +3149,7 @@ impl<S: Source> Gen<S> {
     /// Drop glue over two capability parameters `h` and `g` (of one effect, or `g` of a second
     /// effect whose handler may forward to `h`) that hands `h.run` a closure performing on `g`
     /// (a same-thread child that does is retired, decision 13271), holds a borrow of `h`'s
-    /// state across `g.ping()`, or,
+    /// state (`peek`, of a field no clause writes: R-HandOut clause 8) across `g.ping()`, or,
     /// the neighbour, enters `g` after `h.run(|| ())`; destroyed by `destroy[h, g]`, by a
     /// `destroy` with the scope supplying, as a field, by a generic function given the
     /// capabilities for its `drops` bound, or by a function over its own parameters, with one
@@ -3248,10 +3159,10 @@ impl<S: Source> Gen<S> {
         let (e, hd, ge) = (self.fresh("Ec"), self.fresh("Hc"), self.fresh("Gc"));
         let (gh, fw, d) = (self.fresh("Kc"), self.fresh("Fc"), self.fresh("Dc"));
         self.items.push(format!(
-            "effect {e} {{ tail op run(f: fn() -> Unit) -> Unit; tail op ping() -> Unit; tail op getm() -> &mut Int; }}"
+            "effect {e} {{ tail op run(f: fn() -> Unit) -> Unit; tail op ping() -> Unit; tail op peek() -> &Int; }}"
         ));
         self.items.push(format!(
-            "handler {hd}(mut n: Int) for {e} {{ tail run(f: fn() -> Unit) {{ self.n = 1; f(); self.n = self.n +% 1 }} tail ping() {{ self.n = self.n +% 10 }} tail getm() {{ &mut self.n }} }}"
+            "handler {hd}(k: Int, mut n: Int) for {e} {{ tail run(f: fn() -> Unit) {{ self.n = 1; f(); self.n = self.n +% 1 }} tail ping() {{ self.n = self.n +% 10 }} tail peek() {{ &self.k }} }}"
         ));
         // `g`'s effect: `{e}` itself, or `{ge}`, whose `{fw}` forwards to an `{e}`.
         let split = self.chance(0.4);
@@ -3269,14 +3180,14 @@ impl<S: Source> Gen<S> {
             }
             false => {
                 self.items.push(format!(
-                    "handler {fw}[h: {e}] for {e} {{ tail run(f: fn() -> Unit) {{ h.ping(); f() }} tail ping() {{ h.ping() }} tail getm() {{ h.getm() }} }}"
+                    "handler {fw}[h: {e}] for {e} {{ tail run(f: fn() -> Unit) {{ h.ping(); f() }} tail ping() {{ h.ping() }} tail peek() {{ h.peek() }} }}"
                 ));
                 e.clone()
             }
         };
         let body = match self.rng.below(4) {
             0 | 1 => "h.run(|| -> Unit { g.ping() })",
-            2 => "let q = h.getm(); g.ping(); *q = 3",
+            2 => "let q = h.peek(); g.ping(); let v = *q; ()",
             _ => "h.run(|| -> Unit { () }); g.ping()",
         };
         let (caps, names) = (format!("h: {e}, g: {gty}"), "h, g");
@@ -3311,15 +3222,15 @@ impl<S: Source> Gen<S> {
         };
         let g_ctor = match split {
             true => format!("{gh}(0)"),
-            false => format!("{hd}(0)"),
+            false => format!("{hd}(0, 0)"),
         };
         out.push(match (split, self.rng.below(3)) {
             (false, 0) => {
                 let site = site.replace(gv.as_str(), hv.as_str());
-                format!("with {hv} = {hd}(0) {{ {site} }};")
+                format!("with {hv} = {hd}(0, 0) {{ {site} }};")
             }
-            (_, 1) => format!("with {hv} = {hd}(0) {{ with {gv} = {fw}[{hv}] {{ {site} }} }};"),
-            _ => format!("with {hv} = {hd}(0) {{ with {gv} = {g_ctor} {{ {site} }} }};"),
+            (_, 1) => format!("with {hv} = {hd}(0, 0) {{ with {gv} = {fw}[{hv}] {{ {site} }} }};"),
+            _ => format!("with {hv} = {hd}(0, 0) {{ with {gv} = {g_ctor} {{ {site} }} }};"),
         });
     }
 
@@ -3537,7 +3448,7 @@ impl<S: Source> Gen<S> {
             (String::new(), String::new())
         };
         self.items.push(format!(
-            "handler {ph}(mut n: Int) for {pe} {{ tail peek() {{ {peek_pre}&self.n }} }}"
+            "handler {ph}(n: Int) for {pe} {{ tail peek() {{ {peek_pre}&self.n }} }}"
         ));
         self.items.push(format!(
             "handler {tr}[up: Alloc, p: {pe}] for Alloc region up {{ tail alloc(l: Layout) {{ {alloc_pre}let r = p.peek(); up.alloc(l) }} tail free(m: Mem[_]) {{ let r = p.peek(); up.free(m) }} tail resize(m: &mut Mem[_], l: Layout) {{ up.resize(m, l) }} }}"
@@ -5772,8 +5683,9 @@ impl<S: Source> Gen<S> {
 
     // ------------------------------------------------------------ receiver loans
 
-    /// A loan of `h`'s state (`peek`: `&`, `poke`: `&mut`) is live across a use that enters
-    /// `h`: a perform, a helper or closure given it, a callback argument, drop glue, or the same
+    /// A loan of `h`'s state (`peek`, of a field no clause writes: R-HandOut clause 8 lends
+    /// written state only inward) is live across a use that enters `h`: a perform, a helper or
+    /// closure given it, a callback argument, drop glue, or the same
     /// through a Δ_inst handler `G[h]` (its clause or `finally`), or a helper taking both
     /// capabilities (R-loan-state-via-inst/-glue/-with/-cap-params, -closure-arg), or a helper
     /// that stores the loan through an `&mut` parameter before entering (decision 470). A
@@ -5782,9 +5694,6 @@ impl<S: Source> Gen<S> {
     fn loan_delta_inst(&mut self, out: &mut Vec<String>, d: u32) {
         self.need("Xe");
         let hh = self.rl_handler();
-        // A `shared` instance lends no `&mut` (R-SharedState clause 8).
-        let peek = hh == "HRls" || self.chance(0.5);
-        let op = if peek { "peek" } else { "poke" };
         let g = self.fresh("GRl");
         // Entering `h` from the clause or `finally`; neither is the legitimate neighbour.
         let (x_body, fin) = match self.rng.weighted(&[4, 2, 1]) {
@@ -5797,7 +5706,7 @@ impl<S: Source> Gen<S> {
         ));
         let (hn, gn, p) = (self.fresh("h"), self.fresh("g"), self.fresh("pl"));
         let v = self.simple_int().code;
-        let o = self.open_with(format!("with {hn} = {hh}({v})"));
+        let o = self.open_with(format!("with {hn} = {hh}({v}, 0)"));
         let mut body = self.hole_filler(d);
         let via = self.chance(0.6);
         let (c, cop, eff) = if via {
@@ -5810,10 +5719,9 @@ impl<S: Source> Gen<S> {
                 let y = self.fresh("y");
                 (format!("let {y} = *{p}; "), y)
             }
-            1 if !peek => (String::new(), format!("{{ *{p} = 7; *{p} }}")),
             _ => (String::new(), format!("*{p}")),
         };
-        let lp = format!("let {p} = {hn}.{op}(); {rd}");
+        let lp = format!("let {p} = {hn}.peek(); {rd}");
         let tail = match self.rng.below(8) {
             5 => {
                 body.push(lp);
@@ -5823,7 +5731,7 @@ impl<S: Source> Gen<S> {
             6 => {
                 let f = self.fresh("fcap");
                 self.items.push(format!(
-                    "fn {f}[c: {eff}, e: Rl]() -> Int {{ let {p} = e.{op}(); {rd}c.{cop}(); {end} }}"
+                    "fn {f}[c: {eff}, e: Rl]() -> Int {{ let {p} = e.peek(); {rd}c.{cop}(); {end} }}"
                 ));
                 if via {
                     format!("with {gn} = {g}[{hn}] {{ {f}[{gn}, {hn}]() }}")
@@ -5834,26 +5742,21 @@ impl<S: Source> Gen<S> {
             7 => {
                 let f = self.fresh("fout");
                 let z = self.fresh("z");
-                let (ty, mk) = if peek {
-                    ("&Int", "&")
-                } else {
-                    ("&mut Int", "&mut ")
-                };
-                let (store, enter) = (format!("*q = e.{op}();"), format!("c.{cop}();"));
+                let (store, enter) = ("*q = e.peek();", format!("c.{cop}();"));
                 let body_f = if self.chance(0.7) {
                     format!("{store} {enter}")
                 } else {
                     format!("{enter} {store}")
                 };
                 self.items.push(format!(
-                    "fn {f}[c: {eff}, e: Rl](q: &mut {ty}) -> Unit {{ {body_f} }}"
+                    "fn {f}[c: {eff}, e: Rl](q: &mut &Int) -> Unit {{ {body_f} }}"
                 ));
                 let caps = if via {
                     format!("{gn}, {hn}")
                 } else {
                     format!("{hn}, {hn}")
                 };
-                let stmts = format!("let {z} = 0; let {p} = {mk}{z}; {f}[{caps}](&mut {p}); {rd}");
+                let stmts = format!("let {z} = 0; let {p} = &{z}; {f}[{caps}](&mut {p}); {rd}");
                 if via {
                     format!("with {gn} = {g}[{hn}] {{ {stmts} {end} }}")
                 } else {
@@ -6264,22 +6167,23 @@ impl<S: Source> Gen<S> {
     }
 
     /// A suspending clause holds a borrow of its own state (`&self.n`, `&mut self.n`) or of a
-    /// Δ_inst capability's (`e.peek()`, `e.poke()`) across `resume` or `cancel`, while the
+    /// Δ_inst capability's (`e.peek()`) across `resume` or `cancel`, while the
     /// resumed body, or the cleanup `cancel` unwinds (a `finally` or `on_abort`), enters that
     /// instance (decision 146). Reading before `resume`/`cancel` and a `shared` instance's `&`
     /// borrow (Mode) are the neighbours.
     fn loan_resume(&mut self, out: &mut Vec<String>) {
         self.need("Xe");
         let shared = self.chance(0.3);
-        // A `shared` receiver lends no `&mut` of its state (R-SharedState clause 8).
-        let mutb = !shared && self.chance(0.5);
+        let own = self.chance(0.4);
+        // A `shared` receiver's clause borrows no `mut` field (R-SharedState clause 8), and
+        // `Rl` lends only `&` of a field no clause writes (R-HandOut clause 8).
+        let mutb = own && !shared && self.chance(0.5);
         let end = if self.chance(0.5) {
             "resume k(())"
         } else {
             "cancel k"
         };
         let (hn, gn, fnn) = (self.fresh("h"), self.fresh("g"), self.fresh("f"));
-        let own = self.chance(0.4);
         // A `shared` `HPb` lends `z`, which it does not declare `mut` (R-SharedState clause 8).
         let (borrow, eff) = if own {
             let b = match (mutb, shared) {
@@ -6289,7 +6193,7 @@ impl<S: Source> Gen<S> {
             };
             (b, "Pb")
         } else {
-            (if mutb { "e.poke()" } else { "e.peek()" }, "Rl")
+            ("e.peek()", "Rl")
         };
         let cl = match self.rng.below(4) {
             0 => format!("let p = {borrow}; let v = *p; {end}; ()"),
@@ -6325,7 +6229,7 @@ impl<S: Source> Gen<S> {
             (
                 gn.clone(),
                 format!(
-                    "with {hn} = {hh}({v}) {{ with {fa} = FrameA(array_repeat(0u8, 65536), 0usize) {{ with {gn} = {gr}[{hn}, {fa}] {{ "
+                    "with {hn} = {hh}({v}, 0) {{ with {fa} = FrameA(array_repeat(0u8, 65536), 0usize) {{ with {gn} = {gr}[{hn}, {fa}] {{ "
                 ),
                 " } } }",
             )
@@ -7054,7 +6958,7 @@ impl<S: Source> Gen<S> {
         self.items
             .push(format!("effect {pk} {{ tail op peek() -> &Int; }}"));
         self.items.push(format!(
-            "handler {ph}(mut n: Int) for {pk} {{ tail peek() {{ &self.n }} }}"
+            "handler {ph}(n: Int) for {pk} {{ tail peek() {{ &self.n }} }}"
         ));
         self.items.push(format!(
             "handler {tr}[up: Alloc, p: {pk}] for Alloc region up {{ tail alloc(l: Layout) {{ let r = p.peek(); up.alloc(l) }} tail free(m: Mem[_]) {{ let r = p.peek(); up.free(m) }} tail resize(m: &mut Mem[_], l: Layout) {{ up.resize(m, l) }} }}"
@@ -7661,13 +7565,13 @@ impl<S: Source> Gen<S> {
                 let body = shape
                     .replace("{e}", &hh)
                     .replace("{bump}", &format!("{hh}.bump()"));
-                format!("with {hh} = HRl(1) {{ {body} }}")
+                format!("with {hh} = HRl(1, 0) {{ {body} }}")
             }
             1 => {
                 let body = shape.replace("{e}", "e").replace("{bump}", "e.bump()");
                 self.items
                     .push(format!("fn {h}[e: Rl](u: Int) -> Int {{ {body} }}"));
-                format!("with {hh} = HRl(1) {{ {h}[{hh}](0) }}")
+                format!("with {hh} = HRl(1, 0) {{ {h}[{hh}](0) }}")
             }
             _ => {
                 let body = shape.replace("{e}", "e").replace("{bump}", "g()");
@@ -7679,7 +7583,7 @@ impl<S: Source> Gen<S> {
                 } else {
                     "|| -> Unit { event(\"g\") }".to_string()
                 };
-                format!("with {hh} = HRl(1) {{ {h}[{hh}]({clo}) }}")
+                format!("with {hh} = HRl(1, 0) {{ {h}[{hh}]({clo}) }}")
             }
         };
         self.let_val(out, Ty::Int, Val::int(code), 0.0);
@@ -7755,7 +7659,7 @@ impl<S: Source> Gen<S> {
             ));
             format!("{f}[{r}]({clo})")
         };
-        let code = format!("with {hh} = HRl(1) {{ with {r} = {hr}[{hh}] {{ {run} }} }}");
+        let code = format!("with {hh} = HRl(1, 0) {{ with {r} = {hr}[{hh}] {{ {run} }} }}");
         self.let_val(out, Ty::Int, Val::int(code), 0.0);
     }
 
@@ -7936,7 +7840,7 @@ impl<S: Source> Gen<S> {
         self.items
             .push(format!("effect {pk} {{ tail op peek() -> &Int; }}"));
         self.items.push(format!(
-            "handler {ph}(mut n: Int) for {pk} {{ tail peek() {{ &self.n }} }}"
+            "handler {ph}(n: Int) for {pk} {{ tail peek() {{ &self.n }} }}"
         ));
         self.items.push(format!(
             "handler {phs}(n: Int) for {pk} shared {{ tail peek() {{ &self.n }} }}"
@@ -9368,10 +9272,10 @@ impl<S: Source> Gen<S> {
             format!("let {v} = *{p}; {kill}; {v}")
         };
         let mut e = format!(
-            "with {h} = {hh}(1) {{ {w1} {w2} let {t}: {ty} = {init}; let {p} = {h}.peek(); {tail} }} }} }}"
+            "with {h} = {hh}(1, 0) {{ {w1} {w2} let {t}: {ty} = {init}; let {p} = {h}.peek(); {tail} }} }} }}"
         );
         if let Some(o) = &other {
-            e = format!("with {o} = {hh}(2) {{ {e} }}");
+            e = format!("with {o} = {hh}(2, 0) {{ {e} }}");
         }
         if let Some(a) = &arena {
             e = format!("{{ let {a} = arena[{al}](); with {a} {{ {e} }} }}");
@@ -15449,68 +15353,36 @@ impl<S: Source> Gen<S> {
     }
 
     /// Design decision 84, the state-lend kernel (docs/research/state-lend-kernel.md, HDHunt's
-    /// families D2 and D3; the matrix tests/matrices/state-lend/): an op result reborrowing
-    /// through a state field's `&mut` or `Box` (`&*self.h` with `h: &mut Int`, `&**self.h` with
-    /// `h: &mut Box[heap] Int` or `h: Box[heap] &mut Int`) borrows the instance's state. The
-    /// hole variant reads it after a writer of what it points to runs: another clause `poke()`,
-    /// the result read in the body or returned from the `with` (R-Loan at `c.poke()`; R-Escape),
-    /// or the handler's `finally`, the result returned from the `with`, under a `shared`
-    /// receiver too (R-Escape); unchecked, frozen-referent or object-liveness. The neighbours,
-    /// two draws in five, read the result before the writer runs, or hold `&Int` state, whose
-    /// result keeps the target's origins past the `with` and across `poke()`.
+    /// family D3; the matrix tests/matrices/state-lend/): an op result reborrowing through a
+    /// state field's `Box` (`&*self.h` with `h: Box[heap] Int`, a field no clause writes; one
+    /// through an `&mut`, family D2, is R-HandOut clause 8's) borrows the instance's state. The
+    /// hole variant reads it after the `with`, whose `finally` destroys the box, under a `shared`
+    /// receiver too (R-Escape; unchecked, object-liveness), or after another clause `poke()` is
+    /// entered, the result read in the body or returned from the `with` (R-Loan at `c.poke()`;
+    /// R-Escape; unchecked, receiver-loan). The neighbours, two draws in five, read the result
+    /// before `poke()`, or hold `&Int` state, whose result keeps the target's origins past the
+    /// `with` and across `poke()`.
     fn state_lend_reborrow(&mut self, out: &mut Vec<String>) {
+        let Some(al) = self.cap(CapK::Alloc) else {
+            return;
+        };
         let [name, e, h] = ["state_lend_reborrow", "Sl", "SlH"].map(|n| self.fresh(n));
-        let al = self.cap(CapK::Alloc);
         let twin = self.rng.below(5) < 2;
         let shared_state = twin && self.chance(0.5);
-        let kind = match (shared_state, al.is_some()) {
-            (true, _) => 3,
-            (false, true) => self.rng.below(3),
-            (false, false) => 0,
-        };
-        // The state's type, the payload's place below `self.h`, the argument, whether the
-        // state owns a box (destroyed in `finally`) and whether the payload is one.
-        let (fty, pp, arg, owned, boxed) = match kind {
-            0 => ("&mut Int", "*self.h", "&mut n", false, false),
-            1 => ("&mut Box[heap] Int", "*self.h", "&mut n", false, true),
-            2 => (
-                "Box[heap] &mut Int",
-                "**self.h",
-                "new[a] (&mut n)",
-                true,
-                false,
+        // The state's type, the argument, the `finally` destroying an owned box and the
+        // handler's and function's capabilities.
+        let (fty, arg, finally, hc, ha) = match shared_state {
+            true => ("&Int", "&n", "", "", ""),
+            false => (
+                "Box[heap] Int",
+                "new[a] (1)",
+                " finally { let z = self.h; destroy[a] z; }",
+                "[a: Alloc[heap]]",
+                "[a]",
             ),
-            _ => ("&Int", "*self.h", "&n", false, false),
-        };
-        let res = if boxed {
-            format!("&*{pp}")
-        } else {
-            format!("&{pp}")
-        };
-        let write = match (shared_state, boxed) {
-            (true, _) => String::new(),
-            (false, true) => {
-                format!("let b = new[a] (7); let o = replace(&mut {pp}, b); destroy[a] o;")
-            }
-            (false, false) => format!("{pp} = 5;"),
-        };
-        let drop = if owned {
-            "let z = self.h; destroy[a] z;"
-        } else {
-            ""
         };
         let fin = self.chance(0.5);
-        // A `shared` receiver's clauses write nothing through its state's `&mut`s (W-Type
-        // clause 15); its `finally` may.
         let shared = (fin || shared_state) && self.chance(0.3);
-        let (poke, finally) = match fin {
-            true => ("{ }".to_string(), format!("{write} {drop}")),
-            false => (format!("{{ {write} }}"), drop.to_string()),
-        };
-        let (hc, ha) = match boxed || owned {
-            true => ("[a: Alloc[heap]]", "[a]"),
-            false => ("", ""),
-        };
         let w = format!("with c = {h}{ha}({arg})");
         let body = match (fin, twin && !shared_state, self.chance(0.5)) {
             (true, false, _) => format!("let p = {w} {{ c.peek() }}; *p"),
@@ -15522,26 +15394,19 @@ impl<S: Source> Gen<S> {
             (false, true, _) => format!("{w} {{ let p = c.peek(); let u = *p; c.poke(); u }}"),
         };
         let sh = if shared { " shared" } else { "" };
-        let finally = match finally.trim() {
-            "" => String::new(),
-            f => format!(" finally {{ {f} }}"),
-        };
         self.items.push(format!(
             "effect {e} {{ tail op peek() -> &Int; tail op poke() -> Unit; }}"
         ));
         self.items.push(format!(
-            "handler {h}{hc}(mut h: {fty}) for {e}{sh} {{ tail peek() {{ {res} }} tail poke() {poke}{finally} }}"
+            "handler {h}{hc}(h: {fty}) for {e}{sh} {{ tail peek() {{ &*self.h }} tail poke() {{ () }}{finally} }}"
         ));
-        let (init, close) = match boxed {
-            true => ("let n = new[a] (1);", "destroy[a] n;\n    "),
-            false => ("let n = 0;", ""),
-        };
+        let init = if shared_state { "let n = 0;\n    " } else { "" };
         self.items.push(format!(
-            "fn {name}{hc}() -> Int {{\n    {init}\n    let v = {{ {body} }};\n    {close}v\n}}"
+            "fn {name}{hc}() -> Int {{\n    {init}let v = {{ {body} }};\n    v\n}}"
         ));
-        let call = match al {
-            Some(al) if boxed || owned => format!("{name}[{al}]()"),
-            _ => format!("{name}()"),
+        let call = match shared_state {
+            true => format!("{name}()"),
+            false => format!("{name}[{al}]()"),
         };
         self.let_val(out, Ty::Int, Val::int(call).calling(true), 0.0);
     }
@@ -15549,11 +15414,13 @@ impl<S: Source> Gen<S> {
     /// Decision 8050 (found by proof, decision 8012): in `finally[c]` the own capability stands
     /// for the instance itself, so its op result borrows `self`'s state (R-Loan clauses 3, 6):
     /// a result taken through `c` (`c.peek()`, a callee handed `c`, an inner instance `T[c]`),
-    /// held bare, in a struct or in an `Option`, read after `finally` writes `self.x` (an
-    /// assignment, `replace`, a callee given `&mut self.x`, a closure called by name) is R-Loan
-    /// at the read; unchecked, frozen-referent (`x: Int`) or object-liveness (`x: Box[heap]
-    /// Int`, replaced and destroyed, a `shared` receiver's too). The neighbours, two draws in
-    /// five, read the result before the write.
+    /// held bare, in a struct or in an `Option`, read after `finally` enters another clause of
+    /// the instance (`c.bump()`, a callee handed `c`, a closure called by name) is R-Loan at
+    /// the entry; unchecked, receiver-loan. `peek` lends `k`, which no clause writes: a result
+    /// borrowing what a clause or `finally` writes is R-HandOut clause 8's, and a `finally`
+    /// moving `k` out is not drawn (the own capability's loan survives the move, an open hole).
+    /// The neighbours, two draws in five, read the result before the entry, or the receiver is
+    /// `shared` (Mode).
     fn own_finally_result(&mut self, out: &mut Vec<String>) {
         let [name, e, h, k, t, g, b, kk] = [
             "own_finally_result",
@@ -15566,38 +15433,15 @@ impl<S: Source> Gen<S> {
             "of_k",
         ]
         .map(|n| self.fresh(n));
-        let al = self.cap(CapK::Alloc);
-        let boxed = al.is_some() && self.chance(0.5);
-        let (fty, res) = match boxed {
-            true => ("Box[heap] Int", "&*self.x"),
-            false => ("Int", "&self.x"),
-        };
-        // A `shared` receiver's write is seen only by object-liveness, through the box.
-        let sh = if boxed && self.chance(0.3) {
-            " shared"
-        } else {
-            ""
-        };
-        let w = |p: &str| match boxed {
-            true => format!("let o = replace(&mut {p}, new[a] (7)); destroy[a] o;"),
-            false => format!("{p} = 5;"),
-        };
-        let (hc, ca) = match boxed {
-            true => ("[a: Alloc[heap]]", "[a]"),
-            false => ("", ""),
-        };
-        let write = match self.rng.below(4) {
-            0 => w("self.x"),
-            1 if !boxed => "let o = replace(&mut self.x, 5);".to_string(),
-            1 => w("self.x"),
-            2 => {
-                self.items.push(format!(
-                    "fn {b}{hc}(q: &mut {fty}) -> Unit {{ {} }}",
-                    w("*q")
-                ));
-                format!("{b}{ca}(&mut self.x);")
+        let sh = if self.chance(0.2) { " shared" } else { "" };
+        let enter = match self.rng.below(3) {
+            0 => "c.bump();".to_string(),
+            1 => {
+                self.items
+                    .push(format!("fn {b}[r: {e}]() -> Unit {{ r.bump() }}"));
+                format!("{b}[c]();")
             }
-            _ => format!("let {kk} = || -> Unit {{ {} }}; {kk}();", w("self.x")),
+            _ => format!("let {kk} = || -> Unit {{ c.bump() }}; {kk}();"),
         };
         let (take, read) = match self.rng.below(5) {
             0 => ("let p = c.peek();".to_string(), "*p"),
@@ -15625,32 +15469,24 @@ impl<S: Source> Gen<S> {
         };
         let inner = take == "let p = t.go();";
         let steps = match self.rng.below(5) < 2 {
-            true => format!("{take} let v = {read}; {write}"),
-            false => format!("{take} {write} let v = {read};"),
+            true => format!("{take} let v = {read}; {enter}"),
+            false => format!("{take} {enter} let v = {read};"),
         };
         let steps = match inner {
             true => format!("with t = {t}[c](0) {{ {steps} () }};"),
             false => steps,
         };
-        let drop = if boxed {
-            " let z = self.x; destroy[a] z;"
-        } else {
-            ""
-        };
-        self.items
-            .push(format!("effect {e} {{ tail op peek() -> &Int; }}"));
         self.items.push(format!(
-            "handler {h}{hc}(mut x: {fty}) for {e}{sh} {{ tail peek() {{ {res} }} finally[c] {{ {steps}{drop} () }} }}"
+            "effect {e} {{ tail op peek() -> &Int; tail op bump() -> Unit; }}"
         ));
-        let init = if boxed { "new[a] (1)" } else { "1" };
         self.items.push(format!(
-            "fn {name}{hc}() -> Int {{ with c = {h}{ca}({init}) {{ 0 }} }}"
+            "handler {h}(k: Int, mut n: Int) for {e}{sh} {{ tail peek() {{ &self.k }} tail bump() {{ self.n = self.n +% 1 }} finally[c] {{ {steps} () }} }}"
         ));
-        let call = match al {
-            Some(al) if boxed => format!("{name}[{al}]()"),
-            _ => format!("{name}()"),
-        };
-        self.let_val(out, Ty::Int, Val::int(call).calling(true), 0.0);
+        self.items.push(format!(
+            "fn {name}() -> Int {{ with c = {h}(1, 0) {{ 0 }} }}"
+        ));
+        let call = Val::int(format!("{name}()")).calling(true);
+        self.let_val(out, Ty::Int, call, 0.0);
     }
 
     /// Decision 7716 (the handle-kernel hunt's HOLE-1): a `comptime` field loop hands
@@ -16073,7 +15909,8 @@ impl<S: Source> Gen<S> {
     /// local's, a function's parameter, an exclusive handler's state field in a clause), made by
     /// a `let`, a struct literal's field, a `copy` struct copied, `id<&mut Int>` or a callee
     /// returning it in a struct, is observed through: borrowed `s = &*q`, or, one draw in two,
-    /// `s = a.peek()` of a `shared` instance `a` built on `q` (decision 7810's route); `R` is
+    /// `s = a.peek()` of a `shared` instance `a` built on `&*q` (decision 7810's route; its
+    /// state holds `&Int`, an `&mut` there being R-HandOut clause 8's when lent); `R` is
     /// written (directly, by a callee, by a closure called by name, or by the clause of an
     /// outer instance built on `R` before the copy) and `*s` read after: R-Loan; unchecked,
     /// frozen-referent (the matrix tests/matrices/mut-copy/; the base accepted the op result
@@ -16155,9 +15992,9 @@ impl<S: Source> Gen<S> {
                 self.items
                     .push(format!("effect {pk} {{ tail op peek() -> &Int; }}"));
                 self.items.push(format!(
-                    "handler {hs}(mut h: &mut Int) for {pk} shared {{ tail peek() {{ &*self.h }} }}"
+                    "handler {hs}(h: &Int) for {pk} shared {{ tail peek() {{ &*self.h }} }}"
                 ));
-                (format!("with a = {hs}(q) {{ let s = a.peek();"), "}")
+                (format!("with a = {hs}(&*q) {{ let s = a.peek();"), "}")
             }
         };
         let core = match twin {
@@ -16936,79 +16773,6 @@ impl<S: Source> Gen<S> {
             lets.join("\n    ")
         ));
         let call = Val::int(format!("{name}[{al}]()")).calling(true);
-        self.let_val(out, Ty::Int, call, 0.0);
-    }
-
-    /// Decision 7354 (hole, found by mutation): two results of one handler instance whose loans
-    /// reach the same storage, `w = h.get()` (`&mut *self.m`) and a shared one borrowing the
-    /// state (`&self.m`, `Some(array_view(&self.m))`, or `&*self.m`; of field `a` of a state holding two
-    /// `&mut`s), taken in the `with` body, a closure capturing `h`, a function given it, or with
-    /// the writer on a second instance `g` over `h.get()`, under a `shared` receiver or not. The
-    /// hole variant takes both, writes through `w`, then reads the shared one (R-Loan;
-    /// unchecked, frozen-referent; R-frozen-state-op-results-*). The neighbours, three draws in
-    /// five, read the shared result before `w` is taken, take it after `w`'s last use (the one
-    /// order beside `g`, whose state holds the loan `p` ends), or, under a `shared` receiver
-    /// the code knows, read it between `w`'s taking and the write (A-frozen-state-op-results-*).
-    fn op_results_meet(&mut self, out: &mut Vec<String>) {
-        let [e, h, p2, f, name] =
-            ["Or", "OrH", "OrP", "or_f", "op_results_meet"].map(|n| self.fresh(n));
-        let shared = self.chance(0.25);
-        let two = !shared && self.chance(0.3);
-        let (field, arg, at) = match two {
-            true => {
-                self.items.push(format!(
-                    "struct {p2}: forget {{ a: &mut Int, b: &mut Int }}"
-                ));
-                let arg = format!("{p2} {{ a: &mut x, b: &mut y }}");
-                (format!("mut m: {p2}"), arg, "self.m.a")
-            }
-            false => (
-                "mut m: &mut Int".to_string(),
-                "&mut x".to_string(),
-                "self.m",
-            ),
-        };
-        // The shared op's result type, its clause's body and a read of its result `p`.
-        let (pt, pb, read) = match self.rng.below(3) {
-            0 => ("&&mut Int", format!("&{at}"), "**p"),
-            1 => (
-                "Option<&&mut Int>",
-                format!("Some<&&mut Int>(&{at})"),
-                "match p { Some(q) => **q, None => 0 }",
-            ),
-            _ => ("&Int", format!("&*{at}"), "*p"),
-        };
-        let recv = if shared { " shared" } else { "" };
-        self.items.push(format!(
-            "effect {e} {{ tail op peek() -> {pt}; tail op get() -> &mut Int; }}"
-        ));
-        self.items.push(format!(
-            "handler {h}({field}) for {e}{recv} {{ tail peek() {{ {pb} }} tail get() {{ &mut *{at} }} }}"
-        ));
-        // 0 the `with` body, 1 a closure, 2 a function given `h`, 3 the writer on `g`.
-        let route = self.rng.below(if two { 3 } else { 4 });
-        let wi = if route == 3 { "g" } else { "h" };
-        let (w, p) = (format!("let w = {wi}.get();"), "let p = h.peek();");
-        let body = match (self.chance(0.4), route, self.rng.below(3)) {
-            (true, ..) => format!("{w} {p} *w = 5; let v = {read}; v"),
-            (false, 0 | 1, 0) if shared => format!("{w} {p} let v = {read}; *w = 5; v"),
-            (false, 3, _) | (false, _, 1) => format!("{w} *w = 5; {p} {read}"),
-            _ => format!("{p} let v = {read}; {w} *w = 5; v"),
-        };
-        let inner = match route {
-            0 => body,
-            1 => format!("let c = || -> Int {{ {body} }}; c()"),
-            2 => {
-                self.items
-                    .push(format!("fn {f}[h: {e}]() -> Int {{ {body} }}"));
-                format!("{f}[h]()")
-            }
-            _ => format!("with g = {h}(h.get()) {{ {body} }}"),
-        };
-        self.items.push(format!(
-            "fn {name}() -> Int {{\n    let x = 1;\n    let y = 2;\n    with h = {h}({arg}) {{ {inner} }}\n}}"
-        ));
-        let call = Val::int(format!("{name}()")).calling(true);
         self.let_val(out, Ty::Int, call, 0.0);
     }
 

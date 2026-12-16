@@ -176,7 +176,7 @@ impl<'p> FnBuilder<'_, '_, 'p> {
                 // A view names no region: the pointer's is the expected type's, else the
                 // unit's ambient one (as the checker types it, and as `bytes_storage` does).
                 let reg = match expected {
-                    Some(Ty::Ptr(r, _)) => r.clone(),
+                    Some(Ty::Ptr(at, _)) => at.clone(),
                     _ => (self.reg_subst.get(AMBIENT).cloned()).unwrap_or_else(|| AMBIENT.into()),
                 };
                 let pty = Ty::Ptr(reg, elem.clone());

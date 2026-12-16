@@ -558,6 +558,38 @@ fn main() -> Int { with e = H(0) { e.run() } }
     );
 }
 
+/// A `noalias` hit on an array element stored by `array_replace` (not a byte built-in) names it
+/// by the array's kind: a byte array stays a byte buffer whether the stored `u8` is suffixed or
+/// an unsuffixed literal, as after `byte_set`, and an `Int` array's is an element of an array.
+#[test]
+fn noalias_hit_after_an_element_store_names_the_element_by_its_array() {
+    let hit = |name: &str, src: &str| {
+        let (code, out, err) = run(name, src, &["run", "--unchecked"]);
+        assert_eq!(code, 3, "{err}");
+        out
+    };
+    let byte = |x: &str| {
+        format!(
+            "fn g(a: &mut Array[4] u8, f: fn() -> Int) -> Int {{ let o = array_replace(a, 0usize, {x}); f() }}
+fn main() -> Int {{ let k: Array[4] u8 = array_repeat(0u8, 4); let a = &mut k; let b = a; g(a, || -> Int {{ from<u8, Int>(byte_at(array_view(&*b), 0usize)) }}) }}
+"
+        )
+    };
+    let byte_hit = "violation[noalias]: `g`'s noalias parameter `a`: byte 0 of a byte buffer was \
+                    written through it and read through another route during the call at 2:121\n\
+                    trace: \n";
+    assert_eq!(hit("suffixed.w", &byte("1u8")), byte_hit);
+    assert_eq!(hit("unsuffixed.w", &byte("1")), byte_hit);
+    let int = "fn g(a: &mut Array[4] Int, f: fn() -> Int) -> Int { let o = array_replace(a, 0usize, 1); f() }
+fn main() -> Int { let k: Array[4] Int = array_repeat(0, 4); let a = &mut k; let b = a; g(a, || -> Int { array_get(&*b, 0usize) }) }
+";
+    assert_eq!(
+        hit("int.w", int),
+        "violation[noalias]: `g`'s noalias parameter `a`: element 0 of an array was written \
+         through it and read through another route during the call at 2:106\ntrace: \n"
+    );
+}
+
 /// A `const` calling an extern stops its evaluation at the call (R-Comptime clause 5), even when
 /// the extern has a model the interpreter could run: the compile-time root runs no foreign code
 /// (`Setup::comptime`, src/interp/constant.rs). No corpus case calls an extern from a `const`.

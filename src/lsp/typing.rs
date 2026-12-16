@@ -1995,8 +1995,9 @@ mod tests {
     }
 
     /// The type hover shows a local no check typed: `_` for each type parameter nothing fixes,
-    /// a borrow's `mut` kept. Hover's protocol tests run `weir lsp` as a child process, which
-    /// the mutation pass cannot credit.
+    /// a borrow's `mut` kept, `!b` its operand's, `a..b` and `a..=b` their own range types.
+    /// Hover's protocol tests run `weir lsp` as a child process, which the mutation pass cannot
+    /// credit.
     #[test]
     fn a_local_shows_the_type_its_initializer_declares() {
         let cases = [
@@ -2020,7 +2021,43 @@ mod tests {
                 "g(&out s)",
                 "&mut S",
             ),
+            ("fn f(b: Bool) {\n    let r = !b;\n}\n", "!b", "Bool"),
+            (
+                "fn f(n: Int) {\n    let r = 0..n;\n}\n",
+                "0..n",
+                "Range<Int>",
+            ),
+            (
+                "fn f(n: Int) {\n    let r = 0..=n;\n}\n",
+                "0..=n",
+                "RangeInclusive<Int>",
+            ),
+            // `&Box<W<Int>>` passed for `&W<T>`, as the check accepts it: `T` is the boxed
+            // `W`'s `Int`, never the `Box`'s argument.
+            (
+                "struct W<T> { v: T }\nfn get<T: copy>(w: &W<T>) -> T {\n    w.v\n}\nfn f(b: Box<W<Int>>) {\n    let r = get(&b);\n}\n",
+                "get(&b)",
+                "Int",
+            ),
         ];
+        // A `Slice` path is no slice type unless it has the one element type `[T]` writes:
+        // shown as written (`weir check` refuses it), never as a slice of its first argument.
+        for slice in ["Slice", "Slice<Int, Bool>"] {
+            let src = format!(
+                "fn g(s: Int) -> {slice} {{\n    loop {{}}\n}}\nfn main() {{\n    let r = g(1);\n}}\n"
+            );
+            let lo = src.find("g(1)").expect("the initializer") as u32;
+            let (root, _) = crate::surface::parse::parse(FileId::ENTRY, &src);
+            assert_eq!(
+                init_type(None, root, &src, lo, lo + 4).as_deref(),
+                Some(slice)
+            );
+        }
+        // A slice fixes no `T` of an array parameter `[T; 4]`: the check cannot infer it either.
+        let src = "fn first<T: copy>(a: &[T; 4]) -> T {\n    a[0]\n}\nfn f(s: &[Int]) {\n    let r = first(s);\n}\n";
+        let lo = src.find("first(s)").expect("the initializer") as u32;
+        let (root, _) = crate::surface::parse::parse(FileId::ENTRY, src);
+        assert_eq!(init_type(None, root, src, lo, lo + 8), None);
         for (src, init, shown) in cases {
             let (root, _) = crate::surface::parse::parse(FileId::ENTRY, src);
             let lo = src.find(init).expect("the initializer") as u32;
@@ -2069,9 +2106,29 @@ mod tests {
         }
     }
 
+    /// A local whose typing `DEPTH` cut, however far above the cut, is typed again where a later
+    /// read stands shallow enough to reach the chain's head: `second(x40, x20)` is `x20`'s
+    /// `W<Int>`, though typing `x40` first reached `x20` too deep to finish it.
+    #[test]
+    fn a_local_cut_deep_is_typed_again_where_read_shallow() {
+        let mut src = String::from(
+            "struct W<T> { v: T }\nfn second<A, B>(a: A, b: B) -> B {\n    b\n}\nfn f(x0: W<Int>) {\n",
+        );
+        for k in 1..=40 {
+            src.push_str(&format!("    let x{k} = x{};\n", k - 1));
+        }
+        src.push_str("    let t = second(x40, x20);\n}\n");
+        let init = "second(x40, x20)";
+        let lo = src.find(init).expect("the initializer") as u32;
+        let (root, _) = crate::surface::parse::parse(FileId::ENTRY, &src);
+        let shown = init_type(None, root, &src, lo, lo + init.len() as u32);
+        assert_eq!(shown.as_deref(), Some("W<Int>"));
+    }
+
     /// For every `pub fn` of each row's module, what completion reads off its first parameter as
-    /// written is what the lowering's `RouteKind::takes` reads off its lowered signature: whether
-    /// the row takes it, and as what borrow.
+    /// written for each row's kind is what the lowering's `RouteKind::takes` reads off its
+    /// lowered signature: whether the row takes it, and as what borrow (`std::slice::sort`'s
+    /// `&mut [T]` is no byte view and no `&mut I`).
     #[test]
     fn a_routed_first_parameter_reads_as_the_lowering_reads_it() {
         let src = "use std::slice;\nuse std::bytes;\nuse std::iter;\nfn main() {}\n";
@@ -2092,10 +2149,12 @@ mod tests {
                 let name = decl::name(f, u.src()).expect("a name");
                 let lowered = (index.fn_decl(&format!("{name}__std__{}", route.module)))
                     .unwrap_or_else(|| panic!("std::{}::{name} is loaded", route.module));
-                let takes = (lowered.params.first()).and_then(|p| route.kind.takes(&p.ty));
-                let read = routed_param(route.kind, u.src(), f).map(|(m, _)| m);
-                assert_eq!(read, takes, "std::{}::{name}", route.module);
-                taken += usize::from(takes.is_some());
+                for kind in ROUTES.map(|r| r.kind) {
+                    let takes = (lowered.params.first()).and_then(|p| kind.takes(&p.ty));
+                    let read = routed_param(kind, u.src(), f).map(|(m, _)| m);
+                    assert_eq!(read, takes, "std::{}::{name} as {kind:?}", route.module);
+                    taken += usize::from(kind == route.kind && takes.is_some());
+                }
             }
             assert!(taken > 2, "std::{} routes {taken}", route.module);
         }

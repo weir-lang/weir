@@ -8,7 +8,8 @@
 # `check` failed; it exits 0 with a surviving mutant and a fuzzer finding, its report naming the
 # survivor and the finding with its replay, `last.md` linking to it and `background-report`
 # printing it; it moves `refs/weir/mutated` to master; and the checkout's HEAD, index and files
-# are as they were.
+# are as they were. A run whose driver stops before judging (a stale exclusion) leaves the ref
+# and reports its mutants not judged, with the driver's reason, never "none.".
 set -euo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
 mkdir -p "$here/target"
@@ -48,6 +49,11 @@ weir-mutants *args:
     rm -rf mutants.out && mkdir mutants.out && echo '{}' >mutants.out/outcomes.json
     : >mutants.out/rerun.txt; : >mutants.out/timeout.txt
     echo "src/lib.rs:1:1: replace f with ()" >mutants.out/missed.txt
+    if [ -n "${BG_TEST_STALE:-}" ]; then
+        echo "weir-mutants: mutants/exclude.toml: 1 entries that match no mutant of this tree."
+        echo '  entry 7: what = "^replace f$"'
+        exit 1
+    fi
     exit 2
 matrices *args:
     @echo "matrices $(pwd)" >>"$BG_TEST_RAN"
@@ -92,6 +98,16 @@ exec 8>&-
 noreport "lock held"
 [ ! -e "$BG_TEST_RAN" ] || fail "lock held: a step ran"
 [ "$(git rev-parse refs/weir/mutated)" = "$base" ] || fail "lock held: the ref moved"
+
+c=0; BG_TEST_STALE=1 just background >"$work/out" 2>&1 || c=$?
+[ "$c" = 0 ] || fail "a run whose driver stopped: exit $c"
+[ "$(git rev-parse refs/weir/mutated)" = "$base" ] || fail "a run whose driver stopped moved the ref"
+grep -qF 'not judged: `mutants-owed` exited 1 before its pass ended' "$dir/$short.md" \
+    && grep -qF '    weir-mutants: mutants/exclude.toml: 1 entries that match no mutant' "$dir/$short.md" \
+    && grep -qF '      entry 7: what = "^replace f$"' "$dir/$short.md" \
+    && ! grep -qxF 'none.' <(sed -n '/^## Mutation survivors/,/^## Findings/p' "$dir/$short.md") \
+    || fail "a pass that stopped is not reported as not judged: $(sed -n '/^## Mutation/,/^## Findings/p' "$dir/$short.md")"
+: >"$BG_TEST_RAN"
 
 # The checkout on a branch of its own, with staged, unstaged and untracked changes.
 git checkout -q -b work

@@ -44,14 +44,14 @@ what = "replace match guard e.kind\\(\\) == std::io::ErrorKind::Interrupted with
 
 # Decision 4740, unreachable. `field_index` takes an element step only for an index the
 # array built-in found in range, so its guard holds whenever it is reached (`-> true`, `<=`;
-# columns 56 and 58 pick that arm's, not the variant payload's `i < obj.fields.len()`).
-# Probe: as above.
+# the `at` picks that arm's, not the variant payload's `i < obj.fields.len()`). `arity` counts a
+# byte store's bytes, the range the byte built-ins check (decision 14974). Probe: as above.
 [[exclude]]
 what = "^replace < with <= in M<'a, 'p, 't>::field_index$"
-at = "(PathStep::Elem(i), ObjKind::Array(..)) if i < obj.fields.len() => Ok(i),"
+at = "(PathStep::Elem(i), ObjKind::Array(..)) if i < obj.arity() => Ok(i),"
 
 [[exclude]]
-what = "^replace match guard i < obj\\.fields\\.len\\(\\) with true in M<'a, 'p, 't>::field_index$"
+what = "^replace match guard i < obj\\.arity\\(\\) with true in M<'a, 'p, 't>::field_index$"
 
 # Decision 4740, equivalent. `scalar_destroy_loop` reads a variable pointer with `read_var`;
 # without that arm it reads the variable's place, the same copy of the same pointer. Probe:
@@ -2403,9 +2403,7 @@ what = "replace != with == in Free<'a, 'm>::expr\\b"
 # `A-noalias-checkpoint-footprints`). `unindex` left undone keeps keys no footprint names, so
 # `holds` is only asked
 # more. `watching -> true` records span tags and calls `Na::access` with no live activation,
-# which finds no key. The hit predicate's bits are disjoint (`| -> ^`). `&& -> ||` in a
-# span's `holds` adds bytes of the span's object outside it and other objects' bytes at its
-# indices, which no reference based on the span reaches: only the other route's bits are set.
+# which finds no key. The hit predicate's bits are disjoint (`| -> ^`).
 # Without the `Slot::Len` arm `na_held` reads `slot_val(Slot::Len)`, `None`. The tag map's cap
 # at 7 (`== 8`, `>= 8`) rather than 8 keeps every operand a byte built-in walked (at most 3)
 # until it is used.
@@ -2420,9 +2418,6 @@ what = "replace Na<'_>::watching -> bool with true\\b"
 
 [[exclude]]
 what = "replace \\| with \\^ in Na<'p>::access\\b"
-
-[[exclude]]
-what = "replace && with \\|\\| in Foot::holds\\b"
 
 [[exclude]]
 what = "delete match arm Slot::Len\\(_\\) in M<'a, 'p, 't>::na_foot\\b"
@@ -3970,17 +3965,6 @@ what = "^replace match guard outside_std with true in elaborate_files$"
 what = "^replace && with \\|\\| in Decls<'_>::holding$"
 at = "let within = |at: &Span| at.file == s.file && at.lo <= s.lo && s.hi <= at.hi;"
 
-# Equivalent: `item_mut` grows `own` only for an item no lowering set types for, and `push` (the
-# drop pass's new expressions) runs after lowering set every item of the program's own files,
-# whose ids follow std's, so `own` is already longer than any index it is given. Probe (r11904
-# batch2 rerun's pass build, mutants 3 and 4 of its schema tree): `weir check --format json` of
-# 2,399 programs (tests/surface, tests/std, examples) and the diagnostics `weir lsp` publishes
-# for 401 of them over std's base (tests/std, examples) are what mutant 0 gives
-# (/var/tmp/r11904/Lints/cmp.sh, hover/hover.py).
-[[exclude]]
-what = "^replace \\+ with [-*] in ExprTypes::item_mut$"
-at = "self.own.resize_with(i + 1, Vec::new);"
-
 # Equivalent: `later` true on the first set takes the prelude's lists as the earlier sets'; the
 # prelude's effects, the only of the four lists `early` splits it declares, are then left in the
 # program rather than passed through the declaration passes, which keep every prelude effect
@@ -4124,7 +4108,9 @@ what = "^replace match guard loaded.contains\\(m.path.as_slice\\(\\)\\) with fal
 what = "^replace == with != in byte_method$"
 at = "let row = ROUTES.iter().find(|r| r.kind == Kind::Bytes);"
 
-# Decision 12629, unreachable. `unplain_in`'s `Ty::Named` arm walks a name `declares`; a name no
+# Decision 12629, unreachable. `unplain_walk`'s `Ty::Named` arm (`unplain_in`'s until b42192608
+# gave it `plain_without_mut`'s query too; the argument is about the name, not the query) walks
+# a name `declares`; a name no
 # struct or enum declaration has reaches it only in a program already refused for that name
 # (S-Name, W-Name): a dependency package's types, generic instances and associated types are all
 # declared in the index or are `Ty::Param`. With the guard `true`, `named_any` answers plain for
@@ -4137,7 +4123,7 @@ at = "let row = ROUTES.iter().find(|r| r.kind == Kind::Bytes);"
 # --list`; `=4`, the guard `false`, flips A-kernel-field-store-self-state) gave the same error
 # rules on all 10,847 files.
 [[exclude]]
-what = "^replace match guard self\\.declares\\(n\\) with true in Index<'p>::unplain_in$"
+what = "^replace match guard self\\.declares\\(n\\) with true in Index<'p>::unplain_walk$"
 # Decision 12656, equivalent. `SliceStep::code` packs a step's tag (bits 30 and 31) with `k` (bits
 # 15 to 29) and `m` or `j` (bits 0 to 14), each at most `MAX_SIDE` (`array_pat` refuses more,
 # `a_slice_pattern_side_is_bounded`), so no two operands share a bit and `|` and `^` give the same
@@ -4672,3 +4658,256 @@ what = "^replace \\+= with \\*= in M<'a, 'p, 't>::cancelled_groups$"
 # binary does; the 787 refused are refused with `=0`'s text.
 [[exclude]]
 what = "^delete match arm MirTy::Ptr in FnBuilder<'c, 'a, 'p>::call_var$"
+
+# Decision 14974, equivalent. `slice_ptr`'s result type takes its region from the expected
+# `Ptr` type, else the unit's ambient one; only `Lowered::ty` carries it, and every lowering that
+# passes an expected `Ptr` (a `let` annotation, a struct field, an argument, a return, an `if`
+# arm) uses its own type, so without the arm no operand or instruction changes. Probe on the
+# pass's build of 1b4c1189b (`WEIR_SCHEMA_MUTANT=1218`): `weir build --emit-llvm` of every
+# `.w`/`.weir` under tests/corpus/accept, tests/surface/accept, tests/native and examples (3,780:
+# 3,730 build with IR identical to `=0`'s, 50 refused with `=0`'s text), and a program taking
+# `slice_ptr` at `Ptr[foreign] u8` through a `let` annotation, a struct field, an `if` arm and a
+# return: same IR, its binary `value 6` as `weir run`. Its binding is `at`, not `ptr_null`'s `r`,
+# so this entry matches no twin line.
+[[exclude]]
+what = "^delete match arm Some\\(Ty::Ptr\\(at, _\\)\\) in FnBuilder<'_, '_, 'p>::lower_raw_builtin$"
+at = "Some(Ty::Ptr(at, _)) => at.clone(),"
+
+# Output only: `Values`' `Debug` is the `Elaboration`'s field (`Elaboration` derives `Debug`),
+# which no output prints: nothing formats an `Elaboration` or a `Values` with `{:?}` (grep of
+# src/ for a `Debug` print of either finds none). Probe (r14976's pass build,
+# `WEIR_SCHEMA_MUTANT=11`): `weir check` of a failing surface buffer, `weir elaborate` and
+# `weir run` of its clean twin, and `weir lsp` hovers over every column of four lines of the
+# failing one print byte for byte what mutant 0 prints (361 lines); the pass's own corpus,
+# surface, cli and lsp suites pass under it, and so does the whole of std_base (no
+# `WEIR_STD_BASE_N` sample: 3538 passed, 0 failed).
+[[exclude]]
+what = "^replace <impl fmt::Debug for Values>::fmt -> fmt::Result with Ok\\(Default::default\\(\\)\\)$"
+
+# Equivalent, a cache. `Typer::module` reads unit 0's `use`s from `self.uses`, which every caller
+# of `Typer::new` (completion::complete, typing::init_type, the typing unit tests) builds as
+# `units::uses(units[0].root(), source)`: deleting the `0` arm recomputes the same list. Probe
+# (`WEIR_SCHEMA_MUTANT`, pass build, `weir lsp` driven over stdio): completion after `v.` with
+# `use std::buf as b; fn f(v: b::Buf<Int>)` offers the same 91 items under arm 781 as arm 0.
+[[exclude]]
+what = "^delete match arm 0 in Typer<'u, 'a>::module$"
+
+# Equivalent. `routed_call` wraps the receiver in a `Ty::Ref` whose `mutable` only `bind` reads,
+# against the routed function's first parameter; `routed_param` admits only a parameter written
+# `&…`/`&mut …`, and `bind` peels a `Ty::Ref` for a `&` pattern whatever its `mutable`. Probe (as
+# above): completion after a local bound to `v.binary_search_by_key(&k, …)` (slice row),
+# `s.iter().rposition(…)`, `v.iter().try_collect()` (iter row) and `s.iter_mut()` (view method)
+# offers the same items under arm 899 as arm 0 (`Result`'s, `Option`'s, `Result`'s, `IterMut`'s).
+[[exclude]]
+what = "^replace == with != in Typer<'u, 'a>::routed_call$"
+at = "mutable: kind == RouteKind::Iter,"
+
+# Equivalent on std as it is. `routed_call` binds later arguments only while a type parameter is
+# open (`!open -> open` stops at the first open one instead): no routed function's result names
+# a parameter only an argument fixes (std::slice's `*_by_key` results name no `K`; std::iter's
+# `rposition`, `unzip`, `try_collect` take no argument their result reads). Probe (as above):
+# the four completions of the `routed_call` entry give the same items under arm 900 as arm 0.
+[[exclude]]
+what = "^delete ! in Typer<'u, 'a>::routed_call$"
+
+# Equivalent for every program the check accepts. `sources` reads a byte array's members from
+# the impls of `[u8]` (the prelude's `impl [u8]`: `set`, `put_str`, `put_bytes`, `align_offset`);
+# with the `elem.is_u8()` guard `true` an array of another element reads those of `[T]`, and none
+# exists: std has none, and a program's `impl Tr for [Int]` / `impl [Int]` is refused (S-Type
+# "`[Int]` is unsized", S-Coherence). A blanket `impl<T> Tr for T`, which the check accepts on an
+# array, matches neither arm. Probe (as above): completion after `x.` on `x: [Int; 4]` (44 items)
+# and on `x: [u8; 4]` (97) is the same under arm 875 as arm 0, and on `x: [Int; 4]` with
+# `impl<T> Tr for T`; only the refused `impl Tr for [Int]` differs (arm 875 offers its `m`).
+[[exclude]]
+what = "^replace match guard elem.is_u8\\(\\) with true in Typer<'u, 'a>::sources$"
+
+# Equivalent. After a call, `check_fn_call` clears the `call_args` entry of each argument and,
+# when that argument is an explicit view `array_view_mut(&mut p)`, of its operand `&mut p` too
+# (`reserved_operand`). `!= -> ==` leaves the operand's entry behind. Only that call's own check
+# reads the entry: it is keyed by the operand's `ExprId`, and the operand belongs to that call
+# alone. When a loop or a closure run checks the call again, the call sets the entry before it
+# checks its arguments, with the same flags OR-ed in: `footed` comes from the syntax, `out` and
+# `transient` from the signature, `handed_back` from the summary, which stays fixed during one
+# check of the body. The leftover entry adds nothing. `reserve_operands` then sees an entry it
+# did not make, so `unreserve` clears `reserved` instead of removing the entry, which is again
+# harmless. Probe (pass build /var/tmp/r14976/passbuild/weir, arm 103 against arm 0): `weir check
+# --format short` and `weir check --explain` agree on two programs that call through
+# `array_view_mut(&mut b)` and `array_view_mut(r)` inside a `for` loop, one of them holding a
+# view across the call; `weir check --format short` agrees on 300 corpus and surface cases that
+# use `array_view_mut`; and every test of the pass passed under the mutant.
+[[exclude]]
+what = "^replace != with == in Checker<'p>::check_fn_call$"
+at = "if operand.id != a.id {"
+
+# Decision 14974, equivalent. `slot_stamp` reads an array's unrecorded element at its `lent`
+# floor only while it records none (`stamps.is_empty()`); once it records one, `stamp_write`
+# and `stamp_elems` size `stamps` to the array's arity (`resize(n, fill)`, `vec![t; arity]`),
+# which never changes, so `stamps.get(i)` answers every element and the guard as `true` picks
+# the same arm. Probe on the pass's build of 1b4c1189b (`WEIR_SCHEMA_MUTANT=547`): `weir run`
+# of every accept case and `weir run --unchecked` of every reject case under tests/corpus
+# (6,868) print what `=0` prints, but for three whose output differs from run to run under `=0`
+# too (`op_getrandom`, `op_realtime`); and the twelve frozen-referent programs probed for its
+# siblings 548, 555, 556 (now cases R-frozen-held-mut-elem-box-*, R-frozen-box-elem-reborrow-lends).
+[[exclude]]
+what = "^replace match guard obj\\.stamps\\.is_empty\\(\\) with true in M<'a, 'p, 't>::slot_stamp$"
+
+# Decision 14974, equivalent. `stamp_elems` stamps element `off` through `stamp_write`, which
+# records it when the array records elements at all (`stamps` non-empty means it is lent), at
+# the stamp `t` it then reads back; filling `off ..` rather than `off + 1 ..` writes that same
+# `t` again. Probe on the pass's build of 1b4c1189b (`WEIR_SCHEMA_MUTANT=564`): the 6,868
+# corpus runs of 547's entry print what `=0` prints (the same three run-to-run differences).
+[[exclude]]
+what = "^replace \\+ with \\* in M<'a, 'p, 't>::stamp_elems$"
+at = "obj.stamps[off + 1..off + n].fill(t);"
+nth = 1
+
+# Unreachable: `builtin_head` reads an `impl`'s type only for its `#[builtin]` methods, and
+# `check_builtin_methods` refuses those outside std's modules before calling it (S-Builtin);
+# std writes `#[builtin]` under an unsized-array head only in `impl [u8]` (std/prelude.weir,
+# std/process.weir: 77 methods), so no `[T]` of another element reaches the guard. Probe
+# (r14976's pass build, `WEIR_SCHEMA_MUTANT=1227`): `impl [Int] { #[builtin] pub fn len(&self)
+# -> usize; }` in a program is the same S-Builtin "only std's modules do" as under mutant 0; the
+# pass's suites (std loaded whole by each) pass under it.
+[[exclude]]
+what = "^replace match guard matches!\\(elem\\.kind, T::Fixed\\(crate::syntax::IntTy::U8\\)\\) with true in builtin_head$"
+
+# Equivalent: `iter_fn_method` returns `None` before its lookup for a receiver of unknown type
+# (`Error`, a variable) or a `_checked` name; `|| -> &&` lets through an unknown receiver with a
+# routed name, which `trait_resolves(Iterator, _)` then refuses, and a known receiver with a
+# `_checked` name, which names no `std::iter` function (none ends `_checked`). Probe (r14976's
+# pass build, `WEIR_SCHEMA_MUTANT=1324`): `weir check --format short` of `|it|
+# it.rposition(…)`, of `y.rposition(…)` with `y: Nosuch`, of `nosuch.rposition(…)`, of
+# `v.iter().count_checked()` and of a buffer whose `|it| it.count()` is S-Type print what mutant 0
+# prints.
+[[exclude]]
+what = "^replace \\|\\| with && in BodyLowerer<'_>::iter_fn_method$"
+at = "if targs.is_some() || unknown || !route.routes(mname) {"
+nth = 2
+
+# Equivalent in every verdict and run; only `weir elaborate`'s text moves. `SliceView::arg`'s
+# `&& -> ||` passes a `&mut` byte view's place itself (`index_mut(b, i)`) where it reborrowed it
+# (`index_mut(&mut *b, i)`) to the element calls of a slice pattern, and Core W reborrows a
+# `&mut` local passed to a borrow parameter. Probe (r14976's pass build,
+# `WEIR_SCHEMA_MUTANT=1380`): `weir check --format short` and `weir run` of the 48 tests/surface,
+# tests/std and examples programs that match on a `&mut` view print what mutant 0 prints (the
+# elaboration of 1 of them differs), as do `weir run` and the native build's run of a `&mut
+# [u8]` match writing a binder and then reading the view, returning a binder's `&mut u8`, and
+# matching in a loop.
+[[exclude]]
+what = "^replace && with \\|\\| in SliceView::arg$"
+
+# Output-only, in rejected programs. `may_be` reads a name that no struct or enum declares as
+# a type parameter that `fill_homes` has not yet marked. `fill_homes` marks every type parameter
+# in scope in every item, so the only such name left in a checked program is an unknown type,
+# which W-Name already refuses. With the guard set to false, `may_be` no longer counts that
+# erroneous type as possibly being any place, and the R-Spawn report that follows the W-Name
+# report goes away. Probe (pass build /var/tmp/r14976/passbuild/weir, each arm against arm 0,
+# `weir check --format short`): on a pointee `&Foo`, with `Foo` unknown, against a `Flags`
+# payload, arm 61 drops R-Spawn @38 and keeps the three W-Name/W-Type errors. On a payload
+# `Ref[r] Foo` against a `&Flags` pointee, arm 63 drops R-Spawn @35 and keeps the W-Name error.
+# All 9118 corpus and surface cases print the same under each arm.
+[[exclude]]
+what = "^replace match guard !declared\\(n\\) with false in may_be$"
+
+# Equivalent. When the locked `Mutex`'s payload type carries no borrow, `check_with_lock` keeps
+# only its region landings; `delete !` keeps only its `Rc` ones. The callback's run stores into
+# the payload only values of that type, which hold no borrow, so `stored` is empty. Then an
+# `Rc` landing reports nothing (its R-Store needs `stored` non-empty), and a region landing's
+# `region_store` returns before it judges anything (it needs `origins` non-empty). Where the
+# payload carries a borrow, both programs keep every landing. Probe (as above, arm 165 against
+# 0): every `with_lock` corpus case prints the same, and so do the eight programs above,
+# including an arena owner payload allocating a borrow of a block local, a `Ref` payload into a
+# dying arena, and a payload struct with no borrow.
+[[exclude]]
+what = "^delete ! in Checker<'p>::check_with_lock$"
+at = "landings.retain(|l| !matches!(l, Landing::Rc));"
+
+# Unreachable from what the check writes. `parse_checked` reads `surface_fmt`'s text
+# (`query::editor_type`), which never writes `>` right after an opener (`X<>`, `[>`, `&{>`),
+# never an empty argument list and never a trailing `,`: `step_depth`'s `i > 0 -> i >= 0` only
+# changes a `>` at byte 0 (where it then reads `b[i - 1]`), `split_top_level`'s `< -> <=` only an
+# empty `s`, its `delete !` only an empty `s` or a trailing separator. Probe (`WEIR_SCHEMA_MUTANT`,
+# pass build): the lib test `checked_ty_reads_what_the_check_writes` (every form `surface_fmt`
+# writes for a user type, generic arguments, nested `Option<Result<Point, Str>>`, `fn`/`dyn`,
+# origins) passes under arms 749, 776, 777; `weir lsp` completion after `o.` and `s.` of locals
+# the check types `Option<Result<Int, Str>>` and `Option<(Int, Option<Int>)>` (`if` initializers,
+# no declaration route) offers the same 38 and 41 items under each arm as arm 0.
+[[exclude]]
+what = "^replace > with >= in step_depth$"
+
+[[exclude]]
+what = "^replace < with <= in split_top_level$"
+
+[[exclude]]
+what = "^delete ! in split_top_level$"
+
+# Equivalent. `parse_checked` answers `Unknown` for an empty head (a tuple) or `_`, `fn`, `dyn`,
+# `for`; with `|| -> &&` those reach `checked_named`, which answers `None` for each too: no
+# buffer's type parameter, type or prelude type has one of those names (keywords, `_`, empty), so
+# `resolve` gives `Decl::Builtin` and `static_type_name` nothing. Probe: as above under arm 926
+# (`checked_ty_reads_what_the_check_writes` passes, with its `fn` and `dyn` rows answering
+# `None`; the two completions match arm 0, and a tuple local `t.` offers nothing under both).
+[[exclude]]
+what = "^replace \\|\\| with && in Typer<'u, 'a>::parse_checked$"
+at = "if head.is_empty() || matches!(head, \"_\" | \"fn\" | \"dyn\" | \"for\") {"
+
+# Reached only for programs the check refuses. `bind` peels a `&` off an argument whose type
+# does not match its parameter's named pattern; a parameter written `&…` already took the
+# argument's borrow off, and the check coerces no second borrow (`&&W<Int>` for `&W<T>`,
+# `&W<Int>` for `W<T>`, `&Box<&W<Int>>` for `&W<T>`: each W-Type) where `Box` is peeled
+# (`&Box<W<Int>>` for `&W<T>` is accepted, and pinned). Probe (`weir lsp` completion after `r.`,
+# `let r = get(…)`): `get(&w)`, `w: &W<Int>` and `own(w)`: arm 0 offers `Int`'s methods, arm 797
+# none, and `weir check` refuses both programs (W-Type); `get(&b)`, `b: Box<W<Int>>` (accepted
+# up to its `Free`) offers `Int`'s methods under both.
+[[exclude]]
+what = "^delete match arm Ty::Ref\\{to, \\.\\.\\} in Typer<'u, 'a>::bind$"
+
+# Decision 7776, equivalent. `device_write` stamps a raw view's unused tail at one stamp: slot
+# `first` through `stamp_write` (a block with no array behind it, so `raw.stamps[first] = t`),
+# then each later initialised slot; starting the loop at `first` (`first + 1 -> first * 1`)
+# inserts that same `t` for `first` again. Probe on the pass's build of 1b4c1189b
+# (`WEIR_SCHEMA_MUTANT=399`): `weir run` of every accept case and `weir run --unchecked` of every
+# reject case under tests/corpus (6,868) print what `=0` prints, but for three whose output differs
+# from run to run under `=0` too (`op_getrandom`, `op_realtime`) and three `*-fs-*-sim` cases that
+# timed out under load and match when rerun alone; R-frozen-device-tail-raw-slot (a device write
+# through a raw view) ends frozen-referent under both, as does the same program reading an empty
+# file through the view (nothing put, so the stamped run starts at `first = 0`).
+[[exclude]]
+what = "^replace \\+ with \\* in M<'a, 'p, 't>::device_write$"
+at = "for (&k, _) in raw.slots.range(first + 1..off + len) {"
+nth = 1
+
+# Equivalent: `synthesized`'s `inside` test can only differ where an adapter's operand lies
+# outside the adapter's span (another file or item, or starting before it). Of the adapters the
+# lowering builds (`Borrow`, `Unary`, `Field`, `Index`, `MethodCall` around an operand), every one
+# but `SliceView::arg`'s `&mut *v` takes its operand's own span (`o == s`, synthesized whatever
+# `inside` says) or wraps an operand inside its span (a range's `v.len` bound); `SliceView::arg`
+# builds at a slice pattern's part, whose lowering claims that span already (`lower_sugar`), so
+# what it marks is nothing. No operand of the lowering has `Span::default()`. Either `&& -> ||`
+# makes `inside` true more often, which only that one adapter reaches. Probe (r14976's pass
+# build, `WEIR_SCHEMA_MUTANT=1079|1080`, /var/tmp/r14976/SurvSurface/sweep.py): `weir lsp`
+# hovers at every column of 72 tests/surface accept cases (every 8th of those 7-30 lines long),
+# of five hand-written programs (f-string holes, comparisons, range receivers, `?`, `let … else`,
+# a failing buffer), and of a `&mut [Int]` slice-pattern match print what mutant 0 prints.
+[[exclude]]
+what = "^replace && with \\|\\| in synthesized$"
+at = "let inside = (o.file, o.item) == (s.file, s.item) && s.lo <= o.lo && o.hi <= s.hi;"
+nth = 1
+
+[[exclude]]
+what = "^replace && with \\|\\| in synthesized$"
+at = "let inside = (o.file, o.item) == (s.file, s.item) && s.lo <= o.lo && o.hi <= s.hi;"
+nth = 2
+
+# Equivalent (backlog L50 item 84). A `return` in an outlined `with` body (no `ret_exit`) types
+# its value by the body's `Return` exit slot; `!=` takes another slot's type, or `Unit`. That
+# type is only the expected type `lower_exit` hands the value's lowering, and native lowering
+# reads literal, variant and element types from the checker, so no operand or instruction
+# changes. Probe (the --re build of r14976-fixes at 38f2d818a, `WEIR_SCHEMA_MUTANT=121` against
+# `=0`): `weir build --emit-llvm` of every tests/corpus/accept, tests/native, tests/surface/accept
+# and examples program (3,641: 3,636 identical IR, 5 refused with the same text), and returns of
+# a `u8` literal, a wrapping sum, an array literal, beside a `Bool` break slot and under a `once`
+# op (/var/tmp/r14976/Fixes/p): identical IR, binaries print `weir run`'s value.
+[[exclude]]
+what = "^replace == with != in FnBuilder<'c, 'a, 'p>::lower_expr_here$"
+at = ".find(|s| s.key == ExitTargetKey::Return)"
