@@ -557,7 +557,9 @@ impl BodyLowerer<'_> {
                 && let ast::IndexArg::Range { .. } = index
             {
                 let span = scrutinee.span;
-                let (e, t) = self.lower_index_borrow(m.is_mut(), base, index, span, None);
+                let (e, t) = self.valued(scrutinee, |bl| {
+                    bl.lower_index_borrow(m.is_mut(), base, index, span, None)
+                });
                 return (None, e, t, None);
             }
             if let ast::ExprKind::Index { base, index } = &scrutinee.kind

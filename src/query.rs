@@ -246,8 +246,7 @@ fn innermost<'e>(
     let sm = an.sources();
     let values = values(an);
     let pos = syntax::loc_at(sm.text(file)?, offset);
-    // Reversed, so of one expression two check passes typed, the first typing wins a tie.
-    (ex.expr_types().iter().rev())
+    (ex.expr_types().iter())
         .filter(|e| {
             let (f, lo, hi) = sm.range(e.span);
             f == file && lo <= pos && pos < hi && sm.copy_note(e.span).is_none()
@@ -339,8 +338,7 @@ fn widest<'e>(
     let values = values(an);
     let text = sm.text(file)?;
     let (lo, hi) = (syntax::loc_at(text, lo), syntax::loc_at(text, hi));
-    // Reversed, so of one expression two check passes typed, the first typing wins a tie.
-    (ex.expr_types().iter().rev())
+    (ex.expr_types().iter())
         .filter(|e| {
             let (f, l, h) = sm.range(e.span);
             f == file && l == lo && h <= hi && sm.copy_note(e.span).is_none()

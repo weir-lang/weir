@@ -662,6 +662,9 @@ pub struct BodyLowerer<'a> {
     /// The span of the innermost surface expression being lowered that is not an adapter
     /// (`nested`): an expression lowered at that span is the lowering's own, never its value.
     claim: Option<Span>,
+    /// A result `valued` leaves unmarked: a chunk loop's, whose span its binder's first read
+    /// (the synthesized `var.len()`) shares, so a hover on the binder answers the view built first.
+    unvalued: Option<ExprId>,
     per: PerExpr,
     /// Every `let` name `finalize_block_ast` has passed, in order.
     fin_lets: Vec<String>,
@@ -758,6 +761,7 @@ impl<'a> BodyLowerer<'a> {
             expr_itys: Vec::new(),
             values: Bits::default(),
             claim: None,
+            unvalued: None,
             per: PerExpr::default(),
             fin_lets: Vec::new(),
             literal_lets: HashSet::new(),
@@ -1470,7 +1474,8 @@ impl<'a> BodyLowerer<'a> {
             },
             span,
         };
-        let (pre, e, ty) = self.lower_stmt_expr(&m, expected);
+        // The `match` is sugar at the `let`'s span (a `for` pattern's, `let p = __for;`).
+        let (pre, e, ty) = self.claimed(span, |bl| bl.lower_stmt_expr(&m, expected));
         stmts.extend(pre);
         self.unify_expected(expected, &ty);
         (e, ty)
@@ -1680,8 +1685,13 @@ impl<'a> BodyLowerer<'a> {
     /// `e`, built by the sugar at a span no written expression has (a slice pattern's length
     /// and parts), lowered under a claim of that span: nothing there is marked a value.
     fn lower_sugar(&mut self, e: &ast::Expr, expected: Option<&ITy>) -> (Expr, ITy) {
-        let enclosing = self.claim.replace(e.span);
-        let res = self.lower_expr(e, expected);
+        self.claimed(e.span, |bl| bl.lower_expr(e, expected))
+    }
+
+    /// `f` under a claim of `span`, so nothing it lowers at that span is marked a value.
+    fn claimed<R>(&mut self, span: Span, f: impl FnOnce(&mut Self) -> R) -> R {
+        let enclosing = self.claim.replace(span);
+        let res = f(self);
         self.claim = enclosing;
         res
     }
@@ -1699,16 +1709,25 @@ impl<'a> BodyLowerer<'a> {
         }
         #[cfg(test)]
         LOWERS.with(|n| n.set(n.get() + 1));
+        self.depth += 1;
+        let res = self.valued(e, f);
+        self.depth -= 1;
+        res
+    }
+
+    /// `f`, the lowering of `e`, which claims `e`'s span and marks its result the value there
+    /// (`surface::Values`) unless `e` is synthesized, an enclosing lowering claims that span, or
+    /// the result is `unvalued`.
+    fn valued(&mut self, e: &ast::Expr, f: impl FnOnce(&mut Self) -> (Expr, ITy)) -> (Expr, ITy) {
         let adapter = synthesized(e);
         let enclosing = self.claim;
         if !adapter {
             self.claim = Some(e.span);
         }
-        self.depth += 1;
         let res = f(self);
-        self.depth -= 1;
         self.claim = enclosing;
-        if !adapter && enclosing != Some(e.span) && res.0.id.item == self.item_id {
+        let unvalued = self.unvalued.take() == Some(res.0.id);
+        if !adapter && !unvalued && enclosing != Some(e.span) && res.0.id.item == self.item_id {
             self.values.insert(res.0.id.local);
         }
         res
