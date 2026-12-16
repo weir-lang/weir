@@ -203,8 +203,6 @@ impl BodyLowerer<'_> {
                         ITy::Float(ft) => Some((n.clone(), Lane::Float(*ft))),
                         _ => None,
                     },
-                    // A `[u8; N]` that is no literal (a `const` byte table) is `Bytes[N]`.
-                    ITy::Bytes(Some(n)) => Some((n.clone(), Lane::Int(IntTy::U8))),
                     _ => None,
                 };
                 let Some((n, lane)) = lane else {

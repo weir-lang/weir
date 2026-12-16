@@ -115,7 +115,7 @@ impl BodyLowerer<'_> {
             Ty::Borrow(..)
             | Ty::RRef(..)
             | Ty::Ptr(..)
-            | Ty::Slice(..)
+            | Ty::Slice(_)
             | Ty::Gen(..)
             | Ty::Fn(_)
             | Ty::Atomic(_)
@@ -132,7 +132,6 @@ impl BodyLowerer<'_> {
             | Ty::Waker
             | Ty::Fixed(_)
             | Ty::Float(_)
-            | Ty::Bytes(_)
             | Ty::Simd(..)
             | Ty::Mask(..) => None,
             // Checker-internal: never a surface local's declared type.

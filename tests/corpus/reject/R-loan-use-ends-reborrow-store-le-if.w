@@ -3,10 +3,10 @@
 //~ ERROR R-Loan @11
 //~ UNCHECKED violation frozen-referent
 fn main[p: Panic]() -> u32 {
-    let b = bytes_new(4);
+    let b = array_repeat(0u8, 4);
     let m = &mut b;
     let w = &*m;
     let c = true;
-    store_le<u32>[p](if c { m } else { m }, 0usize, 7u32);
-    load_le<u32>(w, 0usize)
+    store_le<u32>[p](array_view_mut(if c { m } else { m }), 0usize, 7u32);
+    load_le<u32>(array_view(w), 0usize)
 }

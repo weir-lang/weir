@@ -1,9 +1,11 @@
-//! Views of `T` slots: a `Slice<T>` is `len` slots of storage lent by its owner (`Buf::slice`,
+//! Views of `T` slots: a `[T]` is `len` slots of storage lent by its owner (`Buf::slice`,
 //! `Buf::slice_mut`), always behind `&` or `&mut`. The forms `s[i]`, `&mut s[i]`, `s[i] = x`,
 //! `&s[lo..hi]` and `for x in s` call these: the plain ones require the index fact, the
-//! `_checked` ones raise `Panic` instead.
+//! `_checked` ones raise `Panic` instead. `s.get(i)` and `s.get_mut(i)` are Rust's, `None` past
+//! the end. A byte view `&[u8]` is a slice of `u8`: these are its methods too, and
+//! `std::bytes`' take the names this module does not declare.
 
-// Decision 429. A bare `Slice<T>` is unsized, so it has no inherent `impl`. Each function reads
+// Decision 429. A bare `[T]` is unsized, so it has no inherent `impl`. Each function reads
 // or writes the slots through the view's pointer, so this module is listed in std's manifest
 // (`unsafe slice`, decision 2320): a slot it reaches is in `[0, len)` by the entry fact.
 
@@ -15,41 +17,51 @@ use raw::{ptr_copy, ptr_move, ptr_mut, ptr_offset, ptr_read, ptr_ref, ptr_slice,
 
 /// A copy of slot `i`; `i` must be below `s.len` (`R-EntryFact` otherwise). What `s[i]` calls
 /// when the fact is known.
-pub fn get<T: copy, r>(s: &Slice<T> in r, i: usize) -> T requires i < s.len {
+pub fn index<T: copy>(s: &[T], i: usize) -> T requires i < s.len {
     unsafe { ptr_read(ptr_offset(slice_ptr(s), i)) }
 }
 
 /// A copy of slot `i`, or a `panic` (`with Panic`) when `i` is out of bounds.
-pub fn get_checked<T: copy, r>(s: &Slice<T> in r, i: usize) -> T with Panic {panic: raise} {
-    if i < s.len { get(s, i) } else { panic_bounds(i, s.len) }
+pub fn index_checked<T: copy>(s: &[T], i: usize) -> T with Panic {panic: raise} {
+    if i < s.len { index(s, i) } else { panic_bounds(i, s.len) }
 }
 
 /// A shared reference to slot `i`, borrowing `s[i]`; `i` must be below `s.len`.
-pub fn get_ref<T, r>(s: &Slice<T> in r, i: usize) -> &{s[i]} T requires i < s.len {
+pub fn index_ref<T>(s: &[T], i: usize) -> &{s[i]} T requires i < s.len {
     unsafe { ptr_ref(ptr_offset(slice_ptr(s), i)) }
 }
 
 /// A shared reference to slot `i`, or a `panic` when `i` is out of bounds.
-pub fn get_ref_checked<T, r>(s: &Slice<T> in r, i: usize) -> &{s[i]} T with Panic {panic: raise} {
-    if i < s.len { get_ref(s, i) } else { panic_bounds(i, s.len) }
+pub fn index_ref_checked<T>(s: &[T], i: usize) -> &{s[i]} T with Panic {panic: raise} {
+    if i < s.len { index_ref(s, i) } else { panic_bounds(i, s.len) }
 }
 
 /// A mutable reference to slot `i` (what `&mut s[i]` and `s[i] = x` use); `i` must be below
 /// `s.len`.
-pub fn get_mut<T, r>(s: &mut Slice<T> in r, i: usize) -> &{s[i]} mut T requires i < s.len {
+pub fn index_mut<T>(s: &mut [T], i: usize) -> &{s[i]} mut T requires i < s.len {
     unsafe { ptr_mut(ptr_offset(slice_ptr(&*s), i)) }
 }
 
 /// A mutable reference to slot `i`, or a `panic` when `i` is out of bounds.
-pub fn get_mut_checked<T, r>(s: &mut Slice<T> in r, i: usize) -> &{s[i]} mut T with
-    Panic {panic: raise},
-{
-    if i < s.len { get_mut(&mut *s, i) } else { panic_bounds(i, s.len) }
+pub fn index_mut_checked<T>(s: &mut [T], i: usize) -> &{s[i]} mut T with Panic {panic: raise} {
+    if i < s.len { index_mut(&mut *s, i) } else { panic_bounds(i, s.len) }
+}
+
+/// A shared reference to slot `i`, or `None` when `i` is out of bounds; never panics (Rust's
+/// `<[T]>::get`). `s.get(i).copied()` answers a copy.
+pub fn get<T>(s: &[T], i: usize) -> Option<&{s} T> {
+    if i < s.len { Some(index_ref(s, i)) } else { None }
+}
+
+/// A mutable reference to slot `i`, or `None` when `i` is out of bounds; never panics (Rust's
+/// `<[T]>::get_mut`).
+pub fn get_mut<T>(s: &mut [T], i: usize) -> Option<&{s} mut T> {
+    if i < s.len { Some(index_mut(&mut *s, i)) } else { None }
 }
 
 /// Writes `x` into slot `i` and returns the old value, so it works for non-`copy` `T`; `i`
 /// must be below `s.len`.
-pub fn replace_at<T, r>(s: &mut Slice<T> in r, i: usize, x: T) -> T requires i < s.len {
+pub fn replace_at<T>(s: &mut [T], i: usize, x: T) -> T requires i < s.len {
     unsafe {
         let old = ptr_read(ptr_offset(slice_ptr(&*s), i));
         ptr_write(ptr_offset(slice_ptr(&*s), i), x);
@@ -59,27 +71,19 @@ pub fn replace_at<T, r>(s: &mut Slice<T> in r, i: usize, x: T) -> T requires i <
 
 /// [`replace_at`], or a `panic` when `i` is out of bounds. Its `Panic` clause is `terminal`
 /// (it does not resume), since `x` would otherwise be lost.
-pub fn replace_at_checked<T, r>(s: &mut Slice<T> in r, i: usize, x: T) -> T with
-    Panic {panic: terminal},
-{
+pub fn replace_at_checked<T>(s: &mut [T], i: usize, x: T) -> T with Panic {panic: terminal} {
     if i < s.len { replace_at(&mut *s, i, x) } else { panic_bounds(i, s.len) }
 }
 
 /// The subview `s[lo..hi]`, no copy; requires `lo <= hi` and `hi <= s.len`.
-pub fn range<T, r>(
-    s: &Slice<T> in r,
-    lo: usize,
-    hi: usize,
-) -> &{s[lo..hi]} Slice<T> in r requires lo <= hi, hi <= s.len {
+pub fn range<T>(s: &[T], lo: usize, hi: usize) -> &{s[lo..hi]} [T] requires lo <= hi, hi <= s.len {
     unsafe { ptr_slice(ptr_offset(slice_ptr(s), lo), hi - lo) }
 }
 
 /// The subview `s[lo..hi]`, or a `panic` when `lo > hi` or `hi > s.len`.
-pub fn range_checked<T, r>(
-    s: &Slice<T> in r,
-    lo: usize,
-    hi: usize,
-) -> &{s[lo..hi]} Slice<T> in r with Panic {panic: raise} {
+pub fn range_checked<T>(s: &[T], lo: usize, hi: usize) -> &{s[lo..hi]} [T] with
+    Panic {panic: raise},
+{
     if lo <= hi {
         if hi <= s.len { range(s, lo, hi) } else { panic("slice out of bounds") }
     } else {
@@ -88,20 +92,18 @@ pub fn range_checked<T, r>(
 }
 
 /// The mutable subview `s[lo..hi]`; requires `lo <= hi` and `hi <= s.len`.
-pub fn range_mut<T, r>(
-    s: &mut Slice<T> in r,
+pub fn range_mut<T>(
+    s: &mut [T],
     lo: usize,
     hi: usize,
-) -> &{s[lo..hi]} mut Slice<T> in r requires lo <= hi, hi <= s.len {
+) -> &{s[lo..hi]} mut [T] requires lo <= hi, hi <= s.len {
     unsafe { ptr_slice_mut(ptr_offset(slice_ptr(&*s), lo), hi - lo) }
 }
 
 /// The mutable subview `s[lo..hi]`, or a `panic` when the range is out of bounds.
-pub fn range_mut_checked<T, r>(
-    s: &mut Slice<T> in r,
-    lo: usize,
-    hi: usize,
-) -> &{s[lo..hi]} mut Slice<T> in r with Panic {panic: raise} {
+pub fn range_mut_checked<T>(s: &mut [T], lo: usize, hi: usize) -> &{s[lo..hi]} mut [T] with
+    Panic {panic: raise},
+{
     if lo <= hi {
         if hi <= s.len { range_mut(&mut *s, lo, hi) } else { panic("slice out of bounds") }
     } else {
@@ -113,7 +115,7 @@ pub fn range_mut_checked<T, r>(
 // entry fact relates two (R-EntryFact clause 1), as for `put_bytes`.
 /// Copies the elements `lo..hi` to the slots from `dst` (the ranges may overlap), like Rust's
 /// `copy_within`; panics when either range is not inside the view. There is no proved form.
-pub fn copy_within<T: copy, r>(s: &mut Slice<T> in r, lo: usize, hi: usize, dst: usize) with
+pub fn copy_within<T: copy>(s: &mut [T], lo: usize, hi: usize, dst: usize) with
     Panic {panic: raise},
 {
     if lo <= hi && hi <= s.len && dst <= s.len && hi -% lo <= s.len -% dst {
@@ -129,32 +131,28 @@ pub fn copy_within<T: copy, r>(s: &mut Slice<T> in r, lo: usize, hi: usize, dst:
 /// Copies every element of `src` into `s`, like Rust's `copy_from_slice`: one `memcpy`, the
 /// lengths equal by the entry fact. What `s.copy_from_slice(src)` calls where no `Panic` is in
 /// scope.
-pub fn copy_from_slice<T: copy, r>(
-    s: &mut Slice<T> in r,
-    src: &Slice<T>,
-) requires src.len == s.len {
+pub fn copy_from_slice<T: copy>(s: &mut [T], src: &[T]) requires src.len == s.len {
     unsafe { ptr_copy(slice_ptr(src), slice_ptr(&*s), src.len) }
 }
 
 /// [`copy_from_slice`], or a `panic` when the lengths differ.
-pub fn copy_from_slice_checked<T: copy, r>(s: &mut Slice<T> in r, src: &Slice<T>) with
-    Panic {panic: raise},
-{
+pub fn copy_from_slice_checked<T: copy>(s: &mut [T], src: &[T]) with Panic {panic: raise} {
     if src.len == s.len { copy_from_slice(&mut *s, src) } else { panic("slice lengths differ") }
 }
 
-// An iterator over shared borrows of the elements of a view of `home` storage, as a `Buf`'s
-// (R-HandOut clause 7, decision 6930; a struct names no region parameter, W-Type).
+// An iterator over shared borrows of the elements of a view, as a `Buf`'s (R-HandOut clause 7,
+// decision 6930).
 /// An iterator over shared borrows of the slice's elements, first to last (`copied()` for
-/// copies; `rev()` for last to first). It borrows the slice while it or an item lives.
-pub fn iter<T>(s: &Slice<T>) -> SliceIter<T> {
+/// copies; `rev()` for last to first): what `for x in s` and `s.iter()` take, so over a byte
+/// view each item is a `&u8`. It borrows the slice while it or an item lives.
+pub fn iter<T>(s: &[T]) -> SliceIter<T> {
     SliceIter { s, i: 0usize, j: s.len }
 }
 
 // The elements `i..j` are left; `next` takes from `i`, `next_back` from `j`.
 /// The iterator `iter` returns: `&T` borrows of a slice's elements, borrowing the slice.
 pub struct SliceIter<T>: forget {
-    s: &Slice<T>,
+    s: &[T],
     i: usize,
     j: usize,
 }
@@ -166,7 +164,7 @@ impl<T> Iterator for SliceIter<T> {
         let i = self.i;
         if i < self.j && i < self.s.len {
             self.i = i +% 1;
-            Some(get_ref(self.s, i))
+            Some(index_ref(self.s, i))
         } else {
             None
         }
@@ -180,7 +178,7 @@ impl<T> DoubleEndedIterator for SliceIter<T> {
         let k = self.j -% 1;
         if self.i < self.j && k < self.s.len {
             self.j = k;
-            Some(get_ref(self.s, k))
+            Some(index_ref(self.s, k))
         } else {
             None
         }
@@ -198,13 +196,13 @@ impl<T> ExactSizeIterator for SliceIter<T> {
 /// A cursor over `&mut` borrows of the slice's elements, first to last: `for x in s.iter_mut()`.
 /// Each item holds the cursor's loan, so it ends at the next pull; `LendMut`'s `map`, `filter`
 /// and `take` adapt it.
-pub fn iter_mut<T>(s: &mut Slice<T>) -> IterMut<T> {
+pub fn iter_mut<T>(s: &mut [T]) -> IterMut<T> {
     IterMut { s, i: 0usize }
 }
 
 /// The cursor `iter_mut` returns: `&mut` borrows of a slice's elements, holding the slice's loan.
 pub struct IterMut<T>: forget {
-    s: &mut Slice<T>,
+    s: &mut [T],
     i: usize,
 }
 
@@ -214,7 +212,7 @@ impl<T> LendMut<T> for IterMut<T> {
         let i = self.i;
         let s = &mut *self.s;
         if i < s.len {
-            let x = get_mut(s, i);
+            let x = index_mut(s, i);
             self.i = i +% 1;
             Some(x)
         } else {
@@ -231,53 +229,51 @@ impl<T> LendMut<T> for IterMut<T> {
 // while slots are moved, so a comparison that aborts leaves each element in the view once.
 
 /// The first element, or `None` when the slice is empty. O(1).
-pub fn first<T>(s: &Slice<T>) -> Option<&{s} T> {
-    if 0usize < s.len { Some(get_ref(s, 0usize)) } else { None }
+pub fn first<T>(s: &[T]) -> Option<&{s} T> {
+    if 0usize < s.len { Some(index_ref(s, 0usize)) } else { None }
 }
 
 /// The last element, or `None` when the slice is empty. O(1).
-pub fn last<T>(s: &Slice<T>) -> Option<&{s} T> {
+pub fn last<T>(s: &[T]) -> Option<&{s} T> {
     let n = s.len;
-    if 0usize < n { Some(get_ref(s, n - 1usize)) } else { None }
+    if 0usize < n { Some(index_ref(s, n - 1usize)) } else { None }
 }
 
 /// The first element, mutably, or `None` when the slice is empty. O(1).
-pub fn first_mut<T, r>(s: &mut Slice<T> in r) -> Option<&{s} mut T> {
-    if 0usize < s.len { Some(get_mut(&mut *s, 0usize)) } else { None }
+pub fn first_mut<T>(s: &mut [T]) -> Option<&{s} mut T> {
+    if 0usize < s.len { Some(index_mut(&mut *s, 0usize)) } else { None }
 }
 
 /// The last element, mutably, or `None` when the slice is empty. O(1).
-pub fn last_mut<T, r>(s: &mut Slice<T> in r) -> Option<&{s} mut T> {
+pub fn last_mut<T>(s: &mut [T]) -> Option<&{s} mut T> {
     let n = s.len;
-    if 0usize < n { Some(get_mut(&mut *s, n - 1usize)) } else { None }
+    if 0usize < n { Some(index_mut(&mut *s, n - 1usize)) } else { None }
 }
 
 /// The first element and the view of the rest, or `None` when the slice is empty. O(1).
-pub fn split_first<T>(s: &Slice<T>) -> Option<(&{s} T, &Slice<T>)> {
+pub fn split_first<T>(s: &[T]) -> Option<(&{s} T, &[T])> {
     let n = s.len;
-    if 0usize < n { Some((get_ref(s, 0usize), range(s, 1usize, n))) } else { None }
+    if 0usize < n { Some((index_ref(s, 0usize), range(s, 1usize, n))) } else { None }
 }
 
 /// The last element and the view of the rest, or `None` when the slice is empty. O(1).
-pub fn split_last<T>(s: &Slice<T>) -> Option<(&{s} T, &Slice<T>)> {
+pub fn split_last<T>(s: &[T]) -> Option<(&{s} T, &[T])> {
     let n = s.len;
     if 0usize < n {
         let k = n - 1usize;
-        Some((get_ref(s, k), range(s, 0usize, k)))
+        Some((index_ref(s, k), range(s, 0usize, k)))
     } else {
         None
     }
 }
 
 /// The views `s[..mid]` and `s[mid..]`; `mid` must be at most `s.len`. O(1).
-pub fn split_at<T>(s: &Slice<T>, mid: usize) -> (&{s} Slice<T>, &Slice<T>) requires mid <= s.len {
+pub fn split_at<T>(s: &[T], mid: usize) -> (&{s} [T], &[T]) requires mid <= s.len {
     (range(s, 0usize, mid), range(s, mid, s.len))
 }
 
 /// [`split_at`], or a `panic` when `mid` is above `s.len`.
-pub fn split_at_checked<T>(s: &Slice<T>, mid: usize) -> (&{s} Slice<T>, &Slice<T>) with
-    Panic {panic: raise},
-{
+pub fn split_at_checked<T>(s: &[T], mid: usize) -> (&{s} [T], &[T]) with Panic {panic: raise} {
     if mid <= s.len { split_at(s, mid) } else { panic_bounds(mid, s.len) }
 }
 
@@ -285,10 +281,7 @@ pub fn split_at_checked<T>(s: &Slice<T>, mid: usize) -> (&{s} Slice<T>, &Slice<T
 // `&mut s[i]` and `&mut s[j]` would otherwise prove by testing `i != j` (docs/idioms.md §3).
 /// The mutable views `s[..mid]` and `s[mid..]`, which may be written at once; `mid` must be at
 /// most `s.len`. O(1).
-pub fn split_at_mut<T, r>(s: &mut Slice<T> in r, mid: usize) -> (
-    &{s} mut Slice<T> in r,
-    &mut Slice<T> in r,
-) requires mid <= s.len {
+pub fn split_at_mut<T>(s: &mut [T], mid: usize) -> (&{s} mut [T], &mut [T]) requires mid <= s.len {
     let n = s.len;
     unsafe {
         let p = slice_ptr(&*s);
@@ -297,20 +290,19 @@ pub fn split_at_mut<T, r>(s: &mut Slice<T> in r, mid: usize) -> (
 }
 
 /// [`split_at_mut`], or a `panic` when `mid` is above `s.len`.
-pub fn split_at_mut_checked<T, r>(s: &mut Slice<T> in r, mid: usize) -> (
-    &{s} mut Slice<T> in r,
-    &mut Slice<T> in r,
-) with Panic {panic: raise} {
+pub fn split_at_mut_checked<T>(s: &mut [T], mid: usize) -> (&{s} mut [T], &mut [T]) with
+    Panic {panic: raise},
+{
     if mid <= s.len { split_at_mut(&mut *s, mid) } else { panic_bounds(mid, s.len) }
 }
 
 /// Exchanges elements `i` and `j` (equal indices are fine); both must be below `s.len`. O(1).
-pub fn swap<T, r>(s: &mut Slice<T> in r, i: usize, j: usize) requires i < s.len, j < s.len {
+pub fn swap<T>(s: &mut [T], i: usize, j: usize) requires i < s.len, j < s.len {
     exchange(&mut *s, i, j)
 }
 
 /// [`swap`], or a `panic` when `i` or `j` is out of bounds.
-pub fn swap_checked<T, r>(s: &mut Slice<T> in r, i: usize, j: usize) with Panic {panic: raise} {
+pub fn swap_checked<T>(s: &mut [T], i: usize, j: usize) with Panic {panic: raise} {
     if i < s.len {
         if j < s.len { exchange(&mut *s, i, j) } else { panic_bounds(j, s.len) }
     } else {
@@ -319,7 +311,7 @@ pub fn swap_checked<T, r>(s: &mut Slice<T> in r, i: usize, j: usize) with Panic 
 }
 
 // Exchanges slots `i` and `j` when both are below `s.len` and differ (else nothing).
-fn exchange<T, r>(s: &mut Slice<T> in r, i: usize, j: usize) {
+fn exchange<T>(s: &mut [T], i: usize, j: usize) {
     if i < s.len && j < s.len && i != j {
         unsafe {
             let p = ptr_offset(slice_ptr(&*s), i);
@@ -333,13 +325,13 @@ fn exchange<T, r>(s: &mut Slice<T> in r, i: usize, j: usize) {
 }
 
 /// Reverses the order of the elements in place. O(n) moves.
-pub fn reverse<T, r>(s: &mut Slice<T> in r) {
+pub fn reverse<T>(s: &mut [T]) {
     let n = s.len;
     reverse_range(&mut *s, 0usize, n)
 }
 
 // Reverses `lo..hi` when `lo <= hi <= s.len` (else nothing).
-fn reverse_range<T, r>(s: &mut Slice<T> in r, lo: usize, hi: usize) {
+fn reverse_range<T>(s: &mut [T], lo: usize, hi: usize) {
     if lo <= hi && hi <= s.len {
         let w = hi -% lo;
         for t in 0..w / 2usize {
@@ -357,7 +349,7 @@ fn reverse_range<T, r>(s: &mut Slice<T> in r, lo: usize, hi: usize) {
 // Moves `mid..hi` before `lo..mid`, each keeping its order, when `lo <= mid <= hi <= s.len`
 // (else nothing). A side of at most `SHIFTS` elements moves one element at a time past the
 // other, which shifts with `ptr_move`; longer sides take three reversals.
-fn rotate_range<T, r>(s: &mut Slice<T> in r, lo: usize, mid: usize, hi: usize) {
+fn rotate_range<T>(s: &mut [T], lo: usize, mid: usize, hi: usize) {
     if lo <= mid && mid <= hi && hi <= s.len {
         let a = mid -% lo;
         let b = hi -% mid;
@@ -391,60 +383,60 @@ fn rotate_range<T, r>(s: &mut Slice<T> in r, lo: usize, mid: usize, hi: usize) {
 
 /// Moves the elements `mid..` to the front and `..mid` after them, each keeping its order
 /// (Rust's `rotate_left`); `mid` must be at most `s.len`. O(n) moves, no allocation.
-pub fn rotate_left<T, r>(s: &mut Slice<T> in r, mid: usize) requires mid <= s.len {
+pub fn rotate_left<T>(s: &mut [T], mid: usize) requires mid <= s.len {
     let n = s.len;
     rotate_range(&mut *s, 0usize, mid, n)
 }
 
 /// [`rotate_left`], or a `panic` when `mid` is above `s.len`.
-pub fn rotate_left_checked<T, r>(s: &mut Slice<T> in r, mid: usize) with Panic {panic: raise} {
+pub fn rotate_left_checked<T>(s: &mut [T], mid: usize) with Panic {panic: raise} {
     if mid <= s.len { rotate_left(&mut *s, mid) } else { panic_bounds(mid, s.len) }
 }
 
 /// Moves the last `k` elements to the front, each run keeping its order (Rust's
 /// `rotate_right`); `k` must be at most `s.len`. O(n) moves, no allocation.
-pub fn rotate_right<T, r>(s: &mut Slice<T> in r, k: usize) requires k <= s.len {
+pub fn rotate_right<T>(s: &mut [T], k: usize) requires k <= s.len {
     let n = s.len;
     rotate_range(&mut *s, 0usize, n - k, n)
 }
 
 /// [`rotate_right`], or a `panic` when `k` is above `s.len`.
-pub fn rotate_right_checked<T, r>(s: &mut Slice<T> in r, k: usize) with Panic {panic: raise} {
+pub fn rotate_right_checked<T>(s: &mut [T], k: usize) with Panic {panic: raise} {
     if k <= s.len { rotate_right(&mut *s, k) } else { panic_bounds(k, s.len) }
 }
 
 /// Overwrites every element with `x` (Rust's `fill`). O(n), no allocation.
-pub fn fill<T: copy, r>(s: &mut Slice<T> in r, x: T) {
+pub fn fill<T: copy>(s: &mut [T], x: T) {
     for i in 0..s.len { unsafe { ptr_write(ptr_offset(slice_ptr(&*s), i), x) } }
 }
 
 /// Whether some element equals `x`; a linear scan. O(n).
-pub fn contains<T: Eq>(s: &Slice<T>, x: &T) -> Bool {
-    for i in 0..s.len { if i < s.len && get_ref(s, i).eq(x) { return true } };
+pub fn contains<T: Eq>(s: &[T], x: &T) -> Bool {
+    for i in 0..s.len { if i < s.len && index_ref(s, i).eq(x) { return true } };
     false
 }
 
 /// Whether the first `p.len()` elements equal `p`'s, in order; an empty `p` starts every slice.
 /// O(`p.len()`).
-pub fn starts_with<T: Eq>(s: &Slice<T>, p: &Slice<T>) -> Bool {
+pub fn starts_with<T: Eq>(s: &[T], p: &[T]) -> Bool {
     let n = p.len;
     if n > s.len { return false };
     for i in 0..n {
-        if i < s.len && i < p.len && !get_ref(s, i).eq(get_ref(p, i)) { return false }
+        if i < s.len && i < p.len && !index_ref(s, i).eq(index_ref(p, i)) { return false }
     };
     true
 }
 
 /// Whether the last `p.len()` elements equal `p`'s, in order; an empty `p` ends every slice.
 /// O(`p.len()`).
-pub fn ends_with<T: Eq>(s: &Slice<T>, p: &Slice<T>) -> Bool {
+pub fn ends_with<T: Eq>(s: &[T], p: &[T]) -> Bool {
     let n = p.len;
     let len = s.len;
     if n > len { return false };
     let at = len -% n;
     for i in 0..n {
         let j = at +% i;
-        if j < s.len && i < p.len && !get_ref(s, j).eq(get_ref(p, i)) { return false }
+        if j < s.len && i < p.len && !index_ref(s, j).eq(index_ref(p, i)) { return false }
     };
     true
 }
@@ -453,7 +445,7 @@ pub fn ends_with<T: Eq>(s: &Slice<T>, p: &Slice<T>) -> Bool {
 /// `Ok` with an index where `f` answers `Equal`, else `Err` with the index where the target would
 /// go (Rust's `binary_search_by`). O(log n) calls of `f`.
 pub fn binary_search_by<T>(
-    s: &Slice<T>,
+    s: &[T],
     f: fn(&T) -> Order,
 ) -> Result<usize, usize> ensures Ok(i) => i < s.len, Err(i) => i <= s.len {
     let lo = 0usize;
@@ -463,7 +455,7 @@ pub fn binary_search_by<T>(
         if lo >= hi { break };
         let mid = lo +% (hi -% lo) / 2usize;
         if mid < s.len {
-            match f(get_ref(s, mid)) {
+            match f(index_ref(s, mid)) {
                 Less => lo = mid +% 1,
                 Greater => hi = mid,
                 Equal => return Ok(mid),
@@ -478,7 +470,7 @@ pub fn binary_search_by<T>(
 /// On a sorted slice: `Ok` with an index holding `x`, else `Err` with the index where `x` would
 /// go to keep it sorted. O(log n) comparisons.
 pub fn binary_search<T: Ord>(
-    s: &Slice<T>,
+    s: &[T],
     x: &T,
 ) -> Result<usize, usize> ensures Ok(i) => i < s.len, Err(i) => i <= s.len {
     let by = |e: &T| e.cmp(x);
@@ -488,7 +480,7 @@ pub fn binary_search<T: Ord>(
 /// [`binary_search_by`] comparing `key(e)` with `k`, on a slice sorted by `key` (Rust's
 /// `binary_search_by_key`). O(log n) calls of `key`.
 pub fn binary_search_by_key<T, K: Ord + forget>(
-    s: &Slice<T>,
+    s: &[T],
     k: &K,
     key: fn(&T) -> K,
 ) -> Result<usize, usize> ensures Ok(i) => i < s.len, Err(i) => i <= s.len {
@@ -498,42 +490,46 @@ pub fn binary_search_by_key<T, K: Ord + forget>(
 
 /// On a slice whose elements `p` accepts all come before those it rejects: the index of the
 /// first it rejects, else `s.len` (Rust's `partition_point`). O(log n) calls of `p`.
-pub fn partition_point<T>(s: &Slice<T>, p: fn(&T) -> Bool) -> usize ensures result <= s.len {
+pub fn partition_point<T>(s: &[T], p: fn(&T) -> Bool) -> usize ensures result <= s.len {
     let lo = 0usize;
     let hi = s.len;
     for _step in 0..64usize {
         if lo >= hi { break };
         let mid = lo +% (hi -% lo) / 2usize;
-        if mid < s.len { if p(get_ref(s, mid)) { lo = mid +% 1 } else { hi = mid } } else { break }
+        if mid < s.len {
+            if p(index_ref(s, mid)) { lo = mid +% 1 } else { hi = mid }
+        } else {
+            break
+        }
     };
     if lo <= s.len { lo } else { s.len }
 }
 
 /// Whether each element is at most the next by `le`, `le(a, b)` answering `a <= b` (Rust's
 /// `is_sorted_by`); empty and one-element slices are sorted. O(n) calls of `le`.
-pub fn is_sorted_by<T>(s: &Slice<T>, le: fn(&T, &T) -> Bool) -> Bool {
+pub fn is_sorted_by<T>(s: &[T], le: fn(&T, &T) -> Bool) -> Bool {
     for i in 1..s.len {
         let k = i -% 1;
-        if k < s.len && i < s.len && !le(get_ref(s, k), get_ref(s, i)) { return false }
+        if k < s.len && i < s.len && !le(index_ref(s, k), index_ref(s, i)) { return false }
     };
     true
 }
 
 /// Whether the elements are in ascending order by `Ord`, equal neighbours allowed (Rust's
 /// `is_sorted`): what [`sort`] leaves and [`binary_search`] needs. O(n).
-pub fn is_sorted<T: Ord>(s: &Slice<T>) -> Bool {
+pub fn is_sorted<T: Ord>(s: &[T]) -> Bool {
     is_sorted_by(s, |a: &T, b: &T| a.cmp(b).is_le())
 }
 
 /// Whether the keys `key` gives the elements are in ascending order (Rust's
 /// `is_sorted_by_key`). O(n) calls of `key`.
-pub fn is_sorted_by_key<T, K: Ord + forget>(s: &Slice<T>, key: fn(&T) -> K) -> Bool {
+pub fn is_sorted_by_key<T, K: Ord + forget>(s: &[T], key: fn(&T) -> K) -> Bool {
     is_sorted_by(s, |a: &T, b: &T| key(a).cmp(&key(b)).is_le())
 }
 
 // Whether `less` puts `s[i]` before `s[j]`; `false` when either is out of bounds.
-fn lt<T>(s: &Slice<T>, i: usize, j: usize, less: fn(&T, &T) -> Bool) -> Bool {
-    if i < s.len && j < s.len { less(get_ref(s, i), get_ref(s, j)) } else { false }
+fn lt<T>(s: &[T], i: usize, j: usize, less: fn(&T, &T) -> Bool) -> Bool {
+    if i < s.len && j < s.len { less(index_ref(s, i), index_ref(s, j)) } else { false }
 }
 
 // Decision 4260 (moved from `Buf`, 10541). Runs of `RUN` are binary-insertion-sorted, then
@@ -547,7 +543,7 @@ fn lt<T>(s: &Slice<T>, i: usize, j: usize, less: fn(&T, &T) -> Bool) -> Bool {
 /// Sorts in place by `less`, `less(a, b)` answering whether `a` goes before `b`, stably (equal
 /// elements keep their order): a merge sort that merges in place, so it allocates nothing.
 /// O(n log n) calls of `less`, O(n log² n) moves.
-pub fn sort_by<T, r>(s: &mut Slice<T> in r, less: fn(&T, &T) -> Bool) {
+pub fn sort_by<T>(s: &mut [T], less: fn(&T, &T) -> Bool) {
     let n = s.len;
     let runs = n / RUN +% 1;
     for k in 0..runs {
@@ -572,7 +568,7 @@ pub fn sort_by<T, r>(s: &mut Slice<T> in r, less: fn(&T, &T) -> Bool) {
 
 /// Sorts in place by `Ord`, stably: [`sort_by`] with `a < b`, so O(n log n) comparisons,
 /// O(n log² n) moves and no allocation.
-pub fn sort<T: Ord, r>(s: &mut Slice<T> in r) {
+pub fn sort<T: Ord>(s: &mut [T]) {
     sort_by(
         &mut *s,
         |a: &T, b: &T| match a.cmp(b) {
@@ -585,7 +581,7 @@ pub fn sort<T: Ord, r>(s: &mut Slice<T> in r) {
 /// Sorts in place by the key `key` gives each element, stably (Rust's `sort_by_key`): a
 /// [`sort_by`] comparing keys, so O(n log n) comparisons, each computing two keys. The key is a
 /// value (`forget`); a key that borrows the element is [`sort_by`]'s.
-pub fn sort_by_key<T, K: Ord + forget, r>(s: &mut Slice<T> in r, key: fn(&T) -> K) {
+pub fn sort_by_key<T, K: Ord + forget>(s: &mut [T], key: fn(&T) -> K) {
     sort_by(
         &mut *s,
         |a: &T, b: &T| match key(a).cmp(&key(b)) {
@@ -596,13 +592,13 @@ pub fn sort_by_key<T, K: Ord + forget, r>(s: &mut Slice<T> in r, key: fn(&T) -> 
 }
 
 // Insertion-sorts `lo..hi`: each element out of order is binary-searched into place. The hot
-// loops compare through `get_ref` themselves, not `lt`: the interpreter's fuel counts each call.
+// loops compare through `index_ref` themselves, not `lt`: the interpreter's fuel counts each call.
 // An element's borrow is not held across `less`'s next call.
-fn insertion_sort_by<T, r>(s: &mut Slice<T> in r, lo: usize, hi: usize, less: fn(&T, &T) -> Bool) {
+fn insertion_sort_by<T>(s: &mut [T], lo: usize, hi: usize, less: fn(&T, &T) -> Bool) {
     for i in lo..hi {
         let k = i -% 1;
         if lo < i && i < s.len && k < s.len {
-            if less(get_ref(&*s, i), get_ref(&*s, k)) {
+            if less(index_ref(&*s, i), index_ref(&*s, k)) {
                 let at = upper_bound_by(&*s, lo, k, i, 0usize, less);
                 rotate_range(&mut *s, at, i, i +% 1)
             }
@@ -613,7 +609,7 @@ fn insertion_sort_by<T, r>(s: &mut Slice<T> in r, lo: usize, hi: usize, less: fn
 // The first index of `lo..hi` whose element `less` puts after `s[key]`, else `hi`: the first
 // `near` elements one by one, then a binary search.
 fn upper_bound_by<T>(
-    s: &Slice<T>,
+    s: &[T],
     lo: usize,
     hi: usize,
     key: usize,
@@ -625,7 +621,7 @@ fn upper_bound_by<T>(
     if key < s.len {
         for _step in 0..near {
             if lo >= hi || lo >= s.len { break };
-            if less(get_ref(s, key), get_ref(s, lo)) { return lo };
+            if less(index_ref(s, key), index_ref(s, lo)) { return lo };
             lo +%= 1;
         };
         // Each step halves `hi - lo`, so 64 steps reach an empty range.
@@ -633,7 +629,7 @@ fn upper_bound_by<T>(
             let w = hi -% lo;
             let mid = lo +% w / 2usize;
             if lo < hi && mid < s.len {
-                if less(get_ref(s, key), get_ref(s, mid)) { hi = mid } else { lo = mid +% 1 }
+                if less(index_ref(s, key), index_ref(s, mid)) { hi = mid } else { lo = mid +% 1 }
             } else {
                 break
             }
@@ -645,7 +641,7 @@ fn upper_bound_by<T>(
 // The first index of `lo..hi` whose element `less` does not put before `s[key]`, else `hi`: the
 // first `near` elements one by one, then a binary search.
 fn lower_bound_by<T>(
-    s: &Slice<T>,
+    s: &[T],
     lo: usize,
     hi: usize,
     key: usize,
@@ -657,14 +653,14 @@ fn lower_bound_by<T>(
     if key < s.len {
         for _step in 0..near {
             if lo >= hi || lo >= s.len { break };
-            if !less(get_ref(s, lo), get_ref(s, key)) { return lo };
+            if !less(index_ref(s, lo), index_ref(s, key)) { return lo };
             lo +%= 1;
         };
         for _step in 0..64usize {
             let w = hi -% lo;
             let mid = lo +% w / 2usize;
             if lo < hi && mid < s.len {
-                if less(get_ref(s, mid), get_ref(s, key)) { lo = mid +% 1 } else { hi = mid }
+                if less(index_ref(s, mid), index_ref(s, key)) { lo = mid +% 1 } else { hi = mid }
             } else {
                 break
             }
@@ -677,13 +673,7 @@ fn lower_bound_by<T>(
 // `mid..hi` that goes before an element of `lo..mid` past it: each step places at least one
 // element of either run, so it suits a short run (O(short × long) moves). Blocks are short in
 // interleaved runs, so each search looks at `NEAR` elements before it bisects.
-fn merge_short_by<T, r>(
-    s: &mut Slice<T> in r,
-    lo: usize,
-    mid: usize,
-    hi: usize,
-    less: fn(&T, &T) -> Bool,
-) {
+fn merge_short_by<T>(s: &mut [T], lo: usize, mid: usize, hi: usize, less: fn(&T, &T) -> Bool) {
     let first = lo;
     let middle = mid;
     let short = if mid -% lo < hi -% mid { mid -% lo } else { hi -% mid };
@@ -702,13 +692,7 @@ fn merge_short_by<T, r>(
 
 // Merges the sorted runs `lo..mid` and `mid..hi` stably in place. A merge that `splits` is
 // split in two smaller merges; the others go to `merge_short_by`.
-fn merge_by<T, r>(
-    s: &mut Slice<T> in r,
-    lo: usize,
-    mid: usize,
-    hi: usize,
-    less: fn(&T, &T) -> Bool,
-) {
+fn merge_by<T>(s: &mut [T], lo: usize, mid: usize, hi: usize, less: fn(&T, &T) -> Bool) {
     // Already in order, or every element of `mid..hi` strictly before every one of `lo..mid`.
     if mid < s.len && !lt(&*s, mid, mid -% 1, less) && 0usize < mid { return };
     if lt(&*s, hi -% 1, lo, less) { return rotate_range(&mut *s, lo, mid, hi) };
@@ -809,7 +793,7 @@ fn splits(a: usize, b: usize) -> Bool {
 /// Sorts in place by `less`, not keeping the order of equal elements (Rust's
 /// `sort_unstable_by`): an introsort, O(n log n) calls of `less` on every input, O(n) on many
 /// equal elements, no allocation.
-pub fn sort_unstable_by<T, r>(s: &mut Slice<T> in r, less: fn(&T, &T) -> Bool) {
+pub fn sort_unstable_by<T>(s: &mut [T], less: fn(&T, &T) -> Bool) {
     let n = s.len;
     // A view already in order, or in strictly descending order, is left or reversed: one scan,
     // n - 1 comparisons, where partitioning a descending run costs about 2 n log n.
@@ -818,7 +802,7 @@ pub fn sort_unstable_by<T, r>(s: &mut Slice<T> in r, less: fn(&T, &T) -> Bool) {
     for i in 1..n {
         let k = i -% 1;
         if i < s.len && k < s.len {
-            if less(get_ref(&*s, i), get_ref(&*s, k)) { up = false } else { down = false }
+            if less(index_ref(&*s, i), index_ref(&*s, k)) { up = false } else { down = false }
         };
         if !up && !down { break }
     };
@@ -829,7 +813,7 @@ pub fn sort_unstable_by<T, r>(s: &mut Slice<T> in r, less: fn(&T, &T) -> Bool) {
 
 /// Sorts in place by `Ord`, not keeping the order of equal elements: [`sort_unstable_by`] with
 /// `a < b`. O(n log n) comparisons, no allocation.
-pub fn sort_unstable<T: Ord, r>(s: &mut Slice<T> in r) {
+pub fn sort_unstable<T: Ord>(s: &mut [T]) {
     sort_unstable_by(
         &mut *s,
         |a: &T, b: &T| match a.cmp(b) {
@@ -841,7 +825,7 @@ pub fn sort_unstable<T: Ord, r>(s: &mut Slice<T> in r) {
 
 /// Sorts in place by the key `key` gives each element, not keeping the order of equal ones
 /// (Rust's `sort_unstable_by_key`). O(n log n) comparisons, each computing two keys.
-pub fn sort_unstable_by_key<T, K: Ord + forget, r>(s: &mut Slice<T> in r, key: fn(&T) -> K) {
+pub fn sort_unstable_by_key<T, K: Ord + forget>(s: &mut [T], key: fn(&T) -> K) {
     sort_unstable_by(
         &mut *s,
         |a: &T, b: &T| match key(a).cmp(&key(b)) {
@@ -854,13 +838,7 @@ pub fn sort_unstable_by_key<T, K: Ord + forget, r>(s: &mut Slice<T> in r, key: f
 // Reorders `lo..hi` so that its element `k` is the one a sort would put there, every one before
 // it at most it and every one after it at least it; `k` is `hi` (no such element) for a sort,
 // which then orders every range.
-fn introsort<T, r>(
-    s: &mut Slice<T> in r,
-    lo: usize,
-    hi: usize,
-    k: usize,
-    less: fn(&T, &T) -> Bool,
-) {
+fn introsort<T>(s: &mut [T], lo: usize, hi: usize, k: usize, less: fn(&T, &T) -> Bool) {
     let sorting = k >= hi;
     let los = [0usize; 64];
     let his = [0usize; 64];
@@ -945,18 +923,13 @@ fn log2(n: usize) -> usize {
 }
 
 // Sorts `lo..hi` by moving each element back past the larger ones before it.
-fn insertion_sort_unstable<T, r>(
-    s: &mut Slice<T> in r,
-    lo: usize,
-    hi: usize,
-    less: fn(&T, &T) -> Bool,
-) {
+fn insertion_sort_unstable<T>(s: &mut [T], lo: usize, hi: usize, less: fn(&T, &T) -> Bool) {
     for i in lo..hi {
         let j = i;
         for _t in 0..i -% lo {
             let p = j -% 1;
             if !(j < s.len && p < s.len) { break };
-            if !less(get_ref(&*s, j), get_ref(&*s, p)) { break };
+            if !less(index_ref(&*s, j), index_ref(&*s, p)) { break };
             exchange(&mut *s, j, j -% 1);
             j -%= 1;
         }
@@ -964,7 +937,7 @@ fn insertion_sort_unstable<T, r>(
 }
 
 // Moves the index, of `a`, `b` and `c`, of the median of their elements into `b`.
-fn median3<T, r>(s: &mut Slice<T> in r, a: usize, b: usize, c: usize, less: fn(&T, &T) -> Bool) {
+fn median3<T>(s: &mut [T], a: usize, b: usize, c: usize, less: fn(&T, &T) -> Bool) {
     if lt(&*s, b, a, less) { exchange(&mut *s, a, b) };
     if lt(&*s, c, b, less) {
         exchange(&mut *s, b, c);
@@ -974,7 +947,7 @@ fn median3<T, r>(s: &mut Slice<T> in r, a: usize, b: usize, c: usize, less: fn(&
 
 // Moves the pivot of `lo..hi` (more than `INSERT` elements) to `lo`: the median of the first,
 // middle and last elements, or of three such medians above `NINTHER`.
-fn choose_pivot<T, r>(s: &mut Slice<T> in r, lo: usize, hi: usize, less: fn(&T, &T) -> Bool) {
+fn choose_pivot<T>(s: &mut [T], lo: usize, hi: usize, less: fn(&T, &T) -> Bool) {
     let w = hi -% lo;
     let mid = lo +% w / 2usize;
     let last = hi -% 1;
@@ -992,20 +965,20 @@ fn choose_pivot<T, r>(s: &mut Slice<T> in r, lo: usize, hi: usize, less: fn(&T, 
 
 // Partitions `lo + 1..hi` around the pivot at `lo`, those `less` puts before it first, then
 // moves the pivot between the two parts and answers its index.
-fn partition<T, r>(s: &mut Slice<T> in r, lo: usize, hi: usize, less: fn(&T, &T) -> Bool) -> usize {
+fn partition<T>(s: &mut [T], lo: usize, hi: usize, less: fn(&T, &T) -> Bool) -> usize {
     let i = lo +% 1;
     let j = hi;
     // `lo + 1..i` holds elements before the pivot, `j..hi` the others.
     for _step in 0..hi -% lo {
         for _t in 0..j -% i {
             if !(i < s.len && lo < s.len) { break };
-            if !less(get_ref(&*s, i), get_ref(&*s, lo)) { break };
+            if !less(index_ref(&*s, i), index_ref(&*s, lo)) { break };
             i +%= 1;
         };
         for _t in 0..j -% i {
             let q = j -% 1;
             if !(q < s.len && lo < s.len) { break };
-            if less(get_ref(&*s, q), get_ref(&*s, lo)) { break };
+            if less(index_ref(&*s, q), index_ref(&*s, lo)) { break };
             j -%= 1;
         };
         if i >= j { break };
@@ -1021,24 +994,19 @@ fn partition<T, r>(s: &mut Slice<T> in r, lo: usize, hi: usize, less: fn(&T, &T)
 
 // Moves the elements of `lo..hi` that the pivot at `lo` is not before (those equal to it, the
 // range holding none before it) to the front and answers where the rest begins.
-fn partition_equal<T, r>(
-    s: &mut Slice<T> in r,
-    lo: usize,
-    hi: usize,
-    less: fn(&T, &T) -> Bool,
-) -> usize {
+fn partition_equal<T>(s: &mut [T], lo: usize, hi: usize, less: fn(&T, &T) -> Bool) -> usize {
     let i = lo +% 1;
     let j = hi;
     for _step in 0..hi -% lo {
         for _t in 0..j -% i {
             if !(i < s.len && lo < s.len) { break };
-            if less(get_ref(&*s, lo), get_ref(&*s, i)) { break };
+            if less(index_ref(&*s, lo), index_ref(&*s, i)) { break };
             i +%= 1;
         };
         for _t in 0..j -% i {
             let q = j -% 1;
             if !(q < s.len && lo < s.len) { break };
-            if !less(get_ref(&*s, lo), get_ref(&*s, q)) { break };
+            if !less(index_ref(&*s, lo), index_ref(&*s, q)) { break };
             j -%= 1;
         };
         if i >= j { break };
@@ -1050,7 +1018,7 @@ fn partition_equal<T, r>(
 }
 
 // Heapsorts `lo..hi`: a max-heap built bottom-up, then its root moved behind it one at a time.
-fn heapsort<T, r>(s: &mut Slice<T> in r, lo: usize, hi: usize, less: fn(&T, &T) -> Bool) {
+fn heapsort<T>(s: &mut [T], lo: usize, hi: usize, less: fn(&T, &T) -> Bool) {
     let n = hi -% lo;
     for t in 0..n / 2usize { sift_down(&mut *s, lo, n, n / 2usize -% 1 -% t, less) };
     for t in 0..n {
@@ -1061,13 +1029,7 @@ fn heapsort<T, r>(s: &mut Slice<T> in r, lo: usize, hi: usize, less: fn(&T, &T) 
 }
 
 // Moves heap element `root` of the heap of `n` elements from `base` down to its place.
-fn sift_down<T, r>(
-    s: &mut Slice<T> in r,
-    base: usize,
-    n: usize,
-    root: usize,
-    less: fn(&T, &T) -> Bool,
-) {
+fn sift_down<T>(s: &mut [T], base: usize, n: usize, root: usize, less: fn(&T, &T) -> Bool) {
     let i = root;
     for _step in 0..64usize {
         let c = i *% 2usize +% 1;
@@ -1083,40 +1045,37 @@ fn sift_down<T, r>(
 /// every element before it at most it and every one after it at least it by `less` (Rust's
 /// `select_nth_unstable_by`), and answers it; `k` must be below `s.len`. An introselect: O(n)
 /// calls of `less` expected, O(n log n) at worst, no allocation.
-pub fn select_nth_unstable_by<T, r>(
-    s: &mut Slice<T> in r,
+pub fn select_nth_unstable_by<T>(
+    s: &mut [T],
     k: usize,
     less: fn(&T, &T) -> Bool,
 ) -> &{s} mut T requires k < s.len {
     let n = s.len;
     introsort(&mut *s, 0usize, n, k, less);
-    get_mut(&mut *s, k)
+    index_mut(&mut *s, k)
 }
 
 /// [`select_nth_unstable_by`] by `Ord`.
-pub fn select_nth_unstable<T: Ord, r>(
-    s: &mut Slice<T> in r,
-    k: usize,
-) -> &{s} mut T requires k < s.len {
+pub fn select_nth_unstable<T: Ord>(s: &mut [T], k: usize) -> &{s} mut T requires k < s.len {
     let n = s.len;
     introsort(&mut *s, 0usize, n, k, |a: &T, b: &T| a.cmp(b).is_lt());
-    get_mut(&mut *s, k)
+    index_mut(&mut *s, k)
 }
 
 /// [`select_nth_unstable_by`] comparing the keys `key` gives the elements.
-pub fn select_nth_unstable_by_key<T, K: Ord + forget, r>(
-    s: &mut Slice<T> in r,
+pub fn select_nth_unstable_by_key<T, K: Ord + forget>(
+    s: &mut [T],
     k: usize,
     key: fn(&T) -> K,
 ) -> &{s} mut T requires k < s.len {
     let n = s.len;
     introsort(&mut *s, 0usize, n, k, |a: &T, b: &T| key(a).cmp(&key(b)).is_lt());
-    get_mut(&mut *s, k)
+    index_mut(&mut *s, k)
 }
 
 /// [`select_nth_unstable_by`], or a `panic` when `k` is not below `s.len`.
-pub fn select_nth_unstable_by_checked<T, r>(
-    s: &mut Slice<T> in r,
+pub fn select_nth_unstable_by_checked<T>(
+    s: &mut [T],
     k: usize,
     less: fn(&T, &T) -> Bool,
 ) -> &{s} mut T with Panic {panic: raise} {
@@ -1124,15 +1083,15 @@ pub fn select_nth_unstable_by_checked<T, r>(
 }
 
 /// [`select_nth_unstable`], or a `panic` when `k` is not below `s.len`.
-pub fn select_nth_unstable_checked<T: Ord, r>(s: &mut Slice<T> in r, k: usize) -> &{s} mut T with
+pub fn select_nth_unstable_checked<T: Ord>(s: &mut [T], k: usize) -> &{s} mut T with
     Panic {panic: raise},
 {
     if k < s.len { select_nth_unstable(&mut *s, k) } else { panic_bounds(k, s.len) }
 }
 
 /// [`select_nth_unstable_by_key`], or a `panic` when `k` is not below `s.len`.
-pub fn select_nth_unstable_by_key_checked<T, K: Ord + forget, r>(
-    s: &mut Slice<T> in r,
+pub fn select_nth_unstable_by_key_checked<T, K: Ord + forget>(
+    s: &mut [T],
     k: usize,
     key: fn(&T) -> K,
 ) -> &{s} mut T with Panic {panic: raise} {
@@ -1141,27 +1100,27 @@ pub fn select_nth_unstable_by_key_checked<T, K: Ord + forget, r>(
 
 /// An iterator over the views `s[0..n]`, `s[n..2n]`, …, the last shorter when `n` does not
 /// divide `s.len` (Rust's `chunks`); `n` must be above 0. Each view borrows the slice.
-pub fn chunks<T>(s: &Slice<T>, n: usize) -> Chunks<T> requires 0usize < n {
+pub fn chunks<T>(s: &[T], n: usize) -> Chunks<T> requires 0usize < n {
     Chunks { s, n, lo: 0usize, hi: s.len }
 }
 
 /// [`chunks`], or a `panic` when `n` is 0.
-pub fn chunks_checked<T>(s: &Slice<T>, n: usize) -> Chunks<T> with Panic {panic: raise} {
+pub fn chunks_checked<T>(s: &[T], n: usize) -> Chunks<T> with Panic {panic: raise} {
     if 0usize < n { chunks(s, n) } else { panic("chunk size is 0") }
 }
 
 /// The iterator `chunks` returns: views of `n` elements, the last of what remains.
 pub struct Chunks<T>: forget {
-    s: &Slice<T>,
+    s: &[T],
     n: usize,
     lo: usize,
     hi: usize,
 }
 
 impl<T> Iterator for Chunks<T> {
-    type Item = &Slice<T>;
+    type Item = &[T];
 
-    fn next(&mut self) -> Option<&Slice<T>> {
+    fn next(&mut self) -> Option<&[T]> {
         let lo = self.lo;
         let w = self.hi -% lo;
         if lo < self.hi && 0usize < w {
@@ -1176,18 +1135,18 @@ impl<T> Iterator for Chunks<T> {
 
 /// An iterator over the views `s[0..n]`, `s[n..2n]`, … of exactly `n` elements, leaving out the
 /// `s.len % n` at the end (Rust's `chunks_exact`); `n` must be above 0.
-pub fn chunks_exact<T>(s: &Slice<T>, n: usize) -> ChunksExact<T> requires 0usize < n {
+pub fn chunks_exact<T>(s: &[T], n: usize) -> ChunksExact<T> requires 0usize < n {
     ChunksExact { s, n, lo: 0usize, hi: s.len -% s.len % n }
 }
 
 /// [`chunks_exact`], or a `panic` when `n` is 0.
-pub fn chunks_exact_checked<T>(s: &Slice<T>, n: usize) -> ChunksExact<T> with Panic {panic: raise} {
+pub fn chunks_exact_checked<T>(s: &[T], n: usize) -> ChunksExact<T> with Panic {panic: raise} {
     if 0usize < n { chunks_exact(s, n) } else { panic("chunk size is 0") }
 }
 
 /// The iterator `chunks_exact` returns: views of exactly `n` elements.
 pub struct ChunksExact<T>: forget {
-    s: &Slice<T>,
+    s: &[T],
     n: usize,
     lo: usize,
     hi: usize,
@@ -1195,7 +1154,7 @@ pub struct ChunksExact<T>: forget {
 
 impl<T> ChunksExact<T> {
     /// The elements after the last whole chunk, fewer than `n` (Rust's `remainder`).
-    pub fn remainder(&self) -> &Slice<T> {
+    pub fn remainder(&self) -> &[T] {
         let s = self.s;
         let n = self.n;
         let at = if 0usize < n { s.len -% s.len % n } else { s.len };
@@ -1204,9 +1163,9 @@ impl<T> ChunksExact<T> {
 }
 
 impl<T> Iterator for ChunksExact<T> {
-    type Item = &Slice<T>;
+    type Item = &[T];
 
-    fn next(&mut self) -> Option<&Slice<T>> {
+    fn next(&mut self) -> Option<&[T]> {
         let lo = self.lo;
         if lo < self.hi && self.n <= self.hi -% lo {
             let end = lo +% self.n;
@@ -1220,27 +1179,27 @@ impl<T> Iterator for ChunksExact<T> {
 
 /// An iterator over every view of `n` consecutive elements, `s[0..n]`, `s[1..n + 1]`, …, none
 /// when `n` is above `s.len` (Rust's `windows`); `n` must be above 0.
-pub fn windows<T>(s: &Slice<T>, n: usize) -> Windows<T> requires 0usize < n {
+pub fn windows<T>(s: &[T], n: usize) -> Windows<T> requires 0usize < n {
     Windows { s, n, lo: 0usize, end: if n <= s.len { s.len -% n +% 1 } else { 0usize } }
 }
 
 /// [`windows`], or a `panic` when `n` is 0.
-pub fn windows_checked<T>(s: &Slice<T>, n: usize) -> Windows<T> with Panic {panic: raise} {
+pub fn windows_checked<T>(s: &[T], n: usize) -> Windows<T> with Panic {panic: raise} {
     if 0usize < n { windows(s, n) } else { panic("window size is 0") }
 }
 
 /// The iterator `windows` returns: overlapping views of `n` elements.
 pub struct Windows<T>: forget {
-    s: &Slice<T>,
+    s: &[T],
     n: usize,
     lo: usize,
     end: usize,
 }
 
 impl<T> Iterator for Windows<T> {
-    type Item = &Slice<T>;
+    type Item = &[T];
 
-    fn next(&mut self) -> Option<&Slice<T>> {
+    fn next(&mut self) -> Option<&[T]> {
         let lo = self.lo;
         if lo < self.end {
             self.lo = lo +% 1;
@@ -1254,18 +1213,18 @@ impl<T> Iterator for Windows<T> {
 
 /// The elements of each buffer in order, in one new buffer in region `r` (Rust's `concat`):
 /// one allocation, one copy of each. O(total length).
-pub fn concat<T: copy, r>(s: &Slice<Buf<T>>) -> Buf<T> in r with Alloc in r {
+pub fn concat<T: copy, r>(s: &[Buf<T>]) -> Buf<T> in r with Alloc in r {
     let total = 0usize;
     for i in 0..s.len {
         if i < s.len {
-            let b = get_ref(s, i);
+            let b = index_ref(s, i);
             total = total.saturating_add(b.len())
         }
     };
     let out: Buf<T> in r = Buf::with_capacity(total);
     for i in 0..s.len {
         if i < s.len {
-            let b = get_ref(s, i);
+            let b = index_ref(s, i);
             out.extend_from_slice(&b[..])
         }
     };
@@ -1274,11 +1233,11 @@ pub fn concat<T: copy, r>(s: &Slice<Buf<T>>) -> Buf<T> in r with Alloc in r {
 
 /// The elements of each buffer in order with `sep`'s between each two, in one new buffer in
 /// region `r` (Rust's `join`): one allocation. O(total length).
-pub fn join<T: copy, r>(s: &Slice<Buf<T>>, sep: &Slice<T>) -> Buf<T> in r with Alloc in r {
+pub fn join<T: copy, r>(s: &[Buf<T>], sep: &[T]) -> Buf<T> in r with Alloc in r {
     let total = 0usize;
     for i in 0..s.len {
         if i < s.len {
-            let b = get_ref(s, i);
+            let b = index_ref(s, i);
             total = total.saturating_add(b.len()).saturating_add(sep.len)
         }
     };
@@ -1286,7 +1245,7 @@ pub fn join<T: copy, r>(s: &Slice<Buf<T>>, sep: &Slice<T>) -> Buf<T> in r with A
     for i in 0..s.len {
         if 0usize < i { out.extend_from_slice(sep) };
         if i < s.len {
-            let b = get_ref(s, i);
+            let b = index_ref(s, i);
             out.extend_from_slice(&b[..])
         }
     };

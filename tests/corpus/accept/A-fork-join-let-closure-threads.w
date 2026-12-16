@@ -1,7 +1,7 @@
 // corpus.md §5.W.10 A-fork-join-let-closure-threads ✅ R-Spawn: a let-bound closure handed to a scope after another child
 // The second task's writes are checked against the running first task where it is handed on, by element range. A `held` argument is a closure literal (R-Held clause 4), so the let-bound closure is moved into the second task's literal, which calls it; the views it borrows are made before the scope, so they outlive its join.
 use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::get as buf_get, Buf::slice_mut as buf_slice_mut};
-use std::slice::{get_mut as slice_ref_mut};
+use std::slice::{index_mut as slice_ref_mut};
 // --- shared setup ---
 effect Tasks {
     tail op open() -> Group;
@@ -60,7 +60,7 @@ handler Scope[t: Tasks portable migrates cross](g: Group) for Fork shared cross 
 // --- case ---
 //~ OUTCOME value 3
 //~ EVERY value 3
-fn fill(s: &mut Slice[_] Int, x: Int) -> Unit {
+fn fill(s: &mut Slice Int, x: Int) -> Unit {
     let i = 0usize;
     loop {
         if i < s.len {

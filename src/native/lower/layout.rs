@@ -62,6 +62,7 @@ pub(super) fn collect_region_pairs(param: &Ty, arg: &Ty, out: &mut BTreeMap<Stri
             }
         }
         (Ty::Borrow(_, t, _), Ty::Borrow(_, u, _))
+        | (Ty::Slice(t), Ty::Slice(u))
         | (Ty::Atomic(t), Ty::Atomic(u))
         | (Ty::Mutex(t), Ty::Mutex(u))
         | (Ty::Array(_, t), Ty::Array(_, u)) => collect_region_pairs(t, u, out),
@@ -73,8 +74,8 @@ pub(super) fn collect_region_pairs(param: &Ty, arg: &Ty, out: &mut BTreeMap<Stri
     }
 }
 
-/// Whether `ty` is a slice view: an unsized `Slice[r] T`, or a `&Slice[r] T` or `&mut Slice[r] T`
-/// borrow. A view is one `{ptr, len}` value, the layout `&Bytes` uses too.
+/// Whether `ty` is a slice view: an unsized `Slice T`, or a `&Slice T` or `&mut Slice T` borrow.
+/// A view is one `{ptr, len}` value, whatever its element type.
 pub(super) fn is_slice_view(ty: &Ty) -> bool {
     match ty {
         Ty::Slice(..) => true,
@@ -105,8 +106,6 @@ fn mangle_into(ty: &Ty, s: &mut String) {
         Ty::Bool => s.push_str("Bool_"),
         Ty::Char => s.push_str("char_"),
         Ty::Str => s.push_str("Str_"),
-        Ty::Bytes(Some(n)) => _ = write!(s, "Bytes{}_", n.known()),
-        Ty::Bytes(None) => s.push_str("Bytes_"),
         Ty::Never => s.push_str("Never_"),
         Ty::Error => s.push_str("Err_"),
         Ty::Waker => s.push_str("Waker_"),
@@ -159,7 +158,7 @@ fn mangle_into(ty: &Ty, s: &mut String) {
             s.push_str("RRef_");
             mangle_into(t, s);
         }
-        Ty::Slice(_, t) => {
+        Ty::Slice(t) => {
             s.push_str("Slice_");
             mangle_into(t, s);
         }
@@ -535,11 +534,9 @@ impl<'a, 'p> LowerCtx<'a, 'p> {
                 let _ = self.mir_ty(inner, span)?;
                 MirTy::Ptr
             }
-            Ty::Borrow(_, inner, _) if matches!(**inner, Ty::Bytes(None) | Ty::Slice(..)) => {
+            Ty::Borrow(_, inner, _) if matches!(**inner, Ty::Slice(..)) => {
                 MirTy::Struct(LayoutId::VIEW)
             }
-            Ty::Bytes(Some(n)) => MirTy::Bytes(n.known()),
-            Ty::Bytes(None) => return Err(outside("unsized `Bytes`", span)),
             Ty::Slice(..) => return Err(outside("unsized `Slice`", span)),
             Ty::Borrow(_, inner, _) | Ty::RRef(_, inner) | Ty::Ptr(_, inner) => {
                 let _ = self.mir_ty(inner, span)?;
@@ -594,6 +591,10 @@ impl<'a, 'p> LowerCtx<'a, 'p> {
             Ty::Float(ft) => MirTy::Float(*ft),
             // W-Type bounds a vector to `SIMD_MAX_BYTES`, so its lane count fits.
             Ty::Simd(n, lane) => MirTy::Simd(n.known() as u32, *lane),
+            // A byte array is a `MirTy::Bytes` (ruling 4 of decision 14974): laid out as an
+            // array of `u8` (`Index::layout`), its locals, `byval` copies and frame fields
+            // 16-aligned for the allocators carved from them (`mir::BYTES_ALIGN`).
+            Ty::Array(n, t) if **t == Ty::Fixed(IntTy::U8) => MirTy::Bytes(n.known()),
             // W-Type bounds the length to `BYTES_MAX`.
             Ty::Array(n, t) => {
                 let elem = self.mir_ty(t, span)?;

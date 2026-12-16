@@ -1,6 +1,7 @@
 //! A slice pattern's node (`pattern::Tree::Slice`, surface.md §5 "Patterns"): the view held in a
 //! local, its length in another, the length tested, and each class's elements and rests read by
-//! the proved built-ins whose entry facts the test entails, so no `Panic` is needed.
+//! the proved built-ins whose entry facts the test entails, so no `Panic` is needed. A byte
+//! view's length, rests and the bytes no binder takes are read by the byte built-ins.
 
 use super::*;
 use crate::surface::lower::pattern::{SliceLen, SliceStep};
@@ -12,7 +13,7 @@ type Branch<'t> = (Option<(BinOp, usize)>, Option<SliceLen>, &'t pattern::Tree);
 
 /// The view a slice node takes apart: what it is read as (a local holding it, or the
 /// scrutinee's own place), its type, the surface name of the local holding its length, its
-/// element type, and whether it is a byte view and a `&mut` one.
+/// element type, and whether it is a byte view (`&[u8]`) and a `&mut` one.
 struct SliceView {
     view: ast::Expr,
     view_ty: ITy,
@@ -23,12 +24,13 @@ struct SliceView {
 }
 
 impl SliceView {
-    /// The view as an argument: itself when shared, and a byte view always (a byte built-in
-    /// takes the `&mut` view itself, so the length fact names what `slice_mut` is given, as
-    /// `w.len()` then `&mut w[2..n]` does); else reborrowed, `&mut *v` when `mutable`.
-    fn arg(&self, mutable: bool, span: Span) -> ast::Expr {
+    /// The view as an argument: itself when shared, and a byte view to a byte built-in
+    /// (`builtin`) always (one takes the `&mut` view itself, so the length fact names what
+    /// `slice_mut` is given, as `w.len()` then `&mut w[2..n]` does); else reborrowed,
+    /// `&mut *v` when `mutable`.
+    fn arg(&self, mutable: bool, builtin: bool, span: Span) -> ast::Expr {
         let v = self.view.clone();
-        if !self.mutable || self.bytes {
+        if !self.mutable || self.bytes && builtin {
             return v;
         }
         let deref = ast::Expr {
@@ -82,9 +84,6 @@ impl BodyLowerer<'_> {
         let Some((view_e, view_ty, elem, bytes, mutable)) = self.slice_view(occ, span, em) else {
             return self.error_node(span);
         };
-        if bytes {
-            self.refuse_byte_binders(occ, cases.iter().map(|(_, t)| t).chain(var.map(|v| &*v.1)));
-        }
         self.push_scope();
         let usize_ty = ITy::Fixed(IntTy::Usize);
         let mut stmts = Vec::new();
@@ -127,7 +126,7 @@ impl BodyLowerer<'_> {
         let len_ast = match bytes {
             true => Self::prim_ast(
                 ast::Prim::Proved(Builtin::Bytes(BytesOp::Len)),
-                vec![sv.arg(false, span)],
+                vec![sv.arg(false, true, span)],
                 span,
             ),
             false => ast::Expr {
@@ -202,8 +201,7 @@ impl BodyLowerer<'_> {
     ) -> Option<(Expr, ITy, ITy, bool, bool)> {
         let ty = self.infer.shallow_resolve(&em.occs[occ].ty).clone();
         let unsized_view = |s: &Self, t: &ITy| match s.infer.shallow_resolve(t) {
-            ITy::Slice(_, e) => Some(((**e).clone(), false)),
-            ITy::Bytes(None) => Some((ITy::Fixed(IntTy::U8), true)),
+            ITy::Slice(e) => Some(((**e).clone(), s.infer.shallow_resolve(e).is_u8())),
             _ => None,
         };
         if let Some(m) = em.lent(occ)
@@ -228,9 +226,6 @@ impl BodyLowerer<'_> {
                             scrutinee where it is bound, `let w: &[u8] = …;` or a closure's \
                             parameter `|w: &[u8]|`"
                 .to_string(),
-            ITy::Bytes(Some(_)) => "a slice pattern takes apart a view, and a byte array is \
-                                    matched through one: `match &b[..] { [b'a', rest @ ..] => … }`"
-                .to_string(),
             ITy::Named(n, ..) if n == super::super::types::BUF => format!(
                 "a slice pattern where `{shown}` is matched: match a view of it, \
                  `match &v[..] {{ [first, ..] => … }}`"
@@ -241,34 +236,9 @@ impl BodyLowerer<'_> {
         None
     }
 
-    /// Reports each binder of a byte view's element in `trees` (`S-Match`): this version binds
-    /// none, so that `&u8`, Rust's binding of one, comes with the byte view's fold, unchanged.
-    fn refuse_byte_binders<'t>(
-        &mut self,
-        occ: &Occ,
-        trees: impl Iterator<Item = &'t pattern::Tree>,
-    ) {
-        let elem = |s: u32| !matches!(SliceStep::of(s), SliceStep::Rest(..));
-        let mut seen: Vec<Span> = Vec::new();
-        for t in trees {
-            for b in pattern::binders_below(t, occ, &elem) {
-                if seen.contains(&b.span) {
-                    continue;
-                }
-                seen.push(b.span);
-                let msg = format!(
-                    "`{}` would bind an element of a byte view, which no pattern binds in this \
-                     version: write the element as a literal (`b'*'`) or `_`, bind the elements \
-                     after it with `rest @ ..`, and read a byte as `w[i]`",
-                    b.name
-                );
-                self.err(SRule::Match, b.span, msg);
-            }
-        }
-    }
-
     /// One class of the slice at `occ` (`len`): a block that holds, in a local each, every
-    /// element and rest `then` reads (`get_ref`/`get_mut` of `std::slice`, or `byte_at`, at an
+    /// element and rest `then` reads (`index_ref`/`index_mut` of `std::slice`, or for a byte no
+    /// binder takes `byte_at`, at an
     /// index from the start or `__pL - j` from the end; `range`/`range_mut`, or `slice`/
     /// `slice_mut`, from `k` to the length less `m`), each element reached as a borrowing
     /// `match` reaches one, then `then`. Of a `&mut` view, whose borrows of two arms may overlap
@@ -299,54 +269,59 @@ impl BodyLowerer<'_> {
         // tests reading a copy; else (`Some(x)`, `[a, _]`) where the class is read, its
         // binders borrowing through it, as is a tested non-`copy` element. These come last,
         // after the shared reads of the others.
-        let mut steps: Vec<(u32, Occ, bool)> = pattern::steps_below(then, occ, true)
+        let mut steps: Vec<(u32, Occ, bool, bool)> = pattern::steps_below(then, occ, true)
             .into_iter()
             .map(|step| {
                 let mut child = occ.clone();
                 child.push(step);
                 let elem = !matches!(SliceStep::of(step), SliceStep::Rest(..));
                 let eager = sv.mutable
-                    && !sv.bytes
                     && elem
                     && ((pattern::binds_under(then, &child)
                         && !(copy_elem && pattern::binds_through_fields(then, &child)))
                         || (tested.contains(&step) && !copy_elem));
-                (step, child, eager)
+                // A byte only tested is read by value; one a binder takes is borrowed (`&u8`).
+                let byte = sv.bytes && elem && !pattern::binds_at(then, &child);
+                (step, child, eager && !byte, byte)
             })
             .collect();
-        steps.sort_by_key(|&(_, _, eager)| eager);
-        for (step, child, eager) in steps {
+        steps.sort_by_key(|&(_, _, eager, _)| eager);
+        for (step, child, eager, byte) in steps {
             let index = match SliceStep::of(step) {
                 SliceStep::Elem(i) => Some(usize_ast(i as usize, span)),
                 SliceStep::FromEnd(j) => Some(minus(sv.len(span), j, span)),
                 SliceStep::Rest(..) => None,
             };
             let elem_call = |f: &'static str, mutable: bool, index: ast::Expr| {
-                Self::prim_ast(ast::Prim::Std(f), vec![sv.arg(mutable, span), index], span)
+                Self::prim_ast(
+                    ast::Prim::Std(f),
+                    vec![sv.arg(mutable, false, span), index],
+                    span,
+                )
             };
             // The part's expression, its type (`None`: the expression's), its borrow, and the
             // expressions each binder borrows it by afresh, and a guard sees it by (a `&mut`
             // view's).
             let (init, state_ty, lent, lazy) = match (SliceStep::of(step), index) {
-                (_, Some(index)) if sv.bytes => {
+                (_, Some(index)) if byte => {
                     let at = ast::Prim::Proved(Builtin::Bytes(BytesOp::At));
-                    let e = Self::prim_ast(at, vec![sv.arg(false, span), index], span);
+                    let e = Self::prim_ast(at, vec![sv.arg(false, true, span), index], span);
                     (Some(e), Some(sv.elem.clone()), None, None)
                 }
                 (_, Some(index)) if !sv.mutable => {
-                    let e = elem_call("get_ref__std__slice", false, index);
+                    let e = elem_call("index_ref__std__slice", false, index);
                     (Some(e), Some(sv.elem.clone()), Some(lend), None)
                 }
                 (_, Some(index)) if !eager => {
                     let value = (tested.contains(&step))
-                        .then(|| elem_call("get__std__slice", false, index.clone()));
+                        .then(|| elem_call("index__std__slice", false, index.clone()));
                     let lent = value.is_none().then_some(lend);
-                    let shared = elem_call("get_ref__std__slice", false, index.clone());
-                    let e = elem_call("get_mut__std__slice", true, index);
+                    let shared = elem_call("index_ref__std__slice", false, index.clone());
+                    let e = elem_call("index_mut__std__slice", true, index);
                     (value, Some(sv.elem.clone()), lent, Some((e, shared)))
                 }
                 (_, Some(index)) => {
-                    let e = elem_call("get_mut__std__slice", true, index);
+                    let e = elem_call("index_mut__std__slice", true, index);
                     (Some(e), Some(sv.elem.clone()), Some(lend), None)
                 }
                 (SliceStep::Rest(k, m), None) => {
@@ -362,7 +337,7 @@ impl BodyLowerer<'_> {
                             (false, false) => ast::Prim::Std("range__std__slice"),
                             (false, true) => ast::Prim::Std("range_mut__std__slice"),
                         };
-                        let args = vec![sv.arg(mutable, span), lo.clone(), hi.clone()];
+                        let args = vec![sv.arg(mutable, sv.bytes, span), lo.clone(), hi.clone()];
                         Self::prim_ast(callee, args, span)
                     };
                     match sv.mutable {

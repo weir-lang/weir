@@ -1,8 +1,8 @@
 // corpus.md §5.W.4 R-buf-replace-arena-heap-box ❌ R-TypeBound: `buf_replace` and `slice_replace` put heap boxes in an arena `Buf`
-// Every prelude function that writes an element into a `Buf`'s storage carries the obligation, its bound written or not: each writes its `T` into raw storage in `a` (decision 618).
+// A mutable view exposes its slots for writes at `buf_slice_mut`, before the view loses the identity of the allocator that must reclaim those slots (R-TypeBound clauses 9–10, decision 14974).
 //~ ERROR R-TypeBound @15
 //~ ERROR R-TypeBound @17
-//~ ERROR R-TypeBound @20
+//~ ERROR R-TypeBound @19
 //~ UNCHECKED violation ambient
 use std::buf::{Buf::with_capacity as buf_with_capacity, Buf::push_within_capacity as buf_push_within_capacity, Buf::replace_at as buf_replace, Buf::slice_mut as buf_slice_mut};
 use std::slice::{replace_at as slice_replace};

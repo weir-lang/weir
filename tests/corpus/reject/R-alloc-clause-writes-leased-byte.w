@@ -3,7 +3,7 @@
 //~ ERROR W-Type @16
 //~ UNCHECKED violation raw
 use std::alloc::{bump_alloc};
-handler Bad(mut buf: &mut Bytes, mut used: usize) for Alloc {
+handler Bad(mut buf: &mut Slice u8, mut used: usize) for Alloc {
     tail alloc(l: Layout) {
         let base = unsafe { bytes_storage(&mut *self.buf) };
         if self.used > 16usize { unsafe { ptr_write(ptr_offset(base, 16usize), 9u8) } } else { () };
@@ -14,8 +14,8 @@ handler Bad(mut buf: &mut Bytes, mut used: usize) for Alloc {
 }
 fn main() -> Int {
     let bad: Bool = 1;
-    let b = bytes_new(64);
-    with o = Bad(&mut b, 16usize) {
+    let b = array_repeat(0u8, 64);
+    with o = Bad(array_view_mut(&mut b), 16usize) {
         let x = alloc_raw<u8>[o](8usize);
         let y = alloc_raw<u8>[o](8usize);
         1

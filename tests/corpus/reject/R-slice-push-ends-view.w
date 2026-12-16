@@ -3,7 +3,7 @@
 //~ ERROR R-Escape @14
 //~ UNCHECKED violation raw
 use std::buf::{Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::slice as buf_slice};
-use std::slice::{get as slice_get};
+use std::slice::{index as slice_get};
 fn main[a: Alloc, f: Free]() -> Int {
     let v = buf_with_capacity<Int>[a](2usize);
     buf_push<Int>[a](&mut v, 1);

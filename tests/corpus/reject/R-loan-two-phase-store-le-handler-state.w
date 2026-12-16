@@ -3,13 +3,13 @@
 //~ ERROR R-Loan @10
 //~ UNCHECKED violation frozen-referent
 effect Put { tail op put() -> u32; }
-handler H[p: Panic](mut b: Bytes[4], c: Bytes[4]) for Put {
+handler H[p: Panic](mut b: Array[4] u8, c: Array[4] u8) for Put {
     tail put() {
         let w = &self.c;
-        store_le<u32>[p](&mut self.b, 0usize, { w = &self.b; 7u32 });
-        load_le<u32>(w, 0usize)
+        store_le<u32>[p](array_view_mut(&mut self.b), 0usize, { w = &self.b; 7u32 });
+        load_le<u32>(array_view(w), 0usize)
     }
 }
 fn main[p: Panic]() -> u32 {
-    with t = H[p](bytes_new(4), bytes_new(4)) { t.put() }
+    with t = H[p](array_repeat(0u8, 4), array_repeat(0u8, 4)) { t.put() }
 }

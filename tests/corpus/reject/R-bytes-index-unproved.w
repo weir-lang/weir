@@ -4,7 +4,7 @@
 //~ ERROR R-EntryFact @8
 //~ UNCHECKED violation fact
 fn main() -> Int {
-    let b: Bytes[4] = bytes_new(4);
-    let v = byte_at(&b, 4);
+    let b: Array[4] u8 = array_repeat(0u8, 4);
+    let v = byte_at(array_view(&b), 4);
     if v == 0u8 { 1 } else { 0 }
 }

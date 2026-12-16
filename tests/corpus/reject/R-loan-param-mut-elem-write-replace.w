@@ -3,7 +3,7 @@
 //~ ERROR R-Loan @10
 //~ ERROR R-Loan @11
 //~ UNCHECKED violation frozen-referent
-use std::slice::{get_mut as elem_mut};
+use std::slice::{index_mut as elem_mut};
 fn f(r: &mut Array[2] Int) -> Int {
     let e = elem_mut<Int>(array_view_mut(r), 0usize);
     let v = &r;

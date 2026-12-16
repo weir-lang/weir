@@ -453,7 +453,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             (PathStep::Field(f), ObjKind::Struct(s)) => self.struct_field(s, f),
             (PathStep::Content, ObjKind::Rc(_) | ObjKind::Cell) => Ok(0),
             // An element place is made only for an index the built-in found in range.
-            (PathStep::Elem(i), ObjKind::Array(..)) if i < obj.fields.len() => Ok(i),
+            (PathStep::Elem(i), ObjKind::Array(..)) if i < obj.arity() => Ok(i),
             (step, kind) => ill(format!("`{}` has no field `{step}`", kind.name())),
         }
     }
@@ -469,36 +469,32 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         match s {
             Slot::Cell(c) => self.cells[c].val.as_ref(),
             // A whole replacement visits the slots of both layouts (`replace_whole`): a field
-            // the old variant lacks holds nothing yet.
-            Slot::Field(o, i) => self.objs[o].fields.get(i).and_then(Option::as_ref),
+            // the old variant lacks holds nothing yet. An array's element is its store's.
+            Slot::Field(o, i) => self.objs[o].elem(i),
             Slot::Inst(i, j) => self.insts[i].fields[j].1.as_ref(),
             Slot::Raw(a, k) => match self.raw[a].elems {
                 // A slot of an array's view is the array's element (`array_view`).
-                Some(o) => self.objs[o].fields.get(k).and_then(Option::as_ref),
+                Some(o) => self.objs[o].elem(k),
                 None => self.raw[a].slot(k),
             },
-            Slot::Whole(_) | Slot::Span(..) | Slot::RawSlice(..) | Slot::Len(_) => None,
+            Slot::Whole(_) | Slot::RawSlice(..) | Slot::Len(_) => None,
         }
     }
 
     /// Sets slot `s` to `v` (uninitialised for `None`), returning what it held.
     pub(super) fn set_slot(&mut self, s: Slot, v: Option<Value<'p>>) -> Option<Value<'p>> {
-        let at = match s {
-            Slot::Cell(c) => &mut self.cells[c].val,
-            Slot::Field(o, i) => &mut self.objs[o].fields[i],
-            Slot::Inst(i, j) => &mut self.insts[i].fields[j].1,
+        let old = match s {
+            Slot::Cell(c) => std::mem::replace(&mut self.cells[c].val, v),
+            Slot::Field(o, i) => self.objs[o].set_elem(i, v),
+            Slot::Inst(i, j) => std::mem::replace(&mut self.insts[i].fields[j].1, v),
             Slot::Raw(a, k) => match self.raw[a].elems {
-                Some(o) => &mut self.objs[o].fields[k],
-                None => {
-                    let old = self.raw[a].set(k, v);
-                    return self.stored(s, old);
-                }
+                Some(o) => self.objs[o].set_elem(k, v),
+                None => self.raw[a].set(k, v),
             },
-            Slot::Whole(_) | Slot::Span(..) | Slot::RawSlice(..) | Slot::Len(_) => {
-                panic!("a whole object, byte span or slice view is not assignable")
+            Slot::Whole(_) | Slot::RawSlice(..) | Slot::Len(_) => {
+                panic!("a whole object or slice view is not assignable")
             }
         };
-        let old = std::mem::replace(at, v);
         self.stored(s, old)
     }
 
@@ -539,6 +535,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         let deeper = self.walk_open_in(&p, &mut zone)?.1;
         let p = deeper.unwrap_or(p);
         let a = self.access_in(&p, write, zone);
+        self.note_lent_at(&p, write);
         Ok(Value::Ref(Rc::new(p), a))
     }
 
@@ -613,14 +610,6 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                         (Slot::Field(o, self.field_index(o, f)?), rest)
                     }
                 }
-            }
-            Root::Span(o, off, len) => {
-                if !p.path.is_empty() {
-                    return ill("a byte span has no fields");
-                }
-                // Its bytes are its object's: a write of any of them stamps it (`stamp_bytes`).
-                self.frozen(since, self.objs[o].inner, p.root);
-                return Ok((Slot::Span(o, off, len), None));
             }
             Root::RawSlice(a, k, n) => {
                 // A view is metadata: its `len` is a `usize`, and its elements are reached
@@ -755,7 +744,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
     /// from a pointer read past one is (`Value::Ptr::past`, `Past::Handle`).
     fn handle_root(&self, r: Root) -> bool {
         match r {
-            Root::Cell(_) | Root::Span(..) => false,
+            Root::Cell(_) => false,
             Root::Raw(a, _) | Root::RawSlice(a, ..) => {
                 (self.raw[a].elems).is_some_and(|o| self.handle_root(Root::Obj(o)))
             }
@@ -791,14 +780,25 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         if since.is_none_or(|t| seen <= t) || self.frozen.borrow().is_some() {
             return;
         }
-        let what = match root {
-            Root::Cell(c) => format!("`{}`", self.cells[c].name),
-            Root::Obj(o) | Root::Span(o, ..) => format!("a `{}`", self.ty(o)),
-            Root::Inst(i) => format!("the state of a `{}` handler", self.insts.peek(i).effect),
-            Root::Raw(..) | Root::RawSlice(..) => "a raw slot".into(),
+        // A view of an array (`array_view`, a byte view of one) is safe code's: its hit is the
+        // checker's obligation.
+        let elems = match root {
+            Root::RawSlice(a, ..) => self.raw[a].elems,
+            _ => None,
+        };
+        let what = match (root, elems) {
+            (_, Some(o)) | (Root::Obj(o), _) => match self.objs[o].kind {
+                ObjKind::Array(..) => "an array".to_string(),
+                _ => format!("a `{}`", self.ty(o)),
+            },
+            (Root::Cell(c), _) => format!("`{}`", self.cells[c].name),
+            (Root::Inst(i), _) => {
+                format!("the state of a `{}` handler", self.insts.peek(i).effect)
+            }
+            (Root::Raw(..) | Root::RawSlice(..), _) => "a raw slot".into(),
         };
         *self.frozen.borrow_mut() = Some(FrozenHit {
-            raw: matches!(root, Root::Raw(..) | Root::RawSlice(..)),
+            raw: elems.is_none() && matches!(root, Root::Raw(..) | Root::RawSlice(..)),
             detail: format!("a shared borrow is used after {what}, which it freezes, was written"),
             span: self.span,
             trace: self.trace.len(),
@@ -822,8 +822,18 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
     }
 
     /// The write stamp of slot `s` itself (`stamp_write`); of an object whole, of anything in it.
+    /// An array's elements unrecorded (`Obj::lent`) are each its latest write before they were
+    /// lent, or its `inner` while none of them is.
     fn slot_stamp(&self, s: Slot) -> u64 {
-        let field = |o: Id, i: usize| self.objs[o].stamps.get(i).copied().unwrap_or(0);
+        let field = |o: Id, i: usize| {
+            let obj = &self.objs[o];
+            match (obj.stamps.get(i), obj.kind, obj.lent) {
+                (Some(&t), ..) => t,
+                (None, ObjKind::Array(..), Some(floor)) if obj.stamps.is_empty() => floor,
+                (None, ObjKind::Array(..), None) => obj.inner,
+                (None, ..) => 0,
+            }
+        };
         match s {
             Slot::Cell(c) => self.cells[c].stamp,
             Slot::Field(o, i) => field(o, i),
@@ -833,7 +843,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 None => self.raw[a].stamps.get(&k).copied().unwrap_or(0),
             },
             Slot::Inst(i, j) => self.insts[i].stamps.get(j).copied().unwrap_or(0),
-            Slot::Span(..) | Slot::RawSlice(..) | Slot::Len(_) => 0,
+            Slot::RawSlice(..) | Slot::Len(_) => 0,
         }
     }
 
@@ -869,8 +879,10 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             Root::Obj(o) => {
                 self.objs[o].inner = t;
                 let Some((&f, rest)) = p.path.split_first() else {
-                    let n = self.objs[o].fields.len();
-                    self.objs[o].stamps = vec![t; n];
+                    let obj = &mut self.objs[o];
+                    if !matches!(obj.kind, ObjKind::Array(..)) || obj.lent.is_some() {
+                        obj.stamps = vec![t; obj.arity()];
+                    }
                     return Ok(());
                 };
                 (Slot::Field(o, self.field_index(o, f)?), rest)
@@ -881,7 +893,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 };
                 (Slot::Inst(i, self.inst_field(i, f)?), rest)
             }
-            Root::Span(..) | Root::RawSlice(..) => return Ok(()),
+            Root::RawSlice(..) => return Ok(()),
         };
         for &f in rest {
             let Some(&Value::Obj(o)) = self.slot_val(slot) else {
@@ -910,10 +922,18 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             }
             _ => return Ok(()),
         };
-        let n = self.objs[o].fields.len();
-        let stamps = &mut self.objs[o].stamps;
+        let obj = &mut self.objs[o];
+        let n = obj.arity();
+        // An array's elements are recorded one by one once a shared borrow below it is made,
+        // the ones unwritten since at its latest write before (`slot_stamp`).
+        let fill = match (obj.kind, obj.lent) {
+            (ObjKind::Array(..), None) => return Ok(()),
+            (ObjKind::Array(..), Some(floor)) => floor,
+            _ => 0,
+        };
+        let stamps = &mut obj.stamps;
         if stamps.len() < n {
-            stamps.resize(n, 0);
+            stamps.resize(n, fill);
         }
         stamps[i] = t;
         Ok(())
@@ -937,16 +957,44 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         )
     }
 
-    /// Frozen-referent: records a write of bytes of `Bytes` object `o`, held at `home` when
-    /// known (`span_mut_arg`): of the object, which a walk ending at a span of it checks, and of
-    /// its home as `stamp_write` records a write there.
-    pub(super) fn stamp_bytes(&mut self, o: Id, home: Option<Place<'p>>) -> R<()> {
-        let Some(h) = home else {
-            return self.stamp_write(&Place::at(Root::Obj(o)));
-        };
-        self.stamp_write(&h)?;
-        self.objs[o].inner = self.stamp;
+    /// Frozen-referent: records a write of elements `off .. off + n` of array `o` (a byte
+    /// built-in's or the device's) at one stamp, as `stamp_write` records one element's where
+    /// the array is held (`home`), each element too once they are recorded (`Obj::lent`).
+    pub(super) fn stamp_elems(&mut self, o: Id, off: usize, n: usize) -> R<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        let at = self.home(o).unwrap_or_else(|| Place::at(Root::Obj(o)));
+        self.stamp_write(&at.with(PathStep::Elem(off)))?;
+        let (t, obj) = (self.stamp, &mut self.objs[o]);
+        if !obj.stamps.is_empty() {
+            obj.stamps[off + 1..off + n].fill(t);
+        }
         Ok(())
+    }
+
+    /// A borrow of place `p`, a resolved one, was made, `write` or shared: an array it lies
+    /// below whole, through its view or an element step, is lent (`note_lent`).
+    pub(super) fn note_lent_at(&mut self, p: &Place<'p>, write: bool) {
+        if write {
+            return;
+        }
+        let o = match p.root {
+            Root::Raw(a, _) | Root::RawSlice(a, ..) => self.raw[a].elems,
+            Root::Obj(o) if matches!(p.path.first(), Some(PathStep::Elem(_))) => Some(o),
+            _ => (p.path.iter().position(|s| matches!(s, PathStep::Elem(_)))).and_then(|k| {
+                let prefix = Place {
+                    root: p.root,
+                    path: p.path[..k].to_vec(),
+                    via: p.via,
+                };
+                let (s, _) = self.walk(&prefix).ok()?;
+                self.slot_val(s).and_then(Value::object)
+            }),
+        };
+        if let Some(o) = o {
+            self.note_lent(o, write);
+        }
     }
 
     /// Records `at`, a place `resolve` gave, as where object `o` is held in place, when a view
@@ -1063,27 +1111,25 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             ObjKind::Variant(e, _) => {
                 e.copy && (obj.fields.iter().flatten()).all(|v| self.copyable(v))
             }
-            // An array is `copy` as its element (R-Array): every element copies.
+            // An array is `copy` as its element (R-Array): every element copies; a byte store's
+            // bytes always.
             ObjKind::Array(..) => (obj.fields.iter().flatten()).all(|v| self.copyable(v)),
-            // A byte array is `copy` (R-Bytes).
-            ObjKind::Bytes => true,
             ObjKind::Rc(_) | ObjKind::Cell | ObjKind::Dyn => false,
         }
     }
 
     /// A bitcopy struct, enum or array copies its inline fields too; references stay shared.
     /// The copy pays for its fields (`pay_bytes`), so copying a large array is no free step;
-    /// a byte array's copy pays and counts its bytes as a fresh one does (`new_bytes`).
+    /// a byte store's copy pays and counts its bytes as a fresh one does (`byte_array`).
     pub(super) fn copy(&mut self, v: &Value<'p>) -> R<Value<'p>> {
         let Some(o) = v.object() else {
             return Ok(v.clone());
         };
         let src = &self.objs[o];
-        if matches!(src.kind, ObjKind::Bytes) {
+        if let ObjKind::Array(_, _, Store::Bytes) = src.kind {
             let bytes = src.bytes.clone();
-            let copy = self.new_bytes(bytes.len())?;
-            self.objs[copy].bytes = bytes;
-            return Ok(Value::Obj(copy));
+            self.pay_bytes(bytes.len())?;
+            return Ok(Value::Obj(self.byte_array(bytes, true)));
         }
         let (kind, targs, mut fields, thread) =
             (src.kind, src.targs.clone(), src.fields.clone(), src.thread);
@@ -1168,7 +1214,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             self.race(Slot::Field(o, i), Acc::Write)?;
         }
         let bytes = self.objs[o].bytes.len().max(self.objs[n].bytes.len());
-        self.bytes_access(o, 0, bytes, Acc::Write)?;
+        self.elems_access(o, 0, bytes, Acc::Write)?;
         let new = &mut self.objs[n];
         let (kind, mut targs, mut fields) = (
             new.kind,
@@ -1307,26 +1353,6 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             Value::Queue(q) => Some(q),
             _ => None,
         })
-    }
-
-    /// A `Bytes` object of `n` zeroed bytes, which count `n` against `MAX_MEMORY` and pay for
-    /// their zeroing (`pay_bytes`).
-    pub(super) fn new_bytes(&mut self, n: usize) -> R<Id> {
-        self.pay_bytes(n)?;
-        // `Bytes[n]` is portable: no creator thread, like an unaffine struct.
-        let o = self.new_obj(ObjKind::Bytes, Vec::new(), Vec::new(), None);
-        self.objs[o].zeroed(n);
-        self.mem += n;
-        Ok(o)
-    }
-
-    /// A `Bytes` object holding `b`, a `MAP` open's snapshot (R-Path clause 6), which counts its
-    /// length against `MAX_MEMORY`; its maker paid for the copy.
-    pub(super) fn new_snapshot(&mut self, b: Vec<u8>) -> Id {
-        let o = self.new_obj(ObjKind::Bytes, Vec::new(), Vec::new(), None);
-        self.mem += b.len();
-        self.objs[o].filled(b);
-        o
     }
 
     /// `o`'s destructor ran or a consumer took its contents (`match`, an unwrap, `gen_free`):
@@ -1489,11 +1515,10 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             Slot::Inst(i, j) => Loc::Inst(i, j),
             // A raw slot is tracked by its slot, accessed whole by `ptr_read`, `ptr_write`,
             // `ptr_copy`, `destroy_raw`, a reallocation's move and `free_raw`; an array view's
-            // slot as the array's element (`raw_loc`). A view or its `len` is no access, and a
-            // byte span's bytes are accessed only by the byte built-ins and the device
-            // (`bytes_access`).
+            // slot as the array's element (`raw_loc`). A view or its `len` is no access: the
+            // byte built-ins and the device access a run of its elements (`elems_access`).
             Slot::Raw(a, k) => self.raw_loc(a, k),
-            Slot::Whole(_) | Slot::Span(..) | Slot::RawSlice(..) | Slot::Len(_) => return Ok(()),
+            Slot::Whole(_) | Slot::RawSlice(..) | Slot::Len(_) => return Ok(()),
         };
         self.access(loc, acc)?;
         self.held_access(s, acc)
@@ -1520,12 +1545,15 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
     }
 
     /// Records an access of object `o` whole, its own storage or held in place: each field, the
-    /// objects its fields hold in place, and its bytes (`bytes_access`). Its fields pay as a
-    /// copy's do (`M::copy`), so a large array moved whole is no free step.
+    /// objects its fields hold in place, and a byte store's elements (`elems_access`). Its
+    /// fields pay as a copy's do (`M::copy`), so a large array moved whole is no free step.
     pub(super) fn whole_access(&mut self, o: Id, acc: Acc) -> R<()> {
         let recording = self.hb.recording();
         if !recording && !self.na.watching() {
             return Ok(());
+        }
+        if let ObjKind::Array(_, _, Store::Bytes) = self.objs[o].kind {
+            return self.elems_access(o, 0, self.objs[o].bytes.len(), acc);
         }
         if recording {
             self.pay_bytes(SLOT_BYTES * self.objs[o].fields.len())?;
@@ -1536,20 +1564,19 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 self.inline_access(inner, acc)?;
             }
         }
-        let n = self.objs[o].bytes.len();
-        self.bytes_access(o, 0, n, acc)
+        Ok(())
     }
 
-    /// Records a plain access of bytes `off .. off + n` of `Bytes` object `o`, one per byte,
-    /// each a shadow location as a slot is: once recording, a byte pays a unit of fuel, as the
-    /// step that accesses a slot does.
-    pub(super) fn bytes_access(&mut self, o: Id, off: usize, n: usize, acc: Acc) -> R<()> {
+    /// Records a plain access of elements `off .. off + n` of array `o` by a byte built-in or
+    /// the device, one per element, each a shadow location as a slot is: once recording, an
+    /// element pays a unit of fuel, as the step that accesses a slot does.
+    pub(super) fn elems_access(&mut self, o: Id, off: usize, n: usize, acc: Acc) -> R<()> {
         let recording = self.hb.recording();
         if !recording && !self.na.watching() {
             return Ok(());
         }
         for i in off..off + n {
-            self.access(Loc::Byte(o, i), acc)?;
+            self.access(Loc::Field(o, i), acc)?;
             if recording {
                 self.pay(1)?;
             }
@@ -1599,7 +1626,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
     fn own_loc(&self, loc: Loc) -> bool {
         match loc {
             Loc::Cell(c) => self.cells.own(c),
-            Loc::Field(o, _) | Loc::Byte(o, _) => self.objs.own(o),
+            Loc::Field(o, _) => self.objs.own(o),
             Loc::Inst(i, _) => self.insts.own(i),
             Loc::Queue(q) => self.queues.own(q),
             Loc::PoolSlot(r, _) | Loc::Allocator(r) => self.regions.own(r),
@@ -1612,6 +1639,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             Loc::Cell(c) => self.cells[c].name.to_string(),
             Loc::Field(o, i) => match self.objs[o].kind {
                 ObjKind::Struct(s) => format!("{}.{}", s.name, s.fields[i].name),
+                ObjKind::Array(_, _, Store::Bytes) => format!("byte {i} of a byte buffer"),
                 ObjKind::Array(..) => format!("Array[{i}]"),
                 kind => format!("{}.{i}", kind.name()),
             },
@@ -1620,7 +1648,6 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             Loc::PoolSlot(r, s) => format!("pool slot {s} of region r{r}"),
             Loc::Allocator(r) => format!("the allocator of region r{r}"),
             Loc::Raw(_, k) => format!("slot {k} of a raw allocation"),
-            Loc::Byte(_, i) => format!("byte {i} of a byte buffer"),
         }
     }
 
@@ -1757,10 +1784,6 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 self.na_inline(o, &mut f);
                 return f;
             }
-            Slot::Span(o, off, n) => {
-                f.hold_span(o, off, n);
-                return f;
-            }
             Slot::RawSlice(a, k, n) => {
                 f.hold_stretch(a, self.raw[a].elems, k, n);
                 return f;
@@ -1798,8 +1821,11 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
     fn na_loc(&self, loc: Loc) -> String {
         match loc {
             Loc::Cell(c) => format!("`{}`", self.cells[c].name),
-            Loc::Field(o, i) => format!("field {i} of a `{}`", self.ty(o)),
-            Loc::Byte(o, i) => format!("byte {i} of a `{}`", self.ty(o)),
+            Loc::Field(o, i) => match self.objs[o].kind {
+                ObjKind::Array(_, _, Store::Bytes) => format!("byte {i} of a byte buffer"),
+                ObjKind::Array(..) => format!("element {i} of an array"),
+                _ => format!("field {i} of a `{}`", self.ty(o)),
+            },
             Loc::Inst(..) => "handler state".into(),
             _ => "a raw slot".into(),
         }

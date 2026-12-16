@@ -975,11 +975,9 @@ fn array_pat(
         errors.push((SRule::Match, parts[*second].span(), msg.to_string()));
         return Pat::Any(None);
     }
-    let byte = ITy::Fixed(IntTy::U8);
     let shape = ty.map(strip_borrows);
     let elem = match shape {
-        Some(ITy::Array(_, t) | ITy::Slice(_, t)) => Some(&**t),
-        Some(ITy::Bytes(None)) => Some(&byte),
+        Some(ITy::Array(_, t) | ITy::Slice(t)) => Some(&**t),
         _ => None,
     };
     let mut resolved = |ps: &[ast::Pattern]| -> Vec<Rc<Pat>> {
@@ -987,7 +985,7 @@ fn array_pat(
             .map(|p| Rc::new(resolve_inner(env, p, self_head, elem, errors)))
             .collect()
     };
-    let view = matches!(shape, Some(ITy::Slice(..) | ITy::Bytes(None)));
+    let view = matches!(shape, Some(ITy::Slice(_)));
     let Some(&at) = rests.first() else {
         let args = resolved(parts);
         return match view {
@@ -2217,7 +2215,7 @@ pub(super) fn reads_at(t: &Tree, occ: &Occ) -> bool {
 fn reads(t: &Tree, hit: &dyn Fn(&Occ) -> bool, shapes: bool) -> bool {
     any_occ(t, &mut |o, seen| match seen {
         Seen::Shape { .. } => shapes && hit(o),
-        Seen::Bind(_) | Seen::Test => hit(o),
+        Seen::Bind | Seen::Test => hit(o),
     })
 }
 
@@ -2227,7 +2225,7 @@ fn reads(t: &Tree, hit: &dyn Fn(&Occ) -> bool, shapes: bool) -> bool {
 pub(super) fn steps_below(t: &Tree, occ: &Occ, binders: bool) -> BTreeSet<u32> {
     let mut steps = BTreeSet::new();
     any_occ(t, &mut |o, seen| {
-        let named = binders || !matches!(seen, Seen::Bind(_));
+        let named = binders || !matches!(seen, Seen::Bind);
         if named && o.len() > occ.len() && is_prefix(occ, o) {
             steps.insert(o[occ.len()]);
         }
@@ -2236,10 +2234,15 @@ pub(super) fn steps_below(t: &Tree, occ: &Occ, binders: bool) -> BTreeSet<u32> {
     steps
 }
 
+/// A byte test may read a value, but a binder at that same position must borrow the slot.
+pub(super) fn binds_at(t: &Tree, occ: &Occ) -> bool {
+    any_occ(t, &mut |o, seen| matches!(seen, Seen::Bind) && o == occ)
+}
+
 /// Whether `t` binds an occurrence strictly under `occ`: a part of what `occ` holds.
 pub(super) fn binds_under(t: &Tree, occ: &Occ) -> bool {
     any_occ(t, &mut |o, seen| {
-        matches!(seen, Seen::Bind(_)) && o.len() > occ.len() && is_prefix(occ, o)
+        matches!(seen, Seen::Bind) && o.len() > occ.len() && is_prefix(occ, o)
     })
 }
 
@@ -2281,33 +2284,15 @@ pub(super) fn binds_past_guard(t: &Tree, occ: &Occ) -> bool {
 /// down that a binder lies under is a variant, a slice or an array.
 pub(super) fn binds_through_fields(t: &Tree, occ: &Occ) -> bool {
     !any_occ(t, &mut |o, seen| match seen {
-        Seen::Shape { fields: true } | Seen::Bind(_) => false,
+        Seen::Shape { fields: true } | Seen::Bind => false,
         Seen::Shape { fields: false } | Seen::Test => is_prefix(occ, o) && binds_under(t, o),
     })
 }
 
-/// The binders `t` binds to the occurrences right under `occ` that `step` holds of, each
-/// once, in the order `t` meets them.
-pub(super) fn binders_below(t: &Tree, occ: &Occ, step: &dyn Fn(u32) -> bool) -> Vec<Ident> {
-    let mut out: Vec<Ident> = Vec::new();
-    any_occ(t, &mut |o, seen| {
-        if let Seen::Bind(b) = seen
-            && o.len() == occ.len() + 1
-            && is_prefix(occ, o)
-            && step(o[occ.len()])
-            && !out.contains(b)
-        {
-            out.push(b.clone());
-        }
-        false
-    });
-    out
-}
-
 /// How a tree names an occurrence.
-enum Seen<'t> {
+enum Seen {
     /// A binder binds it.
-    Bind(&'t Ident),
+    Bind,
     /// A test reads it, or a node tests it.
     Test,
     /// A struct (`fields`) or an array node takes it apart, testing nothing.
@@ -2315,11 +2300,11 @@ enum Seen<'t> {
 }
 
 /// Whether `f` holds of an occurrence `t` names, visited in the tree's order.
-fn any_occ<'t>(t: &'t Tree, f: &mut dyn FnMut(&'t Occ, Seen<'t>) -> bool) -> bool {
-    let binds = |bs: &'t [(Ident, Occ)], f: &mut dyn FnMut(&'t Occ, Seen<'t>) -> bool| {
-        bs.iter().any(|(b, o)| f(o, Seen::Bind(b)))
+fn any_occ<'t>(t: &'t Tree, f: &mut dyn FnMut(&'t Occ, Seen) -> bool) -> bool {
+    let binds = |bs: &'t [(Ident, Occ)], f: &mut dyn FnMut(&'t Occ, Seen) -> bool| {
+        bs.iter().any(|(_, o)| f(o, Seen::Bind))
     };
-    let tests = |ts: &'t [(Occ, Rc<Pat>)], f: &mut dyn FnMut(&'t Occ, Seen<'t>) -> bool| {
+    let tests = |ts: &'t [(Occ, Rc<Pat>)], f: &mut dyn FnMut(&'t Occ, Seen) -> bool| {
         ts.iter().any(|(o, _)| f(o, Seen::Test))
     };
     match t {

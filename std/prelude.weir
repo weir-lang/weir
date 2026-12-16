@@ -286,30 +286,12 @@ pub type Unit;
 #[builtin]
 pub type Ordering;
 
-/// A run of bytes, written `[u8; N]` for `N` inline bytes and `[u8]` for the unsized view behind
-/// `&` or `&mut`: Core W's `Bytes[n]` and `Bytes`.
-///
-/// `[u8; N]` is made by a byte literal, `[0u8; N]` or [`bytes_new`] (`N` at most 2^20); it is
-/// `copy`, `forget` and portable with no glue, and by-value use copies its bytes. `&[u8; N]`
-/// unsizes to `&[u8]` at a call argument, as `&mut [u8; N]` does to `&mut [u8]` or `&[u8]`
-/// (R-Bytes). Its methods are built-ins: `b.len()`, `b.get(i)` (`Option<u8>`), `b.set(i, v)`
-/// (`Bool`), `b[i]`, `&b[a..e]`, `b.copy_from_slice(src)`, `b.put_str(at, s)`; the byte windows
-/// [`load_le`], [`store_le`] and their big-endian forms read and write integers in it.
-/// `std::bytes` holds the rest.
-#[builtin]
-pub type Bytes;
-
-impl Bytes {
-    /// The number of bytes in the view: Core W `bytes_len(&b)`, Rust's `<[u8]>::len`. Performs
-    /// nothing; a `[u8; N]`'s is `N`.
-    #[builtin]
-    pub fn len(&self) -> usize;
-
-    /// `Some` of byte `i`, or `None` when `i` is out of range; never panics. Core W
-    /// `byte_get(&b, i)`, Rust's `<[u8]>::get`.
-    #[builtin]
-    pub fn get(&self, i: usize) -> Option<u8>;
-
+/// The byte methods of a byte view `&[u8]` (`&mut [u8]`) and a byte array `[u8; N]`, beside
+/// every [`Slice`] method (`b.len()`, `b.get(i)`, `b[i]`, `&b[a..e]`, `b.iter()`,
+/// `b.copy_from_slice(src)`, `b.starts_with(p)`, `b.contains(&x)`), which a slice of `u8` has as
+/// any slice does. The byte windows [`load_le`], [`store_le`] and their big-endian forms read and
+/// write integers in it; `std::bytes` holds the rest (search, split, trim, parse, ASCII).
+impl [u8] {
     /// Writes `v` at byte `i` and answers `true`, or answers `false` and writes nothing when `i`
     /// is out of range; never panics. Core W `byte_put(&mut b, i, v)`.
     #[builtin]
@@ -324,13 +306,6 @@ impl Bytes {
     /// performs `Panic` when it does not fit (R-PanicSite). Core W `put_bytes[p](&mut b, at, src)`.
     #[builtin]
     pub fn put_bytes(&mut self, at: usize, src: &[u8]) -> usize with Panic;
-
-    /// Copies `src` over the whole view, Rust's `<[u8]>::copy_from_slice`: Core W
-    /// `copy_bytes[p](&mut b, src)`, performing `Panic` "copy between views of different
-    /// lengths" unless `src.len() == b.len()` (R-PanicSite); with no `Panic` in scope it is the
-    /// proved `copy_bytes(&mut b, src)`, whose call must entail that fact (R-EntryFact).
-    #[builtin]
-    pub fn copy_from_slice(&mut self, src: &[u8]) with Panic;
 
     /// The number of bytes from the view's first byte to the next address that is a multiple of
     /// `n`: 0 when it stands at one, always below `n` (an `n` of 0 reads as 1), and past the
@@ -349,13 +324,16 @@ impl Bytes {
     pub fn align_offset(&self, n: usize) -> usize;
 }
 
-/// The unsized view of consecutive `T` slots, written `&[T]` (`&Slice<T>` where `T` is `u8`,
-/// whose `&[u8]` is [`Bytes`]) and `&mut [T]` behind a borrow only, Rust's `[T]`.
+/// The unsized view of consecutive `T` slots, written `&[T]` and `&mut [T]` behind a borrow
+/// only, Rust's `[T]`: Core W's `&Slice T`. A view names no region; its borrow says what it
+/// lends from.
 ///
-/// It is made by `&a[..]` or `a.as_slice()` of an array, `&v[a..e]` of a `std::buf::Buf`, or
-/// `std::raw`'s `ptr_slice`; `s.len()`, `s[i]`, `s.iter()` and `std::slice`'s methods use it. A
-/// view of `u8` slots reads and writes as bytes through [`slice_bytes`] and
-/// [`slice_bytes_mut`].
+/// It is made by `&a[..]` or `a.as_slice()` of an array `[T; N]` (an `&[T; N]` unsizes to
+/// `&[T]` where a view is expected), `&v[a..e]` of a `std::buf::Buf`, or `std::raw`'s
+/// `ptr_slice`; `s.len()`, `s[i]`, `s.get(i)`, `for x in s`, `s.iter()` and `std::slice`'s
+/// methods use it. A byte view `&[u8]` is the view of `u8` slots, with the byte methods
+/// `[u8]` adds; a byte array `[u8; N]` (a byte literal, `[0u8; N]`, `N` at most 2^20) is
+/// `copy`, `forget` and portable with no glue.
 #[builtin]
 pub type Slice<T>;
 
@@ -718,11 +696,6 @@ pub fn size_of<T>() -> usize;
 #[builtin]
 pub fn align_of<T>() -> usize;
 
-/// `n` zeroed bytes, `n` a literal or `usize` `const` at most 2^20: what `[0u8; N]` elaborates
-/// to (decision 389). Performs nothing; the bytes are inline, not allocated.
-#[builtin]
-pub fn bytes_new(n: usize) -> [u8; n];
-
 /// The `size_of::<T>()` bytes of `b` from `at`, least significant first, as a `T`: Rust's
 /// `T::from_le_bytes` of a window. `T` is a fixed-width integer or a `Simd<τ, N>` (lane `k` the
 /// bytes at `at + k * size_of::<τ>()`, a float lane its bits), written `load_le::<T>(b, at)` or
@@ -776,18 +749,6 @@ pub fn str_load_le<T>(s: Str, at: usize) -> T with Panic;
 /// As [`load_be`], over the bytes of the string `s`.
 #[builtin]
 pub fn str_load_be<T>(s: Str, at: usize) -> T with Panic;
-
-/// The bytes a shared slice of `u8` views, as a `&[u8]` borrowing what `s` borrows, so the byte
-/// built-ins and `std::bytes` read it: what `Buf<u8>::as_bytes` answers. Safe; no copy (R-Bytes
-/// "Slice views", decision 4031).
-#[builtin]
-pub fn slice_bytes(s: &Slice<u8>) -> &[u8];
-
-/// The bytes an exclusive slice of `u8` views, as a `&mut [u8]` holding the loan `s` holds; a
-/// write through it initialises the slot as `ptr_write` does. Safe; no copy (R-Bytes "Slice
-/// views", decision 4500).
-#[builtin]
-pub fn slice_bytes_mut(s: &mut Slice<u8>) -> &mut [u8];
 
 /// Panicking: the effect behind `panic(m)`, a failed `unwrap`, `expect` or `assert`, and
 /// every checked operation that has no answer (an index out of range, an overflowing `+`, a

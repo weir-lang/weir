@@ -3,7 +3,7 @@
 //~ OUTCOME value 2
 use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::slice as buf_slice};
 struct V: forget copy { len: u32, cap: u32 }
-fn g[f: Free](s: &Slice[_] Int, b: Buf<Int>) -> usize {
+fn g[f: Free](s: &Slice Int, b: Buf<Int>) -> usize {
     if s.len < 5usize {
         destroy[f] b;
         add_proved(s.len, 1usize)

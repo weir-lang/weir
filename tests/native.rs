@@ -745,7 +745,7 @@ fn unit_builders_inline_what_they_should() {
 /// A-canon-callee-pool-closure) and region substitution (`UnitEnv::reg_subst`;
 /// A-glue-body-lexical-free); a function's frames come from its `Alloc` capability
 /// (`UnitEnv::frame_cap` in `instantiate_clause_spec`; A-cancel-cleanup-read-before); a
-/// `bytes_storage` of an unsized `&Bytes` is the view's address (`lower_bytes_storage`;
+/// `bytes_storage` of an unsized `&Slice u8` is the view's address (`lower_bytes_storage`;
 /// A-bytes-storage-named-borrow).
 #[test]
 fn unit_env_lines_pinned_by_corpus_cases() {
@@ -1396,25 +1396,25 @@ fn main() -> Int {
 fn panic_detail_bound_differential() {
     for n in [4096, 4097] {
         let src = format!(
-            "fn main[p: Panic]() -> Int {{\n    let b = bytes_new({n});\n    \
-             byte_set(&mut b, 1usize, 255u8);\n    byte_set(&mut b, 2usize, 97u8);\n    \
-             panic_detail[p](\"m\", &b)\n}}\n"
+            "fn main[p: Panic]() -> Int {{\n    let b = array_repeat(0u8, {n});\n    \
+             byte_set(array_view_mut(&mut b), 1usize, 255u8);\n    byte_set(array_view_mut(&mut b), 2usize, 97u8);\n    \
+             panic_detail[p](\"m\", array_view(&b))\n}}\n"
         );
         in_slice(&format!("panic-detail-{n}"), &src);
     }
 }
 
-/// A 1 MiB `Bytes` inside a struct is built, passed by value and returned by value (decision
+/// A 1 MiB byte array inside a struct is built, passed by value and returned by value (decision
 /// 395): both opt levels compile it, match the interpreter and allocate the same.
 #[test]
 fn bytes_at_max_by_value_differential() {
     let src = r#"
-struct Holder: forget { tag: Int, buf: Bytes[1048576] }
-fn make(t: Int) -> Holder { Holder { tag: t, buf: bytes_new(1048576) } }
+struct Holder: forget { tag: Int, buf: Array[1048576] u8 }
+fn make(t: Int) -> Holder { Holder { tag: t, buf: array_repeat(0u8, 1048576) } }
 fn take(h: Holder) -> Int { h.tag }
 fn main() -> Int {
     let h = make(7);
-    let n = bytes_len(&h.buf);
+    let n = bytes_len(array_view(&h.buf));
     let t = take(h);
     if n == 1048576usize { t +% 1 } else { t }
 }
@@ -1422,19 +1422,19 @@ fn main() -> Int {
     in_slice("bytes-at-max-by-value", src);
 }
 
-/// A `Bytes[n]` is `copy` (decision 4865): one local used by value as an argument twice, a
+/// An `Array[n] u8` is `copy` (decision 4865): one local used by value as an argument twice, a
 /// struct field, a result, out of a box twice and out of a pool node, and read before a later
 /// operand writes it, leaves every copy its own bytes; the box is freed once.
 #[test]
 fn bytes_copy_by_value_differential() {
     let src = r#"
-struct K: forget copy { tag: u8, key: Bytes[4] }
-struct N: forget { b: Bytes[4] }
-fn first(a: Bytes[4]) -> Int { from<u8, Int>(byte_at(&a, 0usize)) }
-fn mk(v: u8) -> Bytes[4] { let b: Bytes[4] = bytes_new(4); byte_set(&mut b, 0usize, v); b }
-fn pick(c: Bool, a: Bytes[4], b: Bytes[4]) -> Bytes[4] { if c { a } else { b } }
-fn poke(b: &mut Bytes[4]) -> Unit { byte_set(b, 0usize, 9u8) }
-fn both(a: Bytes[4], u: Unit) -> Int { first(a) }
+struct K: forget copy { tag: u8, key: Array[4] u8 }
+struct N: forget { b: Array[4] u8 }
+fn first(a: Array[4] u8) -> Int { from<u8, Int>(byte_at(array_view(&a), 0usize)) }
+fn mk(v: u8) -> Array[4] u8 { let b: Array[4] u8 = array_repeat(0u8, 4); byte_set(array_view_mut(&mut b), 0usize, v); b }
+fn pick(c: Bool, a: Array[4] u8, b: Array[4] u8) -> Array[4] u8 { if c { a } else { b } }
+fn poke(b: &mut Array[4] u8) -> Unit { byte_set(array_view_mut(b), 0usize, 9u8) }
+fn both(a: Array[4] u8, u: Unit) -> Int { first(a) }
 fn main[al: Alloc, pa: Panic]() -> Int {
     let a = mk(1u8);
     let b = mk(2u8);
@@ -1442,14 +1442,14 @@ fn main[al: Alloc, pa: Panic]() -> Int {
     let y = pick(false, a, b);
     let k = K { tag: 1u8, key: a };
     let j = k;
-    byte_set(&mut j.key, 0usize, 3u8);
+    byte_set(array_view_mut(&mut j.key), 0usize, 3u8);
     let nx = new[al] N { b: b };
-    let e: Bytes[4] = (*nx).b;
-    let f: Bytes[4] = (*nx).b;
+    let e: Array[4] u8 = (*nx).b;
+    let f: Array[4] u8 = (*nx).b;
     destroy nx;
     let p = pool[al]();
     let g = gen_new(p, a);
-    let c: Bytes[4] = gen_get[pa](g);
+    let c: Array[4] u8 = gen_get[pa](g);
     destroy p;
     let o = both(b, poke(&mut b));
     first(x) +% first(y) *% 10 +% first(k.key) *% 100 +% first(j.key) *% 1000 +% (first(e) +% first(f)) *% 10000 +% first(c) *% 100000 +% o *% 1000000 +% first(b) *% 10000000
@@ -1458,15 +1458,15 @@ fn main[al: Alloc, pa: Panic]() -> Int {
     in_slice("bytes-copy-by-value", src);
 }
 
-/// A by-value copy of a `Bytes[n]` is an `llvm.memmove` of its `n` bytes (decision 4865): `dup`
+/// A by-value copy of a `Array[n] u8` is an `llvm.memmove` of its `n` bytes (decision 4865): `dup`
 /// copies `*b` for the `let`'s value, into `c` and for `take`'s second call, passes two of them
 /// `byval`, loads no array whole and calls no runtime function (nothing is allocated or freed).
 #[test]
 fn bytes_copy_is_a_memmove_of_its_bytes() {
     let src = r#"
-fn take(a: Bytes[4096]) -> u8 { byte_at(&a, 0usize) }
-fn dup(b: &Bytes[4096]) -> u8 { let c = *b; take(c) +% take(*b) }
-fn main() -> Int { let b: Bytes[4096] = bytes_new(4096); from<u8, Int>(dup(&b)) }
+fn take(a: Array[4096] u8) -> u8 { byte_at(array_view(&a), 0usize) }
+fn dup(b: &Array[4096] u8) -> u8 { let c = *b; take(c) +% take(*b) }
+fn main() -> Int { let b: Array[4096] u8 = array_repeat(0u8, 4096); from<u8, Int>(dup(&b)) }
 "#;
     let ir = in_slice("bytes-copy-memmove", src).ir;
     let body = (ir.split("\ndefine "))
@@ -1490,73 +1490,73 @@ fn main() -> Int { let b: Bytes[4096] = bytes_new(4096); from<u8, Int>(dup(&b)) 
     );
 }
 
-/// An enum whose payload is a 1 MiB `Bytes` is built and matched by value (decision 395).
+/// An enum whose payload is a 1 MiB byte array is built and matched by value (decision 395).
 #[test]
 fn enum_bytes_at_max_by_value_differential() {
     let src = r#"
-enum Msg: forget { Big(Bytes[1048576]), Small(Int) }
+enum Msg: forget { Big(Array[1048576] u8), Small(Int) }
 fn main() -> Int {
-    let m = Big(bytes_new(1048576));
-    match m { Big(b) => { let n = bytes_len(&b); if n == 1048576usize { 1 } else { 0 } }, Small(x) => x }
+    let m = Big(array_repeat(0u8, 1048576));
+    match m { Big(b) => { let n = bytes_len(array_view(&b)); if n == 1048576usize { 1 } else { 0 } }, Small(x) => x }
 }
 "#;
     in_slice("enum-bytes-at-max-by-value", src);
 }
 
-/// A by-borrow `match` on an enum that holds a 1 MiB `Bytes` binds a `&Bytes` into the
+/// A by-borrow `match` on an enum that holds a 1 MiB byte array binds a `&Slice u8` into the
 /// scrutinee (decision 395).
 #[test]
 fn enum_bytes_at_max_by_borrow_differential() {
     let src = r#"
-enum Msg: forget { Big(Bytes[1048576]), Small(Int) }
+enum Msg: forget { Big(Array[1048576] u8), Small(Int) }
 fn main() -> Int {
-    let a = Big(bytes_new(1048576));
-    let s = match &a { Big(b) => bytes_len(b), Small(_) => 0usize };
+    let a = Big(array_repeat(0u8, 1048576));
+    let s = match &a { Big(b) => bytes_len(array_view(b)), Small(_) => 0usize };
     if s == 1048576usize { 1 } else { 0 }
 }
 "#;
     in_slice("enum-bytes-at-max-by-borrow", src);
 }
 
-/// The prelude `Result` with a 1 MiB `Bytes` in its `Ok` payload is returned from a function and
+/// The prelude `Result` with a 1 MiB byte array in its `Ok` payload is returned from a function and
 /// matched by value (decision 395). The `Err` variant has its own test: one program holding both
 /// would need more 1 MiB frames than the -O0 stack allows.
 #[test]
 fn result_bytes_ok_at_max_differential() {
     let src = r#"
-fn get() -> Result<Bytes[1048576], Int> {
-    Ok<Bytes[1048576], Int>(bytes_new(1048576))
+fn get() -> Result<Array[1048576] u8, Int> {
+    Ok<Array[1048576] u8, Int>(array_repeat(0u8, 1048576))
 }
 fn main() -> Int {
-    match get() { Ok(b) => if bytes_len(&b) == 1048576usize { 1 } else { 0 }, Err(e) => e }
+    match get() { Ok(b) => if bytes_len(array_view(&b)) == 1048576usize { 1 } else { 0 }, Err(e) => e }
 }
 "#;
     in_slice("result-bytes-ok-at-max", src);
 }
 
-/// A `Result` whose `Err` variant is built over a 1 MiB `Bytes` payload type is returned and matched
+/// A `Result` whose `Err` variant is built over a 1 MiB byte array payload type is returned and matched
 /// by value (decision 395).
 #[test]
 fn result_bytes_err_at_max_differential() {
     let src = r#"
-fn get() -> Result<Bytes[1048576], Int> {
-    Err<Bytes[1048576], Int>(3)
+fn get() -> Result<Array[1048576] u8, Int> {
+    Err<Array[1048576] u8, Int>(3)
 }
 fn main() -> Int {
-    match get() { Ok(b) => if bytes_len(&b) == 1048576usize { 1 } else { 0 }, Err(e) => e }
+    match get() { Ok(b) => if bytes_len(array_view(&b)) == 1048576usize { 1 } else { 0 }, Err(e) => e }
 }
 "#;
     in_slice("result-bytes-err-at-max", src);
 }
 
-/// A `main` whose result is an enum holding a 1 MiB `Bytes` is written through the C wrapper's
+/// A `main` whose result is an enum holding a 1 MiB byte array is written through the C wrapper's
 /// out-pointer and printed from there (decision 395): both opt levels print what the interpreter does.
 #[test]
 fn enum_bytes_main_result_differential() {
     let src = r#"
-enum Msg: forget { Big(Bytes[1048576]), Small(Int) }
+enum Msg: forget { Big(Array[1048576] u8), Small(Int) }
 fn main() -> Msg {
-    Big(bytes_new(1048576))
+    Big(array_repeat(0u8, 1048576))
 }
 "#;
     in_slice("enum-bytes-main-result", src);
@@ -1569,10 +1569,10 @@ fn const_lowers_as_literal_twin_differential() {
     // `A-const-bytes-len.w`'s program: `corpus_accept_differential` runs it.
     assert_eq!(
         emit_ir(
-            "const N: usize = 1024usize;\nfn main() -> usize { let b: Bytes[N] = bytes_new(N); bytes_len(&b) }\n"
+            "const N: usize = 1024usize;\nfn main() -> usize { let b: Array[N] u8 = array_repeat(0u8, N); bytes_len(array_view(&b)) }\n"
         ),
         emit_ir(
-            "fn main() -> usize { let b: Bytes[1024] = bytes_new(1024usize); bytes_len(&b) }\n"
+            "fn main() -> usize { let b: Array[1024] u8 = array_repeat(0u8, 1024usize); bytes_len(array_view(&b)) }\n"
         ),
         "const-bytes-len: IR differs from the literal's"
     );
@@ -1584,8 +1584,8 @@ fn const_lowers_as_literal_twin_differential() {
         ),
         (
             "const-zero-bytes",
-            "const Z: Bytes[8] = bytes_new(8usize);\nfn main() -> usize { let b = Z; bytes_len(&b) }\n",
-            "fn main() -> usize { let b = bytes_new(8usize); bytes_len(&b) }\n",
+            "const Z: Array[8] u8 = array_repeat(0u8, 8usize);\nfn main() -> usize { let b = Z; bytes_len(array_view(&b)) }\n",
+            "fn main() -> usize { let b = array_repeat(0u8, 8usize); bytes_len(array_view(&b)) }\n",
         ),
         (
             "const-struct-enum",
@@ -1615,18 +1615,18 @@ fn main() -> u8 { let p = P { a: 3u8, b: 4u8 }; match Some<u8>(9u8) { Some(x) =>
     });
 }
 
-/// C1: a `Bytes[n]` const with contents is fresh at each use (writing one copy leaves the next
+/// C1: a `Array[n] u8` const with contents is fresh at each use (writing one copy leaves the next
 /// intact), alone and as a struct field.
 #[test]
 fn const_bytes_copies_read_only_global_differential() {
     let src = r#"
-struct R: forget { tag: Str, buf: Bytes[4] }
-const T: Bytes[4] = { let b = bytes_new(4usize); byte_put(&mut b, 0usize, 7u8); b };
+struct R: forget { tag: Str, buf: Array[4] u8 }
+const T: Array[4] u8 = { let b = array_repeat(0u8, 4usize); byte_put(array_view_mut(&mut b), 0usize, 7u8); b };
 const RT: R = R { tag: "r", buf: T };
-fn first(b: &Bytes[4]) -> u8 { match byte_get(b, 0usize) { Some(x) => x, None => 0u8 } }
+fn first(b: &Array[4] u8) -> u8 { match byte_get(array_view(b), 0usize) { Some(x) => x, None => 0u8 } }
 fn main() -> u8 {
     let a = T;
-    byte_put(&mut a, 0usize, 1u8);
+    byte_put(array_view_mut(&mut a), 0usize, 1u8);
     let b = T;
     let r = RT;
     first(&a) +% first(&b) +% first(&r.buf)
@@ -1638,12 +1638,12 @@ fn main() -> u8 {
 /// An array `const` is a copy of one read-only global holding it (decisions 8930–8931): its
 /// bytes laid out as the value's layout holds them, a `Str` element or a view's data the address
 /// of its own global. Elements of every frozen kind (signed and narrow integers, `Bool`, `char`,
-/// floats, `Unit`, a `&Bytes` field, enums with payloads, `Option`, nested arrays of `Str`,
-/// `Bytes[n]`) read back natively as interpreted.
+/// floats, `Unit`, a `&Slice u8` field, enums with payloads, `Option`, nested arrays of `Str`,
+/// `Array[n] u8`) read back natively as interpreted.
 #[test]
 fn const_array_copies_read_only_global_differential() {
     let src = r#"
-struct Key: forget copy { name: &Bytes, id: i16 }
+struct Key: forget copy { name: &Slice u8, id: i16 }
 struct Mix: forget copy { b: Bool, c: char, f: f32, d: f64, s: i8, u: u16, w: Unit }
 enum Cell: forget copy { Empty, Wall(u8), Door(Key, i32) }
 const KEYS: Array[2] Key = [Key { name: b"ab", id: 0i16 -% 3i16 }, Key { name: str_bytes("xyz"), id: 7i16 }];
@@ -1654,8 +1654,8 @@ const MIX: Array[2] Mix = [
 const CELLS: Array[3] Cell = [Empty, Wall(9u8), Door(Key { name: b"door", id: 2i16 }, 0i32 -% 40i32)];
 const OPTS: Array[3] Option<u8> = [None<u8>, Some<u8>(4u8), Some<u8>(250u8)];
 const GRID: Array[2] Array[2] Str = [["a", "bb"], ["ccc", "dddd"]];
-const BS: Array[2] Bytes[3] = [{ let b = bytes_new(3usize); byte_put(&mut b, 2usize, 5u8); b }, bytes_new(3usize)];
-fn byte(b: &Bytes, i: usize) -> Int { match byte_get(b, i) { Some(v) => from<u8, Int>(v), None => 0 } }
+const BS: Array[2] Array[3] u8 = [{ let b = array_repeat(0u8, 3usize); byte_put(array_view_mut(&mut b), 2usize, 5u8); b }, array_repeat(0u8, 3usize)];
+fn byte(b: &Slice u8, i: usize) -> Int { match byte_get(b, i) { Some(v) => from<u8, Int>(v), None => 0 } }
 fn main() -> Int {
     let n: Int = 0;
     let ks = KEYS;
@@ -1683,7 +1683,7 @@ fn main() -> Int {
     n = n +% wrap<usize, Int>(str_len(array_get(&row, 1usize)));
     let bs = BS;
     let b0 = array_get(&bs, 0usize);
-    n +% byte(&b0, 2usize)
+    n +% byte(array_view(&b0), 2usize)
 }
 "#;
     in_slice("const-array-global", src);
@@ -1726,17 +1726,17 @@ fn main() -> Int { sum(11usize) +% wrap<usize, Int>(name_len(2usize)) }
     }
 }
 
-/// A `&Bytes` `const` is a static view of a read-only byte string (`frozen_value`'s view arm,
+/// A `&Slice u8` `const` is a static view of a read-only byte string (`frozen_value`'s view arm,
 /// decision 8931), alone and as a struct field. Before this test only
 /// `corpus_accept_differential` (A-const-bytes-view) built one natively, so the mutation pass's
 /// fast native tests left the arm unpinned (decision 9101).
 #[test]
 fn const_byte_view_differential() {
     let src = r#"
-struct Tag: forget copy { name: &Bytes, n: u8 }
-const MAGIC: &Bytes = b"wasm";
+struct Tag: forget copy { name: &Slice u8, n: u8 }
+const MAGIC: &Slice u8 = b"wasm";
 const T: Tag = Tag { name: b"ab", n: 3u8 };
-fn byte(b: &Bytes, i: usize) -> Int { match byte_get(b, i) { Some(v) => from<u8, Int>(v), None => 0 } }
+fn byte(b: &Slice u8, i: usize) -> Int { match byte_get(b, i) { Some(v) => from<u8, Int>(v), None => 0 } }
 fn main() -> Int {
     let t = T;
     wrap<usize, Int>(bytes_len(MAGIC)) +% byte(MAGIC, 1usize) +% byte(t.name, 0usize) +% from<u8, Int>(t.n)
@@ -4776,12 +4776,12 @@ fn listen_any_serves_loopback_real_backends() {
 #[test]
 fn getrandom_real_backends() {
     let src = "fn main[sy: Sys]() -> Int {
-    let big: Bytes[65536] = bytes_new(65536);
-    let w: Bytes[8] = bytes_new(8);
-    sys_run[sy](op_getrandom(&mut big));
-    sys_run[sy](op_getrandom(&mut w));
-    let x = bit_xor(load_le<u64>(&big, 0), load_le<u64>(&big, 65528));
-    wrap<u64, Int>(bit_xor(x, load_le<u64>(&w, 0)))
+    let big: Array[65536] u8 = array_repeat(0u8, 65536);
+    let w: Array[8] u8 = array_repeat(0u8, 8);
+    sys_run[sy](op_getrandom(array_view_mut(&mut big)));
+    sys_run[sy](op_getrandom(array_view_mut(&mut w)));
+    let x = bit_xor(load_le<u64>(array_view(&big), 0), load_le<u64>(array_view(&big), 65528));
+    wrap<u64, Int>(bit_xor(x, load_le<u64>(array_view(&w), 0)))
 }
 ";
     let bin = Bin::compile(&in_slice("getrandom", src).ir, O2);
@@ -9593,7 +9593,7 @@ fn impossible_alloc_size_halts() {
     });
 }
 
-/// Decision 558: a function whose result holds `Bytes[n]` (a `[u8; N]`, or a struct
+/// Decision 558: a function whose result holds `Array[n] u8` (a `[u8; N]`, or a struct
 /// holding one) returns it through `%out`, and its unwind and exit returns carry no value: the
 /// lowering built them with a null pointer for the value, which the result code read as a
 /// `Bytes` place (an internal error in `weir build`). The thrown and the returned result both
@@ -9674,14 +9674,14 @@ fn sim_file_size_limit() {
     let src = |off: &str| {
         format!(
             "fn main[sy: Sys, p: Panic]() -> Int {{
-                let one: Bytes[1] = bytes_new(1);
-                let name: Bytes[1] = bytes_new(1);
-                byte_set[p](&mut name, 0, 102u8);
+                let one: Array[1] u8 = array_repeat(0u8, 1);
+                let name: Array[1] u8 = array_repeat(0u8, 1);
+                byte_set[p](array_view_mut(&mut name), 0, 102u8);
                 match sys_run[sy](op_cwd()) {{
                     Ok(d) => {{
-                        let r = match sys_run[sy](op_openat(&d, &name, 7)) {{
+                        let r = match sys_run[sy](op_openat(&d, array_view(&name), 7)) {{
                             Ok(fd) => {{
-                                let a = sys_run[sy](op_write_at(&fd, &one, {off}usize));
+                                let a = sys_run[sy](op_write_at(&fd, array_view(&one), {off}usize));
                                 sys_run[sy](op_close(fd));
                                 match a {{ Ok(n) => 1, Err(e) => e }}
                             }},
@@ -9763,17 +9763,17 @@ fn paths_stay_beneath_real_backends() {
         match r { Ok(f) => { sys_run[sy](op_close(f)); 0 }, Err(e) => e }
     }
     fn main[sy: Sys, p: Panic]() -> Int {
-        let pb: Bytes[32] = bytes_new(32);
+        let pb: Array[32] u8 = array_repeat(0u8, 32);
         match sys_run[sy](op_cwd()) {
             Ok(d) => {
-                let n = put_str[p](&mut pb, 0usize, \"esc/etc/passwd\");
-                let a = opened[sy](sys_run[sy](op_openat(&d, slice[p](&pb, 0usize, n), 1)));
-                let m = put_str[p](&mut pb, 0usize, \"up\");
-                let b = opened[sy](sys_run[sy](op_openat(&d, slice[p](&pb, 0usize, m), 32)));
-                let k = put_str[p](&mut pb, 0usize, \"in/f\");
-                let c = opened[sy](sys_run[sy](op_openat(&d, slice[p](&pb, 0usize, k), 1)));
-                let j = put_str[p](&mut pb, 0usize, \"up/x\");
-                let e = match sys_run[sy](op_mkdirat(&d, slice[p](&pb, 0usize, j))) { Ok(u) => 0, Err(x) => x };
+                let n = put_str[p](array_view_mut(&mut pb), 0usize, \"esc/etc/passwd\");
+                let a = opened[sy](sys_run[sy](op_openat(&d, slice[p](array_view(&pb), 0usize, n), 1)));
+                let m = put_str[p](array_view_mut(&mut pb), 0usize, \"up\");
+                let b = opened[sy](sys_run[sy](op_openat(&d, slice[p](array_view(&pb), 0usize, m), 32)));
+                let k = put_str[p](array_view_mut(&mut pb), 0usize, \"in/f\");
+                let c = opened[sy](sys_run[sy](op_openat(&d, slice[p](array_view(&pb), 0usize, k), 1)));
+                let j = put_str[p](array_view_mut(&mut pb), 0usize, \"up/x\");
+                let e = match sys_run[sy](op_mkdirat(&d, slice[p](array_view(&pb), 0usize, j))) { Ok(u) => 0, Err(x) => x };
                 sys_run[sy](op_close(d));
                 a *% 1000000 +% b *% 10000 +% c *% 100 +% e
             },
@@ -9805,16 +9805,16 @@ fn one_name_stays_beneath_real_backends() {
         match r { Ok(f) => { sys_run[sy](op_close(f)); 0 }, Err(e) => e }
     }
     fn open_in[sy: Sys, p: Panic](d: &Fd, name: Str, flags: Int) -> Int {
-        let pb: Bytes[16] = bytes_new(16);
-        let n = put_str[p](&mut pb, 0usize, name);
-        opened[sy](sys_run[sy](op_openat(d, slice[p](&pb, 0usize, n), flags)))
+        let pb: Array[16] u8 = array_repeat(0u8, 16);
+        let n = put_str[p](array_view_mut(&mut pb), 0usize, name);
+        opened[sy](sys_run[sy](op_openat(d, slice[p](array_view(&pb), 0usize, n), flags)))
     }
     fn main[sy: Sys, p: Panic]() -> Int {
-        let pb: Bytes[4] = bytes_new(4);
+        let pb: Array[4] u8 = array_repeat(0u8, 4);
         match sys_run[sy](op_cwd()) {
             Ok(d) => {
-                let n = put_str[p](&mut pb, 0usize, \"box\");
-                let r = match sys_run[sy](op_openat(&d, slice[p](&pb, 0usize, n), 32)) {
+                let n = put_str[p](array_view_mut(&mut pb), 0usize, \"box\");
+                let r = match sys_run[sy](op_openat(&d, slice[p](array_view(&pb), 0usize, n), 32)) {
                     Ok(b) => {
                         let v = open_in[sy, p](&b, \"esc\", 1);
                         v = v *% 100 +% open_in[sy, p](&b, \"esc\", 32);
@@ -9951,26 +9951,26 @@ fn close_answers_sync_error_real_backends() {
 #[test]
 fn env_args_and_vars() {
     let src = "fn main[e: Env, p: Panic]() -> Int {
-        let b: Bytes[4] = bytes_new(4);
+        let b: Array[4] u8 = array_repeat(0u8, 4);
         let n = 0;
         let total = 0;
         let first = 0;
         loop {
-            match e.arg(wrap<Int, usize>(n), &mut b) {
+            match e.arg(wrap<Int, usize>(n), array_view_mut(&mut b)) {
                 Ok(len) => {
                     total = total +% wrap<usize, Int>(len);
-                    if n == 0 { first = match byte_get(&b, 0usize) { Some(x) => from<u8, Int>(x), None => 0 } } else { () };
+                    if n == 0 { first = match byte_get(array_view(&b), 0usize) { Some(x) => from<u8, Int>(x), None => 0 } } else { () };
                     n = n +% 1
                 },
                 Err(err) => { break }
             }
         };
-        let name: Bytes[13] = bytes_new(13);
-        let k = put_str[p](&mut name, 0usize, \"WEIR_TEST_VAR\");
-        let v = match e.var(&name, &mut b) { Ok(len) => wrap<usize, Int>(len), Err(err) => 0 -% err };
-        let bad: Bytes[1] = bytes_new(1);
-        let j = put_str[p](&mut bad, 0usize, \"=\");
-        let w = match e.var(&bad, &mut b) { Ok(len) => 0, Err(err) => err };
+        let name: Array[13] u8 = array_repeat(0u8, 13);
+        let k = put_str[p](array_view_mut(&mut name), 0usize, \"WEIR_TEST_VAR\");
+        let v = match e.var(array_view(&name), array_view_mut(&mut b)) { Ok(len) => wrap<usize, Int>(len), Err(err) => 0 -% err };
+        let bad: Array[1] u8 = array_repeat(0u8, 1);
+        let j = put_str[p](array_view_mut(&mut bad), 0usize, \"=\");
+        let w = match e.var(array_view(&bad), array_view_mut(&mut b)) { Ok(len) => 0, Err(err) => err };
         n *% 100000000 +% total *% 1000000 +% first *% 1000 +% v *% 10 +% if w == 22 { 1 } else { 0 }
     }";
     let inside = in_slice("env", src);
@@ -10017,21 +10017,21 @@ fn env_args_and_vars() {
 #[test]
 fn env_listing_and_program_real_backends() {
     let src = "fn main[e: Env]() -> Int {
-        let b: Bytes[4] = bytes_new(4);
+        let b: Array[4] u8 = array_repeat(0u8, 4);
         let n = 0;
         let total = 0;
         let first = 0;
         loop {
-            match e.var_at(wrap<Int, usize>(n), &mut b) {
+            match e.var_at(wrap<Int, usize>(n), array_view_mut(&mut b)) {
                 Ok(len) => {
                     total = total +% wrap<usize, Int>(len);
-                    if n == 0 { first = match byte_get(&b, 0usize) { Some(x) => from<u8, Int>(x), None => 0 } } else { () };
+                    if n == 0 { first = match byte_get(array_view(&b), 0usize) { Some(x) => from<u8, Int>(x), None => 0 } } else { () };
                     n = n +% 1
                 },
                 Err(err) => { break }
             }
         };
-        let name = match e.program(&mut b) { Ok(len) => wrap<usize, Int>(len), Err(err) => 0 -% err };
+        let name = match e.program(array_view_mut(&mut b)) { Ok(len) => wrap<usize, Int>(len), Err(err) => 0 -% err };
         n *% 100000000 +% total *% 100000 +% first *% 1000 +% name
     }";
     let bin = Bin::compile(&in_slice("env listing", src).ir, O2);
@@ -10646,7 +10646,7 @@ fn closed_stdout_ends_by_sigpipe_only_when_output_is_lost() {
 /// `axpy` over two views (decision 3856).
 const VIEWS: &str = r#"use std::buf::{Buf};
 
-fn axpy(y: &mut Slice<i32>, x: &Slice<i32>, a: i32) requires x.len == y.len {
+fn axpy(y: &mut [i32], x: &[i32], a: i32) requires x.len == y.len {
     for i in 0usize..y.len() {
         y[i] = y[i] +% a *% x[i];
     }

@@ -2,10 +2,10 @@
 // Differs from R-loan-two-phase-store-le-later-operand in one thing: `w = &c` between the store and the read. Taking `w = &b` in a later operand of the two-phase `&mut b` is allowed; only its use after the write is not.
 //~ OUTCOME value 0
 fn main[p: Panic]() -> u32 {
-    let b: Bytes[4] = bytes_new(4);
-    let c: Bytes[4] = bytes_new(4);
+    let b: Array[4] u8 = array_repeat(0u8, 4);
+    let c: Array[4] u8 = array_repeat(0u8, 4);
     let w = &c;
-    store_le<u32>[p](&mut b, 0usize, { w = &b; 7u32 });
+    store_le<u32>[p](array_view_mut(&mut b), 0usize, { w = &b; 7u32 });
     w = &c;
-    load_le<u32>(w, 0usize)
+    load_le<u32>(array_view(w), 0usize)
 }

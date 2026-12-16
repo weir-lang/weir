@@ -2,8 +2,8 @@
 // `fill` writes each element of the view through `slice_ref_mut`; the `Buf` sees the writes once the view ends.
 //~ OUTCOME value 23
 use std::buf::{Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::get as buf_get, Buf::slice_mut as buf_slice_mut};
-use std::slice::{get_mut as slice_ref_mut};
-fn fill(s: &mut Slice[_] Int, x: Int) -> Unit {
+use std::slice::{index_mut as slice_ref_mut};
+fn fill(s: &mut Slice Int, x: Int) -> Unit {
     let i = 0usize;
     loop {
         if i < s.len {

@@ -3,8 +3,8 @@
 //~ OUTCOME value 1
 fn run(g: fn() -> Unit) -> Unit { g() }
 fn main[p: Panic]() -> Int {
-    let b: Bytes[4] = bytes_new(4);
-    let s = slice_mut[p](&mut b, 1, 4);
+    let b: Array[4] u8 = array_repeat(0u8, 4);
+    let s = slice_mut[p](array_view_mut(&mut b), 1, 4);
     let f = || -> Unit { put_str[p](s, 0usize, "y"); };
     f();
     run(f);

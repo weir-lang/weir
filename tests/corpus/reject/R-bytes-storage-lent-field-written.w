@@ -5,19 +5,19 @@
 //~ UNCHECKED violation borrow-liveness
 use std::alloc::{bump_alloc};
 fn main() -> Int {
-    with al = Fixed(bytes_new(4096), 0usize) {
+    with al = Fixed(array_repeat(0u8, 4096), 0usize) {
         let a = arena[al]();
         with a { let r = rc[a.alloc](5); destroy r; };
         0
     }
 }
-fn wipe(b: &mut Bytes[4096]) -> Unit { *b = bytes_new(4096) }
-handler Fixed(mut buf: Bytes[4096], mut used: usize) for Alloc {
+fn wipe(b: &mut Array[4096] u8) -> Unit { *b = array_repeat(0u8, 4096) }
+handler Fixed(mut buf: Array[4096] u8, mut used: usize) for Alloc {
     tail alloc(l: Layout) {
         let m = unsafe {
             mem_from_ptr(bump_alloc(bytes_storage(&mut self.buf), &mut self.used, &l), l.size)
         };
-        let old = replace(&mut self.buf, bytes_new(4096));
+        let old = replace(&mut self.buf, array_repeat(0u8, 4096));
         m
     }
     tail free(p: Mem[_]) { wipe(&mut self.buf); discard p }

@@ -3,7 +3,7 @@
 //~ OUTCOME value 35
 use std::alloc::{bump_alloc};
 const LINE: usize = 64usize;
-handler Bump(mut buf: &mut Bytes, mut used: usize) for Alloc {
+handler Bump(mut buf: &mut Slice u8, mut used: usize) for Alloc {
     tail alloc(l: Layout) { unsafe { mem_from_ptr(bump_alloc(bytes_storage(&mut *self.buf), &mut self.used, &l), l.size) } }
     tail free(p: Mem[_]) { discard p }
     tail resize(p: &mut Mem[_], l: Layout) { () }
@@ -43,8 +43,8 @@ fn main[al: Alloc]() -> usize {
     let pl = pool[al]();
     let pr = with pl { grow[pl.alloc](8usize, 16usize) };
     destroy pl;
-    let buf = bytes_new(65536);
-    let br = with h = Bump(&mut buf, 0usize) {
+    let buf = array_repeat(0u8, 65536);
+    let br = with h = Bump(array_view_mut(&mut buf), 0usize) {
         let x = alloc_raw<u8>[h](3usize);
         grow[h](8usize, 16usize)
     };

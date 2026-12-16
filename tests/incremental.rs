@@ -203,13 +203,13 @@ fn const_edits_recheck_their_readers_only() {
 
 /// A `const` that sizes a field is re-evaluated after an edit of its initialiser that keeps its
 /// value and moves where the item, so its implicit capabilities' spans, end: the round that
-/// evaluates it parses the field as `Bytes[0]`, other declarations than the analysis before the
+/// evaluates it parses the field as `Array[0] u8`, other declarations than the analysis before the
 /// edit, so it reuses none of its checks, but the program's check, whose declarations are those
 /// again, reuses them all but the edited initialiser's (`comptime::evaluate` keeps the earlier
 /// analysis's check until a parse has its declarations; `check::same_declarations`).
 #[test]
 fn a_value_kept_through_a_round_of_other_declarations_reuses_the_checks_before_it() {
-    let src = "const N: usize = 4usize;\nstruct S: forget { b: Bytes[N] }\nfn reader() -> usize { N }\nfn main() -> usize { reader() }\n";
+    let src = "const N: usize = 4usize;\nstruct S: forget { b: Array[N] u8 }\nfn reader() -> usize { N }\nfn main() -> usize { reader() }\n";
     let edited = src.replace("= 4usize;", "= 2usize +% 2usize;");
     let run = edit_cold("c.w", src, &edited).expect("same as cold");
     assert!(run.same_declarations);
@@ -221,10 +221,10 @@ fn a_value_kept_through_a_round_of_other_declarations_reuses_the_checks_before_i
 /// may print it, so the messages equal a cold check's.
 #[test]
 fn a_length_respelled_with_its_value_rechecks_what_prints_it() {
-    let decl = "const N: usize = 4usize;\nfn take(b: Bytes[N]) -> Unit { () }\nfn main() -> Unit { take(true) }\n";
-    let body = "const N: usize = 4usize;\nfn main() -> Unit { let b: Bytes[N] = true; () }\n";
+    let decl = "const N: usize = 4usize;\nfn take(b: Array[N] u8) -> Unit { () }\nfn main() -> Unit { take(true) }\n";
+    let body = "const N: usize = 4usize;\nfn main() -> Unit { let b: Array[N] u8 = true; () }\n";
     for src in [decl, body] {
-        let edited = src.replace("Bytes[N]", "Bytes[4]");
+        let edited = src.replace("Array[N] u8", "Array[4] u8");
         let run = edit_cold("c.w", src, &edited).expect("same as cold");
         assert!(!run.cold_diags().is_empty(), "{edited}");
     }
@@ -287,13 +287,13 @@ fn a_clause_edit_moving_a_resume_out_of_tail_position_rechecks_the_with() {
     assert!(!run.cold_diags().is_empty(), "{edited}");
 }
 
-/// The program's check reuses an evaluation round's check of `f`, whose body spells `Bytes[N]`,
+/// The program's check reuses an evaluation round's check of `f`, whose body spells `Array[N] u8`,
 /// when the values written since that round leave `N` as it was: a length and a fact term in a
 /// declaration (`requires i < N`) that read the same value change nothing (found by the
 /// mutation pass, `memo::refilled`).
 #[test]
 fn a_round_check_whose_lengths_and_facts_kept_their_values_is_reused() {
-    let src = "const N: usize = 4usize;\nfn f() -> usize { let b: Bytes[N] = bytes_new(N); bytes_len(&b) }\nconst M: usize = f();\nfn g(i: usize) -> usize requires i < N { i }\nfn main() -> usize { M +% g(0usize) }\n";
+    let src = "const N: usize = 4usize;\nfn f() -> usize { let b: Array[N] u8 = array_repeat(0u8, N); bytes_len(array_view(&b)) }\nconst M: usize = f();\nfn g(i: usize) -> usize requires i < N { i }\nfn main() -> usize { M +% g(0usize) }\n";
     let an = Analysis::new("c.w", src);
     let r = an.report().expect("parses");
     assert!(r.diags.is_empty(), "{:?}", r.diags);
@@ -598,7 +598,7 @@ fn an_added_item_rechecks_its_readers_only() {
 /// (`memo::changed`, `memo::edit`).
 #[test]
 fn an_added_item_rechecks_the_items_it_moves() {
-    let src = "fn other() -> Int { 2 }\nconst N: usize = 4usize;\nfn take(b: Bytes[N]) -> Unit { () }\nfn main() -> Int { take(true); 3 }\n";
+    let src = "fn other() -> Int { 2 }\nconst N: usize = 4usize;\nfn take(b: Array[N] u8) -> Unit { () }\nfn main() -> Int { take(true); 3 }\n";
     let edited = src.replace("const N", "fn added() -> Int { 1 }\nconst N");
     let old = Analysis::new("m.w", src);
     let new = Analysis::new("m.w", &edited);

@@ -1,5 +1,5 @@
 //! Control flow (surface.md §5): `if`, `loop`, `while`, `for` over a range, a `Buf<T>`,
-//! `Slice<T>` or `[T; N]` borrow, a view's `chunks_exact(N)` or an `Iterator`, range values,
+//! `[T]` or `[T; N]` borrow, a view's `chunks_exact(N)` or an `Iterator`, range values,
 //! `return` and `break` values, and `?`.
 
 use std::collections::HashSet;
@@ -24,7 +24,7 @@ struct Conversion {
 }
 
 /// What a `for` loop iterates: a range `lo..hi` (`inclusive`: `..=`), or the elements of a
-/// `Buf<T>`, `Slice<T>` or `[T; N]` place `base` (`view`), borrowed `&` or `&mut` (`mutable`).
+/// `Buf<T>`, `[T]` or `[T; N]` place `base` (`view`), borrowed `&` or `&mut` (`mutable`).
 #[derive(Clone)]
 pub(super) enum ForSource<'a> {
     Range {
@@ -824,7 +824,7 @@ impl BodyLowerer<'_> {
         self.typed(for_kind, span, ITy::Unit)
     }
 
-    /// `for var in iter` without `..`: the counted loop over a `Buf<T>` or `Slice<T>` borrow, the
+    /// `for var in iter` without `..`: the counted loop over a `Buf<T>` or `[T]` borrow, the
     /// chunk loop of `s.chunks_exact(N)`, or else the pull loop over an `Iterator` value or a
     /// cursor; `&e` (`&mut e`) of any other type with an inherent `iter` (`iter_mut`) pulls
     /// `e.iter()` (`e.iter_mut()`), and `&e` of a type with neither form is `S-Type`.
@@ -852,15 +852,7 @@ impl BodyLowerer<'_> {
             _ => (iter, None),
         };
         let view = self.view_of(place);
-        if let Shape::Bytes(_) = view.shape {
-            self.err(
-                SRule::Type,
-                iter.span,
-                super::route::BYTES_NOT_ITERATED.to_string(),
-            );
-            return self.error_node(span);
-        }
-        let array = matches!(view.shape, Shape::Array { .. });
+        let array = view.is_array();
         if !view.is_view() && !array {
             if let Some(mutable) = borrowed
                 && self.indexable(place, mutable)
@@ -1013,7 +1005,7 @@ impl BodyLowerer<'_> {
         })
     }
 
-    /// `for var in s.chunks_exact(N)` over a `Buf<T>`, a `Slice<T>` or an array `s` (through at
+    /// `for var in s.chunks_exact(N)` over a `Buf<T>`, a `[T]` or an array `s` (through at
     /// most one borrow; an array's view, systems.md §18.3), `N` a positive literal: `var` is each
     /// `&s[i..i + N]` in turn, the last `len % N` elements left, and `N <= var.len()` is a fact
     /// in the body. A sub-view's length is no fact of the checker, so the body runs under that
@@ -1059,7 +1051,7 @@ impl BodyLowerer<'_> {
                 self.err(
                     SRule::Type,
                     recv.span,
-                    "`chunks_exact` splits a `Buf<T>`, a `Slice<T>` or an array",
+                    "`chunks_exact` splits a `Buf<T>`, a `[T]` or an array",
                 );
                 return self.error_node(span);
             }

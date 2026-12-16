@@ -11,11 +11,11 @@ fn put<r: region>[pn: Panic, fs: Fs](g: Gen[r] Tracked[File], t: Tracked[File]) 
     destroy old
 }
 fn main[al: Alloc, pn: Panic, p: Process]() -> Unit {
-    let buf = bytes_new(65536);
+    let buf = array_repeat(0u8, 65536);
     with fs = FsLog {
         let pl = pool[al]();
         let g: Gen[pl] Tracked[File] = gen_new(pl, tracked_arena[al]());
-        with al2 = FixedBuffer[p](&mut buf, 0usize) {
+        with al2 = FixedBuffer[p](array_view_mut(&mut buf), 0usize) {
             let t = tracked_arena[al2]();
             let u = with t { let x = alloc_ref(t, File { fd: 1 }); () };
             put[pn, fs](g, t)

@@ -53,10 +53,10 @@ pub fn plain_writes(h: &HandlerDecl) -> Vec<(Span, Option<String>)> {
 }
 
 /// Whether a borrow of type `&t` may point at a place of type `p` (`state_lends`): the same
-/// type constructor (a struct or enum by name), raw storage and its views alike, any type for
-/// a type parameter or answer type.
+/// type constructor (a struct or enum by name), raw storage, arrays and their views alike, any
+/// type for a type parameter or answer type.
 fn same_shape(t: &Ty, p: &Ty) -> bool {
-    let raw = |t: &Ty| matches!(t, Ty::Ptr(..) | Ty::Slice(..) | Ty::Bytes(_));
+    let raw = |t: &Ty| matches!(t, Ty::Ptr(..) | Ty::Slice(..) | Ty::Array(..));
     let any = |t: &Ty| matches!(t, Ty::Param(_) | Ty::Answer(_) | Ty::Error);
     match (t, p) {
         _ if any(t) || any(p) => true,
@@ -990,9 +990,7 @@ impl<'p> Checker<'p> {
             // moved into an allocator's owner field (or a `T` field) forgets its brand: by value,
             // an unbranded owner type admits a branded one (W-Type clause 7).
             let t = &*super::opened(&inst_ft, t);
-            if !super::tywalk::unsizes_bytes(&inst_ft, t) {
-                self.expect_ty(&inst_ft, t, a.span);
-            }
+            self.expect_ty(&inst_ft, t, a.span);
         }
         let at = (&inst_reg, inst_reg.sig_renamed());
         self.cap_instance_check((&h.caps, &inst), &sub, at, span, &what);
@@ -3019,7 +3017,7 @@ impl<'p> Checker<'p> {
             Ty::Boxed(_, t)
             | Ty::RRef(_, t)
             | Ty::Ptr(_, t)
-            | Ty::Slice(_, t)
+            | Ty::Slice(t)
             | Ty::Gen(_, t)
             | Ty::Rc(_, _, t)
             | Ty::Mutex(t)
@@ -3042,7 +3040,6 @@ impl<'p> Checker<'p> {
             | Ty::Float(_)
             | Ty::Simd(..)
             | Ty::Mask(..)
-            | Ty::Bytes(_)
             | Ty::NewQueue
             | Ty::Fd
             | Ty::Group
@@ -3063,7 +3060,7 @@ impl<'p> Checker<'p> {
             Ty::Boxed(_, t)
             | Ty::RRef(_, t)
             | Ty::Ptr(_, t)
-            | Ty::Slice(_, t)
+            | Ty::Slice(t)
             | Ty::Gen(_, t)
             | Ty::Rc(_, _, t)
             | Ty::Mutex(t)
@@ -3085,7 +3082,6 @@ impl<'p> Checker<'p> {
             | Ty::Float(_)
             | Ty::Simd(..)
             | Ty::Mask(..)
-            | Ty::Bytes(_)
             | Ty::NewQueue
             | Ty::NewSlots
             | Ty::Fd

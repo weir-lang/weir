@@ -23,6 +23,10 @@ pub(super) struct ExprInfo {
     /// When the value is a call's result that is the element loan it lends (`element_loan`),
     /// that loan, the place itself, which `result_loan` refines nothing below.
     pub(super) lent: Option<usize>,
+    /// When the value is a pointer `slice_ptr` took from a view reached through `&mut`, kept
+    /// by offsets, tags, block tails and unwritten locals: it names slots whose
+    /// storage was charged for its elements where the view was made (R-TypeBound clause 10).
+    pub(super) exposed: bool,
 }
 
 /// The paths a condition leaves on (research/run-order.md §4.1, `Cond`): a comparison's, each
@@ -85,6 +89,7 @@ impl ExprInfo {
             owner,
             cond: None,
             lent: None,
+            exposed: false,
         }
     }
     /// A value with no effect.
@@ -137,6 +142,7 @@ impl ValueJoin {
             owner: self.owner.unwrap_or(Owner::Fresh),
             cond: None,
             lent: None,
+            exposed: false,
         }
     }
 }

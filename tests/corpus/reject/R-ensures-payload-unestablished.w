@@ -2,8 +2,8 @@
 // A construction of the guarded variant owes the atom of its payload, judged as a returned value is (clauses 2, 5).
 //~ ERROR R-EnsureFact @7
 //~ UNCHECKED violation fact
-use std::slice::{get as slice_get};
-fn bad(b: &Slice[_] u8) -> Option<usize> ensures Some(i) => i < b.len {
+use std::slice::{index as slice_get};
+fn bad(b: &Slice u8) -> Option<usize> ensures Some(i) => i < b.len {
     Some<usize>(b.len)
 }
 fn main() -> u8 {

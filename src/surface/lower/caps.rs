@@ -488,11 +488,17 @@ pub fn resolve_cap_param(
         Some(r) if r != AMBIENT => {
             format!("no `{eff_str}` capability serving region `{r}` in scope")
         }
-        // `for x in &v[..]` asks a `&Slice<T>` for an iterator, which none serves in scope:
+        // `for x in &v[..]` asks a `&[T]` for an iterator, which none serves in scope:
         // name what does iterate (the agent benchmark's `slice-for.weir`, r8900).
-        _ if effect.split("__").next() == Some("Iterator") && eff_str.contains("Slice") => format!(
-            "no `{eff_str}` capability in scope: a slice borrowed in the `for` header (`for x in &v[..]`) is no iterator; bind it first, `let s = &v[..]; for x in s`, or iterate a `Buf` whole, `for x in &v`"
-        ),
+        _ if effect.split("__").next() == Some("Iterator")
+            && want_args.iter().any(
+                |t| matches!(t, ITy::Borrow(_, inner, _) if matches!(**inner, ITy::Slice(_))),
+            ) =>
+        {
+            format!(
+                "no `{eff_str}` capability in scope: a slice borrowed in the `for` header (`for x in &v[..]`) is no iterator; bind it first, `let s = &v[..]; for x in s`, or iterate a `Buf` whole, `for x in &v`"
+            )
+        }
         _ => format!("no `{eff_str}` capability in scope"),
     };
     Err(SurfaceError::new(SRule::Cap, span, msg))

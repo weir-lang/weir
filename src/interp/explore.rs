@@ -1710,8 +1710,8 @@ effect E { tail op go() -> Unit; }
 handler Far[th: Threads] for E shared cross {
     tail go() {
         for i in 0usize..200usize { par[th] j in 0..2 { () } };
-        let bs: Bytes[2500] = bytes_new(2500);
-        for j in 0usize..2500usize { let w = byte_put(&mut bs, j, 1u8); () };
+        let bs: Array[2500] u8 = array_repeat(0u8, 2500usize);
+        for j in 0usize..2500usize { let w = byte_put(array_view_mut(&mut bs), j, 1u8); () };
         spin(300usize);
         let a = coin();
         spin(300usize);

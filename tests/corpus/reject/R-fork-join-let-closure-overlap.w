@@ -1,6 +1,6 @@
 // corpus.md §5.W.10 R-fork-join-let-closure-overlap ❌ R-Held, R-Loan, R-Spawn: a let-bound closure writing an overlapping view forked after another task
 use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::get as buf_get, Buf::slice_mut as buf_slice_mut};
-use std::slice::{get_mut as slice_ref_mut};
+use std::slice::{index_mut as slice_ref_mut};
 // --- shared setup ---
 effect Tasks {
     tail op open() -> Group;
@@ -63,7 +63,7 @@ handler Scope[t: Tasks portable migrates cross](g: Group) for Fork shared cross 
 //~ ERROR R-Loan @85
 //~ ERROR R-Spawn @85
 //~ UNCHECKED violation data-race
-fn fill(s: &mut Slice[_] Int, x: Int) -> Unit {
+fn fill(s: &mut Slice Int, x: Int) -> Unit {
     let i = 0usize;
     loop {
         if i < s.len {

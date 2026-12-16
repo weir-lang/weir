@@ -5,6 +5,6 @@
 effect E { tail op get() -> Int; }
 handler C[th: Threads, p: Panic](n: usize) for E shared cross {
     tail get() { 0 }
-    finally { let b: Bytes[8] = bytes_new(8); par[th] i in 0..self.n { byte_set[p](&mut b, i, 1u8); let x = byte_at[p](&b, i +% 1usize); () } }
+    finally { let b: Array[8] u8 = array_repeat(0u8, 8); par[th] i in 0..self.n { byte_set[p](array_view_mut(&mut b), i, 1u8); let x = byte_at[p](array_view(&b), i +% 1usize); () } }
 }
 fn main[th: Threads, p: Panic]() -> Int { with c = C[th, p](2usize) { c.get() } }

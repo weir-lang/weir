@@ -1,6 +1,7 @@
 //! Byte and buffer sugar (surface.md §10, decision 389 B3): indexing, ranges, element borrows
-//! and methods on `[u8; N]`, `&[u8]`, `Str`, `Buf<T>` and `Slice[r] T`; an inline array's
-//! (`[T; N]`) are in `array.rs`.
+//! and methods on `Str`, `Buf<T>` and `&[T]`, whose `u8` elements (`&[u8]`, `[u8; N]`) are
+//! read, written and ranged by the byte built-ins; an inline array's other forms (`[T; N]`)
+//! are in `array.rs`.
 
 use super::BodyLowerer;
 use super::arith::compound_op;
@@ -10,7 +11,7 @@ use crate::surface::{SRule, ast};
 use crate::syntax::RootEffect;
 use crate::syntax::{Builtin, BytesOp, Expr, IntTy, Len, Span};
 
-/// An element or range operation on a `Buf<T>` or `Slice[r] T` view.
+/// An element or range operation on a `Buf<T>` or `&[T]` view.
 #[derive(Clone, Copy)]
 enum ViewOp {
     /// `&v[i]`, `&mut v[i]`.
@@ -33,8 +34,8 @@ fn view_fn(op: ViewOp, slice: bool, mutable: bool, checked: bool) -> &'static st
         (ViewOp::Borrow, false, true) => {
             ["Buf__std__buf__get_mut", "Buf__std__buf__get_mut_checked"]
         }
-        (ViewOp::Borrow, true, false) => ["get_ref__std__slice", "get_ref_checked__std__slice"],
-        (ViewOp::Borrow, true, true) => ["get_mut__std__slice", "get_mut_checked__std__slice"],
+        (ViewOp::Borrow, true, false) => ["index_ref__std__slice", "index_ref_checked__std__slice"],
+        (ViewOp::Borrow, true, true) => ["index_mut__std__slice", "index_mut_checked__std__slice"],
         (ViewOp::Range, false, false) => ["Buf__std__buf__slice", "Buf__std__buf__slice_checked"],
         (ViewOp::Range, false, true) => [
             "Buf__std__buf__slice_mut",
@@ -43,7 +44,7 @@ fn view_fn(op: ViewOp, slice: bool, mutable: bool, checked: bool) -> &'static st
         (ViewOp::Range, true, false) => ["range__std__slice", "range_checked__std__slice"],
         (ViewOp::Range, true, true) => ["range_mut__std__slice", "range_mut_checked__std__slice"],
         (ViewOp::Get, false, _) => ["Buf__std__buf__get", "Buf__std__buf__get_checked"],
-        (ViewOp::Get, true, _) => ["get__std__slice", "get_checked__std__slice"],
+        (ViewOp::Get, true, _) => ["index__std__slice", "index_checked__std__slice"],
         (ViewOp::Replace, false, _) => [
             "Buf__std__buf__replace_at",
             "Buf__std__buf__replace_at_checked",
@@ -54,7 +55,8 @@ fn view_fn(op: ViewOp, slice: bool, mutable: bool, checked: bool) -> &'static st
 }
 
 impl BodyLowerer<'_> {
-    /// `&b[…]`, `&mut b[…]`: a range of a view or of bytes, or an element borrow of a view.
+    /// `&b[…]`, `&mut b[…]`: a range of a view, an array or bytes, or an element borrow of a
+    /// view or an array (`&u8` of bytes too).
     pub(super) fn lower_index_borrow(
         &mut self,
         mutable: bool,
@@ -66,25 +68,20 @@ impl BodyLowerer<'_> {
         let Some(view) = self.index_view(base, index, span) else {
             return self.error_node(span);
         };
-        if let ast::IndexArg::Range { .. } = index
-            && view.is_view()
-            && self.expects_byte_view(base, expected)
-        {
-            // A `Buf<u8>`'s or `&Slice<u8>`'s range where a byte view is expected: its bytes, as
-            // `slice_bytes(&v[a..b])` written, the conversion Rust's deref coercion makes.
-            let kind = ast::ExprKind::Index {
-                base: Box::new(base.clone()),
-                index: index.clone(),
-            };
-            let range = ast::Expr { kind, span };
-            let range = ast::Expr {
-                kind: ast::ExprKind::Borrow(mutable, Box::new(range)),
-                span,
-            };
-            let call = super::route::slice_bytes(mutable, range, span);
-            return self.lower_expr(&call, expected);
-        }
         match index {
+            ast::IndexArg::Range { lo, hi }
+                if view.is_bytes() || !view.is_view() && !view.is_array() =>
+            {
+                self.lower_byte_slice(
+                    mutable,
+                    base,
+                    view,
+                    lo.as_deref(),
+                    hi.as_deref(),
+                    span,
+                    expected,
+                )
+            }
             ast::IndexArg::Range { lo, hi } if view.is_view() => self.lower_view_slice(
                 mutable,
                 base,
@@ -94,17 +91,7 @@ impl BodyLowerer<'_> {
                 span,
                 expected,
             ),
-            ast::IndexArg::Range { lo, hi } if matches!(view.shape, Shape::Array { .. }) => self
-                .lower_array_range(
-                    mutable,
-                    base,
-                    view,
-                    lo.as_deref(),
-                    hi.as_deref(),
-                    span,
-                    expected,
-                ),
-            ast::IndexArg::Range { lo, hi } => self.lower_byte_slice(
+            ast::IndexArg::Range { lo, hi } => self.lower_array_range(
                 mutable,
                 base,
                 view,
@@ -116,34 +103,36 @@ impl BodyLowerer<'_> {
             ast::IndexArg::Elem(i) if view.is_view() => {
                 self.lower_buf_borrow(mutable, base, view, i, span, expected)
             }
-            ast::IndexArg::Elem(i) if matches!(view.shape, Shape::Array { .. }) => {
+            ast::IndexArg::Elem(i) if view.is_array() => {
                 self.lower_array_borrow(mutable, base, view, i, span, expected)
             }
+            // A base of no known type yet, or in error: its element type is not known either.
             ast::IndexArg::Elem(_) => {
-                self.err(
-                    SRule::Type,
-                    span,
-                    "a borrow of one byte (`&b[i]`) is not supported yet: read the byte with `b[i]`, or borrow a one-byte view `&b[i..i + 1]`",
-                );
+                if self.peek(base, |bl, ty| bl.infer.has_unsolved(ty)) {
+                    let msg = "the type of the indexed value must be known here: annotate it";
+                    self.err(SRule::Type, span, msg);
+                }
                 self.error_node(span)
             }
         }
     }
 
     /// The element type a range of `base` holds, as a message names it, when `base` is an
-    /// array, a `Buf` or a slice; `None` for bytes.
+    /// array, a `Buf` or a slice of elements other than `u8`; `None` for bytes.
     fn range_elem(&mut self, base: &ast::Expr) -> Option<String> {
         let t = self.peek(base, |bl, ty| bl.view_elem(ty))?;
+        if self.infer.shallow_resolve(&t).is_u8() {
+            return None;
+        }
         Some(self.infer.zonk_lossy(&t).to_string())
     }
 
     /// The view `base[…]` indexes, peeked once; `None`, reported as `S-Type` at `span`, when no
-    /// index form takes `base` (surface.md §5): it is neither an array, a `Buf`, a slice nor
-    /// bytes, through at most one borrow. A base whose type is not known yet, or is an error
-    /// already reported, takes the byte form, which settles it.
+    /// index form takes `base` (surface.md §5): it is neither an array, a `Buf` nor a slice,
+    /// through at most one borrow. A base whose type is not known yet, or is an error already
+    /// reported, takes the byte form, which settles it.
     fn index_view(&mut self, base: &ast::Expr, index: &ast::IndexArg, span: Span) -> Option<View> {
-        let indexable =
-            |v: &View| v.is_view() || matches!(v.shape, Shape::Array { .. } | Shape::Bytes(_));
+        let indexable = |v: &View| v.is_view() || v.is_array();
         if let Some(view) = self.seen(base, |s| match s {
             super::Seen::View(v) if indexable(v) => Some(v.clone()),
             _ => None,
@@ -189,7 +178,7 @@ impl BodyLowerer<'_> {
     /// it; `None` for an array, a `Buf`, a slice or bytes, an unsolved type (not an unsuffixed
     /// literal's), `Never` and an error.
     fn unindexable(&self, ty: &ITy, view: &View) -> Option<String> {
-        if view.is_view() || matches!(view.shape, Shape::Array { .. } | Shape::Bytes(_)) {
+        if view.is_view() || view.is_array() {
             return None;
         }
         let inner = match self.infer.shallow_resolve(ty) {
@@ -209,8 +198,9 @@ impl BodyLowerer<'_> {
         Self::prim_ast(ast::Prim::Builtin(Builtin::Bytes(op)), args, span)
     }
 
-    /// The view argument of a byte built-in: `&base` (`&mut base`) for a `Bytes[n]` place, and the
-    /// `&Bytes` value itself, whose unsizing is checked at the call argument (R-Bytes).
+    /// The view argument of a byte built-in: `&base` (`&mut base`) for a byte array or view
+    /// place, and a borrow of one itself; the call views a byte array as the built-in takes it
+    /// (`unsize_arg`).
     pub(super) fn byte_view(base: &ast::Expr, view: View, mutable: bool) -> ast::Expr {
         match view.borrow {
             Some(_) => base.clone(),
@@ -244,7 +234,7 @@ impl BodyLowerer<'_> {
         self.lower_std_call(name, &[view, idx.clone()], span, expected)
     }
 
-    /// `&v[lo..hi]` and `&mut v[lo..hi]` on a `Buf<T>` or a `Slice[r] T`: `buf_slice(&v, lo, hi)` and
+    /// `&v[lo..hi]` and `&mut v[lo..hi]` on a `Buf<T>` or a `[T]`: `buf_slice(&v, lo, hi)` and
     /// `buf_slice_mut(&mut v, lo, hi)` (`slice_sub` and `slice_sub_mut` on a slice), or the
     /// `_checked` forms under `Panic`. A missing `lo` is `0`; a missing `hi` is `v.len`, so the base
     /// must be a name, a field or a deref, which is evaluated twice.
@@ -545,7 +535,9 @@ impl BodyLowerer<'_> {
         self.lower_std_call(callee, full, span, expected)
     }
 
-    /// `b[i]` is `byte_at(view, i)`; a byte range is a view and is written under `&` only.
+    /// `b[i]` of a byte view is `byte_at(view, i)`, of a `Buf` or another view its std
+    /// function's, of an array (a byte array too) `array_get`; a range is a view and is written
+    /// under `&` only.
     pub(super) fn lower_byte_read(
         &mut self,
         base: &ast::Expr,
@@ -558,10 +550,10 @@ impl BodyLowerer<'_> {
         };
         match index {
             ast::IndexArg::Elem(i) => {
-                if view.is_view() {
+                if view.is_view() && !view.is_bytes() {
                     return self.lower_buf_read(base, view, i, span, expected);
                 }
-                if let Shape::Array { .. } = view.shape {
+                if view.is_array() {
                     return self.lower_array_read(base, view, i, span, expected);
                 }
                 let arg = Self::byte_view(base, view, false);
@@ -591,7 +583,7 @@ impl BodyLowerer<'_> {
     }
 
     /// `&b[lo..hi]` is `slice(view, lo, hi)` and `&mut b[lo..hi]` is `slice_mut(view, lo, hi)`. A
-    /// missing `lo` is 0; a missing `hi` is the literal `n` of a `Bytes[n]` place, and otherwise
+    /// missing `lo` is 0; a missing `hi` is the length `N` of a `[u8; N]`, and otherwise
     /// `bytes_len` of the same view (so the base must be a place).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn lower_byte_slice(
@@ -609,7 +601,7 @@ impl BodyLowerer<'_> {
             span,
         });
         let fixed = match &view.shape {
-            Shape::Bytes(n) => n.clone(),
+            Shape::Array { len, .. } => Some(len.clone()),
             _ => None,
         };
         let view = Self::byte_view(base, view, mutable);
@@ -676,10 +668,10 @@ impl BodyLowerer<'_> {
             self.err(SRule::Type, span, msg);
             return self.error_node(span);
         };
-        if let Shape::Array { .. } = view.shape {
+        if view.is_array() {
             return self.lower_array_assign(op, base, view, idx, value, span, expected);
         }
-        if view.is_view() {
+        if view.is_view() && !view.is_bytes() {
             return self.lower_buf_assign(op, base, view, idx, value, span, expected);
         }
         self.next_b += 1;
@@ -753,10 +745,8 @@ impl BodyLowerer<'_> {
         )
     }
 
-    /// `[x; n]` of bytes is `bytes_new(n)`, a zeroed `Bytes[n]` (decision 389 B3), `n` a literal
-    /// or a `const` (decision 471); unless `x` is the literal `0`, `x` is evaluated once, first,
-    /// and a counted loop stores it in every byte with the proved `byte_set` (decision 4299).
-    /// Of any other element type it is `array_repeat(x, n)` (R-Array).
+    /// `[x; n]`: `array_repeat(x, n)` (R-Array), `n` a literal or a `const` (decision 471); a
+    /// byte array's too, `[0u8; n]` the zeroed one.
     pub(super) fn lower_array_repeat(
         &mut self,
         elem: &ast::Expr,
@@ -776,175 +766,7 @@ impl BodyLowerer<'_> {
                 return self.error_node(span);
             }
         };
-        if !self.byte_array_elems(std::slice::from_ref(elem), expected) {
-            let args = [elem.clone(), len];
-            return self.lower_array_prim(crate::syntax::ArrayOp::Repeat, &args, span, expected);
-        }
-        let zero = matches!(
-            elem.kind,
-            ast::ExprKind::Int(0, None | Some(IntTy::U8)) | ast::ExprKind::Byte(0)
-        );
-        let args = [len.clone()];
-        let exp = if zero { expected } else { None };
-        let (new, ty) = self.lower_builtin_call(Builtin::BytesNew, None, None, &args, span, exp);
-        // `bytes_new` types as `Bytes[N]` only for a literal or a `const` `N`.
-        if !matches!(ty, ITy::Bytes(Some(_))) {
-            self.err(SRule::Type, len.span, LEN);
-            return (new, ty);
-        }
-        if zero {
-            return (new, ty);
-        }
-        self.next_b += 1;
-        let k = self.next_b;
-        let (arr, x, i) = (format!("__ba{k}"), format!("__bx{k}"), format!("__bi{k}"));
-        let fill = Self::byte_fill(&arr, Self::name_ast(&i, span), Self::name_ast(&x, span));
-        let each = ast::ExprKind::For {
-            label: None,
-            var: ast::Ident {
-                name: i.clone(),
-                span,
-            },
-            lo: Box::new(ast::Expr {
-                kind: ast::ExprKind::Int(0, Some(IntTy::Usize)),
-                span,
-            }),
-            hi: Box::new(len),
-            inclusive: false,
-            body: ast::Block {
-                stmts: vec![ast::Stmt::Expr(fill)],
-                tail: None,
-                span,
-                end: span,
-            },
-        };
-        let u8_ty = ast::Ty {
-            kind: ast::TyKind::Fixed(IntTy::U8),
-            span,
-        };
-        let new = self.lowered_ast(new);
-        let stmts = vec![
-            Self::let_ast(&x, Some(u8_ty), elem.clone()),
-            Self::let_ast(&arr, None, new),
-            ast::Stmt::Expr(ast::Expr { kind: each, span }),
-        ];
-        self.lower_byte_array(stmts, &arr, span, expected)
-    }
-
-    /// `[a, b, …]` of `n` bytes is `bytes_new(n)`, then each element that is not the literal `0`
-    /// evaluated in order and stored by the proved `byte_set` (decision 4299). Of any other
-    /// element type it is the Core W array literal (R-Array).
-    pub(super) fn lower_array_list(
-        &mut self,
-        elems: &[ast::Expr],
-        span: Span,
-        expected: Option<&ITy>,
-    ) -> (Expr, ITy) {
-        if !self.byte_array_elems(elems, expected) {
-            return self.lower_core_array_list(elems, span, expected);
-        }
-        let n = ast::Expr {
-            kind: ast::ExprKind::Int(elems.len() as u64, None),
-            span,
-        };
-        let zero = |e: &ast::Expr| {
-            matches!(
-                e.kind,
-                ast::ExprKind::Int(0, None | Some(IntTy::U8)) | ast::ExprKind::Byte(0)
-            )
-        };
-        if elems.iter().all(zero) {
-            return self.lower_builtin_call(Builtin::BytesNew, None, None, &[n], span, expected);
-        }
-        let (new, _) = self.lower_builtin_call(Builtin::BytesNew, None, None, &[n], span, None);
-        self.next_b += 1;
-        let arr = format!("__ba{}", self.next_b);
-        let mut stmts = vec![Self::let_ast(&arr, None, self.lowered_ast(new))];
-        for (i, e) in elems.iter().enumerate().filter(|(_, e)| !zero(e)) {
-            let at = ast::Expr {
-                kind: ast::ExprKind::Int(i as u64, None),
-                span: e.span,
-            };
-            stmts.push(ast::Stmt::Expr(Self::byte_fill(&arr, at, e.clone())));
-        }
-        self.lower_byte_array(stmts, &arr, span, expected)
-    }
-
-    /// Whether an array literal's elements are bytes: the expected type is a byte array, or,
-    /// with no array type expected, each element is a `u8` (a byte literal is one) or an integer
-    /// whose type is still open (an unsuffixed literal's), and one is a `u8`: the open ones take
-    /// `u8`, as a literal operand takes the other operand's type, so `[b'+', id, 0, 0]` is a
-    /// `[u8; 4]`. With no `u8` among them (`[0; N]`, `[0, 1]`) it is `[Int; N]`, as in Rust.
-    /// Otherwise the literal is an inline array (R-Array).
-    fn byte_array_elems(&mut self, elems: &[ast::Expr], expected: Option<&ITy>) -> bool {
-        match expected.map(|t| self.infer.shallow_resolve(t)) {
-            Some(ITy::Bytes(_)) => return true,
-            Some(ITy::Array(..)) => return false,
-            _ => {}
-        }
-        let mut byte = elems.is_empty();
-        for e in elems {
-            // `Some(true)` a `u8`, `Some(false)` an open integer, `None` anything else.
-            let class = if matches!(e.kind, ast::ExprKind::Byte(_)) {
-                Some(true)
-            } else {
-                self.peek(e, |bl, t| match bl.infer.resolve(t) {
-                    ITy::Fixed(IntTy::U8) | ITy::Error | ITy::Never => Some(true),
-                    _ if bl.infer.is_literal(t) => Some(false),
-                    _ => None,
-                })
-            };
-            match class {
-                Some(b) => byte |= b,
-                None => return false,
-            }
-        }
-        byte
-    }
-
-    /// `byte_set(&mut arr, at, v)`, the proved form: an array literal's indices are in range.
-    fn byte_fill(arr: &str, at: ast::Expr, v: ast::Expr) -> ast::Expr {
-        let span = v.span;
-        let view = ast::Expr {
-            kind: ast::ExprKind::Borrow(true, Box::new(Self::name_ast(arr, span))),
-            span,
-        };
-        let set = ast::Prim::Proved(Builtin::Bytes(BytesOp::Set));
-        Self::prim_ast(set, vec![view, at, v], span)
-    }
-
-    /// `let name[: ty] = init;`, a binding the elaboration introduces.
-    fn let_ast(name: &str, ty: Option<ast::Ty>, init: ast::Expr) -> ast::Stmt {
-        let span = init.span;
-        ast::Stmt::Let {
-            name: ast::Ident {
-                name: name.to_string(),
-                span,
-            },
-            ty,
-            init,
-            span,
-        }
-    }
-
-    /// The block `{ stmts arr }` an array literal elaborates to.
-    fn lower_byte_array(
-        &mut self,
-        stmts: Vec<ast::Stmt>,
-        arr: &str,
-        span: Span,
-        expected: Option<&ITy>,
-    ) -> (Expr, ITy) {
-        let block = ast::Block {
-            stmts,
-            tail: Some(Box::new(Self::name_ast(arr, span))),
-            span,
-            end: span,
-        };
-        let block = ast::Expr {
-            kind: ast::ExprKind::Block(block),
-            span,
-        };
-        self.lower_expr(&block, expected)
+        let args = [elem.clone(), len];
+        self.lower_array_prim(crate::syntax::ArrayOp::Repeat, &args, span, expected)
     }
 }

@@ -998,7 +998,7 @@ impl<S: Source> Gen<S> {
                 };
                 let src = if mt == "&mut " { "&*s" } else { "s" };
                 self.items.push(format!(
-                    "fn {h}(s: {mt}Slice[_] {l}, i: usize) -> Int {{ if {n}usize <= s.len {{ if i <= sub_proved(s.len, {n}usize) {{ let {v} = simd_load<{s}>({src}, i); {store}{red} }} else {{ 0 }} }} else {{ 0 }} }}"
+                    "fn {h}(s: {mt}Slice {l}, i: usize) -> Int {{ if {n}usize <= s.len {{ if i <= sub_proved(s.len, {n}usize) {{ let {v} = simd_load<{s}>({src}, i); {store}{red} }} else {{ 0 }} }} else {{ 0 }} }}"
                 ));
                 format!("let {w} = {view_fn}<{l}>({arg}, 0usize, {view}usize); {h}({w}, {j})")
             }
@@ -1027,7 +1027,7 @@ impl<S: Source> Gen<S> {
         out.push(format!("destroy[{fr}] {b};"));
     }
 
-    /// `store_le`/`store_be` of a vector into a `Bytes[k]` and `load_le`/`load_be` of it back,
+    /// `store_le`/`store_be` of a vector into a `Array[k] u8` and `load_le`/`load_be` of it back,
     /// each order drawn (systems.md §18.7): proved at a constant offset inside the bytes, or
     /// `[p]` on a catching `Panic` at one that may pass the end.
     fn vec_window(&mut self, out: &mut Vec<String>, d: u32) {
@@ -1042,10 +1042,10 @@ impl<S: Source> Gen<S> {
         let x = self.guarded(x).code;
         let red = small(s.lane, &self.reduce(s, &v));
         let (so, lo) = (self.rng.pick(&["le", "be"]), self.rng.pick(&["le", "be"]));
-        out.push(format!("let {c}: Bytes[{k}] = bytes_new({k});"));
+        out.push(format!("let {c}: Array[{k}] u8 = array_repeat(0u8, {k});"));
         let ops = |p: &str| {
             format!(
-                "store_{so}{p}(&mut {c}, {j}, {x}); let {v} = load_{lo}<{s}>{p}(&{c}, {j}); {red}"
+                "store_{so}{p}(array_view_mut(&mut {c}), {j}, {x}); let {v} = load_{lo}<{s}>{p}(array_view(&{c}), {j}); {red}"
             )
         };
         let code = if proved {

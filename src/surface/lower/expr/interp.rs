@@ -245,7 +245,7 @@ fn hole_derefs(ty: &ITy) -> usize {
     let mut n = 0;
     let mut t = ty;
     while let ITy::Borrow(_, inner, _) = t {
-        if matches!(**inner, ITy::Bytes(None) | ITy::Slice(..)) {
+        if matches!(**inner, ITy::Slice(_)) {
             break;
         }
         n += 1;

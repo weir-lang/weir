@@ -5,20 +5,20 @@ fn code(r: Result<usize, Int>) -> Int {
     match r { Ok(n) => wrap<usize, Int>(n), Err(e) => 0 -% e }
 }
 fn main[sy: Sys]() -> Int {
-    let four: Bytes[4] = bytes_new(4);
-    let one: Bytes[1] = bytes_new(1);
-    let empty: Bytes[0] = bytes_new(0);
-    let back: Bytes[4] = bytes_new(4);
+    let four: Array[4] u8 = array_repeat(0u8, 4);
+    let one: Array[1] u8 = array_repeat(0u8, 1);
+    let empty: Array[0] u8 = array_repeat(0u8, 0);
+    let back: Array[4] u8 = array_repeat(0u8, 4);
     match sys_run[sy](op_cwd()) {
         Ok(d) => {
-            let name: Bytes[1] = bytes_new(1);
-            let named = byte_put(&mut name, 0, 102u8);
-            let r = match sys_run[sy](op_openat(&d, &name, 15)) {
+            let name: Array[1] u8 = array_repeat(0u8, 1);
+            let named = byte_put(array_view_mut(&mut name), 0, 102u8);
+            let r = match sys_run[sy](op_openat(&d, array_view(&name), 15)) {
                 Ok(fd) => {
-                    let a = sys_run[sy](op_write_at(&fd, &four, 0usize));
-                    let b = sys_run[sy](op_write_at(&fd, &one, 0usize));
-                    let c = sys_run[sy](op_read_at(&fd, &mut back, 0usize));
-                    let d = sys_run[sy](op_write_at(&fd, &empty, 9223372036854775807usize));
+                    let a = sys_run[sy](op_write_at(&fd, array_view(&four), 0usize));
+                    let b = sys_run[sy](op_write_at(&fd, array_view(&one), 0usize));
+                    let c = sys_run[sy](op_read_at(&fd, array_view_mut(&mut back), 0usize));
+                    let d = sys_run[sy](op_write_at(&fd, array_view(&empty), 9223372036854775807usize));
                     sys_run[sy](op_close(fd));
                     code(c) *% 100 +% code(d)
                 },

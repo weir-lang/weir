@@ -5,12 +5,12 @@
 use std::alloc::{bump_alloc};
 handler Catch for Throw { raise throw(m: Str) { event("caught") } }
 struct G: destruct { n: Int } drop { event("drop") }
-handler Fixed(mut buf: &mut Bytes, mut used: usize) for Alloc { tail alloc(l: Layout) { unsafe { mem_from_ptr(bump_alloc(bytes_storage(&mut *self.buf), &mut self.used, &l), l.size) } } tail free(p: Mem[_]) { discard p } tail resize(p: &mut Mem[_], l: Layout) { () } }
+handler Fixed(mut buf: &mut Slice u8, mut used: usize) for Alloc { tail alloc(l: Layout) { unsafe { mem_from_ptr(bump_alloc(bytes_storage(&mut *self.buf), &mut self.used, &l), l.size) } } tail free(p: Mem[_]) { discard p } tail resize(p: &mut Mem[_], l: Layout) { () } }
 struct Node: forget copy { key: Int }
 struct Cache: forget { a: Arena, head: Option<Ref[home] Node> }
 fn helper(g: fn() -> Unit) -> Unit {
-    let buf = bytes_new(64);
-    with al = Fixed(&mut buf, 0usize) {
+    let buf = array_repeat(0u8, 64);
+    with al = Fixed(array_view_mut(&mut buf), 0usize) {
         let s = arena[al]();
         let c = Cache { a: s, head: None<Ref[s] Node> };
         if coin() { forget c; } else { () };

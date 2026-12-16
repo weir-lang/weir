@@ -8,7 +8,7 @@
 //~ ERROR W-Link @15
 struct P: forget copy { a: i32 }
 extern "C" fn c_a(o: Option<&P>) -> i32 with {} link "c_a" { 0i32 }
-extern "C" fn c_b(v: &Slice[_] char) -> i32 with {} link "c_b" { 0i32 }
+extern "C" fn c_b(v: &Slice char) -> i32 with {} link "c_b" { 0i32 }
 extern "C" fn c_c(n: i32) -> Ptr[heap] u8 with {} link "c_c" { ptr_null<u8>() }
 extern "C" fn c_d(n: i32) -> Option<Ptr[heap] u8> with {} link "c_d" { None<Ptr[heap] u8> }
 struct Wrap<T>: forget { v: T }

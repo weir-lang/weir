@@ -5,8 +5,8 @@
 fn main[sy: Sys]() -> Int {
     match sys_run[sy](op_cwd()) {
         Ok(d) => {
-            let t: Bytes[1] = bytes_new(1);
-            let b: Bytes[8] = bytes_new(8);
+            let t: Array[1] u8 = array_repeat(0u8, 1);
+            let b: Array[8] u8 = array_repeat(0u8, 8);
             let r = match sys_run[sy](op_readlinkat(&d, &mut b)) { Ok(n) => 0, Err(e) => e };
             let s = match sys_run[sy](op_symlinkat(&d, &t)) { Ok(u) => 0, Err(e) => e };
             sys_run[sy](op_close(d));

@@ -19,27 +19,27 @@ fn wordsk(a: Simd[16] i16) -> Simd[8] i32 { simd_madd(a, simd_bitcast<Simd[16] i
 fn bytesk(a: Simd[32] u8) -> Simd[16] i16 { simd_saturating_madd(a, simd_bitcast<Simd[32] i8>(simd_splat<Simd[16] u16>(320u16))) }
 
 // 64 bytes, byte `k` `k * m + s` (wrapping), bytes 0 to 3 then `head`'s.
-fn fill(s: u8, m: usize, head: Simd[4] u8) -> Bytes[64] {
-    let b: Bytes[64] = bytes_new(64);
+fn fill(s: u8, m: usize, head: Simd[4] u8) -> Array[64] u8 {
+    let b: Array[64] u8 = array_repeat(0u8, 64);
     let k = 0usize;
-    loop { if k < 64usize { byte_put(&mut b, k, wrap<usize, u8>(k *% m) +% s); k = k +% 1usize } else { break } };
-    store_le(&mut b, 0, head);
+    loop { if k < 64usize { byte_put(array_view_mut(&mut b), k, wrap<usize, u8>(k *% m) +% s); k = k +% 1usize } else { break } };
+    store_le(array_view_mut(&mut b), 0, head);
     b
 }
-fn words(acc: Int, a: &Bytes[64], b: &Bytes[64]) -> Int {
-    let acc = mix(acc, from<i32, Int>(simd_lane(words2(load_le<Simd[2] i16>(a, 0), load_le<Simd[2] i16>(b, 0)), 0usize)));
-    let acc = mix(acc, from<i32, Int>(simd_reduce_xor(words8(load_le<Simd[8] i16>(a, 0), load_le<Simd[8] i16>(b, 0)))));
-    let acc = mix(acc, from<i32, Int>(simd_reduce_xor(words16(load_le<Simd[16] i16>(a, 0), load_le<Simd[16] i16>(b, 0)))));
-    let acc = mix(acc, from<i32, Int>(simd_reduce_xor(wordsk(load_le<Simd[16] i16>(a, 32)))));
-    let w = words32(load_le<Simd[32] i16>(a, 0), load_le<Simd[32] i16>(b, 0));
+fn words(acc: Int, a: &Array[64] u8, b: &Array[64] u8) -> Int {
+    let acc = mix(acc, from<i32, Int>(simd_lane(words2(load_le<Simd[2] i16>(array_view(a), 0), load_le<Simd[2] i16>(array_view(b), 0)), 0usize)));
+    let acc = mix(acc, from<i32, Int>(simd_reduce_xor(words8(load_le<Simd[8] i16>(array_view(a), 0), load_le<Simd[8] i16>(array_view(b), 0)))));
+    let acc = mix(acc, from<i32, Int>(simd_reduce_xor(words16(load_le<Simd[16] i16>(array_view(a), 0), load_le<Simd[16] i16>(array_view(b), 0)))));
+    let acc = mix(acc, from<i32, Int>(simd_reduce_xor(wordsk(load_le<Simd[16] i16>(array_view(a), 32)))));
+    let w = words32(load_le<Simd[32] i16>(array_view(a), 0), load_le<Simd[32] i16>(array_view(b), 0));
     mix(mix(acc, from<i32, Int>(simd_reduce_xor(w))), from<i32, Int>(simd_lane(w, 15usize)))
 }
-fn bytes(acc: Int, a: &Bytes[64], b: &Bytes[64]) -> Int {
-    let acc = mix(acc, from<i16, Int>(simd_reduce_xor(bytes8(load_le<Simd[8] u8>(a, 0), load_le<Simd[8] i8>(b, 0)))));
-    let acc = mix(acc, from<i16, Int>(simd_reduce_xor(bytes16(load_le<Simd[16] u8>(a, 0), load_le<Simd[16] i8>(b, 0)))));
-    let acc = mix(acc, from<i16, Int>(simd_reduce_xor(bytes32(load_le<Simd[32] u8>(a, 0), load_le<Simd[32] i8>(b, 0)))));
-    let acc = mix(acc, from<i16, Int>(simd_reduce_xor(bytesk(load_le<Simd[32] u8>(a, 32)))));
-    let w = bytes64(load_le<Simd[64] u8>(a, 0), load_le<Simd[64] i8>(b, 0));
+fn bytes(acc: Int, a: &Array[64] u8, b: &Array[64] u8) -> Int {
+    let acc = mix(acc, from<i16, Int>(simd_reduce_xor(bytes8(load_le<Simd[8] u8>(array_view(a), 0), load_le<Simd[8] i8>(array_view(b), 0)))));
+    let acc = mix(acc, from<i16, Int>(simd_reduce_xor(bytes16(load_le<Simd[16] u8>(array_view(a), 0), load_le<Simd[16] i8>(array_view(b), 0)))));
+    let acc = mix(acc, from<i16, Int>(simd_reduce_xor(bytes32(load_le<Simd[32] u8>(array_view(a), 0), load_le<Simd[32] i8>(array_view(b), 0)))));
+    let acc = mix(acc, from<i16, Int>(simd_reduce_xor(bytesk(load_le<Simd[32] u8>(array_view(a), 32)))));
+    let w = bytes64(load_le<Simd[64] u8>(array_view(a), 0), load_le<Simd[64] i8>(array_view(b), 0));
     let acc = mix(mix(acc, from<i16, Int>(simd_reduce_xor(w))), from<i16, Int>(simd_lane(w, 0usize)));
     mix(mix(acc, from<i16, Int>(simd_lane(w, 1usize))), from<i16, Int>(simd_lane(w, 31usize)))
 }

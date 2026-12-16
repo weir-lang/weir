@@ -40,7 +40,7 @@ It grows with the language. When a review rewrites code that checked into a bett
 | a `while i < b.len() { if b[i] == b'\n' { … } }` loop to find, count or skip bytes | `find(b, i, b'\n')`, `count`, `skip_while`, or `for blk in blocks(b, i, fill)` with `blk.eq(c)` masks (`std::scan`) | 9 |
 | a hand-written `contains`, `rfind`, `starts_at`, `repeat` or decimal append over bytes or text | `b.rfind(p)`, `b.find_any(set)`, `b.strip_prefix(p)`, `b.repeat(n)` on bytes, `std::bytes::contains(b, p)` for a subsequence, `put_uint(&mut out, n)`; `s.find(p)`, `s.split(",")`, `s.trim()` on a `Str` or `String`, `out.push_fmt(&n)` into a `String in heap` | 9 |
 | `trim(b)`, `find(b, p)`, `parse_u64(w)`: `std::bytes`' functions called as functions | `b.trim()`, `b.find(p)`, `w.parse_u64()`, on a `&[u8]`, a `[u8; N]` or a `Buf<u8>` | 8 |
-| `v.as_bytes()`, `slice_bytes(&v[a..b])` to pass a `Buf<u8>`'s bytes for a `&[u8]` | `&v[..]`, `&v[a..b]` | 8 |
+| `v.as_bytes()` to pass a `Buf<u8>`'s bytes for a `&[u8]` | `&v[..]`, `&v[a..b]` | 8 |
 | a hand-written `Simd` loop where `std::scan` has the kernel; `v >> Simd::splat(4)` with `Panic` in the row; a table as a `load` from a view | `std::scan`; `v >> 4`; `const T: [u8; 16] = […]` and `Simd::from_array(T)` | 9 |
 | a handler installed inside library code | the effect in the function's row; the handler in `main` or the test | 7 |
 | an `enum` of policies matched at every use in a hot loop, or a policy handed down as a parameter, where one choice holds for the whole run | an effect with one handler per policy, installed where the choice is made: `if dense { with Table(&mut t) { search() } } else { with Sparse(&mut m) { search() } }`; each handler gets its own instance, with no branch per operation | 29 |
@@ -51,7 +51,7 @@ It grows with the language. When a review rewrites code that checked into a bett
 | `eval(&**a)` with `a: &Box<Expr>`, `size(&*m)` with `m: &mut T`, at a call | `eval(a)`, `size(m)`: a call weakens the reference to the one it declares | 14 |
 | `destroy old` (or an implicit drop, or a discarded `Some(v)`) of a value that frees, inside code within `realtime` | `dead.retire_or_abort(old)` into a `std::retire::Reclaimer` made before the limited code; `dead.reclaim()` after it | 15 |
 | `r.unwrap()` or `r.expect("m")` on a `Result` inside code within `realtime` or in a `terminal` clause | `r.ok().unwrap()`, `r.ok().expect("m")` or a `match`: `Result`'s own run the error's `Debug` to show it, which may diverge (`R-Residual`, `R-Conform`) | 15 |
-| `f: Box<dyn Fn(&[T]) -> T>` built with `Box::new(\|xs\| …)` | `f: Box<dyn Fn(&Slice<T> in heap) -> T>` built with `f: \|xs: &[T]\| …` | 16 |
+| `f: Box<dyn Fn(&[T]) -> T>` built with `Box::new(\|xs\| …)` | `f: Box<dyn Fn(&[T]) -> T>` built with `f: \|xs: &[T]\| …` | 16 |
 | `(*b).clone()` then dropping `b`, or `replace(&mut *b, placeholder)`, to take a value out of an owned box | `Box::into_inner(b)` | 18 |
 | `impl<T> Stack<T> { fn len … }` beside `impl<T: drops {Alloc}> Stack<T> { fn push … }`, split only for the bound | one `impl<T: drops {Alloc}> Stack<T>` holding both: `len`, with no `Alloc` in its row, takes no bound | 19 |
 | `file.write_all(f"…".as_bytes())?` on a `Writer` per line, number or record | `let out = dir.create(p)?.buffered();`, `out.write_fmt(&f"…")?` per piece, `out.close()` | 20 |
@@ -183,7 +183,7 @@ fn main() -> u64 with Panic {
 
 ## 4. Index and slice under the facts the code has
 
-`b[i]` and `&b[..n]` need `Panic` or a fact that puts the index in range (reference.md §3.7). Loop over `0..b.len()`, so the loop bound is the fact; pass the view of exactly the bytes a callee should see, `&chunk[..n]`, rather than a buffer and a length; and where `n` comes from outside, one `if n <= chunk.len()` proves the slice. A table indexed by a byte's nibble needs no guard: `t[usize::from(b & 15)]` and `t[usize::from(b >> 4)]` into 16 entries are proved, as `t[c & 31]` into 32 is; clamp with `if i < N { i } else { N - 1 }`, which proves `i < N` after it. Iterate a slice or `Buf` by element (`for x in xs`); a byte view `&[u8]` is indexed, not iterated (docs/coming-from-rust.md).
+`b[i]` and `&b[..n]` need `Panic` or a fact that puts the index in range (reference.md §3.7). Loop over `0..b.len()`, so the loop bound is the fact; pass the view of exactly the bytes a callee should see, `&chunk[..n]`, rather than a buffer and a length; and where `n` comes from outside, one `if n <= chunk.len()` proves the slice. A table indexed by a byte's nibble needs no guard: `t[usize::from(b & 15)]` and `t[usize::from(b >> 4)]` into 16 entries are proved, as `t[c & 31]` into 32 is; clamp with `if i < N { i } else { N - 1 }`, which proves `i < N` after it. Iterate a slice or `Buf` by element (`for x in xs`), a byte view `&[u8]` among them.
 Some values carry no fact into the index, and are tested again where they are used: an `if` that picks an index on another condition (`let hi = if c { lo } else { n };`, even with `lo` and `n` each in range: `if hi <= b.len() { &b[..hi] }`), and the index a call answers when the callee takes an `Ord` bound (`v.binary_search(&x)`, `binary_search_by_key`), whose call keeps none of the callee's facts; `v.binary_search_by(by)` with `let by = |e| e.cmp(&x);` keeps them.
 
 ```weir
@@ -463,7 +463,7 @@ fn main() -> usize {
 //> trace:
 ```
 
-A byte view's helpers are its methods, as Rust's `[u8]`'s are: `b.trim().lines()`, `w.strip_prefix(b"[")?`, `a.parse_u64()`, `line.split_once(b'=')`, written on a `&[u8]`, a `[u8; N]`, a range `b[lo..hi]` or a `Buf<u8>` alike; they are `std::bytes`' functions, and need no `use`. They are a fallback: a method of the receiver's type or of a trait of yours at it wins, and a `Buf<u8>` or `&Slice<u8>` is a slice first, so `v.contains(&x)` and `v.starts_with(&w[..])` are its own (`v.as_bytes().starts_with(b"GET")` for a byte prefix). A `String` or `Str` reaches its bytes' through `s.as_bytes()`, its own `find`, `split` and `lines` being text's. Where a `&[u8]` is taken, a `Buf<u8>`'s bytes are `&v[a..b]` or `&v[..]`, not `v.as_bytes()` or `slice_bytes(&v[..])` spelled out.
+A byte view's helpers are its methods, as Rust's `[u8]`'s are: `b.trim().lines()`, `w.strip_prefix(b"[")?`, `a.parse_u64()`, `line.split_once(b'=')`, written on a `&[u8]`, a `[u8; N]`, a range `b[lo..hi]` or a `Buf<u8>` alike; they are `std::bytes`' functions, and need no `use`. They are a fallback: a method of the receiver's type or of a trait of yours at it wins, and a name a slice also has means the slice's, as in Rust: `b.contains(&x)` is the element test, `b.get(i)` an `Option<&u8>`, and `v.starts_with(b"GET")` the byte prefix on a `Buf<u8>` as on a view (decision 14974). A `String` or `Str` reaches its bytes' through `s.as_bytes()`, its own `find`, `split` and `lines` being text's. Where a `&[u8]` is taken, a `Buf<u8>`'s bytes are `&v[a..b]` or `&v[..]`, not `v.as_bytes()` spelled out.
 
 ```weir
 use std::buf::{Buf};
@@ -480,7 +480,7 @@ fn main() -> usize with Alloc {
     let n: usize = 0;
     for l in text.lines() { n +%= key(l).len() };
     let v: Buf<u8> = Buf::new();
-    v.extend_from_bytes(b"x=y");
+    v.extend_from_slice(b"x=y");
     n +% key(&v[..]).len()
 }
 
@@ -1341,7 +1341,7 @@ fn solve<T: drops {Alloc}, E: Display, A: Display, P: Fn(&[u8]) -> Result<T, E>,
 fn bytes(b: &[u8]) -> Result<Buf<u8>, Str> with Alloc {
     if b.len() == 0 { return Err("the input is empty") };
     let v: Buf<u8> = Buf::new();
-    v.extend_from_bytes(b);
+    v.extend_from_slice(b);
     Ok(v)
 }
 

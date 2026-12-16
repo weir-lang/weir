@@ -3,7 +3,7 @@
 //~ ERROR R-Loan @11
 //~ ERROR R-Loan @12
 //~ UNCHECKED violation frozen-referent
-use std::slice::{get_mut_checked as slice_mut_checked};
+use std::slice::{index_mut_checked as slice_mut_checked};
 struct S: forget { r: &mut Array[2] Int }
 fn f[pn: Panic](t0: &mut S) -> Int {
     let t1 = slice_mut_checked<Int>[pn](array_view_mut(&mut *(*t0).r), 0usize);

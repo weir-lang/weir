@@ -2,10 +2,10 @@
 // Only a `tail` or `fallible` op takes `ensures` (clause 7; decision 11583), and only theirs are a promise a clause owes and a perform assumes.
 //~ ERROR W-Type @6
 //~ ERROR R-EntryFact @11
-use std::slice::{get as slice_get};
-effect Ask { once op ask(b: &Slice[_] u8) -> usize ensures result <= b.len; }
-handler All for Ask { once ask(x: &Slice[_] u8) cont k { resume k(x.len) } }
-fn last[c: Ask](b: &Slice[_] u8) -> u8 {
+use std::slice::{index as slice_get};
+effect Ask { once op ask(b: &Slice u8) -> usize ensures result <= b.len; }
+handler All for Ask { once ask(x: &Slice u8) cont k { resume k(x.len) } }
+fn last[c: Ask](b: &Slice u8) -> u8 {
     let n = c.ask(b);
     if n < 1usize { return 0u8 } else { () };
     slice_get<u8>(b, sub_proved(n, 1usize))

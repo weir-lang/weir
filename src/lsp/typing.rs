@@ -296,7 +296,7 @@ impl<'u> Ty<'u> {
         (!matches!(self, Ty::Unknown)).then_some(self)
     }
 
-    /// Whether the innermost borrow around a `Bytes`/`Slice` view in `self` is shared (`&[u8]`,
+    /// Whether the innermost borrow around a slice in `self` is shared (`&[u8]`,
     /// `&mut &[T]`, `Rc<&[u8]>`): the receivers the compiler looks borrowed-view impls up at
     /// (`innermost_shared_unsized`), a `Box`, `Rc` or `Arc` dereferenced as `method_on` does.
     fn is_shared_view(&self) -> bool {
@@ -306,7 +306,7 @@ impl<'u> Ty<'u> {
                 Ty::Ref { mutable, to } => match &**to {
                     Ty::Named {
                         decl: Decl::Builtin,
-                        name: "Bytes" | "Slice",
+                        name: "Slice",
                         ..
                     } => return !mutable,
                     inner => inner,
@@ -357,9 +357,9 @@ impl fmt::Display for Ty<'_> {
         match self {
             Ty::Named {
                 decl: Decl::Builtin,
-                name: "Bytes",
+                name: "Slice",
                 args,
-            } if args.is_empty() => f.write_str("[u8]"),
+            } if args.len() == 1 => write!(f, "[{}]", args[0]),
             Ty::Named { name, args, .. } => {
                 f.write_str(name)?;
                 for (k, a) in args.iter().enumerate() {
@@ -395,7 +395,7 @@ pub(super) enum ViewMethod {
 }
 
 /// The receivers `lower_array_method` tells apart: a `Buf<T>`, a slice view and an array
-/// `[T; N]` whose `T` is no `u8` (a byte array is a byte view, which takes none of them).
+/// `[T; N]`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ViewShape {
     Buf,
@@ -504,7 +504,7 @@ enum Owner<'u> {
 
 /// What `RouteKind::takes` reads off a routed function's lowered first parameter, read off
 /// `f`'s first parameter as written: whether it takes `kind` and as an `&mut`, with the
-/// element type a slice parameter writes (`T` of `&[T]` or `&Slice<T>`).
+/// element type a slice parameter writes (`T` of `&[T]`).
 fn routed_param<'n>(kind: RouteKind, src: &str, f: &'n Node) -> Option<(bool, Option<&'n Node>)> {
     let p0 = f.child_nodes_of(K::Param).next()?.child_node(K::Ty)?;
     if p0.tokens().next()?.kind != TokenKind::Sym(Sym::Amp) {
@@ -516,10 +516,7 @@ fn routed_param<'n>(kind: RouteKind, src: &str, f: &'n Node) -> Option<(bool, Op
         && !inner.tokens().any(|t| t.kind == TokenKind::Sym(Sym::Semi));
     let bytes = bracket && (inner.child_node(K::Ty)).is_some_and(|t| is_path(t, src, &["u8"]));
     let elem = match kind {
-        RouteKind::Slice if bracket && !bytes => inner.child_node(K::Ty),
-        RouteKind::Slice if is_path(inner, src, &["Slice"]) => {
-            (inner.child_node(K::TArgs)).and_then(|a| a.child_nodes_of(K::Ty).next())
-        }
+        RouteKind::Slice if bracket => inner.child_node(K::Ty),
         RouteKind::Bytes if bytes => None,
         // `it: &mut I`, `I` the function's type parameter.
         RouteKind::Iter if mutable && tparams(f, src).any(|q| is_path(inner, src, &[q])) => None,
@@ -593,7 +590,7 @@ fn literal_type(t: &Token) -> Option<Ty<'static>> {
     if t.kind == TokenKind::ByteStr {
         return Some(Ty::Ref {
             mutable: false,
-            to: Box::new(Ty::builtin("Bytes", Vec::new())),
+            to: Box::new(Ty::builtin("Slice", vec![Ty::builtin("u8", Vec::new())])),
         });
     }
     let name = match t.kind {
@@ -814,12 +811,7 @@ impl<'u, 'a: 'u> Typer<'u, 'a> {
             if n.tokens().any(|t| t.kind == TokenKind::Sym(Sym::Semi)) {
                 return Ty::Array(Box::new(elem));
             }
-            // Only literal `[u8]` is `Bytes`; `[T]` with `T = u8` is `Slice<u8>`.
-            let literal_u8 = inner.is_some_and(|t| is_path(t, src, &["u8"]));
-            return match literal_u8 {
-                true => Ty::builtin("Bytes", Vec::new()),
-                false => Ty::builtin("Slice", vec![elem]),
-            };
+            return Ty::builtin("Slice", vec![elem]);
         }
         if first.kind != TokenKind::Ident {
             return Ty::Unknown;
@@ -873,13 +865,8 @@ impl<'u, 'a: 'u> Typer<'u, 'a> {
             let array = pattern
                 .tokens()
                 .any(|t| t.kind == TokenKind::Sym(Sym::Semi));
-            // Only literal `[u8]` is `Bytes`, with no parameter to fix; `[T]` takes no `Bytes`.
-            if !array && is_path(inner, src, &["u8"]) {
-                return;
-            }
             match actual.deref() {
-                // `[T; N]` (`T != u8`) unsizes to `[T]`.
-                Ty::Array(elem) if array || !elem.is_u8() => self.bind(i, inner, elem, params),
+                Ty::Array(elem) => self.bind(i, inner, elem, params),
                 Ty::Named {
                     decl: Decl::Builtin,
                     name: "Slice",
@@ -913,16 +900,6 @@ impl<'u, 'a: 'u> Typer<'u, 'a> {
         let mut at = actual;
         loop {
             match at {
-                // `&[T; N]` (`T != u8`) unsizes to `&Slice<T>` (e.g. `Buf::from_slice(&[1, 2, 3])`).
-                Ty::Array(elem)
-                    if !elem.is_u8()
-                        && matches!((pat_decl, pat_name), (Decl::Builtin, "Slice")) =>
-                {
-                    if let Some(p) = targs.child_nodes_of(K::Ty).next() {
-                        self.bind(i, p, elem, params);
-                    }
-                    return;
-                }
                 Ty::Named { decl, name, args } if same((pat_decl, pat_name), (*decl, name)) => {
                     for (p, a) in with_args(targs, args) {
                         self.bind(i, p, a, params);
@@ -973,18 +950,6 @@ impl<'u, 'a: 'u> Typer<'u, 'a> {
                 };
                 return inner.is_none_or(|p| self.pattern_matches(i, p, elem, owner));
             }
-            let is_bytes_pat =
-                inner.is_some_and(|p| is_path(p, src, &["u8"]) && !declares(owner, src, "u8"));
-            if is_bytes_pat {
-                return matches!(
-                    actual,
-                    Ty::Named {
-                        decl: Decl::Builtin,
-                        name: "Bytes",
-                        ..
-                    }
-                );
-            }
             let Ty::Named {
                 decl: Decl::Builtin,
                 name: "Slice",
@@ -1033,11 +998,14 @@ impl<'u, 'a: 'u> Typer<'u, 'a> {
         let Some(first) = ty.tokens().next() else {
             return false;
         };
+        if first.kind == TokenKind::Sym(Sym::LBracket) {
+            return self.pattern_matches(i, ty, target, imp);
+        }
         if first.kind == TokenKind::Sym(Sym::Amp) {
             let shared = !ty.tokens().any(|t| t.text(src) == "mut");
             if views != RefViews::Shared
                 || !shared
-                || !matches!((*decl, *name), (Decl::Builtin, "Bytes" | "Slice"))
+                || !matches!((*decl, *name), (Decl::Builtin, "Slice"))
             {
                 return false;
             }
@@ -1136,7 +1104,7 @@ impl<'u, 'a: 'u> Typer<'u, 'a> {
                 name: "Slice",
                 ..
             } => Some(ViewShape::Slice),
-            Ty::Array(elem) if !elem.is_u8() => Some(ViewShape::Array),
+            Ty::Array(_) => Some(ViewShape::Array),
             Ty::Named { decl, name, .. } if self.is_std_buf(*decl, name) => Some(ViewShape::Buf),
             _ => None,
         }
@@ -1148,8 +1116,7 @@ impl<'u, 'a: 'u> Typer<'u, 'a> {
             && matches!(decl, Decl::Item(i, _) if self.units[i].origin == Origin::Std("buf"))
     }
 
-    /// The element type of a slice-routed receiver (`Slice<T>`, `[T; N]` for `T != u8`, or
-    /// `std::buf::Buf<T>`).
+    /// The element of a slice, an array or a `std::buf::Buf<T>`.
     fn slice_elem<'t>(&self, base: &'t Ty<'u>) -> Option<&'t Ty<'u>> {
         match base {
             Ty::Named {
@@ -1157,33 +1124,11 @@ impl<'u, 'a: 'u> Typer<'u, 'a> {
                 name: "Slice",
                 args,
             } => Some(args.first().unwrap_or(&Ty::Unknown)),
-            Ty::Array(elem) if !elem.is_u8() => Some(elem),
+            Ty::Array(elem) => Some(elem),
             Ty::Named { decl, name, args } if self.is_std_buf(*decl, name) => {
                 Some(args.first().unwrap_or(&Ty::Unknown))
             }
             _ => None,
-        }
-    }
-
-    /// Whether `base` is a receiver for `std::bytes` routed methods (`&[u8]`, `[u8; N]`,
-    /// `Buf<u8>`, or `Slice<u8>`).
-    fn is_bytes_recv(&self, base: &Ty<'u>) -> bool {
-        match base {
-            Ty::Named {
-                decl: Decl::Builtin,
-                name: "Bytes",
-                ..
-            } => true,
-            Ty::Array(elem) => elem.is_u8(),
-            Ty::Named {
-                decl: Decl::Builtin,
-                name: "Slice",
-                args,
-            } => args.first().is_some_and(Ty::is_u8),
-            Ty::Named { decl, name, args } if self.is_std_buf(*decl, name) => {
-                args.first().is_some_and(Ty::is_u8)
-            }
-            _ => false,
         }
     }
 
@@ -1238,7 +1183,7 @@ impl<'u, 'a: 'u> Typer<'u, 'a> {
                     });
                 }
                 RouteKind::Bytes => {
-                    if self.is_bytes_recv(base) {
+                    if self.slice_elem(base).is_some_and(Ty::is_u8) {
                         self.push_routed_from(route, i, out, |_, name, _| routed(name));
                     }
                 }
@@ -1267,9 +1212,10 @@ impl<'u, 'a: 'u> Typer<'u, 'a> {
         let mut out = match base {
             Ty::Implementor(i, t) => vec![Source::Trait(*i, t, None)],
             t @ Ty::Named { .. } => self.impl_sources(t, ty.views()),
-            Ty::Array(elem) if elem.is_u8() => {
-                self.impl_sources(&Ty::builtin("Bytes", Vec::new()), RefViews::Excluded)
-            }
+            Ty::Array(elem) if elem.is_u8() => self.impl_sources(
+                &Ty::builtin("Slice", vec![(**elem).clone()]),
+                RefViews::Excluded,
+            ),
             _ => Vec::new(),
         };
         self.push_routed(base, &mut out);
@@ -1279,7 +1225,7 @@ impl<'u, 'a: 'u> Typer<'u, 'a> {
     /// Where the associated items of the type a path names are declared (`T::`): its `impl`s and
     /// the traits they implement, a trait's own for its implementor; no routed function or view
     /// method, which no path reaches. A borrowed view's impl only for `Self` inside one (`Self`
-    /// is `&[u8]` there): a path naming a type is no borrow (`Bytes::eq` does not resolve).
+    /// is `&[u8]` there): a path naming a type is no borrow (`Slice::eq` does not resolve).
     pub(super) fn type_sources(&self, ty: &Ty<'u>) -> Vec<Source<'u>> {
         match ty.deref() {
             Ty::Implementor(i, t) => vec![Source::Trait(*i, t, None)],
@@ -1453,11 +1399,10 @@ impl<'u, 'a: 'u> Typer<'u, 'a> {
         let mut params = f.child_nodes_of(K::Param);
         if let Some(p0) = params.next().and_then(|p| p.child_node(K::Ty)) {
             let adapted = match kind {
-                RouteKind::Slice => {
+                RouteKind::Slice | RouteKind::Bytes => {
                     let elem = self.slice_elem(recv.deref()).cloned();
                     Ty::builtin("Slice", vec![elem.unwrap_or(Ty::Unknown)])
                 }
-                RouteKind::Bytes => Ty::builtin("Bytes", Vec::new()),
                 RouteKind::Iter => recv.deref().clone(),
             };
             let adapted = Ty::Ref {
@@ -1535,7 +1480,7 @@ impl<'u, 'a: 'u> Typer<'u, 'a> {
     }
 
     /// Parses a type string formatted by the checker (`SurfaceTy` / `SurfaceTyPartial`) into a
-    /// `Ty`, preserving references, arrays, slices, byte views, and generic type arguments.
+    /// `Ty`, preserving references, arrays, slices and generic type arguments.
     pub(super) fn checked_ty(&self, ty: &str) -> Option<Ty<'u>> {
         let parsed = self.parse_checked(ty);
         (!matches!(parsed.deref(), Ty::Unknown)).then_some(parsed)
@@ -1574,10 +1519,7 @@ impl<'u, 'a: 'u> Typer<'u, 'a> {
                 return Ty::Array(Box::new(self.parse_checked(&inside[..semi])));
             }
             let elem = self.parse_checked(inside);
-            return match elem.is_u8() {
-                true => Ty::builtin("Bytes", Vec::new()),
-                false => Ty::builtin("Slice", vec![elem]),
-            };
+            return Ty::builtin("Slice", vec![elem]);
         }
         let head_end = t
             .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == ':'))
@@ -1779,43 +1721,11 @@ impl<'u, 'a: 'u> Typer<'u, 'a> {
 
     /// The type of indexing `base` by a range (`base[lo..hi]`) or an element (`base[i]`).
     fn index_type(&self, base: &Ty<'u>, range: bool) -> Option<Ty<'u>> {
+        let elem = self.slice_elem(base.deref())?.clone();
         if range {
-            match base.deref() {
-                Ty::Named {
-                    decl: Decl::Builtin,
-                    name: "Bytes",
-                    ..
-                } => Some(Ty::builtin("Bytes", Vec::new())),
-                Ty::Array(elem) if elem.is_u8() => Some(Ty::builtin("Bytes", Vec::new())),
-                Ty::Array(elem) => Some(Ty::builtin("Slice", vec![(**elem).clone()])),
-                Ty::Named {
-                    decl: Decl::Builtin,
-                    name: "Slice",
-                    args,
-                } => Some(Ty::builtin("Slice", args.clone())),
-                Ty::Named { decl, name, args } if self.is_std_buf(*decl, name) => {
-                    Some(Ty::builtin("Slice", args.clone()))
-                }
-                _ => None,
-            }
+            Some(Ty::builtin("Slice", vec![elem]))
         } else {
-            match base.deref() {
-                Ty::Named {
-                    decl: Decl::Builtin,
-                    name: "Bytes",
-                    ..
-                } => Some(Ty::builtin("u8", Vec::new())),
-                Ty::Array(elem) => (**elem).clone().known(),
-                Ty::Named {
-                    decl: Decl::Builtin,
-                    name: "Slice",
-                    args,
-                } => args.first().cloned().and_then(Ty::known),
-                Ty::Named { decl, name, args } if self.is_std_buf(*decl, name) => {
-                    args.first().cloned().and_then(Ty::known)
-                }
-                _ => None,
-            }
+            elem.known()
         }
     }
 
@@ -1935,7 +1845,7 @@ mod tests {
         let borrow = |m: Mutability, t: sx::Ty, os: Option<Vec<OriginPath>>| {
             sx::Ty::Borrow(m, Box::new(t), os)
         };
-        let slice = |t: sx::Ty| sx::Ty::Slice("_".to_string(), Box::new(t));
+        let slice = |t: sx::Ty| sx::Ty::Slice(Box::new(t));
         let fn_ty = || FnTy {
             rparams: vec![],
             caps: vec![],
@@ -1965,7 +1875,7 @@ mod tests {
             (borrow(Mutability::Mut, point(), None), Some("&mut Point")),
             (
                 borrow(Mutability::Shared, slice(int()), Some(vec![window.clone()])),
-                Some("&Slice<Int>"),
+                Some("&[Int]"),
             ),
             (
                 borrow(
@@ -1973,7 +1883,7 @@ mod tests {
                     slice(int()),
                     Some(vec![window, field.clone()]),
                 ),
-                Some("&mut Slice<Int>"),
+                Some("&mut [Int]"),
             ),
             (
                 borrow(
@@ -1983,10 +1893,7 @@ mod tests {
                 ),
                 Some("&mut Buf<u8>"),
             ),
-            (
-                sx::Ty::Slice("r".to_string(), Box::new(point())),
-                Some("Slice<Point>"),
-            ),
+            (slice(point()), Some("[Point]")),
             (
                 sx::Ty::Rc(Count::Plain, "_".to_string(), Box::new(point())),
                 Some("Rc<Point>"),
@@ -1996,10 +1903,10 @@ mod tests {
                 Some("Arc<Point>"),
             ),
             (
-                borrow(Mutability::Shared, sx::Ty::Bytes(None), None),
+                borrow(Mutability::Shared, slice(u8_()), None),
                 Some("&[u8]"),
             ),
-            (sx::Ty::Bytes(Some(Len::Lit(4))), Some("[u8; _]")),
+            (sx::Ty::Array(Len::Lit(4), Box::new(u8_())), Some("[u8; _]")),
             (
                 sx::Ty::Array(Len::Lit(3), Box::new(int())),
                 Some("[Int; _]"),

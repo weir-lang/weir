@@ -2,7 +2,7 @@
 // The holder `v` holds the node `a[..]`, whose storage `a` ends with the inner block; `a` is `copy`, so no later use would catch it (R-Escape clause 9 spares a copy local).
 //~ ERROR R-Escape @11
 //~ UNCHECKED violation raw
-use std::slice::{get as slice_get, range as slice_range};
+use std::slice::{index as slice_get, range as slice_range};
 fn main() -> Int {
     let o = [4, 5, 6];
     let v = array_view(&o);

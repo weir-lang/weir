@@ -332,12 +332,9 @@ impl<'p> Checker<'p> {
             ExprKind::Bool(_) => ExprInfo::of(Ty::Bool),
             ExprKind::Char(_) => ExprInfo::of(Ty::Char),
             ExprKind::Str(_) => ExprInfo::of(Ty::Str),
-            // Static bytes: a shared view that borrows nothing, as a `Str` owns nothing (R-Bytes).
-            ExprKind::ByteStr(_) => ExprInfo::of(Ty::Borrow(
-                Mutability::Shared,
-                Box::new(Ty::Bytes(None)),
-                None,
-            )),
+            // Static bytes: a shared view that borrows nothing, as a `Str` owns nothing (R-Array
+            // *Static views*).
+            ExprKind::ByteStr(_) => ExprInfo::of(Ty::byte_view(Mutability::Shared)),
             // A fresh copy of a frozen value: it owns no storage and borrows nothing. Without a
             // value the `const` reported why (R-Comptime clause 2).
             ExprKind::Const(_, v) => ExprInfo::of(v.as_ref().map_or(Ty::Error, |v| v.ty.clone())),
@@ -679,10 +676,29 @@ impl<'p> Checker<'p> {
             // A `Str`, or a borrow of bytes, traced as its text (decision 4509).
             ExprKind::Event(x) => {
                 let ix = self.check_expr(ctx, flow, x);
-                let bytes = matches!(&ix.ty, Ty::Borrow(_, b, _) if matches!(**b, Ty::Bytes(_)));
+                let bytes =
+                    ix.ty.is_byte_view(Mutability::Shared) || ix.ty.is_byte_view(Mutability::Mut);
                 if !bytes && !matches!(ix.ty, Ty::Str | Ty::Error | Ty::Never) {
                     let msg = format!("`event` takes a `Str` or a byte view, found `{}`", ix.ty);
-                    self.err(Rule::Type, x.span, msg);
+                    // A borrow of a byte array is viewed, as where a call expects a view.
+                    let view = match &ix.ty {
+                        Ty::Borrow(m, a, _) => {
+                            super::viewed_as(&Ty::byte_view(Mutability::Shared), *m, a)
+                                .map(|_| m.is_mut())
+                        }
+                        _ => None,
+                    };
+                    match view {
+                        Some(from_mut) => {
+                            let rewrite = Rewrite::View {
+                                at: x.span,
+                                to_mut: false,
+                                from_mut,
+                            };
+                            self.err_rewrite(Rule::Type, x.span, msg, rewrite)
+                        }
+                        None => self.err(Rule::Type, x.span, msg),
+                    }
                 }
                 ExprInfo::new(Ty::Unit, ix.eff)
             }
@@ -891,7 +907,14 @@ impl<'p> Checker<'p> {
                 // A variant literal holds what it is given, at no path of its own. No built-in
                 // is named like a variant (W-Name).
                 let variant = ctx.lookup(callee).is_none() && self.idx.variant(callee).is_some();
-                if !variant && self.carries_borrow(&info.ty) {
+                // A view reserved by the enclosing call lends that exact place, not a fresh
+                // result loan that later arguments could end before activation.
+                let reserved_view = callee == ArrayOp::ViewMut.name()
+                    && ctx
+                        .call_args
+                        .get(&loans::reserved_operand(e).id)
+                        .is_some_and(|u| u.reserved);
+                if !variant && !reserved_view && self.carries_borrow(&info.ty) {
                     self.result_loan(ctx, flow, (e, &info.ty, lent), &mut info.origins);
                 }
                 info
@@ -1151,6 +1174,7 @@ impl<'p> Checker<'p> {
                 let l = &ctx.locals[id];
                 ExprInfo {
                     closure: l.closure.clone(),
+                    exposed: l.exposed,
                     owner: match flow.owner(id) {
                         // Naming the binder reads the own continuation, but a value of it is a copy:
                         // only the name `slot_submit` and `resume` take directly is the own one.
@@ -3958,6 +3982,7 @@ impl<'p> Checker<'p> {
             owner,
             cond: None,
             lent: None,
+            exposed: false,
         }
     }
 

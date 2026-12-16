@@ -3,12 +3,12 @@
 //~ ERROR R-Escape @15
 //~ UNCHECKED violation borrow-liveness
 fn main[sy: Sys, p: Panic]() -> Int {
-    let f: Bytes[1] = bytes_new(1);
-    put_str[p](&mut f, 0, "f");
+    let f: Array[1] u8 = array_repeat(0u8, 1);
+    put_str[p](array_view_mut(&mut f), 0, "f");
     match sys_run[sy](op_cwd()) {
         Ok(d) => {
-            match sys_run[sy](op_openat(&d, &f, 6)) { Ok(w) => { sys_run[sy](op_write_at(&w, &f, 0usize)); sys_run[sy](op_close(w)); () }, Err(e) => () };
-            let r = match sys_run[sy](op_openat(&d, &f, 65)) {
+            match sys_run[sy](op_openat(&d, array_view(&f), 6)) { Ok(w) => { sys_run[sy](op_write_at(&w, array_view(&f), 0usize)); sys_run[sy](op_close(w)); () }, Err(e) => () };
+            let r = match sys_run[sy](op_openat(&d, array_view(&f), 65)) {
                 Ok(m) => {
                     let v = map_bytes(&m);
                     sys_run[sy](op_close(m));

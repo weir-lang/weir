@@ -873,8 +873,7 @@ impl<'n> Demand<'n> {
                     self.bound_expr(b);
                 }
             }
-            Ty::Bytes(Some(Len::Const(c, _)))
-            | Ty::Simd(Len::Const(c, _), _)
+            Ty::Simd(Len::Const(c, _), _)
             | Ty::Mask(Len::Const(c, _), _)
             | Ty::Array(Len::Const(c, _), _) => self.reach(c),
             // A borrow's declared origins keep their written names, which name no std item
@@ -892,7 +891,7 @@ impl<'n> Demand<'n> {
             | Ty::RRef(_, _)
             | Ty::Ptr(_, _)
             | Ty::Mem(_)
-            | Ty::Slice(_, _)
+            | Ty::Slice(_)
             | Ty::Gen(_, _)
             | Ty::Rc(_, _, _)
             | Ty::Cont(_, _)
@@ -910,7 +909,6 @@ impl<'n> Demand<'n> {
             | Ty::Param(_)
             | Ty::Fixed(_)
             | Ty::Float(_)
-            | Ty::Bytes(None | Some(Len::Lit(_)))
             | Ty::Simd(Len::Lit(_), _)
             | Ty::Mask(Len::Lit(_), _)
             | Ty::Array(Len::Lit(_), _) => {}

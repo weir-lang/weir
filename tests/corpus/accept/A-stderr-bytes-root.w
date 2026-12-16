@@ -4,15 +4,15 @@
 //~ TRACE stderr:plain, stderr:fé����g
 fn main[e: Stderr]() -> Int {
     e.write("plain");
-    let b = bytes_new(8);
-    byte_put(&mut b, 0usize, 102u8);
-    byte_put(&mut b, 1usize, 195u8);
-    byte_put(&mut b, 2usize, 169u8);
-    byte_put(&mut b, 3usize, 255u8);
-    byte_put(&mut b, 4usize, 0u8);
-    byte_put(&mut b, 5usize, 226u8);
-    byte_put(&mut b, 6usize, 130u8);
-    byte_put(&mut b, 7usize, 103u8);
-    e.write_bytes(&b);
+    let b = array_repeat(0u8, 8);
+    byte_put(array_view_mut(&mut b), 0usize, 102u8);
+    byte_put(array_view_mut(&mut b), 1usize, 195u8);
+    byte_put(array_view_mut(&mut b), 2usize, 169u8);
+    byte_put(array_view_mut(&mut b), 3usize, 255u8);
+    byte_put(array_view_mut(&mut b), 4usize, 0u8);
+    byte_put(array_view_mut(&mut b), 5usize, 226u8);
+    byte_put(array_view_mut(&mut b), 6usize, 130u8);
+    byte_put(array_view_mut(&mut b), 7usize, 103u8);
+    e.write_bytes(array_view(&b));
     0
 }

@@ -451,8 +451,7 @@ impl<'s> Parser<'s> {
             return self.ty();
         }
         if self.is_sym(Sym::LBracket) {
-            // `[T; N]` (an inline array; `[u8; N]` a `Bytes[N]` place) or `[u8]` (the unsized
-            // byte view, behind `&`).
+            // `[T; N]` (an inline array) or `[T]` (the unsized view, behind `&`).
             self.bump();
             self.ty()?;
             if self.eat_sym(Sym::Semi) {

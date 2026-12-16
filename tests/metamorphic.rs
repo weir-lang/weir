@@ -1557,7 +1557,7 @@ fn mangle_ty(ty: &Ty) -> String {
         Ty::Borrow(Mutability::Shared, t, _) => format!("Ref_{}", mangle_ty(t)),
         Ty::RRef(r, t) => format!("RRef_{}_{}", r.replace('_', "U"), mangle_ty(t)),
         Ty::Ptr(r, t) => format!("Ptr_{}_{}", r.replace('_', "U"), mangle_ty(t)),
-        Ty::Slice(r, t) => format!("Slice_{}_{}", r.replace('_', "U"), mangle_ty(t)),
+        Ty::Slice(t) => format!("Slice_{}", mangle_ty(t)),
         Ty::Gen(r, t) => format!("Gen_{}_{}", r.replace('_', "U"), mangle_ty(t)),
         Ty::Rc(c, r, t) => format!("{}_{}_{}", c.type_name(), r.replace('_', "U"), mangle_ty(t)),
         Ty::Cont(t, k) => format!("Cont_{}_{k}", mangle_ty(t)),
@@ -1592,8 +1592,6 @@ fn mangle_ty(ty: &Ty) -> String {
             s
         }
         Ty::Answer(_) => "Ans".into(),
-        Ty::Bytes(Some(n)) => format!("Bytes{n}"),
-        Ty::Bytes(None) => "Bytes".into(),
     }
 }
 
@@ -1626,7 +1624,7 @@ fn strip_region_identities(ty: &Ty) -> Ty {
         Ty::RRef(_, t) => Ty::RRef("_".into(), strip(t)),
         Ty::Ptr(_, t) => Ty::Ptr("_".into(), strip(t)),
         Ty::Mem(_) => Ty::Mem("_".into()),
-        Ty::Slice(_, t) => Ty::Slice("_".into(), strip(t)),
+        Ty::Slice(t) => Ty::Slice(strip(t)),
         Ty::Gen(_, t) => Ty::Gen("_".into(), strip(t)),
         Ty::Rc(c, _, t) => Ty::Rc(*c, "_".into(), strip(t)),
         Ty::Borrow(m, t, _) => Ty::Borrow(*m, strip(t), None),
@@ -1676,7 +1674,6 @@ fn strip_region_identities(ty: &Ty) -> Ty {
         | Ty::Waker
         | Ty::Fd
         | Ty::Group
-        | Ty::Bytes(_)
         | Ty::NewSlots
         | Ty::Answer(_) => ty.clone(),
     }
@@ -1837,7 +1834,7 @@ impl Collector<'_> {
             Ty::Borrow(m, t, origs) => Ty::Borrow(m, self.inner(&t), origs),
             Ty::RRef(r, t) => Ty::RRef(r, self.inner(&t)),
             Ty::Ptr(r, t) => Ty::Ptr(r, self.inner(&t)),
-            Ty::Slice(r, t) => Ty::Slice(r, self.inner(&t)),
+            Ty::Slice(t) => Ty::Slice(self.inner(&t)),
             Ty::Gen(r, t) => Ty::Gen(r, self.inner(&t)),
             Ty::Rc(c, r, t) => Ty::Rc(c, r, self.inner(&t)),
             Ty::Atomic(t) => Ty::Atomic(self.inner(&t)),
@@ -1876,7 +1873,6 @@ impl Collector<'_> {
             | Ty::Fd
             | Ty::Group
             | Ty::Mem(_)
-            | Ty::Bytes(_)
             | Ty::NewSlots
             | Ty::Answer(_)) => leaf,
         }
@@ -2722,7 +2718,7 @@ fn boxed(t: &Ty) -> bool {
         Ty::Named(_, _, ts) | Ty::Owner(_, _, ts) => ts.iter().any(boxed),
         Ty::Ptr(_, t)
         | Ty::RRef(_, t)
-        | Ty::Slice(_, t)
+        | Ty::Slice(t)
         | Ty::Rc(_, _, t)
         | Ty::Gen(_, t)
         | Ty::Borrow(_, t, _)
@@ -2750,7 +2746,6 @@ fn boxed(t: &Ty) -> bool {
         | Ty::Fd
         | Ty::Group
         | Ty::Mem(_)
-        | Ty::Bytes(_)
         | Ty::NewSlots
         | Ty::Answer(_) => false,
     }
@@ -3389,7 +3384,7 @@ fn writable(t: &Ty) -> bool {
         Ty::Boxed(_, t)
         | Ty::RRef(_, t)
         | Ty::Ptr(_, t)
-        | Ty::Slice(_, t)
+        | Ty::Slice(t)
         | Ty::Gen(_, t)
         | Ty::Rc(_, _, t)
         | Ty::Borrow(_, t, _)

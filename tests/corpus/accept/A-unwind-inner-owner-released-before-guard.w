@@ -3,14 +3,14 @@
 //~ OUTCOME value 0
 use std::alloc::{bump_alloc};
 handler Catch for Throw { raise throw(m: Str) { () } }
-handler Fixed(mut buf: &mut Bytes, mut used: usize) for Alloc { tail alloc(l: Layout) { unsafe { mem_from_ptr(bump_alloc(bytes_storage(&mut *self.buf), &mut self.used, &l), l.size) } } tail free(p: Mem[_]) { discard p } tail resize(p: &mut Mem[_], l: Layout) { () } }
+handler Fixed(mut buf: &mut Slice u8, mut used: usize) for Alloc { tail alloc(l: Layout) { unsafe { mem_from_ptr(bump_alloc(bytes_storage(&mut *self.buf), &mut self.used, &l), l.size) } } tail free(p: Mem[_]) { discard p } tail resize(p: &mut Mem[_], l: Layout) { () } }
 fn main() -> Int {
-    let al_buf = Store { b: bytes_new(4096) };
-    with al = Fixed(&mut al_buf.b, 0usize) {
+    let al_buf = Store { b: array_repeat(0u8, 4096) };
+    with al = Fixed(array_view_mut(&mut al_buf.b), 0usize) {
         with c = Catch {
             { let s = arena[al](); c.throw("x") } on_abort { forget al_buf; };
         };
         0
     }
 }
-struct Store: forget { b: Bytes[4096] }
+struct Store: forget { b: Array[4096] u8 }

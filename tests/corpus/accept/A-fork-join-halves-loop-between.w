@@ -1,7 +1,7 @@
 // corpus.md §5.W.10 A-fork-join-halves-loop-between ✅ R-Spawn × R-Disjoint: A-fork-join-halves-threads with a counting loop between making the two halves and spawning the tasks
 // The halves' `Element` nodes are made before the loop, so a loop pass's undo keeps their ranges (`NodeFacts::retain_below` keeps the element nodes below the pass's first node); past the loop each task's capture is still a range disjoint from the other's (decision 3990: with that comparison turned `==` or `>`, the pass dropped the pre-loop ranges and both spawns were R-Loan, R-Spawn and R-Escape; this was decisions.md Known gaps "Element views across a loop", which the checker no longer shows). Value 3.
 use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::get as buf_get, Buf::slice_mut as buf_slice_mut};
-use std::slice::{get_mut as slice_ref_mut};
+use std::slice::{index_mut as slice_ref_mut};
 // --- shared setup ---
 effect Tasks {
     tail op open() -> Group;
@@ -60,7 +60,7 @@ handler Scope[t: Tasks portable migrates cross](g: Group) for Fork shared cross 
 // --- case ---
 //~ OUTCOME value 3
 //~ EVERY value 3
-fn fill(s: &mut Slice[_] Int, x: Int) -> Unit {
+fn fill(s: &mut Slice Int, x: Int) -> Unit {
     let i = 0usize;
     loop {
         if i < s.len {

@@ -21,9 +21,9 @@ handler Echo[sy: Sys, th: Threads](s: Slots[Unit, once], l: &Fd, got: &Atomic[In
                 match sys_run_in[sy](self.s, op_accept(self.l)) {
                     Some(r) => match r {
                         Ok(sv) => {
-                            let b = bytes_new(1);
-                            match sys_run_in[sy](self.s, op_recv(&sv, &mut b)) {
-                                Some(n) => { let m = sys_run_in[sy](self.s, op_send(&sv, &b)); () },
+                            let b = array_repeat(0u8, 1);
+                            match sys_run_in[sy](self.s, op_recv(&sv, array_view_mut(&mut b))) {
+                                Some(n) => { let m = sys_run_in[sy](self.s, op_send(&sv, array_view(&b))); () },
                                 None => ()
                             };
                             sys_run[sy](op_close(sv));
@@ -37,12 +37,12 @@ handler Echo[sy: Sys, th: Threads](s: Slots[Unit, once], l: &Fd, got: &Atomic[In
                 match sys_run_in[sy](self.s, op_connect(0x7f000001u32, 8080u16)) {
                     Some(r) => match r {
                         Ok(cl) => {
-                            let out = bytes_new(1);
-                            let ok = byte_put(&mut out, 0, 7u8);
-                            let echo = bytes_new(1);
-                            match sys_run_in[sy](self.s, op_send(&cl, &out)) {
-                                Some(n) => match sys_run_in[sy](self.s, op_recv(&cl, &mut echo)) {
-                                    Some(m) => match byte_get(&echo, 0) {
+                            let out = array_repeat(0u8, 1);
+                            let ok = byte_put(array_view_mut(&mut out), 0, 7u8);
+                            let echo = array_repeat(0u8, 1);
+                            match sys_run_in[sy](self.s, op_send(&cl, array_view(&out))) {
+                                Some(n) => match sys_run_in[sy](self.s, op_recv(&cl, array_view_mut(&mut echo))) {
+                                    Some(m) => match byte_get(array_view(&echo), 0) {
                                         Some(x) => { if x == 7u8 { let o = fetch_add(self.got, 7, SeqCst); () } else { () } },
                                         None => ()
                                     },

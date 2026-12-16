@@ -3,8 +3,8 @@ effect Exec {
     once op listen(port: u16, backlog: Int) -> Result<Fd, Int>;
     once op connect(port: u16) -> Result<Fd, Int>;
     once op accept(l: &Fd) -> Result<Fd, Int>;
-    linear op recv(fd: &Fd, b: &mut Bytes) -> Result<usize, Int>;
-    linear op send(fd: &Fd, b: &Bytes) -> Result<usize, Int>;
+    linear op recv(fd: &Fd, b: &mut Slice u8) -> Result<usize, Int>;
+    linear op send(fd: &Fd, b: &Slice u8) -> Result<usize, Int>;
     linear op close(fd: Fd) -> Result<Unit, Int>;
     tail op spawn(f: held fn() -> Unit) -> Unit;
 }
@@ -12,8 +12,8 @@ handler Par[sy: Sys, th: Threads](s: Slots[Unit, once]) for Exec shared strict c
     tail listen(port: u16, backlog: Int) { sys_run[sy](op_listen(0x7f000001u32, port, backlog)) }
     tail connect(port: u16) { sys_run[sy](op_connect(0x7f000001u32, port)) }
     tail accept(l: &Fd) { sys_run[sy](op_accept(l)) }
-    tail recv(fd: &Fd, b: &mut Bytes) { sys_run[sy](op_recv(fd, b)) }
-    tail send(fd: &Fd, b: &Bytes) { sys_run[sy](op_send(fd, b)) }
+    tail recv(fd: &Fd, b: &mut Slice u8) { sys_run[sy](op_recv(fd, b)) }
+    tail send(fd: &Fd, b: &Slice u8) { sys_run[sy](op_send(fd, b)) }
     tail close(fd: Fd) { sys_run[sy](op_close(fd)) }
     tail spawn(f: fn() -> Unit) { slot_push_ready(self.s, task(f)) }
     finally {
@@ -40,11 +40,11 @@ fn main[sy: Sys, th: Threads, al: Alloc]() -> Int {
                     ex.spawn(|| -> Unit {
                         match ex.connect(8080) {
                             Ok(cl) => {
-                                let out = bytes_new(1);
-                                let _ = byte_put(&mut out, 0, 7u8);
-                                let echo = bytes_new(1);
-                                let _ = ex.send(&cl, &out);
-                                let _ = ex.recv(&cl, &mut echo);
+                                let out = array_repeat(0u8, 1);
+                                let _ = byte_put(array_view_mut(&mut out), 0, 7u8);
+                                let echo = array_repeat(0u8, 1);
+                                let _ = ex.send(&cl, array_view(&out));
+                                let _ = ex.recv(&cl, array_view_mut(&mut echo));
                                 ex.close(cl); ()
                             },
                             Err(_) => ()
@@ -52,10 +52,10 @@ fn main[sy: Sys, th: Threads, al: Alloc]() -> Int {
                     });
                     match ex.accept(&l) {
                         Ok(sv) => {
-                            let inb = bytes_new(1);
-                            let _ = ex.recv(&sv, &mut inb);
-                            match byte_get(&inb, 0) { Some(x) => { if x == 7u8 { let _ = fetch_add(&got, 7, SeqCst); () } else { () } }, None => () };
-                            let _ = ex.send(&sv, &inb);
+                            let inb = array_repeat(0u8, 1);
+                            let _ = ex.recv(&sv, array_view_mut(&mut inb));
+                            match byte_get(array_view(&inb), 0) { Some(x) => { if x == 7u8 { let _ = fetch_add(&got, 7, SeqCst); () } else { () } }, None => () };
+                            let _ = ex.send(&sv, array_view(&inb));
                             ex.close(sv); ()
                         },
                         Err(_) => ()

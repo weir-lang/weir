@@ -2,7 +2,7 @@
 // `double4` doubles lanes 2..6 of `0, 1, …, 7` in place; `sum8` loads all eight through its `Panic` and sums them: `28 + 2 + 3 + 4 + 5`. Value 42 (systems.md §18.2, design decision 71).
 //~ OUTCOME value 42
 use std::buf::{Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::slice_mut as buf_slice_mut};
-fn double4(out: &mut Slice[_] i32, i: usize) -> Unit {
+fn double4(out: &mut Slice i32, i: usize) -> Unit {
     if 4usize <= out.len {
         if i <= sub_proved(out.len, 4usize) {
             let v = simd_load<Simd[4] i32>(&*out, i);
@@ -10,7 +10,7 @@ fn double4(out: &mut Slice[_] i32, i: usize) -> Unit {
         } else { () }
     } else { () }
 }
-fn sum8[p: Panic](s: &Slice[_] i32) -> Int {
+fn sum8[p: Panic](s: &Slice i32) -> Int {
     let v = simd_load<Simd[8] i32>[p](s, 0usize);
     from<i32, Int>(simd_reduce_add(v))
 }

@@ -17,12 +17,12 @@ fn check(ok: Bool, what: Str) -> Unit {
 }
 fn lo() -> u32 { 0x7f000001u32 }
 // A record's port, little-endian at 2 (systems.md §27.2), or `0 - errno`.
-fn port_of[p: Panic](r: Result<usize, Int>, b: &Bytes) -> Int {
+fn port_of[p: Panic](r: Result<usize, Int>, b: &Slice u8) -> Int {
     match r { Ok(n) => from<u16, Int>(load_le<u16>[p](b, 2usize)), Err(e) => 0 -% e }
 }
 // Receives until a byte or an error comes, waiting 1 ms after each end of file, 2000 times at
 // most: a real kernel delivers a byte or a reset a moment after its sender's call returns.
-fn recv_some[sy: Sys](c: &Fd, b: &mut Bytes) -> Int {
+fn recv_some[sy: Sys](c: &Fd, b: &mut Slice u8) -> Int {
     let n = 0;
     let tries = 0;
     loop {
@@ -36,7 +36,7 @@ fn recv_some[sy: Sys](c: &Fd, b: &mut Bytes) -> Int {
     n
 }
 // Sends until a send fails, waiting 1 ms after each success, 2000 times at most; the errno.
-fn send_fails[sy: Sys](c: &Fd, b: &Bytes) -> Int {
+fn send_fails[sy: Sys](c: &Fd, b: &Slice u8) -> Int {
     let n = 0;
     let tries = 0;
     loop {
@@ -50,34 +50,34 @@ fn send_fails[sy: Sys](c: &Fd, b: &Bytes) -> Int {
     0 -% n
 }
 fn main[sy: Sys, p: Panic]() -> Int {
-    let rec: Bytes[8] = bytes_new(8);
-    let one: Bytes[1] = bytes_new(1);
-    byte_set[p](&mut one, 0, 120u8);
-    let got: Bytes[4] = bytes_new(4);
+    let rec: Array[8] u8 = array_repeat(0u8, 8);
+    let one: Array[1] u8 = array_repeat(0u8, 1);
+    byte_set[p](array_view_mut(&mut one), 0, 120u8);
+    let got: Array[4] u8 = array_repeat(0u8, 4);
     match sys_run[sy](op_listen(lo(), 0u16, 8)) {
         Ok(l) => {
-            let lp = port_of[p](sys_run[sy](op_sockname(&l, 0, &mut rec)), &rec);
+            let lp = port_of[p](sys_run[sy](op_sockname(&l, 0, array_view_mut(&mut rec))), array_view(&rec));
             check(lp > 0, "port picked");
             match sys_run[sy](op_connect(lo(), wrap<Int, u16>(lp))) {
                 Ok(c) => {
                     match sys_run[sy](op_accept(&l)) {
                         Ok(s) => {
-                            let cp = port_of[p](sys_run[sy](op_sockname(&c, 0, &mut rec)), &rec);
-                            check(port_of[p](sys_run[sy](op_sockname(&s, 1, &mut rec)), &rec) == cp, "server's peer: the client");
+                            let cp = port_of[p](sys_run[sy](op_sockname(&c, 0, array_view_mut(&mut rec))), array_view(&rec));
+                            check(port_of[p](sys_run[sy](op_sockname(&s, 1, array_view_mut(&mut rec))), array_view(&rec)) == cp, "server's peer: the client");
                             match sys_run[sy](op_listen(lo(), wrap<Int, u16>(cp), 4)) {
                                 Ok(x) => { sys_run[sy](op_close(x)); event("wrong") },
                                 Err(e) => check(e == 98, "client's port: EADDRINUSE")
                             };
                             check(unit(sys_run[sy](op_shutdown(&c, 0))) == 0, "c shut read");
-                            check(count(sys_run[sy](op_recv(&c, &mut got))) == 0, "c: end of file");
-                            check(count(sys_run[sy](op_send(&s, &one))) == 1, "s sends");
-                            check(recv_some[sy](&c, &mut got) == 1, "c reads the later byte");
+                            check(count(sys_run[sy](op_recv(&c, array_view_mut(&mut got)))) == 0, "c: end of file");
+                            check(count(sys_run[sy](op_send(&s, array_view(&one)))) == 1, "s sends");
+                            check(recv_some[sy](&c, array_view_mut(&mut got)) == 1, "c reads the later byte");
                             check(unit(sys_run[sy](op_shutdown(&c, 1))) == 0, "c shut write");
-                            check(count(sys_run[sy](op_recv(&s, &mut got))) == 0, "s: end of file");
-                            check(count(sys_run[sy](op_send(&s, &one))) == 1, "s sends to an end shut both ways");
-                            check(recv_some[sy](&c, &mut got) == 0 -% 104, "c: ECONNRESET");
-                            check(send_fails[sy](&s, &one) == 32, "s: EPIPE");
-                            check(count(sys_run[sy](op_sockname(&s, 1, &mut rec))) == 0 -% 107, "s's peer: ENOTCONN");
+                            check(count(sys_run[sy](op_recv(&s, array_view_mut(&mut got)))) == 0, "s: end of file");
+                            check(count(sys_run[sy](op_send(&s, array_view(&one)))) == 1, "s sends to an end shut both ways");
+                            check(recv_some[sy](&c, array_view_mut(&mut got)) == 0 -% 104, "c: ECONNRESET");
+                            check(send_fails[sy](&s, array_view(&one)) == 32, "s: EPIPE");
+                            check(count(sys_run[sy](op_sockname(&s, 1, array_view_mut(&mut rec)))) == 0 -% 107, "s's peer: ENOTCONN");
                             check(unit(sys_run[sy](op_shutdown(&s, 1))) == 107, "s shut: ENOTCONN");
                             sys_run[sy](op_close(s));
                             ()

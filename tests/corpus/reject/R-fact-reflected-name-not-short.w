@@ -3,7 +3,7 @@
 //~ ERROR R-EntryFact @9
 //~ UNCHECKED violation fact
 enum Colour: forget { Red }
-fn one(b: &Bytes) -> u8 requires b.len <= 1usize { 1u8 }
+fn one(b: &Slice u8) -> u8 requires b.len <= 1usize { 1u8 }
 fn first() -> u8 {
     comptime for v in variants<Colour>() {
         return one(str_bytes(v.name))

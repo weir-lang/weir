@@ -581,11 +581,8 @@ impl BodyLowerer<'_> {
         };
         // A shared view is a `copy` value: matched by value, it stays the value the facts of a
         // slice pattern's length test name (`slice.rs`).
-        let shared_view = m == Mutability::Shared
-            && matches!(
-                self.infer.shallow_resolve(&inner),
-                ITy::Slice(..) | ITy::Bytes(None)
-            );
+        let shared_view =
+            m == Mutability::Shared && matches!(self.infer.shallow_resolve(&inner), ITy::Slice(_));
         if !tests_variant || shared_view {
             return (None, e, t, None);
         }
@@ -819,11 +816,13 @@ impl BodyLowerer<'_> {
             ITy::Error => true,
             ITy::Str => !bytes,
             ITy::Borrow(Mutability::Shared, inner, _) => {
-                bytes && matches!(self.infer.shallow_resolve(&inner), ITy::Bytes(None))
+                bytes
+                    && matches!(self.infer.shallow_resolve(&inner), ITy::Slice(e)
+                        if self.infer.shallow_resolve(e).is_u8())
             }
             ITy::Var(_) => {
                 let want = match bytes {
-                    true => ITy::Borrow(Mutability::Shared, Box::new(ITy::Bytes(None)), None),
+                    true => ITy::byte_view(Mutability::Shared),
                     false => ITy::Str,
                 };
                 self.infer.unify(&ty, &want)
@@ -1016,9 +1015,6 @@ impl BodyLowerer<'_> {
                         "an array pattern takes apart an array of literal length, and this one \
                          has the `const` length `{c}`: index it (`a[i]`)"
                     ),
-                    ITy::Bytes(_) => "an array pattern takes apart a `[T; N]` of elements other \
-                                      than `u8`: read a byte array's bytes by index (`b[i]`)"
-                        .to_string(),
                     _ => format!(
                         "an array pattern where `{}` is matched",
                         self.infer.resolve(&other)

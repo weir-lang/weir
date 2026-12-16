@@ -348,7 +348,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 let ys = bytes.chunks(w).map(|c| lane_from_le(to, c));
                 ret(Value::Simd(to, ys.collect()))
             }
-            // The array's elements, in index order, or a `Bytes[n]`'s bytes as `u8` lanes; the
+            // The array's elements, in index order, a byte store's bytes as `u8` lanes; the
             // operand, a `copy` value of scalars, ends here.
             SimdOp::FromArray => {
                 let a = vals.pop().expect("an array");
@@ -356,7 +356,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                     return ill("`simd_from_array` takes an array");
                 };
                 self.check_obj(o)?;
-                if matches!(self.objs[o].kind, ObjKind::Bytes) {
+                if let ObjKind::Array(_, _, Store::Bytes) = self.objs[o].kind {
                     let xs = self.objs[o].bytes.iter().map(|&b| i128::from(b)).collect();
                     self.dropped(None, name, a)?;
                     return ret(Value::Simd(Lane::Int(IntTy::U8), xs));
@@ -382,7 +382,8 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 let (lane, xs) = lanes(&vals[0])?;
                 let elems = xs.iter().map(|x| scalar(lane, *x)).collect();
                 let layout = self.ty_layout(&lane.ty());
-                ret(self.array_obj(elems, layout)?)
+                let store = Store::of(&lane.ty());
+                ret(self.array_obj(elems, (layout, store))?)
             }
             SimdOp::Load | SimdOp::Store => {
                 let (n, lane, stored) = match op {

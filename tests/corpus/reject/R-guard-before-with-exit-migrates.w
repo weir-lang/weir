@@ -8,8 +8,8 @@ effect E { tail op e() -> Unit; }
 handler K(o: Arena) for E { tail e() { let q = alloc_ref(self.o, Q { x: 1 }); () } }
 handler Catch for Throw shared { raise throw(m: Str) { event("caught") } }
 extern "C" fn sb(n: Int) -> Int { with mv = WorkStealing {
-    let al_buf = bytes_new(4096);
-    with al = Bump(&mut al_buf, 0usize) {
+    let al_buf = array_repeat(0u8, 4096);
+    with al = Bump(array_view_mut(&mut al_buf), 0usize) {
         with c = Catch {
             with k = K(arena[al]()) { k.e(); c.throw("x") on_abort { hop[mv]() } }
         };
@@ -18,4 +18,4 @@ extern "C" fn sb(n: Int) -> Int { with mv = WorkStealing {
 } }
 fn hop[mv: Io]() -> Unit { shield { mv.readable() } }
 fn main() -> Int { sb(1) }
-handler Bump(mut buf: &mut Bytes, mut used: usize) for Alloc { tail alloc(l: Layout) { unsafe { mem_from_ptr(bump_alloc(bytes_storage(&mut *self.buf), &mut self.used, &l), l.size) } } tail free(p: Mem[_]) { discard p } tail resize(p: &mut Mem[_], l: Layout) { () } }
+handler Bump(mut buf: &mut Slice u8, mut used: usize) for Alloc { tail alloc(l: Layout) { unsafe { mem_from_ptr(bump_alloc(bytes_storage(&mut *self.buf), &mut self.used, &l), l.size) } } tail free(p: Mem[_]) { discard p } tail resize(p: &mut Mem[_], l: Layout) { () } }

@@ -34,7 +34,7 @@ fn simd_tag_probe_lowers_one_to_one() {
 
 /// The vector byte windows (systems.md §18.7): `simd_windows.w` loads and stores every lane
 /// width in both byte orders, a `Str` window and two `[p]` sites past the end, matching the
-/// interpreter at -O0 and -O2; its 32-lane `u8` load from a `&Bytes` view is one unaligned
+/// interpreter at -O0 and -O2; its 32-lane `u8` load from a `&Slice u8` view is one unaligned
 /// vector load from the view's address, no copy.
 #[test]
 fn simd_byte_windows() {

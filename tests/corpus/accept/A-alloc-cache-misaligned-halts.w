@@ -42,8 +42,8 @@ handler Cache[up: Alloc](mut kept: Option<Mem[_]>) for Alloc region up {
     }
 }
 fn main[pr: Process]() -> Int {
-    let buf = bytes_new(32usize);
-    with fb = FixedBuffer[pr](&mut buf, 0usize) {
+    let buf = array_repeat(0u8, 32usize);
+    with fb = FixedBuffer[pr](array_view_mut(&mut buf), 0usize) {
         let k: Option<Mem[fb]> = None<Mem[fb]>();
         with h = Cache[fb](k) {
             let s = new[h] Small { a: 1u8 };

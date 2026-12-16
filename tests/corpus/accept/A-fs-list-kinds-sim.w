@@ -11,33 +11,33 @@ fn check(ok: Bool, what: Str) -> Unit {
 fn both(a: Bool, b: Bool) -> Bool {
     if a { b } else { false }
 }
-fn at(b: &Bytes, i: usize) -> Int {
+fn at(b: &Slice u8, i: usize) -> Int {
     match byte_get(b, i) { Some(v) => from<u8, Int>(v), None => 0 -% 1 }
 }
 fn main[sy: Sys, p: Panic]() -> Int {
-    let a: Bytes[1] = bytes_new(1);
-    put_str[p](&mut a, 0, "a");
-    let b: Bytes[1] = bytes_new(1);
-    put_str[p](&mut b, 0, "b");
-    let c: Bytes[1] = bytes_new(1);
-    put_str[p](&mut c, 0, "c");
-    let all: Bytes[9] = bytes_new(9);
-    let page: Bytes[3] = bytes_new(3);
-    let short: Bytes[2] = bytes_new(2);
+    let a: Array[1] u8 = array_repeat(0u8, 1);
+    put_str[p](array_view_mut(&mut a), 0, "a");
+    let b: Array[1] u8 = array_repeat(0u8, 1);
+    put_str[p](array_view_mut(&mut b), 0, "b");
+    let c: Array[1] u8 = array_repeat(0u8, 1);
+    put_str[p](array_view_mut(&mut c), 0, "c");
+    let all: Array[9] u8 = array_repeat(0u8, 9);
+    let page: Array[3] u8 = array_repeat(0u8, 3);
+    let short: Array[2] u8 = array_repeat(0u8, 2);
     match sys_run[sy](op_cwd()) {
         Ok(d) => {
-            let m = sys_run[sy](op_mkdirat(&d, &a));
-            match sys_run[sy](op_openat(&d, &b, 6)) {
+            let m = sys_run[sy](op_mkdirat(&d, array_view(&a)));
+            match sys_run[sy](op_openat(&d, array_view(&b), 6)) {
                 Ok(fd) => { sys_run[sy](op_close(fd)); () },
                 Err(e) => event("wrong")
             };
-            let s = sys_run[sy](op_symlinkat(&d, &a, &c));
-            check(count(sys_run[sy](op_list(&d, &mut all, 0usize))) == 3, "listed 3");
-            check(both(both(at(&all, 0usize) == 4, at(&all, 3usize) == 8), at(&all, 6usize) == 10), "kinds 4 8 10");
-            check(both(both(at(&all, 1usize) == 97, at(&all, 4usize) == 98), both(at(&all, 7usize) == 99, at(&all, 8usize) == 0)), "names a b c");
-            let n = count(sys_run[sy](op_list(&d, &mut page, 2usize)));
-            check(both(n == 1, both(at(&page, 0usize) == 10, at(&page, 1usize) == 99)), "from 2: the link");
-            check(count(sys_run[sy](op_list(&d, &mut short, 0usize))) == 0 -% 34, "short: ERANGE");
+            let s = sys_run[sy](op_symlinkat(&d, array_view(&a), array_view(&c)));
+            check(count(sys_run[sy](op_list(&d, array_view_mut(&mut all), 0usize))) == 3, "listed 3");
+            check(both(both(at(array_view(&all), 0usize) == 4, at(array_view(&all), 3usize) == 8), at(array_view(&all), 6usize) == 10), "kinds 4 8 10");
+            check(both(both(at(array_view(&all), 1usize) == 97, at(array_view(&all), 4usize) == 98), both(at(array_view(&all), 7usize) == 99, at(array_view(&all), 8usize) == 0)), "names a b c");
+            let n = count(sys_run[sy](op_list(&d, array_view_mut(&mut page), 2usize)));
+            check(both(n == 1, both(at(array_view(&page), 0usize) == 10, at(array_view(&page), 1usize) == 99)), "from 2: the link");
+            check(count(sys_run[sy](op_list(&d, array_view_mut(&mut short), 0usize))) == 0 -% 34, "short: ERANGE");
             sys_run[sy](op_close(d));
             0
         },

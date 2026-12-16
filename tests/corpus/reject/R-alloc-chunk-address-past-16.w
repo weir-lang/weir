@@ -3,15 +3,15 @@
 //~ ERROR W-Type @12
 //~ UNCHECKED violation raw
 use std::alloc::{bump_alloc};
-handler Off(mut buf: &mut Bytes, mut used: usize) for Alloc {
+handler Off(mut buf: &mut Slice u8, mut used: usize) for Alloc {
     tail alloc(l: Layout) { unsafe { mem_from_ptr(bump_alloc(bytes_storage(&mut *self.buf), &mut self.used, &l), l.size) } }
     tail free(m: Mem[_]) { discard m }
     tail resize(m: &mut Mem[_], l: Layout) { () }
 }
 fn main[p: Panic]() -> Int {
     let bad: Bool = 1;
-    let b = bytes_new(8192);
-    let s = slice_mut[p](&mut b, 3, 8192);
+    let b = array_repeat(0u8, 8192);
+    let s = slice_mut[p](array_view_mut(&mut b), 3, 8192);
     with o = Off(s, 16usize) {
         let a = arena[o]();
         let r = with a {

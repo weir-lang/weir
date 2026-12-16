@@ -3,8 +3,8 @@
 //~ OUTCOME halt "copy between views of different lengths"
 //~ TRACE fatal:copy between views of different lengths
 fn main[p: Panic]() -> Int {
-    let d: Bytes[4] = bytes_new(4);
-    let s: Bytes[3] = bytes_new(3);
-    copy_bytes[p](&mut d, &s);
+    let d: Array[4] u8 = array_repeat(0u8, 4);
+    let s: Array[3] u8 = array_repeat(0u8, 3);
+    copy_bytes[p](array_view_mut(&mut d), array_view(&s));
     1
 }

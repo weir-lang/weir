@@ -6,9 +6,9 @@ handler Catch for Panic {
     raise panic(m: Str) { event(m); str_len(m) }
 }
 fn fail[p: Panic]() -> usize {
-    let b = bytes_new(16);
-    let n = put_str[p](&mut b, 0usize, "left 1, right 2");
-    panic_detail[p]("assert_eq failed", slice[p](&b, 0usize, n))
+    let b = array_repeat(0u8, 16);
+    let n = put_str[p](array_view_mut(&mut b), 0usize, "left 1, right 2");
+    panic_detail[p]("assert_eq failed", slice[p](array_view(&b), 0usize, n))
 }
 fn main() -> usize {
     with p = Catch { fail[p]() }

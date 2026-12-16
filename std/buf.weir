@@ -368,12 +368,12 @@ impl<T: linear, r> Buf<T> in r {
         &self,
         lo: usize,
         hi: usize,
-    ) -> &{self[lo..hi]} Slice<T> in r requires lo <= hi, hi <= self.len {
+    ) -> &{self[lo..hi]} [T] requires lo <= hi, hi <= self.len {
         unsafe { ptr_slice(ptr_offset(self.data, lo), hi - lo) }
     }
 
     /// The view `lo..hi`, or a `panic` when the range is out of bounds.
-    pub fn slice_checked(&self, lo: usize, hi: usize) -> &{self[lo..hi]} Slice<T> in r with
+    pub fn slice_checked(&self, lo: usize, hi: usize) -> &{self[lo..hi]} [T] with
         Panic {panic: raise},
     {
         if lo <= hi {
@@ -388,16 +388,14 @@ impl<T: linear, r> Buf<T> in r {
         &mut self,
         lo: usize,
         hi: usize,
-    ) -> &{self[lo..hi]} mut Slice<T> in r requires lo <= hi, hi <= self.len {
+    ) -> &{self[lo..hi]} mut [T] requires lo <= hi, hi <= self.len {
         unsafe { ptr_slice_mut(ptr_offset(self.data, lo), hi - lo) }
     }
 
     /// The mutable view `lo..hi`, or a `panic` when the range is out of bounds.
-    pub fn slice_mut_checked(
-        &mut self,
-        lo: usize,
-        hi: usize,
-    ) -> &{self[lo..hi]} mut Slice<T> in r with Panic {panic: raise} {
+    pub fn slice_mut_checked(&mut self, lo: usize, hi: usize) -> &{self[lo..hi]} mut [T] with
+        Panic {panic: raise},
+    {
         if lo <= hi {
             if hi <= self.len { self.slice_mut(lo, hi) } else { panic("slice out of bounds") }
         } else {
@@ -665,7 +663,7 @@ impl<T, r> Buf<T> in r {
 impl<T: copy, r> Buf<T> in r {
     /// A buffer holding a copy of each element of `s`, in order, with no spare capacity (Rust's
     /// `s.to_vec()`): one allocation and one copy of the slots. O(`s.len()`).
-    pub fn from_slice(s: &Slice<T>) -> Buf<T> in r with Alloc in r {
+    pub fn from_slice(s: &[T]) -> Buf<T> in r with Alloc in r {
         let n = s.len();
         let out: Buf<T> in r = Buf::with_capacity(n);
         // Safety: the new storage holds `n` slots, `T` is `copy`, and the view is `n` long.
@@ -890,13 +888,13 @@ impl<T: Eq> Buf<T> {
 
     /// Whether the first `p.len()` elements equal `p`'s, in order (Rust's `starts_with`); an
     /// empty `p` starts every buffer. O(`p.len()`).
-    pub fn starts_with(&self, p: &Slice<T>) -> Bool {
+    pub fn starts_with(&self, p: &[T]) -> Bool {
         slice::starts_with(&self[..], p)
     }
 
     /// Whether the last `p.len()` elements equal `p`'s, in order (Rust's `ends_with`); an empty
     /// `p` ends every buffer. O(`p.len()`).
-    pub fn ends_with(&self, p: &Slice<T>) -> Bool {
+    pub fn ends_with(&self, p: &[T]) -> Bool {
         slice::ends_with(&self[..], p)
     }
 }
@@ -1057,15 +1055,20 @@ impl<T: Eq + drops {Free}, r> Buf<T> in r {
 impl<T: copy, r> Buf<T> in r {
     /// Appends a copy of each element of `s`, reserving room for all of them first: one copy of
     /// the slots, no `push` per element. O(`s.len()`).
-    pub fn extend_from_slice(&mut self, s: &Slice<T>) with Alloc in r {
+    pub fn extend_from_slice(&mut self, s: &[T]) with Alloc in r {
+        self.reserve(s.len());
+        self.try_extend_from_slice(s);
+    }
+
+    /// Appends the whole slice without allocating, or leaves the buffer unchanged if it won't fit.
+    pub fn try_extend_from_slice(&mut self, s: &[T]) -> Bool {
         let n = s.len();
-        self.reserve(n);
-        if n <= self.cap -% self.len {
-            unsafe {
-                ptr_copy(slice_ptr(s), ptr_offset(self.data, self.len), n);
-                self.len +%= n;
-            }
-        }
+        if n > self.cap -% self.len { return false };
+        unsafe {
+            ptr_copy(slice_ptr(s), ptr_offset(self.data, self.len), n);
+            self.len +%= n;
+        };
+        true
     }
 }
 
@@ -1112,40 +1115,16 @@ impl<r> Buf<u32> in r {
 }
 
 impl<r> Buf<u8> in r {
-    // `slice_bytes`, R-Bytes "Slice views".
     /// Its bytes as a borrowed `&[u8]`, so a byte buffer goes wherever `&[u8]` is taken (a
     /// path, [`std::bytes`]). The view holds a loan of `self`: no `push` while it lives.
     pub fn as_bytes(&self) -> &[u8] {
-        slice_bytes(&self[..])
+        &self[..]
     }
 
-    // `slice_bytes_mut`, R-Bytes "Slice views".
     /// Its bytes as a borrowed `&mut [u8]`, what [`std::fs::Reader::read_at`] fills and the
     /// in-place [`std::bytes`] functions change. The view holds a loan of `self`.
     pub fn as_bytes_mut(&mut self) -> &mut [u8] {
-        slice_bytes_mut(&mut self[..])
-    }
-
-    /// Appends the bytes of `b`, reserving room for all of them first: one copy, no `push` per
-    /// byte (Rust's `extend_from_slice` of a `&[u8]`; [`Buf::extend_from_slice`] takes a
-    /// `&Slice<u8>`).
-    pub fn extend_from_bytes(&mut self, b: &[u8]) with Alloc in r {
-        self.reserve(b.len());
-        self.try_extend_from_bytes(b);
-    }
-
-    /// Appends the bytes of `b` when the spare capacity holds them all, answering whether it
-    /// did: one copy, never an allocation ([`Buf::try_push`] for a byte view).
-    pub fn try_extend_from_bytes(&mut self, b: &[u8]) -> Bool {
-        let n = b.len();
-        if n > self.cap -% self.len { return false };
-        unsafe {
-            let dst = slice_bytes_mut(ptr_slice_mut(ptr_offset(self.data, self.len), n));
-            if dst.len() != b.len() { return false };
-            dst.copy_from_slice(b);
-            self.len +%= n;
-        };
-        true
+        &mut self[..]
     }
 
     /// Appends the first `n` bytes of `b` when the spare capacity holds all of `b`, answering
@@ -1157,7 +1136,7 @@ impl<r> Buf<u8> in r {
         let w = b.len();
         if w > self.cap -% self.len || n > w { return false };
         unsafe {
-            let dst = slice_bytes_mut(ptr_slice_mut(ptr_offset(self.data, self.len), w));
+            let dst = ptr_slice_mut(ptr_offset(self.data, self.len), w);
             if dst.len() != w { return false };
             let words = w / 8;
             for k in 0..words {
@@ -1187,11 +1166,11 @@ impl<r> Buf<u8> in r {
         };
         // `len <= self.len` always (the length only grew); the test restates it for the checker.
         let end = self.len;
-        if len <= end { return slice_bytes_mut(self.slice_mut(len, end)) };
-        slice_bytes_mut(self.slice_mut(end, end))
+        if len <= end { return self.slice_mut(len, end) };
+        self.slice_mut(end, end)
     }
 
-    /// Appends the bytes of the literal `s`, as [`Buf::extend_from_bytes`] does.
+    /// Appends the bytes of the literal `s`, as [`Buf::extend_from_slice`] does.
     pub fn extend_from_str(&mut self, s: Str) with Alloc in r {
         let n = s.len();
         self.reserve(n);
@@ -1213,7 +1192,7 @@ impl<r> Buf<u8> in r {
         if n <= self.cap -% len {
             unsafe {
                 ptr_move(ptr_offset(self.data, i), ptr_offset(self.data, i +% n), len -% i);
-                let dst = slice_bytes_mut(ptr_slice_mut(ptr_offset(self.data, i), n));
+                let dst = ptr_slice_mut(ptr_offset(self.data, i), n);
                 if dst.len() == n { dst.copy_from_slice(b) };
                 self.len = len +% n;
             }

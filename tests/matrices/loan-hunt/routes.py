@@ -175,7 +175,7 @@ def finish(items, body, caps, bk):
     if "al" in caps: params.append("al: Alloc")
     if "fr" in caps: params.append("fr: Free")
     if "lk" in caps: params.append("lk: Lock")
-    head = "use std::slice::{range as slice_range, get as slice_get};\n" if bk in ("range-call", "view") else ""
+    head = "use std::slice::{range as slice_range, index as slice_get};\n" if bk in ("range-call", "view") else ""
     p = f"[{', '.join(params)}]" if params else ""
     lines = [b for b in body if b]
     return head + "\n".join(items) + f"\nfn main{p}() -> Int {{\n    " + "\n    ".join(lines) + "\n}\n"

@@ -5,7 +5,7 @@
 use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::get_mut_checked as buf_mut, Buf::slice_checked as buf_slice, Buf::slice_mut_checked as buf_slice_mut};
 struct P: forget copy { x: Int, y: Int }
 fn wr(q: &mut P) -> Unit { q.x = 2 }
-fn g(t: &Slice[_] P, s: &mut Slice[_] P, f: fn() -> Unit) -> Int {
+fn g(t: &Slice P, s: &mut Slice P, f: fn() -> Unit) -> Int {
     let n = t.len;
     let a = unsafe { ptr_read(ptr_offset(slice_ptr(&*s), 1usize)) };
     f();

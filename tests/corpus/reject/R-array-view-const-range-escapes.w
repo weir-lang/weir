@@ -2,9 +2,9 @@
 // The surface's `&XS[..]` elaborates to this temporary `t`; an outside author's benchmark program met the hole that way.
 //~ ERROR R-Escape @9
 //~ UNCHECKED violation raw
-use std::slice::{get as slice_get, range as slice_range};
+use std::slice::{index as slice_get, range as slice_range};
 const XS: Array[3] Int = [1, 2, 3];
-fn view() -> &Slice[_] Int {
+fn view() -> &Slice Int {
     let t = XS;
     slice_range<Int>(array_view(&t), 0usize, 3usize)
 }

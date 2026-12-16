@@ -1,6 +1,6 @@
 // corpus.md §5.Z.1 A-bytes-across-suspension ✅ R-Bytes
 
-// A `Bytes[4]` local is written before `ex.readable(1)` suspends the body and read after it resumes. `Pool` parks the continuation in its `Slots` table and resumes it from `finally`, so the buffer must survive the suspension in the step frame. Every path reads 7 back.
+// A `Array[4] u8` local is written before `ex.readable(1)` suspends the body and read after it resumes. `Pool` parks the continuation in its `Slots` table and resumes it from `finally`, so the buffer must survive the suspension in the step frame. Every path reads 7 back.
 
 // --- shared setup ---
 effect Exec {
@@ -48,10 +48,10 @@ handler Pool[rx: Reactor, th: Threads](s: Slots[Unit, once]) for Exec shared str
 //~ TRACE ok
 fn main[rx: Reactor, th: Threads, al: Alloc]() -> Int {
     with ex = Pool[rx, th](slots[al]()) {
-        let b: Bytes[4] = bytes_new(4);
-        let w = byte_put(&mut b, 1, 7u8);
+        let b: Array[4] u8 = array_repeat(0u8, 4);
+        let w = byte_put(array_view_mut(&mut b), 1, 7u8);
         ex.readable(1);
-        if w { match byte_get(&b, 1) { Some(v) => { if v == 7u8 { event("ok") } else { event("bad") } }, None => event("bad") } } else { event("bad") }
+        if w { match byte_get(array_view(&b), 1) { Some(v) => { if v == 7u8 { event("ok") } else { event("bad") } }, None => event("bad") } } else { event("bad") }
     };
     0
 }

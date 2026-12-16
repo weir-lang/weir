@@ -54,7 +54,7 @@ CLASSES = [
     (r"^`[iu](8|16|32|64|size)` (type|literal)$|^fixed-width integer literal$", "fixed-width integers"),
     (r"^`f(32|64)` type$|^float literal$", "floats"),
     (r"^`char` type$|^character literal$", "`char`"),
-    (r"^`Bytes` type$|^byte string literal$", "`Bytes`"),
+    (r"^`Slice` type$|^byte string literal$", "`Slice`"),
     (r"^prelude enum `.*`$", "prelude enum"),
     (r"^prelude struct `.*`$", "prelude struct"),
     (r"^prelude effect `.*`$", "prelude effect (`Io`, `Spawn`, …)"),

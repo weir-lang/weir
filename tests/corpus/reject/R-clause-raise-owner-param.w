@@ -7,6 +7,6 @@ struct P: forget { x: Int }
 effect Boom { raise op boom(a: Arena) -> !; }
 handler H for Boom { raise boom(a: Arena) { let r = alloc_ref(a, P { x: 3 }); r.x } }
 fn main[p: Process]() -> Int {
-    let buf = bytes_new(4096);
-    with b = H { with al = FixedBuffer[p](&mut buf, 0usize) { b.boom(arena[al]()) } }
+    let buf = array_repeat(0u8, 4096);
+    with b = H { with al = FixedBuffer[p](array_view_mut(&mut buf), 0usize) { b.boom(arena[al]()) } }
 }

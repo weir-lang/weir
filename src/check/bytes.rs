@@ -1,36 +1,13 @@
-//! Byte built-ins (decision 389): `Bytes[n]` values and the `&Bytes` views over them.
+//! Byte built-ins (decision 389) over `u8` views, `&Slice u8`: a byte array's (`array_view`),
+//! a `Buf<u8>`'s slots, static bytes (R-Array *Bytes*).
 
 use super::calls::ArgTypes;
 use super::*;
 
 impl<'p> Checker<'p> {
-    /// `bytes_new(n)`: an inline, zeroed `Bytes[n]`. The length is a literal or a `usize`
-    /// `const`, so the type is known (R-Bytes, W-Const clause 3).
-    pub(super) fn check_bytes_new(&mut self, args: &[Expr], span: Span) -> ExprInfo {
-        let len = args.first().and_then(|a| a.kind.as_len());
-        // No value: its errors are reported at the `const` (R-Comptime clause 2).
-        if matches!(len, Some(Len::Const(_, None))) {
-            return ExprInfo::of(Ty::Error);
-        }
-        match len.filter(|l| l.value().is_some_and(|n| i128::from(n) <= BYTES_MAX)) {
-            Some(len) => ExprInfo::of(Ty::Bytes(Some(len))),
-            None => {
-                self.err(
-                    Rule::Type,
-                    span,
-                    format!(
-                        "`bytes_new` takes a literal or `usize` `const` length from 0 to {BYTES_MAX}"
-                    ),
-                );
-                ExprInfo::of(Ty::Error)
-            }
-        }
-    }
-
-    /// The byte built-ins that take `&Bytes` or `&mut Bytes` (unsized) and `Str`. A `&Bytes[n]`
-    /// argument unsizes to `&Bytes` at this position (`check_args`). Panic sites name a `Panic`
-    /// capability, or, written without one, are the proved form whose entry facts each call
-    /// entails (`BytesOp::proved`, R-EntryFact); `byte_get` and `byte_put` never panic (R-Bytes).
+    /// The byte built-ins that take `u8` views and `Str`; a view one returns borrows what its
+    /// view operand borrows, and `str_bytes`'s nothing. Panic sites name a `Panic` capability, or, written without one, are the proved form whose entry facts each call
+    /// entails (`BytesOp::proved`, R-EntryFact); `byte_get` and `byte_put` never panic.
     pub(super) fn check_bytes_op(
         &mut self,
         ctx: &mut Ctx,
@@ -81,10 +58,10 @@ impl<'p> Checker<'p> {
     /// load, `Unit` for a store; and, for the proved form, the entry fact that bounds its
     /// window. `load_be<T>[p](b, at)` and the other word built-ins (`WordOp`): `T` a
     /// fixed-width integer or a vector `Simd[n] τ` of any lane type (lane `k` the `size(τ)`
-    /// bytes at `at + k * size(τ)`), named or (for a store) its operand's type; `b` a `&Bytes`
-    /// view (`&mut` for a store; a `&Bytes[n]` unsizes, R-Bytes) or a `Str`; `at` a `usize`. A
-    /// `[p]` form is a panic site; written without one, each call entails
-    /// `at + size_of(T) <= b.len` (R-EntryFact), as `simd_load` does.
+    /// bytes at `at + k * size(τ)`), named or (for a store) its operand's type; `b` a `u8` view
+    /// (`&mut` for a store) or a `Str`; `at` a `usize`. A `[p]` form is a panic site; written
+    /// without one, each call entails `at + size_of(T) <= b.len` (R-EntryFact), as `simd_load`
+    /// does.
     pub(super) fn word_result(
         &mut self,
         ctx: &mut Ctx,
@@ -119,10 +96,9 @@ impl<'p> Checker<'p> {
         let (whole, len) = if op.on_str() {
             ("s", "len")
         } else {
-            let view = Ty::Borrow(Mutability::of(op.stores()), Box::new(Ty::Bytes(None)), None);
-            if !unsizes_bytes(&view, &tys[0]) {
-                let msg = format!("`{name}` takes a `{view}` view, found `{}`", tys[0]);
-                self.err(Rule::Type, at(0), msg);
+            let view = Ty::byte_view(Mutability::of(op.stores()));
+            if !admits(&view, &tys[0]) {
+                self.expect_ty(&view, &tys[0], at(0));
                 return Ty::Error;
             }
             ("b", "len")

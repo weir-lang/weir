@@ -13,24 +13,24 @@ fn check(got: Int, want: Int, ok: Str) -> Unit {
     if got == want { event(ok) } else { event("wrong") }
 }
 fn main[sy: Sys, p: Panic]() -> Int {
-    let f: Bytes[1] = bytes_new(1);
-    put_str[p](&mut f, 0, "f");
-    let dn: Bytes[1] = bytes_new(1);
-    put_str[p](&mut dn, 0, "d");
-    let dg: Bytes[3] = bytes_new(3);
-    put_str[p](&mut dg, 0, "d/g");
-    let data: Bytes[3] = bytes_new(3);
-    put_str[p](&mut data, 0, "abc");
-    let back: Bytes[3] = bytes_new(3);
-    let names: Bytes[8] = bytes_new(8);
+    let f: Array[1] u8 = array_repeat(0u8, 1);
+    put_str[p](array_view_mut(&mut f), 0, "f");
+    let dn: Array[1] u8 = array_repeat(0u8, 1);
+    put_str[p](array_view_mut(&mut dn), 0, "d");
+    let dg: Array[3] u8 = array_repeat(0u8, 3);
+    put_str[p](array_view_mut(&mut dg), 0, "d/g");
+    let data: Array[3] u8 = array_repeat(0u8, 3);
+    put_str[p](array_view_mut(&mut data), 0, "abc");
+    let back: Array[3] u8 = array_repeat(0u8, 3);
+    let names: Array[8] u8 = array_repeat(0u8, 8);
     match sys_run[sy](op_cwd()) {
         Ok(d) => {
-            check(unit(sys_run[sy](op_mkdirat(&d, &dn))), 0, "mkdir");
-            check(unit(sys_run[sy](op_mkdirat(&d, &dn))), 17, "mkdir again: EEXIST");
-            let closed = match sys_run[sy](op_openat(&d, &f, 6)) {
+            check(unit(sys_run[sy](op_mkdirat(&d, array_view(&dn)))), 0, "mkdir");
+            check(unit(sys_run[sy](op_mkdirat(&d, array_view(&dn)))), 17, "mkdir again: EEXIST");
+            let closed = match sys_run[sy](op_openat(&d, array_view(&f), 6)) {
                 Ok(fd) => {
-                    check(count(sys_run[sy](op_write_at(&fd, &data, 0usize))), 3, "write");
-                    let r = sys_run[sy](op_read_at(&fd, &mut back, 0usize));
+                    check(count(sys_run[sy](op_write_at(&fd, array_view(&data), 0usize))), 3, "write");
+                    let r = sys_run[sy](op_read_at(&fd, array_view_mut(&mut back), 0usize));
                     check(count(r), 0 -% 9, "read a write-only file: EBADF");
                     check(count(sys_run[sy](op_size(&fd))), 3, "size");
                     unit(sys_run[sy](op_close(fd)))
@@ -38,29 +38,29 @@ fn main[sy: Sys, p: Panic]() -> Int {
                 Err(e) => e
             };
             check(closed, 0, "close");
-            let listed = count(sys_run[sy](op_list(&d, &mut names, 0usize)));
-            let order = match byte_get(&names, 0) { Some(k) => if k == 4u8 { match byte_get(&names, 1) { Some(b) => b == 100u8, None => false } } else { false }, None => false };
+            let listed = count(sys_run[sy](op_list(&d, array_view_mut(&mut names), 0usize)));
+            let order = match byte_get(array_view(&names), 0) { Some(k) => if k == 4u8 { match byte_get(array_view(&names), 1) { Some(b) => b == 100u8, None => false } } else { false }, None => false };
             if order { check(listed, 2, "list: d f") } else { event("wrong") };
-            check(unit(sys_run[sy](op_renameat(&d, &f, &dg))), 0, "rename into d");
-            check(unit(sys_run[sy](op_removeat(&d, &dn))), 39, "remove a non-empty directory: ENOTEMPTY");
-            let read = match sys_run[sy](op_openat(&d, &dg, 1)) {
+            check(unit(sys_run[sy](op_renameat(&d, array_view(&f), array_view(&dg)))), 0, "rename into d");
+            check(unit(sys_run[sy](op_removeat(&d, array_view(&dn)))), 39, "remove a non-empty directory: ENOTEMPTY");
+            let read = match sys_run[sy](op_openat(&d, array_view(&dg), 1)) {
                 Ok(fd) => {
-                    let n = count(sys_run[sy](op_read_at(&fd, &mut back, 0usize)));
+                    let n = count(sys_run[sy](op_read_at(&fd, array_view_mut(&mut back), 0usize)));
                     sys_run[sy](op_close(fd));
                     n
                 },
                 Err(e) => 0 -% e
             };
             check(read, 3, "read back in d");
-            check(unit(sys_run[sy](op_removeat(&d, &dg))), 0, "remove d/g");
-            check(unit(sys_run[sy](op_removeat(&d, &dn))), 0, "remove d");
-            check(count(sys_run[sy](op_list(&d, &mut names, 0usize))), 0, "empty");
-            let gone = match sys_run[sy](op_openat(&d, &f, 1)) {
+            check(unit(sys_run[sy](op_removeat(&d, array_view(&dg)))), 0, "remove d/g");
+            check(unit(sys_run[sy](op_removeat(&d, array_view(&dn)))), 0, "remove d");
+            check(count(sys_run[sy](op_list(&d, array_view_mut(&mut names), 0usize))), 0, "empty");
+            let gone = match sys_run[sy](op_openat(&d, array_view(&f), 1)) {
                 Ok(fd) => { sys_run[sy](op_close(fd)); 0 },
                 Err(e) => e
             };
             check(gone, 2, "open a removed file: ENOENT");
-            let bad = match sys_run[sy](op_openat(&d, &f, 128)) {
+            let bad = match sys_run[sy](op_openat(&d, array_view(&f), 128)) {
                 Ok(fd) => { sys_run[sy](op_close(fd)); 0 },
                 Err(e) => e
             };
@@ -106,12 +106,12 @@ fn main[sy: Sys, p: Panic]() -> Int {
 //|     let names = [0u8; 8];
 //|     match sys_run(op_cwd()) {
 //|         Ok(d) => {
-//|             check(unit(sys_run(op_mkdirat(&d, &dn))), 0, "mkdir");
-//|             check(unit(sys_run(op_mkdirat(&d, &dn))), 17, "mkdir again: EEXIST");
-//|             let closed = match sys_run(op_openat(&d, &f, 6)) {
+//|             check(unit(sys_run(op_mkdirat(&d, array_view(&dn)))), 0, "mkdir");
+//|             check(unit(sys_run(op_mkdirat(&d, array_view(&dn)))), 17, "mkdir again: EEXIST");
+//|             let closed = match sys_run(op_openat(&d, array_view(&f), 6)) {
 //|                 Ok(fd) => {
-//|                     check(count(sys_run(op_write_at(&fd, &data, 0usize))), 3, "write");
-//|                     let r = sys_run(op_read_at(&fd, &mut back, 0usize));
+//|                     check(count(sys_run(op_write_at(&fd, array_view(&data), 0usize))), 3, "write");
+//|                     let r = sys_run(op_read_at(&fd, array_view_mut(&mut back), 0usize));
 //|                     check(count(r), 0 -% 9, "read a write-only file: EBADF");
 //|                     check(count(sys_run(op_size(&fd))), 3, "size");
 //|                     unit(sys_run(op_close(fd)))
@@ -119,7 +119,7 @@ fn main[sy: Sys, p: Panic]() -> Int {
 //|                 Err(e) => e,
 //|             };
 //|             check(closed, 0, "close");
-//|             let listed = count(sys_run(op_list(&d, &mut names, 0usize)));
+//|             let listed = count(sys_run(op_list(&d, array_view_mut(&mut names), 0usize)));
 //|             let order = match names.get(0) {
 //|                 Some(k) => k == 4u8 && match names.get(1) {
 //|                     Some(b) => b == 100u8,
@@ -128,25 +128,25 @@ fn main[sy: Sys, p: Panic]() -> Int {
 //|                 None => false,
 //|             };
 //|             if order { check(listed, 2, "list: d f") } else { event("wrong") };
-//|             check(unit(sys_run(op_renameat(&d, &f, &dg))), 0, "rename into d");
+//|             check(unit(sys_run(op_renameat(&d, array_view(&f), array_view(&dg)))), 0, "rename into d");
 //|             check(
-//|                 unit(sys_run(op_removeat(&d, &dn))),
+//|                 unit(sys_run(op_removeat(&d, array_view(&dn)))),
 //|                 39,
 //|                 "remove a non-empty directory: ENOTEMPTY",
 //|             );
-//|             let read = match sys_run(op_openat(&d, &dg, 1)) {
+//|             let read = match sys_run(op_openat(&d, array_view(&dg), 1)) {
 //|                 Ok(fd) => {
-//|                     let n = count(sys_run(op_read_at(&fd, &mut back, 0usize)));
+//|                     let n = count(sys_run(op_read_at(&fd, array_view_mut(&mut back), 0usize)));
 //|                     sys_run(op_close(fd));
 //|                     n
 //|                 },
 //|                 Err(e) => 0 -% e,
 //|             };
 //|             check(read, 3, "read back in d");
-//|             check(unit(sys_run(op_removeat(&d, &dg))), 0, "remove d/g");
-//|             check(unit(sys_run(op_removeat(&d, &dn))), 0, "remove d");
-//|             check(count(sys_run(op_list(&d, &mut names, 0usize))), 0, "empty");
-//|             let gone = match sys_run(op_openat(&d, &f, 1)) {
+//|             check(unit(sys_run(op_removeat(&d, array_view(&dg)))), 0, "remove d/g");
+//|             check(unit(sys_run(op_removeat(&d, array_view(&dn)))), 0, "remove d");
+//|             check(count(sys_run(op_list(&d, array_view_mut(&mut names), 0usize))), 0, "empty");
+//|             let gone = match sys_run(op_openat(&d, array_view(&f), 1)) {
 //|                 Ok(fd) => {
 //|                     sys_run(op_close(fd));
 //|                     0
@@ -154,7 +154,7 @@ fn main[sy: Sys, p: Panic]() -> Int {
 //|                 Err(e) => e,
 //|             };
 //|             check(gone, 2, "open a removed file: ENOENT");
-//|             let bad = match sys_run(op_openat(&d, &f, 128)) {
+//|             let bad = match sys_run(op_openat(&d, array_view(&f), 128)) {
 //|                 Ok(fd) => {
 //|                     sys_run(op_close(fd));
 //|                     0

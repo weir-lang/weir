@@ -32,13 +32,13 @@ extern "C" fn c_bcmp(a: &Array[2] i64, b: &Array[2] i64, n: usize) -> i32 with {
     let second = x1 == y1;
     if n == 0usize { 0i32 } else if first { if n <= 8usize { 0i32 } else if second { 0i32 } else { 1i32 } } else { 1i32 }
 }
-extern "C" fn c_bzero(b: &mut Bytes[8], n: usize) -> Unit with {} link "bzero" {
+extern "C" fn c_bzero(b: &mut Array[8] u8, n: usize) -> Unit with {} link "bzero" {
     let i = 0usize;
     loop {
         if i >= n {
             break
         } else {
-            let put = byte_put(b, i, 0u8);
+            let put = byte_put(array_view_mut(b), i, 0u8);
             i = i +% 1usize
         }
     }
@@ -63,11 +63,11 @@ fn main() -> Int {
     let b: Array[2] i64 = [3i64, 5i64];
     let bc = differs(c_bcmp(&a, &b, 8usize)) *% 10 +% differs(c_bcmp(&a, &b, 16usize));
     event("bzero");
-    let z: Bytes[8] = bytes_new(8);
-    let put = byte_put(&mut z, 7usize, 1u8);
+    let z: Array[8] u8 = array_repeat(0u8, 8);
+    let put = byte_put(array_view_mut(&mut z), 7usize, 1u8);
     c_bzero(&mut z, 4usize);
-    let kept = match byte_get(&z, 7usize) { Some(v) => from<u8, Int>(v), None => 9 };
+    let kept = match byte_get(array_view(&z), 7usize) { Some(v) => from<u8, Int>(v), None => 9 };
     c_bzero(&mut z, 8usize);
-    let gone = match byte_get(&z, 7usize) { Some(v) => from<u8, Int>(v), None => 9 };
+    let gone = match byte_get(array_view(&z), 7usize) { Some(v) => from<u8, Int>(v), None => 9 };
     lens +% abss +% up +% fs +% cmp +% bc +% kept *% 2 +% gone
 }

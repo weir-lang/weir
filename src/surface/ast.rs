@@ -768,9 +768,8 @@ pub enum TyKind {
     Never,
     Fixed(IntTy),
     Float(FloatTy),
-    /// `[u8; N]` (`Some(N)`, a `Bytes[N]` place) or `[u8]` (`None`, the unsized view; only behind `&`).
-    Bytes(Option<ByteLen>),
-    /// `[T; N]` for any other `T`: an inline array (R-Array); `[T]` (`None`) is no type.
+    /// `[T; N]`: an inline array (R-Array); `[T]` (`None`) is the unsized view, a type only
+    /// behind `&` or `&mut`.
     Array(Box<Ty>, Option<ByteLen>),
     /// `Simd<T, N>` (`mask`: `Mask<T, N>`): `N` lanes of the scalar `T` (systems.md §18.1).
     Simd {
@@ -790,8 +789,6 @@ pub enum TyKind {
         args: Vec<Ty>,
         region: Option<Region>,
     },
-    /// `Slice<T> [in r]`, unsized: lowering accepts it only behind `&`/`&mut`, with one argument.
-    Slice(Vec<Ty>, Option<Region>),
     Box(Box<Ty>, Option<Region>),
     Ref(Box<Ty>, Option<Region>),
     Gen(Box<Ty>, Option<Region>),
@@ -1266,7 +1263,7 @@ pub enum ExprKind {
         scrutinee: Box<Expr>,
         arm: Box<Arm>,
     },
-    /// `for var in iter`: over a `Buf<T>` or `Slice<T>` borrow (`&v`, `&mut v`, or a `v` of
+    /// `for var in iter`: over a `Buf<T>` or `[T]` borrow (`&v`, `&mut v`, or a `v` of
     /// borrow type; never by value), `s.chunks_exact::<N>()`, or an `Iterator` value.
     ForEach {
         label: Option<Ident>,

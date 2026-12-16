@@ -6,28 +6,28 @@
 // 18411.
 effect Dev {
     once op cwd() -> Result<Fd, Int>;
-    once op openat(d: &Fd, path: &Bytes, flags: Int) -> Result<Fd, Int>;
+    once op openat(d: &Fd, path: &Slice u8, flags: Int) -> Result<Fd, Int>;
     once op listen(ip: u32, port: u16, backlog: Int) -> Result<Fd, Int>;
     once op connect(ip: u32, port: u16) -> Result<Fd, Int>;
     once op accept(l: &Fd) -> Result<Fd, Int>;
-    once op write_at(c: &Fd, b: &Bytes, off: usize) -> Result<usize, Int>;
-    once op read_at(c: &Fd, b: &mut Bytes, off: usize) -> Result<usize, Int>;
+    once op write_at(c: &Fd, b: &Slice u8, off: usize) -> Result<usize, Int>;
+    once op read_at(c: &Fd, b: &mut Slice u8, off: usize) -> Result<usize, Int>;
     once op poll(c: &Fd, mask: Int) -> Result<Int, Int>;
     once op shutdown(c: &Fd, how: Int) -> Result<Unit, Int>;
-    once op sockname(c: &Fd, peer: Int, b: &mut Bytes) -> Result<usize, Int>;
+    once op sockname(c: &Fd, peer: Int, b: &mut Slice u8) -> Result<usize, Int>;
     linear op close(fd: Fd) -> Result<Unit, Int>;
 }
 handler Open[rx: Reactor](s: Slots[Unit, once]) for Dev shared strict cross {
     once cwd() cont k { let w = slot_new(self.s); slot_submit[rx](self.s, w, k, op_cwd()); () }
-    once openat(d: &Fd, path: &Bytes, flags: Int) cont k { let w = slot_new(self.s); slot_submit[rx](self.s, w, k, op_openat(d, path, flags)); () }
+    once openat(d: &Fd, path: &Slice u8, flags: Int) cont k { let w = slot_new(self.s); slot_submit[rx](self.s, w, k, op_openat(d, path, flags)); () }
     once listen(ip: u32, port: u16, backlog: Int) cont k { let w = slot_new(self.s); slot_submit[rx](self.s, w, k, op_listen(ip, port, backlog)); () }
     once connect(ip: u32, port: u16) cont k { let w = slot_new(self.s); slot_submit[rx](self.s, w, k, op_connect(ip, port)); () }
     once accept(l: &Fd) cont k { let w = slot_new(self.s); slot_submit[rx](self.s, w, k, op_accept(l)); () }
-    once write_at(c: &Fd, b: &Bytes, off: usize) cont k { let w = slot_new(self.s); slot_submit[rx](self.s, w, k, op_write_at(c, b, off)); () }
-    once read_at(c: &Fd, b: &mut Bytes, off: usize) cont k { let w = slot_new(self.s); slot_submit[rx](self.s, w, k, op_read_at(c, b, off)); () }
+    once write_at(c: &Fd, b: &Slice u8, off: usize) cont k { let w = slot_new(self.s); slot_submit[rx](self.s, w, k, op_write_at(c, b, off)); () }
+    once read_at(c: &Fd, b: &mut Slice u8, off: usize) cont k { let w = slot_new(self.s); slot_submit[rx](self.s, w, k, op_read_at(c, b, off)); () }
     once poll(c: &Fd, mask: Int) cont k { let w = slot_new(self.s); slot_submit[rx](self.s, w, k, op_poll(c, mask)); () }
     once shutdown(c: &Fd, how: Int) cont k { let w = slot_new(self.s); slot_submit[rx](self.s, w, k, op_shutdown(c, how)); () }
-    once sockname(c: &Fd, peer: Int, b: &mut Bytes) cont k { let w = slot_new(self.s); slot_submit[rx](self.s, w, k, op_sockname(c, peer, b)); () }
+    once sockname(c: &Fd, peer: Int, b: &mut Slice u8) cont k { let w = slot_new(self.s); slot_submit[rx](self.s, w, k, op_sockname(c, peer, b)); () }
     linear close(fd: Fd) cont k { let w = slot_new(self.s); slot_submit[rx](self.s, w, k, op_close(fd)); () }
     finally {
         loop {
@@ -49,9 +49,9 @@ fn port() -> u16 { 18411 }
 // `127.0.0.1`.
 fn lo() -> u32 { 0x7f000001u32 }
 // The file's name, `f`.
-fn name[p: Panic]() -> Bytes[1] {
-    let b: Bytes[1] = bytes_new(1);
-    byte_set[p](&mut b, 0, 102u8);
+fn name[p: Panic]() -> Array[1] u8 {
+    let b: Array[1] u8 = array_repeat(0u8, 1);
+    byte_set[p](array_view_mut(&mut b), 0, 102u8);
     b
 }
 // An access's errno, 0 for a success.
@@ -62,38 +62,38 @@ fn check_errno(what: Str, got: Int, want: Int) -> Unit {
     if got == want { () } else { event(what) }
 }
 // A record's port, little-endian at 2 (systems.md §27.2).
-fn port_of[p: Panic](r: Result<usize, Int>, b: &Bytes) -> Int {
+fn port_of[p: Panic](r: Result<usize, Int>, b: &Slice u8) -> Int {
     match r { Ok(n) => from<u16, Int>(load_le<u16>[p](b, 2usize)), Err(e) => 0 -% e }
 }
 fn main[rx: Reactor, al: Alloc, p: Panic]() -> Int {
-    let ab: Bytes[2] = bytes_new(2);
-    byte_set[p](&mut ab, 0, 65u8);
-    byte_set[p](&mut ab, 1, 66u8);
-    let z: Bytes[1] = bytes_new(1);
-    byte_set[p](&mut z, 0, 90u8);
-    let back: Bytes[2] = bytes_new(2);
+    let ab: Array[2] u8 = array_repeat(0u8, 2);
+    byte_set[p](array_view_mut(&mut ab), 0, 65u8);
+    byte_set[p](array_view_mut(&mut ab), 1, 66u8);
+    let z: Array[1] u8 = array_repeat(0u8, 1);
+    byte_set[p](array_view_mut(&mut z), 0, 90u8);
+    let back: Array[2] u8 = array_repeat(0u8, 2);
     let f_name = name[p]();
     with ex = Open[rx](slots[al]()) {
         match ex.cwd() {
             Ok(d) => {
                 // READ | WRITE | CREATE | TRUNC
-                let opened = ex.openat(&d, &f_name, 15) on_abort { ex.close(d); () };
+                let opened = ex.openat(&d, array_view(&f_name), 15) on_abort { ex.close(d); () };
                 match opened {
                     Ok(f) => {
-                        let w0 = ex.write_at(&f, &ab, 0usize) on_abort { ex.close(f); ex.close(d); () };
+                        let w0 = ex.write_at(&f, array_view(&ab), 0usize) on_abort { ex.close(f); ex.close(d); () };
                         check_errno("write_at 0", code(w0), 0);
-                        let w1 = ex.write_at(&f, &z, 18446744073709551615usize) on_abort { ex.close(f); ex.close(d); () };
+                        let w1 = ex.write_at(&f, array_view(&z), 18446744073709551615usize) on_abort { ex.close(f); ex.close(d); () };
                         check_errno("write_at usize::MAX", code(w1), 22);
-                        let w2 = ex.write_at(&f, &z, 9223372036854775808usize) on_abort { ex.close(f); ex.close(d); () };
+                        let w2 = ex.write_at(&f, array_view(&z), 9223372036854775808usize) on_abort { ex.close(f); ex.close(d); () };
                         check_errno("write_at i64::MAX + 1", code(w2), 22);
-                        let w3 = ex.write_at(&f, &z, 9223372036854775807usize) on_abort { ex.close(f); ex.close(d); () };
+                        let w3 = ex.write_at(&f, array_view(&z), 9223372036854775807usize) on_abort { ex.close(f); ex.close(d); () };
                         check_errno("write_at ending past i64::MAX", code(w3), 22);
-                        let r1 = ex.read_at(&f, &mut back, 18446744073709551615usize) on_abort { ex.close(f); ex.close(d); () };
+                        let r1 = ex.read_at(&f, array_view_mut(&mut back), 18446744073709551615usize) on_abort { ex.close(f); ex.close(d); () };
                         check_errno("read_at usize::MAX", code(r1), 22);
-                        let r2 = ex.read_at(&f, &mut back, 0usize) on_abort { ex.close(f); ex.close(d); () };
+                        let r2 = ex.read_at(&f, array_view_mut(&mut back), 0usize) on_abort { ex.close(f); ex.close(d); () };
                         check_errno("read_at 0", code(r2), 0);
                         // The out-of-range writes left the in-range one's bytes in place.
-                        match byte_get(&back, 0usize) {
+                        match byte_get(array_view(&back), 0usize) {
                             Some(b) => if b == 65u8 { () } else { event("byte 0") },
                             None => event("byte 0")
                         };
@@ -113,11 +113,11 @@ fn main[rx: Reactor, al: Alloc, p: Panic]() -> Int {
                         let ra = ex.accept(&l) on_abort { ex.close(c); ex.close(l); () };
                         match ra {
                             Ok(s) => {
-                                let s1 = ex.write_at(&c, &ab, 0usize) on_abort { ex.close(s); ex.close(c); ex.close(l); () };
+                                let s1 = ex.write_at(&c, array_view(&ab), 0usize) on_abort { ex.close(s); ex.close(c); ex.close(l); () };
                                 check_errno("write_at socket", code(s1), 29);
-                                let s2 = ex.read_at(&c, &mut back, 0usize) on_abort { ex.close(s); ex.close(c); ex.close(l); () };
+                                let s2 = ex.read_at(&c, array_view_mut(&mut back), 0usize) on_abort { ex.close(s); ex.close(c); ex.close(l); () };
                                 check_errno("read_at socket", code(s2), 29);
-                                let s3 = ex.write_at(&c, &ab, 18446744073709551615usize) on_abort { ex.close(s); ex.close(c); ex.close(l); () };
+                                let s3 = ex.write_at(&c, array_view(&ab), 18446744073709551615usize) on_abort { ex.close(s); ex.close(c); ex.close(l); () };
                                 check_errno("write_at socket usize::MAX", code(s3), 22);
                                 let p1 = ex.poll(&c, 4) on_abort { ex.close(s); ex.close(c); ex.close(l); () };
                                 check_errno("poll POLLOUT", match p1 { Ok(m) => 0, Err(e) => e }, 0);
@@ -132,22 +132,22 @@ fn main[rx: Reactor, al: Alloc, p: Panic]() -> Int {
                                 check_errno("poll EPOLLEXCLUSIVE", match p5 { Ok(m) => 0, Err(e) => e }, 22);
                                 // The socket ops' operand domain (systems.md §27.2), and the
                                 // addresses both ends and the listener read back.
-                                let rec: Bytes[8] = bytes_new(8);
-                                let short: Bytes[7] = bytes_new(7);
+                                let rec: Array[8] u8 = array_repeat(0u8, 8);
+                                let short: Array[7] u8 = array_repeat(0u8, 7);
                                 let h3 = ex.shutdown(&c, 3) on_abort { ex.close(s); ex.close(c); ex.close(l); () };
                                 check_errno("shutdown how 3", match h3 { Ok(u) => 0, Err(e) => e }, 22);
-                                let n2 = ex.sockname(&c, 2, &mut rec) on_abort { ex.close(s); ex.close(c); ex.close(l); () };
+                                let n2 = ex.sockname(&c, 2, array_view_mut(&mut rec)) on_abort { ex.close(s); ex.close(c); ex.close(l); () };
                                 check_errno("sockname peer 2", code(n2), 22);
-                                let n3 = ex.sockname(&c, 1, &mut short) on_abort { ex.close(s); ex.close(c); ex.close(l); () };
+                                let n3 = ex.sockname(&c, 1, array_view_mut(&mut short)) on_abort { ex.close(s); ex.close(c); ex.close(l); () };
                                 check_errno("sockname short", code(n3), 34);
-                                let n4 = ex.sockname(&l, 1, &mut rec) on_abort { ex.close(s); ex.close(c); ex.close(l); () };
+                                let n4 = ex.sockname(&l, 1, array_view_mut(&mut rec)) on_abort { ex.close(s); ex.close(c); ex.close(l); () };
                                 check_errno("listener's peer", code(n4), 107);
-                                let n5 = ex.sockname(&c, 1, &mut rec) on_abort { ex.close(s); ex.close(c); ex.close(l); () };
-                                check_errno("client's peer port", port_of[p](n5, &rec), from<u16, Int>(port()));
-                                let n6 = ex.sockname(&s, 0, &mut rec) on_abort { ex.close(s); ex.close(c); ex.close(l); () };
-                                check_errno("server's own port", port_of[p](n6, &rec), from<u16, Int>(port()));
-                                let n7 = ex.sockname(&l, 0, &mut rec) on_abort { ex.close(s); ex.close(c); ex.close(l); () };
-                                check_errno("listener's port", port_of[p](n7, &rec), from<u16, Int>(port()));
+                                let n5 = ex.sockname(&c, 1, array_view_mut(&mut rec)) on_abort { ex.close(s); ex.close(c); ex.close(l); () };
+                                check_errno("client's peer port", port_of[p](n5, array_view(&rec)), from<u16, Int>(port()));
+                                let n6 = ex.sockname(&s, 0, array_view_mut(&mut rec)) on_abort { ex.close(s); ex.close(c); ex.close(l); () };
+                                check_errno("server's own port", port_of[p](n6, array_view(&rec)), from<u16, Int>(port()));
+                                let n7 = ex.sockname(&l, 0, array_view_mut(&mut rec)) on_abort { ex.close(s); ex.close(c); ex.close(l); () };
+                                check_errno("listener's port", port_of[p](n7, array_view(&rec)), from<u16, Int>(port()));
                                 ex.close(s); ()
                             },
                             Err(e) => event("accept")

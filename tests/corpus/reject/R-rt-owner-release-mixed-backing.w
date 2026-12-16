@@ -4,11 +4,11 @@
 //~ UNCHECKED violation effect-row
 use std::alloc::{bump_alloc};
 limit none = names only {} ground {};
-handler Fixed(mut buf: &mut Bytes, mut used: usize) for Alloc { tail alloc(l: Layout) { unsafe { mem_from_ptr(bump_alloc(bytes_storage(&mut *self.buf), &mut self.used, &l), l.size) } } tail free(p: Mem[_]) { discard p } tail resize(p: &mut Mem[_], l: Layout) { () } }
+handler Fixed(mut buf: &mut Slice u8, mut used: usize) for Alloc { tail alloc(l: Layout) { unsafe { mem_from_ptr(bump_alloc(bytes_storage(&mut *self.buf), &mut self.used, &l), l.size) } } tail free(p: Mem[_]) { discard p } tail resize(p: &mut Mem[_], l: Layout) { () } }
 struct Q: forget { x: Int }
 fn rt(a: Arena) -> Int within none {
-    let buf = bytes_new(65536);
-    with al = Fixed(&mut buf, 0usize) {
+    let buf = array_repeat(0u8, 65536);
+    with al = Fixed(array_view_mut(&mut buf), 0usize) {
         let q = pool[al]();
         let g = gen_new(q, Some<Arena>(a));
         destroy q;

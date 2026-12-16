@@ -104,15 +104,30 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
     }
 
     /// The address slot `k` of raw allocation `a` stands for, counted from a 16-aligned base:
-    /// a block's byte, a typed allocation's element on its storage, or an array's element from
-    /// a base aligned to the element's alignment and no more (storage.rs's address model).
+    /// a block's byte, a typed allocation's element on its storage, a byte array's byte from
+    /// where it is held (`bytes_base_at`, as `bytes_align_offset` answers), or another array's
+    /// element from a base aligned to the element's alignment and no more (storage.rs's address
+    /// model).
     pub(super) fn ptr_addr(&self, a: Id, k: usize) -> usize {
         let raw = &self.raw[a];
         match (raw.storage, raw.elems) {
             (Some(l), _) => self.block_addr(l.block) + l.off + k * raw.elem,
+            (None, Some(o)) if matches!(self.objs[o].kind, ObjKind::Array(_, _, Store::Bytes)) => {
+                self.bytes_base_at(o) + k
+            }
             (None, Some(_)) => raw.align + k * raw.elem,
             (None, None) => self.block_addr(a) + k,
         }
+    }
+
+    fn raw_writable(&self, a: Id, op: &str) -> R<()> {
+        if self.raw[a].read_only {
+            return viol(
+                Monitor::Raw,
+                format!("`{op}` requires writable storage, not a static byte string"),
+            );
+        }
+        Ok(())
     }
 
     /// The checks `ptr_slice` makes: the allocation is live and slots `index .. index + n` are
@@ -342,20 +357,32 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 let args = vec![block, self.layout_value((to, st.align))?];
                 self.perform(i, "resize", args, env)
             }
-            // A `Bytes` range as a block of the allocator whose clause runs: the same block for
-            // the same range while it lives where it was (storage.rs's address model).
+            // A byte array's range as a block of the allocator whose clause runs: the same block
+            // for the same range while it lives where it was (storage.rs's address model). The
+            // operand is the array (`&mut b`) or a view of it.
             RawOp::BytesStorage => {
                 let Some(Value::Ref(p, a)) = vals.pop() else {
                     return ill("`bytes_storage` takes a borrow of bytes");
                 };
-                let (super::bytes::ByteSrc::Obj(o), off, len) = self.span_of(&p, a)? else {
-                    return ill("`bytes_storage` takes a borrow of a `Bytes`");
+                let (o, off, len) = match self.walk_through(&p, a)? {
+                    Slot::RawSlice(v, off, len) => match self.raw[v].elems {
+                        Some(o) => (o, off, len),
+                        None => return ill("`bytes_storage` takes a byte array"),
+                    },
+                    s => match self.slot_val(s) {
+                        Some(&Value::Obj(o)) => {
+                            let (q, _) = self.resolve_in(Place::clone(&p), Zone::OPEN)?;
+                            self.set_home(o, q);
+                            (o, 0, self.objs[o].arity())
+                        }
+                        _ => return ill("`bytes_storage` takes a byte array"),
+                    },
                 };
                 let Some(Bind::SelfInst(i)) = lookup(&env, "self") else {
                     return ill("`bytes_storage` outside an allocator's clause");
                 };
                 let region = self.inst_region(i)?;
-                let at = self.bytes_base(&p, o)? + off;
+                let at = self.bytes_base(o) + off;
                 let found = (self.byte_blocks.get(&(o, off, len)).copied()).filter(|&b| {
                     !self.raw[b].freed && self.raw[b].region == region && self.block_addr(b) == at
                 });
@@ -591,7 +618,11 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 // as the user's `unsafe` code's when the user's file makes it.
                 place.via = via;
                 let write = op == RawOp::PtrSliceMut;
+                if write && n != 0 {
+                    self.raw_writable(a, name)?;
+                }
                 let acc = self.access_in(&place, write, Zone::past(past));
+                self.note_lent_at(&place, write);
                 Ok(Mode::Ret(Value::Ref(Rc::new(place), acc)))
             }
             // A use of the view: its walk checks its slots (frozen-referent), and the pointer
@@ -609,25 +640,6 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                     past,
                     via: sp.via,
                 }))
-            }
-            // The same slots, viewed as bytes the byte built-ins read (`ByteSrc::Raw`), and
-            // write through `slice_bytes_mut`'s view.
-            RawOp::SliceBytes | RawOp::SliceBytesMut => {
-                let s = vals.pop().expect("a slice operand");
-                let (a, k, n, _) = self.slice_arg(&s)?;
-                let Value::Ref(sp, acc) = s else {
-                    return ill(format!("`{name}` takes a borrow of a slice"));
-                };
-                if op == RawOp::SliceBytesMut && !acc.write {
-                    return ill("`slice_bytes_mut` takes a `&mut` slice");
-                }
-                let mut place = Place::at(Root::RawSlice(a, k, n));
-                place.via = sp.via;
-                let acc = Access {
-                    write: op == RawOp::SliceBytesMut,
-                    ..acc
-                };
-                Ok(Mode::Ret(Value::Ref(Rc::new(place), acc)))
             }
             // An access through the pointer: through its tag, if it carries one (`alias.rs`).
             RawOp::PtrRead => {
@@ -652,9 +664,13 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 let (a, k) = raw_ptr(p, name)?;
                 self.raw_access(a, k, RawUse::Op(op))?;
                 let write = op == RawOp::PtrMut;
+                if write {
+                    self.raw_writable(a, name)?;
+                }
                 let mut place = Place::at(Root::Raw(a, k));
                 place.via = via;
                 let acc = self.access_in(&place, write, Zone::past(past));
+                self.note_lent_at(&place, write);
                 Ok(Mode::Ret(Value::Ref(Rc::new(place), acc)))
             }
             RawOp::PtrWrite => {
@@ -663,6 +679,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 self.via.set(ptr_via(p.as_ref(), self.own_raw(at)));
                 let (a, k) = raw_ptr(p, name)?;
                 self.raw_access(a, k, RawUse::Op(op))?;
+                self.raw_writable(a, name)?;
                 self.race(Slot::Raw(a, k), Acc::Write)?;
                 self.raw_put(a, k, v, name)?;
                 // What it wrote, read through a borrow later, is read field by field.
@@ -685,6 +702,9 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 let (dv, sv) = (ptr_via(d.as_ref(), own), ptr_via(s.as_ref(), own));
                 let (d, dk) = raw_ptr(d, name)?;
                 let (s, sk) = raw_ptr(s, name)?;
+                if n != 0 {
+                    self.raw_writable(d, name)?;
+                }
                 for k in 0..n {
                     let (si, di) = (sk.saturating_add(k), dk.saturating_add(k));
                     self.raw_access(s, si, RawUse::Op(op))?;
@@ -765,6 +785,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             RawOp::DestroyRaw => {
                 let (a, k) = raw_ptr(vals.pop(), name)?;
                 self.raw_access(a, k, RawUse::Op(op))?;
+                self.raw_writable(a, name)?;
                 self.race(Slot::Raw(a, k), Acc::Write)?;
                 let Some(v) = self.set_slot(Slot::Raw(a, k), None) else {
                     return viol(Monitor::Raw, "`destroy_raw` of an uninitialised slot");

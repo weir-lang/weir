@@ -4,8 +4,8 @@
 //~ OUTCOME halt "put does not fit"
 //~ TRACE fatal:put does not fit
 fn main[p: Panic]() -> Int {
-    let b: Bytes[4] = bytes_new(4);
-    let src: Bytes[1] = bytes_new(1);
-    put_bytes[p](&mut b, 18446744073709551615usize, &src);
+    let b: Array[4] u8 = array_repeat(0u8, 4);
+    let src: Array[1] u8 = array_repeat(0u8, 1);
+    put_bytes[p](array_view_mut(&mut b), 18446744073709551615usize, array_view(&src));
     1
 }

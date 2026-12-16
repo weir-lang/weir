@@ -3,7 +3,7 @@
 //~ OUTCOME value 0
 //~ TRACE 20, 8, 32, 16, 32, 16
 use std::alloc::{bump_alloc};
-handler Rec(mut buf: &mut Bytes, mut used: usize) for Alloc {
+handler Rec(mut buf: &mut Slice u8, mut used: usize) for Alloc {
     tail alloc(l: Layout) {
         if l.size == 20usize { event("20") } else { if l.size == 32usize { event("32") } else { event("other") } };
         if l.align == 8usize { event("8") } else { if l.align == 16usize { event("16") } else { event("other") } };
@@ -13,8 +13,8 @@ handler Rec(mut buf: &mut Bytes, mut used: usize) for Alloc {
     tail resize(m: &mut Mem[_], l: Layout) { () }
 }
 fn main[fr: Free]() -> Int {
-    let buf = bytes_new(4096);
-    with h = Rec(&mut buf, 0usize) {
+    let buf = array_repeat(0u8, 4096);
+    with h = Rec(array_view_mut(&mut buf), 0usize) {
         let a = rc[h](1.5f32);
         let b = rc[h](simd_splat<Simd[4] i32>(3i32));
         let c = rc[h](simd_eq(simd_splat<Simd[4] i32>(3i32), simd_splat<Simd[4] i32>(3i32)));

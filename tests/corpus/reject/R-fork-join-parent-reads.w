@@ -1,6 +1,6 @@
 // corpus.md §5.W.10 R-fork-join-parent-reads ❌ R-Loan, R-Spawn: the parent task reads a `Buf` while tasks it forked write views of it
 use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::get as buf_get, Buf::slice_mut as buf_slice_mut};
-use std::slice::{get_mut as slice_ref_mut};
+use std::slice::{index_mut as slice_ref_mut};
 // --- shared setup ---
 effect Tasks {
     tail op open() -> Group;
@@ -61,7 +61,7 @@ handler Scope[t: Tasks portable migrates cross](g: Group) for Fork shared cross 
 //~ ERROR R-Spawn @83
 //~ ERROR R-Loan @85
 //~ UNCHECKED violation data-race
-fn fill(s: &mut Slice[_] Int, x: Int) -> Unit {
+fn fill(s: &mut Slice Int, x: Int) -> Unit {
     let i = 0usize;
     loop {
         if i < s.len {

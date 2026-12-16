@@ -13,7 +13,8 @@ use crate::surface::lower::ity::{ICapParam, IRegion, ITy, subst_ty_to_ity};
 use crate::surface::nav::Target;
 use crate::surface::{SRule, SurfaceError, ast};
 use crate::syntax::{
-    CapArg, CapParam, Expr, ExprKind, FileId, Mutability, Param, ParamSort, Span, Ty, TypeParam,
+    ArrayOp, CapArg, CapParam, Expr, ExprKind, FileId, Mutability, Param, ParamSort, Span, Ty,
+    TypeParam,
 };
 
 /// The parts of a function's or method's signature a call reads.
@@ -229,12 +230,92 @@ impl BodyLowerer<'_> {
         self.infer.explain(inner, e);
     }
 
+    /// A borrow `ae` of an array (`&[T; N]`, `&mut [T; N]`, a byte array's too) where a view
+    /// is declared (`&[T]`, `&mut [T]`): its Core W view, `array_view(ae)` or
+    /// `array_view_mut(ae)`, as Rust unsizes `&[T; N]` to `&[T]`; no array unsizes in Core W
+    /// (decision 14974). An `&mut` array viewed shared is reborrowed shared first. The view's
+    /// element is the array's, which the caller unifies with the declared one. Else `ae`.
+    pub(super) fn unsize_arg(&mut self, declared: &ITy, ae: Expr, at: ITy) -> (Expr, ITy) {
+        let ITy::Borrow(pm, p0, _) = self.infer.shallow_resolve(declared) else {
+            return (ae, at);
+        };
+        if !matches!(self.infer.shallow_resolve(p0), ITy::Slice(_)) {
+            return (ae, at);
+        }
+        let ITy::Borrow(am, a0, _) = self.infer.shallow_resolve(&at) else {
+            return (ae, at);
+        };
+        if pm.is_mut() && !am.is_mut() {
+            return (ae, at);
+        }
+        let ITy::Array(_, elem) = self.infer.shallow_resolve(a0) else {
+            return (ae, at);
+        };
+        let (pm, am, elem) = (*pm, *am, elem.clone());
+        let span = ae.span;
+        let arg = match (pm, am, ae) {
+            (Mutability::Shared, Mutability::Mut, ae) => {
+                let shared = ITy::Borrow(Mutability::Shared, a0.clone(), None);
+                let place = match ae {
+                    Expr {
+                        kind: ExprKind::Borrow(_, place),
+                        ..
+                    } => *place,
+                    ae => self.mk(
+                        ExprKind::Deref(Box::new(ae), Vec::new()),
+                        span,
+                        (**a0).clone(),
+                    ),
+                };
+                self.mk(
+                    ExprKind::Borrow(Mutability::Shared, Box::new(place)),
+                    span,
+                    shared,
+                )
+            }
+            (_, _, ae) => ae,
+        };
+        let op = match pm {
+            Mutability::Mut => ArrayOp::ViewMut,
+            Mutability::Shared => ArrayOp::View,
+        };
+        let call = ExprKind::Call {
+            callee: op.name().to_string(),
+            targs: Vec::new(),
+            caps: Vec::new(),
+            args: vec![arg],
+        };
+        let (e, t) = self.typed(
+            call,
+            span,
+            ITy::Borrow(pm, Box::new(ITy::Slice(elem)), None),
+        );
+        self.per.targs_itys.insert(e.id, Vec::new());
+        (e, t)
+    }
+
+    /// Argument `a` of a byte built-in's view parameter `&[u8]` (`&mut [u8]` when `m`): lowered
+    /// with no expected type, then a byte array viewed and an `&mut` view reborrowed shared
+    /// where a shared one is taken (`weaken_arg`); an operand of no known type yet is settled
+    /// to the view.
+    pub(super) fn byte_view_arg(&mut self, a: &ast::Expr, m: Mutability) -> Expr {
+        let want = ITy::byte_view(m);
+        let before = self.before();
+        let (e, t) = self.lower_expr(a, None);
+        let (e, t) = self.weaken_arg(&want, &[], before, e, t);
+        if matches!(self.infer.shallow_resolve(&t), ITy::Var(_)) {
+            self.infer.unify(&want, &t);
+        }
+        e
+    }
+
     /// Argument `ae` of type `at`, begun at `before`, of a parameter the callee declares of type
-    /// `declared` (in its own terms, over its type parameters `tparams`): reborrowed when the
-    /// reference it is gives more than the parameter takes, `&*x` for an `&mut` where `&` is
-    /// declared, one more `*` per `Box` layer the declared pointee's head does not have
-    /// (surface.md §8, "Reference weakening"). Reads those two types only. A `let`'s written
-    /// type, a `return`'s and a struct literal's field type are declared with no `tparams`.
+    /// `declared` (in its own terms, over its type parameters `tparams`): an array viewed where
+    /// a view is declared (`unsize_arg`); reborrowed when the reference it is gives more than
+    /// the parameter takes, `&*x` for an `&mut` where `&` is declared, one more `*` per `Box`
+    /// layer the declared pointee's head does not have (surface.md §8, "Reference weakening").
+    /// Reads those two types only. A `let`'s written type, a `return`'s, a struct literal's
+    /// field type and a built-in's parameter type are declared with no `tparams`.
     pub(super) fn weaken_arg(
         &mut self,
         declared: &ITy,
@@ -243,6 +324,7 @@ impl BodyLowerer<'_> {
         ae: Expr,
         at: ITy,
     ) -> (Expr, ITy) {
+        let (ae, at) = self.unsize_arg(declared, ae, at);
         let ITy::Borrow(pm, p0, _) = self.infer.shallow_resolve(declared).clone() else {
             return (ae, at);
         };

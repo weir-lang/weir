@@ -14,7 +14,7 @@ fn traps[p: Panic](a: Simd[4] i64, k: Simd[4] i64) -> Int {
     let w = sum(shr[p](a, simd_reverse(k))) +% if coin() { sum(shr[p](a, neg)) } else { 4 };
     x +% y *% 10 +% z *% 100 +% w *% 1000
 }
-fn put[p: Panic](s: &mut Slice[_] i64, i: usize, v: Simd[2] i64) -> Unit {
+fn put[p: Panic](s: &mut Slice i64, i: usize, v: Simd[2] i64) -> Unit {
     simd_store[p](s, i, v);
 }
 fn main[al: Alloc, f: Free, p: Panic]() -> Int {

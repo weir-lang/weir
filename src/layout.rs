@@ -40,7 +40,7 @@ pub type Record = [(&'static str, Word)];
 pub const CLOSURE: [(&str, Word); 2] = [("fn", Word::Ptr), ("env", Word::Ptr)];
 /// A storage block `Mem[r]`: its address and its size (decision 668).
 pub const MEM: [(&str, Word); 2] = [("ptr", Word::Ptr), ("size", Word::Usize)];
-/// A view, an unsized `&Bytes` or a `&Slice[r] T`: its address, then its length.
+/// A view, an unsized `&Slice T`: its address, then its length.
 pub const VIEW: [(&str, Word); 2] = [("ptr", Word::Ptr), ("len", Word::Usize)];
 /// A `Queue`: its list's head and tail.
 pub const QUEUE: [(&str, Word); 2] = [("head", Word::Ptr), ("tail", Word::Ptr)];

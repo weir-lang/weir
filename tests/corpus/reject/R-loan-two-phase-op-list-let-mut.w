@@ -3,17 +3,17 @@
 //~ ERROR R-Loan @18
 //~ UNCHECKED violation frozen-referent
 fn main[sy: Sys]() -> u32 {
-    let b: Bytes[64] = bytes_new(64);
-    let c: Bytes[64] = bytes_new(64);
+    let b: Array[64] u8 = array_repeat(0u8, 64);
+    let c: Array[64] u8 = array_repeat(0u8, 64);
     let w = &c;
     match sys_run[sy](op_cwd()) {
         Ok(d) => {
             let m = &mut b;
-            let r = sys_run[sy](op_list(&d, m, { w = &*m; 0usize }));
+            let r = sys_run[sy](op_list(&d, array_view_mut(m), { w = &*m; 0usize }));
             let x = sys_run[sy](op_close(d));
             ()
         },
         Err(e) => ()
     };
-    load_le<u32>(w, 0usize)
+    load_le<u32>(array_view(w), 0usize)
 }

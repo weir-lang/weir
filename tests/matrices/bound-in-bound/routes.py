@@ -40,7 +40,7 @@ effect Kq { tail op go() -> Unit; }
 effect Gl { tail op get() -> Unit; }
 '''
 BK = 'handler Bk[up: Alloc] for Alloc region up { tail alloc(l: Layout) { poke(1); up.alloc(l) } tail free(m: Mem[_]) { poke(1); up.free(m) } tail resize(m: &mut Mem[_], l: Layout) { up.resize(m, l) } }'
-UA = 'handler Ua(mut buf: &mut Bytes, mut used: usize) for Alloc { tail alloc(l: Layout) { unsafe { mem_from_ptr(bump_alloc(bytes_storage(&mut *self.buf), &mut self.used, &l), l.size) } } tail free(p: Mem[_]) { discard p } tail resize(p: &mut Mem[_], l: Layout) { () } }'
+UA = 'handler Ua(mut buf: &mut Slice u8, mut used: usize) for Alloc { tail alloc(l: Layout) { unsafe { mem_from_ptr(bump_alloc(bytes_storage(&mut *self.buf), &mut self.used, &l), l.size) } } tail free(p: Mem[_]) { discard p } tail resize(p: &mut Mem[_], l: Layout) { () } }'
 NAMES = 'Alloc, Free, Lock, Panic, Process, Ky, Kc, Kq, Gl'
 BOUNDS = {
     # cap: (outer, inner, declared row within inner)
@@ -109,7 +109,7 @@ def program(cap, form, use, ext):
         sup, wrap = 'bk', lambda s: f'with bk = Bk[al] {{ {s} }}'
     else:
         items.insert(0, UA)
-        sup, wrap = 'ub2', lambda s: f'let ub = bytes_new(65536); with ub2 = Ua(&mut ub, 0usize) {{ {s} }}'
+        sup, wrap = 'ub2', lambda s: f'let ub = array_repeat(0u8, 65536); with ub2 = Ua(array_view_mut(&mut ub), 0usize) {{ {s} }}'
     call = f'with g = Hl[{sup}] {{ mk[g]() }}' if form == 'lend' else f'{callee}[{sup}]()'
     decl = '[al: Alloc]' if 'al]' in wrap(call) or '[al]' in call else ''
     main = f'fn main{decl}() -> Int {{ {wrap(call)}; 1 }}'

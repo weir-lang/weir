@@ -396,8 +396,8 @@ fn gen_ty(tc: &TestCase, depth: u32) -> Ty {
         22 => {
             let n = tc.draw(gs::integers::<u64>().max_value(64));
             match tc.draw(gs::integers::<u8>().max_value(2)) {
-                0 => Ty::Bytes(None),
-                1 => Ty::Bytes(Some(Len::Lit(n))),
+                0 => Ty::Array(Len::Lit(n), Box::new(Ty::Fixed(IntTy::U8))),
+                1 => Ty::u8_slice(),
                 _ => Ty::Array(Len::Lit(n), sub(tc)),
             }
         }

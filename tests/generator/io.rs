@@ -389,8 +389,8 @@ impl<S: Source> Gen<S> {
             ("listen", "port: u16, backlog: Int", "Result<Fd, Int>"),
             ("connect", "port: u16", "Result<Fd, Int>"),
             ("accept", "l: &Fd", "Result<Fd, Int>"),
-            ("send", "c: &Fd, b: &Bytes", "Result<usize, Int>"),
-            ("recv", "c: &Fd, b: &mut Bytes", "Result<usize, Int>"),
+            ("send", "c: &Fd, b: &Slice u8", "Result<usize, Int>"),
+            ("recv", "c: &Fd, b: &mut Slice u8", "Result<usize, Int>"),
             ("nap", "ns: Int", "Unit"),
             ("close", "fd: Fd", "Result<Unit, Int>"),
         ];
@@ -433,11 +433,11 @@ impl<S: Source> Gen<S> {
             // clause's borrow parameters).
             let (pre, o) = match op {
                 "send" | "recv" if self.slip() => (
-                    "let t = bytes_new(2); ",
+                    "let t = array_repeat(0u8, 2); ",
                     if op == "send" {
-                        "op_send(c, &t)"
+                        "op_send(c, array_view(&t))"
                     } else {
-                        "op_recv(c, &mut t)"
+                        "op_recv(c, array_view_mut(&mut t))"
                     },
                 ),
                 _ => ("", o),
@@ -535,7 +535,7 @@ impl<S: Source> Gen<S> {
         c.line("let got = atomic(0);");
         c.line("let log = atomic(0);");
         if body_buf {
-            c.line(&format!("let shb = bytes_new({});", conns[0].size));
+            c.line(&format!("let shb = array_repeat(0u8, {});", conns[0].size));
         }
         let thc = format!(
             "{}{}",
@@ -607,7 +607,7 @@ impl<S: Source> Gen<S> {
         c.close("}");
         c.close("});");
         if body_buf {
-            c.line("ex.spawn(|| -> Unit { match byte_get(&shb, 0) { Some(x) => event(\"peek\"), None => event(\"peek none\") } });");
+            c.line("ex.spawn(|| -> Unit { match byte_get(array_view(&shb), 0) { Some(x) => event(\"peek\"), None => event(\"peek none\") } });");
         }
         c.line("()");
         c.close("};");
@@ -753,18 +753,21 @@ impl<S: Source> Gen<S> {
         if cl.send >= 2 && self.chance(0.5) {
             // A big- or little-endian word in the message (decision 3899).
             c.line(&format!(
-                "let {s}: Bytes[{}] = bytes_new({});",
+                "let {s}: Array[{}] u8 = array_repeat(0u8, {});",
                 cl.send, cl.send
             ));
             let k = 1 + self.below(250);
             let st = if cl.send == 4 && self.chance(0.5) {
-                format!("store_le<u32>(&mut {s}, 0, {}u32);", k * 65793 + 16777216)
+                format!(
+                    "store_le<u32>(array_view_mut(&mut {s}), 0, {}u32);",
+                    k * 65793 + 16777216
+                )
             } else {
-                format!("store_be(&mut {s}, 0, {}u16);", k * 257 + 1)
+                format!("store_be(array_view_mut(&mut {s}), 0, {}u16);", k * 257 + 1)
             };
             c.line(&st);
         } else {
-            c.line(&format!("let {s} = bytes_new({});", cl.send));
+            c.line(&format!("let {s} = array_repeat(0u8, {});", cl.send));
         }
         if self.chance(0.3) {
             c.line(&format!("let o = {}(&got, 1, SeqCst);", self.got_op));
@@ -783,14 +786,16 @@ impl<S: Source> Gen<S> {
         let owned = vec![d.clone()];
         let w = self.fresh("w");
         let g = self.guard(&owned);
-        c.line(&format!("let {w} = ex.send({wk}, &{d}, &{s}){g};"));
+        c.line(&format!(
+            "let {w} = ex.send({wk}, &{d}, array_view(&{s})){g};"
+        ));
         self.note(c, &w, "sent");
         if let Some(m) = cl.recv {
             let (t, v) = (self.fresh("t"), self.fresh("v"));
-            c.line(&format!("let {t} = bytes_new({m});"));
+            c.line(&format!("let {t} = array_repeat(0u8, {m});"));
             let g = self.guard(&owned);
             c.line(&format!(
-                "let {v} = ex.recv(ex.waker(), &{d}, &mut {t}){g};"
+                "let {v} = ex.recv(ex.waker(), &{d}, array_view_mut(&mut {t})){g};"
             ));
             self.note(c, &v, "reply");
         }
@@ -870,7 +875,7 @@ impl<S: Source> Gen<S> {
             None => {
                 let b = self.fresh("b");
                 c.line(&format!(
-                    "let {b}: Bytes[{}] = bytes_new({});",
+                    "let {b}: Array[{}] u8 = array_repeat(0u8, {});",
                     conn.size, conn.size
                 ));
                 b
@@ -881,12 +886,12 @@ impl<S: Source> Gen<S> {
         if let Serve::Pump(depth) = conn.serve {
             let f = self.pump(eff);
             c.line(&format!(
-                "let {q} = {f}[ex, al](&{cn}, &mut {b}, {depth}){g};"
+                "let {q} = {f}[ex, al](&{cn}, array_view_mut(&mut {b}), {depth}){g};"
             ));
             c.line(&format!("let {o} = {}(&got, {q}, SeqCst);", self.got_op));
         } else {
             c.line(&format!(
-                "let {q} = ex.recv(ex.waker(), &{cn}, &mut {b}){g};"
+                "let {q} = ex.recv(ex.waker(), &{cn}, array_view_mut(&mut {b})){g};"
             ));
             c.line(&format!(
                 "let {o} = {}(&got, code({q}), SeqCst);",
@@ -896,7 +901,7 @@ impl<S: Source> Gen<S> {
                 // What arrived, read as a word (decision 3899).
                 let (o2, ord) = (self.fresh("o"), self.pick(&["be", "le"]));
                 c.line(&format!(
-                    "let {o2} = {}(&got, wrap<u16, Int>(load_{ord}<u16>(&{b}, 0)), SeqCst);",
+                    "let {o2} = {}(&got, wrap<u16, Int>(load_{ord}<u16>(array_view(&{b}), 0)), SeqCst);",
                     self.got_op
                 ));
             }
@@ -905,7 +910,7 @@ impl<S: Source> Gen<S> {
             let q2 = self.fresh("q");
             let g = self.guard(owned);
             c.line(&format!(
-                "let {q2} = ex.recv(ex.waker(), &{cn}, &mut {b}){g};"
+                "let {q2} = ex.recv(ex.waker(), &{cn}, array_view_mut(&mut {b})){g};"
             ));
             let o = self.fresh("o");
             c.line(&format!(
@@ -916,7 +921,9 @@ impl<S: Source> Gen<S> {
         if conn.reply {
             let y = self.fresh("y");
             let g = self.guard(owned);
-            c.line(&format!("let {y} = ex.send(ex.waker(), &{cn}, &{b}){g};"));
+            c.line(&format!(
+                "let {y} = ex.send(ex.waker(), &{cn}, array_view(&{b})){g};"
+            ));
             let o = self.fresh("o");
             c.line(&format!(
                 "let {o} = {}(&got, code({y}) *% 100, SeqCst);",
@@ -949,7 +956,7 @@ impl<S: Source> Gen<S> {
             .any(|i| i.starts_with(&format!("fn {f}[")))
         {
             self.items.push(format!(
-                "fn {f}[ex: {eff}, a: Alloc](c: &Fd, b: &mut Bytes, n: Int) -> Int {{\n    if n > 0 {{ let q = ex.recv(ex.waker(), c, b); code(q) +% {f}[ex, a](c, b, n -% 1) *% 10 }} else {{ 0 }}\n}}\n"
+                "fn {f}[ex: {eff}, a: Alloc](c: &Fd, b: &mut Slice u8, n: Int) -> Int {{\n    if n > 0 {{ let q = ex.recv(ex.waker(), c, b); code(q) +% {f}[ex, a](c, b, n -% 1) *% 10 }} else {{ 0 }}\n}}\n"
             ));
         }
         f
@@ -960,19 +967,25 @@ impl<S: Source> Gen<S> {
         let h = self.fresh("serve");
         let mut c = Code::default();
         c.open(&format!("fn {h}[ex: {eff}](w: Waker, c: Fd) -> Unit {{"));
-        c.line(&format!("let b = bytes_new({});", conn.size));
+        c.line(&format!("let b = array_repeat(0u8, {});", conn.size));
         let owned = vec!["c".to_string()];
         let g = self.guard(&owned);
-        c.line(&format!("let q = ex.recv(w, &c, &mut b){g};"));
+        c.line(&format!(
+            "let q = ex.recv(w, &c, array_view_mut(&mut b)){g};"
+        ));
         self.note(&mut c, "q", "served");
         if conn.again {
             let g = self.guard(&owned);
-            c.line(&format!("let q2 = ex.recv(ex.waker(), &c, &mut b){g};"));
+            c.line(&format!(
+                "let q2 = ex.recv(ex.waker(), &c, array_view_mut(&mut b)){g};"
+            ));
             self.note(&mut c, "q2", "rest");
         }
         if conn.reply {
             let g = self.guard(&owned);
-            c.line(&format!("let y = ex.send(ex.waker(), &c, &b){g};"));
+            c.line(&format!(
+                "let y = ex.send(ex.waker(), &c, array_view(&b)){g};"
+            ));
             self.note(&mut c, "y", "echoed");
         }
         self.close_all(&mut c, &owned);
@@ -1305,7 +1318,7 @@ impl<S: Source> Gen<S> {
     // ------------------------------------------------------------ files
 
     /// A `cross` executor over the file tree (R-Path, R-Device, R-Sys): its clauses submit
-    /// `op_openat` beneath a shared `&Fd` field naming the file by a shared `&Bytes` field,
+    /// `op_openat` beneath a shared `&Fd` field naming the file by a shared `&Slice u8` field,
     /// `op_write_at` from a borrow parameter or a clause-local copy of one (decision 2120),
     /// `op_write_at` from the path field itself, which the device reads while the body runs
     /// (R-Device clause 3), `op_read_at` and `op_close`; a `tail` clause draws entropy with
@@ -1333,29 +1346,31 @@ impl<S: Source> Gen<S> {
         c.open(&format!("effect {eff} {{"));
         c.line("tail op waker() -> Waker;");
         c.line("once op openat(w: Waker, flags: Int) -> Result<Fd, Int>;");
-        c.line("once op write_at(w: Waker, c: &Fd, b: &Bytes, off: usize) -> Result<usize, Int>;");
+        c.line(
+            "once op write_at(w: Waker, c: &Fd, b: &Slice u8, off: usize) -> Result<usize, Int>;",
+        );
         c.line("once op save(w: Waker, c: &Fd) -> Result<usize, Int>;");
         c.line(
-            "once op read_at(w: Waker, c: &Fd, b: &mut Bytes, off: usize) -> Result<usize, Int>;",
+            "once op read_at(w: Waker, c: &Fd, b: &mut Slice u8, off: usize) -> Result<usize, Int>;",
         );
         c.line("linear op close(w: Waker, fd: Fd) -> Result<Unit, Int>;");
-        c.line("tail op rand(b: &mut Bytes) -> Unit;");
+        c.line("tail op rand(b: &mut Slice u8) -> Unit;");
         if wall {
             c.line("tail op wall() -> Int;");
         }
         if meta {
-            c.line("tail op stat(follow: Int, b: &mut Bytes) -> Result<usize, Int>;");
-            c.line("tail op fstat(c: &Fd, b: &mut Bytes) -> Result<usize, Int>;");
-            c.line("tail op link(name: &Bytes) -> Result<Unit, Int>;");
-            c.line("tail op readlink(name: &Bytes, b: &mut Bytes) -> Result<usize, Int>;");
-            c.line("tail op list(b: &mut Bytes) -> Result<usize, Int>;");
+            c.line("tail op stat(follow: Int, b: &mut Slice u8) -> Result<usize, Int>;");
+            c.line("tail op fstat(c: &Fd, b: &mut Slice u8) -> Result<usize, Int>;");
+            c.line("tail op link(name: &Slice u8) -> Result<Unit, Int>;");
+            c.line("tail op readlink(name: &Slice u8, b: &mut Slice u8) -> Result<usize, Int>;");
+            c.line("tail op list(b: &mut Slice u8) -> Result<usize, Int>;");
             c.line("tail op shut(c: &Fd, how: Int) -> Result<Unit, Int>;");
-            c.line("tail op name(c: &Fd, b: &mut Bytes) -> Result<usize, Int>;");
+            c.line("tail op name(c: &Fd, b: &mut Slice u8) -> Result<usize, Int>;");
         }
         c.line("tail op spawn(f: held fn() -> Unit) -> Unit;");
         c.close("}");
         c.open(&format!(
-            "handler {h}[{rc}: {}{th}, sy: Sys](s: Slots[Unit, once], d: &Fd, p: &Bytes, log: &Atomic[Int]) for {eff} shared{strict} cross {{",
+            "handler {h}[{rc}: {}{th}, sy: Sys](s: Slots[Unit, once], d: &Fd, p: &Slice u8, log: &Atomic[Int]) for {eff} shared{strict} cross {{",
             root.effect()
         ));
         c.line("tail waker() { slot_new(self.s) }");
@@ -1366,7 +1381,7 @@ impl<S: Source> Gen<S> {
         // returns with the op in flight (R-Device clause 3).
         let wr = if self.slip() {
             format!(
-                "let t: Bytes[1] = bytes_new(1); slot_submit[{rc}](self.s, w, k, op_write_at(c, &t, off))"
+                "let t: Array[1] u8 = array_repeat(0u8, 1); slot_submit[{rc}](self.s, w, k, op_write_at(c, array_view(&t), off))"
             )
         } else if self.chance(0.5) {
             format!("let b2 = b; slot_submit[{rc}](self.s, w, k, op_write_at(c, b2, off))")
@@ -1374,7 +1389,7 @@ impl<S: Source> Gen<S> {
             format!("slot_submit[{rc}](self.s, w, k, op_write_at(c, b, off))")
         };
         c.line(&format!(
-            "once write_at(w: Waker, c: &Fd, b: &Bytes, off: usize) cont k {{ {wr} }}"
+            "once write_at(w: Waker, c: &Fd, b: &Slice u8, off: usize) cont k {{ {wr} }}"
         ));
         c.line(&format!(
             "once save(w: Waker, c: &Fd) cont k {{ slot_submit[{rc}](self.s, w, k, op_write_at(c, self.p, 0usize)) }}"
@@ -1386,25 +1401,27 @@ impl<S: Source> Gen<S> {
             ""
         };
         c.line(&format!(
-            "once read_at(w: Waker, c: &Fd, b: &mut Bytes, off: usize) cont k {{ slot_submit[{rc}](self.s, w, k, op_read_at(c, b, off)){after} }}"
+            "once read_at(w: Waker, c: &Fd, b: &mut Slice u8, off: usize) cont k {{ slot_submit[{rc}](self.s, w, k, op_read_at(c, b, off)){after} }}"
         ));
         c.line(&format!(
             "linear close(w: Waker, fd: Fd) cont k {{ slot_submit[{rc}](self.s, w, k, op_close(fd)) }}"
         ));
-        c.line("tail rand(b: &mut Bytes) { sys_run[sy](op_getrandom(b)) }");
+        c.line("tail rand(b: &mut Slice u8) { sys_run[sy](op_getrandom(b)) }");
         if wall {
             c.line("tail wall() { sys_run[sy](op_realtime()) }");
         }
         if meta {
             // Each reads the shared directory and path fields for the call alone (R-Sys clause 3).
-            c.line("tail stat(follow: Int, b: &mut Bytes) { sys_run[sy](op_statat(self.d, self.p, follow, b)) }");
-            c.line("tail fstat(c: &Fd, b: &mut Bytes) { sys_run[sy](op_fstat(c, b)) }");
-            c.line("tail link(name: &Bytes) { sys_run[sy](op_symlinkat(self.d, self.p, name)) }");
-            c.line("tail readlink(name: &Bytes, b: &mut Bytes) { sys_run[sy](op_readlinkat(self.d, name, b)) }");
-            c.line("tail list(b: &mut Bytes) { sys_run[sy](op_list(self.d, b, 0usize)) }");
+            c.line("tail stat(follow: Int, b: &mut Slice u8) { sys_run[sy](op_statat(self.d, self.p, follow, b)) }");
+            c.line("tail fstat(c: &Fd, b: &mut Slice u8) { sys_run[sy](op_fstat(c, b)) }");
+            c.line(
+                "tail link(name: &Slice u8) { sys_run[sy](op_symlinkat(self.d, self.p, name)) }",
+            );
+            c.line("tail readlink(name: &Slice u8, b: &mut Slice u8) { sys_run[sy](op_readlinkat(self.d, name, b)) }");
+            c.line("tail list(b: &mut Slice u8) { sys_run[sy](op_list(self.d, b, 0usize)) }");
             // On a directory both answer `ENOTSOCK`; A-net-shutdown-sim runs them on a connection.
             c.line("tail shut(c: &Fd, how: Int) { sys_run[sy](op_shutdown(c, how)) }");
-            c.line("tail name(c: &Fd, b: &mut Bytes) { sys_run[sy](op_sockname(c, 0, b)) }");
+            c.line("tail name(c: &Fd, b: &mut Slice u8) { sys_run[sy](op_sockname(c, 0, b)) }");
         }
         c.line("tail spawn(f: fn() -> Unit) { slot_push_ready(self.s, task(f)) }");
         let pre: Vec<String> = match self.chance(0.3) {
@@ -1433,15 +1450,15 @@ impl<S: Source> Gen<S> {
         ));
         c.line("let got = atomic(0);");
         c.line("let log = atomic(0);");
-        c.line("let pth: Bytes[1] = bytes_new(1);");
+        c.line("let pth: Array[1] u8 = array_repeat(0u8, 1);");
         c.line(&format!(
-            "let named = byte_put(&mut pth, 0, {}u8);",
+            "let named = byte_put(array_view_mut(&mut pth), 0, {}u8);",
             97 + self.below(26)
         ));
         c.open("let r = match sys_run[sy](op_cwd()) {");
         c.open("Ok(d) => {");
         c.open(&format!(
-            "with ex = {h}[{rc}{thc}, sy](slots[al](), &d, &pth, &log) {{"
+            "with ex = {h}[{rc}{thc}, sy](slots[al](), &d, array_view(&pth), &log) {{"
         ));
         let tasks = 1 + self.below(2);
         for i in 0..tasks {
@@ -1454,16 +1471,16 @@ impl<S: Source> Gen<S> {
             c.open(&format!("Ok({fd}) => {{"));
             let (o, w) = (self.fresh("o"), self.fresh("w"));
             let n = self.pick(&[1, 2, 4]);
-            c.line(&format!("let {o}: Bytes[{n}] = bytes_new({n});"));
+            c.line(&format!("let {o}: Array[{n}] u8 = array_repeat(0u8, {n});"));
             c.line(&format!(
-                "let {} = byte_put(&mut {o}, 0, {}u8);",
+                "let {} = byte_put(array_view_mut(&mut {o}), 0, {}u8);",
                 self.fresh("ok"),
                 1 + self.below(200)
             ));
             let off = self.pick(&[0, 1, 3]);
             let g = self.guard(&owned);
             c.line(&format!(
-                "let {w} = ex.write_at(ex.waker(), &{fd}, &{o}, {off}usize){g};"
+                "let {w} = ex.write_at(ex.waker(), &{fd}, array_view(&{o}), {off}usize){g};"
             ));
             self.note(&mut c, &w, "wrote");
             if self.chance(0.4) {
@@ -1474,10 +1491,12 @@ impl<S: Source> Gen<S> {
             }
             let (bk, q, x) = (self.fresh("bk"), self.fresh("q"), self.fresh("x"));
             let m = self.pick(&[1, 2, 4, 8]);
-            c.line(&format!("let {bk}: Bytes[{m}] = bytes_new({m});"));
+            c.line(&format!(
+                "let {bk}: Array[{m}] u8 = array_repeat(0u8, {m});"
+            ));
             let g = self.guard(&owned);
             c.line(&format!(
-                "let {q} = ex.read_at(ex.waker(), &{fd}, &mut {bk}, 0usize){g};"
+                "let {q} = ex.read_at(ex.waker(), &{fd}, array_view_mut(&mut {bk}), 0usize){g};"
             ));
             c.line(&format!(
                 "let {x} = {}(&got, code({q}), SeqCst);",
@@ -1494,10 +1513,10 @@ impl<S: Source> Gen<S> {
         }
         if self.chance(0.5) {
             let (rb, y) = (self.fresh("rb"), self.fresh("y"));
-            c.line(&format!("let {rb}: Bytes[2] = bytes_new(2);"));
-            c.line(&format!("ex.rand(&mut {rb});"));
+            c.line(&format!("let {rb}: Array[2] u8 = array_repeat(0u8, 2);"));
+            c.line(&format!("ex.rand(array_view_mut(&mut {rb}));"));
             c.line(&format!(
-                "let {y} = {}(&got, match byte_get(&{rb}, 1) {{ Some(v) => from<u8, Int>(v), None => 0 }}, SeqCst);",
+                "let {y} = {}(&got, match byte_get(array_view(&{rb}), 1) {{ Some(v) => from<u8, Int>(v), None => 0 }}, SeqCst);",
                 self.got_op
             ));
         }
@@ -1518,16 +1537,18 @@ impl<S: Source> Gen<S> {
                 self.fresh("lb"),
                 self.fresh("y"),
             );
-            c.line(&format!("let {rb}: Bytes[128] = bytes_new(128);"));
-            c.line(&format!("let {nm}: Bytes[1] = bytes_new(1);"));
             c.line(&format!(
-                "let {} = byte_put(&mut {nm}, 0, 108u8);",
+                "let {rb}: Array[128] u8 = array_repeat(0u8, 128);"
+            ));
+            c.line(&format!("let {nm}: Array[1] u8 = array_repeat(0u8, 1);"));
+            c.line(&format!(
+                "let {} = byte_put(array_view_mut(&mut {nm}), 0, 108u8);",
                 self.fresh("ok")
             ));
-            c.line(&format!("let {lb}: Bytes[8] = bytes_new(8);"));
+            c.line(&format!("let {lb}: Array[8] u8 = array_repeat(0u8, 8);"));
             let follow = self.pick(&[0, 1]);
             c.line(&format!(
-                "let {y} = {}(&got, code(ex.stat({follow}, &mut {rb})) +% code(ex.fstat(&d, &mut {rb})) +% match ex.link(&{nm}) {{ Ok(u) => 0, Err(e) => e }} +% code(ex.readlink(&{nm}, &mut {lb})) +% code(ex.list(&mut {rb})) +% match ex.shut(&d, {follow}) {{ Ok(u) => 0, Err(e) => e }} +% code(ex.name(&d, &mut {lb})), SeqCst);",
+                "let {y} = {}(&got, code(ex.stat({follow}, array_view_mut(&mut {rb}))) +% code(ex.fstat(&d, array_view_mut(&mut {rb}))) +% match ex.link(array_view(&{nm})) {{ Ok(u) => 0, Err(e) => e }} +% code(ex.readlink(array_view(&{nm}), array_view_mut(&mut {lb}))) +% code(ex.list(array_view_mut(&mut {rb}))) +% match ex.shut(&d, {follow}) {{ Ok(u) => 0, Err(e) => e }} +% code(ex.name(&d, array_view_mut(&mut {lb}))), SeqCst);",
                 self.got_op
             ));
         }
@@ -1535,11 +1556,11 @@ impl<S: Source> Gen<S> {
         // `with`'s loan and the instance running beside its body forbid (R-Loan, R-Spawn
         // clause 21).
         if self.slip() {
-            c.line("let ok2 = byte_put(&mut pth, 0, 98u8);");
+            c.line("let ok2 = byte_put(array_view_mut(&mut pth), 0, 98u8);");
         } else {
             let pk = self.fresh("pk");
             c.line(&format!(
-                "let {pk} = {}(&got, match byte_get(&pth, 0) {{ Some(v) => from<u8, Int>(v), None => 0 }}, SeqCst);",
+                "let {pk} = {}(&got, match byte_get(array_view(&pth), 0) {{ Some(v) => from<u8, Int>(v), None => 0 }}, SeqCst);",
                 self.got_op
             ));
         }

@@ -13,6 +13,6 @@ fn handed(p: &V, r: Ref[_] V) -> u32 {
     let f = || -> Unit { r.len = 4294967295u32; };
     if p.len < p.cap { run(f); add_proved(p.len, 1u32) } else { 0u32 }
 }
-fn none(b: &Bytes) -> usize { 0usize }
-fn one() -> usize { let b: Bytes[4] = bytes_new(4); sub_proved(none(&b), 1usize) }
+fn none(b: &Slice u8) -> usize { 0usize }
+fn one() -> usize { let b: Array[4] u8 = array_repeat(0u8, 4); sub_proved(none(array_view(&b)), 1usize) }
 fn main() -> u32 { 0u32 }

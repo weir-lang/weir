@@ -4,7 +4,7 @@
 //~ ERROR R-Escape @10
 use std::alloc::{FixedBuffer};
 fn main[p: Process]() -> Int {
-    let buf = bytes_new(4096);
-    let m = with al = FixedBuffer[p](&mut buf, 0usize) { mutex(arena[al]()) };
+    let buf = array_repeat(0u8, 4096);
+    let m = with al = FixedBuffer[p](array_view_mut(&mut buf), 0usize) { mutex(arena[al]()) };
     0
 }

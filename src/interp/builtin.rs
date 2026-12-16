@@ -273,7 +273,6 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 };
                 self.trigger_detail(&caps, m, detail, env)
             }
-            Builtin::BytesNew => self.bytes_new(vals.into_vec()),
             Builtin::Bytes(op) => self.bytes_op(op, caps.to_vec(), vals.into_vec(), env),
             Builtin::Word(op) => self.word_op(op, targs, caps.to_vec(), vals.into_vec(), env),
             Builtin::CheckedAdd

@@ -3,9 +3,9 @@
 //~ ERROR R-Loan @10
 //~ UNCHECKED violation frozen-referent
 fn main[sy: Sys]() -> u32 {
-    let b: Bytes[4] = bytes_new(4);
+    let b: Array[4] u8 = array_repeat(0u8, 4);
     let m = &mut b;
     let w = &*m;
-    sys_run[sy](op_getrandom(m));
-    load_le<u32>(w, 0)
+    sys_run[sy](op_getrandom(array_view_mut(m)));
+    load_le<u32>(array_view(w), 0)
 }

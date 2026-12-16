@@ -2,12 +2,12 @@
 // Their backing `al` is in view (its dependency names it, decision 698), so each allocation charges `al`'s empty clause row, not `Alloc` (R-Owner clause 7; R-rt-param-owner-alloc is the parameter's). Value 7.
 //~ OUTCOME value 7
 use std::alloc::{bump_alloc};
-handler Fixed(mut buf: &mut Bytes, mut used: usize) for Alloc { tail alloc(l: Layout) { unsafe { mem_from_ptr(bump_alloc(bytes_storage(&mut *self.buf), &mut self.used, &l), l.size) } } tail free(p: Mem[_]) { discard p } tail resize(p: &mut Mem[_], l: Layout) { () } }
+handler Fixed(mut buf: &mut Slice u8, mut used: usize) for Alloc { tail alloc(l: Layout) { unsafe { mem_from_ptr(bump_alloc(bytes_storage(&mut *self.buf), &mut self.used, &l), l.size) } } tail free(p: Mem[_]) { discard p } tail resize(p: &mut Mem[_], l: Layout) { () } }
 struct V: forget { x: Int }
 fn idp(p: Pool[Int]) -> Pool[Int] { p }
 fn cb() -> Int within realtime {
-    let buf = bytes_new(65536);
-    with al = Fixed(&mut buf, 0usize) {
+    let buf = array_repeat(0u8, 65536);
+    with al = Fixed(array_view_mut(&mut buf), 0usize) {
         let p = pool[al]();
         let g = gen_new(p, 5);
         let q = idp(p);

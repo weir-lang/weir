@@ -1,4 +1,4 @@
-use std::slice::{get as slice_get, range as slice_range};
+use std::slice::{index as slice_get, range as slice_range};
 fn main() -> Int {
     let a = [3, 4, 5, 6];
     let v = slice_range<Int>(array_view(&a), 0usize, 2usize);

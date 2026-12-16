@@ -6,17 +6,17 @@ fn one(ok: Bool) -> Int {
 }
 
 fn main[sy: Sys]() -> Int {
-    let a: Bytes[3] = bytes_new(3);
-    let e: Bytes[0] = bytes_new(0);
-    let b: Bytes[5] = bytes_new(5);
-    let c: Bytes[8] = bytes_new(8);
-    sys_run[sy](op_getrandom(&mut a));
-    sys_run[sy](op_getrandom(&mut e));
-    sys_run[sy](op_getrandom(&mut b));
-    sys_run[sy](op_getrandom(&mut c));
-    one(load_le<u16>(&a, 0) == 52655u16)
-        +% one(load_le<u8>(&a, 2) == 29u8)
-        +% one(load_le<u32>(&b, 0) == 547895675u32)
-        +% one(load_le<u8>(&b, 4) == 226u8)
-        +% one(load_le<u64>(&c, 0) == 7960286522194355700u64)
+    let a: Array[3] u8 = array_repeat(0u8, 3);
+    let e: Array[0] u8 = array_repeat(0u8, 0);
+    let b: Array[5] u8 = array_repeat(0u8, 5);
+    let c: Array[8] u8 = array_repeat(0u8, 8);
+    sys_run[sy](op_getrandom(array_view_mut(&mut a)));
+    sys_run[sy](op_getrandom(array_view_mut(&mut e)));
+    sys_run[sy](op_getrandom(array_view_mut(&mut b)));
+    sys_run[sy](op_getrandom(array_view_mut(&mut c)));
+    one(load_le<u16>(array_view(&a), 0) == 52655u16)
+        +% one(load_le<u8>(array_view(&a), 2) == 29u8)
+        +% one(load_le<u32>(array_view(&b), 0) == 547895675u32)
+        +% one(load_le<u8>(array_view(&b), 4) == 226u8)
+        +% one(load_le<u64>(array_view(&c), 0) == 7960286522194355700u64)
 }

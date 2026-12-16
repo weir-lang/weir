@@ -1,7 +1,7 @@
-//! The byte built-ins (decision 389). A `Bytes[n]` value is an inline `[n x i8]`; a thin
-//! `&Bytes[n]` is its address, with the length `n` known statically. An unsized `&Bytes` is a
-//! `bytes.view` pair of address and length. A `Str` points at its NUL-terminated data, and its
-//! byte length sits in the eight bytes before that data.
+//! The byte built-ins (decision 389), over ordinary `u8` types: an `Array[n] u8` is an inline
+//! `[n x i8]`, and each built-in takes a byte view, a `&Slice u8` or `&mut Slice u8`, the
+//! `bytes.view` pair of address and length every view is. A `Str` points at its NUL-terminated
+//! data, and its byte length sits in the eight bytes before that data.
 
 use super::*;
 use crate::syntax::FloatTy;
@@ -13,22 +13,6 @@ const WINDOW_OOB: &str = "window out of bounds";
 const COPY_LEN: &str = "copy between views of different lengths";
 
 impl<'p> FnBuilder<'_, '_, 'p> {
-    /// `bytes_new(n)`: a zeroed `Bytes[n]` of a literal or `const` length `n`.
-    pub(super) fn lower_bytes_new(&mut self, args: &'p [Expr], span: Span) -> ExprRes {
-        let len = args[0]
-            .kind
-            .as_len()
-            .ok_or_else(|| outside("a non-literal `bytes` length", span))?;
-        let ty = MirTy::Bytes(len.known());
-        let t = self.new_local(ty);
-        let place = Place::local(t, ty);
-        self.assign(place.clone(), Rvalue::ZeroInit(ty));
-        Ok(Lowered::of(
-            Some(Operand::Place(place)),
-            Ty::Bytes(Some(len)),
-        ))
-    }
-
     /// The `Panic` a byte op names, or `None` for the proved form, written without one.
     fn panic_cap(&mut self, caps: &'p [CapArg]) -> Res<Option<(CapId, Operand)>> {
         caps.first().map(|c| self.resolve_cap_arg(c)).transpose()
@@ -172,10 +156,7 @@ impl<'p> FnBuilder<'_, '_, 'p> {
                     MirTy::Struct(LayoutId::VIEW),
                     Rvalue::Aggregate(vec![base, n]),
                 );
-                Ok(Lowered::of(
-                    Some(view),
-                    Ty::Borrow(m, Box::new(Ty::Bytes(None)), None),
-                ))
+                Ok(Lowered::of(Some(view), Ty::byte_view(m)))
             }
             BytesOp::StrLen => {
                 let Some(s) = self.lower_expr(&args[0], Some(&Ty::Str))? else {
@@ -419,30 +400,23 @@ impl<'p> FnBuilder<'_, '_, 'p> {
         }
     }
 
-    /// The address and byte length of a `&Bytes` argument, lowered without an expected type so a
-    /// thin `&Bytes[n]` and an unsized `&Bytes` are both accepted.
+    /// The address and byte length of a byte view argument, lowered without an expected type.
     pub(super) fn bytes_arg(&mut self, e: &'p Expr) -> Res<Option<(Operand, Operand)>> {
         let Lowered { op, ty, .. } = self.lower_expr_full(e, None)?;
         let Some(op) = op else {
             return Ok(None);
         };
         match ty {
-            Ty::Borrow(_, inner, _) => match *inner {
-                Ty::Bytes(Some(n)) => Ok(Some((
-                    op,
-                    Operand::Fixed(IntTy::Usize, i128::from(n.known())),
-                ))),
-                Ty::Bytes(None) => Ok(Some(self.view_parts(op))),
-                other => Err(outside(format_args!("a `&{other}` byte argument"), e.span)),
-            },
+            Ty::Borrow(_, inner, _) if matches!(*inner, Ty::Slice(..)) => {
+                Ok(Some(self.view_parts(op)))
+            }
             other => Err(outside(format_args!("a `{other}` byte argument"), e.span)),
         }
     }
 
-    /// Lowers an argument expected at `exp`, unsizing a thin `&Bytes[n]` to a `&Bytes` view.
+    /// Lowers an argument expected at `exp`.
     pub(super) fn lower_arg(&mut self, e: &'p Expr, exp: &Ty) -> Res<Option<Operand>> {
-        let Lowered { op, ty: aty, .. } = self.lower_expr_full(e, Some(exp))?;
-        Ok(op.map(|op| self.coerce_bytes_view(op, &aty, exp)))
+        Ok(self.lower_expr_full(e, Some(exp))?.op)
     }
 
     /// `a op b` on two `usize` operands, as a `Bool` temporary.

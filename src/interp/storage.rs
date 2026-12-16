@@ -13,8 +13,8 @@
 //! guarantees it, `g`, and no more: at address `g` itself, so `g`-aligned and as misaligned as
 //! can be for every larger power of two up to 2^29 (Rust's and Zig's alignment cap). A root block
 //! of `Layout { size, align }` has `g = max(align, 16)` (`malloc`'s 16, `posix_memalign` past it);
-//! a `Bytes` local 16 (its `alloca`, `byval` copy or frame field); a box's bytes their lease's
-//! address; any other `Bytes` 1. As Miri's `-Zmiri-symbolic-alignment-check` counts only the
+//! an `Array[n] u8` local 16 (its `alloca`, `byval` copy or frame field); a box's bytes their
+//! lease's address; any other byte array 1. As Miri's `-Zmiri-symbolic-alignment-check` counts only the
 //! alignment an allocation asked for, `ptr_align_offset` and the fit test never answer
 //! "aligned" where native code may not be, and pad the most native code could need.
 
@@ -30,7 +30,7 @@ const CHUNK_ALIGN_CAP: usize = 128;
 /// What native code aligns a block to whatever it asks: glibc's `malloc` (rt.c `MALLOC_ALIGN`),
 /// and an arena's first chunk.
 const MIN_BLOCK_ALIGN: usize = 16;
-/// A `Bytes` local's alignment (native `mir::BYTES_ALIGN`).
+/// An `Array[n] u8` local's alignment (native `mir::BYTES_ALIGN`, decision 12554).
 const BYTES_ALIGN: usize = 16;
 const CHUNK_MIN_LOG: u32 = 12;
 const CHUNK_MAX_LOG: u32 = 20;
@@ -118,9 +118,8 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                         let name = obj.kind.name().into();
                         self.ty_layout(&Ty::Named(name, None, obj.targs.clone()))
                     }
-                    ObjKind::Bytes => (obj.bytes.len(), 1),
                     // `Index::layout` of `Array[n] T`: `n` elements of `T`'s layout.
-                    ObjKind::Array(size, align) => (size * obj.fields.len(), align),
+                    ObjKind::Array(size, align, _) => (size * obj.arity(), align),
                     ObjKind::Cell => match obj.fields.first() {
                         Some(Some(inner)) => self.value_layout(inner),
                         _ => (8, 8),
@@ -178,37 +177,31 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         }
     }
 
-    /// The modelled address of the `Bytes` object `o` a borrow's walk ended on at `q` (the
-    /// module's address model): 16 for a local's or a handler state field's (its `alloca`,
-    /// `byval` copy or frame field, the `with` frame's field: `Layouts::bytes_blob`), the address
-    /// recorded when a span was cut from it for a span, else 1 (a field of a struct, nested in a
-    /// state field, or behind a `Ref`: native code guarantees no more than the type's alignment
-    /// there; a `Bytes` with storage of its own, a pool node, is reached by no borrow, W-Type).
-    pub(super) fn bytes_base_at(&self, q: &Place<'p>, o: Id) -> usize {
-        match (&q.root, q.path.as_slice()) {
-            (Root::Span(..), _) => self.bytes_homes.get(&o).copied().unwrap_or(1),
-            (Root::Cell(_), []) | (Root::Inst(_), [PathStep::Field(_)]) => BYTES_ALIGN,
-            _ => 1,
+    /// The modelled address of byte array `o` where it is held (`home`, recorded by the view
+    /// it is reached through; the module's address model): 16 for a local's or a handler state
+    /// field's (its `alloca`, `byval` copy or frame field, the `with` frame's field:
+    /// `Layouts::bytes_blob`), else 1 (a field of a struct, nested in a state field, behind a
+    /// `Ref`, or static bytes: native code guarantees no more than the type's alignment there).
+    pub(super) fn bytes_base_at(&self, o: Id) -> usize {
+        match self.home(o) {
+            Some(q) => match (&q.root, q.path.as_slice()) {
+                (Root::Cell(_), []) | (Root::Inst(_), [PathStep::Field(_)]) => BYTES_ALIGN,
+                _ => 1,
+            },
+            None => 1,
         }
     }
 
-    /// `bytes_base_at` of the object place `p` reaches, recorded for the spans later cut from
-    /// it; a home that changes (the object moved while a span of it lives, which R-Loan rejects)
-    /// is a write of the object for the sleep sets, as a span's read of it reads the object. The
-    /// place it is held at is recorded too (`homes`): a write through a span cut from it is a
-    /// write there (frozen-referent).
-    pub(super) fn bytes_base(&mut self, p: &Place<'p>, o: Id) -> R<usize> {
-        let (_, deeper) = self.walk(p)?;
-        let q = deeper.unwrap_or_else(|| p.clone());
-        let at = self.bytes_base_at(&q, o);
-        if matches!(q.root, Root::Span(..)) {
-            return Ok(at);
-        }
-        self.set_home(o, q);
+    /// `bytes_base_at` of byte array `o`, recorded for the blocks later made over it
+    /// (`bytes_storage`): a home that changes (the array moved while a view of it lives, which
+    /// R-Loan rejects) is a write of the array for the sleep sets, as a view's read of it reads
+    /// the array.
+    pub(super) fn bytes_base(&mut self, o: Id) -> usize {
+        let at = self.bytes_base_at(o);
         if self.bytes_homes.insert(o, at).is_some_and(|was| was != at) {
             self.objs.note_write(o);
         }
-        Ok(at)
+        at
     }
 
     /// Block `b` is storage that still exists.

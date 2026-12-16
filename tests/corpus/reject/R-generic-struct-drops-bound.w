@@ -5,7 +5,7 @@
 use std::alloc::{bump_alloc};
 effect Lg { tail op log(m: Str) -> Unit; }
 effect Fs { tail op close(n: Int) -> Unit; }
-handler Pool(mut buf: &mut Bytes, mut used: usize) for Alloc { fallible alloc(l: Layout) { unsafe { mem_from_ptr(bump_alloc(bytes_storage(&mut *self.buf), &mut self.used, &l), l.size) } } tail free(p: Mem[_]) { discard p } tail resize(p: &mut Mem[_], l: Layout) { () } }
+handler Pool(mut buf: &mut Slice u8, mut used: usize) for Alloc { fallible alloc(l: Layout) { unsafe { mem_from_ptr(bump_alloc(bytes_storage(&mut *self.buf), &mut self.used, &l), l.size) } } tail free(p: Mem[_]) { discard p } tail resize(p: &mut Mem[_], l: Layout) { () } }
 handler PoolFree[a: Alloc] for Free region a { tail free(p: Mem[_]) { discard p } }
 struct P: forget { x: Int }
 struct G: destruct { m: Str } drop[l: Lg] { l.log(self.m) }

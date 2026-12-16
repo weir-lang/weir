@@ -6,7 +6,7 @@ effect Net {
     once op listen(w: Waker, port: u16, backlog: Int) -> Result<Fd, Int>;
     once op connect(w: Waker, port: u16) -> Result<Fd, Int>;
     once op accept(w: Waker, l: &Fd) -> Result<Fd, Int>;
-    once op recv(w: Waker, c: &Fd, b: &mut Bytes) -> Result<usize, Int>;
+    once op recv(w: Waker, c: &Fd, b: &mut Slice u8) -> Result<usize, Int>;
     linear op close(w: Waker, fd: Fd) -> Result<Unit, Int>;
     tail op stop(w: Waker) -> Unit;
     tail op wake(w: Waker) -> Unit;
@@ -17,7 +17,7 @@ handler Pool[rx: Reactor, th: Threads](s: Slots[Unit, once]) for Net shared stri
     once listen(w: Waker, port: u16, backlog: Int) cont k { slot_submit[rx](self.s, w, k, op_listen(0x7f000001u32, port, backlog)) }
     once connect(w: Waker, port: u16) cont k { slot_submit[rx](self.s, w, k, op_connect(0x7f000001u32, port)) }
     once accept(w: Waker, l: &Fd) cont k { slot_submit[rx](self.s, w, k, op_accept(l)) }
-    once recv(w: Waker, c: &Fd, b: &mut Bytes) cont k { slot_submit[rx](self.s, w, k, op_recv(c, b)) }
+    once recv(w: Waker, c: &Fd, b: &mut Slice u8) cont k { slot_submit[rx](self.s, w, k, op_recv(c, b)) }
     linear close(w: Waker, fd: Fd) cont k { slot_submit[rx](self.s, w, k, op_close(fd)) }
     tail stop(w: Waker) { slot_cancel[rx](self.s, w) }
     tail wake(w: Waker) { let b = slot_wake(self.s, w); () }

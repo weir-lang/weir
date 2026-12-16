@@ -309,14 +309,14 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         }
     }
 
-    /// Writes record `s` into the `&mut Bytes` operand `b`, answering its length; `ERANGE` when
+    /// Writes record `s` into the `&mut Slice u8` operand `b`, answering its length; `ERANGE` when
     /// `b` is shorter.
     fn put_record(&mut self, b: &Value<'p>, s: &Stat) -> R<Result<Value<'p>, i64>> {
-        let (o, off, cap) = self.span_mut_arg(b)?;
-        if cap < StatField::LEN {
+        let to = self.span_mut_arg(b)?;
+        if to.2 < StatField::LEN {
             return Ok(Err(ERANGE));
         }
-        self.write_span(o, off, &s.encode())?;
+        self.device_write(to, &s.encode())?;
         Ok(Ok(bytes::usize_val(StatField::LEN)))
     }
 
@@ -414,11 +414,11 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             Ok(t) => t,
             Err(e) => return Ok(Err(e)),
         };
-        let (o, off, cap) = self.span_mut_arg(&args[2])?;
-        if target.len() >= cap {
+        let to = self.span_mut_arg(&args[2])?;
+        if target.len() >= to.2 {
             return Ok(Err(ERANGE));
         }
-        self.write_span(o, off, &target)?;
+        self.device_write(to, &target)?;
         Ok(Ok(bytes::usize_val(target.len())))
     }
 

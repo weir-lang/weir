@@ -2,8 +2,8 @@
 // `buf_slice` lends elements 1..3 as a view; `s.len` is a fact term, so `slice_get` needs no `Panic`.
 //~ OUTCOME value 5
 use std::buf::{Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::slice as buf_slice};
-use std::slice::{get as slice_get};
-fn sum(s: &Slice[_] Int) -> Int {
+use std::slice::{index as slice_get};
+fn sum(s: &Slice Int) -> Int {
     let i = 0usize;
     let t = 0;
     loop {

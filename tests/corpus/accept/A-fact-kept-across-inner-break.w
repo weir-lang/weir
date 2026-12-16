@@ -2,7 +2,7 @@
 // Before decision 3869 a jump kept no fact, so the inner loop's exit, and through it the outer loop's back edge and head, knew nothing. Value `4 · (20 − 16)` = 16.
 //~ OUTCOME value 16
 use std::buf::{Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::slice_mut as buf_slice_mut};
-fn count(s: &Slice[_] u8) -> usize {
+fn count(s: &Slice u8) -> usize {
     let total = 0usize;
     if 16usize <= s.len {
         let step = 0usize;

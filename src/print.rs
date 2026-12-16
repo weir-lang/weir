@@ -445,7 +445,7 @@ pub fn const_value(prog: &Program, v: &ConstValue) -> String {
             },
             Frozen::Str(s) => _ = write!(out, "\"{}\"", crate::syntax::encode_str(s)),
             Frozen::Bytes(b) => {
-                out.push_str("bytes[");
+                out.push('[');
                 for (i, x) in b.iter().enumerate() {
                     let sep = if i > 0 { ", " } else { "" };
                     _ = write!(out, "{sep}{x}");

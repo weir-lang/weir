@@ -4,11 +4,11 @@
 //~ UNCHECKED violation ambient
 use std::alloc::{bump_alloc};
 struct N: forget { x: Int }
-handler Pool(mut buf: &mut Bytes, mut used: usize) for Alloc { tail alloc(l: Layout) { unsafe { mem_from_ptr(bump_alloc(bytes_storage(&mut *self.buf), &mut self.used, &l), l.size) } } tail free(p: Mem[_]) { discard p } tail resize(p: &mut Mem[_], l: Layout) { () } }
+handler Pool(mut buf: &mut Slice u8, mut used: usize) for Alloc { tail alloc(l: Layout) { unsafe { mem_from_ptr(bump_alloc(bytes_storage(&mut *self.buf), &mut self.used, &l), l.size) } } tail free(p: Mem[_]) { discard p } tail resize(p: &mut Mem[_], l: Layout) { () } }
 fn kill<r: region, q: region>(b: Box[r] N) -> Unit { destroy b }
 fn main[al: Alloc]() -> Unit {
     let c = arena[al]();
-    let p_buf = bytes_new(4096); with p = Pool(&mut p_buf, 0usize) {
+    let p_buf = array_repeat(0u8, 4096); with p = Pool(array_view_mut(&mut p_buf), 0usize) {
         kill(new[p] N { x: 1 })
     }
 }

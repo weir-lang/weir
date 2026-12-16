@@ -12,9 +12,9 @@
 
 // One task: square each element of its view.
 use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::get as buf_get, Buf::slice_mut as buf_slice_mut};
-use std::slice::{get_mut as slice_ref_mut};
+use std::slice::{index_mut as slice_ref_mut};
 use std::task::{Tasks, Pool, Scope};
-fn square(s: &mut Slice[_] Int) -> Unit {
+fn square(s: &mut Slice Int) -> Unit {
     for i in 0..s.len {
         let e = slice_ref_mut<Int>(&mut *s, i);
         let x = *e;

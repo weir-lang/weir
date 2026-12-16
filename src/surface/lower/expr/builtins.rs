@@ -6,7 +6,7 @@ use crate::surface::{SRule, ast};
 use crate::syntax::RootEffect;
 use crate::syntax::{
     AtomicOp, Builtin, CapArg, ConvertOp, Expr, ExprKind, FloatOp, FloatTy, GenOp, IntTy, Kind,
-    Len, Mutability, RegionClass, SigTy, SlotOp, Span, Ty,
+    Mutability, RegionClass, SigTy, SlotOp, Span,
 };
 
 /// The prelude's `Ordering`, an atomic operation's memory order.
@@ -722,7 +722,9 @@ impl BodyLowerer<'_> {
             Builtin::Device(op) => {
                 for (a, p) in args.iter().zip(op.params()) {
                     let want = ITy::from_ty(&p.ty());
+                    let before = self.before();
                     let (e, t) = self.lower_expr(a, Some(&want));
+                    let (e, t) = self.weaken_arg(&want, &[], before, e, t);
                     self.infer.unify(&want, &t);
                     core_args.push(e);
                 }
@@ -976,48 +978,28 @@ impl BodyLowerer<'_> {
                     core_caps.push(c);
                 }
                 // No expected types: the message is a `Str` literal, which needs no inference,
-                // and a `&[u8; n]` view unsizes to `&[u8]` at the Core call argument (R-Bytes).
+                // and a byte array is viewed as the Core call takes it (`byte_view_arg`).
+                let view = ITy::byte_view(Mutability::Shared);
                 for a in args {
-                    let (e, _) = self.lower_expr(a, None);
-                    core_args.push(e);
+                    let before = self.before();
+                    let (e, t) = self.lower_expr(a, None);
+                    core_args.push(self.weaken_arg(&view, &[], before, e, t).0);
                 }
                 ITy::Never
             }
-            Builtin::BytesNew => {
-                // `bytes_new(n)`: the length is a literal or a `const`, so the type carries it
-                // (R-Bytes, W-Const clause 3). A literal past the limit is reported here, as the
-                // type `[u8; n]` is (`ty.rs`), and keeps its type, so uses of it report nothing
-                // more.
-                let mut n = None;
-                if let Some(a0) = args.first() {
-                    let (e0, _) = self.lower_expr(a0, Some(&ITy::Fixed(IntTy::Usize)));
-                    n = match &e0.kind {
-                        ExprKind::Int(v) => u64::try_from(*v).ok().map(Len::Lit),
-                        ExprKind::Const(c, _) => Some(Len::Const(c.as_str().into(), None)),
-                        _ => None,
-                    };
-                    if let Some(Len::Lit(v)) = n
-                        && v > crate::syntax::BYTES_MAX as u64
-                    {
-                        let max = crate::syntax::BYTES_MAX;
-                        let msg = format!("`[u8; {v}]` exceeds the byte array limit of {max}");
-                        self.err(SRule::Type, a0.span, msg);
-                    }
-                    core_args.push(e0);
-                }
-                n.map_or(ITy::Error, |n| ITy::Bytes(Some(n)))
-            }
             Builtin::Bytes(op) => {
-                // A view argument is lowered without an expected type: a `&Bytes[n]` unsizes to
-                // `&Bytes` only at the Core call-argument position (R-Bytes).
+                // A view argument is lowered without an expected type, then viewed as the
+                // built-in takes it (`byte_view_arg`): no array unsizes in Core W.
                 let (params, ret) = op.signature();
                 for (i, a) in args.iter().enumerate() {
-                    let exp = match params.get(i) {
-                        Some(Ty::Borrow(_, inner, _)) if matches!(**inner, Ty::Bytes(None)) => None,
-                        Some(p) => Some(ITy::from_ty(p)),
-                        None => None,
+                    let exp = params.get(i).map(ITy::from_ty);
+                    let e = match &exp {
+                        Some(t @ ITy::Borrow(m, _, _)) if t.is_byte_view(*m) => {
+                            self.byte_view_arg(a, *m)
+                        }
+                        _ => self.lower_expr(a, exp.as_ref()).0,
                     };
-                    core_args.push(self.lower_expr(a, exp.as_ref()).0);
+                    core_args.push(e);
                 }
                 // A panic site traps through the `Panic` in scope; with none, an op with a
                 // proved form elaborates to it (R-EntryFact), as `v[i]` on a `Buf` does.
@@ -1041,7 +1023,7 @@ impl BodyLowerer<'_> {
             }
             Builtin::Word(op) => {
                 // `T` is named, or a store's operand's, or a load's expected type; the view is
-                // lowered without an expected type, as the byte built-ins' are (R-Bytes).
+                // lowered as the byte built-ins' are (`byte_view_arg`).
                 let t = match explicit_targs.as_ref().and_then(|ts| ts.first()) {
                     Some((t, _)) => t.clone(),
                     None => self.infer.fresh_var(span, true),
@@ -1052,8 +1034,13 @@ impl BodyLowerer<'_> {
                     self.infer.unify(&t, exp);
                 }
                 for (i, a) in args.iter().enumerate() {
+                    if i == 0 && !op.on_str() {
+                        let e = self.byte_view_arg(a, Mutability::of(op.stores()));
+                        core_args.push(e);
+                        continue;
+                    }
                     let exp = match i {
-                        0 if op.on_str() => Some(ITy::Str),
+                        0 => Some(ITy::Str),
                         1 => Some(ITy::Fixed(IntTy::Usize)),
                         2 => Some(t.clone()),
                         _ => None,

@@ -4,13 +4,13 @@
 effect Net {
     tail op waker() -> Waker;
     once op connect(w: Waker, port: u16) -> Result<Fd, Int>;
-    once op send(w: Waker, c: &Fd, b: &Bytes) -> Result<usize, Int>;
+    once op send(w: Waker, c: &Fd, b: &Slice u8) -> Result<usize, Int>;
     linear op close(w: Waker, fd: Fd) -> Result<Unit, Int>;
 }
 handler Peer[lb: Loopback](s: Slots[Unit, once], log: &Atomic[Int]) for Net shared strict cross {
     tail waker() { slot_new(self.s) }
     once connect(w: Waker, port: u16) cont k { slot_submit[lb](self.s, w, k, op_connect(0x7f000001u32, port)) }
-    once send(w: Waker, c: &Fd, b: &Bytes) cont k { slot_submit[lb](self.s, w, k, op_send(c, b)) }
+    once send(w: Waker, c: &Fd, b: &Slice u8) cont k { slot_submit[lb](self.s, w, k, op_send(c, b)) }
     linear close(w: Waker, fd: Fd) cont k { slot_submit[lb](self.s, w, k, op_close(fd)) }
     finally {
         loop {

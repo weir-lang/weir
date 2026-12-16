@@ -4,7 +4,7 @@
 //~ OUTCOME value 4352
 const HEAD: usize = 1024usize;
 const REPLY: usize = HEAD +% 3328usize;
-fn main() -> usize { let b: Bytes[REPLY] = bytes_new(REPLY); bytes_len(&b) }
+fn main() -> usize { let b: Array[REPLY] u8 = array_repeat(0u8, REPLY); bytes_len(array_view(&b)) }
 //| const HEAD: usize = 1024;
 //| const REPLY: usize = HEAD + 3328;
 //| fn main() -> usize { let b = [0u8; REPLY]; b.len() }

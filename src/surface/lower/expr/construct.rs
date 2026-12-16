@@ -86,7 +86,7 @@ impl BodyLowerer<'_> {
             cur = self.infer.shallow_resolve(inner);
         }
         // A slice view's only field is its length (`s.len`, surface.md §4).
-        if let ITy::Slice(..) = cur
+        if let ITy::Slice(_) = cur
             && field == "len"
         {
             return ITy::Fixed(IntTy::Usize);

@@ -144,18 +144,15 @@ impl<'p> FnBuilder<'_, '_, 'p> {
                 }
             }
             RawOp::PtrSlice | RawOp::PtrSliceMut => {
-                let Some((p, pointee, pty)) = self.raw_ptr_arg(&args[0])? else {
+                let Some((p, pointee, _)) = self.raw_ptr_arg(&args[0])? else {
                     return Ok(Lowered::of(None, Ty::Never));
                 };
                 let Some(n) = self.lower_expr(&args[1], Some(&Ty::Fixed(IntTy::Usize)))? else {
                     return Ok(Lowered::of(None, Ty::Never));
                 };
-                let Ty::Ptr(reg, _) = pty else {
-                    return Err("`ptr_slice` takes a raw pointer".to_string().into());
-                };
                 let mutbl = Mutability::of(op == RawOp::PtrSliceMut);
                 let view = self.temp(MirTy::Struct(LayoutId::VIEW), Rvalue::Aggregate(vec![p, n]));
-                let sty = Ty::Slice(reg, Box::new(pointee));
+                let sty = Ty::Slice(Box::new(pointee));
                 Ok(Lowered::of(
                     Some(view),
                     Ty::Borrow(mutbl, Box::new(sty), None),
@@ -173,21 +170,18 @@ impl<'p> FnBuilder<'_, '_, 'p> {
                 let Ty::Borrow(_, inner, _) = &sty else {
                     return Err("`slice_ptr` takes a slice borrow".to_string().into());
                 };
-                let Ty::Slice(reg, elem) = &**inner else {
+                let Ty::Slice(elem) = &**inner else {
                     return Err("`slice_ptr` takes a slice borrow".to_string().into());
                 };
-                let pty = Ty::Ptr(reg.clone(), elem.clone());
+                // A view names no region: the pointer's is the expected type's, else the
+                // unit's ambient one (as the checker types it, and as `bytes_storage` does).
+                let reg = match expected {
+                    Some(Ty::Ptr(r, _)) => r.clone(),
+                    _ => (self.reg_subst.get(AMBIENT).cloned()).unwrap_or_else(|| AMBIENT.into()),
+                };
+                let pty = Ty::Ptr(reg, elem.clone());
                 let (ptr, _) = self.view_parts(s);
                 Ok(Lowered::of(Some(ptr), pty))
-            }
-            // A `u8` slice view and a `&Bytes` view are one `(address, length)` pair.
-            RawOp::SliceBytes | RawOp::SliceBytesMut => {
-                let Some(s) = self.lower_expr(&args[0], None)? else {
-                    return Ok(Lowered::of(None, Ty::Never));
-                };
-                let m = Mutability::of(op == RawOp::SliceBytesMut);
-                let ty = Ty::Borrow(m, Box::new(Ty::Bytes(None)), None);
-                Ok(Lowered::of(Some(s), ty))
             }
             // The scalar value is the `unsafe` code's assertion: the `u32` itself (R-Char).
             RawOp::CharFromU32Unchecked => {
@@ -445,7 +439,7 @@ impl<'p> FnBuilder<'_, '_, 'p> {
             .cloned()
             .unwrap_or_else(|| AMBIENT.into());
         let p = match &bty {
-            Ty::Borrow(_, inner, _) if matches!(**inner, Ty::Bytes(None)) => self.view_parts(b).0,
+            Ty::Borrow(_, inner, _) if matches!(**inner, Ty::Slice(..)) => self.view_parts(b).0,
             _ => b,
         };
         Ok(Lowered::of(

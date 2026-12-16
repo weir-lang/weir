@@ -2,11 +2,11 @@
 // Only `write_through_operand` ends the loan; its mutant `→ ()` accepted this. Unchecked, the read after the store meets `s` written under `w`: frozen-referent.
 //~ ERROR R-Loan @11
 //~ UNCHECKED violation frozen-referent
-struct S: forget { b: Bytes[4] }
+struct S: forget { b: Array[4] u8 }
 fn main[p: Panic]() -> u32 {
-    let s = S { b: bytes_new(4) };
-    let c: Bytes[4] = bytes_new(4);
+    let s = S { b: array_repeat(0u8, 4) };
+    let c: Array[4] u8 = array_repeat(0u8, 4);
     let w = &c;
-    store_be<u32>[p](&mut s.b, 0usize, { w = &s.b; 7u32 });
-    load_le<u32>(w, 0usize)
+    store_be<u32>[p](array_view_mut(&mut s.b), 0usize, { w = &s.b; 7u32 });
+    load_le<u32>(array_view(w), 0usize)
 }

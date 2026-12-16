@@ -136,7 +136,7 @@ use walk::{Crossing, Site, Sites};
 /// many threads, and a wider `par` ends the run `inconclusive` there and natively alike.
 pub const MAX_PAR_BRANCHES: i64 = 256;
 
-/// What a run may hold live, in the interpreter's own count (`Limit::Memory`): a `Bytes[n]`
+/// What a run may hold live, in the interpreter's own count (`Limit::Memory`): an `Array[n] u8`
 /// counts `n`, an object and each of its fields `SLOT_BYTES`, and a raw allocation its slots'
 /// bytes, its element's size each, as natively. Storage that ends (a dropped value, a destroyed
 /// object, a released region, `free_raw`) gives its count back, so only what is live counts.
@@ -1486,22 +1486,23 @@ struct M<'a, 'p, 't> {
     /// The frees the running step owes through an allocator's clause (`M::give`): `None`
     /// between steps, as the step ends by running them (`M::drain`).
     owing: Option<Owing<'p>>,
-    /// The storage block `bytes_storage` made of each `Bytes` range, so every call names it.
+    /// The storage block `bytes_storage` made of each byte array's range, so every call names
+    /// it.
     byte_blocks: std::collections::HashMap<(Id, usize, usize), Id>,
-    /// The modelled address of each `Bytes` object a byte span was last cut from
-    /// (`storage::bytes_base`), for spans, which name the object but not where it lives.
+    /// The modelled address of each byte array a block was last made over
+    /// (`storage::bytes_base`), so a block made after its array moved is a new one.
     bytes_homes: std::collections::HashMap<Id, usize>,
     /// The raw allocation that is each array's view (`array::array_view_alloc`), so every
     /// view of one array names the same slots. Outside the sleep sets' footprint: which of two
     /// commuting views makes it changes only its id, which is opaque as an allocation's is.
     array_views: std::collections::HashMap<Id, Id>,
-    /// Where each array a view was made of (`array_op`), and each `Bytes` object a span was cut
-    /// from (`storage::bytes_base`), was held in place then, with the objects holding it there
-    /// (`place::Home`): the place a store through the view or span writes, for frozen-referent's
+    /// Where each array a view was made of (`array_op`), or `bytes_storage` was given whole,
+    /// was held in place then, with the objects holding it there (`place::Home`): the place a
+    /// store through the view writes, for frozen-referent's
     /// stamps (`place::home`, which checks it still holds the object, else finds the outermost
     /// holder that does). Outside the sleep sets' footprint: only those stamps read it.
     homes: std::collections::HashMap<Id, Home<'p>>,
-    /// The `Bytes` object holding each static byte sequence a `b"…"` literal or `str_bytes`
+    /// The view allocation for each static byte sequence a `b"…"` literal or `str_bytes`
     /// viewed (`bytes::static_bytes`): made at first use and never freed, as native code's
     /// read-only global, so commuted first uses differ only in an opaque id.
     statics: std::collections::HashMap<Vec<u8>, Id>,
@@ -2625,9 +2626,10 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 ObjKind::Variant(_, v) => format!("{}(..)", v.name),
                 // Each element as it shows alone (R-Array); none is ever moved out.
                 ObjKind::Array(..) => {
-                    let shown: Vec<String> = (self.objs[*o].fields.iter())
-                        .map(|x| {
-                            x.as_ref()
+                    let obj = &self.objs[*o];
+                    let shown: Vec<String> = (0..obj.arity())
+                        .map(|i| {
+                            obj.elem(i)
                                 .map_or_else(|| "<moved>".into(), |x| self.show(x))
                         })
                         .collect();
@@ -2823,8 +2825,8 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             path: fields.iter().map(|s| PathStep::Field(s.as_str())).collect(),
             via: 0,
         };
-        // A `Str`'s or a byte view's `len` is no field: the checker's `len_term` reads it as
-        // `str_len`/`bytes_len` does, so the monitor must too.
+        // A `Str`'s `len` is no field: the checker's `len_term` reads it as `str_len` does, so
+        // the monitor must too. A view's `len` is its own field path (`walk_in`).
         if let Some((last, prefix)) = fields.split_last()
             && last == "len"
             && let Some(n) = self.byte_len(&self.peek(&field_place(prefix))?)?

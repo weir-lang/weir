@@ -9,10 +9,10 @@ struct S: destruct { a: Arena }
 effect Mk { tail op mk() -> S; tail op mm() -> Mutex[S]; }
 handler H[al: Alloc] for Mk { tail mk() { S { a: arena[al]() } } tail mm() { mutex(S { a: arena[al]() }) } }
 fn main[p: Process]() -> Int {
-    let buf = bytes_new(4096);
-    let s = with al = FixedBuffer[p](&mut buf, 0usize) { with h = H[al] { h.mk() } };
+    let buf = array_repeat(0u8, 4096);
+    let s = with al = FixedBuffer[p](array_view_mut(&mut buf), 0usize) { with h = H[al] { h.mk() } };
     destroy s;
-    let m = with al = FixedBuffer[p](&mut buf, 0usize) { with h = H[al] { h.mm() } };
+    let m = with al = FixedBuffer[p](array_view_mut(&mut buf), 0usize) { with h = H[al] { h.mm() } };
     destroy m;
     0
 }

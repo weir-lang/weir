@@ -2,11 +2,11 @@
 // `H { s: … }` carries the call's origins, the node `a[..]` among them, which ends with `a` (R-Disjoint clause 1, R-Escape clause 10).
 //~ ERROR R-Escape @9
 //~ UNCHECKED violation raw
-use std::slice::{get as slice_get, range as slice_range};
+use std::slice::{index as slice_get, range as slice_range};
 struct H<T>: forget { s: T }
-fn hold() -> H<&Slice[_] Int> {
+fn hold() -> H<&Slice Int> {
     let a = [1, 2, 3];
-    H<&Slice[_] Int> { s: slice_range<Int>(array_view(&a), 0usize, 3usize) }
+    H<&Slice Int> { s: slice_range<Int>(array_view(&a), 0usize, 3usize) }
 }
 fn main() -> Int {
     let h = hold();

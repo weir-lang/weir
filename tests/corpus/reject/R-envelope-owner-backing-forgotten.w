@@ -5,14 +5,14 @@
 use std::alloc::{bump_alloc};
 handler Catch for Throw { raise throw(m: Str) { event("caught") } }
 struct G: destruct { n: Int } drop { event("drop") }
-handler Fixed(mut buf: &mut Bytes, mut used: usize) for Alloc { tail alloc(l: Layout) { unsafe { mem_from_ptr(bump_alloc(bytes_storage(&mut *self.buf), &mut self.used, &l), l.size) } } tail free(p: Mem[_]) { discard p } tail resize(p: &mut Mem[_], l: Layout) { () } }
+handler Fixed(mut buf: &mut Slice u8, mut used: usize) for Alloc { tail alloc(l: Layout) { unsafe { mem_from_ptr(bump_alloc(bytes_storage(&mut *self.buf), &mut self.used, &l), l.size) } } tail free(p: Mem[_]) { discard p } tail resize(p: &mut Mem[_], l: Layout) { () } }
 fn helper(g: fn() -> Unit) -> Unit {
-    let buf = Store { b: bytes_new(64) };
-    with al = Fixed(&mut buf.b, 0usize) {
+    let buf = Store { b: array_repeat(0u8, 64) };
+    with al = Fixed(array_view_mut(&mut buf.b), 0usize) {
         let s = arena[al]();
         forget buf;
         g()
     }
 }
 fn main() -> Unit { with t = Catch { helper(|| -> Unit { t.throw("x") }) } }
-struct Store: forget { b: Bytes[64] }
+struct Store: forget { b: Array[64] u8 }

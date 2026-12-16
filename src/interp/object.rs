@@ -9,8 +9,6 @@ pub(super) enum Root {
     Cell(Id),
     Obj(Id),
     Inst(Id),
-    /// A byte range `(object, offset, length)` of a `Bytes` object (decision 389).
-    Span(Id, usize, usize),
     /// Slot `.1` of raw allocation `.0`: a borrow made by `ptr_ref`/`ptr_mut` (WP3.5a).
     Raw(Id, usize),
     /// Slots `.1 .. .1 + .2` of raw allocation `.0`: a view made by `ptr_slice`/`ptr_slice_mut`
@@ -86,8 +84,6 @@ pub(super) enum Slot {
     Inst(Id, usize),
     /// A whole object reached through a `Ref`.
     Whole(Id),
-    /// A byte range of a `Bytes` object; bytes are read and written through the byte built-ins.
-    Span(Id, usize, usize),
     /// Slot `.1` of raw allocation `.0`, initialised (`Raw` slots are checked by `raw_init`).
     Raw(Id, usize),
     /// A raw slice view (`Root::RawSlice`): its range, with no value of its own.
@@ -115,16 +111,40 @@ pub(super) enum ObjKind<'p> {
     Rc(Count),
     /// The storage `alloc_ref` or `gen_new` gives a value that is not a struct.
     Cell,
-    /// The storage of a `Bytes[n]`: its bytes are in `Obj::bytes`, not in `fields`.
-    Bytes,
     /// The box of a `dyn[c]` closure: field 0 is the closure, whose environment holds its
     /// captures by value; the rest are the boxes it captured, which destroying it destroys.
     Dyn,
-    /// An inline array `Array[n] T` (R-Array): its `n` elements are its fields, in index order,
-    /// each of layout `(.0, .1)`, `T`'s (`Index::layout`) as the check recorded `T` where the
-    /// array is made (`Index::array_elem`), since a run knows no expression's type.
-    Array(usize, usize),
+    /// An inline array `Array[n] T` (R-Array): its `n` elements in index order, each of layout
+    /// `(.0, .1)`, `T`'s (`Index::layout`) as the check recorded `T` where the array is made
+    /// (`Index::array_elem`), since a run knows no expression's type; held as `.2` says.
+    Array(usize, usize, Store),
 }
+
+/// How an array holds its elements (R-Array; decision 12554): an `Array[n] u8` as its bytes, in
+/// `Obj::bytes`, every other as values, its `fields`. Which is representation only: an element
+/// reads as the same value either way (`Obj::elem`), and a store that cannot hold a write turns
+/// into values (`Obj::set_elem`). A copy, the byte built-ins, a whole access, `simd_from_array`
+/// and a frozen constant read a byte store's bytes at once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Store {
+    Fields,
+    Bytes,
+}
+
+impl Store {
+    /// The store of an array of element type `t`: bytes for `u8`.
+    pub(super) fn of(t: &Ty) -> Store {
+        match t {
+            Ty::Fixed(IntTy::U8) => Store::Bytes,
+            _ => Store::Fields,
+        }
+    }
+}
+
+/// The value a `u8` element held as a byte lends (`Obj::elem`): byte `b`'s `Value::Fixed`.
+static BYTE_VALS: std::sync::LazyLock<[Value<'static>; 256]> = std::sync::LazyLock::new(|| {
+    std::array::from_fn(|b| Value::Fixed(crate::syntax::IntTy::U8, b as i128))
+});
 
 impl<'p> ObjKind<'p> {
     /// The type name steps and messages show.
@@ -135,7 +155,6 @@ impl<'p> ObjKind<'p> {
             ObjKind::Rc(Count::Plain) => "<rc>",
             ObjKind::Rc(Count::Atomic) => "<arc>",
             ObjKind::Cell => "<cell>",
-            ObjKind::Bytes => "Bytes",
             ObjKind::Dyn => "<dyn>",
             ObjKind::Array(..) => "Array",
         }
@@ -172,7 +191,7 @@ pub(super) struct Obj<'p> {
     pub(super) released: race::Clock,
     /// Creator thread of non-portable state (migration monitor).
     pub(super) thread: Option<Thread>,
-    /// The bytes of a `Bytes` object (decision 389); empty for every other kind.
+    /// An array's elements held as bytes (`Store::Bytes`); empty for every other object.
     pub(super) bytes: Vec<u8>,
     /// What its contents count against `MAX_MEMORY` until they are freed.
     pub(super) charged: usize,
@@ -185,6 +204,10 @@ pub(super) struct Obj<'p> {
     /// it whole through a shared borrow checks; and of each field, by index, once one is written.
     pub(super) inner: u64,
     pub(super) stamps: Vec<u64>,
+    /// The latest write inside it when a shared borrow below it whole (an element's, a view's)
+    /// was first made: until then an array's element stamps stay unrecorded, each read as its
+    /// `inner`, and those unwritten since as this (`M::slot_stamp`).
+    pub(super) lent: Option<u64>,
 }
 
 impl<'p> Obj<'p> {
@@ -214,7 +237,50 @@ impl<'p> Obj<'p> {
             serial,
             inner: 0,
             stamps: Vec::new(),
+            lent: None,
         }
+    }
+
+    /// The number of its fields, or of an array's elements.
+    pub(super) fn arity(&self) -> usize {
+        match self.kind {
+            ObjKind::Array(_, _, Store::Bytes) => self.bytes.len(),
+            _ => self.fields.len(),
+        }
+    }
+
+    /// Field `i`, or element `i` of an array, if initialised: a byte held in the store lends
+    /// the canonical value of that byte.
+    pub(super) fn elem(&self, i: usize) -> Option<&Value<'p>> {
+        match self.kind {
+            ObjKind::Array(_, _, Store::Bytes) => {
+                self.bytes.get(i).map(|&b| &BYTE_VALS[b as usize])
+            }
+            _ => self.fields.get(i).and_then(Option::as_ref),
+        }
+    }
+
+    /// Sets field or element `i` to `v`, returning what it held. A byte store holds a `u8` (an
+    /// unsuffixed literal's `Int` among them); anything else (an element left uninitialised by
+    /// `destroy_raw`, or a raw write of another type through a view) turns it into values first,
+    /// so what the store holds is only ever how it is held.
+    pub(super) fn set_elem(&mut self, i: usize, v: Option<Value<'p>>) -> Option<Value<'p>> {
+        let ObjKind::Array(size, align, Store::Bytes) = self.kind else {
+            return std::mem::replace(&mut self.fields[i], v);
+        };
+        let b = match v {
+            Some(Value::Fixed(IntTy::U8, b)) => b as u8,
+            Some(Value::Int(b)) if (0..=255).contains(&b) => b as u8,
+            _ => {
+                self.fields = (self.bytes.drain(..))
+                    .map(|b| Some(BYTE_VALS[b as usize].clone()))
+                    .collect();
+                self.kind = ObjKind::Array(size, align, Store::Fields);
+                return std::mem::replace(&mut self.fields[i], v);
+            }
+        };
+        let old = std::mem::replace(&mut self.bytes[i], b);
+        Some(Value::Fixed(IntTy::U8, i128::from(old)))
     }
 
     /// The monitor a stale access reports, once its storage ended (`mark_ended`).
@@ -288,18 +354,6 @@ impl<'p> Obj<'p> {
             }
         }
         last
-    }
-
-    /// A `Bytes` object's `n` bytes, zeroed, charged against `MAX_MEMORY`.
-    pub(super) fn zeroed(&mut self, n: usize) {
-        self.bytes = vec![0; n];
-        self.charged += n;
-    }
-
-    /// A `Bytes` object's bytes `b`, charged against `MAX_MEMORY`.
-    pub(super) fn filled(&mut self, b: Vec<u8>) {
-        self.charged += b.len();
-        self.bytes = b;
     }
 
     /// Its contents are freed: its fields, whose values die with it, taken out, and what they
@@ -772,7 +826,16 @@ mod tests {
     /// keeps its slot; the suites the mutation pass runs did not tell these apart (decision 10401).
     #[test]
     fn only_an_inline_object_is_reusable() {
-        let array = || Obj::new(ObjKind::Array(8, 8), Vec::new(), Vec::new(), None, 0, 0);
+        let array = || {
+            Obj::new(
+                ObjKind::Array(8, 8, Store::Fields),
+                Vec::new(),
+                Vec::new(),
+                None,
+                0,
+                0,
+            )
+        };
         let st = Lease {
             block: 1,
             off: 0,

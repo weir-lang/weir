@@ -6,13 +6,13 @@
 effect Disk {
     tail op waker() -> Waker;
     once op cwd(w: Waker) -> Result<Fd, Int>;
-    once op open(w: Waker, dir: &Fd, path: &Bytes, flags: Int) -> Result<Fd, Int>;
+    once op open(w: Waker, dir: &Fd, path: &Slice u8, flags: Int) -> Result<Fd, Int>;
     linear op close(w: Waker, fd: Fd) -> Result<Unit, Int>;
 }
 handler Tree[lb: Loopback](s: Slots[Unit, once]) for Disk shared strict cross {
     tail waker() { slot_new(self.s) }
     once cwd(w: Waker) cont k { slot_submit[lb](self.s, w, k, op_cwd()) }
-    once open(w: Waker, dir: &Fd, path: &Bytes, flags: Int) cont k { slot_submit[lb](self.s, w, k, op_openat(dir, path, flags)) }
+    once open(w: Waker, dir: &Fd, path: &Slice u8, flags: Int) cont k { slot_submit[lb](self.s, w, k, op_openat(dir, path, flags)) }
     linear close(w: Waker, fd: Fd) cont k { slot_submit[lb](self.s, w, k, op_close(fd)) }
     finally {
         loop {
@@ -32,13 +32,13 @@ handler Tree[lb: Loopback](s: Slots[Unit, once]) for Disk shared strict cross {
 }
 // --- case ---
 fn main[lb: Loopback, al: Alloc, p: Panic]() -> Int {
-    let name: Bytes[1] = bytes_new(1);
-    put_str[p](&mut name, 0, "f");
+    let name: Array[1] u8 = array_repeat(0u8, 1);
+    put_str[p](array_view_mut(&mut name), 0, "f");
     let out = atomic(0);
     with t = Tree[lb](slots[al]()) {
         match t.cwd(t.waker()) {
             Ok(d) => {
-                let opened = t.open(t.waker(), &d, &name, 7) on_abort { t.close(t.waker(), d); () };
+                let opened = t.open(t.waker(), &d, array_view(&name), 7) on_abort { t.close(t.waker(), d); () };
                 match opened {
                     Ok(f) => {
                         let n = disk_lose[lb](&f, { t.close(t.waker(), f); 0 });

@@ -11,7 +11,7 @@ use super::in_slice;
 /// len is <n> but the index is <i>" at <site>` (`array_traps.w`, decisions 4441–4442);
 /// destruction in index order, of an array alone, in a field, a box, an enum
 /// payload and a generic instance, and an array of boxes freed (`array_drops.w`); arrays of
-/// arrays copied, replaced and returned by value, and a `u8` array viewed as `&Bytes`
+/// arrays copied, replaced and returned by value, and a `u8` array viewed as `&Slice u8`
 /// (`array_nest.w`); an array live across a suspension and an array whose glue suspends
 /// (`array_suspend.w`).
 #[test]

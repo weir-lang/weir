@@ -1,15 +1,15 @@
 // corpus.md §5.K.42 A-memory-reclaimed-near-limit ✅ with less than 1 MiB below the memory limit, storage that ends returns its count: a released arena's objects, a removed and closed file's bytes, a freed raw allocation, a closed connection's unread bytes and received bytes
 // (kills `src/interp/region.rs:232:36: replace == with != in M<'a, 'p, 't>::finish_release`, `src/interp/device.rs:405:42: replace -= with += in M<'a, 'p, 't>::close_fd`, `src/interp/raw.rs:141:18: replace -= with += in M<'a, 'p, 't>::free_raw`, `src/interp/device.rs:395:26: replace -= with += in M<'a, 'p, 't>::close_fd`, `src/interp/device.rs:422:18: replace -= with += in M<'a, 'p, 't>::recv`) Decision 569: 253½ MiB stay live in `a`, with a 1 MiB buffer beside them, so each step below (1 MiB held, then returned) peaks under the 2^28-byte limit by about 0.5 MiB. A mutant that keeps or adds the count where storage ends leaves 1 MiB more live, and the next step exhausts the memory limit. Value 1 + 1 + 1.
 //~ OUTCOME value 3
-struct Big: forget { b: Bytes[1048576] }
-struct Half: forget { b: Bytes[524288] }
-fn conn[sy: Sys](buf: &mut Bytes[1048576], take: Bool) -> Int {
+struct Big: forget { b: Array[1048576] u8 }
+struct Half: forget { b: Array[524288] u8 }
+fn conn[sy: Sys](buf: &mut Array[1048576] u8, take: Bool) -> Int {
     match sys_run[sy](op_listen(0x7f000001u32, 8080u16, 4)) {
         Ok(l) => match sys_run[sy](op_connect(0x7f000001u32, 8080u16)) {
             Ok(cl) => match sys_run[sy](op_accept(&l)) {
                 Ok(sv) => {
-                    let s = sys_run[sy](op_send(&cl, buf));
-                    if take { let r = sys_run[sy](op_recv(&sv, buf)); () } else { () };
+                    let s = sys_run[sy](op_send(&cl, array_view(&*buf)));
+                    if take { let r = sys_run[sy](op_recv(&sv, array_view_mut(buf))); () } else { () };
                     sys_run[sy](op_close(sv));
                     sys_run[sy](op_close(cl));
                     sys_run[sy](op_close(l));
@@ -27,24 +27,24 @@ fn main[al: Alloc, fr: Free, sy: Sys]() -> Int {
     let i = 0;
     loop {
         if i == 253 { break } else { () };
-        let r = alloc_ref(a, Big { b: bytes_new(1048576) });
+        let r = alloc_ref(a, Big { b: array_repeat(0u8, 1048576) });
         i = i +% 1;
     };
-    let h = alloc_ref(a, Half { b: bytes_new(524288) });
-    let buf: Bytes[1048576] = bytes_new(1048576);
+    let h = alloc_ref(a, Half { b: array_repeat(0u8, 524288) });
+    let buf: Array[1048576] u8 = array_repeat(0u8, 1048576);
     {
         let a2 = arena[al]();
-        let r = alloc_ref(a2, Big { b: bytes_new(1048576) });
+        let r = alloc_ref(a2, Big { b: array_repeat(0u8, 1048576) });
     };
-    let one: Bytes[1] = bytes_new(1);
-    let name: Bytes[1] = bytes_new(1);
-    let named = byte_put(&mut name, 0, 102u8);
+    let one: Array[1] u8 = array_repeat(0u8, 1);
+    let name: Array[1] u8 = array_repeat(0u8, 1);
+    let named = byte_put(array_view_mut(&mut name), 0, 102u8);
     let w = match sys_run[sy](op_cwd()) {
         Ok(d) => {
-            let w = match sys_run[sy](op_openat(&d, &name, 15)) {
+            let w = match sys_run[sy](op_openat(&d, array_view(&name), 15)) {
                 Ok(fd) => {
-                    let r = sys_run[sy](op_write_at(&fd, &one, 1048575usize));
-                    let x = sys_run[sy](op_removeat(&d, &name));
+                    let r = sys_run[sy](op_write_at(&fd, array_view(&one), 1048575usize));
+                    let x = sys_run[sy](op_removeat(&d, array_view(&name)));
                     sys_run[sy](op_close(fd));
                     1
                 },

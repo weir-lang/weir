@@ -6,16 +6,16 @@ fn code(r: Result<usize, Int>) -> Int {
     match r { Ok(n) => 0, Err(e) => e }
 }
 fn main[en: Env, ex: Exit, p: Panic]() -> Int {
-    let b: Bytes[4] = bytes_new(4);
-    let var: Bytes[4] = bytes_new(4);
-    put_str[p](&mut var, 0, "HOME");
-    let bad: Bytes[3] = bytes_new(3);
-    put_str[p](&mut bad, 0, "A=B");
-    if code(en.arg(0usize, &mut b)) == 2 { event("no argument") } else { event("wrong") };
-    if code(en.var(&var, &mut b)) == 2 { event("no variable") } else { event("wrong") };
-    if code(en.var(&bad, &mut b)) == 22 { event("bad name: EINVAL") } else { event("wrong") };
-    if code(en.var_at(0usize, &mut b)) == 2 { event("no listed variable") } else { event("wrong") };
-    if code(en.program(&mut b)) == 2 { event("no program name") } else { event("wrong") };
+    let b: Array[4] u8 = array_repeat(0u8, 4);
+    let var: Array[4] u8 = array_repeat(0u8, 4);
+    put_str[p](array_view_mut(&mut var), 0, "HOME");
+    let bad: Array[3] u8 = array_repeat(0u8, 3);
+    put_str[p](array_view_mut(&mut bad), 0, "A=B");
+    if code(en.arg(0usize, array_view_mut(&mut b))) == 2 { event("no argument") } else { event("wrong") };
+    if code(en.var(array_view(&var), array_view_mut(&mut b))) == 2 { event("no variable") } else { event("wrong") };
+    if code(en.var(array_view(&bad), array_view_mut(&mut b))) == 22 { event("bad name: EINVAL") } else { event("wrong") };
+    if code(en.var_at(0usize, array_view_mut(&mut b))) == 2 { event("no listed variable") } else { event("wrong") };
+    if code(en.program(array_view_mut(&mut b))) == 2 { event("no program name") } else { event("wrong") };
     { ex.exit(3u8) } on_abort { event("guard") };
     event("after");
     0

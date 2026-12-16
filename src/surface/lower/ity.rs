@@ -84,7 +84,8 @@ pub enum ITy {
     RRef(IRegion, Box<ITy>),
     Ptr(IRegion, Box<ITy>),
     Mem(IRegion),
-    Slice(IRegion, Box<ITy>),
+    /// `[T]`, unsized and region-free: where it lives is its borrow's origins.
+    Slice(Box<ITy>),
     Gen(IRegion, Box<ITy>),
     Rc(Count, IRegion, Box<ITy>),
     Cont(Box<ITy>, Kind),
@@ -113,13 +114,11 @@ pub enum ITy {
     Param(String),
     Fixed(IntTy),
     Float(FloatTy),
-    /// A literal length, or a `const` one by its Core W name (whose value lowering does not
-    /// know, so `n` is 0: lengths are the checker's to compare).
-    Bytes(Option<Len>),
     /// `Simd[n] T`, `Mask[n] T`: their lanes are written, so they hold no variable.
     Simd(Len, Lane),
     Mask(Len, Lane),
-    /// `[T; N]` for `T` not `u8`: Core W `Array[n] T` (R-Array).
+    /// `[T; N]`: Core W `Array[n] T` (R-Array). A `const` length goes by its Core W name, its
+    /// value the checker's to compare.
     Array(Len, Box<ITy>),
 }
 
@@ -142,7 +141,6 @@ macro_rules! leaf_ity {
             | ITy::Param(_)
             | ITy::Fixed(_)
             | ITy::Float(_)
-            | ITy::Bytes(_)
             | ITy::Simd(..)
             | ITy::Mask(..)
     };
@@ -157,6 +155,26 @@ impl ITy {
     /// The prelude's `Result<t, e>`.
     pub fn result(t: ITy, e: ITy) -> ITy {
         ITy::Named("Result".into(), None, vec![t, e])
+    }
+
+    /// `[u8]`, the unsized byte view.
+    pub fn u8_slice() -> ITy {
+        ITy::Slice(Box::new(ITy::Fixed(IntTy::U8)))
+    }
+
+    /// `&[u8]` or `&mut [u8]`, with no declared origins.
+    pub fn byte_view(m: Mutability) -> ITy {
+        ITy::Borrow(m, Box::new(ITy::u8_slice()), None)
+    }
+
+    /// Whether this is `u8`.
+    pub fn is_u8(&self) -> bool {
+        matches!(self, ITy::Fixed(IntTy::U8))
+    }
+
+    /// Whether this is a borrow of `[u8]` of mutability `m`, whatever its origins.
+    pub fn is_byte_view(&self, m: Mutability) -> bool {
+        matches!(self, ITy::Borrow(bm, t, _) if *bm == m && matches!(&**t, ITy::Slice(e) if e.is_u8()))
     }
 
     pub fn from_ty(ty: &Ty) -> Self {
@@ -178,7 +196,7 @@ impl ITy {
             Ty::RRef(r, t) => ITy::RRef(IRegion::Named(r.clone()), Box::new(ITy::from_ty(t))),
             Ty::Ptr(r, t) => ITy::Ptr(IRegion::Named(r.clone()), Box::new(ITy::from_ty(t))),
             Ty::Mem(r) => ITy::Mem(IRegion::Named(r.clone())),
-            Ty::Slice(r, t) => ITy::Slice(IRegion::Named(r.clone()), Box::new(ITy::from_ty(t))),
+            Ty::Slice(t) => ITy::Slice(Box::new(ITy::from_ty(t))),
             Ty::Gen(r, t) => ITy::Gen(IRegion::Named(r.clone()), Box::new(ITy::from_ty(t))),
             Ty::Rc(c, r, t) => ITy::Rc(*c, IRegion::Named(r.clone()), Box::new(ITy::from_ty(t))),
             Ty::Cont(t, k) => ITy::Cont(Box::new(ITy::from_ty(t)), *k),
@@ -213,7 +231,6 @@ impl ITy {
             Ty::Simd(n, l) => ITy::Simd(n.clone(), *l),
             Ty::Array(n, t) => ITy::Array(n.clone(), Box::new(ITy::from_ty(t))),
             Ty::Mask(n, l) => ITy::Mask(n.clone(), *l),
-            Ty::Bytes(n) => ITy::Bytes(n.clone()),
         }
     }
 
@@ -245,7 +262,6 @@ impl ITy {
             ITy::Param(n) => Ty::Param(n.clone()),
             ITy::Fixed(it) => Ty::Fixed(*it),
             ITy::Float(ft) => Ty::Float(*ft),
-            ITy::Bytes(n) => Ty::Bytes(n.clone()),
             ITy::Simd(n, l) => Ty::Simd(n.clone(), *l),
             ITy::Mask(n, l) => Ty::Mask(n.clone(), *l),
             ITy::Named(n, h, args) => Ty::Named(
@@ -257,7 +273,7 @@ impl ITy {
             ITy::RRef(r, inner) => Ty::RRef(reg(r), boxed(inner)?),
             ITy::Ptr(r, inner) => Ty::Ptr(reg(r), boxed(inner)?),
             ITy::Mem(r) => Ty::Mem(reg(r)),
-            ITy::Slice(r, inner) => Ty::Slice(reg(r), boxed(inner)?),
+            ITy::Slice(inner) => Ty::Slice(boxed(inner)?),
             ITy::Gen(r, inner) => Ty::Gen(reg(r), boxed(inner)?),
             ITy::Borrow(m, inner, origs) => Ty::Borrow(*m, boxed(inner)?, origs.clone()),
             ITy::Rc(c, r, inner) => Ty::Rc(*c, reg(r), boxed(inner)?),
@@ -306,7 +322,7 @@ impl ITy {
             ITy::Boxed(_, inner)
             | ITy::RRef(_, inner)
             | ITy::Ptr(_, inner)
-            | ITy::Slice(_, inner)
+            | ITy::Slice(inner)
             | ITy::Gen(_, inner)
             | ITy::Borrow(_, inner, _)
             | ITy::Rc(_, _, inner)
@@ -345,7 +361,7 @@ impl ITy {
             ITy::RRef(r, t) => ITy::RRef(reg(r), boxed(t)),
             ITy::Ptr(r, t) => ITy::Ptr(reg(r), boxed(t)),
             ITy::Mem(r) => ITy::Mem(reg(r)),
-            ITy::Slice(r, t) => ITy::Slice(reg(r), boxed(t)),
+            ITy::Slice(t) => ITy::Slice(boxed(t)),
             ITy::Gen(r, t) => ITy::Gen(reg(r), boxed(t)),
             ITy::Borrow(m, t, origs) => ITy::Borrow(*m, boxed(t), origs.clone()),
             ITy::Rc(c, r, t) => ITy::Rc(*c, reg(r), boxed(t)),

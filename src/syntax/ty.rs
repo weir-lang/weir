@@ -134,9 +134,8 @@ pub enum Ty {
     /// 653); `linear` and portable, consumed by `free` or `mem_into_ptr`, a pointer at
     /// run time.
     Mem(String),
-    /// `Slice[r] T`: `n` consecutive elements of region `r`'s storage; unsized, written only
-    /// behind `&` or `&mut`, a fat borrow of element pointer and length (decision 429).
-    Slice(String, Box<Ty>),
+    /// Origins on the borrow identify the storage; only the element can name a region.
+    Slice(Box<Ty>),
     /// `Gen[r] T`: generation-checked pool handle; dereferencing performs `get⟨r⟩` and `panic`.
     Gen(String, Box<Ty>),
     /// `Rc[r] T` or `Arc[r] T`: a reference-counted cell in region `r`, allocated and freed
@@ -198,9 +197,6 @@ pub enum Ty {
     Fixed(IntTy),
     /// IEEE 754 binary32 and binary64 (`f32`, `f64`; systems.md §1.7).
     Float(FloatTy),
-    /// `Bytes[n]`: an inline byte array of length `n`, `copy` and portable (R-Bytes); `Bytes`
-    /// alone is the unsized byte sequence, written only behind `&` or `&mut`.
-    Bytes(Option<Len>),
     /// `Simd[n] T`: `n` lanes of fixed-width integer or float type `T`, each operation per lane
     /// the scalar one (systems.md §18, design decision 71).
     Simd(Len, Lane),
@@ -490,7 +486,7 @@ impl Ty {
             Ty::Boxed(_, t)
             | Ty::RRef(_, t)
             | Ty::Ptr(_, t)
-            | Ty::Slice(_, t)
+            | Ty::Slice(t)
             | Ty::Gen(_, t)
             | Ty::Rc(_, _, t)
             | Ty::Borrow(_, t, _)
@@ -518,7 +514,6 @@ impl Ty {
             | Ty::Group
             | Ty::Mem(_)
             | Ty::Atomic(_)
-            | Ty::Bytes(_)
             | Ty::Mutex(_)
             | Ty::Slots(..)
             | Ty::NewSlots
@@ -529,12 +524,7 @@ impl Ty {
     /// Regions mentioned anywhere in the type.
     pub fn regions(&self, out: &mut Vec<String>) {
         match self {
-            Ty::Boxed(r, t)
-            | Ty::RRef(r, t)
-            | Ty::Ptr(r, t)
-            | Ty::Slice(r, t)
-            | Ty::Gen(r, t)
-            | Ty::Rc(_, r, t) => {
+            Ty::Boxed(r, t) | Ty::RRef(r, t) | Ty::Ptr(r, t) | Ty::Gen(r, t) | Ty::Rc(_, r, t) => {
                 out.push(r.clone());
                 t.regions(out);
             }
@@ -548,6 +538,7 @@ impl Ty {
             | Ty::Cont(t, _)
             | Ty::Queue(t, _)
             | Ty::Slots(t, _)
+            | Ty::Slice(t)
             | Ty::Array(_, t) => t.regions(out),
             Ty::Mem(r) => out.push(r.clone()),
             // A `fn` type's binders are its own; a box's region is outside them.
@@ -576,10 +567,9 @@ impl Ty {
             scalar_ty!() | Ty::Param(_) => {}
         }
     }
-    /// How many times the type names `foreign` as a `Ptr`'s or a `Slice`'s region, the one
-    /// place it may (systems.md §3.4).
+    /// How many raw pointers name `foreign` (systems.md §3.4).
     pub fn foreign_pointers(&self) -> usize {
-        let own = matches!(self, Ty::Ptr(r, _) | Ty::Slice(r, _) if r == FOREIGN_REGION);
+        let own = matches!(self, Ty::Ptr(r, _) if r == FOREIGN_REGION);
         usize::from(own) + self.children().map(Ty::foreign_pointers).sum::<usize>()
     }
     /// The regions a value of this type holds storage in itself: each pointer's, home's and
@@ -605,7 +595,6 @@ impl Ty {
             Ty::Boxed(r, _)
             | Ty::RRef(r, _)
             | Ty::Ptr(r, _)
-            | Ty::Slice(r, _)
             | Ty::Gen(r, _)
             | Ty::Rc(_, r, _)
             | Ty::Mem(r)
@@ -658,7 +647,7 @@ impl Ty {
             Ty::RRef(r, t) => Ty::RRef(reg(r), boxed(t)),
             Ty::Ptr(r, t) => Ty::Ptr(reg(r), boxed(t)),
             Ty::Mem(r) => Ty::Mem(reg(r)),
-            Ty::Slice(r, t) => Ty::Slice(reg(r), boxed(t)),
+            Ty::Slice(t) => Ty::Slice(boxed(t)),
             Ty::Gen(r, t) => Ty::Gen(reg(r), boxed(t)),
             Ty::Borrow(m, t, origs) => Ty::Borrow(*m, boxed(t), origs.clone()),
             Ty::Rc(c, r, t) => Ty::Rc(*c, reg(r), boxed(t)),
@@ -765,7 +754,6 @@ impl Ty {
             (Ty::Boxed(..), Ty::Boxed(..))
             | (Ty::RRef(..), Ty::RRef(..))
             | (Ty::Ptr(..), Ty::Ptr(..))
-            | (Ty::Slice(..), Ty::Slice(..))
             | (Ty::Gen(..), Ty::Gen(..))
             | (Ty::Mem(_), Ty::Mem(_)) => true,
             (Ty::Rc(c, ..), Ty::Rc(d, ..)) => c == d,
@@ -812,6 +800,19 @@ impl Ty {
     /// store lands there (R-Store clause 2).
     pub fn writes_through(&self) -> bool {
         matches!(self, Ty::Borrow(Mutability::Mut, ..) | Ty::Ptr(..))
+    }
+
+    pub fn u8_slice() -> Ty {
+        Ty::Slice(Box::new(Ty::Fixed(IntTy::U8)))
+    }
+
+    pub fn byte_view(m: Mutability) -> Ty {
+        Ty::Borrow(m, Box::new(Ty::u8_slice()), None)
+    }
+
+    pub fn is_byte_view(&self, m: Mutability) -> bool {
+        matches!(self, Ty::Borrow(got, t, _) if *got == m
+            && matches!(&**t, Ty::Slice(elem) if **elem == Ty::Fixed(IntTy::U8)))
     }
 
     /// Whether `Atomic[self]` is well formed (R-AtomicOrd clause 1): an integer, `Bool`, or a
@@ -934,7 +935,7 @@ impl Ty {
             Ty::Boxed(_, t) => (&[], P::Boxed, one(t), &[]),
             Ty::RRef(_, t) => (&[], P::RRef, one(t), &[]),
             Ty::Ptr(_, t) => (&[], P::Ptr, one(t), &[]),
-            Ty::Slice(_, t) => (&[], P::Slice, one(t), &[]),
+            Ty::Slice(t) => (&[], P::Slice, one(t), &[]),
             Ty::Array(_, t) => (&[], P::Array, one(t), &[]),
             Ty::Borrow(_, t, _) => (&[], P::Borrow, one(t), &[]),
             Ty::Rc(_, _, t) => (&[], P::Rc, one(t), &[]),
@@ -982,7 +983,7 @@ impl Ty {
             Ty::Boxed(_, t)
             | Ty::RRef(_, t)
             | Ty::Ptr(_, t)
-            | Ty::Slice(_, t)
+            | Ty::Slice(t)
             | Ty::Borrow(_, t, _)
             | Ty::Rc(_, _, t)
             | Ty::Gen(_, t)
@@ -1014,11 +1015,12 @@ impl Ty {
             (Ty::Boxed(r, _), Ty::Boxed(q, _))
             | (Ty::RRef(r, _), Ty::RRef(q, _))
             | (Ty::Ptr(r, _), Ty::Ptr(q, _))
-            | (Ty::Slice(r, _), Ty::Slice(q, _))
             | (Ty::Gen(r, _), Ty::Gen(q, _)) => r == q,
             (Ty::Rc(c, r, _), Ty::Rc(d, q, _)) => c == d && r == q,
             (Ty::Borrow(m, ..), Ty::Borrow(n, ..)) => m == n,
-            (Ty::Atomic(_), Ty::Atomic(_)) | (Ty::Mutex(_), Ty::Mutex(_)) => true,
+            (Ty::Atomic(_), Ty::Atomic(_))
+            | (Ty::Mutex(_), Ty::Mutex(_))
+            | (Ty::Slice(_), Ty::Slice(_)) => true,
             (Ty::Cont(_, k), Ty::Cont(_, l))
             | (Ty::Queue(_, k), Ty::Queue(_, l))
             | (Ty::Slots(_, k), Ty::Slots(_, l)) => k == l,
@@ -1235,7 +1237,7 @@ impl fmt::Display for Ty {
             Ty::RRef(r, t) => write!(f, "Ref[{r}] {t}"),
             Ty::Ptr(r, t) => write!(f, "Ptr[{r}] {t}"),
             Ty::Mem(r) => write!(f, "Mem[{r}]"),
-            Ty::Slice(r, t) => write!(f, "Slice[{r}] {t}"),
+            Ty::Slice(t) => write!(f, "Slice {t}"),
             Ty::Gen(r, t) => write!(f, "Gen[{r}] {t}"),
             Ty::Rc(c, r, t) => write!(f, "{}[{r}] {t}", c.type_name()),
             Ty::Cont(t, k) => write!(f, "Cont[{t}, {k}]"),
@@ -1245,8 +1247,6 @@ impl fmt::Display for Ty {
             Ty::Fd => f.write_str("Fd"),
             Ty::Group => f.write_str("Group"),
             Ty::Atomic(t) => write!(f, "Atomic[{t}]"),
-            Ty::Bytes(Some(n)) => write!(f, "Bytes[{n}]"),
-            Ty::Bytes(None) => f.write_str("Bytes"),
             Ty::Simd(n, lane) => write!(f, "Simd[{n}] {}", lane.name()),
             Ty::Mask(n, lane) => write!(f, "Mask[{n}] {}", lane.name()),
             Ty::Array(n, t) => write!(f, "Array[{n}] {t}"),
@@ -1354,12 +1354,12 @@ fn surface_fmt(ty: &Ty, spelling: Spelling, f: &mut fmt::Formatter<'_>) -> fmt::
             }
             f.write_str(&s(t))
         }
-        Ty::RRef(r, t) | Ty::Ptr(r, t) | Ty::Gen(r, t) | Ty::Slice(r, t) => {
+        Ty::Slice(t) => write!(f, "[{}]", s(t)),
+        Ty::RRef(r, t) | Ty::Ptr(r, t) | Ty::Gen(r, t) => {
             let head = match ty {
                 Ty::RRef(..) => "Ref",
                 Ty::Ptr(..) => "Ptr",
-                Ty::Gen(..) => "Gen",
-                _ => "Slice",
+                _ => "Gen",
             };
             write!(f, "{head}<{}>", s(t))?;
             region(f, r)
@@ -1379,8 +1379,6 @@ fn surface_fmt(ty: &Ty, spelling: Spelling, f: &mut fmt::Formatter<'_>) -> fmt::
         Ty::NewSlots => f.write_str("Slots<_, _>"),
         Ty::Atomic(t) => write!(f, "Atomic<{}>", s(t)),
         Ty::Mutex(t) => write!(f, "Mutex<{}>", s(t)),
-        Ty::Bytes(Some(n)) => write!(f, "[u8; {n}]"),
-        Ty::Bytes(None) => f.write_str("[u8]"),
         Ty::Array(n, t) => write!(f, "[{}; {n}]", s(t)),
         Ty::Simd(n, lane) => write!(f, "Simd<{}, {n}>", lane.name()),
         Ty::Mask(n, lane) => write!(f, "Mask<{}, {n}>", lane.name()),

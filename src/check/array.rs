@@ -23,7 +23,7 @@ impl<'p> Checker<'p> {
     }
 
     /// `array_repeat(x, n)`: `n` copies of `x`, so `x`'s type is `copy`; `n` is a literal or a
-    /// `usize` `const`, so the type is known (as `bytes_new`'s, W-Const clause 3). The copies
+    /// `usize` `const`, so the type is known (W-Const clause 3). The copies
     /// borrow what `x` does.
     fn check_array_repeat(&mut self, ctx: &mut Ctx, flow: &mut Flow, s: &BuiltinSite) -> ExprInfo {
         let &BuiltinSite {
@@ -188,7 +188,7 @@ impl<'p> Checker<'p> {
     }
 
     /// `array_view(a)` and `array_view_mut(a)`: the `n` elements of the array `a` borrows as a
-    /// `&Slice[_] T` (`&mut` for `array_view_mut`), with `a`'s origins and length `n`, so the
+    /// `&Slice T` (`&mut` for `array_view_mut`), with `a`'s origins and length `n`, so the
     /// `Slice` functions (`std::slice`) and `simd_load` read them.
     fn check_array_view(
         &mut self,
@@ -204,10 +204,7 @@ impl<'p> Checker<'p> {
         let info = ops.infos.swap_remove(0);
         let m = Mutability::of(op.writes());
         let ret = match self.array_operand(name, op.writes(), &info.ty, args[0].span) {
-            Some(t) => {
-                let view = Ty::Slice(self.ambient_reg().to_string(), Box::new(t));
-                Ty::Borrow(m, Box::new(view), None)
-            }
+            Some(t) => Ty::Borrow(m, Box::new(Ty::Slice(Box::new(t))), None),
             None => Ty::Error,
         };
         ExprInfo::new(ret, ops.eff).with_origins(info.origins)

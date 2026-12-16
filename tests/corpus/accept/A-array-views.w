@@ -1,7 +1,7 @@
-// corpus.md §5.W.25 A-array-views ✅ R-Array: `array_view(&a)` and `array_view_mut(&mut a)` are `&Slice[_] T` views of the elements, so `std::slice`'s functions and `simd_load` take them (decision 4350)
+// corpus.md §5.W.25 A-array-views ✅ R-Array: `array_view(&a)` and `array_view_mut(&mut a)` are `&Slice T` views of the elements, so `std::slice`'s functions and `simd_load` take them (decision 4350)
 // Over `[1, 2, 3, 4]`: `get_checked` of element 2 (3), the range `1..3` summed (5), the iterator's sum (10), a four-lane load summed (10), and element 3 written through `get_mut` of the mutable view (40). Value 68.
 //~ OUTCOME value 68
-use std::slice::{get_checked as slice_get_checked, get as slice_get, range as slice_range, get_mut as slice_get_mut, iter as slice_iter, SliceIter};
+use std::slice::{index_checked as slice_get_checked, index as slice_get, range as slice_range, index_mut as slice_get_mut, iter as slice_iter, SliceIter};
 use std::iter::{Iterator};
 fn main[p: Panic]() -> Int {
     let a = [1i32, 2i32, 3i32, 4i32];

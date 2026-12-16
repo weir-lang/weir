@@ -3,13 +3,13 @@
 //~ OUTCOME value 0
 use std::alloc::{bump_alloc};
 fn main() -> Int {
-    with al = Fixed(bytes_new(4096), 0usize) {
+    with al = Fixed(array_repeat(0u8, 4096), 0usize) {
         let a = arena[al]();
         with a { let r = rc[a.alloc](5); destroy r; };
         0
     }
 }
-handler Fixed(mut buf: Bytes[4096], mut used: usize) for Alloc {
+handler Fixed(mut buf: Array[4096] u8, mut used: usize) for Alloc {
     tail alloc(l: Layout) {
         let p = &mut self.buf;
         unsafe {

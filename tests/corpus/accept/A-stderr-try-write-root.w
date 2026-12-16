@@ -4,11 +4,11 @@
 //~ TRACE stderr:, stderr:hi
 fn main[e: Stderr]() -> Int {
     e.write("");
-    let b = bytes_new(2);
-    byte_put(&mut b, 0usize, 104u8);
-    byte_put(&mut b, 1usize, 105u8);
-    let z = bytes_new(0);
-    let x = match e.try_write(&b) { Ok(_) => 1, Err(_) => 0 };
-    let y = match e.try_write(&z) { Ok(_) => 1, Err(_) => 0 };
+    let b = array_repeat(0u8, 2);
+    byte_put(array_view_mut(&mut b), 0usize, 104u8);
+    byte_put(array_view_mut(&mut b), 1usize, 105u8);
+    let z = array_repeat(0u8, 0);
+    let x = match e.try_write(array_view(&b)) { Ok(_) => 1, Err(_) => 0 };
+    let y = match e.try_write(array_view(&z)) { Ok(_) => 1, Err(_) => 0 };
     x +% y
 }

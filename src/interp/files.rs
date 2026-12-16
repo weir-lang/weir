@@ -477,7 +477,7 @@ fn with_slash(p: PathBuf, slash: bool) -> PathBuf {
 }
 
 impl<'a, 'p, 't> M<'a, 'p, 't> {
-    /// The bytes of a `&Bytes` path operand, which the device reads at once.
+    /// The bytes of a `&Slice u8` path operand, which the device reads at once.
     fn path_arg(&mut self, v: &Value<'p>) -> R<Vec<u8>> {
         let (_, src, off, len) = self.span_arg(v)?;
         self.read_span(src, off, len)
@@ -924,7 +924,8 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         };
         match bytes {
             Ok(b) => {
-                of.snapshot = Some(self.new_snapshot(b));
+                // Its maker paid for the copy; it counts its length against `MAX_MEMORY`.
+                of.snapshot = Some(self.byte_array(b, true));
                 Ok(Ok(Desc::File(of)))
             }
             Err(e) => {
@@ -1204,7 +1205,8 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             Err(e) => return Ok(Err(e)),
         };
         let at = usize::try_from(at).unwrap_or(usize::MAX);
-        let (o, boff, cap) = self.span_mut_arg(&args[1])?;
+        let to = self.span_mut_arg(&args[1])?;
+        let cap = to.2;
         let mut out = Vec::new();
         let mut count = 0;
         for (name, kind) in entries.iter().skip(at) {
@@ -1220,7 +1222,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             return Ok(Err(ERANGE));
         }
         self.pay_bytes(out.len())?;
-        self.write_span(o, boff, &out)?;
+        self.device_write(to, &out)?;
         Ok(Ok(bytes::usize_val(count)))
     }
 

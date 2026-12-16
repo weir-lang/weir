@@ -192,8 +192,8 @@ handler Metrics[l: Lock](frames: Atomic[Int], hits: Atomic[Int], misses: Atomic[
 // A frame is four bytes: op, key, then the u16 value, low byte first. A client writes its
 // frames into a buffer and sends them in one `send`, then closes. The server's `recv` takes
 // them from the device loan and `frame_at` parses them: the bytes on the wire are the frames.
-fn put(b: &mut Bytes, i: usize, v: u8) -> Unit { let _ = byte_put(b, i, v); }
-fn request(port: u16, b: &mut Bytes) -> usize {
+fn put(b: &mut Slice u8, i: usize, v: u8) -> Unit { let _ = byte_put(b, i, v); }
+fn request(port: u16, b: &mut Slice u8) -> usize {
     if port == PORT_1 {
         put(b, 0, 1); put(b, 1, 1); put(b, 2, 3); put(b, 3, 0);     // PUT 1 = 3
         put(b, 4, 1); put(b, 5, 2); put(b, 6, 7); put(b, 7, 0);     // PUT 2 = 7
@@ -210,7 +210,7 @@ fn request(port: u16, b: &mut Bytes) -> usize {
     }
 }
 // The frame at byte `at`, if its four bytes were all received (`n` bytes so far).
-fn frame_at[p: Panic](b: &Bytes, n: usize, at: usize) -> Option<Frame> {
+fn frame_at[p: Panic](b: &Slice u8, n: usize, at: usize) -> Option<Frame> {
     if add[p](at, 4) > n { None<Frame> }
     else {
         let lo = from<u8, u16>(byte_at[p](b, add[p](at, 2)));
@@ -258,8 +258,8 @@ effect Exec {
     once op accept(l: &Fd) -> Result<Fd, Int>;
     // recv/send are once: a connection's I/O is cancellable, and an abort out of one unwinds
     // through the guard that closes its `Fd` through this executor (close is linear)
-    once op recv(fd: &Fd, b: &mut Bytes) -> Result<usize, Int>;
-    once op send(fd: &Fd, b: &Bytes) -> Result<usize, Int>;
+    once op recv(fd: &Fd, b: &mut Slice u8) -> Result<usize, Int>;
+    once op send(fd: &Fd, b: &Slice u8) -> Result<usize, Int>;
     linear op close(fd: Fd) -> Result<Unit, Int>;
     tail op spawn(f: held fn() -> Unit) -> Unit;
 }
@@ -276,11 +276,11 @@ handler Workers[rx: Reactor, th: Threads](s: Slots[Unit, once]) for Exec shared 
         let w = slot_new(self.s);
         slot_submit[rx](self.s, w, k, op_accept(l));
     }
-    once recv(fd: &Fd, b: &mut Bytes) cont k {
+    once recv(fd: &Fd, b: &mut Slice u8) cont k {
         let w = slot_new(self.s);
         slot_submit[rx](self.s, w, k, op_recv(fd, b));
     }
-    once send(fd: &Fd, b: &Bytes) cont k {
+    once send(fd: &Fd, b: &Slice u8) cont k {
         let w = slot_new(self.s);
         slot_submit[rx](self.s, w, k, op_send(fd, b));
     }
@@ -335,24 +335,24 @@ pub fn serve[
     al: Alloc {alloc: tail} portable,
 ](fd: Fd, apply: fn(Cmd, u32) -> Outcome within edges {A} portable) -> Unit {
     loop {
-        let b = bytes_new(64);
+        let b = array_repeat(0u8, 64);
         let got = 0usize;
         with p = IoPanic {
             loop {
                 if got == 64 { break } else { () };
-                let v = slice_mut[p](&mut b, got, 64);
+                let v = slice_mut[p](array_view_mut(&mut b), got, 64);
                 match ex.recv(&fd, v) {
                     Ok(m) => if m == 0 { break } else { got = add[p](got, m) },
                     Err(_) => break,
                 }
             }
         };
-        let last = bytes_new(1);
+        let last = array_repeat(0u8, 1);
         let at = 0usize;
         loop {
             let out = with t = ReplyErr {
                 with p = OverflowIsTooLarge[t] {
-                    let f = match frame_at[p](&b, got, at) { Some(f) => f, None => break };
+                    let f = match frame_at[p](array_view(&b), got, at) { Some(f) => f, None => break };
                     at = add[p](at, 4);
                     st.served();
                     match decode[t](f) {
@@ -376,9 +376,9 @@ pub fn serve[
             let r = with scratch { render<Outcome>[scratch.alloc, enc](out) };
             let code = r.code;
             destroy r;
-            let _ = byte_put(&mut last, 0, wrap<u16, u8>(code));
+            let _ = byte_put(array_view_mut(&mut last), 0, wrap<u16, u8>(code));
         };
-        let sent = ex.send(&fd, &last);
+        let sent = ex.send(&fd, array_view(&last));
         match sent { Ok(_) => (), Err(_) => break };
         break
     } on_abort { ex.close(fd); () };
@@ -410,13 +410,13 @@ pub fn serve_one[
     let rc = ex.connect(port) on_abort { ex.close(l); () };
     match rc {
         Ok(cli) => {
-            let req = bytes_new(20);
-            let total = request(port, &mut req);
+            let req = array_repeat(0u8, 20);
+            let total = request(port, array_view_mut(&mut req));
             let sent = 0usize;
             with p = IoPanic {
                 loop {
                     if sent == total { break } else { () };
-                    let v = slice[p](&req, sent, total);
+                    let v = slice[p](array_view(&req), sent, total);
                     match ex.send(&cli, v) {
                         Ok(m) => if m == 0 { break } else { sent = add[p](sent, m) },
                         Err(_) => break,

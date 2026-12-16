@@ -3,12 +3,12 @@
 //~ OUTCOME value 1
 use std::alloc::{bump_alloc};
 struct Q: forget copy { x: Int }
-handler Bump(mut buf: &mut Bytes, mut used: usize) for Alloc { tail alloc(l: Layout) { unsafe { mem_from_ptr(bump_alloc(bytes_storage(&mut *self.buf), &mut self.used, &l), l.size) } } tail free(p: Mem[_]) { discard p } tail resize(p: &mut Mem[_], l: Layout) { () } }
+handler Bump(mut buf: &mut Slice u8, mut used: usize) for Alloc { tail alloc(l: Layout) { unsafe { mem_from_ptr(bump_alloc(bytes_storage(&mut *self.buf), &mut self.used, &l), l.size) } } tail free(p: Mem[_]) { discard p } tail resize(p: &mut Mem[_], l: Layout) { () } }
 limit soft = names only {Alloc, Free} ground {heap, block, halt};
 fn rt[a: Alloc]() -> Unit within realtime { let b = new[a] Q { x: 1 }; destroy[a] b }
 fn mk[a: Alloc]() -> Unit within soft { rt[a]() }
 fn main() -> Int {
-    let buf = bytes_new(4096);
-    with b = Bump(&mut buf, 0usize) { mk[b]() };
+    let buf = array_repeat(0u8, 4096);
+    with b = Bump(array_view_mut(&mut buf), 0usize) { mk[b]() };
     1
 }

@@ -170,7 +170,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
                     state_region = region_id;
                 }
             }
-            field_ops.push(self.coerce_bytes_view(op, &ty, &exp_ft));
+            field_ops.push(op);
             field_tys.push(ty);
         }
         self.take_operands();

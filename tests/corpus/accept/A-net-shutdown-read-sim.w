@@ -21,10 +21,10 @@ fn listen_code[sy: Sys](port: u16) -> Int {
     }
 }
 fn main[sy: Sys, p: Panic]() -> Int {
-    let one: Bytes[1] = bytes_new(1);
-    put_str[p](&mut one, 0, "x");
-    let buf: Bytes[4] = bytes_new(4);
-    let rec: Bytes[8] = bytes_new(8);
+    let one: Array[1] u8 = array_repeat(0u8, 1);
+    put_str[p](array_view_mut(&mut one), 0, "x");
+    let buf: Array[4] u8 = array_repeat(0u8, 4);
+    let rec: Array[8] u8 = array_repeat(0u8, 8);
     match sys_run[sy](op_listen(0x7f000001u32, 9000u16, 4)) {
         Ok(l) => {
             match sys_run[sy](op_connect(0x7f000001u32, 9000u16)) {
@@ -32,18 +32,18 @@ fn main[sy: Sys, p: Panic]() -> Int {
                     match sys_run[sy](op_accept(&l)) {
                         Ok(s) => {
                             check(unit(sys_run[sy](op_shutdown(&c, 0))) == 0, "shut read");
-                            check(count(sys_run[sy](op_recv(&c, &mut buf))) == 0, "end of file");
-                            let sent = count(sys_run[sy](op_send(&s, &one)));
-                            check(both(sent == 1, count(sys_run[sy](op_recv(&c, &mut buf))) == 1), "later byte kept");
-                            check(count(sys_run[sy](op_recv(&c, &mut buf))) == 0, "then end of file");
+                            check(count(sys_run[sy](op_recv(&c, array_view_mut(&mut buf)))) == 0, "end of file");
+                            let sent = count(sys_run[sy](op_send(&s, array_view(&one))));
+                            check(both(sent == 1, count(sys_run[sy](op_recv(&c, array_view_mut(&mut buf)))) == 1), "later byte kept");
+                            check(count(sys_run[sy](op_recv(&c, array_view_mut(&mut buf)))) == 0, "then end of file");
                             check(listen_code[sy](32768u16) == 98, "listen on the connect's port: EADDRINUSE");
                             sys_run[sy](op_close(l));
                             check(listen_code[sy](9000u16) == 0, "listen beside an accepted end");
                             check(unit(sys_run[sy](op_shutdown(&c, 1))) == 0, "shut write too");
                             sys_run[sy](op_close(s));
-                            check(count(sys_run[sy](op_sockname(&c, 1, &mut rec))) == 0 -% 107, "peer after both ends: ENOTCONN");
+                            check(count(sys_run[sy](op_sockname(&c, 1, array_view_mut(&mut rec)))) == 0 -% 107, "peer after both ends: ENOTCONN");
                             check(unit(sys_run[sy](op_shutdown(&c, 0))) == 107, "shutdown after both ends: ENOTCONN");
-                            check(count(sys_run[sy](op_sockname(&c, 0, &mut rec))) == 8, "own address kept");
+                            check(count(sys_run[sy](op_sockname(&c, 0, array_view_mut(&mut rec)))) == 8, "own address kept");
                             ()
                         },
                         Err(e) => { sys_run[sy](op_close(l)); event("wrong") }
@@ -65,8 +65,8 @@ fn main[sy: Sys, p: Panic]() -> Int {
                         Ok(s) => {
                             let a = unit(sys_run[sy](op_shutdown(&c, 1)));
                             let b = unit(sys_run[sy](op_shutdown(&s, 1)));
-                            let pc = count(sys_run[sy](op_sockname(&c, 1, &mut rec)));
-                            let ps = count(sys_run[sy](op_sockname(&s, 1, &mut rec)));
+                            let pc = count(sys_run[sy](op_sockname(&c, 1, array_view_mut(&mut rec))));
+                            let ps = count(sys_run[sy](op_sockname(&s, 1, array_view_mut(&mut rec))));
                             check(both(a +% b == 0, both(pc == 0 -% 107, ps == 0 -% 107)), "peer after a shutdown each: ENOTCONN");
                             sys_run[sy](op_close(s));
                             ()
@@ -91,7 +91,7 @@ fn main[sy: Sys, p: Panic]() -> Int {
                         Err(e) => check(e == 22, "accept: EINVAL")
                     };
                     check(unit(sys_run[sy](op_shutdown(&l, 2))) == 107, "second shutdown: ENOTCONN");
-                    check(count(sys_run[sy](op_recv(&c, &mut buf))) == 0, "pending connection closed");
+                    check(count(sys_run[sy](op_recv(&c, array_view_mut(&mut buf)))) == 0, "pending connection closed");
                     check(listen_code[sy](9001u16) == 0, "listen on its port");
                     sys_run[sy](op_close(c));
                     ()

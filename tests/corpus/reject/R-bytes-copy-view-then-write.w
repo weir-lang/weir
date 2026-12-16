@@ -3,9 +3,9 @@
 //~ ERROR R-Loan @10
 //~ UNCHECKED violation borrow-liveness
 fn main[p: Panic]() -> Int {
-    let b: Bytes[4] = bytes_new(4);
-    let c: Bytes[4] = bytes_new(4);
-    let s = slice[p](&b, 0, 2);
+    let b: Array[4] u8 = array_repeat(0u8, 4);
+    let c: Array[4] u8 = array_repeat(0u8, 4);
+    let s = slice[p](array_view(&b), 0, 2);
     b = c;
-    from<u8, Int>(byte_at[p](s, 0)) +% from<u8, Int>(byte_at(&c, 0usize))
+    from<u8, Int>(byte_at[p](s, 0)) +% from<u8, Int>(byte_at(array_view(&c), 0usize))
 }

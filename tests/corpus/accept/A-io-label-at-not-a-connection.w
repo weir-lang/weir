@@ -4,13 +4,13 @@
 effect Net {
     tail op waker() -> Waker;
     once op connect(w: Waker, port: u16) -> Result<Fd, Int>;
-    once op send(w: Waker, c: &Fd, b: &Bytes) -> Result<usize, Int>;
+    once op send(w: Waker, c: &Fd, b: &Slice u8) -> Result<usize, Int>;
     linear op close(w: Waker, fd: Fd) -> Result<Unit, Int>;
 }
 handler Peer[lb: Loopback](s: Slots[Unit, once], log: &Atomic[Int]) for Net shared strict cross {
     tail waker() { slot_new(self.s) }
     once connect(w: Waker, port: u16) cont k { slot_submit[lb](self.s, w, k, op_connect(0x7f000001u32, port)) }
-    once send(w: Waker, c: &Fd, b: &Bytes) cont k { slot_submit[lb](self.s, w, k, op_send(c, b)) }
+    once send(w: Waker, c: &Fd, b: &Slice u8) cont k { slot_submit[lb](self.s, w, k, op_send(c, b)) }
     linear close(w: Waker, fd: Fd) cont k { slot_submit[lb](self.s, w, k, op_close(fd)) }
     finally {
         loop {
@@ -35,9 +35,9 @@ fn main[sy: Sys, lb: Loopback, al: Alloc]() -> Int {
     match sys_run[sy](op_listen(0x7f000001u32, 18471u16, 4)) {
         Ok(l) => {
             let log = atomic(0);
-            let out = bytes_new(4);
+            let out = array_repeat(0u8, 4);
             with ex = Peer[lb](slots[al](), &log) {
-                let r = ex.send(ex.waker(), &l, &out) on_abort { ex.close(ex.waker(), l); () };
+                let r = ex.send(ex.waker(), &l, array_view(&out)) on_abort { ex.close(ex.waker(), l); () };
                 ex.close(ex.waker(), l);
                 ()
             };

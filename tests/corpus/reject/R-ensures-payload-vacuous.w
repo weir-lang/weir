@@ -2,8 +2,8 @@
 // A guarded atom is assumed only where its variant's payload is bound: assumed at the call, a contradictory one would prove everything after it.
 //~ ERROR R-EntryFact @13
 //~ UNCHECKED violation fact
-use std::slice::{get as slice_get};
-fn never(b: &Slice[_] u8) -> Option<usize> ensures Some(i) => i < 0 {
+use std::slice::{index as slice_get};
+fn never(b: &Slice u8) -> Option<usize> ensures Some(i) => i < 0 {
     None<usize>()
 }
 fn main() -> u8 {

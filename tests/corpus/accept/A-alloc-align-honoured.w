@@ -13,7 +13,7 @@ fn off[c: Alloc](a: usize) -> usize {
 fn offs[c: Alloc]() -> usize {
     off[c](32usize) +% off[c](64usize) +% off[c](4096usize)
 }
-handler Bump(mut buf: &mut Bytes, mut used: usize) for Alloc {
+handler Bump(mut buf: &mut Slice u8, mut used: usize) for Alloc {
     tail alloc(l: Layout) { unsafe { mem_from_ptr(bump_alloc(bytes_storage(&mut *self.buf), &mut self.used, &l), l.size) } }
     tail free(p: Mem[_]) { discard p }
     tail resize(p: &mut Mem[_], l: Layout) { () }
@@ -40,8 +40,8 @@ fn main[al: Alloc]() -> usize {
         with c { offs[c.alloc]() }
     };
     destroy p;
-    let buf = bytes_new(65536);
-    let ab = with h = Bump(&mut buf, 0usize) {
+    let buf = array_repeat(0u8, 65536);
+    let ab = with h = Bump(array_view_mut(&mut buf), 0usize) {
         let d = arena[h]();
         with d { offs[d.alloc]() }
     };

@@ -3,7 +3,7 @@
 //~ ERROR W-Const @8
 // --- shared setup ---
 effect E { tail op o(x: B) -> Unit; }
-struct B: forget { b: Bytes[N] }
+struct B: forget { b: Array[N] u8 }
 fn f() -> usize within names only {E} ground {} { 1usize }
 const N: usize = f();
 fn main() -> usize { N }

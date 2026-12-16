@@ -5,16 +5,16 @@
 effect Dev {
     tail op waker() -> Waker;
     once op openat(w: Waker, flags: Int) -> Result<Fd, Int>;
-    once op write_at(w: Waker, c: &Fd, b: &Bytes[1], off: Bytes[1]) -> Result<usize, Int>;
+    once op write_at(w: Waker, c: &Fd, b: &Array[1] u8, off: Array[1] u8) -> Result<usize, Int>;
     linear op close(w: Waker, fd: Fd) -> Result<Unit, Int>;
     tail op spawn(f: held fn() -> Unit) -> Unit;
 }
-handler Files[rx: Reactor, th: Threads](s: Slots[Unit, once], d: &Fd, p: &Bytes) for Dev shared strict cross {
+handler Files[rx: Reactor, th: Threads](s: Slots[Unit, once], d: &Fd, p: &Slice u8) for Dev shared strict cross {
     tail waker() { slot_new(self.s) }
     once openat(w: Waker, flags: Int) cont k { slot_submit[rx](self.s, w, k, op_openat(self.d, self.p, flags)) }
-    once write_at(w: Waker, c: &Fd, b: &Bytes[1], off: Bytes[1]) cont k {
+    once write_at(w: Waker, c: &Fd, b: &Array[1] u8, off: Array[1] u8) cont k {
         b = &off;
-        slot_submit[rx](self.s, w, k, op_write_at(c, b, 0usize))
+        slot_submit[rx](self.s, w, k, op_write_at(c, array_view(b), 0usize))
     }
     linear close(w: Waker, fd: Fd) cont k { slot_submit[rx](self.s, w, k, op_close(fd)) }
     tail spawn(f: fn() -> Unit) { slot_push_ready(self.s, task(f)) }
@@ -40,17 +40,17 @@ handler Files[rx: Reactor, th: Threads](s: Slots[Unit, once], d: &Fd, p: &Bytes)
 //~ ERROR R-Device @17
 //~ UNCHECKED violation borrow-liveness
 fn main[rx: Reactor, th: Threads, al: Alloc, sy: Sys]() -> Int {
-    let p: Bytes[1] = bytes_new(1);
-    let named = byte_put(&mut p, 0, 102u8);
+    let p: Array[1] u8 = array_repeat(0u8, 1);
+    let named = byte_put(array_view_mut(&mut p), 0, 102u8);
     match sys_run[sy](op_cwd()) {
         Ok(d) => {
             let r = {
-                with ex = Files[rx, th](slots[al](), &d, &p) {
+                with ex = Files[rx, th](slots[al](), &d, array_view(&p)) {
                     ex.spawn(|| -> Unit {
                         match ex.openat(ex.waker(), 15) {
                             Ok(fd) => {
-                                let b = bytes_new(1);
-                                let w = ex.write_at(ex.waker(), &fd, &b, bytes_new(1)) on_abort { ex.close(ex.waker(), fd); () };
+                                let b = array_repeat(0u8, 1);
+                                let w = ex.write_at(ex.waker(), &fd, &b, array_repeat(0u8, 1)) on_abort { ex.close(ex.waker(), fd); () };
                                 ex.close(ex.waker(), fd);
                                 event("done")
                             },

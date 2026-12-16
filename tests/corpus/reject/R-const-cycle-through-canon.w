@@ -3,7 +3,7 @@
 //~ ERROR W-Const @10
 // --- shared setup ---
 effect Eq<Self_> { tail op eq(__self: &Self_, o: &Self_) -> Bool; }
-struct B: forget { b: Bytes[N] }
+struct B: forget { b: Array[N] u8 }
 handler EqB for Eq<B> { tail eq(__self: &B, o: &B) { true } }
 canon Eq<B> = EqB;
 fn f() -> usize within names only {Eq} ground {} { 1usize }

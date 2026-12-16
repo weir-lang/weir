@@ -5,13 +5,13 @@
 effect Dev {
     tail op waker() -> Waker;
     once op nap(w: Waker, ns: Int) -> Unit;
-    once op put(w: Waker, fd: &Fd, b: &Bytes) -> Result<usize, Int>;
+    once op put(w: Waker, fd: &Fd, b: &Slice u8) -> Result<usize, Int>;
     tail op spawn(f: held fn() -> Unit) -> Unit;
 }
 handler Timers[rx: Reactor, th: Threads](s: Slots[Unit, once]) for Dev shared strict cross {
     tail waker() { slot_new(self.s) }
     once nap(w: Waker, ns: Int) cont k { slot_submit[rx](self.s, w, k, op_timeout(ns)) }
-    once put(w: Waker, fd: &Fd, b: &Bytes) cont k { slot_submit[rx](self.s, w, k, op_write_at(fd, b, 0usize)) }
+    once put(w: Waker, fd: &Fd, b: &Slice u8) cont k { slot_submit[rx](self.s, w, k, op_write_at(fd, b, 0usize)) }
     tail spawn(f: fn() -> Unit) { slot_push_ready(self.s, task(f)) }
     finally {
         par[th] i in 0..1 {
@@ -32,21 +32,21 @@ handler Timers[rx: Reactor, th: Threads](s: Slots[Unit, once]) for Dev shared st
     }
 }
 fn main[rx: Reactor, th: Threads, al: Alloc, sy: Sys, p: Panic]() -> Int {
-    let b = Cell { b: bytes_new(1) };
+    let b = Cell { b: array_repeat(0u8, 1) };
     match sys_run[sy](op_cwd()) {
         Ok(d) => {
-            let name: Bytes[1] = bytes_new(1);
-            let named = byte_put(&mut name, 0, 102u8);
-            let r = match sys_run[sy](op_openat(&d, &name, 15)) {
+            let name: Array[1] u8 = array_repeat(0u8, 1);
+            let named = byte_put(array_view_mut(&mut name), 0, 102u8);
+            let r = match sys_run[sy](op_openat(&d, array_view(&name), 15)) {
                 Ok(fd) => {
                     with ex = Timers[rx, th](slots[al]()) {
                         ex.spawn(|| -> Unit {
                             ex.nap(ex.waker(), 1);
-                            byte_set[p](&mut b.b, 0, 7u8)
+                            byte_set[p](array_view_mut(&mut b.b), 0, 7u8)
                         });
                         ex.spawn(|| -> Unit {
                             ex.nap(ex.waker(), 1);
-                            let r = ex.put(ex.waker(), &fd, &b.b);
+                            let r = ex.put(ex.waker(), &fd, array_view(&b.b));
                             ()
                         });
                         ()
@@ -62,4 +62,4 @@ fn main[rx: Reactor, th: Threads, al: Alloc, sy: Sys, p: Panic]() -> Int {
         Err(e) => e
     }
 }
-struct Cell: forget { b: Bytes[1] }
+struct Cell: forget { b: Array[1] u8 }

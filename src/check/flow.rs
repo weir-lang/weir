@@ -157,6 +157,8 @@ pub(super) struct LocalInfo {
     /// A `held` op parameter in its clause: consumed exactly once, by `task(f)`, on every path
     /// (R-Held clause 1), since its literal may own moved captures.
     pub(super) held_param: bool,
+    /// `ExprInfo::exposed` survives a binding only if no path can replace the pointer.
+    pub(super) exposed: bool,
     /// Where it is bound, or evaluated for a pending value; `None` for a dependency node that
     /// stands for no source binding (`LocalInfo::node`).
     pub(super) decl: Option<Span>,
@@ -243,6 +245,7 @@ impl LocalInfo {
             task_backs: VecSet::new(),
             literal: false,
             held_param: false,
+            exposed: false,
             decl: None,
             lent: None,
             moved_at: std::cell::Cell::new(None),

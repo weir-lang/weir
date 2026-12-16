@@ -221,7 +221,7 @@ enum Raw {
     /// `gen_new`), writing the region's allocator: what copies of a value may write through
     /// together (R-TypeBound clause 8).
     Writers,
-    /// `Ptr`, `Mem` and `Slice`: every handle a holder reads region storage through.
+    /// `Ptr` and `Mem`: every handle a holder reads region storage through.
     All,
     /// None, nor an `Rc` or `Arc`: the `Ref` and `Gen` handles every copy of a value reaches
     /// alike, through which code writes region storage plainly (`Index::value_handles`). An
@@ -230,7 +230,7 @@ enum Raw {
 }
 
 impl Raw {
-    /// Whether `raw`, a `Ptr`, `Slice`, `Mem` or region owner, reaches its region for this
+    /// Whether `raw`, a `Ptr`, `Mem` or region owner, reaches its region for this
     /// question.
     fn counts(self, raw: &Ty) -> bool {
         match self {
@@ -259,7 +259,7 @@ fn may_same(a: &Ty, b: &Ty, closed: &[&str]) -> bool {
         | (Ty::Boxed(_, s), Ty::Boxed(_, t))
         | (Ty::RRef(_, s), Ty::RRef(_, t))
         | (Ty::Ptr(_, s), Ty::Ptr(_, t))
-        | (Ty::Slice(_, s), Ty::Slice(_, t))
+        | (Ty::Slice(s), Ty::Slice(t))
         | (Ty::Gen(_, s), Ty::Gen(_, t))
         | (Ty::Atomic(s), Ty::Atomic(t))
         | (Ty::Mutex(s), Ty::Mutex(t))
@@ -268,16 +268,9 @@ fn may_same(a: &Ty, b: &Ty, closed: &[&str]) -> bool {
         | (Ty::Slots(s, _), Ty::Slots(t, _)) => may_same(s, t, closed),
         (Ty::Rc(c, _, s), Ty::Rc(d, _, t)) => c == d && may_same(s, t, closed),
         (Ty::Fixed(s), Ty::Fixed(t)) => s == t,
-        // A view lends an array's elements (`array_view_mut`, `slice_bytes_mut`): a `Slice` of
-        // `T` may point into an `Array` of `T`, and `Bytes` into an array or slice of `u8`
-        // (decision 6721).
-        (Ty::Slice(_, s), Ty::Array(_, t)) | (Ty::Array(_, t), Ty::Slice(_, s)) => {
-            may_same(s, t, closed)
-        }
-        (Ty::Bytes(_), Ty::Array(_, t) | Ty::Slice(_, t))
-        | (Ty::Array(_, t) | Ty::Slice(_, t), Ty::Bytes(_)) => {
-            may_same(t, &Ty::Fixed(IntTy::U8), closed)
-        }
+        // A view lends an array's elements (`array_view_mut`): a `Slice` of `T` may point into
+        // an `Array` of `T` (decision 6721), a byte view into a byte array among them.
+        (Ty::Slice(s), Ty::Array(_, t)) | (Ty::Array(_, t), Ty::Slice(s)) => may_same(s, t, closed),
         (Ty::Float(s), Ty::Float(t)) => s == t,
         _ => std::mem::discriminant(a) == std::mem::discriminant(b),
     }
@@ -599,8 +592,8 @@ impl<'p> Index<'p> {
         self.regions(ty, (None, Raw::All, false, false), &mut add);
     }
     /// Whether copies of a value of this type share a writer of region storage (R-TypeBound
-    /// clause 8): a `Ref`, `Rc` or `Gen` handle, a raw `Ptr`, `Mem` or `Slice`, or a region
-    /// owner (`Raw::Writers`).
+    /// clause 8): a `Ref`, `Rc` or `Gen` handle, a raw `Ptr` or `Mem`, or a region owner
+    /// (`Raw::Writers`). A view is no writer: its slots are its origins' (decision 12581).
     pub(in crate::check) fn copies_share_writer(&self, ty: &Ty) -> bool {
         // With no type parameters to look through, the walk finds only regions.
         let mut any = false;
@@ -648,7 +641,7 @@ impl<'p> Index<'p> {
     }
     /// `named_storage` through `Ref`, `Rc` and `Gen` handles only: the region storage code
     /// handed a value of type `ty` may write by its declared type (R-Spawn clause 22). No
-    /// builtin writes region storage through raw `Ptr`, `Slice` or `Mem`.
+    /// builtin writes region storage through a raw `Ptr` or `Mem`, nor through a view.
     pub(in crate::check) fn handle_storage(
         &self,
         ty: &Ty,
@@ -716,7 +709,7 @@ impl<'p> Index<'p> {
             | Ty::Gen(_, t)
             | Ty::Rc(_, _, t)
             | Ty::Ptr(_, t)
-            | Ty::Slice(_, t)
+            | Ty::Slice(t)
             | Ty::Boxed(_, t)
             | Ty::Borrow(_, t, _)
             | Ty::Mutex(t)
@@ -799,7 +792,7 @@ impl<'p> Index<'p> {
         let tps = tps.unwrap_or(TParams::NONE);
         self.asked((Query::Regions, flags), ty, tps, walk, replay)
     }
-    /// `raw`: which of `Ptr`, `Slice` and `Mem` count as reaching their region (`Raw`); `sig`:
+    /// `raw`: which of `Ptr` and `Mem` count as reaching their region (`Raw`); `sig`:
     /// whether a callback's signature does; `u3`: whether an `unsafe portable` struct stands
     /// for its fields (`state_handles`).
     fn ref_regions_in(
@@ -822,7 +815,7 @@ impl<'p> Index<'p> {
                 }
                 self.ref_regions_in(t, how, out, seen);
             }
-            Ty::Ptr(r, t) | Ty::Slice(r, t) => {
+            Ty::Ptr(r, t) => {
                 if raw.counts(ty) {
                     out(Storage::Region(r.clone()));
                 }
@@ -833,9 +826,13 @@ impl<'p> Index<'p> {
             Ty::Owner(_, r, _) if raw.counts(ty) => {
                 out(Storage::Region(r.clone().unwrap_or_else(|| "_".into())))
             }
-            Ty::Boxed(_, t) | Ty::Borrow(_, t, _) | Ty::Mutex(t) | Ty::Array(_, t) => {
-                self.ref_regions_in(t, how, out, seen)
-            }
+            // A view names no region: where its slots live is its origins' (decision 12554),
+            // and only its elements' own regions are the type's.
+            Ty::Boxed(_, t)
+            | Ty::Borrow(_, t, _)
+            | Ty::Mutex(t)
+            | Ty::Array(_, t)
+            | Ty::Slice(t) => self.ref_regions_in(t, how, out, seen),
             // Not the regions a callback binds itself. They are renamed to one no program
             // names, which is dropped: a type below names it where it names them, so the walk
             // enters a type for what the type names, wherever it meets it (`Seen::visit`).
@@ -911,8 +908,7 @@ impl<'p> Index<'p> {
     fn is_copy_in(&self, ty: &Ty, tps: TParams<'_>, seen: Seen<'_>) -> bool {
         match ty {
             Ty::Param(n) => tp_lookup(tps, n).is_some_and(|tp| tp.bound.copy),
-            // The unsized `Bytes` is no value: it exists only behind a borrow (R-Bytes).
-            plain_ty!() => !matches!(ty, Ty::Bytes(None)),
+            plain_ty!() => true,
             Ty::Borrow(..) | Ty::RRef(..) | Ty::Ptr(..) | Ty::Gen(..) | Ty::Fn(..) => true,
             Ty::Array(_, t) => self.is_copy_in(t, tps, seen),
             Ty::Named(n, ..) => {
@@ -1038,7 +1034,7 @@ impl<'p> Index<'p> {
             | Ty::Gen(_, t)
             | Ty::Slots(t, _)
             | Ty::Mutex(t)
-            | Ty::Slice(_, t)
+            | Ty::Slice(t)
             | Ty::Array(_, t) => self.portable_in(t, tps, seen),
             // Storing or loading a pointer is no dereference (decision 2000): the cell is
             // portable, and what is reached through what it holds is `unsafe` code's.
@@ -1080,7 +1076,7 @@ impl<'p> Index<'p> {
             Ty::Boxed(_, t)
             | Ty::RRef(_, t)
             | Ty::Ptr(_, t)
-            | Ty::Slice(_, t)
+            | Ty::Slice(t)
             | Ty::Gen(_, t)
             | Ty::Rc(_, _, t)
             | Ty::Mutex(t)
@@ -1126,7 +1122,7 @@ impl<'p> Index<'p> {
             Ty::Boxed(_, t)
             | Ty::RRef(_, t)
             | Ty::Ptr(_, t)
-            | Ty::Slice(_, t)
+            | Ty::Slice(t)
             | Ty::Gen(_, t)
             | Ty::Rc(_, _, t)
             | Ty::Mutex(t)
@@ -1173,7 +1169,7 @@ impl<'p> Index<'p> {
             Ty::Boxed(_, t)
             | Ty::RRef(_, t)
             | Ty::Ptr(_, t)
-            | Ty::Slice(_, t)
+            | Ty::Slice(t)
             | Ty::Gen(_, t)
             | Ty::Rc(_, _, t)
             | Ty::Mutex(t)
@@ -1214,7 +1210,7 @@ impl<'p> Index<'p> {
             Ty::Borrow(_, t, _)
             | Ty::Boxed(_, t)
             | Ty::Ptr(_, t)
-            | Ty::Slice(_, t)
+            | Ty::Slice(t)
             | Ty::Rc(Count::Atomic, _, t)
             | Ty::Array(_, t) => self.interior_mut_borrow_in(t, tps, seen),
             // One walk asks both: each query enters an instance once (`Query::joins`).
@@ -1268,9 +1264,7 @@ impl<'p> Index<'p> {
             Ty::Param(_) | Ty::Answer(_) | Ty::Borrow(Mutability::Mut, ..) => {
                 self.has_mut_borrow_in(ty, tps, seen)
             }
-            Ty::Boxed(_, t) | Ty::Array(_, t) | Ty::Slice(_, t) => {
-                self.exclusive_mut_in(t, tps, seen)
-            }
+            Ty::Boxed(_, t) | Ty::Array(_, t) | Ty::Slice(t) => self.exclusive_mut_in(t, tps, seen),
             Ty::Named(..) => {
                 self.named_any(Query::ExclusiveMut, ty, tps, seen, Self::exclusive_mut_in)
             }
@@ -1415,8 +1409,8 @@ impl<'p> Index<'p> {
     fn parts_in(&self, ty: &Ty, out: &mut Vec<Ty>, seen: Seen<'_>) -> bool {
         out.push(ty.clone());
         match ty {
-            // An erroneous type or a byte array is opaque.
-            plain_ty!() => !matches!(ty, Ty::Error | Ty::Bytes(_)),
+            // An erroneous type is opaque.
+            plain_ty!() => *ty != Ty::Error,
             Ty::Fd | Ty::Group | Ty::Mem(_) | Ty::Borrow(..) => true,
             Ty::Boxed(_, t) | Ty::Mutex(t) | Ty::Atomic(t) | Ty::Array(_, t) => {
                 self.parts_in(t, out, seen)
@@ -1524,7 +1518,7 @@ impl<'p> Index<'p> {
             let (ty, inside) = &at;
             match ty {
                 plain_ty!() => {
-                    if matches!(ty, Ty::Error | Ty::Bytes(_)) {
+                    if *ty == Ty::Error {
                         return None;
                     }
                 }
@@ -1533,8 +1527,8 @@ impl<'p> Index<'p> {
                 Ty::Boxed(_, t) | Ty::Mutex(t) | Ty::Atomic(t) | Ty::Array(_, t) => {
                     work.push(((**t).clone(), *inside));
                 }
-                Ty::Ptr(r, t) | Ty::Slice(r, t) => {
-                    slices.push((Ty::Slice(r.clone(), t.clone()), true));
+                Ty::Ptr(_, t) | Ty::Slice(t) => {
+                    slices.push((Ty::Slice(t.clone()), true));
                     work.push(((**t).clone(), true));
                 }
                 Ty::Named(n, _, args) => {
@@ -1647,7 +1641,7 @@ impl<'p> Index<'p> {
             | Ty::Boxed(_, t)
             | Ty::RRef(_, t)
             | Ty::Ptr(_, t)
-            | Ty::Slice(_, t)
+            | Ty::Slice(t)
             | Ty::Gen(_, t)
             | Ty::Rc(_, _, t)
             | Ty::Mutex(t)
@@ -1703,12 +1697,11 @@ impl<'p> Index<'p> {
             | Ty::Fixed(_)
             | Ty::Float(_)
             | Ty::Simd(..)
-            | Ty::Mask(..)
-            | Ty::Bytes(_) => false,
+            | Ty::Mask(..) => false,
             Ty::Borrow(Mutability::Mut, ..) if query == Query::UnplainOrMut => true,
             Ty::Borrow(_, t, _)
             | Ty::Boxed(_, t)
-            | Ty::Slice(_, t)
+            | Ty::Slice(t)
             | Ty::Array(_, t)
             | Ty::Atomic(t) => self.unplain_walk(query, t, tps, seen),
             Ty::Named(n, ..) if self.declares(n) => {
@@ -1755,7 +1748,7 @@ impl<'p> Index<'p> {
             | Ty::Boxed(_, t)
             | Ty::RRef(_, t)
             | Ty::Ptr(_, t)
-            | Ty::Slice(_, t)
+            | Ty::Slice(t)
             | Ty::Gen(_, t)
             | Ty::Rc(_, _, t)
             | Ty::Mutex(t)

@@ -3,8 +3,8 @@
 //~ ERROR R-EntryFact @10
 //~ UNCHECKED violation fact
 use std::buf::{Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::slice as buf_slice};
-use std::slice::{get as slice_get};
-fn third(pp: &mut &Slice[heap] Int, o: &Slice[heap] Int) -> Int {
+use std::slice::{index as slice_get};
+fn third(pp: &mut &Slice Int, o: &Slice Int) -> Int {
     if 3usize < pp.len {
         *pp = o;
         slice_get<Int>(*pp, 2usize)

@@ -315,6 +315,12 @@ pub struct FnRow {
 /// (surface.md §5); exhaustive so a new Core W form must choose.
 fn orders_temporaries(kind: &ExprKind) -> bool {
     match kind {
+        // Unsizing only pairs a borrow with its length. Its operand orders its own effects.
+        ExprKind::Call { callee, .. }
+            if matches!(callee.as_str(), "array_view" | "array_view_mut") =>
+        {
+            false
+        }
         ExprKind::Call { .. }
         | ExprKind::Perform { .. }
         | ExprKind::New { .. }
@@ -1736,10 +1742,11 @@ impl<'a> BodyLowerer<'a> {
             ast::ExprKind::Char(c) => self.typed(ExprKind::Char(*c), span, ITy::Char),
             ast::ExprKind::Str(s) => self.typed(ExprKind::Str(s.clone()), span, ITy::Str),
             // A shared view of static bytes, borrowing nothing (decision 4298).
-            ast::ExprKind::ByteStr(b) => {
-                let ty = ITy::Borrow(Mutability::Shared, Box::new(ITy::Bytes(None)), None);
-                self.typed(ExprKind::ByteStr(b.clone()), span, ty)
-            }
+            ast::ExprKind::ByteStr(b) => self.typed(
+                ExprKind::ByteStr(b.clone()),
+                span,
+                ITy::byte_view(Mutability::Shared),
+            ),
             ast::ExprKind::Interp(parts) => self.lower_interp(parts, span, expected),
             ast::ExprKind::Int(..) | ast::ExprKind::Byte(_) => {
                 let (n, suffix, byte) = match &e.kind {
@@ -1806,7 +1813,7 @@ impl<'a> BodyLowerer<'a> {
             ast::ExprKind::ArrayRepeat { elem, len } => {
                 self.lower_array_repeat(elem, len, span, expected)
             }
-            ast::ExprKind::ArrayList(elems) => self.lower_array_list(elems, span, expected),
+            ast::ExprKind::ArrayList(elems) => self.lower_core_array_list(elems, span, expected),
             ast::ExprKind::Field(base, field) => {
                 self.lower_field(e, base, field, PlaceUse::Read, expected)
             }
@@ -2780,7 +2787,6 @@ impl<'a> BodyLowerer<'a> {
             | ITy::Fn(..) => true,
             ITy::Borrow(m, ..) => !m.is_mut(),
             ITy::Array(_, t) => self.ity_is_copy(t),
-            ITy::Bytes(Some(_)) => true,
             // An unsolved literal settles to a number, which is `copy`.
             ITy::Var(_) => self.infer.is_literal(ty) || self.infer.is_float_literal(ty),
             ITy::Param(p) => self.copy_tparams.contains(p),

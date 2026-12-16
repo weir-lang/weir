@@ -1224,18 +1224,14 @@ fn idents_ty(t: &mut Ty, f: &mut dyn FnMut(&mut String)) {
             }
             args.iter_mut().for_each(|a| idents_ty(a, f));
         }
-        Ty::Boxed(r, b)
-        | Ty::RRef(r, b)
-        | Ty::Ptr(r, b)
-        | Ty::Slice(r, b)
-        | Ty::Gen(r, b)
-        | Ty::Rc(_, r, b) => {
+        Ty::Boxed(r, b) | Ty::RRef(r, b) | Ty::Ptr(r, b) | Ty::Gen(r, b) | Ty::Rc(_, r, b) => {
             f(r);
             idents_ty(b, f);
         }
         Ty::Mem(r) => {
             f(r);
         }
+        Ty::Slice(b) => idents_ty(b, f),
         Ty::Borrow(_, b, origins) => {
             idents_ty(b, f);
             if let Some(os) = origins {
@@ -1265,11 +1261,6 @@ fn idents_ty(t: &mut Ty, f: &mut dyn FnMut(&mut String)) {
             caps.iter_mut().for_each(|c| idents_cap_param(c, f));
             ps.iter_mut().for_each(|p| idents_ty(p, f));
             idents_ty(r, f);
-        }
-        Ty::Bytes(Some(weir::syntax::Len::Const(n, _))) => {
-            let mut s = n.to_string();
-            f(&mut s);
-            *n = s.into();
         }
         Ty::Simd(weir::syntax::Len::Const(n, _), _)
         | Ty::Mask(weir::syntax::Len::Const(n, _), _)
@@ -1309,8 +1300,7 @@ fn idents_ty(t: &mut Ty, f: &mut dyn FnMut(&mut String)) {
         | Ty::Fixed(_)
         | Ty::Float(_)
         | Ty::Simd(..)
-        | Ty::Mask(..)
-        | Ty::Bytes(_) => {}
+        | Ty::Mask(..) => {}
     }
 }
 
@@ -3992,8 +3982,8 @@ fn retype(t: &mut Ty, pool: &Types, rng: &mut Rng) -> Option<Retype> {
         Ty::Boxed(..) | Ty::RRef(..) | Ty::Gen(..) | Ty::Rc(..) => {
             how.extend([Retype::Region, Retype::Head])
         }
-        Ty::Ptr(..) | Ty::Slice(..) | Ty::Mem(_) => how.push(Retype::Region),
-        Ty::Array(..) => {}
+        Ty::Ptr(..) | Ty::Mem(_) => how.push(Retype::Region),
+        Ty::Slice(..) | Ty::Array(..) => {}
         Ty::Named(_, h, args) => {
             if h.is_some() {
                 how.push(Retype::Region);
@@ -4025,8 +4015,7 @@ fn retype(t: &mut Ty, pool: &Types, rng: &mut Rng) -> Option<Retype> {
         | Ty::Fixed(_)
         | Ty::Float(_)
         | Ty::Simd(..)
-        | Ty::Mask(..)
-        | Ty::Bytes(_) => {}
+        | Ty::Mask(..) => {}
     }
     // Scalars carry little to break: mostly leave them to another operator.
     if how.len() == 1 && rng.chance(75) {
@@ -4069,7 +4058,6 @@ fn retype(t: &mut Ty, pool: &Types, rng: &mut Rng) -> Option<Retype> {
                 | Ty::Rc(_, x, _)
                 | Ty::Ptr(x, _)
                 | Ty::Mem(x)
-                | Ty::Slice(x, _)
                 | Ty::Dyn(x, _, _, _) => {
                     if *x == r {
                         return None;

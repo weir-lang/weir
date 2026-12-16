@@ -789,14 +789,14 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         }
         let (_, _, _, want) = self.span_arg(buf)?;
         let n = self.byte_count(want.min(avail), count);
-        let (o, boff, _) = self.span_mut_arg(buf)?;
+        let to = self.span_mut_arg(buf)?;
         self.pay_bytes(n)?;
         self.mem -= n;
         let Desc::Conn(cn) = &mut self.fds[c] else {
             return ill("a receive on a non-connection");
         };
         let got = cn.take(n);
-        self.write_span(o, boff, &got)?;
+        self.device_write(to, &got)?;
         Ok(Ok(bytes::usize_val(n)))
     }
 
@@ -925,8 +925,8 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             Desc::File(_) | Desc::Dir { .. } | Desc::HostDir(_) => return Ok(Err(ENOTSOCK)),
             Desc::Closed => return ill("an address of a closed descriptor"),
         };
-        let (o, off, cap) = self.span_mut_arg(b)?;
-        if cap < AddrField::LEN {
+        let to = self.span_mut_arg(b)?;
+        if to.2 < AddrField::LEN {
             return Ok(Err(ERANGE));
         }
         let mut rec = [0u8; AddrField::LEN];
@@ -937,7 +937,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         put(AddrField::Family, &[AddrField::IPV4]);
         put(AddrField::Port, &addr.port.to_le_bytes());
         put(AddrField::Ip, &addr.ip.to_be_bytes());
-        self.write_span(o, off, &rec)?;
+        self.device_write(to, &rec)?;
         Ok(Ok(bytes::usize_val(AddrField::LEN)))
     }
 
@@ -965,9 +965,9 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             Err(e) => return Ok(Err(e)),
         };
         let n = self.byte_count(got.len(), count);
-        let (o, boff, _) = self.span_mut_arg(buf)?;
+        let to = self.span_mut_arg(buf)?;
         self.pay_bytes(n)?;
-        self.write_span(o, boff, &got[..n])?;
+        self.device_write(to, &got[..n])?;
         Ok(Ok(bytes::usize_val(n)))
     }
 

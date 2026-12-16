@@ -122,8 +122,8 @@ const EMPTY: &str = "fn main() -> Int { 0 }\n";
 /// libm's `fmod` (a `frem`) of 7.5 plus the first argument's length in its bits, which no
 /// optimisation can fold: answers 0 when it is 1.5.
 const MATH: &str = "fn main[e: Env]() -> Int {
-    let b: Bytes[8] = bytes_new(8);
-    let n = match e.arg(0usize, &mut b) { Ok(k) => k, Err(x) => 0usize };
+    let b: Array[8] u8 = array_repeat(0u8, 8);
+    let n = match e.arg(0usize, array_view_mut(&mut b)) { Ok(k) => k, Err(x) => 0usize };
     let s = ffrom_bits<f64>(4620130267728707584u64 +% from<usize, u64>(n));
     if fto_bits(frem(s, 2.0)) == 4609434218613702656u64 { 0 } else { 1 }
 }
@@ -204,44 +204,52 @@ impl Tools {
             .collect()
     }
 
-    /// What `bin` costs: its wait status (not 0 if one run's is not), its fewest minor faults
-    /// over five runs, its syscalls after `execve`, its `openat`s under `/proc/`, and its
-    /// malloc-family calls.
-    fn cost(&self, bin: &Path) -> Cost {
-        let mut c = Cost {
-            status: 0,
-            faults: i64::MAX,
-            syscalls: 0,
-            proc_opens: 0,
-            allocs: 0,
-        };
-        for _ in 0..5 {
-            let v = self.probe("faults", bin);
-            if v[0] != 0 {
-                c.status = v[0];
+    /// Independent minima amplify a single low outlier; alternate the lead under changing load.
+    fn paired_costs(&self, program: &Path) -> [Cost; 2] {
+        const SAMPLES: usize = 31;
+        let bins = [self.empty_c.as_path(), program];
+        let mut faults = [[0; SAMPLES]; 2];
+        let [c, weir] = &mut faults;
+        for (round, (a, b)) in c.iter_mut().zip(weir).enumerate() {
+            let mut pair = [(bins[0], a), (bins[1], b)];
+            if round % 2 == 1 {
+                pair.reverse();
             }
-            c.faults = c.faults.min(v[1]);
+            for (bin, sample) in pair {
+                let v = self.probe("faults", bin);
+                assert_eq!(v[0], 0, "{}: fault probe run {round}", bin.display());
+                *sample = v[1];
+            }
         }
+        std::array::from_fn(|i| {
+            let (_, median, _) = faults[i].select_nth_unstable(SAMPLES / 2);
+            self.cost(bins[i], *median)
+        })
+    }
+
+    fn cost(&self, bin: &Path, faults: i64) -> Cost {
         let v = self.probe("trace", bin);
-        if v[0] != 0 {
-            c.status = v[0];
-        }
-        (c.syscalls, c.proc_opens) = (v[1], v[2]);
         let out = Tools::plain(bin)
             .env("LD_PRELOAD", &self.alloc_count)
             .output_within(RUN_LIMIT)
             .expect("run with the allocation counter");
         let err = String::from_utf8_lossy(&out.stderr);
-        c.allocs = (err.lines())
+        let allocs = (err.lines())
             .find_map(|l| l.strip_prefix("allocs: "))
             .expect("the counter's line")
             .parse()
             .expect("a count");
-        c
+        Cost {
+            status: v[0],
+            faults,
+            syscalls: v[1],
+            proc_opens: v[2],
+            allocs,
+        }
     }
 }
 
-/// What a run costs (`Tools::cost`).
+/// Startup counters, with the median minor faults of the interleaved runs.
 #[derive(Debug)]
 struct Cost {
     status: i64,
@@ -268,12 +276,6 @@ fn loaded(bin: &Path) -> String {
 fn empty_program_pays_for_nothing_at_start() {
     let dir = Scratch::new("startup");
     let tools = Tools::new(&dir);
-    let c = tools.cost(&tools.empty_c);
-    assert_eq!(
-        (c.status, c.proc_opens, c.allocs),
-        (0, 0, 0),
-        "the empty C program: {c:?}"
-    );
     for opts in [O0, O2] {
         let empty = Bin::build(EMPTY, opts);
         let libs = loaded(&empty.path);
@@ -282,7 +284,12 @@ fn empty_program_pays_for_nothing_at_start() {
             "{:?}: the empty program maps libm\n{libs}",
             opts.opt
         );
-        let w = tools.cost(&empty.path);
+        let [c, w] = tools.paired_costs(&empty.path);
+        assert_eq!(
+            (c.status, c.proc_opens, c.allocs),
+            (0, 0, 0),
+            "the empty C program: {c:?}"
+        );
         assert!(
             w.status == 0
                 && w.proc_opens == 0

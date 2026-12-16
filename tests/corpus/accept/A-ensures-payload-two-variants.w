@@ -1,8 +1,8 @@
 // corpus.md §5.W.3 A-ensures-payload-two-variants ✅ R-EnsureFact: `read` declares `Ok(n) => n <= b.len` and `Err(e) => e < 4`; each return owes only the atom of the variant it constructs, and each arm of the caller's `match` gets its own
 // Two guards on two variants are two payload facts of one call, each assumed only in the arm of its variant.
 //~ OUTCOME value 4
-use std::slice::{get as slice_get};
-fn read(b: &Slice[_] u8, want: usize) -> Result<usize, usize> ensures Ok(n) => n <= b.len, Err(e) => e < 4 {
+use std::slice::{index as slice_get};
+fn read(b: &Slice u8, want: usize) -> Result<usize, usize> ensures Ok(n) => n <= b.len, Err(e) => e < 4 {
     if want <= b.len { Ok<usize, usize>(want) } else { Err<usize, usize>(3usize) }
 }
 fn main() -> u8 {

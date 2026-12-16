@@ -6,7 +6,7 @@ effect Sock {
 effect Net {
     once op accept() -> Result<Fd, Int>;
     tail op take() -> Bool;
-    linear op recv(fd: &Fd, b: &mut Bytes) -> Result<usize, Int>;
+    linear op recv(fd: &Fd, b: &mut Slice u8) -> Result<usize, Int>;
     linear op close(fd: Fd) -> Result<Unit, Int>;
     tail op spawn(f: held fn() -> Unit) -> Unit;
 }
@@ -49,7 +49,7 @@ handler Pool[rx: Reactor, th: Threads](s: Slots[Unit, once], l: &Fd, n: Atomic[I
         ()
     }
     tail take() { let i = fetch_add(&self.n, 1, SeqCst); i < self.max }
-    linear recv(fd: &Fd, b: &mut Bytes) cont k {
+    linear recv(fd: &Fd, b: &mut Slice u8) cont k {
         let w = slot_new(self.s);
         slot_submit[rx](self.s, w, k, op_recv(fd, b));
         ()
@@ -88,8 +88,8 @@ handler Pool[rx: Reactor, th: Threads](s: Slots[Unit, once], l: &Fd, n: Atomic[I
     }
 }
 fn serve[ex: Net portable migrates cross](c: Fd) -> Unit {
-    let b = bytes_new(64);
-    match ex.recv(&c, &mut b) { Ok(_) => (), Err(_) => () };
+    let b = array_repeat(0u8, 64);
+    match ex.recv(&c, array_view_mut(&mut b)) { Ok(_) => (), Err(_) => () };
     event("served");
     ex.close(c); ()
 }

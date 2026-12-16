@@ -868,30 +868,6 @@ fn bound_args(
     out
 }
 
-/// Lowers a surface `&Slice<T> in r` operand to Core W `Slice[r] T` (surface.md §4). An unwritten
-/// region is the home `Buf<T>` takes: `sc.region`.
-fn lower_slice(
-    env: &mut Env,
-    args: &[ast::Ty],
-    region: Option<&ast::Region>,
-    span: Span,
-    sc: TyScope<'_>,
-) -> Ty {
-    if let Some(r) = region {
-        record_region_use(env, r);
-    }
-    let [elem] = args else {
-        env.err(
-            SRule::Type,
-            span,
-            "`Slice` takes one type argument: `Slice<T>`",
-        );
-        return Ty::Error;
-    };
-    let r = region.map_or_else(|| sc.region.to_string(), |r| r.name.clone());
-    Ty::Slice(r, Box::new(lower_ty(env, elem, sc)))
-}
-
 /// A region name in a type or row (`Box[r]`, `Named[r]`, `with Net[r]`): a region binder is a use.
 fn record_region_use(env: &mut Env, r: &ast::Region) {
     if let Some(at) = env.scope.tparam_binder(&r.name, r.span) {
@@ -922,7 +898,6 @@ pub fn tuple_core(env: &mut Env, n: usize, span: Span) -> Option<&'static str> {
 pub fn lower_ty(env: &mut Env, ty: &ast::Ty, sc: TyScope<'_>) -> Ty {
     let named_region = match &ty.kind {
         ast::TyKind::Named { region, .. }
-        | ast::TyKind::Slice(_, region)
         | ast::TyKind::Box(_, region)
         | ast::TyKind::Ref(_, region)
         | ast::TyKind::Gen(_, region)
@@ -950,27 +925,8 @@ pub fn lower_ty(env: &mut Env, ty: &ast::Ty, sc: TyScope<'_>) -> Ty {
         ast::TyKind::Never => Ty::Never,
         ast::TyKind::Fixed(it) => Ty::Fixed(*it),
         ast::TyKind::Float(ft) => Ty::Float(*ft),
-        ast::TyKind::Bytes(Some(ast::ByteLen::Lit(n))) if *n > crate::syntax::BYTES_MAX as u64 => {
-            env.err(
-                SRule::Type,
-                ty.span,
-                format!(
-                    "`[u8; {n}]` exceeds the byte array limit of {}",
-                    crate::syntax::BYTES_MAX
-                ),
-            );
-            // Keep the type (as `[0u8; n]` does) so its uses report nothing more.
-            Ty::Bytes(Some(Len::Lit(*n)))
-        }
-        ast::TyKind::Bytes(None) => Ty::Bytes(None),
-        ast::TyKind::Bytes(Some(ast::ByteLen::Lit(n))) => Ty::Bytes(Some(Len::Lit(*n))),
-        // A `const` length: Core W reads its value (W-Const clause 3).
-        ast::TyKind::Bytes(Some(ast::ByteLen::Const(path))) => match env.resolve_const(path) {
-            Some(core) => Ty::Bytes(Some(Len::Const(core.into(), None))),
-            None => Ty::Error,
-        },
         // `[T; N]`: `Array[N] T` (R-Array); the length bound and a `const`'s value are Core W's
-        // (W-Type, W-Const clause 3), and an unsized `[T]` exists only for bytes.
+        // (W-Type, W-Const clause 3). An unsized `[T]` is a type only behind a borrow.
         ast::TyKind::Array(elem, len) => {
             let elem = lower_ty(env, elem, sc);
             let n = match len {
@@ -981,7 +937,7 @@ pub fn lower_ty(env: &mut Env, ty: &ast::Ty, sc: TyScope<'_>) -> Ty {
                 },
                 None => {
                     let msg = format!(
-                        "`[{elem}]` is unsized: write `[{elem}; N]`, or `&[{elem}]` (`&Slice<{elem}>`)"
+                        "`[{elem}]` is unsized: write `[{elem}; N]`, `&[{elem}]` or `&mut [{elem}]`"
                     );
                     env.err(SRule::Type, ty.span, msg);
                     return Ty::Error;
@@ -1038,15 +994,17 @@ pub fn lower_ty(env: &mut Env, ty: &ast::Ty, sc: TyScope<'_>) -> Ty {
             env.err(
                 SRule::Name,
                 ty.span,
-                "Core W's byte type is no surface type: write `[u8]` (unsized, behind `&` or `&mut`) or `[u8; N]`",
+                "there is no `Bytes` type: write `[u8]` (unsized, behind `&` or `&mut`) or `[u8; N]`",
             );
             Ty::Error
         }
-        ast::TyKind::Slice(..) => {
+        ast::TyKind::Named { path, args, .. }
+            if path.len() == 1 && path[0].name == "Slice" && !args.is_empty() =>
+        {
             env.err(
-                SRule::Type,
+                SRule::Name,
                 ty.span,
-                "`Slice<T>` is unsized: write `&Slice<T>` or `&mut Slice<T>`",
+                "write `[T]` instead of `Slice<T>` behind `&` or `&mut`; a slice names no region",
             );
             Ty::Error
         }
@@ -1177,13 +1135,9 @@ pub fn lower_ty(env: &mut Env, ty: &ast::Ty, sc: TyScope<'_>) -> Ty {
                     .collect()
             });
             let inner_ty = match &inner.kind {
-                ast::TyKind::Slice(args, region) => {
-                    lower_slice(env, args, region.as_ref(), inner.span, sc)
-                }
-                // `&[T]`, `&mut [T]` (`T` not `u8`): Rust's spelling of `&Slice<T>` (R-Array).
-                ast::TyKind::Array(elem, None) => {
-                    lower_slice(env, std::slice::from_ref(&**elem), None, inner.span, sc)
-                }
+                // `&[T]`, `&mut [T]`: Core W's region-free `Slice T`, which lives where the
+                // borrow's origins say (R-Array).
+                ast::TyKind::Array(elem, None) => Ty::Slice(Box::new(lower_ty(env, elem, sc))),
                 _ => lower_ty(env, inner, sc),
             };
             Ty::Borrow(Mutability::of(*mutable), Box::new(inner_ty), origs)
@@ -1244,7 +1198,7 @@ pub fn lower_ty(env: &mut Env, ty: &ast::Ty, sc: TyScope<'_>) -> Ty {
 
 /// A written function type's shape: `fn(τ̄) -> τ with row` or the `dyn Fn(…)` of a `Box`. In a
 /// boxed closure's (`elide`), each borrowed parameter's unwritten regions are one fresh binder
-/// of the type, `&[T]` reading `for<__r1: region> … &Slice[__r1] T` as Rust's `for<'a>`, so a
+/// of the type, `&Box<T>` reading `for<__r1: region> … &Box[__r1] T` as Rust's `for<'a>`, so a
 /// call hands it a borrow from anywhere (surface.md §4, R-Dyn clause 6). `closed`: the type's
 /// span when its limit slot is closed (`ast::TyKind::Fn::closed`), which a fix writing `within`
 /// parenthesises.

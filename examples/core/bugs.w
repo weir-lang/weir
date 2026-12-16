@@ -1,7 +1,7 @@
 // Thirteen plausible bugs. Weir rejects every one before the program runs.
 // Bugs 7-10 are shapes from counterexamples.org (https://counterexamples.org).
 use std::buf::{Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::get_ref as buf_ref, Buf::slice_mut as buf_slice_mut};
-use std::slice::{get_mut as slice_ref_mut};
+use std::slice::{index_mut as slice_ref_mut};
 use std::task::{Tasks, Pool, Scope};
 
 effect Db { tail op log(m: Str) -> Unit; }
@@ -108,7 +108,7 @@ struct Client: destruct { conn: Conn, id: Int } drop {
 
 // Bug 11: two `&mut` views overlap at element 2 (`0..3` and `2..4`), and each goes to its own
 // task: the second view ends the first's exclusive loan, and both tasks may write element 2 (R-Loan, R-Spawn). Disjoint views are the shape of forkjoin.w.
-fn fill_view(s: &mut Slice[_] Int) -> Unit {
+fn fill_view(s: &mut Slice Int) -> Unit {
     let i = 0usize;
     loop {
         if i < s.len { let e = slice_ref_mut<Int>(&mut *s, i); *e = 1; i = add_proved(i, 1); } else { break () }

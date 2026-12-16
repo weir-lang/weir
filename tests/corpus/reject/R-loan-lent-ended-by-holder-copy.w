@@ -3,9 +3,9 @@
 //~ ERROR R-Loan @18
 //~ UNCHECKED violation borrow-liveness
 use std::alloc::{bump_alloc};
-struct R: forget copy { m: &mut Bytes[4096], n: Int }
+struct R: forget copy { m: &mut Array[4096] u8, n: Int }
 fn main() -> Int {
-    let b: Bytes[4096] = bytes_new(4096);
+    let b: Array[4096] u8 = array_repeat(0u8, 4096);
     with al = Bump(R { m: &mut b, n: 0 }, 0usize) {
         let a = arena[al]();
         with a { let r = rc[a.alloc](5); destroy r; };
@@ -18,7 +18,7 @@ handler Bump(mut r: R, mut used: usize) for Alloc {
             let q = self.r;
             mem_from_ptr(bump_alloc(bytes_storage(&mut *self.r.m), &mut self.used, &l), l.size)
         };
-        *self.r.m = bytes_new(4096);
+        *self.r.m = array_repeat(0u8, 4096);
         m
     }
     tail free(p: Mem[_]) { discard p }

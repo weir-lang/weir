@@ -8,7 +8,7 @@ effect Mk {
     tail op mk_y() -> Result<Unit, Int>;
     tail op spawn(f: held fn() -> Unit) -> Unit;
 }
-handler Two[sy: Sys, th: Threads](s: Slots[Unit, once], d: &Fd, x: &Bytes, y: &Bytes) for Mk shared strict cross {
+handler Two[sy: Sys, th: Threads](s: Slots[Unit, once], d: &Fd, x: &Slice u8, y: &Slice u8) for Mk shared strict cross {
     tail mk_x() { sys_run[sy](op_mkdirat(self.d, self.x)) }
     tail mk_y() { sys_run[sy](op_mkdirat(self.d, self.y)) }
     tail spawn(f: fn() -> Unit) { slot_push_ready(self.s, task(f)) }
@@ -27,33 +27,33 @@ handler Two[sy: Sys, th: Threads](s: Slots[Unit, once], d: &Fd, x: &Bytes, y: &B
         slot_drop(self.s)
     }
 }
-fn ino[sy: Sys, p: Panic](d: &Fd, path: &Bytes) -> Int {
-    let rec: Bytes[128] = bytes_new(128);
-    match sys_run[sy](op_statat(d, path, 0, &mut rec)) {
-        Ok(n) => wrap<u64, Int>(load_le<u64>[p](&rec, 24usize)),
+fn ino[sy: Sys, p: Panic](d: &Fd, path: &Slice u8) -> Int {
+    let rec: Array[128] u8 = array_repeat(0u8, 128);
+    match sys_run[sy](op_statat(d, path, 0, array_view_mut(&mut rec))) {
+        Ok(n) => wrap<u64, Int>(load_le<u64>[p](array_view(&rec), 24usize)),
         Err(e) => 0 -% e
     }
 }
 // --- case ---
 fn main[sy: Sys, th: Threads, al: Alloc, p: Panic]() -> Int {
-    let a: Bytes[1] = bytes_new(1);
-    put_str[p](&mut a, 0, "a");
-    let b: Bytes[1] = bytes_new(1);
-    put_str[p](&mut b, 0, "b");
-    let ax: Bytes[3] = bytes_new(3);
-    put_str[p](&mut ax, 0, "a/x");
-    let by: Bytes[3] = bytes_new(3);
-    put_str[p](&mut by, 0, "b/y");
+    let a: Array[1] u8 = array_repeat(0u8, 1);
+    put_str[p](array_view_mut(&mut a), 0, "a");
+    let b: Array[1] u8 = array_repeat(0u8, 1);
+    put_str[p](array_view_mut(&mut b), 0, "b");
+    let ax: Array[3] u8 = array_repeat(0u8, 3);
+    put_str[p](array_view_mut(&mut ax), 0, "a/x");
+    let by: Array[3] u8 = array_repeat(0u8, 3);
+    put_str[p](array_view_mut(&mut by), 0, "b/y");
     match sys_run[sy](op_cwd()) {
         Ok(d) => {
-            let ma = sys_run[sy](op_mkdirat(&d, &a));
-            let mb = sys_run[sy](op_mkdirat(&d, &b));
-            with ex = Two[sy, th](slots[al](), &d, &ax, &by) {
+            let ma = sys_run[sy](op_mkdirat(&d, array_view(&a)));
+            let mb = sys_run[sy](op_mkdirat(&d, array_view(&b)));
+            with ex = Two[sy, th](slots[al](), &d, array_view(&ax), array_view(&by)) {
                 ex.spawn(|| -> Unit { let r = ex.mk_x(); () });
                 ex.spawn(|| -> Unit { let r = ex.mk_y(); () });
                 ()
             };
-            let r = ino[sy, p](&d, &ax) *% 10 +% ino[sy, p](&d, &by);
+            let r = ino[sy, p](&d, array_view(&ax)) *% 10 +% ino[sy, p](&d, array_view(&by));
             sys_run[sy](op_close(d));
             r
         },

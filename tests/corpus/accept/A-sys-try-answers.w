@@ -2,15 +2,15 @@
 // 100: the first `recv` found nothing; +10: the `send` completed; +1: the second `recv` read the byte.
 //~ OUTCOMES value 111 | value 110 | value 100
 fn main[sy: Sys]() -> Int {
-    let out = bytes_new(1);
-    let inb = bytes_new(1);
+    let out = array_repeat(0u8, 1);
+    let inb = array_repeat(0u8, 1);
     match sys_run[sy](op_listen(0x7f000001u32, 8080u16, 4)) {
         Ok(l) => match sys_run[sy](op_connect(0x7f000001u32, 8080u16)) {
             Ok(cl) => match sys_run[sy](op_accept(&l)) {
                 Ok(sv) => {
-                    let early = match sys_try[sy](op_recv(&sv, &mut inb)) { Some(r) => 0, None => 100 };
-                    let sent = match sys_try[sy](op_send(&cl, &out)) { Some(r) => 10, None => 0 };
-                    let read = match sys_try[sy](op_recv(&sv, &mut inb)) {
+                    let early = match sys_try[sy](op_recv(&sv, array_view_mut(&mut inb))) { Some(r) => 0, None => 100 };
+                    let sent = match sys_try[sy](op_send(&cl, array_view(&out))) { Some(r) => 10, None => 0 };
+                    let read = match sys_try[sy](op_recv(&sv, array_view_mut(&mut inb))) {
                         Some(r) => match r { Ok(n) => { if n == 1usize { 1 } else { 0 } }, Err(e) => 0 },
                         None => 0
                     };

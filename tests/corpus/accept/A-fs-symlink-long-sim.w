@@ -11,31 +11,31 @@ fn count(r: Result<usize, Int>) -> Int {
 fn check(ok: Bool, what: Str) -> Unit {
     if ok { event(what) } else { event("wrong") }
 }
-fn fill[p: Panic](b: &mut Bytes, n: usize) -> Unit {
+fn fill[p: Panic](b: &mut Slice u8, n: usize) -> Unit {
     let k = 0usize;
     loop {
         if k < n { byte_set[p](b, k, 120u8); k = k +% 1usize } else { break }
     }
 }
 fn main[sy: Sys, p: Panic]() -> Int {
-    let short: Bytes[4095] = bytes_new(4095);
-    fill[p](&mut short, 4095usize);
-    let max: Bytes[4096] = bytes_new(4096);
-    fill[p](&mut max, 4096usize);
-    let over: Bytes[5000] = bytes_new(5000);
-    fill[p](&mut over, 5000usize);
-    let a: Bytes[1] = bytes_new(1); put_str[p](&mut a, 0, "a");
-    let b: Bytes[1] = bytes_new(1); put_str[p](&mut b, 0, "b");
-    let c: Bytes[1] = bytes_new(1); put_str[p](&mut c, 0, "c");
-    let back: Bytes[4096] = bytes_new(4096);
+    let short: Array[4095] u8 = array_repeat(0u8, 4095);
+    fill[p](array_view_mut(&mut short), 4095usize);
+    let max: Array[4096] u8 = array_repeat(0u8, 4096);
+    fill[p](array_view_mut(&mut max), 4096usize);
+    let over: Array[5000] u8 = array_repeat(0u8, 5000);
+    fill[p](array_view_mut(&mut over), 5000usize);
+    let a: Array[1] u8 = array_repeat(0u8, 1); put_str[p](array_view_mut(&mut a), 0, "a");
+    let b: Array[1] u8 = array_repeat(0u8, 1); put_str[p](array_view_mut(&mut b), 0, "b");
+    let c: Array[1] u8 = array_repeat(0u8, 1); put_str[p](array_view_mut(&mut c), 0, "c");
+    let back: Array[4096] u8 = array_repeat(0u8, 4096);
     match sys_run[sy](op_cwd()) {
         Ok(d) => {
-            check(unit(sys_run[sy](op_symlinkat(&d, &short, &a))) == 0, "4095: made");
-            check(count(sys_run[sy](op_readlinkat(&d, &a, &mut back))) == 4095, "read back 4095");
-            check(unit(sys_run[sy](op_symlinkat(&d, &max, &b))) == 36, "4096: ENAMETOOLONG");
-            check(unit(sys_run[sy](op_symlinkat(&d, &over, &c))) == 36, "5000: ENAMETOOLONG");
-            let rec: Bytes[128] = bytes_new(128);
-            check(count(sys_run[sy](op_statat(&d, &b, 0, &mut rec))) == 0 -% 2, "no link left");
+            check(unit(sys_run[sy](op_symlinkat(&d, array_view(&short), array_view(&a)))) == 0, "4095: made");
+            check(count(sys_run[sy](op_readlinkat(&d, array_view(&a), array_view_mut(&mut back)))) == 4095, "read back 4095");
+            check(unit(sys_run[sy](op_symlinkat(&d, array_view(&max), array_view(&b)))) == 36, "4096: ENAMETOOLONG");
+            check(unit(sys_run[sy](op_symlinkat(&d, array_view(&over), array_view(&c)))) == 36, "5000: ENAMETOOLONG");
+            let rec: Array[128] u8 = array_repeat(0u8, 128);
+            check(count(sys_run[sy](op_statat(&d, array_view(&b), 0, array_view_mut(&mut rec)))) == 0 -% 2, "no link left");
             sys_run[sy](op_close(d));
             0
         },

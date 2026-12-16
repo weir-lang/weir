@@ -5,7 +5,7 @@ effect Dev {
     once op wr(fd: &Fd) -> Result<usize, Int>;
     tail op spawn(f: held fn() -> Unit) -> Unit;
 }
-handler Ex[rx: Reactor, th: Threads](s: Slots[Unit, once], b: &Bytes) for Dev shared strict cross {
+handler Ex[rx: Reactor, th: Threads](s: Slots[Unit, once], b: &Slice u8) for Dev shared strict cross {
     once wr(fd: &Fd) cont k {
         let w = slot_new(self.s);
         slot_submit[rx](self.s, w, k, op_write_at(fd, self.b, 0usize));
@@ -29,25 +29,25 @@ handler Ex[rx: Reactor, th: Threads](s: Slots[Unit, once], b: &Bytes) for Dev sh
     }
 }
 fn main[rx: Reactor, th: Threads, al: Alloc, sy: Sys, p: Panic]() -> Int {
-    let buf: Bytes[1] = bytes_new(1);
-    let ok = byte_put(&mut buf, 0, 7u8);
+    let buf: Array[1] u8 = array_repeat(0u8, 1);
+    let ok = byte_put(array_view_mut(&mut buf), 0, 7u8);
     match sys_run[sy](op_cwd()) {
         Ok(d) => {
-            let name: Bytes[1] = bytes_new(1);
-            let named = byte_put(&mut name, 0, 102u8);
-            let r = match sys_run[sy](op_openat(&d, &name, 15)) {
+            let name: Array[1] u8 = array_repeat(0u8, 1);
+            let named = byte_put(array_view_mut(&mut name), 0, 102u8);
+            let r = match sys_run[sy](op_openat(&d, array_view(&name), 15)) {
                 Ok(fd) => {
                     let seen = 0;
-                    with ex = Ex[rx, th](slots[al](), &buf) {
+                    with ex = Ex[rx, th](slots[al](), array_view(&buf)) {
                         ex.spawn(|| -> Unit { let r = ex.wr(&fd); () });
                         let r2 = ex.wr(&fd);
-                        seen = from<u8, Int>(byte_at[p](&buf, 0))
+                        seen = from<u8, Int>(byte_at[p](array_view(&buf), 0))
                     };
-                    let ok2 = byte_put(&mut buf, 0, 9u8);
-                    let dst: Bytes[1] = bytes_new(1);
-                    let rr = sys_run[sy](op_read_at(&fd, &mut dst, 0usize));
+                    let ok2 = byte_put(array_view_mut(&mut buf), 0, 9u8);
+                    let dst: Array[1] u8 = array_repeat(0u8, 1);
+                    let rr = sys_run[sy](op_read_at(&fd, array_view_mut(&mut dst), 0usize));
                     sys_run[sy](op_close(fd));
-                    from<u8, Int>(byte_at[p](&dst, 0)) +% from<u8, Int>(byte_at[p](&buf, 0)) +% seen -% 7
+                    from<u8, Int>(byte_at[p](array_view(&dst), 0)) +% from<u8, Int>(byte_at[p](array_view(&buf), 0)) +% seen -% 7
                 },
                 Err(e) => e
             };

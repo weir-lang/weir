@@ -2,8 +2,8 @@
 // `s` holds the node `a[..]`; the range of `s` a second node depending on it, so the walk goes through both (`through_elements`).
 //~ ERROR R-Escape @9
 //~ UNCHECKED violation raw
-use std::slice::{get as slice_get, range as slice_range, range_checked as slice_sub};
-fn view[p: Panic]() -> &Slice[_] Int {
+use std::slice::{index as slice_get, range as slice_range, range_checked as slice_sub};
+fn view[p: Panic]() -> &Slice Int {
     let a = [1, 2, 3];
     let s = slice_range<Int>(array_view(&a), 0usize, 3usize);
     slice_sub<Int>[p](s, 1usize, s.len)

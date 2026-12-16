@@ -16,7 +16,7 @@ effect Tasks {
     once op park(w: Waker, d: Int) -> Bool;
     once op sleep(d: Int) -> Unit;
     once op poll(c: &Fd, m: Int) -> Result<Int, Int>;
-    once op send(c: &Fd, b: &Bytes) -> Result<usize, Int>;
+    once op send(c: &Fd, b: &Slice u8) -> Result<usize, Int>;
     tail op wake(w: Waker) -> Bool;
     tail op spawn(f: held fn() -> Unit) -> Unit;
 }
@@ -58,7 +58,7 @@ handler Pool[rx: Reactor, sy: Sys, th: Threads](s: Slots[Unit, once]) for Tasks 
         slot_submit[rx](self.s, w, k, op_poll(c, m));
         ()
     }
-    once send(c: &Fd, b: &Bytes) cont k {
+    once send(c: &Fd, b: &Slice u8) cont k {
         let w = slot_new(self.s);
         slot_submit[rx](self.s, w, k, op_send(c, b));
         ()
@@ -92,7 +92,7 @@ handler Pool[rx: Reactor, sy: Sys, th: Threads](s: Slots[Unit, once]) for Tasks 
 fn rounds() -> Int { 200 }
 fn dd() -> Int { 300000 }
 fn main[rx: Reactor, sy: Sys, th: Threads, al: Alloc, p: Panic]() -> Int {
-    let r: Bytes[8] = bytes_new(8);
+    let r: Array[8] u8 = array_repeat(0u8, 8);
     let n = 0;
     let bad = 0;
     let other = 0;
@@ -102,15 +102,15 @@ fn main[rx: Reactor, sy: Sys, th: Threads, al: Alloc, p: Panic]() -> Int {
     };
     loop {
         if n == rounds() { break } else { () };
-        sys_run[sy](op_getrandom(&mut r));
-        let jit = bit_and(wrap<u64, Int>(load_le<u64>[p](&r, 0usize)), 65535) -% 32768;
+        sys_run[sy](op_getrandom(array_view_mut(&mut r)));
+        let jit = bit_and(wrap<u64, Int>(load_le<u64>[p](array_view(&r), 0usize)), 65535) -% 32768;
         let res = atomic(0);
         let wt = atomic(0);
         match sys_run[sy](op_listen(0x7f000001u32, 0u16, 4)) {
             Ok(l) => {
-                let rec: Bytes[8] = bytes_new(8);
-                let port = match sys_run[sy](op_sockname(&l, 0, &mut rec)) {
-                    Ok(k) => load_le<u16>[p](&rec, 2usize),
+                let rec: Array[8] u8 = array_repeat(0u8, 8);
+                let port = match sys_run[sy](op_sockname(&l, 0, array_view_mut(&mut rec))) {
+                    Ok(k) => load_le<u16>[p](array_view(&rec), 2usize),
                     Err(e) => 0u16
                 };
                 match sys_run[sy](op_connect(0x7f000001u32, port)) {
@@ -128,8 +128,8 @@ fn main[rx: Reactor, sy: Sys, th: Threads, al: Alloc, p: Panic]() -> Int {
                                         });
                                         ex.spawn(|| -> Unit {
                                             ex.sleep(2000000);
-                                            let one: Bytes[1] = bytes_new(1);
-                                            let sent = ex.send(&c, &one);
+                                            let one: Array[1] u8 = array_repeat(0u8, 1);
+                                            let sent = ex.send(&c, array_view(&one));
                                             ()
                                         });
                                         let q = ex.park(w, dd());

@@ -79,7 +79,7 @@ pub(super) struct Na<'p> {
     hit: Option<Hit>,
     /// The tag each byte source's latest operand walk ended in (`span_walk`): a byte built-in
     /// reads and writes its spans after walking all its operands.
-    spans: std::cell::RefCell<Vec<((bool, Id), u64)>>,
+    spans: std::cell::RefCell<Vec<(SpanKey, u64)>>,
 }
 
 /// A run's first hit, and the span, trace length and stdout length then.
@@ -132,10 +132,11 @@ impl Route<'_> {
     }
 }
 
-/// The source a byte built-in's operand names: whether it is a raw allocation, and its id.
-pub(super) type SpanKey = (bool, Id);
+/// The source a byte built-in's operand names: the raw allocation its view lies in, an array's
+/// view allocation (`RawAlloc::elems`) or a `Buf<u8>`'s block.
+pub(super) type SpanKey = Id;
 
-/// What a footprint names in `Na::index`: a location, an object whose every field and byte it
+/// What a footprint names in `Na::index`: a location, an object whose every field and element it
 /// holds (or an array a stretch lies in), or a raw allocation a stretch lies in.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Key {
@@ -283,23 +284,16 @@ fn conflict(seen: u8, o_read: u8, o_write: u8) -> bool {
 pub(super) struct Foot {
     locs: IdSet<Loc>,
     objs: IdSet<Id>,
-    bytes: Option<(Id, usize, usize)>,
     stretch: Option<Stretch>,
     path: Vec<Loc>,
 }
 
 impl Foot {
-    /// Whether it holds location `loc`, but for a field or byte of an object its stretch's
+    /// Whether it holds location `loc`, but for a field or element of an object its stretch's
     /// slots hold in place (`Na::holds`).
     fn holds(&self, loc: Loc) -> bool {
         match loc {
             Loc::Field(o, _) if self.objs.contains(&o) => true,
-            Loc::Byte(o, i) => {
-                self.objs.contains(&o)
-                    || self
-                        .bytes
-                        .is_some_and(|(b, off, n)| b == o && (off..off + n).contains(&i))
-            }
             l => self.locs.contains(&l) || self.stretch.is_some_and(|s| s.at(l).is_some()),
         }
     }
@@ -327,14 +321,9 @@ impl Foot {
         self.locs.insert(l);
     }
 
-    /// It holds object `o`'s every field and byte; whether `o` is new to it.
+    /// It holds object `o`'s every field and element; whether `o` is new to it.
     pub(super) fn hold_obj(&mut self, o: Id) -> bool {
         self.objs.insert(o)
-    }
-
-    /// It holds bytes `off .. off + n` of `Bytes` object `o`.
-    pub(super) fn hold_span(&mut self, o: Id, off: usize, n: usize) {
-        self.bytes = Some((o, off, n));
     }
 
     /// It holds slots `k .. k + n` of raw allocation `a`, the view of array `elems` if it names
@@ -355,7 +344,7 @@ impl Foot {
 
     fn keys(&self) -> impl Iterator<Item = Key> + '_ {
         let locs = self.locs.iter().chain(&self.path).map(|&l| Key::Loc(l));
-        let objs = self.objs.iter().copied().chain(self.bytes.map(|b| b.0));
+        let objs = self.objs.iter().copied();
         let stretch = self.stretch.map(|s| s.key);
         locs.chain(objs.map(Key::Obj)).chain(stretch)
     }
@@ -433,7 +422,7 @@ impl Na<'_> {
     fn holds(&self, f: &Foot, loc: Loc) -> bool {
         let o = match loc {
             _ if f.holds(loc) => return true,
-            Loc::Field(o, _) | Loc::Byte(o, _) => o,
+            Loc::Field(o, _) => o,
             _ => return false,
         };
         f.stretch.is_some_and(|s| {
@@ -448,7 +437,7 @@ impl Na<'_> {
     fn named(&self, loc: Loc) -> bool {
         let key = |k| self.index.contains_key(&k);
         let whole = match loc {
-            Loc::Field(o, _) | Loc::Byte(o, _) => key(Key::Obj(o)) || self.held.contains_key(&o),
+            Loc::Field(o, _) => key(Key::Obj(o)) || self.held.contains_key(&o),
             Loc::Raw(a, _) => key(Key::Raw(a)),
             _ => false,
         };
@@ -755,9 +744,9 @@ mod tests {
     use super::*;
 
     /// A footprint's share of a checkpoint's estimate (`Foot::bytes`, `M::bytes`): a slot and
-    /// its control byte for each location it holds and each slot on its way, 8 bytes an object,
-    /// a byte span nothing. tests/copies.rs bands whole copies, in which a footprint is too small
-    /// a part to tell its terms apart.
+    /// its control byte for each location it holds and each slot on its way, 8 bytes an object.
+    /// tests/copies.rs bands whole copies, in which a footprint is too small a part to tell its
+    /// terms apart.
     #[test]
     fn a_footprint_counts_its_locations_its_way_and_its_objects() {
         let mut f = Foot::default();
@@ -767,7 +756,6 @@ mod tests {
         f.pass(Loc::Field(7, 0));
         f.pass(Loc::Field(7, 1));
         assert!(f.hold_obj(9) && f.hold_obj(10));
-        f.hold_span(4, 0, 100);
         let seen = std::mem::size_of::<(Loc, u8)>();
         assert_eq!(f.bytes(), 5 * seen + 16);
         assert!(f.passes(Loc::Field(7, 1)) && !f.passes(Loc::Cell(0)));

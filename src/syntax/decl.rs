@@ -514,7 +514,7 @@ pub struct ConstRef {
     pub role: ConstRole,
 }
 
-/// Where a `const` is read: as a value in an expression, as a `Bytes` length, or as a fact term
+/// Where a `const` is read: as a value in an expression, as a type length, or as a fact term
 /// (`requires`, `invariant`, an element range), where the parse writes its value as the term's
 /// constant (W-Const clause 3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

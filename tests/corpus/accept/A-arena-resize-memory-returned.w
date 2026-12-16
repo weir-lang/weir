@@ -6,7 +6,7 @@ fn main[al: Alloc]() -> Int {
     let n = 0;
     loop {
         if i == 20 { break } else { () };
-        let held: Bytes[4096] = bytes_new(4096);
+        let held: Array[4096] u8 = array_repeat(0u8, 4096);
         let s = arena[al]();
         with s {
             let x = alloc_raw<u64>[s.alloc](2097152usize);

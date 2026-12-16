@@ -1,7 +1,7 @@
 // corpus.md §5.W.9 A-slice-disjoint-spawn ✅ R-Disjoint: two `&mut` views of disjoint halves handed to two tasks
 
 use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::get as buf_get, Buf::slice_mut as buf_slice_mut};
-use std::slice::{get_mut as slice_ref_mut};
+use std::slice::{index_mut as slice_ref_mut};
 // --- shared setup ---
 effect Tasks {
     tail op open() -> Group;
@@ -61,7 +61,7 @@ handler Scope[t: Tasks portable migrates cross](g: Group) for Fork shared cross 
 // The views lend elements `0..m` and `m..n`, ghost bounds the facts keep apart, so R-Spawn admits both tasks. Ported from `Nursery` children (the `Spawn` stack is gone).
 //~ OUTCOME value 3
 //~ EVERY value 3
-fn fill(s: &mut Slice[_] Int, x: Int) -> Unit {
+fn fill(s: &mut Slice Int, x: Int) -> Unit {
     let i = 0usize;
     loop {
         if i < s.len {

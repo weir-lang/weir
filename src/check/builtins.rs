@@ -402,7 +402,7 @@ impl<'p> Checker<'p> {
                 self.check_panic_never(ctx, flow, s, &[usize_ty.clone(), usize_ty])
             }
             Builtin::PanicDetail => {
-                let view = Ty::Borrow(Mutability::Shared, Box::new(Ty::Bytes(None)), None);
+                let view = Ty::byte_view(Mutability::Shared);
                 self.check_panic_never(ctx, flow, s, &[Ty::Str, view])
             }
             Builtin::Float(FloatOp::FromBits) => self.check_from_bits(ctx, flow, s),
@@ -424,7 +424,6 @@ impl<'p> Checker<'p> {
             Builtin::SpinLoop => ExprInfo::of(Ty::Unit),
             Builtin::Prefetch | Builtin::PrefetchWrite => self.check_prefetch(ctx, flow, s),
             Builtin::Convert(op) => self.check_convert(ctx, flow, op, targs, args, span),
-            Builtin::BytesNew => self.check_bytes_new(args, span),
             Builtin::Bytes(op) => self.check_bytes_op(ctx, flow, op, s),
             Builtin::Array(op) => self.check_array_op(ctx, flow, op, s),
             Builtin::Word(op) => self.check_value_op(
@@ -1314,9 +1313,8 @@ impl<'p> Checker<'p> {
     }
 
     /// The operands `oargs` of device op `op`, made at `span`, whose effects join `eff`, each
-    /// checked against its parameter; a byte-buffer borrow unsizes here as at a call (R-Bytes).
-    /// The device writes through each `&mut Bytes` buffer, as a store built-in does
-    /// (`write_through_operand`, R-Loan clause 15).
+    /// checked against its parameter. The device writes through each `&mut Slice u8` buffer, as a
+    /// store built-in does (`write_through_operand`, R-Loan clause 15).
     fn device_args(
         &mut self,
         ctx: &mut Ctx,
@@ -1329,9 +1327,7 @@ impl<'p> Checker<'p> {
         let ops = self.check_operands(ctx, flow, (op.name(), oargs), |_, _, _| None, span);
         for (i, ((p, a), x)) in op.params().iter().zip(oargs).zip(&ops.infos).enumerate() {
             let want = p.ty();
-            if !super::tywalk::unsizes_bytes(&want, &x.ty) {
-                self.expect_ty(&want, &x.ty, a.span);
-            }
+            self.expect_ty(&want, &x.ty, a.span);
             if *p == DeviceParam::BufMut {
                 self.write_through_operand(ctx, flow, (a, &x.origins, i + 1), op.name(), span);
             }
@@ -2112,7 +2108,7 @@ impl<'p> Checker<'p> {
     }
 
     /// R-PanicSite: `panic_bounds[p](i, len)`, two `usize` operands, and `panic_detail[p](m,
-    /// detail)`, a `Str` and a `&Bytes` view; neither returns.
+    /// detail)`, a `Str` and a `&Slice u8` view; neither returns.
     fn check_panic_never(
         &mut self,
         ctx: &mut Ctx,
@@ -2598,7 +2594,7 @@ impl<'p> Checker<'p> {
         let ops = self.check_operands(ctx, flow, (s.name, s.args), |_, _, _| None, s.span);
         let ty = &ops.infos[0].ty;
         let ok = match ty {
-            Ty::Borrow(_, t, _) => !matches!(**t, Ty::Slice(..) | Ty::Bytes(None)),
+            Ty::Borrow(_, t, _) => !matches!(**t, Ty::Slice(..)),
             Ty::Ptr(..) => true,
             t => has_error(t),
         };

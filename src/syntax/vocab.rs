@@ -262,10 +262,11 @@ impl Mutability {
     }
 }
 
-/// The length of a `Bytes[n]`: an integer literal, or a `usize` `const` (W-Const clause 3)
-/// with the value `fill_values` wrote in, `None` while it has none (R-Comptime clause 2). A
-/// known length compares, orders and hashes by its value alone, so `Bytes[N]` is `Bytes[4]`
-/// when `N` is 4; one without a value is equal only to itself, by the `const` it names.
+/// The length of an `Array[n] T`, `Simd[n] T` or `Mask[n] T`: an integer literal, or a `usize`
+/// `const` (W-Const clause 3) with the value `fill_values` wrote in, `None` while it has none
+/// (R-Comptime clause 2). A known length compares, orders and hashes by its value alone, so
+/// `Array[N] u8` is `Array[4] u8` when `N` is 4; one without a value is equal only to itself,
+/// by the `const` it names.
 #[derive(Clone, Debug)]
 pub enum Len {
     Lit(u64),

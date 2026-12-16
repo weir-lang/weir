@@ -14,51 +14,51 @@ fn check(ok: Bool, what: Str) -> Unit {
 fn both(a: Bool, b: Bool) -> Bool {
     if a { b } else { false }
 }
-fn at(b: &Bytes, i: usize) -> Int {
+fn at(b: &Slice u8, i: usize) -> Int {
     match byte_get(b, i) { Some(v) => from<u8, Int>(v), None => 0 -% 1 }
 }
 fn main[sy: Sys, p: Panic]() -> Int {
-    let ab: Bytes[2] = bytes_new(2);
-    put_str[p](&mut ab, 0, "ab");
-    let one: Bytes[1] = bytes_new(1);
-    put_str[p](&mut one, 0, "x");
-    let seven: Bytes[7] = bytes_new(7);
-    let meta: Bytes[128] = bytes_new(128);
-    let buf: Bytes[4] = bytes_new(4);
-    let none: Bytes[0] = bytes_new(0);
-    let rec: Bytes[8] = bytes_new(8);
+    let ab: Array[2] u8 = array_repeat(0u8, 2);
+    put_str[p](array_view_mut(&mut ab), 0, "ab");
+    let one: Array[1] u8 = array_repeat(0u8, 1);
+    put_str[p](array_view_mut(&mut one), 0, "x");
+    let seven: Array[7] u8 = array_repeat(0u8, 7);
+    let meta: Array[128] u8 = array_repeat(0u8, 128);
+    let buf: Array[4] u8 = array_repeat(0u8, 4);
+    let none: Array[0] u8 = array_repeat(0u8, 0);
+    let rec: Array[8] u8 = array_repeat(0u8, 8);
     match sys_run[sy](op_listen(0x7f000001u32, 9000u16, 4)) {
         Ok(l) => {
             match sys_run[sy](op_connect(0x7f000001u32, 9000u16)) {
                 Ok(c) => {
                     match sys_run[sy](op_accept(&l)) {
                         Ok(s) => {
-                            check(count(sys_run[sy](op_send(&c, &ab))) == 2, "sent ab");
-                            let n = count(sys_run[sy](op_sockname(&c, 1, &mut rec)));
-                            check(both(both(n == 8, at(&rec, 0usize) == 4), both(both(at(&rec, 2usize) == 40, at(&rec, 3usize) == 35), both(at(&rec, 4usize) == 127, at(&rec, 7usize) == 1))), "peer at 127.0.0.1:9000");
-                            let n = count(sys_run[sy](op_sockname(&c, 0, &mut rec)));
-                            check(both(n == 8, both(at(&rec, 2usize) == 0, at(&rec, 3usize) == 128)), "own port 32768");
-                            check(count(sys_run[sy](op_sockname(&l, 1, &mut rec))) == 0 -% 107, "listener's peer: ENOTCONN");
-                            check(count(sys_run[sy](op_sockname(&c, 0, &mut seven))) == 0 -% 34, "short record: ERANGE");
-                            let r = count(sys_run[sy](op_fstat(&c, &mut meta)));
-                            check(both(r == 128, from<u32, Int>(load_le<u32>[p](&meta, 4usize)) == 49663), "a socket's mode 0140777");
+                            check(count(sys_run[sy](op_send(&c, array_view(&ab)))) == 2, "sent ab");
+                            let n = count(sys_run[sy](op_sockname(&c, 1, array_view_mut(&mut rec))));
+                            check(both(both(n == 8, at(array_view(&rec), 0usize) == 4), both(both(at(array_view(&rec), 2usize) == 40, at(array_view(&rec), 3usize) == 35), both(at(array_view(&rec), 4usize) == 127, at(array_view(&rec), 7usize) == 1))), "peer at 127.0.0.1:9000");
+                            let n = count(sys_run[sy](op_sockname(&c, 0, array_view_mut(&mut rec))));
+                            check(both(n == 8, both(at(array_view(&rec), 2usize) == 0, at(array_view(&rec), 3usize) == 128)), "own port 32768");
+                            check(count(sys_run[sy](op_sockname(&l, 1, array_view_mut(&mut rec)))) == 0 -% 107, "listener's peer: ENOTCONN");
+                            check(count(sys_run[sy](op_sockname(&c, 0, array_view_mut(&mut seven)))) == 0 -% 34, "short record: ERANGE");
+                            let r = count(sys_run[sy](op_fstat(&c, array_view_mut(&mut meta))));
+                            check(both(r == 128, from<u32, Int>(load_le<u32>[p](array_view(&meta), 4usize)) == 49663), "a socket's mode 0140777");
                             check(unit(sys_run[sy](op_shutdown(&c, 1))) == 0, "shut write");
-                            check(count(sys_run[sy](op_recv(&s, &mut buf))) == 2, "read ab");
-                            check(count(sys_run[sy](op_recv(&s, &mut buf))) == 0, "then end of file");
-                            let sent = count(sys_run[sy](op_send(&s, &one)));
-                            check(both(sent == 1, count(sys_run[sy](op_recv(&c, &mut buf))) == 1), "reply read");
-                            check(count(sys_run[sy](op_send(&c, &one))) == 0 -% 32, "send after shut: EPIPE");
-                            check(count(sys_run[sy](op_send(&s, &one))) == 1, "queued");
+                            check(count(sys_run[sy](op_recv(&s, array_view_mut(&mut buf)))) == 2, "read ab");
+                            check(count(sys_run[sy](op_recv(&s, array_view_mut(&mut buf)))) == 0, "then end of file");
+                            let sent = count(sys_run[sy](op_send(&s, array_view(&one))));
+                            check(both(sent == 1, count(sys_run[sy](op_recv(&c, array_view_mut(&mut buf)))) == 1), "reply read");
+                            check(count(sys_run[sy](op_send(&c, array_view(&one)))) == 0 -% 32, "send after shut: EPIPE");
+                            check(count(sys_run[sy](op_send(&s, array_view(&one)))) == 1, "queued");
                             check(unit(sys_run[sy](op_shutdown(&c, 0))) == 0, "shut read");
-                            let empty = count(sys_run[sy](op_send(&s, &none)));
-                            check(both(empty == 0, count(sys_run[sy](op_sockname(&c, 1, &mut rec))) == 8), "an empty send resets nothing");
-                            check(count(sys_run[sy](op_send(&s, &one))) == 1, "later byte sent");
-                            check(count(sys_run[sy](op_recv(&c, &mut none))) == 0, "empty read of a queue: 0");
-                            check(count(sys_run[sy](op_recv(&c, &mut buf))) == 1, "queued byte read first");
-                            check(count(sys_run[sy](op_recv(&c, &mut none))) == 0 -% 104, "then ECONNRESET to an empty read");
-                            check(count(sys_run[sy](op_recv(&c, &mut buf))) == 0, "then end of file");
-                            check(count(sys_run[sy](op_send(&s, &one))) == 0 -% 32, "sender after the reset: EPIPE");
-                            check(count(sys_run[sy](op_sockname(&c, 1, &mut rec))) == 0 -% 107, "peer after the reset: ENOTCONN");
+                            let empty = count(sys_run[sy](op_send(&s, array_view(&none))));
+                            check(both(empty == 0, count(sys_run[sy](op_sockname(&c, 1, array_view_mut(&mut rec)))) == 8), "an empty send resets nothing");
+                            check(count(sys_run[sy](op_send(&s, array_view(&one)))) == 1, "later byte sent");
+                            check(count(sys_run[sy](op_recv(&c, array_view_mut(&mut none)))) == 0, "empty read of a queue: 0");
+                            check(count(sys_run[sy](op_recv(&c, array_view_mut(&mut buf)))) == 1, "queued byte read first");
+                            check(count(sys_run[sy](op_recv(&c, array_view_mut(&mut none)))) == 0 -% 104, "then ECONNRESET to an empty read");
+                            check(count(sys_run[sy](op_recv(&c, array_view_mut(&mut buf)))) == 0, "then end of file");
+                            check(count(sys_run[sy](op_send(&s, array_view(&one)))) == 0 -% 32, "sender after the reset: EPIPE");
+                            check(count(sys_run[sy](op_sockname(&c, 1, array_view_mut(&mut rec)))) == 0 -% 107, "peer after the reset: ENOTCONN");
                             check(unit(sys_run[sy](op_shutdown(&s, 1))) == 107, "shutdown after the reset: ENOTCONN");
                             check(unit(sys_run[sy](op_shutdown(&c, 3))) == 22, "how 3: EINVAL");
                             check(unit(sys_run[sy](op_shutdown(&l, 1))) == 0, "listener write shutdown: 0");

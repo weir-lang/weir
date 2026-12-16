@@ -1157,7 +1157,7 @@ impl<'p> Checker<'p> {
             );
             let msg = format!("{head}; give the handled type a region parameter of the handler");
             let surface = format!(
-                "{head}; name `heap` in the op's other parameters (`&Slice<T> in heap` for `&[T]`), or make `{}` an inherent method of the type (`impl T {{ fn {}(…) }}`): an `impl` of a trait declares no region parameter",
+                "{head}; name `heap` in the op's other parameters (`Box<T> in heap` for `Box<T>`), or make `{}` an inherent method of the type (`impl T {{ fn {}(…) }}`): an `impl` of a trait declares no region parameter",
                 o.name, o.name
             );
             self.err_surface(Rule::Canon, c.span, msg, Some(surface));

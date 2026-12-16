@@ -134,14 +134,14 @@ impl BodyLowerer<'_> {
                     _ => ITy::Bool,
                 }
             }
+            // A view names no region: where its slots live is its origins' (R-UnsafeScope).
             RawOp::PtrSlice | RawOp::PtrSliceMut => {
                 operands(self, &[Some(USIZE)]);
-                let r = ptr
-                    .as_ref()
-                    .map_or(IRegion::Named(self.ambient()), |(r, _)| r.clone());
                 let m = Mutability::of(op == RawOp::PtrSliceMut);
-                ITy::Borrow(m, Box::new(ITy::Slice(r, Box::new(elem()))), None)
+                ITy::Borrow(m, Box::new(ITy::Slice(Box::new(elem()))), None)
             }
+            // The pointer's region is the one its position expects, else the ambient one, as
+            // for a region only a result names (decision 10800).
             RawOp::SlicePtr => {
                 let Some(a0) = args.first() else {
                     return ITy::Error;
@@ -152,17 +152,17 @@ impl BodyLowerer<'_> {
                 while let ITy::Borrow(_, inner, _) = t {
                     t = self.infer.shallow_resolve(&inner).clone();
                 }
+                let exp_reg = match expected.map(|t| self.infer.shallow_resolve(t)) {
+                    Some(ITy::Ptr(r, _)) => Some(r.clone()),
+                    _ => None,
+                };
                 match t {
-                    ITy::Slice(r, elem) => ITy::Ptr(r, elem),
+                    ITy::Slice(elem) => ITy::Ptr(
+                        exp_reg.unwrap_or_else(|| IRegion::Named(self.ambient())),
+                        elem,
+                    ),
                     _ => ITy::Error,
                 }
-            }
-            RawOp::SliceBytes | RawOp::SliceBytesMut => {
-                for a in args {
-                    core_args.push(self.lower_expr(a, None).0);
-                }
-                let m = Mutability::of(op == RawOp::SliceBytesMut);
-                ITy::Borrow(m, Box::new(ITy::Bytes(None)), None)
             }
             // A buffer's bytes as storage of the allocator whose clause this is; the checker
             // gives the pointer that allocator's region.

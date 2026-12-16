@@ -2,8 +2,8 @@
 // The exit's parameter check (`result_escape`) walks the `Element` node to `a` as the block's end does.
 //~ ERROR R-Escape @7
 //~ UNCHECKED violation raw
-use std::slice::{get as slice_get, range as slice_range};
-fn view(a: Array[3] Int) -> &Slice[_] Int {
+use std::slice::{index as slice_get, range as slice_range};
+fn view(a: Array[3] Int) -> &Slice Int {
     slice_range<Int>(array_view(&a), 0usize, 3usize)
 }
 fn main() -> Int {

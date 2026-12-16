@@ -158,8 +158,10 @@ impl<'p> Checker<'p> {
                     self.raw_slot_write(ctx, &r, Some(&args[0]));
                     self.opaque_check(&t, args[0].span);
                     self.expect_ty(&t, &v.ty, args[1].span);
-                    let dr = self.drop_row(&t);
-                    self.note_destroyed(ctx, &dr, Some(&r));
+                    if !info.exposed {
+                        let dr = self.drop_row(&t);
+                        self.note_destroyed(ctx, &dr, Some(&r));
+                    }
                     if self.carries_borrow(&t) {
                         self.store_into_region(ctx, flow, &r, &v.origins, args[1].span);
                     }
@@ -175,8 +177,10 @@ impl<'p> Checker<'p> {
                     self.raw_slot_write(ctx, &rd, None);
                     self.opaque_check(&ts, args[0].span);
                     self.expect_ty(&ts, &td, args[1].span);
-                    let dr = self.drop_row(&td);
-                    self.note_destroyed(ctx, &dr, Some(&rd));
+                    if !d.exposed {
+                        let dr = self.drop_row(&td);
+                        self.note_destroyed(ctx, &dr, Some(&rd));
+                    }
                     if self.carries_borrow(&ts) {
                         let moved = self.region_store_origins(ctx, flow, &rs);
                         self.store_into_region(ctx, flow, &rd, &moved, args[1].span);
@@ -230,10 +234,19 @@ impl<'p> Checker<'p> {
             // storage lives as long as the instance, so the bytes must too (R-Store clause 6).
             RawOp::BytesStorage => {
                 let b = self.check_expr(ctx, flow, &args[0]);
-                let is_bytes = matches!(&b.ty, Ty::Borrow(Mutability::Mut, t, _)
-                    if matches!(**t, Ty::Bytes(_)));
+                // A byte buffer: a `&mut` byte array, or a `&mut` byte view.
+                let is_bytes = match &b.ty {
+                    Ty::Borrow(Mutability::Mut, t, _) => {
+                        matches!(&**t, Ty::Array(_, e) if **e == Ty::Fixed(IntTy::U8))
+                            || b.ty.is_byte_view(Mutability::Mut)
+                    }
+                    _ => false,
+                };
                 if !is_bytes && b.ty != Ty::Error {
-                    let msg = format!("`bytes_storage` takes a `&mut Bytes`, found `{}`", b.ty);
+                    let msg = format!(
+                        "`bytes_storage` takes a `&mut Array[n] u8` or a `&mut Slice u8`, found `{}`",
+                        b.ty
+                    );
                     self.err(Rule::Type, args[0].span, msg);
                 }
                 let own = ctx.clause.as_ref().and_then(|c| c.own_storage.clone());
@@ -306,6 +319,11 @@ impl<'p> Checker<'p> {
                 ExprInfo::new(Ty::Unit, info.eff)
             }
             // A view of `n` slots is a borrow of each, as `ptr_ref`/`ptr_mut` of one (decision 429).
+            // The view names no region: where its slots live is its origins, the region's owner
+            // where this unit binds it (decision 12554), as `ptr_ref`'s. A mutable view needs no
+            // slot initialised, so it is where its storage takes the `T`s written through it: a
+            // raw store into `r` (R-TypeBound clause 10), unless its slots are ones a view
+            // already exposed (`ExprInfo::exposed`).
             RawOp::PtrSlice | RawOp::PtrSliceMut => {
                 let (p, mut info) = self.raw_ptr_arg(ctx, flow, &args[0], op);
                 self.usize_operand(ctx, flow, &args[1], &mut info.eff);
@@ -313,60 +331,58 @@ impl<'p> Checker<'p> {
                     return ExprInfo::new(Ty::Error, info.eff);
                 };
                 self.opaque_check(&t, args[0].span);
+                if op == RawOp::PtrSliceMut && !info.exposed {
+                    let dr = self.drop_row(&t);
+                    self.note_destroyed(ctx, &dr, Some(&r));
+                }
                 let origins = self.region_store_origins(ctx, flow, &r);
-                let view = Ty::Slice(r, Box::new(t));
+                let view = Ty::Slice(Box::new(t));
                 let m = Mutability::of(op == RawOp::PtrSliceMut);
                 let ty = Ty::Borrow(m, Box::new(view), None);
                 ExprInfo::new(ty, info.eff).with_origins(origins)
             }
             // The pointer carries no origin: a `Ptr` names its region, and only `unsafe` reads it.
+            // A view names none, so the pointer's is the one only the result names (R-Home clause
+            // 8, decision 10800): the expected type's, else the unit's ambient one. Safe code
+            // reads through no `Ptr`, and a store through it keeps only referents' origins. Taken
+            // from a view reached through `&mut` (`s`, or `&*s` of such a local `s`), it points
+            // into slots that view exposes: a store through it, or a view of them, is charged
+            // nothing more (`ExprInfo::exposed`).
             RawOp::SlicePtr => {
+                let mut_view = |t: &Ty| matches!(t, Ty::Borrow(Mutability::Mut, v, _) if matches!(**v, Ty::Slice(_)));
+                let reborrow = match &args[0].kind {
+                    ExprKind::Borrow(_, place) => match &place.kind {
+                        ExprKind::Deref(v, _) => ctx.var_local(v),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let reborrowed = reborrow.is_some_and(|id| mut_view(ctx.locals[id].ty()));
                 let s = self.check_expr(ctx, flow, &args[0]);
+                let exposed = reborrowed || mut_view(&s.ty);
                 let slice = match &s.ty {
                     Ty::Borrow(_, v, _) => match &**v {
-                        Ty::Slice(r, t) => Some(Ty::Ptr(r.clone(), t.clone())),
+                        Ty::Slice(t) => {
+                            let r = match expected {
+                                Some(Ty::Ptr(r, _)) => r.clone(),
+                                _ => self.ambient_id(),
+                            };
+                            Some(Ty::Ptr(r, t.clone()))
+                        }
                         _ => None,
                     },
                     _ => None,
                 };
                 let ty = slice.unwrap_or_else(|| {
                     if s.ty != Ty::Error {
-                        let msg = format!("`slice_ptr` takes a `&Slice[r] T`, found `{}`", s.ty);
+                        let msg = format!("`slice_ptr` takes a `&Slice T`, found `{}`", s.ty);
                         self.err(Rule::Type, args[0].span, msg);
                     }
                     Ty::Error
                 });
-                ExprInfo::new(ty, s.eff)
-            }
-            // The bytes a `u8` slice views, as a `&Bytes` of the slice's mutability borrowing
-            // what the slice borrows (R-Bytes, decisions 4031, 4500): `slice_bytes` of a shared
-            // slice, `slice_bytes_mut` of a `&mut` one.
-            RawOp::SliceBytes | RawOp::SliceBytesMut => {
-                let s = self.check_expr(ctx, flow, &args[0]);
-                let m = if op == RawOp::SliceBytes {
-                    Mutability::Shared
-                } else {
-                    Mutability::Mut
-                };
-                let viewed = match &s.ty {
-                    Ty::Borrow(sm, v, _) if *sm == m => {
-                        matches!(&**v, Ty::Slice(_, t) if **t == Ty::Fixed(IntTy::U8))
-                    }
-                    _ => false,
-                };
-                if !viewed {
-                    if s.ty != Ty::Error {
-                        let (name, want) = match m {
-                            Mutability::Shared => ("slice_bytes", "&Slice[r] u8"),
-                            Mutability::Mut => ("slice_bytes_mut", "&mut Slice[r] u8"),
-                        };
-                        let msg = format!("`{name}` takes a `{want}`, found `{}`", s.ty);
-                        self.err(Rule::Type, args[0].span, msg);
-                    }
-                    return ExprInfo::new(Ty::Error, s.eff);
-                }
-                let ty = Ty::Borrow(m, Box::new(Ty::Bytes(None)), None);
-                ExprInfo::new(ty, s.eff).with_origins(s.origins)
+                let mut info = ExprInfo::new(ty, s.eff);
+                info.exposed = exposed;
+                info
             }
             // A storage block and its address (decision 653): the address carries no
             // origin, as `slice_ptr`'s does not; `mem_into_ptr` consumes the block.

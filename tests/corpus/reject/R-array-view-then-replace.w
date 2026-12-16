@@ -2,7 +2,7 @@
 // `v` views `a`; `replace(&mut a, [4, 5, 6])` returns a copy of the old elements and overwrites them; `v` is read after. Unchecked, the overwritten array ended at the `replace`, as at an assignment (`raw`, through the view's slots): before decision 4865 the interpreter left it live, and the view read the old element.
 //~ ERROR R-Loan @10
 //~ UNCHECKED violation raw
-use std::slice::{get as slice_get};
+use std::slice::{index as slice_get};
 fn main() -> Int {
     let a = [1, 2, 3];
     let v = array_view(&a);

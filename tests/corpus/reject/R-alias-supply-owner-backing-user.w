@@ -4,7 +4,7 @@
 //~ UNCHECKED violation effect-row
 use std::alloc::{bump_alloc};
 limit soft = names only {Alloc} ground {};
-handler Loud[s: Stdout](mut buf: &mut Bytes, mut used: usize) for Alloc {
+handler Loud[s: Stdout](mut buf: &mut Slice u8, mut used: usize) for Alloc {
     tail alloc(l: Layout) { s.write("refill\n"); unsafe { mem_from_ptr(bump_alloc(bytes_storage(&mut *self.buf), &mut self.used, &l), l.size) } }
     tail free(p: Mem[_]) { discard p }
     tail resize(p: &mut Mem[_], l: Layout) { () }
@@ -14,8 +14,8 @@ fn rt_p(p: &mut Pool[Int]) -> Int within soft {
     1
 }
 fn main[s: Stdout]() -> Int {
-    let buf = bytes_new(4096);
-    with b = Loud[s](&mut buf, 0usize) {
+    let buf = array_repeat(0u8, 4096);
+    with b = Loud[s](array_view_mut(&mut buf), 0usize) {
         let p = pool[b]();
         let n = rt_p(&mut p);
         destroy p;

@@ -697,7 +697,7 @@ impl Bodies {
 }
 
 /// Where a program spells a byte length with a `const` (`ConstRole::Len`), by item, in parse
-/// order, by `Site`. `Len` compares by value (`Bytes[N]` equals `Bytes[4]` while `N` is 4) but
+/// order, by `Site`. `Len` compares by value (`Array[N] u8` equals `Array[4] u8` while `N` is 4) but
 /// a message prints the spelling, so two programs equal but here have checks that print
 /// differently.
 #[derive(Default)]

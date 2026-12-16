@@ -4,7 +4,7 @@
 //~ UNCHECKED violation cont-capture
 use std::alloc::{bump_alloc};
 struct V: forget { id: Int }
-handler Fixed(mut buf: &mut Bytes, mut used: usize) for Alloc { tail alloc(l: Layout) { unsafe { mem_from_ptr(bump_alloc(bytes_storage(&mut *self.buf), &mut self.used, &l), l.size) } } tail free(p: Mem[_]) { discard p } tail resize(p: &mut Mem[_], l: Layout) { () } }
+handler Fixed(mut buf: &mut Slice u8, mut used: usize) for Alloc { tail alloc(l: Layout) { unsafe { mem_from_ptr(bump_alloc(bytes_storage(&mut *self.buf), &mut self.used, &l), l.size) } } tail free(p: Mem[_]) { discard p } tail resize(p: &mut Mem[_], l: Layout) { () } }
 effect Exec { tail op spawn(f: held fn() -> Unit) -> Unit; }
 handler Pool(s: Slots[Unit, once]) for Exec shared strict cross {
     tail spawn(f: fn() -> Unit) { slot_push_ready(self.s, task(f)) }
@@ -17,7 +17,7 @@ handler Pool(s: Slots[Unit, once]) for Exec shared strict cross {
 }
 fn main[al: Alloc]() -> Int {
     with ex = Pool(slots[al]()) {
-        let p_buf = bytes_new(4096); with p = Fixed(&mut p_buf, 0usize) {
+        let p_buf = array_repeat(0u8, 4096); with p = Fixed(array_view_mut(&mut p_buf), 0usize) {
             let b = new[p] V { id: 1 };
             let q = &b;
             ex.spawn(|| -> Unit { let w = q.id; event("task") });

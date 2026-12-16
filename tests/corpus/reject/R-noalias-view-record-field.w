@@ -3,10 +3,10 @@
 //~ ERROR R-Loan @21
 //~ UNCHECKED violation noalias
 use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::get_mut_checked as buf_mut, Buf::slice_mut_checked as buf_slice_mut};
-use std::slice::{get_ref_checked as elem_ref};
+use std::slice::{index_ref_checked as elem_ref};
 struct P: forget copy { x: Int, y: Int }
 fn wr(q: &mut P) -> Unit { q.x = 2 }
-fn g[p: Panic](s: &mut Slice[_] P, f: fn() -> Unit) -> Int {
+fn g[p: Panic](s: &mut Slice P, f: fn() -> Unit) -> Int {
     let e = elem_ref<P>[p](&*s, 0usize);
     let a = e.x;
     f();

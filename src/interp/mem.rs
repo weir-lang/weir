@@ -58,6 +58,8 @@ pub(super) struct RawAlloc<'p> {
     pub(super) slots: BTreeMap<usize, Value<'p>>,
     pub(super) freed: bool,
     pub(super) moved: bool,
+    /// Static byte strings may be read through a pointer, never written.
+    pub(super) read_only: bool,
     /// What it counts against `MAX_MEMORY`.
     pub(super) charged: usize,
     /// The bytes of one slot: the element's canonical size (1 for a block's `u8`s).
@@ -110,6 +112,7 @@ impl<'p> RawAlloc<'p> {
             slots: BTreeMap::new(),
             freed: false,
             moved: false,
+            read_only: false,
             charged,
             elem: 1,
             storage: None,
@@ -129,6 +132,7 @@ impl<'p> RawAlloc<'p> {
             slots: Default::default(),
             freed: false,
             moved: false,
+            read_only: false,
             charged: 0,
             elem: 1,
             storage: None,
@@ -152,6 +156,7 @@ impl<'p> RawAlloc<'p> {
             slots: Default::default(),
             freed: false,
             moved: false,
+            read_only: false,
             charged: 0,
             elem,
             storage: None,
@@ -221,7 +226,7 @@ pub(super) enum Over {
     /// The root's (or the compile-time root's) own, at modelled address `.0`: its `free`
     /// releases it.
     Root(usize),
-    /// The bytes `.1..` of `Bytes` object `.0` (`bytes_storage`), byte `.1` at modelled address
+    /// The bytes `.1..` of byte array `.0` (`bytes_storage`), byte `.1` at modelled address
     /// `.2`.
     Bytes(Id, usize, usize),
     /// A region owner's chunk, pool node table or node: lease `.0` of another block.

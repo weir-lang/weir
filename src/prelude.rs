@@ -21,8 +21,8 @@ effect Signal  { tail op store(m: Str) -> Unit; }
 // byte outside well-formed UTF-8, and each NUL, as U+FFFD. `try_write` is `Stdout`'s.
 effect Stderr {
     tail op write(m: Str) -> Unit;
-    tail op write_bytes(b: &Bytes) -> Unit;
-    tail op try_write(b: &Bytes) -> Result<Unit, Int>;
+    tail op write_bytes(b: &Slice u8) -> Unit;
+    tail op try_write(b: &Slice u8) -> Result<Unit, Int>;
 }
 // Storage (design §4.2, decision 52): `alloc` hands out a block of at least `l.size` bytes of the
 // instance's region aligned to `l.align`, `free` takes back a block an `alloc` returned, `resize`
@@ -50,10 +50,10 @@ effect Lock    { tail op with_lock(m: &Mutex[Int], f: fn(&mut Int) -> Int within
 // The process's arguments, environment and exit status (systems.md §11.13, decisions 4135, 4136).
 struct ExitCode: forget copy { code: u8 }
 effect Env {
-    tail op arg(i: usize, b: &mut Bytes) -> Result<usize, Int>;
-    tail op var(name: &Bytes, b: &mut Bytes) -> Result<usize, Int>;
-    tail op var_at(i: usize, b: &mut Bytes) -> Result<usize, Int>;
-    tail op program(b: &mut Bytes) -> Result<usize, Int>;
+    tail op arg(i: usize, b: &mut Slice u8) -> Result<usize, Int>;
+    tail op var(name: &Slice u8, b: &mut Slice u8) -> Result<usize, Int>;
+    tail op var_at(i: usize, b: &mut Slice u8) -> Result<usize, Int>;
+    tail op program(b: &mut Slice u8) -> Result<usize, Int>;
 }
 effect Exit    { raise op exit(code: u8) -> !; }
 
@@ -66,8 +66,8 @@ effect Exit    { raise op exit(code: u8) -> !; }
 // not written after an earlier one); it never ends the process. A captured stream never fails.
 effect Stdout {
     tail op write(s: Str) -> Unit;
-    tail op write_bytes(b: &Bytes) -> Unit;
-    tail op try_write(b: &Bytes) -> Result<Unit, Int>;
+    tail op write_bytes(b: &Slice u8) -> Unit;
+    tail op try_write(b: &Slice u8) -> Result<Unit, Int>;
 }
 
 // Standard input (decision 4502): the root reads the process's stdin through a buffer of its
@@ -75,8 +75,8 @@ effect Stdout {
 // and including the next `\n`, as many as fit. Each answers the count, 0 at the end of the
 // input, or the errno of a failed read.
 effect Stdin {
-    tail op read(b: &mut Bytes) -> Result<usize, Int>;
-    tail op read_line(b: &mut Bytes) -> Result<usize, Int>;
+    tail op read(b: &mut Slice u8) -> Result<usize, Int>;
+    tail op read_line(b: &mut Slice u8) -> Result<usize, Int>;
 }
 
 // CPU features as capabilities (systems.md §18.4, decision 9460). The root's `Cpu` answers

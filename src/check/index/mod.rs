@@ -176,11 +176,13 @@ pub(super) fn names_param(t: &Ty) -> bool {
 }
 
 /// Whether a generic handler's clause reads a value of type `t` by the place of its one own
-/// loan (R-Loan clause 20): a type naming a type parameter, or a borrow of `Bytes`, whose
-/// referent holds no borrow and no code, as a borrow of a type parameter's value at `Bytes`
-/// would be.
+/// loan (R-Loan clause 20): a type naming a type parameter, or a view of plain values (a byte
+/// view among them), whose referent holds no borrow and no code, as a borrow of a type
+/// parameter's value at that type would be. A `Waker` runs code, so a view of them is no such.
 pub(super) fn lends_its_place(t: &Ty) -> bool {
-    names_param(t) || matches!(t, Ty::Borrow(_, b, _) if matches!(**b, Ty::Bytes(None)))
+    names_param(t)
+        || matches!(t, Ty::Borrow(_, b, _)
+            if matches!(&**b, Ty::Slice(e) if matches!(**e, plain_ty!()) && **e != Ty::Waker))
 }
 
 /// A struct or enum declared with type parameters `tparams`, at type arguments `args`: its

@@ -5,9 +5,9 @@ effect Net {
     tail op waker() -> Waker;
     once op listen(w: Waker, port: u16, backlog: Int) -> Result<Fd, Int>;
     once op connect(w: Waker, port: u16) -> Result<Fd, Int>;
-    once op send(w: Waker, c: &Fd, b: &Bytes) -> Result<usize, Int>;
+    once op send(w: Waker, c: &Fd, b: &Slice u8) -> Result<usize, Int>;
     once op accept(w: Waker, l: &Fd) -> Result<Fd, Int>;
-    once op recv(w: Waker, c: &Fd, b: &mut Bytes) -> Result<usize, Int>;
+    once op recv(w: Waker, c: &Fd, b: &mut Slice u8) -> Result<usize, Int>;
     linear op close(w: Waker, fd: Fd) -> Result<Unit, Int>;
     tail op stop(w: Waker) -> Unit;
     tail op wake(w: Waker) -> Unit;
@@ -17,9 +17,9 @@ handler Pool[rx: Reactor, th: Threads](s: Slots[Unit, once]) for Net shared stri
     tail waker() { slot_new(self.s) }
     once listen(w: Waker, port: u16, backlog: Int) cont k { slot_submit[rx](self.s, w, k, op_listen(0x7f000001u32, port, backlog)) }
     once connect(w: Waker, port: u16) cont k { slot_submit[rx](self.s, w, k, op_connect(0x7f000001u32, port)) }
-    once send(w: Waker, c: &Fd, b: &Bytes) cont k { slot_submit[rx](self.s, w, k, op_send(c, b)) }
+    once send(w: Waker, c: &Fd, b: &Slice u8) cont k { slot_submit[rx](self.s, w, k, op_send(c, b)) }
     once accept(w: Waker, l: &Fd) cont k { slot_submit[rx](self.s, w, k, op_accept(l)) }
-    once recv(w: Waker, c: &Fd, b: &mut Bytes) cont k { slot_submit[rx](self.s, w, k, op_recv(c, b)) }
+    once recv(w: Waker, c: &Fd, b: &mut Slice u8) cont k { slot_submit[rx](self.s, w, k, op_recv(c, b)) }
     linear close(w: Waker, fd: Fd) cont k { slot_submit[rx](self.s, w, k, op_close(fd)) }
     tail stop(w: Waker) { slot_cancel[rx](self.s, w) }
     tail wake(w: Waker) { let b = slot_wake(self.s, w); () }
@@ -64,11 +64,11 @@ fn main[rx: Reactor, th: Threads, al: Alloc]() -> Int {
             match ex.listen(ex.waker(), 8080, 4) {
                 Ok(l) => {
                     ex.spawn(|| -> Unit {
-                        let s = bytes_new(1);
-                        let ok = byte_put(&mut s, 0, 1u8);
+                        let s = array_repeat(0u8, 1);
+                        let ok = byte_put(array_view_mut(&mut s), 0, 1u8);
                         match ex.connect(ex.waker(), 8080) {
                             Ok(cl) => {
-                                let rs = ex.send(ex.waker(), &cl, &s) on_abort { ex.close(ex.waker(), cl); () };
+                                let rs = ex.send(ex.waker(), &cl, array_view(&s)) on_abort { ex.close(ex.waker(), cl); () };
                                 match rs { Ok(_) => (), Err(_) => () };
                                 ex.close(ex.waker(), cl); ()
                             },
@@ -78,14 +78,14 @@ fn main[rx: Reactor, th: Threads, al: Alloc]() -> Int {
                     let r2 = ex.accept(ex.waker(), &l) on_abort { ex.close(ex.waker(), l); () };
                     match r2 {
                         Ok(c) => {
-                            let b = bytes_new(1);
+                            let b = array_repeat(0u8, 1);
                             ex.spawn(|| -> Unit { ex.stop(wr); event("stop") });
-                            let r3 = ex.recv(wr, &c, &mut b) on_abort {
+                            let r3 = ex.recv(wr, &c, array_view_mut(&mut b)) on_abort {
                                 let o = fetch_add(&got, 1, SeqCst);
                                 ex.close(ex.waker(), c);
                                 ex.close(ex.waker(), l); ()
                             };
-                            let v = match byte_get(&b, 0) {
+                            let v = match byte_get(array_view(&b), 0) {
                                 Some(x) => { if x == 1u8 { 1 } else { 0 } },
                                 None => 0
                             };

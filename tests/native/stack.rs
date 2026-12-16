@@ -22,10 +22,10 @@ const HALT: &str = "halt \"stack overflow\"\n";
 fn g(bytes: usize) -> String {
     format!(
         r#"
-fn g[p: Panic](n: Int, up: &mut Bytes) -> Int {{
-    let mine = bytes_new({bytes}usize);
+fn g[p: Panic](n: Int, up: &mut Slice u8) -> Int {{
+    let mine = array_repeat(0u8, {bytes}usize);
     byte_set[p](up, 0usize, 1u8);
-    if n == 0 {{ 0 }} else {{ 1 +% g[p](n -% 1, &mut mine) +% wrap<u8, Int>(byte_at[p](&mine, 0usize)) }}
+    if n == 0 {{ 0 }} else {{ 1 +% g[p](n -% 1, array_view_mut(&mut mine)) +% wrap<u8, Int>(byte_at[p](array_view(&mine), 0usize)) }}
 }}
 "#
     )
@@ -34,7 +34,7 @@ fn g[p: Panic](n: Int, up: &mut Bytes) -> Int {{
 /// `g` to `depth` on the main thread.
 fn on_main(depth: usize, bytes: usize) -> String {
     format!(
-        "{}fn main[p: Panic]() -> Int {{ let top = bytes_new(16usize); g[p]({depth}, &mut top) }}\n",
+        "{}fn main[p: Panic]() -> Int {{ let top = array_repeat(0u8, 16usize); g[p]({depth}, array_view_mut(&mut top)) }}\n",
         g(bytes)
     )
 }
@@ -48,8 +48,8 @@ handler C[th: Threads, p: Panic] for E shared cross {{
     tail run() {{
         let got = atomic(0);
         par[th] i in 0..4 {{
-            let top = bytes_new(16usize);
-            let o = fetch_add(&got, g[p]({depth}, &mut top), SeqCst);
+            let top = array_repeat(0u8, 16usize);
+            let o = fetch_add(&got, g[p]({depth}, array_view_mut(&mut top)), SeqCst);
             ()
         }};
         atomic_load(&got, SeqCst)
@@ -183,10 +183,10 @@ fn main() -> Int with Sys {
 /// Opens `f` beneath the working directory until the descriptors run out, then recurses on the
 /// main thread, as tests/native/attach_emfile.w fills the table.
 const EMFILE: &str = "fn rec(n: Int) -> Int { if n == 0 { 0 } else { 1 +% rec(n -% 1) } }
-fn open_f[sy: Sys](d: &Fd, name: &Bytes) -> Result<Fd, Int> {
+fn open_f[sy: Sys](d: &Fd, name: &Slice u8) -> Result<Fd, Int> {
     sys_run[sy](op_openat(d, name, 7))
 }
-fn fill[sy: Sys](d: &Fd, name: &Bytes, prev: Fd) -> Int {
+fn fill[sy: Sys](d: &Fd, name: &Slice u8, prev: Fd) -> Int {
     match open_f[sy](d, name) {
         Ok(fd) => {
             let r = fill[sy](d, name, fd);
@@ -201,12 +201,12 @@ fn fill[sy: Sys](d: &Fd, name: &Bytes, prev: Fd) -> Int {
     }
 }
 fn main[sy: Sys, p: Panic]() -> Int {
-    let name: Bytes[1] = bytes_new(1);
-    byte_set[p](&mut name, 0, 102u8);
+    let name: Array[1] u8 = array_repeat(0u8, 1);
+    byte_set[p](array_view_mut(&mut name), 0, 102u8);
     match sys_run[sy](op_cwd()) {
         Ok(d) => {
-            let r = match open_f[sy](&d, &name) {
-                Ok(fd) => fill[sy](&d, &name, fd),
+            let r = match open_f[sy](&d, array_view(&name)) {
+                Ok(fd) => fill[sy](&d, array_view(&name), fd),
                 Err(e) => 0 -% e
             };
             sys_run[sy](op_close(d));

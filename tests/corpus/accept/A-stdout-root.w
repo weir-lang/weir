@@ -3,9 +3,9 @@
 //~ OUTCOME value 0
 fn main[o: Stdout]() -> Int {
     o.write("hi\n");
-    let b = bytes_new(2);
-    byte_put(&mut b, 0usize, 97u8);
-    byte_put(&mut b, 1usize, 98u8);
-    o.write_bytes(&b);
+    let b = array_repeat(0u8, 2);
+    byte_put(array_view_mut(&mut b), 0usize, 97u8);
+    byte_put(array_view_mut(&mut b), 1usize, 98u8);
+    o.write_bytes(array_view(&b));
     0
 }

@@ -3,7 +3,7 @@
 //~ OUTCOME value 11
 use std::alloc::{bump_alloc};
 fn main() -> Int {
-    let b: Bytes[4096] = bytes_new(4096);
+    let b: Array[4096] u8 = array_repeat(0u8, 4096);
     with al = Bump(&mut b, 0usize, 0) {
         let a = arena[al]();
         let r = alloc_ref(a, 5);
@@ -13,7 +13,7 @@ fn main() -> Int {
         s
     }
 }
-handler Bump(mut buf: &mut Bytes[4096], mut used: usize, mut seen: Int) for Alloc {
+handler Bump(mut buf: &mut Array[4096] u8, mut used: usize, mut seen: Int) for Alloc {
     tail alloc(l: Layout) {
         let n = blen(self.buf);
         self.seen = wrap<usize, Int>(n);
@@ -22,4 +22,4 @@ handler Bump(mut buf: &mut Bytes[4096], mut used: usize, mut seen: Int) for Allo
     tail free(p: Mem[_]) { discard p }
     tail resize(p: &mut Mem[_], l: Layout) { () }
 }
-fn blen(b: &mut Bytes[4096]) -> usize { bytes_len(&*b) }
+fn blen(b: &mut Array[4096] u8) -> usize { bytes_len(array_view(&*b)) }

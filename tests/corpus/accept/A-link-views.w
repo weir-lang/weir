@@ -1,9 +1,9 @@
 // corpus.md §5.W.27 A-link-views ✅ W-Link: a view crosses to C as its address and length (`strnlen`, `wcsnlen`), an `Option` of a pointer as the pointer or null (`strtol`'s `endptr`), and a `Ptr[foreign]` result C may return null as `Option`'s `None` (`memchr`): `weir run` runs each model, a native build calls libc, and the two agree
 
-// `strnlen(s, maxlen)` is a `&Bytes` view, so C reads at most its length; `wcsnlen` a `&Slice[_] i32` (glibc's 4-byte `wchar_t`) made from an inline array. `memchr` finds a byte in the first `n`, returning a pointer into its argument: C owns no such memory, but Weir types the result `Ptr[foreign] u8` so nothing outside `unsafe` reaches through it, and the model hands out an opaque nonzero handle (`ptr_from_addr`, R-Provenance clause 4), so the program reads only whether there is one. `strtol`'s `char **endptr` is an `Option<&mut Ptr[foreign] u8>`, `None` passing C's null.
+// `strnlen(s, maxlen)` is a `&Slice u8` view, so C reads at most its length; `wcsnlen` a `&Slice i32` (glibc's 4-byte `wchar_t`) made from an inline array. `memchr` finds a byte in the first `n`, returning a pointer into its argument: C owns no such memory, but Weir types the result `Ptr[foreign] u8` so nothing outside `unsafe` reaches through it, and the model hands out an opaque nonzero handle (`ptr_from_addr`, R-Provenance clause 4), so the program reads only whether there is one. `strtol`'s `char **endptr` is an `Option<&mut Ptr[foreign] u8>`, `None` passing C's null.
 
 //~ OUTCOME value 1012534
-extern "C" fn c_strnlen(s: &Bytes) -> usize with {} link "strnlen" {
+extern "C" fn c_strnlen(s: &Slice u8) -> usize with {} link "strnlen" {
     let n = bytes_len(s);
     let i = 0usize;
     loop {
@@ -15,7 +15,7 @@ extern "C" fn c_strnlen(s: &Bytes) -> usize with {} link "strnlen" {
         }
     }
 }
-extern "C" fn c_wcsnlen(s: &Slice[_] i32) -> usize with {} link "wcsnlen" {
+extern "C" fn c_wcsnlen(s: &Slice i32) -> usize with {} link "wcsnlen" {
     let n = s.len;
     let i = 0usize;
     loop {
@@ -27,13 +27,13 @@ extern "C" fn c_wcsnlen(s: &Slice[_] i32) -> usize with {} link "wcsnlen" {
         }
     }
 }
-extern "C" fn c_memchr(s: &Bytes[8], c: i32, n: usize) -> Option<Ptr[foreign] u8> with {} link "memchr" {
+extern "C" fn c_memchr(s: &Array[8] u8, c: i32, n: usize) -> Option<Ptr[foreign] u8> with {} link "memchr" {
     let i = 0usize;
     loop {
         if i >= n {
             break None<Ptr[foreign] u8>
         } else {
-            let b = match byte_get(s, i) { Some(v) => v, None => 0u8 };
+            let b = match byte_get(array_view(s), i) { Some(v) => v, None => 0u8 };
             if from<u8, i32>(b) == c {
                 break Some<Ptr[foreign] u8>(ptr_from_addr<u8>(i +% 1usize))
             } else {
@@ -67,10 +67,10 @@ fn found(o: Option<Ptr[foreign] u8>) -> Int {
     match o { Some(p) => if ptr_is_null(p) { 9 } else { 1 }, None => 2 }
 }
 fn main() -> Int {
-    let b: Bytes[8] = bytes_new(8);
-    let p1 = byte_put(&mut b, 0usize, 104u8);
-    let p2 = byte_put(&mut b, 1usize, 105u8);
-    let len = wrap<usize, Int>(c_strnlen(&b)) +% wrap<usize, Int>(c_strnlen(str_bytes("tab\there")));
+    let b: Array[8] u8 = array_repeat(0u8, 8);
+    let p1 = byte_put(array_view_mut(&mut b), 0usize, 104u8);
+    let p2 = byte_put(array_view_mut(&mut b), 1usize, 105u8);
+    let len = wrap<usize, Int>(c_strnlen(array_view(&b))) +% wrap<usize, Int>(c_strnlen(str_bytes("tab\there")));
     let hit = found(c_memchr(&b, 105i32, 8usize)) *% 10 +% found(c_memchr(&b, 105i32, 1usize));
     let w: Array[4] i32 = [65i32, 66i32, 0i32, 67i32];
     let wide = wrap<usize, Int>(c_wcsnlen(array_view(&w)));

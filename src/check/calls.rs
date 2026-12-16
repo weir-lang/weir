@@ -542,7 +542,6 @@ pub(super) fn region_pairs(param: &Ty, arg: &Ty, cx: PairCx<'_>, out: &mut Vec<(
         | (Ty::RRef(p, t), Ty::RRef(a, u))
         | (Ty::Gen(p, t), Ty::Gen(a, u))
         | (Ty::Ptr(p, t), Ty::Ptr(a, u))
-        | (Ty::Slice(p, t), Ty::Slice(a, u))
         | (Ty::Rc(_, p, t), Ty::Rc(_, a, u)) => {
             out.push((p.clone(), a.clone()));
             pair(t, u, out);
@@ -562,6 +561,7 @@ pub(super) fn region_pairs(param: &Ty, arg: &Ty, cx: PairCx<'_>, out: &mut Vec<(
         | (Ty::Cont(t, _), Ty::Cont(u, _))
         | (Ty::Queue(t, _), Ty::Queue(u, _))
         | (Ty::Slots(t, _), Ty::Slots(u, _))
+        | (Ty::Slice(t), Ty::Slice(u))
         | (Ty::Array(_, t), Ty::Array(_, u)) => pair(t, u, out),
         // An owner's written brand is a region position like any other, paired with the brand of
         // the owner passed (clause 6: `o: Pool[r; N]` given `p` fixes `r` to `p`); the types it
@@ -623,10 +623,9 @@ type PositionTests<'a> = (
 
 /// Whether a place of type `v` may be the referent of a borrow whose pointee is `u`: one
 /// constructor, recursively, regions and mutability aside; a type parameter, an erroneous or
-/// opaque type either side may be anything, as may a byte buffer or a vector, which views
-/// any plain storage of their size (R-Bytes, R-Array), and an atomic cell its integer; a
-/// name no struct or enum declares is a type parameter `fill_homes` has not marked
-/// (`Instance::field`).
+/// opaque type either side may be anything, as may a vector. An atomic cell may hold
+/// its integer; a name no struct or enum declares is a type parameter `fill_homes`
+/// has not marked (`Instance::field`).
 fn may_be(u: &Ty, v: &Ty, declared: &dyn Fn(&str) -> bool) -> bool {
     let all = |a: &[Ty], b: &[Ty]| {
         a.len() == b.len() && a.iter().zip(b).all(|(a, b)| may_be(a, b, declared))
@@ -634,8 +633,8 @@ fn may_be(u: &Ty, v: &Ty, declared: &dyn Fn(&str) -> bool) -> bool {
     match (u, v) {
         (Ty::Param(_) | Ty::Error | Ty::Answer(_), _)
         | (_, Ty::Param(_) | Ty::Error | Ty::Answer(_))
-        | (Ty::Bytes(_) | Ty::Simd(..) | Ty::Mask(..), _)
-        | (_, Ty::Bytes(_) | Ty::Simd(..) | Ty::Mask(..)) => true,
+        | (Ty::Simd(..) | Ty::Mask(..), _)
+        | (_, Ty::Simd(..) | Ty::Mask(..)) => true,
         (Ty::Atomic(a), b) | (b, Ty::Atomic(a)) if may_be(a, b, declared) => true,
         (Ty::Named(n, ..), _) if !declared(n) => true,
         (_, Ty::Named(n, ..)) if !declared(n) => true,
@@ -644,7 +643,8 @@ fn may_be(u: &Ty, v: &Ty, declared: &dyn Fn(&str) -> bool) -> bool {
         | (Ty::Boxed(_, a), Ty::Boxed(_, b))
         | (Ty::RRef(_, a), Ty::RRef(_, b))
         | (Ty::Ptr(_, a), Ty::Ptr(_, b))
-        | (Ty::Slice(_, a), Ty::Slice(_, b))
+        | (Ty::Slice(a), Ty::Array(_, b) | Ty::Slice(b))
+        | (Ty::Array(_, a), Ty::Slice(b))
         | (Ty::Gen(_, a), Ty::Gen(_, b))
         | (Ty::Rc(_, _, a), Ty::Rc(_, _, b))
         | (Ty::Array(_, a), Ty::Array(_, b))
@@ -1426,7 +1426,6 @@ impl<'p> Checker<'p> {
             out.owners.push(info.owner);
             if types == ArgTypes::Checked
                 && let Some(p) = params.get(i)
-                && !super::tywalk::unsizes_bytes(p, &info.ty)
             {
                 self.expect_ty(p, &info.ty, a.span);
             }
@@ -2023,7 +2022,7 @@ impl<'p> Checker<'p> {
         let mut work: Vec<(Ty, Option<Ty>)> = vec![(t.clone(), None)];
         while let Some((t, under)) = work.pop() {
             match &t {
-                Ty::Boxed(_, i) | Ty::Ptr(_, i) | Ty::Array(_, i) | Ty::Slice(_, i) => {
+                Ty::Boxed(_, i) | Ty::Ptr(_, i) | Ty::Array(_, i) | Ty::Slice(i) => {
                     work.push(((**i).clone(), under));
                 }
                 Ty::Mutex(i) => {
@@ -4154,6 +4153,25 @@ impl<'p> Checker<'p> {
     ) -> ExprInfo {
         let what = format!("`{callee}`");
         let Some(f) = self.idx.callee(callee) else {
+            // The byte built-ins one type for `u8`s retired (decision 14974), each with its
+            // rewrite.
+            let retired = match callee {
+                "bytes_new" => Some(true),
+                "slice_bytes" | "slice_bytes_mut" => Some(false),
+                _ => None,
+            };
+            if let (Some(repeat), [a]) = (retired, args) {
+                let msg = format!(
+                    "`{callee}` is retired: Core W's bytes are `Array[n] u8` and `Slice u8`"
+                );
+                let rewrite = Rewrite::Retired {
+                    call: span,
+                    arg: a.span,
+                    repeat,
+                };
+                self.err_rewrite(Rule::Name, span, msg, rewrite);
+                return ExprInfo::of(Ty::Error);
+            }
             self.err(Rule::Name, span, format!("unknown function `{callee}`"));
             return ExprInfo::of(Ty::Error);
         };
@@ -4204,9 +4222,10 @@ impl<'p> Checker<'p> {
             .map(|a| a.id);
         let outs = self.out_args(ctx, &f, args);
         for (i, a) in args.iter().enumerate() {
-            // `note_handed` below judges an argument by the parameter it is passed as.
+            // An explicit view still lends its operand; only the callee chooses what to write.
+            let operand = loans::reserved_operand(a);
             let footed = matches!(
-                a.kind,
+                operand.kind,
                 ExprKind::Borrow(Mutability::Mut, _)
                     | ExprKind::Var(_)
                     | ExprKind::Field(..)
@@ -4215,7 +4234,7 @@ impl<'p> Checker<'p> {
             );
             let out = outs.iter().any(|&(e, _)| e == a.id);
             if footed || out || transient == Some(a.id) {
-                let u = ctx.call_args.entry(a.id).or_default();
+                let u = ctx.call_args.entry(operand.id).or_default();
                 u.footed |= footed;
                 u.out |= out;
                 u.transient |= transient == Some(a.id);
@@ -4371,7 +4390,12 @@ impl<'p> Checker<'p> {
             })
             .collect();
         for (i, ((a, t), o)) in args.iter().zip(&tys).zip(&per_arg).enumerate() {
-            self.note_handed(ctx, flow, (a, t, o), &handed_foots[i]);
+            self.note_handed(
+                ctx,
+                flow,
+                (loans::reserved_operand(a), t, o),
+                &handed_foots[i],
+            );
         }
         let lends = (f.ret.declared_origins()).is_some_and(|d| d.iter().any(|p| p.range.is_some()));
         let inert = (promises || lends) && args.iter().all(|a| self.inert(ctx, a));
@@ -4415,6 +4439,10 @@ impl<'p> Checker<'p> {
         }
         for a in args {
             ctx.call_args.remove(&a.id);
+            let operand = loans::reserved_operand(a);
+            if operand.id != a.id {
+                ctx.call_args.remove(&operand.id);
+            }
         }
         // The callee's code borrows no part inside a value of its closed type parameters
         // (R-ShapeStable clause 12), so its result ties an argument's shapes only where its
@@ -4647,9 +4675,7 @@ impl<'p> Checker<'p> {
                     inst_pt = inst_pt.branded(r);
                     t = Cow::Owned(t.branded(r));
                 }
-                if !super::tywalk::unsizes_bytes(&inst_pt, &t) {
-                    self.expect_ty(&inst_pt, &t, a.span);
-                }
+                self.expect_ty(&inst_pt, &t, a.span);
             }
         }
         let at = (&inst, |r: &str| inst_region(&inst, r));
@@ -5689,7 +5715,7 @@ impl<'p> Checker<'p> {
     fn pointees_in(&self, t: &Ty, seen: &mut FxSet<Ty>, out: &mut Vec<Ty>) -> bool {
         match t {
             Ty::Borrow(_, u, _) => {
-                if matches!(**u, Ty::Slice(..) | Ty::Bytes(None)) {
+                if matches!(**u, Ty::Slice(..)) {
                     return false;
                 }
                 if !out.contains(u) {
@@ -5701,7 +5727,7 @@ impl<'p> Checker<'p> {
             Ty::Boxed(_, u)
             | Ty::RRef(_, u)
             | Ty::Ptr(_, u)
-            | Ty::Slice(_, u)
+            | Ty::Slice(u)
             | Ty::Gen(_, u)
             | Ty::Rc(_, _, u)
             | Ty::Mutex(u)
@@ -5834,7 +5860,6 @@ impl<'p> Checker<'p> {
             | Ty::Waker
             | Ty::Fixed(_)
             | Ty::Float(_)
-            | Ty::Bytes(_)
             | Ty::Simd(..)
             | Ty::Mask(..) => false,
         }
@@ -5923,7 +5948,7 @@ impl<'p> Checker<'p> {
             | Ty::Boxed(_, u)
             | Ty::RRef(_, u)
             | Ty::Ptr(_, u)
-            | Ty::Slice(_, u)
+            | Ty::Slice(u)
             | Ty::Gen(_, u)
             | Ty::Rc(_, _, u)
             | Ty::Mutex(u)
@@ -5955,7 +5980,6 @@ impl<'p> Checker<'p> {
             | Ty::Atomic(_)
             | Ty::Fixed(_)
             | Ty::Float(_)
-            | Ty::Bytes(_)
             | Ty::Simd(..)
             | Ty::Mask(..) => {}
         }

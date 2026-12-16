@@ -494,7 +494,7 @@ pub fn relay[
 ](acc: &mut Int) -> Unit {
     render(acc, |x: Int| -> Int { let b = new[al] V { x: x }; let r = b.x; forget b; r })
 }
-fn main[p: Process]() -> Int { let a: Int = 1; let buf = bytes_new(64); with fb = FixedBuffer[p](&mut buf, 0usize) { relay[fb](&mut a) }; a }
+fn main[p: Process]() -> Int { let a: Int = 1; let buf = array_repeat(0u8, 64); with fb = FixedBuffer[p](array_view_mut(&mut buf), 0usize) { relay[fb](&mut a) }; a }
 ";
     let ds = diagnostics::collect(&analyse(path, src), Scope::Check);
     let [d] = ds.as_slice() else {

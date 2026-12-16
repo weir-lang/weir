@@ -10,7 +10,7 @@ fn main[al: Alloc]() -> Int {
         loop {
             if i == 20 { break } else { () };
             if coin() {
-                let held: Bytes[4096] = bytes_new(4096);
+                let held: Array[4096] u8 = array_repeat(0u8, 4096);
             } else { () };
             let s = arena[al]();
             with s {

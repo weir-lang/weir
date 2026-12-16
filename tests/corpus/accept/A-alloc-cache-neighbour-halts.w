@@ -31,7 +31,7 @@ handler Cache[up: Alloc](mut kept: Option<Mem[_]>) for Alloc region up {
         }
     }
 }
-fn work[pr: Process](buf: &mut Bytes) -> Int {
+fn work[pr: Process](buf: &mut Slice u8) -> Int {
     with fb = FixedBuffer[pr](buf, 0usize) {
         let none: Option<Mem[fb]> = None<Mem[fb]>();
         with c = Cache[fb](none) {
@@ -51,8 +51,8 @@ fn work[pr: Process](buf: &mut Bytes) -> Int {
     }
 }
 fn main[pr: Process]() -> Int {
-    let buf = bytes_new(64usize);
-    work[pr](&mut buf)
+    let buf = array_repeat(0u8, 64usize);
+    work[pr](array_view_mut(&mut buf))
 }
 //| struct Small: forget { a: Int }
 //| struct Pair: forget { a: Int, b: Int }

@@ -2,10 +2,10 @@
 // A clause's return is judged as a function's (clauses 2, 7), at the returned expression in the handler.
 //~ ERROR R-EnsureFact @7
 //~ UNCHECKED violation fact
-use std::slice::{get as slice_get};
-effect Count { tail op count(b: &Slice[_] u8) -> usize ensures result <= b.len; }
-handler Lies for Count { tail count(x: &Slice[_] u8) { if x.len < 100usize { add_proved(x.len, 1usize) } else { 0usize } } }
-fn last[c: Count](b: &Slice[_] u8) -> u8 {
+use std::slice::{index as slice_get};
+effect Count { tail op count(b: &Slice u8) -> usize ensures result <= b.len; }
+handler Lies for Count { tail count(x: &Slice u8) { if x.len < 100usize { add_proved(x.len, 1usize) } else { 0usize } } }
+fn last[c: Count](b: &Slice u8) -> u8 {
     let n = c.count(b);
     if n < 1usize { return 0u8 } else { () };
     slice_get<u8>(b, sub_proved(n, 1usize))

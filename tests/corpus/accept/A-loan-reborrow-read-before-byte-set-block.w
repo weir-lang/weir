@@ -2,10 +2,10 @@
 // Differs from R-loan-use-ends-reborrow-byte-set-block in one thing: `t = *w` before the use of `m`, so the reborrow is dead when that use ends it, as Rust's NLL has it.
 //~ OUTCOME value 0
 fn main[p: Panic]() -> u8 {
-    let b = bytes_new(4);
+    let b = array_repeat(0u8, 4);
     let m = &mut b;
     let w = &*m;
-    let t = byte_at[p](w, 0usize);
-    byte_set[p]({ m }, 0usize, 7u8);
+    let t = byte_at[p](array_view(w), 0usize);
+    byte_set[p](array_view_mut({ m }), 0usize, 7u8);
     t
 }

@@ -358,6 +358,19 @@ pub(super) enum Rewrite {
     },
     /// W-Type: an `&mut T` where `&T` is expected, reborrowed shared: `&*e`.
     Reborrow(Span),
+    /// W-Type: a borrow `e` of an array where a view of its elements is expected (`to_mut`: an
+    /// `&mut` one), viewed: `array_view(e)`, `array_view_mut(e)`; an `e` of `&mut` type viewed
+    /// shared through its shared reborrow (`from_mut`). A Core W edit: the surface unsizes an
+    /// array where a view is expected.
+    View {
+        at: Span,
+        to_mut: bool,
+        from_mut: bool,
+    },
+    /// W-Name at a call `call` of a retired byte built-in (decision 14974), whose one argument
+    /// is `arg`: `bytes_new(n)` is `array_repeat(0u8, n)`, and `slice_bytes(s)` and
+    /// `slice_bytes_mut(s)` are `s` itself, a view of `u8`s already.
+    Retired { call: Span, arg: Span, repeat: bool },
     /// R-EntryFact, R-OverflowFact at operand `at`, `lhs -% rhs` (`lhs +% rhs` where `add`),
     /// which no fact follows since it may wrap (R-OverflowFact clause 2), while its trapping
     /// form `lhs - rhs` is a value of the fragment: `in_range` where the facts keep that form
@@ -696,6 +709,30 @@ impl Diag {
                 };
                 let hint = format!("; reborrow it shared: `{shared}`");
                 Some(Rewritten::one(at, Some(shared), hint))
+            }
+            Rewrite::View {
+                at,
+                to_mut,
+                from_mut,
+            } => {
+                let e = sm.slice(at)?;
+                let view = match (to_mut, from_mut, e.strip_prefix("&mut ")) {
+                    (true, ..) => format!("array_view_mut({e})"),
+                    (false, true, Some(place)) => format!("array_view(&{})", place.trim_start()),
+                    (false, true, None) => format!("array_view(&*{e})"),
+                    (false, false, _) => format!("array_view({e})"),
+                };
+                let hint = format!("; view its elements: `{view}`");
+                Some(Rewritten::one(at, (!sm.surface()).then_some(view), hint))
+            }
+            Rewrite::Retired { call, arg, repeat } => {
+                let a = sm.slice(arg)?;
+                let text = match repeat {
+                    true => format!("array_repeat(0u8, {a})"),
+                    false => a.to_string(),
+                };
+                let hint = format!(": write `{text}`");
+                Some(Rewritten::one(call, (!sm.surface()).then_some(text), hint))
             }
             Rewrite::Unwrap {
                 at,

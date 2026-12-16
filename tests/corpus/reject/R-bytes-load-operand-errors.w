@@ -5,9 +5,9 @@
 //~ ERROR W-Name @11
 //~ UNCHECKED ill-formed
 fn main[p: Panic]() -> Int {
-    let b: Bytes[8] = bytes_new(8);
-    let x = load_be[p](&b, 0);
-    let y = load_be<u64>(&b, nope);
-    store_le(&mut b, gone, 1u16);
+    let b: Array[8] u8 = array_repeat(0u8, 8);
+    let x = load_be[p](array_view(&b), 0);
+    let y = load_be<u64>(array_view(&b), nope);
+    store_le(array_view_mut(&mut b), gone, 1u16);
     0
 }

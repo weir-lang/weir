@@ -168,7 +168,7 @@ pub(crate) enum Key {
 }
 
 /// A plain location the data-race monitor shadows; each `.0` is the interpreter's id of the
-/// object, instance, queue, region, raw allocation or `Bytes` object it lies in.
+/// object, instance, queue, region or raw allocation it lies in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Loc {
     Cell(usize),
@@ -181,8 +181,6 @@ pub(crate) enum Loc {
     Allocator(usize),
     /// Slot `.1` of raw allocation `.0`, reached through a raw pointer or a borrow of it.
     Raw(usize, usize),
-    /// Byte `.1` of `Bytes` object `.0`, read or written by a byte built-in or the device.
-    Byte(usize, usize),
 }
 
 /// How a transition accesses one resource. Two appends commute: they renumber fresh ids or add

@@ -68,7 +68,7 @@ impl Parser {
                 Tok::Sym(Sym::LParen | Sym::LBracket) => nest += 1,
                 Tok::Sym(Sym::RParen | Sym::RBracket) if nest == 0 => return false,
                 Tok::Sym(Sym::RParen | Sym::RBracket) => nest -= 1,
-                // No type writes a literal outside `[…]` (`Simd[4] T`, `Bytes[n]`): one here is an
+                // No type writes a literal outside `[…]` (`Simd[4] T`, `Array[n] T`): one here is an
                 // operand of a comparison (`x < 7, f: y > { … }`).
                 Tok::Int(_) | Tok::IntLit(..) | Tok::FloatLit(..) | Tok::Char(_) | Tok::Str(_)
                     if nest == 0 && brace_depth == 0 =>

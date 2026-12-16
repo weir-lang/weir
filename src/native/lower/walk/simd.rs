@@ -214,8 +214,7 @@ impl<'p> FnBuilder<'_, '_, 'p> {
                 let r = self.simd(SimdRv::Bitcast(n, lane), shape, vec![v], mty);
                 Ok(Lowered::of(Some(r), to))
             }
-            // A vector load of the array's elements, which lie at their lanes' offsets (a
-            // `Bytes[n]`'s bytes at `u8` lanes).
+            // A vector load of the array's elements, which lie at their lanes' offsets.
             SimdOp::FromArray => {
                 let Lowered {
                     op: Some(a), ty, ..
@@ -225,7 +224,6 @@ impl<'p> FnBuilder<'_, '_, 'p> {
                 };
                 let shape = match self.subst_ty(&ty) {
                     Ty::Array(n, t) => Lane::of(&t).map(|lane| (n, lane)),
-                    Ty::Bytes(Some(n)) => Some((n, Lane::Int(IntTy::U8))),
                     _ => None,
                 };
                 let Some((n, lane)) = shape else {

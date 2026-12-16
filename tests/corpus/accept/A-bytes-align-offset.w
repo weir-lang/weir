@@ -3,11 +3,11 @@
 //~ OUTCOME value 4
 fn one(t: Bool) -> Int { if t { 1 } else { 0 } }
 fn main[p: Panic]() -> Int {
-    let b: Bytes[100] = bytes_new(100);
-    let k = bytes_align_offset(&b, 32usize);
-    let w = slice[p](&b, 3usize, 100usize);
+    let b: Array[100] u8 = array_repeat(0u8, 100);
+    let k = bytes_align_offset(array_view(&b), 32usize);
+    let w = slice[p](array_view(&b), 3usize, 100usize);
     let k3 = bytes_align_offset(w, 32usize);
     let back = if k3 +% 3usize == k { true } else { k3 +% 3usize == k +% 32usize };
-    let zero = if bytes_align_offset(&b, 0usize) == 0usize { bytes_align_offset(w, 1usize) == 0usize } else { false };
-    one(k < 32usize) +% one(k == bytes_align_offset(&b, 32usize)) +% one(back) +% one(zero)
+    let zero = if bytes_align_offset(array_view(&b), 0usize) == 0usize { bytes_align_offset(w, 1usize) == 0usize } else { false };
+    one(k < 32usize) +% one(k == bytes_align_offset(array_view(&b), 32usize)) +% one(back) +% one(zero)
 }

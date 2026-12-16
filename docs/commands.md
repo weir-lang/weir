@@ -503,7 +503,7 @@ A negative value is written `0 -% m`.
 A name that is not an integer constant (a string or pointer macro such as `SQLITE_VERSION` or `SQLITE_STATIC`, a function-like macro, an undeclared name, a Core W keyword) prints nothing on stdout and ``weir: bind: `<name>`: is not an integer constant: <clang's error>`` (or why its type does not map) on stderr.
 
 **`--check`** reads the file as `weir elaborate` does, without checking it, and prints a line per linked extern, pure or with authority, in order: ``<path>:<line>:<col>: `<name>` links `<sym>`: <sig>: ok``, or ``…: declared <sig>, the header <sig>``, ``…: the headers declare no `<sym>` ``, or why one side does not map.
-A signature is written by ABI class, `(i32, ptr, u64) -> void`: `Int`, `isize` and `i64` are `i64`, `usize` `u64`, `Bool` `u8`; `Str`, `&T`, `&mut T`, `Ptr[r] T` and `Option` of a borrow or pointer are `ptr`, as a header's function pointer is; `&Bytes`, `&mut Bytes` and `&Slice[r] T` are two, `ptr` then its length `u64`.
+A signature is written by ABI class, `(i32, ptr, u64) -> void`: `Int`, `isize` and `i64` are `i64`, `usize` `u64`, `Bool` `u8`; `Str`, `&T`, `&mut T`, `Ptr[r] T` and `Option` of a borrow or pointer are `ptr`, as a header's function pointer is; `&Slice T` and `&mut Slice T` are two, `ptr` then its length `u64`.
 A pointer's pointee is not compared.
 
 Exit: 0; 1 when a symbol or constant does not map or an extern does not match (what maps is still printed); 2 for a usage error or a file that cannot be read, parsed or elaborated; 7 when clang fails (a header not found), its first lines of stderr printed.

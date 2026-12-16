@@ -6,7 +6,7 @@ fn main() -> Int {
     let i = 0;
     loop {
         if i == 400 { break i } else { () };
-        let b: Bytes[1048576] = bytes_new(1048576);
+        let b: Array[1048576] u8 = array_repeat(0u8, 1048576);
         i = i +% 1;
     }
 }

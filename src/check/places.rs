@@ -908,7 +908,7 @@ impl<'p> Checker<'p> {
             if !self.region_bound(ctx, site, &r) {
                 let msg = match site {
                     _ if r == FOREIGN_REGION => format!(
-                        "`{r}` is not a region in scope: it names memory no Weir region owns, which only a `Ptr[foreign] T` or a `Slice[foreign] T` addresses"
+                        "`{r}` is not a region in scope: it names memory no Weir region owns, which only a `Ptr[foreign] T` addresses"
                     ),
                     // A boxed closure field (`Box<dyn Fn(Buf<T>) -> Buf<T>>`): an owned
                     // parameter or the result takes `_`, which a field cannot name (a borrowed
@@ -1376,7 +1376,7 @@ impl<'p> Checker<'p> {
             Ty::Boxed(_, t)
             | Ty::RRef(_, t)
             | Ty::Ptr(_, t)
-            | Ty::Slice(_, t)
+            | Ty::Slice(t)
             | Ty::Gen(_, t)
             | Ty::Rc(_, _, t)
             | Ty::Mutex(t)

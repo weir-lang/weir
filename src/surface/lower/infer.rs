@@ -439,7 +439,6 @@ impl InferTable {
             | ITy::RRef(r, _)
             | ITy::Ptr(r, _)
             | ITy::Mem(r)
-            | ITy::Slice(r, _)
             | ITy::Gen(r, _)
             | ITy::Rc(_, r, _)
             | ITy::Dyn(r, ..) => matches!(self.shallow_reg(r), IRegion::Var(_)),
@@ -512,14 +511,7 @@ impl InferTable {
                 l1 == l2
                     && (n1 == n2 || matches!((n1, n2), (Len::Const(..), _) | (_, Len::Const(..))))
             }
-            // The unsized view is one type; a `const` length's value is the checker's to compare.
-            (ITy::Bytes(n1), ITy::Bytes(n2)) => match (n1, n2) {
-                (None, None) => true,
-                (Some(n1), Some(n2)) => {
-                    n1 == n2 || matches!((n1, n2), (Len::Const(..), _) | (_, Len::Const(..)))
-                }
-                _ => false,
-            },
+            (ITy::Slice(t1), ITy::Slice(t2)) => self.unify_inner(t1, t2, check_regions),
             // A `const` length's value is the checker's to compare, as a vector's lane count.
             (ITy::Array(n1, t1), ITy::Array(n2, t2)) => {
                 (n1 == n2 || matches!((n1, n2), (Len::Const(..), _) | (_, Len::Const(..))))
@@ -548,7 +540,6 @@ impl InferTable {
             (ITy::Boxed(r1, t1), ITy::Boxed(r2, t2))
             | (ITy::RRef(r1, t1), ITy::RRef(r2, t2))
             | (ITy::Ptr(r1, t1), ITy::Ptr(r2, t2))
-            | (ITy::Slice(r1, t1), ITy::Slice(r2, t2))
             | (ITy::Gen(r1, t1), ITy::Gen(r2, t2)) => {
                 if check_regions {
                     self.unify_reg(r1, r2);
@@ -638,7 +629,6 @@ impl InferTable {
                 | ITy::Param(_)
                 | ITy::Fixed(_)
                 | ITy::Float(_)
-                | ITy::Bytes(_)
                 | ITy::Array(..)
                 | ITy::Simd(..)
                 | ITy::Mask(..),
@@ -717,7 +707,7 @@ impl InferTable {
 /// Checks whether a `let`'s inferred type requires a type annotation in Core W (surface.md §8):
 /// "a `let` whose type is (or holds) a homed type whose home is not `_` is annotated with its
 /// inferred type, because Core W fills an unwritten home with `_`".
-/// Note: inside `Box[r] T`, `Ref[r] T`, `Ptr[r] T`, `Slice[r] T`, `Gen[r] T` and `Rc[r] T`, Core W
+/// Note: inside `Box[r] T`, `Ref[r] T`, `Ptr[r] T`, `Gen[r] T` and `Rc[r] T`, Core W
 /// fills an unwritten home of `T` with `r` (`syntax::fill_homes`), so `T` only needs annotation if
 /// its home is not `r`.
 /// Also note: Core W rejects `let` annotations of `Fn` types (W-FnValue / closures are unnameable in let).
@@ -738,10 +728,10 @@ fn has_non_default_home(ty: &Ty, default_home: &str) -> bool {
         Ty::Boxed(r, inner)
         | Ty::RRef(r, inner)
         | Ty::Ptr(r, inner)
-        | Ty::Slice(r, inner)
         | Ty::Gen(r, inner)
         | Ty::Rc(_, r, inner) => has_non_default_home(inner, r),
         Ty::Borrow(_, inner, _)
+        | Ty::Slice(inner)
         | Ty::Atomic(inner)
         | Ty::Mutex(inner)
         | Ty::Array(_, inner)
@@ -779,8 +769,7 @@ fn has_non_default_home(ty: &Ty, default_home: &str) -> bool {
         | Ty::Fixed(_)
         | Ty::Float(_)
         | Ty::Simd(..)
-        | Ty::Mask(..)
-        | Ty::Bytes(_) => false,
+        | Ty::Mask(..) => false,
     }
 }
 

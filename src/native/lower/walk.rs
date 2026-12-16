@@ -295,14 +295,8 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
                     return Ok(Lowered::of(None, Ty::Unit));
                 };
                 match &l.ty {
-                    Ty::Borrow(_, b, _) if matches!(**b, Ty::Bytes(_)) => {
-                        // A thin `&Bytes[n]` is the address alone; its length is the type's.
-                        let (ptr, len) = match &**b {
-                            Ty::Bytes(Some(n)) => {
-                                (op, Operand::Fixed(IntTy::Usize, i128::from(n.known())))
-                            }
-                            _ => self.view_parts(op),
-                        };
+                    Ty::Borrow(_, b, _) if matches!(&**b, Ty::Slice(..)) => {
+                        let (ptr, len) = self.view_parts(op);
                         self.rt(None, RtFn::EventBytes, vec![ptr, len]);
                     }
                     _ => self.rt(None, RtFn::Event, vec![op]),
@@ -501,7 +495,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             }
             ExprKind::Borrow(mutbl, inner) => {
                 let (place, pty) = self.lower_place(inner)?;
-                if matches!(pty, Ty::Slice(..) | Ty::Bytes(None)) {
+                if matches!(pty, Ty::Slice(..)) {
                     // A view is its own borrow, so `&*s` copies the view.
                     return Ok(Lowered::of(
                         Some(Operand::Place(place)),
@@ -1192,7 +1186,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             ExprKind::Deref(inner, _) => {
                 let (mut base_place, base_ty) = self.lower_place(inner)?;
                 if let Ty::Borrow(_, t, _) = &base_ty
-                    && matches!(**t, Ty::Slice(..) | Ty::Bytes(None))
+                    && matches!(**t, Ty::Slice(..))
                 {
                     // A slice or unsized-bytes view is its borrow: `*s` names the same
                     // `{ptr, len}` value.
@@ -1407,8 +1401,8 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
     }
 
     /// A `const`'s value `v` of type `ty` (systems.md §12.8): a scalar or `Str` is a constant
-    /// operand, a `&Bytes` a static view as a byte string is, a struct or variant the literal
-    /// of its fields, and a `Bytes[n]` or an array a copy of a read-only global holding it
+    /// operand, a byte view a static view as a byte string is, a struct or variant the literal
+    /// of its fields, and an array a copy of a read-only global holding it
     /// (`const_data`; a zeroed one a `memset`), which an optimiser reading it in place keeps.
     fn frozen_value(&mut self, ty: &Ty, v: &Frozen, span: Span) -> Res<Operand> {
         Ok(match (ty, v) {

@@ -2,8 +2,8 @@
 // The atom is over the ghost of the argument's length at that call, so it speaks of no other view.
 //~ ERROR R-EntryFact @15
 //~ UNCHECKED violation fact
-use std::slice::{get as slice_get};
-fn find(b: &Slice[_] u8) -> Option<usize> ensures Some(i) => i < b.len {
+use std::slice::{index as slice_get};
+fn find(b: &Slice u8) -> Option<usize> ensures Some(i) => i < b.len {
     if 0usize < b.len { Some<usize>(sub_proved(b.len, 1usize)) } else { None<usize>() }
 }
 fn main() -> u8 {

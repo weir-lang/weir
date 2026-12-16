@@ -1,8 +1,8 @@
 effect Pre {
-    once op preopen(name: &Bytes) -> Result<Fd, Int>;
+    once op preopen(name: &Slice u8) -> Result<Fd, Int>;
 }
 handler Lb[lb: Loopback](s: Slots[Unit, once]) for Pre shared cross {
-    once preopen(name: &Bytes) cont k { let w = slot_new(self.s); slot_submit[lb](self.s, w, k, op_preopen(name)); () }
+    once preopen(name: &Slice u8) cont k { let w = slot_new(self.s); slot_submit[lb](self.s, w, k, op_preopen(name)); () }
     finally {
         loop {
             if slot_next(self.s) {
@@ -29,10 +29,10 @@ fn check(got: Int, want: Int, ok: Str) -> Unit {
     if got == want { event(ok) } else { event("wrong") }
 }
 fn main[sy: Sys, lb: Loopback, al: Alloc, p: Panic]() -> Int {
-    let name: Bytes[4] = bytes_new(4);
-    put_str[p](&mut name, 0, "data");
-    check(opened[sy](sys_run[sy](op_preopen(&name))), 0, "sys: opened");
-    with ex = Lb[lb](slots[al]()) { check(opened[sy](ex.preopen(&name)), 2, "loopback: ENOENT") };
+    let name: Array[4] u8 = array_repeat(0u8, 4);
+    put_str[p](array_view_mut(&mut name), 0, "data");
+    check(opened[sy](sys_run[sy](op_preopen(array_view(&name)))), 0, "sys: opened");
+    with ex = Lb[lb](slots[al]()) { check(opened[sy](ex.preopen(array_view(&name))), 2, "loopback: ENOENT") };
     check(opened[sy](sys_run[sy](op_cwd())), 0, "cwd");
     0
 }

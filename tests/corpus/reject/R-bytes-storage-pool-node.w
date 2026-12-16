@@ -5,7 +5,7 @@
 use std::alloc::{bump_alloc};
 fn main[al: Alloc, pn: Panic]() -> Int {
     let q = pool[al]();
-    let g = gen_new(q, bytes_new(4096));
+    let g = gen_new(q, array_repeat(0u8, 4096));
     let s = with a = PoolBuf[pn](g, 0usize) {
         let ar = arena[a]();
         let r = alloc_ref(ar, 5);
@@ -16,7 +16,7 @@ fn main[al: Alloc, pn: Panic]() -> Int {
     destroy q;
     s
 }
-handler PoolBuf[pn: Panic](g: Gen[_] Bytes[4096], mut used: usize) for Alloc {
+handler PoolBuf[pn: Panic](g: Gen[_] Array[4096] u8, mut used: usize) for Alloc {
     tail alloc(l: Layout) {
         unsafe { mem_from_ptr(bump_alloc(bytes_storage(&mut *[pn] self.g), &mut self.used, &l), l.size) }
     }

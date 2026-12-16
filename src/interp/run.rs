@@ -605,9 +605,9 @@ fn main() -> Int { let n = 0; let v = g(&mut n); n = 5; v +% n }
         // Accepted: the two `R-noalias-unsafe-*` cases with their unrelated `let` deleted, the
         // first with its borrows made from a pointer the user's own view gave (marked twice), and
         // an element of an array's view written through an `&mut` the user's `ptr_mut` made
-        // beside one std's `get_mut` made, or through std's beside the user's `ptr_write` or
+        // beside one std's `index_mut` made, or through std's beside the user's `ptr_write` or
         // `ptr_read`.
-        let view = "use std::slice::{get_mut as elem_mut};
+        let view = "use std::slice::{index_mut as elem_mut};
 fn set(x: &mut Int) -> Unit { *x = 2 }
 fn g(a: &mut Int, f: fn() -> Unit) -> Int { *a = 1; f(); *a }
 fn w(a: &mut Int, y: Ptr[_] Int) -> Int { *a = 1; unsafe { ptr_write(y, 2) }; *a }

@@ -13,9 +13,9 @@ Two families. `reg-*` (program `reg-holder-value-ender-order-inval-where-use`): 
 a region of its own whose `alloc` makes the bytes a field reaches storage of the region
 (`bytes_storage`, R-UnsafeScope clause 10), so the instance holds a loan of that place for its
 life (`lend_to_region`, the loan with `lent` set):
-  holder  where the bytes lie: `ref` `mut buf: &mut Bytes` (the witness); `own` `mut buf:
-          Bytes`; `refref` `&mut &mut Bytes`; `sref` `&mut S`, the bytes a field of `S`; `smut`
-          a struct field `R { m: &mut Bytes, n: Int }` by value; `box` `&mut Box[s] Bytes`.
+  holder  where the bytes lie: `ref` `mut buf: &mut Slice u8` (the witness); `own` `mut buf:
+          Bytes`; `refref` `&mut &mut Slice u8`; `sref` `&mut S`, the bytes a field of `S`; `smut`
+          a struct field `R { m: &mut Slice u8, n: Int }` by value; `box` `&mut Box[s] Bytes`.
   value   which value holding an `&mut` the ender uses (`f` the field; `i` `*self.buf` of
           `refref`; `m`/`r` `self.r.m`/`self.r` of `smut`); `-` for enders taking none.
   ender   what may end the loan without writing: `none`; T3 (R-Loan clause 14, a value use)
@@ -49,47 +49,47 @@ HEAD = """use std::alloc::{{bump_alloc}};
 struct Dn<T>: destruct {{ m: T }} drop {{ () }}
 fn idt<T>(x: T) -> T {{ x }}
 fn sink<T: forget>(x: T) -> Unit {{ forget x }}
-fn put{n}(x: &mut Bytes[{n}]) -> Unit {{ *x = bytes_new({n}) }}
+fn put{n}(x: &mut Array[{n}] u8) -> Unit {{ *x = array_repeat(0u8, {n}) }}
 """
 
 # holder: items, main caps, setup, with caps, argument, teardown, handler params, field, operand,
 # place, size, values {key: (expr, type, write-through template)}, shared borrows {key: expr}
 REG = {
-    "ref": dict(items="", mcaps="", setup="let b: Bytes[16384] = bytes_new(16384);", wcaps="",
-                arg="&mut b", teardown="", hparams="", field="mut buf: &mut Bytes[16384]",
+    "ref": dict(items="", mcaps="", setup="let b: Array[16384] u8 = array_repeat(0u8, 16384);", wcaps="",
+                arg="&mut b", teardown="", hparams="", field="mut buf: &mut Array[16384] u8",
                 operand="&mut *self.buf", place="*self.buf", n=16384,
-                values={"f": ("self.buf", "&mut Bytes[16384]", "*{x}")},
+                values={"f": ("self.buf", "&mut Array[16384] u8", "*{x}")},
                 shared={"sd": "&*self.buf", "sf": "&self.buf"}),
-    "own": dict(items="", mcaps="", setup="", wcaps="", arg="bytes_new(16384)", teardown="",
-                hparams="", field="mut buf: Bytes[16384]", operand="&mut self.buf",
+    "own": dict(items="", mcaps="", setup="", wcaps="", arg="array_repeat(0u8, 16384)", teardown="",
+                hparams="", field="mut buf: Array[16384] u8", operand="&mut self.buf",
                 place="self.buf", n=16384, values={}, shared={"sf": "&self.buf"}),
     "refref": dict(items="", mcaps="",
-                   setup="let b: Bytes[16384] = bytes_new(16384); let pb = &mut b;", wcaps="",
-                   arg="&mut pb", teardown="", hparams="", field="mut buf: &mut &mut Bytes[16384]",
+                   setup="let b: Array[16384] u8 = array_repeat(0u8, 16384); let pb = &mut b;", wcaps="",
+                   arg="&mut pb", teardown="", hparams="", field="mut buf: &mut &mut Array[16384] u8",
                    operand="&mut **self.buf", place="**self.buf", n=16384,
-                   values={"f": ("self.buf", "&mut &mut Bytes[16384]", "**{x}"),
-                           "i": ("*self.buf", "&mut Bytes[16384]", "*{x}")},
+                   values={"f": ("self.buf", "&mut &mut Array[16384] u8", "**{x}"),
+                           "i": ("*self.buf", "&mut Array[16384] u8", "*{x}")},
                    shared={"sd": "&**self.buf", "si": "&*self.buf", "sf": "&self.buf"}),
-    "sref": dict(items="struct S: forget { b: Bytes[16384], n: Int }\n", mcaps="",
-                 setup="let s0 = S { b: bytes_new(16384), n: 0 };", wcaps="", arg="&mut s0",
+    "sref": dict(items="struct S: forget { b: Array[16384] u8, n: Int }\n", mcaps="",
+                 setup="let s0 = S { b: array_repeat(0u8, 16384), n: 0 };", wcaps="", arg="&mut s0",
                  teardown="", hparams="", field="mut s: &mut S", operand="&mut (*self.s).b",
                  place="(*self.s).b", n=16384, values={"f": ("self.s", "&mut S", "(*{x}).b")},
                  shared={"sd": "&(*self.s).b", "sn": "&(*self.s).n", "sf": "&self.s"}),
-    "smut": dict(items="struct R: forget copy { m: &mut Bytes[16384], n: Int }\n", mcaps="",
-                 setup="let b: Bytes[16384] = bytes_new(16384);", wcaps="",
+    "smut": dict(items="struct R: forget copy { m: &mut Array[16384] u8, n: Int }\n", mcaps="",
+                 setup="let b: Array[16384] u8 = array_repeat(0u8, 16384);", wcaps="",
                  arg="R { m: &mut b, n: 0 }", teardown="", hparams="", field="mut r: R",
                  operand="&mut *self.r.m", place="*self.r.m", n=16384,
-                 values={"m": ("self.r.m", "&mut Bytes[16384]", "*{x}"),
+                 values={"m": ("self.r.m", "&mut Array[16384] u8", "*{x}"),
                          "r": ("self.r", "R", "*{x}.m")},
                  shared={"sd": "&*self.r.m", "sm": "&self.r.m", "sn": "&self.r.n",
                          "sr": "&self.r"}),
     "box": dict(items="", mcaps="[up: Alloc, fr: Free]",
-                setup="let bb: Bytes[16384] = bytes_new(16384); let b = new[up] (bb);",
+                setup="let bb: Array[16384] u8 = array_repeat(0u8, 16384); let b = new[up] (bb);",
                 wcaps="[up, fr]", arg="&mut b", teardown="destroy[fr] b;",
                 hparams="<s: region>[up: Alloc[s], fr: Free[s]]",
-                field="mut bx: &mut Box[s] Bytes[16384]", operand="&mut **self.bx",
+                field="mut bx: &mut Box[s] Array[16384] u8", operand="&mut **self.bx",
                 place="**self.bx", n=16384,
-                values={"f": ("self.bx", "&mut Box[s] Bytes[16384]", "**{x}")},
+                values={"f": ("self.bx", "&mut Box[s] Array[16384] u8", "**{x}")},
                 shared={"sd": "&**self.bx", "sb": "&*self.bx", "sf": "&self.bx"}),
 }
 VALUE_ENDERS = ("copy", "idt", "sink", "block", "store", "rel")
@@ -123,7 +123,7 @@ def ender(kind, e, t):
 def reg_program(holder, value, end, order, inval, where, use):
     h = REG[holder]
     n = h["n"]
-    fresh = f"bytes_new({n})"
+    fresh = f"array_repeat(0u8, {n})"
     if end in h["shared"]:
         if value != "-":
             return None
@@ -146,7 +146,7 @@ def reg_program(holder, value, end, order, inval, where, use):
                                   if holder == "box" else f"{wt.format(x=x)} = {fresh};"),
         "repl": f"let old = replace(&mut {h['place']}, {fresh});",
         "callee": f"put{n}(&mut {h['place']});",
-        "destroy": (f"let nb: Bytes[{n}] = {fresh}; let old = replace(&mut *self.bx, new[up] (nb)); "
+        "destroy": (f"let nb: Array[{n}] u8 = {fresh}; let old = replace(&mut *self.bx, new[up] (nb)); "
                     "destroy[fr] old;") if holder == "box" else None,
     }[inval]
     if inv is None or (end == "none" and inval == "none" and order == "se"):

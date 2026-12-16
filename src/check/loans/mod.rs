@@ -1537,15 +1537,21 @@ impl Ctx {
 
     /// Marks the `&mut p` operands of `args`, and their place operands, whose copy of an `&mut`
     /// is the reborrow `&mut *p` (R-Loan clause 14), reserved (`ArgUse::reserved`) while the
-    /// call or built-in checks them; returns the marks `unreserve` clears, `true` where the
-    /// entry was made here.
+    /// call or built-in checks them, each seen through its explicit view (`reserved_operand`);
+    /// returns the marks `unreserve` clears, `true` where the entry was made here. One an
+    /// enclosing call reserved already stays its (the view's own operand).
     pub(super) fn reserve_operands(&mut self, args: &[Expr]) -> Vec<(ExprId, bool)> {
         (args.iter())
+            .map(reserved_operand)
             .filter(|a| matches!(a.kind, ExprKind::Borrow(Mutability::Mut, _)) || a.is_place())
-            .map(|a| {
-                let made = !self.call_args.contains_key(&a.id);
+            .filter_map(|a| {
+                let u = self.call_args.get(&a.id);
+                if u.is_some_and(|u| u.reserved) {
+                    return None;
+                }
+                let made = u.is_none();
                 self.call_args.entry(a.id).or_default().reserved = true;
-                (a.id, made)
+                Some((a.id, made))
             })
             .collect()
     }
@@ -1848,3 +1854,18 @@ impl Ctx {
 }
 
 pub(super) const PAR_RACE: &str = "this writes storage the branches of `par` share: a data race";
+
+/// The operand of `a` a call reserves and activates (R-Loan clause 16): `x` for an explicit
+/// view `array_view_mut(x)` of an `&mut p` or a place holding one, which lends exactly what `x`
+/// does (R-Array *Views*), so that `byte_set(array_view_mut(&mut b), i, byte_at(array_view(&b),
+/// j))` is `&mut b`'s two-phase borrow; `a` itself otherwise.
+pub(super) fn reserved_operand(a: &Expr) -> &Expr {
+    if let ExprKind::Call { callee, args, .. } = &a.kind
+        && callee == ArrayOp::ViewMut.name()
+        && let [x] = &args[..]
+        && (matches!(x.kind, ExprKind::Borrow(Mutability::Mut, _)) || x.is_place())
+    {
+        return x;
+    }
+    a
+}

@@ -11,7 +11,7 @@ handler Exec[rx: Reactor, th: Threads, p: Panic](s: Slots[Unit, once]) for Dev s
     tail spawn(f: fn() -> Unit) { slot_push_ready(self.s, task(f)) }
     finally {
         par[th] i in 0..8 {
-            let big = bytes_new(1048576);
+            let big = array_repeat(0u8, 1048576);
             loop {
                 if slot_next(self.s) {
                     let k = slot_take(self.s);
@@ -24,7 +24,7 @@ handler Exec[rx: Reactor, th: Threads, p: Panic](s: Slots[Unit, once]) for Dev s
                     break
                 }
             };
-            let x = byte_at[p](&big, 1048575);
+            let x = byte_at[p](array_view(&big), 1048575);
             ()
         };
         slot_drop(self.s)

@@ -6,8 +6,8 @@ effect Net {
     once op listen(w: Waker, port: u16, backlog: Int) -> Result<Fd, Int>;
     once op connect(w: Waker, port: u16) -> Result<Fd, Int>;
     once op accept(w: Waker, l: &Fd) -> Result<Fd, Int>;
-    once op send(w: Waker, c: &Fd, b: &Bytes) -> Result<usize, Int>;
-    once op recv(w: Waker, c: &Fd, b: &mut Bytes) -> Result<usize, Int>;
+    once op send(w: Waker, c: &Fd, b: &Slice u8) -> Result<usize, Int>;
+    once op recv(w: Waker, c: &Fd, b: &mut Slice u8) -> Result<usize, Int>;
     linear op close(w: Waker, fd: Fd) -> Result<Unit, Int>;
 }
 handler Asking[lb: Loopback](s: Slots[Unit, once], misses: &Atomic[Int], log: &Atomic[Int]) for Net shared strict cross {
@@ -15,8 +15,8 @@ handler Asking[lb: Loopback](s: Slots[Unit, once], misses: &Atomic[Int], log: &A
     once listen(w: Waker, port: u16, backlog: Int) cont k { slot_submit[lb](self.s, w, k, op_listen(0x7f000001u32, port, backlog)) }
     once connect(w: Waker, port: u16) cont k { slot_submit[lb](self.s, w, k, op_connect(0x7f000001u32, port)) }
     once accept(w: Waker, l: &Fd) cont k { slot_submit[lb](self.s, w, k, op_accept(l)) }
-    once send(w: Waker, c: &Fd, b: &Bytes) cont k { slot_submit[lb](self.s, w, k, op_send(c, b)) }
-    once recv(w: Waker, c: &Fd, b: &mut Bytes) cont k { slot_submit[lb](self.s, w, k, op_recv(c, b)) }
+    once send(w: Waker, c: &Fd, b: &Slice u8) cont k { slot_submit[lb](self.s, w, k, op_send(c, b)) }
+    once recv(w: Waker, c: &Fd, b: &mut Slice u8) cont k { slot_submit[lb](self.s, w, k, op_recv(c, b)) }
     linear close(w: Waker, fd: Fd) cont k { slot_submit[lb](self.s, w, k, op_close(fd)) }
     finally {
         loop {
@@ -49,7 +49,7 @@ fn main[lb: Loopback, al: Alloc]() -> Int {
     let misses = atomic(0);
     let log = atomic(0);
     let res = atomic(0);
-    let out = bytes_new(4);
+    let out = array_repeat(0u8, 4);
     with ex = Asking[lb](slots[al](), &misses, &log) {
         let v = match ex.listen(ex.waker(), 18463, 4) {
             Ok(l) => {
@@ -60,7 +60,7 @@ fn main[lb: Loopback, al: Alloc]() -> Int {
                         match ra {
                             Ok(sv) => {
                                 ex.close(ex.waker(), sv);
-                                let s = ex.send(ex.waker(), &cl, &out) on_abort { ex.close(ex.waker(), cl); ex.close(ex.waker(), l); () };
+                                let s = ex.send(ex.waker(), &cl, array_view(&out)) on_abort { ex.close(ex.waker(), cl); ex.close(ex.waker(), l); () };
                                 ex.close(ex.waker(), cl);
                                 ex.close(ex.waker(), l);
                                 code(s)

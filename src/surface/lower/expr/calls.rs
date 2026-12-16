@@ -309,18 +309,16 @@ fn float_method(method: &str) -> Option<FloatOp> {
         .map(|&(_, op)| op)
 }
 
-/// The byte built-ins a method of a `Str` (`true`) or a byte view (`false`) spells, with the
-/// receiver first.
-const VIEW_METHODS: [(&str, bool, BytesOp); 10] = [
+/// The byte built-ins a method of a `Str` (`true`) or of a byte view or byte array (`false`)
+/// spells, with the receiver first. A byte view's `len` is its field and `copy_from_slice`
+/// is `copy_bytes` (`lower_array_method`), as every slice's are; `get` is `std::slice`'s.
+const VIEW_METHODS: [(&str, bool, BytesOp); 7] = [
     ("len", true, BytesOp::StrLen),
     ("byte", true, BytesOp::StrByte),
     ("as_bytes", true, BytesOp::StrBytes),
-    ("len", false, BytesOp::Len),
-    ("get", false, BytesOp::Get),
     ("set", false, BytesOp::Put),
     ("put_str", false, BytesOp::PutStr),
     ("put_bytes", false, BytesOp::PutBytes),
-    ("copy_from_slice", false, BytesOp::Copy),
     ("align_offset", false, BytesOp::AlignOffset),
 ];
 
@@ -339,7 +337,7 @@ fn atomic_method(method: &str) -> Option<Builtin> {
 
 /// The built-in methods the surface finds on a receiver of the type named `head` (`Int`,
 /// `u8`…`isize`, `f32`, `f64`, `char`, `Simd`, `Mask`, `Option`, `Arena`, `Tracked`, `Pool`,
-/// `Str`, `Bytes`, `Atomic`, `Mutex`), from the tables `builtin_method` dispatches on: what a
+/// `Str`, `[u8]`, `Atomic`, `Mutex`), from the tables `builtin_method` dispatches on: what a
 /// `#[builtin]` method of an `impl` of `head` may declare (surface.md §3 "Built-in
 /// declarations"). A name is listed where the surface finds it; Core W may still refuse the
 /// receiver (`carryless_mul` on a signed integer, `gen_new` on an arena).
@@ -381,7 +379,7 @@ pub fn builtin_methods(head: &str) -> Vec<&'static str> {
                 .collect()
         }
         "Str" => view(true).collect(),
-        "Bytes" => view(false).collect(),
+        "[u8]" => view(false).collect(),
         "Atomic" => AtomicOp::ALL
             .iter()
             .filter_map(|&op| atomic_method_name(op))
@@ -892,9 +890,13 @@ impl BodyLowerer<'_> {
         if callee_name == "event" && targs.is_none() && caps.is_none() && args.len() == 1 {
             let viewed = self.event_bytes_arg(&args[0]);
             let arg = viewed.as_ref().unwrap_or(&args[0]);
+            let before = self.before();
             let (arg_e, arg_t) = self.lower_expr(arg, viewed.is_none().then_some(&ITy::Str));
+            let view = ITy::byte_view(Mutability::Shared);
+            let (arg_e, arg_t) = self.weaken_arg(&view, &[], before, arg_e, arg_t);
             let bytes = matches!(self.infer.shallow_resolve(&arg_t), ITy::Borrow(_, b, _)
-                if matches!(self.infer.shallow_resolve(b), ITy::Bytes(_)));
+                if matches!(self.infer.shallow_resolve(b), ITy::Slice(e)
+                    if self.infer.shallow_resolve(e).is_u8()));
             if !bytes {
                 self.infer.unify(&ITy::Str, &arg_t);
             }
@@ -2163,7 +2165,7 @@ impl BodyLowerer<'_> {
 
         // A trait's method: a required one whose capability resolves, else a provided one whose
         // capability resolves, else the first required one, else the first provided one. An
-        // unsized view (`[u8]`, `Slice<T>`) is no trait's `Self`: its impls are for the shared
+        // unsized view (`[T]`) is no trait's `Self`: its impls are for the shared
         // borrow, so the receiver's innermost `&` stays on the type the trait is looked up at
         // (`v.cmp(&w)` on `v: &[u8]` finds `Ord for &[u8]`).
         let (self_ty, lowered) = match self.innermost_shared_unsized(&lowered.ty) {
@@ -2277,19 +2279,8 @@ impl BodyLowerer<'_> {
             return self.method_on(recv, lowered, outer, method, targs, args, span, expected);
         }
         // A receiver whose type is an error already reported names no method of its own.
-        // A `[u8; N]` is a byte array, not an array of `u8` elements, and a byte view takes no
-        // `std::slice` function: name the bridge. A `Str` prints through `std::string`'s
-        // `print`/`println`, which take any `Display`.
-        let slice_fn = |m: &str| {
-            let f = self.env.decls.fn_sig(&format!("{m}__std__slice"));
-            f.is_some_and(|s| s.public)
-        };
+        // A `Str` prints through `std::string`'s `print`/`println`, which take any `Display`.
         let hint = match (mname, self.infer.shallow_resolve(&base_ty)) {
-            ("iter", ITy::Bytes(_)) => format!("; {}", super::route::BYTES_NOT_ITERATED),
-            ("as_slice" | "as_mut_slice", ITy::Bytes(_)) => {
-                format!("; {}", crate::check::BYTES_NOT_SLICE)
-            }
-            (m, ITy::Bytes(_)) if slice_fn(m) => format!("; {}", crate::check::BYTES_NOT_SLICE),
             ("print" | "println", ITy::Str) => format!(
                 "; a `Str` prints as `{mname}(&s)` (`use std::string::{{{mname}}};`), or \
                  `Stdout.write(s)` writes it as it is"
@@ -2491,8 +2482,9 @@ impl BodyLowerer<'_> {
         }
     }
 
-    /// The innermost borrow of `ty` when it is a shared borrow of an unsized view (`&[u8]`,
-    /// `&Slice<T>`): the type a trait method on such a receiver is looked up at (decision 4033).
+    /// The innermost borrow of `ty` when it is a shared borrow of an unsized view (`&[T]`, a
+    /// byte view among them): the type a trait method on such a receiver is looked up at
+    /// (decision 4033).
     pub(super) fn innermost_shared_unsized(&self, ty: &ITy) -> Option<ITy> {
         let mut cur = self.infer.shallow_resolve(ty).clone();
         loop {
@@ -2501,7 +2493,7 @@ impl BodyLowerer<'_> {
             };
             let inner_ty = self.infer.shallow_resolve(inner).clone();
             match inner_ty {
-                ITy::Bytes(None) | ITy::Slice(..) if *m == Mutability::Shared => return Some(cur),
+                ITy::Slice(_) if *m == Mutability::Shared => return Some(cur),
                 ITy::Borrow(..) => cur = inner_ty,
                 _ => return None,
             }
@@ -2547,17 +2539,20 @@ impl BodyLowerer<'_> {
             Some((MethodBuiltin::Call(Builtin::Bytes(op)), pass))
         };
         let (shared, mutable) = (Some(ast::RecvKind::Shared), Some(ast::RecvKind::Mut));
-        match (m, self.view_of_ty(ty).shape) {
+        let view = self.view_of_ty(ty);
+        let on = |on_str: bool| {
+            (VIEW_METHODS.iter())
+                .find(|&&(name, s, _)| name == m && s == on_str)
+                .and_then(|&(_, _, op)| bytes(op))
+        };
+        match (m, view.shape.clone()) {
+            ("len", Shape::Slice) if view.is_bytes() => bytes(BytesOp::Len),
             ("len", Shape::Buf { .. } | Shape::Slice) => Some((MethodBuiltin::Buf, None)),
             ("swap" | "insert" | "remove" | "swap_remove", Shape::Buf { .. }) => {
                 Some((MethodBuiltin::Buf, mutable))
             }
-            (_, shape @ (Shape::Str | Shape::Bytes(_))) => {
-                let on_str = shape == Shape::Str;
-                (VIEW_METHODS.iter())
-                    .find(|&&(name, s, _)| name == m && s == on_str)
-                    .and_then(|&(_, _, op)| bytes(op))
-            }
+            (_, Shape::Str) => on(true),
+            _ if view.is_bytes() => on(false),
             ("with_lock", Shape::Mutex) => Some((MethodBuiltin::WithLock, shared)),
             (_, Shape::Atomic) => atomic_method(m).map(|b| match b {
                 Builtin::Atomic(AtomicOp::IntoInner) => (MethodBuiltin::Call(b), None),
@@ -2682,10 +2677,10 @@ impl BodyLowerer<'_> {
         let mut args = args.to_vec();
         if let (Builtin::Simd(op @ (SimdOp::Load | SimdOp::Store)), Some(a0)) = (b, args.first()) {
             let view = self.view_of(a0);
-            if view.shape == Shape::Slice && view.borrow.is_some() {
-                args[0] = Self::buf_view(a0, view, op == SimdOp::Store);
-            } else if matches!(view.shape, Shape::Bytes(_)) && view.borrow.is_some() {
+            if view.is_bytes() && view.borrow.is_some() {
                 return self.lower_vector_byte_window(op, targs, caps, &args, span, expected);
+            } else if view.shape == Shape::Slice && view.borrow.is_some() {
+                args[0] = Self::buf_view(a0, view, op == SimdOp::Store);
             }
         }
         self.lower_builtin_call(b, targs, caps, &args, span, expected)

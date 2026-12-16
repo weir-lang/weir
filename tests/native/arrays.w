@@ -2,7 +2,7 @@
 // 1 and 1024 elements, a copy and a by-value parameter and result, arrays as struct fields, in
 // an enum payload, in a box and in generic instances, a view through `std::slice` and
 // `simd_load`, and arrays of `i16`, `u8`, `f64` and `Bool` beside other fields.
-use std::slice::{get_checked as slice_get_checked, replace_at_checked as slice_replace_checked};
+use std::slice::{index_checked as slice_get_checked, replace_at_checked as slice_replace_checked};
 struct Grid: forget copy { tag: u8, cells: Array[3] i16, w: f64, on: Array[3] Bool }
 struct Pair<T: copy>: forget copy { k: u8, a: Array[2] T }
 enum Shape: forget copy { Dots(u8, Array[5] u8), Line(Array[2] f64) }

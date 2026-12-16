@@ -4,8 +4,8 @@
 fn main[sy: Sys]() -> Int {
     match sys_run[sy](op_cwd()) {
         Ok(d) => {
-            let f: Bytes[1] = bytes_new(1);
-            let rec: Bytes[128] = bytes_new(128);
+            let f: Array[1] u8 = array_repeat(0u8, 1);
+            let rec: Array[128] u8 = array_repeat(0u8, 128);
             let r = match sys_run[sy](op_statat(&d, &f, &mut rec)) {
                 Ok(n) => 0,
                 Err(e) => e

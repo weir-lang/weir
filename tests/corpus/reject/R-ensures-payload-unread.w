@@ -2,8 +2,8 @@
 // A return that is neither a construction nor a call carrying the variant's payload facts owes a payload no fact reads.
 //~ ERROR R-EnsureFact @7
 //~ UNCHECKED violation fact
-use std::slice::{get as slice_get};
-fn pass(o: Option<usize>, b: &Slice[_] u8) -> Option<usize> ensures Some(i) => i < b.len {
+use std::slice::{index as slice_get};
+fn pass(o: Option<usize>, b: &Slice u8) -> Option<usize> ensures Some(i) => i < b.len {
     o
 }
 fn main() -> u8 {

@@ -10,8 +10,8 @@ fn start[al: Alloc]() -> Int within realtime {
     t
 }
 fn main[pr: Process]() -> Int {
-    let buf = bytes_new(4096usize);
-    with fb = FixedBuffer[pr](&mut buf, 0usize) {
+    let buf = array_repeat(0u8, 4096usize);
+    with fb = FixedBuffer[pr](array_view_mut(&mut buf), 0usize) {
         let a = arena[fb]();
         let x = with a { start[a.alloc]() };
         let y = with a { within realtime { let v = new[a.alloc] Voice { pitch: 440 }; let t = v.pitch; destroy v; t } };

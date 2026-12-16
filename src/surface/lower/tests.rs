@@ -1553,7 +1553,7 @@ fn locals_named_like_builtins() {
     let an = crate::Analysis::new_surface("main.weir", src, &MapLoader::new(&[]));
     let core = print::program(an.program().expect("elaborated"));
     for want in [
-        "(slice__: &Bytes) -> &{slice__} Bytes { slice[Panic](slice__, 0usize, 1usize) }",
+        "(slice__: &Slice u8) -> &{slice__} Slice u8 { slice[Panic](slice__, 0usize, 1usize) }",
         "(coin__: usize, n: usize) -> usize requires coin__ < n { coin__ }",
         "let str_len__ = ",
         "pick(bytes_len(str_len__), 2usize)",
@@ -1604,9 +1604,9 @@ fn module_consts_resolve_by_path_and_visibility() {
     let core = print::program(an.program().expect("elaborated"));
     for want in [
         "pub const CAP__m: usize = 8usize;",
-        "let c: Bytes[CAP__m] = bytes_new(CAP__m);",
+        "let c: Array[CAP__m] u8 = array_repeat(0u8, CAP__m);",
         "requires i < CAP__m",
-        "slice[Panic](&c, 0usize, CAP__m)",
+        "slice[Panic](array_view(&c), 0usize, CAP__m)",
     ] {
         assert!(core.contains(want), "missing `{want}` in:\n{core}");
     }

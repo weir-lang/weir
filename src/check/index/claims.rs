@@ -248,8 +248,7 @@ fn value_of(f: &FnDecl, path: &[String], subject: bool) -> Option<(ClaimValue, I
             let Ty::Borrow(_, t, _) = &f.params[i].ty else {
                 return None;
             };
-            matches!(**t, Ty::Slice(..) | Ty::Bytes(None))
-                .then_some((ClaimValue::Len(i), IntTy::Usize))
+            matches!(**t, Ty::Slice(..)).then_some((ClaimValue::Len(i), IntTy::Usize))
         }
         _ => None,
     }
@@ -313,9 +312,9 @@ mod tests {
         }
     }
 
-    /// `fn f(i: u8, s: &Bytes, n: i32, m: Int) -> usize` with `requires` and `ensures` atoms.
+    /// `fn f(i: u8, s: &Slice u8, n: i32, m: Int) -> usize` with `requires` and `ensures` atoms.
     fn claims(requires: &[Require], ensures: &[Require]) -> FnClaims {
-        let src = "fn f(i: u8, s: &Bytes, n: i32, m: Int) -> usize { 0usize }";
+        let src = "fn f(i: u8, s: &Slice u8, n: i32, m: Int) -> usize { 0usize }";
         let prog = crate::Analysis::new("t.w", src)
             .into_program()
             .expect("parses");

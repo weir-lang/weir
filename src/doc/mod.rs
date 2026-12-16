@@ -742,7 +742,17 @@ impl Builder<'_> {
         ImplHead {
             name: n.child_node(K::ImplName).and_then(first_word),
             trait_: n.child_node(K::ImplTrait).and_then(first_word),
-            ty: n.child_node(K::Ty).and_then(first_word).unwrap_or_default(),
+            ty: n
+                .child_node(K::Ty)
+                .and_then(|ty| {
+                    if ty.tokens().next()?.kind == TokenKind::Sym(Sym::LBracket)
+                        && !ty.tokens().any(|t| t.kind == TokenKind::Sym(Sym::Semi))
+                    {
+                        return Some("Slice".into());
+                    }
+                    first_word(ty)
+                })
+                .unwrap_or_default(),
             header: decl_text(n, self.src, self.cut(n)),
         }
     }

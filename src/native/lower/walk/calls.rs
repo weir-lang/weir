@@ -50,10 +50,6 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             };
             self.hold_operand(&op, &aty);
             self.hand_off(clos);
-            let op = match exp_pt {
-                Some(p) => self.coerce_bytes_view(op, &aty, p),
-                None => op,
-            };
             arg_ops.push(op);
             arg_tys.push(aty);
         }
@@ -118,7 +114,6 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             for (a, p) in args.iter().zip(&ext.params) {
                 let Lowered {
                     op: Some(op),
-                    ty: aty,
                     closure,
                     ..
                 } = self.lower_expr_full(a, Some(&p.ty))?
@@ -127,7 +122,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
                 };
                 let op = match closure {
                     Some(c) => self.foreign_callback(c, op, &p.ty, span)?,
-                    None => self.coerce_bytes_view(op, &aty, &p.ty),
+                    None => op,
                 };
                 arg_ops.push(op);
             }
@@ -207,7 +202,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
                 }
                 c => self.hand_off(c),
             }
-            call_args.push(self.coerce_bytes_view(op, &aty, &exp_pt));
+            call_args.push(op);
             arg_tys.push(aty);
             arg_rids.push(arid);
         }
@@ -462,7 +457,6 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
                 return Ok((None, op_ret));
             };
             self.hold_operand(&op, &aty);
-            let op = self.coerce_bytes_view(op, &aty, pt);
             let templated = |cx: &LowerCtx<'_, '_>, c: &ClosureInfo| {
                 (c.template).is_some_and(|t| unit.as_deref().is_some_and(|u| cx.specialises(u, t)))
             };
@@ -825,7 +819,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
                 return Ok((None, fty.ret.clone(), None));
             };
             self.hold_operand(&op, &aty);
-            full.push(self.coerce_bytes_view(op, &aty, pt));
+            full.push(op);
             arg_tys.push(aty);
         }
         self.take_operands();

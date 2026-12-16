@@ -5,8 +5,8 @@
 use super::*;
 
 /// Whether `ty` is frozen (W-Const clause 1): `Unit`, `Bool`, `char`, `Int`, a fixed-width integer,
-/// `Str`, `Bytes[n]`, a shared `&Bytes` view, an array of a frozen type, or a `forget` struct or
-/// enum without a home whose fields are frozen; else the first part that is not.
+/// `Str`, a shared `&Slice u8` view of static bytes, an array of a frozen type, or a `forget`
+/// struct or enum without a home whose fields are frozen; else the first part that is not.
 fn not_frozen(idx: &Index, ty: &Ty, seen: &mut Vec<Ty>) -> Option<Ty> {
     match ty {
         Ty::Unit
@@ -16,10 +16,9 @@ fn not_frozen(idx: &Index, ty: &Ty, seen: &mut Vec<Ty>) -> Option<Ty> {
         | Ty::Fixed(_)
         | Ty::Float(_)
         | Ty::Str
-        | Ty::Bytes(Some(_))
         | Ty::Error => None,
         // A static byte view, as a byte string is: it borrows nothing, as a `Str` owns nothing.
-        Ty::Borrow(Mutability::Shared, b, None) if matches!(**b, Ty::Bytes(None)) => None,
+        Ty::Borrow(Mutability::Shared, _, None) if ty.is_byte_view(Mutability::Shared) => None,
         Ty::Array(_, t) => not_frozen(idx, t, seen),
         // A vector has no frozen form: a `const` of one is written as its lanes' `const`s.
         Ty::Simd(..) | Ty::Mask(..) => Some(ty.clone()),
@@ -37,7 +36,6 @@ fn not_frozen(idx: &Index, ty: &Ty, seen: &mut Vec<Ty>) -> Option<Ty> {
             fields.iter().find_map(|f| not_frozen(idx, f, seen))
         }
         Ty::Named(..)
-        | Ty::Bytes(None)
         | Ty::Never
         | Ty::NewQueue
         | Ty::Waker
@@ -98,7 +96,7 @@ impl<'p> Checker<'p> {
                     ),
                 };
                 let msg = format!(
-                    "`{}` has type `{}`, which is not frozen{why}: a `const` is `Unit`, `Bool`, `char`, an integer, a float, `Str`, `Bytes[n]`, `&Bytes`, or an array, or a `forget` struct or enum without a home, whose elements and fields are frozen; {rewrite}",
+                    "`{}` has type `{}`, which is not frozen{why}: a `const` is `Unit`, `Bool`, `char`, an integer, a float, `Str`, a `&Slice u8` view of static bytes, or an array, or a `forget` struct or enum without a home, whose elements and fields are frozen; {rewrite}",
                     c.name, c.ty
                 );
                 self.err(Rule::Const, c.ty_span, msg);
@@ -132,11 +130,11 @@ impl<'p> Checker<'p> {
                 (ConstRole::Value, _) | (ConstRole::Fact, None) => continue,
                 (ConstRole::Len | ConstRole::Fact, Some(c)) if fits(r.role, c) => continue,
                 (ConstRole::Len, None) => format!(
-                    "`{}` is not a `const`: a type's length (`Bytes[n]`, `Array[n] T`, `Simd[n] T`) is an integer literal or a `usize` `const`",
+                    "`{}` is not a `const`: a type's length (`Array[n] T`, `Simd[n] T`) is an integer literal or a `usize` `const`",
                     r.name
                 ),
                 (ConstRole::Len, Some(c)) => format!(
-                    "`{}` has type `{}`: a type's length (`Bytes[n]`, `Array[n] T`, `Simd[n] T`) is an integer literal or a `usize` `const`",
+                    "`{}` has type `{}`: a type's length (`Array[n] T`, `Simd[n] T`) is an integer literal or a `usize` `const`",
                     r.name, c.ty
                 ),
                 (ConstRole::Fact, Some(c)) => format!(

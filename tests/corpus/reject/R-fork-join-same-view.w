@@ -1,6 +1,6 @@
 // corpus.md §5.W.10 R-fork-join-same-view ❌ R-Spawn: two forked tasks capture the same view
 use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::get as buf_get, Buf::slice_mut as buf_slice_mut};
-use std::slice::{get_mut as slice_ref_mut};
+use std::slice::{index_mut as slice_ref_mut};
 // --- shared setup ---
 effect Tasks {
     tail op open() -> Group;
@@ -60,7 +60,7 @@ handler Scope[t: Tasks portable migrates cross](g: Group) for Fork shared cross 
 // The first capture is named again by the second closure, so it is no task's alone.
 //~ ERROR R-Spawn @81
 //~ UNCHECKED violation data-race
-fn fill(s: &mut Slice[_] Int, x: Int) -> Unit {
+fn fill(s: &mut Slice Int, x: Int) -> Unit {
     let i = 0usize;
     loop {
         if i < s.len {

@@ -349,8 +349,7 @@ impl Refs {
     }
 
     fn ty(&mut self, item: ItemId, t: &Ty, at: Span) {
-        if let Ty::Bytes(Some(Len::Const(c, _)))
-        | Ty::Simd(Len::Const(c, _), _)
+        if let Ty::Simd(Len::Const(c, _), _)
         | Ty::Mask(Len::Const(c, _), _)
         | Ty::Array(Len::Const(c, _), _) = t
         {

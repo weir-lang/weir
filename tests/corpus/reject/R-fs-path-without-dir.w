@@ -2,8 +2,8 @@
 // R-Path clause 1: authority over files is a directory descriptor the code was handed (R-NoAmbient); the op's type still stands, so its `match` reports nothing more. Static only: the call is ill-formed, and no run reaches a device without it.
 //~ ERROR R-Path @7
 fn main[sy: Sys, p: Panic]() -> Int {
-    let f: Bytes[1] = bytes_new(1);
-    put_str[p](&mut f, 0, "f");
+    let f: Array[1] u8 = array_repeat(0u8, 1);
+    put_str[p](array_view_mut(&mut f), 0, "f");
     match sys_run[sy](op_openat(&f, 1)) {
         Ok(fd) => { sys_run[sy](op_close(fd)); 0 },
         Err(e) => e

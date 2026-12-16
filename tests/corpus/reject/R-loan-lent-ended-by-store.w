@@ -3,22 +3,22 @@
 //~ ERROR R-Loan @20
 //~ UNCHECKED violation borrow-liveness
 use std::alloc::{bump_alloc};
-struct Hd: forget { m: &mut Bytes[4096] }
+struct Hd: forget { m: &mut Array[4096] u8 }
 fn main() -> Int {
-    let b: Bytes[4096] = bytes_new(4096);
+    let b: Array[4096] u8 = array_repeat(0u8, 4096);
     with al = Bump(&mut b, 0usize) {
         let a = arena[al]();
         with a { let r = rc[a.alloc](5); destroy r; };
         0
     }
 }
-handler Bump(mut buf: &mut Bytes[4096], mut used: usize) for Alloc {
+handler Bump(mut buf: &mut Array[4096] u8, mut used: usize) for Alloc {
     tail alloc(l: Layout) {
         let m = unsafe {
             mem_from_ptr(bump_alloc(bytes_storage(&mut *self.buf), &mut self.used, &l), l.size)
         };
         let h = Hd { m: self.buf };
-        *h.m = bytes_new(4096);
+        *h.m = array_repeat(0u8, 4096);
         m
     }
     tail free(p: Mem[_]) { discard p }

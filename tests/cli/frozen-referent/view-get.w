@@ -1,4 +1,4 @@
-use std::slice::{get as slice_get};
+use std::slice::{index as slice_get};
 fn main() -> Int {
     let a = [3, 4, 5, 6];
     let v = array_view(&a);

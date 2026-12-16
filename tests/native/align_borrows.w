@@ -2,7 +2,7 @@
 // in every storage a borrow can point into, read through `&`/`&mut` by `rd64`/`rd32`, whose
 // loads claim the type's full alignment: locals, struct fields, enum payloads (local, in a field,
 // boxed), step frames and call areas across a real suspension, an op result resumed through
-// `cont k`, `par` branch locals, handler state, heap/arena/pool/`Bytes`-storage boxes, a `Gen`
+// `cont k`, `par` branch locals, handler state, heap/arena/pool/byte-array-storage boxes, a `Gen`
 // node read in place, `Rc`, arena `Ref`, raw slots and a slice of them, a closure's environment,
 // drop glue reading through `self`, task frames driven by `par` branches, and the op results
 // those tasks get through the executor's per-drive (per-thread comm copy) result field. Each
@@ -10,13 +10,13 @@
 // (`align(4096)`) sit in the same
 // storages (as fields of `S`, `E`'s variant `D`, `RV`, and on their own), read whole through
 // `&`/`&mut` by `rp`/`rq`, whose loads claim `align 128`/`align 4096`; with them come a 4096-aligned
-// local (LLVM's stack realignment), a `Q` passed inline and a `QB` (holding `Bytes`) `byval`, a
+// local (LLVM's stack realignment), a `Q` passed inline and a `QB` (holding byte array) `byval`, a
 // `Mutex[Q]`'s payload, a `with`'s exit slot carrying a `Q` out of an `abort`, a recursive
 // suspending function whose frames (holding a `P` and a `Q`) come from the heap and from an arena,
 // and `P`/`Q` op results resumed through `cont k` and into a `par` branch's comm copy. Every
 // backend and the interpreter end `value -7760379703359220706`.
 use std::alloc::{bump_alloc};
-use std::slice::{get_ref_checked as slice_ref_checked};
+use std::slice::{index_ref_checked as slice_ref_checked};
 fn mix(acc: Int, v: Int) -> Int { acc *% 31 +% v }
 fn rd64(x: &Simd[64] u8) -> Int { from<u8, Int>(simd_lane(*x, 63usize)) *% 1000 +% from<u8, Int>(simd_lane(*x, 0usize)) }
 fn rd32(x: &Simd[8] f32) -> Int { sat<f32, Int>(simd_lane(*x, 7usize)) *% 1000 +% sat<f32, Int>(simd_lane(*x, 0usize)) }
@@ -26,7 +26,7 @@ fn v64(k: Int) -> Simd[64] u8 { simd_with_lane(simd_splat<Simd[64] u8>(wrap<Int,
 fn v32(k: Int) -> Simd[8] f32 { simd_with_lane(simd_splat<Simd[8] f32>(nearest<Int, f32>(k)), 7usize, nearest<Int, f32>(k +% 200)) }
 struct P: forget copy align(128) { t: u8, x: Int }
 struct Q: forget copy align(4096) { t: u8, x: Int, y: u8 }
-struct QB: forget align(4096) { t: u8, b: Bytes[16], x: Int }
+struct QB: forget align(4096) { t: u8, b: Array[16] u8, x: Int }
 fn mp(k: Int) -> P { P { t: wrap<Int, u8>(k), x: k *% 7 } }
 fn mq(k: Int) -> Q { Q { t: wrap<Int, u8>(k), x: k *% 11, y: wrap<Int, u8>(k +% 3) } }
 fn rp(x: &P) -> Int { let c = *x; mix(c.x, from<u8, Int>(c.t)) }
@@ -50,9 +50,9 @@ fn re(e: &E) -> Int {
         N => 0,
     }
 }
-// a `Q` passed inline, a `QB` (it holds `Bytes`) `byval`
+// a `Q` passed inline, a `QB` (it holds byte array) `byval`
 fn byq(q: Q) -> Int { rq(&q) }
-fn byqb(q: QB) -> Int { mix(q.x, from<u8, Int>(byte_at(&q.b, 3usize))) }
+fn byqb(q: QB) -> Int { mix(q.x, from<u8, Int>(byte_at(array_view(&q.b), 3usize))) }
 // 1-3: locals, struct fields, enum payloads (local, in a struct field, in a box)
 fn locals[al: Alloc, l: Lock]() -> Int {
     let v = v64(1);
@@ -85,7 +85,7 @@ fn locals[al: Alloc, l: Lock]() -> Int {
     let acc = mix(acc, rpq(&p, &q));
     let acc = mix(acc, mix(rpm(&mut p), rqm(&mut q)));
     let acc = mix(acc, byq(q));
-    let acc = mix(acc, byqb(QB { t: 9u8, b: bytes_new(16), x: 9 }));
+    let acc = mix(acc, byqb(QB { t: 9u8, b: array_repeat(0u8, 16), x: 9 }));
     let acc = mix(acc, mix(rpm(&mut s.p), rqm(&mut s.q)));
     let ed = mkd(9);
     let acc = mix(acc, re(&ed));
@@ -178,8 +178,8 @@ fn heaps[al: Alloc, fr: Free, p: Panic]() -> Int {
     };
     acc
 }
-// 13: an own-storage allocator over a `Bytes` buffer
-handler Fixed(mut buf: Bytes[131072], mut used: usize) for Alloc {
+// 13: an own-storage allocator over a byte array buffer
+handler Fixed(mut buf: Array[131072] u8, mut used: usize) for Alloc {
     tail alloc(l: Layout) {
         unsafe { mem_from_ptr(bump_alloc(bytes_storage(&mut self.buf), &mut self.used, &l), l.size) }
     }
@@ -187,7 +187,7 @@ handler Fixed(mut buf: Bytes[131072], mut used: usize) for Alloc {
     tail resize(m: &mut Mem[_], l: Layout) { () }
 }
 fn storage() -> Int {
-    with fb = Fixed(bytes_new(131072), 0usize) {
+    with fb = Fixed(array_repeat(0u8, 131072), 0usize) {
         let x = new[fb] S { t: 1u8, v: v64(30), u: 2u8, w: v32(30), p: mp(30), z: 3u8, q: mq(30) };
         let b = new[fb] S { t: 1u8, v: v64(31), u: 2u8, w: v32(31), p: mp(31), z: 3u8, q: mq(31) };
         let e = new[fb] C(3u8, v64(32), 4u8, v32(32));

@@ -126,10 +126,10 @@ FORMS = {
     "fcb": ("fld", "mzs1(&mut (*{q}).f, 5);"),
     "arep": ("arr", "let o = array_replace(&mut *{q}, 0usize, 5);"),
     "amut": ("arr", "let a = array_mut(&mut *{q}, 0usize); *a = 5;"),
-    "stle": ("byt", "store_le(&mut *{q}, 0, 5u32);"),
+    "stle": ("byt", "store_le(array_view_mut(&mut *{q}), 0, 5u32);"),
     # The copy itself the store's operand, no `&mut` taken: only the store's own write ends the
     # entry loan (`write_through_operand`; decision 7333, whose `→ ()` mutant no row above saw).
-    "stlq": ("byt", "store_le({q}, 0, 5u32);"),
+    "stlq": ("byt", "store_le(array_view_mut({q}), 0, 5u32);"),
     "buf": ("buf", "buf_push<Int>[al](&mut *{q}, 5);"),
     # read-only: a reborrow handed to a reader, the copy handed to one, `replace` on a copy of
     # the value, an element read; `rbr` makes an `&mut` and only reads (clause 15: a write).
@@ -147,7 +147,7 @@ PAY = {
     "int": ("Int", "0", "*{e}", ""),
     "fld": ("PF", "PF { f: 0 }", "(*{e}).f", "struct PF: forget { f: Int }\n"),
     "arr": ("Array[1] Int", "[0]", "array_get(&*{e}, 0usize)", ""),
-    "byt": ("Bytes[8]", "bytes_new(8)", "{{ let w = load_le<u32>(&*{e}, 0); 0 }}", ""),
+    "byt": ("Array[8] u8", "array_repeat(0u8, 8)", "{{ let w = load_le<u32>(array_view(&*{e}), 0); 0 }}", ""),
     "buf": ("Buf<Int>[heap]", "buf_with_capacity<Int>[al](1usize)", "{{ let w = (*{e}).len; 0 }}",
             "use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push};\n"),
 }

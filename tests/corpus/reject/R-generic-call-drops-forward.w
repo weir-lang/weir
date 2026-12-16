@@ -11,7 +11,7 @@ use std::alloc::{bump_alloc};
 effect Lg { tail op log(m: Str) -> Unit; }
 effect Fs { tail op close(n: Int) -> Unit; }
 handler HLg for Lg { tail log(m: Str) { event(m) } }
-handler Pool(mut buf: &mut Bytes, mut used: usize) for Alloc { tail alloc(l: Layout) { unsafe { mem_from_ptr(bump_alloc(bytes_storage(&mut *self.buf), &mut self.used, &l), l.size) } } tail free(p: Mem[_]) { discard p } tail resize(p: &mut Mem[_], l: Layout) { () } }
+handler Pool(mut buf: &mut Slice u8, mut used: usize) for Alloc { tail alloc(l: Layout) { unsafe { mem_from_ptr(bump_alloc(bytes_storage(&mut *self.buf), &mut self.used, &l), l.size) } } tail free(p: Mem[_]) { discard p } tail resize(p: &mut Mem[_], l: Layout) { () } }
 struct P: forget { x: Int }
 struct G: destruct { m: Str } drop[l: Lg] { l.log(self.m) }
 struct Pair<A, B>: destruct { r: Box[home] P, a: A, b: B }
@@ -42,7 +42,7 @@ fn bad_destroy_box<T: drops {lg}, U: drops {f}>[lg: Lg, f: Free, a: Alloc {alloc
     destroy[f] y
 }
 fn bad_destroy_wrong_free<T: drops {lg, fa}>[lg: Lg, fa: Free](x: T) -> Unit {
-    let pool_buf = bytes_new(4096); with pool = Pool(&mut pool_buf, 0usize) {
+    let pool_buf = array_repeat(0u8, 4096); with pool = Pool(array_view_mut(&mut pool_buf), 0usize) {
         let rp = new[pool] P { x: 1 };
         let rp2 = new[pool] P { x: 1 };
         let b = new[pool] P { x: 2 };

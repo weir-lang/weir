@@ -13,40 +13,40 @@ fn check(got: Int, want: Int, ok: Str) -> Unit {
     if got == want { event(ok) } else { event("wrong") }
 }
 fn main[sy: Sys, p: Panic]() -> Int {
-    let f: Bytes[1] = bytes_new(1);
-    put_str[p](&mut f, 0, "f");
-    let dn: Bytes[1] = bytes_new(1);
-    put_str[p](&mut dn, 0, "d");
-    let inside: Bytes[6] = bytes_new(6);
-    put_str[p](&mut inside, 0, "d/../f");
-    let abs: Bytes[2] = bytes_new(2);
-    put_str[p](&mut abs, 0, "/f");
-    let above: Bytes[4] = bytes_new(4);
-    put_str[p](&mut above, 0, "../f");
-    let empty: Bytes[0] = bytes_new(0);
-    let nul: Bytes[2] = bytes_new(2);
-    put_str[p](&mut nul, 0, "f");
-    let up: Bytes[2] = bytes_new(2);
-    put_str[p](&mut up, 0, "..");
+    let f: Array[1] u8 = array_repeat(0u8, 1);
+    put_str[p](array_view_mut(&mut f), 0, "f");
+    let dn: Array[1] u8 = array_repeat(0u8, 1);
+    put_str[p](array_view_mut(&mut dn), 0, "d");
+    let inside: Array[6] u8 = array_repeat(0u8, 6);
+    put_str[p](array_view_mut(&mut inside), 0, "d/../f");
+    let abs: Array[2] u8 = array_repeat(0u8, 2);
+    put_str[p](array_view_mut(&mut abs), 0, "/f");
+    let above: Array[4] u8 = array_repeat(0u8, 4);
+    put_str[p](array_view_mut(&mut above), 0, "../f");
+    let empty: Array[0] u8 = array_repeat(0u8, 0);
+    let nul: Array[2] u8 = array_repeat(0u8, 2);
+    put_str[p](array_view_mut(&mut nul), 0, "f");
+    let up: Array[2] u8 = array_repeat(0u8, 2);
+    put_str[p](array_view_mut(&mut up), 0, "..");
     match sys_run[sy](op_cwd()) {
         Ok(d) => {
-            let made = match sys_run[sy](op_mkdirat(&d, &dn)) { Ok(u) => 0, Err(e) => e };
-            let created = opened[sy](sys_run[sy](op_openat(&d, &f, 6)));
-            check(made +% created +% opened[sy](sys_run[sy](op_openat(&d, &inside, 1))), 0, "inside");
-            check(opened[sy](sys_run[sy](op_openat(&d, &abs, 1))), 18, "absolute: EXDEV");
-            check(opened[sy](sys_run[sy](op_openat(&d, &above, 1))), 18, "above: EXDEV");
-            let through = match sys_run[sy](op_openat(&d, &f, 1)) {
+            let made = match sys_run[sy](op_mkdirat(&d, array_view(&dn))) { Ok(u) => 0, Err(e) => e };
+            let created = opened[sy](sys_run[sy](op_openat(&d, array_view(&f), 6)));
+            check(made +% created +% opened[sy](sys_run[sy](op_openat(&d, array_view(&inside), 1))), 0, "inside");
+            check(opened[sy](sys_run[sy](op_openat(&d, array_view(&abs), 1))), 18, "absolute: EXDEV");
+            check(opened[sy](sys_run[sy](op_openat(&d, array_view(&above), 1))), 18, "above: EXDEV");
+            let through = match sys_run[sy](op_openat(&d, array_view(&f), 1)) {
                 Ok(fd) => {
-                    let r = opened[sy](sys_run[sy](op_openat(&fd, &f, 1)));
+                    let r = opened[sy](sys_run[sy](op_openat(&fd, array_view(&f), 1)));
                     sys_run[sy](op_close(fd));
                     r
                 },
                 Err(e) => 0
             };
             check(through, 20, "through a file: ENOTDIR");
-            check(opened[sy](sys_run[sy](op_openat(&d, &empty, 1))), 2, "empty: ENOENT");
-            check(opened[sy](sys_run[sy](op_openat(&d, &nul, 1))), 22, "NUL: EINVAL");
-            let removed = match sys_run[sy](op_removeat(&d, &up)) { Ok(u) => 0, Err(e) => e };
+            check(opened[sy](sys_run[sy](op_openat(&d, array_view(&empty), 1))), 2, "empty: ENOENT");
+            check(opened[sy](sys_run[sy](op_openat(&d, array_view(&nul), 1))), 22, "NUL: EINVAL");
+            let removed = match sys_run[sy](op_removeat(&d, array_view(&up))) { Ok(u) => 0, Err(e) => e };
             check(removed, 22, "remove ..: EINVAL");
             sys_run[sy](op_close(d));
             0

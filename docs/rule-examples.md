@@ -1382,18 +1382,20 @@ error[S-Parse]: Weir has no type aliases: write the type itself, or a struct wra
 
 ## S-Type
 
-From tests/surface/reject/R-bytes-repeat-over-max.weir.
+From tests/surface/reject/S-type-fact-const-expr-float.weir.
 
 ```weir
-fn main() -> usize { let b = [0u8; 2000000]; b.len() }
+// An operand of a fact term's constant part is a `const` of its own type, an integer's: `1.5 * 2.0` is an `f64`
+fn f(n: usize) -> usize requires n < 1.5 * 2.0 { n }
+fn main() -> usize { f(1) }
 ```
 
 ```text
-error[S-Type]: `[u8; 2000000]` exceeds the byte array limit of 1048576
- --> example.weir:1:36
+error[S-Type]: `1.5 * 2.0` is a `f64`: a fact term's constant part is an integer
+ --> example.weir:2:38
   |
-1 | fn main() -> usize { let b = [0u8; 2000000]; b.len() }
-  |                                    ^^^^^^^
+2 | fn f(n: usize) -> usize requires n < 1.5 * 2.0 { n }
+  |                                      ^^^^^^^^^
 ```
 
 ## S-Unsafe
@@ -1577,9 +1579,9 @@ error[W-Const]: `B` has type `Box<P>`, which is not frozen
   |
 3 | const B: Box<P> = new P { x: 1 };
   |          ^^^^^^
-  = a `const` is `Unit`, `Bool`, `char`, an integer, a float, `Str`, `[u8; n]`, `&[u8]`, or an
-    array, or a `forget` struct or enum without a home, whose elements and fields are frozen; build
-    the value where it is used, in a function `fn b()` returning `Box<P>`, or in a local
+  = a `const` is `Unit`, `Bool`, `char`, an integer, a float, `Str`, a `&[u8]` view of static bytes,
+    or an array, or a `forget` struct or enum without a home, whose elements and fields are frozen;
+    build the value where it is used, in a function `fn b()` returning `Box<P>`, or in a local
 ```
 
 ## W-Cont
@@ -1893,17 +1895,16 @@ error[W-Root]: `main` takes only capability parameters
 
 ## W-Type
 
-From tests/surface/reject/R-call-not-callable.weir.
+From tests/surface/reject/R-bytes-repeat-over-max.weir.
 
 ```weir
-// Calling a local that is not a `fn` value is a type error.
-fn main() -> Int { let x = 1; x() }
+fn main() -> usize { let b = [0u8; 2000000]; b.len() }
 ```
 
 ```text
-error[W-Type]: `x` is not callable
- --> example.weir:2:31
+error[W-Type]: `array_repeat` takes a literal or `usize` `const` length from 0 to 1048576
+ --> example.weir:1:36
   |
-2 | fn main() -> Int { let x = 1; x() }
-  |                               ^^^
+1 | fn main() -> usize { let b = [0u8; 2000000]; b.len() }
+  |                                    ^^^^^^^
 ```

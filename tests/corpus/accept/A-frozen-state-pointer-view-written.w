@@ -1,7 +1,7 @@
 // corpus.md §5.K.204 A-frozen-state-pointer-view-written ✅ value 11: A-frozen-rc-pointer-view-written with the pointer read in a clause through the `&mut PH` the handler's state holds
 // The walk to `(*self.s).p` left `h`'s state through an `&mut` made outside it, so it is past no handle (`Freeze::Open`) but past the instance's state (`Zone::state`), and `Zone::is_past` marks the pointer past: the view freezes nothing, and `get` reads 9 + 2. Kills `src/interp/place.rs:386:30: replace || with && in Zone::is_past` and `src/interp/place.rs:386:9: replace Zone::is_past -> bool with false` (decision 7259), under which the view froze its slots: frozen-referent.
 //~ OUTCOME value 11
-use std::slice::{get as slice_get};
+use std::slice::{index as slice_get};
 struct PH: forget { p: Ptr[heap] Int }
 effect Gp { tail op ptr() -> Ptr[heap] Int; }
 handler H(mut s: &mut PH) for Gp { tail ptr() { (*self.s).p } }

@@ -3,7 +3,7 @@
 //~ ERROR R-Escape @14
 //~ UNCHECKED violation raw
 use std::buf::{Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::pop as buf_pop, Buf::slice_checked as buf_slice_checked};
-use std::slice::{get_ref as slice_ref};
+use std::slice::{index_ref as slice_ref};
 struct P: forget { n: Int }
 fn main[a: Alloc, f: Free, p: Panic]() -> Int {
     let v = buf_with_capacity<P>[a](2usize);

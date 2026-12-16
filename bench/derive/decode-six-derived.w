@@ -14,11 +14,11 @@ handler DeriveDecode<T: reflect struct(Decode)>[t: Throw] for Decode<T> {
 canon Decode<Six> = DeriveDecode<Six>;
 struct Six: destruct { a: Res, b: Int, c: Res, d: Int, e: Res, g: Int }
 fn main() -> Int {
-    let buf = bytes_new(4096);
+    let buf = array_repeat(0u8, 4096);
     with t = Catch {
         let acc = 0;
         for i in 0usize..10000000 {
-            let z = match byte_get(&buf, bit_and(i, 4095)) { Some(x) => from<u8, usize>(x), None => 0usize };
+            let z = match byte_get(array_view(&buf), bit_and(i, 4095)) { Some(x) => from<u8, usize>(x), None => 0usize };
             let s = with h = canon Decode<Six>[t] { h.decode(bit_and(i, 3) +% z) };
             acc = acc +% s.b +% s.g;
             destroy s;

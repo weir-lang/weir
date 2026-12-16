@@ -6,21 +6,21 @@ fn opened[sy: Sys](r: Result<Fd, Int>) -> Int {
 }
 // 100 × the errno of opening `c0` (40 links) + that of `x` (41 links) + 1 if `big` gave a byte.
 fn main[sy: Sys, p: Panic]() -> Int {
-    let pad: Bytes[4096] = bytes_new(4096);
-    let c0: Bytes[2] = bytes_new(2);
-    put_str[p](&mut c0, 0, "c0");
-    let x: Bytes[1] = bytes_new(1);
-    put_str[p](&mut x, 0, "x");
-    let big: Bytes[3] = bytes_new(3);
-    put_str[p](&mut big, 0, "big");
-    let one: Bytes[1] = bytes_new(1);
+    let pad: Array[4096] u8 = array_repeat(0u8, 4096);
+    let c0: Array[2] u8 = array_repeat(0u8, 2);
+    put_str[p](array_view_mut(&mut c0), 0, "c0");
+    let x: Array[1] u8 = array_repeat(0u8, 1);
+    put_str[p](array_view_mut(&mut x), 0, "x");
+    let big: Array[3] u8 = array_repeat(0u8, 3);
+    put_str[p](array_view_mut(&mut big), 0, "big");
+    let one: Array[1] u8 = array_repeat(0u8, 1);
     match sys_run[sy](op_cwd()) {
         Ok(d) => {
-            let forty = opened[sy](sys_run[sy](op_openat(&d, &c0, 1)));
-            let more = opened[sy](sys_run[sy](op_openat(&d, &x, 1)));
-            let got = match sys_run[sy](op_openat(&d, &big, 1)) {
+            let forty = opened[sy](sys_run[sy](op_openat(&d, array_view(&c0), 1)));
+            let more = opened[sy](sys_run[sy](op_openat(&d, array_view(&x), 1)));
+            let got = match sys_run[sy](op_openat(&d, array_view(&big), 1)) {
                 Ok(f) => {
-                    let n = match sys_run[sy](op_read_at(&f, &mut one, 0usize)) { Ok(k) => wrap<usize, Int>(k), Err(e) => 0 };
+                    let n = match sys_run[sy](op_read_at(&f, array_view_mut(&mut one), 0usize)) { Ok(k) => wrap<usize, Int>(k), Err(e) => 0 };
                     sys_run[sy](op_close(f));
                     n
                 },

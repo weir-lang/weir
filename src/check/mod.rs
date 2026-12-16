@@ -662,7 +662,7 @@ fn report_of<'p>(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeclEdit {
     /// Equal but for function, extern, clause, `finally` and `const` initialiser bodies, and
-    /// spelled alike (`Bytes[N]` is not `Bytes[4]`).
+    /// spelled alike (`Array[N] u8` is not `Array[4] u8`).
     Same,
     /// Every item in its place and spelled alike, some declaration changed: each check reading
     /// no changed declaration is kept (`memo::readers`).
@@ -751,7 +751,7 @@ fn has_error(ty: &Ty) -> bool {
         | Ty::Borrow(_, t, _)
         | Ty::RRef(_, t)
         | Ty::Ptr(_, t)
-        | Ty::Slice(_, t)
+        | Ty::Slice(t)
         | Ty::Gen(_, t)
         | Ty::Rc(_, _, t)
         | Ty::Atomic(t)
@@ -814,15 +814,6 @@ fn admits(want: &Ty, got: &Ty) -> bool {
     fresh || admits_at(Variance::Co, want, got)
 }
 
-/// The two byte worlds' bridge (decisions 4031, 4500): what a type error between a byte view and
-/// a `u8` slice adds, and what a `Slice`-only built-in given bytes says.
-pub(crate) const BYTES_NOT_SLICE: &str = "a byte view `&[u8]` is not a `&Slice<u8>`: \
-    `b.to_buf()` copies one into a `Buf<u8>`, whose `&v[..]` is a `&Slice<u8>`, and \
-    `v.extend_from_bytes(b)` appends one to a `Buf<u8>`; the other way, a `Buf<u8>`'s bytes are \
-    `v.as_bytes()`, whose methods are `std::bytes`' (`v.as_bytes().starts_with(b\"GET\")`), and \
-    its `&v[a..b]` written where a `&[u8]` is expected is its bytes \
-    (`std::bytes::starts_with(&v[..], b\"GET\")`)";
-
 /// What a type error between two types differing only in `dyn` boxes' `+ &` adds (R-Dyn clause
 /// 9, decision 9955): the marked and unmarked box types do not convert either way.
 const DYN_MARKED_FOR_OWNED: &str = "a box marked `+ &` may hold borrows, where the type \
@@ -832,14 +823,18 @@ const DYN_OWNED_FOR_MARKED: &str = "an unmarked box is not one marked `+ &`, and
     converts to the other (R-Dyn clause 9): write `+ &` where the box's type is first written \
     (the function returning it, the `let` or the field), or drop it from the type expected";
 
-/// Whether `bytes` borrows a byte buffer where `slice` borrows a `u8` slice.
-fn bytes_for_slice(bytes: &Ty, slice: &Ty) -> bool {
-    let inner = |t: &Ty| match t {
-        Ty::Borrow(_, t, _) => Some((**t).clone()),
-        _ => None,
+/// The mutability of the view `want` asks for where `&a` (`&mut a` for `Mut`) of an array type
+/// `a` is found: `want` is `&Slice T` or `&mut Slice T` of `a`'s element, and `&mut a` for an
+/// `&mut` one, so `array_view` or `array_view_mut` of the borrow stands for it.
+fn viewed_as(want: &Ty, got: Mutability, a: &Ty) -> Option<Mutability> {
+    let (Ty::Borrow(m, w, _), Ty::Array(_, e)) = (want, a) else {
+        return None;
     };
-    matches!(inner(bytes), Some(Ty::Bytes(_)))
-        && matches!(inner(slice), Some(Ty::Slice(_, e)) if *e == Ty::Fixed(IntTy::U8))
+    if !matches!(&**w, Ty::Slice(_)) {
+        return None;
+    }
+    let view = Ty::Borrow(*m, Box::new(Ty::Slice(e.clone())), None);
+    (admits(want, &view) && (got.is_mut() || !m.is_mut())).then_some(*m)
 }
 
 /// R-Owner: an unbranded owner `got` moved where `want` names the region it is to own (an
@@ -1162,9 +1157,7 @@ impl<'p> Checker<'p> {
     fn expect_ty(&mut self, want: &Ty, got: &Ty, span: Span) {
         if !admits(want, got) {
             self.answer_meets(want, got, span);
-            let hint = if bytes_for_slice(want, got) || bytes_for_slice(got, want) {
-                format!("; {BYTES_NOT_SLICE}")
-            } else if admits(want, &got.dyn_unmarked()) {
+            let hint = if admits(want, &got.dyn_unmarked()) {
                 format!("; {DYN_MARKED_FOR_OWNED}")
             } else if admits(&want.dyn_unmarked(), &got.dyn_unmarked()) {
                 format!("; {DYN_OWNED_FOR_MARKED}")
@@ -1172,14 +1165,27 @@ impl<'p> Checker<'p> {
                 String::new()
             };
             let msg = format!("expected `{want}`, found `{got}`{hint}");
-            // An `&mut T` where `&T` would do: reborrowed shared, it is one.
+            // A borrow of an array where a view of its elements would do: no array unsizes, its
+            // view is written (R-Array *Views*, decision 14974).
+            let view = match got {
+                Ty::Borrow(gm, a, _) => viewed_as(want, *gm, a).map(|m| Rewrite::View {
+                    at: span,
+                    to_mut: m.is_mut(),
+                    from_mut: gm.is_mut(),
+                }),
+                _ => None,
+            };
             match got {
+                // An `&mut T` where `&T` would do: reborrowed shared, it is one.
                 Ty::Borrow(Mutability::Mut, t, o)
                     if admits(want, &Ty::Borrow(Mutability::Shared, t.clone(), o.clone())) =>
                 {
                     self.err_rewrite(Rule::Type, span, msg, Rewrite::Reborrow(span))
                 }
-                _ => self.err(Rule::Type, span, msg),
+                _ => match view {
+                    Some(rewrite) => self.err_rewrite(Rule::Type, span, msg, rewrite),
+                    None => self.err(Rule::Type, span, msg),
+                },
             }
         }
     }

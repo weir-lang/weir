@@ -2,7 +2,7 @@
 // `v`'s loan refines `s`'s, an element range itself, which refines `&h.arr` (`refined_at` walks through it).
 //~ ERROR R-Loan @12
 //~ UNCHECKED violation raw
-use std::slice::{get as slice_get, range as slice_range, range_checked as slice_sub};
+use std::slice::{index as slice_get, range as slice_range, range_checked as slice_sub};
 struct H: forget { arr: Array[3] Int, k: Int }
 fn main[p: Panic]() -> Int {
     let h = H { arr: [1, 2, 3], k: 0 };

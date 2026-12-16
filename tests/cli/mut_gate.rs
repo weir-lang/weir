@@ -168,7 +168,7 @@ fn scalar_destroy_loop_runs_at_one_unit_for_a_local_pointer() {
 /// `weir run`'s root `Stdin` (decision 4502): `read` answers what one read of the input finds,
 /// at most one 8 KiB buffer; `read_line` reads on to the `\n` it includes, or to the buffer's
 /// end; a directory as input is `EISDIR`; an error after some bytes answers those bytes. Each
-/// run is `main[i: Stdin]` reading into a `Bytes[n]` and answering the count, or minus the errno.
+/// run is `main[i: Stdin]` reading into a `Array[n] u8` and answering the count, or minus the errno.
 #[test]
 fn run_reads_its_standard_input() {
     let dir = Scratch::new("cli-stdin");
@@ -183,8 +183,8 @@ fn run_reads_its_standard_input() {
             dir.join(format!("{op}{n}.w")),
             format!(
                 "fn main[i: Stdin]() -> Int {{
-    let b: Bytes[{n}] = bytes_new({n});
-    match i.{op}(&mut b) {{ Ok(n) => wrap<usize, Int>(n), Err(e) => 0 -% e }}
+    let b: Array[{n}] u8 = array_repeat(0u8, {n});
+    match i.{op}(array_view_mut(&mut b)) {{ Ok(n) => wrap<usize, Int>(n), Err(e) => 0 -% e }}
 }}
 "
             ),
@@ -233,12 +233,12 @@ fn run_reads_the_named_environment_variable() {
     std::fs::write(
         dir.join("env.w"),
         "fn main[e: Env, p: Panic]() -> Int {
-    let name: Bytes[7] = bytes_new(7);
-    put_str[p](&mut name, 0, \"WEIR_6A\");
-    let b: Bytes[8] = bytes_new(8);
-    let n = match e.var(&name, &mut b) { Ok(n) => wrap<usize, Int>(n), Err(err) => 0 -% err };
-    let h = match byte_get(&b, 0) { Some(c) => c == 104u8, None => false };
-    let o = match byte_get(&b, 4) { Some(c) => c == 111u8, None => false };
+    let name: Array[7] u8 = array_repeat(0u8, 7);
+    put_str[p](array_view_mut(&mut name), 0, \"WEIR_6A\");
+    let b: Array[8] u8 = array_repeat(0u8, 8);
+    let n = match e.var(array_view(&name), array_view_mut(&mut b)) { Ok(n) => wrap<usize, Int>(n), Err(err) => 0 -% err };
+    let h = match byte_get(array_view(&b), 0) { Some(c) => c == 104u8, None => false };
+    let o = match byte_get(array_view(&b), 4) { Some(c) => c == 111u8, None => false };
     if h { if o { n } else { 0 -% n } } else { 0 -% n }
 }
 ",
@@ -526,13 +526,13 @@ fn main() -> Int { let s = P { v: 0, w: 0 }; let b = &mut s; g(&s, || -> Unit { 
         "violation[noalias]: `g`'s noalias readonly parameter `a`: field 0 of a `P` was read \
          through it and written through another route during the call at 3:90\ntrace: \n"
     );
-    let byte = "fn g(a: &mut Bytes[4], f: fn() -> Int) -> Int { byte_set(a, 0usize, 1u8); f() }
-fn main() -> Int { let k: Bytes[4] = bytes_new(4); let a = &mut k; let b = a; g(a, || -> Int { from<u8, Int>(byte_at(b, 0usize)) }) }
+    let byte = "fn g(a: &mut Array[4] u8, f: fn() -> Int) -> Int { byte_set(array_view_mut(a), 0usize, 1u8); f() }
+fn main() -> Int { let k: Array[4] u8 = array_repeat(0u8, 4); let a = &mut k; let b = a; g(a, || -> Int { from<u8, Int>(byte_at(array_view(&*b), 0usize)) }) }
 ";
     assert_eq!(
         hit("byte.w", byte),
-        "violation[noalias]: `g`'s noalias parameter `a`: byte 0 of a `Bytes` was written \
-         through it and read through another route during the call at 2:110\ntrace: \n"
+        "violation[noalias]: `g`'s noalias parameter `a`: byte 0 of a byte buffer was written \
+         through it and read through another route during the call at 2:121\ntrace: \n"
     );
     let state = "effect E { tail op run() -> Int; }
 fn g(a: &mut Int, f: fn() -> Unit) -> Int { f(); *a = 1; 0 }

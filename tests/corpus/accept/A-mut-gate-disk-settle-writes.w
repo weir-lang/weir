@@ -4,9 +4,9 @@
 effect Disk {
     tail op waker() -> Waker;
     once op cwd(w: Waker) -> Result<Fd, Int>;
-    once op open(w: Waker, dir: &Fd, path: &Bytes, flags: Int) -> Result<Fd, Int>;
-    once op write(w: Waker, f: &Fd, b: &Bytes, off: usize) -> Result<usize, Int>;
-    once op read(w: Waker, f: &Fd, b: &mut Bytes, off: usize) -> Result<usize, Int>;
+    once op open(w: Waker, dir: &Fd, path: &Slice u8, flags: Int) -> Result<Fd, Int>;
+    once op write(w: Waker, f: &Fd, b: &Slice u8, off: usize) -> Result<usize, Int>;
+    once op read(w: Waker, f: &Fd, b: &mut Slice u8, off: usize) -> Result<usize, Int>;
     once op sync(w: Waker, f: &Fd) -> Result<Unit, Int>;
     once op size(w: Waker, f: &Fd) -> Result<usize, Int>;
     linear op close(w: Waker, fd: Fd) -> Result<Unit, Int>;
@@ -14,9 +14,9 @@ effect Disk {
 handler Tree[lb: Loopback](s: Slots[Unit, once]) for Disk shared strict cross {
     tail waker() { slot_new(self.s) }
     once cwd(w: Waker) cont k { slot_submit[lb](self.s, w, k, op_cwd()) }
-    once open(w: Waker, dir: &Fd, path: &Bytes, flags: Int) cont k { slot_submit[lb](self.s, w, k, op_openat(dir, path, flags)) }
-    once write(w: Waker, f: &Fd, b: &Bytes, off: usize) cont k { slot_submit[lb](self.s, w, k, op_write_at(f, b, off)) }
-    once read(w: Waker, f: &Fd, b: &mut Bytes, off: usize) cont k { slot_submit[lb](self.s, w, k, op_read_at(f, b, off)) }
+    once open(w: Waker, dir: &Fd, path: &Slice u8, flags: Int) cont k { slot_submit[lb](self.s, w, k, op_openat(dir, path, flags)) }
+    once write(w: Waker, f: &Fd, b: &Slice u8, off: usize) cont k { slot_submit[lb](self.s, w, k, op_write_at(f, b, off)) }
+    once read(w: Waker, f: &Fd, b: &mut Slice u8, off: usize) cont k { slot_submit[lb](self.s, w, k, op_read_at(f, b, off)) }
     once sync(w: Waker, f: &Fd) cont k { slot_submit[lb](self.s, w, k, op_sync(f)) }
     once size(w: Waker, f: &Fd) cont k { slot_submit[lb](self.s, w, k, op_size(f)) }
     linear close(w: Waker, fd: Fd) cont k { slot_submit[lb](self.s, w, k, op_close(fd)) }
@@ -44,9 +44,9 @@ fn check(got: Int, want: Int, ok: Str) -> Unit {
 }
 // The byte at `i` of `f`, -1 when there is none.
 fn at_byte[t: Disk](f: &Fd, i: usize) -> Int {
-    let one: Bytes[1] = bytes_new(1);
-    match t.read(t.waker(), f, &mut one, i) {
-        Ok(n) => if n == 1usize { match byte_get(&one, 0) { Some(b) => wrap<u8, Int>(b), None => 0 -% 1 } } else { 0 -% 1 },
+    let one: Array[1] u8 = array_repeat(0u8, 1);
+    match t.read(t.waker(), f, array_view_mut(&mut one), i) {
+        Ok(n) => if n == 1usize { match byte_get(array_view(&one), 0) { Some(b) => wrap<u8, Int>(b), None => 0 -% 1 } } else { 0 -% 1 },
         Err(e) => 0 -% 1
     }
 }
@@ -59,65 +59,65 @@ fn errno_of(r: Result<Unit, Int>) -> Int {
     match r { Ok(u) => 0, Err(e) => e }
 }
 fn main[lb: Loopback, al: Alloc, p: Panic]() -> Int {
-    let name: Bytes[1] = bytes_new(1);
-    put_str[p](&mut name, 0, "f");
-    let ab: Bytes[2] = bytes_new(2);
-    put_str[p](&mut ab, 0, "ab");
-    let xy: Bytes[2] = bytes_new(2);
-    put_str[p](&mut xy, 0, "xy");
-    let xb: Bytes[2] = bytes_new(2);
-    put_str[p](&mut xb, 0, "xb");
-    let cd: Bytes[2] = bytes_new(2);
-    put_str[p](&mut cd, 0, "cd");
-    let ef: Bytes[2] = bytes_new(2);
-    put_str[p](&mut ef, 0, "ef");
-    let gh: Bytes[2] = bytes_new(2);
-    put_str[p](&mut gh, 0, "gh");
-    let a: Bytes[1] = bytes_new(1);
-    put_str[p](&mut a, 0, "a");
-    let b: Bytes[1] = bytes_new(1);
-    put_str[p](&mut b, 0, "b");
-    let none: Bytes[0] = bytes_new(0);
+    let name: Array[1] u8 = array_repeat(0u8, 1);
+    put_str[p](array_view_mut(&mut name), 0, "f");
+    let ab: Array[2] u8 = array_repeat(0u8, 2);
+    put_str[p](array_view_mut(&mut ab), 0, "ab");
+    let xy: Array[2] u8 = array_repeat(0u8, 2);
+    put_str[p](array_view_mut(&mut xy), 0, "xy");
+    let xb: Array[2] u8 = array_repeat(0u8, 2);
+    put_str[p](array_view_mut(&mut xb), 0, "xb");
+    let cd: Array[2] u8 = array_repeat(0u8, 2);
+    put_str[p](array_view_mut(&mut cd), 0, "cd");
+    let ef: Array[2] u8 = array_repeat(0u8, 2);
+    put_str[p](array_view_mut(&mut ef), 0, "ef");
+    let gh: Array[2] u8 = array_repeat(0u8, 2);
+    put_str[p](array_view_mut(&mut gh), 0, "gh");
+    let a: Array[1] u8 = array_repeat(0u8, 1);
+    put_str[p](array_view_mut(&mut a), 0, "a");
+    let b: Array[1] u8 = array_repeat(0u8, 1);
+    put_str[p](array_view_mut(&mut b), 0, "b");
+    let none: Array[0] u8 = array_repeat(0u8, 0);
     let out = atomic(1);
     with t = Tree[lb](slots[al]()) {
         match t.cwd(t.waker()) {
             Ok(d) => {
-                let opened = t.open(t.waker(), &d, &name, 7) on_abort { t.close(t.waker(), d); () };
+                let opened = t.open(t.waker(), &d, array_view(&name), 7) on_abort { t.close(t.waker(), d); () };
                 match opened {
                     Ok(f) => {
                         t.sync(t.waker(), &d) on_abort { t.close(t.waker(), f); t.close(t.waker(), d); () };
-                        t.write(t.waker(), &f, &ab, 0usize) on_abort { t.close(t.waker(), f); t.close(t.waker(), d); () };
+                        t.write(t.waker(), &f, array_view(&ab), 0usize) on_abort { t.close(t.waker(), f); t.close(t.waker(), d); () };
                         t.sync(t.waker(), &f) on_abort { t.close(t.waker(), f); t.close(t.waker(), d); () };
-                        t.write(t.waker(), &f, &xy, 0usize) on_abort { t.close(t.waker(), f); t.close(t.waker(), d); () };
+                        t.write(t.waker(), &f, array_view(&xy), 0usize) on_abort { t.close(t.waker(), f); t.close(t.waker(), d); () };
                         check(disk_unsynced[lb](0 -% 1), 4, "four ways");
                         check(disk_settle[lb](0 -% 1, 0), 0, "lost");
                         check(at_byte[t](&f, 0usize), 97, "a back") on_abort { t.close(t.waker(), f); t.close(t.waker(), d); () };
-                        t.write(t.waker(), &f, &a, 2usize) on_abort { t.close(t.waker(), f); t.close(t.waker(), d); () };
-                        t.write(t.waker(), &f, &b, 3usize) on_abort { t.close(t.waker(), f); t.close(t.waker(), d); () };
+                        t.write(t.waker(), &f, array_view(&a), 2usize) on_abort { t.close(t.waker(), f); t.close(t.waker(), d); () };
+                        t.write(t.waker(), &f, array_view(&b), 3usize) on_abort { t.close(t.waker(), f); t.close(t.waker(), d); () };
                         check(disk_settle[lb](0 -% 1, 0), 0, "lost");
                         check(count(t.size(t.waker(), &f)), 2, "both lost") on_abort { t.close(t.waker(), f); t.close(t.waker(), d); () };
-                        t.write(t.waker(), &f, &cd, 2usize) on_abort { t.close(t.waker(), f); t.close(t.waker(), d); () };
+                        t.write(t.waker(), &f, array_view(&cd), 2usize) on_abort { t.close(t.waker(), f); t.close(t.waker(), d); () };
                         check(disk_lose[lb](&f, 0), 1, "doomed");
-                        t.write(t.waker(), &f, &ef, 4usize) on_abort { t.close(t.waker(), f); t.close(t.waker(), d); () };
-                        t.write(t.waker(), &f, &gh, 6usize) on_abort { t.close(t.waker(), f); t.close(t.waker(), d); () };
+                        t.write(t.waker(), &f, array_view(&ef), 4usize) on_abort { t.close(t.waker(), f); t.close(t.waker(), d); () };
+                        t.write(t.waker(), &f, array_view(&gh), 6usize) on_abort { t.close(t.waker(), f); t.close(t.waker(), d); () };
                         check(disk_settle[lb](0 -% 1, 2), 0, "torn");
                         check(at_byte[t](&f, 5usize), 102, "ef whole") on_abort { t.close(t.waker(), f); t.close(t.waker(), d); () };
-                        t.write(t.waker(), &f, &xb, 0usize) on_abort { t.close(t.waker(), f); t.close(t.waker(), d); () };
+                        t.write(t.waker(), &f, array_view(&xb), 0usize) on_abort { t.close(t.waker(), f); t.close(t.waker(), d); () };
                         check(disk_lose[lb](&f, 0), 1, "doomed");
                         check(errno_of(t.sync(t.waker(), &f)), 5, "reported") on_abort { t.close(t.waker(), f); t.close(t.waker(), d); () };
                         t.sync(t.waker(), &f) on_abort { t.close(t.waker(), f); t.close(t.waker(), d); () };
                         check(disk_settle[lb](0 -% 1, 1), 0, "kept");
                         check(at_byte[t](&f, 0usize), 97, "a again") on_abort { t.close(t.waker(), f); t.close(t.waker(), d); () };
-                        t.write(t.waker(), &f, &ab, 0usize) on_abort { t.close(t.waker(), f); t.close(t.waker(), d); () };
+                        t.write(t.waker(), &f, array_view(&ab), 0usize) on_abort { t.close(t.waker(), f); t.close(t.waker(), d); () };
                         check(disk_lose[lb](&f, 0), 1, "doomed");
                         check(errno_of(t.sync(t.waker(), &f)), 5, "reported") on_abort { t.close(t.waker(), f); t.close(t.waker(), d); () };
                         t.sync(t.waker(), &f) on_abort { t.close(t.waker(), f); t.close(t.waker(), d); () };
                         check(disk_unsynced[lb](0 -% 1), 0, "nothing doomed");
-                        t.write(t.waker(), &f, &xy, 0usize) on_abort { t.close(t.waker(), f); t.close(t.waker(), d); () };
-                        let other = t.open(t.waker(), &d, &name, 3) on_abort { t.close(t.waker(), f); t.close(t.waker(), d); () };
+                        t.write(t.waker(), &f, array_view(&xy), 0usize) on_abort { t.close(t.waker(), f); t.close(t.waker(), d); () };
+                        let other = t.open(t.waker(), &d, array_view(&name), 3) on_abort { t.close(t.waker(), f); t.close(t.waker(), d); () };
                         match other {
                             Ok(g) => {
-                                t.write(t.waker(), &g, &none, 0usize) on_abort { t.close(t.waker(), g); t.close(t.waker(), f); t.close(t.waker(), d); () };
+                                t.write(t.waker(), &g, array_view(&none), 0usize) on_abort { t.close(t.waker(), g); t.close(t.waker(), f); t.close(t.waker(), d); () };
                                 t.close(t.waker(), g);
                                 check(disk_unsynced[lb](0 -% 1), 4, "still unsynced")
                             },

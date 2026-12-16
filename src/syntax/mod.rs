@@ -21,7 +21,6 @@ macro_rules! plain_ty {
             | Ty::Float(_)
             | Ty::Simd(..)
             | Ty::Mask(..)
-            | Ty::Bytes(_)
     };
 }
 

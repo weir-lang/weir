@@ -51,7 +51,8 @@ pub enum MirTy {
     /// Pool owner state, rt.c's `WeirPool` (`{ ptr slots, i32 len, i32 cap, i32 free_head, i32
     /// newest, ptr backing, ptr env }`, `layout::POOL`).
     Pool,
-    /// Inline byte array `Bytes[n]` (`[n x i8]`), `n` bytes, align 1.
+    /// Inline byte array `Array[n] u8` (`[n x i8]`), `n` bytes, align 1 as a value; its local
+    /// is aligned to `BYTES_ALIGN`.
     Bytes(u64),
     /// A struct, enum, frame or inline-array layout (`Layouts`).
     Struct(LayoutId),
@@ -78,8 +79,8 @@ impl From<TagInt> for MirTy {
 pub struct LayoutId(u32);
 
 impl LayoutId {
-    /// A view, an unsized `&Bytes` or a `&Slice[r] T` (`layout::VIEW`): it crosses a call as its
-    /// two words.
+    /// A view, a `&Slice T` or `&mut Slice T` of any element type (`layout::VIEW`): it crosses a
+    /// call as its two words.
     pub const VIEW: LayoutId = LayoutId(0);
     /// A storage block `Mem[r]` (`layout::MEM`).
     pub const MEM: LayoutId = LayoutId(1);
@@ -827,7 +828,7 @@ pub struct ConstData {
 pub enum Reloc {
     /// A `Str`'s: its `@.str.N` global.
     Str(String),
-    /// A static `&Bytes` view's data: its `@.bytes.N` global.
+    /// A static byte view's data: its `@.bytes.N` global.
     Bytes(Vec<u8>),
 }
 

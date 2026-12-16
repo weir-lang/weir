@@ -200,15 +200,13 @@ impl<'p> Checker<'p> {
                 }
                 w
             }
-            // A `Bytes[n]` is `n` `u8`s as `Array[n] u8` is (R-Bytes): a byte table's `const`.
             SimdOp::FromArray => {
                 let lanes = match &tys[0] {
                     Ty::Array(n, t) => Lane::of(t).map(|lane| Ty::Simd(n.clone(), lane)),
-                    Ty::Bytes(Some(n)) => Some(Ty::Simd(n.clone(), Lane::Int(IntTy::U8))),
                     _ => None,
                 };
                 let Some(v) = lanes else {
-                    let want = "an `Array[n] T` of a lane type `T`, or a `Bytes[n]`";
+                    let want = "an `Array[n] T` of a lane type `T`";
                     return bad(self, at(0), want, &tys[0]);
                 };
                 if self.check_ty_wf_in(&v, Some(ctx), at(0)) {
@@ -242,7 +240,7 @@ impl<'p> Checker<'p> {
                 };
                 let elem = match &tys[0] {
                     Ty::Borrow(m, s, _) if !writes || m.is_mut() => match &**s {
-                        Ty::Slice(_, e) => Some((**e).clone()),
+                        Ty::Slice(e) => Some((**e).clone()),
                         _ => None,
                     },
                     _ => None,
@@ -253,12 +251,6 @@ impl<'p> Checker<'p> {
                     "a `Slice` view"
                 };
                 let Some(elem) = elem else {
-                    if matches!(&tys[0], Ty::Borrow(_, b, _) if matches!(**b, Ty::Bytes(_))) {
-                        let want = format!(
-                            "{want} ({BYTES_NOT_SLICE}; a byte view's lanes are `load_le<Simd[n] u8>(b, at)`'s)"
-                        );
-                        return bad(self, at(0), &want, &tys[0]);
-                    }
                     return bad(self, at(0), want, &tys[0]);
                 };
                 if elem != v.lane.ty() {

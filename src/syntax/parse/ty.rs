@@ -177,6 +177,7 @@ impl Parser {
         if !matches!(self.peek(), Tok::Ident(_)) {
             return self.expected("type");
         }
+        let start = self.span();
         let n = self.named(NameRole::Type)?;
         if let Some(it) = IntTy::from_name(&n) {
             return Ok(Ty::Fixed(it));
@@ -204,13 +205,23 @@ impl Parser {
                 Ty::Array(len, Box::new(self.ty()?))
             }
             "Bytes" => {
-                if !self.eat_sym(Sym::LBracket) {
-                    return Ok(Ty::Bytes(None));
-                }
-                let len =
-                    self.len_lit_or_const("a byte length (an integer literal or a `const`)")?;
-                self.expect_sym(Sym::RBracket)?;
-                Ty::Bytes(Some(len))
+                let text = match self.eat_sym(Sym::LBracket) {
+                    true => {
+                        let len = self
+                            .len_lit_or_const("a byte length (an integer literal or a `const`)")?;
+                        self.expect_sym(Sym::RBracket)?;
+                        format!("Array[{len}] u8")
+                    }
+                    false => "Slice u8".to_string(),
+                };
+                let at = self.close(start);
+                let msg =
+                    format!("Core W writes consecutive bytes `{text}`: `Bytes` is its old form");
+                let fix = ParseFix {
+                    title: format!("write `{text}`"),
+                    edits: vec![(at, text)],
+                };
+                return fail_fixed(at, msg, fix);
             }
             "Simd" | "Mask" => {
                 self.expect_sym(Sym::LBracket)?;
@@ -250,7 +261,7 @@ impl Parser {
                 if self.eat_kw("dyn") {
                     let m = Mutability::of(self.eat_kw("mut"));
                     let h = DynHolds::of(self.eat_sym(Sym::Amp));
-                    // `Box[r] dyn for<s: region> fn(&Slice[s] T) -> U`: a box whose calls each
+                    // `Box[r] dyn for<s: region> fn(&Ptr[s] T) -> U`: a box whose calls each
                     // instantiate its binders (R-Dyn clause 6).
                     let rps = match self.eat_kw("for") {
                         true => self.region_binders(NameRole::ForBinder)?,
@@ -267,7 +278,19 @@ impl Parser {
             "Ref" => self.region_ty(Ty::RRef)?,
             "Ptr" => self.region_ty(Ty::Ptr)?,
             "Mem" => Ty::Mem(self.bracketed_name(NameRole::Type)?),
-            "Slice" => self.region_ty(Ty::Slice)?,
+            "Slice" => {
+                if self.is_sym(Sym::LBracket) {
+                    let begin = self.span();
+                    self.bracketed_name(NameRole::Type)?;
+                    let at = self.close(begin);
+                    let fix = ParseFix {
+                        title: "remove the slice region".into(),
+                        edits: vec![(at, String::new())],
+                    };
+                    return fail_fixed(at, "a slice names no region; write `Slice T`", fix);
+                }
+                Ty::Slice(Box::new(self.ty()?))
+            }
             "Gen" => self.region_ty(Ty::Gen)?,
             "Rc" => self.region_ty(|r, t| Ty::Rc(Count::Plain, r, t))?,
             "Arc" => self.region_ty(|r, t| Ty::Rc(Count::Atomic, r, t))?,

@@ -4,7 +4,7 @@
 fn main[sy: Sys]() -> Int {
     match sys_run[sy](op_cwd()) {
         Ok(d) => {
-            let f: Bytes[1] = bytes_new(1);
+            let f: Array[1] u8 = array_repeat(0u8, 1);
             let r = match sys_run[sy](op_openat(&d, &f)) {
                 Ok(fd) => { sys_run[sy](op_close(fd)); 0 },
                 Err(e) => e

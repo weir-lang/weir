@@ -16,9 +16,9 @@ handler Pool(s: Slots[Unit, once]) for Exec shared strict cross {
         slot_drop(self.s)
     }
 }
-handler Bump(mut buf: &mut Bytes, mut used: usize) for Alloc { tail alloc(l: Layout) { unsafe { mem_from_ptr(bump_alloc(bytes_storage(&mut *self.buf), &mut self.used, &l), l.size) } } tail free(p: Mem[_]) { discard p } tail resize(p: &mut Mem[_], l: Layout) { () } }
+handler Bump(mut buf: &mut Slice u8, mut used: usize) for Alloc { tail alloc(l: Layout) { unsafe { mem_from_ptr(bump_alloc(bytes_storage(&mut *self.buf), &mut self.used, &l), l.size) } } tail free(p: Mem[_]) { discard p } tail resize(p: &mut Mem[_], l: Layout) { () } }
 fn main() -> Int {
-    let b_buf = bytes_new(16384); with b = Bump(&mut b_buf, 0usize) {
+    let b_buf = array_repeat(0u8, 16384); with b = Bump(array_view_mut(&mut b_buf), 0usize) {
         with ex = Pool(slots[b]()) { ex.spawn(|| -> Unit { event("task") }) }
     };
     let l = L {};

@@ -5,14 +5,14 @@
 //~ UNCHECKED violation region-liveness
 use std::alloc::{bump_alloc};
 struct Voice: forget { id: Int }
-handler Fixed(mut buf: &mut Bytes, mut used: usize) for Alloc { tail alloc(l: Layout) { unsafe { mem_from_ptr(bump_alloc(bytes_storage(&mut *self.buf), &mut self.used, &l), l.size) } } tail free(p: Mem[_]) { discard p } tail resize(p: &mut Mem[_], l: Layout) { () } }
+handler Fixed(mut buf: &mut Slice u8, mut used: usize) for Alloc { tail alloc(l: Layout) { unsafe { mem_from_ptr(bump_alloc(bytes_storage(&mut *self.buf), &mut self.used, &l), l.size) } } tail free(p: Mem[_]) { discard p } tail resize(p: &mut Mem[_], l: Layout) { () } }
 fn main() -> Int {
-    let p_buf = bytes_new(4096); with p = Fixed(&mut p_buf, 0usize) {
+    let p_buf = array_repeat(0u8, 4096); with p = Fixed(array_view_mut(&mut p_buf), 0usize) {
         let v = new[p] Voice { id: 1 };
-        let p_buf = bytes_new(4096); with p = Fixed(&mut p_buf, 0usize) { forget v; v = new[p] Voice { id: 2 }; () };
+        let p_buf = array_repeat(0u8, 4096); with p = Fixed(array_view_mut(&mut p_buf), 0usize) { forget v; v = new[p] Voice { id: 2 }; () };
         let x = v.id;
         forget v;
         x
     }
 }
-//| with p = Fixed { let v = new[p] Voice { id: 1 }; let p_buf = bytes_new(4096); with p = Fixed(&mut p_buf, 0usize) { forget v; v = new[p] Voice { id: 2 }; () }; … }
+//| with p = Fixed { let v = new[p] Voice { id: 1 }; let p_buf = array_repeat(0u8, 4096); with p = Fixed(array_view_mut(&mut p_buf), 0usize) { forget v; v = new[p] Voice { id: 2 }; () }; … }

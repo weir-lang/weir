@@ -4,7 +4,7 @@
 //~ UNCHECKED inconclusive fuel
 fn main[al: Alloc]() -> Int {
     let bad: Bool = 1;
-    let one: Bytes[1] = bytes_new(1);
+    let one: Array[1] u8 = array_repeat(0u8, 1);
     let q = alloc_raw<Int>[al](16777216usize);
     0
 }

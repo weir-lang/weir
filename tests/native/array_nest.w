@@ -1,6 +1,6 @@
 // Arrays of arrays natively (`arrays.rs`): an element that is itself in memory is copied out,
 // replaced and returned by value as a block; a borrowed row is read through; a `u8` array's view
-// is a `&Bytes` through `slice_bytes`.
+// is a `&Slice u8` the byte operations read.
 fn pick(m: &Array[2] Array[3] i32, i: usize) -> Array[3] i32 {
     if i < 2usize { array_get(m, i) } else { array_repeat(0i32, 3usize) }
 }
@@ -14,6 +14,6 @@ fn main[p: Panic]() -> Int {
     let r1 = pick(&mm, 0usize);
     let b = array_get(&old, 1usize) +% array_get(&r0, 2usize) +% array_get(&r1, 0usize);
     let bb = bytes_of();
-    let bs = slice_bytes(array_view(&bb));
+    let bs = array_view(&bb);
     from<i32, Int>(a +% b) +% from<u8, Int>(byte_at[p](bs, 1usize))
 }

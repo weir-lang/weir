@@ -12,21 +12,21 @@ fn check(got: Int, want: Int, ok: Str) -> Unit {
     if got == want { event(ok) } else { event("wrong") }
 }
 fn main[sy: Sys, p: Panic]() -> Int {
-    let f: Bytes[1] = bytes_new(1);
-    put_str[p](&mut f, 0, "f");
+    let f: Array[1] u8 = array_repeat(0u8, 1);
+    put_str[p](array_view_mut(&mut f), 0, "f");
     match sys_run[sy](op_cwd()) {
         Ok(d) => {
-            check(opened[sy](sys_run[sy](op_openat(&d, &f, 7))), 0, "read write create");
-            check(opened[sy](sys_run[sy](op_openat(&d, &f, 1))), 0, "read");
-            check(opened[sy](sys_run[sy](op_openat(&d, &f, 0))), 22, "none: EINVAL");
-            check(opened[sy](sys_run[sy](op_openat(&d, &f, 5))), 22, "create without write: EINVAL");
-            check(opened[sy](sys_run[sy](op_openat(&d, &f, 9))), 22, "trunc without write: EINVAL");
-            check(opened[sy](sys_run[sy](op_openat(&d, &f, 19))), 22, "excl without create: EINVAL");
-            check(opened[sy](sys_run[sy](op_openat(&d, &f, 129))), 22, "unknown bit: EINVAL");
-            check(opened[sy](sys_run[sy](op_openat(&d, &f, 34))), 22, "dir write: EINVAL");
-            check(opened[sy](sys_run[sy](op_openat(&d, &f, 36))), 22, "dir create: EINVAL");
-            check(opened[sy](sys_run[sy](op_openat(&d, &f, 40))), 22, "dir trunc: EINVAL");
-            check(opened[sy](sys_run[sy](op_openat(&d, &f, 48))), 22, "dir excl: EINVAL");
+            check(opened[sy](sys_run[sy](op_openat(&d, array_view(&f), 7))), 0, "read write create");
+            check(opened[sy](sys_run[sy](op_openat(&d, array_view(&f), 1))), 0, "read");
+            check(opened[sy](sys_run[sy](op_openat(&d, array_view(&f), 0))), 22, "none: EINVAL");
+            check(opened[sy](sys_run[sy](op_openat(&d, array_view(&f), 5))), 22, "create without write: EINVAL");
+            check(opened[sy](sys_run[sy](op_openat(&d, array_view(&f), 9))), 22, "trunc without write: EINVAL");
+            check(opened[sy](sys_run[sy](op_openat(&d, array_view(&f), 19))), 22, "excl without create: EINVAL");
+            check(opened[sy](sys_run[sy](op_openat(&d, array_view(&f), 129))), 22, "unknown bit: EINVAL");
+            check(opened[sy](sys_run[sy](op_openat(&d, array_view(&f), 34))), 22, "dir write: EINVAL");
+            check(opened[sy](sys_run[sy](op_openat(&d, array_view(&f), 36))), 22, "dir create: EINVAL");
+            check(opened[sy](sys_run[sy](op_openat(&d, array_view(&f), 40))), 22, "dir trunc: EINVAL");
+            check(opened[sy](sys_run[sy](op_openat(&d, array_view(&f), 48))), 22, "dir excl: EINVAL");
             sys_run[sy](op_close(d));
             0
         },

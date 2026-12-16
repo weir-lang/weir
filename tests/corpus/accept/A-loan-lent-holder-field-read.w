@@ -2,9 +2,9 @@
 // A value holding no `&mut` ends no reborrow (R-Loan clause 14), so the instance's loan of `*self.r.m` lives on. Value 5 + 6.
 //~ OUTCOME value 11
 use std::alloc::{bump_alloc};
-struct R: forget copy { m: &mut Bytes[4096], n: Int }
+struct R: forget copy { m: &mut Array[4096] u8, n: Int }
 fn main() -> Int {
-    let b: Bytes[4096] = bytes_new(4096);
+    let b: Array[4096] u8 = array_repeat(0u8, 4096);
     with al = Bump(R { m: &mut b, n: 7 }, 0usize, 0) {
         let a = arena[al]();
         let r = alloc_ref(a, 5);

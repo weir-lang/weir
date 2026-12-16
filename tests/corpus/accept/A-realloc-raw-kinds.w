@@ -7,7 +7,7 @@ handler Trace[up: Alloc] for Alloc region up {
     tail free(m: Mem[_]) { event("free"); up.free(m) }
     tail resize(m: &mut Mem[_], l: Layout) { event("resize"); up.resize(m, l) }
 }
-handler Bump(mut buf: &mut Bytes, mut last: usize, mut top: usize) for Alloc {
+handler Bump(mut buf: &mut Slice u8, mut last: usize, mut top: usize) for Alloc {
     tail alloc(l: Layout) {
         event("bump");
         self.last = self.top;
@@ -48,8 +48,8 @@ fn main[al: Alloc]() -> Int {
     let m = with p { grown[p.alloc](8usize) };
     destroy p;
     let t = with tr = Trace[al] { grown[tr](8usize) };
-    let b = bytes_new(64);
-    with o = Bump(&mut b, 0usize, 0usize) {
+    let b = array_repeat(0u8, 64);
+    with o = Bump(array_view_mut(&mut b), 0usize, 0usize) {
         let p = alloc_raw<u8>[o](2usize);
         unsafe { ptr_write(p, 3u8); ptr_write(ptr_offset(p, 1usize), 4u8); };
         let q = unsafe { realloc_raw[o](p, 2usize, 9usize) };

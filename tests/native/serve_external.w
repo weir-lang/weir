@@ -8,8 +8,8 @@ effect Sock {
 effect Net {
     once op accept() -> Result<Fd, Int>;
     tail op take() -> Bool;
-    linear op recv(fd: &Fd, b: &mut Bytes) -> Result<usize, Int>;
-    linear op send(fd: &Fd, b: &Bytes) -> Result<usize, Int>;
+    linear op recv(fd: &Fd, b: &mut Slice u8) -> Result<usize, Int>;
+    linear op send(fd: &Fd, b: &Slice u8) -> Result<usize, Int>;
     linear op close(fd: Fd) -> Result<Unit, Int>;
     tail op spawn(f: held fn() -> Unit) -> Unit;
 }
@@ -24,12 +24,12 @@ handler Pool[rx: Reactor, th: Threads](s: Slots[Unit, once], l: &Fd, n: Atomic[I
         ()
     }
     tail take() { let i = fetch_add(&self.n, 1, SeqCst); i < self.max }
-    linear recv(fd: &Fd, b: &mut Bytes) cont k {
+    linear recv(fd: &Fd, b: &mut Slice u8) cont k {
         let w = slot_new(self.s);
         slot_submit[rx](self.s, w, k, op_recv(fd, b));
         ()
     }
-    linear send(fd: &Fd, b: &Bytes) cont k {
+    linear send(fd: &Fd, b: &Slice u8) cont k {
         let w = slot_new(self.s);
         slot_submit[rx](self.s, w, k, op_send(fd, b));
         ()
@@ -68,9 +68,9 @@ handler Pool[rx: Reactor, th: Threads](s: Slots[Unit, once], l: &Fd, n: Atomic[I
     }
 }
 fn serve[ex: Net portable migrates cross](c: Fd) -> Unit {
-    let inb = bytes_new(1);
-    let _ = ex.recv(&c, &mut inb);
-    let _ = ex.send(&c, &inb);
+    let inb = array_repeat(0u8, 1);
+    let _ = ex.recv(&c, array_view_mut(&mut inb));
+    let _ = ex.send(&c, array_view(&inb));
     ex.close(c); ()
 }
 fn acceptor[ex: Net portable migrates cross]() -> Unit {

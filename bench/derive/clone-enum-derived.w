@@ -16,10 +16,10 @@ handler DeriveClone<T: reflect(Clone)> for Clone<T> {
 }
 canon Clone<Shape> = DeriveClone<Shape>;
 fn main() -> Int {
-    let buf = bytes_new(4096);
+    let buf = array_repeat(0u8, 4096);
     let acc = 0;
     for i in 0usize..10000000 {
-        let z = match byte_get(&buf, bit_and(i, 4095)) { Some(x) => from<u8, Int>(x), None => 0 };
+        let z = match byte_get(array_view(&buf), bit_and(i, 4095)) { Some(x) => from<u8, Int>(x), None => 0 };
         let s = if bit_and(i, 1) == 0 { Dot } else { Seg(Res { n: z }, z +% 3) };
         let c = with h = canon Clone<Shape> { h.clone(&s) };
         let k = match c { Dot => 1, Seg(r, k) => { let n = r.n; destroy r; k +% n } };

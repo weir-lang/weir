@@ -96,7 +96,7 @@ fn checksum(buf: &[u8]) -> u32 {
     s
 }
 
-fn render(gain: Int, out: &mut Slice<Int>) within realtime {
+fn render(gain: Int, out: &mut [Int]) within realtime {
     if 0 < out.len { out[0] = gain }
 }
 ```
@@ -462,7 +462,7 @@ Every function has a static frame size. Recursion adds `diverge`, which `realtim
 
 ### 4.12 Byte buffers
 
-A server reads request bytes, which are not text: a `Str` is UTF-8 and NUL-terminated for C, so it cannot hold a body that may contain any byte, and a heap buffer per request would make the hot path allocate. `Bytes[n]` (the surface's `[u8; N]`) is an inline buffer of a literal length: it lives in the frame of the function that owns it and survives a suspension there. Its elements are read and written by built-ins that name the `Panic` capability that traps an index out of range, and an unsized `Bytes` exists only behind a borrow. A write is shape-stable, so no byte-specific aliasing rule is needed (decision 16). It is `copy` (R-Bytes) [from Rust's `[u8; N]: Copy`]: it was affine at first, so that no buffer was duplicated by an implicit copy, which left `[u8; N]` the one array of `copy` elements that moved once `[T; N]` took Rust's rule, and nothing else rested on it. A buffer is lent (`&mut buf`) to the code that fills it; a by-value use copies its `N` bytes, as in Rust, and no rule reports a large one.
+A server reads request bytes, which are not text: a `Str` is UTF-8 and NUL-terminated for C, so it cannot hold a body that may contain any byte, and a heap buffer per request would make the hot path allocate. `[u8; N]` (Core W `Array[N] u8`) is an inline buffer of a literal length: it lives in the frame of the function that owns it and survives a suspension there. Its elements are read and written by the byte built-ins, operations specialized to `u8` that name the `Panic` capability that traps an index out of range, and a view of bytes is `&[u8]`, the slice every element type has (R-Bytes, decision 14974; until then `Bytes[n]` and an unsized `Bytes` were a type of their own beside `[T; N]` and `&[T]`, with their own unsizing). A write is shape-stable, so no byte-specific aliasing rule is needed (decision 16). It is `copy` (R-Array) [from Rust's `[u8; N]: Copy`]: it was affine at first, so that no buffer was duplicated by an implicit copy, which left `[u8; N]` the one array of `copy` elements that moved once `[T; N]` took Rust's rule, and nothing else rested on it. A buffer is lent (`&mut buf`) to the code that fills it; a by-value use copies its `N` bytes, as in Rust, and no rule reports a large one.
 
 ---
 

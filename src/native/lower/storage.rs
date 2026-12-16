@@ -526,33 +526,14 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
         }
         local
     }
-    /// The shared `&Bytes` view of the `len` bytes at `ptr`: a `b"…"` literal's read-only
-    /// global, or a `Str`'s data (`str_bytes`), which nothing writes (decision 4298).
+    /// The shared byte view of the `len` bytes at `ptr`: a `b"…"` literal's read-only global, or
+    /// a `Str`'s data (`str_bytes`), which nothing writes (decision 4298).
     pub(super) fn shared_view(&mut self, ptr: Operand, len: Operand) -> Lowered {
         let view = self.temp(
             MirTy::Struct(LayoutId::VIEW),
             Rvalue::Aggregate(vec![ptr, len]),
         );
-        Lowered::of(
-            Some(view),
-            Ty::Borrow(Mutability::Shared, Box::new(Ty::Bytes(None)), None),
-        )
-    }
-
-    /// Unsizes a thin `&Bytes[n]` argument to the `bytes.view` that a `&Bytes` parameter takes.
-    /// Other argument types pass through unchanged.
-    pub(super) fn coerce_bytes_view(&mut self, op: Operand, from: &Ty, to: &Ty) -> Operand {
-        let (Ty::Borrow(_, fi, _), Ty::Borrow(_, ti, _)) = (from, to) else {
-            return op;
-        };
-        let (Ty::Bytes(Some(n)), Ty::Bytes(None)) = (&**fi, &**ti) else {
-            return op;
-        };
-        let n = i128::from(n.known());
-        self.temp(
-            MirTy::Struct(LayoutId::VIEW),
-            Rvalue::Aggregate(vec![op, Operand::Fixed(IntTy::Usize, n)]),
-        )
+        Lowered::of(Some(view), Ty::byte_view(Mutability::Shared))
     }
 
     /// Splits a `bytes.view` operand into its address and length fields.

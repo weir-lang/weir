@@ -209,8 +209,8 @@ trace: parked, resumed
 ```w
 use std::alloc::{bump_alloc};
 struct Voice: forget { id: Int }
-handler Fixed(mut buf: &mut Bytes, mut used: usize) for Alloc { fallible alloc(l: Layout) { if l.size > 16usize { abort(()) } else { unsafe { mem_from_ptr(bump_alloc(bytes_storage(&mut *self.buf), &mut self.used, &l), l.size) } } } tail free(p: Mem[_]) { discard p } tail resize(p: &mut Mem[_], l: Layout) { () } }
-fn cb() -> Unit within realtime { let p_buf = bytes_new(4096); with p = Fixed(&mut p_buf, 0usize) { let v = new[p] Voice { id: 1 }; forget v } }
+handler Fixed(mut buf: &mut Slice u8, mut used: usize) for Alloc { fallible alloc(l: Layout) { if l.size > 16usize { abort(()) } else { unsafe { mem_from_ptr(bump_alloc(bytes_storage(&mut *self.buf), &mut self.used, &l), l.size) } } } tail free(p: Mem[_]) { discard p } tail resize(p: &mut Mem[_], l: Layout) { () } }
+fn cb() -> Unit within realtime { let p_buf = array_repeat(0u8, 4096); with p = Fixed(array_view_mut(&mut p_buf), 0usize) { let v = new[p] Voice { id: 1 }; forget v } }
 fn bad[a: Alloc, fr: Free]() -> Unit within realtime { let v = new[a] Voice { id: 1 }; destroy v }
 fn main[a: Alloc, fr: Free]() -> Unit { cb(); bad[a, fr]() }
 ```
@@ -870,8 +870,8 @@ A `&mut Slice` view lends a range of a buffer without copying it. `buf_slice_mut
 
 ```w
 use std::buf::{Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::slice as buf_slice, Buf::slice_mut as buf_slice_mut};
-use std::slice::{get as slice_get, get_mut as slice_ref_mut};
-fn sum_view(s: &Slice[_] Int) -> Int {
+use std::slice::{index as slice_get, index_mut as slice_ref_mut};
+fn sum_view(s: &Slice Int) -> Int {
     let i = 0usize;
     let t = 0;
     loop {
@@ -882,7 +882,7 @@ fn sum_view(s: &Slice[_] Int) -> Int {
     };
     t
 }
-fn fill_view(s: &mut Slice[_] Int, x: Int) -> Unit {
+fn fill_view(s: &mut Slice Int, x: Int) -> Unit {
     let i = 0usize;
     loop {
         if i < s.len {

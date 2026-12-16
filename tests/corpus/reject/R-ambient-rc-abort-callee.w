@@ -8,7 +8,7 @@ limit spin = names only {Alloc} ground {diverge};
 fn mk[a: Alloc]() -> Rc[_] Noisy { rc[a](Noisy { n: 1 }) }
 fn rt[a: Alloc]() -> Rc[_] Noisy within spin { mk[a]() }
 fn main() -> Int {
-    let a_buf = bytes_new(4096);
-    with a = Bump(&mut a_buf, 0usize) { let b = rt[a](); destroy b; 1 }
+    let a_buf = array_repeat(0u8, 4096);
+    with a = Bump(array_view_mut(&mut a_buf), 0usize) { let b = rt[a](); destroy b; 1 }
 }
-handler Bump(mut buf: &mut Bytes, mut used: usize) for Alloc { tail alloc(l: Layout) { unsafe { mem_from_ptr(bump_alloc(bytes_storage(&mut *self.buf), &mut self.used, &l), l.size) } } tail free(p: Mem[_]) { discard p } tail resize(p: &mut Mem[_], l: Layout) { () } }
+handler Bump(mut buf: &mut Slice u8, mut used: usize) for Alloc { tail alloc(l: Layout) { unsafe { mem_from_ptr(bump_alloc(bytes_storage(&mut *self.buf), &mut self.used, &l), l.size) } } tail free(p: Mem[_]) { discard p } tail resize(p: &mut Mem[_], l: Layout) { () } }

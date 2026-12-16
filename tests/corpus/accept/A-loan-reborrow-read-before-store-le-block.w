@@ -2,10 +2,10 @@
 // Differs from R-loan-use-ends-reborrow-store-le-block in one thing: `t = *w` before the use of `m`, so the reborrow is dead when that use ends it, as Rust's NLL has it.
 //~ OUTCOME value 0
 fn main[p: Panic]() -> u32 {
-    let b = bytes_new(4);
+    let b = array_repeat(0u8, 4);
     let m = &mut b;
     let w = &*m;
-    let t = load_le<u32>(w, 0usize);
-    store_le<u32>[p]({ m }, 0usize, 7u32);
+    let t = load_le<u32>(array_view(w), 0usize);
+    store_le<u32>[p](array_view_mut({ m }), 0usize, 7u32);
     t
 }

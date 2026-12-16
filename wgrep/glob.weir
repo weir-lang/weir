@@ -3,7 +3,7 @@
 // indexed so that a name is tried against few of them.
 use bytes::{base};
 use std::buf::{Buf};
-use std::bytes::{contains, ends_with, starts_with, to_buf};
+use std::bytes::{contains, to_buf};
 use std::debug::{debug_str};
 use std::fs::{FileType};
 use std::scan::{count, find};
@@ -126,9 +126,9 @@ impl Rule {
     fn hit(&mut self, text: &[u8], kind: FileType) -> Bool with Alloc, Panic {
         if let Dirs = self.applies { if !kind.is_dir() { return false } };
         match self.shape {
-            Exact => text.len() == self.tail.len() && ends_with(text, &self.tail[..]),
-            Suffix => ends_with(text, &self.tail[..]),
-            General => starts_with(text, &self.head[..])
+            Exact => text.len() == self.tail.len() && text.ends_with(&self.tail[..]),
+            Suffix => text.ends_with(&self.tail[..]),
+            General => text.starts_with(&self.head[..])
                 && (self.need.len() == 0 || contains(text, &self.need[..]))
                 && self.dfa.accepts(&self.prog, self.head.len(), text),
         }
@@ -569,12 +569,12 @@ fn rules_of(line: &[u8], out: &mut Buf<Rule>) with Alloc, Panic {
     };
     // `dir/**` matches what is beneath `dir`, not `dir` itself: the crate adds `/*`.
     let beneath = match scope {
-        Whole => 3 <= body.len() && ends_with(body, b"/**"),
+        Whole => 3 <= body.len() && body.ends_with(b"/**"),
         Base => false,
     };
     let parsed = if beneath {
         let text = to_buf(body);
-        text.extend_from_bytes(b"/*");
+        text.extend_from_slice(b"/*");
         parse(&text[..])
     } else {
         parse(body)
@@ -1076,7 +1076,7 @@ fn verdicts(text: &[u8], paths: &[Str]) -> Buf<u8> with Alloc, Panic {
     let out: Buf<u8> = Buf::new();
     for p in paths {
         let b = p.as_bytes();
-        let (path, kind) = if ends_with(b, b"/") {
+        let (path, kind) = if b.ends_with(b"/") {
             (&b[..b.len() - 1], FileType::Directory)
         } else {
             (b, FileType::File)
@@ -1194,7 +1194,7 @@ fn braces_beside_bangs_slashes_and_classes_are_read_as_globset_reads_them() with
 // `i` ignored, `k` kept, `-` no rule matches it.
 fn said(text: &[u8], path: &[u8]) -> u8 with Alloc, Panic {
     let r = Rules::parse(text);
-    let (p, kind) = if ends_with(path, b"/") {
+    let (p, kind) = if path.ends_with(b"/") {
         (&path[..path.len() - 1], FileType::Directory)
     } else {
         (path, FileType::File)
@@ -1268,7 +1268,7 @@ fn globs_are_parsed_as_globset_parses_them() with Alloc, Panic {
 fn one(line: &[u8], path: &[u8]) -> u8 with Alloc, Panic {
     let rules: Buf<Rule> = Buf::new();
     rules_of(line, &mut rules);
-    if ends_with(path, b"/") {
+    if path.ends_with(b"/") {
         one_says(&mut rules, &path[..path.len() - 1], FileType::Directory)
     } else {
         one_says(&mut rules, path, FileType::File)
@@ -1342,7 +1342,7 @@ fn lines_of_many_alternatives_are_rules() with Alloc, Panic {
 fn stars_and_deep_groups_take_time_bounded_by_their_size() with Alloc, Panic {
     let got: Buf<u8> = Buf::new();
     let (deep, groups) = (to_buf(b""), b"{x/**,y}{x/**,y}{x/**,y}{x/**,y}{x/**,y}{x/**,y}b");
-    for _ in 0..30 { deep.extend_from_bytes(b"x/") };
+    for _ in 0..30 { deep.extend_from_slice(b"x/") };
     deep.push(b'b');
     got.push(one(groups, &deep[..]));
     deep[deep.len() - 1] = b'f';
@@ -1373,30 +1373,30 @@ impl Slow {
         let l = &line[..trimmed(line)];
         if l.len() == 0 { return None };
         let (said, absolute, dirs) = (b'i', false, false);
-        if starts_with(l, b"\\!") || starts_with(l, b"\\#") {
+        if l.starts_with(b"\\!") || l.starts_with(b"\\#") {
             l = &l[1..]
         } else {
-            if starts_with(l, b"!") {
+            if l.starts_with(b"!") {
                 said = b'k';
                 l = &l[1..]
             };
-            if starts_with(l, b"/") {
+            if l.starts_with(b"/") {
                 l = &l[1..];
                 absolute = true
             }
         };
         if l.len() == 0 { return None };
-        if ends_with(l, b"/") {
+        if l.ends_with(b"/") {
             dirs = true;
             l = &l[..l.len() - 1];
-            if ends_with(l, b"\\") { l = &l[..l.len() - 1] }
+            if l.ends_with(b"\\") { l = &l[..l.len() - 1] }
         };
         let actual: Buf<u8> = Buf::new();
-        if !absolute && find(l, 0, b'/') == l.len() && !starts_with(l, b"**/") && l != b"**" {
-            actual.extend_from_bytes(b"**/")
+        if !absolute && find(l, 0, b'/') == l.len() && !l.starts_with(b"**/") && l != b"**" {
+            actual.extend_from_slice(b"**/")
         };
-        actual.extend_from_bytes(l);
-        if ends_with(&actual[..], b"/**") { actual.extend_from_bytes(b"/*") };
+        actual.extend_from_slice(l);
+        if actual.ends_with(b"/**") { actual.extend_from_slice(b"/*") };
         let ps = parse(&actual[..])?;
         let (runs, head): (Buf<Buf<Tok>>, Buf<Tok>) = (Buf::new(), Buf::new());
         expand(&ps, 0, 0, &mut head, &mut runs);
@@ -1524,9 +1524,9 @@ fn compare(
     };
     let got = one_says(rules, path, kind);
     if got != want {
-        out.extend_from_bytes(line);
-        out.extend_from_bytes(b" | ");
-        out.extend_from_bytes(path);
+        out.extend_from_slice(line);
+        out.extend_from_slice(b" | ");
+        out.extend_from_slice(path);
         out.push(b' ');
         out.push(got);
         out.push(want);
@@ -1586,11 +1586,11 @@ fn short_lines(from: usize, to: usize) -> Buf<u8> with Alloc, Panic {
     let (line, bad): (Buf<u8>, Buf<u8>) = (Buf::new(), Buf::new());
     for a in from..to {
         line.clear();
-        line.extend_from_bytes(ATOMS[a].as_bytes());
+        line.extend_from_slice(ATOMS[a].as_bytes());
         compare_line(&line[..], a, &mut bad);
         for b in 0..ATOMS.len() {
             line.truncate(ATOMS[a].len());
-            line.extend_from_bytes(ATOMS[b].as_bytes());
+            line.extend_from_slice(ATOMS[b].as_bytes());
             compare_line(&line[..], a + b + 1, &mut bad)
         }
     };
@@ -1626,7 +1626,7 @@ fn longer_lines_say_what_the_reference_says() with Alloc, Panic {
         seed = seed *% 6364136223846793005 +% 1442695040888963407;
         for _ in 0..3 + (seed >> 61) % 3 {
             seed = seed *% 6364136223846793005 +% 1442695040888963407;
-            line.extend_from_bytes(ATOMS[((seed >> 33) % 12).wrap::<usize>()].as_bytes())
+            line.extend_from_slice(ATOMS[((seed >> 33) % 12).wrap::<usize>()].as_bytes())
         };
         compare_line(&line[..], i, &mut bad)
     };

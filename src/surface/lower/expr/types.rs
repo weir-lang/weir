@@ -12,11 +12,14 @@ use crate::surface::lower::ity::{IRegion, ISubst, ITy, Subst};
 use crate::syntax::{AMBIENT, Lane, Len, ParamSort, Span, Ty, TypeParam};
 
 /// What a peeked operand is: its shape behind at most one borrow (`borrow`: the borrow's
-/// mutability), which picks the built-in a method, index or range on it lowers to.
+/// mutability), which picks the built-in a method, index or range on it lowers to; `bytes`:
+/// a buffer's, slice's or array's elements are known `u8`, whose element reads and writes,
+/// ranges and byte methods are the byte built-ins over its view (R-Bytes).
 #[derive(Clone)]
 pub(super) struct View {
     pub(super) borrow: Option<bool>,
     pub(super) shape: Shape,
+    pub(super) bytes: bool,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -31,7 +34,6 @@ pub(super) enum Shape {
         copy_elem: bool,
         len: Len,
     },
-    Bytes(Option<Len>),
     Str,
     Atomic,
     Mutex,
@@ -42,10 +44,20 @@ pub(super) enum Shape {
 pub(crate) const BUF: &str = "Buf__std__buf";
 
 impl View {
-    /// A `Buf<T>` or `Slice[r] T`: elements and ranges go through `std::buf`'s methods or
+    /// A `Buf<T>` or `[T]`: elements and ranges go through `std::buf`'s methods or
     /// `std::slice`'s functions.
     pub(super) fn is_view(&self) -> bool {
         matches!(self.shape, Shape::Buf { .. } | Shape::Slice)
+    }
+
+    /// An inline array `[T; N]` (a byte array among them), through at most one borrow.
+    pub(super) fn is_array(&self) -> bool {
+        matches!(self.shape, Shape::Array { .. })
+    }
+
+    /// A byte view `&[u8]` (`&mut [u8]`) or a byte array `[u8; N]`, through at most one borrow.
+    pub(super) fn is_bytes(&self) -> bool {
+        self.bytes && matches!(self.shape, Shape::Slice | Shape::Array { .. })
     }
 }
 
@@ -159,25 +171,42 @@ impl BodyLowerer<'_> {
             ITy::Borrow(m, t, _) => (Some(m.is_mut()), self.infer.shallow_resolve(t)),
             other => (None, other),
         };
+        let u8_elems = |t: &ITy| {
+            let t = self.infer.shallow_resolve(t);
+            t.is_u8() || self.infer.literal_default(t).is_some_and(|d| d.is_u8())
+        };
+        let mut bytes = false;
         let shape = match inner {
-            ITy::Named(n, _, args) if n == BUF => Shape::Buf {
-                copy_elem: args.first().is_some_and(|t| self.ity_is_copy(t)),
-            },
-            ITy::Slice(..) => Shape::Slice,
-            ITy::Array(n, t) => Shape::Array {
-                copy_elem: self.ity_is_copy(t),
-                len: n.clone(),
-            },
-            ITy::Bytes(n) => Shape::Bytes(n.clone()),
+            ITy::Named(n, _, args) if n == BUF => {
+                bytes = args.first().is_some_and(u8_elems);
+                Shape::Buf {
+                    copy_elem: args.first().is_some_and(|t| self.ity_is_copy(t)),
+                }
+            }
+            ITy::Slice(t) => {
+                bytes = u8_elems(t);
+                Shape::Slice
+            }
+            ITy::Array(n, t) => {
+                bytes = u8_elems(t);
+                Shape::Array {
+                    copy_elem: self.ity_is_copy(t),
+                    len: n.clone(),
+                }
+            }
             ITy::Str => Shape::Str,
             ITy::Atomic(_) => Shape::Atomic,
             ITy::Mutex(_) => Shape::Mutex,
             _ => Shape::Other,
         };
-        View { borrow, shape }
+        View {
+            borrow,
+            shape,
+            bytes,
+        }
     }
 
-    /// The element type of a `Buf<T>`, a `Slice[r] T` or a `[T; N]` of type `ty`, through at most
+    /// The element type of a `Buf<T>`, a `[T]` or a `[T; N]` of type `ty`, through at most
     /// one borrow.
     pub(super) fn view_elem(&self, ty: &ITy) -> Option<ITy> {
         let inner = match self.infer.shallow_resolve(ty) {
@@ -186,7 +215,7 @@ impl BodyLowerer<'_> {
         };
         match inner {
             ITy::Named(n, _, args) if n == BUF => Some(args.first().cloned().unwrap_or(ITy::Error)),
-            ITy::Slice(_, t) | ITy::Array(_, t) => Some((**t).clone()),
+            ITy::Slice(t) | ITy::Array(_, t) => Some((**t).clone()),
             _ => None,
         }
     }

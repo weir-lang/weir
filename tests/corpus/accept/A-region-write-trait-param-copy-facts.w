@@ -8,9 +8,9 @@ canon Bump<K> = Bump__K;
 struct P: forget { n: usize }
 fn touch<T>[b: Bump<T>](a: &T) -> Unit { b.bump(a) }
 fn main() -> u8 {
-    let b: Bytes[4] = bytes_new(4usize);
+    let b: Array[4] u8 = array_repeat(0u8, 4usize);
     let p = P { n: 2usize };
     let q = &p;
     let k = K { k: 1 };
-    if q.n < 4usize { with h = canon Bump<K> { touch<K>[h](&k) }; byte_at(&b, q.n) } else { 0u8 }
+    if q.n < 4usize { with h = canon Bump<K> { touch<K>[h](&k) }; byte_at(array_view(&b), q.n) } else { 0u8 }
 }

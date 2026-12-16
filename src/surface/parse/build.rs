@@ -921,11 +921,10 @@ impl<'s> Builder<'s> {
                 Some(ByteLen::Const(vec![self.len_const(self.expr(e))]))
             });
             let elem = self.ty(n.child_node(SyntaxKind::Ty).unwrap());
-            let kind = match elem.kind {
-                TyKind::Fixed(IntTy::U8) => TyKind::Bytes(len),
-                _ => TyKind::Array(Box::new(elem), len),
+            return Ty {
+                kind: TyKind::Array(Box::new(elem), len),
+                span,
             };
-            return Ty { kind, span };
         }
         if n.child_node(SyntaxKind::FnRParams).is_some() || self.has_kw(n, "fn") {
             let rparams = self.rparams_in(n);
@@ -1053,9 +1052,6 @@ impl<'s> Builder<'s> {
             }
             "Tracked" => TyKind::Tracked(self.targs_in(n).unwrap_or_default()),
             "Pool" => TyKind::Pool(self.targs_in(n).unwrap_or_default()),
-            "Slice" if idents.len() == 1 => {
-                TyKind::Slice(self.targs_in(n).unwrap_or_default(), region)
-            }
             _ => TyKind::Named {
                 path: idents,
                 args: self.targs_in(n).unwrap_or_default(),

@@ -14,7 +14,7 @@ handler Tr[up: Alloc, p: Peek] for Alloc region up {
     tail resize(m: &mut Mem[_], l: Layout) { up.resize(m, l) }
 }
 effect E { tail op e() -> Unit; }
-handler Ka(o: Arena) for E { tail e() { let q = alloc_ref(self.o, bytes_new(8192)); () } finally { let o = self.o; forget o } }
+handler Ka(o: Arena) for E { tail e() { let q = alloc_ref(self.o, array_repeat(0u8, 8192)); () } finally { let o = self.o; forget o } }
 handler Kp(nodes: Pool) for E { tail e() { let g = gen_new(self.nodes, 5); () } finally { let n = self.nodes; destroy n } }
 fn grow(q: &mut Pool) -> Unit { let g = gen_new(*q, 5); () }
 handler Kh(mut nodes: Pool) for E { tail e() { grow(&mut self.nodes) } finally { let n = self.nodes; destroy n } }

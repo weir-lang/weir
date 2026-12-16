@@ -77,7 +77,7 @@ handler Pool[rx: Reactor, sy: Sys, th: Threads](s: Slots[Unit, once]) for Tasks 
 fn rounds() -> Int { 500 }
 fn deadline() -> Int { 2000000 }
 fn main[rx: Reactor, sy: Sys, th: Threads, al: Alloc, p: Panic]() -> Int {
-    let r: Bytes[8] = bytes_new(8);
+    let r: Array[8] u8 = array_repeat(0u8, 8);
     let n = 0;
     let bad = 0;
     let c11 = 0;
@@ -88,8 +88,8 @@ fn main[rx: Reactor, sy: Sys, th: Threads, al: Alloc, p: Panic]() -> Int {
     };
     loop {
         if n == rounds() { break } else { () };
-        sys_run[sy](op_getrandom(&mut r));
-        let wait = bit_and(wrap<u64, Int>(load_le<u64>[p](&r, 0usize)), 4194303);
+        sys_run[sy](op_getrandom(array_view_mut(&mut r)));
+        let wait = bit_and(wrap<u64, Int>(load_le<u64>[p](array_view(&r), 0usize)), 4194303);
         let got = atomic(0);
         with ex = Pool[rx, sy, th](slots[al]()) {
             let w = ex.waker();

@@ -539,7 +539,7 @@ fn builtin_head(ty: &ast::Ty) -> Option<&str> {
         T::Float(ft) => ft.name(),
         T::Char => "char",
         T::Str => "Str",
-        T::Bytes(_) => "Bytes",
+        T::Array(elem, None) if matches!(elem.kind, T::Fixed(crate::syntax::IntTy::U8)) => "[u8]",
         T::Arena => "Arena",
         T::Tracked(_) => "Tracked",
         T::Pool(_) => "Pool",

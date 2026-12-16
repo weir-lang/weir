@@ -2,10 +2,10 @@
 
 //~ ERROR R-Sys @9
 effect Net3 {
-    once op send(c: &Fd, b: &Bytes) -> Result<usize, Int>;
+    once op send(c: &Fd, b: &Slice u8) -> Result<usize, Int>;
 }
 handler H[rx: Reactor](s: Slots[Unit, once]) for Net3 shared strict cross {
-    once send(c: &Fd, b: &Bytes) cont k {
+    once send(c: &Fd, b: &Slice u8) cont k {
         match sys_try[rx](op_send(c, b)) {
             Some(r) => resume k(r),
             None => { let w = slot_new(self.s); slot_submit[rx](self.s, w, k, op_send(c, b)) }

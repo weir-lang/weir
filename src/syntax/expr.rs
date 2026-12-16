@@ -46,7 +46,7 @@ impl ConstValue {
         }
     }
 
-    /// The value as a `Bytes` length: a `usize` (W-Const clause 3).
+    /// The value as a type's length: a `usize` (W-Const clause 3).
     pub fn as_len(&self) -> Option<u64> {
         match (&self.ty, &self.value) {
             (Ty::Fixed(IntTy::Usize), Frozen::Int(n)) => u64::try_from(*n).ok(),
@@ -67,9 +67,9 @@ pub enum Frozen {
     Float(u64),
     Char(char),
     Str(String),
-    /// A `Bytes[n]`'s contents.
+    /// An `Array[n] u8`'s elements, held as bytes (R-Array: a byte array's store).
     Bytes(Vec<u8>),
-    /// A shared `&Bytes` view's bytes: a use is a static view of them, as a byte string is.
+    /// A shared `&Slice u8` view's bytes: a use is a static view of them, as a byte string is.
     View(Vec<u8>),
     /// An `Array[n] T`'s elements, in index order.
     Array(Vec<Frozen>),
@@ -239,7 +239,7 @@ pub struct Expr {
 }
 
 impl ExprKind {
-    /// The length an argument expression writes (`bytes_new(n)`): an integer literal, or a
+    /// The length an argument expression writes (`array_repeat(x, n)`): an integer literal, or a
     /// `const`, unvalued while it has no value; `None` for any other expression or a value that
     /// is no `usize`.
     pub fn as_len(&self) -> Option<Len> {
@@ -467,7 +467,7 @@ pub enum ExprKind {
     /// `'a'`: a `char` literal, a scalar value by construction (R-Char).
     Char(char),
     Str(String),
-    /// `b"…"`: a shared `&Bytes` view of static bytes, borrowing nothing (decision 4298).
+    /// `b"…"`: a shared `&Slice u8` view of static bytes, borrowing nothing (decision 4298).
     ByteStr(Vec<u8>),
     Var(String),
     StructLit(String, Vec<(Ty, Span)>, Vec<FieldInit>),

@@ -166,8 +166,8 @@ handler Fork[th: Threads] for Go shared strict cross {{
     tail go() {{ () }}
     finally {{
         par[th] i in 0..2 {{
-            let b: Bytes[2500] = bytes_new(2500);
-            for j in 0usize..2500usize {{ let w = byte_put(&mut b, j, 1u8); let r = byte_get(&b, j); () }}
+            let b: Array[2500] u8 = array_repeat(0u8, 2500);
+            for j in 0usize..2500usize {{ let w = byte_put(array_view_mut(&mut b), j, 1u8); let r = byte_get(array_view(&b), j); () }}
         }}
     }}
 }}
@@ -189,7 +189,7 @@ fn objects() {
     let src = format!(
         "{SPIN}fn main() -> Int {{
     let a: Array[1000] Int = [{zeros}];
-    let b: Bytes[20000] = bytes_new(20000);
+    let b: Array[20000] u8 = array_repeat(0u8, 20000);
     let c = coin();
     spin(300usize);
     if c {{ array_get(&a, 0usize) }} else {{ 0 }}
@@ -509,8 +509,8 @@ fn shadows_read_by_two_threads() {
 handler Fork[th: Threads] for Go shared strict cross {{
     tail go() {{ () }}
     finally {{
-        let b: Bytes[2500] = bytes_new(2500);
-        par[th] i in 0..2 {{ for j in 0usize..2500usize {{ let r = byte_get(&b, j); () }} }}
+        let b: Array[2500] u8 = array_repeat(0u8, 2500);
+        par[th] i in 0..2 {{ for j in 0usize..2500usize {{ let r = byte_get(array_view(&b), j); () }} }}
     }}
 }}
 fn main[th: Threads]() -> Int {{

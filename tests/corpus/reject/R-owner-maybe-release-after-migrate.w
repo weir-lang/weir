@@ -10,8 +10,8 @@ effect Ex { raise op boom() -> !; }
 handler Catch for Ex shared { raise boom() { 7 } }
 fn rel[mv: Io](a: Arena) -> Unit { if false { destroy a } else { () }; hop[mv]() }
 extern "C" fn frame(n: Int) -> Int { with mv = WorkStealing {
-    let al_buf = bytes_new(4096);
-    with al = Bump(&mut al_buf, 0usize) {
+    let al_buf = array_repeat(0u8, 4096);
+    with al = Bump(array_view_mut(&mut al_buf), 0usize) {
         let a = arena[al]();
         with a { let r = rc[a.alloc](5); destroy r; };
         if coin() { destroy a } else { () };
@@ -20,8 +20,8 @@ extern "C" fn frame(n: Int) -> Int { with mv = WorkStealing {
     }
 } }
 extern "C" fn param(n: Int) -> Int { with mv = WorkStealing {
-    let al_buf = bytes_new(4096);
-    with al = Bump(&mut al_buf, 0usize) {
+    let al_buf = array_repeat(0u8, 4096);
+    with al = Bump(array_view_mut(&mut al_buf), 0usize) {
         let a = arena[al]();
         with a { let r = rc[a.alloc](5); destroy r; };
         rel[mv](a);
@@ -29,8 +29,8 @@ extern "C" fn param(n: Int) -> Int { with mv = WorkStealing {
     }
 } }
 extern "C" fn aborts(n: Int) -> Int { with mv = WorkStealing {
-    let al_buf = bytes_new(4096);
-    with al = Bump(&mut al_buf, 0usize) {
+    let al_buf = array_repeat(0u8, 4096);
+    with al = Bump(array_view_mut(&mut al_buf), 0usize) {
         with c = Catch {
             let a = arena[al]();
             with a { let r = rc[a.alloc](5); destroy r; };
@@ -41,8 +41,8 @@ extern "C" fn aborts(n: Int) -> Int { with mv = WorkStealing {
     }
 } }
 extern "C" fn guard(n: Int) -> Int { with mv = WorkStealing {
-    let al_buf = bytes_new(4096);
-    with al = Bump(&mut al_buf, 0usize) {
+    let al_buf = array_repeat(0u8, 4096);
+    with al = Bump(array_view_mut(&mut al_buf), 0usize) {
         let a = arena[al]();
         with a { let r = rc[a.alloc](5); destroy r; };
         let v = with c = Catch {
@@ -55,4 +55,4 @@ extern "C" fn guard(n: Int) -> Int { with mv = WorkStealing {
 } }
 fn hop[mv: Io]() -> Unit { shield { mv.readable() } }
 fn main() -> Int { frame(1) +% param(1) +% aborts(1) +% guard(1) }
-handler Bump(mut buf: &mut Bytes, mut used: usize) for Alloc { tail alloc(l: Layout) { unsafe { mem_from_ptr(bump_alloc(bytes_storage(&mut *self.buf), &mut self.used, &l), l.size) } } tail free(p: Mem[_]) { discard p } tail resize(p: &mut Mem[_], l: Layout) { () } }
+handler Bump(mut buf: &mut Slice u8, mut used: usize) for Alloc { tail alloc(l: Layout) { unsafe { mem_from_ptr(bump_alloc(bytes_storage(&mut *self.buf), &mut self.used, &l), l.size) } } tail free(p: Mem[_]) { discard p } tail resize(p: &mut Mem[_], l: Layout) { () } }

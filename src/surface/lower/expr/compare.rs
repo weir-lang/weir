@@ -133,8 +133,8 @@ impl BodyLowerer<'_> {
     }
 
     /// What operands of type `ty` compare as: through every borrow, but that a shared borrow of
-    /// an unsized view (`&[u8]`, `&Slice<T>`) is itself the type `std::cmp`'s impls are for
-    /// (decision 4033), and a `&mut` one compares as that shared borrow.
+    /// an unsized view (`&[T]`, a byte view among them) is itself the type `std::cmp`'s impls
+    /// are for (decision 4033), and a `&mut` one compares as that shared borrow.
     fn compared(&self, ty: &ITy) -> Compared {
         let mut cur = self.infer.shallow_resolve(ty).clone();
         let mut depth = 0;
@@ -145,7 +145,7 @@ impl BodyLowerer<'_> {
             match cur {
                 ITy::Borrow(_, inner, _) => {
                     let inner = self.infer.shallow_resolve(&inner).clone();
-                    if matches!(inner, ITy::Bytes(None) | ITy::Slice(..)) {
+                    if matches!(inner, ITy::Slice(_)) {
                         let self_ty = ITy::Borrow(Mutability::Shared, Box::new(inner), None);
                         return Compared::Trait { self_ty, depth };
                     }
@@ -392,8 +392,8 @@ impl BodyLowerer<'_> {
         };
         match self.infer.shallow_resolve(self_ty) {
             ITy::Param(p) => format!("{head}: bound `{p}: {tr_name}`"),
-            ITy::Bytes(Some(_)) => format!(
-                "`{}` on `{shown}` compares byte views: write `&a[..] {0} &b[..]`",
+            ITy::Array(..) => format!(
+                "`{}` on `{shown}` compares views: write `&a[..] {0} &b[..]`",
                 op_text(op)
             ),
             ITy::Named(core, ..) if user_item => {

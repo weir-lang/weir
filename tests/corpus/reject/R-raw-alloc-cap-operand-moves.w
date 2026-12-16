@@ -2,7 +2,7 @@
 // Decision 661: the capability is checked again once the operand is evaluated (R-Owner clause 2). The buffer is a field of `Store`, which is not `copy` (decision 4865). Object-liveness monitor.
 //~ ERROR R-Escape @16
 //~ UNCHECKED violation object-liveness
-handler Down(mut buf: &mut Bytes, mut top: usize) for Alloc {
+handler Down(mut buf: &mut Array[64] u8, mut top: usize) for Alloc {
     tail alloc(l: Layout) {
         self.top = self.top -% l.size;
         unsafe { mem_from_ptr(ptr_offset(bytes_storage(&mut *self.buf), self.top), l.size) }
@@ -11,10 +11,10 @@ handler Down(mut buf: &mut Bytes, mut top: usize) for Alloc {
     tail resize(m: &mut Mem[_], l: Layout) { () }
 }
 fn main() -> Int {
-    let b = Store { b: bytes_new(64) };
+    let b = Store { b: array_repeat(0u8, 64) };
     with o = Down(&mut b.b, 16usize) {
         let y = alloc_raw<u8>[o]({ let m = b; 8usize });
         1
     }
 }
-struct Store: forget { b: Bytes[64] }
+struct Store: forget { b: Array[64] u8 }

@@ -3,10 +3,10 @@
 //~ OUTCOME value 2
 use std::alloc::{FixedBuffer};
 use std::buf::{Buf, Buf::with_capacity as buf_new, Buf::push as buf_push, Buf::slice_checked as buf_slice, Buf::slice_mut_checked as buf_slice_mut};
-fn touch<o: region, b: region>(out: &mut Slice[o] i16, bank: &Slice[b] i16) -> usize { out.len +% bank.len }
+fn touch(out: &mut Slice i16, bank: &Slice i16) -> usize { out.len +% bank.len }
 fn main[pr: Process, p: Panic]() -> Int {
-    let bmem = bytes_new(256usize);
-    with pool = FixedBuffer[pr](&mut bmem, 0usize) {
+    let bmem = array_repeat(0u8, 256usize);
+    with pool = FixedBuffer[pr](array_view_mut(&mut bmem), 0usize) {
         let bank: Buf<i16>[pool] = buf_new<i16>[pool](4usize);
         let out: Buf<i16>[pool] = buf_new<i16>[pool](4usize);
         buf_push<i16>[pool](&mut bank, 7i16);

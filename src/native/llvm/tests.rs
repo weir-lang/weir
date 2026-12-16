@@ -29,7 +29,7 @@ enum Solo: forget copy { Only(u8, u16, u64) }
 enum Small: forget copy { Sa(u8), Sb(u16, u8, u8, u8), Sc }
 enum Odd: forget copy { Oa(Inner, u8), Ob(u32) }
 struct HoldSmall: forget copy { k: u8, a: Solo, b: u8, c: Small, d: u8, e: Odd }
-struct Arrs: forget copy { k: u8, a: Array[3] u16, b: Array[2] Simd[4] i32, c: u8, e: Array[0] i64, d: Array[2] Inner, f: u8 }
+struct Arrs: forget copy { k: u8, a: Array[3] u16, b: Array[2] Simd[4] i32, c: u8, e: Array[0] i64, d: Array[2] Inner, f: u8, g: Array[5] u8, h: u16 }
 effect Acc { tail op add(x: u16) -> u16; }
 handler Sum(tag: u8, mut total: u16) for Acc { tail add(x: u16) { self.total = self.total +% x; self.total } }
 fn main[al: Alloc]() -> i64 {
@@ -56,7 +56,7 @@ fn aligned() -> i64 {
     let e = HoldEnums { k: 1u8, a: if coin() { X(2u8) } else { Y(simd_splat<Simd[4] i32>(3i32)) }, b: 4u16, c: P(5u8, h.p), d: 6u8, e: S(7u8) };
     let x = match &e.a { X(a) => from<u8, i64>(*a), Y(v) => from<i32, i64>(simd_lane(*v, 3usize)), Z => 0i64 };
     let y = match &e.c { P(a, p) => from<u8, i64>(p.a), Q => 0i64 };
-    let ar = Arrs { k: 1u8, a: [2u16, 3u16, 4u16], b: array_repeat(simd_splat<Simd[4] i32>(5i32), 2usize), c: 6u8, e: array_repeat(7i64, 0usize), d: [Inner { tag: 8u8, w: 9u16, v: 10i32 }, Inner { tag: 11u8, w: 12u16, v: 13i32 }], f: 14u8 };
+    let ar = Arrs { k: 1u8, a: [2u16, 3u16, 4u16], b: array_repeat(simd_splat<Simd[4] i32>(5i32), 2usize), c: 6u8, e: array_repeat(7i64, 0usize), d: [Inner { tag: 8u8, w: 9u16, v: 10i32 }, Inner { tag: 11u8, w: 12u16, v: 13i32 }], f: 14u8, g: [15u8, 16u8, 17u8, 18u8, 19u8], h: 20u16 };
     let hs = HoldSmall { k: 1u8, a: Only(2u8, 3u16, 4u64), b: 5u8, c: if coin() { Sb(6u16, 7u8, 8u8, 9u8) } else { Sc }, d: 10u8, e: Oa(Inner { tag: 11u8, w: 12u16, v: 13i32 }, 14u8) };
     let z = match &hs.c { Sa(a) => from<u8, i64>(*a), Sb(a, b, c, d) => from<u16, i64>(*a) +% from<u8, i64>(*d), Sc => 0i64 };
     let o = match &hs.a { Only(a, b, c) => from<u16, i64>(*b) };
@@ -143,7 +143,7 @@ fn layouts_and_field_alignments_are_llvms() {
     }
     // The runtime-owned records are laid out as `Index::layout` states (`crate::layout`).
     use crate::syntax::{Mutability, Ty};
-    let view = Ty::Borrow(Mutability::Shared, Box::new(Ty::Bytes(None)), None);
+    let view = Ty::byte_view(Mutability::Shared);
     for (ty, s) in [
         (Ty::Mem("r".into()), LayoutId::MEM),
         (view, LayoutId::VIEW),

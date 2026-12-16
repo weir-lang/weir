@@ -106,7 +106,7 @@
     "op_connect" "op_openat" "op_close" "op_timeout" "op_now" "op_cwd" "op_preopen"
     "op_mkdirat" "op_removeat" "op_renameat" "op_size" "op_list" "op_getrandom" "op_sync" "op_realtime"
     "op_statat" "op_fstat" "op_readlinkat" "op_symlinkat" "op_shutdown" "op_sockname" "op_park_timeout"
-    "bytes_new" "bytes_len" "byte_at" "byte_set" "byte_get" "byte_put" "slice" "slice_mut"
+    "bytes_len" "byte_at" "byte_set" "byte_get" "byte_put" "slice" "slice_mut"
     "str_len" "str_byte" "str_bytes" "put_str" "put_bytes" "copy_bytes" "bytes_align_offset" "map_bytes" "load_be" "load_le"
     "store_be" "store_le" "str_load_be" "str_load_le" "atomic" "atomic_load" "atomic_store"
     "atomic_swap" "fetch_add" "fetch_sub" "fetch_and" "fetch_or" "fetch_xor" "fetch_max"
@@ -129,7 +129,7 @@
     "array_ref" "array_mut" "array_view" "array_view_mut" "variants" "fields" "type_name"
     "alloc_raw" "resize_raw" "realloc_raw" "ptr_offset" "ptr_align_offset" "ptr_tag"
     "ptr_tag_of" "ptr_null" "ptr_is_null" "ptr_from_addr" "ptr_read" "ptr_write" "ptr_ref" "ptr_mut"
-    "ptr_slice" "ptr_slice_mut" "slice_ptr" "slice_bytes" "slice_bytes_mut" "ptr_copy"
+    "ptr_slice" "ptr_slice_mut" "slice_ptr" "ptr_copy"
     "ptr_move" "free_raw" "destroy_raw" "bytes_storage" "mem_ptr" "mem_into_ptr" "mem_from_ptr"
     "layout_of" "layout_array" "layout_new" "char_from_u32_unchecked" "size_of" "align_of"))
 (call_expression
@@ -149,7 +149,7 @@
     "op_connect" "op_openat" "op_close" "op_timeout" "op_now" "op_cwd" "op_preopen"
     "op_mkdirat" "op_removeat" "op_renameat" "op_size" "op_list" "op_getrandom" "op_sync" "op_realtime"
     "op_statat" "op_fstat" "op_readlinkat" "op_symlinkat" "op_shutdown" "op_sockname" "op_park_timeout"
-    "bytes_new" "bytes_len" "byte_at" "byte_set" "byte_get" "byte_put" "slice" "slice_mut"
+    "bytes_len" "byte_at" "byte_set" "byte_get" "byte_put" "slice" "slice_mut"
     "str_len" "str_byte" "str_bytes" "put_str" "put_bytes" "copy_bytes" "bytes_align_offset" "map_bytes" "load_be" "load_le"
     "store_be" "store_le" "str_load_be" "str_load_le" "atomic" "atomic_load" "atomic_store"
     "atomic_swap" "fetch_add" "fetch_sub" "fetch_and" "fetch_or" "fetch_xor" "fetch_max"
@@ -172,7 +172,7 @@
     "array_ref" "array_mut" "array_view" "array_view_mut" "variants" "fields" "type_name"
     "alloc_raw" "resize_raw" "realloc_raw" "ptr_offset" "ptr_align_offset" "ptr_tag"
     "ptr_tag_of" "ptr_null" "ptr_is_null" "ptr_from_addr" "ptr_read" "ptr_write" "ptr_ref" "ptr_mut"
-    "ptr_slice" "ptr_slice_mut" "slice_ptr" "slice_bytes" "slice_bytes_mut" "ptr_copy"
+    "ptr_slice" "ptr_slice_mut" "slice_ptr" "ptr_copy"
     "ptr_move" "free_raw" "destroy_raw" "bytes_storage" "mem_ptr" "mem_into_ptr" "mem_from_ptr"
     "layout_of" "layout_array" "layout_new" "char_from_u32_unchecked" "size_of" "align_of"))
 (field_domain ["variants" "fields"] @function.builtin)

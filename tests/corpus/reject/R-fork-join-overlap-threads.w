@@ -1,6 +1,6 @@
 // corpus.md §5.W.10 R-fork-join-overlap-threads ❌ R-Loan, R-Spawn: two tasks forked into one scope write overlapping views
 use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::get as buf_get, Buf::slice_mut as buf_slice_mut};
-use std::slice::{get_mut as slice_ref_mut};
+use std::slice::{index_mut as slice_ref_mut};
 // --- shared setup ---
 effect Tasks {
     tail op open() -> Group;
@@ -62,7 +62,7 @@ handler Scope[t: Tasks portable migrates cross](g: Group) for Fork shared cross 
 //~ ERROR R-Loan @83
 //~ ERROR R-Spawn @83
 //~ UNCHECKED violation data-race
-fn fill(s: &mut Slice[_] Int, x: Int) -> Unit {
+fn fill(s: &mut Slice Int, x: Int) -> Unit {
     let i = 0usize;
     loop {
         if i < s.len {

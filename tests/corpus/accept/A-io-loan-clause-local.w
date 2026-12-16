@@ -5,19 +5,19 @@
 effect Dev {
     tail op waker() -> Waker;
     once op openat(w: Waker, flags: Int) -> Result<Fd, Int>;
-    once op write_at(w: Waker, c: &Fd, b: &Bytes, off: usize) -> Result<usize, Int>;
-    once op read_at(w: Waker, c: &Fd, b: &mut Bytes, off: usize) -> Result<usize, Int>;
+    once op write_at(w: Waker, c: &Fd, b: &Slice u8, off: usize) -> Result<usize, Int>;
+    once op read_at(w: Waker, c: &Fd, b: &mut Slice u8, off: usize) -> Result<usize, Int>;
     linear op close(w: Waker, fd: Fd) -> Result<Unit, Int>;
     tail op spawn(f: held fn() -> Unit) -> Unit;
 }
-handler Files[rx: Reactor, th: Threads](s: Slots[Unit, once], d: &Fd, p: &Bytes) for Dev shared strict cross {
+handler Files[rx: Reactor, th: Threads](s: Slots[Unit, once], d: &Fd, p: &Slice u8) for Dev shared strict cross {
     tail waker() { slot_new(self.s) }
     once openat(w: Waker, flags: Int) cont k { slot_submit[rx](self.s, w, k, op_openat(self.d, self.p, flags)) }
-    once write_at(w: Waker, c: &Fd, b: &Bytes, off: usize) cont k {
+    once write_at(w: Waker, c: &Fd, b: &Slice u8, off: usize) cont k {
         let b2 = b;
         slot_submit[rx](self.s, w, k, op_write_at(c, b2, off))
     }
-    once read_at(w: Waker, c: &Fd, b: &mut Bytes, off: usize) cont k {
+    once read_at(w: Waker, c: &Fd, b: &mut Slice u8, off: usize) cont k {
         let b2 = b;
         slot_submit[rx](self.s, w, k, op_read_at(c, b2, off))
     }
@@ -45,22 +45,22 @@ handler Files[rx: Reactor, th: Threads](s: Slots[Unit, once], d: &Fd, p: &Bytes)
 //~ EVERY value 0
 //~ TRACE seven
 fn main[rx: Reactor, th: Threads, al: Alloc, sy: Sys]() -> Int {
-    let p: Bytes[1] = bytes_new(1);
-    let named = byte_put(&mut p, 0, 102u8);
+    let p: Array[1] u8 = array_repeat(0u8, 1);
+    let named = byte_put(array_view_mut(&mut p), 0, 102u8);
     match sys_run[sy](op_cwd()) {
         Ok(d) => {
             let r = {
-                with ex = Files[rx, th](slots[al](), &d, &p) {
+                with ex = Files[rx, th](slots[al](), &d, array_view(&p)) {
                     ex.spawn(|| -> Unit {
                         match ex.openat(ex.waker(), 15) {
                             Ok(fd) => {
-                                let out = bytes_new(1);
-                                let ok = byte_put(&mut out, 0, 7u8);
-                                let w = ex.write_at(ex.waker(), &fd, &out, 0usize) on_abort { ex.close(ex.waker(), fd); () };
-                                let back = bytes_new(1);
-                                let r = ex.read_at(ex.waker(), &fd, &mut back, 0usize) on_abort { ex.close(ex.waker(), fd); () };
+                                let out = array_repeat(0u8, 1);
+                                let ok = byte_put(array_view_mut(&mut out), 0, 7u8);
+                                let w = ex.write_at(ex.waker(), &fd, array_view(&out), 0usize) on_abort { ex.close(ex.waker(), fd); () };
+                                let back = array_repeat(0u8, 1);
+                                let r = ex.read_at(ex.waker(), &fd, array_view_mut(&mut back), 0usize) on_abort { ex.close(ex.waker(), fd); () };
                                 ex.close(ex.waker(), fd);
-                                match byte_get(&back, 0) {
+                                match byte_get(array_view(&back), 0) {
                                     Some(x) => { if x == 7u8 { event("seven") } else { event("other") } },
                                     None => event("none"),
                                 }

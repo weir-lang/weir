@@ -15,11 +15,11 @@ use crate::syntax::{
     Span, StructDecl, Ty, TypeParam, VariantDecl,
 };
 
-/// Whether `t` is a `Bytes` buffer or a borrow of one.
-fn names_bytes(t: &Ty) -> bool {
+/// Whether `t` names a slice, which the kernel does not represent.
+fn names_slice(t: &Ty) -> bool {
     match t {
-        Ty::Bytes(_) => true,
-        Ty::Borrow(_, t, _) => names_bytes(t),
+        Ty::Slice(_) => true,
+        Ty::Borrow(_, t, _) => names_slice(t),
         _ => false,
     }
 }
@@ -321,10 +321,10 @@ impl<'p> W<'p> {
         // its kind and name, with no parameters and a `unit` result (the `Layout` and `Mem` types
         // stay outside), which keeps those programs' statements (`W2.rootOp`'s `unit` results).
         let bare = !user(*span) && allocator(name) && !self.allocators;
-        // A prelude op over bytes (`Stderr.write_bytes`) is left out: `Bytes` is outside the
+        // A prelude op over bytes (`Stderr.write_bytes`) is left out: `Slice` is outside the
         // fragment, so no exported program performs it, and the model's `Stderr` is `write`.
         let ops =
-            (ops.iter()).filter(|o| user(*span) || !o.params.iter().any(|p| names_bytes(&p.ty)));
+            (ops.iter()).filter(|o| user(*span) || !o.params.iter().any(|p| names_slice(&p.ty)));
         self.key("ops").list(ops, |w, op| {
             // `row`, `terminates` and `ensures` are gated in `program`.
             let OpDecl {

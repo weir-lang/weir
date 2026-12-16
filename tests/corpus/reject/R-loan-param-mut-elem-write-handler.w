@@ -3,7 +3,7 @@
 //~ ERROR R-Loan @13
 //~ ERROR R-Loan @14
 //~ UNCHECKED violation frozen-referent
-use std::slice::{get_mut as elem_mut};
+use std::slice::{index_mut as elem_mut};
 effect Pk { tail op poke() -> Unit; }
 handler Hp(mut h: &mut Int) for Pk { tail poke() { *self.h = 22 } }
 fn f(r: &mut Array[2] Int) -> Int {

@@ -107,7 +107,7 @@ impl Index<'_> {
             }
             // Through a region or raw pointer, a view or a handle, it holds the instances
             // there, never destroys them.
-            Ty::RRef(_, t) | Ty::Ptr(_, t) | Ty::Slice(_, t) | Ty::Gen(_, t) => {
+            Ty::RRef(_, t) | Ty::Ptr(_, t) | Ty::Slice(t) | Ty::Gen(_, t) => {
                 self.shape_in(t, At { owned: false, ..at }, out, seen)
             }
             Ty::Mutex(t) => self.shape_in(

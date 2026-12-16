@@ -366,8 +366,8 @@ handler Two[th: Threads, o: Stdout, i: Stdin]() for Go shared cross {
     tail go() {
         par[th] k in 0..3 {
             if k == 2 {
-                let b: Bytes[8] = bytes_new(8);
-                let r = i.read(&mut b);
+                let b: Array[8] u8 = array_repeat(0u8, 8);
+                let r = i.read(array_view_mut(&mut b));
                 ()
             } else {
                 loop { o.write("0123456789012345678901234567890123456789012345678901234567890123\n"); () }

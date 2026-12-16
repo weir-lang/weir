@@ -301,6 +301,8 @@ impl<'p> Checker<'p> {
                     let view = self.view_len(ctx, flow, init);
                     let id = self.declare(ctx, flow, name, t, closure, *span);
                     ctx.locals[id].callback = callback;
+                    ctx.locals[id].exposed =
+                        init_info.exposed && !self.live.stored(init.id.item, name);
                     ctx.bind_fact(flow, id, fact);
                     flow.bind_result_bounds(id, bounds);
                     ctx.bind_picked(flow, id, picked);
@@ -376,6 +378,7 @@ impl<'p> Checker<'p> {
             value_gets,
             owner,
             cond,
+            exposed,
             ..
         } = tail;
         let cond = cond.filter(|_| bare).map(|c| match c {
@@ -409,6 +412,7 @@ impl<'p> Checker<'p> {
             owner,
             cond,
             lent: None,
+            exposed,
         }
     }
 

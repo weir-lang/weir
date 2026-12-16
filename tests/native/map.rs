@@ -406,7 +406,7 @@ fn fills(dir: &Dir) -> Result<Unit, ErrorKind> with Fs, Stdin, Stdout, Alloc {
     let a = dir.map(b"a")?;
     let big: Buf<u8> = Buf::new();
     let page = [1u8; 4096];
-    for _ in 0..51200 { big.extend_from_bytes(&page) };
+    for _ in 0..51200 { big.extend_from_slice(&page) };
     dir.write_all(b"ready", b"")?;
     let line: Buf<u8> = Buf::new();
     let _ = read_line(&mut line);

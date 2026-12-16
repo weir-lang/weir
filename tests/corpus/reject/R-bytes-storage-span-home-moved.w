@@ -7,8 +7,8 @@
 //~ ERROR R-Par @33
 //~ ERROR R-Escape @34
 use std::alloc::{bump_alloc};
-struct W: forget { b: Bytes[64] }
-handler Off(mut buf: &mut Bytes, mut used: usize) for Alloc {
+struct W: forget { b: Array[64] u8 }
+handler Off(mut buf: &mut Slice u8, mut used: usize) for Alloc {
     tail alloc(l: Layout) {
         let base = unsafe { bytes_storage(&mut *self.buf) };
         unsafe { mem_from_ptr(bump_alloc(base, &mut self.used, &l), l.size) }
@@ -17,15 +17,15 @@ handler Off(mut buf: &mut Bytes, mut used: usize) for Alloc {
     tail resize(m: &mut Mem[_], l: Layout) { () }
 }
 fn main[p: Panic, th: Threads]() -> Int {
-    let w = W { b: bytes_new(64) };
-    let s = slice_mut[p](&mut w.b, 0, 64);
+    let w = W { b: array_repeat(0u8, 64) };
+    let s = slice_mut[p](array_view_mut(&mut w.b), 0, 64);
     let r = atomic(0usize);
     let q = atomic(0usize);
     match w { W(b) => {
         par[th] i in 0..2 {
             atomic_load(&q, Relaxed);
             if i == 0 {
-                let t = slice[p](&b, 0, 1);
+                let t = slice[p](array_view(&b), 0, 1);
                 atomic_load(&q, Relaxed);
                 ()
             } else {

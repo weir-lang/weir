@@ -4,14 +4,14 @@
 effect Disk {
     tail op waker() -> Waker;
     once op cwd(w: Waker) -> Result<Fd, Int>;
-    once op open(w: Waker, dir: &Fd, path: &Bytes, flags: Int) -> Result<Fd, Int>;
-    once op write(w: Waker, f: &Fd, b: &Bytes, off: usize) -> Result<usize, Int>;
-    once op read(w: Waker, f: &Fd, b: &mut Bytes, off: usize) -> Result<usize, Int>;
+    once op open(w: Waker, dir: &Fd, path: &Slice u8, flags: Int) -> Result<Fd, Int>;
+    once op write(w: Waker, f: &Fd, b: &Slice u8, off: usize) -> Result<usize, Int>;
+    once op read(w: Waker, f: &Fd, b: &mut Slice u8, off: usize) -> Result<usize, Int>;
     once op sync(w: Waker, f: &Fd) -> Result<Unit, Int>;
     once op size(w: Waker, f: &Fd) -> Result<usize, Int>;
-    once op rename(w: Waker, dir: &Fd, from: &Bytes, to: &Bytes) -> Result<Unit, Int>;
-    once op remove(w: Waker, dir: &Fd, path: &Bytes) -> Result<Unit, Int>;
-    once op mkdir(w: Waker, dir: &Fd, path: &Bytes) -> Result<Unit, Int>;
+    once op rename(w: Waker, dir: &Fd, from: &Slice u8, to: &Slice u8) -> Result<Unit, Int>;
+    once op remove(w: Waker, dir: &Fd, path: &Slice u8) -> Result<Unit, Int>;
+    once op mkdir(w: Waker, dir: &Fd, path: &Slice u8) -> Result<Unit, Int>;
     linear op close(w: Waker, fd: Fd) -> Result<Unit, Int>;
     tail op enter(l: Int) -> Int;
 }
@@ -19,14 +19,14 @@ handler Tree[lb: Loopback](s: Slots[Unit, once]) for Disk shared strict cross {
     tail waker() { slot_new(self.s) }
     tail enter(l: Int) { slot_label(self.s, l) }
     once cwd(w: Waker) cont k { slot_submit[lb](self.s, w, k, op_cwd()) }
-    once open(w: Waker, dir: &Fd, path: &Bytes, flags: Int) cont k { slot_submit[lb](self.s, w, k, op_openat(dir, path, flags)) }
-    once write(w: Waker, f: &Fd, b: &Bytes, off: usize) cont k { slot_submit[lb](self.s, w, k, op_write_at(f, b, off)) }
-    once read(w: Waker, f: &Fd, b: &mut Bytes, off: usize) cont k { slot_submit[lb](self.s, w, k, op_read_at(f, b, off)) }
+    once open(w: Waker, dir: &Fd, path: &Slice u8, flags: Int) cont k { slot_submit[lb](self.s, w, k, op_openat(dir, path, flags)) }
+    once write(w: Waker, f: &Fd, b: &Slice u8, off: usize) cont k { slot_submit[lb](self.s, w, k, op_write_at(f, b, off)) }
+    once read(w: Waker, f: &Fd, b: &mut Slice u8, off: usize) cont k { slot_submit[lb](self.s, w, k, op_read_at(f, b, off)) }
     once sync(w: Waker, f: &Fd) cont k { slot_submit[lb](self.s, w, k, op_sync(f)) }
     once size(w: Waker, f: &Fd) cont k { slot_submit[lb](self.s, w, k, op_size(f)) }
-    once rename(w: Waker, dir: &Fd, from: &Bytes, to: &Bytes) cont k { slot_submit[lb](self.s, w, k, op_renameat(dir, from, to)) }
-    once remove(w: Waker, dir: &Fd, path: &Bytes) cont k { slot_submit[lb](self.s, w, k, op_removeat(dir, path)) }
-    once mkdir(w: Waker, dir: &Fd, path: &Bytes) cont k { slot_submit[lb](self.s, w, k, op_mkdirat(dir, path)) }
+    once rename(w: Waker, dir: &Fd, from: &Slice u8, to: &Slice u8) cont k { slot_submit[lb](self.s, w, k, op_renameat(dir, from, to)) }
+    once remove(w: Waker, dir: &Fd, path: &Slice u8) cont k { slot_submit[lb](self.s, w, k, op_removeat(dir, path)) }
+    once mkdir(w: Waker, dir: &Fd, path: &Slice u8) cont k { slot_submit[lb](self.s, w, k, op_mkdirat(dir, path)) }
     linear close(w: Waker, fd: Fd) cont k { slot_submit[lb](self.s, w, k, op_close(fd)) }
     finally {
         loop {
@@ -48,7 +48,7 @@ fn check(got: Int, want: Int, ok: Str) -> Unit {
     if got == want { event(ok) } else { event("wrong") }
 }
 // The length of `path` beneath `d`, -1 when it is absent.
-fn len[t: Disk](d: &Fd, path: &Bytes) -> Int {
+fn len[t: Disk](d: &Fd, path: &Slice u8) -> Int {
     match t.open(t.waker(), d, path, 1) {
         Ok(f) => {
             let n = t.size(t.waker(), &f) on_abort { t.close(t.waker(), f); () };
@@ -59,7 +59,7 @@ fn len[t: Disk](d: &Fd, path: &Bytes) -> Int {
     }
 }
 // Makes `path` beneath `d` holding `b`, closed, so its bytes are synced.
-fn make[t: Disk](d: &Fd, path: &Bytes, b: &Bytes) -> Unit {
+fn make[t: Disk](d: &Fd, path: &Slice u8, b: &Slice u8) -> Unit {
     match t.open(t.waker(), d, path, 7) {
         Ok(f) => {
             t.write(t.waker(), &f, b, 0usize) on_abort { t.close(t.waker(), f); () };
@@ -73,32 +73,32 @@ fn make[t: Disk](d: &Fd, path: &Bytes, b: &Bytes) -> Unit {
 //~ OUTCOME value 0
 //~ TRACE A's name alone, A's name settled, n gone, m there, B's name left
 fn main[lb: Loopback, al: Alloc, p: Panic]() -> Int {
-    let pd: Bytes[1] = bytes_new(1);
-    put_str[p](&mut pd, 0, "p");
-    let qd: Bytes[1] = bytes_new(1);
-    put_str[p](&mut qd, 0, "q");
-    let n: Bytes[3] = bytes_new(3);
-    put_str[p](&mut n, 0, "p/n");
-    let m: Bytes[3] = bytes_new(3);
-    put_str[p](&mut m, 0, "q/m");
-    let z: Bytes[1] = bytes_new(1);
-    put_str[p](&mut z, 0, "z");
+    let pd: Array[1] u8 = array_repeat(0u8, 1);
+    put_str[p](array_view_mut(&mut pd), 0, "p");
+    let qd: Array[1] u8 = array_repeat(0u8, 1);
+    put_str[p](array_view_mut(&mut qd), 0, "q");
+    let n: Array[3] u8 = array_repeat(0u8, 3);
+    put_str[p](array_view_mut(&mut n), 0, "p/n");
+    let m: Array[3] u8 = array_repeat(0u8, 3);
+    put_str[p](array_view_mut(&mut m), 0, "q/m");
+    let z: Array[1] u8 = array_repeat(0u8, 1);
+    put_str[p](array_view_mut(&mut z), 0, "z");
     let out = atomic(1);
     with t = Tree[lb](slots[al]()) {
         match t.cwd(t.waker()) {
             Ok(d) => {
-                t.mkdir(t.waker(), &d, &pd) on_abort { t.close(t.waker(), d); () };
-                t.mkdir(t.waker(), &d, &qd) on_abort { t.close(t.waker(), d); () };
+                t.mkdir(t.waker(), &d, array_view(&pd)) on_abort { t.close(t.waker(), d); () };
+                t.mkdir(t.waker(), &d, array_view(&qd)) on_abort { t.close(t.waker(), d); () };
                 t.sync(t.waker(), &d) on_abort { t.close(t.waker(), d); () };
                 let old = t.enter(1);
-                make[t](&d, &n, &z) on_abort { t.close(t.waker(), d); () };
+                make[t](&d, array_view(&n), array_view(&z)) on_abort { t.close(t.waker(), d); () };
                 let one = t.enter(2);
-                make[t](&d, &m, &z) on_abort { t.close(t.waker(), d); () };
+                make[t](&d, array_view(&m), array_view(&z)) on_abort { t.close(t.waker(), d); () };
                 let two = t.enter(old);
                 check(disk_unsynced[lb](1), 2, "A's name alone");
                 check(disk_settle[lb](1, 0), 0, "A's name settled");
-                check(len[t](&d, &n), 0 -% 1, "n gone") on_abort { t.close(t.waker(), d); () };
-                check(len[t](&d, &m), 1, "m there") on_abort { t.close(t.waker(), d); () };
+                check(len[t](&d, array_view(&n)), 0 -% 1, "n gone") on_abort { t.close(t.waker(), d); () };
+                check(len[t](&d, array_view(&m)), 1, "m there") on_abort { t.close(t.waker(), d); () };
                 check(disk_unsynced[lb](2), 2, "B's name left");
                 t.close(t.waker(), d);
                 atomic_store(&out, 0, SeqCst)

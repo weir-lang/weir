@@ -297,7 +297,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
                 let [m, detail] = args else {
                     return Err(outside("`panic_detail` without its two operands", span));
                 };
-                let view = Ty::Borrow(Mutability::Shared, Box::new(Ty::Bytes(None)), None);
+                let view = Ty::byte_view(Mutability::Shared);
                 let Some(m) = self.lower_expr(m, Some(&Ty::Str))? else {
                     return Ok(Lowered::of(None, Ty::Never));
                 };
@@ -369,7 +369,6 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             Builtin::SysTry => self.lower_sys_try(args, span),
             Builtin::SysRunIn => self.lower_sys_run_in(args, span),
             Builtin::Device(op) => Err(outside(format_args!("`{}`", op.name()), span)),
-            Builtin::BytesNew => self.lower_bytes_new(args, span),
             Builtin::Bytes(op) => self.lower_bytes_builtin(op, caps, args, span),
             Builtin::Word(op) => self.lower_word_builtin(op, targs, caps, args, span),
         }

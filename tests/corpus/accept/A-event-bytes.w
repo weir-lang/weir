@@ -3,14 +3,14 @@
 //~ OUTCOME value 0
 //~ TRACE hi, a�, done
 fn main[p: Panic]() -> Int {
-    let b: Bytes[2] = bytes_new(2);
-    byte_set[p](&mut b, 0, 104u8);
-    byte_set[p](&mut b, 1, 105u8);
-    event(&b);
-    let c: Bytes[2] = bytes_new(2);
-    byte_set[p](&mut c, 0, 97u8);
-    byte_set[p](&mut c, 1, 255u8);
-    event(slice[p](&c, 0, 2));
+    let b: Array[2] u8 = array_repeat(0u8, 2);
+    byte_set[p](array_view_mut(&mut b), 0, 104u8);
+    byte_set[p](array_view_mut(&mut b), 1, 105u8);
+    event(array_view(&b));
+    let c: Array[2] u8 = array_repeat(0u8, 2);
+    byte_set[p](array_view_mut(&mut c), 0, 97u8);
+    byte_set[p](array_view_mut(&mut c), 1, 255u8);
+    event(slice[p](array_view(&c), 0, 2));
     event("done");
     0
 }

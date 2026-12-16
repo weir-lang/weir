@@ -3,7 +3,7 @@
 //~ OUTCOME value 0
 //~ TRACE a, chunk, b, chunk, chunk, chunk
 use std::alloc::{bump_alloc};
-handler Rec(mut buf: &mut Bytes, mut used: usize) for Alloc {
+handler Rec(mut buf: &mut Slice u8, mut used: usize) for Alloc {
     tail alloc(l: Layout) {
         event("chunk");
         unsafe { mem_from_ptr(bump_alloc(bytes_storage(&mut *self.buf), &mut self.used, &l), l.size) }
@@ -21,8 +21,8 @@ fn smalls[c: Alloc](n: Int) -> usize {
     if n == 0 { 0usize } else { take[c](8usize) +% smalls[c](n -% 1) }
 }
 fn main() -> usize {
-    let buf = bytes_new(65536);
-    with h = Rec(&mut buf, 0usize) {
+    let buf = array_repeat(0u8, 65536);
+    with h = Rec(array_view_mut(&mut buf), 0usize) {
         let a = arena[h]();
         let x = with a {
             event("a");

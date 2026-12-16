@@ -1,7 +1,7 @@
 // `weir bind --sym strnlen,memchr string.h`'s raw layer, refined by ABI class (W-Link) and given
-// models: `strnlen`'s pointer and length are one `&Bytes` view, and `memchr`'s result, null when
+// models: `strnlen`'s pointer and length are one `&Slice u8` view, and `memchr`'s result, null when
 // the byte is not in the first `n`, an `Option`. `weir bind --check` passes it against string.h.
-extern "C" fn strnlen(string: &Bytes) -> usize with {} link "strnlen" {
+extern "C" fn strnlen(string: &Slice u8) -> usize with {} link "strnlen" {
     let n = bytes_len(string);
     let i = 0usize;
     loop {
@@ -13,13 +13,13 @@ extern "C" fn strnlen(string: &Bytes) -> usize with {} link "strnlen" {
         }
     }
 }
-extern "C" fn memchr(s: &Bytes[16], c: i32, n: usize) -> Option<Ptr[foreign] u8> with {} link "memchr" {
+extern "C" fn memchr(s: &Array[16] u8, c: i32, n: usize) -> Option<Ptr[foreign] u8> with {} link "memchr" {
     let i = 0usize;
     loop {
         if i >= n {
             break None<Ptr[foreign] u8>
         } else {
-            let b = match byte_get(s, i) { Some(v) => v, None => 0u8 };
+            let b = match byte_get(array_view(s), i) { Some(v) => v, None => 0u8 };
             if from<u8, i32>(b) == c {
                 break Some<Ptr[foreign] u8>(ptr_from_addr<u8>(i +% 1usize))
             } else {
@@ -29,7 +29,7 @@ extern "C" fn memchr(s: &Bytes[16], c: i32, n: usize) -> Option<Ptr[foreign] u8>
     }
 }
 // Where `c` first is in `b`: the least `n` whose prefix `memchr` finds it in, else 16.
-fn index_of(b: &Bytes[16], c: i32) -> Int {
+fn index_of(b: &Array[16] u8, c: i32) -> Int {
     let n = 1usize;
     loop {
         if n > 16usize {
@@ -41,7 +41,7 @@ fn index_of(b: &Bytes[16], c: i32) -> Int {
     }
 }
 // Copies the bytes of `s` into `b` from 0, as many as fit.
-fn fill(b: &mut Bytes, s: Str) -> Unit {
+fn fill(b: &mut Slice u8, s: Str) -> Unit {
     let src = str_bytes(s);
     let i = 0usize;
     loop {
@@ -56,13 +56,13 @@ fn fill(b: &mut Bytes, s: Str) -> Unit {
     }
 }
 fn main() -> Int {
-    let b: Bytes[16] = bytes_new(16);
-    fill(&mut b, "weir binds C");
-    let q: Bytes[4] = bytes_new(4);
-    fill(&mut q, "weir binds C");
+    let b: Array[16] u8 = array_repeat(0u8, 16);
+    fill(array_view_mut(&mut b), "weir binds C");
+    let q: Array[4] u8 = array_repeat(0u8, 4);
+    fill(array_view_mut(&mut q), "weir binds C");
     event("strnlen");
-    let whole = wrap<usize, Int>(strnlen(&b));
-    let short = wrap<usize, Int>(strnlen(&q));
+    let whole = wrap<usize, Int>(strnlen(array_view(&b)));
+    let short = wrap<usize, Int>(strnlen(array_view(&q)));
     event("memchr");
     let space = index_of(&b, 32i32);
     let cap = index_of(&b, 67i32);

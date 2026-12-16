@@ -1,6 +1,6 @@
 // A 16-byte tag-group probe (`simd.rs`): the lanes of `s[i .. i + 16]` equal to `h`, as bits.
 use std::buf::{Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::slice_mut as buf_slice_mut};
-fn probe(s: &Slice[_] u8, i: usize, h: u8) -> u64 {
+fn probe(s: &Slice u8, i: usize, h: u8) -> u64 {
     if 16usize <= s.len {
         if i <= sub_proved(s.len, 16usize) {
             mask_bits(simd_eq(simd_load<Simd[16] u8>(s, i), simd_splat<Simd[16] u8>(h)))

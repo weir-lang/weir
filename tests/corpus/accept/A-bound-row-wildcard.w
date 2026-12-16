@@ -14,8 +14,8 @@ pub fn relay[al: Alloc terminates row {names any ground {halt}}](acc: &mut Int) 
 pub fn note[l: Log row {names except {Stdout} ground {}}](x: Int) -> Unit { l.log(x) }
 fn main[p: Process, s: Signal]() -> Int {
     let a: Int = 1;
-    let buf = bytes_new(64);
-    with fb = FixedBuffer[p](&mut buf, 0usize) { relay[fb](&mut a) };
+    let buf = array_repeat(0u8, 64);
+    with fb = FixedBuffer[p](array_view_mut(&mut buf), 0usize) { relay[fb](&mut a) };
     with t = Tally[s] { note[t](a) };
     a
 }

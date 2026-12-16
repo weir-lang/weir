@@ -2,7 +2,7 @@
 // R-Spawn clause 15 rejects the pair statically; the run is defined (the source is read first), so no monitor is violated. Static only.
 //~ ERROR R-Loan @6
 fn main[p: Panic]() -> Int {
-    let b: Bytes[8] = bytes_new(8);
-    copy_bytes[p](slice_mut[p](&mut b, 0, 4), slice[p](&b, 4, 8));
+    let b: Array[8] u8 = array_repeat(0u8, 8);
+    copy_bytes[p](slice_mut[p](array_view_mut(&mut b), 0, 4), slice[p](array_view(&b), 4, 8));
     1
 }

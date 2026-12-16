@@ -3,7 +3,7 @@
 //~ OUTCOME value 1
 use std::buf::{Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::slice_mut as buf_slice_mut};
 effect E { tail op poke() -> usize; }
-handler H<r: region>(s: &mut Slice[r] Int) for E { tail poke() { self.s.len } }
+handler H(s: &mut Slice Int) for E { tail poke() { self.s.len } }
 fn main[a: Alloc, f: Free]() -> usize {
     let v = buf_with_capacity<Int>[a](4usize);
     buf_push<Int>[a](&mut v, 3);

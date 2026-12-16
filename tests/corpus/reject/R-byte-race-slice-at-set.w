@@ -6,9 +6,9 @@ effect E { tail op get() -> Int; }
 handler C[th: Threads, p: Panic] for E shared cross {
     tail get() { 0 }
     finally {
-        let b: Bytes[8] = bytes_new(8);
+        let b: Array[8] u8 = array_repeat(0u8, 8);
         par[th] i in 0..2 {
-            if i == 0 { byte_set[p](&mut b, 3, 1u8) } else { let x = byte_at[p](slice[p](&b, 2, 6), 1); () }
+            if i == 0 { byte_set[p](array_view_mut(&mut b), 3, 1u8) } else { let x = byte_at[p](slice[p](array_view(&b), 2, 6), 1); () }
         }
     }
 }

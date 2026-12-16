@@ -131,8 +131,7 @@ impl<'p> Checker<'p> {
                 layers += 1;
                 inner = t;
             }
-            let sized = matches!(inner, Ty::Slice(..) | Ty::Bytes(None))
-                || (layers == 0 && *inner == Ty::Str);
+            let sized = matches!(inner, Ty::Slice(..)) || (layers == 0 && *inner == Ty::Str);
             if sized && matches!(&s, Step::Field(f) if &**f == "len") {
                 p.deref |= layers > 1;
                 p.path.push(Step::Len);
@@ -205,7 +204,7 @@ impl<'p> Checker<'p> {
         }
     }
 
-    /// `let` of byte view or `Str` local `id` to a value of length `len` (`len_fact` of its
+    /// `let` of view or `Str` local `id` to a value of length `len` (`len_fact` of its
     /// initialiser): its `len` term is that value, or positive for a reflected name
     /// (R-OverflowFact clause 2), so `let s = b"ab";` proves `s[1]` and `let s =
     /// v.name.as_bytes();` proves `s[0]`.
@@ -216,12 +215,9 @@ impl<'p> Checker<'p> {
         id: usize,
         len: Option<LenFact>,
     ) {
-        let Some(len) = len.filter(|_| {
-            matches!(
-                strip_borrows(ctx.locals[id].ty()),
-                Ty::Bytes(None) | Ty::Str
-            )
-        }) else {
+        let Some(len) =
+            len.filter(|_| matches!(strip_borrows(ctx.locals[id].ty()), Ty::Slice(..) | Ty::Str))
+        else {
             return;
         };
         let (p, ty) = ctx.local_path(id);
@@ -1866,8 +1862,8 @@ impl<'p> Checker<'p> {
             out.push(here.clone());
             return;
         }
-        // A slice's, byte view's or `Str`'s length is a term (`extend_path`).
-        if matches!(ty, Ty::Slice(..) | Ty::Bytes(None) | Ty::Str) {
+        // A slice's or `Str`'s length is a term (`extend_path`).
+        if matches!(ty, Ty::Slice(..) | Ty::Str) {
             here.push("len".into());
             out.push(here.clone());
             here.pop();
@@ -2972,10 +2968,10 @@ impl<'p> Checker<'p> {
     }
 
     /// The length `e` has, or the one of what it borrows (`&v`, `v`): a `Str` literal's or
-    /// `const`'s, a byte string's or `&Bytes` `const`'s, a `Bytes[n]`'s or an `Array[n] T`'s is the constant,
+    /// `const`'s, a byte string's or a byte view `const`'s, an `Array[n] T`'s is the constant,
     /// wherever the place is (through a box or a borrow too), and so is an array view's
-    /// (`view_len`); `str_bytes(s)`'s is `s`'s, a `len` field (a `Buf`'s, a slice's, a byte
-    /// view's or a `Str`'s) its term.
+    /// (`view_len`); `str_bytes(s)`'s is `s`'s, a `len` field (a `Buf`'s, a slice's or a
+    /// `Str`'s) its term.
     pub(super) fn len_term(&self, ctx: &Ctx, flow: &Flow, e: &Expr) -> Option<Affine> {
         let place = match &e.kind {
             ExprKind::Str(s) => return Some(Affine::constant(s.len() as i128)),
@@ -2998,7 +2994,7 @@ impl<'p> Checker<'p> {
             _ => e,
         };
         if let Some(p) = self.pure_place(ctx, place)
-            && let Ty::Bytes(Some(n)) | Ty::Array(n, _) = strip_borrows(&p.ty)
+            && let Ty::Array(n, _) = strip_borrows(&p.ty)
         {
             return n.value().map(|n| Affine::constant(i128::from(n)));
         }

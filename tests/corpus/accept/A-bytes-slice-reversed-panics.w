@@ -3,7 +3,7 @@
 //~ OUTCOME halt "slice out of bounds"
 //~ TRACE fatal:slice out of bounds
 fn main[p: Panic]() -> Int {
-    let b: Bytes[4] = bytes_new(4);
-    let s = slice[p](&b, 3, 2);
+    let b: Array[4] u8 = array_repeat(0u8, 4);
+    let s = slice[p](array_view(&b), 3, 2);
     1
 }

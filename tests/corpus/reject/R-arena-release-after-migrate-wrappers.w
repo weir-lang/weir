@@ -8,8 +8,8 @@
 use std::alloc::{bump_alloc};
 fn mk[c: Alloc]() -> Arena { arena[c]() }
 extern "C" fn blk(n: Int) -> Int { with mv = WorkStealing {
-    let al_buf = bytes_new(4096);
-    with al = Bump(&mut al_buf, 0usize) {
+    let al_buf = array_repeat(0u8, 4096);
+    with al = Bump(array_view_mut(&mut al_buf), 0usize) {
         let a = { arena[al]() };
         with a { let r = rc[a.alloc](5); destroy r; };
         hop[mv]();
@@ -17,8 +17,8 @@ extern "C" fn blk(n: Int) -> Int { with mv = WorkStealing {
     }
 } }
 extern "C" fn br(n: Int) -> Int { with mv = WorkStealing {
-    let al_buf = bytes_new(4096);
-    with al = Bump(&mut al_buf, 0usize) {
+    let al_buf = array_repeat(0u8, 4096);
+    with al = Bump(array_view_mut(&mut al_buf), 0usize) {
         let a = if n > 0 { arena[al]() } else { arena[al]() };
         with a { let r = rc[a.alloc](5); destroy r; };
         hop[mv]();
@@ -26,8 +26,8 @@ extern "C" fn br(n: Int) -> Int { with mv = WorkStealing {
     }
 } }
 extern "C" fn call(n: Int) -> Int { with mv = WorkStealing {
-    let al_buf = bytes_new(4096);
-    with al = Bump(&mut al_buf, 0usize) {
+    let al_buf = array_repeat(0u8, 4096);
+    with al = Bump(array_view_mut(&mut al_buf), 0usize) {
         let a = mk[al]();
         with a { let r = rc[a.alloc](5); destroy r; };
         hop[mv]();
@@ -35,8 +35,8 @@ extern "C" fn call(n: Int) -> Int { with mv = WorkStealing {
     }
 } }
 extern "C" fn held(n: Int) -> Int { with mv = WorkStealing {
-    let al_buf = bytes_new(4096);
-    with al = Bump(&mut al_buf, 0usize) {
+    let al_buf = array_repeat(0u8, 4096);
+    with al = Bump(array_view_mut(&mut al_buf), 0usize) {
         let a = arena[al]();
         with a { let r = rc[a.alloc](5); destroy r; };
         let m = mutex(a);
@@ -46,4 +46,4 @@ extern "C" fn held(n: Int) -> Int { with mv = WorkStealing {
 } }
 fn hop[mv: Io]() -> Unit { shield { mv.readable() } }
 fn main() -> Int { blk(1) +% br(1) +% call(1) +% held(1) }
-handler Bump(mut buf: &mut Bytes, mut used: usize) for Alloc { tail alloc(l: Layout) { unsafe { mem_from_ptr(bump_alloc(bytes_storage(&mut *self.buf), &mut self.used, &l), l.size) } } tail free(p: Mem[_]) { discard p } tail resize(p: &mut Mem[_], l: Layout) { () } }
+handler Bump(mut buf: &mut Slice u8, mut used: usize) for Alloc { tail alloc(l: Layout) { unsafe { mem_from_ptr(bump_alloc(bytes_storage(&mut *self.buf), &mut self.used, &l), l.size) } } tail free(p: Mem[_]) { discard p } tail resize(p: &mut Mem[_], l: Layout) { () } }

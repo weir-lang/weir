@@ -201,7 +201,7 @@ Annotations:
 
 **R-tracked-peer-borrow-store** ❌ R-RegionRef: `n.peer = &*b` hands a tracked value a borrow of a peer allocated after it, whose glue `destroy t` runs first (decision 12630)
 
-**R-tracked-peer-bytes-store** ❌ R-RegionRef: R-tracked-peer-borrow-store with a byte view of the younger peer's `Bytes[2]` field, `slice(&(*b).d, 0, 2)` (decision 12630)
+**R-tracked-peer-bytes-store** ❌ R-RegionRef: R-tracked-peer-borrow-store with a byte view of the younger peer's `Array[2] u8` field, `slice(array_view(&(*b).d), 0, 2)` (decision 12630)
 
 **R-tracked-peer-closure-store** ❌ R-RegionRef: R-tracked-peer-borrow-store with the store made by a closure that captures both handles (decision 12630)
 
@@ -3182,13 +3182,13 @@ A `cargo mutants` run over `src/check/*.rs` and `src/interp.rs` against the corp
 
 `just mutants-diff 35b20a4` over the work package of decisions 387–394 left survivors. Those that change a verdict, a rule, a monitor or a run outcome are pinned below; output-only ones are excluded in `.cargo/mutants.toml`.
 
-**A-bytes-len-at-max** ✅ a `Bytes[n]` at the largest literal length, 1048576, is built and passed by reference (value 1)
+**A-bytes-len-at-max** ✅ a `Array[n] u8` at the largest literal length, 1048576, is built and passed by reference (value 1)
 
-**R-bytes-len-over-max** ❌ W-Type: `bytes_new` takes a literal length from 0 to 1048576, so 1048577 is refused
+**R-bytes-len-over-max** ❌ W-Type: `array_repeat` takes a literal length from 0 to 1048576, so 1048577 is refused
 
-**R-bytes-type-over-max** ❌ W-Type: a `Bytes[n]` type's length is at most 1048576, so `Bytes[1048577]` is refused
+**R-bytes-type-over-max** ❌ W-Type: a `Array[n] u8` type's length is at most 1048576, so `Array[1048577] u8` is refused
 
-**R-bytes-unsize-non-bytes** ❌ W-Type: a `&Bytes` parameter takes only a borrow of a byte buffer, so a `&Int` argument is refused
+**R-bytes-unsize-non-bytes** ❌ W-Type: a `&Slice u8` parameter takes only a borrow of a byte buffer, so a `&Int` argument is refused
 
 **A-framealloc-held-closure-cap** ✅ a closure with its own capability parameter performs a held op on it: that inner closure is no frame edge (value 7)
 
@@ -3548,7 +3548,7 @@ A `cargo mutants` run over `src/check/*.rs` and `src/interp.rs` against the corp
 
 **R-raw-mutex-held** ❌ W-Type: an unrelated `let`; unchecked, a heap raw allocation holding a `Mutex[D]` is never freed, and the `D` inside must be destroyed (raw monitor)
 
-**A-raw-ptr-mut-bytes** ✅ `ptr_mut` of a raw slot holding `Bytes[2]` is a `&mut Bytes` a byte write takes; `ptr_ref` reads it back
+**A-raw-ptr-mut-bytes** ✅ `ptr_mut` of a raw slot holding `Array[2] u8` is a `&mut Slice u8` a byte write takes; `ptr_ref` reads it back
 
 **R-rc-handle-after-release** ❌ R-Escape: `destroy[] b` after `destroy t` uses a handle into the released region; unchecked, the release ran the cell's glue and the handle finds it destroyed (object-liveness)
 
@@ -3574,7 +3574,7 @@ A `cargo mutants` run over `src/check/*.rs` and `src/interp.rs` against the corp
 
 **R-sig-origin-whole-of-borrow** ❌ R-Escape: `-> &{v} Pair` given `&p` borrows `p` itself
 
-**R-slice-shared-byte-put** ❌ W-Type: `slice` of a `&mut Bytes` is a shared view, so `byte_put` through it is refused; run unchecked, the interpreter refuses the write
+**R-slice-shared-byte-put** ❌ W-Type: `slice` of a `&mut Slice u8` is a shared view, so `byte_put` through it is refused; run unchecked, the interpreter refuses the write
 
 **R-slot-submit-op-result-type** ❌ W-Type: `slot_submit` of `op_listen`, whose completion is `Result<Fd, Int>`, in the clause of an op returning `Result<Int, Int>`
 
@@ -3710,7 +3710,7 @@ A `cargo mutants` run over `src/check/*.rs` and `src/interp.rs` against the corp
 
 **R-byte-race-slice-put-str-bytes** ❌ R-Par: one branch `put_bytes` into byte 3 of a buffer the branches share while the other `put_str`s into it through a `slice_mut` at offset 2; unchecked, the byte race is caught
 
-**A-bytes-fuel-per-8192** ✅ zeroing a `Bytes` pays one fuel unit per whole 8192 bytes, so 130 buffers of 8191 bytes cost no fuel beyond their steps
+**A-bytes-fuel-per-8192** ✅ zeroing a byte array pays one fuel unit per whole 8192 bytes, so 130 buffers of 8191 bytes cost no fuel beyond their steps
 
 **R-forget-bytes-slice-stale** ❌ R-Escape: a `slice` of `w.b` read after `forget w`; unchecked, the forgotten struct's bytes ended with it
 
@@ -3894,9 +3894,9 @@ A `cargo mutants` run over `src/check/*.rs` and `src/interp.rs` against the corp
 
 **R-op-result-boxed-lends-state** ❌ R-HandOut, R-Loan: an op returning a box of a struct whose field is `&A` may lend a handler state holding an `A`; the clause does, and a perform that writes the state while the result is held is R-Loan
 
-**R-op-result-bytes-lends-buf-state** ❌ R-Loan: an op returning `&Bytes` may lend a handler state holding a `Buf`, whose data is raw storage, so a perform that writes the state while the result is held is R-Loan
+**R-op-result-bytes-lends-buf-state** ❌ R-Loan: an op returning `&Slice u8` may lend a handler state holding a `Buf`, whose data is raw storage, so a perform that writes the state while the result is held is R-Loan
 
-**A-op-result-bytes-no-state-loan** ✅ R-Loan: an op returning `&Bytes` lends no state of a handler whose fields hold an `A` and the `&Bytes`: raw storage matches only raw storage, so a perform that writes the state while the result is held is no loan conflict (value 4)
+**A-op-result-bytes-no-state-loan** ✅ R-Loan: an op returning `&Slice u8` lends no state of a handler whose fields hold an `A` and the `&Slice u8`: raw storage matches only raw storage, so a perform that writes the state while the result is held is no loan conflict (value 4)
 
 **R-op-result-generic-field-lends-state** ❌ R-HandOut, R-Loan: an op of a generic handler returning `&Int` may lend its state when a field's type is the type parameter, so a perform that writes the state while the result is held is R-Loan
 
@@ -3962,7 +3962,7 @@ Package and `.iface` survivors are pinned in `tests/cli.rs` (`package_declared_e
 
 #### K.52 Mutation survivors of the advrev2 redesign (`interp/raw.rs`, `drop.rs`, `sched.rs`, `region.rs`, `bytes.rs`)
 
-**A-alloc-bytes-storage-byte-kept** ✅ R-UnsafeScope: an allocator over `Bytes` writes a byte of its block, reads it back at its next `alloc`, takes the one-past-the-end address, and aligns its bump
+**A-alloc-bytes-storage-byte-kept** ✅ R-UnsafeScope: an allocator over byte array writes a byte of its block, reads it back at its next `alloc`, takes the one-past-the-end address, and aligns its bump
 
 **R-arena-struct-holds-heap-box** ❌ R-RegionRef: a struct stored in an arena owns a heap box, which the arena's release never frees
 
@@ -4738,7 +4738,7 @@ A literal with a capability parameter of an effect no root handler serves has a 
 
 **R-destroy-glue-reach-realtime** ❌ R-Residual: `destroy` of a struct whose drop loops or calls an extern without a row puts `diverge` or `foreign` in a `realtime` row
 
-**A-layout-owner-budget-view-fields** ✅ R-DropRow: a boxed struct's `alloc` is handed native's layout of a pool owner (40), an arena owner (48), a `&Bytes` view (16) and a thin borrow (8) (trace `alloc, 40, free, alloc, 48, free, alloc, 16, free, alloc, 8, free`)
+**A-layout-owner-budget-view-fields** ✅ R-DropRow: a boxed struct's `alloc` is handed native's layout of a pool owner (40), an arena owner (48), a `&Slice u8` view (16) and a thin borrow (8) (trace `alloc, 40, free, alloc, 48, free, alloc, 16, free, alloc, 8, free`)
 
 **R-mutex-arena-released-after-backing** ❌ R-Escape: a `Mutex` holding an arena owner is released at its scope end through a backing whose `with` has ended
 
@@ -4838,7 +4838,7 @@ A literal with a capability parameter of an effect no root handler serves has a 
 
 #### K.148 `bytes_storage` makes storage only of bytes that live as long as the instance, and lends their field (decision 1280)
 
-**R-bytes-storage-clause-local** ❌ R-Store: an allocator's `alloc` makes storage of a `Bytes` local to the clause, which ends with it while the arena keeps a chunk of it
+**R-bytes-storage-clause-local** ❌ R-Store: an allocator's `alloc` makes storage of a byte array local to the clause, which ends with it while the arena keeps a chunk of it
 
 **R-bytes-storage-lent-field-written** ❌ R-Loan, R-Loan: R-bytes-storage-state-replaced's write through `replace` in `alloc` and through a helper's `&mut` in `free`, each replacing the bytes a chunk is on
 
@@ -4846,7 +4846,7 @@ A literal with a capability parameter of an effect no root handler serves has a 
 
 **A-bytes-storage-own-state** ✅ R-Loan: an allocator over a buffer of its own state (a fixed-buffer allocator) makes `&mut self.buf` storage in every `alloc` and reads the field elsewhere; nothing writes it
 
-**R-bytes-storage-referent-passed** ❌ R-Loan: R-bytes-storage-referent-replaced with the field's `&mut` value handed to a helper, `put(self.buf, bytes_new(4096))`, that assigns through it
+**R-bytes-storage-referent-passed** ❌ R-Loan: R-bytes-storage-referent-replaced with the field's `&mut` value handed to a helper, `put(self.buf, array_repeat(0u8, 4096))`, that assigns through it
 
 **R-bytes-storage-referent-replaced** ❌ R-Loan: the corpus's `Bump` assigns `*self.buf` after making its bytes storage, dropping the caller's buffer the arena's chunk is on
 
@@ -5557,7 +5557,7 @@ The survivors of `just deep c44e5395`'s mutants-diff that change a verdict: arra
 
 The fact fragment's (R-OverflowFact, R-EntryFact; decisions 4431, 4432, 4550): which side of a sum or difference each operand bound gives, the type's range an operation operand lies within and a call's result does not, a bound naming the local an assignment replaces, and the forms that keep a value or a length of the fragment (a block's tail, a `Str` `const`, an array literal argument, a view in a block).
 
-**A-mut-gate-array-borrow-access** ✅ R-Array: `array_mut(&mut a, i)` is a writing borrow of the element, which `byte_set` writes through, and `array_view_mut(&mut a)` a writing view, which `slice_bytes_mut` takes
+**A-mut-gate-array-borrow-access** ✅ R-Array: `array_mut(&mut a, i)` is a writing borrow of the element, which `byte_set` writes through, and `array_view_mut(&mut a)` a writing byte view, which `byte_set` writes through
 
 **A-mut-gate-array-lit-fresh-owner** ✅ R-ContCapture: A-handler-struct-fresh with the handler's field an `Array[1] S`: an array literal whose elements start empty starts empty (value 0)
 
@@ -5691,7 +5691,7 @@ The fact fragment's (R-OverflowFact, R-EntryFact; decisions 4431, 4432, 4550): w
 
 **A-mut-gate-region-owner-unnamed** ✅ R-Escape clause 5: a heap `Buf<i16>` handed `&mut` beside a pool `Buf` to a region-polymorphic function gains no owner of `pool`: no part of its type can hold `pool`'s storage without naming it, so it is used past the `with` that ends `pool` (R-Store clause 10; decisions 4270, 9530; value 0)
 
-**R-mut-gate-slice-bytes-of-mut** ❌ W-Type: `slice_bytes` of a `&mut Slice[r] u8` (it takes a `&Slice[r] u8`); unchecked, the view it makes is shared still, so a byte write through it is ill-formed
+**R-mut-gate-slice-bytes-of-mut** ❌ W-Type: a shared reborrow `&*s` of a `&mut Slice u8` is a `&Slice u8`; unchecked, the view it makes is shared still, so a byte write through it is ill-formed
 
 **A-mut-gate-slot-kill-other-label-inflight** ✅ R-Device clause 14 on the root's `Loopback`: ending label 7 asks to cancel only the ops in flight under it, so the label-0 server's `accept`, in flight when the body ends label 7, completes once the body connects (adds 1): 1, one outcome
 
@@ -5841,7 +5841,7 @@ The survivors of the mutation pass every `src/` line since `refs/weir/mutated` s
 
 **A-frozen-handle-held-mut-read-through-handle** ✅ value 1: a local written, then lent `&mut` into an `Rc`'s payload and read through the handle; a walk that enters a handle from no frozen zone carries no stamp
 
-**R-frozen-span-home-struct-read-whole** ❌ R-Loan: a byte stored through a span of a struct's `Bytes` field while a shared borrow of the struct is live, then the struct copied whole through it; the store writes the span's home, so every object it lies in is written
+**R-frozen-span-home-struct-read-whole** ❌ R-Loan: a byte stored through a span of a struct's byte array field while a shared borrow of the struct is live, then the struct copied whole through it; the store writes the span's home, so every object it lies in is written
 
 **A-io-label-at-conn-off-loopback** ✅ R-Device clause 14: the connecting half of a connection `sys_run` made, off the loopback network, carries label -1, which `slot_label_at[lb](self.s, i, true)` answers for a loopback `send` on its accepted peer
 
@@ -5913,7 +5913,7 @@ The survivors of the mutation pass every `src/` line since `refs/weir/mutated` s
 
 The survivors of the landing pass over frozen-referent's views, moved homes and `dyn` calls (decisions 7100–7102; mutants.land/5fbef268-6c20c780.txt) that change a run outcome: what a use of a raw view whole checks (`view_stamp`), what a pointer read past a handle freezes (`ptr_past`), and which objects a store through a span whose home was taken apart stamps (`M::set_home`, `M::home`).
 
-**R-frozen-box-home-replaced-read-old** ❌ R-Loan: a byte stored through a span of a boxed struct's `b.s.b` after `replace` took `b.s` out to `old`, under a shared borrow of `old`, then `*w` reborrowed; the store stamps the struct that still holds the `Bytes`, wherever it now lives
+**R-frozen-box-home-replaced-read-old** ❌ R-Loan: a byte stored through a span of a boxed struct's `b.s.b` after `replace` took `b.s` out to `old`, under a shared borrow of `old`, then `*w` reborrowed; the store stamps the struct that still holds the byte array, wherever it now lives
 
 **A-frozen-raw-view-other-slot-written** ✅ value 3: a shared view of slots 0 and 1 of a raw allocation read after slot 3, outside its range, was written; a use of a view whole checks the slots in its range, not the whole allocation
 
@@ -6069,7 +6069,7 @@ A fourth review (two code reviews, an interpreter review and an adversarial pass
 
 **A-loop-borrow-backedge** ✅ R-Escape
 
-**R-loop-closure-warm-loan** ❌ R-Loan: a closure's inner loop, checked again in the outer loop's second pass from its previous fixpoint, where `s` holds the loan `&mut b`, still sees `b = bytes_new(4)` end that loan
+**R-loop-closure-warm-loan** ❌ R-Loan: a closure's inner loop, checked again in the outer loop's second pass from its previous fixpoint, where `s` holds the loan `&mut b`, still sees `b = array_repeat(0u8, 4)` end that loan
 
 **R-loop-closure-warm-loan-ill-typed** ❌ R-Loan, R-Escape, W-Type: the mutant that found R-loop-closure-warm-loan, where `r = &mut x` stores a borrow in an `Int` local
 
@@ -8641,7 +8641,7 @@ The cases of systems.md §8.7 and §5.7, the verdict changes R-SharedState force
 
 **A-io-recv-after-close** ✅ A recv on a connection whose peer has closed with nothing queued returns Ok(0)
 
-**R-io-recv-into-int** ❌ W-Type: a device buffer is a `Bytes`, so `op_recv` refuses a `&mut Int` operand (decision 389)
+**R-io-recv-into-int** ❌ W-Type: a device buffer is a byte array, so `op_recv` refuses a `&mut Int` operand (decision 389)
 
 **A-io-recv-loan** ✅ A task `recv`s into a frame-local `let b = 0` through `&mut b`; the device's write is the value on every path
 
@@ -8705,7 +8705,7 @@ The cases of systems.md §8.7 and §5.7, the verdict changes R-SharedState force
 
 **A-io-timers-before-sleeper-tie** ✅ R-Device clause 10, §4 device clock: with every thread blocked beside a sleeper, the device completes timers of equal deadline due before it oldest first: two 30 ns timers complete in submission order, both before a 100 ns sleeper wakes
 
-**A-io-unsized-send-mut** ✅ An unsized `&mut Bytes` reborrows as the `&Bytes` operand of `op_send`, at `slot_submit` in a clause and at `sys_run`, as at a call argument (R-Bytes)
+**A-io-unsized-send-mut** ✅ An unsized `&mut Slice u8` reborrows as the `&Slice u8` operand of `op_send`, at `slot_submit` in a clause and at `sys_run`, as at a call argument (R-Bytes)
 
 **R-io-use-after-close** ❌ R-Linear, R-Escape, W-Move: an `Fd` is used by `accept` after `close` consumed it; the unchecked run's object-liveness monitor catches the moved read first
 
@@ -8731,7 +8731,7 @@ The cases of systems.md §8.7 and §5.7, the verdict changes R-SharedState force
 
 **A-slot-labels** ✅ A table's labels end a group of tasks (R-Device clause 14): the body takes label 7 (`slot_label`) and spawns two tasks, which take it; one parks under a key, the other yields. Ending label 7 (`slot_kill`) readies the parked one, and the scheduler cancels each continuation it takes whose label was ended (`slot_killed`): the parked task's `on_abort` adds 10, and the yielded task never adds its 1000. A task of label 0 parked under another key is woken and adds 1: 11, one outcome
 
-**R-sys-getrandom-scope** ❌ R-Sys, R-Device, W-Type, W-Arity: `op_getrandom` is `sys_run`'s operand under the root's `Sys` only, so no entropy is ambient (R-NoAmbient): another effect's capability does not run it, it does not stand alone as a value, `sys_try` does not take it (it never would block), its one operand is a `&mut Bytes` the device writes, not a shared borrow or an integer, and it takes exactly one; the unchecked run halts ill-formed at the shared borrow it would write through
+**R-sys-getrandom-scope** ❌ R-Sys, R-Device, W-Type, W-Arity: `op_getrandom` is `sys_run`'s operand under the root's `Sys` only, so no entropy is ambient (R-NoAmbient): another effect's capability does not run it, it does not stand alone as a value, `sys_try` does not take it (it never would block), its one operand is a `&mut Slice u8` the device writes, not a shared borrow or an integer, and it takes exactly one; the unchecked run halts ill-formed at the shared borrow it would write through
 
 **A-sys-getrandom-stream** ✅ R-Sys clause 2, R-Device clause 9: `sys_run[sy](op_getrandom(&mut b))` fills every byte of `b` from the device's entropy and answers `Unit`; the simulated device's stream (core.md §4 "Device entropy") starts afresh each run and on each path and does not depend on how it is split, so draws of 3, 0 and 5 bytes are SplitMix64's first output, least significant byte first, and a draw of 8 its second
 
@@ -9305,15 +9305,15 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **A-frozen-bytes-stored-before-borrow** ✅ value 14: a word stored through `&mut b`, then read through a reborrow of it and through `&b`, both taken after the store
 
-**R-frozen-bytes-written-under-borrow** ❌ R-Loan: a byte of a `Bytes` local written through `&mut b` while a shared borrow of `b` is live; bytes are no handle, so they are frozen
+**R-frozen-bytes-written-under-borrow** ❌ R-Loan: a byte of a byte array local written through `&mut b` while a shared borrow of `b` is live; bytes are no handle, so they are frozen
 
 **A-frozen-dyn-call-replaced-before-borrow** ✅ value 9: R-frozen-dyn-call-through-borrow with the borrow taken after `replace`; a call through it meets no write after its stamp
 
 **R-frozen-dyn-call-through-borrow** ❌ R-Loan: a `dyn` box called through a shared borrow after `replace` wrote the box; a call through a borrow is a use of it
 
-**R-frozen-home-moved-read-whole** ❌ R-Escape: a byte stored through a span of `h.s.b` after `h` moved to `g` under a shared borrow of `g`, then `(*w).s` copied whole; the store finds the span's home gone and stamps the objects that still hold the `Bytes` in place
+**R-frozen-home-moved-read-whole** ❌ R-Escape: a byte stored through a span of `h.s.b` after `h` moved to `g` under a shared borrow of `g`, then `(*w).s` copied whole; the store finds the span's home gone and stamps the objects that still hold the byte array in place
 
-**A-frozen-home-moved-written-before-borrow** ✅ value 7: R-frozen-home-moved-read-whole with the shared borrow of `g` taken after the store; the store stamps the objects that hold the `Bytes` now, before the borrow
+**A-frozen-home-moved-written-before-borrow** ✅ value 7: R-frozen-home-moved-read-whole with the shared borrow of `g` taken after the store; the store stamps the objects that hold the byte array now, before the borrow
 
 **A-frozen-pool-node-written** ✅ value 6: a shared borrow of the local holding a `Gen` handle, read through to the pool node after the node is written through the handle; a pool node past a handle is no frozen referent
 
@@ -9349,7 +9349,7 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **R-frozen-span-read-after-write** ❌ R-Loan: a shared byte span of `b` used after a byte of `b` was written through `&mut b`; a span reads its object, so it is frozen
 
-**R-frozen-span-store-under-borrow** ❌ R-Loan: a byte stored through a `slice_mut` span of `b` while a shared borrow of `b` is live; a store through a span writes the place holding its `Bytes`
+**R-frozen-span-store-under-borrow** ❌ R-Loan: a byte stored through a `slice_mut` span of `b` while a shared borrow of `b` is live; a store through a span writes the place holding its byte array
 
 **R-frozen-state-borrow-ordered-against-entry** ❌ R-HandOut, R-Par, W-Type, R-Loan: two `par` branches share a handler instance `h`; branch 0 takes `p = h.peek()`, `&*self.r` made in the clause, while branch 1 enters `tick` and then writes `x` through `w = h.get()`; after the join, `*p` reads
 
@@ -9765,7 +9765,7 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **A-loan-handed-shared-holder** ✅ value 3: R-loan-handed-mut-field's neighbour, a value reaching `q`'s `&mut n` only through a shared borrow, with no glue, handed on by value: nothing it reaches is written, so `w = &q` stays live across the call
 
-**R-loan-handle-bytes-view-call** ❌ R-Loan: an `&mut Bytes` view of a byte array handed to a call beside a borrow of one of its bytes (hole 6581, found by its hunt)
+**R-loan-handle-bytes-view-call** ❌ R-Loan: an `&mut Slice u8` view of a byte array handed to a call beside a borrow of one of its bytes (hole 6581, found by its hunt)
 
 **R-loan-handle-copy-self-result-read** ❌ W-Type: R-loan-handle-copy-self-result-written with `*q` read instead of written: `s = &*(*self.h).r` is held while `self.h` is handed to `get`
 
@@ -9829,7 +9829,7 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **R-loan-handle-rc-callee** ❌ R-Loan, W-Type: a call given a shared borrow of an `Rc` whose payload holds `&mut n` writes `n`, ending a shared loan of `n` live across it (hole 6581)
 
-**R-loan-handle-rc-callee-getrandom** ❌ W-Type: a callee given `h: &Rc[heap] S2` hands the payload's `&mut n` to `op_getrandom`, which writes the bytes, then borrows them again through `h` (R-Loan clause 15 at a device op's `&mut Bytes` operand, decision 7195)
+**R-loan-handle-rc-callee-getrandom** ❌ W-Type: a callee given `h: &Rc[heap] S2` hands the payload's `&mut n` to `op_getrandom`, which writes the bytes, then borrows them again through `h` (R-Loan clause 15 at a device op's `&mut Slice u8` operand, decision 7195)
 
 **R-loan-handle-rc-callee-holder-write** ❌ W-Type: a callee given `h: &Rc[heap] S2` writes through the `&mut n` the payload holds, then reads through `h` (hole 6724, found by review)
 
@@ -9871,7 +9871,7 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **R-loan-handle-simd-view-whole** ❌ R-Loan: `simd_store` through an `&mut` view ends a shared loan of the whole array the view borrows (hole 6581)
 
-**R-loan-handle-store-le** ❌ R-Loan: `store_le` through an `&mut Bytes` ends a shared loan of the bytes live across it (hole 6581)
+**R-loan-handle-store-le** ❌ R-Loan: `store_le` through an `&mut Slice u8` ends a shared loan of the bytes live across it (hole 6581)
 
 **A-loan-handle-store-le-read-before** ✅ value 7: R-loan-handle-store-le's neighbour, a shared reborrow of the bytes through `m`, read before `store_le` writes through `m`
 
@@ -10141,7 +10141,7 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **R-loan-received-handle-copy-shared-shared** ❌ W-Type: an `&mut` copied out of the payload of an `Rc` a function receives behind two shared borrows, `& &Rc[heap] S2`, is written, then read through the parameter (hole 7312, found by the lent route matrix's rows `n-param-*-wq-use`)
 
-**R-loan-received-handle-copy-store-le** ❌ W-Type: a closure handed to a callee copies the `&mut` an `&Rc[heap] S2` parameter's payload holds, to a `Bytes[8]`, and stores through the copy with `store_le(&mut *q, 0, 5u32)`; the function loads through the parameter after (hole 7330; base and master accepted it)
+**R-loan-received-handle-copy-store-le** ❌ W-Type: a closure handed to a callee copies the `&mut` an `&Rc[heap] S2` parameter's payload holds, to a `Array[8] u8`, and stores through the copy with `store_le(&mut *q, 0, 5u32)`; the function loads through the parameter after (hole 7330; base and master accepted it)
 
 **R-loan-received-handle-copy-struct** ❌ W-Type: an `&mut` read out of a received `Gen` node's payload is stored in a struct and written through its field, then read through the parameter (hole 7299)
 
@@ -10151,7 +10151,7 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **R-loan-received-handle-op-callback** ❌ W-Type: a clause receiving a by-value `SR { h: &Rc[heap] S2 }` hands an op a callback writing through `(*x.h).r`, then reads it (hole 7250)
 
-**R-loan-received-handle-store-le** ❌ W-Type: `store_le` writes through the `&mut Bytes` an `&Rc[heap] V` parameter's payload holds, spelled through the handle (`(*w).v`), and the function loads through the parameter after (found by mutation: `write_through_operand` → `()` survived, decision 7333)
+**R-loan-received-handle-store-le** ❌ W-Type: `store_le` writes through the `&mut Slice u8` an `&Rc[heap] V` parameter's payload holds, spelled through the handle (`(*w).v`), and the function loads through the parameter after (found by mutation: `write_through_operand` → `()` survived, decision 7333)
 
 **R-loan-received-lock-payload-exit** ❌ W-Type: a `with_lock` callback writes through the `&mut` the `Rc` its mutex's payload borrows holds; `main` reads through `rb` after (decision 7263)
 
@@ -10259,7 +10259,7 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **R-loan-state-frozen-field-handle-replace** ❌ W-Type: R-loan-state-frozen-field-handle-callee with the copy as `replace`'s operand, `replace((*self.h).r, 5)` (hole, decision 7369)
 
-**R-loan-state-frozen-field-handle-store** ❌ W-Type: a `Bytes[8]` payload, `store_le((*self.h).r, 0, 5u32)` through a non-`mut` state field `h: &Rc[heap] S2`, then `load_le` through it (hole, decision 7369)
+**R-loan-state-frozen-field-handle-store** ❌ W-Type: a `Array[8] u8` payload, `store_le((*self.h).r, 0, 5u32)` through a non-`mut` state field `h: &Rc[heap] S2`, then `load_le` through it (hole, decision 7369)
 
 **R-loan-state-frozen-field-handle-write** ❌ R-SharedState, W-Type: a tail clause writes through the `&mut` an `Rc` payload holds, reached through a state field `h: &Rc[heap] S2` not declared `mut`, then reads it; the write is R-SharedState's by the declaration and W-Type's, the `&mut` read-only past the handle (found by mutation: `borrow_target`'s `self_field` guard, decision 7335; R-Loan from decision 7369 until decision 7770)
 
@@ -10297,7 +10297,7 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **R-loan-two-phase-nested-call** ❌ R-Loan: `f(&mut a, g(&mut h, &mut b), k(&a))`: the inner call `g` takes its operands, so `&mut b`, which `g` stores in `h`, is two-phase no longer and `&b` after the call ends it; the outer call's `&mut a` stays two-phase while `f` checks its operands, so `k(&a)` ends nothing (R-Loan clauses 14, 16; decisions 7344, 7386)
 
-**R-loan-two-phase-op-list-buffer** ❌ R-Loan: `op_list(&d, &mut b, { w = &b; 0usize })`, a device op's `&mut Bytes` buffer: the two-phase operand `&mut b` lets the offset operand take `w = &b`; the device writes through argument 2, which ends `w`'s loan, and `load_le(w, …)` uses it (R-Loan clauses 14, 15; R-Sys clause 3; decision 7776)
+**R-loan-two-phase-op-list-buffer** ❌ R-Loan: `op_list(&d, &mut b, { w = &b; 0usize })`, a device op's `&mut Slice u8` buffer: the two-phase operand `&mut b` lets the offset operand take `w = &b`; the device writes through argument 2, which ends `w`'s loan, and `load_le(w, …)` uses it (R-Loan clauses 14, 15; R-Sys clause 3; decision 7776)
 
 **R-loan-two-phase-op-list-field** ❌ R-Loan: `op_list(&d, &mut s.b, { w = &s.b; 0usize })`, a device op's buffer in a struct field: the two-phase operand `&mut s.b` lets the offset operand take `w = &s.b`; the device writes through argument 2, which ends `w`'s loan, and `load_le(w, …)` uses it (R-Loan clauses 14, 15; R-Sys clause 3; decision 7776)
 
@@ -10347,11 +10347,11 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **R-loan-two-phase-store-le-let-mut** ❌ R-Loan: `store_le[p](m, 0usize, { w = &*m; 7u32 })` with `m = &mut b`: the reborrow `w = &*m` in the value operand comes after the use of `m` as argument 1, so that use ends nothing; the store then writes through `m`, which ends `w`'s loan, and `load_le(w, …)` uses it (R-Loan clause 15; decision 7776)
 
-**R-loan-two-phase-store-le-param-reborrow** ❌ R-Loan: `store_le[p](&mut *q, 0usize, { w = &*q; 7u32 })` through a parameter `q: &mut Bytes[4]`: the reborrow operand `&mut *q` is two-phase while the value operand takes `w = &*q`; the store writes through argument 1, which ends `w`'s loan, and `load_le(w, …)` uses it (R-Loan clauses 14, 15; decision 7776)
+**R-loan-two-phase-store-le-param-reborrow** ❌ R-Loan: `store_le[p](&mut *q, 0usize, { w = &*q; 7u32 })` through a parameter `q: &mut Array[4] u8`: the reborrow operand `&mut *q` is two-phase while the value operand takes `w = &*q`; the store writes through argument 1, which ends `w`'s loan, and `load_le(w, …)` uses it (R-Loan clauses 14, 15; decision 7776)
 
 **A-loan-two-phase-store-le-repointed** ✅ value 0: R-loan-two-phase-store-le-later-operand's neighbour, `w` re-pointed at `c` after the store, so the loan the store ends is dead (decision 7776)
 
-**R-loan-two-phase-store-le-view** ❌ R-Loan: `store_le[p](v, 0usize, { w = &*v; 7u32 })` with `v = slice_mut[p](&mut b, 0, 4)`, a `&mut Bytes` view: the reborrow `w = &*v` in the value operand comes after the use of `v`; the store writes through the view, which ends `w`'s loan, and `load_le[p](w, …)` uses it (R-Loan clause 15; decision 7776)
+**R-loan-two-phase-store-le-view** ❌ R-Loan: `store_le[p](v, 0usize, { w = &*v; 7u32 })` with `v = slice_mut[p](&mut b, 0, 4)`, a `&mut Slice u8` view: the reborrow `w = &*v` in the value operand comes after the use of `v`; the store writes through the view, which ends `w`'s loan, and `load_le[p](w, …)` uses it (R-Loan clause 15; decision 7776)
 
 **R-state-lend-across-suspension-box** ❌ R-HandOut, R-Loan: the result of `c.peek()` is held across another handler's `y.wait()`, then `c.poke()` replaces the box, then the result is read
 
@@ -10500,6 +10500,10 @@ Each `R-loan-shared-ends-mut-*` case is one route of the round's LoanAudit holes
 **R-handle-mut-loan-shared-reborrow-rc-in-rc-replace** ❌ W-Type: R-loan-shared-ends-mut-rc-in-rc-replace's former neighbour, the shared borrow a reborrow through the `&mut`, read before the write (decision 7200), which nothing observes: rejected all the same
 
 **R-handle-mut-loan-shared-reborrow-rc-mut-rc** ❌ W-Type: R-loan-shared-ends-mut-rc-mut-rc's former neighbour, the shared borrow a reborrow through the `&mut`, read before the write (decision 7200), which nothing observes: rejected all the same
+
+**A-loan-array-view-activation** ✅ R-Loan × R-Footprint: a callee writes through an array view after a later argument reads a shared borrow of the same array (decision 14974)
+
+**R-loan-array-view-activation** ❌ R-Loan: `array_view_mut` reserves the array until the call, but a shared view of that array passed to the same call is still live at activation (decision 14974)
 
 **A-loan-behind-in-loop-held-outer** ✅ value 0: a `loop` body re-points `rb`, declared before it, at `&*b`, the payload of an `Rc` that holds an `&mut`; `rb` is read after the loop (decision 7338)
 
@@ -10665,7 +10669,7 @@ Each `R-loan-shared-ends-mut-*` case is one route of the round's LoanAudit holes
 
 **A-loan-shared-direct-callback-block** ✅ value 5: R-loan-shared-ends-mut-callback-block's neighbour, the place read directly after the write (decision 7200)
 
-**R-loan-shared-ends-mut-byte-set-block** ❌ R-Loan: `byte_set[p]({ m }, …)`: the `&mut Bytes` handed to `byte_set` through a block: `w = &b`, taken while `m` holds `&mut b`, ends that `&mut` (clause 14), so every later use of `m` uses an ended loan (hole H1, decision 7195; decisions 7180, 7200)
+**R-loan-shared-ends-mut-byte-set-block** ❌ R-Loan: `byte_set[p]({ m }, …)`: the `&mut Slice u8` handed to `byte_set` through a block: `w = &b`, taken while `m` holds `&mut b`, ends that `&mut` (clause 14), so every later use of `m` uses an ended loan (hole H1, decision 7195; decisions 7180, 7200)
 
 **R-loan-shared-ends-mut-call-block** ❌ R-Loan: `set({ m })`: the `&mut` handed to a call through a block: `w = &n`, taken while `m` holds `&mut n`, ends that `&mut` (clause 14), so every later use of `m` uses an ended loan (hole H1, decision 7195; decisions 7180, 7200)
 
@@ -10679,9 +10683,9 @@ Each `R-loan-shared-ends-mut-*` case is one route of the round's LoanAudit holes
 
 **R-loan-shared-ends-mut-dyn-block** ❌ R-Loan: `d({ m })`: the `&mut` handed to a `dyn` box through a block: `w = &n`, taken while `m` holds `&mut n`, ends that `&mut` (clause 14), so every later use of `m` uses an ended loan (hole H1, decision 7195; decisions 7180, 7200)
 
-**R-loan-shared-ends-mut-getrandom-field** ❌ R-Loan: `sys_run[sy](op_getrandom(h.m))`: a device op's `&mut Bytes` buffer held in a struct field: `w = &b`, taken while `h.m` holds `&mut b`, ends that `&mut` (clause 14), so handing `h.m` to the device op uses an ended loan (hole H5, decision 7195; decisions 7180, 7200)
+**R-loan-shared-ends-mut-getrandom-field** ❌ R-Loan: `sys_run[sy](op_getrandom(h.m))`: a device op's `&mut Slice u8` buffer held in a struct field: `w = &b`, taken while `h.m` holds `&mut b`, ends that `&mut` (clause 14), so handing `h.m` to the device op uses an ended loan (hole H5, decision 7195; decisions 7180, 7200)
 
-**R-loan-shared-ends-mut-getrandom-local** ❌ R-Loan: `sys_run[sy](op_getrandom(m))`: a device op's `&mut Bytes` buffer, `m` a local: `w = &b`, taken while `m` holds `&mut b`, ends that `&mut` (clause 14), so every later use of `m` uses an ended loan (hole H5, decision 7195; decisions 7180, 7200)
+**R-loan-shared-ends-mut-getrandom-local** ❌ R-Loan: `sys_run[sy](op_getrandom(m))`: a device op's `&mut Slice u8` buffer, `m` a local: `w = &b`, taken while `m` holds `&mut b`, ends that `&mut` (clause 14), so every later use of `m` uses an ended loan (hole H5, decision 7195; decisions 7180, 7200)
 
 **R-loan-shared-ends-mut-holder-call-field** ❌ R-Loan: `set(s.m); *s.a`: the holder's `&mut` field handed to a call: `w = &n`, taken while `m` holds `&mut n`, ends that `&mut` (clause 14), so every later use of `m` uses an ended loan (hole H2, decision 7194; decisions 7180, 7200)
 
@@ -10715,9 +10719,9 @@ Each `R-loan-shared-ends-mut-*` case is one route of the round's LoanAudit holes
 
 **R-loan-shared-ends-mut-simd-store-block** ❌ R-Loan: `simd_store[p]({ v }, …)` of `v = array_view_mut(&mut arr)`: an `&mut` view handed to `simd_store` through a block: `w = &arr`, taken while the view `v` holds `&mut arr`, ends it (clause 14), so `{ v }` uses an ended loan (hole H1, decision 7195; decisions 7180, 7200)
 
-**R-loan-shared-ends-mut-store-le-block** ❌ R-Loan: `store_le<u32>[p]({ m }, …)`: the `&mut Bytes` handed to a store built-in through a block: `w = &b`, taken while `m` holds `&mut b`, ends that `&mut` (clause 14), so every later use of `m` uses an ended loan (hole H1, decision 7195; decisions 7180, 7200)
+**R-loan-shared-ends-mut-store-le-block** ❌ R-Loan: `store_le<u32>[p]({ m }, …)`: the `&mut Slice u8` handed to a store built-in through a block: `w = &b`, taken while `m` holds `&mut b`, ends that `&mut` (clause 14), so every later use of `m` uses an ended loan (hole H1, decision 7195; decisions 7180, 7200)
 
-**R-loan-shared-ends-mut-store-le-if** ❌ R-Loan: `store_le<u32>[p](if c { m } else { m }, …)`: the `&mut Bytes` handed to a store built-in through an `if`: `w = &b`, taken while `m` holds `&mut b`, ends that `&mut` (clause 14), so every later use of `m` uses an ended loan (hole H1, decision 7195; decisions 7180, 7200)
+**R-loan-shared-ends-mut-store-le-if** ❌ R-Loan: `store_le<u32>[p](if c { m } else { m }, …)`: the `&mut Slice u8` handed to a store built-in through an `if`: `w = &b`, taken while `m` holds `&mut b`, ends that `&mut` (clause 14), so every later use of `m` uses an ended loan (hole H1, decision 7195; decisions 7180, 7200)
 
 **A-loan-shared-field-call-block-field** ✅ value 0: R-loan-shared-ends-mut-call-block-field's neighbour, the shared borrow of a distinct field (decision 7200)
 
@@ -10833,11 +10837,11 @@ A shared borrow into an `Rc` or `Arc` payload lends, shared, the place holding t
 
 **R-noalias-array-element** ❌ R-Loan: an `&mut` handed beside an array holding its copy, written through the element during the call (decision 7970)
 
-**R-noalias-byte-span** ❌ R-Loan: an `&mut Bytes` view of bytes 1 to 3 handed beside a closure writing byte 2 through the whole buffer (decision 7973)
+**R-noalias-byte-span** ❌ R-Loan: an `&mut Slice u8` view of bytes 1 to 3 handed beside a closure writing byte 2 through the whole buffer (decision 7973)
 
-**R-noalias-bytes** ❌ R-Loan: an `&mut Bytes[4]` handed beside a closure writing one of its bytes through a copy (decision 7973)
+**R-noalias-bytes** ❌ R-Loan: an `&mut Array[4] u8` handed beside a closure writing one of its bytes through a copy (decision 7973)
 
-**A-noalias-bytes-copy** ✅ value 7: a marked `&mut Bytes` written by `copy_bytes` from a second buffer, then read through it (decision 7977)
+**A-noalias-bytes-copy** ✅ value 7: a marked `&mut Slice u8` written by `copy_bytes` from a second buffer, then read through it (decision 7977)
 
 **R-noalias-cap-chain** ❌ R-Loan: a capability whose instance holds a copy of an `&mut` is handed beside it to a callee that marks it `noalias`, and writes through the copy during the call (decision 7970)
 
@@ -10859,7 +10863,7 @@ A shared borrow into an `Rc` or `Arc` payload lends, shared, the place holding t
 
 **R-noalias-option-payload** ❌ R-Loan: an `&mut` handed beside an `Option` holding its copy, written through the payload during the call (decision 7970)
 
-**A-noalias-param-elem-callee-then-borrow** ✅ value 22: an element of a marked `&mut` array's view, made by `std::slice::get_mut` from a pointer `slice_ptr` took from the view, is written by a callee, and the array is then read through a borrow of the parameter (decision 9130)
+**A-noalias-param-elem-callee-then-borrow** ✅ value 22: an element of a marked `&mut` array's view, made by `std::slice::index_mut` from a pointer `slice_ptr` took from the view, is written by a callee, and the array is then read through a borrow of the parameter (decision 9130)
 
 **A-noalias-param-range-elem-callee** ✅ value 22: an element of a subview `range_mut` makes of a marked `&mut` array's view is written by a callee, and the array is then read through the parameter (decision 9130)
 
@@ -10903,7 +10907,7 @@ A shared borrow into an `Rc` or `Arc` payload lends, shared, the place holding t
 
 **R-noalias-view-cover-ends** ❌ R-Loan: a subview of `Buf` records handed beside a closure writing a record pushed after an earlier view's call ended (decision 10586)
 
-**R-noalias-view-elem-beside-holder** ❌ R-Loan: an element `std::slice::get_mut` makes of an array's view handed beside a second `&mut` of the array, each to a marked parameter (decision 9130)
+**R-noalias-view-elem-beside-holder** ❌ R-Loan: an element `std::slice::index_mut` makes of an array's view handed beside a second `&mut` of the array, each to a marked parameter (decision 9130)
 
 **R-noalias-view-record-field** ❌ R-Loan: a view of `Buf` records handed beside a closure writing a field of one record through an earlier `&mut` of it (decision 10586)
 
@@ -11047,7 +11051,7 @@ A copy of an `&mut` read out of a place `p`, or of a `copy` value holding one, i
 
 **A-mut-copy-sequential-instances** ✅ value 5: two instances built one after the other on copies of one `&mut` parameter: the first is done with before the second reborrows (hunt i20, decision 7940)
 
-**A-mut-copy-shared-param** ✅ value 1: a copy of the parameter `m: &mut Bytes` handed for an `&Bytes` parameter is the shared reborrow `&*m`: the shared view `s` of `*m` stays live across the call (decision 7940)
+**A-mut-copy-shared-param** ✅ value 1: a copy of the parameter `m: &mut Slice u8` handed for an `&Slice u8` parameter is the shared reborrow `&*m`: the shared view `s` of `*m` stays live across the call (decision 7940)
 
 **A-mut-copy-source-after-copy** ✅ value 4: `let b = a`, written through `b`, then `a` used again after `b`'s last use: the source outlives its reborrow, as in Rust (decision 7940)
 
@@ -12817,6 +12821,8 @@ Each fact form of the M3 fragment (R-OverflowFact clauses 2–16, R-EntryFact, R
 
 **R-shape-payload-result-write** ❌ R-Loan: the caller's write to `o` ends a payload borrow returned to it
 
+**R-slice-pointer-repointed-store** ❌ R-TypeBound: a pointer once obtained from a mutable view is replaced by a pointer to other storage, whose region must be able to reclaim every new value (decision 14974)
+
 #### W.5 Footprints (M3; core.md R-Footprint; decision 420)
 
 **R-buf-elem-borrow-pop-helper** ❌ R-Escape: an element borrow used after a helper whose footprint is `{len}`
@@ -13183,15 +13189,15 @@ A `const`'s initialiser is checked as a body under the compile-time root (`Alloc
 
 **A-const-array-str** ✅ W-Const: `const` arrays of `Str` (decision 8930)
 
-**A-const-bytes-contents** ✅ W-Const: a `Bytes[4]` `const` with written contents
+**A-const-bytes-contents** ✅ W-Const: a `Array[4] u8` `const` with written contents
 
-**A-const-bytes-len** ✅ R-Bytes, W-Const: `Bytes[N]` sized by a `usize` `const`
+**A-const-bytes-len** ✅ R-Bytes, W-Const: `Array[N] u8` sized by a `usize` `const`
 
 **A-const-bytes-reclaimed** ✅ R-Comptime: storage that dies is freed, so only live bytes count against the memory limit
 
-**A-const-bytes-view** ✅ W-Const: a `&Bytes` `const`, alone and as a struct's field (decision 8931)
+**A-const-bytes-view** ✅ W-Const: a `&Slice u8` `const`, alone and as a struct's field (decision 8931)
 
-**R-const-bytes-view-local** ❌ R-Escape: a `&Bytes` `const` viewing a local of its initialiser (decision 8931)
+**R-const-bytes-view-local** ❌ R-Escape: a `&Slice u8` `const` viewing a local of its initialiser (decision 8931)
 
 **A-const-calls-handler** ✅ R-Comptime: an initialiser runs a `linear` generator handler over an arena from `ct`
 
@@ -13211,7 +13217,7 @@ A `const`'s initialiser is checked as a body under the compile-time root (`Alloc
 
 **A-const-fixed-width** ✅ W-Const, R-IntLit: fixed-width `const`s keep their width at each use
 
-**R-const-fn-and-borrow** ❌ W-Const, R-Escape, W-Type: a `fn` value, a borrow other than a shared `&Bytes`, and an `&mut Bytes` are not frozen (decision 8931)
+**R-const-fn-and-borrow** ❌ W-Const, R-Escape, W-Type: a `fn` value, a borrow other than a shared `&Slice u8`, and an `&mut Slice u8` are not frozen (decision 8931)
 
 **R-const-fn-crosses** ❌ R-Comptime
 
@@ -13687,7 +13693,7 @@ A trait effect's `canon` table names the one handler serving it at a type, and `
 
 **A-iter-zip-two-nested** ✅ R-Loan: one canonical clause pulls two nested trait capabilities in turn (decision 4061; formerly R-Loan)
 
-**A-lend-bytes-clause-item** ✅ R-Spawn, R-Loan: a generic adapter's clause hands its closure `&mut __self.f` beside `x`, a byte view its inner cursor lent (`Option<&{__self} Bytes>` of `&mut __self.inner`): a borrow of `Bytes` holds no borrow and no code, so in a generic handler's clause it lends its one loan's place, the field `inner`, as a type-parameter value does, and of `*__self` reaches only `type I`, not the closure's `type F` (R-Loan clause 20, R-Spawn clause 15; decision 5360). Before, compared by node, it reached all of `Map<I, F>`'s regions: R-Spawn, `call` writes `type F`
+**A-lend-bytes-clause-item** ✅ R-Spawn, R-Loan: a generic adapter's clause hands its closure `&mut __self.f` beside `x`, a byte view its inner cursor lent (`Option<&{__self} Slice u8>` of `&mut __self.inner`): a byte view holds no borrow and no code, so in a generic handler's clause it lends its one loan's place, the field `inner`, as a type-parameter value does, and of `*__self` reaches only `type I`, not the closure's `type F` (R-Loan clause 20, R-Spawn clause 15; decision 5360). Before, compared by node, it reached all of `Map<I, F>`'s regions: R-Spawn, `call` writes `type F`
 
 **R-lend-bytes-clause-item-two-loans** ❌ R-Loan, R-Spawn: A-lend-bytes-clause-item with the item pulled from `__self.inner` or `__self.spare` by turns, so the view holds two loans, neither taken through the other: it lends no one place, is compared by node, and reaches all of `*__self`, `type F` included (R-Loan clauses 17, 20, R-Spawn clause 15; decision 5360; a precision limit this case pins)
 
@@ -13797,7 +13803,7 @@ A trait effect's `canon` table names the one handler serving it at a type, and `
 
 **A-dyn-arena** ✅ R-Dyn: `dyn` boxes in an arena; the outer one captures the inner one, and the arena frees both (value 13)
 
-**R-dyn-binder-fixed-literal** ❌ W-Type: A-dyn-region-binder's neighbour, its literal taking `&Slice[heap] Int` where the field's type binds the slice's region: a box less general than its type is not one of it
+**R-dyn-binder-fixed-literal** ❌ W-Type: A-dyn-region-binder's neighbour, its literal taking `&Box[heap] Pair` where the field's type binds the box's region: a box less general than its type is not one of it
 
 **A-dyn-body-local-executor** ✅ R-dyn-body-migrates's neighbour: a `dyn` body that suspends on a `LocalExecutor` it installs
 
@@ -13867,7 +13873,7 @@ A trait effect's `canon` table names the one handler serving it at a type, and `
 
 **A-dyn-recursive-suspend-counted** ✅ R-FrameAlloc clause 12: A-dyn-recursive-suspend over a counting `Alloc`: each suspending `dyn` call takes a frame chunk of the `Alloc` it supplies, in both backends
 
-**A-dyn-region-binder** ✅ a `dyn` type binds regions, `Box[home] dyn for<r: region> fn(&Slice[r] Int) -> Int`: each call instantiates `r`, so one box field reads a slice of a local array and one of an arena's storage
+**A-dyn-region-binder** ✅ a `dyn` type binds regions, `Box[home] dyn for<r: region> fn(&Box[r] Pair) -> Int`: each call instantiates `r`, so one box field reads a box in one arena and then a box in another
 
 **R-dyn-shared-writes** ❌ R-Dyn
 
@@ -14001,9 +14007,9 @@ The prelude's lock-free map core (`lfm_new`, `lfm_pin`, `lfm_get`, `lfm_insert`,
 
 **R-simd-from-array-length** ❌ W-Type: `simd_from_array(a)` takes an `Array[n] T` whose `Simd[n] T` is a vector type, `T` a lane type and `n` a lane count: three elements, 32 `u64`s (256 bytes), `Bool` elements and a non-array are W-Type, as is `simd_to_array` of a non-vector (decision 7422)
 
-**A-simd-from-bytes** ✅ W-Type: `simd_from_array(b)` of a `Bytes[n]` is the `Simd[n] u8` whose lane `k` is byte `k` of `b`, as of the `Array[n] u8` of the same bytes: a byte table's `const` (surface `const T: [u8; 16]`) is a lookup table, and a local's vector is a copy, so writing the bytes after leaves it as it was (decision 7493)
+**A-simd-from-bytes** ✅ W-Type: `simd_from_array(b)` of a `Array[n] u8` is the `Simd[n] u8` whose lane `k` is byte `k` of `b`, as of the `Array[n] u8` of the same bytes: a byte table's `const` (surface `const T: [u8; 16]`) is a lookup table, and a local's vector is a copy, so writing the bytes after leaves it as it was (decision 7493)
 
-**R-simd-from-bytes-length** ❌ W-Type: `simd_from_array(b)` of a `Bytes[n]` is the `Simd[n] u8` only where that is a vector type, `n` a lane count of at most 64 bytes: 24 bytes and 128 bytes are W-Type, as is a borrow of 16 bytes, which is no `Bytes[n]` value (decision 7493)
+**R-simd-from-bytes-length** ❌ W-Type: `simd_from_array(b)` of a `Array[n] u8` is the `Simd[n] u8` only where that is a vector type, `n` a lane count of at most 64 bytes: 24 bytes and 128 bytes are W-Type, as is a borrow of 16 bytes, which is no `Array[n] u8` value (decision 7493)
 
 **R-simd-lane-operand-writes** ❌ R-EntryFact: `simd_with_lane(v, k, x)`'s lane index stands for its term only where the new lane's value `x` writes nothing, as any argument evaluated before one that may write (hole 12441, found by spike)
 
@@ -14119,7 +14125,7 @@ Bit counts, byte swaps and rotations of fixed-width integers, scalar and lane-wi
 
 **A-array-core-main-value** ✅ R-Array: `main` may return an array; the run shows it as `[v0, v1, …]`, each element as the run shows that value, an array element as an array
 
-**A-array-core-view-len** ✅ R-EntryFact: an array's view has the array's length: `let s = array_view(&a)` binds `s.len == n`, and `array_view(&a)` as an argument has length `n`, so `std::slice::range(s, 0, 2)` and `range(array_view(&a), 1, 4)` meet `hi <= s.len`; one generic function over `&Slice[r] T` sums views of an `Int` and a `u8` array
+**A-array-core-view-len** ✅ R-EntryFact: an array's view has the array's length: `let s = array_view(&a)` binds `s.len == n`, and `array_view(&a)` as an argument has length `n`, so `std::slice::range(s, 0, 2)` and `range(array_view(&a), 1, 4)` meet `hi <= s.len`; one generic function over `&Slice T` sums views of an `Int` and a `u8` array
 
 **R-array-core-view-len-past** ❌ R-EntryFact: a view's length is its array's `n` and no more, so `range(s, 2, 5)` of a view of four elements fails `hi <= s.len`
 
@@ -14141,7 +14147,7 @@ Bit counts, byte swaps and rotations of fixed-width integers, scalar and lane-wi
 
 **R-array-fn-elements** ❌ W-Type: a `fn` value is second-class, so no array holds one; a boxed closure (`Box[r] dyn fn…`) can be an element (decision 4350)
 
-**A-array-generic** ✅ R-TypeBound: a generic function over `&Array[4] T` is instantiated at two element types, and one over `&Slice[_] T` takes views of arrays of any length (decision 4353)
+**A-array-generic** ✅ R-TypeBound: a generic function over `&Array[4] T` is instantiated at two element types, and one over `&Slice T` takes views of arrays of any length (decision 4353)
 
 **R-array-get-not-copy** ❌ W-Type, W-Move: `array_get` copies the element, so it needs a `copy` element; no form moves an element out of an array (Rust E0508), and a dereference of an element borrow is a move out of a reference (decision 4352)
 
@@ -14189,7 +14195,7 @@ Bit counts, byte swaps and rotations of fixed-width integers, scalar and lane-wi
 
 **R-array-view-then-write** ❌ R-Loan: a live view lends the whole array, so writing an element through `&mut a` ends the view's loan while it is still read (decision 4350)
 
-**A-array-views** ✅ R-Array: `array_view(&a)` and `array_view_mut(&mut a)` are `&Slice[_] T` views of the elements, so `std::slice`'s functions and `simd_load` take them (decision 4350)
+**A-array-views** ✅ R-Array: `array_view(&a)` and `array_view_mut(&mut a)` are `&Slice T` views of the elements, so `std::slice`'s functions and `simd_load` take them (decision 4350)
 
 **R-droprow-held-glue-homed** ❌ R-DropRow: destroying a homed holder `S[heap]` runs the glue of its field `Calm`, which takes `Panic`, and none is in scope (R-DropRow clause 9)
 
@@ -14443,31 +14449,35 @@ A hole `?h` stands for an expression still to write. The checker reports W-Hole 
 
 **A-bytes-byte-string** ✅ R-Bytes
 
-**A-bytes-copy** ✅ W-Move: a `Bytes[n]` is `copy`, as an array of any other `copy` element is: a by-value use copies its `n` bytes and the local stays usable (decision 4865, which flipped this program, R-bytes-copy before it)
+**A-bytes-copy** ✅ W-Move: a `Array[n] u8` is `copy`, as an array of any other `copy` element is: a by-value use copies its `n` bytes and the local stays usable (decision 4865, which flipped this program, R-bytes-copy before it)
 
-**A-bytes-copy-consumed-keeps-local** ✅ W-Move: `forget` and `destroy` of a `Bytes[n]` local consume a copy of it (W-Move clause 1): the local keeps its bytes and a view of it stays live (decisions 124, 4865)
+**A-bytes-copy-consumed-keeps-local** ✅ W-Move: `forget` and `destroy` of a `Array[n] u8` local consume a copy of it (W-Move clause 1): the local keeps its bytes and a view of it stays live (decisions 124, 4865)
 
-**A-bytes-copy-dyn-capture** ✅ R-Dyn: a `dyn` literal captures a `Bytes[n]` local: it is a portable copy that reaches no handle and writes through no borrow (R-Dyn clause 3), so the box holds its bytes as they were where it was made (decision 4865; R-Dyn before it)
+**A-bytes-copy-dyn-capture** ✅ R-Dyn: a `dyn` literal captures a `Array[n] u8` local: it is a portable copy that reaches no handle and writes through no borrow (R-Dyn clause 3), so the box holds its bytes as they were where it was made (decision 4865; R-Dyn before it)
 
-**A-bytes-copy-elements** ✅ R-Array: a `Bytes[n]` is a `copy` element: `array_repeat` copies it into each element and `array_get` copies one out (R-Array), and `gen_get` copies it out of a pool node (R-GenCheck clause 5) (decision 4865)
+**A-bytes-copy-elements** ✅ R-Array: a `Array[n] u8` is a `copy` element: `array_repeat` copies it into each element and `array_get` copies one out (R-Array), and `gen_get` copies it out of a pool node (R-GenCheck clause 5) (decision 4865)
 
-**A-bytes-copy-held-snapshot** ✅ R-Held: a `held` literal captures a `Bytes[n]` local by value, as any `copy` value (R-Held clause 4): the task reads the bytes as they were at the hand-over, and the parent writes the local beside it (decision 4865; before it the task borrowed `b`, and the parent's write beside it was R-Spawn)
+**A-bytes-copy-held-snapshot** ✅ R-Held: a `held` literal captures a `Array[n] u8` local by value, as any `copy` value (R-Held clause 4): the task reads the bytes as they were at the hand-over, and the parent writes the local beside it (decision 4865; before it the task borrowed `b`, and the parent's write beside it was R-Spawn)
 
-**A-bytes-copy-struct-field** ✅ R-Kinds: a `copy` struct may hold a `Bytes[n]` field (R-Kinds clause 1), a generic type is `copy` at a `Bytes[n]` argument (clause 5) and `Bytes[n]` satisfies a `copy` bound (R-TypeBound clause 5); each copy holds its own bytes (decision 4865)
+**A-bytes-copy-struct-field** ✅ R-Kinds: a `copy` struct may hold a `Array[n] u8` field (R-Kinds clause 1), a generic type is `copy` at a `Array[n] u8` argument (clause 5) and `Array[n] u8` satisfies a `copy` bound (R-TypeBound clause 5); each copy holds its own bytes (decision 4865)
+
+**A-bytes-elem-borrow** ✅ R-Bytes, R-Loan: a byte view is an ordinary `&Slice u8` (decision 12554), so the generic `index_mut` lends one of its bytes for a write and `index_ref` lends one for a read, beside the byte operations over the same array
+
+**R-bytes-elem-borrow-written** ❌ R-Loan: A-bytes-elem-borrow's neighbour, a byte of an array written through a fresh writing view while a borrow of that byte, lent by `index_ref` of a shared view, is still read after
 
 **A-bytes-index-guarded** ✅ R-PanicSite
 
-**A-bytes-load-panics** ✅ R-PanicSite: `load_le<u32>[p]` at 4 of a `Bytes[8]` fits exactly; `store_be<u32>[p]` at `usize::MAX - 2` does not, though `at + 4` would wrap to 1: the run halts at the program's `Panic` (decision 3899)
+**A-bytes-load-panics** ✅ R-PanicSite: `load_le<u32>[p]` at 4 of a `Array[8] u8` fits exactly; `store_be<u32>[p]` at `usize::MAX - 2` does not, though `at + 4` would wrap to 1: the run halts at the program's `Panic` (decision 3899)
 
-**A-bytes-load-proved** ✅ R-EntryFact: `load_be`, `store_be`, `store_le` and `str_load_le` without `[p]` are the proved forms: a constant window inside a `Bytes[10]` (`8 + 2 <= 10`, the last two bytes) and a window guarded by `at <= b.len - 8` or `at <= s.len - 4` entail `at + size_of(T) <= len` with no `Panic` (decision 3899)
+**A-bytes-load-proved** ✅ R-EntryFact: `load_be`, `store_be`, `store_le` and `str_load_le` without `[p]` are the proved forms: a constant window inside a `Array[10] u8` (`8 + 2 <= 10`, the last two bytes) and a window guarded by `at <= b.len - 8` or `at <= s.len - 4` entail `at + size_of(T) <= len` with no `Panic` (decision 3899)
 
 **A-bytes-load-store** ✅ R-Bytes: `load_be` and `load_le` read the bytes 01..08 most significant first or last at `u64`, `u32` and `u16`, at an offset and through a sub-slice view; `store_be` and `store_le` write bytes that `byte_at` reads back and the other order reassembles reversed; a signed `T` reads two's complement, and a store's `T` is its operand's; `str_load_be` and `str_load_le` read a `Str`'s bytes (decision 3899)
 
 **A-bytes-load-vector** ✅ R-Bytes: a word built-in at a vector type `Simd[n] T` reads or writes `n` lanes of `size(T)` bytes in a row, each in the window's byte order: `load_le`/`load_be` at `u8`, `u32`, `u64` and `f32` lanes (a float lane from its bits) equal the scalar windows lane by lane, `store_be`/`store_le` of a vector write what the scalar loads read back, and `str_load_le` reads a `Str` (decision 7410)
 
-**A-bytes-load-vector-panics** ✅ R-PanicSite: `load_le<Simd[4] u32>[p]` at 16 of a `Bytes[32]` fits exactly; `load_be<Simd[4] u32>[p]` at 17 does not, though its first lane would: the run halts at the program's `Panic` with the scalar window's message (decision 7410)
+**A-bytes-load-vector-panics** ✅ R-PanicSite: `load_le<Simd[4] u32>[p]` at 16 of a `Array[32] u8` fits exactly; `load_be<Simd[4] u32>[p]` at 17 does not, though its first lane would: the run halts at the program's `Panic` with the scalar window's message (decision 7410)
 
-**A-bytes-load-vector-proved** ✅ R-EntryFact: `load_le` and `store_le` at `Simd[32] u8` and `load_be` at `Simd[4] u32` without `[p]` are proved by `at + n * size(T) <= b.len`, as a scalar window by `at + size(T) <= b.len`: a constant window inside a `Bytes[64]`, and a loop guarded by `i <= b.len - 32` (decision 7410)
+**A-bytes-load-vector-proved** ✅ R-EntryFact: `load_le` and `store_le` at `Simd[32] u8` and `load_be` at `Simd[4] u32` without `[p]` are proved by `at + n * size(T) <= b.len`, as a scalar window by `at + size(T) <= b.len`: a constant window inside a `Array[64] u8`, and a loop guarded by `i <= b.len - 32` (decision 7410)
 
 **A-bytes-loop-reclaimed** ✅ R-Bytes: a local's bytes are freed when its scope ends
 
@@ -14499,15 +14509,15 @@ A hole `?h` stands for an expression still to write. The checker reports W-Hole 
 
 **A-lex-radix-block-comment** ✅ R-IntLit: hexadecimal, octal and binary literals, `_` separators and nested block comments
 
-**R-slice-bytes-buf-push** ❌ R-Escape: a `buf_push` that may move the slots while `slice_bytes`'s view of them lives; read through the view after it (decision 4041)
+**R-slice-bytes-buf-push** ❌ R-Escape: a `buf_push` that may move the slots while a `&Slice u8` view of them lives; read through the view after it (decision 4041)
 
-**R-slice-bytes-mut-buf-push** ❌ R-Escape: a `buf_push` that may move the slots while `slice_bytes_mut`'s view of them lives; write through the view after it (decision 4500)
+**R-slice-bytes-mut-buf-push** ❌ R-Escape: a `buf_push` that may move the slots while a `&mut Slice u8` view of them lives; write through the view after it (decision 4500)
 
-**R-slice-bytes-mut-shared** ❌ W-Type: `slice_bytes_mut` of a shared `&Slice[r] u8`: a writable view of bytes only lent for reading (decision 4500)
+**R-slice-bytes-mut-shared** ❌ W-Type: `byte_set` through a shared `&Slice u8` of a `Buf<u8>`: a write to bytes only lent for reading (decision 4500)
 
-**A-slice-bytes-mut-write** ✅ R-Bytes: `slice_bytes_mut` views a `Buf<u8>`'s slots as a `&mut Bytes` that `put_str` and `copy_bytes` write, and the `Buf` reads the bytes back once the view ends (decisions 4500, 4501)
+**A-slice-bytes-mut-write** ✅ R-Bytes: a `Buf<u8>`'s writing slice is a `&mut Slice u8`, a byte view that `put_str` and `copy_bytes` write, and the `Buf` reads the bytes back once the view ends (decisions 4500, 4501)
 
-**A-slice-bytes-view** ✅ R-Bytes: `slice_bytes` views a `Buf<u8>`'s slots as a `&Bytes` that `bytes_len`, `byte_at` and `load_le` read (decision 4031)
+**A-slice-bytes-view** ✅ R-Bytes: a `Buf<u8>`'s slice is a `&Slice u8`, a byte view that `bytes_len`, `byte_at` and `load_le` read (decision 4031)
 
 **A-str-quote-escape** ✅ R-PanicSite
 
@@ -14515,13 +14525,13 @@ A hole `?h` stands for an expression still to write. The checker reports W-Hole 
 
 **R-bytes-bare-slice** ❌ W-Type
 
-**R-bytes-copy-abort-unwinds-view** ❌ R-Escape: an outer local holding a view of a `Bytes[n]` local is judged where an abort unwinds the buffer, as a borrow of any `copy` local is: a `copy` local is never moved out, so no later use finds it gone (decision 4865, which moved this report from the read of `r` to its store)
+**R-bytes-copy-abort-unwinds-view** ❌ R-Escape: an outer local holding a view of a `Array[n] u8` local is judged where an abort unwinds the buffer, as a borrow of any `copy` local is: a `copy` local is never moved out, so no later use finds it gone (decision 4865, which moved this report from the read of `r` to its store)
 
-**R-bytes-copy-held-write** ❌ R-Spawn: a `held` task writes the `Bytes[n]` local it names: its capture is a copy (R-Held clause 4), and a write of a captured local by a child that may run on another thread is refused, as for an `Int` (decision 4865)
+**R-bytes-copy-held-write** ❌ R-Spawn: a `held` task writes the `Array[n] u8` local it names: its capture is a copy (R-Held clause 4), and a write of a captured local by a child that may run on another thread is refused, as for an `Int` (decision 4865)
 
-**R-bytes-copy-struct-moves** ❌ W-Move: a struct that does not declare `copy` moves though its only field is a `Bytes[n]`: the second by-value use of `w` is refused (decision 4865)
+**R-bytes-copy-struct-moves** ❌ W-Move: a struct that does not declare `copy` moves though its only field is a `Array[n] u8`: the second by-value use of `w` is refused (decision 4865)
 
-**R-bytes-copy-unsized-view** ❌ W-Move: the unsized `Bytes` behind a borrow is not `copy`: `*v` of a `v: &Bytes` is a move out of a reference, whatever length the view has (decision 4865)
+**R-bytes-copy-unsized-view** ❌ W-Move: the unsized `Slice u8` behind a borrow is not `copy`: `*v` of a `v: &Slice u8` is a move out of a reference, whatever length the view has (decision 4865)
 
 **R-bytes-copy-view-then-write** ❌ R-Loan: a live view lends the buffer, so assigning a copy of another buffer over it ends the view's loan while the view is still read, as R-array-view-then-write (decision 4865)
 

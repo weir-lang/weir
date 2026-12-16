@@ -4,7 +4,7 @@
 //~ ERROR R-UnsafeScope @8
 //~ ERROR R-UnsafeScope @9
 //~ ERROR R-UnsafeScope @10
-handler Own(mut buf: &mut Bytes) for Alloc {
+handler Own(mut buf: &mut Slice u8) for Alloc {
     tail alloc(l: Layout) { let b = layout_of<Int>(); mem_from_ptr(unsafe { bytes_storage(&mut *self.buf) }, l.size) }
     tail free(m: Mem[_]) { let p = mem_into_ptr(m); () }
     tail resize(m: &mut Mem[_], l: Layout) { let p = mem_ptr(&*m); () }

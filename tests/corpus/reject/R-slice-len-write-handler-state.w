@@ -3,10 +3,10 @@
 //~ ERROR W-Type @9
 //~ UNCHECKED ill-formed
 use std::buf::{Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::slice_mut as buf_slice_mut};
-use std::slice::{get as slice_get};
-fn peek(s: &Slice[_] Int) -> Int { if 50usize < s.len { slice_get<Int>(s, 50usize) } else { 0 } }
+use std::slice::{index as slice_get};
+fn peek(s: &Slice Int) -> Int { if 50usize < s.len { slice_get<Int>(s, 50usize) } else { 0 } }
 effect E { tail op poke() -> Int; }
-handler H<r: region>(mut s: &mut Slice[r] Int) for E { tail poke() { self.s.len = 100usize; peek(&*self.s) } }
+handler H(mut s: &mut Slice Int) for E { tail poke() { self.s.len = 100usize; peek(&*self.s) } }
 fn main[a: Alloc, f: Free]() -> Int {
     let v = buf_with_capacity<Int>[a](4usize);
     buf_push<Int>[a](&mut v, 3);

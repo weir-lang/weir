@@ -67,18 +67,23 @@ impl Drop for Instructions {
 }
 
 /// A Core W program holding `n` elements in each shape a surface array literal elaborates to:
-/// `byte_set`s into a `bytes_new` (in `main` and in a `const`) and an inline array.
+/// `byte_set`s into a repeated array (in `main` and in a `const`) and an inline array.
 fn literals(n: usize) -> String {
     let sets = |b: &str| {
         (0..n)
-            .map(|i| format!("    byte_set(&mut {b}, {i}usize, {}u8);\n", i % 255 + 1))
+            .map(|i| {
+                format!(
+                    "    byte_set(array_view_mut(&mut {b}), {i}usize, {}u8);\n",
+                    i % 255 + 1
+                )
+            })
             .collect::<String>()
     };
     let ints = (0..n).map(|i| i.to_string()).collect::<Vec<_>>().join(", ");
     let (t, a) = (sets("t"), sets("a"));
     format!(
-        "const T: Bytes[{n}] = {{\n    let t = bytes_new({n}usize);\n{t}    t\n}};\n\
-         fn main() -> Int {{\n    let a = bytes_new({n}usize);\n{a}    let b = [{ints}];\n    0\n}}\n"
+        "const T: Array[{n}] u8 = {{\n    let t = array_repeat(0u8, {n}usize);\n{t}    t\n}};\n\
+         fn main() -> Int {{\n    let a = array_repeat(0u8, {n}usize);\n{a}    let b = [{ints}];\n    0\n}}\n"
     )
 }
 

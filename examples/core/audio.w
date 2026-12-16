@@ -24,14 +24,14 @@ struct Synth: destruct { patch: Patch, phase: i16 }
 
 // One frame: the next phase, scaled by the patch's gain. Wrapping arithmetic
 // performs nothing, so the callback's row stays inside `realtime`.
-fn frame(s: &mut Synth, out: &mut Slice[_] i16, i: usize) -> Unit requires i < out.len {
+fn frame(s: &mut Synth, out: &mut Slice i16, i: usize) -> Unit requires i < out.len {
     s.phase = s.phase +% 1i16;
     slice_replace<i16>(&mut *out, i, s.phase *% s.patch.gain);
 }
 
 // A period: one frame per slot of the output. A counted `for` reads `out.len`
 // once and performs no `diverge`, so `render` fits `realtime` for any period.
-fn render(s: &mut Synth, out: &mut Slice[_] i16) -> Unit {
+fn render(s: &mut Synth, out: &mut Slice i16) -> Unit {
     for i in 0..out.len {
         frame(s, &mut *out, i)
     }
@@ -40,7 +40,7 @@ fn render(s: &mut Synth, out: &mut Slice[_] i16) -> Unit {
 // The callback: no allocation, no `Free`, no blocking. The displaced patch is
 // retired by `retire_or_abort`, which halts through `pr` rather than allocating
 // when no slot is free. It may panic: an empty period is a broken stream.
-fn audio_callback[pn: Panic, pr: Process](s: &mut Synth, inbox: &mut Buf<Patch>, rc: &mut Reclaimer<Patch>, out: &mut Slice[_] i16) -> Unit within realtime {
+fn audio_callback[pn: Panic, pr: Process](s: &mut Synth, inbox: &mut Buf<Patch>, rc: &mut Reclaimer<Patch>, out: &mut Slice i16) -> Unit within realtime {
     if out.len == 0 { pn.panic("empty period") } else { () };
     match buf_pop<Patch>(&mut *inbox) {
         Some(p) => { let old = replace(&mut s.patch, p); retire_or_abort<Patch>[pr](&mut *rc, old) },
@@ -51,7 +51,7 @@ fn audio_callback[pn: Panic, pr: Process](s: &mut Synth, inbox: &mut Buf<Patch>,
 
 // The entry wrapper: a panic sets `at` and halts through `pr`. It runs within
 // `realtime` too, so `at` and `pr` are known to stay inside the set.
-fn audio_entry[at: Signal, pr: Process](s: &mut Synth, inbox: &mut Buf<Patch>, rc: &mut Reclaimer<Patch>, out: &mut Slice[_] i16) -> Unit within realtime {
+fn audio_entry[at: Signal, pr: Process](s: &mut Synth, inbox: &mut Buf<Patch>, rc: &mut Reclaimer<Patch>, out: &mut Slice i16) -> Unit within realtime {
     with h = RtFailsafe[at, pr] { audio_callback[h, pr](s, inbox, rc, out) }
 }
 

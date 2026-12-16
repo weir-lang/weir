@@ -59,8 +59,8 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         Ok(r)
     }
 
-    /// `v`, of type `ty`, as a frozen value (W-Const clause 1). A `&Bytes` view's bytes are read
-    /// as a byte built-in reads them, under its monitors.
+    /// `v`, of type `ty`, as a frozen value (W-Const clause 1). A byte view's bytes are read as a
+    /// byte built-in reads them, under its monitors; a byte array's are its store's.
     fn freeze(&mut self, ty: &Ty, v: &Value<'p>) -> R<Frozen> {
         Ok(match (ty, v) {
             (_, Value::Unit) => Frozen::Unit,
@@ -77,9 +77,11 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             (_, Value::Obj(o)) => {
                 let o = *o;
                 let (fields, variant): (Vec<Ty>, _) = match (self.objs[o].kind, ty) {
-                    (ObjKind::Bytes, _) => return Ok(Frozen::Bytes(self.objs[o].bytes.clone())),
+                    (ObjKind::Array(_, _, Store::Bytes), _) => {
+                        return Ok(Frozen::Bytes(self.objs[o].bytes.clone()));
+                    }
                     (ObjKind::Array(..), Ty::Array(_, t)) => {
-                        (vec![(**t).clone(); self.objs[o].fields.len()], None)
+                        (vec![(**t).clone(); self.objs[o].arity()], None)
                     }
                     (ObjKind::Struct(s), Ty::Named(_, _, targs)) => {
                         let sub = subst_for(&s.tparams, targs);
@@ -120,9 +122,8 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             (_, Frozen::Int(n)) => Value::Int(*n as i64),
             (_, Frozen::Str(s)) => Value::Str(s.as_str().into()),
             (_, Frozen::Bytes(b)) => {
-                let o = self.new_bytes(b.len())?;
-                self.objs[o].bytes.clone_from(b);
-                Value::Obj(o)
+                self.pay_bytes(b.len())?;
+                Value::Obj(self.byte_array(b.clone(), true))
             }
             (_, Frozen::View(b)) => self.static_bytes(b),
             (Ty::Array(_, t), Frozen::Array(vs)) => {
@@ -130,8 +131,8 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 for v in vs {
                     vals.push(self.thaw(t, v)?);
                 }
-                let elem = self.ty_layout(t);
-                self.array_obj(vals, elem)?
+                let store = Store::of(t);
+                self.array_obj(vals, (self.ty_layout(t), store))?
             }
             (Ty::Named(n, _, targs), Frozen::Struct(fs)) => {
                 let Some(s) = self.idx.struct_decl(n) else {

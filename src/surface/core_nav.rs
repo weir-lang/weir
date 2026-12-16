@@ -112,7 +112,7 @@ impl<'a> Walker<'a> {
                     w.handler_effect.insert(&h.name, &h.effect);
                 }
                 ItemRef::Const(c) => {
-                    // A `Bytes[N]` length names it from a type.
+                    // An `Array[N] T` length names it from a type.
                     w.values.insert(&c.name);
                     w.types.insert(&c.name);
                 }

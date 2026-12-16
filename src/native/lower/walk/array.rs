@@ -1,7 +1,8 @@
 //! Inline arrays (R-Array): `[e1, …, en]`, `array_repeat`, the element built-ins, the `Slice`
-//! views and an array's destruction. An `Array[n] T` is an array row (`Layouts::array`), always
-//! in memory (`Pass::Mem`); element `i` is reached through its address, `PtrIndex` from the
-//! array's, so no whole array is loaded and the index may be dynamic.
+//! views and an array's destruction. An `Array[n] T` is an array row (`Layouts::array`), an
+//! `Array[n] u8` a `MirTy::Bytes` (`mir_ty`), both always in memory (`Pass::Mem`); element `i`
+//! is reached through its address, `PtrIndex` from the array's, so no whole array is loaded and
+//! the index may be dynamic.
 
 use super::*;
 
@@ -58,14 +59,14 @@ impl<'p> FnBuilder<'_, '_, 'p> {
         let elem_ty = elem_ty.ok_or_else(|| outside("an array literal of `!` elements", span))?;
         let elem = self.cx.mir_ty(&elem_ty, span)?;
         let n = elems.len() as u64;
-        let arr = MirTy::Struct(self.cx.layouts.array(elem, n));
+        let ty = Ty::Array(Len::Lit(n), Box::new(elem_ty.clone()));
+        let arr = self.cx.mir_ty(&ty, span)?;
         let dst = self.new_local(arr);
         let base = self.addr_of_place(Place::local(dst, arr));
         for (k, op) in (0..n).zip(ops) {
             let at = self.array_elem(elem, base.clone(), usize_op(k));
             self.assign(at, Rvalue::Use(coerce_to(&elem_ty, op)));
         }
-        let ty = Ty::Array(Len::Lit(n), Box::new(elem_ty));
         Ok(Lowered::of(Some(Operand::local(dst, arr)), ty))
     }
 
@@ -88,7 +89,7 @@ impl<'p> FnBuilder<'_, '_, 'p> {
                 // A view is its first element's address and the length, as a `Buf`'s is.
                 let view = MirTy::Struct(LayoutId::VIEW);
                 let v = self.temp(view, Rvalue::Aggregate(vec![a, usize_op(n)]));
-                let slice = Ty::Slice(AMBIENT.to_string(), Box::new(elem_ty));
+                let slice = Ty::Slice(Box::new(elem_ty));
                 let m = Mutability::of(op.writes());
                 Ok(Lowered::of(Some(v), Ty::Borrow(m, Box::new(slice), None)))
             }
@@ -130,8 +131,17 @@ impl<'p> FnBuilder<'_, '_, 'p> {
         let x = coerce_to(&elem_ty, x);
         let elem = self.cx.mir_ty(&elem_ty, span)?;
         let n = len.known();
-        let arr = MirTy::Struct(self.cx.layouts.array(elem, n));
+        let ty = Ty::Array(len, Box::new(elem_ty));
+        let arr = self.cx.mir_ty(&ty, span)?;
         let dst = self.new_local(arr);
+        // Preserve a single memset for zero-filled buffers even when LLVM's loop passes are off.
+        if matches!(
+            x,
+            Operand::Fixed(_, 0) | Operand::Int(0) | Operand::Bool(false)
+        ) {
+            self.assign(Place::local(dst, arr), Rvalue::ZeroInit(arr));
+            return Ok(Lowered::of(Some(Operand::local(dst, arr)), ty));
+        }
         let base = self.addr_of_place(Place::local(dst, arr));
         // A held copy, so every element gets the value `x` had here.
         let x = match x {
@@ -143,7 +153,6 @@ impl<'p> FnBuilder<'_, '_, 'p> {
             me.assign(at, Rvalue::Use(x.clone()));
             Ok(())
         })?;
-        let ty = Ty::Array(len, Box::new(elem_ty));
         Ok(Lowered::of(Some(Operand::local(dst, arr)), ty))
     }
 

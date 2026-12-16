@@ -241,36 +241,16 @@ impl<'p> Checker<'p> {
             self.err(Rule::Type, span, msg);
         }
         match ty {
-            Ty::Bytes(Some(n)) => match n.value() {
-                Some(v) if i128::from(v) > BYTES_MAX => {
-                    self.err(
-                        Rule::Type,
-                        span,
-                        format!("`Bytes[{v}]` is larger than the {BYTES_MAX}-byte limit"),
-                    );
-                    false
-                }
-                _ => true,
-            },
-            Ty::Bytes(None) => {
-                self.err(
-                    Rule::Type,
-                    span,
-                    "`Bytes` is unsized: write it behind `&` or `&mut`",
-                );
-                false
-            }
-            Ty::Borrow(_, t, _) if matches!(**t, Ty::Bytes(None)) => true,
             Ty::Slice(..) => {
                 self.err(
                     Rule::Type,
                     span,
-                    "`Slice[r] T` is unsized: write it behind `&` or `&mut`",
+                    "`Slice T` is unsized: write it behind `&` or `&mut`",
                 );
                 false
             }
             Ty::Borrow(_, t, _) if matches!(**t, Ty::Slice(..)) => {
-                let Ty::Slice(_, elem) = &**t else {
+                let Ty::Slice(elem) = &**t else {
                     return true;
                 };
                 self.check_ty_wf_in(elem, ctx, span)

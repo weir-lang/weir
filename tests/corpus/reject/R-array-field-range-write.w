@@ -2,7 +2,7 @@
 // The range's loan refines `&h.arr`; its storage node `h` alone said the elements lay below `h`'s fields, where a write to `h.arr` would not reach (R-Loan clause 28).
 //~ ERROR R-Loan @11
 //~ UNCHECKED violation raw
-use std::slice::{get as slice_get, range as slice_range};
+use std::slice::{index as slice_get, range as slice_range};
 struct H: forget { arr: Array[3] Int, k: Int }
 fn main() -> Int {
     let h = H { arr: [1, 2, 3], k: 0 };

@@ -2,8 +2,8 @@
 // `pp.len` and `(*pp).len` are one term.
 //~ OUTCOME value 3
 use std::buf::{Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::slice as buf_slice};
-use std::slice::{get as slice_get};
-fn third(pp: &mut &Slice[heap] Int, o: &Slice[heap] Int) -> Int {
+use std::slice::{index as slice_get};
+fn third(pp: &mut &Slice Int, o: &Slice Int) -> Int {
     if 3usize < pp.len {
         slice_get<Int>(*pp, 2usize)
     } else { 0 }

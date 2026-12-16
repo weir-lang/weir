@@ -333,7 +333,7 @@ fn builtin_methods_are_declared() {
     use weir::syntax::FileId;
     const HEADS: [&str; 23] = [
         "Int", "u8", "u16", "u32", "u64", "usize", "i8", "i16", "i32", "i64", "isize", "f32",
-        "f64", "Simd", "Mask", "Option", "Arena", "Tracked", "Pool", "Str", "Bytes", "Atomic",
+        "f64", "Simd", "Mask", "Option", "Arena", "Tracked", "Pool", "Str", "[u8]", "Atomic",
         "Mutex",
     ];
     let mut declared = std::collections::BTreeSet::new();

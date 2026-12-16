@@ -1,6 +1,7 @@
-//! The byte built-ins of decision 389: `Bytes[n]` storage, byte borrows, and the bytes of a `Str`.
-//! A borrow of bytes is a `Place` rooted at `Root::Span`: its `(object, offset, length)` names the
-//! range, so a slice is a place too, and every access goes through the object's byte vector.
+//! The byte built-ins of decision 389 over `u8` views (R-Array *Bytes*), and the bytes of a
+//! `Str`. A view is a place rooted at `Root::RawSlice`: slots `k .. k + n` of an array's view
+//! allocation, whose elements its store holds (`elem_bytes`, `put_elem_bytes`), or of a raw
+//! allocation's `u8` slots (a `Buf<u8>`'s block), so a slice is a place too.
 
 use std::sync::Arc as Rc;
 
@@ -29,7 +30,7 @@ pub(super) fn int_arg(v: &Value<'_>) -> R<i128> {
 }
 
 /// The `u8` a byte built-in writes.
-fn byte_arg(v: &Value<'_>) -> R<u8> {
+pub(super) fn byte_arg(v: &Value<'_>) -> R<u8> {
     match v {
         Value::Fixed(IntTy::U8, n) => Ok(*n as u8),
         // An unsuffixed literal stays `Int` at runtime; R-IntLit already range-checked it as `u8`.
@@ -62,122 +63,87 @@ fn arr<'p, const N: usize>(vals: Vec<Value<'p>>) -> R<[Value<'p>; N]> {
         .or_else(|_| ill("a byte built-in is applied to the wrong number of arguments"))
 }
 
-/// Where a byte borrow's bytes live: a `Bytes` object's byte vector, or the `u8` slots of a raw
-/// allocation that `slice_bytes` views (read-only) or `slice_bytes_mut` views (read and write).
+/// Where a byte view's bytes live: the elements of array `.1` through its view allocation `.0`
+/// (`RawAlloc::elems`), or the `u8` slots of raw allocation `.0`.
 #[derive(Clone, Copy)]
 pub(super) enum ByteSrc {
-    Obj(Id),
+    Elems(Id, Id),
     Raw(Id),
 }
 
-/// Where a byte write lands (`span_mut_arg`): its bytes, and, for a `Bytes` object, the place
-/// holding it when known, which the write stamps (frozen-referent, `stamp_bytes`).
-pub(super) struct ByteSink<'p> {
-    src: ByteSrc,
-    home: Option<Place<'p>>,
-}
-
-/// What `span_walk` finds: the range `span_of` names, the place the walk reduced the borrow's
-/// to when it followed a reference or entered a box, and the zone it ended in.
-type SpanWalk<'p> = (ByteSrc, usize, usize, Option<Place<'p>>, Zone);
+/// What `span_walk` finds: the range `span_of` names and the zone the walk ended in.
+type SpanWalk = (ByteSrc, usize, usize, Zone);
 
 impl<'a, 'p, 't> M<'a, 'p, 't> {
-    /// A byte built-in's operand walk ended at `slot`: its source's tag is the walk's now
-    /// (`Na::span_via`).
-    fn na_span_via(&self, slot: Slot) {
-        if !self.na.watching() {
-            return;
-        }
-        let key = match slot {
-            Slot::Span(o, ..) | Slot::Whole(o) => (false, o),
-            Slot::RawSlice(a, ..) => (true, a),
-            s => match self.slot_val(s) {
-                Some(&Value::Obj(o)) => (false, o),
-                _ => return,
-            },
-        };
-        self.na.span_via(key, self.via.get());
-    }
-
     /// A byte built-in accesses `src`: through the tag its operand's walk ended in
     /// (`Na::span_use`).
     fn na_span_use(&self, src: ByteSrc) {
         if !self.na.watching() {
             return;
         }
-        let key = match src {
-            ByteSrc::Obj(o) => (false, o),
-            ByteSrc::Raw(a) => (true, a),
-        };
+        let (ByteSrc::Elems(a, _) | ByteSrc::Raw(a)) = src;
         self.via
-            .set(self.na.span_use(key).unwrap_or(super::alias::UNKNOWN));
+            .set(self.na.span_use(a).unwrap_or(super::alias::UNKNOWN));
     }
 
     /// A shared view of static bytes `b`: a `b"…"` literal's, or a `Str`'s (`str_bytes`). One
-    /// `Bytes` object per distinct contents, made at first use and never freed, whose bytes count
-    /// against no limit, as native code's read-only global's do not (decision 4298).
+    /// byte array per distinct contents, made at first use and never freed, whose bytes count
+    /// against no limit, as native code's read-only global's do not (decision 4298), viewed as
+    /// any array is (`array_view_alloc`).
     pub(super) fn static_bytes(&mut self, b: &[u8]) -> Value<'p> {
-        let o = match self.statics.get(b) {
-            Some(&o) => o,
+        let view = match self.statics.get(b) {
+            Some(&a) => a,
             None => {
-                let o = self.new_obj(ObjKind::Bytes, Vec::new(), Vec::new(), None);
-                self.objs[o].bytes = b.to_vec();
-                self.statics.insert(b.to_vec(), o);
-                o
+                let o = self.byte_array(b.to_vec(), false);
+                let a = self.array_view_alloc(o);
+                self.raw[a].read_only = true;
+                self.statics.insert(b.to_vec(), a);
+                a
             }
         };
         let a = Access::unstamped(false);
-        Value::Ref(Rc::new(Place::at(Root::Span(o, 0, b.len()))), a)
+        Value::Ref(Rc::new(Place::at(Root::RawSlice(view, 0, b.len()))), a)
     }
 
-    /// The byte range a borrow with access `a` names: `(source, offset, length)`. A borrow of a
-    /// whole `Bytes` names all of it; `slice_bytes`'s view names the `u8` slots of its slice
-    /// (decision 4031). Its walk is a use of the borrow (frozen-referent).
+    /// The byte range a borrow with access `a` names: `(source, offset, length)`, the slots of
+    /// the view it is. Its walk is a use of the borrow (frozen-referent).
     pub(super) fn span_of(&self, p: &Place<'p>, a: Access) -> R<(ByteSrc, usize, usize)> {
-        let (src, off, len, _, _) = self.span_walk(p, a)?;
+        let (src, off, len, _) = self.span_walk(p, a)?;
         Ok((src, off, len))
     }
 
-    /// `span_of`, with the place its walk reduced `p` to when it followed a reference or entered
-    /// a box, and the zone it ended in.
-    fn span_walk(&self, p: &Place<'p>, a: Access) -> R<SpanWalk<'p>> {
+    /// `span_of`, with the zone its walk ended in.
+    fn span_walk(&self, p: &Place<'p>, a: Access) -> R<SpanWalk> {
         let mut zone = self.through(Zone::OPEN, a);
-        let (slot, deeper) = self.walk_in(p, None, &mut zone)?;
-        self.na_span_via(slot);
-        let o = match slot {
-            Slot::Span(o, off, len) => {
-                self.check_obj(o)?;
-                return Ok((ByteSrc::Obj(o), off, len, deeper, zone));
-            }
-            Slot::RawSlice(a, k, n) => return Ok((ByteSrc::Raw(a), k, n, deeper, zone)),
-            Slot::Whole(o) => o,
-            s => {
-                if let Slot::Raw(a, k) = s {
-                    self.raw_init(a, k)?;
-                }
-                match self.slot_val(s) {
-                    Some(Value::Obj(o)) => *o,
-                    Some(_) => return ill("a byte built-in takes a `Bytes`"),
-                    None => return viol(Monitor::ObjectLiveness, "a moved-out place is read"),
-                }
-            }
+        let (slot, _) = self.walk_in(p, None, &mut zone)?;
+        let Slot::RawSlice(a, k, n) = slot else {
+            return ill("a byte built-in takes a view of `u8`s");
         };
-        self.check_obj(o)?;
-        if !matches!(self.objs[o].kind, ObjKind::Bytes) {
-            return ill("a byte built-in takes a `Bytes`");
+        // Its source's tag is the walk's now (`Na::span_via`).
+        if self.na.watching() {
+            self.na.span_via(a, self.via.get());
         }
-        let len = self.objs[o].bytes.len();
-        Ok((ByteSrc::Obj(o), 0, len, deeper, zone))
+        // An array's view names its elements, each in range (`array_view`, `slice`): a use of
+        // it needs only the array live, reported as its storage's end is (`check_obj`).
+        let src = match self.raw[a].elems {
+            Some(o) => {
+                self.check_obj(o)?;
+                ByteSrc::Elems(a, o)
+            }
+            None => ByteSrc::Raw(a),
+        };
+        Ok((src, k, n, zone))
     }
 
     /// Bytes `off .. off + n` of `src`, each read as `byte_at` reads it: recorded for the race
-    /// monitor, a raw slot checked live and initialised as a borrow's use of it is.
+    /// monitor, a raw slot checked live and initialised as a borrow's use of it is (an array's
+    /// elements were checked by the operand's walk, `span_walk`).
     pub(super) fn read_span(&mut self, src: ByteSrc, off: usize, n: usize) -> R<Vec<u8>> {
         self.na_span_use(src);
         match src {
-            ByteSrc::Obj(o) => {
-                self.bytes_access(o, off, n, Acc::Read)?;
-                Ok(self.objs[o].bytes[off..off + n].to_vec())
+            ByteSrc::Elems(_, o) => {
+                self.elems_access(o, off, n, Acc::Read)?;
+                self.elem_bytes(o, off, n)
             }
             ByteSrc::Raw(a) => {
                 let mut out = Vec::with_capacity(n);
@@ -195,14 +161,14 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
 
     /// Writes `data` at bytes `off ..` of `to`, each byte as `byte_set` writes it: recorded for
     /// the race monitor, a raw slot checked live (a write initialises it, as `ptr_write` does),
-    /// a `Bytes` object's stamped with its home (`stamp_bytes`).
-    pub(super) fn write_span(&mut self, to: ByteSink<'p>, off: usize, data: &[u8]) -> R<()> {
-        self.na_span_use(to.src);
-        match to.src {
-            ByteSrc::Obj(o) => {
-                self.bytes_access(o, off, data.len(), Acc::Write)?;
-                self.objs[o].bytes[off..off + data.len()].copy_from_slice(data);
-                self.stamp_bytes(o, to.home)?;
+    /// an array's elements stamped where it is held (`stamp_elems`).
+    pub(super) fn write_span(&mut self, to: ByteSrc, off: usize, data: &[u8]) -> R<()> {
+        self.na_span_use(to);
+        match to {
+            ByteSrc::Elems(_, o) => {
+                self.elems_access(o, off, data.len(), Acc::Write)?;
+                self.put_elem_bytes(o, off, data);
+                self.stamp_elems(o, off, data.len())?;
             }
             ByteSrc::Raw(a) => {
                 for (i, b) in (off..).zip(data) {
@@ -220,23 +186,45 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         Ok(())
     }
 
-    /// The length of a `Str` or a borrow of bytes, the values a `requires` may take the `len`
-    /// of besides a field path's; `None` for any other value.
+    /// The device's write of `data` at the start of the `&mut` operand `to` (`span_mut_arg`'s
+    /// answer): `write_span`'s, and frozen-referent sees all of the operand written however
+    /// little of it `data` covers, the write through it that ends every loan of it (R-Sys clause
+    /// 3, decision 7776): an array's elements at once (`stamp_elems`), a raw allocation's
+    /// initialised slots, the ones a borrow could have read, at one stamp.
+    pub(super) fn device_write(
+        &mut self,
+        (to, off, len): (ByteSrc, usize, usize),
+        data: &[u8],
+    ) -> R<()> {
+        self.write_span(to, off, data)?;
+        // The prefix already has write stamps. Only the unused tail still needs marking.
+        let len = len - data.len();
+        if len == 0 {
+            return Ok(());
+        }
+        let off = off + data.len();
+        match to {
+            ByteSrc::Elems(_, o) => self.stamp_elems(o, off, len),
+            ByteSrc::Raw(a) => {
+                let first = self.raw[a].slots.range(off..off + len).next();
+                let Some(first) = first.map(|(&k, _)| k) else {
+                    return Ok(());
+                };
+                self.stamp_write(&Place::at(Root::Raw(a, first)))?;
+                let (t, raw) = (self.stamp, &mut self.raw[a]);
+                for (&k, _) in raw.slots.range(first + 1..off + len) {
+                    raw.stamps.insert(k, t);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// The length of a `Str`, the value a `requires` may take the `len` of besides a field
+    /// path's (a view's `len` is its own field path, `walk_in`); `None` for any other value.
     pub(super) fn byte_len(&self, v: &Value<'p>) -> R<Option<usize>> {
         Ok(match v {
             Value::Str(s) => Some(s.len()),
-            Value::Ref(p, _) => match p.root {
-                // A span place has no path (`walk_in`).
-                Root::Span(_, _, n) => Some(n),
-                // A slice view's `len` is its own field path (`walk_in`).
-                Root::RawSlice(..) => None,
-                _ => match self.peek(p)? {
-                    Value::Obj(o) if matches!(self.objs[o].kind, ObjKind::Bytes) => {
-                        Some(self.objs[o].bytes.len())
-                    }
-                    _ => None,
-                },
-            },
             _ => None,
         })
     }
@@ -244,30 +232,22 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
     /// The access and byte range of a borrow argument.
     pub(super) fn span_arg(&self, v: &Value<'p>) -> R<(Access, ByteSrc, usize, usize)> {
         let Value::Ref(p, a) = v else {
-            return ill("a byte built-in takes a borrow of `Bytes`");
+            return ill("a byte built-in takes a view of `u8`s");
         };
         let (src, off, len) = self.span_of(p, *a)?;
         Ok((*a, src, off, len))
     }
 
-    /// Like `span_arg`, for a built-in that writes: the borrow must be `&mut`. A `Bytes` object
-    /// is held where the borrow's walk ended, or, for a span, where it was cut (`home`).
-    pub(super) fn span_mut_arg(&self, v: &Value<'p>) -> R<(ByteSink<'p>, usize, usize)> {
+    /// Like `span_arg`, for a built-in that writes: the borrow must be `&mut`.
+    pub(super) fn span_mut_arg(&self, v: &Value<'p>) -> R<(ByteSrc, usize, usize)> {
         let Value::Ref(p, a) = v else {
-            return ill("a byte built-in takes a borrow of `Bytes`");
+            return ill("a byte built-in takes a view of `u8`s");
         };
-        let (src, off, len, deeper, _) = self.span_walk(p, *a)?;
+        let (src, off, len, _) = self.span_walk(p, *a)?;
         if !a.write {
             return ill("a byte write through a shared borrow");
         }
-        let home = match src {
-            ByteSrc::Obj(o) => match deeper.as_ref().map_or(p.root, |q| q.root) {
-                Root::Span(..) => self.home(o),
-                _ => Some(deeper.unwrap_or_else(|| Place::clone(p))),
-            },
-            ByteSrc::Raw(_) => None,
-        };
-        Ok((ByteSink { src, home }, off, len))
+        Ok((src, off, len))
     }
 
     /// The bytes of a `Str` argument.
@@ -276,16 +256,6 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             Value::Str(s) => Ok(s),
             _ => ill("a byte built-in takes a `Str`"),
         }
-    }
-
-    /// `bytes_new(n)`.
-    pub(super) fn bytes_new(&mut self, vals: Vec<Value<'p>>) -> R<Mode<'p>> {
-        let [n] = arr(vals)?;
-        let n = int_arg(&n)?;
-        if !(0..=BYTES_MAX).contains(&n) {
-            return ill(format!("`bytes` length {n} is outside `0..={BYTES_MAX}`"));
-        }
-        Ok(Mode::Ret(Value::Obj(self.new_bytes(n as usize)?)))
     }
 
     /// An out-of-range byte op: a panic site panics through its `Panic`; the proved form,
@@ -376,31 +346,28 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             BytesOp::Slice | BytesOp::SliceMut => {
                 let [b, lo, hi] = arr(vals)?;
                 let Value::Ref(p, a) = &b else {
-                    return ill("a byte built-in takes a borrow of `Bytes`");
+                    return ill("a byte built-in takes a view of `u8`s");
                 };
-                let (a, (src, off, len, _, zone)) = (*a, self.span_walk(p, *a)?);
-                // The span names `o` but not where it lives: record that (storage.rs).
-                if let ByteSrc::Obj(o) = src {
-                    self.bytes_base(p, o)?;
-                }
+                let (a, (src, off, len, zone)) = (*a, self.span_walk(p, *a)?);
                 let (lo, hi) = (int_arg(&lo)?, int_arg(&hi)?);
                 if op == BytesOp::SliceMut && !a.write {
-                    return ill("`slice_mut` takes a `&mut Bytes`");
+                    return ill("`slice_mut` takes a `&mut Slice u8`");
                 }
                 if !(lo >= 0 && lo <= hi && hi <= len as i128) {
                     return self.byte_trap(op, &caps, SLICE_OOB, env);
                 }
                 let (lo, hi) = (lo as usize, hi as usize);
-                let root = match src {
-                    ByteSrc::Obj(o) => Root::Span(o, off + lo, hi - lo),
-                    ByteSrc::Raw(r) => Root::RawSlice(r, off + lo, hi - lo),
-                };
+                let (ByteSrc::Elems(r, _) | ByteSrc::Raw(r)) = src;
                 // A `slice` is a shared view whatever its argument's access; `slice_mut` keeps
                 // `&mut`. Either is a borrow made now, as `&*b` is: past a handle it freezes
                 // nothing.
-                let mut place = Place::at(root);
+                let mut place = Place::at(Root::RawSlice(r, off + lo, hi - lo));
                 place.via = p.via;
-                let a = self.access_in(&place, a.write && op == BytesOp::SliceMut, zone);
+                let write = a.write && op == BytesOp::SliceMut;
+                let a = self.access_in(&place, write, zone);
+                if let ByteSrc::Elems(_, o) = src {
+                    self.note_lent(o, write);
+                }
                 Value::Ref(Rc::new(place), a)
             }
             BytesOp::StrLen => {
@@ -464,30 +431,25 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             // Reads no byte: the view's first byte in storage.rs's address model.
             BytesOp::AlignOffset => {
                 let [b, n] = arr(vals)?;
-                let Value::Ref(p, a) = &b else {
-                    return ill("a byte built-in takes a borrow of `Bytes`");
-                };
-                let (src, off, _, deeper, _) = self.span_walk(p, *a)?;
-                let addr = match src {
-                    ByteSrc::Obj(o) => self.bytes_base_at(deeper.as_ref().unwrap_or(p), o) + off,
-                    ByteSrc::Raw(r) => self.ptr_addr(r, off),
-                };
+                let (_, ByteSrc::Elems(r, _) | ByteSrc::Raw(r), off, _) = self.span_arg(&b)?;
+                let addr = self.ptr_addr(r, off);
                 let n = usize::try_from(int_arg(&n)?).map_or(1, |n| n.max(1));
                 usize_val((n - addr % n) % n)
             }
             BytesOp::MapBytes => {
                 let [f] = arr(vals)?;
                 let f = self.fd_of(&f)?;
-                match &self.fds[f] {
-                    Desc::File(OpenFile {
-                        snapshot: Some(o), ..
-                    }) => {
-                        let o = *o;
-                        let len = self.objs[o].bytes.len();
+                let snapshot = match &self.fds[f] {
+                    Desc::File(OpenFile { snapshot, .. }) => *snapshot,
+                    _ => None,
+                };
+                match snapshot {
+                    Some(o) => {
+                        let (view, len) = (self.array_view_alloc(o), self.objs[o].arity());
                         let a = Access::unstamped(false);
-                        Value::Ref(Rc::new(Place::at(Root::Span(o, 0, len))), a)
+                        Value::Ref(Rc::new(Place::at(Root::RawSlice(view, 0, len))), a)
                     }
-                    _ => self.static_bytes(&[]),
+                    None => self.static_bytes(&[]),
                 }
             }
         };

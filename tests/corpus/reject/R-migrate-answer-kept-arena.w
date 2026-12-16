@@ -6,12 +6,12 @@ effect K { linear op a() -> Unit; }
 handler Pass for K { linear a() cont k { resume k(()) } }
 fn hop[mv: Io]() -> Unit { shield { mv.readable() } }
 fn main() -> Int { with mv = WorkStealing {
-    let al_buf = bytes_new(4096);
-    with al = Bump(&mut al_buf, 0usize) {
+    let al_buf = array_repeat(0u8, 4096);
+    with al = Bump(array_view_mut(&mut al_buf), 0usize) {
         let a = arena[al]();
         let x = with h = Pass { h.a(); hop[mv](); a };
         forget x;
         1
     }
 } }
-handler Bump(mut buf: &mut Bytes, mut used: usize) for Alloc { tail alloc(l: Layout) { unsafe { mem_from_ptr(bump_alloc(bytes_storage(&mut *self.buf), &mut self.used, &l), l.size) } } tail free(p: Mem[_]) { discard p } tail resize(p: &mut Mem[_], l: Layout) { () } }
+handler Bump(mut buf: &mut Slice u8, mut used: usize) for Alloc { tail alloc(l: Layout) { unsafe { mem_from_ptr(bump_alloc(bytes_storage(&mut *self.buf), &mut self.used, &l), l.size) } } tail free(p: Mem[_]) { discard p } tail resize(p: &mut Mem[_], l: Layout) { () } }

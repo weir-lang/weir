@@ -2,8 +2,8 @@
 // The call's value carries the node `a[..]` and its loan, not `a`: the body's end judges what that node depends on (R-Disjoint clause 1, R-Escape clause 10). Hole 10050 accepted it.
 //~ ERROR R-Escape @8
 //~ UNCHECKED violation raw
-use std::slice::{get as slice_get, range as slice_range};
-fn view() -> &Slice[_] Int {
+use std::slice::{index as slice_get, range as slice_range};
+fn view() -> &Slice Int {
     let a = [1, 2, 3];
     slice_range<Int>(array_view(&a), 0usize, 3usize)
 }

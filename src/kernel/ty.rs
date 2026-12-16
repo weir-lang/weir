@@ -262,7 +262,6 @@ impl<'p> W<'p> {
             Ty::Char => return self.reject("`char` type", span),
             Ty::Simd(..) => return self.reject_ty("`Simd` type", ty, span),
             Ty::Mask(..) => return self.reject_ty("`Mask` type", ty, span),
-            Ty::Bytes(_) => return self.reject("`Bytes` type", span),
             Ty::Array(..) => return self.reject_ty("inline array type", ty, span),
             Ty::Error | Ty::NewQueue | Ty::NewSlots | Ty::Answer(_) => {
                 return self.reject("checker-internal type", span);

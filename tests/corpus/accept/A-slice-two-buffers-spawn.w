@@ -1,7 +1,7 @@
 // corpus.md §5.K.30 A-slice-two-buffers-spawn ✅ R-Disjoint: two `&mut` views of two different buffers, one handed to each task
 
 use std::buf::{Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::get as buf_get, Buf::slice_mut as buf_slice_mut};
-use std::slice::{get_mut as slice_ref_mut};
+use std::slice::{index_mut as slice_ref_mut};
 // --- shared setup ---
 effect Tasks {
     tail op open() -> Group;
@@ -61,7 +61,7 @@ handler Scope[t: Tasks portable migrates cross](g: Group) for Fork shared cross 
 // kills src/check/facts.rs:1825:9 `!` deletion in elements_overlap: element ranges of different buffers share no storage, so R-Spawn admits both tasks. Ported from `Nursery` children (the `Spawn` stack is gone).
 //~ OUTCOME value 3
 //~ EVERY value 3
-fn fill(s: &mut Slice[_] Int, x: Int) -> Unit {
+fn fill(s: &mut Slice Int, x: Int) -> Unit {
     let i = 0usize;
     loop {
         if i < s.len {

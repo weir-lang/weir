@@ -5,15 +5,15 @@
 use std::alloc::{bump_alloc};
 struct V: forget { x: Int }
 fn work[a: Alloc](n: Int) -> Int { let v = new[a] V { x: n }; let r = v.x; forget v; r }
-handler Fb(mut buf: &mut Bytes, mut used: usize) for Alloc {
+handler Fb(mut buf: &mut Array[8192] u8, mut used: usize) for Alloc {
     tail alloc(l: Layout) { unsafe { mem_from_ptr(bump_alloc(bytes_storage(&mut *self.buf), &mut self.used, &l), l.size) } }
-    tail free(q: Mem[_]) { discard q; let n = bytes_len(&*self.buf); () }
+    tail free(q: Mem[_]) { discard q; let n = bytes_len(array_view(&*self.buf)); () }
     tail resize(q: &mut Mem[_], l: Layout) { () }
 }
 effect Ex { raise op boom() -> !; }
 handler Catch for Ex { raise boom() { 7 } }
 fn main() -> Int {
-    let al_buf = Store { b: bytes_new(8192) };
+    let al_buf = Store { b: array_repeat(0u8, 8192) };
     with al = Fb(&mut al_buf.b, 0usize) {
         with c = Catch {
             let s = arena[al]();
@@ -23,4 +23,4 @@ fn main() -> Int {
         }
     }
 }
-struct Store: forget { b: Bytes[8192] }
+struct Store: forget { b: Array[8192] u8 }

@@ -40,7 +40,7 @@
 //! size, so a pattern whose DFA needs more states than they hold runs on the Pike VM. A pattern
 //! is bytes and must be UTF-8; replacements append to a buffer the caller hands in.
 use buf::{Buf};
-use bytes::{ends_with, find, find_byte, is_ascii_alphanumeric, range, starts_with};
+use bytes::{find, find_byte, is_ascii_alphanumeric, range};
 use char::{};
 use clone::{Clone, CopyClone, DeriveClone};
 use cmp::{Eq};
@@ -3741,7 +3741,7 @@ impl States {
                 (v >> 16 & 255).wrap::<u8>(),
                 (v >> 24).wrap::<u8>(),
             ];
-            if k != self.store.len() || !self.store.try_extend_from_bytes(&le[..]) { return }
+            if k != self.store.len() || !self.store.try_extend_from_slice(&le[..]) { return }
         };
         self.top = k +% 4;
     }
@@ -3760,7 +3760,7 @@ impl States {
         while self.store.len() < end {
             let n = end -% self.store.len();
             let n = if n < 64 { n } else { 64 };
-            if !self.store.try_extend_from_bytes(&blank[..n]) { break }
+            if !self.store.try_extend_from_slice(&blank[..n]) { break }
         }
         self.top = end;
     }
@@ -5536,8 +5536,8 @@ impl<r> Seq in r {
 
     // Appends the literal `a` followed by `b`.
     fn push(&mut self, a: &[u8], b: &[u8], exact: Bool) with Alloc in r {
-        self.bytes.extend_from_bytes(a);
-        self.bytes.extend_from_bytes(b);
+        self.bytes.extend_from_slice(a);
+        self.bytes.extend_from_slice(b);
         self.ends.push(self.bytes.len().wrap::<u32>());
         self.exact.push(exact);
     }
@@ -5548,7 +5548,7 @@ impl<r> Seq in r {
         let n = self.len();
         if n > 0 && self.last_len() == a.len() +% b.len() {
             let last = self.lit(n -% 1);
-            if starts_with(last, a) && ends_with(last, b) {
+            if last.starts_with(a) && last.ends_with(b) {
                 let k = n -% 1;
                 if k < self.exact.len() && !exact { self.exact[k] = false };
                 return
@@ -5689,7 +5689,7 @@ fn kept<r>(
         let k = usize::from(table[slot]) -% 1;
         if k < hashes.len() && hashes[k] == h {
             let x = out.lit(k);
-            if x.len() == n && starts_with(l, x) { return true }
+            if x.len() == n && l.starts_with(x) { return true }
         };
         slot = (slot +% 1) & mask;
     }
@@ -6124,7 +6124,7 @@ fn lits_of<r>(s: &Seq in r) -> Lits in r with Alloc in r {
     for i in 0..n {
         let l = s.lit(i);
         if l.len() > maxlen { maxlen = l.len() };
-        t.bytes.extend_from_bytes(l);
+        t.bytes.extend_from_slice(l);
         t.ends.push(t.bytes.len().wrap::<u32>());
     }
     t.minlen = minlen;
@@ -8945,7 +8945,7 @@ impl<r> Regex in r {
             PikeVm => None,
         };
         let pat: Buf<u8> in r = Buf::with_capacity(pattern.len());
-        pat.extend_from_bytes(pattern);
+        pat.extend_from_slice(pattern);
         // FNV-1a over the pattern, then the engine.
         let id: u64 = 14695981039346656037;
         for i in 0..pattern.len() { id = (id ^ u64::from(pattern[i])) *% 1099511628211 }
@@ -9552,11 +9552,11 @@ impl Regex {
         while i < n {
             let rest = &rep[i..];
             let Some(k) = find_byte(rest, b'$') else {
-                dst.extend_from_bytes(rest);
+                dst.extend_from_slice(rest);
                 return
             };
             let d = i +% k;
-            if k <= rest.len() { dst.extend_from_bytes(&rest[..k]) };
+            if k <= rest.len() { dst.extend_from_slice(&rest[..k]) };
             let next = d +% 1;
             if next < n && rep[next] == b'$' {
                 dst.push(b'$');
@@ -9578,7 +9578,7 @@ impl Regex {
             };
             if let Some(g) = group {
                 if let Some((s0, e0)) = locs.get(g) {
-                    if s0 <= e0 && e0 <= hay.len() { dst.extend_from_bytes(&hay[s0..e0]) }
+                    if s0 <= e0 && e0 <= hay.len() { dst.extend_from_slice(&hay[s0..e0]) }
                 }
             }
         }
@@ -9643,17 +9643,17 @@ fn replace_n<s, t>(
     let last: usize = 0;
     let count: usize = 0;
     while let Some(m) = it.next_captures(re, cache, hay, &mut locs) {
-        if last <= m.start && m.start <= hay.len() { out.extend_from_bytes(&hay[last..m.start]) };
+        if last <= m.start && m.start <= hay.len() { out.extend_from_slice(&hay[last..m.start]) };
         if expands {
             re.expand(&locs, hay, replacement, out)
         } else {
-            out.extend_from_bytes(replacement)
+            out.extend_from_slice(replacement)
         };
         last = m.end;
         count +%= 1;
         if limit > 0 && count >= limit { break }
     }
-    if last <= hay.len() { out.extend_from_bytes(&hay[last..]) };
+    if last <= hay.len() { out.extend_from_slice(&hay[last..]) };
 }
 
 // The capture reference at the `$` at `d` of `rep` (regex-automata's `find_cap_ref`): the

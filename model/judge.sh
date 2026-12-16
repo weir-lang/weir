@@ -63,9 +63,17 @@ export -f judge_one
 
 # judge_files: judge_one over the NUL-separated file names on stdin, $jobs at a time; records
 # sorted by file name so reports do not depend on scheduling.
-judge_files() {
-    xargs -0 -P "$jobs" -n 64 bash -c 'for f; do judge_one "$f"; done' _ | sort -t $'\037' -k2,2
-}
+judge_files() (
+    # A diagnostic record can exceed PIPE_BUF; only one worker at a time owns each slot.
+    local parts
+    parts=$(mktemp -d) || return
+    trap 'rm -rf "$parts"' EXIT
+    xargs -0 -P "$jobs" --process-slot-var=slot -n 64 bash -c '
+        out=$1/$slot; shift
+        for f; do judge_one "$f"; done >>"$out"
+    ' _ "$parts" || return
+    sort -t $'\037' -k2,2 "$parts"/*
+)
 
 # accepted_stuck <kw verdict> <proofs> <run>: the model's checker or check₂ on some level accepted
 # a program whose run reached a stuck state, a model bug (for check₂ a contradiction of that

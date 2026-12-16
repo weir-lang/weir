@@ -4,8 +4,8 @@
 use std::alloc::{FixedBuffer};
 struct Voice: forget { id: Int }
 fn main[p: Process]() -> Int within realtime {
-    let buf = bytes_new(24usize);
-    with pool = FixedBuffer[p](&mut buf, 0usize) {
+    let buf = array_repeat(0u8, 24usize);
+    with pool = FixedBuffer[p](array_view_mut(&mut buf), 0usize) {
         let a = new[pool] Voice { id: 7 };
         let n = a.id;
         forget a;

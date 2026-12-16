@@ -8,7 +8,7 @@ use std::alloc::{FixedBuffer};
 struct V: forget { x: Int }
 fn work[a: Alloc](n: Int) -> Int { let v = new[a] V { x: n }; let r = v.x; forget v; r }
 fn main[p: Process]() -> Int {
-    let buf = bytes_new(4096);
-    let s = with al = FixedBuffer[p](&mut buf, 0usize) { arena[al]() };
+    let buf = array_repeat(0u8, 4096);
+    let s = with al = FixedBuffer[p](array_view_mut(&mut buf), 0usize) { arena[al]() };
     with s { work[s.alloc](5) }
 }

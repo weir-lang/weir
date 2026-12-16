@@ -3,8 +3,8 @@
 //~ ERROR W-Type @9
 //~ ERROR R-EntryFact @10
 //~ ERROR W-Type @10
-use std::slice::{get as slice_get};
-fn f(s: &mut Slice[_] Int) -> Int {
+use std::slice::{index as slice_get};
+fn f(s: &mut Slice Int) -> Int {
     if 2usize < s.len {
         replace(&mut s.len, 1usize);
         slice_get<Int>(s, 2usize)

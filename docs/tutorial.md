@@ -1478,12 +1478,12 @@ error[R-Invariant]: this write may break `Span`'s invariant `lo <= hi`
    = the facts here do not entail it
 ```
 
-`&v[lo..hi]` is a `Slice` view of elements `lo` to `hi`. Its bounds need a proof like an index: `hi <= v.len()`. `&v[i]` is a reference into the buffer, so the buffer cannot grow while that reference is live.
+`&v[lo..hi]` is a view `&[T]` of elements `lo` to `hi`, as in Rust. Its bounds need a proof like an index: `hi <= v.len()`. `&v[i]` is a reference into the buffer, so the buffer cannot grow while that reference is live.
 
 ```weir
 use std::buf::{Buf};
 
-fn total(s: &Slice<Int>) -> Int {
+fn total(s: &[Int]) -> Int {
     let t = 0;
     for x in s { t +%= *x };
     t
@@ -1658,7 +1658,7 @@ error[R-Init]: `&out` parameter `p` of `fill` is not initialised on every path t
 // The first of sixteen bytes equal to `b`, one compare for the whole group.
 use std::buf::{Buf};
 
-fn find16(s: &Slice<u8>, b: u8) -> Option<usize> {
+fn find16(s: &[u8], b: u8) -> Option<usize> {
     if 16 <= s.len() {
         Simd::<u8, 16>::load(s, 0).simd_eq(Simd::splat(b)).first_set()
     } else {
@@ -1687,7 +1687,7 @@ Try it: drop the `if` around the load. The load then needs `16 <= s.len`, which 
 // The first of sixteen bytes equal to `b`, one compare for the whole group.
 use std::buf::{Buf};
 
-fn find16(s: &Slice<u8>, b: u8) -> Option<usize> {
+fn find16(s: &[u8], b: u8) -> Option<usize> {
     Simd::<u8, 16>::load(s, 0).simd_eq(Simd::splat(b)).first_set()
 }
 
@@ -1707,13 +1707,13 @@ error[R-EntryFact]: `Simd::<u8, 16>::load(s, 0)` needs `0usize + 16 <= s.len`
   |
 5 |     Simd::<u8, 16>::load(s, 0).simd_eq(Simd::splat(b)).first_set()
   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^
-  = `simd_load` requires `i + 16 <= s.len` at entry, and no fact here proves it; no fact here names
+  = `load_le` requires `at + 16 <= b.len` at entry, and no fact here proves it; no fact here names
     `s.len` beyond its type; establish it with a dominating `if`, write `requires 16 <= s.len` on
     `find16` so its callers establish it, or call a checked form
 help: write `requires 16 <= s.len` on `find16`
   |
-4 | fn find16(s: &Slice<u8>, b: u8) -> Option<usize> requires 16 <= s.len {
-  |                                                  +++++++++++++++++++++
+4 | fn find16(s: &[u8], b: u8) -> Option<usize> requires 16 <= s.len {
+  |                                             +++++++++++++++++++++
 ```
 
 A format's fast path rarely needs a `Simd` of its own: `std::scan` has the loops. `blocks(b, from, fill)` visits a byte view 64 bytes at a time, its last block padded with `fill`; a block's tests answer a `u64` whose bit `k` is the block's byte `k`, with the padding never set, so counting is `count_ones` and the bit operators combine tests. `Quotes` carries, from block to block, which bytes lie inside double-quoted strings (a backslash escaping the quote after it), and the searches (`find`, `count`, `skip_while`, …) take a whole view:
@@ -1785,9 +1785,9 @@ error[R-BoundSupply]: `audio_bad` runs within `realtime`, but the `Alloc` capabi
 
 `: forget` lets `forget v` skip a value's destruction. `new[pool]` names the capability to allocate through explicitly. `audio_ok` has no `Alloc` in its row, so nothing it does can reach the heap; the 64 bytes come from `main`'s frame.
 
-An allocator serves one region, and a value goes to the allocator serving the region its type names, not to the innermost `Alloc`: inside `with pool = FixedBuffer(&mut buf, 0) { … }`, `let b: Buf<i16> in pool = Buf::with_capacity(64)` takes its storage from `buf`, while an unannotated `Buf::with_capacity(64)` stays on the region the outer heap serves. Several buffers may come from one pool, or from pools nested one inside another; pushing into each, and lending them `&mut` to one call, checks, since distinct allocations do not overlap. A function taking them names a region parameter per buffer, `fn mix<o, v>(out: &mut Slice<i16> in o, voices: &mut Slice<Voice> in v)`, so it accepts slices of any of them.
+An allocator serves one region, and a value goes to the allocator serving the region its type names, not to the innermost `Alloc`: inside `with pool = FixedBuffer(&mut buf, 0) { … }`, `let b: Buf<i16> in pool = Buf::with_capacity(64)` takes its storage from `buf`, while an unannotated `Buf::with_capacity(64)` stays on the region the outer heap serves. Several buffers may come from one pool, or from pools nested one inside another; pushing into each, and lending them `&mut` to one call, checks, since distinct allocations do not overlap. A function taking them takes views, `fn mix(out: &mut [i16], voices: &mut [Voice])`, which name no region, so it accepts slices of any of them.
 
-A panic in real-time code needs a handler whose own clauses stay inside the limit. The prelude's `RtFailsafe` is one: its `panic` stores `"fault"` through `Signal` and stops the process through `Process`, with nothing formatted or allocated. Install it in the entry the audio thread calls, and run that entry within `realtime` too, so the `Signal` and `Process` it hands `RtFailsafe` are known to stay inside the limit: `fn entry(out: &mut Slice<i16>) within realtime with Signal, Process { with RtFailsafe { callback(out) } }`, where `callback` is `within realtime with Panic`. Without the limit, those capabilities could be any caller's, and the check reports their rows as `names any`, every effect, with `ground { … }` listing what may happen underneath: every ground atom but `diverge` (code that may run forever). A `raise` handler of your own works as well where the callee needs no `terminal` `Panic` (lesson 6's kinds).
+A panic in real-time code needs a handler whose own clauses stay inside the limit. The prelude's `RtFailsafe` is one: its `panic` stores `"fault"` through `Signal` and stops the process through `Process`, with nothing formatted or allocated. Install it in the entry the audio thread calls, and run that entry within `realtime` too, so the `Signal` and `Process` it hands `RtFailsafe` are known to stay inside the limit: `fn entry(out: &mut [i16]) within realtime with Signal, Process { with RtFailsafe { callback(out) } }`, where `callback` is `within realtime with Panic`. Without the limit, those capabilities could be any caller's, and the check reports their rows as `names any`, every effect, with `ground { … }` listing what may happen underneath: every ground atom but `diverge` (code that may run forever). A `raise` handler of your own works as well where the callee needs no `terminal` `Panic` (lesson 6's kinds).
 
 Try it: delete `audio_bad` and its call. The program runs.
 
@@ -1985,13 +1985,13 @@ trace:
 
 Weir's interpreter simulates threads. `weir explore main.weir` (the playground's **Explore** button) runs every schedule it can choose: here, which worker runs which task and where they interleave, and all 157 give `2`.
 
-Disjoint slices let tasks share a buffer without a race. `&mut v[a..b]` is a `&mut Slice<T>` over the elements from `a` up to `b`, and two `&mut` views of disjoint ranges may be live at once, so each can go to its own task. This program cuts a buffer of 0 to 15 into four quarters and squares each one on a task. The scope waits for all four, and only then does `main` read the buffer back:
+Disjoint slices let tasks share a buffer without a race. `&mut v[a..b]` is a `&mut [T]` over the elements from `a` up to `b`, and two `&mut` views of disjoint ranges may be live at once, so each can go to its own task. This program cuts a buffer of 0 to 15 into four quarters and squares each one on a task. The scope waits for all four, and only then does `main` read the buffer back:
 
 ```weir
 use std::buf::{Buf};
 use std::task::{Pool, Scope, Tasks};
 
-fn square(s: &mut Slice<Int>) {
+fn square(s: &mut [Int]) {
     for x in s { *x = *x *% *x }
 }
 
@@ -2027,7 +2027,7 @@ Each task captures a view the forking code never names again, and the quarters d
 use std::buf::{Buf};
 use std::task::{Pool, Scope, Tasks};
 
-fn square(s: &mut Slice<Int>) {
+fn square(s: &mut [Int]) {
     for x in s { *x = *x *% *x }
 }
 
@@ -2420,11 +2420,11 @@ A `Join` is how a task hands a value back. When the tasks write their results in
 use std::buf::{Buf};
 use std::task::{Fork, Pool, Scope};
 
-fn square(s: &mut Slice<Int>) {
+fn square(s: &mut [Int]) {
     for x in s { *x = *x *% *x }
 }
 
-fn square_in(q: &mut Slice<Int>) with Fork inside(q) {
+fn square_in(q: &mut [Int]) with Fork inside(q) {
     fork(|| square(q))
 }
 
@@ -6172,7 +6172,7 @@ pub fn open_log(dir: &Dir) -> Result<Writer, ErrorKind> with Fs {
 // Replays the committed records in `dir`, or the error that stopped it.
 pub fn recover(dir: &Dir) -> Result<Store, ErrorKind> with Fs, Alloc portable {
     let n = match dir.read_all(b"index") {
-        Ok(b) => b.as_bytes().get(0).unwrap_or(0).wrap::<usize>(),
+        Ok(b) => b.as_bytes().get(0).copied().unwrap_or(0).wrap::<usize>(),
         // No index: nothing was ever committed.
         Err(NotFound) => 0,
         Err(e) => return Err(e),
@@ -6183,8 +6183,8 @@ pub fn recover(dir: &Dir) -> Result<Store, ErrorKind> with Fs, Alloc portable {
             let r: &[u8] = &b[..];
             if r.len() < n *% 2 { return Err(ErrorKind::Uncategorized(CORRUPT)) };
             for i in 0..n {
-                let Some(k) = r.get(i *% 2) else { continue };
-                let Some(v) = r.get(i *% 2 +% 1) else { continue };
+                let Some(k) = r.get(i *% 2).copied() else { continue };
+                let Some(v) = r.get(i *% 2 +% 1).copied() else { continue };
                 s.vals.set(k.wrap::<usize>(), v);
             }
         },
@@ -6219,7 +6219,7 @@ pub fn put(s: &mut Store, log: &Writer, dir: &Dir, k: u8, v: u8) -> Result<Unit,
 
 // The value under `k`, 0 if it was never put.
 pub fn get(s: &Store, k: u8) -> u8 {
-    s.vals.get(k.wrap::<usize>()).unwrap_or(0)
+    s.vals.get(k.wrap::<usize>()).copied().unwrap_or(0)
 }
 
 // How many puts the store holds.

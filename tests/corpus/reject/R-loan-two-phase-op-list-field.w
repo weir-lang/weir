@@ -2,18 +2,18 @@
 // Only `write_through_operand` (from `device_args`) ends the loan; its mutant `→ ()` accepted this. Unchecked, the read after the listing meets `s` written under `w`: frozen-referent.
 //~ ERROR R-Loan @18
 //~ UNCHECKED violation frozen-referent
-struct S: forget { b: Bytes[64] }
+struct S: forget { b: Array[64] u8 }
 fn main[sy: Sys]() -> u32 {
-    let s = S { b: bytes_new(64) };
-    let c: Bytes[64] = bytes_new(64);
+    let s = S { b: array_repeat(0u8, 64) };
+    let c: Array[64] u8 = array_repeat(0u8, 64);
     let w = &c;
     match sys_run[sy](op_cwd()) {
         Ok(d) => {
-            let r = sys_run[sy](op_list(&d, &mut s.b, { w = &s.b; 0usize }));
+            let r = sys_run[sy](op_list(&d, array_view_mut(&mut s.b), { w = &s.b; 0usize }));
             let x = sys_run[sy](op_close(d));
             ()
         },
         Err(e) => ()
     };
-    load_le<u32>(w, 0usize)
+    load_le<u32>(array_view(w), 0usize)
 }

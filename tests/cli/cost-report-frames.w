@@ -184,9 +184,9 @@ fn moves[al: Alloc, pn: Panic]() -> Int {
         r
     };
     let r = mix(r, mix(rm8(m8(7)), rm16(m)));
-    let bs: Bytes[4] = bytes_new(4);
-    let src: Bytes[2] = bytes_new(2);
-    put_bytes[pn](&mut bs, 1usize, &src);
+    let bs: Array[4] u8 = array_repeat(0u8, 4);
+    let src: Array[2] u8 = array_repeat(0u8, 2);
+    put_bytes[pn](array_view_mut(&mut bs), 1usize, array_view(&src));
     let c = pick<B16>(a, b, false);
     mix(mix(r, r16(&a)), mix(pick<Int>(1, 2, true), r16(&c)))
 }

@@ -18,57 +18,57 @@ fn both(a: Bool, b: Bool) -> Bool {
     if a { b } else { false }
 }
 fn main[sy: Sys, p: Panic]() -> Int {
-    let f: Bytes[1] = bytes_new(1); put_str[p](&mut f, 0, "f");
-    let fsl: Bytes[2] = bytes_new(2); put_str[p](&mut fsl, 0, "f/");
-    let sub: Bytes[3] = bytes_new(3); put_str[p](&mut sub, 0, "sub");
-    let subsl: Bytes[4] = bytes_new(4); put_str[p](&mut subsl, 0, "sub/");
-    let fs: Bytes[2] = bytes_new(2); put_str[p](&mut fs, 0, "fs");
-    let ds: Bytes[2] = bytes_new(2); put_str[p](&mut ds, 0, "ds");
-    let ld: Bytes[2] = bytes_new(2); put_str[p](&mut ld, 0, "ld");
-    let lds: Bytes[3] = bytes_new(3); put_str[p](&mut lds, 0, "ld/");
-    let lf: Bytes[2] = bytes_new(2); put_str[p](&mut lf, 0, "lf");
-    let lfs: Bytes[3] = bytes_new(3); put_str[p](&mut lfs, 0, "lf/");
-    let dang: Bytes[4] = bytes_new(4); put_str[p](&mut dang, 0, "dang");
-    let dangs: Bytes[5] = bytes_new(5); put_str[p](&mut dangs, 0, "dang/");
-    let nothing: Bytes[7] = bytes_new(7); put_str[p](&mut nothing, 0, "nothing");
-    let dot: Bytes[1] = bytes_new(1); put_str[p](&mut dot, 0, ".");
-    let dd: Bytes[2] = bytes_new(2); put_str[p](&mut dd, 0, "..");
-    let fdot: Bytes[3] = bytes_new(3); put_str[p](&mut fdot, 0, "f/.");
-    let fdd: Bytes[4] = bytes_new(4); put_str[p](&mut fdd, 0, "f/..");
-    let subdd: Bytes[6] = bytes_new(6); put_str[p](&mut subdd, 0, "sub/..");
-    let subd: Bytes[5] = bytes_new(5); put_str[p](&mut subd, 0, "sub/.");
-    let news: Bytes[4] = bytes_new(4); put_str[p](&mut news, 0, "new/");
-    let fxs: Bytes[4] = bytes_new(4); put_str[p](&mut fxs, 0, "f/x/");
-    let rec: Bytes[128] = bytes_new(128);
-    let b: Bytes[16] = bytes_new(16);
+    let f: Array[1] u8 = array_repeat(0u8, 1); put_str[p](array_view_mut(&mut f), 0, "f");
+    let fsl: Array[2] u8 = array_repeat(0u8, 2); put_str[p](array_view_mut(&mut fsl), 0, "f/");
+    let sub: Array[3] u8 = array_repeat(0u8, 3); put_str[p](array_view_mut(&mut sub), 0, "sub");
+    let subsl: Array[4] u8 = array_repeat(0u8, 4); put_str[p](array_view_mut(&mut subsl), 0, "sub/");
+    let fs: Array[2] u8 = array_repeat(0u8, 2); put_str[p](array_view_mut(&mut fs), 0, "fs");
+    let ds: Array[2] u8 = array_repeat(0u8, 2); put_str[p](array_view_mut(&mut ds), 0, "ds");
+    let ld: Array[2] u8 = array_repeat(0u8, 2); put_str[p](array_view_mut(&mut ld), 0, "ld");
+    let lds: Array[3] u8 = array_repeat(0u8, 3); put_str[p](array_view_mut(&mut lds), 0, "ld/");
+    let lf: Array[2] u8 = array_repeat(0u8, 2); put_str[p](array_view_mut(&mut lf), 0, "lf");
+    let lfs: Array[3] u8 = array_repeat(0u8, 3); put_str[p](array_view_mut(&mut lfs), 0, "lf/");
+    let dang: Array[4] u8 = array_repeat(0u8, 4); put_str[p](array_view_mut(&mut dang), 0, "dang");
+    let dangs: Array[5] u8 = array_repeat(0u8, 5); put_str[p](array_view_mut(&mut dangs), 0, "dang/");
+    let nothing: Array[7] u8 = array_repeat(0u8, 7); put_str[p](array_view_mut(&mut nothing), 0, "nothing");
+    let dot: Array[1] u8 = array_repeat(0u8, 1); put_str[p](array_view_mut(&mut dot), 0, ".");
+    let dd: Array[2] u8 = array_repeat(0u8, 2); put_str[p](array_view_mut(&mut dd), 0, "..");
+    let fdot: Array[3] u8 = array_repeat(0u8, 3); put_str[p](array_view_mut(&mut fdot), 0, "f/.");
+    let fdd: Array[4] u8 = array_repeat(0u8, 4); put_str[p](array_view_mut(&mut fdd), 0, "f/..");
+    let subdd: Array[6] u8 = array_repeat(0u8, 6); put_str[p](array_view_mut(&mut subdd), 0, "sub/..");
+    let subd: Array[5] u8 = array_repeat(0u8, 5); put_str[p](array_view_mut(&mut subd), 0, "sub/.");
+    let news: Array[4] u8 = array_repeat(0u8, 4); put_str[p](array_view_mut(&mut news), 0, "new/");
+    let fxs: Array[4] u8 = array_repeat(0u8, 4); put_str[p](array_view_mut(&mut fxs), 0, "f/x/");
+    let rec: Array[128] u8 = array_repeat(0u8, 128);
+    let b: Array[16] u8 = array_repeat(0u8, 16);
     match sys_run[sy](op_cwd()) {
         Ok(d) => {
-            let made = opened[sy](sys_run[sy](op_openat(&d, &f, 6)))
-                +% unit(sys_run[sy](op_mkdirat(&d, &sub)))
-                +% unit(sys_run[sy](op_symlinkat(&d, &fsl, &fs)))
-                +% unit(sys_run[sy](op_symlinkat(&d, &subsl, &ds)))
-                +% unit(sys_run[sy](op_symlinkat(&d, &sub, &ld)))
-                +% unit(sys_run[sy](op_symlinkat(&d, &f, &lf)))
-                +% unit(sys_run[sy](op_symlinkat(&d, &nothing, &dang)));
+            let made = opened[sy](sys_run[sy](op_openat(&d, array_view(&f), 6)))
+                +% unit(sys_run[sy](op_mkdirat(&d, array_view(&sub))))
+                +% unit(sys_run[sy](op_symlinkat(&d, array_view(&fsl), array_view(&fs))))
+                +% unit(sys_run[sy](op_symlinkat(&d, array_view(&subsl), array_view(&ds))))
+                +% unit(sys_run[sy](op_symlinkat(&d, array_view(&sub), array_view(&ld))))
+                +% unit(sys_run[sy](op_symlinkat(&d, array_view(&f), array_view(&lf))))
+                +% unit(sys_run[sy](op_symlinkat(&d, array_view(&nothing), array_view(&dang))));
             check(made == 0, "made");
-            check(count(sys_run[sy](op_statat(&d, &fs, 1, &mut rec))) == 0 -% 20, "link to f/ followed: ENOTDIR");
-            check(opened[sy](sys_run[sy](op_openat(&d, &fs, 1))) == 20, "opened: ENOTDIR");
-            let r = count(sys_run[sy](op_statat(&d, &ds, 1, &mut rec)));
-            check(both(r == 128, from<u32, Int>(load_le<u32>[p](&rec, 4usize)) == 16877), "link to sub/ followed: a directory");
-            check(count(sys_run[sy](op_statat(&d, &fdot, 1, &mut rec))) == 0 -% 20, "f/.: ENOTDIR");
-            check(count(sys_run[sy](op_statat(&d, &fdd, 1, &mut rec))) == 0 -% 20, "f/..: ENOTDIR");
-            check(count(sys_run[sy](op_readlinkat(&d, &dot, &mut b))) == 0 -% 22, "readlink of .: EINVAL");
-            check(count(sys_run[sy](op_readlinkat(&d, &dd, &mut b))) == 0 -% 18, "of ..: EXDEV");
-            check(count(sys_run[sy](op_readlinkat(&d, &subdd, &mut b))) == 0 -% 22, "of sub/..: EINVAL");
-            check(count(sys_run[sy](op_readlinkat(&d, &subd, &mut b))) == 0 -% 22, "of sub/.: EINVAL");
-            check(count(sys_run[sy](op_readlinkat(&d, &lds, &mut b))) == 0 -% 22, "of ld/: EINVAL");
-            check(count(sys_run[sy](op_readlinkat(&d, &dangs, &mut b))) == 0 -% 2, "of dang/: ENOENT");
-            check(count(sys_run[sy](op_readlinkat(&d, &lfs, &mut b))) == 0 -% 20, "of lf/: ENOTDIR");
-            let n = count(sys_run[sy](op_readlinkat(&d, &lf, &mut b)));
-            check(both(n == 1, match byte_get(&b, 0usize) { Some(c) => c == 102u8, None => false }), "of lf: f");
-            check(opened[sy](sys_run[sy](op_openat(&d, &fsl, 6))) == 21, "create f/: EISDIR");
-            check(opened[sy](sys_run[sy](op_openat(&d, &news, 6))) == 21, "create new/: EISDIR");
-            check(opened[sy](sys_run[sy](op_openat(&d, &fxs, 6))) == 20, "create f/x/: ENOTDIR");
+            check(count(sys_run[sy](op_statat(&d, array_view(&fs), 1, array_view_mut(&mut rec)))) == 0 -% 20, "link to f/ followed: ENOTDIR");
+            check(opened[sy](sys_run[sy](op_openat(&d, array_view(&fs), 1))) == 20, "opened: ENOTDIR");
+            let r = count(sys_run[sy](op_statat(&d, array_view(&ds), 1, array_view_mut(&mut rec))));
+            check(both(r == 128, from<u32, Int>(load_le<u32>[p](array_view(&rec), 4usize)) == 16877), "link to sub/ followed: a directory");
+            check(count(sys_run[sy](op_statat(&d, array_view(&fdot), 1, array_view_mut(&mut rec)))) == 0 -% 20, "f/.: ENOTDIR");
+            check(count(sys_run[sy](op_statat(&d, array_view(&fdd), 1, array_view_mut(&mut rec)))) == 0 -% 20, "f/..: ENOTDIR");
+            check(count(sys_run[sy](op_readlinkat(&d, array_view(&dot), array_view_mut(&mut b)))) == 0 -% 22, "readlink of .: EINVAL");
+            check(count(sys_run[sy](op_readlinkat(&d, array_view(&dd), array_view_mut(&mut b)))) == 0 -% 18, "of ..: EXDEV");
+            check(count(sys_run[sy](op_readlinkat(&d, array_view(&subdd), array_view_mut(&mut b)))) == 0 -% 22, "of sub/..: EINVAL");
+            check(count(sys_run[sy](op_readlinkat(&d, array_view(&subd), array_view_mut(&mut b)))) == 0 -% 22, "of sub/.: EINVAL");
+            check(count(sys_run[sy](op_readlinkat(&d, array_view(&lds), array_view_mut(&mut b)))) == 0 -% 22, "of ld/: EINVAL");
+            check(count(sys_run[sy](op_readlinkat(&d, array_view(&dangs), array_view_mut(&mut b)))) == 0 -% 2, "of dang/: ENOENT");
+            check(count(sys_run[sy](op_readlinkat(&d, array_view(&lfs), array_view_mut(&mut b)))) == 0 -% 20, "of lf/: ENOTDIR");
+            let n = count(sys_run[sy](op_readlinkat(&d, array_view(&lf), array_view_mut(&mut b))));
+            check(both(n == 1, match byte_get(array_view(&b), 0usize) { Some(c) => c == 102u8, None => false }), "of lf: f");
+            check(opened[sy](sys_run[sy](op_openat(&d, array_view(&fsl), 6))) == 21, "create f/: EISDIR");
+            check(opened[sy](sys_run[sy](op_openat(&d, array_view(&news), 6))) == 21, "create new/: EISDIR");
+            check(opened[sy](sys_run[sy](op_openat(&d, array_view(&fxs), 6))) == 20, "create f/x/: ENOTDIR");
             sys_run[sy](op_close(d));
             0
         },

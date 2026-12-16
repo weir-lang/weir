@@ -7,7 +7,7 @@ effect Dev {
     linear op close(w: Waker, fd: Fd) -> Result<Unit, Int>;
     tail op spawn(f: held fn() -> Unit) -> Unit;
 }
-handler Files[rx: Reactor, th: Threads](s: Slots[Unit, once], d: &Fd, p: &Bytes) for Dev shared strict cross {
+handler Files[rx: Reactor, th: Threads](s: Slots[Unit, once], d: &Fd, p: &Slice u8) for Dev shared strict cross {
     tail waker() { slot_new(self.s) }
     once openat(w: Waker, flags: Int) cont k { slot_submit[rx](self.s, w, k, op_openat(self.d, self.p, flags)) }
     linear close(w: Waker, fd: Fd) cont k { slot_submit[rx](self.s, w, k, op_close(fd)) }
@@ -43,13 +43,13 @@ handler Files[rx: Reactor, th: Threads](s: Slots[Unit, once], d: &Fd, p: &Bytes)
 // The drain cancels whatever is in flight before it reaps, so a submitted `openat` may be cancelled (1000) or completed (1); an op never submitted is never cancelled.
 //~ OUTCOMES value 1 | value 1000
 fn main[rx: Reactor, th: Threads, al: Alloc, sy: Sys]() -> Int {
-    let p: Bytes[1] = bytes_new(1);
-    let named = byte_put(&mut p, 0, 102u8);
+    let p: Array[1] u8 = array_repeat(0u8, 1);
+    let named = byte_put(array_view_mut(&mut p), 0, 102u8);
     match sys_run[sy](op_cwd()) {
         Ok(d) => {
             let r = {
                 let got = atomic(0);
-                with ex = Files[rx, th](slots[al](), &d, &p) {
+                with ex = Files[rx, th](slots[al](), &d, array_view(&p)) {
                     ex.spawn(|| -> Unit {
                         let r = ex.openat(ex.waker(), 15) on_abort { let o = fetch_add(&got, 1000, SeqCst); () };
                         match r {

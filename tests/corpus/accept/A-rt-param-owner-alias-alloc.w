@@ -3,7 +3,7 @@
 //~ OUTCOME value 13
 use std::alloc::{bump_alloc};
 limit soft = names only {Alloc} ground {};
-handler Fixed(mut buf: &mut Bytes, mut used: usize) for Alloc { tail alloc(l: Layout) { unsafe { mem_from_ptr(bump_alloc(bytes_storage(&mut *self.buf), &mut self.used, &l), l.size) } } tail free(p: Mem[_]) { discard p } tail resize(p: &mut Mem[_], l: Layout) { () } }
+handler Fixed(mut buf: &mut Slice u8, mut used: usize) for Alloc { tail alloc(l: Layout) { unsafe { mem_from_ptr(bump_alloc(bytes_storage(&mut *self.buf), &mut self.used, &l), l.size) } } tail free(p: Mem[_]) { discard p } tail resize(p: &mut Mem[_], l: Layout) { () } }
 handler CatchPanic for Panic { raise panic(m: Str) { 0 } }
 struct Q: forget { x: Int }
 fn place(a: &mut Arena) -> Int { let q = alloc_ref(*a, Q { x: 3 }); q.x }
@@ -22,8 +22,8 @@ fn rt_k(p: Pool[Int]) -> Int within soft { kill(p) }
 fn rt_s(s: Arena) -> Int within soft { 1 }
 fn full[al: Alloc]() -> Pool[Int] { let p = pool[al](); let g = gen_new(p, 3); p }
 fn main() -> Int {
-    let buf = bytes_new(65536);
-    with b = Fixed(&mut buf, 0usize) {
+    let buf = array_repeat(0u8, 65536);
+    with b = Fixed(array_view_mut(&mut buf), 0usize) {
         let a = arena[b]();
         let n = rt_a(&mut a) +% rt_l(&mut a) +% rt_h(&mut a);
         destroy a;

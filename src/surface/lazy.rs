@@ -1127,7 +1127,7 @@ mod tests {
     /// A Core W file's `use` lines load std as headers when asked, as a surface entry does.
     #[test]
     fn core_w_uses_load_std_headers_when_asked() {
-        let src = "use std::slice::{get as slice_get};\n";
+        let src = "use std::slice::{index as slice_index};\n";
         for headers in [false, true] {
             let mut uses = crate::syntax::parse_uses(FileId::USER, src).expect("parses");
             let mut sources = crate::syntax::SourceMap::default();

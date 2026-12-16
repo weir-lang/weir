@@ -9,8 +9,8 @@ struct B: forget { x: Int }
 fn fin(t: Tracked) -> Unit { destroy t }
 fn finp(p: Pool) -> Unit { destroy p }
 extern "C" fn put(n: Int) -> Int { with mv = WorkStealing {
-    let al_buf = bytes_new(4096);
-    with al = Bump(&mut al_buf, 0usize) {
+    let al_buf = array_repeat(0u8, 4096);
+    with al = Bump(array_view_mut(&mut al_buf), 0usize) {
         let t = tracked_arena[al]();
         hop[mv]();
         let r = alloc_ref(t, B { x: 1 });
@@ -19,8 +19,8 @@ extern "C" fn put(n: Int) -> Int { with mv = WorkStealing {
     }
 } }
 fn give[pa: Panic, mv: Io](n: Int) -> Int {
-    let al_buf = bytes_new(4096);
-    with al = Bump(&mut al_buf, 0usize) {
+    let al_buf = array_repeat(0u8, 4096);
+    with al = Bump(array_view_mut(&mut al_buf), 0usize) {
         let p = pool[al]();
         let g = gen_new(p, B { x: 1 });
         hop[mv]();
@@ -30,8 +30,8 @@ fn give[pa: Panic, mv: Io](n: Int) -> Int {
     }
 }
 extern "C" fn rel(n: Int) -> Int { with mv = WorkStealing {
-    let al_buf = bytes_new(4096);
-    with al = Bump(&mut al_buf, 0usize) {
+    let al_buf = array_repeat(0u8, 4096);
+    with al = Bump(array_view_mut(&mut al_buf), 0usize) {
         let t = tracked_arena[al]();
         hop[mv]();
         destroy t;
@@ -40,4 +40,4 @@ extern "C" fn rel(n: Int) -> Int { with mv = WorkStealing {
 } }
 fn hop[mv: Io]() -> Unit { shield { mv.readable() } }
 fn main[pa: Panic]() -> Int { with mv = WorkStealing { put(1) +% give[pa, mv](1) +% rel(1) } }
-handler Bump(mut buf: &mut Bytes, mut used: usize) for Alloc { tail alloc(l: Layout) { unsafe { mem_from_ptr(bump_alloc(bytes_storage(&mut *self.buf), &mut self.used, &l), l.size) } } tail free(p: Mem[_]) { discard p } tail resize(p: &mut Mem[_], l: Layout) { () } }
+handler Bump(mut buf: &mut Slice u8, mut used: usize) for Alloc { tail alloc(l: Layout) { unsafe { mem_from_ptr(bump_alloc(bytes_storage(&mut *self.buf), &mut self.used, &l), l.size) } } tail free(p: Mem[_]) { discard p } tail resize(p: &mut Mem[_], l: Layout) { () } }

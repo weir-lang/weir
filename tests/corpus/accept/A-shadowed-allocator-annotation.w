@@ -5,11 +5,11 @@
 //~ TRACE free
 use std::alloc::{bump_alloc};
 struct N: forget { x: Int }
-handler Pool(mut buf: &mut Bytes, mut used: usize) for Alloc { fallible alloc(l: Layout) { unsafe { mem_from_ptr(bump_alloc(bytes_storage(&mut *self.buf), &mut self.used, &l), l.size) } } tail free(p: Mem[_]) { discard p } tail resize(p: &mut Mem[_], l: Layout) { () } }
+handler Pool(mut buf: &mut Slice u8, mut used: usize) for Alloc { fallible alloc(l: Layout) { unsafe { mem_from_ptr(bump_alloc(bytes_storage(&mut *self.buf), &mut self.used, &l), l.size) } } tail free(p: Mem[_]) { discard p } tail resize(p: &mut Mem[_], l: Layout) { () } }
 handler PoolFree[a: Alloc] for Free shared region a { tail free(p: Mem[_]) { discard p; event("free") } }
 fn main() -> Int {
-    let p_buf = bytes_new(4096); with p = Pool(&mut p_buf, 0usize) {
-        let p_buf = bytes_new(4096); with p = Pool(&mut p_buf, 0usize) {
+    let p_buf = array_repeat(0u8, 4096); with p = Pool(array_view_mut(&mut p_buf), 0usize) {
+        let p_buf = array_repeat(0u8, 4096); with p = Pool(array_view_mut(&mut p_buf), 0usize) {
             with pf = PoolFree[p] {
                 let b: Box[p] N = new[p] N { x: 1 };
                 let n = b.x;

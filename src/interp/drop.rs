@@ -321,7 +321,6 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                     _ => inner,
                 };
             }
-            ObjKind::Bytes => return None,
             // An array owes what its elements owe (R-Array: its kind is its element's), or,
             // boxed, its own destruction.
             ObjKind::Array(..) if obj.boxed => return Some(Monitor::ExplicitDrop),
@@ -585,7 +584,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                     ObjKind::Variant(e, _) => e.destr == Destr::Linear,
                     // Linear as its element (R-Array): an element that is linear.
                     ObjKind::Array(..) => self.fields_owe(o) == Some(Monitor::Linear),
-                    ObjKind::Rc(_) | ObjKind::Cell | ObjKind::Bytes | ObjKind::Dyn => false,
+                    ObjKind::Rc(_) | ObjKind::Cell | ObjKind::Dyn => false,
                 };
                 if linear {
                     return viol(
@@ -753,11 +752,16 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 Some(v) => v,
                 None => return ill("`unbox` of an empty box"),
             },
+            // A byte store's bytes move with it.
+            ObjKind::Array(_, _, Store::Bytes) => {
+                let bytes = std::mem::take(&mut self.objs[o].bytes);
+                Value::Obj(self.byte_array(bytes, true))
+            }
             ObjKind::Struct(_) | ObjKind::Variant(..) | ObjKind::Array(..) => {
                 let (targs, thread) = (self.objs[o].targs.clone(), self.objs[o].thread);
                 Value::Obj(self.new_obj(kind, targs, fields, thread))
             }
-            ObjKind::Rc(_) | ObjKind::Bytes | ObjKind::Dyn => {
+            ObjKind::Rc(_) | ObjKind::Dyn => {
                 return ill(format!("`unbox` of a `{}`", kind.name()));
             }
         };

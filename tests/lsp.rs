@@ -5214,7 +5214,7 @@ fn completion_recognizes_views_arrays_smart_pointers_and_specialized_impls() {
         }
     };
 
-    // `&[u8]` gets `impl Bytes` and `&[u8]` trait impls (`Eq`, `Ord`, `Hash`, `Display`, `Debug`, `Encode`).
+    // `&[u8]` gets `impl [u8]` and `&[u8]` trait impls (`Eq`, `Ord`, `Hash`, `Display`, `Debug`, `Encode`).
     let byte_view = labels(None, "fn f(b: &[u8]) {\n    b.$0\n}\n");
     has(
         &byte_view,
@@ -5233,7 +5233,7 @@ fn completion_recognizes_views_arrays_smart_pointers_and_specialized_impls() {
         "&[u8]",
     );
 
-    // `[u8; N]` gets `impl Bytes`, but NOT `&[u8]`-only trait impls (`Eq`, `Ord`, `Display`, `Encode`).
+    // `[u8; N]` gets `impl [u8]`, but NOT `&[u8]`-only trait impls (`Eq`, `Ord`, `Display`, `Encode`).
     let byte_arr = labels(None, "fn f(a: [u8; 4]) {\n    a.$0\n}\n");
     has(
         &byte_arr,
@@ -5246,16 +5246,16 @@ fn completion_recognizes_views_arrays_smart_pointers_and_specialized_impls() {
     has(&byte_repeat, &["len", "get", "set"], "[0u8; 4]");
     lacks(&byte_repeat, &["eq", "cmp"], "[0u8; 4]");
 
-    // `&[T]` and `&Slice<T>` match `impl<T: Debug> Debug for &[T]`.
+    // `&[T]` and `&[T]` match `impl<T: Debug> Debug for &[T]`.
     has(
         &labels(None, "fn f(s: &[Int]) {\n    s.$0\n}\n"),
         &["debug"],
         "&[Int]",
     );
     has(
-        &labels(None, "fn f(s: &Slice<Int>) {\n    s.$0\n}\n"),
+        &labels(None, "fn f(s: &[Int]) {\n    s.$0\n}\n"),
         &["debug"],
-        "&Slice<Int>",
+        "&[Int]",
     );
 
     // Specialized impls: `Buf<u8>` vs `Buf<Int>` vs `Buf<u32>`.
@@ -5265,7 +5265,7 @@ fn completion_recognizes_views_arrays_smart_pointers_and_specialized_impls() {
     );
     has(
         &buf_u8,
-        &["push", "as_bytes", "as_bytes_mut", "extend_from_bytes"],
+        &["push", "as_bytes", "as_bytes_mut", "extend_from_slice"],
         "Buf<u8>",
     );
     lacks(&buf_u8, &["extend_bits"], "Buf<u8>");
@@ -5274,15 +5274,10 @@ fn completion_recognizes_views_arrays_smart_pointers_and_specialized_impls() {
         None,
         "use std::buf::{Buf};\nfn f(v: Buf<Int>) {\n    v.$0\n}\n",
     );
-    has(&buf_int, &["push", "pop"], "Buf<Int>");
+    has(&buf_int, &["push", "pop", "extend_from_slice"], "Buf<Int>");
     lacks(
         &buf_int,
-        &[
-            "as_bytes",
-            "as_bytes_mut",
-            "extend_from_bytes",
-            "extend_bits",
-        ],
+        &["as_bytes", "as_bytes_mut", "extend_bits"],
         "Buf<Int>",
     );
 
@@ -5309,13 +5304,16 @@ fn completion_recognizes_views_arrays_smart_pointers_and_specialized_impls() {
         "unchecked Buf::from_slice(&[1, 2, 3])",
     );
 
-    // Generic `&[T]` instantiated with `u8` stays `&Slice<u8>`, not `&Bytes`.
+    // Generic `&[T]` instantiated with `u8` is the byte view `&[u8]`.
     let generic_u8_slice = labels(
         None,
         "fn view<T>(x: T) -> &[T] {\n    todo\n}\nfn f() {\n    view(1u8).$0\n}\n",
     );
-    has(&generic_u8_slice, &["debug"], "view(1u8)");
-    lacks(&generic_u8_slice, &["put_str", "align_offset"], "view(1u8)");
+    has(
+        &generic_u8_slice,
+        &["debug", "put_str", "align_offset", "iter", "contains"],
+        "view(1u8)",
+    );
 
     // Specialized `Option` impls: `Option<Int>` vs `Option<&Int>` vs `Option<Option<Int>>`.
     let opt_int = labels(None, "fn f(o: Option<Int>) {\n    o.$0\n}\n");
@@ -5465,8 +5463,8 @@ fn main() -> Int with Alloc, Panic {
 }
 
 /// Routed std methods (`std::slice`, `std::bytes`, `std::iter`) and compiler-wired view methods
-/// (`len`, `as_slice`, `as_mut_slice`) appear on `Slice<T>`, `Buf<T>`, `[T; N]`, `&[u8]`,
-/// `[u8; N]`, and `Iterator`s, respect exclusions (`get`, `range`, `contains`, `*_checked`),
+/// (`len`, `as_slice`, `as_mut_slice`) appear on `[T]`, `Buf<T>`, `[T; N]`, `&[u8]`,
+/// `[u8; N]`, and `Iterator`s, respect exclusions (`index`, `range`, `*_checked`),
 /// narrow `concat`/`join` to `Buf` elements, and type-check across method chains.
 #[test]
 fn completion_offers_routed_slice_bytes_array_and_iter_methods() {
@@ -5498,10 +5496,13 @@ fn completion_offers_routed_slice_bytes_array_and_iter_methods() {
         }
     };
 
-    // `&Slice<Int>` and `&[Int]`: `len` + `std::slice` routed methods, no excluded/`_checked`/bytes.
+    // Both a written and an inferred slice offer generic methods but not byte methods.
     for (ctx, buf) in [
-        ("&Slice<Int>", "fn f(s: &Slice<Int>) {\n    s.$0\n}\n"),
         ("&[Int]", "fn f(s: &[Int]) {\n    s.$0\n}\n"),
+        (
+            "array view",
+            "fn f(a: [Int; 3]) {\n    a.as_slice().$0\n}\n",
+        ),
     ] {
         let got = items_of(None, buf);
         let names: Vec<String> = got.iter().map(|(l, _)| l.clone()).collect();
@@ -5524,6 +5525,8 @@ fn completion_offers_routed_slice_bytes_array_and_iter_methods() {
                 "rotate_left",
                 "fill",
                 "copy_from_slice",
+                "get",
+                "get_mut",
                 "debug",
             ],
             ctx,
@@ -5531,9 +5534,9 @@ fn completion_offers_routed_slice_bytes_array_and_iter_methods() {
         lacks(
             &names,
             &[
-                "get",
-                "get_ref",
-                "get_mut",
+                "index",
+                "index_ref",
+                "index_mut",
                 "replace_at",
                 "range",
                 "range_mut",
@@ -5554,19 +5557,15 @@ fn completion_offers_routed_slice_bytes_array_and_iter_methods() {
         );
     }
 
-    // `&Slice<Buf<Int>>` includes `concat` and `join`.
+    // `&[Buf<Int>]` includes `concat` and `join`.
     let nested_slice = labels(
         None,
-        "use std::buf::{Buf};\nfn f(s: &Slice<Buf<Int>>) {\n    s.$0\n}\n",
+        "use std::buf::{Buf};\nfn f(s: &[Buf<Int>]) {\n    s.$0\n}\n",
     );
-    has(
-        &nested_slice,
-        &["concat", "join", "sort"],
-        "&Slice<Buf<Int>>",
-    );
+    has(&nested_slice, &["concat", "join", "sort"], "&[Buf<Int>]");
 
-    // `&Slice<u8>` gets both `std::slice` and `std::bytes` routed methods.
-    let u8_slice = labels(None, "fn f(s: &Slice<u8>) {\n    s.$0\n}\n");
+    // `&[u8]` gets both `std::slice` and `std::bytes` routed methods.
+    let u8_slice = labels(None, "fn f(s: &[u8]) {\n    s.$0\n}\n");
     has(
         &u8_slice,
         &[
@@ -5580,13 +5579,9 @@ fn completion_offers_routed_slice_bytes_array_and_iter_methods() {
             "parse_int",
             "to_buf",
         ],
-        "&Slice<u8>",
+        "&[u8]",
     );
-    lacks(
-        &u8_slice,
-        &["range", "get", "digit_pair_byte"],
-        "&Slice<u8>",
-    );
+    lacks(&u8_slice, &["range", "index", "digit_pair_byte"], "&[u8]");
 
     // `Buf<Int>` inherits `std::slice` routed methods (`sort`, `chunks`, `windows`, `split_at`,
     // `iter_mut`, etc.) but not `std::bytes` or `concat`/`join`.
@@ -5673,16 +5668,19 @@ fn completion_offers_routed_slice_bytes_array_and_iter_methods() {
         ],
         "[Int; 4]",
     );
-    lacks(&arr_int, &["get", "range", "lines", "trim"], "[Int; 4]");
+    lacks(&arr_int, &["index", "range", "lines", "trim"], "[Int; 4]");
 
-    // `&[u8]` and `[u8; N]` get `std::bytes` routed methods (excluding `contains`, `range`, and
-    // functions not taking `&[u8]`/`&mut [u8]`).
-    let bytes_view = labels(None, "fn f(b: &[u8]) {\n    b.$0\n}\n");
+    // Literal and array get slice methods and byte operations through the same receiver.
+    let bytes_view = labels(None, "fn f() {\n    b\"abc\".$0\n}\n");
     has(
         &bytes_view,
         &[
             "len",
             "get",
+            "get_mut",
+            "contains",
+            "sort",
+            "iter",
             "find",
             "find_byte",
             "trim",
@@ -5698,29 +5696,28 @@ fn completion_offers_routed_slice_bytes_array_and_iter_methods() {
     );
     lacks(
         &bytes_view,
-        &[
-            "contains",
-            "range",
-            "digit_pair_byte",
-            "decimal_tail",
-            "put_int",
-            "iter",
-            "sort",
-        ],
+        &["range", "digit_pair_byte", "decimal_tail", "put_int"],
         "&[u8]",
     );
 
     let bytes_arr = labels(None, "fn f(a: [u8; 4]) {\n    a.$0\n}\n");
     has(
         &bytes_arr,
-        &["len", "get", "find", "trim", "lines", "parse_int"],
+        &[
+            "len",
+            "get",
+            "find",
+            "trim",
+            "lines",
+            "parse_int",
+            "contains",
+            "iter",
+            "as_slice",
+            "sort",
+        ],
         "[u8; 4]",
     );
-    lacks(
-        &bytes_arr,
-        &["contains", "range", "eq", "iter", "as_slice", "sort"],
-        "[u8; 4]",
-    );
+    lacks(&bytes_arr, &["range", "eq", "index"], "[u8; 4]");
 
     // `Iterator`s get `std::iter` routed methods (`rposition`, `unzip`, `try_collect`).
     let it = labels(
@@ -5792,11 +5789,11 @@ fn f(s: &[Pt], a: [Pt; 2], v: Buf<Pt>, b: &[u8], nested: &[Buf<Int>]) {
     has(&concat, &["push", "sort"], "nested.concat().");
     lacks(&concat, &["as_bytes"], "nested.concat().");
 
-    // Checked analysis on `&Slice<Int>` and `Buf<Int>`.
+    // Checked analysis on `&[Int]` and `Buf<Int>`.
     let checked_src = "\
 use std::buf::{Buf};
 
-fn take(s: &Slice<Int>) -> usize {
+fn take(s: &[Int]) -> usize {
     s.len()
 }
 
@@ -5826,13 +5823,9 @@ fn main() -> usize with Alloc, Panic {
     has(
         &checked_s,
         &["len", "iter", "sort", "chunks", "windows", "first"],
-        "checked &Slice<Int>",
+        "checked &[Int]",
     );
-    lacks(
-        &checked_s,
-        &["get", "range", "lines"],
-        "checked &Slice<Int>",
-    );
+    lacks(&checked_s, &["index", "range", "lines"], "checked &[Int]");
     let checked_v = labels(Some(&checked), &checked_src.replace("take(s)", "v.$0"));
     has(
         &checked_v,
@@ -5844,8 +5837,8 @@ fn main() -> usize with Alloc, Panic {
 /// The six methods the lowering takes before any routed function (`len`, `iter`, `iter_mut`,
 /// `as_slice`, `as_mut_slice`, `copy_from_slice`, each with its own receiver rule) are offered
 /// on each kind of receiver exactly where `weir check` accepts the call on a receiver of that
-/// kind that can be written through: a `Buf` has no `copy_from_slice` (its range has), a byte
-/// view or byte array no iterator or array view. `v.len()` on a `Buf` types as `usize`.
+/// kind that can be written through: a `Buf` has no `copy_from_slice` (its range has).
+/// `v.len()` on a `Buf` types as `usize`.
 #[test]
 fn completion_offers_a_view_method_where_the_check_accepts_it() {
     use lsp::completion::complete;
@@ -5867,8 +5860,8 @@ fn completion_offers_a_view_method_where_the_check_accepts_it() {
         ("Buf<Int>", &["len", "iter", "iter_mut"]),
         ("&[Int]", &["copy_from_slice", "len", "iter", "iter_mut"]),
         ("[Int; 4]", &names),
-        ("&[u8]", &["copy_from_slice", "len"]),
-        ("[u8; 4]", &["copy_from_slice", "len"]),
+        ("&[u8]", &["copy_from_slice", "len", "iter", "iter_mut"]),
+        ("[u8; 4]", &names),
     ];
     for (ty, want) in accepted {
         let got = labels(&format!(
@@ -6861,12 +6854,18 @@ fn completion_over_example_prefixes_offers_one_type() {
                         if !inner.tokens().next().is_some_and(|t| t.text(src) == "[") {
                             continue;
                         }
-                        let name = match inner.child_node(K::Ty).map(|t| idents(t, src)) {
-                            Some(ids) if ids.as_slice() == ["u8"] => "Bytes",
-                            Some(_) => "Slice",
-                            None => continue,
-                        };
-                        (String::new(), name.to_string())
+                        (String::new(), "Slice".to_string())
+                    } else if ty.tokens().next().is_some_and(|t| t.text(src) == "[") {
+                        // Arrays expose the inherent methods of the slice of their elements.
+                        let array = into
+                            .entry((String::new(), "Array".to_string()))
+                            .or_default();
+                        for m in n.child_nodes_of(K::ImplMethod) {
+                            if let Some(name) = idents(m, src).first() {
+                                array.insert(name.to_string());
+                            }
+                        }
+                        (String::new(), "Slice".to_string())
                     } else {
                         let Some(name) = idents(ty, src).last().copied() else {
                             continue;
@@ -6907,15 +6906,15 @@ fn completion_over_example_prefixes_offers_one_type() {
             declared(&format!("std::{m}"), text, &mut std_members, &mut std_impls);
             // Routed std functions (surface.md §10 "A view's methods"), modelled here apart from
             // `src/surface/lower/expr/route.rs`: a `pub fn` whose first parameter takes the
-            // row's receiver (`&Slice<T>`, `&[u8]`, `&mut I` for its own `I`), no `_checked`
+            // row's receiver (`&[T]`, `&[u8]`, `&mut I` for its own `I`), no `_checked`
             // name and none of the row's exceptions.
             if matches!(m, "slice" | "bytes" | "iter") {
                 let (root, _) = weir::surface::parse::parse(weir::syntax::FileId::ENTRY, text);
                 let excepted: &[&str] = match m {
                     "slice" => &[
-                        "get",
-                        "get_ref",
-                        "get_mut",
+                        "index",
+                        "index_ref",
+                        "index_mut",
                         "replace_at",
                         "range",
                         "range_mut",
@@ -6939,8 +6938,8 @@ fn completion_over_example_prefixes_offers_one_type() {
                         None => rest,
                     };
                     match m {
-                        "slice" => rest.starts_with("Slice<"),
-                        "bytes" => rest == "[u8]" || rest.starts_with("[u8]in"),
+                        "slice" => rest.starts_with('[') && rest.ends_with(']'),
+                        "bytes" => rest == "[u8]",
                         _ => {
                             let tparams = (f.child_node(K::TParams))
                                 .map(|t| t.text(text))
@@ -6975,7 +6974,7 @@ fn completion_over_example_prefixes_offers_one_type() {
                     }
                     "bytes" => {
                         for k in [
-                            (String::new(), "Bytes".to_string()),
+                            (String::new(), "Array".to_string()),
                             (String::new(), "Slice".to_string()),
                             ("std::buf".to_string(), "Buf".to_string()),
                         ] {
@@ -7918,7 +7917,7 @@ fn main() with Alloc {
     assert!(an.report().is_ok(), "{:?}", an.program().err());
     assert_eq!(
         type_of_span(&an, slice, "&v[..]", 0).as_deref(),
-        Some("&{self[lo..hi]} Slice<Int> in heap")
+        Some("&{self[lo..hi]} [Int]")
     );
 }
 
@@ -8093,9 +8092,9 @@ fn main() -> usize with Alloc, Panic {
     assert_eq!(type_at_text(&an, src, "1u8", 0).as_deref(), Some("u8"));
     assert_eq!(type_at_text(&an, src, "2u8", 0).as_deref(), Some("u8"));
     for (text, want) in [
-        ("s[1..]", "&{s[lo..hi]} Slice<u64>"),
-        ("a[1..]", "&{s[lo..hi]} Slice<u64> in heap"),
-        ("v[0].items[1..]", "&{self[lo..hi]} Slice<u64> in heap"),
+        ("s[1..]", "&{s[lo..hi]} [u64]"),
+        ("a[1..]", "&{s[lo..hi]} [u64]"),
+        ("v[0].items[1..]", "&{self[lo..hi]} [u64]"),
     ] {
         assert_eq!(
             type_of_span(&an, src, text, 0).as_deref(),
@@ -8161,7 +8160,7 @@ fn main() -> Int with Alloc {
     assert_eq!(type_at_text(&an, src, "true", 0).as_deref(), Some("Bool"));
     assert_eq!(
         type_at_text(&an, src, "[_, _, ..]", 0).as_deref(),
-        Some("&Slice<u32>")
+        Some("&[u32]")
     );
     assert_eq!(
         type_at_text(&an, src, "step = twice", 0).as_deref(),
@@ -8252,7 +8251,7 @@ fn main() -> Int with Alloc, Panic {
     for (needle, want) in [
         ("Pt { x: px", "Pt { x: px, y: py }: &Pt"),
         ("(l, k)", "(l, k): &(Int, Int)"),
-        ("c in", "c: &{s[lo..hi]} Slice<u64> in heap"),
+        ("c in", "c: &{s[lo..hi]} [u64]"),
     ] {
         let (line, col) = needle_pos(src, needle, 0, 0);
         let res = client.request("textDocument/hover", doc_pos(uri, line, col));
@@ -8280,6 +8279,6 @@ fn main() -> Int with Panic {
     assert!(an.report().is_ok(), "{:?}", an.program().err());
     assert_eq!(
         type_of_span(&an, src, "arr[1..]", 0).as_deref(),
-        Some("&{s[lo..hi]} Slice<u32> in heap")
+        Some("&{s[lo..hi]} [u32]")
     );
 }

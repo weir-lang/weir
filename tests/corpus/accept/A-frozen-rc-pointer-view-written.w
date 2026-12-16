@@ -1,7 +1,7 @@
 // corpus.md §5.K.204 A-frozen-rc-pointer-view-written ✅ value 11: A-frozen-view-past-atomic-written with the pointer read out of an `Rc`'s payload instead of loaded from an `Atomic`; a pointer read past a handle leads past one, so its view freezes nothing
 // `(*c).p` is read past the `Rc`'s handle, in no handler's state (`Zone::is_past`: `Freeze::Handle`), so the pointer is marked past (`Value::Ptr::past`) and `ptr_slice` of it is a borrow made past a handle (`Zone::past`); `get` reads the 9 written through `q` after the view was made: 9 + 2. Kills `src/interp/place.rs:386:9: replace Zone::is_past -> bool with false` and `src/interp/place.rs:386:30: replace || with && in Zone::is_past` (decision 7259), under which the view froze its slots: frozen-referent.
 //~ OUTCOME value 11
-use std::slice::{get as slice_get};
+use std::slice::{index as slice_get};
 struct PH: forget { p: Ptr[heap] Int }
 fn main[al: Alloc, fr: Free]() -> Int {
     let q = alloc_raw<Int>[al](2usize);

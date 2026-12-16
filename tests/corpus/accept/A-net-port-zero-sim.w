@@ -9,16 +9,16 @@ fn both(a: Bool, b: Bool) -> Bool {
     if a { b } else { false }
 }
 fn port[p: Panic, sy: Sys](f: &Fd, peer: Int) -> Int {
-    let rec: Bytes[8] = bytes_new(8);
-    match sys_run[sy](op_sockname(f, peer, &mut rec)) {
-        Ok(n) => from<u16, Int>(load_le<u16>[p](&rec, 2usize)),
+    let rec: Array[8] u8 = array_repeat(0u8, 8);
+    match sys_run[sy](op_sockname(f, peer, array_view_mut(&mut rec))) {
+        Ok(n) => from<u16, Int>(load_le<u16>[p](array_view(&rec), 2usize)),
         Err(e) => 0 -% e
     }
 }
 fn first_octet[sy: Sys](f: &Fd, peer: Int) -> Int {
-    let rec: Bytes[8] = bytes_new(8);
-    match sys_run[sy](op_sockname(f, peer, &mut rec)) {
-        Ok(n) => match byte_get(&rec, 4usize) { Some(b) => from<u8, Int>(b), None => 0 },
+    let rec: Array[8] u8 = array_repeat(0u8, 8);
+    match sys_run[sy](op_sockname(f, peer, array_view_mut(&mut rec))) {
+        Ok(n) => match byte_get(array_view(&rec), 4usize) { Some(b) => from<u8, Int>(b), None => 0 },
         Err(e) => 0 -% e
     }
 }

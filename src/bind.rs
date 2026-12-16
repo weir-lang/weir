@@ -723,9 +723,7 @@ pub fn generate(
 pub fn param_classes(t: &Ty) -> Option<Vec<Class>> {
     let len = Class::of_int(IntTy::U64);
     match t {
-        Ty::Borrow(_, inner, _) if matches!(**inner, Ty::Bytes(None) | Ty::Slice(..)) => {
-            Some(vec![Class::Ptr, len])
-        }
+        Ty::Borrow(_, inner, _) if matches!(**inner, Ty::Slice(_)) => Some(vec![Class::Ptr, len]),
         Ty::Unit => None,
         t => scalar_or_ptr(t).map(|c| vec![c]),
     }
@@ -761,7 +759,7 @@ fn scalar_or_ptr(t: &Ty) -> Option<Class> {
     let pointer = |t: &Ty| matches!(t, Ty::Borrow(..) | Ty::Ptr(..));
     match t {
         Ty::Str => Some(Class::Ptr),
-        Ty::Borrow(_, inner, _) if matches!(**inner, Ty::Bytes(None) | Ty::Slice(..)) => None,
+        Ty::Borrow(_, inner, _) if matches!(**inner, Ty::Slice(_)) => None,
         t if pointer(t) => Some(Class::Ptr),
         Ty::Named(n, _, args) if n == "Option" && args.len() == 1 && pointer(&args[0]) => {
             Some(Class::Ptr)
@@ -1022,8 +1020,8 @@ mod tests {
         assert_eq!(one(&ptr("foreign", Ty::Fixed(IntTy::U8))), p("ptr"));
         assert_eq!(one(&opt(b(Mutability::Mut, Ty::Int))), p("ptr"));
         assert_eq!(one(&opt(ptr("r", Ty::Int))), p("ptr"));
-        assert_eq!(one(&b(Mutability::Shared, Ty::Bytes(None))), p("ptr, u64"));
-        let slice = Ty::Slice("r".into(), Box::new(Ty::Fixed(IntTy::I32)));
+        assert_eq!(one(&b(Mutability::Shared, Ty::u8_slice())), p("ptr, u64"));
+        let slice = Ty::Slice(Box::new(Ty::Fixed(IntTy::I32)));
         assert_eq!(one(&b(Mutability::Mut, slice)), p("ptr, u64"));
         assert_eq!(one(&Ty::Named("S".into(), None, vec![])), None);
         assert_eq!(one(&Ty::Char), None);

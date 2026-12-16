@@ -16,20 +16,6 @@ pub(super) fn kind_conforms(declared: Kind, clause: Kind) -> bool {
         )
 }
 
-/// Whether an argument of type `got` unsizes to the parameter type `want` (R-Bytes): `&Bytes[n]`
-/// to `&Bytes`, `&mut Bytes[n]` to `&mut Bytes` or `&Bytes`, and an unsized `&mut Bytes` to
-/// `&Bytes` (a shared reborrow, so a read-only callee sees the same bytes). It applies only at
-/// call-argument positions, so a `let` or a return never sees an unsized `Bytes` built from a
-/// sized one.
-pub(super) fn unsizes_bytes(want: &Ty, got: &Ty) -> bool {
-    match (want, got) {
-        (Ty::Borrow(wm, wi, _), Ty::Borrow(gm, gi, _)) => {
-            let mut_ok = gm.is_mut() || !wm.is_mut();
-            matches!(**wi, Ty::Bytes(None)) && matches!(**gi, Ty::Bytes(_)) && mut_ok
-        }
-        _ => false,
-    }
-}
 /// The type parameters a value of `t` holds by value (not behind a pointer or borrow).
 pub(super) fn by_value_params(t: &Ty, out: &mut Vec<String>) {
     match t {
@@ -113,7 +99,7 @@ fn any_ty_param(t: &Ty, hit: &mut impl FnMut(&str) -> bool) -> bool {
         | Ty::Borrow(_, i, _)
         | Ty::RRef(_, i)
         | Ty::Ptr(_, i)
-        | Ty::Slice(_, i)
+        | Ty::Slice(i)
         | Ty::Gen(_, i)
         | Ty::Rc(_, _, i)
         | Ty::Atomic(i)

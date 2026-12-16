@@ -89,8 +89,8 @@ FORMS = {
     "fcb": ("fld", "mzs1(&mut (*{q}).f, 5);"),
     "arep": ("arr", "let o = array_replace(&mut *{q}, 0usize, 5);"),
     "amut": ("arr", "let a = array_mut(&mut *{q}, 0usize); *a = 5;"),
-    "stle": ("byt", "store_le(&mut *{q}, 0, 5u32);"),
-    "stlq": ("byt", "store_le({q}, 0, 5u32);"),
+    "stle": ("byt", "store_le(array_view_mut(&mut *{q}), 0, 5u32);"),
+    "stlq": ("byt", "store_le(array_view_mut({q}), 0, 5u32);"),
     "rdb": ("int", "let t = rd(&mut *{q});"),
     "rdq": ("int", "let t = rd({q});"),
     "repv": ("int", "let c = *{q}; let o = replace(&mut c, 5);"),
@@ -103,7 +103,7 @@ PAY = {
     "int": ("Int", "0", "*{e}", ""),
     "fld": ("PF", "PF { f: 0 }", "(*{e}).f", "struct PF: forget { f: Int }\n"),
     "arr": ("Array[1] Int", "[0]", "array_get(&*{e}, 0usize)", ""),
-    "byt": ("Bytes[8]", "bytes_new(8)", "{{ let w = load_le<u32>(&*{e}, 0); 0 }}", ""),
+    "byt": ("Array[8] u8", "array_repeat(0u8, 8)", "{{ let w = load_le<u32>(array_view(&*{e}), 0); 0 }}", ""),
 }
 WRITERS = ("self", "c1", "c1q", "c1v", "c2", "c2v", "c3", "c3v", "mq", "mqv",
            "r1", "r1v", "r2", "rself", "rmq")

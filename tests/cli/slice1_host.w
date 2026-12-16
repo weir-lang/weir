@@ -10,13 +10,13 @@ fn check(ok: Bool, what: Str) -> Int {
 fn both(a: Bool, b: Bool) -> Bool {
     if a { b } else { false }
 }
-fn u32_at[p: Panic](b: &Bytes, at: usize) -> Int {
+fn u32_at[p: Panic](b: &Slice u8, at: usize) -> Int {
     from<u32, Int>(load_le<u32>[p](b, at))
 }
-fn u64_at[p: Panic](b: &Bytes, at: usize) -> Int {
+fn u64_at[p: Panic](b: &Slice u8, at: usize) -> Int {
     wrap<u64, Int>(load_le<u64>[p](b, at))
 }
-fn at(b: &Bytes, i: usize) -> Int {
+fn at(b: &Slice u8, i: usize) -> Int {
     match byte_get(b, i) { Some(v) => from<u8, Int>(v), None => 0 -% 1 }
 }
 fn main[sy: Sys, p: Panic]() -> Int {
@@ -26,26 +26,26 @@ fn main[sy: Sys, p: Panic]() -> Int {
     } else {
         check(w == 1000000000000000000, "the simulated clock")
     };
-    let f: Bytes[1] = bytes_new(1);
-    put_str[p](&mut f, 0, "f");
-    let l: Bytes[1] = bytes_new(1);
-    put_str[p](&mut l, 0, "l");
-    let two: Bytes[2] = bytes_new(2);
-    let rec: Bytes[128] = bytes_new(128);
-    let names: Bytes[8] = bytes_new(8);
+    let f: Array[1] u8 = array_repeat(0u8, 1);
+    put_str[p](array_view_mut(&mut f), 0, "f");
+    let l: Array[1] u8 = array_repeat(0u8, 1);
+    put_str[p](array_view_mut(&mut l), 0, "l");
+    let two: Array[2] u8 = array_repeat(0u8, 2);
+    let rec: Array[128] u8 = array_repeat(0u8, 128);
+    let names: Array[8] u8 = array_repeat(0u8, 8);
     match sys_run[sy](op_cwd()) {
         Ok(d) => {
-            let made = match sys_run[sy](op_symlinkat(&d, &f, &l)) { Ok(u) => 0, Err(e) => e };
-            let n = match sys_run[sy](op_readlinkat(&d, &l, &mut two)) { Ok(n) => wrap<usize, Int>(n), Err(e) => 0 -% e };
-            let a = check(both(made == 0, both(n == 1, at(&two, 0usize) == 102)), "linked and read back");
-            let r = match sys_run[sy](op_statat(&d, &l, 1, &mut rec)) { Ok(n) => wrap<usize, Int>(n), Err(e) => 0 -% e };
-            let mode = u32_at[p](&rec, 4usize);
-            let b = check(both(r == 128, both(both(mode >= 32768, mode < 36864), u64_at[p](&rec, 32usize) == 5)), "through it: a file of 5 bytes");
-            let born = if u32_at[p](&rec, 0usize) == 4095 { u64_at[p](&rec, 112usize) > 1577836800 } else { true };
-            let c = check(both(u64_at[p](&rec, 80usize) > 1577836800, born), "its times the host's");
-            let k = match sys_run[sy](op_list(&d, &mut names, 0usize)) { Ok(n) => wrap<usize, Int>(n), Err(e) => 0 -% e };
-            let e = check(both(k == 2, both(at(&names, 0usize) == 8, at(&names, 3usize) == 10)), "listed: a file and a link");
-            let gone = sys_run[sy](op_removeat(&d, &l));
+            let made = match sys_run[sy](op_symlinkat(&d, array_view(&f), array_view(&l))) { Ok(u) => 0, Err(e) => e };
+            let n = match sys_run[sy](op_readlinkat(&d, array_view(&l), array_view_mut(&mut two))) { Ok(n) => wrap<usize, Int>(n), Err(e) => 0 -% e };
+            let a = check(both(made == 0, both(n == 1, at(array_view(&two), 0usize) == 102)), "linked and read back");
+            let r = match sys_run[sy](op_statat(&d, array_view(&l), 1, array_view_mut(&mut rec))) { Ok(n) => wrap<usize, Int>(n), Err(e) => 0 -% e };
+            let mode = u32_at[p](array_view(&rec), 4usize);
+            let b = check(both(r == 128, both(both(mode >= 32768, mode < 36864), u64_at[p](array_view(&rec), 32usize) == 5)), "through it: a file of 5 bytes");
+            let born = if u32_at[p](array_view(&rec), 0usize) == 4095 { u64_at[p](array_view(&rec), 112usize) > 1577836800 } else { true };
+            let c = check(both(u64_at[p](array_view(&rec), 80usize) > 1577836800, born), "its times the host's");
+            let k = match sys_run[sy](op_list(&d, array_view_mut(&mut names), 0usize)) { Ok(n) => wrap<usize, Int>(n), Err(e) => 0 -% e };
+            let e = check(both(k == 2, both(at(array_view(&names), 0usize) == 8, at(array_view(&names), 3usize) == 10)), "listed: a file and a link");
+            let gone = sys_run[sy](op_removeat(&d, array_view(&l)));
             sys_run[sy](op_close(d));
             clock +% a +% b +% c +% e
         },

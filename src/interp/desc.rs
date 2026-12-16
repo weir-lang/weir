@@ -501,7 +501,7 @@ pub(super) struct OpenFile {
     /// every description open at the failure, and at an open while no description has reported
     /// it yet, as Linux's errseq keeps a sample in each open file description (`f_wb_err`).
     pub(super) failed: bool,
-    /// A `MAP` open's snapshot (R-Path clause 6): a `Bytes` object of the file's bytes at the
+    /// A `MAP` open's snapshot (R-Path clause 6): a byte array of the file's bytes at the
     /// open, which `map_bytes` views and its close ends.
     pub(super) snapshot: Option<Id>,
 }

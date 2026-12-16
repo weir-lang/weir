@@ -1,4 +1,4 @@
-// corpus.md §5.R.6 R-io-recv-into-int ❌ W-Type: a device buffer is a `Bytes`, so `op_recv` refuses a `&mut Int` operand (decision 389)
+// corpus.md §5.R.6 R-io-recv-into-int ❌ W-Type: a device buffer is a byte array, so `op_recv` refuses a `&mut Int` operand (decision 389)
 // A handler clause still declares the old `&mut Int` buffer form; the device op rejects it at the buffer operand.
 
 // --- shared setup ---

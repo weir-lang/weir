@@ -3,17 +3,17 @@
 //~ ERROR R-EnsureFact @12
 //~ ERROR R-EnsureFact @18
 //~ UNCHECKED violation fact
-use std::slice::{get as slice_get};
-fn inner(b: &Slice[_] u8) -> Option<usize> ensures Some(i) => i < b.len {
+use std::slice::{index as slice_get};
+fn inner(b: &Slice u8) -> Option<usize> ensures Some(i) => i < b.len {
     if 0usize < b.len { Some<usize>(0usize) } else { None<usize>() }
 }
-fn rebuild(b: &Slice[_] u8) -> Option<usize> ensures Some(i) => i < b.len {
+fn rebuild(b: &Slice u8) -> Option<usize> ensures Some(i) => i < b.len {
     match inner(b) {
         Some(k) => { Some<usize>(b.len) },
         None => None<usize>(),
     }
 }
-fn pick(b: &Slice[_] u8) -> Option<usize> ensures Some(i) => i < b.len {
+fn pick(b: &Slice u8) -> Option<usize> ensures Some(i) => i < b.len {
     match inner(b) {
         Some(k) => Some<usize>(b.len),
         None => None<usize>(),

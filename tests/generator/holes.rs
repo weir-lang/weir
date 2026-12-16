@@ -21,10 +21,10 @@
 //! racing and synchronised neighbours alike.
 //!
 //! Also `const` items (systems.md §12, `const_stmt`): integer, `Bool`, `Str`, frozen struct,
-//! enum, `Option`, `Bytes`, array (of `Int` and of frozen structs) and `&Bytes` view values,
+//! enum, `Option`, byte array, array (of `Int` and of frozen structs) and `&Slice u8` view values,
 //! alone and as a struct's field, whose initialisers use other `const`s, helpers the
-//! compile-time root runs (`Panic`, `Alloc`, `Free`), loops a `const` bounds and `Bytes`
-//! lengths; uses in expressions, as `Bytes[N]` and `Array[N]` lengths, as fact terms, and as
+//! compile-time root runs (`Panic`, `Alloc`, `Free`), loops a `const` bounds and byte array
+//! lengths; uses in expressions, as `Array[N] u8` and `Array[N]` lengths, as fact terms, and as
 //! indexed arrays and proved byte reads of a view (decisions 8930–8931).
 //!
 //! Also boxed closures (core.md R-Dyn, `dyn_box`), owners over a user `Alloc` used where
@@ -2114,7 +2114,7 @@ impl<S: Source> Gen<S> {
         };
         self.items.push(format!("effect {e} : Stdout {{ }}"));
         self.items.push(format!(
-            "handler {h} for {e} {{ tail write(s: Str) {{ () }} tail write_bytes(b: &Bytes) {{ () }} tail try_write(b: &Bytes) {{ Ok<Unit, Int>(()) }} }}"
+            "handler {h} for {e} {{ tail write(s: Str) {{ () }} tail write_bytes(b: &Slice u8) {{ () }} tail try_write(b: &Slice u8) {{ Ok<Unit, Int>(()) }} }}"
         ));
         self.items.push(format!("limit {s} = {row};"));
         self.items.push(format!(
@@ -4193,7 +4193,9 @@ impl<S: Source> Gen<S> {
         ));
         let target = self.open_target(&tc, wrap);
         let (hn, fa) = (self.fresh("h"), self.fresh("fa"));
-        let of = self.open_with(format!("with {fa} = FrameA(bytes_new(65536), 0usize)"));
+        let of = self.open_with(format!(
+            "with {fa} = FrameA(array_repeat(0u8, 65536), 0usize)"
+        ));
         let o = self.open_with(format!("with {hn} = {h}[{tc}, {fa}]"));
         let mut body = vec![format!("{hn}.a();")];
         body.extend(self.hole_filler(d));
@@ -6233,7 +6235,7 @@ impl<S: Source> Gen<S> {
                     let fa = self.fresh("fa");
                     (
                         "[fa: Alloc]",
-                        format!("with {fa} = FrameA(bytes_new(65536), 0usize) {{ "),
+                        format!("with {fa} = FrameA(array_repeat(0u8, 65536), 0usize) {{ "),
                         format!("[{fa}]"),
                     )
                 } else {
@@ -6308,7 +6310,7 @@ impl<S: Source> Gen<S> {
             (
                 hn.clone(),
                 format!(
-                    "with {fa} = FrameA(bytes_new(65536), 0usize) {{ with {hn} = {h}[{fa}]({v}, 0) {{ "
+                    "with {fa} = FrameA(array_repeat(0u8, 65536), 0usize) {{ with {hn} = {h}[{fa}]({v}, 0) {{ "
                 ),
                 " } }",
             )
@@ -6323,7 +6325,7 @@ impl<S: Source> Gen<S> {
             (
                 gn.clone(),
                 format!(
-                    "with {hn} = {hh}({v}) {{ with {fa} = FrameA(bytes_new(65536), 0usize) {{ with {gn} = {gr}[{hn}, {fa}] {{ "
+                    "with {hn} = {hh}({v}) {{ with {fa} = FrameA(array_repeat(0u8, 65536), 0usize) {{ with {gn} = {gr}[{hn}, {fa}] {{ "
                 ),
                 " } } }",
             )
@@ -8836,7 +8838,7 @@ impl<S: Source> Gen<S> {
                 let h = self.fresh("hop");
                 self.items.push(format!("fn {h}() -> Unit {{ {wait} }}"));
                 self.items.push(format!(
-                    "extern \"C\" fn {x}(n: Int) -> Int {{ with al = Fixed(bytes_new(65536), 0usize) {{ let r = rc[al](n); {h}(); *r }} }}"
+                    "extern \"C\" fn {x}(n: Int) -> Int {{ with al = Fixed(array_repeat(0u8, 65536), 0usize) {{ let r = rc[al](n); {h}(); *r }} }}"
                 ));
                 format!("{x}({v})")
             }
@@ -8854,7 +8856,7 @@ impl<S: Source> Gen<S> {
                     "handler {h}[fa: Alloc] for {e} {{ once a() cont k {{ let r = resume k(()); {wait}; r }} }}"
                 ));
                 self.items.push(format!(
-                    "extern \"C\" fn {x}(n: Int) -> Int {{ let c = with fa = FrameA(bytes_new(65536), 0usize) {{ with h = {h}[fa] {{ h.a(); {val} }} }}; n }}"
+                    "extern \"C\" fn {x}(n: Int) -> Int {{ let c = with fa = FrameA(array_repeat(0u8, 65536), 0usize) {{ with h = {h}[fa] {{ h.a(); {val} }} }}; n }}"
                 ));
                 format!("{x}({v})")
             }
@@ -11396,7 +11398,7 @@ impl<S: Source> Gen<S> {
                     "effect {e} {{ once op park() -> Unit; }}\nhandler {h}[fa: Alloc] for {e} {{\n    once park() cont k {{ let g = G {{ n: 1 }}; let r = resume k(()){guard}; destroy g; event(\"after_{h}\"); r }}\n    finally {{ event(\"fin_{h}\") }}\n}}"
                 ));
                 let code = format!(
-                    "with fa = FrameA(bytes_new(65536), 0usize) {{ loop {{ with c = {h}[fa] {{ c.park(); if coin() {{ break {v} }} else {{ () }}; 0 }}; break 0 }} }}"
+                    "with fa = FrameA(array_repeat(0u8, 65536), 0usize) {{ loop {{ with c = {h}[fa] {{ c.park(); if coin() {{ break {v} }} else {{ () }}; 0 }}; break 0 }} }}"
                 );
                 self.let_val(out, Ty::Int, Val::int(code), 0.0);
             }
@@ -12086,7 +12088,7 @@ impl<S: Source> Gen<S> {
                     self.rng.pick(&["", "let k = self.s.len; "])
                 };
                 self.items.push(format!(
-                    "handler {h}<r: region>(mut s: &mut Slice[r] Int) for Pk {{ tail poke() {{ {write}speek(&*self.s) }} }}"
+                    "handler {h}(mut s: &mut Slice Int) for Pk {{ tail poke() {{ {write}speek(&*self.s) }} }}"
                 ));
                 let b = self.fresh("sv");
                 out.push(format!("let {b} = buf_with_capacity<Int>[{al}](4usize);"));
@@ -12274,11 +12276,11 @@ impl<S: Source> Gen<S> {
     }
 
     /// A closure made in each pass of a loop the checker iterates twice (its counter's facts
-    /// change), whose body runs an inner loop that writes `Bytes` storage `b` and borrows it
+    /// change), whose body runs an inner loop that writes byte array storage `b` and borrows it
     /// `&mut` into `s` for the next iteration: checked again in a fresh code unit, the inner loop
     /// starts from its previous fixpoint, where `s` holds the loan of `b` (decision 688). The
     /// hole writes through `s` after `b`'s write and before the reborrow
-    /// (R-loop-closure-warm-loan, a dropped `Bytes` to borrow-liveness); sloppier, `s` starts as
+    /// (R-loop-closure-warm-loan, a dropped byte array to borrow-liveness); sloppier, `s` starts as
     /// an `Int` (R-loop-closure-warm-loan-ill-typed); the neighbour reborrows first
     /// (A-loop-closure-warm-loan-reborrowed).
     fn closure_loop_loan(&mut self, out: &mut Vec<String>) {
@@ -12293,11 +12295,11 @@ impl<S: Source> Gen<S> {
         let init = if flaw == 2 {
             "0"
         } else {
-            "slice_mut[pn](&mut c, 1, 4)"
+            "slice_mut[pn](array_view_mut(&mut c), 1, 4)"
         };
         let (put, lend) = (
             "put_str[pn](s, 0usize, \"x\");",
-            "s = slice_mut[pn](&mut b, 1, 4);",
+            "s = slice_mut[pn](array_view_mut(&mut b), 1, 4);",
         );
         let body = if flaw < 3 {
             format!("{put} {lend}")
@@ -12308,7 +12310,7 @@ impl<S: Source> Gen<S> {
         let call = if self.chance(0.8) { "f();" } else { "" };
         let name = self.fresh("loop_loan");
         self.items.push(format!(
-            "fn {name}[pn: Panic]() -> Int {{\n    let i = 0u32;\n    loop {{\n        let f = || -> Unit {{\n            let b: Bytes[4] = bytes_new(4);\n            let c: Bytes[4] = bytes_new(4);\n            let s = {init};\n            let j = 0u32;\n            loop {{\n                b = bytes_new(4);\n                {body}\n                if j < {ib}u32 {{ j = add_proved(j, 1u32) }} else {{ break }}\n            }};\n        }};\n        {call}\n        if i < {ob}u32 {{ i = add_proved(i, 1u32) }} else {{ break }}\n    }};\n    1\n}}"
+            "fn {name}[pn: Panic]() -> Int {{\n    let i = 0u32;\n    loop {{\n        let f = || -> Unit {{\n            let b: Array[4] u8 = array_repeat(0u8, 4);\n            let c: Array[4] u8 = array_repeat(0u8, 4);\n            let s = {init};\n            let j = 0u32;\n            loop {{\n                b = array_repeat(0u8, 4);\n                {body}\n                if j < {ib}u32 {{ j = add_proved(j, 1u32) }} else {{ break }}\n            }};\n        }};\n        {call}\n        if i < {ob}u32 {{ i = add_proved(i, 1u32) }} else {{ break }}\n    }};\n    1\n}}"
         ));
         let call = Val::int(format!("{name}[{pn}]()")).calling(true);
         self.let_val(out, Ty::Int, call, 0.0);
@@ -12609,7 +12611,7 @@ impl<S: Source> Gen<S> {
         if self.rng.below(4) == 3 {
             let [view, name] = ["hm_view", "handle_mut_view"].map(|n| self.fresh(n));
             self.items.push(format!(
-                "fn {view}(w: &Int, h: &mut Slice[_] Int) -> Int {{\n    if 0usize < h.len {{ let e = slice_ref_mut<Int>(h, 0usize); *e = *e +% 1 }} else {{ () }};\n    *w\n}}"
+                "fn {view}(w: &Int, h: &mut Slice Int) -> Int {{\n    if 0usize < h.len {{ let e = slice_ref_mut<Int>(h, 0usize); *e = *e +% 1 }} else {{ () }};\n    *w\n}}"
             ));
             let body = match self.chance(0.5) {
                 true => {
@@ -12882,7 +12884,7 @@ impl<S: Source> Gen<S> {
 
     /// Decision 9090: a function, a closure or a clause receives an `&mut` to an array (the
     /// parameter itself, a by-value struct's field, a field behind an `&mut`), lends element 0
-    /// through a view (`std::slice::get_mut`), borrows the place holding the `&mut` shared,
+    /// through a view (`std::slice::index_mut`), borrows the place holding the `&mut` shared,
     /// writes through the element and reads through the borrow: R-Loan; unchecked,
     /// frozen-referent (the base accepted every form). The neighbours, one draw in two, take the
     /// borrow after the write, or lend the element from a local array: accepted, quiet
@@ -12979,7 +12981,7 @@ impl<S: Source> Gen<S> {
             "struct {s}: forget {{ arr: Array[3] Int, k: Int }}"
         ));
         self.items.push(format!(
-            "fn {sum}(v: &Slice[_] Int) -> Int {{ let acc = 0; for i in 0usize..v.len {{ acc = acc +% slice_get<Int>(v, i) }}; acc }}"
+            "fn {sum}(v: &Slice Int) -> Int {{ let acc = 0; for i in 0usize..v.len {{ acc = acc +% slice_get<Int>(v, i) }}; acc }}"
         ));
         let hi = 1 + self.rng.below(3);
         let lo = self.rng.below(hi + 1);
@@ -12989,7 +12991,7 @@ impl<S: Source> Gen<S> {
             match self.rng.below(3) {
                 0 => {
                     self.items.push(format!(
-                        "fn {view}(a: &Array[3] Int) -> &Slice[_] Int {{ {} }}",
+                        "fn {view}(a: &Array[3] Int) -> &Slice Int {{ {} }}",
                         range("a")
                     ));
                     format!("let o = [1, 2, 3];\n    {sum}({view}(&o))")
@@ -13007,21 +13009,21 @@ impl<S: Source> Gen<S> {
             match self.rng.below(5) {
                 0 => {
                     self.items.push(format!(
-                        "fn {view}() -> &Slice[_] Int {{ let a = [1, 2, 3]; {} }}",
+                        "fn {view}() -> &Slice Int {{ let a = [1, 2, 3]; {} }}",
                         range("&a")
                     ));
                     format!("{sum}({view}())")
                 }
                 1 => {
                     self.items.push(format!(
-                        "fn {view}(a: Array[3] Int) -> &Slice[_] Int {{ {} }}",
+                        "fn {view}(a: Array[3] Int) -> &Slice Int {{ {} }}",
                         range("&a")
                     ));
                     format!("{sum}({view}([1, 2, 3]))")
                 }
                 2 => {
                     self.items.push(format!(
-                        "fn {view}() -> &Slice[_] Int {{ let h = {lit}; let s = array_view(&h.arr); slice_sub<Int>(s, {lo}usize, {hi}usize) }}"
+                        "fn {view}() -> &Slice Int {{ let h = {lit}; let s = array_view(&h.arr); slice_sub<Int>(s, {lo}usize, {hi}usize) }}"
                     ));
                     format!("{sum}({view}())")
                 }
@@ -15152,7 +15154,7 @@ impl<S: Source> Gen<S> {
             true => {
                 let r = self.fresh("LtR");
                 self.items.push(format!(
-                    "struct {r}: forget copy {{ m: &mut Bytes[4096], n: Int }}"
+                    "struct {r}: forget copy {{ m: &mut Array[4096] u8, n: Int }}"
                 ));
                 let arg = format!("{r} {{ m: &mut b, n: 0 }}");
                 (
@@ -15164,7 +15166,7 @@ impl<S: Source> Gen<S> {
                 )
             }
             false => (
-                "mut buf: &mut Bytes[4096]".to_string(),
+                "mut buf: &mut Array[4096] u8".to_string(),
                 "&mut b".to_string(),
                 "*self.buf",
                 "self.buf",
@@ -15181,16 +15183,16 @@ impl<S: Source> Gen<S> {
             1 => format!("let q = {{ {m} }};"),
             2 => {
                 self.items
-                    .push(format!("struct {hd}: forget {{ m: &mut Bytes[4096] }}"));
+                    .push(format!("struct {hd}: forget {{ m: &mut Array[4096] u8 }}"));
                 format!("let q = {hd} {{ m: {m} }};")
             }
             3 => {
                 self.items.push(format!(
-                    "fn {rd}(b: &mut Bytes[4096]) -> usize {{ bytes_len(&*b) }}"
+                    "fn {rd}(b: &mut Array[4096] u8) -> usize {{ bytes_len(array_view(&*b)) }}"
                 ));
                 format!("let k = {rd}({m});")
             }
-            4 => format!("let w = &{place}; let k = bytes_len(w);"),
+            4 => format!("let w = &{place}; let k = bytes_len(array_view(w));"),
             _ => String::new(),
         };
         let (before, after) = match self.chance(0.5) {
@@ -15198,14 +15200,14 @@ impl<S: Source> Gen<S> {
             false => (String::new(), used),
         };
         let write = match hole && self.chance(0.6) {
-            true => format!("{place} = bytes_new(4096);"),
+            true => format!("{place} = array_repeat(0u8, 4096);"),
             false => String::new(),
         };
         self.items.push(format!(
             "handler {h}({field}, mut used: usize) for Alloc {{\n    tail alloc(l: Layout) {{\n        let m = unsafe {{\n            {before}\n            mem_from_ptr(bump_alloc(bytes_storage(&mut {place}), &mut self.used, &l), l.size)\n        }};\n        {after}\n        {write}\n        m\n    }}\n    tail free(p: Mem[_]) {{ discard p }}\n    tail resize(p: &mut Mem[_], l: Layout) {{ () }}\n}}"
         ));
         self.items.push(format!(
-            "fn {name}() -> Int {{\n    let b: Bytes[4096] = bytes_new(4096);\n    with al = {h}({arg}, 0usize) {{\n        let a = arena[al]();\n        let r = alloc_ref(a, 5);\n        let r2 = alloc_ref(a, 6);\n        let v = *r +% *r2;\n        destroy a;\n        v\n    }}\n}}"
+            "fn {name}() -> Int {{\n    let b: Array[4096] u8 = array_repeat(0u8, 4096);\n    with al = {h}({arg}, 0usize) {{\n        let a = arena[al]();\n        let r = alloc_ref(a, 5);\n        let r2 = alloc_ref(a, 6);\n        let v = *r +% *r2;\n        destroy a;\n        v\n    }}\n}}"
         ));
         let call = Val::int(format!("{name}()")).calling(true);
         self.let_val(out, Ty::Int, call, 0.0);
@@ -16939,7 +16941,7 @@ impl<S: Source> Gen<S> {
 
     /// Decision 7354 (hole, found by mutation): two results of one handler instance whose loans
     /// reach the same storage, `w = h.get()` (`&mut *self.m`) and a shared one borrowing the
-    /// state (`&self.m`, `Some(&self.m)`, or `&*self.m`; of field `a` of a state holding two
+    /// state (`&self.m`, `Some(array_view(&self.m))`, or `&*self.m`; of field `a` of a state holding two
     /// `&mut`s), taken in the `with` body, a closure capturing `h`, a function given it, or with
     /// the writer on a second instance `g` over `h.get()`, under a `shared` receiver or not. The
     /// hole variant takes both, writes through `w`, then reads the shared one (R-Loan;
@@ -17014,13 +17016,13 @@ impl<S: Source> Gen<S> {
     /// and then handed) given a borrow of an `Rc[_]` whose payload holds `&mut n`, held by a
     /// handler state field, a parameter or a local of the unit, copied or named straight, hands
     /// it to a callee writing through the payload's `&mut` (directly or one call down), or, over
-    /// `&mut Bytes[8]` held locally, writes through a copy of that `&mut` with `store_le`; the
+    /// `&mut Array[8] u8` held locally, writes through a copy of that `&mut` with `store_le`; the
     /// unit reads through the holder after (R-Loan at the handing; unchecked, frozen-referent;
     /// R-loan-state-closure-handed-*, R-loan-local-closure-handed-store-copy). The neighbour,
     /// three draws in ten, only reads there (A-loan-state-closure-handed-callee-reader,
     /// A-loan-local-closure-handed-load-copy).
     /// Decision 7715: copying the payload's `&mut` out, and writing through it, are W-Type past
-    /// the handle; the twin, one draw in three, holds the `Int` or the `Bytes[8]` in the payload
+    /// the handle; the twin, one draw in three, holds the `Int` or the `Array[8] u8` in the payload
     /// itself and writes it in place (`(*y).v = 5`, `store_le(&mut (*k).v, …)`), under a
     /// clause's or a function's parameter only: a closure writing through a local `x = &b` ends
     /// that loan (R-Loan) whatever it writes.
@@ -17054,19 +17056,19 @@ impl<S: Source> Gen<S> {
         let (pay, init, body, tail) = match (bytes, twin) {
             (true, false) => {
                 let st = match reader {
-                    true => format!("let q = (*{k}).r; let t = load_le<u32>(&*q, 0);"),
-                    false => format!("let q = (*{k}).r; store_le(q, 0, 5u32);"),
+                    true => format!("let q = (*{k}).r; let t = load_le<u32>(array_view(&*q), 0);"),
+                    false => format!("let q = (*{k}).r; store_le(array_view_mut(q), 0, 5u32);"),
                 };
-                let tail = format!("{{ let w = load_le<u32>(&*(*{hp}).r, 0); 0 }}");
-                ("Bytes[8]", "bytes_new(8)", st, tail)
+                let tail = format!("{{ let w = load_le<u32>(array_view(&*(*{hp}).r), 0); 0 }}");
+                ("Array[8] u8", "array_repeat(0u8, 8)", st, tail)
             }
             (true, true) => {
                 let st = match reader {
-                    true => format!("let t = load_le<u32>(&(*{k}).v, 0);"),
-                    false => format!("store_le(&mut (*{k}).v, 0, 5u32);"),
+                    true => format!("let t = load_le<u32>(array_view(&(*{k}).v), 0);"),
+                    false => format!("store_le(array_view_mut(&mut (*{k}).v), 0, 5u32);"),
                 };
-                let tail = format!("{{ let w = load_le<u32>(&(*{hp}).v, 0); 0 }}");
-                ("Bytes[8]", "bytes_new(8)", st, tail)
+                let tail = format!("{{ let w = load_le<u32>(array_view(&(*{hp}).v), 0); 0 }}");
+                ("Array[8] u8", "array_repeat(0u8, 8)", st, tail)
             }
             (false, _) => {
                 let callee = if self.chance(0.5) { &w1 } else { &w2 };
@@ -17983,7 +17985,7 @@ impl<S: Source> Gen<S> {
         }
     }
 
-    /// Byte windows (decision 3899): a `Bytes[n]` with some bytes set, `store_be`/`store_le` of
+    /// Byte windows (decision 3899): a `Array[n] u8` with some bytes set, `store_be`/`store_le` of
     /// a fixed-width literal at a constant offset (`T` written or inferred from the operand),
     /// then `load_be`/`load_le` read back at constant offsets in the proved form, through a
     /// `slice` view, at a runtime offset under a guard (`at <= len - size`, proved) or through
@@ -17995,12 +17997,12 @@ impl<S: Source> Gen<S> {
         let ill = self.chance(self.sloppy);
         let n = self.rng.pick(&[8usize, 10, 12, 16]);
         let b = self.fresh("wb");
-        out.push(format!("let {b}: Bytes[{n}] = bytes_new({n});"));
+        out.push(format!("let {b}: Array[{n}] u8 = array_repeat(0u8, {n});"));
         let base = self.rng.below(256);
         for j in 0..n {
             if self.chance(0.6) {
                 out.push(format!(
-                    "byte_set(&mut {b}, {j}, {}u8);",
+                    "byte_set(array_view_mut(&mut {b}), {j}, {}u8);",
                     (base + 37 * j + 1) % 256
                 ));
             }
@@ -18016,7 +18018,9 @@ impl<S: Source> Gen<S> {
             } else {
                 String::new()
             };
-            out.push(format!("store_{o}{targ}(&mut {b}, {at}, {v});"));
+            out.push(format!(
+                "store_{o}{targ}(array_view_mut(&mut {b}), {at}, {v});"
+            ));
         }
         let mut sum = Vec::new();
         let mut weight = 1u64;
@@ -18028,7 +18032,11 @@ impl<S: Source> Gen<S> {
             let (t, s) = self.rng.pick(&WORDS);
             let at = self.rng.below(n - s + 1);
             let o = ord(self);
-            push(&mut sum, t, format!("load_{o}<{t}>(&{b}, {at})"));
+            push(
+                &mut sum,
+                t,
+                format!("load_{o}<{t}>(array_view(&{b}), {at})"),
+            );
         }
         if self.chance(0.3)
             && let Some(pn) = self.cap(CapK::Panic)
@@ -18041,7 +18049,7 @@ impl<S: Source> Gen<S> {
             push(
                 &mut sum,
                 t,
-                format!("load_{o}<{t}>[{pn}](slice(&{b}, {lo}, {n}), 0)"),
+                format!("load_{o}<{t}>[{pn}](slice(array_view(&{b}), {lo}, {n}), 0)"),
             );
         }
         let x = self.simple_int().code;
@@ -18054,7 +18062,7 @@ impl<S: Source> Gen<S> {
                 &mut sum,
                 t,
                 format!(
-                    "if {s}usize <= bytes_len(&{b}) {{ if {at} <= sub_proved(bytes_len(&{b}), {s}usize) {{ load_{o}<{t}>(&{b}, {at}) }} else {{ 0{t} }} }} else {{ 0{t} }}"
+                    "if {s}usize <= bytes_len(array_view(&{b})) {{ if {at} <= sub_proved(bytes_len(array_view(&{b})), {s}usize) {{ load_{o}<{t}>(array_view(&{b}), {at}) }} else {{ 0{t} }} }} else {{ 0{t} }}"
                 ),
             );
         } else {
@@ -18065,7 +18073,7 @@ impl<S: Source> Gen<S> {
             let g = self.guard();
             let r = self.fresh("wr");
             out.push(format!(
-                "let {r} = with {p} = {h} {{ load_{o}<{t}>[{p}](&{b}, {at}) }}{g};"
+                "let {r} = with {p} = {h} {{ load_{o}<{t}>[{p}](array_view(&{b}), {at}) }}{g};"
             ));
             push(&mut sum, t, r);
         }
@@ -18288,7 +18296,7 @@ impl<S: Source> Gen<S> {
                         _ => format!("gen_free[{pa}]({pl}, {g1})"),
                     };
                     self.items.push(format!(
-                        "fn {fn_name}(x: Int) -> Int {{ with al = Fixed(bytes_new(65536), 0usize) {{ let {pl} = pool[al](); let {g1} = gen_new({pl}, P {{ x: x }}); let {g2} = gen_new({pl}, P {{ x: x +% 1 }}); let v = with {pa} = {h} {{ let old = gen_set[{pa}]({g1}, P {{ x: x +% 2 }}); let freed = gen_free[{pa}]({pl}, {g1}); let g3 = gen_new({pl}, P {{ x: old.x +% freed.x }}); let s = if gen_live({pl}, {g1}) {{ gen_get[{pa}]({g1}) }} else {{ {stale_op} }}; let cur = gen_get[{pa}]({g2}); s.x +% cur.x +% gen_get[{pa}](g3).x }}; destroy {pl}; v }} }}"
+                        "fn {fn_name}(x: Int) -> Int {{ with al = Fixed(array_repeat(0u8, 65536), 0usize) {{ let {pl} = pool[al](); let {g1} = gen_new({pl}, P {{ x: x }}); let {g2} = gen_new({pl}, P {{ x: x +% 1 }}); let v = with {pa} = {h} {{ let old = gen_set[{pa}]({g1}, P {{ x: x +% 2 }}); let freed = gen_free[{pa}]({pl}, {g1}); let g3 = gen_new({pl}, P {{ x: old.x +% freed.x }}); let s = if gen_live({pl}, {g1}) {{ gen_get[{pa}]({g1}) }} else {{ {stale_op} }}; let cur = gen_get[{pa}]({g2}); s.x +% cur.x +% gen_get[{pa}](g3).x }}; destroy {pl}; v }} }}"
                     ));
                     self.let_int(out, r, format!("{fn_name}({v}){gd}"));
                 }
@@ -18314,7 +18322,7 @@ impl<S: Source> Gen<S> {
                 } else {
                     let fn_name = self.fresh("pool_destruct");
                     self.items.push(format!(
-                        "fn {fn_name}[pn: Panic](x: Int) -> Unit {{ with al = Fixed(bytes_new(65536), 0usize) {{ let {pl} = pool[al](); let {g1} = gen_new({pl}, G {{ n: x }}); let {g2} = gen_new({pl}, G {{ n: x +% 1 }}); let v1 = gen_free[pn]({pl}, {g1}); destroy v1; let old = gen_set[pn]({g2}, G {{ n: x +% 2 }}); destroy old; destroy {pl} }} }}"
+                        "fn {fn_name}[pn: Panic](x: Int) -> Unit {{ with al = Fixed(array_repeat(0u8, 65536), 0usize) {{ let {pl} = pool[al](); let {g1} = gen_new({pl}, G {{ n: x }}); let {g2} = gen_new({pl}, G {{ n: x +% 1 }}); let v1 = gen_free[pn]({pl}, {g1}); destroy v1; let old = gen_set[pn]({g2}, G {{ n: x +% 2 }}); destroy old; destroy {pl} }} }}"
                     ));
                     out.push(format!("{fn_name}[{pn}]({v}){gd};"));
                 }
@@ -18347,7 +18355,7 @@ impl<S: Source> Gen<S> {
                     let r = self.fresh("plv");
                     let gd = self.guard();
                     self.items.push(format!(
-                        "fn {fn_name}[pn: Panic](x: Int) -> Int {{ with al = Fixed(bytes_new(65536), 0usize) {{ let {p1} = pool[al](); let {p2} = pool[al](); let {g1} = gen_new({p1}, P {{ x: x }}); let {g2} = gen_new({p2}, P {{ x: x +% 1 }}); let v = if gen_live({p1}, {g1}) {{ if gen_live({p2}, {g2}) {{ gen_get[pn]({g1}).x +% gen_get[pn]({g2}).x }} else {{ 0 }} }} else {{ 0 }}; destroy {p2}; destroy {p1}; v }} }}"
+                        "fn {fn_name}[pn: Panic](x: Int) -> Int {{ with al = Fixed(array_repeat(0u8, 65536), 0usize) {{ let {p1} = pool[al](); let {p2} = pool[al](); let {g1} = gen_new({p1}, P {{ x: x }}); let {g2} = gen_new({p2}, P {{ x: x +% 1 }}); let v = if gen_live({p1}, {g1}) {{ if gen_live({p2}, {g2}) {{ gen_get[pn]({g1}).x +% gen_get[pn]({g2}).x }} else {{ 0 }} }} else {{ 0 }}; destroy {p2}; destroy {p1}; v }} }}"
                     ));
                     self.let_int(out, r, format!("{fn_name}[{pn}]({v}){gd}"));
                 }
@@ -18369,7 +18377,7 @@ impl<S: Source> Gen<S> {
                 let r = self.fresh("lnv");
                 let gd = self.guard();
                 self.items.push(format!(
-                    "fn {fn_name}[pn: Panic](x: Int) -> Int {{ with al = Fixed(bytes_new(65536), 0usize) {{ let {pl} = pool[al](); let {a} = gen_new({pl}, {nd} {{ val: x, next: None<Gen[{pl}] {nd}> }}); let {b} = gen_new({pl}, {nd} {{ val: x +% 1, next: Some<Gen[{pl}] {nd}>({a}) }}); let v = match gen_get[pn]({b}).next {{ Some(nx) => gen_get[pn](nx).val, None => 0 }}; destroy {pl}; v }} }}"
+                    "fn {fn_name}[pn: Panic](x: Int) -> Int {{ with al = Fixed(array_repeat(0u8, 65536), 0usize) {{ let {pl} = pool[al](); let {a} = gen_new({pl}, {nd} {{ val: x, next: None<Gen[{pl}] {nd}> }}); let {b} = gen_new({pl}, {nd} {{ val: x +% 1, next: Some<Gen[{pl}] {nd}>({a}) }}); let v = match gen_get[pn]({b}).next {{ Some(nx) => gen_get[pn](nx).val, None => 0 }}; destroy {pl}; v }} }}"
                 ));
                 self.let_int(out, r, format!("{fn_name}[{pn}]({v}){gd}"));
             }
@@ -18393,7 +18401,7 @@ impl<S: Source> Gen<S> {
                     let r = self.fresh("gv");
                     let gd = self.guard();
                     self.items.push(format!(
-                        "fn {fn_name}[pn: Panic](x: Int) -> Int {{ with al = Fixed(bytes_new(65536), 0usize) {{ let {pl} = pool[al](); let {g} = gen_new({pl}, P {{ x: x }}); let v = gen_get[pn]({g}).x; destroy {pl}; v }} }}"
+                        "fn {fn_name}[pn: Panic](x: Int) -> Int {{ with al = Fixed(array_repeat(0u8, 65536), 0usize) {{ let {pl} = pool[al](); let {g} = gen_new({pl}, P {{ x: x }}); let v = gen_get[pn]({g}).x; destroy {pl}; v }} }}"
                     ));
                     self.let_int(out, r, format!("{fn_name}[{pn}]({v}){gd}"));
                 }
@@ -18404,7 +18412,7 @@ impl<S: Source> Gen<S> {
     // ------------------------------------------------------------ consts
 
     /// A `const` of type `k`: an existing one, or a new item whose initialiser nests up to
-    /// `depth` levels of other `const`s, helper calls, facts and `Bytes`.
+    /// `depth` levels of other `const`s, helper calls, facts and byte array.
     fn const_of(&mut self, k: KTy, depth: u32) -> usize {
         let have: Vec<usize> = (0..self.consts.len())
             .filter(|&i| self.consts[i].ty == k)
@@ -18516,13 +18524,13 @@ impl<S: Source> Gen<S> {
                     (n.to_string(), n as i128)
                 };
                 let init = if self.chance(0.5) {
-                    format!("bytes_new({len})")
+                    format!("array_repeat(0u8, {len})")
                 } else {
                     format!(
-                        "{{ let b: Bytes[{len}] = bytes_new({len}); let ok = byte_put(&mut b, 0usize, 5u8); b }}"
+                        "{{ let b: Array[{len}] u8 = array_repeat(0u8, {len}); let ok = byte_put(array_view_mut(&mut b), 0usize, 5u8); b }}"
                     )
                 };
-                (format!("Bytes[{len}]"), init, n, false)
+                (format!("Array[{len}] u8"), init, n, false)
             }
             KTy::F32 | KTy::F64 => {
                 let f = if k == KTy::F32 { Fl::F32 } else { Fl::F64 };
@@ -18577,7 +18585,7 @@ impl<S: Source> Gen<S> {
             }
             KTy::View => {
                 let (init, v) = self.kview_init(depth);
-                ("&Bytes".into(), init, v, false)
+                ("&Slice u8".into(), init, v, false)
             }
             KTy::KV => {
                 self.need("KV");
@@ -18603,7 +18611,7 @@ impl<S: Source> Gen<S> {
         (n.to_string(), n)
     }
 
-    /// A `&Bytes` initialiser and its length, at least 1: a byte string, `str_bytes` of a `Str`
+    /// A `&Slice u8` initialiser and its length, at least 1: a byte string, `str_bytes` of a `Str`
     /// literal or `const`, another view `const`, or a choice between two byte strings.
     fn kview_init(&mut self, depth: u32) -> (String, i128) {
         let sub = depth.saturating_sub(1);
@@ -18736,12 +18744,12 @@ impl<S: Source> Gen<S> {
                 // A buffer whose length is a `usize` `const`.
                 let (n, v, _) = self.const_ref(KTy::Usize, sub);
                 let len = if k == KTy::Usize {
-                    "bytes_len(&b)"
+                    "bytes_len(array_view(&b))"
                 } else {
-                    "wrap<usize, Int>(bytes_len(&b))"
+                    "wrap<usize, Int>(bytes_len(array_view(&b)))"
                 };
                 (
-                    format!("{{ let b: Bytes[{n}] = bytes_new({n}); {len} }}"),
+                    format!("{{ let b: Array[{n}] u8 = array_repeat(0u8, {n}); {len} }}"),
                     v,
                 )
             }
@@ -18889,8 +18897,8 @@ impl<S: Source> Gen<S> {
         Val::int(code)
     }
 
-    /// `const` items in use (systems.md §12.3–12.4): a `Bytes` buffer whose length is a
-    /// `usize` `const` filled by a loop the `const` bounds, frozen struct, `Bytes` and array
+    /// `const` items in use (systems.md §12.3–12.4): a byte array buffer whose length is a
+    /// `usize` `const` filled by a loop the `const` bounds, frozen struct, byte array and array
     /// values, views read by `byte_at` that their constant length proves (R-OverflowFact
     /// clause 2), and `const`s as fact terms. Sloppy: the rejections of `const_ill`.
     pub(super) fn const_stmt(&mut self, out: &mut Vec<String>) {
@@ -18908,12 +18916,12 @@ impl<S: Source> Gen<S> {
                 self.let_val(out, Ty::Int, Val::int(v), 0.2);
             }
             4 => {
-                // A frozen `Bytes` value, copied into a local and read without a trap.
+                // A frozen byte array value, copied into a local and read without a trap.
                 let (n, _, _) = self.const_ref(KTy::Bytes, 2);
                 let (k, w) = (self.fresh("kb"), self.fresh("kv"));
                 out.push(format!("let {k} = {n};"));
                 let v = format!(
-                    "wrap<usize, Int>(bytes_len(&{k})) +% match byte_get(&{k}, 0usize) {{ Some({w}) => from<u8, Int>({w}), None => 0 }}"
+                    "wrap<usize, Int>(bytes_len(array_view(&{k}))) +% match byte_get(array_view(&{k}), 0usize) {{ Some({w}) => from<u8, Int>({w}), None => 0 }}"
                 );
                 self.let_val(out, Ty::Int, Val::int(v), 0.2);
             }
@@ -18992,13 +19000,13 @@ impl<S: Source> Gen<S> {
         }
     }
 
-    /// A `Bytes[N]` buffer, `N` a `usize` `const`, filled by a loop whose test `i < N` proves
+    /// A `Array[N] u8` buffer, `N` a `usize` `const`, filled by a loop whose test `i < N` proves
     /// each `add_proved(i, 1usize)` (R-OverflowFact): through `byte_set[pn]` with the root's
     /// `Panic` (terminal) when nothing is owed, else through `byte_put`, which cannot trap.
     fn const_bytes_loop(&mut self, out: &mut Vec<String>) {
         let (n, _, _) = self.const_ref(KTy::Usize, 2);
         let (b, i, s) = (self.fresh("kb"), self.fresh("ki"), self.fresh("ks"));
-        out.push(format!("let {b}: Bytes[{n}] = bytes_new({n});"));
+        out.push(format!("let {b}: Array[{n}] u8 = array_repeat(0u8, {n});"));
         out.push(format!("let {i} = 0usize;"));
         out.push(format!("let {s} = 0;"));
         let pn = if self.obligations().is_empty() {
@@ -19007,15 +19015,19 @@ impl<S: Source> Gen<S> {
             None
         };
         let write = match pn {
-            Some(pn) => format!("byte_set[{pn}](&mut {b}, {i}, 7u8); {s} = {s} +% 1"),
-            None => format!("if byte_put(&mut {b}, {i}, 7u8) {{ {s} = {s} +% 1 }} else {{ () }}"),
+            Some(pn) => {
+                format!("byte_set[{pn}](array_view_mut(&mut {b}), {i}, 7u8); {s} = {s} +% 1")
+            }
+            None => format!(
+                "if byte_put(array_view_mut(&mut {b}), {i}, 7u8) {{ {s} = {s} +% 1 }} else {{ () }}"
+            ),
         };
         out.push(format!(
             "loop {{ if {i} < {n} {{ {write}; {i} = add_proved({i}, 1usize) }} else {{ break }} }};"
         ));
         let w = self.fresh("kv");
         let v = format!(
-            "{s} +% match byte_get(&{b}, 0usize) {{ Some({w}) => from<u8, Int>({w}), None => 0 }}"
+            "{s} +% match byte_get(array_view(&{b}), 0usize) {{ Some({w}) => from<u8, Int>({w}), None => 0 }}"
         );
         self.let_val(out, Ty::Int, Val::int(v), 0.2);
     }
@@ -19035,7 +19047,7 @@ impl<S: Source> Gen<S> {
             1 => {
                 let (n, _, _) = self.const_ref(KTy::U32, 1);
                 let b = self.fresh("kb");
-                out.push(format!("let {b}: Bytes[{n}] = bytes_new({n});"));
+                out.push(format!("let {b}: Array[{n}] u8 = array_repeat(0u8, {n});"));
             }
             2 => {
                 self.need("build");
@@ -19046,7 +19058,7 @@ impl<S: Source> Gen<S> {
             3 => {
                 let (h, c) = (self.fresh("kh"), self.fresh("CK"));
                 self.items.push(format!(
-                    "fn {h}() -> usize {{ let b: Bytes[{c}] = bytes_new({c}); bytes_len(&b) }}"
+                    "fn {h}() -> usize {{ let b: Array[{c}] u8 = array_repeat(0u8, {c}); bytes_len(array_view(&b)) }}"
                 ));
                 self.items.push(format!("const {c}: usize = {h}();"));
             }
@@ -19075,7 +19087,8 @@ impl<S: Source> Gen<S> {
             }
             8 => {
                 let c = self.fresh("CK");
-                self.items.push(format!("const {c}: &mut Bytes = b\"ab\";"));
+                self.items
+                    .push(format!("const {c}: &mut Slice u8 = b\"ab\";"));
             }
             _ => {
                 let (n, len, _) = self.const_ref(KTy::View, 1);
@@ -19087,7 +19100,7 @@ impl<S: Source> Gen<S> {
 }
 
 /// An integer `const` type: as written, its literal suffix, and the range its values keep to.
-/// A `usize` is a `Bytes` length and a loop bound, so it stays small; the others leave room for
+/// A `usize` is a byte array length and a loop bound, so it stays small; the others leave room for
 /// the additions of `kint_form`.
 fn kint(k: KTy) -> (&'static str, &'static str, i128, i128) {
     match k {

@@ -46,7 +46,7 @@ retired with deferral (decision 13272).
 
 Referent rows `ref-<kind>-<body>` (decision 7973): what the marked parameter's referent is, the
 route a closure writing it through a copy. Kinds: `struct` (a struct, its fields held in place),
-`nested` (a struct in a struct), `refpay` (a `Ref` payload whole), `bytes` (a `Bytes[4]`), `span`
+`nested` (a struct in a struct), `refpay` (a `Ref` payload whole), `bytes` (a `Array[4] u8`), `span`
 (a `slice_mut` view of bytes 1 to 3), `raw` (a `Buf` element, a raw slot, written by a callee),
 `rawview` (a `Buf` view of slots 1 to 3, as bytes), `state` (a handler state field). Bodies `wow`,
 `wr`, `rwr` as the grid's. Store rows `store-<holder>-<body>` (decision 7975): `a` is an `&mut`
@@ -239,7 +239,7 @@ REF_PRE = """use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::p
 struct P: forget { v: Int, w: Int }
 struct Q: forget { p: P, k: Int }
 fn wr(x: &mut Int) -> Unit { *x = 2 }
-fn wb[p: Panic](x: &mut Bytes) -> Unit { byte_set[p](x, 0usize, 2u8) }
+fn wb[p: Panic](x: &mut Slice u8) -> Unit { byte_set[p](x, 0usize, 2u8) }
 effect E { tail op run() -> Int; }
 """
 
@@ -255,23 +255,23 @@ REFERENTS = {
                "a", "(*a).p.v = 1", "(*a).p.v", "(*b).p.v = 2", ""),
     "refpay": ("&mut P", "", "[al: Alloc]", "let ar = arena[al](); let x = alloc_ref(ar, P { v: 0, w: 0 });",
                "&mut *x", "(*a).v = 1", "(*a).v", "(*x).v = 2", "destroy ar;"),
-    "bytes": ("&mut Bytes[4]", "", "", "let k: Bytes[4] = bytes_new(4); let a = &mut k; let b = a;", "a",
-              "byte_set(a, 0usize, 1u8)", "from<u8, Int>(byte_at(a, 0usize))",
-              "byte_set(b, 0usize, 2u8)", ""),
-    "span": ("&mut Bytes", "[p: Panic]", "[p: Panic]",
-             "let k: Bytes[4] = bytes_new(4); let b = &mut k; let a = slice_mut[p](&mut k, 1usize, 3usize);",
-             "a", "byte_set[p](a, 1usize, 1u8)", "from<u8, Int>(byte_at[p](a, 1usize))",
-             "byte_set(b, 2usize, 2u8)", ""),
+    "bytes": ("&mut Array[4] u8", "", "", "let k: Array[4] u8 = array_repeat(0u8, 4); let a = &mut k; let b = a;", "a",
+              "byte_set(array_view_mut(a), 0usize, 1u8)", "from<u8, Int>(byte_at(array_view(&*a), 0usize))",
+              "byte_set(array_view_mut(b), 0usize, 2u8)", ""),
+    "span": ("&mut Slice u8", "[p: Panic]", "[p: Panic]",
+             "let k: Array[4] u8 = array_repeat(0u8, 4); let b = &mut k; let a = slice_mut[p](array_view_mut(&mut k), 1usize, 3usize);",
+             "a", "byte_set[p](a, 1usize, 1u8)", "from<u8, Int>(byte_at[p](&*a, 1usize))",
+             "byte_set(array_view_mut(b), 2usize, 2u8)", ""),
     "raw": ("&mut Int", "", "[al: Alloc, p: Panic]",
             "let v = buf_with_capacity<Int>[al](1usize); buf_push<Int>[al](&mut v, 0); "
             "let a = buf_mut<Int>[p](&mut v, 0usize); let b = a;", "a", "*a = 1", "*a", "wr(b)",
             "destroy[al] v;"),
-    "rawview": ("&mut Slice[heap] u8", "[p: Panic]", "[al: Alloc, p: Panic]",
+    "rawview": ("&mut Slice u8", "[p: Panic]", "[al: Alloc, p: Panic]",
                 BUF4 + " let a = buf_slice_mut<u8>[p](&mut v, 1usize, 3usize); "
                 "let b = buf_slice_mut<u8>[p](&mut v, 2usize, 3usize);", "a",
-                "byte_set[p](slice_bytes_mut(a), 1usize, 1u8)",
-                "from<u8, Int>(byte_at[p](slice_bytes_mut(a), 1usize))",
-                "wb[p](slice_bytes_mut(b))", "destroy[al] v;"),
+                "byte_set[p](a, 1usize, 1u8)",
+                "from<u8, Int>(byte_at[p](&*a, 1usize))",
+                "wb[p](b)", "destroy[al] v;"),
     "state": ("&mut Int", "", "", "let a = &mut self.k; let b = a;", "a", "*a = 1", "*a", "*b = 2", ""),
 }
 

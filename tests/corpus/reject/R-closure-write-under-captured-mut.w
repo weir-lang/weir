@@ -3,11 +3,11 @@
 //~ ERROR R-Loan @12
 //~ UNCHECKED violation borrow-liveness
 fn main[p: Panic]() -> Int {
-    let b: Bytes[4] = bytes_new(4);
-    let s = slice_mut[p](&mut b, 1, 4);
+    let b: Array[4] u8 = array_repeat(0u8, 4);
+    let s = slice_mut[p](array_view_mut(&mut b), 1, 4);
     let f = || -> Unit {
         let t = &s;
-        b = bytes_new(4);
+        b = array_repeat(0u8, 4);
     };
     f();
     put_str[p](s, 0usize, "x");

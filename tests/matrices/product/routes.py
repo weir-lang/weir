@@ -26,7 +26,7 @@ usage: routes.py --emit DIR      (writes DIR/product-<row>.w; `just matrices pro
                                   `product`, `guard`, `pair`, all when none, or a seeded sample
                                   of N: the classes and the rejecting rules' histogram, per family)
 
-Program `<seat>-<chain>-<src>-<keep>-<writer>-<read>.w`, the storage (an `Int` 1; a `Bytes[1]`
+Program `<seat>-<chain>-<src>-<keep>-<writer>-<read>.w`, the storage (an `Int` 1; a `Array[1] u8`
 of zeroes under writer `bset`) at the end of the chain:
   seat    where the chain's root lives and which unit runs the borrow, the write and the read:
           `loc` a local of `main`; `par` a function's by-value parameter (a non-owning root);
@@ -62,7 +62,7 @@ of zeroes under writer `bset`) at the end of the chain:
           instance `HW(&mut P)`; `fin` a handler's `finally`; `glue` drop glue of
           `DG { q: &mut P }`; `clon` a closure called by name; `cloh` a closure handed to
           `run0`; `spawn` a `Nursery` child; `rep` `replace(&mut P, 5)`; `swap` (refused);
-          `arep` `array_replace` of the chain's last `arr`; `bset` `byte_set` of a `Bytes[1]`
+          `arep` `array_replace` of the chain's last `arr`; `bset` `byte_set` of a `Array[1] u8`
           storage; `rpt` the holder re-pointed under a pending operand (decision 8080):
           `wp(E, { E = &mut c2; 0 })` writing through the reserved `E`; the guard-repoint
           family's writers (decision 8265): `grd` the write in an `on_abort` guard of a
@@ -521,14 +521,14 @@ def args(cs):
 def program(seat, chain, src, keep, writer, read):
     byt = writer == "bset"
     V = "u8" if byt else "Int"
-    T = "Bytes[1]" if byt else "Int"
+    T = "Array[1] u8" if byt else "Int"
     ZERO = "0u8" if byt else "0"
     has_ref, has_gen = "ref" in chain, "gen" in chain
     # The unit's capabilities beyond allocation: `pn` for `Gen` derefs, `lk` for a mutex's lock.
     pnc = (["pn: Panic"] if has_gen else []) + (["lk: Lock"] if "mtx" in chain else [])
 
     def READ(s):
-        return f"byte_at({s}, 0usize)" if byt else f"*{s}"
+        return f"byte_at(array_view({s}), 0usize)" if byt else f"*{s}"
 
     def W(pre_place, tail=()):
         return write5(pre_place, tail, byt)
@@ -717,7 +717,7 @@ def write5(pre_place, tail=(), byt=False):
     and a mutex's under its lock (`lk`)."""
     pre, x = pre_place
     if byt:
-        w = f"byte_set(&mut {x}, 0usize, 5u8);"
+        w = f"byte_set(array_view_mut(&mut {x}), 0usize, 5u8);"
     elif tail and tail[-1] in ("box", "rc", "ref"):
         w = f"let o = replace(&mut {x}, 5);"
     elif tail and tail[-1] == "mtx":
@@ -737,7 +737,7 @@ def enclose(seat, chain, body, decls, byt=False, c2=False, alloc_u=False, free_u
     instance seats `ins` (exclusive) and `inss` (`shared`) run `body` in `main` inside
     `with p = HI(<root>)`, whose state `body` reaches only through `p`'s ops."""
     V = "u8" if byt else "Int"
-    T = "Bytes[1]" if byt else "Int"
+    T = "Array[1] u8" if byt else "Int"
     has_ref, has_gen = "ref" in chain, "gen" in chain
     pnc = (["pn: Panic"] if has_gen else []) + (["lk: Lock"] if "mtx" in chain else [])
     # A unit freeing `heap` storage (`free`) allocates and frees in `heap` (R-DropRow).
@@ -754,7 +754,7 @@ def enclose(seat, chain, body, decls, byt=False, c2=False, alloc_u=False, free_u
         setup.append("let pl = pool[al]();")
     if has_ref:
         setup.append("let ar = arena[al]();")
-    setup.append(f"let v0 = {'bytes_new(1)' if byt else '1'};")
+    setup.append(f"let v0 = {'array_repeat(0u8, 1)' if byt else '1'};")
     kept = []
     for k, s in enumerate(reversed(chain)):
         i = len(chain) - 1 - k

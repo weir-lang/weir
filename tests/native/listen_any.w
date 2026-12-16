@@ -14,16 +14,16 @@ fn echo[sy: Sys, p: Panic](l: &Fd) -> Int {
         Ok(c) => {
             let got = match sys_run[sy](op_accept(l)) {
                 Ok(s) => {
-                    let out: Bytes[1] = bytes_new(1);
-                    byte_set[p](&mut out, 0, 7u8);
-                    let inb: Bytes[1] = bytes_new(1);
-                    let back: Bytes[1] = bytes_new(1);
-                    let _ = sys_run[sy](op_send(&c, &out));
-                    let _ = sys_run[sy](op_recv(&s, &mut inb));
-                    let _ = sys_run[sy](op_send(&s, &inb));
-                    let _ = sys_run[sy](op_recv(&c, &mut back));
+                    let out: Array[1] u8 = array_repeat(0u8, 1);
+                    byte_set[p](array_view_mut(&mut out), 0, 7u8);
+                    let inb: Array[1] u8 = array_repeat(0u8, 1);
+                    let back: Array[1] u8 = array_repeat(0u8, 1);
+                    let _ = sys_run[sy](op_send(&c, array_view(&out)));
+                    let _ = sys_run[sy](op_recv(&s, array_view_mut(&mut inb)));
+                    let _ = sys_run[sy](op_send(&s, array_view(&inb)));
+                    let _ = sys_run[sy](op_recv(&c, array_view_mut(&mut back)));
                     sys_run[sy](op_close(s));
-                    match byte_get(&back, 0) { Some(x) => from<u8, Int>(x), None => 0 }
+                    match byte_get(array_view(&back), 0) { Some(x) => from<u8, Int>(x), None => 0 }
                 },
                 Err(e) => { event("accept"); 0 }
             };

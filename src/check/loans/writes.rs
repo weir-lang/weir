@@ -339,6 +339,7 @@ impl Checker<'_> {
         a: &Expr,
         origins: &BTreeSet<usize>,
     ) -> Written {
+        let a = super::reserved_operand(a);
         if (matches!(a.kind, ExprKind::Borrow(Mutability::Mut, _)) || a.is_place())
             && let Some(&l) = ctx.nodes.loan_sites.get(&LoanAt::Borrow(a.id))
             && origins.contains(&l)

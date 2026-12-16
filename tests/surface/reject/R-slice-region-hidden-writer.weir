@@ -1,0 +1,33 @@
+// surface-only R-slice-region-hidden-writer ❌ R-Spawn: a generic argument hides a slice into storage the callee writes through a handle in the same tuple (decision 14974)
+//~ ERROR R-Spawn @32
+//~ UNCHECKED violation data-race
+use std::task::{Pool};
+use std::time::{Clock};
+
+fn read(s: &[u32]) -> u32 {
+    if 0 < s.len() { s[0] } else { 7 }
+}
+
+fn write<T: copy + portable, q>(x: (T, Ref<[u32; 2]> in q), get: fn(T) -> u32 portable) with
+    Alloc,
+    Reactor,
+    Threads,
+    Sys,
+{
+    let view = x.0;
+    let y = x.1;
+    with Pool(slots(), 2, atomic(false)) {
+        spawn(|| {
+            let _ = get(view);
+        });
+        Clock.sleep(1);
+        (*y)[0] = 9;
+    };
+}
+
+fn main() with Alloc, Reactor, Threads, Sys {
+    let ar = arena();
+    let y: Ref<[u32; 2]> in ar = alloc_ref(ar, [1, 2]);
+    let x: &[u32] = &(*y)[..];
+    write((x, y), read);
+}

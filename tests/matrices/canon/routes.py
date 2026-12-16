@@ -346,7 +346,7 @@ handler TopF for Top shared { tail base(n: Int) { () } }
 struct G: destruct { n: Int } drop[l: Lg] { l.lg(self.n) }
 struct K: destruct { n: Int } drop[k: Lk] { k.lk(self.n) }
 struct Wr<U>: destruct { u: U }
-handler Fb(mut buf: &mut Bytes, mut used: usize) for Alloc {
+handler Fb(mut buf: &mut Slice u8, mut used: usize) for Alloc {
     tail alloc(l: Layout) { unsafe { mem_from_ptr(bump_alloc(bytes_storage(&mut *self.buf), &mut self.used, &l), l.size) } }
     tail free(q: Mem[_]) { discard q }
     tail resize(q: &mut Mem[_], l: Layout) { () }
@@ -366,7 +366,7 @@ canon<V> EatB<V> = HEB<V>;
 CT_WHO = {
     "role": ([("l", "Lg"), ("k", "Lk")], "gn<T>[l](x)"),
     "region": ([("fr", "Free")],
-               "let b = bytes_new(64); with bk = Fb(&mut b, 0usize) { gq<T>[bk](x) }"),
+               "let b = array_repeat(0u8, 64); with bk = Fb(array_view_mut(&mut b), 0usize) { gq<T>[bk](x) }"),
     "narrowa": ([("l", "Lg"), ("al", "Alloc")], "gn<T>[l](x)"),
     "allocf": ([("al", "Alloc")], "ga<T>[al](x)"),
     "nesta": ([("l", "Lg"), ("al", "Alloc")], "with c = canon EatA<T>[l, al] { c.eat(x) }"),

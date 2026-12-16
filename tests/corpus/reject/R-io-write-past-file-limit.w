@@ -3,15 +3,15 @@
 //~ ERROR W-Type @7
 //~ UNCHECKED inconclusive memory
 fn main[sy: Sys]() -> Int {
-    let one: Bytes[1] = bytes_new(1);
+    let one: Array[1] u8 = array_repeat(0u8, 1);
     let bad: Bool = 1;
     match sys_run[sy](op_cwd()) {
         Ok(d) => {
-            let name: Bytes[1] = bytes_new(1);
-            let named = byte_put(&mut name, 0, 102u8);
-            let r = match sys_run[sy](op_openat(&d, &name, 15)) {
+            let name: Array[1] u8 = array_repeat(0u8, 1);
+            let named = byte_put(array_view_mut(&mut name), 0, 102u8);
+            let r = match sys_run[sy](op_openat(&d, array_view(&name), 15)) {
                 Ok(fd) => {
-                    let r = sys_run[sy](op_write_at(&fd, &one, 16777216usize));
+                    let r = sys_run[sy](op_write_at(&fd, array_view(&one), 16777216usize));
                     sys_run[sy](op_close(fd));
                     match r { Ok(n) => 0, Err(e) => e }
                 },

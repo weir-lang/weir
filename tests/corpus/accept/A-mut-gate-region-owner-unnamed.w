@@ -5,9 +5,9 @@ use std::alloc::{FixedBuffer};
 use std::buf::{Buf, Buf::with_capacity as buf_new, Buf::push as buf_push};
 fn both<a: region, b: region>(dst: &mut Buf<i16>[a], src: &Buf<i16>[b]) -> usize { 0usize }
 fn main[al: Alloc, pr: Process]() -> Int {
-    let bmem = bytes_new(256usize);
+    let bmem = array_repeat(0u8, 256usize);
     let h: Buf<i16> = buf_new<i16>[al](2usize);
-    let n = with pool = FixedBuffer[pr](&mut bmem, 0usize) {
+    let n = with pool = FixedBuffer[pr](array_view_mut(&mut bmem), 0usize) {
         let bank: Buf<i16>[pool] = buf_new<i16>[pool](4usize);
         buf_push<i16>[pool](&mut bank, 7i16);
         let n = both(&mut h, &bank);

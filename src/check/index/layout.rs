@@ -19,8 +19,8 @@ struct Laying {
 
 impl Index<'_> {
     /// `(size, align)` of a value of `ty`, in bytes. A type with no size (a type parameter, an
-    /// unsized `Bytes` or `Slice`, a length an unchecked run's failed `const` leaves unvalued,
-    /// an abstract answer) is one word: no allocation has one.
+    /// unsized `Slice`, a length an unchecked run's failed `const` leaves unvalued, an abstract
+    /// answer) is one word: no allocation has one.
     pub fn layout(&self, ty: &Ty) -> (usize, usize) {
         self.layout_in(ty, &mut Laying::default())
     }
@@ -45,7 +45,6 @@ impl Index<'_> {
             }
             Ty::Char => (4, 4),
             Ty::Int | Ty::Str | Ty::Fd | Ty::Group | Ty::Gen(..) => (8, 8),
-            Ty::Bytes(Some(n)) => n.value().map_or((8, 8), |n| (n as usize, 1)),
             // A mask is laid out as its vector: one lane-wide all-ones or zero per lane.
             Ty::Simd(n, lane) | Ty::Mask(n, lane) => n.value().map_or((8, 8), |n| {
                 let size = (n * lane.bytes()) as usize;
@@ -58,7 +57,7 @@ impl Index<'_> {
                     .map_or((8, 8), |n| (size.saturating_mul(n as usize), align))
             }
             Ty::Mem(_) => layout::words(&layout::MEM),
-            Ty::Borrow(_, inner, _) if matches!(**inner, Ty::Bytes(None) | Ty::Slice(..)) => {
+            Ty::Borrow(_, inner, _) if matches!(**inner, Ty::Slice(..)) => {
                 layout::words(&layout::VIEW)
             }
             Ty::Borrow(..)
@@ -131,7 +130,7 @@ impl Index<'_> {
                 seen.done.insert(ty.clone(), out);
                 out
             }
-            Ty::Param(_) | Ty::Answer(_) | Ty::Error | Ty::Bytes(None) | Ty::Slice(..) => (8, 8),
+            Ty::Param(_) | Ty::Answer(_) | Ty::Error | Ty::Slice(..) => (8, 8),
         }
     }
 
@@ -166,7 +165,7 @@ impl Index<'_> {
 /// (R-Provenance). Both are `MirTy::Ptr` natively.
 pub fn never_null(ty: &Ty) -> bool {
     match ty {
-        Ty::Borrow(_, inner, _) => !matches!(**inner, Ty::Bytes(None) | Ty::Slice(..)),
+        Ty::Borrow(_, inner, _) => !matches!(**inner, Ty::Slice(..)),
         Ty::Boxed(..) => true,
         _ => false,
     }
@@ -198,7 +197,7 @@ fn plain_reach(idx: &Decls<'_>, ty: &Ty, seen: &mut Vec<Ty>) -> bool {
         Ty::Borrow(_, t, _)
         | Ty::Boxed(_, t)
         | Ty::Ptr(_, t)
-        | Ty::Slice(_, t)
+        | Ty::Slice(t)
         | Ty::Array(_, t)
         | Ty::Rc(Count::Atomic, _, t) => plain_reach(idx, t, seen),
         Ty::Named(n, _, args) => {

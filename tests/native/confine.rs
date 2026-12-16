@@ -232,10 +232,10 @@ fn confine_holds_files_for_metadata_and_links() {
 #[test]
 fn confine_holds_no_class_for_the_wall_clock_and_the_environment() {
     let src = "fn main[sy: Sys, e: Env]() -> Int {
-        let b: Bytes[1] = bytes_new(1);
+        let b: Array[1] u8 = array_repeat(0u8, 1);
         let late = if sys_run[sy](op_realtime()) > 1000000000000000000 { 1 } else { 0 };
-        let listed = match e.var_at(0usize, &mut b) { Ok(len) => 10, Err(err) => 0 };
-        let named = match e.program(&mut b) { Ok(len) => 100, Err(err) => 0 };
+        let listed = match e.var_at(0usize, array_view_mut(&mut b)) { Ok(len) => 10, Err(err) => 0 };
+        let named = match e.program(array_view_mut(&mut b)) { Ok(len) => 100, Err(err) => 0 };
         late +% listed +% named
     }";
     let an = analysis(src);

@@ -256,7 +256,7 @@ impl Decoder {
                     let room = b.len() -% i;
                     let end = if self.need < room { i +% self.need } else { b.len() };
                     let Some(part) = range(b, i, end) else { return self.dead() };
-                    if let Some(a) = self.args.last_mut() { a.extend_from_bytes(part) };
+                    if let Some(a) = self.args.last_mut() { a.extend_from_slice(part) };
                     self.need -%= part.len();
                     i = end;
                     if self.need == 0 { self.stage = Tail(None) }
@@ -358,7 +358,7 @@ impl Decoder {
     // Appends `w` to the line's last word while it is open, else as a word of its own.
     fn word(&mut self, w: &[u8]) with Alloc {
         if self.open {
-            if let Some(a) = self.args.last_mut() { a.extend_from_bytes(w) }
+            if let Some(a) = self.args.last_mut() { a.extend_from_slice(w) }
         } else {
             self.args.push(copy_bytes(w))
         }
@@ -590,7 +590,7 @@ fn put_num(out: &mut Buf<u8>, t: u8, v: Int) with Alloc {
     let u = if neg { (0 -% v).wrap::<u64>() } else { v.wrap::<u64>() };
     let k = decimal_tail(&mut d, neg, u);
     out.push(t);
-    out.extend_from_bytes(&d[k..]);
+    out.extend_from_slice(&d[k..]);
     out.extend_from_str("\r\n");
 }
 
@@ -598,13 +598,13 @@ fn put_len(out: &mut Buf<u8>, t: u8, n: usize) with Alloc {
     let d = [0u8; 21];
     let k = decimal_tail(&mut d, false, n.wrap::<u64>());
     out.push(t);
-    out.extend_from_bytes(&d[k..]);
+    out.extend_from_slice(&d[k..]);
     out.extend_from_str("\r\n");
 }
 
 fn put_bulk(out: &mut Buf<u8>, b: &[u8]) with Alloc {
     put_len(out, b'$', b.len());
-    out.extend_from_bytes(b);
+    out.extend_from_slice(b);
     out.extend_from_str("\r\n");
 }
 
@@ -680,7 +680,7 @@ pub fn parse_reply(b: &[u8]) -> ParsedReply with Alloc {
 
 // The reply starting at `at`; `Got`'s index is the one just past it.
 fn reply_at(b: &[u8], at: usize) -> ParsedReply with Alloc {
-    let Some(t) = b.get(at) else {
+    let Some(t) = b.get(at).copied() else {
         return More;
     };
     if t == b'+' || t == b'-' {
@@ -865,7 +865,7 @@ fn bad_input() with Panic, Alloc {
     let long: Buf<u8> = Buf::new();
     let chunk = [b'a'; 1024];
     for _i in 0usize..70usize {
-        long.extend_from_bytes(&chunk);
+        long.extend_from_slice(&chunk);
     }
     let Bad = parse_command(long.as_bytes()) else { Panic.panic("an endless inline line") };
 }
@@ -1025,7 +1025,7 @@ fn long_inline_line_in_one_piece() with Panic, Alloc {
     let kb = [b'a'; 1024];
     let long: Buf<u8> = Buf::new();
     for _i in 0..70 {
-        long.extend_from_bytes(&kb);
+        long.extend_from_slice(&kb);
     }
     long.extend_from_str(" b\r\n");
     let Command(n, got) = parse_command(long.as_bytes()) else {

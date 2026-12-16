@@ -1,5 +1,5 @@
 // corpus.md §5.W.27 R-link-types ❌ W-Link: a linked extern passes integers, floats, `Bool`, `Str`, views and pointers (or `Option`s of pointers) to C-laid-out storage, and returns integers, floats, `Bool`, `Unit` or a `Ptr[foreign]`
-// A struct has Weir's layout, not C's; an `Option` of no pointer has no null to stand for `None`; Weir's `char` is a Unicode scalar value no C function promises; a callback needs a trampoline; a `Str` result would claim static data C does not promise. Each is W-Link at its type (research/ffi.md §8 steps 4, 5). Decision 5040: a `&Bytes` view was refused here before step 2, which passes it as its address and length.
+// A struct has Weir's layout, not C's; an `Option` of no pointer has no null to stand for `None`; Weir's `char` is a Unicode scalar value no C function promises; a callback needs a trampoline; a `Str` result would claim static data C does not promise. Each is W-Link at its type (research/ffi.md §8 steps 4, 5). Decision 5040: a `&Slice u8` view was refused here before step 2, which passes it as its address and length.
 //~ ERROR W-Link @11
 //~ ERROR W-Link @12
 //~ ERROR W-Link @13

@@ -6,10 +6,10 @@ effect E { tail op get() -> Int; }
 handler C[th: Threads, p: Panic] for E shared cross {
     tail get() { 0 }
     finally {
-        let b: Bytes[8] = bytes_new(8);
-        let src: Bytes[1] = bytes_new(1);
+        let b: Array[8] u8 = array_repeat(0u8, 8);
+        let src: Array[1] u8 = array_repeat(0u8, 1);
         par[th] i in 0..2 {
-            if i == 0 { let e = put_bytes[p](&mut b, 3, &src); () } else { let e = put_str[p](slice_mut[p](&mut b, 2, 6), 1, "x"); () }
+            if i == 0 { let e = put_bytes[p](array_view_mut(&mut b), 3, array_view(&src)); () } else { let e = put_str[p](slice_mut[p](array_view_mut(&mut b), 2, 6), 1, "x"); () }
         }
     }
 }

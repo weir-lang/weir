@@ -753,7 +753,7 @@ fn a_match_within_its_tree_budget_is_a_tree() {
 #[test]
 fn const_not_frozen_names_the_rewrite() {
     let src = "const F: fn() -> Int = || -> Int { 1 };
-const M: &mut Bytes = b\"x\";
+const M: &mut Slice u8 = b\"x\";
 fn main() -> Int { 1 }
 ";
     let (code, _, err) = run("const_rewrite.w", src, &["check", "--format", "short"]);
@@ -765,8 +765,8 @@ fn main() -> Int { 1 }
         "{err}"
     );
     assert!(
-        err.contains("const_rewrite.w:2:10: error[W-Const]: `M` has type `&mut Bytes`")
-            && err.contains("in a function `fn m()` returning `&mut Bytes`, or in a local"),
+        err.contains("const_rewrite.w:2:10: error[W-Const]: `M` has type `&mut Slice u8`")
+            && err.contains("in a function `fn m()` returning `&mut Slice u8`, or in a local"),
         "{err}"
     );
 }
@@ -2807,6 +2807,31 @@ fn explore_inconclusive_paths() {
     );
 }
 
+#[test]
+fn raw_static_views_are_read_only() {
+    for op in [
+        "ptr_write(p, 2u8)",
+        "ptr_mut(p)",
+        "ptr_slice_mut(p, 1usize)",
+        "destroy_raw(p)",
+        "ptr_copy(p, p, 1usize)",
+        "ptr_move(p, p, 1usize)",
+    ] {
+        let src = format!(
+            r#"fn main() -> Int {{
+    let p = slice_ptr(b"a");
+    unsafe {{ let x = {op}; 0 }}
+}}"#
+        );
+        let (code, out, err) = run("static.w", &src, &["run"]);
+        assert_eq!(code, 3, "{op}: {err}{out}");
+        assert!(
+            out.contains("violation[raw]") && out.contains("static byte string"),
+            "{op}: {out}"
+        );
+    }
+}
+
 /// A raw allocation the machine cannot hold ends the run inconclusive, as fuel does; it once
 /// panicked the interpreter (`0 -% 1` slots, found by the mutation fuzzer).
 #[test]
@@ -3323,7 +3348,7 @@ fn frozen_referent_reaches_byte_and_view_stores_and_handle_held_borrows() {
         (
             "store-le.w",
             include_str!("cli/frozen-referent/store-le.w"),
-            at("b", "6:5"),
+            at("b", "6:29"),
         ),
         (
             "slice-local.w",
@@ -3338,7 +3363,7 @@ fn frozen_referent_reaches_byte_and_view_stores_and_handle_held_borrows() {
         (
             "byte-slice.w",
             include_str!("cli/frozen-referent/byte-slice.w"),
-            at("b", "6:5"),
+            at("b", "6:24"),
         ),
         (
             "rc-holder.w",
@@ -3382,7 +3407,7 @@ fn frozen_referent_reaches_views_moved_homes_and_dyn_calls() {
         )
     };
     // A read through a view is checked where std's `get` takes the view's pointer.
-    let std_get = at("a raw slot", "19:44");
+    let std_get = at("an array", "21:44");
     for (name, src, args, want) in [
         (
             "view-get.w",
@@ -3394,7 +3419,7 @@ fn frozen_referent_reaches_views_moved_homes_and_dyn_calls() {
             "view-simd-load.w",
             include_str!("cli/frozen-referent/view-simd-load.w"),
             &[],
-            at("a raw slot", "6:13"),
+            at("an array", "6:13"),
         ),
         (
             "view-range.w",
@@ -3412,7 +3437,7 @@ fn frozen_referent_reaches_views_moved_homes_and_dyn_calls() {
             "buf-slice.weir",
             include_str!("cli/frozen-referent/buf-slice.weir"),
             &[],
-            std_get,
+            at("a raw slot", "21:44"),
         ),
         (
             "span-home-moved.w",
@@ -3586,7 +3611,7 @@ fn unbound_foreign_region_names_what_addresses_it() {
                fn main() -> Int { 0 }\n";
     let (code, _, err) = run("regions.w", src, &["check", "--format", "short"]);
     assert_eq!(code, 1, "{err}");
-    let foreign = "error[W-Name]: `foreign` is not a region in scope: it names memory no Weir region owns, which only a `Ptr[foreign] T` or a `Slice[foreign] T` addresses\n";
+    let foreign = "error[W-Name]: `foreign` is not a region in scope: it names memory no Weir region owns, which only a `Ptr[foreign] T` addresses\n";
     assert_eq!(
         err,
         format!(
@@ -3598,17 +3623,15 @@ fn unbound_foreign_region_names_what_addresses_it() {
     );
 }
 
-/// A boxed closure parameter's elided binder prints as the region of its argument, counted from
-/// 1 (`elided_region(i + 1)`, decision 9845; mutant `replace + with * in lower_fn_ty`, decision
-/// 9848, which counted from 0).
+/// Only R-Dyn rejects storing the borrow; the two slices have the same type.
 #[test]
-fn elided_binder_names_its_argument_from_one() {
+fn boxed_closure_cannot_store_a_slice_parameter() {
     let src = "struct K { f: Box<dyn Fn(&[Int], &mut Option<&[Int]>)> }\nfn main() -> Int with Alloc {\n    let k = K { f: |xs: &[Int], out: &mut Option<&[Int]>| { *out = Some(xs); } };\n    destroy k;\n    0\n}\n";
     let (code, _, err) = run("keep.weir", src, &["check", "--format", "short"]);
     assert_eq!(code, 1, "{err}");
     assert_eq!(
         err,
-        "keep.weir:3:73: error[W-Type]: expected `&Slice<Int> in the region of argument 2`, found `&Slice<Int> in the region of argument 1`\nkeep.weir:3:20: error[R-Dyn]: the boxed closure stores a borrow where it outlives the call; a `dyn` closure stores none, its parameters' referents included: copy out what it keeps\n"
+        "keep.weir:3:20: error[R-Dyn]: the boxed closure stores a borrow where it outlives the call; a `dyn` closure stores none, its parameters' referents included: copy out what it keeps\n"
     );
 }
 
@@ -4051,7 +4074,7 @@ fn for_over_header_slice_says_to_bind_it() {
     assert_eq!(code, 1, "{err}");
     assert_eq!(
         err,
-        "slice.weir:5:5: error[S-Cap]: no `std::iter::Iterator<&{self[lo..hi]} Slice<Int>, _>` capability in scope: a slice borrowed in the `for` header (`for x in &v[..]`) is no iterator; bind it first, `let s = &v[..]; for x in s`, or iterate a `Buf` whole, `for x in &v`\n"
+        "slice.weir:5:5: error[S-Cap]: no `std::iter::Iterator<&{self[lo..hi]} [Int], _>` capability in scope: a slice borrowed in the `for` header (`for x in &v[..]`) is no iterator; bind it first, `let s = &v[..]; for x in s`, or iterate a `Buf` whole, `for x in &v`\n"
     );
     let src = "struct S { a: Int }\n\
                fn main() -> Int {\n    \
@@ -4323,9 +4346,9 @@ fn explore_raw_resize_ends_at_fuel_budget() {
     assert_eq!(code, 4, "{out}");
     assert_eq!(
         out,
-        "paths: 1369 (budget reached), inconclusive: 0\n\
+        "paths: 1368 (budget reached), inconclusive: 0\n\
          budget: the total fuel budget (64000000 fuel over all paths) ran out first; raise it with `--total-fuel <n>`\n\
-         partial: 1369 of 1369 paths end in an outcome\n  value 0: 1 paths\n  value 20: 1368 paths\n"
+         partial: 1368 of 1368 paths end in an outcome\n  value 0: 1 paths\n  value 20: 1367 paths\n"
     );
 }
 
@@ -8219,7 +8242,7 @@ fn copy_out_past_a_handle_names_the_other_copies() {
     assert_eq!(code, 1, "{err}");
     assert_eq!(
         err,
-        "dev.w:7:31: error[W-Type]: this copies `&mut Bytes[4]` out of shared-reached storage \
+        "dev.w:7:46: error[W-Type]: this copies `&mut Array[4] u8` out of shared-reached storage \
          (past a handle, or a `shared` receiver's state), which other copies reach: the copy \
          could write what its `&mut` reaches beside them; reborrow it as `&*`, or keep the \
          value in the payload and write it in place\n"
@@ -8597,8 +8620,8 @@ fn query_answers_std_items_from_the_whole_std_load() {
     assert_eq!(code, 0, "{err}");
     assert_eq!(
         out,
-        "q1.weir:4:5\n<std>/buf.weir:792:25\n<std>/buf.weir:879:13\n<std>/bytes.weir:230:21\n\
-         <std>/bytes.weir:238:21\n<std>/bytes.weir:725:31\n<std>/iter.weir:661:28\n\
+        "q1.weir:4:5\n<std>/buf.weir:790:25\n<std>/buf.weir:877:13\n<std>/bytes.weir:232:21\n\
+         <std>/bytes.weir:240:21\n<std>/bytes.weir:727:31\n<std>/iter.weir:661:28\n\
          <std>/iter.weir:696:41\n<std>/iter.weir:696:62\n<std>/iter.weir:1181:17\n\
          <std>/iter.weir:1182:17\n<std>/iter.weir:1222:24\n<std>/iter.weir:1248:9\n"
     );
@@ -8609,7 +8632,7 @@ fn query_answers_std_items_from_the_whole_std_load() {
         (code, out.as_str()),
         (
             0,
-            "<std>/bytes.weir:128:5\n<std>/bytes.weir:141:23\n<std>/bytes.weir:343:19\n<std>/bytes.weir:440:19\n"
+            "<std>/bytes.weir:129:5\n<std>/bytes.weir:142:23\n<std>/bytes.weir:345:19\n<std>/bytes.weir:442:19\n"
         ),
         "{err}"
     );
@@ -8883,124 +8906,6 @@ fn core_w_imports_name_std_items_as_bound() {
     assert_eq!(
         query(&an, "type", "3:13").as_deref(),
         Ok("std::buf::Buf<Int>[heap]\n")
-    );
-}
-
-/// Decisions 4031 and 4500: a W-Type between a byte view and a `u8` slice, either way round,
-/// says how the two byte worlds meet (`check::BYTES_NOT_SLICE`). The round gate's
-/// mutants-diff (2026-11-08) found nothing pinning the hint: `bytes_for_slice` → `false`, its
-/// `Ty::Borrow` arm deleted and `expect_ty`'s `||` → `&&` each drop it.
-#[test]
-fn bytes_for_slice_type_error_names_the_bridge() {
-    let src = "fn count(s: &Slice[_] u8) -> usize { 0usize }\n\
-        fn at(b: &Bytes) -> usize { 0usize }\n\
-        fn view(s: &Slice[_] u8) -> usize { at(s) }\n\
-        fn main() -> Int {\n\
-        \x20   let n = count(b\"ab\");\n\
-        \x20   0\n\
-        }\n";
-    let (code, _, err) = run("bridge.w", src, &["check", "--format", "short"]);
-    assert_eq!(code, 1);
-    let hint = "a byte view `&[u8]` is not a `&Slice<u8>`: `b.to_buf()` copies one into a \
-        `Buf<u8>`, whose `&v[..]` is a `&Slice<u8>`, and `v.extend_from_bytes(b)` appends one to \
-        a `Buf<u8>`; the other way, a `Buf<u8>`'s bytes are `v.as_bytes()`, whose methods are \
-        `std::bytes`' (`v.as_bytes().starts_with(b\"GET\")`), and its `&v[a..b]` written where a \
-        `&[u8]` is expected is its bytes (`std::bytes::starts_with(&v[..], b\"GET\")`)";
-    assert_eq!(
-        err,
-        format!(
-            "bridge.w:3:40: error[W-Type]: expected `&Bytes`, found `&Slice[_] u8`; {hint}\n\
-             bridge.w:5:19: error[W-Type]: expected `&Slice[heap] u8`, found `&Bytes`; {hint}\n"
-        )
-    );
-}
-
-/// A `Buf<u8>` is a slice first: `v.starts_with(b"GET")` is `Buf`'s own method, over a
-/// `&Slice<u8>`, and a byte literal there is W-Type whose note names the two spellings that take
-/// a byte view, each of which runs (R-bytes-buf-starts-with-bytes).
-#[test]
-fn buf_starts_with_a_byte_view_names_the_spellings_that_run() {
-    let case = std::fs::read_to_string(format!(
-        "{ROOT}/tests/surface/reject/R-bytes-buf-starts-with-bytes.weir"
-    ))
-    .expect("case");
-    let (code, out, err) = run("main.weir", &case, &["check", "--format", "short"]);
-    let out = out + &err;
-    assert_eq!(code, 1, "{out}");
-    assert!(
-        out.contains("main.weir:7:30: error[W-Type]: expected `&Slice<u8> in heap`, found `&[u8]`; a byte view `&[u8]` is not a `&Slice<u8>`"),
-        "{out}"
-    );
-    for spelling in [
-        "v.as_bytes().starts_with(b\"GET\")",
-        "std::bytes::starts_with(&v[..], b\"GET\")",
-    ] {
-        assert!(
-            out.contains(&format!("(`{spelling}`)")),
-            "{spelling}\n{out}"
-        );
-        let src = format!(
-            "use std::buf::{{Buf}};\nfn main() -> Int with Alloc {{\n    let v: Buf<u8> = Buf::new();\n    v.extend_from_bytes(b\"GET /\");\n    let n = if {spelling} {{ 1 }} else {{ 0 }};\n    destroy v;\n    n\n}}\n"
-        );
-        let (code, out, err) = run("main.weir", &src, &["run"]);
-        assert_eq!(code, 0, "{spelling}\n{out}{err}");
-        assert!(out.contains("outcome: value 1"), "{spelling}\n{out}{err}");
-    }
-}
-
-/// A method a byte view's routing excepts says what to write instead, and none names a
-/// capability: `contains`, Rust's element test, names `find_byte` and the subsequence function;
-/// `range` names the range form. A slice method a byte view lacks is `unknown method` with the
-/// two views' bridge, and a byte view in a `for` header (or `b.iter()`) names the index loop and
-/// the byte cursors (R-bytes-method-not-routed, R-bytes-for-not-iterated).
-#[test]
-fn byte_view_methods_not_routed_say_what_to_write() {
-    let read = |n: &str| {
-        std::fs::read_to_string(format!("{ROOT}/tests/surface/reject/{n}.weir")).expect("case")
-    };
-    let iterated = "a byte view `&[u8]` or byte array is not iterated yet: loop over its indices, \
-        `for i in 0..b.len() { let x = b[i]; … }`, or over its pieces, `for l in b.lines()`, \
-        `for w in b.split(b' ')`";
-    let cases = [
-        (
-            "R-bytes-method-not-routed",
-            vec![
-                "main.weir:7:16: error[S-Name]: `contains` on a byte view is the element test `b.contains(&x)`, as on every slice, which a byte view does not have yet: write `b.find_byte(x).is_some()`; the subsequence search is the function `std::bytes::contains(b, needle)`\n".to_string(),
-                "main.weir:8:13: error[S-Name]: `range` is no method of a byte view: `&b[lo..hi]` is the view, and the function `std::bytes::range(b, lo, hi)` answers `None` where it does not fit (Rust's `b.get(lo..hi)`)\n".to_string(),
-                "main.weir:9:7: error[S-Name]: unknown method `sort` on `[u8]`; a byte view `&[u8]` is not a `&Slice<u8>`".to_string(),
-            ],
-        ),
-        (
-            "R-bytes-for-not-iterated",
-            vec![
-                format!("main.weir:9:14: error[S-Type]: {iterated}\n"),
-                format!("main.weir:10:14: error[S-Type]: {iterated}\n"),
-                format!("main.weir:11:16: error[S-Name]: unknown method `iter` on `[u8]`; {iterated}\n"),
-            ],
-        ),
-    ];
-    for (case, wants) in cases {
-        let (code, out, err) = run("main.weir", &read(case), &["check", "--format", "short"]);
-        let out = out + &err;
-        assert_eq!(code, 1, "{case}: {out}");
-        for want in wants {
-            assert!(out.contains(&want), "{case}: {want}\n{out}");
-        }
-        assert!(!out.contains("capability"), "{case}: {out}");
-    }
-    // `as_slice` names the bridge though `std::slice` has no such function; a name that is no
-    // slice function gets no hint.
-    let src = "fn main() -> Int {\n    let b: &[u8] = b\"abc\";\n    let s = b.as_slice();\n    let t = b.frobnicate();\n    0\n}\n";
-    let (code, out, err) = run("main.weir", src, &["check", "--format", "short"]);
-    let out = out + &err;
-    assert_eq!(code, 1, "{out}");
-    assert!(
-        out.contains("main.weir:3:15: error[S-Name]: unknown method `as_slice` on `[u8]`; a byte view `&[u8]` is not a `&Slice<u8>`"),
-        "{out}"
-    );
-    assert!(
-        out.contains("main.weir:4:15: error[S-Name]: unknown method `frobnicate` on `[u8]`\n"),
-        "{out}"
     );
 }
 
@@ -10536,8 +10441,7 @@ fn message_fixes_name_what_to_write() {
 }
 
 /// A slice pattern at a type it cannot take apart names the form that does (surface.md §4.2): a
-/// closure's parameter of unknown type its annotation, a byte array and a `Buf` the view
-/// matched (`match &b[..]`, `match &v[..]`, both accepted, A-slice-pattern-range-scrutinee); a
+/// closure's parameter of unknown type its annotation, a `Buf` the view `match &v[..]`; a
 /// scrutinee already in error adds no message of its own.
 #[test]
 fn slice_pattern_refusals_name_the_form_that_matches() {
@@ -10546,11 +10450,6 @@ fn slice_pattern_refusals_name_the_form_that_matches() {
             "a closure's parameter",
             "fn main() -> u32 {\n    let f = |w| match w {\n        [x, ..] => 1u32,\n        _ => 0,\n    };\n    0\n}\n",
             "a closure's parameter `|w: &[u8]|`",
-        ),
-        (
-            "a byte array",
-            "fn main() -> u32 {\n    let b: [u8; 3] = [1, 2, 3];\n    match b {\n        [1, ..] => 1,\n        _ => 0,\n    }\n}\n",
-            "a byte array is matched through one: `match &b[..]",
         ),
         (
             "a `Buf`",
@@ -10862,12 +10761,17 @@ fn package_interface_is_checked_and_blessed() {
 /// `fn`; neither header is reported again as a removed item (decision 473).
 #[test]
 fn package_interface_checks_pub_const_values() {
-    let src = "pub const LIMIT: Int = 3;\npub fn id(x: Int) -> Int { x }\nfn main() -> Int { id(LIMIT) }\n";
+    let src = "pub const LIMIT: Int = 3;\npub fn id(x: Int) -> Int { x }\nfn main() -> Int { id(LIMIT) }\n\
+               pub const KEYS: Array[2] u8 = [0u8, 255u8];\n";
     let dir = package("package lib\n", &[("main.w", src)]);
     let (code, _, err) = in_package(dir.path(), &["interface", "--format", "short", "--bless"]);
     assert_eq!(code, 0, "{err}");
     let iface = std::fs::read_to_string(dir.join("main.iface")).expect("iface");
     assert!(iface.contains("pub const LIMIT: Int = 3\n"), "{iface}");
+    assert!(
+        iface.contains("pub const KEYS: Array[2] u8 = [0, 255]\n"),
+        "{iface}"
+    );
     let two = src.replace("id(x: Int)", "id(x: Int, y: Int)");
     for (edited, want) in [
         (
@@ -11639,7 +11543,7 @@ fn builtin_declarations_are_held_to_the_builtins() {
                impl Int {\n    #[builtin]\n    pub fn count_ones(self) -> Int;\n}\n\n\
                impl u8 {\n    #[builtin]\n    pub fn coin(self) -> Bool;\n}\n\n\
                impl<T> Option<T> {\n    #[builtin]\n    pub fn unwrap(o: Option<T>) -> T;\n}\n\n\
-               impl [u8; 4] {\n    #[builtin]\n    pub fn nosuch(self) -> Int;\n}\n\n\
+               impl [u8] {\n    #[builtin]\n    pub fn nosuch(self) -> Int;\n}\n\n\
                impl (Int, Int) {\n    #[builtin]\n    pub fn first(self) -> Int;\n}\n";
     std::fs::write(std_dir.join("bi.weir"), src).expect("write bi.weir");
     let (code, _, err) = weir_in(dir.path(), &["check", "--format", "short", "std/bi.weir"]);
@@ -12194,8 +12098,8 @@ fn test_reports_a_failing_assert_eq_with_its_values() {
 fn panic_detail_halt_bounds_its_detail() {
     for (n, cut) in [(4096, false), (4097, true)] {
         let src = format!(
-            "fn main[p: Panic]() -> Int {{\n    let b = bytes_new({n});\n    \
-             panic_detail[p](\"m\", &b)\n}}\n"
+            "fn main[p: Panic]() -> Int {{\n    let b = array_repeat(0u8, {n});\n    \
+             panic_detail[p](\"m\", array_view(&b))\n}}\n"
         );
         let (code, out) = weir("t.w", &src, &["run"]);
         assert_eq!(code, 9, "{out}");
@@ -14323,7 +14227,7 @@ fn main() -> Int with Sys, Alloc, Panic {
 /// array costs about 2 000 units, so 1 000 run out of fuel and 4 000 do not.
 #[test]
 fn array_repeat_pays_fuel_for_its_elements() {
-    let src = "fn main() -> Int {\n    let a: Array[1048576] u8 = array_repeat(1u8, 1048576usize);\n    from<u8, Int>(array_get(&a, 1048575usize))\n}\n";
+    let src = "fn main() -> Int {\n    let a: Array[1048576] u32 = array_repeat(1u32, 1048576usize);\n    from<u32, Int>(array_get(&a, 1048575usize))\n}\n";
     let (code, out) = weir("big.w", src, &["run", "--max-fuel", "1000"]);
     assert_eq!(code, 4, "{out}");
     assert!(
@@ -15161,11 +15065,10 @@ fn array_messages_speak_surface() {
         ),
         (
             "R-array-pattern-refused.weir",
-            "R-array-pattern-refused.weir:15:9: error[S-Match]: binding element 0 of an array by value would move it out, and `Tag` is not `copy`: match a borrow (`let [a, b] = &arr;` binds `&` borrows of the elements), or take one with `replace(&mut arr[i], x)`\n\
-             R-array-pattern-refused.weir:17:9: error[S-Match]: a pattern on a `&mut` array reaches one element at most, since each element's `&mut` borrow lends the whole array (R-Loan): bind one, or match `&arr` to borrow them shared\n\
-             R-array-pattern-refused.weir:19:9: error[S-Type]: an array pattern takes apart an array of literal length, and this one has the `const` length `N`: index it (`a[i]`)\n\
-             R-array-pattern-refused.weir:21:9: error[S-Type]: an array pattern takes apart a `[T; N]` of elements other than `u8`: read a byte array's bytes by index (`b[i]`)\n\
-             R-array-pattern-refused.weir:22:5: error[S-Match]: patterns not exhaustive: `[_, _]` is not covered; the pattern of a `let` or a `for` matches every value: for one that may not, write `let … else { … }` or `if let`\n",
+            "R-array-pattern-refused.weir:14:9: error[S-Match]: binding element 0 of an array by value would move it out, and `Tag` is not `copy`: match a borrow (`let [a, b] = &arr;` binds `&` borrows of the elements), or take one with `replace(&mut arr[i], x)`\n\
+             R-array-pattern-refused.weir:16:9: error[S-Match]: a pattern on a `&mut` array reaches one element at most, since each element's `&mut` borrow lends the whole array (R-Loan): bind one, or match `&arr` to borrow them shared\n\
+             R-array-pattern-refused.weir:18:9: error[S-Type]: an array pattern takes apart an array of literal length, and this one has the `const` length `N`: index it (`a[i]`)\n\
+             R-array-pattern-refused.weir:21:5: error[S-Match]: patterns not exhaustive: `[_, _]` is not covered; the pattern of a `let` or a `for` matches every value: for one that may not, write `let … else { … }` or `if let`\n",
         ),
     ];
     for (file, want) in cases {

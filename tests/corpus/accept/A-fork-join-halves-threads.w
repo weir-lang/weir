@@ -1,7 +1,7 @@
 // corpus.md §5.W.10 A-fork-join-halves-threads ✅ R-Spawn × R-Disjoint: two cross-thread tasks each fill one half of a `Buf` through a `&mut` view
 // Each task captures a view the parent never names again, so the capture is the task's alone; the halves are disjoint element ranges, and `Buf` is `unsafe portable(T)`.
 use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::get as buf_get, Buf::slice_mut as buf_slice_mut};
-use std::slice::{get_mut as slice_ref_mut};
+use std::slice::{index_mut as slice_ref_mut};
 // --- shared setup ---
 effect Tasks {
     tail op open() -> Group;
@@ -60,7 +60,7 @@ handler Scope[t: Tasks portable migrates cross](g: Group) for Fork shared cross 
 // --- case ---
 //~ OUTCOME value 3
 //~ EVERY value 3
-fn fill(s: &mut Slice[_] Int, x: Int) -> Unit {
+fn fill(s: &mut Slice Int, x: Int) -> Unit {
     let i = 0usize;
     loop {
         if i < s.len {

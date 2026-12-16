@@ -4,7 +4,7 @@ struct W: forget copy { p: Int, q: Int }
 struct V: forget copy { w: W, r: Int }
 fn spin(n: usize) -> Unit { for i in 0usize..n { } }
 fn fill(r: &mut Array[16] Int) -> Unit { for i in 0usize..16usize { let old = array_replace(r, i, 1); } }
-fn g(a: &mut Int, t: &mut Array[48] V, r: &mut Array[16] Int, sp: &mut Bytes) -> Int {
+fn g(a: &mut Int, t: &mut Array[48] V, r: &mut Array[16] Int, sp: &mut Slice u8) -> Int {
     fill(r);
     spin(300usize);
     let x = if coin() { 1 } else { 0 };
@@ -16,6 +16,6 @@ fn main[p: Panic]() -> Int {
     let s = V { w: W { p: 0, q: 0 }, r: 0 };
     let vs: Array[48] V = array_repeat(V { w: W { p: 0, q: 0 }, r: 2 }, 48usize);
     let arr: Array[16] Int = array_repeat(0, 16usize);
-    let k: Bytes[4] = bytes_new(4);
-    g(&mut s.w.p, &mut vs, &mut arr, slice_mut[p](&mut k, 1usize, 3usize))
+    let k: Array[4] u8 = array_repeat(0u8, 4);
+    g(&mut s.w.p, &mut vs, &mut arr, slice_mut[p](array_view_mut(&mut k), 1usize, 3usize))
 }

@@ -21,11 +21,11 @@ handler DeriveDecode<T: reflect(Decode)>[t: Throw] for Decode<T> {
 canon Decode<Shape> = DeriveDecode<Shape>;
 enum Shape: destruct { Dot, Seg(Res, Int) }
 fn main() -> Int {
-    let buf = bytes_new(4096);
+    let buf = array_repeat(0u8, 4096);
     with t = Catch {
         let acc = 0;
         for i in 0usize..10000000 {
-            let z = match byte_get(&buf, bit_and(i, 4095)) { Some(x) => from<u8, usize>(x), None => 0usize };
+            let z = match byte_get(array_view(&buf), bit_and(i, 4095)) { Some(x) => from<u8, usize>(x), None => 0usize };
             let s = with h = canon Decode<Shape>[t] { h.decode(bit_and(i, 1) +% z) };
             let k = match s { Dot => 1, Seg(r, k) => { destroy r; k } };
             acc = acc +% k;

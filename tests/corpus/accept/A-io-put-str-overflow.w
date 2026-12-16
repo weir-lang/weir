@@ -3,7 +3,7 @@
 //~ OUTCOME halt "put does not fit"
 //~ TRACE fatal:put does not fit
 fn main[p: Panic]() -> Int {
-    let b: Bytes[2] = bytes_new(2);
-    put_str[p](&mut b, 0, "hello");
+    let b: Array[2] u8 = array_repeat(0u8, 2);
+    put_str[p](array_view_mut(&mut b), 0, "hello");
     1
 }

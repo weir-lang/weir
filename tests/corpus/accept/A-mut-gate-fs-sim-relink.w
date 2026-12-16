@@ -15,7 +15,7 @@ fn check(got: Int, want: Int, ok: Str) -> Unit {
     if got == want { event(ok) } else { event("wrong") }
 }
 // Opens `z` beneath `c` (`flags` 6 creates, 14 truncates too) and writes `one` at `at`, so it grows to `at` + 1 bytes, zeros before; 1 if the byte was written.
-fn grow[sy: Sys](c: &Fd, z: &Bytes, one: &Bytes, flags: Int, at: usize) -> Int {
+fn grow[sy: Sys](c: &Fd, z: &Slice u8, one: &Slice u8, flags: Int, at: usize) -> Int {
     match sys_run[sy](op_openat(c, z, flags)) {
         Ok(fd) => {
             let n = match sys_run[sy](op_write_at(&fd, one, at)) { Ok(k) => k == 1usize, Err(e) => false };
@@ -26,56 +26,56 @@ fn grow[sy: Sys](c: &Fd, z: &Bytes, one: &Bytes, flags: Int, at: usize) -> Int {
     }
 }
 fn main[sy: Sys, lb: Loopback, p: Panic]() -> Int {
-    let f: Bytes[1] = bytes_new(1);
-    put_str[p](&mut f, 0, "f");
-    let fs: Bytes[2] = bytes_new(2);
-    put_str[p](&mut fs, 0, "f/");
-    let s: Bytes[1] = bytes_new(1);
-    put_str[p](&mut s, 0, "s");
-    let sx: Bytes[3] = bytes_new(3);
-    put_str[p](&mut sx, 0, "s/x");
-    let r: Bytes[1] = bytes_new(1);
-    put_str[p](&mut r, 0, "r");
-    let ra: Bytes[3] = bytes_new(3);
-    put_str[p](&mut ra, 0, "r/a");
-    let a: Bytes[1] = bytes_new(1);
-    put_str[p](&mut a, 0, "a");
-    let b: Bytes[1] = bytes_new(1);
-    put_str[p](&mut b, 0, "b");
-    let z: Bytes[1] = bytes_new(1);
-    put_str[p](&mut z, 0, "z");
+    let f: Array[1] u8 = array_repeat(0u8, 1);
+    put_str[p](array_view_mut(&mut f), 0, "f");
+    let fs: Array[2] u8 = array_repeat(0u8, 2);
+    put_str[p](array_view_mut(&mut fs), 0, "f/");
+    let s: Array[1] u8 = array_repeat(0u8, 1);
+    put_str[p](array_view_mut(&mut s), 0, "s");
+    let sx: Array[3] u8 = array_repeat(0u8, 3);
+    put_str[p](array_view_mut(&mut sx), 0, "s/x");
+    let r: Array[1] u8 = array_repeat(0u8, 1);
+    put_str[p](array_view_mut(&mut r), 0, "r");
+    let ra: Array[3] u8 = array_repeat(0u8, 3);
+    put_str[p](array_view_mut(&mut ra), 0, "r/a");
+    let a: Array[1] u8 = array_repeat(0u8, 1);
+    put_str[p](array_view_mut(&mut a), 0, "a");
+    let b: Array[1] u8 = array_repeat(0u8, 1);
+    put_str[p](array_view_mut(&mut b), 0, "b");
+    let z: Array[1] u8 = array_repeat(0u8, 1);
+    put_str[p](array_view_mut(&mut z), 0, "z");
     match sys_run[sy](op_cwd()) {
         Ok(c) => {
-            check(res[sy](sys_run[sy](op_openat(&c, &f, 6))), 0, "create f");
-            check(unit(sys_run[sy](op_removeat(&c, &fs))), 20, "remove file slash: ENOTDIR");
-            check(unit(sys_run[sy](op_mkdirat(&c, &s))), 0, "mkdir s");
-            check(unit(sys_run[sy](op_renameat(&c, &s, &s))), 0, "dir onto itself");
-            check(res[sy](sys_run[sy](op_openat(&c, &sx, 6))), 0, "create s/x");
+            check(res[sy](sys_run[sy](op_openat(&c, array_view(&f), 6))), 0, "create f");
+            check(unit(sys_run[sy](op_removeat(&c, array_view(&fs)))), 20, "remove file slash: ENOTDIR");
+            check(unit(sys_run[sy](op_mkdirat(&c, array_view(&s)))), 0, "mkdir s");
+            check(unit(sys_run[sy](op_renameat(&c, array_view(&s), array_view(&s)))), 0, "dir onto itself");
+            check(res[sy](sys_run[sy](op_openat(&c, array_view(&sx), 6))), 0, "create s/x");
             sys_run[sy](op_sync(&c));
-            check(unit(sys_run[sy](op_mkdirat(&c, &r))), 0, "mkdir r");
-            check(res[sy](sys_run[sy](op_openat(&c, &ra, 6))), 0, "create r/a");
-            match sys_run[sy](op_openat(&c, &r, 33)) {
+            check(unit(sys_run[sy](op_mkdirat(&c, array_view(&r)))), 0, "mkdir r");
+            check(res[sy](sys_run[sy](op_openat(&c, array_view(&ra), 6))), 0, "create r/a");
+            match sys_run[sy](op_openat(&c, array_view(&r), 33)) {
                 Ok(rd) => {
                     check(disk_lose[lb](&c, 1), 1, "mkdir r lost");
-                    check(unit(sys_run[sy](op_renameat(&rd, &a, &b))), 2, "rename in lost dir: ENOENT");
+                    check(unit(sys_run[sy](op_renameat(&rd, array_view(&a), array_view(&b)))), 2, "rename in lost dir: ENOENT");
                     sys_run[sy](op_close(rd));
                     ()
                 },
                 Err(x) => event("wrong")
             };
-            let one: Bytes[1] = bytes_new(1);
-            check(grow[sy](&c, &z, &one, 6, 1048575usize), 1, "z made");
+            let one: Array[1] u8 = array_repeat(0u8, 1);
+            check(grow[sy](&c, array_view(&z), array_view(&one), 6, 1048575usize), 1, "z made");
             check(unit(sys_run[sy](op_sync(&c))), 5, "lost dir sync reported");
             sys_run[sy](op_sync(&c));
             let back = 0;
             for i in 0..4 {
-                check(unit(sys_run[sy](op_removeat(&c, &z))), 0, "remove z");
+                check(unit(sys_run[sy](op_removeat(&c, array_view(&z)))), 0, "remove z");
                 back = back +% disk_lose[lb](&c, 1)
             };
             check(back, 4, "z back 4 times");
             let ok = 0;
             for i in 0..10 {
-                ok = ok +% grow[sy](&c, &z, &one, 14, 16777215usize)
+                ok = ok +% grow[sy](&c, array_view(&z), array_view(&one), 14, 16777215usize)
             };
             check(ok, 10, "z truncated and grown back 10 times");
             sys_run[sy](op_close(c));

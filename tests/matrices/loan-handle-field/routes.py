@@ -225,7 +225,7 @@ def program(kind, form, c, route, order):
         borrow = (fborrow.replace("{F}", F).replace("{P}", P)
                   .replace("{RD}", CLOSURE_READ.get(c, "0").replace("{P}", P))
                   .replace("{{", "{").replace("}}", "}"))
-    head = "use std::slice::{get_ref as slice_ref};\n" if form == "view" else ""
+    head = "use std::slice::{index_ref as slice_ref};\n" if form == "view" else ""
     if state:
         shared = " shared" if kind == "state-shared" else ""
         ops = ["tail op poke() -> Int;"] + ([f"tail op peek(f: fn(&{fty}) -> Int) -> Int;"] if form == "op" else [])

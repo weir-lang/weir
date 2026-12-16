@@ -3,9 +3,9 @@
 //~ ERROR R-Escape @9
 //~ UNCHECKED violation borrow-liveness
 fn main[p: Panic]() -> Int {
-    let w = W { b: bytes_new(4) };
-    let r = slice[p](&w.b, 0, 4);
+    let w = W { b: array_repeat(0u8, 4) };
+    let r = slice[p](array_view(&w.b), 0, 4);
     forget w;
     from<u8, Int>(byte_at[p](r, 0))
 }
-struct W: forget { b: Bytes[4] }
+struct W: forget { b: Array[4] u8 }

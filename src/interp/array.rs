@@ -1,30 +1,95 @@
-//! Inline arrays `Array[n] T` (R-Array). An array is an object (`ObjKind::Array`) whose fields
-//! are its elements in index order, so a move, a copy (every element copies), the liveness,
-//! loan, race and migration monitors, `owes`, the end of storage and the drop walks treat an
-//! element as they treat a struct field, and `destroy` runs the elements' glue in index order
-//! (`drop_fields`). An element's place is a `PathStep::Elem` step below the array's place. A
-//! view (`array_view`) is a raw allocation naming the array (`RawAlloc::elems`, raw.rs): the
-//! slice functions reach the elements through it with the raw built-ins, under the `raw`
-//! monitor.
+//! Inline arrays `Array[n] T` (R-Array). An array is an object (`ObjKind::Array`) whose elements
+//! are, in index order, its fields, or for an `Array[n] u8` its bytes (`Store::Bytes`, decision
+//! 12554), so a move, a copy (every element copies), the liveness, loan, race and migration
+//! monitors, `owes`, the end of storage and the drop walks treat an element as they treat a
+//! struct field, and `destroy` runs the elements' glue in index order (`drop_fields`). An
+//! element's place is a `PathStep::Elem` step below the array's place, its slot `Slot::Field`,
+//! whose value `Obj::elem` lends whichever the store. A view (`array_view`) is a raw allocation
+//! naming the array (`RawAlloc::elems`, raw.rs): the slice functions reach the elements through
+//! it with the raw built-ins, under the `raw` monitor, and the byte built-ins read and write a
+//! run of them (`elem_bytes`, `put_elem_bytes`).
 
 use super::bytes::int_arg;
 use super::*;
 
 impl<'a, 'p, 't> M<'a, 'p, 't> {
-    /// An array of `elems`, in index order, each of layout `elem` (`T`'s): what a literal's
-    /// operands or `array_repeat`'s copies make. It pays for its elements (`pay_bytes`) and
-    /// counts them against `MAX_MEMORY` (`new_obj`).
+    /// An array of `elems`, in index order, each of layout `elem` (`T`'s), held as `store`
+    /// says: what a literal's operands or `array_repeat`'s copies make. It pays for what it
+    /// holds as a copy of it does (`pay_bytes`, `M::copy`: a slot an element, a byte store its
+    /// bytes) and counts it against `MAX_MEMORY` (`new_obj`, `byte_array`).
     pub(super) fn array_obj(
         &mut self,
         elems: Vec<Value<'p>>,
-        elem: (usize, usize),
+        (elem, store): ((usize, usize), Store),
     ) -> R<Value<'p>> {
-        self.pay_bytes(SLOT_BYTES * elems.len())?;
-        let fields = elems.into_iter().map(Some).collect();
-        // Portable as its elements are: they carry their own creator threads (`touch`).
-        let o = self.new_obj(ObjKind::Array(elem.0, elem.1), Vec::new(), fields, None);
+        self.pay_bytes(match store {
+            Store::Bytes => elems.len(),
+            Store::Fields => SLOT_BYTES * elems.len(),
+        })?;
+        let o = match store {
+            Store::Bytes => {
+                let bytes = (elems.iter())
+                    .map(|v| super::bytes::byte_arg(v))
+                    .collect::<R<Vec<u8>>>()?;
+                self.byte_array(bytes, true)
+            }
+            Store::Fields => {
+                let fields = elems.into_iter().map(Some).collect();
+                // Portable as its elements are: they carry their own creator threads (`touch`).
+                self.new_obj(
+                    ObjKind::Array(elem.0, elem.1, store),
+                    Vec::new(),
+                    fields,
+                    None,
+                )
+            }
+        };
         self.within_memory()?;
         Ok(Value::Obj(o))
+    }
+
+    /// An `Array[n] u8` holding `bytes` (`Store::Bytes`): portable, no creator thread; `charge`d
+    /// its bytes against `MAX_MEMORY`, as static bytes are not (`static_bytes`).
+    pub(super) fn byte_array(&mut self, bytes: Vec<u8>, charge: bool) -> Id {
+        let n = bytes.len();
+        let o = self.new_obj(
+            ObjKind::Array(1, 1, Store::Bytes),
+            Vec::new(),
+            Vec::new(),
+            None,
+        );
+        self.objs[o].bytes = bytes;
+        if charge {
+            self.objs[o].charged += n;
+            self.mem += n;
+        }
+        o
+    }
+
+    /// Elements `off .. off + n` of array `o` as bytes: a byte store's run, or each `u8` value.
+    pub(super) fn elem_bytes(&self, o: Id, off: usize, n: usize) -> R<Vec<u8>> {
+        let obj = &self.objs[o];
+        if let ObjKind::Array(_, _, Store::Bytes) = obj.kind {
+            return Ok(obj.bytes[off..off + n].to_vec());
+        }
+        (off..off + n)
+            .map(|i| match obj.elem(i) {
+                Some(v) => super::bytes::byte_arg(v),
+                None => viol(Monitor::ObjectLiveness, "a moved-out place is read"),
+            })
+            .collect()
+    }
+
+    /// Writes `data` over elements `off ..` of array `o`: a byte store's run, or each as a `u8`.
+    pub(super) fn put_elem_bytes(&mut self, o: Id, off: usize, data: &[u8]) {
+        let obj = &mut self.objs[o];
+        if let ObjKind::Array(_, _, Store::Bytes) = obj.kind {
+            obj.bytes[off..off + data.len()].copy_from_slice(data);
+            return;
+        }
+        for (i, &b) in (off..).zip(data) {
+            obj.set_elem(i, Some(Value::Fixed(IntTy::U8, i128::from(b))));
+        }
     }
 
     /// `[e1, …, en]` at `at`: its operands, evaluated left to right, moved into its elements.
@@ -37,16 +102,24 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         if vals.is_empty() {
             return ill("an array literal has at least one element");
         }
-        let elem = self.elem_layout(at, env);
+        let elem = self.elem_layout(at, env, &vals[0]);
         self.array_obj(vals, elem)
     }
 
-    /// The element layout of the array literal or `array_repeat` call `at` makes: its element
-    /// type's as the check recorded it (`Index::array_elem`) under `env`'s type arguments; an
-    /// unchecked run, with no types, takes a word per element.
-    fn elem_layout(&self, at: &Expr, env: &Env<'_>) -> (usize, usize) {
-        let t = self.idx.array_elem(at).unwrap_or(&Ty::Error);
-        self.ty_layout(&subst_ty_env(t, env))
+    /// The element layout of the array literal or `array_repeat` call `at` makes, and how it
+    /// holds them: its element type's as the check recorded it (`Index::array_elem`) under
+    /// `env`'s type arguments. A typed byte also identifies its compact layout without the
+    /// checker (`--unchecked`); otherwise an unknown element occupies a word.
+    fn elem_layout(&self, at: &Expr, env: &Env<'_>, first: &Value<'_>) -> ((usize, usize), Store) {
+        let Some(t) = self.idx.array_elem(at) else {
+            return match first {
+                Value::Fixed(IntTy::U8, _) => ((1, 1), Store::Bytes),
+                _ => (self.ty_layout(&Ty::Error), Store::Fields),
+            };
+        };
+        let t = subst_ty_env(t, env);
+        let store = Store::of(&t);
+        (self.ty_layout(&t), store)
     }
 
     /// The array built-ins on their evaluated operands (R-Array).
@@ -73,7 +146,15 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 let Some(at) = self.point else {
                     return ill("`array_repeat` runs at no call");
                 };
-                let elem = self.elem_layout(at, &env);
+                let elem = self.elem_layout(at, &env, &x);
+                if elem.1 == Store::Bytes {
+                    // Its copies are its byte, made at once.
+                    let b = super::bytes::byte_arg(&x)?;
+                    self.pay_bytes(n as usize)?;
+                    let o = self.byte_array(vec![b; n as usize], true);
+                    self.within_memory()?;
+                    return Ok(Mode::Ret(Value::Obj(o)));
+                }
                 let mut elems = Vec::with_capacity(n as usize);
                 for _ in 1..n {
                     elems.push(self.copy(&x)?);
@@ -94,7 +175,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                     return ill(format!("`{name}` takes an array and an index"));
                 };
                 let (q, o, acc) = self.array_arg(&a, name)?;
-                let n = self.objs[o].fields.len();
+                let n = self.objs[o].arity();
                 let i = int_arg(&i)?;
                 let i = match usize::try_from(i) {
                     Ok(i) if i < n => i,
@@ -107,7 +188,9 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                     _ => {
                         // A borrow of the element, made as `&e[i]` would be (`ExprKind::Borrow`).
                         let (p, zone) = self.resolve_in(p, self.through(Zone::OPEN, acc))?;
-                        let acc = self.access_in(&p, op == ArrayOp::Mut, zone);
+                        let write = op == ArrayOp::Mut;
+                        let acc = self.access_in(&p, write, zone);
+                        self.note_lent(o, write);
                         Ok(Mode::Ret(Value::Ref(Rc::new(p), acc)))
                     }
                 }
@@ -121,7 +204,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                     return ill(format!("`{name}` takes an array"));
                 };
                 let (q, o, acc) = self.array_arg(&a, name)?;
-                let n = self.objs[o].fields.len();
+                let n = self.objs[o].arity();
                 let raw = self.array_view_alloc(o);
                 // A store through the view writes the array where it is held (`stamp_write`).
                 let (home, zone) = self.resolve_in(q, self.through(Zone::OPEN, acc))?;
@@ -129,9 +212,20 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 self.set_home(o, home);
                 let mut place = Place::at(Root::RawSlice(raw, 0, n));
                 place.via = via;
-                let acc = self.access_in(&place, op == ArrayOp::ViewMut, zone);
+                let write = op == ArrayOp::ViewMut;
+                let acc = self.access_in(&place, write, zone);
+                self.note_lent(o, write);
                 Ok(Mode::Ret(Value::Ref(Rc::new(place), acc)))
             }
+        }
+    }
+
+    /// A borrow below array `o` whole was made, `write` or shared: a shared one may later be
+    /// checked against single element writes, so from here on they are recorded one by one
+    /// (`Obj::lent`, `stamp_write`).
+    pub(super) fn note_lent(&mut self, o: Id, write: bool) {
+        if !write && self.objs[o].lent.is_none() {
+            self.objs[o].lent = Some(self.objs[o].inner);
         }
     }
 
@@ -205,16 +299,16 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
     /// are the array's elements (`RawAlloc::elems`), its slot layout the element's. One per
     /// array, so every view of it names the same slots, as a `Buf`'s views name its one
     /// allocation; it lives as long as the array, which `raw_live` checks.
-    fn array_view_alloc(&mut self, o: Id) -> Id {
+    pub(super) fn array_view_alloc(&mut self, o: Id) -> Id {
         if let Some(&a) = self.array_views.get(&o) {
             return a;
         }
-        let ObjKind::Array(elem, align) = self.objs[o].kind else {
+        let ObjKind::Array(elem, align, _) = self.objs[o].kind else {
             unreachable!("`array_arg` found an array");
         };
         let a = self.raw.push(RawAlloc::view(
             self.objs[o].region.unwrap_or(HEAP_REGION),
-            self.objs[o].fields.len(),
+            self.objs[o].arity(),
             elem,
             align.max(1),
             o,

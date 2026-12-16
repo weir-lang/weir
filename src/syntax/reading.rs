@@ -15,9 +15,8 @@ pub const HERE: &str = "\u{1}";
 /// replaced by its surface path as `at`'s file writes it (`SourceMap::as_imported`), every
 /// capability elaboration generated in `at`'s item by the handler or trait it is an
 /// instance of, in a surface program every checker-proved built-in by the operator
-/// it was written as and Core W's byte types as the surface writes them (`Bytes` as
-/// `[u8]`, `Bytes[n]` as `[u8; n]`; decision 4296), and each `HERE` by the source text
-/// `at` covers: how the message reads where the author reads it.
+/// it was written as and quoted types by their surface spellings, and each `HERE`
+/// by the source text `at` covers.
 pub fn rename<'a>(sm: &SourceMap, at: Span, text: &'a str) -> Cow<'a, str> {
     match resolve_calls(sm, text) {
         Cow::Borrowed(text) => rename_resolved(sm, at, text),
@@ -199,8 +198,6 @@ fn rename_names<'a>(sm: &SourceMap, at: Span, text: &'a str) -> Cow<'a, str> {
             .find(|(n, _)| n == word)
             .map(|(_, s)| Cow::Borrowed(s.as_str()));
         let operator = ProvedOp::from_name(word).filter(|_| surface);
-        // A rule name (`R-Bytes`) is no type.
-        let bytes = surface && word == "Bytes" && !out.ends_with('-');
         let mut after = start + len;
         // A tuple prints as written, `(Int, Bool)`, not as `std::tuple`'s struct.
         let tuple =
@@ -237,18 +234,6 @@ fn rename_names<'a>(sm: &SourceMap, at: Span, text: &'a str) -> Cow<'a, str> {
         }
         match local.or_else(|| sm.surface_path(word)) {
             Some(path) => out.push_str(&sm.as_imported(at.file, &path)),
-            None if bytes => {
-                let len = (rest[after..].strip_prefix('['))
-                    .and_then(|l| Some(&l[..l.find(']')?]))
-                    .filter(|n| !n.is_empty());
-                match len {
-                    Some(n) => {
-                        out.push_str(&format!("[u8; {}]", rename(sm, at, n)));
-                        after += n.len() + 2;
-                    }
-                    None => out.push_str("[u8]"),
-                }
-            }
             None => out.push_str(operator.map_or(word, |op| op.operator())),
         }
         rest = &rest[after..];

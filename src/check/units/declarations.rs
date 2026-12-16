@@ -20,7 +20,7 @@ fn c_pointee(t: &Ty) -> bool {
     match t {
         Ty::Array(_, e) => c_number(e),
         Ty::Ptr(_, u) => c_pointee(u),
-        t => c_number(t) || matches!(t, Ty::Bytes(Some(_))),
+        t => c_number(t),
     }
 }
 
@@ -40,11 +40,7 @@ pub(crate) fn c_nullable(t: &Ty) -> Option<&Ty> {
 /// A view C takes as two arguments, its address then its length.
 fn c_view(t: &Ty) -> bool {
     match t {
-        Ty::Borrow(_, inner, _) => match &**inner {
-            Ty::Bytes(None) => true,
-            Ty::Slice(_, e) => c_number(e),
-            _ => false,
-        },
+        Ty::Borrow(_, inner, _) => matches!(&**inner, Ty::Slice(e) if c_number(e)),
         _ => false,
     }
 }
@@ -639,7 +635,7 @@ impl<'p> Checker<'p> {
             for p in &x.params {
                 if !c_param(&p.ty) {
                     let msg = format!(
-                        "`{}` passes `{}: {}` to C: a linked extern's parameter is an integer, a float, `Bool`, `Str`, a view (`&Bytes` or `&Slice[r] T` of numbers, passed as its address and length), a `&`, `&mut` or `Ptr` to a number, `Bytes[n]`, an array of numbers or such a `Ptr`, or an `Option` of such a pointer (null for `None`)",
+                        "`{}` passes `{}: {}` to C: a linked extern's parameter is an integer, a float, `Bool`, `Str`, a view (`&Slice T` of numbers, passed as its address and length), a `&`, `&mut` or `Ptr` to a number, an array of numbers or such a `Ptr`, or an `Option` of such a pointer (null for `None`)",
                         x.name, p.name, p.ty
                     );
                     self.err(Rule::Link, p.ty_span, msg);

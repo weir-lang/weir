@@ -5,10 +5,10 @@
 use super::BodyLowerer;
 use super::arith::compound_op;
 use super::types::{Shape, View};
-use crate::surface::lower::ity::{IRegion, ITy};
+use crate::surface::lower::ity::ITy;
 use crate::surface::{SRule, ast};
 use crate::syntax::RootEffect;
-use crate::syntax::{ArrayOp, Builtin, Expr, ExprKind, IntTy, Len, Mutability, Span};
+use crate::syntax::{ArrayOp, Builtin, BytesOp, Expr, ExprKind, IntTy, Len, Mutability, Span};
 
 /// `kind` at `span`.
 fn mk(kind: ast::ExprKind, span: Span) -> ast::Expr {
@@ -174,8 +174,7 @@ impl BodyLowerer<'_> {
                 let (a, t) = self.lower_expr(&args[0], None);
                 let elem = self.array_elem(&t).unwrap_or(ITy::Error);
                 core_args.push(a);
-                let region = IRegion::Named(self.caps.ambient_region().to_string());
-                let view = ITy::Slice(region, Box::new(elem));
+                let view = ITy::Slice(Box::new(elem));
                 ITy::Borrow(Mutability::of(op.writes()), Box::new(view), None)
             }
             ArrayOp::Get | ArrayOp::Replace | ArrayOp::Ref | ArrayOp::Mut => {
@@ -612,8 +611,9 @@ impl BodyLowerer<'_> {
     /// §10 "Iterators"). `s.iter()` and `s.iter_mut()` on a `Slice` borrow are
     /// `std::slice::iter(s)` and `std::slice::iter_mut(s)`; a `Buf`'s are its inherent methods.
     /// `s.copy_from_slice(src)` on a `Slice` borrow or an array is `std::slice::copy_from_slice`
-    /// (`_checked` under `Panic`) of its mutable view. Any other method is routed by the table
-    /// of std modules' functions (`lower_view_fn_method`, route.rs).
+    /// (`_checked` under `Panic`) of its mutable view, on bytes the byte built-in `copy_bytes`.
+    /// Any other method is routed by the table of std modules' functions
+    /// (`lower_view_fn_method`, route.rs).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn lower_array_method(
         &mut self,
@@ -632,15 +632,15 @@ impl BodyLowerer<'_> {
             // `s.copy_from_slice(src)` on a `Slice` borrow, an array or a range of either or of a
             // `Buf` (`a[lo..hi]`, borrowed `&mut`): `std::slice`'s, on the mutable view; the
             // proved form requires the lengths' fact, the checked one panics.
-            let ranged = match &recv.kind {
+            let (ranged, bytes) = match &recv.kind {
                 ast::ExprKind::Index {
                     base,
                     index: ast::IndexArg::Range { .. },
                 } => {
                     let of = self.view_of(base);
-                    of.is_view() || matches!(of.shape, Shape::Array { .. })
+                    (of.is_view() || of.is_array(), of.bytes)
                 }
-                _ => false,
+                _ => (false, view.is_bytes()),
             };
             let s = match view.shape {
                 _ if ranged => borrow(true, recv.clone()),
@@ -656,12 +656,16 @@ impl BodyLowerer<'_> {
                 self.err(SRule::Type, span, msg.to_string());
                 return Some(self.error_node(span));
             };
+            let args = vec![s, src.clone()];
+            if bytes {
+                let copy = ast::Prim::Builtin(Builtin::Bytes(BytesOp::Copy));
+                return Some(self.lower_expr(&Self::prim_ast(copy, args, span), expected));
+            }
             let name = if self.caps.has(RootEffect::Panic) {
                 "copy_from_slice_checked__std__slice"
             } else {
                 "copy_from_slice__std__slice"
             };
-            let args = [s, src.clone()];
             return Some(self.lower_std_call(name, &args, span, expected));
         }
         if mname == "iter_mut" {
@@ -734,7 +738,7 @@ impl BodyLowerer<'_> {
         Some(out)
     }
 
-    /// `&a` (`&mut a`) of an array where a `&[T]` (`&Slice<T>`) is expected: the array's view,
+    /// `&a` (`&mut a`) of an array where a `&[T]` is expected: the array's view,
     /// `array_view(&a)` (`array_view_mut(&mut a)`), as Rust unsizes `&[T; N]` to `&[T]`.
     pub(super) fn lower_array_unsize(
         &mut self,
@@ -746,7 +750,7 @@ impl BodyLowerer<'_> {
         let Some(ITy::Borrow(_, want, _)) = expected.map(|t| self.infer.shallow_resolve(t)) else {
             return None;
         };
-        let ITy::Slice(_, elem) = self.infer.shallow_resolve(want).clone() else {
+        let ITy::Slice(elem) = self.infer.shallow_resolve(want).clone() else {
             return None;
         };
         // `&[]` at an `&[T]` is `&[z; 0]` viewed, `z` the literal `[]` at a `[T; 0]` repeats.

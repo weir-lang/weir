@@ -5,7 +5,8 @@ program. The rule it checks is the runtime's: a facility is paid for at its firs
 start (docs/state-machines.md R-Start). `tests/native/startup.rs` keeps it (decision 11714): the
 empty program, built at -O0 and at -O2, maps no libm, makes no device object, opens nothing under
 `/proc`, makes at most 4 malloc-family calls, and takes at most 8 page faults and 8 syscalls more
-than an empty C program run under the same probe.
+than an empty C program run under the same probe. The fault counts are medians over 31 pairs,
+alternating which program runs first; every run must succeed.
 
 ## Run
 

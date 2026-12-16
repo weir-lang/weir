@@ -4,14 +4,14 @@ fn code(r: Result<usize, Int>) -> Int {
     match r { Ok(n) => 1, Err(e) => e }
 }
 fn main[sy: Sys]() -> Int {
-    let b: Bytes[1] = bytes_new(1);
-    let back: Bytes[1] = bytes_new(1);
+    let b: Array[1] u8 = array_repeat(0u8, 1);
+    let back: Array[1] u8 = array_repeat(0u8, 1);
     match sys_run[sy](op_listen(0x7f000001u32, 8080u16, 4)) {
         Ok(l) => match sys_run[sy](op_connect(0x7f000001u32, 8080u16)) {
             Ok(c) => {
-                let w = code(sys_run[sy](op_write_at(&c, &b, 0usize)));
-                let r = code(sys_run[sy](op_read_at(&c, &mut back, 0usize)));
-                let x = code(sys_run[sy](op_write_at(&c, &b, 18446744073709551615usize)));
+                let w = code(sys_run[sy](op_write_at(&c, array_view(&b), 0usize)));
+                let r = code(sys_run[sy](op_read_at(&c, array_view_mut(&mut back), 0usize)));
+                let x = code(sys_run[sy](op_write_at(&c, array_view(&b), 18446744073709551615usize)));
                 sys_run[sy](op_close(c));
                 sys_run[sy](op_close(l));
                 w *% 10000 +% r *% 100 +% x

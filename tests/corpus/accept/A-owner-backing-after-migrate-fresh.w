@@ -4,11 +4,11 @@
 use std::alloc::{bump_alloc};
 fn hop() -> Unit { with w = WorkStealing { w.readable() } }
 extern "C" fn f(n: Int) -> Int {
-    let buf1 = bytes_new(4096);
-    let buf2 = bytes_new(8192);
-    with b = Bump(&mut buf1, 0usize) {
+    let buf1 = array_repeat(0u8, 4096);
+    let buf2 = array_repeat(0u8, 8192);
+    with b = Bump(array_view_mut(&mut buf1), 0usize) {
         hop();
-        with c = Bump(&mut buf2, 0usize) {
+        with c = Bump(array_view_mut(&mut buf2), 0usize) {
             let s = arena[c]();
             let v = with s { let x = rc[s.alloc](n); let y = *x; destroy x; y };
             destroy s;
@@ -17,4 +17,4 @@ extern "C" fn f(n: Int) -> Int {
     }
 }
 fn main() -> Int { f(5) }
-handler Bump(mut buf: &mut Bytes, mut used: usize) for Alloc { tail alloc(l: Layout) { unsafe { mem_from_ptr(bump_alloc(bytes_storage(&mut *self.buf), &mut self.used, &l), l.size) } } tail free(p: Mem[_]) { discard p } tail resize(p: &mut Mem[_], l: Layout) { () } }
+handler Bump(mut buf: &mut Slice u8, mut used: usize) for Alloc { tail alloc(l: Layout) { unsafe { mem_from_ptr(bump_alloc(bytes_storage(&mut *self.buf), &mut self.used, &l), l.size) } } tail free(p: Mem[_]) { discard p } tail resize(p: &mut Mem[_], l: Layout) { () } }

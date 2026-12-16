@@ -6,8 +6,8 @@ use std::alloc::{bump_alloc};
 effect Keep<Self_> { fallible op keep(x: Self_) -> Int row { Alloc }; }
 handler KeepAny<T>[al: Alloc] for Keep<T> {
     fallible keep(x: T) {
-        let buf = bytes_new(8192);
-        with b = Bump(&mut buf, 0usize) {
+        let buf = array_repeat(0u8, 8192);
+        with b = Bump(array_view_mut(&mut buf), 0usize) {
             let a = arena[b]();
             with a {
                 let p = alloc_raw<T>[a.alloc](1usize);
@@ -18,7 +18,7 @@ handler KeepAny<T>[al: Alloc] for Keep<T> {
         1
     }
 }
-handler Bump(mut buf: &mut Bytes, mut used: usize) for Alloc {
+handler Bump(mut buf: &mut Slice u8, mut used: usize) for Alloc {
     tail alloc(l: Layout) { unsafe { mem_from_ptr(bump_alloc(bytes_storage(&mut *self.buf), &mut self.used, &l), l.size) } }
     tail free(p: Mem[_]) { discard p }
     tail resize(p: &mut Mem[_], l: Layout) { () }

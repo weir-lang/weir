@@ -2,8 +2,8 @@
 // What an `&mut` argument's callee may write is forgotten as for a field (R-OverflowFact clauses 9–10), the payload term included.
 //~ ERROR R-EntryFact @17
 //~ UNCHECKED violation fact
-use std::slice::{get as slice_get};
-fn find(b: &Slice[_] u8) -> Option<usize> ensures Some(i) => i < b.len {
+use std::slice::{index as slice_get};
+fn find(b: &Slice u8) -> Option<usize> ensures Some(i) => i < b.len {
     if 0usize < b.len { Some<usize>(0usize) } else { None<usize>() }
 }
 fn w(o: &mut Option<usize>) -> Unit {

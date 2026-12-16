@@ -264,12 +264,9 @@ impl Homes {
                 }
                 args.iter_mut().for_each(|a| self.fill(a, tps, dflt));
             }
-            Ty::Boxed(r, t)
-            | Ty::RRef(r, t)
-            | Ty::Ptr(r, t)
-            | Ty::Slice(r, t)
-            | Ty::Gen(r, t)
-            | Ty::Rc(_, r, t) => self.fill(t, tps, r),
+            Ty::Boxed(r, t) | Ty::RRef(r, t) | Ty::Ptr(r, t) | Ty::Gen(r, t) | Ty::Rc(_, r, t) => {
+                self.fill(t, tps, r)
+            }
             // A `Mutex` payload holding its home's owner is homed in the mutex's own region,
             // which `with_lock`'s callback binds (R-Home clause 15).
             Ty::Mutex(t) if matches!(&**t, Ty::Named(n, None, _) if self.owned.contains(n.as_str())) => {
@@ -281,6 +278,7 @@ impl Homes {
             | Ty::Cont(t, _)
             | Ty::Queue(t, _)
             | Ty::Slots(t, _)
+            | Ty::Slice(t)
             | Ty::Array(_, t) => self.fill(t, tps, dflt),
             Ty::Fn(f) | Ty::Dyn(_, _, _, f) => {
                 let FnTy {
@@ -361,7 +359,7 @@ impl Sites for HomeSites<'_> {
 }
 
 /// Writes the evaluations in `values` into `prog`, the only place values enter a parse: each
-/// `const`'s `eval`, each use's value (`ExprKind::Const`), each `Bytes` length naming a `const`,
+/// `const`'s `eval`, each use's value (`ExprKind::Const`), each type length naming a `const`,
 /// and each fact term's `const`. A `const` the table lacks is `Pending`, so filling with
 /// another table overwrites every value an earlier one wrote. Only the items `const_refs` lists
 /// name a `const`.
@@ -398,8 +396,7 @@ impl Values<'_> {
 
     fn fill(&self, t: &mut Ty) {
         match t {
-            Ty::Bytes(Some(Len::Const(c, n)))
-            | Ty::Simd(Len::Const(c, n), _)
+            Ty::Simd(Len::Const(c, n), _)
             | Ty::Mask(Len::Const(c, n), _)
             | Ty::Array(Len::Const(c, n), _) => *n = self.value(c).and_then(|v| v.as_len()),
             Ty::Borrow(_, _, origs) => {

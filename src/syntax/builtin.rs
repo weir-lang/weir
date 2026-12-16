@@ -127,9 +127,7 @@ pub enum Builtin {
     /// A vector built-in with no scalar counterpart (systems.md §18.2): performs nothing but
     /// a `[p]` load or store's `panic`.
     Simd(SimdOp),
-    /// `bytes_new(n)`: an inline, zeroed `Bytes[n]`.
-    BytesNew,
-    /// The byte built-ins over `&Bytes` views and `Str` (decision 389).
+    /// The byte built-ins over `u8` views `&Slice u8` and `Str` (decision 389).
     Bytes(BytesOp),
     /// The inline-array built-ins over `Array[n] T` (R-Array).
     Array(ArrayOp),
@@ -250,18 +248,12 @@ named_enum! {
         PtrMove => "ptr_move",
         FreeRaw => "free_raw",
         DestroyRaw => "destroy_raw",
-        /// `ptr_slice(p, n)`: the `&Slice[r] T` of `n` slots from `p` (decision 429).
+        /// `ptr_slice(p, n)`: the `&Slice T` of `n` slots from `p` (decision 429).
         PtrSlice => "ptr_slice",
-        /// `ptr_slice_mut(p, n)`: the `&mut Slice[r] T` of `n` slots from `p`.
+        /// `ptr_slice_mut(p, n)`: the `&mut Slice T` of `n` slots from `p`.
         PtrSliceMut => "ptr_slice_mut",
-        /// `slice_ptr(s)`: the pointer to element 0 of a `&Slice[r] T` or `&mut Slice[r] T`.
+        /// `slice_ptr(s)`: the pointer to element 0 of a `&Slice T` or `&mut Slice T`.
         SlicePtr => "slice_ptr",
-        /// `slice_bytes(s)`: the `&Bytes` view of the bytes a `&Slice[r] u8` views, borrowing
-        /// what `s` borrows (decision 4031).
-        SliceBytes => "slice_bytes",
-        /// `slice_bytes_mut(s)`: the `&mut Bytes` view of the bytes a `&mut Slice[r] u8` views,
-        /// borrowing what `s` borrows (decision 4500).
-        SliceBytesMut => "slice_bytes_mut",
         /// `resize_raw[a](p, n, m)`: performs `a.resize` on `alloc_raw`'s block of `n` slots,
         /// to `m` slots in place; whether it did (design decision 52,
         /// research/alloc-storage.md).
@@ -346,8 +338,6 @@ impl RawOp {
             }
             RawOp::AllocRaw
             | RawOp::SlicePtr
-            | RawOp::SliceBytes
-            | RawOp::SliceBytesMut
             | RawOp::PtrNull
             | RawOp::PtrFromAddr
             | RawOp::SizeOf
@@ -557,9 +547,9 @@ pub enum DeviceParam {
     FdRef,
     /// `Fd`, consumed (`op_close`)
     Fd,
-    /// `&mut Bytes`: a buffer the device writes (`Bytes[n]` unsizes to it at the call)
+    /// `&mut Slice u8`: a buffer the device writes
     BufMut,
-    /// `&Bytes`: a buffer the device reads
+    /// `&Slice u8`: a buffer the device reads
     Buf,
     /// `usize`: a file offset
     Off,
@@ -779,8 +769,8 @@ impl DeviceParam {
         match self {
             DeviceParam::FdRef => Ty::Borrow(Mutability::Shared, Box::new(Ty::Fd), None),
             DeviceParam::Fd => Ty::Fd,
-            DeviceParam::BufMut => Ty::Borrow(Mutability::Mut, Box::new(Ty::Bytes(None)), None),
-            DeviceParam::Buf => Ty::Borrow(Mutability::Shared, Box::new(Ty::Bytes(None)), None),
+            DeviceParam::BufMut => Ty::byte_view(Mutability::Mut),
+            DeviceParam::Buf => Ty::byte_view(Mutability::Shared),
             DeviceParam::Off => Ty::Fixed(IntTy::Usize),
             DeviceParam::Ip => Ty::Fixed(IntTy::U32),
             DeviceParam::Port => Ty::Fixed(IntTy::U16),
@@ -1088,7 +1078,7 @@ impl SimdOp {
 }
 
 named_enum! {
-    /// A byte built-in over `&Bytes` / `&mut Bytes` views (unsized) and `Str` (R-Bytes).
+    /// A byte operation on a slice of `u8` or a `Str` (R-Bytes).
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
     pub enum BytesOp {
         Len => "bytes_len",
@@ -1116,11 +1106,9 @@ named_enum! {
 }
 
 impl BytesOp {
-    /// The parameter types and the result type. A `&Bytes[n]` argument unsizes to a `&Bytes`
-    /// parameter at the call.
     pub fn signature(self) -> (Vec<Ty>, Ty) {
         use Mutability::{Mut, Shared};
-        let view = |m: Mutability| Ty::Borrow(m, Box::new(Ty::Bytes(None)), None);
+        let view = Ty::byte_view;
         let usize_t = || Ty::Fixed(IntTy::Usize);
         let u8_t = || Ty::Fixed(IntTy::U8);
         match self {
@@ -1214,9 +1202,9 @@ named_enum! {
         Ref => "array_ref",
         /// `array_mut[p](a, i)`: `&mut a[i]`, as `array_ref`.
         Mut => "array_mut",
-        /// `array_view(a)`: the `&Slice[_] T` of `a`'s `n` elements.
+        /// `array_view(a)`: the `&Slice T` of `a`'s `n` elements.
         View => "array_view",
-        /// `array_view_mut(a)`: the `&mut Slice[_] T` of them.
+        /// `array_view_mut(a)`: the `&mut Slice T` of them.
         ViewMut => "array_view_mut",
     }
 }
@@ -1248,8 +1236,8 @@ pub type ProvedForm = (
 );
 
 named_enum! {
-    /// A fixed-width integer `T` read from or written to the `size_of(T)` bytes of a `&Bytes`
-    /// view or a `Str` at `at` (`Builtin::Word`), most significant byte first (`_be`) or last
+    /// A fixed-width integer `T` read from or written to the `size_of(T)` bytes of a `u8` view
+    /// or a `Str` at `at` (`Builtin::Word`), most significant byte first (`_be`) or last
     /// (`_le`). Like `byte_at`, each traps at `[p]` when the window passes the end, and written
     /// without `[p]` is the proved form whose call entails `at + size_of(T) <= b.len`
     /// (R-EntryFact).
@@ -1270,12 +1258,12 @@ impl WordOp {
         matches!(self, WordOp::LoadBe | WordOp::StoreBe | WordOp::StrLoadBe)
     }
 
-    /// Whether it writes the window (through a `&mut Bytes`) rather than reading it.
+    /// Whether it writes the window (through a `&mut Slice u8`) rather than reading it.
     pub fn stores(self) -> bool {
         matches!(self, WordOp::StoreBe | WordOp::StoreLe)
     }
 
-    /// Whether it reads a `Str` rather than a `&Bytes` view.
+    /// Whether it reads a `Str` rather than a `u8` view.
     pub fn on_str(self) -> bool {
         matches!(self, WordOp::StrLoadBe | WordOp::StrLoadLe)
     }
@@ -1528,7 +1516,6 @@ builtin_names! {
     Prefetch => "prefetch",
     PrefetchWrite => "prefetch_write",
     SelectUnpredictable => "select_unpredictable",
-    BytesNew => "bytes_new",
     ;
     Gen(GenOp),
     Slot(SlotOp),
@@ -1790,7 +1777,7 @@ impl Builtin {
                     _ => spec.loud(),
                 }
             }
-            Builtin::Fence | Builtin::CompilerFence | Builtin::BytesNew => s(1, C::None),
+            Builtin::Fence | Builtin::CompilerFence => s(1, C::None),
             Builtin::Mutex => s(1, C::None).targs(AtMostOne).loud(),
             Builtin::Add | Builtin::Sub | Builtin::Mul => {
                 typed(Sig::of(T2, P::T, Class::Integer).lanes(), C::Panic)
@@ -1946,8 +1933,6 @@ impl Builtin {
                 | RawOp::PtrRef
                 | RawOp::PtrMut
                 | RawOp::SlicePtr
-                | RawOp::SliceBytes
-                | RawOp::SliceBytesMut
                 | RawOp::BytesStorage
                 | RawOp::PtrTagOf
                 | RawOp::PtrIsNull
@@ -1968,7 +1953,7 @@ impl Builtin {
     }
 }
 
-/// The largest `Bytes[n]` (decision 389): a frame-size bound, so a byte buffer lives in a frame.
+/// Upper bound on the number of elements of an inline array (R-Array).
 pub const BYTES_MAX: i128 = 1 << 20;
 
 /// The most bytes of a `panic_detail` the root's halt copies: a bound on the halt's text, which

@@ -9,7 +9,7 @@ use ast::{Edges, BoundExpr, BoundTerm, BtNamed, BtParts, NamesAny, NamesOnly};
 use ast::{NamesExcept, GroundSpec, BoundRowAtom, RowName, RowRest};
 use ast::{Ty, TyUnit, TyInt, TyBool, TyChar, TyStr, TyNever, TyNamed, TyBoxed, TyBorrow, TyRRef};
 use ast::{TyPtr, TyMem, TySlice, TyGen, TyRc, TyCont, TyQueue, TySlots, TyWaker, TyFd, TyAtomic};
-use ast::{TyMutex, TyOwner, TyFn, TyDyn, TyFixed, TyFloat, TyBytes, TySimd, TyMask};
+use ast::{TyMutex, TyOwner, TyFn, TyDyn, TyFixed, TyFloat, TySimd, TyMask};
 use ast::{TyArray, FnTy, Mutability, MShared, MMut, Len, LenLit, LenConst, LaneInt};
 use ast::{LaneFloat, RegionClass, OwnArena, OwnTracked, OwnPool, CountPlain, CountAtomic};
 use ast::{TypeParam, TypeBoundDecl, SortType, SortRegion, ReflectBound};
@@ -281,12 +281,7 @@ fn ty_inner(p: &mut Parser) -> Result<Ty, ParseError> with Alloc, Panic {
         p.expect_sym(Sym::RBracket)?;
         return Ok(TyArray(len, Box::new(ty(p)?)))
     };
-    if w == b"Bytes" {
-        if !p.eat_sym(Sym::LBracket) { return Ok(TyBytes(None)) };
-        let len = len_lit_or_const(p, "a byte length (an integer literal or a `const`)")?;
-        p.expect_sym(Sym::RBracket)?;
-        return Ok(TyBytes(Some(len)))
-    };
+    if w == b"Bytes" { return Err(p.err_str("write `Slice u8` or `Array[n] u8`")) };
     if w == b"Simd" || w == b"Mask" {
         p.expect_sym(Sym::LBracket)?;
         let len = len_lit_or_const(p, "a lane count (an integer literal or a `const`)")?;
@@ -337,10 +332,7 @@ fn ty_inner(p: &mut Parser) -> Result<Ty, ParseError> with Alloc, Panic {
         return Ok(TyPtr(r, Box::new(ty(p)?)))
     };
     if w == b"Mem" { return Ok(TyMem(bracketed_name(p)?)) };
-    if w == b"Slice" {
-        let r = bracketed_name(p)?;
-        return Ok(TySlice(r, Box::new(ty(p)?)))
-    };
+    if w == b"Slice" { return Ok(TySlice(Box::new(ty(p)?))) };
     if w == b"Gen" {
         let r = bracketed_name(p)?;
         return Ok(TyGen(r, Box::new(ty(p)?)))
@@ -644,7 +636,7 @@ pub fn has_expr_type_args(p: &Parser, bare_variant_ok: Bool) -> Bool with Panic 
                     return false
                 }
             },
-            // No type writes a literal outside `[…]` (`Simd[4] T`, `Bytes[n]`): one here is an
+            // No type writes a literal outside `[…]` (`Simd[4] T`, `Array[n] T`): one here is an
             // operand of a comparison (`x < 7, f: y > { … }`).
             IntNum(_) | IntLit(_, _) | FloatLit(_, _) | CharLit(_) | StrLit(_) => {
                 if nest == 0 && brace_depth == 0 { return false }

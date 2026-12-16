@@ -443,14 +443,14 @@ fn le4(x: u32) -> [u8; 4] {
 }
 
 fn put_u32(out: &mut Buf<u8>, x: u32) with Alloc {
-    out.extend_from_bytes(&le4(x))
+    out.extend_from_slice(&le4(x))
 }
 
 // The little-endian `u32` at `at` of `b`, which holds it.
 fn u32_at(b: &[u8], at: usize) -> u32 {
     let v = 0u32;
     for i in 0..4usize {
-        if let Some(x) = b.get(at +% 3 -% i) { v = v *% 256u32 +% x.wrap::<u32>() }
+        if let Some(x) = b.get(at +% 3 -% i).copied() { v = v *% 256u32 +% x.wrap::<u32>() }
     };
     v
 }
@@ -716,11 +716,11 @@ fn next_answer(log: &Log, op: Op, args: &[u8]) -> Option<Buf<u8>> with Fs, Alloc
     for _ in 0..done { r = refusal_end(b, r) };
     if done < refused {
         let e = refusal_end(b, r);
-        answer.extend_from_bytes(&b[(r +% 4)..e]);
+        answer.extend_from_slice(&b[(r +% 4)..e]);
         let _ = log.replayed.fetch_add(1, SeqCst);
         return Some(answer)
     };
-    answer.extend_from_bytes(&b[r..]);
+    answer.extend_from_slice(&b[r..]);
     log.at.store(off.wrap::<Int>() +% FRAME.wrap::<Int>() +% b.len().wrap::<Int>(), SeqCst);
     let _ = log.n.fetch_add(1, SeqCst);
     log.replayed.store(0, SeqCst);
@@ -748,7 +748,7 @@ fn keep(log: &Log, op: Op, args: &[u8], answer: &[u8]) with Fs, Alloc portable, 
     let at = log.at.load(SeqCst).wrap::<usize>() +% FRAME +% BODY +% args.len() +% kept;
     let rec: Buf<u8> = Buf::with_capacity(4 +% answer.len());
     put_u32(&mut rec, answer.len().wrap::<u32>());
-    rec.extend_from_bytes(answer);
+    rec.extend_from_slice(answer);
     if let Err(_) = log.file.write_all_at(rec.as_bytes(), at) {
         Panic.panic("durable: the journal could not be written")
     };
@@ -777,12 +777,12 @@ fn append(log: &Log, op: Op, args: &[u8], answer: &[u8]) with Fs, Alloc portable
     let head = crc32c(log.seed, &first);
     let off = log.at.load(SeqCst).wrap::<usize>();
     let rec: Buf<u8> = Buf::with_capacity(FRAME +% len.wrap::<usize>());
-    rec.extend_from_bytes(&first);
+    rec.extend_from_slice(&first);
     put_u32(&mut rec, head);
     put_u32(&mut rec, 0u32);
-    rec.extend_from_bytes(&id);
-    rec.extend_from_bytes(&alen);
-    rec.extend_from_bytes(args);
+    rec.extend_from_slice(&id);
+    rec.extend_from_slice(&alen);
+    rec.extend_from_slice(args);
     put_u32(&mut rec, log.refused.load(SeqCst).wrap::<u32>());
     // The refused answers `keep` wrote are read back from where this record holds them.
     let start = rec.len();
@@ -792,7 +792,7 @@ fn append(log: &Log, op: Op, args: &[u8], answer: &[u8]) with Fs, Alloc portable
         Ok(got) => if got < kept { Panic.panic("durable: the journal could not be read") },
         Err(_) => Panic.panic("durable: the journal could not be read"),
     };
-    rec.extend_from_bytes(answer);
+    rec.extend_from_slice(answer);
     let whole = rec.as_bytes();
     let s = le4(crc32c(head, &whole[FRAME..]));
     let m = rec.as_bytes_mut();

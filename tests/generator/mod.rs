@@ -392,7 +392,7 @@ enum KTy {
     /// `KE { KZero, KOne(u32) }`, a `forget` enum.
     KE,
     OptU8,
-    /// `Bytes[n]`, `n` a literal or a `usize` `const`.
+    /// `Array[n] u8`, `n` a literal or a `usize` `const`.
     Bytes,
     F32,
     F64,
@@ -402,9 +402,9 @@ enum KTy {
     ArrInt,
     /// `Array[n] KS`, an array of frozen structs.
     ArrKS,
-    /// A shared `&Bytes`, a static view (decision 8931).
+    /// A shared `&Slice u8`, a static view (decision 8931).
     View,
-    /// `KV { name: &Bytes, id: Int }`, a struct holding a view.
+    /// `KV { name: &Slice u8, id: Int }`, a struct holding a view.
     KV,
 }
 
@@ -581,8 +581,8 @@ const DECLS: &[Decl] = &[
     // and its `alloc` is `tail`, so an arena or pool can sit over it. Its clauses write the
     // fields they borrow `&mut`, so both are `mut` (R-SharedState); `buf` is lent to its region
     // and named nowhere else (R-UnsafeScope clause 10).
-    ("Fixed", &[], "handler Fixed(mut buf: Bytes[65536], mut used: usize) for Alloc { tail alloc(l: Layout) { unsafe { mem_from_ptr(bump_alloc(bytes_storage(&mut self.buf), &mut self.used, &l), l.size) } } tail free(p: Mem[_]) { discard p } tail resize(p: &mut Mem[_], l: Layout) { () } }"),
-    ("rt_alloc", &["N", "Fixed"], "fn rt_alloc[a: Signal](x: Int) -> Int within realtime { with al = Fixed(bytes_new(65536), 0usize) { let s = arena[al](); let p = alloc_ref(s, N { x: x }); a.store(\"s\"); p.x } }"),
+    ("Fixed", &[], "handler Fixed(mut buf: Array[65536] u8, mut used: usize) for Alloc { tail alloc(l: Layout) { unsafe { mem_from_ptr(bump_alloc(bytes_storage(array_view_mut(&mut self.buf)), &mut self.used, &l), l.size) } } tail free(p: Mem[_]) { discard p } tail resize(p: &mut Mem[_], l: Layout) { () } }"),
+    ("rt_alloc", &["N", "Fixed"], "fn rt_alloc[a: Signal](x: Int) -> Int within realtime { with al = Fixed(array_repeat(0u8, 65536), 0usize) { let s = arena[al](); let p = alloc_ref(s, N { x: x }); a.store(\"s\"); p.x } }"),
     ("park_twice", &["Park"], "fn park_twice[p: Park]() -> Unit { p.park(); p.park() }"),
     ("Pin", &[], "struct Pin: forget fix { n: Int }"),
     ("Fx", &[], "effect Fx { fallible op fx(x: Int) -> Int; }"),
@@ -604,7 +604,7 @@ const DECLS: &[Decl] = &[
     ("Napper", &["LPark"], "handler Napper for LPark { linear lpark() cont k { resume k(()) } }"),
     // Frames a non-tail `resume` keeps, for clauses that need one in Δ_inst (R-FrameAlloc). Its
     // clauses borrow its own storage `&mut`, so its receiver is exclusive (R-SharedState clause 8).
-    ("FrameA", &[], "handler FrameA(mut buf: Bytes[65536], mut used: usize) for Alloc { tail alloc(l: Layout) { unsafe { mem_from_ptr(bump_alloc(bytes_storage(&mut self.buf), &mut self.used, &l), l.size) } } tail free(p: Mem[_]) { discard p } tail resize(p: &mut Mem[_], l: Layout) { () } }"),
+    ("FrameA", &[], "handler FrameA(mut buf: Array[65536] u8, mut used: usize) for Alloc { tail alloc(l: Layout) { unsafe { mem_from_ptr(bump_alloc(bytes_storage(array_view_mut(&mut self.buf)), &mut self.used, &l), l.size) } } tail free(p: Mem[_]) { discard p } tail resize(p: &mut Mem[_], l: Layout) { () } }"),
     ("Kick", &[], "effect Kick { tail op kick() -> Unit; }"),
     ("DK", &["Kick"], "struct DK: destruct {} drop[p: Kick] { event(\"glue\"); p.kick() }"),
     ("Die", &[], "effect Die { terminal op die() -> !; }"),
@@ -690,7 +690,7 @@ const DECLS: &[Decl] = &[
                  fn lv_bump(l: Lv) -> Int { if add_proved(l.lvl, 245u8) > 250u8 { 1 } else { 0 } }"),
     ("Pk", &[], "effect Pk { tail op poke() -> Int; }"),
     ("bpeek", &[], "fn bpeek<r: region>(v: &Buf<Int>[r]) -> Int { if 50usize < v.len { buf_get<Int>(v, 50usize) } else { 0 } }"),
-    ("speek", &[], "fn speek(s: &Slice[_] Int) -> Int { if 50usize < s.len { slice_get<Int>(s, 50usize) } else { 0 } }"),
+    ("speek", &[], "fn speek(s: &Slice Int) -> Int { if 50usize < s.len { slice_get<Int>(s, 50usize) } else { 0 } }"),
     // Element borrows across `&mut` calls on their `Buf` (holes.rs `elem_borrow_write`).
     ("EP", &[], "struct EP: forget { n: Int }"),
     ("ep_pop", &["EP"], "fn ep_pop<r: region>(v: &mut Buf<EP>[r]) -> Int { match buf_pop<EP>(v) { Some(e) => e.n, None => 0 } }"),
@@ -771,7 +771,7 @@ const DECLS: &[Decl] = &[
     // Frozen types of `const` items (systems.md §12.3).
     ("KS", &[], "struct KS: forget { a: u8, f: Bool }"),
     ("KE", &[], "enum KE: forget { KZero, KOne(u32) }"),
-    ("KV", &[], "struct KV: forget copy { name: &Bytes, id: Int }"),
+    ("KV", &[], "struct KV: forget copy { name: &Slice u8, id: Int }"),
     // Floats (float.rs): a struct, an enum with float payloads, a generic effect at `f64` and
     // an effect with float op parameters and result.
     ("FP", &[], "struct FP: forget copy { x: f64, y: f32 }"),
@@ -4510,12 +4510,12 @@ const STD_IMPORTS: &[(&str, &str, &str)] = &[
     ("buf_slice_checked", "buf", "Buf::slice_checked"),
     ("buf_slice_mut", "buf", "Buf::slice_mut"),
     ("buf_slice_mut_checked", "buf", "Buf::slice_mut_checked"),
-    ("slice_get", "slice", "get"),
-    ("slice_get_checked", "slice", "get_checked"),
-    ("slice_ref", "slice", "get_ref"),
-    ("slice_ref_checked", "slice", "get_ref_checked"),
-    ("slice_ref_mut", "slice", "get_mut"),
-    ("slice_ref_mut_checked", "slice", "get_mut_checked"),
+    ("slice_get", "slice", "index"),
+    ("slice_get_checked", "slice", "index_checked"),
+    ("slice_ref", "slice", "index_ref"),
+    ("slice_ref_checked", "slice", "index_ref_checked"),
+    ("slice_ref_mut", "slice", "index_mut"),
+    ("slice_ref_mut_checked", "slice", "index_mut_checked"),
     ("slice_replace", "slice", "replace_at"),
     ("slice_replace_checked", "slice", "replace_at_checked"),
     ("slice_sub", "slice", "range"),

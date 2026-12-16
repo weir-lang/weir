@@ -4,11 +4,11 @@
 // --- shared setup ---
 effect Seed {
     tail op waker() -> Waker;
-    once op fill(w: Waker, b: &mut Bytes) -> Unit;
+    once op fill(w: Waker, b: &mut Slice u8) -> Unit;
 }
 handler H[rx: Reactor](s: Slots[Unit, once]) for Seed shared strict cross {
     tail waker() { slot_new(self.s) }
-    once fill(w: Waker, b: &mut Bytes) cont k { slot_submit[rx](self.s, w, k, op_getrandom(b)) }
+    once fill(w: Waker, b: &mut Slice u8) cont k { slot_submit[rx](self.s, w, k, op_getrandom(b)) }
     finally {
         loop {
             if slot_inflight(self.s) > 0 { let n = slot_reap[rx](self.s); () } else { break }
@@ -20,7 +20,7 @@ handler H[rx: Reactor](s: Slots[Unit, once]) for Seed shared strict cross {
 //~ ERROR R-Device @11
 fn main[rx: Reactor, al: Alloc]() -> Unit {
     with ex = H[rx](slots[al]()) {
-        let b: Bytes[8] = bytes_new(8);
-        ex.fill(ex.waker(), &mut b)
+        let b: Array[8] u8 = array_repeat(0u8, 8);
+        ex.fill(ex.waker(), array_view_mut(&mut b))
     }
 }

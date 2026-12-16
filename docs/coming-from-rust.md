@@ -27,7 +27,7 @@ fn main() -> Int {
 | `String` | `std::string::String` (`use std::string::{String};`); `string` is suggested `String` |
 | `Vec<T>` | `std::buf::Buf<T>` (`use std::buf::{Buf};`) |
 | `VecDeque<T>` | `std::deque::Deque<T>` (`use std::deque::{Deque};`) |
-| `s.to_vec()`, `Vec::from(s)` | `Buf::from_slice(&v[..])` for `copy` elements; of a byte view, `b.to_buf()` |
+| `s.to_vec()`, `Vec::from(s)` | `Buf::from_slice(&v[..])` for `copy` elements, a byte view's among them |
 | `type Id = u64;` | no type aliases: write the type, or a `struct Id: copy { v: u64 }` wrapper; `type` at an item is a parse error |
 | `rng.u64()`, `fn f64(…)` | `rng.next_u64()`, `next_f64()`: a built-in type's name cannot name a function (`S-Name`) |
 | `struct Marker;` | `struct Marker {}`: a struct with no fields keeps its braces |
@@ -232,7 +232,7 @@ fn mean_trap(a: Int, b: Int) -> Int with Panic {
 
 ## Bytes, slices and text
 
-**`&[u8]` is a byte view, and still a type of its own.** `&[u8]` (a string literal's `as_bytes()`, a `Buf<u8>`'s `as_bytes()`, a borrowed `[u8; N]`) is indexed and measured and has Rust's `[u8]` methods, which `std::bytes` writes: `b.find(p)`, `b.lines()`, `b.trim()`, `b.strip_prefix(p)`, `b.split(sep)`, `b.parse_u64()`, on a `[u8; N]`, a range `b[lo..hi]` and a `Buf<u8>` alike, and a `Buf<u8>`'s `&v[a..b]` goes wherever a `&[u8]` is taken. Where a name means a slice's method in Rust, it means that here: `b.contains(&x)` is the element test, which a byte view does not have yet (`b.find_byte(x).is_some()`; the subsequence search is the function `std::bytes::contains(b, p)`), and `b.get(i)` answers the byte, an `Option<u8>`. What is not yet true: a byte view is not iterated (`for x in b` and `b.iter()` are errors: index it, or pull `b.lines()` or `b.split(sep)`), and it is no `&Slice<u8>`, so a function or impl over `&[T]` does not take one and `Buf::from_slice(b)` is ``error[W-Type]``, whose message names `b.to_buf()`; `==` keeps the two apart too ("`==` compares two values of one type"), so a `Buf<u8>` is compared with a byte view as `v.as_bytes() == b`, not `&v[..] == b`. Every other `&[T]` (`&[i32]`, `&[(u8, u8)]`, `&[Str]` for Rust's `&[&str]`) is Rust's slice: `for x in xs` yields `&T`, and `xs[i]` and `xs.len()` work. `&Slice<T>`, which `&v[..]` or `&v[a..b]` of a `Buf<T>` gives, is what `for` iterates once it is bound (`let s = &v[a..b]; for x in s`) or received as a parameter; written in the `for` header itself, `for x in &v[..]` is ``error[S-Cap]``, whose message says to bind it. `for x in &v` iterates a whole `Buf`. A byte array `[u8; N]` is `copy`, as Rust's is `Copy` and as every array of `copy` elements: a by-value use copies its `N` bytes. Byte views compare and order bytewise, `b == b"put"` and `a.cmp(&b)`, and so do `Str`s, `"ab" != "ac"` and `"ab".cmp(&"ac") == Order::Less` (with `use std::cmp::{Order};`).
+**`&[u8]` is a slice of `u8`, as in Rust.** `&[u8]` (a string literal's `as_bytes()`, a `Buf<u8>`'s `&v[..]`, a borrowed `[u8; N]`) is the one byte view: it is indexed and measured, iterated (`for x in b` and `b.iter()` yield `&u8`), taken by any function or impl over `&[T]`, and has Rust's slice methods by Rust's meanings, `b.get(i)` an `Option<&u8>` and `b.contains(&x)` the element test, beside Rust's `[u8]` methods, which `std::bytes` writes: `b.find(p)`, `b.lines()`, `b.trim()`, `b.strip_prefix(p)`, `b.split(sep)`, `b.parse_u64()`, on a `[u8; N]`, a range `b[lo..hi]` and a `Buf<u8>` alike (the subsequence search is `b.find(p).is_some()`). `Buf::from_slice(b)` copies one, `&v[..] == b` compares a `Buf<u8>` with one, and `v.starts_with(b"GET")` works on a `Buf<u8>`. The byte operations stay specialized underneath: indexing, ranges and copies of a byte view cost what Rust's do. Every `&[T]` (`&[i32]`, `&[(u8, u8)]`, `&[Str]` for Rust's `&[&str]`) is Rust's slice: `for x in xs` yields `&T`, and `xs[i]` and `xs.len()` work. A view, which `&v[..]` or `&v[a..b]` of a `Buf<T>` gives, is what `for` iterates once it is bound (`let s = &v[a..b]; for x in s`) or received as a parameter; written in the `for` header itself, `for x in &v[..]` is ``error[S-Cap]``, whose message says to bind it. `for x in &v` iterates a whole `Buf`. A byte array `[u8; N]` is `copy`, as Rust's is `Copy` and as every array of `copy` elements: a by-value use copies its `N` bytes. Byte views compare and order bytewise, `b == b"put"` and `a.cmp(&b)`, and so do `Str`s, `"ab" != "ac"` and `"ab".cmp(&"ac") == Order::Less` (with `use std::cmp::{Order};`).
 
 ```weir
 fn sum_bytes(b: &[u8]) -> Int {
@@ -241,7 +241,7 @@ fn sum_bytes(b: &[u8]) -> Int {
     t
 }
 
-fn sum_ints(s: &Slice<Int>) -> Int {
+fn sum_ints(s: &[Int]) -> Int {
     let t = 0;
     for x in s { t = t +% *x };
     t

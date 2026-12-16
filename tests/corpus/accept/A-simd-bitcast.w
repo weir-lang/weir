@@ -8,35 +8,35 @@ fn one(ok: Bool) -> Int { if ok { 1 } else { 0 } }
 fn same(v: Simd[32] u8, src: Simd[32] u8) -> Int { one(mask_all(simd_eq(v, src))) }
 
 // Each integer lane type against the byte window at that type.
-fn ints(b: &Bytes[64], src: Simd[32] u8) -> Int {
-    one(mask_all(simd_eq(simd_bitcast<Simd[32] u8>(src), load_le<Simd[32] u8>(b, 0))))
-        +% one(mask_all(simd_eq(simd_bitcast<Simd[32] i8>(src), load_le<Simd[32] i8>(b, 0))))
-        +% one(mask_all(simd_eq(simd_bitcast<Simd[16] u16>(src), load_le<Simd[16] u16>(b, 0))))
-        +% one(mask_all(simd_eq(simd_bitcast<Simd[16] i16>(src), load_le<Simd[16] i16>(b, 0))))
-        +% one(mask_all(simd_eq(simd_bitcast<Simd[8] u32>(src), load_le<Simd[8] u32>(b, 0))))
-        +% one(mask_all(simd_eq(simd_bitcast<Simd[8] i32>(src), load_le<Simd[8] i32>(b, 0))))
-        +% one(mask_all(simd_eq(simd_bitcast<Simd[4] u64>(src), load_le<Simd[4] u64>(b, 0))))
-        +% one(mask_all(simd_eq(simd_bitcast<Simd[4] i64>(src), load_le<Simd[4] i64>(b, 0))))
-        +% one(mask_all(simd_eq(simd_bitcast<Simd[4] usize>(src), load_le<Simd[4] usize>(b, 0))))
-        +% one(mask_all(simd_eq(simd_bitcast<Simd[4] isize>(src), load_le<Simd[4] isize>(b, 0))))
+fn ints(b: &Array[64] u8, src: Simd[32] u8) -> Int {
+    one(mask_all(simd_eq(simd_bitcast<Simd[32] u8>(src), load_le<Simd[32] u8>(array_view(b), 0))))
+        +% one(mask_all(simd_eq(simd_bitcast<Simd[32] i8>(src), load_le<Simd[32] i8>(array_view(b), 0))))
+        +% one(mask_all(simd_eq(simd_bitcast<Simd[16] u16>(src), load_le<Simd[16] u16>(array_view(b), 0))))
+        +% one(mask_all(simd_eq(simd_bitcast<Simd[16] i16>(src), load_le<Simd[16] i16>(array_view(b), 0))))
+        +% one(mask_all(simd_eq(simd_bitcast<Simd[8] u32>(src), load_le<Simd[8] u32>(array_view(b), 0))))
+        +% one(mask_all(simd_eq(simd_bitcast<Simd[8] i32>(src), load_le<Simd[8] i32>(array_view(b), 0))))
+        +% one(mask_all(simd_eq(simd_bitcast<Simd[4] u64>(src), load_le<Simd[4] u64>(array_view(b), 0))))
+        +% one(mask_all(simd_eq(simd_bitcast<Simd[4] i64>(src), load_le<Simd[4] i64>(array_view(b), 0))))
+        +% one(mask_all(simd_eq(simd_bitcast<Simd[4] usize>(src), load_le<Simd[4] usize>(array_view(b), 0))))
+        +% one(mask_all(simd_eq(simd_bitcast<Simd[4] isize>(src), load_le<Simd[4] isize>(array_view(b), 0))))
 }
 
 // Each float lane's bits against the integer window at its width.
-fn floats[p: Panic](b: &Bytes[64], src: Simd[32] u8) -> Int {
+fn floats[p: Panic](b: &Array[64] u8, src: Simd[32] u8) -> Int {
     let f = simd_bitcast<Simd[8] f32>(src);
     let d = simd_bitcast<Simd[4] f64>(src);
     let ok = 0;
     let k = 0usize;
     loop {
         if k < 8usize {
-            ok = ok +% one(fto_bits(simd_lane(f, k)) == load_le<u32>[p](b, k *% 4usize));
+            ok = ok +% one(fto_bits(simd_lane(f, k)) == load_le<u32>[p](array_view(b), k *% 4usize));
             k = k +% 1usize
         } else { break }
     };
     let k = 0usize;
     loop {
         if k < 4usize {
-            ok = ok +% one(fto_bits(simd_lane(d, k)) == load_le<u64>[p](b, k *% 8usize));
+            ok = ok +% one(fto_bits(simd_lane(d, k)) == load_le<u64>[p](array_view(b), k *% 8usize));
             k = k +% 1usize
         } else { break }
     };
@@ -204,21 +204,21 @@ fn walk(src: Simd[32] u8) -> Int {
 }
 
 fn main[p: Panic]() -> Int {
-    let b: Bytes[64] = bytes_new(64);
+    let b: Array[64] u8 = array_repeat(0u8, 64);
     let src = simd_splat<Simd[32] u8>(0u8);
     let k = 0usize;
     loop {
         if k < 32usize {
             let x = wrap<usize, u8>(k *% 37usize +% 3usize);
-            byte_set[p](&mut b, k, x);
-            byte_set[p](&mut b, k +% 32usize, x);
+            byte_set[p](array_view_mut(&mut b), k, x);
+            byte_set[p](array_view_mut(&mut b), k +% 32usize, x);
             src = simd_with_lane(src, k, x);
             k = k +% 1usize
         } else { break }
     };
-    let lo = simd_bitcast<Simd[2] f64>(load_le<Simd[16] u8>(&b, 0));
-    let wide = simd_bitcast<Simd[8] u64>(load_le<Simd[64] u8>(&b, 0));
-    let sizes = one(fto_bits(simd_lane(lo, 1usize)) == load_le<u64>(&b, 8))
-        +% one(mask_all(simd_eq(wide, load_le<Simd[8] u64>(&b, 0))));
+    let lo = simd_bitcast<Simd[2] f64>(load_le<Simd[16] u8>(array_view(&b), 0));
+    let wide = simd_bitcast<Simd[8] u64>(load_le<Simd[64] u8>(array_view(&b), 0));
+    let sizes = one(fto_bits(simd_lane(lo, 1usize)) == load_le<u64>(array_view(&b), 8))
+        +% one(mask_all(simd_eq(wide, load_le<Simd[8] u64>(array_view(&b), 0))));
     ints(&b, src) +% floats[p](&b, src) +% anchors(src) +% sizes +% walk(src)
 }
