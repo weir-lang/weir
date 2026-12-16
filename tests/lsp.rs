@@ -8168,3 +8168,118 @@ fn main() -> Int with Alloc {
         Some("Box<dyn Fn(Int) -> Int> in heap")
     );
 }
+
+/// A call the check types more than once (`w.write_fmt(&f"…")`, one expression typed as its
+/// receiver's writer before its result settles) answers its last typing: completion after it
+/// offers `Result`'s members, never the writer's.
+#[test]
+fn completion_after_a_call_typed_twice_is_its_settled_type() {
+    use lsp::completion::{Checked, complete};
+    let src = "\
+use std::fs::{Fs, Dir};
+
+pub fn fmt_script(dir: &Dir, a: &[u8], b: &[u8]) -> Int with Fs, Panic {
+    let Ok(f) = dir.create(b\"out\") else { Panic.panic(\"create\") };
+    let w = f.buffered();
+    let failed = 0;
+    if w.write_fmt(&f\"{a}|{b}\").is_err() {
+        failed += 1;
+    };
+    w.close().expect(\"close\");
+    failed
+}
+
+fn main() -> Int {
+    0
+}
+";
+    let an = Analysis::load("values_twice.weir", src, &FsLoader, server_load());
+    assert!(an.report().is_ok(), "{:?}", an.program().err());
+    let call = "w.write_fmt(&f\"{a}|{b}\")";
+    assert_eq!(
+        type_of_span(&an, src, call, 0).as_deref(),
+        Some("Result<Unit, std::error::ErrorKind>")
+    );
+    let checked = Checked {
+        an: &an,
+        file: an.entry_file(),
+        watch: None,
+    };
+    let edited = src.replace(&format!("{call}.is_err()"), &format!("{call}.$0is_err()"));
+    let (buf, at) = cursor(&edited);
+    let labels: Vec<String> = complete(Some(&checked), &buf, at)
+        .into_iter()
+        .map(|i| i.label.to_string())
+        .collect();
+    for m in ["is_err", "unwrap_or", "map_err"] {
+        assert!(labels.iter().any(|l| l == m), "missing `{m}` in {labels:?}");
+    }
+    assert!(!labels.iter().any(|l| l == "write_all"), "{labels:?}");
+}
+
+/// A `for` binding hovers as what each step binds: a pattern's (`let p = __for;`, a `match` the
+/// sugar builds at the pattern's span) and a chunk loop's binder (whose first read, the loop's
+/// own `c.len()` test, is at the loop's span), never the loop's `Unit`.
+#[test]
+fn for_bindings_hover_as_their_element_over_the_protocol() {
+    let src = "\
+use std::buf::{Buf};
+
+struct Pt: copy {
+    x: Int,
+    y: Int,
+}
+
+fn main() -> Int with Alloc, Panic {
+    let s = 0;
+    let ps: Buf<Pt> = Buf::new();
+    ps.push(Pt { x: 3, y: 4 });
+    for Pt { x: px, y: py } in &ps { s += *px * *py; }
+    let ts: Buf<(Int, Int)> = Buf::new();
+    ts.push((1, 2));
+    for (l, k) in ts.iter() { s += *l + *k; }
+    let keys = [0u64, 1u64, 2u64, 3u64, 4u64, 5u64];
+    let t = 0u64;
+    for c in keys.chunks_exact(4) {
+        t +%= Simd::<u64, 4>::load(c, 0).reduce_wrapping_add();
+    }
+    s +% t.wrap::<Int>()
+}
+";
+    let mut client = LspClient::start(&NAV_CAPS);
+    let uri = "file:///tmp/weir_lsp_for_bindings.weir";
+    client.open(uri, src);
+    for (needle, want) in [
+        ("Pt { x: px", "Pt { x: px, y: py }: &Pt"),
+        ("(l, k)", "(l, k): &(Int, Int)"),
+        ("c in", "c: &Slice<u64> in heap"),
+    ] {
+        let (line, col) = needle_pos(src, needle, 0, 0);
+        let res = client.request("textDocument/hover", doc_pos(uri, line, col));
+        let shown = hover_value(&res);
+        assert!(shown.contains(want), "{needle}: {shown}");
+    }
+    assert_eq!(client.shutdown_and_exit(), 0);
+}
+
+/// A borrowed range scrutinee (`match &arr[1..]`) is the view the range makes, never the end
+/// its lowering synthesizes.
+#[test]
+fn editor_type_of_a_borrowed_range_scrutinee_is_its_view() {
+    let src = "\
+fn main() -> Int with Panic {
+    let arr = [1u32, 2, 3, 4];
+    let a = match &arr[1..] {
+        [x, ..] => *x,
+        _ => 0,
+    };
+    a.wrap::<Int>()
+}
+";
+    let an = Analysis::load("values_scrutinee.weir", src, &FsLoader, server_load());
+    assert!(an.report().is_ok(), "{:?}", an.program().err());
+    assert_eq!(
+        type_of_span(&an, src, "arr[1..]", 0).as_deref(),
+        Some("&{s[lo..hi]} Slice<u32> in heap")
+    );
+}
