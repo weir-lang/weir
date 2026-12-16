@@ -441,8 +441,8 @@ pub struct ExprTypes {
 /// receiver, whose operand is not strictly inside its span) neither claim their span nor are
 /// marked; what lowers under a claim of its own span (the sugar of a written expression, or
 /// what the sugar lowers at a span of its own, a slice pattern's length, a `let` pattern's
-/// `match`) is not marked either, nor is a chunk loop's value, whose span its binder's first
-/// read shares. A pattern, an assignment's target and a place under a borrow have no mark.
+/// `match`) is not marked either. A pattern, an assignment's target and a place under a borrow
+/// have no mark.
 #[derive(Clone, Default)]
 pub struct Values {
     base: Option<Arc<ExprTypes>>,

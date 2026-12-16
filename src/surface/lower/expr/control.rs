@@ -1162,9 +1162,7 @@ impl BodyLowerer<'_> {
             Some(entered),
             span,
         );
-        let res = self.lower_expr(&mk(ast::ExprKind::Block(whole), span), expected);
-        self.unvalued = Some(res.0.id);
-        res
+        self.lower_expr(&mk(ast::ExprKind::Block(whole), span), expected)
     }
 
     /// `lo..hi` (`lo..=hi`) as a value: `std::iter`'s `range(lo, hi)` (`range_inclusive`).

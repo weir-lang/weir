@@ -8252,7 +8252,7 @@ fn main() -> Int with Alloc, Panic {
     for (needle, want) in [
         ("Pt { x: px", "Pt { x: px, y: py }: &Pt"),
         ("(l, k)", "(l, k): &(Int, Int)"),
-        ("c in", "c: &Slice<u64> in heap"),
+        ("c in", "c: &{s[lo..hi]} Slice<u64> in heap"),
     ] {
         let (line, col) = needle_pos(src, needle, 0, 0);
         let res = client.request("textDocument/hover", doc_pos(uri, line, col));

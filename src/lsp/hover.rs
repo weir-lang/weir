@@ -146,7 +146,13 @@ fn local_type(
         }
     }
     let target = Target::Local(binder);
-    if let Some(first) = an.nav().uses(&target).next()
+    let written = |s: Span| {
+        let text = an.sources().text(s.file)?;
+        text.get(s.lo as usize..s.hi as usize)
+    };
+    // A read the sugar made of the binder sits at the sugar's span (a chunk loop's, at the loop's).
+    let read = (an.nav().uses(&target)).find(|u| written(*u) == written(binder));
+    if let Some(first) = read
         && let Some(ty) = type_at(an, first.file, first.lo, None, watch)?
     {
         return Some(Some(ty));

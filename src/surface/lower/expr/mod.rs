@@ -662,9 +662,6 @@ pub struct BodyLowerer<'a> {
     /// The span of the innermost surface expression being lowered that is not an adapter
     /// (`nested`): an expression lowered at that span is the lowering's own, never its value.
     claim: Option<Span>,
-    /// A result `valued` leaves unmarked: a chunk loop's, whose span its binder's first read
-    /// (the synthesized `var.len()`) shares, so a hover on the binder answers the view built first.
-    unvalued: Option<ExprId>,
     per: PerExpr,
     /// Every `let` name `finalize_block_ast` has passed, in order.
     fin_lets: Vec<String>,
@@ -761,7 +758,6 @@ impl<'a> BodyLowerer<'a> {
             expr_itys: Vec::new(),
             values: Bits::default(),
             claim: None,
-            unvalued: None,
             per: PerExpr::default(),
             fin_lets: Vec::new(),
             literal_lets: HashSet::new(),
@@ -1716,8 +1712,7 @@ impl<'a> BodyLowerer<'a> {
     }
 
     /// `f`, the lowering of `e`, which claims `e`'s span and marks its result the value there
-    /// (`surface::Values`) unless `e` is synthesized, an enclosing lowering claims that span, or
-    /// the result is `unvalued`.
+    /// (`surface::Values`) unless `e` is synthesized or an enclosing lowering claims that span.
     fn valued(&mut self, e: &ast::Expr, f: impl FnOnce(&mut Self) -> (Expr, ITy)) -> (Expr, ITy) {
         let adapter = synthesized(e);
         let enclosing = self.claim;
@@ -1726,8 +1721,7 @@ impl<'a> BodyLowerer<'a> {
         }
         let res = f(self);
         self.claim = enclosing;
-        let unvalued = self.unvalued.take() == Some(res.0.id);
-        if !adapter && !unvalued && enclosing != Some(e.span) && res.0.id.item == self.item_id {
+        if !adapter && enclosing != Some(e.span) && res.0.id.item == self.item_id {
             self.values.insert(res.0.id.local);
         }
         res
