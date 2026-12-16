@@ -2,7 +2,7 @@
 
 use super::carrier::{ChargedBy, Extent, Held};
 use super::edges::OWNER_UNSEEN;
-use super::loanstate::LoanPlace;
+use super::loanstate::{LoanPlace, Receiver};
 use super::places::{Landing, RegionStore};
 
 use super::carrier::{Handed, Run};
@@ -4241,11 +4241,23 @@ impl<'p> Checker<'p> {
                 u.handed_back |= footed && back.get(i).is_some_and(|&b| b);
             }
         }
-        // A method's receiver is named as such in reports (`arg_name`).
+        // A method's receiver is named as such in reports (`arg_name`), and where the call is
+        // written `x.m(…)`, the borrows lending it by that call (`Receiver`).
         if let (Some(a), Some(p)) = (args.first(), f.params.first())
             && p.name == crate::syntax::SELF_PARAM
         {
             ctx.call_args.entry(a.id).or_default().receiver = true;
+            if (a.span.file, a.span.item, a.span.lo) == (span.file, span.item, span.lo)
+                && a.span.hi < span.hi
+            {
+                let recv = Receiver {
+                    call: span,
+                    recv: a.span,
+                };
+                for id in loans::receiver_spine(a) {
+                    self.receivers.insert(id, recv);
+                }
+            }
         }
         // The callee's declared entry and result facts (R-EntryFact, R-EnsureFact).
         let requires = f.requires;
@@ -4515,7 +4527,8 @@ impl<'p> Checker<'p> {
                             set.insert(e);
                             let excl = mutability == Mutability::Mut;
                             let shown: Vec<String> = args.iter().map(print::expr).collect();
-                            let what = format!("{callee}({})", shown.join(", "));
+                            let elaborated = format!("{callee}({})", shown.join(", "));
+                            let what = crate::syntax::written(span, &elaborated);
                             let l = self.element_loan(ctx, flow, e, excl, what, span);
                             lent_loan = l;
                             set.extend(l);

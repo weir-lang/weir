@@ -548,6 +548,17 @@ pub(super) fn lower_const_item(
                 }
             }
         }
+        // A name a default cannot reach is another field, or the struct's type parameter.
+        Some(ast::LiftedFrom::Default) => {
+            let hint = "; a field's default is a `const`, read at module scope: it may name the \
+                        `const`s, functions and types of the struct's module, not another field \
+                        or a type parameter";
+            for e in env.report.since_mut(reported) {
+                if e.rule == SRule::Name {
+                    e.msg.push_str(hint);
+                }
+            }
+        }
         Some(ast::LiftedFrom::Fact { unreachable }) => {
             for e in env.report.since_mut(reported) {
                 if e.rule == SRule::Name && unreachable.contains(&e.span) {

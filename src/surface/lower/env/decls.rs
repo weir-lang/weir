@@ -66,6 +66,9 @@ pub struct Decls {
     /// Enum core_name -> the indices of its well-formed conversion variants (`from V(X)`), which
     /// `?` wraps an `X` error by (surface.md §5).
     conversions: Table<Vec<usize>>,
+    /// Struct core_name -> each defaulted field's name with its default's `const` (Core W
+    /// name), in declaration order: what a literal not giving the field reads (surface.md §3).
+    field_defaults: Table<Arc<[(String, String)]>>,
     fns: Table<Arc<FnSig>>,
     externs: Table<Arc<ExternDecl>>,
     /// Each `#[builtin] pub fn` by Core W name: the built-in a call resolving to it is
@@ -124,6 +127,7 @@ impl Default for Decls {
             variant_names: Layered::default(),
             variant_cores: Layered::default(),
             conversions: Layered::default(),
+            field_defaults: Layered::default(),
             fns: Layered::default(),
             externs: Layered::default(),
             builtin_fns: Layered::default(),
@@ -164,6 +168,7 @@ impl Decls {
             variant_names: self.variant_names.freeze(),
             variant_cores: self.variant_cores.freeze(),
             conversions: self.conversions.freeze(),
+            field_defaults: self.field_defaults.freeze(),
             fns: self.fns.freeze(),
             externs: self.externs.freeze(),
             builtin_fns: self.builtin_fns.freeze(),
@@ -262,6 +267,10 @@ impl Decls {
 
     pub fn set_conversions(&mut self, en: String, variants: Vec<usize>) {
         self.conversions.insert(en, variants);
+    }
+
+    pub fn set_field_defaults(&mut self, strukt: String, defaults: Vec<(String, String)>) {
+        self.field_defaults.insert(strukt, defaults.into());
     }
 
     pub fn declare_fn(&mut self, name: String, sig: Arc<FnSig>) {
@@ -579,6 +588,11 @@ impl Decls {
     pub fn variant_name(&self, core: &str) -> Option<&str> {
         let (en, i) = self.variants.get(core)?;
         self.variant_names.get(en)?.get(*i).map(String::as_str)
+    }
+
+    /// Struct `strukt`'s defaulted fields, each with its default's `const`.
+    pub fn field_defaults(&self, strukt: &str) -> Option<Arc<[(String, String)]>> {
+        self.field_defaults.get(strukt).cloned()
     }
 
     #[inline]

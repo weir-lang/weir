@@ -204,7 +204,7 @@ impl BodyLowerer<'_> {
 
         let inst =
             self.instantiate_nominal(&sname, &sd.tparams, targs, placed_region, span, expected);
-        let mut core_fields = Vec::new();
+        let mut core_fields = Vec::with_capacity(sd.fields.len());
         let field_ix = first_index(&sd.fields, |p| &p.name);
         for fi in fields {
             let fdecl = field_ix.get(fi.name.name.as_str()).map(|&i| &sd.fields[i]);
@@ -249,6 +249,23 @@ impl BodyLowerer<'_> {
                 span: fi.name.span,
                 value: val_expr,
             });
+        }
+        // Each defaulted field the literal does not give reads its default's `const`, after the
+        // fields given (surface.md §3); a field given is never replaced.
+        if let Some(defaults) = self.env.decls.field_defaults(&sname) {
+            for (name, core) in defaults.iter() {
+                if fields.iter().any(|fi| fi.name.name == *name) {
+                    continue;
+                }
+                // A lifted constant already has its declared field type. It cannot depend on
+                // a type parameter, so filling it contributes no inference constraints.
+                let (value, _) = self.lower_const_use(core, ident.span, None);
+                core_fields.push(FieldInit {
+                    name: name.clone(),
+                    span: ident.span,
+                    value,
+                });
+            }
         }
 
         let resolved_ty = self.infer.resolve(&inst.ty);

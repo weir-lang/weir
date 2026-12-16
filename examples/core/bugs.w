@@ -252,8 +252,8 @@ fn main[a: Alloc, fr: Free, pn: Panic, re: Reactor, sy: Sys, th: Threads]() -> U
 //>    |           ^^^^^^^^
 //>    = its copies would be writers of the same storage
 //>
-//> error[R-Loan]: `lo` holds the exclusive loan `buf_slice_mut(&mut v, 0, 3)`, ended by
-//>                `buf_slice_mut(&mut v, 2, 4)`
+//> error[R-Loan]: `lo` holds the exclusive loan `buf_slice_mut<Int>(&mut v, 0, 3)`, ended by
+//>                `buf_slice_mut<Int>(&mut v, 2, 4)`
 //>    --> examples/core/bugs.w:127:44
 //>     |
 //> 127 |             ns.fork(|| -> Unit { fill_view(lo) });
@@ -270,8 +270,8 @@ fn main[a: Alloc, fr: Free, pn: Panic, re: Reactor, sy: Sys, th: Threads]() -> U
 //> 125 |         let hi = buf_slice_mut<Int>(&mut v, 2, 4);
 //>     |                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 //>
-//> error[R-Loan]: `hi` holds the exclusive loan `buf_slice_mut(&mut v, 2, 4)`, ended by handing on the
-//>                closure of argument 1, which writes it
+//> error[R-Loan]: `hi` holds the exclusive loan `buf_slice_mut<Int>(&mut v, 2, 4)`, ended by handing on
+//>                the closure of argument 1, which writes it
 //>    --> examples/core/bugs.w:128:44
 //>     |
 //> 128 |             ns.fork(|| -> Unit { fill_view(hi) })

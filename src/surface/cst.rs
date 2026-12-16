@@ -142,6 +142,8 @@ pub enum SyntaxKind {
     ExprBinary,
     /// `a..b` or `a..=b`, a range value.
     ExprRange,
+    /// `a ?? b`: the payload of an `Option`, else `b`.
+    ExprCoalesce,
     ExprTry,
     ExprIndex,
     IndexArg,

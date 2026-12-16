@@ -60,6 +60,7 @@ fn param(name: &str, t: ast::Ty) -> ast::Param {
         out: false,
         mutable: false,
         public: false,
+        default: None,
         span: sp(1, 2),
     }
 }

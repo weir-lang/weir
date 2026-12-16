@@ -869,10 +869,29 @@ fn lower_set(
     for c in &d.consts {
         // A fact's lifted `const` is typed by its initialiser when lowered, and no expression
         // names it.
+        let reported = env.report.mark();
         let ty = match &c.ast.ty {
             Some(t) => lower_ty(&mut env, t, TyScope::new(&TpNames::default())),
             None => Ty::Error,
         };
+        // A field's default has the field's type, whose lowering in the struct reported what
+        // this one would again (surface.md §3).
+        if matches!(&c.ast.lifted, Some(l) if l.from == ast::LiftedFrom::Default) {
+            env.report.drop_repeats_since(reported);
+            // W-Const offers a function named as the `const`, lowercased, to build a value
+            // that is not frozen: `default__S__0f` offers `default_s_f`.
+            let lower = c.cname.to_lowercase();
+            if lower != c.cname {
+                let offered = c
+                    .ast
+                    .name
+                    .name
+                    .to_lowercase()
+                    .replace("__0", "_")
+                    .replace("__", "_");
+                env.records.len_const(lower, offered);
+            }
+        }
         env.decls.declare_const(c.cname.clone(), ty);
         if let Some(l) = &c.ast.lifted {
             env.records.len_const(c.cname.clone(), l.shown.clone());

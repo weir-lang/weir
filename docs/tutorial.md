@@ -231,6 +231,30 @@ trace: not a square
 
 `e` is moved or borrowed as a `match` on it would be, whichever way the test goes: `Shape` is `copy` here, and a value that is not is tested through a borrow, `if let Rect(w, _) = &s`, when it is needed afterwards.
 
+A field may have a default, written after its type. A literal that leaves the field out takes the default, and one that gives the field takes what it gives; a field without a default is still given in every literal.
+
+```weir
+struct Retry: copy {
+    times: Int = 3,
+    backoff_ms: Int = 100,
+    label: Str = "fetch",
+}
+
+fn main() -> Int with Panic {
+    let plain = Retry {};
+    let patient = Retry { times: 10 };
+    event(plain.label);
+    plain.times * patient.backoff_ms + patient.times
+}
+```
+
+```text
+outcome: value 310
+trace: fetch
+```
+
+A default is a constant: it is computed once, as the program compiles, in the struct's own module, so it may call that module's functions (`times: Int = limit(2)`) but holds nothing that allocates (`Box`, `String`), and `Retry {}` copies the computed values. It changes nothing about who may build the struct: in another module a literal still needs every field `pub` (lesson 18).
+
 ## 3. Effects and handlers
 
 An `effect` declares operations; a `handler` implements them. A function lists the effects it needs after `with`; that list is its *row*. `with H { … }` installs handler `H` for the block, and every operation inside binds to the innermost handler of its effect. `Alloc` is chosen by region instead: a value goes to the innermost allocator serving the region its type names (lesson 13).
@@ -414,6 +438,8 @@ trace: both ages are valid, an age is too large
 `Catch` is written out here to show what a handler is; std has one for every error type that borrows nothing. With `use std::result::{catch};`, `catch(|| check_both(30, 200))` runs the closure with a `Throw<AgeError>` and answers the same `Result<Unit, AgeError>`. Its handler is `shared`, one whose clauses may be entered from more than one thread (lesson 14), so the closure may also perform on a handler such as `Fs`, whose waits may move the task to another thread: the row that carries the `Throw<E>` there declares it `Throw<E> portable`, usable from whichever thread the task is on (lesson 15). A handler of your own in that place is declared `shared` too (`handler Catch: shared for Throw<AgeError> -> …`).
 
 In a function whose result type is a `Result`, `?` returns the `Err` instead of throwing it, as in Rust: `fn both(a: Int, b: Int) -> Result<Unit, AgeError> { parse_age(a)?; parse_age(b)?; Ok(()) }` needs no `Throw<AgeError>`, and its caller matches on what it returns. The result type decides, never which handlers are in scope, so a reader sees from the signature which one a `?` does. The early return is an error exit: what needs destroying is destroyed, and a linear value whose type names a canonical abort consumer (lesson 8) is consumed by it, as on an abort.
+
+An `Option` has no error to pass on, and in a function that does not return an `Option`, its empty case usually has an answer of its own: `o ?? d` gives `o`'s value, or `d` when `o` is `None`. `d` is evaluated only then, and it may leave instead of giving a value: `let age = known ?? return Err(Negative);`, or `?? continue` in a loop. A missing value with no sensible default stays an error to report, `o.ok_or(e)?`.
 
 Where an `Err` can only mean a bug, `parse_age(n).expect("a checked age")` answers the value and panics on an `Err`, with `Panic` in the row. As in Rust, the halt shows the error after the message, by its `Debug` text: `a checked age: TooOld`. So the error type needs a `Debug` impl, which `use std::debug::{Debug, DeriveDebug};` and `impl Debug for AgeError = DeriveDebug;` give it; without one the call is ``error[R-Canon]: no canonical handler of `std::debug::Debug<AgeError>` serves …``. `unwrap()` says ``called `Result::unwrap()` on an `Err` value: TooOld``.
 
@@ -1478,7 +1504,7 @@ error[R-Invariant]: this write may break `Span`'s invariant `lo <= hi`
    = the facts here do not entail it
 ```
 
-`&v[lo..hi]` is a view `&[T]` of elements `lo` to `hi`, as in Rust. Its bounds need a proof like an index: `hi <= v.len()`. `&v[i]` is a reference into the buffer, so the buffer cannot grow while that reference is live.
+`&v[lo..hi]` is a view `&[T]` of elements `lo` to `hi`, as in Rust. Its bounds need a proof like an index: `hi <= v.len()`. Where a `&[T]` is expected, `&v` alone is the whole view, as `&Vec<T>` is in Rust, with no bound to prove (`&mut v` for a `&mut [T]`; a `b: &Buf<T>` passes as it is). `&v[i]` is a reference into the buffer, so the buffer cannot grow while that reference is live.
 
 ```weir
 use std::buf::{Buf};
@@ -1669,7 +1695,7 @@ fn find16(s: &[u8], b: u8) -> Option<usize> {
 fn main() -> Int with Alloc {
     let bytes: Buf<u8> = Buf::with_capacity(16);
     for i in 0..16 { bytes.push(i *% 7 & 15) };
-    let at = find16(&bytes[..], 5).map(|k| k.sat::<Int>()).unwrap_or(-1);
+    let at = find16(&bytes, 5).map(|k| k.sat::<Int>()) ?? -1;
     let v = Simd::<f64, 4>::splat(0.5) * Simd::splat(3.0);
     let total = v.reduce_add();
     at *% 100 +% total.sat::<Int>()
@@ -1694,7 +1720,7 @@ fn find16(s: &[u8], b: u8) -> Option<usize> {
 fn main() -> Int with Alloc {
     let bytes: Buf<u8> = Buf::with_capacity(16);
     for i in 0..16 { bytes.push(i *% 7 & 15) };
-    let at = find16(&bytes[..], 5).map(|k| k.sat::<Int>()).unwrap_or(-1);
+    let at = find16(&bytes, 5).map(|k| k.sat::<Int>()) ?? -1;
     let v = Simd::<f64, 4>::splat(0.5) * Simd::splat(3.0);
     let total = v.reduce_add();
     at *% 100 +% total.sat::<Int>()
@@ -2053,8 +2079,7 @@ fn main() -> Int with Alloc, Panic, Reactor, Sys, Threads {
 ```
 
 ```text
-error[R-Loan]: `q0` holds the exclusive loan `Buf::slice_mut(&mut *v, 0usize, 4usize)`, ended by
-               `Buf::slice_mut(&mut *v, 3usize, 8usize)`
+error[R-Loan]: `q0` holds the exclusive loan `&mut v[0..4]`, ended by `&mut v[3..8]`
   --> main.weir:14:26
    |
 14 |         fork(|| { square(q0) });
@@ -2071,8 +2096,8 @@ note: and ended here
 10 |     let q1 = &mut v[3..8];
    |              ^^^^^^^^^^^^
 
-error[R-Loan]: `q1` holds the exclusive loan `Buf::slice_mut(&mut *v, 3usize, 8usize)`, ended by
-               handing on the closure of argument 1, which writes it
+error[R-Loan]: `q1` holds the exclusive loan `&mut v[3..8]`, ended by handing on the closure of
+               argument 1, which writes it
   --> main.weir:15:26
    |
 15 |         fork(|| { square(q1) });
@@ -2791,7 +2816,7 @@ fn main() -> usize with Alloc {
     s.push(String::from_str("first"));
     s.push(String::from_str("second"));
     s.push(String::from_str("third"));
-    s.pop().map(|top| top.byte_len()).unwrap_or(0)
+    s.pop().map(|top| top.byte_len()) ?? 0
 }
 ```
 
@@ -4128,7 +4153,7 @@ A slice crosses as C passes one, its address then its length, so a C function wh
 
 ```weir
 extern "C" fn c_strnlen(s: &[u8]) -> usize link "strnlen" {
-    s.find_byte(0).unwrap_or(s.len())
+    s.find_byte(0) ?? s.len()
 }
 
 fn main() -> usize {
@@ -4449,7 +4474,7 @@ fn route(b: &[u8], lo: usize, hi: usize) -> Route with Panic {
     if hi - lo == 1 {
         Hello
     } else if starts_at(b, lo, hi, "/len/") {
-        decimal(b, lo + 5, hi).map(|n| Len(n)).unwrap_or(NotFound)
+        decimal(b, lo + 5, hi).map(|n| Len(n)) ?? NotFound
     } else {
         NotFound
     }
@@ -4827,7 +4852,7 @@ fn main() -> Int with Alloc, Panic {
             },
         }
     };
-    let corner = visits.get(&Pos { x: 0, y: 0 }).copied().unwrap_or(0);
+    let corner = visits.get(&Pos { x: 0, y: 0 }).copied() ?? 0;
     visits.len().wrap::<Int>() * 10 + corner
 }
 ```
@@ -5012,7 +5037,7 @@ fn main() with Alloc, Stdout, Panic {
         event("body");
         start.elapsed()
     });
-    println(&f"the body took {took}, {took.as_nanos()} ns");
+    println(f"the body took {took}, {took.as_nanos()} ns");
 }
 ```
 
@@ -5048,7 +5073,7 @@ fn takes_once() with Free, Panic {
 fn main() -> Int with Free, Panic {
     takes_once();
     let slot: Option<Int> = None;
-    assert_eq(slot.unwrap_or(1) + 1, 3);
+    assert_eq((slot ?? 1) + 1, 3);
     0
 }
 ```
@@ -5278,10 +5303,10 @@ A world deadlocks the same way when every task left waits on a key no task will 
 Text is bytes until it is validated. `std::string::String` is an owned, growable string whose bytes are always UTF-8: `String::from_str` copies a literal (a literal may hold any character, or `\u{20AC}`), `push` appends one `char` (a `char` is never a surrogate, so it always encodes), and `from_utf8_bytes` copies bytes only once they validate. Lengths say their unit, `byte_len()` and `char_count()`, and there is no index that could cut a character in half: `get(lo, hi)` answers `None` unless both ends fall between code points. Formatting appends to a string you own: `push_fmt(&x)` runs `x`'s `Display` impl into the string, whose growth is the `Alloc` in your row, and nothing allocates behind your back. The root's `Stdout` prints; `weir run` shows what was printed before the outcome:
 
 ```weir
-use std::string::{println};
+use std::string::{String, println};
 
 fn main() -> Int with Alloc, Stdout {
-    let s = f"naïve {42} + {7:03}";
+    let s = String::from_fmt(f"naïve {42} + {7:03}");
     s.push('€');
     s.println();
     println(&s.char_count());
@@ -5296,9 +5321,9 @@ outcome: value 18
 trace: 
 ```
 
-`f"naïve {42} + {7:03}"` is an interpolated literal: a fresh `String` holding the text, with each `{…}` hole's value written by its `Display` impl, so it needs the same `Alloc` (a borrowed `&f"…"` needs none, below; `{{` and `}}` write a brace). A hole may end in a format specification, Rust's: `{7:03}` pads with zeros to three digits, `{n:>8}` aligns right in eight characters, `{b:02x}` writes hexadecimal, `{x:?}` writes the value's `Debug` text. The string holds 15 characters in 18 bytes: `ï` takes two and `€` three. `println(&x)` formats into a window on the stack and writes it, so its row needs only `Stdout`; `s.println()` writes the bytes it already has. A `String` is `Display` itself, so a `{s}` hole takes one.
+`f"naïve {42} + {7:03}"` is an interpolated literal: its text, with each `{…}` hole's value written by its `Display` impl when a sink formats it (`{{` and `}}` write a brace), and `String::from_fmt` is the sink that keeps the text as a new `String`, so it needs the same `Alloc` (a literal printed straight away needs none, below). A hole may end in a format specification, Rust's: `{7:03}` pads with zeros to three digits, `{n:>8}` aligns right in eight characters, `{b:02x}` writes hexadecimal, `{x:?}` writes the value's `Debug` text. The string holds 15 characters in 18 bytes: `ï` takes two and `€` three. `println(&x)` formats into a window on the stack and writes it, so its row needs only `Stdout`; `s.println()` writes the bytes it already has. A `String` is `Display` itself, so a `{s}` hole takes one.
 
-`Display` is how a type of yours prints. Its `fmt(&self) with Fmt` writes text by the effect `Fmt` (`put_str`, `put_char`, a field's own `fmt()`) and does nothing else: the handler around it, the *sink*, decides where the text goes, a string, standard output or a file's buffer. Borrowed, `&f"…"` is a literal's text without the `String`: its holes are evaluated where it is written, and the text is formatted straight into the sink, so this program allocates nothing:
+`Display` is how a type of yours prints. Its `fmt(&self) with Fmt` writes text by the effect `Fmt` (`put_str`, `put_char`, a field's own `fmt()`) and does nothing else: the handler around it, the *sink*, decides where the text goes, a string, standard output or a file's buffer. An `f"…"` is a borrowed `Display` value, no `String`: its holes are evaluated where it is written, once, and the text is formatted straight into the sink, so this program allocates nothing:
 
 ```weir
 use std::string::{Display, Fmt, println, put_str};
@@ -5321,7 +5346,7 @@ impl Display for Point {
 fn main() -> Int with Stdout {
     let p = Point { x: 3, y: -4 };
     println(&p);
-    println(&f"p = {p}, twice: {p.x *% 2}");
+    println(f"p = {p}, twice: {p.x *% 2}");
     0
 }
 ```
@@ -5338,13 +5363,15 @@ Because `fmt` can do nothing but write text, a sink may run it twice: `push_fmt`
 Floats format to the shortest digits that read back as the value, laid out as `weir run` prints a float outcome; a precision, `{x:.2}`, rounds to that many fraction digits instead, and `{x:e}` writes an exponent:
 
 ```weir
-fn main() -> Int with Alloc, Stdout {
+use std::string::{println};
+
+fn main() -> Int with Stdout {
     let name = "widgets";
     let count = 3;
     let ratio = 0.1 + 0.2;
-    f"{name}: {count} ({ratio})".println();
-    f"ratio {ratio:.2}, {ratio:.3e}".println();
-    f"{1e16} {1.5e-7} {-0.0} {2.5f32}".println();
+    println(f"{name}: {count} ({ratio})");
+    println(f"ratio {ratio:.2}, {ratio:.3e}");
+    println(f"{1e16} {1.5e-7} {-0.0} {2.5f32}");
     0
 }
 ```
@@ -5798,7 +5825,7 @@ fn main() -> ExitCode with Sys, Env, Alloc, Stdout, Stderr {
                 let Some(p) = arg(i) else { continue };
                 match lines(&d, &p[..]) {
                     Ok(k) => {
-                        print(&f"{k} ");
+                        print(f"{k} ");
                         Stdout.write_bytes(&p[..]);
                         Stdout.write("\n")
                     },
@@ -6172,7 +6199,7 @@ pub fn open_log(dir: &Dir) -> Result<Writer, ErrorKind> with Fs {
 // Replays the committed records in `dir`, or the error that stopped it.
 pub fn recover(dir: &Dir) -> Result<Store, ErrorKind> with Fs, Alloc portable {
     let n = match dir.read_all(b"index") {
-        Ok(b) => b.as_bytes().get(0).copied().unwrap_or(0).wrap::<usize>(),
+        Ok(b) => (b.as_bytes().get(0).copied() ?? 0).wrap::<usize>(),
         // No index: nothing was ever committed.
         Err(NotFound) => 0,
         Err(e) => return Err(e),
@@ -6180,7 +6207,7 @@ pub fn recover(dir: &Dir) -> Result<Store, ErrorKind> with Fs, Alloc portable {
     let s = Store { n: n, vals: [0u8; 16] };
     match dir.read_all(b"log") {
         Ok(b) => {
-            let r: &[u8] = &b[..];
+            let r: &[u8] = &b;
             if r.len() < n *% 2 { return Err(ErrorKind::Uncategorized(CORRUPT)) };
             for i in 0..n {
                 let Some(k) = r.get(i *% 2).copied() else { continue };
@@ -6219,7 +6246,7 @@ pub fn put(s: &mut Store, log: &Writer, dir: &Dir, k: u8, v: u8) -> Result<Unit,
 
 // The value under `k`, 0 if it was never put.
 pub fn get(s: &Store, k: u8) -> u8 {
-    s.vals.get(k.wrap::<usize>()).copied().unwrap_or(0)
+    s.vals.get(k.wrap::<usize>()).copied() ?? 0
 }
 
 // How many puts the store holds.

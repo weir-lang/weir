@@ -38,11 +38,18 @@ pub(super) fn lower_struct_decl(env: &mut Env, d: &Decl<'_, ast::Struct>) -> Str
             .unwrap_or_else(|| env.scope.mangle(d.file, &oa.name))
     });
     let mut fields = Vec::new();
+    let mut defaults = Vec::new();
     for f in &s.fields {
         let fty = match &f.ty {
             Some(t) => lower_ty(env, t, TyScope::new(&tps).in_field()),
             None => Ty::Error,
         };
+        // `f: τ = e`: its lifted `const`, an item of the struct's module (surface.md §3).
+        if let Some(c) = &f.default {
+            let core = (env.lookup_in_file(d.file, c))
+                .unwrap_or_else(|| env.scope.mangle(d.file, &c.name));
+            defaults.push((f.name.name.clone(), core));
+        }
         env.nav.record_decl(
             Target::Field(d.cname.clone(), f.name.name.clone()),
             f.name.span,
@@ -58,6 +65,9 @@ pub(super) fn lower_struct_decl(env: &mut Env, d: &Decl<'_, ast::Struct>) -> Str
             span: f.span,
             ty_span: f.ty.as_ref().map_or(f.span, |t| t.span),
         });
+    }
+    if !defaults.is_empty() {
+        env.decls.set_field_defaults(d.cname.clone(), defaults);
     }
     if let Some(drop) = &s.drop {
         let mut taken: HashSet<String> = tps.iter().cloned().collect();

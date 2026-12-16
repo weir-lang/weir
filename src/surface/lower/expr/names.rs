@@ -126,6 +126,7 @@ impl<'a> BodyLowerer<'a> {
                     out: false,
                     mutable: false,
                     public: false,
+                    default: None,
                     span: id.span,
                 })
                 .collect();

@@ -4,14 +4,15 @@
 //! in the string's region (it may grow), printing for `Stdout` or `Stderr`; formatting asks for
 //! nothing, and nothing here panics.
 //!
-//! An `f"…"` literal makes a new `String`, so it needs `Alloc`, and lengths say their unit: the
-//! text below is 8 characters in 11 bytes:
+//! An `f"…"` literal is a [`Display`] value a sink formats, `println(f"…")`, so it needs no
+//! `Alloc`; [`String::from_fmt`] keeps its text as a new `String`, which does. Lengths say their
+//! unit: the text below is 8 characters in 11 bytes:
 //!
 //! ```weir
-//! use std::string::{println};
+//! use std::string::{String, println};
 //!
 //! fn main() with Alloc, Stdout {
-//!     let s = f"café {42}";
+//!     let s = String::from_fmt(f"café {42}");
 //!     s.push('€');
 //!     s.println();
 //!     println(&s.char_count());
@@ -490,6 +491,34 @@ impl<r> String in r {
         String { bytes: Buf::with_capacity(n) }
     }
 
+    /// `x`'s text as its [`Display`] impl formats it, as an owned string: what keeps an
+    /// `f"…"`, which is formatted only by a sink, as a value (`String::from_fmt(f"{n} items")`).
+    /// `push_fmt` measures the text and, unless it is empty, formats it again into the reserved
+    /// space. The literal evaluates its holes once, not once per pass.
+    ///
+    /// ```weir
+    /// use std::string::{String, println};
+    ///
+    /// fn main() with Alloc, Stdout {
+    ///     let n = 3;
+    ///     let s = String::from_fmt(f"{n} items");
+    ///     n = 4;
+    ///     s.push('!');
+    ///     println(f"{s} then {n}");
+    ///     println(&s.byte_len());
+    /// }
+    ///
+    /// //> 3 items! then 4
+    /// //> 8
+    /// //> outcome: value ()
+    /// //> trace:
+    /// ```
+    pub fn from_fmt<T: Display>(x: &T) -> String in r with Alloc in r {
+        let out: String in r = String::new();
+        out.push_fmt(x);
+        out
+    }
+
     /// A copy of the literal `s`.
     pub fn from_str(s: Str) -> String in r with Alloc in r {
         let out: String in r = String::with_capacity(s.len());
@@ -589,7 +618,7 @@ impl<r> String in r {
     /// }
     ///
     /// fn main() -> usize with Alloc {
-    ///     key().map(|k| k.len()).unwrap_or(0)
+    ///     key().map(|k| k.len()) ?? 0
     /// }
     /// ```
     pub fn as_view(&self) -> Utf8View {
@@ -821,7 +850,7 @@ impl<r> String in r {
     ///
     /// fn main() with Alloc, Stdout {
     ///     let s = String::from_str("aé€");
-    ///     for (i, c) in s.char_indices() { println(&f"{i} {c}") };
+    ///     for (i, c) in s.char_indices() { println(f"{i} {c}") };
     /// }
     ///
     /// //> 0 a
@@ -1347,7 +1376,8 @@ pub effect Fmt {
 /// another thread changes as it is formatted, as through an `Atomic`). An impl prints a field
 /// or an element by calling its `fmt()` (`for x in &self.items { x.fmt() }` under
 /// `T: Display`); `Buf<T>` has no `Display` but for `Buf<u8>`, and neither has a `&T`, so
-/// `println(&x)` of an `x: &T` is refused where `println(x)` or `&f"{x}"` prints it.
+/// `println(&x)` of an `x: &T` is refused where `println(x)` or `f"{x}"` prints it; so is
+/// `println(&f"…")`, as `f"…"` is a borrow already.
 ///
 /// ```weir
 /// use std::string::{Display, Fmt, println};
@@ -1359,14 +1389,14 @@ pub effect Fmt {
 ///
 /// impl Display for Point {
 ///     fn fmt(&self) with Fmt {
-///         (&f"({self.x}, {self.y})").fmt()
+///         f"({self.x}, {self.y})".fmt()
 ///     }
 /// }
 ///
 /// fn main() with Stdout {
 ///     let p = Point { x: 3, y: -4 };
 ///     println(&p);
-///     println(&f"p = {p}");
+///     println(f"p = {p}");
 /// }
 ///
 /// //> (3, -4)
@@ -1407,8 +1437,8 @@ pub fn put_utf8_lossy(b: &[u8]) with Fmt {
     }
 }
 
-// Decision 10449: what `&f"…"` elaborates to (surface.md §5), nested to the left.
-/// Two texts one after the other, each borrowed: `&f"a{x}b"` is
+// Decisions 10449, 14989: what `f"…"` elaborates to (surface.md §5), nested to the left.
+/// Two texts one after the other, each borrowed: `f"a{x}b"` is
 /// `&formatted_then(&formatted(&"a", &x), &"b")`. Its holes are evaluated where the literal is,
 /// once, and written when a sink formats it, so no `String` is made.
 pub struct Formatted<A, B> {
@@ -1416,7 +1446,7 @@ pub struct Formatted<A, B> {
     b: &B,
 }
 
-/// [`Formatted`]: `a`'s text, then `b`'s; what `&f"…"` makes of its first two parts.
+/// [`Formatted`]: `a`'s text, then `b`'s; what `f"…"` makes of its first two parts.
 pub fn formatted<A: Display, B: Display>(a: &A, b: &B) -> Formatted<A, B> {
     Formatted { a, b }
 }
@@ -1861,7 +1891,7 @@ pub fn print<T: Display>(x: &T) with Stdout {
 
 /// Writes `x` formatted and a newline to standard output, as [`print`] does.
 ///
-/// No `String` is made for a value or a borrowed `&f"…"`, so printing needs no `Alloc`:
+/// No `String` is made for a value or an `f"…"`, so printing needs no `Alloc`:
 ///
 /// ```weir
 /// use std::string::{print, println};
@@ -1869,7 +1899,7 @@ pub fn print<T: Display>(x: &T) with Stdout {
 /// fn main() with Stdout {
 ///     print(&"x = ");
 ///     println(&42);
-///     println(&f"{1} + {2} = {1 + 2}");
+///     println(f"{1} + {2} = {1 + 2}");
 /// }
 ///
 /// //> x = 42
@@ -2650,7 +2680,7 @@ fn shortest(mant: u64, minus: u64, plus: u64, exp: i64, inclusive: Bool, out: &m
 
 // Byte `i` of `b`, `0` past its end.
 fn digit(b: &[u8], i: usize) -> u8 {
-    b.get(i).copied().unwrap_or(48)
+    b.get(i).copied() ?? 48
 }
 
 // Writes `c` at `at` of `b`; the next position.

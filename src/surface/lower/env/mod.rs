@@ -443,9 +443,6 @@ pub enum Made {
     },
     /// A temporary `name` holding the value of the expression at `of`.
     Temp { name: String, of: Span },
-    /// The string `name` the `f"…"` literal at `literal` builds, by a `push_fmt` call at the
-    /// literal's start whose argument 2 is its text.
-    Format { name: String, literal: Span },
     /// The `formatted` or `formatted_then` call of the hole at `hole` of the `f"…"` literal at
     /// `literal`: the hole is argument 1 and the text after it argument 2 when `first`, else the
     /// text before it argument 1 and the hole argument 2.

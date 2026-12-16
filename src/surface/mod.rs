@@ -75,7 +75,7 @@ pub(crate) const IMPLICIT_STD_MODULES: &[&[&str]] = &[
     &[crate::stdlib::NAME, "tuple"],
 ];
 
-/// The std module an interpolated literal's string functions are in (decision 9276).
+/// The std module an interpolated literal's formatting functions are in (decision 9276).
 const INTERP_MODULE: &[&str] = &[crate::stdlib::NAME, "string"];
 
 /// The module of the prelude's `#[builtin]` declarations (surface.md §3), which no `use` line
@@ -1291,7 +1291,7 @@ impl StdDeclarations {
 
     /// The item whose declaration starts at `lo`, built whole as file `file`'s
     /// (`parse::build_std_item`): what the declaration passes lower of an item the reach takes.
-    pub(crate) fn build(&self, file: FileId, lo: u32) -> ast::Item {
+    pub(crate) fn build(&self, file: FileId, lo: u32) -> (ast::Item, Vec<ast::Item>) {
         parse::build_std_item(file, self.text, &self.item(lo).node)
     }
 }
@@ -1656,29 +1656,6 @@ fn generated_names(sources: &SourceMap, made: &[lower::Made]) -> Vec<Generated> 
                     name: name.clone(),
                     alone,
                     inline,
-                });
-            }
-            lower::Made::Format { name, literal } => {
-                let alone = format!("the string the `f\"…\"` at line {} builds", line(*literal));
-                let inline = "_".to_string();
-                out.push(Generated::Local {
-                    name: name.clone(),
-                    alone: alone.clone(),
-                    inline,
-                });
-                let at = Span {
-                    hi: literal.lo,
-                    ..*literal
-                };
-                out.push(Generated::Arg {
-                    at,
-                    arg: 1,
-                    what: alone,
-                });
-                out.push(Generated::Arg {
-                    at,
-                    arg: 2,
-                    what: format!("the text of the `f\"…\"` at line {}", line(*literal)),
                 });
             }
             lower::Made::TryExit { at, none } => out.push(Generated::TryExit {
@@ -2947,13 +2924,17 @@ mod tests {
             let nodes: Vec<&cst::Node> = (tree.child_nodes())
                 .filter(|n| n.kind != cst::SyntaxKind::Use)
                 .collect();
-            assert_eq!(nodes.len(), whole.items.len(), "{file}: an in-place length");
+            let written = nodes.len();
+            let mut lifted = Vec::new();
             for (n, item) in nodes.into_iter().zip(&whole.items) {
                 let alone = decls.item(n.lo);
                 assert!(alone.node == *n, "{file} at {}", n.lo);
-                assert!(decls.build(id, n.lo) == *item, "{file} at {}", n.lo);
+                let (built, extra) = decls.build(id, n.lo);
+                assert!(built == *item, "{file} at {}", n.lo);
+                lifted.extend(extra);
                 assert!(alone.words.windows(2).all(|w| w[0].0 < w[1].0), "{file}");
             }
+            assert_eq!(lifted, &whole.items[written..], "{file}: lifted constants");
             let module = file.strip_suffix(".weir").expect("a module");
             for (_, key) in lazy::LAZY_STD_USES.iter().filter(|(m, _)| *m == module) {
                 let reach = |tree: &cst::Node, ast: &ast::File| {

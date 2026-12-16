@@ -662,6 +662,7 @@ impl HeadState {
                     span,
                     lent,
                     holder,
+                    recv,
                 } = loan;
                 let loan = super::loanstate::Loan {
                     excl: *excl,
@@ -673,6 +674,7 @@ impl HeadState {
                     span: *span,
                     lent: *lent,
                     holder: *holder,
+                    recv: *recv,
                 };
                 (l, loan)
             })

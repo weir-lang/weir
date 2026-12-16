@@ -460,6 +460,96 @@ impl BodyLowerer<'_> {
         self.typed(kind, span, payload)
     }
 
+    /// `a ?? b` with `a: Option<T>` (surface.md §5, decision 14981): `match a { Some(__v) => __v,
+    /// None => b }`, `b` lowered as that arm's body, so it runs only on `None`, may diverge, and
+    /// its `return` or `?` is the enclosing code's. The expected `U` constrains
+    /// the payload and then `b` (decision 14982); where `U` names a region
+    /// other than the ambient one and `a`'s payload one its call leaves open, `a` is bound
+    /// first, as `?`'s operand is (`try_operand_hint`, decision 10800).
+    pub(super) fn lower_coalesce(
+        &mut self,
+        lhs: &ast::Expr,
+        rhs: &ast::Expr,
+        span: Span,
+        expected: Option<&ITy>,
+    ) -> (Expr, ITy) {
+        let want = match expected {
+            Some(exp) if !matches!(exp, ITy::Unit | ITy::Never) => exp.clone(),
+            _ => self.infer.fresh_var(span, false),
+        };
+        let opt = ITy::option(want.clone());
+        let hint = (self.try_operand_hint(lhs, span, expected))
+            .filter(|h| matches!(h, ITy::Named(n, _, _) if n == "Option"));
+        let (scrut, scrut_ty, held) = match hint {
+            Some(hint) => self.hold_operand(lhs, &hint),
+            None => {
+                // Not `opt`: a region the call's arguments fix is theirs, and a mismatch with
+                // the expected type is the checker's `W-Type` at the call, as for `?`.
+                let var = self.infer.fresh_var(span, false);
+                let (e, t) = self.lower_expr(lhs, Some(&var));
+                self.infer.unify(&var, &t);
+                (e, t, None)
+            }
+        };
+        let payload = match self.infer.shallow_resolve(&scrut_ty).clone() {
+            ITy::Named(n, _, args) if n == "Option" && args.len() == 1 => {
+                self.infer.unify(&want, &args[0]);
+                args[0].clone()
+            }
+            ITy::Var(_) if self.infer.unify(&opt, &scrut_ty) => want,
+            ITy::Error => ITy::Error,
+            other => {
+                let shown = match &other {
+                    ITy::Var(_) => "no `Option`".to_string(),
+                    _ => format!("`{}`", self.infer.zonk_lossy(&other)),
+                };
+                let fix = match &other {
+                    ITy::Named(n, _, _) if n == "Result" => {
+                        "on a `Result`, write `r.ok() ?? d`, or `r.unwrap_or(d)`"
+                    }
+                    _ => "`match` on the value instead",
+                };
+                let msg = format!("`??` takes an `Option` on its left, and this is {shown}: {fix}");
+                self.err(SRule::Type, lhs.span, msg);
+                ITy::Error
+            }
+        };
+        let (none_body, none_ty) = self.lower_scoped(rhs, Some(&payload));
+        self.infer.unify(&payload, &none_ty);
+        let payload = self.infer.resolve(&payload);
+        let v_expr = self.mk(ExprKind::Var("__v".into()), span, payload.clone());
+        let arms = vec![
+            MatchArm {
+                pats: vec![VariantPat {
+                    variant: "Some".into(),
+                    variant_span: span,
+                    binders: vec![("__v".into(), span)],
+                    has_parens: true,
+                }],
+                body: v_expr,
+                span,
+            },
+            MatchArm {
+                pats: vec![VariantPat {
+                    variant: "None".into(),
+                    variant_span: span,
+                    binders: Vec::new(),
+                    has_parens: false,
+                }],
+                body: none_body,
+                span,
+            },
+        ];
+        self.unify_expected(expected, &payload);
+        let kind = ExprKind::Match {
+            mode: MatchMode::Value,
+            scrutinee: Box::new(scrut),
+            arms,
+        };
+        let out = self.typed(kind, span, payload);
+        self.held_by(held, out, span)
+    }
+
     /// `?` on an `Option` in code returning `ret`, which is no `Option`.
     fn option_try_msg(&mut self, ret: &ITy) -> String {
         let shown = self.infer.zonk_lossy(ret);

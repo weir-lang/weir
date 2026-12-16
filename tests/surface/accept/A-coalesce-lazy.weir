@@ -1,0 +1,98 @@
+// surface-only A-coalesce-lazy ✅ `a ?? b` on an `Option` is `match a { Some(v) => v, None => b }` (decision 14981): `a` runs once, `b` only on `None` and as written there, so a `Some`'s owning payload is moved out and dropped once and an unused default is never made; `b` may `return`, `continue`, `break`, throw or use the enclosing `?`; `??` is right-associative, below `||` and above a range, and `(x?)?` and `x? ?` stay two propagations
+//~ OUTCOME value 1
+//~ TRACE left, left, default b, drop 7, drop 9
+use std::result::{catch};
+
+struct Noisy {
+    n: Int,
+} drop {
+    if self.n == 7 {
+        event("drop 7")
+    } else if self.n == 9 {
+        event("drop 9")
+    }
+}
+
+fn left(o: Option<Int>) -> Option<Int> {
+    event("left");
+    o
+}
+
+fn default(tag: Str, n: Int) -> Int {
+    event(tag);
+    n
+}
+
+fn noisy(o: Option<Int>) -> Option<Noisy> {
+    match o {
+        Some(n) => Some(Noisy { n }),
+        None => None,
+    }
+}
+
+fn first_of(a: Option<Int>, b: Option<Int>) -> Option<Int> {
+    let x = a ?? b ?? return None;
+    Some(x)
+}
+
+fn propagated(a: Option<Int>, b: Option<Int>) -> Option<Int> {
+    Some(a ?? b?)
+}
+
+fn nested(o: Option<Option<Int>>) -> Option<Int> {
+    let x = (o?)?;
+    let y = o? ?;
+    Some(x +% y)
+}
+
+fn thrown(o: Option<Int>) -> Int with Throw<Str> {
+    o ?? throw("thrown")
+}
+
+fn sum_present(xs: [Option<Int>; 4]) -> Int {
+    let total = 0;
+    for i in 0..4 {
+        total +%= xs[i] ?? continue;
+    }
+    total
+}
+
+fn until_none(xs: [Option<Int>; 4]) -> Int {
+    let total = 0;
+    for i in 0..4 {
+        total +%= xs[i] ?? break;
+    }
+    total
+}
+
+fn main() -> Int {
+    let a = left(Some(1)) ?? default("default a", 10);
+    let b = left(None) ?? default("default b", 20);
+    let kept = noisy(Some(7)) ?? Noisy { n: 9 };
+    let fresh = noisy(None) ?? Noisy { n: 9 };
+    let tight = Some(false) ?? true || true;
+    let product = Some(2) ?? 3 *% 4;
+    let r = None ?? 2..Some(5) ?? 0;
+    let it = r.iter();
+    let width = 0;
+    while let Some(i) = it.next() {
+        width +%= i;
+    }
+    let deep: Option<Option<Int>> = Some(None);
+    let flat = (deep ?? None) ?? 6;
+    let caught = match (catch(|| thrown(Some(11))), catch(|| thrown(None))) {
+        (Ok(11), Err(_)) => true,
+        _ => false,
+    };
+    let paths = first_of(None, Some(30)) == Some(30)
+        && first_of(None, None) == None
+        && propagated(None, None) == None
+        && propagated(None, Some(8)) == Some(8)
+        && nested(Some(Some(2))) == Some(4)
+        && nested(Some(None)) == None
+        && sum_present([Some(1), None, Some(2), Some(3)]) == 6
+        && until_none([Some(1), Some(2), None, Some(3)]) == 3;
+    let values = a == 1 && b == 20 && kept.n == 7 && fresh.n == 9 && !tight && product == 2;
+    destroy kept;
+    if caught && paths && values && width == 9 && flat == 6 { 1 } else { 0 }
+}

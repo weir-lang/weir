@@ -29,7 +29,7 @@ const TOKEN = new RegExp(
     String.raw`(?<byte>b?'(?:\\u\{[0-9A-Fa-f]{1,6}\}|\\x[0-9A-Fa-f]{2}|\\.|[^\\'\n])'|\bb"(?:\\.|[^"\\\n])*"?)`,
     String.raw`(?<attr>#\[[^\]\n]*\]?)`,
     String.raw`(?<label>'[A-Za-z_]\w*)`,
-    String.raw`(?<hole>\?[A-Za-z_]\w*)`,
+    String.raw`(?<hole>(?<!\?)\?[A-Za-z_]\w*)`,
     String.raw`(?<number>\b(?:0x[0-9A-Fa-f_]+|0o[0-7_]+|0b[01_]+|\d[\d_]*(?:\.\d[\d_]*)?(?:[eE][+-]?\d[\d_]*)?)(?:[iu](?:8|16|32|64|size)|f32|f64)?\b)`,
     String.raw`(?<word>[A-Za-z_]\w*)`,
   ].join("|"),

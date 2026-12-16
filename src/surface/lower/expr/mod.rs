@@ -317,7 +317,13 @@ fn orders_temporaries(kind: &ExprKind) -> bool {
     match kind {
         // Unsizing only pairs a borrow with its length. Its operand orders its own effects.
         ExprKind::Call { callee, .. }
-            if matches!(callee.as_str(), "array_view" | "array_view_mut") =>
+            if matches!(
+                callee.as_str(),
+                "array_view"
+                    | "array_view_mut"
+                    | "Buf__std__buf__as_slice"
+                    | "Buf__std__buf__as_mut_slice"
+            ) =>
         {
             false
         }
@@ -1830,6 +1836,7 @@ impl<'a> BodyLowerer<'a> {
                 self.lower_assign(*op, place, value, span, expected)
             }
             ast::ExprKind::Try(inner) => self.lower_try(inner, span, expected),
+            ast::ExprKind::Coalesce(lhs, rhs) => self.lower_coalesce(lhs, rhs, span, expected),
             ast::ExprKind::If { cond, then, els } => {
                 self.lower_if(cond, then, els.as_deref(), span, expected)
             }
@@ -2233,9 +2240,6 @@ impl<'a> BodyLowerer<'a> {
         span: Span,
         expected: Option<&ITy>,
     ) -> (Expr, ITy) {
-        if !mutable && let ast::ExprKind::Interp(parts) = &inner.kind {
-            return self.lower_interp_borrow(parts, span, expected);
-        }
         if let ast::ExprKind::Index { base, index } = &inner.kind {
             return self.lower_index_borrow(mutable, base, index, span, expected);
         }

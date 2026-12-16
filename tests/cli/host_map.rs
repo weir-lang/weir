@@ -26,7 +26,7 @@ fn deep(dir: &Dir, n: Int) -> Int with Fs, Stdout, Alloc {
             if b.len() == 3 && b[0] == 97 && b[2] == 99 { k +% 1 } else { k }
         },
         Err(e) => {
-            print(&f"refused at depth {n}: {e}\n");
+            print(f"refused at depth {n}: {e}\n");
             0
         },
     }
@@ -35,8 +35,8 @@ fn deep(dir: &Dir, n: Int) -> Int with Fs, Stdout, Alloc {
 // What `map` answers for `path`.
 fn said(dir: &Dir, what: Str, path: &[u8]) with Fs, Stdout {
     match dir.map(path) {
-        Ok(_) => print(&f"{what}: mapped\n"),
-        Err(e) => print(&f"{what}: {e}\n"),
+        Ok(_) => print(f"{what}: mapped\n"),
+        Err(e) => print(f"{what}: {e}\n"),
     }
 }
 
@@ -44,14 +44,14 @@ fn main() -> Int with Sys, Stdout, Alloc {
     with Blocking {
         match cwd() {
             Ok(dir) => {
-                print(&f"mapped {deep(&dir, 300)}\n");
+                print(f"mapped {deep(&dir, 300)}\n");
                 said(&dir, "a FIFO", b"q");
                 match dir.create(b"w") {
                     Ok(w) => {
                         said(&dir, "open for writing", b"w");
                         let _ = w.close();
                     },
-                    Err(_) => print(&f"no w\n"),
+                    Err(_) => print(f"no w\n"),
                 };
                 said(&dir, "64 MiB", b"mid");
                 said(&dir, "6 GiB", b"big");
@@ -153,10 +153,10 @@ fn main() -> Int with Sys, Stdout {
     with Blocking {
         match cwd() {
             Ok(dir) => match dir.map(b"g") {
-                Ok(m) => print(&f"mapped {m.bytes().len()}\n"),
-                Err(e) => print(&f"refused: {e}\n"),
+                Ok(m) => print(f"mapped {m.bytes().len()}\n"),
+                Err(e) => print(f"refused: {e}\n"),
             },
-            Err(_) => print(&f"no cwd\n"),
+            Err(_) => print(f"no cwd\n"),
         };
         0
     }
@@ -238,8 +238,8 @@ fn main() -> Int with Sys, Stdin, Stdout, Alloc {
                 let line: Buf<u8> = Buf::new();
                 let _ = read_line(&mut line);
                 match dir.map(b"g") {
-                    Ok(m) => print(&f"mapped {m.bytes().len()}\n"),
-                    Err(e) => print(&f"refused: {e}\n"),
+                    Ok(m) => print(f"mapped {m.bytes().len()}\n"),
+                    Err(e) => print(f"refused: {e}\n"),
                 };
                 0
             },

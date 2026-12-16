@@ -1,0 +1,50 @@
+// A snapshot of a reused buffer must keep its bytes, not the formatting value's borrow.
+// The default buffer and the returned text both use the caller's allocator, not an ambient one.
+use std::buf::{Buf};
+use std::string::{String, println};
+
+struct Label {
+    prefix: Str = "bytes",
+    fill: u8 = b'x',
+}
+
+fn fresh<r>() -> Buf<u8> in r with Alloc in r {
+    event("fresh");
+    Buf::new()
+}
+
+fn first(b: &mut [u8], fill: u8) {
+    if 0 < b.len() { b[0] = fill }
+}
+
+fn report(b: &[u8]) with Stdout {
+    println(f"now: {b}")
+}
+
+fn snapshot<r>(cached: Option<Buf<u8> in r>, label: Label) -> String in r with Alloc in r, Stdout {
+    let b: Buf<u8> in r = cached ?? fresh();
+    b.push(b'a');
+    let text: String in r = String::from_fmt(f"{label.prefix}: {&b[..]}");
+    first(&mut b, label.fill);
+    report(&b);
+    text
+}
+
+fn main() with Alloc in heap, Stdout {
+    let cached: Buf<u8> in heap = Buf::new();
+    cached.push(b'b');
+    let kept: String in heap = snapshot(Some(cached), Label { fill: b'y' });
+    let ar = arena();
+    with ar {
+        let made: String = snapshot(None, Label {});
+        println(&made)
+    };
+    println(&kept)
+}
+
+//> now: ya
+//> now: x
+//> bytes: a
+//> bytes: ba
+//> outcome: value ()
+//> trace: fresh

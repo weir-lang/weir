@@ -16,20 +16,21 @@ const PREC = {
   closure: -1,
   on_abort: 1,
   range: 2,
-  or: 3,
-  and: 4,
-  compare: 5,
-  bitor: 6,
-  bitxor: 7,
-  bitand: 8,
-  shift: 9,
-  additive: 10,
-  multiplicative: 11,
-  unary: 12,
+  coalesce: 3,
+  or: 4,
+  and: 5,
+  compare: 6,
+  bitor: 7,
+  bitxor: 8,
+  bitand: 9,
+  shift: 10,
+  additive: 11,
+  multiplicative: 12,
+  unary: 13,
   // A block-like expression starting a statement ends it before a binary operator (parse.rs
   // `blocklike_stmt_expr`), but postfix forms still continue it.
-  block_statement: 13,
-  postfix: 14,
+  block_statement: 14,
+  postfix: 15,
 };
 
 const CONTROL_KINDS = ['tail', 'fallible', 'raise', 'terminal', 'linear', 'once'];
@@ -486,11 +487,13 @@ module.exports = grammar({
 
     field_declaration_list: $ => seq('{', commaSep($.field_declaration), '}'),
 
+    // `= e`: the field's default, a `const` a literal not giving the field takes (surface.md §3).
     field_declaration: $ => seq(
       optional($.visibility_modifier),
       field('name', alias($.identifier, $.field_identifier)),
       ':',
       field('type', $._type),
+      optional(seq('=', field('default', $._expression))),
     ),
 
     drop_glue: $ => seq('drop', optional($.within_clause), optional($.row), field('body', $.block)),
@@ -1222,7 +1225,13 @@ module.exports = grammar({
         [PREC.additive, choice('+', '-', '+%', '-%', '+|', '-|')],
         [PREC.multiplicative, choice('*', '/', '%', '*%', '*|')],
       ];
-      return choice(...table.map(([p, op]) => prec.left(p, seq(
+      // `a ?? b ?? c` is `a ?? (b ?? c)`; `??` is one token, so `x??` is never two `?`.
+      const coalesce = prec.right(PREC.coalesce, seq(
+        field('left', $._expression),
+        field('operator', '??'),
+        field('right', $._expression),
+      ));
+      return choice(coalesce, ...table.map(([p, op]) => prec.left(p, seq(
         field('left', $._expression),
         field('operator', op),
         field('right', $._expression),

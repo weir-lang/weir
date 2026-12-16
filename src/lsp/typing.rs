@@ -1676,6 +1676,18 @@ impl<'u, 'a: 'u> Typer<'u, 'a> {
                 } => args.into_iter().next()?.known(),
                 _ => None,
             },
+            // `a ?? b`: `a`'s payload, else what `b` is.
+            K::ExprCoalesce => {
+                let payload = match self.typed(first()?, deeper) {
+                    Some(Ty::Named {
+                        decl: Decl::Builtin,
+                        name: "Option",
+                        args,
+                    }) => args.into_iter().next().and_then(Ty::known),
+                    _ => None,
+                };
+                payload.or_else(|| self.typed(n.child_nodes().nth(1)?, deeper))
+            }
             K::ExprBorrow => {
                 let mutable = n.tokens().any(|t| matches!(t.text(src), "mut" | "out"));
                 Some(Ty::Ref {

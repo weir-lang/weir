@@ -62,6 +62,13 @@ fn borrow_text(excl: bool, place: &Expr) -> String {
     format!("&{}{}", if excl { "mut " } else { "" }, print::expr(place))
 }
 
+/// Call or perform `e` as a loan its result takes is called: its text as written
+/// (`v.slice_mut(0, 4)`, `&mut v[0..4]`), not as elaboration wrote it
+/// (`Buf::slice_mut(&mut *v, 0usize, 4usize)`), which is left for a text not at hand.
+fn result_text(e: &Expr) -> String {
+    crate::syntax::written(e.span, &print::expr(e))
+}
+
 /// The loan sites of borrow `&place` (`&mut place` where `excl`) named by `id`, a borrow
 /// expression's or a by-borrow `match` scrutinee's (`take_loan`): its own loan, and a shared
 /// one's `behind_loan` and `holder_loan`.
@@ -283,6 +290,7 @@ impl Checker<'_> {
             span: e.span,
             lent: None,
             holder: true,
+            recv: None,
         });
         loan.base.extend(lp.base.iter().copied());
         loan.behind.extend(lp.behind.iter().copied());
@@ -292,6 +300,7 @@ impl Checker<'_> {
         let end = LoanEnd::Shared {
             borrow: what,
             place: print::expr(place),
+            call: None,
         };
         self.shared_ends_exclusive(ctx, flow, &lp, l, end, e.span);
         Some(l)
@@ -368,6 +377,9 @@ impl Checker<'_> {
         reserved: bool,
     ) -> usize {
         let l = ctx.loan_node(LoanAt::Borrow(e.id), || site.name());
+        // A method call's borrow of its receiver, which the text writes without an `&`, is
+        // named by the call (`Receiver`).
+        let recv = self.receivers.get(&e.id).copied();
         let loan = ctx.nodes.loans.entry(l).or_insert_with(|| Loan {
             excl,
             base: BTreeSet::new(),
@@ -378,6 +390,7 @@ impl Checker<'_> {
             span: e.span,
             lent: None,
             holder: false,
+            recv,
         });
         loan.base.extend(lp.base.iter().copied());
         loan.behind.extend(lp.behind.iter().copied());
@@ -417,8 +430,13 @@ impl Checker<'_> {
             let mut keep = ctx.gone_through(&lp.through);
             keep.insert(l);
             keep.extend(ctx.binder_loans(e.id));
-            let end = || match site {
-                LoanSite::Copy(..) => LoanEnd::Use(print::expr(e)),
+            let end = || match (&site, recv) {
+                (LoanSite::Copy(..), _) => LoanEnd::Use(print::expr(e)),
+                (_, Some(r)) => LoanEnd::Receiver {
+                    call: r.call_text(&site.name()),
+                    recv: r.recv_text(&site.place()),
+                    at: r.call,
+                },
                 _ => LoanEnd::Write(format!("`{}`", site.name())),
             };
             self.end_loans_as(ctx, flow, &lp, &keep, (end, e.span));
@@ -428,9 +446,17 @@ impl Checker<'_> {
             }
         }
         if !excl {
-            let end = LoanEnd::Shared {
-                borrow: site.name(),
-                place: site.place(),
+            let end = match recv {
+                Some(r) => LoanEnd::Shared {
+                    borrow: r.call_text(&site.name()),
+                    place: r.recv_text(&site.place()),
+                    call: Some(r.call),
+                },
+                None => LoanEnd::Shared {
+                    borrow: site.name(),
+                    place: site.place(),
+                    call: None,
+                },
             };
             self.shared_ends_exclusive(ctx, flow, &lp, l, end, e.span);
             // Exempt as there: the loans it is reached through and the two-phase operands.
@@ -555,6 +581,7 @@ impl Checker<'_> {
             span: e.span,
             lent: None,
             holder: false,
+            recv: None,
         });
         loan.base.extend(tp.base.iter().copied());
         loan.behind.extend(tp.behind.iter().copied());
@@ -563,6 +590,7 @@ impl Checker<'_> {
         let end = LoanEnd::Shared {
             borrow: what,
             place: print::expr(place),
+            call: None,
         };
         self.shared_ends_exclusive(ctx, flow, &tp, l, end, e.span);
         Some(l)
@@ -798,6 +826,7 @@ impl Checker<'_> {
             span: e.span,
             lent: None,
             holder: false,
+            recv: None,
         });
         loan.base.extend(behind.iter().copied());
         loan.via.extend(through.iter().copied().filter(|&x| x != l));
@@ -942,7 +971,7 @@ impl Checker<'_> {
         // (`h.peeka(&z)`, `f(&mut q, &d)`, never `&z` or "the shared `&mut q`").
         let several = srcs.len() > 1 || state.is_some();
         let own_name = (several || srcs.iter().any(|s| ctx.nodes.loans[s].excl != excl))
-            .then(|| print::expr(e));
+            .then(|| result_text(e));
         for (&of, behind) in srcs.iter().zip(behinds) {
             ctx.refining_loan((l, of), path.clone());
             let loan = ctx.nodes.loans.get_mut(&l).expect("a loan just taken");
@@ -957,10 +986,11 @@ impl Checker<'_> {
                 behind: BTreeSet::new(),
                 path: path.clone(),
                 via: BTreeSet::new(),
-                what: print::expr(e),
+                what: result_text(e),
                 span: e.span,
                 lent: None,
                 holder: false,
+                recv: None,
             });
             join_into(&mut loan.path, &path);
             loan.excl = excl;
@@ -970,6 +1000,7 @@ impl Checker<'_> {
             let loan = ctx.nodes.loans.get_mut(&l).expect("a loan just taken");
             loan.what = what;
             loan.span = e.span;
+            loan.recv = None;
         }
         origins.insert(l);
     }
@@ -1617,6 +1648,7 @@ impl Ctx {
             span: src.span,
             lent: None,
             holder: false,
+            recv: src.recv,
         });
         join_into(&mut loan.path, &path);
         loan.base.extend(src.base);
@@ -1791,16 +1823,15 @@ impl Ctx {
     }
 
     /// Argument `a` of the call at `call`, the `i`th (from 1), as a report names it: a method's
-    /// receiver as the receiver, with the place it names (`user_place`); any other as its call's
-    /// author reads it (`syntax::call_arg`).
+    /// receiver as the receiver, with the place it names (`user_place`), else as written (an
+    /// indexed one, `v[i]`); any other as its call's author reads it (`syntax::call_arg`).
     pub(super) fn arg_name(&self, a: &Expr, i: usize, call: Span) -> String {
         if !self.call_args.get(&a.id).is_some_and(|u| u.receiver) {
             return crate::syntax::call_arg(call, i);
         }
-        match super::facts::user_place(a) {
-            Some(p) => format!("the receiver `{p}`"),
-            None => "the receiver".into(),
-        }
+        let place = (super::facts::user_place(a))
+            .unwrap_or_else(|| crate::syntax::written(a.span, &print::expr(a)));
+        format!("the receiver `{place}`")
     }
 }
 
@@ -1854,6 +1885,21 @@ impl Ctx {
 }
 
 pub(super) const PAR_RACE: &str = "this writes storage the branches of `par` share: a data race";
+
+/// The receiver and the expressions that lend its place. Follow the array operand of
+/// `array_ref(&v, i)` or `array_mut(&mut v, i)`, never the index or another call's arguments.
+pub(super) fn receiver_spine(a: &Expr) -> impl Iterator<Item = ExprId> {
+    std::iter::successors(Some(a), |e| match &e.kind {
+        ExprKind::Borrow(_, p) | ExprKind::Deref(p, _) | ExprKind::Field(p, _) => Some(p.as_ref()),
+        ExprKind::Call { callee, args, .. }
+            if callee == ArrayOp::Ref.name() || callee == ArrayOp::Mut.name() =>
+        {
+            args.first()
+        }
+        _ => None,
+    })
+    .map(|e| e.id)
+}
 
 /// The operand of `a` a call reserves and activates (R-Loan clause 16): `x` for an explicit
 /// view `array_view_mut(x)` of an `&mut p` or a place holding one, which lends exactly what `x`

@@ -460,7 +460,12 @@ impl<'s> Parser<'s> {
         self.comma_list(Sym::LBrace, Sym::RBrace, |p| {
             p.doc_sub(SyntaxKind::Param, |p| {
                 p.eat_kw("pub");
-                p.field()
+                p.field()?;
+                // `= e`: the field's default, a `const` (surface.md §3).
+                if p.eat_sym(Sym::Assign) {
+                    p.expr()?;
+                }
+                Ok(())
             })
         })?;
         if self.is_kw("drop") {

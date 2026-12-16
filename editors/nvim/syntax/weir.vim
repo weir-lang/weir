@@ -45,7 +45,7 @@ syn keyword weirBoolean     true false
 syn match   weirLabel       "'\h\w*"
 " After `weirLabel`, so `'a'` is a character, not the label `'a` (the later match wins).
 syn match   weirChar        "'\%([^\\'\n]\|\\[nrt0\\'\"]\|\\x\x\x\|\\u{\x\{1,6}}\)'"
-syn match   weirHole        "?\h\w*"
+syn match   weirHole        "?\@<!?\h\w*"
 
 " Calls, performs and declarations. `ident.ident(` is always a perform: there are no methods.
 syn match   weirType        "\<\u\w*\>"

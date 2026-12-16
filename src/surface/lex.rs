@@ -19,6 +19,8 @@ pub enum Sym {
     Ge,
     AndAnd,
     OrOr,
+    /// `??`, `a ?? b` (surface.md §5): one token, so `x??` is never two postfix `?`.
+    QuestionQuestion,
     WrapAdd,
     WrapSub,
     WrapMul,
@@ -70,7 +72,7 @@ pub enum Sym {
 
 impl Sym {
     /// Every symbol, longest first so prefix matching picks the right one.
-    pub(super) const ALL: [Sym; 56] = [
+    pub(super) const ALL: [Sym; 57] = [
         Sym::DotDotEq,
         Sym::WrapAddEq,
         Sym::WrapSubEq,
@@ -86,6 +88,7 @@ impl Sym {
         Sym::Ge,
         Sym::AndAnd,
         Sym::OrOr,
+        Sym::QuestionQuestion,
         Sym::WrapAdd,
         Sym::WrapSub,
         Sym::WrapMul,
@@ -140,6 +143,7 @@ impl Sym {
             Sym::Ge => ">=",
             Sym::AndAnd => "&&",
             Sym::OrOr => "||",
+            Sym::QuestionQuestion => "??",
             Sym::WrapAdd => "+%",
             Sym::WrapSub => "-%",
             Sym::WrapMul => "*%",

@@ -29,6 +29,31 @@ pub(super) struct Loan {
     /// points past, which says nothing of where the borrow points (`own_loans`, `target_of`)
     /// and freezes nothing past the handle (`frozen_storage`, `freezes`).
     pub(super) holder: bool,
+    /// Taken by a method call of its receiver, which the text borrows without an `&`
+    /// (`t.get(&k)`): its report names it by that call, at the call (`Receiver`).
+    pub(super) recv: Option<Receiver>,
+}
+
+/// A method call `x.m(…)` and its receiver `x`, as written (`Checker::receivers`): the call
+/// borrows the receiver though the text has no `&`, so R-Loan's reports name that borrow by the
+/// call, never by the borrow elaboration wrote (`&x`, `&mut x`, `array_ref(&v, i)`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Receiver {
+    pub(super) call: Span,
+    pub(super) recv: Span,
+}
+
+impl Receiver {
+    /// The call as written (`syntax::written`), else `borrow`, the receiver's borrow as
+    /// elaboration wrote it.
+    pub(super) fn call_text(&self, borrow: &str) -> String {
+        crate::syntax::written(self.call, borrow)
+    }
+
+    /// The receiver as written, else `borrow`.
+    pub(super) fn recv_text(&self, borrow: &str) -> String {
+        crate::syntax::written(self.recv, borrow)
+    }
 }
 
 /// A place as loans see it: the storage it lies in, its field path there, and the loans it is
@@ -55,6 +80,7 @@ impl LoanPlace {
             span,
             lent,
             holder: false,
+            recv: None,
         }
     }
 }
@@ -110,9 +136,23 @@ pub(super) enum LoanEnd {
     /// A write of an overlapping place, an `&mut` of one, or code run or handed on that writes
     /// it (R-Loan clause 15): the writer, as "`&mut n`" or "the call of `set`, which …".
     Write(String),
+    /// A method call's `&mut` borrow of its receiver, made as the receiver is reached (an
+    /// indexed one's `&mut v`, `v[i].push(x)`), which ends the loans of an overlapping place as
+    /// any `&mut` does: the call and the receiver, as `Receiver` names them, and the call's
+    /// span.
+    Receiver {
+        call: String,
+        recv: String,
+        at: Span,
+    },
     /// A shared borrow of an overlapping place, which ends an exclusive loan (R-Loan clause 14,
-    /// both ways): the borrow and its place, as written.
-    Shared { borrow: String, place: String },
+    /// both ways): the borrow and its place, as written, and where a method call takes it of
+    /// its receiver, that call's span (`Receiver`), the borrow then the call.
+    Shared {
+        borrow: String,
+        place: String,
+        call: Option<Span>,
+    },
     /// A use of the value holding the `&mut` a reborrow was taken through (R-Loan clause 14):
     /// the value as written.
     Use(String),
@@ -134,6 +174,14 @@ impl LoanEnd {
     pub(super) fn cause(&self) -> String {
         match self {
             LoanEnd::Write(c) => c.clone(),
+            LoanEnd::Receiver { call, recv, .. } => {
+                format!("the `&mut` borrow of `{recv}` that `{call}` takes")
+            }
+            LoanEnd::Shared {
+                borrow,
+                place,
+                call: Some(_),
+            } => format!("the shared borrow of `{place}` that `{borrow}` takes"),
             LoanEnd::Shared { borrow, .. } => format!("the shared borrow `{borrow}`"),
             LoanEnd::Use(v) => format!("the use of `{v}`"),
             LoanEnd::Behind {
@@ -172,8 +220,27 @@ impl Loan {
         let kind = if self.excl { "mutable" } else { "shared" };
         Note {
             span,
-            msg: format!("the {kind} borrow `{}` is used later here", self.what),
+            msg: format!("the {kind} borrow {} is used later here", self.named()),
             surface: None,
         }
+    }
+
+    /// The loan as a report names it after its kind ("the shared …"): its borrow as written,
+    /// "`&x`", or a method call's of its receiver, "of `t` that `t.get(&k)` takes".
+    pub(super) fn named(&self) -> String {
+        match &self.recv {
+            Some(r) => format!(
+                "of `{}` that `{}` takes",
+                r.recv_text(&self.what),
+                r.call_text(&self.what)
+            ),
+            None => format!("`{}`", self.what),
+        }
+    }
+
+    /// Where the loan is taken, as its report points: the method call taking it of its
+    /// receiver, else its own span.
+    pub(super) fn taken_at(&self) -> Span {
+        self.recv.map_or(self.span, |r| r.call)
     }
 }

@@ -810,6 +810,7 @@ fn param(n: &str, at: Span) -> ast::Param {
         out: false,
         mutable: false,
         public: false,
+        default: None,
         span: at,
     }
 }

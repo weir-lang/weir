@@ -1056,6 +1056,7 @@ fn head_flow(s: &HeadSpec) -> (Ctx, Flow) {
         span: at(1),
         lent: None,
         holder: false,
+        recv: None,
     };
     let mut ctx = Ctx::default();
     ctx.nodes.loans = (s.loans.iter()).map(|(&l, b)| (l, loan(b))).collect();

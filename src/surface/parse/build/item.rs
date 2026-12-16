@@ -297,9 +297,26 @@ impl<'s> Builder<'s> {
         let name = self.first_ident(n);
         let tparams = self.tparams_in(n);
         let attrs = self.attrs_in(n);
+        let mut seen = std::collections::HashSet::new();
         let fields: Vec<Param> = n
             .child_nodes_of(SyntaxKind::Param)
-            .map(|p| self.param(p))
+            .map(|p| {
+                let mut f = self.param(p);
+                // Only defaults need a unique lifted name. Core W diagnoses duplicate fields.
+                let default = p.child_nodes().find(|c| c.kind != SyntaxKind::Ty);
+                if let Some(e) = default.filter(|_| seen.insert(f.name.name.clone())) {
+                    let ty = p.child_node(SyntaxKind::Ty);
+                    match ty.and_then(|t| self.names_tparam(t, &tparams)) {
+                        Some(tp) => self.refuse_default(&name, &f, &tp),
+                        None => {
+                            let e = self.expr(e);
+                            let default = self.field_default(&name, &f.name, f.ty.clone(), e);
+                            f.default = Some(default);
+                        }
+                    }
+                }
+                f
+            })
             .collect();
         let drop = n.child_node(SyntaxKind::DropGlue).map(|d| DropGlue {
             within: self.within_in(d),
@@ -330,6 +347,36 @@ impl<'s> Builder<'s> {
             unsafe_portable,
             align: self.align_in(n),
         }
+    }
+
+    /// The first of `tparams` type `ty` names, by an identifier no `::` qualifies.
+    fn names_tparam(&self, ty: &Node, tparams: &[TParam]) -> Option<String> {
+        let mut prev: Option<&Token> = None;
+        let mut found = None;
+        ty.each_token(&mut |t| {
+            if t.is_trivia() {
+                return;
+            }
+            let qualified = prev.is_some_and(|p| p.kind == TokenKind::Sym(Sym::ColonColon));
+            if found.is_none() && t.kind == TokenKind::Ident && !qualified {
+                let x = self.text(t);
+                found = (tparams.iter().find(|tp| tp.name.name == x)).map(|_| x.to_string());
+            }
+            prev = Some(t);
+        });
+        found
+    }
+
+    /// `S-Type` at field `f` of struct `s`, whose type names its type parameter `tp` and which
+    /// writes a default: a default is a `const`, one value of one type (surface.md §3).
+    fn refuse_default(&self, s: &Ident, f: &Param, tp: &str) {
+        let (sn, fname) = (&s.name, &f.name.name);
+        let msg = format!(
+            "field `{fname}`'s type names `{sn}`'s type parameter `{tp}`, so it takes no default: \
+             a default is a `const`, one value for every `{sn}`"
+        );
+        let at = f.ty.as_ref().map_or(f.span, |t| t.span);
+        (self.refused.borrow_mut()).push(SurfaceError::new(SRule::Type, at, msg));
     }
 
     fn enum_decl(&self, n: &Node) -> Enum {

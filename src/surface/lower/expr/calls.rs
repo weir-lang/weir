@@ -885,13 +885,20 @@ impl BodyLowerer<'_> {
             return self.lower_local_call(&local.core, local.ty, targs, caps, args, span, expected);
         }
         // Core W forms parsed as calls: `event(e)`, `abort(v)` (no item takes either name).
-        // `event` takes a `Str` or bytes (decision 4509): an f-string, or a local `String` or
-        // `Buf<u8>`, is traced as its `as_bytes()`.
+        // `event` takes a `Str` or bytes (decision 4509): a `String` or `Buf<u8>`, or a borrow
+        // of one, is traced as its `as_bytes()` (decision 14991). An `f"…"` is formatted only by
+        // a sink, so it is refused with the call that makes its text.
         if callee_name == "event" && targs.is_none() && caps.is_none() && args.len() == 1 {
-            let viewed = self.event_bytes_arg(&args[0]);
-            let arg = viewed.as_ref().unwrap_or(&args[0]);
+            if let ast::ExprKind::Interp(_) = &args[0].kind {
+                let msg = "`event` takes a `Str` or bytes, and an `f\"…\"` is a `Display` value \
+                           no sink has formatted: trace its text as \
+                           `event(String::from_fmt(f\"…\"))`";
+                self.err(SRule::Type, args[0].span, msg.to_string());
+                let _ = self.lower_expr(&args[0], None);
+                return self.error_node(span);
+            }
             let before = self.before();
-            let (arg_e, arg_t) = self.lower_expr(arg, viewed.is_none().then_some(&ITy::Str));
+            let (arg_e, arg_t) = self.event_bytes_arg(&args[0]);
             let view = ITy::byte_view(Mutability::Shared);
             let (arg_e, arg_t) = self.weaken_arg(&view, &[], before, arg_e, arg_t);
             let bytes = matches!(self.infer.shallow_resolve(&arg_t), ITy::Borrow(_, b, _)
@@ -1054,49 +1061,40 @@ impl BodyLowerer<'_> {
         self.error_node(span)
     }
 
-    /// `event`'s argument as `arg.as_bytes()` when it is text held in memory: an f-string, or
-    /// a local (or a borrow of one) holding a `String` or a `Buf<u8>` (decision 4509).
-    fn event_bytes_arg(&self, arg: &ast::Expr) -> Option<ast::Expr> {
-        let held = |me: &Self, name: &str| {
-            let ty = &me.local(name)?.ty;
+    /// Trace an owned string or byte buffer through the ordinary `as_bytes` receiver adapter.
+    /// Keep the already-lowered operand: peeking at every event argument would lower nested
+    /// events exponentially. An indexed receiver alone needs its access mode before lowering.
+    fn event_bytes_arg(&mut self, arg: &ast::Expr) -> (Expr, ITy) {
+        let text = |me: &Self, ty: &ITy| {
             let ty = match me.infer.shallow_resolve(ty) {
                 ITy::Borrow(_, t, _) => me.infer.shallow_resolve(t),
                 t => t,
             };
-            match ty {
-                ITy::Named(n, _, a) => Some(
-                    n == "String__std__string"
-                        || (n == "Buf__std__buf"
-                            && matches!(
-                                a.first().map(|t| me.infer.shallow_resolve(t)),
-                                Some(ITy::Fixed(IntTy::U8))
-                            )),
-                ),
-                _ => None,
-            }
+            matches!(ty, ITy::Named(n, _, a) if n == "String__std__string"
+                || n == "Buf__std__buf" && a.first().is_some_and(|t| me.infer.shallow_resolve(t).is_u8()))
         };
-        let text = match &arg.kind {
-            // Without `std::string` the literal reports that alone.
-            ast::ExprKind::Interp(_) => self.env.decls.has_fn("String__std__string__as_bytes"),
-            ast::ExprKind::Name(id) => held(self, &id.name).unwrap_or(false),
-            ast::ExprKind::Borrow(false, e) => match &e.kind {
-                ast::ExprKind::Name(id) => held(self, &id.name).unwrap_or(false),
-                _ => false,
-            },
-            _ => false,
-        };
-        text.then(|| ast::Expr {
-            kind: ast::ExprKind::MethodCall {
-                recv: Box::new(arg.clone()),
-                method: ast::Ident {
-                    name: "as_bytes".into(),
-                    span: arg.span,
-                },
-                targs: None,
-                args: Vec::new(),
-            },
+        let bytes = || ast::Ident {
+            name: "as_bytes".into(),
             span: arg.span,
-        })
+        };
+        if indexed_place(arg) && self.peek(arg, |me, ty| text(me, ty)) {
+            return self.lower_receiver_method_call(arg, &bytes(), None, &[], arg.span, None);
+        }
+        let before = self.before();
+        // `event(id(s))` must infer `id`'s T from `s`, not force it to `Str` before
+        // deciding whether the result needs a byte view.
+        let (expr, ty) = self.lower_expr(arg, None);
+        if !text(self, &ty) {
+            return (expr, ty);
+        }
+        let recv = LoweredRecv {
+            ref_depth: self.ref_depth(&ty),
+            expr,
+            ty,
+            before,
+            derefs_above: 0,
+        };
+        self.method_on(arg, recv, None, &bytes(), None, &[], arg.span, None)
     }
 
     #[allow(clippy::too_many_arguments)]

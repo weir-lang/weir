@@ -357,6 +357,10 @@ struct Checker<'p> {
     /// The borrows a closure literal lowered to a struct takes of its captures (the fields of a
     /// `Clo__` literal, surface.md §10), named as the closure's in an R-Loan report.
     closure_captures: HashSet<ExprId>,
+    /// The expressions of a method call's receiver `x.m(…)` that may take its loan
+    /// (`loans::receiver_spine`), with the call: an R-Loan report names that loan by the call,
+    /// which borrows the receiver though the text has no `&` (`Receiver`).
+    receivers: HashMap<ExprId, loanstate::Receiver>,
     /// The expressions a `Group` may be (R-Held clause 11): an argument for an op parameter or
     /// handler field of type `Group`, `slot_group_close`'s group, a clause's result for an op
     /// that returns one, and the tails of a block, `if` or `unsafe` block among them.
@@ -987,6 +991,7 @@ impl<'p> Checker<'p> {
             held_lits: Vec::new(),
             held_spots: Vec::new(),
             closure_captures: HashSet::new(),
+            receivers: HashMap::new(),
             group_spots: HashSet::new(),
             glue_checked: crate::fxhash::FxSet::default(),
             ty_answers: std::cell::RefCell::default(),

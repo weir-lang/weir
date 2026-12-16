@@ -18,9 +18,13 @@ pub const HERE: &str = "\u{1}";
 /// it was written as and quoted types by their surface spellings, and each `HERE`
 /// by the source text `at` covers.
 pub fn rename<'a>(sm: &SourceMap, at: Span, text: &'a str) -> Cow<'a, str> {
-    match resolve_calls(sm, text) {
+    let renamed = match resolve_calls(sm, text) {
         Cow::Borrowed(text) => rename_resolved(sm, at, text),
         Cow::Owned(text) => Cow::Owned(rename_resolved(sm, at, &text).into_owned()),
+    };
+    match resolve_written(sm, &renamed) {
+        Some(text) => Cow::Owned(text),
+        None => renamed,
     }
 }
 
@@ -97,6 +101,20 @@ pub fn call_arg(call: Span, n: usize) -> String {
     mark(call, &format!("a{n}"))
 }
 
+/// The source text of the expression at `at` as written, on one line, its first 60 characters
+/// and `…` where it is longer (`rename`): how a message names code elaboration rewrote (a
+/// method call `t.get(&k)`, an indexed receiver `v[i]`, a range `&mut v[0..4]`), which the
+/// checker sees only elaborated; `fallback`, which `rename` renames, where the text is not at
+/// hand. Resolved after the message's names are renamed, so the author's text is left as
+/// written.
+pub fn written(at: Span, fallback: &str) -> String {
+    mark(at, &format!("{WRITTEN}{fallback}"))
+}
+
+/// The kind of a `written` mark, which no identifier starts with, so `rename_names` reads
+/// none of it but its fallback.
+const WRITTEN: char = '=';
+
 /// `call_arg`, followed by "of" and the call's callee `what` as the checker names it.
 pub fn call_arg_of(call: Span, n: usize, what: &str) -> String {
     mark(call, &format!("o{n}.{what}"))
@@ -120,15 +138,71 @@ fn resolve_calls<'a>(sm: &SourceMap, text: &'a str) -> Cow<'a, str> {
         out.push_str(&rest[..open]);
         let body = &rest[open + MARK.len_utf8()..];
         let close = body.find(END).unwrap_or(body.len());
-        out.push_str(&resolve_mark(sm, &body[..close]));
+        match parse_mark(&body[..close]) {
+            // Left for `resolve_written`, after renaming.
+            (_, what) if what.starts_with(WRITTEN) => {
+                out.push(MARK);
+                out.push_str(&body[..close]);
+                out.push(END);
+            }
+            (call, what) => out.push_str(&resolve_mark(sm, call, what)),
+        }
         rest = body.get(close + END.len_utf8()..).unwrap_or("");
     }
     out.push_str(rest);
     Cow::Owned(out)
 }
 
-/// One mark's text (`mark`), its call's callee as written where the call is one of a value.
-fn resolve_mark(sm: &SourceMap, body: &str) -> String {
+/// `text` with each `written` mark replaced by the source text of its span, or its fallback;
+/// `None` when it has none.
+fn resolve_written(sm: &SourceMap, text: &str) -> Option<String> {
+    if !text.contains(MARK) {
+        return None;
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(open) = rest.find(MARK) {
+        out.push_str(&rest[..open]);
+        let body = &rest[open + MARK.len_utf8()..];
+        let close = body.find(END).unwrap_or(body.len());
+        let (at, what) = parse_mark(&body[..close]);
+        let fallback = what.strip_prefix(WRITTEN).unwrap_or(what);
+        // A construct elaboration expands into calls (a `for` loop's `get_ref(&v, i)`) is no
+        // name for one of them: its fallback is.
+        let construct = |s: &str| {
+            // A generated element borrow can span a whole labelled `for`. Skip its label,
+            // but not a character literal used as a receiver.
+            let s = s
+                .strip_prefix('\'')
+                .and_then(|t| t.split_once(':'))
+                .filter(|(label, _)| !label.contains('\''))
+                .map_or(s, |(_, rest)| rest.trim_start());
+            let head = s.split([' ', '\n', '\r', '\t', '{']).next().unwrap_or("");
+            matches!(
+                head,
+                "for" | "while" | "loop" | "if" | "match" | "with" | "unsafe"
+            )
+        };
+        let text = (sm.slice(at))
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !construct(s));
+        if let Some(t) = text {
+            let mut chars = t.chars().map(|c| if c.is_control() { ' ' } else { c });
+            out.extend(chars.by_ref().take(60));
+            if chars.next().is_some() {
+                out.push('…');
+            }
+        } else {
+            out.push_str(fallback);
+        }
+        rest = body.get(close + END.len_utf8()..).unwrap_or("");
+    }
+    out.push_str(rest);
+    Some(out)
+}
+
+/// A mark's body (`mark`): its span and what it stands for.
+fn parse_mark(body: &str) -> (Span, &str) {
     let mut parts = body.splitn(5, '.');
     let mut num = || {
         parts
@@ -138,7 +212,7 @@ fn resolve_mark(sm: &SourceMap, body: &str) -> String {
     };
     let (file, item, lo, hi) = (num(), num(), num(), num());
     let what = parts.next().unwrap_or("");
-    let call = Span {
+    let at = Span {
         file: match file {
             0 => FileId::Prelude,
             n => FileId::User(n - 1),
@@ -147,6 +221,12 @@ fn resolve_mark(sm: &SourceMap, body: &str) -> String {
         lo,
         hi,
     };
+    (at, what)
+}
+
+/// One mark's text (`mark`) of the call at `call`, its callee as written where the call is one
+/// of a value.
+fn resolve_mark(sm: &SourceMap, call: Span, what: &str) -> String {
     let callee = sm.callee_call(call);
     let (kind, rest) = what.split_at(what.len().min(1));
     match (kind, callee) {
@@ -274,8 +354,6 @@ fn generated_kind(word: &str) -> Option<(&'static str, &'static str)> {
     ];
     Some(if numbered("__it") {
         ("the iterator of a `for` loop", "_")
-    } else if numbered("__fmt") {
-        ("the string an `f\"…\"` literal builds", "_")
     } else if numbered("__t") {
         ("the value of the block", "_")
     } else if numbered("__p") {

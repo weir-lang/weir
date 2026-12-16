@@ -388,6 +388,12 @@ impl<'s> Builder<'s> {
                 let inner = self.expr(n.child_nodes().next().unwrap());
                 ExprKind::Try(Box::new(inner))
             }
+            SyntaxKind::ExprCoalesce => {
+                let mut exprs = n.child_nodes().map(|c| self.expr(c));
+                let lhs = exprs.next().unwrap();
+                let rhs = exprs.next().unwrap();
+                ExprKind::Coalesce(Box::new(lhs), Box::new(rhs))
+            }
             SyntaxKind::ExprAssign => {
                 let mut exprs = n.child_nodes().map(|c| self.expr(c));
                 let place = exprs.next().unwrap();

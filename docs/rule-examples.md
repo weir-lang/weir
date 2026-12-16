@@ -67,53 +67,24 @@ note: `main` runs within `realtime` here
 
 ## R-Canon
 
-From tests/surface/reject/R-interp-spec-no-radix-impl.weir.
+From tests/surface/reject/R-interp-borrowed-sink.weir.
 
 ```weir
-use std::string::{String};
-fn main() -> Int with Alloc {
-    let s = f"<{"ab":x}>";
-    destroy s;
-    0
+use std::string::{println};
+
+fn main() with Stdout {
+    let n = 1;
+    println(&f"{n} items");
 }
 ```
 
 ```text
-error[R-Canon]: no canonical handler of `std::string::FmtInt<Str>` serves
-                `T: canon(std::string::FmtInt)` of `std::string::int_fmt`
- --> example.weir:3:17
+error[R-Canon]: no canonical handler of `std::string::Display<&std::string::Formatted<Int, Str>>`
+                serves `T: canon(std::string::Display)` of `println`
+ --> example.weir:5:5
   |
-3 |     let s = f"<{"ab":x}>";
-  |                 ^^^^^^
-
-error[R-Canon]: no canonical handler of `std::string::Display<std::string::IntFmt<Str>>` serves
-                `B: canon(std::string::Display)` of `std::string::formatted`
- --> example.weir:3:17
-  |
-3 |     let s = f"<{"ab":x}>";
-  |                 ^^^^
-  = `canon std::string::Display<std::string::IntFmt<T>>` matches it at `T = Str`, and no canonical
-    handler of `std::string::FmtInt<Str>` serves `T: canon(std::string::FmtInt)` of
-    `canon std::string::Display<std::string::IntFmt<T>>`
-
-error[R-Canon]: no canonical handler of
-                `std::string::Display<std::string::Formatted<std::string::Formatted<Str, std::string::IntFmt<Str>>, Str>>`
-                serves `T: canon(std::string::Display)` of `String::push_fmt`
- --> example.weir:3:13
-  |
-3 |     let s = f"<{"ab":x}>";
-  |             ^
-  = `canon std::string::Display<std::string::Formatted<A, B>>` matches it at
-    `A = std::string::Formatted<Str, std::string::IntFmt<Str>>`, and no canonical handler of
-    `std::string::Display<std::string::Formatted<Str, std::string::IntFmt<Str>>>` serves
-    `A: canon(std::string::Display)` of `canon std::string::Display<std::string::Formatted<A, B>>`:
-    `canon std::string::Display<std::string::Formatted<A, B>>` matches it at
-    `B = std::string::IntFmt<Str>`, and no canonical handler of
-    `std::string::Display<std::string::IntFmt<Str>>` serves `B: canon(std::string::Display)` of
-    `canon std::string::Display<std::string::Formatted<A, B>>`:
-    `canon std::string::Display<std::string::IntFmt<T>>` matches it at `T = Str`, and no canonical
-    handler of `std::string::FmtInt<Str>` serves `T: canon(std::string::FmtInt)` of
-    `canon std::string::Display<std::string::IntFmt<T>>`
+5 |     println(&f"{n} items");
+  |     ^^^^^^^^^^^^^^^^^^^^^^
 ```
 
 ## R-Canonical

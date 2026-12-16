@@ -50,18 +50,12 @@ pub fn build_std(file: FileId, src: &str, root: &Node, bodies: Bodies) -> File {
     Builder::new(file, src).file(root, bodies)
 }
 
-/// The item of the embedded std whose whole tree is `node` (`parse_item`), as `build_std` of a
-/// whole parse of its file builds it: no std item writes an in-place length or a fact term's
-/// constant expression, whose `const` a file numbers (`lift_const`;
-/// `surface::tests::std_items_parse_alone_as_in_their_file`).
-pub fn build_std_item(file: FileId, src: &str, node: &Node) -> Item {
+/// A reached std item's whole body and the field defaults lifted from its declaration. Unlike
+/// in-place lengths, a default's name is independent of its position among the file's items.
+pub fn build_std_item(file: FileId, src: &str, node: &Node) -> (Item, Vec<Item>) {
     let b = Builder::new(file, src);
     let item = b.item(node);
-    assert!(
-        b.lifted.borrow().is_empty(),
-        "internal error: a std item writes an in-place length or a fact's constant expression"
-    );
-    item
+    (item, b.lifted.into_inner())
 }
 
 /// A string literal's text without its quotes.
@@ -315,7 +309,6 @@ impl<'s> Builder<'s> {
     /// `usize`, or `fact__k`, of `e`'s type, the file's `k`th, an item of the file's module, so
     /// `e` is read at module scope; its name.
     fn lift_const(&self, e: Expr, from: LiftedFrom, shown: String) -> Ident {
-        let mut lifted = self.lifted.borrow_mut();
         let span = e.span;
         // A fact's `const` is named at no text, so navigation from a name inside `e` reaches
         // that name's declaration; a length's name stands in an expression, where errors point.
@@ -335,19 +328,55 @@ impl<'s> Builder<'s> {
                 ("fact", at, None)
             }
             LiftedFrom::Check => unreachable!("a `const _` is written, not lifted"),
+            LiftedFrom::Default => unreachable!("a default is lifted by `field_default`"),
         };
         let name = Ident {
-            name: format!("{prefix}__{}", lifted.len()),
+            name: format!("{prefix}__{}", self.lifted.borrow().len()),
             span: at,
         };
+        self.push_lifted(name, ty, e, span, Lifted { shown, from })
+    }
+
+    /// The `const` struct `strukt`'s field `field`, written `field: ty = e`, lifts `e` to
+    /// (surface.md §3): `default__S__0f`, of the field's type, an item of the file's module, so
+    /// `e` is read at module scope. Named at no text, as a fact's is, and from the struct and
+    /// field, so a file's numbering of its other lifted `const`s does not move it.
+    fn field_default(&self, strukt: &Ident, field: &Ident, ty: Option<Ty>, e: Expr) -> Ident {
+        let name = Ident {
+            // The digit separates trailing and leading underscores (`A_.b` vs `A._b`).
+            name: format!("default__{}__0{}", strukt.name, field.name),
+            span: Span {
+                hi: e.span.lo,
+                ..e.span
+            },
+        };
+        let shown = self.shown(e.span);
+        let from = LiftedFrom::Default;
+        // The item spans its type, the field's, and `e`.
+        let span = Span {
+            lo: ty.as_ref().map_or(e.span.lo, |t| t.span.lo),
+            ..e.span
+        };
+        self.push_lifted(name, ty, e, span, Lifted { shown, from })
+    }
+
+    /// Adds the lifted `const` `name: ty = e`, spanning `span`, to the file; its name.
+    fn push_lifted(
+        &self,
+        name: Ident,
+        ty: Option<Ty>,
+        e: Expr,
+        span: Span,
+        lifted: Lifted,
+    ) -> Ident {
         let c = Const {
             name: name.clone(),
             ty,
             init: e,
             span,
-            lifted: Some(Lifted { shown, from }),
+            lifted: Some(lifted),
         };
-        lifted.push(Item {
+        self.lifted.borrow_mut().push(Item {
             public: false,
             test: None,
             kind: ItemKind::Const(c),
@@ -578,6 +607,8 @@ impl<'s> Builder<'s> {
                 .is_some_and(|t| t.kind == TokenKind::Kw && self.text(t) == "mut"),
             // `pub name: T` on a struct field (surface.md §11).
             public: self.has_kw(n, "pub"),
+            // A struct field's `= e`, lifted by `struct_decl`.
+            default: None,
             span: n.span(self.file),
         }
     }

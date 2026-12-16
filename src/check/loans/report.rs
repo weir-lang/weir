@@ -183,7 +183,7 @@ impl Ctx {
                     .map_or_else(|| "a later write".into(), |(c, _)| c.cause());
                 (
                     Rule::Loan,
-                    format!("the loan `{}`, ended by {cause}", loan.what),
+                    format!("the loan {}, ended by {cause}", loan.named()),
                 )
             }
             None => (Rule::Escape, self.locals[o].lost()),
@@ -210,13 +210,14 @@ impl Ctx {
         l: usize,
     ) -> (String, Vec<Note>) {
         let loan = &self.nodes.loans[&l];
-        let (end, at) = self.loan_end(l);
+        let (end, mut at) = self.loan_end(l);
         let what = &loan.what;
-        let (msg, taken, ended) = match end {
+        let named = loan.named();
+        let (msg, mut taken, ended) = match end {
             LoanEnd::Write(cause) => {
                 let kind = if loan.excl { "exclusive" } else { "shared" };
                 let msg = format!(
-                    "{who} holds the {kind} loan `{what}`, ended by {cause}: while a borrow is live, nothing else borrows its place `&mut` or writes it"
+                    "{who} holds the {kind} loan {named}, ended by {cause}: while a borrow is live, nothing else borrows its place `&mut` or writes it"
                 );
                 (
                     msg,
@@ -224,9 +225,44 @@ impl Ctx {
                     "and ended here".into(),
                 )
             }
-            LoanEnd::Shared { borrow, place } => {
+            // Pointed at the call, which the text writes, not at the receiver's borrow inside.
+            LoanEnd::Receiver {
+                call,
+                recv,
+                at: shown,
+            } => {
+                let kind = if loan.excl { "exclusive" } else { "shared" };
                 let msg = format!(
-                    "{who} holds the `{what}` borrow, which the shared borrow `{borrow}` ended: a shared borrow and a mutable one of the same place cannot both be used; take `{borrow}` after the last use of {who}, or read `{place}` through {who}"
+                    "{who} holds the {kind} loan {named}, ended by the `&mut` borrow of `{recv}` that `{call}` takes: while a borrow is live, nothing else borrows its place `&mut` or writes it"
+                );
+                at = shown;
+                let ended =
+                    format!("`{call}` borrows its receiver `{recv}` `&mut` here, ending it");
+                (msg, "the loan is taken here".into(), ended)
+            }
+            LoanEnd::Shared {
+                borrow,
+                place,
+                call: Some(shown),
+            } => {
+                let msg = format!(
+                    "{who} holds the exclusive borrow {named}, which the shared borrow of `{place}` that `{borrow}` takes ended: a shared borrow and a mutable one of the same place cannot both be used; call `{borrow}` after the last use of {who}, or read `{place}` through {who}"
+                );
+                at = shown;
+                let ended = format!("`{borrow}` borrows its receiver `{place}` here, ending it");
+                (msg, "the `&mut` borrow is taken here".into(), ended)
+            }
+            LoanEnd::Shared {
+                borrow,
+                place,
+                call: None,
+            } => {
+                let msg = format!(
+                    "{who} holds the {}, which the shared borrow `{borrow}` ended: a shared borrow and a mutable one of the same place cannot both be used; take `{borrow}` after the last use of {who}, or read `{place}` through {who}",
+                    match loan.recv {
+                        Some(_) => format!("exclusive borrow {named}"),
+                        None => format!("{named} borrow"),
+                    }
                 );
                 let ended = format!("the shared borrow `{borrow}` is taken here, which ends it");
                 (msg, "the `&mut` borrow is taken here".into(), ended)
@@ -256,7 +292,7 @@ impl Ctx {
                     (false, true) => format!("`{borrow}` reaches what `{what}` lends; take `{borrow}` after the last use of `{what}`, or read through `{what}`"),
                 };
                 let msg = format!(
-                    "{who} holds the {kind} loan `{what}`, {how}, which {by}`{borrow}` ended: {advice}"
+                    "{who} holds the {kind} loan {named}, {how}, which {by}`{borrow}` ended: {advice}"
                 );
                 let ended = match shared {
                     false => {
@@ -272,22 +308,29 @@ impl Ctx {
                 if site.is_some_and(|s| s.file == at.file && s.lo <= at.lo && at.hi <= s.hi) =>
             {
                 let msg = format!(
-                    "{who} holds the reborrow `{what}`, which the use of `{v}` ended as it moved `{v}` into {who}: a reborrow through an `&mut` is not used once that `&mut` is used again; take the reborrow through {who} after `{v}` is moved into it, or read through {who}"
+                    "{who} holds the reborrow {named}, which the use of `{v}` ended as it moved `{v}` into {who}: a reborrow through an `&mut` is not used once that `&mut` is used again; take the reborrow through {who} after `{v}` is moved into it, or read through {who}"
                 );
                 let ended = format!("`{v}` is moved into {who} here");
                 (msg, "the reborrow is taken here".into(), ended)
             }
             LoanEnd::Use(v) => {
                 let msg = format!(
-                    "{who} holds the reborrow `{what}`, which the use of `{v}` ended: a reborrow through an `&mut` is not used once that `&mut` is used again; use {who} before this use of `{v}`, or reborrow after it"
+                    "{who} holds the reborrow {named}, which the use of `{v}` ended: a reborrow through an `&mut` is not used once that `&mut` is used again; use {who} before this use of `{v}`, or reborrow after it"
                 );
                 let ended = format!("`{v}` is used here");
                 (msg, "the reborrow is taken here".into(), ended)
             }
         };
+        if let Some(r) = loan.recv {
+            taken = format!(
+                "`{}` borrows its receiver `{}` here",
+                r.call_text(what),
+                r.recv_text(what)
+            );
+        }
         let notes = vec![
             Note {
-                span: loan.span,
+                span: loan.taken_at(),
                 msg: taken,
                 surface: None,
             },

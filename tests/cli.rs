@@ -4130,7 +4130,7 @@ fn owned_cause_found_along_what_is_reached() {
         (
             "main.weir",
             sorted.to_string(),
-            "main.weir:12:9: error[R-Loan]: argument 1 holds the shared loan `Buf::get_ref(&self.items, _)`, ended by `Buf::slice_mut(&mut sorted, 0usize, sorted.len)`: while a borrow is live, nothing else borrows its place `&mut` or writes it; a value of type parameter `T` counts as holding a borrow unless its bound says `owned` (`copy` admits `&U`): declare `T: owned` (no borrow inside it, as Rust's `T: 'static`)\n",
+            "main.weir:12:9: error[R-Loan]: argument 1 holds the shared loan `Buf::get_ref(&self.items, _)`, ended by `sorted.sort()`: while a borrow is live, nothing else borrows its place `&mut` or writes it; a value of type parameter `T` counts as holding a borrow unless its bound says `owned` (`copy` admits `&U`): declare `T: owned` (no borrow inside it, as Rust's `T: 'static`)\n",
         ),
         (
             "main.w",
@@ -4148,6 +4148,11 @@ fn owned_cause_found_along_what_is_reached() {
         let out = out + &err;
         assert_eq!(code, 1, "{out}");
         assert!(out.contains(want), "{want}\n{out}");
+        if src == sorted {
+            let labelled = src.replace("for x in", "'items: for x in");
+            let (_, _, err) = run(file, &labelled, &["check", "--format", "short"]);
+            assert!(err.contains(want), "{want}\n{err}");
+        }
     }
 }
 
@@ -8277,7 +8282,7 @@ fn nested_counted_loops_name_their_own_iterator() {
         loans,
         [
             "nested.weir:11:9: error[R-Loan]: the iterator of the `for` loop at line 11 holds the \
-          exclusive loan `&mut e`, ended by the call of `Deque::push_back`, which writes through \
+          exclusive loan `&mut e`, ended by the call `e.push_back(*y)`, which writes through \
           the receiver `e`: while a borrow is live, nothing else borrows its place `&mut` or \
           writes it"
         ]
@@ -8355,6 +8360,37 @@ fn refused_drops_bound_reported_at_the_declaration_only() {
     assert_eq!(err.lines().count(), 2, "{err}");
 }
 
+/// A loan a method call takes of its receiver, which the text borrows with no `&`, is named and
+/// pointed at by that call as written, a plain receiver or an indexed one, and so is a method
+/// call's `&mut` borrow of an indexed receiver that ends it; the report stays at the later use.
+#[test]
+fn receiver_loan_named_by_its_call() {
+    let map = include_str!("surface/reject/R-surface-loan-receiver-map-insert.weir");
+    let (code, _, err) = run("map.weir", map, &["check", "--format", "short"]);
+    assert_eq!(code, 1, "{err}");
+    assert_eq!(
+        err,
+        "map.weir:11:11: error[R-Loan]: `v` holds the shared loan of `table` that \
+         `table.get(&key)` takes, ended by the call `table.insert(\"b\", 2)`, which writes \
+         through the receiver `table`: while a borrow is live, nothing else borrows its place \
+         `&mut` or writes it\n\
+         map.weir:9:13: note: `table.get(&key)` borrows its receiver `table` here\n\
+         map.weir:10:5: note: and ended here\n"
+    );
+    let indexed = include_str!("surface/reject/R-surface-loan-receiver-indexed.weir");
+    let (code, _, err) = run("indexed.weir", indexed, &["check", "--format", "short"]);
+    assert_eq!(code, 1, "{err}");
+    assert_eq!(
+        err,
+        "indexed.weir:15:6: error[R-Loan]: `r` holds the shared loan of `s[i]` that `s[i].get()` \
+         takes, ended by the `&mut` borrow of `s[i]` that `s[i].set(3)` takes: while a borrow is \
+         live, nothing else borrows its place `&mut` or writes it\n\
+         indexed.weir:13:13: note: `s[i].get()` borrows its receiver `s[i]` here\n\
+         indexed.weir:14:5: note: `s[i].set(3)` borrows its receiver `s[i]` `&mut` here, ending \
+         it\n"
+    );
+}
+
 /// A method's receiver is named as the receiver, not as argument 1, and its later uses add no
 /// second report (decision 7207).
 #[test]
@@ -8364,12 +8400,12 @@ fn ended_receiver_borrow_names_the_receiver_once() {
     assert_eq!(code, 1, "{err}");
     assert_eq!(
         err,
-        "receiver.weir:13:5: error[R-Loan]: the receiver `r` holds the `&mut c` borrow, which the \
-         shared borrow `&c` ended: a shared borrow and a mutable one of the same place cannot \
-         both be used; take `&c` after the last use of the receiver `r`, or read `c` through the \
-         receiver `r`\n\
+        "receiver.weir:13:5: error[R-Loan]: the receiver `r` holds the exclusive borrow `&mut c`, \
+         which the shared borrow of `c` that `c.get()` takes ended: a shared borrow and a mutable \
+         one of the same place cannot both be used; call `c.get()` after the last use of the \
+         receiver `r`, or read `c` through the receiver `r`\n\
          receiver.weir:12:13: note: the `&mut` borrow is taken here\n\
-         receiver.weir:13:11: note: the shared borrow `&c` is taken here, which ends it\n"
+         receiver.weir:13:11: note: `c.get()` borrows its receiver `c` here, ending it\n"
     );
 }
 
@@ -8780,7 +8816,7 @@ fn query_answers_std_items_from_the_whole_std_load() {
     assert_eq!(code, 0, "{err}");
     assert_eq!(
         out,
-        "q1.weir:4:5\n<std>/buf.weir:790:25\n<std>/buf.weir:877:13\n<std>/bytes.weir:232:21\n\
+        "q1.weir:4:5\n<std>/buf.weir:800:25\n<std>/buf.weir:887:13\n<std>/bytes.weir:232:21\n\
          <std>/bytes.weir:240:21\n<std>/bytes.weir:727:31\n<std>/iter.weir:661:28\n\
          <std>/iter.weir:696:41\n<std>/iter.weir:696:62\n<std>/iter.weir:1181:17\n\
          <std>/iter.weir:1182:17\n<std>/iter.weir:1222:24\n<std>/iter.weir:1248:9\n"
@@ -10212,25 +10248,23 @@ fn generated_names_speak_surface() {
              0\n\
          }\n",
     );
-    let it = "error[R-Loan]: the iterator of the `for` loop at line 5 holds the shared loan `&v`";
+    let it = "error[R-Loan]: the iterator of the `for` loop at line 5 holds the shared loan of `v` \
+              that `v.iter()`\n               takes, ended by the call `v.push(*x)`";
     assert_eq!(pull.matches(it).count(), 1, "{pull}");
     // Through a borrow: a use of the moved `s` itself is W-Move alone (its R-Escape is not shown).
     let hole = check(
-        "use std::string::{String};\n\
+        "use std::string::{String, println};\n\
          fn main() -> Int with Alloc, Stdout {\n\
              let s = String::from_str(\"a\");\n\
              let r = &s;\n\
              let t = s;\n\
-             f\"{r}\".println();\n\
+             println(f\"{r}\");\n\
              0\n\
          }\n",
     );
-    // The hole names itself, and the literal's text, which borrows it, is named as the text.
+    // The hole names itself and the sink names the argument that borrows it.
     assert!(hole.contains("`r` depends on `s`"), "{hole}");
-    assert!(
-        hole.contains("the text of the `f\"…\"` at line 6 depends on `s`"),
-        "{hole}"
-    );
+    assert!(hole.contains("argument 1 depends on `s`"), "{hole}");
     let replaced = format!("{ROOT}/tests/surface/reject/R-owner-replace-field.weir");
     let temp = check(&std::fs::read_to_string(replaced).expect("case"));
     // The types are quoted in surface syntax (decision 4531).
@@ -10641,8 +10675,8 @@ fn slice_pattern_refusals_name_the_form_that_matches() {
 }
 
 /// An `f"…"` literal's diagnostics are each once, where the source has them (surface.md §5,
-/// decisions 4042, 10449): a missing `Alloc` at the literal (not again at its generated
-/// `push_fmt`) beside a hole's unknown name, with another hole's own missing `Alloc` its note,
+/// decisions 4042, 10449): a missing `Alloc` at explicit materialization beside a hole's
+/// unknown name, with another hole's own missing `Alloc` its note,
 /// the function's other use (surface.md §12 "One `S-Cap` per unit and capability"); a hole
 /// without `Display` after another hole at that hole; a moved value a hole borrows named by the
 /// hole, the text after it adding no report of its own.
@@ -10660,7 +10694,7 @@ fn interpolated_literal_reports_each_error_once_where_written() {
              *b\n\
          }\n\
          fn label(n: Int) -> usize {\n\
-             let s = f\"n = {zz}, twice {mk()}\";\n\
+             let s = String::from_fmt(f\"n = {zz}, twice {mk()}\");\n\
              let k = s.byte_len();\n\
              destroy s;\n\
              k\n\
@@ -10673,13 +10707,13 @@ fn interpolated_literal_reports_each_error_once_where_written() {
     assert_eq!(
         errors,
         [
-            "main.weir:7:9: error[S-Cap]: no `Alloc` capability in scope, which `String::with_capacity` needs; 1 other use in `label` needs `Alloc` too",
-            "main.weir:7:16: error[S-Name]: `zz` is not in scope",
+            "main.weir:7:33: error[S-Name]: `zz` is not in scope",
+            "main.weir:7:9: error[S-Cap]: no `Alloc` capability in scope, which `String::from_fmt` needs; 1 other use in `label` needs `Alloc` too",
         ],
         "{no_alloc}"
     );
     assert!(
-        no_alloc.contains("main.weir:7:28: note: `mk` needs `Alloc` here too"),
+        no_alloc.contains("main.weir:7:45: note: `mk` needs `Alloc` here too"),
         "{no_alloc}"
     );
     let second_hole = check(
@@ -10688,7 +10722,7 @@ fn interpolated_literal_reports_each_error_once_where_written() {
          fn main() -> Int {\n\
              let a = 1;\n\
              let p = Point { x: 2 };\n\
-             let f = &f\"{a}{p}\";\n\
+             let _f = f\"{a}{p}\";\n\
              0\n\
          }\n",
     );
@@ -10698,12 +10732,12 @@ fn interpolated_literal_reports_each_error_once_where_written() {
          main.weir:6:16: help: `Display` has no derive: write `impl Display for Point { fn fmt(&self) with Fmt { … } }` beside `Point`'s declaration, with `use std::string::{Display, Fmt};`\n",
     );
     let moved = check(
-        "use std::string::{String};\n\
+        "use std::string::{String, println};\n\
          fn main() -> Int with Alloc, Stdout {\n\
              let s = String::from_str(\"a\");\n\
              let r = &s;\n\
              let t = s;\n\
-             f\"a{r}\".println();\n\
+             println(f\"a{r}\");\n\
              0\n\
          }\n",
     );
@@ -10711,10 +10745,10 @@ fn interpolated_literal_reports_each_error_once_where_written() {
     assert_eq!(
         errors,
         [
-            "main.weir:6:5: error[R-Escape]: `r` depends on `s`, which has been moved or destroyed",
-            "main.weir:6:5: error[R-Escape]: the interpolated value `r` depends on `s`, which has been moved or destroyed",
-            "main.weir:6:5: error[R-Escape]: the temporary holding `r` depends on `s`, which has been moved or destroyed",
-            "main.weir:6:1: error[R-Escape]: the text of the `f\"…\"` at line 6 depends on `s`, which has been moved or destroyed",
+            "main.weir:6:13: error[R-Escape]: `r` depends on `s`, which has been moved or destroyed",
+            "main.weir:6:13: error[R-Escape]: the interpolated value `r` depends on `s`, which has been moved or destroyed",
+            "main.weir:6:13: error[R-Escape]: the temporary holding `r` depends on `s`, which has been moved or destroyed",
+            "main.weir:6:1: error[R-Escape]: argument 1 depends on `s`, which has been moved or destroyed",
         ],
         "{moved}"
     );
@@ -10793,9 +10827,9 @@ fn format_specification_diagnostics_are_pinned() {
     let parse_src = "use std::string::{String};\n\
          fn main() -> Int {\n\
          \x20   let a = 1;\n\
-         \x20   let f = &f\"{a:#?} {a:8.*}\";\n\
-         \x20   let g = &f\"<{a:>4 }>\";\n\
-         \x20   let h = &f\"{a b}\";\n\
+         \x20   let _f = f\"{a:#?} {a:8.*}\";\n\
+         \x20   let _g = f\"<{a:>4 }>\";\n\
+         \x20   let _h = f\"{a b}\";\n\
          \x20   0\n\
          }\n";
     let parse = check(parse_src);
@@ -10822,8 +10856,8 @@ fn format_specification_diagnostics_are_pinned() {
          \x20   let a = 1;\n\
          \x20   let s = \"ab\";\n\
          \x20   let p = Point { x: 2 };\n\
-         \x20   let g = &f\"{a:04}{s:x}\";\n\
-         \x20   let h = &f\"[{p:>5?}]\";\n\
+         \x20   let _g = f\"{a:04}{s:x}\";\n\
+         \x20   let _h = f\"[{p:>5?}]\";\n\
          \x20   0\n\
          }\n",
     );
@@ -10842,12 +10876,12 @@ fn format_specification_diagnostics_are_pinned() {
     // A moved value a spec'd hole borrows is named by the hole's expression, in the view and in
     // the literal's call alike (`Made::View`).
     let moved = check(
-        "use std::string::{String};\n\
+        "use std::string::{String, println};\n\
          fn main() -> Int with Alloc, Stdout {\n\
          \x20   let o = String::from_str(\"a\");\n\
          \x20   let r = &o;\n\
          \x20   let t = o;\n\
-         \x20   f\"a{r:>3}\".println();\n\
+         \x20   println(f\"a{r:>3}\");\n\
          \x20   0\n\
          }\n",
     );
@@ -10857,12 +10891,12 @@ fn format_specification_diagnostics_are_pinned() {
             .filter(|l| l.contains("error["))
             .collect::<Vec<_>>(),
         [
-            "main.weir:6:9: error[R-Escape]: `r` depends on `o`, which has been moved or destroyed",
-            "main.weir:6:9: error[R-Escape]: the interpolated value `r` depends on `o`, which has been moved or destroyed",
-            "main.weir:6:9: error[R-Escape]: the temporary holding `r:>3` depends on `o`, which has been moved or destroyed",
-            "main.weir:6:9: error[R-Escape]: the interpolated value `r` depends on `o`, which has been moved or destroyed",
-            "main.weir:6:9: error[R-Escape]: the temporary holding `r` depends on `o`, which has been moved or destroyed",
-            "main.weir:6:5: error[R-Escape]: the text of the `f\"…\"` at line 6 depends on `o`, which has been moved or destroyed",
+            "main.weir:6:17: error[R-Escape]: `r` depends on `o`, which has been moved or destroyed",
+            "main.weir:6:17: error[R-Escape]: the interpolated value `r` depends on `o`, which has been moved or destroyed",
+            "main.weir:6:17: error[R-Escape]: the temporary holding `r:>3` depends on `o`, which has been moved or destroyed",
+            "main.weir:6:17: error[R-Escape]: the interpolated value `r` depends on `o`, which has been moved or destroyed",
+            "main.weir:6:17: error[R-Escape]: the temporary holding `r` depends on `o`, which has been moved or destroyed",
+            "main.weir:6:5: error[R-Escape]: argument 1 depends on `o`, which has been moved or destroyed",
         ],
         "{moved}"
     );

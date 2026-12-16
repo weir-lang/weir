@@ -103,6 +103,18 @@ impl Report {
         self.unresolved.truncate(m.unresolved);
     }
 
+    /// Undoes each error reported since `m` that repeats one reported before it: a type lowered
+    /// a second time, a field's default's, reports only what the first lowering did not.
+    pub fn drop_repeats_since(&mut self, m: Mark) {
+        let (before, since) = self.errors.split_at(m.errors);
+        let kept: Vec<SurfaceError> = (since.iter())
+            .filter(|e| !before.contains(e))
+            .cloned()
+            .collect();
+        self.errors.truncate(m.errors);
+        self.errors.extend(kept);
+    }
+
     /// Undoes the errors reported since `m`, and only them: a lowering repeated (an arm in two
     /// leaves) reports what it records once.
     pub fn drop_errors_since(&mut self, m: Mark) {

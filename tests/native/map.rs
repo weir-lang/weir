@@ -38,8 +38,8 @@ fn kept(dir: &Dir) -> Result<Unit, ErrorKind> with Fs, Stdin, Stdout, Alloc {
 // What `map` answers for `path`.
 fn said(dir: &Dir, what: Str, path: &[u8]) with Fs, Stdout {
     match dir.map(path) {
-        Ok(_) => print(&f"{what}: mapped\n"),
-        Err(e) => print(&f"{what}: {e}\n"),
+        Ok(_) => print(f"{what}: mapped\n"),
+        Err(e) => print(f"{what}: {e}\n"),
     }
 }
 
@@ -47,7 +47,7 @@ fn main() -> Int with Sys, Stdin, Stdout, Alloc {
     with Blocking {
         match cwd() {
             Ok(dir) => {
-                if let Err(e) = kept(&dir) { print(&f"refused: {e}\n") };
+                if let Err(e) = kept(&dir) { print(f"refused: {e}\n") };
                 match dir.create(b"w.txt") {
                     Ok(w) => {
                         said(&dir, "open for writing", b"w.txt");
@@ -166,7 +166,7 @@ fn deep(dir: &Dir, n: Int) -> Int with Fs, Stdout, Alloc {
             if m.bytes().len() == 3 { k +% 1 } else { k }
         },
         Err(e) => {
-            print(&f"refused at depth {n}: {e}\n");
+            print(f"refused at depth {n}: {e}\n");
             0
         },
     }
@@ -175,8 +175,8 @@ fn deep(dir: &Dir, n: Int) -> Int with Fs, Stdout, Alloc {
 // What `map` answers for `path`.
 fn said(dir: &Dir, what: Str, path: &[u8]) with Fs, Stdout {
     match dir.map(path) {
-        Ok(_) => print(&f"{what}: mapped\n"),
-        Err(e) => print(&f"{what}: {e}\n"),
+        Ok(_) => print(f"{what}: mapped\n"),
+        Err(e) => print(f"{what}: {e}\n"),
     }
 }
 
@@ -184,7 +184,7 @@ fn main() -> Int with Sys, Stdout, Alloc {
     with Blocking {
         match cwd() {
             Ok(dir) => {
-                print(&f"mapped {deep(&dir, 300)}\n");
+                print(f"mapped {deep(&dir, 300)}\n");
                 said(&dir, "a FIFO", b"q");
                 said(&dir, "64 MiB", b"mid");
                 said(&dir, "6 GiB", b"big");
@@ -337,10 +337,10 @@ use std::string::{print};
 fn two(dir: &Dir) with Fs, Stdout {
     match dir.map(b"a") {
         Ok(_held) => match dir.map(b"b") {
-            Ok(_) => print(&f"a: mapped\nb: mapped\n"),
-            Err(e) => print(&f"a: mapped\nb: {e}\n"),
+            Ok(_) => print(f"a: mapped\nb: mapped\n"),
+            Err(e) => print(f"a: mapped\nb: {e}\n"),
         },
-        Err(e) => print(&f"a: {e}\n"),
+        Err(e) => print(f"a: {e}\n"),
     }
 }
 
@@ -413,7 +413,7 @@ fn fills(dir: &Dir) -> Result<Unit, ErrorKind> with Fs, Stdin, Stdout, Alloc {
     let x = a.bytes();
     if 0 < x.len() {
         let first = x[0];
-        print(&f"{x.len()} {first} {big.len()}\n")
+        print(f"{x.len()} {first} {big.len()}\n")
     };
     Ok(())
 }
@@ -422,7 +422,7 @@ fn main() -> Int with Sys, Stdin, Stdout, Alloc {
     with Blocking {
         match cwd() {
             Ok(dir) => {
-                if let Err(e) = fills(&dir) { print(&f"refused: {e}\n") };
+                if let Err(e) = fills(&dir) { print(f"refused: {e}\n") };
                 0
             },
             Err(_) => 1,

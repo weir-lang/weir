@@ -31,7 +31,7 @@ const PRINT_LOOP: &str = "use std::string::{println};
 fn main() with Stdout {
     let i = 0;
     loop {
-        println(&f\"line {i}\");
+        println(f\"line {i}\");
         i +%= 1
     }
 }
@@ -306,7 +306,7 @@ fn stdout_unanswered_failure_fails_only_a_run_ending_0() {
 /// run with the halt's status, no signal and no second attempt.
 #[test]
 fn stderr_failures_end_without_masking_the_status() {
-    let eloop = "use std::string::{eprintln};\n\nfn main() with Stderr {\n    let i = 0;\n    loop {\n        eprintln(&f\"line {i}\");\n        i +%= 1\n    }\n}\n";
+    let eloop = "use std::string::{eprintln};\n\nfn main() with Stderr {\n    let i = 0;\n    loop {\n        eprintln(f\"line {i}\");\n        i +%= 1\n    }\n}\n";
     let bin = surface(eloop, O0);
     let mut child = (on(&bin, Device::Sim, false).stdin(Stdio::null()))
         .stdout(Stdio::null())

@@ -227,6 +227,14 @@ Every Core W construct states its lowering and cost when introduced (design deci
 | `comptime match &x { [v](p) => e }` (W-FieldLoop clause 6) | a `switch` on the tag (none for a struct) with one copy of `e` per variant and an unreachable default, `p` the scrutinee's address | as a hand-written `match`: derived `Clone` of `Shape` through `comptime match`, inlined into its loop, is 21 IR / 23 x86-64 instructions at `-O2` and 40.1M `instructions:u` over 10M clones, as the hand-written `match` (`bench/derive/`, decision 823) | one copy of `e` per variant |
 | `coin()`, `choice(n)` (decision 4000) | a call of `weir_rt_coin()` or `weir_rt_choice(n)`: under the runtime lock, the next answers of the binary's `--coins` path, `true` (1) at the answer indices it lists (decision 4520) and `false` (0) at every other | one runtime call and lock per choice; none in a program that writes neither (`std::rand::Calm`'s draws answer constants and call neither) | one call per site |
 
+The surface forms below introduce no new Core W construct. Their costs are those of the explicit forms (surface.md §§5, 8).
+
+| Surface form | Lowering | Runtime cost | Code-size cost |
+|---|---|---|---|
+| `o ?? fallback` | match the once-evaluated `Option`, moving the payload on `Some` | one discriminant test, only the selected arm | the two arms, no callback |
+| A borrowed `Buf` where a slice is expected | a view of the initialized prefix, as for `&b[..]` | read the data pointer and length, no element copy | as the written view |
+| `f"…"` | borrow the parts for `Display`; `String::from_fmt` requests owned text | evaluate each hole once, formatting on demand; no intermediate string. `from_fmt` measures and then writes nonempty text | as the explicit formatting views and sink calls |
+| Omitted struct field with a default | the field's constant at the literal | as an explicit constant initializer | as the explicit field |
 ---
 
 ## 2. Judgment forms

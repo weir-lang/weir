@@ -194,9 +194,13 @@ impl Checker<'_> {
                 true => ("may hand back", " to be written through"),
                 false => ("writes through", ""),
             };
+            // A method call `x.m(…)` writing its receiver is named as written.
+            let call = match self.receivers.get(&a.id) {
+                Some(r) => format!("`{}`", r.call_text(callee.trim_matches('`'))),
+                None => format!("of {}", crate::syntax::call_name(span, callee)),
+            };
             let cause = format!(
-                "the call of {}, which {does} {}{then}",
-                crate::syntax::call_name(span, callee),
+                "the call {call}, which {does} {}{then}",
                 ctx.arg_name(a, i + 1, span)
             );
             // A callee that may change a shape behind the operand ends every borrow into its

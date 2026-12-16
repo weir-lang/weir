@@ -7,13 +7,14 @@ It grows with the language. When a review rewrites code that checked into a bett
 | Instead of | Write | § |
 |---|---|---|
 | `match o { Some(x) => { … }, None => () }` | `if let Some(x) = o { … }` | 1 |
-| `let x = match o { Some(x) => x, None => return … };` | `let Some(x) = o else { return … };` | 1 |
+| `let x = match o { Some(x) => x, None => return … };`, `let Some(x) = o else { return … };` on an `Option` | `let x = o ?? return …;` (`?? continue`, `?? break`); `let … else` for any other pattern, or an `else` that does work first | 1 |
 | `match r { Ok(v) => v, Err(e) => return Err(e) }` | `r?` | 1 |
 | Rust's `try_fold(0, \|r, d\| r.checked_mul(10)?.checked_add(d))` for a fold that can fail | `for d in v.iter() { r = r.checked_mul(10)?.checked_add(*d)? }`: as short, and std's `try_fold` steps `*acc` in place (`\|acc, d\| { *acc = …?; Ok(()) }`) | 24 |
-| `match r { Ok(v) => Some(v), Err(_) => None }` | `r.ok()`; likewise `r.err()`, `o.unwrap_or(d)`, `o.ok_or(e)`, `o.map(f)` | 1 |
-| `match m.get(&k) { Some(v) => *v, None => 0 }` | `m.get(&k).copied().unwrap_or(0)`; `cloned()` for a `Clone` value | 1 |
+| `match r { Ok(v) => Some(v), Err(_) => None }` | `r.ok()`; likewise `r.err()`, `o.ok_or(e)`, `o.map(f)` | 1 |
+| `match o { Some(v) => v, None => d }`, `o.unwrap_or(d)`, `o.unwrap_or_else(\|\| d)` on an `Option` | `o ?? d`: `d` is evaluated only on `None`, with no closure | 1 |
+| `match m.get(&k) { Some(v) => *v, None => 0 }` | `m.get(&k).copied() ?? 0`; `cloned()` for a `Clone` value | 1 |
 | `m.get(&String::from_str(w))`, or `get_mut(&w)` then `insert(w, 1)` with `w` made from bytes: an owned key built to look one up | `m.get_view(w.as_bytes())`, `m.get_or_insert_view(b, \|b\| (key, 0))`: a `String` or `Buf<u8>` key looked up by its bytes, a struct key by a view of its own (`std::cmp::KeyView`), the key made only on a miss | 1 |
-| `match o { Some(s) => s, None => String::new() }` | `o.unwrap_or_else(\|\| String::new())`: an owning or costly default is made only on `None` | 1 |
+| `match o { Some(s) => s, None => String::new() }` | `o ?? String::new()`: an owning or costly default is made only on `None` | 1 |
 | `match r { Ok(_) => { … }, Err(_) => () }`, a payload never read | `if r.is_ok() { … }`; `if send(fd, &b) == Ok(1) { … }` for the one success that counts | 1 |
 | `loop { match c.next() { Some(x) => { … }, None => break } }` | `while let Some(x) = c.next() { … }` | 1 |
 | `match op() { Ok(_) => (), Err(f) => abort(…f…) }` | `if let Err(f) = op() { abort(…f…) }` | 1 |
@@ -26,6 +27,7 @@ It grows with the language. When a review rewrites code that checked into a bett
 | `if i +% j < a.len() { a[i +% j] }`, `if f(x) < n { v[f(x)] }`: a test of an expression or call as written, which gives no fact | `let k = i +% j; if k < a.len() { a[k] }`: bind it, then test and index the local | 4 |
 | `if k <= 21 { … &d[k..] … }` at every call of a helper that knows `k <= 21` | `ensures result <= 21` on the helper; no test at its calls | 4 |
 | one struct literal of zeros at every site, three field-by-field `+%` | `const ZERO` and an `add` method on the type | 5 |
+| `Options { retries: 3, verbose: false, port: 80 }` at every site, or a `fn new(port: u16) -> Options` only to fill the same settings | field defaults, `retries: usize = 3`, and literals that write what differs, `Options { port: 80 }`; a constructor where the starting value allocates or needs a capability | 5 |
 | `const fn` on a function only its own package's `const`s call; a library's `pub fn` its users' `const`s need, left unmarked | no mark within a package; `pub const fn` on what another package's `const` may call, a promise its next release keeps | 5 |
 | `match r { Ok(v) => v, Err(_) => Panic.panic("m") }` in a test | `r.expect("m")` for a setup step, whose halt shows the error by `Debug` (`m: NotFound`); `assert_ok(r)` for a check | 6 |
 | `if a != b { Panic.panic("…") }`, `if f(1) != 80 \|\| f(7) != 80 { … }` in a test | `assert_eq(a, b)`, one per compared value | 6 |
@@ -40,7 +42,7 @@ It grows with the language. When a review rewrites code that checked into a bett
 | a `while i < b.len() { if b[i] == b'\n' { … } }` loop to find, count or skip bytes | `find(b, i, b'\n')`, `count`, `skip_while`, or `for blk in blocks(b, i, fill)` with `blk.eq(c)` masks (`std::scan`) | 9 |
 | a hand-written `contains`, `rfind`, `starts_at`, `repeat` or decimal append over bytes or text | `b.rfind(p)`, `b.find_any(set)`, `b.strip_prefix(p)`, `b.repeat(n)` on bytes, `std::bytes::contains(b, p)` for a subsequence, `put_uint(&mut out, n)`; `s.find(p)`, `s.split(",")`, `s.trim()` on a `Str` or `String`, `out.push_fmt(&n)` into a `String in heap` | 9 |
 | `trim(b)`, `find(b, p)`, `parse_u64(w)`: `std::bytes`' functions called as functions | `b.trim()`, `b.find(p)`, `w.parse_u64()`, on a `&[u8]`, a `[u8; N]` or a `Buf<u8>` | 8 |
-| `v.as_bytes()` to pass a `Buf<u8>`'s bytes for a `&[u8]` | `&v[..]`, `&v[a..b]` | 8 |
+| `v.as_bytes()` or `&v[..]` to pass a `Buf`'s elements for a `&[T]` (a `Buf<u8>`'s for a `&[u8]`) | `&v` (`&mut v` for a `&mut [T]`), `b` itself for a `b: &Buf<T>`; `&v[a..b]` for a range | 8 |
 | a hand-written `Simd` loop where `std::scan` has the kernel; `v >> Simd::splat(4)` with `Panic` in the row; a table as a `load` from a view | `std::scan`; `v >> 4`; `const T: [u8; 16] = […]` and `Simd::from_array(T)` | 9 |
 | a handler installed inside library code | the effect in the function's row; the handler in `main` or the test | 7 |
 | an `enum` of policies matched at every use in a hot loop, or a policy handed down as a parameter, where one choice holds for the whole run | an effect with one handler per policy, installed where the choice is made: `if dense { with Table(&mut t) { search() } } else { with Sparse(&mut m) { search() } }`; each handler gets its own instance, with no branch per operation | 29 |
@@ -54,15 +56,15 @@ It grows with the language. When a review rewrites code that checked into a bett
 | `f: Box<dyn Fn(&[T]) -> T>` built with `Box::new(\|xs\| …)` | `f: Box<dyn Fn(&[T]) -> T>` built with `f: \|xs: &[T]\| …` | 16 |
 | `(*b).clone()` then dropping `b`, or `replace(&mut *b, placeholder)`, to take a value out of an owned box | `Box::into_inner(b)` | 18 |
 | `impl<T> Stack<T> { fn len … }` beside `impl<T: drops {Alloc}> Stack<T> { fn push … }`, split only for the bound | one `impl<T: drops {Alloc}> Stack<T>` holding both: `len`, with no `Alloc` in its row, takes no bound | 19 |
-| `file.write_all(f"…".as_bytes())?` on a `Writer` per line, number or record | `let out = dir.create(p)?.buffered();`, `out.write_fmt(&f"…")?` per piece, `out.close()` | 20 |
-| `s.push_string(&f"…")`, `let t = f"…";` only to write `t`: a `String` built to be copied | `s.push_fmt(&f"…")`, `println(&f"…")`, `out.write_fmt(&f"…")`: `&f"…"` formats into the sink, no `String` | 20 |
+| `file.write_all(String::from_fmt(f"…").as_bytes())?` on a `Writer` per line, number or record | `let out = dir.create(p)?.buffered();`, `out.write_fmt(f"…")?` per piece, `out.close()` | 20 |
+| `s.push_string(&String::from_fmt(f"…"))`, `let t = String::from_fmt(f"…");` only to write `t`: a `String` built to be copied | `s.push_fmt(f"…")`, `println(f"…")`, `out.write_fmt(f"…")`: `f"…"` formats into the sink, no `String` | 20 |
 | `s.push_padded(&n, 4, '0')`, a hand-written hex digit loop, `s.push_fixed(x, 3)`, `f"{debugged(&v)}"`, for a literal width, radix or precision | a hole's format specification, as Rust's: `f"{n:04}"`, `{b:02x}`, `{x:.3}`, `{v:?}`, `{name:<12}`; the methods for a width or precision known only at run time | 20 |
 | `fn int_arg(i, d) { let Some(a) = arg(i) else { return d }; parse_int(a.as_bytes()).unwrap_or(d) }`, an index loop over `arg(i)` testing for `-` | `parse_arg_or(i, parse_int, d)`; a `std::args::Parser` loop for flags | 21 |
-| a `Log` effect of the program's own, a `verbose: Bool` threaded through calls | `std::log`: `info(&f"…")` with `Log` in the row, the handler (`ToStderr`, `Capture`, `Discard`, `Filter`, or one of yours) chosen in `main` | 21 |
-| counters threaded through calls, numbers packed into a result, or a copy of the program, to see what a run did | `debug(&f"…")` with `Log` in the row; `main` installs `ToStderr`, a test or a benchmark `Discard` | 21 |
+| a `Log` effect of the program's own, a `verbose: Bool` threaded through calls | `std::log`: `info(f"…")` with `Log` in the row, the handler (`ToStderr`, `Capture`, `Discard`, `Filter`, or one of yours) chosen in `main` | 21 |
+| counters threaded through calls, numbers packed into a result, or a copy of the program, to see what a run did | `debug(f"…")` with `Log` in the row; `main` installs `ToStderr`, a test or a benchmark `Discard` | 21 |
 | a binder, import, `mut` field or private item nothing uses, kept "for later" | delete it; a binder an interface fixes (a trait impl's or a clause's parameter, a `let` whose value must live to the scope's end) is named `_x`, which `S-UnusedVar` never reports (surface.md §12) | 1 |
 | a test's input cut down until `weir test`'s fuel holds it | the full-size test, run compiled by `weir test --native`; small cases under `weir test`, where the monitors watch them | 6 |
-| a `fn describe(e) -> String`, or a `match` on the error at each place that prints it | `impl Display for E` with `(&f"…").fmt()` in each arm of `fn fmt(&self) with Fmt`; then `f"{e}"` | 22 |
+| a `fn describe(e) -> String`, or a `match` on the error at each place that prints it | `impl Display for E` with `f"…".fmt()` in each arm of `fn fmt(&self) with Fmt`; then `f"{e}"` | 22 |
 | `parse: fn(&[u8]) -> T with Alloc, Panic {panic: terminal}`, the row repeated in every caller's signature | `P: Fn(&[u8]) -> T`, called `parse(b)`, with `P::E` in the row: each caller supplies what its own callback performs | 23 |
 | a callback parameter with `Throw<E>` in its row | a callback answering `Result<T, E>`, read with `match` or `?`; the function's own helpers throw (§29) | 24 |
 | a private helper answering `Option<Unit>` or `Result<Unit, E>` whose every caller writes `?` | `Throw<E>` in its row and `throw(e)` where it fails; its calls are statements, and the one caller that wants a value writes `catch(\|\| …)` | 29 |
@@ -74,11 +76,11 @@ It grows with the language. When a review rewrites code that checked into a bett
 | a doc comment's code fragment, or an example under every `pub fn` | a whole program (`use`, `fn main() -> T with …`, `//> ` lines) where a run says more than the doc's sentence, run by `weir test` | 28 |
 | `#[inline]` or `#[inline(always)]` written by habit on small functions, `always` on every helper of a kernel | no hint where LLVM already inlines; `#[inline]` on a hot helper a profile shows as a call of its own, kept when `perf stat` says it pays; `always` only where `#[inline]` is not enough | 30 |
 
-## 1. One case: `let … else`, `if let`, `?`, a method
+## 1. One case: `let … else`, `if let`, `?`, `??`, a method
 
-A `match` whose other arm is `()`, a `continue`, a `break`, a `return`, an `abort` or a panic takes one case, and the forms for one case keep the code flat: `if let` when the other case does nothing, `let … else` when it leaves (the names stay bound for the rest of the block), `while let` for a loop that runs while the case holds, `?` when it passes the error or `None` up (through conversions: `usize::try_from(get8(b, i)?)?`; a `Result` into an `Option` function: `from_bytes(b).ok()?`), and `ok`, `err`, `unwrap_or`, `unwrap_or_else`, `ok_or`, `map`, `copied`, `is_ok`, `is_some` or `expect` when it converts or tests. A lookup with a default is one line, `m.get(&k).copied().unwrap_or(0)` (`cloned()` where the value is `Clone` and not `copy`). A default with effects, a cost or memory of its own is `unwrap_or_else(|| String::new())`, made only on the empty case: `unwrap_or(d)` evaluates `d` on every path and drops the unused value with no capability, so an owning `d` there is R-TypeBound. The `else` of a `let … else` may do work before it leaves: log, close a resource taken earlier, then `return`, `break acc`, `continue`, `abort(…)` or a `raise` op. Inside a closure, `return` leaves the closure, so a closure body takes `let … else { return -1 };` too. A small `fn … -> Option<T>` built with `?` and an `unwrap_or(d)` at its caller replaces a nest of matches with one default (examples/echo.weir `port_arg`). The same flattening applies to plain control flow: a `loop` whose body is `if c { … } else { break }` is `while c { … }` (a `loop` stays where it `break`s with a value), and an `if` with an empty then-branch is `if !c { x }`.
+A `match` whose other arm is `()`, a `continue`, a `break`, a `return`, an `abort` or a panic takes one case, and the forms for one case keep the code flat: `if let` when the other case does nothing, `let … else` when it leaves (the names stay bound for the rest of the block), `while let` for a loop that runs while the case holds, `?` when it passes the error or `None` up (through conversions: `usize::try_from(get8(b, i)?)?`; a `Result` into an `Option` function: `from_bytes(b).ok()?`), `??` when an `Option` has a default or a way out (`o ?? d`, `let x = o ?? continue;`), and `ok`, `err`, `ok_or`, `map`, `copied`, `is_ok`, `is_some` or `expect` when it converts or tests. A lookup with a default is one line, `m.get(&k).copied() ?? 0` (`cloned()` where the value is `Clone` and not `copy`). `??` is the `match`, so its right side runs only on `None`, as written there: a default with effects, a cost or memory of its own (`o ?? String::new()`) is made only on the empty case, with no closure, and a `return` or `?` in it leaves the function. On a `Result`, `unwrap_or_else(|e| …)` keeps the error for the default; `unwrap_or(d)` evaluates `d` on every path and drops the unused value with no capability, so an owning `d` there is R-TypeBound. A `let … else` keeps the patterns `??` has not (a `Result`'s `Ok`, a nested or slice pattern) and an `else` that does work; that `else` may do work before it leaves: log, close a resource taken earlier, then `return`, `break acc`, `continue`, `abort(…)` or a `raise` op. Inside a closure, `return` leaves the closure, so a closure body takes `let … else { return -1 };` too. A small `fn … -> Option<T>` built with `?` and a `?? d` at its caller replaces a nest of matches with one default (examples/echo.weir `port_arg`). The same flattening applies to plain control flow: a `loop` whose body is `if c { … } else { break }` is `while c { … }` (a `loop` stays where it `break`s with a value), and an `if` with an empty then-branch is `if !c { x }`.
 
-Keep `match` when two or more arms do work (as `count` in `main` of examples/wc.weir does), when the other arm needs the error's payload (`Err(f) => abort(jfail(c, f))`: a `let … else` binds nothing in its `else`), and when an arm has a guard (`Ok(k) if k > 0 => …`). A shape the input must have is one `let … else` too: `let [b'[', inner @ .., b']'] = word else { return None };` in place of a `strip_prefix` and a `strip_suffix`, each with its `return`. In a loop a benchmark times, `if let` and `let … else` compile to the `match` they abbreviate, but a method (`is_none`, `map(…).unwrap_or(…)`) may not: measure it with `perf stat -e instructions:u` before keeping it. Nesting deeper than three levels is the sign to look for: examples/wc.weir was eight deep before it was written this way.
+Keep `match` when two or more arms do work (as `count` in `main` of examples/wc.weir does), when the other arm needs the error's payload (`Err(f) => abort(jfail(c, f))`: a `let … else` binds nothing in its `else`), and when an arm has a guard (`Ok(k) if k > 0 => …`). A shape the input must have is one `let … else` too: `let [b'[', inner @ .., b']'] = word else { return None };` in place of a `strip_prefix` and a `strip_suffix`, each with its `return`. In a loop a benchmark times, `if let`, `let … else` and `??` compile to the `match` they abbreviate, but a method (`is_none`, `map(…).unwrap_or(…)`) may not: measure it with `perf stat -e instructions:u` before keeping it. Nesting deeper than three levels is the sign to look for: examples/wc.weir was eight deep before it was written this way.
 
 ```weir
 use std::buf::{Buf};
@@ -99,8 +101,7 @@ fn main() -> Int with Alloc {
     let s = b"4x2";
     let sum = 0;
     for i in 0..s.len() {
-        let Some(d) = digit(s[i]) else { continue };
-        sum +%= d;
+        sum +%= digit(s[i]) ?? continue;
     }
     if let Some(n) = pair(b'1', b'9') {
         event("a pair");
@@ -310,6 +311,8 @@ fn main() -> usize {
 //> trace:
 ```
 
+A field whose value is the same at most sites declares it as a default (`retries: usize = 3`, reference.md §5.2), and each literal writes only what differs: `Options { port: 80 }`, or `Flags {}` when nothing does. A default is a `const` evaluated in the struct's module, so a starting value that owns memory (`Box`, `String`, `Buf`) or performs an effect stays a constructor function, and a field every literal must think about gets no default, so leaving it out stays an error (`W-Arity`).
+
 A `copy` struct holding a reference (a view) gives its methods `self`, not `&self`: a `&self` method's answer borrows the receiver local, so a function cannot return it (R-Escape), while a `self` method's answer borrows what the field borrows.
 
 ## 6. Tests: `expect` for steps, `std::test` for checks
@@ -426,7 +429,7 @@ pub fn notes() -> (usize, Int) with Alloc {
 
 fn main() with Alloc, Stdout {
     let (n, total) = notes();
-    println(&f"{n} notes, total {total}")
+    println(f"{n} notes, total {total}")
 }
 
 //> 2 notes, total 42
@@ -1112,11 +1115,11 @@ fn main() -> usize with Alloc {
 //> trace:
 ```
 
-## 20. Text goes to its sink: a `BufferedWriter` for files, `&f"…"` for literals
+## 20. Text goes to its sink: a `BufferedWriter` for files, `f"…"` for literals
 
 Each `Writer::write_all` is a write of the file, a system call natively, so writing a file a line or a number at a time costs a call each: a ray tracer writing 786,432 pixels as text made 786,433 `pwrite`s. `w.buffered()` makes the `Writer` a `std::fs::BufferedWriter`, which holds what it is given and writes 8 KiB at a time, with no allocation: the same file took 713, and the run 0.78 s where it had taken 1.24 s. `close` writes the rest and answers its error, and an abort past it drops what it held. Keep the `Writer` for positional writes (`write_at`, `read_at`, `size`), which a `BufferedWriter` does not have, and for data already whole in one buffer, which `write_all` writes in one call either way.
 
-A literal written only to go somewhere is borrowed: `&f"…"` is its text as a `Display` value, whose holes are evaluated where it is written and whose text is formatted straight into the sink, `out.write_fmt(&f"…")`, `s.push_fmt(&f"…")`, `println(&f"…")`, with no `String` and no `Alloc` (reference.md §1.6). `f"…"` alone builds the `String`, for a value that is kept.
+A literal is its text as a borrowed `Display` value: `f"…"`'s holes are evaluated where it is written and its text is formatted straight into the sink, `out.write_fmt(f"…")`, `s.push_fmt(f"…")`, `println(f"…")`, with no `String` and no `Alloc` (reference.md §1.6). Bound once, `let line = f"…";`, it goes to several sinks with its holes evaluated once. `String::from_fmt(f"…")` builds the `String`, for text that is kept: returned, stored, or traced by `event`.
 
 A hole formats itself as Rust's `format_spec` asks, `{n:04}`, `{b:02x}`, `{x:.3}`, `{v:?}`, `{name:<12}`, still straight into the sink (reference.md §1.6): a padded, hexadecimal or fixed-point piece needs no helper and no `String` of its own. `String::push_padded(x, width, fill)` and `push_fixed(x, digits)` remain for a width or precision computed at run time.
 
@@ -1129,7 +1132,7 @@ use std::memfs::{MemFs, root};
 fn save(dir: &Dir, n: usize) -> Result<Unit, ErrorKind> with Fs {
     let out = dir.create(b"squares.txt")?.buffered();
     for i in 0..n {
-        out.write_fmt(&f"{i *% i}\n")?;
+        out.write_fmt(f"{i *% i}\n")?;
     }
     out.close()
 }
@@ -1152,7 +1155,7 @@ fn main() -> usize with Alloc, Loopback {
 
 ## 21. Flags are a `std::args` loop, logging is `Log` in the row
 
-A program reads its options with `std::args::Parser` (`Parser::from_env()` in `main`, `Parser::new(args)` in a test): `while let Some(arg) = p.next()? { … }`, `arg.is('j', "jobs")` for the two spellings of an option, `p.value_usize()?` or `p.value_with(f)?` for its value, and `other.unexpected()` for the error, whose text is what the user reads. The values are the arguments' own buffers, so a file list is a `Buf<Buf<u8>>` and nothing is copied. A single positional number is one line, `parse_arg_or(0, parse_int, 4)`, never a helper over `arg(i)`. Code that reports what it does has `Log` in its row and calls `info`, `warn` or `debug` with a `&f"…"`, which is formatted only when the handler enables the level; `main` picks the handler from the flags, as §7 says. A handler of your own is two clauses: `JsonLines` below writes each record as a line of JSON.
+A program reads its options with `std::args::Parser` (`Parser::from_env()` in `main`, `Parser::new(args)` in a test): `while let Some(arg) = p.next()? { … }`, `arg.is('j', "jobs")` for the two spellings of an option, `p.value_usize()?` or `p.value_with(f)?` for its value, and `other.unexpected()` for the error, whose text is what the user reads. The values are the arguments' own buffers, so a file list is a `Buf<Buf<u8>>` and nothing is copied. A single positional number is one line, `parse_arg_or(0, parse_int, 4)`, never a helper over `arg(i)`. Code that reports what it does has `Log` in its row and calls `info`, `warn` or `debug` with an `f"…"`, which is formatted only when the handler enables the level; `main` picks the handler from the flags, as §7 says. A handler of your own is two clauses: `JsonLines` below writes each record as a line of JSON.
 
 ```weir
 use std::args::{Error, Parser, Value};
@@ -1189,9 +1192,9 @@ fn config(p: &mut Parser) -> Result<Config, Error> with Alloc {
 }
 
 fn work(c: &Config) with Log {
-    info(&f"{c.files.len()} files on {c.jobs} jobs");
+    info(f"{c.files.len()} files on {c.jobs} jobs");
     for f in &c.files {
-        if f.len() == 0 { warn(&f"an empty name") } else { debug(&f"reading {f.as_bytes()}") }
+        if f.len() == 0 { warn(f"an empty name") } else { debug(f"reading {f.as_bytes()}") }
     }
 }
 
@@ -1221,7 +1224,7 @@ handler JsonLines(max: Level) for Log with Stdout {
     }
     fn record(level, target, message) {
         let m = Json { b: message };
-        println(&f"{{\"level\":\"{level}\",\"target\":\"{target}\",\"msg\":\"{m}\"}}")
+        println(f"{{\"level\":\"{level}\",\"target\":\"{target}\",\"msg\":\"{m}\"}}")
     }
 }
 
@@ -1241,11 +1244,11 @@ fn main() with Alloc, Stdout {
     let p = Parser::new(argv(&line));
     match config(&mut p) {
         Ok(c) => with JsonLines(c.level) { work(&c) },
-        Err(e) => println(&f"error: {e}"),
+        Err(e) => println(f"error: {e}"),
     };
     let bad: [Str; 2] = ["--log", "loud"];
     let p = Parser::new(argv(&bad));
-    if let Err(e) = config(&mut p) { println(&f"error: {e}") }
+    if let Err(e) = config(&mut p) { println(f"error: {e}") }
 }
 
 //> {"level":"INFO","target":"","msg":"3 files on 4 jobs"}
@@ -1259,7 +1262,7 @@ fn main() with Alloc, Stdout {
 
 ## 22. An error type shows itself through `Display`
 
-An error enum a program prints implements `std::string::Display`: its `fn fmt(&self) with Fmt` matches on `*self` and formats each variant with `(&f"…").fmt()`, the text going straight into whatever sink the caller formats into (§20), or `"…".fmt()` for a text with no hole. Each place that prints the error then writes `f"{e}"`, and no `String` is built to describe it; `impl Debug for E = DeriveDebug;` stays for tests (§6).
+An error enum a program prints implements `std::string::Display`: its `fn fmt(&self) with Fmt` matches on `*self` and formats each variant with `f"…".fmt()`, the text going straight into whatever sink the caller formats into (§20), or `"…".fmt()` for a text with no hole. Each place that prints the error then writes `f"{e}"`, and no `String` is built to describe it; `impl Debug for E = DeriveDebug;` stays for tests (§6).
 
 ```weir
 use std::string::{Display, Fmt, println};
@@ -1275,7 +1278,7 @@ enum BadLine: copy {
 impl Display for BadLine {
     fn fmt(&self) with Fmt {
         match *self {
-            NotDigit(x, c) => (&f"column {x}: '{char::from(c)}' is no digit").fmt(),
+            NotDigit(x, c) => f"column {x}: '{char::from(c)}' is no digit".fmt(),
             Empty => "the line is empty".fmt(),
         }
     }
@@ -1296,8 +1299,8 @@ fn number(b: &[u8]) -> Result<u64, BadLine> {
 // Prints the number on `line`, or why there is none.
 fn show(line: &[u8]) with Stdout {
     match number(line) {
-        Ok(n) => println(&f"{n}"),
-        Err(e) => println(&f"bad line: {e}"),
+        Ok(n) => println(f"{n}"),
+        Err(e) => println(f"bad line: {e}"),
     }
 }
 
@@ -1332,8 +1335,8 @@ fn solve<T: drops {Alloc}, E: Display, A: Display, P: Fn(&[u8]) -> Result<T, E>,
     part1: F,
 ) with P::E, F::E, Alloc, Stdout {
     match parse(input) {
-        Ok(t) => println(&f"part 1: {part1(&t)}"),
-        Err(e) => println(&f"bad input: {e}"),
+        Ok(t) => println(f"part 1: {part1(&t)}"),
+        Err(e) => println(f"bad input: {e}"),
     }
 }
 
@@ -1397,16 +1400,16 @@ fn number(s: Str) -> Result<u64, Str> {
 // Prints the total of `words`, or why there is none.
 fn show(words: &[Str]) with Stdout {
     match total(words, number) {
-        Ok(t) => println(&f"total {t}"),
-        Err(e) => println(&f"bad input: {e}"),
+        Ok(t) => println(f"total {t}"),
+        Err(e) => println(f"bad input: {e}"),
     }
 }
 
 // Prints twice the total of `words`, its callback a closure whose `?` returns from it.
 fn doubled(words: &[Str]) with Stdout {
     match total(words, |w| Ok(number(w)? *% 2)) {
-        Ok(t) => println(&f"doubled {t}"),
-        Err(e) => println(&f"bad input: {e}"),
+        Ok(t) => println(f"doubled {t}"),
+        Err(e) => println(f"bad input: {e}"),
     }
 }
 
@@ -1680,8 +1683,8 @@ fn fewest(goal: usize, limit: usize) -> Option<u32> with Alloc, Panic {
 }
 
 fn main() with Alloc, Panic, Stdout {
-    println(&f"{fewest(100, 1000):?}");
-    println(&f"{fewest(100, 1 << 40):?}");
+    println(f"{fewest(100, 1000):?}");
+    println(f"{fewest(100, 1 << 40):?}");
 }
 
 //> Some(8)
@@ -1725,9 +1728,9 @@ fn show(pairs: &[(usize, usize)]) with Panic, Stdout {
         Ok(w) => {
             let ends = 0;
             for i in 0..8 { if w[i] == 1 { ends += 1 } };
-            println(&f"{ends} ends")
+            println(f"{ends} ends")
         },
-        Err(Crowded(id)) => println(&f"light {id} has a third wire"),
+        Err(Crowded(id)) => println(f"light {id} has a third wire"),
     }
 }
 

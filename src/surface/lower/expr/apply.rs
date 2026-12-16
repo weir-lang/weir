@@ -4,7 +4,7 @@
 //! places on its type variables. Call syntax is `calls.rs`'s, which chooses the callee.
 
 use super::resolve::{CANON_BOUND_DEPTH, MISSING_CAP, perform_target};
-use super::types::Inst;
+use super::types::{BUF, Inst};
 use super::{Before, BodyLowerer, PlaceUse, wrap};
 use crate::surface::lower::caps::resolve_cap_param;
 use crate::surface::lower::closure::FN_TRAITS;
@@ -230,12 +230,9 @@ impl BodyLowerer<'_> {
         self.infer.explain(inner, e);
     }
 
-    /// A borrow `ae` of an array (`&[T; N]`, `&mut [T; N]`, a byte array's too) where a view
-    /// is declared (`&[T]`, `&mut [T]`): its Core W view, `array_view(ae)` or
-    /// `array_view_mut(ae)`, as Rust unsizes `&[T; N]` to `&[T]`; no array unsizes in Core W
-    /// (decision 14974). An `&mut` array viewed shared is reborrowed shared first. The view's
-    /// element is the array's, which the caller unifies with the declared one. Else `ae`.
-    pub(super) fn unsize_arg(&mut self, declared: &ITy, ae: Expr, at: ITy) -> (Expr, ITy) {
+    /// At an expected slice, turn a borrowed array or buffer into its view. Reborrow shared
+    /// before taking the view, using the operand's original evaluation position for temporaries.
+    fn unsize_arg(&mut self, declared: &ITy, before: Before, ae: Expr, at: ITy) -> (Expr, ITy) {
         let ITy::Borrow(pm, p0, _) = self.infer.shallow_resolve(declared) else {
             return (ae, at);
         };
@@ -248,10 +245,12 @@ impl BodyLowerer<'_> {
         if pm.is_mut() && !am.is_mut() {
             return (ae, at);
         }
-        let ITy::Array(_, elem) = self.infer.shallow_resolve(a0) else {
-            return (ae, at);
+        let array_elem = match self.infer.shallow_resolve(a0) {
+            ITy::Array(_, elem) => Some(elem.clone()),
+            ITy::Named(n, ..) if n == BUF => None,
+            _ => return (ae, at),
         };
-        let (pm, am, elem) = (*pm, *am, elem.clone());
+        let (pm, am) = (*pm, *am);
         let span = ae.span;
         let arg = match (pm, am, ae) {
             (Mutability::Shared, Mutability::Mut, ae) => {
@@ -261,11 +260,11 @@ impl BodyLowerer<'_> {
                         kind: ExprKind::Borrow(_, place),
                         ..
                     } => *place,
-                    ae => self.mk(
-                        ExprKind::Deref(Box::new(ae), Vec::new()),
-                        span,
-                        (**a0).clone(),
-                    ),
+                    ae => {
+                        let ty = (**a0).clone();
+                        let tmp = self.hoist_borrowed_temp(before, ae, &at, span);
+                        self.mk(ExprKind::Deref(Box::new(tmp), Vec::new()), span, ty)
+                    }
                 };
                 self.mk(
                     ExprKind::Borrow(Mutability::Shared, Box::new(place)),
@@ -274,6 +273,16 @@ impl BodyLowerer<'_> {
                 )
             }
             (_, _, ae) => ae,
+        };
+        let Some(elem) = array_elem else {
+            // Read the length in the method so even an effectful operand runs exactly once.
+            let name = if pm.is_mut() {
+                "Buf__std__buf__as_mut_slice"
+            } else {
+                "Buf__std__buf__as_slice"
+            };
+            let arg = self.lowered_ast(arg);
+            return self.lower_std_call(name, &[arg], span, None);
         };
         let op = match pm {
             Mutability::Mut => ArrayOp::ViewMut,
@@ -324,7 +333,7 @@ impl BodyLowerer<'_> {
         ae: Expr,
         at: ITy,
     ) -> (Expr, ITy) {
-        let (ae, at) = self.unsize_arg(declared, ae, at);
+        let (ae, at) = self.unsize_arg(declared, before, ae, at);
         let ITy::Borrow(pm, p0, _) = self.infer.shallow_resolve(declared).clone() else {
             return (ae, at);
         };

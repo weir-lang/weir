@@ -1,5 +1,6 @@
 //! Errors of every phase (surface.md §1 "Errors of every phase"): the items an `S-` error
-//! poisons, and the program without them, which the check still judges.
+//! poisons, and the program without them, which the check still judges. The first enclosing
+//! item wins, so a struct must take its lifted field defaults with it when removed.
 
 use std::collections::HashSet;
 
@@ -127,12 +128,34 @@ impl Poison {
                     if let Some(name) = declared(item) {
                         self.left_out.removed.insert(name.to_string());
                     }
+                    // A struct's field defaults are `const`s lifted into its file, each inside
+                    // the struct's text, so an error in one hits the struct: both go.
+                    if let ItemKind::Struct(s) = &item.kind {
+                        self.remove_defaults(files, at, s);
+                    }
                     self.removed.insert(item.span)
                 }
                 None => return false,
             };
         }
         grew
+    }
+
+    /// Removes the `const`s struct `s`'s field defaults are lifted to (surface.md §3), in the
+    /// file of `at`.
+    fn remove_defaults(&mut self, files: &[ast::File], at: Span, s: &ast::Struct) {
+        let Some(file) = files.iter().find(|f| f.file == at.file) else {
+            return;
+        };
+        for d in s.fields.iter().filter_map(|f| f.default.as_ref()) {
+            let lifted = file.items.iter().find(|i| {
+                matches!(&i.kind, ItemKind::Const(c) if c.lifted.is_some() && c.name.name == d.name)
+            });
+            if let Some(i) = lifted {
+                self.left_out.removed.insert(d.name.clone());
+                self.removed.insert(i.span);
+            }
+        }
     }
 
     /// The next lowering round's input: `files` without the removed items, and what that

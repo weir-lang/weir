@@ -24,6 +24,8 @@ use crate::syntax::{FileId, Kind, Span};
 /// (`trigger`). A name `n` reached also reaches `n_checked`, the function a view or a `Buf`
 /// call takes under `Panic` (`lower_slice_fn_call`).
 const SUGAR: &[(&str, &[&str])] = &[
+    // Passing a buffer borrow as a slice can involve no indexing syntax at all.
+    ("Buf", &["as_slice", "as_mut_slice"]),
     ("==", &["Eq", "eq"]),
     ("<", &["Ord", "Order", "cmp", "Eq", "eq"]),
     (
@@ -75,10 +77,6 @@ const SUGAR: &[(&str, &[&str])] = &[
     (
         "f\"",
         &[
-            "String",
-            "with_capacity",
-            "push_fmt",
-            "as_bytes",
             "formatted",
             "formatted_then",
             "int_fmt",
@@ -87,6 +85,9 @@ const SUGAR: &[(&str, &[&str])] = &[
             "debugged",
         ],
     ),
+    // `event(e)` of a `String` or a `Buf<u8>`, traced as `e.as_bytes()` (calls.rs
+    // `event_bytes_arg`): the key is the written name `event` itself.
+    ("event", &["String", "as_bytes"]),
     // An effect-generic handler's instances' glue (generic.rs), which passes an op's arguments
     // as a tuple (the key `(`).
     ("<effect>", &["Op", "Forward", "("]),
@@ -527,6 +528,16 @@ pub(super) fn materialise<'a>(
                     };
                     (Some(r.add(unit, [f.name.name.as_str()])), Vec::new())
                 }
+                // A lifted default has no item node of its own. Its struct's text includes
+                // all of its dependencies; building that node produces the constant too.
+                ast::ItemKind::Const(c)
+                    if matches!(
+                        c.lifted.as_ref().map(|l| &l.from),
+                        Some(ast::LiftedFrom::Default)
+                    ) =>
+                {
+                    (None, Vec::new())
+                }
                 ast::ItemKind::Const(c) => (
                     Some(r.add(unit(Role::Plain, whole), [c.name.name.as_str()])),
                     Vec::new(),
@@ -679,10 +690,16 @@ pub(super) fn materialise<'a>(
     let taken = (files.iter().zip(&decls).zip(taken))
         .map(|((file, decls), t)| {
             let (decls, _) = (*decls)?;
+            let mut lifted = FxMap::default();
             let items = (file.items.iter().zip(t?))
                 .map(|(item, (own, parts))| Taken {
-                    whole: (own.is_some_and(|u| r.taken[u.0 as usize]))
-                        .then(|| as_declared(decls.build(file.file, item.span.lo), item)),
+                    whole: if own.is_some_and(|u| r.taken[u.0 as usize]) {
+                        let (built, extra) = decls.build(file.file, item.span.lo);
+                        lifted.extend(extra.into_iter().map(|c| (c.span.lo, c)));
+                        Some(as_declared(built, item))
+                    } else {
+                        lifted.remove(&item.span.lo)
+                    },
                     parts: parts.iter().map(|u| r.taken[u.0 as usize]).collect(),
                 })
                 .collect();

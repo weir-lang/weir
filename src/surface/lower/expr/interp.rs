@@ -1,12 +1,12 @@
-//! Interpolated literals (surface.md §5, decisions 4042, 10449 and 10600). `&f"a{x}b"` is the
-//! `Display` value `&formatted_then(&formatted(&"a", &x), &"b")` over `std::string`'s `Formatted`:
-//! each hole is evaluated and borrowed where the literal is, and its text is written only when a
-//! sink formats it, so no `String` is made. A hole with a format specification, `{x:04}`, is a
-//! view of the borrow instead, `&int_fmt(&x, ' ', 16, 4)`, `std::string`'s `int_fmt`,
-//! `float_fmt` or `padded`, or `std::debug`'s `debugged` for `?`. `f"a{x}b"` alone is the
-//! `String` it formats to, `{ let s = String::with_capacity(n); s.push_fmt(&f"a{x}b"); s }`, so
-//! the `Alloc` that grows the string and each hole's `Display` impl are resolved as for those
-//! calls written out. No Core W form is added.
+//! Interpolated literals (surface.md §5, decisions 4042, 10449, 10600 and 14989). `f"a{x}b"` is
+//! the borrowed `Display` value `&formatted_then(&formatted(&"a", &x), &"b")` over
+//! `std::string`'s `Formatted`: each hole is evaluated and borrowed where the literal is, once,
+//! and its text is written only when a sink formats it, so no `String` is made and no `Alloc`
+//! is asked. A hole with a format specification, `{x:04}`, is a view of the borrow instead,
+//! `&int_fmt(&x, ' ', 16, 4)`, `std::string`'s `int_fmt`, `float_fmt` or `padded`, or
+//! `std::debug`'s `debugged` for `?`. An owned string is the ordinary call
+//! `String::from_fmt(f"…")`, and `&f"…"` an ordinary borrow of the value. No Core W form is
+//! added.
 use super::BodyLowerer;
 use crate::surface::ast;
 use crate::surface::fmt_spec::{Align, Kind, Spec};
@@ -14,8 +14,6 @@ use crate::surface::lower::Made;
 use crate::surface::lower::ity::ITy;
 use crate::syntax::{Expr, IntTy, Span};
 
-const WITH_CAPACITY: &str = "String__std__string__with_capacity";
-const PUSH_FMT: &str = "String__std__string__push_fmt";
 const FORMATTED: &str = "formatted__std__string";
 const THEN: &str = "formatted_then__std__string";
 const INT_FMT: &str = "int_fmt__std__string";
@@ -23,106 +21,8 @@ const FLOAT_FMT: &str = "float_fmt__std__string";
 const PADDED: &str = "padded__std__string";
 const DEBUGGED: &str = "debugged__std__debug";
 
-/// The bytes a `String` literal reserves for each hole beyond its text: a formatted integer's
-/// at most 20, so most literals format in one pass (`push_fmt` measures and formats again only
-/// when the room is short).
-const HOLE_ROOM: u64 = 16;
-
 impl BodyLowerer<'_> {
-    /// The string's creation is the literal's: with no `Alloc` in scope it is reported at the
-    /// literal, once (the same report at the generated `push_fmt` is dropped); with
-    /// `std::string` not loaded the literal alone is reported. The string's binder and uses have
-    /// empty spans, so no editor query lands on them.
-    pub(super) fn lower_interp(
-        &mut self,
-        parts: &[ast::InterpPart],
-        span: Span,
-        expected: Option<&ITy>,
-    ) -> (Expr, ITy) {
-        if !self.env.decls.has_fn(WITH_CAPACITY) {
-            let _ = self.lower_std_call(WITH_CAPACITY, &[], span, None);
-            for part in parts {
-                if let ast::InterpPart::Expr(e, _) = part {
-                    let _ = self.lower_expr(e, None);
-                }
-            }
-            return self.error_node(span);
-        }
-        self.next_b += 1;
-        let s = format!("__fmt{}", self.next_b);
-        (self.made).push(Made::Format {
-            name: s.clone(),
-            literal: span,
-        });
-        let at = Span {
-            hi: span.lo,
-            ..span
-        };
-        let room = (parts.iter())
-            .map(|p| match p {
-                ast::InterpPart::Text(t, _) => t.len() as u64,
-                ast::InterpPart::Expr(..) => HOLE_ROOM,
-            })
-            .sum();
-        let cap = ast::Expr {
-            kind: ast::ExprKind::Int(room, None),
-            span: at,
-        };
-        let text = ast::Expr {
-            kind: ast::ExprKind::Borrow(
-                false,
-                Box::new(ast::Expr {
-                    kind: ast::ExprKind::Interp(parts.to_vec()),
-                    span,
-                }),
-            ),
-            span,
-        };
-        let recv = ast::Expr {
-            kind: ast::ExprKind::Borrow(true, Box::new(Self::name_ast(&s, at))),
-            span: at,
-        };
-        let stmts = vec![
-            ast::Stmt::Let {
-                name: ast::Ident {
-                    name: s.clone(),
-                    span: at,
-                },
-                ty: None,
-                init: Self::prim_ast(ast::Prim::Std(WITH_CAPACITY), vec![cap], span),
-                span,
-            },
-            ast::Stmt::Expr(Self::prim_ast(
-                ast::Prim::Std(PUSH_FMT),
-                vec![recv, text],
-                at,
-            )),
-        ];
-        let block = ast::Expr {
-            kind: ast::ExprKind::Block(ast::Block {
-                stmts,
-                tail: Some(Box::new(Self::name_ast(&s, at))),
-                span,
-                end: span,
-            }),
-            span,
-        };
-        // The first report at the literal itself (`with_capacity`'s missing `Alloc`, lowered
-        // first) stands for the same rule's report at the generated `push_fmt`, at `at`.
-        let before = self.errors.len();
-        let lowered = self.lower_expr(&block, expected);
-        let at_literal = (self.errors[before..].iter()).find(|e| e.span == span);
-        if let Some(rule) = at_literal.map(|e| e.rule) {
-            let mine = self.errors.split_off(before);
-            let kept = mine
-                .into_iter()
-                .filter(|e| !(e.rule == rule && e.span == at));
-            self.errors.extend(kept);
-        }
-        lowered
-    }
-
-    /// `&f"…"` at `span`: its parts, each borrowed, nested to the left, the first two in a
+    /// `f"…"` at `span`: its parts, each borrowed, nested to the left, the first two in a
     /// `formatted` call and each next one in a `formatted_then` call, so each call's own operands
     /// are evaluated just before it and each borrowed call is bound to a temporary in evaluation
     /// order (§5 `&e`). A call is at the span of the hole it takes, where its `Display` bound
@@ -131,7 +31,7 @@ impl BodyLowerer<'_> {
     /// borrow, and no part is `&""`. A hole's `&e` is at `e`'s span, so an editor query on `e`
     /// finds it (as it does on a written `&e`); a text's is at an empty span, so a query on the
     /// text finds the literal.
-    pub(super) fn lower_interp_borrow(
+    pub(super) fn lower_interp(
         &mut self,
         parts: &[ast::InterpPart],
         span: Span,
@@ -145,6 +45,14 @@ impl BodyLowerer<'_> {
                 }
             }
             return self.error_node(span);
+        }
+        // Where a `String` is expected, the call that makes one is named (decision 14989).
+        if let Some(ITy::Named(n, ..)) = expected.map(|t| self.infer.shallow_resolve(t))
+            && n == "String__std__string"
+        {
+            let msg = "an `f\"…\"` is a borrowed `Display` value, not a `String`: \
+                       `String::from_fmt(f\"…\")` makes one";
+            self.err(crate::surface::SRule::Type, span, msg.to_string());
         }
         let empty = |s: Span| Span { hi: s.lo, ..s };
         let borrow = |e: ast::Expr| ast::Expr {

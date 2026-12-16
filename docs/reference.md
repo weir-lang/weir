@@ -136,17 +136,20 @@ fstring = 'f"' ( (* string text *) | "{{" | "}}" | "{" expr [ ":" spec ] "}" )* 
 spec    = [ [ fill ] ( "<" | "^" | ">" ) ] [ "+" ] [ "#" ] [ "0" ] [ int ] [ "." int ] [ "?" | "x" | "X" | "b" | "o" | "e" | "E" ] ;
 ```
 
-A string literal is a `Str`: immutable UTF-8 text that lives for the whole program, so it is `copy` and borrows nothing. It may span lines, as Rust's may: each newline in it is part of its text, and so is the indentation of the lines after the first. A byte string `b"…"` is a `&[u8]` of exactly the bytes written, on one line. An interpolated literal `f"…{e}…"`, also one line, builds a new `String` (std's owned string), writing each `{e}` with its type's `Display` impl, and a hole of reference type `&T` (or `&mut T`, or `&&T`) as its `T`, as Rust's `Display for &T` forwards, so `for e in &buf { f"{e}" }` prints each element (a `&[u8]` is `Display` itself, its bytes as text); it allocates, so it needs `Alloc` in the row, and `{{` and `}}` are literal braces. Borrowed, `&f"…"` is the text without the `String`, as Rust's `format_args!` is: a `Display` value whose holes are evaluated where it is written, once, and whose text is written only when a sink formats it, so `println(&f"{n} items")`, `s.push_fmt(&f"…")` and `out.write_fmt(&f"…")` allocate nothing for it and need no `Alloc` (`std::string`'s `Fmt`, §12). A hole may end in a format specification, Rust's `format_spec` with Rust's meaning: `{x:?}` writes `x`'s `Debug` text (`std::debug`), `{n:04}` and `{n:+}` a sign and zeros, `{b:02x}`, `{b:#X}`, `{b:08b}`, `{b:o}` a radix, `{s:>12}`, `{s:*^9}`, `{s:<6}` a fill and an alignment, `{r:.3}` a precision (a float's fraction digits, rounded half to even; a text cut to that many `char`s), `{r:e}` and `{r:.2E}` an exponent. A width counts `char`s, not display columns, as Rust's does. The spec starts at the hole's last `:` outside its expression's brackets that is not part of `::` and is followed by a whole spec up to the `}`, so `{a::b}`, `{m[k]:>4}` and `{S { f: 1 }:?}` read as written. A radix needs `FmtInt` of the hole's type (every integer has it; a `Str` or a float has not, as in Rust), `?` needs `Debug`: a type without it is an error at the hole. Not taken, each an error naming what to write: `#?`, a width or precision from an argument (`{x:w$}`, `{x:.*}`), `x?`. A width known only at run time is `String::push_padded`'s, a precision `push_fixed`'s.
+A string literal is a `Str`: immutable UTF-8 text that lives for the whole program, so it is `copy` and borrows nothing. It may span lines, as Rust's may: each newline in it is part of its text, and so is the indentation of the lines after the first. A byte string `b"…"` is a `&[u8]` of exactly the bytes written, on one line. An interpolated literal `f"…{e}…"`, also one line, is its text as a borrowed `Display` value, as Rust's `format_args!` is: each `{e}` is evaluated where the literal is written, once, and borrowed, and the text is written only when a sink formats the value, each hole by its type's `Display` impl, so `println(f"{n} items")`, `s.push_fmt(f"…")`, `out.write_fmt(f"…")` and `info(f"…")` allocate nothing for it and need no `Alloc` (`std::string`'s `Fmt`, §12). A hole of reference type `&T` (or `&mut T`, or `&&T`) is written as its `T`, as Rust's `Display for &T` forwards, so `for e in &buf { println(f"{e}") }` prints each element (a `&[u8]` is `Display` itself, its bytes as text), and `{{` and `}}` are literal braces. The value borrows its holes to the end of the enclosing block: bound once, `let m = f"…";`, it may be formatted by several sinks, each writing the same text, while a write to a hole's place before its last use is an error (R-Loan) and so is the value leaving the block of a hole's local (R-Escape). `String::from_fmt(f"…")` keeps the text as an owned `String` in the region of the `Alloc` in scope (Rust's `format!`), which is what a `String` result, a field or `event` takes; an `f"…"` where a `String` is expected is an error naming that call. `&f"…"` is an ordinary borrow of the value, which no sink takes, since no `&T` is `Display`. A hole may end in a format specification, Rust's `format_spec` with Rust's meaning: `{x:?}` writes `x`'s `Debug` text (`std::debug`), `{n:04}` and `{n:+}` a sign and zeros, `{b:02x}`, `{b:#X}`, `{b:08b}`, `{b:o}` a radix, `{s:>12}`, `{s:*^9}`, `{s:<6}` a fill and an alignment, `{r:.3}` a precision (a float's fraction digits, rounded half to even; a text cut to that many `char`s), `{r:e}` and `{r:.2E}` an exponent. A width counts `char`s, not display columns, as Rust's does. The spec starts at the hole's last `:` outside its expression's brackets that is not part of `::` and is followed by a whole spec up to the `}`, so `{a::b}`, `{m[k]:>4}` and `{S { f: 1 }:?}` read as written. A radix needs `FmtInt` of the hole's type (every integer has it; a `Str` or a float has not, as in Rust), `?` needs `Debug`: a type without it is an error at the hole. Not taken, each an error naming what to write: `#?`, a width or precision from an argument (`{x:w$}`, `{x:.*}`), `x?`. A width known only at run time is `String::push_padded`'s, a precision `push_fixed`'s.
 
 ```weir
+use std::string::{String, println};
+
 fn main() -> usize with Alloc, Stdout, Panic {
     let euro = "\u{20AC}";
     let tab = "a\tb\x41";
     let bytes = b"GET \xff";
     let n = 3;
     let line = f"{n} items, {n * 2} halves, {{braces}}";
-    line.println();
-    f"[{n:03}] [{255u8:#x}] [{"ab":>4}] [{2.0 / 3.0:.3}] [{"é":?}]".println();
+    println(line);
+    let kept = String::from_fmt(f"[{n:03}] [{255u8:#x}] [{"ab":>4}] [{2.0 / 3.0:.3}] [{"é":?}]");
+    kept.println();
     euro.len() + tab.len() + bytes.len()
 }
 
@@ -264,7 +267,7 @@ fn main() -> Int {
 reference = "&" [ "mut" ] ty ;
 ```
 
-`&T` is a shared borrow and `&mut T` an exclusive one, as in Rust, but with no lifetime parameters to write. A reference cannot outlive what it borrows, and `&` and `&mut` exclude each other both ways (rule R-Loan): an `&mut` or a write of a place ends the borrows of it taken before, a shared borrow of a place ends a live `&mut` of it unless it is taken through that `&mut` (`&*m`, `&m.f`), and a call ends what its footprint writes through its `&mut` operands. An `&mut` is a `copy` value, and copying it out of a place `m` (into a `let`, a struct, a closure, a call's argument, a return) is the reborrow `&mut *m`, as Rust's implicit reborrow: `m` stays usable, and a later write through `m` ends the copy and what was borrowed through it (`let b = m; *m = 2; *b` is R-Loan), as does a copy of a `copy` struct holding an `&mut` (design decision 86). So an `&mut` used again inside a later argument of a call that takes it, `put(b, put(b, 1))`, is R-Loan: bind the inner call with `let` first (docs/idioms.md §12). Every `&mut` argument of a call is two-phase, not only a method's receiver: it starts at the call, after the later arguments, so `g(&mut n, f(&n))` reads `n` first. Reading a local or a field by value takes no borrow, so it is allowed beside a live `&mut` of it; an index `a[i]` or a method taking `&self` borrows. `*r` reads or writes through a reference; a field access or method call goes through any number of references by itself. Locals are mutable without `mut`: the word appears only in `&mut` and on handler state (§6.3). A borrow or a dereference of a value that has no name is of a temporary that lives to the end of the enclosing block: `f(&Minus)`, `f(&Number(5))`, `*x.unwrap_or(&0)` and `first(&v).len` are accepted, and a borrow of such a temporary that would outlive the block is R-Escape. One limit as of 0.1.0: once a call of the same statement comes before it, only a literal, a `const` or a variant without fields is given a temporary (`f(g(), &0)` is accepted; `f(g(), &h())` and `g() + *h()` are W-Type "only places can be borrowed" or "dereferenced"), so bind the value with `let` first. Nor is such a value evaluated ahead of a read of a local it writes: `g(n, &bump(&mut n))` would hand `g` the `n` that `bump` wrote, so it is ``S-Type: this call writes `n`, which the statement read before it; bind the call with `let` first``, while `g(n, &bump(&mut m))` and `f(&bump(&mut n), n)` are accepted.
+`&T` is a shared borrow and `&mut T` an exclusive one, as in Rust, but with no lifetime parameters to write. A reference cannot outlive what it borrows, and `&` and `&mut` exclude each other both ways (rule R-Loan): an `&mut` or a write of a place ends the borrows of it taken before, a shared borrow of a place ends a live `&mut` of it unless it is taken through that `&mut` (`&*m`, `&m.f`), and a call ends what its footprint writes through its `&mut` operands. An `&mut` is a `copy` value, and copying it out of a place `m` (into a `let`, a struct, a closure, a call's argument, a return) is the reborrow `&mut *m`, as Rust's implicit reborrow: `m` stays usable, and a later write through `m` ends the copy and what was borrowed through it (`let b = m; *m = 2; *b` is R-Loan), as does a copy of a `copy` struct holding an `&mut` (design decision 86). So an `&mut` used again inside a later argument of a call that takes it, `put(b, put(b, 1))`, is R-Loan: bind the inner call with `let` first (docs/idioms.md §12). Every `&mut` argument of a call is two-phase, not only a method's receiver: it starts at the call, after the later arguments, so `g(&mut n, f(&n))` reads `n` first. Reading a local or a field by value takes no borrow, so it is allowed beside a live `&mut` of it; an index `a[i]` or a method taking `&self` borrows. A method call borrows its receiver with no `&` written, so an R-Loan report names that borrow by the call as written and points at the call: `let v = table.get(&key); table.insert("b", 2); v` is ``error[R-Loan]: `v` holds the shared loan of `table` that `table.get(&key)` takes, ended by the call `table.insert("b", 2)`, which writes through the receiver `table` `` at the use of `v`, with notes at both calls, and an indexed receiver is named as written too (`` the `&mut` borrow of `s[i]` that `s[i].set(3)` takes ``). `*r` reads or writes through a reference; a field access or method call goes through any number of references by itself. Locals are mutable without `mut`: the word appears only in `&mut` and on handler state (§6.3). A borrow or a dereference of a value that has no name is of a temporary that lives to the end of the enclosing block: `f(&Minus)`, `f(&Number(5))`, `*x.unwrap_or(&0)` and `first(&v).len` are accepted, and a borrow of such a temporary that would outlive the block is R-Escape. One limit as of 0.1.0: once a call of the same statement comes before it, only a literal, a `const` or a variant without fields is given a temporary (`f(g(), &0)` is accepted; `f(g(), &h())` and `g() + *h()` are W-Type "only places can be borrowed" or "dereferenced"), so bind the value with `let` first. Nor is such a value evaluated ahead of a read of a local it writes: `g(n, &bump(&mut n))` would hand `g` the `n` that `bump` wrote, so it is ``S-Type: this call writes `n`, which the statement read before it; bind the call with `let` first``, while `g(n, &bump(&mut m))` and `f(&bump(&mut n), n)` are accepted.
 
 ```weir
 fn bump(n: &mut Int) {
@@ -357,7 +360,7 @@ fn main() -> Int with Alloc {
 
 ### 2.6 `Option` and `Result`
 
-`Option<T>` is `Some(T)` or `None`; `Result<T, E>` is `Ok(T)` or `Err(E)`. Both are ordinary enums of the prelude (§9), matched like any enum, and their methods (`is_some`, `unwrap_or`, `map`, `ok_or`, `and_then`, …) need no `use`. The combinators that call a closure (`map`, `and_then`, `filter`, `unwrap_or_else`, `map_err`, …) take it as a callback parameter (`f: fn(T) -> U`, §3.8), so it performs the capabilities in scope where it is written. An `Option<&T>`, such as a lookup's answer, turns into an `Option<T>` by `copied()` for a `copy` `T` and by `cloned()` (`with Alloc`) for a `Clone` one: `m.get(&k).copied().unwrap_or(0)`. `unwrap_or(d)` drops whichever of the payload and `d` it does not answer with no capability, so a default that owns memory is made only on the empty case: `o.unwrap_or_else(|| String::new())` (``R-TypeBound: … `T`'s `drops` bound on `Option::unwrap_or` does not supply`` otherwise). Where its payloads are `Display` (§12), one prints as it is written: `Some(2)`, `None`, `Ok(1)`, `Err(absent)`. `o.unwrap()` and `o.expect("message")` panic on the empty case, so they need `Panic` in the row. On a `Result` they show the error they drop, as Rust's do: `r.expect("message")` on an `Err(NotFound)` halts with `message: NotFound`, the error by its `Debug` text (§12; a handler of the `Panic` sees `message` alone), so they need `E: Debug` (`impl Debug for MyError = DeriveDebug;`, else `R-Canon`), and `unwrap_err` and `expect_err` show the value of an `Ok`, needing `T: Debug`. Like `unwrap_or`, they drop it with no capability, so an error that owns memory (a `String`) is matched or mapped first (`R-TypeBound`). `e?` is §3.6.
+`Option<T>` is `Some(T)` or `None`; `Result<T, E>` is `Ok(T)` or `Err(E)`. Both are ordinary enums of the prelude (§9), matched like any enum, and their methods (`is_some`, `unwrap_or`, `map`, `ok_or`, `and_then`, …) need no `use`; `o ?? d` gives an `Option`'s payload or a default evaluated only on `None` (§3.6). The combinators that call a closure (`map`, `and_then`, `filter`, `unwrap_or_else`, `map_err`, …) take it as a callback parameter (`f: fn(T) -> U`, §3.8), so it performs the capabilities in scope where it is written. An `Option<&T>`, such as a lookup's answer, turns into an `Option<T>` by `copied()` for a `copy` `T` and by `cloned()` (`with Alloc`) for a `Clone` one: `m.get(&k).copied() ?? 0`. `unwrap_or(d)` drops whichever of the payload and `d` it does not answer with no capability, so a default that owns memory is made only on the empty case: `o ?? String::new()` (``R-TypeBound: … `T`'s `drops` bound on `Option::unwrap_or` does not supply`` otherwise). Where its payloads are `Display` (§12), one prints as it is written: `Some(2)`, `None`, `Ok(1)`, `Err(absent)`. `o.unwrap()` and `o.expect("message")` panic on the empty case, so they need `Panic` in the row. On a `Result` they show the error they drop, as Rust's do: `r.expect("message")` on an `Err(NotFound)` halts with `message: NotFound`, the error by its `Debug` text (§12; a handler of the `Panic` sees `message` alone), so they need `E: Debug` (`impl Debug for MyError = DeriveDebug;`, else `R-Canon`), and `unwrap_err` and `expect_err` show the value of an `Ok`, needing `T: Debug`. Like `unwrap_or`, they drop it with no capability, so an error that owns memory (a `String`) is matched or mapped first (`R-TypeBound`). `e?` is §3.6.
 
 ```weir
 use std::string::{println};
@@ -374,7 +377,7 @@ fn find(xs: &[Int], want: Int) -> Option<usize> {
 fn main() -> usize with Panic, Stdout {
     let xs = [5, 7, 9];
     let at = find(&xs[..], 9).unwrap();
-    let missing = find(&xs[..], 4).unwrap_or(100);
+    let missing = find(&xs[..], 4) ?? 100;
     let r: Result<usize, Str> = find(&xs[..], 7).ok_or("absent");
     println(&find(&xs[..], 9));
     println(&r);
@@ -429,7 +432,8 @@ fn main() -> Int with Alloc {
 ```ebnf
 block   = "{" stmt* [ expr ] "}" ;    (* its value is the last expression's, else `()` *)
 expr    = range [ "on_abort" ( block | name ) ] ;                       (* §3.12 *)
-range   = binary [ ( ".." | "..=" ) binary ] ;                          (* §3.9 *)
+range   = coal [ ( ".." | "..=" ) coal ] ;                              (* §3.9 *)
+coal    = binary [ "??" coal ] ;                                        (* §3.6 *)
 binary  = unary ( binop unary )* ;                                      (* binop: levels 3 to 11 of §3.1 *)
 unary   = ( "-" | "!" | "*" | "&" [ "mut" ] ) unary | postfix ;
 postfix = primary ( "." name | "." int | "." name [ "::" targs ] "(" expr,* ")" | "(" expr,* ")"
@@ -451,7 +455,7 @@ Blocks, `if` and `match` are expressions. Operands are evaluated left to right. 
 
 ### 3.1 Operators
 
-From the tightest binding to the loosest. All binary operators but the comparisons and ranges associate to the left; comparisons do not chain.
+From the tightest binding to the loosest. All binary operators but `??`, the comparisons and ranges associate to the left; `??` associates to the right, and comparisons do not chain.
 
 | level | operators | on | behaviour |
 |---|---|---|---|
@@ -471,8 +475,9 @@ From the tightest binding to the loosest. All binary operators but the compariso
 | 9 | `==` `!=` `<` `<=` `>` `>=` | both operands of one type | numbers and `Bool` directly; any other type through its `Eq` or `Ord` impl (§5.8) |
 | 10 | `&&` | `Bool` | evaluates its right side only if the left is `true` |
 | 11 | `\|\|` | `Bool` | evaluates its right side only if the left is `false` |
-| 12 | `..` `..=` | integers | a range (§3.9); not associative |
-| 13 | `e on_abort { … }` | | a guard (§3.12) |
+| 12 | `??` | `Option<T>` on the left, `T` on the right | the payload of a `Some`, else the right side, evaluated only on `None` (§3.6) |
+| 13 | `..` `..=` | integers | a range (§3.9); not associative |
+| 14 | `e on_abort { … }` | | a guard (§3.12) |
 
 The bitwise operators bind tighter than the comparisons, unlike C: `a & m == 0` is `(a & m) == 0`. A closure after a binary operator takes a space, `a + |x| x`, because `+|` is one operator.
 
@@ -566,7 +571,7 @@ call   = path [ "[" name,* "]" ] "(" expr,* ")" ;
 method = expr "." name [ "::" targs ] "(" expr,* ")" ;
 ```
 
-A call passes its arguments by value: a `copy` value is copied (an `&mut`, or a `copy` value holding one, as a reborrow through the place it is read from, §2.4), any other is moved, and a borrow is written `&x` or `&mut x`. A reference argument is weakened to the reference its parameter declares: an `&mut T` where `&T` is declared is passed as `&*x`, an `&Box<T>` or `&mut Box<T>` where `&T` is declared as `&**x` (`&mut Box<T>` for `&mut T` as `&mut **x`, every `Box` layer taken apart), so `size(m)` takes `m: &mut HashMap` and `eval(a)` takes `a: &Box<Expr>`. The callee's declared parameter type and the argument's type decide it: a parameter that is a bare type parameter is never weakened, `&T` over a type parameter never takes a `Box` apart, and an `&T` is never passed where `&mut T` is declared. The same weakening applies where a `let` writes its type, at a `return` (to the declared result type) and at a struct literal's field: `let r: &Buf<Int> = v;` takes `v: &mut Buf<Int>`, and `return b;` and `View { n: b }` take `b: &Box<Node>` for `&Node`; and at a function body's tail; elsewhere (an assignment, an inner block's tail) ``error[W-Type]`` offers `&*x` (surface.md §8). A byte view is a `&[u8]`, one type whatever holds the bytes: `&v[a..b]` of a `Buf<u8>` is one, and generic code over `&[T]` takes one at `T = u8` (decision 14974). Wherever a view `&[T]` (`&mut [T]`) is expected, `&a` (`&mut a`) of an array `[T; N]` written there is the array's view, as Rust unsizes `&[T; N]`. Type arguments are inferred, or written with a turbofish, `f::<T>(x)`. The capabilities of the callee's row are not written: each is supplied from the innermost handler or row entry in scope that provides its effect (`f[c](x)` names them explicitly, in row order). `x.m(a)` looks `m` up on the type of `x`, through references and through `Box`, `Rc` and `Arc`, and borrows `x` as the method's receiver asks: a method the type declares, else one a trait gives it. Only where neither exists, a slice, an array or a `Buf` (a byte view, a `[u8; N]` and a `Buf<u8>` among them) takes `std::slice`'s function `m` on its view, bytes (a byte view, a `[u8; N]`, a range of one, and a `Buf<u8>`) for a name `std::slice` lacks `std::bytes`' on their view, and an `Iterator` `std::iter`'s over `&mut I` (`it.unzip()`, `it.try_collect()`; surface.md §10). `T::m(a)` calls a method that has no receiver.
+A call passes its arguments by value: a `copy` value is copied (an `&mut`, or a `copy` value holding one, as a reborrow through the place it is read from, §2.4), any other is moved, and a borrow is written `&x` or `&mut x`. A reference argument is weakened to the reference its parameter declares: an `&mut T` where `&T` is declared is passed as `&*x`, an `&Box<T>` or `&mut Box<T>` where `&T` is declared as `&**x` (`&mut Box<T>` for `&mut T` as `&mut **x`, every `Box` layer taken apart), so `size(m)` takes `m: &mut HashMap` and `eval(a)` takes `a: &Box<Expr>`. The callee's declared parameter type and the argument's type decide it: a parameter that is a bare type parameter is never weakened, `&T` over a type parameter never takes a `Box` apart, and an `&T` is never passed where `&mut T` is declared. The same weakening applies where a `let` writes its type, at a `return` (to the declared result type) and at a struct literal's field: `let r: &Buf<Int> = v;` takes `v: &mut Buf<Int>`, and `return b;` and `View { n: b }` take `b: &Box<Node>` for `&Node`; and at a function body's tail; elsewhere (an assignment, an inner block's tail) ``error[W-Type]`` offers `&*x` (surface.md §8). A byte view is a `&[u8]`, one type whatever holds the bytes: `&v[a..b]` of a `Buf<u8>` is one, and generic code over `&[T]` takes one at `T = u8` (decision 14974). Wherever a view `&[T]` (`&mut [T]`) is expected, `&a` (`&mut a`) of an array `[T; N]` written there is the array's view, as Rust unsizes `&[T; N]`; and `&v` (`&mut v`) of a `Buf<T>`, or a `b: &Buf<T>` (`&mut Buf<T>`) itself, is its whole view, `&v[..]` with no bounds check, holding the same loan, as Rust unsizes `&Vec<T>` (an `&mut` viewed shared where `&[T]` is expected; never a bare owned `Buf`, and never a shared one where `&mut [T]` is expected). Type arguments are inferred, or written with a turbofish, `f::<T>(x)`. The capabilities of the callee's row are not written: each is supplied from the innermost handler or row entry in scope that provides its effect (`f[c](x)` names them explicitly, in row order). `x.m(a)` looks `m` up on the type of `x`, through references and through `Box`, `Rc` and `Arc`, and borrows `x` as the method's receiver asks: a method the type declares, else one a trait gives it. Only where neither exists, a slice, an array or a `Buf` (a byte view, a `[u8; N]` and a `Buf<u8>` among them) takes `std::slice`'s function `m` on its view, bytes (a byte view, a `[u8; N]`, a range of one, and a `Buf<u8>`) for a name `std::slice` lacks `std::bytes`' on their view, and an `Iterator` `std::iter`'s over `&mut I` (`it.unzip()`, `it.try_collect()`; surface.md §10). `T::m(a)` calls a method that has no receiver.
 
 ```weir
 struct Stack {
@@ -690,7 +695,7 @@ fn main() -> Int {
     let c = 'é';
     let code = u32::from(c);
     let latin = char::from(b'A');
-    let next = char::from_u32(code +% 1).unwrap_or(c);
+    let next = char::from_u32(code +% 1) ?? c;
     let surrogate = char::from_u32(0xD800).is_none();
     let byte = u8::try_from('😀').is_none();
     if surrogate && byte && latin == 'A' { Int::from(next) } else { 0 }
@@ -726,7 +731,7 @@ fn first_even(a: Option<Int>) -> Option<Int> {
 }
 
 fn main() -> Int {
-    let n = first_even(Some(4)).unwrap_or(0);
+    let n = first_even(Some(4)) ?? 0;
     let s = match halves(4, 3) {
         Ok(v) => v,
         Err(m) => {
@@ -786,6 +791,40 @@ fn main() -> Int {
 
 //> outcome: value 712
 //> trace:
+```
+
+`a ?? b` takes an `Option<T>` and gives the `T` of a `Some`; on `None` it evaluates `b`, a `T`, and gives that. It is the `match` it reads as, `match a { Some(v) => v, None => b }`: `a` is evaluated once, `b` only on `None`, and `b` is no closure, so it performs what is in scope, may `return`, `break`, `continue`, throw or panic, and a `return` or `?` in it leaves the enclosing function. So `o ?? d` is a default made only when needed, and `let x = o ?? return None;` (or `?? continue`, `?? break`) is the one-case form of `let Some(x) = o else { … };` (§4.1). `??` binds more loosely than `||` and more tightly than a range, and associates to the right: `a ?? b ?? c` tries `a`, then `b`, then gives `c`. Where the `??` is expected to give a type, as under `let x: T = …`, that type constrains the payload and the fallback. A call that leaves the payload region open takes it from the expected type, as for `?`. `x??` is the operator: two `?` in a row are written `(x?)?`. The left side is an `Option`; a `Result` there is an error naming `r.ok() ?? d`.
+
+```weir
+fn lookup(xs: &[Int], i: usize) -> Option<Int> {
+    if i < xs.len() { Some(xs[i]) } else { None }
+}
+
+fn fallback(d: Int) -> Int {
+    event("fallback");
+    d
+}
+
+fn either(xs: &[Int], i: usize, j: usize) -> Option<Int> {
+    let x = lookup(xs, i) ?? lookup(xs, j) ?? return None;
+    Some(x +% 1)
+}
+
+fn main() -> Int {
+    let xs = [5, 7, 9];
+    let total = 0;
+    for i in 0..4 {
+        total +%= lookup(&xs[..], i) ?? continue;
+    }
+    let a = lookup(&xs[..], 1) ?? fallback(100);
+    let b = lookup(&xs[..], 8) ?? fallback(100);
+    let c = either(&xs[..], 8, 0) ?? 0;
+    let d = either(&xs[..], 8, 9) ?? -1;
+    total +% a +% b +% c +% d
+}
+
+//> outcome: value 133
+//> trace: fallback
 ```
 
 ### 3.7 Indexing and the facts it needs
@@ -868,7 +907,7 @@ fn main() -> Int with Panic {
     let r = 1..5;
     let evens = r.iter().filter(|x| *x % 2 == 0).sum();
     let count = (1..=4).iter().count();
-    let top_odd = r.iter().filter(|x| *x % 2 == 1).max().unwrap_or(0);
+    let top_odd = r.iter().filter(|x| *x % 2 == 1).max() ?? 0;
     evens +% count.wrap::<Int>() +% top_odd
 }
 
@@ -894,7 +933,7 @@ fn main() -> Int with Alloc {
     let p = new Point { x: 3, y: 4 };
     let o = new Some(5);
     let n = Box::new(6);
-    let inner = (*o).unwrap_or(0);
+    let inner = *o ?? 0;
     p.x +% p.y +% inner +% *n
 }
 
@@ -1176,7 +1215,7 @@ fn ends(xs: &[u32]) -> u32 {
 
 fn main() -> usize with Panic {
     let v: [u32; 3] = [1, 20, 300];
-    kind(b"oct") + kind(b"*ab") + kind(b"[x]") + kind(b"") + kind(b"q") + usize::try_from(sum(&v) + ends(&v)).unwrap_or(0)
+    kind(b"oct") + kind(b"*ab") + kind(b"[x]") + kind(b"") + kind(b"q") + (usize::try_from(sum(&v) + ends(&v)) ?? 0)
 }
 
 //> outcome: value 735
@@ -1504,7 +1543,7 @@ A private function's facts are written as a `pub` one's are: nothing infers them
 
 ```ebnf
 struct = [ "#[" "on_abort" "=" name "]" ] "struct" Name [ tparams ] [ ":" sattr+ ] [ "invariant" fact ( "," fact )* ]
-         "{" ( [ "pub" ] name ":" ty ),* "}" [ "drop" [ "within" bexpr ] [ row ] block ] ;
+         "{" ( [ "pub" ] name ":" ty [ "=" expr ] ),* "}" [ "drop" [ "within" bexpr ] [ row ] block ] ;
 sattr  = "copy" | "forget" | "destruct" | "linear" | "fix" | "affine" | "align" "(" int ")" ;
 ```
 
@@ -1553,6 +1592,35 @@ fn main() -> Int with Alloc {
 
 //> outcome: value 113
 //> trace:
+```
+
+Defaults on fields apply to omitted fields of a literal. `DeriveDefault` instead calls each field type’s `default()`; it does not omit fields.
+
+A field may declare a *default*, `name: ty = expr`, which a literal that does not give the field takes: below, `Options { port: 80 }` gives `port` the value written and every other field its default, and a struct whose every field has a default is built with `S {}`. A field the literal gives takes the value given, never the default. A field with no default is still given in every literal (``W-Arity: this `Options` literal does not give field `port` ``), and a field given twice or one the struct lacks is the error it always is. The default is a `const` (§5.10) of the field's type, so its expression is evaluated once, at compile time, in the struct's module: it may name that module's `const`s, types and functions, private ones included, whatever module the literal is in, and nothing of the literal's scope. Its type is one a `const` may have: a field holding an owner (`Box`, `String`), a borrow other than `Str` and `&[u8]`, or a type naming one of the struct's type parameters takes no default (a generic struct's other fields may have one). A literal using a default copies a frozen value, as any use of a `const` does: no code runs and nothing is allocated where the literal is. A default changes nothing about who may build the struct: a literal outside its module still needs every field `pub` (§5.5), defaulted ones included, and a literal whose defaults are filled in keeps the struct's `invariant` as every literal must (R-Invariant).
+
+```weir
+const ATTEMPTS: usize = 3;
+
+struct Options {
+    retries: usize = ATTEMPTS,
+    verbose: Bool = false,
+    name: Str = "job",
+    port: u16,
+}
+
+fn main() -> Int {
+    let a = Options { port: 80 };
+    let b = Options { verbose: true, retries: 5, port: 8080 };
+    event(a.name);
+    if a.verbose || !b.verbose {
+        return 0;
+    }
+    let ports = b.port.wrap::<Int>() -% a.port.wrap::<Int>();
+    a.retries.wrap::<Int>() +% b.retries.wrap::<Int>() +% ports
+}
+
+//> outcome: value 8008
+//> trace: job
 ```
 
 ### 5.3 Enums
@@ -1685,7 +1753,7 @@ fn main() {
 
 ### 5.5 Field privacy
 
-A struct's field is private to the module that declares the struct unless it is written `pub`. Another module can neither read nor write a private field, nor build the struct with a literal: it goes through the struct's `pub` methods. Reading `a.balance` below would be ``S-Name: field `balance` of `Account` is private to module `account`; its accessor is the method `balance()` ``. A pattern there names only `pub` fields and ends with `..`. Variants' fields are as visible as their enum.
+A struct's field is private to the module that declares the struct unless it is written `pub`. Another module can neither read nor write a private field, nor build the struct with a literal, even when every private field has a default (§5.2): it goes through the struct's `pub` methods. Reading `a.balance` below would be ``S-Name: field `balance` of `Account` is private to module `account`; its accessor is the method `balance()` ``. A pattern there names only `pub` fields and ends with `..`. Variants' fields are as visible as their enum.
 
 ```weir account.weir
 pub struct Account {
@@ -2526,7 +2594,7 @@ use shapes::{Rect};
 
 fn main() with Panic, Alloc, Stdout {
     let r = Rect { w: 6, h: 7 };
-    let s = f"area {shapes::area(r)}";
+    let s = std::string::String::from_fmt(f"area {shapes::area(r)}");
     s.println();
 }
 
@@ -2762,7 +2830,7 @@ fn checked_add(a: Int) -> Int {
 }
 
 fn main() -> Int with Panic {
-    let o = 5.checked_add(1).unwrap_or(0);
+    let o = 5.checked_add(1) ?? 0;
     add(1, 2) + o + checked_add(3) + (1 + 1)
 }
 
@@ -2906,7 +2974,7 @@ fn main() -> Int with Panic {
 | `std::effect` | what an effect-generic handler's clause names (§6.8): `Op { effect: Str, name: Str, index: usize }`, the operation it handles, and the effect `Forward<A, R>` (default `portable migrates cross`, `once forward(args: A) -> R`) its instances answer; elaboration names both by path, so a program's own `Op` or `Forward` is another item |
 | `std::env` | the program's name, arguments and environment variables as bytes, over `Env`, each `Buf<u8>` in the caller's chosen region: `arg(i)`, `args()` (all of them, one read each), `args_len()`, `arg_string(i)` (the checked text: an `Err` for bytes that are not UTF-8, never a panic), `var(name)`, `var_or(name, default)`, `vars()` (every variable as its name and value, bytes where Rust's `env::vars` panics on one that is not UTF-8) and `program()` (`argv[0]`, `None` without one) |
 | `std::error` | the errors of I/O, in a module that loads no reader or writer: `ErrorKind`, the `copy` error every I/O function of std answers (`Err(NotFound)`; `Uncategorized(n)` an errno it names no kind for, Rust's name; `UnexpectedEof` and `WriteZero`, which std's own loops answer, and `InvalidData` and `Other`, which a program's own errors carry, Rust's four kinds with no errno; `errno()`, an `Option<Int>`; `Display` as glibc's `strerror`) and `kinded`, which makes an errno one; `Error<M>`, Rust's `io::Error`: a kind (`from Kind`, so `?` makes one of an `Err(kind)`) or a kind with a value `M` saying more (`Custom`: a `Str`, which keeps it `copy`, a `String` in any region, an error type of the program's own), with `new`, `other`, `from_raw_os_error`, `kind`, `raw_os_error`, `get_ref`, `get_mut`, `into_inner`, and Rust's `Display` (`No such file or directory (os error 2)`) and `Debug` (`Os { code: 2, kind: NotFound, message: "…" }`, `Kind(UnexpectedEof)`, `Custom { kind: Other, error: "…" }`) |
-| `std::fs` | files beneath directories, as typed handles: `Dir` (`cwd()`, `preopen`; `into_fd` hands its descriptor on unclosed; opens by method, `open`, `create`, `create_new`, `open_or_create`, `append`, `open_rw`, `truncate`, `open_dir`; `mkdir`, `create_dir_all` (Rust's: an existing directory is fine, an existing file fails), `remove`, `rename`, `names`, `read_dir` (each `DirEntry`'s name and `FileType`, from the listing), `list` (the same entries into a `Listing` the caller keeps, its buffer reused from one directory to the next: `len`, `get` a name and kind, `split_off`) and `read_all` (into the region the caller names), `metadata`, `symlink_metadata`, `dir_metadata`, `try_exists` (no `exists() -> Bool`), `symlink`, `read_link`, `sync`, `write_all`, `write_atomic` (a temporary file beside the target, written, synced and renamed over it, then the directory synced; a directory refused first, a link kept a link)) and `Reader` (`read_at`, `size`, `read_to_end`, `metadata`), each closing itself when dropped; `LineBlocks` (`new`, `with_block`, `restart`, `next`: a file as blocks of whole lines in one reused buffer, `BLOCK_BYTES` (128 KiB) a read, for a search that looks for a line's bounds only around a match); and `Writer` (`write_all` at its cursor, `write_at`, `write_all_at`, `read_at`, `size`, `metadata`, `sync`, `buffered`), `linear`, whose `close` answers whether the data reached the device and which an abort or a `?` abandons; `BufferedWriter` (`w.buffered()`: `write_all`, `write_fmt`, `flush`, `sync`, `close`), `linear` too, which writes `WRITE_BUFFER` (8 KiB) at a time, formats a `Display` value (`write_fmt(&f"…")`) straight into its buffer, leaves itself as it was on a failed write, and whose abort drops what it held; `Metadata` (`file_type`, `is_dir`, `is_file`, `is_symlink`, `len`, `permissions`, `modified`, `accessed`, `changed`, `created` (`Unsupported` where the file system keeps no birth time), Unix's `dev`, `ino`, `mode`, `nlink`, `uid`, `gid`, `rdev`, `blksize`, `blocks`), `FileType` (`File`, `Directory`, `Symlink`, `Fifo`, `CharDevice`, `BlockDevice`, `Socket`), `Permissions` (`readonly`, `mode`); each method answers an `error::ErrorKind`; the effect `Fs` whose ops (`open_errno`, …) a handler implements over raw `Fd`s, and its executors `Blocking` and `Evented` |
+| `std::fs` | files beneath directories, as typed handles: `Dir` (`cwd()`, `preopen`; `into_fd` hands its descriptor on unclosed; opens by method, `open`, `create`, `create_new`, `open_or_create`, `append`, `open_rw`, `truncate`, `open_dir`; `mkdir`, `create_dir_all` (Rust's: an existing directory is fine, an existing file fails), `remove`, `rename`, `names`, `read_dir` (each `DirEntry`'s name and `FileType`, from the listing), `list` (the same entries into a `Listing` the caller keeps, its buffer reused from one directory to the next: `len`, `get` a name and kind, `split_off`) and `read_all` (into the region the caller names), `metadata`, `symlink_metadata`, `dir_metadata`, `try_exists` (no `exists() -> Bool`), `symlink`, `read_link`, `sync`, `write_all`, `write_atomic` (a temporary file beside the target, written, synced and renamed over it, then the directory synced; a directory refused first, a link kept a link)) and `Reader` (`read_at`, `size`, `read_to_end`, `metadata`), each closing itself when dropped; `LineBlocks` (`new`, `with_block`, `restart`, `next`: a file as blocks of whole lines in one reused buffer, `BLOCK_BYTES` (128 KiB) a read, for a search that looks for a line's bounds only around a match); and `Writer` (`write_all` at its cursor, `write_at`, `write_all_at`, `read_at`, `size`, `metadata`, `sync`, `buffered`), `linear`, whose `close` answers whether the data reached the device and which an abort or a `?` abandons; `BufferedWriter` (`w.buffered()`: `write_all`, `write_fmt`, `flush`, `sync`, `close`), `linear` too, which writes `WRITE_BUFFER` (8 KiB) at a time, formats a `Display` value (`write_fmt(f"…")`) straight into its buffer, leaves itself as it was on a failed write, and whose abort drops what it held; `Metadata` (`file_type`, `is_dir`, `is_file`, `is_symlink`, `len`, `permissions`, `modified`, `accessed`, `changed`, `created` (`Unsupported` where the file system keeps no birth time), Unix's `dev`, `ino`, `mode`, `nlink`, `uid`, `gid`, `rdev`, `blksize`, `blocks`), `FileType` (`File`, `Directory`, `Symlink`, `Fifo`, `CharDevice`, `BlockDevice`, `Socket`), `Permissions` (`readonly`, `mode`); each method answers an `error::ErrorKind`; the effect `Fs` whose ops (`open_errno`, …) a handler implements over raw `Fd`s, and its executors `Blocking` and `Evented` |
 | `std::fun` | the closure traits `Fn0` to `Fn3` behind `F: Fn(…) -> R`, each with an associated row `row E;` |
 | `std::glob` | Unix shell patterns as the `glob` crate 0.3.4 has them, over bytes: `Pattern` in any region (`new`, a `PatternError` with the crate's position and text; `matches`, `matches_with` and `MatchOptions`, `matches_path`, `escape`, `as_bytes`; `Display`, `Eq`, `Clone`), a byte that is not UTF-8 one character of its own; `glob_in(dir, pattern)` and `glob_in_with`, a walk beneath a `Dir` in the crate's order with each listed name's kind from the listing (`**` does not descend through a link, so a link to an ancestor loops no walk), `Paths::next` answering a `PathBuf` or a `GlobError` (a directory that could not be read, or `LeavesDirectory` for an absolute pattern or a `..` past the `Dir`) |
 | `std::hash` | checksums and digests over byte views, with no allocation and no `Panic`: `crc32` (IEEE) and `crc32c` (Castagnoli), `fn(crc: u32, b: &[u8]) -> u32` folded over a stream in pieces (slicing-by-8); `Sha256` and `Sha1` (`new`, `update`, `finish`; SHA-1 for the protocols that name it only) and the one-shot `sha256`, `sha1`; `hmac_sha256(key, msg)`; `eq_ct`, constant-time equality of two views, the comparison a MAC check uses |
@@ -2941,7 +3009,7 @@ fn main() -> Int with Panic {
 | `std::simd` | `Simd<T, N>` and `Mask<T, N>` and their methods, the vector built-ins (systems.md §18) |
 | `std::slice` | the functions behind `s[i]`, `&s[lo..hi]` and `for x in s` on slices; `iter` (double-ended), `iter_mut` (the `LendMut` cursor); and the algorithms over a view, which `s.m(…)` calls on a slice, an array or a `Buf`: `sort`, `sort_by`, `sort_by_key` (stable, in place, no allocation), `sort_unstable`, `sort_unstable_by`, `sort_unstable_by_key` (introsort), `select_nth_unstable` (and `_by`, `_by_key`), `binary_search` (and `_by`, `_by_key`), `partition_point`, `contains`, `starts_with`, `ends_with`, `reverse`, `swap`, `fill`, `rotate_left`, `rotate_right`, `first`, `last` (and `_mut`), `split_first`, `split_last`, `split_at`, `split_at_mut`, `chunks`, `chunks_exact`, `windows`, `is_sorted` (and `_by`, `_by_key`), `concat` and `join` of buffers; a function needing an in-bounds argument has a `_checked` twin the method form calls under `Panic` |
 | `std::str` | the methods of `Str`: `chars` and `char_indices`, and their iterators `Chars` and `CharIndices`; `floor_char_boundary`, `ceil_char_boundary` (Rust 1.91's); `starts_with`, `ends_with`, `find`, `rfind`, `contains`, `strip_prefix`, `strip_suffix`, `split`, `splitn` (an `Iterator` of `&[u8]` pieces, `Split`, which live as long as the literal), `split_once`, `rsplit_once`, `lines` (`Lines`), `trim`, `trim_start`, `trim_end` (Unicode white space), `eq_ignore_ascii_case`, and, answering a `String` in any region, `repeat`, `replace`, `to_lowercase`, `to_uppercase`; the same over any UTF-8 bytes as `split_text`, `lines_text`, `trim_text`; a match of a UTF-8 needle starts and ends on character boundaries; `as_view`, the literal as a `std::string::Utf8View`, whose splits and trims answer views; `len`, `byte` and `as_bytes` are built-ins |
-| `std::string` | `String`, an owned UTF-8 string in a region `r`, each method that grows it or makes one asking `Alloc in r` (`push(c: char)`, `try_push`, `insert`, `insert_str`, `pop`, `chars`, `char_indices`, `push_padded` and `push_fixed` for a width or precision known at run time, `push_debug_char`, Rust's `{:?}` of a `char`; `push_string` of a string in any region; `find`, `rfind`, `contains`, `starts_with`, `ends_with`, `strip_prefix`, `strip_suffix`, `split`, `splitn`, `split_once`, `rsplit_once`, `lines`, `trim`, `trim_start`, `trim_end`, each piece a `&[u8]` borrowing it; `repeat`, `replace`, `to_lowercase`, `to_uppercase` by Unicode's full case mapping; `truncate`, `remove`, `retain`, `drain` of a byte range, each `false` or `None` off a character boundary where Rust panics; `floor_char_boundary` and `ceil_char_boundary`, Rust 1.91's), `from_utf8` and `from_utf8_bytes` answering a `Utf8Error` for bytes that are not UTF-8 (Rust's: `valid_up_to`, `error_len`, `None` when the bytes end inside a sequence, and `Display` as `invalid utf-8 sequence of 1 bytes from index 3`), `from_utf8_lossy` (always a copy, U+FFFD for each maximal invalid subpart), `Default` (empty); `Cow`, Rust's `Cow<'_, str>`, an enum matched as Rust's (`Borrowed`, a `&[u8]` uncopied, which takes the region it is expected in and asks no capability, and `Owned`, a `String`), with `from_utf8_lossy` borrowing UTF-8 input as Rust's `String::from_utf8_lossy` does, `as_bytes`, `is_borrowed`, `is_owned`, `into_owned`, `Display`, `Debug`; `join` of a `Buf<String>` with a separator, into any region; `Utf8View`, borrowed UTF-8 as Rust's `&str` (`Utf8View::new`, `Utf8View::prefix` of any bytes, and unchecked `Utf8View::of_str`, `Str::as_view` and `String::as_view`), `copy`, whose methods take it by value and answer views of what it borrows, never allocating: `get` and `split_at` (`None` off a character boundary), `is_char_boundary`, `floor_char_boundary`, `ceil_char_boundary`, `chars`, `char_indices`, `char_count`, and with a view as the pattern `find`, `rfind`, `contains`, `starts_with`, `ends_with`, `strip_prefix`, `strip_suffix`, `split_once`, `rsplit_once`, `split`, `splitn` (`Utf8Split`), `lines` (`Utf8Lines`), `trim`, `trim_start`, `trim_end`, each piece a view known UTF-8 with no second check, and `Display`; `String::push_utf8` appends a view and `push_view` and `try_push_view` (within the spare capacity) a run of one between two character boundaries, with no check; the trait `Display`, whose `fmt(&self) with Fmt` writes text by the effect `Fmt` (`tail put(s: Utf8View)`; `put_str`, `put_char`, `put_utf8_lossy`) and does nothing else, so a sink may format a value twice, which `Option` and `Result` have too (`Some(3)`, `Err(e)`); its sinks `String::push_fmt` (into the spare capacity, again after one `reserve` when short), `print` and `println` (one write up to 1 KiB, no `Alloc`), `eprint` and `eprintln` (the same to standard error, `Stderr`), `fit` (into a byte buffer when it fits, a device sink's first pass) and `render` (a window of the text from an offset, for a text longer than the buffer); `Formatted`, what `&f"…"` builds; the views a hole's format specification makes (§1.6), `int_fmt` (`IntFmt`, over `FmtInt`, which every integer has: sign, `#`, `0`, radix), `float_fmt` (`FloatFmt`, over `FmtFloat`, `f32` and `f64`: sign, `0`, a precision rounded half to even on the exact value, `e`/`E`) and `padded` (`Padded`, any `Display`: fill, alignment, width, a precision cutting the text), each writing through `Fmt` with no allocation, a width measured by formatting once into a counting sink; `put_f64` and `put_f32`, a float's shortest digits written into a byte slice in serde_json's layout (`1e16`, `0.00001`, `123.0`), and `put_f64_plain`, `put_f32_plain` and the `Display` value `plain(x)` in Rust's `{}` layout, never an exponent (`10000000000000000`, `0.00000015`, `1`) |
+| `std::string` | `String`, an owned UTF-8 string in a region `r`, each method that grows it or makes one asking `Alloc in r` (`push(c: char)`, `try_push`, `insert`, `insert_str`, `pop`, `chars`, `char_indices`, `push_padded` and `push_fixed` for a width or precision known at run time, `push_debug_char`, Rust's `{:?}` of a `char`; `push_string` of a string in any region; `find`, `rfind`, `contains`, `starts_with`, `ends_with`, `strip_prefix`, `strip_suffix`, `split`, `splitn`, `split_once`, `rsplit_once`, `lines`, `trim`, `trim_start`, `trim_end`, each piece a `&[u8]` borrowing it; `repeat`, `replace`, `to_lowercase`, `to_uppercase` by Unicode's full case mapping; `truncate`, `remove`, `retain`, `drain` of a byte range, each `false` or `None` off a character boundary where Rust panics; `floor_char_boundary` and `ceil_char_boundary`, Rust 1.91's), `from_utf8` and `from_utf8_bytes` answering a `Utf8Error` for bytes that are not UTF-8 (Rust's: `valid_up_to`, `error_len`, `None` when the bytes end inside a sequence, and `Display` as `invalid utf-8 sequence of 1 bytes from index 3`), `from_utf8_lossy` (always a copy, U+FFFD for each maximal invalid subpart), `from_fmt` (a `Display` value's text, `String::from_fmt(f"…")`, Rust's `format!`: measured, then formatted into one allocation of its length), `Default` (empty); `Cow`, Rust's `Cow<'_, str>`, an enum matched as Rust's (`Borrowed`, a `&[u8]` uncopied, which takes the region it is expected in and asks no capability, and `Owned`, a `String`), with `from_utf8_lossy` borrowing UTF-8 input as Rust's `String::from_utf8_lossy` does, `as_bytes`, `is_borrowed`, `is_owned`, `into_owned`, `Display`, `Debug`; `join` of a `Buf<String>` with a separator, into any region; `Utf8View`, borrowed UTF-8 as Rust's `&str` (`Utf8View::new`, `Utf8View::prefix` of any bytes, and unchecked `Utf8View::of_str`, `Str::as_view` and `String::as_view`), `copy`, whose methods take it by value and answer views of what it borrows, never allocating: `get` and `split_at` (`None` off a character boundary), `is_char_boundary`, `floor_char_boundary`, `ceil_char_boundary`, `chars`, `char_indices`, `char_count`, and with a view as the pattern `find`, `rfind`, `contains`, `starts_with`, `ends_with`, `strip_prefix`, `strip_suffix`, `split_once`, `rsplit_once`, `split`, `splitn` (`Utf8Split`), `lines` (`Utf8Lines`), `trim`, `trim_start`, `trim_end`, each piece a view known UTF-8 with no second check, and `Display`; `String::push_utf8` appends a view and `push_view` and `try_push_view` (within the spare capacity) a run of one between two character boundaries, with no check; the trait `Display`, whose `fmt(&self) with Fmt` writes text by the effect `Fmt` (`tail put(s: Utf8View)`; `put_str`, `put_char`, `put_utf8_lossy`) and does nothing else, so a sink may format a value twice, which `Option` and `Result` have too (`Some(3)`, `Err(e)`); its sinks `String::push_fmt` (into the spare capacity, again after one `reserve` when short), `print` and `println` (one write up to 1 KiB, no `Alloc`), `eprint` and `eprintln` (the same to standard error, `Stderr`), `fit` (into a byte buffer when it fits, a device sink's first pass) and `render` (a window of the text from an offset, for a text longer than the buffer); `Formatted`, what `f"…"` builds; the views a hole's format specification makes (§1.6), `int_fmt` (`IntFmt`, over `FmtInt`, which every integer has: sign, `#`, `0`, radix), `float_fmt` (`FloatFmt`, over `FmtFloat`, `f32` and `f64`: sign, `0`, a precision rounded half to even on the exact value, `e`/`E`) and `padded` (`Padded`, any `Display`: fill, alignment, width, a precision cutting the text), each writing through `Fmt` with no allocation, a width measured by formatting once into a counting sink; `put_f64` and `put_f32`, a float's shortest digits written into a byte slice in serde_json's layout (`1e16`, `0.00001`, `123.0`), and `put_f64_plain`, `put_f32_plain` and the `Display` value `plain(x)` in Rust's `{}` layout, never an exponent (`10000000000000000`, `0.00000015`, `1`) |
 | `std::sync` | for tasks that wait on each other: `Notify`, no notification lost to a task cancelled while it waits, and `notified_timeout(d)`, `false` once `d` passed; `Channel<T>`, bounded, its values owning memory or not (`T: drops {Alloc}`; queued ones destroyed with the channel), `send` and `recv` waiting, `recv_timeout(d)` waiting at most `d` (`RecvTimeoutError`: `Timeout`, `Closed`), `try_send` and `try_recv` never (`TrySendError`: `Full(v)`, `Closed(v)`; `TryRecvError`: `Empty`, `Closed`), `len`, `is_empty`, `capacity`, `is_closed`, a value or room a cancelled waiter leaves going to the next one; `Watch<T>`; `Semaphore`, permits handed to waiting tasks oldest first (`acquire_permit` and `try_acquire_permit`, answering a `linear` `Permit` that `release` gives back and an abort past it releases, held across waits; `acquire`, `try_acquire`, `release`, `available_permits`, `with_permit(f)` for an `f` that does not wait), none lost to a task cancelled while it waits |
 | `std::task` | the effect `Tasks` (`spawn`, `yield_now`, parking, `park_timeout(w, d)` with a deadline, and a task group's `open`, `spawn_in`, `join`, `close` and `cancel`), `Pool`, the work-stealing executor, the fork-join `with Scope(open()) { fork(\|\| …) }`, whose tasks may borrow what is bound outside the `with`, which ends once they have (`Fork` for a helper that forks into its caller's scope; its `cancel_scope()` cancels the scope's tasks, each at its next suspension, and the `with` still waits), `race(&js[..])`, the first value a scope's tasks set, the rest then cancelled, and `race_within(d, &js[..])`, the same or `None` once `d` has passed, and `Join<T>`, a task's result, owning memory or not (`T: drops {Free}`): declared before the executor's `with`, set by the task (`spawn(\|\| a.set(v))`) and taken by `a.join()`, which waits for it; `join_all(&js[..])`, every value in order into a `Buf` in any region, and `join_any(&js[..])`, the first set, `Some((i, v))` |
 | `std::test` | `assert`, `assert_eq`, `assert_ne` (by value, row `Panic, Free`), `assert_eq_ref`, `assert_ne_ref` (by borrow, row `Panic`), `assert_some`, `assert_ok`, `assert_err` (each answering the payload), `assert_none`, `assert_contains` and `assert_not_contains` (a byte view in another, or not), `assert_near` (floats within a tolerance), `expect_panic` |
@@ -2987,7 +3055,7 @@ fn main() with Alloc, Stdout, Panic {
     let tags: Buf<Str> = Buf::new();
     tags.push("a \"tag\"");
     let r = Request { path: b"/index\r\n", retries: 3, tags };
-    println(&f"{r:?}");
+    println(f"{r:?}");
     let l: Limits = Limits::default();
     assert_eq(l.depth, clamp(0, 0, 8));
     assert_eq(assert_ok(port(b"80")), 80);
@@ -3010,9 +3078,9 @@ fn main() with Stdout, Panic {
     let line = b"  GET /index.html HTTP/1.1\r\n";
     let space = ByteClass::of(b" \t").expect("an ASCII set");
     let start = skip_while(line, 0, space);
-    println(&f"the method starts at {start}");
+    println(f"the method starts at {start}");
     for blk in blocks(line, start, b' ') {
-        for k in bits(blk.eq(b' ')) { println(&f"a space at {blk.at + k}") };
+        for k in bits(blk.eq(b' ')) { println(f"a space at {blk.at + k}") };
     }
 }
 
@@ -3036,7 +3104,7 @@ fn main() -> Int with Alloc {
     put_varint_signed(&mut out, -2);
     put_bytes(&mut out, b"hi");
     let c = Cursor::new(out.as_bytes());
-    let tag = c.get_u32_be().unwrap_or(0);
+    let tag = c.get_u32_be() ?? 0;
     let big = c.get_varint().unwrap_or(0);
     let neg = c.get_varint_signed().unwrap_or(0);
     let s = c.get_bytes().unwrap_or(b"");
@@ -3061,11 +3129,11 @@ fn main() with Alloc, Stdout, Panic {
     Standard.encode(b"\xfbWeir", &mut text);
     let url: Buf<u8> = Buf::new();
     UrlSafe.encode(b"\xfbWeir", &mut url);
-    println(&f"{text} {url}");
+    println(f"{text} {url}");
     let back: Buf<u8> = Buf::new();
     Standard.decode(text.as_bytes(), &mut back).expect("an encoding decodes");
-    println(&f"{back.len()} bytes");
-    if let Err(e) = Standard.decode(b"+1d=aXI=", &mut back) { println(&f"{e}") };
+    println(f"{back.len()} bytes");
+    if let Err(e) = Standard.decode(b"+1d=aXI=", &mut back) { println(f"{e}") };
 }
 
 //> +1dlaXI= -1dlaXI
@@ -3088,19 +3156,19 @@ use std::string::{println};
 fn main() with Alloc, Stdout, Panic {
     let digest: Buf<u8> = Buf::new();
     Lower.encode(&sha256(b"abc")[..8], &mut digest);
-    println(&f"sha256 {digest}… crc32 {crc32(0, b"123456789")}");
+    println(f"sha256 {digest}… crc32 {crc32(0, b"123456789")}");
     let tag = hmac_sha256(b"key", b"message");
-    println(&f"tag ok: {eq_ct(&tag, &hmac_sha256(b"key", b"message"))}");
+    println(f"tag ok: {eq_ct(&tag, &hmac_sha256(b"key", b"message"))}");
     let q: Buf<u8> = Buf::new();
     QUERY_COMPONENT.encode(b"a&b=c d", &mut q);
     let back: Buf<u8> = Buf::new();
     decode(q.as_bytes(), &mut back).expect("an encoding decodes");
-    println(&f"{q} {back}");
+    println(f"{q} {back}");
     with XoshiroRandom(Xoshiro::seed(42)) {
         let deck: Buf<Int> = Buf::new();
         for i in 0..5 { deck.push(i) };
         shuffle(&mut deck);
-        println(&f"die {1 + below(6)}, deck {deck[0]} {deck[1]} {deck[2]} {deck[3]} {deck[4]}");
+        println(f"die {1 + below(6)}, deck {deck[0]} {deck[1]} {deck[2]} {deck[3]} {deck[4]}");
     }
 }
 
@@ -3121,7 +3189,7 @@ use std::string::{println};
 use std::time::{Duration, WallClock, sleep};
 
 fn stamp() with WallClock, Stdout {
-    println(&f"{Timestamp::now()}")
+    println(f"{Timestamp::now()}")
 }
 
 fn main() with Stdout, Panic {
@@ -3155,13 +3223,13 @@ fn tour() with MemTree, Alloc portable, Stdout, Panic {
     dir.mkdir(b"src").expect("makes");
     dir.symlink(b"notes.txt", b"latest").expect("links");
     let m = dir.metadata(b"latest").expect("follows the link");
-    println(&f"{m.file_type():?} {m.len()} bytes, read-only {m.permissions().readonly()}");
+    println(f"{m.file_type():?} {m.len()} bytes, read-only {m.permissions().readonly()}");
     let l = dir.symlink_metadata(b"latest").expect("the link itself");
     let target: Buf<u8> = dir.read_link(b"latest").expect("a link");
-    println(&f"{l.file_type():?} to {target}");
+    println(f"{l.file_type():?} to {target}");
     let entries: Buf<DirEntry> = dir.read_dir().expect("lists");
-    for e in entries.iter() { println(&f"{e.file_name()}: {e.file_type():?}") };
-    println(&f"gone: {dir.try_exists(b"gone").expect("a missing name is no error")}");
+    for e in entries.iter() { println(f"{e.file_name()}: {e.file_type():?}") };
+    println(f"gone: {dir.try_exists(b"gone").expect("a missing name is no error")}");
 }
 
 fn main() with Alloc, Loopback, Stdout, Panic {
@@ -3196,11 +3264,11 @@ fn main() with Alloc, Stdout, Panic {
     words.push("pear");
     let counts: HashMap<Str, Int> = HashMap::new();
     for w in &words {
-        let seen = counts.get(w).copied().unwrap_or(0);
+        let seen = counts.get(w).copied() ?? 0;
         counts.insert(*w, seen + 1);
     }
     let n = counts.get(&"pear").copied().unwrap();
-    println(&f"{words.len()} words, pear {n} times");
+    println(f"{words.len()} words, pear {n} times");
 }
 
 //> 3 words, pear 2 times

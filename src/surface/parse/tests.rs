@@ -662,6 +662,45 @@ fn names_any_and_within_as_an_identifier() {
     );
 }
 
+/// `??` is one token below `||` and above a range, right-associative; two `?` in a row stay
+/// two propagations only when separated, and `??` never starts a hole.
+#[test]
+fn coalesce_precedence_associativity_and_tokens() {
+    fn shape(e: &Expr) -> String {
+        match &e.kind {
+            ExprKind::Name(n) => n.name.clone(),
+            ExprKind::Coalesce(a, b) => format!("({} ?? {})", shape(a), shape(b)),
+            ExprKind::Binary(BinOp::Or, a, b) => format!("({} || {})", shape(a), shape(b)),
+            ExprKind::Binary(BinOp::Add, a, b) => format!("({} + {})", shape(a), shape(b)),
+            ExprKind::Range { lo, hi, .. } => format!("({}..{})", shape(lo), shape(hi)),
+            ExprKind::Try(a) => format!("{}?", shape(a)),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    let cases = [
+        ("a ?? b ?? c", "(a ?? (b ?? c))"),
+        ("a || b ?? c || d", "((a || b) ?? (c || d))"),
+        ("a ?? b + c", "(a ?? (b + c))"),
+        ("a ?? b..c ?? d", "((a ?? b)..(c ?? d))"),
+        ("(a ?? b) ?? c", "((a ?? b) ?? c)"),
+        ("a? ?? b", "(a? ?? b)"),
+        ("a ??b", "(a ?? b)"),
+        ("(a?)?", "a??"),
+        ("a? ?", "a??"),
+    ];
+    for (src, want) in cases {
+        let text = format!("fn f() -> Int {{ {src} }}");
+        let file = parse_ok(&text);
+        let ItemKind::Fn(f) = &file.items[0].kind else {
+            panic!("expected fn");
+        };
+        let tail = f.body.tail.as_deref().expect("a tail");
+        assert_eq!(shape(tail), want, "{src}");
+    }
+    let (_, errors) = parse(FILE, "fn f() -> Int { a?? }");
+    assert!(!errors.is_empty(), "`a??` wants a right operand");
+}
+
 /// A `}` left out before an `impl` is reported once, at the `impl`, which then parses as the
 /// item it is: an `impl` starts a declaration where recovery resynchronises.
 #[test]
@@ -1007,7 +1046,7 @@ fn fact_terms_split_into_signed_operands() {
             LiftedFrom::Fact { unreachable } => (unreachable.iter())
                 .map(|s| &src[s.lo as usize..s.hi as usize])
                 .collect(),
-            LiftedFrom::Len | LiftedFrom::Check => panic!("a fact's"),
+            LiftedFrom::Len | LiftedFrom::Check | LiftedFrom::Default => panic!("a fact's"),
         })
         .collect();
     assert_eq!(spans, [vec![], vec![], vec!["j"]]);

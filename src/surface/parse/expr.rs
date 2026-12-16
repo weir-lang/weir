@@ -184,16 +184,30 @@ impl<'s> Parser<'s> {
         self.on_abort_chain(Self::range_expr)
     }
 
-    /// `a..b` or `a..=b`, a range value (surface.md §5): below `||`, not chained.
+    /// `a..b` or `a..=b`, a range value (surface.md §5): below `??`, not chained.
     fn range_expr(&mut self) -> PResult<()> {
         let m = self.begin();
-        self.or_expr()?;
+        self.coalesce_expr()?;
         if !self.allow_range || !(self.is_sym(Sym::DotDot) || self.is_sym(Sym::DotDotEq)) {
             return Ok(());
         }
         self.bump();
-        let r = self.nested(Self::or_expr);
+        let r = self.nested(Self::coalesce_expr);
         self.end(m, SyntaxKind::ExprRange);
+        r
+    }
+
+    /// `a ?? b` (surface.md §5): below `||`, right-associative, so `a ?? b ?? c` is
+    /// `a ?? (b ?? c)`.
+    fn coalesce_expr(&mut self) -> PResult<()> {
+        let m = self.begin();
+        self.or_expr()?;
+        if !self.is_sym(Sym::QuestionQuestion) {
+            return Ok(());
+        }
+        self.bump();
+        let r = self.nested(Self::coalesce_expr);
+        self.end(m, SyntaxKind::ExprCoalesce);
         r
     }
 

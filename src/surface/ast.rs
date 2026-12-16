@@ -274,6 +274,8 @@ pub enum LiftedFrom {
     Fact { unreachable: Vec<Span> },
     /// `check__k`: a `const _`, a compile-time check (`build::item`'s `const_decl`).
     Check,
+    /// `default__S__0f`, of the field's type: struct `S`'s field `f` written `f: τ = e`.
+    Default,
 }
 
 /// `effect Name<tparams> [: Parent (+ Parent)*] [default battr+] { ops }`.
@@ -506,6 +508,9 @@ pub struct Param {
     pub mutable: bool,
     /// `pub name: ty`: a struct field visible outside the struct's module (surface.md §11).
     pub public: bool,
+    /// `name: ty = e`: a struct field's default, the name of the `const` `e` is lifted to
+    /// (`LiftedFrom::Default`), which a literal not giving the field reads (surface.md §3).
+    pub default: Option<Ident>,
     pub span: Span,
 }
 
@@ -1178,6 +1183,8 @@ pub enum ExprKind {
     Binary(BinOp, Box<Expr>, Box<Expr>),
     /// `e?`
     Try(Box<Expr>),
+    /// `a ?? b`: `match a { Some(v) => v, None => b }` (surface.md §5).
+    Coalesce(Box<Expr>, Box<Expr>),
     /// `base[i]` (one byte), or `base[lo..hi]` (a range, only under `&` or `&mut`).
     Index {
         base: Box<Expr>,

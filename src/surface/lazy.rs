@@ -1012,8 +1012,7 @@ mod tests {
             // A hole's spec loads `std::debug` only for `?` (decision 10600): neither another
             // spec nor the operator `?` does.
             (
-                "fn main() -> Int with Alloc {\n    let s = f\"{1:x}\"; destroy s; 0\n}\n"
-                    .to_string(),
+                "fn main() -> Int {\n    let s = f\"{1:x}\"; 0\n}\n".to_string(),
                 &[
                     "bytes", "default", "option", "result", "scan", "str", "string", "utf8",
                 ],
@@ -1026,8 +1025,7 @@ mod tests {
                 &[],
             ),
             (
-                "fn main() -> Int with Alloc {\n    let s = f\"{1:?}\"; destroy s; 0\n}\n"
-                    .to_string(),
+                "fn main() -> Int {\n    let s = f\"{1:?}\"; 0\n}\n".to_string(),
                 &[
                     "bytes", "debug", "default", "option", "result", "scan", "str", "string",
                     "utf8",
@@ -1055,7 +1053,7 @@ mod tests {
             // An interpolation loads `std::string`, which follows `Display`'s line and so the
             // one to `std::bytes` its impls reach; `std::debug` stays out.
             (
-                "use std::time::{Duration};\nfn main() -> Int with Alloc {\n    let s = f\"{Duration::ZERO}\"; destroy s; 0\n}\n"
+                "use std::time::{Duration};\nfn main() -> Int {\n    let s = f\"{Duration::ZERO}\"; 0\n}\n"
                     .to_string(),
                 &[
                     "bytes", "default", "device", "option", "result", "scan", "str", "string",

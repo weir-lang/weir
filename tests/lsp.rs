@@ -2748,13 +2748,13 @@ fn builtin_inherent_const_navigates_before_a_traits() {
 
 /// An interpolated literal's holes are expressions of the file (decision 4042): definition from a
 /// name in a hole lands on its binder, hover there shows the local with its type, and hover on
-/// the literal's text shows the `String` it makes; a hole's format specification after its
+/// the literal's text shows the deferred formatting value; a hole's format specification after its
 /// expression changes none of it (decision 10600).
 #[test]
 fn interpolated_literal_navigation_over_the_protocol() {
     let src = "use std::string::{String, Display};\n\
                fn label(name: Str, count: Int) -> String with Alloc {\n\
-               \x20   f\"{name:>6}: {count +% 1:04} left\"\n\
+               \x20   String::from_fmt(f\"{name:>6}: {count +% 1:04} left\")\n\
                }\n\
                fn main() -> Int with Alloc {\n\
                \x20   let s = label(\"a\", 1);\n\
@@ -2781,7 +2781,7 @@ fn interpolated_literal_navigation_over_the_protocol() {
     );
     let text = needle_pos(src, " left", 0, 2);
     let hover = client.request("textDocument/hover", doc_pos(uri, text.0, text.1));
-    assert!(hover_value(&hover).contains("String"), "{hover:?}");
+    assert!(hover_value(&hover).contains("Formatted"), "{hover:?}");
     assert_eq!(client.shutdown_and_exit(), 0);
 }
 
@@ -5900,7 +5900,7 @@ fn completion_offers_a_view_method_where_the_check_accepts_it() {
         "as_mut_slice",
     ];
     let accepted: [(&str, &[&str]); 5] = [
-        ("Buf<Int>", &["len", "iter", "iter_mut"]),
+        ("Buf<Int>", &names[1..]),
         ("&[Int]", &["copy_from_slice", "len", "iter", "iter_mut"]),
         ("[Int; 4]", &names),
         ("&[u8]", &["copy_from_slice", "len", "iter", "iter_mut"]),
@@ -8064,7 +8064,7 @@ fn editor_type_of_a_compared_operand_in_a_failed_buffer_is_its_own() {
 use std::string::{String};
 
 fn show(n: Int, s: &String) -> Bool with Alloc {
-    let t = f\"{n}\";
+    let t = String::from_fmt(f\"{n}\");
     t == *s
 }
 
@@ -8153,13 +8153,13 @@ fn parse(n: Int) -> Result<Int, Int> {
 
 fn main() with Alloc, Stdout {
     match parse(5) {
-        Ok(v) => println(&f\"value {v}\"),
-        Err(e) => println(&f\"error {e}\"),
+        Ok(v) => println(f\"value {v}\"),
+        Err(e) => println(f\"error {e}\"),
     }
     let names: Buf<Int> = Buf::new();
     names.push(4);
     for x in names.iter() {
-        println(&f\"item {x}\");
+        println(f\"item {x}\");
     }
 }
 ";
@@ -8200,7 +8200,7 @@ fn tail(s: &[u64]) -> usize with Panic {
 fn main() -> usize with Alloc, Panic {
     let names: Buf<Int> = Buf::new();
     let n = names.len();
-    let msg = f\"{n} items, {n +% 1} more\";
+    let msg = std::string::String::from_fmt(f\"{n} items, {n +% 1} more\");
     let name = \"abc\";
     let same = name == \"abd\";
     let b = [0u8; 6];
@@ -8306,7 +8306,7 @@ fn main() -> Int with Alloc {
     );
 }
 
-/// A call the check types more than once (`w.write_fmt(&f"…")`, one expression typed as its
+/// A call the check types more than once (`w.write_fmt(f"…")`, one expression typed as its
 /// receiver's writer before its result settles) answers its last typing: completion after it
 /// offers `Result`'s members, never the writer's.
 #[test]
@@ -8319,7 +8319,7 @@ pub fn fmt_script(dir: &Dir, a: &[u8], b: &[u8]) -> Int with Fs, Panic {
     let Ok(f) = dir.create(b\"out\") else { Panic.panic(\"create\") };
     let w = f.buffered();
     let failed = 0;
-    if w.write_fmt(&f\"{a}|{b}\").is_err() {
+    if w.write_fmt(f\"{a}|{b}\").is_err() {
         failed += 1;
     };
     w.close().expect(\"close\");
@@ -8332,7 +8332,7 @@ fn main() -> Int {
 ";
     let an = Analysis::load("values_twice.weir", src, &FsLoader, server_load());
     assert!(an.report().is_ok(), "{:?}", an.program().err());
-    let call = "w.write_fmt(&f\"{a}|{b}\")";
+    let call = "w.write_fmt(f\"{a}|{b}\")";
     assert_eq!(
         type_of_span(&an, src, call, 0).as_deref(),
         Some("Result<Unit, std::error::ErrorKind>")
