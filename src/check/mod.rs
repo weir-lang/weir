@@ -632,11 +632,11 @@ pub fn report(
     reuse: Option<(Prior<'_>, &Report)>,
     watch: Option<Watch<'_>>,
 ) -> Option<Report> {
-    report_of(prog, None, reuse, None, watch).map(|(r, _)| r)
+    report_of(prog, None, reuse, None, watch).map(|(r, _, _)| r)
 }
 
 /// `report`, replaying besides the certified checks of an earlier process's run
-/// (`persisted.certs`, `Report::certificates`) whose program had the declarations of `prog`
+/// (`persisted.certs`) whose program had the declarations of `prog`
 /// (`persisted.key`, `certificate_key` of `prog`) and whose reads see the same values now: the
 /// same report as a run that checks them, but for which checks it counts as run.
 pub(crate) fn report_certified(
@@ -644,8 +644,8 @@ pub(crate) fn report_certified(
     reuse: Option<(Prior<'_>, &Report)>,
     persisted: &Persisted<'_>,
     watch: Option<Watch<'_>>,
-) -> Option<Report> {
-    report_of(prog, None, reuse, Some(persisted), watch).map(|(r, _)| r)
+) -> Option<(Report, Option<Certificates>)> {
+    report_of(prog, None, reuse, Some(persisted), watch).map(|(r, _, certs)| (r, certs))
 }
 
 /// `report`, but checking only the code units the items in `reach` declare and those their
@@ -661,7 +661,7 @@ pub fn report_reach<'p>(
     reuse: Option<(Prior<'_>, &Report)>,
     watch: Option<Watch<'p>>,
 ) -> Option<(Report, Index<'p>)> {
-    let (mut r, idx) = report_of(prog, Some(reach), reuse, None, watch)?;
+    let (mut r, idx, _) = report_of(prog, Some(reach), reuse, None, watch)?;
     let idx = idx.with_literals(Cow::Owned(std::mem::take(&mut r.literals)));
     Some((r, idx))
 }
@@ -672,9 +672,13 @@ fn report_of<'p>(
     reuse: Option<(Prior<'_>, &Report)>,
     persisted: Option<&Persisted>,
     watch: Option<Watch<'p>>,
-) -> Option<(Report, Index<'p>)> {
+) -> Option<(Report, Index<'p>, Option<Certificates>)> {
     let prev = reuse.map(|(prior, r)| (prior, r.memo.clone()));
-    let (d, diags) = Driver::check_program_cancellable(prog, None, only, prev, persisted, watch)?;
+    let (mut d, diags) =
+        Driver::check_program_cancellable(prog, None, only, prev, persisted, watch)?;
+    let certs = persisted
+        .filter(|_| diags.is_empty())
+        .map(|p| d.certificates(p.key));
     #[cfg(debug_assertions)]
     let rendered = only.is_none().then(|| d.interfaces_read_back());
     let (report, idx, _) = d.report(diags);
@@ -685,7 +689,7 @@ fn report_of<'p>(
             "interfaces rendered after the check differ from the check's own"
         );
     }
-    Some((report, idx))
+    Some((report, idx, certs))
 }
 
 /// How a program's declarations stand to an earlier program's (`declarations_edit`).
@@ -730,16 +734,6 @@ impl Report {
             INTERFACE_RENDERS.with(|n| n.set(n.get() + 1));
             self.render(prog)
         })
-    }
-
-    /// The certified checks of this report over `prog`, whose declarations' key is `key`
-    /// (`certificate_key`; `memo::disk`), which a later process's run over a program of the same
-    /// declarations may replay (`report_certified`); `None` unless the program is accepted.
-    pub(crate) fn certificates(&self, prog: &Program, key: &str) -> Option<Certificates> {
-        if !self.diags.is_empty() {
-            return None;
-        }
-        Some(Certificates::of(&self.memo, key, &self.checker(prog)))
     }
 
     /// A checker over `prog` with the index this report's check built.

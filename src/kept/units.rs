@@ -2,7 +2,7 @@
 //! the declaration environment, then let the checker validate each body and its reads.
 
 use super::*;
-use crate::check::{self, Certificates, Persisted, Prior, Report, Watch, encode_facts};
+use crate::check::{self, Certificates, Persisted, Prior, Report, Watch};
 use crate::syntax::Program;
 
 use crate::cache::UNITS as PREFIX;
@@ -34,14 +34,14 @@ pub(crate) fn report(
     let prior = file.as_ref().and_then(|n| {
         let bytes = read(&key.dir.join(format!("{PREFIX}{n}")))?;
         let body = unseal(&bytes)?.strip_suffix(n.as_bytes())?;
-        Certificates::decode(body, decode_facts)
+        Certificates::decode(body)
     });
     let persisted = Persisted {
         key: &environment,
         certs: prior.as_ref(),
         embedded: embedded.is_some(),
     };
-    let mut r = check::report_certified(prog, reuse, &persisted, watch)?;
+    let (mut r, certs) = check::report_certified(prog, reuse, &persisted, watch)?;
     if let Some(facts) = embedded {
         // In a rejected program (notably an expansive type use) even std walks can
         // see opaque types. Preserve the check's original diagnostics and discovery order.
@@ -51,10 +51,11 @@ pub(crate) fn report(
         r.include_embedded(facts);
     }
     if let Some(n) = file
-        && let Some(certs) = r.certificates(prog, &environment)
+        && let Some(certs) = certs
         && certs.len() != 0
+        && !prior.as_ref().is_some_and(|old| certs.unchanged(old))
     {
-        let mut bytes = certs.encode(encode_facts);
+        let mut bytes = certs.encode();
         bytes.extend_from_slice(n.as_bytes());
         if write_entry(&key.dir, PREFIX, &n, &seal(bytes)) {
             tidy(&key.dir, key.owner, PREFIX, 128);

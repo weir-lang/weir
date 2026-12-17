@@ -2,31 +2,31 @@
 //! run, kept across processes so a later run over a program with the same declarations replays
 //! them as `Reuse::replay` replays an in-memory memo's, the rounds of a cold run exactly.
 //!
-//! A certificate holds no summary value: it holds the summary as interface text (`render`), kept
-//! only when reading the text back (`read_interface`) gives the summary itself, digest for digest,
-//! and what the check read as digests: each summary read, each divergence verdict, each
-//! drop-glue memo hit. A digest is SHA-256 over a value's derived `Debug` text, which prints every
-//! field of every type a summary, a `Reach` or a `GlueRegions` holds, its maps and sets ordered:
-//! equal digests are equal values, and a value printed otherwise is only a miss. A replay
-//! publishes the summary read back, a real value, so the rounds' cutoff (`==`), the versions and
-//! the drop-glue memo step as they did.
-//!
-//! What a certificate replays is the check of a function only (handlers, drop glue, `const`s and
-//! externs have no read-back text), whose diagnostics were none, whose drop-glue reads were hits
-//! (a ghost check's entry is a value the memo must be given) and whose residual row reads back.
-//! Its key is the program's declarations (`certificate_key`: every item but function bodies, the
-//! function declarations as `same_fn` compares them) and its unit's whole item (`unit_key`).
+//! Keep the exact result, not the public interface: a caller can read inferred bounds and
+//! provenance the interface intentionally omits. Only functions without diagnostics or new
+//! drop-glue computations replay. The sealed record is a candidate, never a verdict: validate
+//! the unit and each read against the current publication round before using its result.
 
 use std::fmt::Write as _;
 
 use super::*;
 use crate::sha256::Sha256;
 
+#[macro_use]
+mod codec;
+#[cfg(test)]
+mod edits;
+mod summary;
+use codec::Wire;
+use view::Part;
+
+variants!(Part { 0 => Whole, 1 => Pools, 2 => Lends });
+
 /// The certificates' layout and what their keys hash; bumped when either changes.
-const FORMAT: u32 = 1;
+const FORMAT: u32 = 3;
 const MAGIC: &[u8] = b"weir-certificates\n";
 
-/// The clean checks of an accepted run (`Report::certificates`), by unit.
+/// The clean checks of an accepted run (`Disk::finish`), by unit.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Certificates {
     /// The program's declarations (`certificate_key`).
@@ -54,22 +54,61 @@ struct Cert {
     reads: Vec<CertRead>,
     diverges: Vec<(UnitName, String)>,
     cycles: Vec<(UnitName, UnitName, bool)>,
-    /// Each drop-glue memo hit, by struct, with the digest of what it found.
-    glue: Vec<(String, String)>,
+    glue: GlueHits,
     reached: Vec<UnitName>,
-    /// The summary as interface lines, and its digest.
-    lines: Vec<String>,
-    out: String,
-    /// The residual row as printed (`atoms::parse_row` reads it back).
-    residual: String,
-    literals: Literals,
+    /// Summary, residual row and literals. Decode only the winning round's result.
+    result: Vec<u8>,
+}
+
+/// A check without glue writes sees the same entry every time it reads a struct.
+#[derive(Clone, Debug, Default)]
+struct GlueHits {
+    values: Vec<(String, String)>,
+    order: Vec<u32>,
+}
+
+record!(GlueHits { values, order });
+
+impl GlueHits {
+    fn record(reads: &[GlueRead<String>]) -> Option<Self> {
+        let mut slots = FxMap::default();
+        let mut values = Vec::new();
+        let mut order = Vec::with_capacity(reads.len());
+        for read in reads {
+            let GlueRead::Cached(name, value) = read else {
+                return None;
+            };
+            let slot = slots.entry(name).or_insert_with(|| {
+                values.push((name.clone(), digest(value)));
+                (values.len() - 1) as u32
+            });
+            order.push(*slot);
+        }
+        Some(Self { values, order })
+    }
+
+    fn replay<'p>(&self, idx: &Index<'p>, view: &View<'p>) -> Option<Vec<GlueRead<&'p str>>> {
+        let mut values = Vec::with_capacity(self.values.len());
+        for (s, d) in &self.values {
+            let name = idx.struct_decl(s)?.name.as_str();
+            let now = view.glue_now(name)?;
+            if digest(&now) != *d {
+                return None;
+            }
+            values.push(GlueRead::Cached(name, now));
+        }
+        self.order
+            .iter()
+            .map(|&i| values.get(i as usize).cloned())
+            .collect()
+    }
 }
 
 /// A summary a certified check read: of which unit, whether used and published, and its digest.
 #[derive(Clone, Debug)]
 struct CertRead {
     unit: UnitName,
-    part: view::Part,
+    part: Part,
     used: bool,
     published: bool,
     digest: String,
@@ -89,39 +128,99 @@ fn digest(v: &impl fmt::Debug) -> String {
     h.0.hex()
 }
 
-/// Digests of published summaries by allocation (a summary is read by many checks, hashed
-/// once), and of each unit's top (`Checker::top_summary`), a function of its unit, by unit.
+/// Hash exactly the projection the in-memory memo compares (`SummaryRead::sees`).
+fn read_digest(s: &InstSummary, part: Part, buf: &mut Writer) -> String {
+    buf.0.clear();
+    match part {
+        // A handler's full result is a dependency, never a serialized function result.
+        Part::Whole if s.handler.is_some() => return digest(s),
+        Part::Whole => summary::put_summary(s, buf),
+        Part::Pools => {
+            let PoolFacts {
+                destroys,
+                stores,
+                destroy_pools,
+            } = s.pools();
+            destroys.put(buf);
+            stores.put(buf);
+            destroy_pools.put(buf);
+        }
+        Part::Lends => s.lends().put(buf),
+    }
+    let mut hash = Sha256::default();
+    hash.update(&buf.0);
+    hash.hex()
+}
+
+/// Keep the allocation alive: its address is the memo key, not its contents.
+struct Hashed {
+    value: Arc<InstSummary>,
+    parts: [OnceCell<String>; 3],
+}
+
+impl Hashed {
+    fn new(value: Arc<InstSummary>) -> Self {
+        Self {
+            value,
+            parts: Default::default(),
+        }
+    }
+
+    fn hash(&self, part: Part, buf: &mut Writer) -> &str {
+        self.parts[part as usize].get_or_init(|| read_digest(&self.value, part, buf))
+    }
+}
+
 #[derive(Default)]
 struct Digests<'p> {
-    published: RefCell<HashMap<usize, (Arc<InstSummary>, String)>>,
-    tops: RefCell<HashMap<Unit<'p>, (Arc<InstSummary>, String)>>,
+    published: HashMap<usize, Hashed>,
+    tops: HashMap<Unit<'p>, Hashed>,
+    buf: Writer,
 }
 
 impl<'p> Digests<'p> {
-    fn of(&self, s: &Arc<InstSummary>) -> String {
-        let key = Arc::as_ptr(s) as usize;
-        let mut map = self.published.borrow_mut();
-        let (_, d) = map
-            .entry(key)
-            .or_insert_with(|| (Arc::clone(s), digest(&**s)));
-        d.clone()
+    fn lookup(
+        &mut self,
+        unit: Unit<'p>,
+        published: Option<&Arc<InstSummary>>,
+        top: impl FnOnce() -> Option<Arc<InstSummary>>,
+    ) -> Option<(&Hashed, &mut Writer)> {
+        use std::collections::hash_map::Entry;
+        let value = match published {
+            Some(s) => self
+                .published
+                .entry(Arc::as_ptr(s) as usize)
+                .or_insert_with(|| Hashed::new(Arc::clone(s))),
+            None => match self.tops.entry(unit) {
+                Entry::Occupied(e) => e.into_mut(),
+                Entry::Vacant(e) => e.insert(Hashed::new(top()?)),
+            },
+        };
+        Some((value, &mut self.buf))
     }
 
-    /// `unit`'s top and its digest: `top`, made and hashed once per unit.
-    fn top(
-        &self,
+    fn record(&mut self, r: &SummaryRead<Arc<UnitName>>, idx: &Index<'p>) -> Option<String> {
+        let (s, buf) = self.lookup(
+            r.unit.resolve(idx)?,
+            r.published.then_some(&r.summary),
+            || Some(Arc::clone(&r.summary)),
+        )?;
+        Some(s.hash(r.part, buf).to_owned())
+    }
+
+    fn validate(
+        &mut self,
         unit: Unit<'p>,
-        top: impl FnOnce() -> Option<Arc<InstSummary>>,
-    ) -> Option<(Arc<InstSummary>, String)> {
-        if let Some(t) = self.tops.borrow().get(&unit) {
-            return Some(t.clone());
+        now: Option<&Arc<InstSummary>>,
+        r: &CertRead,
+        c: &Checker<'p>,
+    ) -> Option<Arc<InstSummary>> {
+        // As in View::replay, a projection can survive publication, not its reversal.
+        if now.is_some() != r.published && (now.is_none() || r.part == Part::Whole) {
+            return None;
         }
-        let s = top()?;
-        let d = digest(&*s);
-        self.tops
-            .borrow_mut()
-            .insert(unit, (Arc::clone(&s), d.clone()));
-        Some((s, d))
+        let (s, buf) = self.lookup(unit, now, || c.top_summary(unit).map(Arc::new))?;
+        (s.hash(r.part, buf) == r.digest).then(|| Arc::clone(&s.value))
     }
 }
 
@@ -146,8 +245,9 @@ pub(crate) fn certificate_key(prog: &Program) -> String {
         consts,
         canons,
         canon_bounds,
-        const_refs,
-        unsafes,
+        // Declaration checks and package diagnostics read these span tables afresh.
+        const_refs: _,
+        unsafes: _,
         items,
         interfaces,
         absent,
@@ -170,8 +270,6 @@ pub(crate) fn certificate_key(prog: &Program) -> String {
     put(handlers);
     put(consts);
     put(canon_bounds);
-    put(const_refs);
-    put(unsafes);
     put(interfaces);
     put(absent);
     let mut names: Vec<&str> = unreached.names.iter().collect();
@@ -245,10 +343,11 @@ fn unit_key(idx: &Index, unit: Unit) -> Option<String> {
     })
 }
 
-/// A residual row as `atoms::parse_row` reads it.
-fn row_text(row: &BTreeSet<Atom>) -> String {
-    let atoms: Vec<String> = row.iter().map(|a| a.to_string()).collect();
-    format!("{{{}}}", atoms.join(", "))
+fn result(bytes: &[u8]) -> Option<(InstSummary, BTreeSet<Atom>, Literals)> {
+    let mut r = Reader::new(bytes);
+    let summary = summary::get_summary(&mut r)?;
+    let residual = Wire::get(&mut r)?;
+    Some((summary, residual, decode_facts(r.0)?))
 }
 
 impl<'p> Checker<'p> {
@@ -287,13 +386,12 @@ impl<'p> Checker<'p> {
         }
     }
 
-    /// `entry` as a certificate, if it is one: a function's check with no diagnostics, whose
-    /// drop-glue reads were hits and whose summary and residual row read back as themselves.
+    /// A first glue computation would also have to replay its writes to the round's memo.
     /// `keys` holds each unit's `unit_key`, made once.
     fn certify(
         &self,
         entry: &Entry,
-        digests: &Digests<'p>,
+        digests: &mut Digests<'p>,
         keys: &mut HashMap<Unit<'p>, Option<String>>,
     ) -> Option<Cert> {
         let UnitName::Fn(_) = &*entry.unit else {
@@ -303,39 +401,15 @@ impl<'p> Checker<'p> {
             return None;
         }
         let unit = entry.unit.resolve(&self.idx)?;
-        let Unit::Fn(n) = unit else { return None };
-        let f = self.idx.fn_decl(n)?;
-        let item = self.item_interface(unit, &entry.summary)?;
-        let lines: Vec<String> = item.lines.into_iter().map(|l| l.text).collect();
-        let read: Vec<&str> = lines.iter().map(String::as_str).collect();
-        let back = self.read_interface(f, &read).ok()?;
-        let out = digests.of(&entry.summary);
-        if digest(&back.summary) != out {
-            return None;
-        }
-        let residual = row_text(&entry.residual);
-        if digest(&parse_row(&residual)?) != digest(&entry.residual) {
-            return None;
-        }
-        let glue = (entry.glue.iter())
-            .map(|g| match g {
-                GlueRead::Cached(s, v) => Some((s.clone(), digest(v))),
-                GlueRead::Start(_) | GlueRead::End(..) => None,
-            })
-            .collect::<Option<_>>()?;
+        let glue = GlueHits::record(&entry.glue)?;
+        let literals = encode_facts(&entry.literals)?;
         let key = (keys.entry(unit))
             .or_insert_with(|| unit_key(&self.idx, unit))
             .clone()?;
         let mut reads = Vec::with_capacity(entry.summaries.len());
         for r in &entry.summaries {
             // An unpublished read is its unit's top, hashed once per unit.
-            let digest = match r.published {
-                true => digests.of(&r.summary),
-                false => {
-                    let u = r.unit.resolve(&self.idx)?;
-                    digests.top(u, || Some(Arc::clone(&r.summary)))?.1
-                }
-            };
+            let digest = digests.record(r, &self.idx)?;
             reads.push(CertRead {
                 unit: (*r.unit).clone(),
                 used: r.used,
@@ -343,6 +417,21 @@ impl<'p> Checker<'p> {
                 published: r.published,
                 digest,
             });
+        }
+        let mut w = Writer::default();
+        summary::put_summary(&entry.summary, &mut w);
+        entry.residual.put(&mut w);
+        w.0.extend_from_slice(&literals);
+        #[cfg(debug_assertions)]
+        {
+            let (s, row, facts) = result(&w.0).expect("certificate roundtrip");
+            assert_eq!(facts, entry.literals, "{}: certificate facts", entry.unit);
+            assert!(
+                s.identical(&entry.summary),
+                "{}: certificate summary",
+                entry.unit
+            );
+            assert_eq!(row, entry.residual, "{}: certificate residual", entry.unit);
         }
         Some(Cert {
             key,
@@ -353,38 +442,18 @@ impl<'p> Checker<'p> {
             cycles: entry.cycles.clone(),
             glue,
             reached: entry.reached.clone(),
-            lines,
-            out,
-            residual,
-            literals: entry.literals.clone(),
+            result: w.0,
         })
     }
 }
 
 impl Certificates {
-    /// The certificates of `memo`'s checks, a run over a program of declarations `key`
-    /// (`certificate_key`) reported clean, checked with `c`.
-    pub(in crate::check) fn of(memo: &Memo, key: &str, c: &Checker) -> Certificates {
-        let digests = Digests::default();
-        let mut keys = HashMap::new();
-        let mut units: BTreeMap<UnitName, Vec<Arc<Cert>>> = BTreeMap::new();
-        // `replay_last` records the very same entry again for progress and dependency order.
-        let mut seen = HashSet::new();
-        for e in &memo.entries {
-            if seen.insert(Arc::as_ptr(e))
-                && let Some(cert) = c.certify(e, &digests, &mut keys)
-            {
-                units
-                    .entry((*e.unit).clone())
-                    .or_default()
-                    .push(Arc::new(cert));
-            }
-        }
-        Certificates {
-            env: key.to_string(),
-            finite: memo.finite,
-            units,
-        }
+    /// Every record came from this very file, in the same candidate order.
+    pub(crate) fn unchanged(&self, old: &Self) -> bool {
+        self.units.len() == old.units.len()
+            && self.units.iter().zip(&old.units).all(|((u, a), (v, b))| {
+                u == v && a.len() == b.len() && a.iter().zip(b).all(|(x, y)| Arc::ptr_eq(x, y))
+            })
     }
 
     /// How many checks they certify.
@@ -392,28 +461,22 @@ impl Certificates {
         self.units.values().map(Vec::len).sum()
     }
 
-    /// The certificates as bytes, their literals written by `facts`.
-    pub(crate) fn encode(&self, facts: impl Fn(&Literals) -> Option<Vec<u8>>) -> Vec<u8> {
+    pub(crate) fn encode(&self) -> Vec<u8> {
         let mut w = Writer(MAGIC.to_vec());
         w.u32(FORMAT);
         w.str(&self.env);
-        w.u32(u32::from(self.finite));
-        // A certificate whose literals `facts` cannot write is left out, the rest kept.
-        let count_at = w.0.len();
-        w.u32(0);
-        let mut kept = 0u32;
+        self.finite.put(&mut w);
+        w.u32(self.len() as u32);
         for (unit, certs) in &self.units {
             for c in certs {
-                let Some(literals) = facts(&c.literals) else {
-                    continue;
-                };
-                kept += 1;
                 w.unit(unit);
                 w.str(&c.key);
                 w.u32(c.reads.len() as u32);
                 for r in &c.reads {
                     w.unit(&r.unit);
-                    w.u32(u32::from(r.used) | u32::from(r.published) << 1 | (r.part as u32) << 2);
+                    r.used.put(&mut w);
+                    r.published.put(&mut w);
+                    r.part.put(&mut w);
                     w.str(&r.digest);
                 }
                 w.u32(c.diverges.len() as u32);
@@ -425,69 +488,48 @@ impl Certificates {
                 for (a, b, same) in &c.cycles {
                     w.unit(a);
                     w.unit(b);
-                    w.u32(u32::from(*same));
+                    same.put(&mut w);
                 }
-                w.u32(c.glue.len() as u32);
-                for (s, d) in &c.glue {
-                    w.str(s);
-                    w.str(d);
-                }
+                c.glue.put(&mut w);
                 w.u32(c.reached.len() as u32);
                 for u in &c.reached {
                     w.unit(u);
                 }
-                w.u32(c.lines.len() as u32);
-                for l in &c.lines {
-                    w.str(l);
-                }
-                w.str(&c.out);
-                w.str(&c.residual);
-                w.bytes(&literals);
+                w.bytes(&c.result);
             }
         }
-        w.0[count_at..count_at + 4].copy_from_slice(&kept.to_le_bytes());
         w.0
     }
 
-    /// Certificates `encode` wrote, their literals read by `facts`; `None` for any other bytes.
-    pub(crate) fn decode(
-        bytes: &[u8],
-        facts: impl Fn(&[u8]) -> Option<Literals>,
-    ) -> Option<Certificates> {
-        let mut r = Reader(bytes.strip_prefix(MAGIC)?);
+    /// The index of a sealed record. A malformed result is a miss at replay.
+    pub(crate) fn decode(bytes: &[u8]) -> Option<Certificates> {
+        let mut r = Reader::new(bytes.strip_prefix(MAGIC)?);
         if r.u32()? != FORMAT {
             return None;
         }
         let env = r.str()?;
-        let finite = r.u32()? != 0;
+        let finite = Wire::get(&mut r)?;
         let mut units: BTreeMap<UnitName, Vec<Arc<Cert>>> = BTreeMap::new();
         for _ in 0..r.u32()? {
-            let unit = r.unit()?;
+            let unit @ UnitName::Fn(_) = r.unit()? else {
+                return None;
+            };
             let key = r.str()?;
             let reads = r.list(|r| {
                 let unit = r.unit()?;
-                let flags = r.u32()?;
                 Some(CertRead {
                     unit,
-                    used: flags & 1 != 0,
-                    part: match flags >> 2 {
-                        0 => view::Part::Whole,
-                        1 => view::Part::Pools,
-                        2 => view::Part::Lends,
-                        _ => return None,
-                    },
-                    published: flags & 2 != 0,
+                    used: Wire::get(r)?,
+                    published: Wire::get(r)?,
+                    part: Wire::get(r)?,
                     digest: r.str()?,
                 })
             })?;
             let diverges = r.list(|r| Some((r.unit()?, r.str()?)))?;
-            let cycles = r.list(|r| Some((r.unit()?, r.unit()?, r.u32()? != 0)))?;
-            let glue = r.list(|r| Some((r.str()?, r.str()?)))?;
+            let cycles = r.list(|r| Some((r.unit()?, r.unit()?, bool::get(r)?)))?;
+            let glue = Wire::get(&mut r)?;
             let reached = r.list(Reader::unit)?;
-            let lines = r.list(Reader::str)?;
-            let out = r.str()?;
-            let residual = r.str()?;
-            let literals = facts(r.bytes()?)?;
+            let result = r.bytes()?.to_vec();
             units.entry(unit).or_default().push(Arc::new(Cert {
                 key,
                 reads,
@@ -495,10 +537,7 @@ impl Certificates {
                 cycles,
                 glue,
                 reached,
-                lines,
-                out,
-                residual,
-                literals,
+                result,
             }));
         }
         r.0.is_empty()
@@ -506,6 +545,7 @@ impl Certificates {
     }
 }
 
+#[derive(Default)]
 struct Writer(Vec<u8>);
 
 impl Writer {
@@ -532,9 +572,20 @@ impl Writer {
     }
 }
 
-struct Reader<'b>(&'b [u8]);
+struct Reader<'b>(&'b [u8], u32);
 
 impl<'b> Reader<'b> {
+    fn new(bytes: &'b [u8]) -> Self {
+        Self(bytes, crate::syntax::MAX_NESTING)
+    }
+
+    fn nested<T>(&mut self, f: impl FnOnce(&mut Self) -> Option<T>) -> Option<T> {
+        self.1 = self.1.checked_sub(1)?;
+        let result = f(self);
+        self.1 += 1;
+        result
+    }
+
     fn u32(&mut self) -> Option<u32> {
         let (n, rest) = self.0.split_first_chunk::<4>()?;
         self.0 = rest;
@@ -574,9 +625,13 @@ impl<'b> Reader<'b> {
 
 /// What a run may replay of the certificates (`Driver::disk`): those whose unit's key is this
 /// program's, by unit.
+#[derive(Default)]
 pub(in crate::check) struct Disk<'p> {
     certs: HashMap<Unit<'p>, Vec<Arc<Cert>>>,
     digests: Digests<'p>,
+    keys: HashMap<Unit<'p>, Option<String>>,
+    // The memo is append-only; a repeated check can have several different certificates.
+    validated: HashMap<usize, Arc<Cert>>,
 }
 
 impl<'p> Disk<'p> {
@@ -586,7 +641,7 @@ impl<'p> Disk<'p> {
         if certs.env != key || certs.finite != idx.finite() {
             return None;
         }
-        let mut out = HashMap::new();
+        let mut disk = Self::default();
         for (name, cs) in &certs.units {
             let Some(unit) = name.resolve(idx) else {
                 continue;
@@ -595,34 +650,61 @@ impl<'p> Disk<'p> {
                 continue;
             };
             let kept: Vec<Arc<Cert>> = (cs.iter()).filter(|c| c.key == key).cloned().collect();
+            disk.keys.insert(unit, Some(key));
             if !kept.is_empty() {
-                out.insert(unit, kept);
+                disk.certs.insert(unit, kept);
             }
         }
-        Some(Disk {
-            certs: out,
-            digests: Digests::default(),
-        })
+        Some(disk)
+    }
+
+    /// Publish just this run's checks. A successful replay already has an encoded result.
+    pub(in crate::check) fn finish(
+        mut self,
+        memo: &Memo,
+        key: &str,
+        c: &Checker<'p>,
+    ) -> Certificates {
+        let mut units: BTreeMap<UnitName, Vec<Arc<Cert>>> = BTreeMap::new();
+        let mut seen = HashSet::new();
+        for (at, e) in memo.entries.iter().enumerate() {
+            if !seen.insert(Arc::as_ptr(e)) {
+                continue;
+            }
+            let cert = self.validated.remove(&at).or_else(|| {
+                c.certify(e, &mut self.digests, &mut self.keys)
+                    .map(Arc::new)
+            });
+            if let Some(cert) = cert {
+                units.entry((*e.unit).clone()).or_default().push(cert);
+            }
+        }
+        Certificates {
+            env: key.to_string(),
+            finite: memo.finite,
+            units,
+        }
     }
 
     /// The first certified check of `unit` that would read now what it read (as
-    /// `Reuse::replay`), as the check it stands for: its summary read back from its text.
+    /// `Reuse::replay`), as the check it stands for.
     pub(in crate::check) fn replay(
-        &self,
+        &mut self,
         unit: Unit<'p>,
         view: &View<'p>,
         c: &Checker<'p>,
+        at: usize,
     ) -> Option<driver::UnitCheck<'p>> {
-        let certs = self.certs.get(&unit)?;
-        certs
-            .iter()
-            .find_map(|cert| self.replay_one(cert, unit, view, c))
+        self.certs.get(&unit)?.iter().find_map(|cert| {
+            let check = Self::replay_one(&mut self.digests, cert, view, c)?;
+            self.validated.insert(at, Arc::clone(cert));
+            Some(check)
+        })
     }
 
     fn replay_one(
-        &self,
+        digests: &mut Digests<'p>,
         cert: &Cert,
-        unit: Unit<'p>,
         view: &View<'p>,
         c: &Checker<'p>,
     ) -> Option<driver::UnitCheck<'p>> {
@@ -631,18 +713,11 @@ impl<'p> Disk<'p> {
         for r in &cert.reads {
             let u = r.unit.resolve(idx)?;
             let now = view.instance_of(u).and_then(|id| view.summary(id));
-            let (summary, d) = match (now, r.published) {
-                (Some(s), true) => (Arc::clone(s), self.digests.of(s)),
-                (None, false) => (self.digests).top(u, || c.top_summary(u).map(Arc::new))?,
-                _ => return None,
-            };
-            if d != r.digest {
-                return None;
-            }
+            let summary = digests.validate(u, now, r, c)?;
             summaries.push(SummaryRead {
                 unit: u,
                 part: r.part,
-                published: r.published,
+                published: now.is_some(),
                 summary,
                 used: r.used,
             });
@@ -664,30 +739,16 @@ impl<'p> Disk<'p> {
             }
             cycles.push((a, b, *same));
         }
-        let mut glue = Vec::with_capacity(cert.glue.len());
-        for (s, d) in &cert.glue {
-            let s = idx.struct_decl(s)?.name.as_str();
-            let now = view.glue_now(s)?;
-            if digest(&now) != *d {
-                return None;
-            }
-            glue.push(GlueRead::Cached(s, now));
-        }
+        let glue = cert.glue.replay(idx, view)?;
         let reached = (cert.reached.iter())
             .map(|u| u.resolve(idx))
             .collect::<Option<_>>()?;
-        let Unit::Fn(n) = unit else { return None };
-        let lines: Vec<&str> = cert.lines.iter().map(String::as_str).collect();
-        let summary = c.read_interface(idx.fn_decl(n)?, &lines).ok()?.summary;
-        if digest(&summary) != cert.out {
-            return None;
-        }
-        let residual = parse_row(&cert.residual)?;
+        let (summary, residual, literals) = result(&cert.result)?;
         Some(driver::UnitCheck {
             summary,
             diags: Vec::new(),
             residual,
-            literals: cert.literals.clone(),
+            literals,
             reads: Reads::replayed(summaries, diverges, cycles, glue, reached),
         })
     }
@@ -697,22 +758,7 @@ impl<'p> Disk<'p> {
 mod tests {
     use super::*;
 
-    /// A program's check, cold or replaying `certs` (of its own key).
-    fn check(prog: &Program, certs: Option<&Certificates>) -> Report {
-        let key = certificate_key(prog);
-        let persisted = Persisted {
-            key: &key,
-            certs,
-            embedded: false,
-        };
-        crate::check::report_certified(prog, None, &persisted, None).expect("uncancelled")
-    }
-
-    fn program(src: &str) -> Program {
-        crate::Analysis::new("t.w", src)
-            .into_program()
-            .expect("parses")
-    }
+    use super::edits::{program, run as check, run_with_records};
 
     /// What a report says, value for value: its diagnostics, literals and every summary.
     fn said(r: &Report) -> (Vec<String>, Literals, Vec<(UnitName, String)>) {
@@ -723,22 +769,6 @@ mod tests {
         (diags, r.literals.clone(), summaries)
     }
 
-    /// Literals by number into `store`: what the cache's own encoding does, in memory.
-    fn encode(c: &Certificates, store: &RefCell<Vec<Literals>>) -> Vec<u8> {
-        c.encode(|l| {
-            let mut s = store.borrow_mut();
-            s.push(l.clone());
-            Some(((s.len() - 1) as u32).to_le_bytes().to_vec())
-        })
-    }
-
-    fn decode(b: &[u8], store: &RefCell<Vec<Literals>>) -> Option<Certificates> {
-        Certificates::decode(b, |b| {
-            let at = u32::from_le_bytes(b.try_into().ok()?) as usize;
-            store.borrow().get(at).cloned()
-        })
-    }
-
     const BASE: &str = "fn f(x: Int) -> Int { x +% 1 }\nfn g(x: Int) -> Int { f(x) *% 2 }\nfn h() -> Int { g(3) }\nfn k(y: Int) -> Int { let z = 7; y +% z }\nfn main() -> Int { h() +% f(1) +% k(2) }";
 
     /// An accepted program's certificates, written and read back, replay every check its cold
@@ -746,15 +776,12 @@ mod tests {
     #[test]
     fn a_certified_run_replays_its_cold_check() {
         let prog = program(BASE);
-        let cold = check(&prog, None);
-        assert!(cold.diags.is_empty());
-        let certs = cold
-            .certificates(&prog, &certificate_key(&prog))
-            .expect("accepted");
+        let (cold, certs) = run_with_records(&prog, None);
+        let certs = certs.expect("accepted");
         assert!(certs.len() >= 5, "{} certificates", certs.len());
-        let store = RefCell::default();
-        let read = decode(&encode(&certs, &store), &store).expect("reads back");
-        let warm = check(&prog, Some(&read));
+        let read = Certificates::decode(&certs.encode()).expect("reads back");
+        let (warm, next) = run_with_records(&prog, Some(&read));
+        assert!(next.unwrap().unchanged(&read));
         assert_eq!(said(&warm), said(&cold));
         assert!(warm.rechecked.is_empty(), "rechecked {:?}", warm.rechecked);
         assert_eq!(warm.reused, cold.rechecked.len());
@@ -765,14 +792,17 @@ mod tests {
     #[test]
     fn a_body_edit_replays_the_checks_it_leaves_unread() {
         let old = program(BASE);
-        let certs = check(&old, None)
-            .certificates(&old, &certificate_key(&old))
-            .expect("accepted");
+        let certs = run_with_records(&old, None).1.expect("accepted");
         for (edit, now) in [("x +% 1", "x +% 3"), ("let z = 7;", "let z = 70000;")] {
             let new = program(&BASE.replacen(edit, now, 1));
             assert_eq!(certificate_key(&old), certificate_key(&new), "{now}");
-            let warm = check(&new, Some(&certs));
-            assert_eq!(said(&warm), said(&check(&new, None)), "{now}");
+            let (warm, next) = run_with_records(&new, Some(&certs));
+            let (fresh, expected) = run_with_records(&new, None);
+            assert_eq!(said(&warm), said(&fresh), "{now}");
+            let next = next.unwrap();
+            assert!(!next.unchanged(&certs));
+            assert!(next.encode() == expected.unwrap().encode());
+            assert!(check(&new, Some(&next)).rechecked.is_empty());
             assert!(!warm.rechecked.is_empty() && warm.reused > 0, "{now}");
             assert!(
                 !warm.rechecked.contains(&UnitName::Fn("h".into())),
@@ -787,9 +817,7 @@ mod tests {
     #[test]
     fn a_declaration_edit_replays_nothing() {
         let old = program(BASE);
-        let certs = check(&old, None)
-            .certificates(&old, &certificate_key(&old))
-            .expect("accepted");
+        let certs = run_with_records(&old, None).1.expect("accepted");
         let new = program(&BASE.replacen("fn k(y: Int)", "fn k(y: Int, w: Int)", 1));
         assert_ne!(certificate_key(&old), certificate_key(&new));
         let warm = check(&new, Some(&certs));
@@ -802,8 +830,86 @@ mod tests {
             certs: Some(&certs),
             embedded: false,
         };
-        let forced = crate::check::report_certified(&new, None, &persisted, None).expect("run");
+        let (forced, _) =
+            crate::check::report_certified(&new, None, &persisted, None).expect("run");
         assert_eq!(said(&forced), said(&check(&new, None)));
+    }
+
+    /// An installer reads a handler's destruction pools or its lending predicate alone.
+    /// A change to the other projection must neither evict it nor mask a later change.
+    #[test]
+    fn disk_reads_match_the_rounds_projections() {
+        let prog = program(BASE);
+        let report = check(&prog, None);
+        let c = report.checker(&prog);
+        let mut original = (*report.summaries[0].1.0.summary).clone();
+        original.handler = Some(HandlerIface {
+            answer: Answer::Open(ANSWER_TOP),
+            resume: ResumeEnv::TOP,
+            facts: Default::default(),
+        });
+        let mut pools = original.clone();
+        pools.destroys.insert("T".into());
+        let mut lending = original.clone();
+        let facts = Arc::make_mut(&mut lending.handler.as_mut().unwrap().facts);
+        Arc::make_mut(&mut facts.results)
+            .entry("op".into())
+            .or_default()
+            .state = true;
+        let published = [Arc::new(pools), Arc::new(lending)];
+        let mut digests = Digests::default();
+        for part in [Part::Whole, Part::Pools, Part::Lends] {
+            let read = CertRead {
+                unit: UnitName::Handler("H".into()),
+                part,
+                used: true,
+                published: true,
+                digest: read_digest(&original, part, &mut Writer::default()),
+            };
+            for (i, now) in published.iter().enumerate() {
+                let valid = digests.validate(Unit::Handler("H"), Some(now), &read, &c);
+                assert_eq!(
+                    valid.is_some(),
+                    matches!((part, i), (Part::Lends, 0) | (Part::Pools, 1))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_glue_reads_preserve_order_and_require_the_same_values() {
+        let prog = program(
+            "struct A: destruct {} drop { () }\nstruct B: destruct {} drop { () }\nfn main() -> Int { 0 }",
+        );
+        let idx = Index::new(&prog);
+        let mut view = View::default();
+        let value = (BTreeSet::from(["heap".to_string()]), BTreeSet::new());
+        view.glue_end("A", value.clone());
+        view.glue_end("B", GlueRegions::default());
+        let reads =
+            ["A", "B", "A", "A"].map(|s| GlueRead::Cached(s.to_owned(), view.glue_now(s).unwrap()));
+        let hits = GlueHits::record(&reads).unwrap();
+        let mut w = Writer::default();
+        hits.put(&mut w);
+        let hits = GlueHits::get(&mut Reader::new(&w.0)).unwrap();
+        let replay = hits.replay(&idx, &view).unwrap();
+        assert!(replay.iter().map(|r| *r.name()).eq(["A", "B", "A", "A"]));
+        view.glue_end("B", value);
+        assert!(hits.replay(&idx, &view).is_none());
+        assert!(GlueHits::record(&[GlueRead::Start("A".into())]).is_none());
+    }
+
+    #[test]
+    fn a_literal_that_loses_its_length_omits_only_its_own_check() {
+        let prog = program(
+            "const N: usize = 4usize;\nfn size(b: &Array[N] u8) -> usize { bytes_len(array_view(b)) }\nfn make() -> usize { let b: Array[N] u8 = array_repeat(0u8, N); size(&b) }\nfn main() -> usize { make() }",
+        );
+        let (cold, certs) = run_with_records(&prog, None);
+        let certs = Certificates::decode(&certs.expect("accepted").encode()).unwrap();
+        let warm = check(&prog, Some(&certs));
+        assert_eq!(said(&warm), said(&cold));
+        assert!(warm.rechecked.contains(&UnitName::Fn("make".into())));
+        assert!(!warm.rechecked.contains(&UnitName::Fn("size".into())));
     }
 
     /// Bytes that are not whole certificates read as none, and a certificate whose recorded
@@ -811,42 +917,35 @@ mod tests {
     #[test]
     fn corrupted_certificates_are_misses() {
         let prog = program(BASE);
-        let cold = check(&prog, None);
-        let certs = cold
-            .certificates(&prog, &certificate_key(&prog))
-            .expect("accepted");
-        let store = RefCell::default();
-        let bytes = encode(&certs, &store);
-        assert!(decode(&bytes[..bytes.len() - 1], &store).is_none());
-        assert!(decode(&[&bytes[..], &[0]].concat(), &store).is_none());
-        assert!(decode(&bytes[1..], &store).is_none());
-        // Literals `facts` cannot write leave out their certificate alone.
-        let first = std::cell::Cell::new(true);
-        let partial = certs.encode(|l| match first.replace(false) {
-            true => None,
-            false => {
-                let mut s = store.borrow_mut();
-                s.push(l.clone());
-                Some(((s.len() - 1) as u32).to_le_bytes().to_vec())
-            }
-        });
-        let read = decode(&partial, &store).expect("reads back");
-        assert_eq!(read.len(), certs.len() - 1);
-        assert_eq!(said(&check(&prog, Some(&read))), said(&cold));
-        // Every digest of every certificate damaged: each is a miss, the report the cold one.
+        let (cold, certs) = run_with_records(&prog, None);
+        let certs = certs.expect("accepted");
+        let bytes = certs.encode();
+        assert!(Certificates::decode(&bytes[..bytes.len() - 1]).is_none());
+        assert!(Certificates::decode(&[&bytes[..], &[0]].concat()).is_none());
+        assert!(Certificates::decode(&bytes[1..]).is_none());
+        // A damaged result is a miss even for a leaf without any summary reads.
         let mut bad = certs.clone();
         for cs in bad.units.values_mut() {
             for c in cs.iter_mut() {
                 let mut d = Cert::clone(c);
-                for r in &mut d.reads {
-                    r.digest = digest(&"other");
-                }
-                d.out = digest(&"other");
+                d.result.truncate(1);
                 *c = Arc::new(d);
             }
         }
         let warm = check(&prog, Some(&bad));
         assert_eq!(said(&warm), said(&cold));
         assert_eq!(warm.reused, 0);
+
+        let mut stale = certs;
+        for cs in stale.units.values_mut() {
+            for cert in cs {
+                for r in &mut Arc::make_mut(cert).reads {
+                    r.digest = digest(&"other");
+                }
+            }
+        }
+        let warm = check(&prog, Some(&stale));
+        assert_eq!(said(&warm), said(&cold));
+        assert!(warm.rechecked.contains(&UnitName::Fn("h".into())));
     }
 }

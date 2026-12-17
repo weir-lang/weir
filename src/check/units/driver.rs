@@ -592,7 +592,10 @@ impl<'p> Driver<'p> {
                 Arc::clone(&e.entry)
             }
             None => {
-                let disk = (self.disk.as_ref()).and_then(|d| d.replay(unit, &self.view, &self.c));
+                let disk = self
+                    .disk
+                    .as_mut()
+                    .and_then(|d| d.replay(unit, &self.view, &self.c, self.memo.entries.len()));
                 let UnitCheck {
                     summary,
                     diags,
@@ -765,6 +768,13 @@ impl<'p> Driver<'p> {
             all.extend(&e.literals);
         }
         all
+    }
+
+    pub(in crate::check) fn certificates(&mut self, key: &str) -> Certificates {
+        self.disk
+            .take()
+            .unwrap_or_default()
+            .finish(&self.memo, key, &self.c)
     }
 
     /// What the run found (`Report`), the index it checked with and the probe it recorded into.

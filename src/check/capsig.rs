@@ -191,7 +191,7 @@ impl CapSig {
 /// inside the lifetime of: a relation to the call's other arguments, which no capability's
 /// signature has, compared where the capability is supplied (`Supply::outside`).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct CapBound(CapSig, BTreeSet<Inside>);
+pub struct CapBound(pub(super) CapSig, pub(super) BTreeSet<Inside>);
 
 /// The bound's row value as a requirement: `terminates` for `*\diverge`.
 fn row_need(row: &BTreeSet<Atom>) -> Narrowing {
