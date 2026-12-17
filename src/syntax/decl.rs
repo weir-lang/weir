@@ -729,6 +729,11 @@ impl UnreachedNames {
         self.0.contains(name)
     }
 
+    /// Every name, in no order.
+    pub fn iter(&self) -> impl Iterator<Item = &str> {
+        self.0.iter().map(String::as_str)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }

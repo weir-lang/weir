@@ -644,7 +644,7 @@ impl Layouts {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum PlaceElem {
     /// Dereference a pointer local/field to the pointee of the given type. Every pointer names
     /// storage aligned to its pointee's type, which its accesses claim (decision 3873).
@@ -658,7 +658,7 @@ pub enum PlaceElem {
     EnumPayload(usize, MirTy),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Place {
     pub local: LocalId,
     pub proj: Vec<PlaceElem>,
@@ -706,7 +706,7 @@ impl Place {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Operand {
     Unit,
     Int(i64),
@@ -753,7 +753,7 @@ impl Operand {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SaturatingOp {
     Add,
     Sub,
@@ -761,7 +761,7 @@ pub enum SaturatingOp {
 }
 
 /// A conversion's source or destination: an integer or a float type (`Int` is `I64`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum NumTy {
     Int(IntTy),
     Float(FloatTy),
@@ -769,7 +769,7 @@ pub enum NumTy {
     Char,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ConvertKind {
     From,
     Wrap,
@@ -777,14 +777,14 @@ pub enum ConvertKind {
     Nearest,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum OverflowOp {
     Add,
     Sub,
     Mul,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AtomicRmwOp {
     Xchg,
     Add,
@@ -800,13 +800,13 @@ pub enum AtomicRmwOp {
 }
 
 /// Whether a compare-exchange may fail though the cell held the expected value (`cmpxchg weak`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CasStrength {
     Strong,
     Weak,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BranchHint {
     None,
     ThenCold,
@@ -832,7 +832,7 @@ pub enum Reloc {
     Bytes(Vec<u8>),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Rvalue {
     Use(Operand),
     AddrOf(Place),
@@ -961,7 +961,7 @@ pub enum Rvalue {
 /// A bitwise operation on one integer type's bits: `and`, `or`, `xor`, and the shifts `shl` and
 /// `shr` (arithmetic for signed types, logical for unsigned). A shift's amount is checked before
 /// the statement runs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BitOp {
     And,
     Or,
@@ -984,7 +984,7 @@ impl BitOp {
 
 /// A vector operation (`Rvalue::Simd`); `n` and `lane` are its first vector operand's, or for
 /// `Splat` its result's.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SimdRv {
     /// Scalar `args[0]` in every lane.
     Splat,
@@ -1037,7 +1037,7 @@ pub enum SimdRv {
     Load,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Stmt {
     /// The source position of the statements after it in its block, up to the next `Loc`, and
     /// of the block's terminator; a block's statements before its first `Loc` are at its
@@ -1209,7 +1209,7 @@ pub enum Stmt {
 }
 
 /// The function a `Stmt::Call` runs.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Callee {
     /// A lowered function or clause, by name.
     Fn(String),
@@ -1219,7 +1219,7 @@ pub enum Callee {
 
 /// What a `Stmt::Call`'s callee returns besides its value (its `FnShape`), and the locals that
 /// take it.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RetShape {
     Plain,
     Fallible { unw: LocalId },
@@ -1382,7 +1382,7 @@ impl fmt::Display for RtTy {
 macro_rules! rt_fns {
     ($($(#[$m:meta])* $v:ident = $name:literal ($($p:ident),*) -> $r:ident $($attrs:literal)?;)*) => {
         /// A runtime entry point an `RtCall` names.
-        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
         pub enum RtFn {
             $($(#[$m])* $v,)*
         }
@@ -1632,7 +1632,7 @@ rt_fns! {
 
 /// An inline helper `llvm.rs` defines in the module, called as a runtime entry point is
 /// (`Stmt::IrCall`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum IrFn {
     /// `RtFn::Comm` through an inlined test of the calling thread's last answer (`llvm.rs`
     /// `COMM_FAST`), which calls it only on a miss.
@@ -1666,7 +1666,7 @@ impl IrFn {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Terminator {
     Goto(BlockId),
     Branch {

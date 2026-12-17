@@ -383,6 +383,26 @@ pub fn drives_outside_tail(b: &Block) -> bool {
     !(non_tail_resumes(b).is_empty() && non_tail_cancels(b).is_empty())
 }
 
+/// Lowering needs checked types in these handlers or in the code only their checks reach.
+/// An edit can change this without changing the handler's summary (`reach_canons`).
+pub(super) fn canon_needs_check(h: &HandlerDecl) -> bool {
+    h.clauses
+        .iter()
+        .map(|c| &c.body)
+        .chain(&h.finally)
+        .any(|b| {
+            any_expr(b, |e| {
+                matches!(
+                    e.kind,
+                    ExprKind::With { .. }
+                        | ExprKind::WithCanon { .. }
+                        | ExprKind::Loop(..)
+                        | ExprKind::Call { .. }
+                )
+            })
+        })
+}
+
 /// What a `with` of `h` reads of its clause bodies' syntax beside its `WithFacts`: per clause,
 /// whether it writes `resume` (`moves_body`, read by `site_precheck` and `sig_why`), whether
 /// it drives outside its tail position (`Index::handler_frames`, `runs_at_exit`), and the

@@ -2322,6 +2322,9 @@ mod cost_report;
 #[path = "cli/kept_check.rs"]
 mod kept_check;
 
+#[path = "cli/kept_test.rs"]
+mod kept_test;
+
 #[path = "cli/host_map.rs"]
 mod host_map;
 

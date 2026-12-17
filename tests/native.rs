@@ -6,6 +6,8 @@ mod arrays;
 mod base64;
 #[path = "native/bind.rs"]
 mod bind;
+#[path = "native/cgu.rs"]
+mod cgu;
 #[path = "native/claims.rs"]
 mod claims;
 mod common;
@@ -6902,9 +6904,22 @@ fn entailed_trapping_sites_lower_unchecked() {
 #[test]
 fn keep_elided_keeps_entailed_checks_as_aborts() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("bench/kernels/byte_hist/byte_hist.weir");
-    let out = Command::new(env!("CARGO_BIN_EXE_weir"))
-        .args(["build", "--emit-llvm"])
+    let dir = Scratch::new("elided-cache");
+    let mut emit = Command::new(env!("CARGO_BIN_EXE_weir"));
+    emit.args(["build", "--emit-llvm"])
         .arg(&path)
+        .env("XDG_CACHE_HOME", dir.path());
+    let plain = emit
+        .env_remove("WEIR_KEEP_ELIDED")
+        .output_within(TOOL_LIMIT)
+        .unwrap();
+    assert!(plain.status.success());
+    assert!(
+        !String::from_utf8(plain.stdout)
+            .unwrap()
+            .contains("c\"an entailed check failed")
+    );
+    let out = emit
         .env("WEIR_KEEP_ELIDED", "1")
         .output_within(TOOL_LIMIT)
         .unwrap();

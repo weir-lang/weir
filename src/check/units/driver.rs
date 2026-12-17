@@ -6,7 +6,10 @@
 use std::sync::Arc;
 
 use super::*;
+use memo::disk::{Disk, Persisted};
 use memo::{DeclMemo, Entry, EvalPlace, Memo, Prior, Reuse, Skeleton, UnitName};
+#[cfg(debug_assertions)]
+use view::GlueRead;
 use view::Reads;
 
 /// What a round leaves: every instance's published summary.
@@ -23,6 +26,10 @@ pub(in crate::check) struct Inst<'p> {
     /// Its last check: what it read (the summaries it used among them), its summary and its
     /// diagnostics; `None` until checked.
     last: Option<Arc<Entry>>,
+    /// The instance of each summary `last` read and the struct of each of its uses of the
+    /// drop-glue memo, in order: what `Driver::replay_last` compares.
+    read: Vec<usize>,
+    glue: Vec<&'p str>,
     /// The check whose summary the previous round published (`View::publish`).
     published: Option<Arc<Entry>>,
     /// Instances whose checks used its summary.
@@ -45,11 +52,11 @@ pub(in crate::check) struct DeclCheck<'p> {
 
 /// What one instance check found (`Checker::check_instance`): its memo entry's contents.
 pub(in crate::check) struct UnitCheck<'p> {
-    summary: InstSummary,
-    diags: Vec<Diag>,
-    residual: BTreeSet<Atom>,
-    literals: Literals,
-    reads: Reads<'p>,
+    pub(in crate::check) summary: InstSummary,
+    pub(in crate::check) diags: Vec<Diag>,
+    pub(in crate::check) residual: BTreeSet<Atom>,
+    pub(in crate::check) literals: Literals,
+    pub(in crate::check) reads: Reads<'p>,
 }
 
 /// The per-program driver: the declarations' check, then rounds of instance checks (`run`)
@@ -73,11 +80,17 @@ pub(in crate::check) struct Driver<'p> {
     /// The checks run, by instance; the rest were reused.
     pub(in crate::check) ran: Vec<usize>,
     pub(in crate::check) reused: usize,
+    /// The checks an instance's last check stood in for, every read of it reading the same
+    /// (`replay_last`).
+    pub(in crate::check) replayed: usize,
     /// Per instance, the distinct summaries it has published, and the index there of its
     /// current one (`u32::MAX` for none): a round's state by value, so `run` finds a repeated
     /// one by hash instead of comparing it with every earlier round's.
     versions: Vec<Vec<Arc<InstSummary>>>,
     version: Vec<u32>,
+    /// Whether the run may skip the embedded std's `pub fn`s it reaches (`Persisted::embedded`):
+    /// `settle`'s to read, with the embedded std's checked metadata.
+    embedded: bool,
 }
 
 impl<'p> Checker<'p> {
@@ -228,7 +241,7 @@ impl<'p> Driver<'p> {
         prog: &'p Program,
         probe: Option<Box<probe::Probe<'p>>>,
     ) -> (Self, Vec<Diag>) {
-        Self::check_program_watched(prog, probe, None, None, None)
+        Self::check_program_watched(prog, probe, None, None, None, None)
     }
 
     /// `check_program`, reusing the checks of `prev`, a run over another program (`Prior`),
@@ -241,9 +254,10 @@ impl<'p> Driver<'p> {
         probe: Option<Box<probe::Probe<'p>>>,
         only: Option<&ItemSet>,
         prev: Option<(Prior<'_>, Memo)>,
+        persisted: Option<&Persisted>,
         watch: Option<Watch<'p>>,
     ) -> Option<(Self, Vec<Diag>)> {
-        let run = || Self::check_program_watched(prog, probe, only, prev, watch);
+        let run = || Self::check_program_watched(prog, probe, only, prev, persisted, watch);
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
             Ok(done) => Some(done),
             Err(payload) if payload.is::<Cancelled>() => None,
@@ -256,6 +270,7 @@ impl<'p> Driver<'p> {
         probe: Option<Box<probe::Probe<'p>>>,
         only: Option<&ItemSet>,
         prev: Option<(Prior<'_>, Memo)>,
+        persisted: Option<&Persisted>,
         watch: Option<Watch<'p>>,
     ) -> (Self, Vec<Diag>) {
         let skeleton = match &prev {
@@ -273,7 +288,8 @@ impl<'p> Driver<'p> {
             Some(s) => (Index::with_parts(prog, Some(s.expansive), None), s.live),
             None => (Index::new(prog), Arc::new(Liveness::new(prog))),
         };
-        let reuse = prev.map_or_else(Reuse::default, |(old, m)| m.reusable(old, &idx));
+        let mut reuse = prev.map_or_else(Reuse::default, |(old, m)| m.reusable(old, &idx));
+        reuse.disk = persisted.and_then(|p| Disk::new(p.certs?, p.key, &idx));
         let finite = idx.finite();
         let skeleton = Skeleton {
             live: Arc::clone(&live),
@@ -295,8 +311,10 @@ impl<'p> Driver<'p> {
             },
             ran: Vec::new(),
             reused: 0,
+            replayed: 0,
             versions: Vec::new(),
             version: Vec::new(),
+            embedded: persisted.is_some_and(|p| p.embedded),
         };
         let mut decls = match d.reuse.decls.take() {
             Some(memo) => d.c.replay_declarations(memo, &mut d.view),
@@ -413,6 +431,8 @@ impl<'p> Driver<'p> {
             name: Arc::new(UnitName::of(unit)),
             site,
             last: None,
+            read: Vec::new(),
+            glue: Vec::new(),
             published: None,
             callers: BTreeSet::new(),
             queued: false,
@@ -541,25 +561,52 @@ impl<'p> Driver<'p> {
             .collect()
     }
 
-    /// Instance `id`'s check against the published summaries: an earlier run's whose reads see
-    /// the same values now (`Reuse::replay`), or else a check by `c`.
+    /// Instance `id`'s check against the published summaries: its own last one or an earlier
+    /// run's, if its reads see the same values now (`replay_last`, `Reuse::replay`), or else a
+    /// check by `c`.
     fn check_instance(&mut self, id: usize) -> Arc<Entry> {
         let unit = self.insts[id].unit;
+        if let Some(entry) = self.replay_last(id) {
+            self.replayed += 1;
+            self.memo.entries.push(Arc::clone(&entry));
+            return entry;
+        }
         let entry = match self.reuse.replay(unit, &mut self.view) {
             Some(e) => {
                 self.reused += 1;
-                self.settle(id, &e.reads, &e.reached, !e.entry.glue.is_empty());
+                let read = self.settle(id, &e.reads, &e.reached, !e.entry.glue.is_empty());
+                let idx = &self.c.idx;
+                let glue = (e.entry.glue.iter())
+                    .map(|g| {
+                        (idx.struct_decl(g.name())
+                            .expect("a replayed glue's struct")
+                            .name)
+                            .as_str()
+                    })
+                    .collect();
+                let inst = &mut self.insts[id];
+                (inst.read, inst.glue) = (read, glue);
                 Arc::clone(&e.entry)
             }
             None => {
-                self.ran.push(id);
+                let disk =
+                    (self.reuse.disk.as_ref()).and_then(|d| d.replay(unit, &self.view, &self.c));
                 let UnitCheck {
                     summary,
                     diags,
                     residual,
                     literals,
                     reads,
-                } = self.c.check_instance(unit, id, &mut self.view);
+                } = match disk {
+                    Some(check) => {
+                        self.reused += 1;
+                        check
+                    }
+                    None => {
+                        self.ran.push(id);
+                        self.c.check_instance(unit, id, &mut self.view)
+                    }
+                };
                 let units: Vec<(Unit<'p>, bool)> =
                     (reads.summaries.iter()).map(|r| (r.unit, r.used)).collect();
                 let ids = self.settle(id, &units, &reads.reached, !reads.glue.is_empty());
@@ -567,6 +614,9 @@ impl<'p> Driver<'p> {
                     .iter()
                     .map(|&k| Arc::clone(&self.insts[k].name))
                     .collect();
+                let glue = reads.glue.iter().map(|g| *g.name()).collect();
+                let inst = &mut self.insts[id];
+                (inst.read, inst.glue) = (ids, glue);
                 let name = Arc::clone(&self.insts[id].name);
                 Arc::new(Entry::new(
                     name,
@@ -582,6 +632,88 @@ impl<'p> Driver<'p> {
         self.memo.entries.push(Arc::clone(&entry));
         self.insts[id].last = Some(Arc::clone(&entry));
         entry
+    }
+
+    /// Instance `id`'s last check, if the rounds queue it again though each read of that check
+    /// reads the same now, each summary as published and the drop-glue memo stepping through the
+    /// same states (`View::replay`, which leaves the memo as the check left it): a check is a
+    /// function of its unit, the declarations and its reads (decision 338), so it would find what
+    /// it found. Most are drop glue's users, all queued whenever a function's `get` atoms change
+    /// (`publish`), which read the same glue again. Its readers and the units it reached have
+    /// their instances, and its callers' edges stay; it uses the glue memo again. A run with a
+    /// probe checks each time, the probe recording every check; under debug assertions the
+    /// replay is compared with a check.
+    fn replay_last(&mut self, id: usize) -> Option<Arc<Entry>> {
+        if self.c.probe.is_some() {
+            return None;
+        }
+        let inst = &self.insts[id];
+        let last = Arc::clone(inst.last.as_ref()?);
+        #[cfg(debug_assertions)]
+        let before = self.view.fork();
+        let units = inst.read.iter().map(|&k| self.insts[k].unit);
+        if !self
+            .view
+            .replay(units.zip(&last.summaries), &last.glue, &inst.glue)
+        {
+            return None;
+        }
+        if !last.glue.is_empty() {
+            self.glue_users.insert(id);
+        }
+        #[cfg(debug_assertions)]
+        self.assert_replays(id, &last, before);
+        Some(last)
+    }
+
+    /// `last`, instance `id`'s replayed check (`replay_last`), is what a check against `view`,
+    /// the view it was replayed over, finds and reads, and leaves the drop-glue memo as the
+    /// replay left it.
+    #[cfg(debug_assertions)]
+    fn assert_replays(&mut self, id: usize, last: &Entry, mut view: View<'p>) {
+        let unit = self.insts[id].unit;
+        let fresh = self.c.check_instance(unit, id, &mut view);
+        let inst = &self.insts[id];
+        let reads = &fresh.reads;
+        let summaries = (reads.summaries.len() == last.summaries.len())
+            && (reads.summaries.iter().zip(&last.summaries).zip(&inst.read)).all(|((r, l), &k)| {
+                r.unit == self.insts[k].unit
+                    && (r.used, r.part) == (l.used, l.part)
+                    && if r.published {
+                        l.sees(&r.summary)
+                    } else {
+                        !l.published && r.summary.identical(&l.summary)
+                    }
+            });
+        let glue = (reads.glue.len() == last.glue.len())
+            && (reads.glue.iter().zip(&last.glue)).all(|(r, l)| match (r, l) {
+                (GlueRead::Cached(a, v), GlueRead::Cached(b, w)) => a == b && v == w,
+                (GlueRead::Start(a), GlueRead::Start(b)) => a == b,
+                (GlueRead::End(a, v), GlueRead::End(b, w)) => a == b && v == w,
+                _ => false,
+            });
+        let reached = reads.reached.iter().map(|&u| UnitName::of(u));
+        let name = &inst.name;
+        assert!(
+            fresh.summary.identical(&last.summary),
+            "{name}: replayed summary"
+        );
+        assert_eq!(fresh.diags, last.diags, "{name}: replayed diagnostics");
+        assert_eq!(fresh.residual, last.residual, "{name}: replayed residual");
+        assert_eq!(fresh.literals, last.literals, "{name}: replayed literals");
+        assert!(summaries, "{name}: replayed summary reads");
+        assert!(
+            glue,
+            "{name}: replayed glue reads {:?} vs {:?}",
+            reads.glue, last.glue
+        );
+        assert!(
+            reached.eq(last.reached.iter().cloned()),
+            "{name}: replayed reach {:?} vs {:?}",
+            reads.reached,
+            last.reached
+        );
+        assert!(view.same_glue(&self.view), "{name}: replayed glue state");
     }
 
     /// What instance `id`'s check leaves the driver, from the `units` it read (with whether it
@@ -608,6 +740,11 @@ impl<'p> Driver<'p> {
             read.push(k);
         }
         for &unit in reached {
+            // These callers read the committed interface, not the implementation. Unpublished
+            // helpers, handlers and glue reached via summary reads still go through `units`.
+            if self.embedded && self.c.decl_span(unit).file.embedded().is_some() {
+                continue;
+            }
             if self.view.instance_of(unit).is_none() {
                 self.instance(unit, self.c.decl_span(unit));
             }
@@ -646,7 +783,7 @@ impl<'p> Driver<'p> {
             divergence: self.c.idx.computed_divergence(),
             summaries,
             rechecked,
-            reused: self.reused,
+            reused: self.reused + self.replayed,
             literals,
             memo: self.memo,
         };
@@ -736,6 +873,32 @@ mod tests {
         }
     }
 
+    /// An instance queued again with every read it made reading the same (most are drop glue's
+    /// users, queued whenever a function's `get` atoms change, `publish`) replays its last check
+    /// instead of running it (`replay_last`; under debug assertions each replay is compared with a
+    /// check), and a program's checks replay some.
+    #[test]
+    fn an_instance_whose_reads_are_unchanged_replays_its_last_check() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/core");
+        let mut replayed = Vec::new();
+        for f in std::fs::read_dir(dir).expect("examples/core") {
+            let path = f.expect("an entry").path();
+            if path.extension().is_none_or(|e| e != "w") {
+                continue;
+            }
+            let src = std::fs::read_to_string(&path).expect("readable");
+            let an = crate::Analysis::new("t.w", &src);
+            let Ok(prog) = an.program() else { continue };
+            let (d, _) = Driver::check_program(prog, None);
+            replayed.push((
+                path.file_name().map(|n| n.to_owned()),
+                d.replayed,
+                d.ran.len(),
+            ));
+        }
+        assert!(replayed.iter().any(|r| r.1 > 0), "{replayed:?}");
+    }
+
     /// A program's check reaches into the prelude only where its units read it, so a trivial one
     /// checks `main` alone; the prelude's verdict is the same in every program, and checked whole
     /// it is clean (decision 834).
@@ -749,8 +912,9 @@ mod tests {
         let checked: Vec<&UnitName> = lazy.insts.iter().map(|i| &*i.name).collect();
         assert_eq!(checked, [&UnitName::Fn("main".into())]);
         let all: ItemSet = prog.items().map(|i| i.span().item).collect();
-        let (whole, diags) = Driver::check_program_cancellable(&prog, None, Some(&all), None, None)
-            .expect("uncancelled");
+        let (whole, diags) =
+            Driver::check_program_cancellable(&prog, None, Some(&all), None, None, None)
+                .expect("uncancelled");
         let found: Vec<String> = diags
             .iter()
             .map(|d| format!("{:?} {}", d.rule, d.msg))

@@ -277,7 +277,7 @@ pub fn answers_isa_level(h: &HandlerDecl, op: &str) -> bool {
 /// The prelude's `enum IsaLevel`, what `Isa.level()` answers: the x86-64 psABI level a
 /// capability's holder is compiled for, by the features it holds (systems.md §18.4 "A kernel
 /// chosen by level"). Another target's code is `Baseline`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum IsaLevel {
     Baseline,
     X86V2,

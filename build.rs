@@ -9,6 +9,8 @@
 
 #[path = "src/stdlib/scan.rs"]
 mod scan;
+#[path = "src/sha256.rs"]
+mod sha256;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
@@ -22,29 +24,54 @@ fn main() {
         );
         std::process::exit(1);
     }
-    std_items();
+    std_items(std_sources());
+}
+
+// An edit to the embedded sources invalidates the checked node annotations even before
+// the std suite runs. Compute the key here rather than hashing all of std on each CLI run.
+fn std_sources() -> Vec<(String, String)> {
+    println!("cargo:rerun-if-changed=std");
+    println!("cargo:rerun-if-changed=src/sha256.rs");
+    let mut hash = sha256::Sha256::default();
+    let mut add = |name: &str, bytes: &[u8]| {
+        for part in [name.as_bytes(), bytes] {
+            hash.update(&(part.len() as u64).to_le_bytes());
+            hash.update(part);
+        }
+    };
+    for file in ["src/prelude.rs", "src/stdlib.rs"] {
+        println!("cargo:rerun-if-changed={file}");
+        add(file, &std::fs::read(file).expect("embedded sources"));
+    }
+    let mut paths = std::fs::read_dir("std")
+        .expect("std/")
+        .map(|e| e.expect("std file").path())
+        .filter(|p| {
+            matches!(
+                p.extension().and_then(|s| s.to_str()),
+                Some("weir" | "iface" | "pkg")
+            )
+        })
+        .collect::<Vec<_>>();
+    paths.sort();
+    let mut modules = Vec::new();
+    for p in paths {
+        let name = p.file_name().unwrap().to_str().expect("a UTF-8 name");
+        let text = std::fs::read_to_string(&p).expect("a std source");
+        add(name, text.as_bytes());
+        if let Some(module) = name.strip_suffix(".weir") {
+            modules.push((module.to_owned(), text));
+        }
+    }
+    println!("cargo:rustc-env=WEIR_STD_VERSION={}", hash.hex());
+    modules
 }
 
 /// Writes `$OUT_DIR/std_items.rs`, `std_traits.rs` and `std_builtins.rs`: `scan::index` over
 /// std's modules in file-name order, the order of `stdlib::FILES`, each a sorted
 /// `&[(item, module)]` (`stdlib`'s tests check all three).
-fn std_items() {
-    println!("cargo:rerun-if-changed=std");
+fn std_items(files: Vec<(String, String)>) {
     println!("cargo:rerun-if-changed=src/stdlib/scan.rs");
-    let mut files: Vec<(String, String)> = (std::fs::read_dir("std").expect("std/"))
-        .map(|e| {
-            e.expect("an entry of std/")
-                .file_name()
-                .into_string()
-                .expect("a UTF-8 name")
-        })
-        .filter_map(|f| Some((f.strip_suffix(".weir")?.to_string(), f)))
-        .map(|(module, f)| {
-            let text = std::fs::read_to_string(format!("std/{f}")).expect("a std module");
-            (module, text)
-        })
-        .collect();
-    files.sort();
     let dir = std::env::var("OUT_DIR").expect("cargo sets OUT_DIR");
     for (file, which) in [
         ("std_items.rs", scan::Items::Any),

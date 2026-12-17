@@ -429,7 +429,7 @@ A native binary writes what it printed before it waits (for a connection, a time
 weir build -O examples/wc.weir -o wc && ./wc README.md
 ```
 
-Runtime objects are cached in `$XDG_CACHE_HOME/weir` (else `~/.cache/weir`, else `$TMPDIR/weir-<uid>`); scratch files go in `$TMPDIR`. `par` runs on OS threads (`WEIR_RT=--sequential-par` for the deterministic schedule).
+Runtime objects are cached in `$XDG_CACHE_HOME/weir` (else `~/.cache/weir`, else `$TMPDIR/weir-<uid>`); scratch files go in `$TMPDIR`. Large `-O` builds also cache the program's objects there, compiling missing units in parallel within the process's CPU affinity. A change to an imported inline body invalidates its callers' units too. `-g`, `--tsan` and `--remarks` keep one module, as does `--emit-llvm`. `par` runs on OS threads (`WEIR_RT=--sequential-par` for the deterministic schedule).
 
 **The binary** is a plain program.
 It reads stdin through the root's `Stdin`, writes to stdout only what the program writes to `Stdout`, and writes the root `Stderr` to fd 2.
@@ -846,14 +846,23 @@ weir lsp   # started by the editor: see editors/nvim/, editors/vscode/, editors/
 | `WEIR_RT` | a native binary | the runtime's flags (`weir build`) |
 | `WEIR_KEEP_ELIDED=1` | `weir build` | the reference build of the native differential: a `[p]` site whose check the checker's facts entail, which native code computes unchecked (core.md §1.3), keeps its check, and a failure halts `an entailed check failed` at the site instead of panicking; read once. A run of the native suites under it with no such halt shows no record was wrong |
 | `WEIR_HOME` | `weir fetch` and every command that reads dependencies | the dependency cache |
-| `XDG_CACHE_HOME` | `weir build`, `weir fetch`, `weir lsp`, `weir run`, `weir explore`, `weir test` | the caches' parent (default `~/.cache`) |
-| `WEIR_CHECK_CACHE=0` | `weir run`, `weir explore`, `weir test` | keeps no check (below) |
+| `XDG_CACHE_HOME` | `weir check`, `weir build`, `weir fetch`, `weir lsp`, `weir run`, `weir explore`, `weir test` | the caches' parent (default `~/.cache`) |
+| `WEIR_CHECK_CACHE=0` | `weir check`, `weir build`, `weir run`, `weir explore`, `weir test` | reads and keeps no check, IR, object list or test result (below); does not disable clang's object reuse |
+| `WEIR_TEST_CACHE=0` | `weir test` | reruns interpreted tests even if a result was kept; the check can still be reused |
 | `TMPDIR` | `weir build` | scratch files, and the runtime cache when no home is known |
 | `WEIR_COMMIT` | the build of weir itself | the commit `weir --version` names |
 
-A checked run (not `--unchecked`, not `weir test --native`) of a program whose check reports nothing keeps what the run reads of that check in `$XDG_CACHE_HOME/weir` (`check-<key>`, the 1,024 most recently used), and a later run of the same program by the same binary reads it back instead of checking again, printing and refusing exactly as the check would.
+`weir check` without `--explain`, `weir build`, `weir test` and checked runs and explorations keep a clean check in `$XDG_CACHE_HOME/weir` (`check-<key>`, the 1,024 most recently used). The same binary can reuse it without repeating the check. A build can use a run's check, including the types and proofs only native code reads. A check with std headers and a build with std bodies have separate keys. Errors and warnings are not cached.
 The key is the binary's GNU build id (the linker's hash of the executable), every text and package the load read by name, the load's options and `WEIR_HOME`, `XDG_CACHE_HOME`, `HOME` and `WEIR_SCHEMA_MUTANT`; a torn or stale entry is a miss.
 Nothing is kept under `WEIR_CHECK_CACHE=0` or `WEIR_SCHEMA_REACH`, by a binary with no build id or none naming an interpreter (a static `weir`), or by one started through the dynamic loader (`ld.so ./weir`); a build with debug assertions runs the check on a hit too and stops if the two differ.
+
+After a body edit a check can reuse individual clean function checks, including prelude functions, if the declarations, body and recorded dependencies still agree. A declaration edit can force a full check. The `units-` files hold candidates for the 128 most recently used declaration environments, not verdicts. Removing them loses only reuse.
+
+`weir build --emit-llvm` keeps the eight most recently used IR dumps (`llvm-`). A parallel `-O` build keeps up to 128 ordered lists of its program objects (`link-`), not executables. An unchanged build can skip lowering and emission. It still checks the target, verifies each object and runs the linker, so changing a library or `-o` takes effect. An absent or damaged object means emitting again and compiling only missing units.
+
+Both entries include Weir's build notes and distinguish options such as `--instances`, `--confine`, claims and `WEIR_KEEP_ELIDED`. `-g`, `--remarks`, `--manifest` and `--cost-report` ask for a fresh lowering. A unit that produced clang warnings is not reused. `--emit-llvm` needs no clang and never uses a target's object list.
+
+Plain `weir test` can reuse a deterministic interpreted test of an accepted program. A pass is keyed by the code the test can reach, the execution limits, choices and host inputs. A failure needs the same whole source load too, so moving a line refreshes the report. Tests with access to host files or foreign models run again. `--native` and `--explore` never reuse test outcomes. `WEIR_CHECK_CACHE=0` disables both check and test reuse.
 
 Under `WEIR_DEVICE=sim` a run has an empty in-memory file tree, no environment variables, no preopened directory (`--dir` is set aside), an input at its end, and `op_getrandom`'s fixed stream instead of the host's entropy.
 The program's arguments reach it as on the host (`weir run file -- a b`, `./bin a b`): input the run was given, as deterministic as its source.

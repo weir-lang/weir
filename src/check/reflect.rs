@@ -1382,11 +1382,10 @@ impl<'p> Checker<'p> {
         let caps = self.idx.canon_caps(h, &params);
         let lends = caps.iter().any(|cc| match cc {
             CanonCap::Row(x, a) => self.effect_lends(x, &self.effect_args(x, a.clone())),
-            CanonCap::Trait(x, _) => self.idx.canon_bound(x).is_some_and(|nb| {
-                (self.handler_summary(nb).handler.as_ref()).is_some_and(|ni| {
-                    (ni.facts.results.values()).any(|r| r.state || r.deps || r.inst)
-                })
-            }),
+            CanonCap::Trait(x, _) => self
+                .idx
+                .canon_bound(x)
+                .is_some_and(|nb| self.handler_part(nb, view::Part::Lends).lends()),
         });
         let has_inst = !h.caps.is_empty();
         for op in results.keys() {
@@ -1545,10 +1544,10 @@ impl<'p> Checker<'p> {
             let targs: Vec<Ty> = (c.targs.iter())
                 .map(|(t, _)| t.map_regions(&written))
                 .collect();
-            for (i, pool, by) in self.canon_pools(h, s, &targs, AMBIENT) {
+            for (i, pool, by) in self.canon_pools(h, s.pools(), &targs, AMBIENT) {
                 let at = (Rule::DropRow, c.handler_span, by.as_str());
                 self.destroyable_viewed(None, &targs[i], &pool, Acts::default(), at);
-                self.canon_glue_reach(h, s, i, &targs[i], c.handler_span);
+                self.canon_glue_reach(h, s.pools(), i, &targs[i], c.handler_span);
             }
             if TypeParam::types(&c.tparams).next().is_none() {
                 let uses = self.canon_uses(self.installs(h, &targs));
@@ -1571,7 +1570,7 @@ impl<'p> Checker<'p> {
     fn canon_pools(
         &mut self,
         h: &HandlerDecl,
-        s: &InstSummary,
+        s: PoolFacts<'_>,
         targs: &[Ty],
         served: &str,
     ) -> Vec<(usize, Vec<CapInfo>, String)> {
@@ -1761,9 +1760,10 @@ impl<'p> Checker<'p> {
             let Some(h) = self.idx.handler(&u.decl.handler) else {
                 continue;
             };
-            let s = self.handler_summary(h);
+            let summary = self.handler_part(h, view::Part::Pools);
+            let s = summary.pools();
             let targs: Vec<Ty> = u.decl.targs.iter().map(|(t, _)| t.clone()).collect();
-            for (i, pool, by) in self.canon_pools(h, &s, &targs, served) {
+            for (i, pool, by) in self.canon_pools(h, s, &targs, served) {
                 let named = self.drop_row(&targs[i]).params;
                 let by = format!(
                     "{by} of `canon {}<{}>` resolved here",
@@ -1793,7 +1793,7 @@ impl<'p> Checker<'p> {
                         self.note_destroyed(ctx, &dr, None);
                         self.note_pool(ctx, &dr, &supplied);
                     }
-                    self.canon_glue_reach(h, &s, i, t, at);
+                    self.canon_glue_reach(h, s, i, t, at);
                 }
             }
         }
@@ -1805,7 +1805,7 @@ impl<'p> Checker<'p> {
     /// clauses' own code, as a `with` of `h` at `t` holds it in its clause row, so it lies within
     /// the effects of the trait row and of `h`'s capabilities, and `diverge`: the bound
     /// `effect-row` holds a canonical clause to (`Prepared::canon_bound`).
-    fn canon_glue_reach(&mut self, h: &HandlerDecl, s: &InstSummary, i: usize, t: &Ty, at: Span) {
+    fn canon_glue_reach(&mut self, h: &HandlerDecl, s: PoolFacts<'_>, i: usize, t: &Ty, at: Span) {
         if !(TypeParam::types(&h.tparams).nth(i)).is_some_and(|tp| s.destroys.contains(&tp.name)) {
             return;
         }
@@ -2010,24 +2010,6 @@ impl<'p> Checker<'p> {
         fn abstract_ty(t: &Ty) -> bool {
             matches!(t, Ty::Param(_)) || t.args().any(|(_, a)| abstract_ty(a))
         }
-        // Whether lowering reads a checked type in `h` (`checked_ty`: a `loop`'s, a `with`'s),
-        // or in what `h` installs (`WithCanon`) or calls, which only `h`'s own check reaches
-        // (decision 4038).
-        fn typed(h: &HandlerDecl) -> bool {
-            let mut found = false;
-            for b in (h.clauses.iter().map(|c| &c.body)).chain(&h.finally) {
-                walk::walk_block(b, &mut |e| {
-                    found |= matches!(
-                        e.kind,
-                        ExprKind::With { .. }
-                            | ExprKind::WithCanon { .. }
-                            | ExprKind::Loop(..)
-                            | ExprKind::Call { .. }
-                    );
-                });
-            }
-            found
-        }
         let mut seen: HashSet<(String, Vec<Ty>)> = HashSet::new();
         let finite = self.idx.finite();
         let mut walked: HashSet<&'p str> = HashSet::new();
@@ -2056,7 +2038,8 @@ impl<'p> Checker<'p> {
                     continue;
                 }
                 let unit = Unit::Handler(&h.name);
-                if typed(h) {
+                if walk::canon_needs_check(h) {
+                    self.note_quiet(super::handlers::QuietRead::Reached(unit));
                     self.view.reach(unit);
                 }
                 work.extend(self.installs(h, &targs));

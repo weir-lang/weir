@@ -4,6 +4,17 @@
 //! is a function of the program alone (core.md §3.7). Every failure to read or write an entry
 //! is a miss, never an error.
 
+pub(crate) mod build;
+mod units;
+pub(crate) use units::report;
+
+pub(crate) fn embedded(prog: &crate::syntax::Program, opts: LoadOptions) -> Option<Literals> {
+    if opts.headers || std::env::var_os("WEIR_SCHEMA_MUTANT").is_some() {
+        return None;
+    }
+    crate::check::embedded_facts(prog)
+}
+
 use std::cell::RefCell;
 use std::ffi::OsString;
 use std::fs;
@@ -14,10 +25,10 @@ use super::{Scratch, cache_dir};
 use crate::check::Literals;
 use crate::sha256::Sha256;
 use crate::surface::{LoadOptions, Loader, PackageRoot};
-use crate::syntax::{ExprId, IntTy, ItemId, Ty};
+use crate::syntax::{AnswerKind, Destr, ExprId, IntTy, ItemId, Ty};
 
 /// The entry layout's version: bumped when it, or what of `Literals` a run reads, changes.
-const FORMAT: u32 = 1;
+const FORMAT: u32 = 2;
 const MAGIC: &[u8] = b"weir-check\n";
 /// What every entry's file name starts with, before its key.
 pub(super) const PREFIX: &str = "check-";
@@ -27,12 +38,13 @@ pub(super) const SCRATCH: &str = "chk";
 const MAX_ENTRIES: usize = 1024;
 /// `0` turns the cache off (docs/commands.md).
 const SWITCH: &str = "WEIR_CHECK_CACHE";
-/// Where a mutation schema build records the mutants a run reaches: the checker's code must run
-/// under it, so nothing is read or kept.
+/// Where a mutation schema build records the mutants a run reaches: the checker's and the
+/// interpreter's code must run under it, so nothing is read or kept.
 const REACH: &str = "WEIR_SCHEMA_REACH";
 /// The variables in the key: where fetched dependencies live (`package::lock::home`), and the
 /// mutant a schema build runs, so each mutant keeps checks of its own.
-const KEY_VARS: [&str; 4] = ["WEIR_HOME", "XDG_CACHE_HOME", "HOME", "WEIR_SCHEMA_MUTANT"];
+pub(super) const KEY_VARS: [&str; 4] =
+    ["WEIR_HOME", "XDG_CACHE_HOME", "HOME", "WEIR_SCHEMA_MUTANT"];
 
 /// A program's key (the binary, the cache's format, the key's variables, the load's options and
 /// every text the load read, by name) and the cache directory its entry is in, made by `owner`.
@@ -101,9 +113,22 @@ impl<'a> Recorder<'a> {
     }
 }
 
+impl Key {
+    /// The key's 64 hex digits: the binary and every input of the program's load.
+    pub(super) fn hash(&self) -> &str {
+        &self.hash
+    }
+}
+
 /// Whether the cache is on: neither switched off nor under a schema build's recording.
 fn on() -> bool {
-    std::env::var_os(SWITCH).is_none_or(|v| v != "0") && std::env::var_os(REACH).is_none()
+    enabled(SWITCH)
+}
+
+/// Whether a cache switched by variable `switch` is on: `switch` is not `0` and no schema
+/// build is recording the mutants a run reaches.
+pub(super) fn enabled(switch: &str) -> bool {
+    std::env::var_os(switch).is_none_or(|v| v != "0") && std::env::var_os(REACH).is_none()
 }
 
 impl Loader for Recorder<'_> {
@@ -136,13 +161,13 @@ impl Loader for Recorder<'_> {
 }
 
 /// `bytes` into `h`, after their length, so no two sequences of fields hash alike.
-fn field(h: &mut Sha256, bytes: &[u8]) {
+pub(super) fn field(h: &mut Sha256, bytes: &[u8]) {
     h.update(&(bytes.len() as u64).to_le_bytes());
     h.update(bytes);
 }
 
 /// `bytes` into `h` as `field` does, told apart from none.
-fn maybe(h: &mut Sha256, bytes: Option<&[u8]>) {
+pub(super) fn maybe(h: &mut Sha256, bytes: Option<&[u8]>) {
     match bytes {
         Some(b) => {
             h.update(&[1]);
@@ -157,12 +182,12 @@ fn maybe(h: &mut Sha256, bytes: Option<&[u8]>) {
 /// `ld.so ./weir`, it names the loader, which has no `PT_INTERP`, and a static weir has none
 /// either, so neither keeps anything.
 #[cfg(target_os = "linux")]
-fn binary() -> Option<Vec<u8>> {
+pub(super) fn binary() -> Option<Vec<u8>> {
     build_id(&fs::File::open("/proc/self/exe").ok()?)
 }
 
 #[cfg(not(target_os = "linux"))]
-fn binary() -> Option<Vec<u8>> {
+pub(super) fn binary() -> Option<Vec<u8>> {
     None
 }
 
@@ -225,18 +250,29 @@ fn build_id(f: &fs::File) -> Option<Vec<u8>> {
 
 /// The uid this process makes files as, which owns the cache.
 #[cfg(target_os = "linux")]
-fn owner() -> Option<u32> {
+pub(super) fn owner() -> Option<u32> {
     use std::os::unix::fs::MetadataExt;
     Some(fs::metadata("/proc/self").ok()?.uid())
 }
 
 #[cfg(not(target_os = "linux"))]
-fn owner() -> Option<u32> {
+pub(super) fn owner() -> Option<u32> {
     None
 }
 
-/// What a run reads of `lits` (`Index::literal`, `float_literal`, `frame_arg`, `dyn_captures`,
-/// `array_elem`): the tables an entry holds.
+/// Lowering looks through a let-bound borrow to find the brand of its owner.
+fn borrowed_owner(t: &Option<Ty>) -> bool {
+    let Some(mut ty) = t.as_ref() else {
+        return false;
+    };
+    while let Ty::Borrow(_, inner, _) = ty {
+        ty = inner;
+    }
+    // Lowering has substituted type arguments by the time it asks for the brand.
+    matches!(ty, Ty::Param(_) | Ty::Owner(_, Some(_), _))
+}
+
+/// Both execution engines' facts, excluding let types read only by the metamorphic oracle.
 pub fn run_facts(lits: &Literals) -> Literals {
     Literals {
         widths: lits.widths.clone(),
@@ -244,41 +280,81 @@ pub fn run_facts(lits: &Literals) -> Literals {
         frames: lits.frames.clone(),
         dyns: lits.dyns.clone(),
         elems: lits.elems.clone(),
-        ..Literals::default()
+        exprs: lits.exprs.clone(),
+        lets: lits.lets.clone(),
+        entailed: lits.entailed.clone(),
+        let_tys: lits
+            .let_tys
+            .iter()
+            .filter(|(_, t)| borrowed_owner(t))
+            .map(|(&k, t)| (k, t.clone()))
+            .collect(),
     }
 }
 
 /// The run facts kept under `key`, when an intact entry of this format holds them; its use
 /// refreshes its time, which eviction reads.
 pub fn kept(key: &Key) -> Option<Literals> {
-    let path = key.dir.join(format!("{PREFIX}{}", key.hash));
-    let facts = decode(&fs::read(&path).ok()?, key)?;
-    let _ = fs::File::open(&path).and_then(|f| f.set_modified(SystemTime::now()));
-    Some(facts)
+    decode(&read(&key.dir.join(format!("{PREFIX}{}", key.hash)))?, key)
 }
 
 /// Keeps `lits`' run facts under `key`, unless one of their types does not read back as
-/// itself. Written in a scratch directory and renamed into place, so a reader sees no entry
-/// or a whole one.
+/// itself.
 pub fn keep(key: &Key, lits: &Literals) {
-    let Some(bytes) = encode(key, lits) else {
-        return;
-    };
-    let Ok(tmp) = Scratch::new(&key.dir, SCRATCH) else {
-        return;
-    };
-    if let Ok(part) = tmp.write("entry", &bytes) {
-        let _ = fs::rename(&part, key.dir.join(format!("{PREFIX}{}", key.hash)));
-        super::sweep(&key.dir, Some(key.owner), true);
-        evict(&key.dir, MAX_ENTRIES);
+    if let Some(bytes) = encode(key, lits)
+        && store(&key.dir, PREFIX, &key.hash, &bytes)
+    {
+        tidy(&key.dir, key.owner, PREFIX, MAX_ENTRIES);
     }
 }
 
-/// Removes the least recently used entries of `dir` past `max`.
-fn evict(dir: &Path, max: usize) {
+/// The bytes of the entry at `path`, when it can be read; the read refreshes its time, which
+/// eviction reads as its use.
+pub(super) fn read(path: &Path) -> Option<Vec<u8>> {
+    let bytes = fs::read(path).ok()?;
+    let _ = fs::File::open(path).and_then(|f| f.set_modified(SystemTime::now()));
+    Some(bytes)
+}
+
+/// Writes `bytes` as the entry `<prefix><hash>` of cache `dir`: in a scratch directory, then
+/// renamed into place, so a reader sees no entry or a whole one. Best effort: whether it was
+/// kept. A writer calls `tidy` once after its last write.
+pub(super) fn store(dir: &Path, prefix: &str, hash: &str, bytes: &[u8]) -> bool {
+    let Ok(tmp) = Scratch::new(dir, SCRATCH) else {
+        return false;
+    };
+    (tmp.write("entry", bytes))
+        .is_ok_and(|part| fs::rename(&part, dir.join(format!("{prefix}{hash}"))).is_ok())
+}
+
+/// Sweeps what is stale in cache `dir` (made by `owner`) and keeps the `max` most recently used
+/// entries of `prefix`: two listings of the directory, once per writer, not per entry.
+pub(super) fn tidy(dir: &Path, owner: u32, prefix: &str, max: usize) {
+    super::sweep(dir, Some(owner), true);
+    evict(dir, prefix, max);
+}
+
+/// `body` followed by the SHA-256 of it, which `unseal` checks.
+pub(super) fn seal(mut body: Vec<u8>) -> Vec<u8> {
+    let mut h = Sha256::default();
+    h.update(&body);
+    body.extend_from_slice(h.hex().as_bytes());
+    body
+}
+
+/// What `seal` sealed in `bytes`; `None` for a torn or altered entry.
+pub(super) fn unseal(bytes: &[u8]) -> Option<&[u8]> {
+    let (body, sum) = bytes.split_at_checked(bytes.len().checked_sub(64)?)?;
+    let mut h = Sha256::default();
+    h.update(body);
+    (h.hex().as_bytes() == sum).then_some(body)
+}
+
+/// Removes the least recently used entries of `prefix` in `dir` past `max`.
+fn evict(dir: &Path, prefix: &str, max: usize) {
     let Ok(rd) = fs::read_dir(dir) else { return };
     let mut entries: Vec<(SystemTime, PathBuf)> = (rd.flatten())
-        .filter(|e| e.file_name().to_str().is_some_and(is_entry))
+        .filter(|e| (e.file_name().to_str()).is_some_and(|n| entry_of(prefix, n)))
         .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
         .collect();
     entries.sort();
@@ -287,9 +363,23 @@ fn evict(dir: &Path, max: usize) {
     }
 }
 
-/// Whether `name` is an entry's: the prefix and a key's 64 hex digits.
+/// Whether `name` is a kept entry's, a check's or a test run's (`super::test_runs`): its prefix
+/// and a key's 64 hex digits. The sweep removes one unused for long.
 pub(super) fn is_entry(name: &str) -> bool {
-    name.strip_prefix(PREFIX)
+    [
+        PREFIX,
+        units::PREFIX,
+        super::test_runs::PREFIX,
+        build::IR,
+        build::UNITS,
+    ]
+    .iter()
+    .any(|p| entry_of(p, name))
+}
+
+/// Whether `name` is `prefix` and a key's 64 hex digits.
+fn entry_of(prefix: &str, name: &str) -> bool {
+    name.strip_prefix(prefix)
         .is_some_and(|k| k.len() == 64 && k.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
@@ -299,86 +389,154 @@ fn encode(key: &Key, lits: &Literals) -> Option<Vec<u8>> {
     let mut out = Out(MAGIC.to_vec());
     out.0.extend_from_slice(&FORMAT.to_le_bytes());
     out.0.extend_from_slice(key.hash.as_bytes());
-    let mut widths: Vec<_> = lits.widths.iter().collect();
-    widths.sort();
-    out.uint(widths.len() as u64);
-    for (&id, &w) in widths {
-        out.id(id);
-        out.uint(IntTy::ALL.iter().position(|&t| t == w).expect("a width") as u64);
-    }
-    let mut f32s: Vec<_> = lits.f32s.iter().copied().collect();
-    f32s.sort();
-    out.uint(f32s.len() as u64);
-    for id in f32s {
-        out.id(id);
-    }
-    let mut frames: Vec<_> = lits.frames.iter().collect();
-    frames.sort();
-    out.uint(frames.len() as u64);
-    for (&id, &arg) in frames {
-        out.id(id);
-        out.uint(arg as u64);
-    }
-    let mut dyns: Vec<_> = lits.dyns.iter().collect();
-    dyns.sort();
-    out.uint(dyns.len() as u64);
-    for (&id, tys) in dyns {
-        out.id(id);
-        out.uint(tys.len() as u64);
-        for t in tys {
-            out.ty(t)?;
-        }
-    }
-    let mut elems: Vec<_> = lits.elems.iter().collect();
-    elems.sort();
-    out.uint(elems.len() as u64);
-    for (&id, t) in elems {
-        out.id(id);
-        out.ty(t)?;
-    }
-    let mut h = Sha256::default();
-    h.update(&out.0);
-    out.0.extend_from_slice(h.hex().as_bytes());
+    out.facts(lits)?;
+    out.bindings(lits, borrowed_owner)?;
+    Some(seal(out.0))
+}
+
+/// Instance records also need the `let` types: they substitute for a complete unit check.
+pub(crate) fn encode_facts(lits: &Literals) -> Option<Vec<u8>> {
+    let mut out = Out(Vec::new());
+    out.facts(lits)?;
+    out.bindings(lits, |_| true)?;
     Some(out.0)
+}
+
+impl Out {
+    fn bindings(&mut self, lits: &Literals, keep: impl Fn(&Option<Ty>) -> bool) -> Option<()> {
+        let out = self;
+        let mut bindings: Vec<_> = lits.let_tys.iter().filter(|(_, t)| keep(t)).collect();
+        bindings.sort();
+        out.uint(bindings.len() as u64);
+        for (&id, t) in bindings {
+            out.id(id);
+            out.uint(u64::from(t.is_some()));
+            if let Some(t) = t {
+                out.ty(t)?;
+            }
+        }
+        Some(())
+    }
+
+    fn facts(&mut self, lits: &Literals) -> Option<()> {
+        let out = self;
+        let mut widths: Vec<_> = lits.widths.iter().collect();
+        widths.sort();
+        out.uint(widths.len() as u64);
+        for (&id, &w) in widths {
+            out.id(id);
+            out.uint(IntTy::ALL.iter().position(|&t| t == w).expect("a width") as u64);
+        }
+        let mut f32s: Vec<_> = lits.f32s.iter().copied().collect();
+        f32s.sort();
+        out.uint(f32s.len() as u64);
+        for id in f32s {
+            out.id(id);
+        }
+        let mut frames: Vec<_> = lits.frames.iter().collect();
+        frames.sort();
+        out.uint(frames.len() as u64);
+        for (&id, &arg) in frames {
+            out.id(id);
+            out.uint(arg as u64);
+        }
+        let mut dyns: Vec<_> = lits.dyns.iter().collect();
+        dyns.sort();
+        out.uint(dyns.len() as u64);
+        for (&id, tys) in dyns {
+            out.id(id);
+            out.uint(tys.len() as u64);
+            for t in tys {
+                out.ty(t)?;
+            }
+        }
+        for table in [&lits.elems, &lits.exprs] {
+            let mut entries: Vec<_> = table.iter().collect();
+            entries.sort();
+            out.uint(entries.len() as u64);
+            for (&id, t) in entries {
+                out.id(id);
+                out.ty(t)?;
+            }
+        }
+        let mut lets: Vec<_> = lits.lets.iter().collect();
+        lets.sort();
+        out.uint(lets.len() as u64);
+        for (&id, region) in lets {
+            out.id(id);
+            out.text(region);
+        }
+        let mut entailed: Vec<_> = lits.entailed.iter().collect();
+        entailed.sort();
+        out.uint(entailed.len() as u64);
+        for (&id, &yes) in entailed {
+            out.id(id);
+            out.uint(u64::from(yes));
+        }
+        Some(())
+    }
 }
 
 /// The run facts of entry `bytes` under `key`; `None` for a torn, altered, other-format or
 /// other-key entry.
 fn decode(bytes: &[u8], key: &Key) -> Option<Literals> {
-    let (body, sum) = bytes.split_at_checked(bytes.len().checked_sub(64)?)?;
-    let mut h = Sha256::default();
-    h.update(body);
-    if h.hex().as_bytes() != sum {
-        return None;
-    }
-    let rest = body.strip_prefix(MAGIC)?;
+    let rest = unseal(bytes)?.strip_prefix(MAGIC)?;
     let rest = rest.strip_prefix(&FORMAT.to_le_bytes()[..])?;
-    let mut r = In(rest.strip_prefix(key.hash.as_bytes())?);
-    let widths = (0..r.uint()?)
-        .map(|_| Some((r.id()?, *IntTy::ALL.get(r.uint()? as usize)?)))
-        .collect::<Option<_>>()?;
-    let f32s = (0..r.uint()?).map(|_| r.id()).collect::<Option<_>>()?;
-    let frames = (0..r.uint()?)
-        .map(|_| Some((r.id()?, usize::try_from(r.uint()?).ok()?)))
-        .collect::<Option<_>>()?;
-    let dyns = (0..r.uint()?)
-        .map(|_| {
-            let id = r.id()?;
-            let tys = (0..r.uint()?).map(|_| r.ty()).collect::<Option<_>>()?;
-            Some((id, tys))
+    decode_facts(rest.strip_prefix(key.hash.as_bytes())?)
+}
+
+pub(crate) fn decode_facts(bytes: &[u8]) -> Option<Literals> {
+    let mut r = In(bytes);
+    let mut lits = r.facts()?;
+    for _ in 0..r.uint()? {
+        let id = r.id()?;
+        let ty = if r.boolean()? { Some(r.ty()?) } else { None };
+        lits.let_tys.insert(id, ty);
+    }
+    r.0.is_empty().then_some(lits)
+}
+
+impl In<'_> {
+    fn facts(&mut self) -> Option<Literals> {
+        let r = self;
+        let widths = (0..r.uint()?)
+            .map(|_| Some((r.id()?, *IntTy::ALL.get(r.uint()? as usize)?)))
+            .collect::<Option<_>>()?;
+        let f32s = (0..r.uint()?).map(|_| r.id()).collect::<Option<_>>()?;
+        let frames = (0..r.uint()?)
+            .map(|_| Some((r.id()?, usize::try_from(r.uint()?).ok()?)))
+            .collect::<Option<_>>()?;
+        let dyns = (0..r.uint()?)
+            .map(|_| {
+                let id = r.id()?;
+                let tys = (0..r.uint()?).map(|_| r.ty()).collect::<Option<_>>()?;
+                Some((id, tys))
+            })
+            .collect::<Option<_>>()?;
+        let elems = (0..r.uint()?)
+            .map(|_| Some((r.id()?, r.ty()?)))
+            .collect::<Option<_>>()?;
+        let exprs = (0..r.uint()?)
+            .map(|_| Some((r.id()?, r.ty()?)))
+            .collect::<Option<_>>()?;
+        let lets = (0..r.uint()?)
+            .map(|_| Some((r.id()?, r.text()?.to_string())))
+            .collect::<Option<_>>()?;
+        let entailed = (0..r.uint()?)
+            .map(|_| Some((r.id()?, r.boolean()?)))
+            .collect::<Option<_>>()?;
+        Some(Literals {
+            widths,
+            f32s,
+            frames,
+            dyns,
+            elems,
+            exprs,
+            lets,
+            entailed,
+            let_tys: Default::default(),
         })
-        .collect::<Option<_>>()?;
-    let elems = (0..r.uint()?)
-        .map(|_| Some((r.id()?, r.ty()?)))
-        .collect::<Option<_>>()?;
-    r.0.is_empty().then(|| Literals {
-        widths,
-        f32s,
-        frames,
-        dyns,
-        elems,
-        ..Literals::default()
-    })
+    }
 }
 
 /// An entry being written.
@@ -399,13 +557,36 @@ impl Out {
         self.uint(u64::from(id.local));
     }
 
-    /// `t` as Core W text, when it reads back as `t`.
-    fn ty(&mut self, t: &Ty) -> Option<()> {
-        let text = t.to_string();
-        (crate::syntax::parse_ty_text(&text).as_ref() == Some(t)).then_some(())?;
+    fn text(&mut self, text: &str) {
         self.uint(text.len() as u64);
         self.0.extend_from_slice(text.as_bytes());
-        Some(())
+    }
+
+    // A type read outside its declaration loses the distinction between a named type,
+    // a type parameter and the abstract answer R. Carry those binders beside the text.
+    fn ty(&mut self, t: &Ty) -> Option<()> {
+        fn binders(out: &mut Out, t: &Ty) {
+            match t {
+                Ty::Named(..) => out.uint(0),
+                Ty::Param(_) => out.uint(1),
+                Ty::Answer(k) => {
+                    out.uint(2);
+                    out.uint(k.destr as u64);
+                    for b in [k.copy, k.portable, k.quiet] {
+                        out.uint(u64::from(b));
+                    }
+                }
+                _ => {}
+            }
+            for child in t.children() {
+                binders(out, child);
+            }
+        }
+        let start = self.0.len();
+        self.text(&t.to_string());
+        binders(self, t);
+        let mut r = In(&self.0[start..]);
+        (r.ty().as_ref() == Some(t) && r.0.is_empty()).then_some(())
     }
 }
 
@@ -432,11 +613,47 @@ impl In<'_> {
         Some(ExprId { item, local })
     }
 
-    fn ty(&mut self) -> Option<Ty> {
+    fn boolean(&mut self) -> Option<bool> {
+        match self.uint()? {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        }
+    }
+
+    fn text(&mut self) -> Option<&str> {
         let n = usize::try_from(self.uint()?).ok()?;
         let (text, rest) = self.0.split_at_checked(n)?;
         self.0 = rest;
-        crate::syntax::parse_ty_text(std::str::from_utf8(text).ok()?)
+        std::str::from_utf8(text).ok()
+    }
+
+    fn ty(&mut self) -> Option<Ty> {
+        fn binders(r: &mut In<'_>, t: &mut Ty) -> Option<()> {
+            if let Ty::Named(name, _, _) = t {
+                match r.uint()? {
+                    0 => {}
+                    1 => *t = Ty::Param(name.to_string()),
+                    2 => {
+                        *t = Ty::Answer(AnswerKind {
+                            destr: *[Destr::Forget, Destr::Destruct, Destr::Linear]
+                                .get(r.uint()? as usize)?,
+                            copy: r.boolean()?,
+                            portable: r.boolean()?,
+                            quiet: r.boolean()?,
+                        })
+                    }
+                    _ => return None,
+                }
+            }
+            for child in t.children_mut() {
+                binders(r, child)?;
+            }
+            Some(())
+        }
+        let mut ty = crate::syntax::parse_ty_text(self.text()?)?;
+        binders(self, &mut ty)?;
+        Some(ty)
     }
 }
 
@@ -643,12 +860,18 @@ mod tests {
                 .expect("touch");
         }
         tmp.write("check-other", b"x").expect("write");
-        evict(tmp.path(), 2);
+        tmp.write(
+            &format!("{}{:064x}", super::super::test_runs::PREFIX, 0),
+            b"x",
+        )
+        .expect("write");
+        evict(tmp.path(), PREFIX, 2);
         let mut left: Vec<String> = (fs::read_dir(tmp.path()).expect("read").flatten())
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
         left.sort();
-        assert_eq!(left, [&names[2], &names[3], "check-other"]);
+        let test = format!("{}{:064x}", super::super::test_runs::PREFIX, 0);
+        assert_eq!(left, [&names[2], &names[3], "check-other", &test]);
     }
 
     /// A key `n` whose entry is in `dir`.
@@ -674,6 +897,14 @@ mod tests {
             frames: [(id(4), 2)].into_iter().collect(),
             dyns: [(id(5), vec![Ty::Int, Ty::Bool])].into_iter().collect(),
             elems: [(id(6), Ty::Fixed(IntTy::U16))].into_iter().collect(),
+            exprs: [(
+                id(7),
+                Ty::Named("Option".into(), None, vec![Ty::Param("T".into())]),
+            )]
+            .into_iter()
+            .collect(),
+            lets: [(id(8), "pool#2".into())].into_iter().collect(),
+            entailed: [(id(9), true), (id(10), false)].into_iter().collect(),
             ..Literals::default()
         }
     }
@@ -691,10 +922,7 @@ mod tests {
         // Bytes past the last table, the checksum made to match, are no entry of this format.
         let mut longer = bytes[..bytes.len() - 64].to_vec();
         longer.push(0);
-        let mut h = Sha256::default();
-        h.update(&longer);
-        longer.extend_from_slice(h.hex().as_bytes());
-        assert_eq!(decode(&longer, &k), None);
+        assert_eq!(decode(&seal(longer), &k), None);
         let error = Literals {
             elems: [(ExprId::default(), Ty::Error)].into_iter().collect(),
             ..lits

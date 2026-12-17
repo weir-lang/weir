@@ -413,6 +413,34 @@ impl PartialEq for InstSummary {
     }
 }
 
+/// The fields an installation reads of the canonical implementations it resolves. The
+/// installation itself reads the trait bound, not the implementing clauses' other facts.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct PoolFacts<'a> {
+    pub(super) destroys: &'a BTreeSet<String>,
+    pub(super) stores: &'a BTreeMap<String, BTreeSet<String>>,
+    pub(super) destroy_pools: &'a BTreeMap<String, BTreeSet<String>>,
+}
+
+impl InstSummary {
+    pub(super) fn pools(&self) -> PoolFacts<'_> {
+        PoolFacts {
+            destroys: &self.destroys,
+            stores: &self.stores,
+            destroy_pools: &self.destroy_pools,
+        }
+    }
+
+    pub(super) fn lends(&self) -> bool {
+        self.handler.as_ref().is_some_and(|h| {
+            h.facts
+                .results
+                .values()
+                .any(|r| r.state || r.deps || r.inst)
+        })
+    }
+}
+
 impl InstSummary {
     /// Whether two summaries are the same value, provenance included: a check may report what
     /// `why` and the callbacks' pins say (as notes), which `==`, the rounds' cutoff, ignores.

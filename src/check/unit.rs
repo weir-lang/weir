@@ -47,8 +47,16 @@ impl<'p> Checker<'p> {
     /// What a `with` of `h` must supply (R-Bound): its body instance's summary as known now,
     /// the top of every bound until it is checked.
     pub(super) fn handler_summary(&mut self, h: &'p HandlerDecl) -> Arc<InstSummary> {
+        self.handler_part(h, view::Part::Whole)
+    }
+
+    pub(super) fn handler_part(
+        &mut self,
+        h: &'p HandlerDecl,
+        part: view::Part,
+    ) -> Arc<InstSummary> {
         let unit = Unit::Handler(&h.name);
-        let (_, s) = self.published(unit, |c| {
+        let (_, s) = self.published(unit, part, |c| {
             let mut s = optimistic(&c.idx, &[], c.start_bounds(&h.caps, None, false));
             s.handler = Some(HandlerIface {
                 answer: Answer::Open(ANSWER_TOP),
@@ -68,6 +76,7 @@ impl<'p> Checker<'p> {
             // Its loaded body runs here, so it is checked, though no caller reads its summary:
             // a std module's units are checked only where reached (decision 2440).
             if !self.idx.opaque(f.name) {
+                self.note_quiet(handlers::QuietRead::Reached(f.unit));
                 self.view.reach(f.unit);
             }
             if self.mute == 0 && self.probe.is_some() {
@@ -80,7 +89,7 @@ impl<'p> Checker<'p> {
         if self.idx.opaque(f.name) {
             return Arc::new(optimistic(&self.idx, f.params, self.declared_bounds(f)));
         }
-        let (id, s) = self.published(f.unit, |c| {
+        let (id, s) = self.published(f.unit, view::Part::Whole, |c| {
             optimistic(&c.idx, f.params, c.declared_bounds(f))
         });
         if self.mute == 0 && self.probe.is_some() {
@@ -95,14 +104,16 @@ impl<'p> Checker<'p> {
     fn published(
         &mut self,
         unit: Unit<'p>,
+        part: view::Part,
         top: impl FnOnce(&Self) -> InstSummary,
     ) -> (usize, Arc<InstSummary>) {
         let used = self.mute == 0;
-        match self.view.read(unit, used) {
+        self.note_quiet(handlers::QuietRead::Summary(unit, part));
+        match self.view.read(unit, used, part) {
             Ok(read) => read,
             Err(id) => {
                 let top = top(self);
-                self.view.read_top(unit, id, used, top)
+                self.view.read_top(unit, id, used, part, top)
             }
         }
     }
@@ -111,6 +122,7 @@ impl<'p> Checker<'p> {
     /// `diverge` among them, recorded in `view`.
     pub(super) fn unit_reach(&mut self, unit: Unit<'p>) -> Reach {
         let d = self.idx.reach(unit);
+        self.note_quiet(handlers::QuietRead::Reach(unit));
         self.view.note_reach(unit, &d);
         d
     }
@@ -119,6 +131,7 @@ impl<'p> Checker<'p> {
     /// `view` as `diverges` is.
     pub(super) fn same_cycle(&mut self, a: Unit<'p>, b: Unit<'p>) -> bool {
         let d = self.idx.same_cycle(a, b);
+        self.note_quiet(handlers::QuietRead::Cycle(a, b));
         self.view.note_cycle((a, b), d);
         d
     }
@@ -131,7 +144,7 @@ impl<'p> Checker<'p> {
         site: Span,
     ) -> Arc<InstSummary> {
         let unit = Unit::Drop(&s.name);
-        let (id, summary) = self.published(unit, |c| {
+        let (id, summary) = self.published(unit, view::Part::Whole, |c| {
             optimistic(&c.idx, &[], c.start_bounds(&drop.caps, None, false))
         });
         if self.mute == 0 && self.probe.is_some() {

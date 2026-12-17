@@ -184,9 +184,13 @@ impl Seed {
         }
     }
 
+    pub(crate) fn reuse(&self) -> (Prior<'_>, &Report) {
+        (self.prior(), &self.report)
+    }
+
     /// `check::report` of `prog`, reusing this check, which stays for a later one.
     pub fn report(&self, prog: &Program, watch: Option<Watch<'_>>) -> Option<Report> {
-        check::report(prog, Some((self.prior(), &self.report)), watch)
+        check::report(prog, Some(self.reuse()), watch)
     }
 
     /// `check::report_reach` of `prog`, reusing this check.
@@ -196,7 +200,7 @@ impl Seed {
         reach: &ItemSet,
         watch: Option<Watch<'p>>,
     ) -> Option<(Report, Index<'p>)> {
-        check::report_reach(prog, reach, Some((self.prior(), &self.report)), watch)
+        check::report_reach(prog, reach, Some(self.reuse()), watch)
     }
 }
 

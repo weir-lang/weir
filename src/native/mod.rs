@@ -1,6 +1,7 @@
 //! Native backend for the Core W slice: Core W → MIR → step frames → LLVM IR → clang.
 
 pub mod budget;
+mod cgu;
 pub mod confine;
 pub mod cost;
 pub mod frame;
@@ -98,6 +99,10 @@ impl Render for Outside {
         Ok(())
     }
 }
+
+/// The cache key and lowering must observe the same entailed-check policy.
+static KEEP_ELIDED: std::sync::LazyLock<bool> =
+    std::sync::LazyLock::new(|| std::env::var_os("WEIR_KEEP_ELIDED").is_some_and(|v| v == "1"));
 
 pub const RT_C: &str = include_str!("rt.c");
 /// The real I/O backend (decision 390), built and linked with every program's runtime.
@@ -368,6 +373,21 @@ impl<'a> BuildOpts<'a> {
         cost: false,
     };
 
+    pub(crate) fn artifact<'k>(
+        self,
+        load: Option<&'k cache::checks::Key>,
+        instances: bool,
+        product: cache::checks::build::Product<'_>,
+    ) -> Option<cache::checks::build::Entry<'k>> {
+        let load = load?;
+        // Locations include the working directory and can materialize std sources on disk.
+        if self.debug != DebugInfo::None || self.remarks != Remarks::Off || self.cost {
+            return None;
+        }
+        let settings = format!("{self:?}:{instances}:{}", *KEEP_ELIDED);
+        Some(cache::checks::build::Entry::new(load, &settings, product))
+    }
+
     /// The source positions the program's IR must carry for these options, if any.
     pub fn locations(self, sources: &'a SourceMap) -> Option<Locations<'a>> {
         let kind = match (self.debug, self.remarks) {
@@ -630,24 +650,88 @@ pub fn build_executable(
     out_path: &Path,
     opts: BuildOpts<'_>,
 ) -> Result<Built, BuildError> {
-    let isa = target_isa(opts.target)?;
-    let emitted = emit_llvm(
-        prog,
-        EmitOpts::for_build(opts, sources, isa, opts.locations(sources)),
-    )
-    .map_err(BuildError::OutsideSlice)?;
-    let clang = compile_llvm(&emitted.ir, out_path, opts)?;
-    let clang = report(&clang, opts.remarks, &emitted.always);
-    Ok(Built {
-        pars: emitted.pars,
-        instances: emitted.instances,
-        reached: emitted.reached,
-        authority: emitted.authority,
-        demoted: emitted.demoted,
-        isa,
-        clang,
-        cost: emitted.cost,
-    })
+    Build::new(opts)?
+        .build(prog, sources, out_path)
+        .map(|(built, _)| built)
+}
+
+/// Resolve the target once, before either reusing the units or emitting their replacement.
+pub(crate) struct Build<'a> {
+    opts: BuildOpts<'a>,
+    isa: Isa,
+    clang: Clang,
+}
+
+impl<'a> Build<'a> {
+    pub(crate) fn new(opts: BuildOpts<'a>) -> Result<Self, BuildError> {
+        Ok(Self {
+            opts,
+            isa: target_isa(opts.target)?,
+            clang: Clang::for_objects(opts.target)?,
+        })
+    }
+
+    pub(crate) fn entry<'k>(
+        &self,
+        load: Option<&'k cache::checks::Key>,
+        instances: bool,
+    ) -> Option<cache::checks::build::Entry<'k>> {
+        if !cgu::splittable(self.opts) {
+            return None;
+        }
+        let load = load?;
+        self.opts.artifact(
+            Some(load),
+            instances,
+            cache::checks::build::Product::Objects {
+                isa: &format!("{:?}", self.isa),
+                driver: &self.clang.cmd,
+                version: &self.clang.version,
+            },
+        )
+    }
+
+    pub(crate) fn relink(&self, keys: &[u8], out: &Path) -> Result<Option<String>, BuildError> {
+        cgu::relink(&self.clang, keys, out, self.opts)
+            .map(|log| log.map(|s| report(&s, Remarks::Off, &[])))
+    }
+
+    pub(crate) fn build(
+        &self,
+        prog: &Index<'_>,
+        sources: &SourceMap,
+        out_path: &Path,
+    ) -> Result<(Built, Option<Vec<u8>>), BuildError> {
+        let Self {
+            opts,
+            isa,
+            ref clang,
+        } = *self;
+        let emitted = emit_llvm(
+            prog,
+            EmitOpts::for_build(opts, sources, isa, opts.locations(sources)),
+        )
+        .map_err(BuildError::OutsideSlice)?;
+        let (stderr, keys) = if cgu::eligible(&emitted.ir, opts) {
+            cgu::compile(clang, &emitted.ir, out_path, opts)?
+        } else {
+            (compile_with(clang, &emitted.ir, out_path, opts)?, None)
+        };
+        let clang = report(&stderr, opts.remarks, &emitted.always);
+        Ok((
+            Built {
+                pars: emitted.pars,
+                instances: emitted.instances,
+                reached: emitted.reached,
+                authority: emitted.authority,
+                demoted: emitted.demoted,
+                isa,
+                clang,
+                cost: emitted.cost,
+            },
+            keys,
+        ))
+    }
 }
 
 /// clang's stderr from a successful compile, each line once (a loop inlined into several
@@ -767,9 +851,17 @@ pub fn run_test(
 /// Compiles textual LLVM IR + the runtime (`rt.c`, `rt_dev.c`) into an executable at `out_path`;
 /// returns what clang wrote to stderr compiling the IR.
 pub fn compile_llvm(ir: &str, out_path: &Path, opts: BuildOpts<'_>) -> Result<String, BuildError> {
-    let clang = Clang::usable()?;
+    compile_with(&Clang::for_objects(opts.target)?, ir, out_path, opts)
+}
+
+fn compile_with(
+    clang: &Clang,
+    ir: &str,
+    out_path: &Path,
+    opts: BuildOpts<'_>,
+) -> Result<String, BuildError> {
     let tmp = Scratch::in_temp("build")?;
-    let rt = runtime_objects(&clang, opts, tmp.owner())?;
+    let rt = runtime_objects(clang, opts, tmp.owner())?;
     let ll_path = tmp.write("prog.ll", ir.as_bytes())?;
     let clang = clang.cmd.as_str();
     let mut cmd = Command::new(clang);
@@ -795,19 +887,27 @@ pub fn compile_llvm(ir: &str, out_path: &Path, opts: BuildOpts<'_>) -> Result<St
             "-Rpass-analysis=loop-vectorize",
         ]);
     }
+    cmd.arg(&ll_path).args(&rt);
+    link(clang, &mut cmd, opts, out_path)
+}
+
+fn link(
+    clang: &str,
+    cmd: &mut Command,
+    opts: BuildOpts<'_>,
+    out_path: &Path,
+) -> Result<String, BuildError> {
     // `frem`, `llvm.fma` and the rounding intrinsics may lower to libm calls, and the runtime
     // makes none: `--as-needed` records libm only when something before it references one of its
     // symbols, so a program with no such call loads no libm at start. GNU ld decides at `-lm`, so
     // it comes after the `link` libraries (one of which may call libm), which keep the default
     // `--no-as-needed`: each is recorded as the program names it.
-    cmd.arg(&ll_path)
-        .args(&rt)
-        .arg("-Wl,--gc-sections")
+    cmd.arg("-Wl,--gc-sections")
         .args(opts.libs.iter().map(|l| format!("-l{l}")))
         .args(["-Wl,--as-needed", "-lm", "-Wl,--no-as-needed"])
         .arg("-o")
         .arg(out_path);
-    let out = run_clang(clang, &mut cmd)?;
+    let out = run_clang(clang, cmd)?;
     Ok(String::from_utf8_lossy(&out.stderr).into_owned())
 }
 
@@ -912,6 +1012,29 @@ struct Clang {
 }
 
 impl Clang {
+    // `native` is a different target on another host sharing the cache. Ask the driver for
+    // its effective CPU and features with fixed paths, not a lossy subset of ISA macros.
+    fn for_objects(target: Target<'_>) -> Result<Self, BuildError> {
+        let mut clang = Self::usable()?;
+        if target.cpu == Some("native") {
+            let mut cmd = Command::new(&clang.cmd);
+            cmd.args(target_flags(target).iter().map(|f| f.as_ref()))
+                .args([
+                    "-###",
+                    "-ffile-compilation-dir=/",
+                    "-x",
+                    "ir",
+                    "-c",
+                    "/dev/null",
+                    "-o",
+                    "/dev/null",
+                ]);
+            clang
+                .version
+                .extend(run_clang(&clang.cmd, &mut cmd)?.stderr);
+        }
+        Ok(clang)
+    }
     /// [`clang`], or why nothing can be built with it, before anything is compiled.
     fn usable() -> Result<Clang, BuildError> {
         if !cfg!(target_os = "linux") {
@@ -1014,6 +1137,10 @@ fn runtime_objects(
     tmp.write("rt_dev.h", RT_DEV_H.as_bytes())?;
     let mut objs = Vec::with_capacity(UNITS.len());
     for (u, src) in UNITS {
+        if let Some(obj) = cache::cached(&dir, u, &key) {
+            objs.push(obj);
+            continue;
+        }
         let c = tmp.write(&format!("{u}.c"), src.as_bytes())?;
         let part = tmp.path().join(format!("{u}.o"));
         let mut cmd = Command::new(clang);

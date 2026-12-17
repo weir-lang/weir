@@ -459,11 +459,20 @@ impl Analysis {
         let prog = self.program().ok()?;
         let lits = cache::checks::kept(self.key.as_ref()?)?;
         if cfg!(debug_assertions) {
-            let r = check::report(prog, None, None).expect("uncancellable");
+            let mut r = check::report(prog, None, None).expect("uncancellable");
+            if let Some(facts) = cache::checks::embedded(prog, self.opts) {
+                r.include_embedded(facts);
+            }
             let same = r.diags.is_empty() && cache::checks::run_facts(&r.literals) == lits;
             assert!(same, "the kept check differs from the program's check");
         }
         Some(Index::new(prog).with_literals(Cow::Owned(lits)))
+    }
+
+    /// The key of the program's whole load (`load_kept`), `None` when it keeps no check: what a
+    /// kept test's printed report is read back under (`cache::test_runs`).
+    pub(crate) fn kept_key(&self) -> Option<&cache::checks::Key> {
+        self.key.as_ref()
     }
 
     /// Whether this analysis has run its check (`report`), which a run from a kept check never
@@ -476,7 +485,7 @@ impl Analysis {
     /// reported of it (`diagnostics::reported`), when it was loaded to keep it.
     pub fn keep(&self) {
         if let (Some(key), Ok(r)) = (&self.key, self.report()) {
-            cache::checks::keep(key, &cache::checks::run_facts(&r.literals));
+            cache::checks::keep(key, &r.literals);
         }
     }
 
@@ -672,9 +681,10 @@ impl Analysis {
         if let Some(r) = self.report.get() {
             return Some(r);
         }
-        let r = match &*seed {
-            Some(s) => s.report(prog, watch)?,
-            None => check::report(prog, None, watch)?,
+        let reuse = seed.as_ref().map(comptime::Seed::reuse);
+        let r = match &self.key {
+            Some(key) => cache::checks::report(key, prog, reuse, self.opts, watch)?,
+            None => check::report(prog, reuse, watch)?,
         };
         *seed = None;
         Some(self.report.get_or_init(|| r))

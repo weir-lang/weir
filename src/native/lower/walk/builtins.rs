@@ -2,10 +2,7 @@
 
 use super::*;
 
-/// Whether `WEIR_KEEP_ELIDED=1` keeps each check an entailed site elides as an abort naming the
-/// site (docs/commands.md); read once.
-static KEEP_ELIDED: std::sync::LazyLock<bool> =
-    std::sync::LazyLock::new(|| std::env::var_os("WEIR_KEEP_ELIDED").is_some_and(|v| v == "1"));
+use crate::native::KEEP_ELIDED;
 
 impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
     #[allow(clippy::too_many_arguments)]

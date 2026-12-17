@@ -29,6 +29,8 @@ mod droprow;
 mod drops;
 mod dynbox;
 mod edges;
+mod embedded;
+pub(crate) use embedded::facts as embedded_facts;
 mod eff;
 mod entry;
 mod expr;
@@ -204,6 +206,7 @@ pub use index::{
     match_pattern, never_null,
 };
 use live::*;
+pub(crate) use memo::disk::{Certificates, Persisted, certificate_key};
 pub use memo::{Prior, Read, UnitName};
 pub use names::ItemSet;
 use names::{NameMap, NameSet};
@@ -381,6 +384,11 @@ struct Checker<'p> {
     /// The glue regions the drop row walk running has read, `None` once it read anything a
     /// kept row may not depend on (`View::keep_drop_row`).
     drop_walk: Option<Vec<&'p StructDecl>>,
+    /// In a debug build, while a silent clause check that `clause_with_ty` may skip runs (its
+    /// precheck's, and the skipped one run anyway): what it read of `view`, in order
+    /// (`handlers::QuietRead`, `Checker::skip_repeat`).
+    #[cfg(debug_assertions)]
+    quiet_reads: Option<Vec<handlers::QuietRead<'p>>>,
 }
 
 /// Types found well-formed (W-Type, W-TypeArity, R-TypeBound) by a walk that reported and
@@ -566,7 +574,9 @@ pub struct Report {
     /// Each instance check the rounds ran, in order, by unit (one entry per round that checked
     /// it).
     pub rechecked: Vec<UnitName>,
-    /// The instance checks a reusing `report` took from the earlier report instead of running.
+    /// The instance checks the run took from an earlier check instead of running: a reusing
+    /// `report`'s from the earlier report, and any run's from the instance's own check in an
+    /// earlier round, every read of which reads the same (`Driver::replay_last`).
     pub reused: usize,
     /// What the checks gave the nodes a run or lowering reads (`Literals`), of every instance
     /// checked or reused, whatever the program's verdict; `Analysis::accepted` reads them only
@@ -620,7 +630,20 @@ pub fn report(
     reuse: Option<(Prior<'_>, &Report)>,
     watch: Option<Watch<'_>>,
 ) -> Option<Report> {
-    report_of(prog, None, reuse, watch).map(|(r, _)| r)
+    report_of(prog, None, reuse, None, watch).map(|(r, _)| r)
+}
+
+/// `report`, replaying besides the certified checks of an earlier process's run
+/// (`persisted.certs`, `Report::certificates`) whose program had the declarations of `prog`
+/// (`persisted.key`, `certificate_key` of `prog`) and whose reads see the same values now: the
+/// same report as a run that checks them, but for which checks it counts as run.
+pub(crate) fn report_certified(
+    prog: &Program,
+    reuse: Option<(Prior<'_>, &Report)>,
+    persisted: &Persisted<'_>,
+    watch: Option<Watch<'_>>,
+) -> Option<Report> {
+    report_of(prog, None, reuse, Some(persisted), watch).map(|(r, _)| r)
 }
 
 /// `report`, but checking only the code units the items in `reach` declare and those their
@@ -636,7 +659,7 @@ pub fn report_reach<'p>(
     reuse: Option<(Prior<'_>, &Report)>,
     watch: Option<Watch<'p>>,
 ) -> Option<(Report, Index<'p>)> {
-    let (mut r, idx) = report_of(prog, Some(reach), reuse, watch)?;
+    let (mut r, idx) = report_of(prog, Some(reach), reuse, None, watch)?;
     let idx = idx.with_literals(Cow::Owned(std::mem::take(&mut r.literals)));
     Some((r, idx))
 }
@@ -645,10 +668,11 @@ fn report_of<'p>(
     prog: &'p Program,
     only: Option<&ItemSet>,
     reuse: Option<(Prior<'_>, &Report)>,
+    persisted: Option<&Persisted>,
     watch: Option<Watch<'p>>,
 ) -> Option<(Report, Index<'p>)> {
     let prev = reuse.map(|(prior, r)| (prior, r.memo.clone()));
-    let (d, diags) = Driver::check_program_cancellable(prog, None, only, prev, watch)?;
+    let (d, diags) = Driver::check_program_cancellable(prog, None, only, prev, persisted, watch)?;
     #[cfg(debug_assertions)]
     let rendered = only.is_none().then(|| d.interfaces_read_back());
     let (report, idx, _) = d.report(diags);
@@ -706,11 +730,26 @@ impl Report {
         })
     }
 
-    /// `interfaces`, rendered again.
-    fn render(&self, prog: &Program) -> Vec<ItemInterface> {
+    /// The certified checks of this report over `prog`, whose declarations' key is `key`
+    /// (`certificate_key`; `memo::disk`), which a later process's run over a program of the same
+    /// declarations may replay (`report_certified`); `None` unless the program is accepted.
+    pub(crate) fn certificates(&self, prog: &Program, key: &str) -> Option<Certificates> {
+        if !self.diags.is_empty() {
+            return None;
+        }
+        Some(Certificates::of(&self.memo, key, &self.checker(prog)))
+    }
+
+    /// A checker over `prog` with the index this report's check built.
+    fn checker<'p>(&self, prog: &'p Program) -> Checker<'p> {
         let expansive = (self.memo.skeleton.as_ref()).map(|s| Arc::clone(&s.expansive));
         let idx = Index::with_parts(prog, expansive, self.divergence.clone());
-        let c = Checker::new(idx, None, None);
+        Checker::new(idx, None, None)
+    }
+
+    /// `interfaces`, rendered again.
+    fn render(&self, prog: &Program) -> Vec<ItemInterface> {
+        let c = self.checker(prog);
         let units = (self.summaries.iter())
             .filter_map(|(name, s)| Some((name.resolve(&c.idx)?, &*s.0.summary)));
         c.interfaces(units)
@@ -998,6 +1037,8 @@ impl<'p> Checker<'p> {
             wf_memo: WfMemo::default(),
             wf_marks: std::cell::Cell::new(0),
             drop_walk: None,
+            #[cfg(debug_assertions)]
+            quiet_reads: None,
         }
     }
 

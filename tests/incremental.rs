@@ -555,6 +555,20 @@ fn a_declaration_edit_rechecks_through_the_declarations_naming_it() {
     assert!(!run.cold_diags().is_empty(), "{edited}");
 }
 
+/// The first call inside a canonical clause changes what its installer must reach even
+/// when the effect and result are unchanged. Keep the caller's span fixed across the edit.
+#[test]
+fn a_canonical_body_gaining_or_losing_a_call_invalidates_its_installer() {
+    let src = "effect Poke<Self_> { tail op poke() -> Int; }\nfn one() -> Int { 1 }\nhandler H for Poke<Int> { tail poke() { 1     } }\ncanon Poke<Int> = H;\nfn main() -> Int { with h = canon Poke<Int> { h.poke() } }\n";
+    let call = src.replace("1     }", "one() }");
+    for (a, b) in [(src, call.as_str()), (call.as_str(), src)] {
+        let run = edit_cold("canon.w", a, b).expect("same as cold");
+        assert!(run.cold_diags().is_empty());
+        assert!(run.rechecked.contains(&func("main")));
+        assert!(!run.rechecked.contains(&func("one")));
+    }
+}
+
 /// Edits of a `const`'s type, a handler's field and a `canon`'s handler recheck the checks
 /// that name them and keep the others.
 #[test]

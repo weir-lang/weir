@@ -6,6 +6,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::fmt::{self, Display, Write as _};
 
 use crate::check::Alias;
+use crate::fxhash::FxMap;
 use crate::layout::{StoredTag, Tag};
 use crate::native::Locations;
 use crate::native::mir::{
@@ -33,6 +34,7 @@ macro_rules! ir {
 mod claims;
 mod num;
 mod program;
+mod share;
 mod simd;
 
 use claims::{RangeAttr, load_range, tag_range};
@@ -73,9 +75,9 @@ fn emitter(prog: &MirProgram, sanitizer: Option<Sanitizer>) -> Emitter<'_> {
             .map(|(i, f)| (f.name.as_str(), i))
             .collect(),
         foreign: (prog.foreign.iter()).map(|f| (f.sym.as_str(), f)).collect(),
-        strings: HashMap::new(),
+        strings: FxMap::default(),
         string_list: Vec::new(),
-        bytes: HashMap::new(),
+        bytes: FxMap::default(),
         byte_list: Vec::new(),
         data: HashMap::new(),
         data_list: Vec::new(),
@@ -418,8 +420,29 @@ struct Tmp(u32);
 
 impl Display for Tmp {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "%t.{}", self.0)
+        write_numbered(f, "%t.", self.0)
     }
+}
+
+/// Writes `prefix` and `n` in decimal as one piece, as `write!(f, "{prefix}{n}")` writes them:
+/// a temporary, a slot or a label is most of an instruction's operands, and one write is a
+/// fraction of the formatting machinery's.
+fn write_numbered(f: &mut impl fmt::Write, prefix: &str, n: u32) -> fmt::Result {
+    // Up to 10 digits of a `u32` after a prefix of up to 22 bytes.
+    let mut buf = [0u8; 32];
+    let mut at = buf.len();
+    let mut n = n;
+    loop {
+        at -= 1;
+        buf[at] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    at -= prefix.len();
+    buf[at..at + prefix.len()].copy_from_slice(prefix.as_bytes());
+    f.write_str(std::str::from_utf8(&buf[at..]).expect("a prefix and ASCII digits"))
 }
 
 /// A block label numbered from the function's temporaries, unique within it.
@@ -427,7 +450,8 @@ struct Label(&'static str, u32);
 
 impl Display for Label {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}.{}", self.0, self.1)
+        f.write_str(self.0)?;
+        write_numbered(f, ".", self.1)
     }
 }
 
@@ -457,7 +481,7 @@ impl Display for Val<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Val::Tmp(t) => t.fmt(f),
-            Val::Loc(l) => write!(f, "%loc.{l}"),
+            Val::Loc(l) => write_numbered(f, "%loc.", *l),
             Val::Int(n) => n.fmt(f),
             Val::Float(bits) => write!(f, "0x{bits:016X}"),
             Val::Lit(t) => f.write_str(t),
@@ -708,6 +732,7 @@ impl Located {
 }
 
 impl fmt::Write for Located {
+    #[inline]
     fn write_str(&mut self, s: &str) -> fmt::Result {
         let Some(loc) = self.loc else {
             self.out.push_str(s);
@@ -736,7 +761,7 @@ struct Body<'a> {
     next: u32,
     sub: Option<Sub>,
     /// A step function's state per resume block (`StepInfo::resumes`).
-    states: HashMap<BlockId, usize>,
+    states: FxMap<BlockId, usize>,
     /// Per local, whether it is a parameter in memory, stored in its `byval` copy; all `false`
     /// in a step function, whose parameters are frame fields.
     byval: Vec<bool>,
@@ -922,9 +947,10 @@ fn share_slots(f: &MirFn) -> Vec<u32> {
             by_block[b as usize].push(l as u32);
         }
     }
-    let mut first: HashMap<(MirTy, usize), u32> = HashMap::new();
+    let mut first: FxMap<(MirTy, usize), u32> = FxMap::default();
+    let mut count: FxMap<MirTy, usize> = FxMap::default();
     for ls in by_block {
-        let mut count: HashMap<MirTy, usize> = HashMap::new();
+        count.clear();
         for l in ls {
             let ty = f.locals[l as usize];
             let k = count.entry(ty).or_insert(0);
@@ -938,16 +964,16 @@ fn share_slots(f: &MirFn) -> Vec<u32> {
 struct Emitter<'a> {
     prog: &'a MirProgram,
     fn_attrs: &'static str,
-    fn_index: HashMap<&'a str, usize>,
+    fn_index: FxMap<&'a str, usize>,
     /// The linked externs (`MirProgram::foreign`) by symbol.
     foreign: HashMap<&'a str, &'a ForeignDecl>,
     layouts: &'a Layouts,
     /// Each `@.str.N` global's `N`, by contents, and the contents by `N`.
-    strings: HashMap<&'a str, usize>,
+    strings: FxMap<&'a str, usize>,
     string_list: Vec<&'a str>,
     /// The same for the `@.bytes.N` globals (byte strings, `Rvalue::ConstData` without
     /// addresses).
-    bytes: HashMap<&'a [u8], usize>,
+    bytes: FxMap<&'a [u8], usize>,
     byte_list: Vec<&'a [u8]>,
     /// The `@.data.N` globals (`Rvalue::ConstData` holding addresses) by contents, and each
     /// one's definition by `N`.

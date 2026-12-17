@@ -52,10 +52,39 @@ pub(super) struct Reads<'p> {
     pub(super) reached: Vec<Unit<'p>>,
 }
 
+impl<'p> Reads<'p> {
+    /// A completed read trace goes straight to `settle`; it needs no lookup index.
+    pub(super) fn replayed(
+        summaries: Vec<SummaryRead<Unit<'p>>>,
+        diverges: Vec<(Unit<'p>, Reach)>,
+        cycles: Vec<(Unit<'p>, Unit<'p>, bool)>,
+        glue: Vec<GlueRead<&'p str>>,
+        reached: Vec<Unit<'p>>,
+    ) -> Self {
+        Self {
+            summaries,
+            diverges,
+            cycles,
+            glue,
+            reached,
+            ..Self::default()
+        }
+    }
+}
+
+/// Where a check reads more than one projection, record the whole summary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Part {
+    Whole,
+    Pools,
+    Lends,
+}
+
 /// A published summary an instance check read, of the unit `U` names.
 #[derive(Clone, Debug)]
 pub(super) struct SummaryRead<U> {
     pub(super) unit: U,
+    pub(super) part: Part,
     /// Whether the summary was published; if not, `summary` is the unit's top.
     pub(super) published: bool,
     pub(super) summary: Arc<InstSummary>,
@@ -64,9 +93,20 @@ pub(super) struct SummaryRead<U> {
 }
 
 impl<U> SummaryRead<U> {
+    pub(super) fn sees(&self, now: &Arc<InstSummary>) -> bool {
+        match self.part {
+            Part::Whole => {
+                self.published && (Arc::ptr_eq(now, &self.summary) || now.identical(&self.summary))
+            }
+            Part::Pools => self.summary.pools() == now.pools(),
+            Part::Lends => self.summary.lends() == now.lends(),
+        }
+    }
+
     /// The same read, of the unit `unit` names.
     pub(super) fn naming<V>(self, unit: V) -> SummaryRead<V> {
         let SummaryRead {
+            part,
             published,
             summary,
             used,
@@ -74,6 +114,7 @@ impl<U> SummaryRead<U> {
         } = self;
         SummaryRead {
             unit,
+            part,
             published,
             summary,
             used,
@@ -130,18 +171,22 @@ impl<'p> View<'p> {
         &mut self,
         unit: Unit<'p>,
         used: bool,
+        part: Part,
     ) -> Result<(usize, Arc<InstSummary>), usize> {
         let id = self.id(unit);
         if let Some(&k) = self.reads.at.get(&unit) {
             let r = &mut self.reads.summaries[k];
             r.used |= used;
+            if r.part != part {
+                r.part = Part::Whole;
+            }
             return Ok((id, Arc::clone(&r.summary)));
         }
         let Some(s) = self.summary(id) else {
             return Err(id);
         };
         let s = Arc::clone(s);
-        self.note_read(unit, id, used, true, Arc::clone(&s));
+        self.note_read(unit, id, used, part, true, Arc::clone(&s));
         Ok((id, s))
     }
 
@@ -151,10 +196,11 @@ impl<'p> View<'p> {
         unit: Unit<'p>,
         id: usize,
         used: bool,
+        part: Part,
         top: InstSummary,
     ) -> (usize, Arc<InstSummary>) {
         let s = Arc::new(top);
-        self.note_read(unit, id, used, false, Arc::clone(&s));
+        self.note_read(unit, id, used, part, false, Arc::clone(&s));
         (id, s)
     }
 
@@ -163,6 +209,7 @@ impl<'p> View<'p> {
         unit: Unit<'p>,
         id: usize,
         used: bool,
+        part: Part,
         published: bool,
         summary: Arc<InstSummary>,
     ) {
@@ -174,6 +221,7 @@ impl<'p> View<'p> {
         reads.at.insert(unit, reads.summaries.len());
         reads.summaries.push(SummaryRead {
             unit,
+            part,
             published,
             summary,
             used,
@@ -217,6 +265,15 @@ impl<'p> View<'p> {
         let g = self.glue.get(s)?.clone();
         self.reads.glue.push(GlueRead::Cached(s, g.clone()));
         Some(g)
+    }
+
+    /// New ghost computations only add entries during an instance check.
+    pub(super) fn glue_count(&self) -> usize {
+        self.glue.len()
+    }
+
+    pub(super) fn glue_now(&self, s: &str) -> Option<Option<GlueRegions>> {
+        self.glue.get(s).cloned()
     }
 
     /// Whether the memo holds struct `s`'s drop body computed, unrecorded: a drop row walk asks
@@ -315,6 +372,20 @@ impl<'p> View<'p> {
         }
     }
 
+    /// This view for another check of an instance, at the same state: its drop rows, which a
+    /// walk reads again as it would read them, and its reads left behind. A replayed check is
+    /// compared with such a check under debug assertions (`Driver::replay_last`).
+    #[cfg(debug_assertions)]
+    pub(super) fn fork(&self) -> View<'p> {
+        View {
+            ids: self.ids.clone(),
+            published: self.published.clone(),
+            glue: self.glue.clone(),
+            drop_rows: FxMap::default(),
+            reads: Reads::default(),
+        }
+    }
+
     /// Whether `other` holds the same drop-glue memo: a replayed declarations' check left what
     /// a cold one leaves.
     #[cfg(any(test, debug_assertions))]
@@ -335,7 +406,7 @@ impl<'p> View<'p> {
         for (unit, r) in summaries {
             let now = self.instance_of(unit).and_then(|id| self.summary(id));
             let same = match now {
-                Some(s) => r.published && (Arc::ptr_eq(s, &r.summary) || s.identical(&r.summary)),
+                Some(s) => r.sees(s),
                 None => !r.published,
             };
             if !same {
@@ -452,11 +523,11 @@ mod tests {
         let mut v = View::default();
         let main = v.new_instance(Unit::Fn("main"));
         for (u, want) in [(Unit::Fn("a"), 1), (Unit::Fn("b"), 2)] {
-            let Err(id) = v.read(u, true) else {
+            let Err(id) = v.read(u, true, Part::Whole) else {
                 panic!("nothing is published")
             };
             assert_eq!(id, want);
-            v.read_top(u, id, true, optimistic(&idx, &[], Vec::new()));
+            v.read_top(u, id, true, Part::Whole, optimistic(&idx, &[], Vec::new()));
         }
         let ids = [Unit::Fn("main"), Unit::Fn("a"), Unit::Fn("b")].map(|u| v.id(u));
         assert_eq!(ids, [main, 1, 2]);

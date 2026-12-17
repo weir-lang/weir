@@ -530,8 +530,8 @@ pub fn targets_mut(t: &mut Terminator, mut f: impl FnMut(&mut BlockId)) {
 }
 
 /// `f` without the blocks neither its entry nor a resumption of its frame reaches, the rest
-/// renumbered in order (the entry stays `bb0`).
-pub fn remove_unreached(f: &mut MirFn) {
+/// renumbered in order (the entry stays `bb0`); per block it had, whether it kept it.
+pub fn remove_unreached(f: &mut MirFn) -> Vec<bool> {
     let n = f.blocks.len();
     let mut reached = vec![false; n];
     let mut stack = vec![BlockId(0)];
@@ -551,7 +551,7 @@ pub fn remove_unreached(f: &mut MirFn) {
         }
     }
     if reached.iter().all(|&r| r) {
-        return;
+        return reached;
     }
     let mut new_id = vec![u32::MAX; n];
     let mut next = 0;
@@ -563,7 +563,7 @@ pub fn remove_unreached(f: &mut MirFn) {
     }
     let map = |b: &mut BlockId| b.0 = new_id[b.0 as usize];
     let blocks = std::mem::take(&mut f.blocks);
-    for (mut b, r) in blocks.into_iter().zip(reached) {
+    for (mut b, &r) in blocks.into_iter().zip(&reached) {
         if r {
             targets_mut(&mut b.term, map);
             f.blocks.push(b);
@@ -574,6 +574,7 @@ pub fn remove_unreached(f: &mut MirFn) {
             map(r);
         }
     }
+    reached
 }
 
 /// Per local of `f`, the block it is a temporary of: every access to it is in that block, the

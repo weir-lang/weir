@@ -271,6 +271,7 @@ impl<'p> Checker<'p> {
         if let Some(g) = self.view.glue(&s.name) {
             return g.unwrap_or_default();
         }
+        self.note_quiet(super::handlers::QuietRead::GlueStart(&s.name));
         self.view.glue_start(&s.name);
         let kept = super::facts::kept_tparams(&self.idx, &d.caps, &s.tparams);
         let glue_scope = UnitScope::glue_scope(s, d, &kept);

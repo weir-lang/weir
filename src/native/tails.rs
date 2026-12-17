@@ -7,10 +7,9 @@
 //! the same statements with the same successors are merged, bottom up. Runs after the unwind
 //! pass, on every function but step functions, whose blocks their frames' states name.
 
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
-use std::fmt::Write as _;
 
+use crate::fxhash::FxMap;
 use crate::native::mir::{
     BasicBlock, BlockId, LocalId, MirFn, MirTy, Operand, Place, Rvalue, Stmt, Terminator,
 };
@@ -151,66 +150,88 @@ fn hoist_moves(f: &mut MirFn) {
 /// Shares the code of `f`'s blocks, to a fixpoint: blocks that run the same statements into the
 /// same successors merge, and two blocks that end alike before the same terminator give up
 /// that tail to one block both jump to (a `?` exit's first `destroy` shares the tail of a later
-/// exit's ladder). Each round merges or splits a block, or ends the walk.
+/// exit's ladder). Each round merges or splits a block, or ends the walk. Each statement's
+/// shape is taken once: a round moves statements between blocks and retargets terminators,
+/// and `bodies` follows its blocks.
 fn merge_blocks(f: &mut MirFn) {
+    let mut kinds = Kinds::default();
+    let mut bodies: Vec<Body> = f.blocks.iter().map(|b| kinds.body(b)).collect();
+    let goto = kinds.term(&Terminator::Goto(BlockId(0)));
     for _ in 0..=f.blocks.len() {
-        if !(merge_equal(f) | split_tails(f)) {
+        if !(merge_equal(f, &mut bodies) | split_tails(f, &mut bodies, &goto)) {
             break;
         }
     }
 }
 
-/// A statement or terminator as the merge compares it: the derived `Debug` text of a copy with
-/// each local and block set to 0, which states every other field, and the locals the copy's
-/// fields held, in `stmt_locals_mut`'s order.
-#[derive(PartialEq, Eq, Hash)]
+/// A statement or terminator as the merge compares it: the kind of its copy with each local and
+/// block set to 0 (`Kinds`), and the locals the copy's fields held, in `stmt_locals_mut`'s
+/// order. A terminator's shape does not change when it is retargeted.
+#[derive(Clone, PartialEq, Eq, Hash)]
 struct Shape {
-    text: String,
+    kind: u32,
     locals: Vec<u32>,
 }
 
-fn stmt_shape(s: &Stmt) -> Shape {
-    let mut s = s.clone();
-    let mut locals = Vec::new();
-    stmt_locals_mut(&mut s, &mut |l| {
-        locals.push(std::mem::replace(l, LocalId(0)).0)
-    });
-    Shape {
-        text: format!("{s:?}"),
-        locals,
+/// The kinds of a function's statements and terminators: each distinct copy with its locals and
+/// blocks set to 0, numbered as first met, statements and terminators in one numbering. The maps
+/// compare copies whole by their derived `Eq`, which states every field (a float by its bits),
+/// so one number is one copy: no two copies share one by a hash.
+#[derive(Default)]
+struct Kinds {
+    stmts: FxMap<Stmt, u32>,
+    terms: FxMap<Terminator, u32>,
+}
+
+impl Kinds {
+    fn next(&self) -> u32 {
+        u32::try_from(self.stmts.len() + self.terms.len()).expect("kind count")
+    }
+
+    fn stmt(&mut self, s: &Stmt) -> Shape {
+        let mut s = s.clone();
+        let mut locals = Vec::new();
+        stmt_locals_mut(&mut s, &mut |l| {
+            locals.push(std::mem::replace(l, LocalId(0)).0)
+        });
+        let next = self.next();
+        Shape {
+            kind: *self.stmts.entry(s).or_insert(next),
+            locals,
+        }
+    }
+
+    fn term(&mut self, t: &Terminator) -> Shape {
+        let mut t = t.clone();
+        let mut locals = Vec::new();
+        term_locals_mut(&mut t, &mut |l| {
+            locals.push(std::mem::replace(l, LocalId(0)).0)
+        });
+        targets_mut(&mut t, |b| *b = BlockId(0));
+        let next = self.next();
+        Shape {
+            kind: *self.terms.entry(t).or_insert(next),
+            locals,
+        }
+    }
+
+    /// Block `b` as the merge compares it: each statement's shape but source positions', with
+    /// its index in the block, and its terminator's.
+    fn body(&mut self, b: &BasicBlock) -> Body {
+        Body {
+            stmts: (b.stmts.iter().enumerate())
+                .filter(|(_, s)| !matches!(s, Stmt::Loc(_)))
+                .map(|(i, s)| (i, self.stmt(s)))
+                .collect(),
+            term: self.term(&b.term),
+        }
     }
 }
 
-fn term_shape(t: &Terminator) -> Shape {
-    let mut t = t.clone();
-    let mut locals = Vec::new();
-    term_locals_mut(&mut t, &mut |l| {
-        locals.push(std::mem::replace(l, LocalId(0)).0)
-    });
-    targets_mut(&mut t, |b| *b = BlockId(0));
-    Shape {
-        text: format!("{t:?}"),
-        locals,
-    }
-}
-
-/// A block as the merge compares it: each statement's shape but source positions', with its
-/// index in the block, and its terminator's.
+/// A block as the merge compares it (`Kinds::body`).
 struct Body {
     stmts: Vec<(usize, Shape)>,
     term: Shape,
-}
-
-fn bodies(f: &MirFn) -> Vec<Body> {
-    (f.blocks.iter())
-        .map(|b| Body {
-            stmts: (b.stmts.iter().enumerate())
-                .filter(|(_, s)| !matches!(s, Stmt::Loc(_)))
-                .map(|(i, s)| (i, stmt_shape(s)))
-                .collect(),
-            term: term_shape(&b.term),
-        })
-        .collect()
 }
 
 /// Merges the blocks that run the same statements on the same locals into the same successors,
@@ -218,33 +239,29 @@ fn bodies(f: &MirFn) -> Vec<Body> {
 /// the same, which the next round merges). Two blocks agree up to renaming their temporaries
 /// (`block_temps`), each named by its first appearance. Source positions are not compared, so
 /// a merged block keeps the first copy's.
-fn merge_equal(f: &mut MirFn) -> bool {
+fn merge_equal(f: &mut MirFn, bodies: &mut Vec<Body>) -> bool {
     let temps = block_temps(f);
-    let mut ids: HashMap<String, u32> = HashMap::new();
-    let keys: Vec<u32> = (bodies(f).into_iter().enumerate())
-        .map(|(bi, body)| {
-            let mut renamed: HashMap<u32, usize> = HashMap::new();
-            let mut key = String::new();
-            for sh in body.stmts.iter().map(|(_, s)| s).chain([&body.term]) {
-                key.push_str(&sh.text);
-                for &l in &sh.locals {
-                    if temps[l as usize] == Some(bi as u32) {
-                        let k = renamed.len();
-                        let _ = write!(key, " t{}", renamed.entry(l).or_insert(k));
-                    } else {
-                        let _ = write!(key, " l{l}");
-                    }
-                }
-                key.push('\n');
-            }
-            let next = ids.len() as u32;
-            *ids.entry(key).or_insert(next)
-        })
-        .collect();
     let mut into: Vec<Option<BlockId>> = vec![None; f.blocks.len()];
-    let mut seen: HashMap<(u32, Vec<BlockId>), BlockId> = HashMap::new();
-    for (b, block) in f.blocks.iter().enumerate() {
-        match seen.entry((keys[b], successors(&block.term))) {
+    let mut seen: FxMap<(Vec<u64>, Vec<BlockId>), BlockId> = FxMap::default();
+    let mut renamed: FxMap<u32, u64> = FxMap::default();
+    for (b, (block, body)) in f.blocks.iter().zip(bodies.iter()).enumerate() {
+        // Each shape's kind, then each of its locals: a temporary of the block by its first
+        // appearance, above any local's number, another by its number. A kind fixes how many
+        // locals follow it, so equal keys are blocks of equal shapes.
+        renamed.clear();
+        let mut key = Vec::new();
+        for sh in body.stmts.iter().map(|(_, s)| s).chain([&body.term]) {
+            key.push(u64::from(sh.kind));
+            for &l in &sh.locals {
+                key.push(if temps[l as usize] == Some(b as u32) {
+                    let k = renamed.len() as u64;
+                    (1 << 32) | *renamed.entry(l).or_insert(k)
+                } else {
+                    u64::from(l)
+                });
+            }
+        }
+        match seen.entry((key, successors(&block.term))) {
             Entry::Occupied(e) => into[b] = Some(*e.get()),
             Entry::Vacant(e) => {
                 e.insert(BlockId(b as u32));
@@ -254,20 +271,20 @@ fn merge_equal(f: &mut MirFn) -> bool {
     for b in &mut f.blocks {
         targets_mut(&mut b.term, |t| *t = into[t.0 as usize].unwrap_or(*t));
     }
-    remove_unreached(f);
+    let mut kept = remove_unreached(f).into_iter();
+    bodies.retain(|_| kept.next().expect("a block per body"));
     into.iter().any(Option::is_some)
 }
 
 /// For each two blocks with the same terminator into the same successors whose statements end
 /// alike (`common_tail`), a block runs that tail once and both jump to it: the one that is all
 /// tail serves as it, else a new block holds the second's. A block takes part in one split a
-/// call; whether any did.
-fn split_tails(f: &mut MirFn) -> bool {
+/// call; whether any did. `goto` is a `Goto`'s shape.
+fn split_tails(f: &mut MirFn, bodies: &mut Vec<Body>, goto: &Shape) -> bool {
     let temps = block_temps(f);
-    let bodies = bodies(f);
     // The blocks by terminator and successors, in block order, so the IR is reproducible.
     let mut groups: Vec<Vec<usize>> = Vec::new();
-    let mut group_of: HashMap<(&Shape, Vec<BlockId>), usize> = HashMap::new();
+    let mut group_of: FxMap<(&Shape, Vec<BlockId>), usize> = FxMap::default();
     for (bi, b) in f.blocks.iter().enumerate() {
         let g = *group_of
             .entry((&bodies[bi].term, successors(&b.term)))
@@ -291,25 +308,33 @@ fn split_tails(f: &mut MirFn) -> bool {
         }
     }
     for &(a, b, n) in &plan {
-        // Where block `x`'s tail of `n` statements starts.
+        // Where block `x`'s tail of `n` statements starts, among its shapes and in the block;
+        // the block is all tail when the first.
         let at = |x: usize| {
-            let (i, _) = (bodies[x].stmts.iter().rev().take(n).next_back()).expect("a tail");
-            *i
+            let k = bodies[x].stmts.len() - n;
+            (k, bodies[x].stmts[k].0)
         };
-        let whole = |x: usize| bodies[x].stmts.len() == n;
-        let (keep, give) = match (whole(a), whole(b)) {
-            (_, true) => (b, a),
-            (true, false) => (a, b),
+        let (at_a, at_b) = (at(a), at(b));
+        let (keep, give, (k, i)) = match (at_a.0 == 0, at_b.0 == 0) {
+            (_, true) => (b, a, at_a),
+            (true, false) => (a, b, at_b),
             (false, false) => {
-                let tail = f.blocks[b].stmts.split_off(at(b));
+                let tail = f.blocks[b].stmts.split_off(at_b.1);
                 let s = BlockId(u32::try_from(f.blocks.len()).expect("block count"));
                 let term = std::mem::replace(&mut f.blocks[b].term, Terminator::Goto(s));
                 f.blocks.push(BasicBlock { stmts: tail, term });
-                (s.0 as usize, a)
+                let stmts = (bodies[b].stmts.split_off(at_b.0).into_iter())
+                    .map(|(j, sh)| (j - at_b.1, sh))
+                    .collect();
+                let term = std::mem::replace(&mut bodies[b].term, goto.clone());
+                bodies.push(Body { stmts, term });
+                (s.0 as usize, a, at_a)
             }
         };
-        f.blocks[give].stmts.truncate(at(give));
+        f.blocks[give].stmts.truncate(i);
         f.blocks[give].term = Terminator::Goto(BlockId(keep as u32));
+        bodies[give].stmts.truncate(k);
+        bodies[give].term = goto.clone();
     }
     !plan.is_empty()
 }
@@ -349,10 +374,11 @@ fn pairing(
     [a, b]: [usize; 2],
     temps: &[Option<u32>],
 ) -> Option<Vec<(u32, u32)>> {
-    let mut ab: HashMap<u32, u32> = HashMap::new();
-    let mut ba: HashMap<u32, u32> = HashMap::new();
+    let mut ab: FxMap<u32, u32> = FxMap::default();
+    let mut ba: FxMap<u32, u32> = FxMap::default();
     for ((_, x), (_, y)) in sa.iter().rev().zip(sb.iter().rev()).take(n) {
-        if (&x.text, x.locals.len()) != (&y.text, y.locals.len()) {
+        // One kind holds one number of locals.
+        if x.kind != y.kind {
             return None;
         }
         for (&p, &q) in x.locals.iter().zip(&y.locals) {

@@ -258,6 +258,98 @@ fn a_package_program_runs_from_its_kept_check() {
     runs_from_its_kept_check(&app.join("main.weir"), &dir.join("cache"));
 }
 
+#[test]
+fn a_checked_edit_invalidates_its_callers_and_keeps_the_old_branch() {
+    let dir = Scratch::new("cli-kept-edit");
+    let cache = dir.join("cache");
+    let bin = Path::new(env!("CARGO_BIN_EXE_weir"));
+    let check = |body: &str| {
+        let src = format!("fn value() -> Int {{ {body} }}\nfn main() -> Int {{ value() }}\n");
+        std::fs::write(dir.join("main.weir"), src).unwrap();
+        kept_run(bin, dir.path(), &cache, &["check", "main.weir"])
+    };
+    let first = check("1");
+    assert_eq!(first, (0, "ok\n".to_owned(), String::new()));
+    assert_eq!(entries(&cache).len(), 1);
+    assert_eq!(check("false").0, 1);
+    assert_eq!(check("2"), first);
+    assert_eq!(check("1"), first);
+    assert_eq!(entries(&cache).len(), 2);
+    let (code, _, err) = kept_run(
+        bin,
+        dir.path(),
+        &cache,
+        &["check", "--explain", "2", "main.weir"],
+    );
+    assert_eq!(code, 0, "{err}");
+}
+
+/// An intact artifact for another invocation is a miss, not just a file with a good checksum.
+#[test]
+fn kept_llvm_separates_modes_and_replays_notes_to_a_new_destination() {
+    let dir = Scratch::new("cli-kept-llvm");
+    let cache = dir.join("cache");
+    let bin = Path::new(env!("CARGO_BIN_EXE_weir"));
+    let path = dir.join("main.w");
+    let src = "fn main() -> Int {\n    let f = |x: Int| -> Int { x +% 1 };\n    f(1)\n}\n";
+    std::fs::write(&path, src).unwrap();
+    let run = |args: &[&str]| kept_run(bin, dir.path(), &cache, args);
+    let artifacts = || {
+        std::fs::read_dir(cache.join("weir"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| {
+                p.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("llvm-")
+            })
+            .collect::<Vec<_>>()
+    };
+    let opts = ["build", "--emit-llvm", "-O", "--instances", "main.w"];
+    let first = run(&opts);
+    assert_eq!(first.0, 0, "{}", first.2);
+    assert!(first.1.contains(" alwaysinline ") && first.2.contains("instances:"));
+    let file = artifacts().pop().unwrap();
+    let (code, stdout, stderr) = run(&[&opts[..], &["-o", "copy.ll"]].concat());
+    assert_eq!((code, stdout, stderr), (0, String::new(), first.2.clone()));
+    assert_eq!(
+        std::fs::read_to_string(dir.join("copy.ll")).unwrap(),
+        first.1
+    );
+    assert_eq!(run(&[&opts[..], &["-o", "."]].concat()).0, 7);
+    let plain = run(&["build", "--emit-llvm", "main.w"]);
+    assert_eq!(plain.0, 0, "{}", plain.2);
+    assert!(!plain.1.contains(" alwaysinline ") && plain.2.is_empty());
+    let other = artifacts().into_iter().find(|p| *p != file).unwrap();
+    std::fs::copy(other, &file).unwrap();
+    assert_eq!(run(&opts), first);
+    std::fs::write(file, b"torn").unwrap();
+    assert_eq!(run(&opts), first);
+    std::fs::write(path, src.replace("f(1)", "f(2)")).unwrap();
+    let edited = run(&opts);
+    assert_eq!(edited.0, 0, "{}", edited.2);
+    assert_ne!(edited.1, first.1);
+}
+
+/// A kept interpreter check must carry the owner brand that only native lowering reads.
+#[test]
+fn build_after_run_preserves_a_borrowed_owners_brand() {
+    let dir = Scratch::new("cli-kept-owner");
+    let cache = dir.join("cache");
+    let bin = Path::new(env!("CARGO_BIN_EXE_weir"));
+    let src = "fn main[al: Alloc]() -> Int {\n    let a = arena[al]();\n    let m = &mut a;\n    let r: Ref[m] Int = alloc_ref(*m, 5);\n    *r\n}\n";
+    std::fs::write(dir.join("main.w"), src).unwrap();
+    let run = |args: &[&str]| kept_run(bin, dir.path(), &cache, args);
+    let (code, out, err) = run(&["run", "main.w"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("value 5"));
+    let args = ["build", "--emit-llvm", "main.w"];
+    let warm = run(&args);
+    assert_eq!(warm.0, 0, "{}", warm.2);
+    assert_eq!(warm, kept_run(bin, dir.path(), &dir.join("cold"), &args));
+}
+
 /// A program a run or `weir test` refuses, or prints a warning for, keeps nothing: each run
 /// checks it again and prints the same.
 #[test]

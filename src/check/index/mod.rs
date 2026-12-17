@@ -712,6 +712,11 @@ impl<'p> Index<'p> {
         self.checked = true;
         self
     }
+    /// The literals table this index reads (`with_literals`): a kept test's key reads the run
+    /// facts in it (`cache::test_runs`).
+    pub(crate) fn literals(&self) -> &Literals {
+        &self.literals
+    }
     /// Whether a check accepted the program this index reads (`with_literals`).
     pub fn checked(&self) -> bool {
         self.checked

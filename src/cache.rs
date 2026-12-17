@@ -10,6 +10,7 @@
 )]
 
 pub(crate) mod checks;
+pub(crate) mod test_runs;
 
 use std::fs;
 use std::hash::{BuildHasher, DefaultHasher, Hash, Hasher, RandomState};
@@ -157,15 +158,15 @@ pub(crate) fn cache_dir(owner: Option<u32>) -> Result<PathBuf, Error> {
 pub(crate) fn cached(dir: &Path, unit: &str, key: &str) -> Option<PathBuf> {
     let idx = dir.join(format!("{unit}-{key}.ref"));
     let sum = fs::read_to_string(&idx).ok()?;
-    let sum = sum.trim();
-    if sum.len() != 16 || !sum.bytes().all(|b| b.is_ascii_hexdigit()) {
+    let sum = sum.strip_prefix(key)?.strip_prefix(':')?;
+    if sum.len() != 64 || !sum.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     let obj = dir.join(format!("{unit}-{sum}.o"));
     let mut f = fs::File::open(&obj).ok()?;
     let mut bytes = Vec::new();
     f.read_to_end(&mut bytes).ok()?;
-    if content_hash(&bytes) != sum {
+    if object_hash(key, &bytes) != sum {
         return None;
     }
     let now = SystemTime::now();
@@ -186,13 +187,21 @@ pub(crate) fn store(
     built: &Path,
 ) -> Result<PathBuf, Error> {
     let bytes = fs::read(built).map_err(|e| io_err("cannot read", built, e))?;
-    let sum = content_hash(&bytes);
+    let sum = object_hash(key, &bytes);
     let obj = dir.join(format!("{unit}-{sum}.o"));
-    fs::rename(built, &obj).map_err(|e| io_err("cannot move the runtime object to", &obj, e))?;
-    let part = tmp.write(&format!("{unit}.ref"), sum.as_bytes())?;
+    fs::rename(built, &obj).map_err(|e| io_err("cannot move the object to", &obj, e))?;
+    let part = tmp.write(&format!("{unit}.ref"), format!("{key}:{sum}").as_bytes())?;
     let idx = dir.join(format!("{unit}-{key}.ref"));
     fs::rename(&part, &idx).map_err(|e| io_err("cannot write", &idx, e))?;
     Ok(obj)
+}
+
+/// A valid object for another input is not a hit, even if its index was copied intact.
+fn object_hash(key: &str, bytes: &[u8]) -> String {
+    let mut h = crate::sha256::Sha256::default();
+    h.update(key.as_bytes());
+    h.update(bytes);
+    h.hex()
 }
 
 /// The name `cached_std` gives its copies and their scratch directories.
@@ -328,16 +337,9 @@ fn stale_scratch(name: &str) -> Option<Kind> {
     (made && pid_ok && hex16(suffix)).then_some(Kind::Dir)
 }
 
-/// Whether `s` is 16 lowercase hex digits, as `content_hash` and `random` names write them.
+/// Whether `s` is 16 lowercase hex digits, as `std_copy` and `random` names write them.
 fn hex16(s: &str) -> bool {
     s.len() == 16 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-/// The 16 hex digits of a hash of `bytes`, naming a cached object by its content.
-fn content_hash(bytes: &[u8]) -> String {
-    let mut h = DefaultHasher::new();
-    bytes.hash(&mut h);
-    format!("{:016x}", h.finish())
 }
 
 /// A value other users cannot predict: a hash under this process's randomly keyed `RandomState`.

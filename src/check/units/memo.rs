@@ -21,6 +21,9 @@ use crate::print;
 use super::*;
 use view::{GlueRead, Reads, SummaryRead, View};
 
+// The CLI's per-user cache (`cache::checks`) writes and reads the certificates.
+pub(in crate::check) mod disk;
+
 /// A code unit by name: its identity across two programs. It prints as diagnostics name its
 /// body instance.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -272,6 +275,8 @@ pub(in crate::check) struct Reuse<'p> {
     /// The earlier run's declarations' check, when this run's program is its own filled with
     /// other values that no declaration reads (`refilled`).
     pub(in crate::check) decls: Option<Arc<DeclMemo>>,
+    /// The certificates of an earlier process's run this run may replay (`disk::Disk`).
+    pub(in crate::check) disk: Option<disk::Disk<'p>>,
 }
 
 impl<'p> Reuse<'p> {
@@ -888,7 +893,11 @@ fn changed<'p>(old: &'p Program, new: &'p Program) -> Option<Changed<'p>> {
             |d| named(d.span, &d.name),
             |a, b| {
                 paired.handlers.extend(a.zip(b));
-                let same = both(a, b, same_handler);
+                let same = both(a, b, |a, b| {
+                    same_handler(a, b)
+                        && (walk::canon_needs_check(a) == walk::canon_needs_check(b)
+                            || !new.canons.iter().any(|c| c.handler == b.name))
+                });
                 differ(a.map(ItemRef::Handler), b.map(ItemRef::Handler), same)
             },
         ),

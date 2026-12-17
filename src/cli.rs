@@ -7,6 +7,7 @@ use std::io::Write;
 use std::process::Output;
 
 use crate::Analysis;
+use crate::cache::{checks, test_runs};
 use crate::check::Index;
 use crate::coins::CoinPath;
 use crate::diagnostics::{self, Code, Diagnostic, Layout, PackageRule, Scope};
@@ -227,8 +228,7 @@ impl Command {
         }
     }
 
-    /// Whether the command runs the program it checks in the interpreter, which reads of the
-    /// check only what a kept one holds (`Analysis::load_kept`).
+    /// Whether the command needs only a clean verdict or the facts a kept check holds.
     pub fn keeps_check(&self) -> bool {
         matches!(
             self,
@@ -238,10 +238,9 @@ impl Command {
             } | Command::Explore {
                 gate: Gate::Checked,
                 ..
-            } | Command::Test {
-                runner: TestRunner::Run | TestRunner::Explore,
-                ..
-            }
+            } | Command::Test { .. }
+                | Command::Build { .. }
+                | Command::Check { explain: None }
         )
     }
 
@@ -506,22 +505,25 @@ fn command(
             Ok(())
         }
     };
-    let checked = |err: &mut dyn Write| refuse(diagnostics::reported(an, Scope::Check, &pkg), err);
+    let hit = kept.is_some();
+    let checked = |err: &mut dyn Write| {
+        if hit {
+            return refuse(diagnostics::reported_clean(an, &pkg), err);
+        }
+        let ds = diagnostics::reported(an, Scope::Check, &pkg);
+        if ds.is_empty() {
+            an.keep();
+        }
+        refuse(ds, err)
+    };
     // The elaboration's warnings, printed by a command that does not check the program.
     let warn = |err: &mut dyn Write| print(&diagnostics::collect(an, Scope::Elaboration), err);
     // The index a run of the program reads: once its check is clean (the check an earlier run
     // kept, or one kept for a later run when it reports nothing), or unchecked.
     let index = |gate: Gate, err: &mut dyn Write| match gate {
-        Gate::Checked => match kept {
-            Some(idx) => refuse(diagnostics::reported_clean(an, &pkg), err).map(|()| idx),
-            None => {
-                let ds = diagnostics::reported(an, Scope::Check, &pkg);
-                if ds.is_empty() {
-                    an.keep();
-                }
-                refuse(ds, err).map(|()| an.accepted().expect("accepted"))
-            }
-        },
+        Gate::Checked => {
+            checked(err).map(|()| kept.unwrap_or_else(|| an.accepted().expect("accepted")))
+        }
         Gate::Unchecked if pkg.is_empty() => {
             warn(err);
             Ok(an.unchecked_index().expect("parsed"))
@@ -729,6 +731,11 @@ fn command(
             let reports = Reports {
                 instances: *instances,
                 cost: *cost,
+                load: if manifest.is_none() {
+                    an.kept_key()
+                } else {
+                    None
+                },
             };
             if *emit_llvm {
                 return Ok(emit(
@@ -873,9 +880,21 @@ fn test(
         }),
         TestRunner::Run | TestRunner::Explore => {
             let explore = runner == TestRunner::Explore;
+            // Kept outcomes of an accepted program's runs, never of explorations.
+            let memo = match (explore, &around) {
+                (false, None) => test_runs::Memo::new(idx, limits, an.kept_key()),
+                _ => None,
+            };
             run_tests(tested, chosen, out, err, |name, path, _| {
                 Ok(interpreted_test(
-                    idx, name, path, explore, budget, limits, sources,
+                    idx,
+                    name,
+                    path,
+                    explore,
+                    budget,
+                    limits,
+                    sources,
+                    memo.as_ref(),
                 ))
             })
         }
@@ -1296,8 +1315,36 @@ fn blocked(around: &Around<'_>, b: Blocked, sources: &SourceMap) -> String {
     }
 }
 
+/// How a kept run ended, from a test's end; `None` for an end no run has.
+fn kept_end(end: TestEnd) -> Option<test_runs::End> {
+    Some(match end {
+        TestEnd::Passed => test_runs::End::Passed,
+        TestEnd::Inconclusive => test_runs::End::Inconclusive,
+        TestEnd::Failed => test_runs::End::Failed,
+        TestEnd::Violation(Exit::Violation) => test_runs::End::Violation,
+        TestEnd::Violation(Exit::IllFormed) => test_runs::End::IllFormed,
+        TestEnd::Violation(_) | TestEnd::Refused => return None,
+    })
+}
+
+/// A test's end, from how its kept run ended.
+fn test_end(end: test_runs::End) -> TestEnd {
+    match end {
+        test_runs::End::Passed => TestEnd::Passed,
+        test_runs::End::Inconclusive => TestEnd::Inconclusive,
+        test_runs::End::Failed => TestEnd::Failed,
+        test_runs::End::Violation => TestEnd::Violation(Exit::Violation),
+        test_runs::End::IllFormed => TestEnd::Violation(Exit::IllFormed),
+    }
+}
+
 /// Runs (or explores) test `name` on the interpreter as the entry of its own run, `coins` its
-/// first choices.
+/// first choices. A run `memo` keeps is read back instead (under debug assertions, run aside
+/// and compared), else kept once it ends.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one test's run and where it is kept"
+)]
 fn interpreted_test(
     idx: &Index<'_>,
     name: &str,
@@ -1306,17 +1353,38 @@ fn interpreted_test(
     budget: ExploreBudget,
     limits: Limits,
     sources: &SourceMap,
+    memo: Option<&test_runs::Memo<'_, '_>>,
 ) -> TestRun {
     if explore {
         let ex = interp::explore(idx, name, limits, budget, Reduction::None, None);
         let text = sources.show(&ex).to_string();
-        (TestEnd::of_exploration(&ex), text, Some(ex.paths))
-    } else {
-        let r = interp::run_path(idx, name, limits, Forced::Path(coins), None).0;
-        let ran = interp::Compiled(&r, Some("weir test --native"));
-        let text = sources.show(&ran).to_string();
-        (TestEnd::of_run(&r), text, None)
+        return (TestEnd::of_exploration(&ex), text, Some(ex.paths));
     }
+    let key = memo.and_then(|m| Some((m, m.key(name, coins)?)));
+    let kept = key.as_ref().and_then(|(m, k)| m.kept(k));
+    if let Some(k) = &kept
+        && !cfg!(debug_assertions)
+    {
+        return (test_end(k.end), k.text.clone(), None);
+    }
+    let r = interp::run_path(idx, name, limits, Forced::Path(coins), None).0;
+    let ran = interp::Compiled(&r, Some("weir test --native"));
+    let text = sources.show(&ran).to_string();
+    let end = TestEnd::of_run(&r);
+    match (kept, key, kept_end(end)) {
+        (Some(k), _, ended) => {
+            let shown = (ended != Some(test_runs::End::Passed)).then_some(text.as_str());
+            let read = (k.end != test_runs::End::Passed).then_some(k.text.as_str());
+            assert_eq!(
+                (Some(k.end), read),
+                (ended, shown),
+                "the kept run of test `{name}` differs from its run"
+            );
+        }
+        (None, Some((m, k)), Some(ended)) => m.keep(&k, ended, &text),
+        (None, _, _) => {}
+    }
+    (end, text, None)
 }
 
 /// `weir test --native`: builds test `name` as a native binary's entry (`-O0`) and runs it once,
@@ -1678,9 +1746,10 @@ fn interface_blame(
 /// What `weir build` reports beside what it builds: every item's instance count
 /// (`--instances`) and what each instance costs (`--cost-report`).
 #[derive(Clone, Copy)]
-struct Reports {
+struct Reports<'a> {
     instances: bool,
     cost: Option<CostFormat>,
+    load: Option<&'a checks::Key>,
 }
 
 /// `weir build --emit-llvm`: the program's LLVM IR, to `path` or `out`; the cost report, when
@@ -1688,33 +1757,51 @@ struct Reports {
 fn emit(
     prog: &Index<'_>,
     opts: BuildOpts<'_>,
-    reports: Reports,
+    reports: Reports<'_>,
     path: Option<&str>,
     sources: &SourceMap,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Exit {
-    let locations = opts.locations(sources);
-    let emit = EmitOpts::for_build(opts, sources, crate::native::Isa::default(), locations);
-    let (ir, cost) = match crate::native::emit_llvm(prog, emit) {
-        Ok(e) => {
-            report_demoted(&e.demoted, sources, err);
-            report_instances(&e.instances, reports.instances, err);
-            report_confine(opts, e.authority, err);
-            (e.ir, e.cost)
-        }
-        Err(reason) => return toolchain(BuildError::OutsideSlice(reason), sources, err),
-    };
-    match path {
-        Some(p) => {
+    use checks::build::{Entry, Product};
+    let entry = opts.artifact(reports.load, reports.instances, Product::Llvm);
+    let mut write_ir = |ir: &[u8], notes: &[u8]| {
+        let _ = err.write_all(notes);
+        if let Some(p) = path {
             if let Err(e) = std::fs::write(p, ir) {
                 let _ = writeln!(err, "{p}: {e}");
                 return Exit::Toolchain;
             }
+        } else {
+            let _ = out.write_all(ir);
         }
-        None => drop(write!(out, "{ir}")),
+        Exit::Ok
+    };
+    if let Some((ir, notes)) = entry.as_ref().and_then(Entry::get) {
+        return write_ir(&ir, &notes);
     }
-    report_cost(cost.as_ref(), reports.cost, out);
+    let emit = EmitOpts::for_build(
+        opts,
+        sources,
+        crate::native::Isa::default(),
+        opts.locations(sources),
+    );
+    let e = match crate::native::emit_llvm(prog, emit) {
+        Ok(e) => e,
+        Err(reason) => return toolchain(BuildError::OutsideSlice(reason), sources, err),
+    };
+    let mut notes = Vec::new();
+    report_demoted(&e.demoted, sources, &mut notes);
+    report_instances(&e.instances, reports.instances, &mut notes);
+    report_confine(opts, e.authority, &mut notes);
+    let status = write_ir(e.ir.as_bytes(), &notes);
+    if status != Exit::Ok {
+        return status;
+    }
+    if let Some(entry) = entry {
+        entry.keep(e.ir.into_bytes(), &notes);
+    }
+    report_cost(e.cost.as_ref(), reports.cost, out);
     Exit::Ok
 }
 
@@ -1736,30 +1823,51 @@ fn report_cost(
 fn build(
     prog: &Index<'_>,
     opts: BuildOpts<'_>,
-    reports: Reports,
+    reports: Reports<'_>,
     path: Option<&str>,
     manifest: Option<(&str, &About<'_>)>,
     sources: &SourceMap,
     (out, err): (&mut dyn Write, &mut dyn Write),
 ) -> Exit {
     let path = std::path::Path::new(path.unwrap_or("a.out"));
-    match crate::native::build_executable(prog, sources, path, opts) {
-        Ok(built) => {
+    let job = match crate::native::Build::new(opts) {
+        Ok(job) => job,
+        Err(e) => return toolchain(e, sources, err),
+    };
+    let entry = job.entry(reports.load, reports.instances);
+    if let Some((keys, notes)) = entry.as_ref().and_then(checks::build::Entry::get) {
+        match job.relink(&keys, path) {
+            Ok(Some(log)) => {
+                let _ = err.write_all(log.as_bytes());
+                let _ = err.write_all(&notes);
+                return Exit::Ok;
+            }
+            Ok(None) => {}
+            Err(e) => return toolchain(e, sources, err),
+        }
+    }
+    match job.build(prog, sources, path) {
+        Ok((built, keys)) => {
             // Remarks name Weir lines; clang's warnings name what it ignored.
             let _ = write!(err, "{}", built.clang);
+            let mut notes = Vec::new();
             for p in &built.pars {
                 if let Some(h) = &p.blocker {
                     let loc = sources.loc(p.span);
                     let _ = writeln!(
-                        err,
+                        notes,
                         "note: par at {}:{} runs on one thread: {h} is driven from several branches",
                         loc.line, loc.col
                     );
                 }
             }
-            report_demoted(&built.demoted, sources, err);
-            report_instances(&built.instances, reports.instances, err);
-            report_confine(opts, built.authority, err);
+            report_demoted(&built.demoted, sources, &mut notes);
+            report_instances(&built.instances, reports.instances, &mut notes);
+            report_confine(opts, built.authority, &mut notes);
+            let _ = err.write_all(&notes);
+            if let (Some(entry), Some(keys)) = (entry, keys) {
+                entry.keep(keys, &notes);
+            }
             report_cost(built.cost.as_ref(), reports.cost, out);
             let Some((at, about)) = manifest else {
                 return Exit::Ok;

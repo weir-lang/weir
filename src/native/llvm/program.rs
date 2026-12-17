@@ -19,7 +19,7 @@ impl<'a> Emitter<'a> {
                 text: Located::new(fns),
                 next: 0,
                 sub: None,
-                states: HashMap::new(),
+                states: FxMap::default(),
                 byval: vec![false; f.locals.len()],
                 slot: (0..f.locals.len() as u32).collect(),
             };
@@ -37,13 +37,35 @@ impl<'a> Emitter<'a> {
         fns = main.out;
         let mut claims = String::new();
         self.claim_helper(&mut claims);
-        let dead = dead_backings(prog, &fns, &spans, main_at);
-        if dead.iter().any(|&d| d) {
+        let backings = (prog.fns.iter()).any(|f| f.name.starts_with("w.backing."));
+        // Under debug locations each function keeps its subprogram, which names it, so the
+        // names are read only for backings to leave out.
+        let refs = (backings || self.meta.is_none())
+            .then(|| share::Refs::new(&fns, &spans, main_at, &self.fn_index));
+        let dead = match &refs {
+            Some(refs) if backings => dead_backings(prog, refs),
+            _ => vec![false; spans.len()],
+        };
+        let names: Vec<&str> = prog.fns.iter().map(|f| f.name.as_str()).collect();
+        let shared = match (&self.meta, &refs) {
+            (None, Some(refs)) => share::equal_fns(&names, &fns, &spans, refs, &dead),
+            _ => vec![None; spans.len()],
+        };
+        let any_shared = shared.iter().any(Option::is_some);
+        if any_shared || dead.iter().any(|&d| d) {
             let mut kept = String::with_capacity(fns.len());
-            for (span, _) in spans.iter().zip(&dead).filter(|(_, d)| !**d) {
-                kept.push_str(&fns[span.clone()]);
+            let bodies = (spans.iter().enumerate())
+                .filter(|&(i, _)| !dead[i] && shared[i].is_none())
+                .map(|(i, span)| (span.clone(), refs.as_ref().map(|r| &r.fns[i][..])))
+                .chain([(main_at..fns.len(), refs.as_ref().map(|r| &r.main[..]))]);
+            for (body, named) in bodies {
+                match named.filter(|_| any_shared) {
+                    Some(named) => {
+                        share::push_renamed(&mut kept, &fns, body, named, &names, &shared)
+                    }
+                    None => kept.push_str(&fns[body]),
+                }
             }
-            kept.push_str(&fns[main_at..]);
             fns = kept;
         }
 
@@ -464,51 +486,30 @@ fn inner_note(helpers: &BTreeSet<IrFn>) -> String {
 /// (`LowerCtx::backing_trampoline`, made wherever a frame might come from a user `Alloc`) that
 /// no emitted code names, and every function only such left-out code named (its `free` clause).
 /// Each function is `internal`, so one the module's text does not name is dead, as LLVM's
-/// `globaldce` finds at `-O`; leaving these out spares `-O0` compiling them. `fns` holds each
-/// function's text at `spans[i]` and `main`'s from `main_at` on.
-fn dead_backings(
-    prog: &MirProgram,
-    fns: &str,
-    spans: &[std::ops::Range<usize>],
-    main_at: usize,
-) -> Vec<bool> {
-    let mut dead = vec![false; spans.len()];
+/// `globaldce` finds at `-O`; leaving these out spares `-O0` compiling them. `names` are the
+/// functions each function's text and `main`'s name.
+fn dead_backings(prog: &MirProgram, names: &share::Refs) -> Vec<bool> {
+    let n = names.fns.len();
+    let mut dead = vec![false; n];
     let backing = |i: usize| prog.fns[i].name.starts_with("w.backing.");
-    if !(0..spans.len()).any(backing) {
-        return dead;
-    }
-    let index: HashMap<&str, usize> = (prog.fns.iter().enumerate())
-        .map(|(i, f)| (f.name.as_str(), i))
-        .collect();
-    // The functions `text` names (`@w.…`), each once. A `char` pattern searches by `memchr`.
-    let named = |text: &str| -> BTreeSet<usize> {
-        (text.match_indices('@'))
-            .filter_map(|(at, _)| {
-                let rest = text[at + 1..].strip_prefix("w.")?;
-                let end = (rest
-                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.')))
-                .unwrap_or(rest.len());
-                index.get(&text[at + 1..at + 3 + end]).copied()
-            })
-            .collect()
-    };
-    let mut refs: Vec<BTreeSet<usize>> = Vec::with_capacity(spans.len());
+    // The functions `text` names, each once.
+    let named =
+        |text: &[share::Named]| -> BTreeSet<usize> { text.iter().map(|r| r.func).collect() };
+    let mut refs: Vec<BTreeSet<usize>> = Vec::with_capacity(n);
     // How many functions other than itself, `main` counted, name each function.
-    let mut namers = vec![0usize; spans.len()];
-    for j in named(&fns[main_at..]) {
+    let mut namers = vec![0usize; n];
+    for j in named(&names.main) {
         namers[j] += 1;
     }
-    for (i, span) in spans.iter().enumerate() {
-        let mut r = named(&fns[span.clone()]);
+    for (i, text) in names.fns.iter().enumerate() {
+        let mut r = named(text);
         r.remove(&i);
         for &j in &r {
             namers[j] += 1;
         }
         refs.push(r);
     }
-    let mut work: Vec<usize> = (0..spans.len())
-        .filter(|&i| namers[i] == 0 && backing(i))
-        .collect();
+    let mut work: Vec<usize> = (0..n).filter(|&i| namers[i] == 0 && backing(i)).collect();
     while let Some(i) = work.pop() {
         dead[i] = true;
         for &j in &refs[i] {

@@ -90,7 +90,7 @@ fn probed<'p>(
         passes: BTreeMap::new(),
     });
     let (d, diags) =
-        Driver::check_program_cancellable(prog, Some(Box::new(probe)), None, None, watch)?;
+        Driver::check_program_cancellable(prog, Some(Box::new(probe)), None, None, None, watch)?;
     Some(d.explanation(line, diags))
 }
 

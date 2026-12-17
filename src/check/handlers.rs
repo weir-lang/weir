@@ -456,6 +456,55 @@ impl Clauses<'_> {
     }
 }
 
+/// Whether `clause_with_ty`'s probe of clause `cl` cannot fix the answer type, read from its
+/// syntax: its kind returns no value to the `with` (a `fallible` clause only its `abort`
+/// value), and nothing in it, closures included, is typed by the answer type: no `resume`'s
+/// value, `abort` value or task result (`task`, `task_in`).
+fn fixes_no_answer(cl: &Clause) -> bool {
+    let typed = |e: &Expr| match &e.kind {
+        ExprKind::Resume(..) | ExprKind::Abort(_) => true,
+        ExprKind::Call { callee, .. } => matches!(
+            Builtin::from_name(callee),
+            Some(Builtin::Task | Builtin::TaskIn)
+        ),
+        _ => false,
+    };
+    matches!(cl.kind, Kind::Tail | Kind::Terminal | Kind::Fallible)
+        && !walk::any_expr(&cl.body, typed)
+}
+
+/// The checker state before a silent clause check that a repeat may change again
+/// (`Checker::quiet_mark`).
+struct QuietMark<'p> {
+    uid: usize,
+    /// `Checker::quiet_sizes`.
+    sizes: [usize; 5],
+    /// In a debug build, the log of reads of a check around this one (`Checker::quiet_reads`).
+    #[cfg_attr(not(debug_assertions), allow(dead_code))]
+    outer: Option<Vec<QuietRead<'p>>>,
+}
+
+/// `clause_with_ty`'s silent check of a clause that `clause_precheck`'s check makes redundant
+/// (`fixes_no_answer`, `Checker::repeat_since`): the capability uids it would hand out, and in
+/// a debug build what the precheck's check read.
+struct Repeat<'p> {
+    uids: usize,
+    #[cfg_attr(not(debug_assertions), allow(dead_code))]
+    reads: Vec<QuietRead<'p>>,
+}
+
+/// A read of the driver's `View` a silent clause check makes, as a debug build logs it
+/// (`Checker::note_quiet`): a summary, a unit's code run unread, a divergence or frame-cycle
+/// answer, a drop body's glue computed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum QuietRead<'p> {
+    Summary(Unit<'p>, view::Part),
+    Reached(Unit<'p>),
+    Reach(Unit<'p>),
+    Cycle(Unit<'p>, Unit<'p>),
+    GlueStart(&'p str),
+}
+
 /// What checking a handler's `finally` tells (`Checker::check_finally`).
 struct FinallyCheck {
     /// Its effect, without edges to its own instance.
@@ -1956,7 +2005,7 @@ impl<'p> Checker<'p> {
         let owns = own_region.is_some();
         // The clauses are prechecked for the instance they belong to, before it exists.
         let uid = self.uid();
-        let mut pre = self.clause_precheck(&ctx, h, &cls, &sig, uid);
+        let (mut pre, repeats) = self.clause_precheck(&ctx, h, &cls, &sig, uid);
         // A clause handing out more than its op declares is the handler's error.
         for (at, msg) in std::mem::take(&mut pre.excess) {
             self.err(Rule::HandOut, at, msg);
@@ -2015,7 +2064,7 @@ impl<'p> Checker<'p> {
             resume_eff.migrate(iface(IfaceStep::ResumeNoMigrate));
             clause_resume.migrate(iface(IfaceStep::ResumePinned));
         }
-        if let Some((t, at)) = self.clause_with_ty(&ctx, h, &cls, &info) {
+        if let Some((t, at)) = self.clause_with_ty(&ctx, h, &cls, &info, &repeats) {
             hi.answer = Answer::Fixed(t, at);
         }
         let with_ty = hi.answer.ty();
@@ -3110,7 +3159,8 @@ impl<'p> Checker<'p> {
     }
 
     /// Before the body, checked silently: what the clauses of instance `uid` tell it
-    /// (`Precheck`).
+    /// (`Precheck`), and per clause whether `clause_with_ty` may stand in for its own silent
+    /// check of it (`Repeat`).
     fn clause_precheck(
         &mut self,
         ctx: &Ctx,
@@ -3118,7 +3168,7 @@ impl<'p> Checker<'p> {
         cls: &Clauses,
         sig: &CapSig,
         uid: usize,
-    ) -> Precheck {
+    ) -> (Precheck, Vec<Option<Repeat<'p>>>) {
         let args = self.handled_effect(h, &[]);
         let ops: Vec<Option<OpDecl>> = (h.clauses.iter())
             .map(|cl| self.op_subst(&h.effect, &args, &cl.op))
@@ -3128,10 +3178,15 @@ impl<'p> Checker<'p> {
         let mut other = OpResult::default();
         let mut puts = BTreeSet::new();
         let mut op_puts: BTreeMap<String, BTreeSet<Storage>> = BTreeMap::new();
+        let mut repeats = Vec::with_capacity(h.clauses.len());
         self.mute += 1;
         let muted: Vec<Option<ClauseCheck>> = (h.clauses.iter().zip(&ops))
             .map(|(cl, op)| {
-                let c = self.check_clause(ctx, h, cl, op.as_ref()?, cls, &Ty::Error, &none, None);
+                let op = op.as_ref()?;
+                let skippable = fixes_no_answer(cl) && self.trial.is_none();
+                let mark = skippable.then(|| self.quiet_mark());
+                let c = self.check_clause(ctx, h, cl, op, cls, &Ty::Error, &none, None);
+                repeats.push(mark.and_then(|m| self.repeat_since(m)));
                 other.join(c.out.handed.other);
                 puts.extend(c.puts.iter().cloned());
                 (op_puts.entry(cl.op.clone()).or_default()).extend(c.puts.iter().cloned());
@@ -3221,7 +3276,7 @@ impl<'p> Checker<'p> {
             .flatten()
             .cloned()
             .collect();
-        Precheck {
+        let pre = Precheck {
             pinned,
             results: std::sync::Arc::new(results),
             migrates,
@@ -3234,7 +3289,76 @@ impl<'p> Checker<'p> {
             pins,
             aborts,
             excess,
+        };
+        (pre, repeats)
+    }
+
+    /// The checker state a silent check of a clause changes that the same check run again
+    /// would change again (`Repeat`): the capability uids it hands out, the region identities
+    /// it makes, and the frame and abort holds it defers (`defer_frame_hold`,
+    /// `defer_abort_hold`), these two by size, since a check only adds to them. A debug build
+    /// starts logging what the check reads (`QuietRead`).
+    fn quiet_mark(&mut self) -> QuietMark<'p> {
+        QuietMark {
+            uid: self.next_uid,
+            sizes: self.quiet_sizes(),
+            #[cfg(debug_assertions)]
+            outer: self.quiet_reads.replace(Vec::new()),
+            #[cfg(not(debug_assertions))]
+            outer: None,
         }
+    }
+
+    /// `QuietMark::sizes`: region identity names made and their `name#n` counts summed, then
+    /// the entries and causes of `frame_holds` and of `abort_holds`, and glue computations.
+    fn quiet_sizes(&self) -> [usize; 5] {
+        let held = |n: usize, f: &Fact| n + 1 + f.iter().len();
+        [
+            self.region_names.len(),
+            self.region_names.values().sum(),
+            (self.frame_holds.iter().flatten()).fold(0, |n, (_, f)| held(n, f)),
+            (self.abort_holds.iter().flatten()).fold(0, |n, (_, f)| held(n, f)),
+            // A repeat hits the memo instead of allocating the ghost check's capability IDs.
+            self.view.glue_count(),
+        ]
+    }
+
+    /// The reads logged since `m` (`quiet_mark`), handed on to the log of a check around it.
+    #[cfg(debug_assertions)]
+    fn quiet_reads_since(&mut self, m: &mut QuietMark<'p>) -> Vec<QuietRead<'p>> {
+        let reads = std::mem::replace(&mut self.quiet_reads, m.outer.take()).unwrap_or_default();
+        if let Some(outer) = &mut self.quiet_reads {
+            outer.extend(reads.iter().copied());
+        }
+        reads
+    }
+
+    /// A debug build logs `r`, a read of `view`, while a silent clause check that
+    /// `clause_with_ty` may skip runs (`Checker::skip_repeat`).
+    #[inline]
+    pub(super) fn note_quiet(&mut self, r: QuietRead<'p>) {
+        #[cfg(debug_assertions)]
+        if let Some(log) = &mut self.quiet_reads {
+            log.push(r);
+        }
+        #[cfg(not(debug_assertions))]
+        let _ = r;
+    }
+
+    /// What a silent clause check begun at `m` (`quiet_mark`) leaves a repeat of it to do, if a
+    /// repeat may be skipped: none when the check made a region identity, which the repeat
+    /// would make under a new `name#n`, or added a frame or abort hold, whose fact may name a
+    /// capability uid the repeat would hand out anew.
+    #[cfg_attr(not(debug_assertions), allow(unused_mut))]
+    fn repeat_since(&mut self, mut m: QuietMark<'p>) -> Option<Repeat<'p>> {
+        #[cfg(debug_assertions)]
+        let reads = self.quiet_reads_since(&mut m);
+        #[cfg(not(debug_assertions))]
+        let reads = Vec::new();
+        (self.quiet_sizes() == m.sizes).then_some(Repeat {
+            uids: self.next_uid - m.uid,
+            reads,
+        })
     }
 
     /// R-HandOut clause 6: what clause `cl` may hand out (`got`) beyond what `op`'s
@@ -3282,12 +3406,18 @@ impl<'p> Checker<'p> {
     /// clause's `abort` value) or place `R` meets a concrete type (`resume k(v)`'s result
     /// returned as a `tail` clause's or used as another type), in clause order, then
     /// `finally`'s; `None` when `R` stays abstract (R-Clause's τ_R).
+    ///
+    /// A clause `repeats` gives (one per clause `clause_precheck` checked) is not checked
+    /// again: it fixes nothing, and its check would read only what the precheck's read, in
+    /// the same order, so it would create no instance and leave the checker as the precheck's
+    /// left it but for the uids it hands out, which are drawn here (`Repeat`).
     fn clause_with_ty(
         &mut self,
         ctx: &Ctx,
         h: &'p HandlerDecl,
         cls: &Clauses,
         info: &CapInfo,
+        repeats: &[Option<Repeat<'p>>],
     ) -> Option<(Ty, Span)> {
         let r = Ty::Answer(ANSWER_TOP);
         let none = Eff::default();
@@ -3295,10 +3425,17 @@ impl<'p> Checker<'p> {
         let saved = self.answer_hint.replace(None);
         let mut fixed = None;
         let args = self.handled_effect(h, &[]);
+        let mut repeats = repeats.iter();
         for cl in &h.clauses {
             let Some(op) = self.op_subst(&h.effect, &args, &cl.op) else {
                 continue;
             };
+            if let Some(Some(rep)) = repeats.next()
+                && self.trial.is_none()
+            {
+                self.skip_repeat(rep, (ctx, h, cl, &op, cls));
+                continue;
+            }
             let c = self.check_clause(ctx, h, cl, &op, cls, &r, &none, None);
             // A `fallible` clause's value resumes; only its `abort` value reaches the `with`.
             let ty = match cl.kind {
@@ -3322,6 +3459,51 @@ impl<'p> Checker<'p> {
         self.answer_hint = saved;
         self.mute -= 1;
         fixed
+    }
+
+    /// `clause_with_ty`'s check of clause `cl` that `rep` stands in for: the uids it would
+    /// hand out. A debug build runs the check too and holds it to what `rep` says: it fixes
+    /// no answer type, changes the state `quiet_mark` reads as the precheck's did, leaves a
+    /// trial's count alone and reads of `view` only what the precheck's check of `cl` read,
+    /// so that it is first to read nothing, the answer typed `R` there and `Ty::Error` here.
+    fn skip_repeat(
+        &mut self,
+        rep: &Repeat<'p>,
+        (ctx, h, cl, op, cls): (&Ctx, &HandlerDecl, &Clause, &OpDecl, &Clauses),
+    ) {
+        #[cfg(debug_assertions)]
+        {
+            let mut before = self.quiet_mark();
+            let (aborts, trial) = (self.abort_tys.len(), self.trial);
+            let c = self.check_clause(
+                ctx,
+                h,
+                cl,
+                op,
+                cls,
+                &Ty::Answer(ANSWER_TOP),
+                &Eff::default(),
+                None,
+            );
+            let reads = self.quiet_reads_since(&mut before);
+            let new = reads.iter().find(|r| !rep.reads.contains(r));
+            assert!(
+                c.abort_ty.is_none()
+                    && self.answer_hint == Some(None)
+                    && (self.abort_tys.len(), self.trial) == (aborts, trial)
+                    && self.quiet_sizes() == before.sizes
+                    && self.next_uid - before.uid == rep.uids
+                    && new.is_none(),
+                "clause `{}` of `{}`: its repeated silent check differs from its precheck (first new read: {new:?})",
+                cl.op,
+                h.name
+            );
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            let _ = (ctx, h, cl, op, cls);
+            self.next_uid += rep.uids;
+        }
     }
 
     /// Checks clause `cl` at a `with`. `own` is its effect without what the bodies it resumes

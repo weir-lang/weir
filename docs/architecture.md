@@ -19,9 +19,15 @@ First how a program flows through the compiler, then one table row per directory
 | 6b. Unwind shapes | `native::unwind::narrow` (src/native/unwind.rs), after step 6 | a call-graph fixpoint finds the functions that never return an unwind; their callers' checks fold away, and the ones no unseen caller reaches become plain (decision 10617) |
 | 6c. Shared exits | `native::tails::share` (src/native/tails.rs), after step 6b | exits that run the same code (`?` drop ladders, unwind guards) share one copy: values moved to the exit early, then blocks equal up to their temporaries merged (decision 10618) |
 | 7. LLVM IR | `native::llvm::emit` (src/native/llvm.rs), through `native::emit_llvm` | MIR → textual LLVM IR, with no fast-math flags, so no `-O` contracts an `fmul` and an `fadd` and floats give the interpreter's bits |
-| 8. Link | `native::build_executable` → `native::compile_llvm` (src/native/mod.rs) | IR + the C runtime (`rt.c`, `rt_dev.c`) → a binary, by the system `clang`, with libm only when the program calls it (`--as-needed`); the runtime's start pays for no facility the program has not used yet (docs/state-machines.md R-Start, bench/startup) |
+| 8. Link | `native::Build` → `native::compile_with` or `native/cgu.rs` | IR + the C runtime (`rt.c`, `rt_dev.c`) → a binary, by the system `clang`, with libm only when the program calls it (`--as-needed`). Large optimized programs without locations or instrumentation use parallel units with one owner per symbol and inline definitions in callers. The runtime's start pays for no facility the program has not used yet (docs/state-machines.md R-Start, bench/startup) |
 
 The checker of step 4 is the only borrow and effect checker: steps 5a to 8 read its results and decide nothing about acceptance.
+
+`src/check/embedded.rs` relocates the whole-std check's lowering facts (`src/stdlib/checked.txt`) by unit name and expression walk. The loader still elaborates the bodies a build needs, and a caller still reads the committed interface. The shortcut replaces only the repeat check of a declared embedded body reached without reading its summary, never a check of a user dependency or a summary read of a handler, private helper or drop body. `build.rs` fingerprints std, its interfaces and the prelude: stale sources disable the shortcut. Regenerate with `WEIR_BLESS=1 cargo test --release --lib checked_std_facts` after blessing std, then rebuild.
+
+`src/cache/checks.rs` retains a clean verdict and execution facts. On a miss `src/cache/checks/units.rs` loads candidate function checks for `src/check/units/memo/disk.rs`; the driver validates their reads against the current round. `src/cache/test_runs.rs` keys interpreted test results by their run reach. `src/native/llvm/share.rs` folds identical, non-address-taken definitions before partitioning; `--instances` counts specializations before sharing.
+
+`src/cache/checks/build.rs` keys the CLI's two native outputs by the whole load and build settings. A generic IR hit writes those bytes; a target-specific hit reopens the program objects in link order. Neither bypasses acceptance or reuses an executable. The native library entry points still lower their input directly.
 
 ## The compiler (`src/`)
 

@@ -10,10 +10,11 @@ work=$(mktemp -d "$here/target/rule30-test.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 fail() { echo "rule30_test: $*" >&2; echo "--- output:" >&2; cat "$work/out" >&2; exit 1; }
 
-# build.rs's second step reads src/stdlib/scan.rs and std/ beside it (decision 11110).
+# The std item index and the checked-facts fingerprint share the real build's inputs.
 mkdir -p "$work/crate/src/stdlib"
 cp "$here/build.rs" "$work/crate/build.rs"
 cp "$here/src/stdlib/scan.rs" "$work/crate/src/stdlib/scan.rs"
+cp "$here"/src/{prelude,stdlib,sha256}.rs "$work/crate/src/"
 ln -s "$here/std" "$work/crate/std"
 echo 'fn main() {}' >"$work/crate/src/main.rs"
 cat >"$work/crate/Cargo.toml" <<'EOF'
