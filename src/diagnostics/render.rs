@@ -119,16 +119,16 @@ fn predicates(head: &str) -> bool {
         .any(|w| !w.is_empty() && !NAMING.contains(&w))
 }
 
-/// The R-Edge and W-ExplicitDrop guards are not printed: each picks a cleanup policy, and the
-/// JSON and the editor list the alternatives.
-fn printed_fixes(d: &Diagnostic) -> &[Fix] {
-    match d.code {
-        Code::Check(Rule::Edge | Rule::ExplicitDrop) => &[],
-        _ => &d.fixes,
-    }
-}
-
 impl Diagnostic {
+    /// The fixes the text layouts print: the R-Edge and W-ExplicitDrop guards are not printed,
+    /// each picks a cleanup policy, and the JSON and the editor list the alternatives.
+    fn printed_fixes(&self) -> &[Fix] {
+        match self.code {
+            Code::Check(Rule::Edge | Rule::ExplicitDrop) => &[],
+            _ => &self.fixes,
+        }
+    }
+
     /// The `short` layout: `file:line:col: error[RULE]: message` (`warning[RULE]` for a
     /// warning), then each note on its line, `file:line:col: note: message`, then each fix,
     /// `file:line:col: help: title`, where its first edit goes.
@@ -144,7 +144,7 @@ impl Diagnostic {
         for n in &self.notes {
             text += &format!("\n{}: note: {}", at(&n.location), n.message);
         }
-        for f in printed_fixes(self) {
+        for f in self.printed_fixes() {
             let l = f.edits.first().map_or(&self.primary, |e| &e.location);
             text += &format!("\n{}: help: {}", at(l), f.title);
         }
@@ -229,7 +229,7 @@ impl<'s> Lines<'s> {
 
 /// The `human` layout of `d` onto `out`.
 fn human(d: &Diagnostic, lines: &mut Lines, out: &mut String) {
-    let fixes = printed_fixes(d);
+    let fixes = d.printed_fixes();
     let edits: Vec<Option<Edited>> = fixes.iter().map(|f| edited(f, lines.sm)).collect();
     let last = (d.notes.iter().map(|n| n.location.end_line))
         .chain(edits.iter().flatten().map(|e| e.at.line))
@@ -379,7 +379,7 @@ impl Gutter {
             }
         }
         let shown = lines.get(at, last).unwrap_or(&none);
-        let indent = shown.text.chars().take_while(|c| c.is_whitespace()).count();
+        let indent = shown.indent();
         let to = end.unwrap_or(usize::MAX);
         self.row(out, last, shown, indent.min(to), end, '^');
     }
@@ -404,8 +404,8 @@ impl Gutter {
         let (start, end) = shown.window(self.digits, shown.col(from));
         let (lo, hi) = (shown.col(from), shown.col(to.unwrap_or(usize::MAX)));
         shown.write(out, n, self.digits, start, end);
-        let left = shown.cols[start];
-        let right = end.map_or(usize::MAX, |e| shown.cols[e]);
+        let left = shown.col(start);
+        let right = end.map_or(usize::MAX, |e| shown.col(e));
         let offset = lo - left + if start > 0 { CUT.len() } else { 0 };
         let marks = hi.min(right).saturating_sub(lo).max(1);
         out.push_str(&" ".repeat(self.digits + 1));
@@ -444,6 +444,11 @@ impl<'a> Shown<'a> {
     /// The column char `i` starts at; the line's width past its end.
     fn col(&self, i: usize) -> usize {
         self.cols[i.min(self.cols.len() - 1)]
+    }
+
+    /// The chars of white space the line starts with.
+    fn indent(&self) -> usize {
+        self.text.chars().take_while(|c| c.is_whitespace()).count()
     }
 
     /// The chars `start..end` (`end` `None`: to the line's end) shown in the page beside a

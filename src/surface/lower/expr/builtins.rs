@@ -1,8 +1,9 @@
 //! Calls of Core W built-ins: each one's operands typed and its capabilities resolved.
 
 use super::BodyLowerer;
+use crate::surface::SRule;
 use crate::surface::lower::ity::{IRegion, ITy};
-use crate::surface::{SRule, ast};
+use crate::surface::read::ast;
 use crate::syntax::RootEffect;
 use crate::syntax::{
     AtomicOp, Builtin, CapArg, ConvertOp, Expr, ExprKind, FloatOp, FloatTy, GenOp, IntTy, Kind,

@@ -33,11 +33,10 @@ use crate::{Analysis, STACK_BYTES, panic_message};
 
 mod cache;
 pub mod completion;
-mod decl;
+mod declared;
 mod edits;
 mod hover;
 mod inlay;
-mod modules;
 mod nav;
 mod protocol;
 mod reads;
@@ -45,8 +44,6 @@ mod rename;
 mod signature;
 mod symbols;
 mod text;
-mod typing;
-mod units;
 mod worker;
 
 use cache::{OpenRead, Settled, Shared, analysis_of, elaborated, lock, package_modules};
@@ -896,7 +893,7 @@ fn completion_on(
     });
     let dir = Path::new(&doc.path).parent().unwrap_or(Path::new(""));
     let listed = package_modules(shared, dir);
-    let package = (listed.as_deref()).map(|m| modules::Package::new(m, doc, docs));
+    let package = (listed.as_deref()).map(|m| declared::modules::Package::new(m, doc, docs));
     let (items, cut) = completion::complete_in(
         checked.as_ref(),
         package.as_ref(),

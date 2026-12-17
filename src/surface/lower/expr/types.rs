@@ -1,15 +1,22 @@
 //! Judgements on inference types that a body's lowering asks of any form (surface.md §8): a
-//! generic callee instantiated at one use, numeric and vector classification, and what an
-//! indexed or sliced operand is. No syntax is lowered here.
+//! generic callee instantiated at one use, numeric and vector classification, what an
+//! indexed or sliced operand is, and the built-in a method names on a type. No syntax is
+//! lowered here.
 
 use std::collections::HashMap;
 
 use super::BodyLowerer;
-use crate::surface::ast;
+use crate::surface::lower::env::methods::{
+    BYTE_VIEW_METHODS, atomic_method, float_method, int_method, int_receiver_method,
+    receiver_builtin, vector_method,
+};
 use crate::surface::lower::env::subst_for;
 use crate::surface::lower::infer::subst_regions;
 use crate::surface::lower::ity::{IRegion, ISubst, ITy, Subst};
-use crate::syntax::{AMBIENT, Lane, Len, ParamSort, Span, Ty, TypeParam};
+use crate::surface::read::ast;
+use crate::syntax::{
+    AMBIENT, AtomicOp, Builtin, BytesOp, Lane, Len, Mutability, ParamSort, Span, Ty, TypeParam,
+};
 
 /// What a peeked operand is: its shape behind at most one borrow (`borrow`: the borrow's
 /// mutability), which picks the built-in a method, index or range on it lowers to; `bytes`:
@@ -84,6 +91,19 @@ impl Inst {
         subst_regions(&ty.subst_ty(&self.sub), &self.rmap)
     }
 }
+
+/// What a built-in method call `x.m(…)` lowers to, `x` first (surface.md §10).
+pub(super) enum MethodBuiltin {
+    Call(Builtin),
+    /// `std::buf`'s method `m` on a `Buf`, or the field `len` of a `Buf` or `Slice`.
+    Buf,
+    /// `l.with_lock(&m, f)` on a `Mutex`.
+    WithLock,
+}
+
+/// How a built-in method takes its receiver `x`: as it is (`None`), read through every `&`
+/// (`Value`), or borrowed unless it is a borrow already (`Shared`, `Mut`).
+pub(super) type RecvPass = Option<ast::RecvKind>;
 
 impl BodyLowerer<'_> {
     pub(super) fn fresh_targs(&mut self, n: usize, span: Span) -> Vec<(ITy, Span)> {
@@ -216,6 +236,86 @@ impl BodyLowerer<'_> {
         match inner {
             ITy::Named(n, _, args) if n == BUF => Some(args.first().cloned().unwrap_or(ITy::Error)),
             ITy::Slice(t) | ITy::Array(_, t) => Some((**t).clone()),
+            _ => None,
+        }
+    }
+
+    /// The innermost borrow of `ty` when it is a shared borrow of an unsized view (`&[T]`, a
+    /// byte view among them): the type a trait method on such a receiver is looked up at
+    /// (decision 4033).
+    pub(super) fn innermost_shared_unsized(&self, ty: &ITy) -> Option<ITy> {
+        let mut cur = self.infer.shallow_resolve(ty).clone();
+        loop {
+            let ITy::Borrow(m, inner, _) = &cur else {
+                return None;
+            };
+            let inner_ty = self.infer.shallow_resolve(inner).clone();
+            match inner_ty {
+                ITy::Slice(_) if *m == Mutability::Shared => return Some(cur),
+                ITy::Borrow(..) => cur = inner_ty,
+                _ => return None,
+            }
+        }
+    }
+
+    /// The built-in a method call `x.m(…)` names on a receiver of type `ty` (surface.md §10), and
+    /// how `x` is passed to it; `None` leaves `m` to the methods of `x`'s type. The integer,
+    /// vector and float methods are chosen through every `&`, the byte, buffer, lock and atomic
+    /// ones through at most one.
+    pub(super) fn builtin_method(&self, ty: &ITy, m: &str) -> Option<(MethodBuiltin, RecvPass)> {
+        let mut base = self.infer.shallow_resolve(ty);
+        while let ITy::Borrow(_, inner, _) = base {
+            base = self.infer.shallow_resolve(inner);
+        }
+        let read = |b| Some((MethodBuiltin::Call(b), Some(ast::RecvKind::Value)));
+        if let Some(b) = receiver_builtin(m, base) {
+            return Some((MethodBuiltin::Call(b), None));
+        }
+        if let Some(b) = int_method(m)
+            && (self.is_int_lanes(base) || int_receiver_method(b) && matches!(base, ITy::Int))
+        {
+            return read(b);
+        }
+        if let ITy::Simd(..) | ITy::Mask(..) = base
+            && let Some(op) = vector_method(m, matches!(base, ITy::Mask(..)))
+        {
+            return read(Builtin::Simd(op));
+        }
+        if let Some(op) = float_method(m)
+            && self.is_float_lanes(base)
+        {
+            return read(Builtin::Float(op));
+        }
+        // A byte built-in takes a `Str` itself, and a view borrowed as its first parameter is;
+        // a `Str` (`copy`) behind `&` is read through them (`w.len()` on `w: &Str`).
+        let bytes = |op: BytesOp| {
+            let pass = match op.signature().0.first() {
+                Some(Ty::Borrow(Mutability::Mut, ..)) => Some(ast::RecvKind::Mut),
+                Some(Ty::Borrow(..)) => Some(ast::RecvKind::Shared),
+                _ => Some(ast::RecvKind::Value),
+            };
+            Some((MethodBuiltin::Call(Builtin::Bytes(op)), pass))
+        };
+        let (shared, mutable) = (Some(ast::RecvKind::Shared), Some(ast::RecvKind::Mut));
+        let view = self.view_of_ty(ty);
+        let on = |on_str: bool| {
+            (BYTE_VIEW_METHODS.iter())
+                .find(|&&(name, s, _)| name == m && s == on_str)
+                .and_then(|&(_, _, op)| bytes(op))
+        };
+        match (m, view.shape.clone()) {
+            ("len", Shape::Slice) if view.is_bytes() => bytes(BytesOp::Len),
+            ("len", Shape::Buf { .. } | Shape::Slice) => Some((MethodBuiltin::Buf, None)),
+            ("swap" | "insert" | "remove" | "swap_remove", Shape::Buf { .. }) => {
+                Some((MethodBuiltin::Buf, mutable))
+            }
+            (_, Shape::Str) => on(true),
+            _ if view.is_bytes() => on(false),
+            ("with_lock", Shape::Mutex) => Some((MethodBuiltin::WithLock, shared)),
+            (_, Shape::Atomic) => atomic_method(m).map(|b| match b {
+                Builtin::Atomic(AtomicOp::IntoInner) => (MethodBuiltin::Call(b), None),
+                _ => (MethodBuiltin::Call(b), shared),
+            }),
             _ => None,
         }
     }

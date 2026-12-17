@@ -30,7 +30,7 @@ use weir::cli::{self, Command, Gate, IfaceMode, TestRunner};
 use weir::coins::CoinPath;
 use weir::conform::Walk;
 use weir::diagnostics::Layout;
-use weir::doc::test::{footer, same_output};
+use weir::doc::doctest::{footer, same_output};
 use weir::exit::Exit;
 use weir::interp::{self, ExploreBudget, Limits, StopOn};
 use weir::package::{FsLoader, Packages};

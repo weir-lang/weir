@@ -267,17 +267,4 @@ impl<'a> BodyLowerer<'a> {
         let file = ty_id.span.file;
         Some((self.env.resolve_method(file, &head, &ty_id.name, name)?).name)
     }
-
-    /// A use of the `const` with Core W name `core`: a fresh copy of its value, of its declared
-    /// type (surface.md §8).
-    pub(super) fn lower_const_use(
-        &mut self,
-        core: &str,
-        span: Span,
-        expected: Option<&ITy>,
-    ) -> (Expr, ITy) {
-        let ty = ITy::from_ty(self.env.decls.const_ty(core).expect("declared"));
-        self.unify_expected(expected, &ty);
-        self.typed(ExprKind::Const(core.to_string(), None), span, ty)
-    }
 }

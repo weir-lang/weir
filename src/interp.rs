@@ -240,9 +240,9 @@ impl Value<'_> {
         matches!(
             self,
             Value::Unit
-                | Value::Int(_)
-                | Value::Bool(_)
-                | Value::Char(_)
+                | Value::Int(..)
+                | Value::Bool(..)
+                | Value::Char(..)
                 | Value::Fixed(..)
                 | Value::Float(..)
         )

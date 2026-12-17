@@ -8,8 +8,9 @@
 
 use super::BodyLowerer;
 use super::types::{BUF, Shape, View};
+use crate::surface::SRule;
 use crate::surface::lower::ity::ITy;
-use crate::surface::{SRule, ast};
+use crate::surface::read::ast;
 use crate::syntax::{Expr, Mutability, RootEffect, Span, Ty};
 
 /// A kind of receiver whose methods include a std module's functions.
@@ -313,7 +314,7 @@ impl BodyLowerer<'_> {
         let sig = self.env.decls.fn_sig(&name).filter(|s| s.public)?;
         let first = sig.params.first().map(|p| &p.ty);
         first.and_then(|t| route.kind.takes(t))?;
-        (self.trait_resolves(super::calls::ITERATOR, base_ty, span)).then_some(name)
+        (self.trait_resolves(super::apply::ITERATOR, base_ty, span)).then_some(name)
     }
 
     /// `std::<module>::m(s, args)`, `m_checked` under `Panic` when the module declares one.

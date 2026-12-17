@@ -114,8 +114,8 @@ mod tests {
         assert!(!names(f, "lib", "check::units::declared_more::tests::x"));
         assert!(!names(f, "lib", "check::units::tests::x"));
         assert!(!names(f, "cli", "check::units::declared::tests::x"));
-        let m = "src/surface/parse/tests/mod.rs";
-        assert!(names(m, "lib", "surface::parse::tests::sweep::x"));
+        let m = "src/surface/read/parse/tests/mod.rs";
+        assert!(names(m, "lib", "surface::read::parse::tests::sweep::x"));
     }
 
     #[test]

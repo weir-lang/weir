@@ -18,7 +18,7 @@ use crate::check::{
     interface_same_header,
 };
 use crate::surface::Shown;
-use crate::syntax::{CanonDecl, Evaluable, FileId, Foreign, ItemRef, Program, rename};
+use crate::syntax::{CanonDecl, Evaluable, FileId, Foreign, ItemRef, Program, Span};
 use crate::{Failure, print, stdlib};
 
 /// How an item moved from the base program to the current one, the worst for a caller first.
@@ -508,6 +508,20 @@ impl<'a> Version<'a> {
         Ok(v)
     }
 
+    /// `text`, written at `at` in this version, as its sources show it (`rename`).
+    fn shown(&self, at: Span, text: &str) -> String {
+        self.an.shown(at, text)
+    }
+
+    /// What `pub fn` `f` of this version names that a depender's ceiling bounds and no `pub fn`
+    /// of `base` names, each as written at `at`.
+    fn names_beyond(&self, f: &crate::syntax::FnDecl, base: &Version, at: Span) -> Vec<String> {
+        (self.ceiling_names(f).into_iter())
+            .filter(|e| !base.authority.contains(e))
+            .map(|e| self.shown(at, &e))
+            .collect()
+    }
+
     /// What `pub fn` `f` names that a depender's ceiling bounds, the package's own effects
     /// aside, whose handlers its callers choose, unless a `link` handler makes one foreign
     /// (R-Ceiling clause 2).
@@ -631,13 +645,12 @@ impl<'a> Pair<'a> {
     /// `extern`, `canon`) moved, compared as text and by what each version's surface shows:
     /// each one added or changed, then each removed.
     fn declarations(&self, out: &mut Vec<Moved>) {
-        let (bs, cs) = (self.base.an.sources(), self.cur.an.sources());
         let declares = |k: &Key| !matches!(k.0, "fn" | "handler" | "const");
         // Named by kind, `struct P`; a `canon` by what it makes canonical, `canon E<τ>`.
-        let named = |sm: &crate::syntax::SourceMap, key: &Key, i: ItemRef| {
+        let named = |v: &Version, key: &Key, i: ItemRef| {
             let header = match i.name() {
-                Some(_) => rename(sm, i.span(), &format!("{} {}", key.0, key.1)).into_owned(),
-                None => rename(sm, i.span(), key.1.lines().next().unwrap_or(&key.1)).into_owned(),
+                Some(_) => v.shown(i.span(), &format!("{} {}", key.0, key.1)),
+                None => v.shown(i.span(), key.1.lines().next().unwrap_or(&key.1)),
             };
             let name = header.split(" = ").next().unwrap_or(&header).to_string();
             (name, header)
@@ -665,12 +678,12 @@ impl<'a> Pair<'a> {
                     _ => continue,
                 },
             };
-            let (name, header) = named(cs, key, new);
+            let (name, header) = named(&self.cur, key, new);
             out.push(Moved::bare(class, public, name, header));
         }
         let gone = |(k, _): &(&Key, &ItemRef)| declares(k) && !self.cur.items.contains_key(*k);
         for (key, &old) in self.base.items.iter().filter(gone) {
-            let (name, header) = named(bs, key, old);
+            let (name, header) = named(&self.base, key, old);
             out.push(Moved::bare(
                 Class::Removed,
                 self.base.counts(key),
@@ -684,12 +697,8 @@ impl<'a> Pair<'a> {
     /// `Ceiling` when it is a `pub fn` naming what no `pub fn` of the base names, else `Added`.
     fn added(&self, item: &ItemInterface, name: String, header: String) -> Moved {
         let key = interface_key(item);
-        let sm = self.cur.an.sources();
         let admits: Vec<String> = match self.cur.items.get(&key) {
-            Some(ItemRef::Fn(f)) if f.public => (self.cur.ceiling_names(f).into_iter())
-                .filter(|e| !self.base.authority.contains(e))
-                .map(|e| rename(sm, item.decl, &e).into_owned())
-                .collect(),
+            Some(ItemRef::Fn(f)) if f.public => self.cur.names_beyond(f, &self.base, item.decl),
             _ => Vec::new(),
         };
         let (class, gained) = match admits.as_slice() {
@@ -712,10 +721,9 @@ impl<'a> Pair<'a> {
     /// How `item`, an interface of the current program, moved from `was`, the base's of the
     /// same key: `None` when a caller and a reader of its body see the same.
     fn interface(&self, was: Option<&ItemInterface>, item: &ItemInterface) -> Option<Moved> {
-        let (bs, cs) = (self.base.an.sources(), self.cur.an.sources());
-        let header = rename(cs, item.decl, &item.header).into_owned();
+        let header = self.cur.shown(item.decl, &item.header);
         let key = interface_key(item);
-        let name = rename(cs, item.decl, &key.1).into_owned();
+        let name = self.cur.shown(item.decl, &key.1);
         // A struct's text and what it shows are compared as a declaration, its glue's
         // interface here.
         let glue = matches!(item.item, InterfaceItem::Drop(_));
@@ -728,10 +736,10 @@ impl<'a> Pair<'a> {
         let public = self.base.counts(&key);
         let (new, old) = (texts(item), texts(was));
         let lost: Vec<String> = (old.iter().filter(|l| !new.contains(l)))
-            .map(|l| rename(bs, was.decl, l).into_owned())
+            .map(|l| self.base.shown(was.decl, l))
             .collect();
         let gained: Vec<String> = (new.iter().filter(|l| !old.contains(l)))
-            .map(|l| rename(cs, item.decl, l).into_owned())
+            .map(|l| self.cur.shown(item.decl, l))
             .collect();
         // The `const` mark is compared apart: gaining it is additive, losing it breaks a
         // dependent's `const` calling the function (R-Comptime clause 8).
@@ -760,8 +768,7 @@ impl<'a> Pair<'a> {
         };
         match class {
             Some(class) => Some(Moved {
-                was: (class == Class::Signature)
-                    .then(|| rename(bs, was.decl, &was.header).into_owned()),
+                was: (class == Class::Signature).then(|| self.base.shown(was.decl, &was.header)),
                 lost,
                 gained,
                 ..Moved::bare(class, public, name, header)
@@ -800,7 +807,6 @@ impl<'a> Pair<'a> {
             })
         };
         let graph = crate::check::ConstGraph::new(self.cur.prog);
-        let sm = self.cur.an.sources();
         // A `canon`'s handler is named by its `canon` declaration.
         let canon_handlers: BTreeSet<&str> = (self.cur.items.values())
             .filter_map(|i| match i {
@@ -822,17 +828,17 @@ impl<'a> Pair<'a> {
                         && f.evaluable == Evaluable::Declared
                         && kept() =>
                 {
-                    rename(sm, f.span, &f.name).into_owned()
+                    self.cur.shown(f.span, &f.name)
                 }
                 ItemRef::Canon(c) if used() => {
                     let head = key.1.split(" = ").next().unwrap_or(&key.1);
-                    rename(sm, c.span, head).into_owned()
+                    self.cur.shown(c.span, head)
                 }
                 ItemRef::Handler(h) if !canon_handlers.contains(h.name.as_str()) && used() => {
-                    rename(sm, h.span, &h.name).into_owned()
+                    self.cur.shown(h.span, &h.name)
                 }
                 ItemRef::Struct(s) if s.drop.is_some() && used() => {
-                    format!("drop {}", rename(sm, s.span, &s.name))
+                    format!("drop {}", self.cur.shown(s.span, &s.name))
                 }
                 _ => continue,
             };
@@ -841,6 +847,19 @@ impl<'a> Pair<'a> {
             }
         }
         out
+    }
+
+    /// `was`, an interface of the base whose key the current program has none of, as removed:
+    /// `None` for a drop glue's, whose struct is compared as a declaration.
+    fn removed(&self, was: &ItemInterface) -> Option<Moved> {
+        if matches!(was.item, InterfaceItem::Drop(_)) {
+            return None;
+        }
+        let header = self.base.shown(was.decl, &was.header);
+        let key = interface_key(was);
+        let name = self.base.shown(was.decl, &key.1);
+        let public = self.base.counts(&key);
+        Some(Moved::bare(Class::Removed, public, name, header))
     }
 }
 
@@ -852,7 +871,6 @@ pub fn diff<'a>(base: &'a Analysis, cur: &'a Analysis) -> Result<Change, &'a Fai
     let mut old_ifaces: BTreeMap<Key, &ItemInterface> = (base.printed_interfaces()?)
         .map(|i| (interface_key(i), i))
         .collect();
-    let bs = base.sources();
     let mut out = Vec::new();
     let mut moved_items: BTreeMap<Key, Class> = BTreeMap::new();
     for item in cur.printed_interfaces()? {
@@ -864,17 +882,7 @@ pub fn diff<'a>(base: &'a Analysis, cur: &'a Analysis) -> Result<Change, &'a Fai
         out.extend(m);
     }
     for was in old_ifaces.into_values() {
-        if !matches!(was.item, InterfaceItem::Drop(_)) {
-            let header = rename(bs, was.decl, &was.header).into_owned();
-            let key = interface_key(was);
-            let name = rename(bs, was.decl, &key.1).into_owned();
-            out.push(Moved::bare(
-                Class::Removed,
-                pair.base.counts(&key),
-                name,
-                header,
-            ));
-        }
+        out.extend(pair.removed(was));
     }
     pair.declarations(&mut out);
     out.sort_by(|a, b| (a.class, &a.header).cmp(&(b.class, &b.header)));
@@ -904,8 +912,8 @@ pub fn of_item<'a>(
 /// `which` as an item `an` has and nothing before it did.
 pub fn added(an: &Analysis, which: &InterfaceItem) -> Option<Moved> {
     let item = interface_of(an, which)?;
-    let header = rename(an.sources(), item.decl, &item.header).into_owned();
-    let name = rename(an.sources(), item.decl, &interface_key(item).1).into_owned();
+    let header = an.shown(item.decl, &item.header);
+    let name = an.shown(item.decl, &interface_key(item).1);
     Some(Moved::bare(Class::Added, item.public, name, header))
 }
 

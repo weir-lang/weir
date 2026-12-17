@@ -178,6 +178,53 @@ impl Answers {
         self.tys.insert(ty.clone(), i);
         i
     }
+    /// Drops every kept walk answer (`Index::forget_answers`); the type numbers and the drop
+    /// glue stay.
+    fn forget(&mut self) {
+        self.kept.clear();
+        self.shapes.clear();
+    }
+    /// The drop glue kept for `ty` (`Index::glue_of`).
+    fn glue(&self, ty: &Ty) -> Option<&Arc<GlueOf>> {
+        self.tys.get(ty).and_then(|t| self.glues.get(t))
+    }
+    /// Keeps `g` as `ty`'s drop glue.
+    fn keep_glue(&mut self, ty: &Ty, g: Arc<GlueOf>) {
+        let t = self.ty_id(ty);
+        self.glues.insert(t, g);
+    }
+    /// The answer kept for `query` with `flags` at `ty`, else the number of `ty` if it has one,
+    /// which `keep` takes.
+    fn kept(&self, (query, flags): (Query, u8), ty: &Ty) -> Result<&Answer, Option<u32>> {
+        let t = self.tys.get(ty).copied();
+        if let Some(answer) = t.and_then(|t| self.kept.get(&(query, flags, t))) {
+            return Ok(answer);
+        }
+        Err(t)
+    }
+    /// Keeps `answer` for `query` with `flags` at `ty`, whose number `kept` found (`t`).
+    fn keep(&mut self, (query, flags): (Query, u8), ty: &Ty, t: Option<u32>, answer: Answer) {
+        let t = t.unwrap_or_else(|| self.ty_id(ty));
+        self.kept.insert((query, flags, t), answer);
+        #[cfg(test)]
+        {
+            self.walked += 1;
+        }
+    }
+    /// `Index::may_borrow_into_shape`'s answer kept for `result` and `storage`.
+    fn shape(&self, result: &Ty, storage: &Ty) -> Option<bool> {
+        if let (Some(&r), Some(&s)) = (self.tys.get(result), self.tys.get(storage))
+            && let Some(&b) = self.shapes.get(&(r, s))
+        {
+            return Some(b);
+        }
+        None
+    }
+    /// Keeps `b` as `may_borrow_into_shape`'s answer for `result` and `storage`.
+    fn keep_shape(&mut self, result: &Ty, storage: &Ty, b: bool) {
+        let key = (self.ty_id(result), self.ty_id(storage));
+        self.shapes.insert(key, b);
+    }
 }
 
 /// Whether `t` names a struct or enum, at any depth: whether a walk of it may pass
@@ -280,9 +327,7 @@ impl<'p> Index<'p> {
     /// Drops every kept type walk answer (`asked`): a fact walks read changed. The types and
     /// lists they were kept by stay, and the drop glue, which reads none of those facts.
     pub(super) fn forget_answers(&mut self) {
-        let a = self.answers.get_mut().expect("walk memo");
-        a.kept.clear();
-        a.shapes.clear();
+        self.answers.get_mut().expect("walk memo").forget();
     }
     /// The drop glue destroying a value of `ty` may run, by declaration (its struct's name,
     /// `drop_unit`'s): that of each struct
@@ -294,16 +339,11 @@ impl<'p> Index<'p> {
     /// Kept per type (`Answers::glues`): a destruction asks it of its type at every destroy,
     /// and each walk passes every declaration the type reaches.
     pub(in crate::check) fn glue_of(&self, ty: &Ty) -> Arc<GlueOf> {
-        {
-            let a = self.answers.read().expect("walk memo");
-            if let Some(g) = a.tys.get(ty).and_then(|t| a.glues.get(t)) {
-                return Arc::clone(g);
-            }
+        if let Some(g) = self.answers.read().expect("walk memo").glue(ty) {
+            return Arc::clone(g);
         }
         let g = Arc::new(self.glue_walk(ty));
-        let mut a = self.answers.write().expect("walk memo");
-        let t = a.ty_id(ty);
-        a.glues.insert(t, Arc::clone(&g));
+        (self.answers.write().expect("walk memo")).keep_glue(ty, Arc::clone(&g));
         g
     }
     /// `glue_of`'s walk.
@@ -1331,23 +1371,18 @@ impl<'p> Index<'p> {
         if !kept_at(ty, tps) {
             return read(&walk());
         }
-        let t = {
-            let a = self.answers.read().expect("walk memo");
-            let t = a.tys.get(ty).copied();
-            if let Some(answer) = t.and_then(|t| a.kept.get(&(query, flags, t))) {
-                return read(answer);
-            }
-            t
+        let t = match self
+            .answers
+            .read()
+            .expect("walk memo")
+            .kept((query, flags), ty)
+        {
+            Ok(answer) => return read(answer),
+            Err(t) => t,
         };
         let answer = walk();
         let r = read(&answer);
-        let mut a = self.answers.write().expect("walk memo");
-        let t = t.unwrap_or_else(|| a.ty_id(ty));
-        a.kept.insert((query, flags, t), answer);
-        #[cfg(test)]
-        {
-            a.walked += 1;
-        }
+        (self.answers.write().expect("walk memo")).keep((query, flags), ty, t, answer);
         r
     }
     /// The boolean walk `walk`'s root answer at `ty` under `tps`, kept (`asked`).
@@ -1467,18 +1502,16 @@ impl<'p> Index<'p> {
         if !closed.is_empty() || !names_decl(result) || !names_decl(storage) {
             return self.borrows_into_shape(result, storage, closed);
         }
+        if let Some(b) = self
+            .answers
+            .read()
+            .expect("walk memo")
+            .shape(result, storage)
         {
-            let a = self.answers.read().expect("walk memo");
-            if let (Some(&r), Some(&s)) = (a.tys.get(result), a.tys.get(storage))
-                && let Some(&b) = a.shapes.get(&(r, s))
-            {
-                return b;
-            }
+            return b;
         }
         let b = self.borrows_into_shape(result, storage, closed);
-        let mut a = self.answers.write().expect("walk memo");
-        let key = (a.ty_id(result), a.ty_id(storage));
-        a.shapes.insert(key, b);
+        (self.answers.write().expect("walk memo")).keep_shape(result, storage, b);
         b
     }
     /// `may_borrow_into_shape`, walked.

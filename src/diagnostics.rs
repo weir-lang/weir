@@ -6,8 +6,8 @@ use std::collections::HashMap;
 
 use crate::check::{Diag, Rule, Unguarded};
 use crate::json::Json;
-use crate::surface::ast::AttrAt;
-use crate::surface::{EditFix, Names, SRule, SurfaceError, Verdict};
+use crate::surface::read::ast::AttrAt;
+use crate::surface::{EditFix, Names, SRule, SurfaceError, Tag, Verdict};
 use crate::syntax::{FileId, HandlerDecl, ItemId, Program, SourceMap, Span, Ty, rename};
 use crate::{Analysis, Failure};
 
@@ -173,13 +173,6 @@ pub struct Diagnostic {
     pub fixes: Vec<Fix>,
     /// What an editor marks the primary range as beside its severity.
     pub tag: Option<Tag>,
-}
-
-/// An LSP `DiagnosticTag`: a warning about code that does nothing marks it `Unnecessary`, which
-/// an editor fades (design decision 91).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Tag {
-    Unnecessary,
 }
 
 /// Which diagnostics a command reports.

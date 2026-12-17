@@ -304,7 +304,7 @@ impl<'p> Checker<'p> {
     /// summaries, sorted by header; the prelude's are left out. A header names its item by its
     /// Core W name, unique in the program, so the order is total and the program's own, never
     /// the order its items were lowered or checked in (decision 11041).
-    pub(in crate::check) fn interfaces<'s>(
+    fn interfaces<'s>(
         &self,
         units: impl Iterator<Item = (Unit<'p>, &'s InstSummary)>,
     ) -> Vec<ItemInterface> {
@@ -314,6 +314,15 @@ impl<'p> Checker<'p> {
             .collect();
         out.sort_by(|a, b| a.header.cmp(&b.header));
         out
+    }
+
+    /// `interfaces` of `units` named as a report keeps them (`UnitName`), each resolved to this
+    /// checker's program; one it does not declare has none.
+    pub(in crate::check) fn interfaces_named<'s>(
+        &self,
+        units: impl Iterator<Item = (&'s UnitName, &'s InstSummary)>,
+    ) -> Vec<ItemInterface> {
+        self.interfaces(units.filter_map(|(name, s)| Some((name.resolve(&self.idx)?, s))))
     }
 }
 

@@ -1,7 +1,7 @@
 //! Lexer for the surface syntax (surface.md §2): every byte of the file belongs to one token,
 //! trivia (whitespace, comments) included, so the tree built from the tokens is lossless.
 
-use super::{SRule, SurfaceError};
+use crate::surface::{SRule, SurfaceError};
 use crate::syntax::{
     BOM, FileId, FloatTy, IntTy, ItemId, Span, block_comment_end, escape_byte, int_value,
     number_end, sigil_name_end, string_end, word_end, word_start,

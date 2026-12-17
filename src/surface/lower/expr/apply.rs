@@ -8,13 +8,16 @@ use super::types::{BUF, Inst};
 use super::{Before, BodyLowerer, PlaceUse, wrap};
 use crate::surface::lower::caps::resolve_cap_param;
 use crate::surface::lower::closure::FN_TRAITS;
-use crate::surface::lower::env::{ProvidedMethod, hidden_count, subst_for};
-use crate::surface::lower::ity::{ICapParam, IRegion, ITy, subst_ty_to_ity};
+use crate::surface::lower::env::{
+    Head, InherentMethod, ProvidedMethod, TraitImplInfo, hidden_count, subst_for, ty_head,
+};
+use crate::surface::lower::ity::{ICapParam, IRegion, ITy, fmt_ity, subst_ty_to_ity};
 use crate::surface::nav::Target;
-use crate::surface::{SRule, SurfaceError, ast};
+use crate::surface::read::ast;
+use crate::surface::{EditFix, SRule, SurfaceError};
 use crate::syntax::{
-    ArrayOp, CapArg, CapParam, Expr, ExprKind, FileId, Mutability, Param, ParamSort, Span, Ty,
-    TypeParam,
+    ArrayOp, CapArg, CapParam, Expr, ExprKind, FileId, IntTy, Mutability, Param, ParamSort, Span,
+    Ty, TypeParam,
 };
 
 /// The parts of a function's or method's signature a call reads.
@@ -44,6 +47,34 @@ pub(super) struct LoweredRecv {
 pub(super) struct FnBound {
     pub(super) trait_core: String,
     pub(super) args: Vec<ITy>,
+}
+
+/// `std::iter::Iterator`'s Core W name, the trait an `iter()` result answers (`iter_bridge`).
+pub(super) const ITERATOR: &str = "Iterator__std__iter";
+
+/// The fix writing `iter().` before method `m` of a call with `args` arguments: the method of
+/// the receiver's iterator (`iter_bridge`), whatever parentheses the receiver is written in;
+/// machine-applicable when `applicable`, as where `iter` takes no capability out of scope.
+pub(super) fn iter_fix(m: &ast::Ident, args: usize, applicable: bool) -> EditFix {
+    let call = if args == 0 { "()" } else { "(…)" };
+    let title = format!(
+        "call `{}` on its iterator: `.iter().{}{call}`",
+        m.name, m.name
+    );
+    let at = Span {
+        hi: m.span.lo,
+        ..m.span
+    };
+    EditFix::one(title, applicable, at, "iter().".to_string())
+}
+
+/// A receiver as its author wrote it, where it is a name or a field path of one (`r.row`).
+pub(super) fn written(e: &ast::Expr) -> Option<String> {
+    match &e.kind {
+        ast::ExprKind::Name(id) => Some(id.name.clone()),
+        ast::ExprKind::Field(base, f) => Some(format!("{}.{}", written(base)?, f.name)),
+        _ => None,
+    }
 }
 
 impl BodyLowerer<'_> {
@@ -973,5 +1004,176 @@ impl BodyLowerer<'_> {
         (self.fn_bounds.iter().rev())
             .find(|(f, _)| self.infer.shallow_resolve(f) == exp)
             .map(|(_, b)| b.clone())
+    }
+
+    /// `S-Cap` at `x.m(a…)` naming only trait `tr` (Core W name, surface name)'s `m`, where
+    /// `self_ty` is concrete and no canonical impl of `tr` has its head (one that does fails for
+    /// its arguments, an untyped literal's or another argument's type): the message says the type
+    /// does not implement it, and the fix names what does reach an `m`: `derefs` dereferences of
+    /// `x` to a view's built-in (`(*row).len()` on a `&&[u8]`, `(**b)` through a `Box`; with none,
+    /// `method_on` took the built-in already), else an inherent method of `self_ty` taking the
+    /// call's arguments with `m` among the words of its name (`byte_len` on a `String`).
+    fn unimplemented_method(
+        &mut self,
+        err: &mut SurfaceError,
+        (tr_core, tr): (&str, &str),
+        (self_ty, derefs): (&ITy, usize),
+        (recv, method, args): (&ast::Expr, &ast::Ident, usize),
+    ) {
+        let ty = self.infer.resolve(self_ty);
+        let mut base = &ty;
+        while let ITy::Borrow(_, inner, _) = base {
+            base = inner;
+        }
+        if matches!(base, ITy::Var(_) | ITy::Param(_) | ITy::Error)
+            || !self.impl_candidates(tr_core, &ty).is_empty()
+        {
+            return;
+        }
+        let m = method.name.as_str();
+        let shown = fmt_ity(&ty);
+        err.msg = format!(
+            "{}: `{m}` here is trait `{tr}`'s method, which `{shown}` does not implement",
+            err.msg
+        );
+        let fix = if let Some(applicable) = self.iter_bridge(&ty, tr_core, method.span) {
+            iter_fix(method, args, applicable)
+        } else if self.builtin_method(&ty, m).is_some() {
+            let stars = "*".repeat(derefs);
+            let title = match written(recv) {
+                Some(x) => format!("write `({stars}{x}).{m}(…)`: the view's built-in `{m}`"),
+                None => {
+                    format!("write `({stars}…)` around the receiver: the view's built-in `{m}`")
+                }
+            };
+            EditFix {
+                title,
+                applicable: false,
+                edits: vec![
+                    (
+                        Span {
+                            hi: recv.span.lo,
+                            ..recv.span
+                        },
+                        format!("({stars}"),
+                    ),
+                    (
+                        Span {
+                            lo: recv.span.hi,
+                            ..recv.span
+                        },
+                        ")".to_string(),
+                    ),
+                ],
+            }
+        } else {
+            let Some(head) = ty_head(base) else { return };
+            let decls = &self.env.decls;
+            let takes = |im: &InherentMethod| {
+                let sig = decls.fn_sig(&im.core_fn);
+                sig.is_some_and(|s| s.params.len() == args + 1)
+            };
+            let taken = (decls.inherent_methods(head).into_iter().flatten())
+                .filter(|(_, im)| im.recv.is_some() && (im.public || im.file == method.span.file))
+                .filter(|(_, im)| takes(im))
+                .map(|(n, _)| n);
+            let left_out = (decls.left_out_public(head).iter())
+                .filter(|l| l.args == args)
+                .map(|l| &l.name);
+            let near = (taken.chain(left_out))
+                .filter(|n| n.split('_').any(|w| w == m))
+                .min();
+            let Some(near) = near else { return };
+            let title = format!("write `{near}`, the type's own method whose name holds `{m}`");
+            EditFix::one(title, false, method.span, near.clone())
+        };
+        err.fix = Some(Box::new(fix));
+    }
+
+    /// Whether `self_ty`, a type with no impl of trait `tr` (a Core W name) by its head, has an
+    /// inherent `iter()` visible at `at`, taking only its receiver, whose result's type is an
+    /// iterator with an impl of `tr`, as a range (`std::iter::Range`'s `iter`) or a `Buf` has:
+    /// `x.m(…)` of `tr`'s method `m` is then `x.iter().m(…)`. `Some(true)` when the capabilities
+    /// that `iter` itself takes resolve at `self_ty` too, so the fix applies as it is (not
+    /// `('a'..'e').step_by(2)`, whose `iter` needs `Step<char>`).
+    pub(super) fn iter_bridge(&mut self, self_ty: &ITy, tr: &str, at: Span) -> Option<bool> {
+        let ty = self.infer.resolve(self_ty);
+        let mut base = &ty;
+        while let ITy::Borrow(_, inner, _) = base {
+            base = inner;
+        }
+        let decls = &self.env.decls;
+        let im = (decls.inherent_methods(ty_head(base)?)?.get("iter"))
+            .filter(|im| im.recv.is_some() && (im.public || im.file == at.file))?;
+        let sig = decls.fn_sig(&im.core_fn)?.clone();
+        let made = Head::of_target(&sig.ret, &sig.tparams)?;
+        let has = |tr: &str, h: Option<&Head>| {
+            (decls.impls_of(tr)).is_some_and(|i| !i.candidates(h).is_empty())
+        };
+        let bridges = sig.params.len() == 1
+            && has(ITERATOR, Some(&made))
+            && has(tr, Some(&made))
+            && !has(tr, Head::of(base).as_ref());
+        if !bridges {
+            return None;
+        }
+        let base = base.clone();
+        let snap = self.infer.snapshot();
+        let targs = self.fresh_targs(TypeParam::types(&sig.tparams).count(), at);
+        let inst = self.instantiate(&sig.tparams, targs);
+        let mut recv = inst.ty(&sig.params[0].ty);
+        while let ITy::Borrow(_, inner, _) = recv {
+            recv = *inner;
+        }
+        let resolve = self.infer.unify_up_to_regions(&recv, &base)
+            && sig.caps.iter().all(|cp| {
+                let cp = ICapParam::from_cap_param(cp);
+                let raw = (cp.effect_args.iter())
+                    .map(|(t, _)| self.infer.resolve(&inst.ity(t)))
+                    .collect();
+                let want = self.env.decls.effect_iargs(&cp.effect, raw);
+                self.cap_resolves(&cp.effect, &want, at, CANON_BOUND_DEPTH)
+            });
+        self.infer.rollback_to(snap);
+        Some(resolve)
+    }
+
+    /// The canonical impls of trait `tr` whose target may be `self_ty` by its head.
+    fn impl_candidates(&self, tr: &str, self_ty: &ITy) -> Vec<&TraitImplInfo> {
+        let head = Head::of(self.infer.shallow_resolve(self_ty));
+        (self.env.decls.impls_of(tr).into_iter())
+            .flat_map(|i| i.candidates(head.as_ref()))
+            .collect()
+    }
+
+    /// `S-Cap` for trait `tr` at `Self = self_ty` whose argument `j` is integer literal `n` at
+    /// `at`, unsuffixed and fixed by nothing (`Duration::from(1000)`): where `self_ty`'s impls of
+    /// `tr` take one integer type at `j` and `n` fits it, the fix says the literal has no type
+    /// there and suffixes it with that one.
+    fn untyped_literal(
+        &self,
+        err: &mut SurfaceError,
+        tr: &str,
+        self_ty: &ITy,
+        (at, n, j): (Span, u64, usize),
+    ) {
+        let taken: Vec<IntTy> = (self.impl_candidates(tr, self_ty).into_iter())
+            .filter_map(
+                |i| match ITy::from_ty(i.trait_args.get(j.checked_sub(1)?)?) {
+                    ITy::Fixed(it) => Some(it),
+                    _ => None,
+                },
+            )
+            .collect();
+        if let [it] = taken[..]
+            && i128::from(n) <= it.max_val()
+        {
+            let title = format!(
+                "the literal `{n}` has no type here: suffix it, `{n}{}`",
+                it.name()
+            );
+            let fix = EditFix::one(title, false, Span { lo: at.hi, ..at }, it.name().into());
+            err.fix = Some(Box::new(fix));
+        }
     }
 }

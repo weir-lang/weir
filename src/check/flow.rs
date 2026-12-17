@@ -213,15 +213,38 @@ impl LocalInfo {
         self.set_ty(ty);
         self
     }
+    /// The answer to the type query of bits `bits` (`TyQuery::bits`) under the type parameters
+    /// of `stamp`: the one kept, else `ask`'s of its type, kept.
+    pub(super) fn answer(
+        &self,
+        stamp: u64,
+        bits: (u32, u32),
+        ask: impl FnOnce(&Ty) -> bool,
+    ) -> bool {
+        if let Some(answer) = self.kept_answer(stamp, bits) {
+            return answer;
+        }
+        let answer = ask(&self.ty);
+        self.keep_answer(stamp, bits, answer);
+        answer
+    }
+    /// The type of the storage node it stands for, where one type says it: a local's or a
+    /// field's (a parameter's referent is typed by the borrow pointing at it, not its own).
+    fn storage_ty(&self) -> Option<&Ty> {
+        match (self.kind, &self.ty) {
+            (LocalKind::Var(_) | LocalKind::SelfField { .. }, s) => Some(s),
+            _ => None,
+        }
+    }
     /// The answer kept for the query of bits `(known, value)` (`TyQuery::bits`) under the type
     /// parameters of `stamp`, if one is.
-    pub(super) fn kept_answer(&self, stamp: u64, (known, value): (u32, u32)) -> Option<bool> {
+    fn kept_answer(&self, stamp: u64, (known, value): (u32, u32)) -> Option<bool> {
         let k = self.answers.get();
         (k.stamp == stamp && k.bits & known != 0).then_some(k.bits & value != 0)
     }
     /// Keeps `answer` for the query of bits `(known, value)` under the type parameters of
     /// `stamp`, forgetting those kept under others.
-    pub(super) fn keep_answer(&self, stamp: u64, (known, value): (u32, u32), answer: bool) {
+    fn keep_answer(&self, stamp: u64, (known, value): (u32, u32), answer: bool) {
         let mut k = self.answers.get();
         if k.stamp != stamp {
             k = TyBits { stamp, bits: 0 };
@@ -1602,6 +1625,24 @@ pub(super) struct Ctx {
     pub(super) has_children: bool,
 }
 
+/// Meets `into`'s destroyers' pools per type parameter with `more`'s (`Ctx::destroy_pools`): a
+/// parameter keeps the capability parameters every pool holds.
+pub(super) fn meet_pools(
+    into: &mut BTreeMap<String, BTreeSet<String>>,
+    more: BTreeMap<String, BTreeSet<String>>,
+) {
+    for (tp, held) in more {
+        match into.entry(tp) {
+            std::collections::btree_map::Entry::Occupied(mut e) => {
+                e.get_mut().retain(|c| held.contains(c));
+            }
+            std::collections::btree_map::Entry::Vacant(e) => {
+                e.insert(held);
+            }
+        }
+    }
+}
+
 /// The facts of a `Ctx` keyed by or naming dependency nodes: a loop pass drops its own
 /// (`retain_below`), a closure body sees them through its captures (`captured`).
 #[derive(Default)]
@@ -2296,14 +2337,9 @@ impl Ctx {
         }
     }
 
-    /// The type of the storage node `x` stands for, where one type says it: a local's or a
-    /// field's (a parameter's referent is typed by the borrow pointing at it, not its own).
+    /// The type of the storage node `x` stands for (`LocalInfo::storage_ty`).
     pub(super) fn storage_ty(&self, x: usize) -> Option<&Ty> {
-        let l = &self.locals[x];
-        match (l.kind, &l.ty) {
-            (LocalKind::Var(_) | LocalKind::SelfField { .. }, s) => Some(s),
-            _ => None,
-        }
+        self.locals[x].storage_ty()
     }
     /// The name each node an `inside` list may name goes by in this unit: a capability
     /// parameter's instance and state, a borrow parameter's referents, a portable callback
@@ -2464,7 +2500,7 @@ impl Ctx {
         let rl = self.region_locals.get_mut();
         rl.read = rl.read.min(n0);
         for (id, t) in &m.owner_tys {
-            self.locals[*id].ty = t.clone();
+            self.locals[*id].set_ty(t.clone());
         }
         self.scopes.truncate(m.scope_lens.len());
         for (s, &n) in self.scopes.iter_mut().zip(&m.scope_lens) {

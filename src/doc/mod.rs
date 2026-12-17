@@ -4,10 +4,10 @@
 //! its callers are checked against. The reference reads no other fact of the checker and never
 //! runs the check, so it documents what callers may rely on.
 
+pub mod doctest;
 pub mod html;
 pub mod markdown;
 mod search;
-pub mod test;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -15,10 +15,11 @@ use std::path::{Path, PathBuf};
 
 use crate::Analysis;
 use crate::diagnostics::{self, Layout};
-use crate::surface::ast::ItemAttr;
-use crate::surface::cst::{Child, Node, SyntaxKind as K};
-use crate::surface::lex::{Sym, Token, TokenKind};
-use crate::surface::{ItemPath, LoadOptions, Loader, StdLoad, format};
+use crate::surface::read::ast::ItemAttr;
+use crate::surface::read::cst::{Child, Node, SyntaxKind as K};
+use crate::surface::read::format;
+use crate::surface::read::lex::{Sym, Token, TokenKind};
+use crate::surface::{ItemPath, LoadOptions, Loader, StdLoad};
 use crate::syntax::{FileId, ItemId, Span, rename};
 
 /// What `weir doc` documents.
@@ -282,7 +283,7 @@ pub fn reference(
             let ds = diagnostics::surface_errors(sm, &e.errors);
             Refusal::Diagnostics(diagnostics::render(&ds, layout, sm))
         })?;
-        let (root, _) = crate::surface::parse::parse(file, &formatted);
+        let (root, _) = crate::surface::read::parse::parse(file, &formatted);
         let path = match (target, sf.module.is_empty()) {
             (_, false) => sf.module.join("::"),
             (Target::File(p), true) => entry_module(p),
@@ -1272,6 +1273,6 @@ pub fn write(dir: &Path, pages: &[(String, String)]) -> std::io::Result<()> {
 /// The doc comment of the member whose declaration holds byte `offset` of surface file `src`
 /// (surface.md §15): what an editor's hover shows.
 pub fn doc_at(src: &str, offset: u32) -> Option<String> {
-    let (root, _) = crate::surface::parse::parse(FileId::ENTRY, src);
+    let (root, _) = crate::surface::read::parse::parse(FileId::ENTRY, src);
     root.documented_at(offset)?.doc(src)
 }

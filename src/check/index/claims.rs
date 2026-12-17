@@ -4,7 +4,6 @@
 //! registers, and relations between two of them. An atom speaks of the values at entry, so
 //! native code states each of the SSA values passed and returned, never of memory read later.
 
-use super::super::facts::RESULT;
 use super::*;
 
 /// A value a call holds in a register: an integer parameter, the length of a view parameter

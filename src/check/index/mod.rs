@@ -44,6 +44,9 @@ pub(super) use shape::{Carry, Shape};
 /// clause 3).
 pub(super) const RESIZE_OP: &str = "resize";
 
+/// The root an `ensures` atom names the function's result by (R-EnsureFact clause 1).
+pub(super) const RESULT: &str = "result";
+
 /// The op of `Lock` whose callback holds the lock (R-LockEnvelope).
 pub(super) const WITH_LOCK_OP: &str = "with_lock";
 
@@ -713,7 +716,7 @@ impl<'p> Index<'p> {
         self
     }
     /// The literals table this index reads (`with_literals`): a kept test's key reads the run
-    /// facts in it (`cache::test_runs`).
+    /// facts in it (`kept::outcomes`).
     pub(crate) fn literals(&self) -> &Literals {
         &self.literals
     }

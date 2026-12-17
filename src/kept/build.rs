@@ -3,8 +3,7 @@
 
 use super::*;
 
-pub(super) const IR: &str = "llvm-";
-pub(super) const UNITS: &str = "link-";
+use crate::cache::{IR, LINK};
 
 pub(crate) enum Product<'a> {
     Llvm,
@@ -36,7 +35,7 @@ impl<'a> Entry<'a> {
                 field(&mut h, isa.as_bytes());
                 field(&mut h, driver.as_bytes());
                 field(&mut h, version);
-                UNITS
+                LINK
             }
         };
         field(&mut h, prefix.as_bytes());
@@ -65,7 +64,7 @@ impl<'a> Entry<'a> {
         payload.extend_from_slice(notes);
         payload.extend_from_slice(&len.to_le_bytes());
         payload.extend_from_slice(self.hash.as_bytes());
-        if store(&self.load.dir, self.prefix, &self.hash, &seal(payload)) {
+        if write_entry(&self.load.dir, self.prefix, &self.hash, &seal(payload)) {
             // Object lists are kilobytes; a single IR dump can be tens of MiB.
             let max = if self.prefix == IR { 8 } else { 128 };
             tidy(&self.load.dir, self.load.owner, self.prefix, max);

@@ -626,7 +626,7 @@ impl<'s> Parser<'s> {
             (self.errors).push(SurfaceError::new(
                 SRule::Name,
                 at,
-                super::super::EXTERN_TAKES_NO_LIMIT,
+                super::super::super::EXTERN_TAKES_NO_LIMIT,
             ));
             self.opt_within()?;
         }

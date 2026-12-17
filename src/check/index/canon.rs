@@ -157,6 +157,41 @@ impl Fuel {
         (self.resolved.borrow_mut().entry(hash).or_default())
             .push((effect.to_string(), args.to_vec()));
     }
+
+    /// `Index::self_args` of `effect` at `this`: what `find` finds, kept unless it needed a
+    /// requirement being found or ran out; needed again while it is found, nothing.
+    fn self_found(
+        &self,
+        effect: &str,
+        this: &Ty,
+        find: impl FnOnce() -> Option<Vec<Ty>>,
+    ) -> Option<Vec<Ty>> {
+        let known = (self.memo.borrow().get(effect)).and_then(|m| m.get(this).cloned());
+        match known {
+            Some(Found::Args(found)) => return found,
+            Some(Found::Finding) => {
+                self.cuts.set(self.cuts.get() + 1);
+                return None;
+            }
+            None => {}
+        }
+        (self
+            .memo
+            .borrow_mut()
+            .entry(effect.to_string())
+            .or_default())
+        .insert(this.clone(), Found::Finding);
+        let cuts = self.cuts.get();
+        let found = find();
+        let mut memo = self.memo.borrow_mut();
+        let m = memo.get_mut(effect).expect("entered above");
+        if self.cuts.get() == cuts && !self.out() {
+            m.insert(this.clone(), Found::Args(found.clone()));
+        } else {
+            m.remove(this);
+        }
+        found
+    }
 }
 
 /// The number of type constructors in `t`, if at most `cap`.
@@ -337,31 +372,7 @@ impl<'p> Index<'p> {
         {
             return Some(args);
         }
-        let known = (fuel.memo.borrow().get(effect)).and_then(|m| m.get(this).cloned());
-        match known {
-            Some(Found::Args(found)) => return found,
-            Some(Found::Finding) => {
-                fuel.cuts.set(fuel.cuts.get() + 1);
-                return None;
-            }
-            None => {}
-        }
-        (fuel
-            .memo
-            .borrow_mut()
-            .entry(effect.to_string())
-            .or_default())
-        .insert(this.clone(), Found::Finding);
-        let cuts = fuel.cuts.get();
-        let found = self.found_args(effect, this, params, fuel);
-        let mut memo = fuel.memo.borrow_mut();
-        let m = memo.get_mut(effect).expect("entered above");
-        if fuel.cuts.get() == cuts && !fuel.out() {
-            m.insert(this.clone(), Found::Args(found.clone()));
-        } else {
-            m.remove(this);
-        }
-        found
+        fuel.self_found(effect, this, || self.found_args(effect, this, params, fuel))
     }
 
     /// `self_args` at a `Self` that is no type parameter in scope, found afresh.

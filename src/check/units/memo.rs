@@ -21,7 +21,7 @@ use crate::print;
 use super::*;
 use view::{GlueRead, Reads, SummaryRead, View};
 
-// The CLI's per-user cache (`cache::checks`) writes and reads the certificates.
+// The CLI's per-user cache (`kept`) writes and reads the certificates.
 pub(in crate::check) mod disk;
 
 /// A code unit by name: its identity across two programs. It prints as diagnostics name its
@@ -275,8 +275,6 @@ pub(in crate::check) struct Reuse<'p> {
     /// The earlier run's declarations' check, when this run's program is its own filled with
     /// other values that no declaration reads (`refilled`).
     pub(in crate::check) decls: Option<Arc<DeclMemo>>,
-    /// The certificates of an earlier process's run this run may replay (`disk::Disk`).
-    pub(in crate::check) disk: Option<disk::Disk<'p>>,
 }
 
 impl<'p> Reuse<'p> {

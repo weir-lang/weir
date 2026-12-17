@@ -12,13 +12,12 @@ mod guards;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
-use super::lower::needs_homed_let_annotation;
 use super::{ExprTypes, SRule, SurfaceError};
 use crate::check::{Index, Role};
 use crate::syntax::{
     Block, BlockId, Builtin, CapArg, CapArgKind, CapParam, Child, ChildMut, Expr, ExprId, ExprKind,
     FieldClause, FileId, Guard, HOME, ItemId, ItemNodes, Kind, MatchArm, MatchMode, Moved, Param,
-    Program, Span, Stmt, Ty, TypeParam,
+    Prefix, Program, Span, Stmt, Ty, TypeParam, needs_homed_let_annotation,
 };
 
 use caps::CapScopes;
@@ -39,7 +38,7 @@ pub fn elaborate(
     prog: &mut Program,
     types: &mut ExprTypes,
     try_exits: &HashSet<ExprId>,
-    done: super::lower::Prefix,
+    done: Prefix,
 ) -> Vec<SurfaceError> {
     // The index reads the whole program while the user's bodies are elaborated, so they are
     // elaborated as copies and put back; the prelude's are never printed.

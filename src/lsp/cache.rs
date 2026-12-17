@@ -11,15 +11,16 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use super::modules::Modules;
+use super::declared::modules::Modules;
 use super::text::Edit;
 use super::{DocEntry, OverlayLoader, doc_file, open_at};
 use crate::check::Watch;
 use crate::package;
-use crate::surface::ast::{Bodies, ItemAttr};
-use crate::surface::cst::SyntaxKind;
 use crate::surface::nav::Nav;
-use crate::surface::{LoadOptions, MANIFEST, StdLoad, lex, parse};
+use crate::surface::read::ast::{Bodies, ItemAttr};
+use crate::surface::read::cst::SyntaxKind;
+use crate::surface::read::{lex, parse};
+use crate::surface::{LoadOptions, MANIFEST, StdLoad};
 use crate::syntax::FileId;
 use crate::{Analysis, Earlier};
 
@@ -404,6 +405,12 @@ impl Published {
         }
         self.roots.insert(dir.to_path_buf(), root);
     }
+
+    /// The modules of the package whose root is `root`, if a listing of another of its
+    /// directories enumerated them since the last `rescan`.
+    fn enumerated(&self, root: &Path) -> Option<Arc<Modules>> {
+        self.packages.get(root).cloned()
+    }
 }
 
 /// The modules of the package the documents in directory `dir` are in and of its dependencies,
@@ -416,7 +423,7 @@ pub(super) fn package_modules(shared: &Shared, dir: &Path) -> Option<Arc<Modules
     };
     let site = package::site(dir).ok().flatten();
     let modules = site.as_ref().map(|s| {
-        let known = lock(shared).packages.get(&s.canon).cloned();
+        let known = lock(shared).enumerated(&s.canon);
         known.unwrap_or_else(|| Arc::new(Modules::enumerate(s)))
     });
     let root = site.map(|s| s.canon);

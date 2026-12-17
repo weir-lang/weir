@@ -4,6 +4,7 @@ use super::carrier::{ChargedBy, Extent, Held};
 use super::edges::OWNER_UNSEEN;
 use super::loanstate::{LoanPlace, Receiver};
 use super::places::{Landing, RegionStore};
+use super::raw::lent_msg;
 
 use super::carrier::{Handed, Run};
 use super::*;
@@ -2559,7 +2560,7 @@ impl<'p> Checker<'p> {
         // (R-TypeBound clause 9), or hand them to code with its own pool.
         let destroys = inner.destroyed_tparams.clone();
         (ctx.destroyed_tparams).extend(std::mem::take(&mut inner.destroyed_tparams));
-        handlers::meet_pools(ctx.destroy_pools.get_mut(), inner.destroy_pools.take());
+        meet_pools(ctx.destroy_pools.get_mut(), inner.destroy_pools.take());
         // What it writes through its captures it writes wherever it runs or is handed; what it
         // writes through its parameters (in regions their types name) lands in what each call
         // hands it, and that call is charged with it, a generic callee's in the storage behind
@@ -3114,7 +3115,7 @@ impl<'p> Checker<'p> {
             self.err(Rule::TypeArity, span, "closures take no type arguments");
         }
         let (lty, closure) = (ctx.locals[id].ty().clone(), ctx.locals[id].closure.clone());
-        let dyn_box = super::dynbox::dyn_callee(&lty);
+        let dyn_box = dyn_callee(&lty);
         let boxed = dyn_box.is_some();
         let cb = match (&lty, dyn_box) {
             (Ty::Fn(cb), _) => &**cb,
@@ -6198,11 +6199,7 @@ impl<'p> Checker<'p> {
             && matches!(args.first().map(|a| &a.kind), Some(ExprKind::Var(x)) if x == m)
             && !self.idx.includes(&info.sig.effect, Role::Alloc.effect())
         {
-            self.err(
-                Rule::UnsafeScope,
-                args[0].span,
-                super::handlers::lent_msg(m),
-            );
+            self.err(Rule::UnsafeScope, args[0].span, lent_msg(m));
         }
         if info.sig.role == Role::Lock {
             return self.check_with_lock(ctx, flow, &info, cap, op, args, span);

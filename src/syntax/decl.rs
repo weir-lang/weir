@@ -883,6 +883,39 @@ impl Program {
     }
 }
 
+/// How many leading entries of each of a program's item lists something holds of: those an
+/// earlier set of files lowered (`surface::lower::Lowering`), which a later set's passes leave
+/// alone, or those whose implicit drops are elaborated (`surface::lower::Lowered::elaborated`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Prefix {
+    pub bounds: usize,
+    pub enums: usize,
+    pub effects: usize,
+    pub canons: usize,
+    pub structs: usize,
+    pub fns: usize,
+    pub externs: usize,
+    pub handlers: usize,
+    pub consts: usize,
+}
+
+impl Prefix {
+    /// Every entry of `prog`'s lists.
+    pub fn of(prog: &Program) -> Prefix {
+        Prefix {
+            bounds: prog.limits.len(),
+            enums: prog.enums.len(),
+            effects: prog.effects.len(),
+            canons: prog.canons.len(),
+            structs: prog.structs.len(),
+            fns: prog.fns.len(),
+            externs: prog.externs.len(),
+            handlers: prog.handlers.len(),
+            consts: prog.consts.len(),
+        }
+    }
+}
+
 /// The committed interfaces of a program's `pub` functions (R-Interface, surface.md §11): a
 /// `pub fn` of a file in a package whose committed `.iface` has an entry for it is *declared*:
 /// every caller reads the entry, not what its body infers, and the body must stay within it.

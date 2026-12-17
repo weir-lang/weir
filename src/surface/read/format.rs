@@ -8,7 +8,8 @@ use std::fmt;
 use super::ast::ItemAttr;
 use super::cst::{Child, Node, SyntaxKind as K};
 use super::lex::{SYM_TEXTS, Sym, Token, TokenKind};
-use super::{SurfaceError, parse};
+use super::parse;
+use crate::surface::SurfaceError;
 use crate::syntax::{FileId, Render, SourceMap};
 
 /// The target line width; a line exceeds it only where no list can break.

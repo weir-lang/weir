@@ -7,7 +7,8 @@ use super::BodyLowerer;
 use super::resolve::ALLOC;
 use crate::surface::lower::caps::CapEffect;
 use crate::surface::lower::ity::{IRegion, ITy};
-use crate::surface::{SRule, SurfaceError, ast};
+use crate::surface::read::ast;
+use crate::surface::{SRule, SurfaceError};
 use crate::syntax::RootEffect;
 use crate::syntax::{CapArg, Expr, IntTy, Mutability, RawOp, Span};
 

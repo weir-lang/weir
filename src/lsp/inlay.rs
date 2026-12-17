@@ -10,15 +10,15 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use super::cache::{Settled, Shared, elaborated};
-use super::decl::{self, Binder};
+use super::declared::decl::{self, Binder};
 use super::reads;
 use super::text::{Edit, Lines};
 use super::{DocEntry, doc_file};
 use crate::Analysis;
 use crate::check::{self, Watch};
 use crate::json::Json;
-use crate::surface::cst::{Child, Node, SyntaxKind as K};
 use crate::surface::lower;
+use crate::surface::read::cst::{Child, Node, SyntaxKind as K};
 use crate::syntax::{Block, CapParam, ExprId, FileId, Program, SourceMap, Span, SurfaceTy, rename};
 
 /// A `let` binding one name written without a type: where the statement starts, where the name
@@ -251,7 +251,7 @@ pub(super) fn inlay_on(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::surface::parse;
+    use crate::surface::read::parse;
 
     /// Only a `let` binding one name without a type is a site, and only in the range.
     #[test]

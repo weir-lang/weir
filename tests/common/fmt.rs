@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use weir::Analysis;
 use weir::print;
 use weir::surface::Loader;
-use weir::surface::format::{diff, format, format_width};
-use weir::surface::lex::{Sym, TokenKind, lex};
+use weir::surface::read::format::{diff, format, format_width};
+use weir::surface::read::lex::{Sym, TokenKind, lex};
 use weir::syntax::FileId;
 
 /// Whether trivia `text` is a comment other than a doc comment, which `weir fmt` never moves
@@ -124,7 +124,7 @@ fn attribute_order(out: &str) -> Result<(), String> {
     }
     let rank = |a: &[String]| {
         let name = a.get(2).map_or("", String::as_str);
-        weir::surface::ast::ItemAttr::from_name(name)
+        weir::surface::read::ast::ItemAttr::from_name(name)
     };
     for (run, plain) in attribute_runs(&texts, &after_comment) {
         if let Run::Attrs(attrs) = run

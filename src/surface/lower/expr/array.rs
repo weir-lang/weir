@@ -5,8 +5,9 @@
 use super::BodyLowerer;
 use super::arith::compound_op;
 use super::types::{Shape, View};
+use crate::surface::SRule;
 use crate::surface::lower::ity::ITy;
-use crate::surface::{SRule, ast};
+use crate::surface::read::ast;
 use crate::syntax::RootEffect;
 use crate::syntax::{ArrayOp, Builtin, BytesOp, Expr, ExprKind, IntTy, Len, Mutability, Span};
 
@@ -127,11 +128,6 @@ impl BodyLowerer<'_> {
             }),
             span,
         )
-    }
-
-    /// A call of array built-in `op` the sugar elaborates to.
-    pub(super) fn array_ast(op: ArrayOp, args: Vec<ast::Expr>, span: Span) -> ast::Expr {
-        Self::prim_ast(ast::Prim::Builtin(Builtin::Array(op)), args, span)
     }
 
     /// An array built-in the sugar elaborates to (a program never names one: S-Name in

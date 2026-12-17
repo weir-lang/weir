@@ -22,23 +22,21 @@ mod unused;
 
 pub use base::KeptBase;
 pub(crate) use base::{StdBase, StdKey};
-pub use closure::{STRUCT as CLOSURE_STRUCT, literal_rows};
+pub use closure::literal_rows;
 pub(crate) use env::Made;
-pub use expr::builtin_methods;
+pub use env::methods::builtin_methods;
 #[cfg(test)]
 pub(crate) use expr::route::VIEW_METHODS;
 pub(super) use expr::route::byte_method;
 pub(crate) use expr::route::{Kind as RouteKind, ROUTES, Route};
-pub(super) use infer::needs_homed_let_annotation;
 pub(crate) use items::Lowering;
-pub(super) use items::trigger;
 pub(crate) use unused::Bits;
 
 use std::collections::HashSet;
 
 use super::nav::Nav;
-use super::{ExprTypes, Names, SourceFile, SurfaceError, ast};
-use crate::syntax::{ExprId, FileId, ItemId, Program, SourceMap, Span};
+use super::{ExprTypes, Names, SourceFile, SurfaceError, read::ast};
+use crate::syntax::{ExprId, FileId, ItemId, Prefix, Program, SourceMap, Span};
 
 /// The prelude with a surface program's Core W items after it, before implicit drops.
 pub struct Lowered {
@@ -51,39 +49,6 @@ pub struct Lowered {
     /// The leading items of each list whose implicit drops are elaborated: std's, when the
     /// program was lowered over std's lowering (`StdBase`); none otherwise.
     pub elaborated: Prefix,
-}
-
-/// How many leading entries of each of a program's item lists something holds of: those an
-/// earlier set of files lowered (`items::Lowering`), which a later set's passes leave alone, or
-/// those whose implicit drops are elaborated (`Lowered::elaborated`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Prefix {
-    pub bounds: usize,
-    pub enums: usize,
-    pub effects: usize,
-    pub canons: usize,
-    pub structs: usize,
-    pub fns: usize,
-    pub externs: usize,
-    pub handlers: usize,
-    pub consts: usize,
-}
-
-impl Prefix {
-    /// Every entry of `prog`'s lists.
-    pub fn of(prog: &Program) -> Prefix {
-        Prefix {
-            bounds: prog.limits.len(),
-            enums: prog.enums.len(),
-            effects: prog.effects.len(),
-            canons: prog.canons.len(),
-            structs: prog.structs.len(),
-            fns: prog.fns.len(),
-            externs: prog.externs.len(),
-            handlers: prog.handlers.len(),
-            consts: prog.consts.len(),
-        }
-    }
 }
 
 /// A lowering that reported errors: them, and the program it lowered regardless, each failed

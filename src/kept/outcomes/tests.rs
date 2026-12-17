@@ -166,7 +166,7 @@ fn a_copied_body_reads_its_original_expression_facts() {
 /// other-key summary is none.
 #[test]
 fn a_load_s_summary_reads_back_under_that_load_alone() {
-    let tmp = super::super::Scratch::in_temp(checks::SCRATCH).expect("scratch");
+    let tmp = cache::Scratch::in_temp(cache::SCRATCH).expect("scratch");
     let an = Analysis::load("t.weir", BASE, &NoFiles, OPTS);
     let idx = an.accepted().expect("accepted");
     let dir = tmp.path().to_path_buf();
@@ -226,7 +226,7 @@ fn entries_read_back_under_their_key_and_load() {
 /// A kept run is read back from the cache directory.
 #[test]
 fn a_kept_run_reads_back_from_its_directory() {
-    let tmp = super::super::Scratch::in_temp(checks::SCRATCH).expect("scratch");
+    let tmp = cache::Scratch::in_temp(cache::SCRATCH).expect("scratch");
     let an = Analysis::load("t.weir", BASE, &NoFiles, OPTS);
     let idx = an.accepted().expect("accepted");
     let dir = tmp.path().to_path_buf();

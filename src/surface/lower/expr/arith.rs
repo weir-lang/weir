@@ -3,7 +3,8 @@
 //! while an operand is an unsuffixed literal, and the plain float built-ins on floats.
 
 use crate::surface::lower::ity::ITy;
-use crate::surface::{SRule, SurfaceError, ast};
+use crate::surface::read::ast;
+use crate::surface::{SRule, SurfaceError};
 use crate::syntax::{BinOp, Builtin, CapArg, Expr, ExprKind, FloatOp, Lane, ProvedOp, Span};
 use crate::syntax::{BitsOp, ConvertOp, IntTy, Ty};
 

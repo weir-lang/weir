@@ -9,8 +9,8 @@ mod item;
 use super::super::ast::*;
 use super::super::cst::{Child, Node, SyntaxKind};
 use super::super::lex::{Sym, Token, TokenKind};
-use super::super::{SRule, SurfaceError};
 use super::starts_upper;
+use crate::surface::{SRule, SurfaceError};
 use crate::syntax::{
     Abi, BoundAttr, BoundDecl, BoundOptIn, BoundRowAtom, CapArg, CapArgKind, Count, Destr, Edges,
     FactOp, FactTerm, FileId, FloatTy, GroundSpec, HERE, InlineHint, Inside, IntTy, Kind,
@@ -53,9 +53,7 @@ pub fn build_std(file: FileId, src: &str, root: &Node, bodies: Bodies) -> File {
 /// A reached std item's whole body and the field defaults lifted from its declaration. Unlike
 /// in-place lengths, a default's name is independent of its position among the file's items.
 pub fn build_std_item(file: FileId, src: &str, node: &Node) -> (Item, Vec<Item>) {
-    let b = Builder::new(file, src);
-    let item = b.item(node);
-    (item, b.lifted.into_inner())
+    Builder::new(file, src).std_item(node)
 }
 
 /// A string literal's text without its quotes.
@@ -142,6 +140,12 @@ impl<'s> Builder<'s> {
             lifted: Default::default(),
             refused: Default::default(),
         }
+    }
+
+    /// Item `node` built alone (`build_std_item`), with the constants built beside it.
+    fn std_item(self, node: &Node) -> (Item, Vec<Item>) {
+        let item = self.item(node);
+        (item, self.lifted.into_inner())
     }
 
     /// The inline hint member `n` is written with (surface.md §3), when it takes one: `refusal`

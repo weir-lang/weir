@@ -2,6 +2,7 @@
 
 pub mod decls;
 pub mod layered;
+pub mod methods;
 pub mod records;
 mod register;
 pub mod report;
@@ -12,7 +13,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use super::super::nav::{Nav, Target};
-use super::super::{EditFix, ItemPath, ItemPaths, Names, SRule, SurfaceError, UnsafeDenied, ast};
+use super::super::{
+    EditFix, ItemPath, ItemPaths, Names, SRule, SurfaceError, UnsafeDenied, read::ast,
+};
 use super::ity::ITy;
 use super::unused::ImportId;
 use crate::prelude::{CT, HEAP};
@@ -67,6 +70,11 @@ pub fn builtin_type(name: &str) -> bool {
 /// takes either name.
 pub fn is_expr_form(name: &str) -> bool {
     matches!(name, "event" | "abort")
+}
+
+/// Whether `c` is a `const _` (`ast::LiftedFrom::Check`).
+pub(super) fn is_check(c: &ast::Const) -> bool {
+    matches!(&c.lifted, Some(l) if l.from == ast::LiftedFrom::Check)
 }
 
 /// `syntax::reserved_decl_name` over the surface's type names (`builtin_type`).

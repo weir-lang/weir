@@ -20,11 +20,9 @@ use crate::native::visit::{Access, FnUse, Visit, remove_unreached, visit_stmt, v
 pub fn narrow(fns: &mut [MirFn], entry: &str) {
     let graph = Graph::of(fns, entry);
     let may = graph.may_unwind(fns);
-    let plain: Vec<bool> = (fns.iter().enumerate())
-        .map(|(i, f)| f.shape == FnShape::Fallible && !may[i] && !graph.pinned[i])
-        .collect();
+    let plain = graph.plain(fns, &may);
     for (i, f) in fns.iter_mut().enumerate() {
-        fold(f, &graph, &may, &plain);
+        graph.fold(f, &may, &plain);
         if plain[i] {
             make_plain(f);
         }
@@ -144,6 +142,68 @@ impl Graph {
         }
         may
     }
+
+    /// Per function, whether it becomes plain: it is fallible, `may` says it never unwinds and
+    /// no caller outside the program's direct calls reaches it.
+    fn plain(&self, fns: &[MirFn], may: &[bool]) -> Vec<bool> {
+        (fns.iter().enumerate())
+            .map(|(i, f)| f.shape == FnShape::Fallible && !may[i] && !self.pinned[i])
+            .collect()
+    }
+
+    /// `f` with each check of an unwind that is always null folded to its continuation, each
+    /// call of a function made plain called as plain, and the blocks no longer reached removed
+    /// (among them every return of a non-null unwind behind those checks). A call made plain
+    /// writes no unwind, so where something still reads its unwind local a null is written
+    /// there instead.
+    fn fold(&self, f: &mut MirFn, may: &[bool], plain: &[bool]) {
+        let null = null_locals(f, |c, a| self.call_may(c, a, may));
+        for b in &mut f.blocks {
+            if let Terminator::Branch { cond, else_bb, .. } = &b.term
+                && is_null(cond, &null)
+            {
+                b.term = Terminator::Goto(*else_bb);
+            }
+        }
+        remove_unreached(f);
+        let mut read = vec![false; f.locals.len()];
+        for b in &f.blocks {
+            let mut note = |l: LocalId, a: Access| {
+                if a != Access::Def {
+                    read[l.0 as usize] = true;
+                }
+            };
+            for s in &b.stmts {
+                visit_stmt(s, &mut note);
+            }
+            visit_term(&b.term, &mut note);
+        }
+        let made_plain = |sym: &str| self.index.get(sym).is_some_and(|&j| plain[j]);
+        for b in &mut f.blocks {
+            for mut s in std::mem::take(&mut b.stmts) {
+                let nulled = match &mut s {
+                    Stmt::Call {
+                        callee: Callee::Fn(sym),
+                        ret: ret @ RetShape::Fallible { .. },
+                        ..
+                    } if made_plain(sym) => {
+                        let RetShape::Fallible { unw } = std::mem::replace(ret, RetShape::Plain)
+                        else {
+                            unreachable!("matched as fallible")
+                        };
+                        read[unw.0 as usize].then_some(unw)
+                    }
+                    _ => None,
+                };
+                b.stmts.push(s);
+                if let Some(unw) = nulled {
+                    let at = Place::local(unw, MirTy::Ptr);
+                    b.stmts
+                        .push(Stmt::Assign(at, Rvalue::Use(Operand::NullPtr)));
+                }
+            }
+        }
+    }
 }
 
 /// Per local of `f`, whether every value it can hold is null: it is written only whole, by a
@@ -218,58 +278,6 @@ fn escapes<'i>(fns: &[MirFn], index: &'i HashMap<String, usize>) -> Escapes<'i> 
         visit_term(&b.term, &mut v);
     }
     v
-}
-
-/// `f` with each check of an unwind that is always null folded to its continuation, each call
-/// of a function made plain called as plain, and the blocks no longer reached removed (among
-/// them every return of a non-null unwind behind those checks). A call made plain writes no
-/// unwind, so where something still reads its unwind local a null is written there instead.
-fn fold(f: &mut MirFn, graph: &Graph, may: &[bool], plain: &[bool]) {
-    let null = null_locals(f, |c, a| graph.call_may(c, a, may));
-    for b in &mut f.blocks {
-        if let Terminator::Branch { cond, else_bb, .. } = &b.term
-            && is_null(cond, &null)
-        {
-            b.term = Terminator::Goto(*else_bb);
-        }
-    }
-    remove_unreached(f);
-    let mut read = vec![false; f.locals.len()];
-    for b in &f.blocks {
-        let mut note = |l: LocalId, a: Access| {
-            if a != Access::Def {
-                read[l.0 as usize] = true;
-            }
-        };
-        for s in &b.stmts {
-            visit_stmt(s, &mut note);
-        }
-        visit_term(&b.term, &mut note);
-    }
-    let made_plain = |sym: &str| graph.index.get(sym).is_some_and(|&j| plain[j]);
-    for b in &mut f.blocks {
-        for mut s in std::mem::take(&mut b.stmts) {
-            let nulled = match &mut s {
-                Stmt::Call {
-                    callee: Callee::Fn(sym),
-                    ret: ret @ RetShape::Fallible { .. },
-                    ..
-                } if made_plain(sym) => {
-                    let RetShape::Fallible { unw } = std::mem::replace(ret, RetShape::Plain) else {
-                        unreachable!("matched as fallible")
-                    };
-                    read[unw.0 as usize].then_some(unw)
-                }
-                _ => None,
-            };
-            b.stmts.push(s);
-            if let Some(unw) = nulled {
-                let at = Place::local(unw, MirTy::Ptr);
-                b.stmts
-                    .push(Stmt::Assign(at, Rvalue::Use(Operand::NullPtr)));
-            }
-        }
-    }
 }
 
 /// `f`, which never unwinds, with the plain shape: its returns carry the value alone (each

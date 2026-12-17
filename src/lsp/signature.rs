@@ -11,15 +11,15 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use super::cache::{Settled, Shared, elaborated};
-use super::decl::{self, Binder};
+use super::declared::decl::{self, Binder};
 use super::reads;
 use super::text::{Edit, Lines};
 use super::{DocEntry, doc_file};
 use crate::check::Watch;
 use crate::json::Json;
-use crate::surface::cst::{Node, SyntaxKind as K};
-use crate::surface::lex::{Sym, Token, TokenKind};
 use crate::surface::nav::Target;
+use crate::surface::read::cst::{Node, SyntaxKind as K};
+use crate::surface::read::lex::{Sym, Token, TokenKind};
 use crate::syntax::{FileId, Span};
 use crate::{Analysis, query};
 
@@ -424,7 +424,7 @@ pub(super) fn signature_on(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::surface::parse;
+    use crate::surface::read::parse;
 
     fn call(src: &str, marker: &str) -> Option<(String, Option<String>, u32)> {
         let offset = src.find(marker).expect("marker") as u32;

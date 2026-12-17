@@ -40,5 +40,5 @@ Restart VS Code, or run "Developer: Reload Window". VSCodium reads `~/.vscode-os
 ## The grammar
 
 `syntaxes/weir.tmLanguage.json` carries the keyword and built-in lists of
-`editors/nvim/syntax/weir.vim`, which follows the parsers (`src/syntax/`, `src/surface/parse.rs` and `src/surface/parse/`).
+`editors/nvim/syntax/weir.vim`, which follows the parsers (`src/syntax/`, `src/surface/read/parse.rs` and `src/surface/read/parse/`).
 A change to those lists changes both files.

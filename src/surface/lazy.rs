@@ -7,9 +7,9 @@
 
 use crate::fxhash::FxSet;
 
-use super::ast;
-use super::cst::{Node, SyntaxKind as K};
-use super::lex::{Sym, Token, TokenKind};
+use super::read::ast;
+use super::read::cst::{Node, SyntaxKind as K};
+use super::read::lex::{Sym, Token, TokenKind};
 
 /// The `use` lines of std a program follows only when it names an item of their file that
 /// reaches the line's names, calls a trait impl the line gates, or loads the line's module
@@ -194,7 +194,7 @@ pub(crate) struct Written {
     /// is named only by its type's path, so `u64::MAX` and a type parameter `E` load no module
     /// of `f64`'s (decision 10490).
     pub consts: FxSet<(&'static str, &'static str)>,
-    /// The keys of the tokens the lowerer turns into calls of std (`lower::trigger`).
+    /// The keys of the tokens the lowerer turns into calls of std (`trigger`).
     pub triggers: FxSet<&'static str>,
     /// Every identifier written after a `.`, a method's or a field's name: what reaches
     /// `std::bytes`, whose functions are methods of a byte view.
@@ -214,7 +214,7 @@ pub(crate) fn written(
         if t.is_trivia() {
             return;
         }
-        if let Some(k) = super::lower::trigger(node, t.kind, t.text(src)) {
+        if let Some(k) = trigger(node, t.kind, t.text(src)) {
             out.triggers.insert(k);
         }
         if t.kind == TokenKind::Ident {
@@ -239,6 +239,84 @@ pub(crate) fn written(
         }
         before = [before[1], Some(t)];
     });
+}
+
+/// The key of a token that makes the lowerer call std (the lowering's `SUGAR`), by the node
+/// holding it and its text: a comparison but one Core W makes itself (`builtin_comparison`), a
+/// string literal pattern (tested by `==`), an index or an array, a range, a `for`, a
+/// closure-trait bound, a tuple's parenthesis (in an expression, a type or a pattern), an
+/// interpolated literal and an effect parameter's bound (`handler H<E: effect>`).
+pub(crate) fn trigger(node: &Node, token: TokenKind, text: &str) -> Option<&'static str> {
+    Some(match (node.kind, token) {
+        (K::ExprBinary, TokenKind::Sym(Sym::EqEq | Sym::Ne)) if !builtin_comparison(node, true) => {
+            "=="
+        }
+        (K::PatternAlt, TokenKind::Str | TokenKind::ByteStr) => "==",
+        (K::ExprBinary, TokenKind::Sym(Sym::Lt | Sym::Gt | Sym::Le | Sym::Ge))
+            if !builtin_comparison(node, false) =>
+        {
+            "<"
+        }
+        (
+            K::IndexArg | K::ExprIndex | K::ExprArray | K::ExprArrayList | K::Pattern,
+            TokenKind::Sym(Sym::LBracket),
+        ) => "[",
+        // A counted `for` over a range is a Core W loop (control.rs `lower_for`), which calls
+        // nothing of std, and its `..` is its own separator, no range value.
+        (K::ExprFor, TokenKind::Sym(Sym::DotDot | Sym::DotDotEq)) => return None,
+        (K::ExprFor, TokenKind::Kw) if counted(node) => return None,
+        (_, TokenKind::Sym(Sym::DotDot | Sym::DotDotEq)) => "..",
+        (K::ExprFor, TokenKind::Kw) => "for",
+        // A closure-trait bound `F: Fn(A) -> R`, whose one keyword is a `Fn` no identifier writes.
+        (K::FnBound, TokenKind::Kw) => "Fn",
+        (K::ExprTuple | K::PatternAlt | K::Ty, TokenKind::Sym(Sym::LParen)) if tuple(node) => "(",
+        (_, TokenKind::Interp(_)) => "f\"",
+        (K::TBound, TokenKind::Kw) if text == "effect" => "<effect>",
+        _ => return None,
+    })
+}
+
+/// Whether comparison `node` is one Core W makes itself, whatever the other operand's type
+/// (src/surface/lower/expr/compare.rs, `Compared::Number` and `Compared::Bool`): an operand is
+/// an integer, byte, `char` or float literal, negated or not, or for `==` and `!=` (`eq`) a
+/// `Bool` one. An operand of another type than the literal's is an error, which names no trait.
+fn builtin_comparison(node: &Node, eq: bool) -> bool {
+    fn literal(n: &Node, eq: bool) -> bool {
+        match n.kind {
+            K::ExprLit => n.tokens().next().is_some_and(|t| match t.kind {
+                TokenKind::Int(..) | TokenKind::Char(_) | TokenKind::Float(_) => true,
+                // `true` and `false`, the literals the parser makes keywords.
+                TokenKind::Kw => eq,
+                _ => false,
+            }),
+            K::ExprUnary => {
+                let minus = n.tokens().next().map(|t| t.kind) == Some(TokenKind::Sym(Sym::Minus));
+                minus && n.child_nodes().next().is_some_and(|l| literal(l, false))
+            }
+            _ => false,
+        }
+    }
+    node.child_nodes().any(|operand| literal(operand, eq))
+}
+
+/// Whether `for` loop `node` iterates a range, `for i in lo..hi` (`..=`), whose `..` the
+/// parser keeps as the loop's own token (`allow_range`).
+fn counted(node: &Node) -> bool {
+    (node.tokens()).any(|t| matches!(t.kind, TokenKind::Sym(Sym::DotDot | Sym::DotDotEq)))
+}
+
+/// Whether expression, type or pattern `node`, whose own tokens hold a `(`, is a tuple
+/// (`std::tuple`'s `TupleN`): one opening with `(` (an `ExprTuple` always does), but a type so
+/// written with no `,` (`()`, `(T)`), which is no tuple.
+fn tuple(node: &Node) -> bool {
+    let mut toks = node.tokens();
+    let opens = toks
+        .next()
+        .is_some_and(|t| t.kind == TokenKind::Sym(Sym::LParen));
+    match node.kind {
+        K::Ty => opens && toks.any(|t| t.kind == TokenKind::Sym(Sym::Comma)),
+        _ => opens,
+    }
 }
 
 /// A top-level part of a std file, by how a program reaches it.
@@ -450,7 +528,7 @@ pub(crate) fn drop_items(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::surface::parse;
+    use crate::surface::read::parse;
     use crate::syntax::FileId;
     use std::collections::HashSet;
 

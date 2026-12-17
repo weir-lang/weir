@@ -3,6 +3,8 @@
 use super::calls::CallSlots;
 use super::carrier::{ChargedBy, Extent, Held};
 use super::edges::Entrant;
+use super::raw::lent_msg;
+use super::view::QuietRead;
 use super::withfacts::Precheck;
 use super::*;
 use withfacts::iface_fact;
@@ -351,13 +353,6 @@ fn lent_misuses(b: &Block, lent: &str) -> Vec<Span> {
         .collect()
 }
 
-/// R-UnsafeScope clause 3's message for the `resize` clause's block parameter `m`.
-pub(super) fn lent_msg(m: &str) -> String {
-    format!(
-        "`{m}` borrows the block of the caller's live allocation that `resize` lends: outside `unsafe {{ … }}` the clause only forwards it to an `Alloc`'s `resize`, since a block taken out of `*{m}` could be freed or handed out while the allocation still holds its elements"
-    )
-}
-
 /// The capabilities, of Δ_inst and its own, that `h`'s `finally` names (`WithFacts::fin_caps`):
 /// those it takes from outside it (`free_names`), not a `with` binder of its own spelled alike.
 fn finally_caps(h: &HandlerDecl) -> BTreeSet<String> {
@@ -491,18 +486,6 @@ struct Repeat<'p> {
     uids: usize,
     #[cfg_attr(not(debug_assertions), allow(dead_code))]
     reads: Vec<QuietRead<'p>>,
-}
-
-/// A read of the driver's `View` a silent clause check makes, as a debug build logs it
-/// (`Checker::note_quiet`): a summary, a unit's code run unread, a divergence or frame-cycle
-/// answer, a drop body's glue computed.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) enum QuietRead<'p> {
-    Summary(Unit<'p>, view::Part),
-    Reached(Unit<'p>),
-    Reach(Unit<'p>),
-    Cycle(Unit<'p>, Unit<'p>),
-    GlueStart(&'p str),
 }
 
 /// What checking a handler's `finally` tells (`Checker::check_finally`).
@@ -3333,18 +3316,6 @@ impl<'p> Checker<'p> {
         reads
     }
 
-    /// A debug build logs `r`, a read of `view`, while a silent clause check that
-    /// `clause_with_ty` may skip runs (`Checker::skip_repeat`).
-    #[inline]
-    pub(super) fn note_quiet(&mut self, r: QuietRead<'p>) {
-        #[cfg(debug_assertions)]
-        if let Some(log) = &mut self.quiet_reads {
-            log.push(r);
-        }
-        #[cfg(not(debug_assertions))]
-        let _ = r;
-    }
-
     /// What a silent clause check begun at `m` (`quiet_mark`) leaves a repeat of it to do, if a
     /// repeat may be skipped: none when the check made a region identity, which the repeat
     /// would make under a new `name#n`, or added a frame or abort hold, whose fact may name a
@@ -4321,24 +4292,6 @@ fn merge_stores(
 ) {
     for (tp, rs) in more {
         into.entry(tp).or_default().extend(rs);
-    }
-}
-
-/// Meets `into`'s destroyers' pools per type parameter with `more`'s (`Ctx::destroy_pools`): a
-/// parameter keeps the capability parameters every pool holds.
-pub(super) fn meet_pools(
-    into: &mut BTreeMap<String, BTreeSet<String>>,
-    more: BTreeMap<String, BTreeSet<String>>,
-) {
-    for (tp, held) in more {
-        match into.entry(tp) {
-            std::collections::btree_map::Entry::Occupied(mut e) => {
-                e.get_mut().retain(|c| held.contains(c));
-            }
-            std::collections::btree_map::Entry::Vacant(e) => {
-                e.insert(held);
-            }
-        }
     }
 }
 

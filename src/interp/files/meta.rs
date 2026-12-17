@@ -12,24 +12,6 @@ const NO_FOLLOW: i128 = 0;
 /// The nanoseconds in a second.
 const NS: i64 = 1_000_000_000;
 
-/// A metadata record's values (systems.md §27.3), written as `StatField` lays them out.
-#[derive(Clone, Debug)]
-pub(in crate::interp) struct Stat {
-    mode: u32,
-    nlink: u32,
-    uid: u32,
-    gid: u32,
-    blksize: u32,
-    ino: u64,
-    size: u64,
-    blocks: u64,
-    dev: u64,
-    rdev: u64,
-    /// Access, modification, status change and birth, in nanoseconds since 1970.
-    times: [i64; 4],
-    mask: u32,
-}
-
 impl Stat {
     /// The record's bytes.
     fn encode(&self) -> [u8; StatField::LEN] {

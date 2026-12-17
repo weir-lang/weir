@@ -347,7 +347,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             let ty = d.ans_mty;
             let (cl_val, cl_unw) = self.call_fallible(ty, Callee::Fn(sym), args);
             if let Some((backing, env, fp)) = chunk {
-                let layout = crate::native::frame::chunk_layout();
+                let layout = crate::native::passes::frame::chunk_layout();
                 let args = [backing, env, fp].into_iter().chain(layout);
                 self.rt(None, RtFn::FrameChunkFree, args.collect());
             }

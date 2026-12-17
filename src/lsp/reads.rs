@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex, Weak};
 
 use crate::Analysis;
 use crate::check::{Explanation, Watch};
-use crate::surface::cst::Node;
-use crate::surface::parse;
+use crate::surface::read::cst::Node;
+use crate::surface::read::parse;
 use crate::syntax::FileId;
 
 /// How many texts and analyses each memo keeps: the open documents' and the declarations'

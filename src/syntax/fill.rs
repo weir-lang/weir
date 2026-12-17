@@ -322,6 +322,75 @@ pub fn fill_homes(prog: &mut Program) {
     super::derive_canon_bounds(prog);
 }
 
+/// Checks whether a `let`'s inferred type requires a type annotation in Core W (surface.md §8):
+/// "a `let` whose type is (or holds) a homed type whose home is not `_` is annotated with its
+/// inferred type, because Core W fills an unwritten home with `_`".
+/// Note: inside `Box[r] T`, `Ref[r] T`, `Ptr[r] T`, `Gen[r] T` and `Rc[r] T`, Core W
+/// fills an unwritten home of `T` with `r` (`syntax::fill_homes`), so `T` only needs annotation if
+/// its home is not `r`.
+/// Also note: Core W rejects `let` annotations of `Fn` types (W-FnValue / closures are unnameable in let).
+pub(crate) fn needs_homed_let_annotation(ty: &Ty) -> bool {
+    if matches!(ty, Ty::Fn(..)) {
+        return false;
+    }
+    has_non_default_home(ty, AMBIENT)
+}
+
+/// Mirrors `syntax::fill_homes`: whether a home in `ty` differs from the one Core W would fill in.
+fn has_non_default_home(ty: &Ty, default_home: &str) -> bool {
+    match ty {
+        Ty::Named(_, h, args) => {
+            h.as_deref().is_some_and(|r| r != default_home)
+                || args.iter().any(|a| has_non_default_home(a, default_home))
+        }
+        Ty::Boxed(r, inner)
+        | Ty::RRef(r, inner)
+        | Ty::Ptr(r, inner)
+        | Ty::Gen(r, inner)
+        | Ty::Rc(_, r, inner) => has_non_default_home(inner, r),
+        Ty::Borrow(_, inner, _)
+        | Ty::Slice(inner)
+        | Ty::Atomic(inner)
+        | Ty::Mutex(inner)
+        | Ty::Array(_, inner)
+        | Ty::Cont(inner, _)
+        | Ty::Queue(inner, _)
+        | Ty::Slots(inner, _) => has_non_default_home(inner, default_home),
+        Ty::Owner(_, _, ts) => ts.iter().any(|t| has_non_default_home(t, HOME)),
+        Ty::Dyn(_, _, _, f) => {
+            (f.caps.iter().flat_map(|c| &c.effect_args))
+                .any(|(a, _)| has_non_default_home(a, AMBIENT))
+                || f.params.iter().any(|p| has_non_default_home(p, AMBIENT))
+                || has_non_default_home(&f.ret, AMBIENT)
+        }
+        Ty::Fn(f) => {
+            (f.caps.iter().flat_map(|c| &c.effect_args))
+                .any(|(a, _)| has_non_default_home(a, AMBIENT))
+                || f.params.iter().any(|p| has_non_default_home(p, AMBIENT))
+                || has_non_default_home(&f.ret, AMBIENT)
+        }
+        Ty::Unit
+        | Ty::Int
+        | Ty::Bool
+        | Ty::Char
+        | Ty::Str
+        | Ty::Never
+        | Ty::Error
+        | Ty::NewQueue
+        | Ty::Waker
+        | Ty::Fd
+        | Ty::Group
+        | Ty::Mem(_)
+        | Ty::NewSlots
+        | Ty::Answer(_)
+        | Ty::Param(_)
+        | Ty::Fixed(_)
+        | Ty::Float(_)
+        | Ty::Simd(..)
+        | Ty::Mask(..) => false,
+    }
+}
+
 /// R-Owner: an owner field takes the region it owns as its brand: a homed struct's, `home`
 /// (R-Home clause 15), and a handler's, the instance's `_`, unless the handler is an allocator,
 /// whose owner field owns no region of the instance's types. A parameter that is or borrows an

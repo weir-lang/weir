@@ -11,12 +11,13 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use super::BodyLowerer;
+use crate::surface::SRule;
 use crate::surface::drops::WILD_SLOT;
 use crate::surface::lower::caps::Moved;
 use crate::surface::lower::env::{Env, subst_for};
 use crate::surface::lower::ity::{IRegion, ISubst, ITy, member_ty};
 use crate::surface::lower::pattern::{self, Occ, Pat};
-use crate::surface::{SRule, ast};
+use crate::surface::read::ast;
 use crate::syntax::{
     ArrayOp, BinOp, Block, Builtin, Destr, EnumDecl, Expr, ExprKind, FieldInit, IntTy, Len,
     MatchArm, MatchMode, Mutability, Span, Stmt, TypeParam, VariantDecl, VariantPat,

@@ -3,42 +3,26 @@
 
 use std::collections::HashMap;
 
-use super::apply::LoweredRecv;
+use super::apply::{ITERATOR, LoweredRecv, iter_fix, written};
 use super::resolve::CANON_BOUND_DEPTH;
-use super::simd::vector_method;
-use super::types::{Inst, Shape};
+use super::types::{Inst, MethodBuiltin, Shape};
 use super::{BodyLowerer, PlaceUse, RecvProbe, Seen, indexed_place};
+use crate::surface::SRule;
 use crate::surface::lower::Made;
 use crate::surface::lower::caps::{CapEffect, CapEntry, resolve_bare_op, resolve_cap_param};
 use crate::surface::lower::closure::FN_TRAITS;
-use crate::surface::lower::env::{
-    Env, HandlerAnswer, Head, InherentMethod, TraitImplInfo, is_expr_form, subst_for, ty_head,
-};
+use crate::surface::lower::env::{Env, HandlerAnswer, is_expr_form, subst_for, ty_head};
 use crate::surface::lower::ity::{ICapParam, IRegion, ISubst, ITy, fmt_ity, subst_ty_to_ity};
 use crate::surface::lower::ty::TpNames;
 use crate::surface::nav::Target;
-use crate::surface::{EditFix, SRule, SurfaceError, ast};
+use crate::surface::read::ast;
 use crate::syntax::RootEffect;
 use crate::syntax::{
-    AtomicOp, Builtin, BytesOp, CapArg, CapArgKind, ConvertOp, Expr, ExprKind, FloatOp, FloatTy,
-    GenOp, IntTy, Kind, Mutability, ParamSort, RawOp, SimdOp, Span, SurfaceTy, Ty, TyClass,
-    TypeParam, WordOp,
+    Builtin, CapArg, CapArgKind, ConvertOp, Expr, ExprKind, FloatOp, FloatTy, IntTy, Kind,
+    Mutability, ParamSort, RawOp, SimdOp, Span, SurfaceTy, Ty, TypeParam, WordOp,
 };
 
 const LOCK: &str = RootEffect::Lock.name();
-
-/// What a built-in method call `x.m(…)` lowers to, `x` first (surface.md §10).
-enum MethodBuiltin {
-    Call(Builtin),
-    /// `std::buf`'s method `m` on a `Buf`, or the field `len` of a `Buf` or `Slice`.
-    Buf,
-    /// `l.with_lock(&m, f)` on a `Mutex`.
-    WithLock,
-}
-
-/// How a built-in method takes its receiver `x`: as it is (`None`), read through every `&`
-/// (`Value`), or borrowed unless it is a borrow already (`Shared`, `Mut`).
-type RecvPass = Option<ast::RecvKind>;
 
 /// What an index receiver `base[index]` is to its method, by `base`'s type.
 #[derive(Clone, Copy)]
@@ -56,45 +40,38 @@ pub(super) enum IndexRecv {
     Range,
 }
 
-/// What `recv`, `base[index]`, is to method `m` as its receiver (`IndexRecv`), kept once `base`'s
-/// type is known (`seen`), with the view `base` is.
-fn index_recv(
-    bl: &mut BodyLowerer<'_>,
-    recv: &ast::Expr,
-    base: &ast::Expr,
-    index: &ast::IndexArg,
-    m: &str,
-) -> IndexRecv {
-    if let Some(r) = bl.seen(recv, |s| match s {
-        Seen::IndexRecv(r) => Some(*r),
-        _ => None,
-    }) {
-        return r;
-    }
-    let (r, view, known) = bl.peek(base, |s, t| {
-        let r = match (s.view_elem(t), index) {
-            (None, _) => IndexRecv::Byte,
-            (Some(_), ast::IndexArg::Range { .. }) => IndexRecv::Range,
-            (Some(e), ast::IndexArg::Elem(_)) => match s.builtin_method(&e, m) {
-                Some((MethodBuiltin::Buf, None)) => IndexRecv::Len,
-                _ => IndexRecv::Elem,
-            },
-        };
-        (r, s.view_of_ty(t), !s.infer.has_unsolved(t))
-    });
-    if known {
-        bl.see(recv, Seen::IndexRecv(r));
-        bl.see(base, Seen::View(view));
-    }
-    r
-}
-
-/// A receiver as its author wrote it, where it is a name or a field path of one (`r.row`).
-fn written(e: &ast::Expr) -> Option<String> {
-    match &e.kind {
-        ast::ExprKind::Name(id) => Some(id.name.clone()),
-        ast::ExprKind::Field(base, f) => Some(format!("{}.{}", written(base)?, f.name)),
-        _ => None,
+impl BodyLowerer<'_> {
+    /// What `recv`, `base[index]`, is to method `m` as its receiver (`IndexRecv`), kept once
+    /// `base`'s type is known (`seen`), with the view `base` is.
+    fn index_recv(
+        &mut self,
+        recv: &ast::Expr,
+        base: &ast::Expr,
+        index: &ast::IndexArg,
+        m: &str,
+    ) -> IndexRecv {
+        if let Some(r) = self.seen(recv, |s| match s {
+            Seen::IndexRecv(r) => Some(*r),
+            _ => None,
+        }) {
+            return r;
+        }
+        let (r, view, known) = self.peek(base, |s, t| {
+            let r = match (s.view_elem(t), index) {
+                (None, _) => IndexRecv::Byte,
+                (Some(_), ast::IndexArg::Range { .. }) => IndexRecv::Range,
+                (Some(e), ast::IndexArg::Elem(_)) => match s.builtin_method(&e, m) {
+                    Some((MethodBuiltin::Buf, None)) => IndexRecv::Len,
+                    _ => IndexRecv::Elem,
+                },
+            };
+            (r, s.view_of_ty(t), !s.infer.has_unsolved(t))
+        });
+        if known {
+            self.see(recv, Seen::IndexRecv(r));
+            self.see(base, Seen::View(view));
+        }
+        r
     }
 }
 
@@ -200,193 +177,6 @@ fn tparam_text(p: &str) -> &str {
     match p {
         "Self_" => "Self",
         p => p,
-    }
-}
-
-/// `std::iter::Iterator`'s Core W name, the trait an `iter()` result answers (`iter_bridge`).
-pub(super) const ITERATOR: &str = "Iterator__std__iter";
-
-/// The fix writing `iter().` before method `m` of a call with `args` arguments: the method of
-/// the receiver's iterator (`iter_bridge`), whatever parentheses the receiver is written in;
-/// machine-applicable when `applicable`, as where `iter` takes no capability out of scope.
-fn iter_fix(m: &ast::Ident, args: usize, applicable: bool) -> EditFix {
-    let call = if args == 0 { "()" } else { "(…)" };
-    let title = format!(
-        "call `{}` on its iterator: `.iter().{}{call}`",
-        m.name, m.name
-    );
-    let at = Span {
-        hi: m.span.lo,
-        ..m.span
-    };
-    EditFix::one(title, applicable, at, "iter().".to_string())
-}
-
-/// The built-ins a method call `x.m(…)` spells with `x` itself first (surface.md §10), by
-/// method name: what `receiver_builtin` dispatches on and `builtin_methods` lists.
-const RECEIVER_BUILTINS: [(&str, Builtin); 9] = [
-    ("unwrap", Builtin::Unwrap),
-    ("expect", Builtin::Expect),
-    ("wrap", Builtin::Convert(ConvertOp::Wrap)),
-    ("sat", Builtin::Convert(ConvertOp::Sat)),
-    ("nearest", Builtin::Convert(ConvertOp::Nearest)),
-    ("alloc_ref", Builtin::AllocRef),
-    ("leak_ref", Builtin::LeakRef),
-    ("gen_new", Builtin::Gen(GenOp::New)),
-    ("free_node", Builtin::Gen(GenOp::Free)),
-];
-
-/// The built-in of `RECEIVER_BUILTINS` a method call `x.m(…)` spells, when the type of `x`
-/// through every `&`, `base`, is one the built-in takes or is still open: an `Option` for
-/// `unwrap` and `expect`, a number or a `char` for the conversions (which Core W judges: a
-/// `char` takes none of them, R-Convert), an owner for the region built-ins.
-/// On any other type `m` is that type's own method.
-fn receiver_builtin(method: &str, base: &ITy) -> Option<Builtin> {
-    let &(_, b) = RECEIVER_BUILTINS.iter().find(|(m, _)| *m == method)?;
-    let takes = match b {
-        Builtin::Unwrap | Builtin::Expect => matches!(base, ITy::Named(n, ..) if n == "Option"),
-        Builtin::Convert(_) => {
-            matches!(
-                base,
-                ITy::Int | ITy::Fixed(_) | ITy::Float(_) | ITy::Char | ITy::Simd(..)
-            )
-        }
-        _ => matches!(base, ITy::Owner(..)),
-    };
-    (takes || matches!(base, ITy::Var(_) | ITy::Error | ITy::Never)).then_some(b)
-}
-
-/// The integer built-in a method call `x.m(…)` spells with its receiver first (surface.md §10),
-/// by the built-in's own name: one typed over the fixed-width integers or the unsigned ones
-/// (`Sig::t`), or a `checked_*` or `saturating_*` one, typed over `Int` too (decision 4305).
-fn int_method(method: &str) -> Option<Builtin> {
-    Builtin::from_name(method).filter(|&b| is_int_method(b))
-}
-
-/// Whether `b` is an integer method built-in (`int_method`).
-fn is_int_method(b: Builtin) -> bool {
-    b.spec()
-        .sig
-        .is_some_and(|s| matches!(s.t, TyClass::Fixed | TyClass::Unsigned))
-        || int_receiver_method(b)
-}
-
-/// Whether integer method built-in `b` also takes an `Int` receiver: `checked_*` and
-/// `saturating_*` (decision 4305).
-fn int_receiver_method(b: Builtin) -> bool {
-    matches!(
-        b,
-        Builtin::CheckedAdd
-            | Builtin::CheckedSub
-            | Builtin::CheckedMul
-            | Builtin::CheckedDiv
-            | Builtin::CheckedRem
-            | Builtin::SaturatingAdd
-            | Builtin::SaturatingSub
-            | Builtin::SaturatingMul
-    )
-}
-
-/// The float built-ins a method call on an `f32` or `f64` spells, with the receiver first
-/// (systems.md §1.7).
-const FLOAT_METHODS: [(&str, FloatOp); 11] = [
-    ("abs", FloatOp::Abs),
-    ("sqrt", FloatOp::Sqrt),
-    ("floor", FloatOp::Floor),
-    ("ceil", FloatOp::Ceil),
-    ("trunc", FloatOp::Trunc),
-    ("round", FloatOp::Round),
-    ("mul_add", FloatOp::MulAdd),
-    ("min", FloatOp::Min),
-    ("max", FloatOp::Max),
-    ("is_nan", FloatOp::IsNan),
-    ("to_bits", FloatOp::ToBits),
-];
-
-fn float_method(method: &str) -> Option<FloatOp> {
-    (FLOAT_METHODS.iter())
-        .find(|(m, _)| *m == method)
-        .map(|&(_, op)| op)
-}
-
-/// The byte built-ins a method of a `Str` (`true`) or of a byte view or byte array (`false`)
-/// spells, with the receiver first. A byte view's `len` is its field and `copy_from_slice`
-/// is `copy_bytes` (`lower_array_method`), as every slice's are; `get` is `std::slice`'s.
-const VIEW_METHODS: [(&str, bool, BytesOp); 7] = [
-    ("len", true, BytesOp::StrLen),
-    ("byte", true, BytesOp::StrByte),
-    ("as_bytes", true, BytesOp::StrBytes),
-    ("set", false, BytesOp::Put),
-    ("put_str", false, BytesOp::PutStr),
-    ("put_bytes", false, BytesOp::PutBytes),
-    ("align_offset", false, BytesOp::AlignOffset),
-];
-
-/// The method of an `Atomic` (or a borrow of one) for atomic op `op`, with `&x` first
-/// (`into_inner` takes `x` itself): the op's name without its `atomic_` prefix; `atomic(v)`
-/// makes one and is no method.
-fn atomic_method_name(op: AtomicOp) -> Option<&'static str> {
-    (op != AtomicOp::New).then(|| op.name().strip_prefix("atomic_").unwrap_or(op.name()))
-}
-
-fn atomic_method(method: &str) -> Option<Builtin> {
-    (AtomicOp::ALL.iter().copied())
-        .find(|&op| atomic_method_name(op) == Some(method))
-        .map(Builtin::Atomic)
-}
-
-/// The built-in methods the surface finds on a receiver of the type named `head` (`Int`,
-/// `u8`…`isize`, `f32`, `f64`, `char`, `Simd`, `Mask`, `Option`, `Arena`, `Tracked`, `Pool`,
-/// `Str`, `[u8]`, `Atomic`, `Mutex`), from the tables `builtin_method` dispatches on: what a
-/// `#[builtin]` method of an `impl` of `head` may declare (surface.md §3 "Built-in
-/// declarations"). A name is listed where the surface finds it; Core W may still refuse the
-/// receiver (`carryless_mul` on a signed integer, `gen_new` on an arena).
-pub fn builtin_methods(head: &str) -> Vec<&'static str> {
-    let receiver = |pick: fn(Builtin) -> bool| {
-        (RECEIVER_BUILTINS.iter())
-            .filter(move |&&(_, b)| pick(b))
-            .map(|&(m, _)| m)
-    };
-    let convert = || receiver(|b| matches!(b, Builtin::Convert(_)));
-    let ints = |all: bool| {
-        (Builtin::all())
-            .filter(move |&b| is_int_method(b) && (all || int_receiver_method(b)))
-            .map(Builtin::name)
-    };
-    let floats = || FLOAT_METHODS.iter().map(|&(m, _)| m);
-    let view = |on_str: bool| {
-        (VIEW_METHODS.iter())
-            .filter(move |&&(_, s, _)| s == on_str)
-            .map(|&(m, _, _)| m)
-    };
-    let vector = |mask: bool| {
-        (super::simd::VECTOR_METHODS.iter())
-            .filter(move |&&(k, _, _)| k == mask)
-            .map(|&(_, m, _)| m)
-    };
-    match head {
-        "Int" => ints(false).chain(convert()).collect(),
-        "f32" | "f64" => floats().chain(convert()).collect(),
-        "Simd" => (vector(false)
-            .chain(ints(true))
-            .chain(floats())
-            .chain(convert()))
-        .collect(),
-        "Mask" => vector(true).collect(),
-        "Option" => receiver(|b| matches!(b, Builtin::Unwrap | Builtin::Expect)).collect(),
-        "Arena" | "Tracked" | "Pool" => {
-            receiver(|b| matches!(b, Builtin::AllocRef | Builtin::LeakRef | Builtin::Gen(_)))
-                .collect()
-        }
-        "Str" => view(true).collect(),
-        "[u8]" => view(false).collect(),
-        "Atomic" => AtomicOp::ALL
-            .iter()
-            .filter_map(|&op| atomic_method_name(op))
-            .collect(),
-        "Mutex" => vec!["with_lock"],
-        _ if IntTy::from_name(head).is_some() => ints(true).chain(convert()).collect(),
-        _ => Vec::new(),
     }
 }
 
@@ -1875,7 +1665,7 @@ impl BodyLowerer<'_> {
         }
         let indexed = match &recv.kind {
             ast::ExprKind::Index { base, index } => {
-                match index_recv(self, recv, base, index, mname) {
+                match self.index_recv(recv, base, index, mname) {
                     IndexRecv::Len => {
                         let mut full = vec![recv.clone()];
                         full.extend_from_slice(args);
@@ -2307,257 +2097,6 @@ impl BodyLowerer<'_> {
             let _ = self.lower_expr(a, None);
         }
         self.error_node(span)
-    }
-
-    /// `S-Cap` at `x.m(a…)` naming only trait `tr` (Core W name, surface name)'s `m`, where
-    /// `self_ty` is concrete and no canonical impl of `tr` has its head (one that does fails for
-    /// its arguments, an untyped literal's or another argument's type): the message says the type
-    /// does not implement it, and the fix names what does reach an `m`: `derefs` dereferences of
-    /// `x` to a view's built-in (`(*row).len()` on a `&&[u8]`, `(**b)` through a `Box`; with none,
-    /// `method_on` took the built-in already), else an inherent method of `self_ty` taking the
-    /// call's arguments with `m` among the words of its name (`byte_len` on a `String`).
-    pub(super) fn unimplemented_method(
-        &mut self,
-        err: &mut SurfaceError,
-        (tr_core, tr): (&str, &str),
-        (self_ty, derefs): (&ITy, usize),
-        (recv, method, args): (&ast::Expr, &ast::Ident, usize),
-    ) {
-        let ty = self.infer.resolve(self_ty);
-        let mut base = &ty;
-        while let ITy::Borrow(_, inner, _) = base {
-            base = inner;
-        }
-        if matches!(base, ITy::Var(_) | ITy::Param(_) | ITy::Error)
-            || !self.impl_candidates(tr_core, &ty).is_empty()
-        {
-            return;
-        }
-        let m = method.name.as_str();
-        let shown = fmt_ity(&ty);
-        err.msg = format!(
-            "{}: `{m}` here is trait `{tr}`'s method, which `{shown}` does not implement",
-            err.msg
-        );
-        let fix = if let Some(applicable) = self.iter_bridge(&ty, tr_core, method.span) {
-            iter_fix(method, args, applicable)
-        } else if self.builtin_method(&ty, m).is_some() {
-            let stars = "*".repeat(derefs);
-            let title = match written(recv) {
-                Some(x) => format!("write `({stars}{x}).{m}(…)`: the view's built-in `{m}`"),
-                None => {
-                    format!("write `({stars}…)` around the receiver: the view's built-in `{m}`")
-                }
-            };
-            EditFix {
-                title,
-                applicable: false,
-                edits: vec![
-                    (
-                        Span {
-                            hi: recv.span.lo,
-                            ..recv.span
-                        },
-                        format!("({stars}"),
-                    ),
-                    (
-                        Span {
-                            lo: recv.span.hi,
-                            ..recv.span
-                        },
-                        ")".to_string(),
-                    ),
-                ],
-            }
-        } else {
-            let Some(head) = ty_head(base) else { return };
-            let decls = &self.env.decls;
-            let takes = |im: &InherentMethod| {
-                let sig = decls.fn_sig(&im.core_fn);
-                sig.is_some_and(|s| s.params.len() == args + 1)
-            };
-            let taken = (decls.inherent_methods(head).into_iter().flatten())
-                .filter(|(_, im)| im.recv.is_some() && (im.public || im.file == method.span.file))
-                .filter(|(_, im)| takes(im))
-                .map(|(n, _)| n);
-            let left_out = (decls.left_out_public(head).iter())
-                .filter(|l| l.args == args)
-                .map(|l| &l.name);
-            let near = (taken.chain(left_out))
-                .filter(|n| n.split('_').any(|w| w == m))
-                .min();
-            let Some(near) = near else { return };
-            let title = format!("write `{near}`, the type's own method whose name holds `{m}`");
-            EditFix::one(title, false, method.span, near.clone())
-        };
-        err.fix = Some(Box::new(fix));
-    }
-
-    /// Whether `self_ty`, a type with no impl of trait `tr` (a Core W name) by its head, has an
-    /// inherent `iter()` visible at `at`, taking only its receiver, whose result's type is an
-    /// iterator with an impl of `tr`, as a range (`std::iter::Range`'s `iter`) or a `Buf` has:
-    /// `x.m(…)` of `tr`'s method `m` is then `x.iter().m(…)`. `Some(true)` when the capabilities
-    /// that `iter` itself takes resolve at `self_ty` too, so the fix applies as it is (not
-    /// `('a'..'e').step_by(2)`, whose `iter` needs `Step<char>`).
-    fn iter_bridge(&mut self, self_ty: &ITy, tr: &str, at: Span) -> Option<bool> {
-        let ty = self.infer.resolve(self_ty);
-        let mut base = &ty;
-        while let ITy::Borrow(_, inner, _) = base {
-            base = inner;
-        }
-        let decls = &self.env.decls;
-        let im = (decls.inherent_methods(ty_head(base)?)?.get("iter"))
-            .filter(|im| im.recv.is_some() && (im.public || im.file == at.file))?;
-        let sig = decls.fn_sig(&im.core_fn)?.clone();
-        let made = Head::of_target(&sig.ret, &sig.tparams)?;
-        let has = |tr: &str, h: Option<&Head>| {
-            (decls.impls_of(tr)).is_some_and(|i| !i.candidates(h).is_empty())
-        };
-        let bridges = sig.params.len() == 1
-            && has(ITERATOR, Some(&made))
-            && has(tr, Some(&made))
-            && !has(tr, Head::of(base).as_ref());
-        if !bridges {
-            return None;
-        }
-        let base = base.clone();
-        let snap = self.infer.snapshot();
-        let targs = self.fresh_targs(TypeParam::types(&sig.tparams).count(), at);
-        let inst = self.instantiate(&sig.tparams, targs);
-        let mut recv = inst.ty(&sig.params[0].ty);
-        while let ITy::Borrow(_, inner, _) = recv {
-            recv = *inner;
-        }
-        let resolve = self.infer.unify_up_to_regions(&recv, &base)
-            && sig.caps.iter().all(|cp| {
-                let cp = ICapParam::from_cap_param(cp);
-                let raw = (cp.effect_args.iter())
-                    .map(|(t, _)| self.infer.resolve(&inst.ity(t)))
-                    .collect();
-                let want = self.env.decls.effect_iargs(&cp.effect, raw);
-                self.cap_resolves(&cp.effect, &want, at, CANON_BOUND_DEPTH)
-            });
-        self.infer.rollback_to(snap);
-        Some(resolve)
-    }
-
-    /// The canonical impls of trait `tr` whose target may be `self_ty` by its head.
-    fn impl_candidates(&self, tr: &str, self_ty: &ITy) -> Vec<&TraitImplInfo> {
-        let head = Head::of(self.infer.shallow_resolve(self_ty));
-        (self.env.decls.impls_of(tr).into_iter())
-            .flat_map(|i| i.candidates(head.as_ref()))
-            .collect()
-    }
-
-    /// `S-Cap` for trait `tr` at `Self = self_ty` whose argument `j` is integer literal `n` at
-    /// `at`, unsuffixed and fixed by nothing (`Duration::from(1000)`): where `self_ty`'s impls of
-    /// `tr` take one integer type at `j` and `n` fits it, the fix says the literal has no type
-    /// there and suffixes it with that one.
-    pub(super) fn untyped_literal(
-        &self,
-        err: &mut SurfaceError,
-        tr: &str,
-        self_ty: &ITy,
-        (at, n, j): (Span, u64, usize),
-    ) {
-        let taken: Vec<IntTy> = (self.impl_candidates(tr, self_ty).into_iter())
-            .filter_map(
-                |i| match ITy::from_ty(i.trait_args.get(j.checked_sub(1)?)?) {
-                    ITy::Fixed(it) => Some(it),
-                    _ => None,
-                },
-            )
-            .collect();
-        if let [it] = taken[..]
-            && i128::from(n) <= it.max_val()
-        {
-            let title = format!(
-                "the literal `{n}` has no type here: suffix it, `{n}{}`",
-                it.name()
-            );
-            let fix = EditFix::one(title, false, Span { lo: at.hi, ..at }, it.name().into());
-            err.fix = Some(Box::new(fix));
-        }
-    }
-
-    /// The innermost borrow of `ty` when it is a shared borrow of an unsized view (`&[T]`, a
-    /// byte view among them): the type a trait method on such a receiver is looked up at
-    /// (decision 4033).
-    pub(super) fn innermost_shared_unsized(&self, ty: &ITy) -> Option<ITy> {
-        let mut cur = self.infer.shallow_resolve(ty).clone();
-        loop {
-            let ITy::Borrow(m, inner, _) = &cur else {
-                return None;
-            };
-            let inner_ty = self.infer.shallow_resolve(inner).clone();
-            match inner_ty {
-                ITy::Slice(_) if *m == Mutability::Shared => return Some(cur),
-                ITy::Borrow(..) => cur = inner_ty,
-                _ => return None,
-            }
-        }
-    }
-
-    /// The built-in a method call `x.m(…)` names on a receiver of type `ty` (surface.md §10), and
-    /// how `x` is passed to it; `None` leaves `m` to the methods of `x`'s type. The integer,
-    /// vector and float methods are chosen through every `&`, the byte, buffer, lock and atomic
-    /// ones through at most one.
-    fn builtin_method(&self, ty: &ITy, m: &str) -> Option<(MethodBuiltin, RecvPass)> {
-        let mut base = self.infer.shallow_resolve(ty);
-        while let ITy::Borrow(_, inner, _) = base {
-            base = self.infer.shallow_resolve(inner);
-        }
-        let read = |b| Some((MethodBuiltin::Call(b), Some(ast::RecvKind::Value)));
-        if let Some(b) = receiver_builtin(m, base) {
-            return Some((MethodBuiltin::Call(b), None));
-        }
-        if let Some(b) = int_method(m)
-            && (self.is_int_lanes(base) || int_receiver_method(b) && matches!(base, ITy::Int))
-        {
-            return read(b);
-        }
-        if let ITy::Simd(..) | ITy::Mask(..) = base
-            && let Some(op) = vector_method(m, matches!(base, ITy::Mask(..)))
-        {
-            return read(Builtin::Simd(op));
-        }
-        if let Some(op) = float_method(m)
-            && self.is_float_lanes(base)
-        {
-            return read(Builtin::Float(op));
-        }
-        // A byte built-in takes a `Str` itself, and a view borrowed as its first parameter is;
-        // a `Str` (`copy`) behind `&` is read through them (`w.len()` on `w: &Str`).
-        let bytes = |op: BytesOp| {
-            let pass = match op.signature().0.first() {
-                Some(Ty::Borrow(Mutability::Mut, ..)) => Some(ast::RecvKind::Mut),
-                Some(Ty::Borrow(..)) => Some(ast::RecvKind::Shared),
-                _ => Some(ast::RecvKind::Value),
-            };
-            Some((MethodBuiltin::Call(Builtin::Bytes(op)), pass))
-        };
-        let (shared, mutable) = (Some(ast::RecvKind::Shared), Some(ast::RecvKind::Mut));
-        let view = self.view_of_ty(ty);
-        let on = |on_str: bool| {
-            (VIEW_METHODS.iter())
-                .find(|&&(name, s, _)| name == m && s == on_str)
-                .and_then(|&(_, _, op)| bytes(op))
-        };
-        match (m, view.shape.clone()) {
-            ("len", Shape::Slice) if view.is_bytes() => bytes(BytesOp::Len),
-            ("len", Shape::Buf { .. } | Shape::Slice) => Some((MethodBuiltin::Buf, None)),
-            ("swap" | "insert" | "remove" | "swap_remove", Shape::Buf { .. }) => {
-                Some((MethodBuiltin::Buf, mutable))
-            }
-            (_, Shape::Str) => on(true),
-            _ if view.is_bytes() => on(false),
-            ("with_lock", Shape::Mutex) => Some((MethodBuiltin::WithLock, shared)),
-            (_, Shape::Atomic) => atomic_method(m).map(|b| match b {
-                Builtin::Atomic(AtomicOp::IntoInner) => (MethodBuiltin::Call(b), None),
-                _ => (MethodBuiltin::Call(b), shared),
-            }),
-            _ => None,
-        }
     }
 
     /// `X::N`, associated const `N` read at `Self = X` (surface.md §10): its op performed on

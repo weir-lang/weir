@@ -2,7 +2,7 @@
  * @file Tree-sitter grammar for surface Weir (`.weir`).
  * @license MIT OR Apache-2.0
  *
- * The reference parser is src/surface/parse.rs with parse/; docs/surface.md §2–§5 is its grammar. Keywords
+ * The reference parser is src/surface/read/parse.rs with parse/; docs/surface.md §2–§5 is its grammar. Keywords
  * are contextual there, and here too: tree-sitter makes a word a keyword only in a state where
  * the keyword is valid (`word: $ => $.identifier`). Keep the keyword lists in sync with
  * editors/nvim/syntax/weir.vim and playground/web/highlight.js (tests/spec.rs checks it).

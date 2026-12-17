@@ -1,14 +1,14 @@
 //! `textDocument/hover`: a typed hole's facts, what the identifier at the position names or the
 //! type of the expression there, then the doc comment of what it names.
 
-use super::decl::{self, Binder};
+use super::declared::decl::{self, Binder};
+use super::declared::typing;
 use super::text::{Lines, word_at};
-use super::typing;
 use super::{DocEntry, doc_file};
 use crate::check::{Rule, Watch};
 use crate::json::Json;
 use crate::surface::nav::{Target, TryExit};
-use crate::surface::parse;
+use crate::surface::read::parse;
 use crate::syntax::{self, FileId, Span};
 use crate::{Analysis, query};
 

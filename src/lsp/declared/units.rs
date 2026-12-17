@@ -16,8 +16,8 @@ use crate::Analysis;
 use crate::fxhash::FxSet;
 use crate::stdlib::{self, Embedded};
 use crate::surface;
-use crate::surface::cst::{Child, Node, SyntaxKind as K};
-use crate::surface::lex::TokenKind;
+use crate::surface::read::cst::{Child, Node, SyntaxKind as K};
+use crate::surface::read::lex::TokenKind;
 use crate::syntax::FileId;
 
 /// Which module a unit is.
@@ -88,13 +88,13 @@ enum Body<'a> {
 }
 
 /// A surface file declarations are read from.
-pub(super) struct Unit<'a> {
+pub(in crate::lsp) struct Unit<'a> {
     body: Body<'a>,
     /// Its file in the analysis; `None` for the buffer and for a module it did not load.
     pub(super) file: Option<FileId>,
     pub(super) origin: Origin<'a>,
     /// How a `use` of the buffer names it, for a module it may import; `None` for the buffer.
-    pub(super) path: Option<UsePath<'a>>,
+    pub(in crate::lsp) path: Option<UsePath<'a>>,
 }
 
 impl<'a> Unit<'a> {
@@ -120,7 +120,7 @@ impl<'a> Unit<'a> {
     }
 
     /// The file's text.
-    pub(super) fn src(&self) -> &'a str {
+    pub(in crate::lsp) fn src(&self) -> &'a str {
         match &self.body {
             Body::Buffer(s, _) | Body::Lazy(s, _) => s,
             Body::Std(s, _) => s,
@@ -129,7 +129,7 @@ impl<'a> Unit<'a> {
     }
 
     /// The file's tree.
-    pub(super) fn root(&self) -> &Node {
+    pub(in crate::lsp) fn root(&self) -> &Node {
         match &self.body {
             Body::Buffer(_, n) => n,
             Body::Std(_, n) => n,
@@ -142,12 +142,12 @@ impl<'a> Unit<'a> {
         self.origin == Origin::Buffer
     }
 
-    pub(super) fn visible(&self, n: &Node) -> bool {
+    pub(in crate::lsp) fn visible(&self, n: &Node) -> bool {
         self.own() || decl::is_pub(n, self.src())
     }
 
     /// Its items named `name` that the buffer can name.
-    pub(super) fn items<'u>(&'u self, name: &str) -> impl Iterator<Item = &'u Node> {
+    pub(in crate::lsp) fn items<'u>(&'u self, name: &str) -> impl Iterator<Item = &'u Node> {
         (self.root().child_nodes()).filter(move |n| {
             n.kind != K::Impl
                 && n.kind.documented()
@@ -160,7 +160,7 @@ impl<'a> Unit<'a> {
 /// The buffer, whose tree is `root`, then every other file `an`'s program loaded (`an` with the
 /// buffer's file in it), then every other module of `package`, then every std module it did not
 /// load.
-pub(super) fn units<'a>(
+pub(in crate::lsp) fn units<'a>(
     an: Option<(&'a Analysis, FileId)>,
     root: Node,
     source: &'a str,
@@ -240,15 +240,15 @@ fn package_path<'a>(doc: &surface::SourceFile, f: &'a surface::SourceFile) -> Op
 
 /// One `use`: its module path, the names it imports, each with the name it binds (its alias
 /// after `as`, else its own), and its node.
-pub(super) struct Use<'n, 's> {
-    pub(super) module: Vec<&'s str>,
-    pub(super) names: Vec<(&'s str, &'s str)>,
-    pub(super) node: &'n Node,
+pub(in crate::lsp) struct Use<'n, 's> {
+    pub(in crate::lsp) module: Vec<&'s str>,
+    pub(in crate::lsp) names: Vec<(&'s str, &'s str)>,
+    pub(in crate::lsp) node: &'n Node,
 }
 
 impl Use<'_, '_> {
     /// Whether it is a `use` of the module `path` names.
-    pub(super) fn is(&self, path: UsePath<'_>) -> bool {
+    pub(in crate::lsp) fn is(&self, path: UsePath<'_>) -> bool {
         match path {
             UsePath::Std(m) => is_std(m, &self.module),
             UsePath::Package(p) => same(p, &self.module),
@@ -256,13 +256,13 @@ impl Use<'_, '_> {
     }
 
     /// Whether it is a `use` of the module `path` names, with a list of names.
-    pub(super) fn lists(&self, path: UsePath<'_>) -> bool {
+    pub(in crate::lsp) fn lists(&self, path: UsePath<'_>) -> bool {
         self.node.child_node(K::UseList).is_some() && self.is(path)
     }
 }
 
 /// The `use`s of the file whose tree is `root`.
-pub(super) fn uses<'n, 's>(root: &'n Node, src: &'s str) -> Vec<Use<'n, 's>> {
+pub(in crate::lsp) fn uses<'n, 's>(root: &'n Node, src: &'s str) -> Vec<Use<'n, 's>> {
     let idents = |n: &Node| -> Vec<&'s str> {
         (n.tokens().filter(|t| t.kind == TokenKind::Ident))
             .map(|t| t.text(src))
@@ -360,7 +360,7 @@ pub(super) fn imported<'n, 's: 'n>(
 /// `segments` with a first segment a `use` without a list binds (`b::` after
 /// `use std::buf as b;`, `heap::` after `use std::heap;`) written as the path it stands for;
 /// a name a list binds is a type's, which `typing` resolves.
-pub(super) fn unaliased<'s>(uses: &[Use<'_, 's>], segments: Vec<&'s str>) -> Vec<&'s str> {
+pub(in crate::lsp) fn unaliased<'s>(uses: &[Use<'_, 's>], segments: Vec<&'s str>) -> Vec<&'s str> {
     let Some((&first, rest)) = segments.split_first() else {
         return segments;
     };
@@ -380,7 +380,7 @@ pub(super) fn unaliased<'s>(uses: &[Use<'_, 's>], segments: Vec<&'s str>) -> Vec
 /// The unit of the module unit `from` names `path`: the file its `use` of that path loaded (in
 /// `an`'s program), else the loaded or embedded module of that path; a std module's paths start
 /// at std's root (`use buf::{Buf};`), as every package file's do.
-pub(super) fn module_of(
+pub(in crate::lsp) fn module_of(
     an: Option<(&Analysis, FileId)>,
     units: &[Unit<'_>],
     from: usize,
@@ -407,7 +407,7 @@ pub(super) fn module_of(
 }
 
 /// The unit of the module the buffer names `path`, as `module_of`.
-pub(super) fn module_unit<'u, 'a>(
+pub(in crate::lsp) fn module_unit<'u, 'a>(
     an: Option<(&Analysis, FileId)>,
     units: &'u [Unit<'a>],
     path: &[&str],

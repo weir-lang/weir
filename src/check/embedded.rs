@@ -3,9 +3,6 @@
 //! demand load numbers items differently: index by unit and expression in the body walk.
 
 use super::*;
-use crate::cache::checks::decode_facts;
-#[cfg(test)]
-use crate::cache::checks::run_facts;
 
 const VERSION: &str = env!("WEIR_STD_VERSION");
 
@@ -165,8 +162,7 @@ fn checked_std_facts() {
             })
         })
         .expect("a node of its unit");
-        let bytes = crate::cache::checks::encode_facts(&facts)
-            .unwrap_or_else(|| panic!("{u:?}: {facts:?}"));
+        let bytes = encode_facts(&facts).unwrap_or_else(|| panic!("{u:?}: {facts:?}"));
         let mut hex = String::new();
         for b in bytes {
             write!(hex, "{b:02x}").unwrap();

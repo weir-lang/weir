@@ -62,7 +62,7 @@ mod storage;
 mod suspend;
 mod tasks;
 mod walk;
-use crate::native::frame::{self, FrameSrc, Hop, StepLink, fallible_callee};
+use crate::native::passes::frame::{self, FrameSrc, Hop, StepLink, fallible_callee};
 use checks::{Conversion, STALE_HANDLE, coerce_int_op, coerce_to, coerce_to_mir};
 use closures::{ClosureTemplate, TemplateKey, Visible};
 use drops::GlueDecl;
@@ -441,15 +441,17 @@ impl CapId {
             CapId::Root(_) | CapId::Opaque(_) => false,
         }
     }
+}
 
-    /// Whether an op performed through this capability may suspend the performing code.
-    fn suspends(&self, cx: &LowerCtx<'_, '_>) -> bool {
-        match self {
+impl LowerCtx<'_, '_> {
+    /// Whether an op performed through capability `cap` may suspend the performing code.
+    fn cap_suspends(&self, cap: &CapId) -> bool {
+        match cap {
             CapId::User(inst) => {
-                cx.idx
+                self.idx
                     .handler(&inst.handler)
-                    .is_some_and(|h| cx.kinds.suspends(h))
-                    || inst.caps.iter().any(|c| c.suspends(cx))
+                    .is_some_and(|h| self.kinds.suspends(h))
+                    || inst.caps.iter().any(|c| self.cap_suspends(c))
             }
             _ => false,
         }
@@ -529,13 +531,14 @@ enum UnitKey {
 /// its root function `entry`: `main`, or a `#[test]` (`weir test --native`), which the binary
 /// runs as it runs `main`.
 ///
-/// With `cost` it notes what each unit costs, which `MirProgram::cost` holds.
+/// With `cost` it notes what each unit costs, which it returns beside the program for the cost
+/// report (`cost::report`).
 pub fn lower<'a>(
     idx: &'a Index<'_>,
     sources: &'a SourceMap,
     entry: &str,
     cost: bool,
-) -> Res<MirProgram> {
+) -> Res<(MirProgram, Option<cost::Lowered>)> {
     let groups = Groups::of(idx);
     let mut cx = LowerCtx {
         idx,
@@ -715,14 +718,14 @@ pub fn lower<'a>(
     if let Some(path) = layout? {
         return Err(cx.entry_suspends(main_decl, &path));
     }
-    crate::native::unwind::narrow(&mut fns, &entry);
-    crate::native::tails::share(&mut fns);
+    crate::native::passes::unwind::narrow(&mut fns, &entry);
+    crate::native::passes::tails::share(&mut fns);
     cx.fns = fns;
     let instances = instance_counts(cx.instances.keys());
     let reached = reached_items(cx.instances.keys());
     let cost = (cx.cost.take()).map(|notes| cx.cost_lowered(notes));
 
-    Ok(MirProgram {
+    let prog = MirProgram {
         layouts: cx.layouts,
         fns: cx.fns,
         entry,
@@ -737,8 +740,8 @@ pub fn lower<'a>(
         reached,
         authority: cx.authority,
         origins: cx.origins,
-        cost,
-    })
+    };
+    Ok((prog, cost))
 }
 
 impl LowerCtx<'_, '_> {

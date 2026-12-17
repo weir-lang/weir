@@ -488,7 +488,7 @@ impl Clone for FileRef {
 }
 
 /// An open file description (`op_openat`): its file, the access it was opened for, and its
-/// sync state, which the file ops (files.rs) read and set.
+/// sync state, which the file ops (files.rs, files/disk.rs) read and set.
 #[derive(Clone)]
 pub(super) struct OpenFile {
     pub(super) file: FileRef,

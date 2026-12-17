@@ -10,14 +10,12 @@ mod materialise;
 mod sigs;
 mod types;
 
-pub(in crate::surface) use materialise::trigger;
-
 use crate::fxhash::{FxMap, FxSet};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use super::super::nav::{Nav, Target};
-use super::super::{ExprTypes, PRELUDE_TYPE_MODULES, SRule, SourceFile, SurfaceError, ast};
+use super::super::{ExprTypes, PRELUDE_TYPE_MODULES, SRule, SourceFile, SurfaceError, read::ast};
 use super::Output;
 use super::caps::{CapEffect, CapEntry};
 use super::env::rows::{RowImpl, norm};
@@ -1343,8 +1341,8 @@ fn lower_set(
     // What the judged files wrote that does nothing (design decision 91), reported last;
     // the set's uses taken, so a later set judges its own.
     let uses = std::mem::take(&mut env.uses);
-    super::unused::unread_binders(&uses, &mut unused);
-    super::unused::unused_imports(&uses, sources, &mut unused);
+    uses.unread_binders(&mut unused);
+    uses.unused_imports(sources, &mut unused);
     let warnings = unused.iter().map(|u| u.warning(sources)).collect();
     env.report.body(Vec::new(), warnings);
     let origins = std::mem::take(&mut d.origins);

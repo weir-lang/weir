@@ -186,6 +186,11 @@ pub const CALLER: &str = "caller";
 /// systems.md §3.4).
 pub const FOREIGN_REGION: &str = "foreign";
 
+/// The prefix of the struct a closure-trait literal lowers to, `Clo__N_M`, which no surface name
+/// holds (`__`): the lowering names the struct so, and the checker reads a struct literal so
+/// named as a closure's captures (R-Loan).
+pub const CLOSURE_STRUCT: &str = "Clo__";
+
 /// An `Rc` cell's count: `Plain` (`Rc`, one thread) or `Atomic` (`Arc`, shared across threads,
 /// its payload frozen; decision 775).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

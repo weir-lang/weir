@@ -1,50 +1,14 @@
 //! Vector built-ins (systems.md §18, design decision 71): the `Simd`/`Mask` operations with no
-//! scalar counterpart, their operands typed from the vector types, and the methods and
-//! `Simd::<T, N>::op` paths that spell them (surface.md §10). The scalar built-ins a vector
-//! takes lane by lane are the operators' and the float methods' (`arith.rs`, `calls.rs`).
+//! scalar counterpart, their operands typed from the vector types, and the methods
+//! (`env::methods`) and `Simd::<T, N>::op` paths that spell them (surface.md §10). The scalar
+//! built-ins a vector takes lane by lane are the operators' and the float methods' (`arith.rs`,
+//! `calls.rs`).
 
 use super::BodyLowerer;
+use crate::surface::SRule;
 use crate::surface::lower::ity::ITy;
-use crate::surface::{SRule, ast};
+use crate::surface::read::ast;
 use crate::syntax::{CapArg, Expr, IntTy, Lane, Len, SimdOp, Span};
-
-/// The vector built-in each method spells on a `Simd` receiver (`true`: a `Mask` one), with the
-/// receiver first: what `vector_method` dispatches on and `calls::builtin_methods` lists.
-pub(super) const VECTOR_METHODS: [(bool, &str, SimdOp); 26] = [
-    (false, "lane", SimdOp::Lane),
-    (false, "with_lane", SimdOp::WithLane),
-    (false, "simd_eq", SimdOp::Eq),
-    (false, "simd_lt", SimdOp::Lt),
-    (false, "simd_le", SimdOp::Le),
-    (false, "simd_gt", SimdOp::Gt),
-    (false, "simd_ge", SimdOp::Ge),
-    (false, "reduce_add", SimdOp::ReduceAdd),
-    (false, "reduce_wrapping_add", SimdOp::ReduceAdd),
-    (false, "reduce_min", SimdOp::ReduceMin),
-    (false, "reduce_max", SimdOp::ReduceMax),
-    (false, "reduce_and", SimdOp::ReduceAnd),
-    (false, "reduce_or", SimdOp::ReduceOr),
-    (false, "reduce_xor", SimdOp::ReduceXor),
-    (false, "reverse", SimdOp::Reverse),
-    (false, "lookup16", SimdOp::Lookup16),
-    (false, "madd", SimdOp::Madd),
-    (false, "saturating_madd", SimdOp::SaturatingMadd),
-    (false, "to_array", SimdOp::ToArray),
-    (false, "bitcast", SimdOp::Bitcast),
-    (true, "select", SimdOp::Select),
-    (true, "any", SimdOp::Any),
-    (true, "all", SimdOp::All),
-    (true, "to_bits", SimdOp::Bits),
-    (true, "first_set", SimdOp::First),
-    (true, "count", SimdOp::Count),
-];
-
-/// The vector built-in method `m` spells on a `Simd` receiver (`mask`: a `Mask` one).
-pub(super) fn vector_method(m: &str, mask: bool) -> Option<SimdOp> {
-    (VECTOR_METHODS.iter())
-        .find(|&&(k, name, _)| k == mask && name == m)
-        .map(|&(_, _, op)| op)
-}
 
 /// A comparison operator's text and the method it is written as on vectors (`!=` has no mask
 /// form: there is no mask negation).

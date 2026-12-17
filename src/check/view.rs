@@ -140,6 +140,18 @@ impl<N> GlueRead<N> {
     }
 }
 
+/// A read of the driver's `View` a silent clause check makes, as a debug build logs it
+/// (`Checker::note_quiet`): a summary, a unit's code run unread, a divergence or frame-cycle
+/// answer, a drop body's glue computed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum QuietRead<'p> {
+    Summary(Unit<'p>, view::Part),
+    Reached(Unit<'p>),
+    Reach(Unit<'p>),
+    Cycle(Unit<'p>, Unit<'p>),
+    GlueStart(&'p str),
+}
+
 /// The check's side: every read is recorded in `reads`.
 impl<'p> View<'p> {
     /// The id of `unit`'s body instance: its own, or, if this check is the first to reach it,

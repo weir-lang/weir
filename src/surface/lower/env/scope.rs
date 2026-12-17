@@ -8,7 +8,8 @@ use std::collections::{HashMap, HashSet};
 use super::super::unused::ImportId;
 use super::layered::Layered;
 use super::{ItemEntry, ModuleInfo, StructVis, TParamBinder, builtin_type};
-use crate::surface::{SourceFile, ast};
+use crate::surface::SourceFile;
+use crate::surface::read::ast;
 use crate::syntax::{FileId, Span, Ty};
 
 #[derive(Clone, Default)]

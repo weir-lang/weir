@@ -2,10 +2,10 @@
 //! the declaration environment, then let the checker validate each body and its reads.
 
 use super::*;
-use crate::check::{self, Certificates, Persisted, Prior, Report, Watch};
+use crate::check::{self, Certificates, Persisted, Prior, Report, Watch, encode_facts};
 use crate::syntax::Program;
 
-pub(super) const PREFIX: &str = "units-";
+use crate::cache::UNITS as PREFIX;
 
 fn name(environment: &str) -> Option<String> {
     let mut h = Sha256::default();
@@ -56,7 +56,7 @@ pub(crate) fn report(
     {
         let mut bytes = certs.encode(encode_facts);
         bytes.extend_from_slice(n.as_bytes());
-        if store(&key.dir, PREFIX, &n, &seal(bytes)) {
+        if write_entry(&key.dir, PREFIX, &n, &seal(bytes)) {
             tidy(&key.dir, key.owner, PREFIX, 128);
         }
     }

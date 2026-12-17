@@ -7,7 +7,7 @@
 //! every package, `use`s the embedded std, is accepted with std read as headers (what `weir
 //! check` reads), prints the `//> ` lines that close it, and runs only where its check ran code
 //! (`weir::conform`); and each doc test of std (a ` ```weir ` block of a doc comment) passes as
-//! `weir test` judges one (`weir::doc::test`). Tier: quick.
+//! `weir test` judges one (`weir::cli::testing::judge`). Tier: quick.
 //!
 //! A case-per-worker harness (`common::run_cases`, as tests/corpus.rs): one case per module or
 //! program and check, `std/<m>.weir (interface)`, `(library)`, `std/<m>.weir:<line> (doc)` for
@@ -44,9 +44,10 @@ use std::process::{Command, ExitCode};
 use common::incremental::{Shown, same};
 use common::{OutputWithin, Scratch};
 use weir::Analysis;
+use weir::cli::testing::{self, Placement};
 use weir::conform::Walk;
 use weir::diagnostics::Layout;
-use weir::doc::{self, test::DocTest, test::footer, test::same_output};
+use weir::doc::{self, doctest::DocTest, doctest::footer, doctest::same_output};
 use weir::exit::Exit;
 use weir::interp::{self, ExploreBudget, Limits};
 use weir::package::{FsLoader, Packages};
@@ -329,7 +330,7 @@ fn std_const_fns_run_only_their_own_module() {
 /// `#[builtin]` declaration in std, its documentation (surface.md §3 "Built-in declarations");
 /// S-Builtin holds each declaration to a method the surface finds on its `impl`'s type.
 fn builtin_methods_are_declared() {
-    use weir::surface::{ast, parse};
+    use weir::surface::read::{ast, parse};
     use weir::syntax::FileId;
     const HEADS: [&str; 23] = [
         "Int", "u8", "u16", "u32", "u64", "usize", "i8", "i16", "i32", "i64", "isize", "f32",
@@ -363,7 +364,7 @@ fn builtin_methods_are_declared() {
 /// reserved identifier, so a program builds std's trees without scanning for one
 /// (`parse::build_std`).
 fn std_prelude_items_are_in_their_ifaces() {
-    use weir::surface::{ast, parse};
+    use weir::surface::read::{ast, parse};
     use weir::syntax::FileId;
     for m in modules() {
         let text = std::fs::read_to_string(Path::new(ROOT).join(&m)).expect("read std module");
@@ -645,7 +646,7 @@ fn doc_tests(modules: &[String]) -> Vec<StdDoc> {
         let src = std::fs::read_to_string(Path::new(ROOT).join(m)).expect("read std module");
         let module = m.trim_end_matches(".weir").replace('/', "::");
         out.extend(
-            doc::test::tests(&src, &module)
+            doc::doctest::tests(&src, &module)
                 .into_iter()
                 .map(|t| (m.clone(), t)),
         );
@@ -654,15 +655,15 @@ fn doc_tests(modules: &[String]) -> Vec<StdDoc> {
 }
 
 /// A doc test of std checks, runs and prints its `//> ` lines as its fence says, its program
-/// saved as `main.weir` at the repository root (`doc::test::judge`), within the one million
+/// saved as `main.weir` at the repository root (`cli::testing::judge`), within the one million
 /// steps every program here runs in.
 fn doc_test_passes((file, t): &StdDoc) -> Result<(), String> {
-    let at = doc::test::Placement {
+    let at = Placement {
         entry: "main.weir",
         file,
         layout: Layout::Human,
     };
-    let judged = doc::test::judge(t, &at, &FsLoader, Limits::default());
+    let judged = testing::judge(t, &at, &FsLoader, Limits::default());
     match judged.exit {
         Exit::Ok => Ok(()),
         exit => Err(format!(

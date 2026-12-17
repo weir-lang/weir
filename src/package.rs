@@ -392,7 +392,7 @@ pub fn whole(dir: &Path, stem: &str, loader: &dyn Loader) -> Result<(PathBuf, St
 /// ones and those that are no identifier, in path order. Each directory is walked once, by the
 /// real directories that lead to it before any symbolic link does, and a link to a directory
 /// outside the root is not followed, so a link cycle ends. `whole` and the language server's
-/// completion (`lsp::modules`) read it.
+/// completion (`lsp::declared::modules`) read it.
 pub(crate) fn modules(root: &Path) -> Vec<Vec<String>> {
     struct Walk {
         /// The root, canonical.
@@ -914,7 +914,7 @@ impl Packages {
         })
     }
 
-    /// `of` for a doc test's program (`doc::test`), whose entry is the block, loaded at its
+    /// `of` for a doc test's program (`doc::doctest`), whose entry is the block, loaded at its
     /// package's root: a root, never a library module, so it owes no `.iface` (R-Interface)
     /// whatever `pub` items it declares; every other rule of its package holds it, its `app`
     /// ceiling among them.

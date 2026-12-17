@@ -146,7 +146,7 @@ impl<'a, 'p> LowerCtx<'a, 'p> {
 /// lies between its `with` and the literal.
 fn capture_shields(site: &ClosureSite<'_>, cx: &LowerCtx<'_, '_>) -> Vec<(usize, bool)> {
     (site.vis.caps.iter().enumerate())
-        .filter(|(_, (_, cb))| cb.id.suspends(cx))
+        .filter(|(_, (_, cb))| cx.cap_suspends(&cb.id))
         .map(|(i, (_, cb))| (i, cb.shielded))
         .collect()
 }

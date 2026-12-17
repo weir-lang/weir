@@ -2,7 +2,7 @@
 //! each file's `use` declarations resolved against them.
 
 use super::super::super::nav::Target;
-use super::super::super::{SRule, SourceFile, SurfaceError, ast};
+use super::super::super::{SRule, SourceFile, SurfaceError, read::ast};
 use super::super::unused::{Import, ImportId, Uses};
 use super::{Env, ItemEntry, StructVis, is_expr_form, reserved_decl_name};
 use crate::syntax::{FileId, Span, Ty};
@@ -206,7 +206,7 @@ impl Env {
                 self.check_builtin_methods(file, imp);
             }
             ast::ItemKind::Const(c) => {
-                if public && crate::surface::lower::assoc::is_check(c) {
+                if public && super::is_check(c) {
                     let msg = "no other module can name a `const _`: it cannot be `pub`";
                     self.err(SRule::Name, c.name.span, msg);
                 }
@@ -265,7 +265,7 @@ impl Env {
     }
 
     /// S-Builtin for an `impl`'s `#[builtin]` methods: std's alone, each with a receiver and a
-    /// built-in method the surface finds on the impl's type (`lower::builtin_methods`).
+    /// built-in method the surface finds on the impl's type (`methods::builtin_methods`).
     fn check_builtin_methods(&mut self, file: FileId, imp: &ast::Impl) {
         let Some(first) = imp.builtins.first() else {
             return;
@@ -278,7 +278,7 @@ impl Env {
         }
         let head = builtin_head(&imp.ty);
         let known = head
-            .map(crate::surface::lower::builtin_methods)
+            .map(super::methods::builtin_methods)
             .unwrap_or_default();
         for b in &imp.builtins {
             let name = &b.name.name;
@@ -530,7 +530,7 @@ impl Env {
 }
 
 /// The name of the built-in type an `impl` of `#[builtin]` methods is for, as
-/// `lower::builtin_methods` reads it (`u8`, `Simd`, `Mask`, `Atomic`, `Option`).
+/// `methods::builtin_methods` reads it (`u8`, `Simd`, `Mask`, `Atomic`, `Option`).
 fn builtin_head(ty: &ast::Ty) -> Option<&str> {
     use ast::TyKind as T;
     Some(match &ty.kind {

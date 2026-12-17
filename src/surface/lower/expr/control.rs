@@ -6,12 +6,13 @@ use std::collections::HashSet;
 
 use super::resolve::MISSING_CAP;
 use super::types::{Shape, View};
-use super::{BodyLowerer, LoopInfo, wrap};
+use super::{BodyLowerer, LoopInfo, OPEN_OPTION_TRY, wrap};
 use crate::surface::lower::Made;
 use crate::surface::lower::env::ty_head;
 use crate::surface::lower::ity::ITy;
 use crate::surface::nav::{Target, TryExit};
-use crate::surface::{SRule, SurfaceError, ast};
+use crate::surface::read::ast;
+use crate::surface::{SRule, SurfaceError};
 use crate::syntax::{
     AMBIENT, ArrayOp, Expr, ExprId, ExprKind, IntTy, MatchArm, MatchMode, Mutability, Span, Stmt,
     Ty, VariantPat,
@@ -38,10 +39,6 @@ pub(super) enum ForSource<'a> {
         view: View,
     },
 }
-
-/// `?` on an `Option` in a closure whose result type nothing has fixed when it is lowered
-/// (`settle_open_option_tries` replaces it where the rest of the body fixes another).
-const OPEN_OPTION_TRY: &str = "`?` on an `Option` returns `None` from the closure, and nothing has fixed the closure's result type yet: write it, `|…| -> Option<…> { … }`";
 
 impl BodyLowerer<'_> {
     /// The `return`s `?` made in this body (`lower_try`), error exits for drop elaboration.
@@ -548,42 +545,6 @@ impl BodyLowerer<'_> {
         };
         let out = self.typed(kind, span, payload);
         self.held_by(held, out, span)
-    }
-
-    /// `?` on an `Option` in code returning `ret`, which is no `Option`.
-    fn option_try_msg(&mut self, ret: &ITy) -> String {
-        let shown = self.infer.zonk_lossy(ret);
-        let fix = match ret {
-            ITy::Named(n, _, _) if n == "Result" => "which returns `Err(err)` on `None`",
-            _ => "which throws `err` on `None` through the row's `Throw`",
-        };
-        format!(
-            "`?` on an `Option` returns `None` early, so it needs code returning an `Option`, and this returns `{shown}`: write `.ok_or(err)?`, {fix}, or `match` on the `Option`"
-        )
-    }
-
-    /// At a closure's end: each `?` on an `Option` reported while the closure's result was
-    /// open, whose result the rest of the body has since fixed as another type than an
-    /// `Option` (a tail answering a `Result`), gets the message for that type instead, since
-    /// writing `-> Option<…>` would not check.
-    pub(super) fn settle_open_option_tries(&mut self) {
-        for (span, ret) in std::mem::take(&mut self.open_option_tries) {
-            let ret = self.infer.resolve(&ret);
-            match &ret {
-                ITy::Var(_) => {
-                    self.open_option_tries.push((span, ret));
-                    continue;
-                }
-                ITy::Named(n, _, _) if n == "Option" => continue,
-                _ => {}
-            }
-            let msg = self.option_try_msg(&ret);
-            let reported = (self.errors.iter_mut())
-                .find(|e| e.span == span && e.rule == SRule::Type && e.msg == OPEN_OPTION_TRY);
-            if let Some(e) = reported {
-                e.msg = msg;
-            }
-        }
     }
 
     /// Whether `ret`, the resolved result type, is a closure literal's that nothing has fixed

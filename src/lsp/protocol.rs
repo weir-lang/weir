@@ -7,8 +7,9 @@ use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
-use crate::diagnostics::{Location, Severity, Tag};
+use crate::diagnostics::{Location, Severity};
 use crate::json::Json;
+use crate::surface::Tag;
 use crate::{BUG_NOTE, stdlib};
 
 pub(super) const PARSE_ERROR: i64 = -32700;

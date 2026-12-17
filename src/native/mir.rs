@@ -1861,8 +1861,6 @@ pub struct MirProgram {
     pub authority: super::confine::Authority,
     /// Every unit lowered from a function or clause, in the order lowered.
     pub origins: Vec<Origin>,
-    /// What lowering noted for `weir build --cost-report`, when asked.
-    pub cost: Option<super::cost::Lowered>,
 }
 
 /// A source item's native instances: all of them, and the most sharing one choice of type

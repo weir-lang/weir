@@ -234,7 +234,7 @@ pub(super) fn lower_impls<'a>(
                 };
                 // The note names an overlapping impl of the duplicate's own file first: a
                 // module's own collision is not blamed on a file that imports it, whose impl was
-                // lowered earlier (a doc test's block, doc::test::judge).
+                // lowered earlier (a doc test's block, cli::testing::judge).
                 let other = (env.decls.impls_of(&tr_core)).and_then(|impls| {
                     (impls.candidates(head.as_ref()).into_iter())
                         .filter(|other| impl_targets_overlap(&target_ty, &impl_tp_names, other))
@@ -248,7 +248,7 @@ pub(super) fn lower_impls<'a>(
                         format!("duplicate `impl` of `{tr_id}` for `{target_ty}`"),
                     );
                     // Both sides of the collision: a reader, and a doc test's `error` block whose
-                    // own impl is the earlier one, needs the other (doc::test::judge).
+                    // own impl is the earlier one, needs the other (cli::testing::judge).
                     if other != Span::default() {
                         e.notes
                             .push((other, "the other `impl` is here".to_string()));

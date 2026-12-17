@@ -12,13 +12,14 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::rc::Rc;
 
+use super::super::resolve::array_pat;
 use super::super::{
-    CHAR_DOM, Compiler, Enums, MAX_SIDE, MAX_WORK, Occ, Pat, Row, SliceStep, Tree, U8_DOM,
-    array_pat, compile, exact_budget, str_written,
+    CHAR_DOM, Compiler, Enums, MAX_SIDE, MAX_WORK, Occ, Pat, Row, SliceStep, Tree, U8_DOM, compile,
+    exact_budget, str_written,
 };
 use super::{Row as CovRow, Search, coverage, erase};
-use crate::surface::ast::{self, Ident};
 use crate::surface::lower::env::Env;
+use crate::surface::read::ast::{self, Ident};
 use crate::syntax::{Program, Span};
 
 /// SplitMix64: deterministic from its seed.

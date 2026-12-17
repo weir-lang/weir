@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use super::super::{SRule, ast};
+use super::super::{SRule, read::ast};
 use super::env::{
     Env, FnSig, GeneratedItem, HandlerAnswer, HandlerSig, Instance, Template, subst_for,
 };

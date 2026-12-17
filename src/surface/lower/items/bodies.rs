@@ -299,9 +299,7 @@ pub(super) fn lower_handler_item(
         let body_block = bl.lower_body(spec, bind, &cl.body, mismatch);
         if glue {
             let note = format!(" (`{core_name}`'s clause for op `{}`)", cl.op.name);
-            for e in bl.reported_since(mark) {
-                e.msg.push_str(&note);
-            }
+            bl.note_since(mark, &note);
         }
 
         clauses.push(Clause {
@@ -518,7 +516,7 @@ pub(super) fn lower_const_item(
     };
     let lowered = bl.report_mark();
     let body = bl.lower_body(spec, |_| {}, &init, |_, _| {});
-    let failed = bl.reported_since(lowered).next().is_some();
+    let failed = !bl.clean_since(lowered);
     let ty = match declared {
         Some((ty, _)) => ty,
         None => match bl.resolved(&ity) {
@@ -542,29 +540,21 @@ pub(super) fn lower_const_item(
         Some(ast::LiftedFrom::Len) => {
             let hint = "; a length written in place is a constant read at module scope: it may \
                         name `const`s and the module's types, not a local or a type parameter";
-            for e in env.report.since_mut(reported) {
-                if e.rule == SRule::Name {
-                    e.msg.push_str(hint);
-                }
-            }
+            env.report
+                .note_since(reported, hint, |e| e.rule == SRule::Name);
         }
         // A name a default cannot reach is another field, or the struct's type parameter.
         Some(ast::LiftedFrom::Default) => {
             let hint = "; a field's default is a `const`, read at module scope: it may name the \
                         `const`s, functions and types of the struct's module, not another field \
                         or a type parameter";
-            for e in env.report.since_mut(reported) {
-                if e.rule == SRule::Name {
-                    e.msg.push_str(hint);
-                }
-            }
+            env.report
+                .note_since(reported, hint, |e| e.rule == SRule::Name);
         }
         Some(ast::LiftedFrom::Fact { unreachable }) => {
-            for e in env.report.since_mut(reported) {
-                if e.rule == SRule::Name && unreachable.contains(&e.span) {
-                    e.msg.push_str(super::sigs::FACT_TERM);
-                }
-            }
+            let which = |e: &SurfaceError| e.rule == SRule::Name && unreachable.contains(&e.span);
+            env.report
+                .note_since(reported, super::sigs::FACT_TERM, which);
         }
     }
     ConstDecl {

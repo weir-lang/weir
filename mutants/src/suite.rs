@@ -31,7 +31,7 @@ use crate::sources::Sources;
 use crate::store::{self, Kept, Store};
 
 /// libtest's `--skip`, also every custom harness's: the corpus-wide sweeps, which `just check`
-/// runs. The parser's (src/surface/parse/tests/sweep.rs) were half the unmutated test time; the
+/// runs. The parser's (src/surface/read/parse/tests/sweep.rs) were half the unmutated test time; the
 /// incremental check's (tests/incremental/sweep.rs, decision 347) compare a reused check with a
 /// cold one, which a checker mutant changes alike (decisions 4571, 4753). `scripts/harness.py
 /// lint` fails on a corpus loop outside a `sweep.rs` in a target of `TARGETS`.

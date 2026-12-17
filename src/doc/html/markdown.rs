@@ -88,7 +88,7 @@ pub fn html(out: &mut String, md: &str, link: &dyn Fn(&str) -> Option<String>) {
         if let Some((ticks, info)) = crate::doc::fence_open(line) {
             flush(&mut para, out);
             // The info string's first word: `weir no_run` and `weir error R-Loan` are Weir
-            // (doc::test).
+            // (doc::doctest).
             let lang = info.split_whitespace().next().unwrap_or("weir");
             let mut code = Vec::new();
             i += 1;

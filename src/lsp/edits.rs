@@ -8,7 +8,8 @@ use crate::Analysis;
 use crate::check::Watch;
 use crate::diagnostics::{self, Code, FixClass, Location, Scope};
 use crate::json::Json;
-use crate::surface::{SRule, format};
+use crate::surface::SRule;
+use crate::surface::read::format;
 
 /// `textDocument/formatting`: `weir fmt`'s output as one whole-document edit. Only `.weir` files
 /// have a formatter, and a document that does not parse gets no edit.

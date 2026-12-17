@@ -4,7 +4,8 @@
 
 use std::collections::HashSet;
 
-use crate::surface::{SRule, SurfaceError, ast};
+use crate::surface::read::ast;
+use crate::surface::{SRule, SurfaceError};
 use crate::syntax::{FileId, Span};
 
 #[derive(Clone, Default)]
@@ -90,9 +91,13 @@ impl Report {
         self.errors.len() == m.errors
     }
 
-    /// The errors reported since `m`, to annotate.
-    pub fn since_mut(&mut self, m: Mark) -> &mut [SurfaceError] {
-        &mut self.errors[m.errors..]
+    /// Appends `note` to the message of each error reported since `m` that `which` picks.
+    pub fn note_since(&mut self, m: Mark, note: &str, which: impl Fn(&SurfaceError) -> bool) {
+        for e in &mut self.errors[m.errors..] {
+            if which(e) {
+                e.msg.push_str(note);
+            }
+        }
     }
 
     /// Undoes every report since `m`.

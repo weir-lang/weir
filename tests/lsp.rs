@@ -1388,7 +1388,7 @@ fn formatting_and_code_actions_over_the_protocol() {
     let fmt = client.request("textDocument/formatting", doc_uri_params(fmt_uri));
     let edits = result_arr(&fmt);
     assert_eq!(edits.len(), 1);
-    let want = weir::surface::format::format(fmt_src).expect("parses");
+    let want = weir::surface::read::format::format(fmt_src).expect("parses");
     assert_eq!(
         edits[0].get("newText").and_then(Json::as_str),
         Some(want.as_str())
@@ -4099,7 +4099,7 @@ fn completion_over_the_protocol() {
 
     // `(1 + ;` does not parse: the names come from the buffer's own tree.
     let src = editing("    let k = (1 + ;\n    ");
-    let (_, errors) = weir::surface::parse::parse(weir::syntax::FileId::ENTRY, &src);
+    let (_, errors) = weir::surface::read::parse::parse(weir::syntax::FileId::ENTRY, &src);
     assert!(!errors.is_empty(), "the buffer has a syntax error");
     client.change(uri, 99, &src);
     let names = completions(&mut client, uri, needle_pos(&src, "+ ;\n    ", 0, 8));
@@ -6802,8 +6802,8 @@ fn completion_tells_a_type_parameter_from_an_unknown_and_a_shared_view_from_a_mu
 #[test]
 fn completion_over_example_prefixes_offers_one_type() {
     use std::collections::HashSet;
-    use weir::surface::cst::{Child, Node, SyntaxKind as K};
-    use weir::surface::lex::TokenKind;
+    use weir::surface::read::cst::{Child, Node, SyntaxKind as K};
+    use weir::surface::read::lex::TokenKind;
     // Members by the module declaring their type ("" for a built-in or prelude one) and its name.
     type Members = HashMap<(String, String), HashSet<String>>;
     fn idents<'s>(n: &Node, src: &'s str) -> Vec<&'s str> {
@@ -6815,7 +6815,7 @@ fn completion_over_example_prefixes_offers_one_type() {
     // count as members of the implementing type.
     type ImplEdges = Vec<((String, String), (String, String))>;
     fn declared(module: &str, src: &str, into: &mut Members, impls: &mut ImplEdges) {
-        let (root, _) = weir::surface::parse::parse(weir::syntax::FileId::ENTRY, src);
+        let (root, _) = weir::surface::read::parse::parse(weir::syntax::FileId::ENTRY, src);
         let own: HashSet<&str> = (root.child_nodes())
             .filter(|n| matches!(n.kind, K::Struct | K::Enum | K::Trait | K::Effect))
             .filter_map(|n| idents(n, src).first().copied())
@@ -6970,7 +6970,8 @@ fn completion_over_example_prefixes_offers_one_type() {
             // row's receiver (`&[T]`, `&[u8]`, `&mut I` for its own `I`), no `_checked`
             // name and none of the row's exceptions.
             if matches!(m, "slice" | "bytes" | "iter") {
-                let (root, _) = weir::surface::parse::parse(weir::syntax::FileId::ENTRY, text);
+                let (root, _) =
+                    weir::surface::read::parse::parse(weir::syntax::FileId::ENTRY, text);
                 let excepted: &[&str] = match m {
                     "slice" => &[
                         "index",

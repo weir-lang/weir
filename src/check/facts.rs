@@ -3349,9 +3349,6 @@ fn names_field(r: &Require, f: &str) -> bool {
         .any(|t| t.path.first().is_some_and(|p| p == f))
 }
 
-/// The root an `ensures` atom names the function's result by (R-EnsureFact clause 1).
-pub(super) const RESULT: &str = "result";
-
 /// The root `e` names its subject by: `result`, or its guard's binder.
 fn subject_root(e: &Ensure) -> &str {
     e.guard.as_ref().map_or(RESULT, |g| g.binder.as_str())

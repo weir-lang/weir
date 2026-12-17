@@ -10,31 +10,32 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
-use super::DocEntry;
+use crate::lsp::DocEntry;
 use crate::package::{self, Site};
-use crate::surface::ast::Bodies;
-use crate::surface::cst::Node;
-use crate::surface::{DepRoot, MANIFEST, is_module_segment, lex, parse};
+use crate::surface::read::ast::Bodies;
+use crate::surface::read::cst::Node;
+use crate::surface::read::{lex, parse};
+use crate::surface::{DepRoot, MANIFEST, is_module_segment};
 use crate::syntax::FileId;
 
 /// A package's modules and its dependencies', as its root and theirs held them when enumerated.
 #[derive(Clone)]
-pub(super) struct Modules {
+pub(in crate::lsp) struct Modules {
     /// The package's root, canonical.
     root: PathBuf,
     /// The aliases its `dep` lines give, in the manifest's order.
-    pub(super) deps: Vec<String>,
+    pub(in crate::lsp) deps: Vec<String>,
     /// Its own modules, then each dependency's, each in path order.
-    pub(super) list: Vec<Arc<Module>>,
+    pub(in crate::lsp) list: Vec<Arc<Module>>,
     /// How many of `list` are its own.
-    pub(super) own: usize,
+    pub(in crate::lsp) own: usize,
 }
 
 /// A module of a package or of one of its dependencies.
-pub(super) struct Module {
+pub(in crate::lsp) struct Module {
     /// Its path as a `use` of a file of the package writes it: from the package's root, or from
     /// the dependency's after its alias.
-    pub(super) path: Vec<String>,
+    pub(in crate::lsp) path: Vec<String>,
     /// Its file.
     file: PathBuf,
     /// Its file's text and declarations, once read.
@@ -84,7 +85,7 @@ impl Module {
 impl Modules {
     /// The modules of the package at `site` and of its dependencies; a dependency `weir fetch`
     /// has not fetched has none.
-    pub(super) fn enumerate(site: &Site) -> Modules {
+    pub(in crate::lsp) fn enumerate(site: &Site) -> Modules {
         fn under(root: &Path, alias: Option<&str>, out: &mut Vec<Arc<Module>>) {
             let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
             out.extend(package::modules(&root).into_iter().map(|rel| {
@@ -111,12 +112,12 @@ impl Modules {
     }
 
     /// The place in `list` of the module whose file is `file`, canonical.
-    pub(super) fn position(&self, file: &Path) -> Option<usize> {
+    pub(in crate::lsp) fn position(&self, file: &Path) -> Option<usize> {
         self.list.iter().position(|m| m.file == file)
     }
 
     /// These modules with module `i`'s file to be read again.
-    pub(super) fn reread(&self, i: usize) -> Modules {
+    pub(in crate::lsp) fn reread(&self, i: usize) -> Modules {
         let mut again = self.clone();
         let m = &self.list[i];
         again.list[i] = Arc::new(Module::new(m.path.clone(), m.file.clone()));
@@ -125,7 +126,7 @@ impl Modules {
 }
 
 /// A module of the package as a request reads it.
-pub(super) enum Text<'a> {
+pub(in crate::lsp) enum Text<'a> {
     /// Its file on disk.
     Disk(&'a Module),
     /// An open document's text, which wins over the file.
@@ -135,17 +136,17 @@ pub(super) enum Text<'a> {
 /// What a request on a document reads of its package: its modules but the document's own, each
 /// with the open document's text where one is, and the open documents under its root that are
 /// on no disk yet.
-pub(super) struct Package<'a> {
-    pub(super) modules: &'a Modules,
+pub(in crate::lsp) struct Package<'a> {
+    pub(in crate::lsp) modules: &'a Modules,
     /// Each of `modules.list`'s, `None` for the document itself.
-    pub(super) texts: Vec<Option<Text<'a>>>,
+    pub(in crate::lsp) texts: Vec<Option<Text<'a>>>,
     /// The open documents of the package's own that are not on disk, by module path.
-    pub(super) unsaved: Vec<(Vec<String>, &'a str)>,
+    pub(in crate::lsp) unsaved: Vec<(Vec<String>, &'a str)>,
 }
 
 impl<'a> Package<'a> {
     /// The package `modules` as document `doc` reads it with `docs` open.
-    pub(super) fn new(
+    pub(in crate::lsp) fn new(
         modules: &'a Modules,
         doc: &DocEntry,
         docs: &'a HashMap<String, DocEntry>,

@@ -23,9 +23,9 @@ use std::sync::Mutex;
 
 use weir::Analysis;
 use weir::package::FsLoader;
-use weir::surface::lower::{KeptBase, Prefix};
+use weir::surface::lower::KeptBase;
 use weir::surface::{LoadOptions, Partial, StdLoad};
-use weir::syntax::{FileId, Program};
+use weir::syntax::{FileId, Prefix, Program};
 
 /// How a load reads its program.
 #[derive(Clone, Copy, Debug)]

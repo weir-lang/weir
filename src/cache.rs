@@ -1,16 +1,14 @@
 //! Where weir keeps its files on disk (decision 561): a private scratch directory per use
 //! (a clang invocation of `weir build`), and the per-user cache of compiled runtime objects,
-//! which also holds the copy of std's sources the LSP names (decision 1530) and the checks a run
-//! keeps (`checks`). Nothing is written into a directory another user could have made or can
-//! write in.
+//! which also holds the copy of std's sources the LSP names (decision 1530) and the entries the
+//! layers above keep (`crate::kept`: checks, build products, test outcomes), each a sealed file
+//! whose prefix names its kind. Nothing is written into a directory another user could have made
+//! or can write in.
 #![expect(
     clippy::disallowed_methods,
     reason = "the native backend's disk (`weir build`, the LSP's std); the engine's `llvm` \
               command emits its IR in memory"
 )]
-
-pub(crate) mod checks;
-pub(crate) mod test_runs;
 
 use std::fs;
 use std::hash::{BuildHasher, DefaultHasher, Hash, Hasher, RandomState};
@@ -19,6 +17,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Once;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
+
+use crate::sha256::Sha256;
 
 /// A scratch or cache file that could not be made, read or trusted; the message names the path.
 #[derive(Debug)]
@@ -264,6 +264,198 @@ fn tree_intact(tree: &Path, owner: Option<u32>, files: &[(&str, &str)]) -> bool 
     })
 }
 
+/// What a kept check's entry's file name starts with, before its key (`kept::kept`).
+pub(crate) const CHECK: &str = "check-";
+/// A program's certified instance checks, by its declaration environment (`kept::units`).
+pub(crate) const UNITS: &str = "units-";
+/// A kept test outcome, and a load's test summary (`kept::outcomes`).
+pub(crate) const TEST: &str = "test-";
+/// A build's generic LLVM IR (`kept::build`).
+pub(crate) const IR: &str = "llvm-";
+/// A build's ordered object keys (`kept::build`).
+pub(crate) const LINK: &str = "link-";
+/// The scratch directories an entry is written in before its rename.
+pub(crate) const SCRATCH: &str = "chk";
+
+/// Where a mutation schema build records the mutants a run reaches: the checker's and the
+/// interpreter's code must run under it, so nothing is read or kept.
+const REACH: &str = "WEIR_SCHEMA_REACH";
+
+/// Whether a cache switched by variable `switch` is on: `switch` is not `0` and no schema
+/// build is recording the mutants a run reaches.
+pub(crate) fn enabled(switch: &str) -> bool {
+    std::env::var_os(switch).is_none_or(|v| v != "0") && std::env::var_os(REACH).is_none()
+}
+
+/// `bytes` into `h`, after their length, so no two sequences of fields hash alike.
+pub(crate) fn field(h: &mut Sha256, bytes: &[u8]) {
+    h.update(&(bytes.len() as u64).to_le_bytes());
+    h.update(bytes);
+}
+
+/// `bytes` into `h` as `field` does, told apart from none.
+pub(crate) fn maybe(h: &mut Sha256, bytes: Option<&[u8]>) {
+    match bytes {
+        Some(b) => {
+            h.update(&[1]);
+            field(h, b);
+        }
+        None => h.update(&[0]),
+    }
+}
+
+/// The running weir's GNU build id (`build_id`) from `/proc/self/exe`, which names the running
+/// program only when the kernel loaded it as an executable with an interpreter: started as
+/// `ld.so ./weir`, it names the loader, which has no `PT_INTERP`, and a static weir has none
+/// either, so neither keeps anything.
+#[cfg(target_os = "linux")]
+pub(crate) fn binary() -> Option<Vec<u8>> {
+    build_id(&fs::File::open("/proc/self/exe").ok()?)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn binary() -> Option<Vec<u8>> {
+    None
+}
+
+/// The GNU build id of ELF executable `f` (64-bit, little-endian; the linker's hash of its
+/// contents, which tells two builds apart however they were copied), when it has one and
+/// names an interpreter (`PT_INTERP`).
+#[cfg(unix)]
+fn build_id(f: &fs::File) -> Option<Vec<u8>> {
+    use std::os::unix::fs::FileExt;
+    /// Past this, a program header table or note segment is no linker's.
+    const LIMIT: u64 = 1 << 20;
+    const PT_INTERP: u64 = 3;
+    const PT_NOTE: u64 = 4;
+    const NT_GNU_BUILD_ID: u64 = 3;
+    let at = |off: u64, len: u64| {
+        let mut b = vec![0; usize::try_from(len).ok().filter(|_| len <= LIMIT)?];
+        f.read_exact_at(&mut b, off).ok().map(|()| b)
+    };
+    let word = |b: &[u8], o: usize, n: usize| -> Option<u64> {
+        let mut le = [0u8; 8];
+        le[..n].copy_from_slice(b.get(o..o + n)?);
+        Some(u64::from_le_bytes(le))
+    };
+    let head = at(0, 64)?;
+    if head[..6] != *b"\x7fELF\x02\x01" {
+        return None;
+    }
+    let (phoff, entsize, count) = (
+        word(&head, 0x20, 8)?,
+        word(&head, 0x36, 2)?,
+        word(&head, 0x38, 2)?,
+    );
+    let table = at(phoff, entsize * count)?;
+    let headers = table.chunks_exact(usize::try_from(entsize).ok().filter(|&n| n >= 56)?);
+    let kind = |ph: &[u8]| word(ph, 0, 4);
+    if !headers.clone().any(|ph| kind(ph) == Some(PT_INTERP)) {
+        return None;
+    }
+    for ph in headers.filter(|ph| kind(ph) == Some(PT_NOTE)) {
+        let notes = at(word(ph, 8, 8)?, word(ph, 32, 8)?)?;
+        let mut o = 0;
+        while o + 12 <= notes.len() {
+            let pad = |n: u64| usize::try_from(n.next_multiple_of(4)).ok();
+            let (name, desc, kind) = (
+                word(&notes, o, 4)?,
+                word(&notes, o + 4, 4)?,
+                word(&notes, o + 8, 4)?,
+            );
+            let start = o + 12 + pad(name)?;
+            if kind == NT_GNU_BUILD_ID && notes.get(o + 12..o + 16) == Some(b"GNU\0") {
+                return notes
+                    .get(start..start + usize::try_from(desc).ok()?)
+                    .map(<[u8]>::to_vec);
+            }
+            o = start + pad(desc)?;
+        }
+    }
+    None
+}
+
+/// The uid this process makes files as, which owns the cache.
+#[cfg(target_os = "linux")]
+pub(crate) fn owner() -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    Some(fs::metadata("/proc/self").ok()?.uid())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn owner() -> Option<u32> {
+    None
+}
+
+/// The bytes of the entry at `path`, when it can be read; the read refreshes its time, which
+/// eviction reads as its use.
+pub(crate) fn read_entry(path: &Path) -> Option<Vec<u8>> {
+    let bytes = fs::read(path).ok()?;
+    let _ = fs::File::open(path).and_then(|f| f.set_modified(SystemTime::now()));
+    Some(bytes)
+}
+
+/// Writes `bytes` as the entry `<prefix><hash>` of cache `dir`: in a scratch directory, then
+/// renamed into place, so a reader sees no entry or a whole one. Best effort: whether it was
+/// kept. A writer calls `tidy` once after its last write.
+pub(crate) fn write_entry(dir: &Path, prefix: &str, hash: &str, bytes: &[u8]) -> bool {
+    let Ok(tmp) = Scratch::new(dir, SCRATCH) else {
+        return false;
+    };
+    (tmp.write("entry", bytes))
+        .is_ok_and(|part| fs::rename(&part, dir.join(format!("{prefix}{hash}"))).is_ok())
+}
+
+/// Sweeps what is stale in cache `dir` (made by `owner`) and keeps the `max` most recently used
+/// entries of `prefix`: two listings of the directory, once per writer, not per entry.
+pub(crate) fn tidy(dir: &Path, owner: u32, prefix: &str, max: usize) {
+    sweep(dir, Some(owner), true);
+    evict(dir, prefix, max);
+}
+
+/// `body` followed by the SHA-256 of it, which `unseal` checks.
+pub(crate) fn seal(mut body: Vec<u8>) -> Vec<u8> {
+    let mut h = Sha256::default();
+    h.update(&body);
+    body.extend_from_slice(h.hex().as_bytes());
+    body
+}
+
+/// What `seal` sealed in `bytes`; `None` for a torn or altered entry.
+pub(crate) fn unseal(bytes: &[u8]) -> Option<&[u8]> {
+    let (body, sum) = bytes.split_at_checked(bytes.len().checked_sub(64)?)?;
+    let mut h = Sha256::default();
+    h.update(body);
+    (h.hex().as_bytes() == sum).then_some(body)
+}
+
+/// Removes the least recently used entries of `prefix` in `dir` past `max`.
+fn evict(dir: &Path, prefix: &str, max: usize) {
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    let mut entries: Vec<(SystemTime, PathBuf)> = (rd.flatten())
+        .filter(|e| (e.file_name().to_str()).is_some_and(|n| entry_of(prefix, n)))
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .collect();
+    entries.sort();
+    for (_, p) in &entries[..entries.len().saturating_sub(max)] {
+        let _ = fs::remove_file(p);
+    }
+}
+
+/// Whether `name` is a kept entry's, a check's or a test run's: its prefix and a key's 64 hex
+/// digits. The sweep removes one unused for long.
+fn is_entry(name: &str) -> bool {
+    [CHECK, UNITS, TEST, IR, LINK]
+        .iter()
+        .any(|p| entry_of(p, name))
+}
+
+/// Whether `name` is `prefix` and a key's 64 hex digits.
+fn entry_of(prefix: &str, name: &str) -> bool {
+    name.strip_prefix(prefix)
+        .is_some_and(|k| k.len() == 64 && k.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 /// Best-effort removal of what is stale in `dir`, among entries owned by `owner` that are not
 /// symlinks: scratch directories a killed build left (`stale_scratch`) older than
 /// `STALE_SCRATCH`; with `cache`, also objects, index files, kept checks and `cached_tree`
@@ -278,8 +470,7 @@ pub(crate) fn sweep(dir: &Path, owner: Option<u32>, cache: bool) {
         let name = e.file_name();
         let Some(name) = name.to_str() else { continue };
         let scratch = stale_scratch(name);
-        let object =
-            cache && (name.ends_with(".o") || name.ends_with(".ref") || checks::is_entry(name));
+        let object = cache && (name.ends_with(".o") || name.ends_with(".ref") || is_entry(name));
         let tree = cache
             && (name.strip_prefix(STD))
                 .and_then(|r| r.strip_prefix('-'))
@@ -330,10 +521,7 @@ fn stale_scratch(name: &str) -> Option<Kind> {
     let (what, rest) = rest.split_once('-')?;
     let (pid, suffix) = rest.split_once('-')?;
     let pid_ok = !pid.is_empty() && pid.len() <= 10 && pid.bytes().all(|b| b.is_ascii_digit());
-    let made = matches!(
-        what,
-        "build" | "opt" | "test" | "rt" | "std" | checks::SCRATCH
-    );
+    let made = matches!(what, "build" | "opt" | "test" | "rt" | "std" | SCRATCH);
     (made && pid_ok && hex16(suffix)).then_some(Kind::Dir)
 }
 
@@ -388,6 +576,75 @@ fn shared_write(_: &fs::Metadata) -> bool {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    /// The test binary, linked as `weir` is, carries a GNU build id (20 bytes, SHA-1).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_running_binary_has_a_build_id() {
+        assert_eq!(binary().map(|id| id.len()), Some(20));
+    }
+
+    /// An ELF image of program headers `kinds` (`PT_NOTE` holding build id `id`).
+    fn image(kinds: &[u32], id: &[u8; 4]) -> Vec<u8> {
+        let mut b = vec![0u8; 64];
+        b[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        b[0x20..0x28].copy_from_slice(&64u64.to_le_bytes());
+        b[0x36..0x38].copy_from_slice(&56u16.to_le_bytes());
+        b[0x38..0x3a].copy_from_slice(&(kinds.len() as u16).to_le_bytes());
+        let notes = 64 + 56 * kinds.len() as u64;
+        for &k in kinds {
+            let mut ph = [0u8; 56];
+            ph[..4].copy_from_slice(&k.to_le_bytes());
+            ph[8..16].copy_from_slice(&notes.to_le_bytes());
+            ph[32..40].copy_from_slice(&20u64.to_le_bytes());
+            b.extend_from_slice(&ph);
+        }
+        for w in [4u32, 4, 3] {
+            b.extend_from_slice(&w.to_le_bytes());
+        }
+        b.extend_from_slice(b"GNU\0");
+        b.extend_from_slice(id);
+        b
+    }
+
+    /// The build id is read only from an executable naming an interpreter: the loader, or an
+    /// image whose program headers have no `PT_INTERP`, has none to tell the running weir by.
+    #[test]
+    fn only_an_image_with_an_interpreter_has_a_build_id() {
+        let tmp = Scratch::in_temp(SCRATCH).expect("scratch");
+        let id = |kinds: &[u32]| {
+            let p = tmp.write(&format!("elf{}", kinds.len()), &image(kinds, b"wxyz"));
+            build_id(&fs::File::open(p.expect("write")).expect("open"))
+        };
+        assert_eq!(id(&[3, 4]), Some(b"wxyz".to_vec()));
+        assert_eq!(id(&[4]), None);
+        let loader = Path::new("/lib64/ld-linux-x86-64.so.2");
+        if let Ok(f) = fs::File::open(loader) {
+            assert_eq!(build_id(&f), None, "{}", loader.display());
+        }
+    }
+
+    #[test]
+    fn eviction_removes_the_least_recently_used_entries_past_the_bound() {
+        let tmp = Scratch::in_temp(SCRATCH).expect("scratch");
+        let names: Vec<String> = (0..4).map(|i| format!("{CHECK}{i:064x}")).collect();
+        let old = SystemTime::now() - Duration::from_secs(3600);
+        for (i, n) in names.iter().enumerate() {
+            let p = tmp.write(n, b"x").expect("write");
+            let f = fs::File::options().write(true).open(&p).expect("open");
+            f.set_modified(old + Duration::from_secs(i as u64))
+                .expect("touch");
+        }
+        tmp.write("check-other", b"x").expect("write");
+        let test = format!("{TEST}{:064x}", 0);
+        tmp.write(&test, b"x").expect("write");
+        evict(tmp.path(), CHECK, 2);
+        let mut left: Vec<String> = (fs::read_dir(tmp.path()).expect("read").flatten())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        assert_eq!(left, [&names[2], &names[3], "check-other", &test]);
+    }
 
     /// Sets `p`'s modification time three days back, past both stale limits' shorter one.
     fn age(p: &Path) {

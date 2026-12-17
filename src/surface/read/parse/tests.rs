@@ -2,9 +2,9 @@
 
 mod sweep;
 
-use super::super::SRule;
 use super::super::ast::*;
 use super::{build, parse};
+use crate::surface::SRule;
 use crate::syntax::{
     Abi, BoundAttr, CapArgKind, Edges, FileId, IntTy, ItemId, Kind, RegionCap, Span,
 };
@@ -972,7 +972,7 @@ fn doc_comments_attach_to_the_member_after_them() {
     assert_eq!(root.documented_at(at).map(|n| n.kind), Some(K::Op));
     let m = i.child_node(K::ImplMethod).expect("method");
     assert_eq!(m.doc(src).as_deref(), Some("M."));
-    let formatted = crate::surface::format::format(src).ok();
+    let formatted = crate::surface::read::format::format(src).ok();
     assert_eq!(formatted.as_deref(), Some(src), "canonical");
 }
 

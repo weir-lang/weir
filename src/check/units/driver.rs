@@ -75,6 +75,8 @@ pub(in crate::check) struct Driver<'p> {
     glue_users: BTreeSet<usize>,
     /// What this run may reuse of an earlier one (`Memo::reusable`).
     reuse: Reuse<'p>,
+    /// The certificates of an earlier process's run this run may replay (`disk::Disk`).
+    disk: Option<Disk<'p>>,
     /// Every check this run ran or reused, in order.
     memo: Memo,
     /// The checks run, by instance; the rest were reused.
@@ -288,8 +290,8 @@ impl<'p> Driver<'p> {
             Some(s) => (Index::with_parts(prog, Some(s.expansive), None), s.live),
             None => (Index::new(prog), Arc::new(Liveness::new(prog))),
         };
-        let mut reuse = prev.map_or_else(Reuse::default, |(old, m)| m.reusable(old, &idx));
-        reuse.disk = persisted.and_then(|p| Disk::new(p.certs?, p.key, &idx));
+        let reuse = prev.map_or_else(Reuse::default, |(old, m)| m.reusable(old, &idx));
+        let disk = persisted.and_then(|p| Disk::new(p.certs?, p.key, &idx));
         let finite = idx.finite();
         let skeleton = Skeleton {
             live: Arc::clone(&live),
@@ -302,6 +304,7 @@ impl<'p> Driver<'p> {
             work: VecDeque::new(),
             glue_users: BTreeSet::new(),
             reuse,
+            disk,
             memo: Memo {
                 entries: Vec::new(),
                 kept: Vec::new(),
@@ -589,8 +592,7 @@ impl<'p> Driver<'p> {
                 Arc::clone(&e.entry)
             }
             None => {
-                let disk =
-                    (self.reuse.disk.as_ref()).and_then(|d| d.replay(unit, &self.view, &self.c));
+                let disk = (self.disk.as_ref()).and_then(|d| d.replay(unit, &self.view, &self.c));
                 let UnitCheck {
                     summary,
                     diags,

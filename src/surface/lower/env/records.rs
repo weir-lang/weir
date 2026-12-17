@@ -8,7 +8,8 @@ use std::collections::BTreeMap;
 use super::layered::Layered;
 use super::rows::Rows;
 use super::{GeneratedItem, Made};
-use crate::surface::{EditFix, ItemPath, ItemPaths, NameRecords, ast};
+use crate::surface::read::ast;
+use crate::surface::{EditFix, ItemPath, ItemPaths, NameRecords};
 use crate::syntax::{BoundDecl, ItemId, Span, Ty};
 
 #[derive(Clone, Default)]

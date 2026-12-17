@@ -6,8 +6,9 @@
 use super::BodyLowerer;
 use super::arith::compound_op;
 use super::types::{Shape, View};
+use crate::surface::SRule;
 use crate::surface::lower::ity::ITy;
-use crate::surface::{SRule, ast};
+use crate::surface::read::ast;
 use crate::syntax::RootEffect;
 use crate::syntax::{Builtin, BytesOp, Expr, IntTy, Len, Span};
 

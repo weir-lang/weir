@@ -4,9 +4,10 @@
 //! `type_name::<T>()`.
 
 use super::{BodyLowerer, LoopInfo, ReflectBinder};
+use crate::surface::SRule;
 use crate::surface::lower::env::TParamBinder;
 use crate::surface::lower::ity::ITy;
-use crate::surface::{SRule, ast};
+use crate::surface::read::ast;
 use crate::syntax::{
     Expr, ExprKind, FieldClause, IntTy, LoopDomain, Mutability, ReflectQuery, Span, Ty,
 };

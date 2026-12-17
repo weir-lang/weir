@@ -5,8 +5,8 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::super::{SRule, ast};
-use super::env::Env;
+use super::super::{SRule, read::ast};
+use super::env::{Env, is_check};
 use super::ty::{BoundSite, TyScope, lower_bounds, lower_ty};
 use crate::syntax::{CapParam, FileId, Span, Ty, TypeBoundDecl, TypeParam};
 
@@ -287,9 +287,4 @@ pub fn expand_impls<'a>(
         }
     }
     out
-}
-
-/// Whether `c` is a `const _` (`ast::LiftedFrom::Check`).
-pub(super) fn is_check(c: &ast::Const) -> bool {
-    matches!(&c.lifted, Some(l) if l.from == ast::LiftedFrom::Check)
 }

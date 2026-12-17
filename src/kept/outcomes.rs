@@ -1,12 +1,12 @@
 //! The kept test outcome (decision 15004): how an interpreted `#[test]` of an accepted program
-//! ended, kept in the per-user cache beside the kept checks (`super::checks`), so a later
+//! ended, kept in the per-user cache beside the kept checks (`super`), so a later
 //! `weir test` by the same binary prints it without running the test again.
 //!
 //! A run of test `t` is a function of the binary, the items of `t`'s run reach
 //! (`ConstGraph::run_reach`: every item a check of its declaration and body reads,
 //! transitively, through calls, `with`s, every `canon` declaration of a trait it installs, types
 //! with their drop bodies, and `const`s with their values), the check's run facts at their
-//! expressions (`checks::run_facts`), the run's limits and first choices, and what of the host
+//! expressions (`check::run_facts`), the run's limits and first choices, and what of the host
 //! its root capabilities read. The key includes each reached item (embedded definitions by
 //! binary and identity, others in full), the bound handlers of reached traits, the node
 //! counts and the run facts of the items owning the expressions. `weir test` gives a run the host
@@ -18,7 +18,7 @@
 //!
 //! A passing test's line names nothing of the run, so a pass is read back under that key alone.
 //! Any other end prints its run's report, whose spans and names the program's sources render:
-//! it is kept with the key of the program's whole load (`checks::Key`, every text the load
+//! it is kept with the key of the program's whole load (`kept::Key`, every text the load
 //! read) and read back only under that same load. Every failure to read or write is a miss.
 
 use std::cell::{Cell, RefCell};
@@ -26,8 +26,8 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
-use super::cache_dir;
-use super::checks::{self, Key, field, maybe};
+use super::{KEY_VARS, Key};
+use crate::cache::{self, TEST as PREFIX, cache_dir, field, maybe};
 use crate::check::{ConstGraph, Index, Literals};
 use crate::coins::CoinPath;
 use crate::fxhash::FxMap;
@@ -40,8 +40,6 @@ const FORMAT: u32 = 1;
 const MAGIC: &[u8] = b"weir-test\n";
 /// A summary's magic: a program's tests' reach digests (`Memo::summary`).
 const SUMMARY: &[u8] = b"weir-tests\n";
-/// What every entry's file name starts with, before its key.
-pub(super) const PREFIX: &str = "test-";
 /// Entries kept at most: a write past it removes the least recently used.
 const MAX_ENTRIES: usize = 4096;
 /// `0` turns the cache off (docs/commands.md).
@@ -93,7 +91,7 @@ pub struct Memo<'i, 'p> {
     /// The key's fields every test shares: the format, the binary, the key's variables, the
     /// limits and the host's shape.
     base: String,
-    /// The program's whole load (`checks::Key`), which a kept failure's report is read under.
+    /// The program's whole load (`kept::Key`), which a kept failure's report is read under.
     load: Option<String>,
     /// What the reach digests are computed from, made at the first one the summary lacks.
     reach: RefCell<Option<Reach<'p>>>,
@@ -137,13 +135,13 @@ impl<'i, 'p> Memo<'i, 'p> {
     pub fn new(idx: &'i Index<'p>, limits: Limits, load: Option<&Key>) -> Option<Self> {
         // A program loaded with no key (the kept check off, an in-process load) keeps no run
         // either: its summary, which makes a rerun cheap, would have no key.
-        if !checks::enabled(SWITCH) {
+        if !cache::enabled(SWITCH) {
             return None;
         }
         let load = Some(load?.hash().to_string());
-        let owner = checks::owner()?;
+        let owner = cache::owner()?;
         let dir = cache_dir(Some(owner)).ok()?;
-        Self::new_in(idx, limits, load, &checks::binary()?, dir, owner)
+        Self::new_in(idx, limits, load, &cache::binary()?, dir, owner)
     }
 
     /// `new` with binary build id `binary`, entries in `dir` made by `owner`, whatever the
@@ -162,7 +160,7 @@ impl<'i, 'p> Memo<'i, 'p> {
         let mut h = Sha256::default();
         field(&mut h, &FORMAT.to_le_bytes());
         field(&mut h, binary);
-        for v in checks::KEY_VARS.map(std::env::var_os) {
+        for v in KEY_VARS.map(std::env::var_os) {
             maybe(&mut h, v.as_ref().map(|s| s.as_encoded_bytes()));
         }
         let Limits {
@@ -194,7 +192,7 @@ impl<'i, 'p> Memo<'i, 'p> {
             h.hex()
         });
         let summary = (summary_key.as_ref())
-            .and_then(|k| decode_summary(&checks::read(&dir.join(format!("{PREFIX}{k}")))?, k))
+            .and_then(|k| decode_summary(&cache::read_entry(&dir.join(format!("{PREFIX}{k}")))?, k))
             .unwrap_or_default();
         Some(Memo {
             idx,
@@ -254,30 +252,10 @@ impl<'i, 'p> Memo<'i, 'p> {
         let env = self.host_reads(f)?;
         let mut cell = self.reach.borrow_mut();
         let r = cell.get_or_insert_with(|| Reach::new(self.idx));
-        let reach = r.graph.run_reach(f.span.item);
         let mut h = Sha256::default();
         field(&mut h, self.base.as_bytes());
         field(&mut h, name.as_bytes());
-        // Effects come first in `items`, bound handlers last: a trait's bound handler is in
-        // when its effect is.
-        let mut effects: Vec<&str> = Vec::new();
-        let bounds = r.items.len() - r.prog.canon_bounds.len();
-        for i in 0..r.items.len() {
-            let item = r.items[i];
-            let inside = match item {
-                ItemRef::Handler(b) if i >= bounds => {
-                    reach.contains(&b.span.item) || effects.contains(&b.effect.as_str())
-                }
-                _ => reach.contains(&item.span().item),
-            };
-            if !inside {
-                continue;
-            }
-            if let ItemRef::Effect(e) = item {
-                effects.push(&e.name);
-            }
-            field(&mut h, r.digest(self.idx.literals(), i).as_bytes());
-        }
+        r.fold(self.idx.literals(), f.span.item, &mut h);
         Some((h.hex(), env))
     }
 
@@ -320,7 +298,7 @@ impl<'i, 'p> Memo<'i, 'p> {
     /// passed, it was kept under this program's load. Its use refreshes its time, which
     /// eviction reads.
     pub fn kept(&self, key: &TestKey) -> Option<Kept> {
-        let bytes = checks::read(&self.dir.join(format!("{PREFIX}{}", key.0)))?;
+        let bytes = cache::read_entry(&self.dir.join(format!("{PREFIX}{}", key.0)))?;
         decode(&bytes, key, self.load.as_deref())
     }
 
@@ -328,7 +306,7 @@ impl<'i, 'p> Memo<'i, 'p> {
     /// only under a known load.
     pub fn keep(&self, key: &TestKey, end: End, text: &str) {
         if let Some(bytes) = encode(key, end, self.load.as_deref(), text)
-            && checks::store(&self.dir, PREFIX, &key.0, &bytes)
+            && cache::write_entry(&self.dir, PREFIX, &key.0, &bytes)
         {
             self.wrote.set(true);
         }
@@ -344,10 +322,10 @@ impl Drop for Memo<'_, '_> {
         {
             let bytes = encode_summary(k, &self.summary.borrow());
             self.wrote
-                .set(checks::store(&self.dir, PREFIX, k, &bytes) || self.wrote.get());
+                .set(cache::write_entry(&self.dir, PREFIX, k, &bytes) || self.wrote.get());
         }
         if self.wrote.get() {
-            checks::tidy(&self.dir, self.owner, PREFIX, MAX_ENTRIES);
+            cache::tidy(&self.dir, self.owner, PREFIX, MAX_ENTRIES);
         }
     }
 }
@@ -380,6 +358,32 @@ impl<'p> Reach<'p> {
             facts,
             owners: FxMap::default(),
             text: String::new(),
+        }
+    }
+
+    /// Folds into `h` the digest of each item a run from `root` reads (`ConstGraph::run_reach`),
+    /// in program order.
+    fn fold(&mut self, lits: &Literals, root: ItemId, h: &mut Sha256) {
+        let reach = self.graph.run_reach(root);
+        // Effects come first in `items`, bound handlers last: a trait's bound handler is in
+        // when its effect is.
+        let mut effects: Vec<&str> = Vec::new();
+        let bounds = self.items.len() - self.prog.canon_bounds.len();
+        for i in 0..self.items.len() {
+            let item = self.items[i];
+            let inside = match item {
+                ItemRef::Handler(b) if i >= bounds => {
+                    reach.contains(&b.span.item) || effects.contains(&b.effect.as_str())
+                }
+                _ => reach.contains(&item.span().item),
+            };
+            if !inside {
+                continue;
+            }
+            if let ItemRef::Effect(e) = item {
+                effects.push(&e.name);
+            }
+            field(h, self.digest(lits, i).as_bytes());
         }
     }
 
@@ -457,13 +461,13 @@ fn encode_summary(key: &str, tests: &BTreeMap<String, Option<(String, bool)>>) -
             None => out.push(0),
         }
     }
-    checks::seal(out)
+    cache::seal(out)
 }
 
 /// The summary of entry `bytes` under `key`; `None` for a torn, altered, other-format or
 /// other-key entry.
 fn decode_summary(bytes: &[u8], key: &str) -> Option<BTreeMap<String, Option<(String, bool)>>> {
-    let rest = checks::unseal(bytes)?.strip_prefix(SUMMARY)?;
+    let rest = cache::unseal(bytes)?.strip_prefix(SUMMARY)?;
     let mut rest = (rest.strip_prefix(&FORMAT.to_le_bytes()[..])?).strip_prefix(key.as_bytes())?;
     let mut out = BTreeMap::new();
     while !rest.is_empty() {
@@ -515,7 +519,7 @@ fn expr_items(item: ItemRef<'_>) -> Vec<ItemId> {
 }
 
 /// The entry of a run under `key`: the magic, the format, the key, the end, then, unless it
-/// passed, the load's key and the text; sealed (`checks::seal`). `None` for an end other than
+/// passed, the load's key and the text; sealed (`cache::seal`). `None` for an end other than
 /// a pass with no load.
 fn encode(key: &TestKey, end: End, load: Option<&str>, text: &str) -> Option<Vec<u8>> {
     let mut out = MAGIC.to_vec();
@@ -526,13 +530,13 @@ fn encode(key: &TestKey, end: End, load: Option<&str>, text: &str) -> Option<Vec
         out.extend_from_slice(load?.as_bytes());
         out.extend_from_slice(text.as_bytes());
     }
-    Some(checks::seal(out))
+    Some(cache::seal(out))
 }
 
 /// The run of entry `bytes` under `key`; `None` for a torn, altered, other-format or other-key
 /// entry, or one that did not pass kept under another load than `load`.
 fn decode(bytes: &[u8], key: &TestKey, load: Option<&str>) -> Option<Kept> {
-    let rest = checks::unseal(bytes)?.strip_prefix(MAGIC)?;
+    let rest = cache::unseal(bytes)?.strip_prefix(MAGIC)?;
     let rest = rest.strip_prefix(&FORMAT.to_le_bytes()[..])?;
     let (&tag, rest) = rest.strip_prefix(key.0.as_bytes())?.split_first()?;
     let end = *End::ALL.get(usize::from(tag))?;

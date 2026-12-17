@@ -4,13 +4,11 @@ pub mod budget;
 mod cgu;
 pub mod confine;
 pub mod cost;
-pub mod frame;
 pub mod llvm;
 pub mod lower;
 pub mod manifest;
 pub mod mir;
-pub mod tails;
-pub mod unwind;
+pub mod passes;
 pub mod visit;
 
 use std::borrow::Cow;
@@ -375,17 +373,17 @@ impl<'a> BuildOpts<'a> {
 
     pub(crate) fn artifact<'k>(
         self,
-        load: Option<&'k cache::checks::Key>,
+        load: Option<&'k crate::kept::Key>,
         instances: bool,
-        product: cache::checks::build::Product<'_>,
-    ) -> Option<cache::checks::build::Entry<'k>> {
+        product: crate::kept::build::Product<'_>,
+    ) -> Option<crate::kept::build::Entry<'k>> {
         let load = load?;
         // Locations include the working directory and can materialize std sources on disk.
         if self.debug != DebugInfo::None || self.remarks != Remarks::Off || self.cost {
             return None;
         }
         let settings = format!("{self:?}:{instances}:{}", *KEEP_ELIDED);
-        Some(cache::checks::build::Entry::new(load, &settings, product))
+        Some(crate::kept::build::Entry::new(load, &settings, product))
     }
 
     /// The source positions the program's IR must carry for these options, if any.
@@ -573,7 +571,8 @@ pub const INSTANCE_NOTE: usize = 64;
 
 /// Lowers an accepted program (`Analysis::accepted`) to textual LLVM IR.
 pub fn emit_llvm(prog: &Index<'_>, opts: EmitOpts<'_>) -> Result<Emitted, Outside> {
-    let mut mir = lower::lower(prog, opts.sources, opts.entry.unwrap_or("main"), opts.cost)?;
+    let (mut mir, cost) =
+        lower::lower(prog, opts.sources, opts.entry.unwrap_or("main"), opts.cost)?;
     if let Some(all) = opts.hint_all {
         all.mark(&mut mir);
     }
@@ -600,7 +599,7 @@ pub fn emit_llvm(prog: &Index<'_>, opts: EmitOpts<'_>) -> Result<Emitted, Outsid
             .map(|o| (o.sym.clone(), o.item.clone()))
             .collect();
     }
-    let cost = (mir.cost.take()).map(|c| {
+    let cost = cost.map(|c| {
         let file = opts.sources.name(FileId::USER);
         cost::report(&mir, &c, (opts.sources, opts.isa.cpu_features()), file)
     });
@@ -673,9 +672,9 @@ impl<'a> Build<'a> {
 
     pub(crate) fn entry<'k>(
         &self,
-        load: Option<&'k cache::checks::Key>,
+        load: Option<&'k crate::kept::Key>,
         instances: bool,
-    ) -> Option<cache::checks::build::Entry<'k>> {
+    ) -> Option<crate::kept::build::Entry<'k>> {
         if !cgu::splittable(self.opts) {
             return None;
         }
@@ -683,7 +682,7 @@ impl<'a> Build<'a> {
         self.opts.artifact(
             Some(load),
             instances,
-            cache::checks::build::Product::Objects {
+            crate::kept::build::Product::Objects {
                 isa: &format!("{:?}", self.isa),
                 driver: &self.clang.cmd,
                 version: &self.clang.version,

@@ -1081,7 +1081,7 @@ One evaluator and one checker. A compile-time value is the outcome of running ch
 | a `const` item's value | the interpreter, under the compile-time root | before the units that read it are checked | the value: an array length, a fact's constant, the interface |
 | a field or variant loop, `comptime for` | native monomorphisation; the interpreter at run time, from the frame's type arguments | at instantiation | one abstract field type per iteration, bounded by `reflect(B)` |
 | `f.name`, `f.index`, `type_name::<T>()` | the declaration | at instantiation | a `Str` or `usize` with no fact |
-| `frame_size!(f)`, `stack_bound!(f)` | the frontend layout pass (`src/native/frame.rs`) | after checking | a `usize` with no fact (§12.7) |
+| `frame_size!(f)`, `stack_bound!(f)` | the frontend layout pass (`src/native/passes/frame.rs`) | after checking | a `usize` with no fact (§12.7) |
 
 Not in the design: user syntax (design §9), checking an instantiation after evaluation (design decision 11), a `const fn` colour within a package (§12.2), compile-time I/O (R-NoAmbient; §12.12).
 

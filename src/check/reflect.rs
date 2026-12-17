@@ -2039,7 +2039,7 @@ impl<'p> Checker<'p> {
                 }
                 let unit = Unit::Handler(&h.name);
                 if walk::canon_needs_check(h) {
-                    self.note_quiet(super::handlers::QuietRead::Reached(unit));
+                    self.note_quiet(view::QuietRead::Reached(unit));
                     self.view.reach(unit);
                 }
                 work.extend(self.installs(h, &targs));

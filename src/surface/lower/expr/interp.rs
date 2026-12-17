@@ -8,10 +8,10 @@
 //! `String::from_fmt(f"…")`, and `&f"…"` an ordinary borrow of the value. No Core W form is
 //! added.
 use super::BodyLowerer;
-use crate::surface::ast;
-use crate::surface::fmt_spec::{Align, Kind, Spec};
 use crate::surface::lower::Made;
 use crate::surface::lower::ity::ITy;
+use crate::surface::read::ast;
+use crate::surface::read::fmt_spec::{Align, Kind, Spec};
 use crate::syntax::{Expr, IntTy, Span};
 
 const FORMATTED: &str = "formatted__std__string";

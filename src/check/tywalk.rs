@@ -152,6 +152,18 @@ impl Lent<'_> {
     }
 }
 
+/// The region, mutability and shape of a callable `dyn` value: the box itself or a borrow of it.
+pub(super) fn dyn_callee(ty: &Ty) -> Option<(&str, Mutability, &FnTy)> {
+    match ty {
+        Ty::Dyn(r, m, _, f) => Some((r, *m, f)),
+        Ty::Borrow(_, t, _) => match &**t {
+            Ty::Dyn(r, m, _, f) => Some((r, *m, f)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// The place a call handed `arg` of type `ty` lends, when it writes through `arg` only there.
 pub(super) fn lent<'e>(arg: &'e Expr, ty: &Ty) -> Option<Lent<'e>> {
     match &arg.kind {

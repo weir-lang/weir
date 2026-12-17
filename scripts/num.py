@@ -451,7 +451,7 @@ def methods(t, signed, bits, u):
 
 def builtins(t, signed):
     """The bodiless `#[builtin]` methods of `impl t`: the integer and conversion built-ins a
-    method call on a `t` spells (`builtin_methods` in src/surface/lower/expr/calls.rs)."""
+    method call on a `t` spells (`builtin_methods` in src/surface/lower/env/methods.rs)."""
     out = []
 
     def b(doc, sig):

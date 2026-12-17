@@ -1,6 +1,6 @@
 " Vim syntax file
 " Language: Weir: Core W (`.w`) and the surface language (`.weir`)
-" Grammar:  docs/syntax.md (Core W) and docs/surface.md (surface); src/syntax/ and src/surface/parse.rs with parse/ are the sources of truth
+" Grammar:  docs/syntax.md (Core W) and docs/surface.md (surface); src/syntax/ and src/surface/read/parse.rs with parse/ are the sources of truth
 
 if exists('b:current_syntax')
   finish

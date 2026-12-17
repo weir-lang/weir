@@ -4,18 +4,6 @@
 
 use super::*;
 
-/// The region, mutability and shape of a callable `dyn` value: the box itself or a borrow of it.
-pub(super) fn dyn_callee(ty: &Ty) -> Option<(&str, Mutability, &FnTy)> {
-    match ty {
-        Ty::Dyn(r, m, _, f) => Some((r, *m, f)),
-        Ty::Borrow(_, t, _) => match &**t {
-            Ty::Dyn(r, m, _, f) => Some((r, *m, f)),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
 /// The names a boxed closure's body takes from where it is boxed (`free_names`, its own
 /// parameters and capabilities in scope): those bound to locals there are its captures, copied
 /// or moved into the box (R-Dyn clause 3). The interpreter and native code box the same set the

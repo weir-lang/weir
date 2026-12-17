@@ -4,8 +4,9 @@
 
 use super::BodyLowerer;
 use super::apply::LoweredRecv;
+use crate::surface::SRule;
 use crate::surface::lower::ity::ITy;
-use crate::surface::{SRule, ast};
+use crate::surface::read::ast;
 use crate::syntax::{
     BinOp, Expr, ExprKind, MatchArm, MatchMode, Mutability, Span, Stmt, VariantPat,
 };
@@ -58,7 +59,7 @@ impl BodyLowerer<'_> {
         // Operands of two types: Core W reports a number against anything else and a `Bool` it
         // tests for equality, the surface a value it compares through `std::cmp` (a `Bool` it
         // orders among them), before naming the trait: a literal operand makes the comparison
-        // one std's reach (`materialise::builtin_comparison`) took no `std::cmp` for.
+        // one std's reach (`lazy::builtin_comparison`) took no `std::cmp` for.
         let through_std = match compared {
             Compared::Trait { .. } => true,
             Compared::Bool(_) => !matches!(op, ast::BinOp::Eq | ast::BinOp::Ne),

@@ -4,15 +4,18 @@
 //! outputs with it.
 
 use std::io::Write;
-use std::process::Output;
+
+pub mod testing;
+
+use testing::test;
 
 use crate::Analysis;
-use crate::cache::{checks, test_runs};
 use crate::check::Index;
 use crate::coins::CoinPath;
 use crate::diagnostics::{self, Code, Diagnostic, Layout, PackageRule, Scope};
 use crate::exit::Exit;
 use crate::interp::{self, Exploration, ExploreBudget, Forced, Limits, Step, StopOn};
+use crate::kept;
 use crate::native::manifest::{About, Origin};
 use crate::native::mir::InstanceCount;
 use crate::native::{BuildError, BuildOpts, DebugInfo, EmitOpts, Feature, OptLevel, Remarks};
@@ -20,9 +23,8 @@ use crate::native::{ClaimMode, Sanitizer, Target};
 use crate::package::Packages;
 use crate::por::Reduction;
 use crate::query::{self, Query, Refusal};
-use crate::runnable::{self, Around, Blocked, Cause, Through, Verdict};
 use crate::surface::{LoadOptions, MANIFEST, StdLoad};
-use crate::syntax::{FileId, ItemId, SourceMap, Span};
+use crate::syntax::{FileId, SourceMap};
 
 /// The version `weir --version` prints, with the commit of a build that names one in
 /// `WEIR_COMMIT`.
@@ -801,197 +803,6 @@ struct TestCmd<'a> {
     chosen: Chosen<'a>,
 }
 
-/// What a command reads of the program's check before it runs: the packages' diagnostics
-/// (`pkg`), and the check this binary kept of the program (`Analysis::kept`), if any.
-struct Checked<'a> {
-    pkg: &'a [Diagnostic],
-    kept: Option<Index<'a>>,
-}
-
-/// `weir test`: every diagnostic `weir check` reports, in `layout`, then the tests
-/// (`run_tests`). A rejected program runs the tests its errors leave clean, when its Core W
-/// holds every test (`runnable::around`), and exits 1 however they end.
-fn test(
-    an: &Analysis,
-    packages: &Packages,
-    Checked { pkg, kept }: Checked<'_>,
-    TestCmd {
-        runner,
-        budget,
-        limits,
-        chosen,
-    }: TestCmd<'_>,
-    layout: Layout,
-    out: &mut dyn Write,
-    err: &mut dyn Write,
-) -> Exit {
-    // A kept check reported nothing; else the check, kept for a later run when it reports
-    // nothing.
-    let ds = match kept {
-        Some(_) => diagnostics::reported_clean(an, pkg),
-        None => diagnostics::reported(an, Scope::Check, pkg),
-    };
-    if kept.is_none() && ds.is_empty() {
-        an.keep();
-    }
-    let rejected = ds.iter().any(Diagnostic::is_error);
-    print(&ds, layout, an.sources(), err);
-    // Before the test lines, which name the errors: stderr is buffered to the end (main.rs).
-    let _ = err.flush();
-    let around = match rejected {
-        true => match runnable::around(an, &ds) {
-            Some(around) => Some(around),
-            None => return Exit::Diagnostics,
-        },
-        false => None,
-    };
-    let accepted;
-    let idx = match &around {
-        Some(around) => around.index(),
-        None => {
-            accepted = kept.unwrap_or_else(|| an.accepted().expect("accepted"));
-            &accepted
-        }
-    };
-    let sources = an.sources();
-    let own = |span: Span| packages.own(an, sources.range(span).0);
-    let cases = doc_cases(an, packages);
-    let runs = match runner {
-        TestRunner::Native => DocRuns::Skipped("--native"),
-        TestRunner::Explore => DocRuns::Skipped("--explore"),
-        TestRunner::Run if !chosen.coins.is_empty() => DocRuns::Skipped("--coins"),
-        TestRunner::Run if rejected => DocRuns::Blocked,
-        TestRunner::Run => DocRuns::Run(limits),
-    };
-    let tested = Tested {
-        idx,
-        around: around.as_ref(),
-        sources,
-        own: &own,
-        docs: Docs {
-            cases: &cases,
-            runs,
-            layout,
-        },
-    };
-    let ran = match runner {
-        TestRunner::Native => run_tests(tested, chosen, out, err, |name, path, err| {
-            native_test(idx, name, path, sources, err)
-        }),
-        TestRunner::Run | TestRunner::Explore => {
-            let explore = runner == TestRunner::Explore;
-            // Kept outcomes of an accepted program's runs, never of explorations.
-            let memo = match (explore, &around) {
-                (false, None) => test_runs::Memo::new(idx, limits, an.kept_key()),
-                _ => None,
-            };
-            run_tests(tested, chosen, out, err, |name, path, _| {
-                Ok(interpreted_test(
-                    idx,
-                    name,
-                    path,
-                    explore,
-                    budget,
-                    limits,
-                    sources,
-                    memo.as_ref(),
-                ))
-            })
-        }
-    };
-    match rejected {
-        true => Exit::Diagnostics,
-        false => ran,
-    }
-}
-
-/// Exit 1 when there are diagnostics, else 0.
-fn any(diagnostics: bool) -> Exit {
-    match diagnostics {
-        true => Exit::Diagnostics,
-        false => Exit::Ok,
-    }
-}
-
-/// How one test ended, worst last: `weir test` exits with the worst one's code.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum TestEnd {
-    /// Every run ended in an outcome value.
-    Passed,
-    /// A run or the exploration's budget ran out first, and no run failed.
-    Inconclusive,
-    /// A run ended in an unwind or a halt.
-    Failed,
-    /// A run ended in a violation (or, never on a checked program, ill-formed).
-    Violation(Exit),
-    /// A doc test's program does not check as its block says it does.
-    Refused,
-}
-
-impl TestEnd {
-    fn of_run(r: &interp::RunResult) -> TestEnd {
-        match r {
-            interp::RunResult::Outcome {
-                outcome: interp::Outcome::Value(_),
-                ..
-            } => TestEnd::Passed,
-            interp::RunResult::Outcome { .. } => TestEnd::Failed,
-            interp::RunResult::Inconclusive { .. } => TestEnd::Inconclusive,
-            interp::RunResult::Violation(_) | interp::RunResult::IllFormed(_) => {
-                TestEnd::Violation(r.exit_code())
-            }
-        }
-    }
-
-    /// A doc test's end, from the exit `doc::test::judge` gives it.
-    fn of_doc(exit: Exit) -> TestEnd {
-        match exit {
-            Exit::Ok => TestEnd::Passed,
-            Exit::Inconclusive => TestEnd::Inconclusive,
-            Exit::Diagnostics => TestEnd::Refused,
-            Exit::Violation | Exit::IllFormed => TestEnd::Violation(exit),
-            _ => TestEnd::Failed,
-        }
-    }
-
-    fn of_exploration(ex: &Exploration) -> TestEnd {
-        let failed = (ex.outcomes.iter()).any(|(o, ..)| !matches!(o, interp::Outcome::Value(_)));
-        match (&ex.stopped, ex.exit_code()) {
-            (Some(s), _) => TestEnd::Violation(s.reason.exit_code()),
-            _ if failed => TestEnd::Failed,
-            (None, Exit::Ok) => TestEnd::Passed,
-            (None, _) => TestEnd::Inconclusive,
-        }
-    }
-
-    /// A native test binary's `--report` run: its outcome line is the run's outcome, as `weir
-    /// run` prints one (`outcome: value …`, `unwind`, `halt`, or `inconclusive` for a deadlock
-    /// or the simulated device's memory limit), and its exit status the one that outcome ends
-    /// with (`native::report_status`); a binary that ends otherwise (a signal) failed.
-    fn of_native(out: &Output) -> TestEnd {
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let accounted = crate::native::report_status(&stdout) == out.status.code();
-        match stdout.lines().find_map(|l| l.strip_prefix("outcome: ")) {
-            Some(r) if accounted && r.starts_with("value ") => TestEnd::Passed,
-            Some(r) if accounted && r.starts_with("inconclusive ") => TestEnd::Inconclusive,
-            _ => TestEnd::Failed,
-        }
-    }
-
-    fn exit(self) -> Exit {
-        match self {
-            TestEnd::Passed => Exit::Ok,
-            TestEnd::Inconclusive => Exit::Inconclusive,
-            TestEnd::Failed => Exit::Failed,
-            TestEnd::Violation(code) => code,
-            TestEnd::Refused => Exit::Diagnostics,
-        }
-    }
-}
-
-/// One test's end, what its run printed, and, explored, how many paths it ran.
-type TestRun = (TestEnd, String, Option<usize>);
-
 /// Which tests `weir test` runs and on which paths: `--filter`'s texts and `--coins`' paths.
 #[derive(Clone, Copy)]
 struct Chosen<'a> {
@@ -999,428 +810,18 @@ struct Chosen<'a> {
     filter: &'a [String],
 }
 
-/// The program `weir test` runs the tests of: what their runs read, and, when it has errors,
-/// which tests they leave clean (`runnable`).
-#[derive(Clone, Copy)]
-struct Tested<'t, 'a> {
-    idx: &'t Index<'a>,
-    around: Option<&'t Around<'a>>,
-    sources: &'t SourceMap,
-    /// Whether a test at that span is one of the program's own package's.
-    own: &'t dyn Fn(Span) -> bool,
-    /// The doc tests of its own files, and whether they run.
-    docs: Docs<'t>,
+/// What a command reads of the program's check before it runs: the packages' diagnostics
+/// (`pkg`), and the check this binary kept of the program (`Analysis::kept`), if any.
+struct Checked<'a> {
+    pkg: &'a [Diagnostic],
+    kept: Option<Index<'a>>,
 }
 
-/// A doc test of the program `weir test` tests (`doc::test`): how its line names it
-/// (`geo::area (geo.weir:3)`), where its program is loaded from, and its file as shown.
-struct DocCase {
-    shown: String,
-    entry: String,
-    file: String,
-    test: crate::doc::test::DocTest,
-}
-
-/// The doc tests of the program `weir test` tests, and the layout their failures' diagnostics
-/// are printed in.
-#[derive(Clone, Copy)]
-struct Docs<'t> {
-    cases: &'t [DocCase],
-    runs: DocRuns,
-    layout: Layout,
-}
-
-/// Whether `weir test` runs the doc tests: each once on the interpreter within these limits,
-/// none in a program with errors, or none under this flag, whose runs are not `weir run`'s.
-#[derive(Clone, Copy)]
-enum DocRuns {
-    Run(Limits),
-    Blocked,
-    Skipped(&'static str),
-}
-
-/// The doc tests of the program's own files (`Packages::own`), file by file in program order,
-/// each loaded from an entry beside its file's modules: at its package's root, else in its
-/// file's directory, named `main.weir` (`main_.weir` when a file of that name is there).
-fn doc_cases(an: &Analysis, packages: &Packages) -> Vec<DocCase> {
-    use crate::surface::Loader as _;
-    let Some(el) = an.elaboration() else {
-        return Vec::new();
-    };
-    let sources = an.sources();
-    let mut out = Vec::new();
-    // std is never the program's own, though `Packages::own` reads that from the program, which
-    // a program with errors may not have.
-    let own = |f: &&crate::surface::SourceFile| {
-        packages.own(an, f.id) && !crate::stdlib::is_std(std::path::Path::new(&f.name))
-    };
-    for f in (el.files.iter()).filter(own) {
-        let Some(text) = sources.text(f.id) else {
-            continue;
-        };
-        let path = std::path::Path::new(&f.name);
-        let dir = path.parent().unwrap_or(std::path::Path::new(""));
-        let module = match f.module.is_empty() {
-            false => f.module.join("::"),
-            true => (path.file_stem()).map_or_else(String::new, |s| s.to_string_lossy().into()),
-        };
-        let tests = crate::doc::test::tests(text, &module);
-        if tests.is_empty() {
-            continue;
-        }
-        // A tree's own copy of std (`weir test std/map.weir`) is the std package on disk: its
-        // doc tests load from the directory above it, where `use std::…` names the embedded std
-        // alone, as a program outside std does.
-        // (`p.root` may be relative, `.` inside `std/`, so the directory above is `p.root/..`.)
-        let root = crate::package::FsLoader
-            .package(dir)
-            .map(|p| match p.name.as_str() {
-                crate::stdlib::NAME => p.root.join(".."),
-                _ => p.root,
-            });
-        // From `.` the entry would read `./main.weir` and its imports `./x.weir`, where `weir
-        // run main.weir` prints `x.weir`.
-        let at = root.as_deref().unwrap_or(dir);
-        let at = at.strip_prefix(".").unwrap_or(at);
-        let mut stem = "main".to_string();
-        while at.join(format!("{stem}.weir")).exists() {
-            stem.push('_');
-        }
-        let entry = (at.join(format!("{stem}.weir")))
-            .to_string_lossy()
-            .into_owned();
-        let file = sources.name(f.id);
-        out.extend(tests.into_iter().map(|test| DocCase {
-            shown: format!("{} ({file}:{})", test.item, test.line),
-            entry: entry.clone(),
-            file: file.to_string(),
-            test,
-        }));
-    }
-    out
-}
-
-/// `weir test`: runs each `#[test]` of the program's own files (`Packages::own`: its package's,
-/// never a dependency's) with `run`, in program order, and prints `test <name>: ok` or its
-/// result; a failing test does not stop the others (systems.md §13.1). In a program with errors
-/// a test whose reach they touch is not run, and its line says which error blocks it. `run`
-/// answers an exit code instead when the test cannot be run at all, which ends the command (a
-/// test outside the native slice, a failed clang). Under a filter only the tests whose printed
-/// name contains one of its texts run, and the summary counts the others. Each test runs with
-/// the choices `coins` gives its printed name, else on its default path; a filter no test
-/// matches, and a name that is no test or one the filter leaves out, exit 2 before any test runs.
-/// Then the doc tests (`doc::test::judge`), each printing `doc <name>: ok` or its failure,
-/// counted in the summary unless `docs` skips them, which it then says.
-fn run_tests(
-    Tested {
-        idx,
-        around,
-        sources,
-        own,
-        docs,
-    }: Tested<'_, '_>,
-    Chosen { coins, filter }: Chosen<'_>,
-    out: &mut dyn Write,
-    err: &mut dyn Write,
-    mut run: impl FnMut(&str, &CoinPath, &mut dyn Write) -> Result<TestRun, Exit>,
-) -> Exit {
-    // The tests the program declares: those its Core W holds, then those its elaboration removed.
-    let kept = (idx.program().fns.iter())
-        .filter(|f| f.test && own(f.span))
-        .map(|f| {
-            let name = f.name.as_str();
-            let shown = sources.surface_name(name).unwrap_or(name);
-            (shown, Listed::Kept(name, f.span.item))
-        });
-    let removed = (around.into_iter())
-        .flat_map(|a| a.removed_tests())
-        .filter(|r| own(r.at))
-        .map(|r| (r.path.as_str(), Listed::Removed(r.blocked)));
-    let all: Vec<(&str, Listed<'_>)> = kept.chain(removed).collect();
-    let selected = |s: &str| filter.is_empty() || filter.iter().any(|f| s.contains(f.as_str()));
-    let tests: Vec<(&str, Listed<'_>)> =
-        (all.iter().copied()).filter(|(s, _)| selected(s)).collect();
-    let doc_tests: Vec<&DocCase> = (docs.cases.iter()).filter(|d| selected(&d.shown)).collect();
-    if !filter.is_empty() && tests.is_empty() && doc_tests.is_empty() {
-        let _ = writeln!(err, "weir: `--filter` matches no test of the program");
-        return Exit::Refused;
-    }
-    if let Some((n, _)) = coins
-        .iter()
-        .find(|(n, _)| tests.iter().all(|(s, _)| s != n))
-    {
-        let _ = match all.iter().any(|(s, _)| s == n) {
-            true => writeln!(
-                err,
-                "weir: `--coins` names test `{n}`, which `--filter` leaves out"
-            ),
-            false => writeln!(
-                err,
-                "weir: `--coins` names `{n}`, which is no test of the program"
-            ),
-        };
-        return Exit::Refused;
-    }
-    let mut verdicts = around.map(|a| {
-        let items: Vec<ItemId> = (tests.iter())
-            .filter_map(|(_, l)| match l {
-                Listed::Kept(_, i) => Some(*i),
-                Listed::Removed(_) => None,
-            })
-            .collect();
-        a.verdicts(&items).into_iter()
-    });
-    let mut worst = TestEnd::Passed;
-    let default = CoinPath::default();
-    let (mut passed, mut not_run) = (0, 0);
-    for &(shown, listed) in &tests {
-        let verdict = match listed {
-            Listed::Removed(b) => Verdict::NotRun(b),
-            Listed::Kept(..) => (verdicts.as_mut()).map_or(Verdict::Runs, |v| {
-                v.next().expect("a verdict per kept test")
-            }),
-        };
-        let name = match (verdict, listed) {
-            (Verdict::NotRun(b), _) => {
-                let a = around.expect("a test is blocked only around errors");
-                let _ = writeln!(out, "test {shown}: not run: {}", blocked(a, b, sources));
-                not_run += 1;
-                continue;
-            }
-            (Verdict::Runs, Listed::Kept(name, _)) => name,
-            (Verdict::Runs, Listed::Removed(_)) => unreachable!("a removed test is blocked"),
-        };
-        let path = coins.iter().find(|(n, _)| n == shown);
-        let (end, text, paths) = match run(name, path.map_or(&default, |(_, p)| p), err) {
-            Ok(r) => r,
-            Err(code) => return code,
-        };
-        worst = worst.max(end);
-        let _ = match (end, paths) {
-            (TestEnd::Passed, None) => writeln!(out, "test {shown}: ok"),
-            (TestEnd::Passed, Some(n)) => writeln!(out, "test {shown}: ok, {n} paths"),
-            _ => writeln!(
-                out,
-                "test {shown}: FAILED\n  {}",
-                text.replace('\n', "\n  ")
-            ),
-        };
-        passed += usize::from(end == TestEnd::Passed);
-    }
-    let mut listed = tests.len();
-    let mut docs_listed = 0;
-    match docs.runs {
-        DocRuns::Skipped(_) => {}
-        DocRuns::Blocked => {
-            for d in &doc_tests {
-                let _ = writeln!(out, "doc {}: not run: the program has errors", d.shown);
-            }
-            not_run += doc_tests.len();
-            docs_listed = doc_tests.len();
-        }
-        DocRuns::Run(limits) => {
-            for d in &doc_tests {
-                let at = crate::doc::test::Placement {
-                    entry: &d.entry,
-                    file: &d.file,
-                    layout: docs.layout,
-                };
-                let loader = &crate::package::FsLoader;
-                let judged = crate::doc::test::judge(&d.test, &at, loader, limits);
-                let end = TestEnd::of_doc(judged.exit);
-                worst = worst.max(end);
-                let _ = match end {
-                    TestEnd::Passed => writeln!(out, "doc {}: ok", d.shown),
-                    _ => writeln!(
-                        out,
-                        "doc {}: FAILED\n  {}",
-                        d.shown,
-                        judged.report.trim_end().replace('\n', "\n  ")
-                    ),
-                };
-                passed += usize::from(end == TestEnd::Passed);
-            }
-            docs_listed = doc_tests.len();
-        }
-    }
-    listed += docs_listed;
-    let doc = match docs_listed {
-        0 => String::new(),
-        d => format!(" ({d} doc)"),
-    };
-    let _ = write!(
-        out,
-        "{listed} tests{doc}: {passed} passed, {} failed",
-        listed - passed - not_run
-    );
-    if not_run > 0 {
-        let _ = write!(out, ", {not_run} not run");
-    }
-    if let DocRuns::Skipped(flag) = docs.runs
-        && !doc_tests.is_empty()
-    {
-        let _ = write!(out, ", {} doc tests not run under {flag}", doc_tests.len());
-    }
-    let filtered = all.len() + docs.cases.len() - tests.len() - doc_tests.len();
-    let _ = match filter.is_empty() {
-        true => writeln!(out),
-        false => writeln!(out, ", {filtered} filtered out"),
-    };
-    worst.exit()
-}
-
-/// A test the program declares: one its Core W holds, by its Core W name and item, or one the
-/// elaboration removed, with what blocks it.
-#[derive(Clone, Copy)]
-enum Listed<'t> {
-    Kept(&'t str, ItemId),
-    Removed(Blocked),
-}
-
-/// Why a test is not run, as its line says: the error that blocks it, and the item it reaches
-/// that error through.
-fn blocked(around: &Around<'_>, b: Blocked, sources: &SourceMap) -> String {
-    let item = |i: ItemId| {
-        let n = around.name(i);
-        sources.surface_name(n).unwrap_or(n)
-    };
-    match (around.cause(b.cause), b.through) {
-        (Cause::Error { code, at }, Through::Program) => format!(
-            "the program has an error no test runs around: {} at {at}",
-            code.name()
-        ),
-        (Cause::Error { code, at }, Through::Itself) => {
-            format!("it has an error: {} at {at}", code.name())
-        }
-        (Cause::Error { code, at }, Through::Item(i)) => format!(
-            "it reaches `{}`, which has an error: {} at {at}",
-            item(i),
-            code.name()
-        ),
-        (Cause::BodyLeftOut, Through::Itself) => {
-            "the errors above left it without its body".to_string()
-        }
-        (Cause::BodyLeftOut, Through::Item(i)) => format!(
-            "it reaches `{}`, which the errors above left without its body",
-            item(i)
-        ),
-        (Cause::Removed, Through::Itself) => "the errors above removed it".to_string(),
-        (Cause::Removed, Through::Program) => {
-            "the errors above removed declarations, so a name may resolve to another item"
-                .to_string()
-        }
-        (Cause::BodyLeftOut, Through::Program) | (Cause::Removed, Through::Item(_)) => {
-            unreachable!("a body left out is an item's, a removal the program's")
-        }
-    }
-}
-
-/// How a kept run ended, from a test's end; `None` for an end no run has.
-fn kept_end(end: TestEnd) -> Option<test_runs::End> {
-    Some(match end {
-        TestEnd::Passed => test_runs::End::Passed,
-        TestEnd::Inconclusive => test_runs::End::Inconclusive,
-        TestEnd::Failed => test_runs::End::Failed,
-        TestEnd::Violation(Exit::Violation) => test_runs::End::Violation,
-        TestEnd::Violation(Exit::IllFormed) => test_runs::End::IllFormed,
-        TestEnd::Violation(_) | TestEnd::Refused => return None,
-    })
-}
-
-/// A test's end, from how its kept run ended.
-fn test_end(end: test_runs::End) -> TestEnd {
-    match end {
-        test_runs::End::Passed => TestEnd::Passed,
-        test_runs::End::Inconclusive => TestEnd::Inconclusive,
-        test_runs::End::Failed => TestEnd::Failed,
-        test_runs::End::Violation => TestEnd::Violation(Exit::Violation),
-        test_runs::End::IllFormed => TestEnd::Violation(Exit::IllFormed),
-    }
-}
-
-/// Runs (or explores) test `name` on the interpreter as the entry of its own run, `coins` its
-/// first choices. A run `memo` keeps is read back instead (under debug assertions, run aside
-/// and compared), else kept once it ends.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "one test's run and where it is kept"
-)]
-fn interpreted_test(
-    idx: &Index<'_>,
-    name: &str,
-    coins: &CoinPath,
-    explore: bool,
-    budget: ExploreBudget,
-    limits: Limits,
-    sources: &SourceMap,
-    memo: Option<&test_runs::Memo<'_, '_>>,
-) -> TestRun {
-    if explore {
-        let ex = interp::explore(idx, name, limits, budget, Reduction::None, None);
-        let text = sources.show(&ex).to_string();
-        return (TestEnd::of_exploration(&ex), text, Some(ex.paths));
-    }
-    let key = memo.and_then(|m| Some((m, m.key(name, coins)?)));
-    let kept = key.as_ref().and_then(|(m, k)| m.kept(k));
-    if let Some(k) = &kept
-        && !cfg!(debug_assertions)
-    {
-        return (test_end(k.end), k.text.clone(), None);
-    }
-    let r = interp::run_path(idx, name, limits, Forced::Path(coins), None).0;
-    let ran = interp::Compiled(&r, Some("weir test --native"));
-    let text = sources.show(&ran).to_string();
-    let end = TestEnd::of_run(&r);
-    match (kept, key, kept_end(end)) {
-        (Some(k), _, ended) => {
-            let shown = (ended != Some(test_runs::End::Passed)).then_some(text.as_str());
-            let read = (k.end != test_runs::End::Passed).then_some(k.text.as_str());
-            assert_eq!(
-                (Some(k.end), read),
-                (ended, shown),
-                "the kept run of test `{name}` differs from its run"
-            );
-        }
-        (None, Some((m, k)), Some(ended)) => m.keep(&k, ended, &text),
-        (None, _, _) => {}
-    }
-    (end, text, None)
-}
-
-/// `weir test --native`: builds test `name` as a native binary's entry (`-O0`) and runs it once,
-/// as its binary runs: on `WEIR_DEVICE`'s backend, with no fuel limit, `coins` its first
-/// choices (the binary's `--coins`). A test outside the native slice exits 2 and a clang or I/O
-/// failure 7, as `weir build` does, and no later test runs.
-fn native_test(
-    idx: &Index<'_>,
-    name: &str,
-    coins: &CoinPath,
-    sources: &SourceMap,
-    err: &mut dyn Write,
-) -> Result<TestRun, Exit> {
-    match crate::native::run_test(idx, sources, name, coins, BuildOpts::O0) {
-        Ok(out) => {
-            let end = TestEnd::of_native(&out);
-            let mut text = String::from_utf8_lossy(&out.stdout)
-                .trim_end_matches('\n')
-                .to_string();
-            // A status the outcome line does not account for (a signal) is shown, with stderr.
-            if crate::native::report_status(&text).is_none_or(|s| out.status.code() != Some(s)) {
-                let stderr = String::from_utf8_lossy(&out.stderr);
-                text = format!("{text}\n{}\n{}", out.status, stderr.trim_end());
-            }
-            Ok((end, text, None))
-        }
-        Err(BuildError::OutsideSlice(reason)) => {
-            let shown = sources.surface_name(name).unwrap_or(name);
-            let _ = writeln!(
-                err,
-                "test {shown}: outside the native slice: {}",
-                sources.show(&reason)
-            );
-            Err(Exit::Refused)
-        }
-        Err(e) => Err(toolchain(e, sources, err)),
+/// Exit 1 when there are diagnostics, else 0.
+fn any(diagnostics: bool) -> Exit {
+    match diagnostics {
+        true => Exit::Diagnostics,
+        false => Exit::Ok,
     }
 }
 
@@ -1749,7 +1150,7 @@ fn interface_blame(
 struct Reports<'a> {
     instances: bool,
     cost: Option<CostFormat>,
-    load: Option<&'a checks::Key>,
+    load: Option<&'a kept::Key>,
 }
 
 /// `weir build --emit-llvm`: the program's LLVM IR, to `path` or `out`; the cost report, when
@@ -1763,7 +1164,7 @@ fn emit(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Exit {
-    use checks::build::{Entry, Product};
+    use kept::build::{Entry, Product};
     let entry = opts.artifact(reports.load, reports.instances, Product::Llvm);
     let mut write_ir = |ir: &[u8], notes: &[u8]| {
         let _ = err.write_all(notes);
@@ -1835,7 +1236,7 @@ fn build(
         Err(e) => return toolchain(e, sources, err),
     };
     let entry = job.entry(reports.load, reports.instances);
-    if let Some((keys, notes)) = entry.as_ref().and_then(checks::build::Entry::get) {
+    if let Some((keys, notes)) = entry.as_ref().and_then(kept::build::Entry::get) {
         match job.relink(&keys, path) {
             Ok(Some(log)) => {
                 let _ = err.write_all(log.as_bytes());
@@ -2209,7 +1610,7 @@ pub fn fmt(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Exit {
-    use crate::surface::format;
+    use crate::surface::read::format;
     if !path.ends_with(".weir") {
         let _ = writeln!(
             err,

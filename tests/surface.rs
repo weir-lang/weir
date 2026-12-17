@@ -231,7 +231,7 @@ fn check_positions_in_code(sm: &SourceMap, diags: &[Reported]) -> Result<(), Str
             continue;
         };
         let at = sm.offset(r.span);
-        let (tokens, _) = weir::surface::lex::lex(r.span.file, text);
+        let (tokens, _) = weir::surface::read::lex::lex(r.span.file, text);
         let tok = tokens.iter().find(|t| t.lo <= at && at < t.hi);
         if let Some(tok) = tok.filter(|t| t.is_trivia()) {
             let what = if tok.text(text).starts_with("//") {

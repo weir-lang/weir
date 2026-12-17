@@ -572,7 +572,7 @@ impl<'b> Reader<'b> {
     }
 }
 
-/// What a run may replay of the certificates (`Reuse::disk`): those whose unit's key is this
+/// What a run may replay of the certificates (`Driver::disk`): those whose unit's key is this
 /// program's, by unit.
 pub(in crate::check) struct Disk<'p> {
     certs: HashMap<Unit<'p>, Vec<Arc<Cert>>>,

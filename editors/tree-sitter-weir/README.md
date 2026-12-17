@@ -4,7 +4,7 @@ A [tree-sitter](https://tree-sitter.github.io/) grammar for surface Weir (`.weir
 highlight, locals, indent and text-object queries. Core W (`.w`) is a different syntax and has no
 grammar here.
 
-The reference parser is `src/surface/parse.rs` with `src/surface/parse/`, and `docs/surface.md` §2–§5 is its grammar; this
+The reference parser is `src/surface/read/parse.rs` with `src/surface/read/parse/`, and `docs/surface.md` §2–§5 is its grammar; this
 grammar follows them. It accepts a few programs weir rejects as `S-Parse`, `S-Name` or `S-Test` (a
 region parameter with a bound, a `#[test]` on an item that is no function, a second `within` after
 an item's return type that ends in a `fn` type, which it gives the item, `within` on an extern), and

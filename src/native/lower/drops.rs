@@ -75,7 +75,7 @@ impl<'a, 'p> LowerCtx<'a, 'p> {
         pack_len: usize,
         span: Span,
     ) -> Res<String> {
-        let suspends = slots.iter().any(|(cid, _)| cid.suspends(self));
+        let suspends = slots.iter().any(|(cid, _)| self.cap_suspends(cid));
         let key = UnitKey::PoolDrop {
             ty: ty.clone(),
             reg: reg.to_string(),

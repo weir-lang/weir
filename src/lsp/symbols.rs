@@ -3,7 +3,7 @@
 
 use super::text::Lines;
 use crate::json::Json;
-use crate::surface::{ast, parse};
+use crate::surface::read::{ast, parse};
 use crate::syntax::{FileId, Span};
 
 /// The LSP `SymbolKind` of each kind of item.

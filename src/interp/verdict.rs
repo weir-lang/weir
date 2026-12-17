@@ -475,15 +475,34 @@ pub(super) enum Kind {
 #[derive(Debug, Default)]
 pub struct Snapshot(Mutex<Frozen>);
 
+/// A metadata record's values (systems.md §27.3), written as `StatField` lays them out
+/// (`files/meta.rs`, which makes and encodes them).
+#[derive(Clone, Debug)]
+pub(super) struct Stat {
+    pub(super) mode: u32,
+    pub(super) nlink: u32,
+    pub(super) uid: u32,
+    pub(super) gid: u32,
+    pub(super) blksize: u32,
+    pub(super) ino: u64,
+    pub(super) size: u64,
+    pub(super) blocks: u64,
+    pub(super) dev: u64,
+    pub(super) rdev: u64,
+    /// Access, modification, status change and birth, in nanoseconds since 1970.
+    pub(super) times: [i64; 4],
+    pub(super) mask: u32,
+}
+
 /// A directory's entries: each name, what it is and its record (`lstat`'s).
-pub(super) type Listing = Result<Arc<[(Vec<u8>, Kind, super::files::Stat)]>, i64>;
+pub(super) type Listing = Result<Arc<[(Vec<u8>, Kind, Stat)]>, i64>;
 
 #[derive(Debug, Default)]
 struct Frozen {
     dirs: HashMap<PathBuf, Listing>,
     files: HashMap<PathBuf, Result<Arc<[u8]>, i64>>,
     /// The records of the directories a run starts at (the working directory, the preopens).
-    stats: HashMap<PathBuf, Result<super::files::Stat, i64>>,
+    stats: HashMap<PathBuf, Result<Stat, i64>>,
 }
 
 impl Snapshot {
@@ -515,8 +534,8 @@ impl Snapshot {
     pub(super) fn stat(
         &self,
         p: &Path,
-        read: impl FnOnce(&Path) -> Result<super::files::Stat, i64>,
-    ) -> Result<super::files::Stat, i64> {
+        read: impl FnOnce(&Path) -> Result<Stat, i64>,
+    ) -> Result<Stat, i64> {
         let mut f = self.frozen();
         (f.stats.entry(p.to_path_buf()))
             .or_insert_with(|| read(p))

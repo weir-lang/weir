@@ -298,6 +298,16 @@ impl Foot {
         }
     }
 
+    /// Whether its stretch's slots hold object `o` in place now, by `held`, the covered slots
+    /// holding each object (`Na::held`).
+    fn stretch_holds(&self, o: Id, held: &IdMap<Id, Vec<(Key, usize)>>) -> bool {
+        self.stretch.is_some_and(|s| {
+            (held.get(&o)).is_some_and(|at| {
+                (at.iter()).any(|&(k, j)| k == s.key && (s.lo..s.hi).contains(&j))
+            })
+        })
+    }
+
     /// Its place's walk passes slot `l` on the way.
     pub(super) fn pass(&mut self, l: Loc) {
         self.path.push(l);
@@ -425,11 +435,7 @@ impl Na<'_> {
             Loc::Field(o, _) => o,
             _ => return false,
         };
-        f.stretch.is_some_and(|s| {
-            (self.held.get(&o)).is_some_and(|at| {
-                (at.iter()).any(|&(k, j)| k == s.key && (s.lo..s.hi).contains(&j))
-            })
-        })
+        f.stretch_holds(o, &self.held)
     }
 
     /// Whether some live footprint may hold `loc`, by `index` and `held`: one lookup or two

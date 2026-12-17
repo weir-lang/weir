@@ -8,22 +8,24 @@
 //! literal's type), so a buffer in mid-edit completes by type where no analysis typed it.
 
 use std::borrow::Cow;
-use std::sync::LazyLock;
 
-use super::decl::{self, Binder};
-use super::modules::Package;
+use super::declared::decl::{self, Binder};
+use super::declared::modules::Package;
+use super::declared::names::{Name, Named, PRELUDE, ops_of};
+use super::declared::scope::{Local, Scope, scope};
+use super::declared::ty::{Decl, Ty};
+use super::declared::typing::{self, Source, Typer, ViewMethod};
+use super::declared::units::{self, Unit, Use, UsePath};
 use super::text::Edit;
-use super::typing::{self, Decl, Local, Source, Ty, Typer, ViewMethod};
-use super::units::{self, Unit, UsePath};
 use crate::check::Watch;
 use crate::fxhash::FxSet;
 use crate::stdlib::{self, Embedded};
-use crate::surface::ast::Bodies;
-use crate::surface::cst::{Child, Node, SyntaxKind as K};
-use crate::surface::lex::{self, Sym, Token, TokenKind};
-use crate::surface::parse;
-use crate::syntax::{Builtin, FileId, TYPE_KEYWORDS};
-use crate::{Analysis, print, query};
+use crate::surface::read::ast::Bodies;
+use crate::surface::read::cst::{Child, Node, SyntaxKind as K};
+use crate::surface::read::lex::{self, Sym, Token, TokenKind};
+use crate::surface::read::parse;
+use crate::syntax::FileId;
+use crate::{Analysis, query};
 
 /// The words of the surface grammar offered where a name may start (surface.md); each is
 /// highlighted by `editors/nvim/syntax/weir.vim` (`tests/lsp.rs` checks it).
@@ -167,16 +169,18 @@ pub(super) fn complete_in<'a>(
     let units = units::units(program, root, source, package);
     let root = units[0].root();
     let uses = units::uses(root, source);
-    let scope = typing::scope(root, source, offset);
+    let scope = scope(root, source, offset);
     let typer = Typer::new(program, &units, &uses, &scope);
     let mut cut = false;
     let mut items = match cx {
         Context::Nothing | Context::Attr(_) | Context::HintArg => Vec::new(),
-        Context::Member(lo, hi) => members_at(&typer, checked, source, lo, hi),
+        Context::Member(lo, hi) => members_at(
+            &typer, program, &units, &scope, root, checked, source, lo, hi,
+        ),
         Context::Path(segments) => {
             let segments = units::unaliased(&uses, segments);
             let mut out = package.map_or_else(Vec::new, |p| submodules(p, &segments));
-            out.extend(path_items(&typer, &segments));
+            out.extend(path_items(&typer, program, &units, &segments));
             out
         }
         Context::Package => {
@@ -188,9 +192,9 @@ pub(super) fn complete_in<'a>(
             let b = source.as_bytes();
             let end = (offset as usize).min(b.len());
             let start = ident_start(b, end);
-            let mut out = names(&typer);
+            let mut out = names(program, &units, &uses, &scope);
             if start < end && !decl::declares_at(root, source, start as u32) {
-                cut = importable(&typer, &source[start..end], &mut out);
+                cut = importable(&units, &uses, root, &source[start..end], &mut out);
             }
             out
         }
@@ -512,8 +516,13 @@ fn opener(b: &[u8], close: usize) -> Option<usize> {
 /// The completions after the receiver at bytes `lo..hi` of `source`: an effect's ops after its
 /// name, else the members of the receiver's type, the check's first, else the one the
 /// declarations give; none when neither gives one.
+#[allow(clippy::too_many_arguments)]
 fn members_at<'a>(
     typer: &Typer<'_, 'a>,
+    program: Option<(&Analysis, FileId)>,
+    units: &[Unit<'a>],
+    scope: &Scope<'a>,
+    root: &Node,
     checked: Option<&Checked<'_>>,
     source: &'a str,
     lo: u32,
@@ -521,9 +530,9 @@ fn members_at<'a>(
 ) -> Vec<CompletionItem<'a>> {
     let recv = &source[lo as usize..hi as usize];
     let bare = recv.bytes().all(is_ident);
-    let local = typer.scope.local(recv, lo).filter(|_| bare);
+    let local = scope.local(recv, lo).filter(|_| bare);
     if bare && local.is_none() {
-        let ops = effect_ops(typer.program, typer.units, recv, Kind::Method);
+        let ops = effect_ops(program, units, recv, Kind::Method);
         if !ops.is_empty() {
             return ops;
         }
@@ -536,12 +545,12 @@ fn members_at<'a>(
     let ty = exact
         .as_deref()
         .and_then(|s| typer.checked_ty(s))
-        .or_else(|| match typing::node_at(typer.root, lo, hi) {
+        .or_else(|| match typing::node_at(root, lo, hi) {
             Some(n) => typer.type_of(n),
             // A receiver a statement that did not parse holds as tokens: a local's name.
             None => typer.local_type(recv, lo),
         });
-    ty.map(|ty| members(typer, &ty)).unwrap_or_default()
+    ty.map(|ty| members(typer, units, &ty)).unwrap_or_default()
 }
 
 /// A local's declaration on one line: its name and written type, else its statement, cut at
@@ -658,8 +667,11 @@ fn view_method(v: ViewMethod) -> CompletionItem<'static> {
 }
 
 /// The fields and methods of a value of type `ty`, from the declarations it resolves to.
-fn members<'u, 'a>(typer: &Typer<'u, 'a>, ty: &Ty<'u>) -> Vec<CompletionItem<'a>> {
-    let units = typer.units;
+fn members<'u, 'a>(
+    typer: &Typer<'u, 'a>,
+    units: &[Unit<'a>],
+    ty: &Ty<'u>,
+) -> Vec<CompletionItem<'a>> {
     let mut out = Vec::new();
     for s in typer.sources(ty) {
         match s {
@@ -763,14 +775,18 @@ fn submodules<'a>(p: &'a Package<'a>, segments: &[&str]) -> Vec<CompletionItem<'
 
 /// The completions after the path `segments`: std's modules after `std`, a module's `pub`
 /// items, else the variants, associated functions and trait methods of the type it names.
-fn path_items<'a>(typer: &Typer<'_, 'a>, segments: &[&'a str]) -> Vec<CompletionItem<'a>> {
-    let units = typer.units;
+fn path_items<'a>(
+    typer: &Typer<'_, 'a>,
+    program: Option<(&Analysis, FileId)>,
+    units: &[Unit<'a>],
+    segments: &[&'a str],
+) -> Vec<CompletionItem<'a>> {
     if segments == [stdlib::NAME] {
         return (Embedded::modules())
             .map(|(m, _)| item(m, Kind::Module, format!("{}::{m}", stdlib::NAME)))
             .collect();
     }
-    if let Some(u) = units::module_unit(typer.program, units, segments) {
+    if let Some(u) = units::module_unit(program, units, segments) {
         return (u.root().child_nodes())
             .filter(|n| n.kind != K::Impl && u.visible(n))
             .filter_map(|n| member(n, u.src()))
@@ -803,7 +819,11 @@ fn path_items<'a>(typer: &Typer<'_, 'a>, segments: &[&'a str]) -> Vec<Completion
             ..
         } => {
             let variants = (PRELUDE.enums.iter()).find(|(e, _)| e == name);
-            out.extend(variants.iter().flat_map(|(_, vs)| vs.iter().cloned()));
+            out.extend(
+                variants
+                    .iter()
+                    .flat_map(|(_, vs)| vs.iter().map(prelude_item)),
+            );
         }
         _ => {}
     }
@@ -823,25 +843,15 @@ fn path_items<'a>(typer: &Typer<'_, 'a>, segments: &[&'a str]) -> Vec<Completion
     out
 }
 
-/// The enum of the prelude whose variant is named `variant` (`Option` of `Some`).
-pub(super) fn prelude_enum(variant: &str) -> Option<&'static str> {
-    (PRELUDE.enums.iter())
-        .find(|(_, vs)| vs.iter().any(|v| v.label == variant))
-        .map(|(e, _)| *e)
-}
-
-/// `name` when it names a built-in or prelude type, as the prelude's table holds it.
-pub(super) fn static_type_name(name: &str) -> Option<&'static str> {
-    (PRELUDE.names.iter())
-        .find(|i| i.label == name && matches!(i.kind, Kind::Struct | Kind::Enum))
-        .map(|i| i.label)
-}
-
 // ---------------------------------------------------------------- names
 
 /// The names in reach where an expression, a type or an item may start.
-fn names<'a>(typer: &Typer<'_, 'a>) -> Vec<CompletionItem<'a>> {
-    let (units, scope) = (typer.units, typer.scope);
+fn names<'a>(
+    program: Option<(&Analysis, FileId)>,
+    units: &[Unit<'a>],
+    uses: &[Use<'_, 'a>],
+    scope: &Scope<'a>,
+) -> Vec<CompletionItem<'a>> {
     let buffer = &units[0];
     let mut out: Vec<CompletionItem<'a>> = (scope.locals.iter().rev())
         .map(|l| {
@@ -863,8 +873,8 @@ fn names<'a>(typer: &Typer<'_, 'a>) -> Vec<CompletionItem<'a>> {
     for n in buffer.root().child_nodes().filter(|n| n.kind != K::Impl) {
         with_ops(buffer, n, &mut out);
     }
-    for u in typer.uses {
-        let from = units::module_unit(typer.program, units, &u.module);
+    for u in uses {
+        let from = units::module_unit(program, units, &u.module);
         for &(name, bound) in &u.names {
             let before = out.len();
             if let Some(unit) = from {
@@ -890,29 +900,54 @@ fn names<'a>(typer: &Typer<'_, 'a>) -> Vec<CompletionItem<'a>> {
             }
         }
     }
-    out.extend(PRELUDE.names.iter().cloned());
+    out.extend(PRELUDE.names.iter().map(prelude_item));
     out.extend(KEYWORDS.iter().map(|k| item(k, Kind::Keyword, "keyword")));
     out
+}
+
+/// A name every surface file has, as a completion of the kind of name it is.
+fn prelude_item<'a>(n: &Name) -> CompletionItem<'a> {
+    let kind = match n.named {
+        Named::BuiltinType | Named::Struct => Kind::Struct,
+        Named::Effect => Kind::Interface,
+        Named::Op | Named::BuiltinFn => Kind::Function,
+        Named::Enum => Kind::Enum,
+        Named::Variant => Kind::EnumMember,
+        Named::Handler => Kind::Class,
+    };
+    item(n.label, kind, n.detail)
+}
+
+/// Adds the ops of the prelude effect named `name` to `out`; whether there is one.
+fn prelude_ops<'a>(name: &str, out: &mut Vec<CompletionItem<'a>>) -> bool {
+    let found = ops_of(name);
+    out.extend(found.iter().flat_map(|ops| ops.iter().map(prelude_item)));
+    found.is_some()
 }
 
 /// Adds the `pub` items named from `prefix` on (in any case) of each module the buffer may
 /// import and does not, each with the `use` it needs: merged into the buffer's `use` of that
 /// module when it lists names, else a `use` of its own. A name `out` holds already, or one an
 /// earlier module gave, is left out; past `IMPORTABLE_LIMIT` items it stops, answering `true`.
-fn importable<'a>(typer: &Typer<'_, 'a>, prefix: &str, out: &mut Vec<CompletionItem<'a>>) -> bool {
+fn importable<'a>(
+    units: &[Unit<'a>],
+    uses: &[Use<'_, 'a>],
+    root: &Node,
+    prefix: &str,
+    out: &mut Vec<CompletionItem<'a>>,
+) -> bool {
     let mut taken: FxSet<&str> = out.iter().map(|i| i.label).collect();
     let mut offered = 0;
     let begun = |name: &str| {
         (name.as_bytes().get(..prefix.len()))
             .is_some_and(|b| b.eq_ignore_ascii_case(prefix.as_bytes()))
     };
-    for u in typer.units {
+    for u in units {
         let Some(module) = u.path else {
             continue;
         };
         let imported = |name: &str| {
-            (typer.uses.iter())
-                .any(|s| s.is(module) && s.names.iter().any(|(item, _)| *item == name))
+            (uses.iter()).any(|s| s.is(module) && s.names.iter().any(|(item, _)| *item == name))
         };
         let mut at = None;
         for n in u.root().child_nodes() {
@@ -928,7 +963,7 @@ fn importable<'a>(typer: &Typer<'_, 'a>, prefix: &str, out: &mut Vec<CompletionI
             }
             offered += 1;
             taken.insert(found.label);
-            let (at, how) = *at.get_or_insert_with(|| import_at(typer, module));
+            let (at, how) = *at.get_or_insert_with(|| import_at(units, uses, root, module));
             found.import = Some(Import { module, at, how });
             out.push(found);
         }
@@ -938,8 +973,13 @@ fn importable<'a>(typer: &Typer<'_, 'a>, prefix: &str, out: &mut Vec<CompletionI
 
 /// Where the `use` of an item of `module` goes in the buffer: into its `use` of that module that
 /// lists names, else after its last `use`, else before its first item.
-fn import_at(typer: &Typer<'_, '_>, module: UsePath<'_>) -> (u32, Inserted) {
-    if let Some(list) = (typer.uses.iter())
+fn import_at(
+    units: &[Unit<'_>],
+    uses: &[Use<'_, '_>],
+    root: &Node,
+    module: UsePath<'_>,
+) -> (u32, Inserted) {
+    if let Some(list) = (uses.iter())
         .find(|u| u.lists(module))
         .and_then(|u| u.node.child_node(K::UseList))
     {
@@ -959,108 +999,19 @@ fn import_at(typer: &Typer<'_, '_>, module: UsePath<'_>) -> (u32, Inserted) {
             None => {}
         }
     }
-    if let Some(last) = typer.uses.last() {
+    if let Some(last) = uses.last() {
         // After the line it ends, a comment there included.
-        let rest = &typer.units[0].src()[last.node.hi as usize..];
+        let rest = &units[0].src()[last.node.hi as usize..];
         let end = last.node.hi as usize + rest.find('\n').unwrap_or(rest.len());
         return (end as u32, Inserted::AfterUses);
     }
-    let first = typer.root.child_nodes().find(|n| n.kind != K::Use);
+    let first = root.child_nodes().find(|n| n.kind != K::Use);
     let at = first.and_then(|n| n.children.first()).map(|c| match c {
         Child::Token(t) => t.lo,
         Child::Node(n) => n.lo,
     });
     (
-        at.unwrap_or(typer.units[0].src().len() as u32),
+        at.unwrap_or(units[0].src().len() as u32),
         Inserted::BeforeItems,
     )
-}
-
-/// What every surface file names without a `use`.
-struct Prelude {
-    /// The built-in types, then the prelude's effects, their ops, its types, variants and
-    /// handlers, then the built-in functions.
-    names: Vec<CompletionItem<'static>>,
-    /// Each prelude effect's ops.
-    effects: Vec<(&'static str, Vec<CompletionItem<'static>>)>,
-    /// Each prelude enum's variants.
-    enums: Vec<(&'static str, Vec<CompletionItem<'static>>)>,
-}
-
-/// The prelude's names, read once.
-static PRELUDE: LazyLock<Prelude> = LazyLock::new(Prelude::read);
-
-impl Prelude {
-    /// Off the prelude's parsed Core W (`prelude::PRELUDE`): an op's detail is its Core W
-    /// declaration.
-    fn read() -> Prelude {
-        // Read once per process, so its text lives as long as the process.
-        fn keep(s: String) -> &'static str {
-            s.leak()
-        }
-        let an = Analysis::new("prelude.w", "");
-        let mut p = Prelude {
-            names: (TYPE_KEYWORDS.iter())
-                .filter(|t| **t != "dyn")
-                .map(|t| item(t, Kind::Struct, "built-in type"))
-                .collect(),
-            effects: Vec::new(),
-            enums: Vec::new(),
-        };
-        if let Ok(prog) = an.program() {
-            for e in &prog.effects {
-                let decl = keep(print::effect_decl(e, None));
-                let mut lines = decl.lines();
-                let head = lines.next().unwrap_or_default();
-                let head = head.split(" {").next().unwrap_or(head);
-                let name = keep(e.name.clone());
-                p.names.push(item(name, Kind::Interface, head));
-                let ops: Vec<CompletionItem<'static>> = lines
-                    .filter_map(|l| {
-                        let l = l.split(" // ").next()?.trim().trim_end_matches(';');
-                        let name = l.split_once("op ")?.1;
-                        let name = name.split(['(', '<']).next()?;
-                        Some(item(name, Kind::Function, l))
-                    })
-                    .collect();
-                p.names.extend(ops.iter().cloned());
-                p.effects.push((name, ops));
-            }
-            for s in &prog.structs {
-                p.names
-                    .push(item(keep(s.name.clone()), Kind::Struct, "prelude struct"));
-            }
-            for e in &prog.enums {
-                let name = keep(e.name.clone());
-                p.names.push(item(name, Kind::Enum, "prelude enum"));
-                let variants: Vec<CompletionItem<'static>> = (e.variants.iter())
-                    .map(|v| {
-                        let detail = keep(format!("{}::{}", e.name, v.name));
-                        item(&detail[e.name.len() + 2..], Kind::EnumMember, detail)
-                    })
-                    .collect();
-                p.names.extend(variants.iter().cloned());
-                p.enums.push((name, variants));
-            }
-            for h in &prog.handlers {
-                p.names
-                    .push(item(keep(h.name.clone()), Kind::Class, "prelude handler"));
-            }
-        }
-        // The built-ins `std::prelude` declares; another needs its home's `use`, which brings
-        // its declaration into scope as any item.
-        p.names.extend(
-            (Builtin::all())
-                .filter(|b| crate::stdlib::builtin_home(b.name()) == Some(crate::stdlib::PRELUDE))
-                .map(|b| item(b.name(), Kind::Function, "built-in function")),
-        );
-        p
-    }
-}
-
-/// Adds the ops of the prelude effect named `name` to `out`; whether there is one.
-fn prelude_ops<'a>(name: &str, out: &mut Vec<CompletionItem<'a>>) -> bool {
-    let found = PRELUDE.effects.iter().find(|(e, _)| *e == name);
-    out.extend(found.iter().flat_map(|(_, ops)| ops.iter().cloned()));
-    found.is_some()
 }

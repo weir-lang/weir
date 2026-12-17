@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use super::super::nav::Nav;
-use super::super::{ExprTypes, Names, SourceFile, SurfaceError, ast};
+use super::super::{ExprTypes, Names, SourceFile, SurfaceError, read::ast};
 use super::env::Env;
 use super::items::Lowering;
 use super::{Failed, LeftOut, Lowered, Opaque, Output, Prefix, Std};

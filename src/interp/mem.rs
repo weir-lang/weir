@@ -337,6 +337,13 @@ impl OwnerStore {
     }
 }
 
+impl crate::por::Owns for OwnerStore {
+    /// Its chunks, listed.
+    fn owned(&self) -> usize {
+        crate::por::heap(&self.chunks)
+    }
+}
+
 /// What a pool slot holds: a `gen_new` node's object, or a block through the pool's `alloc`
 /// (a box, a raw block, another owner's storage), which no handle names (rt.c's
 /// `weir_rt_pool_box`).
@@ -461,7 +468,7 @@ impl crate::por::Owns for Region {
     /// Its objects, destructors and raw allocations, listed, and an owner's chunks.
     fn owned(&self) -> usize {
         use crate::por::heap;
-        heap(&self.objs) + heap(&self.tracked) + heap(&self.raws) + heap(&self.store.chunks)
+        heap(&self.objs) + heap(&self.tracked) + heap(&self.raws) + self.store.owned()
     }
 }
 

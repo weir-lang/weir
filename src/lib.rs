@@ -50,6 +50,7 @@ pub mod float;
 pub(crate) mod fxhash;
 pub mod interp;
 pub mod json;
+pub(crate) mod kept;
 pub mod kernel;
 pub mod layout;
 pub mod lsp;
@@ -155,7 +156,7 @@ pub struct Analysis {
     /// The whole-std analysis of the same text (`whole_std`), made on first use.
     whole: OnceLock<Box<Analysis>>,
     /// The key of the check a run of the program keeps (`load_kept`), `None` when it keeps none.
-    key: Option<cache::checks::Key>,
+    key: Option<kept::Key>,
 }
 
 /// What an analysis leaves the next analysis of its edited program (`Analysis::reanalyse`): its
@@ -434,7 +435,7 @@ impl Analysis {
         opts: LoadOptions,
         dir: std::path::PathBuf,
     ) -> Analysis {
-        let key = |read: cache::checks::Recorder| read.key_in(dir, path, src, opts);
+        let key = |read: kept::Recorder| read.key_in(dir, path, src, opts);
         Analysis::load_keyed(path, src, loader, opts, key)
     }
 
@@ -444,9 +445,9 @@ impl Analysis {
         src: &str,
         loader: &dyn Loader,
         opts: LoadOptions,
-        key: impl FnOnce(cache::checks::Recorder) -> Option<cache::checks::Key>,
+        key: impl FnOnce(kept::Recorder) -> Option<kept::Key>,
     ) -> Analysis {
-        let read = cache::checks::Recorder::new(loader);
+        let read = kept::Recorder::new(loader);
         let mut an = Analysis::load(path, src, &read, opts);
         an.key = key(read);
         an
@@ -457,21 +458,21 @@ impl Analysis {
     /// with debug assertions runs aside (leaving `checked` false) and compares.
     pub fn kept(&self) -> Option<Index<'_>> {
         let prog = self.program().ok()?;
-        let lits = cache::checks::kept(self.key.as_ref()?)?;
+        let lits = kept::kept(self.key.as_ref()?)?;
         if cfg!(debug_assertions) {
             let mut r = check::report(prog, None, None).expect("uncancellable");
-            if let Some(facts) = cache::checks::embedded(prog, self.opts) {
+            if let Some(facts) = kept::embedded(prog, self.opts) {
                 r.include_embedded(facts);
             }
-            let same = r.diags.is_empty() && cache::checks::run_facts(&r.literals) == lits;
+            let same = r.diags.is_empty() && check::run_facts(&r.literals) == lits;
             assert!(same, "the kept check differs from the program's check");
         }
         Some(Index::new(prog).with_literals(Cow::Owned(lits)))
     }
 
     /// The key of the program's whole load (`load_kept`), `None` when it keeps no check: what a
-    /// kept test's printed report is read back under (`cache::test_runs`).
-    pub(crate) fn kept_key(&self) -> Option<&cache::checks::Key> {
+    /// kept test's printed report is read back under (`kept::outcomes`).
+    pub(crate) fn kept_key(&self) -> Option<&kept::Key> {
         self.key.as_ref()
     }
 
@@ -485,7 +486,7 @@ impl Analysis {
     /// reported of it (`diagnostics::reported`), when it was loaded to keep it.
     pub fn keep(&self) {
         if let (Some(key), Ok(r)) = (&self.key, self.report()) {
-            cache::checks::keep(key, &r.literals);
+            kept::keep(key, &r.literals);
         }
     }
 
@@ -528,15 +529,21 @@ impl Analysis {
         &self.sources
     }
 
+    /// `text`, written at `at` in the program, as its messages show it: its Core W item names
+    /// read as the program's author writes them (`syntax::rename`).
+    pub(crate) fn shown(&self, at: Span, text: &str) -> String {
+        syntax::rename(&self.sources, at, text).into_owned()
+    }
+
     /// Shows the entry file as `name` in every message from now on, wherever it was loaded from:
-    /// a doc test's program (`doc::test`) is shown as the file a reader would save it to.
+    /// a doc test's program (`doc::doctest`) is shown as the file a reader would save it to.
     pub fn show_entry_as(&mut self, name: &str) {
         let entry = self.entry_file();
         self.sources.rename(entry, name);
     }
 
     /// Shows every file under the entry's directory by its path from there, as `weir run` of
-    /// the entry run in that directory shows it: a doc test's output (`doc::test`), which its
+    /// the entry run in that directory shows it: a doc test's output (`doc::doctest`), which its
     /// footer pins, is then the same wherever `weir test` runs.
     pub fn show_files_from_entry_dir(&mut self) {
         let entry = std::path::Path::new(self.sources.name(self.entry_file()));
@@ -683,7 +690,7 @@ impl Analysis {
         }
         let reuse = seed.as_ref().map(comptime::Seed::reuse);
         let r = match &self.key {
-            Some(key) => cache::checks::report(key, prog, reuse, self.opts, watch)?,
+            Some(key) => kept::report(key, prog, reuse, self.opts, watch)?,
             None => check::report(prog, reuse, watch)?,
         };
         *seed = None;

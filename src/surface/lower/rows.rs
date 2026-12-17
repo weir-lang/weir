@@ -21,7 +21,7 @@ use crate::syntax::{
 };
 
 /// The Core W name of the trait a written bound names, when it has an associated row.
-fn row_trait(env: &mut Env, tr: &crate::surface::ast::QualName) -> Option<String> {
+fn row_trait(env: &mut Env, tr: &crate::surface::read::ast::QualName) -> Option<String> {
     let file = tr.name.span.file;
     let core = (env.lookup_qual(file, tr)).or_else(|| {
         let c = super::closure::fn_core(&tr.name.name).filter(|_| tr.module.is_empty())?;
@@ -31,14 +31,17 @@ fn row_trait(env: &mut Env, tr: &crate::surface::ast::QualName) -> Option<String
 }
 
 /// The type parameters of `tps` bounded by a trait with an associated row, with that trait.
-pub fn row_params(env: &mut Env, tps: &[crate::surface::ast::TParam]) -> Vec<(String, String)> {
+pub fn row_params(
+    env: &mut Env,
+    tps: &[crate::surface::read::ast::TParam],
+) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for tp in tps {
-        let crate::surface::ast::TParamKind::Type(bounds) = &tp.kind else {
+        let crate::surface::read::ast::TParamKind::Type(bounds) = &tp.kind else {
             continue;
         };
         for b in bounds {
-            if let crate::surface::ast::TBound::Trait(tr, ..) = b
+            if let crate::surface::read::ast::TBound::Trait(tr, ..) = b
                 && let Some(core) = row_trait(env, tr)
             {
                 out.push((tp.name.name.clone(), core));

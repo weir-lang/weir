@@ -132,7 +132,7 @@ pub fn answer<'a>(an: &'a Analysis, q: &Query) -> Result<String, Refusal<'a>> {
             format!("{{{}}}\n", atoms.join(", "))
         }
     };
-    Ok(rename(an.sources(), iface.decl, &text).into_owned())
+    Ok(an.shown(iface.decl, &text))
 }
 
 /// `iface` as the program's author reads it: its Core W item names (`f__m`, `Clock__std__time`)
@@ -220,8 +220,7 @@ pub fn type_in(an: &Analysis, file: FileId, offset: u32) -> Option<String> {
 /// [`type_in`] from `ex`, the explanation of `offset`'s line; its item names read as the
 /// program's author writes them (`syntax::rename`).
 pub fn expr_type(an: &Analysis, ex: &Explanation, file: FileId, offset: u32) -> Option<String> {
-    let sm = an.sources();
-    innermost(an, ex, file, offset).map(|e| rename(sm, e.span, &e.ty.to_string()).into_owned())
+    innermost(an, ex, file, offset).map(|e| an.shown(e.span, &e.ty.to_string()))
 }
 
 /// The surface values of `an`'s program (`surface::Values`): none for a Core W program.
@@ -264,7 +263,7 @@ fn written(an: &Analysis, e: &TypedExpr) -> String {
         Some(_) => SurfaceTy(&e.ty).to_string(),
         None => e.ty.to_string(),
     };
-    rename(an.sources(), e.span, &ty).into_owned()
+    an.shown(e.span, &ty)
 }
 
 /// What an editor shows as the type of an expression of user file `file`, spelled as the
@@ -301,8 +300,7 @@ pub fn editor_type(
                 }
             })
             .filter(|(_, ty)| **ty != Ty::Error);
-        let shown =
-            |(at, ty)| rename(an.sources(), at, &SurfaceTyPartial(ty).to_string()).into_owned();
+        let shown = |(at, ty)| an.shown(at, &SurfaceTyPartial(ty).to_string());
         return Some(found.map(shown));
     };
     Some(match hi {
@@ -439,7 +437,7 @@ pub fn interface_at(
     let text: String = std::iter::once(format!("{}\n", e.header))
         .chain(e.lines.iter().map(|l| format!("  {l}\n")))
         .collect();
-    Ok(Some(rename(an.sources(), decl, &text).into_owned()))
+    Ok(Some(an.shown(decl, &text)))
 }
 
 /// The declaration of the effect named by the identifier at byte `offset` of user file `file`
@@ -463,7 +461,7 @@ pub fn effect_at(an: &Analysis, file: FileId, offset: u32) -> Result<Option<Stri
     };
     let default = (an.elaboration()).and_then(|el| el.names.as_ref()?.effect_default(&e.name));
     let text = crate::print::effect_decl(e, default);
-    Ok(Some(rename(an.sources(), e.span, &text).into_owned()))
+    Ok(Some(an.shown(e.span, &text)))
 }
 
 /// What the playground shows at byte `offset` of user file `file`: the interface of the item the

@@ -8,6 +8,7 @@ use super::apply::FnBound;
 use super::resolve::{ALLOC, missing_cap};
 use super::{BodyLowerer, Local};
 use crate::prelude::HEAP;
+use crate::surface::SRule;
 use crate::surface::lower::caps::{CapEffect, CapEntry, CapScope};
 use crate::surface::lower::closure::{self, Capture, Closure, Mode, NOTE};
 use crate::surface::lower::env::rows::{RowImpl, norm};
@@ -15,12 +16,12 @@ use crate::surface::lower::env::{Env, TraitImplInfo, first_index, subst_for};
 use crate::surface::lower::ity::{ICapParam, IRegion, ISubst, ITy, member_ty};
 use crate::surface::lower::ty::{RowSite, TyScope, lower_row};
 use crate::surface::nav::Target;
-use crate::surface::{SRule, ast};
-use crate::syntax::RootEffect;
+use crate::surface::read::ast;
 use crate::syntax::{
     AMBIENT, Block, CapArg, CapArgKind, CapParam, DynHolds, Expr, ExprKind, FieldInit, Guard, HOME,
     IntTy, Moved, Mutability, NewInit, Param, Span, Ty, TypeParam,
 };
+use crate::syntax::{CLOSURE_STRUCT, RootEffect};
 
 /// A `new` whose `Alloc` waits on its box's region: `finalize_expr_ast` picks the capability
 /// serving `region` once inference settles it, among those `serving` in scope at the `new`.
@@ -1034,7 +1035,7 @@ impl BodyLowerer<'_> {
         let tparams = closure::struct_tparams(&self.tparam_decls, &named);
         self.next_c += 1;
         // Uppercase, as Core W parses a struct literal; no surface name holds `__`.
-        let name = format!("{}{}_{}", closure::STRUCT, self.item_id.0, self.next_c);
+        let name = format!("{CLOSURE_STRUCT}{}_{}", self.item_id.0, self.next_c);
         // A message names its type as Rust's do (decision 4537), and its impl's handler as an
         // `impl` is written.
         self.env

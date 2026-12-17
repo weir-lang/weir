@@ -3,10 +3,11 @@
 
 use super::BodyLowerer;
 use crate::surface::lower::closure::Closure;
-use crate::surface::lower::infer::{InferTable, needs_homed_let_annotation};
+use crate::surface::lower::infer::InferTable;
 use crate::surface::lower::ity::ITy;
 use crate::syntax::{
     Block, ChildMut, Expr, ExprKind, FloatTy, Guard, Param, Span, Stmt, Ty, TypeParam,
+    needs_homed_let_annotation,
 };
 
 impl BodyLowerer<'_> {

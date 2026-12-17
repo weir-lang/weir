@@ -11,9 +11,9 @@ use super::Output;
 use super::env::Env;
 use super::unused::Bits;
 use crate::syntax::{
-    AMBIENT, Block, BlockId, CanonDecl, CapParam, ChildMut, Clause, Destr, Expr, ExprId, ExprKind,
-    HOME, HandlerAttrs, HandlerDecl, ItemId, ItemNodes, Kind, MatchMode, Mutability, Param,
-    Program, SELF_PARAM, Span, StructDecl, Ty, TypeBoundDecl, TypeParam,
+    AMBIENT, Block, BlockId, CLOSURE_STRUCT, CanonDecl, CapParam, ChildMut, Clause, Destr, Expr,
+    ExprId, ExprKind, HOME, HandlerAttrs, HandlerDecl, ItemId, ItemNodes, Kind, MatchMode,
+    Mutability, Param, Program, SELF_PARAM, Span, StructDecl, Ty, TypeBoundDecl, TypeParam,
 };
 
 /// The Core W names of the closure traits, by arity: `std::fun`'s `Fn0`–`Fn3`.
@@ -31,10 +31,6 @@ pub fn fn_core(name: &str) -> Option<&'static str> {
         .copied()
 }
 
-/// The prefix of the struct a closure-trait literal lowers to, `Clo__N_M`, which no surface name
-/// holds (`__`).
-pub const STRUCT: &str = "Clo__";
-
 /// The row of each closure-trait literal of `prog` as lowering settled it (surface.md §10,
 /// decision 67), never written: per impl the literal lowered to, its span and its capabilities.
 /// A literal in a row-generic item has an impl per row instance besides, at the same span.
@@ -43,7 +39,7 @@ pub fn literal_rows(prog: &Program) -> impl Iterator<Item = (Span, &[CapParam])>
         FN_TRAITS.iter().any(|t| {
             (name.strip_prefix(t))
                 .and_then(|rest| rest.strip_prefix("__"))
-                .is_some_and(|rest| rest.starts_with(STRUCT))
+                .is_some_and(|rest| rest.starts_with(CLOSURE_STRUCT))
         })
     };
     (prog.handlers.iter())

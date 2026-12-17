@@ -21,12 +21,10 @@ mod simd;
 mod types;
 mod views;
 
-pub use calls::builtin_methods;
-
 use std::collections::{HashMap, HashSet};
 
 use super::super::nav::Target;
-use super::super::{EditFix, Exposure, RowEnd, SRule, SurfaceError, ast};
+use super::super::{EditFix, Exposure, RowEnd, SRule, SurfaceError, read::ast};
 use super::Output;
 use super::caps::{CapEntry, CapScope, Moved};
 use super::closure;
@@ -37,9 +35,9 @@ use super::ity::{ICapParam, ITy};
 use super::ty::{TpNames, TyScope, lower_bound_expr, lower_ty};
 use super::unused::{BinderId, Bits};
 use crate::syntax::{
-    Block, BlockId, Builtin, CapArg, CapArgKind, CapParam, Child, Expr, ExprId, ExprKind, GenOp,
-    Guard, ItemId, ItemNodes, MAX_NESTING, MatchMode, Mutability, Param, SELF_PARAM, Span, Stmt,
-    Ty, TypeParam,
+    ArrayOp, Block, BlockId, Builtin, CapArg, CapArgKind, CapParam, Child, Expr, ExprId, ExprKind,
+    GenOp, Guard, ItemId, ItemNodes, MAX_NESTING, MatchMode, Mutability, Param, SELF_PARAM, Span,
+    Stmt, Ty, TypeParam,
 };
 use arith::{Deferred, compound_op};
 use construct::PendingAlloc;
@@ -290,7 +288,7 @@ pub struct BodySpec<'s> {
     pub scoped: bool,
 }
 
-/// How far a body's reports and the environment's reached (`BodyLowerer::reported_since`).
+/// How far a body's reports and the environment's reached (`BodyLowerer::note_since`).
 #[derive(Clone, Copy)]
 pub struct BodyMark {
     errors: usize,
@@ -719,6 +717,10 @@ pub struct BodyLowerer<'a> {
     judge_binders: bool,
 }
 
+/// `?` on an `Option` in a closure whose result type nothing has fixed when it is lowered
+/// (`settle_open_option_tries` replaces it where the rest of the body fixes another).
+const OPEN_OPTION_TRY: &str = "`?` on an `Option` returns `None` from the closure, and nothing has fixed the closure's result type yet: write it, `|…| -> Option<…> { … }`";
+
 impl<'a> BodyLowerer<'a> {
     /// The lowerer of the bodies of one item, in `cx`: its capabilities bound, a handler's
     /// answer known or a variable.
@@ -881,10 +883,18 @@ impl<'a> BodyLowerer<'a> {
         }
     }
 
-    /// The errors reported since `m`, this body's then the environment's, to annotate.
-    pub fn reported_since(&mut self, m: BodyMark) -> impl Iterator<Item = &mut SurfaceError> + '_ {
-        let own = self.errors[m.errors..].iter_mut();
-        own.chain(self.env.report.since_mut(m.env).iter_mut())
+    /// Appends `note` to the message of each error reported since `m`, this body's and the
+    /// environment's.
+    pub fn note_since(&mut self, m: BodyMark, note: &str) {
+        for e in &mut self.errors[m.errors..] {
+            e.msg.push_str(note);
+        }
+        self.env.report.note_since(m.env, note, |_| true);
+    }
+
+    /// Whether no error was reported since `m`, by this body or the environment.
+    pub fn clean_since(&self, m: BodyMark) -> bool {
+        self.errors.len() == m.errors && self.env.report.clean_since(m.env)
     }
 
     /// Ends the item: its nodes and their types go to `out`, its errors, warnings and the names
@@ -946,6 +956,42 @@ impl<'a> BodyLowerer<'a> {
         self.warnings.push(SurfaceError::new(rule, span, msg));
     }
 
+    /// `?` on an `Option` in code returning `ret`, which is no `Option`.
+    fn option_try_msg(&mut self, ret: &ITy) -> String {
+        let shown = self.infer.zonk_lossy(ret);
+        let fix = match ret {
+            ITy::Named(n, _, _) if n == "Result" => "which returns `Err(err)` on `None`",
+            _ => "which throws `err` on `None` through the row's `Throw`",
+        };
+        format!(
+            "`?` on an `Option` returns `None` early, so it needs code returning an `Option`, and this returns `{shown}`: write `.ok_or(err)?`, {fix}, or `match` on the `Option`"
+        )
+    }
+
+    /// At a closure's end: each `?` on an `Option` reported while the closure's result was
+    /// open, whose result the rest of the body has since fixed as another type than an
+    /// `Option` (a tail answering a `Result`), gets the message for that type instead, since
+    /// writing `-> Option<…>` would not check.
+    fn settle_open_option_tries(&mut self) {
+        for (span, ret) in std::mem::take(&mut self.open_option_tries) {
+            let ret = self.infer.resolve(&ret);
+            match &ret {
+                ITy::Var(_) => {
+                    self.open_option_tries.push((span, ret));
+                    continue;
+                }
+                ITy::Named(n, _, _) if n == "Option" => continue,
+                _ => {}
+            }
+            let msg = self.option_try_msg(&ret);
+            let reported = (self.errors.iter_mut())
+                .find(|e| e.span == span && e.rule == SRule::Type && e.msg == OPEN_OPTION_TRY);
+            if let Some(e) = reported {
+                e.msg = msg;
+            }
+        }
+    }
+
     /// `err` with the edit that removes it.
     pub fn err_fix(&mut self, rule: SRule, span: Span, msg: impl Into<String>, fix: EditFix) {
         let mut e = SurfaceError::new(rule, span, msg);
@@ -999,6 +1045,14 @@ impl<'a> BodyLowerer<'a> {
     /// `kind` as an expression of type `ty`, with that type.
     fn typed(&mut self, kind: ExprKind, span: Span, ty: ITy) -> (Expr, ITy) {
         (self.mk(kind, span, ty.clone()), ty)
+    }
+
+    /// A use of the `const` with Core W name `core`: a fresh copy of its value, of its declared
+    /// type (surface.md §8).
+    fn lower_const_use(&mut self, core: &str, span: Span, expected: Option<&ITy>) -> (Expr, ITy) {
+        let ty = ITy::from_ty(self.env.decls.const_ty(core).expect("declared"));
+        self.unify_expected(expected, &ty);
+        self.typed(ExprKind::Const(core.to_string(), None), span, ty)
     }
 
     /// The node an `S-` error leaves: Core W's `()` typed `{error}`.
@@ -1656,6 +1710,11 @@ impl<'a> BodyLowerer<'a> {
             kind: ast::ExprKind::Prim(p, args),
             span,
         }
+    }
+
+    /// A call of array built-in `op` the sugar elaborates to.
+    fn array_ast(op: ArrayOp, args: Vec<ast::Expr>, span: Span) -> ast::Expr {
+        Self::prim_ast(ast::Prim::Builtin(Builtin::Array(op)), args, span)
     }
 
     /// `name`, a path of one segment, as written at `span`.

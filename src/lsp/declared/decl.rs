@@ -4,9 +4,9 @@
 
 use std::borrow::Cow;
 
-use crate::surface::cst::{Child, Node, SyntaxKind as K};
-use crate::surface::lex::{self, Sym, Token, TokenKind};
-use crate::surface::{format, parse};
+use crate::surface::read::cst::{Child, Node, SyntaxKind as K};
+use crate::surface::read::lex::{self, Sym, Token, TokenKind};
+use crate::surface::read::{format, parse};
 use crate::syntax::FileId;
 
 fn is_comment(t: &Token, src: &str) -> bool {
@@ -15,7 +15,7 @@ fn is_comment(t: &Token, src: &str) -> bool {
 }
 
 /// The name a declaration's node declares: its first identifier token.
-pub(super) fn name<'s>(n: &Node, src: &'s str) -> Option<&'s str> {
+pub(in crate::lsp) fn name<'s>(n: &Node, src: &'s str) -> Option<&'s str> {
     (n.tokens().find(|t| t.kind == TokenKind::Ident)).map(|t| t.text(src))
 }
 
@@ -76,7 +76,7 @@ pub(super) fn decl_text(n: &Node, src: &str) -> String {
 
 /// `text`, which starts and ends with a token, on one line: each run of whitespace one space,
 /// none inside a parenthesis; `text` itself when it already is.
-pub(super) fn one_line(text: &str) -> Cow<'_, str> {
+pub(in crate::lsp) fn one_line(text: &str) -> Cow<'_, str> {
     let single = text.chars().all(|c| c == ' ' || !c.is_whitespace())
         && !["  ", "( ", " )"].iter().any(|p| text.contains(p));
     if single {
@@ -93,7 +93,7 @@ pub(super) fn one_line(text: &str) -> Cow<'_, str> {
 
 /// `n`'s declaration on one line: a completion item's detail. Its text as written when that is
 /// one line without comments.
-pub(super) fn signature<'s>(n: &Node, src: &'s str) -> Cow<'s, str> {
+pub(in crate::lsp) fn signature<'s>(n: &Node, src: &'s str) -> Cow<'s, str> {
     // Its first token, after the doc comment the node holds.
     let mut first = None;
     n.each_token(&mut |t| {
@@ -131,7 +131,7 @@ fn formatted(src: &str, offset: u32) -> Option<(String, u32)> {
 /// What hover shows for the member whose declaring identifier is at byte `offset` of surface
 /// file `src`: a function's, method's or op's signature as `weir fmt` lays it out (as written
 /// when the file does not parse), a field's declaration; `None` for any other member.
-pub(super) fn shown_decl(src: &str, offset: u32) -> Option<String> {
+pub(in crate::lsp) fn shown_decl(src: &str, offset: u32) -> Option<String> {
     let fmt = formatted(src, offset);
     let (src, offset) = match &fmt {
         Some((text, at)) => (text.as_str(), *at),
@@ -169,7 +169,7 @@ fn path_to(root: &Node, offset: u32) -> Vec<&Node> {
 
 /// How a binder's declaration types it, by the bytes of the text that says so.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Binder {
+pub(in crate::lsp) enum Binder {
     /// The type it is written with (`x: Int`).
     Typed(u32, u32),
     /// A method's receiver (`&mut self`): its type is the one its `impl` is for.
@@ -190,7 +190,7 @@ pub(super) fn param_binder(param: &Node) -> Binder {
 
 /// The type of receiver `recv`, written as it is, with `self` read as `self_ty`, the type its
 /// `impl` is for (`&mut P` of `&mut self`), on one line.
-pub(super) fn recv_type(recv: &str, self_ty: Option<&str>) -> String {
+pub(in crate::lsp) fn recv_type(recv: &str, self_ty: Option<&str>) -> String {
     let written = one_line(recv);
     let ty = one_line(self_ty.unwrap_or("Self"));
     match written.strip_suffix("self") {
@@ -200,7 +200,7 @@ pub(super) fn recv_type(recv: &str, self_ty: Option<&str>) -> String {
 }
 
 /// The identifier a `let` binds when it binds one name, and how it is typed.
-pub(super) fn let_binder(stmt: &Node) -> Option<(&Token, Binder)> {
+pub(in crate::lsp) fn let_binder(stmt: &Node) -> Option<(&Token, Binder)> {
     let name = stmt.tokens().find(|t| t.kind == TokenKind::Ident)?;
     let binder = match (stmt.child_node(K::Ty), stmt.child_nodes().last()) {
         (Some(ty), _) => Binder::Typed(ty.lo, ty.hi),
@@ -211,12 +211,12 @@ pub(super) fn let_binder(stmt: &Node) -> Option<(&Token, Binder)> {
 }
 
 /// The type an `impl`'s methods take `self` as: the type it is for, as written.
-pub(super) fn impl_type<'s>(n: &Node, src: &'s str) -> Option<&'s str> {
+pub(in crate::lsp) fn impl_type<'s>(n: &Node, src: &'s str) -> Option<&'s str> {
     n.child_node(K::Ty).map(|ty| written(ty, src))
 }
 
 /// The type of `self` at byte `offset`: what the receiver of the method around it says.
-pub(super) fn self_type(root: &Node, src: &str, offset: u32) -> Option<String> {
+pub(in crate::lsp) fn self_type(root: &Node, src: &str, offset: u32) -> Option<String> {
     let path = path_to(root, offset);
     let recv = path.iter().rev().find_map(|n| match n.kind {
         K::Recv => Some(*n),
@@ -230,7 +230,7 @@ pub(super) fn self_type(root: &Node, src: &str, offset: u32) -> Option<String> {
 }
 
 /// How the binder whose identifier is at byte `offset` of `root` is typed.
-pub(super) fn binder_at(root: &Node, offset: u32) -> Binder {
+pub(in crate::lsp) fn binder_at(root: &Node, offset: u32) -> Binder {
     let path = path_to(root, offset);
     let Some(n) = path.last() else {
         return Binder::Unknown;
@@ -248,7 +248,7 @@ pub(super) fn binder_at(root: &Node, offset: u32) -> Binder {
 /// Whether the identifier starting at byte `offset` of `root`, the tree of `src`, is the name a
 /// declaration or a `let` declares (`fn f`, `let x`, a field's or a parameter's name), where no
 /// item is named.
-pub(super) fn declares_at(root: &Node, src: &str, offset: u32) -> bool {
+pub(in crate::lsp) fn declares_at(root: &Node, src: &str, offset: u32) -> bool {
     let first = |n: &Node| {
         n.tokens()
             .find(|t| t.kind == TokenKind::Ident)
@@ -274,7 +274,7 @@ pub(super) fn declares_at(root: &Node, src: &str, offset: u32) -> bool {
 
 /// Whether the identifier at byte `offset` of `root` is a shorthand field of a struct literal
 /// or pattern (`P { a }`): one identifier that names both the field and a value or binder.
-pub(super) fn shorthand_field(root: &Node, offset: u32) -> bool {
+pub(in crate::lsp) fn shorthand_field(root: &Node, offset: u32) -> bool {
     (path_to(root, offset).last()).is_some_and(|n| {
         matches!(n.kind, K::FieldInit | K::PatField) && n.child_nodes().next().is_none()
     })

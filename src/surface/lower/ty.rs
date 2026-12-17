@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use super::super::nav::Target;
-use super::super::{EditFix, SRule, SurfaceError, ast};
+use super::super::{EditFix, SRule, SurfaceError, read::ast};
 use super::closure::fn_core;
 use super::env::{Env, TParamBinder, choose_cap_name, hidden_name};
 use crate::syntax::{

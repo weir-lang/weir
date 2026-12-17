@@ -114,12 +114,10 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
     /// Whether a capability in scope here, but a handler `skip` names, or a closure value may
     /// suspend.
     fn suspends_past(&self, skip: impl Fn(&HandlerInst) -> bool) -> bool {
-        self.cap_scopes
-            .iter()
-            .flatten()
-            .any(|(_, b)| b.id.suspends(self.cx) && !matches!(&b.id, CapId::User(i) if skip(i)))
-            || (self.scopes.iter().flatten())
-                .any(|(_, v)| v.closure.as_ref().is_some_and(|c| c.suspends))
+        self.cap_scopes.iter().flatten().any(|(_, b)| {
+            self.cx.cap_suspends(&b.id) && !matches!(&b.id, CapId::User(i) if skip(i))
+        }) || (self.scopes.iter().flatten())
+            .any(|(_, v)| v.closure.as_ref().is_some_and(|c| c.suspends))
     }
 
     /// Whether a drive of `d` here may see its body suspend past it: to a handler installed
@@ -151,7 +149,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
         match &c.kind {
             CapArgKind::Name(n) => self
                 .lookup_cap(n)
-                .is_some_and(|b| b.shielded && b.id.suspends(self.cx)),
+                .is_some_and(|b| b.shielded && self.cx.cap_suspends(&b.id)),
             CapArgKind::Region(..) => false,
         }
     }

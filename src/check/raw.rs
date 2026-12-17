@@ -5,6 +5,13 @@ use super::builtins::alloc_region;
 use super::*;
 use crate::syntax::RawOp;
 
+/// R-UnsafeScope clause 3's message for the `resize` clause's block parameter `m`.
+pub(super) fn lent_msg(m: &str) -> String {
+    format!(
+        "`{m}` borrows the block of the caller's live allocation that `resize` lends: outside `unsafe {{ … }}` the clause only forwards it to an `Alloc`'s `resize`, since a block taken out of `*{m}` could be freed or handed out while the allocation still holds its elements"
+    )
+}
+
 /// The prelude's `Layout`.
 fn layout_ty() -> Ty {
     Ty::Named(index::LAYOUT.into(), None, Vec::new())

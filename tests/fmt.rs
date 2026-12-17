@@ -3,7 +3,7 @@
 //! in order, and preserves meaning (the elaborated Core W, the verdict and the rules reported).
 //! Every `.weir` file of the repository under `CANONICAL` (`examples/`, `std/`, `tests/std/` …),
 //! every ` ```weir ` block of docs/tutorial.md and docs/idioms.md, and every doc test of a
-//! `.weir` file (`weir::doc::test`) is canonical (docs/core-examples.md's blocks are Core W,
+//! `.weir` file (`weir::doc::doctest`) is canonical (docs/core-examples.md's blocks are Core W,
 //! which has no formatter); every other directory holding one is in `NOT_CANONICAL` with its
 //! reason.
 
@@ -12,7 +12,7 @@ mod common;
 use std::path::{Path, PathBuf};
 
 use weir::package::FsLoader;
-use weir::surface::format::{diff, format};
+use weir::surface::read::format::{diff, format};
 
 fn surface_files() -> Vec<PathBuf> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/surface");
@@ -190,7 +190,7 @@ fn doc_blocks_are_canonical(doc: &str) {
 }
 
 /// Every doc test of the repository's `.weir` files (a ` ```weir ` block of a doc comment,
-/// `weir::doc::test`) is in the canonical layout: a reader copies an example out of the
+/// `weir::doc::doctest`) is in the canonical layout: a reader copies an example out of the
 /// reference as `weir fmt` writes it.
 #[test]
 fn doc_tests_are_canonical() {
@@ -199,7 +199,7 @@ fn doc_tests_are_canonical() {
     for p in common::fmt::repository_files(root) {
         let src = std::fs::read_to_string(&p).expect("read program");
         let file = p.strip_prefix(root).unwrap_or(&p).display().to_string();
-        for t in weir::doc::test::tests(&src, "") {
+        for t in weir::doc::doctest::tests(&src, "") {
             let name = format!("{file}:{}", t.line);
             match format(&t.program) {
                 Ok(text) => {

@@ -10,14 +10,15 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use super::cache::{Shared, analyse, analysis_of};
+use super::declared::decl;
 use super::protocol::path_to_uri;
 use super::text::{Lines, word_at};
-use super::{DocEntry, OverlayLoader, decl, doc_file, open_at};
+use super::{DocEntry, OverlayLoader, doc_file, open_at};
 use crate::check::Watch;
 use crate::diagnostics::{self, Scope};
 use crate::json::Json;
 use crate::surface::nav::Target;
-use crate::surface::parse;
+use crate::surface::read::parse;
 use crate::syntax::{self, FileId, ItemId, Span};
 use crate::{Analysis, package, stdlib};
 

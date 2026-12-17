@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use weir::surface::lex::{TokenKind, lex};
+use weir::surface::read::lex::{TokenKind, lex};
 use weir::syntax::FileId;
 
 /// Entries past this many only slow AFL's deterministic stage.

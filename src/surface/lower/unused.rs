@@ -5,8 +5,7 @@
 //! by binder and import ids owned by the lowering run; `judge` turns them into `Unused`
 //! warnings, and `Unused::warning` into the report, at the lowering's end.
 
-use super::super::{EditFix, SRule, SurfaceError, ast};
-use crate::diagnostics::Tag;
+use super::super::{EditFix, SRule, SurfaceError, Tag, read::ast};
 use crate::syntax::{FileId, Require, SourceMap, Span, Ty};
 
 /// A set of dense ids, a bit each.
@@ -399,40 +398,76 @@ impl Unused {
     }
 }
 
-/// The binders `uses` records as never read, in source order: one variable per span (a binder
-/// lowered more than once has an id per binding) joined with each alike span (the alternatives
-/// of an or-pattern), read where any of its bindings is.
-pub fn unread_binders(uses: &Uses, out: &mut Vec<Unused>) {
-    let mut spans = uses.binders.clone();
-    spans.sort_unstable();
-    spans.dedup();
-    let index = |s: &Span| spans.binary_search(s).expect("a bound span");
-    let mut root: Vec<usize> = (0..spans.len()).collect();
-    for (a, b) in &uses.alike {
-        if let (Ok(a), Ok(b)) = (spans.binary_search(a), spans.binary_search(b)) {
-            let (a, b) = (find(&mut root, a), find(&mut root, b));
-            root[a.max(b)] = a.min(b);
+impl Uses {
+    /// The binders recorded as never read, in source order: one variable per span (a binder
+    /// lowered more than once has an id per binding) joined with each alike span (the
+    /// alternatives of an or-pattern), read where any of its bindings is.
+    pub fn unread_binders(&self, out: &mut Vec<Unused>) {
+        let mut spans = self.binders.clone();
+        spans.sort_unstable();
+        spans.dedup();
+        let index = |s: &Span| spans.binary_search(s).expect("a bound span");
+        let mut root: Vec<usize> = (0..spans.len()).collect();
+        for (a, b) in &self.alike {
+            if let (Ok(a), Ok(b)) = (spans.binary_search(a), spans.binary_search(b)) {
+                let (a, b) = (find(&mut root, a), find(&mut root, b));
+                root[a.max(b)] = a.min(b);
+            }
+        }
+        let group: Vec<usize> = (0..spans.len()).map(|i| find(&mut root, i)).collect();
+        let mut read = vec![false; spans.len()];
+        for (b, s) in self.binders.iter().enumerate() {
+            if self.read.contains(b as u32) {
+                read[group[index(s)]] = true;
+            }
+        }
+        for r in (0..spans.len()).filter(|&i| group[i] == i && !read[i]) {
+            let at = (0..spans.len())
+                .filter(|&i| group[i] == r)
+                .map(|i| (spans[i], self.shorthands.contains(&spans[i])))
+                .collect();
+            let mut writes: Vec<Span> = (self.writes.iter())
+                .filter(|(b, _)| group[index(&self.binders[*b as usize])] == r)
+                .map(|&(_, at)| at)
+                .collect();
+            writes.sort();
+            writes.dedup();
+            out.push(Unused::Variable { at, writes });
         }
     }
-    let group: Vec<usize> = (0..spans.len()).map(|i| find(&mut root, i)).collect();
-    let mut read = vec![false; spans.len()];
-    for (b, s) in uses.binders.iter().enumerate() {
-        if uses.read.contains(b as u32) {
-            read[group[index(s)]] = true;
+
+    /// The imports recorded as never used, one per `use` in record order; a `use`'s file text
+    /// from `sm`, so removing a whole `use` takes its line.
+    pub fn unused_imports(&self, sm: &SourceMap, out: &mut Vec<Unused>) {
+        let ids: Vec<u32> = (0..self.imports.len() as u32).collect();
+        let same = |a: &u32, b: &u32| {
+            self.imports[*a as usize].statement == self.imports[*b as usize].statement
+        };
+        for group in ids.chunk_by(same) {
+            let unused: Vec<bool> = group.iter().map(|&i| !self.imported.contains(i)).collect();
+            let names: Vec<Span> = (group.iter().zip(&unused))
+                .filter(|(_, u)| **u)
+                .map(|(&i, _)| self.imports[i as usize].bound)
+                .collect();
+            let Some(&first) = names.first() else {
+                continue;
+            };
+            let statement = self.imports[group[0] as usize].statement;
+            let removal = match unused.iter().all(|&u| u) {
+                true => vec![whole_lines(sm, statement)],
+                false => {
+                    let written: Vec<Span> = (group.iter())
+                        .map(|&i| self.imports[i as usize].written)
+                        .collect();
+                    list_cuts(&written, &unused)
+                }
+            };
+            out.push(Unused::Import {
+                names,
+                removal,
+                statement: on_another_line(sm, statement, first),
+            });
         }
-    }
-    for r in (0..spans.len()).filter(|&i| group[i] == i && !read[i]) {
-        let at = (0..spans.len())
-            .filter(|&i| group[i] == r)
-            .map(|i| (spans[i], uses.shorthands.contains(&spans[i])))
-            .collect();
-        let mut writes: Vec<Span> = (uses.writes.iter())
-            .filter(|(b, _)| group[index(&uses.binders[*b as usize])] == r)
-            .map(|&(_, at)| at)
-            .collect();
-        writes.sort();
-        writes.dedup();
-        out.push(Unused::Variable { at, writes });
     }
 }
 
@@ -443,40 +478,6 @@ fn find(root: &mut [usize], mut i: usize) -> usize {
         i = root[i];
     }
     i
-}
-
-/// The imports `uses` records as never used, one per `use` in record order; a `use`'s file
-/// text from `sm`, so removing a whole `use` takes its line.
-pub fn unused_imports(uses: &Uses, sm: &SourceMap, out: &mut Vec<Unused>) {
-    let ids: Vec<u32> = (0..uses.imports.len() as u32).collect();
-    let same = |a: &u32, b: &u32| {
-        uses.imports[*a as usize].statement == uses.imports[*b as usize].statement
-    };
-    for group in ids.chunk_by(same) {
-        let unused: Vec<bool> = group.iter().map(|&i| !uses.imported.contains(i)).collect();
-        let names: Vec<Span> = (group.iter().zip(&unused))
-            .filter(|(_, u)| **u)
-            .map(|(&i, _)| uses.imports[i as usize].bound)
-            .collect();
-        let Some(&first) = names.first() else {
-            continue;
-        };
-        let statement = uses.imports[group[0] as usize].statement;
-        let removal = match unused.iter().all(|&u| u) {
-            true => vec![whole_lines(sm, statement)],
-            false => {
-                let written: Vec<Span> = (group.iter())
-                    .map(|&i| uses.imports[i as usize].written)
-                    .collect();
-                list_cuts(&written, &unused)
-            }
-        };
-        out.push(Unused::Import {
-            names,
-            removal,
-            statement: on_another_line(sm, statement, first),
-        });
-    }
 }
 
 /// What deleting the names of a list `written` that `unused` marks deletes, one span per run of

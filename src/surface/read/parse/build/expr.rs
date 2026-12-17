@@ -2,7 +2,7 @@
 //! builder's tokens and types (`build.rs`).
 
 use super::*;
-use crate::surface::fmt_spec;
+use crate::surface::read::fmt_spec;
 
 impl<'s> Builder<'s> {
     /// The block child of `n`, which the parser always makes for these constructs: an empty

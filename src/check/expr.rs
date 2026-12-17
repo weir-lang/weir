@@ -1256,7 +1256,7 @@ impl<'p> Checker<'p> {
         for d in &s.fields {
             declared.entry(d.name.as_str()).or_insert(&d.ty);
         }
-        if n.starts_with(crate::surface::lower::CLOSURE_STRUCT) {
+        if n.starts_with(crate::syntax::CLOSURE_STRUCT) {
             let borrows = fields
                 .iter()
                 .filter(|f| matches!(f.value.kind, ExprKind::Borrow(..)));

@@ -3527,9 +3527,9 @@ fn hinted_files() -> Vec<PathBuf> {
 /// each top-level function but a built-in (`main` and a test included), each method of an `impl`
 /// but a built-in, each provided method of a trait and each clause of a handler.
 fn hint_sites(src: &str) -> Vec<usize> {
-    use weir::surface::ast::ItemAttr;
-    use weir::surface::cst::{Node, SyntaxKind as K};
-    let (root, errors) = weir::surface::parse::parse(FileId::ENTRY, src);
+    use weir::surface::read::ast::ItemAttr;
+    use weir::surface::read::cst::{Node, SyntaxKind as K};
+    let (root, errors) = weir::surface::read::parse::parse(FileId::ENTRY, src);
     if !errors.is_empty() {
         return Vec::new();
     }

@@ -1,27 +1,28 @@
-//! What the declarations a buffer reaches say its expressions' types are, without the check:
-//! what is in scope at a position (`Scope`), and a type (`Ty`) as a declaration writes it, a
-//! type name resolved through the scope of the file that writes it (its own items, its `use`s,
-//! the prelude) to the declaration it names, `Self` and the callee's type parameters substituted
-//! from the receiver and the arguments, a parameter nothing fixes left unknown. Completion types
-//! a receiver with it where no check did, and lists the members of the declaration a type names
+//! What the declarations a buffer reaches say its expressions' types are, without the check
+//! (`Typer`): a type name resolved through the scope of the file that writes it (its own items,
+//! its `use`s, the prelude) to the declaration it names (a `Ty`), `Self` and the callee's type
+//! parameters substituted from the receiver and the arguments, a parameter nothing fixes left
+//! unknown; a local by what is in scope at the position (`Scope`). Completion types a receiver
+//! with it where no check did, and lists the members of the declaration a type names
 //! (`Typer::sources`); hover shows a local's type with it.
 
 use std::cell::{Cell, RefCell};
-use std::fmt;
 
-use super::completion;
 use super::decl::{self, Binder};
+use super::names;
+use super::scope::{Scope, SelfAt, scope};
+use super::ty::{Decl, RefViews, Ty, same, with_args};
 use super::units::{self, Origin, Unit, Use};
 use crate::Analysis;
 use crate::fxhash::FxMap;
 use crate::stdlib;
-use crate::surface::cst::{Node, SyntaxKind as K};
-use crate::surface::lex::{Sym, Token, TokenKind};
+use crate::surface::read::cst::{Node, SyntaxKind as K};
+use crate::surface::read::lex::{Sym, Token, TokenKind};
 use crate::surface::{ROUTES, Route, RouteKind};
 use crate::syntax::FileId;
 
 /// The innermost node of `root` spanning bytes `lo..hi` exactly.
-pub(super) fn node_at(root: &Node, lo: u32, hi: u32) -> Option<&Node> {
+pub(in crate::lsp) fn node_at(root: &Node, lo: u32, hi: u32) -> Option<&Node> {
     let (mut at, mut found) = (root, None);
     loop {
         if (at.lo, at.hi) == (lo, hi) {
@@ -34,358 +35,13 @@ pub(super) fn node_at(root: &Node, lo: u32, hi: u32) -> Option<&Node> {
     }
 }
 
-// ---------------------------------------------------------------- scope
-
-/// A local in scope: its name, how its declaration types it, the byte its scope starts at, and
-/// the text of its declaration.
-pub(super) struct Local<'a> {
-    pub(super) name: &'a str,
-    pub(super) binder: Binder,
-    pub(super) from: u32,
-    pub(super) written: &'a str,
-}
-
-/// What `Self` is at a position: the type of the `impl` around it, or the implementor of the
-/// trait around it; each by its node's bytes.
-#[derive(Clone, Copy)]
-enum SelfAt {
-    Impl(u32, u32),
-    Trait(u32, u32),
-}
-
-/// What is in scope at a position of the buffer besides items: the locals, outermost first,
-/// the type parameters, and what `Self` is.
-#[derive(Default)]
-pub(super) struct Scope<'a> {
-    pub(super) locals: Vec<Local<'a>>,
-    pub(super) tparams: Vec<&'a str>,
-    /// The type of the `impl` around the position, as written.
-    pub(super) self_written: Option<&'a str>,
-    self_at: Option<SelfAt>,
-}
-
-impl<'a> Scope<'a> {
-    /// The innermost local named `name` in scope at byte `at`.
-    pub(super) fn local(&self, name: &str, at: u32) -> Option<&Local<'a>> {
-        (self.locals.iter().rev()).find(|l| l.name == name && l.from <= at)
-    }
-}
-
-fn bind<'a>(
-    locals: &mut Vec<Local<'a>>,
-    name: &'a str,
-    binder: Binder,
-    from: u32,
-    written: &'a str,
-) {
-    locals.push(Local {
-        name,
-        binder,
-        from,
-        written,
-    });
-}
-
-/// What is in scope at byte `offset` of `src`, whose tree is `root`.
-pub(super) fn scope<'a>(root: &Node, src: &'a str, offset: u32) -> Scope<'a> {
-    let mut scope = Scope::default();
-    let mut at = Some(root);
-    while let Some(n) = at {
-        enter(n, src, offset, &mut scope);
-        at = n
-            .child_nodes()
-            .find(|c| c.lo < offset && (offset < c.hi || (offset == c.hi && !decl::closed(c))));
-    }
-    scope
-}
-
-/// Adds what node `n`, which holds `offset`, binds before it.
-fn enter<'a>(n: &Node, src: &'a str, offset: u32, scope: &mut Scope<'a>) {
-    for p in (n.child_node(K::TParams).iter()).flat_map(|t| t.child_nodes_of(K::TParam)) {
-        scope.tparams.extend(decl::name(p, src));
-    }
-    match n.kind {
-        K::Impl => {
-            scope.self_written = decl::impl_type(n, src);
-            scope.self_at = Some(SelfAt::Impl(n.lo, n.hi));
-        }
-        K::Trait => scope.self_at = Some(SelfAt::Trait(n.lo, n.hi)),
-        _ => {}
-    }
-    let binds_params = matches!(
-        n.kind,
-        K::Fn | K::ImplMethod | K::TraitMethod | K::Clause | K::ExprClosure
-    );
-    let locals = &mut scope.locals;
-    for c in n.child_nodes().filter(|c| c.hi <= offset) {
-        match c.kind {
-            K::Param if binds_params => {
-                if let Some(name) = decl::name(c, src) {
-                    bind(locals, name, decl::param_binder(c), c.hi, name);
-                }
-            }
-            K::Recv => {
-                let recv = decl::written(c, src);
-                bind(locals, "self", Binder::Recv(c.lo, c.hi), c.hi, recv);
-            }
-            K::StmtLet => match c.child_node(K::Pattern) {
-                Some(pattern) => pattern_binders(pattern, src, c.hi, locals),
-                None => {
-                    if let Some((name, binder)) = decl::let_binder(c) {
-                        bind(locals, name.text(src), binder, c.hi, decl::written(c, src));
-                    }
-                }
-            },
-            // An `if let` or `while let` binds its pattern's names in the block after it.
-            K::Pattern | K::LetCond => pattern_binders(c, src, c.hi, locals),
-            _ => {}
-        }
-    }
-    // `for x in …`: the loop's name is a token of its node.
-    if n.kind == K::ExprFor
-        && let Some(t) = n.tokens().find(|t| t.kind == TokenKind::Ident)
-        && t.hi <= offset
-    {
-        bind(locals, t.text(src), Binder::Unknown, t.hi, "for");
-    }
-    if n.kind == K::Error {
-        broken_lets(n, src, locals);
-    }
-}
-
-/// The `let`s of `n`, a statement that did not parse, whose initializer parsed, each in scope
-/// from its initializer's end and typed by it, its `;` there or not (`let h = f()` above the
-/// line being written). One after the place asked about is out of its scope by that.
-fn broken_lets<'a>(n: &Node, src: &'a str, locals: &mut Vec<Local<'a>>) {
-    use crate::surface::cst::Child;
-    // The `let` being read: its name once seen, and whether its `=` was.
-    let mut open: Option<(Option<&'a str>, bool)> = None;
-    for c in &n.children {
-        match (c, &mut open) {
-            (Child::Token(t), _) if t.text(src) == "let" => open = Some((None, false)),
-            // `mut`, which a `let` takes no more, is a keyword token.
-            (Child::Token(t), Some((name @ None, _))) if t.kind == TokenKind::Ident => {
-                *name = Some(t.text(src));
-            }
-            (Child::Token(t), Some((Some(_), eq))) if t.kind == TokenKind::Sym(Sym::Assign) => {
-                *eq = true;
-            }
-            (Child::Node(e), Some((Some(name), true))) => {
-                bind(locals, name, Binder::Init(e.lo, e.hi), e.hi, "let");
-                open = None;
-            }
-            _ => {}
-        }
-    }
-}
-
-/// The names a pattern binds, in scope from byte `from`: each alternative or field that is one
-/// lower-case name.
-fn pattern_binders<'a>(pattern: &Node, src: &'a str, from: u32, locals: &mut Vec<Local<'a>>) {
-    for c in pattern.child_nodes() {
-        pattern_binders(c, src, from, locals);
-    }
-    if !matches!(pattern.kind, K::PatternAlt | K::PatField) || pattern.child_nodes().count() > 0 {
-        return;
-    }
-    let mut tokens = pattern.tokens();
-    if let (Some(t), None) = (tokens.next(), tokens.next())
-        && t.kind == TokenKind::Ident
-        && t.text(src).starts_with(|c: char| c.is_ascii_lowercase())
-    {
-        bind(
-            locals,
-            t.text(src),
-            Binder::Unknown,
-            from,
-            "pattern binding",
-        );
-    }
-}
-
 // ---------------------------------------------------------------- types
-
-/// What a type name names: a struct, enum or trait of a unit (its index and node), or a type
-/// no surface file declares, a built-in or prelude one, by its name alone.
-#[derive(Clone, Copy, Debug)]
-pub(super) enum Decl<'u> {
-    Item(usize, &'u Node),
-    Builtin,
-}
-
-/// Whether `a` and `b`, each a declaration with its name, are one type.
-fn same(a: (Decl<'_>, &str), b: (Decl<'_>, &str)) -> bool {
-    match (a.0, b.0) {
-        (Decl::Item(_, n), Decl::Item(_, m)) => std::ptr::eq(n, m),
-        (Decl::Builtin, Decl::Builtin) => a.1 == b.1,
-        _ => false,
-    }
-}
-
-/// A type the declarations give an expression.
-#[derive(Clone, Debug)]
-pub(super) enum Ty<'u> {
-    Named {
-        decl: Decl<'u>,
-        name: &'u str,
-        args: Vec<Ty<'u>>,
-    },
-    Ref {
-        mutable: bool,
-        to: Box<Ty<'u>>,
-    },
-    /// Fixed-size array `[T; N]` (including `[u8; N]`).
-    Array(Box<Ty<'u>>),
-    /// `Self` in a trait: whatever implements it (the trait's unit and node).
-    Implementor(usize, &'u Node),
-    /// A type parameter in scope at the position asked, by its name: rigid, it has no members
-    /// of its own and matches no concrete type.
-    Param(&'u str),
-    /// What the declarations do not tell: a callee's type parameter nothing fixed. It may be any
-    /// type, so it matches every pattern.
-    Unknown,
-}
-
-impl<'u> Ty<'u> {
-    fn builtin(name: &'static str, args: Vec<Ty<'u>>) -> Self {
-        Ty::Named {
-            decl: Decl::Builtin,
-            name,
-            args,
-        }
-    }
-
-    fn is_u8(&self) -> bool {
-        matches!(
-            self,
-            Ty::Named {
-                decl: Decl::Builtin,
-                name: "u8",
-                ..
-            }
-        )
-    }
-
-    /// The type of the value behind its references and smart pointers (`Box`, `Rc`, `Arc`).
-    fn deref(&self) -> &Self {
-        match self {
-            Ty::Ref { to, .. } => to.deref(),
-            Ty::Named {
-                decl: Decl::Builtin,
-                name: "Box" | "Rc" | "Arc",
-                args,
-            } => args.first().map_or(self, Ty::deref),
-            ty => ty,
-        }
-    }
-
-    /// One dereference (`*x`) through `&`, `Box`, `Rc`, or `Arc`.
-    fn peel_one(&self) -> Option<Self> {
-        match self {
-            Ty::Ref { to, .. } => (**to).clone().known(),
-            Ty::Named {
-                decl: Decl::Builtin,
-                name: "Box" | "Rc" | "Arc",
-                args,
-            } => args.first().cloned().and_then(Ty::known),
-            _ => None,
-        }
-    }
-
-    fn known(self) -> Option<Self> {
-        (!matches!(self, Ty::Unknown)).then_some(self)
-    }
-
-    /// Whether the innermost borrow around a slice in `self` is shared (`&[u8]`,
-    /// `&mut &[T]`, `Rc<&[u8]>`): the receivers the compiler looks borrowed-view impls up at
-    /// (`innermost_shared_unsized`), a `Box`, `Rc` or `Arc` dereferenced as `method_on` does.
-    fn is_shared_view(&self) -> bool {
-        let mut at = self;
-        loop {
-            at = match at {
-                Ty::Ref { mutable, to } => match &**to {
-                    Ty::Named {
-                        decl: Decl::Builtin,
-                        name: "Slice",
-                        ..
-                    } => return !mutable,
-                    inner => inner,
-                },
-                Ty::Named {
-                    decl: Decl::Builtin,
-                    name: "Box" | "Rc" | "Arc",
-                    args,
-                } => match args.first() {
-                    Some(inner) => inner,
-                    None => return false,
-                },
-                _ => return false,
-            };
-        }
-    }
-
-    /// Which borrowed-view `impl`s a value of this type has (`is_shared_view`).
-    fn views(&self) -> RefViews {
-        match self.is_shared_view() {
-            true => RefViews::Shared,
-            false => RefViews::Excluded,
-        }
-    }
-}
-
-/// Each type argument node of `targs` with the argument of `args` at its place, unknown past
-/// those `args` holds (a built-in written with none: `None`'s `Option`).
-fn with_args<'n, 't, 'u>(
-    targs: &'n Node,
-    args: &'t [Ty<'u>],
-) -> impl Iterator<Item = (&'n Node, &'t Ty<'u>)> {
-    (targs.child_nodes_of(K::Ty).enumerate()).map(|(k, p)| (p, args.get(k).unwrap_or(&Ty::Unknown)))
-}
-
-/// Which `impl`s for a borrowed view (`impl Eq for &[u8]`) a type's members come from: those
-/// of a value whose innermost borrow around the view is shared, or none (a type path, an owned
-/// or a `&mut` view).
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum RefViews {
-    Shared,
-    Excluded,
-}
-
-/// As hover shows it: `_` for what the declarations do not tell.
-impl fmt::Display for Ty<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Ty::Named {
-                decl: Decl::Builtin,
-                name: "Slice",
-                args,
-            } if args.len() == 1 => write!(f, "[{}]", args[0]),
-            Ty::Named { name, args, .. } => {
-                f.write_str(name)?;
-                for (k, a) in args.iter().enumerate() {
-                    f.write_str(if k == 0 { "<" } else { ", " })?;
-                    write!(f, "{a}")?;
-                }
-                if args.is_empty() {
-                    Ok(())
-                } else {
-                    f.write_str(">")
-                }
-            }
-            Ty::Ref { mutable, to } => write!(f, "&{}{to}", if *mutable { "mut " } else { "" }),
-            Ty::Array(elem) => write!(f, "[{elem}; _]"),
-            Ty::Implementor(..) => f.write_str("Self"),
-            Ty::Param(name) => f.write_str(name),
-            Ty::Unknown => f.write_str("_"),
-        }
-    }
-}
 
 /// A method `lower_array_method` (src/surface/lower/expr/array.rs) takes on a `Buf`, a slice
 /// view or an array before any routed lookup, on the receivers its own rule names: `len` and
 /// an array's views compiler-wired, the others `std::slice`'s function of that name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ViewMethod {
+pub(in crate::lsp) enum ViewMethod {
     Len,
     Iter,
     IterMut,
@@ -413,7 +69,7 @@ impl ViewMethod {
         ViewMethod::CopyFromSlice,
     ];
 
-    pub(super) fn name(self) -> &'static str {
+    pub(in crate::lsp) fn name(self) -> &'static str {
         match self {
             ViewMethod::Len => "len",
             ViewMethod::Iter => "iter",
@@ -424,7 +80,7 @@ impl ViewMethod {
         }
     }
 
-    pub(super) fn signature(self) -> &'static str {
+    pub(in crate::lsp) fn signature(self) -> &'static str {
         match self {
             ViewMethod::Len => "fn len(&self) -> usize",
             ViewMethod::Iter => "fn iter(&self) -> SliceIter<T>",
@@ -485,7 +141,7 @@ type Via<'u> = Option<(usize, &'u Node)>;
 /// Where members of a type are declared: a struct's fields, an `impl`'s methods, a trait's
 /// (through the `impl` of it for the type), a routed std function (`std::slice`, `std::bytes`,
 /// `std::iter`) by the kind of receiver it takes, or a view method.
-pub(super) enum Source<'u> {
+pub(in crate::lsp) enum Source<'u> {
     Fields(usize, &'u Node),
     Impl(usize, &'u Node),
     Trait(usize, &'u Node, Via<'u>),
@@ -676,13 +332,13 @@ struct Env<'u> {
 const DEPTH: u32 = 32;
 
 /// What the declarations the buffer (unit 0 of `units`) reaches say its expressions are.
-pub(super) struct Typer<'u, 'a> {
-    pub(super) program: Option<(&'a Analysis, FileId)>,
-    pub(super) units: &'u [Unit<'a>],
+pub(in crate::lsp) struct Typer<'u, 'a> {
+    program: Option<(&'a Analysis, FileId)>,
+    units: &'u [Unit<'a>],
     /// The buffer's `use`s, its tree and what is in scope at the position asked.
-    pub(super) uses: &'u [Use<'u, 'a>],
-    pub(super) root: &'u Node,
-    pub(super) scope: &'u Scope<'a>,
+    uses: &'u [Use<'u, 'a>],
+    root: &'u Node,
+    scope: &'u Scope<'a>,
     /// The buffer's type parameters in scope, each its `Param`, and its `Self`.
     env: Env<'u>,
     /// Each local's initializer typed so far, by its bytes: its type, and the depth it was typed
@@ -704,7 +360,7 @@ thread_local! {
 }
 
 impl<'u, 'a: 'u> Typer<'u, 'a> {
-    pub(super) fn new(
+    pub(in crate::lsp) fn new(
         program: Option<(&'a Analysis, FileId)>,
         units: &'u [Unit<'a>],
         uses: &'u [Use<'u, 'a>],
@@ -1207,7 +863,7 @@ impl<'u, 'a: 'u> Typer<'u, 'a> {
     /// trait's methods for its implementor. A borrowed view's impl (`impl Eq for &[u8]`) counts
     /// only where the innermost borrow around the view is shared, as the compiler decides it
     /// from the type before any deref.
-    pub(super) fn sources(&self, ty: &Ty<'u>) -> Vec<Source<'u>> {
+    pub(in crate::lsp) fn sources(&self, ty: &Ty<'u>) -> Vec<Source<'u>> {
         let base = ty.deref();
         let mut out = match base {
             Ty::Implementor(i, t) => vec![Source::Trait(*i, t, None)],
@@ -1226,7 +882,7 @@ impl<'u, 'a: 'u> Typer<'u, 'a> {
     /// the traits they implement, a trait's own for its implementor; no routed function or view
     /// method, which no path reaches. A borrowed view's impl only for `Self` inside one (`Self`
     /// is `&[u8]` there): a path naming a type is no borrow (`Slice::eq` does not resolve).
-    pub(super) fn type_sources(&self, ty: &Ty<'u>) -> Vec<Source<'u>> {
+    pub(in crate::lsp) fn type_sources(&self, ty: &Ty<'u>) -> Vec<Source<'u>> {
         match ty.deref() {
             Ty::Implementor(i, t) => vec![Source::Trait(*i, t, None)],
             t @ Ty::Named { .. } => self.impl_sources(t, ty.views()),
@@ -1469,7 +1125,7 @@ impl<'u, 'a: 'u> Typer<'u, 'a> {
     }
 
     /// The type the buffer names by `path`: `Self`, else the declaration it resolves to.
-    pub(super) fn path_type(&self, path: &[&'u str]) -> Option<Ty<'u>> {
+    pub(in crate::lsp) fn path_type(&self, path: &[&'u str]) -> Option<Ty<'u>> {
         match path {
             ["Self"] => self.env.self_ty.clone(),
             _ => {
@@ -1481,7 +1137,7 @@ impl<'u, 'a: 'u> Typer<'u, 'a> {
 
     /// Parses a type string formatted by the checker (`SurfaceTy` / `SurfaceTyPartial`) into a
     /// `Ty`, preserving references, arrays, slices and generic type arguments.
-    pub(super) fn checked_ty(&self, ty: &str) -> Option<Ty<'u>> {
+    pub(in crate::lsp) fn checked_ty(&self, ty: &str) -> Option<Ty<'u>> {
         let parsed = self.parse_checked(ty);
         (!matches!(parsed.deref(), Ty::Unknown)).then_some(parsed)
     }
@@ -1564,9 +1220,7 @@ impl<'u, 'a: 'u> Typer<'u, 'a> {
                     .and_then(|i| Some((i, units[i].items(name).find(|n| is_type(n))?)));
                 match std {
                     Some((i, n)) => named(i, n, args),
-                    None => {
-                        Some(self.filled(Decl::Builtin, completion::static_type_name(name)?, args))
-                    }
+                    None => Some(self.filled(Decl::Builtin, names::static_type_name(name)?, args)),
                 }
             }
         }
@@ -1591,7 +1245,7 @@ impl<'u, 'a: 'u> Typer<'u, 'a> {
                     decl: Decl::Builtin,
                     name: e,
                     ..
-                } if completion::prelude_enum(name) == Some(e) => Some(ty),
+                } if names::prelude_enum(name) == Some(e) => Some(ty),
                 _ => None,
             };
         }
@@ -1607,7 +1261,7 @@ impl<'u, 'a: 'u> Typer<'u, 'a> {
         if let Some((i, e)) = own.map(|e| (0, e)).or_else(imported) {
             return Some(self.filled(Decl::Item(i, e), decl::name(e, units[i].src())?, Vec::new()));
         }
-        let e = completion::prelude_enum(name)?;
+        let e = names::prelude_enum(name)?;
         Some(self.filled(Decl::Builtin, e, Vec::new()))
     }
 
@@ -1615,12 +1269,12 @@ impl<'u, 'a: 'u> Typer<'u, 'a> {
     /// literal's, a local's written or initializer's type, what a function, constructor or
     /// method is declared to return, a field's declared type, the `T` `?` takes of a
     /// `Result<T, E>`. `None` where only inference would tell.
-    pub(super) fn type_of(&self, n: &Node) -> Option<Ty<'u>> {
+    pub(in crate::lsp) fn type_of(&self, n: &Node) -> Option<Ty<'u>> {
         self.typed(n, 0)
     }
 
     /// The type of the local or `const` named `name` read at byte `at` of the buffer.
-    pub(super) fn local_type(&self, name: &'u str, at: u32) -> Option<Ty<'u>> {
+    pub(in crate::lsp) fn local_type(&self, name: &'u str, at: u32) -> Option<Ty<'u>> {
         self.name_type(name, at, 0)
     }
 
@@ -1798,7 +1452,7 @@ impl<'u, 'a: 'u> Typer<'u, 'a> {
 /// The type hover shows for the local whose initializer is bytes `lo..hi` of `source`, whose
 /// tree is `root`, when no check typed it: what the declarations that initializer reaches say,
 /// `_` where they do not tell. `program` is the analysis with the buffer's file in it.
-pub(super) fn init_type(
+pub(in crate::lsp) fn init_type(
     program: Option<(&Analysis, FileId)>,
     root: Node,
     source: &str,
@@ -1828,7 +1482,7 @@ mod tests {
             SurfaceTy, SurfaceTyPartial,
         };
         let src = "use std::buf::{Buf};\nstruct Point { x: Int }\nstruct Pair<A> { a: A }\nfn f<T>(v: Buf<T>) {\n    v\n}\n";
-        let (root, _) = crate::surface::parse::parse(FileId::ENTRY, src);
+        let (root, _) = crate::surface::read::parse::parse(FileId::ENTRY, src);
         let units = units::units(None, root, src, None);
         let uses = units::uses(units[0].root(), src);
         let scope = scope(
@@ -2059,7 +1713,7 @@ mod tests {
                 "fn g(s: Int) -> {slice} {{\n    loop {{}}\n}}\nfn main() {{\n    let r = g(1);\n}}\n"
             );
             let lo = src.find("g(1)").expect("the initializer") as u32;
-            let (root, _) = crate::surface::parse::parse(FileId::ENTRY, &src);
+            let (root, _) = crate::surface::read::parse::parse(FileId::ENTRY, &src);
             assert_eq!(
                 init_type(None, root, &src, lo, lo + 4).as_deref(),
                 Some(slice)
@@ -2068,10 +1722,10 @@ mod tests {
         // A slice fixes no `T` of an array parameter `[T; 4]`: the check cannot infer it either.
         let src = "fn first<T: copy>(a: &[T; 4]) -> T {\n    a[0]\n}\nfn f(s: &[Int]) {\n    let r = first(s);\n}\n";
         let lo = src.find("first(s)").expect("the initializer") as u32;
-        let (root, _) = crate::surface::parse::parse(FileId::ENTRY, src);
+        let (root, _) = crate::surface::read::parse::parse(FileId::ENTRY, src);
         assert_eq!(init_type(None, root, src, lo, lo + 8), None);
         for (src, init, shown) in cases {
-            let (root, _) = crate::surface::parse::parse(FileId::ENTRY, src);
+            let (root, _) = crate::surface::read::parse::parse(FileId::ENTRY, src);
             let lo = src.find(init).expect("the initializer") as u32;
             let hi = lo + init.len() as u32;
             assert_eq!(
@@ -2094,7 +1748,7 @@ mod tests {
             }
             let last = format!("a{n}");
             src.push_str(&format!("    {last}\n}}\n"));
-            let (root, _) = crate::surface::parse::parse(FileId::ENTRY, &src);
+            let (root, _) = crate::surface::read::parse::parse(FileId::ENTRY, &src);
             let lo = src.rfind(&last).expect("the tail") as u32;
             TYPED.with(|k| k.set(0));
             let shown = init_type(None, root, &src, lo, lo + last.len() as u32);
@@ -2132,7 +1786,7 @@ mod tests {
         src.push_str("    let t = second(x40, x20);\n}\n");
         let init = "second(x40, x20)";
         let lo = src.find(init).expect("the initializer") as u32;
-        let (root, _) = crate::surface::parse::parse(FileId::ENTRY, &src);
+        let (root, _) = crate::surface::read::parse::parse(FileId::ENTRY, &src);
         let shown = init_type(None, root, &src, lo, lo + init.len() as u32);
         assert_eq!(shown.as_deref(), Some("W<Int>"));
     }
@@ -2150,7 +1804,7 @@ mod tests {
         };
         let an = Analysis::load("t.weir", src, &crate::surface::NoFiles, every_item);
         let index = an.unchecked_index().expect("the program resolves");
-        let (root, _) = crate::surface::parse::parse(FileId::ENTRY, src);
+        let (root, _) = crate::surface::read::parse::parse(FileId::ENTRY, src);
         let units = units::units(None, root, src, None);
         for route in &ROUTES {
             let u = (units.iter())
@@ -2191,7 +1845,7 @@ mod tests {
             "fn f(s: &[Int], k: Int) {{\n    let r = s.binary_search_by_key(&k, {deep});\n}}\n"
         );
         let init = format!("s.binary_search_by_key(&k, {deep})");
-        let (root, _) = crate::surface::parse::parse(FileId::ENTRY, &src);
+        let (root, _) = crate::surface::read::parse::parse(FileId::ENTRY, &src);
         let lo = src.find(&init).expect("the initializer") as u32;
         TYPED.with(|k| k.set(0));
         let shown = init_type(None, root, &src, lo, lo + init.len() as u32);

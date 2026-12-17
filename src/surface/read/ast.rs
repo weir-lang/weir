@@ -101,7 +101,7 @@ pub struct File {
     pub bodies: Bodies,
     /// The `S-Inline` errors of its inline hints, each at its attribute: a hint where native
     /// code compiles no call, a second one, an unknown form. Lowering reports them.
-    pub refused: Vec<super::SurfaceError>,
+    pub refused: Vec<super::super::SurfaceError>,
 }
 
 /// How a parse reads the bodies of its items (a function's, a method's, a clause's, a
@@ -1354,7 +1354,10 @@ pub enum InterpPart {
     Text(String, Span),
     /// A hole's expression, and its format specification with the span of its token (`:` on);
     /// none for `{e}` and for `{e:}`, which writes the same.
-    Expr(Box<Expr>, Option<(crate::surface::fmt_spec::Spec, Span)>),
+    Expr(
+        Box<Expr>,
+        Option<(crate::surface::read::fmt_spec::Spec, Span)>,
+    ),
 }
 
 /// The callee of an elaborated `ExprKind::Prim` call.

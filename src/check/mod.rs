@@ -106,6 +106,8 @@ mod vecset;
 mod view;
 mod walk;
 mod wf;
+mod wire;
+pub(crate) use wire::{decode_facts, encode_facts, encode_run_facts, run_facts};
 mod withfacts;
 
 use std::borrow::Cow;
@@ -386,9 +388,9 @@ struct Checker<'p> {
     drop_walk: Option<Vec<&'p StructDecl>>,
     /// In a debug build, while a silent clause check that `clause_with_ty` may skip runs (its
     /// precheck's, and the skipped one run anyway): what it read of `view`, in order
-    /// (`handlers::QuietRead`, `Checker::skip_repeat`).
+    /// (`view::QuietRead`, `Checker::skip_repeat`).
     #[cfg(debug_assertions)]
-    quiet_reads: Option<Vec<handlers::QuietRead<'p>>>,
+    quiet_reads: Option<Vec<view::QuietRead<'p>>>,
 }
 
 /// Types found well-formed (W-Type, W-TypeArity, R-TypeBound) by a walk that reported and
@@ -749,10 +751,8 @@ impl Report {
 
     /// `interfaces`, rendered again.
     fn render(&self, prog: &Program) -> Vec<ItemInterface> {
-        let c = self.checker(prog);
-        let units = (self.summaries.iter())
-            .filter_map(|(name, s)| Some((name.resolve(&c.idx)?, &*s.0.summary)));
-        c.interfaces(units)
+        let units = (self.summaries.iter()).map(|(name, s)| (name, &*s.0.summary));
+        self.checker(prog).interfaces_named(units)
     }
 
     /// Per body instance of `prog` (the program this reports on): the instances whose summaries
@@ -1351,44 +1351,36 @@ impl<'p> Checker<'p> {
         &self,
         l: &LocalInfo,
         q: TyQuery,
-        ask: impl FnOnce(&Index<'p>, TParams) -> bool,
+        ask: impl FnOnce(&Index<'p>, &Ty, TParams) -> bool,
     ) -> bool {
         let (stamp, bits) = (self.scope.tparams.stamp, q.bits());
-        if let Some(answer) = l.kept_answer(stamp, bits) {
-            return answer;
-        }
-        let answer = self.type_answer(q, l.ty(), ask);
-        l.keep_answer(stamp, bits, answer);
-        answer
+        l.answer(stamp, bits, |ty| {
+            self.type_answer(q, ty, |i, tps| ask(i, ty, tps))
+        })
     }
     /// `is_linear` of local `l`'s type, kept in `l`.
     pub(super) fn local_is_linear(&self, l: &LocalInfo) -> bool {
-        let ty = l.ty();
-        self.local_answer(l, TyQuery::Linear, |i, tps| i.is_linear_with(ty, tps))
+        self.local_answer(l, TyQuery::Linear, |i, ty, tps| i.is_linear_with(ty, tps))
     }
     /// `must_destroy` of local `l`'s type, kept in `l`.
     pub(super) fn local_must_destroy(&self, l: &LocalInfo) -> bool {
-        let ty = l.ty();
-        self.local_answer(l, TyQuery::MustDestroy, |i, tps| {
+        self.local_answer(l, TyQuery::MustDestroy, |i, ty, tps| {
             i.must_destroy_with(ty, tps)
         })
     }
     /// `is_copy` of local `l`'s type, kept in `l`.
     pub(super) fn local_is_copy(&self, l: &LocalInfo) -> bool {
-        let ty = l.ty();
-        self.local_answer(l, TyQuery::Copy, |i, tps| i.is_copy_with(ty, tps))
+        self.local_answer(l, TyQuery::Copy, |i, ty, tps| i.is_copy_with(ty, tps))
     }
     /// `has_mut_borrow` of local `l`'s type, kept in `l`.
     pub(super) fn local_has_mut_borrow(&self, l: &LocalInfo) -> bool {
-        let ty = l.ty();
-        self.local_answer(l, TyQuery::HasMutBorrow, |i, tps| {
+        self.local_answer(l, TyQuery::HasMutBorrow, |i, ty, tps| {
             i.has_mut_borrow_with(ty, tps)
         })
     }
     /// `releases` of local `l`'s type, kept in `l`.
     pub(super) fn local_releases(&self, l: &LocalInfo) -> bool {
-        let ty = l.ty();
-        self.local_answer(l, TyQuery::Releases, |i, tps| {
+        self.local_answer(l, TyQuery::Releases, |i, ty, tps| {
             let held = match ty {
                 Ty::Mutex(t) => &**t,
                 t => t,
@@ -1448,7 +1440,7 @@ impl<'p> Checker<'p> {
     /// handler's resolved here) destroys what values of drop row `dr` hold of this unit's type
     /// parameters. One with an undeclared `drops` bound is destroyed with what that pool holds
     /// of this unit's capabilities alone, so its entry in `ctx.destroy_pools` keeps only those
-    /// (`handlers::meet_pools`): where a canonical declaration or installation fixes it, the
+    /// (`flow::meet_pools`): where a canonical declaration or installation fixes it, the
     /// trait row is met with them.
     pub(super) fn note_pool(&self, ctx: &Ctx, dr: &droprow::DropRow<'_>, pool: &[CapInfo]) {
         let tps = self.scope.tparams.tps();
@@ -1480,7 +1472,7 @@ impl<'p> Checker<'p> {
             .into_iter()
             .map(|p| (p.clone(), held.clone()))
             .collect();
-        handlers::meet_pools(&mut ctx.destroy_pools.borrow_mut(), more);
+        meet_pools(&mut ctx.destroy_pools.borrow_mut(), more);
     }
 
     /// What capability `c`, supplied for a `drops` bound, gives the destruction of an instance

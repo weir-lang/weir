@@ -1,73 +1,106 @@
-# What `deslop-please` still reports after round r10335, each group under the reason it stays.
+# What `deslop-please` 0.2.0 still reports after round r15012, each group under the reason it stays.
 # `deslop-please --allow .deslop-please.allow` fails on anything not listed; an entry fixed is
 # removed (`--update-allow` rewrites the list and drops these comments: put them back).
+# Two things the flag does not show: a circle whose members are a subset of a listed circle reads
+# as listed (judge cycles and tangles from a plain run), and a module named `test`, `tests`,
+# `test_*` or `*_tests` is taken for test code and not linted at all (name production code
+# otherwise).
 
-# The checker's walk is one recursion: an expression holds blocks, calls, handler clauses and
-# built-in operands, an abort runs guard code, a drop row checks a drop body. Its modules use
-# each other in a circle by construction; every layer below and above it is out of the circle
-# (decisions 10411, 10427, 10432).
-module-cycle weir::lib::check::array,weir::lib::check::block,weir::lib::check::builtins,weir::lib::check::bytes,weir::lib::check::calls,weir::lib::check::drops,weir::lib::check::dynbox,weir::lib::check::expr,weir::lib::check::handlers,weir::lib::check::points,weir::lib::check::raw,weir::lib::check::reflect,weir::lib::check::simd,weir::lib::check::wf
+# Recursive data in one module each: an expression holds blocks, arms, guards and initialisers
+# that hold expressions (Core W's `FieldClause` holds a block) (decisions 15027, 15093).
+tangle weir::surface::read::ast::Arm,weir::surface::read::ast::Block,weir::surface::read::ast::Expr,weir::surface::read::ast::ExprKind,weir::surface::read::ast::FieldInit,weir::surface::read::ast::Guard,weir::surface::read::ast::IndexArg,weir::surface::read::ast::InterpPart,weir::surface::read::ast::NewInit,weir::surface::read::ast::Stmt
+tangle weir::syntax::expr::Block,weir::syntax::expr::Expr,weir::syntax::expr::ExprKind,weir::syntax::expr::FieldClause,weir::syntax::expr::FieldInit,weir::syntax::expr::Guard,weir::syntax::expr::MatchArm,weir::syntax::expr::Moved,weir::syntax::expr::NewInit,weir::syntax::expr::Stmt,weir::syntax::expr::field_inits
 
-# Recursive data in one module each: an expression holds blocks and arms that hold expressions.
-tangle weir::lib::surface::ast::Arm,weir::lib::surface::ast::Block,weir::lib::surface::ast::Expr,weir::lib::surface::ast::ExprKind,weir::lib::surface::ast::FieldInit,weir::lib::surface::ast::Guard,weir::lib::surface::ast::IndexArg,weir::lib::surface::ast::InterpPart,weir::lib::surface::ast::NewInit,weir::lib::surface::ast::Stmt
-tangle weir::lib::syntax::expr::Block,weir::lib::syntax::expr::Expr,weir::lib::syntax::expr::ExprKind,weir::lib::syntax::expr::FieldInit,weir::lib::syntax::expr::Guard,weir::lib::syntax::expr::MatchArm,weir::lib::syntax::expr::Moved,weir::lib::syntax::expr::NewInit,weir::lib::syntax::expr::Stmt,weir::lib::syntax::expr::field_inits
+# One recursion over that tree: the printer's eight functions print an expression's parts by
+# calling each other, as the tree nests (decision 15027).
+tangle weir::print::args,weir::print::block,weir::print::borrowed_operand,weir::print::clause,weir::print::expr_at,weir::print::expr_inner,weir::print::field_inits,weir::print::handler
 
-# The two halves of one lowering: the unit context and the builder of one function call each
-# other for every nested closure, clause and instance (decision 10385).
-tangle weir::lib::native::lower::FnBuilder,weir::lib::native::lower::LowerCtx
+# Result records, read field by field. `Analysis` is a load's result (`sources`, `program`,
+# `elaboration`) beside state computed from it on first use, which only its methods touch;
+# rendering a text at a span is `Analysis::shown`, and what clients still read of `sources` is
+# the map itself (a file's text, name or line, a span's range). `key` is the load's identity,
+# lent unchanged to the build products and the kept test outcomes, which derive their own keys.
+# `check::Report` is the check's result (`diags`, `literals`) beside reuse state only `check`
+# touches (decision 15026).
+field-leak weir::Analysis::elaboration
+field-leak weir::Analysis::key
+field-leak weir::Analysis::program
+field-leak weir::Analysis::sources
+field-leak weir::check::Report::diags
+field-leak weir::check::Report::literals
 
-# The interpreter's object and region records are the model itself: plain data the store, the
-# lifetimes layer and the monitors each read field by field, with no invariant between the
-# fields that an operation could own (decisions 10360, 10380).
-field-leak weir::lib::interp::mem::Region::made_in
-field-leak weir::lib::interp::mem::Region::objs
-field-leak weir::lib::interp::mem::Region::pool
-field-leak weir::lib::interp::mem::Region::raws
-field-leak weir::lib::interp::mem::Region::store
-field-leak weir::lib::interp::object::Obj::bytes
-field-leak weir::lib::interp::object::Obj::charged
-field-leak weir::lib::interp::object::Obj::fields
-field-leak weir::lib::interp::object::Obj::inner
-field-leak weir::lib::interp::object::Obj::kind
-field-leak weir::lib::interp::object::Obj::region
-field-leak weir::lib::interp::object::Obj::stamps
-field-leak weir::lib::interp::object::Obj::storage
-field-leak weir::lib::interp::object::Obj::targs
+# `Pair` compares two versions' item tables key by key: the comparison is the pair's, and each
+# table is its version's record (decision 15025).
+field-leak weir::capdiff::Version::items
 
-# One field each, read where the question is the field: the label the device stamps a
-# connection with, the race monitor's current strand, the sleep sets' tracked items.
-field-leak weir::lib::interp::desc::Conn::label
-field-leak weir::lib::interp::race::Hb::cur
-field-leak weir::lib::por::Tracked::items
+# `LocalInfo` is the record of a local that `Ctx` holds and reads field by field. Its one guarded
+# part is the type with the answers kept for it (`LocalInfo::answer`, `set_ty`); `kind`,
+# `closure` and `region` have no invariant with that, and `region`'s index is `Ctx`'s own
+# (`Ctx::set_region`) (decision 15044).
+field-leak weir::check::flow::LocalInfo::closure
+field-leak weir::check::flow::LocalInfo::kind
+field-leak weir::check::flow::LocalInfo::region
 
-# Rows of a constant table (`prelude::ROOT`): data, read as data.
-field-leak weir::lib::prelude::RootHandler::effect
-field-leak weir::lib::prelude::RootHandler::kinds
+# `Body` is the emission context of one function: its IR writer (`text`, `next`) passed together
+# with that function's facts, `f` set by `emit_program` and `byval`, `slot`, `states`, `sub`
+# filled by `emit_fn` from the ABI, slot sharing, the step's resume blocks and the debug
+# metadata, read by `storage_align`, `loc`, `emit_place_addr`, `emit_term`, `emit_direct_step`
+# and the claims. The facts have no invariant with the writer; a second parameter for them at
+# each of the 65 functions that take a `Body` was weighed and left (decision 15072).
+field-leak weir::native::llvm::Body::byval
+field-leak weir::native::llvm::Body::f
+field-leak weir::native::llvm::Body::slot
+field-leak weir::native::llvm::Body::states
+field-leak weir::native::llvm::Body::sub
 
-# `Analysis` is the result record `weir`'s commands and the language server read; its sources
-# and its elaboration are what they ask for.
-field-leak weir::lib::Analysis::elaboration
-field-leak weir::lib::Analysis::sources
+# The records of one set's lowering. `items::Decls` is what pass 2 fills and each later pass
+# reads kind by kind: its twelve lists have no invariant between them, and its anchor table
+# (`origins`, indexed by the guarded `file_starts`) leaves it only at the set's end. The
+# environment's left-out names guard lookups during the set and are handed once, whole, to
+# `Program::unreached`, which outlives the environment (decision 15116).
+field-leak weir::surface::lower::env::decls::Decls::left_out
+field-leak weir::surface::lower::items::Decls::bounds
+field-leak weir::surface::lower::items::Decls::consts
+field-leak weir::surface::lower::items::Decls::effects
+field-leak weir::surface::lower::items::Decls::enums
+field-leak weir::surface::lower::items::Decls::externs
+field-leak weir::surface::lower::items::Decls::fns
+field-leak weir::surface::lower::items::Decls::handlers
+field-leak weir::surface::lower::items::Decls::impls
+field-leak weir::surface::lower::items::Decls::origins
+field-leak weir::surface::lower::items::Decls::provided
+field-leak weir::surface::lower::items::Decls::structs
+field-leak weir::surface::lower::items::Decls::templates
+field-leak weir::surface::lower::items::Decls::traits
 
-# Reported shallow for what they are. `check::index` is the query interface the judgements and
-# the back ends read (164 lookups, each called from outside). `surface::lower::env` is the
-# lowering's context record: six components whose operations the other modules of `lower`
-# call (decision 10419). `syntax` re-exports the tree its children define.
-shallow-module weir::lib::check::index
-shallow-module weir::lib::surface::lower::env
-shallow-module weir::lib::syntax
+# A linter misreading, not a leak: it does not bind the `impl Builder` written in
+# read/parse/build/item.rs, which reaches the private `Builder` through `use super::*`, so the
+# calls of the method `Builder::file` in `build` and `build_std` find only the field of that
+# name. No code outside `Builder` touches the field (decision 15093).
+field-leak weir::surface::read::parse::build::Builder::file
 
-# A directory of the files of one layer reads as a shallow module, since the lint counts what
-# those files show each other, so the layers stay flat: measured and undone for the
-# interpreter's world layer (decision 10416), six of the checker's layers and `builtins/`
-# (10427, 10432). `src/` holds the crate's top-level modules; `expr/` the expression forms,
-# one file a family.
+# The lowering's context record: `Env` and its six components, whose operations the other
+# modules of `lower` call (decisions 10419, 15117); `env::methods` holds the built-in method
+# tables that registration and dispatch both read.
+shallow-module weir::surface::lower::env
+
+# A directory of the files of one layer reads as a shallow module once nested, since the lint
+# counts what those files show each other, so these layers stay flat: measured and undone for
+# the interpreter's world layer (decision 10416), six of the checker's layers and `builtins/`
+# (10427, 10432), and in round r15012 for `lower`'s `sig/` (shows 44 of 65 functions) and
+# `infer/` (47 of 74) (15117). `src/` holds the crate's top-level modules; `expr/` the
+# expression forms, one file a family. Where a nested layer measured deep it was nested:
+# `surface::read` (shows 29 of 392), `native::passes`, `lsp::declared`.
 wide-directory src/
 wide-directory src/check/
 wide-directory src/interp/
+wide-directory src/surface/lower/
 wide-directory src/surface/lower/expr/
 
-# Inside the walk's circle, where a split only adds members to it.
+# The checker's walk is one recursion through `Checker`'s methods (an expression holds blocks,
+# calls, handler clauses and built-in operands; decisions 10411, 10427, 10432), which 0.2.0 no
+# longer reports as a circle because it does not follow `self.m()` on `Checker`. These are its
+# files: a split only adds members to that circle.
 long-file src/check/builtins.rs
 long-file src/check/calls.rs
 long-file src/check/expr.rs
@@ -85,13 +118,27 @@ long-file src/native/llvm.rs
 long-file src/native/lower.rs
 long-file src/surface/lower/expr/mod.rs
 
-# Test files, left to a round that asks for them (backlog L33).
+# One subject each, with no seam the layering made (2,000 lines is not a rule to split by):
+# the type walks and the memo every walk's entry point answers through (decision 15044); the
+# MIR data model with its runtime-call table and the tests that hold it to rt.c (15073); the
+# call-syntax dispatcher, each form choosing a callee and handing it to `apply` or a family
+# (10437, 15117); the unit tests of `lower`; the built-in table (15027).
+long-file src/check/index/answers.rs
+long-file src/native/mir.rs
+long-file src/surface/lower/expr/calls.rs
+long-file src/surface/lower/tests.rs
+long-file src/syntax/builtin.rs
+
+# Test files, left to a round that asks for them (backlog L33): one binary's test groups listed
+# flat, and long files of cases. (`tests/mutator/mod.rs` is keyed by the path it is included
+# through.)
 wide-directory tests/
+wide-directory tests/native/
 long-file tests/cli.rs
 long-file tests/generator/holes.rs
 long-file tests/generator/kernel.rs
 long-file tests/generator/mod.rs
+long-file tests/incremental/../mutator/mod.rs
 long-file tests/lsp.rs
 long-file tests/metamorphic.rs
-long-file tests/mutator/mod.rs
 long-file tests/native.rs

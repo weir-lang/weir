@@ -1,6 +1,6 @@
 //! Unit tests for surface lowering (surface.md §3, §4, §5, §7, §8).
 
-use super::super::{SRule, ast};
+use super::super::{SRule, read::ast};
 use super::{Lowered, lower};
 use crate::print;
 use crate::syntax::{self, BoundDecl, FileId, IntTy, ItemId, Kind, Program, SourceMap, Span};
@@ -2041,7 +2041,7 @@ fn a_form_takes_what_it_calls_with_no_name_written() {
     }
 }
 
-/// A form Core W makes itself writes no sugar key (`materialise::trigger`), and the program
+/// A form Core W makes itself writes no sugar key (`lazy::trigger`), and the program
 /// elaborates without what the key would take: a comparison with an integer, negated, `char`,
 /// float or `Bool` literal operand, a parenthesis that is no tuple (a call's, a grouping in an
 /// expression or a type, a variant pattern's), and a `for` over a range, a counted loop.
@@ -2053,7 +2053,7 @@ fn a_form_core_w_makes_takes_nothing() {
                fn g(x: (Int), o: Option<Int>) -> Int {\n    \
                match o {\n        Some(y) => y,\n        None => x,\n    }\n}\n\
                fn main() -> Int { f('b', false, 0.5) }\n";
-    let (root, errors) = crate::surface::parse::parse(crate::syntax::FileId::ENTRY, src);
+    let (root, errors) = crate::surface::read::parse::parse(crate::syntax::FileId::ENTRY, src);
     assert!(errors.is_empty(), "{errors:?}");
     let mut written = crate::surface::lazy::Written::default();
     crate::surface::lazy::written(&root, src, &[], &mut written);
@@ -2079,7 +2079,7 @@ fn a_private_struct_names_its_constructors() {
 }
 
 /// An effect parameter takes `std::effect`'s glue names though the handler's clause names
-/// neither (`materialise::trigger`): the parse sweep's mutant of
+/// neither (`lazy::trigger`): the parse sweep's mutant of
 /// tests/surface/reject/R-generic-handler-instance-bound.weir, `forward` misspelt, is rejected
 /// by name, never an internal error.
 #[test]

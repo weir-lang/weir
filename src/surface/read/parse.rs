@@ -14,7 +14,7 @@ mod ty;
 use super::ast::{Attr, Bodies, ItemAttr, POLICY_ATTRS};
 use super::cst::{Child, Node, SyntaxKind};
 use super::lex::{DocKind, Piece, Sym, Token, TokenKind};
-use super::{SRule, SurfaceError};
+use crate::surface::{SRule, SurfaceError};
 use crate::syntax::GroundAtom;
 use crate::syntax::{
     Abi, BoundAttr, BoundOptIn, Destr, FileId, FloatTy, IntTy, Kind, MAX_NESTING, Span,
@@ -63,34 +63,16 @@ pub fn parse_tokens(
     lex_errors: Vec<SurfaceError>,
     bodies: Bodies,
 ) -> (Node, Vec<SurfaceError>) {
-    let mut p = Parser::new(file, text, all_toks, bodies);
-    p.errors = lex_errors;
-    let lexed = p.errors.len();
-    let root = p.file();
-    // A token the lexer rejected was reported there; the parser meeting it adds nothing.
-    let starts: Vec<u32> = p.errors[..lexed].iter().map(|e| e.span.lo).collect();
-    let mut k = 0;
-    p.errors.retain(|e| {
-        k += 1;
-        k <= lexed || !starts.contains(&e.span.lo)
-    });
-    (root, p.errors)
+    Parser::new(file, text, all_toks, bodies).whole(lex_errors)
 }
 
 /// The item whose tokens are `toks` of `text`: those after the member before it in its file
 /// (the trivia and doc comment before it included) through its last one, then an `Eof`. Its
 /// node is the one a parse of the whole file gives it, as an item is parsed alike wherever it
-/// starts (`surface::tests::std_items_parse_alone_as_in_their_file`); `None` unless the tokens hold one
-/// item and no error.
+/// starts (`surface::load::tests::std_items_parse_alone_as_in_their_file`); `None` unless the
+/// tokens hold one item and no error.
 pub fn parse_item(text: &str, toks: Vec<Token>) -> Option<Node> {
-    let mut p = Parser::new(FileId::OUTSIDE, text, toks, Bodies::Parse);
-    p.doc_member(Parser::recover_top, Parser::item);
-    let done = p.is_eof() && p.errors.is_empty();
-    let node = p.children.into_iter().find_map(|c| match c {
-        Child::Node(n) => Some(n),
-        Child::Token(_) => None,
-    });
-    node.filter(|n| done && n.kind != SyntaxKind::Error)
+    Parser::new(FileId::OUTSIDE, text, toks, Bodies::Parse).lone_item()
 }
 
 type PResult<T> = Result<T, SurfaceError>;
@@ -158,6 +140,34 @@ impl<'s> Parser<'s> {
             errors: Vec::new(),
             bodies,
         }
+    }
+
+    /// Its tokens parsed as a whole file (`parse_tokens`), after the lexer's `lex_errors`: the
+    /// tree and every error, none the parser met at a token the lexer rejected.
+    fn whole(mut self, lex_errors: Vec<SurfaceError>) -> (Node, Vec<SurfaceError>) {
+        self.errors = lex_errors;
+        let lexed = self.errors.len();
+        let root = self.file();
+        // A token the lexer rejected was reported there; the parser meeting it adds nothing.
+        let starts: Vec<u32> = self.errors[..lexed].iter().map(|e| e.span.lo).collect();
+        let mut k = 0;
+        self.errors.retain(|e| {
+            k += 1;
+            k <= lexed || !starts.contains(&e.span.lo)
+        });
+        (root, self.errors)
+    }
+
+    /// Its tokens parsed as one item (`parse_item`): its node, unless they hold more or an
+    /// error.
+    fn lone_item(mut self) -> Option<Node> {
+        self.doc_member(Parser::recover_top, Parser::item);
+        let done = self.is_eof() && self.errors.is_empty();
+        let node = self.children.into_iter().find_map(|c| match c {
+            Child::Node(n) => Some(n),
+            Child::Token(_) => None,
+        });
+        node.filter(|n| done && n.kind != SyntaxKind::Error)
     }
 
     /// An item's body (`{ … }` of a function, method, clause, `finally`, drop glue or extern),
@@ -421,7 +431,7 @@ impl<'s> Parser<'s> {
         edits: Vec<(Span, String)>,
     ) {
         let mut e = SurfaceError::new(SRule::Parse, at, msg);
-        e.fix = Some(Box::new(super::EditFix {
+        e.fix = Some(Box::new(super::super::EditFix {
             title: title.into(),
             applicable,
             edits,

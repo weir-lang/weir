@@ -1032,7 +1032,7 @@ fn printed_bound_rows_reparse_to_themselves(tc: TestCase) {
 /// every result in parentheses so the drawn shape is the parsed one.
 #[hegel::test(test_cases = 300)]
 fn surface_printed_fn_types_reparse_to_their_shape(tc: TestCase) {
-    use weir::surface::{ast, parse as sparse};
+    use weir::surface::read::{ast, parse as sparse};
     let depth = tc.draw(gs::integers::<usize>().min_value(1).max_value(3));
     let levels: Vec<(bool, bool, bool)> = (0..depth)
         .map(|_| {
