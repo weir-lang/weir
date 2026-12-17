@@ -12,10 +12,13 @@
 // The parser borrows the source and its tokens, which own nothing, and builds the tree in the
 // region of its caller's `Alloc`: selfhost/roundtrip.weir parses into an arena it drops whole.
 use std::buf::{Buf};
+use std::map::{HashMap};
+use std::set::{HashSet};
 use std::string::{String};
 use token::{Sym, Tok, Token, LexError};
 use token::{Ident, StrLit, ByteStr, IntNum, IntLit, CharLit, FloatLit, Punct, Label, Hole, Eof};
-use lex::{lex, str_value, float_digits};
+use lex::{lex, hi, int_of, str_value, float_digits};
+use ast::{Stmt, Expr};
 
 // The deepest nesting the parser accepts (`MAX_NESTING`, docs/syntax.md "Lexical").
 pub const MAX_NESTING: u32 = 1000;
@@ -56,12 +59,6 @@ pub struct Binder {
     pub field: Bool,
 }
 
-// A name a `use` line binds and the Core W name the parser reads it as (`bind_imports`).
-pub struct Bind {
-    pub name: String,
-    pub core: String,
-}
-
 // An effect a later one may name as a parent (`effect_at`): its name and whether it has type
 // parameters.
 pub struct Earlier {
@@ -84,18 +81,24 @@ pub struct Parser {
     pub prev_hi: usize,
     pub depth: u32,
     // Every name the file declares `const` (`const_names`).
-    pub consts: Buf<String>,
+    pub consts: HashSet<String>,
     // The `comptime for` binders around the expression being parsed, innermost last.
     pub comptime: Buf<Binder>,
     // The names the `use` lines bind, each identifier after them read as its Core W name.
-    pub binds: Buf<Bind>,
+    pub binds: HashMap<String, String>,
     // The effects declared so far, the prelude's first.
     pub effects: Buf<Earlier>,
+    // Scratch stacks for the lists being parsed, innermost on top: a list notes the length as
+    // its mark, pushes its elements, and takes them off with `split_off_checked(mark)`, so each
+    // list is allocated once, at its exact size (selfhost/parse_expr.weir `block_inner`,
+    // `expr_list`). A nested list is taken off before its element is pushed.
+    pub stmts: Buf<Stmt>,
+    pub exprs: Buf<Expr>,
 }
 
 // The names `toks` declares `const` outside every brace; `const fn` declares a function.
-fn const_names(src: &[u8], toks: &[Token]) -> Buf<String> with Alloc, Panic {
-    let out: Buf<String> = Buf::new();
+fn const_names(src: &[u8], toks: &[Token]) -> HashSet<String> with Alloc, Panic {
+    let out: HashSet<String> = HashSet::new();
     let depth = 0u32;
     for i in 0..toks.len() {
         let t = toks[i];
@@ -108,10 +111,12 @@ fn const_names(src: &[u8], toks: &[Token]) -> Buf<String> with Alloc, Panic {
                 }
             },
             Ident => {
-                if depth == 0 && &src[t.lo..t.hi] == b"const" && i + 1 < toks.len() {
+                if depth == 0 && &src[t.lo..hi(src, t)] == b"const" && i + 1 < toks.len() {
                     let n = toks[i + 1];
                     if let Ident = n.tok {
-                        if &src[n.lo..n.hi] != b"fn" { out.push(name_of(src, n)) }
+                        if &src[n.lo..hi(src, n)] != b"fn" {
+                            out.insert(name_of(src, n));
+                        }
                     }
                 }
             },
@@ -121,15 +126,18 @@ fn const_names(src: &[u8], toks: &[Token]) -> Buf<String> with Alloc, Panic {
     out
 }
 
+// The lexer admits only ASCII names, so their byte length is the exact capacity.
+pub fn owned_name(word: &[u8]) -> String with Alloc, Panic {
+    String::from_utf8_bytes(word).expect("an identifier is ASCII")
+}
+
 // The text of the name token `t` (a label's or hole's without its sigil).
 fn name_of(src: &[u8], t: Token) -> String with Alloc, Panic {
     let from = match t.tok {
         Label | Hole => t.lo + 1,
         _ => t.lo,
     };
-    let s = String::new();
-    s.push_utf8_lossy(&src[from..t.hi]);
-    s
+    owned_name(&src[from..hi(src, t)])
 }
 
 impl Parser {
@@ -144,8 +152,10 @@ impl Parser {
             depth: 0,
             consts,
             comptime: Buf::new(),
-            binds: Buf::new(),
+            binds: HashMap::new(),
             effects: Buf::new(),
+            stmts: Buf::new(),
+            exprs: Buf::new(),
         }
     }
 
@@ -167,11 +177,16 @@ impl Parser {
     }
 
     pub fn hi(&self) -> usize with Panic {
-        self.toks[self.pos].hi
+        hi(self.src, self.toks[self.pos])
+    }
+
+    // The value of the current token, an integer literal.
+    pub fn int(&self) -> u64 with Panic {
+        int_of(self.src, self.toks[self.pos])
     }
 
     pub fn bump(&mut self) with Panic {
-        self.prev_hi = self.toks[self.pos].hi;
+        self.prev_hi = self.hi();
         if self.pos + 1 < self.toks.len() { self.pos += 1 }
     }
 
@@ -214,7 +229,7 @@ impl Parser {
     // Appends how parse errors name the current token (`Display for Tok` in src/syntax/lex.rs).
     pub fn push_tok(&self, m: &mut String) with Alloc, Panic {
         let t = self.toks[self.pos];
-        let text = &self.src[t.lo..t.hi];
+        let text = &self.src[t.lo..hi(self.src, t)];
         match t.tok {
             Ident => {
                 m.push('`');
@@ -231,16 +246,16 @@ impl Parser {
                 m.push_str("byte string ");
                 m.push_utf8_lossy(text)
             },
-            IntNum(n) => {
+            IntNum => {
                 m.push_str("integer ");
-                m.push_fmt(&n)
+                m.push_fmt(&int_of(self.src, t))
             },
-            IntLit(u, s) => {
+            IntLit(s) => {
                 m.push_str("integer ");
-                m.push_fmt(&u);
+                m.push_fmt(&int_of(self.src, t));
                 if let Some(s) = s { m.push_str(s.name()) }
             },
-            CharLit(_) => {
+            CharLit => {
                 m.push_str("character ");
                 m.push_utf8_lossy(text)
             },
@@ -286,9 +301,12 @@ impl Parser {
     pub fn text_at(&self, i: usize) -> &[u8] with Panic {
         let t = self.toks[i];
         let Ident = t.tok else { return b"" };
-        let w = &self.src[t.lo..t.hi];
-        for b in &self.binds { if b.name.as_bytes() == w { return b.core.as_bytes() } };
-        w
+        let w = &self.src[t.lo..hi(self.src, t)];
+        if self.binds.is_empty() { return w };
+        match self.binds.get_view(w) {
+            Some(core) => core.as_bytes(),
+            None => w,
+        }
     }
 
     // The current token's text if it is an identifier, else empty.
@@ -353,8 +371,7 @@ impl Parser {
     // An identifier, consumed (its `text_at`); `requires` and `uninit` are keywords.
     pub fn ident(&mut self) -> String with Alloc, Panic, Diag {
         let Ident = self.peek() else { self.expected("identifier") };
-        let s = String::new();
-        s.push_utf8_lossy(self.word());
+        let s = owned_name(self.word());
         if s.eq_str("requires") || s.eq_str("uninit") {
             let m = String::from_str("`");
             m.push_string(&s);
@@ -394,8 +411,7 @@ impl Parser {
 
     // Whether the file declares a `const` named `n`.
     pub fn is_const(&self, n: &[u8]) -> Bool {
-        for c in &self.consts { if c.as_bytes() == n { return true } };
-        false
+        !self.consts.is_empty() && self.consts.contains_view(n)
     }
 
     // An attribute name (`what`: `struct`, `handler`, `bound`), which `once` then holds to one

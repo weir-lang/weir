@@ -40,7 +40,7 @@ impl Ord for Prec = DeriveOrd;
 fn prec(e: &Expr) -> Prec {
     match e {
         Expr::Assign(_, _) => Assign,
-        Expr::OnAbort(_, _) | Expr::Return(_) | Expr::Break(_, _) | Expr::Continue(_) => Guard,
+        Expr::OnAbort(_) | Expr::Return(_) | Expr::Break(_, _) | Expr::Continue(_) => Guard,
         // The written type extends to the right, as a `return`'s operand does.
         Expr::Hole(_, Some(_)) => Guard,
         // A `{` after `new[c] V` would read as its fields: an `if` condition or `match`
@@ -96,15 +96,15 @@ pub fn block(out: &mut Buf<u8>, b: &Block, indent: usize) with Alloc, Panic {
     for s in &b.stmts {
         newline(out, indent + 1);
         match s {
-            Stmt::Let(name, t, init) => {
+            Stmt::Let(l) => {
                 out.extend_from_str("let ");
-                put(out, name);
-                if let Some(t) = t {
+                put(out, &l.name);
+                if let Some(t) = &l.ty {
                     out.extend_from_str(": ");
                     ty(out, t);
                 };
                 out.extend_from_str(" = ");
-                expr_at(out, init, indent + 1, Guard);
+                expr_at(out, &l.init, indent + 1, Guard);
                 out.push(b';');
             },
             Stmt::Expr(e) => {
@@ -280,11 +280,11 @@ fn expr_inner(out: &mut Buf<u8>, e: &Expr, indent: usize) with Alloc, Panic {
                 ty(out, t);
             };
         },
-        Expr::StructLit(n, targs, fs) => {
-            put(out, n);
-            type_args(out, targs);
+        Expr::StructLit(s) => {
+            put(out, &s.name);
+            type_args(out, &s.targs);
             out.push(b' ');
-            field_inits(out, fs, indent);
+            field_inits(out, &s.fields, indent);
         },
         Expr::New(n) => {
             out.extend_from_str("new[");
@@ -340,22 +340,22 @@ fn expr_inner(out: &mut Buf<u8>, e: &Expr, indent: usize) with Alloc, Panic {
             exprs(out, es, indent);
             out.push(b']');
         },
-        Expr::Perform(cap, op, es) => {
-            put(out, cap);
+        Expr::Perform(f) => {
+            put(out, &f.cap);
             out.push(b'.');
-            put(out, op);
-            args(out, es, indent);
+            put(out, &f.op);
+            args(out, &f.args, indent);
         },
-        Expr::If(c, t, f) => {
+        Expr::If(i) => {
             out.extend_from_str("if ");
-            before_block(out, c, indent);
+            before_block(out, &i.cond, indent);
             out.push(b' ');
-            block(out, t, indent);
+            block(out, &i.then, indent);
             out.extend_from_str(" else ");
-            if let Some(elif) = else_if(f) {
+            if let Some(elif) = else_if(&i.otherwise) {
                 expr_inner(out, elif, indent)
             } else {
-                block(out, f, indent)
+                block(out, &i.otherwise, indent)
             };
         },
         Expr::With(w) => {
@@ -367,23 +367,23 @@ fn expr_inner(out: &mut Buf<u8>, e: &Expr, indent: usize) with Alloc, Panic {
             if 0 < w.args.len() { args(out, &w.args, indent) };
             headed_block(out, " ", &w.body, indent);
         },
-        Expr::Activate(region, body) => {
-            word_name(out, "with ", region);
-            headed_block(out, " ", body, indent);
+        Expr::Activate(a) => {
+            word_name(out, "with ", &a.region);
+            headed_block(out, " ", &a.body, indent);
         },
         Expr::Discard(x) => word_name(out, "discard ", x),
         Expr::Forget(x) => word_name(out, "forget ", x),
-        Expr::Destroy(caps, var) => {
+        Expr::Destroy(d) => {
             out.extend_from_str("destroy");
-            if let Some(cs) = caps { cap_args(out, cs, true) };
+            if let Some(cs) = &d.caps { cap_args(out, cs, true) };
             out.push(b' ');
-            put(out, var);
+            put(out, &d.var);
         },
         Expr::Event(x) => call_like(out, "event", x, indent),
-        Expr::Loop(l, b) => {
+        Expr::Loop(l) => {
             out.extend_from_str("loop ");
-            label(out, l);
-            block(out, b, indent);
+            label(out, &l.label);
+            block(out, &l.body, indent);
         },
         Expr::For(f) => {
             out.extend_from_str("for ");
@@ -397,43 +397,43 @@ fn expr_inner(out: &mut Buf<u8>, e: &Expr, indent: usize) with Alloc, Panic {
         },
         Expr::Block(b) => block(out, b, indent),
         Expr::Shield(b) => headed_block(out, "shield ", b, indent),
-        Expr::Within(bound, b) => {
+        Expr::Within(w) => {
             out.extend_from_str("within ");
-            bound_expr(out, bound);
-            headed_block(out, " ", b, indent);
+            bound_expr(out, &w.bound);
+            headed_block(out, " ", &w.body, indent);
         },
         Expr::Unsafe(b) => headed_block(out, "unsafe ", b, indent),
-        Expr::Par(cap, var, n, body) => {
+        Expr::Par(f) => {
             out.extend_from_str("par[");
-            put(out, cap);
+            put(out, &f.cap);
             out.extend_from_str("] ");
-            put(out, var);
+            put(out, &f.var);
             out.extend_from_str(" in 0..");
-            before_block(out, n, indent);
-            headed_block(out, " ", body, indent);
+            before_block(out, &f.n, indent);
+            headed_block(out, " ", &f.body, indent);
         },
-        Expr::OnAbort(x, g) => {
+        Expr::OnAbort(a) => {
             // An exit's operand would swallow the guard: `return e on_abort g` guards `e`.
-            if exit_with_value(x) {
+            if exit_with_value(&a.body) {
                 out.push(b'(');
-                expr_at(out, x, indent, Assign);
+                expr_at(out, &a.body, indent, Assign);
                 out.push(b')');
             } else {
-                expr_at(out, x, indent, Guard);
+                expr_at(out, &a.body, indent, Guard);
             };
             out.extend_from_str(" on_abort ");
-            match g {
+            match &a.guard {
                 Guard::Block(b) => block(out, b, indent),
                 Guard::Canonical(n) => put(out, n),
             };
         },
-        Expr::Dyn(cap, m, holds, closure) => {
+        Expr::Dyn(d) => {
             out.extend_from_str("dyn[");
-            cap_arg(out, cap);
+            cap_arg(out, &d.cap);
             out.extend_from_str("] ");
-            if let Mutability::Mut = m { out.extend_from_str("mut ") };
-            if *holds { out.extend_from_str("& ") };
-            expr_inner(out, closure, indent);
+            if let Mutability::Mut = d.mutability { out.extend_from_str("mut ") };
+            if d.holds { out.extend_from_str("& ") };
+            expr_inner(out, &d.closure, indent);
         },
         Expr::Closure(c) => closure(out, c, indent),
         Expr::Binary(op, l, r) => {
@@ -512,10 +512,10 @@ fn expr_inner(out: &mut Buf<u8>, e: &Expr, indent: usize) with Alloc, Panic {
             cap_args(out, &w.caps, false);
             headed_block(out, " ", &w.body, indent);
         },
-        Expr::FieldLoop(var, domain, body) => {
-            word_name(out, "comptime for ", var);
+        Expr::FieldLoop(l) => {
+            word_name(out, "comptime for ", &l.var);
             out.extend_from_str(" in ");
-            match domain {
+            match &l.domain {
                 LoopDomain::Variants(t) => {
                     out.extend_from_str("variants<");
                     ty(out, t);
@@ -531,7 +531,7 @@ fn expr_inner(out: &mut Buf<u8>, e: &Expr, indent: usize) with Alloc, Panic {
                     out.extend_from_str(".fields()");
                 },
             };
-            headed_block(out, " ", body, indent);
+            headed_block(out, " ", &l.body, indent);
         },
         Expr::ReflectField(b, f) => {
             expr_at(out, b, indent, Postfix);
@@ -560,8 +560,8 @@ fn expr_inner(out: &mut Buf<u8>, e: &Expr, indent: usize) with Alloc, Panic {
             put(out, v);
             out.extend_from_str("] {}");
         },
-        Expr::ReflectLit(domain, field, value) => {
-            match domain {
+        Expr::ReflectLit(l) => {
+            match &l.domain {
                 LoopDomain::Fields(t) => {
                     match &**t {
                         // The struct named without its home.
@@ -580,13 +580,13 @@ fn expr_inner(out: &mut Buf<u8>, e: &Expr, indent: usize) with Alloc, Panic {
                 },
             };
             out.extend_from_str(" { [");
-            put(out, field);
+            put(out, &l.field);
             out.extend_from_str("]: ");
             // The parser makes the field expression a block's tail; a block an edit gave
             // statements prints as a block expression.
-            match &value.tail {
-                Some(tail) if value.stmts.len() == 0 => expr_at(out, tail, indent, Assign),
-                _ => block(out, value, indent),
+            match &l.value.tail {
+                Some(tail) if l.value.stmts.len() == 0 => expr_at(out, tail, indent, Assign),
+                _ => block(out, &l.value, indent),
             };
             out.extend_from_str(" }");
         },
@@ -605,7 +605,7 @@ fn else_if(b: &Block) -> Option<&Expr> {
     if 0 < b.stmts.len() { return None };
     let Some(t) = &b.tail else { return None };
     match &**t {
-        Expr::If(_, _, _) => Some(&**t),
+        Expr::If(_) => Some(&**t),
         _ => None,
     }
 }

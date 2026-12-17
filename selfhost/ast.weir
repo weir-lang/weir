@@ -523,9 +523,16 @@ pub struct Block {
     pub tail: Option<Box<Expr>>,
 }
 
+// `let name: ty = init;`.
+pub struct LetStmt {
+    pub name: String,
+    pub ty: Option<Box<Ty>>,
+    pub init: Expr,
+}
+
+// A statement: a `let`, boxed so that a statement is an expression's size.
 pub enum Stmt {
-    // `let name: ty = init;`.
-    Let(String, Option<Box<Ty>>, Expr),
+    Let(Box<LetStmt>),
     Expr(Expr),
 }
 
@@ -658,9 +665,91 @@ pub struct VariantMatch {
     pub otherwise: Option<Box<Expr>>,
 }
 
-// An expression (`ExprKind` of src/syntax/ast.rs). A form that holds more than a few names and
-// lists is boxed, as a type written inside an expression is, so that every expression pays for
-// the common forms' size, 96 bytes, and not for a closure's.
+// `if cond { then } else { otherwise }`.
+pub struct IfExpr {
+    pub cond: Expr,
+    pub then: Block,
+    pub otherwise: Block,
+}
+
+// `cap.op(args)`.
+pub struct PerformExpr {
+    pub cap: String,
+    pub op: String,
+    pub args: Buf<Expr>,
+}
+
+// `Name<targs> { fields }`.
+pub struct StructLitExpr {
+    pub name: String,
+    pub targs: Buf<Ty>,
+    pub fields: Buf<FieldInit>,
+}
+
+// `loop 'label { body }`.
+pub struct LoopExpr {
+    pub label: Option<String>,
+    pub body: Block,
+}
+
+// `par[cap] var in 0..n { body }`.
+pub struct ParExpr {
+    pub cap: String,
+    pub var: String,
+    pub n: Expr,
+    pub body: Block,
+}
+
+// `comptime for var in domain { body }`.
+pub struct FieldLoopExpr {
+    pub var: String,
+    pub domain: LoopDomain,
+    pub body: Block,
+}
+
+// `T { [field]: value }`, the value a block's tail.
+pub struct ReflectLitExpr {
+    pub domain: LoopDomain,
+    pub field: String,
+    pub value: Block,
+}
+
+// `with region { body }`: an owner's activation.
+pub struct ActivateExpr {
+    pub region: String,
+    pub body: Block,
+}
+
+// `destroy[caps] var`.
+pub struct DestroyExpr {
+    pub caps: Option<Buf<CapArg>>,
+    pub var: String,
+}
+
+// `dyn[cap] [mut] [&] closure`; `holds`: marked `&`.
+pub struct DynExpr {
+    pub cap: CapArg,
+    pub mutability: Mutability,
+    pub holds: Bool,
+    pub closure: Expr,
+}
+
+// `within bound { body }`.
+pub struct WithinExpr {
+    pub bound: BoundExpr,
+    pub body: Block,
+}
+
+// `body on_abort guard`.
+pub struct OnAbortExpr {
+    pub body: Expr,
+    pub guard: Guard,
+}
+
+// An expression (`ExprKind` of src/syntax/ast.rs). A form whose operands pass 40 bytes is boxed
+// whole, as a type written inside an expression is, so that every expression pays for the common
+// forms' size, 48 bytes, and not for an `if`'s or a closure's. A boxed form holds its operand
+// expression in its box: boxing `if`, `par`, `dyn` and `on_abort` allocates nothing more.
 pub enum Expr {
     Unit,
     Int(Int),
@@ -670,7 +759,7 @@ pub enum Expr {
     Str(Buf<u8>),
     ByteStr(Buf<u8>),
     Var(String),
-    StructLit(String, Buf<Ty>, Buf<FieldInit>),
+    StructLit(Box<StructLitExpr>),
     New(Box<NewExpr>),
     ArrayLit(Buf<Expr>),
     Field(Box<Expr>, String),
@@ -679,29 +768,28 @@ pub enum Expr {
     Assign(Box<Expr>, Box<Expr>),
     Call(Box<Call>),
     // `cap.op(args)`.
-    Perform(String, String, Buf<Expr>),
-    If(Box<Expr>, Block, Block),
+    Perform(Box<PerformExpr>),
+    If(Box<IfExpr>),
     With(Box<WithExpr>),
-    Activate(String, Block),
+    Activate(Box<ActivateExpr>),
     Discard(String),
     Forget(String),
-    Destroy(Option<Buf<CapArg>>, String),
+    Destroy(Box<DestroyExpr>),
     Event(Box<Expr>),
-    Loop(Option<String>, Block),
+    Loop(Box<LoopExpr>),
     For(Box<ForExpr>),
     Block(Block),
     Shield(Block),
-    Within(BoundExpr, Block),
+    Within(Box<WithinExpr>),
     Unsafe(Block),
-    OnAbort(Box<Expr>, Guard),
+    OnAbort(Box<OnAbortExpr>),
     Closure(Box<Closure>),
-    Dyn(CapArg, Mutability, Bool, Box<Expr>),
+    Dyn(Box<DynExpr>),
     Binary(BinOp, Box<Expr>, Box<Expr>),
     Resume(String, Box<Expr>),
     Cancel(String),
     Abort(Box<Expr>),
-    // `par cap(var in n) { body }`.
-    Par(String, String, Box<Expr>, Block),
+    Par(Box<ParExpr>),
     Match(MatchMode, Box<Expr>, Buf<MatchArm>),
     Return(Option<Box<Expr>>),
     Break(Option<String>, Option<Box<Expr>>),
@@ -713,11 +801,11 @@ pub enum Expr {
     Uninit,
     Const(String),
     WithCanon(Box<WithCanon>),
-    FieldLoop(String, LoopDomain, Block),
+    FieldLoop(Box<FieldLoopExpr>),
     ReflectField(Box<Expr>, String),
     Reflect(ReflectQuery),
     VariantMatch(Box<VariantMatch>),
-    ReflectLit(LoopDomain, String, Block),
+    ReflectLit(Box<ReflectLitExpr>),
     // `[v] {}`: the variant the binder `v` stands for, which has no payload field.
     VariantLit(String),
     ReflectMatch(Box<VariantMatch>),

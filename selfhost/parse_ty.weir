@@ -7,7 +7,7 @@ use ast::{Kind, Destr, Edges, BoundExpr, BoundTerm, GroundSpec, BoundRowAtom, Ty
 use ast::{Len, RegionClass, TypeParam, TypeBoundDecl, ReflectBound, CanonBound, Param, CapParam};
 use ast::{BoundDecl, OpKind, Inside, BoundAttr, BoundOptIn, CapArg, Require, FactTerm, FactRange};
 use ast::{OriginPath, BoundNames, Count, FactOp, Lane, ParamSort, RegionCap};
-use parse::{Parser, Diag, reject, once, comma_list, opt_list};
+use parse::{Parser, Diag, reject, once, comma_list, opt_list, owned_name};
 use token::{Sym, Tok, IntTy, FloatTy, Ident, IntNum, IntLit, StrLit, CharLit, FloatLit, Punct};
 use token::{Eof};
 
@@ -247,8 +247,7 @@ fn ty_inner(p: &mut Parser) -> Ty with Alloc, Panic, Diag {
         let n = if w == b"requires" || w == b"uninit" {
             p.ident()
         } else {
-            let n = String::new();
-            n.push_utf8_lossy(w);
+            let n = owned_name(w);
             p.bump();
             n
         };
@@ -435,13 +434,8 @@ fn ty_word(p: &Parser, w: &[u8]) -> Option<TyWord> with Panic {
 // A length written in a type: an integer literal, or a `const`'s name (W-Const clause 3).
 fn len_lit_or_const(p: &mut Parser, what: Str) -> Len with Alloc, Panic, Diag {
     let len = match p.peek() {
-        IntNum(n) if 0 <= n => Len::Lit(n.wrap::<u64>()),
-        IntLit(n, None) => Len::Lit(n),
-        Ident => {
-            let c = String::new();
-            c.push_utf8_lossy(p.word());
-            Len::Const(c)
-        },
+        IntNum | IntLit(None) => Len::Lit(p.int()),
+        Ident => Len::Const(owned_name(p.word())),
         _ => p.expected(what),
     };
     p.bump();
@@ -702,7 +696,7 @@ pub fn has_expr_type_args(p: &Parser, bare_variant_ok: Bool) -> Bool with Panic 
             },
             // No type writes a literal outside `[…]` (`Simd[4] T`, `Array[n] T`): one here is an
             // operand of a comparison (`x < 7, f: y > { … }`).
-            IntNum(_) | IntLit(_, _) | FloatLit(_) | CharLit(_) | StrLit => {
+            IntNum | IntLit(_) | FloatLit(_) | CharLit | StrLit => {
                 if nest == 0 && brace_depth == 0 { return false }
             },
             Eof => return false,
@@ -971,7 +965,7 @@ fn norm(negative: Bool, mag: u64) -> (Bool, u64) {
 fn fact_term(p: &mut Parser) -> FactTerm with Alloc, Panic, Diag {
     let negative = p.eat_sym(Sym::Minus);
     let is_int = match p.peek() {
-        IntNum(_) | IntLit(_, _) => true,
+        IntNum | IntLit(_) => true,
         _ => false,
     };
     if is_int {
@@ -1006,10 +1000,7 @@ fn fact_term(p: &mut Parser) -> FactTerm with Alloc, Panic, Diag {
 // An integer literal's value as a sign and a magnitude; a suffix is accepted and ignored.
 fn int_lit(p: &mut Parser) -> (Bool, u64) with Alloc, Panic, Diag {
     let n = match p.peek() {
-        IntNum(n) => {
-            if n < 0 { (true, (0 -% n).wrap::<u64>()) } else { (false, n.wrap::<u64>()) }
-        },
-        IntLit(n, _) => (false, n),
+        IntNum | IntLit(_) => (false, p.int()),
         _ => p.expected("integer"),
     };
     p.bump();

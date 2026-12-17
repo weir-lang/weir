@@ -4,12 +4,14 @@ use std::buf::{Buf};
 use std::string::{String};
 use ast::{Block, Stmt, Expr, CapParam, Mutability, Guard, Moved, FieldInit, VariantPat, MatchArm};
 use ast::{LoopDomain, Call, NewExpr, WithExpr, WithCanon, ForExpr, Closure, VariantMatch, BinOp};
-use ast::{MatchMode, NewInit, ReflectQuery, Ty, CapArg};
-use parse::{Parser, Binder, Diag, reject, comma_list, opt_list};
+use ast::{MatchMode, NewInit, ReflectQuery, Ty, IfExpr, PerformExpr, StructLitExpr, LoopExpr};
+use ast::{ParExpr, FieldLoopExpr, ReflectLitExpr, ActivateExpr, DestroyExpr, DynExpr, WithinExpr};
+use ast::{OnAbortExpr, LetStmt, CapArg};
+use parse::{Parser, Binder, Diag, reject, comma_list, opt_list, owned_name};
 use parse_ty::{ty, type_args, has_expr_type_args, cap_arg, cap_param, param, region_binders};
 use parse_ty::{bound_expr};
 use token::{Sym, Token};
-use lex::{str_value, byte_str_value, float_digits};
+use lex::{int_of, char_of, str_value, byte_str_value, float_digits};
 use token::{Ident, StrLit, ByteStr, IntNum, IntLit, CharLit, FloatLit, Punct, Label, Hole, Eof};
 
 // `item` one nesting level down (`nested`).
@@ -32,7 +34,7 @@ pub fn block(p: &mut Parser) -> Block with Alloc, Panic, Diag {
 
 fn block_inner(p: &mut Parser) -> Block with Alloc, Panic, Diag {
     p.expect_sym(Sym::LBrace);
-    let stmts: Buf<Stmt> = Buf::new();
+    let mark = p.stmts.len();
     let tail: Option<Box<Expr>> = None;
     loop {
         if p.eat_sym(Sym::RBrace) { break };
@@ -42,19 +44,33 @@ fn block_inner(p: &mut Parser) -> Block with Alloc, Panic, Diag {
             p.expect_sym(Sym::Assign);
             let init = expr(p);
             p.expect_sym(Sym::Semi);
-            stmts.push(Stmt::Let(name, t, init));
+            p.stmts.push(Stmt::Let(new LetStmt { name, ty: t, init }));
             continue
         };
         let e = assign_expr(p);
         if p.eat_sym(Sym::Semi) {
-            stmts.push(Stmt::Expr(e))
+            p.stmts.push(Stmt::Expr(e))
         } else {
             p.expect_sym(Sym::RBrace);
             tail = Some(Box::new(e));
             break
         }
     };
-    Block { stmts, tail }
+    Block { stmts: p.stmts.split_off_checked(mark), tail }
+}
+
+// `open expr, … close` (`comma_list` over `expr`), its elements on `p.exprs` until the list
+// ends.
+fn expr_list(p: &mut Parser, open: Sym, close: Sym) -> Buf<Expr> with Alloc, Panic, Diag {
+    p.expect_sym(open);
+    let mark = p.exprs.len();
+    while !p.is_sym(close) {
+        let e = expr(p);
+        p.exprs.push(e);
+        if !p.eat_sym(Sym::Comma) { break }
+    };
+    p.expect_sym(close);
+    p.exprs.split_off_checked(mark)
 }
 
 // An expression (`expr`).
@@ -77,7 +93,7 @@ fn expr_inner(p: &mut Parser) -> Expr with Alloc, Panic, Diag {
         p.descend();
         levels += 1;
         let g = guard(p);
-        e = Expr::OnAbort(Box::new(e), g);
+        e = Expr::OnAbort(new OnAbortExpr { body: e, guard: g });
     };
     p.depth -= levels;
     e
@@ -221,7 +237,7 @@ fn with_rest(p: &mut Parser) -> Expr with Alloc, Panic, Diag {
     // `with r { … }`: activation of region owner `r`.
     if p.is_sym_at(1, Sym::LBrace) {
         let region = p.ident();
-        return Expr::Activate(region, block(p))
+        return Expr::Activate(new ActivateExpr { region, body: block(p) })
     };
     let cap = p.ident();
     p.expect_sym(Sym::Assign);
@@ -235,13 +251,17 @@ fn with_rest(p: &mut Parser) -> Expr with Alloc, Panic, Diag {
     let handler = p.ident();
     let targs = type_args(p);
     let caps = opt_list(p, Sym::LBracket, Sym::RBracket, cap_arg);
-    let args = opt_list(p, Sym::LParen, Sym::RParen, expr);
+    let args = if p.is_sym(Sym::LParen) {
+        expr_list(p, Sym::LParen, Sym::RParen)
+    } else {
+        Buf::new()
+    };
     Expr::With(new WithExpr { cap, handler, targs, caps, args, body: block(p) })
 }
 
 fn primary(p: &mut Parser) -> Expr with Alloc, Panic, Diag {
     let s = match p.peek() {
-        IntNum(_) | IntLit(_, _) | FloatLit(_) | CharLit(_) | StrLit | ByteStr => {
+        IntNum | IntLit(_) | FloatLit(_) | CharLit | StrLit | ByteStr => {
             let t = p.take();
             return literal(p.src, t)
         },
@@ -272,7 +292,7 @@ fn primary(p: &mut Parser) -> Expr with Alloc, Panic, Diag {
                 && p.is_sym_at(2, Sym::RBracket)
                 && p.is_sym_at(3, Sym::LBrace)
                 && (p.is_sym_at(4, Sym::LBracket) || p.is_sym_at(4, Sym::RBrace))) {
-                return Expr::ArrayLit(comma_list(p, Sym::LBracket, Sym::RBracket, expr))
+                return Expr::ArrayLit(expr_list(p, Sym::LBracket, Sym::RBracket))
             };
             p.bump();
             let v = p.ident();
@@ -293,10 +313,10 @@ fn primary(p: &mut Parser) -> Expr with Alloc, Panic, Diag {
 // text is decoded here, into the tree.
 fn literal(src: &[u8], t: Token) -> Expr with Alloc, Panic {
     match t.tok {
-        IntNum(n) => Expr::Int(n),
-        IntLit(n, s) => Expr::IntLit(n, s),
+        IntNum => Expr::Int(int_of(src, t).wrap::<Int>()),
+        IntLit(s) => Expr::IntLit(int_of(src, t), s),
         FloatLit(s) => Expr::FloatLit(float_digits(src, t, s), s),
-        CharLit(c) => Expr::Char(c),
+        CharLit => Expr::Char(char_of(src, t)),
         StrLit => Expr::Str(str_value(src, t)),
         ByteStr => Expr::ByteStr(byte_str_value(src, t)),
         Ident | Punct(_) | Label | Hole | Eof => Expr::Unit,
@@ -408,8 +428,7 @@ fn keyword(p: &Parser, w: &[u8]) -> Option<Keyword> with Panic {
 fn word_expr(p: &mut Parser) -> Expr with Alloc, Panic, Diag {
     let w = p.word();
     let Some(k) = keyword(p, w) else {
-        let id = String::new();
-        id.push_utf8_lossy(w);
+        let id = owned_name(w);
         p.bump();
         return name_expr(p, id)
     };
@@ -440,12 +459,12 @@ fn word_expr(p: &mut Parser) -> Expr with Alloc, Panic, Diag {
             } else {
                 None
             };
-            Expr::Destroy(caps, p.ident())
+            Expr::Destroy(new DestroyExpr { caps, var: p.ident() })
         },
         Keyword::Event => Expr::Event(Box::new(paren_expr(p))),
         Keyword::Loop => {
             let label = opt_label(p);
-            Expr::Loop(label, block(p))
+            Expr::Loop(new LoopExpr { label, body: block(p) })
         },
         Keyword::For => for_rest(p),
         Keyword::Return => Expr::Return(exit_operand(p)),
@@ -457,7 +476,7 @@ fn word_expr(p: &mut Parser) -> Expr with Alloc, Panic, Diag {
         Keyword::Shield => Expr::Shield(block(p)),
         Keyword::Within => {
             let b = bound_expr(p);
-            Expr::Within(b, block(p))
+            Expr::Within(new WithinExpr { bound: b, body: block(p) })
         },
         Keyword::Unsafe => Expr::Unsafe(block(p)),
         Keyword::Par => par_rest(p),
@@ -470,7 +489,7 @@ fn word_expr(p: &mut Parser) -> Expr with Alloc, Panic, Diag {
         Keyword::Dyn => {
             let (cap, mutability, holds) = dyn_prefix(p);
             let closure = dyn_operand(p);
-            Expr::Dyn(cap, mutability, holds, Box::new(closure))
+            Expr::Dyn(new DynExpr { cap, mutability, holds, closure })
         },
         Keyword::New => new_rest(p),
         Keyword::Match => match_rest(p),
@@ -517,15 +536,15 @@ fn par_rest(p: &mut Parser) -> Expr with Alloc, Panic, Diag {
     let var = p.ident();
     p.expect_kw(b"in");
     let zero = match p.peek() {
-        IntNum(n) => n == 0,
+        IntNum => p.int() == 0,
         _ => false,
     };
     if !p.eat(zero) { p.expected("`0` (a `par` range starts at 0)") };
     p.expect_sym(Sym::Dot);
     p.expect_sym(Sym::Dot);
-    let n = Box::new(nested(p, cmp));
+    let n = nested(p, cmp);
     let body = block(p);
-    Expr::Par(cap, var, n, body)
+    Expr::Par(new ParExpr { cap, var, n, body })
 }
 
 // `[c] Name<targs> { … }`, `( … )` or nothing, or `[c] (e)`, after `new`.
@@ -548,7 +567,7 @@ fn new_rest(p: &mut Parser) -> Expr with Alloc, Panic, Diag {
     let init = if p.is_sym(Sym::LBrace) {
         NewInit::Struct(field_inits(p))
     } else if p.is_sym(Sym::LParen) {
-        NewInit::Variant(Some(comma_list(p, Sym::LParen, Sym::RParen, expr)))
+        NewInit::Variant(Some(expr_list(p, Sym::LParen, Sym::RParen)))
     } else {
         NewInit::Variant(None)
     };
@@ -567,18 +586,21 @@ fn name_expr(p: &mut Parser, id: String) -> Expr with Alloc, Panic, Diag {
     if upper && p.is_sym(Sym::LBrace) && p.is_sym_at(1, Sym::LBracket) {
         return reflect_lit_rest(p, LoopDomain::Fields(new Ty::Named(id, None, targs)))
     };
-    if upper && p.is_sym(Sym::LBrace) { return Expr::StructLit(id, targs, field_inits(p)) };
+    if upper && p.is_sym(Sym::LBrace) {
+        return Expr::StructLit(new StructLitExpr { name: id, targs, fields: field_inits(p) })
+    };
     if targs.len() == 0 && p.is_sym(Sym::Dot) && p.is_ident_at(1) && p.is_sym_at(2, Sym::LParen) {
         p.bump();
         let op = p.ident();
-        return Expr::Perform(id, op, comma_list(p, Sym::LParen, Sym::RParen, expr))
+        let args = expr_list(p, Sym::LParen, Sym::RParen);
+        return Expr::Perform(new PerformExpr { cap: id, op, args })
     };
     if p.is_sym(Sym::LBracket) || p.is_sym(Sym::LParen) || 0 < targs.len() {
         let caps = opt_list(p, Sym::LBracket, Sym::RBracket, cap_arg);
         let args = if 0 < targs.len() && caps.len() == 0 && !p.is_sym(Sym::LParen) {
             Buf::new()
         } else {
-            comma_list(p, Sym::LParen, Sym::RParen, expr)
+            expr_list(p, Sym::LParen, Sym::RParen)
         };
         return Expr::Call(new Call { callee: id, targs, caps, args })
     };
@@ -602,7 +624,7 @@ fn if_chain(p: &mut Parser) -> Expr with Alloc, Panic, Diag {
         p.expect_kw(b"else");
         if !p.is_kw(b"if") {
             let els = block(p);
-            break Expr::If(Box::new(cond), then, els)
+            break Expr::If(new IfExpr { cond, then, otherwise: els })
         };
         arms.push(IfArm { cond, then });
         p.descend();
@@ -613,7 +635,8 @@ fn if_chain(p: &mut Parser) -> Expr with Alloc, Panic, Diag {
     let e = last;
     while let Some(arm) = arms.pop() {
         let IfArm { cond, then } = arm;
-        e = Expr::If(Box::new(cond), then, Block { stmts: Buf::new(), tail: Some(Box::new(e)) });
+        let otherwise = Block { stmts: Buf::new(), tail: Some(Box::new(e)) };
+        e = Expr::If(new IfExpr { cond, then, otherwise });
     };
     e
 }
@@ -762,7 +785,8 @@ fn reflect_lit_rest(p: &mut Parser, domain: LoopDomain) -> Expr with Alloc, Pani
     p.comptime.pop();
     p.eat_sym(Sym::Comma);
     p.expect_sym(Sym::RBrace);
-    Expr::ReflectLit(domain, field, Block { stmts: Buf::new(), tail: Some(Box::new(e)) })
+    let value = Block { stmts: Buf::new(), tail: Some(Box::new(e)) };
+    Expr::ReflectLit(new ReflectLitExpr { domain, field, value })
 }
 
 // `for x in variants<T>() | fields<T>() | v.fields() { … }` after `comptime`.
@@ -795,7 +819,7 @@ fn field_loop_rest(p: &mut Parser) -> Expr with Alloc, Panic, Diag {
     p.comptime.push(Binder { name: var.clone(), field });
     let body = block(p);
     p.comptime.pop();
-    Expr::FieldLoop(var, domain, body)
+    Expr::FieldLoop(new FieldLoopExpr { var, domain, body })
 }
 
 // `['l] x in lo..hi { … }` (or `..=`) after `for`: a counted loop.

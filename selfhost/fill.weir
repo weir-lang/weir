@@ -86,16 +86,67 @@ fn type_names(tps: &Buf<TypeParam>) -> Buf<String> with Alloc {
     out
 }
 
-// Whether `t`, filled under `tps` with unwritten homes `dflt`, mentions region `r`.
-fn mentions(cx: &Homes, t: &Ty, tps: &Buf<String>, dflt: &[u8], r: &[u8]) -> Bool with
-    Alloc,
-    Panic,
-{
-    let c = t.clone();
-    let c = fill(cx, c, tps, dflt);
-    let regions: Buf<String> = Buf::new();
-    ty_regions(&c, &mut regions);
-    has(&regions, r)
+// Whether `t`, filled under `tps` with unwritten homes `dflt`, mentions region `r`: whether
+// `Ty::regions` of `fill`'s result holds it, read off `t` with nothing filled or collected. Each
+// arm follows `fill`'s for the defaults it passes down and `Ty::regions`' for what it reports.
+fn mentions(cx: &Homes, t: &Ty, tps: &Buf<String>, dflt: &[u8], r: &[u8]) -> Bool {
+    match t {
+        Ty::Named(n, h, args) => {
+            // A bare type parameter fills to a `Ty::Param`, which has no region.
+            if h.is_none() && args.len() == 0 && has(tps, n.as_bytes()) { return false };
+            let home_is_r = match h {
+                Some(h) => h.as_bytes() == r,
+                None => dflt == r && has(&cx.homed, n.as_bytes()),
+            };
+            if home_is_r { return true };
+            for a in args { if mentions(cx, a, tps, dflt, r) { return true } };
+            false
+        },
+        Ty::Boxed(x, inner) | Ty::RRef(x, inner) | Ty::Ptr(x, inner) | Ty::Gen(x, inner) | Ty::Rc(_, x, inner) => {
+            x.as_bytes() == r || mentions(cx, inner, tps, x.as_bytes(), r)
+        },
+        Ty::Mutex(inner) => {
+            let owned_payload = match &**inner {
+                Ty::Named(n, None, _) => has(&cx.owned, n.as_bytes()),
+                _ => false,
+            };
+            mentions(cx, inner, tps, if owned_payload { HOME } else { dflt }, r)
+        },
+        Ty::Borrow(_, x, _) | Ty::Atomic(x) | Ty::Cont(x, _) | Ty::Queue(x, _) | Ty::Slots(x, _) | Ty::Slice(x) | Ty::Array(_, x) => mentions(
+            cx,
+            x,
+            tps,
+            dflt,
+            r,
+        ),
+        Ty::Mem(x) => x.as_bytes() == r,
+        Ty::Fn(f) => fn_mentions(cx, f, tps, r),
+        // A box's region is outside the `fn` type's binders.
+        Ty::Dyn(x, _, _, f) => x.as_bytes() == r || fn_mentions(cx, f, tps, r),
+        // What a tracked owner lists lives in its own region, which the owner's type does not name.
+        Ty::Owner(_, b, ts) => {
+            if let Some(b) = b { if b.as_bytes() == r { return true } };
+            if r == HOME { return false };
+            for x in ts { if mentions(cx, x, tps, HOME, r) { return true } };
+            false
+        },
+        _ => false,
+    }
+}
+
+// Whether a `fn` or `dyn` type, filled (`fill_fn`), mentions region `r` outside its own binders.
+fn fn_mentions(cx: &Homes, f: &FnTy, tps: &Buf<String>, r: &[u8]) -> Bool {
+    if has(&f.rparams, r) { return false };
+    for c in &f.caps {
+        let region_is_r = match &c.region {
+            Some(x) => x.as_bytes() == r,
+            None => r == AMBIENT && has(&cx.served, c.effect.as_bytes()),
+        };
+        if region_is_r { return true };
+        for a in &c.effect_args { if mentions(cx, a, tps, AMBIENT, r) { return true } }
+    };
+    for p in &f.params { if mentions(cx, p, tps, AMBIENT, r) { return true } };
+    mentions(cx, &f.ret, tps, AMBIENT, r)
 }
 
 impl Homes {
@@ -347,55 +398,6 @@ fn fill_caps(cx: &Homes, caps: &mut Buf<CapParam>, tps: &Buf<String>) with Alloc
     }
 }
 
-// Pushes `r` unless `skip` holds it.
-fn push_region(out: &mut Buf<String>, r: &String, skip: &Buf<String>) with Alloc {
-    if !has(skip, r.as_bytes()) { out.push(r.clone()) }
-}
-
-// Regions mentioned anywhere in `t` (`Ty::regions`).
-fn ty_regions(t: &Ty, out: &mut Buf<String>) with Alloc, Panic {
-    match t {
-        Ty::Boxed(r, x) | Ty::RRef(r, x) | Ty::Ptr(r, x) | Ty::Gen(r, x) | Ty::Rc(_, r, x) => {
-            out.push(r.clone());
-            ty_regions(x, out)
-        },
-        Ty::Named(_, h, args) => {
-            if let Some(h) = h { out.push(h.clone()) };
-            for a in args { ty_regions(a, out) }
-        },
-        Ty::Borrow(_, x, _) | Ty::Atomic(x) | Ty::Mutex(x) | Ty::Cont(x, _) | Ty::Queue(x, _) | Ty::Slots(x, _) | Ty::Slice(x) | Ty::Array(_, x) => ty_regions(
-            x,
-            out,
-        ),
-        Ty::Mem(r) => out.push(r.clone()),
-        // A `fn` type's binders are its own; a box's region is outside them.
-        Ty::Fn(f) => fn_regions(f, out),
-        Ty::Dyn(r, _, _, f) => {
-            out.push(r.clone());
-            fn_regions(f, out)
-        },
-        Ty::Owner(_, brand, ts) => {
-            if let Some(b) = brand { out.push(b.clone()) };
-            let inner: Buf<String> = Buf::new();
-            for x in ts { ty_regions(x, &mut inner) };
-            for r in &inner { if r.as_bytes() != HOME { out.push(r.clone()) } }
-        },
-        _ => (),
-    }
-}
-
-fn fn_regions(f: &FnTy, out: &mut Buf<String>) with Alloc, Panic {
-    let rps = &f.rparams;
-    let inner: Buf<String> = Buf::new();
-    for c in &f.caps {
-        if let Some(r) = &c.region { push_region(out, r, rps) };
-        for a in &c.effect_args { ty_regions(a, &mut inner) }
-    };
-    for p in &f.params { ty_regions(p, &mut inner) };
-    ty_regions(&f.ret, &mut inner);
-    for r in &inner { push_region(out, r, rps) }
-}
-
 // R-Owner: an owner field takes the region it owns as its brand: a homed struct's, `home`
 // (R-Home clause 15), and a handler's, the instance's `_`, unless the handler is an allocator
 // (`brand_owners`).
@@ -606,66 +608,32 @@ fn fill_canon(cx: &Homes, c: &mut CanonDecl) with Alloc, Panic {
 
 // The written types of the block at `b`, in place.
 //
-// Nothing below allocates but a home's name: a `Buf` is filled element by element where it lies
-// and a box keeps its storage, so a tree in an arena is not built a second time. What is filled
-// through `&mut` is a place this code owns or was lent whole. An expression is not: a walk through
-// `&mut Expr` that recurses with two bindings of one `match` arm, or loops over a binding's
-// `Buf`, is refused (R-ShapeStable: a write through one binding may have changed the variant the
-// other was borrowed from), so `fill_expr` takes each expression out of its place, `expr` fills
-// it by value, moving its boxes and buffers and not their contents, and it is put back.
+// Nothing below allocates but a home's name: every type and expression is filled where it lies,
+// so a tree in an arena is neither built a second time nor written where nothing changes. A form
+// whose children are fields of one boxed struct reaches each through that one binder; a form
+// holding two children in its own payload (`Assign`, `Binary`, `Match`) reaches the second by a
+// `match` of its own, once the first one's writes are over (`walk_expr`): one arm writing through
+// two of its bindings in turn is refused (R-ShapeStable: a write through one binding may have
+// changed the variant the other was borrowed from).
 fn walk_block(cx: &Homes, b: &mut Block, tps: &Buf<String>) with Alloc, Panic {
     for s in &mut b.stmts {
-        let old = replace(s, Stmt::Expr(Expr::Unit));
-        replace(s, match old {
-            Stmt::Let(n, ty, init) => Stmt::Let(n, opt_ty(cx, ty, tps), expr(cx, init, tps)),
-            Stmt::Expr(e) => Stmt::Expr(expr(cx, e, tps)),
-        });
+        match s {
+            Stmt::Let(l) => {
+                if let Some(t) = &mut l.ty { fill_at(cx, &mut **t, tps, AMBIENT) };
+                walk_expr(cx, &mut l.init, tps)
+            },
+            Stmt::Expr(e) => walk_expr(cx, e, tps),
+        }
     };
-    if let Some(t) = &mut b.tail { fill_expr(cx, &mut **t, tps) }
+    if let Some(t) = &mut b.tail { walk_expr(cx, &mut **t, tps) }
 }
 
-fn block(cx: &Homes, b: Block, tps: &Buf<String>) -> Block with Alloc, Panic {
-    walk_block(cx, &mut b, tps);
-    b
+fn exprs(cx: &Homes, es: &mut Buf<Expr>, tps: &Buf<String>) with Alloc, Panic {
+    for e in es { walk_expr(cx, e, tps) }
 }
 
-fn opt_ty(cx: &Homes, t: Option<Box<Ty>>, tps: &Buf<String>) -> Option<Box<Ty>> with Alloc, Panic {
-    if let Some(t) = &mut t { fill_at(cx, &mut **t, tps, AMBIENT) };
-    t
-}
-
-// The expression at `e`, filled: taken out, filled and put back.
-fn fill_expr(cx: &Homes, e: &mut Expr, tps: &Buf<String>) with Alloc, Panic {
-    let old = replace(e, Expr::Unit);
-    replace(e, expr(cx, old, tps));
-}
-
-// The boxed expression `x`, filled in its box.
-fn boxed(cx: &Homes, x: Box<Expr>, tps: &Buf<String>) -> Box<Expr> with Alloc, Panic {
-    fill_expr(cx, &mut *x, tps);
-    x
-}
-
-fn exprs(cx: &Homes, es: Buf<Expr>, tps: &Buf<String>) -> Buf<Expr> with Alloc, Panic {
-    for e in &mut es { fill_expr(cx, e, tps) };
-    es
-}
-
-fn fields(cx: &Homes, fs: Buf<FieldInit>, tps: &Buf<String>) -> Buf<FieldInit> with Alloc, Panic {
-    for f in &mut fs { fill_expr(cx, &mut f.value, tps) };
-    fs
-}
-
-fn tys(cx: &Homes, ts: Buf<Ty>, tps: &Buf<String>) -> Buf<Ty> with Alloc, Panic {
-    fill_tys(cx, &mut ts, tps, AMBIENT);
-    ts
-}
-
-fn guard(cx: &Homes, g: Guard, tps: &Buf<String>) -> Guard with Alloc, Panic {
-    match g {
-        Guard::Block(b) => Guard::Block(block(cx, b, tps)),
-        other => other,
-    }
+fn fields(cx: &Homes, fs: &mut Buf<FieldInit>, tps: &Buf<String>) with Alloc, Panic {
+    for f in fs { walk_expr(cx, &mut f.value, tps) }
 }
 
 fn closure(cx: &Homes, c: &mut Closure, tps: &Buf<String>) with Alloc, Panic {
@@ -673,154 +641,116 @@ fn closure(cx: &Homes, c: &mut Closure, tps: &Buf<String>) with Alloc, Panic {
     params(cx, &mut c.params, tps, AMBIENT);
     fill_at(cx, &mut c.ret, tps, AMBIENT);
     for m in &mut c.moves {
-        if let Some(g) = replace(&mut m.guard, None) {
-            replace(&mut m.guard, Some(guard(cx, g, tps)));
-        }
+        if let Some(Guard::Block(b)) = &mut m.guard { walk_block(cx, b, tps) }
     };
     walk_block(cx, &mut c.body, tps)
 }
 
 // A `comptime for`'s or reflected literal's domain, filled.
-fn domain(cx: &Homes, d: LoopDomain, tps: &Buf<String>) -> LoopDomain with Alloc, Panic {
+fn fill_domain(cx: &Homes, d: &mut LoopDomain, tps: &Buf<String>) with Alloc, Panic {
     match d {
-        LoopDomain::Variants(t) => {
-            fill_at(cx, &mut *t, tps, AMBIENT);
-            LoopDomain::Variants(t)
-        },
-        LoopDomain::Fields(t) => {
-            fill_at(cx, &mut *t, tps, AMBIENT);
-            LoopDomain::Fields(t)
-        },
-        other => other,
+        LoopDomain::Variants(t) => fill_at(cx, &mut **t, tps, AMBIENT),
+        LoopDomain::Fields(t) => fill_at(cx, &mut **t, tps, AMBIENT),
+        LoopDomain::VariantFields(_) => {},
     }
 }
 
-// The body under binder `x`: a field binder also names the field's type in its body; a variant
-// binder names none.
-fn loop_body(cx: &Homes, d: &LoopDomain, x: &String, body: Block, tps: &Buf<String>) -> Block with
+// The body under binder `x`, filled: a field binder also names the field's type in its body; a
+// variant binder names none.
+fn loop_body(cx: &Homes, d: &LoopDomain, x: &String, body: &mut Block, tps: &Buf<String>) with
     Alloc,
     Panic,
 {
-    if let LoopDomain::Variants(_) = d { return block(cx, body, tps) };
+    if let LoopDomain::Variants(_) = d { return walk_block(cx, body, tps) };
     let inner = tps.clone();
     inner.push(x.clone());
-    block(cx, body, &inner)
+    walk_block(cx, body, &inner)
 }
 
 fn variant_match(cx: &Homes, m: &mut VariantMatch, tps: &Buf<String>) with Alloc, Panic {
-    fill_expr(cx, &mut *m.scrutinee, tps);
-    fill_expr(cx, &mut *m.then, tps);
-    if let Some(x) = &mut m.otherwise { fill_expr(cx, &mut **x, tps) }
+    walk_expr(cx, &mut *m.scrutinee, tps);
+    walk_expr(cx, &mut *m.then, tps);
+    if let Some(x) = &mut m.otherwise { walk_expr(cx, &mut **x, tps) }
 }
 
-// `e` with its written types filled, and those of every expression inside it (`walk_expr`).
-fn expr(cx: &Homes, e: Expr, tps: &Buf<String>) -> Expr with Alloc, Panic {
+// The written types of the expression at `e`, and of every expression inside it, filled in place
+// (`walk_expr`).
+fn walk_expr(cx: &Homes, e: &mut Expr, tps: &Buf<String>) with Alloc, Panic {
     match e {
-        Expr::Reflect(ReflectQuery::TypeName(t)) => {
-            fill_at(cx, &mut *t, tps, AMBIENT);
-            Expr::Reflect(ReflectQuery::TypeName(t))
+        Expr::Reflect(ReflectQuery::TypeName(t)) => fill_at(cx, &mut **t, tps, AMBIENT),
+        Expr::Hole(_, Some(t)) => fill_at(cx, &mut **t, tps, AMBIENT),
+        Expr::StructLit(s) => {
+            fill_tys(cx, &mut s.targs, tps, AMBIENT);
+            fields(cx, &mut s.fields, tps)
         },
-        Expr::Hole(n, t) => Expr::Hole(n, opt_ty(cx, t, tps)),
-        Expr::StructLit(n, ts, fs) => Expr::StructLit(n, tys(cx, ts, tps), fields(cx, fs, tps)),
         Expr::New(n) => {
             fill_tys(cx, &mut n.targs, tps, AMBIENT);
-            let init = match replace(&mut n.init, NewInit::Variant(None)) {
-                NewInit::Struct(fs) => NewInit::Struct(fields(cx, fs, tps)),
-                NewInit::Variant(Some(es)) => NewInit::Variant(Some(exprs(cx, es, tps))),
-                NewInit::Value(x) => NewInit::Value(boxed(cx, x, tps)),
-                other => other,
-            };
-            replace(&mut n.init, init);
-            Expr::New(n)
+            match &mut n.init {
+                NewInit::Struct(fs) => fields(cx, fs, tps),
+                NewInit::Variant(Some(es)) => exprs(cx, es, tps),
+                NewInit::Value(x) => walk_expr(cx, &mut **x, tps),
+                _ => {},
+            }
         },
         Expr::Call(c) => {
             fill_tys(cx, &mut c.targs, tps, AMBIENT);
-            for a in &mut c.args { fill_expr(cx, a, tps) };
-            Expr::Call(c)
+            exprs(cx, &mut c.args, tps)
         },
         Expr::With(w) => {
             fill_tys(cx, &mut w.targs, tps, AMBIENT);
-            for a in &mut w.args { fill_expr(cx, a, tps) };
-            walk_block(cx, &mut w.body, tps);
-            Expr::With(w)
+            exprs(cx, &mut w.args, tps);
+            walk_block(cx, &mut w.body, tps)
         },
         Expr::WithCanon(w) => {
             fill_tys(cx, &mut w.targs, tps, AMBIENT);
-            walk_block(cx, &mut w.body, tps);
-            Expr::WithCanon(w)
+            walk_block(cx, &mut w.body, tps)
         },
-        Expr::Closure(c) => {
-            closure(cx, &mut *c, tps);
-            Expr::Closure(c)
+        Expr::Closure(c) => closure(cx, &mut **c, tps),
+        Expr::FieldLoop(l) => {
+            fill_domain(cx, &mut l.domain, tps);
+            loop_body(cx, &l.domain, &l.var, &mut l.body, tps)
         },
-        Expr::FieldLoop(x, d, body) => {
-            let d = domain(cx, d, tps);
-            let body = loop_body(cx, &d, &x, body, tps);
-            Expr::FieldLoop(x, d, body)
+        Expr::ReflectLit(l) => {
+            fill_domain(cx, &mut l.domain, tps);
+            loop_body(cx, &l.domain, &l.field, &mut l.value, tps)
         },
-        Expr::ReflectLit(d, x, body) => {
-            let d = domain(cx, d, tps);
-            let body = loop_body(cx, &d, &x, body, tps);
-            Expr::ReflectLit(d, x, body)
+        Expr::ArrayLit(es) => exprs(cx, es, tps),
+        Expr::Perform(f) => exprs(cx, &mut f.args, tps),
+        Expr::Field(x, _) | Expr::ReflectField(x, _) | Expr::Borrow(_, x) | Expr::Deref(x, _) | Expr::Event(x) | Expr::Resume(_, x) | Expr::Abort(x) | Expr::Return(Some(x)) | Expr::Break(_, Some(x)) | Expr::Assign(x, _) | Expr::Binary(_, x, _) | Expr::Match(_, x, _) => walk_expr(
+            cx,
+            &mut **x,
+            tps,
+        ),
+        Expr::Dyn(d) => walk_expr(cx, &mut d.closure, tps),
+        Expr::If(i) => {
+            walk_expr(cx, &mut i.cond, tps);
+            walk_block(cx, &mut i.then, tps);
+            walk_block(cx, &mut i.otherwise, tps)
         },
-        Expr::ArrayLit(es) => Expr::ArrayLit(exprs(cx, es, tps)),
-        Expr::Perform(c, o, es) => Expr::Perform(c, o, exprs(cx, es, tps)),
-        Expr::Field(x, f) => Expr::Field(boxed(cx, x, tps), f),
-        Expr::ReflectField(x, f) => Expr::ReflectField(boxed(cx, x, tps), f),
-        Expr::Borrow(m, x) => Expr::Borrow(m, boxed(cx, x, tps)),
-        Expr::Deref(x, cs) => Expr::Deref(boxed(cx, x, tps), cs),
-        Expr::Event(x) => Expr::Event(boxed(cx, x, tps)),
-        Expr::Resume(k, x) => Expr::Resume(k, boxed(cx, x, tps)),
-        Expr::Abort(x) => Expr::Abort(boxed(cx, x, tps)),
-        Expr::Dyn(c, m, h, x) => Expr::Dyn(c, m, h, boxed(cx, x, tps)),
-        Expr::Return(Some(x)) => Expr::Return(Some(boxed(cx, x, tps))),
-        Expr::Break(l, Some(x)) => Expr::Break(l, Some(boxed(cx, x, tps))),
-        Expr::Assign(a, b) => {
-            let a = boxed(cx, a, tps);
-            Expr::Assign(a, boxed(cx, b, tps))
-        },
-        Expr::Binary(op, a, b) => {
-            let a = boxed(cx, a, tps);
-            Expr::Binary(op, a, boxed(cx, b, tps))
-        },
-        Expr::If(c, t, el) => {
-            let c = boxed(cx, c, tps);
-            let t = block(cx, t, tps);
-            Expr::If(c, t, block(cx, el, tps))
-        },
-        Expr::Par(c, v, x, body) => {
-            let x = boxed(cx, x, tps);
-            Expr::Par(c, v, x, block(cx, body, tps))
+        Expr::Par(f) => {
+            walk_expr(cx, &mut f.n, tps);
+            walk_block(cx, &mut f.body, tps)
         },
         Expr::For(f) => {
-            fill_expr(cx, &mut *f.lo, tps);
-            fill_expr(cx, &mut *f.hi, tps);
-            walk_block(cx, &mut f.body, tps);
-            Expr::For(f)
+            walk_expr(cx, &mut *f.lo, tps);
+            walk_expr(cx, &mut *f.hi, tps);
+            walk_block(cx, &mut f.body, tps)
         },
-        Expr::Activate(r, body) => Expr::Activate(r, block(cx, body, tps)),
-        Expr::Loop(l, body) => Expr::Loop(l, block(cx, body, tps)),
-        Expr::Block(body) => Expr::Block(block(cx, body, tps)),
-        Expr::Shield(body) => Expr::Shield(block(cx, body, tps)),
-        Expr::Within(b, body) => Expr::Within(b, block(cx, body, tps)),
-        Expr::Unsafe(body) => Expr::Unsafe(block(cx, body, tps)),
-        Expr::OnAbort(x, g) => {
-            let x = boxed(cx, x, tps);
-            Expr::OnAbort(x, guard(cx, g, tps))
+        Expr::Activate(a) => walk_block(cx, &mut a.body, tps),
+        Expr::Loop(l) => walk_block(cx, &mut l.body, tps),
+        Expr::Block(b) | Expr::Shield(b) | Expr::Unsafe(b) => walk_block(cx, b, tps),
+        Expr::Within(w) => walk_block(cx, &mut w.body, tps),
+        Expr::OnAbort(a) => {
+            walk_expr(cx, &mut a.body, tps);
+            if let Guard::Block(b) = &mut a.guard { walk_block(cx, b, tps) }
         },
-        Expr::Match(m, s, arms) => {
-            let s = boxed(cx, s, tps);
-            for a in &mut arms { fill_expr(cx, &mut a.body, tps) };
-            Expr::Match(m, s, arms)
-        },
-        Expr::VariantMatch(m) => {
-            variant_match(cx, &mut *m, tps);
-            Expr::VariantMatch(m)
-        },
-        Expr::ReflectMatch(m) => {
-            variant_match(cx, &mut *m, tps);
-            Expr::ReflectMatch(m)
-        },
-        other => other,
+        Expr::VariantMatch(m) | Expr::ReflectMatch(m) => variant_match(cx, &mut **m, tps),
+        _ => {},
+    };
+    // The second child of a form holding two in its own payload: the first one's writes are over.
+    match e {
+        Expr::Assign(_, x) | Expr::Binary(_, _, x) => walk_expr(cx, &mut **x, tps),
+        Expr::Match(_, _, arms) => { for a in arms { walk_expr(cx, &mut a.body, tps) } },
+        _ => {},
     }
 }

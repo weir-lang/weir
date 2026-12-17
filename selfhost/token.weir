@@ -1,6 +1,6 @@
 // Core W's tokens, as src/syntax/lex.rs's `Tok` and `Sym` name them. A token is its kind and its
-// byte range in the source; names (identifiers, labels, holes) are read back from the source by
-// their range, and only literals carry a decoded value.
+// byte range in the source, 16 bytes; names (identifiers, labels, holes) and every literal's value
+// are read back from the source by its range, which the lexer has checked.
 use std::string::{String};
 use std::cmp::{Eq, DeriveEq};
 use std::clone::{Clone, CopyClone};
@@ -156,20 +156,22 @@ impl FloatTy {
     }
 }
 
-// What a token is. A token owns nothing: a name's text is the source of its range (a label's and
-// a hole's after their sigil), and a string's, a byte string's or a float's value is decoded from
-// its range by whoever keeps it, into the region it is kept in (`lex::str_value`,
-// `lex::byte_str_value`, `lex::float_digits`).
+// What a token is, 3 bytes. A token owns nothing and holds no value: a name's text is the source
+// of its range (a label's and a hole's after their sigil), and a literal's value is decoded from
+// its range by whoever reads it (`lex::int_of`, `lex::char_of`), a string's, a byte string's or a
+// float's into the region it is kept in (`lex::str_value`, `lex::byte_str_value`,
+// `lex::float_digits`). The lexer decodes each literal once to reject a bad one, so these never
+// fail.
 pub enum Tok: forget copy {
     Ident,
     StrLit,
     // `b"…"`.
     ByteStr,
     // An unsuffixed integer that fits in `Int`.
-    IntNum(Int),
-    // Any other integer literal: its value and its suffix.
-    IntLit(u64, Option<IntTy>),
-    CharLit(char),
+    IntNum,
+    // Any other integer literal, with its suffix.
+    IntLit(Option<IntTy>),
+    CharLit,
     // A float literal's suffix.
     FloatLit(Option<FloatTy>),
     Punct(Sym),
@@ -178,12 +180,24 @@ pub enum Tok: forget copy {
     Eof,
 }
 
-// A token and its byte range in the source.
+// A length a token's `len` holds as is; a longer token holds `LONG`, and its end is found again
+// by scanning it (`lex::hi`).
+pub const LONG: u32 = u32::MAX;
+
+// A token and its byte range in the source, `lo..lex::hi(src, t)`: 16 bytes, against 40 when the
+// range was two `usize`s and the kind held the literal's value. The start is a whole `usize`;
+// the length is a `u32` up to `LONG`.
 pub struct Token: forget copy {
-    pub tok: Tok,
     pub lo: usize,
-    pub hi: usize,
+    pub len: u32,
+    pub tok: Tok,
 }
+
+fn token_size() -> Unit with Panic {
+    if size_of::<Token>() != 16 { Panic.panic("a token is not 16 bytes") }
+}
+
+const _: Unit = token_size();
 
 // Why the source does not lex: the range the error points at and its message, as
 // src/syntax/lex.rs words it.

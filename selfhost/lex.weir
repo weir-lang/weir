@@ -13,7 +13,7 @@ use std::fs::{Blocking, cwd};
 use std::scan::{find};
 use std::string::{String};
 use std::utf8::{char_at, seq_len, valid_up_to};
-use token::{Sym, IntTy, FloatTy, Token, LexError};
+use token::{Sym, IntTy, FloatTy, Token, LexError, LONG};
 use token::{Ident, StrLit, ByteStr, IntNum, IntLit, CharLit, FloatLit, Punct, Label, Hole, Eof};
 
 // Whether `c` starts an identifier.
@@ -110,31 +110,34 @@ fn number_end(b: &[u8], i: usize) -> (usize, usize, Bool) with Panic {
     (j, suffix_end(b, j), float)
 }
 
-// The value of integer literal `text` (its digits, prefix included); `Err` says what is wrong.
-fn int_value(text: &[u8]) -> Result<u64, String> with Alloc, Panic {
-    let radix: u32 = 10;
-    let from = 0usize;
-    let name = "a decimal";
+// The radix of integer literal `text` (its digits, prefix included), where its digits start and
+// how a message names it.
+fn radix_of(text: &[u8]) -> (u32, usize, Str) with Panic {
     if 2 <= text.len() && text[0] == b'0' {
         match text[1] {
-            b'x' => {
-                radix = 16;
-                from = 2;
-                name = "a hexadecimal"
-            },
-            b'o' => {
-                radix = 8;
-                from = 2;
-                name = "an octal"
-            },
-            b'b' => {
-                radix = 2;
-                from = 2;
-                name = "a binary"
-            },
+            b'x' => return (16, 2, "a hexadecimal"),
+            b'o' => return (8, 2, "an octal"),
+            b'b' => return (2, 2, "a binary"),
             _ => (),
         }
     };
+    (10, 0, "a decimal")
+}
+
+// The value of the digits of `text` from `from` on in `radix`, each `_` skipped; `None` past
+// `u64`.
+fn digits_value(text: &[u8], from: usize, radix: u32) -> Option<u64> {
+    let v: u64 = 0;
+    for i in from..text.len() {
+        let Some(d) = hex_val(text[i]) else { continue };
+        v = v.checked_mul(u64::from(radix))?.checked_add(u64::from(d))?;
+    };
+    Some(v)
+}
+
+// The value of integer literal `text` (its digits, prefix included); `Err` says what is wrong.
+fn int_value(text: &[u8]) -> Result<u64, String> with Alloc, Panic {
+    let (radix, from, name) = radix_of(text);
     let any = false;
     for i in from..text.len() {
         let c = text[i];
@@ -150,16 +153,8 @@ fn int_value(text: &[u8]) -> Result<u64, String> with Alloc, Panic {
         }
     };
     if !any { return Err(String::from_fmt(f"{name} literal needs a digit after its prefix")) };
-    let v: u64 = 0;
-    for i in from..text.len() {
-        let Some(d) = hex_val(text[i]) else { continue };
-        let Some(m) = v.checked_mul(u64::from(radix)) else {
-            return Err(String::from_str("integer literal out of range"))
-        };
-        let Some(s) = m.checked_add(u64::from(d)) else {
-            return Err(String::from_str("integer literal out of range"))
-        };
-        v = s;
+    let Some(v) = digits_value(text, from, radix) else {
+        return Err(String::from_str("integer literal out of range"))
     };
     Ok(v)
 }
@@ -496,17 +491,66 @@ fn fail(lo: usize, hi: usize, m: Str) -> LexError with Alloc {
     LexError { lo, hi, msg: String::from_str(m) }
 }
 
+// The `len` of a token of `n` bytes.
+fn len_of(n: usize) -> u32 {
+    if n < usize::from(LONG) { n.wrap::<u32>() } else { LONG }
+}
+
+// The end of token `t` of `src`.
+pub fn hi(src: &[u8], t: Token) -> usize with Panic {
+    if t.len < LONG { return t.lo + usize::from(t.len) };
+    long_end(src, t)
+}
+
+// The end of the token `t` of `src` of `LONG` bytes or more, where `lex` ended it: each kind's
+// end is fixed by the bytes from its start on.
+fn long_end(src: &[u8], t: Token) -> usize with Panic {
+    let lo = t.lo;
+    match t.tok {
+        Ident => word_end(src, lo),
+        Label | Hole => sigil_name_end(src, lo).expect("a name token has its name"),
+        StrLit => string_end(src, lo).expect("a string token is closed") + 1,
+        ByteStr => string_end(src, lo + 1).expect("a byte string token is closed") + 1,
+        IntNum | IntLit(_) | FloatLit(_) => {
+            let (_, end, _) = number_end(src, lo);
+            end
+        },
+        // The body is one character or one escape, so the first `'` past its first character
+        // closes it (`'\''` included).
+        CharLit => find(src, if src[lo + 1] == b'\\' { lo + 3 } else { lo + 2 }, b'\'') + 1,
+        Punct(s) => lo + s.len(),
+        Eof => lo,
+    }
+}
+
+// The value of the integer literal token `t` of `src` (`IntNum`, `IntLit`).
+pub fn int_of(src: &[u8], t: Token) -> u64 with Panic {
+    let suffix = match t.tok {
+        IntLit(Some(s)) => s.name().len(),
+        _ => 0,
+    };
+    let text = &src[t.lo..hi(src, t) - suffix];
+    let (radix, from, _) = radix_of(text);
+    digits_value(text, from, radix).expect("an integer token's value is a `u64`")
+}
+
+// The character of the character literal token `t` of `src`.
+pub fn char_of(src: &[u8], t: Token) -> char with Alloc, Panic {
+    let Lit(c, _) = char_literal(src, t.lo) else { Panic.panic("a character token decodes") };
+    c
+}
+
 // The value of the string literal token `t` of `src`, UTF-8.
 pub fn str_value(src: &[u8], t: Token) -> Buf<u8> with Alloc, Panic {
     let v: Buf<u8> = Buf::new();
-    decode_str(&src[t.lo + 1..t.hi - 1], &mut v).expect("a string token's body decodes");
+    decode_str(&src[t.lo + 1..hi(src, t) - 1], &mut v).expect("a string token's body decodes");
     v
 }
 
 // The bytes of the byte-string literal token `t` of `src`.
 pub fn byte_str_value(src: &[u8], t: Token) -> Buf<u8> with Alloc, Panic {
     let v: Buf<u8> = Buf::new();
-    if decode_bytes(&src[t.lo + 2..t.hi - 1], &mut v).is_err() {
+    if decode_bytes(&src[t.lo + 2..hi(src, t) - 1], &mut v).is_err() {
         Panic.panic("a byte string token's body decodes")
     };
     v
@@ -514,7 +558,7 @@ pub fn byte_str_value(src: &[u8], t: Token) -> Buf<u8> with Alloc, Panic {
 
 // The digits of the float literal token `t` of `src` as written, without `_` and its `suffix`.
 pub fn float_digits(src: &[u8], t: Token, suffix: Option<FloatTy>) -> Buf<u8> with Alloc, Panic {
-    let digits = t.hi - suffix.map(|s| s.name().len()).unwrap_or(0);
+    let digits = hi(src, t) - suffix.map(|s| s.name().len()).unwrap_or(0);
     let text: Buf<u8> = Buf::new();
     for j in t.lo..digits { if src[j] != b'_' { text.push(src[j]) } };
     text
@@ -592,11 +636,7 @@ pub fn lex(src: &[u8], out: &mut Buf<Token>) -> Result<Unit, LexError> with Allo
                     Ok(u) => u,
                     Err(m) => return Err(LexError { lo: start, hi: end, msg: m }),
                 };
-                if isuffix.is_none() && u <= 9223372036854775807 {
-                    IntNum(u.wrap::<Int>())
-                } else {
-                    IntLit(u, isuffix)
-                }
+                if isuffix.is_none() && u <= 9223372036854775807 { IntNum } else { IntLit(isuffix) }
             }
         } else if c == b'"' {
             let Some(close) = string_end(b, i) else {
@@ -611,9 +651,9 @@ pub fn lex(src: &[u8], out: &mut Buf<Token>) -> Result<Unit, LexError> with Allo
         } else {
             let lit = if c == b'\'' { char_literal(b, i) } else { NotChar };
             match lit {
-                Lit(ch, end) => {
+                Lit(_, end) => {
                     i = end;
-                    CharLit(ch)
+                    CharLit
                 },
                 Bad(end, m) => return Err(LexError { lo: start, hi: end, msg: m }),
                 NotChar => {
@@ -633,9 +673,9 @@ pub fn lex(src: &[u8], out: &mut Buf<Token>) -> Result<Unit, LexError> with Allo
                 },
             }
         };
-        out.push(Token { tok, lo: start, hi: i });
+        out.push(Token { lo: start, len: len_of(i - start), tok });
     };
-    out.push(Token { tok: Eof, lo: i, hi: i });
+    out.push(Token { lo: i, len: 0, tok: Eof });
     Ok(())
 }
 
@@ -684,9 +724,9 @@ fn put_token(out: &mut Buf<u8>, src: &[u8], t: Token) with Alloc, Panic {
         Ident => "ident",
         StrLit => "str",
         ByteStr => "bytes",
-        IntNum(_) => "int",
-        IntLit(_, _) => "intlit",
-        CharLit(_) => "char",
+        IntNum => "int",
+        IntLit(_) => "intlit",
+        CharLit => "char",
         FloatLit(_) => "float",
         Punct(_) => "sym",
         Label => "label",
@@ -695,17 +735,18 @@ fn put_token(out: &mut Buf<u8>, src: &[u8], t: Token) with Alloc, Panic {
     };
     out.extend_from_str(kind);
     out.push(b' ');
+    let end = hi(src, t);
     put_uint(out, u64::from(t.lo));
     out.push(b' ');
-    put_uint(out, u64::from(t.hi));
+    put_uint(out, u64::from(end));
     match t.tok {
         Ident => {
             out.push(b' ');
-            out.extend_from_slice(&src[t.lo..t.hi])
+            out.extend_from_slice(&src[t.lo..end])
         },
         Label | Hole => {
             out.push(b' ');
-            out.extend_from_slice(&src[t.lo + 1..t.hi])
+            out.extend_from_slice(&src[t.lo + 1..end])
         },
         StrLit => {
             out.push(b' ');
@@ -717,18 +758,18 @@ fn put_token(out: &mut Buf<u8>, src: &[u8], t: Token) with Alloc, Panic {
             let v = byte_str_value(src, t);
             put_bytes_body(out, &v[..])
         },
-        IntNum(n) => {
+        IntNum => {
             out.push(b' ');
-            put_uint(out, n.wrap::<u64>())
+            put_uint(out, int_of(src, t))
         },
-        IntLit(u, s) => {
+        IntLit(s) => {
             out.push(b' ');
-            put_uint(out, u);
+            put_uint(out, int_of(src, t));
             if let Some(s) = s { out.extend_from_str(s.name()) }
         },
-        CharLit(c) => {
+        CharLit => {
             out.push(b' ');
-            put_uint(out, u64::from(u32::from(c)))
+            put_uint(out, u64::from(u32::from(char_of(src, t))))
         },
         FloatLit(s) => {
             out.push(b' ');

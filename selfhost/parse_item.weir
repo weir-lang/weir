@@ -1,12 +1,13 @@
 // Items and handlers: a port of the `Parser` methods of src/syntax/parse.rs from `struct_decl` to
 // `extern_decl` (lines 1109–1705), `uses` and `program` included.
 use std::buf::{Buf};
+use std::map::{HashMap};
 use std::string::{String};
 use ast::{Program, Item, Use, UseItem, Destr, Abi, Block, StructDecl, DropDecl, EnumDecl};
 use ast::{VariantDecl, HandlerDecl, HandlerAttrs, Clause, EffectDecl, OpDecl, CanonDecl, LimitItem};
 use ast::{FnDecl, ExternDecl, ConstDecl, Require, ends_in_fn, Recv, Policy, Dispatch, Foreign};
 use ast::{InlineHint};
-use parse::{Parser, Bind, Earlier, Diag, reject, once, comma_list, opt_list};
+use parse::{Parser, Earlier, Diag, reject, once, comma_list, opt_list};
 use parse_ty::{kind, ty, type_args, type_params, field_param, fn_param, param, param_held};
 use parse_ty::{item_cap_param, cap_param, bound_expr, requires_clause, fact_list};
 use parse_expr::{block, expr};
@@ -170,8 +171,7 @@ fn shape_attr(
     } else if a.eq_str("align") {
         p.expect_sym(Sym::LParen);
         let n = match p.peek() {
-            Tok::IntNum(n) if 0 <= n => n.wrap::<u64>(),
-            Tok::IntLit(n, None) => n,
+            Tok::IntNum | Tok::IntLit(None) => p.int(),
             _ => p.expected("an integer literal (the alignment)"),
         };
         p.bump();
@@ -315,6 +315,8 @@ fn handler_decl(p: &mut Parser) -> HandlerDecl with Alloc, Panic, Diag {
 // lists. The names are not resolved against std: each item's Core W name is the name it binds.
 fn uses(p: &mut Parser) -> Buf<Use> with Alloc, Panic, Diag {
     let uses: Buf<Use> = Buf::new();
+    // Imports do not rewrite names in later `use` lines.
+    let binds: HashMap<String, String> = HashMap::new();
     while p.is_kw(b"use") {
         let start_lo = p.lo();
         let start_hi = p.hi();
@@ -351,7 +353,8 @@ fn uses(p: &mut Parser) -> Buf<Use> with Alloc, Panic, Diag {
                 item.get_ref_checked(item.len() - 1).clone()
             };
             let hi = close(p.prev_hi, at);
-            if let Some(other) = bound_by(&uses, &items, &name) {
+            if binds.contains_key(&name) {
+                let other = bound_by(&uses, &items, &name).expect("an earlier import");
                 let m = String::from_str("`");
                 m.push_string(&name);
                 m.push_str("` names both `");
@@ -362,6 +365,7 @@ fn uses(p: &mut Parser) -> Buf<Use> with Alloc, Panic, Diag {
                 reject(at, hi, m)
             };
             let core = core_name(&path, &item);
+            binds.insert(name.clone(), core.clone());
             items.push(UseItem { path: item, name, core });
             if !p.eat_sym(Sym::Comma) {
                 p.expect_sym(Sym::RBrace);
@@ -371,9 +375,7 @@ fn uses(p: &mut Parser) -> Buf<Use> with Alloc, Panic, Diag {
         p.expect_sym(Sym::Semi);
         uses.push(Use { path, items })
     };
-    for u in &uses {
-        for i in &u.items { p.binds.push(Bind { name: i.name.clone(), core: i.core.clone() }) }
-    };
+    replace(&mut p.binds, binds);
     uses
 }
 
@@ -385,8 +387,8 @@ fn bound_by(uses: &Buf<Use>, items: &Buf<UseItem>, name: &String) -> Option<&Buf
 }
 
 // Whether a `use` line binds the item whose Core W name is `core`.
-fn imported(binds: &Buf<Bind>, core: &String) -> Bool {
-    for b in binds { if b.core == *core { return true } };
+fn imported(binds: &HashMap<String, String>, core: &String) -> Bool {
+    for b in binds.values() { if *b == *core { return true } };
     false
 }
 
