@@ -4774,6 +4774,8 @@ A literal with a capability parameter of an effect no root handler serves has a 
 
 **A-arena-resize-memory-returned** ✅ R-Owner: a raw allocation an arena shrinks and grows in place counts its new slots against the memory limit, and its arena's release returns that count, so twenty rounds of a 16 MiB allocation stay under the limit, and the count stays above what is freed after it
 
+**A-arena-zero-block** ✅ R-Owner: an arena's `alloc` of no bytes takes no bump and no chunk but the root's address for it, `max(align, 16)`, in both runtimes; `resize` never grows it in place, and growing it by `realloc_raw` bumps afresh (trace `empty, kept, alloc, 4k, at24, at32, shrunk, kept, free`, value 4183)
+
 **R-layout-int-size** ❌ W-Type: a `Layout` whose size is an `Int`; unchecked, the root reads it as its number and hands out a block, which is then freed twice
 
 **R-par-preempt-after-arena-refill** ❌ R-Linear: R-par-preempt-three-branches after an arena took a chunk from its backing: the nested run of the backing's `alloc` ends, so the scheduler preempts `par` branches again

@@ -1063,8 +1063,12 @@ impl StdDeclarations {
     /// The item whose declaration starts at `lo` (`ast::Item::span`), parsed whole once per
     /// process.
     pub(crate) fn item(&self, lo: u32) -> &StdItem {
+        self.indexed_item(lo).1
+    }
+
+    fn indexed_item(&self, lo: u32) -> (usize, &StdItem) {
         let k = (self.at.binary_search_by_key(&lo, |(at, _)| *at)).expect("an item of the file");
-        self.items[k].get_or_init(|| {
+        let item = self.items[k].get_or_init(|| {
             let toks = &self.tokens[self.at[k].1.clone()];
             let end = toks.last().map_or(lo, |t| t.hi);
             let mut toks = toks.to_vec();
@@ -1083,13 +1087,15 @@ impl StdDeclarations {
                 node,
                 words: words.into_boxed_slice(),
             }
-        })
+        });
+        (k, item)
     }
 
     /// The item whose declaration starts at `lo`, built whole as file `file`'s
     /// (`parse::build_std_item`): what the declaration passes lower of an item the reach takes.
     pub(crate) fn build(&self, file: FileId, lo: u32) -> (ast::Item, Vec<ast::Item>) {
-        parse::build_std_item(file, self.text, &self.item(lo).node)
+        let (index, item) = self.indexed_item(lo);
+        parse::build_std_item(file, self.text, &item.node, index)
     }
 }
 

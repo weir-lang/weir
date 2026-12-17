@@ -33,7 +33,7 @@ impl<'s> Builder<'s> {
                 | SyntaxKind::Handler
                 | SyntaxKind::Trait
                 | SyntaxKind::Impl
-                | SyntaxKind::Const => items.push(self.item(ch)),
+                | SyntaxKind::Const => items.push(self.item(ch, items.len())),
                 _ => {}
             }
         }
@@ -87,7 +87,7 @@ impl<'s> Builder<'s> {
         }
     }
 
-    pub(super) fn item(&self, n: &Node) -> Item {
+    pub(super) fn item(&self, n: &Node, index: usize) -> Item {
         let public = self.has_kw(n, "pub");
         let builtin = n.has_attr(self.src, ItemAttr::Builtin);
         let refusal = match n.kind {
@@ -131,7 +131,7 @@ impl<'s> Builder<'s> {
             SyntaxKind::Handler => ItemKind::Handler(self.handler_decl(n)),
             SyntaxKind::Trait => ItemKind::Trait(self.trait_decl(n)),
             SyntaxKind::Impl => ItemKind::Impl(self.impl_decl(n)),
-            SyntaxKind::Const => ItemKind::Const(self.const_decl(n)),
+            SyntaxKind::Const => ItemKind::Const(self.const_decl(n, index)),
             _ => unreachable!("unexpected item kind {:?}", n.kind),
         };
         let test = (n.attrs(self.src))
@@ -243,12 +243,11 @@ impl<'s> Builder<'s> {
         Limit { name, expr }
     }
 
-    /// `const NAME: τ = e;`; `const _` is named `check__k`, `k` the offset of its `_` in the
-    /// file, so no expression names it and a module declares any number (surface.md §3).
-    fn const_decl(&self, n: &Node) -> Const {
+    /// The item's index, unlike its byte offset, survives formatting and inline hints.
+    fn const_decl(&self, n: &Node, index: usize) -> Const {
         let mut name = self.first_ident(n);
         let lifted = (name.name == "_").then(|| {
-            name.name = format!("check__{}", name.span.lo);
+            name.name = format!("check__{index}");
             Lifted {
                 shown: "_".to_string(),
                 from: LiftedFrom::Check,
@@ -745,7 +744,8 @@ impl<'s> Builder<'s> {
             })
             .collect();
         let consts = (n.child_nodes_of(SyntaxKind::Const))
-            .map(|c| (self.has_kw(c, "pub"), self.const_decl(c)))
+            .enumerate()
+            .map(|(i, c)| (self.has_kw(c, "pub"), self.const_decl(c, i)))
             .collect();
         Impl {
             tparams,

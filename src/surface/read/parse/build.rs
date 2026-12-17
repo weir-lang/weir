@@ -50,10 +50,12 @@ pub fn build_std(file: FileId, src: &str, root: &Node, bodies: Bodies) -> File {
     Builder::new(file, src).file(root, bodies)
 }
 
-/// A reached std item's whole body and the field defaults lifted from its declaration. Unlike
-/// in-place lengths, a default's name is independent of its position among the file's items.
-pub fn build_std_item(file: FileId, src: &str, node: &Node) -> (Item, Vec<Item>) {
-    Builder::new(file, src).std_item(node)
+/// A reached std item and its lifted constants. `index` counts written items, not `use` lines,
+/// so a `const _` has the same name as in a whole-file build.
+pub fn build_std_item(file: FileId, src: &str, node: &Node, index: usize) -> (Item, Vec<Item>) {
+    let builder = Builder::new(file, src);
+    let item = builder.item(node, index);
+    (item, builder.lifted.into_inner())
 }
 
 /// A string literal's text without its quotes.
@@ -140,12 +142,6 @@ impl<'s> Builder<'s> {
             lifted: Default::default(),
             refused: Default::default(),
         }
-    }
-
-    /// Item `node` built alone (`build_std_item`), with the constants built beside it.
-    fn std_item(self, node: &Node) -> (Item, Vec<Item>) {
-        let item = self.item(node);
-        (item, self.lifted.into_inner())
     }
 
     /// The inline hint member `n` is written with (surface.md §3), when it takes one: `refusal`

@@ -3560,22 +3560,10 @@ fn hint_sites(src: &str) -> Vec<usize> {
     at
 }
 
-/// What a hint may change of a surface program: its elaborated Core W as `weir elaborate`
-/// prints it, a `const _`'s name (`check__k`, `k` the byte of its `_`) written `check__`; and
-/// the (rule, line) set of what `weir check` reports, warnings included.
+/// The elaborated Core W and the (rule, line) set `weir check` reports, warnings included.
 fn hint_view(name: &str, src: &str) -> (Option<String>, BTreeSet<(&'static str, u32)>) {
     let an = Analysis::new_surface(name, src, &weir::package::FsLoader);
-    let core = an.program().ok().map(|p| {
-        let printed = weir::print::program(p);
-        let mut out = String::with_capacity(printed.len());
-        let mut rest = printed.as_str();
-        while let Some(i) = rest.find("check__") {
-            out.push_str(&rest[..i + 7]);
-            rest = rest[i + 7..].trim_start_matches(|c: char| c.is_ascii_digit());
-        }
-        out.push_str(rest);
-        out
-    });
+    let core = an.program().ok().map(weir::print::program);
     let pairs = (weir::diagnostics::collect(&an, weir::diagnostics::Scope::Check).iter())
         .map(|d| (d.code.name(), d.primary.line))
         .collect();

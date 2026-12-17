@@ -327,6 +327,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
     ) -> Res<Option<Operand>> {
         let ptr = self.temp(MirTy::Ptr, Rvalue::Use(ptr));
         let root = matches!(cid, CapId::Root(RootEffect::Alloc));
+        let (kept_bb, moved_bb, join_bb) = (self.new_block(), self.new_block(), self.new_block());
         let cond = if root {
             // glibc's `realloc` of a small block costs more than the `malloc`, copy and `free`
             // it would replace (tcache), and its in-place growth saves only a small copy
@@ -335,6 +336,16 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             let big = Rvalue::Binary(BinOp::Gt, n.clone(), max);
             self.temp(MirTy::Bool, big)
         } else {
+            if let CapId::ArenaAlloc(_) = cid {
+                // An arena grows no block of no bytes in place (an empty `Buf`'s is the zero
+                // block, in no chunk), so its growth bumps without asking (decision 15263).
+                let zero = Operand::Fixed(IntTy::Usize, 0);
+                let empty = Rvalue::Binary(BinOp::Eq, old.clone(), zero);
+                let empty = self.temp(MirTy::Bool, empty);
+                let ask_bb = self.new_block();
+                self.branch(empty, moved_bb, ask_bb);
+                self.cur = Some(ask_bb);
+            }
             let a = Operand::Fixed(IntTy::Usize, align as i128);
             let parts = (ptr.clone(), old.clone());
             let Some(grown) =
@@ -345,7 +356,6 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             grown
         };
         let out = Place::local(self.new_local(MirTy::Ptr), MirTy::Ptr);
-        let (kept_bb, moved_bb, join_bb) = (self.new_block(), self.new_block(), self.new_block());
         self.branch(cond, kept_bb, moved_bb);
         self.cur = Some(kept_bb);
         let kept = if root {

@@ -224,7 +224,8 @@ pub(super) struct Lease {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Over {
     /// The root's (or the compile-time root's) own, at modelled address `.0`: its `free`
-    /// releases it.
+    /// releases it. An arena's block of no bytes is one too, at the root's address for it, in
+    /// the arena's region, whose release ends it (`owner_alloc`, decision 15263).
     Root(usize),
     /// The bytes `.1..` of byte array `.0` (`bytes_storage`), byte `.1` at modelled address
     /// `.2`.

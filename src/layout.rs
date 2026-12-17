@@ -24,6 +24,13 @@ pub const POOL: (usize, usize) = (POOL_WORDS * 8, 8);
 /// layout rounded up to whole chunks (R-FrameAlloc clause 15, *Gap*).
 pub const FRAME_CHUNK: (usize, usize) = (2048, 16);
 
+/// The address an allocation of no bytes aligned to `align` answers from the root or an arena
+/// (rt.c `ZERO_BLOCK`): `max(align, 16)`, below `vm.mmap_min_addr`, so it is no block and needs
+/// no free; the interpreter puts a root block's base there too (decisions 3871, 14224).
+pub const fn zero_block(align: usize) -> usize {
+    if align > 16 { align } else { 16 }
+}
+
 /// A field of a runtime-owned record: a word, typed as native code types it.
 #[derive(Clone, Copy, Debug)]
 pub enum Word {

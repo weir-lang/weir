@@ -792,6 +792,18 @@ impl fmt::Write for Body<'_> {
     }
 }
 
+/// Stores to `dst` the block an arena's `alloc` of no bytes aligned to `align` answers: the
+/// address `layout::zero_block(align)`, with no bump, so an empty `Buf` takes none of the arena's
+/// storage and needs no chunk (rt.c `weir_rt_arena_alloc`, the interpreter's `owner_alloc`).
+fn emit_zero_block(b: &mut Body<'_>, align: usize, dst: &Addr<'_>) {
+    let at = crate::layout::zero_block(align);
+    ir!(
+        b,
+        "  store ptr inttoptr (i64 {at} to ptr), ptr {dst}, align {}",
+        dst.align
+    );
+}
+
 /// Bump-allocates `n` bytes (a multiple of 8, at least 8, or more than `PTRDIFF_MAX`) aligned to
 /// `align` from the arena at `a_ptr`, storing the block's address to `dst`. Up to 8 the bump is
 /// inline and unpadded (`cur` stays 8-aligned), at 16 inline and padded by address (every chunk is
@@ -2495,9 +2507,10 @@ impl<'a> Emitter<'a> {
                 ir!(b, "  {pad} = urem i64 {gap}, {a}");
                 Self::store(b, "i64", pad, &dst_addr);
             }
+            Rvalue::ArenaAlloc { size: 0, align, .. } => emit_zero_block(b, *align, &dst_addr),
             Rvalue::ArenaAlloc { arena, size, align } => {
                 let a_ptr = self.emit_operand(b, arena);
-                let n = (*size).max(8).next_multiple_of(8);
+                let n = size.next_multiple_of(8);
                 emit_arena_bump(self, b, &a_ptr, n, *align, &dst_addr);
             }
             Rvalue::ArenaAllocBytes {
@@ -2515,22 +2528,34 @@ impl<'a> Emitter<'a> {
                     Self::store(b, "ptr", r, &dst_addr);
                     return;
                 };
-                // Rounded up to a multiple of 8, at least 8, as the static `ArenaAlloc` is; a
-                // count past `PTRDIFF_MAX` goes to the refill unrounded, where it fails, since
-                // rounding it would wrap to a small block (decision 554).
+                // No bytes are the zero block, as the static `ArenaAlloc`'s are; any other count
+                // is rounded up to a multiple of 8, which is at least 8, and a count past
+                // `PTRDIFF_MAX` goes to the refill unrounded, where it fails, since rounding it
+                // would wrap to a small block (decision 554).
+                let align = *align as usize;
+                let zero = b.tmp();
+                let (empty, bump, done) = (
+                    b.label("arena.zero"),
+                    b.label("arena.bump"),
+                    b.label("arena.done"),
+                );
+                ir!(b, "  {zero} = icmp eq i64 {n}, 0");
+                ir!(b, "  br i1 {zero}, label %{empty}, label %{bump}");
+                ir!(b, "{empty}:");
+                emit_zero_block(b, align, &dst_addr);
+                ir!(b, "  br label %{done}");
+                ir!(b, "{bump}:");
                 let padded = b.tmp();
                 let rounded = b.tmp();
-                let small = b.tmp();
-                let floored = b.tmp();
                 let huge = b.tmp();
                 let size = b.tmp();
                 ir!(b, "  {padded} = add i64 {n}, 7");
                 ir!(b, "  {rounded} = and i64 {padded}, -8");
-                ir!(b, "  {small} = icmp ult i64 {rounded}, 8");
-                ir!(b, "  {floored} = select i1 {small}, i64 8, i64 {rounded}");
                 ir!(b, "  {huge} = icmp slt i64 {n}, 0");
-                ir!(b, "  {size} = select i1 {huge}, i64 {n}, i64 {floored}");
-                emit_arena_bump(self, b, &a_ptr, size, *align as usize, &dst_addr);
+                ir!(b, "  {size} = select i1 {huge}, i64 {n}, i64 {rounded}");
+                emit_arena_bump(self, b, &a_ptr, size, align, &dst_addr);
+                ir!(b, "  br label %{done}");
+                ir!(b, "{done}:");
             }
             Rvalue::HeapAllocBytes { bytes, align } => {
                 let n = self.emit_operand(b, bytes);

@@ -43,8 +43,9 @@ pub(super) const POOL_FIRST_SLOTS: usize = 16;
 /// each `alloc_ref`'d value.
 pub(super) const TRACK_NODE: (usize, usize) = (40, 8);
 
-/// The bytes an owner bumps for an allocation of `size`: a multiple of 8, at least 8, as native
-/// `ArenaAlloc` rounds.
+/// The bytes an owner bumps for an allocation of `size`, or keeps for a block `resize` shrinks to
+/// `size`: a multiple of 8, at least 8, as native `ArenaAlloc` and rt.c's resize round. An
+/// allocation of no bytes bumps nothing (`owner_alloc`).
 pub(super) fn bump_size(size: usize) -> usize {
     size.max(8).next_multiple_of(8)
 }
@@ -573,7 +574,9 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
     /// chunk is aligned to at least `align` and has room, else a refill (rt.c's
     /// `weir_rt_arena_alloc` and `weir_rt_arena_refill`, one policy: systems.md §7).
     /// Every allocation through an owner comes here, and writes its allocator state (the
-    /// data-race monitor's `Loc::Allocator`).
+    /// data-race monitor's `Loc::Allocator`). An arena's of no bytes is a block of its own at
+    /// the root's address for it, `max(align, 16)`, which takes no bump: native code answers
+    /// that address with no chunk (rt.c `ZERO_BLOCK`), and no `resize` grows it in place.
     pub(super) fn owner_alloc(
         &mut self,
         r: Id,
@@ -583,6 +586,10 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         self.access(Loc::Allocator(r), Acc::Write)?;
         if self.regions[r].class == Some(RegionClass::Pool) {
             return self.pool_box(r, (size, align), then);
+        }
+        if size == 0 {
+            let mem = self.root_block(r, (0, align))?;
+            return self.got(then, mem);
         }
         let need = bump_size(size);
         let align = align.max(1);
@@ -640,8 +647,10 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
     /// `resize_raw` through region owner `r` of the block at byte `index` of chunk `c`, `old`
     /// bytes, to `n` bytes: an arena's newest allocation grows or shrinks in place when its
     /// chunk has room; a pool leaves the block as it is, so it fits when it already holds `n`
-    /// bytes (native `emit_resize_raw`'s read-back). A `resize` a clause performs on an owner
-    /// leaves the block as it is, which the caller reads back (decision 668).
+    /// bytes (native `emit_resize_raw`'s read-back). An arena's block of no bytes never grows in
+    /// place (`owner_alloc` made it in no chunk; one shrunk to none stays a bump of 8 but is
+    /// refused too, as rt.c refuses it). A `resize` a clause performs on an owner leaves the
+    /// block as it is, which the caller reads back (decision 668).
     pub(super) fn owner_resize(
         &mut self,
         r: Id,
@@ -653,7 +662,8 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         if self.regions[r].class == Some(RegionClass::Pool) {
             return Ok(Value::Bool(n <= old));
         }
-        let fits = self.bump_chunk(r) == Some(c)
+        let fits = old != 0
+            && self.bump_chunk(r) == Some(c)
             && (self.regions[r].store).regrows(index, bump_size(old), bump_size(n));
         if fits {
             self.regions[r].store.take(index, bump_size(n));

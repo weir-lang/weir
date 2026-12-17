@@ -1663,9 +1663,12 @@ void *weir_rt_arena_refill(WeirArena *a, uint64_t size) {
 
 // An arena's `alloc` of `size` bytes aligned to `align`, past what the inline bump serves (8,
 // and 16 padded): a bump padded to `align` by address in the bump chunk when that chunk is
-// aligned to at least `align` and has room, else `weir_rt_arena_refill_aligned`.
+// aligned to at least `align` and has room, else `weir_rt_arena_refill_aligned`. No bytes are
+// the address `ZERO_BLOCK`, no bump (the emitter's `emit_zero_block`): an empty `Buf` takes none
+// of the chunk, and growing it bumps afresh, `weir_rt_arena_resize` refusing a block not in it.
 void *weir_rt_arena_alloc(WeirArena *a, uint64_t size, uint64_t align) {
     if (align == 0) align = 1;
+    if (size == 0) return ZERO_BLOCK(align);
     if (size <= PTRDIFF_MAX && align <= arena_chunk_align(a) && arena_bump_chunk(a)) {
         size_t need = size < 8 ? 8 : ((size_t)size + 7) & ~(size_t)7;
         uintptr_t end = (uintptr_t)a->end;
@@ -1679,9 +1682,10 @@ void *weir_rt_arena_alloc(WeirArena *a, uint64_t size, uint64_t align) {
 }
 
 // `resize` of an arena: its newest allocation `p` of `old` bytes grows or shrinks in place to `n`
-// when its chunk has room.
+// when its chunk has room. A block of no bytes never does: an allocation of none is the address
+// `ZERO_BLOCK`, in no chunk, and `realloc_raw` bumps its growth without asking (decision 15263).
 uint8_t weir_rt_arena_resize(WeirArena *a, uint8_t *p, uint64_t old, uint64_t n) {
-    if (!a->chunks || old > PTRDIFF_MAX || n > PTRDIFF_MAX) return 0;
+    if (!a->chunks || old == 0 || old > PTRDIFF_MAX || n > PTRDIFF_MAX) return 0;
     size_t o = old < 8 ? 8 : ((size_t)old + 7) & ~(size_t)7;
     size_t m = n < 8 ? 8 : ((size_t)n + 7) & ~(size_t)7;
     if (p + o != a->cur || m > (size_t)(a->end - p)) return 0;
