@@ -3,22 +3,51 @@
 // capability lists, bounds and facts (parse_ty.weir), expressions, blocks and patterns
 // (parse_expr.weir), items and handlers (parse_item.weir). Each is a port of the Rust methods of
 // the same names, written as free functions over `&mut Parser`.
+//
+// The Rust parser answers `Result<T, ParseError>` everywhere and passes the error up with `?`.
+// Here a source that does not parse is an effect, `Diag`: the code that meets the error reports
+// it and stops, no signature between it and the handler carries it, and the program that runs
+// the parser decides what a rejected source becomes (docs/idioms.md §29).
+//
+// The parser borrows the source and its tokens, which own nothing, and builds the tree in the
+// region of its caller's `Alloc`: selfhost/roundtrip.weir parses into an arena it drops whole.
 use std::buf::{Buf};
-use std::bytes::{put_uint};
 use std::string::{String};
 use token::{Sym, Tok, Token, LexError};
 use token::{Ident, StrLit, ByteStr, IntNum, IntLit, CharLit, FloatLit, Punct, Label, Hole, Eof};
-use lex::{lex};
+use lex::{lex, str_value, float_digits};
 
 // The deepest nesting the parser accepts (`MAX_NESTING`, docs/syntax.md "Lexical").
 pub const MAX_NESTING: u32 = 1000;
 
-// Why the source does not parse: the byte range of the token the parser stopped at and the
-// message src/syntax/parse.rs gives.
-pub struct ParseError {
-    pub lo: usize,
-    pub hi: usize,
-    pub msg: String,
+// A source the front end rejects.
+//
+// The front end ends at its first error, as the Rust parser's `?` does: every `error` is followed
+// by `stop`, with nothing performed between them (`reject` and `Parser::fail_str` are the only
+// places either is performed), so a handler meets at most one error a `with` and nothing after it
+// runs on the parser's state.
+pub effect Diag {
+    // The source is wrong at bytes `lo..hi`, and `msg` says how, as src/syntax/lex.rs and
+    // src/syntax/parse.rs word it. The handler reads `msg` before it answers. `fallible`: a
+    // handler that keeps the error allocates, and the bare `Alloc` of a `pub fn` may fail
+    // (docs/idioms.md §7); an abort ends the parse as `stop` does.
+    fallible fn error(lo: usize, hi: usize, msg: &[u8]);
+    // Ends the work the error was met in.
+    raise fn stop() -> !;
+}
+
+// Reports `msg` at bytes `lo..hi` and stops.
+pub fn reject(lo: usize, hi: usize, msg: String) -> ! with Alloc, Diag {
+    error(lo, hi, msg.as_bytes());
+    stop()
+}
+
+// The tokens of `src` in `out`, ending in `Eof`; a source that does not lex is rejected.
+pub fn tokens(src: &[u8], out: &mut Buf<Token>) with Alloc, Panic, Diag {
+    if let Err(e) = lex(src, out) {
+        let LexError { lo, hi, msg } = e;
+        reject(lo, hi, msg)
+    }
 }
 
 // A `comptime for` binder around the expression being parsed, and whether it binds fields.
@@ -33,10 +62,23 @@ pub struct Bind {
     pub core: String,
 }
 
-// The token cursor.
+// An effect a later one may name as a parent (`effect_at`): its name and whether it has type
+// parameters.
+pub struct Earlier {
+    pub name: String,
+    pub generic: Bool,
+}
+
+// The token cursor over a source and its tokens (`tokens`), and what the file has declared so
+// far.
+//
+// It holds borrows, so a function handed it beside another borrow may, by its signature, keep
+// that borrow in it, and a second such call is R-Loan (core.md R-Store clause 4). So no function
+// here takes the parser and a borrow of the caller's: what the parser needs to look up is its own
+// (`consts`, `binds`, `effects`), and a helper answers a value instead of writing a parameter.
 pub struct Parser {
-    pub src: Buf<u8>,
-    pub toks: Buf<Token>,
+    pub src: &[u8],
+    pub toks: &[Token],
     pub pos: usize,
     // The end byte of the last consumed token.
     pub prev_hi: usize,
@@ -47,26 +89,30 @@ pub struct Parser {
     pub comptime: Buf<Binder>,
     // The names the `use` lines bind, each identifier after them read as its Core W name.
     pub binds: Buf<Bind>,
+    // The effects declared so far, the prelude's first.
+    pub effects: Buf<Earlier>,
 }
 
-// The names `toks` declares `const` outside every brace.
-fn const_names(src: &[u8], toks: &Buf<Token>) -> Buf<String> with Alloc, Panic {
+// The names `toks` declares `const` outside every brace; `const fn` declares a function.
+fn const_names(src: &[u8], toks: &[Token]) -> Buf<String> with Alloc, Panic {
     let out: Buf<String> = Buf::new();
     let depth = 0u32;
     for i in 0..toks.len() {
-        let t = toks.get_ref_checked(i);
-        match &t.tok {
+        let t = toks[i];
+        match t.tok {
             Punct(s) => {
-                if *s == Sym::LBrace {
+                if s == Sym::LBrace {
                     depth +%= 1
-                } else if *s == Sym::RBrace && 0 < depth {
+                } else if s == Sym::RBrace && 0 < depth {
                     depth -= 1
                 }
             },
             Ident => {
                 if depth == 0 && &src[t.lo..t.hi] == b"const" && i + 1 < toks.len() {
-                    let n = toks.get_ref_checked(i + 1);
-                    if let Ident = &n.tok { out.push(name_of(src, n)) }
+                    let n = toks[i + 1];
+                    if let Ident = n.tok {
+                        if &src[n.lo..n.hi] != b"fn" { out.push(name_of(src, n)) }
+                    }
                 }
             },
             _ => (),
@@ -76,7 +122,7 @@ fn const_names(src: &[u8], toks: &Buf<Token>) -> Buf<String> with Alloc, Panic {
 }
 
 // The text of the name token `t` (a label's or hole's without its sigil).
-fn name_of(src: &[u8], t: &Token) -> String with Alloc, Panic {
+fn name_of(src: &[u8], t: Token) -> String with Alloc, Panic {
     let from = match t.tok {
         Label | Hole => t.lo + 1,
         _ => t.lo,
@@ -87,15 +133,10 @@ fn name_of(src: &[u8], t: &Token) -> String with Alloc, Panic {
 }
 
 impl Parser {
-    // A parser over `src`, or the lexer's error.
-    pub fn new(src: Buf<u8>) -> Result<Parser, ParseError> with Alloc, Panic {
-        let toks: Buf<Token> = Buf::new();
-        if let Err(e) = lex(src.as_bytes(), &mut toks) {
-            let LexError { lo, hi, msg } = e;
-            return Err(ParseError { lo, hi, msg })
-        };
-        let consts = const_names(src.as_bytes(), &toks);
-        Ok(Parser {
+    // A parser over `src` and its tokens `toks`, which end in `Eof`.
+    pub fn new(src: &[u8], toks: &[Token]) -> Parser with Alloc, Panic {
+        let consts = const_names(src, toks);
+        Parser {
             src,
             toks,
             pos: 0,
@@ -104,109 +145,109 @@ impl Parser {
             consts,
             comptime: Buf::new(),
             binds: Buf::new(),
-        })
+            effects: Buf::new(),
+        }
     }
 
     // The current token.
-    pub fn peek(&self) -> &Tok with Panic {
-        &self.toks.get_ref_checked(self.pos).tok
+    pub fn peek(&self) -> Tok with Panic {
+        self.toks[self.pos].tok
     }
 
     // The token `n` after the current one, or the last (`Eof`).
-    pub fn peek_at(&self, n: usize) -> &Tok with Panic {
+    pub fn peek_at(&self, n: usize) -> Tok with Panic {
         let i = self.pos + n;
         let last = self.toks.len() - 1;
-        &self.toks.get_ref_checked(if i < last { i } else { last }).tok
+        self.toks[if i < last { i } else { last }].tok
     }
 
     // The byte range of the current token.
     pub fn lo(&self) -> usize with Panic {
-        self.toks.get_ref_checked(self.pos).lo
+        self.toks[self.pos].lo
     }
 
     pub fn hi(&self) -> usize with Panic {
-        self.toks.get_ref_checked(self.pos).hi
+        self.toks[self.pos].hi
     }
 
     pub fn bump(&mut self) with Panic {
-        self.prev_hi = self.toks.get_ref_checked(self.pos).hi;
+        self.prev_hi = self.toks[self.pos].hi;
         if self.pos + 1 < self.toks.len() { self.pos += 1 }
     }
 
-    // Consumes the current token and returns it by value.
-    pub fn take(&mut self) -> Tok with Alloc, Panic {
-        let at = self.pos;
-        let t = self.toks.get_ref_checked(at);
-        let blank = Token { tok: Eof, lo: t.lo, hi: t.hi };
+    // Consumes the current token and returns it.
+    pub fn take(&mut self) -> Token with Panic {
+        let t = self.toks[self.pos];
         self.bump();
-        let old = self.toks.replace_at_checked(at, blank);
-        let Token { tok, .. } = old;
-        tok
+        t
     }
 
-    // The error `msg` at the current token.
-    pub fn err(&self, msg: String) -> ParseError with Alloc, Panic {
-        ParseError { lo: self.lo(), hi: self.hi(), msg }
+    // Rejects the source at the current token: `msg`.
+    pub fn fail(&self, msg: String) -> ! with Alloc, Panic, Diag {
+        reject(self.lo(), self.hi(), msg)
     }
 
-    // The error at the current token `msg`, from a literal.
-    pub fn err_str(&self, msg: Str) -> ParseError with Alloc, Panic {
-        self.err(String::from_str(msg))
+    // Rejects the source at the current token: `msg`, a literal.
+    pub fn fail_str(&self, msg: Str) -> ! with Panic, Diag {
+        error(self.lo(), self.hi(), msg.as_bytes());
+        stop()
     }
 
-    // `expected <what>, found <the current token>`.
-    pub fn expected(&self, what: Str) -> ParseError with Alloc, Panic {
+    // Rejects the source: `expected <what>, found <the current token>`.
+    pub fn expected(&self, what: Str) -> ! with Alloc, Panic, Diag {
         let m = String::from_str("expected ");
         m.push_str(what);
         m.push_str(", found ");
         self.push_tok(&mut m);
-        self.err(m)
+        self.fail(m)
     }
 
-    // `expected `<what>`, found <the current token>`.
-    pub fn expected_quoted(&self, what: &[u8]) -> ParseError with Alloc, Panic {
+    // Rejects the source: `expected `<what>`, found <the current token>`.
+    pub fn expected_quoted(&self, what: &[u8]) -> ! with Alloc, Panic, Diag {
         let m = String::from_str("expected `");
         m.push_utf8_lossy(what);
         m.push_str("`, found ");
         self.push_tok(&mut m);
-        self.err(m)
+        self.fail(m)
     }
 
     // Appends how parse errors name the current token (`Display for Tok` in src/syntax/lex.rs).
     pub fn push_tok(&self, m: &mut String) with Alloc, Panic {
-        let t = self.toks.get_ref_checked(self.pos);
-        let text = &self.src.as_bytes()[t.lo..t.hi];
-        match &t.tok {
+        let t = self.toks[self.pos];
+        let text = &self.src[t.lo..t.hi];
+        match t.tok {
             Ident => {
                 m.push('`');
                 m.push_utf8_lossy(text);
                 m.push('`')
             },
-            StrLit(v) => {
+            StrLit => {
+                let v = str_value(self.src, t);
                 m.push_str("string \"");
-                m.push_utf8_lossy(v.as_bytes());
+                m.push_utf8_lossy(&v[..]);
                 m.push('"')
             },
-            ByteStr(_) => {
+            ByteStr => {
                 m.push_str("byte string ");
                 m.push_utf8_lossy(text)
             },
             IntNum(n) => {
                 m.push_str("integer ");
-                m.push_fmt(n)
+                m.push_fmt(&n)
             },
             IntLit(u, s) => {
                 m.push_str("integer ");
-                m.push_fmt(u);
+                m.push_fmt(&u);
                 if let Some(s) = s { m.push_str(s.name()) }
             },
             CharLit(_) => {
                 m.push_str("character ");
                 m.push_utf8_lossy(text)
             },
-            FloatLit(d, s) => {
+            FloatLit(s) => {
+                let d = float_digits(self.src, t, s);
                 m.push_str("float ");
-                m.push_utf8_lossy(d.as_bytes());
+                m.push_utf8_lossy(&d[..]);
                 if let Some(s) = s { m.push_str(s.name()) }
             },
             Punct(s) => {
@@ -224,12 +265,9 @@ impl Parser {
     }
 
     // Enters one level of nesting; `ascend` leaves it.
-    pub fn descend(&mut self) -> Result<Unit, ParseError> with Alloc, Panic {
-        if MAX_NESTING <= self.depth {
-            return Err(self.err_str("nesting too deep: more than 1000 levels"))
-        };
-        self.depth += 1;
-        Ok(())
+    pub fn descend(&mut self) with Panic, Diag {
+        if MAX_NESTING <= self.depth { self.fail_str("nesting too deep: more than 1000 levels") };
+        self.depth += 1
     }
 
     pub fn ascend(&mut self) {
@@ -238,7 +276,7 @@ impl Parser {
 
     pub fn is_sym(&self, s: Sym) -> Bool with Panic {
         match self.peek() {
-            Punct(x) => *x == s,
+            Punct(x) => x == s,
             _ => false,
         }
     }
@@ -246,9 +284,9 @@ impl Parser {
     // The text of token `i` if it is an identifier, else empty: for a name a `use` line binds,
     // its Core W name, as src/syntax/parse.rs `bind_imports` rewrites the tokens after them.
     pub fn text_at(&self, i: usize) -> &[u8] with Panic {
-        let t = self.toks.get_ref_checked(i);
-        let Ident = &t.tok else { return b"" };
-        let w = &self.src.as_bytes()[t.lo..t.hi];
+        let t = self.toks[i];
+        let Ident = t.tok else { return b"" };
+        let w = &self.src[t.lo..t.hi];
         for b in &self.binds { if b.name.as_bytes() == w { return b.core.as_bytes() } };
         w
     }
@@ -267,7 +305,7 @@ impl Parser {
     // Whether the token `n` after the current one is the symbol `s`.
     pub fn is_sym_at(&self, n: usize, s: Sym) -> Bool with Panic {
         match self.peek_at(n) {
-            Punct(x) => *x == s,
+            Punct(x) => x == s,
             _ => false,
         }
     }
@@ -299,53 +337,51 @@ impl Parser {
         self.eat(hit)
     }
 
-    pub fn expect_sym(&mut self, s: Sym) -> Result<Unit, ParseError> with Alloc, Panic {
-        if self.eat_sym(s) { return Ok(()) };
+    pub fn expect_sym(&mut self, s: Sym) with Alloc, Panic, Diag {
+        if self.eat_sym(s) { return };
         let m = String::from_str("expected `");
         m.push_str(s.text());
         m.push_str("`, found ");
         self.push_tok(&mut m);
-        Err(self.err(m))
+        self.fail(m)
     }
 
-    pub fn expect_kw(&mut self, k: &[u8]) -> Result<Unit, ParseError> with Alloc, Panic {
-        if self.eat_kw(k) { return Ok(()) };
-        Err(self.expected_quoted(k))
+    pub fn expect_kw(&mut self, k: &[u8]) with Alloc, Panic, Diag {
+        if !self.eat_kw(k) { self.expected_quoted(k) }
     }
 
     // An identifier, consumed (its `text_at`); `requires` and `uninit` are keywords.
-    pub fn ident(&mut self) -> Result<String, ParseError> with Alloc, Panic {
-        let Ident = self.peek() else { return Err(self.expected("identifier")) };
+    pub fn ident(&mut self) -> String with Alloc, Panic, Diag {
+        let Ident = self.peek() else { self.expected("identifier") };
         let s = String::new();
         s.push_utf8_lossy(self.word());
         if s.eq_str("requires") || s.eq_str("uninit") {
             let m = String::from_str("`");
             m.push_string(&s);
             m.push_str("` is a keyword, not an identifier");
-            return Err(self.err(m))
+            self.fail(m)
         };
         self.bump();
-        Ok(s)
+        s
     }
 
     // The name of the label or hole token at the current position, consumed.
     pub fn sigil_name(&mut self) -> String with Alloc, Panic {
-        let t = self.toks.get_ref_checked(self.pos);
-        let s = name_of(self.src.as_bytes(), t);
+        let s = name_of(self.src, self.toks[self.pos]);
         self.bump();
         s
     }
 
     // The name a declaration (`what`) introduces: no built-in type name (`reserved_decl_name`).
-    pub fn decl_name(&mut self, what: Str) -> Result<String, ParseError> with Alloc, Panic {
+    pub fn decl_name(&mut self, what: Str) -> String with Alloc, Panic, Diag {
         let lo = self.lo();
         let hi = self.hi();
-        let name = self.ident()?;
+        let name = self.ident();
         let handler = what == "handler";
         if !is_type_keyword(name.as_bytes())
             || (handler && (name.eq_str("Pool") || name.eq_str("Gen")))
         {
-            return Ok(name)
+            return name
         };
         let m = String::from_str("`");
         m.push_string(&name);
@@ -353,7 +389,7 @@ impl Parser {
         m.push_str(articled(what));
         m.push_str(" ");
         m.push_str(what);
-        Err(ParseError { lo, hi, msg: m })
+        reject(lo, hi, m)
     }
 
     // Whether the file declares a `const` named `n`.
@@ -362,34 +398,33 @@ impl Parser {
         false
     }
 
-    // An attribute name (`what`: `struct`, `handler`, `bound`), rejected if `seen` has it.
-    pub fn attr(&mut self, what: Str, seen: &mut Buf<String>) -> Result<String, ParseError> with
-        Alloc,
-        Panic,
-    {
+    // An attribute name (`what`: `struct`, `handler`, `bound`), which `once` then holds to one
+    // use.
+    pub fn attr(&mut self, what: Str) -> String with Alloc, Panic, Diag {
         let Ident = self.peek() else {
             let m = String::from_str("expected ");
             m.push_str(what);
             m.push_str(" attribute or `{`, found ");
             self.push_tok(&mut m);
-            return Err(self.err(m))
+            self.fail(m)
         };
-        let lo = self.lo();
-        let hi = self.hi();
-        let a = self.ident()?;
-        for s in &*seen {
-            if s.as_bytes() == a.as_bytes() {
-                let m = String::from_str("duplicate ");
-                m.push_str(what);
-                m.push_str(" attribute `");
-                m.push_string(&a);
-                m.push('`');
-                return Err(ParseError { lo, hi, msg: m })
-            }
-        };
-        seen.push(a.clone());
-        Ok(a)
+        self.ident()
     }
+}
+
+// Rejects the `what` attribute `a`, read at bytes `lo..hi`, if `seen` has it, and adds it.
+pub fn once(seen: &mut Buf<String>, a: &String, what: Str, lo: usize, hi: usize) with Alloc, Diag {
+    for s in &*seen {
+        if s.as_bytes() == a.as_bytes() {
+            let m = String::from_str("duplicate ");
+            m.push_str(what);
+            m.push_str(" attribute `");
+            m.push_string(a);
+            m.push('`');
+            reject(lo, hi, m)
+        }
+    };
+    seen.push(a.clone())
 }
 
 // `a` or `an` before `what`, as `crate::surface::articled` chooses it.
@@ -448,26 +483,20 @@ pub fn is_type_keyword(n: &[u8]) -> Bool {
 }
 
 // `open f, … close`: zero or more items `f` parses, comma-separated, a trailing comma allowed.
-// The parameter is named `f` so its parenthesised type fits on one line: `weir fmt` breaks a
-// longer one into a 1-tuple, `(\n fn(…) …,\n)`, which no longer checks.
 pub fn comma_list<T: owned + drops {Alloc}>(
     p: &mut Parser,
     open: Sym,
     close: Sym,
-    f: (
-        fn(&mut Parser) -> Result<T, ParseError> within edges {S} with
-            Alloc,
-            Panic {panic: terminal}
-    ),
-) -> Result<Buf<T>, ParseError> with Alloc, Panic {
-    p.expect_sym(open)?;
+    f: fn(&mut Parser) -> T,
+) -> Buf<T> with Alloc, Panic, Diag {
+    p.expect_sym(open);
     let v: Buf<T> = Buf::new();
     while !p.is_sym(close) {
-        v.push(f(p)?);
+        v.push(f(p));
         if !p.eat_sym(Sym::Comma) { break }
     };
-    p.expect_sym(close)?;
-    Ok(v)
+    p.expect_sym(close);
+    v
 }
 
 // A `comma_list`, or nothing when `open` is absent.
@@ -475,23 +504,8 @@ pub fn opt_list<T: owned + drops {Alloc}>(
     p: &mut Parser,
     open: Sym,
     close: Sym,
-    f: (
-        fn(&mut Parser) -> Result<T, ParseError> within edges {S} with
-            Alloc,
-            Panic {panic: terminal}
-    ),
-) -> Result<Buf<T>, ParseError> with Alloc, Panic {
-    if !p.is_sym(open) { return Ok(Buf::new()) };
+    f: fn(&mut Parser) -> T,
+) -> Buf<T> with Alloc, Panic, Diag {
+    if !p.is_sym(open) { return Buf::new() };
     comma_list(p, open, close, f)
-}
-
-// Appends the line a parse error prints: `error <lo> <hi> <message>`.
-pub fn put_error(out: &mut Buf<u8>, e: &ParseError) with Alloc {
-    out.extend_from_str("error ");
-    put_uint(out, u64::from(e.lo));
-    out.push(b' ');
-    put_uint(out, u64::from(e.hi));
-    out.push(b' ');
-    out.extend_from_slice(e.msg.as_bytes());
-    out.push(b'\n')
 }

@@ -1,6 +1,10 @@
 // Core W's abstract syntax, as src/syntax/ast.rs has it, less what printing never reads (spans,
-// node ids, the checker's tables). A module's variants share one namespace (reference.md §5.3),
-// so each enum's variants carry a prefix naming the enum: `TyNamed`, `ENew`, `KTail`.
+// node ids, the checker's tables). A variant is written with its enum, `Ty::Named`, `Expr::New`,
+// `Kind::Tail`: many share their name with another enum's (`Ty::Unit`, `Expr::Unit`) or with a
+// built-in type (`Ty::Int`), which a bare name stays (reference.md §5.3).
+//
+// No type here names a region: a tree is in the region of the `Alloc` its builder is handed,
+// which selfhost/roundtrip.weir makes an arena.
 use std::buf::{Buf};
 use std::string::{String};
 use std::clone::{Clone, CopyClone, DeriveClone};
@@ -8,103 +12,103 @@ use token::{IntTy, FloatTy};
 
 // A control kind: an op's, a clause's or a continuation's.
 pub enum Kind: forget copy {
-    KTail,
-    KFallible,
-    KRaise,
-    KTerminal,
-    KLinear,
-    KOnce,
+    Tail,
+    Fallible,
+    Raise,
+    Terminal,
+    Linear,
+    Once,
 }
 
 // An inline hint before a `fn` or a clause: `#[inline]`, `#[inline(always)]`, `#[inline(never)]`.
 pub enum InlineHint: forget copy {
-    HintInline,
-    HintAlways,
-    HintNever,
+    Inline,
+    Always,
+    Never,
 }
 
 // A destruction kind.
 pub enum Destr: forget copy {
-    DForget,
-    DDestruct,
-    DLinear,
+    Forget,
+    Destruct,
+    Linear,
 }
 
 pub enum Abi: forget copy {
-    AbiC,
-    AbiCUnwind,
+    C,
+    CUnwind,
 }
 
 // The owner types: `Arena`, `Tracked`, `Pool`.
 pub enum RegionClass: forget copy {
-    OwnArena,
-    OwnTracked,
-    OwnPool,
+    Arena,
+    Tracked,
+    Pool,
 }
 
 // `Rc` or `Arc`.
 pub enum Count: forget copy {
-    CountPlain,
-    CountAtomic,
+    Plain,
+    Atomic,
 }
 
 pub enum Mutability: forget copy {
-    MShared,
-    MMut,
+    Shared,
+    Mut,
 }
 
 // A length: a literal or a `const`'s name.
 pub enum Len {
-    LenLit(u64),
-    LenConst(String),
+    Lit(u64),
+    Const(String),
 }
 
 // A `Simd`'s or `Mask`'s lane type.
 pub enum Lane: forget copy {
-    LaneInt(IntTy),
-    LaneFloat(FloatTy),
+    Int(IntTy),
+    Float(FloatTy),
 }
 
 // A type (docs/syntax.md "Types").
 pub enum Ty {
-    TyUnit,
-    TyInt,
-    TyBool,
-    TyChar,
-    TyStr,
-    TyNever,
+    Unit,
+    Int,
+    Bool,
+    Char,
+    Str,
+    Never,
     // A struct or enum: its name, its home and its type arguments.
-    TyNamed(String, Option<String>, Buf<Ty>),
+    Named(String, Option<String>, Buf<Ty>),
     // `Box[r] T`.
-    TyBoxed(String, Box<Ty>),
+    Boxed(String, Box<Ty>),
     // `&{origins} mut T`.
-    TyBorrow(Mutability, Box<Ty>, Option<Buf<OriginPath>>),
-    TyRRef(String, Box<Ty>),
-    TyPtr(String, Box<Ty>),
-    TyMem(String),
-    TySlice(Box<Ty>),
-    TyGen(String, Box<Ty>),
-    TyRc(Count, String, Box<Ty>),
-    TyCont(Box<Ty>, Kind),
-    TyQueue(Box<Ty>, Kind),
-    TyNewQueue,
-    TyWaker,
-    TyFd,
-    TyAtomic(Box<Ty>),
-    TyMutex(Box<Ty>),
-    TySlots(Box<Ty>, Kind),
-    TyNewSlots,
+    Borrow(Mutability, Box<Ty>, Option<Buf<OriginPath>>),
+    RRef(String, Box<Ty>),
+    Ptr(String, Box<Ty>),
+    Mem(String),
+    Slice(Box<Ty>),
+    Gen(String, Box<Ty>),
+    Rc(Count, String, Box<Ty>),
+    Cont(Box<Ty>, Kind),
+    Queue(Box<Ty>, Kind),
+    NewQueue,
+    Waker,
+    Fd,
+    Atomic(Box<Ty>),
+    Mutex(Box<Ty>),
+    Slots(Box<Ty>, Kind),
+    NewSlots,
     // An owner: its class, its brand and its release list.
-    TyOwner(RegionClass, Option<String>, Buf<Ty>),
-    TyFn(Box<FnTy>),
+    Owner(RegionClass, Option<String>, Buf<Ty>),
+    Fn(Box<FnTy>),
     // `Box[r] dyn [mut] [&] fn …`; `true`: marked `&`, may hold borrows (R-Dyn clause 9).
-    TyDyn(String, Mutability, Bool, Box<FnTy>),
-    TyParam(String),
-    TyFixed(IntTy),
-    TyFloat(FloatTy),
-    TySimd(Len, Lane),
-    TyMask(Len, Lane),
-    TyArray(Len, Box<Ty>),
+    Dyn(String, Mutability, Bool, Box<FnTy>),
+    Param(String),
+    Fixed(IntTy),
+    Float(FloatTy),
+    Simd(Len, Lane),
+    Mask(Len, Lane),
+    Array(Len, Box<Ty>),
 }
 
 // A function type.
@@ -121,23 +125,23 @@ pub struct FnTy {
 // so a function with a limit writes such a return type in parentheses.
 pub fn ends_in_fn(t: &Ty) -> Bool {
     match t {
-        TyBoxed(_, u) => ends_in_fn(u),
-        TyBorrow(_, u, _) => ends_in_fn(u),
-        TyRRef(_, u) => ends_in_fn(u),
-        TyPtr(_, u) => ends_in_fn(u),
-        TySlice(u) => ends_in_fn(u),
-        TyGen(_, u) => ends_in_fn(u),
-        TyRc(_, _, u) => ends_in_fn(u),
-        TyArray(_, u) => ends_in_fn(u),
-        TyDyn(_, _, _, f) => ends_in_fn(&f.ret),
-        TyFn(_) => true,
+        Ty::Boxed(_, u) => ends_in_fn(u),
+        Ty::Borrow(_, u, _) => ends_in_fn(u),
+        Ty::RRef(_, u) => ends_in_fn(u),
+        Ty::Ptr(_, u) => ends_in_fn(u),
+        Ty::Slice(u) => ends_in_fn(u),
+        Ty::Gen(_, u) => ends_in_fn(u),
+        Ty::Rc(_, _, u) => ends_in_fn(u),
+        Ty::Array(_, u) => ends_in_fn(u),
+        Ty::Dyn(_, _, _, f) => ends_in_fn(&f.ret),
+        Ty::Fn(_) => true,
         _ => false,
     }
 }
 
 pub enum ParamSort: forget copy {
-    SortType,
-    SortRegion,
+    Type,
+    Region,
 }
 
 // `reflect [struct] (E, …)`.
@@ -212,42 +216,42 @@ pub struct BoundDecl {
 
 // An atom of a bound's `row { … }`.
 pub enum BoundRowAtom {
-    RowName(String),
+    Name(String),
     // `names any` or `names except { … }`, then its `ground`.
-    RowRest(Option<Buf<String>>, Option<GroundSpec>),
+    Rest(Option<Buf<String>>, Option<GroundSpec>),
 }
 
 pub enum Inside {
-    InsideName(String),
-    InsideCaptures,
+    Name(String),
+    Captures,
 }
 
 pub enum BoundAttr: forget copy {
-    BaAny,
-    BaUnpinned,
-    BaShared,
-    BaPortable,
-    BaLocal,
-    BaQuiet,
-    BaTerminates,
-    BaMovable,
-    BaForget,
+    Any,
+    Unpinned,
+    Shared,
+    Portable,
+    Local,
+    Quiet,
+    Terminates,
+    Movable,
+    Forget,
 }
 
 pub enum BoundOptIn: forget copy {
-    OptMigrates,
-    OptCross,
+    Migrates,
+    Cross,
 }
 
 pub enum RegionCap: forget copy {
-    RcAlloc,
-    RcFree,
+    Alloc,
+    Free,
 }
 
 // A capability argument: `c`, or `r.alloc`.
 pub enum CapArg {
-    CapName(String),
-    CapRegion(String, RegionCap),
+    Name(String),
+    Region(String, RegionCap),
 }
 
 // An effect's op.
@@ -279,25 +283,25 @@ pub struct BoundExpr {
 }
 
 pub enum BoundTerm {
-    BtNamed(String),
-    BtParts(Option<BoundNames>, Option<GroundSpec>, Option<Edges>),
+    Named(String),
+    Parts(Option<BoundNames>, Option<GroundSpec>, Option<Edges>),
 }
 
 pub enum BoundNames {
-    NamesAny,
-    NamesOnly(Buf<String>),
-    NamesExcept(Buf<String>),
+    Any,
+    Only(Buf<String>),
+    Except(Buf<String>),
 }
 
 // The ground atoms, one bit each in `GroundSpec::atoms`, in this order.
 pub enum GroundAtom: forget copy {
-    GHeap,
-    GBlock,
-    GIo,
-    GHalt,
-    GThread,
-    GDiverge,
-    GForeign,
+    Heap,
+    Block,
+    Io,
+    Halt,
+    Thread,
+    Diverge,
+    Foreign,
 }
 
 pub struct GroundSpec: forget copy {
@@ -353,12 +357,12 @@ pub struct EnumDecl {
 }
 
 pub enum FactOp: forget copy {
-    FoLt,
-    FoLe,
-    FoGt,
-    FoGe,
-    FoEq,
-    FoNe,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Eq,
+    Ne,
 }
 
 // An entry fact or invariant: `lhs op rhs`.
@@ -441,18 +445,18 @@ pub struct Clause {
 }
 
 pub enum Recv: forget copy {
-    RecvExcl,
-    RecvShared,
+    Excl,
+    Shared,
 }
 
 pub enum Policy: forget copy {
-    PolAny,
-    PolStrict,
+    Any,
+    Strict,
 }
 
 pub enum Dispatch: forget copy {
-    DisSame,
-    DisCross,
+    Same,
+    Cross,
 }
 
 pub struct HandlerAttrs {
@@ -465,8 +469,8 @@ pub struct HandlerAttrs {
 }
 
 pub enum Foreign: forget copy {
-    ForLink,
-    ForModel,
+    Link,
+    Model,
 }
 
 pub struct HandlerDecl {
@@ -497,15 +501,15 @@ pub struct Use {
 
 // A top-level item.
 pub enum Item {
-    ItEffect(EffectDecl),
-    ItLimit(LimitItem),
-    ItStruct(StructDecl),
-    ItEnum(EnumDecl),
-    ItFn(FnDecl),
-    ItExtern(ExternDecl),
-    ItHandler(HandlerDecl),
-    ItConst(ConstDecl),
-    ItCanon(CanonDecl),
+    Effect(EffectDecl),
+    Limit(LimitItem),
+    Struct(StructDecl),
+    Enum(EnumDecl),
+    Fn(FnDecl),
+    Extern(ExternDecl),
+    Handler(HandlerDecl),
+    Const(ConstDecl),
+    Canon(CanonDecl),
 }
 
 // A parsed `.w` file: its `use` lines and its items in source order.
@@ -521,25 +525,25 @@ pub struct Block {
 
 pub enum Stmt {
     // `let name: ty = init;`.
-    SLet(String, Option<Ty>, Expr),
-    SExpr(Expr),
+    Let(String, Option<Box<Ty>>, Expr),
+    Expr(Expr),
 }
 
 pub enum BinOp: forget copy {
-    BoLt,
-    BoGt,
-    BoLe,
-    BoGe,
-    BoEq,
-    BoWrapAdd,
-    BoWrapSub,
-    BoWrapMul,
+    Lt,
+    Gt,
+    Le,
+    Ge,
+    Eq,
+    WrapAdd,
+    WrapSub,
+    WrapMul,
 }
 
 // An `on_abort` guard, or a closure's moved value's: a block or a canonical consumer's name.
 pub enum Guard {
-    GuardBlock(Block),
-    GuardCanonical(String),
+    Block(Block),
+    Canonical(String),
 }
 
 // A value a closure moves in, with its guard.
@@ -555,9 +559,9 @@ pub struct FieldInit {
 
 // What `new` builds.
 pub enum NewInit {
-    NiStruct(Buf<FieldInit>),
-    NiVariant(Option<Buf<Expr>>),
-    NiValue(Box<Expr>),
+    Struct(Buf<FieldInit>),
+    Variant(Option<Buf<Expr>>),
+    Value(Box<Expr>),
 }
 
 // One pattern of a match arm: a variant and its binders (`_` included).
@@ -573,21 +577,21 @@ pub struct MatchArm {
 }
 
 pub enum MatchMode: forget copy {
-    MmValue,
-    MmBorrow(Mutability),
+    Value,
+    Borrow(Mutability),
 }
 
 // What a `comptime for` ranges over.
 pub enum LoopDomain {
-    LdVariants(Ty),
-    LdFields(Ty),
-    LdVariantFields(String),
+    Variants(Box<Ty>),
+    Fields(Box<Ty>),
+    VariantFields(String),
 }
 
 pub enum ReflectQuery {
-    RqName(String),
-    RqIndex(String),
-    RqTypeName(Ty),
+    Name(String),
+    Index(String),
+    TypeName(Box<Ty>),
 }
 
 // `callee<targs>[caps](args)`.
@@ -654,67 +658,69 @@ pub struct VariantMatch {
     pub otherwise: Option<Box<Expr>>,
 }
 
-// An expression (`ExprKind` of src/syntax/ast.rs).
+// An expression (`ExprKind` of src/syntax/ast.rs). A form that holds more than a few names and
+// lists is boxed, as a type written inside an expression is, so that every expression pays for
+// the common forms' size, 96 bytes, and not for a closure's.
 pub enum Expr {
-    EUnit,
-    EInt(Int),
-    EBool(Bool),
-    EChar(char),
+    Unit,
+    Int(Int),
+    Bool(Bool),
+    Char(char),
     // A string literal's value, UTF-8.
-    EStr(Buf<u8>),
-    EByteStr(Buf<u8>),
-    EVar(String),
-    EStructLit(String, Buf<Ty>, Buf<FieldInit>),
-    ENew(NewExpr),
-    EArrayLit(Buf<Expr>),
-    EField(Box<Expr>, String),
-    EBorrow(Mutability, Box<Expr>),
-    EDeref(Box<Expr>, Buf<CapArg>),
-    EAssign(Box<Expr>, Box<Expr>),
-    ECall(Call),
+    Str(Buf<u8>),
+    ByteStr(Buf<u8>),
+    Var(String),
+    StructLit(String, Buf<Ty>, Buf<FieldInit>),
+    New(Box<NewExpr>),
+    ArrayLit(Buf<Expr>),
+    Field(Box<Expr>, String),
+    Borrow(Mutability, Box<Expr>),
+    Deref(Box<Expr>, Buf<CapArg>),
+    Assign(Box<Expr>, Box<Expr>),
+    Call(Box<Call>),
     // `cap.op(args)`.
-    EPerform(String, String, Buf<Expr>),
-    EIf(Box<Expr>, Block, Block),
-    EWith(WithExpr),
-    EActivate(String, Block),
-    EDiscard(String),
-    EForget(String),
-    EDestroy(Option<Buf<CapArg>>, String),
-    EEvent(Box<Expr>),
-    ELoop(Option<String>, Block),
-    EFor(ForExpr),
-    EBlock(Block),
-    EShield(Block),
-    EWithin(BoundExpr, Block),
-    EUnsafe(Block),
-    EOnAbort(Box<Expr>, Guard),
-    EClosure(Closure),
-    EDyn(CapArg, Mutability, Bool, Box<Expr>),
-    EBinary(BinOp, Box<Expr>, Box<Expr>),
-    EResume(String, Box<Expr>),
-    ECancel(String),
-    EAbort(Box<Expr>),
+    Perform(String, String, Buf<Expr>),
+    If(Box<Expr>, Block, Block),
+    With(Box<WithExpr>),
+    Activate(String, Block),
+    Discard(String),
+    Forget(String),
+    Destroy(Option<Buf<CapArg>>, String),
+    Event(Box<Expr>),
+    Loop(Option<String>, Block),
+    For(Box<ForExpr>),
+    Block(Block),
+    Shield(Block),
+    Within(BoundExpr, Block),
+    Unsafe(Block),
+    OnAbort(Box<Expr>, Guard),
+    Closure(Box<Closure>),
+    Dyn(CapArg, Mutability, Bool, Box<Expr>),
+    Binary(BinOp, Box<Expr>, Box<Expr>),
+    Resume(String, Box<Expr>),
+    Cancel(String),
+    Abort(Box<Expr>),
     // `par cap(var in n) { body }`.
-    EPar(String, String, Box<Expr>, Block),
-    EMatch(MatchMode, Box<Expr>, Buf<MatchArm>),
-    EReturn(Option<Box<Expr>>),
-    EBreak(Option<String>, Option<Box<Expr>>),
-    EContinue(Option<String>),
-    EIntLit(u64, Option<IntTy>),
+    Par(String, String, Box<Expr>, Block),
+    Match(MatchMode, Box<Expr>, Buf<MatchArm>),
+    Return(Option<Box<Expr>>),
+    Break(Option<String>, Option<Box<Expr>>),
+    Continue(Option<String>),
+    IntLit(u64, Option<IntTy>),
     // A float literal's digits, without `_`, and its suffix.
-    EFloatLit(Buf<u8>, Option<FloatTy>),
-    EHole(String, Option<Ty>),
-    EUninit,
-    EConst(String),
-    EWithCanon(WithCanon),
-    EFieldLoop(String, LoopDomain, Block),
-    EReflectField(Box<Expr>, String),
-    EReflect(ReflectQuery),
-    EVariantMatch(VariantMatch),
-    EReflectLit(LoopDomain, String, Block),
+    FloatLit(Buf<u8>, Option<FloatTy>),
+    Hole(String, Option<Box<Ty>>),
+    Uninit,
+    Const(String),
+    WithCanon(Box<WithCanon>),
+    FieldLoop(String, LoopDomain, Block),
+    ReflectField(Box<Expr>, String),
+    Reflect(ReflectQuery),
+    VariantMatch(Box<VariantMatch>),
+    ReflectLit(LoopDomain, String, Block),
     // `[v] {}`: the variant the binder `v` stands for, which has no payload field.
-    EVariantLit(String),
-    EReflectMatch(VariantMatch),
+    VariantLit(String),
+    ReflectMatch(Box<VariantMatch>),
 }
 
 // Types, bounds and facts are copied where the parser and `fill_homes` substitute or reuse them;

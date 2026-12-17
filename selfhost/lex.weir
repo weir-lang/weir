@@ -462,15 +462,71 @@ fn sym_at(b: &[u8], i: usize) -> Option<Sym> with Panic {
     }
 }
 
+// Canonical Core W has no comments. Only an identifier, never a label, hole or piece of a
+// literal, can stand for an import the printer must rename.
+pub fn next_ident(text: &[u8], from: usize) -> Option<(usize, usize)> with Alloc, Panic {
+    let i = from;
+    while i < text.len() {
+        let c = text[i];
+        if c == b'"' || (c == b'b' && byte_at(text, i + 1, b'"')) {
+            let open = if c == b'b' { i + 1 } else { i };
+            i = string_end(text, open).expect("a printed string is closed") + 1
+        } else if word_start(c) {
+            return Some((i, word_end(text, i + 1)))
+        } else if is_digit(c) {
+            let (_, end, _) = number_end(text, i);
+            i = end
+        } else if c == b'\'' || c == b'?' {
+            if c == b'\'' {
+                if let Lit(_, end) = char_literal(text, i) {
+                    i = end;
+                    continue
+                }
+            };
+            i = sigil_name_end(text, i).expect("a printed label or hole has a name")
+        } else {
+            i += 1
+        }
+    };
+    None
+}
+
 // The error at `lo..hi` with message `m`.
 fn fail(lo: usize, hi: usize, m: Str) -> LexError with Alloc {
     LexError { lo, hi, msg: String::from_str(m) }
+}
+
+// The value of the string literal token `t` of `src`, UTF-8.
+pub fn str_value(src: &[u8], t: Token) -> Buf<u8> with Alloc, Panic {
+    let v: Buf<u8> = Buf::new();
+    decode_str(&src[t.lo + 1..t.hi - 1], &mut v).expect("a string token's body decodes");
+    v
+}
+
+// The bytes of the byte-string literal token `t` of `src`.
+pub fn byte_str_value(src: &[u8], t: Token) -> Buf<u8> with Alloc, Panic {
+    let v: Buf<u8> = Buf::new();
+    if decode_bytes(&src[t.lo + 2..t.hi - 1], &mut v).is_err() {
+        Panic.panic("a byte string token's body decodes")
+    };
+    v
+}
+
+// The digits of the float literal token `t` of `src` as written, without `_` and its `suffix`.
+pub fn float_digits(src: &[u8], t: Token, suffix: Option<FloatTy>) -> Buf<u8> with Alloc, Panic {
+    let digits = t.hi - suffix.map(|s| s.name().len()).unwrap_or(0);
+    let text: Buf<u8> = Buf::new();
+    for j in t.lo..digits { if src[j] != b'_' { text.push(src[j]) } };
+    text
 }
 
 // The tokens of `src`, which must be UTF-8, ending in `Eof`; or the first error. `out` holds the
 // tokens before the error.
 pub fn lex(src: &[u8], out: &mut Buf<Token>) -> Result<Unit, LexError> with Alloc, Panic {
     let b = src;
+    // Where a literal's body is decoded to find its errors; its value is read again where it is
+    // kept.
+    let scratch: Buf<u8> = Buf::new();
     // A byte-order mark is skipped.
     let i = if 3 <= b.len() && b[0] == 0xef && b[1] == 0xbb && b[2] == 0xbf { 3usize } else { 0 };
     while i < b.len() {
@@ -497,11 +553,11 @@ pub fn lex(src: &[u8], out: &mut Buf<Token>) -> Result<Unit, LexError> with Allo
                 return Err(fail(start, start, "unterminated byte string literal"))
             };
             i = close + 1;
-            let v: Buf<u8> = Buf::new();
-            if let Err(m) = decode_bytes(&b[start + 2..close], &mut v) {
+            scratch.clear();
+            if let Err(m) = decode_bytes(&b[start + 2..close], &mut scratch) {
                 return Err(LexError { lo: start, hi: start, msg: m })
             };
-            ByteStr(v)
+            ByteStr
         } else if word_start(c) {
             i = word_end(b, i);
             Ident
@@ -522,9 +578,7 @@ pub fn lex(src: &[u8], out: &mut Buf<Token>) -> Result<Unit, LexError> with Allo
                         msg: String::from_fmt(f"unknown float suffix `{suffix}`"),
                     })
                 };
-                let text: Buf<u8> = Buf::new();
-                for j in start..digits { if b[j] != b'_' { text.push(b[j]) } };
-                FloatLit(text, fsuffix)
+                FloatLit(fsuffix)
             } else {
                 let isuffix = IntTy::from_name(suffix);
                 if digits < end && isuffix.is_none() {
@@ -549,11 +603,11 @@ pub fn lex(src: &[u8], out: &mut Buf<Token>) -> Result<Unit, LexError> with Allo
                 return Err(fail(start, start, "unterminated string literal"))
             };
             i = close + 1;
-            let v: Buf<u8> = Buf::new();
-            if let Err(m) = decode_str(&b[start + 1..close], &mut v) {
+            scratch.clear();
+            if let Err(m) = decode_str(&b[start + 1..close], &mut scratch) {
                 return Err(fail(start, start, m))
             };
-            StrLit(v)
+            StrLit
         } else {
             let lit = if c == b'\'' { char_literal(b, i) } else { NotChar };
             match lit {
@@ -625,15 +679,15 @@ fn put_bytes_body(out: &mut Buf<u8>, s: &[u8]) with Alloc {
 }
 
 // Appends the line `dump` prints for token `t` of `src`.
-fn put_token(out: &mut Buf<u8>, src: &[u8], t: &Token) with Alloc, Panic {
+fn put_token(out: &mut Buf<u8>, src: &[u8], t: Token) with Alloc, Panic {
     let kind = match t.tok {
         Ident => "ident",
-        StrLit(_) => "str",
-        ByteStr(_) => "bytes",
+        StrLit => "str",
+        ByteStr => "bytes",
         IntNum(_) => "int",
         IntLit(_, _) => "intlit",
         CharLit(_) => "char",
-        FloatLit(_, _) => "float",
+        FloatLit(_) => "float",
         Punct(_) => "sym",
         Label => "label",
         Hole => "hole",
@@ -644,7 +698,7 @@ fn put_token(out: &mut Buf<u8>, src: &[u8], t: &Token) with Alloc, Panic {
     put_uint(out, u64::from(t.lo));
     out.push(b' ');
     put_uint(out, u64::from(t.hi));
-    match &t.tok {
+    match t.tok {
         Ident => {
             out.push(b' ');
             out.extend_from_slice(&src[t.lo..t.hi])
@@ -653,30 +707,33 @@ fn put_token(out: &mut Buf<u8>, src: &[u8], t: &Token) with Alloc, Panic {
             out.push(b' ');
             out.extend_from_slice(&src[t.lo + 1..t.hi])
         },
-        StrLit(v) => {
+        StrLit => {
             out.push(b' ');
-            put_str_body(out, v.as_bytes())
+            let v = str_value(src, t);
+            put_str_body(out, &v[..])
         },
-        ByteStr(v) => {
+        ByteStr => {
             out.push(b' ');
-            put_bytes_body(out, v.as_bytes())
+            let v = byte_str_value(src, t);
+            put_bytes_body(out, &v[..])
         },
         IntNum(n) => {
             out.push(b' ');
-            put_uint(out, (*n).wrap::<u64>())
+            put_uint(out, n.wrap::<u64>())
         },
         IntLit(u, s) => {
             out.push(b' ');
-            put_uint(out, *u);
+            put_uint(out, u);
             if let Some(s) = s { out.extend_from_str(s.name()) }
         },
         CharLit(c) => {
             out.push(b' ');
-            put_uint(out, u64::from(u32::from(*c)))
+            put_uint(out, u64::from(u32::from(c)))
         },
-        FloatLit(d, s) => {
+        FloatLit(s) => {
             out.push(b' ');
-            out.extend_from_slice(d.as_bytes());
+            let d = float_digits(src, t, s);
+            out.extend_from_slice(&d[..]);
             if let Some(s) = s { out.extend_from_str(s.name()) }
         },
         Punct(s) => {
@@ -705,7 +762,7 @@ pub fn dump(src: &[u8], out: &mut Buf<u8>) with Alloc, Panic {
         out.push(b'\n');
         return
     };
-    for t in &toks { put_token(out, src, t) }
+    for t in &toks { put_token(out, src, *t) }
 }
 
 // `lex <file.w>` prints the tokens; `lex --count <file.w>` lexes and prints only how many tokens

@@ -1,6 +1,7 @@
 //! Core W printer: renders an AST as source that parses back to the same tree (modulo spans
 //! and ids), in one canonical layout: 4-space indent, one statement per line.
 
+use std::collections::HashMap;
 use std::fmt::{self, Write};
 
 use crate::syntax::{
@@ -8,7 +9,8 @@ use crate::syntax::{
     Destr, Dispatch, EffectDecl, Ensure, EnumDecl, Expr, ExprKind, ExternDecl, FieldClause,
     FieldInit, FileId, FnDecl, Frozen, Guard, HandlerDecl, InlineHint, ItemRef, LimitItem,
     LoopDomain, MatchMode, Mutability, NewInit, OpDecl, Param, ParamSort, Policy, Program, Recv,
-    ReflectQuery, Require, Span, Stmt, StructDecl, Ty, TypeBoundDecl, TypeParam,
+    ReflectQuery, Require, Span, Stmt, StructDecl, Ty, TypeBoundDecl, TypeParam, char_literal,
+    number_end, sigil_name_end, string_end, word_end, word_start,
 };
 
 const INDENT: &str = "    ";
@@ -132,22 +134,47 @@ pub fn program(prog: &Program) -> String {
     }
     out.push('\n');
     // The file's items hold each import's Core W name; the text names it as the `use` binds.
-    let bound: std::collections::HashMap<&str, &str> = (prog.uses.iter().flat_map(|u| &u.items))
+    let bound: HashMap<&str, &str> = (prog.uses.iter().flat_map(|u| &u.items))
         .map(|i| (i.core.as_str(), i.name.as_str()))
         .collect();
-    let items = items_where(prog, |f| f == FileId::USER);
-    let mut rest = items.as_str();
-    while let Some(start) = rest.find(|c: char| c.is_ascii_alphabetic() || c == '_') {
-        out.push_str(&rest[..start]);
-        let word = &rest[start..];
-        let len =
-            (word.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))).unwrap_or(word.len());
-        let word = &word[..len];
-        out.push_str(bound.get(word).copied().unwrap_or(word));
-        rest = &rest[start + len..];
-    }
-    out.push_str(rest);
+    rename_words(&items_where(prog, |f| f == FileId::USER), &bound, &mut out);
     out
+}
+
+/// `text`, canonical Core W, appended to `out` with each identifier `bound` maps renamed. A
+/// literal (string, byte string, character, number with its suffix), a label and a hole are
+/// copied as written: the lexer's scanners find where each ends, so no text inside one is read
+/// as a name.
+fn rename_words(text: &str, bound: &HashMap<&str, &str>, out: &mut String) {
+    let b = text.as_bytes();
+    let (mut copied, mut i) = (0, 0);
+    while i < b.len() {
+        let c = b[i];
+        i = if c == b'"' || (c == b'b' && b.get(i + 1) == Some(&b'"')) {
+            let open = i + usize::from(c == b'b');
+            string_end(b, open).map_or(b.len(), |close| close + 1)
+        } else if word_start(c) {
+            let end = word_end(b, i);
+            if let Some(name) = bound.get(&text[i..end]) {
+                out.push_str(&text[copied..i]);
+                out.push_str(name);
+                copied = end;
+            }
+            end
+        } else if c.is_ascii_digit() {
+            number_end(b, i).1
+        } else if c == b'\'' {
+            match char_literal(text, i) {
+                Some(Ok((_, end))) => end,
+                _ => sigil_name_end(b, i).unwrap_or(i + 1),
+            }
+        } else if c == b'?' {
+            sigil_name_end(b, i).unwrap_or(i + 1)
+        } else {
+            i + 1
+        };
+    }
+    out.push_str(&text[copied..]);
 }
 
 /// Whether `text` holds `word` as a whole identifier.

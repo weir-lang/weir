@@ -3,10 +3,13 @@
 // `weir elaborate file.w` prints. The items are here; types, bounds and literals are in
 // print_ty.weir, blocks and expressions in print_expr.weir.
 use std::buf::{Buf};
-use std::bytes::{is_ascii_alphabetic, is_ascii_alphanumeric, put_uint};
+use std::bytes::{put_uint};
+use std::map::{HashMap};
+use lex::{next_ident};
 use std::string::{String};
 use ast::{Program, Item, EffectDecl, OpDecl, LimitItem, CanonDecl, StructDecl, EnumDecl, FnDecl};
-use ast::{ConstDecl, ExternDecl, HandlerDecl, Clause, Use, InlineHint, ends_in_fn};
+use ast::{ConstDecl, ExternDecl, HandlerDecl, Clause, Use, InlineHint, ends_in_fn, Abi, Destr};
+use ast::{Dispatch, Foreign, Policy, Recv};
 use print_ty::{put, comma, names, ty, tys, type_args, type_params, cap_params, params, require};
 use print_ty::{bound_expr, kind_name, destr_name, encode_str};
 use print_expr::{block, expr_at, Prec};
@@ -19,31 +22,30 @@ pub fn program(out: &mut Buf<u8>, prog: &Program) with Alloc, Panic {
         print_items(out, prog, &order);
         return
     };
-    for u in &prog.uses { use_line(out, u) };
+    // Two aliases can name one item; the Rust printer's reverse map keeps the last.
+    let bound: HashMap<String, String> = HashMap::new();
+    for u in &prog.uses {
+        use_line(out, u);
+        for it in &u.items {
+            bound.insert(it.core.clone(), it.name.clone());
+        }
+    };
     out.push(b'\n');
     // The file's items hold each import's Core W name; the text names it as the `use` binds.
     let items: Buf<u8> = Buf::new();
     print_items(&mut items, prog, &order);
     let text = items.as_bytes();
-    let i = 0usize;
-    while i < text.len() {
-        let c = text[i];
-        if !(is_ascii_alphabetic(c) || c == b'_') {
-            out.push(c);
-            i += 1;
-            continue
+    let copied = 0usize;
+    let cursor = 0usize;
+    while let Some((lo, hi)) = next_ident(text, cursor) {
+        if let Some(n) = bound.get_view(&text[lo..hi]) {
+            out.extend_from_slice(&text[copied..lo]);
+            put(out, n);
+            copied = hi;
         };
-        let end = i + 1;
-        while end < text.len() && (is_ascii_alphanumeric(text[end]) || text[end] == b'_') {
-            end += 1
-        };
-        let word = &text[i..end];
-        match bound_name(prog, word) {
-            Some(n) => put(out, n),
-            None => out.extend_from_slice(word),
-        };
-        i = end;
-    }
+        cursor = hi
+    };
+    out.extend_from_slice(&text[copied..text.len()])
 }
 
 // `use a::b::{x, y as z};`.
@@ -73,18 +75,10 @@ fn path(out: &mut Buf<u8>, ps: &Buf<String>) with Alloc {
     }
 }
 
-// The name a `use` binds the item of Core W name `word` to, if one does.
-fn bound_name(prog: &Program, word: &[u8]) -> Option<&String> {
-    for u in &prog.uses {
-        for it in &u.items { if it.core.as_bytes() == word { return Some(&it.name) } }
-    };
-    None
-}
-
 // The name of item `i` of `prog` when it is an effect.
 fn effect_name(prog: &Program, i: usize) -> Option<&String> with Panic {
     match prog.items.get_ref_checked(i) {
-        ItEffect(e) => Some(&e.name),
+        Item::Effect(e) => Some(&e.name),
         _ => None,
     }
 }
@@ -103,7 +97,7 @@ fn is_effect(prog: &Program, i: usize, name: &String) -> Bool with Panic {
 // one's (two effects of one name) stops at the first effect the chain moving to position `i`
 // already passed through, which is left where it is.
 fn collect_items(prog: &Program) -> Buf<usize> with Alloc, Panic {
-    let items: Buf<usize> = Buf::new();
+    let items: Buf<usize> = Buf::with_capacity(prog.items.len());
     for i in 0..prog.items.len() { items.push(i) };
     // The effects whose parents moved before them since position `i` last advanced.
     let chain: Buf<usize> = Buf::new();
@@ -136,7 +130,7 @@ fn later_parent(
     i: usize,
     chain: &Buf<usize>,
 ) -> Option<usize> with Panic {
-    let ItEffect(e) = prog.items.get_ref_checked(items.get_checked(i)) else { return None };
+    let Item::Effect(e) = prog.items.get_ref_checked(items.get_checked(i)) else { return None };
     for p in &e.parents {
         let passed = false;
         for c in chain { if is_effect(prog, *c, p) { passed = true } };
@@ -159,15 +153,15 @@ fn print_items(out: &mut Buf<u8>, prog: &Program, order: &Buf<usize>) with Alloc
 
 fn item(out: &mut Buf<u8>, i: &Item) with Alloc, Panic {
     match i {
-        ItEffect(e) => effect(out, e),
-        ItLimit(b) => limit_item(out, b),
-        ItStruct(s) => struct_decl(out, s),
-        ItEnum(e) => enum_decl(out, e),
-        ItFn(f) => fn_decl(out, f),
-        ItExtern(x) => extern_decl(out, x),
-        ItHandler(h) => handler(out, h),
-        ItConst(c) => const_decl(out, c),
-        ItCanon(c) => canon_decl(out, c),
+        Item::Effect(e) => effect(out, e),
+        Item::Limit(b) => limit_item(out, b),
+        Item::Struct(s) => struct_decl(out, s),
+        Item::Enum(e) => enum_decl(out, e),
+        Item::Fn(f) => fn_decl(out, f),
+        Item::Extern(x) => extern_decl(out, x),
+        Item::Handler(h) => handler(out, h),
+        Item::Const(c) => const_decl(out, c),
+        Item::Canon(c) => canon_decl(out, c),
     }
 }
 
@@ -326,9 +320,9 @@ fn enum_decl(out: &mut Buf<u8>, e: &EnumDecl) with Alloc {
 fn inline_hint(out: &mut Buf<u8>, hint: Option<InlineHint>, indent: Str) with Alloc {
     if let Some(h) = hint {
         out.extend_from_str(match h {
-            HintInline => "#[inline]\n",
-            HintAlways => "#[inline(always)]\n",
-            HintNever => "#[inline(never)]\n",
+            InlineHint::Inline => "#[inline]\n",
+            InlineHint::Always => "#[inline(always)]\n",
+            InlineHint::Never => "#[inline(never)]\n",
         });
         out.extend_from_str(indent)
     }
@@ -381,8 +375,8 @@ fn const_decl(out: &mut Buf<u8>, c: &ConstDecl) with Alloc, Panic {
 
 fn extern_decl(out: &mut Buf<u8>, x: &ExternDecl) with Alloc, Panic {
     out.extend_from_str(match x.abi {
-        AbiC => "extern \"C\" fn ",
-        AbiCUnwind => "extern \"C-unwind\" fn ",
+        Abi::C => "extern \"C\" fn ",
+        Abi::CUnwind => "extern \"C-unwind\" fn ",
     });
     put(out, &x.name);
     params(out, &x.params);
@@ -417,13 +411,13 @@ fn handler(out: &mut Buf<u8>, h: &HandlerDecl) with Alloc, Panic {
     put(out, &h.effect);
     type_args(out, &h.effect_args);
     let a = &h.attrs;
-    if let RecvShared = a.recv { out.extend_from_str(" shared") };
-    if let PolStrict = a.policy { out.extend_from_str(" strict") };
-    if let DisCross = a.dispatch { out.extend_from_str(" cross") };
+    if let Recv::Shared = a.recv { out.extend_from_str(" shared") };
+    if let Policy::Strict = a.policy { out.extend_from_str(" strict") };
+    if let Dispatch::Cross = a.dispatch { out.extend_from_str(" cross") };
     if a.fix { out.extend_from_str(" fix") };
     // The parser has no `linear` handler attribute; printing one makes the gap visible.
     match a.destr {
-        DForget => (),
+        Destr::Forget => (),
         d => {
             out.push(b' ');
             out.extend_from_str(destr_name(d));
@@ -435,8 +429,8 @@ fn handler(out: &mut Buf<u8>, h: &HandlerDecl) with Alloc, Panic {
     };
     if let Some(f) = h.foreign {
         out.extend_from_str(match f {
-            ForLink => " link",
-            ForModel => " model",
+            Foreign::Link => " link",
+            Foreign::Model => " model",
         })
     };
     out.extend_from_str(" {");

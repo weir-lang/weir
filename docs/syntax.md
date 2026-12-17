@@ -18,7 +18,7 @@ Core W is explicit: every capability is passed by name, every drop is a `destroy
 - Whitespace is insignificant; blocks use braces.
 - Positions: `file:line:col`, 1-based, `col` in characters (a tab is one column); in the prelude `<prelude>:line:col`. Parsing stops at the first error, `file:line:col: parse error: …`; at end of input it points just past the last character.
 - `x,*` is zero or more comma-separated `x` with an optional trailing comma; every comma list (parameters, arguments, capabilities, fields, a limit's names and ground atoms, rows, edges) works so.
-- Nesting depth is bounded by `syntax::MAX_NESTING` (1000): each expression, block, type, prefix `&`/`*`, `if` condition, and each operand of a `+%`/`-%` chain, `.field` chain, `on_abort` chain or `else if` arm is one level. Deeper input is the parse error `nesting too deep`. The bound keeps parsing, checking and running inside a 64 MiB stack in a debug build; `weir` runs them on a 256 MiB thread.
+- Nesting depth is bounded by `syntax::MAX_NESTING` (1000): each expression, block, type, prefix `&`/`*`, `dyn[c]` box of a closure, `if` condition, and each operand of a `+%`/`-%` chain, `.field` chain, `on_abort` chain or `else if` arm is one level. Deeper input is the parse error `nesting too deep`. The bound keeps parsing, checking and running inside a 64 MiB stack in a debug build; `weir` runs them on a 256 MiB thread.
 
 ## Items
 

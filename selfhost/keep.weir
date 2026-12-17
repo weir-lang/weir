@@ -1,0 +1,103 @@
+// A consumer of the front end that keeps what it rejects instead of printing it, and the
+// regression for `Diag`'s `error` being `fallible`: `Keep`'s clause allocates, under the bare
+// `Alloc` of a `pub fn`, which may fail (docs/idioms.md §7). The second test refuses each
+// allocation in turn, those of the clause included, and each refusal ends the parse.
+//
+//   weir test selfhost/keep.weir
+use std::buf::{Buf};
+use std::string::{String};
+use std::test::{assert, assert_eq};
+use token::{Token};
+use parse::{Parser, Diag, tokens};
+use parse_item::{program};
+
+// Where a source was rejected, and why, as `roundtrip.weir` prints it.
+pub struct Rejection {
+    pub lo: usize,
+    pub hi: usize,
+    pub msg: String,
+}
+
+// Counts the errors the parse meets in `met`, then keeps each in `out`; the parse answers `false`.
+handler Keep(mut met: &mut usize, out: &mut Buf<Rejection>) for Diag -> Bool with Alloc {
+    fn error(lo, hi, msg) {
+        *self.met +%= 1;
+        let m = String::new();
+        m.push_utf8_lossy(msg);
+        self.out.push(Rejection { lo, hi, msg: m })
+    }
+    fn stop() {
+        false
+    }
+}
+
+// Whether `src` parses; when it does not, `met` counts the error and `out` gets it.
+pub fn parses(src: &[u8], met: &mut usize, out: &mut Buf<Rejection>) -> Bool with Alloc, Panic {
+    with Keep(met, out) {
+        let toks: Buf<Token> = Buf::new();
+        tokens(src, &mut toks);
+        let p = Parser::new(src, &toks[..]);
+        let _ = program(&mut p);
+        true
+    }
+}
+
+// Grants `left` allocations and refuses the next, which ends its `with` with `false`
+// (tests/std/alloc_fail_sweep.weir).
+handler Quota(mut left: Int) for Alloc in up with up: Alloc {
+    fallible fn alloc(l: Layout) {
+        if self.left == 0 {
+            abort(false)
+        } else {
+            self.left -%= 1;
+            up.alloc(l)
+        }
+    }
+    fn free(p: Mem) {
+        up.free(p)
+    }
+    fn resize(p: &mut Mem, l: Layout) {
+        up.resize(p, l)
+    }
+}
+
+#[test]
+fn keeps_what_it_rejects() with Alloc, Panic {
+    let met = 0usize;
+    let out: Buf<Rejection> = Buf::new();
+    assert(parses(b"fn f() -> Int { 1 }\n", &mut met, &mut out), "a function parses");
+    assert(!parses(b"fn f() -> Int { \"abc", &mut met, &mut out), "an open string parses");
+    assert(!parses(b"fn main( {", &mut met, &mut out), "an open list parses");
+    assert_eq(met, 2);
+    assert_eq(out.len(), 2);
+    assert_eq((out[0].lo, out[0].hi), (16, 16));
+    assert_eq(out[0].msg.as_bytes(), b"unterminated string literal");
+    assert_eq((out[1].lo, out[1].hi), (9, 10));
+    assert_eq(out[1].msg.as_bytes(), b"expected identifier, found `{`")
+}
+
+#[test]
+fn a_refused_allocation_ends_the_parse() with Alloc, Panic {
+    let src = b"fn main( {";
+    let (k, in_clause) = (0, 0usize);
+    loop {
+        let met = 0usize;
+        let out: Buf<Rejection> = Buf::new();
+        let done = with Quota(k) {
+            parses(src, &mut met, &mut out);
+            true
+        };
+        if done {
+            assert_eq(met, 1);
+            assert_eq(out.len(), 1);
+            assert_eq(out[0].msg.as_bytes(), b"expected identifier, found `{`");
+            break
+        };
+        // Refused before the error, or inside its clause: never after it, never kept.
+        assert(met <= 1, "the parse went on after its error");
+        assert_eq(out.len(), 0);
+        if met == 1 { in_clause +%= 1 };
+        k +%= 1
+    };
+    assert(0 < in_clause, "no allocation of the clause was refused")
+}

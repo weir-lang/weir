@@ -963,6 +963,66 @@ fn within_and_portable_after_a_dyn_are_the_enclosing_fn_types() {
     }
 }
 
+/// A `.w` file's text names each import as its `use` binds it, but only where the text holds a
+/// name: a string, a byte string, a label and a hole spelling an import's Core W name keep it,
+/// and a character or a numeric literal does not end the scan early. The printer once renamed
+/// every matching word, literals included, so the reprinted program changed its values.
+#[test]
+fn import_names_are_restored_only_in_identifiers() {
+    let src = r#"use std::buf::{Buf, Buf::capacity as bcap, Buf::is_empty as empty};
+fn f(b: &Buf<Int>) -> usize {
+    let s = "Buf__std__buf \"bcap\" Buf__std__buf__capacity\\";
+    let y = b"Buf__std__buf__is_empty\\";
+    let q = '"';
+    let e = '\'';
+    let n = 0x1fu8;
+    let h: Bool = ?Buf__std__buf;
+    loop 'Buf__std__buf { break 'Buf__std__buf; };
+    if empty(b) { 0usize } else { bcap(b) }
+}
+"#;
+    let printed = roundtrip(&Analysis::new("aliases.w", src)).unwrap_or_else(|e| panic!("{e}"));
+    for kept in [
+        r#""Buf__std__buf \"bcap\" Buf__std__buf__capacity\\""#,
+        r#"b"Buf__std__buf__is_empty\\""#,
+        "'\"'",
+        "?Buf__std__buf",
+        "loop 'Buf__std__buf {",
+        "break 'Buf__std__buf;",
+        "fn f(b: &Buf<Int>",
+        "if empty(b) { 0usize } else { bcap(b) }",
+    ] {
+        assert!(printed.contains(kept), "`{kept}` not in:\n{printed}");
+    }
+}
+
+/// Each `dyn[c]` box is one nesting level (syntax.md "Lexical"): the parser once read the boxed
+/// operand outside the bound, so a long enough chain of boxes overflowed the stack where any
+/// other chain is `nesting too deep`. Half the bound in boxes stays under it and meets the
+/// closure check; the bound's worth is past it. On a thread of `weir`'s own stack, whatever the
+/// harness's.
+#[test]
+fn dyn_boxes_count_against_the_nesting_bound() {
+    let max = weir::syntax::MAX_NESTING as usize;
+    let error = |boxes: usize| {
+        let src = format!(
+            "fn main() -> Unit {{ let b = {}|x: Int| -> Int {{ x }}; }}\n",
+            "dyn[a] ".repeat(boxes)
+        );
+        let parsed = std::thread::Builder::new()
+            .stack_size(weir::STACK_BYTES)
+            .spawn(move || parse(FileId::USER, "dyn.w", &src).map(drop))
+            .expect("parser thread starts")
+            .join()
+            .expect("parser does not panic");
+        parsed.expect_err("a box of a box is no closure literal")
+    };
+    let under = error(max / 2);
+    assert!(under.contains("boxes a closure literal"), "{under}");
+    let past = error(max);
+    assert!(past.contains("nesting too deep"), "{past}");
+}
+
 /// A fact term; with `consts`, it may add or subtract `N` and `M`, which the program declares,
 /// up to three times in all.
 fn fact_term(tc: &TestCase, consts: bool) -> FactTerm {

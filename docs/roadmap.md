@@ -58,6 +58,8 @@ The disagreements found and fixed before 0.1 are listed under [Interpreter and n
 
 **Checker precision** (sound, but rejects or demands more than it should)
 
+- Iterating a buffer field of a boxed `match` payload (`for x in n.xs.iter_mut()`) can fail with `R-EntryFact` on the buffer's own length. Bind `let xs = &mut n.xs;` first and iterate `xs`.
+- A `match` inside a mutable iteration can fail with `R-Loan` when two arms match the same variant and the first inspects a nested pattern (`Let(Some(t), _)` before `Let(_, x)`). Moving that `match` into a function called on the element works.
 - In a `shared` handler a `mut` field is a cell: read it by copy and write it by assignment; borrowing it in a clause is an error. A handler that must let its caller see or change such a field lends it to a callback, `shared` or not; a field not declared `mut` is lent. Before this rule a program could borrow such a field while a call wrote it, and its native binary printed one value at `-O0` and another at `-O` (the optimizer assumed nothing wrote what the borrow points to).
 - Index facts relate two variables (`x - y <= c`): `xs[lo + w]` over three takes a `let` per step or a guard. A count inside an `Ok` or a `Some` carries the bound its function declares (`recv`'s `Ok(k) => k <= b.len`, for the view it was handed; decision 11581), but `got + k <= b.len()` over a view `&mut b[got..]` relates three values, which facts do not: keep `if k <= b.len() - got` there (decision 11580).
 - Two spawned children that each write a different captured local are rejected as a race; hand each its own `&mut` through `par`, or use an atomic or a channel.

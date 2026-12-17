@@ -502,7 +502,7 @@ impl Parser {
                     self.expect_sym(Sym::RBracket)?;
                     let mutability = Mutability::of(self.eat_kw("mut"));
                     let holds = DynHolds::of(self.eat_sym(Sym::Amp));
-                    let closure = self.primary()?;
+                    let closure = self.nested(Self::primary)?;
                     if !matches!(closure.kind, ExprKind::Closure { .. }) {
                         return self.err("`dyn[c]` boxes a closure literal");
                     }

@@ -1,17 +1,36 @@
-// The Core W front end end to end: parses the `.w` file named by its argument, fills its homes and
+// The Core W front end end to end: parses a `.w` path relative to `cwd`, fills its homes and
 // prints it, which for a file the Rust front end parses is byte for byte what `weir elaborate`
 // prints; a file that does not parse prints `error <lo> <hi> <message>` and exits 1.
 //
 //   weir run selfhost/roundtrip.weir -- tests/corpus/accept/A-abort-closure.w
 //   weir build -O selfhost/roundtrip.weir -o roundtrip && ./roundtrip file.w
+//
+// This file chooses where everything lives. The source and the tokens are on the heap; the tree
+// and the printed text are in one arena, released whole: nothing in the tree is freed one piece
+// at a time.
 use std::buf::{Buf};
 use std::env::{arg};
 use std::fs::{Blocking, cwd};
+use std::string::{println};
 use std::utf8::{valid_up_to};
-use parse::{Parser, put_error};
+use token::{Token};
+use parse::{Parser, Diag, tokens};
 use parse_item::{program};
 use fill::{fill_homes};
 use print;
+
+// What a rejected source becomes: its line on stdout, `error <lo> <hi> <message>`, and exit 1.
+// The line is formatted from the borrowed message, with no allocation, so `error` never aborts
+// here. The message is UTF-8 (the parser builds it from a UTF-8 source), which the hole writes
+// as it is.
+handler Report for Diag -> ExitCode with Stdout {
+    tail fn error(lo, hi, msg) {
+        println(f"error {lo} {hi} {msg}")
+    }
+    fn stop() {
+        ExitCode::FAILURE
+    }
+}
 
 fn main() -> ExitCode with Sys, Env, Alloc, Panic, Stdout, Stderr {
     let Some(path) = arg(0) else {
@@ -32,22 +51,21 @@ fn main() -> ExitCode with Sys, Env, Alloc, Panic, Stdout, Stderr {
         Stderr.write("roundtrip: the file is not UTF-8\n");
         return ExitCode::FAILURE
     };
-    let out: Buf<u8> = Buf::new();
-    let parsed = match Parser::new(src) {
-        Ok(p) => program(&mut p),
-        Err(e) => Err(e),
-    };
-    let code = match parsed {
-        Ok(prog) => {
-            fill_homes(&mut prog);
-            print::program(&mut out, &prog);
-            ExitCode::SUCCESS
-        },
-        Err(e) => {
-            put_error(&mut out, &e);
-            ExitCode::FAILURE
-        },
-    };
-    Stdout.write_bytes(out.as_bytes());
-    code
+    with Report {
+        let toks: Buf<Token> = Buf::new();
+        tokens(src.as_bytes(), &mut toks);
+        // In a block of its own: the tree borrows the tokens, so its arena is released first.
+        {
+            let tree = arena();
+            with tree {
+                let p = Parser::new(src.as_bytes(), &toks[..]);
+                let prog = program(&mut p);
+                fill_homes(&mut prog);
+                let out: Buf<u8> = Buf::with_capacity(src.len());
+                print::program(&mut out, &prog);
+                Stdout.write_bytes(out.as_bytes());
+                ExitCode::SUCCESS
+            }
+        }
+    }
 }

@@ -12,8 +12,8 @@ mod item;
 mod ty;
 
 /// Deepest syntactic nesting the parser accepts. Every later pass recurses on the tree, so the
-/// bound counts tree depth: expressions, blocks, types, prefix operators, and one level per
-/// operand of a `+`/`-` chain, `.field` chain, `on_abort` chain or `else if` arm.
+/// bound counts tree depth: expressions, blocks, types, prefix operators, `dyn[c]` boxes, and one
+/// level per operand of a `+`/`-` chain, `.field` chain, `on_abort` chain or `else if` arm.
 pub const MAX_NESTING: u32 = 1000;
 
 /// Type names built into the grammar; no struct, effect or handler may be declared with one.

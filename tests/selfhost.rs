@@ -184,6 +184,16 @@ fn interpreted_lexer_matches_on_a_sample() {
     });
 }
 
+#[test]
+fn buffered_diagnostics_under_fallible_allocation() {
+    let out = Command::new(env!("CARGO_BIN_EXE_weir"))
+        .current_dir(root())
+        .args(["test", "selfhost/keep.weir"])
+        .output()
+        .expect("run the diagnostic consumer");
+    assert!(out.status.success(), "{out:?}");
+}
+
 /// The corpus files the self-hosted front end round-trips, one path per line, sorted:
 /// `selfhost/roundtrip.pass`.
 const PASS_LIST: &str = "selfhost/roundtrip.pass";
@@ -196,6 +206,105 @@ const SAMPLE_LIST: &str = "selfhost/roundtrip.sample";
 struct Run {
     printed: Vec<u8>,
     code: Option<i32>,
+}
+
+fn native_roundtrip(exe: &Path, cwd: &Path, file: &Path) -> Run {
+    let out = Command::new(exe)
+        .current_dir(cwd)
+        .arg(file)
+        .output()
+        .expect("run the native round trip");
+    Run {
+        printed: out.stdout,
+        code: out.status.code(),
+    }
+}
+
+// Agreement alone misses a bug shared with the Rust front end.
+fn grammar_edges(exe: &Path, dir: &Scratch) {
+    let file = Path::new("edge.w");
+    let input = dir.join(file);
+    let run = |src: &[u8]| {
+        std::fs::write(&input, src).unwrap();
+        native_roundtrip(exe, dir.path(), file)
+    };
+    let stable = |src: &str| {
+        let first = run(src.as_bytes());
+        assert_eq!(first.code, Some(0), "{src}: {first:?}");
+        let (ok, want) = elaborate(&input);
+        assert!(ok, "Rust parser rejected {src}");
+        assert_eq!(first.printed, want, "{src}");
+        assert_eq!(run(&first.printed), first, "reparse of {src}");
+        String::from_utf8(first.printed).unwrap()
+    };
+    for expr in [
+        "{ longer_than_the_indentation }",
+        "dyn[c] mut & |x: Int| -> Int { x }",
+        "*([a].f)",
+        "if ([a]) {} else {}",
+        "for i in 0..([a]) {}",
+        "for i in 0..=(x > [b]) { [a] }",
+        "par[c] i in 0..([a]) {}",
+        "match ([a]) {}",
+        "match (&x == [b]) {}",
+    ] {
+        stable(&format!("fn main() -> Unit {{ {expr} }}"));
+    }
+    let text = stable(
+        r#"use std::buf::{Buf as First, Buf as List, Buf::new as make};
+fn f() -> First<Int> { let quote = '"'; make<Int>[a]() }
+fn main() -> Str {
+    let b = b"Buf__std__buf";
+    let h = ?Buf__std__buf;
+    loop 'Buf__std__buf { break 'Buf__std__buf "\"Buf__std__buf__new\" Buf__std__buf" }
+}"#,
+    );
+    for kept in [
+        r#"b"Buf__std__buf""#,
+        r#""\"Buf__std__buf__new\" Buf__std__buf""#,
+        "fn f() -> List<Int>",
+        "make<Int>[a]()",
+        "?Buf__std__buf",
+        "loop 'Buf__std__buf",
+        "break 'Buf__std__buf",
+    ] {
+        assert!(text.contains(kept), "missing {kept} in {text}");
+    }
+
+    let limit = weir::syntax::MAX_NESTING as usize;
+    // The function block and its tail expression already occupy two levels.
+    for expr in [
+        format!("1{}", " +% 1".repeat(limit - 2)),
+        format!("{}x", "&".repeat(limit - 2)),
+        format!("x{}", ".f".repeat(limit - 2)),
+        format!("{}{{}}", "if true {} else ".repeat(limit - 2)),
+    ] {
+        stable(&format!("fn main() -> Int {{ {expr} }}"));
+    }
+    let prefix = "fn main() -> Int { ";
+    for (operand, reason) in [
+        (
+            "dyn[b] |x: Int| -> Int { x }",
+            "`dyn[c]` boxes a closure literal",
+        ),
+        ("dyn[b] mut & (", "expected expression"),
+    ] {
+        let got = run(format!("{prefix}dyn[a] {operand} }}").as_bytes());
+        assert_eq!(got.code, Some(1));
+        let message = String::from_utf8(got.printed).unwrap();
+        assert!(message.contains(reason), "{message}");
+    }
+    for (part, count, token) in [("dyn[c] ", 30_000, "dyn"), ("&", limit - 1, "x")] {
+        let src = format!("{prefix}{}x }}", part.repeat(count));
+        let got = run(src.as_bytes());
+        let lo = prefix.len() + (limit - 1) * part.len();
+        let hi = lo + token.len();
+        assert_eq!(got.code, Some(1), "{part}: {got:?}");
+        assert_eq!(
+            String::from_utf8(got.printed).unwrap(),
+            format!("error {lo} {hi} nesting too deep: more than {limit} levels\n")
+        );
+    }
 }
 
 /// `weir elaborate <f>`: its output and whether it succeeded.
@@ -296,20 +405,13 @@ fn pin_verdict_only_fails_on_pinned_files() {
 fn roundtrip_share_never_falls() {
     let dir = Scratch::new("selfhost-rt");
     let exe = build_native(&dir, "roundtrip");
+    grammar_edges(&exe, &dir);
     let files: Vec<String> = (corpus_files().iter())
         .map(|f| f.display().to_string())
         .collect();
     assert!(files.len() > 6000, "only {} corpus files", files.len());
     let passed: Vec<bool> = par_map(&files, |f| {
-        let got = Command::new(&exe)
-            .current_dir(root())
-            .arg(f)
-            .output()
-            .expect("run the native round trip");
-        let run = Run {
-            printed: got.stdout,
-            code: got.status.code(),
-        };
+        let run = native_roundtrip(&exe, root(), Path::new(f));
         round_trips(&run, &elaborate(Path::new(f)))
     });
     let mut passing: Vec<String> = (files.iter().zip(&passed))
@@ -372,15 +474,7 @@ fn interpreted_disagreements(exe: &Path) -> Vec<String> {
     }
     assert!(!files.is_empty(), "{SAMPLE_LIST} names no file");
     par_map(&files, |f| {
-        let native = Command::new(exe)
-            .current_dir(root())
-            .arg(f)
-            .output()
-            .expect("run the native round trip");
-        let native = Run {
-            printed: native.stdout,
-            code: native.status.code(),
-        };
+        let native = native_roundtrip(exe, root(), Path::new(f));
         let out = Command::new(env!("CARGO_BIN_EXE_weir"))
             .current_dir(root())
             .args([
