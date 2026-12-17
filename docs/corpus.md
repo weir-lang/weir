@@ -5939,6 +5939,8 @@ The survivors of the landing pass over the vector forms of round r7400 (mutants.
 
 The decision-changing ones of the survivors earlier rounds left untriaged (the checker's 22 old gaps of round r10335, the carrier scope's seven of round r10144, the surface elaborator's of round r10335), each a case its mutant fails, probed on the pass's own build.
 
+**R-glue-callee-get-after-replay** ❌ R-RegionRef: `Watcher`'s glue reads its `Rc[home]` peer three calls down, in `p3`, so it performs `get⟨t⟩` in the tracked region `t` that releases it, as in R-rc-tracked-glue-reads-region
+
 **R-handout-once-clause-return-not-op-result** ❌ R-Escape, R-HandOut: a `once` clause's value goes to the `with`, not to the perform site, so the op's declared result origin `{x}` does not judge it; only its tail-like clauses' values are op results
 
 **A-loan-backing-answer-kept** ✅ R-Loan: a `once` clause that resumes and returns the `with`'s value, an arena over `Tr`, releases nothing at the `with`'s exit, so a borrow of `p`'s state live across it meets no backing
@@ -7904,6 +7906,8 @@ Writing §8 found programs that `weir check` accepted and `weir explore` ran int
 **R-migrate-callee-moves-then-aborts** ❌ R-Migrate, R-Bound: its vehicle suspends on a `WorkStealing` that `main` installs (decision 13640).
 
 **R-migrate-canonical-guard-token** ❌ R-Migrate: its vehicle suspends on a `WorkStealing` that `main` installs (decision 13640).
+
+**R-migrate-clause-abort-two-guards** ❌ R-Migrate, R-Bound, R-Conform: `H`'s clause guards its abort through `e` with two moving guards, of `mv` and of `mw`, so the hold it hands the `with` names both (decision 15210).
 
 **R-migrate-clause-abort-value-delta** ❌ R-Migrate, R-Conform: its vehicle suspends on a `WorkStealing` that `main` installs (decision 13640).
 

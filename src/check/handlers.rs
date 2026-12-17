@@ -4408,3 +4408,25 @@ fn cleanup(
         tokens,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A `tail` clause typed by nothing returns no value to its `with`, so a repeat of its silent
+    /// check may be skipped; a `fallible` clause's `abort` value reaches the `with`.
+    #[test]
+    fn a_clause_fixes_the_answer_only_through_a_value_reaching_the_with() {
+        let src = "effect E { tail op get() -> Int; fallible op fail() -> Int; }
+handler H for E { tail get() { 1 } fallible fail() { abort(2) } }
+fn main() -> Int { with h = H { h.get() } }";
+        let prog = crate::Analysis::new("t.w", src)
+            .into_program()
+            .expect("parses");
+        let h = (prog.handlers.iter()).find(|h| h.name == "H").expect("H");
+        let fixes: Vec<(&str, bool)> = (h.clauses.iter())
+            .map(|cl| (cl.op.as_str(), fixes_no_answer(cl)))
+            .collect();
+        assert_eq!(fixes, [("get", true), ("fail", false)]);
+    }
+}

@@ -211,10 +211,10 @@ impl Loading<'_> {
                 for u in uses {
                     ld.resolve(&u.path, u.span, entry_dir, None, sources);
                 }
-                // A std module names every std module its bodies need in its own `use` lines, so a
-                // Core W file reaching only std loads what those lines reach (decision 6791); one
-                // reaching a surface module of a package loads what a surface entry loads.
-                in_std = (!ld.files.is_empty()).then_some(false);
+                // A Core W `use` reaches std alone, and a std module names every std module its
+                // bodies need in its own `use` lines, so a Core W file loads what those lines
+                // reach (decision 6791) and no implicit module.
+                in_std = None;
             }
         }
         // A surface program outside std loads what it names of std (decision 8700); std's own
@@ -249,7 +249,6 @@ impl Loading<'_> {
             // a file outside std names one of its type's methods or consts, unless `lazy` is off.
             if idx == ld.files.len()
                 && let Some(in_std) = in_std.take()
-                && !(core && (ld.files.iter()).all(|f| crate::stdlib::is_std(Path::new(&f.name))))
             {
                 let at = Span {
                     file: FileId::ENTRY,

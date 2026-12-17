@@ -16,7 +16,7 @@ use std::time::Duration;
 use crate::compile;
 use crate::exec::{self, Cap, Death, Exit};
 use crate::out::{Outcome, Reach, Sampled};
-use crate::suite::{Env, Suite, TestRef};
+use crate::suite::{self, Env, Suite, TestRef};
 
 pub struct Ctx<'a> {
     pub suite: &'a Suite,
@@ -299,16 +299,16 @@ fn capped(
 ) -> Result<(Option<String>, Death), String> {
     let text = std::fs::read_to_string(log).unwrap_or_default();
     let started = (text.lines().last())
-        .and_then(|l| l.strip_prefix("test ")?.strip_suffix(" ... "))
-        .and_then(|name| ctx.suite.find(ctx.suite.targets[target].name, name));
+        .and_then(suite::libtest)
+        .filter(|(_, result)| result.is_empty())
+        .and_then(|(name, _)| ctx.suite.find(ctx.suite.targets[target].name, name));
     if let Some(t) = started {
         return Ok((Some(ctx.suite.label(t)), Death::Cap));
     }
     let mut left: Vec<TestRef> = (group.iter().copied())
         .filter(|&t| {
             let name = &ctx.suite.test(t).name;
-            !(text.lines())
-                .any(|l| l == format!("test {name} ... ok") || l == format!("ok   {name}"))
+            !text.lines().any(|l| suite::passed(l, name))
         })
         .collect();
     // Twice what the tests that may run at once took unmutated, and a gigabyte.
@@ -391,12 +391,16 @@ pub fn run_tests(
 /// The first failing test `log` names: libtest's `test <name> ... FAILED`, a custom harness's
 /// `FAIL <name>`.
 pub fn failed(log: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(log).ok()?;
+    first_failed(&std::fs::read_to_string(log).ok()?)
+}
+
+/// `failed`, of a log's text.
+fn first_failed(text: &str) -> Option<String> {
     text.lines().find_map(|l| {
-        (l.strip_prefix("test ")
-            .and_then(|r| r.strip_suffix(" ... FAILED")))
-        .or_else(|| l.strip_prefix("FAIL "))
-        .map(|n| n.trim().to_string())
+        let libtest = suite::libtest(l).filter(|(_, result)| *result == "FAILED");
+        (libtest.map(|(name, _)| name))
+            .or_else(|| l.strip_prefix("FAIL "))
+            .map(|n| n.trim().to_string())
     })
 }
 
@@ -434,6 +438,19 @@ mod tests {
         (s.stages.iter())
             .map(|s| (s.target, s.tests.iter().map(|t| t.test).collect()))
             .collect()
+    }
+
+    #[test]
+    fn a_should_panic_test_is_read_by_its_own_name() {
+        let line = "test a::stops - should panic ... ok";
+        assert_eq!(suite::libtest(line), Some(("a::stops", "ok")));
+        assert!(suite::passed(line, "a::stops"));
+        assert!(suite::passed("ok   reject/R-x.w", "reject/R-x.w"));
+        assert!(!suite::passed("test a::stops ... FAILED", "a::stops"));
+        assert_eq!(suite::libtest("test a::stops ... "), Some(("a::stops", "")));
+        assert_eq!(suite::libtest("test result: ok. 1 passed; 0 failed"), None);
+        let log = "running 1 test\ntest a::stops - should panic ... FAILED\n";
+        assert_eq!(first_failed(log).as_deref(), Some("a::stops"));
     }
 
     #[test]

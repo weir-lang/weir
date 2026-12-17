@@ -8,15 +8,15 @@ use std::process::Command;
 
 use super::common::{self, OutputWithin, Scratch};
 
-/// `weir <args>` in `cwd` with the per-user cache in `cache` and both caches on, `vars` set:
-/// (exit code, stdout, stderr). A mutation pass's `WEIR_SCHEMA_MUTANT` is kept.
+/// `weir <args>` in `cwd` with the per-user cache in `cache` and both caches on by name, so
+/// under a mutation pass's recording too, `vars` set: (exit code, stdout, stderr). A pass's
+/// `WEIR_SCHEMA_MUTANT` is kept.
 fn cached(cwd: &Path, cache: &Path, vars: &[(&str, &str)], args: &[&str]) -> (i32, String, String) {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_weir"));
     cmd.current_dir(cwd)
         .env("XDG_CACHE_HOME", cache)
-        .env_remove("WEIR_CHECK_CACHE")
-        .env_remove("WEIR_TEST_CACHE")
-        .env_remove("WEIR_SCHEMA_REACH")
+        .env("WEIR_CHECK_CACHE", "1")
+        .env("WEIR_TEST_CACHE", "1")
         .args(args);
     for (k, v) in vars {
         cmd.env(k, v);
@@ -70,10 +70,11 @@ fn tr() with Sys, Alloc, Panic {
 }
 ";
 
-/// A run keeps one entry per test that reads no host file, and a second run prints the same
-/// from them, writing none; an edit of `b` is a miss for the tests reaching it alone; a line
-/// added above every item leaves each pass's key but moves the failure's lines, which a run
-/// prints moved; a variable `te` reads and a file `tr` reads change their tests' ends.
+/// A run keeps one entry per test that reads no host file, printing what a run with the cache
+/// off does, and a second run prints the same from them, writing none; an edit of `b` is a miss
+/// for the tests reaching it alone; a line added above every item leaves each pass's key but
+/// moves the failure's lines, which a run prints moved; a variable `te` reads and a file `tr`
+/// reads change their tests' ends.
 #[test]
 fn a_kept_test_run_is_keyed_by_its_reach_its_load_and_its_host() {
     let dir = Scratch::new("cli-kept-test");
@@ -88,6 +89,8 @@ fn a_kept_test_run_is_keyed_by_its_reach_its_load_and_its_host() {
     }
     assert!(first.1.contains("test tf: FAILED\n"), "{first:?}");
     assert!(first.1.contains("halt \"two\" at 11:"), "{first:?}");
+    let cold = super::kept_check::uncached(dir.path(), &dir.join("cold"), &["test", "t.weir"]);
+    assert_eq!(cold, first, "the cache off");
     let kept = entries(&cache);
     assert_eq!(kept.len(), 4, "ta, tb, tf and te: {kept:?}");
     assert_eq!(test(&[]), first, "read back");
@@ -135,8 +138,9 @@ fn a_kept_test_run_is_keyed_by_its_reach_its_load_and_its_host() {
     assert_eq!(after.len(), before.len());
 }
 
-/// The cache switched off, a schema build recording the mutants a run reaches, `--explore`, and
-/// a program with errors whose clean tests still run: none keeps a test run.
+/// The cache switched off, a schema build recording the mutants a run reaches with no switch
+/// named, `--explore`, and a program with errors whose clean tests still run: none keeps a test
+/// run. A recording run that names both switches keeps its runs.
 #[test]
 fn switched_off_recording_explored_and_rejected_runs_keep_no_test() {
     let empty = |cache: &Path| {
@@ -154,13 +158,28 @@ fn switched_off_recording_explored_and_rejected_runs_keep_no_test() {
     for (vars, args) in [
         (&[("WEIR_TEST_CACHE", "0")][..], &["test", "t.weir"][..]),
         (&[("WEIR_CHECK_CACHE", "0")][..], &["test", "t.weir"][..]),
-        (&[("WEIR_SCHEMA_REACH", reach)][..], &["test", "t.weir"][..]),
         (&[][..], &["test", "--explore", "t.weir"][..]),
     ] {
         let (code, out, err) = cached(dir.path(), &cache, vars, args);
         assert_eq!(code, 9, "{vars:?} {args:?}: {out}{err}");
         assert!(empty(&cache), "{vars:?} {args:?}");
     }
+    let recording = Command::new(env!("CARGO_BIN_EXE_weir"))
+        .current_dir(dir.path())
+        .env("XDG_CACHE_HOME", &cache)
+        .env_remove("WEIR_CHECK_CACHE")
+        .env_remove("WEIR_TEST_CACHE")
+        .env("WEIR_SCHEMA_REACH", reach)
+        .args(["test", "t.weir"])
+        .output_within(common::RUN_LIMIT)
+        .expect("run weir");
+    assert_eq!(recording.status.code(), Some(9), "{recording:?}");
+    assert!(empty(&cache), "recording");
+    let named = dir.join("named");
+    let vars = [("WEIR_SCHEMA_REACH", reach)];
+    let (code, out, err) = cached(dir.path(), &named, &vars, &["test", "t.weir"]);
+    assert_eq!(code, 9, "{out}{err}");
+    assert!(!empty(&named), "recording, both switches named");
     std::fs::write(
         dir.join("t.weir"),
         TESTS.replace("fn b() -> Int { 2 }", "fn b() -> Int { x }"),

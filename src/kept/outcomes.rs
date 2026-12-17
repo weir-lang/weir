@@ -146,7 +146,7 @@ impl<'i, 'p> Memo<'i, 'p> {
 
     /// `new` with binary build id `binary`, entries in `dir` made by `owner`, whatever the
     /// switches say (the tests' entry).
-    fn new_in(
+    pub(crate) fn new_in(
         idx: &'i Index<'p>,
         limits: Limits,
         load: Option<String>,

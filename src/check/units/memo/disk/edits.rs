@@ -57,6 +57,32 @@ const SPELLED: &str = "\
     fn make(b: &Array[N] u8) -> usize { count<Array[N] u8>(b) }\n\
     fn main() -> usize { let a = array_repeat(0u8, 4usize); make(&a) }";
 
+/// Programs whose certificates hold, in turn: `init`'s writes through fields, named by text
+/// (A-init-out-read-after); a set of several values (A-migrate-guard-abort-value-callee-portable);
+/// a declared row's ground atoms, not all of them (A-bound-terminates-declared-row); a named type
+/// (A-bound-infer-linear-live).
+const WIRED: [&str; 4] = [
+    "\
+    struct S: forget copy { a: Int, b: Int }\n\
+    fn init(p: &out S) -> Unit { p.a = 4; p.b = 5; p.a = p.a +% p.b; }\n\
+    fn main() -> Int { let s: S = uninit; init(&mut s); s.a +% s.b }",
+    "\
+    effect E { fallible op fail() -> Unit; }\n\
+    handler F for E { fallible fail() { abort(7) } }\n\
+    fn go[e: E]() -> Unit { e.fail() on_abort { with io = WorkStealing { io.readable() }; } }\n\
+    fn main() -> Int { with e = F { go[e](); 0 } }",
+    "\
+    handler Quit[s: Stderr, p: Process] for Process { terminal abort() { s.write(\"q\"); p.abort() } }\n\
+    fn f[a: Signal, pr: Process row { block, io, halt, Stderr, Process, diverge }]() -> Int { with p = RtFailsafe[a, pr] { p.panic(\"x\") } }\n\
+    fn main[a: Signal, s: Stderr, pr: Process]() -> Int { with q = Quit[s, pr] { f[a, q]() } }",
+    "\
+    effect Park { once op park() -> Unit; }\n\
+    handler Lin for Park { linear park() cont k { resume k(()) } }\n\
+    struct L: linear {}\n\
+    fn h[c: Park](l: L) -> L { c.park(); l }\n\
+    fn main() -> Int { with c = Lin { let l = h[c](L {}); discard l }; 1 }",
+];
+
 /// A part of a function's summary a certificate carries though interface text does not.
 #[derive(Clone, Copy, Debug)]
 enum Holds {
@@ -302,6 +328,23 @@ fn what_interface_text_leaves_out_replays_exactly() {
         assert!(
             again.expect("accepted").encode() == bytes,
             "`{f}`: certified again otherwise"
+        );
+    }
+}
+
+/// Every value a certificate holds reads back as written: the replaying run says what the cold
+/// one does and checks no function again.
+#[test]
+fn each_value_a_certificate_holds_reads_back() {
+    for src in WIRED {
+        let prog = program(src);
+        let (cold, certs, _) = kept(&prog);
+        let warm = run(&prog, Some(&certs));
+        assert_eq!(said(&warm, &prog), said(&cold, &prog), "{src}");
+        assert!(
+            !(warm.rechecked.iter()).any(|u| matches!(u, UnitName::Fn(_))),
+            "{src}: checked again {:?}",
+            warm.rechecked
         );
     }
 }

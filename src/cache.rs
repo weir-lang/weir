@@ -278,13 +278,18 @@ pub(crate) const LINK: &str = "link-";
 pub(crate) const SCRATCH: &str = "chk";
 
 /// Where a mutation schema build records the mutants a run reaches: the checker's and the
-/// interpreter's code must run under it, so nothing is read or kept.
+/// interpreter's code must run under it, so nothing is read or kept unless asked for by name.
 const REACH: &str = "WEIR_SCHEMA_REACH";
 
-/// Whether a cache switched by variable `switch` is on: `switch` is not `0` and no schema
-/// build is recording the mutants a run reaches.
+/// Whether a cache switched by variable `switch` is on: `0` is off, any other value on, and
+/// unset is on unless a schema build is recording the mutants a run reaches. A recording's
+/// tests share one cache directory, where a hit hides what its check reaches; a test whose
+/// directory is its own sets the switch, so the code only a hit runs is recorded too.
 pub(crate) fn enabled(switch: &str) -> bool {
-    std::env::var_os(switch).is_none_or(|v| v != "0") && std::env::var_os(REACH).is_none()
+    match std::env::var_os(switch) {
+        Some(v) => v != "0",
+        None => std::env::var_os(REACH).is_none(),
+    }
 }
 
 /// `bytes` into `h`, after their length, so no two sequences of fields hash alike.

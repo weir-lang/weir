@@ -379,3 +379,103 @@ pub(super) fn compile(
     stderr.push_str(&link(&clang.cmd, &mut cmd, opts, out)?);
     Ok((stderr, scratch.is_empty().then_some(keys)))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `@w.<name>`, its body `size` bytes as `partition` measures it, calling `callees` in order.
+    fn def(name: &str, attrs: &str, callees: &[&str], size: usize) -> String {
+        let calls: String = (callees.iter())
+            .map(|c| format!("  call void @w.{c}()\n"))
+            .collect();
+        let body = format!("{calls}  ret void\n;");
+        let pad = " ".repeat(size - body.len() - "\n}".len());
+        format!("define internal void @w.{name}(){attrs} {{\n{body}{pad}\n}}\n")
+    }
+
+    /// Each unit's definitions and declarations, by their first lines.
+    fn heads(ir: &str, count: usize) -> Vec<Vec<String>> {
+        (Module::partition(ir, count).units(count).iter())
+            .map(|u| {
+                (u.lines())
+                    .filter(|l| l.starts_with("define ") || l.starts_with("declare "))
+                    .map(str::to_string)
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn single_use_helpers_follow_their_callers_while_the_unit_has_room() {
+        // 1,600 bytes in two units of 800: d and e start in the second.
+        let ir = [
+            def("a", "", &[], 400),
+            def("b", "", &["a"], 300),
+            def("c", "", &["d", "e"], 300),
+            def("d", "", &["b"], 300),
+            def("e", "", &[], 300),
+        ]
+        .concat();
+        // d takes b, leaving c the room to take d; e no longer fits beside them; a follows b.
+        assert_eq!(
+            heads(&ir, 2),
+            [
+                vec![
+                    "define available_externally hidden void @w.a() {",
+                    "define available_externally hidden void @w.b() {",
+                    "define internal void @w.c() {",
+                    "define internal void @w.d() {",
+                    "define available_externally hidden void @w.e() {",
+                ],
+                vec![
+                    "define hidden void @w.a() {",
+                    "define hidden void @w.b() {",
+                    "define hidden void @w.e() {",
+                ],
+            ]
+        );
+    }
+
+    #[test]
+    fn a_unit_imports_small_and_hinted_callees_and_declares_the_rest() {
+        let ir = [
+            def("small", "", &[], 2_000),
+            def("kept", " noinline", &[], 2_000),
+            def("always", " alwaysinline", &[], 20_000),
+            def("hinted", " inlinehint", &[], 20_000),
+            def("large", "", &[], 20_000),
+            // Each callee called twice, so none moves to this unit.
+            def(
+                "user",
+                "",
+                &[
+                    "small", "small", "kept", "kept", "always", "always", "hinted", "hinted",
+                    "large", "large",
+                ],
+                40_000,
+            ),
+        ]
+        .concat();
+        assert_eq!(
+            heads(&ir, 2),
+            [
+                vec![
+                    "define hidden void @w.small() {",
+                    "define hidden void @w.kept() noinline {",
+                    "define hidden void @w.always() alwaysinline {",
+                    "define hidden void @w.hinted() inlinehint {",
+                    "define hidden void @w.large() {",
+                ],
+                vec![
+                    "define available_externally hidden void @w.small() {",
+                    "declare hidden void @w.kept() noinline",
+                    "define available_externally hidden void @w.always() alwaysinline {",
+                    "define available_externally hidden void @w.hinted() inlinehint {",
+                    "declare hidden void @w.large()",
+                    "define internal void @w.user() {",
+                ],
+            ]
+        );
+    }
+}

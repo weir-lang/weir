@@ -545,6 +545,43 @@ mod tests {
         assert_eq!(ids, [main, 1, 2]);
     }
 
+    /// A check that reads two projections of one summary (an installer's pools, a bound's
+    /// lending) keys the whole summary: a change outside the projection it read first is not
+    /// replayed.
+    #[test]
+    fn two_projections_read_of_one_summary_key_the_whole() {
+        let prog = crate::Analysis::new("t.w", "fn main() -> Int { 1 }")
+            .into_program()
+            .expect("parses");
+        let idx = Index::new(&prog);
+        let mut first = optimistic(&idx, &[], Vec::new());
+        first.handler = Some(HandlerIface {
+            answer: Answer::Open(ANSWER_TOP),
+            resume: ResumeEnv::TOP,
+            facts: Default::default(),
+        });
+        let mut lending = first.clone();
+        let facts = Arc::make_mut(&mut lending.handler.as_mut().expect("a handler").facts);
+        Arc::make_mut(&mut facts.results)
+            .entry("op".into())
+            .or_default()
+            .state = true;
+        assert!(lending.pools() == first.pools() && lending.lends() != first.lends());
+        let h = Unit::Handler("H");
+        let mut v = View::default();
+        let id = v.new_instance(h);
+        v.publish(id, Arc::new(first));
+        for part in [Part::Pools, Part::Lends] {
+            assert!(v.read(h, true, part).is_ok());
+        }
+        let reads = v.end();
+        let none: &[GlueRead<&str>] = &[];
+        let now = |v: &mut View<'_>| v.replay([(h, &reads.summaries[0])], none, &[]);
+        assert!(now(&mut v));
+        v.publish(id, Arc::new(lending));
+        assert!(!now(&mut v));
+    }
+
     /// Whether two units share a cycle of the frame graph is read once a pair, its answer in the
     /// memo key.
     #[test]

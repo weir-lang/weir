@@ -6613,6 +6613,79 @@ fn main() -> Int { pick(true, 3) +% pick(false, 7) }
     assert_eq!(pick.matches("icmp slt").count(), 1, "{pick}");
 }
 
+/// Decision 10618: the merge numbers statements and terminators in one series, so no statement
+/// shares a kind with another or with a terminator. `pick`'s entry block assigns `r` both
+/// constants before branching, which the arms assign again: the arms stay apart, 12 not 11.
+#[test]
+fn arms_assigning_constants_the_entry_assigned_stay_apart() {
+    let src = r#"fn pick(b: Bool) -> Int {
+    let r = 1;
+    r = 2;
+    if b { r = 1; } else { r = 2; }
+    r
+}
+fn main() -> Int { pick(true) *% 10 +% pick(false) }
+"#;
+    inside(
+        "arms after an entry assigning both",
+        &file_analysis(Path::new("kinds.weir"), src),
+    );
+}
+
+/// Decision 10618: a tail block split off one round and cut again the next keeps only what
+/// precedes the shorter tail. The arms of `A` and `C` share `y` and `z`'s bumps, those of `D` and
+/// `E` only `z`'s, so the shared `y, z` block jumps to the shared `z` block: `z` once an arm.
+#[test]
+fn a_shared_tail_cut_again_runs_once() {
+    let src = r#"enum K { A, D, E, C, }
+fn step(k: K) -> Int {
+    let x = 0;
+    let y = 0;
+    let z = 0;
+    match k {
+        K::A => { x = 100; y = y +% 1; z = z +% 7; },
+        K::D => { x = 200; z = z +% 7; },
+        K::E => { x = 300; z = z +% 7; },
+        K::C => { x = 400; y = y +% 1; z = z +% 7; },
+    }
+    x +% y *% 10 +% z *% 1000
+}
+fn main() -> Int { step(K::A) +% step(K::D) *% 2 +% step(K::E) *% 3 +% step(K::C) *% 4 }
+"#;
+    inside(
+        "a tail cut twice",
+        &file_analysis(Path::new("tails.weir"), src),
+    );
+}
+
+/// Decision 14977: an arena a call returns, passed by value with no region its caller names,
+/// gets a region of its own in the callee, which allocates in it and destroys it.
+#[test]
+fn an_arena_passed_straight_from_a_call_has_a_region_in_its_callee() {
+    let tracked = r#"struct D: destruct { v: Int } drop { event("d") }
+fn mk[al: Alloc]() -> Tracked[D] { tracked_arena[al]() }
+fn k(a: Tracked[D]) -> Int {
+    let x = alloc_ref(a, D { v: 1 });
+    destroy a;
+    2
+}
+fn main[al: Alloc]() -> Int { k(mk[al]()) }
+"#;
+    let plain = r#"struct D: forget copy { v: Int }
+fn mk[al: Alloc]() -> Arena { arena[al]() }
+fn k<r: region>(a: Arena[r]) -> Int {
+    let x = alloc_ref(a, D { v: 1 });
+    let n = x.v;
+    destroy a;
+    n
+}
+fn main[al: Alloc]() -> Int { k(mk[al]()) }
+"#;
+    for (name, src) in [("tracked.w", tracked), ("plain.w", plain)] {
+        inside(name, &file_analysis(Path::new(name), src));
+    }
+}
+
 /// Decision 10618: the merge compares statements by their structure, a string literal's text
 /// never read as a local or block. Literals spelling MIR ids build and print back exactly, at
 /// both opt levels as interpreted: `"LocalId("` ended `weir build` in a panic, and the branches

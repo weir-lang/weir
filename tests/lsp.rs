@@ -4721,6 +4721,8 @@ fn completion_types_receivers_by_their_declarations() {
         ("a `Bool` literal", conn("    let n = true;\n    n.$0"), encodes, false, none),
         ("a `const`", conn("    let n = LIMIT;\n    n.$0"), encodes, false, none),
         ("a parenthesized expression", conn("    let q = (Conn::new());\n    q.$0"), conn_fns, true, none),
+        ("`??` on an `Option`", conn("    let q = Conn::maybe() ?? Fault { code: 1 };\n    q.$0"), conn_fns, true, none),
+        ("`??` on what is no `Option`", conn("    let q = nowhere() ?? Fault { code: 1 };\n    q.$0"), &["code"], true, none),
         ("a struct literal", conn("    let f = Fault { code: 1 };\n    f.$0"), &["code"], true, none),
         (
             "a struct literal of `Self`",
@@ -6457,12 +6459,12 @@ fn completion_offers_the_whole_package_over_the_protocol() {
     assert_eq!(client.shutdown_and_exit(), 0);
 }
 
-/// Completion keeps a package's modules as it first listed them (docs/state-machines.md
-/// L-Cache): a module file written outside the editor is offered once the manifest, or a module
-/// file the listing does not hold or that is gone, is opened, saved or closed; a save of a module
-/// it holds only has that module read again. An open document under the package's root that is
-/// on no disk is offered as the module its path names, unless a manifest between them makes it
-/// another package's.
+/// Completion keeps a package's modules as it first listed them, for a document in any of its
+/// directories (docs/state-machines.md L-Cache): a module file written outside the editor is
+/// offered once the manifest, or a module file the listing does not hold or that is gone, is
+/// opened, saved or closed; a save of a module it holds only has that module read again. An
+/// open document under the package's root that is on no disk is offered as the module its path
+/// names, unless a manifest between them makes it another package's.
 #[test]
 fn completion_lists_a_package_again_after_an_open_save_or_close_over_the_protocol() {
     let dir = Scratch::new("lsp-complete-rescan");
@@ -6483,6 +6485,15 @@ fn completion_lists_a_package_again_after_an_open_save_or_close_over_the_protoco
     assert_eq!(offered(&mut client, "xtra_saved"), None);
     write("app/saved.weir", &module("xtra_saved"));
     assert_eq!(offered(&mut client, "xtra_saved"), None, "no event since");
+    let cells = uri_of("app/grid/cells.weir");
+    let in_cells = "pub fn count_cells(n: Int) -> Int {\n    xtr\n}\n";
+    client.open(&cells, in_cells);
+    let cells_at = needle_pos(in_cells, "xtr", 0, 3);
+    assert_eq!(
+        import_of(&mut client, &cells, cells_at, "xtra_saved"),
+        None,
+        "another directory of the package, first asked since"
+    );
     save(&mut client, "app/day05.weir");
     assert_eq!(
         offered(&mut client, "xtra_saved"),

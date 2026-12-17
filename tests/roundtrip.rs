@@ -822,6 +822,61 @@ fn printed_expressions_reparse_to_themselves(tc: TestCase) {
     assert_eq!(erased(&back), erased(&e), "printed:\n{}", print::expr(&e));
 }
 
+#[test]
+fn an_array_of_one_name_before_a_block_is_not_read_as_a_reflected_literal() {
+    let var = |v: &str| mk(ExprKind::Var(v.into()));
+    let one = |e: Expr| Box::new(mk(ExprKind::ArrayLit(vec![e])));
+    let empty = || blk(Vec::new(), None);
+    // `{ [b] }` reads as the start of `[v] { [f]: e }`, `{}` as `[v] {}`.
+    let array_tail = || blk(Vec::new(), Some(*one(var("b"))));
+    let for_ = |hi: Box<Expr>, inclusive, body| ExprKind::For {
+        label: None,
+        var: "a".into(),
+        var_span: Span::default(),
+        lo: Box::new(mk(ExprKind::Unit)),
+        hi,
+        inclusive,
+        body,
+    };
+    let x = Box::new(var("x"));
+    let gt = mk(ExprKind::Binary(BinOp::Gt, x, one(var("b"))));
+    let cases = [
+        for_(one(var("a")), false, empty()),
+        for_(one(var("a")), true, array_tail()),
+        for_(one(mk(ExprKind::Bool(false))), false, empty()),
+        for_(Box::new(gt), false, empty()),
+        ExprKind::If(one(var("a")), empty(), empty()),
+        ExprKind::Match {
+            mode: MatchMode::Value,
+            scrutinee: one(var("a")),
+            arms: Vec::new(),
+        },
+        ExprKind::Par {
+            cap: "th".into(),
+            cap_span: Span::default(),
+            var: "i".into(),
+            n: one(var("a")),
+            body: array_tail(),
+        },
+    ];
+    for kind in cases {
+        let e = mk(kind);
+        let back = reparse_expr(&e).unwrap_or_else(|err| panic!("{err}"));
+        assert_eq!(erased(&back), erased(&e), "printed:\n{}", print::expr(&e));
+    }
+}
+
+#[test]
+fn a_dereferenced_path_into_an_array_literal_is_not_read_as_capabilities() {
+    let array = mk(ExprKind::ArrayLit(vec![mk(ExprKind::Unit)]));
+    let e = mk(ExprKind::Deref(
+        Box::new(mk(ExprKind::Field(Box::new(array), "f".into()))),
+        Vec::new(),
+    ));
+    let back = reparse_expr(&e).unwrap_or_else(|err| panic!("{err}"));
+    assert_eq!(erased(&back), erased(&e), "printed:\n{}", print::expr(&e));
+}
+
 #[hegel::test(test_cases = 500)]
 fn printed_types_reparse_to_themselves(tc: TestCase) {
     let t = tc.draw(gen_ty(3));

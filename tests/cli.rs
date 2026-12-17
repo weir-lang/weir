@@ -2328,6 +2328,9 @@ mod kept_test;
 #[path = "cli/host_map.rs"]
 mod host_map;
 
+#[path = "cli/report_text.rs"]
+mod report_text;
+
 const LOST_UPDATE: &str = "tests/std/search_lost_update.weir";
 
 /// Pauses at atomic operations (systems.md §21.17, decisions 4590–4596) on
@@ -6811,6 +6814,39 @@ fn build_inlines_only_when_optimising() {
     }
 }
 
+/// `weir build --emit-llvm` gives instances whose IR is the same one definition, the first,
+/// even with no backing in the program (decision 15003): `same_bits` at `Int` and at `i64`.
+#[test]
+fn build_gives_equal_instances_one_definition() {
+    let src = "fn same_bits<T: copy>(x: T) -> T { x }\n\
+               fn main() -> Int { same_bits<Int>(1) +% from<i64, Int>(same_bits<i64>(2i64)) }\n";
+    let (code, out, err) = run("share.w", src, &["build", "--emit-llvm"]);
+    assert_eq!(code, 0, "{err}");
+    let defs: Vec<&str> = (out.lines())
+        .filter(|l| l.starts_with("define ") && l.contains(" @w.fn_same_bits_"))
+        .collect();
+    assert_eq!(defs.len(), 1, "{out}");
+    assert!(defs[0].contains(" @w.fn_same_bits_Int_."), "{out}");
+}
+
+/// `weir build --emit-llvm` leaves out an owner's backing that no code names, and the clauses
+/// only it reaches, with no instance shared: `FixedBuffer`'s, `mix` allocating only.
+#[test]
+fn build_leaves_out_a_backing_no_code_names() {
+    let src = "use std::alloc::FixedBuffer;\n\
+               struct Voice: forget { id: Int, }\n\
+               fn mix(n: Int) -> Int with Alloc { let v = new Voice { id: n }; let id = v.id; forget v; id }\n\
+               fn main() -> Int with Process {\n    \
+                   let buf = [0u8; 64];\n    \
+                   with pool = FixedBuffer(&mut buf, 0) { mix[pool](3) }\n\
+               }\n";
+    let (code, out, err) = run("backing.weir", src, &["build", "--emit-llvm"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("define internal i64 @w.fn_mix."), "{out}");
+    assert!(!out.contains("@w.backing."), "{out}");
+    assert!(!out.contains("_free."), "{out}");
+}
+
 /// A program with a hint on each place one can stand: a plain function of each form, a `tail`
 /// clause marked `never` (lowering's own mark is `always`) and a `fallible` one marked `always`
 /// (its own is none), a generic marked `never` at two instances, a provided method's `Tr__m`
@@ -7925,6 +7961,46 @@ fn elaborate_carries_each_inline_hint_to_its_unit() {
     let want =
         std::fs::read_to_string(format!("{ROOT}/tests/cli/inline-hints.elab")).expect("fixture");
     assert_eq!(out, want);
+}
+
+/// A borrow of a struct passed where `&[u8]` is declared is no array or `Buf` the surface
+/// unsizes to a view: the call's W-Type names the declared view and the struct.
+#[test]
+fn a_borrowed_struct_where_a_view_is_declared_is_not_unsized() {
+    let src = "struct Pair {\n    x: u8,\n}\n\nfn size(s: &[u8]) -> usize {\n    s.len()\n}\n\nfn main() -> Int {\n    let p = Pair { x: 1 };\n    if size(&p) == 0 { 1 } else { 0 }\n}\n";
+    let (code, _, err) = run("pair.weir", src, &["check", "--format", "short"]);
+    assert_eq!(
+        (code, errors_only(&err).as_str()),
+        (
+            1,
+            "pair.weir:11:13: error[W-Type]: expected `&[u8]`, found `&Pair`\n"
+        )
+    );
+}
+
+/// `weir elaborate` of a std module prints its own items, and the modules every surface program
+/// loads (`Program::implicit_files`: those it `use`s itself and those they load among them) only
+/// when the rest names one of their items: `std::process` names none, so its text is its two
+/// consts; `std::result` `use`s `std::string`, one of them, so its text holds `std::char`'s too.
+#[test]
+fn elaborating_a_std_module_prints_the_implicit_modules_only_when_named() {
+    let (code, out, err) = weir_in(Path::new(ROOT), &["elaborate", "std/process.weir"]);
+    assert_eq!(
+        (code, out.as_str()),
+        (
+            0,
+            "pub const ExitCode__SUCCESS: ExitCode = ExitCode { code: 0u8 };\n\n\
+             pub const ExitCode__FAILURE: ExitCode = ExitCode { code: 1u8 };\n"
+        ),
+        "{err}"
+    );
+    let (code, out, err) = weir_in(Path::new(ROOT), &["elaborate", "std/result.weir"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.contains("\npub fn char__from_digit("),
+        "{} lines",
+        out.lines().count()
+    );
 }
 
 /// A closure literal's row takes `Free` only for a value its body destroys that may free
@@ -15277,7 +15353,10 @@ fn array_messages_speak_surface() {
 
 /// The S-Name of a local in a length written in place says the length is a constant read at
 /// module scope (decision 9611), and the S-Cap of a capability over an unsolved type says to
-/// write the type (decision 9279): exact text, since tests/surface pins only (rule, line).
+/// write the type (decision 9279), the S-Type of a `??` on no `Option` names the left side's
+/// type and, for a `Result`, its `ok()` (decision 14981), and a field default's S-Name, and no
+/// other of its errors, says the default is read at module scope: exact text, since
+/// tests/surface pins only (rule, line).
 #[test]
 fn hint_messages_name_their_cause() {
     let dir = Path::new(ROOT).join("tests/surface/reject");
@@ -15290,6 +15369,22 @@ fn hint_messages_name_their_cause() {
             "S-cap-infer-later-use.weir",
             "S-cap-infer-later-use.weir:6:19: error[S-Cap]: no `std::cmp::Hash<_>` capability in scope, which `HashMap::new` needs; the type `_` is not known at this call, as inference does not read a later use: write it, on the `let` (`let m: Mutex<HashMap<char, usize>> = …`) or as the call's type arguments (`HashMap::<char, usize>::new()`)\n\
              S-cap-infer-later-use.weir:6:19: error[S-Cap]: no `std::cmp::Eq<_>` capability in scope, which `HashMap::new` needs; the type `_` is not known at this call, as inference does not read a later use: write it, on the `let` (`let m: Mutex<HashMap<char, usize>> = …`) or as the call's type arguments (`HashMap::<char, usize>::new()`)\n",
+        ),
+        (
+            "R-coalesce-not-option.weir",
+            "R-coalesce-not-option.weir:14:5: error[S-Type]: `??` takes an `Option` on its left, and this is `Result<Int, Str>`: on a `Result`, write `r.ok() ?? d`, or `r.unwrap_or(d)`\n\
+             R-coalesce-not-option.weir:18:5: error[S-Type]: `??` takes an `Option` on its left, and this is no `Option`: `match` on the value instead\n\
+             R-coalesce-not-option.weir:22:5: error[S-Type]: `??` takes an `Option` on its left, and this is `Wrap<Bool>`: `match` on the value instead\n",
+        ),
+        (
+            "R-field-default-not-const.weir",
+            "R-field-default-not-const.weir:37:12: error[S-Type]: field `value`'s type names `Holder`'s type parameter `T`, so it takes no default: a default is a `const`, one value for every `Holder`\n\
+             R-field-default-not-const.weir:42:12: error[S-Type]: field `value`'s type names `Tagged`'s type parameter `T`, so it takes no default: a default is a `const`, one value for every `Tagged`\n\
+             R-field-default-not-const.weir:21:14: error[S-Cap]: no `Log` capability in scope, which `noisy` needs\n\
+             R-field-default-not-const.weir:32:14: error[S-Name]: `a` is not in scope; a field's default is a `const`, read at module scope: it may name the `const`s, functions and types of the struct's module, not another field or a type parameter\n\
+             R-field-default-not-const.weir:16:8: error[W-Const]: `Box::new(1)` has type `Box<Int>`, which is not frozen: a `const` is `Unit`, `Bool`, `char`, an integer, a float, `Str`, a `&[u8]` view of static bytes, or an array, or a `forget` struct or enum without a home, whose elements and fields are frozen; build the value where it is used, in a function `fn default_owned_b()` returning `Box<Int>`, or in a local\n\
+             R-field-default-not-const.weir:26:8: error[R-Comptime]: evaluating `boom()` halts: \"no default\"\n\
+             R-field-default-not-const.weir:12:5: note: the panic site\n",
         ),
     ];
     for (file, want) in cases {

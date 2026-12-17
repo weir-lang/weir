@@ -722,8 +722,8 @@ fn item_body(parent: K) -> bool {
 }
 
 /// Whether writing `b` right after `a` would lex as different tokens: two word characters
-/// meet, `b'` starts a byte literal, `?` starts a hole, `//` a comment, or two symbols form
-/// a longer one (`x? ?` is not `x??`).
+/// meet, `b'` starts a byte literal, `//` a comment, or two symbols form a longer one (`x? ?`
+/// is not `x??`). `sep` puts nothing tight after a `?` but a symbol, so no hole forms.
 fn glues(src: &str, a: &Token, b: &Token) -> bool {
     let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
     let (a_text, b_text) = (a.text(src), b.text(src));
@@ -734,7 +734,6 @@ fn glues(src: &str, a: &Token, b: &Token) -> bool {
         return true;
     }
     match (&a.kind, &b.kind) {
-        (TokenKind::Sym(Sym::Question), _) if crate::syntax::word_start(first) => true,
         (TokenKind::Sym(x), TokenKind::Sym(y)) => {
             let (x, y) = (x.text(), y.text());
             x.ends_with('/') && y.starts_with('/')

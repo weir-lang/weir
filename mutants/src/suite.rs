@@ -156,6 +156,19 @@ pub struct Env {
     pub cap: Option<Arc<Cap>>,
 }
 
+/// What libtest says of a test on `line`, `test <name> ... <result>`: the name, less the
+/// ` - should panic` libtest adds for a `#[should_panic]` test, and the result, empty while the
+/// test runs.
+pub fn libtest(line: &str) -> Option<(&str, &str)> {
+    let (name, result) = line.strip_prefix("test ")?.split_once(" ... ")?;
+    Some((name.strip_suffix(" - should panic").unwrap_or(name), result))
+}
+
+/// Whether `line` says test `name` passed: libtest's line, or a custom harness's `ok   <name>`.
+pub fn passed(line: &str, name: &str) -> bool {
+    libtest(line) == Some((name, "ok")) || line.strip_prefix("ok   ") == Some(name)
+}
+
 /// The pass's own cache directory under its `scratch`, made once and shared by its tests.
 pub fn cache_dir(scratch: &Path) -> Result<PathBuf, String> {
     let dir = scratch.join("cache");
@@ -997,7 +1010,7 @@ fn run_one(
     }
     // A name `--exact` does not match passes having run nothing; then no mutant would run it.
     let out = std::fs::read_to_string(&log).unwrap_or_default();
-    if !(out.lines()).any(|l| l == format!("test {name} ... ok") || l == format!("ok   {name}")) {
+    if !out.lines().any(|l| passed(l, name)) {
         return Err(format!(
             "`--exact {name}` ran no test; see {}",
             log.display()

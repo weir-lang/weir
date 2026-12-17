@@ -899,3 +899,89 @@ fn compared(got: &str, expected: &str) -> Judged {
 fn list(rules: &BTreeSet<&str>) -> String {
     rules.iter().copied().collect::<Vec<_>>().join(", ")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cache;
+    use crate::surface::{LoadOptions, NoFiles, Partial, StdLoad};
+
+    /// `weir test`'s load of a program.
+    const OPTS: LoadOptions = LoadOptions {
+        headers: false,
+        library: false,
+        std: StdLoad::Reached,
+        partial: Partial::Dropped,
+    };
+
+    /// Test `ta` passes, `tf` halts.
+    const SRC: &str = "\
+fn b() -> Int { 2 }
+fn main() -> Int { b() }
+#[test]
+fn ta() { let _ = b(); }
+#[test]
+fn tf() with Panic { if b() == 2 { Panic.panic(\"two\") } }
+";
+
+    /// Runs test `name` of `SRC` twice with its outcome kept in a fresh directory, after
+    /// `before` has had the memo and the test's key: each run's end, and the end kept.
+    fn kept_runs(
+        name: &str,
+        before: impl FnOnce(&outcomes::Memo<'_, '_>, &outcomes::TestKey),
+    ) -> ([TestEnd; 2], Option<outcomes::End>) {
+        let tmp = cache::Scratch::in_temp(cache::SCRATCH).expect("scratch");
+        let an = Analysis::load("t.weir", SRC, &NoFiles, OPTS);
+        let idx = an.accepted().expect("accepted");
+        let dir = tmp.path().to_path_buf();
+        let memo =
+            outcomes::Memo::new_in(&idx, Limits::DEFAULT, None, b"bin", dir, 0).expect("memo");
+        let coins = CoinPath::default();
+        let key = memo.key(name, &coins).expect("a key");
+        before(&memo, &key);
+        let budget = ExploreBudget::default();
+        let run = || {
+            interpreted_test(
+                &idx,
+                name,
+                &coins,
+                false,
+                budget,
+                Limits::DEFAULT,
+                an.sources(),
+                Some(&memo),
+            )
+            .0
+        };
+        let ends = [run(), run()];
+        (ends, memo.kept(&key).map(|k| k.end))
+    }
+
+    /// A test's run is kept as it ended and read back with that end.
+    #[test]
+    fn a_kept_test_run_reads_back_as_it_ended() {
+        let (ends, kept) = kept_runs("ta", |_, _| {});
+        assert!(ends == [TestEnd::Passed; 2]);
+        assert_eq!(kept, Some(outcomes::End::Passed));
+    }
+
+    /// Under debug assertions a kept run is run again and compared: one its run contradicts is
+    /// weir's bug.
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "the kept run of test `tf` differs from its run")]
+    fn a_kept_run_its_run_contradicts_stops_a_debug_build() {
+        kept_runs("tf", |memo, key| memo.keep(key, outcomes::End::Passed, ""));
+    }
+
+    /// Each ` at <line>:<col>` of a run's `outcome:` line is dropped, any other ` at ` kept.
+    #[test]
+    fn an_outcome_is_read_without_its_positions() {
+        let text = "outcome: halt \"meet at noon\" at 3:14\ntrace: fatal:meet at noon\n";
+        assert_eq!(
+            outcome(text).as_deref(),
+            Some("outcome: halt \"meet at noon\"")
+        );
+        assert_eq!(outcome("trace: \n"), None);
+    }
+}

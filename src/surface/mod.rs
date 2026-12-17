@@ -1706,9 +1706,9 @@ fn rest(
 }
 
 /// The prelude and the std modules `uses` load, the `use` lines of the Core W file at `path`
-/// (syntax.md "Modules"), and what their own `use` lines reach (with those every surface
-/// program loads, `PRELUDE_TYPE_MODULES` and `IMPLICIT_STD_MODULES`, only when they reach a
-/// module outside std; decision 6791), elaborated, with each module's committed `.iface`: what the file's
+/// (syntax.md "Modules"), and what their own `use` lines reach (not those every surface
+/// program loads, `PRELUDE_TYPE_MODULES` and `IMPLICIT_STD_MODULES`, unless reached; decision
+/// 6791), elaborated, with each module's committed `.iface`: what the file's
 /// items parse beside. Fills each imported item's Core W name in `uses`; an entry naming no
 /// item of its module is S-Name. The program stays a Core W one: its messages name each item
 /// it imports by the name it binds, and the rest by their Core W names.

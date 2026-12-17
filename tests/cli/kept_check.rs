@@ -7,14 +7,15 @@ use std::process::Command;
 
 use super::common::{self, OutputWithin, Scratch};
 use weir::Analysis;
-use weir::cli::{self, Gate, TestRunner};
+use weir::cli::{self, BuildArgs, CostFormat, Gate, TestRunner};
 use weir::diagnostics::Layout;
 use weir::interp::{ExploreBudget, Limits};
+use weir::native::OptLevel;
 use weir::package::{FsLoader, Packages};
 
-/// `bin <args>` in `cwd` with the per-user cache in `cache` and the kept check on (no
-/// `WEIR_CHECK_CACHE`, no schema reach recording; a mutation pass's `WEIR_SCHEMA_MUTANT` is
-/// kept, so the run is the mutant's): (exit code, stdout, stderr).
+/// `bin <args>` in `cwd` with the per-user cache in `cache` and the kept check on by name, so
+/// under a mutation pass's recording too, which then sees what a hit reaches (a pass's
+/// `WEIR_SCHEMA_MUTANT` is kept, so the run is the mutant's): (exit code, stdout, stderr).
 fn kept_run(bin: &Path, cwd: &Path, cache: &Path, args: &[&str]) -> (i32, String, String) {
     // A binary just copied can be busy for a moment: a child another test thread forked holds
     // the copy's write descriptor until its own exec.
@@ -23,8 +24,7 @@ fn kept_run(bin: &Path, cwd: &Path, cache: &Path, args: &[&str]) -> (i32, String
         Command::new(bin)
             .current_dir(cwd)
             .env("XDG_CACHE_HOME", cache)
-            .env_remove("WEIR_CHECK_CACHE")
-            .env_remove("WEIR_SCHEMA_REACH")
+            .env("WEIR_CHECK_CACHE", "1")
             .args(args)
             .output_within(common::RUN_LIMIT)
     };
@@ -37,6 +37,23 @@ fn kept_run(bin: &Path, cwd: &Path, cache: &Path, args: &[&str]) -> (i32, String
         out = run();
     }
     let out = out.expect("run weir");
+    (
+        out.status.code().expect("exit code"),
+        String::from_utf8(out.stdout).expect("utf-8 stdout"),
+        String::from_utf8(out.stderr).expect("utf-8 stderr"),
+    )
+}
+
+/// `weir <args>` in `cwd` with both caches off (`WEIR_CHECK_CACHE=0`) in `cache`: (exit code,
+/// stdout, stderr).
+pub(super) fn uncached(cwd: &Path, cache: &Path, args: &[&str]) -> (i32, String, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_weir"))
+        .current_dir(cwd)
+        .env("XDG_CACHE_HOME", cache)
+        .env("WEIR_CHECK_CACHE", "0")
+        .args(args)
+        .output_within(common::RUN_LIMIT)
+        .expect("run weir");
     (
         out.status.code().expect("exit code"),
         String::from_utf8(out.stdout).expect("utf-8 stdout"),
@@ -169,6 +186,49 @@ fn unchecked_switched_off_and_recording_runs_keep_nothing() {
             .expect("run weir");
         assert!(off.status.success(), "{off:?}");
         assert_eq!(entries(&cache), Vec::<PathBuf>::new(), "{var}");
+    }
+}
+
+/// A recording run that names the switch keeps its check: a test whose cache directory is its
+/// own is recorded through its hits.
+#[test]
+fn a_recording_run_naming_the_switch_keeps_its_check() {
+    let dir = Scratch::new("cli-kept-named");
+    let app = app(&dir);
+    let cache = dir.join("cache");
+    let named = Command::new(env!("CARGO_BIN_EXE_weir"))
+        .current_dir(&app)
+        .env("XDG_CACHE_HOME", &cache)
+        .env("WEIR_SCHEMA_REACH", dir.join("reach"))
+        .env("WEIR_CHECK_CACHE", "1")
+        .args(["run", "main.weir"])
+        .output_within(common::RUN_LIMIT)
+        .expect("run weir");
+    assert!(named.status.success(), "{named:?}");
+    assert_eq!(entries(&cache).len(), 1);
+}
+
+/// A command that runs or prints no checked program (an unchecked run, `check --explain`,
+/// `interface`, `query`) prints what it does with the cache off and keeps nothing, neither a
+/// check nor its units.
+#[test]
+fn a_command_needing_no_clean_check_keeps_nothing() {
+    let dir = Scratch::new("cli-kept-none");
+    let cache = dir.join("cache");
+    let bin = Path::new(env!("CARGO_BIN_EXE_weir"));
+    let src = "pub fn area(w: Int, h: Int) -> Int {\n    w *% h\n}\n\nfn main() -> Int {\n    area(2, 3)\n}\n";
+    std::fs::write(dir.join("m.weir"), src).expect("write");
+    for args in [
+        &["run", "--unchecked", "m.weir"][..],
+        &["check", "--explain", "2", "m.weir"],
+        &["interface", "m.weir"],
+        &["query", "summary", "main", "m.weir"],
+    ] {
+        let cold = uncached(dir.path(), &dir.join("cold"), args);
+        assert_eq!(cold.0, 0, "{args:?}: {cold:?}");
+        assert_eq!(kept_run(bin, dir.path(), &cache, args), cold, "{args:?}");
+        let kept = std::fs::read_dir(cache.join("weir")).map_or(0, Iterator::count);
+        assert_eq!(kept, 0, "{args:?}");
     }
 }
 
@@ -330,6 +390,119 @@ fn kept_llvm_separates_modes_and_replays_notes_to_a_new_destination() {
     let edited = run(&opts);
     assert_eq!(edited.0, 0, "{}", edited.2);
     assert_ne!(edited.1, first.1);
+}
+
+/// `weir build` of `path` with `args` to `out`, loaded to keep its check and its build in
+/// `cache`, in process (the only way a mutation pass's recording run keeps any): what it prints
+/// and its exit.
+fn kept_build(
+    path: &Path,
+    cache: &Path,
+    args: BuildArgs,
+    emit_llvm: bool,
+    cost: Option<CostFormat>,
+    out: &Path,
+) -> (String, String) {
+    let cmd = cli::Command::Build {
+        args,
+        emit_llvm,
+        instances: false,
+        cost,
+        out: Some(out.to_str().expect("utf-8 path").to_string()),
+        manifest: None,
+    };
+    let src = std::fs::read_to_string(path).expect("read program");
+    let shown = path.to_str().expect("utf-8 path");
+    let opts = cmd.load_options(false);
+    let an = Analysis::load_kept_in(shown, &src, &FsLoader, opts, cache.to_path_buf());
+    let packages = Packages::of(&an).expect("packages");
+    let printed = cli::printed(&an, &packages, &cmd, Layout::Human);
+    (format!("{:?}", printed.exit), printed.text)
+}
+
+/// The kept entries in `cache` whose names start with `prefix`.
+fn kept_named(cache: &Path, prefix: &str) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = (std::fs::read_dir(cache).expect("read cache").flatten())
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with(prefix))
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+#[test]
+fn a_warm_optimized_build_relinks_its_kept_units_at_a_new_destination() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = Scratch::new("cli-kept-link");
+    let cache = dir.join("cache");
+    std::fs::create_dir_all(&cache).expect("mkdir cache");
+    let path = dir.join("main.weir");
+    // Over two units of IR, as tests/native/cgu.rs sizes it.
+    let padding = "@w.not_a_call".repeat(165_000);
+    let src = format!(
+        "#[inline(never)]\nfn message() -> Str {{ \"{padding}\" }}\n\
+         #[inline(never)]\nfn main() -> Int {{ if message() == \"x\" {{ 0 }} else {{ 41 }} }}\n"
+    );
+    std::fs::write(&path, src).expect("write program");
+    let args = || BuildArgs {
+        opt: OptLevel::O2,
+        ..BuildArgs::O0
+    };
+    let first = kept_build(&path, &cache, args(), false, None, &dir.join("first"));
+    assert_eq!(first.0, "Ok", "{}", first.1);
+    let lists = kept_named(&cache, "link-");
+    assert_eq!(lists.len(), 1, "{lists:?}");
+    let list = std::fs::metadata(&lists[0]).expect("stat list").ino();
+    let second = kept_build(&path, &cache, args(), false, None, &dir.join("second"));
+    assert_eq!(second, first);
+    // Lowering the program again would publish its list anew.
+    assert_eq!(kept_named(&cache, "link-"), lists);
+    assert_eq!(std::fs::metadata(&lists[0]).expect("stat list").ino(), list);
+    for bin in ["first", "second"] {
+        let out = Command::new(dir.join(bin))
+            .env("WEIR_RT", "--report")
+            .output_within(common::RUN_LIMIT)
+            .expect("run the binary");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "outcome: value 41\ntrace: \n",
+            "{bin}"
+        );
+    }
+}
+
+/// What a build reports on stdout, and IR naming the working directory (`-g`), are made by each
+/// build, never replayed from a kept one.
+#[test]
+fn cost_reports_and_located_ir_are_never_replayed() {
+    let dir = Scratch::new("cli-kept-unkept");
+    let cache = dir.join("cache");
+    std::fs::create_dir_all(&cache).expect("mkdir cache");
+    let path = dir.join("main.w");
+    let src = "fn main() -> Int {\n    1 +% 2\n}\n";
+    std::fs::write(&path, src).expect("write program");
+    let ir = dir.join("main.ll");
+    let report = Some(CostFormat::Text);
+    let cost = || kept_build(&path, &cache, BuildArgs::O0, true, report, &ir);
+    let first = cost();
+    assert!(first.0 == "Ok" && first.1.contains("main"), "{first:?}");
+    assert_eq!(cost(), first);
+    let bin = Path::new(env!("CARGO_BIN_EXE_weir"));
+    for sub in ["one", "two"] {
+        let cwd = dir.join(sub);
+        std::fs::create_dir_all(&cwd).expect("mkdir");
+        std::fs::write(cwd.join("main.w"), src).expect("write program");
+        let args = ["build", "-g", "--emit-llvm", "main.w"];
+        let (code, ir, err) = kept_run(bin, &cwd, &dir.join("xdg"), &args);
+        assert_eq!(code, 0, "{err}");
+        assert!(
+            ir.contains(&format!("directory: \"{}\"", cwd.display())),
+            "{sub}: {ir}"
+        );
+    }
 }
 
 /// A kept interpreter check must carry the owner brand that only native lowering reads.

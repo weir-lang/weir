@@ -60,8 +60,6 @@ pub(in crate::lsp) struct Prelude {
     /// The built-in types, then the prelude's effects, their ops, its types, variants and
     /// handlers, then the built-in functions.
     pub(in crate::lsp) names: Vec<Name>,
-    /// Each prelude effect's ops.
-    effects: Vec<(&'static str, Vec<Name>)>,
     /// Each prelude enum's variants.
     pub(in crate::lsp) enums: Vec<(&'static str, Vec<Name>)>,
 }
@@ -83,7 +81,6 @@ impl Prelude {
                 .filter(|t| **t != "dyn")
                 .map(|t| row(t, Named::BuiltinType, "built-in type"))
                 .collect(),
-            effects: Vec::new(),
             enums: Vec::new(),
         };
         if let Ok(prog) = an.program() {
@@ -102,8 +99,7 @@ impl Prelude {
                         Some(row(name, Named::Op, l))
                     })
                     .collect();
-                p.names.extend(ops.iter().copied());
-                p.effects.push((name, ops));
+                p.names.extend(ops);
             }
             for s in &prog.structs {
                 p.names
@@ -135,10 +131,4 @@ impl Prelude {
         );
         p
     }
-}
-
-/// The ops of the prelude effect named `name`, if there is one.
-pub(in crate::lsp) fn ops_of(name: &str) -> Option<&'static [Name]> {
-    let found = PRELUDE.effects.iter().find(|(e, _)| *e == name);
-    found.map(|(_, ops)| ops.as_slice())
 }

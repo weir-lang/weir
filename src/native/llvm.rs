@@ -729,11 +729,6 @@ impl Located {
         self.loc = Some(loc);
         self.line_start = self.out.len();
     }
-
-    /// Attaches no location to the instructions written from here.
-    fn unlocate(&mut self) {
-        self.loc = None;
-    }
 }
 
 impl fmt::Write for Located {
@@ -788,10 +783,6 @@ impl Body<'_> {
 
     fn locate(&mut self, loc: u32) {
         self.text.locate(loc);
-    }
-
-    fn unlocate(&mut self) {
-        self.text.unlocate();
     }
 }
 
@@ -1429,7 +1420,6 @@ impl<'a> Emitter<'a> {
     /// lines.
     fn emit_direct_step(&mut self, b: &mut Body<'a>, frame: LayoutId, d: &Direct, ret: RetTy<'a>) {
         let f = b.f;
-        b.unlocate();
         let sub = (self.meta.as_mut().zip(b.sub))
             .map(|(meta, of)| meta.wrapper(&format!("{}.direct", f.name), of, false));
         let fty = self.ir(MirTy::Struct(frame));

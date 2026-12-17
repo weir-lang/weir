@@ -11,7 +11,7 @@ use std::borrow::Cow;
 
 use super::declared::decl::{self, Binder};
 use super::declared::modules::Package;
-use super::declared::names::{Name, Named, PRELUDE, ops_of};
+use super::declared::names::{Name, Named, PRELUDE};
 use super::declared::scope::{Local, Scope, scope};
 use super::declared::ty::{Decl, Ty};
 use super::declared::typing::{self, Source, Typer, ViewMethod};
@@ -690,9 +690,9 @@ fn members<'u, 'a>(
     out
 }
 
-/// The ops of the effect named `name`, its parents' first, each as a completion of `kind`: a
-/// declared or imported effect's, else a prelude one's. `program` is the analysis with the
-/// buffer's file in it.
+/// The ops of the effect named `name`, its parents' first, each as a completion of `kind`: one
+/// a unit declares, std's prelude among them. `program` is the analysis with the buffer's file
+/// in it.
 fn effect_ops<'a>(
     program: Option<(&Analysis, FileId)>,
     units: &[Unit<'a>],
@@ -725,9 +725,9 @@ fn effect_ops<'a>(
         path: &[&str],
         depth: u32,
         out: &mut Vec<CompletionItem<'a>>,
-    ) -> bool {
+    ) {
         let Some((i, n)) = effect(program, units, from, path) else {
-            return matches!(path, [name] if prelude_ops(name, out));
+            return;
         };
         let u = &units[i];
         // `effect E : P + Q`: its parents, each a path written in its file.
@@ -737,7 +737,6 @@ fn effect_ops<'a>(
             declared(program, units, i, &parent, depth + 1, out);
         }
         out.extend(n.child_nodes_of(K::Op).filter_map(|o| member(o, u.src())));
-        true
     }
     let mut out = Vec::new();
     declared(program, units, 0, &[name], 0, &mut out);
@@ -916,13 +915,6 @@ fn prelude_item<'a>(n: &Name) -> CompletionItem<'a> {
         Named::Handler => Kind::Class,
     };
     item(n.label, kind, n.detail)
-}
-
-/// Adds the ops of the prelude effect named `name` to `out`; whether there is one.
-fn prelude_ops<'a>(name: &str, out: &mut Vec<CompletionItem<'a>>) -> bool {
-    let found = ops_of(name);
-    out.extend(found.iter().flat_map(|ops| ops.iter().map(prelude_item)));
-    found.is_some()
 }
 
 /// Adds the `pub` items named from `prefix` on (in any case) of each module the buffer may

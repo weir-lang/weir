@@ -393,3 +393,81 @@ fn pairing(
     }
     Some(ab.into_iter().collect())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::native::mir::{BranchHint, FnRoles, FnShape, Inline};
+    use crate::syntax::BinOp;
+
+    /// A block's own temporary is not the local of the same number another block names: the arm
+    /// that bumps `x` (local 0) and the arm that bumps a temporary into `r` stay apart, as
+    /// equal statements on different locals.
+    #[test]
+    fn a_temporary_never_stands_for_a_numbered_local() {
+        let (x, c, r, t) = (LocalId(0), LocalId(1), LocalId(2), LocalId(3));
+        let int = |l| Place::local(l, MirTy::Int);
+        let read = |l| Operand::local(l, MirTy::Int);
+        let bump = |dst, src| {
+            Stmt::Assign(
+                int(dst),
+                Rvalue::Binary(BinOp::WrapAdd, read(src), Operand::Int(1)),
+            )
+        };
+        let join = BlockId(3);
+        let mut f = MirFn {
+            name: "w.f.0".into(),
+            params: Vec::new(),
+            ret: MirTy::Int,
+            shape: FnShape::Plain,
+            inline: Inline::Auto,
+            roles: FnRoles::default(),
+            cancel: None,
+            features: 0,
+            locals: vec![MirTy::Int, MirTy::Bool, MirTy::Int, MirTy::Int],
+            blocks: vec![
+                BasicBlock {
+                    stmts: vec![
+                        Stmt::Assign(int(x), Rvalue::Use(Operand::Int(5))),
+                        Stmt::Assign(
+                            Place::local(c, MirTy::Bool),
+                            Rvalue::Use(Operand::Bool(true)),
+                        ),
+                    ],
+                    term: Terminator::Branch {
+                        cond: Operand::local(c, MirTy::Bool),
+                        then_bb: BlockId(1),
+                        else_bb: BlockId(2),
+                        hint: BranchHint::None,
+                    },
+                },
+                BasicBlock {
+                    stmts: vec![bump(t, x), Stmt::Assign(int(r), Rvalue::Use(read(t)))],
+                    term: Terminator::Goto(join),
+                },
+                BasicBlock {
+                    stmts: vec![bump(x, x), Stmt::Assign(int(r), Rvalue::Use(read(x)))],
+                    term: Terminator::Goto(join),
+                },
+                BasicBlock {
+                    stmts: Vec::new(),
+                    term: Terminator::Return {
+                        exit_code: None,
+                        unw: None,
+                        val: Some(Operand::local(x, MirTy::Int)),
+                    },
+                },
+            ],
+            step: None,
+            claims: None,
+        };
+        merge_blocks(&mut f);
+        let Terminator::Branch {
+            then_bb, else_bb, ..
+        } = f.blocks[0].term
+        else {
+            panic!("{:?}", f.blocks[0].term);
+        };
+        assert_ne!(then_bb, else_bb, "{:?}", f.blocks);
+    }
+}

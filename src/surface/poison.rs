@@ -242,7 +242,6 @@ mod tests {
 
     /// A round that poisoned nothing new (an `add` that answered true without growing, decision
     /// 9140's mutants) stops at once instead of lowering the same program again without end.
-    /// (No `should_panic`: weir-mutants records a test only by its `... ok` line.)
     #[test]
     fn a_round_that_poisons_nothing_new_stops() {
         let mut poison = Poison::default();

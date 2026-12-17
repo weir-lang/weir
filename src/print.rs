@@ -1020,14 +1020,10 @@ fn expr_inner(out: &mut String, e: &Expr, indent: usize) {
                 cap_args(out, caps, false);
                 out.push(' ');
             }
-            // `*[…]` would read as the capability list of `*[pa] g`.
-            if caps.is_empty() && matches!(x.kind, ExprKind::ArrayLit(_)) {
-                out.push('(');
-                expr_at(out, x, indent, Prec::Guard);
-                out.push(')');
-            } else {
-                expr_at(out, x, indent, Prec::Prefix);
-            }
+            // `*[…]` would read as the capability list of `*[pa] g`, also before `.f`.
+            let start = out.len();
+            expr_at(out, x, indent, Prec::Prefix);
+            paren_from(out, start, caps.is_empty() && out[start..].starts_with('['));
         }
         ExprKind::Assign(l, r) => {
             let lmin = if matches!(
@@ -1064,7 +1060,7 @@ fn expr_inner(out: &mut String, e: &Expr, indent: usize) {
         }
         ExprKind::If(c, t, f) => {
             out.push_str("if ");
-            expr_at(out, c, indent, Prec::Cmp);
+            before_block(out, c, indent);
             out.push(' ');
             block(out, t, indent);
             out.push_str(" else ");
@@ -1135,7 +1131,7 @@ fn expr_inner(out: &mut String, e: &Expr, indent: usize) {
             _ = write!(out, "{var} in ");
             expr_at(out, lo, indent, Prec::Cmp);
             out.push_str(if *inclusive { "..=" } else { ".." });
-            expr_at(out, hi, indent, Prec::Cmp);
+            before_block(out, hi, indent);
             out.push(' ');
             block(out, body, indent);
         }
@@ -1158,7 +1154,7 @@ fn expr_inner(out: &mut String, e: &Expr, indent: usize) {
             out.push_str("par[");
             out.push_str(cap);
             _ = write!(out, "] {var} in 0..");
-            expr_at(out, n, indent, Prec::Cmp);
+            before_block(out, n, indent);
             out.push(' ');
             block(out, body, indent);
         }
@@ -1267,7 +1263,8 @@ fn expr_inner(out: &mut String, e: &Expr, indent: usize) {
                     expr_at(out, scrutinee, indent, Prec::Cmp);
                     // A leading `&` (`&x`, `&x == y`) would read as a by-borrow `match`.
                     let borrow_like = out[start..].starts_with('&');
-                    paren_from(out, start, borrow_like);
+                    let parens = borrow_like || ends_in_variant_head(&out[start..]);
+                    paren_from(out, start, parens);
                 }
                 MatchMode::Borrow(m) => {
                     borrowed_operand(out, scrutinee, indent, Prec::Prefix, *m);
@@ -1439,6 +1436,27 @@ fn borrowed_operand(out: &mut String, x: &Expr, indent: usize, min: Prec, m: Mut
     let swallowed = (out[start..].strip_prefix("mut"))
         .is_some_and(|r| !r.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_'));
     paren_from(out, start, swallowed);
+}
+
+/// `e` at `cmp` level where a block follows (an `if` condition, a `for` or `par` bound).
+fn before_block(out: &mut String, e: &Expr, indent: usize) {
+    let start = out.len();
+    expr_at(out, e, indent, Prec::Cmp);
+    paren_from(out, start, ends_in_variant_head(&out[start..]));
+}
+
+/// Whether `text` ends in `[name]` outside a field path (`x.[f]`): before a `{` that reads as
+/// a reflected literal `[v] {}` or `[v] { [f]: e }` (W-FieldLoop clause 5), not an array.
+fn ends_in_variant_head(text: &str) -> bool {
+    let Some(head) = text.strip_suffix(']') else {
+        return false;
+    };
+    let rest = head.trim_end_matches(|c: char| c.is_ascii_alphanumeric() || c == '_');
+    let word = &head[rest.len()..];
+    word.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && rest
+            .strip_suffix('[')
+            .is_some_and(|before| !before.ends_with('.'))
 }
 
 /// The text `out` holds from byte `start` on put in parentheses when `parens`.

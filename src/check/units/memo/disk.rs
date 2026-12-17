@@ -876,6 +876,60 @@ mod tests {
         }
     }
 
+    /// A recorded read validates exactly where the rounds' memo would replay it (`View::replay`):
+    /// a projection of an unpublished summary survives its publication, a whole read does not,
+    /// and no read of a published summary survives its absence.
+    #[test]
+    fn a_read_validates_where_the_rounds_replay_it() {
+        let prog = program(BASE);
+        let report = check(&prog, None);
+        let c = report.checker(&prog);
+        let unit = Unit::Fn("f");
+        let top = Arc::new(c.top_summary(unit).expect("a function's top"));
+        for part in [Part::Whole, Part::Pools, Part::Lends] {
+            for published in [true, false] {
+                for now in [Some(&top), None] {
+                    let memo = SummaryRead {
+                        unit,
+                        part,
+                        published,
+                        summary: Arc::clone(&top),
+                        used: true,
+                    };
+                    let replays = now.map_or(!published, |s| memo.sees(s));
+                    let read = CertRead {
+                        unit: UnitName::Fn("f".into()),
+                        part,
+                        used: true,
+                        published,
+                        digest: read_digest(&top, part, &mut Writer::default()),
+                    };
+                    let valid = Digests::default().validate(unit, now, &read, &c);
+                    assert_eq!(
+                        valid.is_some(),
+                        replays,
+                        "{part:?}, published {published}, now {}",
+                        now.is_some()
+                    );
+                }
+            }
+        }
+    }
+
+    /// The reader bounds how deep types nest, not how many a certificate holds.
+    #[test]
+    fn types_nest_boundedly_however_many() {
+        let max = crate::syntax::MAX_NESTING;
+        let many = vec![Ty::Int; max as usize + 1];
+        let mut w = Writer::default();
+        many.put(&mut w);
+        assert_eq!(Vec::<Ty>::get(&mut Reader::new(&w.0)), Some(many));
+        let deep = (0..=max).fold(Ty::Int, |t, _| Ty::Slice(Box::new(t)));
+        let mut w = Writer::default();
+        deep.put(&mut w);
+        assert_eq!(Ty::get(&mut Reader::new(&w.0)), None);
+    }
+
     #[test]
     fn repeated_glue_reads_preserve_order_and_require_the_same_values() {
         let prog = program(
@@ -910,6 +964,26 @@ mod tests {
         assert_eq!(said(&warm), said(&cold));
         assert!(warm.rechecked.contains(&UnitName::Fn("make".into())));
         assert!(!warm.rechecked.contains(&UnitName::Fn("size".into())));
+    }
+
+    /// A certificate's reads name units of every kind, which read back as written.
+    #[test]
+    fn every_unit_kind_reads_back() {
+        let kinds = [
+            UnitName::Fn("f".into()),
+            UnitName::Extern("e".into()),
+            UnitName::Handler("h".into()),
+            UnitName::Drop("d".into()),
+            UnitName::Const("c".into()),
+        ];
+        let mut w = Writer::default();
+        for u in &kinds {
+            w.unit(u);
+        }
+        let mut r = Reader::new(&w.0);
+        let back: Vec<UnitName> = std::iter::from_fn(|| r.unit()).collect();
+        assert_eq!(back, kinds);
+        assert!(r.0.is_empty());
     }
 
     /// Bytes that are not whole certificates read as none, and a certificate whose recorded

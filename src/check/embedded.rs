@@ -119,6 +119,44 @@ fn read(prog: &Program, snapshot: &str) -> Option<Literals> {
 }
 
 #[cfg(test)]
+const BUF: &str = "use std::buf::{Buf};\n\nfn main() -> Int with Alloc {\n    let b: Buf<u8> = Buf::new();\n    b.push(3u8);\n    b.push(4u8);\n    if b.len() > 1 {\n        b.swap(0, 1);\n    }\n    b.len().wrap::<Int>()\n}\n";
+
+/// A kept check skips the embedded std's reached bodies (`Persisted::embedded`) and takes
+/// their run facts from the table (`include_embedded`): the facts a check of them gives.
+#[cfg(test)]
+#[test]
+fn a_check_skipping_std_bodies_takes_their_facts_from_the_table() {
+    let opts = crate::surface::LoadOptions::default();
+    let an = crate::Analysis::load("main.weir", BUF, &crate::surface::NoFiles, opts);
+    let prog = an.program().expect("elaborates");
+    let library = facts(prog).expect("an unedited std");
+    assert_ne!(library, Literals::default());
+    let live = run_facts(&report(prog, None, None).expect("uncancellable").literals);
+    let persisted = Persisted {
+        key: &certificate_key(prog),
+        certs: None,
+        embedded: true,
+    };
+    let (mut r, _) = report_certified(prog, None, &persisted, None).expect("uncancellable");
+    assert!(r.diags.is_empty(), "{:?}", r.diags);
+    assert_ne!(run_facts(&r.literals), live);
+    r.include_embedded(library);
+    assert_eq!(run_facts(&r.literals), live);
+}
+
+/// A std file that is not the embedded one (an edited std) reads nothing of the table.
+#[cfg(test)]
+#[test]
+fn an_edited_std_has_no_checked_facts() {
+    let opts = crate::surface::LoadOptions::default();
+    let an = crate::Analysis::load("main.weir", BUF, &crate::surface::NoFiles, opts);
+    let mut prog = an.into_program().expect("elaborates");
+    assert!(facts(&prog).is_some());
+    prog.std_files.push(FileId::User(9));
+    assert_eq!(facts(&prog), None);
+}
+
+#[cfg(test)]
 #[test]
 fn checked_std_facts() {
     use crate::surface::{LoadOptions, NoFiles, StdLoad};

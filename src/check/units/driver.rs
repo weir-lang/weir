@@ -1016,4 +1016,80 @@ fn main() -> Int { 1 }";
         assert!(view.same_glue(&cold_view));
         assert!(!View::default().same_glue(&cold_view));
     }
+
+    /// Under debug assertions a replay is compared with a check (`assert_replays`): the check's
+    /// own record passes, and one that differs from it in a summary read (its use, publication
+    /// or summary) or a drop-glue read (a hit's value, a computed entry's value) fails.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn a_replay_differing_from_its_check_fails_the_comparison() {
+        use crate::check::flow::GlueRegions;
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        /// Instance `id`'s check over a view publishing nothing, so that `f` is read as its top
+        /// and `S`'s glue is computed, as a record, with the view it ran over.
+        fn record<'p>(d: &mut Driver<'p>, id: usize) -> (Entry, View<'p>) {
+            d.view = View::default();
+            let before = d.view.fork();
+            let unit = d.insts[id].unit;
+            let check = d.c.check_instance(unit, id, &mut d.view);
+            let names = (d.insts[id].read.iter())
+                .map(|&k| Arc::clone(&d.insts[k].name))
+                .collect();
+            let e = Entry::new(
+                Arc::clone(&d.insts[id].name),
+                check.reads,
+                names,
+                Arc::new(check.summary),
+                check.diags,
+                check.residual,
+                check.literals,
+            );
+            (e, before)
+        }
+        let src = "struct S: destruct {} drop { () }
+fn f(x: Int) -> Int { x +% 1 }
+fn main() -> Int { let a = S {}; destroy a; let b = S {}; destroy b; f(1) }";
+        let prog = crate::Analysis::new("t.w", src)
+            .into_program()
+            .expect("parses");
+        let (mut d, diags) = Driver::check_program(&prog, None);
+        assert!(diags.is_empty(), "{diags:?}");
+        let id = d
+            .view
+            .instance_of(Unit::Fn("main"))
+            .expect("main's instance");
+        let (e, before) = record(&mut d, id);
+        let f = (e.summaries.iter())
+            .position(|r| *r.unit == UnitName::Fn("f".into()) && !r.published)
+            .expect("`f` read unpublished");
+        let at = |want: fn(&GlueRead<String>) -> bool| {
+            (e.glue.iter())
+                .position(want)
+                .unwrap_or_else(|| panic!("glue reads {:?}", e.glue))
+        };
+        let (hit, end) = (
+            at(|g| matches!(g, GlueRead::Cached(_, Some(_)))),
+            at(|g| matches!(g, GlueRead::End(..))),
+        );
+        let passed = catch_unwind(AssertUnwindSafe(|| d.assert_replays(id, &e, before)));
+        assert!(passed.is_ok(), "the check's own record failed");
+        let other = |v: &mut GlueRegions| {
+            v.0.insert("forged".into());
+        };
+        for what in ["use", "publication", "summary", "glue hit", "glue entry"] {
+            let (mut e, before) = record(&mut d, id);
+            let read = &mut e.summaries[f];
+            match what {
+                "use" => read.used ^= true,
+                "publication" => read.published = true,
+                "summary" => Arc::make_mut(&mut read.summary).migrates = fixed(),
+                _ => match &mut e.glue[if what == "glue hit" { hit } else { end }] {
+                    GlueRead::Cached(_, Some(v)) | GlueRead::End(_, v) => other(v),
+                    g => unreachable!("{g:?}"),
+                },
+            }
+            let failed = catch_unwind(AssertUnwindSafe(|| d.assert_replays(id, &e, before)));
+            assert!(failed.is_err(), "a replay with another {what} passed");
+        }
+    }
 }

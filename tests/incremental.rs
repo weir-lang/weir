@@ -594,6 +594,17 @@ fn const_handler_and_canon_edits_recheck_their_readers() {
     }
 }
 
+/// A canonical adapter's check reads only whether its nested trait's bound lends (R-Canon
+/// clause 3): an edit of code that check never reads reuses it.
+#[test]
+fn an_edit_outside_a_canonical_adapter_reuses_its_check() {
+    let src = "effect Src<Self_> { tail op src(__self: &Self_) -> Int; }\nhandler SrcInt for Src<Int> { tail src(__self: &Int) { *__self } }\ncanon Src<Int> = SrcInt;\neffect Get<Self_> { tail op get(__self: &Self_) -> Int; }\nstruct Wrap<T>: destruct { inner: T }\nhandler GetWrap<T>[g: Src<T>] for Get<Wrap<T>> { tail get(__self: &Wrap<T>) { g.src(&__self.inner) } }\ncanon<T: canon(Src)> Get<Wrap<T>> = GetWrap<T>;\nfn other() -> Int { 3 }\nfn main() -> Int { let z = Wrap<Int> { inner: 4 }; with g = canon Get<Wrap<Int>> { g.get(&z) } +% other() }\n";
+    let edited = src.replace("{ 3 }", "{ 4 }");
+    let run = edit_cold("adapter.w", src, &edited).expect("same as cold");
+    assert!(run.cold_diags().is_empty());
+    assert_eq!(run.rechecked, BTreeSet::from([func("other")]));
+}
+
 /// An item added after the others moves none: it is new to the checks that name it, as a
 /// `main` that named it before it was declared, and to no other (`memo::changed` pairs the
 /// items by name in their file).
@@ -862,4 +873,86 @@ fn an_inline_hint_edit_rechecks_nothing_it_does_not_move() {
     let never = consts.replace("#[inline(always)]", "#[inline(never)] ");
     let run = edit_cold("const.w", consts, &never).expect("same as cold");
     assert_eq!(run.rechecked, BTreeSet::new(), "{never}");
+}
+
+/// `src`, loaded to keep its checks in `cache` (`Analysis::load_kept_in`).
+fn load_kept(name: &str, src: &str, cache: &Path) -> Analysis {
+    let opts = weir::surface::LoadOptions::default();
+    Analysis::load_kept_in(
+        name,
+        src,
+        &weir::package::FsLoader,
+        opts,
+        cache.to_path_buf(),
+    )
+}
+
+/// A second load of a checked program replays the kept checks of the first (decision 15005)
+/// through the cold run's rounds: the same report from as many checks, so each replayed check
+/// is queued again where the cold run's was, by a summary it read (`cyc.w`), the units it reached
+/// (`buf.weir`'s std callees) or the drop-glue memo it hit; a check that only hit that memo
+/// (`u2`) is replayed, not run.
+#[test]
+fn a_kept_check_replayed_runs_the_cold_rounds() {
+    let programs = [
+        (
+            "cyc.w",
+            "effect Y { once op y() -> Unit; }\nhandler G for Y { once y() cont k { resume k(()) } }\nfn g[c: Y]() -> Unit { c.y() }\nfn k() -> Unit { () }\nfn h[c: Y]() -> Unit { c.y(); k() }\nfn f() -> Unit { with c = G { g[c](); h[c]() } }\nfn main() -> Unit { f() }\n",
+        ),
+        (
+            "glue.w",
+            "fn poke(r: &mut Int) -> Unit { *r = 9 }\nstruct S: destruct { r: &mut Int } drop { poke(self.r) }\nfn u1() -> Int { let x = 1; let s = S { r: &mut x }; destroy s; x }\nfn u2() -> Int { let y = 2; let s = S { r: &mut y }; destroy s; y }\nfn main() -> Int { u1() +% u2() }\n",
+        ),
+        (
+            "buf.weir",
+            "use std::buf::{Buf};\nuse std::cmp::{max};\n\nfn twice(x: Int) -> Int {\n    x +% x\n}\n\nfn main() -> Int with Alloc {\n    let b: Buf<u8> = Buf::new();\n    b.push(3u8);\n    max(twice(b.len().wrap::<Int>()), 1)\n}\n",
+        ),
+    ];
+    for (name, src) in programs {
+        let dir = common::Scratch::new("incr-kept-replay");
+        let cold = load_kept(name, src, dir.path());
+        let first = cold.report().expect("parses");
+        assert!(first.diags.is_empty(), "{name}: {:?}", first.diags);
+        let warm = load_kept(name, src, dir.path());
+        let replayed = warm.report().expect("parses");
+        let shown = Shown::of(first, cold.program().expect("parses"));
+        same(&shown, replayed, warm.program().expect("parses"))
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!(replayed.reused > 0, "{name}");
+        assert_eq!(
+            replayed.rechecked.len() + replayed.reused,
+            first.rechecked.len() + first.reused,
+            "{name}: {:?}",
+            replayed.rechecked
+        );
+        assert!(!replayed.rechecked.contains(&func("u2")), "{name}");
+    }
+}
+
+/// The checks a run replays from kept ones keep what they read: an edit changing whether a
+/// callee may diverge (under a `limit` without `diverge`) or which calls share a frame cycle
+/// (`f`'s suspending call of `h`, whose frame `al` allocates while `k` calls `f`) checks again
+/// what a cold check of the edit finds changed.
+#[test]
+fn an_edit_after_a_replayed_kept_check_equals_a_cold_check() {
+    let edits = [
+        (
+            "limit calm = names only {} ground {};\nfn leaf() -> Int { 1 }\nfn mid() -> Int { leaf() }\nfn f() -> Int within calm { mid() }\nfn main() -> Int { f() }\n",
+            "fn leaf() -> Int { 1 }",
+            "fn leaf() -> Int { loop {} }",
+        ),
+        (
+            "effect Y { once op y() -> Unit; }\nhandler G for Y { once y() cont k { resume k(()) } }\nfn g[c: Y]() -> Unit { c.y() }\nfn k[al: Alloc]() -> Unit { loop { break }; if coin() { f[al]() } else { () }; () }\nfn h[c: Y, al: Alloc]() -> Unit { loop { break }; c.y(); if coin() { h[c, al]() } else { () }; k[al]() }\npub fn f[al: Alloc {alloc: tail}]() -> Unit { with c = G { g[c](); h[c, al]() } }\nfn main[al: Alloc]() -> Unit { f[al]() }\n",
+            "if coin() { f[al]() } else { () }; ()",
+            "()",
+        ),
+    ];
+    for (src, from, to) in edits {
+        let dir = common::Scratch::new("incr-kept-edit");
+        let cold = load_kept("e.w", src, dir.path());
+        assert!(cold.report().expect("parses").diags.is_empty(), "{src}");
+        let warm = load_kept("e.w", src, dir.path());
+        assert!(warm.report().expect("parses").reused > 0, "{src}");
+        edit(warm, "e.w", src, &src.replace(from, to)).expect("same as cold");
+    }
 }

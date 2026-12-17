@@ -74,3 +74,38 @@ fn clang_version_gate() {
         "clang 23.1.0 did not pass the gate: {stderr}"
     );
 }
+
+/// `--target-cpu native` is whatever CPU the driver resolves on the host building, so two hosts
+/// sharing a cache never link each other's objects.
+#[test]
+fn a_native_cpu_build_reuses_no_object_another_host_compiled() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = Scratch::new("cli-clang-host");
+    let wrapper = dir.join("clang.sh");
+    // The real driver, answering `-###` as it would on host `$FAKE_HOST`.
+    let script = format!(
+        "#!/bin/sh\n'{}' \"$@\"\ns=$?\nfor a; do [ \"$a\" = '-###' ] && echo \"host $FAKE_HOST\" >&2; done\nexit $s\n",
+        weir::native::clang()
+    );
+    std::fs::write(&wrapper, script).expect("write the wrapper");
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(dir.join("ok.w"), "fn main() -> Int { 0 }\n").expect("write the program");
+    let objects = |host: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_weir"))
+            .current_dir(dir.path())
+            .env("WEIR_CLANG", &wrapper)
+            .env("FAKE_HOST", host)
+            .env("XDG_CACHE_HOME", dir.path())
+            .args(["build", "--target-cpu", "native", "ok.w", "-o", "out"])
+            .output_within(TOOL_LIMIT)
+            .expect("weir build");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{err}");
+        (std::fs::read_dir(dir.join("weir")).unwrap().flatten())
+            .filter(|e| e.path().extension().is_some_and(|x| x == "o"))
+            .count()
+    };
+    let here = objects("a");
+    assert_eq!(objects("a"), here);
+    assert_eq!(objects("b"), 2 * here);
+}
