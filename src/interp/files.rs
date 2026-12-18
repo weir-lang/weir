@@ -16,6 +16,7 @@ use super::verdict::{Kind, Listing, Stat};
 use super::*;
 use crate::syntax::FileKind;
 
+mod darwin;
 mod disk;
 mod lease;
 mod meta;
@@ -52,9 +53,12 @@ const EXCL: i64 = 16;
 const DIR: i64 = 32;
 const MAP: i64 = 64;
 
-/// Linux's `O_NONBLOCK`, which a `MAP` open of a host file adds (`host_file`).
-#[cfg(unix)]
+/// The host's `O_NONBLOCK`, which a `MAP` open of a host file adds (`host_file`): Linux's, or
+/// Darwin's and the BSDs' (Linux's bits there are `O_EXCL`, under which a FIFO open waits).
+#[cfg(any(target_os = "linux", target_os = "android"))]
 const O_NONBLOCK: i32 = 0o4000;
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+const O_NONBLOCK: i32 = 0x4;
 
 /// What an `op_openat`'s flags ask for, within their domain (R-Path clause 2).
 #[derive(Clone, Copy)]
@@ -328,9 +332,11 @@ enum DirRef {
     Host(PathBuf),
 }
 
-/// The errno of a host call that failed, `EIO` when the platform names none.
+/// The errno of a host call that failed, as Linux numbers it (a Darwin host's, `darwin::errno`),
+/// `EIO` when the platform names none.
 fn errno(e: &std::io::Error) -> i64 {
     match e.raw_os_error() {
+        Some(n) if cfg!(target_vendor = "apple") => darwin::errno(n),
         Some(n) => i64::from(n),
         None => match e.kind() {
             std::io::ErrorKind::NotFound => ENOENT,
@@ -1600,4 +1606,42 @@ fn env_var_at(host: Option<&Host>, i: usize) -> Result<Vec<u8>, i64> {
 /// host world, none (`ENOENT`) in the simulated one (systems.md §27.8).
 fn env_program(host: Option<&Host>) -> Result<Cow<'_, [u8]>, i64> {
     (host.map(|h| Cow::Borrowed(h.program.as_slice()))).ok_or(ENOENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use crate::cache::Scratch;
+
+    /// A host call's errno reaches the program as Linux numbers it on any host: removing a
+    /// directory that holds a name is `ENOTEMPTY` (39; Darwin's own is 66), making one whose
+    /// name is past 255 bytes `ENAMETOOLONG` (36; Darwin's 63).
+    #[test]
+    fn host_errnos_are_linux_numbers() {
+        let tmp = Scratch::in_temp("errno").expect("scratch");
+        let d = tmp.path();
+        std::fs::create_dir_all(d.join("full/inner")).expect("a directory with a name");
+        let full = split(b"full").expect("a path");
+        assert_eq!(host_remove(d, &full), Err(ENOTEMPTY));
+        let long = split(&[b'n'; 300]).expect("a path");
+        assert_eq!(host_mkdir(d, &long), Err(ENAMETOOLONG));
+    }
+
+    /// A `MAP` open of a FIFO no process writes opens at once, its lease then refusing it
+    /// (decision 14250): the host's own `O_NONBLOCK`, not Linux's bits, which are Darwin's
+    /// `O_EXCL`, under which the open waits for a writer.
+    #[cfg(unix)]
+    #[test]
+    fn a_map_open_of_a_fifo_does_not_wait_for_a_writer() {
+        let tmp = Scratch::in_temp("fifo").expect("scratch");
+        let q = tmp.path().join("q");
+        let made = std::process::Command::new("mkfifo").arg(&q).status();
+        assert!(made.expect("mkfifo").success(), "mkfifo");
+        let o = open_flags(READ | MAP).expect("a map open");
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(host_file(&q, o).is_ok()));
+        let opened = rx.recv_timeout(std::time::Duration::from_secs(10));
+        assert_eq!(opened, Ok(true), "the open waited or failed");
+    }
 }
