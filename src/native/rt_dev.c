@@ -545,25 +545,24 @@ static int rd_wait(Worker *w, int64_t ns) {
 #endif
 }
 
-/* Event `i` of the last wait: the fd it names in `*fd` (EP_WAKE for the worker's wake) and its RD_
- * bits. kqueue's end of file is epoll's RDHUP on the read filter and HUP on the write filter, an
- * error it carries ERR. */
-static uint32_t rd_event(const Worker *w, int i, uint64_t *fd) {
+typedef struct {
+  uint64_t fd; /* EP_WAKE for the worker's wake */
+  uint32_t bits;
+  int error; /* a socket error delivered with the event rather than left for SO_ERROR */
+} ReadyEvent;
+
+static ReadyEvent rd_event(const Worker *w, int i) {
 #if defined(__linux__)
-  *fd = w->ev[i].data.u64;
-  return w->ev[i].events;
+  return (ReadyEvent){w->ev[i].data.u64, w->ev[i].events, 0};
 #else
   const struct kevent *k = &w->ev[i];
   int rd = k->filter == EVFILT_READ;
-  if (rd && (int)k->ident == w->efd) {
-    *fd = EP_WAKE;
-    return RD_IN;
-  }
-  *fd = (uint64_t)k->ident;
+  if (rd && (int)k->ident == w->efd) return (ReadyEvent){EP_WAKE, RD_IN, 0};
   uint32_t ev = rd ? RD_IN : RD_OUT;
   if (k->flags & EV_EOF) ev |= rd ? RD_RDHUP : RD_HUP;
-  if ((k->flags & EV_ERROR) || ((k->flags & EV_EOF) && k->fflags != 0)) ev |= RD_ERR;
-  return ev;
+  int err = (k->flags & EV_ERROR) ? (int)k->data : (k->flags & EV_EOF) ? (int)k->fflags : 0;
+  if (err) ev |= RD_ERR;
+  return (ReadyEvent){k->ident, ev, err};
 #endif
 }
 
@@ -2800,8 +2799,10 @@ static void fail_watch(Worker *w, int fd, int err) {
 /* An edge for an fd nothing here waits on only records its readiness: the fd may be served by
  * another worker now (its task was stolen), which may close it at any time, so this worker makes no
  * call on it. Its registration here lapses with the close (`watch_sync` sees the generation). */
-static void ep_fd_event(Worker *w, int fd, uint32_t ev) {
-  if ((uint32_t)fd >= w->wcap) return;
+static void ep_fd_event(Worker *w, ReadyEvent event) {
+  if (event.fd >= w->wcap) return;
+  int fd = (int)event.fd;
+  uint32_t ev = event.bits;
   Watch *wt = &w->watch[fd];
   wt->ready |= ev;
   if (!wt->head) return;
@@ -2810,7 +2811,15 @@ static void ep_fd_event(Worker *w, int fd, uint32_t ev) {
     Entry *next = e->wnext;
     if (ev & (e->wait | RD_ERR | RD_HUP)) {
       int64_t val = 0;
-      int r = step(e, &val);
+      int r;
+      if (event.error && owns_fd(e)) {
+        /* CONNECT may never get another edge if the event consumed SO_ERROR. */
+        val = event.error;
+        dev_close(e->fd);
+        r = -1;
+      } else {
+        r = step(e, &val);
+      }
       watch_learn(w, e, r, val);
       if (r != 0) {
         uint64_t key = e->key;
@@ -2833,13 +2842,12 @@ static int ep_reap(Worker *w, WeirDevCqe *out, int max, int64_t until) {
     int nev = rd_wait(w, wait);
     if (nev < 0 && errno != EINTR) fatal(RD_WAIT_CALL, errno);
     for (int i = 0; i < nev; i++) {
-      uint64_t d;
-      uint32_t ev = rd_event(w, i, &d);
-      if (d == EP_WAKE) {
+      ReadyEvent event = rd_event(w, i);
+      if (event.fd == EP_WAKE) {
         wake_drain(w->efd);
         woke = 1;
       } else {
-        ep_fd_event(w, (int)d, ev);
+        ep_fd_event(w, event);
       }
     }
     ep_timers_fire(w);
