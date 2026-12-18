@@ -44,6 +44,7 @@ static void stash_put(WeirDevCqe c) {
 }
 
 static WeirDevCqe wait_key(int worker, uint64_t key) {
+  const int64_t deadline = weir_dev_now() + INT64_C(15000000000);
   for (;;) {
     for (int i = 0; i < nstash; i++) {
       if (stash[i].key == key) {
@@ -58,8 +59,12 @@ static WeirDevCqe wait_key(int worker, uint64_t key) {
     int m = weir_dev_reap(1 - worker, buf, 16, 0);
     for (int i = 0; i < m; i++) stash_put(buf[i]);
     weir_dev_sleep(worker, 1);
-    int n = weir_dev_reap(worker, buf, 16, 1);
+    int n = weir_dev_reap_until(worker, buf, 16, deadline);
     weir_dev_sleep(worker, 0);
+    if (n == 0 && weir_dev_now() >= deadline) {
+      fprintf(stderr, "no completion after 15s: worker %d key %llu\n", worker, (unsigned long long)key);
+      exit(1);
+    }
     for (int i = 0; i < n; i++) stash_put(buf[i]);
   }
 }
@@ -919,10 +924,8 @@ int main(void) {
     CHECK(weir_dev_attach(2) == 0, "attach once descriptors are free");
   }
 
-  /* LISTEN, CONNECT and ACCEPT on loopback; CONNECT on worker 1. A port picked from the pid could
-   * be held by a concurrent test run (EADDRINUSE), so the port is one the kernel picks for `hold`,
-   * which stays bound until exit with SO_REUSEADDR and never listens: no other bind to port 0 or
-   * connect's local end takes it, and LISTEN, which binds with SO_REUSEADDR too, may. */
+  /* Linux can reserve the port for the later wildcard bind with a non-listening socket. */
+#ifndef __APPLE__
   int one = 1;
   struct sockaddr_in held = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
   socklen_t heldlen = sizeof held;
@@ -932,13 +935,12 @@ int main(void) {
             getsockname(hold, (struct sockaddr *)&held, &heldlen) == 0,
         "hold a loopback port: errno %d", errno);
   int port = ntohs(held.sin_port);
+#else
+  int port = 0;
+#endif
   int64_t lo = weir_dev_addr(INADDR_LOOPBACK, (uint16_t)port);
   WeirDevOp l = op_of(WEIR_DEV_LISTEN);
-#ifdef __APPLE__
-  l.x = weir_dev_addr(INADDR_LOOPBACK, 0);
-#else
   l.x = lo;
-#endif
   l.y = 8;
   submit(0, 2, &l);
   c = wait_key(0, 2);
@@ -1335,14 +1337,12 @@ int main(void) {
     weir_dev_cancel_fd_close(cancel_fd);
   }
 
-  /* Addresses. A CONNECT to 127.0.0.2, an address of the host that no listener has, is refused,
-   * on a worker and as a blocking call. Once the loopback listener is closed a LISTEN on 0.0.0.0
-   * takes the port: a LISTEN on 127.0.0.1 beside it is EADDRINUSE, and a CONNECT to 127.0.0.1
-   * reaches it. */
+  /* Refused connect, both submitted and blocking, then address conflict on a wildcard listener. */
   WeirDevOp far = op_of(WEIR_DEV_CONNECT);
 #ifdef __APPLE__
-  /* Only 127.0.0.1 is configured. `hold` is bound but not listening. */
-  far.x = weir_dev_addr(INADDR_LOOPBACK, (uint16_t)port);
+  /* XNU silently drops SYNs to bound but unconnected sockets. The connected client's local
+   * port is reserved, but a SYN from a fresh peer matches no connection and gets a reset. */
+  far.x = weir_dev_addr(INADDR_LOOPBACK, bound_port((int)cfd));
 #else
   far.x = weir_dev_addr(INADDR_LOOPBACK + 1, (uint16_t)port);
 #endif
