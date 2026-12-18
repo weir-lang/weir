@@ -120,7 +120,11 @@ fn builds_for_weirs_architecture_even_with_the_other_clang_default() {
         .output_within(TOOL_LIMIT)
         .unwrap();
     assert!(out.status.success(), "{out:?}");
-    let arch = Command::new("lipo").arg("-archs").arg(bin).output().unwrap();
+    let arch = Command::new("lipo")
+        .arg("-archs")
+        .arg(bin)
+        .output()
+        .unwrap();
     assert!(arch.status.success(), "{arch:?}");
     assert_eq!(String::from_utf8_lossy(&arch.stdout).trim(), host);
 }
