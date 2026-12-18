@@ -35,7 +35,7 @@ This repository holds the whole language: the checker, a reference interpreter w
 
 ## Install
 
-From source; tagged releases also attach Linux binaries for x86_64 and aarch64 (glibc 2.34 or newer).
+From source; tagged releases also attach Linux binaries for x86_64 and aarch64 (glibc 2.34 or newer) and an experimental Apple Silicon binary (`aarch64-apple-darwin`).
 
 ```sh
 git clone https://github.com/weir-lang/weir && cd weir
@@ -48,7 +48,21 @@ Requirements:
 
 - **Rust** 1.98 or newer. The repository pins a nightly in `rust-toolchain.toml` for its test tooling only, which rustup fetches inside a checkout; the crate uses no unstable feature and has no dependencies outside its tests.
 - **clang 23.1 or newer**, for `weir build` only (`WEIR_CLANG` names another). `weir build` refuses an older one: `carryless_mul` lowers to `@llvm.clmul`, which LLVM 23 introduced (and binaries built by clang 21 print different values from the interpreter in two of the native suite's float tests), and LLVM 23.1's inliner keeps an `#[inline(always)]` call across a CPU-feature difference, which a 23.0 trunk build may not. Distributions that ship an older clang have 23 and later at [apt.llvm.org](https://apt.llvm.org).
-- **Linux**, for native binaries: the runtime uses io_uring, or epoll when the kernel refuses io_uring. `weir check`, `run`, `explore`, `test`, `fmt` and `lsp` need no clang and are portable Rust, but only Linux runs the full test suites.
+- **Linux or Apple Silicon macOS**, for native binaries. Linux uses io_uring with an epoll fallback. The experimental macOS backend uses kqueue. `weir check`, `run`, `explore`, `test`, `fmt` and `lsp` need no clang.
+
+### Apple Silicon
+
+Install the Xcode Command Line Tools (`xcode-select --install`) for the SDK and linker. To build native programs, select upstream LLVM, not Apple's separately numbered clang:
+
+```sh
+brew install llvm
+export WEIR_CLANG="$(brew --prefix llvm)/bin/clang"
+export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
+"$WEIR_CLANG" --version   # LLVM 23.1 or newer
+weir build -O examples/hello.weir -o hello && ./hello
+```
+
+`--confine` and host file snapshots (`Dir::map`) require Linux facilities. Use ordinary file reads on macOS. The simulator still supports snapshots.
 
 ## Try it
 
@@ -228,7 +242,7 @@ Most types are not linear. A type is *destructible* by default: its destructor r
     with Blocking(slots(), atomic(false)) { spawn(|| -> Unit { start(PORT) }) };
 ```
 
-`std::net::Evented` submits each operation to io_uring (or epoll, when the kernel refuses io_uring) and parks the task until the operation completes. Under it, `serve` is compiled to a step function over a frame, which the reactor calls again on each completion. The `2` is its worker count:
+`std::net::Evented` submits each operation to io_uring or epoll on Linux, or kqueue on macOS, and parks the task until the operation completes. Under it, `serve` is compiled to a step function over a frame, which the reactor calls again on each completion. The `2` is its worker count:
 
 [`examples/bank/io_uring.weir`](examples/bank/io_uring.weir):
 
@@ -492,7 +506,7 @@ The price is in the compilation model: a build is whole-program and from source,
 
 **What doesn't work yet?** [docs/roadmap.md](docs/roadmap.md) "Known issues" is the full list. The ones you will meet first:
 
-- Native binaries are Linux only and need clang 23.1 or newer.
+- Native binaries need LLVM clang 23.1 or newer on Linux or, experimentally, Apple Silicon macOS.
 - Calling C covers C functions linked by name (`extern "C" fn … link "sym" { model }`, whose Weir model runs under `weir run`) and C libraries with authority as foreign effects (tutorial lesson 19), but no C structs, callbacks or record and replay of a foreign effect yet.
 - `std::net` is IPv4 TCP: no IPv6, UDP, name resolution or TLS.
 - A closure passed to an iterator adapter performs its effects in the row of the code that pulls it: `map(|x| x + 1)` needs `Panic` there, because `+` may trap, and `map(|x| x +% 1)` is what you write without it. A spawned task's value comes back through a `std::task::Join` declared before the executor's `with`, a channel or an atomic.

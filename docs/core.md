@@ -126,6 +126,8 @@ Every type has a kind record `κ = ⟨reloc, destr, mode, bitcopy, needs_drop, d
 
 Every Core W construct states its lowering and cost when introduced (design decision 18); M4 measures against this table. Rows come from the cost spike (`research/cost-spike.md`, x86-64, rustc O3 standing in for Cranelift), static profile unless stated; "dyn" is the dynamic profile. *Not measured* names what will measure the row.
 
+Where a device row names Linux system calls or costs, it describes the Linux implementation. On Apple Silicon macOS the same operations and completion keys use kqueue, with the readiness backend's deadline heap and file pool (systems.md §11.12). The platform changes neither the loan duration nor the rule for a completion racing cancellation. Host mappings need Linux leases (R-Path clause 7).
+
 | Construct | Lowering | Runtime cost | Code-size cost |
 |---|---|---|---|
 | capability parameter `[c: E]` | type parameter; token = the handler (zero-sized) if stateless, else a pointer to its frame. dyn: one thin pointer to a per-frame evidence record (design decision 32) | 0 words for a stateless handler, 1 otherwise; dyn: 1 word per call (104 vs 85 instructions for five capabilities down nine calls) | one instance per (item, kind tuple of the bound); per handler identity only for `tail`/`fallible` ops seen with one handler program-wide (design decision 33) |
