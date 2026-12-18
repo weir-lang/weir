@@ -492,7 +492,14 @@ static int sync_step(Entry *e, int64_t *val) {
  * `openat2(RESOLVE_BENEATH)` on the whole path (one name first by `openat(O_NOFOLLOW)`,
  * `fs_open_name`), the entry ops on their last component (its trailing slash kept, so the kernel
  * checks it names a directory) after opening what leads to it with
- * `openat2(O_PATH | O_DIRECTORY, RESOLVE_BENEATH)`. */
+ * `openat2(O_PATH | O_DIRECTORY, RESOLVE_BENEATH)`.
+ *
+ * Darwin has no `openat2` (its `O_RESOLVE_BENEATH` is macOS 15's, and an older kernel ignores the
+ * bit): `fs_walk` resolves a path beneath its directory a component at a time, each an `openat`
+ * of one name with `O_NOFOLLOW` from the descriptor of the one before, reading each link it meets
+ * (`readlinkat` on that descriptor) into the rest of the path, so no lookup ever starts from a
+ * path the walk has not opened itself. A path of plain names opens in one `openat` with
+ * `O_NOFOLLOW_ANY`, which fails on any link and leaves the walk to it. */
 
 /* A path operand, copied with a NUL at `s[n]`, split at its last component: `s[0..start)` leads
  * to it, `s[start..end)` is it, and `end < n` when the path ends in `/`. */
@@ -522,6 +529,7 @@ static int fs_dots(const FsPath *p) {
   return (k == 1 && c[0] == '.') || (k == 2 && c[0] == '.' && c[1] == '.');
 }
 
+#if !defined(__APPLE__)
 /* openat2 of `path` beneath `dir`; the fd, or -1 with errno set. */
 static int fs_beneath(int dir, const char *path, int64_t flags, uint64_t mode) {
   struct open_how how;
@@ -535,6 +543,200 @@ static int fs_beneath(int dir, const char *path, int64_t flags, uint64_t mode) {
     if (errno != EINTR) return -1;
   }
 }
+#else
+/* The links one walk follows before ELOOP: Linux's (and the interpreter's `MAX_LINKS`), not
+ * Darwin's 32, so a path means the same on both. */
+#define FS_MAX_LINKS 40
+/* A walk's last step found a link it is to follow (`FsLast`). */
+#define FS_LINK (-1)
+
+/* A walk's last step on entry `name` of directory `pd`: 0 or the errno, or FS_LINK when `name`
+ * is a link the walk is to follow. `dir` when a `/` (or `/.`) followed the name, which must then
+ * be a directory and whose link is followed whatever the op. */
+typedef int (*FsLast)(int pd, const char *name, int dir, void *ctx);
+
+static int fs_is_link(int pd, const char *name) {
+  struct stat st;
+  return fstatat(pd, name, &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISLNK(st.st_mode);
+}
+
+/* Whether component `c` (`k` bytes) is `.`. */
+static int fs_is_dot(const char *c, size_t k) { return k == 1 && c[0] == '.'; }
+
+/* `path` resolved beneath `dir` as `openat2(RESOLVE_BENEATH)` resolves it, its last step `last`'s:
+ * `.` stays, `..` returns to the directory the walk came from and is EXDEV above `dir`, each link
+ * met is read and its target walked from the link's directory (an absolute target EXDEV, an empty
+ * one ENOENT, past FS_MAX_LINKS ELOOP), and a path that resolves to a directory itself (`.`,
+ * `d/..`) ends at that directory's `.`. Every directory it passes is held open until the walk
+ * ends, so `..` never looks a name up. 0 or the errno. */
+static int fs_walk(int dir, const char *path, FsLast last, void *ctx) {
+  size_t len = strlen(path), pos = 0, depth = 0, cap = 0;
+  char *b = xrealloc(NULL, len + 1);
+  memcpy(b, path, len + 1);
+  int *held = NULL;
+  int cur = dir, links = 0, err;
+  char t[PATH_MAX];
+  for (;;) {
+    while (pos < len && b[pos] == '/') pos++;
+    if (pos == len) {
+      err = last(cur, ".", 1, ctx);
+      break;
+    }
+    size_t e = pos;
+    while (e < len && b[e] != '/') e++;
+    if (fs_is_dot(b + pos, e - pos)) {
+      pos = e;
+      continue;
+    }
+    if (e - pos == 2 && b[pos] == '.' && b[pos + 1] == '.') {
+      if (depth == 0) {
+        err = EXDEV;
+        break;
+      }
+      close(held[--depth]);
+      cur = depth ? held[depth - 1] : dir;
+      pos = e;
+      continue;
+    }
+    /* Whether a component other than `.` follows this one. */
+    int more = 0;
+    for (size_t q = e; q < len && !more;) {
+      while (q < len && b[q] == '/') q++;
+      size_t r = q;
+      while (r < len && b[r] != '/') r++;
+      more = r > q && !fs_is_dot(b + q, r - q);
+      q = r;
+    }
+    char c = b[e];
+    b[e] = '\0';
+    int r;
+    if (more) {
+      int fd;
+      do fd = openat(cur, b + pos, O_SEARCH | O_NOFOLLOW | O_CLOEXEC);
+      while (fd < 0 && errno == EINTR);
+      if (fd >= 0) {
+        if (depth == cap) {
+          cap = cap ? 2 * cap : 8;
+          held = xrealloc(held, cap * sizeof *held);
+        }
+        held[depth++] = cur = fd;
+        b[e] = c;
+        pos = e;
+        continue;
+      }
+      r = errno;
+      if ((r == ELOOP || r == ENOTDIR) && fs_is_link(cur, b + pos)) r = FS_LINK;
+    } else {
+      r = last(cur, b + pos, e < len, ctx);
+    }
+    if (r != FS_LINK) {
+      err = r;
+      break;
+    }
+    ssize_t n = readlinkat(cur, b + pos, t, sizeof t);
+    b[e] = c;
+    if (++links > FS_MAX_LINKS) {
+      err = ELOOP;
+      break;
+    }
+    if (n < 0) {
+      /* No longer a link: the next round looks the name up again. */
+      if (errno == EINVAL) continue;
+      err = errno;
+      break;
+    }
+    if ((size_t)n == sizeof t) {
+      err = ENAMETOOLONG;
+      break;
+    }
+    if (n == 0) {
+      err = ENOENT;
+      break;
+    }
+    if (t[0] == '/') {
+      err = EXDEV;
+      break;
+    }
+    size_t rest = len - e;
+    char *nb = xrealloc(NULL, (size_t)n + rest + 1);
+    memcpy(nb, t, (size_t)n);
+    memcpy(nb + n, b + e, rest + 1);
+    free(b);
+    b = nb;
+    len = (size_t)n + rest;
+    pos = 0;
+  }
+  while (depth) close(held[--depth]);
+  free(held);
+  free(b);
+  return err;
+}
+
+/* Whether `path` is names only: no `.` or `..` component and no trailing `/`, so a walk of it
+ * meeting no link is one `openat` with `O_NOFOLLOW_ANY`. */
+static int fs_plain(const char *path) {
+  size_t len = strlen(path);
+  if (len == 0 || path[len - 1] == '/') return 0;
+  for (size_t pos = 0; pos < len;) {
+    while (pos < len && path[pos] == '/') pos++;
+    size_t e = pos;
+    while (e < len && path[e] != '/') e++;
+    if (fs_is_dot(path + pos, e - pos) || (e - pos == 2 && path[pos] == '.' && path[pos + 1] == '.'))
+      return 0;
+    pos = e;
+  }
+  return 1;
+}
+
+typedef struct {
+  int64_t flags;
+  uint64_t mode;
+  int fd;
+} FsOpenAt;
+
+/* `fs_beneath`'s last step: the name opened with `O_NOFOLLOW`, a link followed unless the caller
+ * asked for `O_NOFOLLOW` with no `/` after it. A `/` after the name asks for a directory: EISDIR
+ * under `O_CREAT`, as Linux answers. */
+static int fs_last_open(int pd, const char *name, int dir, void *ctx) {
+  FsOpenAt *o = ctx;
+  int fl = (int)o->flags;
+  if (dir) {
+    if (fl & O_CREAT) return EISDIR;
+    fl |= O_DIRECTORY;
+  }
+  int fd;
+  do fd = openat(pd, name, fl | O_NOFOLLOW, (mode_t)o->mode);
+  while (fd < 0 && errno == EINTR);
+  if (fd >= 0) {
+    o->fd = fd;
+    return 0;
+  }
+  int err = errno;
+  if ((err == ELOOP || err == ENOTDIR) && (dir || !(o->flags & O_NOFOLLOW)) && fs_is_link(pd, name))
+    return FS_LINK;
+  return err;
+}
+
+/* `path` opened beneath `dir` as `openat2(RESOLVE_BENEATH)` opens it (`fs_walk`); the fd, or -1
+ * with errno set. */
+static int fs_beneath(int dir, const char *path, int64_t flags, uint64_t mode) {
+#ifdef O_NOFOLLOW_ANY
+  if (fs_plain(path)) {
+    int fd;
+    do fd = openat(dir, path, (int)flags | O_NOFOLLOW_ANY, (mode_t)mode);
+    while (fd < 0 && errno == EINTR);
+    if (fd >= 0 || (errno != ELOOP && errno != ENOTDIR)) return fd;
+  }
+#endif
+  FsOpenAt o = {flags, mode, -1};
+  int err = fs_walk(dir, path, fs_last_open, &o);
+  if (err) {
+    errno = err;
+    return -1;
+  }
+  return o.fd;
+}
+#endif
 
 /* Whether `p` is one name, neither `.` nor `..`: no `/` in it, none after it. */
 static int fs_one_name(const FsPath *p) {
@@ -563,11 +765,21 @@ static int fs_parent(int dir, FsPath *p, int *out, int *owned) {
     *out = dir;
     return 0;
   }
-  char c = p->s[p->start];
-  p->s[p->start] = '\0';
-  int fd = fs_beneath(dir, p->s, O_PATH | O_DIRECTORY | O_CLOEXEC, 0);
+#if !defined(__APPLE__)
+  size_t at = p->start;
+  int64_t flags = O_PATH | O_DIRECTORY | O_CLOEXEC;
+#else
+  /* Without its trailing `/`s, so a path of names takes `fs_beneath`'s one `openat`: O_SEARCH
+   * asks for a directory, a link to one followed, as the `/` would. */
+  size_t at = p->start;
+  while (p->s[at - 1] == '/') at--;
+  int64_t flags = O_SEARCH | O_CLOEXEC;
+#endif
+  char c = p->s[at];
+  p->s[at] = '\0';
+  int fd = fs_beneath(dir, p->s, flags, 0);
   int err = fd < 0 ? errno : 0;
-  p->s[p->start] = c;
+  p->s[at] = c;
   if (err) return err;
   *out = fd;
   *owned = 1;
@@ -575,6 +787,9 @@ static int fs_parent(int dir, FsPath *p, int *out, int *owned) {
 }
 
 /* ---- MAP (R-Path clause 6, systems.md §11.14) ----
+ * Linux only: Darwin has no file lease, so a MAP open there is EOPNOTSUPP, as the interpreter's
+ * (`files::lease::take`), after the EISDIR of a directory.
+ *
  * A MAP open's descriptor holds a snapshot of its file's bytes: the file mapped read-only, under
  * a read lease the descriptor takes first. While the lease is held no process opens the file for
  * writing or truncates it: one that tries makes the kernel signal the holder (MAP_SIGNAL, its
@@ -594,6 +809,7 @@ static int fs_parent(int dir, FsPath *p, int *out, int *owned) {
  * the handlers: a break during SETUP makes it BROKEN, which fails the open with EAGAIN; a handler
  * touches a slot only from SETUP or LEASED, and the close waits out a COPYING one, so the copy
  * never reads an unmapped range and no stale signal releases a reused descriptor's lease. */
+#if !defined(__APPLE__)
 enum { MAP_SLOTS = WEIR_DEV_MAP_SLOTS };
 
 /* A ThreadSanitizer build defers a signal until its thread leaves the interceptor it is in, so
@@ -1042,6 +1258,33 @@ int weir_dev_map_fault(void *addr) {
   }
   return 0;
 }
+#else
+static const uint8_t g_map_none[1];
+
+static int fs_map(int fd) {
+  struct stat st;
+  if (fstat(fd, &st) < 0) return errno;
+  return S_ISDIR(st.st_mode) ? EISDIR : EOPNOTSUPP;
+}
+
+static int map_close(int fd) {
+  (void)fd;
+  return 0;
+}
+
+size_t weir_dev_map_owed(void) { return 0; }
+
+const uint8_t *weir_dev_map_bytes(int64_t fd, uint64_t *len) {
+  (void)fd;
+  *len = 0;
+  return g_map_none;
+}
+
+int weir_dev_map_fault(void *addr) {
+  (void)addr;
+  return 0;
+}
+#endif
 
 static int fs_open(int dir, char *s, size_t n, int64_t flags, int64_t *val) {
   if (!weir_dev_open_flags_ok(flags)) return EINVAL;
@@ -1085,6 +1328,7 @@ static int fs_entry(int64_t op, int dir, char *s, size_t n) {
   if (err) return err;
   const char *name = p.s + p.start;
   int r;
+#if !defined(__APPLE__)
   if (op == WEIR_DEV_MKDIRAT) {
     r = mkdirat(pd, name, 0755);
   } else {
@@ -1092,6 +1336,30 @@ static int fs_entry(int64_t op, int dir, char *s, size_t n) {
     if (r < 0 && errno == EISDIR) r = unlinkat(pd, name, AT_REMOVEDIR);
   }
   err = r < 0 ? errno : 0;
+#else
+  /* The name without its trailing `/`s, which Darwin may follow as a link: Linux's answers kept by
+   * hand. MKDIRAT makes a directory either way; REMOVEAT of `name/` is a directory's removal
+   * (ENOTDIR for a link or a file, as Linux's unlink of `name/` answers), and of `name` an unlink
+   * whose EPERM (Darwin's for a directory) or EISDIR tries the directory's, the first errno kept
+   * when the entry is no directory. */
+  int slash = p.end < p.n;
+  p.s[p.end] = '\0';
+  if (op == WEIR_DEV_MKDIRAT) {
+    r = mkdirat(pd, name, 0755);
+    err = r < 0 ? errno : 0;
+  } else if (slash) {
+    r = unlinkat(pd, name, AT_REMOVEDIR);
+    err = r < 0 ? errno : 0;
+  } else {
+    r = unlinkat(pd, name, 0);
+    err = r < 0 ? errno : 0;
+    if (err == EPERM || err == EISDIR) {
+      r = unlinkat(pd, name, AT_REMOVEDIR);
+      if (r == 0) err = 0;
+      else if (errno != ENOTDIR) err = errno;
+    }
+  }
+#endif
   if (owned) close(pd);
   return err;
 }
@@ -1106,6 +1374,18 @@ static int fs_rename(int dir, char *from, size_t nf, char *to, size_t nt) {
   err = fs_parent(dir, &f, &fd, &fown);
   if (err) return err;
   err = fs_parent(dir, &t, &tdir, &town);
+#if defined(__APPLE__)
+  /* Both names without their trailing `/`s, which Darwin may follow as a link. Linux's answer to
+   * one: ENOTDIR unless the entry renamed is a directory (a link is not followed). */
+  if (!err && (f.end < f.n || t.end < t.n)) {
+    struct stat st;
+    f.s[f.end] = '\0';
+    if (fstatat(fd, f.s + f.start, &st, AT_SYMLINK_NOFOLLOW) < 0) err = errno;
+    else if (!S_ISDIR(st.st_mode)) err = ENOTDIR;
+  }
+  t.s[t.end] = '\0';
+  f.s[f.end] = '\0';
+#endif
   if (!err && renameat(fd, f.s + f.start, tdir, t.s + t.start) < 0) err = errno;
   if (town) close(tdir);
   if (fown) close(fd);
@@ -1141,6 +1421,7 @@ int weir_dev_list_kind(int dir, const char *name, unsigned char d_type) {
 static pthread_mutex_t g_list_locks[LIST_LOCKS] = {[0 ... LIST_LOCKS - 1] =
                                                        PTHREAD_MUTEX_INITIALIZER};
 
+#if !defined(__APPLE__)
 /* getdents64's record (`linux_dirent64`), each 8-byte aligned in the buffer: its kind byte just
  * before its name, so a record holds an entry as LIST writes it (kind, name, NUL). */
 typedef struct {
@@ -1156,13 +1437,16 @@ _Static_assert(offsetof(FsDirent, name) == 19, "linux_dirent64's layout");
  * getdents64 call takes a directory of a few hundred names. */
 #define LIST_CHUNK 32768
 
-/* The longest entry LIST writes: its kind byte, a name of NAME_MAX bytes and a NUL. A caller
- * whose buffer has less room than this left after the entries cannot tell the listing whole, and
- * calls again with a larger one (std/fs.weir `whole`). */
-#define LIST_ENTRY_MAX (NAME_MAX + 2)
+#endif
 
-/* A directory read and sorted (`fs_snapshot`): its getdents64 records, and the names in bytewise
- * order, each just after its kind byte. */
+/* std/fs.weir `whole` retries with less than one kind byte and Darwin's d_name left. */
+#define LIST_ENTRY_MAX 1025
+#if defined(__APPLE__)
+_Static_assert(sizeof(((struct dirent *)0)->d_name) + 1 <= LIST_ENTRY_MAX, "directory record size");
+#endif
+
+/* A directory read and sorted (`fs_snapshot`): its getdents64 records (on Darwin, its entries as
+ * LIST writes them), and the names in bytewise order, each just after its kind byte. */
 typedef struct {
   char *ents;
   char **names;
@@ -1195,6 +1479,7 @@ static void fs_snapshot_free(FsSnapshot *s) {
   *s = (FsSnapshot){0};
 }
 
+#if !defined(__APPLE__)
 /* Directory `fd` from its first entry to its end, as getdents64's records: `*out` (the caller
  * frees it, an error or not), `*len` bytes. 0 or the errno; a descriptor that is not a
  * directory ENOTDIR (getdents64's, after the rewind a socket refuses). The caller holds the
@@ -1250,6 +1535,64 @@ static int fs_snapshot(int fd, FsSnapshot *s) {
   else qsort(s->names, s->nn, sizeof *s->names, fs_name_cmp);
   return err;
 }
+#else
+/* The whole directory read through `fd` from its start, `.` and `..` left out, sorted bytewise
+ * into `s` as LIST writes each entry (kind byte, name, NUL; `weir_dev_list_kind`); 0 or the
+ * errno, `s` freed on an error. Read by `readdir` through a duplicate of `fd`, which shares its
+ * offset: rewound first, ENOTDIR for a descriptor that is no directory (fdopendir's). An entry
+ * removed between the read and its `fstatat` is left out. */
+static int fs_snapshot(int fd, FsSnapshot *s) {
+  *s = (FsSnapshot){0};
+  if (lseek(fd, 0, SEEK_SET) < 0 && errno != ESPIPE) return errno;
+  int d = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+  if (d < 0) return errno;
+  DIR *dp = fdopendir(d);
+  if (!dp) {
+    int err = errno;
+    close(d);
+    return err;
+  }
+  size_t cap = 4096, used = 0, cn = 0;
+  char *b = xrealloc(NULL, cap);
+  int err = 0;
+  for (;;) {
+    errno = 0;
+    struct dirent *de = readdir(dp);
+    if (!de) {
+      err = errno;
+      break;
+    }
+    const char *nm = de->d_name;
+    if (nm[0] == '.' && (nm[1] == '\0' || (nm[1] == '.' && nm[2] == '\0'))) continue;
+    int kind = weir_dev_list_kind(fd, nm, de->d_type);
+    if (kind == 0) continue;
+    if (kind < 0) {
+      err = -kind;
+      break;
+    }
+    size_t k = strlen(nm);
+    while (cap - used < k + 2) {
+      cap *= 2;
+      b = xrealloc(b, cap);
+    }
+    if (s->nn == cn) {
+      cn = cn ? 2 * cn : 64;
+      s->names = xrealloc(s->names, cn * sizeof *s->names);
+    }
+    /* Its offset until the buffer stops moving. */
+    s->names[s->nn++] = (char *)(uintptr_t)(used + 1);
+    b[used] = (char)kind;
+    memcpy(b + used + 1, nm, k + 1);
+    used += k + 2;
+  }
+  closedir(dp);
+  s->ents = b;
+  for (size_t i = 0; i < s->nn; i++) s->names[i] = b + (uintptr_t)s->names[i];
+  if (err) fs_snapshot_free(s);
+  else qsort(s->names, s->nn, sizeof *s->names, fs_name_cmp);
+  return err;
+}
+#endif
 
 /* LIST: the entries of directory `fd` (`fs_snapshot`) from the `at`th, as many whole entries as
  * fit in `buf`, each its kind byte, its name and a NUL (systems.md §27.4); ERANGE when the first
@@ -1292,13 +1635,29 @@ static int fs_list(int fd, uint8_t *buf, uint64_t cap, uint64_t at, int64_t *val
   return err;
 }
 
+/* `fd`'s data brought to the device, as the interpreter's `sync_data`: fdatasync(2); on Darwin
+ * `F_FULLFSYNC` (Rust's `sync_data` there; `fsync` leaves it in the drive's cache), whose
+ * failure on a socket or a pipe is Linux's EINVAL. 0, or -1 with errno set. */
+static int fs_datasync(int fd) {
+#if !defined(__APPLE__)
+  return fdatasync(fd);
+#else
+  if (fcntl(fd, F_FULLFSYNC) == 0) return 0;
+  int err = errno;
+  struct stat st;
+  if (fstat(fd, &st) == 0 && (S_ISSOCK(st.st_mode) || S_ISFIFO(st.st_mode))) err = EINVAL;
+  errno = err;
+  return -1;
+#endif
+}
+
 /* CLOSE (decisions 4137, 4155, 4508), every descriptor's: under `sync` (a write through it that no
- * sync covers, rt.c's `fd_sync_take`) its data is brought to the device first (fdatasync), then it
- * is closed; the first error of the two. A close interrupted by a signal has still closed on
- * Linux, so EINTR is no error. */
+ * sync covers, rt.c's `fd_sync_take`) its data is brought to the device first (`fs_datasync`),
+ * then it is closed; the first error of the two. A close interrupted by a signal has still closed
+ * on Linux and Darwin, so EINTR is no error. */
 static int fs_close(int fd, int sync) {
   int err = map_close(fd);
-  if (sync && fdatasync(fd) < 0 && !err) err = errno;
+  if (sync && fs_datasync(fd) < 0 && !err) err = errno;
   if (dev_close(fd) < 0 && errno != EINTR && !err) err = errno;
   return err;
 }
@@ -1340,6 +1699,7 @@ static int fs_preopen(const char *name, size_t n, int64_t *val) {
   return ENOENT;
 }
 
+#if !defined(__APPLE__)
 /* The metadata record (systems.md §27.3, `WEIR_DEV_STAT_FIELDS`) of `st` into `b`: the statx mask
  * bits the record carries, and a birth time only where the file system keeps one. */
 static void fs_record(uint8_t *b, const struct statx *st) {
@@ -1413,6 +1773,131 @@ static int fs_readlink(int dir, char *s, size_t n, uint8_t *b, uint64_t cap, int
   if (!err) *val = r;
   return err;
 }
+#else
+/* Linux's `makedev` of Darwin's device number `d` (major its top 8 bits, minor its low 24), as
+ * the interpreter writes it: std/fs.weir's `dev` and `rdev` are Linux's encoding. */
+static uint64_t fs_linux_dev(dev_t d) {
+  uint64_t ma = (uint32_t)d >> 24, mi = (uint32_t)d & 0xffffff;
+  return (ma << 8) | ((mi & 0xffff00) << 12) | (mi & 0xff);
+}
+
+/* The metadata record (systems.md §27.3, `WEIR_DEV_STAT_FIELDS`) of `st` into `b`: every field,
+ * a birth time included (Darwin's `stat` always has one, as the interpreter's `created`). */
+static void fs_record(uint8_t *b, const struct stat *st) {
+  memset(b, 0, WEIR_DEV_STAT_LEN);
+#define PUT(f, v) weir_dev_put_le(b, WEIR_DEV_STAT_##f, WEIR_DEV_STAT_##f##_W, (uint64_t)(v))
+  PUT(MASK, WEIR_DEV_STAT_MASK_ALL);
+  PUT(MODE, st->st_mode);
+  PUT(NLINK, st->st_nlink);
+  PUT(UID, st->st_uid);
+  PUT(GID, st->st_gid);
+  PUT(BLKSIZE, st->st_blksize);
+  PUT(INO, st->st_ino);
+  PUT(SIZE, st->st_size);
+  PUT(BLOCKS, st->st_blocks);
+  PUT(DEV, fs_linux_dev(st->st_dev));
+  PUT(RDEV, fs_linux_dev(st->st_rdev));
+  PUT(ATIME_SEC, st->st_atimespec.tv_sec);
+  PUT(ATIME_NSEC, st->st_atimespec.tv_nsec);
+  PUT(MTIME_SEC, st->st_mtimespec.tv_sec);
+  PUT(MTIME_NSEC, st->st_mtimespec.tv_nsec);
+  PUT(CTIME_SEC, st->st_ctimespec.tv_sec);
+  PUT(CTIME_NSEC, st->st_ctimespec.tv_nsec);
+  PUT(BTIME_SEC, st->st_birthtimespec.tv_sec);
+  PUT(BTIME_NSEC, st->st_birthtimespec.tv_nsec);
+#undef PUT
+}
+
+/* FSTAT: the record of what `fd` names, a socket's included, into `b`; ERANGE when its `cap`
+ * bytes are short of it, once the call succeeded (the interpreter's order). */
+static int fs_stat(int fd, uint8_t *b, uint64_t cap) {
+  struct stat st;
+  if (fstat(fd, &st) < 0) return errno;
+  if (cap < WEIR_DEV_STAT_LEN) return ERANGE;
+  fs_record(b, &st);
+  return 0;
+}
+
+/* `p` resolved beneath `dir` with last step `last` (`fs_walk`): a path of names (`fs_plain`) by
+ * the directory leading to it (`fs_parent`) and its last name, unless that is a link to follow,
+ * which the walk resolves from the start. */
+static int fs_resolve(int dir, FsPath *p, FsLast last, void *ctx) {
+  if (fs_plain(p->s)) {
+    int pd, owned;
+    int err = fs_parent(dir, p, &pd, &owned);
+    if (err) return err;
+    err = last(pd, p->s + p->start, 0, ctx);
+    if (owned) close(pd);
+    if (err != FS_LINK) return err;
+  }
+  return fs_walk(dir, p->s, last, ctx);
+}
+
+typedef struct {
+  int follow;
+  struct stat st;
+} FsStatAt;
+
+/* STATAT's last step: the entry's own `fstatat`, its link followed under `follow` or a `/`, and
+ * ENOTDIR for anything but a directory under a `/`. */
+static int fs_last_stat(int pd, const char *name, int dir, void *ctx) {
+  FsStatAt *a = ctx;
+  if (fstatat(pd, name, &a->st, AT_SYMLINK_NOFOLLOW) < 0) return errno;
+  if (S_ISLNK(a->st.st_mode) && (a->follow || dir)) return FS_LINK;
+  if (dir && !S_ISDIR(a->st.st_mode)) return ENOTDIR;
+  return 0;
+}
+
+/* STATAT: `path` resolved beneath `dir` (`fs_resolve`), its last link followed unless `follow`
+ * is 0 (a trailing slash follows it as the interpreter's walk does), then its record. */
+static int fs_statat(int dir, char *s, size_t n, int64_t follow, uint8_t *b, uint64_t cap) {
+  FsPath p;
+  int err = fs_split(&p, s, n);
+  if (err) return err;
+  FsStatAt a = {.follow = follow != 0};
+  err = fs_resolve(dir, &p, fs_last_stat, &a);
+  if (err) return err;
+  if (cap < WEIR_DEV_STAT_LEN) return ERANGE;
+  fs_record(b, &a.st);
+  return 0;
+}
+
+typedef struct {
+  uint8_t *b;
+  uint64_t cap;
+  ssize_t n;
+} FsReadLink;
+
+/* READLINKAT's last step: the link read, EINVAL for an entry that is none (readlink(2)'s); under
+ * a `/` the link followed, and what it reaches never a link: EINVAL for a directory, ENOTDIR
+ * else. ERANGE when the target does not fit with a byte to spare (readlink(2) truncates silently,
+ * and refuses a buffer of 0 bytes with EINVAL, so a link is read into one byte then). */
+static int fs_last_readlink(int pd, const char *name, int dir, void *ctx) {
+  FsReadLink *a = ctx;
+  if (dir) {
+    struct stat st;
+    if (fstatat(pd, name, &st, AT_SYMLINK_NOFOLLOW) < 0) return errno;
+    if (S_ISLNK(st.st_mode)) return FS_LINK;
+    return S_ISDIR(st.st_mode) ? EINVAL : ENOTDIR;
+  }
+  char one;
+  a->n = readlinkat(pd, name, a->cap ? (char *)a->b : &one, a->cap ? (size_t)a->cap : 1);
+  if (a->n < 0) return errno;
+  return (uint64_t)a->n >= a->cap ? ERANGE : 0;
+}
+
+/* READLINKAT: `path` resolved beneath `dir` (`fs_resolve`), its last link read, not followed
+ * unless a `/` follows it; a `..` above `dir` is EXDEV, as everywhere. */
+static int fs_readlink(int dir, char *s, size_t n, uint8_t *b, uint64_t cap, int64_t *val) {
+  FsPath p;
+  int err = fs_split(&p, s, n);
+  if (err) return err;
+  FsReadLink a = {b, cap, 0};
+  err = fs_resolve(dir, &p, fs_last_readlink, &a);
+  if (!err) *val = a.n;
+  return err;
+}
+#endif
 
 /* SYMLINKAT: `path` beneath `dir` made a link to `target`, which is checked as a path is (NUL
  * EINVAL, empty ENOENT, absolute EXDEV) but never resolved. */
@@ -1425,14 +1910,33 @@ static int fs_symlink(int dir, char *target, size_t nt, char *s, size_t n) {
   int pd, owned;
   err = fs_parent(dir, &p, &pd, &owned);
   if (err) return err;
+#if defined(__APPLE__)
+  /* `name/`, which Darwin may follow as a link: Linux makes nothing, EEXIST for a name taken and
+   * ENOENT for a free one. */
+  if (p.end < p.n) {
+    struct stat st;
+    p.s[p.end] = '\0';
+    err = fstatat(pd, p.s + p.start, &st, AT_SYMLINK_NOFOLLOW) == 0 ? EEXIST : errno;
+  } else
+#endif
   if (symlinkat(target, pd, p.s + p.start) < 0) err = errno;
   if (owned) close(pd);
   return err;
 }
 
+#if defined(__APPLE__)
+/* What Linux's pread and pwrite refuse that Darwin's may not: READ_AT or WRITE_AT of `len` bytes
+ * at `off` (at least 0, `weir_dev_operand_err`) on `fd` ending past INT64_MAX, EINVAL, after
+ * the ESPIPE (lseek's errno) of a descriptor that cannot seek; else 0. */
+static int fs_at_err(int fd, uint64_t len, int64_t off) {
+  if (len <= (uint64_t)(INT64_MAX - off)) return 0;
+  return lseek(fd, 0, SEEK_CUR) < 0 ? errno : EINVAL;
+}
+#endif
+
 /* A file op as its blocking call, its path operands copied NUL-terminated (at `buf[len]`,
- * `buf2[len2]`); also READ_AT and WRITE_AT, which the epoll backend runs on the pool. 1 done
- * (*val the result), -1 failed (*val the errno). */
+ * `buf2[len2]`); also READ_AT and WRITE_AT, which the epoll and kqueue backends run on the pool.
+ * 1 done (*val the result), -1 failed (*val the errno). */
 static int fs_run(const WeirDevOp *op, int64_t *val) {
   int fd = (int)op->fd;
   int err = 0;
@@ -1464,7 +1968,7 @@ static int fs_run(const WeirDevOp *op, int64_t *val) {
     err = fs_list(fd, (uint8_t *)op->buf, op->len, (uint64_t)op->x, val);
     break;
   case WEIR_DEV_SYNC:
-    if (fdatasync(fd) < 0) err = errno;
+    if (fs_datasync(fd) < 0) err = errno;
     break;
   case WEIR_DEV_STATAT:
     err = fs_statat(fd, (char *)op->buf, (size_t)op->len, op->x, (uint8_t *)op->buf2, op->len2);
@@ -1485,6 +1989,10 @@ static int fs_run(const WeirDevOp *op, int64_t *val) {
     break;
   case WEIR_DEV_READ_AT:
   case WEIR_DEV_WRITE_AT:
+#if defined(__APPLE__)
+    err = fs_at_err(fd, op->len, op->x);
+    if (err) break;
+#endif
     for (;;) {
       ssize_t r = op->op == WEIR_DEV_READ_AT ? pread(fd, op->buf, (size_t)op->len, (off_t)op->x)
                                              : pwrite(fd, op->buf, (size_t)op->len, (off_t)op->x);

@@ -535,8 +535,8 @@ fn copied_in<r>(b: &[u8], n: usize) -> Result<Buf<u8> in r, ErrorKind> with Allo
 // The first buffer a listing is taken into, on the stack.
 const LIST_FIRST: usize = 4096;
 
-// The longest entry `list_errno` writes: its kind byte, a name of `NAME_MAX` (255) bytes, a NUL.
-const ENTRY_MAX: usize = 257;
+// Kind byte and Darwin's 1024-byte `dirent.d_name` (NUL included); Linux needs only 257.
+const ENTRY_MAX: usize = 1025;
 
 // Whether the `n` entries `list_errno` wrote at the start of `b` are the whole directory: they
 // left room for one more of the longest, so the op stopped because none was left. An entry that
@@ -904,7 +904,7 @@ impl Dir {
     /// until the mapping is dropped (or the kernel's lease-break time, 45 s by default, passes).
     /// Some files are refused, for a caller to read instead: a directory (`IsADirectory`); one
     /// that is no regular file, or is on a file system whose files may change with no open the
-    /// kernel sees, a network or FUSE one, and every file of a ThreadSanitizer build
+    /// kernel sees, a network or FUSE one, and every host file on macOS or under ThreadSanitizer
     /// (`OperationNotSupported`); one the program neither owns nor may lease
     /// (`PermissionDenied`); one a process holds open for writing (`WouldBlock`);
     /// one past 256 mapped at once (`TooManyOpenFiles`); one whose copy, with those the files it
@@ -1047,8 +1047,8 @@ impl Dir {
     /// listing, no entry opened. The listing is a snapshot, taken by one call of the device: a
     /// name another task makes or removes meanwhile is in it or not, and every other name is in
     /// it once [where Rust's `ReadDir` resumes at `getdents` offsets]. A directory whose listing
-    /// passes 4 KiB is listed again into a buffer in the region, twice as large each time until
-    /// one call holds it with room for one more name of `NAME_MAX` (255) bytes; the buffers
+    /// nearly fills 4 KiB is listed again into a buffer in the region, doubled each time until
+    /// one call holds it with room for another maximum-size entry (1025 bytes); the buffers
     /// outgrown stay in the region (no `Free` in a function generic over it), less than the last.
     ///
     /// The listing in the heap, `a` before `b.txt`, each entry's kind read with no open; the body
@@ -1091,7 +1091,7 @@ impl Dir {
     /// Lists the directory into `into`, what it held replaced, and answers how many entries
     /// there are: those [`Dir::read_dir`] answers, from one call of the device, so a snapshot
     /// as `read_dir`'s. The buffer is doubled until one call holds the listing with room for
-    /// one more name of `NAME_MAX` (255) bytes, and keeps its size for the next; one made by
+    /// one more maximum-size entry (1025 bytes), and keeps its size for the next; one made by
     /// [`Listing::split_off`], which holds only its entries, is first grown to the size of a new
     /// listing's.
     pub fn list<r>(&self, into: &mut Listing in r) -> Result<usize, ErrorKind> with
