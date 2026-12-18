@@ -1,6 +1,7 @@
 /* Harness for src/native/rt_dev.c (decision 390). Run by tests/rt_dev.rs once per backend:
- * WEIR_DEVICE=uring and WEIR_DEVICE=epoll. Prints `backend <name>` first, then `ok`. */
+ * uring and epoll on Linux, kqueue on macOS. Prints `backend <name>` first, then `ok`. */
 #define _GNU_SOURCE
+#define _DARWIN_C_SOURCE
 #include "../../src/native/rt_dev.h"
 
 #include <dirent.h>
@@ -152,7 +153,9 @@ static void link_checks(int dfd, int64_t ffd, int64_t sock) {
   sa.x = 0;
   submit(0, 62, &sa);
   c = wait_key(0, 62);
-  CHECK(c.ok == 1 && REC(rec, MODE) == (S_IFLNK | 0777) && REC(rec, SIZE) == 1,
+  struct stat link_stat;
+  CHECK(fstatat(dfd, "lnk", &link_stat, AT_SYMLINK_NOFOLLOW) == 0 &&
+            S_ISLNK(link_stat.st_mode) && c.ok == 1 && REC(rec, MODE) == link_stat.st_mode && REC(rec, SIZE) == 1,
         "statat lnk: ok=%ld mode %lo", (long)c.ok, (unsigned long)REC(rec, MODE));
   sa.x = 1;
   submit(0, 63, &sa);
@@ -339,6 +342,7 @@ static void fs_checks(int dfd, int64_t ffd, int64_t sock) {
   CHECK(weir_dev_run(&rm, &v) == 0 && v == ENOENT, "run removeat r again: errno %ld", (long)v);
 }
 
+#ifndef __APPLE__
 /* A SIGBUS past the end of a file truncated under a mapping whose lease was released by hand:
  * the device's backstop gives the page zeros (`weir_dev_map_fault`); any other takes the default
  * action when its instruction runs again. */
@@ -645,6 +649,7 @@ static void map_limit_checks(int dfd) {
   }
   unlinkat(dfd, "h", 0);
 }
+#endif
 
 /* LIST's kind byte where the file system gives DT_UNKNOWN, which this host's do not: forced here,
  * `weir_dev_list_kind` stats a file, a directory and a link, takes a known `d_type` without one,
@@ -825,6 +830,16 @@ static void realtime_checks(void) {
         "realtime %ld s, time(2) %ld to %ld s", (long)(a / 1000000000), (long)before, (long)after);
 }
 
+#ifdef __APPLE__
+/* Darwin does not permit a second bind alongside the socket reserving a Linux test's port. */
+static uint16_t bound_port(int fd) {
+  struct sockaddr_in addr;
+  socklen_t len = sizeof addr;
+  if (getsockname(fd, (struct sockaddr *)&addr, &len) < 0) abort();
+  return ntohs(addr.sin_port);
+}
+#endif
+
 int main(void) {
   /* Workers 0 and 1 serve the ops below (`wait_key` reaps both); worker 2 starts only to attach. */
   if (weir_dev_init(3) != 0) {
@@ -889,7 +904,7 @@ int main(void) {
   int one = 1;
   struct sockaddr_in held = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
   socklen_t heldlen = sizeof held;
-  int hold = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  int hold = socket(AF_INET, SOCK_STREAM, 0);
   CHECK(hold >= 0 && setsockopt(hold, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one) == 0 &&
             bind(hold, (struct sockaddr *)&held, sizeof held) == 0 &&
             getsockname(hold, (struct sockaddr *)&held, &heldlen) == 0,
@@ -897,12 +912,19 @@ int main(void) {
   int port = ntohs(held.sin_port);
   int64_t lo = weir_dev_addr(INADDR_LOOPBACK, (uint16_t)port);
   WeirDevOp l = op_of(WEIR_DEV_LISTEN);
+#ifdef __APPLE__
+  l.x = weir_dev_addr(INADDR_LOOPBACK, 0);
+#else
   l.x = lo;
+#endif
   l.y = 8;
   submit(0, 2, &l);
   c = wait_key(0, 2);
   CHECK(c.ok == 1, "listen: errno %ld", (long)c.val);
   int64_t lfd = c.val;
+#ifdef __APPLE__
+  lo = weir_dev_addr(INADDR_LOOPBACK, bound_port((int)lfd));
+#endif
 
   WeirDevOp acc = op_of(WEIR_DEV_ACCEPT);
   acc.fd = lfd;
@@ -978,14 +1000,14 @@ int main(void) {
   submit(0, 12, &blocked);
   weir_dev_cancel(0, 12);
   c = wait_key(0, 12);
-  CHECK(c.ok == 0 && c.val == 125, "cancel recv: ok=%ld val=%ld", (long)c.ok, (long)c.val);
+  CHECK(c.ok == 0 && c.val == ECANCELED, "cancel recv: ok=%ld val=%ld", (long)c.ok, (long)c.val);
 
   WeirDevOp longt = op_of(WEIR_DEV_TIMEOUT);
   longt.x = 60LL * 1000 * 1000 * 1000;
   submit(0, 13, &longt);
   weir_dev_cancel(0, 13);
   c = wait_key(0, 13);
-  CHECK(c.ok == 0 && c.val == 125, "cancel timeout: ok=%ld val=%ld", (long)c.ok, (long)c.val);
+  CHECK(c.ok == 0 && c.val == ECANCELED, "cancel timeout: ok=%ld val=%ld", (long)c.ok, (long)c.val);
 
   /* PARK_TIMEOUT is a timer: it expires as a TIMEOUT and a cancel (a wake's removal of it)
    * completes it ECANCELED, which rt.c answers `true` for a woken slot. */
@@ -998,7 +1020,7 @@ int main(void) {
   submit(0, 15, &park);
   weir_dev_cancel(0, 15);
   c = wait_key(0, 15);
-  CHECK(c.ok == 0 && c.val == 125, "cancel park: ok=%ld val=%ld", (long)c.ok, (long)c.val);
+  CHECK(c.ok == 0 && c.val == ECANCELED, "cancel park: ok=%ld val=%ld", (long)c.ok, (long)c.val);
 
   /* An fd closed by one worker and its number reused still works on a worker that had registered
    * the old fd (decision 601): the close dropped that registration, and the epoll backend keeps
@@ -1154,7 +1176,8 @@ int main(void) {
   /* Positional ops on fds that cannot seek fail ESPIPE, as pread and pwrite do: io_uring would move
    * bytes ignoring the offset. A pipe with its reader open, and a connected socket. */
   int pp[2];
-  CHECK(pipe2(pp, O_NONBLOCK | O_CLOEXEC) == 0, "pipe: errno %d", errno);
+  CHECK(pipe(pp) == 0 && fcntl(pp[0], F_SETFL, O_NONBLOCK) == 0 &&
+            fcntl(pp[1], F_SETFL, O_NONBLOCK) == 0, "pipe: errno %d", errno);
   const int64_t unseekable[] = {pp[0], pp[1], sfd, cfd};
   for (int i = 0; i < 4; i++) {
     WeirDevOp sw = op_of(WEIR_DEV_WRITE_AT);
@@ -1246,8 +1269,13 @@ int main(void) {
   list_kind_checks(dfd);
   list_shared_checks(dfd);
   list_kept_checks(dfd);
+#ifdef __APPLE__
+  FS_ERR(fs_op(75, WEIR_DEV_OPENAT, dfd, "f", NULL, WEIR_DEV_O_READ | WEIR_DEV_O_MAP),
+         EOPNOTSUPP, "no snapshot lease on macOS");
+#else
   map_checks(dfd);
   map_limit_checks(dfd);
+#endif
   WeirDevOp cl = op_of(WEIR_DEV_CLOSE);
   cl.fd = ffd;
   cl.y = 1;
@@ -1278,13 +1306,18 @@ int main(void) {
    * takes the port: a LISTEN on 127.0.0.1 beside it is EADDRINUSE, and a CONNECT to 127.0.0.1
    * reaches it. */
   WeirDevOp far = op_of(WEIR_DEV_CONNECT);
+#ifdef __APPLE__
+  /* Only 127.0.0.1 is configured. `hold` is bound but not listening. */
+  far.x = weir_dev_addr(INADDR_LOOPBACK, (uint16_t)port);
+#else
   far.x = weir_dev_addr(INADDR_LOOPBACK + 1, (uint16_t)port);
+#endif
   submit(1, 90, &far);
   c = wait_key(1, 90);
-  CHECK(c.ok == 0 && c.val == ECONNREFUSED, "connect 127.0.0.2: ok=%ld val=%ld", (long)c.ok,
+  CHECK(c.ok == 0 && c.val == ECONNREFUSED, "connect to a non-listener: ok=%ld val=%ld", (long)c.ok,
         (long)c.val);
   rok = weir_dev_run(&far, &v);
-  CHECK(rok == 0 && v == ECONNREFUSED, "run connect 127.0.0.2: ok=%ld val=%ld", (long)rok,
+  CHECK(rok == 0 && v == ECONNREFUSED, "run connect to a non-listener: ok=%ld val=%ld", (long)rok,
         (long)v);
   WeirDevOp lc = op_of(WEIR_DEV_CLOSE);
   lc.fd = lfd;
@@ -1292,12 +1325,21 @@ int main(void) {
   c = wait_key(0, 91);
   CHECK(c.ok == 1, "close the loopback listener: errno %ld", (long)c.val);
   WeirDevOp la = op_of(WEIR_DEV_LISTEN);
+#ifdef __APPLE__
+  la.x = weir_dev_addr(INADDR_ANY, 0);
+#else
   la.x = weir_dev_addr(INADDR_ANY, (uint16_t)port);
+#endif
   la.y = 8;
   submit(0, 92, &la);
   c = wait_key(0, 92);
   CHECK(c.ok == 1, "listen on 0.0.0.0: errno %ld", (long)c.val);
   int64_t afd = c.val;
+#ifdef __APPLE__
+  /* BSD permits more specific binds with SO_REUSEADDR, but not two identical listeners. */
+  l.x = weir_dev_addr(INADDR_ANY, bound_port((int)afd));
+  con.x = weir_dev_addr(INADDR_LOOPBACK, bound_port((int)afd));
+#endif
   submit(0, 93, &l);
   c = wait_key(0, 93);
   CHECK(c.ok == 0 && c.val == EADDRINUSE, "listen on 127.0.0.1 beside 0.0.0.0: ok=%ld val=%ld",
@@ -1336,14 +1378,14 @@ int main(void) {
   /* Closing an fd fails the ops waiting on it with ECANCELED. io_uring keeps a pending op's file
    * open, so there the op is cancelled first. */
   int sp[2];
-  CHECK(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sp) == 0,
+  CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0 && fcntl(sp[0], F_SETFL, O_NONBLOCK) == 0,
         "socketpair: errno %d", errno);
   WeirDevOp pr = op_of(WEIR_DEV_RECV);
   pr.fd = sp[0];
   pr.buf = got;
   pr.len = 8;
   submit(0, 20, &pr);
-  if (strcmp(weir_dev_backend(), "epoll") != 0) weir_dev_cancel(0, 20);
+  if (strcmp(weir_dev_backend(), "io_uring") == 0) weir_dev_cancel(0, 20);
   WeirDevOp pc = op_of(WEIR_DEV_CLOSE);
   pc.fd = sp[0];
   submit(0, 21, &pc);
