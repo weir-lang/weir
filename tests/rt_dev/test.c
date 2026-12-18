@@ -260,6 +260,28 @@ static void fs_checks(int dfd, int64_t ffd, int64_t sock) {
     submit(0, 41, &nul);
     FS_ERR(wait_key(0, 41), EINVAL, "openat with a NUL byte");
   }
+  /* The same path must work with and without a leading dot once it exceeds Darwin's PATH_MAX. */
+  {
+    const char part[] = "nest0123456789012345678901234567890123456789/";
+    enum { depth = 26, width = sizeof part - 1 };
+    char path[2 + depth * width] = "./";
+    for (int i = 0; i < depth; i++) {
+      memcpy(path + 2 + i * width, part, width);
+      path[1 + (i + 1) * width] = 0;
+      FS_OK(fs_op(41, WEIR_DEV_MKDIRAT, dfd, path + 2, NULL, 0), "nested mkdir");
+      path[1 + (i + 1) * width] = '/';
+    }
+    path[sizeof path - 1] = 0;
+    for (int i = 0; i <= 2; i += 2) {
+      WeirDevCqe nested = fs_op(41, WEIR_DEV_OPENAT, dfd, path + i, NULL, dirf);
+      FS_OK(nested, "open long directory path");
+      if (nested.ok) dev_close_fd(nested.val);
+    }
+    for (int i = depth; i > 0; i--) {
+      path[1 + i * width] = 0;
+      FS_OK(fs_op(41, WEIR_DEV_REMOVEAT, dfd, path + 2, NULL, 0), "nested rmdir");
+    }
+  }
   FS_OK(fs_op(42, WEIR_DEV_MKDIRAT, dfd, "d", NULL, 0), "mkdirat d");
   FS_ERR(fs_op(42, WEIR_DEV_MKDIRAT, dfd, "d", NULL, 0), EEXIST, "mkdirat d again");
   FS_ERR(fs_op(42, WEIR_DEV_MKDIRAT, dfd, "x/y", NULL, 0), ENOENT, "mkdirat x/y");
@@ -1300,6 +1322,18 @@ int main(void) {
   rt.x = 1000000;
   rok = weir_dev_run(&rt, &v);
   CHECK(rok == 1 && v == 0, "run timeout");
+
+  /* The cancellation signal predates both waits and is not consumed by either. */
+  int cancel_fd = weir_dev_cancel_fd();
+  CHECK(cancel_fd >= 0, "make cancel descriptor: %d", cancel_fd);
+  if (cancel_fd >= 0) {
+    weir_dev_cancel_fd_signal(cancel_fd);
+    rt.x = INT64_MAX;
+    for (int i = 0; i < 2; i++) {
+      CHECK(weir_dev_run_in(&rt, &v, cancel_fd) == -1, "sticky cancel %d", i);
+    }
+    weir_dev_cancel_fd_close(cancel_fd);
+  }
 
   /* Addresses. A CONNECT to 127.0.0.2, an address of the host that no listener has, is refused,
    * on a worker and as a blocking call. Once the loopback listener is closed a LISTEN on 0.0.0.0

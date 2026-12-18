@@ -90,6 +90,24 @@ fn a_supervisors_ignored_sigpipe_survives_rust_startup() {
 
 #[cfg(target_os = "macos")]
 #[test]
+fn deployment_floor_is_enforced_before_link() {
+    let dir = Scratch::new("platform-deployment");
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/hello.weir");
+    for version in ["12.6", "not-a-version"] {
+        let out = weir(&dir)
+            .args(["build", "-o", "program"])
+            .arg(&src)
+            .env("MACOSX_DEPLOYMENT_TARGET", version)
+            .output_within(TOOL_LIMIT)
+            .unwrap();
+        assert_eq!(out.status.code(), Some(7), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("MACOSX_DEPLOYMENT_TARGET"));
+        assert!(!dir.join("program").exists());
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 fn confinement_is_not_silently_dropped() {
     let dir = Scratch::new("platform-confine");
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/hello.weir");
