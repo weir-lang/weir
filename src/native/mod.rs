@@ -1027,15 +1027,13 @@ impl ClangVersion {
     }
 }
 
-/// Whether `weir build` runs on this host: Linux (io_uring or epoll), and macOS on Apple
-/// silicon (kqueue).
+/// Linux (io_uring or epoll) and 64-bit Intel and Apple Silicon Macs (kqueue).
 const HOST_BUILDS: bool = cfg!(any(
     target_os = "linux",
-    all(target_os = "macos", target_arch = "aarch64")
+    all(target_os = "macos", any(target_arch = "x86_64", target_arch = "aarch64"))
 ));
 
-/// A compiler `weir build` runs: on a Linux host or macOS on Apple silicon, LLVM's clang at
-/// `MIN_CLANG` or newer.
+/// A compiler `weir build` runs: LLVM's clang at `MIN_CLANG` or newer.
 struct Clang {
     cmd: String,
     /// Its `--version` output, then on macOS the platform's key (`apple::Platform::key`): part
@@ -1075,8 +1073,8 @@ impl Clang {
     fn usable() -> Result<Clang, BuildError> {
         if !HOST_BUILDS {
             return Err(BuildError::CompileFailed(
-                "weir build targets Linux and macOS on Apple silicon only; check, run, explore, \
-                 test, fmt and lsp work here"
+                "weir build targets Linux or macOS on Intel or Apple Silicon; check, run, \
+                 explore, test, fmt and lsp work here"
                     .into(),
             ));
         }

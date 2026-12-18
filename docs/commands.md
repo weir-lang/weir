@@ -4,7 +4,7 @@ The first half is for people using `weir`: one section per command. The second h
 
 ## Using weir
 
-Install: README.md "Install" (rustup, then `cargo install --path .`; LLVM clang 23.1 or newer for `weir build` on Linux or Apple Silicon macOS).
+Install: README.md "Install" (rustup, then `cargo install --path .`; LLVM clang 23.1 or newer for `weir build` on Linux or macOS 13+ on Intel or Apple Silicon).
 
 ```sh
 weir check file.weir              # check: `ok` or diagnostics
@@ -417,7 +417,7 @@ Exit: 0, 1 diagnostics, 2 outside the native slice, 7 clang or I/O (an unusable 
 Exit 2 prints one line on stderr, `outside the native slice: <what> at <file>:<line>:<col>`, then `, in <unit> at <file>:<line>:<col>` for each function instance, handler clause or drop glue being lowered, innermost first down to `main`: a drop glue's place is the destruction that runs it, a function's its declaration (the first eight and the outermost; a longer chain names how many it skips). A refusal met after lowering (a frame's or callback's) names no place, but for one: `main` as a function that would suspend, which nothing resumes.
 That one says what it would suspend at, a `with` that passes on a suspension of its body because a closure in scope may suspend (as one calling a recursion still being compiled may), and what to write instead: define the closure after the `with`. Then `, in <unit> at <file>:<line>:<col>` for each function, clause or `with` body from that place down to `main`, each place the one on the way: the `with` or the call of the next function.
 A program needing infinitely many native instances is outside the slice: a recursion that calls itself under a suspending handler it installs (an instance per installation; a handler whose clauses all run in place, core.md §1.3, is not one), or a forwarding one (`with down: E`, whose instance names the one below it), makes a new instance per level, and `weir build` stops at the 129th instance of one function or clause nested in its own, naming it and the latest instance, exit 2 (the checker refuses growing type arguments, W-Type clause 13).
-7 also, with one line on stderr and nothing compiled, when the compiler is not LLVM's clang 23.1 or newer (a `23.0.0git` trunk build is refused, as is Apple's clang by name) or the host is neither Linux nor Apple Silicon macOS.
+7 also, with one line on stderr and nothing compiled, when the compiler is not LLVM's clang 23.1 or newer (a `23.0.0git` trunk build is refused, as is Apple's clang by name) or the host is neither Linux nor macOS on x86_64 or arm64.
 
 Every function is emitted with stack probes, and the runtime turns a fault in a thread's stack guard into `halt "stack overflow"` on stderr and exit 9.
 Unlike other halts it prints no outcome line under `WEIR_RT=--report` and loses what stdout still buffers; a `--tsan` build installs no such handler.
@@ -432,7 +432,9 @@ weir build -O examples/wc.weir -o wc && ./wc README.md
 
 Runtime objects are cached in `$XDG_CACHE_HOME/weir` (else `~/.cache/weir`, else `$TMPDIR/weir-<uid>`); scratch files go in `$TMPDIR`. Large `-O` builds also cache the program's objects there, compiling missing units in parallel within the process's CPU affinity. A change to an imported inline body invalidates its callers' units too. `-g`, `--tsan` and `--remarks` keep one module, as does `--emit-llvm`. `par` runs on OS threads (`WEIR_RT=--sequential-par` for the deterministic schedule).
 
-**Apple Silicon macOS** (experimental): select Homebrew LLVM's clang (README.md “Apple Silicon”). The SDK comes from `SDKROOT` or `xcrun --sdk macosx --show-sdk-path`; the deployment target defaults to 13.0. With `-g`, look for the line tables in `<output>.dSYM` beside the executable. `--confine` is refused, not ignored. The host has no Linux read leases: `Dir::map` of a regular file returns `OperationNotSupported`; use `Dir::open`. Simulated mappings are unchanged.
+**macOS** (experimental): select Homebrew LLVM's clang (README.md “macOS”). An Intel `weir` builds x86_64 executables, even under Rosetta; an Apple Silicon `weir` builds arm64 executables. The SDK comes from `SDKROOT` or `xcrun --sdk macosx --show-sdk-path`; the deployment target defaults to 13.0. With `-g`, look for the line tables in `<output>.dSYM` beside the executable.
+
+On macOS `--confine` is refused, not ignored. The host has no Linux read leases: `Dir::map` of a regular file returns `OperationNotSupported`; use `Dir::open`. Simulated mappings are unchanged.
 
 **The binary** is a plain program.
 It reads stdin through the root's `Stdin`, writes to stdout only what the program writes to `Stdout`, and writes the root `Stderr` to fd 2.
@@ -845,7 +847,7 @@ weir lsp   # started by the editor: see editors/nvim/, editors/vscode/, editors/
 | Variable | Read by | Effect |
 |---|---|---|
 | `WEIR_DEVICE=sim` | `weir run`, `weir explore`, `weir test`, a native binary | the simulated world instead of the host (below) |
-| `WEIR_DEVICE=uring`, `epoll` or `kqueue` | a native binary | select a real device explicitly. Linux defaults to io_uring with an epoll fallback; Apple Silicon macOS uses kqueue. A backend from another OS is refused. |
+| `WEIR_DEVICE=uring`, `epoll` or `kqueue` | a native binary | select a real device explicitly. Linux defaults to io_uring with an epoll fallback; macOS uses kqueue. A backend from another OS is refused. |
 | `WEIR_CLANG` | `weir build`, `weir bind`, `weir test --native` | clang executable (default `clang` on `PATH`). Native builds require LLVM 23.1 or newer. |
 | `SDKROOT` | native builds on macOS | path to the macOS SDK (default: `xcrun`'s). |
 | `MACOSX_DEPLOYMENT_TARGET` | native builds on macOS | oldest macOS release targeted, as `major[.minor[.patch]]`. An invalid value or one below 13.0 fails the build with exit 7. |

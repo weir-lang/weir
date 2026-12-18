@@ -1,4 +1,4 @@
-//! Small host differential for Apple Silicon CI. Also runs on Linux so the fixtures, commands
+//! Small host differential for macOS CI. Also runs on Linux so the fixtures, commands
 //! and expected reports are checked even without a Mac. The device-level cases are in rt_dev.
 
 mod common;
@@ -87,6 +87,42 @@ fn a_supervisors_ignored_sigpipe_survives_rust_startup() {
         .unwrap();
     assert_eq!(out.status.code(), Some(9), "{out:?}");
     assert!(String::from_utf8_lossy(&out.stderr).contains("Broken pipe"));
+}
+
+/// Running the result alone would not catch an Intel executable under Rosetta.
+#[cfg(target_os = "macos")]
+#[test]
+fn builds_for_weirs_architecture_even_with_the_other_clang_default() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = Scratch::new("platform-arch");
+    let (host, other) = if cfg!(target_arch = "x86_64") {
+        ("x86_64", "arm64")
+    } else {
+        ("arm64", "x86_64")
+    };
+    let wrapper = dir.join("clang");
+    std::fs::write(
+        &wrapper,
+        format!("#!/bin/sh\nexec \"$REAL_CLANG\" --target={other}-apple-macos13 \"$@\"\n"),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/native/cpu_lookup.w");
+    let bin = dir.join("program");
+    let out = weir(&dir)
+        .env("REAL_CLANG", weir::native::clang())
+        .env("WEIR_CLANG", wrapper)
+        .args(["build", "-O"])
+        .arg(src)
+        .arg("-o")
+        .arg(&bin)
+        .output_within(TOOL_LIMIT)
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let arch = Command::new("lipo").arg("-archs").arg(bin).output().unwrap();
+    assert!(arch.status.success(), "{arch:?}");
+    assert_eq!(String::from_utf8_lossy(&arch.stdout).trim(), host);
 }
 
 #[cfg(target_os = "macos")]

@@ -35,7 +35,7 @@ This repository holds the whole language: the checker, a reference interpreter w
 
 ## Install
 
-From source; tagged releases also attach Linux binaries for x86_64 and aarch64 (glibc 2.34 or newer) and an experimental Apple Silicon binary (`aarch64-apple-darwin`, macOS 13 or newer).
+From source; tagged releases also attach Linux binaries for x86_64 and aarch64 (glibc 2.34 or newer) and experimental binaries for Intel and Apple Silicon Macs (macOS 13 or newer).
 
 ```sh
 git clone https://github.com/weir-lang/weir && cd weir
@@ -48,11 +48,11 @@ Requirements:
 
 - **Rust** 1.98 or newer. The repository pins a nightly in `rust-toolchain.toml` for its test tooling only, which rustup fetches inside a checkout; the crate uses no unstable feature and has no dependencies outside its tests.
 - **clang 23.1 or newer**, for `weir build` only (`WEIR_CLANG` names another). `weir build` refuses an older one: `carryless_mul` lowers to `@llvm.clmul`, which LLVM 23 introduced (and binaries built by clang 21 print different values from the interpreter in two of the native suite's float tests), and LLVM 23.1's inliner keeps an `#[inline(always)]` call across a CPU-feature difference, which a 23.0 trunk build may not. Distributions that ship an older clang have 23 and later at [apt.llvm.org](https://apt.llvm.org).
-- **Linux or Apple Silicon macOS**, for native binaries. Linux uses io_uring with an epoll fallback. The experimental macOS backend uses kqueue. `weir check`, `run`, `explore`, `test`, `fmt` and `lsp` need no clang.
+- **Linux or macOS 13+ (Intel or Apple Silicon)**, for native binaries. Linux uses io_uring with an epoll fallback. The experimental macOS backend uses kqueue. `weir check`, `run`, `explore`, `test`, `fmt` and `lsp` need no clang.
 
-### Apple Silicon
+### macOS
 
-The release tarball is not notarized. If macOS blocks the downloaded executable, build Weir from source with the Cargo command above.
+Choose `x86_64-apple-darwin` for Intel or `aarch64-apple-darwin` for Apple Silicon. `weir build` targets the architecture of the Weir executable. The release binaries are not notarized. If macOS blocks the downloaded executable, build Weir from source with the Cargo command above.
 
 Install the Xcode Command Line Tools (`xcode-select --install`) for the SDK and linker. To build native programs, select upstream LLVM, not Apple's separately numbered clang:
 
@@ -508,7 +508,7 @@ The price is in the compilation model: a build is whole-program and from source,
 
 **What doesn't work yet?** [docs/roadmap.md](docs/roadmap.md) "Known issues" is the full list. The ones you will meet first:
 
-- Native binaries need LLVM clang 23.1 or newer on Linux or, experimentally, Apple Silicon macOS.
+- Native binaries need LLVM clang 23.1 or newer on Linux or, experimentally, macOS 13+ (Intel or Apple Silicon).
 - Calling C covers C functions linked by name (`extern "C" fn … link "sym" { model }`, whose Weir model runs under `weir run`) and C libraries with authority as foreign effects (tutorial lesson 19), but no C structs, callbacks or record and replay of a foreign effect yet.
 - `std::net` is IPv4 TCP: no IPv6, UDP, name resolution or TLS.
 - A closure passed to an iterator adapter performs its effects in the row of the code that pulls it: `map(|x| x + 1)` needs `Panic` there, because `+` may trap, and `map(|x| x +% 1)` is what you write without it. A spawned task's value comes back through a `std::task::Join` declared before the executor's `with`, a channel or an atomic.

@@ -126,7 +126,7 @@ Every type has a kind record `κ = ⟨reloc, destr, mode, bitcopy, needs_drop, d
 
 Every Core W construct states its lowering and cost when introduced (design decision 18); M4 measures against this table. Rows come from the cost spike (`research/cost-spike.md`, x86-64, rustc O3 standing in for Cranelift), static profile unless stated; "dyn" is the dynamic profile. *Not measured* names what will measure the row.
 
-Where a device row names Linux system calls or costs, it describes the Linux implementation. On Apple Silicon macOS the same operations and completion keys use kqueue, with the readiness backend's deadline heap and file pool (systems.md §11.12). The platform changes neither the loan duration nor the rule for a completion racing cancellation. Host mappings need Linux leases (R-Path clause 7).
+Where a device row names Linux system calls or costs, it describes the Linux implementation. On macOS the same operations and completion keys use kqueue, with the readiness backend's deadline heap and file pool (systems.md §11.12). The platform changes neither the loan duration nor the rule for a completion racing cancellation. Host mappings need Linux leases (R-Path clause 7).
 
 | Construct | Lowering | Runtime cost | Code-size cost |
 |---|---|---|---|

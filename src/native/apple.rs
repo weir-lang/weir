@@ -1,8 +1,5 @@
-//! The macOS a native build is for: the SDK whose headers the runtime is compiled against and
-//! whose libraries the link reads, and the oldest macOS release the binary runs on. Both are
-//! named on every compile and link (`Clang::platform`) and both are part of every cached
-//! object's key (`Clang::version`), so a changed SDK or deployment target never reuses an
-//! object built for another.
+//! The Mac architecture, deployment target and SDK travel together on every clang invocation
+//! (`Clang::platform`) and in every cached object's key (`Clang::version`).
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -16,7 +13,7 @@ pub(super) const MIN_MACOS: (u32, u32) = (13, 0);
 /// What every compile and link of a macOS build passes, and what identifies it in a cache key.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Platform {
-    /// `-isysroot <sdk>` and `-mmacosx-version-min=<target>`.
+    /// `-isysroot <sdk>` and `--target=<arch>-apple-macos<version>`.
     pub flags: Vec<String>,
     /// The flags, then the SDK's `SDKSettings.json` (its version and build): an SDK updated in
     /// place keeps its path.
@@ -47,7 +44,8 @@ pub(super) fn platform() -> Result<Platform, String> {
     let flags = vec![
         "-isysroot".to_string(),
         sdk.display().to_string(),
-        format!("-mmacosx-version-min={target}"),
+        // A clang from the other Homebrew prefix can default to a different CPU than Weir.
+        format!("--target={}-apple-macos{target}", std::env::consts::ARCH),
     ];
     let mut key = format!("{flags:?}\n").into_bytes();
     // Missing in an SDK clang still links against; the path and the version flag then key it.
