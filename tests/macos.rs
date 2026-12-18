@@ -67,7 +67,8 @@ fn native_matches_the_interpreter_on_device_and_simulator() {
 #[test]
 fn simulated_socket_errors_keep_the_language_numbers() {
     let dir = Scratch::new("platform-errno");
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/accept/A-net-shutdown-sim.w");
+    let src =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/accept/A-net-shutdown-sim.w");
     let want = report(weir(&dir).arg("run").arg(&src).env("WEIR_DEVICE", "sim"));
     let bin = build(&dir, &src, &["-O"]);
     assert_eq!(report(Command::new(bin).env("WEIR_DEVICE", "sim")), want);
