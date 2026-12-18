@@ -10571,6 +10571,8 @@ Each `R-loan-shared-ends-mut-*` case is one route of the round's LoanAudit holes
 
 **A-loan-closure-ctx-sibling-fields** ✅ R-Loan: a holder of a shared and an `&mut` borrow of two sibling fields (`Ctx { width: &o.y, out: &mut o.x }`) handed through a second `&mut` (`emit2(&mut cc)`, `cc = &mut c`) inside a closure: the write lands on `o.x`, never on `o.y`, so the shared borrow stays (R-Loan clause 15; decision 14893)
 
+**R-loan-excl-take-holder-of-reborrow** ❌ R-Loan: `&mut www` taken while `p = &(***www).x`, a shared loan taken through `www`'s `&mut`s, is live: an exclusive take ends every live loan of an overlapping place but those its path goes through and those the storage holds itself, so putting both in one struct uses an ended loan (R-Loan clause 14; decision 15302)
+
 **R-loan-handle-field-borrow-rc-in-rc** ❌ W-Type: R-loan-shared-ends-mut-rc-in-rc through `w = &(*b).c`, a shared borrow of the inner `Rc` an outer `Rc`'s payload holds, read through after `*(*(*b).c).r = 5` (hole, decision 7210; was A-loan-shared-past-handle-rc-in-rc, decision 7200, accepted until the MonitorHandles stream's monitor saw it)
 
 **A-loan-holder-call-result-other-mut** ✅ R-Loan: a holder of a call's `&mut` result (`pick(&mut m)`) beside a shared borrow taken through another `&mut` (`&*q`), handed whole to a writer: the write never lands on what `q` points to, so the shared borrow stays usable (R-Loan clause 15; decision 14891)
@@ -10582,6 +10584,10 @@ Each `R-loan-shared-ends-mut-*` case is one route of the round's LoanAudit holes
 **R-loan-holder-distinct-fields-same-field** ❌ R-Loan: one holder `S { m: &mut p.x, a: &p.x }` of an `&mut` and a shared borrow of the same field: the shared borrow ends the `&mut` (clause 14), so the write through `s.m` uses an ended loan (decision 7205; hole H2's witness, decision 7194)
 
 **R-loan-holder-distinct-fields-whole** ❌ R-Loan: one holder of `&mut p.x` and a shared borrow of `p` whole: `p` covers `p.x`, so the shared borrow ends the `&mut` (R-Loan clause 14; decision 7205)
+
+**R-loan-holder-reborrow-call-result** ❌ R-Loan: the `&mut` a holder gets back from a call borrowing its local (`pick(&mut m)` returning `*b`) lends `m` at a path the callee chose; a write through a holder of it lands under that place, past `m`'s `&mut`, so `fset(&mut t)` ends `w = &*t.m`'s loan (R-Loan clause 15; decision 14890)
+
+**R-loan-holder-reborrow-call-result-stored** ❌ R-Loan: as R-loan-holder-reborrow-call-result, the reborrow stored in the holder beside its `&mut` (`t.a = w`) and the callee's `pick` reborrowing (`&mut **b`): the call handed the holder whole ends the loan the holder holds (R-Loan clause 15; decision 14890)
 
 **R-loan-holder-reborrow-callee-write** ❌ R-Loan: a reborrow `w = &*t.m` stored into `t.a` beside the `&mut` it is taken through, then `set(t.m)`: the call writes through its operand where `w` lends, so it ends `w`'s loan though only that operand's value holds it (R-Loan clause 15; decision 7204)
 
@@ -11176,6 +11182,12 @@ Enums, variant construction, by-value and by-borrow `match` (W-Match), R-ShapeSt
 **A-call-cursor-whole-receiver** ✅ R-ShapeStable clause 10: a call's result holding an `&mut List` taken from an `&mut List` depends on no shape of the list, so pushes through it keep it
 
 **R-call-elem-result-push** ❌ R-Loan: a call's result `&mut Int` into the list's elements stays tied to them, so a push through the list while it is live ends it
+
+**R-call-result-reborrow-variant-write** ❌ R-Loan: as A-call-result-sibling-variant-write, but the payload borrow `y` is taken through the `&mut` result `v` itself, so a variant write through `v` ends it: only what the writer was made from or beside keeps its shape (R-Loan clause 15; decision 15300)
+
+**A-call-result-sibling-through-holder** ✅ R-ShapeStable clause 9, R-Loan clause 15: as A-call-result-sibling-variant-write, the two results read out of a holder (`next(&mut it)`, `it` holding `&mut x`) whose slot no result can point into, as `for (k, v) in &mut m` reads a map's entries (decisions 14891, 15300)
+
+**A-call-result-sibling-variant-write** ✅ R-ShapeStable clause 9: a call's two results, `&e.key` and `&mut e.val`, a variant of a payload-carrying enum written through the `&mut` one: the other keeps its shape, since every loan it holds the writer holds too, one exclusive (decision 15300)
 
 **R-cont-op-param-enum** ❌ R-ContCapture
 

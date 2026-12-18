@@ -2610,11 +2610,11 @@ def knownPath (p : List String) : List String := p.takeWhile (· != ANY_STEP)
 /-- What a value holding `os` may point at directly, its frontier, kept apart from what it reaches
 (`frontier`, decision 1141): its own loans' places and what lies behind them reached; not what a
 live shared loan held behind an origin lends whole, nor a loan held behind an origin, nor a
-handler instance; of the rest, what `points` admits (a write's type, `value_writes`). For a store
-(`stores`), an own loan's place `points` refuses is a place the value was read from, not one it
-points at: what lies under it stays (R-Store clause 9). -/
-def frontierBy (points : Nat → Bool) (stores : Bool) (c : Ctx) (f : Flow) (os : List Nat) :
-    List Nat :=
+handler instance; of the rest, what `points` admits (the type stored or written through,
+`value_writes`). An own loan's place `points` refuses is a place the value was read from
+(`pick(&mut m)` returning `*b`), not one it points at: what lies under it stays, for a store
+(R-Store clause 9) and a write (R-Loan clause 15) alike. -/
+def frontierBy (points : Nat → Bool) (c : Ctx) (f : Flow) (os : List Nat) : List Nat :=
   let behind := uniq (os.flatMap fun y => f.reach (f.orig y))
   -- A shared loan taken only through shared loans, of a whole place.
   let frozen (l : Nat) : Bool :=
@@ -2623,7 +2623,7 @@ def frontierBy (points : Nat → Bool) (stores : Bool) (c : Ctx) (f : Flow) (os 
   let lent := (behind.filter frozen).flatMap fun l => ((c.loans.lookup l).map (·.base)).getD []
   let own := (os.filter (!behind.contains ·)).flatMap fun l =>
     ((c.loans.lookup l).map fun ln => ln.base.filter (!ln.behind.contains ·)).getD []
-  let under := (own.filter fun b => !stores || points b).flatMap fun b => f.reach (f.orig b)
+  let under := (own.filter points).flatMap fun b => f.reach (f.orig b)
   os.filter fun x => !lent.contains x && !(behind.contains x && c.loanMarker x)
     && (own.contains x || !under.contains x) && points x && (c.locals.getD x default).kind != .inst
 where
@@ -2638,7 +2638,7 @@ where
 
 /-- `frontierBy` with no type to judge by. -/
 def frontier (c : Ctx) (f : Flow) (os : List Nat) : List Nat :=
-  frontierBy (fun _ => true) false c f os
+  frontierBy (fun _ => true) c f os
 
 /-- The type of the storage node `x` stands for, where one type says it (`storage_ty`): a
 local's or a field's. -/
@@ -2698,7 +2698,7 @@ where
   | _, [], seen => seen
   | n + 1, o :: work, seen =>
     let xs :=
-      frontierBy (writePoints p c (c.storageTy o)) false c f ((heldIn p c f o).filter (· != o))
+      frontierBy (writePoints p c (c.storageTy o)) c f ((heldIn p c f o).filter (· != o))
     let new := uniq (xs.filter (!seen.contains ·))
     go n (work ++ new.filter (holdsMut p c f)) (seen ++ new)
 
@@ -2716,7 +2716,7 @@ where
   | 0, _, seen => seen
   | _, [], seen => seen
   | n + 1, o :: work, seen =>
-    let xs := frontierBy (writePoints p c (c.storageTy o)) true c f (heldIn p c f o)
+    let xs := frontierBy (writePoints p c (c.storageTy o)) c f (heldIn p c f o)
     let new := uniq (xs.filter (!seen.contains ·))
     go n (work ++ new) (seen ++ new)
 
@@ -2727,7 +2727,7 @@ type `&mut ()`, which describes nothing), and past it on `mutReach`. -/
 def valueWrites (p : Program) (c : Ctx) (f : Flow) (t : CTy) (os : List Nat) : List Nat :=
   let seen :=
     if hasMutBorrow p t then
-      frontierBy (writePoints p c (if t == .refMut .unit then none else some t)) false c f os
+      frontierBy (writePoints p c (if t == .refMut .unit then none else some t)) c f os
     else match t with
       | .ref _ => []
       | _ => (f.reach os).filter (holdsMut p c f)
@@ -2770,14 +2770,28 @@ parameter's referent or a clause's frame, which a parameter reassigned on one pa
 points to), else the storage it points to directly, whole, below an unknown step when it holds
 loans of its own; `through` gains its own loans and every exclusive loan it reaches. Of an `&mut`
 (`mutable`) only the exclusive own loans lend where it points (decision 7205): a holder
-`S { m: &mut p.x, a: &p.y }`'s `m` points at `p.x` alone. -/
-def targetOf (c : Ctx) (f : Flow) (os through : List Nat) (mutable : Bool := false) : LoanPlace :=
+`S { m: &mut p.x, a: &p.y }`'s `m` points at `p.x` alone. With `points`, judging storage by an
+`&mut` of the borrow's pointee: an own loan none of whose places it admits is one the borrow was
+read from, which names no place; the borrow points where `points` admits below it (`frontierBy`,
+decision 15303). -/
+def targetOf (c : Ctx) (f : Flow) (os through : List Nat) (mutable : Bool := false)
+    (points : Option (Nat → Bool) := none) : LoanPlace :=
   let own := ownLoans c f os
   let isExcl (x : Nat) : Bool := ((c.loans.lookup x).map (·.excl)).getD false
   let excl := (f.reach os).filter isExcl
   let through := uniq (through ++ own ++ excl)
   let own := if mutable then own.filter isExcl else own
-  let storage := directStorage c f os
+  let liesIn (l : Nat) : Bool := match points with
+    | none => true
+    | some pt =>
+      let ln := (c.loans.lookup l).getD default
+      let places := ln.base.filter (!ln.behind.contains ·)
+      places.isEmpty || places.any pt
+  let readFrom := own.any (!liesIn ·)
+  let own := own.filter liesIn
+  let storage := match points, readFrom with
+    | some pt, true => (frontierBy pt c f os).filter (!c.loanMarker ·)
+    | _, _ => directStorage c f os
   let loanless (x : Nat) : Bool := match (c.locals.getD x default).kind with
     | .referent | .frame | .state => true
     | _ => false
@@ -2827,7 +2841,11 @@ def borrowTarget (p : Program) (c : Ctx) (f : Flow) (b : Place) (held : LoanPlac
   let mutable := match c.placeTyOf p b with
     | some (.refMut _) => true
     | _ => false
-  let lp := targetOf c f os held.through mutable
+  -- An `&mut` read out of the place is judged by its type (`targetOf`'s `points`).
+  let points := match c.placeTyOf p b with
+    | some (.refMut u) => some (writePoints p c (some (.refMut u)))
+    | _ => none
+  let lp := targetOf c f os held.through mutable points
   let frozen := match b with
     | .selfField fld => frozenField c fld
     | _ => false
@@ -4652,9 +4670,25 @@ def shapeOf (storage : List Nat) (shared : Bool) : M (List Nat) := do
   if shared then out := uniq (out ++ [← sharedNode])
   return out
 
+/-- The holders a write through the `&mut` locals `ws` leaves their variant nodes besides them
+(`retire_variants_by`, R-ShapeStable clause 5, decision 15300): every holder whose loans are all
+the writer's, one exclusive, is what its `&mut` was made from or was made beside it, which R-Loan
+clause 14 kept out of what it points to. -/
+def writerKeep (c : Ctx) (f : Flow) (ws : List Nat) : List Nat :=
+  let loansOf (x : Nat) : List Nat := (f.reach (f.orig x)).filter fun l => (c.loans.lookup l).isSome
+  -- Reaching a node that depends on itself (R-Escape clause 4): a store through it may have
+  -- borrowed into `*w` under that node instead of a loan.
+  let selfish (x : Nat) : Bool := (x :: f.reach (f.orig x)).any fun n => (f.orig n).contains n
+  let excl (l : Nat) : Bool := ((c.loans.lookup l).map (·.excl)).getD false
+  ws.flatMap fun w =>
+    let own := loansOf w
+    (List.range c.locals.size).filter fun h =>
+      let held := loansOf h
+      h != w && !selfish h && !held.isEmpty && held.all own.contains && held.any excl
+
 /-- `retireVariants` for a write through the `&mut` locals `keep` (`retire_variants_but`,
 R-ShapeStable clause 9): the write lands inside what they point to, so they keep their variant
-nodes. -/
+nodes; a caller passing writers adds the holders `writerKeep` names. -/
 def retireVariantsBut (targets keep : List Nat) : M Unit := do
   noteShapeWrite targets
   for t in targets do
@@ -4675,12 +4709,15 @@ def retireVariantsBy (targets keep : List Nat) (written : CTy) : M Unit := do
   retireVariantsBut targets (keep ++ held)
 
 /-- The `&mut` local a store into `*r` goes through, when what it points to holds no borrow
-(`place_writer`, R-ShapeStable clause 9). -/
+(`place_writer`, R-ShapeStable clause 9), with the holders `writerKeep` names beside it: what
+keeps its variant nodes at the store (`retire_variants_by`). -/
 def placeWriter (r : Place) : M (List Nat) := do
   let some x := placeRoot r | return []
   let some id ← lookupLocal x | return []
   match (← local_ id).ty with
-  | .refMut t => return if carriesBorrow (← prog) t then [] else [id]
+  | .refMut t =>
+    if carriesBorrow (← prog) t then return []
+    return [id] ++ writerKeep (← getCtx) (← getFlow) [id]
   | _ => return []
 
 /-- Loan `l` ends at `line` (`end_loan`, `renew_node`): what holds it holds its dead generation
@@ -5592,13 +5629,16 @@ def atomsMeet (c : Ctx) (a b : List Nat) : Bool :=
   a.any fun x => b.contains x && (c.locals.getD x default).kind != .frame
 
 /-- The `&mut` local an argument writes through, when what it points to holds no borrow
-(`own_writer`): a variable of that type, or the root of a place reborrowed through it. -/
+(`own_writer`): a variable of that type, or the root of a place reborrowed through it; with the
+holders `writerKeep` names beside it, as `placeWriter`. -/
 def ownWriter (a : Expr) : M (List Nat) := do
   match a with
   | .read _ (.var x) =>
     let some id ← lookupLocal x | return []
     match (← local_ id).ty with
-    | .refMut t => return if carriesBorrow (← prog) t then [] else [id]
+    | .refMut t =>
+      if carriesBorrow (← prog) t then return []
+      return [id] ++ writerKeep (← getCtx) (← getFlow) [id]
     | _ => return []
   | .borrowMut _ (.var _) => return []
   | .borrowMut _ q => placeWriter q

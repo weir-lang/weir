@@ -1152,12 +1152,42 @@ impl<'p> Checker<'p> {
             return;
         }
         let mut keep = writers.to_vec();
+        // What `x` borrows by: the loans it reaches, and whether it reaches a node depending on
+        // itself (R-Escape clause 4), whose store put its own node where the loans it stored were.
+        let loans_of = |x: usize| -> (BTreeSet<usize>, bool) {
+            let reached = flow.reach(flow.origins(x));
+            let own = |n: &usize| flow.origins(*n).contains(n);
+            let selfish = own(&x) || reached.iter().any(own);
+            let loans = (reached.into_iter())
+                .filter(|l| ctx.nodes.loans.contains_key(l))
+                .collect();
+            (loans, selfish)
+        };
         for &w in writers {
             let lent = flow.reach(flow.origins(w));
             keep.extend(
                 lent.into_iter()
                     .filter(|&n| ctx.locals[n].kind == LocalKind::Element),
             );
+            // A holder every loan of which the writer holds too, one exclusive, is what the
+            // writer's `&mut` was made from or was made beside it (`(&e.key, &mut e.val)` out of
+            // one call): R-Loan clause 14 kept it out of what the `&mut` points to, where this
+            // write lands, so it borrows into no shape the write changes (decision 15300). Not
+            // one reaching a node that depends on itself: a store through it may have borrowed
+            // into `*w` under that node instead of a loan (`s.p = get(&s.w, …)`).
+            let (own, _) = loans_of(w);
+            let excl = |l: &usize| ctx.nodes.loans[l].excl;
+            for h in 0..ctx.locals.len() {
+                let (held, selfish) = loans_of(h);
+                if h != w
+                    && !selfish
+                    && !held.is_empty()
+                    && held.is_subset(&own)
+                    && held.iter().any(excl)
+                {
+                    keep.push(h);
+                }
+            }
         }
         // Per variant, the holders this write would retire with every type parameter closed as
         // well: their loss is no missing bound's (decision 12610).

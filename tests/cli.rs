@@ -8627,7 +8627,8 @@ fn result_loan_named_by_its_one_source_or_by_the_result() {
          ended: a shared borrow and a mutable one of the same place cannot both be used; take \
          `&*m` after the last use of `p`, or read `*m` through `p`\n\
          one.w:5:17: note: the `&mut` borrow is taken here\n\
-         one.w:6:13: note: the shared borrow `&*m` is taken here, which ends it\n"
+         one.w:6:13: note: the shared borrow `&*m` is taken here, which ends it\n\
+         one.w:8:6: note: the shared borrow `&*m` is used later here\n"
     );
     let two = "struct P2: forget { a: &mut Int, b: &mut Int }\n\
                effect Rd { tail op get(p: &mut P2, r: &mut Int) -> &mut Int; }\n\

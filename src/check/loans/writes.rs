@@ -375,7 +375,7 @@ impl Checker<'_> {
                 (lp.through).extend(ctx.nodes.loan_sites.get(&LoanAt::Borrow(a.id)).copied());
                 lp
             }),
-            _ => Some(self.target_of(ctx, flow, (origins, true), BTreeSet::new())),
+            _ => Some(self.target_of(ctx, flow, (origins, true, None), BTreeSet::new())),
         };
         match lp {
             Some(lp) if !lp.base.is_empty() => Written::Place(lp),

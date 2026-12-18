@@ -226,6 +226,9 @@
 //! And R-Spawn clause 25's: a capability whose instance state views the region its receiver
 //! writes, supplied to a function, handed as a handler's Δ_inst, or a handler generic over a
 //! type installed over such a view (`capability_handing`).
+//! And decision 15301's: a holder of the `&mut` a call reads out of its local's slot
+//! (`pick(&mut m)`), a shared reborrow through it, the holder handed to a writer
+//! (`holder_call_result`).
 
 use super::*;
 use weir::check::Rule;
@@ -467,6 +470,7 @@ holes! { |o, d|
     task_region_handle 40 [Spawn, Escape] (o);
     region_handing 40 [Spawn] (o);
     capability_handing 40 [Spawn] (o);
+    holder_call_result 30 [Loan] (o);
 }
 
 impl<S: Source> Gen<S> {
@@ -13218,6 +13222,51 @@ impl<S: Source> Gen<S> {
             "fn {name}() -> Int {{\n    let z = 0;\n    let o = {pt} {{ x: 41, y: 0 }};\n    let s = {s} {{ p: &z, w: &mut o }};\n    {store}\n    {call}\n}}"
         ));
         let call = Val::int(format!("{name}()")).calling(true);
+        self.let_val(out, Ty::Int, call, 0.0);
+    }
+
+    /// Decision 15301: the `&mut` a call reads out of a local's slot (`pick(&mut m)` returning
+    /// `*b` or `&mut **b`, the slot one no `&mut Int` points into) put in a holder, a shared
+    /// reborrow `w = &*t.m` taken through it (bound, or stored beside it in the holder), the
+    /// holder then handed whole to a callee writing through its `&mut`, and `w` read: R-Loan at
+    /// the read (clause 15); unchecked, frozen-referent. The base's write landed nowhere. The
+    /// neighbour, one draw in three: `w` read before the call, accepted
+    /// (A-loan-holder-call-result-read-first).
+    fn holder_call_result(&mut self, out: &mut Vec<String>) {
+        let [s, pick, fset, name] =
+            ["HcS", "hc_pick", "hc_fset", "holder_call"].map(|n| self.fresh(n));
+        let stored = self.rng.below(2) == 0;
+        self.items.push(match stored {
+            true => format!("struct {s}: forget {{ a: &Int, m: &mut Int }}"),
+            false => format!("struct {s}: forget {{ m: &mut Int }}"),
+        });
+        let read = match self.rng.below(2) {
+            0 => "*b",
+            _ => "&mut **b",
+        };
+        self.items.push(format!(
+            "fn {pick}(b: &mut &mut Int) -> &mut Int {{ {read} }}"
+        ));
+        self.items
+            .push(format!("fn {fset}(t: &mut {s}) -> Unit {{ *(*t).m = 5 }}"));
+        let holder = match stored {
+            true => format!(
+                "let k = 1;\n    let t = {s} {{ a: &k, m: u }};\n    let w = &*t.m;\n    t.a = w;"
+            ),
+            false => format!("let t = {s} {{ m: u }};\n    let w = &*t.m;"),
+        };
+        let used = if stored { "*t.a" } else { "*w" };
+        let tail = match self.rng.below(3) {
+            0 => format!("let r = {used};\n    {fset}(&mut t);\n    r"),
+            _ => format!("{fset}(&mut t);\n    {used}"),
+        };
+        self.items.push(format!(
+            "fn {name}(m: &mut Int) -> Int {{\n    let u = {pick}(&mut m);\n    {holder}\n    {tail}\n}}"
+        ));
+        self.items.push(format!(
+            "fn {name}_go() -> Int {{\n    let n = 0;\n    {name}(&mut n)\n}}"
+        ));
+        let call = Val::int(format!("{name}_go()")).calling(true);
         self.let_val(out, Ty::Int, call, 0.0);
     }
 
