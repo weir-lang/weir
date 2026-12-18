@@ -1,11 +1,12 @@
 name: Install clang
 description: >-
   LLVM's clang with the sanitizer runtimes and LLVM's DWARF tools, as WEIR_CLANG for `weir build`:
-  from apt.llvm.org on Linux, Homebrew's llvm on macOS (Apple's clang numbers its own releases and
-  is refused), with SDKROOT set to the Xcode SDK it links against.
+  from apt.llvm.org on Linux, Homebrew's llvm on Apple Silicon macOS and conda-forge's clang on
+  Intel macOS (Apple's clang numbers its own releases and is refused), with SDKROOT set to the
+  Xcode SDK it links against.
 inputs:
   version:
-    description: LLVM major version; apt.llvm.org's and Homebrew's 23 are 23.1 releases (23.1.8 and 23.1.7 on 2026-12-17), which `weir build` needs at least.
+    description: LLVM major version; apt.llvm.org's, Homebrew's and conda-forge's 23 are 23.1 releases (23.1.8, 23.1.7 and 23.1.7 on 2026-12-17), which `weir build` needs at least.
     default: "23"
 runs:
   using: composite
@@ -22,25 +23,62 @@ runs:
         sudo apt-get update -q
         sudo apt-get install -yq "clang-$LLVM" "libclang-rt-$LLVM-dev" "llvm-$LLVM"
         echo "WEIR_CLANG=clang-$LLVM" >> "$GITHUB_ENV"
-    # Homebrew's `llvm@N` is the versioned formula, or an alias of `llvm` while N is its current
-    # major. Keg-only: nothing lands on PATH, so `cc` (rustc's linker) stays Apple's. Its
-    # compiler-rt holds the sanitizer runtimes and `llvm-dwarfdump` sits beside the clang.
+    # Apple Silicon: Homebrew's `llvm@N` is the versioned formula, or an alias of `llvm` while N
+    # is its current major. Keg-only: nothing lands on PATH, so `cc` (rustc's linker) stays
+    # Apple's. Its compiler-rt holds the sanitizer runtimes and `llvm-dwarfdump` sits beside the
+    # clang.
+    #
+    # Intel: Homebrew builds no bottles for Intel macOS (docs.brew.sh/Support-Tiers: Tier 3 since
+    # September 2026; `llvm`'s bottles on 2026-12-17 are arm64_tahoe, arm64_sequoia,
+    # arm64_golden_gate and the two Linux ones), so `brew install` would build LLVM from source,
+    # and LLVM publishes no macOS binary of 23.1. conda-forge's osx-64 build is an x86_64 Mach-O
+    # for macOS 11 and later: `clang-N` alone (compiler-rt's darwin runtimes come with it), not
+    # the `clang` package, which brings conda's `cctools` and `ld64`, so the link runs Apple's
+    # `ld` as on Apple Silicon; and `llvm-tools`, whose `llvm-dwarfdump` sits beside it.
     - if: runner.os == 'macOS'
       shell: bash
       env:
         LLVM: ${{ inputs.version }}
         HOMEBREW_NO_INSTALL_CLEANUP: "1"
         HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
+        MICROMAMBA: 2.10.0-0
+        MICROMAMBA_SHA256: 8421462a1ef1df9f7acd114f9e2a24c1332ce4f4e29f44465b4acb44e2755172
       run: |
         set -euo pipefail
-        brew install --quiet "llvm@$LLVM"
-        clang="$(brew --prefix "llvm@$LLVM")/bin/clang"
+        host=$(uname -m)
+        case $host in
+          arm64)
+            brew install --quiet "llvm@$LLVM"
+            clang="$(brew --prefix "llvm@$LLVM")/bin/clang"
+            ;;
+          x86_64)
+            mamba="$RUNNER_TEMP/micromamba"
+            curl -fsSL -o "$mamba" "https://github.com/mamba-org/micromamba-releases/releases/download/$MICROMAMBA/micromamba-osx-64"
+            echo "$MICROMAMBA_SHA256  $mamba" | shasum -a 256 -c -
+            chmod +x "$mamba"
+            prefix="$RUNNER_TEMP/llvm-$LLVM"
+            "$mamba" create --yes --quiet --root-prefix "$RUNNER_TEMP/mamba" --prefix "$prefix" \
+              --channel conda-forge --override-channels "clang-$LLVM>=$LLVM.1" "llvm-tools=$LLVM"
+            clang="$prefix/bin/clang-$LLVM"
+            ;;
+          *)
+            echo "::error::no clang for a $host Mac"
+            exit 1
+            ;;
+        esac
         "$clang" --version
         # A 23.0.0git trunk build is no 23.1 release.
         version=$("$clang" --version | sed -n 's/^.*clang version \([0-9]*\)\.\([0-9]*\).*$/\1 \2/p' | head -n 1)
         read -r major minor <<< "$version"
         if [ "$major" != "$LLVM" ] || [ "$minor" -lt 1 ]; then
           echo "::error::$clang is clang $major.$minor, not a $LLVM.1 release or newer"
+          exit 1
+        fi
+        # A compiler for the host's architecture: an x86_64 Homebrew under /usr/local on an
+        # Apple Silicon runner would build every program for Rosetta.
+        machine=$("$clang" -dumpmachine)
+        if [ "${machine%%-*}" != "$host" ]; then
+          echo "::error::$clang targets $machine on a $host host"
           exit 1
         fi
         echo "WEIR_CLANG=$clang" >> "$GITHUB_ENV"

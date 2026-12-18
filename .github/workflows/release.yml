@@ -1,7 +1,8 @@
-# On a `v*` tag: `weir` for Linux on x86_64 and aarch64 and for Apple Silicon macOS, each built
-# natively on its own runner and smoke-tested there, packed with the README and licences, then one
-# GitHub release with SHA256SUMS and the tag's CHANGELOG.md section as its notes. Run by hand
-# (`workflow_dispatch`, any ref) it rehearses the build and smoke jobs and stops before the release.
+# On a `v*` tag: `weir` for Linux on x86_64 and aarch64 and for macOS on Apple Silicon and Intel,
+# each built natively on its own runner and smoke-tested there, packed with the README and
+# licences, then one GitHub release with SHA256SUMS and the tag's CHANGELOG.md section as its
+# notes. Run by hand (`workflow_dispatch`, any ref) it rehearses the build and smoke jobs and stops
+# before the release.
 name: Release
 
 on:
@@ -43,10 +44,16 @@ jobs:
             runner: ubuntu-24.04-arm
             container: debian:12
           # On the runner itself, no container. The oldest macOS the binary runs on is the
-          # deployment target it is linked for (the `macOS floor` step reads it back).
+          # deployment target it is linked for (the `macOS floor` step reads it back), and its
+          # architecture `lipo` names `arch`. Intel's is macos-26-intel, the newest Intel image.
           - target: aarch64-apple-darwin
             runner: macos-latest
             macos: "13.0"
+            arch: arm64
+          - target: x86_64-apple-darwin
+            runner: macos-26-intel
+            macos: "13.0"
+            arch: x86_64
     runs-on: ${{ matrix.runner }}
     # A Linux binary needs no glibc newer than its build host's, so it is built on Debian 12
     # (glibc 2.36), older than every Linux distribution in support that ships clang 23. An empty
@@ -99,6 +106,20 @@ jobs:
             PATH="$HOME/.cargo/bin:$PATH"
           fi
           rustup toolchain install stable --profile minimal
+      # The label's machine, run natively (no Rosetta): the smoke test's `weir build` and suites
+      # test the runtime on the architecture the package names.
+      - name: Runner architecture
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          host=$(rustc +stable -vV | sed -n 's/^host: //p')
+          echo "$(uname -m), rustc host $host: $(sysctl -n machdep.cpu.brand_string)"
+          if [ "$host" != "$TARGET" ] || [ "$(sysctl -in sysctl.proc_translated)" = 1 ]; then
+            echo "::error::the runner is $(uname -m) with rustc host $host, not $TARGET natively"
+            exit 1
+          fi
+        env:
+          TARGET: ${{ matrix.target }}
       - name: Build
         run: cargo +stable build --release --locked
       - name: glibc floor
@@ -113,17 +134,20 @@ jobs:
             echo "::error::the binary needs glibc $newest, newer than the promised floor $floor"
             exit 1
           fi
-      # An arm64 Mach-O whose LC_BUILD_VERSION names the deployment target, linking only the
-      # system's libraries: nothing from Homebrew or the runner's toolchains.
+      # A Mach-O of the matrix's architecture alone whose LC_BUILD_VERSION names the deployment
+      # target, linking only the system's libraries: nothing from Homebrew, conda or the runner's
+      # toolchains.
       - name: macOS floor
         if: runner.os == 'macOS'
+        env:
+          ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
           bin=target/release/weir
           file "$bin"
           read -r -a archs <<< "$(lipo -archs "$bin")"
-          if [ "${#archs[@]}" != 1 ] || [ "${archs[0]}" != arm64 ]; then
-            echo "::error::the binary's architectures are ${archs[*]}, not arm64 alone"
+          if [ "${#archs[@]}" != 1 ] || [ "${archs[0]}" != "$ARCH" ]; then
+            echo "::error::the binary's architectures are ${archs[*]}, not $ARCH alone"
             exit 1
           fi
           minos=$(otool -l "$bin" | awk '$1 == "cmd" { build = ($2 == "LC_BUILD_VERSION") } build && $1 == "minos" { print $2 }')
