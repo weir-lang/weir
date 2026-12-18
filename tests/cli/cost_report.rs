@@ -19,7 +19,7 @@ use super::{ROOT, weir_in};
 /// bounded buffers, the evented server's suspending frames, allocation sites resolved to a user
 /// handler, the frames and block moves of a program with no std unit, calls an `allocates`
 /// verdict cannot follow and results in memory, handler tuples nested past the depth a name
-/// shows, and vectors that std's `Cpu`-specialised kernels make cross calls in memory.
+/// shows, and vectors crossing calls with and without CPU-specialised kernels.
 const PROGRAMS: [(&str, &str, &[&str]); 7] = [
     (
         "examples/wc.weir",
@@ -53,7 +53,12 @@ const PROGRAMS: [(&str, &str, &[&str]); 7] = [
     ),
     (
         "tests/cli/cost-report-vec.weir",
-        "tests/cli/cost-report-vec.txt",
+        // `Widest` emits feature arms only on x86-64; only there does `Block` cross byval.
+        if cfg!(target_arch = "x86_64") {
+            "tests/cli/cost-report-vec.txt"
+        } else {
+            "tests/cli/cost-report-vec-baseline.txt"
+        },
         &GOLDEN_KEYS,
     ),
 ];
