@@ -2174,15 +2174,25 @@ static int fs_symlink(int dir, char *target, size_t nt, char *s, size_t n) {
   return err;
 }
 
+/* Both the file pool and the blocking calls use the interpreter's positional_err order. */
+static ssize_t fs_at(const WeirDevOp *op) {
+  int fd = (int)op->fd;
 #if defined(__APPLE__)
-/* What Linux's pread and pwrite refuse that Darwin's may not: READ_AT or WRITE_AT of `len` bytes
- * at `off` (at least 0, `weir_dev_operand_err`) on `fd` ending past INT64_MAX, EINVAL, after
- * the ESPIPE (lseek's errno) of a descriptor that cannot seek; else 0. */
-static int fs_at_err(int fd, uint64_t len, int64_t off) {
-  if (len <= (uint64_t)(INT64_MAX - off)) return 0;
-  return lseek(fd, 0, SEEK_CUR) < 0 ? errno : EINVAL;
-}
+  if (op->len > (uint64_t)(INT64_MAX - op->x)) {
+    if (lseek(fd, 0, SEEK_CUR) >= 0) errno = EINVAL;
+    return -1;
+  }
 #endif
+  ssize_t n = op->op == WEIR_DEV_READ_AT ? pread(fd, op->buf, (size_t)op->len, (off_t)op->x)
+                                         : pwrite(fd, op->buf, (size_t)op->len, (off_t)op->x);
+#if defined(__APPLE__)
+  /* Darwin checks access before seekability on a pipe. Probe only on the error path. */
+  if (n < 0 && errno == EBADF) {
+    if (lseek(fd, 0, SEEK_CUR) >= 0 || errno != ESPIPE) errno = EBADF;
+  }
+#endif
+  return n;
+}
 
 /* A file op as its blocking call, its path operands copied NUL-terminated (at `buf[len]`,
  * `buf2[len2]`); also READ_AT and WRITE_AT, which the epoll and kqueue backends run on the pool.
@@ -2239,13 +2249,8 @@ static int fs_run(const WeirDevOp *op, int64_t *val) {
     break;
   case WEIR_DEV_READ_AT:
   case WEIR_DEV_WRITE_AT:
-#if defined(__APPLE__)
-    err = fs_at_err(fd, op->len, op->x);
-    if (err) break;
-#endif
     for (;;) {
-      ssize_t r = op->op == WEIR_DEV_READ_AT ? pread(fd, op->buf, (size_t)op->len, (off_t)op->x)
-                                             : pwrite(fd, op->buf, (size_t)op->len, (off_t)op->x);
+      ssize_t r = fs_at(op);
       if (r >= 0) {
         *val = r;
         break;
@@ -2476,16 +2481,6 @@ static int connect_step(Entry *e, int64_t *val) {
 static int step(Entry *e, int64_t *val) {
   const WeirDevOp *op = &e->op;
   int fd = (int)op->fd;
-#if defined(__APPLE__)
-  /* An offset and length past the largest file offset, which Linux refuses EINVAL. */
-  if (op->op == WEIR_DEV_READ_AT || op->op == WEIR_DEV_WRITE_AT) {
-    int err = fs_at_err(fd, op->len, op->x);
-    if (err) {
-      *val = err;
-      return -1;
-    }
-  }
-#endif
   for (;;) {
     ssize_t n = -1;
     uint32_t need = 0;
@@ -2499,12 +2494,9 @@ static int step(Entry *e, int64_t *val) {
       need = RD_OUT;
       break;
     case WEIR_DEV_READ_AT:
-      n = pread(fd, op->buf, (size_t)op->len, (off_t)op->x);
-      need = RD_IN;
-      break;
     case WEIR_DEV_WRITE_AT:
-      n = pwrite(fd, op->buf, (size_t)op->len, (off_t)op->x);
-      need = RD_OUT;
+      n = fs_at(op);
+      need = op->op == WEIR_DEV_READ_AT ? RD_IN : RD_OUT;
       break;
     case WEIR_DEV_ACCEPT:
       n = dev_accept(fd);

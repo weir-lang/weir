@@ -1222,12 +1222,26 @@ int main(void) {
     c = wait_key(0, 33);
     CHECK(c.ok == 0 && c.val == ESPIPE, "read_at unseekable %d: ok=%ld val=%ld", i, (long)c.ok,
           (long)c.val);
+    int64_t val;
+    CHECK(weir_dev_run(&sw, &val) == 0 && val == ESPIPE, "run write_at unseekable %d", i);
+    CHECK(weir_dev_run(&sr, &val) == 0 && val == ESPIPE, "run read_at unseekable %d", i);
   }
   char none_read[4];
   CHECK(read(pp[0], none_read, sizeof none_read) < 0 && errno == EAGAIN,
         "the pipe received bytes from a refused write_at");
   close(pp[0]);
   close(pp[1]);
+
+  /* A wrong access mode on a seekable file remains EBADF, not ESPIPE. */
+  WeirDevOp denied = wr;
+  denied.fd = openat(dfd, "f", O_RDONLY | O_CLOEXEC);
+  CHECK(denied.fd >= 0, "open read-only: errno %d", errno);
+  int64_t denied_val;
+  CHECK(weir_dev_run(&denied, &denied_val) == 0 && denied_val == EBADF, "write_at read-only");
+  submit(0, 32, &denied);
+  c = wait_key(0, 32);
+  CHECK(c.ok == 0 && c.val == EBADF, "submitted write_at read-only: %ld", (long)c.val);
+  dev_close_fd(denied.fd);
 
   /* A CONNECT address with port 0, a LISTEN or CONNECT address that is no `weir_dev_addr` (the
    * kernel would truncate it and bind or reach `lo`), and a LISTEN backlog below 1 fail EINVAL; a
