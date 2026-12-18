@@ -422,6 +422,7 @@ A program needing infinitely many native instances is outside the slice: a recur
 Every function is emitted with stack probes, and the runtime turns a fault in a thread's stack guard into `halt "stack overflow"` on stderr and exit 9.
 Unlike other halts it prints no outcome line under `WEIR_RT=--report` and loses what stdout still buffers; a `--tsan` build installs no such handler.
 On Linux the main thread's guard is found at its first fault, from `/proc/self/maps`, else (no free descriptor, no `/proc`) from its stack's end and `ulimit -s`: with an unlimited stack and no `/proc` that fault is a plain SIGSEGV.
+On macOS the runtime reads each thread's stack bounds from pthreads before running Weir code on it.
 A recursion's frames are on the machine stack unless it may suspend: one whose only performs are of ops whose clauses resume in tail position (core.md §1.3) is a plain recursion, so its `-O0` binary halts `stack overflow` some 100,000 calls deep, as a recursion with no perform does (the interpreter ends one that deep `inconclusive (depth limit exhausted)`); `-O` often makes it a loop, and a larger `ulimit -s` gives it room.
 A native binary writes what it printed before it waits (for a connection, a timer, a lock another thread holds, a line of standard input) and when it ends, so `./server | tee log` shows `listening` at once and a prompt is seen before its answer is read; between two waits stdout is buffered as C's is (glibc stdio's blocks, 4096-byte writes into a pipe), so a loop that only computes and prints is written a buffer at a time.
 

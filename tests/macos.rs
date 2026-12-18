@@ -48,6 +48,7 @@ fn native_matches_the_interpreter_on_device_and_simulator() {
         "examples/hello.weir",
         "tests/readme/realtime.weir",
         "tests/native/link.w",
+        "tests/corpus/accept/A-io-loopback-fail-at.w",
         "tests/native/files.w",
         "tests/corpus/accept/A-fs-symlink-sim.w",
     ] {
