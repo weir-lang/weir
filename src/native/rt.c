@@ -7826,18 +7826,19 @@ static uint64_t cpu_detect(void) {
     if (sse42) set |= 1;
     if (avx2) set |= 2;
     if ((ebx7 & bmi_bits) == bmi_bits && (ecx81 & (1u << 5))) set |= 4;
-    int zmm = (xcr0 & 0xe6) == 0xe6;
+    if (avx2 && (ebx7 & v4_bits) == v4_bits) {
+        int zmm = (xcr0 & 0xe0) == 0xe0;
 #if defined(__APPLE__)
-    // xnu leaves a thread's ZMM state out of XCR0 until its first AVX-512 instruction
-    // (osfmk/i386/fpu.c, "On-demand AVX512 support"); `hw.optional.avx512f` is 1 only where the
-    // kernel saves that state (bsd/kern/kern_mib.c, osfmk/i386/commpage/commpage.c; macOS 13-26).
-    if (!zmm && avx2 && (ebx7 & v4_bits) == v4_bits) {
-        int on = 0;
-        size_t len = sizeof on;
-        zmm = sysctlbyname("hw.optional.avx512f", &on, &len, NULL, 0) == 0 && len == sizeof on && on;
-    }
+        // XNU enables ZMM on first use, but advertises kernel support before then.
+        if (!zmm) {
+            int on = 0;
+            size_t len = sizeof on;
+            zmm = sysctlbyname("hw.optional.avx512f", &on, &len, NULL, 0) == 0 &&
+                  len == sizeof on && on;
+        }
 #endif
-    if (avx2 && (ebx7 & v4_bits) == v4_bits && zmm) set |= 8;
+        if (zmm) set |= 8;
+    }
     return set;
 #else
     return 0;
