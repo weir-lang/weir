@@ -1219,16 +1219,9 @@ fn parse_args(args: &[String]) -> Result<Invocation, String> {
             return Err("`--confine` and `--tsan` exclude each other: ThreadSanitizer's runtime is not vetted under the confinement's system call filter".into());
         }
         (_, Some(Command::Build { args, .. }))
-            if args.confine
-                && !cfg!(all(
-                    target_os = "linux",
-                    any(target_arch = "x86_64", target_arch = "aarch64")
-                )) =>
+            if args.confine && !weir::native::confine::SUPPORTED =>
         {
-            return Err(
-                "`--confine` builds for Linux on x86_64 and aarch64 only (seccomp and Landlock)"
-                    .into(),
-            );
+            return Err(weir::native::confine::UNSUPPORTED.into());
         }
         (_, Some(cmd)) => cmd,
         (other, None) => return Err(unknown_command(other)),
@@ -1332,14 +1325,14 @@ fn give_host(
     Ok(())
 }
 
-/// SIGPIPE's disposition as the process inherited it, read by a constructor glibc runs before
-/// Rust's runtime replaces it with `SIG_IGN` (decision 14697): whether it was ignored.
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+/// The loader runs constructors before Rust replaces the inherited disposition with SIG_IGN.
+#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 static SIGPIPE_IGNORED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 #[used]
-#[unsafe(link_section = ".init_array")]
+#[cfg_attr(target_os = "linux", unsafe(link_section = ".init_array"))]
+#[cfg_attr(target_os = "macos", unsafe(link_section = "__DATA,__mod_init_func"))]
 static READ_SIGPIPE: extern "C" fn() = {
     extern "C" fn read_sigpipe() {
         unsafe extern "C" {
@@ -1361,7 +1354,7 @@ static READ_SIGPIPE: extern "C" fn() = {
 
 fn main() -> ExitCode {
     std::panic::set_hook(Box::new(report_internal_error));
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
     if SIGPIPE_IGNORED.load(Ordering::Relaxed) {
         cli::sigpipe_ignored_at_start();
     }

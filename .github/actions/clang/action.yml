@@ -1,13 +1,18 @@
 name: Install clang
-description: clang from apt.llvm.org, with the sanitizer runtimes and LLVM's DWARF tools, as WEIR_CLANG for `weir build`.
+description: >-
+  LLVM's clang with the sanitizer runtimes and LLVM's DWARF tools, as WEIR_CLANG for `weir build`:
+  from apt.llvm.org on Linux, Homebrew's llvm on Apple Silicon macOS and conda-forge's clang on
+  Intel macOS (Apple's clang numbers its own releases and is refused), with SDKROOT set to the
+  Xcode SDK it links against.
 inputs:
   version:
-    description: LLVM major version; apt.llvm.org's 23 is a 23.1 release (23.1.8 on 2026-12-12), which `weir build` needs at least.
+    description: LLVM major version; apt.llvm.org's, Homebrew's and conda-forge's 23 are 23.1 releases (23.1.8, 23.1.7 and 23.1.7 on 2026-12-17), which `weir build` needs at least.
     default: "23"
 runs:
   using: composite
   steps:
-    - shell: bash
+    - if: runner.os == 'Linux'
+      shell: bash
       env:
         LLVM: ${{ inputs.version }}
       run: |
@@ -18,3 +23,53 @@ runs:
         sudo apt-get update -q
         sudo apt-get install -yq "clang-$LLVM" "libclang-rt-$LLVM-dev" "llvm-$LLVM"
         echo "WEIR_CLANG=clang-$LLVM" >> "$GITHUB_ENV"
+    # Intel has no Homebrew bottle. Use clang-N rather than conda's clang metapackage
+    # to keep Apple's linker; neither installation replaces cc on PATH.
+    - if: runner.os == 'macOS'
+      shell: bash
+      env:
+        LLVM: ${{ inputs.version }}
+        HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
+        MICROMAMBA: 2.10.0-0
+        MICROMAMBA_SHA256: 8421462a1ef1df9f7acd114f9e2a24c1332ce4f4e29f44465b4acb44e2755172
+      run: |
+        set -euo pipefail
+        host=$(uname -m)
+        case $host in
+          arm64)
+            brew install --quiet "llvm@$LLVM"
+            clang="$(brew --prefix "llvm@$LLVM")/bin/clang"
+            ;;
+          x86_64)
+            mamba="$RUNNER_TEMP/micromamba"
+            curl -fsSL -o "$mamba" "https://github.com/mamba-org/micromamba-releases/releases/download/$MICROMAMBA/micromamba-osx-64"
+            echo "$MICROMAMBA_SHA256  $mamba" | shasum -a 256 -c -
+            chmod +x "$mamba"
+            prefix="$RUNNER_TEMP/llvm-$LLVM"
+            "$mamba" create --yes --quiet --root-prefix "$RUNNER_TEMP/mamba" --prefix "$prefix" \
+              --channel conda-forge --override-channels "clang-$LLVM>=$LLVM.1" "llvm-tools=$LLVM"
+            clang="$prefix/bin/clang-$LLVM"
+            ;;
+          *)
+            echo "::error::no clang for a $host Mac"
+            exit 1
+            ;;
+        esac
+        "$clang" --version
+        # A 23.0.0git trunk build is no 23.1 release.
+        version=$("$clang" --version | sed -n 's/^.*clang version \([0-9]*\)\.\([0-9]*\).*$/\1 \2/p' | head -n 1)
+        read -r major minor <<< "$version"
+        if [ "$major" != "$LLVM" ] || [ "$minor" -lt 1 ]; then
+          echo "::error::$clang is clang $major.$minor, not a $LLVM.1 release or newer"
+          exit 1
+        fi
+        # The standalone C harness uses the compiler's default architecture.
+        machine=$("$clang" -dumpmachine)
+        cpu=${machine%%-*}
+        if [ "${cpu/aarch64/arm64}" != "$host" ]; then
+          echo "::error::$clang targets $machine on a $host host"
+          exit 1
+        fi
+        echo "WEIR_CLANG=$clang" >> "$GITHUB_ENV"
+        echo "SDKROOT=$(xcrun --sdk macosx --show-sdk-path)" >> "$GITHUB_ENV"

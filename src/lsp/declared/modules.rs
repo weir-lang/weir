@@ -135,7 +135,8 @@ pub(in crate::lsp) enum Text<'a> {
 
 /// What a request on a document reads of its package: its modules but the document's own, each
 /// with the open document's text where one is, and the open documents under its root that are
-/// on no disk yet.
+/// on no disk yet, each placed by its path through its nearest directory on disk made canonical,
+/// as the root is: a link above both (`/var` to `/private/var` on macOS) names the same place.
 pub(in crate::lsp) struct Package<'a> {
     pub(in crate::lsp) modules: &'a Modules,
     /// Each of `modules.list`'s, `None` for the document itself.
@@ -169,7 +170,10 @@ impl<'a> Package<'a> {
             .collect();
         let unsaved = (docs.values())
             .filter(|d| d.canon.is_none() && d.path != doc.path)
-            .filter_map(|d| Some((module_path(&modules.root, Path::new(&d.path))?, &*d.text)))
+            .filter_map(|d| {
+                let file = canonical_through_disk(Path::new(&d.path));
+                Some((module_path(&modules.root, &file)?, &*d.text))
+            })
             .filter(|(p, _)| !modules.list.iter().any(|m| m.path == *p))
             .collect();
         Package {
@@ -178,6 +182,17 @@ impl<'a> Package<'a> {
             unsaved,
         }
     }
+}
+
+/// `file`, which is on no disk, with its nearest ancestor that is made canonical; `file` itself
+/// when none is.
+fn canonical_through_disk(file: &Path) -> PathBuf {
+    for dir in file.ancestors().skip(1) {
+        if let (Ok(canon), Ok(rest)) = (std::fs::canonicalize(dir), file.strip_prefix(dir)) {
+            return canon.join(rest);
+        }
+    }
+    file.to_path_buf()
 }
 
 /// The module path of the `.weir` file at `file` under `root`, when each segment is one and no

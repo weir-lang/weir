@@ -1,7 +1,8 @@
-# On a `v*` tag: `weir` for Linux on x86_64 and aarch64, each built natively on its own runner and
-# smoke-tested there, packed with the README and licences, then one GitHub release with SHA256SUMS
-# and the tag's CHANGELOG.md section as its notes. Run by hand (`workflow_dispatch`, any ref) it
-# rehearses the build and smoke jobs and stops before the release.
+# On a `v*` tag: `weir` for Linux on x86_64 and aarch64 and for macOS on Apple Silicon and Intel,
+# each built natively on its own runner and smoke-tested there, packed with the README and
+# licences, then one GitHub release with SHA256SUMS and the tag's CHANGELOG.md section as its
+# notes. Run by hand (`workflow_dispatch`, any ref) it rehearses the build and smoke jobs and stops
+# before the release.
 name: Release
 
 on:
@@ -34,27 +35,47 @@ jobs:
   build:
     name: build ${{ matrix.target }}
     strategy:
+      fail-fast: false
       matrix:
         include:
           - target: x86_64-unknown-linux-gnu
             runner: ubuntu-24.04
+            container: debian:12
           - target: aarch64-unknown-linux-gnu
             runner: ubuntu-24.04-arm
+            container: debian:12
+          # On the runner itself, no container. The oldest macOS the binary runs on is the
+          # deployment target it is linked for (the `macOS floor` step reads it back), and its
+          # architecture `lipo` names `arch`. Intel's is macos-26-intel, the newest Intel image.
+          - target: aarch64-apple-darwin
+            runner: macos-latest
+            macos: "13.0"
+            arch: arm64
+          - target: x86_64-apple-darwin
+            runner: macos-26-intel
+            macos: "13.0"
+            arch: x86_64
     runs-on: ${{ matrix.runner }}
-    # The binary needs no glibc newer than its build host's, so it is built on Debian 12
-    # (glibc 2.36), older than every Linux distribution in support that ships clang 23.
+    # A Linux binary needs no glibc newer than its build host's, so it is built on Debian 12
+    # (glibc 2.36), older than every Linux distribution in support that ships clang 23. An empty
+    # image (macOS) runs the job on the runner.
     container:
-      image: debian:12
+      image: ${{ matrix.container || '' }}
       # Docker's default seccomp profile refuses io_uring, which the native runtime's tests use.
       options: --security-opt seccomp=unconfined
+    env:
+      # Read by rustc's link and by clang (the smoke test's `weir build`); empty off macOS.
+      MACOSX_DEPLOYMENT_TARGET: ${{ matrix.macos }}
     steps:
       # git before the checkout, which otherwise downloads an archive with no `.git` to name the
       # commit from; gcc is rustc's linker; sudo and lsb-release are what the clang action calls.
       - name: Build prerequisites
+        if: runner.os == 'Linux'
         run: |
           set -euo pipefail
           apt-get update -q
-          apt-get install -yq --no-install-recommends ca-certificates curl git gcc libc6-dev binutils sudo lsb-release
+          # The CLI manifest test links the SQLite example.
+          apt-get install -yq --no-install-recommends ca-certificates curl git gcc libc6-dev binutils sudo lsb-release libsqlite3-dev
       - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref || github.ref }}
@@ -76,16 +97,35 @@ jobs:
           if [ "$GITHUB_EVENT_NAME" = push ]; then label=$GITHUB_REF_NAME; else label="rehearsal-$commit"; fi
           echo "WEIR_COMMIT=$commit" >> "$GITHUB_ENV"
           echo "LABEL=$label" >> "$GITHUB_ENV"
-      # Stable, not the nightly rust-toolchain.toml pins for the repository's test tooling.
+      # Stable, not the nightly rust-toolchain.toml pins for the repository's test tooling. The
+      # macOS runner has rustup already; the Debian container has none.
       - name: Toolchain (stable)
         run: |
           set -euo pipefail
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          "$HOME/.cargo/bin/rustup" toolchain install stable --profile minimal
+          if ! command -v rustup > /dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup toolchain install stable --profile minimal
+      # The label's machine, run natively (no Rosetta): the smoke test's `weir build` and suites
+      # test the runtime on the architecture the package names.
+      - name: Runner architecture
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          host=$(rustc +stable -vV | sed -n 's/^host: //p')
+          echo "$(uname -m), rustc host $host: $(sysctl -n machdep.cpu.brand_string)"
+          if [ "$host" != "$TARGET" ] || [ "$(sysctl -in sysctl.proc_translated)" = 1 ]; then
+            echo "::error::the runner is $(uname -m) with rustc host $host, not $TARGET natively"
+            exit 1
+          fi
+        env:
+          TARGET: ${{ matrix.target }}
       - name: Build
         run: cargo +stable build --release --locked
       - name: glibc floor
+        if: runner.os == 'Linux'
         run: |
           set -euo pipefail
           ldd --version | sed -n 1p
@@ -96,8 +136,37 @@ jobs:
             echo "::error::the binary needs glibc $newest, newer than the promised floor $floor"
             exit 1
           fi
+      # A Mach-O of the matrix's architecture alone whose LC_BUILD_VERSION names the deployment
+      # target, linking only the system's libraries: nothing from Homebrew, conda or the runner's
+      # toolchains.
+      - name: macOS floor
+        if: runner.os == 'macOS'
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          bin=target/release/weir
+          file "$bin"
+          read -r -a archs <<< "$(lipo -archs "$bin")"
+          if [ "${#archs[@]}" != 1 ] || [ "${archs[0]}" != "$ARCH" ]; then
+            echo "::error::the binary's architectures are ${archs[*]}, not $ARCH alone"
+            exit 1
+          fi
+          minos=$(otool -l "$bin" | awk '$1 == "cmd" { build = ($2 == "LC_BUILD_VERSION") } build && $1 == "minos" { print $2 }')
+          echo "minimum macOS the binary names: $minos (floor $MACOSX_DEPLOYMENT_TARGET)"
+          if [ "$minos" != "$MACOSX_DEPLOYMENT_TARGET" ]; then
+            echo "::error::the binary names macOS $minos, not the floor $MACOSX_DEPLOYMENT_TARGET"
+            exit 1
+          fi
+          otool -L "$bin"
+          if otool -L "$bin" | tail -n +2 | awk '{ print $1 }' | grep -vE '^/(usr/lib|System/Library)/'; then
+            echo "::error::the binary links a library outside the system's"
+            exit 1
+          fi
       # clang is for the smoke test alone: `weir build` runs the user's clang, the binary links none.
       - uses: ./.github/actions/clang
+      # On macOS tests/cli.rs runs its `explore` tests alone (the rest reads Linux's /proc, perf
+      # counters and cgroups) and tests/macos.rs is the native runtime's suite there.
       - name: Smoke test
         run: |
           set -euo pipefail
@@ -106,7 +175,14 @@ jobs:
           "$weir" run tests/readme/effects.weir
           "$weir" build -O tests/readme/realtime.weir -o "$RUNNER_TEMP/realtime"
           "$RUNNER_TEMP/realtime"
-          cargo +stable test --release --locked --test examples --test cli
+          if [ "$RUNNER_OS" = macOS ]; then
+            cargo +stable test --release --locked --no-fail-fast --test examples --test macos
+            cargo +stable test --release --locked --test cli -- explore
+          else
+            # The runner mount supports file leases; the container's overlay /tmp does not.
+            # As in CI, opt out of instruction counts only if the VM refuses perf_event_open.
+            TMPDIR="$RUNNER_TEMP" WEIR_ALLOW_NO_PERF=1 cargo +stable test --release --locked --test examples --test cli
+          fi
       - name: Package
         run: |
           set -euo pipefail

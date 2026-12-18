@@ -6,18 +6,24 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <signal.h>
-#include <malloc.h>
 #include <math.h>
 #include <stdio.h>
-#include <stdio_ext.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
+#include <sys/resource.h>
+#if !defined(__APPLE__)
+#include <malloc.h>
+#include <stdio_ext.h>
 #include <sys/auxv.h>
 #include <sys/eventfd.h>
-#include <sys/resource.h>
+#endif
 #if defined(__x86_64__) || defined(__i386__)
 #include <cpuid.h>
+#if defined(__APPLE__)
+#include <sys/sysctl.h>
+#endif
 #endif
 
 #include "rt_dev.h"
@@ -126,7 +132,17 @@ static FILE *alloc_count_file = NULL;
 // a worker-less `sys_run` and `sys_try` (decisions 601, 626), and the idle path of a thread that
 // owns a device worker: its nap in `slot_next` and its pump's completions, under its worker's
 // `lock` (decision 1240).
-static pthread_mutex_t rt_lock = PTHREAD_ADAPTIVE_MUTEX_INITIALIZER_NP;
+// A lock a short critical section holds, which a waiter may take ahead of an older one: glibc's
+// adaptive mutex spins before it sleeps; Darwin's first-fit mutex lets a running thread barge in
+// rather than handing the lock to the oldest waiter, which costs a context switch a release.
+#if defined(__APPLE__) && defined(PTHREAD_FIRSTFIT_MUTEX_INITIALIZER)
+#define RT_SPIN_MUTEX_INITIALIZER PTHREAD_FIRSTFIT_MUTEX_INITIALIZER
+#elif defined(__APPLE__)
+#define RT_SPIN_MUTEX_INITIALIZER PTHREAD_MUTEX_INITIALIZER
+#else
+#define RT_SPIN_MUTEX_INITIALIZER PTHREAD_ADAPTIVE_MUTEX_INITIALIZER_NP
+#endif
+static pthread_mutex_t rt_lock = RT_SPIN_MUTEX_INITIALIZER;
 static pthread_cond_t rt_cond = PTHREAD_COND_INITIALIZER;
 static _Thread_local int rt_depth = 0;
 // Set by the thread that prints the outcome and exits: no other thread enters after it.
@@ -181,7 +197,11 @@ static void stream_check(FILE *f, int *failed, int e, int fatal) {
     if (!ferror(f)) return;
     if (!*failed) *failed = e ? e : EIO;
     clearerr(f);
+#if defined(__APPLE__)
+    fpurge(f);
+#else
     __fpurge(f);
+#endif
     if (fatal && pipe_fatal(*failed)) die_by_sigpipe();
 }
 
@@ -235,7 +255,18 @@ static int rt_wait_until(pthread_cond_t *c, const struct timespec *at) {
     out_flush_locked();
     int d = rt_depth;
     rt_depth = 0;
+#if defined(__APPLE__)
+    // Darwin has no clock-selecting wait: the deadline less `weir_dev_now`'s reading (the same
+    // clock, CLOCK_MONOTONIC), waited for relative to now; one already passed waits for nothing.
+    int64_t left = ((int64_t)at->tv_sec * 1000000000 + at->tv_nsec) - weir_dev_now();
+    int r = ETIMEDOUT;
+    if (left > 0) {
+        struct timespec rel = {(time_t)(left / 1000000000), (long)(left % 1000000000)};
+        r = pthread_cond_timedwait_relative_np(c, &rt_lock, &rel);
+    }
+#else
     int r = pthread_cond_clockwait(c, &rt_lock, CLOCK_MONOTONIC, at);
+#endif
     rt_depth = d;
     while (exiting) pthread_cond_wait(&rt_cond, &rt_lock);
     return r != ETIMEDOUT;
@@ -776,6 +807,9 @@ static void *rt_malloc(size_t n) {
 // 32 MiB: a program that makes and frees blocks of one size (a `Regex`'s 2 MiB lazy DFA caches)
 // maps and unmaps them every time, and faults their pages in again. Starting at glibc's own
 // ceiling keeps such blocks in the heap (decision 14221).
+// Darwin's allocator has no such thresholds to set (`mallopt` is glibc's): its large blocks come
+// from its own cache of mappings.
+#if !defined(__APPLE__)
 #define RT_MMAP_THRESHOLD ((int)32 << 20)
 #define RT_TRIM_THRESHOLD ((int)64 << 20)
 
@@ -783,15 +817,17 @@ __attribute__((constructor)) static void rt_malloc_thresholds(void) {
     mallopt(M_MMAP_THRESHOLD, RT_MMAP_THRESHOLD);
     mallopt(M_TRIM_THRESHOLD, RT_TRIM_THRESHOLD);
 }
+#endif
 
-// What `malloc` aligns every block to: glibc's `MALLOC_ALIGNMENT` on x86-64 (2 * sizeof(size_t)).
+// What `malloc` aligns every block to: glibc's `MALLOC_ALIGNMENT` on x86-64 (2 * sizeof(size_t)),
+// and Darwin's on arm64 (its tiny quantum, 16 bytes).
 #define MALLOC_ALIGN 16
 
 // A root block of no bytes at alignment `align` (at most 4096, W-Align): the address
 // `max(align, MALLOC_ALIGN)`, non-null, aligned as a block of that layout is and no more, where
 // the interpreter puts a root block's base (decision 3871), and below the lowest address Linux
-// maps (`vm.mmap_min_addr`, 64 KiB), so no heap block is there. Nothing is read or written
-// through it: it holds no byte.
+// maps (`vm.mmap_min_addr`, 64 KiB) or Darwin does (its `__PAGEZERO`, 4 GiB on arm64), so no heap
+// block is there. Nothing is read or written through it: it holds no byte.
 #define ZERO_BLOCK_MAX 4096
 #define ZERO_BLOCK(align) ((void *)(uintptr_t)((align) > MALLOC_ALIGN ? (align) : MALLOC_ALIGN))
 #define IS_ZERO_BLOCK(p) ((uintptr_t)(p) <= ZERO_BLOCK_MAX)
@@ -1280,7 +1316,7 @@ static _Thread_local WeirMag frame_mags[FRAME_CLASSES];
 static _Thread_local uint8_t frame_mags_keyed = 0;
 static pthread_key_t frame_key;
 static pthread_once_t frame_once = PTHREAD_ONCE_INIT;
-static pthread_mutex_t depot_lock = PTHREAD_ADAPTIVE_MUTEX_INITIALIZER_NP;
+static pthread_mutex_t depot_lock = RT_SPIN_MUTEX_INITIALIZER;
 static WeirFreeFrame *depot[FRAME_CLASSES]; // atomic hint outside `depot_lock`
 static size_t depot_bytes = 0;
 
@@ -2093,6 +2129,55 @@ typedef struct WeirResult {
 } WeirResult;
 _Static_assert(sizeof(WeirResult) == 16 && offsetof(WeirResult, val) == 8, "a word result");
 
+// Only kernel and simulator errors need translation. A program's injected `Int` is already Weir's.
+#if defined(__APPLE__)
+// Darwin's name, Linux's number: the names both have that number them differently.
+#define ERRNO_RENUMBERED(F)                                                                        \
+    F(EDEADLK, 35) F(EAGAIN, 11) F(EINPROGRESS, 115) F(EALREADY, 114) F(ENOTSOCK, 88)               \
+    F(EDESTADDRREQ, 89) F(EMSGSIZE, 90) F(EPROTOTYPE, 91) F(ENOPROTOOPT, 92)                       \
+    F(EPROTONOSUPPORT, 93) F(ESOCKTNOSUPPORT, 94) F(EOPNOTSUPP, 95) F(EPFNOSUPPORT, 96)            \
+    F(EAFNOSUPPORT, 97) F(EADDRINUSE, 98) F(EADDRNOTAVAIL, 99) F(ENETDOWN, 100)                    \
+    F(ENETUNREACH, 101) F(ENETRESET, 102) F(ECONNABORTED, 103) F(ECONNRESET, 104)                  \
+    F(ENOBUFS, 105) F(EISCONN, 106) F(ENOTCONN, 107) F(ESHUTDOWN, 108) F(ETOOMANYREFS, 109)        \
+    F(ETIMEDOUT, 110) F(ECONNREFUSED, 111) F(ELOOP, 40) F(ENAMETOOLONG, 36) F(EHOSTDOWN, 112)      \
+    F(EHOSTUNREACH, 113) F(ENOTEMPTY, 39) F(EUSERS, 87) F(EDQUOT, 122) F(ESTALE, 116)              \
+    F(EREMOTE, 66) F(ENOLCK, 37) F(ENOSYS, 38) F(EOVERFLOW, 75) F(ECANCELED, 125) F(EIDRM, 43)     \
+    F(ENOMSG, 42) F(EILSEQ, 84) F(EBADMSG, 74) F(EMULTIHOP, 72) F(ENODATA, 61) F(ENOLINK, 67)      \
+    F(ENOSR, 63) F(ENOSTR, 60) F(EPROTO, 71) F(ETIME, 62) F(ENOTRECOVERABLE, 131)                  \
+    F(EOWNERDEAD, 130)
+
+static int64_t weir_errno(int64_t e) {
+    if (e >= 1 && e <= 34 && e != EDEADLK) return e;
+    switch (e) {
+#define ERRNO_TO_LINUX(name, linux) case name: return linux;
+    ERRNO_RENUMBERED(ERRNO_TO_LINUX)
+#undef ERRNO_TO_LINUX
+    case ENOTSUP: return 95;
+    case EPROCLIM: return 11;
+    case ENOATTR: return 61;
+    case EQFULL: return 105;
+    case EAUTH:
+    case ENEEDAUTH: return 13;
+    case EBADEXEC:
+    case EBADARCH:
+    case ESHLIBVERS:
+    case EBADMACHO: return 8;
+    default: return EIO;
+    }
+}
+
+#else
+static inline int64_t weir_errno(int64_t e) { return e; }
+#endif
+
+// The `Err` of host errno `e`, as a Weir `Result` holds it.
+static inline WeirResult result_err(int64_t e) { return (WeirResult){1, weir_errno(e)}; }
+
+// A real op's result (`ok`, then `val` its value or its host errno) as a Weir `Result` holds it.
+static inline WeirResult result_of(int64_t ok, int64_t val) {
+    return ok ? (WeirResult){0, val} : result_err(val);
+}
+
 // A slot's generation and state share one atomic word, `tag`: `slot_take`, `slot_new`, `slot_park`,
 // `slot_wake` and the real device's `slot_submit` run without the runtime lock, so between a
 // waker's generation check and its step on the state the slot could be freed, reissued and
@@ -2397,9 +2482,14 @@ static WeirShard *shard_claim(WeirSlotsRt *rt) {
         // Adaptive, as the runtime lock is: a shard's lock is held for a pop or a batch move, so
         // a thread that meets it held spins briefly rather than sleeping on every collision
         // (decision 1741: a stealer's walk met the owner's pops with a futex wait and a wake).
+        // Darwin's nearest is the first-fit policy (`RT_SPIN_MUTEX_INITIALIZER`).
         pthread_mutexattr_t attr;
         pthread_mutexattr_init(&attr);
+#if defined(__APPLE__)
+        pthread_mutexattr_setpolicy_np(&attr, PTHREAD_MUTEX_POLICY_FIRSTFIT_NP);
+#else
         pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_ADAPTIVE_NP);
+#endif
         pthread_mutex_init(&sh->lock, &attr);
         pthread_mutexattr_destroy(&attr);
         sh->rt = rt;
@@ -3026,7 +3116,7 @@ static WeirFrame *slot_finish(WeirSlotsRt *rt, int64_t i, int64_t ok, int64_t va
     if (s->pend.op == WEIR_DEV_PARK_TIMEOUT) r = (WeirCompletion){0, s->woken, !s->woken && cancelled};
     else if (ok) r = (WeirCompletion){0, val, 0};
     else if (cancelled) r = (WeirCompletion){0, 0, 1};
-    else r = (WeirCompletion){1, val, 0};
+    else r = (WeirCompletion){1, weir_errno(val), 0};
     s->done = r;
     s->dev_key = -1;
     slot_set(s, tag_gen(slot_tag(s)), SLOT_DONE);
@@ -5330,7 +5420,7 @@ static WeirCompletion res_ok(int64_t v) {
 }
 
 static WeirCompletion res_err(int64_t e) {
-    return (WeirCompletion){.tag = 1, .val = e};
+    return (WeirCompletion){.tag = 1, .val = weir_errno(e)};
 }
 
 // A file op's completion: its result `v`, or `err`.
@@ -5818,7 +5908,7 @@ static void inflight_complete(WeirSlotsRt *rt, int64_t i, int finish, int64_t x)
         if (s->pend.op == WEIR_DEV_CLOSE) close_desc(s->pend.x);
         s->done = (WeirCompletion){0, 0, 1};
     } else if (finish == FINISH_FAIL && dev_faultable(s->pend.op)) {
-        s->done = res_err(x);
+        s->done = (WeirCompletion){.tag = 1, .val = x};
     } else if (s->pend.op == WEIR_DEV_PARK_TIMEOUT) {
         // A woken timed park answers `true` with the clock unmoved; its timer's own completion
         // `false`, the clock moved to its deadline as a TIMEOUT's.
@@ -6628,7 +6718,7 @@ void weir_rt_sys_run(int64_t op, void *a, void *b, int64_t len, void *b2, int64_
             rt_leave();
         }
         fd_sync_done(&p, ok, val);
-        if (out) *(WeirResult *)out = (WeirResult){!ok, val};
+        if (out) *(WeirResult *)out = result_of(ok, val);
         return;
     }
     rt_enter();
@@ -6655,7 +6745,7 @@ uint8_t weir_rt_sys_try(int64_t op, void *a, void *b, int64_t len, void *b2, int
         int64_t val = 0;
         int r = weir_dev_try(&dop, &val);
         if (r == 0) return 0;
-        *out = (WeirResult){r < 0, val};
+        *out = result_of(r > 0, val);
         return 1;
     }
     rt_enter();
@@ -6758,7 +6848,7 @@ uint8_t weir_rt_sys_run_in(WeirSlots *t, int64_t op, void *a, void *b, int64_t l
         }
         __atomic_sub_fetch(&rt->blocking, 1, __ATOMIC_SEQ_CST);
         if (run) fd_sync_done(&p, ok, val);
-        if (run && out) *out = (WeirResult){!ok, val};
+        if (run && out) *out = result_of(ok, val);
         return (uint8_t)run;
     }
     rt_enter();
@@ -6924,11 +7014,10 @@ void *weir_rt_comm(void *frame, int64_t size, int64_t align) {
 // Off under ThreadSanitizer, which reports faults itself: a fault inside its runtime hung with this on.
 #define STACK_GUARD (!__has_feature(thread_sanitizer))
 #define ALT_STACK_BYTES ((size_t)64 << 10)
+static _Thread_local uintptr_t guard_lo = 0, guard_hi = 0;
+#if !defined(__APPLE__)
 // Linux's gap below the main thread's stack (`stack_guard_gap`, 256 pages of 4 KiB).
 #define MAIN_GUARD_BYTES ((uintptr_t)1 << 20)
-// The addresses an overflow of this thread's stack faults at; none before `stack_guard_arm`, and
-// on the main thread none before its first fault (`guard_main`).
-static _Thread_local uintptr_t guard_lo = 0, guard_hi = 0;
 // Set on the main thread, whose guard is read when it first faults (`guard_read_main`), not at
 // start: reading it (pthread_getattr_np, `/proc/self/maps`) cost every program ten syscalls, six
 // allocations and seven page faults, about 50 µs (bench/startup).
@@ -6936,6 +7025,24 @@ static _Thread_local int guard_main = 0;
 // An address in the main thread's stack mapping: `stack_guard_init`'s frame.
 static uintptr_t main_stack_at = 0;
 
+static void guard_set_main(uintptr_t lo) {
+    guard_lo = lo - MAIN_GUARD_BYTES;
+    guard_hi = lo + MAIN_GUARD_BYTES;
+}
+#endif
+
+// Whether `si` reports a fault the kernel raised, whose `si_addr` is an address: `si_code` above
+// 0 on Linux, where a sent signal's is 0 or below; Darwin numbers a sent one's from `SI_USER`
+// (0x10001) up.
+static int fault_raised(const siginfo_t *si) {
+#if defined(__APPLE__)
+    return si->si_code > 0 && si->si_code < SI_USER;
+#else
+    return si->si_code > 0;
+#endif
+}
+
+#if !defined(__APPLE__)
 static uintptr_t hex_digit(char c) { return (uintptr_t)(c <= '9' ? c - '0' : (c | 0x20) - 'a' + 10); }
 
 // The end of the main thread's stack mapping, with no syscall and no descriptor: the kernel
@@ -6945,11 +7052,6 @@ static uintptr_t hex_digit(char c) { return (uintptr_t)(c <= '9' ? c - '0' : (c 
 static uintptr_t main_stack_end(void) {
     uintptr_t name = (uintptr_t)getauxval(AT_EXECFN), page = (uintptr_t)getauxval(AT_PAGESZ);
     return name && page ? (name + strlen((const char *)name) + page) & ~(page - 1) : 0;
-}
-
-static void guard_set_main(uintptr_t lo) {
-    guard_lo = lo - MAIN_GUARD_BYTES;
-    guard_hi = lo + MAIN_GUARD_BYTES;
 }
 
 // The main thread's guard, `MAIN_GUARD_BYTES` either side of the lowest address its stack may
@@ -6995,20 +7097,24 @@ static void guard_read_main(void) {
     uintptr_t end = main_stack_end();
     if (limited && end > rl.rlim_cur) guard_set_main(end - rl.rlim_cur);
 }
+#endif
 
 // SIGSEGV and SIGBUS, on the alternate stack: async-signal-safe calls only, so no stdio and no lock.
 static void on_fault(int sig, siginfo_t *si, void *ctx) {
     (void)ctx;
     uintptr_t at = (uintptr_t)si->si_addr;
-    // `si_addr` is an address only in a fault the kernel raised (`si_code > 0`).
+    // `si_addr` is an address only in a fault the kernel raised (`fault_raised`).
+    int raised = fault_raised(si);
     // A truncated file's page under a mapping whose lease the kernel broke (rt_dev.c `fs_map`).
-    if (sig == SIGBUS && si->si_code > 0 && weir_dev_map_fault(si->si_addr)) return;
-    if (si->si_code > 0 && guard_main && guard_lo == guard_hi) guard_read_main();
+    if (sig == SIGBUS && raised && weir_dev_map_fault(si->si_addr)) return;
+#if !defined(__APPLE__)
+    if (raised && guard_main && guard_lo == guard_hi) guard_read_main();
+#endif
     // A thread overflowing while another halts (or overflows) pauses until that one's `_exit`.
-    if (si->si_code > 0 && at >= guard_lo && at < guard_hi) halt_now("stack overflow");
+    if (raised && at >= guard_lo && at < guard_hi) halt_now("stack overflow");
     // Any other fault takes the default action when its instruction runs again; a sent signal has none.
     signal(sig, SIG_DFL);
-    if (si->si_code <= 0) raise(sig);
+    if (!raised) raise(sig);
 }
 
 // Makes `alt` (`ALT_STACK_BYTES`) the calling thread's alternate signal stack.
@@ -7021,6 +7127,12 @@ static void stack_alt(void *alt) {
 static void stack_guard_arm(void *alt) {
     if (!STACK_GUARD) return;
     stack_alt(alt);
+#if defined(__APPLE__)
+    // Darwin reports the high end. Resolve both bounds before a fault, outside the handler.
+    pthread_t me = pthread_self();
+    guard_hi = (uintptr_t)pthread_get_stackaddr_np(me) - pthread_get_stacksize_np(me);
+    guard_lo = guard_hi - (uintptr_t)getpagesize();
+#else
     pthread_attr_t attr;
     if (pthread_getattr_np(pthread_self(), &attr) != 0) return;
     void *lo;
@@ -7030,10 +7142,10 @@ static void stack_guard_arm(void *alt) {
         guard_hi = (uintptr_t)lo;
     }
     pthread_attr_destroy(&attr);
+#endif
 }
 
-// At `weir_rt_init`: the handler, which every thread shares, and the main thread's alternate
-// stack; its guard waits for its first fault.
+// Linux defers the main thread's guard discovery until the first fault.
 static void stack_guard_init(void) {
     if (!STACK_GUARD) return;
     static char alt[ALT_STACK_BYTES];
@@ -7044,9 +7156,13 @@ static void stack_guard_init(void) {
     sigemptyset(&sa.sa_mask);
     sigaction(SIGSEGV, &sa, NULL);
     sigaction(SIGBUS, &sa, NULL);
+#if defined(__APPLE__)
+    stack_guard_arm(alt);
+#else
     stack_alt(alt);
     main_stack_at = (uintptr_t)__builtin_frame_address(0);
     guard_main = 1;
+#endif
 }
 
 // A `par` site's branch wrapper (`par.N` in the lowering): branch `index` on `env`, started
@@ -7142,6 +7258,11 @@ static void *branch_thread(void *arg) {
 // FDS_PER_THREAD slots a thread.
 enum { FDS_THREADS = 14, FDS_PER_THREAD = 8, FDS_MOST = 1024 };
 
+#if defined(__APPLE__)
+// Darwin grows its table under the process's descriptor lock with no grace period to wait: there
+// is nothing to grow ahead.
+static void fds_reserve(int64_t n) { (void)n; }
+#else
 // The slots grown to so far (64: none). Read and written only by a thread that no other shares the
 // table with, so only one at a time.
 static uint64_t fds_reserved = 64;
@@ -7170,6 +7291,7 @@ static void fds_reserve(int64_t n) {
     }
     close(src);
 }
+#endif
 
 // `n` blocks of `size` bytes of harness memory (plain `malloc`, uncounted, as `comm` copies are),
 // for state a `par` keeps per branch. Not the stack: `n` step frames each holding a megabyte would
@@ -7452,7 +7574,7 @@ static void env_answer(const char *v, size_t n, uint8_t *b, uint64_t cap, WeirRe
 // flags) into `b`, its result (tag, value) in `out`; past the last `Err(ENOENT)`.
 void weir_rt_env_arg(uint64_t i, uint8_t *b, uint64_t cap, WeirResult *out) {
     if (i >= (uint64_t)env_nargs) {
-        *out = (WeirResult){1, ENOENT};
+        *out = result_err(ENOENT);
         return;
     }
     env_answer(env_args[i], strlen(env_args[i]), b, cap, out);
@@ -7462,7 +7584,7 @@ void weir_rt_env_arg(uint64_t i, uint8_t *b, uint64_t cap, WeirResult *out) {
 // the process was started with none, and on the simulator.
 void weir_rt_env_program(uint8_t *b, uint64_t cap, WeirResult *out) {
     if (!env_prog) {
-        *out = (WeirResult){1, ENOENT};
+        *out = result_err(ENOENT);
         return;
     }
     env_answer(env_prog, strlen(env_prog), b, cap, out);
@@ -7471,9 +7593,9 @@ void weir_rt_env_program(uint8_t *b, uint64_t cap, WeirResult *out) {
 // The root's `Env.var(name, b)`: the first variable named `name` into `b`; `Err(ENOENT)` when
 // unset, `Err(EINVAL)` for a name no variable can have (empty, or holding `=` or NUL).
 void weir_rt_env_var(const uint8_t *name, uint64_t n, uint8_t *b, uint64_t cap, WeirResult *out) {
-    *out = (WeirResult){1, EINVAL};
+    *out = result_err(EINVAL);
     if (n == 0 || memchr(name, '=', (size_t)n) || memchr(name, 0, (size_t)n)) return;
-    out->val = ENOENT;
+    *out = result_err(ENOENT);
     env_load();
     for (int64_t i = 0; i < env_nvars; i++) {
         const char *e = env_vars[i];
@@ -7489,7 +7611,7 @@ void weir_rt_env_var(const uint8_t *name, uint64_t n, uint8_t *b, uint64_t cap, 
 void weir_rt_env_var_at(uint64_t i, uint8_t *b, uint64_t cap, WeirResult *out) {
     env_load();
     if (i >= (uint64_t)env_nvars) {
-        *out = (WeirResult){1, ENOENT};
+        *out = result_err(ENOENT);
         return;
     }
     env_answer(env_vars[i], strlen(env_vars[i]), b, cap, out);
@@ -7519,7 +7641,7 @@ void weir_rt_stdin_read(uint8_t *b, uint64_t cap, int8_t line, WeirResult *out) 
             ssize_t k = read(0, stdin_buf, sizeof stdin_buf);
             if (k < 0 && errno == EINTR) continue;
             if (k < 0) {
-                if (n == 0) *out = (WeirResult){1, errno};
+                if (n == 0) *out = result_err(errno);
                 break;
             }
             if (k == 0) break;
@@ -7587,7 +7709,7 @@ void weir_rt_stream_try(const char *b, int64_t n, int8_t err, WeirResult *out) {
         fflush(f);
         stream_check(f, failed, errno, 0);
     }
-    *out = *failed ? (WeirResult){1, *failed} : (WeirResult){0, 0};
+    *out = *failed ? result_err(*failed) : (WeirResult){0, 0};
     *failed = 0;
     rt_leave();
 }
@@ -7704,7 +7826,19 @@ static uint64_t cpu_detect(void) {
     if (sse42) set |= 1;
     if (avx2) set |= 2;
     if ((ebx7 & bmi_bits) == bmi_bits && (ecx81 & (1u << 5))) set |= 4;
-    if (avx2 && (ebx7 & v4_bits) == v4_bits && (xcr0 & 0xe6) == 0xe6) set |= 8;
+    if (avx2 && (ebx7 & v4_bits) == v4_bits) {
+        int zmm = (xcr0 & 0xe0) == 0xe0;
+#if defined(__APPLE__)
+        // XNU enables ZMM on first use, but advertises kernel support before then.
+        if (!zmm) {
+            int on = 0;
+            size_t len = sizeof on;
+            zmm = sysctlbyname("hw.optional.avx512f", &on, &len, NULL, 0) == 0 &&
+                  len == sizeof on && on;
+        }
+#endif
+        if (zmm) set |= 8;
+    }
     return set;
 #else
     return 0;
@@ -7768,11 +7902,16 @@ void weir_rt_init(int argc, char **argv) {
     sigpipe_ignored = signal(SIGPIPE, SIG_IGN) == SIG_IGN;
     stack_guard_init();
     // `WEIR_DEVICE=sim` selects the simulator, the test oracle. Any other setting, or none, runs the
-    // real backend (decision 390): io_uring, falling back to epoll; `uring` or `epoll` forces one.
+    // real backend (decision 390): on Linux io_uring, falling back to epoll, `uring` or `epoll`
+    // forcing one; on Darwin kqueue, which `kqueue` names, and the others are refused.
     const char *dev = getenv("WEIR_DEVICE");
     if (!dev || strcmp(dev, "sim") != 0) {
         if (weir_dev_init(WEIR_DEV_MAX_WORKERS) < 0) {
+#if defined(__APPLE__)
+            weir_rt_halt("the device backend did not start (WEIR_DEVICE: sim or kqueue)");
+#else
             weir_rt_halt("the device backend did not start (WEIR_DEVICE: sim, uring or epoll)");
+#endif
         }
         dev_real = 1;
     }
@@ -7824,7 +7963,9 @@ void weir_rt_init(int argc, char **argv) {
 // file it names may lie where the confined program may not open.
 void weir_rt_confine(int64_t held) {
     // The main thread's guard, read now: the confined process may not open `/proc` at its fault.
+#if !defined(__APPLE__)
     if (STACK_GUARD) guard_read_main();
+#endif
     if (alloc_count_path) {
         alloc_count_file = fopen(alloc_count_path, "wb");
         if (!alloc_count_file) weir_rt_halt("--confine: the --alloc-count-file did not open");

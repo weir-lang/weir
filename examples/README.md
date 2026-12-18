@@ -3,7 +3,7 @@
 Every program here is checked and run by the test suite; each file ends with what it prints, as
 `//> ` lines. Run the commands from the repository root. `weir run` checks a program and then
 interprets it; it prints the program's output, then `outcome:` (how the run ended) and `trace:`
-(the `event(…)` messages, in order). `weir build` makes a native binary (Linux, clang 23.1+).
+(the `event(…)` messages, in order). `weir build` makes a native binary (Linux or macOS 13+ on Intel or Apple Silicon, LLVM clang 23.1+).
 
 An example is read as how Weir is written, so it follows docs/idioms.md.
 

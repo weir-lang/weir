@@ -4,7 +4,7 @@ Thank you for looking. Weir is young: 0.x releases change syntax, rules and the 
 
 ## What you need
 
-- **Linux.** Only Linux runs the test suites, and native binaries are Linux-only.
+- **Linux** for the full suites. On **macOS 13+ (Intel or Apple Silicon)**, follow README.md “macOS” and run `cargo +stable test --locked --profile gate --test macos --test rt_dev` for the native port.
 - **Rust through [rustup](https://rustup.rs)**, which reads `rust-toolchain.toml` and fetches the pinned nightly on the first build.
 - **clang 23.1 or newer**, for the tests that build native binaries (`WEIR_CLANG` names another clang; README.md "Install").
 - **[just](https://github.com/casey/just)** and **python3**, for the recipes and the doc lint.
@@ -34,7 +34,7 @@ Each check lives in the cheapest tier that still catches what it is for.
 | `just check` | before a batch of changes lands on master | `quick`'s suites and every other one (native, explain, trace, roundtrip, metamorphic, LSP, incremental, …), `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, the stable build, a 6000-program release sweep, a fixed set of 130000 fuzzer mutants, the Lean proofs, `just model-diff` (the Lean model's checker against `weir check` on every corpus case inside its fragment) | as `quick`, plus `node` (the playground's page-state tests), a stable toolchain, Lean through [elan](https://github.com/leanprover/elan) in `~/.elan` (`just model`), a kernel that allows io_uring and a clang that links `-fsanitize=thread` (else `WEIR_ALLOW_NO_URING=1`, `WEIR_ALLOW_NO_TSAN=1`, which skip those parts out loud) |
 | `just deep <base> [seed]` | in the background on master (`just background`, at idle priority in a worktree of its own, on an idle host or overnight); it never blocks a landing, and its findings are filed as test gaps | `check`, then mutants on everything changed since `base`, a 100000-program sweep, ten minutes of the mutation fuzzer on a fresh seed, a minute of every AFL target, the playground's wasm engine against the CLI, the native and model differentials over generated programs | as `check`, plus [cargo-mutants](https://mutants.rs), [cargo-afl](https://github.com/rust-fuzz/afl.rs) ≥ 0.18 with its runtime built for the pinned nightly ([fuzz/README.md](fuzz/README.md); `WEIR_ALLOW_NO_AFL=1` skips it), the `wasm32-unknown-unknown` target |
 
-A pull request should pass `just quick`, `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`, plus the suites its change touches (`cargo test --test native` for the compiler, `cargo test --test lsp` for the language server). CI (`.github/workflows/ci.yml`) runs `just quick`, fmt and clippy, the native suite, the build on stable and on the oldest supported Rust, a type-check for macOS and Windows, and the Lean model. `check` and the landing gate (`just land`: format, lints, the build, the re-blessing, every test binary and the differentials the change touches) need a large machine, so they run on the maintainer's host as changes land; `deep`, mutation testing and the long fuzzer runs take hours and run in the background on master afterwards (`just background`), never blocking a landing: a pull request that is green in CI can still come back with a finding from any of those.
+A pull request should pass `just quick`, `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`, plus the suites its change touches (`cargo test --test native` for the compiler, `cargo test --test lsp` for the language server). CI (`.github/workflows/ci.yml`) runs `just quick`, fmt and clippy, the native suite, the build on stable and on the oldest supported Rust, the tools and native smoke tests on Intel and Apple Silicon Macs, a type-check for Windows, and the Lean model. `check` and the landing gate (`just land`: format, lints, the build, the re-blessing, every test binary and the differentials the change touches) need a large machine, so they run on the maintainer's host as changes land; `deep`, mutation testing and the long fuzzer runs take hours and run in the background on master afterwards (`just background`), never blocking a landing: a pull request that is green in CI can still come back with a finding from any of those.
 
 ## Where to start
 
@@ -75,7 +75,7 @@ Weir has one maintainer, [@fbernier](https://github.com/fbernier), who decides w
 
 ## Reporting a bug
 
-Open a "Bug" issue with the smallest program that shows it, the command you ran and what it printed, and the output of `weir --version`; for a native binary also `clang --version` and the Linux kernel (`uname -r`). A checker-accepted program on which a monitor fires is a soundness hole, reported as the next section says.
+Open a "Bug" issue with the smallest program that shows it, the command you ran and what it printed, and the output of `weir --version`; for a native binary also `"${WEIR_CLANG:-clang}" --version` and the OS and architecture (`uname -srm`). A checker-accepted program on which a monitor fires is a soundness hole, reported as the next section says.
 
 ## The soundness challenge
 

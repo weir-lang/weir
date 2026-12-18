@@ -1,5 +1,5 @@
 //! The real I/O backend (`src/native/rt_dev.c`, decision 390): `tests/rt_dev/test.c` built with
-//! clang and run once on io_uring and once on the epoll fallback. A kernel that refuses io_uring
+//! clang on each host backend. A Linux kernel that refuses io_uring
 //! fails the test unless `WEIR_ALLOW_NO_URING=1` makes it a skip.
 
 mod common;
@@ -28,7 +28,11 @@ fn rt_dev_backends() {
         String::from_utf8_lossy(&st.stderr)
     );
 
-    for (device, backend) in [("uring", "io_uring"), ("epoll", "epoll")] {
+    #[cfg(target_os = "macos")]
+    let backends = [("kqueue", "kqueue")];
+    #[cfg(not(target_os = "macos"))]
+    let backends = [("uring", "io_uring"), ("epoll", "epoll")];
+    for (device, backend) in backends {
         if device == "uring" && common::uring_refused() {
             common::skip_or_fail(common::ALLOW_NO_URING, "the kernel refused io_uring");
             continue;

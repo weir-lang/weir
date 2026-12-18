@@ -1,6 +1,7 @@
 # The repository's gates on GitHub (docs/process.md §8): `just quick`, fmt, clippy, the native
-# suite, the stable build and the type-check for macOS and Windows on every push and pull request,
-# and the Lean model in a job of its own. `just check` and `just deep` stay with the maintainers:
+# suite, the stable build, the portable suites and the native runtime on Apple Silicon and Intel
+# macOS and the type-check for Windows on every push and pull request, and the Lean model in a job
+# of its own. `just check` and `just deep` stay with the maintainers:
 # their sweeps, fixed mutant set, mutation testing and AFL smoke take a 32-thread host hours.
 name: CI
 
@@ -91,14 +92,101 @@ jobs:
       - name: cargo check on rust-version
         run: cargo "+$MSRV" check --all-targets --locked
 
+  # Apple Silicon (macos-latest is arm64) and Intel (macos-26-intel, the newest Intel image; GitHub
+  # names no `-latest` Intel label), each natively, on stable as a user builds it: the suites of
+  # the portable commands (`check` and `run` over the corpus, the surface cases, the spec and the
+  # examples, `explore` from the CLI suite, `fmt`, `lsp`), then `weir build` on the clang action's
+  # LLVM clang with the kqueue runtime (tests/macos.rs, tests/rt_dev.rs), the stack guards, the CPU
+  # dispatch the host's architecture has and the cache's identity. The rest of tests/cli.rs reads
+  # Linux's /proc, perf counters and cgroups and stays with the Linux jobs. Each test step runs
+  # after a failed one, so one run shows every suite's result.
+  macos:
+    name: macOS ${{ matrix.arch }} (portable suites, native runtime)
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # arm64's dispatch: every x86 arm of `cpu_isa.w` through AArch64 codegen, and
+          # `simd_lookup16` natively (NEON's `tbl`).
+          - arch: arm64
+            target: aarch64-apple-darwin
+            runner: macos-latest
+            timeout: 150
+            cpu: cpu::apple_silicon_accepts_every_dispatch_arm cpu::lookup16_at_every_level
+          # x86_64's: the runtime's `cpuid` detection masked by `WEIR_CPU` choosing each arm, each
+          # `Widest` level and `Isa.level()` natively, vectors crossing feature boundaries, and
+          # `simd_lookup16` at the baseline, SSE4.2 and the host's level.
+          - arch: x86_64
+            target: x86_64-apple-darwin
+            runner: macos-26-intel
+            timeout: 240
+            cpu: >-
+              cpu::dispatch_runs_both_branches cpu::widest_has_an_instance_per_level
+              cpu::isa_level_is_each_instances_own cpu::vectors_cross_feature_boundaries
+              cpu::an_instance_holds_what_its_capabilities_hold cpu::lookup16_at_every_level
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: ${{ matrix.timeout }}
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
+    steps:
+      - uses: actions/checkout@v7
+      - name: Toolchain (stable)
+        run: rustup toolchain install stable --profile minimal
+      # The label's machine, run natively: a label moved to other hardware, or a toolchain under
+      # Rosetta, fails here instead of testing the other architecture. On Intel the CPU's
+      # features are what the dispatch tests' default runs take.
+      - name: Runner architecture
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          host=$(rustc +stable -vV | sed -n 's/^host: //p')
+          echo "$(uname -m), rustc host $host: $(sysctl -n machdep.cpu.brand_string)"
+          if [ "$(uname -m)" = x86_64 ]; then sysctl -in machdep.cpu.features machdep.cpu.leaf7_features; fi
+          if [ "$host" != "$TARGET" ] || [ "$(sysctl -in sysctl.proc_translated)" = 1 ]; then
+            echo "::error::the runner is $(uname -m) with rustc host $host, not $TARGET natively"
+            exit 1
+          fi
+      - uses: ./.github/actions/clang
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the suites
+        id: build
+        run: >-
+          cargo +stable test --locked --profile gate --no-run --lib --test corpus --test surface
+          --test spec --test examples --test fmt --test lsp --test cli --test macos --test rt_dev
+          --test native
+      - name: native and runtime
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: cargo +stable test --locked --profile gate --no-fail-fast --test macos --test rt_dev
+      - name: stack guards and CPU dispatch
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: >-
+          cargo +stable test --locked --profile gate --test native --
+          stack::stack_overflow_halts_on_ stack::plain_recursion_overflow_halts
+          ${{ matrix.cpu }}
+      - name: cache identity and host file operations
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          cargo +stable test --locked --profile gate --lib -- cache::tests:: interp::files::
+          cargo +stable test --locked --profile gate --test cli -- kept_check::a_warm_optimized_build
+      - name: explore
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: cargo +stable test --locked --profile gate --test cli -- explore
+      - name: lsp
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: cargo +stable test --locked --profile gate --test lsp
+      - name: check, run and fmt
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: >-
+          cargo +stable test --locked --profile gate --no-fail-fast --test corpus --test surface
+          --test spec --test examples --test fmt
+
   portable:
     name: type-check ${{ matrix.target }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - target: aarch64-apple-darwin
-            runner: macos-latest
           # Cross-checked from Linux: the crate has no dependency and no build script, so the
           # target's std is all it needs.
           - target: x86_64-pc-windows-gnu
@@ -111,7 +199,7 @@ jobs:
           rustup toolchain install stable --profile minimal
           rustup target add --toolchain stable ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
-      # No test run: only Linux runs the suites (README.md "Install").
+      # No test run: Windows has no runtime for `weir build` (README.md "Install").
       - run: cargo +stable check --locked --target ${{ matrix.target }}
 
   model:

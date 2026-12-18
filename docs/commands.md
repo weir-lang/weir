@@ -4,7 +4,7 @@ The first half is for people using `weir`: one section per command. The second h
 
 ## Using weir
 
-Install: README.md "Install" (rustup, then `cargo install --path .`; clang 23.1 or newer for `weir build`, Linux for native binaries).
+Install: README.md "Install" (rustup, then `cargo install --path .`; LLVM clang 23.1 or newer for `weir build` on Linux or macOS 13+ on Intel or Apple Silicon).
 
 ```sh
 weir check file.weir              # check: `ok` or diagnostics
@@ -410,18 +410,19 @@ not computed here
   paths the directories a held `files` class reaches are the working directory and the `--dir` preopens the binary starts with, known only then
 ```
 
-**CPU features** (systems.md §18.4). The binary detects its CPU's features at start-up (`cpuid`, and `xgetbv` for the vector registers the OS saves; none off x86) and masks them with `WEIR_CPU`, which removes features and never adds one; a name that is no feature exits 2 before the program starts, with the interpreter's message. `Cpu.avx2()` and its kind read that set, and `with t = HasAvx2[cpu]()` halts `the CPU lacks `Avx2`` (exit 9, `outcome: halt …` under `WEIR_RT=--report`) where it lacks the feature.
-Every function instance given a feature capability, directly or held by a handler instance it is given, is compiled with that feature (LLVM `"target-features"`, after the build's `--target-feature`s); while a program has one, every vector argument and result crosses a call in memory, since LLVM passes vectors in the registers each function's own features choose. A build whose target has a feature (`--target-cpu x86-64-v3` has `Sse42`, `Avx2` and `Bmi2`) answers its query `true` and tests nothing at its installation: such a binary requires the feature, whatever `WEIR_CPU` says.
+**CPU features** (systems.md §18.4). The binary detects its CPU's features at start-up (`cpuid` and `xgetbv`; on Intel Macs, also the kernel's AVX-512 capability when ZMM state is lazy; none off x86) and masks them with `WEIR_CPU`, which removes features and never adds one; a name that is no feature exits 2 before the program starts, with the interpreter's message. `Cpu.avx2()` and its kind read that set, and `with t = HasAvx2[cpu]()` halts `the CPU lacks `Avx2`` (exit 9, `outcome: halt …` under `WEIR_RT=--report`) where it lacks the feature.
+On x86, every function instance given a feature capability, directly or held by a handler instance it is given, is compiled with that feature (LLVM `"target-features"`, after the build's `--target-feature`s); while a program has one, every vector argument and result crosses a call in memory, since LLVM passes vectors in the registers each function's own features choose. A build whose target has a feature (`--target-cpu x86-64-v3` has `Sse42`, `Avx2` and `Bmi2`) answers its query `true` and tests nothing at its installation: such a binary requires the feature, whatever `WEIR_CPU` says.
 
 Exit: 0, 1 diagnostics, 2 outside the native slice, 7 clang or I/O (an unusable scratch or cache directory).
 Exit 2 prints one line on stderr, `outside the native slice: <what> at <file>:<line>:<col>`, then `, in <unit> at <file>:<line>:<col>` for each function instance, handler clause or drop glue being lowered, innermost first down to `main`: a drop glue's place is the destruction that runs it, a function's its declaration (the first eight and the outermost; a longer chain names how many it skips). A refusal met after lowering (a frame's or callback's) names no place, but for one: `main` as a function that would suspend, which nothing resumes.
 That one says what it would suspend at, a `with` that passes on a suspension of its body because a closure in scope may suspend (as one calling a recursion still being compiled may), and what to write instead: define the closure after the `with`. Then `, in <unit> at <file>:<line>:<col>` for each function, clause or `with` body from that place down to `main`, each place the one on the way: the `with` or the call of the next function.
 A program needing infinitely many native instances is outside the slice: a recursion that calls itself under a suspending handler it installs (an instance per installation; a handler whose clauses all run in place, core.md §1.3, is not one), or a forwarding one (`with down: E`, whose instance names the one below it), makes a new instance per level, and `weir build` stops at the 129th instance of one function or clause nested in its own, naming it and the latest instance, exit 2 (the checker refuses growing type arguments, W-Type clause 13).
-7 also, with one line on stderr and nothing compiled, when the compiler is not LLVM's clang 23.1 or newer (a `23.0.0git` trunk build is refused, as is Apple's clang by name) or the host is not Linux.
+7 also, with one line on stderr and nothing compiled, when the compiler is not LLVM's clang 23.1 or newer (a `23.0.0git` trunk build is refused, as is Apple's clang by name) or the host is neither Linux nor macOS on x86_64 or arm64.
 
 Every function is emitted with stack probes, and the runtime turns a fault in a thread's stack guard into `halt "stack overflow"` on stderr and exit 9.
 Unlike other halts it prints no outcome line under `WEIR_RT=--report` and loses what stdout still buffers; a `--tsan` build installs no such handler.
-The main thread's guard is found at its first fault, from `/proc/self/maps`, else (no free descriptor, no `/proc`) from its stack's end and `ulimit -s`: with an unlimited stack and no `/proc` that fault is a plain SIGSEGV.
+On Linux the main thread's guard is found at its first fault, from `/proc/self/maps`, else (no free descriptor, no `/proc`) from its stack's end and `ulimit -s`: with an unlimited stack and no `/proc` that fault is a plain SIGSEGV.
+On macOS the runtime reads each thread's stack bounds from pthreads before running Weir code on it.
 A recursion's frames are on the machine stack unless it may suspend: one whose only performs are of ops whose clauses resume in tail position (core.md §1.3) is a plain recursion, so its `-O0` binary halts `stack overflow` some 100,000 calls deep, as a recursion with no perform does (the interpreter ends one that deep `inconclusive (depth limit exhausted)`); `-O` often makes it a loop, and a larger `ulimit -s` gives it room.
 A native binary writes what it printed before it waits (for a connection, a timer, a lock another thread holds, a line of standard input) and when it ends, so `./server | tee log` shows `listening` at once and a prompt is seen before its answer is read; between two waits stdout is buffered as C's is (glibc stdio's blocks, 4096-byte writes into a pipe), so a loop that only computes and prints is written a buffer at a time.
 
@@ -431,6 +432,10 @@ weir build -O examples/wc.weir -o wc && ./wc README.md
 
 Runtime objects are cached in `$XDG_CACHE_HOME/weir` (else `~/.cache/weir`, else `$TMPDIR/weir-<uid>`); scratch files go in `$TMPDIR`. Large `-O` builds also cache the program's objects there, compiling missing units in parallel within the process's CPU affinity. A change to an imported inline body invalidates its callers' units too. `-g`, `--tsan` and `--remarks` keep one module, as does `--emit-llvm`. `par` runs on OS threads (`WEIR_RT=--sequential-par` for the deterministic schedule).
 
+**macOS** (experimental): select LLVM's clang from conda-forge on Intel or Homebrew on Apple Silicon (README.md “macOS”). An Intel `weir` builds x86_64 executables, even under Rosetta; an Apple Silicon `weir` builds arm64 executables. The SDK comes from `SDKROOT` or `xcrun --sdk macosx --show-sdk-path`; the deployment target defaults to 13.0. With `-g`, look for the line tables in `<output>.dSYM` beside the executable.
+
+On macOS `--confine` is refused, not ignored. The host has no Linux read leases: `Dir::map` of a regular file returns `OperationNotSupported`; use `Dir::open`. Simulated mappings are unchanged.
+
 **The binary** is a plain program.
 It reads stdin through the root's `Stdin`, writes to stdout only what the program writes to `Stdout`, and writes the root `Stderr` to fd 2.
 It exits 0 for a value, `n` for `exit <n>`, 9 for a halt or an unwind (naming it on stderr: `halt "message"`, a panic's with ` at line:col` after it, in every build, `-g` or not) and 4 when the machine ended the run (a deadlock, a memory or threads limit).
@@ -439,7 +444,7 @@ A process started with SIGPIPE ignored (`trap '' PIPE`, a supervisor) is not end
 A failure no `try_write` answered ends a run that would exit 0 by SIGPIPE for a closed pipe, else as `halt "standard output: <error>"` (`standard error`), exit 9; a run ending otherwise keeps its status, and the runtime's own lines on a failing stderr are dropped (decision 14690).
 Two limits: a print loop into a device that keeps failing (a full disk, a closed pipe with SIGPIPE ignored) keeps running with its writes dropped until it ends, then exits 9; and a program started with fd 1 or 2 closed may have that descriptor taken by the next file it opens.
 A halt (the root `Process.abort`, a dynamic check's halt, out of memory) waits for no other thread: it writes what stdout buffers only when no other thread is printing, then its line in one write to fd 2, then `_exit`s, running no `atexit` handler; so it ends even while another thread is blocked writing, whose buffered output is lost as C's `abort` loses it (the root `Process`'s row is `{halt}`, which `realtime` admits; decision 5720).
-On a real backend `op_getrandom` calls getrandom(2).
+On a real backend `op_getrandom` draws from the operating system (`getrandom` on Linux).
 
 Every argument is the program's, `--` and `--report` included: `./prog ARGS` sees what `weir run f.weir -- ARGS` sees. The runtime's own flags come only from the environment variable `WEIR_RT`, e.g. `WEIR_RT='--report --dir /tmp:data' ./prog args`:
 
@@ -842,6 +847,10 @@ weir lsp   # started by the editor: see editors/nvim/, editors/vscode/, editors/
 | Variable | Read by | Effect |
 |---|---|---|
 | `WEIR_DEVICE=sim` | `weir run`, `weir explore`, `weir test`, a native binary | the simulated world instead of the host (below) |
+| `WEIR_DEVICE=uring`, `epoll` or `kqueue` | a native binary | select a real device explicitly. Linux defaults to io_uring with an epoll fallback; macOS uses kqueue. A backend from another OS is refused. |
+| `WEIR_CLANG` | `weir build`, `weir bind`, `weir test --native` | clang executable (default `clang` on `PATH`). Native builds require LLVM 23.1 or newer. |
+| `SDKROOT` | native builds on macOS | path to the macOS SDK (default: `xcrun`'s). |
+| `MACOSX_DEPLOYMENT_TARGET` | native builds on macOS | oldest macOS release targeted, as `major[.minor[.patch]]`. An invalid value or one below 13.0 fails the build with exit 7. |
 | `WEIR_CPU` | `weir run`, `weir explore`, `weir test`, a native binary | the features the root's `Cpu` answers present (systems.md §18.4): `all` (the default when unset), `none`, or any of `sse42`, `avx2`, `bmi2`, `avx512` separated by commas, each bringing those it includes (`avx2` brings `sse42`, `avx512` both); read once, so every path of a run takes one branch of a feature test, and a feature handler installed outside the set halts `the CPU lacks `Avx2``; any other name exits 2 before the run; a native binary masks its CPU's with it (`weir build`) |
 | `WEIR_RT` | a native binary | the runtime's flags (`weir build`) |
 | `WEIR_KEEP_ELIDED=1` | `weir build` | the reference build of the native differential: a `[p]` site whose check the checker's facts entail, which native code computes unchecked (core.md §1.3), keeps its check, and a failure halts `an entailed check failed` at the site instead of panicking; read once. A run of the native suites under it with no such halt shows no record was wrong |
@@ -853,8 +862,8 @@ weir lsp   # started by the editor: see editors/nvim/, editors/vscode/, editors/
 | `WEIR_COMMIT` | the build of weir itself | the commit `weir --version` names |
 
 `weir check` without `--explain` or `--format json`, `weir build`, `weir test` and checked runs and explorations keep a clean check in `$XDG_CACHE_HOME/weir` (`check-<key>`, the 1,024 most recently used). The same binary can reuse it without repeating the check. A build can use a run's check, including the types and proofs only native code reads. A check with std headers and a build with std bodies have separate keys. Errors and warnings are not cached.
-The key is the binary's GNU build id (the linker's hash of the executable), every text and package the load read by name, the load's options and `WEIR_HOME`, `XDG_CACHE_HOME`, `HOME` and `WEIR_SCHEMA_MUTANT`; a torn or stale entry is a miss.
-Nothing is kept under `WEIR_CHECK_CACHE=0`, under `WEIR_SCHEMA_REACH` (a mutation pass's recording, whose tests share one cache directory) unless the switch is named (`WEIR_CHECK_CACHE=1`, `WEIR_TEST_CACHE=1`: a test with a directory of its own), by a binary with no build id or none naming an interpreter (a static `weir`), or by one started through the dynamic loader (`ld.so ./weir`); a build with debug assertions runs the check on a hit too and stops if the two differ.
+The key includes the running binary's identity (GNU build id on Linux, Mach-O UUID on macOS), every text and package the load read by name, the load's options and `WEIR_HOME`, `XDG_CACHE_HOME`, `HOME` and `WEIR_SCHEMA_MUTANT`; a torn or stale entry is a miss.
+Nothing is kept under `WEIR_CHECK_CACHE=0`, under `WEIR_SCHEMA_REACH` (a mutation pass's recording, whose tests share one cache directory) unless the switch is named (`WEIR_CHECK_CACHE=1`, `WEIR_TEST_CACHE=1`: a test with a directory of its own), by a binary with no build id or UUID, or on Linux by a static `weir` or one started through the dynamic loader (`ld.so ./weir`); a build with debug assertions runs the check on a hit too and stops if the two differ.
 
 After a body edit a check can reuse individual clean function checks, including prelude functions, if the declarations, body and recorded dependencies still agree. A declaration edit can force a full check. The `units-` files hold candidates for the 128 most recently used declaration environments, not verdicts. Removing them loses only reuse.
 

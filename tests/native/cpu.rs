@@ -17,18 +17,41 @@ use weir::prelude::{CpuSet, Feature, IsaLevel};
 /// sets of x86-64-v3 but the bit manipulation (`Bmi2`'s), SSE4.2 and POPCNT included.
 const AVX2: &str = "\"target-features\"=\"+sse4.2,+popcnt,+avx2,+fma,+f16c,+movbe\"";
 
-/// The features this host has, as `WEIR_CPU` names them (`none` for none): what the runtime's
-/// `cpuid` and `xgetbv` detection finds, by `std`'s detection of the same instruction sets and
-/// register state, each feature its x86-64 level's whole set.
+/// XNU can enable ZMM on first use, after Rust's feature detector has read XCR0.
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+static MAC_AVX512: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+    let out = Command::new("/usr/sbin/sysctl")
+        .args([
+            "-n",
+            "hw.optional.avx512f",
+            "hw.optional.avx512cd",
+            "hw.optional.avx512dq",
+            "hw.optional.avx512bw",
+            "hw.optional.avx512vl",
+        ])
+        .output()
+        .expect("read Darwin CPU capabilities");
+    assert!(out.status.success(), "{out:?}");
+    String::from_utf8_lossy(&out.stdout)
+        .split_ascii_whitespace()
+        .eq(["1"; 5])
+});
+
+/// The host's features as `WEIR_CPU` names them, each feature its x86-64 level's whole set.
 pub(super) fn host_names() -> String {
-    let mut names: Vec<&str> = Vec::new();
+    #[cfg(not(target_arch = "x86_64"))]
+    let names: Vec<&str> = Vec::new();
     #[cfg(target_arch = "x86_64")]
-    {
+    let names = {
         use std::arch::is_x86_feature_detected as has;
+        let mut names = Vec::new();
         let sse42 =
             has!("sse3") && has!("ssse3") && has!("sse4.1") && has!("sse4.2") && has!("popcnt");
         let avx2 =
             sse42 && has!("avx") && has!("avx2") && has!("fma") && has!("f16c") && has!("movbe");
+        #[cfg(target_os = "macos")]
+        let avx512 = avx2 && *MAC_AVX512;
+        #[cfg(not(target_os = "macos"))]
         let avx512 = avx2
             && has!("avx512f")
             && has!("avx512cd")
@@ -46,7 +69,8 @@ pub(super) fn host_names() -> String {
                 names.push(name);
             }
         }
-    }
+        names
+    };
     if names.is_empty() {
         "none".into()
     } else {
@@ -220,6 +244,39 @@ fn a_feature_instance_chooses_its_instructions() {
     }
 }
 
+/// Codegen visits even the x86-only arms of the dispatch before optimization removes them.
+#[test]
+fn apple_silicon_accepts_every_dispatch_arm() {
+    let dir = Scratch::new("arm64-dispatch");
+    let ir = emit_ir_for(
+        include_str!("cpu_isa.w"),
+        Isa {
+            neon: true,
+            ..Isa::default()
+        },
+    );
+    let path = dir.join("dispatch.ll");
+    std::fs::write(&path, ir).unwrap();
+    let out = Command::new(native::clang())
+        .args([
+            "--target=arm64-apple-macos13",
+            "-Wno-override-module",
+            "-O0",
+        ])
+        .arg("-S")
+        .arg(path)
+        .args(["-o", "-"])
+        .output_within(TOOL_LIMIT)
+        .unwrap();
+    let diagnostic = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{diagnostic}");
+    assert!(
+        !diagnostic.contains("not a recognized feature"),
+        "{diagnostic}"
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("tbl.16b\t"));
+}
+
 /// An instance compiled with `Avx512` folds a `Cpu` query of it to `true`
 /// (`Isa::with_cpu_features`, then `Isa::cpu_features`): on the x86-64 baseline, `q`'s
 /// `cpu.avx512()` reads no runtime word, while `main`'s, compiled without it, does.
@@ -298,13 +355,15 @@ fn an_instance_holds_what_its_capabilities_hold() {
         String::from_utf8_lossy(&out.stderr)
     );
     let asm = String::from_utf8_lossy(&out.stdout);
-    let body = |sym: &str| -> String {
-        let (_, rest) = (asm.split_once(&format!("\n{sym}:")))
+    let body = |sym: &str| {
+        // Mach-O prefixes C symbols with `_` and need not emit ELF's `.Lfunc_end`.
+        let (_, rest) = asm
+            .split_once(&format!("\n{sym}:"))
+            .or_else(|| asm.split_once(&format!("\n_{sym}:")))
             .unwrap_or_else(|| panic!("no `{sym}` in:\n{asm}"));
-        rest.split(".Lfunc_end")
-            .next()
-            .unwrap_or_default()
-            .to_string()
+        rest.split_once("-- End function")
+            .unwrap_or_else(|| panic!("no end of `{sym}` in:\n{asm}"))
+            .0
     };
     let (wide, narrow) = (body(&wide), body(&narrow));
     assert!(
@@ -343,11 +402,15 @@ fn dispatch_runs_both_branches() {
         assert_eq!(outcome(&got, &out), "outcome: value 20", "{opts:?}");
 
         let bin = Bin::of(&avx512, opts);
-        // A host with AVX-512 is made to lack it.
-        let lacks = host.has(Feature::Avx512).then_some("avx2");
-        let (got, out) = run(&bin, lacks);
-        let want = "outcome: halt \"the CPU lacks `Avx512`\"";
-        assert_eq!(outcome(&got, &out), want, "{opts:?}");
+        let (got, out) = run(&bin, None);
+        let lacks = "outcome: halt \"the CPU lacks `Avx512`\"";
+        if host.has(Feature::Avx512) {
+            assert_eq!(outcome(&got, &out), "outcome: value 1", "{opts:?}");
+            let (got, out) = run(&bin, Some("avx2"));
+            assert_eq!(outcome(&got, &out), lacks, "{opts:?}");
+        } else {
+            assert_eq!(outcome(&got, &out), lacks, "{opts:?}");
+        }
 
         let bin = Bin::of(&avx2, opts);
         let (got, out) = run(&bin, Some("sse42"));

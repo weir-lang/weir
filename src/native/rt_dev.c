@@ -4,9 +4,21 @@
  * (its job queue, and each worker's list of posted completions, decision 4134) and LIST's (one
  * per descriptor number, `g_list_locks`). Out-of-memory in the device's own tables aborts; a
  * failing io_uring_enter aborts too, because a published SQE the kernel never consumed cannot be
- * reported safely. */
+ * reported safely.
+ *
+ * Linux has two backends, io_uring and epoll; macOS has one, kqueue, which runs the epoll backend's
+ * readiness engine (its fd wait lists, timer heap and file pool) behind `rd_open`, `rd_register`,
+ * `rd_wait` and `rd_event`, and wakes and cancels through a pipe where Linux has an eventfd
+ * (`wake_make`). Every errno the device answers is the host's. */
 #define _GNU_SOURCE
+#if defined(__APPLE__)
+#define _DARWIN_C_SOURCE
+#endif
 #include "rt_dev.h"
+
+#if !defined(__linux__) && !defined(__APPLE__)
+#error "rt_dev.c runs on Linux (io_uring, epoll) and macOS (kqueue)"
+#endif
 
 #include <arpa/inet.h>
 #include <assert.h>
@@ -14,11 +26,6 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
-#include <linux/audit.h>
-#include <linux/filter.h>
-#include <linux/io_uring.h>
-#include <linux/openat2.h>
-#include <linux/seccomp.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
@@ -28,19 +35,32 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/epoll.h>
-#include <sys/eventfd.h>
 #include <sys/mman.h>
-#include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/types.h>
+#include <time.h>
+#include <unistd.h>
+#if defined(__linux__)
+#include <linux/audit.h>
+#include <linux/filter.h>
+#include <linux/io_uring.h>
+#include <linux/openat2.h>
+#include <linux/seccomp.h>
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
+#include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <sys/sysmacros.h>
 #include <sys/vfs.h>
-#include <time.h>
-#include <unistd.h>
+#else
+#include <sys/event.h>
+#include <sys/mount.h>
+#include <sys/param.h>
+#include <sys/time.h>
+#endif
 
 #define URING_ENTRIES 1024u
 #define ENTRY_CHUNK 64
@@ -49,10 +69,26 @@
 #define CANCEL_TAG ((UINT64_C(1) << 63) | 2)
 #define EP_WAKE UINT64_MAX
 
-enum { BACKEND_NONE, BACKEND_URING, BACKEND_EPOLL };
+enum { BACKEND_NONE, BACKEND_URING, BACKEND_EPOLL, BACKEND_KQUEUE };
 
-/* Kinds of pending entry. K_STEP: an epoll-backend op waiting on an fd. K_TIMER: an epoll-backend
- * TIMEOUT, on its worker's deadline heap (no fd: a timer still runs when descriptors run out).
+/* The readiness engine's event bits (epoll's or kqueue's, `rd_event`): epoll's own numbers on
+ * Linux. IN and OUT are poll's on both, so a POLL's mask is waited on as it is. RD_BASE is what an
+ * fd's first registration asks for: on Linux both directions, edge-triggered, and the peer's
+ * shutdown; on macOS nothing more than its waiters ask, since a kqueue refuses a direction some
+ * descriptors lack (EVFILT_WRITE on a pipe's read end once its writer is gone). */
+#if defined(__linux__)
+enum { RD_IN = EPOLLIN, RD_OUT = EPOLLOUT, RD_ERR = EPOLLERR, RD_HUP = EPOLLHUP, RD_RDHUP = EPOLLRDHUP };
+#define RD_BASE ((uint32_t)(EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLET))
+#define RD_WAIT_CALL "epoll_wait"
+#else
+enum { RD_IN = POLLIN, RD_OUT = POLLOUT, RD_ERR = POLLERR, RD_HUP = POLLHUP, RD_RDHUP = 0x2000 };
+#define RD_BASE 0u
+#define RD_WAIT_CALL "kevent"
+#endif
+
+/* Kinds of pending entry. K_STEP: a readiness-backend op (epoll, kqueue) waiting on an fd. K_TIMER:
+ * a readiness-backend TIMEOUT, on its worker's deadline heap (no fd: a timer still runs when
+ * descriptors run out).
  * K_UCONNECT and K_UTIMEOUT: io_uring ops whose completion needs the entry (the socket, the
  * timespec the kernel still reads). Every other io_uring op needs no entry. */
 enum { K_STEP = 1, K_TIMER, K_UCONNECT, K_UTIMEOUT };
@@ -63,7 +99,7 @@ struct Entry {
   WeirDevOp op;
   int kind;
   int fd;               /* the fd the entry waits on; CONNECT: its socket */
-  uint32_t wait;        /* epoll events the entry waits for */
+  uint32_t wait;        /* RD_ events the entry waits for */
   int started;          /* CONNECT: socket made and connect issued */
   int linked;           /* on its fd's wait list */
   Entry *hnext;         /* key bucket chain */
@@ -76,19 +112,18 @@ struct Entry {
   uint32_t heap_at;     /* K_TIMER: index in the worker's timer heap */
 };
 
-/* An fd's registration on one worker's epoll set: edge-triggered and kept between ops, so an op on
- * a registered fd costs no epoll_ctl. `ready` is what the fd's edges have reported since an attempt
- * last found it missing (EAGAIN, or a short recv): a submit skips the attempt while what it needs is
- * missing, and waits for the next edge. */
+/* An fd's registration on one worker's epoll set or kqueue: edge-triggered and kept between ops, so
+ * an op on a registered fd costs no epoll_ctl or kevent. `ready` is what the fd's edges have
+ * reported since an attempt last found it missing (EAGAIN, or a short recv): a submit skips the
+ * attempt while what it needs is missing, and waits for the next edge. */
 typedef struct {
   Entry *head;    /* entries waiting on this fd */
-  uint32_t reg;   /* epoll events registered for this fd; 0: none */
+  uint32_t reg;   /* RD_ events registered for this fd; 0: none */
   uint32_t ready; /* events reported and not since found missing */
   uint32_t gen;   /* the fd's close generation when `reg` was registered */
 } Watch;
 
-#define EP_BASE (EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLET)
-
+#if defined(__linux__)
 typedef struct {
   int fd;
   uint8_t *sq_map, *cq_map;
@@ -102,6 +137,7 @@ typedef struct {
   uint32_t local_tail;
   uint32_t pending; /* published SQEs the kernel has not consumed yet */
 } Uring;
+#endif
 
 typedef struct Job Job;
 
@@ -109,9 +145,11 @@ typedef struct {
   int live;       /* the fields below that start nonzero are set: by the slot's first ensure() */
   int err;        /* setup failure kept for every later ensure(), positive errno; never exhaustion */
   int ready;
-  int efd;        /* wake eventfd: created by ensure() on first use; -1 before */
-  int epfd;       /* epoll backend */
+  int efd;        /* wake descriptor (`wake_make`): created by ensure() on first use; -1 before */
+  int epfd;       /* the readiness backend's epoll or kqueue instance */
+#if defined(__linux__)
   Uring u;        /* io_uring backend */
+#endif
   int wake_armed; /* io_uring: a READ on efd is in the ring */
   int woke;       /* a wake completed since the last reap returned */
   struct timespec deadline_ts; /* io_uring: the absolute IORING_OP_TIMEOUT a bounded reap armed */
@@ -131,8 +169,13 @@ typedef struct {
   /* completions, a ring buffer */
   WeirDevCqe *cq;
   uint32_t cq_cap, cq_head, cq_len;
+  /* the last wait's events, each read by `rd_event` */
+#if defined(__linux__)
   struct epoll_event ev[64];
-  /* epoll timers: a binary min-heap of K_TIMER entries by (due, seq) */
+#else
+  struct kevent ev[64];
+#endif
+  /* readiness timers: a binary min-heap of K_TIMER entries by (due, seq) */
   Entry **timers;
   uint32_t ntimers, timer_cap;
   uint64_t timer_seq;
@@ -315,13 +358,15 @@ static void wl_unlink(Worker *w, Entry *e) {
 enum { FDGEN_CHUNK = 4096, FDGEN_CHUNKS = 1 << 16 };
 static uint32_t *g_fdgen[FDGEN_CHUNKS];
 
-static uint32_t *fdgen_at(int fd) {
+/* The cell of `fd` in `table`, a table of FDGEN_CHUNKS chunks of FDGEN_CHUNK cells, each chunk
+ * made at its first use. */
+static uint32_t *fd_cell(uint32_t **table, int fd) {
   uint32_t c = (uint32_t)fd / FDGEN_CHUNK;
   if (c >= FDGEN_CHUNKS) fatal("fd past the generation table", 0);
-  uint32_t *p = __atomic_load_n(&g_fdgen[c], __ATOMIC_ACQUIRE);
+  uint32_t *p = __atomic_load_n(&table[c], __ATOMIC_ACQUIRE);
   if (!p) {
     uint32_t *fresh = xcalloc(FDGEN_CHUNK, sizeof *fresh);
-    if (__atomic_compare_exchange_n(&g_fdgen[c], &p, fresh, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+    if (__atomic_compare_exchange_n(&table[c], &p, fresh, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
       p = fresh;
     } else {
       free(fresh);
@@ -330,9 +375,195 @@ static uint32_t *fdgen_at(int fd) {
   return &p[(uint32_t)fd % FDGEN_CHUNK];
 }
 
+static uint32_t *fdgen_at(int fd) { return fd_cell(g_fdgen, fd); }
+
 static int dev_close(int fd) {
   __atomic_add_fetch(fdgen_at(fd), 1, __ATOMIC_ACQ_REL);
   return close(fd);
+}
+
+/* ---- wake descriptors ----
+ *
+ * A worker's wake (`weir_dev_wake`) and a `weir_dev_run_in` cancel request are each a descriptor
+ * that a post makes readable until it is drained, however many posts came: Linux's eventfd, whose
+ * counter holds them; on macOS, which has no eventfd, a pipe's read end, its write end kept (+ 1)
+ * in `g_wake_peer` under the read end's number, both non-blocking (a post to a full pipe finds it
+ * readable already). A cancel descriptor is never drained, so a request stays seen. */
+#if defined(__APPLE__)
+static uint32_t *g_wake_peer[FDGEN_CHUNKS];
+
+/* Makes `fd` close-on-exec and non-blocking, as Linux's SOCK_ and EFD_ flags do at its creation:
+ * `fd`, or -1 with errno and `fd` closed. */
+static int fd_own(int fd) {
+  if (fd < 0) return -1;
+  int fl = fcntl(fd, F_GETFL);
+  if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0 || fl < 0 || fcntl(fd, F_SETFL, fl | O_NONBLOCK) < 0) {
+    int err = errno;
+    close(fd);
+    errno = err;
+    return -1;
+  }
+  return fd;
+}
+#endif
+
+/* A new wake descriptor, or -errno. */
+static int wake_make(void) {
+#if defined(__linux__)
+  int fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+  return fd < 0 ? -errno : fd;
+#else
+  int p[2];
+  if (pipe(p) < 0) return -errno;
+  if (fd_own(p[0]) < 0) {
+    int err = errno;
+    close(p[1]);
+    return -err;
+  }
+  if (fd_own(p[1]) < 0) {
+    int err = errno;
+    close(p[0]);
+    return -err;
+  }
+  /* Published before the read end is handed out, so a poster reads it after. */
+  __atomic_store_n(fd_cell(g_wake_peer, p[0]), (uint32_t)p[1] + 1, __ATOMIC_RELEASE);
+  return p[0];
+#endif
+}
+
+/* Makes wake descriptor `fd` readable, from any thread. */
+static void wake_post(int fd) {
+#if defined(__linux__)
+  uint64_t one = 1;
+#else
+  uint8_t one = 1;
+  fd = (int)__atomic_load_n(fd_cell(g_wake_peer, fd), __ATOMIC_ACQUIRE) - 1;
+#endif
+  /* EAGAIN means readable already. EINTR would lose the one post allowed by the handshake. */
+  while (write(fd, &one, sizeof one) < 0 && errno == EINTR) {}
+}
+
+/* Takes every post off wake descriptor `fd`. */
+static void wake_drain(int fd) {
+#if defined(__linux__)
+  uint64_t junk;
+  (void)read(fd, &junk, sizeof junk);
+#else
+  uint8_t junk[64];
+  while (read(fd, junk, sizeof junk) == (ssize_t)sizeof junk) {
+  }
+#endif
+}
+
+/* Closes wake descriptor `fd`, which no thread posts to or waits on any more. */
+static void wake_close(int fd) {
+#if defined(__APPLE__)
+  uint32_t peer = __atomic_exchange_n(fd_cell(g_wake_peer, fd), 0, __ATOMIC_ACQ_REL);
+  if (peer) close((int)peer - 1);
+#endif
+  close(fd);
+}
+
+/* ---- the readiness backend's kernel: epoll on Linux, kqueue on macOS ---- */
+
+/* `ns` (positive) in milliseconds, rounded up so a wait never ends early, at most INT32_MAX. */
+static int ns_to_ms(int64_t ns) {
+  int64_t ms = ns / 1000000 + (ns % 1000000 != 0);
+  return ms > INT32_MAX ? INT32_MAX : (int)ms;
+}
+
+/* Makes the worker's epoll or kqueue instance with its wake descriptor registered, level-triggered:
+ * 0 or errno. */
+static int rd_open(Worker *w) {
+#if defined(__linux__)
+  w->epfd = epoll_create1(EPOLL_CLOEXEC);
+  if (w->epfd < 0) return errno;
+  struct epoll_event ee;
+  memset(&ee, 0, sizeof ee);
+  ee.events = EPOLLIN;
+  ee.data.u64 = EP_WAKE;
+  int bad = epoll_ctl(w->epfd, EPOLL_CTL_ADD, w->efd, &ee) < 0;
+#else
+  w->epfd = kqueue();
+  if (w->epfd < 0) return errno;
+  struct kevent k;
+  EV_SET(&k, (uintptr_t)w->efd, EVFILT_READ, EV_ADD, 0, 0, NULL);
+  int bad = fcntl(w->epfd, F_SETFD, FD_CLOEXEC) < 0 || kevent(w->epfd, &k, 1, NULL, 0, NULL) < 0;
+#endif
+  if (bad) {
+    int err = errno;
+    close(w->epfd);
+    w->epfd = -1;
+    return err;
+  }
+  return 0;
+}
+
+/* Registers `want` (a superset of `reg`, what the fd had registered; 0: nothing) for `fd`: 0 or
+ * errno. */
+static int rd_register(Worker *w, int fd, uint32_t reg, uint32_t want) {
+#if defined(__linux__)
+  struct epoll_event ee;
+  memset(&ee, 0, sizeof ee);
+  ee.events = want;
+  ee.data.u64 = (uint64_t)fd;
+  int op = reg == 0 ? EPOLL_CTL_ADD : EPOLL_CTL_MOD;
+  if (epoll_ctl(w->epfd, op, fd, &ee) < 0) {
+    /* Registered under a generation this worker never saw (a close that bypassed the device). */
+    if (op != EPOLL_CTL_ADD || errno != EEXIST || epoll_ctl(w->epfd, EPOLL_CTL_MOD, fd, &ee) < 0) return errno;
+  }
+  return 0;
+#else
+  /* Each direction its own filter, edge-triggered as EPOLLET (EV_CLEAR), added once a waiter needs
+   * it; adding one again only changes it. A receipt for each change reports its error. */
+  struct kevent k[2], got[2];
+  int n = 0;
+  uint32_t add = want & ~reg;
+  if (add & RD_IN) EV_SET(&k[n++], (uintptr_t)fd, EVFILT_READ, EV_ADD | EV_CLEAR | EV_RECEIPT, 0, 0, NULL);
+  if (add & RD_OUT) EV_SET(&k[n++], (uintptr_t)fd, EVFILT_WRITE, EV_ADD | EV_CLEAR | EV_RECEIPT, 0, 0, NULL);
+  if (n == 0) return 0;
+  struct timespec none = {0, 0};
+  int r = kevent(w->epfd, k, n, got, n, &none);
+  if (r < 0) return errno;
+  for (int i = 0; i < r; i++) {
+    if ((got[i].flags & EV_ERROR) && got[i].data != 0) return (int)got[i].data;
+  }
+  return 0;
+#endif
+}
+
+/* Waits up to `ns` nanoseconds (-1: no limit; 0: not at all) for events on the worker's instance:
+ * their count, each read by `rd_event`, or -1 and errno. */
+static int rd_wait(Worker *w, int64_t ns) {
+#if defined(__linux__)
+  return epoll_wait(w->epfd, w->ev, 64, ns < 0 ? -1 : ns == 0 ? 0 : ns_to_ms(ns));
+#else
+  /* A day at most a wait: the caller waits again until its deadline. */
+  const int64_t most = INT64_C(86400) * 1000000000;
+  struct timespec ts = ns_to_ts(ns < 0 || ns > most ? most : ns);
+  return kevent(w->epfd, NULL, 0, w->ev, 64, ns < 0 ? NULL : &ts);
+#endif
+}
+
+typedef struct {
+  uint64_t fd; /* EP_WAKE for the worker's wake */
+  uint32_t bits;
+  int error; /* a socket error delivered with the event rather than left for SO_ERROR */
+} ReadyEvent;
+
+static ReadyEvent rd_event(const Worker *w, int i) {
+#if defined(__linux__)
+  return (ReadyEvent){w->ev[i].data.u64, w->ev[i].events, 0};
+#else
+  const struct kevent *k = &w->ev[i];
+  int rd = k->filter == EVFILT_READ;
+  if (rd && (int)k->ident == w->efd) return (ReadyEvent){EP_WAKE, RD_IN, 0};
+  uint32_t ev = rd ? RD_IN : RD_OUT;
+  if (k->flags & EV_EOF) ev |= rd ? RD_RDHUP : RD_HUP;
+  int err = (k->flags & EV_ERROR) ? (int)k->data : (k->flags & EV_EOF) ? (int)k->fflags : 0;
+  if (err) ev |= RD_ERR;
+  return (ReadyEvent){k->ident, ev, err};
+#endif
 }
 
 /* Makes the fd's registration current: forgotten if the fd was closed since, then widened to what
@@ -345,19 +576,12 @@ static int watch_sync(Worker *w, int fd) {
     wt->reg = 0;
     wt->ready = 0;
   }
-  uint32_t want = EP_BASE;
+  uint32_t want = RD_BASE;
   for (Entry *e = wt->head; e; e = e->wnext) want |= e->wait;
   if ((want & ~wt->reg) == 0) return 0;
   want |= wt->reg;
-  struct epoll_event ee;
-  memset(&ee, 0, sizeof ee);
-  ee.events = want;
-  ee.data.u64 = (uint64_t)fd;
-  int op = wt->reg == 0 ? EPOLL_CTL_ADD : EPOLL_CTL_MOD;
-  if (epoll_ctl(w->epfd, op, fd, &ee) < 0) {
-    /* Registered under a generation this worker never saw (a close that bypassed the device). */
-    if (op != EPOLL_CTL_ADD || errno != EEXIST || epoll_ctl(w->epfd, EPOLL_CTL_MOD, fd, &ee) < 0) return errno;
-  }
+  int err = rd_register(w, fd, wt->reg, want);
+  if (err) return err;
   wt->reg = want;
   return 0;
 }
@@ -365,13 +589,14 @@ static int watch_sync(Worker *w, int fd) {
 /* Whether `need` is known missing on the fd: registered at its current generation, and no edge
  * reported it since an attempt last found it missing. A hang-up or an error, never cleared, answers
  * every later attempt (a recv after the peer's FIN reads 0 and raises no new edge), so it counts as
- * present: a peer that sends its last bytes and its FIN in one batch leaves `EPOLLIN` cleared by the
+ * present: a peer that sends its last bytes and its FIN in one batch leaves `RD_IN` cleared by the
  * short read that took the bytes. */
 static int watch_missing(Worker *w, int fd, uint32_t need) {
   if (fd < 0 || (uint32_t)fd >= w->wcap) return 0;
   Watch *wt = &w->watch[fd];
-  uint32_t any = need | (uint32_t)(EPOLLHUP | EPOLLERR) | (need & EPOLLIN ? (uint32_t)EPOLLRDHUP : 0);
-  return wt->reg != 0 && (wt->ready & any) == 0 && wt->gen == __atomic_load_n(fdgen_at(fd), __ATOMIC_ACQUIRE);
+  uint32_t any = need | (uint32_t)(RD_HUP | RD_ERR) | (need & RD_IN ? (uint32_t)RD_RDHUP : 0);
+  return (wt->reg & need) == need && wt->reg != 0 && (wt->ready & any) == 0 &&
+         wt->gen == __atomic_load_n(fdgen_at(fd), __ATOMIC_ACQUIRE);
 }
 
 /* What an attempt learned about the fd's readiness: EAGAIN found `e->wait` missing, and a recv that
@@ -380,7 +605,7 @@ static void watch_learn(Worker *w, const Entry *e, int r, int64_t val) {
   if (e->fd < 0 || (uint32_t)e->fd >= w->wcap) return;
   Watch *wt = &w->watch[e->fd];
   if (r == 0) wt->ready &= ~e->wait;
-  else if (r == 1 && e->op.op == WEIR_DEV_RECV && (uint64_t)val < e->op.len) wt->ready &= ~(uint32_t)EPOLLIN;
+  else if (r == 1 && e->op.op == WEIR_DEV_RECV && (uint64_t)val < e->op.len) wt->ready &= ~(uint32_t)RD_IN;
 }
 
 static void timer_remove(Worker *w, Entry *e);
@@ -396,19 +621,43 @@ static void retire(Worker *w, Entry *e) {
 
 /* ---- the operations, one non-blocking attempt each ---- */
 
+/* A TCP socket, non-blocking and close-on-exec; -1 and errno on failure. */
+static int dev_socket(void) {
+#if defined(__linux__)
+  return socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+#else
+  return fd_own(socket(AF_INET, SOCK_STREAM, 0));
+#endif
+}
+
+/* accept(2) on listener `fd`, the connection non-blocking and close-on-exec; -1 and errno. */
+static int dev_accept(int fd) {
+#if defined(__linux__)
+  return accept4(fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
+#else
+  return fd_own(accept(fd, NULL, NULL));
+#endif
+}
+
 static int conn_socket(Entry *e) {
-  int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+  int fd = dev_socket();
   if (fd < 0) return errno;
   e->fd = fd;
+  uint32_t ip = weir_dev_addr_ip(e->op.x);
+#if defined(__APPLE__)
+  /* Linux connects a destination of 0.0.0.0 to loopback (systems.md §11.5); BSD to the primary
+   * interface's address, where a loopback listener is not. */
+  if (ip == INADDR_ANY) ip = INADDR_LOOPBACK;
+#endif
   memset(&e->sa, 0, sizeof e->sa);
   e->sa.sin_family = AF_INET;
   e->sa.sin_port = htons(weir_dev_addr_port(e->op.x));
-  e->sa.sin_addr.s_addr = htonl(weir_dev_addr_ip(e->op.x));
+  e->sa.sin_addr.s_addr = htonl(ip);
   return 0;
 }
 
 static int listen_on(int64_t addr, int backlog) {
-  int s = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+  int s = dev_socket();
   if (s < 0) return -1;
   int one = 1;
   struct sockaddr_in a;
@@ -447,8 +696,8 @@ static int sock_name(int fd, int64_t peer, uint8_t *b, uint64_t cap) {
 }
 
 /* CLOSE, LISTEN, SHUTDOWN, SOCKNAME: never block (a CLOSE that must bring a file's data to the
- * device first runs on the file pool, `pooled`). SHUTDOWN is shutdown(2) as Linux answers it: 0
- * on a listener, which a read shutdown stops listening (systems.md §27.7). */
+ * device first runs on the file pool, `pooled`). A listener's shutdown is the host's: replacing
+ * its socket would silently drop other workers' pending accepts from their kernel queues. */
 static int sync_step(Entry *e, int64_t *val) {
   const WeirDevOp *op = &e->op;
   int r;
@@ -492,7 +741,14 @@ static int sync_step(Entry *e, int64_t *val) {
  * `openat2(RESOLVE_BENEATH)` on the whole path (one name first by `openat(O_NOFOLLOW)`,
  * `fs_open_name`), the entry ops on their last component (its trailing slash kept, so the kernel
  * checks it names a directory) after opening what leads to it with
- * `openat2(O_PATH | O_DIRECTORY, RESOLVE_BENEATH)`. */
+ * `openat2(O_PATH | O_DIRECTORY, RESOLVE_BENEATH)`.
+ *
+ * Darwin has no `openat2` (its `O_RESOLVE_BENEATH` is macOS 15's, and an older kernel ignores the
+ * bit): `fs_walk` resolves a path beneath its directory a component at a time, each an `openat`
+ * of one name with `O_NOFOLLOW` from the descriptor of the one before, reading each link it meets
+ * (`readlinkat` on that descriptor) into the rest of the path, so no lookup ever starts from a
+ * path the walk has not opened itself. A path of plain names opens in one `openat` with
+ * `O_NOFOLLOW_ANY`, which fails on any link and leaves the walk to it. */
 
 /* A path operand, copied with a NUL at `s[n]`, split at its last component: `s[0..start)` leads
  * to it, `s[start..end)` is it, and `end < n` when the path ends in `/`. */
@@ -522,6 +778,7 @@ static int fs_dots(const FsPath *p) {
   return (k == 1 && c[0] == '.') || (k == 2 && c[0] == '.' && c[1] == '.');
 }
 
+#if !defined(__APPLE__)
 /* openat2 of `path` beneath `dir`; the fd, or -1 with errno set. */
 static int fs_beneath(int dir, const char *path, int64_t flags, uint64_t mode) {
   struct open_how how;
@@ -535,6 +792,201 @@ static int fs_beneath(int dir, const char *path, int64_t flags, uint64_t mode) {
     if (errno != EINTR) return -1;
   }
 }
+#else
+/* The links one walk follows before ELOOP: Linux's (and the interpreter's `MAX_LINKS`), not
+ * Darwin's 32, so a path means the same on both. */
+#define FS_MAX_LINKS 40
+/* A walk's last step found a link it is to follow (`FsLast`). */
+#define FS_LINK (-1)
+
+/* A walk's last step on entry `name` of directory `pd`: 0 or the errno, or FS_LINK when `name`
+ * is a link the walk is to follow. `dir` when a `/` (or `/.`) followed the name, which must then
+ * be a directory and whose link is followed whatever the op. */
+typedef int (*FsLast)(int pd, const char *name, int dir, void *ctx);
+
+static int fs_is_link(int pd, const char *name) {
+  struct stat st;
+  return fstatat(pd, name, &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISLNK(st.st_mode);
+}
+
+/* Whether component `c` (`k` bytes) is `.`. */
+static int fs_is_dot(const char *c, size_t k) { return k == 1 && c[0] == '.'; }
+
+/* `path` resolved beneath `dir` as `openat2(RESOLVE_BENEATH)` resolves it, its last step `last`'s:
+ * `.` stays, `..` returns to the directory the walk came from and is EXDEV above `dir`, each link
+ * met is read and its target walked from the link's directory (an absolute target EXDEV, an empty
+ * one ENOENT, past FS_MAX_LINKS ELOOP), and a path that resolves to a directory itself (`.`,
+ * `d/..`) ends at that directory's `.`. Every directory it passes is held open until the walk
+ * ends, so `..` never looks a name up. 0 or the errno. */
+static int fs_walk(int dir, const char *path, FsLast last, void *ctx) {
+  size_t len = strlen(path), pos = 0, depth = 0, cap = 0;
+  char *b = xrealloc(NULL, len + 1);
+  memcpy(b, path, len + 1);
+  int *held = NULL;
+  int cur = dir, links = 0, err;
+  char t[PATH_MAX];
+  for (;;) {
+    while (pos < len && b[pos] == '/') pos++;
+    if (pos == len) {
+      err = last(cur, ".", 1, ctx);
+      break;
+    }
+    size_t e = pos;
+    while (e < len && b[e] != '/') e++;
+    if (fs_is_dot(b + pos, e - pos)) {
+      pos = e;
+      continue;
+    }
+    if (e - pos == 2 && b[pos] == '.' && b[pos + 1] == '.') {
+      if (depth == 0) {
+        err = EXDEV;
+        break;
+      }
+      close(held[--depth]);
+      cur = depth ? held[depth - 1] : dir;
+      pos = e;
+      continue;
+    }
+    /* Whether a component other than `.` follows this one. */
+    int more = 0;
+    for (size_t q = e; q < len && !more;) {
+      while (q < len && b[q] == '/') q++;
+      size_t r = q;
+      while (r < len && b[r] != '/') r++;
+      more = r > q && !fs_is_dot(b + q, r - q);
+      q = r;
+    }
+    char c = b[e];
+    b[e] = '\0';
+    int r;
+    if (more) {
+      int fd;
+      do fd = openat(cur, b + pos, O_SEARCH | O_NOFOLLOW | O_CLOEXEC);
+      while (fd < 0 && errno == EINTR);
+      if (fd >= 0) {
+        if (depth == cap) {
+          cap = cap ? 2 * cap : 8;
+          held = xrealloc(held, cap * sizeof *held);
+        }
+        held[depth++] = cur = fd;
+        b[e] = c;
+        pos = e;
+        continue;
+      }
+      r = errno;
+      if ((r == ELOOP || r == ENOTDIR) && fs_is_link(cur, b + pos)) r = FS_LINK;
+    } else {
+      r = last(cur, b + pos, e < len, ctx);
+    }
+    if (r != FS_LINK) {
+      err = r;
+      break;
+    }
+    ssize_t n = readlinkat(cur, b + pos, t, sizeof t);
+    b[e] = c;
+    if (++links > FS_MAX_LINKS) {
+      err = ELOOP;
+      break;
+    }
+    if (n < 0) {
+      /* No longer a link: the next round looks the name up again. */
+      if (errno == EINVAL) continue;
+      err = errno;
+      break;
+    }
+    if ((size_t)n == sizeof t) {
+      err = ENAMETOOLONG;
+      break;
+    }
+    if (n == 0) {
+      err = ENOENT;
+      break;
+    }
+    if (t[0] == '/') {
+      err = EXDEV;
+      break;
+    }
+    size_t rest = len - e;
+    char *nb = xrealloc(NULL, (size_t)n + rest + 1);
+    memcpy(nb, t, (size_t)n);
+    memcpy(nb + n, b + e, rest + 1);
+    free(b);
+    b = nb;
+    len = (size_t)n + rest;
+    pos = 0;
+  }
+  while (depth) close(held[--depth]);
+  free(held);
+  free(b);
+  return err;
+}
+
+/* Whether `path` is names only: no `.` or `..` component and no trailing `/`, so a walk of it
+ * meeting no link is one `openat` with `O_NOFOLLOW_ANY`. */
+static int fs_plain(const char *path) {
+  size_t len = strlen(path);
+  if (len == 0 || path[len - 1] == '/') return 0;
+  for (size_t pos = 0; pos < len;) {
+    while (pos < len && path[pos] == '/') pos++;
+    size_t e = pos;
+    while (e < len && path[e] != '/') e++;
+    if (fs_is_dot(path + pos, e - pos) || (e - pos == 2 && path[pos] == '.' && path[pos + 1] == '.'))
+      return 0;
+    pos = e;
+  }
+  return 1;
+}
+
+typedef struct {
+  int64_t flags;
+  uint64_t mode;
+  int fd;
+} FsOpenAt;
+
+/* `fs_beneath`'s last step: the name opened with `O_NOFOLLOW`, a link followed unless the caller
+ * asked for `O_NOFOLLOW` with no `/` after it. A `/` after the name asks for a directory: EISDIR
+ * under `O_CREAT`, as Linux answers. */
+static int fs_last_open(int pd, const char *name, int dir, void *ctx) {
+  FsOpenAt *o = ctx;
+  int fl = (int)o->flags;
+  if (dir) {
+    if (fl & O_CREAT) return EISDIR;
+    fl |= O_DIRECTORY;
+  }
+  int fd;
+  do fd = openat(pd, name, fl | O_NOFOLLOW, (mode_t)o->mode);
+  while (fd < 0 && errno == EINTR);
+  if (fd >= 0) {
+    o->fd = fd;
+    return 0;
+  }
+  int err = errno;
+  if ((err == ELOOP || err == ENOTDIR) && (dir || !(o->flags & O_NOFOLLOW)) && fs_is_link(pd, name))
+    return FS_LINK;
+  return err;
+}
+
+/* `path` opened beneath `dir` as `openat2(RESOLVE_BENEATH)` opens it (`fs_walk`); the fd, or -1
+ * with errno set. */
+static int fs_beneath(int dir, const char *path, int64_t flags, uint64_t mode) {
+#ifdef O_NOFOLLOW_ANY
+  if (fs_plain(path)) {
+    int fd;
+    do fd = openat(dir, path, (int)flags | O_NOFOLLOW_ANY, (mode_t)mode);
+    while (fd < 0 && errno == EINTR);
+    /* A path longer than Darwin's PATH_MAX can still be walked one name at a time. */
+    if (fd >= 0 || (errno != ELOOP && errno != ENOTDIR && errno != ENAMETOOLONG)) return fd;
+  }
+#endif
+  FsOpenAt o = {flags, mode, -1};
+  int err = fs_walk(dir, path, fs_last_open, &o);
+  if (err) {
+    errno = err;
+    return -1;
+  }
+  return o.fd;
+}
+#endif
 
 /* Whether `p` is one name, neither `.` nor `..`: no `/` in it, none after it. */
 static int fs_one_name(const FsPath *p) {
@@ -563,11 +1015,21 @@ static int fs_parent(int dir, FsPath *p, int *out, int *owned) {
     *out = dir;
     return 0;
   }
-  char c = p->s[p->start];
-  p->s[p->start] = '\0';
-  int fd = fs_beneath(dir, p->s, O_PATH | O_DIRECTORY | O_CLOEXEC, 0);
+#if !defined(__APPLE__)
+  size_t at = p->start;
+  int64_t flags = O_PATH | O_DIRECTORY | O_CLOEXEC;
+#else
+  /* Without its trailing `/`s, so a path of names takes `fs_beneath`'s one `openat`: O_SEARCH
+   * asks for a directory, a link to one followed, as the `/` would. */
+  size_t at = p->start;
+  while (p->s[at - 1] == '/') at--;
+  int64_t flags = O_SEARCH | O_CLOEXEC;
+#endif
+  char c = p->s[at];
+  p->s[at] = '\0';
+  int fd = fs_beneath(dir, p->s, flags, 0);
   int err = fd < 0 ? errno : 0;
-  p->s[p->start] = c;
+  p->s[at] = c;
   if (err) return err;
   *out = fd;
   *owned = 1;
@@ -575,6 +1037,9 @@ static int fs_parent(int dir, FsPath *p, int *out, int *owned) {
 }
 
 /* ---- MAP (R-Path clause 6, systems.md §11.14) ----
+ * Linux only: Darwin has no file lease, so a MAP open there is EOPNOTSUPP, as the interpreter's
+ * (`files::lease::take`), after the EISDIR of a directory.
+ *
  * A MAP open's descriptor holds a snapshot of its file's bytes: the file mapped read-only, under
  * a read lease the descriptor takes first. While the lease is held no process opens the file for
  * writing or truncates it: one that tries makes the kernel signal the holder (MAP_SIGNAL, its
@@ -594,6 +1059,7 @@ static int fs_parent(int dir, FsPath *p, int *out, int *owned) {
  * the handlers: a break during SETUP makes it BROKEN, which fails the open with EAGAIN; a handler
  * touches a slot only from SETUP or LEASED, and the close waits out a COPYING one, so the copy
  * never reads an unmapped range and no stale signal releases a reused descriptor's lease. */
+#if !defined(__APPLE__)
 enum { MAP_SLOTS = WEIR_DEV_MAP_SLOTS };
 
 /* A ThreadSanitizer build defers a signal until its thread leaves the interceptor it is in, so
@@ -1042,6 +1508,33 @@ int weir_dev_map_fault(void *addr) {
   }
   return 0;
 }
+#else
+static const uint8_t g_map_none[1];
+
+static int fs_map(int fd) {
+  struct stat st;
+  if (fstat(fd, &st) < 0) return errno;
+  return S_ISDIR(st.st_mode) ? EISDIR : EOPNOTSUPP;
+}
+
+static int map_close(int fd) {
+  (void)fd;
+  return 0;
+}
+
+size_t weir_dev_map_owed(void) { return 0; }
+
+const uint8_t *weir_dev_map_bytes(int64_t fd, uint64_t *len) {
+  (void)fd;
+  *len = 0;
+  return g_map_none;
+}
+
+int weir_dev_map_fault(void *addr) {
+  (void)addr;
+  return 0;
+}
+#endif
 
 static int fs_open(int dir, char *s, size_t n, int64_t flags, int64_t *val) {
   if (!weir_dev_open_flags_ok(flags)) return EINVAL;
@@ -1085,6 +1578,7 @@ static int fs_entry(int64_t op, int dir, char *s, size_t n) {
   if (err) return err;
   const char *name = p.s + p.start;
   int r;
+#if !defined(__APPLE__)
   if (op == WEIR_DEV_MKDIRAT) {
     r = mkdirat(pd, name, 0755);
   } else {
@@ -1092,6 +1586,30 @@ static int fs_entry(int64_t op, int dir, char *s, size_t n) {
     if (r < 0 && errno == EISDIR) r = unlinkat(pd, name, AT_REMOVEDIR);
   }
   err = r < 0 ? errno : 0;
+#else
+  /* The name without its trailing `/`s, which Darwin may follow as a link: Linux's answers kept by
+   * hand. MKDIRAT makes a directory either way; REMOVEAT of `name/` is a directory's removal
+   * (ENOTDIR for a link or a file, as Linux's unlink of `name/` answers), and of `name` an unlink
+   * whose EPERM (Darwin's for a directory) or EISDIR tries the directory's, the first errno kept
+   * when the entry is no directory. */
+  int slash = p.end < p.n;
+  p.s[p.end] = '\0';
+  if (op == WEIR_DEV_MKDIRAT) {
+    r = mkdirat(pd, name, 0755);
+    err = r < 0 ? errno : 0;
+  } else if (slash) {
+    r = unlinkat(pd, name, AT_REMOVEDIR);
+    err = r < 0 ? errno : 0;
+  } else {
+    r = unlinkat(pd, name, 0);
+    err = r < 0 ? errno : 0;
+    if (err == EPERM || err == EISDIR) {
+      r = unlinkat(pd, name, AT_REMOVEDIR);
+      if (r == 0) err = 0;
+      else if (errno != ENOTDIR) err = errno;
+    }
+  }
+#endif
   if (owned) close(pd);
   return err;
 }
@@ -1106,6 +1624,18 @@ static int fs_rename(int dir, char *from, size_t nf, char *to, size_t nt) {
   err = fs_parent(dir, &f, &fd, &fown);
   if (err) return err;
   err = fs_parent(dir, &t, &tdir, &town);
+#if defined(__APPLE__)
+  /* Both names without their trailing `/`s, which Darwin may follow as a link. Linux's answer to
+   * one: ENOTDIR unless the entry renamed is a directory (a link is not followed). */
+  if (!err && (f.end < f.n || t.end < t.n)) {
+    struct stat st;
+    f.s[f.end] = '\0';
+    if (fstatat(fd, f.s + f.start, &st, AT_SYMLINK_NOFOLLOW) < 0) err = errno;
+    else if (!S_ISDIR(st.st_mode)) err = ENOTDIR;
+  }
+  t.s[t.end] = '\0';
+  f.s[f.end] = '\0';
+#endif
   if (!err && renameat(fd, f.s + f.start, tdir, t.s + t.start) < 0) err = errno;
   if (town) close(tdir);
   if (fown) close(fd);
@@ -1141,6 +1671,7 @@ int weir_dev_list_kind(int dir, const char *name, unsigned char d_type) {
 static pthread_mutex_t g_list_locks[LIST_LOCKS] = {[0 ... LIST_LOCKS - 1] =
                                                        PTHREAD_MUTEX_INITIALIZER};
 
+#if !defined(__APPLE__)
 /* getdents64's record (`linux_dirent64`), each 8-byte aligned in the buffer: its kind byte just
  * before its name, so a record holds an entry as LIST writes it (kind, name, NUL). */
 typedef struct {
@@ -1156,13 +1687,16 @@ _Static_assert(offsetof(FsDirent, name) == 19, "linux_dirent64's layout");
  * getdents64 call takes a directory of a few hundred names. */
 #define LIST_CHUNK 32768
 
-/* The longest entry LIST writes: its kind byte, a name of NAME_MAX bytes and a NUL. A caller
- * whose buffer has less room than this left after the entries cannot tell the listing whole, and
- * calls again with a larger one (std/fs.weir `whole`). */
-#define LIST_ENTRY_MAX (NAME_MAX + 2)
+#endif
 
-/* A directory read and sorted (`fs_snapshot`): its getdents64 records, and the names in bytewise
- * order, each just after its kind byte. */
+/* std/fs.weir `whole` retries with less than one kind byte and Darwin's d_name left. */
+#define LIST_ENTRY_MAX 1025
+#if defined(__APPLE__)
+_Static_assert(sizeof(((struct dirent *)0)->d_name) + 1 <= LIST_ENTRY_MAX, "directory record size");
+#endif
+
+/* A directory read and sorted (`fs_snapshot`): its getdents64 records (on Darwin, its entries as
+ * LIST writes them), and the names in bytewise order, each just after its kind byte. */
 typedef struct {
   char *ents;
   char **names;
@@ -1195,6 +1729,7 @@ static void fs_snapshot_free(FsSnapshot *s) {
   *s = (FsSnapshot){0};
 }
 
+#if !defined(__APPLE__)
 /* Directory `fd` from its first entry to its end, as getdents64's records: `*out` (the caller
  * frees it, an error or not), `*len` bytes. 0 or the errno; a descriptor that is not a
  * directory ENOTDIR (getdents64's, after the rewind a socket refuses). The caller holds the
@@ -1247,9 +1782,67 @@ static int fs_snapshot(int fd, FsSnapshot *s) {
     s->names[s->nn++] = nm;
   }
   if (err) fs_snapshot_free(s);
-  else qsort(s->names, s->nn, sizeof *s->names, fs_name_cmp);
+  else if (s->nn > 1) qsort(s->names, s->nn, sizeof *s->names, fs_name_cmp);
   return err;
 }
+#else
+/* The whole directory read through `fd` from its start, `.` and `..` left out, sorted bytewise
+ * into `s` as LIST writes each entry (kind byte, name, NUL; `weir_dev_list_kind`); 0 or the
+ * errno, `s` freed on an error. Read by `readdir` through a duplicate of `fd`, which shares its
+ * offset: rewound first, ENOTDIR for a descriptor that is no directory (fdopendir's). An entry
+ * removed between the read and its `fstatat` is left out. */
+static int fs_snapshot(int fd, FsSnapshot *s) {
+  *s = (FsSnapshot){0};
+  if (lseek(fd, 0, SEEK_SET) < 0 && errno != ESPIPE) return errno;
+  int d = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+  if (d < 0) return errno;
+  DIR *dp = fdopendir(d);
+  if (!dp) {
+    int err = errno;
+    close(d);
+    return err;
+  }
+  size_t cap = 4096, used = 0, cn = 0;
+  char *b = xrealloc(NULL, cap);
+  int err = 0;
+  for (;;) {
+    errno = 0;
+    struct dirent *de = readdir(dp);
+    if (!de) {
+      err = errno;
+      break;
+    }
+    const char *nm = de->d_name;
+    if (nm[0] == '.' && (nm[1] == '\0' || (nm[1] == '.' && nm[2] == '\0'))) continue;
+    int kind = weir_dev_list_kind(fd, nm, de->d_type);
+    if (kind == 0) continue;
+    if (kind < 0) {
+      err = -kind;
+      break;
+    }
+    size_t k = strlen(nm);
+    while (cap - used < k + 2) {
+      cap *= 2;
+      b = xrealloc(b, cap);
+    }
+    if (s->nn == cn) {
+      cn = cn ? 2 * cn : 64;
+      s->names = xrealloc(s->names, cn * sizeof *s->names);
+    }
+    /* Its offset until the buffer stops moving. */
+    s->names[s->nn++] = (char *)(uintptr_t)(used + 1);
+    b[used] = (char)kind;
+    memcpy(b + used + 1, nm, k + 1);
+    used += k + 2;
+  }
+  closedir(dp);
+  s->ents = b;
+  for (size_t i = 0; i < s->nn; i++) s->names[i] = b + (uintptr_t)s->names[i];
+  if (err) fs_snapshot_free(s);
+  else if (s->nn > 1) qsort(s->names, s->nn, sizeof *s->names, fs_name_cmp);
+  return err;
+}
+#endif
 
 /* LIST: the entries of directory `fd` (`fs_snapshot`) from the `at`th, as many whole entries as
  * fit in `buf`, each its kind byte, its name and a NUL (systems.md §27.4); ERANGE when the first
@@ -1292,13 +1885,29 @@ static int fs_list(int fd, uint8_t *buf, uint64_t cap, uint64_t at, int64_t *val
   return err;
 }
 
+/* `fd`'s data brought to the device, as the interpreter's `sync_data`: fdatasync(2); on Darwin
+ * `F_FULLFSYNC` (Rust's `sync_data` there; `fsync` leaves it in the drive's cache), whose
+ * failure on a socket or a pipe is Linux's EINVAL. 0, or -1 with errno set. */
+static int fs_datasync(int fd) {
+#if !defined(__APPLE__)
+  return fdatasync(fd);
+#else
+  if (fcntl(fd, F_FULLFSYNC) == 0) return 0;
+  int err = errno;
+  struct stat st;
+  if (fstat(fd, &st) == 0 && (S_ISSOCK(st.st_mode) || S_ISFIFO(st.st_mode))) err = EINVAL;
+  errno = err;
+  return -1;
+#endif
+}
+
 /* CLOSE (decisions 4137, 4155, 4508), every descriptor's: under `sync` (a write through it that no
- * sync covers, rt.c's `fd_sync_take`) its data is brought to the device first (fdatasync), then it
- * is closed; the first error of the two. A close interrupted by a signal has still closed on
- * Linux, so EINTR is no error. */
+ * sync covers, rt.c's `fd_sync_take`) its data is brought to the device first (`fs_datasync`),
+ * then it is closed; the first error of the two. A close interrupted by a signal has still closed
+ * on Linux and Darwin, so EINTR is no error. */
 static int fs_close(int fd, int sync) {
   int err = map_close(fd);
-  if (sync && fdatasync(fd) < 0 && !err) err = errno;
+  if (sync && fs_datasync(fd) < 0 && !err) err = errno;
   if (dev_close(fd) < 0 && errno != EINTR && !err) err = errno;
   return err;
 }
@@ -1340,6 +1949,7 @@ static int fs_preopen(const char *name, size_t n, int64_t *val) {
   return ENOENT;
 }
 
+#if !defined(__APPLE__)
 /* The metadata record (systems.md §27.3, `WEIR_DEV_STAT_FIELDS`) of `st` into `b`: the statx mask
  * bits the record carries, and a birth time only where the file system keeps one. */
 static void fs_record(uint8_t *b, const struct statx *st) {
@@ -1413,6 +2023,131 @@ static int fs_readlink(int dir, char *s, size_t n, uint8_t *b, uint64_t cap, int
   if (!err) *val = r;
   return err;
 }
+#else
+/* Linux's `makedev` of Darwin's device number `d` (major its top 8 bits, minor its low 24), as
+ * the interpreter writes it: std/fs.weir's `dev` and `rdev` are Linux's encoding. */
+static uint64_t fs_linux_dev(dev_t d) {
+  uint64_t ma = (uint32_t)d >> 24, mi = (uint32_t)d & 0xffffff;
+  return (ma << 8) | ((mi & 0xffff00) << 12) | (mi & 0xff);
+}
+
+/* The metadata record (systems.md §27.3, `WEIR_DEV_STAT_FIELDS`) of `st` into `b`: every field,
+ * a birth time included (Darwin's `stat` always has one, as the interpreter's `created`). */
+static void fs_record(uint8_t *b, const struct stat *st) {
+  memset(b, 0, WEIR_DEV_STAT_LEN);
+#define PUT(f, v) weir_dev_put_le(b, WEIR_DEV_STAT_##f, WEIR_DEV_STAT_##f##_W, (uint64_t)(v))
+  PUT(MASK, WEIR_DEV_STAT_MASK_ALL);
+  PUT(MODE, st->st_mode);
+  PUT(NLINK, st->st_nlink);
+  PUT(UID, st->st_uid);
+  PUT(GID, st->st_gid);
+  PUT(BLKSIZE, st->st_blksize);
+  PUT(INO, st->st_ino);
+  PUT(SIZE, st->st_size);
+  PUT(BLOCKS, st->st_blocks);
+  PUT(DEV, fs_linux_dev(st->st_dev));
+  PUT(RDEV, fs_linux_dev(st->st_rdev));
+  PUT(ATIME_SEC, st->st_atimespec.tv_sec);
+  PUT(ATIME_NSEC, st->st_atimespec.tv_nsec);
+  PUT(MTIME_SEC, st->st_mtimespec.tv_sec);
+  PUT(MTIME_NSEC, st->st_mtimespec.tv_nsec);
+  PUT(CTIME_SEC, st->st_ctimespec.tv_sec);
+  PUT(CTIME_NSEC, st->st_ctimespec.tv_nsec);
+  PUT(BTIME_SEC, st->st_birthtimespec.tv_sec);
+  PUT(BTIME_NSEC, st->st_birthtimespec.tv_nsec);
+#undef PUT
+}
+
+/* FSTAT: the record of what `fd` names, a socket's included, into `b`; ERANGE when its `cap`
+ * bytes are short of it, once the call succeeded (the interpreter's order). */
+static int fs_stat(int fd, uint8_t *b, uint64_t cap) {
+  struct stat st;
+  if (fstat(fd, &st) < 0) return errno;
+  if (cap < WEIR_DEV_STAT_LEN) return ERANGE;
+  fs_record(b, &st);
+  return 0;
+}
+
+/* `p` resolved beneath `dir` with last step `last` (`fs_walk`): a path of names (`fs_plain`) by
+ * the directory leading to it (`fs_parent`) and its last name, unless that is a link to follow,
+ * which the walk resolves from the start. */
+static int fs_resolve(int dir, FsPath *p, FsLast last, void *ctx) {
+  if (fs_plain(p->s)) {
+    int pd, owned;
+    int err = fs_parent(dir, p, &pd, &owned);
+    if (err) return err;
+    err = last(pd, p->s + p->start, 0, ctx);
+    if (owned) close(pd);
+    if (err != FS_LINK) return err;
+  }
+  return fs_walk(dir, p->s, last, ctx);
+}
+
+typedef struct {
+  int follow;
+  struct stat st;
+} FsStatAt;
+
+/* STATAT's last step: the entry's own `fstatat`, its link followed under `follow` or a `/`, and
+ * ENOTDIR for anything but a directory under a `/`. */
+static int fs_last_stat(int pd, const char *name, int dir, void *ctx) {
+  FsStatAt *a = ctx;
+  if (fstatat(pd, name, &a->st, AT_SYMLINK_NOFOLLOW) < 0) return errno;
+  if (S_ISLNK(a->st.st_mode) && (a->follow || dir)) return FS_LINK;
+  if (dir && !S_ISDIR(a->st.st_mode)) return ENOTDIR;
+  return 0;
+}
+
+/* STATAT: `path` resolved beneath `dir` (`fs_resolve`), its last link followed unless `follow`
+ * is 0 (a trailing slash follows it as the interpreter's walk does), then its record. */
+static int fs_statat(int dir, char *s, size_t n, int64_t follow, uint8_t *b, uint64_t cap) {
+  FsPath p;
+  int err = fs_split(&p, s, n);
+  if (err) return err;
+  FsStatAt a = {.follow = follow != 0};
+  err = fs_resolve(dir, &p, fs_last_stat, &a);
+  if (err) return err;
+  if (cap < WEIR_DEV_STAT_LEN) return ERANGE;
+  fs_record(b, &a.st);
+  return 0;
+}
+
+typedef struct {
+  uint8_t *b;
+  uint64_t cap;
+  ssize_t n;
+} FsReadLink;
+
+/* READLINKAT's last step: the link read, EINVAL for an entry that is none (readlink(2)'s); under
+ * a `/` the link followed, and what it reaches never a link: EINVAL for a directory, ENOTDIR
+ * else. ERANGE when the target does not fit with a byte to spare (readlink(2) truncates silently,
+ * and refuses a buffer of 0 bytes with EINVAL, so a link is read into one byte then). */
+static int fs_last_readlink(int pd, const char *name, int dir, void *ctx) {
+  FsReadLink *a = ctx;
+  if (dir) {
+    struct stat st;
+    if (fstatat(pd, name, &st, AT_SYMLINK_NOFOLLOW) < 0) return errno;
+    if (S_ISLNK(st.st_mode)) return FS_LINK;
+    return S_ISDIR(st.st_mode) ? EINVAL : ENOTDIR;
+  }
+  char one;
+  a->n = readlinkat(pd, name, a->cap ? (char *)a->b : &one, a->cap ? (size_t)a->cap : 1);
+  if (a->n < 0) return errno;
+  return (uint64_t)a->n >= a->cap ? ERANGE : 0;
+}
+
+/* READLINKAT: `path` resolved beneath `dir` (`fs_resolve`), its last link read, not followed
+ * unless a `/` follows it; a `..` above `dir` is EXDEV, as everywhere. */
+static int fs_readlink(int dir, char *s, size_t n, uint8_t *b, uint64_t cap, int64_t *val) {
+  FsPath p;
+  int err = fs_split(&p, s, n);
+  if (err) return err;
+  FsReadLink a = {b, cap, 0};
+  err = fs_resolve(dir, &p, fs_last_readlink, &a);
+  if (!err) *val = a.n;
+  return err;
+}
+#endif
 
 /* SYMLINKAT: `path` beneath `dir` made a link to `target`, which is checked as a path is (NUL
  * EINVAL, empty ENOENT, absolute EXDEV) but never resolved. */
@@ -1425,14 +2160,43 @@ static int fs_symlink(int dir, char *target, size_t nt, char *s, size_t n) {
   int pd, owned;
   err = fs_parent(dir, &p, &pd, &owned);
   if (err) return err;
+#if defined(__APPLE__)
+  /* `name/`, which Darwin may follow as a link: Linux makes nothing, EEXIST for a name taken and
+   * ENOENT for a free one. */
+  if (p.end < p.n) {
+    struct stat st;
+    p.s[p.end] = '\0';
+    err = fstatat(pd, p.s + p.start, &st, AT_SYMLINK_NOFOLLOW) == 0 ? EEXIST : errno;
+  } else
+#endif
   if (symlinkat(target, pd, p.s + p.start) < 0) err = errno;
   if (owned) close(pd);
   return err;
 }
 
+/* Both the file pool and the blocking calls use the interpreter's positional_err order. */
+static ssize_t fs_at(const WeirDevOp *op) {
+  int fd = (int)op->fd;
+#if defined(__APPLE__)
+  if (op->len > (uint64_t)(INT64_MAX - op->x)) {
+    if (lseek(fd, 0, SEEK_CUR) >= 0) errno = EINVAL;
+    return -1;
+  }
+#endif
+  ssize_t n = op->op == WEIR_DEV_READ_AT ? pread(fd, op->buf, (size_t)op->len, (off_t)op->x)
+                                         : pwrite(fd, op->buf, (size_t)op->len, (off_t)op->x);
+#if defined(__APPLE__)
+  /* Darwin checks access before seekability on a pipe. Probe only on the error path. */
+  if (n < 0 && errno == EBADF) {
+    if (lseek(fd, 0, SEEK_CUR) >= 0 || errno != ESPIPE) errno = EBADF;
+  }
+#endif
+  return n;
+}
+
 /* A file op as its blocking call, its path operands copied NUL-terminated (at `buf[len]`,
- * `buf2[len2]`); also READ_AT and WRITE_AT, which the epoll backend runs on the pool. 1 done
- * (*val the result), -1 failed (*val the errno). */
+ * `buf2[len2]`); also READ_AT and WRITE_AT, which the epoll and kqueue backends run on the pool.
+ * 1 done (*val the result), -1 failed (*val the errno). */
 static int fs_run(const WeirDevOp *op, int64_t *val) {
   int fd = (int)op->fd;
   int err = 0;
@@ -1464,7 +2228,7 @@ static int fs_run(const WeirDevOp *op, int64_t *val) {
     err = fs_list(fd, (uint8_t *)op->buf, op->len, (uint64_t)op->x, val);
     break;
   case WEIR_DEV_SYNC:
-    if (fdatasync(fd) < 0) err = errno;
+    if (fs_datasync(fd) < 0) err = errno;
     break;
   case WEIR_DEV_STATAT:
     err = fs_statat(fd, (char *)op->buf, (size_t)op->len, op->x, (uint8_t *)op->buf2, op->len2);
@@ -1486,8 +2250,7 @@ static int fs_run(const WeirDevOp *op, int64_t *val) {
   case WEIR_DEV_READ_AT:
   case WEIR_DEV_WRITE_AT:
     for (;;) {
-      ssize_t r = op->op == WEIR_DEV_READ_AT ? pread(fd, op->buf, (size_t)op->len, (off_t)op->x)
-                                             : pwrite(fd, op->buf, (size_t)op->len, (off_t)op->x);
+      ssize_t r = fs_at(op);
       if (r >= 0) {
         *val = r;
         break;
@@ -1513,12 +2276,12 @@ static int fs_run(const WeirDevOp *op, int64_t *val) {
 }
 
 /* Whether `op` runs on the file pool: every file op, a CLOSE that brings a file's data to the
- * device first, and on epoll, which cannot wait on a regular file, READ_AT and WRITE_AT (decision
- * 4134). */
+ * device first, and on the readiness backends, whose wait on a regular file never blocks, READ_AT
+ * and WRITE_AT (decision 4134). Called once the worker is ready, so the backend is chosen. */
 static int pooled(const WeirDevOp *op) {
   if (weir_dev_file_op(op->op)) return 1;
   if (op->op == WEIR_DEV_CLOSE) return op->y != 0;
-  return backend() == BACKEND_EPOLL && (op->op == WEIR_DEV_READ_AT || op->op == WEIR_DEV_WRITE_AT);
+  return backend() != BACKEND_URING && (op->op == WEIR_DEV_READ_AT || op->op == WEIR_DEV_WRITE_AT);
 }
 
 /* ---- the file pool (decision 4134) ----
@@ -1669,7 +2432,7 @@ static int fs_run_here(const WeirDevOp *op, int64_t *val) {
   return fs_run(&c, val);
 }
 
-/* CONNECT: a non-blocking connect, then (after EPOLLOUT) SO_ERROR and getpeername. */
+/* CONNECT: a non-blocking connect, then (after RD_OUT) SO_ERROR and getpeername. */
 static int connect_step(Entry *e, int64_t *val) {
   if (!e->started) {
     int err = conn_socket(e);
@@ -1683,7 +2446,7 @@ static int connect_step(Entry *e, int64_t *val) {
       return 1;
     }
     if (errno == EINPROGRESS || errno == EINTR) {
-      e->wait = EPOLLOUT;
+      e->wait = RD_OUT;
       return 0;
     }
     *val = errno;
@@ -1702,7 +2465,7 @@ static int connect_step(Entry *e, int64_t *val) {
   socklen_t pl = sizeof peer;
   if (getpeername(e->fd, (struct sockaddr *)&peer, &pl) < 0) {
     if (errno == ENOTCONN) {
-      e->wait = EPOLLOUT;
+      e->wait = RD_OUT;
       return 0;
     }
     *val = errno;
@@ -1714,7 +2477,7 @@ static int connect_step(Entry *e, int64_t *val) {
 }
 
 /* One attempt at any op except TIMEOUT. Returns 1 done (*val the result), -1 failed (*val errno),
- * 0 would block (e->wait the epoll events to wait for, e->fd the fd). */
+ * 0 would block (e->wait the RD_ events to wait for, e->fd the fd). */
 static int step(Entry *e, int64_t *val) {
   const WeirDevOp *op = &e->op;
   int fd = (int)op->fd;
@@ -1724,23 +2487,20 @@ static int step(Entry *e, int64_t *val) {
     switch (op->op) {
     case WEIR_DEV_RECV:
       n = recv(fd, op->buf, (size_t)op->len, 0);
-      need = EPOLLIN;
+      need = RD_IN;
       break;
     case WEIR_DEV_SEND:
       n = send(fd, op->buf, (size_t)op->len, MSG_NOSIGNAL);
-      need = EPOLLOUT;
+      need = RD_OUT;
       break;
     case WEIR_DEV_READ_AT:
-      n = pread(fd, op->buf, (size_t)op->len, (off_t)op->x);
-      need = EPOLLIN;
-      break;
     case WEIR_DEV_WRITE_AT:
-      n = pwrite(fd, op->buf, (size_t)op->len, (off_t)op->x);
-      need = EPOLLOUT;
+      n = fs_at(op);
+      need = op->op == WEIR_DEV_READ_AT ? RD_IN : RD_OUT;
       break;
     case WEIR_DEV_ACCEPT:
-      n = accept4(fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
-      need = EPOLLIN;
+      n = dev_accept(fd);
+      need = RD_IN;
       break;
     case WEIR_DEV_POLL: {
       struct pollfd p = {.fd = fd, .events = (short)op->x};
@@ -1799,13 +2559,13 @@ static void complete_now(Worker *w, uint64_t key, const WeirDevOp *op) {
   cq_push(w, key, r == 1, val);
 }
 
-/* ---- epoll backend ---- */
+/* ---- the readiness backend: epoll on Linux, kqueue on macOS ---- */
 
 /* TIMEOUT. A timer is an entry on the worker's deadline heap, not a timerfd: under EMFILE a
  * timerfd_create fails, and a program that backs off when accept fails EMFILE would then never
- * wait. `ep_reap` bounds its epoll_wait by the earliest deadline and completes the timers due. */
+ * wait. `ep_reap` bounds its wait by the earliest deadline and completes the timers due. */
 
-/* NOW, and the epoll timers' clock. */
+/* NOW, and the readiness timers' clock. */
 int64_t weir_dev_now(void) {
   struct timespec t;
   clock_gettime(CLOCK_MONOTONIC, &t);
@@ -1825,9 +2585,18 @@ int64_t weir_dev_realtime(void) {
 
 /* GETRANDOM: glibc's getrandom(3), the getrandom(2) system call (through the vDSO where the
  * kernel and libc have it), flags 0: the urandom source, which blocks only until the kernel's pool
- * is first seeded. A call may fill less than asked (above 256 bytes, on a signal), so it loops. */
+ * is first seeded. A call may fill less than asked (above 256 bytes, on a signal), so it loops.
+ * macOS: getentropy(2), the kernel's generator, at most 256 bytes a call. */
 int weir_dev_getrandom(void *b, uint64_t len) {
   uint8_t *p = b;
+#if defined(__APPLE__)
+  while (len > 0) {
+    size_t n = len < 256 ? (size_t)len : 256;
+    if (getentropy(p, n) != 0) return errno;
+    p += n;
+    len -= n;
+  }
+#else
   while (len > 0) {
     ssize_t n = getrandom(p, len, 0);
     if (n < 0) {
@@ -1837,6 +2606,7 @@ int weir_dev_getrandom(void *b, uint64_t len) {
     p += n;
     len -= (uint64_t)n;
   }
+#endif
   return 0;
 }
 
@@ -1909,18 +2679,20 @@ static void ep_timers_fire(Worker *w) {
   }
 }
 
-/* epoll_wait's timeout for a blocking reap: until the earliest deadline, rounded up to the
- * millisecond so a timer never fires early; -1 (no limit) with no timer pending. */
-static int ep_wait_ms(Worker *w) {
-  if (w->ntimers == 0) return -1;
-  int64_t left = w->timers[0]->due - weir_dev_now();
-  if (left <= 0) return 0;
-  int64_t ms = left / 1000000 + (left % 1000000 != 0);
-  return ms > INT32_MAX ? INT32_MAX : (int)ms;
+/* A blocking reap's wait in nanoseconds: until the earliest deadline and until `until` (monotonic
+ * ns; INT64_MAX: none), 0 once either passed, -1 (no limit) with neither. `rd_wait` rounds it up,
+ * so a timer never fires early. */
+static int64_t ep_wait_ns(Worker *w, int64_t until) {
+  if (w->ntimers == 0 && until == INT64_MAX) return -1;
+  int64_t now = weir_dev_now();
+  int64_t left = INT64_MAX;
+  if (w->ntimers > 0) left = w->timers[0]->due - now;
+  if (until != INT64_MAX && until - now < left) left = until - now;
+  return left > 0 ? left : 0;
 }
 
-/* A close drops the fd's epoll registration, so entries waiting on it can never complete: they
- * fail ECANCELED first, then the close itself runs. */
+/* A close drops the fd's epoll or kqueue registration, so entries waiting on it can never
+ * complete: they fail ECANCELED first, then the close itself runs. */
 static void ep_close(Worker *w, uint64_t key, const WeirDevOp *op) {
   int fd = (int)op->fd;
   if (fd >= 0 && (uint32_t)fd < w->wcap) {
@@ -1937,7 +2709,7 @@ static void ep_close(Worker *w, uint64_t key, const WeirDevOp *op) {
   complete_now(w, key, op);
 }
 
-/* Whether the fd an epoll entry waits on is its own, to close when it ends unfinished: a
+/* Whether the fd a readiness entry waits on is its own, to close when it ends unfinished: a
  * CONNECT's socket. */
 static int owns_fd(const Entry *e) {
   return e->kind == K_STEP && e->op.op == WEIR_DEV_CONNECT;
@@ -1963,8 +2735,8 @@ static void ep_submit(Worker *w, uint64_t key, const WeirDevOp *op) {
   t.kind = K_STEP;
   t.fd = (int)op->fd;
   int64_t val = 0;
-  uint32_t need = op->op == WEIR_DEV_SEND                                ? (uint32_t)EPOLLOUT
-                  : op->op == WEIR_DEV_RECV || op->op == WEIR_DEV_ACCEPT ? (uint32_t)EPOLLIN
+  uint32_t need = op->op == WEIR_DEV_SEND                                ? (uint32_t)RD_OUT
+                  : op->op == WEIR_DEV_RECV || op->op == WEIR_DEV_ACCEPT ? (uint32_t)RD_IN
                                                                          : 0;
   int r;
   if (need && watch_missing(w, t.fd, need)) {
@@ -2019,17 +2791,27 @@ static void fail_watch(Worker *w, int fd, int err) {
 /* An edge for an fd nothing here waits on only records its readiness: the fd may be served by
  * another worker now (its task was stolen), which may close it at any time, so this worker makes no
  * call on it. Its registration here lapses with the close (`watch_sync` sees the generation). */
-static void ep_fd_event(Worker *w, int fd, uint32_t ev) {
-  if ((uint32_t)fd >= w->wcap) return;
+static void ep_fd_event(Worker *w, ReadyEvent event) {
+  if (event.fd >= w->wcap) return;
+  int fd = (int)event.fd;
+  uint32_t ev = event.bits;
   Watch *wt = &w->watch[fd];
   wt->ready |= ev;
   if (!wt->head) return;
   Entry *e = wt->head;
   while (e) {
     Entry *next = e->wnext;
-    if (ev & (e->wait | EPOLLERR | EPOLLHUP)) {
+    if (ev & (e->wait | RD_ERR | RD_HUP)) {
       int64_t val = 0;
-      int r = step(e, &val);
+      int r;
+      if (event.error && owns_fd(e)) {
+        /* CONNECT may never get another edge if the event consumed SO_ERROR. */
+        val = event.error;
+        dev_close(e->fd);
+        r = -1;
+      } else {
+        r = step(e, &val);
+      }
       watch_learn(w, e, r, val);
       if (r != 0) {
         uint64_t key = e->key;
@@ -2043,34 +2825,21 @@ static void ep_fd_event(Worker *w, int fd, uint32_t ev) {
   if (err) fail_watch(w, fd, err);
 }
 
-/* The milliseconds of an epoll_wait bounded by its timer heap and by `until` (monotonic ns;
- * INT64_MAX: none), rounded up so the wait never ends before either. */
-static int ep_wait_until_ms(Worker *w, int64_t until) {
-  int ms = ep_wait_ms(w);
-  if (until == INT64_MAX) return ms;
-  int64_t left = until - weir_dev_now();
-  if (left <= 0) return 0;
-  int64_t m = left / 1000000 + (left % 1000000 != 0);
-  int bound = m > INT32_MAX ? INT32_MAX : (int)m;
-  return ms < 0 || bound < ms ? bound : ms;
-}
-
 static int ep_reap(Worker *w, WeirDevCqe *out, int max, int64_t until) {
   pool_drain(w);
   int n = cq_drain(w, out, max);
   int woke = 0;
   for (;;) {
-    int timeout = (until && n == 0 && !woke) ? ep_wait_until_ms(w, until) : 0;
-    int nev = epoll_wait(w->epfd, w->ev, 64, timeout);
-    if (nev < 0 && errno != EINTR) fatal("epoll_wait", errno);
+    int64_t wait = (until && n == 0 && !woke) ? ep_wait_ns(w, until) : 0;
+    int nev = rd_wait(w, wait);
+    if (nev < 0 && errno != EINTR) fatal(RD_WAIT_CALL, errno);
     for (int i = 0; i < nev; i++) {
-      uint64_t d = w->ev[i].data.u64;
-      if (d == EP_WAKE) {
-        uint64_t junk;
-        (void)read(w->efd, &junk, sizeof junk);
+      ReadyEvent event = rd_event(w, i);
+      if (event.fd == EP_WAKE) {
+        wake_drain(w->efd);
         woke = 1;
       } else {
-        ep_fd_event(w, (int)d, w->ev[i].events);
+        ep_fd_event(w, event);
       }
     }
     ep_timers_fire(w);
@@ -2081,7 +2850,9 @@ static int ep_reap(Worker *w, WeirDevCqe *out, int max, int64_t until) {
   return n;
 }
 
-/* ---- io_uring backend ---- */
+/* ---- io_uring backend (Linux) ---- */
+
+#if defined(__linux__)
 
 static int uring_enter(Uring *u, unsigned to_submit, unsigned min_complete, unsigned flags) {
   for (;;) {
@@ -2429,6 +3200,7 @@ static int uring_reap(Worker *w, WeirDevCqe *out, int max, int64_t until) {
   w->woke = 0;
   return n;
 }
+#endif
 
 /* ---- per-worker setup, and the public interface ---- */
 
@@ -2445,9 +3217,9 @@ static int ensure_failed(Worker *w, int err) {
   return err;
 }
 
-/* Creates the worker's ring or epoll instance; called by the thread that first uses the worker.
- * The first worker to start chooses the backend unless WEIR_DEVICE forced one: io_uring, or
- * epoll for every worker when the kernel refuses io_uring. */
+/* Creates the worker's ring, epoll or kqueue instance; called by the thread that first uses the
+ * worker. On Linux the first worker to start chooses the backend unless WEIR_DEVICE forced one:
+ * io_uring, or epoll for every worker when the kernel refuses io_uring. macOS has kqueue alone. */
 static int ensure(Worker *w) {
   if (w->ready) return 0;
   if (!w->live) {
@@ -2456,16 +3228,20 @@ static int ensure(Worker *w) {
      * locks `posted_lock` only for a job the owner posts later. */
     w->efd = -1;
     w->epfd = -1;
+#if defined(__linux__)
     w->u.fd = -1;
+#endif
     pthread_mutex_init(&w->posted_lock, NULL);
     w->live = 1;
   }
   if (w->err) return w->err;
   if (w->efd < 0) {
-    w->efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-    if (w->efd < 0) return ensure_failed(w, errno);
+    int fd = wake_make();
+    if (fd < 0) return ensure_failed(w, -fd);
+    w->efd = fd;
   }
   int b = backend();
+#if defined(__linux__)
   int ring = 0;
   if (b != BACKEND_EPOLL) {
     int r = uring_setup(&w->u);
@@ -2483,19 +3259,10 @@ static int ensure(Worker *w) {
       __atomic_store_n(&g_ring_made, 1, __ATOMIC_RELEASE);
     }
   }
-  if (b == BACKEND_EPOLL) {
-    w->epfd = epoll_create1(EPOLL_CLOEXEC);
-    if (w->epfd < 0) return ensure_failed(w, errno);
-    struct epoll_event ee;
-    memset(&ee, 0, sizeof ee);
-    ee.events = EPOLLIN;
-    ee.data.u64 = EP_WAKE;
-    if (epoll_ctl(w->epfd, EPOLL_CTL_ADD, w->efd, &ee) < 0) {
-      int err = errno;
-      close(w->epfd);
-      w->epfd = -1;
-      return ensure_failed(w, err);
-    }
+#endif
+  if (b != BACKEND_URING) {
+    int err = rd_open(w);
+    if (err) return ensure_failed(w, err);
   }
   w->ready = 1;
   return 0;
@@ -2510,12 +3277,18 @@ int weir_dev_init(int nworkers) {
   if (g_workers) return -EALREADY;
   if (nworkers <= 0 || nworkers > WEIR_DEV_MAX_WORKERS) return -EINVAL;
   const char *force = getenv("WEIR_DEVICE");
+#if defined(__linux__)
   int want = BACKEND_NONE;
   if (force && *force) {
     if (strcmp(force, "uring") == 0) want = BACKEND_URING;
     else if (strcmp(force, "epoll") == 0) want = BACKEND_EPOLL;
     else return -EINVAL;
   }
+#else
+  /* kqueue, the one backend here; Linux's names are refused as any other. */
+  if (force && *force && strcmp(force, "kqueue") != 0) return -EINVAL;
+  int want = BACKEND_KQUEUE;
+#endif
   g_workers = g_table;
   g_nworkers = nworkers;
   g_backend = want;
@@ -2539,7 +3312,9 @@ void weir_dev_submit(int worker, uint64_t key, const WeirDevOp *op) {
     return;
   }
   if (pooled(op)) pool_post(w, worker, key, op);
+#if defined(__linux__)
   else if (backend() == BACKEND_URING) uring_submit(w, key, op);
+#endif
   else ep_submit(w, key, op);
 }
 
@@ -2550,21 +3325,26 @@ int weir_dev_reap(int worker, WeirDevCqe *out, int max, int wait) {
 int weir_dev_reap_until(int worker, WeirDevCqe *out, int max, int64_t until) {
   Worker *w = worker_of(worker);
   if (ensure(w)) return cq_drain(w, out, max);
-  return backend() == BACKEND_URING ? uring_reap(w, out, max, until) : ep_reap(w, out, max, until);
+#if defined(__linux__)
+  if (backend() == BACKEND_URING) return uring_reap(w, out, max, until);
+#endif
+  return ep_reap(w, out, max, until);
 }
 
 void weir_dev_cancel(int worker, uint64_t key) {
   Worker *w = worker_of(worker);
   if (!w->ready) return;
+#if defined(__linux__)
   if (backend() == BACKEND_URING) {
     uring_cancel(w, key);
     return;
   }
+#endif
   Entry *e = hash_find(w, key);
   if (e) ep_cancel(w, e);
 }
 
-/* One write per reap wait: the eventfd counter holds the wake until the owner reaps it. The flag is
+/* One write per reap wait: the wake descriptor holds the wake until the owner reaps it. The flag is
  * taken by exchange, so of several wakers one writes. A waker publishes what the owner should see
  * before it reads the flag (sequentially consistent), and the owner re-reads its conditions after
  * setting it (`weir_dev_sleep`): either the waker sees the flag and writes, or the owner sees what
@@ -2573,8 +3353,7 @@ void weir_dev_wake(int worker) {
   Worker *w = worker_of(worker);
   if (!__atomic_load_n(&w->sleeping, __ATOMIC_SEQ_CST)) return;
   if (!__atomic_exchange_n(&w->sleeping, 0, __ATOMIC_SEQ_CST)) return;
-  uint64_t one = 1;
-  (void)write(w->efd, &one, sizeof one);
+  wake_post(w->efd);
 }
 
 /* Marks worker `worker` as in or out of a reap wait. Only the owner calls it, around a reap. Under
@@ -2585,26 +3364,29 @@ void weir_dev_sleep(int worker, int on) {
 }
 
 /* Attaches worker `worker` to the calling thread, which then alone submits to and reaps from it:
- * creates the ring or epoll instance (the wake eventfd comes first, on first use), then drains it.
- * Returns 0, or -errno. */
+ * creates the ring, epoll or kqueue instance (the wake descriptor comes first, on first use), then
+ * drains the wake descriptor. Returns 0, or -errno. */
 int weir_dev_attach(int worker) {
   Worker *w = worker_of(worker);
   int err = ensure(w);
   if (err) return -err;
-  uint64_t junk;
-  (void)read(w->efd, &junk, sizeof junk);
+  wake_drain(w->efd);
   return 0;
 }
 
-/* Releases worker `worker`, whose owner has reaped every key on it: closes the ring or epoll
- * instance. The eventfd and the buffers stay for the next owner. */
+/* Releases worker `worker`, whose owner has reaped every key on it: closes the ring, epoll or
+ * kqueue instance (a kqueue's registrations go with it). The wake descriptor and the buffers stay
+ * for the next owner. */
 void weir_dev_detach(int worker) {
   Worker *w = worker_of(worker);
   assert(w->nent == 0 && w->cq_len == 0 && !w->posted_head);
   if (w->ready) {
+#if defined(__linux__)
     if (backend() == BACKEND_URING) {
       uring_close(&w->u);
-    } else {
+    } else
+#endif
+    {
       close(w->epfd);
       w->epfd = -1;
       if (w->wcap) memset(w->watch, 0, w->wcap * sizeof *w->watch);
@@ -2662,21 +3444,14 @@ int64_t weir_dev_run(const WeirDevOp *op, int64_t *val) {
   }
 }
 
-int weir_dev_cancel_fd(void) {
-  int fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-  return fd < 0 ? -errno : fd;
-}
+/* A wake descriptor (`wake_make`), never drained. */
+int weir_dev_cancel_fd(void) { return wake_make(); }
 
-/* The counter only grows, so the descriptor stays readable: every wait on it, past or future,
+/* Nothing drains a cancel descriptor, so it stays readable: every wait on it, past or future,
  * sees the request. */
-void weir_dev_cancel_fd_signal(int fd) {
-  uint64_t one = 1;
-  (void)write(fd, &one, sizeof one);
-}
+void weir_dev_cancel_fd_signal(int fd) { wake_post(fd); }
 
-void weir_dev_cancel_fd_close(int fd) {
-  close(fd);
-}
+void weir_dev_cancel_fd_close(int fd) { wake_close(fd); }
 
 int weir_dev_run_in(const WeirDevOp *op, int64_t *val, int cancel_fd) {
   int err = weir_dev_operand_err(op->op, op->x, op->y);
@@ -2687,15 +3462,20 @@ int weir_dev_run_in(const WeirDevOp *op, int64_t *val, int cancel_fd) {
   struct pollfd p[2] = {{.fd = -1}, {.fd = cancel_fd, .events = POLLIN}};
   if (op->op == WEIR_DEV_TIMEOUT) {
     /* The delay is waited on the cancel descriptor alone, against the monotonic clock. */
-    int64_t end = weir_dev_now() + (op->x > 0 ? op->x : 0);
+    int64_t now = weir_dev_now(), delay = op->x > 0 ? op->x : 0;
+    int64_t end = delay > INT64_MAX - now ? INT64_MAX : now + delay;
     for (;;) {
       int64_t left = end - weir_dev_now();
       if (left <= 0) {
         *val = 0;
         return 1;
       }
+#if defined(__linux__)
       struct timespec ts = ns_to_ts(left);
       int r = ppoll(&p[1], 1, &ts, NULL);
+#else
+      int r = poll(&p[1], 1, ns_to_ms(left)); /* rounded up: the clock is read again */
+#endif
       if (r > 0) return -1;
       if (r < 0 && errno != EINTR) {
         *val = errno;
@@ -2744,7 +3524,7 @@ int weir_dev_try(const WeirDevOp *op, int64_t *val) {
       n = send(fd, op->buf, (size_t)op->len, MSG_DONTWAIT | MSG_NOSIGNAL);
       break;
     case WEIR_DEV_ACCEPT:
-      n = accept4(fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC); /* every listener is non-blocking */
+      n = dev_accept(fd); /* every listener is non-blocking */
       break;
     default:
       *val = EINVAL;
@@ -2767,6 +3547,8 @@ const char *weir_dev_backend(void) {
     return "io_uring";
   case BACKEND_EPOLL:
     return "epoll";
+  case BACKEND_KQUEUE:
+    return "kqueue";
   default:
     return "none";
   }
@@ -2780,6 +3562,7 @@ const char *weir_dev_backend(void) {
 #define CONFINE_NET 1
 #define CONFINE_FILES 2
 
+#if defined(__linux__)
 /* Landlock's ABI spelled here, so a host whose <linux/landlock.h> is older (or missing) still
  * compiles the runtime: the syscall numbers are one in every architecture's table, and the kernel
  * reads `size` bytes of the ruleset, refusing nonzero bytes past the fields its ABI knows. */
@@ -2830,6 +3613,7 @@ static const char *confine_fail(const char *what, int err) {
 #define CONFINE_ARCH AUDIT_ARCH_X86_64
 #elif defined(__aarch64__)
 #define CONFINE_ARCH AUDIT_ARCH_AARCH64
+#endif
 #endif
 
 #ifdef CONFINE_ARCH
@@ -2967,7 +3751,11 @@ static int sc_install(int64_t held) {
 #endif
 
 const char *weir_dev_confine(int64_t held) {
-#ifndef CONFINE_ARCH
+#if defined(__APPLE__)
+  /* The driver refuses `--confine` for macOS too; this answers a binary built anyway. */
+  (void)held;
+  return "--confine: confinement is built on Linux's seccomp and Landlock, which macOS lacks";
+#elif !defined(CONFINE_ARCH)
   (void)held;
   return "--confine: the runtime's seccomp filter is built for x86_64 and aarch64 only";
 #else

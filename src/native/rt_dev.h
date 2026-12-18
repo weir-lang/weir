@@ -144,7 +144,7 @@ static inline void weir_dev_put_le(uint8_t *b, int at, int w, uint64_t v) {
  * lexically before any call. A record (STATAT, FSTAT, SOCKNAME) is written into a buffer shorter
  * than its length nowhere: ERANGE. Operands outside `weir_dev_operand_err`'s domain fail EINVAL
  * before the op acts.
- * Failure: ok=0, val=positive errno (ECANCELED = 125 for a cancelled op). */
+ * Failure: ok=0, val=positive host errno. rt.c translates it to the program's errno. */
 typedef struct {
   int64_t op;
   int64_t fd;
@@ -281,13 +281,13 @@ typedef struct {
 
 /* Keys with the top bit set are reserved. A key may be reused once its completion is reaped. */
 
-/* Reads WEIR_DEVICE: uring or epoll forces that backend. Otherwise the first worker to start
- * chooses io_uring, or epoll when io_uring is refused; no ring or epoll instance exists before a
- * thread needs one. Returns 0, or -errno. Worker indices are 0..nworkers-1. */
+/* Reads WEIR_DEVICE: kqueue on macOS; on Linux uring or epoll forces that backend, otherwise
+ * the first worker to start chooses io_uring, or epoll when io_uring is refused. No kernel
+ * queue exists before a thread needs one. Returns 0, or -errno. Worker indices are 0..nworkers-1. */
 int weir_dev_init(int nworkers);
 
 /* Attaches worker `worker` to the calling thread, which then alone submits to and reaps from it.
- * Creates the worker's wake eventfd on first use, and its ring or epoll instance. Returns 0, or
+ * Creates the worker's wake source and kernel queue on first use. Returns 0, or
  * -errno. An exhaustion error (weir_dev_exhausted) is not kept, so a later attach tries again;
  * the worker keeps any other error and returns it at every later attach (decision 576). */
 int weir_dev_attach(int worker);
@@ -327,7 +327,7 @@ void weir_dev_sleep(int worker, int on);
  * result or errno. */
 int64_t weir_dev_run(const WeirDevOp *op, int64_t *val);
 
-/* A cancel descriptor for `weir_dev_run_in` (an eventfd), or -errno. */
+/* A cancel descriptor for `weir_dev_run_in`, or -errno. */
 int weir_dev_cancel_fd(void);
 
 /* Requests the cancel of every `weir_dev_run_in` waiting, or to wait, on `fd`: it stays readable. */
@@ -352,7 +352,7 @@ int64_t weir_dev_now(void);
  * (systems.md §27.5), from any thread, with no worker. */
 int64_t weir_dev_realtime(void);
 
-/* GETRANDOM: fills all of `b` (`len` bytes) from getrandom(2) with flags 0, from any thread, with
+/* GETRANDOM: fills all of `b` (`len` bytes) from the OS random source, from any thread, with
  * no worker; EINTR and short reads retried. Returns 0, or the errno that ended it. */
 int weir_dev_getrandom(void *b, uint64_t len);
 

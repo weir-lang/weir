@@ -83,8 +83,8 @@ pub(super) fn host_stat(m: &std::fs::Metadata) -> Stat {
         ino: m.ino(),
         size: m.size(),
         blocks: m.blocks(),
-        dev: m.dev(),
-        rdev: m.rdev(),
+        dev: linux_dev(m.dev()),
+        rdev: linux_dev(m.rdev()),
         times: [
             at(m.atime(), m.atime_nsec()),
             at(m.mtime(), m.mtime_nsec()),
@@ -97,6 +97,16 @@ pub(super) fn host_stat(m: &std::fs::Metadata) -> Stat {
         } else {
             STAT_MASK_ALL & !0x800
         },
+    }
+}
+
+/// Host device number `d` in Linux's `makedev` encoding, which a Darwin host's `dev_t` is not.
+#[cfg(unix)]
+fn linux_dev(d: u64) -> u64 {
+    if cfg!(target_vendor = "apple") {
+        super::darwin::dev(d)
+    } else {
+        d
     }
 }
 

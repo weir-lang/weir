@@ -318,7 +318,42 @@ pub(crate) fn binary() -> Option<Vec<u8>> {
     build_id(&fs::File::open("/proc/self/exe").ok()?)
 }
 
-#[cfg(not(target_os = "linux"))]
+/// The loaded executable, not its path: an upgrade may already have replaced that path.
+#[cfg(target_os = "macos")]
+pub(crate) fn binary() -> Option<Vec<u8>> {
+    unsafe extern "C" {
+        fn _dyld_get_image_header(index: u32) -> *const [u32; 8];
+    }
+    // SAFETY: image zero is the main executable. Its mach_header_64 and load commands
+    // are mapped read-only in its first segment for the lifetime of the process.
+    let commands = unsafe {
+        let image = _dyld_get_image_header(0);
+        let header = image.as_ref()?;
+        if header[0] != 0xfeedfacf || header[3] != 2 {
+            return None;
+        }
+        std::slice::from_raw_parts(image.add(1).cast::<u8>(), header[5] as usize)
+    };
+    macho_uuid(commands).map(Vec::from)
+}
+
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn macho_uuid(mut commands: &[u8]) -> Option<&[u8; 16]> {
+    const LC_UUID: u32 = 0x1b;
+    while let Some(header) = commands.first_chunk::<8>() {
+        let (kind, size) = header.split_at(4);
+        let size = u32::from_le_bytes(size.try_into().ok()?) as usize;
+        let (command, rest) = commands.split_at_checked(size)?;
+        let body = command.get(8..)?;
+        if kind == LC_UUID.to_le_bytes() {
+            return body.try_into().ok();
+        }
+        commands = rest;
+    }
+    None
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(crate) fn binary() -> Option<Vec<u8>> {
     None
 }
@@ -326,7 +361,7 @@ pub(crate) fn binary() -> Option<Vec<u8>> {
 /// The GNU build id of ELF executable `f` (64-bit, little-endian; the linker's hash of its
 /// contents, which tells two builds apart however they were copied), when it has one and
 /// names an interpreter (`PT_INTERP`).
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", all(test, unix)))]
 fn build_id(f: &fs::File) -> Option<Vec<u8>> {
     use std::os::unix::fs::FileExt;
     /// Past this, a program header table or note segment is no linker's.
@@ -387,7 +422,16 @@ pub(crate) fn owner() -> Option<u32> {
     Some(fs::metadata("/proc/self").ok()?.uid())
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+pub(crate) fn owner() -> Option<u32> {
+    unsafe extern "C" {
+        fn geteuid() -> u32;
+    }
+    // SAFETY: Darwin's geteuid takes no arguments and returns a 32-bit uid_t.
+    Some(unsafe { geteuid() })
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(crate) fn owner() -> Option<u32> {
     None
 }
@@ -589,6 +633,26 @@ mod tests {
         assert_eq!(binary().map(|id| id.len()), Some(20));
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_running_image_identifies_its_cache() {
+        let tmp = Scratch::in_temp(SCRATCH).expect("scratch");
+        assert_eq!(owner(), tmp.owner());
+        assert_eq!(binary().map(|id| id.len()), Some(16));
+    }
+
+    #[test]
+    fn only_a_complete_mach_uuid_names_a_build() {
+        let mut cmds = vec![0x19, 0, 0, 0, 16, 0, 0, 0, 0x1b, 0, 0, 0, 24, 0, 0, 0];
+        assert_eq!(macho_uuid(&cmds), None);
+        cmds.extend_from_slice(&[0x1b, 0, 0, 0, 24, 0, 0, 0]);
+        cmds.extend_from_slice(b"0123456789abcdef");
+        assert_eq!(macho_uuid(&cmds), Some(b"0123456789abcdef"));
+        assert_eq!(macho_uuid(&cmds[..39]), None);
+        cmds[4] = 0;
+        assert_eq!(macho_uuid(&cmds), None);
+    }
+
     /// An ELF image of program headers `kinds` (`PT_NOTE` holding build id `id`).
     fn image(kinds: &[u32], id: &[u8; 4]) -> Vec<u8> {
         let mut b = vec![0u8; 64];
@@ -689,7 +753,7 @@ mod tests {
             made("weir-build-project", true),
             made("weir-rt-notes.txt", false),
             made("weir-rt_dev-backup", true),
-            made("weir-build-4242-0123456789ABCDEF", true),
+            made("weir-build-4242-FEDCBA9876543210", true),
             made("weir-build-4242-0123456789abcdef.txt", false),
             made("weir-build-4242-0123456789abcdef-old", true),
             made("weir-build-x-0123456789abcdef", true),
@@ -726,7 +790,7 @@ mod tests {
             p
         };
         let stale = made("std-0123456789abcdef");
-        let kept = [made("std-notes"), made("std-0123456789ABCDEF")];
+        let kept = [made("std-notes"), made("std-FEDCBA9876543210")];
         let fresh = dir.join("std-1111111111111111");
         fs::create_dir(&fresh).expect("mkdir");
         age(&fresh);

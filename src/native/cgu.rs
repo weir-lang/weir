@@ -300,7 +300,7 @@ pub(super) fn relink(
     let tmp = Scratch::in_temp("build")?;
     let dir = cache::cache_dir(tmp.owner())?;
     let mut cmd = Command::new(&clang.cmd);
-    cmd.args(flags(opts).iter().map(|f| f.as_ref()));
+    cmd.args(flags(clang, opts).iter().map(|f| f.as_ref()));
     let (units, []) = keys.as_chunks::<64>() else {
         return Ok(None);
     };
@@ -326,7 +326,7 @@ pub(super) fn relink(
 
 #[expect(
     clippy::disallowed_methods,
-    reason = "native builds require a Linux host"
+    reason = "native builds run on a Linux or macOS host, never the playground's engine"
 )]
 pub(super) fn compile(
     clang: &Clang,
@@ -336,7 +336,7 @@ pub(super) fn compile(
 ) -> Result<(String, Option<Vec<u8>>), BuildError> {
     let tmp = Scratch::in_temp("build")?;
     let dir = cache::cache_dir(tmp.owner())?;
-    let link_flags = flags(opts);
+    let link_flags = flags(clang, opts);
     let mut compile_flags = link_flags.clone();
     compile_flags.push("-falign-loops=64".into());
     let count = (ir.len() / UNIT_BYTES).min(MAX_UNITS);
