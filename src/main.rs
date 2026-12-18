@@ -1219,16 +1219,9 @@ fn parse_args(args: &[String]) -> Result<Invocation, String> {
             return Err("`--confine` and `--tsan` exclude each other: ThreadSanitizer's runtime is not vetted under the confinement's system call filter".into());
         }
         (_, Some(Command::Build { args, .. }))
-            if args.confine
-                && !cfg!(all(
-                    target_os = "linux",
-                    any(target_arch = "x86_64", target_arch = "aarch64")
-                )) =>
+            if args.confine && !weir::native::confine::SUPPORTED =>
         {
-            return Err(
-                "`--confine` builds for Linux on x86_64 and aarch64 only (seccomp and Landlock)"
-                    .into(),
-            );
+            return Err(weir::native::confine::UNSUPPORTED.into());
         }
         (_, Some(cmd)) => cmd,
         (other, None) => return Err(unknown_command(other)),

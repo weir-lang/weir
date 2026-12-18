@@ -52,6 +52,8 @@ Requirements:
 
 ### Apple Silicon
 
+The release tarball is not notarized. If macOS blocks the downloaded executable, build Weir from source with the Cargo command above.
+
 Install the Xcode Command Line Tools (`xcode-select --install`) for the SDK and linker. To build native programs, select upstream LLVM, not Apple's separately numbered clang:
 
 ```sh

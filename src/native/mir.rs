@@ -1339,7 +1339,10 @@ impl std::ops::BitOr for FnRoles {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RtTy {
     Void,
+    /// `uint8_t`.
     I8,
+    /// `int8_t`.
+    S8,
     I32,
     I64,
     Ptr,
@@ -1350,10 +1353,16 @@ pub enum RtTy {
 }
 
 impl RtTy {
-    /// The parameter as a declaration states it.
+    /// The parameter as a declaration states it. A narrow integer is extended to 32 bits by
+    /// the caller, as C's ABI asks on Apple's arm64 and clang's x86-64 (each C callee there
+    /// reads the whole register): LLVM extends each argument of a call to a declaration so
+    /// marked. A result is declared bare, so no caller assumes its upper bits: AArch64 Linux's
+    /// C leaves them unspecified.
     pub fn decl(self) -> &'static str {
         match self {
             RtTy::PtrNc => "ptr nocapture",
+            RtTy::I8 => "i8 zeroext",
+            RtTy::S8 => "i8 signext",
             t => t.ir(),
         }
     }
@@ -1362,7 +1371,7 @@ impl RtTy {
     pub fn ir(self) -> &'static str {
         match self {
             RtTy::Void => "void",
-            RtTy::I8 => "i8",
+            RtTy::I8 | RtTy::S8 => "i8",
             RtTy::I32 => "i32",
             RtTy::I64 => "i64",
             RtTy::Ptr | RtTy::PtrNc => "ptr",
@@ -1442,7 +1451,7 @@ rt_fns! {
     EnvProgram = "weir_rt_env_program" (Ptr, I64, Ptr) -> Void;
     /// The root `Stdin.read(b)` (line 0) or `Stdin.read_line(b)` (line 1): the buffer, its
     /// length, whether to stop after a `\n`, the result's (tag, value).
-    StdinRead = "weir_rt_stdin_read" (Ptr, I64, I8, Ptr) -> Void;
+    StdinRead = "weir_rt_stdin_read" (Ptr, I64, S8, Ptr) -> Void;
     OutUnit = "weir_rt_out_unit" () -> Void;
     OutInt = "weir_rt_out_int" (I64) -> Void;
     OutUint = "weir_rt_out_uint" (I64) -> Void;
@@ -1510,7 +1519,7 @@ rt_fns! {
     Stdout = "weir_rt_stdout" (Ptr, I64) -> Void;
     /// The root `Stdout.try_write(b)` (0) or `Stderr.try_write(b)` (1): the bytes, their length,
     /// which stream, the result's (tag, value).
-    StreamTry = "weir_rt_stream_try" (Ptr, I64, I8, Ptr) -> Void;
+    StreamTry = "weir_rt_stream_try" (Ptr, I64, S8, Ptr) -> Void;
     Coin = "weir_rt_coin" () -> I8;
     Choice = "weir_rt_choice" (I64) -> I64;
     /// `disk_unsynced[lb](who)`, `disk_settle[lb](who, how)` and `disk_lose[lb](f, how)` (`f`
@@ -2023,7 +2032,8 @@ mod tests {
                 _ if decl.contains('*') => RtTy::Ptr,
                 [t] if fn_ptrs.contains(t) => RtTy::Ptr,
                 ["void"] => RtTy::Void,
-                ["uint8_t" | "int8_t"] => RtTy::I8,
+                ["uint8_t"] => RtTy::I8,
+                ["int8_t"] => RtTy::S8,
                 ["int" | "int32_t" | "uint32_t"] => RtTy::I32,
                 ["int64_t" | "uint64_t" | "size_t"] => RtTy::I64,
                 t => panic!("`{decl}`: no width for `{}`", t.join(" ")),
@@ -2061,11 +2071,17 @@ mod tests {
             let (ret, rest) = def.unwrap_or_else(|| panic!("`{name}` is defined in C"));
             let params = match split(rest)[..] {
                 [p] if p.trim() == "void" => Vec::new(),
-                ref ps => ps.iter().map(|p| width(p, true).ir()).collect(),
+                ref ps => ps.iter().map(|p| width(p, true).decl()).collect(),
             };
             let (want_ret, want) = f.sig();
             assert_eq!(width(ret, false).ir(), want_ret.ir(), "`{name}`'s result");
-            let want: Vec<&str> = want.iter().map(|t| t.ir()).collect();
+            // A parameter's signedness too, which its extension follows (`RtTy::decl`).
+            let want: Vec<&str> = (want.iter())
+                .map(|t| match t {
+                    RtTy::PtrNc => RtTy::Ptr.decl(),
+                    t => t.decl(),
+                })
+                .collect();
             assert_eq!(params, want, "`{name}`'s parameters");
         }
     }

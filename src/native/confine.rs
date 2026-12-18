@@ -12,6 +12,17 @@ use std::fmt;
 
 use crate::syntax::DeviceOp;
 
+/// Whether this host's kernel has the confinement `weir_rt_confine` installs: seccomp and
+/// Landlock, on Linux for x86_64 and aarch64.
+pub const SUPPORTED: bool = cfg!(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+));
+
+/// Why `--confine` is refused where it is not [`SUPPORTED`].
+pub const UNSUPPORTED: &str =
+    "`--confine` builds for Linux on x86_64 and aarch64 only (seccomp and Landlock)";
+
 /// The classes of root authority a confined binary keeps; `Default` is none.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Authority {

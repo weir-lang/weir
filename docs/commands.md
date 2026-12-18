@@ -432,7 +432,7 @@ weir build -O examples/wc.weir -o wc && ./wc README.md
 
 Runtime objects are cached in `$XDG_CACHE_HOME/weir` (else `~/.cache/weir`, else `$TMPDIR/weir-<uid>`); scratch files go in `$TMPDIR`. Large `-O` builds also cache the program's objects there, compiling missing units in parallel within the process's CPU affinity. A change to an imported inline body invalidates its callers' units too. `-g`, `--tsan` and `--remarks` keep one module, as does `--emit-llvm`. `par` runs on OS threads (`WEIR_RT=--sequential-par` for the deterministic schedule).
 
-**Apple Silicon macOS** (experimental): set `WEIR_CLANG` to Homebrew LLVM's clang and `SDKROOT` to `xcrun --sdk macosx --show-sdk-path`'s output (README.md “Apple Silicon”). `--confine` is refused, not ignored. The host has no Linux read leases: `Dir::map` of a regular file returns `OperationNotSupported`; use `Dir::open`. Simulated mappings are unchanged.
+**Apple Silicon macOS** (experimental): select Homebrew LLVM's clang (README.md “Apple Silicon”). The SDK comes from `SDKROOT` or `xcrun --sdk macosx --show-sdk-path`; the deployment target defaults to 13.0. With `-g`, look for the line tables in `<output>.dSYM` beside the executable. `--confine` is refused, not ignored. The host has no Linux read leases: `Dir::map` of a regular file returns `OperationNotSupported`; use `Dir::open`. Simulated mappings are unchanged.
 
 **The binary** is a plain program.
 It reads stdin through the root's `Stdin`, writes to stdout only what the program writes to `Stdout`, and writes the root `Stderr` to fd 2.
@@ -846,6 +846,9 @@ weir lsp   # started by the editor: see editors/nvim/, editors/vscode/, editors/
 |---|---|---|
 | `WEIR_DEVICE=sim` | `weir run`, `weir explore`, `weir test`, a native binary | the simulated world instead of the host (below) |
 | `WEIR_DEVICE=uring`, `epoll` or `kqueue` | a native binary | select a real device explicitly. Linux defaults to io_uring with an epoll fallback; Apple Silicon macOS uses kqueue. A backend from another OS is refused. |
+| `WEIR_CLANG` | `weir build`, `weir bind`, `weir test --native` | clang executable (default `clang` on `PATH`). Native builds require LLVM 23.1 or newer. |
+| `SDKROOT` | native builds on macOS | path to the macOS SDK (default: `xcrun`'s). |
+| `MACOSX_DEPLOYMENT_TARGET` | native builds on macOS | oldest macOS release targeted, as `major[.minor[.patch]]`. An invalid value or one below 13.0 fails the build with exit 7. |
 | `WEIR_CPU` | `weir run`, `weir explore`, `weir test`, a native binary | the features the root's `Cpu` answers present (systems.md §18.4): `all` (the default when unset), `none`, or any of `sse42`, `avx2`, `bmi2`, `avx512` separated by commas, each bringing those it includes (`avx2` brings `sse42`, `avx512` both); read once, so every path of a run takes one branch of a feature test, and a feature handler installed outside the set halts `the CPU lacks `Avx2``; any other name exits 2 before the run; a native binary masks its CPU's with it (`weir build`) |
 | `WEIR_RT` | a native binary | the runtime's flags (`weir build`) |
 | `WEIR_KEEP_ELIDED=1` | `weir build` | the reference build of the native differential: a `[p]` site whose check the checker's facts entail, which native code computes unchecked (core.md §1.3), keeps its check, and a failure halts `an entailed check failed` at the site instead of panicking; read once. A run of the native suites under it with no such halt shows no record was wrong |

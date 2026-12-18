@@ -1,5 +1,6 @@
 //! Native backend for the Core W slice: Core W → MIR → step frames → LLVM IR → clang.
 
+mod apple;
 pub mod budget;
 mod cgu;
 pub mod confine;
@@ -319,12 +320,13 @@ impl Isa {
 pub fn target_isa(target: Target<'_>) -> Result<Isa, BuildError> {
     type Seen = Vec<((String, Vec<u8>, Vec<String>), Isa)>;
     static SEEN: Mutex<Seen> = Mutex::new(Vec::new());
-    let Clang { cmd, version } = Clang::usable()?;
-    let flags: Vec<String> = target_flags(target)
-        .into_iter()
-        .map(Cow::into_owned)
-        .collect();
-    let key = (cmd, version, flags);
+    let Clang {
+        cmd,
+        version,
+        mut platform,
+    } = Clang::usable()?;
+    platform.extend(target_flags(target).into_iter().map(Cow::into_owned));
+    let key = (cmd, version, platform);
     if let Some((_, isa)) =
         (SEEN.lock().unwrap_or_else(|e| e.into_inner()).iter()).find(|(k, _)| *k == key)
     {
@@ -663,6 +665,7 @@ pub(crate) struct Build<'a> {
 
 impl<'a> Build<'a> {
     pub(crate) fn new(opts: BuildOpts<'a>) -> Result<Self, BuildError> {
+        refuse_confine(opts)?;
         Ok(Self {
             opts,
             isa: target_isa(opts.target)?,
@@ -850,7 +853,17 @@ pub fn run_test(
 /// Compiles textual LLVM IR + the runtime (`rt.c`, `rt_dev.c`) into an executable at `out_path`;
 /// returns what clang wrote to stderr compiling the IR.
 pub fn compile_llvm(ir: &str, out_path: &Path, opts: BuildOpts<'_>) -> Result<String, BuildError> {
+    refuse_confine(opts)?;
     compile_with(&Clang::for_objects(opts.target)?, ir, out_path, opts)
+}
+
+/// `--confine` on a host whose kernel has no confinement the runtime installs (seccomp and
+/// Landlock: Linux on x86_64 and aarch64), refused before anything is compiled.
+fn refuse_confine(opts: BuildOpts<'_>) -> Result<(), BuildError> {
+    if opts.confine && !confine::SUPPORTED {
+        return Err(BuildError::CompileFailed(confine::UNSUPPORTED.into()));
+    }
+    Ok(())
 }
 
 fn compile_with(
@@ -862,9 +875,9 @@ fn compile_with(
     let tmp = Scratch::in_temp("build")?;
     let rt = runtime_objects(clang, opts, tmp.owner())?;
     let ll_path = tmp.write("prog.ll", ir.as_bytes())?;
+    let mut cmd = Command::new(&clang.cmd);
+    cmd.args(flags(clang, opts).iter().map(|f| f.as_ref()));
     let clang = clang.cmd.as_str();
-    let mut cmd = Command::new(clang);
-    cmd.args(flags(opts).iter().map(|f| f.as_ref()));
     if opts.opt == OptLevel::O2 {
         // The program's loops start on a 64-byte boundary, so the fetch windows a loop spans
         // follow from its own size, not from how much code the linker put before it: at clang's
@@ -896,32 +909,43 @@ fn link(
     opts: BuildOpts<'_>,
     out_path: &Path,
 ) -> Result<String, BuildError> {
-    // `frem`, `llvm.fma` and the rounding intrinsics may lower to libm calls, and the runtime
-    // makes none: `--as-needed` records libm only when something before it references one of its
-    // symbols, so a program with no such call loads no libm at start. GNU ld decides at `-lm`, so
-    // it comes after the `link` libraries (one of which may call libm), which keep the default
-    // `--no-as-needed`: each is recorded as the program names it.
-    cmd.arg("-Wl,--gc-sections")
-        .args(opts.libs.iter().map(|l| format!("-l{l}")))
-        .args(["-Wl,--as-needed", "-lm", "-Wl,--no-as-needed"])
-        .arg("-o")
-        .arg(out_path);
+    let libs = opts.libs.iter().map(|l| format!("-l{l}"));
+    if cfg!(target_os = "macos") {
+        // ld64's `-dead_strip` is `--gc-sections` for Mach-O, each function and object its own
+        // atom; `used` keeps a runtime function as `retain` does. libm is part of libSystem,
+        // which every binary loads, so the link names no `-lm`.
+        cmd.arg("-Wl,-dead_strip").args(libs);
+    } else {
+        // `frem`, `llvm.fma` and the rounding intrinsics may lower to libm calls, and the
+        // runtime makes none: `--as-needed` records libm only when something before it
+        // references one of its symbols, so a program with no such call loads no libm at
+        // start. GNU ld decides at `-lm`, so it comes after the `link` libraries (one of which
+        // may call libm), which keep the default `--no-as-needed`: each is recorded as the
+        // program names it.
+        cmd.arg("-Wl,--gc-sections").args(libs).args([
+            "-Wl,--as-needed",
+            "-lm",
+            "-Wl,--no-as-needed",
+        ]);
+    }
+    cmd.arg("-o").arg(out_path);
     let out = run_clang(clang, cmd)?;
     Ok(String::from_utf8_lossy(&out.stderr).into_owned())
 }
 
 /// Runs `clang -O2 -S -emit-llvm` on `ir` and returns the optimised LLVM IR text.
 pub fn optimise_llvm(ir: &str) -> Result<String, BuildError> {
-    let clang = Clang::usable()?.cmd;
+    let clang = Clang::usable()?;
     let tmp = Scratch::in_temp("opt")?;
     let ll_in = tmp.write("in.ll", ir.as_bytes())?;
     let ll_out = tmp.path().join("out.ll");
-    let mut cmd = Command::new(&clang);
-    cmd.args(["-O2", "-S", "-emit-llvm", "-Wno-override-module"])
+    let mut cmd = Command::new(&clang.cmd);
+    cmd.args(&clang.platform)
+        .args(["-O2", "-S", "-emit-llvm", "-Wno-override-module"])
         .arg(&ll_in)
         .arg("-o")
         .arg(&ll_out);
-    run_clang(&clang, &mut cmd)?;
+    run_clang(&clang.cmd, &mut cmd)?;
     std::fs::read_to_string(&ll_out).map_err(|e| io_err("cannot read", &ll_out, e).into())
 }
 
@@ -1003,11 +1027,23 @@ impl ClangVersion {
     }
 }
 
-/// A compiler `weir build` runs: on a Linux host, LLVM's clang at `MIN_CLANG` or newer.
+/// Whether `weir build` runs on this host: Linux (io_uring or epoll), and macOS on Apple
+/// silicon (kqueue).
+const HOST_BUILDS: bool = cfg!(any(
+    target_os = "linux",
+    all(target_os = "macos", target_arch = "aarch64")
+));
+
+/// A compiler `weir build` runs: on a Linux host or macOS on Apple silicon, LLVM's clang at
+/// `MIN_CLANG` or newer.
 struct Clang {
     cmd: String,
-    /// Its `--version` output, part of the cached runtime objects' key.
+    /// Its `--version` output, then on macOS the platform's key (`apple::Platform::key`): part
+    /// of every cached object's key.
     version: Vec<u8>,
+    /// What every compile and link passes for the host's platform beyond the build's options:
+    /// on macOS the SDK and the deployment target (`apple::Platform::flags`), else nothing.
+    platform: Vec<String>,
 }
 
 impl Clang {
@@ -1017,7 +1053,8 @@ impl Clang {
         let mut clang = Self::usable()?;
         if target.cpu == Some("native") {
             let mut cmd = Command::new(&clang.cmd);
-            cmd.args(target_flags(target).iter().map(|f| f.as_ref()))
+            cmd.args(&clang.platform)
+                .args(target_flags(target).iter().map(|f| f.as_ref()))
                 .args([
                     "-###",
                     "-ffile-compilation-dir=/",
@@ -1036,15 +1073,15 @@ impl Clang {
     }
     /// [`clang`], or why nothing can be built with it, before anything is compiled.
     fn usable() -> Result<Clang, BuildError> {
-        if !cfg!(target_os = "linux") {
+        if !HOST_BUILDS {
             return Err(BuildError::CompileFailed(
-                "weir build targets Linux only (io_uring/epoll runtime); check, run, explore, \
+                "weir build targets Linux and macOS on Apple silicon only; check, run, explore, \
                  test, fmt and lsp work here"
                     .into(),
             ));
         }
         let cmd = clang();
-        let version = clang_version(&cmd)?;
+        let mut version = clang_version(&cmd)?;
         let refusal = match ClangVersion::parse(&String::from_utf8_lossy(&version)) {
             Some(v) => v.refusal(&cmd),
             None => Some(format!(
@@ -1052,15 +1089,25 @@ impl Clang {
                  clang version; set WEIR_CLANG to a clang"
             )),
         };
-        match refusal {
-            Some(why) => Err(BuildError::ClangMissing(why)),
-            None => Ok(Clang { cmd, version }),
+        if let Some(why) = refusal {
+            return Err(BuildError::ClangMissing(why));
         }
+        let mut platform = Vec::new();
+        if cfg!(target_os = "macos") {
+            let p = apple::platform().map_err(BuildError::ClangMissing)?;
+            version.extend(p.key);
+            platform = p.flags;
+        }
+        Ok(Clang {
+            cmd,
+            version,
+            platform,
+        })
     }
 }
 
-/// The flags both the program and the runtime are compiled with.
-fn flags<'a>(opts: BuildOpts<'a>) -> Vec<Cow<'a, str>> {
+/// The flags both the program and the runtime are compiled and linked with by `clang`.
+fn flags<'a>(clang: &'a Clang, opts: BuildOpts<'a>) -> Vec<Cow<'a, str>> {
     let mut f: Vec<Cow<'a, str>> = vec![
         match opts.opt {
             OptLevel::O0 => "-O0",
@@ -1070,10 +1117,12 @@ fn flags<'a>(opts: BuildOpts<'a>) -> Vec<Cow<'a, str>> {
         "-pthread".into(),
         "-Wno-override-module".into(),
         // With the link's `--gc-sections`: the runtime's objects are linked whole, so without
-        // these every binary carried all of the runtime, used or not.
+        // these every binary carried all of the runtime, used or not. (Mach-O's atoms need
+        // neither, and clang accepts both there.)
         "-ffunction-sections".into(),
         "-fdata-sections".into(),
     ];
+    f.extend(clang.platform.iter().map(|p| Cow::Borrowed(p.as_str())));
     f.extend(target_flags(opts.target));
     if opts.debug == DebugInfo::LineTables {
         f.push("-gline-tables-only".into());
@@ -1116,11 +1165,12 @@ fn runtime_objects(
     owner: Option<u32>,
 ) -> Result<Vec<std::path::PathBuf>, BuildError> {
     const UNITS: [(&str, &str); 2] = [("rt", RT_C), ("rt_dev", RT_DEV_C)];
+    let flags = flags(clang, opts);
     let Clang {
         cmd: clang,
         version,
+        ..
     } = clang;
-    let flags = flags(opts);
     let mut h = DefaultHasher::new();
     (RT_C, RT_DEV_C, RT_DEV_H, &flags, clang, version).hash(&mut h);
     let key = format!("{:016x}", h.finish());
