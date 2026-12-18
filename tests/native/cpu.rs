@@ -21,10 +21,12 @@ const AVX2: &str = "\"target-features\"=\"+sse4.2,+popcnt,+avx2,+fma,+f16c,+movb
 /// `cpuid` and `xgetbv` detection finds, by `std`'s detection of the same instruction sets and
 /// register state, each feature its x86-64 level's whole set.
 pub(super) fn host_names() -> String {
-    let mut names: Vec<&str> = Vec::new();
+    #[cfg(not(target_arch = "x86_64"))]
+    let names: Vec<&str> = Vec::new();
     #[cfg(target_arch = "x86_64")]
-    {
+    let names = {
         use std::arch::is_x86_feature_detected as has;
+        let mut names = Vec::new();
         let sse42 =
             has!("sse3") && has!("ssse3") && has!("sse4.1") && has!("sse4.2") && has!("popcnt");
         let avx2 =
@@ -46,7 +48,8 @@ pub(super) fn host_names() -> String {
                 names.push(name);
             }
         }
-    }
+        names
+    };
     if names.is_empty() {
         "none".into()
     } else {
@@ -218,6 +221,32 @@ fn a_feature_instance_chooses_its_instructions() {
         assert!(wide.contains(chosen), "`{chosen}` in:\n{wide}");
         assert!(!plain.contains(chosen), "`{chosen}` in:\n{plain}");
     }
+}
+
+/// Codegen visits even the x86-only arms of the dispatch before optimization removes them.
+#[test]
+fn apple_silicon_accepts_every_dispatch_arm() {
+    let dir = Scratch::new("arm64-dispatch");
+    let ir = emit_ir_for(
+        include_str!("cpu_isa.w"),
+        Isa {
+            neon: true,
+            ..Isa::default()
+        },
+    );
+    let path = dir.join("dispatch.ll");
+    std::fs::write(&path, ir).unwrap();
+    let out = Command::new(native::clang())
+        .args(["--target=arm64-apple-macos13", "-Wno-override-module", "-O0"])
+        .arg("-S")
+        .arg(path)
+        .args(["-o", "-"])
+        .output_within(TOOL_LIMIT)
+        .unwrap();
+    let diagnostic = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{diagnostic}");
+    assert!(!diagnostic.contains("not a recognized feature"), "{diagnostic}");
+    assert!(String::from_utf8_lossy(&out.stdout).contains("tbl\t"));
 }
 
 /// An instance compiled with `Avx512` folds a `Cpu` query of it to `true`

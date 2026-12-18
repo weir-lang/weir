@@ -1051,6 +1051,10 @@ impl<'a> Emitter<'a> {
 
     /// The CPU features `f` is compiled with beyond the build's target (`MirFn::features`).
     fn extra_features(&self, f: &MirFn) -> u8 {
+        // Even unreachable x86 dispatch arms must select legal instructions at -O0 on arm64.
+        if self.isa.neon || cfg!(target_arch = "aarch64") {
+            return 0;
+        }
         f.features & !self.isa.cpu_features()
     }
 
@@ -1165,7 +1169,7 @@ impl<'a> Emitter<'a> {
 
     fn emit_fn(&mut self, b: &mut Body<'a>) {
         let f = b.f;
-        self.fn_isa = self.isa.with_cpu_features(f.features);
+        self.fn_isa = self.isa.with_cpu_features(self.extra_features(f));
         if f.step.is_none() {
             for p in &f.params {
                 let i = p.local.0 as usize;
