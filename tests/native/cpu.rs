@@ -17,9 +17,27 @@ use weir::prelude::{CpuSet, Feature, IsaLevel};
 /// sets of x86-64-v3 but the bit manipulation (`Bmi2`'s), SSE4.2 and POPCNT included.
 const AVX2: &str = "\"target-features\"=\"+sse4.2,+popcnt,+avx2,+fma,+f16c,+movbe\"";
 
-/// The features this host has, as `WEIR_CPU` names them (`none` for none): what the runtime's
-/// `cpuid` and `xgetbv` detection finds, by `std`'s detection of the same instruction sets and
-/// register state, each feature its x86-64 level's whole set.
+/// XNU can enable ZMM on first use, after Rust's feature detector has read XCR0.
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+static MAC_AVX512: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+    let out = Command::new("/usr/sbin/sysctl")
+        .args([
+            "-n",
+            "hw.optional.avx512f",
+            "hw.optional.avx512cd",
+            "hw.optional.avx512dq",
+            "hw.optional.avx512bw",
+            "hw.optional.avx512vl",
+        ])
+        .output()
+        .expect("read Darwin CPU capabilities");
+    assert!(out.status.success(), "{out:?}");
+    String::from_utf8_lossy(&out.stdout)
+        .split_ascii_whitespace()
+        .eq(["1"; 5])
+});
+
+/// The host's features as `WEIR_CPU` names them, each feature its x86-64 level's whole set.
 pub(super) fn host_names() -> String {
     #[cfg(not(target_arch = "x86_64"))]
     let names: Vec<&str> = Vec::new();
@@ -31,6 +49,9 @@ pub(super) fn host_names() -> String {
             has!("sse3") && has!("ssse3") && has!("sse4.1") && has!("sse4.2") && has!("popcnt");
         let avx2 =
             sse42 && has!("avx") && has!("avx2") && has!("fma") && has!("f16c") && has!("movbe");
+        #[cfg(target_os = "macos")]
+        let avx512 = avx2 && *MAC_AVX512;
+        #[cfg(not(target_os = "macos"))]
         let avx512 = avx2
             && has!("avx512f")
             && has!("avx512cd")
@@ -381,11 +402,15 @@ fn dispatch_runs_both_branches() {
         assert_eq!(outcome(&got, &out), "outcome: value 20", "{opts:?}");
 
         let bin = Bin::of(&avx512, opts);
-        // A host with AVX-512 is made to lack it.
-        let lacks = host.has(Feature::Avx512).then_some("avx2");
-        let (got, out) = run(&bin, lacks);
-        let want = "outcome: halt \"the CPU lacks `Avx512`\"";
-        assert_eq!(outcome(&got, &out), want, "{opts:?}");
+        let (got, out) = run(&bin, None);
+        let lacks = "outcome: halt \"the CPU lacks `Avx512`\"";
+        if host.has(Feature::Avx512) {
+            assert_eq!(outcome(&got, &out), "outcome: value 1", "{opts:?}");
+            let (got, out) = run(&bin, Some("avx2"));
+            assert_eq!(outcome(&got, &out), lacks, "{opts:?}");
+        } else {
+            assert_eq!(outcome(&got, &out), lacks, "{opts:?}");
+        }
 
         let bin = Bin::of(&avx2, opts);
         let (got, out) = run(&bin, Some("sse42"));
