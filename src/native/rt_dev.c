@@ -1783,7 +1783,7 @@ static int fs_snapshot(int fd, FsSnapshot *s) {
     s->names[s->nn++] = nm;
   }
   if (err) fs_snapshot_free(s);
-  else qsort(s->names, s->nn, sizeof *s->names, fs_name_cmp);
+  else if (s->nn > 1) qsort(s->names, s->nn, sizeof *s->names, fs_name_cmp);
   return err;
 }
 #else
@@ -1840,7 +1840,7 @@ static int fs_snapshot(int fd, FsSnapshot *s) {
   s->ents = b;
   for (size_t i = 0; i < s->nn; i++) s->names[i] = b + (uintptr_t)s->names[i];
   if (err) fs_snapshot_free(s);
-  else qsort(s->names, s->nn, sizeof *s->names, fs_name_cmp);
+  else if (s->nn > 1) qsort(s->names, s->nn, sizeof *s->names, fs_name_cmp);
   return err;
 }
 #endif

@@ -237,7 +237,11 @@ fn apple_silicon_accepts_every_dispatch_arm() {
     let path = dir.join("dispatch.ll");
     std::fs::write(&path, ir).unwrap();
     let out = Command::new(native::clang())
-        .args(["--target=arm64-apple-macos13", "-Wno-override-module", "-O0"])
+        .args([
+            "--target=arm64-apple-macos13",
+            "-Wno-override-module",
+            "-O0",
+        ])
         .arg("-S")
         .arg(path)
         .args(["-o", "-"])
@@ -245,8 +249,11 @@ fn apple_silicon_accepts_every_dispatch_arm() {
         .unwrap();
     let diagnostic = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{diagnostic}");
-    assert!(!diagnostic.contains("not a recognized feature"), "{diagnostic}");
-    assert!(String::from_utf8_lossy(&out.stdout).contains("tbl\t"));
+    assert!(
+        !diagnostic.contains("not a recognized feature"),
+        "{diagnostic}"
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("tbl.16b\t"));
 }
 
 /// An instance compiled with `Avx512` folds a `Cpu` query of it to `true`
