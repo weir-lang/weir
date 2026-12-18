@@ -753,7 +753,7 @@ mod tests {
             made("weir-build-project", true),
             made("weir-rt-notes.txt", false),
             made("weir-rt_dev-backup", true),
-            made("weir-build-4242-0123456789ABCDEF", true),
+            made("weir-build-4242-FEDCBA9876543210", true),
             made("weir-build-4242-0123456789abcdef.txt", false),
             made("weir-build-4242-0123456789abcdef-old", true),
             made("weir-build-x-0123456789abcdef", true),
@@ -790,7 +790,7 @@ mod tests {
             p
         };
         let stale = made("std-0123456789abcdef");
-        let kept = [made("std-notes"), made("std-0123456789ABCDEF")];
+        let kept = [made("std-notes"), made("std-FEDCBA9876543210")];
         let fresh = dir.join("std-1111111111111111");
         fs::create_dir(&fresh).expect("mkdir");
         age(&fresh);
