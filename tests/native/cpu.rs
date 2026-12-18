@@ -334,13 +334,15 @@ fn an_instance_holds_what_its_capabilities_hold() {
         String::from_utf8_lossy(&out.stderr)
     );
     let asm = String::from_utf8_lossy(&out.stdout);
-    let body = |sym: &str| -> String {
-        let (_, rest) = (asm.split_once(&format!("\n{sym}:")))
+    let body = |sym: &str| {
+        // Mach-O prefixes C symbols with `_` and need not emit ELF's `.Lfunc_end`.
+        let (_, rest) = asm
+            .split_once(&format!("\n{sym}:"))
+            .or_else(|| asm.split_once(&format!("\n_{sym}:")))
             .unwrap_or_else(|| panic!("no `{sym}` in:\n{asm}"));
-        rest.split(".Lfunc_end")
-            .next()
-            .unwrap_or_default()
-            .to_string()
+        rest.split_once("-- End function")
+            .unwrap_or_else(|| panic!("no end of `{sym}` in:\n{asm}"))
+            .0
     };
     let (wide, narrow) = (body(&wide), body(&narrow));
     assert!(

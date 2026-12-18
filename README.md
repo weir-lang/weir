@@ -54,11 +54,25 @@ Requirements:
 
 Choose `x86_64-apple-darwin` for Intel or `aarch64-apple-darwin` for Apple Silicon. `weir build` targets the architecture of the Weir executable. The release binaries are not notarized. If macOS blocks the downloaded executable, build Weir from source with the Cargo command above.
 
-Install the Xcode Command Line Tools (`xcode-select --install`) for the SDK and linker. To build native programs, select upstream LLVM, not Apple's separately numbered clang:
+Install the Xcode Command Line Tools (`xcode-select --install`) for the SDK and linker. For native builds use upstream LLVM, not Apple's separately numbered clang. Choose one installation:
+
+**Intel** — use [micromamba](https://mamba.readthedocs.io/en/latest/installation/micromamba-installation.html) for a prebuilt compiler from conda-forge. Homebrew would build LLVM from source.
+
+```sh
+micromamba create -y -p "$HOME/weir-llvm" -c conda-forge --override-channels 'clang-23>=23.1' 'llvm-tools=23'
+export WEIR_CLANG="$HOME/weir-llvm/bin/clang-23"
+```
+
+**Apple Silicon** — use Homebrew:
 
 ```sh
 brew install llvm
 export WEIR_CLANG="$(brew --prefix llvm)/bin/clang"
+```
+
+**Both** — select the SDK and try a native build:
+
+```sh
 export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
 "$WEIR_CLANG" --version   # LLVM 23.1 or newer
 weir build -O examples/hello.weir -o hello && ./hello

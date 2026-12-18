@@ -432,7 +432,7 @@ weir build -O examples/wc.weir -o wc && ./wc README.md
 
 Runtime objects are cached in `$XDG_CACHE_HOME/weir` (else `~/.cache/weir`, else `$TMPDIR/weir-<uid>`); scratch files go in `$TMPDIR`. Large `-O` builds also cache the program's objects there, compiling missing units in parallel within the process's CPU affinity. A change to an imported inline body invalidates its callers' units too. `-g`, `--tsan` and `--remarks` keep one module, as does `--emit-llvm`. `par` runs on OS threads (`WEIR_RT=--sequential-par` for the deterministic schedule).
 
-**macOS** (experimental): select Homebrew LLVM's clang (README.md “macOS”). An Intel `weir` builds x86_64 executables, even under Rosetta; an Apple Silicon `weir` builds arm64 executables. The SDK comes from `SDKROOT` or `xcrun --sdk macosx --show-sdk-path`; the deployment target defaults to 13.0. With `-g`, look for the line tables in `<output>.dSYM` beside the executable.
+**macOS** (experimental): select LLVM's clang from conda-forge on Intel or Homebrew on Apple Silicon (README.md “macOS”). An Intel `weir` builds x86_64 executables, even under Rosetta; an Apple Silicon `weir` builds arm64 executables. The SDK comes from `SDKROOT` or `xcrun --sdk macosx --show-sdk-path`; the deployment target defaults to 13.0. With `-g`, look for the line tables in `<output>.dSYM` beside the executable.
 
 On macOS `--confine` is refused, not ignored. The host has no Linux read leases: `Dir::map` of a regular file returns `OperationNotSupported`; use `Dir::open`. Simulated mappings are unchanged.
 
