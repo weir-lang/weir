@@ -6549,6 +6549,16 @@ fn completion_lists_a_package_again_after_an_open_save_or_close_over_the_protoco
         offered(&mut client, "xtra_draft"),
         imported("grid::draft", "xtra_draft")
     );
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("app", dir.join("alias")).expect("symlink");
+        client.open(&uri_of("alias/newdir/edit.weir"), &module("xtra_edit"));
+        assert_eq!(
+            offered(&mut client, "xtra_edit"),
+            imported("newdir::edit", "xtra_edit"),
+            "an unsaved module below a symlink and a directory not on disk"
+        );
+    }
     std::fs::create_dir_all(dir.join("app/inner")).expect("mkdir");
     write("app/inner/weir.pkg", "package inner\n");
     client.open(&uri_of("app/inner/fresh.weir"), &module("xtra_inner"));
