@@ -1,13 +1,17 @@
 name: Install clang
-description: clang from apt.llvm.org, with the sanitizer runtimes and LLVM's DWARF tools, as WEIR_CLANG for `weir build`.
+description: >-
+  LLVM's clang with the sanitizer runtimes and LLVM's DWARF tools, as WEIR_CLANG for `weir build`:
+  from apt.llvm.org on Linux, Homebrew's llvm on macOS (Apple's clang numbers its own releases and
+  is refused), with SDKROOT set to the Xcode SDK it links against.
 inputs:
   version:
-    description: LLVM major version; apt.llvm.org's 23 is a 23.1 release (23.1.8 on 2026-12-12), which `weir build` needs at least.
+    description: LLVM major version; apt.llvm.org's and Homebrew's 23 are 23.1 releases (23.1.8 and 23.1.7 on 2026-12-17), which `weir build` needs at least.
     default: "23"
 runs:
   using: composite
   steps:
-    - shell: bash
+    - if: runner.os == 'Linux'
+      shell: bash
       env:
         LLVM: ${{ inputs.version }}
       run: |
@@ -18,3 +22,26 @@ runs:
         sudo apt-get update -q
         sudo apt-get install -yq "clang-$LLVM" "libclang-rt-$LLVM-dev" "llvm-$LLVM"
         echo "WEIR_CLANG=clang-$LLVM" >> "$GITHUB_ENV"
+    # Homebrew's `llvm@N` is the versioned formula, or an alias of `llvm` while N is its current
+    # major. Keg-only: nothing lands on PATH, so `cc` (rustc's linker) stays Apple's. Its
+    # compiler-rt holds the sanitizer runtimes and `llvm-dwarfdump` sits beside the clang.
+    - if: runner.os == 'macOS'
+      shell: bash
+      env:
+        LLVM: ${{ inputs.version }}
+        HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
+      run: |
+        set -euo pipefail
+        brew install --quiet "llvm@$LLVM"
+        clang="$(brew --prefix "llvm@$LLVM")/bin/clang"
+        "$clang" --version
+        # A 23.0.0git trunk build is no 23.1 release.
+        version=$("$clang" --version | sed -n 's/^.*clang version \([0-9]*\)\.\([0-9]*\).*$/\1 \2/p' | head -n 1)
+        read -r major minor <<< "$version"
+        if [ "$major" != "$LLVM" ] || [ "$minor" -lt 1 ]; then
+          echo "::error::$clang is clang $major.$minor, not a $LLVM.1 release or newer"
+          exit 1
+        fi
+        echo "WEIR_CLANG=$clang" >> "$GITHUB_ENV"
+        echo "SDKROOT=$(xcrun --sdk macosx --show-sdk-path)" >> "$GITHUB_ENV"

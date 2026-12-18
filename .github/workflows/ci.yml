@@ -1,6 +1,7 @@
 # The repository's gates on GitHub (docs/process.md §8): `just quick`, fmt, clippy, the native
-# suite, the stable build and the type-check for macOS and Windows on every push and pull request,
-# and the Lean model in a job of its own. `just check` and `just deep` stay with the maintainers:
+# suite, the stable build, the portable suites and the native runtime on Apple Silicon macOS and
+# the type-check for Windows on every push and pull request, and the Lean model in a job of its
+# own. `just check` and `just deep` stay with the maintainers:
 # their sweeps, fixed mutant set, mutation testing and AFL smoke take a 32-thread host hours.
 name: CI
 
@@ -91,14 +92,49 @@ jobs:
       - name: cargo check on rust-version
         run: cargo "+$MSRV" check --all-targets --locked
 
+  # Apple Silicon (macos-latest is arm64), on stable as a user builds it: the suites of the
+  # portable commands (`check` and `run` over the corpus, the surface cases, the spec and the
+  # examples, `explore` from the CLI suite, `fmt`, `lsp`), then `weir build` on Homebrew's clang
+  # with the kqueue runtime (tests/macos.rs, tests/rt_dev.rs) and the cache's identity. The rest
+  # of tests/cli.rs reads Linux's /proc, perf counters and cgroups and stays with the Linux jobs.
+  # Each test step runs after a failed one, so one run shows every suite's result.
+  macos:
+    name: macOS arm64 (portable suites, native runtime)
+    runs-on: macos-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v7
+      - name: Toolchain (stable)
+        run: rustup toolchain install stable --profile minimal
+      - uses: ./.github/actions/clang
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the suites
+        id: build
+        run: >-
+          cargo +stable test --locked --profile gate --no-run --lib --test corpus --test surface
+          --test spec --test examples --test fmt --test lsp --test cli --test macos --test rt_dev
+      - name: check, run, fmt and lsp
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: >-
+          cargo +stable test --locked --profile gate --no-fail-fast --test corpus --test surface
+          --test spec --test examples --test fmt --test lsp
+      - name: explore
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: cargo +stable test --locked --profile gate --test cli -- explore
+      - name: native and runtime
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: cargo +stable test --locked --profile gate --no-fail-fast --test macos --test rt_dev
+      - name: cache identity and host file operations
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          cargo +stable test --locked --profile gate --lib -- cache::tests:: interp::files::
+
   portable:
     name: type-check ${{ matrix.target }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - target: aarch64-apple-darwin
-            runner: macos-latest
           # Cross-checked from Linux: the crate has no dependency and no build script, so the
           # target's std is all it needs.
           - target: x86_64-pc-windows-gnu
@@ -111,7 +147,7 @@ jobs:
           rustup toolchain install stable --profile minimal
           rustup target add --toolchain stable ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
-      # No test run: only Linux runs the suites (README.md "Install").
+      # No test run: Windows has no runtime for `weir build` (README.md "Install").
       - run: cargo +stable check --locked --target ${{ matrix.target }}
 
   model:

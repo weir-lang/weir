@@ -35,7 +35,7 @@ This repository holds the whole language: the checker, a reference interpreter w
 
 ## Install
 
-From source; tagged releases also attach Linux binaries for x86_64 and aarch64 (glibc 2.34 or newer) and an experimental Apple Silicon binary (`aarch64-apple-darwin`).
+From source; tagged releases also attach Linux binaries for x86_64 and aarch64 (glibc 2.34 or newer) and an experimental Apple Silicon binary (`aarch64-apple-darwin`, macOS 13 or newer).
 
 ```sh
 git clone https://github.com/weir-lang/weir && cd weir
