@@ -7449,6 +7449,40 @@ fn emit_llvm_carries_the_sanitizer_and_debug_locations() {
     assert!(dbg.contains("!dbg"), "{dbg}");
 }
 
+/// Off Linux on x86_64 and aarch64 the runtime installs no confinement, so `weir build --confine`
+/// is refused before anything compiles rather than linking a binary that runs unconfined.
+#[cfg(not(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)))]
+#[test]
+fn build_confine_is_refused_where_nothing_confines() {
+    let (code, _, err) = run(
+        "confine.w",
+        "fn main() -> Int { 0 }\n",
+        &["build", "--confine"],
+    );
+    assert_ne!(code, 0, "{err}");
+    assert!(err.contains(weir::native::confine::UNSUPPORTED), "{err}");
+}
+
+/// clang is handed `-gline-tables-only` for `weir build -g` alone: its binary carries a
+/// `.debug_line` section, a plain or `-O` build's none.
+#[test]
+fn build_g_alone_links_line_tables() {
+    let dir = Scratch::new("cli-line-tables");
+    std::fs::write(dir.join("m.w"), "fn main() -> Int { 0 }\n").expect("write m.w");
+    for (flag, lines) in [(None, false), (Some("-g"), true), (Some("-O"), false)] {
+        let mut args = vec!["build", "m.w", "-o", "m"];
+        args.extend(flag);
+        let (code, _, err) = weir_in(dir.path(), &args);
+        assert_eq!(code, 0, "{flag:?}: {err}");
+        let bin = std::fs::read(dir.join("m")).expect("read m");
+        let has = bin.windows(11).any(|w| w == b".debug_line");
+        assert_eq!(has, lines, "{flag:?}");
+    }
+}
+
 /// `weir build --confine` (systems.md §26): the help names it; it is refused beside `--tsan` and
 /// by every command but `build`; `--emit-llvm` shows C `main` calling `weir_rt_confine` with the
 /// authority's bits after `weir_rt_init`, which an unconfined build never calls, and the build's
@@ -14493,6 +14527,41 @@ fn main() -> Int with Sys, Alloc, Panic {
     assert_eq!(
         (code, out.as_str()),
         (0, "outcome: value 1100000\ntrace: \n"),
+        "{err}"
+    );
+}
+
+/// Under `weir run`, a host file's `Metadata::dev` is the host's `st_dev` in Linux's `makedev`
+/// encoding: on Linux, the host's own number.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_host_file_s_device_is_the_host_s() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = Scratch::new("cli-host-dev");
+    std::fs::write(dir.join("f"), b"x").expect("write f");
+    std::fs::write(
+        dir.join("p.weir"),
+        "use std::fs::{Blocking, cwd};
+
+fn main() -> Int with Sys {
+    with Blocking {
+        match cwd() {
+            Ok(d) => match d.metadata(b\"f\") {
+                Ok(m) => m.dev().wrap::<Int>(),
+                Err(_) => -1,
+            },
+            Err(_) => -2,
+        }
+    }
+}
+",
+    )
+    .expect("write p.weir");
+    let dev = std::fs::metadata(dir.join("f")).expect("stat f").dev();
+    let (code, out, err) = weir_in(dir.path(), &["run", "p.weir"]);
+    assert_eq!(
+        (code, out),
+        (0, format!("outcome: value {}\ntrace: \n", dev as i64)),
         "{err}"
     );
 }

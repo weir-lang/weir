@@ -73,9 +73,10 @@ fn some_borrow_crosses_as_its_pointer() {
 }
 
 /// `weir build --link-lib weirffi` links a static library found through `LIBRARY_PATH`, whose
-/// functions take and return 8- and 16-bit integers, a `_Bool` and a `double`: each declared
-/// with C's extension (`signext`, `zeroext`), and the binary prints what `weir run` prints of
-/// the models.
+/// functions take and return 8- and 16-bit integers, a `_Bool` and a `double`: each argument
+/// declared with C's extension (`signext`, `zeroext`), each result too where the callee extends it
+/// (not AArch64 Linux, whose `low8`s return a truncated `u32` with its upper bits as they were),
+/// and the binary prints what `weir run` prints of the models.
 #[test]
 fn link_lib_links_a_library_with_narrow_integers() {
     let dir = Scratch::new("link-lib");
@@ -86,7 +87,9 @@ fn link_lib_links_a_library_with_narrow_integers() {
          int16_t weirffi_neg16(int16_t x) { return (int16_t)-x; }\n\
          uint8_t weirffi_inc8(uint8_t x) { return (uint8_t)(x + 1); }\n\
          bool weirffi_neg8(int8_t x) { return x < 0; }\n\
-         double weirffi_twice(double x) { return x + x; }\n",
+         double weirffi_twice(double x) { return x + x; }\n\
+         uint8_t weirffi_low8(uint32_t x) { return (uint8_t)x; }\n\
+         int8_t weirffi_low8s(uint32_t x) { return (int8_t)x; }\n",
     )
     .expect("write the library");
     let obj = dir.join("weirffi.o");
@@ -119,13 +122,16 @@ fn link_lib_links_a_library_with_narrow_integers() {
          extern \"C\" fn inc8(x: u8) -> u8 with {} link \"weirffi_inc8\" { x +% 1u8 }\n\
          extern \"C\" fn neg8(x: i8) -> Bool with {} link \"weirffi_neg8\" { x < 0i8 }\n\
          extern \"C\" fn twice(x: f64) -> f64 with {} link \"weirffi_twice\" { fadd(x, x) }\n\
+         extern \"C\" fn low8(x: u32) -> u8 with {} link \"weirffi_low8\" { wrap<u32, u8>(x) }\n\
+         extern \"C\" fn low8s(x: u32) -> i8 with {} link \"weirffi_low8s\" { wrap<u32, i8>(x) }\n\
          fn main() -> Int {\n\
          \x20   let a = from<i16, Int>(neg16(0i16 -% 300i16)) +% from<i16, Int>(neg16(7i16));\n\
          \x20   let b = from<u8, Int>(inc8(255u8)) +% from<u8, Int>(inc8(200u8));\n\
          \x20   let c = if neg8(0i8 -% 127i8 -% 1i8) { 1000 } else { 0 };\n\
          \x20   let e = if neg8(127i8) { 1 } else { 0 };\n\
          \x20   let d = if twice(1.5) == 3.0 { 10000 } else { 0 };\n\
-         \x20   a +% b +% c +% d +% e\n\
+         \x20   let f = from<u8, Int>(low8(511u32)) *% 100000 +% from<i8, Int>(low8s(384u32));\n\
+         \x20   a +% b +% c +% d +% e +% f\n\
          }\n",
     )
     .expect("write the program");
@@ -144,15 +150,30 @@ fn link_lib_links_a_library_with_narrow_integers() {
         String::from_utf8_lossy(&out.stdout).into_owned()
     };
     let model = weir(&["run"]);
-    assert_eq!(model, "outcome: value 11494\ntrace: \n");
+    assert_eq!(model, "outcome: value 25511366\ntrace: \n");
     let ir = weir(&["build", "--emit-llvm"]);
+    let ext = |e: &'static str| {
+        let aapcs64 = cfg!(all(target_arch = "aarch64", not(target_vendor = "apple")));
+        if aapcs64 { "" } else { e }
+    };
     for line in [
-        "declare signext i16 @weirffi_neg16(i16 signext) nounwind",
-        "declare zeroext i8 @weirffi_inc8(i8 zeroext) nounwind",
-        "declare zeroext i8 @weirffi_neg8(i8 signext) nounwind",
-        "declare double @weirffi_twice(double) nounwind",
+        format!(
+            "declare {}i16 @weirffi_neg16(i16 signext) nounwind",
+            ext("signext ")
+        ),
+        format!(
+            "declare {}i8 @weirffi_inc8(i8 zeroext) nounwind",
+            ext("zeroext ")
+        ),
+        format!(
+            "declare {}i8 @weirffi_neg8(i8 signext) nounwind",
+            ext("zeroext ")
+        ),
+        format!("declare {}i8 @weirffi_low8(i32) nounwind", ext("zeroext ")),
+        format!("declare {}i8 @weirffi_low8s(i32) nounwind", ext("signext ")),
+        "declare double @weirffi_twice(double) nounwind".to_string(),
     ] {
-        assert!(ir.contains(line), "{line} in:\n{ir}");
+        assert!(ir.contains(&line), "{line} in:\n{ir}");
     }
     for opt in [&[][..], &["-O"]] {
         let bin = dir.join("narrow");

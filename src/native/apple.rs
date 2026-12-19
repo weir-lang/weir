@@ -26,7 +26,6 @@ pub(super) struct Platform {
 pub(super) fn platform() -> Result<Platform, String> {
     type Seen = Vec<((Option<OsString>, Option<OsString>), Platform)>;
     static SEEN: Mutex<Seen> = Mutex::new(Vec::new());
-    let nonempty = |v: Option<OsString>| v.filter(|s| !s.is_empty());
     let env = (
         nonempty(std::env::var_os("SDKROOT")),
         nonempty(std::env::var_os("MACOSX_DEPLOYMENT_TARGET")),
@@ -84,6 +83,11 @@ fn no_version(text: &str) -> String {
     format!("MACOSX_DEPLOYMENT_TARGET={text:?} names no macOS version")
 }
 
+/// An environment variable's value, an empty one as none (`SDKROOT=` asks `xcrun`).
+fn nonempty(v: Option<OsString>) -> Option<OsString> {
+    v.filter(|s| !s.is_empty())
+}
+
 /// The SDK directory: `sdkroot` (`SDKROOT`), else the one `xcrun` names, its links resolved.
 fn sdk(sdkroot: Option<OsString>) -> Result<PathBuf, String> {
     const INSTALL: &str = "install the Command Line Tools (`xcode-select --install`) or set \
@@ -121,7 +125,37 @@ fn sdk(sdkroot: Option<OsString>) -> Result<PathBuf, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{deployment_target, no_version};
+    use super::{deployment_target, no_version, nonempty, sdk};
+    use std::ffi::OsString;
+
+    /// An empty variable is unset; any other value is kept as written.
+    #[test]
+    fn an_empty_variable_is_none() {
+        assert_eq!(nonempty(Some(OsString::new())), None);
+        assert_eq!(nonempty(None), None);
+        let p = OsString::from("/sdk");
+        assert_eq!(nonempty(Some(p.clone())), Some(p));
+    }
+
+    /// A named SDK is that directory with its links resolved; a file or a missing path is
+    /// refused, naming it.
+    #[test]
+    fn a_named_sdk_is_a_directory() {
+        let dir = std::env::temp_dir().join(format!("weir-apple-sdk-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create the SDK directory");
+        let file = dir.join("SDKSettings.json");
+        std::fs::write(&file, b"{}").expect("write a file");
+        let canon = std::fs::canonicalize(&dir).expect("canonicalize");
+        assert_eq!(sdk(Some(dir.clone().into_os_string())), Ok(canon));
+        for bad in [file, dir.join("missing")] {
+            let err = sdk(Some(bad.clone().into_os_string())).expect_err("no SDK");
+            assert!(
+                err.contains(&format!("`{}` is no directory", bad.display())),
+                "{err}"
+            );
+        }
+        std::fs::remove_dir_all(&dir).expect("remove the SDK directory");
+    }
 
     /// No deployment target is the runtime's oldest macOS; a named one is passed as written
     /// from that release on, and refused, naming the variable, when older or no version.

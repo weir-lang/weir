@@ -89,23 +89,138 @@ pub(super) fn dev(d: u64) -> u64 {
 mod tests {
     use super::{dev, errno};
 
-    /// The errnos a host file op meets on Darwin whose numbers differ from Linux's: a walk past
-    /// too many links, a name too long, a directory not empty, a descriptor that would block,
-    /// an unsupported op under either of Darwin's two names, a lock that would deadlock (Darwin's
-    /// 11, Linux's `EAGAIN`). Below 35 the other numbers agree.
+    /// Darwin's `sys/errno.h` past the 34 numbers Linux shares, `EDEADLK` (11) included.
+    const DARWIN: [(&str, i32); 74] = [
+        ("EDEADLK", 11),
+        ("EAGAIN", 35),
+        ("EINPROGRESS", 36),
+        ("EALREADY", 37),
+        ("ENOTSOCK", 38),
+        ("EDESTADDRREQ", 39),
+        ("EMSGSIZE", 40),
+        ("EPROTOTYPE", 41),
+        ("ENOPROTOOPT", 42),
+        ("EPROTONOSUPPORT", 43),
+        ("ESOCKTNOSUPPORT", 44),
+        ("ENOTSUP", 45),
+        ("EPFNOSUPPORT", 46),
+        ("EAFNOSUPPORT", 47),
+        ("EADDRINUSE", 48),
+        ("EADDRNOTAVAIL", 49),
+        ("ENETDOWN", 50),
+        ("ENETUNREACH", 51),
+        ("ENETRESET", 52),
+        ("ECONNABORTED", 53),
+        ("ECONNRESET", 54),
+        ("ENOBUFS", 55),
+        ("EISCONN", 56),
+        ("ENOTCONN", 57),
+        ("ESHUTDOWN", 58),
+        ("ETOOMANYREFS", 59),
+        ("ETIMEDOUT", 60),
+        ("ECONNREFUSED", 61),
+        ("ELOOP", 62),
+        ("ENAMETOOLONG", 63),
+        ("EHOSTDOWN", 64),
+        ("EHOSTUNREACH", 65),
+        ("ENOTEMPTY", 66),
+        ("EPROCLIM", 67),
+        ("EUSERS", 68),
+        ("EDQUOT", 69),
+        ("ESTALE", 70),
+        ("EREMOTE", 71),
+        ("EBADRPC", 72),
+        ("ERPCMISMATCH", 73),
+        ("EPROGUNAVAIL", 74),
+        ("EPROGMISMATCH", 75),
+        ("EPROCUNAVAIL", 76),
+        ("ENOLCK", 77),
+        ("ENOSYS", 78),
+        ("EFTYPE", 79),
+        ("EAUTH", 80),
+        ("ENEEDAUTH", 81),
+        ("EPWROFF", 82),
+        ("EDEVERR", 83),
+        ("EOVERFLOW", 84),
+        ("EBADEXEC", 85),
+        ("EBADARCH", 86),
+        ("ESHLIBVERS", 87),
+        ("EBADMACHO", 88),
+        ("ECANCELED", 89),
+        ("EIDRM", 90),
+        ("ENOMSG", 91),
+        ("EILSEQ", 92),
+        ("ENOATTR", 93),
+        ("EBADMSG", 94),
+        ("EMULTIHOP", 95),
+        ("ENODATA", 96),
+        ("ENOLINK", 97),
+        ("ENOSR", 98),
+        ("ENOSTR", 99),
+        ("EPROTO", 100),
+        ("ETIME", 101),
+        ("EOPNOTSUPP", 102),
+        ("ENOPOLICY", 103),
+        ("ENOTRECOVERABLE", 104),
+        ("EOWNERDEAD", 105),
+        ("EQFULL", 106),
+        ("ENOTCAPABLE", 107),
+    ];
+
+    /// rt.c's `weir_errno` as (Darwin name, Linux number): its `ERRNO_RENUMBERED` pairs and the
+    /// cases of its `switch`, a run of `case` labels sharing the `return` that ends it.
+    fn runtime_table() -> Vec<(String, i64)> {
+        let rt = include_str!("../../native/rt.c");
+        let from = rt
+            .find("#define ERRNO_RENUMBERED")
+            .expect("ERRNO_RENUMBERED");
+        let to = from
+            + rt[from..]
+                .find("default: return EIO;")
+                .expect("weir_errno's default");
+        let body = &rt[from..to];
+        let mut table = Vec::new();
+        let pairs = &body[..body.find("static int64_t weir_errno").expect("weir_errno")];
+        for f in pairs.split("F(").skip(1) {
+            let (name, rest) = f.split_once(',').expect("F(name, linux)");
+            let linux = rest[..rest.find(')').expect(")")].trim();
+            table.push((name.trim().to_string(), linux.parse().expect("a number")));
+        }
+        let cases = &body[body.find("#undef ERRNO_TO_LINUX").expect("#undef")..];
+        let mut labels = Vec::new();
+        for line in cases.lines().map(str::trim) {
+            let Some(case) = line.strip_prefix("case ") else {
+                continue;
+            };
+            let (name, ret) = case.split_once(':').expect("case NAME:");
+            labels.push(name.trim().to_string());
+            if let Some(n) = ret.trim().strip_prefix("return ") {
+                let n: i64 = n.trim_end_matches(';').parse().expect("a number");
+                table.extend(labels.drain(..).map(|l| (l, n)));
+            }
+        }
+        assert!(labels.is_empty(), "case labels with no return: {labels:?}");
+        table
+    }
+
+    /// Each Darwin errno rt.c renumbers is the Linux errno it names, here as there (the native
+    /// and the interpreted host answer alike); every other Darwin number past 34 is `EIO`, and
+    /// below 35 the numbers agree but `EDEADLK`'s.
     #[test]
-    fn darwin_errnos_are_linux_numbers() {
-        let moved = [
-            (62, 40),
-            (63, 36),
-            (66, 39),
-            (35, 11),
-            (11, 35),
-            (45, 95),
-            (102, 95),
-        ];
-        for (darwin, linux) in moved {
-            assert_eq!(errno(darwin), linux, "Darwin errno {darwin}");
+    fn darwin_errnos_are_the_runtime_s_linux_numbers() {
+        let darwin = |name: &str| DARWIN.iter().find(|(n, _)| *n == name).map(|(_, d)| *d);
+        let table = runtime_table();
+        assert!(table.len() > 50, "{table:?}");
+        let mut mapped = Vec::new();
+        for (name, linux) in &table {
+            let d = darwin(name).unwrap_or_else(|| panic!("{name} is no Darwin errno"));
+            assert_eq!(errno(d), *linux, "Darwin {name} ({d})");
+            mapped.push(d);
+        }
+        for d in 35..=110 {
+            if !mapped.contains(&d) {
+                assert_eq!(errno(d), 5, "Darwin errno {d}");
+            }
         }
         assert!((1..=34).all(|n| n == 11 || errno(n) == i64::from(n)));
     }

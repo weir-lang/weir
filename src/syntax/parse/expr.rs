@@ -21,6 +21,11 @@ impl Parser {
                 Tok::Sym(Sym::Lt) if brace_depth == 0 => depth += 1,
                 Tok::Sym(Sym::Gt) if brace_depth == 0 => {
                     depth -= 1;
+                    // A list closing inside a parenthesis it opened is a comparison there
+                    // (`a < (() > ())`).
+                    if depth == 0 && nest > 0 {
+                        return false;
+                    }
                     if depth == 0 {
                         let next = &self.toks[(i + 1).min(self.toks.len() - 1)].0;
                         if matches!(next, Tok::Sym(Sym::LParen | Sym::LBracket | Sym::LBrace)) {

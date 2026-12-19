@@ -689,6 +689,8 @@ fuzz-smoke secs="60":
 # per landing, each with exactly the files of the merge `just land` gated, so nothing is gated
 # again; run in the checkout at the session's end, before the push (decision 14003). `--dry-run`
 # prints the plan. scripts/linearize.sh; its test scripts/linearize_test.sh runs in `quick`.
+# Before the push it prepares: read the landed commit's background report (`just background-report`);
+# its `check` runs property tests and the mutation pass no landing runs (r15304: master went out red).
 [positional-arguments]
 linearize *args:
     scripts/linearize.sh "$@"

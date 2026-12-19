@@ -867,6 +867,19 @@ fn an_array_of_one_name_before_a_block_is_not_read_as_a_reflected_literal() {
 }
 
 #[test]
+fn a_comparison_inside_the_right_operand_of_a_less_than_is_not_a_type_list() {
+    let unit = || Box::new(mk(ExprKind::Unit));
+    let inner = mk(ExprKind::Binary(BinOp::Gt, unit(), unit()));
+    let e = mk(ExprKind::Binary(
+        BinOp::Lt,
+        Box::new(mk(ExprKind::Var("a".into()))),
+        Box::new(inner),
+    ));
+    let back = reparse_expr(&e).unwrap_or_else(|err| panic!("{err}"));
+    assert_eq!(erased(&back), erased(&e), "printed:\n{}", print::expr(&e));
+}
+
+#[test]
 fn a_dereferenced_path_into_an_array_literal_is_not_read_as_capabilities() {
     let array = mk(ExprKind::ArrayLit(vec![mk(ExprKind::Unit)]));
     let e = mk(ExprKind::Deref(

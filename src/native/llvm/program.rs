@@ -147,7 +147,7 @@ impl<'a> Emitter<'a> {
                 .collect();
             let ret = match f.ret {
                 CPass::Plain(MirTy::Unit) => "void".to_string(),
-                CPass::Plain(t) => match c_ext(t) {
+                CPass::Plain(t) => match c_ext(t).filter(|_| CALLEE_EXTENDS_RESULT) {
                     Some(ext) => format!("{ext} {}", self.ir(t)),
                     None => self.ir(t).to_string(),
                 },
@@ -521,6 +521,12 @@ fn dead_backings(prog: &MirProgram, names: &share::Refs) -> Vec<bool> {
     }
     dead
 }
+
+/// Whether a C callee extends a narrow result to 32 bits, so a `zeroext`/`signext` result may let
+/// LLVM drop the caller's mask: Apple's arm64 and clang's x86-64 do; AAPCS64 leaves the upper
+/// bits unspecified, and clang for AArch64 Linux returns `(uint8_t)x` with a bare `ret`.
+const CALLEE_EXTENDS_RESULT: bool =
+    !cfg!(all(target_arch = "aarch64", not(target_vendor = "apple")));
 
 /// The extension C's ABI asks of the caller for a narrow integer or a `_Bool` (W-Link).
 fn c_ext(t: MirTy) -> Option<&'static str> {
