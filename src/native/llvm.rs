@@ -11,9 +11,9 @@ use crate::layout::{StoredTag, Tag};
 use crate::native::Locations;
 use crate::native::mir::{
     AtomicRmwOp, BitOp, BlockId, BranchHint, CPass, Callee, CasStrength, ConstData, ConvertKind,
-    DONE, Direct, FnShape, ForeignDecl, Inline, IrFn, LayoutId, LayoutKind, Layouts, MainOut,
-    MirFn, MirProgram, MirTy, NumTy, Operand, OverflowOp, Pass, Place, PlaceElem, Reloc, RetShape,
-    RtFn, RtTy, Rvalue, STEP_START, SaturatingOp, SimdRv, Stmt, Terminator,
+    DONE, Direct, FnRoles, FnShape, ForeignDecl, Inline, IrFn, LayoutId, LayoutKind, Layouts,
+    MainOut, MirFn, MirProgram, MirTy, NumTy, Operand, OverflowOp, Pass, Place, PlaceElem, Reloc,
+    RetShape, RtFn, RtTy, Rvalue, STEP_START, SaturatingOp, SimdRv, Stmt, Terminator,
 };
 use crate::native::visit;
 use crate::native::{ClaimMode, Feature, Isa, Sanitizer};
@@ -1182,7 +1182,12 @@ impl<'a> Emitter<'a> {
             let _ = write!(b, "define internal {} @{}(", Stepped(ret), f.name);
         } else {
             let rr = self.result_range(f);
-            let _ = write!(b, "define internal{rr} {ret} @{}(", f.name);
+            let ext = if f.roles.has(FnRoles::PAR_BRANCH) {
+                " signext"
+            } else {
+                ""
+            };
+            let _ = write!(b, "define internal{ext}{rr} {ret} @{}(", f.name);
         }
         // The hidden out-pointer a result in memory is written through comes first: a caller
         // passes its destination's address and the callee moves the result there.

@@ -7166,7 +7166,8 @@ static void stack_guard_init(void) {
 }
 
 // A `par` site's branch wrapper (`par.N` in the lowering): branch `index` on `env`, started
-// (`first`) or stepped in `frame` (null: one call), its unwind to `*unw`; 1 while it waits.
+// (`first`) or stepped in `frame` (null: one call), its unwind to `*unw`; 1 while it waits. The
+// emitter defines it `signext i8` (`FnRoles::PAR_BRANCH`), as Apple's arm64 caller expects.
 typedef int8_t (*WeirBranchFn)(void *env, int64_t index, void *frame, uint8_t first, void **unw);
 
 typedef struct WeirBranch {

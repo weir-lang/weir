@@ -9,7 +9,7 @@
 # (spikes/r7100-entry/{exit,child}/findings, spikes/r7100-{entry,loan}/mutate-findings), every route
 # matrix of tests/matrices/list.txt (`scripts/matrices.py emit`, written under <out>.gen/<name>/),
 # and the program files no list above holds (tests/cli, tests/native, tests/taste, tests/readme,
-# tests/examples-extra, tests/fmt, tests/por, bench/, playground/landing), where decision 7319's
+# tests/examples-extra, tests/fmt, bench/, playground/landing), where decision 7319's
 # refusal sat unseen (tests/native.rs's embedded programs: spikes/r7100-loan/loop-escape/embedded.py).
 # The monitors' verdict on the matrices is `just matrices-diff`'s; this one compares outputs.
 # Writes <out>: a DIFF block per program whose exit or output differs, and <out>.verdicts:
@@ -25,7 +25,7 @@ WEIR="$N" python3 scripts/matrices.py emit "$G" || exit 1
   ls std/*.weir; find examples -name '*.w' -o -name '*.weir'; ls spikes/r7100-entry/*.w
   find spikes/r7100-entry/exit/findings spikes/r7100-entry/child/findings \
     spikes/r7100-entry/mutate-findings spikes/r7100-loan/mutate-findings -name '*.w'
-  find tests/cli tests/native tests/taste tests/readme tests/examples-extra tests/fmt tests/por \
+  find tests/cli tests/native tests/taste tests/readme tests/examples-extra tests/fmt \
     bench playground/landing -name '*.w' -o -name '*.weir'
   find "$G" -name '*.w' -o -name '*.weir'; } | sort -u > "$OUT.files"
 one() {

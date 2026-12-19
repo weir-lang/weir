@@ -117,6 +117,7 @@ impl<'p> FnBuilder<'_, '_, 'p> {
             self.cx.mark_fn(&func, FnRoles::FORCED);
         }
         let wrapper = self.cx.fresh_sym("par");
+        self.cx.mark_fn(&wrapper, FnRoles::PAR_BRANCH);
         let mut w = FnBuilder::new(self.cx, wrapper.clone(), MirTy::Bool, FnShape::Plain);
         w.at = self.at;
         let env_p = w.add_param(MirTy::Ptr);

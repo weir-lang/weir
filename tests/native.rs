@@ -693,6 +693,15 @@ fn canon_free_and_finally_park_run_as_interpreted() {
     ]);
 }
 
+/// An arena's `alloc` of no bytes answers the zero block's address with no bump
+/// (`emit_zero_block`): left unstored, the block is whatever the slot held and the case's
+/// alignment offsets read 3838 at -O0 and 7 at -O2, not 4183. Only this corpus case reaches it,
+/// and the corpus differential is not in the mutation pass (decision 15307).
+#[test]
+fn arena_zero_block_runs_as_interpreted() {
+    accept_cases_in_slice(&["A-arena-zero-block"]);
+}
+
 /// Corpus accept cases `names`, each inside the slice and matching the interpreter.
 fn accept_cases_in_slice(names: &[&str]) {
     let cases: Vec<(&str, String)> = (names.iter())
@@ -3050,6 +3059,38 @@ fn main[th: Threads, al: Alloc]() -> Int {
             "outcome: inconclusive (deadlock)\ntrace: t\n",
             "{args:?}"
         );
+    }
+}
+
+/// rt.c calls a `par` branch wrapper as a `WeirBranchFn`, whose `int8_t` result Apple's arm64 C
+/// caller reads as a whole register, so every wrapper, one call or stepped, is defined to
+/// extend it (decision 15308).
+#[test]
+fn par_branch_wrappers_extend_their_result_for_rt_c() {
+    let stepped = r#"
+effect Exec { tail op spawn(f: held fn() -> Unit) -> Unit; }
+handler Pool[th: Threads](s: Slots[Unit, once]) for Exec shared strict cross {
+    tail spawn(f: fn() -> Unit) { slot_push_ready(self.s, task(f)) }
+    finally {
+        par[th] i in 0..2 {
+            if slot_next(self.s) { let k = slot_take(self.s); resume k(()) } else { () }
+        };
+        par[th] i in 0..2 { event("p") };
+        slot_drop(self.s)
+    }
+}
+fn main[th: Threads, al: Alloc]() -> Int {
+    with ex = Pool[th](slots[al]()) { ex.spawn(|| -> Unit { event("t") }); () };
+    0
+}
+"#;
+    let ir = emit_ir(stepped);
+    let defs: Vec<&str> = (ir.lines())
+        .filter(|l| l.starts_with("define") && l.contains(" @w.par."))
+        .collect();
+    assert_eq!(defs.len(), 2, "one wrapper per `par`:\n{ir}");
+    for d in defs {
+        assert!(d.starts_with("define internal signext i8 @w.par."), "{d}");
     }
 }
 

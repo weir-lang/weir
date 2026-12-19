@@ -1308,6 +1308,10 @@ impl FnRoles {
     /// A task frame's step function, whose header also holds its step function and backing
     /// arena (`TASK_EXTRA`): a `task(f)` task.
     pub const TASK: FnRoles = FnRoles(1 << 2);
+    /// A `par` statement's branch wrapper, which rt.c calls as a `WeirBranchFn`: its `int8_t`
+    /// result is extended at the definition, since Apple's arm64 C caller reads the whole
+    /// register (decision 15308).
+    pub const PAR_BRANCH: FnRoles = FnRoles(1 << 3);
     /// The stub of a closure literal whose function exists only per direct call: no indirect
     /// call may reach one.
     pub const STUB: FnRoles = FnRoles(1 << 4);

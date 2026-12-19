@@ -2020,6 +2020,10 @@ impl<'p> Checker<'p> {
     fn written_cells(&self, t: &Ty) -> Vec<(Ty, Ty)> {
         let mut out: Vec<(Ty, Ty)> = Vec::new();
         let mut seen: FxSet<(Ty, Option<Ty>)> = FxSet::default();
+        // Keyed by declaration where a use is expansive (W-Type clause 13, which rejects the
+        // program): its instances, and the handles over them, never repeat (decision 15309).
+        let finite = self.idx.finite();
+        let key = |t: &Ty| if finite { t.clone() } else { t.erase_args() };
         let mut work: Vec<(Ty, Option<Ty>)> = vec![(t.clone(), None)];
         while let Some((t, under)) = work.pop() {
             match &t {
@@ -2036,19 +2040,13 @@ impl<'p> Checker<'p> {
                     work.push(((**i).clone(), under));
                 }
                 Ty::Named(n, _, args) => {
-                    // By declaration where a use is expansive (W-Type): its instances are
-                    // unbounded.
-                    let key = match self.idx.finite() {
-                        true => t.clone(),
-                        false => Ty::Named(n.clone(), None, Vec::new()),
-                    };
-                    if seen.insert((key, under.clone())) {
+                    if seen.insert((key(&t), under.as_ref().map(key))) {
                         let fields = self.idx.fields_at(n, args).unwrap_or_default();
                         work.extend(fields.into_iter().map(|f| (f, under.clone())));
                     }
                 }
                 Ty::Rc(_, _, i) | Ty::RRef(_, i) | Ty::Gen(_, i) => {
-                    if seen.insert((t.clone(), Some(t.clone()))) {
+                    if seen.insert((key(&t), Some(key(&t)))) {
                         work.push(((**i).clone(), Some(t.clone())));
                     }
                 }

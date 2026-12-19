@@ -12049,6 +12049,8 @@ Type parameters `<T: bounds, …>` on `fn`, `struct`, `enum`, `effect` and `hand
 
 **R-polyrec-enum-rc** ❌ W-Type
 
+**R-polyrec-enum-rc-replace** ❌ W-Type: a `replace` of an expansive enum is judged in a bounded walk; the program is refused for its expansive cycle alone (decision 15309)
+
 **R-polyrec-fn** ❌ W-Type
 
 **R-polyrec-mutual** ❌ W-Type
